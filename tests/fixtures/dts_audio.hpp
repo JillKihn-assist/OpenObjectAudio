@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <span>
@@ -69,6 +70,26 @@ inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude
     }
     b.data.resize(size);
     return b.data;
+}
+
+// Retag a single big-endian Core AU with the 36-byte, single-asset
+// ExSS header used by the X96, XBR and XXCH fixtures, if present.
+inline Bytes clock_44100(Bytes unit) {
+    unit.at(8) = (unit[8] & 0xc3u) | (8u << 2); // Table 5-5, SFREQ
+    const auto size = 1u + ((unit[5] & 3u) << 12) + (unsigned{unit[6]} << 4) + (unit[7] >> 4);
+    const auto start = (size + 3u) & ~3u;
+    if (start >= unit.size() || !(unit.at(start + 8) & 0x10)) return unit;
+
+    Bits h;
+    h.data.assign(unit.begin() + start, unit.begin() + start + 34);
+    h.data[8] = (h.data[8] & 0xf3u) | (1u << 2); // Table 7-3, 44100 reference ticks/s
+    // Table 7-9. nuMaxSampleRate straddles bytes 15 and 16.
+    // The low bit selects double rate in both pairs of codes (12/13 and 6/7).
+    h.data[15] = (h.data[15] & 0xfcu) | 1u;
+    h.data[16] |= 0x80;
+    h.crc(5);
+    std::copy(h.data.begin(), h.data.end(), unit.begin() + start);
+    return unit;
 }
 
 inline int sample(unsigned coded_channel, unsigned i) {

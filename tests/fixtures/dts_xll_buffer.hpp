@@ -31,7 +31,7 @@ inline View payload(const Bytes& au) {
 struct Header {
     unsigned channels{8}, bits{24};
     bool static_fields{true}, sync{true};
-    unsigned delay{}, offset{}, id{}, buffer_kib{64}, rate_code{12};
+    unsigned delay{}, offset{}, id{}, buffer_kib{64}, rate_code{12}, reference_clock{2};
 };
 
 // TS 102 114 Tables 7-1 and 7-7. The signalled first sync can follow
@@ -48,7 +48,7 @@ inline Bytes packet(View core, View data, Header h = {}) {
     b.put(large ? 12 : 8, header - 1); b.put(width, n + header - 1);
     b.put(1, h.static_fields);
     if (h.static_fields) {
-        b.put(2, 2); b.put(3, 0); b.put(7, 0); // 512 samples at 48 kHz.
+        b.put(2, h.reference_clock); b.put(3, 0); b.put(7, 0); // 512 reference ticks.
         b.put(1, 1); b.put(8, 1); b.put(1, 0);
     }
     b.put(width, n - 1);

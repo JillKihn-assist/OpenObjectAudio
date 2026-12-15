@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/core.hpp"
+#include "fixtures/dts_xbr.hpp"
 #include "fixtures/dts_xxch.hpp"
 
 #include <cmath>
@@ -15,9 +16,9 @@ using enum SpeakerRole;
 
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(std::to_string(__LINE__) + ": " #expr); } while (false)
 
-Bytes packet(const Bytes& payload, bool lfe_present = true) {
+Bytes packet(const Bytes& payload, bool lfe_present = true, XxchLayer layer = XxchLayer::none) {
     auto unit = core(192, true, 2, 13, lfe_present);
-    const auto extra = xxch_exss(false, payload, XxchLayer::none, true, lfe_present);
+    const auto extra = xxch_exss(false, payload, layer, true, lfe_present);
     unit.insert(unit.end(), extra.begin(), extra.end());
     return unit;
 }
@@ -97,6 +98,26 @@ void hierarchy(unsigned a, unsigned b) {
     }
 }
 
+void sample_clocks() {
+    const auto compare = [](const Bytes& unit, unsigned factor) {
+        const auto expected = CoreDecoder{CoreDecoder::Output::hra}.decode(unit);
+        const auto got = CoreDecoder{CoreDecoder::Output::hra}.decode(clock_44100(unit));
+        CHECK(expected && got && got.profile == DtsPcmProfile::hd_hra && !got.compatibility_fallback);
+        CHECK(got.sample_rate == 44100 * factor && got.frames == 512 * factor);
+        CHECK(got.speakers == expected.speakers && got.pcm == expected.pcm);
+        return got;
+    };
+    // FFmpeg 9.1 +bitexact, 44.1 kHz stereo XBR, both channels in Q23.
+    const auto stereo = compare(xbr(0), 1);
+    CHECK(q23(stereo, 250, 0) == 859988 && q23(stereo, 250, 1) == 1417709);
+    // Table E-2, constructions 3/5, 8/9 and 12/13.
+    for (auto layer : {XxchLayer::none, XxchLayer::xbr, XxchLayer::x96}) {
+        const auto factor = layer == XxchLayer::x96 ? 2u : 1u;
+        compare(embedded_xxch(layer), factor);
+        compare(packet(xxch(), true, layer), factor);
+    }
+}
+
 void boundaries() {
     const auto a = group(left), b = group(right);
     const auto valid = extension(a, b);
@@ -135,6 +156,7 @@ void boundaries() {
 
 int main() {
     packing();
+    sample_clocks();
     hierarchy(left, right);
     hierarchy(right, left);
     boundaries();

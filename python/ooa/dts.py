@@ -181,7 +181,7 @@ class DtsReader:
     Read the current frame's speakers. For fixed heights or a higher
     XLL rate, preroll the initial delay before requesting output.
     ABI 1.18 reports native ADPCM/high-frequency VQ and clone support separately.
-    native_96_24_v1 (ABI 1.19) requires X96 and uses the 96 kHz output clock.
+    native_96_24_v1 (ABI 1.19) requires X96 and delivers 88.2 or 96 kHz.
     native_es_v1 (ABI 1.19) requires XCh and delivers a separate back centre.
     native_hra_v1 (ABI 1.20) requires a supported DTS-HD High Resolution Audio
     extension and delivers a named channel bed with profile hd_hra.

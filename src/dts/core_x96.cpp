@@ -81,9 +81,6 @@ struct Set {
                 if (ch.allocation_book == 7) index = static_cast<int>(bits.read(high ? 4 : 3));
                 else index += core::huffman(bits, high ? 33 : 17, ch.allocation_book);
                 if (index < 0 || index > (high ? 15 : 7)) throw "invalid_dts_x96_allocation"sv;
-                // Table 6-10 specifies noise substitution without a reproducible
-                // sequence. XLL needs the encoder's exact reference samples.
-                if (!index) throw "unsupported_dts_x96_noise_substitution"sv;
                 ch.allocation[n] = static_cast<unsigned>(index);
             }
         }
@@ -109,10 +106,20 @@ struct Set {
 
     // Table 6-10. The first 16 entries of each Core HFREQ vector
     // supply two groups, or just one when the group count is odd.
-    void audio(Fields& bits, std::span<Plane> pcm, unsigned start, unsigned count, bool sync_each) const {
+    void audio(Fields& bits, std::span<Plane> pcm, unsigned start, unsigned count, bool sync_each,
+               std::minstd_rand& noise) const {
         for (unsigned i = 0; i < channels.size(); ++i) {
             const auto& ch = channels[i];
             for (unsigned n = first; n < ch.end; ++n) {
+                if (!ch.allocation[n]) {
+                    // Table 6-10 specifies uniform excitation in [-0.5,0.5].
+                    // Centre the 31-bit generator and round once in sample units.
+                    for (unsigned j = 0; j < count; ++j) {
+                        const auto x = static_cast<std::int64_t>(noise()) - (1LL << 30);
+                        pcm[i][start + j][n] = static_cast<int>((x * ch.scale[n] + (1LL << 30)) >> 31);
+                    }
+                    continue;
+                }
                 if (ch.allocation[n] != 1) continue;
                 for (unsigned pos = 0; pos < count; pos += 16) {
                     const auto& vector = tables::highFreq[bits.read(10)];
@@ -125,8 +132,8 @@ struct Set {
             for (unsigned i = 0; i < channels.size(); ++i) {
                 const auto& ch = channels[i];
                 for (unsigned n = first; n < ch.end; ++n) {
+                    if (ch.allocation[n] < 2) continue;
                     const auto a = ch.allocation[n] - 1;
-                    if (!a) continue;
                     const auto book = a <= 10 ? ch.books[a] : core::Codebook{};
                     const auto samples = core::read_scalar(bits, a, book, ch.scale[n]);
                     for (unsigned j = 0; j < 8; ++j) pcm[i][start + pos + j][n] = samples[j];
@@ -231,7 +238,7 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
         for (unsigned n : groups) {
             set.side_info(bits);
             if (crc) bits.read(16);
-            set.audio(bits, pcm, start, n * 8, sync_each);
+            set.audio(bits, pcm, start, n * 8, sync_each, noise96_);
             set.reconstruct(pcm, history, start, n * 8);
             start += n * 8;
         }

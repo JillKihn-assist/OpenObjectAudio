@@ -54,13 +54,13 @@ void audio(Bits& b, unsigned revision, unsigned allocation = 3, bool predict = f
     }
 }
 
-Bytes embedded(unsigned revision) {
+Bytes embedded(unsigned revision, unsigned allocation = 3) {
     auto packet = core(192 + 640);
     packet[10] |= 0x50;
     Bits tail;
     tail.put(32, 0x1d95f262); tail.put(12, 639); tail.put(4, revision);
     set_header(tail, revision);
-    audio(tail, revision);
+    audio(tail, revision, allocation);
     CHECK(tail.data.size() <= 640);
     std::ranges::copy(tail.data, packet.begin() + 192);
     return packet;
@@ -162,6 +162,39 @@ void presentation() {
     CHECK(CoreDecoder(mode).decode(embedded(9)).failure == DtsDecodeFailure::unsupported);
 }
 
+void sample_clocks() {
+    using dts::CoreDecoder;
+    using Mode = CoreDecoder::Output;
+    // The synthesis banks operate in sample units. Retiming the same
+    // coefficients changes the output clock, including on inherited AUs.
+    const auto compare = [](Mode mode, const Bytes& first, const Bytes& next) {
+        CoreDecoder base(mode), alternate(mode);
+        for (const auto* unit : {&first, &next}) {
+            const auto expected = base.decode(*unit);
+            const auto got = alternate.decode(clock_44100(*unit));
+            CHECK(expected && got && expected.sample_rate == 96000 && got.sample_rate == 88200);
+            CHECK(got.frames == 1024 && got.speakers == expected.speakers && got.pcm == expected.pcm);
+        }
+        CHECK(!alternate.decode(first));
+        alternate.reset();
+        CHECK(alternate.decode(first).sample_rate == 96000);
+    };
+    for (const auto& unit : {embedded(1), embedded(8)}) compare(Mode::x96, unit, unit);
+    for (auto groups : {2u, 0x1fu}) {
+        const auto first = access_unit(groups);
+        const auto next = access_unit(groups, 13, true, true);
+        compare(Mode::x96, first, next);
+#ifdef OOA_HAVE_DTS_HRA
+        compare(Mode::hra, first, next);
+#endif
+    }
+
+    // FFmpeg 9.1 +bitexact, 88.2 kHz stereo, Q23 at sample 500.
+    const auto stereo = CoreDecoder(Mode::x96).decode(clock_44100(access_unit()));
+    CHECK(stereo && stereo.pcm.at(1000) == 766711 * 0x1p-23f && stereo.pcm.at(1001) == 1488237 * 0x1p-23f);
+    CHECK(!CoreDecoder(Mode::x96).decode(clock_44100(access_unit(2, 12))));
+}
+
 void vector_history() {
     CoreSubbands decoder;
     auto bytes = core();
@@ -211,6 +244,37 @@ void waveform() {
     }
 }
 
+void noise() {
+    // Band 32 carries no samples. It uses scale 46 (144544) and a
+    // unity joint gain on the right. The next AU continues the sequence.
+    const auto packet = embedded(8, 0);
+    const auto frame = probe_dts_frame(packet, true).frame;
+    CoreSubbands reader;
+    const auto first = reader.decode(frame, CoreExtension::x96);
+    const auto next = reader.decode(frame, CoreExtension::x96);
+    CHECK(first.x96 == decode(core(), external(0)).x96);
+    CHECK(first.x96[0][0][32] == -72269 && first.x96[0][8][32] == -34270);
+    CHECK(next.x96[0][0][32] == 54440);
+    for (const auto* part : {&first, &next}) {
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto v = part->x96[0][i][32];
+            CHECK(v >= -72272 && v <= 72272 && part->x96[1][i][32] == v);
+            for (unsigned ch = 0; ch < 2; ++ch)
+                CHECK(std::ranges::equal(part->channels[ch][i], std::span(part->x96[ch][i]).first<32>()));
+        }
+    }
+
+    // A decoder checkpoint includes the noise cursor and QMF history.
+    dts::CoreDecoder decoder(dts::CoreDecoder::Output::x96);
+    const auto initial = decoder.decode(packet);
+    auto snapshot = decoder;
+    const auto following = decoder.decode(packet);
+    CHECK(initial && following && initial.pcm != following.pcm);
+    CHECK(snapshot.decode(packet).pcm == following.pcm);
+    decoder.reset();
+    CHECK(decoder.decode(packet).pcm == initial.pcm);
+}
+
 void reject(const Bytes& component, bool unsupported = false) {
     try {
         (void)decode(core(), component);
@@ -230,13 +294,14 @@ void boundaries() {
         reject(broken);
     }
     reject({}, true);
-    reject(external(0), true); // Noise substitution has no deterministic XLL reference.
 }
 } // namespace
 
 int main() {
     presentation();
+    sample_clocks();
     waveform();
     vector_history();
+    noise();
     boundaries();
 }

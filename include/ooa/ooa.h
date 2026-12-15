@@ -1301,15 +1301,16 @@ enum {
     OOA_DTS_NATIVE_XLL_CORE_V1 = 6,   /* XLL bed with Core residual support. */
     OOA_DTS_NATIVE_HD_OBJECTS_V1 = 7, /* XLL bed and separate HD objects. */
     OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 = 8, /* Fixed 7.1.4 only, no compatibility fallback. */
-    /* ABI 1.19. Requires an X96 extension. Delivers 96 kHz channels
+    /* ABI 1.19. Requires an X96 extension. Delivers 88.2 or 96 kHz channels
        normalized from signed Q23 and reports OOA_DTS_96_24. Keep
        required_flags and object_count zero. */
     OOA_DTS_NATIVE_96_24_V1 = 9,
     /* ABI 1.19. Requires XCh and reports OOA_DTS_ES. Keep
        required_flags and object_count zero. */
     OOA_DTS_NATIVE_ES_V1 = 10,
-    /* ABI 1.20. 48 kHz Core with embedded XXCH or supported ExSS
-       extensions. Returns a named bed at 48 or 96 kHz (OOA_DTS_HD_HRA).
+    /* ABI 1.20. 44.1 or 48 kHz Core with embedded XXCH or supported ExSS
+       extensions. Returns a named bed at the Core rate or twice that
+       rate with X96 (OOA_DTS_HD_HRA).
        Keep required_flags and object_count zero. */
     OOA_DTS_NATIVE_HRA_V1 = 11,
     /* ABI 1.21. Standalone ExSS 0 with a single LBR asset by default.

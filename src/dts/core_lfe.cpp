@@ -53,20 +53,30 @@ void CoreLfe::reference(std::span<const std::int32_t> input, std::span<std::int3
     }
 }
 
-void CoreLfe::reference96(std::span<const std::int32_t> input, std::span<std::int32_t> pcm) {
-    // TS 102 114 §6.2.4.7 places the 2x stage after 64x reconstruction.
-    // Stage the 48 kHz samples in the upper half for forward expansion in place.
-    const auto base = pcm.last(input.size() * 64);
-    reference(input, base);
+// Place the reconstructed Core samples in the upper half for forward
+// expansion in place. Round the two phases independently across AUs.
+void CoreLfe::double_rate(std::span<std::int32_t> pcm, std::int64_t weight) {
     auto out = pcm.begin();
-    for (const auto current : base) {
-        // XLL residual probes give complementary Q23 weights 2097471 and
-        // 6291137. Round the two phases independently across frame boundaries.
-        const auto step = std::int64_t{current - previous_} * 2097471;
+    for (const auto current : pcm.last(pcm.size() / 2)) {
+        const auto step = (current - previous_) * weight;
         *out++ = previous_ + static_cast<std::int32_t>((step + (1 << 22)) >> 23);
         *out++ = current + static_cast<std::int32_t>((-step + (1 << 22)) >> 23);
         previous_ = current;
     }
+}
+
+void CoreLfe::synthesize96(std::span<const std::int32_t> input, std::span<std::int32_t> pcm) {
+    // For LFF 1, floating-point X96 impulse probes give phases at 1/4
+    // and 3/4 of the interval between successive Core samples.
+    synthesize(input, 1, pcm.last(input.size() * 128));
+    double_rate(pcm, 1 << 21);
+}
+
+void CoreLfe::reference96(std::span<const std::int32_t> input, std::span<std::int32_t> pcm) {
+    // TS 102 114 §6.2.4.7 places the 2x stage after 64x reconstruction.
+    // XLL residual probes give complementary Q23 weights 2097471 and 6291137.
+    reference(input, pcm.last(input.size() * 64));
+    double_rate(pcm, 2097471);
 }
 #endif
 

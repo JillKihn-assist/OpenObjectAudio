@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <random>
 #include <string_view>
 #include <vector>
 
@@ -50,6 +51,7 @@ public:
 private:
     std::vector<std::array<CoreBlock, 4>> history_;
     std::vector<std::array<CoreBlock96, 4>> history96_;
+    std::minstd_rand noise96_;
     void decode_extension(CoreBands& output, std::span<const std::uint8_t> data, bool external,
                           std::span<const unsigned> groups, bool crc, bool sync_each);
 };

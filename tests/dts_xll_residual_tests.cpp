@@ -85,55 +85,113 @@ void precision() {
     }
 }
 
-// The same duration holds 512 Core samples and two 512-sample XLL segments.
-// Only the second AU needs a doubled Core reference for its left channel.
+// TS 102 114 Table 8-4. In the stereo fixture the zero bits after the
+// speaker mask also encode two direct bands with no prediction or split.
+void add_upper_band(Bytes& body) {
+    // Extend the two 16-bit low-band NAVI entries and replace their CRC.
+    constexpr unsigned header = 12;
+    Bits navi;
+    navi.data.assign(body.begin() + header, body.begin() + header + 4);
+    navi.count = 32;
+    body.erase(body.begin() + header, body.begin() + header + 6);
+    for (unsigned block : {0u, 1u}) {
+        Bits data;
+        if (block) data.put(1, 1); // Reuse the first segment's parameters.
+        else { data.put(2, 2); data.put(5, 0); data.put(5, 15); }
+        for (unsigned ch : {2u, 3u})
+            for (unsigned i = 0; i < 512; ++i) {
+                const int v = sample(ch, block * 512 + i);
+                data.put(16, static_cast<unsigned>(v < 0 ? -2 * v - 1 : 2 * v));
+            }
+        if (!block) {
+            data.put(5, 31);
+            for (unsigned ch : {4u, 5u})
+                for (unsigned i = 0; i < 7; ++i) data.put(32, static_cast<unsigned>(sample(ch, i)));
+        }
+        navi.put(16, static_cast<unsigned>(data.data.size()) - 1);
+        body.insert(body.end(), data.data.begin(), data.data.end());
+    }
+    navi.crc();
+    body.insert(body.begin() + header, navi.data.begin(), navi.data.end());
+}
+
+// FNV-1a over interleaved Q23 words. FFmpeg 9.1 +bitexact decodes the
+// residual directly at 96 and 192 kHz. For each other clock, decode the
+// same Core with an embedded X96 ending at band 31, add the resulting
+// 64-band left plane to the low-band signal, then decode the independent
+// XLL pair at its actual rate. All three clocks give identical samples.
+uint64_t fingerprint(const DtsPcmResult& bed) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (float v : bed.pcm) {
+        const auto word = static_cast<int32_t>(v * 0x1p23f);
+        hash = (hash ^ static_cast<uint32_t>(word)) * UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+// The second AU uses a doubled Core reference for its left low band.
+// A further two-band synthesis doubles the final output clock again.
 void double_rate_bed() {
     struct Clock { unsigned hz, core_code, xll_code, reference_clock; };
     constexpr Clock clocks[]{{32000, 3, 3, 0}, {44100, 8, 7, 1}, {48000, 13, 13, 2}};
     const std::vector<SpeakerRole> stereo{front_left, front_right};
     for (const auto [hz, core_code, xll_code, reference_clock] : clocks) {
-        const auto make_au = [&](bool residual) {
-            Bytes body;
-            append_sets(body, {{2, 0, 6, residual}}, 24, false, {}, sample, xll_code, 512);
-            const auto xll = xll_frame(body, 1, false, 9);
-            const auto hd = wrap_xll(xll, 2, 24, true, true, 512, true, 0, xll_code, reference_clock);
-            auto au = core(192, false, 16, core_code);
-            au.insert(au.end(), hd.begin(), hd.end());
-            return au;
-        };
-        CoreDecoder reader{CoreDecoder::Output::xll};
-        const auto bed = reader.decode(make_au(false));
-        CHECK(bed && bed.profile == DtsPcmProfile::hd_ma && !bed.compatibility_fallback);
-        CHECK(bed.sample_rate == 2 * hz && bed.frames == 1024 && bed.channels == 2);
-        CHECK(bed.speakers == stereo && bed.pcm.size() == 2048);
-        for (unsigned i = 0; i < bed.frames; ++i)
-            for (unsigned ch = 0; ch < 2; ++ch)
-                CHECK(bed.pcm[2 * i + ch] * 0x1p23 == sample(ch, i));
+        for (const bool upper : {false, true}) {
+            const unsigned code = xll_code + upper;
+            const auto make_au = [&](bool residual) {
+                Bytes body;
+                append_sets(body, {{2, 0, 6, residual}}, 24, false, {}, sample, code, 512);
+                if (upper) add_upper_band(body);
+                const auto xll = xll_frame(body, 1, false, 9);
+                const auto hd = wrap_xll(xll, 2, 24, true, true, 512, true, 0, code, reference_clock);
+                auto au = core(192, false, 16, core_code);
+                au.insert(au.end(), hd.begin(), hd.end());
+                return au;
+            };
+            const auto verify_bed = [&](const DtsPcmResult& bed) {
+                CHECK(bed && bed.profile == DtsPcmProfile::hd_ma && !bed.compatibility_fallback);
+                CHECK(bed.sample_rate == hz * (upper ? 4 : 2) && bed.frames == (upper ? 2048u : 1024u));
+                CHECK(bed.channels == 2 && bed.speakers == stereo && bed.pcm.size() == 2 * bed.frames);
+            };
+            CoreDecoder reader{CoreDecoder::Output::xll};
+            const auto bed = reader.decode(make_au(false));
+            verify_bed(bed);
+            CHECK(fingerprint(bed) == (upper ? UINT64_C(0x0c9ef6e072ef20f7) : UINT64_C(0xd11be0a32c5c0f25)));
+            if (!upper)
+                for (unsigned i = 0; i < bed.frames; ++i)
+                    for (unsigned ch = 0; ch < 2; ++ch)
+                        CHECK(bed.pcm[2 * i + ch] * 0x1p23 == sample(ch, i));
 
-        const auto next = reader.decode(make_au(true));
-#ifdef OOA_HAVE_DTS_X96
-        if (hz == 48000) {
-            // DCA reference in signed 24-bit units after the independent AU.
-            CHECK(next && next.sample_rate == 96000 && next.frames == 1024 && next.pcm.size() == 2048);
-            // A split common header gives no band rate during preroll.
-            // The ExSS clock must still warm the 64-band Core synthesis.
             const auto whole = make_au(true);
+            const auto next = reader.decode(whole);
+#ifdef OOA_HAVE_DTS_X96
+            verify_bed(next);
+            CHECK(fingerprint(next) == (upper ? UINT64_C(0xf31bb4dfa1dbc42a) : UINT64_C(0xe75a160876a13cc5)));
+            const unsigned mid = next.frames / 2;
+            CHECK(next.pcm[0] * 0x1p23 == (upper ? 8148 : 772737));
+            CHECK(next.pcm[2 * (mid - 1)] * 0x1p23 == (upper ? 1000800 : 808429));
+            CHECK(next.pcm[2 * mid] * 0x1p23 == (upper ? 990872 : 773249));
+            CHECK(next.pcm[2 * (next.frames - 1)] * 0x1p23 == (upper ? 999995 : 807917));
+            for (unsigned i = 0; i < next.frames; ++i)
+                CHECK(next.pcm[2 * i + 1] == bed.pcm[2 * i + 1]);
+
+            // A sync word alone gives no band rate. During preroll use
+            // the ExSS clock to warm the same 64-band Core synthesis.
             const auto data = pbr::payload(whole), low = pbr::carrier(whole);
-            const auto start = pbr::packet(low, data.first(4), {.channels=2, .delay=1, .rate_code=13});
+            const auto start = pbr::packet(low, data.first(4), {.channels=2, .delay=1, .rate_code=code,
+                                                               .reference_clock=reference_clock});
             const auto rest = pbr::packet(low, data.subspan(4), {.static_fields=false, .sync=false});
             CoreDecoder delayed{CoreDecoder::Output::xll};
             CHECK(!delayed.decode(start));
             delayed.reset();
             CHECK(delayed.decode(start, true));
-            CHECK(delayed.decode(rest).pcm == next.pcm);
-            CHECK(next.pcm[0] * 0x1p23 == 772737 && next.pcm[2 * 511] * 0x1p23 == 808429);
-            CHECK(next.pcm[2 * 512] * 0x1p23 == 773249 && next.pcm[2 * 1023] * 0x1p23 == 807917);
-            for (unsigned i = 0; i < next.frames; ++i)
-                CHECK(next.pcm[2 * i + 1] == bed.pcm[2 * i + 1]);
-            continue;
-        }
+            const auto resumed = delayed.decode(rest);
+            verify_bed(resumed);
+            CHECK(resumed.pcm == next.pcm);
+#else
+            CHECK(!next && next.failure == DtsDecodeFailure::unsupported && next.pcm.empty());
 #endif
-        CHECK(!next && next.failure == DtsDecodeFailure::unsupported && next.pcm.empty());
+        }
     }
 }
 

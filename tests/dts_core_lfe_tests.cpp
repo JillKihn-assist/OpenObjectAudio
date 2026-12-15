@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/core_lfe.hpp"
+#ifdef OOA_HAVE_DTS_HRA
+#include "../src/dts/core.hpp"
+#include "fixtures/dts_xxch.hpp"
+#endif
 
 #include <ooa_dts_tables.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -42,6 +48,22 @@ void check_lfe(unsigned mode, unsigned spacing, const std::array<double, 512>& f
             reference[i * spacing + j] += input[i] * filter[j];
     for (unsigned i = 0; i < pcm.size(); ++i)
         CHECK(pcm[i] == static_cast<std::int32_t>(std::clamp(reference[i], -8388608.0, 8388607.0)));
+#ifdef OOA_HAVE_DTS_VQ
+    if (mode == 1) {
+        CoreLfe high;
+        std::array<std::int32_t, samples * 2> doubled{};
+        std::int32_t previous{};
+        for (unsigned i = 0; i < frames; ++i) {
+            high.synthesize96(std::span(input).subspan(i * count, count), doubled);
+            for (unsigned j = 0; j < samples; ++j) {
+                const auto current = pcm[i * samples + j];
+                CHECK(doubled[2 * j] == std::floor((3 * previous + current) * .25 + .5));
+                CHECK(doubled[2 * j + 1] == std::floor((previous + 3 * current) * .25 + .5));
+                previous = current;
+            }
+        }
+    }
+#endif
 }
 
 #ifdef OOA_HAVE_DTS_VQ
@@ -76,6 +98,62 @@ void double_rate_reference() {
     CHECK(continuous == pcm);
 }
 #endif
+
+#ifdef OOA_HAVE_DTS_HRA
+// Five silent full-band channels, two LFF=1 values per 256 samples.
+// The second AU starts while the first pulse is still being synthesized.
+dts_fixture::Bytes lfe_packet(unsigned frame, dts_fixture::XxchLayer layer) {
+    using namespace dts_fixture;
+    constexpr int values[][4]{{0, 40, -40, 0}, {12, 18, 43, -74}, {0, 0, 0, 0}};
+    Bits b;
+    b.put(32, 0x7ffe8001); b.put(7, 0x7e); b.put(7, 15); b.put(14, 191);
+    b.put(6, 9); b.put(4, 13); b.put(5, 29);
+    b.put(10, 0); b.put(2, 1); b.put(2, 1); b.put(4, 7); b.put(11, 0);
+    b.put(4, 1); b.put(3, 4); b.put(25, 0);
+    for (unsigned i = 0; i < 5; ++i) b.put(5, 1);
+    b.put(25, 0);
+    for (unsigned i = 0; i < 10; ++i) b.put(3, 6);
+    for (unsigned i = 0; i < 5; ++i) b.put(24, 0xffffff);
+    for (unsigned sf = 0; sf < 2; ++sf) {
+        b.put(15, 0);
+        for (unsigned i = 0; i < 5; ++i) b.put(10, 0);
+        for (unsigned i = 0; i < 2; ++i) b.put(8, static_cast<unsigned>(values[frame][2 * sf + i]));
+        b.put(8, 90); b.put(16, 0xffff);
+    }
+    b.data.resize(192);
+    const auto exss = xxch_exss(false, xxch({.embedded = false}), layer);
+    b.data.insert(b.data.end(), exss.begin(), exss.end());
+    return b.data;
+}
+
+void extension_lfe() {
+    using namespace dts_fixture;
+    // FFmpeg 9.1 scalar float output in Q23 units. Core truncates to
+    // integer samples before doubling, so allow the endpoint rounding.
+    constexpr struct { unsigned index; double single, doubled; } measured[]{
+        {128, 83.52, 20.88}, {325, 76795.61, 76295.10}, {511, -82822.09, -82347.45},
+        {512, -83402.80, -82967.27}, {749, 37969.82, 37735.46}, {1024, 80653.89, 81717.63},
+        {1132, -152055.91, -150941.03}, {1390, -279.72, -298.89}};
+    for (const auto rate : {44100u, 48000u}) {
+        for (const auto layer : {XxchLayer::xbr, XxchLayer::x96}) {
+            const unsigned factor = layer == XxchLayer::x96 ? 2 : 1;
+            CoreDecoder decoder(CoreDecoder::Output::hra);
+            for (unsigned i = 0; i < 3; ++i) {
+                auto bytes = lfe_packet(i, layer);
+                if (rate == 44100) bytes = clock_44100(std::move(bytes));
+                const auto frame = decoder.decode(bytes);
+                CHECK(frame && frame.channels == 8 && frame.speakers.at(3) == ooa::SpeakerRole::lfe);
+                CHECK(frame.frames == 512 * factor && frame.sample_rate == rate * factor);
+                for (const auto& row : measured) {
+                    if (row.index / 512 != i) continue;
+                    const double value = frame.pcm.at(row.index % 512 * factor * 8 + 3) * 0x1p23;
+                    CHECK(std::abs(value - (factor == 2 ? row.doubled : row.single)) < 1.6);
+                }
+            }
+        }
+    }
+}
+#endif
 } // namespace
 
 int main() {
@@ -83,5 +161,8 @@ int main() {
     check_lfe(2, 64, ooa::dts::tables::lfe64, 1438721);
 #ifdef OOA_HAVE_DTS_VQ
     double_rate_reference();
+#endif
+#ifdef OOA_HAVE_DTS_HRA
+    extension_lfe();
 #endif
 }

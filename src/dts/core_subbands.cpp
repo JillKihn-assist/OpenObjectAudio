@@ -354,7 +354,7 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
         using enum SpeakerRole;
         static constexpr SpeakerRole order[]{centre, front_left, front_right, side_left, side_right,
                                               rear_left, rear_right};
-        if (mode != 9 || frame.lfe == 1 ||
+        if (mode != 9 ||
             (embedded_xxch ? !frame.extension_present || frame.extension_id != 6 || !external.xxch.empty()
                            : frame.extension_present))
             throw "unsupported_dts_xxch_carrier"sv;

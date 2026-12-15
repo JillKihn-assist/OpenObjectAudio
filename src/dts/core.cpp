@@ -117,13 +117,22 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         if (const auto error = bed_.select(unit, exss); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
     }
+    // §8.2.5. The low band of a two-band XLL frame has half the output
+    // rate. Use the ExSS clock even when a split header is still pending,
+    // so preroll and independent AUs advance the same synthesis history.
+    bool doubled_reference = false;
+#ifdef OOA_HAVE_DTS_X96
+    if (bed && frame.sample_rate >= 32000) {
+        const auto rate = bed_.layout().rate;
+        doubled_reference = rate == 2 * frame.sample_rate || rate == 4 * frame.sample_rate;
+    }
+#endif
     const bool waiting = bed_.waiting();
     if (waiting) {
         if (output_ == Output::fixed_heights && !preroll)
             throw std::string_view("unsupported_dts_fixed_heights_require_xll_preroll");
         if (bed_.layout().rate != frame.sample_rate &&
-            !(preroll && output_ == Output::xll && frame.sample_rate == 48000 &&
-              (bed_.layout().rate == 96000 || bed_.layout().rate == 192000)))
+            !(preroll && output_ == Output::xll && doubled_reference))
             throw std::string_view("unsupported_dts_xll_delay_rate_change");
         unfold_ = {};
     }
@@ -135,8 +144,8 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
     const bool use_external = (hra && unit.has_hd()) || (output_ == Output::x96 &&
         (asset.component_mask & static_cast<unsigned>(DtsHdComponentKind::x96)));
     CoreExtensions external;
-    if ((hra || output_ == Output::x96) && (frame.sample_rate != 48000 || frame.lfe == 1))
-        throw std::string_view("unsupported_dts_extension_clock_or_lfe");
+    if ((hra || output_ == Output::x96) && frame.sample_rate != 44100 && frame.sample_rate != 48000)
+        throw std::string_view("unsupported_dts_extension_clock");
     if (use_external) {
         if (const auto error = configure_hd(unit, extension_layout_); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
@@ -161,16 +170,7 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         extension = CoreExtension::xch;
     // The XLL difference uses the interpolated Core before the lossy
     // X96 correction. Apply that correction in 96/24 and HRA playback.
-    bool double_rate = extension == CoreExtension::x96;
-#ifdef OOA_HAVE_DTS_X96
-    // Independent channels need no reference. For other clocks add_core
-    // rejects an actual residual when its plane length differs.
-    if (bed && frame.sample_rate == 48000) {
-        // During explicit preroll even the common header may be split.
-        // Both supported 96 and 192 kHz layouts use a 96 kHz low band.
-        double_rate = waiting ? bed_.layout().rate > 48000 : asset.xll.band_rate == 96000;
-    }
-#endif
+    const bool double_rate = extension == CoreExtension::x96 || doubled_reference;
     const auto rate = frame.sample_rate * (double_rate ? 2 : 1);
     const auto frames = frame.samples * (double_rate ? 2 : 1);
     if (rate_ && (mode_ != frame.audio_mode || rate_ != rate || lff_ != frame.lfe || extension_ != extension))
@@ -218,14 +218,18 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
     const bool xch = roles.back() == back_centre && roles.size() == 6;
     if (bands.sum_surround) sum_difference(planes, frame.audio_mode == 9 ? 3 : 2);
     if ((!bed || waiting) && xch && bands.es) remove_back_centre(std::span(planes).last<3>());
-    // At the Core rate, synthesize and reference advance the same
-    // history of raw LFE samples once each AU.
-    const bool fixed_lfe = (bed && !waiting) || double_rate || hra;
-    if (lff_ && !fixed_lfe) {
+    // XLL needs a matching fixed reference. Lossy HRA can also use
+    // the 128x Core FIR, with a further 2x stage for X96.
+    const bool core_lfe = !double_rate && (!bed || waiting) && (!hra || lff_ == 1);
+    if (lff_ && core_lfe) {
         planes.push_back({lfe, std::vector<std::int32_t>(frame.samples)});
         lfe_.synthesize(bands.lfe, lff_, planes.back().samples);
     }
 #ifdef OOA_HAVE_DTS_VQ
+    else if (lff_ == 1 && !bed) {
+        planes.push_back({lfe, std::vector<std::int32_t>(frames)});
+        lfe_.synthesize96(bands.lfe, planes.back().samples);
+    }
     // Keep the XLL reference warm even when this AU codes LFE independently.
     else if (lff_ == 2) {
         planes.push_back({lfe, std::vector<std::int32_t>(frames)});
