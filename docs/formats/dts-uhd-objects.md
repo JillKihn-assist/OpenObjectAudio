@@ -34,7 +34,14 @@ ooa render film.mp4 --stream 1 --dts-uhd-presentation 1 --target 5.1 --output se
 
 [§4.5.4](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=34) 和[表 6-16](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=57)规定了依赖关系。每个节目使用自身声明的低索引依赖集。依赖项可沿用默认对象，也可由节目提供显式掩码。掩码的低位对应当前帧第一个打包的对象或组。按[表 7-2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=69)先替换活动标志，再展开组。全零掩码关闭本次列出的所有对象和组。预测帧可继承掩码，打包顺序变化后按新顺序对应各位。省略的静态对象保留上次活动状态。
 
-每个参与的 AP 有独立的元数据历史。当前每帧每个参与 AP 支持一个 `0x01` 块，静态项可在预测帧中省略。多个 AP 的块可任意排列。校验完成后，场景解码跳过空块、后处理块、保留块以及其他节目的对象载荷。单个已选 AP 需要多块联合描述时返回 `unsupported_dts_uhd_split_presentation`。后处理块仍可从 C++ 帧目录读取。
+## 同一呈现的多个元数据块
+
+[§4.3.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=29) 概述了每个 AP 对应一个同类型块的常规组织方式。[§6.3.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=47) 另列出单块容量不足时的分块情形，允许各块任意排列。OOA 按后者处理每帧同一 AP 的多个 `0x01` 块。以下规则描述当前实现的兼容范围。
+
+- 每个块单独校验长度和可选 CRC。对象和组以码流 ID 识别。解码器合并本帧该 AP 的全部定义后，再继承静态项、注销消失的动态项。块次序和块数可变。同一帧内重复定义同一 ID 会报错。
+- [§7.3.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=69) 将显式掩码应用于当前块的 ID 列表。OOA 对每个块从最低位开始，按该块的打包顺序读位。每个可选 AP 的同步块都携带增益标志，所有块的四档表须一致。冲突时返回 `unsupported_dts_uhd_conflicting_scales`。
+- [§7.3.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=70) 要求同一组及其成员属于同一块，成员先于组定义。解码器保留静态组在原有层次中的优先级，并在展开前核对嵌套成员归属。当前帧跨块引用返回 `invalid_dts_uhd_group_reference`。若分块后新引用的静态项已省略，且缺少同块归属证据，返回 `unsupported_dts_uhd_group_partition`。
+- 空块、保留块和后处理块由目录保留，场景解码只使用对象元数据。类型 7 的自动位宽判断覆盖同一 AP 的全部参与块。
 
 ## MP4 和分片 MP4
 
@@ -122,7 +129,13 @@ ooa render film.mp4 --stream 1 --dts-object 255 --target binaural --ranges range
 
 `--dts-object` 隐含 `--dts-uhd`，可重复指定 1 至 32 个不同的 ID。省略时沿用码流默认值。显式选择按 [TS 103 491 §6.3.6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=48) 和 [§7.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=69) 先替换默认活动标志，再展开所选组。单独指定对象可直接启用它。同时选中组与成员时，组内的 0 位仍能关闭成员。输入报告中的 `dts_object_ids` 记录请求值。
 
-`--dts-object` 可跨 AP 选择对象或组，与 `--dts-uhd-presentation` 互斥。多 AP 时按[§6.3.6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=49)检查每个 AP 的 ID 列表。已解码的 AP 保留预测历史，跳过的 AP 仅贡献该帧列出的 ID。若某个已跳过的 AP 在预测帧中首次匹配，缺少其同步历史，返回 `unsupported_dts_uhd_late_presentation`。按 ID 选择时场景保留整条流的解码波形。选项对整个读取器生效，适用于裸流、普通 MP4 和分片 MP4。各帧按 ID 匹配，缺席的 ID 在该帧没有贡献。最终没有活动对象时，场景保留原始信号、样本数和时间位置，双耳渲染器按原有滤波历史处理尾音。已登记但未启用的对象仍须具有合法的波形引用。
+`--dts-object` 可跨 AP 选择对象或组，与 `--dts-uhd-presentation` 互斥。选项对整个读取器生效，适用于裸流、普通 MP4 和分片 MP4。按 ID 选择保留所有解码波形和时间位置。缺席的 ID 在该帧没有贡献，双耳滤波尾音照常延续。
+
+### 在预测帧中首次匹配
+
+按[§6.3.6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=49) 和 [§6.4.12.4](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=60)，目标 ID 可能在同步帧之后首次出现。多 AP 读取器为各 AP 保留当前预测状态和同步增益表。首次命中之前，目录只列出当帧传输的 ID，混音跳过该 AP。命中时可直接使用之前更新的位置、增益、平滑系数与静态组成员。目标消失后再次登记时，以新的波形绑定为准。克隆保留这些状态，遇同步帧重新建立。
+
+若某个 AP 的预测状态因未支持的载荷而缺失，仅在请求实际需要它时返回 `unsupported_dts_uhd_late_presentation`。同一 AP 分块时，显式选择可跳过与目标及组依赖无关、存在未支持语法的对象载荷。跳过的块仍参与增益表检查与 ID 目录。此后若新块把所需对象和缺失预测历史的 ID 合并，读取器返回 `unsupported_dts_uhd_object_history`，从下一个同步帧可重新读取。
 
 ## 单声道多点对象
 
@@ -190,6 +203,8 @@ ooa render input.dtsuhd --dts-source-index count --dts-object 7 --target 5.1 -o 
 
 ## 验证范围
 
+- [分块样本](../../tests/fixtures/dts_uhd_metadata_parts.hpp)首帧的两个对象块合计 32,854 字节。对照流保留相同对象和波形，省略逐对象扩展后装入一个块。两种输入在默认播放、单对象与双对象选择下的 5.1 PCM 逐样本相同。[对象组测试](../../tests/dts_uhd_groups_tests.cpp)还覆盖块重排、嵌套组、共享优先级和 ID 重用。
+- [预测帧样本](../../tests/fixtures/dts_uhd_late.hpp)从第 3 帧起引入对象和组，第 5 帧注销，第 6 帧重新登记。测试核对增益启用时间、组成员运动、分片输入和检查点恢复。两个样本均由测试程序生成，分块解释仍需独立厂商码流对照。
 - [三呈现自写样本](../../tests/fixtures/dts_uhd_presentations.hpp)使用 48 kHz、两个节目、三份元数据和两条 XLL 波形。[宿主测试](../../tests/dts_uhd_host_tests.c)核对信号归属、掩码更新和克隆。[CLI](../../tests/dts_cli.py)逐样本核对 5.1 方位与幅度，[区间测试](../../tests/dts_seek_cli.py)比较分段和连续渲染。厂商参考解码器及发行码流的验证仍待补齐。
 
 - [随机访问测试](../../tests/dts_seek_cli.py) 按顺序导出结果逐字节核对裸流、普通与分片 MP4 的范围请求，包括预测帧、跨编辑段、双耳延迟、尾端、重复请求和显式对象选择。

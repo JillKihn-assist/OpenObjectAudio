@@ -298,7 +298,7 @@ if library.can_select_dts_uhd_presentation():
                 print(meta.uhd_presentation_index, meta.uhd_presentation_indices, meta.active_ids)
 ```
 
-按 AP 读取时，`available_ids` 包含所选 AP 及其依赖项中的对象和组，包括当前关闭的成员。场景仅交付这些 AP 引用的波形。显式指定 `object_ids` 时，`available_ids` 覆盖已解码 AP 的继承项和各 AP 当前打包的 ID，场景保留全部波形。[跨 AP 选择边界](formats/dts-uhd-objects.md#选择对象和组)也适用于 Python。两种选择互斥，均可配合 `uhd_source_index` 和 `uhd_scale` 使用，`reset()` 与 `clone()` 均保留选择。
+按 AP 读取时，`available_ids` 包含所选 AP 及其依赖项中的对象和组，包括当前关闭的成员。场景仅交付这些 AP 引用的波形。显式指定 `object_ids` 时，`available_ids` 覆盖已解码 AP 的继承项和各 AP 当前打包的 ID，场景保留全部波形。首次匹配可发生在[预测帧](formats/dts-uhd-objects.md#在预测帧中首次匹配)。在此之前的 AP 和跳过的对象块仅报告当前打包的 ID。两种选择互斥，均可配合 `uhd_source_index` 和 `uhd_scale` 使用，`reset()` 与 `clone()` 均保留选择。
 
 `library.can_select_dts_uhd_presentation()` 与 `library.capability_report()["dts_uhd_presentation_selection"]` 一致。旧版 DTS-UHD 库仍可读取单呈现码流，显式传入序号会抛出 `ooa.CapabilityError`。序号接受 0 至 31 的整数，类型错误（含 `bool`）抛出 `TypeError`，越界或与 `object_ids` 同时指定抛出 `ValueError`。若码流缺少对应的可选 AP，读取时抛出 `ooa.Error`（`unsupported`）。
 

@@ -269,7 +269,7 @@ ooa_status status = api.dts_create(&cfg, &reader);
 ```
 
 - 显式列表包含 1 至 32 个不同的 ID，0–223 为对象，224–255 为组。默认选择省略 `OOA_DTS_SELECT_OBJECTS`，计数为零。显式选择须提供完整的 `object_ids` 数组字段。旧库遇到选择标志返回 `OOA_UNSUPPORTED`。
-- `dts_frame_info` 在 `available_ids` 和 `active_ids` 中分别报告本帧可选与生效的 ID，含组及已解码 AP 的继承项。按 ID 选择时，跳过的 AP 仅列出当前打包的 ID。对 ID `n`，用 `(words[n / 32] >> (n % 32)) & 1u` 读位。读取前核对 `written_size` 覆盖相应的整个数组。`OOA_DTS_AUTO` 和 `OOA_DTS_COMPATIBILITY_BED` 的两个位集均为零。
+- `dts_frame_info` 在 `available_ids` 和 `active_ids` 中分别报告本帧可选与生效的 ID，含组及已解码 AP 的继承项。按 ID 选择时，首次参与前的 AP 和跳过的块仅列出当前打包的 ID。可在[预测帧中首次匹配](formats/dts-uhd-objects.md#在预测帧中首次匹配)，并继承此前的组成员与同步增益。对 ID `n`，用 `(words[n / 32] >> (n % 32)) & 1u` 读位。读取前核对 `written_size` 覆盖相应的整个数组。`OOA_DTS_AUTO` 和 `OOA_DTS_COMPATIBILITY_BED` 的两个位集均为零。
 - 读取器复制选择列表，`dts_reset` 和 `dts_clone` 保留选择。使用另一组 ID 时从同步帧建立新读取器与渲染历史。`DtsUhdSeekIndex` 的第四个参数为 ID 序列，索引和所有检查点共用该选择。详见[组展开顺序与输出规则](formats/dts-uhd-objects.md#选择对象和组)。
 
 ### DTS-UHD 点索引位宽
