@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 43u
+#define OOA_ABI_MINOR 44u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1592,6 +1592,11 @@ typedef struct {
    programme selection check abi_minor >= 42 and the requested native
    decoder capability. In queries this bit retains OOA_POINT_LAYOUT_MIXES. */
 #define OOA_DTS_SELECT_EXSS_PRESENTATION UINT32_C(0x40000000)
+/* ABI 1.44. Reader configuration only. Combine with
+   OOA_DTS_SELECT_EXSS_PRESENTATION for OOA_DTS_NATIVE_EXSS_MIX_V1.
+   Check abi_minor >= 44 and the native Core decoder capability.
+   Capability queries keep the OOA_LAYOUT_MIX_SMOOTHING meaning. */
+#define OOA_DTS_EXSS_MIX_DRC_PERCENT UINT32_C(0x20000000)
 /* One adjustment per distinct object ID (0..223). All values are finite.
    gain_db in [-200,12], with -200 denoting mute. Deltas in [-180,180]
    degrees, positive left and up. At each active occurrence, a request
@@ -1641,12 +1646,22 @@ typedef struct {
        multi-asset mix. Keep object_count zero. The programme
        survives reset. A clone also retains the bound logical asset ID. */
     uint32_t exss_presentation;
+    /* ABI 1.44. Requested pre-mix dynamic range compression, 0..100.
+       Without OOA_DTS_EXSS_MIX_DRC_PERCENT the default is 100 and
+       this field is ignored, including padding in older clients. */
+    uint32_t exss_mix_drc_percent;
 } ooa_dts_config;
 /* Explicit programme selection, including the 1.24 Express selector.
    asset is the logical asset index, independent of descriptor order. */
 typedef struct {
     uint32_t present, presentation, asset;
 } ooa_dts_exss_selection;
+/* ABI 1.44. Asset IDs that supplied compression codes for this AU.
+   rev2_mask is a subset of asset_mask. custom_mask identifies the
+   mixing stages supplying a common code for both inputs. */
+typedef struct {
+    uint32_t requested_percent, asset_mask, rev2_mask, custom_mask;
+} ooa_dts_exss_drc;
 /* ABI 1.29. Reference monitoring environment (TS 103 491 §7.8.3).
    Values are metres (3..18), degrees (30..180) and Table 7-17 index
    (0 flat, 1 scope, 2 HDTV, 3 full). A zero radius marks an empty entry. */
@@ -1779,6 +1794,8 @@ typedef struct {
        contributing asset. exss.asset is the lowest active ID. Check
        abi_minor and written_size: this may occupy old tail padding. */
     uint32_t exss_asset_mask;
+    /* ABI 1.44. OOA_DTS_EXSS_MIX only. Check written_size for the whole group. */
+    ooa_dts_exss_drc exss_drc;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.

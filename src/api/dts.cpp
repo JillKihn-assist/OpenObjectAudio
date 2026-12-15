@@ -31,7 +31,7 @@ struct ooa_dts_reader {
                    std::span<const ooa::DtsUhdAdjustment> adjustments)
         : packets(c.input_mode == OOA_ACCESS_UNIT), epoch(c.epoch), origin(c.source_byte_offset), sample(c.start_sample) {
         std::optional<unsigned> programme;
-        if (c.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION) programme = c.exss_presentation;
+        if (c.required_flags & OOA_DTS_SELECT_EXSS_PRESENTATION) programme = c.exss_presentation;
         if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) programme = c.express_presentation;
 #ifdef OOA_HAVE_DTS_CORE
         const auto select_core = [&](ooa::dts::CoreDecoder::Output output) {
@@ -81,7 +81,9 @@ struct ooa_dts_reader {
 #endif
 #ifdef OOA_HAVE_DTS_CORE
         case OOA_DTS_NATIVE_CORE_V1: select_core(ooa::dts::CoreDecoder::Output::core); break;
-        case OOA_DTS_NATIVE_EXSS_MIX_V1: mix.emplace(*programme); break;
+        case OOA_DTS_NATIVE_EXSS_MIX_V1:
+            mix.emplace(*programme, c.required_flags & OOA_DTS_EXSS_MIX_DRC_PERCENT ? c.exss_mix_drc_percent : 100);
+            break;
         case OOA_DTS_NATIVE_MONO_A_V1: select_core(ooa::dts::CoreDecoder::Output::mono_a); break;
         case OOA_DTS_NATIVE_MONO_B_V1: select_core(ooa::dts::CoreDecoder::Output::mono_b); break;
         case OOA_DTS_NATIVE_XLL_CORE_V1: select_core(ooa::dts::CoreDecoder::Output::xll); break;
@@ -423,7 +425,11 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
     metadata.core_padding_samples = pcm.core_padding_samples;
     metadata.exss = r.exss_selection();
 #ifdef OOA_HAVE_DTS_CORE
-    if (r.mix) metadata.exss_asset_mask = r.mix->asset_mask();
+    if (r.mix) {
+        metadata.exss_asset_mask = r.mix->asset_mask();
+        const auto& drc = r.mix->drc_report();
+        metadata.exss_drc = {drc.requested_percent, drc.asset_mask, drc.rev2_mask, drc.custom_mask};
+    }
 #endif
     metadata.standard_heights = pcm.standard_heights;
     metadata.compatibility_fallback = pcm.compatibility_fallback;
@@ -575,11 +581,17 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
             if (c.struct_size < OOA_END_FIELD(ooa_dts_config, uhd_presentation)) return OOA_ABI_MISMATCH;
             if (c.uhd_presentation >= 32) return OOA_INVALID_ARGUMENT;
         }
-    } else if (c.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION) {
+    } else if (c.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION ||
+               (c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 &&
+                c.required_flags == (OOA_DTS_SELECT_EXSS_PRESENTATION | OOA_DTS_EXSS_MIX_DRC_PERCENT))) {
         if (c.presentation < OOA_DTS_NATIVE_CORE_V1 || c.presentation == OOA_DTS_NATIVE_ACE_V1)
             return OOA_UNSUPPORTED;
         if (c.struct_size < OOA_END_FIELD(ooa_dts_config, exss_presentation)) return OOA_ABI_MISMATCH;
         if (c.exss_presentation >= 8) return OOA_INVALID_ARGUMENT;
+        if (c.required_flags & OOA_DTS_EXSS_MIX_DRC_PERCENT) {
+            if (c.struct_size < OOA_END_FIELD(ooa_dts_config, exss_mix_drc_percent)) return OOA_ABI_MISMATCH;
+            if (c.exss_mix_drc_percent > 100) return OOA_INVALID_ARGUMENT;
+        }
     } else if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) {
         if (!express) return OOA_UNSUPPORTED;
         if (c.struct_size < OOA_END_FIELD(ooa_dts_config, express_presentation)) return OOA_ABI_MISMATCH;

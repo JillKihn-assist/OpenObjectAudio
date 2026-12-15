@@ -208,6 +208,8 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     if (rate_ && (mode_ != frame.audio_mode || rate_ != rate || lff_ != frame.lfe || extension_ != extension))
         return {.error = "DTS Core configuration changed, reset required", .failure = Failure::unsupported};
     const auto bands = subbands_.decode(frame, extension, external);
+    drc_ = bands.drc;
+    es_downmix_index_ = bands.es_downmix_index;
     const auto roles = bands.roles;
     if ((use_external || core_asset) &&
         (extension_layout_.rate != rate || !extension_layout_.matches(unit, frames, rate) ||

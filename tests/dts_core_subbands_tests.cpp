@@ -71,7 +71,7 @@ void pairs(bool surround) {
 // One 512-sample subframe, two groups. C12 encodes allocations 1
 // and 2. SA129 carries scale deltas +46, +1 across the transient, -2
 // for the next band. Each group ends with a separate DSYNC.
-Bytes transient(unsigned block = 312, unsigned transition = 1) {
+Bytes transient(unsigned block = 312, unsigned transition = 1, unsigned range = 127) {
     Bits b;
     b.put(32, 0x7ffe8001); b.put(7, 0x7f); b.put(7, 15); b.put(14, 95);
     b.put(6, 0); b.put(4, 13); b.put(5, 29);
@@ -89,7 +89,7 @@ Bytes transient(unsigned block = 312, unsigned transition = 1) {
     else b.put(3, 0b110);
     b.put(1, 0);
     b.put(14, 15061); b.put(3, 6); b.put(4, 15); // SA129
-    b.put(8, 127); b.put(16, 0xbeef); // RANGE, SICRC
+    b.put(8, range); b.put(16, 0xbeef); // RANGE, SICRC
     for (unsigned i = 0; i < 2; ++i) {
         b.put(4, 0b1011); b.put(6, 0); // A3 (+1, -1, six zeros)
         b.put(10, 553); b.put(10, block); // V5 (+1, -2, 0, +2), then silence
@@ -97,6 +97,85 @@ Bytes transient(unsigned block = 312, unsigned transition = 1) {
     }
     b.data.resize(96);
     return b.data;
+}
+
+// The size starts immediately after the sync word and includes the CRC.
+Bytes rev2(std::initializer_list<unsigned> broadcast, unsigned scale = 0) {
+    Bits b;
+    b.put(32, 0x7004c070);
+    b.put(7, static_cast<unsigned>(broadcast.size()) + 2 + (scale != 0));
+    b.put(1, scale != 0);
+    if (scale) b.put(8, scale);
+    for (auto byte : broadcast) b.put(8, byte);
+    b.crc(4);
+    return b.data;
+}
+
+void dynamic_range() {
+    // One RANGE applies to both 256-sample groups. Rev2 supplies two
+    // independent codes without changing the unscaled Core samples.
+    const auto legacy = transient(312, 1, 87);
+    const auto bands = decode(legacy);
+    CHECK(bands.drc.revision == 0 && bands.drc.count == 2);
+    CHECK(bands.drc.codes[0] == 87 && bands.drc.codes[1] == 87);
+    const auto chunk = rev2({0xe2, 0, 255, 0x40}, 192); // DRC v1 plus dialnorm.
+    auto with_aux = legacy;
+    std::ranges::copy(chunk, with_aux.begin() + 64);
+    dts::CoreDecoder reader;
+    const auto plain = dts::CoreDecoder{}.decode(legacy);
+    CHECK(plain && reader.decode(with_aux).pcm == plain.pcm);
+    CHECK(reader.drc().revision == 1 && reader.drc().count == 2);
+    CHECK(reader.drc().codes[0] == 0 && reader.drc().codes[1] == 255);
+    CHECK(reader.es_downmix_index() == 192);
+    CHECK(reader.decode(legacy) && reader.drc().revision == 0 && !reader.es_downmix_index());
+    reader.reset();
+    CHECK(!reader.drc().count && !reader.es_downmix_index());
+
+    // Corrupt, misaligned, or undersized candidates must never supply gains.
+    with_aux[70] ^= 1;
+    const auto damaged = decode(with_aux);
+    CHECK(damaged.drc.codes == bands.drc.codes && !damaged.es_downmix_index);
+    for (const auto& candidate : {rev2({0xc2, 8}), rev2({0xe2, 8, 9}), rev2({0xc2, 8, 9}, 39)}) {
+        auto bad = legacy;
+        std::ranges::copy(candidate, bad.begin() + 64);
+        CHECK(decode(bad).drc.codes == bands.drc.codes);
+    }
+    std::ranges::copy(chunk, with_aux.begin() + 81);
+    CHECK(decode(with_aux).drc.revision == 0);
+    std::ranges::copy(rev2({0xc4, 8, 9}), with_aux.begin() + 84);
+    const auto future = decode(with_aux);
+    CHECK(future.drc.revision == 2 && !future.drc.count);
+    std::ranges::copy(rev2({}, 240), with_aux.begin() + 84);
+    const auto es = decode(with_aux);
+    CHECK(es.es_downmix_index == 240 && es.drc.codes == bands.drc.codes);
+
+    auto primary = dts_fixture::core(192, true);
+    std::ranges::copy(chunk, primary.begin() + 64); // Aligned alias in linear samples.
+    CHECK(!decode(primary).drc.count);
+    auto old_aux = dts_fixture::core();
+    old_aux[9] |= 2; // AUXF. Last DSYNC ends at bit 575. AUXCT = 16.
+    old_aux[72] = 16 << 3;
+    std::ranges::copy(chunk, old_aux.begin() + 80); // Inside the old auxiliary data.
+    CHECK(!decode(old_aux).drc.count);
+    std::ranges::copy(chunk, old_aux.begin() + 96);
+    CHECK(decode(old_aux).drc.count == 2);
+
+    auto extended = dts_fixture::core(320, true);
+    extended[10] |= 0x10;
+    Bits xch;
+    xch.put(32, 0x5a5a5a5a); xch.put(10, 127); xch.put(4, 1);
+    std::ranges::copy(xch.data, extended.begin() + 192);
+    std::ranges::copy(chunk, extended.begin() + 208);
+    CHECK(!decode(extended).drc.count); // Extension bytes belong to XCh.
+    std::ranges::copy(chunk, extended.begin() + 176);
+    CHECK(decode(extended).es_downmix_index == 192);
+
+    // Eight 256-sample periods, little-endian transport, no AUXF.
+    auto long_frame = dts_fixture::core(512, false, 13, 13, false, {64, 0});
+    std::ranges::copy(rev2({0xc2, 1, 2, 3, 4, 5, 6, 7, 8}), long_frame.begin() + 496);
+    for (std::size_t i = 0; i < long_frame.size(); i += 2) std::swap(long_frame[i], long_frame[i + 1]);
+    const auto long_drc = decode(long_frame).drc;
+    CHECK(long_drc.count == 8 && long_drc.codes[0] == 1 && long_drc.codes[7] == 8);
 }
 
 void huffman_and_blocks() {
@@ -267,6 +346,7 @@ int main() {
     pairs(false);
     pairs(true);
     huffman_and_blocks();
+    dynamic_range();
     intensity();
     vector_codebooks();
 }

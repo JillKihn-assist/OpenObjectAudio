@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Iterator
 
-from . import (ACCESS_UNIT, BYTE_STREAM, DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION,
-               DTS_SELECT_EXSS_PRESENTATION, DTS_SELECT_UHD_PRESENTATION, DTS_UHD_BED_MASK_ORDER,
-               DTS_UHD_NEW_POINTS, DTS_UHD_SCALES, DTS_UHD_SOURCE_INDICES, END, F64, I64, NEED_INPUT,
-               OK, OUT_HEADER, P, U32, U64,
+from . import (ACCESS_UNIT, BYTE_STREAM, DTS_EXSS_MIX_DRC_PERCENT, DTS_HD_EXPANDED_SOURCES,
+               DTS_SELECT_EXPRESS_PRESENTATION, DTS_SELECT_EXSS_PRESENTATION, DTS_SELECT_UHD_PRESENTATION,
+               DTS_UHD_BED_MASK_ORDER, DTS_UHD_NEW_POINTS, DTS_UHD_SCALES, DTS_UHD_SOURCE_INDICES,
+               END, F64, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
                Array, CapabilityError, ClosedError, Error, Speaker, SpeakerStruct, _decoder_diagnostic,
                signed, sized, speaker, unsigned)
 from .scene import NativeFrame, _has_field
@@ -54,7 +54,7 @@ class Config(C.Structure):
                 ("epoch", U64), ("start_sample", I64), ("source_byte_offset", U64),
                 ("object_count", U32), ("object_ids", C.c_uint8 * MAX_OBJECT_IDS), ("ace", AceOptions),
                 ("express_presentation", U32), ("uhd_presentation", U32), ("uhd_adjustments", Array),
-                ("exss_presentation", U32)]
+                ("exss_presentation", U32), ("exss_mix_drc_percent", U32)]
 
 
 class UhdStudio(C.Structure):
@@ -97,6 +97,10 @@ class ExssSelection(C.Structure):
     _fields_ = [("present", U32), ("presentation", U32), ("asset", U32)]
 
 
+class ExssDrcStruct(C.Structure):
+    _fields_ = [("requested_percent", U32), ("asset_mask", U32), ("rev2_mask", U32), ("custom_mask", U32)]
+
+
 class Info(C.Structure):
     _fields_ = OUT_HEADER + [("profile", U32), ("compatibility_fallback", U32),
                              ("standard_heights", U32), ("access_unit_bytes", U32),
@@ -109,7 +113,7 @@ class Info(C.Structure):
                              ("uhd_default_representation", U32), ("uhd_default_channel_mask", U32),
                              ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct),
                              ("core_padding_samples", U32), ("reserved_after_padding", U32), ("exss", ExssSelection),
-                             ("exss_asset_mask", U32)]
+                             ("exss_asset_mask", U32), ("exss_drc", ExssDrcStruct)]
 
 
 class AceInfo(C.Structure):
@@ -232,6 +236,15 @@ class DtsUhdPbr:
 
 
 @dataclass(frozen=True)
+class DtsExssDrc:
+    """Pre-mix dynamic range controls for one AU. Bit i denotes logical asset i."""
+    requested_percent: int
+    asset_mask: int   # Assets supplying their own DRC coefficients.
+    rev2_mask: int    # Subset using Rev2 coefficients.
+    custom_mask: int  # Mixing stages supplying a shared custom coefficient.
+
+
+@dataclass(frozen=True)
 class DtsInfo:
     """Backend profile and the actual presentation delivered for one access unit."""
     profile: str
@@ -265,6 +278,7 @@ class DtsInfo:
     exss_presentation: int | None = None  # Explicit ExSS 0 presentation index.
     exss_asset: int | None = None  # Lowest active logical ID, independent of descriptor order.
     exss_asset_mask: int | None = None  # For exss_mix, bit i denotes logical asset i.
+    exss_drc: DtsExssDrc | None = None
 
 
 def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
@@ -376,9 +390,13 @@ class DtsFrame(NativeFrame):
             static_metadata = _uhd_static_metadata(info.uhd_static_metadata)
         exss = info.exss if _has_field(info, "exss") and info.exss.present else None
         # The mask occupies ABI 1.42 tail padding on 64-bit hosts.
-        asset_mask = None
-        if profile == "exss_mix" and self.library.abi >= (1, 43) and _has_field(info, "exss_asset_mask"):
-            asset_mask = info.exss_asset_mask
+        asset_mask = drc = None
+        if profile == "exss_mix":
+            if self.library.abi >= (1, 43) and _has_field(info, "exss_asset_mask"):
+                asset_mask = info.exss_asset_mask
+            if self.library.abi >= (1, 44) and _has_field(info, "exss_drc"):
+                values = info.exss_drc
+                drc = DtsExssDrc(values.requested_percent, values.asset_mask, values.rev2_mask, values.custom_mask)
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual,
                        bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes,
@@ -389,7 +407,7 @@ class DtsFrame(NativeFrame):
                        uhd_pbr=pbr, core_padding_samples=info.core_padding_samples
                        if _has_field(info, "core_padding_samples") else 0,
                        exss_presentation=exss.presentation if exss is not None else None,
-                       exss_asset=exss.asset if exss is not None else None, exss_asset_mask=asset_mask)
+                       exss_asset=exss.asset if exss is not None else None, exss_asset_mask=asset_mask, exss_drc=drc)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -486,6 +504,9 @@ class DtsReader:
     ABI 1.43 adds native_exss_mix_v1 for programmes with multiple active
     assets. Supply exss_presentation even for programme zero. The result
     is one speaker bed with DtsInfo.exss_asset_mask identifying the inputs.
+    ABI 1.44 accepts exss_mix_drc_percent (integer 0..100) for that mix.
+    None uses the decoder default (100 on ABI 1.44). Zero disables pre-mix
+    DRC. DtsInfo.exss_drc identifies the controls used for this AU.
     While XLL is buffering, native_xll_core_v1 and native_hd_objects_v1
     can deliver a same-rate Core or ES bed with compatibility_fallback.
     Read the current frame's speakers. For fixed heights or a higher
@@ -515,7 +536,7 @@ class DtsReader:
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
                  ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
-                 exss_presentation: int | None = None,
+                 exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
                  uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
                  uhd_new_points: str = "strict", uhd_bed_order: str = "strict",
                  uhd_adjustments: Iterable[UhdAdjustment] | None = None):
@@ -541,6 +562,15 @@ class DtsReader:
                 raise ValueError("express_presentation requires a native Express presentation")
             config.express_presentation = unsigned("express_presentation", express_presentation, 3)
             config.required_flags = DTS_SELECT_EXPRESS_PRESENTATION
+        if exss_mix_drc_percent is not None:
+            if presentation != "native_exss_mix_v1":
+                raise ValueError("exss_mix_drc_percent requires presentation='native_exss_mix_v1'")
+            if not isinstance(exss_mix_drc_percent, int) or isinstance(exss_mix_drc_percent, bool):
+                raise TypeError("exss_mix_drc_percent must be an integer")
+            if not 0 <= exss_mix_drc_percent <= 100:
+                raise ValueError("exss_mix_drc_percent must be in 0..100")
+            config.required_flags |= DTS_EXSS_MIX_DRC_PERCENT
+            config.exss_mix_drc_percent = exss_mix_drc_percent
         if uhd_presentation is not None:
             if presentation != "uhd_objects":
                 raise ValueError("uhd_presentation requires presentation='uhd_objects'")
@@ -631,8 +661,11 @@ class DtsReader:
             if not library.can_decode_dts_native_ace():
                 raise CapabilityError(presentation)
         elif presentation == "native_exss_mix_v1":
-            if not library.can_decode_dts_native_exss_mix():
-                raise CapabilityError(presentation)
+            if exss_mix_drc_percent is None:
+                if not library.can_decode_dts_native_exss_mix():
+                    raise CapabilityError(presentation)
+            elif not library.can_set_dts_exss_mix_drc():
+                raise CapabilityError("dts_exss_mix_drc")
         elif presentation in NATIVE_PRESENTATIONS:
             if not library.can_decode_dts_native_core():
                 raise CapabilityError(presentation)

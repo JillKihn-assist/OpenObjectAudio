@@ -18,6 +18,8 @@ public:
                          std::optional<unsigned> presentation = {})
         : output_(output), selection_{presentation}, subbands_(coding) {}
     const ExssSelection& selection() const noexcept { return selection_; }
+    const DtsDrc& drc() const noexcept { return drc_; }
+    std::optional<unsigned> es_downmix_index() const noexcept { return es_downmix_index_; }
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
     [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll);
     bool waiting_for_xll() const noexcept { return bed_.waiting(); }
@@ -27,6 +29,8 @@ public:
 private:
     Output output_;
     ExssSelection selection_;
+    DtsDrc drc_{};
+    std::optional<unsigned> es_downmix_index_;
     CoreSubbands subbands_;
     std::vector<CoreSynthesis> filters_;
     std::vector<CoreSynthesis96> filters96_;

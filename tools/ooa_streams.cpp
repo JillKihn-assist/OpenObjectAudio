@@ -363,6 +363,17 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
         if (hd.mix_count) {
             std::cout << R"(,"mix_metadata":")" << (asset.mix.matrix ? "matrix" : asset.mix.direct ? "direct" : "absent")
                       << R"(","secondary_decoder":)" << (asset.mix.secondary ? "true" : "false");
+            if (asset.mix.matrix) {
+                std::cout << R"(,"mix_drc_mode":)" << asset.mix.drc_mode
+                          << (asset.mix.drc_mode == 3 ? R"(,"mix_drc_custom":)" : R"(,"mix_drc_limit":)")
+                          << asset.mix.drc_code;
+            }
+            if (asset.drc.count || asset.drc.revision) {
+                std::cout << R"(,"drc_revision":)" << asset.drc.revision << R"(,"drc_codes":[)";
+                for (unsigned j = 0; j < asset.drc.count; ++j)
+                    std::cout << (j ? "," : "") << unsigned(asset.drc.codes[j]);
+                std::cout << ']';
+            }
         }
         if (hd.static_fields) {
             std::cout << R"(,"sample_rate":)" << asset.sample_rate << R"(,"channels":)" << asset.channels
@@ -1158,6 +1169,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     std::vector<SpeakerRole> roles;
     unsigned rate{};
     std::uint64_t frames{}, units{}, fallbacks{}, heights{}, warmed{}, xll_muted{}, xll_faded{};
+    unsigned drc_assets{}, drc_rev2{}, drc_custom{};
     while (input.next()) {
         const auto size = input.parse(dts::inspect_programmes).consumed_bytes;
         const auto au = input.view().first(size);
@@ -1175,6 +1187,12 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         }
         auto block = decoder.decode(au);
         if (!block) fail(input.offset, block.error);
+        if constexpr (requires { decoder.drc_report(); }) {
+            const auto& report = decoder.drc_report();
+            drc_assets |= report.asset_mask;
+            drc_rev2 |= report.rev2_mask;
+            drc_custom |= report.custom_mask;
+        }
         if (!units) {
             rate = block.sample_rate;
             roles = block.speakers;
@@ -1208,7 +1226,12 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             summary << R"(,"presentation":)" << *selection.presentation
                     << R"(,"asset_index":)" << *selection.asset_id;
     }
-    if constexpr (requires { decoder.asset_mask(); }) summary << R"(,"asset_mask":)" << decoder.asset_mask();
+    if constexpr (requires { decoder.drc_report(); }) {
+        summary << R"(,"asset_mask":)" << decoder.asset_mask()
+                << R"(,"exss_drc":{"requested_percent":)" << decoder.drc_report().requested_percent
+                << R"(,"asset_mask":)" << drc_assets << R"(,"rev2_mask":)" << drc_rev2
+                << R"(,"custom_mask":)" << drc_custom << '}';
+    }
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>)
         summary << R"(,"xll_muted_units":)" << xll_muted << R"(,"xll_fade_in_units":)" << xll_faded;
@@ -1264,6 +1287,9 @@ constexpr const char* usage =
 #endif
 #endif
     "dts-xll INPUT NEW.f32le [--preroll N]\n"
+#ifdef OOA_HAVE_DTS_CORE
+    "dts-mix requires --presentation 0..7. Set --mix-drc 0..100 for pre-mix compression (default 100).\n"
+#endif
     "Preroll decodes the first N complete access units without writing their PCM.\n"
 #ifdef OOA_HAVE_DTS_CORE
     "For dual mono (AMODE 1), use dts-mono-a or dts-mono-b to select one programme.\n"
@@ -1344,13 +1370,14 @@ int main(int argc, char** argv) {
     const bool pack_core = packing && format == "dts-compatible";
     std::optional<unsigned> delay_factor, burst_count, carrier_channels;
     std::optional<std::uint16_t> chunk_frames;
-    std::optional<unsigned> presentation;
+    std::optional<unsigned> presentation, mix_drc;
     std::optional<DtsUhdIndexWidth> source_index;
     std::optional<DtsUhdNewPoints> new_points;
     std::optional<DtsUhdBedOrder> bed_order;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) {
-        return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--joint-coding" ||
+        return arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--mix-drc" ||
+               arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
@@ -1432,6 +1459,11 @@ int main(int argc, char** argv) {
             continue;
         }
 #endif
+        if (decoding && format == "dts-mix" && !mix_drc && std::string_view(argv[i]) == "--mix-drc") {
+            if (parse_count(argv[i + 1], mix_drc) && *mix_drc <= 100) continue;
+            std::cerr << "expected a pre-mix DRC percentage in 0..100\n";
+            return 2;
+        }
         if (((decoding && (express || native_core || format == "dts-xll")) || pack_core) &&
             !presentation && std::string_view(argv[i]) == "--presentation") {
             if (parse_count(argv[i + 1], presentation) && *presentation < 8) continue;
@@ -1509,7 +1541,8 @@ int main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_DTS_CORE
             else if (format == "dts-mix")
-                decode(input, output, dts::ExssMixDecoder{*presentation}, preroll, summary, "native_exss_mix");
+                decode(input, output, dts::ExssMixDecoder{*presentation, mix_drc.value_or(100)}, preroll, summary,
+                       "native_exss_mix");
             else if (native_core)
                 decode(input, output, dts::CoreDecoder{native->mode, coding, presentation}, preroll, summary, native->profile, joint);
 #endif

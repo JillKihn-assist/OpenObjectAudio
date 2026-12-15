@@ -22,6 +22,8 @@ class Matrix:
     external: bool = False
     limit: int = 0
     secondary: bool = False
+    mode: int = 2
+    custom: int = 127
 
 
 def scales(control, outputs):
@@ -31,7 +33,7 @@ def scales(control, outputs):
     return '1' + ''.join(bits((6, value)) for value in control.scale)
 
 
-def descriptor(index, channels, navigation, control, outputs, mapped, rate):
+def descriptor(index, channels, navigation, control, outputs, mapped, rate, drc, rev2, version):
     # 24-bit with no embedded downmix.
     groups = {1: 1, 2: 2, 6: 15, 8: 0x84b}[channels]
     code = {48000: 12, 96000: 13, 192000: 14}[rate]
@@ -41,11 +43,13 @@ def descriptor(index, channels, navigation, control, outputs, mapped, rate):
         body += bits((1, 1), (2, 2), (12, groups), (3, 0))
     else:
         body += '000'  # Table 7-11, audio asset for mixing/replacement.
-    body += '00'  # DRC and dialnorm.
+    # Table 7-6: optional full-mix DRC code followed by no dialnorm.
+    body += ('0' if drc is None else '1' + bits((8, drc))) + '0'
     explicit = isinstance(control, Matrix)
     body += bits((1, explicit))
     if explicit:
-        body += bits((1, control.external), (6, control.post), (2, 2), (3, control.limit))
+        body += bits((1, control.external), (6, control.post), (2, control.mode))
+        body += bits((8, control.custom) if control.mode == 3 else (3, control.limit))
         body += scales(control, outputs)
         assert len(control.rows) == channels * len(outputs)
         for config, count in enumerate(outputs):
@@ -56,18 +60,26 @@ def descriptor(index, channels, navigation, control, outputs, mapped, rate):
     body += navigation
     if mapped and not explicit:
         body += '1' + scales(control, outputs) if control else '0'
-    body += bits((1, control.secondary if control else 0), (1, 0))
+    body += bits((1, control.secondary if control else 0), (1, rev2 is not None))
+    if rev2 is not None:
+        body += bits((4, version)) + ''.join(bits((8, code)) for code in rev2)
     size = (9 + len(body) + 7) // 8
     return (bits((9, size - 1)) + body).ljust(8 * size, '0')
 
 
 def mix_au(cores, controls, *, channels=None, order=None, masks=(3, 1, 2), layouts=(2,), unmapped=(),
-           ticks=512, rates=None, links=None):
+           ticks=512, rates=None, links=None, drc=None, rev2=None, versions=None):
     """Mix assets on a 48 kHz reference clock. IDs follow input order, independently of wire order."""
     if channels is None:
         channels = [2] * len(cores)
     if rates is None:
         rates = [48000] * len(cores)
+    if drc is None:
+        drc = [None] * len(cores)
+    if rev2 is None:
+        rev2 = [None] * len(cores)
+    if versions is None:
+        versions = [1] * len(cores)
     if order is None:
         order = range(len(cores))
     outputs = [{1: 1, 2: 2, 15: 6, 0x84b: 8}[layout] for layout in layouts]
@@ -81,7 +93,8 @@ def mix_au(cores, controls, *, channels=None, order=None, masks=(3, 1, 2), layou
     text += bits((1, 1), (2, 0), (2, 2), (2, len(layouts) - 1))
     text += ''.join(bits((12, layout)) for layout in layouts)
     text += ''.join(bits((16, len(parts[i][1]) - 1)) for i in order)
-    text += ''.join(descriptor(i, channels[i], parts[i][0][2:], controls[i], outputs, i not in unmapped, rates[i])
+    text += ''.join(descriptor(i, channels[i], parts[i][0][2:], controls[i], outputs, i not in unmapped,
+                               rates[i], drc[i], rev2[i], versions[i])
                     for i in order)
     if links is None:
         links = (None,) * len(masks)
@@ -94,9 +107,48 @@ def mix_au(cores, controls, *, channels=None, order=None, masks=(3, 1, 2), layou
     return header + pack('>H', crc_hqx(header[5:], 0xffff)) + payload
 
 
-def stereo_mix(cores):
-    """Two independent stereo assets. The main gain falls from unity to zero in AU 1."""
+def stereo_pairs(cores):
     if isinstance(cores, bytes):
         cores = tuple(cores[i:i + 192] for i in range(0, len(cores), 192))
+    return enumerate(zip(cores, cores[1:] + cores[:1]))
+
+
+def stereo_mix(cores):
+    """Two independent stereo assets. The main gain falls from unity to zero in AU 1."""
     return tuple(mix_au((a, b), (None, Direct(61 if i == 0 else 0)), order=(1 - i % 2, i % 2))
-                 for i, (a, b) in enumerate(zip(cores, cores[1:] + cores[:1])))
+                 for i, (a, b) in stereo_pairs(cores))
+
+
+def drc_mix(cores):
+    """Independent stereo sources at -6 and +3 dB, limited to 60% DRC."""
+    identity = Matrix(61, ((61, 0), (0, 61)), limit=4)
+    return tuple(mix_au((a, b), (None, identity), drc=(103, 139), order=(1 - i % 2, i % 2))
+                 for i, (a, b) in stereo_pairs(cores))
+
+
+def core_aux(core, codes, es_index=None):
+    """Table 5-33. Place a DWORD-aligned Rev2AUX in the synthetic Core's spare bytes."""
+    size = 6 + int(es_index is not None)
+    payload = bytes([((size - 1) << 1) | int(es_index is not None)])
+    if es_index is not None:
+        payload += bytes([es_index])
+    # Broadcast metadata, DRC version 1, no dialnorm. One byte per 256 samples.
+    payload += bytes([0xc2, *codes])
+    assert len(payload) == size - 2
+    chunk = bytes.fromhex('7004c070') + payload + pack('>H', crc_hqx(payload, 0xffff))
+    assert core[160:] == bytes(32)
+    return core[:160] + chunk + core[160 + len(chunk):]
+
+
+def core_range(core, codes):
+    """Table 5-28. Add a RANGE byte to each subframe of dts_fixture::core stereo."""
+    data = bytearray(core)
+    data[9] |= 8  # DYNF
+    size = len(data) * 8
+    coded = bits((size, int.from_bytes(data, 'big')))
+    # The two-channel fixture has a 201-bit header and two subframes of
+    # 43 side-info bits, 128 audio bits and a 16-bit DSYNC apiece.
+    first = 201 + 43
+    second = first + 128 + 16 + 43
+    return int(coded[:first] + bits((8, codes[0])) + coded[first:second] +
+               bits((8, codes[1])) + coded[second:-16], 2).to_bytes(len(core), 'big')

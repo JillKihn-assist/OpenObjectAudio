@@ -128,8 +128,7 @@ std::vector<int> scales(const DtsHdMix& mix, Bytes header, unsigned index, const
 // changing a sparse map ramps a disappearing route down to zero.
 Gains read_gains(const DtsHdMix& mix, Bytes header, unsigned index, const Channels& out,
                  const std::vector<SpeakerRole>& dest, const std::vector<SpeakerRole>& src) {
-    if (mix.external || (mix.matrix && (mix.drc_mode == 3 || mix.drc_code)))
-        throw "unsupported_dts_mix_external_or_drc"sv;
+    if (mix.external) throw "unsupported_dts_mix_external"sv;
     Gains gains;
     gains.main = scales(mix, header, index, out);
     gains.send.resize(dest.size() * src.size());
@@ -167,18 +166,88 @@ int ramp(int from, int to, unsigned sample, unsigned count) {
                              sample * std::int64_t{to} + count / 2) / count);
 }
 
+// Table 7-12 applies DRC to the two inputs before the matrix. Its
+// timebase is independent of the C.7 ramps for the matrix coefficients.
+struct Compression {
+    std::array<double, 16> gains{1.0};
+    unsigned count{1};
+
+    double at(unsigned i, unsigned frames) const {
+        return count == 1 ? gains[0] : gains[i * count / frames];
+    }
+};
+
+double drc_gain(unsigned code, unsigned percent) {
+    // D.4: code 127 is unity. Scale the requested change in dB.
+    return std::pow(10.0, (static_cast<int>(code) - 127) * static_cast<int>(percent) / 8000.0);
+}
+
+using AssetDrc = std::array<DtsDrc, 8>;
+
+Compression compression(const AssetDrc& sources, unsigned mask, unsigned percent, MixDrcReport& report) {
+    Compression result;
+    bool first = true;
+    for (; mask; mask &= mask - 1) {
+        const auto id = std::countr_zero(mask);
+        const auto& drc = sources[id];
+        Compression current;
+        if (drc.count) {
+            current.count = drc.count;
+            for (unsigned i = 0; i < drc.count; ++i) current.gains[i] = drc_gain(drc.codes[i], percent);
+            report.asset_mask |= 1u << id;
+            if (drc.revision == 1) report.rev2_mask |= 1u << id;
+        }
+        if (first) {
+            result = current;
+            first = false;
+        } else {
+            // A previous mixture has only one signal per speaker. Use a
+            // shared envelope only if all its members agree at every tick.
+            const auto ticks = std::lcm(result.count, current.count);
+            for (unsigned i = 0; i < ticks; ++i)
+                if (result.at(i, ticks) != current.at(i, ticks))
+                    throw "unsupported_dts_mix_ambiguous_drc"sv;
+        }
+    }
+    return result;
+}
+
+struct StageLevels {
+    Compression main, extra;
+    double secondary_scale{1.0};
+};
+
+StageLevels levels(const DtsHdMix& mix, const AssetDrc& sources, unsigned lower, unsigned current,
+                   double secondary_scale, MixDrcReport& report) {
+    StageLevels result{.secondary_scale = secondary_scale};
+    if (!report.requested_percent) return result;
+    if (mix.drc_mode == 3) {
+        if (!mix.frame_drc_present) throw "unsupported_dts_mix_custom_drc_without_frame_code"sv;
+        result.main.gains[0] = result.extra.gains[0] = drc_gain(mix.drc_code, report.requested_percent);
+        report.custom_mask |= current;
+        return result;
+    }
+    constexpr unsigned limits[]{0, 15, 30, 45, 60, 75, 90, 100}; // Table 7-13.
+    const auto percent = std::min(report.requested_percent, limits[mix.drc_code]);
+    if (percent && mix.drc_mode != 1) result.main = compression(sources, lower, percent, report);
+    if (percent && mix.drc_mode != 0) result.extra = compression(sources, current, percent, report);
+    return result;
+}
+
 void combine(DtsPcmResult& main, const DtsPcmResult& extra, const Gains& previous, const Gains& current,
-             bool last) {
+             bool last, const StageLevels& level) {
     for (unsigned i = 0; i < main.frames; ++i) {
         const auto interpolate = [&](int a, int b) { return ramp(a, b, i, main.frames); };
         const auto post = last ? interpolate(previous.post, current.post) : post_unity;
+        const auto base_gain = level.main.at(i, main.frames);
+        const auto extra_gain = level.extra.at(i, main.frames) * level.secondary_scale;
         for (unsigned c = 0; c < main.channels; ++c) {
             auto& value = main.pcm[i * main.channels + c];
-            double sum = double(value) * interpolate(previous.main[c], current.main[c]);
+            double sum = value * base_gain * interpolate(previous.main[c], current.main[c]);
             for (unsigned s = 0; s < extra.channels; ++s) {
                 const auto at = s * main.channels + c;
                 const auto weight = interpolate(previous.send[at], current.send[at]);
-                sum += double(extra.pcm[i * extra.channels + s]) * weight;
+                sum += extra.pcm[i * extra.channels + s] * extra_gain * weight;
             }
             value = static_cast<float>(sum * post * 0x1p-35);
         }
@@ -200,7 +269,7 @@ struct ExssMixDecoder::State {
     std::optional<Channels> outputs;
     bool failed{};
 
-    DtsPcmResult render(const DtsAccessUnitResult& au, Bytes bytes, unsigned selected) {
+    DtsPcmResult render(const DtsAccessUnitResult& au, Bytes bytes, unsigned selected, MixDrcReport& report) {
         const auto& hd = au.hd;
         if (selected >= hd.presentation_count) throw "unsupported_dts_exss_presentation"sv;
         const auto active = hd.presentations[selected].asset_masks[0];
@@ -212,6 +281,8 @@ struct ExssMixDecoder::State {
         }
 
         DtsPcmResult output;
+        AssetDrc drc{};
+        double secondary_scale = 1.0;
         const auto header = bytes.subspan(au.exss_offset, hd.header_bytes);
         unsigned stage{}, config{}, secondary{};
         for (auto pending = active; pending; pending &= pending - 1, ++stage) {
@@ -238,6 +309,16 @@ struct ExssMixDecoder::State {
             if (!rate) rate = pcm.sample_rate;
             if (pcm.sample_rate != rate || (stage && pcm.frames != output.frames))
                 throw "unsupported_dts_mix_clock"sv;
+            // Asset metadata describes the decoded presentation. Only use
+            // Core coefficients when the asset has no DRC of its own.
+            drc[id] = asset.drc;
+            if (const auto* core = std::get_if<CoreDecoder>(&voice.decoder)) {
+                if (!asset.drc.revision && !asset.drc.count) drc[id] = core->drc();
+                if (!stage && kind == Source::core) {
+                    if (const auto index = core->es_downmix_index())
+                        secondary_scale = q15(*index) * 0x1p-15;
+                }
+            }
             if (!stage) {
                 if (mix.secondary || mix.matrix || kind == Source::matrix_input)
                     throw "unsupported_dts_mix_primary_control"sv;
@@ -259,31 +340,33 @@ struct ExssMixDecoder::State {
                 }
                 continue;
             }
-            // Absent dynamic metadata reuses the last settings for this
-            // logical asset, even after descriptor reordering.
-            const bool last = std::has_single_bit(pending);
-            if (mix.direct || mix.matrix) {
-                auto next = read_gains(mix, header, config, *outputs, output.speakers, pcm.speakers);
-                combine(output, pcm, voice.gains.main.empty() ? next : voice.gains, next, last);
-                voice.gains = std::move(next);
-            } else {
-                if (voice.gains.main.empty()) throw "unsupported_dts_mix_missing_controls"sv;
-                combine(output, pcm, voice.gains, voice.gains, last);
-            }
+            // The previous matrix follows the logical asset. DRC uses
+            // the current descriptor's explicit or default controls.
+            const bool update = mix.direct || mix.matrix;
+            auto next = update ? read_gains(mix, header, config, *outputs, output.speakers, pcm.speakers) : Gains{};
+            const auto& current = update ? next : voice.gains;
+            if (current.main.empty()) throw "unsupported_dts_mix_missing_controls"sv;
+            const auto level = levels(mix, drc, active ^ pending, 1u << id, secondary_scale, report);
+            combine(output, pcm, voice.gains.main.empty() ? current : voice.gains, current,
+                    std::has_single_bit(pending), level);
+            if (update) voice.gains = std::move(next);
         }
         output.profile = DtsPcmProfile::exss_mix;
         return output;
     }
 };
 
-ExssMixDecoder::ExssMixDecoder(unsigned presentation) : selection_{presentation} {}
+ExssMixDecoder::ExssMixDecoder(unsigned presentation, unsigned drc_percent)
+    : selection_{presentation}, report_{drc_percent} {}
 ExssMixDecoder::~ExssMixDecoder() = default;
 ExssMixDecoder::ExssMixDecoder(const ExssMixDecoder& other)
-    : selection_(other.selection_), state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
+    : selection_(other.selection_), report_(other.report_),
+      state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
 
 void ExssMixDecoder::reset() noexcept {
     state_.reset();
     selection_.asset_id.reset();
+    report_ = {report_.requested_percent};
 }
 
 unsigned ExssMixDecoder::asset_mask() const noexcept { return state_ ? state_->mask : 0; }
@@ -296,7 +379,8 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool) try {
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = DtsDecodeFailure::framing, .error_offset = unit.byte_offset};
-    auto result = state_->render(unit, bytes, *selection_.presentation);
+    report_ = {report_.requested_percent};
+    auto result = state_->render(unit, bytes, *selection_.presentation, report_);
     if (result) {
         selection_.asset_id = std::countr_zero(state_->mask);
         state_->failed = false;

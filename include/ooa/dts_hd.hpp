@@ -49,12 +49,23 @@ struct DtsXllFrame {
     unsigned bands{}, band_rate{}; // Per-set count and base rate, zero for mixed or unknown clocks.
 };
 
+// One code per frame or per 256 ticks. A newer revision with no
+// readable codes explicitly supersedes earlier coefficients.
+struct DtsDrc {
+    unsigned count{}, revision{};
+    std::array<std::uint8_t, 16> codes{};
+};
+
 // Bit positions in the CRC-protected ExSS header. Each configuration
 // begins with main-channel scales and optionally a full-mix matrix.
 struct DtsHdMix {
     bool matrix{}, direct{}, secondary{}, external{}, per_channel{};
-    unsigned post_gain{}, drc_mode{}, drc_code{};
+    bool frame_drc_present{};
+    // TS 102 114 §7.5.3.3 supplies per-AU defaults even when routing
+    // and post gain are inherited from an earlier matrix.
+    unsigned post_gain{}, drc_mode{2}, drc_code{7};
     std::array<unsigned, 4> scale_bits{}, map_bits{};
+    std::string_view tail_error{};
 };
 
 struct DtsHdAsset {
@@ -75,6 +86,7 @@ struct DtsHdAsset {
     std::uint32_t xll_delay_frames{}; // Initial decoding delay when XLL sync is present.
     DtsXllFrame xll{};
     DtsHdMix mix{};
+    DtsDrc drc{};
 
     // Table 7-7 places the optional in-asset Core before all extensions.
     [[nodiscard]] unsigned first_extension_index() const noexcept {

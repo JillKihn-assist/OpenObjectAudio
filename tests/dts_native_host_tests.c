@@ -548,6 +548,28 @@ int main(int argc, char** argv) {
     CHECK(argc == 1 || argc == 2 || high_rate || (argc == 3 && !strcmp(argv[2], "--vq")));
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     const uint32_t enabled = argc >= 2, vq = argc == 3;
+#if OOA_ABI_MINOR >= 44
+    if (api.abi_minor >= 44) {
+        const uint32_t flag = OOA_DTS_EXSS_MIX_DRC_PERCENT;
+        const uint32_t mix = OOA_DTS_NATIVE_EXSS_MIX_V1;
+        const uint32_t select = OOA_DTS_SELECT_EXSS_PRESENTATION;
+        reject_config(mix, flag, 0, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_NATIVE_CORE_V1, select | flag, 0, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_UHD_OBJECTS, flag, 0, OOA_UNSUPPORTED);
+        if (enabled) {
+            ooa_dts_config cfg = {.struct_size = offsetof(ooa_dts_config, exss_mix_drc_percent) + 3,
+                                  .required_flags = select | flag, .presentation = mix};
+            ooa_dts_reader* reader = NULL;
+            CHECK(api.dts_create(&cfg, &reader) == OOA_ABI_MISMATCH && !reader);
+            cfg.struct_size = sizeof(cfg);
+            cfg.exss_mix_drc_percent = 101;
+            CHECK(api.dts_create(&cfg, &reader) == OOA_INVALID_ARGUMENT && !reader);
+            cfg.required_flags = select; // Older callers can leave arbitrary tail padding.
+            CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+            api.dts_destroy(reader);
+        } else reject_config(mix, select | flag, 0, OOA_UNSUPPORTED);
+    }
+#endif
 #if OOA_ABI_MINOR >= 43
     if (api.abi_minor >= 43) {
         const uint32_t mode = OOA_DTS_NATIVE_EXSS_MIX_V1;

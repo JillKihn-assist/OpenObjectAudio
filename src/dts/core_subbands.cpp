@@ -62,6 +62,49 @@ std::span<const std::uint8_t> extension(const DtsFrame& frame, std::span<const s
     throw "invalid_dts_core_extension_boundary"sv;
 }
 
+// TS 102 114 §§5.7–5.8.3. AUXF controls the older auxiliary bytes.
+// A Rev2 chunk can follow even without them. Its CRC covers the size
+// field through the last padding byte, excluding the aligned sync.
+void read_rev2_aux(CoreBands& output, std::span<const std::uint8_t> bytes,
+                   std::size_t primary_bits, unsigned groups) {
+    if (bytes[9] & 4) primary_bits += 32; // TIMEF
+    std::uint64_t aux{};
+    if (bytes[9] & 2) {
+        BitReader reader(bytes);
+        if (!reader.skip(primary_bits) || !reader.read(6, aux)) return;
+        primary_bits = reader.position();
+    }
+    auto start = aux ? (primary_bits + 31) / 32 * 4 + aux : (primary_bits + 7) / 8;
+    if ((bytes[4] & 2) && (bytes[9] & 8)) start += 2; // OCRC
+    constexpr std::uint8_t sync[]{0x70, 0x04, 0xc0, 0x70};
+    for (auto pos = (start + 3) / 4 * 4; pos + 7 <= bytes.size(); pos += 4) {
+        if (!std::ranges::equal(bytes.subspan(pos, 4), sync)) continue;
+        const auto tail = bytes.subspan(pos + 4);
+        const unsigned size = (tail[0] >> 1) + 1;
+        if (size < 3 || size > tail.size() || !valid_crc(tail.first(size))) continue;
+        const auto data = tail.first(size - 2);
+        unsigned index = 1;
+        if (data[0] & 1) {
+            if (data.size() < 2 || data[1] < 40 || data[1] > 240) return;
+            output.es_downmix_index = data[index++];
+        }
+        if (size <= 4) return;
+        // Broadcast, DRC, dialnorm, four version bits and a zero align bit.
+        const unsigned flags = data[index++];
+        if ((flags & 0xc0) != 0xc0) return;
+        const auto revision = (flags >> 1) & 15u;
+        if (!revision || (flags & 1)) return;
+        if (revision > 1) {
+            output.drc = {.revision = revision};
+            return;
+        }
+        if (index + groups + ((flags >> 5) & 1) > data.size()) return;
+        output.drc = {.count = groups, .revision = 1};
+        std::copy_n(data.begin() + index, groups, output.drc.codes.begin());
+        return;
+    }
+}
+
 constexpr SpeakerRole es_order[]{SpeakerRole::centre, SpeakerRole::front_left, SpeakerRole::front_right,
                                  SpeakerRole::surround_left, SpeakerRole::surround_right, SpeakerRole::back_centre};
 
@@ -406,7 +449,11 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
                     links[i].transient[sf][n] = static_cast<std::uint8_t>(channels[i].data[n].transition);
             }
 #endif
-            if (!first && dynamic) input.read(8);
+            if (!first && dynamic) {
+                const auto code = static_cast<std::uint8_t>(input.read(8));
+                std::fill_n(output.drc.codes.begin() + start / 8, groups, code);
+                output.drc.count = end / 8;
+            }
             if (crc) input.read(16);
 #ifdef OOA_HAVE_DTS_VQ
             for (unsigned i = first; i < limit; ++i)
@@ -441,8 +488,10 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
     if (crc) bits.read(16);
     if (read_subframes(bits, 0, count) != coded_blocks) throw "invalid_dts_core_block_count"sv;
     std::span<const std::uint8_t> embedded;
+    const auto primary_bits = offset_bytes * 8 + bits.bits.position();
     if (frame.extension_present)
-        embedded = extension(frame, bytes, offset_bytes + (bits.bits.position() + 7) / 8);
+        embedded = extension(frame, bytes, (primary_bits + 7) / 8);
+    read_rev2_aux(output, std::span(bytes).first(bytes.size() - embedded.size()), primary_bits, coded_blocks / 8);
     if (xch) {
         // XChSYNC and XChFSIZE were validated at the extension boundary.
         Fields cs{BitReader(embedded.subspan(4))};

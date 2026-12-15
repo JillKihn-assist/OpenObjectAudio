@@ -317,9 +317,13 @@ void read_scales(Fields& fields, const DtsHdFrame& frame, DtsHdMix& mix) {
 
 void read_dynamic(Fields& fields, const DtsHdFrame& frame, DtsHdAsset& asset, bool stereo, bool six) {
     const bool drc = fields.read(1);
-    if (drc) fields.skip(8);
+    if (drc) {
+        asset.mix.frame_drc_present = true;
+        asset.drc.count = 1;
+        asset.drc.codes[0] = static_cast<std::uint8_t>(fields.read(8));
+    }
     if (fields.read(1)) fields.skip(5);
-    if (drc && stereo) fields.skip(8);
+    if (drc && stereo) fields.skip(8); // Separate gain for an embedded downmix.
     if (!frame.mix_count || !fields.read(1)) return;
     auto& mix = asset.mix;
     mix.matrix = true;
@@ -335,6 +339,27 @@ void read_dynamic(Fields& fields, const DtsHdFrame& frame, DtsHdAsset& asset, bo
         for (unsigned n = 0; n < inputs; ++n)
             fields.skip(6 * bit_count(fields.read(count)));
     }
+}
+
+// Table 7-7. Navigation is complete and the enclosing reader has already
+// advanced to the next descriptor. Only consumers of this asset need its tail.
+void read_mix_tail(Fields& descriptor, const DtsHdFrame& frame, DtsHdAsset& asset) try {
+    auto& mix = asset.mix;
+    if (asset.one_to_one && !mix.matrix && descriptor.read(1)) {
+        mix.direct = true;
+        read_scales(descriptor, frame, mix);
+    }
+    mix.secondary = descriptor.read(1);
+    if (!descriptor.read(1)) return;
+    // A newer Rev2 version supersedes the frame code even if its syntax is unknown.
+    auto& drc = asset.drc;
+    drc.revision = descriptor.read(4);
+    if (!drc.revision) throw Failure{"exss_drc_version"};
+    drc.count = drc.revision == 1 ? frame.duration_samples / 256 : 0;
+    for (unsigned i = 0; i < drc.count; ++i)
+        drc.codes[i] = static_cast<std::uint8_t>(descriptor.read(8));
+} catch (const Failure& failure) {
+    asset.mix.tail_error = failure.reason;
 }
 
 void inspect(const DtsFrame& source, DtsHdFrame& frame) {
@@ -368,14 +393,7 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame) {
         if (frame.static_fields) read_mapping(descriptor, asset, stereo, six);
         read_dynamic(descriptor, frame, asset, stereo, six);
         read_navigation(descriptor, size_bits, asset);
-        if (frame.mix_count) {
-            auto& mix = asset.mix;
-            if (asset.one_to_one && !mix.matrix && descriptor.read(1)) {
-                mix.direct = true;
-                read_scales(descriptor, frame, mix);
-            }
-            mix.secondary = descriptor.read(1);
-        }
+        if (frame.mix_count) read_mix_tail(descriptor, frame, asset);
     }
     // §§7.5.2–7.5.3.2. ExSS 0 can mix a supplemental asset with primary
     // audio carried outside ExSS. A continuation omits the mixing flag.
@@ -400,6 +418,7 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame) {
 } // namespace
 
 std::string_view dts::inspect_components(DtsHdAsset& asset, Bytes exss) noexcept try {
+    if (!asset.mix.tail_error.empty()) return asset.mix.tail_error;
     // Components follow the mask order used by read_navigation.
     unsigned index{};
     for (const auto& nav : navigation) {

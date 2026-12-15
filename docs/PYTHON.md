@@ -81,6 +81,7 @@ with library.dts_reader(
     input_mode="byte_stream", presentation="auto", object_ids=None,
     epoch=0, start_sample=0, source_byte_offset=0,
     ace_prediction=None, ace_source_order=None, express_presentation=None, exss_presentation=None,
+    exss_mix_drc_percent=None,
     uhd_source_index="auto", uhd_scale="strict", uhd_presentation=None,
     uhd_new_points="strict", uhd_bed_order="strict",
 ) as reader:
@@ -156,6 +157,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `core_padding_samples` | ABI 1.41 起，返回原生 Core [终止帧](formats/dts.md#双单声道和终止帧)的对齐样本数，已计入 `sample_count`。普通帧与旧库返回 0 |
 | `exss_presentation`、`exss_asset` | ABI 1.42 起，显式选择的 ExSS 0 节目索引及对应的逻辑资产 ID。多资产混音时 `exss_asset` 为最低活动 ID。默认选择或旧库返回 `None` |
 | `exss_asset_mask` | ABI 1.43 起，`exss_mix` 帧中参与混音的逻辑资产掩码，位 0 对应 ID 0。其他呈现和旧库返回 `None` |
+| `exss_drc` | ABI 1.44 起，`exss_mix` 帧返回 [DtsExssDrc](#exss-混音前动态范围压缩)，标明请求比例和本帧采用的压缩系数来源。其他呈现、旧库或短视图返回 `None` |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -199,6 +201,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 C
 | `library.can_select_dts_express_presentation()` | `dts_express_presentation_selection` | ABI 1.24。单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`，用于选择 ExSS 0 中的独立节目 |
 | `library.can_select_dts_exss_presentation()` | `dts_exss_presentation_selection` | ABI 1.42 且至少一个原生 ExSS 解码器可用。所选解码器的能力须另行查询 |
 | `library.can_decode_dts_native_exss_mix()` | `dts_native_exss_mix` | ABI 1.43。查询 `OOA_DTS_NATIVE_CORE` 并核对库版本 |
+| `library.can_set_dts_exss_mix_drc()` | `dts_exss_mix_drc` | ABI 1.44，支持设置 ExSS 多资产混音前的动态范围压缩比例 |
 | `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
 | `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
@@ -244,6 +247,24 @@ if library.can_decode_dts_native_exss_mix():
 ```
 
 首个节目也需要传入 `exss_presentation=0`。省略索引会抛出 `ValueError`。库缺少混音能力时，`ooa.CapabilityError.feature` 为 `"native_exss_mix_v1"`。混音能力查询只确认入口可用，参与混音的每份资产还需要相应的原生解码器。跳转时可预卷完整 AU 或克隆读取器，沿用各资产的合成历史和增益过渡状态。
+
+#### ExSS 混音前动态范围压缩
+
+ABI 1.44 起，`native_exss_mix_v1` 可用 `exss_mix_drc_percent` 指定 0 至 100 的整数百分比。`0` 关闭混音前压缩，保留声道路由和混音增益。`None` 使用库的默认值，1.44 默认为 100%。播放时按码流设定的上限缩放分贝值。例如请求 80%、码流上限为 60% 时，−6 dB 的系数按 −3.6 dB 应用。
+
+```python
+if library.can_set_dts_exss_mix_drc():
+    with library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=0,
+                            exss_mix_drc_percent=35) as reader:
+        for frame in reader.decode(ooa.read_chunks("commentary.dts")):
+            with frame:
+                drc = frame.dts_info().exss_drc
+                print(drc.requested_percent, drc.asset_mask, drc.rev2_mask, drc.custom_mask)
+```
+
+`DtsExssDrc.requested_percent` 保留请求值。三个掩码的位号对应逻辑资产 ID。`asset_mask` 标出提供自身压缩系数的资产，`rev2_mask` 标出其中使用 Rev2 系数的资产，`custom_mask` 标出提供共用自定义系数的混音阶段。请求 0% 时三个掩码均为零。完整的参与混音资产集合见 `DtsInfo.exss_asset_mask`。
+
+未指定比例时可继续使用 ABI 1.43 原有的多资产混音。显式指定比例且库缺少该能力时会抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_exss_mix_drc"`。布尔值和非整数会触发 `TypeError`，越界比例或与其他呈现搭配会触发 `ValueError`。
 
 ### 独立 XLL 声道床
 

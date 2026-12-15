@@ -15,7 +15,15 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
 from fixtures.dts_embedded import asset, bits, multiplex, split
-from fixtures.dts_mix import Direct, Matrix, mix_au, stereo_mix
+from fixtures.dts_mix import Direct, Matrix, core_aux, core_range, drc_mix, mix_au, stereo_mix
+
+
+IDENTITY = ((61, 0), (0, 61))
+
+
+def drc_gain(db, percent=100):
+    """Apply the requested compression to dB before converting to amplitude."""
+    return 10 ** (db * percent / 2000)
 
 
 def frames(data, channels=2):
@@ -79,14 +87,16 @@ class MixedAudio(unittest.TestCase):
         report, data = self.decode(units, mode='core')
         return frames(data, report['channels'])
 
-    def compare(self, units, expected, *, index=0, mask=3, ticks=512):
+    def compare(self, units, expected, *, index=0, mask=3, ticks=512, rate=48000, percent=None):
         opts = ('--presentation', str(index))
+        if percent is not None:
+            opts += ('--mix-drc', str(percent))
         report, data = self.decode(units, *opts)
         self.assertEqual(report['backend_profile'], 'native_exss_mix')
         self.assertEqual((report['presentation'], report['asset_index'], report['asset_mask']),
                          (index, (mask & -mask).bit_length() - 1, mask))
         self.assertEqual((report['sample_rate'], report['frames'], report['channels']),
-                         (48000, ticks * len(units), len(expected[0])))
+                         (rate, ticks * len(units), len(expected[0])))
         decoded = frames(data, report['channels'])
         self.assertEqual(len(decoded), len(expected))
         for i, (actual, reference) in enumerate(zip(decoded, expected)):
@@ -209,6 +219,211 @@ class MixedAudio(unittest.TestCase):
                     for a, b, c in zip(self.source(self.cores), self.source(self.alt), self.source(third))]
         self.compare(units, expected, index=1, mask=7)
 
+    def check_drc(self, record, assets, *, rev2=0, custom=0, percent=100):
+        settings = record['exss_drc']
+        self.assertEqual((settings['requested_percent'], settings['asset_mask'],
+                          settings['rev2_mask'], settings['custom_mask']),
+                         (percent, assets, rev2, custom))
+
+    def test_drc_modes(self):
+        # Table 7-12. A custom code acts on both inputs, independent of
+        # either full-mix code. The other modes select just the named sides.
+        left, right = self.source(self.cores), self.source(self.alt)
+        for mode, (ma, mb, mask) in enumerate([(-6, 0, 1), (0, 3, 2), (-6, 3, 3), (-9, -9, 0)]):
+            with self.subTest(mode=mode):
+                matrix = Matrix(61, IDENTITY, mode=mode, limit=7, custom=91)
+                units = [mix_au((a, b), (None, matrix), drc=(103, 139))
+                         for a, b in zip(self.cores, self.alt)]
+                expected = [tuple(x * drc_gain(ma, 41) + y * drc_gain(mb, 41) for x, y in zip(u, v))
+                            for u, v in zip(left, right)]
+                report = self.compare(units, expected, percent=41)
+                self.check_drc(report, mask, percent=41, custom=2 if mode == 3 else 0)
+
+        # Code 0 and 255 are finite gains, including on a replacement
+        # where the previous mixture is completely attenuated.
+        for code, db in [(0, -31.75), (255, 32)]:
+            matrix = Matrix(0, IDENTITY, mode=1, limit=7)
+            units = [mix_au((a, b), (None, matrix), drc=(None, code))
+                     for a, b in zip(self.cores, self.alt)]
+            # Round the +32 dB result to output precision before comparison.
+            expected = frames(b''.join(pack('<ff', x * drc_gain(db), y * drc_gain(db)) for x, y in right))
+            self.compare(units, expected)
+
+    def test_drc_limits(self):
+        # Table 7-13, including the final 90 -> 100 step. Missing DRC
+        # coefficients leave the corresponding audio at its original gain.
+        a, b = self.cores[:2]
+        reference = list(zip(self.source([a]), self.source([b])))
+        for limit, amount in enumerate((0, 15, 30, 45, 60, 75, 90, 100)):
+            with self.subTest(limit=limit):
+                matrix = Matrix(61, IDENTITY, limit=limit)
+                unit = mix_au((a, b), (None, matrix), drc=(103, None))
+                expected = [tuple(x * drc_gain(-6, amount) + y for x, y in zip(u, v)) for u, v in reference]
+                self.check_drc(self.compare([unit], expected), 1 if amount else 0)
+        missing = mix_au((a, b), (None, Matrix(61, IDENTITY, limit=1)))
+        plain = [tuple(x + y for x, y in zip(u, v)) for u, v in reference]
+        self.check_drc(self.compare([missing], plain), 0)
+        # Direct mixing omits both mixer DRC fields. Their defaults are
+        # mode 2 (both inputs) and limit 7 (full requested amount).
+        direct = mix_au((a, b), (None, Direct(61)), drc=(103, 139))
+        expected = [tuple(x * drc_gain(-6) + y * drc_gain(3) for x, y in zip(u, v))
+                    for u, v in reference]
+        self.check_drc(self.compare([direct], expected), 3)
+        for percent in (0, 37, 85):
+            with self.subTest(percent=percent):
+                amount = min(percent, 60)
+                expected = [tuple(x * drc_gain(-6, amount) + y * drc_gain(3, amount)
+                                  for x, y in zip(u, v)) for u, v in reference]
+                report = self.compare(drc_mix(self.cores)[:1], expected, percent=percent)
+                self.check_drc(report, 3 if percent else 0, percent=percent)
+
+    def test_drc_updates(self):
+        # AU 1 retains the routes but resets the omitted DRC fields to
+        # mode 2 and limit 7 (§7.5.3.3). AU 2 selects current-only DRC.
+        controls = (Matrix(61, IDENTITY, limit=4, mode=0), None, Matrix(61, IDENTITY, limit=7, mode=1))
+        codes = ((103, 139), (143, 95), (151, 103))
+        units = [mix_au((a, b), (None, controls[i]), order=(i % 2, 1 - i % 2), drc=codes[i])
+                 for i, (a, b) in enumerate(zip(self.cores, self.alt))]
+        expected = []
+        for i, (u, v) in enumerate(zip(self.source(self.cores), self.source(self.alt))):
+            ma, mb = [(-3.6, 0), (4, -8), (0, -6)][i // 512]
+            expected.append(tuple(x * drc_gain(ma) + y * drc_gain(mb) for x, y in zip(u, v)))
+        self.check_drc(self.compare(units, expected), 3)
+        if args.cli:
+            src = self.root / 'dynamic.dts'
+            src.write_bytes(b''.join(units))
+            audit = rows(subprocess.check_output([args.cli, 'inspect', src, '--dts-native-mix',
+                                                  '--presentation', '0'], text=True))
+            masks = [f['exss_drc']['asset_mask'] for f in audit if f['type'] == 'frame']
+            self.assertEqual(masks, [1, 3, 2])
+
+    def test_drc_rev2(self):
+        # Table 7-7. The primary has Rev2 coefficients on both halves.
+        # The unsupported revision on the other asset suppresses older codes.
+        matrix = Matrix(61, IDENTITY, limit=7)
+        units = [mix_au((a, b), (None, matrix), drc=(135, 95),
+                        rev2=((103, 151), (99, 85)), versions=(1, 2))
+                 for a, b in zip(self.cores, self.alt)]
+        expected = [tuple(x * drc_gain((-6, 6)[i // 256 % 2]) + y for x, y in zip(u, v))
+                    for i, (u, v) in enumerate(zip(self.source(self.cores), self.source(self.alt)))]
+        self.check_drc(self.compare(units, expected), 1, rev2=1)
+        src = self.root / 'revision.dts'
+        src.write_bytes(units[0])
+        row, = rows(subprocess.check_output([args.streams, 'inspect', 'dts', src], text=True))
+        self.assertEqual([(a['drc_revision'], a['drc_codes']) for a in row['assets']],
+                         [(1, [103, 151]), (2, [])])
+        # Only one coefficient supplied where the header requires two.
+        # The next asset descriptor must stay outside the read boundary.
+        truncated = mix_au(self.cores[:2], (None, matrix), rev2=((103,), None))
+        self.decode([truncated], '--presentation', '0', reject=True)
+        invalid = mix_au(self.cores[:2], (None, matrix), rev2=((103, 151), None), versions=(0, 1))
+        self.decode([invalid], '--presentation', '0', reject=True)
+        no_custom_flag = mix_au(self.cores[:2], (None, Matrix(61, IDENTITY, mode=3, custom=135)))
+        self.decode([no_custom_flag], '--presentation', '0', reject=True)
+
+    def test_drc_selected_assets(self):
+        # Both programmes use asset 2. Only the second programme also needs
+        # the damaged descriptor of asset 0, which precedes both good assets.
+        def unit(version, codes):
+            return mix_au(self.cores, (None, None, Direct(61)), masks=(6, 5),
+                          rev2=(codes, (151, 103), None), versions=(version, 1, 1))
+
+        reference = self.decode([unit(1, (103, 151))], '--presentation', '0')
+        self.decode([unit(1, (103, 151))], '--presentation', '1')
+        for version, codes in ((0, (103, 151)), (1, (103,))):
+            with self.subTest(version=version):
+                damaged = unit(version, codes)
+                self.assertEqual(self.decode([damaged], '--presentation', '0'), reference)
+                self.decode([damaged], '--presentation', '1', reject=True)
+                check = subprocess.run([args.streams, 'inspect', 'dts', self.root / 'mix.dts'],
+                                       capture_output=True)
+                self.assertEqual(check.returncode, 1, check.stdout)
+
+    def test_drc_multiple_stages(self):
+        # A custom code at the third stage scales the entire sum. For a
+        # main-only request the two lower assets must agree on the gain.
+        a, b, c = self.cores
+        reference = list(zip(self.source([a]), self.source([b]), self.source([c])))
+
+        def unit(last, lower_codes):
+            return mix_au((a, b, c), (None, Matrix(61, IDENTITY), last), masks=(7,),
+                          order=(1, 2, 0), drc=(*lower_codes, 151))
+
+        custom = unit(Matrix(61, IDENTITY, mode=3, custom=115), (103, 139))
+        want = [tuple((x + y + z) * drc_gain(-3) for x, y, z in zip(*t)) for t in reference]
+        self.check_drc(self.compare([custom], want, mask=7), 0, custom=4)
+        main = Matrix(61, IDENTITY, mode=0, limit=7)
+        want = [tuple((x + y) * drc_gain(-6) + z for x, y, z in zip(*t)) for t in reference]
+        self.check_drc(self.compare([unit(main, (103, 103))], want, mask=7), 3)
+        self.decode([unit(main, (103, 139))], '--presentation', '0', reject=True)
+
+    def test_drc_options(self):
+        src, dst = self.root / 'drc.dts', self.root / 'drc.f32'
+        src.write_bytes(b''.join(drc_mix(self.cores)))
+        for mode, value in [('mix', '-1'), ('mix', '101'), ('mix', '1.5'), ('core', '15')]:
+            with self.subTest(mode=mode, value=value):
+                cmd = [args.streams, 'decode', 'dts-' + mode, src, dst, '--presentation', '0', '--mix-drc', value]
+                proc = subprocess.run(cmd, capture_output=True)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertFalse(dst.exists())
+                if args.cli:
+                    cmd = [args.cli, 'inspect', src, '--dts-native-' + mode, '--presentation', '0',
+                           '--dts-mix-drc', value]
+                    proc = subprocess.run(cmd, capture_output=True)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+
+    def test_legacy_core_drc(self):
+        # First AU uses Core RANGE, second has a Rev2 AUX update, and
+        # the third supplies ExSS Rev2 as well. Each overrides its predecessor.
+        main, extra = self.source(self.cores), self.source(self.alt)
+        coded = [core_range(au, (139, 103)) for au in self.cores]
+        self.assertEqual(self.source(coded), main)  # Standalone Core keeps its level.
+        matrix = Matrix(61, IDENTITY, mode=0, limit=7)
+        units = []
+        for i, (a, b) in enumerate(zip(coded, self.alt)):
+            primary = core_aux(a, (87, 143)) if i else a
+            units.append(mix_au((primary, b), (None, matrix), rev2=((151, 123), None) if i == 2 else None))
+        levels = (3, -6, -10, 4, 6, -1)
+        expected = [tuple(x * drc_gain(levels[i // 256]) + y for x, y in zip(u, v))
+                    for i, (u, v) in enumerate(zip(main, extra))]
+        self.check_drc(self.compare(units, expected), 1, rev2=1)
+
+    def test_core_aux_drc(self):
+        # An ES downmix in the primary applies its own -6 dB factor to
+        # the secondary. This adjustment survives zero requested DRC.
+        matrix = Matrix(61, IDENTITY, mode=0, limit=7)
+        main, extra = self.source(self.cores), self.source(self.alt)
+        for override, percent in ((False, 100), (True, 100), (False, 0)):
+            with self.subTest(override=override, percent=percent):
+                rev2 = ((115, 127), None) if override else None
+                units = [mix_au((core_aux(a, (103, 151), 192), b), (None, matrix), rev2=rev2)
+                         for a, b in zip(self.cores, self.alt)]
+                expected = []
+                for i, (u, v) in enumerate(zip(main, extra)):
+                    db = ((-3, 0) if override else (-6, 6))[i // 256 % 2]
+                    expected.append(tuple(x * drc_gain(db, percent) + y * gain(-6) / 32768 for x, y in zip(u, v)))
+                used = int(percent != 0)
+                self.check_drc(self.compare(units, expected, percent=percent), used, rev2=used, percent=percent)
+
+    def test_drc_rev2_high_rate(self):
+        # Rev2 runs on the ExSS clock. An interval spans 512 samples
+        # at 96 kHz or 1024 at 192 kHz, even though both encode two gains.
+        matrix = Matrix(0, IDENTITY, mode=1, limit=7)
+        for rate in (96000, 192000):
+            with self.subTest(rate=rate):
+                ma = hd(self.root / f'ma-{rate}.dts').samples
+                _, pcm = self.decode(ma, mode='xll-core')
+                units = []
+                for base, xll in map(split, ma):
+                    source = asset(base, kind=21, static=False, extra=xll)
+                    units.append(mix_au((source, source), (None, matrix), rates=(rate, rate),
+                                        rev2=(None, (79, 127))))
+                ticks = 512 * rate // 48000
+                expected = [tuple(x * drc_gain(-12 if i % ticks < ticks // 2 else 0) for x in frame)
+                            for i, frame in enumerate(frames(pcm))]
+                report = self.compare(units, expected, rate=rate, ticks=ticks)
+                self.check_drc(report, 2, rev2=2)
+
     def test_lossless_and_high_resolution_sources(self):
         # Keep the MA asset's low-band Core history through a residual
         # in AU 2. The independent XLL input must never borrow that Core.
@@ -254,6 +469,15 @@ class MixedAudio(unittest.TestCase):
                     for u, v in zip(frames(a, 6), frames(b))]
         self.compare(units, expected, ticks=4096)
 
+        # A 4096-tick LBR AU spans the maximum 16 Rev2 intervals.
+        matrix = Matrix(61, ((0, 61, 0, 0, 0, 0), (0, 0, 61, 0, 0, 0)), mode=1, limit=7)
+        codes = tuple(127 - 4 * n for n in range(16))
+        long_au = mix_au((lbr(primary), lbr(alternate)), (None, matrix), channels=(6, 2),
+                         layouts=(15,), ticks=4096, rev2=(None, codes))
+        expected = [tuple(x + y * drc_gain(-(i // 256 % 16)) for x, y in zip(u, v + (0, 0, 0, 0)))
+                    for i, (u, v) in enumerate(zip(frames(a, 6), frames(b)))]
+        self.check_drc(self.compare([long_au] * 3, expected, ticks=4096), 2, rev2=2)
+
     def test_selection_and_damage(self):
         a, b, c = self.cores
         bad = bytearray(a)
@@ -278,7 +502,6 @@ class MixedAudio(unittest.TestCase):
                 ('damaged supplementary', mix_au((a, bad), (None, Direct(61)))),
                 ('changed mask', mix_au((a, b, c), (None, None, Direct(61)), masks=(5,))),
                 ('external', mix_au((a, b), (None, Matrix(61, matrix.rows, external=True)))),
-                ('DRC', mix_au((a, b), (None, Matrix(61, matrix.rows, limit=1)))),
                 ('gain', mix_au((a, b), (None, Direct(62)))),
                 ('matrix', mix_au((a, b), (None, Matrix(61, ((61, 0), (0, 63)))))),
                 ('post', mix_au((a, b), (None, Matrix(61, matrix.rows, post=61))))]:
@@ -313,7 +536,7 @@ class MixedAudio(unittest.TestCase):
                            check=True, capture_output=True)
             self.assertEqual(actual.read_bytes(), expected.read_bytes())
 
-    def check_track(self, src, index, want, rate=48000, mask=3):
+    def check_track(self, src, index, want, rate=48000, mask=3, percent=None):
         option = '--dts-native-mix'
         row = rows(subprocess.check_output([args.cli, 'tracks', src], text=True))[index]
         self.assertTrue(row['codec_supported'] and row['dts_presentation_required'], row)
@@ -323,8 +546,14 @@ class MixedAudio(unittest.TestCase):
                           first['sample_rate'], first['channels']),
                          ((mask & -mask).bit_length() - 1, mask, option, rate, 2))
         opts = ('--stream', str(index), option, '--presentation', '0')
+        if percent is not None:
+            opts += ('--dts-mix-drc', str(percent))
         report = rows(subprocess.check_output([args.cli, 'inspect', src, *opts], text=True))
-        self.assertEqual([r['exss_asset_mask'] for r in report if r['type'] == 'frame'], [mask] * 3)
+        decoded = [r for r in report if r['type'] == 'frame']
+        self.assertEqual([r['exss_asset_mask'] for r in decoded], [mask] * 3)
+        if percent is not None:
+            for frame in decoded:
+                self.check_drc(frame, 3, percent=percent)
         dst, cuts = self.root / 'mixed.wav', self.root / 'reads.txt'
         cmd = [args.cli, 'render', src, *opts, '--target', '2.0', '--overwrite', '-o', dst]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
@@ -359,6 +588,22 @@ class MixedAudio(unittest.TestCase):
                 src.write_bytes(data)
                 want = b''.join(clip(pcm, a, b, 2) for a, b in windows)
                 self.check_track(src, index, want)
+
+    def test_drc_containers(self):
+        if not args.cli:
+            self.skipTest('requires file CLI')
+        units = drc_mix(self.cores)
+        percent = 37
+        _, pcm = self.decode(units, '--presentation', '0', '--mix-drc', str(percent))
+        mkv = self.root / 'drc.mkv'
+        mkv.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, units, 5_000_000, 'ebml', 32)]))
+        self.check_track(mkv, 0, clip(pcm, 0, 1296, 2), percent=percent)
+        edits = ((35, 660), (982, 534))
+        ddts = pack('>IIIBIHB', 48000, 0, 0, 24, 19 << 25 | 31 << 18, 2, 0x80)
+        track = Track(units, 512, 48000, ddts, 48000, edits, fourcc=b'dtsh')
+        mp4 = self.root / 'drc.mp4'
+        mp4.write_bytes(movie(track, movie_clock=48000, fragmented=True, fragment_size=2)[0])
+        self.check_track(mp4, 0, b''.join(clip(pcm, a, a + n, 2) for a, n in edits), percent=percent)
 
     def test_high_rate_movie(self):
         if not args.cli:

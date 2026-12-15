@@ -304,7 +304,7 @@ OOA_LAYOUT(ooa_dts_config,
     OOA_FIELD_END(presentation), OOA_FIELD_END(epoch), OOA_FIELD_END(start_sample), OOA_FIELD_END(source_byte_offset),
     OOA_FIELD_END(object_count), OOA_FIELD_END(object_ids), OOA_FIELD_END(ace),
     OOA_FIELD_END(express_presentation), OOA_FIELD_END(uhd_presentation), OOA_FIELD_END(uhd_adjustments),
-    OOA_FIELD_END(exss_presentation))
+    OOA_FIELD_END(exss_presentation), OOA_FIELD_END(exss_mix_drc_percent))
 OOA_LAYOUT(ooa_dts_ace_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(prediction), OOA_FIELD_END(binding), OOA_FIELD_END(lookahead_samples),
@@ -323,7 +323,7 @@ OOA_LAYOUT(ooa_dts_info,
     OOA_FIELD_END(uhd_studios), OOA_FIELD_END(uhd_default_representation), OOA_FIELD_END(uhd_default_channel_mask),
     OOA_FIELD_END(uhd_objects), OOA_FIELD_END(uhd_static_metadata), OOA_FIELD_END(uhd_pbr),
     OOA_FIELD_END(core_padding_samples), OOA_FIELD_END(reserved_after_padding), OOA_FIELD_END(exss),
-    OOA_FIELD_END(exss_asset_mask))
+    OOA_FIELD_END(exss_asset_mask), OOA_FIELD_END(exss_drc))
 OOA_LAYOUT(ooa_truehd_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(presentation), OOA_FIELD_END(layout),
     OOA_FIELD_END(epoch), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),

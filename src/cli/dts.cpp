@@ -450,6 +450,13 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
             if (api.abi_minor >= 43 && dts.profile == OOA_DTS_EXSS_MIX &&
                 dts.written_size >= offsetof(ooa_dts_info, exss_asset_mask) + sizeof(dts.exss_asset_mask))
                 row["exss_asset_mask"] = dts.exss_asset_mask;
+            if (api.abi_minor >= 44 && dts.profile == OOA_DTS_EXSS_MIX &&
+                dts.written_size >= offsetof(ooa_dts_info, exss_drc) + sizeof(dts.exss_drc)) {
+                const auto &drc = dts.exss_drc;
+                row["exss_drc"] = json::object{{"requested_percent", drc.requested_percent},
+                                               {"asset_mask", drc.asset_mask}, {"rev2_mask", drc.rev2_mask},
+                                               {"custom_mask", drc.custom_mask}};
+            }
         }
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);
@@ -547,6 +554,11 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
             } else {
                 config.required_flags = OOA_DTS_SELECT_EXSS_PRESENTATION;
                 config.exss_presentation = *options.exss_presentation;
+                if (options.mix_drc_percent) {
+                    if (api.abi_minor < 44) throw std::runtime_error("--dts-mix-drc requires libooa ABI 1.44");
+                    config.required_flags |= OOA_DTS_EXSS_MIX_DRC_PERCENT;
+                    config.exss_mix_drc_percent = *options.mix_drc_percent;
+                }
             }
         }
     } else {

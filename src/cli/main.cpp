@@ -114,6 +114,7 @@ void usage() {
                  "--dts-native-express-stereo [--presentation N] selects the asset's embedded stereo pair.\n"
                  "For native DTS-HD readers, --presentation 0..7 selects an ExSS 0 programme.\n"
                  "--dts-native-mix --presentation N combines the programme's active assets using its mix metadata.\n"
+                 "--dts-mix-drc 0..100 requests pre-mix compression (default 100, limited by the programme).\n"
                  "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--adapt-bed | --binaural-filters NAME] "
@@ -246,6 +247,7 @@ Options parse(int argc, char **argv) {
     if (inspect || render) {
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id or native DTS-HD presentation")(
             "dts-start-at-xll", po::bool_switch(&o.dts.start_at_xll), "preroll initial compatible-only AUs")(
+            "dts-mix-drc", po::value<int>(), "DTS-HD pre-mix DRC percentage")(
             "dts-uhd", "read DTS-UHD XLL scenes")(
             "dts-uhd-presentation", po::value<int>(), "zero-based ordinal among selectable DTS-UHD presentations")(
             "dts-source-index", po::value<std::string>(), "DTS-UHD type 7 source index width")(
@@ -418,6 +420,12 @@ Options parse(int argc, char **argv) {
     }
     if (o.dts.hd && o.dts.hd->kind == DtsHdKind::mix && !o.dts.exss_presentation)
         throw po::error("--dts-native-mix requires --presentation 0..7");
+    if (vars.count("dts-mix-drc")) {
+        const auto percent = vars["dts-mix-drc"].as<int>();
+        if (!o.dts.hd || o.dts.hd->kind != DtsHdKind::mix || percent < 0 || percent > 100)
+            throw po::error("--dts-mix-drc requires --dts-native-mix and an integer in 0..100");
+        o.dts.mix_drc_percent = static_cast<unsigned>(percent);
+    }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
     if (render && !targets.contains(o.target)) throw po::error("unknown target layout");
@@ -897,6 +905,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_express_presentation_selection", express_selection_supported(api)},
                      {"dts_exss_presentation_selection", exss_selection_supported(api)},
                      {"dts_native_exss_mix", dts_hd_supported(api, native_mix)},
+                     {"dts_exss_mix_drc", api.abi_minor >= 44 && dts_hd_supported(api, native_mix)},
                      {"dts_native_exss_mix_seek", dts_hd_seek_supported(api, false, native_mix)},
                      {"dts_native_exss_mix_binaural_seek", dts_hd_seek_supported(api, true, native_mix)},
                      {"dts_native_xll", dts_hd_supported(api, native_xll)},

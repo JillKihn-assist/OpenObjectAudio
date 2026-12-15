@@ -51,6 +51,11 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
             if (api->abi_minor >= 43 && metadata.profile == OOA_DTS_EXSS_MIX &&
                 metadata.written_size >= offsetof(ooa_dts_info, exss_asset_mask) + sizeof(metadata.exss_asset_mask))
                 printf("Mixed asset mask 0x%x\n", metadata.exss_asset_mask);
+            if (api->abi_minor >= 44 && metadata.profile == OOA_DTS_EXSS_MIX &&
+                metadata.written_size >= offsetof(ooa_dts_info, exss_drc) + sizeof(metadata.exss_drc))
+                printf("Pre-mix DRC requested %u%%, assets 0x%x, Rev2 0x%x, custom 0x%x\n",
+                       metadata.exss_drc.requested_percent, metadata.exss_drc.asset_mask,
+                       metadata.exss_drc.rev2_mask, metadata.exss_drc.custom_mask);
             if (metadata.profile == OOA_DTS_UHD_ACE) {
                 ooa_dts_ace_info ace = {.struct_size = sizeof(ace)};
                 if (api->dts_ace_frame_info(frame, &ace) != OOA_OK) {
@@ -112,12 +117,13 @@ int main(int argc, char** argv) {
             {"express", OOA_DTS_NATIVE_EXPRESS_V1}, {"express-stereo", OOA_DTS_NATIVE_EXPRESS_STEREO_V1}
         };
         for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i)
-            if ((argc == 3 || argc == 4) && !strcmp(argv[2], modes[i].name)) cfg.presentation = modes[i].mode;
-        if (!cfg.presentation || (cfg.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 && argc != 4)) {
-            fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|ace|mode1|hd-objects|mix N|(core|mono-a|mono-b|xll|express|express-stereo) [N]]\n");
+            if (argc >= 3 && !strcmp(argv[2], modes[i].name)) cfg.presentation = modes[i].mode;
+        const int mix = cfg.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1;
+        if (!cfg.presentation || (mix ? (argc < 4 || argc > 5) : argc > 4)) {
+            fprintf(stderr, "Usage: ooa_c_dts INPUT [bed|objects|ace|mode1|hd-objects|mix N [PERCENT]|(core|mono-a|mono-b|xll|express|express-stereo) [N]]\n");
             return 2;
         }
-        if (argc == 4) {
+        if (argc >= 4) {
             if (argv[3][0] < '0' || argv[3][0] > '7' || argv[3][1]) {
                 fprintf(stderr, "Expected an ExSS programme index from 0 to 7\n");
                 return 2;
@@ -131,11 +137,27 @@ int main(int argc, char** argv) {
                 cfg.exss_presentation = id;
             }
         }
+        if (argc == 5) {
+            uint32_t percent = 0;
+            const char* text = argv[4];
+            if (!*text) return 2;
+            for (; *text; ++text) {
+                if (*text < '0' || *text > '9') return 2;
+                percent = percent * 10 + (uint32_t)(*text - '0');
+                if (percent > 100) return 2;
+            }
+            cfg.required_flags |= OOA_DTS_EXSS_MIX_DRC_PERCENT;
+            cfg.exss_mix_drc_percent = percent;
+        }
     }
     ooa_api_v1 api = {0};
     if (ooa_get_api(1, 8, sizeof(api), &api) != OOA_OK ||
         api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info)) {
         fprintf(stderr, "Requires libooa ABI 1.8\n");
+        return 1;
+    }
+    if ((cfg.required_flags & OOA_DTS_EXSS_MIX_DRC_PERCENT) && api.abi_minor < 44) {
+        fprintf(stderr, "Pre-mix DRC levels require libooa ABI 1.44\n");
         return 1;
     }
     if (cfg.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION && api.abi_minor < 42) {

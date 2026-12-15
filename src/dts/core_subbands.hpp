@@ -6,6 +6,7 @@
 #endif
 
 #include <ooa/bit_reader.hpp>
+#include <ooa/dts_hd.hpp>
 #include <ooa/dts_probe.hpp>
 #include <ooa/speaker_layout.hpp>
 
@@ -55,6 +56,8 @@ struct CoreBands {
     std::vector<XxchMix> xxch;
 #endif
     bool perfect{}, sum_front{}, sum_surround{}, es{};
+    DtsDrc drc{}; // One code per 256 Core samples, including replicated subframe RANGE.
+    std::optional<unsigned> es_downmix_index;
     std::span<const SpeakerRole> roles;
     // Signed 24-bit values in Core transmission order, then by 32-sample block and band.
     std::vector<std::vector<CoreBlock>> channels;

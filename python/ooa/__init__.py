@@ -68,6 +68,7 @@ SCENE_ADAPT_BED = 4096
 DTS_NATIVE_ACE = 8192
 DTS_SELECT_EXPRESS_PRESENTATION = 16384
 DTS_SELECT_EXSS_PRESENTATION = 0x40000000  # ooa_dts_config only.
+DTS_EXSS_MIX_DRC_PERCENT = 0x20000000  # ooa_dts_config only.
 DTS_NATIVE_XLL = 32768
 DTS_UHD_INDEX_LAST = 65536
 DTS_UHD_INDEX_COUNT = 131072
@@ -512,6 +513,10 @@ class Library:
         """Whether native_exss_mix_v1 can mix the assets of a selected ExSS 0 programme."""
         return self._dts_capability(43, DTS_NATIVE_CORE)
 
+    def can_set_dts_exss_mix_drc(self) -> bool:
+        """Whether the native ExSS mixer accepts a pre-mix DRC percentage."""
+        return self._dts_capability(44, DTS_NATIVE_CORE)
+
     def _dts_uhd_capability(self, minor: int, flag: int) -> bool:
         return self.abi >= (1, minor) and bool(self._capability(
             FEATURES.index("dts_uhd_objects"), required_flags=flag).supported)
@@ -679,6 +684,7 @@ class Library:
                 "dts_express_presentation_selection": self.can_select_dts_express_presentation(),
                 "dts_exss_presentation_selection": self.can_select_dts_exss_presentation(),
                 "dts_native_exss_mix": self.can_decode_dts_native_exss_mix(),
+                "dts_exss_mix_drc": self.can_set_dts_exss_mix_drc(),
                 "dts_native_ace": self.can_decode_dts_native_ace(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
@@ -740,7 +746,7 @@ class Library:
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
                    ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
-                   exss_presentation: int | None = None,
+                   exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
                    uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
                    uhd_new_points: str = "strict", uhd_bed_order: str = "strict",
                    uhd_adjustments: Iterable[UhdAdjustment] | None = None):
@@ -755,14 +761,15 @@ class Library:
         object metadata and user adjustments (1.36), presentation loudness and DRC metadata (1.37),
         UHD XLL peak bit rate buffering and decoder preroll (1.39),
         embedded Express stereo mixes (1.40), dual mono and Core termination (1.41),
-        native ExSS 0 programme selection (1.42) and multi-asset mixing (1.43).
+        native ExSS 0 programme selection (1.42), multi-asset mixing (1.43)
+        and pre-mix dynamic range control (1.44).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset,
                          ace_prediction=ace_prediction, ace_source_order=ace_source_order,
                          express_presentation=express_presentation, exss_presentation=exss_presentation,
-                         uhd_source_index=uhd_source_index,
+                         exss_mix_drc_percent=exss_mix_drc_percent, uhd_source_index=uhd_source_index,
                          uhd_scale=uhd_scale, uhd_presentation=uhd_presentation, uhd_new_points=uhd_new_points,
                          uhd_bed_order=uhd_bed_order, uhd_adjustments=uhd_adjustments)
 

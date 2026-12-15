@@ -33,7 +33,7 @@ import dts_express as express
 from dts_express_presentations import multiplex
 from fixtures import dts_embedded
 from fixtures.dts_lbr_downmix import stereo_pairs
-from fixtures.dts_mix import Direct, mix_au, stereo_mix
+from fixtures.dts_mix import Direct, Matrix, drc_mix, mix_au, stereo_mix
 
 TESTS = Path(__file__).resolve().parent
 NATIVE_DTS = ("native_core_v1", "native_xll_core_v1", "native_hd_objects_v1", "native_fixed_heights_v1",
@@ -371,6 +371,32 @@ class WrapperTests(unittest.TestCase):
             self.assertFalse(self.library.can_decode_dts_native_exss_mix())
             with self.assertRaises(ooa.CapabilityError):
                 self.library.dts_reader(presentation=mode, exss_presentation=0)
+
+    def test_dts_exss_mix_drc_capability_and_options(self):
+        if self.library.abi < (1, 44) and not hasattr(self.library, "can_set_dts_exss_mix_drc"):
+            self.skipTest("installed Python package predates ExSS pre-mix DRC")
+        options = dict(presentation="native_exss_mix_v1", exss_presentation=0)
+        enabled = self.library.can_set_dts_exss_mix_drc()
+        self.assertEqual(enabled, self.library.abi >= (1, 44) and self.library.can_decode_dts_native_core())
+        self.assertEqual(self.library.capability_report()["dts_exss_mix_drc"], enabled)
+        for value, error in ((-1, ValueError), (101, ValueError), (1 << 32, ValueError),
+                             (False, TypeError), (5.0, TypeError), ("100", TypeError)):
+            with self.subTest(value=value), self.assertRaises(error):
+                self.library.dts_reader(**options, exss_mix_drc_percent=value)
+        for mode in ("auto", "uhd_objects", "native_core_v1", "native_express_v1"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.library.dts_reader(presentation=mode, exss_mix_drc_percent=0)
+        if not self.library.can_decode_dts_native_exss_mix():
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(**options, exss_mix_drc_percent=50)
+            return
+        with patch.object(self.library, "abi", (1, 43)):
+            self.assertFalse(self.library.can_set_dts_exss_mix_drc())
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(**options, exss_mix_drc_percent=0)
+            self.assertEqual(missing.exception.feature, "dts_exss_mix_drc")
+            with self.library.dts_reader(**options) as reader:
+                self.assertIs(reader.finish(), ooa.END)
 
     def test_dts_express_selection_capability_and_options(self):
         if self.library.abi < (1, 24) and not hasattr(self.library, "can_select_dts_express_presentation"):
@@ -1985,6 +2011,8 @@ class DtsReaderTests(unittest.TestCase):
                 self.assertEqual(offset, sum(map(len, units[:i])))
                 self.assertEqual((meta.profile, meta.exss_presentation, meta.exss_asset, meta.exss_asset_mask),
                                  ("exss_mix", 0, 0, 3))
+                if self.library.abi >= (1, 44):
+                    self.assertEqual(meta.exss_drc, ooa.dts.DtsExssDrc(100, 0, 0, 0))
                 self.assertEqual((scene.sample_rate, scene.start_sample, scene.sample_count), (48000, 512 * i, 512))
                 bed, = scene.elements
                 self.assertEqual([s.name for s in bed.speakers], ["front_left", "front_right"])
@@ -2014,11 +2042,65 @@ class DtsReaderTests(unittest.TestCase):
             self.assertEqual((complete.exss_presentation, complete.exss_asset, complete.exss_asset_mask), (1, 1, 10))
             # ABI 1.42 may write tail padding at the new field's offset.
             without_mask = replace(complete, exss_asset_mask=None)
+            if self.library.abi >= (1, 44):
+                without_mask = replace(without_mask, exss_drc=None)
             with patch.object(self.library, "abi", (1, 42)):
                 self.assertEqual(first.dts_info(), without_mask)
             prefix = ooa.dts.Info(struct_size=ooa.dts.Info.exss_asset_mask.offset, exss_asset_mask=255)
             with patch.object(ooa.dts, "sized", return_value=prefix):
                 self.assertEqual(first.dts_info(), without_mask)
+
+    def test_exss_pre_mix_drc_percentage_and_history(self):
+        if not self.native_core or self.library.abi < (1, 44):
+            self.skipTest("requires native ExSS pre-mix DRC")
+        units = drc_mix(self.core)
+        with self.library.dts_reader(presentation="native_core_v1") as reader:
+            main = self.collect_dts(reader.decode([self.core]))
+            self.assertIsNone(main[0][1].exss_drc)
+            reader.reset()
+            extra = self.collect_dts(reader.decode([self.core[192:] + self.core[:192]]))
+        for percent in (None, 0, 35, 100):
+            with self.subTest(percent=percent), self.library.dts_reader(
+                    presentation="native_exss_mix_v1", exss_presentation=0,
+                    exss_mix_drc_percent=percent) as reader:
+                frames = self.collect_dts(reader.decode(units))
+                self.assertEqual(len(frames), 3)
+                requested = 100 if percent is None else percent
+                # Apply the 60% ceiling in dB before conversion to linear gain.
+                amount = min(requested, 60) / 100
+                a, b = 10 ** (-6 * amount / 20), 10 ** (3 * amount / 20)
+                for i, (_, meta, scene) in enumerate(frames):
+                    self.assertEqual(meta.exss_drc, ooa.dts.DtsExssDrc(requested, 3 if requested else 0, 0, 0))
+                    for signal in scene.elements[0].signal_ids:
+                        primary, secondary = main[i][2].plane(signal), extra[i][2].plane(signal)
+                        for n, sample in enumerate(scene.plane(signal)):
+                            self.assertAlmostEqual(sample, primary[n] * a + secondary[n] * b, delta=2e-7)
+                reader.reset(start_sample=512, source_byte_offset=len(units[0]))
+                reader.preroll(units[0])
+                with reader.clone(0) as resumed:
+                    self.assertEqual(self.collect_dts(resumed.decode(units[1:])), frames[1:])
+
+    def test_exss_drc_sources_and_short_view(self):
+        if not self.native_core or self.library.abi < (1, 44):
+            self.skipTest("requires native ExSS pre-mix DRC")
+        a, b = self.core[:192], self.core[192:384]
+        identity = ((61, 0), (0, 61))
+        rev2 = mix_au((a, b), (None, Matrix(61, identity, limit=7)), drc=(151, 139), rev2=((103, 127), None))
+        custom = mix_au((b, a), (None, Matrix(61, identity, mode=3, custom=103)), drc=(151, 139))
+        with self.library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=0,
+                                     input_mode="access_unit") as reader:
+            first, second = reader.decode([rev2, custom])
+        with first, second:
+            complete = first.dts_info()
+            self.assertEqual(complete.exss_drc, ooa.dts.DtsExssDrc(100, 3, 1, 0))
+            self.assertEqual(second.dts_info().exss_drc, ooa.dts.DtsExssDrc(100, 0, 0, 2))
+            without_drc = replace(complete, exss_drc=None)
+            with patch.object(self.library, "abi", (1, 43)):
+                self.assertEqual(first.dts_info(), without_drc)
+            field = ooa.dts.Info.exss_drc
+            prefix = ooa.dts.Info(struct_size=field.offset + field.size - 1)
+            with patch.object(ooa.dts, "sized", return_value=prefix):
+                self.assertEqual(first.dts_info(), without_drc)
 
     def test_native_dual_mono_preroll(self):
         if not self.native_core or self.library.abi < (1, 41):
