@@ -3,12 +3,10 @@
 #include "hd_gain.hpp"
 #include "speaker_masks.hpp"
 #include "xll.hpp"
-#include "xll_synthesis.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cmath>
 #include <utility>
 
 namespace ooa::dts {
@@ -187,16 +185,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
         // precision independently of its 16- or 24-bit storage width.
         if (set.bits > layout.bits)
             return {.error = "XLL precision exceeds ExSS maximum", .failure = Failure::corrupt};
-        for (auto& plane : std::span(set.pcm).first(set.channels)) {
-            plane = planes.first(samples);
-            planes = planes.subspan(samples);
-        }
-        if (set.bands == 2) {
-            for (auto& plane : std::span(set.upper.pcm).first(set.channels)) {
-                plane = upper.first(samples);
-                upper = upper.subspan(samples);
-            }
-        }
+        set.bind_planes(planes, upper, samples);
     }
     if (previous.primary_sets > xll::max_primary || used.size() - previous.primary_sets > xll::max_supplementary)
         throw std::string_view("unsupported_dts_xll_groups");
@@ -244,19 +233,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
         for (const auto& set : used) {
             if (!(channel.bit & set.map.speakers)) continue;
             const auto ch = static_cast<unsigned>(std::popcount(set.map.speakers & (channel.bit - 1)));
-            std::span<const std::int32_t> signal = set.pcm[ch];
-            if (frame.bands == 2) {
-                xll::synthesize(signal, set.upper.pcm[ch], set.history[ch], joined);
-                signal = joined;
-            }
-            const auto limit = 1 << (set.bits - 1);
-            const auto scale = std::ldexp(1.0f, 1 - static_cast<int>(set.bits));
-            const auto dest = result.speakers.size();
-            for (unsigned i = 0; i < frames; ++i) {
-                const auto sample = signal[i];
-                if (sample < -limit || sample >= limit) throw std::string_view("dts_xll_pcm_range");
-                result.pcm[i * layout.channels + dest] = static_cast<float>(sample) * scale;
-            }
+            set.write_pcm(ch, joined, std::span(result.pcm).subspan(result.speakers.size()), layout.channels);
             result.speakers.push_back(channel.role);
         }
     }

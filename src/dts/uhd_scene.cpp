@@ -431,7 +431,8 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     // TS 103 491 §§6.4.6.9, 7.8.11.21. Metadata is sampled on the FTOC
     // clock. Only the bound scene is expressed in decoded PCM samples.
     if (!frame.clock_rate ||
-        (frame.sample_rate != frame.clock_rate && frame.sample_rate != 2ull * frame.clock_rate))
+        (frame.sample_rate != frame.clock_rate && frame.sample_rate != 2ull * frame.clock_rate &&
+         frame.sample_rate != 4ull * frame.clock_rate))
         return {"unsupported_dts_uhd_object_clock", {}, DtsUhdSceneStage::timeline};
     const auto samples_per_tick = frame.sample_rate / frame.clock_rate;
     if (std::uint64_t{frame.frame_duration} * samples_per_tick != frame.samples ||

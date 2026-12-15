@@ -78,17 +78,17 @@ static void endpoint(ooa_endpoint state, unsigned channel, enum route route, uns
     CHECK(state.gain == gain[channel]);
 }
 
-static void verify(const ooa_frame* frame, enum route route, unsigned au, uint32_t offset, uint32_t bytes,
-                   uint64_t expected_epoch) {
-    const unsigned samples = route == crossing ? 2 * tick : tick;
-    const unsigned base = route == crossing ? 0 : au * tick;
+static void verify_timed(const ooa_frame* frame, enum route route, unsigned au, uint32_t offset, uint32_t bytes,
+                         uint64_t expected_epoch, unsigned rate, unsigned period, unsigned periods) {
+    const unsigned samples = period * periods;
+    const unsigned base = route == crossing ? 0 : au * samples;
     ooa_frame_info info = {.struct_size = sizeof(info)};
     CHECK(api.frame_info(frame, &info) == OOA_OK && info.profile == OOA_SCENE_PROFILE);
     CHECK(info.intent == OOA_COMPLETE_SCENE && info.base_decoded && info.scene_bound);
     CHECK(info.epoch == expected_epoch && info.start_sample == start + au * samples && info.sequence == au);
     CHECK(info.source_known && info.access_unit == au && info.source_byte_offset == origin + offset);
-    CHECK(info.sample_rate == 48000 && info.sample_count == samples);
-    CHECK(info.element_count == 2 && info.signal_count == 2 && info.update_count == 2 * (samples / tick));
+    CHECK(info.sample_rate == rate && info.sample_count == samples);
+    CHECK(info.element_count == 2 && info.signal_count == 2 && info.update_count == 2 * periods);
     ooa_dts_info dts = {.struct_size = sizeof(dts)};
     CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.access_unit_bytes == bytes);
     CHECK(dts.profile == OOA_DTS_UHD_XLL && !dts.standard_heights && !dts.compatibility_fallback);
@@ -114,14 +114,21 @@ static void verify(const ooa_frame* frame, enum route route, unsigned au, uint32
         CHECK(api.frame_update(frame, i, &u) == OOA_OK && u.kind == OOA_PHYSICAL_LINEAR);
         CHECK(u.absolute_time_known && u.begin_sample == u.end_sample);
         const unsigned ch = channel_of(u.element_id);
-        const unsigned step = u.activation == OOA_UPDATE;
-        CHECK(step || u.activation == OOA_INITIAL);
-        CHECK(u.begin_sample == info.start_sample + step * tick);
-        endpoint(u.first, ch, route, base + step * tick);
-        endpoint(u.last, ch, route, base + step * tick);
+        CHECK(u.begin_sample >= info.start_sample && u.begin_sample < info.start_sample + samples);
+        const unsigned step = (unsigned)(u.begin_sample - info.start_sample) / period;
+        CHECK(u.activation == (step ? OOA_UPDATE : OOA_INITIAL));
+        CHECK(u.begin_sample == info.start_sample + step * period);
+        const unsigned position_tick = (route == crossing ? step : au) * tick;
+        endpoint(u.first, ch, route, position_tick);
+        endpoint(u.last, ch, route, position_tick);
         updates |= 1u << (2 * step + ch);
     }
     CHECK(updates == (1u << info.update_count) - 1);
+}
+
+static void verify(const ooa_frame* frame, enum route route, unsigned au, uint32_t offset, uint32_t bytes,
+                   uint64_t expected_epoch) {
+    verify_timed(frame, route, au, offset, bytes, expected_epoch, 48000, tick, route == crossing ? 2 : 1);
 }
 
 static void render(ooa_frame* const frames[2], enum route route) {
@@ -259,6 +266,43 @@ static void damaged_payload(uint8_t* data, uint32_t split, uint32_t mode) {
 }
 
 #if OOA_ABI_MINOR >= 10
+/* Four PCM samples per clock tick. Clone one byte before the final
+   AU is complete, including the 16,384-sample single-packet case. */
+static void quad_rates(const char* dir, uint8_t* data) {
+    const struct { const char* name; unsigned rate, periods; } cases[] = {
+        {"objects-128000.dtsuhd", 128000, 1},
+        {"objects-176400.dtsuhd", 176400, 1},
+        {"objects-192000.dtsuhd", 192000, 1},
+        {"objects-192000-long.dtsuhd", 192000, 8}
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const uint32_t size = load(dir, cases[i].name, data);
+        const int pair = cases[i].periods == 1;
+        ooa_dts_reader* reader = create(OOA_BYTE_STREAM);
+        ooa_frame* frame = NULL;
+        uint32_t offset = 0, used;
+        if (pair) {
+            CHECK(api.dts_push(reader, data, size, &offset, &frame) == OOA_OK && frame);
+            verify_timed(frame, surrounds, 0, 0, offset, epoch, cases[i].rate, 4 * tick, 1);
+            api.frame_release(frame);
+        }
+        CHECK(size > offset + 1);
+        const uint32_t prefix = size - offset - 1;
+        CHECK(api.dts_push(reader, data + offset, prefix, &used, &frame) == OOA_NEED_INPUT);
+        CHECK(used == prefix && !frame);
+        ooa_dts_reader* copy = NULL;
+        CHECK(api.dts_clone(reader, epoch + 1, &copy) == OOA_OK && copy);
+        api.dts_destroy(reader);
+        CHECK(api.dts_push(copy, data + size - 1, 1, &used, &frame) == OOA_OK && used == 1 && frame);
+        ooa_frame* end = NULL;
+        CHECK(api.dts_finish(copy, &end) == OOA_END && !end);
+        api.dts_destroy(copy);
+        verify_timed(frame, pair ? surrounds : crossing, pair ? 1 : 0, offset, size - offset, epoch + 1,
+                     cases[i].rate, 4 * tick, cases[i].periods);
+        api.frame_release(frame);
+    }
+}
+
 static void checkpoint(const uint8_t* data, uint32_t size, uint32_t split, uint32_t mode, uint32_t prefix) {
     ooa_dts_reader* source = create(mode);
     ooa_frame* frame = NULL;
@@ -2093,6 +2137,7 @@ int main(int argc, char** argv) {
 #if OOA_ABI_MINOR >= 10
     if (api.abi_minor >= 10) {
         CHECK(api.dts_clone);
+        quad_rates(argv[1], data);
         checkpoints(argv[1], data);
     }
 #endif

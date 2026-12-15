@@ -43,8 +43,8 @@ struct DtsUhdSceneResult {
 // distinct ElementIds. The physical ramp carries the unit direction.
 // Point geometry preserves non-unit distances and linked source screens.
 // Active sources require an explicit smoothing code.
-// A 512-tick step spans 512 or 1024 PCM samples
-// at the original or doubled FTOC clock rate, respectively.
+// A 512-tick step spans 512, 1024 or 2048 PCM samples at 1x, 2x
+// or 4x the FTOC clock rate, respectively.
 //
 // ElementId = 1 + 256 * object ID + source index.
 // SignalId  = 1 + 256 * logical audio chunk index + XLL channel index.

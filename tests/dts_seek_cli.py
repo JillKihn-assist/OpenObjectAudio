@@ -508,6 +508,39 @@ class DtsSeekTests(unittest.TestCase):
     def test_default_options_and_stereo(self):
         self.compare(self.double, [(2047, 3), (4095, 1), (0, 4096)], target="2.0", rate=96000)
 
+    def test_fourfold_rate_checkpoints_and_edited_movie(self):
+        # The 32 kHz base clock is available only on elementary input.
+        self.compare(self.work / "objects-128000.dtsuhd", [(2048, 2048), (2047, 2), (0, 1)], rate=128000,
+                     seek=("--interval", "2048"))
+        for rate in (176400, 192000):
+            raw = self.work / f"objects-{rate}.dtsuhd"
+            audio = track(raw, repeat=2, edits=((480, 384), (1516, 2128)))
+            # Edit starts use the base clock. Lengths use the PCM movie
+            # clock. Both edits cross from a sync into a predicted frame.
+            repeated = self.work / "repeated.dtsuhd"
+            repeated.write_bytes(raw.read_bytes() * 2)
+            self.compare(repeated, [(1920, 384), (6064, 2128)], rate=rate, seek=("--interval", "2048"))
+            expected = wav_payload(self.wav)
+            cuts = [(464, 2048), (383, 2), (0, 2512), (2511, 1)]
+            for fragmented in (False, True):
+                with self.subTest(rate=rate, fragmented=fragmented):
+                    data, _ = mp4(pcm_track(), audio, movie_clock=rate, fragmented=fragmented, fragment_size=2)
+                    self.movie.write_bytes(data)
+                    requests, _ = self.compare(self.movie, cuts, "--stream", "1", rate=rate, seek=("--interval", "2048"))
+                    self.assertEqual(requests[0]["checkpoint_frame"], 6144)
+                    self.assertEqual(wav_payload(self.wav), b"".join(clip(expected, a, a + n) for a, n in cuts))
+
+    def test_fourfold_rate_full_length_access_unit(self):
+        raw = self.work / "objects-192000-long.dtsuhd"
+        cuts = [(16383, 1), (2047, 2), (0, 16384)]
+        self.compare(raw, cuts, rate=192000)
+        expected = wav_payload(self.wav)
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                self.movie.write_bytes(mp4(track(raw), fragmented=fragmented)[0])
+                self.compare(self.movie, cuts, rate=192000)
+                self.assertEqual(wav_payload(self.wav), expected)
+
     def reject(self, *args):
         before = {p: p.read_bytes() for p in self.work.iterdir()}
         result = subprocess.run([cli, *args], capture_output=True, text=True)

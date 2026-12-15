@@ -176,13 +176,13 @@ Bytes channel_sets(bool pair) {
     return data;
 }
 
-Bytes common_header(unsigned sets, unsigned segment_exponent, unsigned bytes) {
+Bytes common_header(unsigned sets, unsigned segment_exponent, unsigned bytes, unsigned band_crc = 0) {
     const unsigned size = 16 + (4 - bytes % 4) % 4;
     Bits header;
     header.put(32, 0x41a29547); header.put(4, 0); header.put(8, size - 1);
     header.put(5, 15); header.put(16, bytes + size - 1);
     header.put(4, sets - 1); header.put(4, 1); header.put(4, segment_exponent);
-    header.put(5, 11); header.put(8, 0);
+    header.put(5, 11); header.put(2, band_crc); header.put(6, 0);
     header.data.resize(size - 2);
     header.crc(4);
     return header.data;
@@ -253,6 +253,74 @@ void long_segments() {
         CHECK(plane[i] == (i == 511 ? -1.0f : i == 1023 ? 8388607.0f / 8388608 : 0.0f));
 }
 
+// One 0x42 chunk, two mono sets and two segments per band. A low-band
+// impulse immediately before the segment boundary and a high-band impulse
+// just after it must emerge on different channels without a filter reset.
+Bytes paired_bands(unsigned second_bits = 24, bool extra_bands = false) {
+    Bytes payload;
+    for (unsigned bits : {24u, second_bits}) {
+        Bits set;
+        set.put(10, 9); set.put(4, 0); set.put(1, 1);
+        set.put(5, bits - 1); set.put(5, 23); set.put(4, 14); // 192 kHz
+        set.put(5, 0); set.put(1, extra_bands);
+        set.put(7, 0); set.put(9, 0); // Both bands direct, all bits retained.
+        set.data.resize(8);
+        set.crc();
+        payload.insert(payload.end(), set.data.begin(), set.data.end());
+    }
+    Bits navi;
+    for (unsigned band : {0u, 1u}) {
+        for (unsigned seg : {0u, 1u}) {
+            for (unsigned ch : {0u, 1u}) {
+                Bits chunk;
+                if (seg) chunk.put(1, 1);
+                else {
+                    chunk.put(2, 2);
+                    chunk.put(5, 0); chunk.put(5, 21); // Linear, 22-bit codes.
+                }
+                for (unsigned i = 0; i < 512; ++i)
+                    chunk.put(22, band == ch && seg * 512 + i == 511 + ch ? 1u << 21 : 0);
+                if (band && !seg) {
+                    chunk.put(5, 31);
+                    for (unsigned i = 0; i < 7; ++i) chunk.put(32, 0);
+                }
+                chunk.crc();
+                navi.put(12, static_cast<unsigned>(chunk.data.size() - 1));
+                payload.insert(payload.end(), chunk.data.begin(), chunk.data.end());
+            }
+        }
+    }
+    navi.crc();
+    payload.insert(payload.end(), navi.data.begin(), navi.data.end());
+    const auto header = common_header(2, 9, static_cast<unsigned>(payload.size()), 3);
+    return uhd_fixture::frame(true, {}, {{2, 0x40, header}, {5, 0x42, payload}}, false, 512, 2, 2);
+}
+
+void dual_band_navigation() {
+    auto bytes = paired_bands();
+    const auto out = decode_frame(bytes);
+    CHECK(out && out.frames == 2048 && out.sample_rate == 192000 && out.signals.size() == 2);
+    // Q23 probes from the independent XLL impulse responses in
+    // dts_xll_synthesis_tests.cpp. Each nonzero response lasts 16 samples.
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        const auto& signal = out.signals[ch];
+        CHECK(signal.chunk_index == 5 && signal.channel_index == ch && signal.pcm.size() == 2048);
+        const auto first = 2 * (511 + ch);
+        for (unsigned i = 0; i < signal.pcm.size(); ++i)
+            if (i < first || i >= first + 16) CHECK(signal.pcm[i] == 0);
+        CHECK(signal.pcm[first] * 8388608 == (ch ? 62064 : -609));
+        CHECK(signal.pcm[first + 13] * 8388608 == (ch ? 753 : 1046855));
+        CHECK(signal.pcm[first + 15] * 8388608 == (ch ? 304 : 124127));
+    }
+    // The upper channel alone exceeds 16-bit precision after synthesis.
+    const auto narrow = decode_frame(paired_bands(16));
+    CHECK(!narrow && narrow.error == "dts_xll_pcm_range" && narrow.signals.empty());
+    CHECK(decode_frame(paired_bands(24, true)).error == "unsupported_dts_xll_bands");
+    bytes[bytes.size() - 15] ^= 1; // Last high-band CRC just before the 14-byte NAVI.
+    const auto corrupt = decode_frame(bytes);
+    CHECK(!corrupt && corrupt.error == "dts_xll_band_crc" && corrupt.signals.empty());
+}
+
 void boundaries() {
     auto [header, payload] = dts_uhd_fixture::xll();
     DtsUhdDirectory frame;
@@ -296,6 +364,7 @@ int main() try {
     split_planes();
     multi_set_navigation();
     long_segments();
+    dual_band_navigation();
     boundaries();
     return 0;
 } catch (const std::exception& error) {

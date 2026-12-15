@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "xll.hpp"
+#include "xll_synthesis.hpp"
 #include "crc.hpp"
 
 #include <algorithm>
@@ -315,8 +316,7 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     // replacement sets and explicit mapping matrices are outside this profile.
     if ((set.storage_bits != 16 && set.storage_bits != 24) || set.bits < 16 || set.bits > set.storage_bits ||
         dts_hd_sample_rates[frequency] != sample_rate ||
-        sample_rate > (carrier == Carrier::bed ? 192000U : 96000U) ||
-        fields.read(4))
+        sample_rate > 192000 || fields.read(4))
         throw std::string_view("unsupported_dts_xll_set");
     bool embedded{};
     if (carrier == Carrier::bed) {
@@ -330,15 +330,46 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     set.bands = read_band_count(fields.bits, sample_rate);
     if (!set.bands) throw std::string_view("truncated_dts_xll_data");
     if (set.bands > 2) throw std::string_view("unsupported_dts_xll_bands");
-    // Interband reconstruction and embedded downmix both need the
-    // wider allocation field for a 16-bit source.
-    set.allocation_bits = set.storage_bits == 16 && frame.channel_sets == 1 && set.bands == 1 ? 4 : 5;
+    // TS 102 114 Table 8-4 uses a four-bit ABIT for a single set in
+    // 16-bit storage. The ExSS two-band bed profile uses a wider field.
+    const bool wide = set.storage_bits > 16 || frame.channel_sets > 1 ||
+                      (carrier == Carrier::bed && set.bands == 2);
+    set.allocation_bits = wide ? 5 : 4;
     read_band(fields, frame, set, false, embedded);
     if (set.bands == 2) read_band(fields, frame, set, true, embedded);
     // Table 8-4 permits arbitrary reserved bits before the CRC. The
     // HD extensions use only zero alignment before the checksum.
     if (carrier == Carrier::height || carrier == Carrier::hd_objects) fields.finish("invalid_dts_xll_set_padding");
     return set;
+}
+
+void ChannelSet::bind_planes(std::span<std::int32_t>& low, std::span<std::int32_t>& high, unsigned samples) {
+    for (unsigned ch = 0; ch < channels; ++ch) {
+        pcm[ch] = low.first(samples);
+        low = low.subspan(samples);
+        if (bands == 2) {
+            upper.pcm[ch] = high.first(samples);
+            high = high.subspan(samples);
+        }
+    }
+}
+
+void ChannelSet::write_pcm(unsigned channel, std::span<std::int32_t> scratch,
+                           std::span<float> output, unsigned stride) const {
+    std::span<const std::int32_t> signal = pcm[channel];
+    if (bands == 2) {
+        synthesize(signal, upper.pcm[channel], history[channel], scratch);
+        signal = scratch;
+    }
+    // Source precision applies to the restored waveform. Neither a
+    // folded bed nor the individual frequency bands have this bound.
+    const auto limit = 1 << (bits - 1);
+    const auto scale = 1.0f / static_cast<float>(limit);
+    for (std::size_t i = 0; i < signal.size(); ++i) {
+        const auto sample = signal[i];
+        if (sample < -limit || sample >= limit) throw std::string_view("dts_xll_pcm_range");
+        output[i * stride] = static_cast<float>(sample) * scale;
+    }
 }
 
 // §8.4.2 Figure 8-4. NAVI lists all segments of the low band before
@@ -397,16 +428,6 @@ Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<ChannelSet
         }
     }
     index.finish("invalid_dts_xll_navi_padding");
-    // A folded bed can exceed its nominal precision before both the Core
-    // reference and higher channel sets have been restored.
-    if (carrier == Carrier::bed) return payload;
-    for (const auto& set : sets) {
-        const auto limit = 1 << (set.bits - 1);
-        for (unsigned ch = 0; ch < set.channels; ++ch) {
-            for (const auto sample : set.pcm[ch])
-                if (sample < -limit || sample >= limit) throw std::string_view("dts_xll_pcm_range");
-        }
-    }
     return payload;
 }
 
@@ -418,9 +439,12 @@ Extension decode_extension(Bytes data, const DtsXllFrame& frame, Carrier carrier
                                                         : "unsupported_dts_hd_object_waveforms");
     for (unsigned ch = 0; ch < set.channels; ++ch) set.pcm[ch] = pcm[ch];
     const auto trailer = decode_segments(data, frame, {&set, 1}, carrier);
-    if (set.bits < 24)
-        for (auto& plane : pcm)
-            for (auto& sample : plane) sample *= 1 << (24 - set.bits);
+    const auto limit = 1 << (set.bits - 1);
+    for (auto& plane : pcm)
+        for (auto& sample : plane) {
+            if (sample < -limit || sample >= limit) throw std::string_view("dts_xll_pcm_range");
+            sample *= 1 << (24 - set.bits);
+        }
     return {trailer, set.bits};
 }
 

@@ -149,6 +149,15 @@ int main(int argc, char** argv) {
     write("objects-44100.dtsuhd", dts_uhd_fixture::frame(1024, true, {1, 0, 6}), 2);
     write("objects-88200.dtsuhd", dts_uhd_fixture::frame(1024, true, {1, 1, 7}), 2);
     write("double-rate.dtsuhd", dts_uhd_fixture::frame(1024, true, {2, 1, 13}), 2);
+    using dts_uhd_fixture::Rate;
+    for (auto [name, rate] : {std::pair{"objects-128000.dtsuhd", Rate{0, 2, 4}},
+                             std::pair{"objects-176400.dtsuhd", Rate{1, 2, 8}},
+                             std::pair{"objects-192000.dtsuhd", Rate{2, 2, 14}}}) {
+        auto stream = dts_uhd_fixture::frame(512, false, rate);
+        mode1::append(stream, dts_uhd_fixture::surround_update(rate));
+        write(name, stream, 1);
+    }
+    write("objects-192000-long.dtsuhd", dts_uhd_fixture::frame(4096, false, {2, 2, 14}), 1);
     write("heights.dtsuhd", dts_uhd_fixture::frame(1024, true), 1);
     const auto update = dts_uhd_fixture::surround_update();
     const auto movement = [&](dts_uhd_fixture::Smoothing smoothing) {

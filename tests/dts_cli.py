@@ -2119,6 +2119,43 @@ class DtsCliTests(unittest.TestCase):
                 expected[offset:offset + 2] = source_pair(i)
                 self.assertLess(max(abs(v - e) for v, e in zip(samples, expected)), 1e-6)
 
+    def test_fourfold_rate_objects_and_full_length_frame(self):
+        if not self.features["dts_uhd_objects"]:
+            self.skipTest("DTS-UHD decoder unavailable")
+        for rate, long_frame in ((128000, False), (176400, False), (192000, False), (192000, True)):
+            with self.subTest(rate=rate, long_frame=long_frame):
+                suffix = "-long" if long_frame else ""
+                path = self.work / f"objects-{rate}{suffix}.dtsuhd"
+                report = rows(self.invoke("inspect", path).stdout)
+                self.assertEqual(report[0]["time_base"], [1, rate])
+                frames = [r for r in report if r["type"] == "frame"]
+                intervals = [(0, 16384)] if long_frame else [(0, 2048), (2048, 2048)]
+                self.assertEqual([(r["start_sample"], r["sample_count"]) for r in frames], intervals)
+                for row, (start, count) in zip(frames, intervals):
+                    self.assertEqual(row["sample_rate"], rate)
+                    # Each 512-tick object state starts on a 2,048-sample boundary.
+                    updates = {(u["begin_sample"], u["element_id"]): u for u in row["updates"]}
+                    self.assertEqual(len(updates), 2 * (count // 2048))
+                    for i in range(start, start + count, 2048):
+                        # The long AU swaps L/R at the second tick. The two-AU
+                        # stream moves to the surrounds on its predictive AU.
+                        azimuth = -30 if i == 0 else (30 if long_frame else -110)
+                        self.check_point(updates[i, 1793], azimuth, 0)
+                        self.check_point(updates[i, 2817], -azimuth, 0, GAIN)
+                if not self.features["scene_render"]:
+                    continue
+                _, _, pcm = self.render(path, "5.1", rate=rate)
+                self.assertEqual([len(p) for p in pcm], [sum(count for _, count in intervals)] * 6)
+                for i, samples in enumerate(zip(*pcm)):
+                    left, right = source_pair(i)
+                    if i < 2048:
+                        expected = (left, right, 0, 0, 0, 0)
+                    elif long_frame:
+                        expected = (right, left, 0, 0, 0, 0)
+                    else:
+                        expected = (0, 0, 0, 0, left, right)
+                    self.assertLess(max(abs(x - y) for x, y in zip(samples, expected)), 1e-6, f"sample {i}")
+
     def test_binaural_delay_and_audio(self):
         if not (self.features["dts_uhd_objects"] and self.features["scene_binaural"]):
             self.invoke("render", self.objects, "--target", "binaural", "-o", self.wav, code=1)

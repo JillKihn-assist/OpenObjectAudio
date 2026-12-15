@@ -188,7 +188,7 @@ void smoothing_transition(dts_uhd_fixture::Rate rate, bool smooth_right = true) 
         CHECK(result->audio && result->audio->planes.size() == layout.size());
         for (const auto& plane : result->audio->planes) CHECK(plane.size() == length);
     }
-    // Lambda operates once per PCM sample even with two samples per clock tick.
+    // Lambda operates once per PCM sample at every supported clock multiplier.
     constexpr double right_gain = 23170.0 / 32768;
     for (unsigned i = 0; i < length; ++i) {
         const double ramp = 1 - std::pow(initial, i + 1);
@@ -844,7 +844,8 @@ int main() try {
     timed_sources(31, 0.9999);
     using dts_uhd_fixture::Rate;
     for (auto rate : {Rate{0, 0, 2}, Rate{1, 0, 6}, Rate{2, 0, 12},
-                      Rate{0, 1, 3}, Rate{1, 1, 7}, Rate{2, 1, 13}})
+                      Rate{0, 1, 3}, Rate{1, 1, 7}, Rate{2, 1, 13},
+                      Rate{0, 2, 4}, Rate{1, 2, 8}, Rate{2, 2, 14}})
         smoothing_transition(rate);
     smoothing_transition({}, false); // Both sources start with immediate steps.
     prediction_boundaries();

@@ -4,7 +4,6 @@
 #include "crc.hpp"
 #include "xll.hpp"
 
-#include <algorithm>
 #include <array>
 
 namespace ooa {
@@ -31,10 +30,13 @@ DtsXllFrame read_frame(const DtsUhdDirectory& directory) {
     xll::read_common(header, frame);
     if (frame.version != 1)
         throw std::string_view("unsupported_dts_uhd_xll_frame");
-    // §6.4.6 and TS 102 114 §8.3.1. Single-band audio at up to 96 kHz
-    // spans at most eight 512-cycle periods with a 2x rate multiplier.
+    // TS 102 114 §8.3.1 counts segment samples per frequency band.
+    // TS 103 491 §6.4.6 counts full-rate samples over the FTOC interval.
+    if (directory.sample_rate > 192000) throw std::string_view("unsupported_dts_xll_bands");
+    frame.bands = directory.sample_rate > 96000 ? 2 : 1;
+    const auto samples = frame.segments * frame.samples_per_segment;
     if (frame.samples_per_segment > (directory.sample_rate <= 48000 ? 256U : 512U) ||
-        frame.segments * frame.samples_per_segment != directory.samples || directory.samples > 8192)
+        samples > 8192 || samples * frame.bands != directory.samples)
         throw std::string_view("invalid_dts_uhd_xll_duration");
 
     std::uint64_t size = bytes.size();
@@ -62,27 +64,23 @@ void decode_chunk(const DtsUhdAudioChunk& chunk, const DtsXllFrame& frame, DtsUh
         channels += set.channels;
     }
 
+    const auto samples = frame.segments * frame.samples_per_segment;
     std::vector<std::int32_t> storage(channels * result.frames);
-    auto remaining = std::span(storage);
-    for (auto& set : sets) {
-        for (auto& plane : std::span(set.pcm).first(set.channels)) {
-            plane = remaining.first(result.frames);
-            remaining = remaining.subspan(result.frames);
-        }
-    }
+    auto low = std::span(storage).first(channels * samples);
+    auto high = std::span(storage).subspan(low.size());
+    for (auto& set : sets) set.bind_planes(low, high, samples);
     if (!xll::decode_segments(data, frame, sets, xll::Carrier::uhd).empty())
         throw std::string_view("invalid_dts_uhd_xll_chunk_size");
 
+    std::vector<std::int32_t> joined(frame.bands == 2 ? result.frames : 0);
     unsigned channel = 0;
     for (const auto& set : sets) {
-        const float scale = 1.0f / static_cast<float>(1U << (set.bits - 1));
-        for (const auto plane : std::span(set.pcm).first(set.channels)) {
+        for (unsigned ch = 0; ch < set.channels; ++ch) {
             auto& signal = result.signals.emplace_back();
             signal.chunk_index = chunk.index;
             signal.channel_index = channel++;
             signal.pcm.resize(result.frames);
-            std::transform(plane.begin(), plane.end(), signal.pcm.begin(),
-                           [scale](auto sample) { return static_cast<float>(sample) * scale; });
+            set.write_pcm(ch, joined, signal.pcm, 1);
         }
     }
 }

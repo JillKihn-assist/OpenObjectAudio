@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """DTS-UHD MP4 selection, physical AU coordinates and PCM on the edited timeline."""
 from dataclasses import replace
+from fractions import Fraction
 import json
+import math
 from pathlib import Path
 import struct
 import subprocess
@@ -399,6 +401,53 @@ class DtsMp4Tests(unittest.TestCase):
                     self.source.write_bytes(data)
                     self.check_frames(t, offsets, 0)
                     self.assertEqual(self.render(self.source, rate=rate), reference)
+
+    def test_fourfold_rate_samples_and_fractional_edits(self):
+        for rate in (176400, 192000):
+            raw = self.work / f"objects-{rate}.dtsuhd"
+            full = self.render(raw, rate=rate)
+            # Three media ticks per base-clock tick. Express edit durations
+            # in the movie's 90 kHz clock and round only the final endpoints.
+            audio = track(raw, clock=3 * (rate // 4))
+            edits = ((11, 193), (1487, 143), (2543, 137))
+            cuts = []
+            for start, length in edits:
+                first = Fraction(start * rate, audio.clock)
+                end = first + Fraction(length * rate, 90000)
+                cuts.append(clip(full, math.ceil(first), math.ceil(end)))
+            for fragmented in (False, True):
+                with self.subTest(rate=rate, fragmented=fragmented):
+                    edited = replace(audio, edits=edits, edit_version=int(fragmented))
+                    data, offsets = mp4(pcm_track(), edited, fragmented=fragmented)
+                    self.source.write_bytes(data)
+                    row = self.invoke("tracks", self.source)[1]
+                    self.assertEqual((row["decoder_profile"], row["sample_rate"], row["codec_supported"]),
+                                     (3, rate, True))
+                    self.check_frames(edited, offsets, 1, "--stream", "1")
+                    self.assertEqual(self.render(self.source, "--stream", "1", rate=rate), b"".join(cuts))
+
+    def test_fourfold_rate_multiplier_conflicts(self):
+        audio = track(self.work / "objects-192000.dtsuhd")
+        schedule = self.work / "ranges.txt"
+        schedule.write_text("0 1\n", encoding="ascii")
+        for shift in (1, 3):
+            udts = bytearray(audio.udts)
+            udts[6] = (udts[6] & ~0x60) | (shift << 5)
+            for fragmented in (False, True):
+                with self.subTest(shift=shift, fragmented=fragmented):
+                    data, offsets = mp4(replace(audio, udts=bytes(udts)), fragmented=fragmented)
+                    self.source.write_bytes(data)
+                    row, = self.invoke("tracks", self.source)
+                    self.assertFalse(row["codec_supported"])
+                    self.assertEqual(row["sample_rate"], 48000 << shift)
+                    if shift == 1:
+                        self.assertEqual(row["diagnostic"]["byte"], offsets[0][0])
+                    else:
+                        self.assertEqual(row["diagnostic"]["status"], "unsupported")
+                    self.invoke("inspect", self.source, reject=True)
+                    for options in ((), ("--ranges", schedule)):
+                        self.invoke("render", self.source, "--target", "5.1", "-o", self.wav, *options, reject=True)
+                        self.assertFalse(self.wav.exists() or self.report.exists())
 
     def test_only_candidate_and_implicit_sync(self):
         t = track(self.double)

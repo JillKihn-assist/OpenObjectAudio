@@ -1159,6 +1159,9 @@ class DtsReaderTests(unittest.TestCase):
                     cls.hd_history = (Path(directory) / "d4-history.dts").read_bytes()
             if cls.features["dts_uhd_objects"]:
                 cls.objects = (Path(directory) / "objects.dtsuhd").read_bytes()
+                cls.fourfold = {(rate, 2048): (Path(directory) / f"objects-{rate}.dtsuhd").read_bytes()
+                                for rate in (128000, 176400, 192000)}
+                cls.fourfold[192000, 16384] = (Path(directory) / "objects-192000-long.dtsuhd").read_bytes()
                 cls.smooth = (Path(directory) / "smooth.dtsuhd").read_bytes()
                 cls.multipoint = (Path(directory) / "multipoint.dtsuhd").read_bytes()
                 cls.groups = (Path(directory) / "groups.dtsuhd").read_bytes()
@@ -2609,6 +2612,12 @@ class DtsReaderTests(unittest.TestCase):
             self.assertEqual((denied.exception.status_name, denied.exception.diagnostic["access_unit"]),
                              ("invalid_argument", 3))
 
+    @staticmethod
+    def uhd_object_waveform(channel, start, count):
+        magnitude = (3000, 9000)[channel]
+        return array.array("f", ((-1 if (i >> channel) & 1 else 1) * (magnitude + i) / 32768
+                                 for i in range(start, start + count)))
+
     def test_uhd_waveforms_follow_object_navigation_and_timed_positions(self):
         self.require("dts_uhd_objects")
         options = dict(presentation="uhd_objects", epoch=9, start_sample=-512, source_byte_offset=83)
@@ -2644,10 +2653,8 @@ class DtsReaderTests(unittest.TestCase):
                 start = n * 1024 - 512
                 self.assertEqual((scene.epoch, scene.start_sample, scene.sample_count, scene.sample_rate),
                                  (9, start, 1024, 48000))
-                for channel, (signal, magnitude) in enumerate(((signal0, 3000), (signal1, 9000))):
-                    expected = array.array("f", ((-1 if (i >> channel) & 1 else 1) * (magnitude + i) / 32768
-                                                 for i in range(1024)))
-                    self.assertEqual(scene.plane(signal), expected)
+                for channel, signal in enumerate((signal0, signal1)):
+                    self.assertEqual(scene.plane(signal), self.uhd_object_waveform(channel, 0, 1024))
                 self.assertEqual({e.id: (e.kind, e.signal_ids) for e in scene.elements},
                                  {object7: ("object", (signal1,)), object11: ("object", (signal0,))})
                 self.assertTrue(all(e.gain_smoothing == 0 for e in scene.elements))
@@ -2668,6 +2675,38 @@ class DtsReaderTests(unittest.TestCase):
                     for actual, expected in zip(audio.planes[:2], front):
                         self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 1e-6)
                     self.assertLess(max(abs(v) for plane in audio.planes[2:] for v in plane), 1e-6)
+
+    def test_uhd_fourfold_clock_and_frame_copy(self):
+        self.require("dts_uhd_objects")
+        origin = (1 << 34) + 37  # PCM clock, deliberately off the 2,048-sample grid.
+        for (rate, count), data in self.fourfold.items():
+            with self.subTest(rate=rate, samples=count):
+                with self.library.dts_reader(presentation="uhd_objects", start_sample=origin) as reader:
+                    frames = list(reader.decode(data[i:i + 379] for i in range(0, len(data), 379)))
+                self.assertEqual(len(frames), 1 if count == 16384 else 2)
+                if self.features["scene_render"]:
+                    with self.library.renderer("5.1", sample_rate=rate) as renderer:
+                        native = [renderer.process(f) for f in frames]
+                if self.features["scene_binaural"] and count == 16384:
+                    with self.library.renderer("binaural", sample_rate=48000) as ears:
+                        with self.assertRaises(ooa.Error) as err:
+                            ears.process(frames[0])
+                    self.assertEqual(err.exception.status_name, "invalid_argument")
+                # Release the native frames before checking the Python-owned planes and updates.
+                copies = self.collect_dts(frames)
+                for au, (_, meta, scene) in enumerate(copies):
+                    start = origin + au * count
+                    self.assertEqual((scene.sample_rate, scene.start_sample, scene.sample_count), (rate, start, count))
+                    self.assertEqual((meta.profile, meta.active_ids, meta.uhd_waveform_count), ("uhd_xll", (7, 11), 2))
+                    self.assertEqual({e.id: e.signal_ids for e in scene.elements}, {1793: (770,), 2817: (769,)})
+                    for ch, signal in enumerate((769, 770)):
+                        self.assertEqual(scene.plane(signal), self.uhd_object_waveform(ch, au * count, count))
+                    for element in scene.elements:
+                        times = [u.begin_sample for u in scene.updates if u.element_id == element.id]
+                        self.assertEqual(times, list(range(start, start + count, 2048)))
+                if self.features["scene_render"]:
+                    with self.library.renderer("5.1", sample_rate=rate) as renderer:
+                        self.assertEqual([renderer.process(s) for _, _, s in copies], native)
 
     def test_uhd_clone_in_partial_predictive_frame(self):
         self.require("dts_uhd_objects")

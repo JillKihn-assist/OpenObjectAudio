@@ -111,6 +111,13 @@ struct ChannelSet : Band {
     Band upper{};
     bool upper_downmix{};
     std::array<std::array<std::int32_t, 7>, 16> history{};
+
+    // Bind consecutive planes in the caller's band-major storage.
+    void bind_planes(std::span<std::int32_t>& low, std::span<std::int32_t>& high, unsigned samples);
+    // After any embedded mix and residuals have been undone. Dual-band
+    // channels share one full-rate scratch plane, consumed in turn.
+    void write_pcm(unsigned channel, std::span<std::int32_t> scratch,
+                   std::span<float> output, unsigned stride) const;
 };
 
 // Main beds use direct speaker masks. Other carriers have their own bindings.

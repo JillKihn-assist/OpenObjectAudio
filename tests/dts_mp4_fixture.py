@@ -66,7 +66,7 @@ def _full(kind, body, *, version=0, flags=0):
 
 
 def _tables(t, offsets, co64, sync):
-    # AudioSampleEntry signals the base clock, including at 88.2/96 kHz.
+    # AudioSampleEntry signals the base clock even at 2x and 4x PCM rates.
     base = 48000 if t.udts is None or t.udts[6] & 0x80 else 44100
     entry = pack(">6xH8xHH4xI", 1, t.waveforms, 16, base << 16)
     description = (_box(b"sowt", entry) if t.udts is None

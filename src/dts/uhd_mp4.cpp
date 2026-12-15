@@ -75,8 +75,10 @@ struct UhdFormat {
             if (config.profile != 2 || config.presentations != 1 || config.representation != 0)
                 fail(Issue::unsupported, entry.offset, "expected one DTS-UHD Profile 2 channel presentation");
         } else {
-            if (config.sample_rate > 2 * config.clock_rate)
-                fail(Issue::unsupported, entry.offset, "DTS-UHD XLL sampling multiplier exceeds 2");
+            // Table B-7 also defines 8x. Two XLL bands deliver at most
+            // four PCM samples per base-clock tick.
+            if (config.sample_rate > 4 * config.clock_rate)
+                fail(Issue::unsupported, entry.offset, "DTS-UHD XLL sampling multiplier exceeds 4");
             if (config.profile != 3 || config.stream_index || !matches_uhd_representation(config, 0))
                 fail(Issue::unsupported, entry.offset, "expected a DTS-UHD Profile 3 main stream with channels, Ambisonics or objects");
         }

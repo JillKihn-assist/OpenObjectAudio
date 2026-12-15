@@ -82,6 +82,10 @@ void check_sources(const SceneFrame& scene, unsigned offset, unsigned length, Ro
         CHECK(element != data.elements.end());
         const auto& object = std::get<MonoObject>(element->content);
         CHECK(object.signal == SignalId{1u + 3u * 256u + channel});
+        const auto period = 512 * multiplier;
+        CHECK(object.updates.size() + 1 == length / period);
+        for (unsigned n = 1; n <= object.updates.size(); ++n)
+            CHECK(std::get<PhysicalRamp>(object.updates[n - 1]).begin_sample == start + offset + n * period);
         const auto* plane = scene.plane(object.signal);
         CHECK(plane && plane->samples.size() == length);
         for (unsigned i = 0; i < length; ++i) {
@@ -153,6 +157,51 @@ void clock_test(fixture::Rate codes, unsigned rate, unsigned multiplier) {
 #endif
 }
 
+void longest_frame(fixture::Rate codes, unsigned rate, unsigned multiplier) {
+    // All eight metadata periods must retain their original tick positions
+    // while the scene spans the full number of PCM samples.
+    const auto bytes = fixture::frame(4096, false, codes);
+    const auto directory = DtsUhdDirectoryProbe{}.probe_frame(bytes, true);
+    CHECK(directory.status == DtsProbeStatus::frame_ready && directory.consumed_bytes == bytes.size());
+    const auto decoded = DtsUhdSceneDecoder{}.decode(directory.frame, epoch, start);
+    CHECK(decoded && decoded.metadata.duration_ticks == 4096 && decoded.metadata.sources.size() == 2);
+    for (const auto& source : decoded.metadata.sources) {
+        CHECK(source.points.size() == 8);
+        for (unsigned n = 0; n < 8; ++n) CHECK(source.points[n].tick_offset == 512 * n);
+    }
+    check_sources(*decoded.frame, 0, 4096 * multiplier, Route::cross, rate, multiplier);
+}
+
+void clock_boundaries() {
+    constexpr fixture::Rate rate{2, 2, 14};
+    const auto bytes = fixture::frame(512, false, rate);
+    const auto update = fixture::surround_update(rate);
+    DtsUhdDirectoryProbe probe;
+    const auto first = probe.probe_frame(bytes, true);
+    const auto next = probe.probe_frame(update, true);
+    CHECK(first.status == DtsProbeStatus::frame_ready && next.status == DtsProbeStatus::frame_ready);
+    CHECK(!next.frame.sync_frame && next.frame.frame_duration == 512 && next.frame.samples == 2048);
+
+    // A predictive AU must start at the next PCM sample. A failed
+    // prediction loses its history, even if retried at the right offset.
+    DtsUhdSceneDecoder decoder;
+    CHECK(decoder.decode(first.frame, epoch, start));
+    const auto discontinuity = decoder.decode(next.frame, epoch, start + 512);
+    CHECK(!discontinuity && discontinuity.stage == DtsUhdSceneStage::timeline);
+    CHECK(decoder.decode(next.frame, epoch, start + 2048).error == "dts_uhd_scene_sync_required");
+    auto inconsistent = first.frame;
+    --inconsistent.samples;
+    CHECK(decoder.decode(inconsistent, epoch, start).error == "invalid_dts_uhd_scene_interval");
+
+    // TS 103 491 §6.4.6.8 permits an 8x FTOC multiplier. The scene
+    // decoder rejects that clock before inspecting any audio payload.
+    const auto fast = uhd_fixture::frame(true, {fixture::metadata(512)}, {}, true, 512, 2, 3);
+    const auto directory = DtsUhdDirectoryProbe{}.probe_frame(fast, true);
+    CHECK(directory.status == DtsProbeStatus::frame_ready && directory.frame.sample_rate == 384000);
+    const auto rejected = decoder.decode(directory.frame, epoch, start);
+    CHECK(!rejected && rejected.stage == DtsUhdSceneStage::timeline && rejected.error == "unsupported_dts_uhd_object_clock");
+}
+
 } // namespace
 
 int main() try {
@@ -163,17 +212,12 @@ int main() try {
     clock_test({0, 1, 3}, 64000, 2);
     clock_test({1, 1, 7}, 88200, 2);
     clock_test({2, 1, 13}, 96000, 2);
-    // Eight metadata periods at double rate exceed the single-rate frame
-    // bound. Check the last update, final sample and the full span of the frame.
-    const auto longest = fixture::frame(4096, false, {2, 1, 13});
-    const auto directory = DtsUhdDirectoryProbe{}.probe_frame(longest, true);
-    CHECK(directory.status == DtsProbeStatus::frame_ready);
-    const auto decoded = DtsUhdSceneDecoder{}.decode(directory.frame, epoch, start);
-    CHECK(decoded);
-    check_sources(*decoded.frame, 0, 8192, Route::cross, 96000, 2);
-    const auto& source = std::get<MonoObject>(decoded.frame->data().elements.front().content);
-    CHECK(source.updates.size() == 7);
-    CHECK(std::get<PhysicalRamp>(source.updates.back()).begin_sample == start + 7168);
+    clock_test({0, 2, 4}, 128000, 4);
+    clock_test({1, 2, 8}, 176400, 4);
+    clock_test({2, 2, 14}, 192000, 4);
+    longest_frame({2, 1, 13}, 96000, 2);
+    longest_frame({2, 2, 14}, 192000, 4);
+    clock_boundaries();
     // An XLL set at 48 kHz cannot supply the 96 kHz declared by the directory.
     const auto mismatch = fixture::frame(512, false, {2, 1, 12});
     const auto parsed = DtsUhdDirectoryProbe{}.probe_frame(mismatch, true);

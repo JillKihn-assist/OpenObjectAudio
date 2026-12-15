@@ -28,13 +28,33 @@ void require(bool ok, std::source_location where = std::source_location::current
 // Disjoint packet extents with identical low 32 bits, as in a sparse file.
 constexpr std::uint64_t offset(std::uint64_t packet) { return ((packet + 1) << 32) + 37; }
 
-void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config) {
+enum class Motion { smooth, surrounds, crossing };
+
+// The two sources use different bipolar ramps. A short pair moves
+// front to rear, and the long AU exchanges left/right at clock tick 512.
+void check_quad_pcm(Audio pcm, Motion motion, unsigned packet) {
+    const bool crossing = motion == Motion::crossing;
+    const unsigned left = !crossing && packet ? 4 : 0;
+    for (unsigned i = 0; i < pcm.size() / 6; ++i) {
+        const unsigned t = crossing ? i : packet * 4 * tick + i;
+        const unsigned swap = crossing && i >= 4 * tick;
+        const double a = (9000 + t) / ((t & 2) ? -32768.0 : 32768.0);
+        const double b = (3000 + t) / ((t & 1) ? -32768.0 : 32768.0) * (23170.0 / 32768);
+        for (unsigned c = 0; c < 6; ++c) {
+            const double expected = c == left + swap ? a : c == left + 1 - swap ? b : 0;
+            require(std::abs(pcm[6 * i + c] - expected) < 1e-6);
+        }
+    }
+}
+
+void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config, Motion motion = Motion::smooth) {
+    const auto samples = motion == Motion::smooth ? tick : motion == Motion::surrounds ? 4 * tick : 32 * tick;
     const bool ears = config.layout == OOA_BINAURAL;
     const unsigned channels = ears ? 2 : 6;
     const unsigned delay = ears ? config.binaural_block_samples - 1 : config.decorrelation ? 255 : 0;
     constexpr std::size_t budget = 3;
-    ooa::DtsUhdSeekIndex index(config, tick, budget);
-    require(index.channels() == channels && index.sample_rate() == 48000);
+    ooa::DtsUhdSeekIndex index(config, samples, budget);
+    require(index.channels() == channels && index.sample_rate() == config.sample_rate);
     require(index.speakers().size() == (ears ? 0 : channels));
     if (!ears) require(index.speakers().front().role == OOA_FRONT_LEFT);
     std::vector<float> sequential;
@@ -43,14 +63,15 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config) {
         require(r.epoch == config.epoch && r.delay_samples == delay);
         require(r.start_sample == static_cast<std::int64_t>(sequential.size() / channels));
         require(first == 0 && count == r.output_frames && pcm.size() == count * channels);
-        require(r.filter_tail ? r.start_sample == static_cast<std::int64_t>(supplied * tick) : count == tick);
+        require(r.filter_tail ? r.start_sample == static_cast<std::int64_t>(supplied * samples) : count == samples);
+        if (motion != Motion::smooth) check_quad_pcm(pcm, motion, supplied % 2);
         sequential.insert(sequential.end(), pcm.begin(), pcm.end());
     };
 
     const auto replay = [&](std::uint64_t start, std::uint64_t count) {
         const auto point = index.checkpoint_frame(start);
-        require(point <= start && point % tick == 0);
-        auto packet = point / tick;
+        require(point <= start && point % samples == 0);
+        auto packet = point / samples;
         std::uint64_t bytes = 0, cursor = start;
         const auto load = [&](std::uint64_t at, std::span<std::uint8_t> dst) {
             require(packet < supplied && at == offset(packet));
@@ -64,7 +85,7 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config) {
             [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned take) {
                 require(r.epoch == epoch && r.delay_samples == delay);
                 require(r.start_sample + first == static_cast<std::int64_t>(cursor + delay));
-                require(bool(r.filter_tail) == (cursor + delay >= supplied * tick));
+                require(bool(r.filter_tail) == (cursor + delay >= supplied * samples));
                 require(pcm.size() == r.output_frames * channels && take && first + take <= r.output_frames);
                 const auto slice = pcm.subspan(first * channels, take * channels);
                 const auto base = (cursor + delay) * channels;
@@ -82,22 +103,24 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config) {
         } catch (const std::out_of_range&) {}
     };
 
-    // The second AU inherits the first AU's mapping and smoothing. Exercise
-    // that checkpoint before the budget forces the index to thin its entries.
+    // Exercise the first AU boundary before the budget forces the index to thin its entries.
     while (supplied < 8) {
         const auto info = index.append(offset(supplied), pair[supplied % 2], collect);
-        require(info.sample_count == tick && info.signal_count == 2 && index.delay_samples() == delay);
+        require(info.sample_count == samples && info.signal_count == 2 && index.delay_samples() == delay);
         ++supplied;
-        require(index.decoded_frames() == supplied * tick && index.frames() == supplied * tick - delay);
-        require(index.checkpoints() <= budget && sequential.size() == supplied * tick * channels);
+        require(index.decoded_frames() == supplied * samples && index.frames() == supplied * samples - delay);
+        require(index.checkpoints() <= budget && sequential.size() == supplied * samples * channels);
         if (supplied != 2) continue;
-        require(index.checkpoint_frame(tick) == tick);
-        if (!ears) {
+        require(index.checkpoint_frame(samples) == samples);
+        if (motion == Motion::crossing) {
+            replay(4 * tick - 1, 3); // Motion update inside the long AU.
+            replay(samples / 2 - 1, 3); // Cross the 8,192-sample midpoint.
+        } else if (!ears && motion == Motion::smooth) {
             // Element 7 rises from silence for 512 samples, then moves to the surround.
             const double front = (1 - std::pow(0.9999, tick)) * 0.9999 * (9000 + tick) / 32768;
             require(std::abs(sequential.at((tick + delay) * channels) - front) < 1e-6);
         }
-        replay(tick, index.frames() - tick);
+        replay(samples, index.frames() - samples);
         reject_past_end();
         bool delivered = false;
         try {
@@ -109,12 +132,12 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config) {
             require(false);
         } catch (const std::ios_base::failure&) {}
         require(delivered);
-        replay(tick, 1);
-        replay(tick - delay - 1, 3);
+        replay(samples, 1);
+        replay(samples - delay - 1, 3);
     }
     const auto prefix = index.frames();
     index.finish(collect);
-    require(index.frames() == supplied * tick && index.checkpoints() <= budget);
+    require(index.frames() == supplied * samples && index.checkpoints() <= budget);
     require(std::ranges::any_of(sequential, [](float x) { return std::abs(x) > 1e-5f; }));
     if (delay) {
         require(sequential.size() > (index.frames() + delay) * channels);
@@ -129,10 +152,29 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config) {
         const auto& rows = last.uhd_objects;
         require(rows.count == 2 && rows.stride == sizeof(ooa_dts_uhd_object));
         const auto* objects = static_cast<const ooa_dts_uhd_object*>(rows.data);
-        require(objects[0].object_id == 11 && objects[1].object_id == 7);
+        const bool reversed = motion != Motion::crossing;
+        require(objects[0].object_id == (reversed ? 11u : 7u) && objects[1].object_id == (reversed ? 7u : 11u));
     }
 #endif
 }
+
+void quad_rates(const std::filesystem::path& dir, ooa_render_config config) {
+    constexpr std::array<std::uint8_t, 4> predictive{0x71, 0xc4, 0x42, 0xe8};
+    for (auto rate : {128000u, 176400u, 192000u}) {
+        config.sample_rate = rate;
+        std::ifstream file(dir / ("objects-" + std::to_string(rate) + ".dtsuhd"), std::ios::binary);
+        const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
+        const auto split = std::ranges::search(data, predictive).begin();
+        require(split != data.begin() && split != data.end());
+        exercise({Bytes(data.begin(), split), Bytes(split, data.end())}, config, Motion::surrounds);
+    }
+    std::ifstream file(dir / "objects-192000-long.dtsuhd", std::ios::binary);
+    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
+    config.sample_rate = 192000;
+    // Repeat the complete sync packet so a read spans two maximum-length AUs.
+    exercise({data, data}, config, Motion::crossing);
+}
+
 #if OOA_ABI_MINOR >= 36
 void check_metadata_lifetime(const std::array<Bytes, 2>& pair, ooa_render_config config) {
     ooa::DtsUhdSeekIndex index(config);
@@ -270,6 +312,7 @@ int main(int argc, char** argv) try {
     config.sample_rate = 48000;
     config.epoch = UINT64_C(0x100000013);
     exercise(pair, config);
+    quad_rates(argv[1], config);
     config.decorrelation = 1;
     exercise(pair, config);
 
