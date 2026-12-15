@@ -269,7 +269,8 @@ class VerifierTests(unittest.TestCase):
         for label, options in (("front_right", {"extensible": True, "mask": 0x2}),
                                ("centre", {"extensible": True, "mask": 0x4}), ("plain", {}),
                                ("zero_mask", {"extensible": True, "mask": 0}),
-                               ("unnamed_bit", {"extensible": True, "mask": 0x10000}),
+                               ("top_rear_centre", {"extensible": True, "mask": 0x10000}),
+                               ("unnamed_bit", {"extensible": True, "mask": 0x40000}),
                                ("too_many_bits", {"extensible": True, "mask": 0x6})):
             references[label] = self.root / f"{label}.wav"
             write_wave(references[label], 48000, mono, **options)
@@ -282,6 +283,20 @@ class VerifierTests(unittest.TestCase):
             with self.subTest(reference=label):
                 report = self.verify(self.case(scenario, speakers=["centre"], reference=references[label]))
                 self.assertTrue(report["ok"], report)
+        report = self.verify(self.case(scenario, speakers=["centre"], reference=references["top_rear_centre"]))
+        self.assertEqual(self.failures(report), {"reference_speaker_identity"})
+        # Top back centre sits between the rear height pair in WAVE mask order.
+        heights = ["top_rear_left", "top_rear_centre", "top_rear_right"]
+        top = self.root / "heights.wav"
+        write_wave(top, 48000, self.planes[:3], extensible=True, mask=0x38000)
+        for order in (heights, [heights[0], heights[2], heights[1]]):
+            signal = self.scenario(segments=[{"rate": 48000, "speakers": order,
+                                              "pcm": self.planes[:3], "mask": 0x38000}])
+            report = self.verify(self.case(signal, speakers=order, reference=top))
+            if order == heights:
+                self.assertTrue(report["ok"], report)
+            else:
+                self.assertEqual(self.failures(report), {"reference_speaker_identity", "output_speaker_identity"})
         # An output whose own mask contradicts the declared order fails as well.
         masked = self.scenario(segments=[{"rate": 48000, "speakers": ["centre"], "pcm": mono, "mask": 0x2}])
         report = self.verify(self.case(masked, speakers=["centre"], reference=references["centre"]))

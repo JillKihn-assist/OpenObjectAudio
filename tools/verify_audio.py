@@ -31,7 +31,7 @@ MASK_SPEAKERS = {0x1: "front_left", 0x2: "front_right", 0x4: "centre", 0x8: "lfe
                  0x20: "rear_right", 0x40: "front_left_of_centre", 0x80: "front_right_of_centre",
                  0x100: "back_centre", 0x200: "side_left", 0x400: "side_right", 0x800: "top_centre",
                  0x1000: "top_front_left", 0x2000: "top_front_centre", 0x4000: "top_front_right",
-                 0x8000: "top_rear_left", 0x20000: "top_rear_right"}
+                 0x8000: "top_rear_left", 0x10000: "top_rear_centre", 0x20000: "top_rear_right"}
 
 
 class ManifestError(ValueError):
