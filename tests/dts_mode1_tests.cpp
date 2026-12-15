@@ -41,6 +41,67 @@ void geometry() {
     }
 }
 
+// One layer may change its precision and protection independently of
+// both the bed and the other layer. Compare with the pre-split signals.
+void layer_precision() {
+    for (unsigned crc = 0; crc <= 3; ++crc) {
+        const mode1::Packing variable{{0, 3, 9, 15, 4}, 0, crc};
+        const mode1::Packing fixed{{7, 7, 7, 7, 7}, 7, 3 - crc, 2};
+        for (bool swap : {false, true}) {
+            const auto objects = swap ? fixed : variable;
+            const auto heights = swap ? variable : fixed;
+            const auto data = mode1::waveforms(mode1::metadata(5, 0, 58, mode1::Mapping::mixed),
+                                               5, 0, false, objects, heights);
+            const auto decoded = parse(data);
+            CHECK(decoded.error.empty() && decoded.count == 5 && decoded.position_mask == 18);
+            for (unsigned c = 0; c < 9; ++c) {
+                const auto& plane = c < 5 ? decoded.objects.pcm[c] : decoded.heights.pcm[c - 5];
+                const int step = 1 << (c < 5 ? objects.reduction : heights.reduction);
+                for (unsigned t = 0; t < 512; ++t)
+                    CHECK(plane[t] == mode1::sample(c, t, 0) / step * step);
+            }
+        }
+    }
+
+    constexpr mode1::Packing packed{{4, 4, 4, 4}, 4, 2};
+    const auto prefix = mode1::metadata(2, 1);
+    // A private layer carries its own precision. Scale each source only
+    // once, after all low bits have been restored.
+    auto mixed = prefix;
+    mode1::append(mixed, mode1::layer(2, 0, 1, 16, false, packed));
+    mode1::append(mixed, mode1::layer(4, 2, 1, 18, false, {{2, 0, 7, 5}, 0, 1}));
+    while (mixed.size() % 4) mixed.push_back(0);
+    const auto restored = parse(mixed);
+    CHECK(restored.error.empty() && restored.objects.bits == 16 && restored.heights.bits == 18);
+    for (unsigned t = 0; t < 512; ++t) {
+        for (unsigned c = 0; c < 2; ++c)
+            CHECK(restored.objects.pcm[c][t] == 256 * mode1::sample(c, t, 1));
+        for (unsigned c = 0; c < 4; ++c)
+            CHECK(restored.heights.pcm[c][t] == 64 * mode1::sample(2 + c, t, 1));
+    }
+
+    const auto valid = mode1::waveforms(prefix, 2, 1, false, packed, packed);
+    const auto first = prefix.size();
+    const auto second = first + mode1::layer(2, 0, 1, 20, false, packed).size();
+    // Corrupt the last segment of each layer. Both layers are rejected
+    // together, even when the first has already been reconstructed.
+    for (bool object : {false, true}) {
+        const auto end = object ? second : second + mode1::layer(4, 2, 1, 20, false, packed).size();
+        const unsigned low_bytes = object ? 128 : 512;
+        for (bool low : {false, true}) {
+            auto bad = valid;
+            bad.at(end - 8 - (low ? 0 : low_bytes + 2)) ^= 1;
+            const auto rejected = parse(bad);
+            CHECK(rejected.count == 0 && rejected.objects.bits == 0 && rejected.heights.bits == 0);
+            CHECK(rejected.error == (low ? "dts_xll_lsb_crc" : "dts_xll_msb_crc"));
+        }
+    }
+    auto inconsistent = packed;
+    inconsistent.fixed = 5;
+    CHECK(parse(mode1::waveforms(prefix, 2, 1, false, packed, inconsistent)).error
+          == "invalid_dts_xll_lsb_width");
+}
+
 // Independent side-facet calibration and directions across
 // the rear seam, virtual ring and coplanar cap.
 void position_geometry() {
@@ -147,7 +208,9 @@ void recover_master(unsigned count) {
                 add(pair[i], count + i, count == 1 ? 1 : 23170.0 / 32768);
             return value;
         };
-        const auto packet = mode1::packet(mode1::tail(count, frame), false, mix);
+        const auto layer = mode1::waveforms(mode1::metadata(count, frame), count, frame, false,
+                                            {{5, 5, 5, 5}, 5, 2}, {{1, 4, 12, 0}, 0, 3});
+        const auto packet = mode1::packet(layer, false, mix);
         const auto out = reader.decode(packet);
         CHECK(out && out.channels == 12 && out.objects.size() == count);
         constexpr unsigned coded[]{1, 2, 0, 3, 4, 5, 6, 7};
@@ -276,6 +339,7 @@ void preroll() {
 
 int main() {
     geometry();
+    layer_precision();
     position_geometry();
     boundaries();
 #ifdef OOA_TEST_DCA

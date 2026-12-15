@@ -181,28 +181,18 @@ Bytes layer(Bytes data, unsigned mask, unsigned channels, auto& output) {
     DtsXllFrame frame;
     xll::read_common(fields, frame);
     if (frame.version != 1 || frame.channel_sets != 1 || frame.samples_per_segment < 2 ||
-        frame.samples_per_segment > 256 || frame.samples_per_segment * frame.segments != 512 ||
-        frame.fixed_lsb_width || frame.band_crc)
+        frame.samples_per_segment > 256 || frame.samples_per_segment * frame.segments != 512)
         throw "unsupported_dts_hd_object_layer_geometry"sv;
     fields.finish("invalid_dts_hd_object_header_padding");
     if (frame.byte_count < header || frame.byte_count > data.size() || frame.byte_count % 4)
         throw "invalid_dts_hd_object_layer_size"sv;
 
     const auto size = static_cast<std::size_t>(frame.byte_count);
-    auto coded = data.subspan(header, size - header);
-    auto set = xll::read_set(coded, frame, 48000, xll::Carrier::hd_objects);
-    if (set.channels != channels || set.storage_bits != 24 || set.lsb_bytes)
-        throw "unsupported_dts_hd_object_waveforms"sv;
-    output.bits = set.bits;
+    const auto decoded = xll::decode_extension(data.subspan(header, size - header), frame,
+                                               xll::Carrier::hd_objects, std::span(output.pcm).first(channels));
+    padding(decoded.trailer);
+    output.bits = decoded.bits;
     output.segments = frame.segments;
-    for (unsigned i = 0; i < channels; ++i) {
-        if (set.split[i].shift) throw "unsupported_dts_hd_object_low_bits"sv;
-        set.pcm[i] = output.pcm[i];
-    }
-    padding(xll::decode_segments(coded, frame, {&set, 1}, xll::Carrier::hd_objects));
-    if (set.bits < 24)
-        for (auto samples : std::span(set.pcm).first(channels))
-            for (auto& s : samples) s *= 1 << (24 - set.bits);
     return data.subspan(size);
 }
 } // namespace

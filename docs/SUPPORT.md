@@ -41,7 +41,7 @@
 | [DTS:X 固定高度](formats/dts.md#固定-714-的数值规则) | DCA 自动呈现或原生 `dts-fixed-heights`。特定 48 kHz、24 位、每 AU 512 样本的 7.1.4 呈现。独立解码四路高度、移除兼容床中的折叠信号。原生固定高度要求每个 AU 都有四路高度。兼容床呈现可单独交付 7.1 | 合成母带逐样本对照。DCA 冷启动残差需要预卷。通用对象定位、动态轨迹与商业发行覆盖待验 |
 | [DTS-HD Objects v1](formats/dts.md#dts-hd-objects-v1) | 在双层 Mode 1 基础上增加单层 D0 的 5.1 床加一点，以及 D1 Mode 0 的 7.1.4 床加两点。逐帧报告折叠方式 | 单层 D0 使用显式行。D1 Mode 0 按位置估算，连续帧与预卷传递增益。商业发行流及极区动态轨迹待验 |
 | [DTS-HD 扩展源](formats/dts.md#lcr-分量与五点混合场景) | 7.1.4 床加 D0 的 C、L、R 三条分量或 D4 的五个点。区分声明数和波形数，报告位置估算项 | 自写码流和独立解码器对照。D4 按索引保留位置目标。真实发行流的混合模式与连续运动仍待核对 |
-| [DTS-HD Mode 1 v1](formats/dts.md#dts-hd-mode-1-v1) | 显式选择的双组扩展。48 kHz、512 样本，7.1.4 床加 1、2 或 4 个点对象。支持 C、Python 与完整 CLI | 合成信号对照和母带往返。帧内保持与舍入采用 OOA 实验规则。其他私有变体、商业轨及渲染一致性待验 |
+| [DTS-HD Mode 1 v1](formats/dts.md#dts-hd-mode-1-v1) | 显式选择的双组扩展。48 kHz、512 样本，7.1.4 床加 1、2 或 4 个点对象。各波形层独立支持[低位拆分与 CRC](formats/dts.md#xll-采样精度)。支持 C、Python 与完整 CLI | 合成信号对照和母带往返。帧内保持与舍入采用 OOA 实验规则。其他私有变体、商业轨及渲染一致性待验 |
 | [DTS-HD 对象随机访问](formats/dts.md#对象轨选取和区间导出) | DCA 和原生 HD 对象呈现均支持裸流、MKV、MOV 和普通或分片 MP4，C++20 索引、扬声器与固定头位双耳区间导出 | 48 kHz、完整 AU、连续时钟。ABI 1.18 原生读取器可从快照恢复。DCA 与旧库可能从流首预卷。MKV 直接跳转要求包数据可按文件偏移复读 |
 | [DTS-UHD XLL 点对象](formats/dts-uhd-objects.md) | 独立于 FFmpeg。32、44.1、48、64、88.2、96 kHz，单呈现，[16–24 个有效位的单频带 XLL](formats/dts.md#xll-采样精度)，类型 6 点声源、[类型 7 的点停用与恢复](formats/dts-uhd-objects.md#单声道多点对象)和[嵌套对象组](formats/dts-uhd-objects.md#对象组)。[按 ID 选择](formats/dts-uhd-objects.md#选择对象和组)支持 1–32 项，活动对象可共用波形。逻辑块与波形绑定、跨帧继承、位置与增益更新、扬声器输出或 48 kHz 双耳输出 | 单位球、32 个显式平滑码。显式呈现增益仅供检查。限自写码流验证。商业编码器互通、完整 Profile 3、DTS-HD 私有动态对象仍待验证 |
 | [DTS-UHD MP4](formats/dts-uhd-objects.md#mp4-和分片-mp4) | 完整 CLI 读取普通或分片 MP4 的单呈现 `dtsy` 点对象，支持 44.1、48、88.2、96 kHz、交织选轨和多段编辑 | 自包含文件、连续媒体时钟、单一配置。`dtsx` 仅报告配置。C 读取器接收解封装后的访问单元 |

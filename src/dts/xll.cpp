@@ -373,4 +373,18 @@ Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<ChannelSet
     return payload;
 }
 
+Extension decode_extension(Bytes data, const DtsXllFrame& frame, Carrier carrier,
+                           std::span<std::array<std::int32_t, 512>> pcm) {
+    auto set = read_set(data, frame, 48000, carrier);
+    if (set.channels != pcm.size() || set.storage_bits != 24)
+        throw std::string_view(carrier == Carrier::height ? "unsupported_dts_height_set"
+                                                        : "unsupported_dts_hd_object_waveforms");
+    for (unsigned ch = 0; ch < set.channels; ++ch) set.pcm[ch] = pcm[ch];
+    const auto trailer = decode_segments(data, frame, {&set, 1}, carrier);
+    if (set.bits < 24)
+        for (auto& plane : pcm)
+            for (auto& sample : plane) sample *= 1 << (24 - set.bits);
+    return {trailer, set.bits};
+}
+
 } // namespace ooa::dts::xll

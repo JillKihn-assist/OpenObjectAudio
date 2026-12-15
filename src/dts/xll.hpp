@@ -106,4 +106,13 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
 Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<ChannelSet> sets,
                       Carrier carrier);
 
+// One 48 kHz XLL extension set per layer. Its inverse fold consumes
+// signed 24-bit samples, regardless of the set's own split and precision.
+struct Extension {
+    Bytes trailer;
+    unsigned bits;
+};
+Extension decode_extension(Bytes data, const DtsXllFrame& frame, Carrier carrier,
+                           std::span<std::array<std::int32_t, 512>> pcm);
+
 } // namespace ooa::dts::xll

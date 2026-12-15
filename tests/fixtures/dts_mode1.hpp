@@ -5,6 +5,7 @@
 
 #include <array>
 #include <bit>
+#include <numeric>
 
 namespace dts_fixture::mode1 {
 
@@ -101,39 +102,59 @@ inline int sample(unsigned channel, unsigned index, unsigned frame) {
     return (index >> channel) & 1 ? -magnitude : magnitude;
 }
 
+struct Packing {
+    std::array<unsigned, 5> low{}; // Original split points, before bit-width adjustment.
+    unsigned fixed{}, crc{}, reduction{};
+};
+
 // Self-authored signed linear residuals. Different segment clocks on
 // each side ensure the second set cannot inherit the first one's NAVI.
-inline Bytes layer(unsigned channels, unsigned first, unsigned frame, unsigned precision, bool single = false) {
+inline Bytes layer(unsigned channels, unsigned first, unsigned frame, unsigned precision,
+                   bool single = false, Packing packing = {}) {
     const bool second = first != 0;
     const unsigned segment = second ? 256 : 128;
-    const unsigned width = second || channels == 5 ? 11 : 10;
-    const unsigned extra = second ? width + 8 * channels : 0;
+    auto widths = packing.low;
+    if (packing.reduction)
+        for (auto& w : std::span(widths).first(channels)) w = w - packing.reduction + 1;
+    const auto low_bits = std::accumulate(widths.begin(), widths.begin() + channels, 0u);
+    const bool scalable = second || low_bits;
+    const unsigned width = low_bits ? 12 : (second || channels == 5 ? 11 : 10);
+    const unsigned extra = scalable ? width + 8 * channels : 0;
     const unsigned header = (35 + channels * 7 + extra + 7) / 8 + 2;
     Bits set;
     set.put(10, header - 1); set.put(4, channels - 1); set.put(channels, (1u << channels) - 1);
     set.put(5, precision - 1); set.put(5, 23); set.put(4, 12);
     set.put(7, 0); set.put(6 * channels, 0); // No pairwise or prediction.
-    if (second) {
-        set.put(width, 0); set.put(4 * channels, 0); set.put(4 * channels, 0);
+    if (scalable) {
+        set.put(width, segment * low_bits / 8);
+        for (unsigned c = 0; c < channels; ++c) set.put(4, widths[c]);
+        for (unsigned c = 0; c < channels; ++c) set.put(4, packing.reduction);
     }
     set.crc();
     Bits navi;
     Bytes payload;
     for (unsigned start = 0; start < 512; start += segment) {
-        Bits coded;
+        Bits coded, low;
         if (start == 0) {
             coded.put(2, 2); coded.put(5, 0); coded.put(5, 13);
         } else coded.put(1, 1);
         for (unsigned c = 0; c < channels; ++c)
             for (unsigned t = start; t < start + segment; ++t) {
-                const auto v = sample(first + c, t, frame);
+                const auto source = sample(first + c, t, frame);
+                const auto v = source >> packing.low[c];
                 coded.put(14, static_cast<unsigned>(v < 0 ? -2 * v - 1 : 2 * v));
+                const auto remainder = static_cast<unsigned>(source) & ((1u << packing.low[c]) - 1);
+                const auto bias = source < 0 ? (1u << packing.reduction) - 1 : 0u;
+                low.put(widths[c], (remainder + bias) >> packing.reduction);
             }
+        if (packing.crc) coded.crc();
+        if (packing.crc >= 2 && low_bits) low.crc();
+        append(coded.data, low.data);
         navi.put(width, static_cast<unsigned>(coded.data.size()) - 1);
         append(payload, coded.data);
     }
     navi.crc();
-    const unsigned length = second ? 14 : 13;
+    const unsigned length = scalable ? 14 : 13;
     const unsigned size_width = width + 2;
     const auto size = (length + set.data.size() + navi.data.size() + payload.size() + 3) & ~std::size_t{3};
     Bits common;
@@ -142,9 +163,9 @@ inline Bytes layer(unsigned channels, unsigned first, unsigned frame, unsigned p
     common.put(size_width, static_cast<unsigned>(size) - 1); common.put(4, 0);
     common.put(4, static_cast<unsigned>(std::countr_zero(512 / segment)));
     common.put(4, static_cast<unsigned>(std::countr_zero(segment)));
-    common.put(5, width - 1); common.put(2, 0); common.put(1, second);
+    common.put(5, width - 1); common.put(2, packing.crc); common.put(1, scalable);
     common.put(5, second ? 24 : channels - 1);
-    if (second) common.put(4, 0);
+    if (scalable) common.put(4, packing.fixed);
     common.crc(5);
     append(common.data, set.data);
     append(common.data, navi.data);
@@ -153,10 +174,11 @@ inline Bytes layer(unsigned channels, unsigned first, unsigned frame, unsigned p
     return common.data;
 }
 
-inline Bytes waveforms(Bytes data, unsigned count, unsigned frame, bool single = false) {
+inline Bytes waveforms(Bytes data, unsigned count, unsigned frame, bool single = false,
+                       Packing objects = {}, Packing heights = {}) {
     const unsigned bits = count == 2 ? 20 : 24;
-    append(data, layer(count, 0, frame, bits, single));
-    if (!single) append(data, layer(4, count, frame, bits));
+    append(data, layer(count, 0, frame, bits, single, objects));
+    if (!single) append(data, layer(4, count, frame, bits, false, heights));
     while (data.size() % 4) data.push_back(0);
     return data;
 }
