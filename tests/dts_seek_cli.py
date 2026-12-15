@@ -29,6 +29,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.point_rem = caps["dts_uhd_point_rem"]
         cls.point_controls = caps["dts_uhd_point_controls"]
         cls.point_geometry = caps["dts_uhd_point_geometry"]
+        cls.adjustments = caps["dts_uhd_adjustments"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -52,8 +53,9 @@ class DtsSeekTests(unittest.TestCase):
         return wave[offset:offset+size], wav_payload(self.wav), rows(self.report.read_text(encoding="utf-8"))
 
     def compare(self, source, cuts, *options, target="5.1.2", rate=48000, seek=(), object_ids=(),
-                source_index=None, scale=None, presentation=None, new_points=None, bed_order=None):
+                source_index=None, scale=None, presentation=None, new_points=None, bed_order=None, adjustments=()):
         options += tuple(f"--dts-object={value}" for value in object_ids)
+        options += tuple("--dts-adjust=" + ",".join(map(str, values)) for values in adjustments)
         if source_index:
             options += ("--dts-source-index", source_index)
         if new_points:
@@ -73,6 +75,9 @@ class DtsSeekTests(unittest.TestCase):
         actual_fmt, actual, report = self.render(source, target, *options, "--ranges", self.ranges, *seek)
         for header in (sequential[0], report[0]):
             self.assertEqual(header.get("dts_object_ids"), list(object_ids) or None)
+            self.assertEqual(header.get("dts_adjustments"),
+                             [dict(object_id=n, gain_db=g, azimuth_delta=az, elevation_delta=el)
+                              for n, g, az, el in adjustments] or None)
             self.assertEqual(header.get("dts_source_index"), source_index)
             self.assertEqual(header.get("dts_new_points"), new_points)
             self.assertEqual(header.get("dts_bed_order"), bed_order)
@@ -196,10 +201,11 @@ class DtsSeekTests(unittest.TestCase):
                 self.assertEqual([r["checkpoint_frame"] for r in ranges], [2560, 512, 2560, 0, 2560])
 
     def compare_edited_to_raw(self, raw, edited, cuts, first_checkpoint, scale=None, *,
-                              object_ids=(), presentation=None, fragment_size=4, new_points=None, bed_order=None):
+                              object_ids=(), presentation=None, fragment_size=4, new_points=None, bed_order=None,
+                              adjustments=()):
         # Apply the edit and range cuts to the raw render on a shared 48 kHz clock.
         options = dict(presentation=presentation, object_ids=object_ids, scale=scale,
-                       new_points=new_points, bed_order=bed_order, seek=("--interval", "512"))
+                       new_points=new_points, bed_order=bed_order, adjustments=adjustments, seek=("--interval", "512"))
         for target, channels in (("5.1.2", 8), ("binaural", 2)):
             if target == "binaural" and not self.features["scene_binaural"]:
                 continue
@@ -215,6 +221,18 @@ class DtsSeekTests(unittest.TestCase):
                     self.assertEqual(requests[0]["checkpoint_frame"], first_checkpoint)
                     self.assertEqual(wav_payload(self.wav),
                                      b"".join(clip(expected, a, a + n, channels) for a, n in cuts))
+
+    def test_adjusted_object_checkpoints_across_edits(self):
+        if not self.adjustments:
+            self.skipTest("requires DTS-UHD object adjustments")
+        raw = self.work / "repeated.dtsuhd"
+        raw.write_bytes((self.work / "interaction.dtsuhd").read_bytes() * 2)
+        # Each fragment begins with sync and two predicted AUs. Seek to
+        # the last predicted AU first, then cross the edit boundary.
+        edited = track(raw, waveforms=1, edits=((1280, 512), (5248, 768)))
+        cuts = [(512, 128), (511, 2), (0, 1280), (512, 128)]
+        self.compare_edited_to_raw(raw, edited, cuts, 5120, object_ids=(7,), fragment_size=3,
+                                   adjustments=((7, -6.5, -30, 15),))
 
     def test_validate_entry_before_attempting_stereo_routing(self):
         if not self.bed:

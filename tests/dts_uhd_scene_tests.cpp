@@ -6,6 +6,7 @@
 
 #include "fixtures/dts_uhd_multipoint.hpp"
 #include "fixtures/dts_uhd_enhanced.hpp"
+#include "fixtures/dts_uhd_interaction.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -599,6 +600,97 @@ void basic_radius() {
     }
 }
 
+Stream adjusted(DtsUhdAdjustment control, std::bitset<256> selected = {}) {
+    // The decoder owns its controls after this local copy expires.
+    return {{}, DtsUhdSceneDecoder(selected, DtsUhdIndexWidth::automatic, DtsUhdScale::strict,
+                                   std::nullopt, DtsUhdNewPoints::strict, DtsUhdBedOrder::strict,
+                                   std::span(&control, 1))};
+}
+
+void object_interaction() {
+    using enum dts_uhd_fixture::Interaction;
+    using dts_uhd_fixture::interaction_frame;
+    // The same analytic waveform reaches C in all three authored variants.
+    // A leftward adjustment of +30 degrees routes the entire signal to FL.
+    const auto verify = [](Stream stream, dts_uhd_fixture::Interaction kind, double gain, bool left) {
+#ifdef OOA_TEST_EAR_RENDERER
+        auto setup = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), 48000, epoch);
+        CHECK(setup.renderer);
+#endif
+        for (unsigned au = 0; au < 3; ++au) {
+            const unsigned start = au * 1024;
+            const auto result = stream.decode(interaction_frame(kind, au), start);
+            CHECK(result && result.metadata.properties.size() == 1);
+            const auto& object = result.metadata.properties.front();
+            CHECK(object.object_id == 7 && object.presentation_index == 0);
+            CHECK(object.object_type == 6 && object.importance == 5);
+            if (kind == adjustable) {
+                CHECK((object.loudness == DtsUhdLoudness{0, -61, true, false}));
+                CHECK((object.interaction == DtsUhdInteraction{true, 12, 200, 45, 30}));
+            } else {
+                CHECK(!object.interaction);
+                if (kind == loudness) CHECK((object.loudness == DtsUhdLoudness{63, 0, false, true}));
+                else CHECK(!object.loudness);
+            }
+            const auto& data = result.frame->data();
+            CHECK(data.elements.size() == 1 && data.elements.front().id == ElementId{1793});
+            const auto* signal = result.frame->plane(SignalId{769});
+            CHECK(signal && signal->samples.size() == 1024);
+            for (const auto t : {start, start + 512}) {
+                const auto state = at(data.elements.front(), t);
+                CHECK(std::abs(state.gain - gain) < 1e-12);
+                CHECK(std::abs(state.position.x - (left ? -0.5 : 0.0)) < 1e-12);
+                CHECK(std::abs(state.position.y - (left ? std::sqrt(0.75) : 1.0)) < 1e-12);
+            }
+#ifdef OOA_TEST_EAR_RENDERER
+            const auto rendered = setup.renderer->process(*result.frame);
+            CHECK(rendered.audio && rendered.audio->planes.size() == 6);
+            const auto target = left ? SpeakerRole::front_left : SpeakerRole::centre;
+#endif
+            for (unsigned t = 0; t < 1024; ++t) {
+                const auto sample = (t % 2 ? -1.0 : 1.0) * (1000 + start + t) / 32768;
+                CHECK(signal->samples[t] == sample);
+#ifdef OOA_TEST_EAR_RENDERER
+                for (unsigned c = 0; c < 6; ++c)
+                    check_pcm(*rendered.audio, c, t, rendered.audio->layout[c].role == target ? sample * gain : 0.0);
+#endif
+            }
+        }
+    };
+    for (const auto kind : {plain, loudness, adjustable}) verify({}, kind, 1.0, false);
+    verify(adjusted({7, -6, 30, 0}), adjustable, std::pow(10.0, -0.3), true);
+    verify(adjusted({7, -200}), adjustable, 0.0, false);
+    verify(adjusted({11, -6, 30, 0}), loudness, 1.0, false); // Absent ID.
+
+    const auto sync = interaction_frame(adjustable, 0);
+    for (const auto sign : {1.0, -1.0}) {
+        const auto result = adjusted({7, 12, sign * 45, sign * 30}).decode(sync, 0);
+        CHECK(result && result.frame->data().elements.size() == 1);
+        const auto state = at(result.frame->data().elements.front(), 0);
+        CHECK(std::abs(state.position.x + sign * std::sqrt(0.375)) < 1e-12);
+        CHECK(std::abs(state.position.z - sign * 0.5) < 1e-12);
+        CHECK(std::abs(state.gain - std::pow(10.0, 0.6)) < 1e-12);
+        CHECK(adjusted({7, 0, sign * 46, 0}).decode(sync, 0).error == "dts_uhd_adjustment_out_of_range");
+        CHECK(adjusted({7, 0, 0, sign * 31}).decode(sync, 0).error == "dts_uhd_adjustment_out_of_range");
+    }
+    // A pure pitch request cannot reverse the azimuth through a pole.
+    for (const auto sign : {1.0, -1.0}) {
+        const auto pole = adjusted({7, 0, 0, sign * 120}).decode(interaction_frame(adjustable, 0, true), 0);
+        CHECK(pole && std::abs(at(pole.frame->data().elements.front(), 0).position.z - sign) < 1e-12);
+    }
+    // A new sync replaces the interactive definition, even for the same ID.
+    auto stream = adjusted({7, -6});
+    CHECK(stream.decode(sync, 0));
+    CHECK(stream.decode(interaction_frame(loudness, 0), 1024).error == "dts_uhd_adjustment_not_interactive");
+
+    // ID 7 is present but excluded by the listener's selection.
+    auto selected = adjusted({7, -6}, std::bitset<256>{}.set(11));
+    const auto other = selected.decode(dts_uhd_fixture::frame(512), 0);
+    CHECK(other && other.frame->data().elements.size() == 1);
+    const auto& element = other.frame->data().elements.front();
+    CHECK(element.id == ElementId{1 + 256 * 11} && at(element, 0).gain == 23170.0 / 32768);
+}
+
 void rejected_bindings() {
     Stream stream;
     CHECK(stream.feed(true, {pair_metadata(32, {})}).error == "unsupported_dts_uhd_object_smoothing");
@@ -630,6 +722,7 @@ int main() try {
     metadata_partitions();
     reference_studios();
     basic_radius();
+    object_interaction();
     rejected_bindings();
     return 0;
 } catch (const std::exception& error) {

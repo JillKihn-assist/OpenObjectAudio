@@ -66,7 +66,8 @@ inline void write_presentations(Bits& b, bool sync, const std::vector<Presentati
 inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Audio>& audio,
                    bool md_crc = false, unsigned ticks = 512,
                    unsigned clock_code = 2, unsigned rate_shift = 0,
-                   const std::vector<Presentation>& presentations = {Presentation{}}, bool align_audio = false) {
+                   const std::vector<Presentation>& presentations = {Presentation{}}, bool align_audio = false,
+                   bool interactive_limits = false) {
     if (md_crc) {
         for (auto& md : metadata) {
             Bits buf{std::move(md)};
@@ -81,7 +82,8 @@ inline Bytes frame(bool sync, std::vector<Bytes> metadata, const std::vector<Aud
         if (sync) {
             b.put(1, 0); b.put(1, 1); b.put(6, 0); // General mix, short version.
             b.put(2, 0); b.put(3, ticks / 512 - 1); b.put(2, clock_code);
-            b.put(1, 0); b.put(2, rate_shift); b.put(2, 0); // No time code or interactivity limits.
+            b.put(1, 0); b.put(2, rate_shift); // No time code.
+            b.put(1, 0); b.put(1, interactive_limits);
         }
         write_presentations(b, sync, presentations);
         variable(b, static_cast<unsigned>(metadata.size()));

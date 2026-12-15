@@ -6,12 +6,17 @@
 namespace dts_uhd_fixture {
 namespace point_rem_data {
 
-inline Bits definition(bool multi) {
+inline Bits definition(bool multi, bool interactive = false) {
     auto md = group_data::header(true, {7});
     md.put(3, 0b101); // Dynamic, active.
     md.put(3, multi ? 7 : 6); md.put(3, 7); md.put(1, 0);
     uhd_fixture::variable(md, 3, {1, 4, 4, 8});
-    md.put(6, 0); // First waveform 0, no loudness or interaction.
+    md.put(5, 0); // First waveform 0, no loudness.
+    md.put(1, interactive);
+    if (interactive) {
+        md.put(1, 1); md.put(2, 0); md.put(3, 3); // Attenuate up to 9 dB.
+        md.put(3, 2); md.put(3, 2); // ±30° in both directions.
+    }
     if (!multi) uhd_fixture::variable(md, 1, {1, 3, 3, 4}); // Two waveforms.
     return md;
 }
@@ -61,12 +66,12 @@ inline void mono_exception(Bits& md, unsigned tick) {
 
 // Three 48 kHz AUs with two 512-sample periods each. Type 6 shares the
 // two-input matrix and ramps of hoa-smooth. Type 7 has one XLL signal.
-inline Bytes point_rem(bool multi, unsigned smoothing) {
+inline Bytes point_rem(bool multi, unsigned smoothing, bool interactive = false) {
     constexpr unsigned gains[] = {60, 54, 54, 48, 48, 60};
     Bytes stream;
     for (unsigned au = 0; au < 3; ++au) {
         const bool sync = !au;
-        auto md = sync ? point_rem_data::definition(multi) : group_data::header(false, {7});
+        auto md = sync ? point_rem_data::definition(multi, interactive) : group_data::header(false, {7});
         md.put(2, sync ? 0b10 : 0b11); // Basic renderer with REM, then active.
         for (unsigned tick = au * 2; tick < au * 2 + 2; ++tick) {
             if (!tick) md.put(1, 1); // Gain present.
@@ -87,7 +92,7 @@ inline Bytes point_rem(bool multi, unsigned smoothing) {
         auto [common, set] = hoa_xll(multi ? 1 : 2, au * 1024);
         const auto packet = uhd_fixture::frame(sync, {std::move(md.data)},
             {{2, 0x40, std::move(common), sync}, {3, 0x41, std::move(set), sync}},
-            true, 1024, 2, 0, {uhd_fixture::Presentation{}}, true);
+            true, 1024, 2, 0, {uhd_fixture::Presentation{}}, true, interactive);
         stream.insert(stream.end(), packet.begin(), packet.end());
     }
     return stream;

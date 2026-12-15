@@ -33,16 +33,144 @@ Bits header(bool sync, std::initializer_list<unsigned> ids) {
     return b;
 }
 
-void source(Bits& b, unsigned chunk, unsigned wave, bool fixed = false, unsigned type = 6,
-            bool composite = false) {
+void begin_object(Bits& b, unsigned chunk, unsigned wave, bool fixed, unsigned representation,
+                  unsigned descriptor, unsigned importance = 7) {
     b.put(1, 1); b.put(1, fixed); b.put(1, 1);
-    b.put(3, type); b.put(3, 7); b.put(1, composite);
-    if (composite) b.put(6, 17);
+    b.put(3, representation); b.put(3, importance); b.put(1, descriptor != 0);
+    if (descriptor) {
+        b.put(1, descriptor < 8);
+        b.put(descriptor < 8 ? 3 : 5, descriptor);
+    }
     variable(b, chunk, {1, 4, 4, 8});
     variable(b, wave, {3, 3, 4, 8});
+}
+
+void source(Bits& b, unsigned chunk, unsigned wave, bool fixed = false, unsigned type = 6,
+            bool composite = false) {
+    begin_object(b, chunk, wave, fixed, type, composite ? 17 : 0);
     b.put(2, 0); // No loudness or interaction.
     if (type == 6) b.put(2, 0); // One waveform, implicit for type 7.
     b.put(2, 0); // Basic renderer.
+}
+
+void object_properties() {
+    // TS 103 491 §5.2.2.3. Walk the grid in quarter-dB steps, starting at -61 dB.
+    constexpr unsigned runs[][2]{{1, 0}, {5, 12}, {3, 8}, {10, 4}, {6, 2},
+                                 {24, 1}, {4, 2}, {6, 4}, {2, 8}, {3, 12}};
+    constexpr unsigned boost[]{0, 3, 6, 12};
+    constexpr unsigned attenuation[]{0, 3, 6, 9, 12, 20, 30, 200};
+    constexpr unsigned angle[]{0, 15, 30, 45, 60, 90, 120, 180};
+    DtsUhdObjects decoder;
+    double level = -61;
+    unsigned code = 0;
+    for (const auto& [count, step] : runs) {
+        for (unsigned i = 0; i < count; ++i, ++code) {
+            level += 0.25 * step;
+            auto md = header(true, {223});
+            begin_object(md, 255, 30, false, 6, 3, 5);
+            md.put(1, 1); md.put(6, code); md.put(2, code & 3);
+            md.put(2, 3); // Interactive with explicit limits.
+            md.put(2, code & 3); md.put(3, code & 7);
+            md.put(3, code >> 3); md.put(3, 7 - (code & 7));
+            variable(md, 1, {1, 3, 3, 4}); // Two waveforms, one object.
+            md.put(2, 0); md.put(2, 3); md.put(6, 54); // Basic renderer and authored gain.
+            for (auto azimuth : {100u, 140u}) {
+                md.put(2, 1); md.put(8, azimuth); md.put(1, 0);
+            }
+            md.put(2, 3); md.put(5, 25); md.put(1, 0);
+            const auto frame = decoder.parse(md.data, true, 512, true);
+            CHECK(frame && frame.properties.size() == 1 && frame.sources.size() == 2);
+            const auto& p = frame.properties.front();
+            CHECK(p.object_id == 223 && p.presentation_index == 0 && p.object_type == 3 && p.importance == 5);
+            CHECK((p.loudness == ooa::DtsUhdLoudness{code, level, bool(code & 2), bool(code & 1)}));
+            CHECK((p.interaction == ooa::DtsUhdInteraction{true, boost[code & 3], attenuation[code & 7],
+                                                          angle[code >> 3], angle[7 - (code & 7)]}));
+            for (unsigned n : {0u, 1u}) {
+                const auto& s = frame.sources[n];
+                CHECK(s.object_id == 223 && s.audio_chunk_index == 255 && s.waveform_index == 30 + n);
+                CHECK(s.smoothing_code == 25 && s.points[0].azimuth_degrees == (n ? 30 : -30));
+                CHECK(s.points[0].gain == 23170.0 / 32768);
+            }
+            if (!code) {
+                for (std::size_t n = 0; n < md.data.size(); ++n) {
+                    auto branch = decoder;
+                    const auto cut = branch.parse(std::span(md.data).first(n), true, 512, true);
+                    CHECK(!cut && cut.properties.empty() && cut.sources.empty());
+                    CHECK(branch.parse({}, false, 512).error == "dts_uhd_object_sync_required");
+                }
+            }
+        }
+    }
+    auto hold = header(false, {223});
+    hold.put(5, 0b10000); // Inactive, hold points and smoothing.
+    const auto inactive = decoder.parse(hold.data, false, 512);
+    CHECK(inactive && inactive.sources.size() == 2 && !inactive.sources.front().active && inactive.properties.size() == 1);
+    CHECK((inactive.properties.front().loudness == ooa::DtsUhdLoudness{63, 0, true, true}));
+    CHECK((inactive.properties.front().interaction == ooa::DtsUhdInteraction{true, 12, 200, 180, 0}));
+}
+
+void property_lifetime() {
+    DtsUhdObjects decoder;
+    auto first = header(true, {11, 15, 224});
+    for (auto representation : {0u, 4u}) {
+        begin_object(first, 3, representation, true, representation, 19);
+        first.put(1, 1); first.put(6, 48); first.put(2, 2);
+        first.put(2, 3); first.put(2, 2); first.put(3, 5); // No angle indices on beds or HOA.
+        if (representation == 0) first.put(4, 1); // Stereo bed.
+        else {
+            first.put(2, 0); first.put(3, 4); first.put(1, 0); // Mono HOA, no REM.
+        }
+        first.put(2, 0); // Unity gain, no extension.
+    }
+    first.put(2, 3); first.put(2, 1); // Fixed active group with two members.
+    first.put(5, 11); first.put(5, 15); first.put(2, 1); first.put(1, 0);
+    const auto initial = decoder.parse(first.data, true, 512, true);
+    CHECK(initial && initial.groups.size() == 1 && initial.properties.size() == 2);
+    CHECK(initial.beds.size() == 1 && initial.beds[0].active && initial.beds[0].channel_mask == 2);
+    CHECK(initial.hoa.size() == 1 && !initial.hoa[0].active && initial.hoa[0].adapter == 4);
+    for (const auto& p : initial.properties) {
+        CHECK(p.object_type == 19 && p.importance == 7);
+        CHECK((p.loudness == ooa::DtsUhdLoudness{48, -21, true, false}));
+        CHECK((p.interaction == ooa::DtsUhdInteraction{true, 6, 20, 0, 0}));
+    }
+    CHECK(decoder.parse({}, false, 512).properties == initial.properties);
+
+    // The checkpoint still knows the sync-frame limits flag when a new ID joins.
+    auto checkpoint = decoder;
+    auto late = header(false, {7});
+    begin_object(late, 3, 2, false, 7, 0);
+    late.put(3, 0b011); late.put(2, 3); late.put(3, 7); late.put(3, 4); late.put(3, 6);
+    late.put(3, 0); late.put(3, 2); // Basic renderer, unity gain, three indexed positions.
+    for (unsigned i = 0; i < 3; ++i) {
+        late.put(2, i); late.put(2, 1); late.put(8, 100 + 20 * i); late.put(1, 0);
+    }
+    late.put(2, 0);
+    const auto added = checkpoint.parse(late.data, false, 512);
+    CHECK(added && added.sources.size() == 3 && added.sources[2].points[0].azimuth_degrees == 30);
+    CHECK(added.properties.size() == 3 && added.properties[0].object_id == 7);
+    CHECK(!added.properties[0].loudness && added.properties[0].object_type == 0);
+    CHECK((added.properties[0].interaction == ooa::DtsUhdInteraction{true, 12, 200, 60, 120}));
+    CHECK(added.properties[1] == initial.properties[0] && added.properties[2] == initial.properties[1]);
+    CHECK(decoder.parse({}, false, 512).properties == initial.properties);
+
+    // Retire ID 7 and reuse it with a new definition. A later sync can also
+    // clear the FTOC flag, removing the per-object limits bit altogether.
+    auto retired = header(false, {9});
+    source(retired, 3, 2); retired.put(6, 0);
+    const auto replacement = checkpoint.parse(retired.data, false, 512);
+    CHECK(replacement && replacement.properties.size() == 3 && replacement.properties[0].object_id == 9);
+    CHECK(!replacement.properties[0].loudness && !replacement.properties[0].interaction);
+    for (bool sync : {false, true}) {
+        auto preset = header(sync, {7});
+        begin_object(preset, 3, 2, false, 6, 0);
+        preset.put(2, 1); // Interactive without loudness.
+        if (!sync) preset.put(1, 0);
+        preset.put(4, 0); preset.put(3, 1); preset.put(8, 140); preset.put(3, 0);
+        const auto restored = checkpoint.parse(preset.data, sync, 512);
+        CHECK(restored && restored.properties.size() == (sync ? 1u : 3u));
+        CHECK((restored.properties[0].interaction == ooa::DtsUhdInteraction{false, 6, 0, 0, 0}));
+        CHECK(restored.sources[0].points[0].azimuth_degrees == 30);
+    }
 }
 
 void navigation_and_motion() {
@@ -456,6 +584,8 @@ void malformed() {
 } // namespace
 
 int main() try {
+    object_properties();
+    property_lifetime();
     navigation_and_motion();
     multiple_sources();
     indexed_sources();

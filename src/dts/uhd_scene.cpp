@@ -12,6 +12,8 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numbers>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 
@@ -46,6 +48,82 @@ std::vector<OutputGain> presentation_gains(const DtsUhdScaleCodes& codes, DtsUhd
     return gains;
 }
 
+// §7.8.11.12 constrains the centroid. OOA applies a common rotation
+// to the occupied directions at each tick, preserving their separation.
+struct Rotation {
+    double cx, sx, cy, sy, cp, sp;
+
+    CartesianPosition apply(CartesianPosition v) const {
+        const double right = cx * v.x + sx * v.y;
+        const double front = cx * v.y - sx * v.x;
+        const double pitched = cp * front - sp * v.z;
+        return {cy * right - sy * pitched, sy * right + cy * pitched, sp * front + cp * v.z};
+    }
+};
+
+CartesianPosition direction(const DtsUhdPoint& point) {
+    // TS 103 584 §§5.2.1, 5.2.4: azimuth increases to the right.
+    return *to_cartesian({-point.azimuth_degrees, point.elevation_degrees, 1.0});
+}
+
+Rotation rotation(std::span<const DtsUhdSource> sources, unsigned tick, const DtsUhdAdjustment& a) {
+    constexpr double rad = std::numbers::pi / 180.0;
+    double axis = 0;
+    double pitch = a.elevation_delta * rad;
+    if (pitch != 0) {
+        CartesianPosition sum;
+        const DtsUhdPoint* first = nullptr;
+        for (const auto& source : sources) {
+            const auto& point = source.points[tick];
+            if (!point.active) continue;
+            if (!first) first = &point;
+            const auto v = direction(point);
+            sum.x += v.x;
+            sum.y += v.y;
+            sum.z += v.z;
+        }
+        // Poles and cancelling horizontal projections use the first
+        // occupied slot's authored azimuth as a stable pitch reference.
+        const auto horizontal = std::hypot(sum.x, sum.y);
+        if (horizontal > 1e-12) axis = std::atan2(-sum.x, sum.y);
+        else if (first) axis = -first->azimuth_degrees * rad;
+        // Crossing a pole would introduce an unrequested 180° azimuth shift.
+        const double elevation = horizontal <= 1e-12 && std::abs(sum.z) <= 1e-12
+            ? 0.0 : std::atan2(sum.z, horizontal);
+        constexpr double pole = std::numbers::pi / 2;
+        pitch = std::clamp(pitch, -pole - elevation, pole - elevation);
+    }
+    const double yaw = axis + a.azimuth_delta * rad;
+    return {std::cos(axis), std::sin(axis), std::cos(yaw), std::sin(yaw), std::cos(pitch), std::sin(pitch)};
+}
+
+struct ObjectAdjustment {
+    double gain{1};
+    std::vector<Rotation> rotations;
+
+    std::string_view prepare(const DtsUhdObjectFrame& objects, unsigned id,
+                             std::span<const DtsUhdAdjustment> requests,
+                             std::span<const DtsUhdSource> sources = {}) {
+        const auto a = std::ranges::find(requests, id, &DtsUhdAdjustment::object_id);
+        if (a == requests.end()) return {};
+        const auto properties = std::ranges::find(objects.properties, id, &DtsUhdObjectProperties::object_id);
+        if (!properties->interaction) return "dts_uhd_adjustment_not_interactive";
+        const auto& limits = *properties->interaction;
+        if (a->gain_db > limits.max_boost_db || -a->gain_db > limits.max_attenuation_db ||
+            std::abs(a->azimuth_delta) > limits.max_azimuth_delta ||
+            std::abs(a->elevation_delta) > limits.max_elevation_delta)
+            return "dts_uhd_adjustment_out_of_range";
+        gain = a->gain_db == -200 ? 0 : std::pow(10.0, a->gain_db / 20.0);
+        if (a->azimuth_delta != 0 || a->elevation_delta != 0) {
+            const auto end = std::ranges::find_if(sources, [id](const auto& s) { return s.object_id != id; });
+            sources = sources.first(static_cast<std::size_t>(end - sources.begin()));
+            for (unsigned tick = 0; tick < objects.duration_ticks / 512; ++tick)
+                rotations.push_back(rotation(sources, tick, *a));
+        }
+        return {};
+    }
+};
+
 // Type 0 and 4 elements can coexist with point objects that reuse their
 // original waveforms. Only the derived planes include the object gain.
 template <class Sample>
@@ -59,13 +137,13 @@ void gain_plane(SignalPlane& plane, std::span<const Sample> input, std::span<con
 }
 
 SceneElement adapt_bed(const DtsUhdBed& bed, std::span<const std::span<const float>> inputs,
-                       unsigned period, std::vector<SignalPlane>& planes) {
+                       std::span<const double> gains, unsigned period, std::vector<SignalPlane>& planes) {
     DirectSpeakers speakers;
     speakers.layout = bed.layout;
     for (unsigned ch = 0; ch < inputs.size(); ++ch) {
         const SignalId id{65537u + 256u * bed.object_id + ch};
         speakers.signals.push_back(id);
-        gain_plane(planes.emplace_back(SignalPlane{id, {}}), inputs[ch], bed.gains, period);
+        gain_plane(planes.emplace_back(SignalPlane{id, {}}), inputs[ch], gains, period);
     }
     return {ElementId{1u + 256u * bed.object_id}, std::move(speakers)};
 }
@@ -73,7 +151,7 @@ SceneElement adapt_bed(const DtsUhdBed& bed, std::span<const std::span<const flo
 // The HOA decoder normalizes over the entire basis. Even an empty
 // matrix row is part of that basis, as defined by §7.8.11.18.
 SceneElement adapt_hoa(const DtsUhdHoa& field, std::span<const std::span<const float>> waveforms,
-                       unsigned period, std::vector<SignalPlane>& planes) {
+                       std::span<const double> gains, unsigned period, std::vector<SignalPlane>& planes) {
     HoaScene scene;
     const unsigned rows = (field.order + 1) * (field.order + 1);
     scene.components.reserve(rows);
@@ -88,7 +166,7 @@ SceneElement adapt_hoa(const DtsUhdHoa& field, std::span<const std::span<const f
             for (std::size_t i = 0; i < samples.size(); ++i)
                 sum[i] += term.coefficient * samples[i];
         }
-        gain_plane(planes.emplace_back(SignalPlane{id, {}}), std::span<const double>(sum), field.gains, period);
+        gain_plane(planes.emplace_back(SignalPlane{id, {}}), std::span<const double>(sum), gains, period);
     }
     return {ElementId{1u + 256u * field.object_id}, std::move(scene)};
 }
@@ -131,13 +209,14 @@ LayoutMix& add_mix(SceneElement& element, const DtsUhdRem::Matrix& matrix, unsig
 // takes its own row. Type 7 has only row zero, so all other positions
 // carry the matching bus with no sends. This also holds when position
 // zero is dormant: its ordinary point gain and its matrix are separate.
-void bind_point_mixes(SceneElement& element, const DtsUhdSource& source, SignalId signal, unsigned period) {
+void bind_point_mixes(SceneElement& element, const DtsUhdSource& source, SignalId signal,
+                      unsigned period, double gain) {
     for (unsigned t = 0; t < source.points.size(); ++t) {
         for (const auto& matrix : source.rem->periods[t]->matrices) {
             auto& mix = add_mix(element, matrix, t, period);
             for (const auto& term : matrix.terms) {
                 if (term.input == source.source_index)
-                    mix.terms.push_back({signal, term.output, term.coefficient * source.points[t].gain});
+                    mix.terms.push_back({signal, term.output, term.coefficient * source.points[t].gain * gain});
             }
         }
     }
@@ -171,6 +250,22 @@ void bind_mixes(SceneElement& element, const DtsUhdRemTrack& track, std::span<co
     }
 }
 } // namespace
+
+DtsUhdSceneDecoder::DtsUhdSceneDecoder(std::bitset<256> selected, DtsUhdIndexWidth width, DtsUhdScale scale,
+                                       std::optional<std::uint32_t> presentation, DtsUhdNewPoints new_points,
+                                       DtsUhdBedOrder bed_order, std::span<const DtsUhdAdjustment> adjustments)
+    : selected_(selected), width_(width), scale_(scale), ordinal_(presentation), new_points_(new_points),
+      bed_order_(bed_order) {
+    std::bitset<224> ids;
+    for (const auto& a : adjustments) {
+        if (a.object_id >= ids.size() || ids[a.object_id] ||
+            !(a.gain_db >= -200 && a.gain_db <= 12 && std::abs(a.azimuth_delta) <= 180 &&
+              std::abs(a.elevation_delta) <= 180))
+            throw std::invalid_argument("invalid DTS-UHD object adjustment");
+        ids.set(a.object_id);
+    }
+    adjustments_.assign(adjustments.begin(), adjustments.end());
+}
 
 DtsUhdSceneDecoder DtsUhdSceneDecoder::clone(std::uint64_t epoch) const {
     auto copy = *this;
@@ -263,7 +358,7 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
         DtsUhdObjectFrame part;
         if (frame.sync_frame || readers_[i].state_)
             part = readers_[i].parse_chunks(chunks[i], frame.sync_frame, frame.frame_duration,
-                                             frame.presentations[i].selectable, mask, !waiting);
+                                             frame.presentations[i].selectable, mask, !waiting, frame.interactive_limits);
         for (const auto& chunk : chunks[i]) {
             if (waiting || chunk.directory_only)
                 for (auto id : chunk.packed()) result.catalogue_ids.set(id);
@@ -274,18 +369,13 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
         // IDs are stream-wide. Multiple point sources of one object and
         // several different objects using the same waveform are both valid.
         std::bitset<256> ids;
-        for (auto& source : part.sources) {
-            ids.set(source.object_id);
-            source.presentation_index = i;
+        for (auto& object : part.properties) {
+            ids.set(object.object_id);
+            object.presentation_index = i;
         }
-        for (auto& field : part.hoa) {
-            ids.set(field.object_id);
-            field.presentation_index = i;
-        }
-        for (auto& bed : part.beds) {
-            ids.set(bed.object_id);
-            bed.presentation_index = i;
-        }
+        for (auto& source : part.sources) source.presentation_index = i;
+        for (auto& field : part.hoa) field.presentation_index = i;
+        for (auto& bed : part.beds) bed.presentation_index = i;
         for (auto& group : part.groups) {
             ids.set(group.id);
             group.presentation_index = i;
@@ -307,6 +397,7 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
             if (part.presentation_scale) objects.presentation_scale = part.presentation_scale;
             objects.studios.insert(objects.studios.end(), part.studios.begin(), part.studios.end());
             if (objects.index_width != part.index_width) objects.index_width = DtsUhdIndexWidth::automatic;
+            std::move(part.properties.begin(), part.properties.end(), std::back_inserter(objects.properties));
             std::move(part.sources.begin(), part.sources.end(), std::back_inserter(objects.sources));
             std::move(part.hoa.begin(), part.hoa.end(), std::back_inserter(objects.hoa));
             std::move(part.beds.begin(), part.beds.end(), std::back_inserter(objects.beds));
@@ -333,7 +424,6 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     if (std::uint64_t{frame.frame_duration} * samples_per_tick != frame.samples ||
         start_sample > std::numeric_limits<std::int64_t>::max() - frame.samples)
         return {"invalid_dts_uhd_scene_interval", {}, DtsUhdSceneStage::timeline};
-    if (frame.interactive_limits) return {"unsupported_dts_uhd_interactive_limits", {}, DtsUhdSceneStage::metadata};
     DtsUhdSceneResult result;
     if (const auto error = read_metadata(frame, result); !error.empty())
         return {error, {}, DtsUhdSceneStage::metadata};
@@ -387,12 +477,21 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         if (!std::exchange(it->second.referenced, true)) --unbound;
         return &it->second;
     };
-    for (const auto& source : objects.sources) {
+    // The parser emits contiguous source indices, starting at zero for each object.
+    ObjectAdjustment adjustment;
+    for (std::size_t i = 0; i < objects.sources.size(); ++i) {
+        const auto& source = objects.sources[i];
         const auto* waveform = bind(source.audio_chunk_index, source.waveform_index);
         if (!waveform) return {"missing_dts_uhd_object_waveform"};
         if (!source.active) continue;
         if (!source.smoothing_code) return {"unsupported_dts_uhd_object_smoothing"};
 
+        if (source.source_index == 0 && !adjustments_.empty()) {
+            adjustment = {};
+            const auto error = adjustment.prepare(objects, source.object_id, adjustments_,
+                                                  std::span(objects.sources).subspan(i));
+            if (!error.empty()) return {error};
+        }
         std::optional<PointControls> controls;
         PointGeometry geometry;
         if (source.controls) {
@@ -407,7 +506,6 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         MonoObject object;
         object.signal = waveform->signal;
         for (const auto& point : source.points) {
-            // TS 103 584 §§5.2.1, 5.2.4: azimuth increases to the right.
             // The target changes at the tick. Smoothing applies after
             // panning, independently on each speaker of the chosen layout.
             const auto begin = point.tick_offset * samples_per_tick;
@@ -417,11 +515,13 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
                 controls->spreads.push_back({begin, begin + period, double(point.spread_one), double(point.spread_two)});
             // Preserve the authored direction at the listener and across a
             // spread that reaches beyond the unit sphere.
-            const auto position = to_cartesian({-point.azimuth_degrees, point.elevation_degrees, 1.0});
+            auto position = direction(point);
+            if (!adjustment.rotations.empty())
+                position = adjustment.rotations[point.tick_offset / 512].apply(position);
             // All positions of a mono object share the same EMA coefficient.
             // A missing point contributes zero target gain while its previous
             // contribution decays. Dropping the element would cut off the decay.
-            const ObjectState state{*position, point.active ? point.gain : 0.0};
+            const ObjectState state{position, point.active ? point.gain * adjustment.gain : 0.0};
             const auto at = start_sample + begin;
             const PhysicalRamp step{at, at, state, state};
             if (point.tick_offset == 0) object.initial = step;
@@ -433,7 +533,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         auto& point = data.elements.emplace_back(SceneElement{element, std::move(object)});
         point.point_controls = std::move(controls);
         if (geometry.screen || !geometry.radii.empty()) point.point_geometry = std::move(geometry);
-        if (source.rem) bind_point_mixes(point, source, waveform->signal, period);
+        if (source.rem) bind_point_mixes(point, source, waveform->signal, period, adjustment.gain);
     }
     std::vector<SignalPlane> derived;
     const auto shared = shared_matrices(objects.beds);
@@ -453,9 +553,18 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
         if (!object.active) return {};
         if (bed && count > 1 && bed_order_ != DtsUhdBedOrder::mask)
             return "unsupported_dts_uhd_bed_order";
-        auto element = adapt(object, std::span(inputs).first(count), period, derived);
+        ObjectAdjustment level;
+        if (auto error = level.prepare(objects, object.object_id, adjustments_); !error.empty()) return error;
+        std::span<const double> gains = object.gains;
+        std::vector<double> adjusted;
+        if (level.gain != 1) {
+            adjusted = object.gains;
+            for (auto& g : adjusted) g *= level.gain;
+            gains = adjusted;
+        }
+        auto element = adapt(object, std::span(inputs).first(count), gains, period, derived);
         if (!object.rem.periods.empty() || (bed && !shared.empty()))
-            bind_mixes(element, object.rem, std::span(full_band).first(columns), object.gains, period, shared, bed);
+            bind_mixes(element, object.rem, std::span(full_band).first(columns), gains, period, shared, bed);
         // The sharing flag transfers coefficients, not the donor's per-object lambda.
         if (!element.layout_mixes.empty()) {
             if (!object.rem.periods.empty() && !object.rem.smoothing_code)

@@ -34,7 +34,7 @@ std::vector<DtsUhdRem::Term> matrix(bool multi, unsigned tick) {
     return {{0, 0, 1}, {0, 1, -p}, {1, 0, q}, {1, 1, 1}};
 }
 
-void check_period(const DtsUhdSceneResult& scene, bool multi, unsigned tick) {
+void check_period(const DtsUhdSceneResult& scene, bool multi, unsigned tick, bool adjusted) {
     using enum SpeakerRole;
     const auto period = tick % 2;
     const auto& sources = scene.metadata.sources;
@@ -53,6 +53,8 @@ void check_period(const DtsUhdSceneResult& scene, bool multi, unsigned tick) {
         }));
 
     const auto& elements = scene.frame->data().elements;
+    const double factor = adjusted ? 0.5 : 1.0;
+    CartesianPosition original, rotated;
     for (unsigned slot = 0; slot < sources.size(); ++slot) {
         const auto& source = sources[slot];
         const auto& point = source.points.at(period);
@@ -71,9 +73,18 @@ void check_period(const DtsUhdSceneResult& scene, bool multi, unsigned tick) {
         CHECK(scene.frame->gain_smoothing(id) == (source.smoothing_code == 31u ? 0.9999 : 0.0));
         const auto sample = 512 * tick;
         const auto state = sample_physical(std::get<PhysicalRamp>(motion_at(object, sample)), sample);
-        CHECK(state.gain == (active ? gains[tick] : 0.0));
+        CHECK(std::abs(state.gain - (active ? factor * gains[tick] : 0.0)) < 1e-12);
         const auto polar = to_polar(state.position);
-        CHECK(polar && std::abs(polar->azimuth + angle) < 1e-10);
+        CHECK(polar && std::abs(polar->distance - 1) < 1e-12);
+        if (!adjusted) CHECK(std::abs(polar->azimuth + angle) < 1e-10);
+        if (active) {
+            const auto raw_direction = *to_cartesian({-double(angle), 0, 1});
+            original.x += raw_direction.x;
+            original.y += raw_direction.y;
+            rotated.x += state.position.x;
+            rotated.y += state.position.y;
+            rotated.z += state.position.z;
+        }
 
         // Every position suppresses panning on a match. Only slot 0
         // carries the type 7 row, including while its point is inactive.
@@ -84,19 +95,28 @@ void check_period(const DtsUhdSceneResult& scene, bool multi, unsigned tick) {
         for (const auto& term : expected) {
             if (term.input != slot) continue;
             CHECK(std::ranges::any_of(mix.terms, [&](const auto& t) {
-                return t.signal == object.signal && t.output == term.output && t.gain == term.coefficient * gains[tick];
+                return t.signal == object.signal && t.output == term.output && std::abs(t.gain - factor * term.coefficient * gains[tick]) < 1e-12;
             }));
             ++count;
         }
         CHECK(mix.terms.size() == count);
     }
+    if (adjusted) {
+        const auto before = *to_polar(original);
+        const auto after = *to_polar(rotated);
+        CHECK(std::abs(after.distance - before.distance) < 1e-12);
+        CHECK(std::abs(after.azimuth - before.azimuth + 30) < 1e-10);
+        CHECK(std::abs(after.elevation - 20) < 1e-10);
+    }
 }
 
-void stream(bool multi) {
-    const auto encoded = point_rem(multi, multi ? 0 : 31);
+void stream(bool multi, bool adjusted) {
+    const auto encoded = point_rem(multi, multi ? 0 : 31, adjusted);
     std::span<const std::uint8_t> input(encoded);
     DtsUhdDirectoryProbe probe;
-    DtsUhdSceneDecoder decoder;
+    std::vector<DtsUhdAdjustment> requests;
+    if (adjusted) requests.push_back({7, -20 * std::log10(2), -30, 20});
+    DtsUhdSceneDecoder decoder({}, {}, {}, {}, {}, {}, requests);
     for (unsigned au = 0; au < 3; ++au) {
         const auto packet = probe.probe_frame(input, true);
         CHECK(packet.status == DtsProbeStatus::frame_ready);
@@ -120,8 +140,8 @@ void stream(bool multi) {
         const auto& track = scene.metadata.sources.front().rem;
         CHECK(track && track->periods.size() == 2 && track->periods[0] && track->periods[1]);
         CHECK(track->smoothing_code == (!multi && au < 2 ? 31u : 0u));
-        check_period(scene, multi, au * 2);
-        check_period(scene, multi, au * 2 + 1);
+        check_period(scene, multi, au * 2, adjusted);
+        check_period(scene, multi, au * 2 + 1, adjusted);
         input = input.subspan(packet.consumed_bytes);
     }
     CHECK(input.empty());
@@ -202,9 +222,9 @@ void malformed() {
 
 int main() try {
     malformed();
-    stream(false);
-    stream(true);
     for (bool multi : {false, true}) {
+        stream(multi, false);
+        stream(multi, true);
         continuity(multi, true);
         continuity(multi, false);
     }

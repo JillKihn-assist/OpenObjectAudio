@@ -90,6 +90,9 @@ void usage() {
                  "--output FILE.wav [--overwrite]\n"
                  "DTS-UHD inspect/render: repeat --dts-object ID for 1 to 32 distinct object or group IDs (0-255).\n"
                  "This implies --dts-uhd and replaces the default selection before active group masks apply.\n"
+                 "--dts-adjust ID,GAIN_DB[,AZ,EL] implies --dts-uhd and leaves selection unchanged. Repeat once per\n"
+                 "interactive object (0-223). Gain is -200 (mute) to +12 dB, offsets are -180 to +180 degrees\n"
+                 "(left/up positive). Each object's interaction limits apply.\n"
                  "--dts-uhd-presentation N implies --dts-uhd (0-31, default 0). For multiple presentations,\n"
                  "count only selectable entries. Use either this option or --dts-object.\n"
                  "--dts-source-index auto|last-index|count implies --dts-uhd. For N sources in type 7 metadata,\n"
@@ -137,6 +140,35 @@ void usage() {
                  "--binaural-filters NAME selects the filter set of a binaural render; capabilities lists them\n"
                  "(default: oar-ambient for JOC, TrueHD, DTS scenes and ADM, each element's own for IAMF).\n";
 }
+double next_dts_number(std::istringstream &fields, const char *usage) {
+    char comma;
+    double value;
+    if (!(fields >> comma) || comma != ',' || !(fields >> value) || !std::isfinite(value))
+        throw po::error(usage);
+    return value;
+}
+
+ooa_dts_uhd_adjustment parse_dts_adjustment(const std::string &text) {
+    auto adjustment = sized<ooa_dts_uhd_adjustment>();
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), adjustment.object_id);
+    if (error != std::errc{} || adjustment.object_id > 223)
+        throw po::error("--dts-adjust expects an object ID from 0 to 223");
+    std::istringstream fields(text.substr(end - text.data()));
+    fields.imbue(std::locale::classic());
+    constexpr auto usage = "--dts-adjust expects ID,GAIN_DB[,AZ,EL]";
+    adjustment.gain_db = next_dts_number(fields, usage);
+    if (adjustment.gain_db < -200 || adjustment.gain_db > 12)
+        throw po::error("--dts-adjust gain must be in [-200,12] dB");
+    if (!fields.eof()) {
+        adjustment.azimuth_delta = next_dts_number(fields, usage);
+        adjustment.elevation_delta = next_dts_number(fields, usage);
+        if (!fields.eof()) throw po::error(usage);
+        if (std::abs(adjustment.azimuth_delta) > 180 || std::abs(adjustment.elevation_delta) > 180)
+            throw po::error("--dts-adjust angles must be in [-180,180] degrees");
+    }
+    return adjustment;
+}
+
 void parse_dts_screen(const std::string &text, DtsOptions &options) {
     if (text == "none") {
         options.screen_mode = OOA_ADM_SCREEN_NONE;
@@ -148,21 +180,15 @@ void parse_dts_screen(const std::string &text, DtsOptions &options) {
     screen = sized<ooa_adm_screen>();
     screen.kind = OOA_ADM_POLAR_SCREEN;
     screen.distance = 1;
-    const auto next = [&] {
-        char comma;
-        double value;
-        if (!(fields >> comma) || comma != ',' || !(fields >> value))
-            throw po::error("--dts-screen expects none or WIDTH,ASPECT[,AZ,EL]");
-        return value;
-    };
+    constexpr auto usage = "--dts-screen expects none or WIDTH,ASPECT[,AZ,EL]";
     if (!(fields >> screen.width_azimuth) || !(screen.width_azimuth > 0 && screen.width_azimuth <= 180))
         throw po::error("--dts-screen width must be in (0,180] degrees");
-    screen.aspect_ratio = next();
-    if (!(screen.aspect_ratio > 0 && std::isfinite(screen.aspect_ratio)))
+    screen.aspect_ratio = next_dts_number(fields, usage);
+    if (screen.aspect_ratio <= 0)
         throw po::error("--dts-screen aspect ratio must be positive");
     if (!fields.eof()) {
-        screen.azimuth = next();
-        screen.elevation = next();
+        screen.azimuth = next_dts_number(fields, usage);
+        screen.elevation = next_dts_number(fields, usage);
         if (!fields.eof() || !(std::abs(screen.azimuth) <= 180 && std::abs(screen.elevation) <= 90))
             throw po::error("--dts-screen centre expects azimuth in [-180,180] and elevation in [-90,90]");
     }
@@ -192,7 +218,8 @@ Options parse(int argc, char **argv) {
             "dts-new-points", po::value<std::string>(), "DTS-UHD type 7 late point registration convention")(
             "dts-bed-order", po::value<std::string>(), "DTS-UHD type 0 bed waveform order")(
             "dts-scale", po::value<std::string>(), "DTS-UHD presentation scale mapping")(
-            "dts-object", po::value<std::vector<std::string>>()->composing(), "select a DTS-UHD object or group");
+            "dts-object", po::value<std::vector<std::string>>()->composing(), "select a DTS-UHD object or group")(
+            "dts-adjust", po::value<std::vector<std::string>>()->composing(), "adjust a DTS-UHD interactive object");
         for (const auto &profile : dts_hd_profiles) flags.add_options()(profile.option, profile.name);
     }
     if (consume) {
@@ -230,7 +257,7 @@ Options parse(int argc, char **argv) {
     po::notify(vars);
     o.dts_scene = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
                   vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-bed-order") ||
-                  vars.count("dts-scale") || vars.count("dts-screen");
+                  vars.count("dts-scale") || vars.count("dts-screen") || vars.count("dts-adjust");
     if (vars.count("dts-screen"))
         parse_dts_screen(vars["dts-screen"].as<std::string>(), o.dts);
     for (const auto &profile : dts_hd_profiles) {
@@ -283,6 +310,15 @@ Options parse(int argc, char **argv) {
             if (std::ranges::find(o.dts.object_ids, id) != o.dts.object_ids.end())
                 throw po::error("--dts-object IDs must be distinct");
             o.dts.object_ids.push_back(id);
+        }
+    }
+    if (vars.count("dts-adjust")) {
+        auto &adjustments = o.dts.adjustments;
+        for (const auto &text : vars["dts-adjust"].as<std::vector<std::string>>()) {
+            auto adjustment = parse_dts_adjustment(text);
+            if (std::ranges::find(adjustments, adjustment.object_id, &ooa_dts_uhd_adjustment::object_id) != adjustments.end())
+                throw po::error("--dts-adjust IDs must be distinct");
+            adjustments.push_back(adjustment);
         }
     }
     if (vars.count("ranges")) {
@@ -687,6 +723,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     json::array rates;
     for (const int rate : truehd_rates)
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
+    const bool uhd_metadata = api.abi_minor >= 36 && features.at("dts_uhd_objects").as_bool();
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
@@ -703,6 +740,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                            supports(api, OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_UHD_REM | OOA_POINT_LAYOUT_MIXES)},
                      {"dts_uhd_point_controls", api.abi_minor >= 34 && supports(api, OOA_CAP_DTS_UHD_OBJECTS)},
                      {"dts_uhd_point_geometry", api.abi_minor >= 35 && supports(api, OOA_CAP_DTS_UHD_OBJECTS)},
+                     {"dts_uhd_object_metadata", uhd_metadata},
+                     {"dts_uhd_adjustments", uhd_metadata},
                      {"dts_uhd_source_index", dts_source_index_supported(api, OOA_DTS_UHD_INDEX_LAST) &&
                                               dts_source_index_supported(api, OOA_DTS_UHD_INDEX_COUNT)},
                      {"dts_uhd_new_points", dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_DEFAULTS) &&
@@ -1283,6 +1322,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
             throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
         if (!supports(api, OOA_CAP_DTS_UHD_OBJECTS))
             throw std::runtime_error("this libooa has no DTS-UHD XLL scene decoder (OOA_BUILD_STREAMS=ON)");
+        if (!options.dts.adjustments.empty() && api.abi_minor < 36)
+            throw std::runtime_error("--dts-adjust requires libooa ABI 1.36 with DTS-UHD object adjustments");
         if (!options.dts.object_ids.empty() && !dts_selection_supported(api))
             throw std::runtime_error("--dts-object requires libooa ABI 1.11 with DTS-UHD object selection");
         if (options.dts.uhd_presentation && !dts_uhd_presentation_supported(api))

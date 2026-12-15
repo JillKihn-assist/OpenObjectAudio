@@ -28,6 +28,7 @@ struct Fields {
     BitReader bits;
     IndexWidth index_width{};
     DtsUhdNewPoints new_points{};
+    bool interactive_limits{};
 
     unsigned read(unsigned width) {
         std::uint64_t value;
@@ -52,6 +53,36 @@ struct Fields {
         return {};
     }
 };
+
+// TS 103 491 §5.2.2.3. The measurement grid tightens to 0.25 dB
+// around the operating range and expands again near full scale.
+double integrated_loudness(unsigned index) {
+    const int code = static_cast<int>(index);
+    if (code <= 5) return -61 + 3 * code;
+    if (code <= 8) return -46 + 2 * (code - 5);
+    if (code <= 18) return -40 + (code - 8);
+    if (code <= 24) return -30 + 0.5 * (code - 18);
+    if (code <= 48) return -27 + 0.25 * (code - 24);
+    if (code <= 52) return -21 + 0.5 * (code - 48);
+    if (code <= 58) return -19 + (code - 52);
+    if (code <= 60) return -13 + 2 * (code - 58);
+    return -9 + 3 * (code - 60);
+}
+
+// Table 7-25. A missing per-object limits bit and a cleared bit
+// select the same preset. Only point objects carry angle limits.
+DtsUhdInteraction read_interaction(Fields& f, bool positioned) {
+    if (!f.interactive_limits || !f.read(1)) return {.max_boost_db = 6};
+    constexpr unsigned boost[]{0, 3, 6, 12};
+    constexpr unsigned attenuation[]{0, 3, 6, 9, 12, 20, 30, 200};
+    constexpr unsigned angle[]{0, 15, 30, 45, 60, 90, 120, 180};
+    DtsUhdInteraction limits{true, boost[f.read(2)], attenuation[f.read(3)]};
+    if (positioned) {
+        limits.max_azimuth_delta = angle[f.read(3)];
+        limits.max_elevation_delta = angle[f.read(3)];
+    }
+    return limits;
+}
 
 // §5.2.2.1: the three dB grids meet at -30 and -15 dB. Code 54 denotes
 // the equal-power coefficient, quantized from 1/sqrt(2), in Q15.
@@ -205,8 +236,9 @@ struct Source {
 };
 
 struct Object {
-    bool fixed{}, active{}, multipoint{}, composite{}, gain_present{}, smoothing_present{};
+    bool fixed{}, active{}, multipoint{}, gain_present{}, smoothing_present{};
     unsigned chunk{}, first_waveform{};
+    DtsUhdObjectProperties properties;
     double gain{1.0};
     std::optional<unsigned> smoothing;
     std::vector<Source> sources;
@@ -225,16 +257,23 @@ struct Object {
         if (representation != 0 && representation != 4 && representation != 6 && representation != 7)
             throw "unsupported_dts_uhd_representation"sv;
         multipoint = representation == 7;
-        f.read(3); // Importance
+        properties.object_id = id;
+        properties.importance = f.read(3);
         if (f.read(1)) {
             const auto type = f.read(f.read(1) ? 3 : 5);
             if (type > 19) throw "unsupported_dts_uhd_object_type"sv;
-            composite = type == 17;
+            properties.object_type = type;
         }
         chunk = f.variable({1, 4, 4, 8});
         first_waveform = f.variable({3, 3, 4, 8});
-        if (f.read(1)) throw "unsupported_dts_uhd_object_loudness"sv;
-        if (f.read(1)) throw "unsupported_dts_uhd_interaction"sv;
+        if (f.read(1)) {
+            auto& measurement = properties.loudness.emplace();
+            measurement.code = f.read(6);
+            measurement.integrated_loudness = integrated_loudness(measurement.code);
+            measurement.match_replaced = f.read(1) != 0;
+            measurement.match_similar = f.read(1) != 0;
+        }
+        if (f.read(1)) properties.interaction = read_interaction(f, representation == 6 || representation == 7);
         if (representation == 0) {
             const auto index = f.read(4);
             const auto mask = index < 14 ? dts::uhd_presets[index] : f.read(index == 14 ? 16 : 32);
@@ -270,6 +309,7 @@ struct Object {
     }
 
     void positions(Fields& f, bool first) {
+        const bool composite = properties.object_type == 17;
         if (!multipoint) {
             for (auto& source : sources) source.position(f, first, composite, controls.has_value());
             return;
@@ -325,6 +365,7 @@ struct Object {
             gains = &entry.gains;
             gains->reserve(out.duration_ticks / 512);
         };
+        if (emit) out.properties.push_back(properties);
         if (emit && hoa) publish(out.hoa.emplace_back(*hoa));
         if (emit && bed) publish(out.beds.emplace_back(*bed));
         if (emit && rem_inputs) {
@@ -416,8 +457,12 @@ struct Group {
 } // namespace
 
 struct DtsUhdObjects::State {
-    unsigned duration_ticks{};
-    IndexWidth index_width{};
+    State(unsigned ticks, IndexWidth width, bool limits)
+        : duration_ticks(ticks), index_width(width), interactive_limits(limits) {}
+
+    unsigned duration_ticks;
+    IndexWidth index_width;
+    bool interactive_limits;
     // Only registered objects need prediction history. Ordered iteration
     // also preserves the ID order of omitted static definitions.
     std::map<unsigned, Object> objects;
@@ -657,7 +702,7 @@ DtsUhdObjects& DtsUhdObjects::operator=(DtsUhdObjects&&) noexcept = default;
 void DtsUhdObjects::reset() noexcept { state_.reset(); skipped_.reset(); }
 
 DtsUhdObjectFrame DtsUhdObjects::parse(std::span<const std::uint8_t> metadata,
-                                       bool sync_frame, unsigned duration_ticks) {
+                                       bool sync_frame, unsigned duration_ticks, bool interactive_limits) {
     dts::ObjectChunk chunk;
     if (!metadata.empty()) {
         BitReader bits(metadata);
@@ -669,14 +714,17 @@ DtsUhdObjectFrame DtsUhdObjects::parse(std::span<const std::uint8_t> metadata,
             return {.error = error};
         }
     }
-    return parse_chunks(std::span(&chunk, chunk.count ? 1 : 0), sync_frame, duration_ticks, true, std::nullopt, true);
+    return parse_chunks(std::span(&chunk, chunk.count ? 1 : 0), sync_frame, duration_ticks, true, std::nullopt,
+                        true, interactive_limits);
 }
 
 DtsUhdObjectFrame DtsUhdObjects::parse_chunks(std::span<dts::ObjectChunk> chunks, bool sync, unsigned ticks,
-                                              bool selectable, std::optional<std::uint32_t> mask, bool emit) {
+                                              bool selectable, std::optional<std::uint32_t> mask, bool emit,
+                                              bool interactive_limits) {
     if (sync) reset();
+    const auto decode = [&] { return decode_chunks(chunks, sync, ticks, selectable, mask, emit, interactive_limits); };
     if (selected_.none() || !emit || (chunks.size() <= 1 && (!state_ || !state_->partitioned)))
-        return decode_chunks(chunks, sync, ticks, selectable, mask, emit);
+        return decode();
 
     // Table 6-7 selects whole chunks. Include group dependencies in
     // reverse packing order. Static groups and their members persist
@@ -708,29 +756,27 @@ DtsUhdObjectFrame DtsUhdObjects::parse_chunks(std::span<dts::ObjectChunk> chunks
     // Prefer retaining the complete predictor for later registrations.
     // If a disjoint payload uses unsupported syntax, retry only the selected
     // chunks. Every scale header, ID list and checksum still participates.
-    if (optional.none())
-        return decode_chunks(chunks, sync, ticks, selectable, mask, emit);
+    if (optional.none()) return decode();
     auto prior = state_ ? std::make_unique<State>(*state_) : nullptr;
-    auto result = decode_chunks(chunks, sync, ticks, selectable, mask, emit);
+    auto result = decode();
     if (result || !result.error.starts_with("unsupported_")) return result;
     state_ = std::move(prior);
     for (auto& chunk : chunks)
         if (optional[chunk.ids.front()]) chunk.directory_only = true;
     skipped_ |= optional;
-    return decode_chunks(chunks, sync, ticks, selectable, mask, emit);
+    return decode();
 }
 
 DtsUhdObjectFrame DtsUhdObjects::decode_chunks(std::span<const dts::ObjectChunk> chunks, bool sync_frame,
                                                unsigned duration_ticks, bool selectable,
-                                               std::optional<std::uint32_t> mask, bool emit) try {
+                                               std::optional<std::uint32_t> mask, bool emit,
+                                               bool interactive_limits) try {
     auto next = std::move(state_);
     if (sync_frame) {
         if (!duration_ticks || duration_ticks > 4096 || duration_ticks % 512)
             return {.error = "unsupported_dts_uhd_object_timing"};
         if (chunks.empty()) return {.error = truncated};
-        next = std::make_unique<State>();
-        next->duration_ticks = duration_ticks;
-        next->index_width = width_;
+        next = std::make_unique<State>(duration_ticks, width_, interactive_limits);
     } else if (!next) {
         return {.error = "dts_uhd_object_sync_required"};
     } else if (duration_ticks != next->duration_ticks) {
@@ -763,14 +809,11 @@ DtsUhdObjectFrame DtsUhdObjects::decode_chunks(std::span<const dts::ObjectChunk>
             return {.error = error};
         }
     };
-    Fields narrow{BitReader({}), next->index_width, new_points_};
+    Fields narrow{BitReader({}), next->index_width, new_points_, next->interactive_limits};
     auto result = attempt(*next, narrow);
     if (automatic && narrow.index_width != IndexWidth::automatic) {
-        if (sync_frame) {
-            prior = std::make_unique<State>();
-            prior->duration_ticks = duration_ticks;
-        }
-        Fields wide{BitReader({}), IndexWidth::count, new_points_};
+        if (sync_frame) prior = std::make_unique<State>(duration_ticks, IndexWidth::count, interactive_limits);
+        Fields wide{BitReader({}), IndexWidth::count, new_points_, prior->interactive_limits};
         auto other = attempt(*prior, wide);
         if (result && other) return {.error = "unsupported_dts_uhd_source_index_width"};
         if (other) {

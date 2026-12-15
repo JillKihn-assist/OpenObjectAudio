@@ -128,6 +128,29 @@ struct DtsUhdStudio {
     bool operator==(const DtsUhdStudio&) const = default;
 };
 
+// TS 103 491 Table 7-24. The measurement describes the authored
+// signal. The two matching requests concern loudness management.
+struct DtsUhdLoudness {
+    unsigned code{};
+    double integrated_loudness{}; // BS.1770-4, dB relative to full scale.
+    bool match_replaced{}, match_similar{};
+    bool operator==(const DtsUhdLoudness&) const = default;
+};
+
+struct DtsUhdInteraction {
+    bool limits_present{};
+    unsigned max_boost_db{}, max_attenuation_db{}; // 200 permits attenuation to silence.
+    unsigned max_azimuth_delta{}, max_elevation_delta{}; // One-sided limits in degrees.
+    bool operator==(const DtsUhdInteraction&) const = default;
+};
+
+struct DtsUhdObjectProperties {
+    unsigned object_id{}, presentation_index{}, object_type{}, importance{};
+    std::optional<DtsUhdLoudness> loudness{};
+    std::optional<DtsUhdInteraction> interaction{};
+    bool operator==(const DtsUhdObjectProperties&) const = default;
+};
+
 struct DtsUhdObjectFrame {
     std::string_view error{};
     unsigned duration_ticks{};
@@ -138,6 +161,8 @@ struct DtsUhdObjectFrame {
     std::vector<DtsUhdStudio> studios{};
     std::vector<DtsUhdHoa> hoa{};
     std::vector<DtsUhdBed> beds{};
+    // One entry per decoded object, including inactive and inherited objects.
+    std::vector<DtsUhdObjectProperties> properties{};
     explicit operator bool() const noexcept { return error.empty() && duration_ticks != 0; }
 };
 
@@ -157,17 +182,20 @@ public:
     DtsUhdObjects(DtsUhdObjects&&) noexcept;
     DtsUhdObjects& operator=(DtsUhdObjects&&) noexcept;
 
+    // interactive_limits is the FTOC flag at sync. It persists until the next sync.
     [[nodiscard]] DtsUhdObjectFrame parse(std::span<const std::uint8_t> metadata,
-                                          bool sync_frame, unsigned duration_ticks);
+                                          bool sync_frame, unsigned duration_ticks, bool interactive_limits = false);
     // An error or discontinuity requires a fresh sync frame.
     void reset() noexcept;
 
 private:
     friend class DtsUhdSceneDecoder;
     DtsUhdObjectFrame parse_chunks(std::span<dts::ObjectChunk> chunks, bool sync, unsigned ticks,
-                                   bool selectable, std::optional<std::uint32_t> object_mask, bool emit);
+                                   bool selectable, std::optional<std::uint32_t> object_mask, bool emit,
+                                   bool interactive_limits = false);
     DtsUhdObjectFrame decode_chunks(std::span<const dts::ObjectChunk> chunks, bool sync, unsigned ticks,
-                                   bool selectable, std::optional<std::uint32_t> object_mask, bool emit);
+                                   bool selectable, std::optional<std::uint32_t> object_mask, bool emit,
+                                   bool interactive_limits);
 
     struct State;
     std::bitset<256> selected_;

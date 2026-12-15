@@ -10,6 +10,7 @@
 #include "fixtures/dts_uhd_bed.hpp"
 #include "fixtures/dts_uhd_enhanced.hpp"
 #include "fixtures/dts_uhd_hoa.hpp"
+#include "fixtures/dts_uhd_interaction.hpp"
 #include "fixtures/dts_uhd_late.hpp"
 #include "fixtures/dts_uhd_metadata_parts.hpp"
 #include "fixtures/dts_uhd_new_points.hpp"
@@ -156,6 +157,9 @@ int main(int argc, char** argv) {
     write("movement.dtsuhd", movement({0, 0}), 1);
     write("smooth.dtsuhd", movement({22, 31}), 1);
     write("groups.dtsuhd", dts_uhd_fixture::groups(), 1);
+    using dts_uhd_fixture::Interaction;
+    write("interaction.dtsuhd", dts_uhd_fixture::interaction(Interaction::adjustable), 1);
+    write("loudness.dtsuhd", dts_uhd_fixture::interaction(Interaction::loudness), 1);
     using dts_uhd_fixture::BedMix;
     write("bed.dtsuhd", dts_uhd_fixture::bed(BedMix::five_one), 1);
     write("bed-71.dtsuhd", dts_uhd_fixture::bed(BedMix::seven_one), 1);

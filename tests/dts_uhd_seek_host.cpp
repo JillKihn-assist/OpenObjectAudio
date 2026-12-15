@@ -123,7 +123,36 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config) {
     replay(index.frames() - 1, 1);
     replay(0, index.frames());
     reject_past_end();
+#if OOA_ABI_MINOR >= 36
+    const auto& last = index.last_uhd_info();
+    if (last.written_size >= offsetof(ooa_dts_info, uhd_objects) + sizeof(last.uhd_objects)) {
+        const auto& rows = last.uhd_objects;
+        require(rows.count == 2 && rows.stride == sizeof(ooa_dts_uhd_object));
+        const auto* objects = static_cast<const ooa_dts_uhd_object*>(rows.data);
+        require(objects[0].object_id == 11 && objects[1].object_id == 7);
+    }
+#endif
 }
+#if OOA_ABI_MINOR >= 36
+void check_metadata_lifetime(const std::array<Bytes, 2>& pair, ooa_render_config config) {
+    ooa::DtsUhdSeekIndex index(config);
+    index.append(0, pair[0]);
+    const auto& rows = index.last_uhd_info().uhd_objects;
+    require(rows.count == 2);
+    const auto* objects = static_cast<const ooa_dts_uhd_object*>(rows.data);
+    require(objects[0].object_id == 7 && objects[1].object_id == 11);
+    bool rejected = false;
+    try {
+        index.append(pair[0].size(), pair[1], [](const auto&...) {},
+            [](const ooa_frame_info&, const ooa_dts_info&) { throw std::invalid_argument("container mismatch"); });
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected && index.decoded_frames() == tick);
+    require(rows.data == objects && objects[0].object_id == 7 && objects[1].object_id == 11);
+}
+#endif
+
 // A D4 fixture with inherited ExSS fields in AU 1 and a Core residual in AU 2.
 // Physical offsets are sparse, the reader clock and elementary byte origin are not.
 void exercise_hd(const std::filesystem::path& dir, ooa_render_config config) {
@@ -208,6 +237,9 @@ int main(int argc, char** argv) try {
 
     ooa_api_v1 api{};
     require(ooa_get_api(1, 10, sizeof(api), &api) == OOA_OK);
+#if OOA_ABI_MINOR >= 36
+    if (api.abi_minor >= 36) check_metadata_lifetime(pair, config);
+#endif
     ooa_capability_query query{};
     query.struct_size = sizeof(query);
     const auto supports = [&](unsigned feature, unsigned flags = 0) {

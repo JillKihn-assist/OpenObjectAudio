@@ -17,6 +17,13 @@ enum class DtsUhdScale { strict, table_25, text_19 };
 // is an explicit encoder convention for multichannel type 0 objects.
 enum class DtsUhdBedOrder { strict, mask };
 
+// Reader-wide offsets for active interactive objects. Degrees are
+// positive left/up. The special attenuation -200 dB selects mute.
+struct DtsUhdAdjustment {
+    unsigned object_id{};
+    double gain_db{}, azimuth_delta{}, elevation_delta{};
+};
+
 struct DtsUhdSceneResult {
     std::string_view error{};
     std::shared_ptr<const SceneFrame> frame{};
@@ -55,13 +62,13 @@ public:
     DtsUhdSceneDecoder() = default;
     // Choose either stream-wide IDs or an ordinal among selectable
     // presentations. With neither, play the first selectable presentation.
+    // Copies adjustments. Throws std::invalid_argument for invalid values or duplicate IDs.
     explicit DtsUhdSceneDecoder(std::bitset<256> selected, DtsUhdIndexWidth width = DtsUhdIndexWidth::automatic,
                                 DtsUhdScale scale = DtsUhdScale::strict,
                                 std::optional<std::uint32_t> presentation = std::nullopt,
                                 DtsUhdNewPoints new_points = DtsUhdNewPoints::strict,
-                                DtsUhdBedOrder bed_order = DtsUhdBedOrder::strict)
-        : selected_(selected), width_(width), scale_(scale), ordinal_(presentation), new_points_(new_points),
-          bed_order_(bed_order) {}
+                                DtsUhdBedOrder bed_order = DtsUhdBedOrder::strict,
+                                std::span<const DtsUhdAdjustment> adjustments = {});
     [[nodiscard]] DtsUhdScale scale() const noexcept { return scale_; }
     [[nodiscard]] DtsUhdSceneResult decode(const DtsUhdDirectory& frame, std::uint64_t epoch,
                                            std::int64_t start_sample);
@@ -91,6 +98,7 @@ private:
     std::optional<std::uint32_t> ordinal_;
     DtsUhdNewPoints new_points_{};
     DtsUhdBedOrder bed_order_{};
+    std::vector<DtsUhdAdjustment> adjustments_;
     std::uint64_t epoch_{};
     std::optional<std::int64_t> next_sample_;
 };

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -20,16 +21,23 @@
 namespace ooa {
 
 // The configuration owns its ID list or selectable presentation ordinal.
-// An older library rejects the selection flag instead of playing defaults.
+// The optional adjustment span is borrowed until dts_create returns.
 inline ooa_dts_config dts_uhd_config(std::span<const std::uint8_t> object_ids = {},
                                      std::uint32_t source_index = 0, std::uint32_t scale = 0,
                                      std::optional<std::uint32_t> presentation = std::nullopt,
-                                     std::uint32_t new_points = 0, std::uint32_t bed_order = 0) {
+                                     std::uint32_t new_points = 0, std::uint32_t bed_order = 0,
+                                     std::span<const ooa_dts_uhd_adjustment> adjustments = {}) {
     ooa_dts_config input{};
     input.struct_size = sizeof(input);
     input.presentation = OOA_DTS_UHD_OBJECTS;
     input.input_mode = OOA_ACCESS_UNIT;
     input.required_flags = source_index | scale | new_points | bed_order;
+    if (!adjustments.empty()) {
+        if (adjustments.size() > 224) throw std::invalid_argument("too many DTS-UHD adjustments");
+        input.required_flags |= OOA_DTS_UHD_ADJUSTMENTS;
+        input.uhd_adjustments = {adjustments.data(), static_cast<std::uint32_t>(adjustments.size()),
+                                 sizeof(ooa_dts_uhd_adjustment)};
+    }
     if (presentation) {
         input.required_flags |= OOA_DTS_SELECT_UHD_PRESENTATION;
         input.uhd_presentation = *presentation;
@@ -97,6 +105,18 @@ class DtsSeekIndex {
     };
     struct Scratch {
         std::vector<float> pcm;
+        std::vector<ooa_dts_uhd_object> objects;
+
+        // Copy just the known entry prefix before releasing the decoder frame.
+        void copy_objects(ooa_array rows) {
+            objects.resize(rows.count);
+            auto* src = static_cast<const std::byte*>(rows.data);
+            for (auto& row : objects) {
+                std::memcpy(&row, src, sizeof(row));
+                row.struct_size = sizeof(row);
+                src += rows.stride;
+            }
+        }
         std::vector<float*> planes;
         std::vector<std::uint32_t> strides;
 
@@ -117,7 +137,8 @@ protected:
             throw std::invalid_argument("expected a scene target and positive checkpoint settings");
         unsigned minor = 10;
         if constexpr (!Hd) {
-            if (input.required_flags & OOA_DTS_UHD_BED_MASK_ORDER) minor = 31;
+            if (input.required_flags & OOA_DTS_UHD_ADJUSTMENTS) minor = 36;
+            else if (input.required_flags & OOA_DTS_UHD_BED_MASK_ORDER) minor = 31;
             else if (input.required_flags & (OOA_DTS_UHD_NEW_POINT_DEFAULTS | OOA_DTS_UHD_NEW_POINT_START)) minor = 29;
             else if (input.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) minor = 28;
             else if (input.required_flags & (OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19)) minor = 27;
@@ -164,6 +185,7 @@ protected:
         }
         input_.epoch = config.epoch;
         live_.reader = create(input_);
+        if constexpr (!Hd) input_ = {}; // UHD restores by cloning, so no borrowed span survives creation.
         config.required_flags |= OOA_SCENE_CLONEABLE;
         ooa_renderer* renderer{};
         check(api_.renderer_create(&config, &renderer));
@@ -185,7 +207,8 @@ protected:
 
 public:
     using Cost = std::conditional_t<Hd, DtsHdSeekCost, DtsUhdSeekCost>;
-    // Metadata for the last successfully indexed AU, independent of range reads.
+    // Metadata including object rows lives until the next successful
+    // append or destruction of the index. Range reads leave it intact.
     [[nodiscard]] const ooa_dts_info& last_uhd_info() const noexcept requires (!Hd) { return last_uhd_; }
 
     struct PacketInfo { std::uint32_t sample_count, signal_count; };
@@ -215,7 +238,13 @@ public:
                 entry.residual = (info.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL) != 0;
             }
             packets_.push_back(entry);
-            if constexpr (!Hd) last_uhd_ = info;
+            if constexpr (!Hd) {
+                last_objects_.swap(scratch_.objects);
+                last_uhd_ = info;
+                if (!last_objects_.empty())
+                    last_uhd_.uhd_objects = {last_objects_.data(), static_cast<std::uint32_t>(last_objects_.size()),
+                                             sizeof(ooa_dts_uhd_object)};
+            }
         } catch (...) {
             live_ = {};
             throw;
@@ -304,6 +333,7 @@ private:
     std::uint32_t rate_, channels_{}, delay_{};
     bool finished_{};
     ooa_dts_info last_uhd_{};
+    std::vector<ooa_dts_uhd_object> last_objects_;
 
     void require_live() const {
         if (!live_.reader) throw std::logic_error(Hd ? "DTS-HD index closed" : "DTS-UHD index closed");
@@ -426,6 +456,10 @@ private:
             check(api_.dts_frame_info(raw, info));
             if constexpr (!std::is_same_v<std::remove_cvref_t<Check>, std::nullptr_t>)
                 validate(std::as_const(decoded), std::as_const(*info));
+            if constexpr (!Hd) {
+                scratch.copy_objects(info->uhd_objects);
+                info->uhd_objects = {};
+            }
         }
         auto buffer = scratch.prepare(decoded.sample_count, channels_);
         ooa_render_result result{};
@@ -459,8 +493,10 @@ public:
                              std::size_t max_checkpoints = 128, std::span<const std::uint8_t> object_ids = {},
                              std::uint32_t source_index = 0, std::uint32_t scale = 0,
                              std::optional<std::uint32_t> presentation = std::nullopt, std::uint32_t new_points = 0,
-                             std::uint32_t bed_order = 0)
-        : DtsSeekIndex(config, dts_uhd_config(object_ids, source_index, scale, presentation, new_points, bed_order),
+                             std::uint32_t bed_order = 0,
+                             std::span<const ooa_dts_uhd_adjustment> adjustments = {})
+        : DtsSeekIndex(config, dts_uhd_config(object_ids, source_index, scale, presentation, new_points, bed_order,
+                                            adjustments),
                        interval, max_checkpoints) {}
 };
 

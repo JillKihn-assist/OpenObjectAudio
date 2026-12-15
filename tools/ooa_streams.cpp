@@ -363,6 +363,27 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
 }
 
 void print_uhd_presentation(const DtsUhdObjectFrame& metadata, bool multiple) {
+    std::cout << R"(,"uhd_objects":[)";
+    for (std::size_t i = 0; i < metadata.properties.size(); ++i) {
+        const auto& o = metadata.properties[i];
+        if (i) std::cout << ',';
+        std::cout << R"({"object_id":)" << o.object_id << R"(,"presentation_index":)" << o.presentation_index
+                  << R"(,"object_type":)" << o.object_type << R"(,"importance":)" << o.importance
+                  << R"(,"loudness":)";
+        if (const auto& l = o.loudness) {
+            std::cout << R"({"code":)" << l->code << R"(,"integrated_loudness":)" << l->integrated_loudness
+                      << R"(,"match_replaced":)" << l->match_replaced << R"(,"match_similar":)" << l->match_similar << '}';
+        } else std::cout << "null";
+        std::cout << R"(,"interaction":)";
+        if (const auto& limits = o.interaction) {
+            std::cout << R"({"limits_present":)" << limits->limits_present << R"(,"max_boost_db":)" << limits->max_boost_db
+                      << R"(,"max_attenuation_db":)" << limits->max_attenuation_db
+                      << R"(,"max_azimuth_delta":)" << limits->max_azimuth_delta
+                      << R"(,"max_elevation_delta":)" << limits->max_elevation_delta << '}';
+        } else std::cout << "null";
+        std::cout << '}';
+    }
+    std::cout << ']';
     if (!metadata.studios.empty()) {
         std::cout << R"(,"uhd_studios":[)";
         bool first = true;

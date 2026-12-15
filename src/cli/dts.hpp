@@ -32,6 +32,7 @@ struct DtsOptions {
     uint32_t screen_mode{OOA_ADM_SCREEN_DEFAULT};
     ooa_adm_screen screen{};
     std::vector<uint8_t> object_ids;
+    std::vector<ooa_dts_uhd_adjustment> adjustments;
     uint32_t source_index{}; // UHD type 7 index-width flag, zero for automatic detection.
     uint32_t new_points{}; // UHD type 7 late registration convention, zero for strict decoding.
     uint32_t bed_order{}; // UHD type 0 waveform order, zero for strict decoding.

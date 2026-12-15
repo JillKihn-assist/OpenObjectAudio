@@ -477,6 +477,33 @@ class WrapperTests(unittest.TestCase):
         self.check_point_capability(35, "dts_uhd_point_geometry", self.library.can_decode_dts_uhd_point_geometry,
                                     self.library.can_render_point_geometry)
 
+    def test_uhd_adjustment_options(self):
+        if self.library.abi < (1, 36) and not hasattr(self.library, "can_adjust_dts_uhd_objects"):
+            self.skipTest("installed Python package predates UHD adjustments")
+        from ooa.dts import UhdAdjustment
+        report = self.library.capability_report()
+        available = report["features"]["dts_uhd_objects"]
+        for key, query in (("dts_uhd_object_metadata", self.library.can_decode_dts_uhd_object_metadata),
+                           ("dts_uhd_adjustments", self.library.can_adjust_dts_uhd_objects)):
+            self.assertEqual(report[key], available and self.library.abi >= (1, 36))
+            self.assertEqual(query(), report[key])
+        one = UhdAdjustment(7, gain_db=-3)
+        for entries, error in (([], ValueError), ([one, one], ValueError), ([UhdAdjustment(224)], ValueError),
+                               ([7], TypeError), ([UhdAdjustment(True)], TypeError),
+                               ([UhdAdjustment(7, gain_db=float("nan"))], ValueError),
+                               ([UhdAdjustment(7, azimuth_delta=181)], ValueError),
+                               ([UhdAdjustment(7, elevation_delta=-181)], ValueError)):
+            with self.subTest(entries=entries), self.assertRaises(error):
+                self.library.dts_reader(presentation="uhd_objects", uhd_adjustments=entries)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(uhd_adjustments=[one])
+        with patch.object(self.library, "abi", (1, 35)):
+            self.assertFalse(self.library.can_adjust_dts_uhd_objects())
+            self.assertFalse(self.library.can_decode_dts_uhd_object_metadata())
+            with self.assertRaises(ooa.CapabilityError) as old:
+                self.library.dts_reader(presentation="uhd_objects", uhd_adjustments=[one])
+            self.assertEqual(old.exception.feature, "dts_uhd_adjustments" if available else "dts_uhd_objects")
+
     def test_uhd_hoa_capability(self):
         if self.library.abi < (1, 30) and not hasattr(self.library, "can_decode_dts_uhd_hoa"):
             self.skipTest("installed Python package predates UHD Ambisonics")
@@ -1064,6 +1091,9 @@ class DtsReaderTests(unittest.TestCase):
                 if cls.library.abi >= (1, 35):
                     cls.geometry = {name: (Path(directory) / f"geometry-{name}.dtsuhd").read_bytes()
                                     for name in ("screen", "radial")}
+                if cls.library.abi >= (1, 36):
+                    cls.interaction = (Path(directory) / "interaction.dtsuhd").read_bytes()
+                    cls.loudness = (Path(directory) / "loudness.dtsuhd").read_bytes()
 
     def require(self, feature, *, minor=8):
         if not self.features[feature] or self.library.abi[1] < minor:
@@ -2222,6 +2252,80 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertEqual(render(renderer, (a, b, c)), expected)
                     self.assertEqual(render(renderer, (f.copy() for f in (a, b, c))), expected)
 
+    def test_uhd_object_metadata_and_adjustments(self):
+        self.require("dts_uhd_objects", minor=36)
+        from ooa.dts import DtsUhdObject, UhdAdjustment
+        # Both streams carry identical XLL data and inherit the authored fields for two AUs.
+        interactive = DtsUhdObject(7, 0, 6, 5, loudness_code=0, integrated_loudness=-61,
+                                   match_replaced=True, match_similar=False, interactive=True, limits_present=True,
+                                   max_boost_db=12, max_attenuation_db=200,
+                                   max_azimuth_delta=45, max_elevation_delta=30)
+        fixed = DtsUhdObject(7, 0, 6, 5, loudness_code=63, integrated_loudness=0,
+                             match_replaced=False, match_similar=True)
+        half = -20 * math.log10(2)
+        original = array.array("f", ((-1 if i & 1 else 1) * (1000 + i) / 32768 for i in range(3072)))
+        for data, obj, adjustments, channel, gain in (
+                (self.loudness, fixed, None, 2, 1),
+                (self.interaction, interactive, None, 2, 1),
+                (self.interaction, interactive, [UhdAdjustment(223, -200), UhdAdjustment(7, half, 30)], 0, .5),
+                (self.interaction, interactive, [UhdAdjustment(7, -200)], 2, 0)):
+            with self.subTest(adjustments=adjustments, code=obj.loudness_code), self.library.dts_reader(
+                    presentation="uhd_objects", uhd_presentation=0,
+                    uhd_adjustments=iter(adjustments) if adjustments else None) as reader:
+                records = self.collect_dts(reader.decode(data[i:i + 61] for i in range(0, len(data), 61)))
+                self.assertEqual(len(records), 3)
+                reader.close()
+                for au, (_, meta, scene) in enumerate(records):
+                    self.assertEqual(meta.uhd_objects, (obj,))
+                    self.assertEqual(meta.uhd_presentation_index, 0)
+                    self.assertEqual(scene.start_sample, 1024 * au)
+                    wave, = scene.planes
+                    self.assertEqual(wave, original[au * 1024:(au + 1) * 1024])
+                    self.assertAlmostEqual(scene.updates[0].first.gain, gain)
+                if self.features["scene_render"]:
+                    with self.library.renderer("5.1", sample_rate=48000) as renderer:
+                        audio = concatenate(renderer.process(s) for _, _, s in records)
+                    self.assertEqual(len(audio), 6)
+                    for ch, plane in enumerate(audio):
+                        self.assertEqual(len(plane), len(original))
+                        level = gain if ch == channel else 0
+                        self.assertLess(max(abs(v - level * x) for v, x in zip(plane, original)), 1e-6)
+
+    def test_uhd_adjustments_check_stream_limits_on_activation(self):
+        self.require("dts_uhd_objects", minor=36)
+        from ooa.dts import UhdAdjustment
+        options = dict(presentation="uhd_objects", object_ids=[7],
+                       uhd_adjustments=[UhdAdjustment(7, elevation_delta=30)])
+        with self.library.dts_reader(**options) as reader:
+            with next(reader.decode([self.interaction])) as first, reader.clone(0) as branch:
+                self.assertAlmostEqual(first.copy().updates[0].first.position[2], .5)
+                reader.reset()
+                with self.assertRaises(ooa.Error) as denied:
+                    reader.push(self.loudness)
+                self.assertEqual(denied.exception.status_name, "invalid_argument")
+                records = self.collect_dts(branch.decode([]))
+                self.assertEqual(len(records), 2)
+                for _, meta, scene in records:
+                    self.assertEqual(meta.uhd_objects, first.dts_info().uhd_objects)
+                    self.assertAlmostEqual(scene.updates[0].first.position[2], .5)
+        with self.library.dts_reader(presentation="uhd_objects",
+                                     uhd_adjustments=[UhdAdjustment(7, azimuth_delta=46)]) as reader:
+            with self.assertRaises(ooa.Error) as limited:
+                reader.push(self.interaction)
+            self.assertEqual(limited.exception.status_name, "invalid_argument")
+        # Selecting group 224 exposes object 12 at AU 2, then activates it at AU 3.
+        with self.library.dts_reader(presentation="uhd_objects", object_ids=[224], uhd_scale="table_25",
+                                     uhd_adjustments=[UhdAdjustment(12, gain_db=3)]) as reader:
+            frames = reader.decode([self.late])
+            with next(frames), next(frames), next(frames) as third:
+                meta = third.dts_info()
+                self.assertEqual({o.object_id: o.presentation_index for o in meta.uhd_objects}, {11: 1, 12: 1, 21: 1})
+                self.assertNotIn(12, meta.active_ids)
+            with self.assertRaises(ooa.Error) as denied:
+                next(frames)
+            self.assertEqual((denied.exception.status_name, denied.exception.diagnostic["access_unit"]),
+                             ("invalid_argument", 3))
+
     def test_uhd_waveforms_follow_object_navigation_and_timed_positions(self):
         self.require("dts_uhd_objects")
         options = dict(presentation="uhd_objects", epoch=9, start_sample=-512, source_byte_offset=83)
@@ -2249,6 +2353,9 @@ class DtsReaderTests(unittest.TestCase):
                     expected_info = replace(expected_info, uhd_default_representation=6)
                 if self.library.abi >= (1, 31):
                     expected_info = replace(expected_info, uhd_default_channel_mask=0)
+                if self.library.abi >= (1, 36):
+                    objects = tuple(ooa.dts.DtsUhdObject(i, 0, object_type=0, importance=7) for i in ids)
+                    expected_info = replace(expected_info, uhd_objects=objects)
                 self.assertEqual(frame.dts_info(), expected_info)
                 self.assertEqual(frame.info().source_byte_offset, 83 + n * size)
                 start = n * 1024 - 512

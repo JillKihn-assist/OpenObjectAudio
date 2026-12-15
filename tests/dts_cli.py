@@ -1272,6 +1272,73 @@ class DtsCliTests(unittest.TestCase):
                 self.assertLess(max(abs(p[i] - wave * g) for p, g in zip(pcm, row)), 1e-7, f"sample {i}")
         return gains
 
+    def test_uhd_adjustment_syntax_and_profile(self):
+        path = self.work / "interaction.dtsuhd"
+        for value in ("7", "7,", "7,0,1", "7,0,1,2,3", "7,0,1,2x", "7.5,0", "224,1", "7,nan", "7,1e999",
+                      "7,-200.1", "7,12.1", "7,1,-181,0", "7,1,0,181"):
+            with self.subTest(value=value):
+                self.invoke("inspect", path, "--dts-adjust", value, code=2)
+        self.invoke("inspect", path, "--dts-adjust", "7,1", "--dts-adjust", "07,2", code=2)
+        self.invoke("inspect", path, "--dts-adjust", "7,1", "--dts-native-xll", code=2)
+        self.invoke("decode", path, "--base", "--dts-adjust", "7,1", "-o", self.wav, code=2)
+
+    def test_uhd_adjustment_uses_authored_limits_and_keeps_selection(self):
+        supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 36
+        self.assertIs(self.caps["dts_uhd_object_metadata"], supported)
+        self.assertIs(self.caps["dts_uhd_adjustments"], supported)
+        path = self.work / "interaction.dtsuhd"
+        if not supported:
+            refused = self.invoke("inspect", path, "--dts-adjust", "7,1", code=1)
+            self.assertFalse(refused.stdout)
+            if self.features["dts_uhd_objects"]:
+                self.assertIn("ABI 1.36", refused.stderr)
+            return
+        options = ("--dts-adjust", "7,0,+45,-30", "--dts-adjust", "223,-2.5")
+        report = rows(self.invoke("inspect", path, *options).stdout)
+        self.assertNotIn("dts_object_ids", report[0])
+        self.assertEqual(report[0]["dts_adjustments"], [
+            dict(object_id=7, gain_db=0, azimuth_delta=45, elevation_delta=-30),
+            dict(object_id=223, gain_db=-2.5, azimuth_delta=0, elevation_delta=0)])
+        frames = [r for r in report if r["type"] == "frame"]
+        self.assertEqual(len(frames), 3)
+        for row in frames:
+            self.assertEqual(row["dts_active_ids"], [7])
+            self.assertEqual(row["uhd_objects"], [dict(
+                object_id=7, presentation_index=0, object_type=6, importance=5,
+                loudness=dict(code=0, integrated_loudness=-61, match_replaced=True, match_similar=False),
+                interaction=dict(limits_present=True, max_boost_db=12, max_attenuation_db=200,
+                                 max_azimuth_delta=45, max_elevation_delta=30))])
+            self.assertEqual(len(row["updates"]), 2)
+            for step in row["updates"]:
+                self.check_point(step, -45, -30)  # Positive CLI azimuth is left, scene x is right.
+        inactive = rows(self.invoke("inspect", path, "--dts-object", "0", *options).stdout)
+        for row in inactive:
+            if row["type"] == "frame":
+                self.assertEqual(row["dts_active_ids"], [])
+                self.assertEqual(row["elements"], [])
+        fixed = self.work / "loudness.dtsuhd"
+        for source, value, reason in ((path, "7,0,-45.1,0", "dts_uhd_adjustment_out_of_range"),
+                                      (path, "7,0,0,30.1", "dts_uhd_adjustment_out_of_range"),
+                                      (fixed, "7,1", "dts_uhd_adjustment_not_interactive")):
+            rejected = self.invoke("inspect", source, "--dts-adjust", value, code=1)
+            error = json.loads(rejected.stderr.splitlines()[0])
+            self.assertEqual((error["status"], error["au"], error["message"]), (-2, 0, reason))
+        if not self.features["scene_render"]:
+            return
+        self.invoke("render", path, "--target", "5.1", "--dts-adjust", "7,0,0,31", "-o", self.wav, code=1)
+        self.assertFalse(self.wav.exists() or self.sidecar.exists())
+        for value, db, dest in (("7,+12,+30,0", 12, 0), ("7,-3.5", -3.5, 2), ("7,-200", -200, None)):
+            with self.subTest(value=value):
+                rendered, _, pcm = self.render(path, "5.1", "--dts-uhd-presentation", "0", "--dts-adjust", value)
+                self.assertEqual(rendered[0]["dts_adjustments"][0]["gain_db"], db)
+                self.assertEqual([len(p) for p in pcm], [3072] * 6)
+                for channel, plane in enumerate(pcm):
+                    if channel == dest:
+                        gain = 10 ** (db / 20)
+                        self.assertLess(max(abs(x - gain * xll_inputs(1, i)[0]) for i, x in enumerate(plane)), 1e-7)
+                    else:
+                        self.assertLessEqual(max(map(abs, plane)), 0 if dest is None else 1e-7)
+
     def test_uhd_screen_projection_preserves_authored_directions(self):
         supported = self.features["dts_uhd_objects"] and self.caps["abi_minor"] >= 35
         self.assertIs(self.caps["dts_uhd_point_geometry"], supported)

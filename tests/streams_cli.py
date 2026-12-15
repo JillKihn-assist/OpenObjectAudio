@@ -499,6 +499,19 @@ class StreamFiles(unittest.TestCase):
             spreads=[dict(begin=0, end=512, first=18, second=24),
                      dict(begin=512, end=1024, first=90, second=60)]))
 
+    def test_uhd_authored_object_properties_survive_prediction(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        limits = dict(limits_present=True, max_boost_db=12, max_attenuation_db=200,
+                      max_azimuth_delta=45, max_elevation_delta=30)
+        for name, code, db, interaction in (('interaction', 0, -61, limits), ('loudness', 63, 0, None)):
+            raw = (self.src.parent / (name + '.dtsuhd')).read_bytes()
+            frames = self.invoke('dts-uhd-objects', raw)
+            self.assertEqual([r['sync'] for r in frames], [True, False, False])
+            loudness = dict(code=code, integrated_loudness=db, match_replaced=code == 0, match_similar=code == 63)
+            for row in frames:
+                self.assertEqual(row['uhd_objects'], [dict(object_id=7, presentation_index=0, object_type=6,
+                                                          importance=5, loudness=loudness, interaction=interaction)])
+
     def test_uhd_screen_and_radial_geometry(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)
         raw = (self.src.parent / 'geometry-screen.dtsuhd').read_bytes()

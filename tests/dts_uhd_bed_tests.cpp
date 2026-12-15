@@ -19,17 +19,17 @@ using uhd_fixture::variable;
 
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(std::to_string(__LINE__) + ": " #expr); } while (false)
 
-DtsUhdSceneDecoder decoder() {
+DtsUhdSceneDecoder decoder(std::span<const DtsUhdAdjustment> requests = {}) {
     return DtsUhdSceneDecoder({}, DtsUhdIndexWidth::automatic, DtsUhdScale::strict,
-                              std::nullopt, DtsUhdNewPoints::strict, DtsUhdBedOrder::mask);
+                              std::nullopt, DtsUhdNewPoints::strict, DtsUhdBedOrder::mask, requests);
 }
 
-void define(Bits& md, unsigned layout, unsigned first = 0) {
+void define(Bits& md, unsigned layout, unsigned first = 0, bool interactive = false) {
     md.put(3, 0b101); // Dynamic, active
     md.put(3, 0); md.put(3, 7); md.put(1, 0);
     variable(md, 3, {1, 4, 4, 8});
     variable(md, first, {3, 3, 4, 8});
-    md.put(2, 0); md.put(4, layout);
+    md.put(2, interactive); md.put(4, layout);
 }
 
 // The stereo case is implicit. Three or more channels can signal
@@ -77,9 +77,11 @@ enum class Receiver { shared, local, conflict };
 // AP 0 has two chunks in alternating wire order. The first bed is 5.1,
 // the second 5.0 starting at waveform 1. Changing the matrix must not
 // change the recipient's waveform offset, object gain or LFE routing.
-void sharing(Receiver mode) {
+void sharing(Receiver mode, bool adjusted) {
     DtsUhdDirectoryProbe probe;
-    auto stream = decoder();
+    std::vector<DtsUhdAdjustment> requests;
+    if (adjusted) requests = {{9, 3}, {7, 6}};
+    auto stream = decoder(requests);
 #ifdef OOA_TEST_EAR_RENDERER
     auto output = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), 48000, 1).renderer;
     CHECK(output);
@@ -91,7 +93,7 @@ void sharing(Receiver mode) {
             const bool rem = !second || mode != Receiver::shared;
             auto md = header(sync, {second ? 9u : 7u});
             if (sync) {
-                define(md, second ? 12 : 3, second);
+                define(md, second ? 12 : 3, second, adjusted);
                 md.put(1, rem);
                 md.put(2, 3); md.put(6, second ? 54 : 60);
             } else {
@@ -139,12 +141,13 @@ void sharing(Receiver mode) {
                 const auto n = 1024 * au + t;
                 return (n >> ch & 1 ? -1.0 : 1.0) * (1000 * (ch + 1) + n) / 32768;
             };
-            constexpr double gain = 23170.0 / 32768;
-            const double mixed = input(0) + (mode == Receiver::local ? -gain : gain) * input(1);
-            CHECK(pcm[3][t] == input(5));
+            const double donor = adjusted ? std::pow(10.0, 0.30) : 1.0;
+            const double gain = (23170.0 / 32768) * (adjusted ? std::pow(10.0, 0.15) : 1.0);
+            const double mixed = donor * input(0) + (mode == Receiver::local ? -gain : gain) * input(1);
+            CHECK(std::abs(pcm[3][t] - donor * input(5)) < 1e-7);
             if (mode == Receiver::conflict) {
                 CHECK(std::abs(pcm[2][t] - mixed) < 1e-7);
-                CHECK(std::abs(pcm[0][t] - (input(1) + gain * input(2))) < 1e-7);
+                CHECK(std::abs(pcm[0][t] - (donor * input(1) + gain * input(2))) < 1e-7);
             } else {
                 CHECK(std::abs(pcm[au == 2 ? 1 : 0][t] - mixed) < 1e-7);
                 CHECK(pcm[2][t] == 0 && pcm[4][t] == 0 && pcm[5][t] == 0);
@@ -152,6 +155,47 @@ void sharing(Receiver mode) {
         }
 #endif
         stream = stream.clone(1);
+    }
+}
+
+// The HOA matrix operates on the original XLL signals. Its terms and the
+// adapted ACN signals each receive the gain once on their respective paths.
+void hoa_adjustment() {
+    const auto bytes = bed(BedMix::hoa_rem, true);
+    const auto packet = DtsUhdDirectoryProbe{}.probe_frame(bytes, true);
+    CHECK(packet.status == DtsProbeStatus::frame_ready);
+    const auto base = decoder().decode(packet.frame, 1, 0);
+    const DtsUhdAdjustment controls[]{{7, 6}};
+    const auto raised = decoder(controls).decode(packet.frame, 1, 0);
+    CHECK(base && raised);
+    const double factor = std::pow(10.0, 0.30);
+    CHECK(raised.metadata.hoa.front().gains == base.metadata.hoa.front().gains);
+    const auto& element = raised.frame->data().elements.front();
+    const auto& mixes = element.layout_mixes;
+    CHECK(mixes.size() == 2 && !mixes.front().terms.empty());
+    for (unsigned t = 0; t < mixes.size(); ++t) {
+        const auto& original = base.frame->data().elements.front().layout_mixes[t].terms;
+        const auto& terms = mixes[t].terms;
+        CHECK(terms.size() == original.size());
+        for (unsigned i = 0; i < terms.size(); ++i)
+            CHECK(std::abs(terms[i].gain - factor * original[i].gain) < 1e-12);
+    }
+    // Evaluate the two-input adapter in full precision before the final float conversion.
+    for (unsigned i = 0; i < 1024; ++i) {
+        const auto a = sample(0, i) / 32768.0;
+        const auto b = sample(1, i) / 32768.0;
+        CHECK(raised.frame->plane(SignalId{769})->samples[i] == a);
+        CHECK(raised.frame->plane(SignalId{770})->samples[i] == b);
+        const auto level = i < 512 ? factor : factor * 23170 / 32768.0;
+        const double acn[]{32846 * (a + b), 46340 * (a - b), 0, -32846 * b};
+        for (unsigned ch = 0; ch < 4; ++ch) {
+            const auto* plane = raised.frame->plane(SignalId{65537 + 256 * 7 + ch});
+            CHECK(plane && plane->samples[i] == static_cast<float>(acn[ch] / 32768 * level));
+        }
+    }
+    for (auto change : {DtsUhdAdjustment{7, -1}, DtsUhdAdjustment{7, 0, 1}, DtsUhdAdjustment{7, 6.01}}) {
+        const auto rejected = decoder(std::span(&change, 1)).decode(packet.frame, 1, 0);
+        CHECK(rejected.error == "dts_uhd_adjustment_out_of_range");
     }
 }
 
@@ -190,6 +234,9 @@ void dependency(std::optional<unsigned> smoothing, double lambda = 0.0) {
         return;
     }
     CHECK(scene && scene.frame->data().elements.size() == 2);
+    CHECK(scene.metadata.properties.size() == 2);
+    CHECK(scene.metadata.properties[0].object_id == 7 && scene.metadata.properties[0].presentation_index == 0);
+    CHECK(scene.metadata.properties[1].object_id == 11 && scene.metadata.properties[1].presentation_index == 1);
     const auto& elements = scene.frame->data().elements;
     CHECK(scene.frame->gain_smoothing(elements[0].id) == lambda);
     CHECK(scene.frame->gain_smoothing(elements[1].id) == 0.0 && elements[1].layout_mixes.empty());
@@ -277,13 +324,17 @@ void bad_matrix() {
 
 int main() try {
     masks();
+    hoa_adjustment();
     bad_matrix();
     rebind(false);
     rebind(true);
     dependency(0);
     dependency(17, 0.9897);
     dependency(std::nullopt);
-    for (auto mode : {Receiver::shared, Receiver::local, Receiver::conflict}) sharing(mode);
+    for (auto mode : {Receiver::shared, Receiver::local, Receiver::conflict}) {
+        sharing(mode, false);
+        sharing(mode, true);
+    }
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

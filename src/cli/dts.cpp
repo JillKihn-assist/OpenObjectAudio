@@ -258,6 +258,13 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
     if (options.uhd_presentation) row["dts_uhd_presentation"] = *options.uhd_presentation;
     if (!options.ranges_file.empty()) row["export_extent"] = "ranges";
     if (!options.object_ids.empty()) row["dts_object_ids"] = json::value_from(options.object_ids);
+    if (!options.adjustments.empty()) {
+        json::array adjustments;
+        for (const auto &a : options.adjustments)
+            adjustments.push_back({{"object_id", a.object_id}, {"gain_db", a.gain_db},
+                                   {"azimuth_delta", a.azimuth_delta}, {"elevation_delta", a.elevation_delta}});
+        row["dts_adjustments"] = std::move(adjustments);
+    }
     if (options.source_index)
         row["dts_source_index"] = options.source_index == OOA_DTS_UHD_INDEX_LAST ? "last-index" : "count";
     if (options.new_points)
@@ -285,6 +292,27 @@ json::array object_ids(std::span<const uint32_t> words) {
     for (size_t id = 0; id < words.size() * 32; ++id)
         if (words[id / 32] & (uint32_t{1} << (id % 32))) ids.emplace_back(id);
     return ids;
+}
+
+json::array uhd_objects(const ooa_array &objects) {
+    json::array result;
+    const auto *data = static_cast<const unsigned char *>(objects.data);
+    for (uint32_t i = 0; i < objects.count; ++i) {
+        const auto &o = *reinterpret_cast<const ooa_dts_uhd_object *>(data + size_t(i) * objects.stride);
+        json::object entry{{"object_id", o.object_id}, {"presentation_index", o.presentation_index},
+                           {"object_type", o.object_type}, {"importance", o.importance},
+                           {"loudness", nullptr}, {"interaction", nullptr}};
+        if (o.loudness_present)
+            entry["loudness"] = json::object{{"code", o.loudness_code}, {"integrated_loudness", o.integrated_loudness},
+                                             {"match_replaced", bool(o.match_replaced)}, {"match_similar", bool(o.match_similar)}};
+        if (o.interactive)
+            entry["interaction"] = json::object{{"limits_present", bool(o.limits_present)},
+                                                {"max_boost_db", o.max_boost_db}, {"max_attenuation_db", o.max_attenuation_db},
+                                                {"max_azimuth_delta", o.max_azimuth_delta},
+                                                {"max_elevation_delta", o.max_elevation_delta}};
+        result.push_back(std::move(entry));
+    }
+    return result;
 }
 
 json::object presentation_scale(const ooa_dts_info &dts, const ooa_frame_info &info) {
@@ -338,6 +366,8 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
                      {"updates", std::move(scene.at("updates"))}};
     if (dts.profile == OOA_DTS_UHD_XLL) {
         describe_uhd_presentations(row, api, dts);
+        if (dts.written_size >= offsetof(ooa_dts_info, uhd_objects) + sizeof(dts.uhd_objects))
+            row["uhd_objects"] = uhd_objects(dts.uhd_objects);
     } else {
         row["standard_heights"] = bool(dts.standard_heights);
         row["compatibility_fallback"] = bool(dts.compatibility_fallback);
@@ -420,7 +450,7 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
         }
     } else {
         config = ooa::dts_uhd_config(options.object_ids, options.source_index, options.scale,
-                                     options.uhd_presentation, options.new_points, options.bed_order);
+                                     options.uhd_presentation, options.new_points, options.bed_order, options.adjustments);
     }
     return config;
 }
@@ -524,8 +554,10 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             if ((config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO) ||
                 (standalone_xll && !info.base_decoded))
                 continue;
-            if (!hd || options.hd->kind != DtsHdKind::objects)
+            if (!hd || options.hd->kind != DtsHdKind::objects) {
+                dts.uhd_objects = {}; // The track probe outlives this frame's metadata.
                 return {info.sample_rate, info.signal_count, info.access_unit != 0, dts};
+            }
             // A stream switch during warmup can replace the first ExSS layout.
             // HD object scenes bind the bed first, including four unfolded
             // heights when present. The catalogue counts the compatibility mix.

@@ -8,6 +8,7 @@
 #include <ooa/dts_scene.hpp>
 #include <ooa/dts_uhd_scene.hpp>
 #include <bitset>
+#include <stdexcept>
 #ifdef OOA_HAVE_DTS_ACE
 #include "dts_ace.hpp"
 #endif
@@ -24,7 +25,8 @@ struct UhdStream {
 };
 
 struct ooa_dts_reader {
-    ooa_dts_reader(const ooa_dts_config& c, std::bitset<256> selected)
+    ooa_dts_reader(const ooa_dts_config& c, std::bitset<256> selected,
+                   std::span<const ooa::DtsUhdAdjustment> adjustments)
         : packets(c.input_mode == OOA_ACCESS_UNIT), epoch(c.epoch), origin(c.source_byte_offset), sample(c.start_sample) {
         switch (c.presentation) {
         case OOA_DTS_NATIVE_XLL_V1: xll.emplace(); break;
@@ -45,7 +47,8 @@ struct ooa_dts_reader {
                                 c.required_flags & OOA_DTS_UHD_NEW_POINT_START ? Points::point_start : Points::strict;
             using Order = ooa::DtsUhdBedOrder;
             const auto order = c.required_flags & OOA_DTS_UHD_BED_MASK_ORDER ? Order::mask : Order::strict;
-            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width, scale, ordinal, points, order)});
+            uhd.emplace(UhdStream{{}, ooa::DtsUhdSceneDecoder(selected, width, scale, ordinal, points, order,
+                                                               adjustments)});
             break;
         }
 #ifdef OOA_HAVE_DTS_LBR
@@ -193,9 +196,35 @@ ooa_status channel_error(ooa_dts_reader& r, const ooa::DtsPcmResult& pcm) {
     }
 }
 
+ooa_dts_uhd_object object_view(const ooa::DtsUhdObjectProperties& object) {
+    ooa_dts_uhd_object result{};
+    result.struct_size = sizeof(result);
+    result.object_id = object.object_id;
+    result.presentation_index = object.presentation_index;
+    result.object_type = object.object_type;
+    result.importance = object.importance;
+    if (const auto& loudness = object.loudness) {
+        result.loudness_present = 1;
+        result.loudness_code = loudness->code;
+        result.integrated_loudness = loudness->integrated_loudness;
+        result.match_replaced = loudness->match_replaced;
+        result.match_similar = loudness->match_similar;
+    }
+    if (const auto& interaction = object.interaction) {
+        result.interactive = 1;
+        result.limits_present = interaction->limits_present;
+        result.max_boost_db = interaction->max_boost_db;
+        result.max_attenuation_db = interaction->max_attenuation_db;
+        result.max_azimuth_delta = interaction->max_azimuth_delta;
+        result.max_elevation_delta = interaction->max_elevation_delta;
+    }
+    return result;
+}
+
 ooa_status deliver(ooa_dts_reader& r, std::shared_ptr<const ooa::SceneFrame> scene,
                    ooa_dts_info metadata, uint32_t intent, ooa_frame** out,
-                   const ooa_dts_ace_info* ace = nullptr) {
+                   const ooa_dts_ace_info* ace = nullptr,
+                   std::span<const ooa::DtsUhdObjectProperties> objects = {}) {
     auto frame = std::make_unique<ooa_frame>();
     frame->scene = std::move(scene);
     auto& info = frame->info;
@@ -209,6 +238,11 @@ ooa_status deliver(ooa_dts_reader& r, std::shared_ptr<const ooa::SceneFrame> sce
     info.sequence = info.access_unit = r.au;
     info.source_byte_offset = r.origin + r.bytes;
     frame->dts = metadata;
+    if (!objects.empty()) {
+        frame->uhd_objects.reserve(objects.size());
+        for (const auto& object : objects) frame->uhd_objects.push_back(object_view(object));
+        frame->dts.uhd_objects = array(frame->uhd_objects);
+    }
     build_views(*frame);
     ++r.au;
     r.sample += info.sample_count;
@@ -237,7 +271,8 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
             const auto stage = scene.stage == Stage::audio ? OOA_STAGE_BASE :
                                scene.stage == Stage::metadata ? OOA_STAGE_CARRIER :
                                scene.stage == Stage::timeline ? OOA_STAGE_TIMELINE : OOA_STAGE_BINDING;
-            const auto code = scene.error.starts_with("unsupported_") ? OOA_UNSUPPORTED :
+            const auto code = scene.error.starts_with("dts_uhd_adjustment_") ? OOA_INVALID_ARGUMENT :
+                              scene.error.starts_with("unsupported_") ? OOA_UNSUPPORTED :
                               scene.stage == Stage::binding ? OOA_BINDING_UNRESOLVED : OOA_CORRUPT;
             return fail(r, code, stage, scene.error.data(), r.bytes);
         }
@@ -289,7 +324,8 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
                 metadata.uhd_default_channel_mask = channel_mask;
         }
         for (const auto& group : scene.metadata.groups) record(group.id, group.active);
-        return deliver(r, std::move(scene.frame), metadata, OOA_COMPLETE_SCENE, out);
+        return deliver(r, std::move(scene.frame), metadata, OOA_COMPLETE_SCENE, out, nullptr,
+                       scene.metadata.properties);
     }
     auto pcm = r.decode(packet);
     if (!pcm) return channel_error(r, pcm);
@@ -450,7 +486,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     ooa_dts_config c{};
     if (auto status = input(config, c, sizeof(uint32_t)); status != OOA_OK) return status;
     if (c.presentation == OOA_DTS_UHD_OBJECTS) {
-        if (!dts_uhd_flags(c.required_flags)) return OOA_UNSUPPORTED;
+        if (!dts_uhd_flags(c.required_flags & ~OOA_DTS_UHD_ADJUSTMENTS)) return OOA_UNSUPPORTED;
         if (c.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) {
             if (c.struct_size < OOA_END_FIELD(ooa_dts_config, uhd_presentation)) return OOA_ABI_MISMATCH;
             if (c.uhd_presentation >= 32) return OOA_INVALID_ARGUMENT;
@@ -511,7 +547,26 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
         return OOA_INVALID_ARGUMENT;
     }
     return guarded([&]() -> ooa_status {
-        *out = new ooa_dts_reader(c, selected);
+        std::vector<ooa::DtsUhdAdjustment> adjustments;
+        if (c.required_flags & OOA_DTS_UHD_ADJUSTMENTS) {
+            if (c.struct_size < OOA_END_FIELD(ooa_dts_config, uhd_adjustments)) return OOA_ABI_MISMATCH;
+            if (!c.uhd_adjustments.count || c.uhd_adjustments.count > 224) return OOA_INVALID_ARGUMENT;
+            adjustments.reserve(c.uhd_adjustments.count);
+            auto status = each<ooa_dts_uhd_adjustment>(
+                c.uhd_adjustments, OOA_END_FIELD(ooa_dts_uhd_adjustment, elevation_delta),
+                [&](const ooa_dts_uhd_adjustment& entry) {
+                    adjustments.push_back({entry.object_id, entry.gain_db, entry.azimuth_delta, entry.elevation_delta});
+                    return OOA_OK;
+                });
+            if (status != OOA_OK) return status;
+        } else if (c.uhd_adjustments.count) {
+            return OOA_INVALID_ARGUMENT;
+        }
+        try {
+            *out = new ooa_dts_reader(c, selected, adjustments);
+        } catch (const std::invalid_argument&) {
+            return OOA_INVALID_ARGUMENT;
+        }
         return OOA_OK;
     });
 #else

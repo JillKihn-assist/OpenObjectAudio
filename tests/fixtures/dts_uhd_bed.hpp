@@ -41,7 +41,7 @@ inline void stereo_exception(Bits& md, bool hoa, unsigned tick) {
 
 // ID 7 spans three AUs with two metadata ticks per AU. The stereo matrix
 // reverses on the second tick and returns to its original state in AU 3.
-inline Bytes bed(BedMix mix) {
+inline Bytes bed(BedMix mix, bool interactive = false) {
     const bool hoa = mix == BedMix::hoa_rem || mix == BedMix::hoa_smooth;
     const bool smooth = mix == BedMix::bed_smooth || mix == BedMix::hoa_smooth;
     const bool rem = hoa || smooth || mix == BedMix::bed_rem;
@@ -60,7 +60,7 @@ inline Bytes bed(BedMix mix) {
             md.put(3, fixed ? 0b111 : 0b101);
             md.put(3, type); md.put(3, 7); md.put(1, 0);
             uhd_fixture::variable(md, 3, {1, 4, 4, 8});
-            md.put(6, 0); // Waveform 0 of chunk 3, no loudness or interaction.
+            md.put(6, interactive && !fixed); // Waveform 0, optional default interaction limits.
         };
         if (sync) {
             define(hoa ? 4 : 0, false);

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 35u
+#define OOA_ABI_MINOR 36u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1532,6 +1532,18 @@ typedef struct {
     uint32_t prediction, source_count;
     uint32_t source_roles[OOA_DTS_ACE_MAX_CHANNELS];
 } ooa_dts_ace_options;
+/* ABI 1.36. Use this bit only in ooa_dts_config.required_flags for
+   OOA_DTS_UHD_OBJECTS. Check abi_minor >= 36 and OOA_CAP_DTS_UHD_OBJECTS
+   for availability. */
+#define OOA_DTS_UHD_ADJUSTMENTS UINT32_C(0x80000000)
+/* One adjustment per distinct object ID (0..223). All values are finite.
+   gain_db in [-200,12], with -200 denoting mute. Deltas in [-180,180]
+   degrees, positive left and up. At each active occurrence, a request
+   for a noninteractive object or outside its limits yields OOA_INVALID_ARGUMENT. */
+typedef struct {
+    uint32_t struct_size, object_id;
+    double gain_db, azimuth_delta, elevation_delta;
+} ooa_dts_uhd_adjustment;
 /* Default: one complete access unit per push, automatic presentation.
    The sample clock and byte positions start at the supplied origins.
    Input is untrimmed. Supply codec history before the intended playback point. */
@@ -1563,6 +1575,10 @@ typedef struct {
        to the first. Mutually exclusive with OOA_DTS_SELECT_OBJECTS.
        Without the flag this field is ignored, including old tail padding. */
     uint32_t uhd_presentation;
+    /* ABI 1.36. With OOA_DTS_UHD_ADJUSTMENTS, supply 1..224
+       ooa_dts_uhd_adjustment entries. dts_create copies the values.
+       Reset and clone preserve them. Otherwise leave the array empty. */
+    ooa_array uhd_adjustments;
 } ooa_dts_config;
 /* ABI 1.29. Reference monitoring environment (TS 103 491 §7.8.3).
    Values are metres (3..18), degrees (30..180) and Table 7-17 index
@@ -1570,6 +1586,20 @@ typedef struct {
 typedef struct {
     uint8_t radius_m, horizontal_angle_deg, aspect_ratio;
 } ooa_dts_uhd_studio;
+/* ABI 1.36. Authored metadata for one object, including all its points.
+   presentation_index is the wire index. object_type is the content
+   descriptor (e.g. 6 for dialogue). Check loudness_present before
+   reading the 6-bit code, BS.1770 integrated loudness or matching flags.
+   For interactive objects the four limits include defaults when
+   limits_present is zero. A max_attenuation_db of 200 allows mute.
+   Angular limits are one-sided magnitudes in degrees. */
+typedef struct {
+    uint32_t struct_size, object_id, presentation_index, object_type, importance;
+    uint32_t loudness_present, loudness_code, match_replaced, match_similar;
+    uint32_t interactive, limits_present, max_boost_db, max_attenuation_db;
+    uint32_t max_azimuth_delta, max_elevation_delta;
+    double integrated_loudness;
+} ooa_dts_uhd_object;
 /* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
    reconstructed height signals on this frame. compatibility_fallback reports
    known profile fallback or initial residual recovery, not sample accuracy. */
@@ -1620,6 +1650,10 @@ typedef struct {
        Check abi_minor >= 31 as well as written_size. This member can
        occupy the previous structure's tail padding. */
     uint32_t uhd_default_channel_mask;
+    /* ABI 1.36. Frame-owned ooa_dts_uhd_object entries for decoded
+       objects, excluding groups. Use active_ids to check activity.
+       Check written_size for the complete array descriptor. */
+    ooa_array uhd_objects;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.
