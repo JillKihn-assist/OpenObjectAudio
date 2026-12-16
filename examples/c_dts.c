@@ -100,9 +100,9 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
         api->frame_release(frame);
     }
     if (!packets) return 1;
-    if (frames != packets) printf("%" PRIu64 " complete Core frames\n", frames);
-    printf("%" PRIu64 " AUs, %" PRIu64 " samples, %" PRIu64 " overhead AUs, %" PRIu64 " fallback AUs\n",
-           packets, samples, heights, fallback);
+    if (frames != packets) printf("%" PRIu64 " decoded frames\n", frames);
+    printf("%" PRIu64 " AUs, %" PRIu64 " samples, %" PRIu64 " overhead AUs, %" PRIu64 " fallback %s\n",
+           packets, samples, heights, fallback, frames == packets ? "AUs" : "frames");
     if (muted || faded)
         printf("XLL: %" PRIu64 " muted AUs, %" PRIu64 " fade-in AUs\n", muted, faded);
     if (padding) printf("Core alignment: %" PRIu64 " samples included\n", padding);

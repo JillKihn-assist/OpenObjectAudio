@@ -39,9 +39,9 @@ struct HdLayout {
 
 std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noexcept;
 
-// On an XLL wait, the compatible Core must fit the full mix's clock
+// On an XLL wait, the compatible Core must fit the full bed's clock
 // and speaker map. Otherwise the AU can only prime the reader.
-bool mix_requires_preroll(const DtsAccessUnitResult& part) noexcept;
+bool xll_requires_preroll(const DtsAccessUnitResult& part) noexcept;
 
 // Follow one independent asset by logical ID across descriptor reordering.
 // A clone retains the binding, a reset retains only the requested programme.

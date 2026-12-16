@@ -34,9 +34,10 @@ Source source(const DtsAccessUnitResult& unit) {
         if (!unit.asset().representation_type && mask == static_cast<unsigned>(core)) return Source::matrix_input;
         throw "unsupported_dts_mix_representation"sv;
     }
-    if (mask & static_cast<unsigned>(xll)) return unit.has_core() ? Source::ma : Source::xll;
+    const bool has_core = unit.has_core() || (mask & static_cast<unsigned>(core));
+    if (mask & static_cast<unsigned>(xll)) return has_core ? Source::ma : Source::xll;
     if (mask == static_cast<unsigned>(lbr)) return Source::express;
-    if (!unit.has_core()) throw "unsupported_dts_mix_source"sv;
+    if (!has_core) throw "unsupported_dts_mix_source"sv;
     if (mask & (static_cast<unsigned>(xxch) | static_cast<unsigned>(x96) | static_cast<unsigned>(xbr)))
         return Source::hra;
     if (mask & ~0x01fu) throw "unsupported_dts_mix_components"sv;
@@ -268,10 +269,9 @@ struct ExssMixDecoder::State {
     std::vector<Voice> voices;
     std::optional<Channels> outputs;
     bool failed{};
+    CoreGroup group;
 
-    DtsPcmResult render(const DtsAccessUnitResult& au, Bytes bytes, unsigned selected, bool preroll,
-                        MixDrcReport& report, MixXllReport& xll) {
-        const auto& hd = au.hd;
+    void select(const DtsHdFrame& hd, unsigned selected) {
         if (selected >= hd.presentation_count) throw "unsupported_dts_exss_presentation"sv;
         const auto active = hd.presentations[selected].asset_masks[0];
         if (std::popcount(active) < 2 || !hd.mix_count) throw "unsupported_dts_mix_directory"sv;
@@ -280,7 +280,12 @@ struct ExssMixDecoder::State {
             mask = active;
             voices.reserve(std::popcount(active));
         }
+    }
 
+    DtsPcmResult render(const DtsAccessUnitResult& au, Bytes bytes, bool preroll,
+                        MixDrcReport& report, MixXllReport& xll) {
+        const auto& hd = au.hd;
+        const auto active = mask;
         DtsPcmResult output;
         AssetDrc drc{};
         double secondary_scale = 1.0;
@@ -298,7 +303,9 @@ struct ExssMixDecoder::State {
             auto& voice = voices[stage];
             if (voice.kind != kind) throw "unsupported_dts_mix_codec_change"sv;
             auto pcm = std::visit([&](auto& decoder) {
-                return decoder.decode_asset(part, bytes, preroll);
+                if constexpr (std::is_same_v<std::decay_t<decltype(decoder)>, CoreDecoder>)
+                    return decoder.decode_asset(part, bytes, preroll, &group);
+                else return decoder.decode_asset(part, bytes, preroll);
             }, voice.decoder);
             // Each XLL asset has its own receive buffer and due time. A
             // preloaded AU still defines the next matrix and scale ramp.
@@ -313,7 +320,7 @@ struct ExssMixDecoder::State {
                 if (bed->fade_in()) xll.fade_in_mask |= bit;
             } else if (pcm.compatibility_fallback) {
                 xll.core_mask |= bit;
-                if (mix_requires_preroll(part)) {
+                if (xll_requires_preroll(part)) {
                     if (!preroll) throw "unsupported_dts_mix_xll_requires_preroll"sv;
                     pcm = xll_interval(core->xll_layout());
                 }
@@ -381,6 +388,7 @@ ExssMixDecoder::ExssMixDecoder(unsigned presentation, unsigned drc_percent)
 ExssMixDecoder::~ExssMixDecoder() = default;
 ExssMixDecoder::ExssMixDecoder(const ExssMixDecoder& other)
     : selection_(other.selection_), report_(other.report_), xll_(other.xll_),
+      all_muted_(other.all_muted_), all_faded_(other.all_faded_),
       state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
 
 void ExssMixDecoder::reset() noexcept {
@@ -388,9 +396,19 @@ void ExssMixDecoder::reset() noexcept {
     selection_.asset_id.reset();
     report_ = {report_.requested_percent};
     xll_ = {};
+    all_muted_ = all_faded_ = false;
 }
 
 unsigned ExssMixDecoder::asset_mask() const noexcept { return state_ ? state_->mask : 0; }
+
+unsigned ExssMixDecoder::pending_core_aus(bool include_preroll) const noexcept {
+    return state_ ? state_->group.pending(include_preroll) : 0;
+}
+unsigned ExssMixDecoder::exss_core_aus() const noexcept { return state_ ? state_->group.delivered() : 0; }
+
+unsigned ExssMixDecoder::grouped_fallback_aus() const noexcept {
+    return state_ ? state_->group.fallbacks() : 0;
+}
 
 bool ExssMixDecoder::missing_xll() const noexcept {
     if (!state_) return false;
@@ -406,14 +424,30 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
     if (!state_) state_ = std::make_unique<State>();
     if (state_->failed) return {.error = "DTS mix decoder requires reset", .failure = DtsDecodeFailure::backend};
     state_->failed = true;
-    const auto unit = inspect_programmes(bytes, true);
+    auto unit = inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = DtsDecodeFailure::framing, .error_offset = unit.byte_offset};
     report_ = {report_.requested_percent};
     xll_ = {};
-    auto result = state_->render(unit, bytes, *selection_.presentation, preroll, report_, xll_);
-    if (result) {
+    state_->select(unit.hd, *selection_.presentation);
+    const auto mask = state_->mask;
+    all_muted_ = all_faded_ = true;
+    auto result = state_->group.decode(unit, bytes, mask, preroll, [&](auto& part, Bytes packet, bool prime) {
+        MixXllReport current;
+        auto pcm = state_->render(part, packet, prime, report_, current);
+        if (prime) return pcm;
+        // Asset masks describe occurrences. A whole-frame mute or fade
+        // requires every interval, including intervals of shorter voices.
+        xll_.asset_mask |= current.asset_mask;
+        xll_.core_mask |= current.core_mask;
+        xll_.muted_mask |= current.muted_mask;
+        xll_.fade_in_mask |= current.fade_in_mask;
+        all_muted_ &= current.muted_mask == mask;
+        all_faded_ &= current.fade_in_mask == mask;
+        return pcm;
+    });
+    if (result || (state_->group.pending() && result.error.empty())) {
         selection_.asset_id = std::countr_zero(state_->mask);
         state_->failed = false;
     }

@@ -31,7 +31,7 @@ ABI 1.8 分别报告三项 DTS 能力。
 
 使用 `ooa_c_dts input.dts xll` 读取无 Core 的[独立 XLL](../docs/HOST_API.md#独立-xll-声道床)。示例查询 ABI 1.25 的能力并统计等待静音和换流淡入的访问单元。启用 `OOA_BUILD_STREAMS` 即可解码。
 
-原生 Core 构建用 `ooa_c_dts input.dts core` 输出帧和样本统计。双单声道流在 ABI 1.41 起使用 `mono-a` 或 `mono-b` 选取节目。总样本数包含单独列出的片尾对齐样本。ABI 1.46 起，遇到[内嵌 Core 分片](../docs/formats/dts.md#内嵌-core-分片)时，示例会分别列出物理 AU 数和完整 Core 帧数。
+原生 Core 构建用 `ooa_c_dts input.dts core` 输出帧和样本统计。双单声道流在 ABI 1.41 起使用 `mono-a` 或 `mono-b` 选取节目。总样本数包含单独列出的片尾对齐样本。ABI 1.46 起，遇到[内嵌 Core 分片](../docs/formats/dts.md#内嵌-core-分片)时，示例会分别列出物理 AU 数和交付帧数。ABI 1.47 的混音示例按各路共同边界统计交付帧。
 
 ABI 1.42 起，`core`、`mono-a`、`mono-b` 和 `xll` 后可追加 [ExSS 节目编号](../docs/HOST_API.md#exss-0-节目选择)。例如 `ooa_c_dts input.dts core 1` 解码第二个节目的兼容声道，首帧报告节目与资产编号。
 

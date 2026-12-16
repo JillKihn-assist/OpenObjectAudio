@@ -613,6 +613,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
     };
     std::vector<Origin> origins;
     bool continuation{};
+    std::optional<uint64_t> first_lossless;
     std::span<const uint8_t> remaining;
     for (;;) {
         const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
@@ -723,9 +724,18 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             info.source_byte_offset = origins.front().source;
         }
         if (!consume) {
+            const bool fallback = (config.presentation == OOA_DTS_NATIVE_XLL_CORE_V1 && dts.compatibility_fallback) ||
+                                  (has_mix_xll(api, dts) && (dts.exss_xll.core_mask || dts.exss_xll.muted_mask));
+            if (fallback) {
+                // A group reports fallback if any interval needed it.
+                // Count a real XLL decoded later in that same group.
+                if (!hd || dts.exss_core_aus <= 1) continue;
+                if (!first_lossless)
+                    first_lossless = first_xll_presentation(path, hd->container().stream_index(),
+                                                            options.exss_presentation, options.hd->kind).units;
+                if (*first_lossless >= info.access_unit + dts.exss_core_aus) continue;
+            }
             if ((config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO) ||
-                (config.presentation == OOA_DTS_NATIVE_XLL_CORE_V1 && dts.compatibility_fallback) ||
-                (has_mix_xll(api, dts) && (dts.exss_xll.core_mask || dts.exss_xll.muted_mask)) ||
                 (standalone_xll && !info.base_decoded) || (has_uhd_pbr(dts) && dts.uhd_pbr.muted))
                 continue;
             if (!hd || options.hd->kind != DtsHdKind::objects) {

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 46u
+#define OOA_ABI_MINOR 47u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1807,8 +1807,9 @@ typedef struct {
     ooa_dts_exss_drc exss_drc;
     /* ABI 1.45. OOA_DTS_EXSS_MIX only. Check written_size for the whole group. */
     ooa_dts_exss_xll exss_xll;
-    /* ABI 1.46. Physical ExSS AUs contributing to a native embedded
-       Core output frame (1, 2, 4 or 8). Zero for other presentations.
+    /* ABI 1.46. Physical ExSS AUs contributing to a native embedded Core
+       output. ABI 1.47 includes aligned XLL, HRA and split mixes. Count
+       1..8 excludes preroll. Zero for paths without grouped Core delivery.
        access_unit_bytes spans the group, including its ExSS headers. */
     uint32_t exss_core_aus;
 } ooa_dts_info;
@@ -2009,6 +2010,9 @@ typedef struct {
        supply one exact packet. Only OOA_OK on push/finish returns a frame.
        ABI 1.46: a split embedded Core returns OOA_NEED_INPUT until its
        last AU, then delivers the full Core at the first AU's origin.
+       ABI 1.47: XLL Core, HRA and multi-asset mixes release at a common
+       Core boundary. Preroll may end within the group. Only regular AUs
+       contribute to the frame origin, length, asset masks and byte count.
        Call finish until OOA_END. Reset after a stream error or discontinuity.
        Delivered frames survive reset and destruction. dts_frame_info returns
        OOA_NOT_FOUND on frames produced by other sources. */

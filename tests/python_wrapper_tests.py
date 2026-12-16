@@ -255,6 +255,10 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report["dts_exss_core_span"], supported and self.library.abi >= (1, 46))
             with patch.object(self.library, "abi", (1, 45)):
                 self.assertFalse(self.library.can_decode_dts_exss_core_span())
+        if hasattr(self.library, "can_decode_dts_exss_core_alignment"):
+            self.assertEqual(report["dts_exss_core_alignment"], supported and self.library.abi >= (1, 47))
+            with patch.object(self.library, "abi", (1, 46)):
+                self.assertFalse(self.library.can_decode_dts_exss_core_alignment())
         if hasattr(self.library, "can_decode_dts_native_dual_mono"):
             available = supported and self.library.abi >= (1, 41)
             self.assertEqual(report["dts_native_dual_mono"], available)
@@ -1284,6 +1288,8 @@ class DtsReaderTests(unittest.TestCase):
                 cls.xch = (Path(directory) / "xch.dts").read_bytes()
             if cls.library.can_decode_dts_native_hra():
                 cls.hra = (Path(directory) / "hra.dts").read_bytes()
+                if cls.library.abi >= (1, 47):
+                    cls.xxch = hd(Path(directory) / "xxch-5.dts", repeat=3).samples[:8]
             if cls.native_express:
                 cls.express = (Path(directory) / "express.dts").read_bytes()
             if cls.native_xll:
@@ -2134,6 +2140,119 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertEqual(metadata.exss_core_aus, 2)
                     self.assertEqual(frame.elements[0].speakers[0].name, "centre")
                     self.assertEqual(frame.planes, (stereo.planes[ch],))
+
+    def check_exss_aligned_history(self, mode, ordinary, packets):
+        opts = dict(presentation=mode, exss_presentation=0, start_sample=-32, source_byte_offset=91)
+        with self.library.dts_reader(**opts, input_mode="access_unit") as reader:
+            reference = self.collect_dts(reader.decode(ordinary))
+        # After preroll the initial Core contributes 4, 3 or 1 physical
+        # intervals. Only its first interval uses compatible audio in the mix.
+        for primed in (0, 1, 3):
+            with self.subTest(primed=primed), self.library.dts_reader(**opts) as reader:
+                for packet in packets[:primed]:
+                    reader.preroll(packet)
+                output = list(reader.decode([b"".join(packets[primed:])]))
+                self.assertEqual(len(output), 2)
+                for i, frame in enumerate(output):
+                    with frame:
+                        info, meta, scene = frame.info(), frame.dts_info(), frame.copy()
+                        first, end = max(4 * i, primed), 4 * (i + 1)
+                        offset = 91 + sum(map(len, packets[primed:first]))
+                        self.assertEqual((info.sequence, info.access_unit, info.source_byte_offset),
+                                         (i, first - primed, offset))
+                        self.assertEqual((meta.exss_core_aus, meta.access_unit_bytes),
+                                         (end - first, sum(map(len, packets[first:end]))))
+                        self.assertEqual((scene.start_sample, scene.sample_count),
+                                         ((first - primed) * 512 - 32, (end - first) * 512))
+                        if mode == "native_exss_mix_v1":
+                            self.assertEqual(meta.exss_xll, ooa.dts.DtsExssXll(3, int(first == 0), 0, 0))
+                            self.assertEqual(meta.compatibility_fallback, first == 0)
+                        for j, (_, _, expected) in enumerate(reference[first:end]):
+                            self.assertEqual(scene.elements, expected.elements)
+                            for signal in expected.signal_ids:
+                                self.assertEqual(scene.plane(signal)[512 * j:512 * (j + 1)], expected.plane(signal))
+                if not primed:
+                    self.check_exss_span_clone(reader, packets, offset, meta, scene)
+
+    def check_exss_span_clone(self, reader, packets, offset, meta, scene):
+        reader.reset(epoch=51, start_sample=scene.start_sample, source_byte_offset=offset)
+        for packet in packets[:4]:
+            reader.preroll(packet)
+        # At this checkpoint the mix's short Core is complete, the long
+        # one is half received, and the next physical AU has just begun.
+        prefix = bytearray(packets[4] + packets[5] + packets[6][:7])
+        self.assertEqual(reader.push(prefix), (len(prefix), None))
+        prefix[:] = bytes(len(prefix))
+        with reader.clone(0) as branch:
+            reader.close()
+            self.assertEqual(self.collect_dts(branch.decode([packets[6][7:] + packets[7]])),
+                             [(offset, meta, scene)])
+
+    def test_exss_extension_span_history(self):
+        if not self.native_core or self.library.abi < (1, 47):
+            self.skipTest("requires aligned ExSS Core extensions")
+        sources = [("native_xll_core_v1", self.ma_stereo * 2, 21, 2)]
+        if self.library.can_decode_dts_native_hra():
+            sources.append(("native_hra_v1", self.xxch, 20, 8))
+        for mode, units, kind, channels in sources:
+            with self.subTest(mode=mode):
+                parts = dts_embedded.alignment_parts(units, 4, kind=kind, channels=channels)
+                packets = [dts_embedded.multiplex([part], order=(0,), masks=(1,), links=(0,), static=i == 0)
+                           for i, part in enumerate(parts)]
+                self.check_exss_aligned_history(mode, units, packets)
+
+    def test_exss_extension_span_interrupted(self):
+        if not self.native_core or self.library.abi < (1, 47):
+            self.skipTest("requires aligned ExSS Core extensions")
+        # An AU with omitted static fields may carry a supplemental asset
+        # alone. It cannot supply the pending fragment of primary asset 0.
+        part = dts_embedded.alignment_parts(self.ma_stereo[:2], 2)[0]
+        head = dts_embedded.multiplex([part], order=(0,), masks=(1,), links=(0,))
+        _, xll = dts_embedded.split(self.ma_stereo[1])
+        other = dts_embedded.asset(b"", kind=17, extra=xll, static=False)
+        next_au = dts_embedded.multiplex([part, other], order=(1,), masks=(2,), links=(None,), static=False)
+        with self.library.dts_reader(presentation="native_xll_core_v1", input_mode="access_unit") as reader:
+            self.assertEqual(reader.push(head), (len(head), None))
+            with self.assertRaises(ooa.Error) as interrupted:
+                reader.push(next_au)
+            self.assertEqual(interrupted.exception.status_name, "corrupt")
+            self.assertEqual(interrupted.exception.diagnostic["byte"], len(head))
+
+    def test_exss_mix_span_history(self):
+        if not self.native_core or self.library.abi < (1, 47):
+            self.skipTest("requires aligned ExSS mixed assets")
+        units = self.ma_stereo * 2
+        first = dts_embedded.alignment_parts(units, 2, mix=True, buffered=True)
+        second = dts_embedded.alignment_parts(units, 4, mix=True)
+        packets = [mix_au(pair, (None, Direct(61)), order=(i % 2, 1 - i % 2))
+                   for i, pair in enumerate(zip(first, second))]
+        self.check_exss_aligned_history("native_exss_mix_v1", delayed_mix(units), packets)
+        for primed in (0, 1):
+            with self.subTest(primed=primed), self.library.dts_reader(
+                    presentation="native_exss_mix_v1", input_mode="access_unit",
+                    exss_presentation=0, start_sample=73) as reader:
+                for packet in packets[:primed]:
+                    reader.preroll(packet)
+                for packet in packets[primed:2]:
+                    self.assertEqual(reader.push(packet), (len(packet), None))
+                with self.assertRaises(ooa.Error) as truncated:
+                    reader.finish()
+                self.assertEqual(truncated.exception.status_name, "truncated")
+                diagnostic = truncated.exception.diagnostic
+                self.assertEqual((diagnostic["access_unit"], diagnostic["byte"], diagnostic["sample"]),
+                                 (2 - primed, sum(map(len, packets[primed:2])), 73))
+
+        # Control errors found on replay belong to the completed group.
+        # The input cursor is already past its last packet.
+        invalid = list(packets[:4])
+        invalid[1] = mix_au((first[1], second[1]), (Direct(61), Direct(61)))
+        with self.library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=0,
+                                     source_byte_offset=123) as reader:
+            with self.assertRaises(ooa.Error) as caught:
+                self.collect_dts(reader.decode(invalid))
+            diagnostic = caught.exception.diagnostic
+            self.assertEqual(caught.exception.status_name, "unsupported")
+            self.assertEqual((diagnostic["access_unit"], diagnostic["byte"]), (0, 123))
 
     def test_exss_mix_history(self):
         if not self.native_core or self.library.abi < (1, 43):

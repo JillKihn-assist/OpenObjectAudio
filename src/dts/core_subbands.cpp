@@ -339,6 +339,41 @@ std::array<int, 8> core::read_lossless(Fields& bits, unsigned allocation, int sc
 #endif
 
 CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExtensions external) {
+    return decode_frame(frame, ext, external, {}, {});
+}
+
+std::vector<CoreBands> CoreSubbands::decode_windows(const DtsFrame& frame, unsigned count,
+        std::span<const std::span<const std::uint8_t>> xxch) {
+    // DRC and the decimated LFE stream share the 256-sample Core group clock.
+    if (frame.blocks % (count * 8)) throw "unsupported_dts_core_interval"sv;
+    std::vector<CoreBands> windows(count);
+    const auto output = decode_frame(frame, CoreExtension::none, {}, windows, xxch);
+    const unsigned width = frame.blocks / count;
+    const unsigned lfe_count = width * frame.lfe / 4;
+    for (unsigned i = 0; i < count; ++i) {
+        auto& window = windows[i];
+        window.roles = output.roles;
+        window.perfect = output.perfect;
+        window.sum_front = output.sum_front;
+        window.sum_surround = output.sum_surround;
+        window.es = output.es;
+        window.es_downmix_index = output.es_downmix_index;
+        window.drc.revision = output.drc.revision;
+        if (output.drc.count) {
+            window.drc.count = width / 8;
+            std::copy_n(output.drc.codes.begin() + i * window.drc.count, window.drc.count, window.drc.codes.begin());
+        }
+        window.channels.reserve(output.channels.size());
+        for (const auto& channel : output.channels)
+            window.channels.emplace_back(channel.begin() + i * width, channel.begin() + (i + 1) * width);
+        if (lfe_count)
+            window.lfe.assign(output.lfe.begin() + i * lfe_count, output.lfe.begin() + (i + 1) * lfe_count);
+    }
+    return windows;
+}
+
+CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, CoreExtensions external,
+        [[maybe_unused]] std::span<CoreBands> windows, std::span<const std::span<const std::uint8_t>> xxch_parts) {
     std::vector<std::uint8_t> bytes(frame.core_bytes);
     if (!unpack_dts_core(frame, bytes)) throw "invalid_dts_core_packing"sv;
     // §5.4.2. The variable part starts after HFLAG. Legacy CRC words
@@ -373,7 +408,7 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
     const bool embedded_xxch = ext == CoreExtension::xxch ||
         (ext == CoreExtension::x96 && !external.x96.empty() && frame.extension_present && frame.extension_id == 6);
 #ifdef OOA_HAVE_DTS_HRA
-    const bool xxch = embedded_xxch || !external.xxch.empty();
+    const bool xxch = embedded_xxch || !external.xxch.empty() || !xxch_parts.empty();
     if (xxch) {
         using enum SpeakerRole;
         static constexpr SpeakerRole order[]{centre, front_left, front_right, side_left, side_right,
@@ -389,7 +424,8 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
     const auto covered = external.xbr.empty() ? 0u :
         static_cast<unsigned>(external.xxch.empty() ? output.roles.size() : count);
 #else
-    if (embedded_xxch || !external.xxch.empty() || !external.xbr.empty()) throw "unsupported_dts_hra"sv;
+    if (embedded_xxch || !external.xxch.empty() || !external.xbr.empty() || !xxch_parts.empty())
+        throw "unsupported_dts_hra"sv;
 #endif
 #ifdef OOA_HAVE_DTS_VQ
     if (!(bytes[10] & 1)) history_.clear(); // HFLAG governs inter-frame ADPCM history.
@@ -402,22 +438,23 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
     for (auto& channel : output.channels) channel.resize(coded_blocks);
     output.lfe.resize(coded_blocks * frame.lfe / 4);
     std::array<Channel, 7> storage{};
-    std::array<unsigned, 16> group_counts{};
+    std::array<unsigned, 16> counts{};
+    const auto group_counts = std::span(counts).first(subframes);
 
     // Tables 6-19/20 and 6-24/25 reuse the Core subframe partition.
     // Only the primary stream carries RANGE and LFE samples.
-    const auto read_subframes = [&](Fields& input, unsigned first, unsigned limit) {
+    const auto read_subframes = [&](Fields& input, unsigned first, unsigned limit,
+                                    unsigned start, std::span<unsigned> partition) {
         const auto channels = std::span(storage).first(limit);
-        unsigned start = 0;
-        for (unsigned sf = 0; sf < subframes; ++sf) {
+        for (unsigned sf = 0; sf < partition.size(); ++sf) {
             if (!first) {
-                group_counts[sf] = input.read(2) + 1;
+                partition[sf] = input.read(2) + 1;
                 const auto partial = input.read(3);
                 const auto expected = sf + 1 == subframes ? frame.blocks % 8 : 0u;
-                if (partial != expected || start + group_counts[sf] * 8 > coded_blocks)
+                if (partial != expected || start + partition[sf] * 8 > coded_blocks)
                     throw "invalid_dts_core_subframe"sv;
             }
-            const auto groups = group_counts[sf];
+            const auto groups = partition[sf];
             const auto end = start + groups * 8;
             read_side_info(input, channels, first, groups);
 #ifdef OOA_HAVE_DTS_HRA
@@ -464,7 +501,7 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
     };
     read_channels(bits, std::span(storage).first(count), 0);
     if (crc) bits.read(16);
-    if (read_subframes(bits, 0, count) != coded_blocks) throw "invalid_dts_core_block_count"sv;
+    if (read_subframes(bits, 0, count, 0, group_counts) != coded_blocks) throw "invalid_dts_core_block_count"sv;
     std::span<const std::uint8_t> embedded;
     const auto primary_bits = offset_bytes * 8 + bits.bits.position();
     if (frame.extension_present)
@@ -477,24 +514,42 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
         if (cs.read(4) != 1 || cs.read(3) != 0) throw "invalid_dts_xch_arrangement"sv;
         read_channels(cs, std::span(storage).first(count + 1), count);
         if (crc) cs.read(16);
-        read_subframes(cs, count, count + 1);
+        read_subframes(cs, count, count + 1, 0, group_counts);
     }
 #ifdef OOA_HAVE_DTS_HRA
     if (xxch) {
-        const auto sets = read_xxch(embedded_xxch ? embedded : external.xxch, frame.lfe != 0);
-        output.xxch.reserve(sets.size());
-        for (const auto& set : sets) {
-            const auto first = set.mix.first;
-            const auto limit = first + set.mix.count;
-            Fields header{set.channels};
-            // The measured low-band numbering covers the first XXCH
-            // set only. A second set has no established cross-set anchor.
-            const auto previous = output.xxch.empty()
-                ? core::JointSource{count, storage[count - 1].count} : core::JointSource{};
-            read_channels(header, std::span(storage).first(limit), first, previous, coding_);
-            Fields data{BitReader(set.audio)};
-            read_subframes(data, first, limit);
-            output.xxch.push_back(set.mix);
+        // §6.5.1. Each XXCH set follows the Core partition. A boundary
+        // through a subframe has no independent side information.
+        const auto single = embedded_xxch ? embedded : external.xxch;
+        if (xxch_parts.empty()) {
+            windows = {&output, 1};
+            xxch_parts = {&single, 1};
+        }
+        const unsigned width = coded_blocks / static_cast<unsigned>(windows.size());
+        unsigned sf = 0;
+        for (unsigned i = 0; i < windows.size(); ++i) {
+            const unsigned first_sf = sf;
+            unsigned blocks = 0;
+            while (blocks < width) blocks += group_counts[sf++] * 8;
+            if (blocks != width) throw "unsupported_dts_xxch_partition"sv;
+            const auto partition = group_counts.subspan(first_sf, sf - first_sf);
+            const auto sets = read_xxch(xxch_parts[i], frame.lfe != 0);
+            auto& mixes = windows[i].xxch;
+            mixes.reserve(sets.size());
+            for (const auto& set : sets) {
+                const auto first = set.mix.first;
+                const auto limit = first + set.mix.count;
+                Fields header{set.channels};
+                // The measured low-band numbering covers the first XXCH
+                // set only. A second set has no established cross-set anchor.
+                const auto previous = mixes.empty()
+                    ? core::JointSource{count, storage[count - 1].count} : core::JointSource{};
+                if (i) std::fill(storage.begin() + first, storage.begin() + limit, Channel{});
+                read_channels(header, std::span(storage).first(limit), first, previous, coding_);
+                Fields audio{BitReader(set.audio)};
+                read_subframes(audio, first, limit, i * width, partition);
+                mixes.push_back(set.mix);
+            }
         }
     }
     if (covered) {
@@ -506,7 +561,7 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
             std::swap(links[5], links[6]);
         }
         apply_xbr(external.xbr, std::span(output.channels).first(covered), std::span(links).first(covered),
-                  std::span(group_counts).first(subframes), sync_each);
+                  group_counts, sync_each);
         if (reversed) std::swap(output.channels[5], output.channels[6]);
     }
 #endif
@@ -517,8 +572,7 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
             throw "unsupported_dts_x96_carrier"sv;
         if (!(bytes[10] & 1)) history96_.clear();
         history96_.resize(output.roles.size());
-        decode_extension(output, exss ? external.x96 : embedded, exss,
-                         std::span(group_counts).first(subframes), frame.blocks, crc, sync_each);
+        decode_extension(output, exss ? external.x96 : embedded, exss, group_counts, frame.blocks, crc, sync_each);
 #else
         throw "unsupported_dts_x96"sv;
 #endif

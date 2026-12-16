@@ -159,7 +159,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `exss_asset_mask` | ABI 1.43 起，`exss_mix` 帧中参与混音的逻辑资产掩码，位 0 对应 ID 0。其他呈现和旧库返回 `None` |
 | `exss_drc` | ABI 1.44 起，`exss_mix` 帧返回 [DtsExssDrc](#exss-混音前动态范围压缩)，标明请求比例和本帧采用的压缩系数来源。其他呈现、旧库或短视图返回 `None` |
 | `exss_xll` | ABI 1.45 起，`exss_mix` 帧返回 [DtsExssXll](#exss-混音中的-xll-延迟)，按逻辑资产 ID 标明本帧的 XLL 播放状态。其他呈现、旧库或短视图返回 `None` |
-| `exss_core_aus` | ABI 1.46 起，每帧[内嵌 Core](#exss-内嵌-core-的跨包读取) 占用的物理 AU 数量为 1、2、4 或 8。其他呈现、旧库或短视图返回 0 |
+| `exss_core_aus` | ABI 1.46 起，每帧[内嵌 Core](#exss-内嵌-core-的跨包读取) 的同步距离为 1、2、4 或 8。ABI 1.47 的扩展和混音分组按实际交付的 1 至 8 个物理 AU 计数。其他呈现、旧库或短视图返回 0 |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -206,6 +206,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_set_dts_exss_mix_drc()` | `dts_exss_mix_drc` | ABI 1.44，支持设置 ExSS 多资产混音前的动态范围压缩比例 |
 | `library.can_decode_dts_exss_mix_xll()` | `dts_exss_mix_xll` | ABI 1.45，支持 ExSS 混音中各路 XLL 的跨包缓冲 |
 | `library.can_decode_dts_exss_core_span()` | `dts_exss_core_span` | ABI 1.46，原生 Core 和双单声道读取器可重组跨多个 ExSS AU 的 Core 帧 |
+| `library.can_decode_dts_exss_core_alignment()` | `dts_exss_core_alignment` | ABI 1.47，将跨 AU 的 Core 对齐到 XLL、XXCH 和混音。XXCH 另查 `can_decode_dts_native_hra()` |
 | `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
 | `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
@@ -244,6 +245,8 @@ ABI 1.46 起，`"native_core_v1"`、`"native_mono_a_v1"` 和 `"native_mono_b_v1"
 例如，在 48 kHz 码流中，每个 AU 对应 512 个采样点，四个 AU 拼出一帧。连续两帧的 `frame.info().sequence` 分别为 0、1，`access_unit` 分别为 0、4。每帧的 `source_byte_offset` 指向首个 AU，`sample_count` 为 2048，`frame.dts_info().exss_core_aus` 为 4。
 
 `reader.preroll()` 同样逐个接收物理 AU，收齐最后一片后再开始正式读取。`clone(epoch)` 保留当前组的分片和滤波历史，`reset()` 清空二者。输入结束时若仍有未收齐的 Core 帧，排空会抛出 `ooa.Error`（`truncated`）。
+
+ABI 1.47 起，`native_xll_core_v1`、`native_hra_v1` 的 XXCH 和 `native_exss_mix_v1` 可以在组内结束预卷。以上例为准，若首片经 `reader.preroll()` 输入，后三片经 `reader.push()` 输入，首帧包含 1,536 个样本，`exss_core_aus` 为 3。时间、字节和资产掩码只统计正式输入。混音按各路 Core 的共同边界交付，一组最多 8 个 AU。
 
 ### ExSS 0 多资产混音
 

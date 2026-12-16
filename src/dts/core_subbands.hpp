@@ -77,7 +77,13 @@ public:
     [[nodiscard]] CoreBands decode(const DtsFrame& core, CoreExtension ext = CoreExtension::none,
                                    CoreExtensions external = {});
 
+    // One reassembled Core frame, with an optional XXCH component per ExSS interval.
+    [[nodiscard]] std::vector<CoreBands> decode_windows(const DtsFrame& core, unsigned count,
+        std::span<const std::span<const std::uint8_t>> xxch = {});
+
 private:
+    CoreBands decode_frame(const DtsFrame& core, CoreExtension ext, CoreExtensions external,
+        std::span<CoreBands> windows, std::span<const std::span<const std::uint8_t>> xxch);
     core::JointCoding coding_;
     std::vector<std::array<CoreBlock, 4>> history_;
     std::vector<std::array<CoreBlock96, 4>> history96_;

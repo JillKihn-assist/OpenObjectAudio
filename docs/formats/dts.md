@@ -88,7 +88,7 @@ ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-mix-drc 3
 - 优先读取 ExSS Rev2，其次为 ExSS 帧系数。使用 Core 解码的资产可在两者都缺省时读取 Core Rev2AUX 或子帧 RANGE。Rev2 版本 1 每 256 个参考时钟刻度提供一个系数，按输出采样率映射到 PCM。缺省系数和高于版本 1 的 Rev2 采用单位增益。主轨仅解码 Core 时，次解码器音频另按有效的 ES 下混系数缩放。
 - 若一级需压缩已有混音，所有低编号资产须具有相同的有效压缩曲线。冲突时返回 `unsupported_dts_mix_ambiguous_drc`。可将比例设为 0 保留原始动态范围。
 
-`ooa inspect` 和宿主接口按 AU 报告 [`exss_drc`](../HOST_API.md#exss-0-多资产混音)。`ooa_streams decode` 在输出摘要中合并全部交付 AU 的系数来源掩码，预卷仅更新解码历史。
+`ooa inspect` 和宿主接口按交付帧报告 [`exss_drc`](../HOST_API.md#exss-0-多资产混音)。`ooa_streams decode` 在输出摘要中合并全部交付 AU 的系数来源掩码，预卷仅更新解码历史。
 
 ### 混音中的 XLL 延迟
 
@@ -111,7 +111,7 @@ ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 
 兼容声道与完整资产的时钟或布局不同时，起播需要预卷。例如 48 kHz Core 配 192 kHz 主床，或 5.1 Core 配 7.1 主床。容器剪辑已完整裁去等待段时，文件工具自动预卷。其他情况下，`ooa tracks` 在该节目下给出 `dts_start_option`。按完整床建立预卷矩阵或安排独立 XLL 静音，需要 ExSS 声明完整的扬声器组。中途切流仍需保持可交付的时钟与布局。
 
-`ooa inspect` 按 AU 列出 [`exss_xll` 的四个掩码](../HOST_API.md#exss-0-多资产混音)。`ooa_streams decode` 输出各掩码在正式交付期间的按位或。`fallback_units` 统计至少一条资产使用兼容信号的 AU，`xll_muted_units` 与 `xll_fade_in_units` 只统计整组静音与整组淡入。任一活动 XLL 资产从未交付完整帧时，结束读取报告截断。
+`ooa inspect` 按交付帧列出 [`exss_xll` 的四个掩码](../HOST_API.md#exss-0-多资产混音)。`ooa_streams decode` 输出各掩码在正式交付期间的按位或。`fallback_units` 统计至少一条资产使用兼容信号的 AU，`xll_muted_units` 与 `xll_fade_in_units` 只统计整组静音与整组淡入。任一活动 XLL 资产从未交付完整帧时，结束读取报告截断。
 
 ### 混音范围
 
@@ -222,7 +222,7 @@ build-core/ooa_streams decode dts-xll-core audio.dtshd bed.f32le --preroll 1
 | `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | `ooa_streams decode dts-fixed-heights` 或 `ooa render --dts-native-fixed-heights` | [固定 7.1.4](#固定-714-的数值规则)，摘要为 `native_fixed_heights`。缺少四路高度扩展时返回错误 |
 | `OOA_DTS_NATIVE_HD_OBJECTS_V1` | 完整 CLI 的 `ooa inspect` 或 `ooa render` 加 `--dts-native-objects` | [HD Objects v1](#dts-hd-objects-v1) 及扩展源。沿用逐点逆折叠和位置估算规则 |
 
-Core 和双单声道支持[内嵌 Core 分片](#内嵌-core-分片)。其余呈现要求每个 AU 携带完整 Core。无 Core 的独立 XLL 主床使用[独立入口](#原生-xll-主声道床)。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
+Core、双单声道、XLL 主床、XXCH 和多资产混音支持[内嵌 Core 分片](#内嵌-core-分片)。固定高度和 HD 对象要求每个 AU 携带完整 Core。无 Core 的独立 XLL 主床使用[独立入口](#原生-xll-主声道床)。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
 
 **Core 信号。** 支持编码版本 0–7，AMODE 0 至 9。解码器处理线性、块码、Huffman、瞬态比例变化和联合编码，进行 32 子带定点合成，在 Q23 域还原和差声道。LFE 按 D.8 的 512 抽头滤波器进行 64 或 128 倍插值。输出处于播放增益之前。Core 的旧 CRC 字段按位宽跳过，子组同步字和样本总数参与校验。带内嵌 XCh、X96 或 XXCH 的输入可显式选择 `dts-core`。解码器在最后一个主声道同步字之后校验扩展边界，输出主声道的采样率和布局。选择 `dts-hra` 可解出内嵌或外置 XXCH 的后环绕。
 
@@ -270,7 +270,7 @@ ooa_streams decode dts-mono-b dialogue.dts second.f32le
 | 20 | Core + XXCH | `--dts-native-hra` 输出含后环绕的声道床 |
 | 21 | Core + XLL | `--dts-native-xll-core` 恢复无损主床。按扩展内容可用 `--dts-native-fixed-heights` 或 `--dts-native-objects` |
 
-构造 20、21 也能显式选择兼容 Core。在 ExSS 0 中可按[节目](#exss-0-节目选择)选取资产。XXCH 联合解码、XLL 残差恢复及[多资产混音](#exss-0-多资产混音)要求每个 AU 带完整 Core。XLL 可独立跨包，沿用[预卷和切换规则](#xll-跨包缓冲)。
+构造 20、21 也能显式选择兼容 Core。在 ExSS 0 中可按[节目](#exss-0-节目选择)选取资产。ABI 1.47 支持为 XXCH、XLL 残差及[多资产混音](#exss-0-多资产混音)重组 Core。XLL 可独立跨包，沿用[预卷和切换规则](#xll-跨包缓冲)。
 
 MP4 和分片 MP4 使用 `dtsh`。表 E-3 将 `ddts.CoreLayout` 设为 31，`CoreSize` 为 0。工具还核对构造编号、时钟、帧长及声明的声道组。MKV 通过 `A_DTS` 读取。[文件回归](../../tests/dts_core_container.py)比较多段编辑、跨包 D4 对象、随机访问与独立 Core 子流的渲染结果。固定高度和动态对象分别测试。
 
@@ -281,6 +281,16 @@ MP4 和分片 MP4 使用 `dtsh`。表 E-3 将 `ddts.CoreLayout` 设为 31，`Cor
 [ETSI TS 102 114 §7.5.3.4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=114)定义了相邻 Core 同步字之间的 ExSS 帧数。`ooa_streams inspect dts` 在每份资产下报告 `core_component_bytes` 和 `core_sync_distance`。带同步字 `0x02b09261` 的首片报告距离 1、2、4 或 8，续片报告 0。
 
 ABI 1.46 的原生 Core 和双单声道读取器按逻辑资产 ID 选择同一组内的各片。首片可以仅含同步字。解码器逐片读取导航表指定的字节，按 Core 头的 `FSIZE + 1` 验证整帧长度，再核对整帧样本时长与各物理 AU 的时长之和。进入码流时应从带同步字的首片开始。遇到提前同步、组内资产或时钟冲突、末尾缺片时，读取器返回错误。
+
+ABI 1.47 按 ExSS 时间切分已解码的 Core 子带。每段包含整数个 256 样本组。Core 字节数可以不均匀，例如第一片仅携带同步字。解码器按以下规则将每个时段的信号送入扩展和混音器。
+
+| 呈现 | 时间对齐 |
+| --- | --- |
+| XLL 主床 | 每个 AU 单独推进 XLL 缓冲，用同一时段的 Core 合成样本恢复残差。96 和 192 kHz 输出沿用倍频低带参考。独立编码和预卷时段同样更新滤波历史。 |
+| XXCH | 按[表 6-24](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=86)继承 Core 子帧分区。每个 AU 的后环绕分量和逆下混矩阵只作用于对应子帧。边界切入子帧时返回 `unsupported_dts_xxch_partition`。 |
+| 多资产混音 | 按逻辑 ID 重组各路，在 8 个物理 AU 内的首个共同边界交付。按每个 AU 的增益和矩阵插值，Core 压缩曲线按 256 个样本切分。若两路分别按 2+4 和 4+2 个 AU 编码，第一组覆盖 6 个 AU。超出窗口返回 `unsupported_dts_core_group_alignment`。 |
+
+三种呈现允许在组内结束预卷。正式输出从第一个未预卷的 AU 开始，组内的采样率和扬声器顺序须一致。兼容床与完整主床的布局或时钟不同且 XLL 延迟到达时，按 `ooa tracks` 的提示加上 `--dts-start-at-xll`。[对照测试](../../tests/dts_core_alignment.py)使用相同子帧分别组成短帧和长帧，比较 48、96、192 kHz 的 XLL、八声道 XXCH、混音增益和乱序跳转的逐声道 PCM。独立发行码流互通仍待验证。
 
 例如，48 kHz 的 2,048 样本 Core 可以分成四个各占 512 刻度的 48 kHz ExSS AU。通过以下命令读取节目 0，预卷首个完整 Core 帧后输出其余 PCM。
 

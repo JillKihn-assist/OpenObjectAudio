@@ -126,3 +126,43 @@ def embedded(units, kind, channels, rate=48000, buffered=False):
     return tuple(packet([core], kind=kind, channels=channels, rate=rate, extra=data if kind != 19 else b'',
                         static=not i, offset=offset, delay=buffered)
                  for i, (core, data, offset) in enumerate(layers(units, buffered)))
+
+
+def joined_core(cores):
+    """Repack 512-sample dts_fixture::core subframes into a single coded frame."""
+    # Each subframe carries one group, optionally including RANGE and LFE.
+    # Keep the original sample words, subframe markers and channel side data.
+    assert len(cores) in (1, 2, 4, 8)
+    coded = [bits((8 * len(c), int.from_bytes(c, 'big'))) for c in cores]
+    header = coded[0]
+    channels = 1 + int(header[108:111], 2)
+    start = 111 + 45 * channels
+    assert all(c[:start] == header[:start] for c in coded)
+    count = 2 * len(coded)
+    lff = int(header[85:87], 2)
+    group_bits = 21 + 83 * channels + 8 * int(header[76]) + (8 + 16 * lff if lff else 0)
+    size = sum(map(len, cores))
+    text = (header[:39] + bits((7, count * 8 - 1), (14, size - 1)) + header[60:104] +
+            bits((4, count - 1)) + header[108:start])
+    text += ''.join(c[start:start + 2 * group_bits] for c in coded)
+    return int(text.ljust(8 * size, '0'), 2).to_bytes(size, 'big')
+
+
+def alignment_parts(units, distance, *, kind=21, channels=2, rate=48000, buffered=False, mix=False):
+    """One extension per interval, independent of the embedded Core's coding period."""
+    assert len(units) % distance == 0
+    parts = tuple(layers(units, buffered))
+    result = []
+    for begin in range(0, len(parts), distance):
+        group = parts[begin:begin + distance]
+        core = joined_core([row[0] for row in group]) if distance > 1 else group[0][0]
+        # Only the sync word arrives with the first extension. A byte
+        # position in this carrier cannot identify a PCM sample boundary.
+        cuts = [len(core) * i // distance for i in range(distance + 1)]
+        if distance > 1:
+            cuts[1] = 4
+        for i, (_, data, offset) in enumerate(group):
+            result.append(asset(core[cuts[i]:cuts[i + 1]], kind=kind, channels=channels, rate=rate,
+                                extra=data, offset=offset, delay=int(buffered), sync=not i,
+                                distance=distance, static=not mix and not (begin or i)))
+    return tuple(result)

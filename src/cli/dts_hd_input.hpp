@@ -24,12 +24,14 @@ struct DtsHdUnit {
     unsigned core_rate{}, core_frames{}, construction{};
     unsigned asset_index{}, asset_mask{};
     std::optional<DtsSampleEntry> directory_entry{};
-    bool mix_preroll{};
+    bool split_core{}, mix_preroll{};
+    unsigned pending_mix_cores{};
     bool requires_presentation() const { return directory_entry.has_value(); }
     bool needs_core_clock(DtsHdKind selected) const {
-        return kind == DtsHdKind::pending_core && (construction == 20 || construction == 21) &&
+        return split_core && (construction == 20 || construction == 21) &&
                (selected == DtsHdKind::core || selected == DtsHdKind::dual_mono);
     }
+    bool needs_mix_preroll(const std::filesystem::path &path, std::optional<unsigned> stream) const;
     unsigned samples_at(unsigned rate, unsigned nominal) const;
     unsigned output_rate(DtsHdKind selected) const {
         if (selected == DtsHdKind::x96 && construction == 16) return 2 * core_rate;
@@ -42,9 +44,10 @@ DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, std::optional<unsigned> pr
 struct DtsCoreFormat {
     unsigned rate;
     DtsHdKind kind;
+    bool xll_preroll;
 };
 DtsCoreFormat first_core_format(const std::filesystem::path &path, std::optional<unsigned> stream,
-                                std::optional<unsigned> presentation);
+                                std::optional<unsigned> presentation, std::optional<unsigned> mix_asset = {});
 // Measure the prefix on the lossless clock, before edits. An edit can
 // already exclude every compatible-only sample from the presentation.
 struct DtsXllStart {
@@ -67,7 +70,7 @@ class DtsHdInput {
     unsigned current_frames() const { return frames_; }
     bool needs_xll_preroll(DtsHdKind selected) const {
         if (selected == DtsHdKind::mix) return mix_preroll_;
-        return pending_xll_ && (selected == DtsHdKind::fixed_heights || (selected == DtsHdKind::ma && high_rate_));
+        return pending_xll_ && (selected == DtsHdKind::fixed_heights || (selected == DtsHdKind::ma && ma_preroll_));
     }
     // A decoder awaiting a continuation retains every fragment's cuts.
     std::span<const uint8_t> next(bool continuation = false);
@@ -83,7 +86,7 @@ class DtsHdInput {
     const std::vector<Window> &windows() const { return windows_; }
 
   private:
-    bool variable_clock_{}, pending_xll_{}, high_rate_{}, mix_preroll_{};
+    bool variable_clock_{}, pending_xll_{}, ma_preroll_{}, mix_preroll_{};
     unsigned frames_{};
     TimedAudioInput input_;
     std::span<const uint8_t> packet_, remaining_;

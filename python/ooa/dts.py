@@ -536,7 +536,8 @@ class DtsReader:
     XLL rate, preroll the initial delay before requesting output.
     ABI 1.46 reassembles embedded Core frames from 1, 2, 4 or 8 physical
     ExSS AUs. DtsInfo.exss_core_aus counts the contributing AUs.
-    The frame reports the first AU's position and the group's total byte count.
+    ABI 1.47 aligns XLL Core, HRA and multi-asset mixes at common Core
+    boundaries. The frame covers 1..8 regular AUs, excluding preroll.
     ABI 1.18 reports native ADPCM/high-frequency VQ and clone support separately.
     native_96_24_v1 (ABI 1.19) requires X96 and delivers 88.2 or 96 kHz.
     native_es_v1 (ABI 1.19) requires XCh and delivers a separate back centre.
@@ -784,7 +785,8 @@ class DtsReader:
 
         In either input mode, supply earlier AUs in order before the first push or finish
         after creation or reset. The configured sample and byte offset refer to the first regular AU.
-        For a split Core frame (ABI 1.46), prime each ExSS AU through the final fragment.
+        For compatible Core and dual mono, prime through the final fragment.
+        XLL Core, HRA and mixed presentations (ABI 1.47) can start within a group.
         UHD objects (ABI 1.39) start at a sync AU. Supply physical packets in transmission
         order for PBR. Renderer smoothing, DRC and binaural history are separate.
         """

@@ -13,9 +13,13 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
 from dts_express_container import movie, mkv_entry
-from fixtures.dts_embedded import asset, core_parts, embedded, multiplex, split, split_core
+from fixtures.dts_embedded import alignment_parts, asset, core_parts, embedded, multiplex, split, split_core
+from fixtures.dts_mix import Direct, mix_au
 
 CORE = "--dts-native-core"
+MA = "--dts-native-xll-core"
+HRA = "--dts-native-hra"
+MIX = "--dts-native-mix"
 MONO = ["--dts-native-mono-a", "--dts-native-mono-b"]
 
 
@@ -46,16 +50,17 @@ class CoreContainer(unittest.TestCase):
         got = self.render(path, mode, *options, "--ranges", schedule, "--interval", "256", ears=ears)
         self.assertEqual(got, b"".join(clip(expected, a, a + n, 2) for a, n in cuts))
 
-    def check_spans(self, src, units, distances, *options, offsets=None, mode=CORE):
+    def check_spans(self, src, units, distances, *options, offsets=None, mode=CORE, samples=512, preroll=0):
         frames = [f for f in self.invoke("inspect", src, mode, *options) if f["type"] == "frame"]
         self.assertEqual(len(frames), len(distances))
-        index = byte = 0
+        index = preroll
+        byte = sum(map(len, units[:preroll]))
         for frame, distance in zip(frames, distances):
             size = sum(map(len, units[index:index + distance]))
             start = byte if offsets is None else offsets[index]
             self.assertEqual((frame["au"], frame["exss_core_aus"], frame["source_byte"],
                               frame["access_unit_bytes"], frame["start_sample"], frame["sample_count"]),
-                             (index, distance, start, size, index * 512, distance * 512))
+                             (index, distance, start, size, index * samples, distance * samples))
             index += distance
             byte += size
         self.assertEqual(index, len(units))
@@ -106,8 +111,8 @@ class CoreContainer(unittest.TestCase):
                 self.ranges(src, option, expected, 1024)
 
     def test_split_core_clock_in_ma(self):
-        # Construction 21. Only the 48 kHz Core is selected. Its AMODE
-        # and sample rate are in the second fragment, after the first XLL.
+        # Construction 21. The 48 kHz Core's AMODE and clock arrive in
+        # the second fragment, after the first 192 kHz XLL contribution.
         original = self.root / "core-span-1024.dts"
         extensions = iter(hd(self.root / "ma-192000.dts", repeat=2).samples)
         units = []
@@ -123,13 +128,125 @@ class CoreContainer(unittest.TestCase):
         data, offsets = movie(track, movie_clock=48000, fragmented=True, fragment_size=3)
         src.write_bytes(data)
         report, = self.invoke("tracks", src)
-        self.assertEqual((report["sample_rate"], report["dts_profile_option"]), (48000, CORE))
+        profile = (192000, MA) if self.caps["dts_native_x96"] else (48000, CORE)
+        self.assertEqual((report["sample_rate"], report["dts_profile_option"]), profile, report)
         self.check_spans(src, units, (2, 2, 2), offsets=offsets[0])
         if self.caps["dts_native_core_seek"]:
             full = self.render(original, CORE)
             expected = b"".join(clip(full, a, a + n, 2) for a, n in edits)
             self.assertTrue(self.render(src, CORE) == expected)
             self.ranges(src, CORE, expected, 640)
+        if self.caps["dts_native_x96"]:
+            self.check_spans(src, units, (2, 2, 2), offsets=offsets[0], mode=MA, samples=2048)
+            if self.caps["dts_native_xll_core_seek"]:
+                raw = self.root / "core-clock.dts"
+                raw.write_bytes(b"".join(units))
+                full = self.render(raw, MA)
+                expected = b"".join(clip(full, 4 * a, 4 * (a + n), 2) for a, n in edits)
+                self.assertTrue(self.render(src, MA) == expected)
+                self.ranges(src, MA, expected, 4 * 640)
+
+    def test_split_mix_and_individual_tracks(self):
+        if not self.caps["dts_native_hra"]:
+            self.skipTest("requires HRA")
+        hra = hd(self.root / "xxch-5.dts", repeat=3).samples[:8]
+        ma = hd(self.root / "ma-stereo.dts", repeat=2).samples
+        src = self.root / "mix.mkv"
+        # The first catalogue entry consumes four AUs, while two more
+        # entries need the original first packet and separate asset clocks.
+        for a, b in ((4, 2), (1, 4)):
+            primary = alignment_parts(hra, a, kind=20, channels=8, mix=True)
+            secondary = alignment_parts(ma, b, mix=True)
+            units = tuple(mix_au(pair, (None, Direct(61)), channels=(8, 2), layouts=(0x84b,),
+                                 order=(i % 2, 1 - i % 2))
+                          for i, pair in enumerate(zip(primary, secondary)))
+            laces = (b"".join(units[:3]), b"".join(units[3:6]), b"".join(units[6:]))
+            src.write_bytes(matroska_tracks([mkv_entry(8)], [(1, 0, laces, 5_000_000, "ebml", 85)]))
+            entries = self.invoke("tracks", src)[0]["dts_presentations"]
+            for i, (mode, distance, cap) in enumerate(((MIX, 4, "exss_mix"), (HRA, a, "hra"), (MA, b, "xll_core"))):
+                with self.subTest(primary=a, secondary=b, profile=mode):
+                    self.assertEqual(entries[i].get("dts_profile_option"), mode, entries[i])
+                    if distance > 1:
+                        self.assertEqual(entries[i]["exss_core_aus"], distance)
+                    opts = ("--presentation", str(i))
+                    self.check_spans(src, units, (distance,) * (8 // distance), *opts, mode=mode)
+                    if self.caps[f"dts_native_{cap}_seek"] and self.caps["scene_adapt_bed"]:
+                        raw = self.root / "mix.dts"
+                        raw.write_bytes(b"".join(units))
+                        expected = self.render(raw, mode, *opts)[:-240 * 8]
+                        self.assertTrue(self.render(src, mode, *opts) == expected)
+                        self.ranges(src, mode, expected, 2048, *opts)
+
+    def test_xll_preroll_inside_split_core(self):
+        if not self.caps["dts_native_x96"]:
+            self.skipTest("requires high-rate residuals")
+        # Every fourth AU begins a primary Core. The secondary begins
+        # every second AU but its first XLL is due in AU 1 of the group.
+        ma = hd(self.root / "ma-192000.dts", repeat=3).samples[:8]
+
+        def sequence(a, b, wait):
+            first = alignment_parts(ma, a, rate=192000, mix=True)
+            second = alignment_parts(ma, b, rate=192000, mix=True, buffered=wait)
+            return tuple(mix_au(pair, (None, Direct(61)), rates=(192000, 192000),
+                                order=(i % 2, 1 - i % 2))
+                         for i, pair in enumerate(zip(first, second)))
+
+        units = sequence(4, 2, True)
+        edits = ((511, 2048), (3211, 810))
+        config = pack(">IIIBIHB", 192000, 0, 0, 24, 2 << 30 | 21 << 25 | 31 << 18, 2, 0x80)
+        track = Track(units, 512, 192000, config, 48000, edits, fourcc=b"dtsh")
+        data, offsets = movie(track, movie_clock=48000, fragmented=True, fragment_size=3)
+        src = self.root / "preroll.mp4"
+        src.write_bytes(data)
+        entries = self.invoke("tracks", src)[0]["dts_presentations"]
+        ref = self.root / "no-delay.dts"
+        ref.write_bytes(b"".join(sequence(1, 1, False)))
+        for i, mode, distances, cap in ((0, MIX, (3, 4), "exss_mix"), (2, MA, (1, 2, 2, 2), "xll_core")):
+            with self.subTest(profile=mode):
+                entry = entries[i]
+                self.assertEqual(entry.get("dts_profile_option"), mode, entry)
+                self.assertEqual((entry["xll_preroll_aus"], entry["xll_preroll_samples"],
+                                  entry["dts_start_option"]), (1, 2048, "--dts-start-at-xll"))
+                opts = ("--presentation", str(i))
+                start = (*opts, entry["dts_start_option"])
+                self.check_spans(src, units, distances, *start, mode=mode, samples=2048,
+                                 offsets=offsets[0], preroll=1)
+                if self.caps[f"dts_native_{cap}_seek"] and self.caps["scene_adapt_bed"]:
+                    full = self.render(ref, mode, *opts)
+                    expected = b"".join(clip(full, 4 * max(512, a), 4 * (a + n), 2) for a, n in edits)
+                    self.assertTrue(self.render(src, mode, *start) == expected)
+                    self.ranges(src, mode, expected, 4 * 2047, *start)
+
+    def test_wider_bed_in_split_core(self):
+        # The compatible Core and the XLL bed have the same rate but
+        # different speaker layouts. Only the first AU has static fields.
+        ma = hd(self.root / "d4-history.dts").samples[:4]
+        parts = alignment_parts(ma, 4, channels=8, buffered=True)
+        units = tuple(multiplex((p,), order=(0,), masks=(1,), links=(0,), static=i == 0)
+                      for i, p in enumerate(parts))
+        src = self.root / "wider.mkv"
+        src.write_bytes(matroska_tracks([mkv_entry(8)], [(1, 0, units, 0, "ebml", 43)]))
+        track, = self.invoke("tracks", src)
+        self.assertEqual(track.get("dts_profile_option"), MA, track)
+        self.assertEqual((track["xll_preroll_aus"], track["dts_start_option"]), (1, "--dts-start-at-xll"))
+        self.check_spans(src, units, (3,), track["dts_start_option"], mode=MA, preroll=1)
+
+    def test_lossless_acquisition_in_only_group(self):
+        # The aggregate fallback flag covers AU 0. AUs 1..3 play XLL.
+        # No later frame is available for the catalogue to inspect.
+        ma = hd(self.root / "ma-stereo.dts").samples
+        first = alignment_parts(ma, 1, mix=True)
+        second = alignment_parts(ma, 4, mix=True, buffered=True)
+        units = tuple(mix_au(pair, (None, Direct(61))) for pair in zip(first, second))
+        src = self.root / "one-group.mkv"
+        src.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, units, 0, "ebml", 43)]))
+        entries = self.invoke("tracks", src)[0]["dts_presentations"]
+        for i, mode in ((0, MIX), (2, MA)):
+            with self.subTest(profile=mode):
+                self.assertEqual(entries[i].get("dts_profile_option"), mode, entries[i])
+                self.assertNotIn("dts_start_option", entries[i])
+                frame, = self.check_spans(src, units, (4,), "--presentation", str(i), mode=mode)
+                self.assertTrue(frame["compatibility_fallback"])
 
     def test_laced_core_spans(self):
         original = self.root / "core-span-2048.dts"

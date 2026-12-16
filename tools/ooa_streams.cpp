@@ -1225,7 +1225,9 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             fail(input.offset, "PCM format changed");
         } else if (profile != block.profile) profile = DtsPcmProfile::unknown;
         if (block.standard_heights) ++heights;
-        if (block.compatibility_fallback) ++fallbacks;
+        if constexpr (requires { decoder.grouped_fallback_aus(); }) {
+            fallbacks += decoder.exss_core_aus() > 1 ? decoder.grouped_fallback_aus() : block.compatibility_fallback;
+        } else if (block.compatibility_fallback) ++fallbacks;
         if constexpr (requires { decoder.muted(); decoder.fade_in(); }) {
             if (decoder.muted()) ++xll_muted;
             if (decoder.fade_in()) ++xll_faded;

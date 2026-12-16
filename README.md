@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（OOA）为播放器、音频工具和研究应用提供对象音频处理库 `libooa`。宿主可以读取每条源信号的 PCM、声道或对象身份、空间位置和增益变化，也可以将场景渲染到扬声器或耳机。音频设备、播放队列和用户界面由宿主管理。
 
-**0.2.0 开发预览 · C ABI 1.46 · C++20**
+**0.2.0 开发预览 · C ABI 1.47 · C++20**
 
 [支持矩阵](docs/SUPPORT.md) · [构建 SDK](docs/SDK_BUILD.md) · [C 接口与 CLI](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [宿主示例](examples/README.md)
 
@@ -40,7 +40,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | [AC-3 / E-AC-3 / JOC](docs/formats/eac3-joc.md) | 分帧、独立节目选择、基础声道解码、JOC 信号重构与 [OAMD 场景绑定](docs/formats/joc-scene-binding.md) | 基础 PCM、对象信号和空间渲染分别查询。支持的配置、相位模型和排除项见[首个稳定版本的候选范围](docs/PROFILE.md) |
 | [TrueHD](docs/formats/truehd.md) | 六档采样率的兼容呈现，最高 192 kHz。支持 MKV、MP4、分片与编辑列表 | 第四呈现的对象重构与渲染处于实验阶段，限 48 kHz。床、ISF、动态对象按来源绑定 |
 | [DTS Core、ES、96/24、Express、HD HRA / MA](docs/formats/dts.md) | [选轨与跳转](docs/formats/dts.md#core-文件选轨和跳转)、[双单声道](docs/formats/dts.md#双单声道和终止帧)、[Express 内嵌立体声](docs/formats/dts.md#express-内嵌立体声)、独立 XLL、[MA 声道床与固定 7.1.4](docs/formats/dts.md#带-core-的无损声道床与固定高度) | 各路径依赖不同的标准表和构建选项。[固定高度](docs/formats/dts.md#固定-714-的数值规则)与 [DTS-HD 动态对象](docs/formats/dts.md#dts-hd-objects-v1)分别验证 |
-| [DTS-HD ExSS 0 节目](docs/formats/dts.md#exss-0-节目选择) | [跨 AU 的 Core 重组](docs/formats/dts.md#内嵌-core-分片)、[多资产混音](docs/formats/dts.md#exss-0-多资产混音)、[动态范围压缩](docs/formats/dts.md#混音前动态范围压缩)、[逐资产 XLL 缓冲与切流](docs/formats/dts.md#混音中的-xll-延迟) | 混音各路输出采样率一致。兼容 Core 与主床时钟或布局冲突时[从首个完整帧起播](docs/formats/dts.md#从首个无损帧起播) |
+| [DTS-HD ExSS 0 节目](docs/formats/dts.md#exss-0-节目选择) | [跨 AU 的 Core、XLL 残差与 XXCH 对齐](docs/formats/dts.md#内嵌-core-分片)、[多资产混音](docs/formats/dts.md#exss-0-多资产混音)、[动态范围压缩](docs/formats/dts.md#混音前动态范围压缩)、[逐资产 XLL 缓冲与切流](docs/formats/dts.md#混音中的-xll-延迟) | 混音各路输出采样率一致。兼容 Core 与主床时钟或布局冲突时[从首个完整帧起播](docs/formats/dts.md#从首个无损帧起播) |
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 多呈现、声道床、点对象、Ambisonics 声场、交互调节与随机访问 | [双频带](docs/formats/dts-uhd-objects.md#双频带波形重构)支持 128、176.4、192 kHz。普通和分片 MP4 的 `dtsy` 轨可用后两档。双耳限 48 kHz |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | 实验性完整声道混合解码，输出编码顺序的波形和绑定状态 | 启用 `--with-dts-ace`。声道身份完整时才可渲染 |
 | [ADM / BW64](docs/formats/adm-bw64.md) | 节目与轨道选择、极坐标和 Cartesian 点对象、DirectSpeakers、分数采样时序、随机读取 | C 接口读取，实验性 C++ SDK 另提供写出能力 |

@@ -90,7 +90,7 @@ void CoreDecoder::reset() noexcept {
     *this = CoreDecoder(output_, subbands_.joint_coding(), selection_.presentation);
 }
 
-DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) {
+DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) try {
     if (failed_) return {.error = "DTS Core decoder requires reset", .failure = Failure::backend};
     failed_ = true;
     auto unit = inspect_programmes(bytes, true);
@@ -98,6 +98,13 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
     if (const auto error = selection_.apply(unit, bytes); !error.empty()) return packet_failure(error);
+    if (output_ == Output::xll || output_ == Output::hra) {
+        auto result = group_.decode(unit, bytes, 0, preroll, [&](auto& part, auto packet, bool prime) {
+            return decode_asset(part, packet, prime, &group_);
+        });
+        failed_ = !result && !result.error.empty();
+        return result;
+    }
     const auto previous = span_.count();
     if (previous && preroll != priming_span_) return packet_failure("incomplete_dts_core_preroll");
     if (output_ == Output::core || output_ == Output::mono_a || output_ == Output::mono_b) {
@@ -110,9 +117,16 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
     }
     core_aus_ = unit.core.in_exss ? previous + 1 : 0;
     return decode_asset(unit, bytes, preroll);
+} catch (std::string_view error) {
+    failed_ = true;
+    return packet_failure(error);
 }
 
-DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> bytes, bool preroll) try {
+DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> bytes,
+                                       bool preroll, CoreGroup* group) try {
+    const bool split = group && !unit.has_core() && unit.asset().components[0].kind == DtsHdComponentKind::core;
+    CoreBands bands;
+    if (split) bands = group->slice(unit, subbands_);
     const auto& frame = unit.core;
     if (!unit.has_core() || frame.encoder_version > 7)
         return {.error = "expected a supported DTS Core frame", .failure = Failure::unsupported};
@@ -207,7 +221,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     const auto frames = frame.samples * (double_rate ? 2 : 1);
     if (rate_ && (mode_ != frame.audio_mode || rate_ != rate || lff_ != frame.lfe || extension_ != extension))
         return {.error = "DTS Core configuration changed, reset required", .failure = Failure::unsupported};
-    const auto bands = subbands_.decode(frame, extension, external);
+    if (!split) bands = subbands_.decode(frame, extension, external);
     drc_ = bands.drc;
     es_downmix_index_ = bands.es_downmix_index;
     const auto roles = bands.roles;

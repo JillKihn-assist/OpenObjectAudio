@@ -505,6 +505,8 @@ if(BUILD_TESTING AND ooa_dts_hra_enabled)
     endif()
     add_test(NAME ooa.dts_exss_presentations COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/dts_exss_presentations.py" ${ooa_exss_args})
+    add_test(NAME ooa.dts_core_alignment COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/dts_core_alignment.py" ${ooa_exss_args})
     add_test(NAME ooa.dts_exss_mix COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/dts_exss_mix.py" ${ooa_exss_args})
 endif()

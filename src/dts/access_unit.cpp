@@ -165,7 +165,7 @@ std::string_view ExssSelection::select_asset(DtsAccessUnitResult& unit, Bytes au
     return {};
 }
 
-bool mix_requires_preroll(const DtsAccessUnitResult& part) noexcept {
+bool xll_requires_preroll(const DtsAccessUnitResult& part) noexcept {
     if (!part.has_core()) return false;
     const auto& asset = part.asset();
     if (part.core.sample_rate != asset.sample_rate) return true;

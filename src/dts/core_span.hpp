@@ -3,6 +3,7 @@
 
 #include "hd_layout.hpp"
 
+#include <utility>
 #include <vector>
 
 namespace ooa::dts {
@@ -17,6 +18,7 @@ public:
     unsigned count() const noexcept { return count_; }
     const HdLayout& layout() const noexcept { return layout_; }
     bool mapped() const noexcept { return mapped_; }
+    std::vector<std::uint8_t> take_bytes() noexcept { return std::move(data_); }
     void reset() noexcept { *this = {}; }
 
 private:

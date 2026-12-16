@@ -2,8 +2,7 @@
 #pragma once
 
 #include "core_lfe.hpp"
-#include "core_span.hpp"
-#include "core_subbands.hpp"
+#include "core_group.hpp"
 #include "core_synthesis.hpp"
 #include "xll_bed.hpp"
 #include "hd_unfold.hpp"
@@ -19,12 +18,17 @@ public:
                          std::optional<unsigned> presentation = {})
         : output_(output), selection_{presentation}, subbands_(coding) {}
     const ExssSelection& selection() const noexcept { return selection_; }
-    unsigned pending_core_aus() const noexcept { return span_.count(); }
-    unsigned exss_core_aus() const noexcept { return core_aus_; }
+    unsigned pending_core_aus(bool include_preroll = true) const noexcept {
+        return span_.count() + group_.pending(include_preroll);
+    }
+    bool needs_complete_preroll() const noexcept { return span_.pending(); }
+    unsigned exss_core_aus() const noexcept { return core_aus_ + group_.delivered(); }
+    unsigned grouped_fallback_aus() const noexcept { return group_.fallbacks(); }
     const DtsDrc& drc() const noexcept { return drc_; }
     std::optional<unsigned> es_downmix_index() const noexcept { return es_downmix_index_; }
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
-    [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll);
+    [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll,
+                                            CoreGroup* group = nullptr);
     bool waiting_for_xll() const noexcept { return bed_.waiting(); }
     const HdLayout& xll_layout() const noexcept { return bed_.layout(); }
     bool missing_xll() const noexcept { return waiting_for_xll() && !delivered_xll_; }
@@ -34,6 +38,7 @@ private:
     Output output_;
     ExssSelection selection_;
     CoreSpan span_;
+    CoreGroup group_;
     unsigned core_aus_{};
     bool priming_span_{};
     DtsDrc drc_{};

@@ -137,6 +137,11 @@ struct ooa_dts_reader {
 #ifdef OOA_HAVE_DTS_CORE
     std::optional<ooa::dts::CoreDecoder> native;
     std::optional<ooa::dts::ExssMixDecoder> mix;
+
+    unsigned pending_core_aus(bool include_preroll = true) const noexcept {
+        if (native) return native->pending_core_aus(include_preroll);
+        return mix ? mix->pending_core_aus(include_preroll) : 0;
+    }
 #endif
     ooa::DtsPcmResult decode(std::span<const uint8_t> packet, bool preroll = false) {
 #ifdef OOA_HAVE_DTS_LBR
@@ -204,7 +209,7 @@ ooa_status fail(ooa_dts_reader& r, ooa_status status, uint32_t stage,
     d.au_known = d.sample_known = 1;
     d.access_unit = r.au + (ahead != 0);
 #ifdef OOA_HAVE_DTS_CORE
-    if (r.native && r.core_pending_bytes) d.access_unit += r.native->pending_core_aus();
+    if (r.core_pending_bytes) d.access_unit += r.pending_core_aus(false);
 #endif
     d.sample = r.sample + ahead;
     if (offset <= UINT64_MAX - r.origin) {
@@ -417,17 +422,17 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
     }
     auto pcm = r.decode(packet);
 #ifdef OOA_HAVE_DTS_CORE
-    if (r.native) {
+    if (r.native || r.mix) {
         // At most eight physical AUs. Keep the source origin stationary
         // until every byte of the selected Core frame is owned.
-        if (r.native->pending_core_aus()) {
+        if (r.pending_core_aus()) {
             if (!pcm.error.empty()) return channel_error(r, pcm);
             r.core_pending_bytes += metadata.access_unit_bytes;
             return OOA_NEED_INPUT;
         }
         // Once joined, a coding error belongs to the complete frame.
-        // Its byte offset and AU index both start at the sync fragment.
-        metadata.exss_core_aus = r.native->exss_core_aus();
+        // Its byte offset and AU index start at the first regular AU.
+        metadata.exss_core_aus = r.native ? r.native->exss_core_aus() : r.mix->exss_core_aus();
         metadata.access_unit_bytes += std::exchange(r.core_pending_bytes, 0u);
     }
 #endif
@@ -563,7 +568,8 @@ ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* 
     const bool finish = input.empty();
     if (r.diagnostic.status != OOA_OK || (r.phase == Phase::draining && !finish)) return OOA_INVALID_STATE;
 #ifdef OOA_HAVE_DTS_CORE
-    if (r.phase == Phase::initial && r.native && r.native->pending_core_aus())
+    if (r.phase == Phase::initial &&
+        ((finish && r.pending_core_aus()) || (r.native && r.native->needs_complete_preroll())))
         return framing_error(r, "truncated_dts_exss_core_preroll", 0);
 #endif
     r.phase = finish ? Phase::draining : Phase::feeding;
@@ -597,7 +603,7 @@ ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* 
         }
     });
 #ifdef OOA_HAVE_DTS_CORE
-    if (status == OOA_END && r.native && r.native->pending_core_aus())
+    if (status == OOA_END && r.pending_core_aus())
         return framing_error(r, "truncated_dts_exss_core", r.bytes + r.core_pending_bytes);
 #endif
     // Preloaded bytes for a later AU do not extend the timeline. A
@@ -743,7 +749,7 @@ ooa_status OOA_CALL dts_preroll(ooa_dts_reader* reader, const uint8_t* bytes, ui
 #endif
         const auto pcm = reader->decode({bytes, count}, true);
 #ifdef OOA_HAVE_DTS_CORE
-        if (reader->native && reader->native->pending_core_aus() && pcm.error.empty()) return OOA_OK;
+        if (reader->pending_core_aus() && pcm.error.empty()) return OOA_OK;
 #endif
         // A scheduled standalone mute advances preroll without producing PCM.
         return pcm || (reader->xll && pcm.error.empty()) ? OOA_OK : channel_error(*reader, pcm);

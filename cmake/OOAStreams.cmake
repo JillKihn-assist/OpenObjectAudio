@@ -83,7 +83,7 @@ if(OOA_DTS_CORE_TABLES_DIR)
        OR NOT ooa_dts_recorded STREQUAL ooa_dts_header_hash)
         message(FATAL_ERROR "Regenerate DTS Core tables from ETSI TS 102 114 with tools/extract_dts_tables.py")
     endif()
-    ooa_stream_module(dts_core src/dts/core.cpp src/dts/core_lfe.cpp src/dts/core_subbands.cpp
+    ooa_stream_module(dts_core src/dts/core.cpp src/dts/core_group.cpp src/dts/core_lfe.cpp src/dts/core_subbands.cpp
         src/dts/core_synthesis.cpp)
     target_include_directories(ooa_dts_core PRIVATE "${OOA_DTS_CORE_TABLES_DIR}")
     target_link_libraries(ooa_dts_core PRIVATE ooa_dts)

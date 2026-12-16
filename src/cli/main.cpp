@@ -491,8 +491,8 @@ const DtsHdProfile *describe_express(const fs::path &path, const ooa_api_v1 &api
 
 // Probe one programme using its own decoder state. A delayed XLL asset
 // can advance the demuxer, so give it a private cursor in a directory.
-const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v1 &api, unsigned stream,
-                                           DtsHdInput &hd, DtsHdUnit unit, std::optional<unsigned> id, object &row) {
+const DtsHdProfile *probe_dts_programme(const fs::path &path, const ooa_api_v1 &api, unsigned stream,
+                                        DtsHdInput &hd, DtsHdUnit unit, std::optional<unsigned> id, object &row) {
     const auto available = [&](const DtsHdProfile &profile) {
         return dts_hd_supported(api, profile) ? &profile : nullptr;
     };
@@ -504,14 +504,14 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
     const auto *express = available(native_express);
     const auto *xll = available(native_xll);
     const auto *mix = available(native_mix);
-    const bool split_core = unit.kind == DtsHdKind::pending_core;
-    if (split_core) {
-        if (api.abi_minor < 46 || !core)
-            throw std::runtime_error("split ExSS Core requires libooa ABI 1.46 with the native Core decoder");
+    if (unit.split_core && (api.abi_minor < 46 || !core))
+        throw std::runtime_error("split ExSS Core requires libooa ABI 1.46 with the native Core decoder");
+    if (unit.split_core && unit.kind != DtsHdKind::pending_core && api.abi_minor < 47)
+        throw std::runtime_error("split ExSS Core extensions and mixing require libooa ABI 1.47");
+    if (unit.kind == DtsHdKind::pending_core)
         unit.kind = first_core_format(path, stream, id).kind;
-    }
     DtsXllStart start;
-    if (unit.kind == DtsHdKind::pending_xll || unit.mix_preroll) {
+    if (unit.kind == DtsHdKind::pending_xll || hd.needs_xll_preroll(unit.kind)) {
         start = first_xll_presentation(path, stream, id, unit.kind);
         unit.kind = start.kind;
     }
@@ -549,9 +549,9 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
             if (hd.needs_xll_preroll(profile->kind)) options.xll_start = start;
             const auto first = read_dts_scene(api, path, 1, nullptr, options, {}, &hd);
             row["codec_supported"] = true;
-            row["probe"] = split_core ? "first_core_frame" :
+            row["probe"] = unit.split_core ? "first_core_frame" :
                            first.delayed ? "first_lossless_access_unit" : "first_access_unit";
-            if (split_core) row["exss_core_aus"] = first.dts.exss_core_aus;
+            if (unit.split_core) row["exss_core_aus"] = first.dts.exss_core_aus;
             row["channels"] = first.channels;
             row["sample_rate"] = first.sample_rate;
             if (options.xll_start.units) {
@@ -570,6 +570,23 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
     }
     if (id) throw std::runtime_error("native decoder unavailable for selected DTS-HD programme");
     return nullptr;
+}
+
+const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v1 &api, unsigned stream,
+                                           DtsHdInput &hd, DtsHdUnit unit, std::optional<unsigned> id, object &row) {
+    if (!unit.split_core || (unit.kind != DtsHdKind::hra && unit.kind != DtsHdKind::ma))
+        return probe_dts_programme(path, api, stream, hd, unit, id, row);
+    // The extension trial consumes a whole group. Rewind before checking
+    // whether the compatible Core is independently playable.
+    try {
+        if (auto *profile = probe_dts_programme(path, api, stream, hd, unit, id, row)) return profile;
+    } catch (const std::runtime_error &error) {
+        row["dts_extension_diagnostic"] = error.what();
+    }
+    DtsHdInput cursor(path, stream, id);
+    cursor.next();
+    unit.kind = DtsHdKind::pending_core;
+    return probe_dts_programme(path, api, stream, cursor, unit, id, row);
 }
 
 void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned stream, object &row) {
@@ -593,7 +610,7 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
                 entry["asset_index"] = selected.asset_index;
                 entry["asset_mask"] = selected.asset_mask;
                 std::optional<DtsHdInput> cursor;
-                if (selected.kind == DtsHdKind::pending_core || selected.kind == DtsHdKind::pending_xll ||
+                if (selected.split_core || selected.kind == DtsHdKind::pending_xll ||
                     selected.kind == DtsHdKind::xll ||
                     (selected.kind == DtsHdKind::mix && selected.buffered_xll)) {
                     cursor.emplace(path, stream, id);
@@ -922,6 +939,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_express_presentation_selection", express_selection_supported(api)},
                      {"dts_exss_presentation_selection", exss_selection_supported(api)},
                      {"dts_exss_core_span", api.abi_minor >= 46 && dts_hd_supported(api, native_core)},
+                     {"dts_exss_core_alignment", api.abi_minor >= 47 && dts_hd_supported(api, native_core)},
                      {"dts_native_exss_mix", dts_hd_supported(api, native_mix)},
                      {"dts_exss_mix_drc", api.abi_minor >= 44 && dts_hd_supported(api, native_mix)},
                      {"dts_exss_mix_xll", api.abi_minor >= 45 && dts_hd_supported(api, native_mix)},
@@ -1487,7 +1505,7 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
 #ifdef OOA_CLI_DTS
         if (!container && options.dts.hd->kind == DtsHdKind::mix && !options.dts.start_at_xll) {
             DtsRawInput raw(file);
-            if (dts_hd_unit(raw.next().unit, options.dts.exss_presentation).mix_preroll)
+            if (dts_hd_unit(raw.next().unit, options.dts.exss_presentation).needs_mix_preroll(options.input, {}))
                 throw std::runtime_error("this mix needs XLL preroll; use --dts-start-at-xll");
         }
 #endif

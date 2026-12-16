@@ -25,17 +25,21 @@ public:
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> au, bool preroll = false);
     const ExssSelection& selection() const noexcept { return selection_; }
     unsigned asset_mask() const noexcept;
+    unsigned pending_core_aus(bool include_preroll = true) const noexcept;
+    unsigned exss_core_aus() const noexcept;
+    unsigned grouped_fallback_aus() const noexcept;
     const MixDrcReport& drc_report() const noexcept { return report_; }
     const MixXllReport& xll_report() const noexcept { return xll_; }
     bool missing_xll() const noexcept;
-    bool muted() const noexcept { return xll_.muted_mask && xll_.muted_mask == asset_mask(); }
-    bool fade_in() const noexcept { return xll_.fade_in_mask && xll_.fade_in_mask == asset_mask(); }
+    bool muted() const noexcept { return all_muted_; }
+    bool fade_in() const noexcept { return all_faded_; }
 
 private:
     struct State;
     ExssSelection selection_;
     MixDrcReport report_;
     MixXllReport xll_;
+    bool all_muted_{}, all_faded_{};
     std::unique_ptr<State> state_;
 };
 
