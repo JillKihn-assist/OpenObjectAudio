@@ -59,6 +59,10 @@ Framer::Result Framer::finish() noexcept {
     return advance({}, true, inspect_programmes);
 }
 
+Framer::Result Framer::read_exss_chain(std::span<const std::uint8_t> bytes) {
+    return advance(bytes, bytes.empty(), inspect_exss_chain);
+}
+
 void Framer::reset() noexcept {
     buffer_.clear();
     delivered_ = required_ = 0;

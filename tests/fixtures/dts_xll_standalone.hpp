@@ -28,6 +28,21 @@ inline Bytes parallel(unsigned au) {
     return wrap_xll(xll_frame(body, 3), 6, 24);
 }
 
+// Two stereo versions share the same speaker positions. Each XLL
+// frame independently selects its version, including on a cold seek.
+inline Bytes alternates() {
+    Bytes stream;
+    for (bool second : {false, true, true, false}) {
+        Bytes body;
+        append_sets(body, {{.channels=2, .first_channel=0, .mask=6, .replacement=1, .active=!second},
+                           {.channels=2, .first_channel=2, .mask=6, .primary=true, .replacement=1, .active=second}},
+                    24);
+        const auto au = wrap_xll(xll_frame(body, 2), 2, 24);
+        stream.insert(stream.end(), au.begin(), au.end());
+    }
+    return stream;
+}
+
 // Assign a different signed ramp to each channel and presentation time.
 // Index each waveform by the AU where it is due, even if sent earlier.
 inline Bytes waveform(unsigned channels, unsigned au, bool residual = false, bool high = false) {

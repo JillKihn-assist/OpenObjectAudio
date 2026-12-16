@@ -13,13 +13,16 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
 from dts_express_container import movie, mkv_entry
-from fixtures.dts_embedded import alignment_parts, asset, core_parts, embedded, multiplex, split, split_core
+from fixtures.dts_embedded import (aligned_units, alignment_parts, asset, core_parts, embedded, joined_core,
+                                   multiplex, split, split_core)
 from fixtures.dts_mix import Direct, mix_au
 
 CORE = "--dts-native-core"
 MA = "--dts-native-xll-core"
 HRA = "--dts-native-hra"
 MIX = "--dts-native-mix"
+OBJECTS = "--dts-native-objects"
+HEIGHTS = "--dts-native-fixed-heights"
 MONO = ["--dts-native-mono-a", "--dts-native-mono-b"]
 
 
@@ -37,18 +40,21 @@ class CoreContainer(unittest.TestCase):
         self.assertEqual(p.returncode, 0, (args, p.stderr))
         return rows(p.stdout)
 
-    def render(self, path, mode, *options, ears=False):
+    def render(self, path, mode, *options, ears=False, channels=2):
         target = ("--target", "binaural") if ears else ("--target", "2.0", "--adapt-bed")
+        if channels == 12:
+            target = ("--target", "7.1.4")
         dest = self.root / "out.wav"
         self.invoke("render", path, mode, *target, *options, "-o", dest, "--overwrite")
         return wav_payload(dest)
 
-    def ranges(self, path, mode, expected, cut, *options, ears=False):
+    def ranges(self, path, mode, expected, cut, *options, ears=False, channels=2):
         schedule = self.root / "ranges.tsv"
-        cuts = [(len(expected) // 8 - 15, 15), (cut - 9, 64), (0, 17), (cut - 9, 64)]
+        cuts = [(len(expected) // (channels * 4) - 15, 15), (cut - 9, 64), (0, 17), (cut - 9, 64)]
         schedule.write_text("".join(f"{a} {n}\n" for a, n in cuts), encoding="ascii")
-        got = self.render(path, mode, *options, "--ranges", schedule, "--interval", "256", ears=ears)
-        self.assertEqual(got, b"".join(clip(expected, a, a + n, 2) for a, n in cuts))
+        got = self.render(path, mode, *options, "--ranges", schedule, "--interval", "256",
+                          ears=ears, channels=channels)
+        self.assertEqual(got, b"".join(clip(expected, a, a + n, channels) for a, n in cuts))
 
     def check_spans(self, src, units, distances, *options, offsets=None, mode=CORE, samples=512, preroll=0):
         frames = [f for f in self.invoke("inspect", src, mode, *options) if f["type"] == "frame"]
@@ -221,15 +227,141 @@ class CoreContainer(unittest.TestCase):
         # The compatible Core and the XLL bed have the same rate but
         # different speaker layouts. Only the first AU has static fields.
         ma = hd(self.root / "d4-history.dts").samples[:4]
-        parts = alignment_parts(ma, 4, channels=8, buffered=True)
-        units = tuple(multiplex((p,), order=(0,), masks=(1,), links=(0,), static=i == 0)
-                      for i, p in enumerate(parts))
+        units = aligned_units(ma, 4, buffered=True)
         src = self.root / "wider.mkv"
         src.write_bytes(matroska_tracks([mkv_entry(8)], [(1, 0, units, 0, "ebml", 43)]))
         track, = self.invoke("tracks", src)
-        self.assertEqual(track.get("dts_profile_option"), MA, track)
+        self.assertEqual(track.get("dts_profile_option"), OBJECTS, track)
         self.assertEqual((track["xll_preroll_aus"], track["dts_start_option"]), (1, "--dts-start-at-xll"))
         self.check_spans(src, units, (3,), track["dts_start_option"], mode=MA, preroll=1)
+
+    def test_xll_arrival_after_core_period_change(self):
+        # AU 0 is a complete 5.1 Core. The 7.1 XLL and objects arrive
+        # at AU 2, either at a fresh Core sync or inside a longer Core.
+        cores, extra = zip(*(split(au) for au in hd(self.root / "d4-history.dts").samples[:3]))
+        coded = joined_core(cores[1:])
+        pieces = (extra[2][:4], extra[2][4:32], extra[2][32:])
+        for period, references in ((1, cores), (2, (cores[0], coded[:4], coded[4:]))):
+            units = []
+            for i, core in enumerate(references):
+                part = asset(core, kind=21, channels=8, static=not i, extra=pieces[i],
+                             delay=2, offset=None if i else 0, sync=period == 1 or i != 2,
+                             distance=period if i else 1)
+                units.append(multiplex((part,), order=(0,), masks=(1,), links=(0,), static=not i))
+            mkv = self.root / "period.mkv"
+            mkv.write_bytes(matroska_tracks([mkv_entry(8)], [(1, 0, tuple(units), 0, "ebml", 32)]))
+            row, = self.invoke("tracks", mkv)
+            self.assertEqual(row.get("dts_profile_option"), OBJECTS, row)
+            opts = () if period == 1 else ("--dts-start-at-xll",)
+            self.assertEqual(row.get("dts_start_option"), opts[0] if opts else None)
+            for mode in (MA, OBJECTS):
+                frames = self.check_spans(mkv, units, (1,) if opts else (1, 1, 1), *opts,
+                                          mode=mode, preroll=2 if opts else 0)
+                self.assertEqual([f["compatibility_fallback"] for f in frames],
+                                 [False] if opts else [True, True, False])
+        # An MP4 edit hides the prefix. Both presentations now prime
+        # automatically, retaining their original sample and byte origins.
+        config = pack(">IIIBIHB", 48000, 0, 0, 24, 21 << 25 | 31 << 18, 0x84b, 0)
+        track = Track(tuple(units), 512, 48000, config, 48000, ((1024, 512),), fourcc=b"dtsh", waveforms=8)
+        mp4 = self.root / "period.mp4"
+        data, offsets = movie(track, movie_clock=48000)
+        mp4.write_bytes(data)
+        for mode in (MA, OBJECTS):
+            self.check_spans(mp4, units, (1,), mode=mode, offsets=offsets[0], preroll=2)
+
+    def test_spatial_metadata_error(self):
+        # Corrupt only the metadata CRC preceding the last waveform set
+        # in AU 2. The compatibility XLL bed remains independently usable.
+        ma = hd(self.root / "d4-history.dts").samples[:4]
+        units = list(aligned_units(ma, 4))
+        damaged = bytearray(units[2])
+        damaged[damaged.rindex(bytes.fromhex("0334388c4f")) - 1] ^= 1
+        units[2] = bytes(damaged)
+        src = self.root / "metadata.mkv"
+        src.write_bytes(matroska_tracks([mkv_entry(8)], [(1, 0, units, 0, "ebml", 43)]))
+        track, = self.invoke("tracks", src)
+        self.assertEqual(track.get("dts_profile_option"), MA, track)
+        self.assertTrue(track.get("dts_spatial_diagnostic"), track)
+        self.check_spans(src, units, (4,), mode=MA)
+        rejected = subprocess.run([cli, "inspect", src, OBJECTS], capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 1)
+        error, = (json.loads(line) for line in rejected.stderr.splitlines() if line.startswith("{"))
+        self.assertEqual((error["au"], error["byte"], error["sample"]), (0, 0, 0))
+
+    def test_point_timeline(self):
+        def positions(frames):
+            return sorted((u["begin_sample"], u["end_sample"], u["element_id"], u["last"]["position"])
+                          for f in frames for u in f["updates"])
+
+        for name, channels, points, period in (("d0-51", 6, 1, 2), ("d1-position", 8, 2, 4),
+                                                ("d4-history", 8, 5, 8)):
+            with self.subTest(scene=name):
+                units = hd(self.root / (name + ".dts"), repeat=4).samples[:8]
+                src = self.root / "motion.dts"
+                src.write_bytes(b"".join(units))
+                ordinary = [row for row in self.invoke("inspect", src, OBJECTS) if row["type"] == "frame"]
+                expected = positions(ordinary)
+                self.assertEqual(len(expected), 8 * points)
+                self.assertNotEqual(expected[0][3], expected[points][3])
+                parts = aligned_units(units, period, channels=channels)
+                src.write_bytes(b"".join(parts))
+                grouped = self.check_spans(src, parts, (period,) * (8 // period), mode=OBJECTS)
+                self.assertEqual(positions(grouped), expected)
+                for row in grouped:
+                    self.assertEqual(row["dts_active_ids"], list(range(points)))
+                    self.assertEqual(row["elements"], ordinary[row["au"]]["elements"])
+
+    def test_spatial_tracks_and_edits(self):
+        # Movie edits cross both a position update and a group boundary.
+        edits = ((900, 1390), (3241, 830))
+        for name, mode, cap in (("d4-history", OBJECTS, "hd"), ("fixed", HEIGHTS, "fixed_heights")):
+            source = hd(self.root / (name + ".dts"), repeat=3).samples[:8]
+            if mode == HEIGHTS:
+                source = (*source[:2], (self.root / "residual.dts").read_bytes(), *source[3:])
+            for delay in (0, 1):
+                with self.subTest(name=name, delay=delay):
+                    units = aligned_units(source, 4, buffered=delay)
+                    option = ("--dts-start-at-xll",) if delay else ()
+                    raw = self.root / "ordinary.dts"
+                    raw.write_bytes(b"".join(aligned_units(source, 1, buffered=delay)))
+                    # Preserve the lossless arrival time: AU 0 of a delayed
+                    # object stream carries no initial position to unfold.
+                    render = self.caps[f"dts_native_{cap}_seek"]
+                    if render:
+                        whole = self.render(raw, mode, *option, channels=12)
+                        self.assertEqual(len(whole), (8 - delay) * 512 * 12 * 4)
+                    config = pack(">IIIBIHB", 48000, 0, 0, 24, 21 << 25 | 31 << 18, 0x84b, 0)
+                    track = Track(units, 512, 48000, config, 48000, edits, fourcc=b"dtsh", waveforms=8)
+                    mp4 = self.root / "spatial.mp4"
+                    data, offsets = movie(track, movie_clock=48000, fragmented=True, fragment_size=3)
+                    mp4.write_bytes(data)
+                    mkv = self.root / "spatial.mkv"
+                    laces = (b"".join(units[:3]), b"".join(units[3:6]), b"".join(units[6:]))
+                    mkv.write_bytes(matroska_tracks([mkv_entry(8)], [(1, 0, laces, 5_000_000, "ebml", 85)]))
+                    for src in (mp4, mkv):
+                        row, = self.invoke("tracks", src)
+                        self.assertEqual(row.get("dts_profile_option"), mode, row)
+                        # The MP4 edits already discard AU 0. Matroska retains it.
+                        opts = option if src == mkv else ()
+                        self.assertEqual(row.get("dts_start_option"), opts[0] if opts else None)
+                        if delay:
+                            self.assertEqual((row["xll_preroll_aus"], row["xll_preroll_samples"]), (1, 512))
+                        frames = self.check_spans(src, units, (4 - delay, 4), *opts, mode=mode,
+                                                  offsets=offsets[0] if src == mp4 else None, preroll=delay)
+                        self.assertTrue(all(f["standard_heights"] for f in frames))
+                        if mode == OBJECTS:
+                            self.assertEqual([f["hd_core_residual"] for f in frames], [True, False])
+                        if not render:
+                            continue
+                        if src == mp4:
+                            expected = b"".join(clip(whole, a - delay * 512, a + n - delay * 512, 12)
+                                                for a, n in edits)
+                            join = edits[0][1]
+                        else:
+                            expected = whole[:-240 * 12 * 4]
+                            join = (4 - delay) * 512
+                        self.assertTrue(self.render(src, mode, *opts, channels=12) == expected, src.name)
+                        self.ranges(src, mode, expected, join, *opts, channels=12)
 
     def test_lossless_acquisition_in_only_group(self):
         # The aggregate fallback flag covers AU 0. AUs 1..3 play XLL.

@@ -24,6 +24,8 @@ public:
 
     [[nodiscard]] Result push(std::span<const std::uint8_t> bytes);
     [[nodiscard]] Result finish() noexcept;
+    // Read a programme from an ordered chain of ExSS 0..3. Empty input drains.
+    [[nodiscard]] Result read_exss_chain(std::span<const std::uint8_t> bytes);
     // The UHD directory owns the index history. On success its chunk spans
     // borrow this framer's buffer just like Result::unit. Empty input drains.
     template<class Probe, class Frame>

@@ -43,6 +43,12 @@ ooa_streams decode dts-core film.mkv core.f32le --coded-stream 1 --presentation 
 
 [合成测试](../../tests/dts_exss_presentations.py)将 48、96、192 kHz 的五个节目复用到同一轨道，逐个与独立码流对照 PCM、声道顺序和区间输出。商业发行流互通仍待验证。
 
+### 跨子流节目
+
+ABI 1.48 的原生读取器按最高编号子流的节目目录选择音频。使用 `--presentation` 指定节目，单个活动资产沿用对应的原生解码选项，多个活动资产使用 `--dts-native-mix`。同一 AU 内，子流按 ExSS 0 至 3 连续排列，合计最多八份资产描述符。各层须携带静态目录，参考时钟、帧长、显式时间码和已声明的混音输出布局须一致。传输层可以在附加子流同步字前添加 1 至 3 个零字节以对齐到 32 位边界。
+
+[节目表](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)为每个子流单独编码资产掩码。读取器把子流编号乘以 8 再加上本地 ID，按所得编号从低到高混合。例如两个子流各自的资产 0 分别对应位 0 和位 8，合并掩码为 `0x101`。各层目录和长度都会校验，解码时只检查所选的组件载荷。`ooa_streams inspect dts` 检查全部载荷。[跨子流对照](../../tests/dts_exss_chain.py)覆盖资产换序、分片与显式时间码、增益继承、未选载荷损坏、MKV 和 MP4 的编辑与跳转。
+
 ## ExSS 0 多资产混音
 
 同一节目可由电影原声和评论等多份编码音频组成。`ooa tracks` 在 `dts_presentations` 中列出节目，`asset_mask` 的各置位对应参与解码的逻辑资产 ID。若该项的 `dts_profile_option` 为 `--dts-native-mix`，可用以下命令读取轨道 1 的节目 0。
@@ -86,7 +92,7 @@ ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-mix-drc 3
 
 - 当帧省略混音元数据时，路由和后级增益沿用上次设置，压缩恢复为模式 2、上限 100%。
 - 优先读取 ExSS Rev2，其次为 ExSS 帧系数。使用 Core 解码的资产可在两者都缺省时读取 Core Rev2AUX 或子帧 RANGE。Rev2 版本 1 每 256 个参考时钟刻度提供一个系数，按输出采样率映射到 PCM。缺省系数和高于版本 1 的 Rev2 采用单位增益。主轨仅解码 Core 时，次解码器音频另按有效的 ES 下混系数缩放。
-- 若一级需压缩已有混音，所有低编号资产须具有相同的有效压缩曲线。冲突时返回 `unsupported_dts_mix_ambiguous_drc`。可将比例设为 0 保留原始动态范围。
+- 低编号资产的曲线相同时，在已有混音上逐级施加增益。曲线不同时，OOA 在各路合并前计算后续各级的压缩量，每级先取自身上限，同一系数的增益按 dB 相加。自定义共用增益仍在指定级生效。这是 OOA 的逐资产计算规则，[合成信号](../../tests/dts_exss_mix.py)按独立公式核对，厂商舍入规则待验证。
 
 `ooa inspect` 和宿主接口按交付帧报告 [`exss_drc`](../HOST_API.md#exss-0-多资产混音)。`ooa_streams decode` 在输出摘要中合并全部交付 AU 的系数来源掩码，预卷仅更新解码历史。
 
@@ -115,7 +121,7 @@ ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 
 ### 混音范围
 
-需启用原生 Core，并具备各参与资产所需的解码器。各资产的输出采样率和每 AU 样本数须相同，活动 ID 集、编码方式和声道身份在一次连续读取期间保持稳定。带 XLL 的输入取主声道床。外部混音、跨 ExSS 和替换声道集仍待支持。输出为具名声道，HD 对象呈现另用专门入口。
+需启用原生 Core，并具备各参与资产所需的解码器。各资产的输出采样率和每 AU 样本数须相同，活动 ID 集、编码方式和声道身份在一次连续读取期间保持稳定。带 XLL 的输入取主声道床。支持[跨子流节目](#跨子流节目)和资产内的 [XLL 替换组](#xll-替换声道集)。外部混音待支持。输出为具名声道，HD 对象呈现另用专门入口。
 
 [离线测试](../../tests/dts_exss_mix.py)用独立解码的波形计算逐样本期望值，覆盖 Core、HRA、带 Core 的 MA、独立 XLL 和 Express，包含三路混合、资产换序、矩阵继承、兼容 Core 传输、MKV、普通与分片 MP4 的裁剪和跳转。商业发行流和厂商混音器互通仍待核验。
 
@@ -222,7 +228,7 @@ build-core/ooa_streams decode dts-xll-core audio.dtshd bed.f32le --preroll 1
 | `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | `ooa_streams decode dts-fixed-heights` 或 `ooa render --dts-native-fixed-heights` | [固定 7.1.4](#固定-714-的数值规则)，摘要为 `native_fixed_heights`。缺少四路高度扩展时返回错误 |
 | `OOA_DTS_NATIVE_HD_OBJECTS_V1` | 完整 CLI 的 `ooa inspect` 或 `ooa render` 加 `--dts-native-objects` | [HD Objects v1](#dts-hd-objects-v1) 及扩展源。沿用逐点逆折叠和位置估算规则 |
 
-Core、双单声道、XLL 主床、XXCH 和多资产混音支持[内嵌 Core 分片](#内嵌-core-分片)。固定高度和 HD 对象要求每个 AU 携带完整 Core。无 Core 的独立 XLL 主床使用[独立入口](#原生-xll-主声道床)。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
+Core、双单声道、XLL 主床、XXCH 和多资产混音支持[内嵌 Core 分片](#内嵌-core-分片)。ABI 1.48 起，固定高度和 HD 对象也可使用分片的 Core 参考。无 Core 的独立 XLL 主床使用[独立入口](#原生-xll-主声道床)。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
 
 **Core 信号。** 支持编码版本 0–7，AMODE 0 至 9。解码器处理线性、块码、Huffman、瞬态比例变化和联合编码，进行 32 子带定点合成，在 Q23 域还原和差声道。LFE 按 D.8 的 512 抽头滤波器进行 64 或 128 倍插值。输出处于播放增益之前。Core 的旧 CRC 字段按位宽跳过，子组同步字和样本总数参与校验。带内嵌 XCh、X96 或 XXCH 的输入可显式选择 `dts-core`。解码器在最后一个主声道同步字之后校验扩展边界，输出主声道的采样率和布局。选择 `dts-hra` 可解出内嵌或外置 XXCH 的后环绕。
 
@@ -289,8 +295,11 @@ ABI 1.47 按 ExSS 时间切分已解码的 Core 子带。每段包含整数个 2
 | XLL 主床 | 每个 AU 单独推进 XLL 缓冲，用同一时段的 Core 合成样本恢复残差。96 和 192 kHz 输出沿用倍频低带参考。独立编码和预卷时段同样更新滤波历史。 |
 | XXCH | 按[表 6-24](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=86)继承 Core 子帧分区。每个 AU 的后环绕分量和逆下混矩阵只作用于对应子帧。边界切入子帧时返回 `unsupported_dts_xxch_partition`。 |
 | 多资产混音 | 按逻辑 ID 重组各路，在 8 个物理 AU 内的首个共同边界交付。按每个 AU 的增益和矩阵插值，Core 压缩曲线按 256 个样本切分。若两路分别按 2+4 和 4+2 个 AU 编码，第一组覆盖 6 个 AU。超出窗口返回 `unsupported_dts_core_group_alignment`。 |
+| 固定高度与 HD 对象 | ABI 1.48 起，按原始 48 kHz、512 样本间隔恢复 7.1.4 或分离点对象。后续每个 AU 的位置在对应采样点生效，保留逐点逆折叠增益历史。 |
 
-三种呈现允许在组内结束预卷。正式输出从第一个未预卷的 AU 开始，组内的采样率和扬声器顺序须一致。兼容床与完整主床的布局或时钟不同且 XLL 延迟到达时，按 `ooa tracks` 的提示加上 `--dts-start-at-xll`。[对照测试](../../tests/dts_core_alignment.py)使用相同子帧分别组成短帧和长帧，比较 48、96、192 kHz 的 XLL、八声道 XXCH、混音增益和乱序跳转的逐声道 PCM。独立发行码流互通仍待验证。
+同组内的对象数量、索引、声明数和扬声器身份须保持稳定。初始等待跨入对象或高度声道时，用 `--dts-start-at-xll` 将前缀送入预卷。[容器测试](../../tests/dts_core_container.py)覆盖 D0、D1、D4、固定高度、分片周期变化和按样本裁剪。空间元数据损坏时，`ooa tracks` 保留诊断并独立试解 MA 主床和兼容 Core。
+
+以上呈现允许在组内结束预卷。正式输出从第一个未预卷的 AU 开始，组内的采样率和扬声器顺序须一致。兼容床与完整主床的布局或时钟不同且 XLL 延迟到达时，按 `ooa tracks` 的提示加上 `--dts-start-at-xll`。[对照测试](../../tests/dts_core_alignment.py)使用相同子帧分别组成短帧和长帧，比较 48、96、192 kHz 的 XLL、八声道 XXCH、混音增益和乱序跳转的逐声道 PCM。独立发行码流互通仍待验证。
 
 例如，48 kHz 的 2,048 样本 Core 可以分成四个各占 512 刻度的 48 kHz ExSS AU。通过以下命令读取节目 0，预卷首个完整 Core 帧后输出其余 PCM。
 
@@ -441,6 +450,12 @@ ooa render music.mkv --stream 1 --dts-native-xll --target 7.1 --output bed.wav
 - **声道**一至四个主集合排在前面，随后可有一至两个补充集合，合计至多八路。各集合使用一对一显式掩码、相同的采样率和频带数。[逐声道掩码](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82)按各组独立解释，再与 [ExSS 成组映射](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=108)核对。单组 7.1 的 `0x7a7` 先编码后环绕再编码侧环绕。双组 `0x627` 和 `0x180` 先编码侧环绕再编码后环绕。两者导出的后四路都按 Lss、Rss、Lsr、Rsr 排列。
 - **精度**支持 16 和 24 位存储。按各组有效位数归一化。[拆分码流](#xll-采样精度)覆盖 16、18、20、24 位有效精度、预测、声道重排及可变低位宽度。
 - **范围**[主床测试](../../tests/dts_xll_bed_tests.cpp)核对 48 kHz 的单声道、双声道、5.1 和两种 7.1 编码。双组还覆盖前六路 20 位、后两路 16 位的混合精度，各组按独立信号公式校验。使用 D4 载荷时只交付主床，额外的高度和对象由对象呈现接口处理。[独立 XLL 宿主](../../tests/dts_standalone_xll_host_tests.c)与[容器测试](../../tests/dts_standalone_xll_cli.py)核对初始静音、换流及恢复、帧时钟、错误归属和随机读取。
+
+### XLL 替换声道集
+
+[TS 102 114 §8.6.2.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=151)允许同一个 XLL 资产携带多个版本。原生主床按每帧标记选择活动版本。全部物理集合都占用 NAVI 条目，只有选中集合参与声道绑定、残差恢复和 PCM 输出。选择发生在资产内部，节目资产 ID 保持不变。存在未激活版本时，`ooa_streams inspect dts` 的 `xll_channel_sets` 给出传输集合总数，`xll_inactive_sets` 的每个置位对应一个跳过的物理集合，从位 0 开始。
+
+支持最多 16 个传输集合和三个替换组。每组恰好一个活动版本，组内版本须使用相同的扬声器位置，所有集合共用采样率和频带数。当前替换路径限直接映射、无下混系数的声道床。选中后沿用原有主集合、补充集合和声道数上限。[数值测试](../../tests/dts_xll_bed_tests.cpp)检查版本选择和错误映射，[混音测试](../../tests/dts_mix_sets.py)覆盖切换、XLL 延迟、预卷和区间导出。
 
 ### 声道组与位置
 

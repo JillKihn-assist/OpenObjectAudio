@@ -93,12 +93,13 @@ void CoreDecoder::reset() noexcept {
 DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) try {
     if (failed_) return {.error = "DTS Core decoder requires reset", .failure = Failure::backend};
     failed_ = true;
-    auto unit = inspect_programmes(bytes, true);
+    auto unit = selection_.presentation ? inspect_exss_chain(bytes, true) : inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
     if (const auto error = selection_.apply(unit, bytes); !error.empty()) return packet_failure(error);
-    if (output_ == Output::xll || output_ == Output::hra) {
+    if (output_ == Output::xll || output_ == Output::hra ||
+        output_ == Output::objects || output_ == Output::fixed_heights) {
         auto result = group_.decode(unit, bytes, 0, preroll, [&](auto& part, auto packet, bool prime) {
             return decode_asset(part, packet, prime, &group_);
         });

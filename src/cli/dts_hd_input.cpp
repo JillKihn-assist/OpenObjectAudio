@@ -50,11 +50,13 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
         // The asset clock and extension remain identifiable even when
         // only the Core sync word is present. AMODE needs the full Core.
         const auto construction = construction_for(asset);
+        const bool pending = has(xll) && (asset.xll_delay_frames || !asset.xll.navi_bytes);
         const auto kind = construction == 20 ? DtsHdKind::hra :
-                          construction == 21 ? DtsHdKind::ma : DtsHdKind::pending_core;
+                          construction != 21 ? DtsHdKind::pending_core :
+                          pending ? DtsHdKind::pending_xll : xll_kind(asset.xll);
         return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
                 .channels = asset.channels, .kind = kind,
-                .buffered_xll = has(xll) && (asset.xll_delay_frames || !asset.xll.navi_bytes),
+                .buffered_xll = pending || asset.xll_buffer_bytes != 0,
                 .channel_mask = has(xll) ? dts_groups() : asset.channel_mask,
                 .construction = construction, .split_core = true};
     }
@@ -90,7 +92,8 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
         return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
                 .channels = asset.channels, .kind = pending ? DtsHdKind::pending_xll : xll_kind(asset.xll),
                 .buffered_xll = pending || asset.xll_buffer_bytes != 0, .channel_mask = dts_groups(),
-                .core_rate = base.sample_rate, .core_frames = base.samples, .construction = construction};
+                .core_rate = base.sample_rate, .core_frames = base.samples, .construction = construction,
+                .incompatible_core = pending && ooa::dts::xll_requires_preroll(unit)};
     }
     const bool hra = unit.has_core() && !has(xll) && (embedded || has(xxch) || has(x96) || has(xbr));
     if (!hra) throw std::runtime_error("unsupported DTS-HD presentation");
@@ -134,7 +137,7 @@ void mixed_xll(const ooa::DtsAccessUnitResult &unit, std::span<const uint8_t> by
 DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offset,
                   std::optional<unsigned> presentation = {}, int container_rate = 0) {
 #ifdef OOA_CLI_DTS
-    auto unit = ooa::dts::inspect_programmes(bytes, true);
+    auto unit = ooa::dts::inspect_exss_chain(bytes, true);
     if (unit.status != ooa::DtsProbeStatus::frame_ready)
         throw std::runtime_error("invalid DTS-HD AU at packet position " + std::to_string(position) +
                                  ", offset " + std::to_string(offset + unit.byte_offset) +
@@ -268,7 +271,7 @@ DtsCoreFormat first_core_format(const std::filesystem::path &path, std::optional
         else if (bytes.empty() && probe->read_demuxed(packet.get()))
             bytes = {packet->data, static_cast<size_t>(packet->size)};
         if (bytes.empty()) throw std::runtime_error("DTS track ended before the first complete Core frame");
-        auto unit = ooa::dts::inspect_programmes(bytes, true);
+        auto unit = ooa::dts::inspect_exss_chain(bytes, true);
         if (unit.status != ooa::DtsProbeStatus::frame_ready) throw std::runtime_error(std::string(unit.error));
         const auto au = bytes.first(unit.consumed_bytes);
         const auto error = mix_asset ? ooa::dts::ExssSelection::select_asset(unit, au, *mix_asset)
@@ -317,13 +320,13 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
         ooa::dts::XllBuffer buffer;
         ooa::dts::HdLayout layout;
     };
-    std::array<Timing, 8> timings;
+    std::array<Timing, 32> timings; // Four ExSS layers, eight logical asset IDs each.
     ooa::dts::ExssSelection selection{presentation};
     try {
         for (;;) {
             const auto bytes = probe ? probe->next() : raw.next().unit;
             if (bytes.empty()) throw std::runtime_error("DTS track ended before the first lossless XLL frame");
-            auto unit = ooa::dts::inspect_programmes(bytes, true);
+            auto unit = ooa::dts::inspect_exss_chain(bytes, true);
             if (unit.status != ooa::DtsProbeStatus::frame_ready) throw std::runtime_error(std::string(unit.error));
             bool waiting{};
             std::optional<unsigned> frames;
@@ -357,7 +360,10 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
                 if (!unit.has_core() && component.kind != ooa::DtsHdComponentKind::core)
                     throw std::runtime_error("expected a Core-backed XLL presentation");
                 acquire(unit);
-                if (!waiting) start.kind = unit.has_core() ? xll_kind(unit.asset().xll) : DtsHdKind::ma;
+                if (!waiting) {
+                    start.kind = xll_kind(unit.asset().xll);
+                    start.inside_core = component.kind == ooa::DtsHdComponentKind::core && !component.sync_present;
+                }
             }
             if (!waiting) return start;
             start.audible |= !probe || !probe->windows().empty();
@@ -387,15 +393,19 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
                      !(unit.core_clock && unit.core_rate == track_rate))
                      throw std::runtime_error("DTS-HD access unit disagrees with the track sample rate");
                  variable_clock_ = unit.core_clock;
-                 pending_xll_ = unit.kind == DtsHdKind::pending_xll ||
-                                (unit.split_core && unit.kind == DtsHdKind::ma && unit.buffered_xll);
+                 pending_xll_ = unit.kind == DtsHdKind::pending_xll;
+                 embedded_core_ = unit.construction == 21;
                  mix_preroll_ = unit.needs_mix_preroll(path, stream);
                  auto hz = unit.output_rate(selected.value_or(unit.kind));
                  if ((selected && unit.needs_core_clock(*selected)) || (pending_xll_ && unit.split_core)) {
                      const auto core = first_core_format(path, stream, presentation);
-                     ma_preroll_ = core.xll_preroll;
+                     rate_change_ = unit.rate != core.rate;
+                     incompatible_core_ = core.xll_preroll;
                      if (selected && unit.needs_core_clock(*selected)) hz = core.rate;
-                 } else ma_preroll_ = unit.rate != unit.core_rate;
+                 } else {
+                     rate_change_ = unit.rate != unit.core_rate;
+                     incompatible_core_ = unit.incompatible_core;
+                 }
                  const auto ticks = uint64_t{unit.frames} * hz;
                  if (ticks % unit.rate) throw std::runtime_error("DTS-HD duration is not an integral number of samples");
                  const auto count = static_cast<unsigned>(ticks / unit.rate);

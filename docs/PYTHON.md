@@ -155,7 +155,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `uhd_static_metadata` | ABI 1.37 起，`uhd_xll` 和 `uhd_ace` 按 AP 原始编号给出[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)。当前无记录、旧库和其他 profile 返回 `()` |
 | `uhd_pbr` | ABI 1.39 起，使用[峰值码率缓冲](#dts-uhd-xll-峰值码率缓冲)的 XLL 帧返回 `DtsUhdPbr`。普通帧和旧库返回 `None` |
 | `core_padding_samples` | ABI 1.41 起，返回原生 Core [终止帧](formats/dts.md#双单声道和终止帧)的对齐样本数，已计入 `sample_count`。普通帧与旧库返回 0 |
-| `exss_presentation`、`exss_asset` | ABI 1.42 起，显式选择的 ExSS 0 节目索引及对应的逻辑资产 ID。多资产混音时 `exss_asset` 为最低活动 ID。默认选择或旧库返回 `None` |
+| `exss_presentation`、`exss_asset` | ABI 1.42 起，显式选择的 ExSS 节目索引及对应的逻辑资产 ID。多资产混音时 `exss_asset` 为最低活动 ID。默认选择或旧库返回 `None` |
 | `exss_asset_mask` | ABI 1.43 起，`exss_mix` 帧中参与混音的逻辑资产掩码，位 0 对应 ID 0。其他呈现和旧库返回 `None` |
 | `exss_drc` | ABI 1.44 起，`exss_mix` 帧返回 [DtsExssDrc](#exss-混音前动态范围压缩)，标明请求比例和本帧采用的压缩系数来源。其他呈现、旧库或短视图返回 `None` |
 | `exss_xll` | ABI 1.45 起，`exss_mix` 帧返回 [DtsExssXll](#exss-混音中的-xll-延迟)，按逻辑资产 ID 标明本帧的 XLL 播放状态。其他呈现、旧库或短视图返回 `None` |
@@ -207,6 +207,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_decode_dts_exss_mix_xll()` | `dts_exss_mix_xll` | ABI 1.45，支持 ExSS 混音中各路 XLL 的跨包缓冲 |
 | `library.can_decode_dts_exss_core_span()` | `dts_exss_core_span` | ABI 1.46，原生 Core 和双单声道读取器可重组跨多个 ExSS AU 的 Core 帧 |
 | `library.can_decode_dts_exss_core_alignment()` | `dts_exss_core_alignment` | ABI 1.47，将跨 AU 的 Core 对齐到 XLL、XXCH 和混音。XXCH 另查 `can_decode_dts_native_hra()` |
+| `library.can_decode_dts_exss_core_spatial()` | `dts_exss_core_spatial` | ABI 1.48，原生 HD 对象和固定高度可使用跨 AU 的 Core 参考 |
 | `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
 | `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
@@ -248,7 +249,11 @@ ABI 1.46 起，`"native_core_v1"`、`"native_mono_a_v1"` 和 `"native_mono_b_v1"
 
 ABI 1.47 起，`native_xll_core_v1`、`native_hra_v1` 的 XXCH 和 `native_exss_mix_v1` 可以在组内结束预卷。以上例为准，若首片经 `reader.preroll()` 输入，后三片经 `reader.push()` 输入，首帧包含 1,536 个样本，`exss_core_aus` 为 3。时间、字节和资产掩码只统计正式输入。混音按各路 Core 的共同边界交付，一组最多 8 个 AU。
 
+ABI 1.48 起，`native_hd_objects_v1` 与 `native_fixed_heights_v1` 也能按组交付。点对象的后续位置保存在 `updates` 中，时间为绝对样本位置，每个物理 AU 更新一次。预卷期间只建立历史。
+
 ### ExSS 0 多资产混音
+
+ABI 1.48 支持[跨子流节目](formats/dts.md#跨子流节目)。`exss_presentation` 选择最高层目录中的节目。每个资产的逻辑 ID 等于 `8 * substream + local_id`，可用 `divmod(id, 8)` 取回子流和局部编号。整包输入时，一个 AU 包含按序排列的全部子流。
 
 若某个节目同时启用电影原声与评论音轨，显式选择 `"native_exss_mix_v1"` 并传入节目索引。读取器按码流的声道路由与增益混合采样率相同的资产。输出的 `scene.elements[0].speakers` 给出混音后的扬声器顺序。资产在码流中的排列可以变化，掩码始终使用逻辑 ID。例如 `0b101` 表示 ID 0 和 2 参与了混音。
 

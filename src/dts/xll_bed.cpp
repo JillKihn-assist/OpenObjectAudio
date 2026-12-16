@@ -151,8 +151,9 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     const auto& asset = unit.asset();
     const auto& component = asset.components[asset.first_extension_index()];
     const auto& frame = asset.xll;
+    const auto active_sets = frame.channel_sets - std::popcount(frame.inactive_sets);
     if (!frame.navi_bytes ||
-        frame.channel_sets > xll::max_sets || !frame.direct_speaker_mask || !frame.bands || frame.bands > 2)
+        active_sets > xll::max_sets || !frame.direct_speaker_mask || !frame.bands || frame.bands > 2)
         return {.error = "expected one complete one- or two-band XLL frame with direct speaker masks",
                 .failure = Failure::unsupported};
     if (frame.has_core_residual && core.empty())
@@ -163,8 +164,8 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     if (layout.rate != frame.band_rate * frame.bands || !layout.matches(unit, frames, layout.rate))
         return {.error = "DTS access unit duration mismatch", .failure = Failure::corrupt};
 
-    // A direct mask from the AU parser has one unique bit per coded channel
-    // across all sets. Bound the allocation before constructing plane views.
+    // A direct mask has one unique bit per selected channel. Bound
+    // the allocation before constructing plane views.
     if (frames > 8192 || layout.channels > Downmix::max_channels ||
         static_cast<unsigned>(std::popcount(frame.direct_speaker_mask)) != layout.channels)
         return {.error = "unsupported DTS-HD XLL bed size", .failure = Failure::unsupported};
@@ -174,13 +175,18 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
 
     auto data = exss.subspan(component.byte_offset, component.byte_count).subspan(component.header_bytes);
     std::array<xll::ChannelSet, xll::max_sets> sets;
-    auto used = std::span(sets).first(frame.channel_sets);
+    auto used = std::span(sets).first(active_sets);
     std::vector<std::int32_t> pcm(layout.channels * frames);
     const auto plane_size = layout.channels * samples;
     auto planes = std::span(pcm).first(plane_size);
     auto upper = std::span(pcm).subspan(plane_size);
     xll::MappingPrefix previous;
-    for (auto& set : used) {
+    for (unsigned wire = 0, index = 0; wire < frame.channel_sets; ++wire) {
+        if (frame.inactive_sets & (1u << wire)) {
+            xll::read_set_header(data);
+            continue;
+        }
+        auto& set = used[index++];
         set = xll::read_set(data, frame, layout.rate, xll::Carrier::bed, previous);
         previous.add(set.map, set.channels);
         // ExSS reports the asset ceiling. The set carries its effective
@@ -258,7 +264,7 @@ DtsPcmResult XllBedDecoder::standalone(xll::Bytes bytes, bool preroll) {
 }
 
 DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll, bool standalone_only) {
-    auto unit = inspect_programmes(bytes, true);
+    auto unit = selection_.presentation ? inspect_exss_chain(bytes, true) : inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};

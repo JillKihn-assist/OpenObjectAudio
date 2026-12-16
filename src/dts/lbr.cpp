@@ -135,7 +135,7 @@ void LbrDecoder::reset() noexcept {
 DtsPcmResult LbrDecoder::decode(Bytes bytes) {
     if (failed_) return {.error = "DTS Express decoder requires reset", .failure = Failure::backend};
     failed_ = true;
-    auto unit = inspect_programmes(bytes, true);
+    auto unit = selection_.presentation ? inspect_exss_chain(bytes, true) : inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};

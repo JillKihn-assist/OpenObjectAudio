@@ -90,8 +90,24 @@ CoreBands CoreGroup::slice(DtsAccessUnitResult& unit, CoreSubbands& decoder) {
 }
 
 void CoreGroup::append(DtsPcmResult& output, const DtsPcmResult& part) {
+    if (output.objects.empty() != part.objects.empty())
+        throw "unsupported_dts_object_group_requires_preroll"sv;
     if (output.sample_rate != part.sample_rate || output.speakers != part.speakers)
         throw "unsupported_dts_core_group_format_change"sv;
+    if (output.objects.size() != part.objects.size() || output.hd_declarations != part.hd_declarations)
+        throw "unsupported_dts_object_group_change"sv;
+    for (std::size_t i = 0; i < part.objects.size(); ++i) {
+        auto& point = output.objects[i];
+        const auto& next = part.objects[i];
+        if (point.index != next.index) throw "unsupported_dts_object_group_change"sv;
+        point.updates.push_back({output.frames, next.azimuth_degrees, next.elevation_degrees});
+        point.pcm.insert(point.pcm.end(), next.pcm.begin(), next.pcm.end());
+    }
+    // Static fields describe the restart point, hence only the first AU.
+    // Fold and residual use describe all audible intervals in the group.
+    output.hd_core_residual |= part.hd_core_residual;
+    output.hd_position_mask |= part.hd_position_mask;
+    if (output.hd_fold != part.hd_fold) output.hd_fold = DtsHdFold::mixed;
     output.pcm.insert(output.pcm.end(), part.pcm.begin(), part.pcm.end());
     output.frames += part.frames;
     output.compatibility_fallback |= part.compatibility_fallback;

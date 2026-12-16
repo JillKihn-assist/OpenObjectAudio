@@ -24,7 +24,7 @@ struct DtsHdUnit {
     unsigned core_rate{}, core_frames{}, construction{};
     unsigned asset_index{}, asset_mask{};
     std::optional<DtsSampleEntry> directory_entry{};
-    bool split_core{}, mix_preroll{};
+    bool split_core{}, incompatible_core{}, mix_preroll{};
     unsigned pending_mix_cores{};
     bool requires_presentation() const { return directory_entry.has_value(); }
     bool needs_core_clock(DtsHdKind selected) const {
@@ -54,7 +54,7 @@ struct DtsXllStart {
     DtsHdKind kind{};
     uint64_t units{}, bytes{};
     int64_t samples{};
-    bool audible{};
+    bool audible{}, inside_core{};
 };
 DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream,
                                    std::optional<unsigned> presentation, DtsHdKind kind);
@@ -68,9 +68,15 @@ class DtsHdInput {
                std::optional<unsigned> presentation = {}, std::optional<DtsHdKind> selected = {});
     unsigned sample_rate() const { return input_.sample_rate(); }
     unsigned current_frames() const { return frames_; }
-    bool needs_xll_preroll(DtsHdKind selected) const {
+    bool needs_xll_preroll(DtsHdKind selected, const DtsXllStart *start = nullptr) const {
         if (selected == DtsHdKind::mix) return mix_preroll_;
-        return pending_xll_ && (selected == DtsHdKind::fixed_heights || (selected == DtsHdKind::ma && ma_preroll_));
+        if (!pending_xll_) return false;
+        // A Core period can change before the XLL is due. A change of
+        // element set or layout is possible only at a delivery boundary.
+        const bool grouped = start ? start->inside_core : embedded_core_;
+        if (selected == DtsHdKind::objects) return grouped;
+        if (selected == DtsHdKind::ma) return rate_change_ || (grouped && incompatible_core_);
+        return selected == DtsHdKind::fixed_heights;
     }
     // A decoder awaiting a continuation retains every fragment's cuts.
     std::span<const uint8_t> next(bool continuation = false);
@@ -86,7 +92,7 @@ class DtsHdInput {
     const std::vector<Window> &windows() const { return windows_; }
 
   private:
-    bool variable_clock_{}, pending_xll_{}, ma_preroll_{}, mix_preroll_{};
+    bool variable_clock_{}, pending_xll_{}, embedded_core_{}, rate_change_{}, incompatible_core_{}, mix_preroll_{};
     unsigned frames_{};
     TimedAudioInput input_;
     std::span<const uint8_t> packet_, remaining_;

@@ -126,6 +126,7 @@ struct ChannelSet : Band {
 
 // Main beds use direct speaker masks. Other carriers have their own bindings.
 enum class Carrier { height, uhd, hd_objects, bed };
+Fields read_set_header(Bytes& data);
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
                     MappingPrefix previous = {});
 

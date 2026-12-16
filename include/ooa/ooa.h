@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 47u
+#define OOA_ABI_MINOR 48u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1646,7 +1646,9 @@ typedef struct {
        independent ExSS 0 programme (0..7) with a native Core, Express
        or standalone XLL reader. ABI 1.43 also uses this field for a
        multi-asset mix. Keep object_count zero. The programme
-       survives reset. A clone also retains the bound logical asset ID. */
+       survives reset. A clone also retains the bound logical asset ID.
+       ABI 1.48 selects from the highest directory in an ordered ExSS
+       chain, with up to eight asset descriptors on a common clock. */
     uint32_t exss_presentation;
     /* ABI 1.44. Requested pre-mix dynamic range compression, 0..100.
        Without OOA_DTS_EXSS_MIX_DRC_PERCENT the default is 100 and
@@ -1654,7 +1656,9 @@ typedef struct {
     uint32_t exss_mix_drc_percent;
 } ooa_dts_config;
 /* Explicit programme selection, including the 1.24 Express selector.
-   asset is the logical asset index, independent of descriptor order. */
+   asset is the logical asset index, independent of descriptor order.
+   For ExSS chains (ABI 1.48) the index and corresponding bits in
+   exss_asset_mask, exss_drc and exss_xll are 8 * substream + local ID. */
 typedef struct {
     uint32_t present, presentation, asset;
 } ooa_dts_exss_selection;
@@ -2013,6 +2017,11 @@ typedef struct {
        ABI 1.47: XLL Core, HRA and multi-asset mixes release at a common
        Core boundary. Preroll may end within the group. Only regular AUs
        contribute to the frame origin, length, asset masks and byte count.
+       ABI 1.48 extends aligned delivery to native HD objects and fixed
+       heights. Object motion updates retain physical AU start samples.
+       The static flag refers to the first regular AU, residual use and
+       position masks cover all regular intervals. A changing fold method
+       reports OOA_DTS_FOLD_MIXED.
        Call finish until OOA_END. Reset after a stream error or discontinuity.
        Delivered frames survive reset and destruction. dts_frame_info returns
        OOA_NOT_FOUND on frames produced by other sources. */

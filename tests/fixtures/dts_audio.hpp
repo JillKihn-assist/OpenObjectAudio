@@ -122,6 +122,8 @@ struct Set {
     unsigned storage{};
     bool primary{}; // The first set is primary by default.
     bool parallel{};
+    unsigned replacement{};
+    bool active{};
 };
 
 struct HeightCoding {
@@ -148,7 +150,8 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
         h.put(10, bytes - 1); h.put(4, s.channels - 1);
         h.put(s.channels, (1U << s.channels) - 1 - s.residual);
         h.put(5, precision(s) - 1); h.put(5, width(s) - 1); h.put(4, rate_code);
-        h.put(4, 0);
+        h.put(2, 0); h.put(2, s.replacement);
+        if (s.replacement) h.put(1, s.active);
         if (s.mask) {
             const bool primary = !s.first_channel || s.primary;
             h.put(1, primary);

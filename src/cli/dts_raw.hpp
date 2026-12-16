@@ -32,7 +32,7 @@ class DtsRawInput {
     }
 
     ooa::dts::Framer::Result next() {
-        return next([](auto &framer, auto bytes) { return bytes.empty() ? framer.finish() : framer.push(bytes); });
+        return next([](auto &framer, auto bytes) { return framer.read_exss_chain(bytes); });
     }
 
   private:

@@ -344,6 +344,56 @@ void hierarchical_mix() {
     CHECK(!decode({{2, 0, 6}, {4, 2, 0x039, false, 0, invalid, false}}, 6));
 }
 
+void replacement_sets() {
+    const auto version = [](unsigned channels, unsigned first, unsigned mask, unsigned group, bool active) {
+        return Set{.channels = channels, .first_channel = first, .mask = mask,
+                   .primary = true, .replacement = group, .active = active};
+    };
+    const auto packet = [](std::initializer_list<Set> sets, unsigned channels) {
+        Bytes body;
+        append_sets(body, sets, 24, true, {24, 4});
+        return wrap_xll(xll_frame(body, static_cast<unsigned>(sets.size()), true), channels, 24);
+    };
+    // Seven wire sets, four active. The same selection must be applied
+    // when navigating the high words and replaying NAVI for the low bits.
+    const auto surround = packet({{1, 0, 1}, version(2, 1, 6, 1, false), version(2, 6, 6, 1, true),
+                                  version(1, 3, 32, 2, true), version(1, 8, 32, 2, false),
+                                  version(2, 4, 24, 3, false), version(2, 9, 24, 3, true)}, 6);
+    verify(dts::XllBedDecoder{}.decode(surround),
+           {{front_left, 6}, {front_right, 7}, {centre, 0}, {lfe, 3},
+            {surround_left, 9}, {surround_right, 10}}, 24);
+
+    auto a = version(2, 0, 6, 1, false);
+    auto b = version(2, 2, 6, 1, true);
+    a.residual = true;
+    auto independent = packet({a, b}, 2);
+    const auto unit = inspect_dts_access_unit(independent, true);
+    const auto& frame = unit.asset().xll;
+    CHECK(unit.status == DtsProbeStatus::frame_ready && frame.direct_speaker_mask == 6);
+    CHECK(!frame.has_core_residual && frame.inactive_sets == 1);
+    // Inactive payload is skipped by declared size, even when its audio
+    // parameters cannot decode. Its protected header must remain valid.
+    const auto data = frame.navi_offset + frame.navi_bytes;
+    independent.at(data) = 0xff;
+    verify(dts::XllBedDecoder{}.decode(independent), {{front_left, 2}, {front_right, 3}}, 24);
+    independent.at(unit.asset().byte_offset + unit.asset().components[0].header_bytes + 2) ^= 1;
+    CHECK(inspect_dts_access_unit(independent, true).status == DtsProbeStatus::error);
+
+    b.active = false;
+    const auto missing = packet({a, b}, 2);
+    CHECK(!dts::XllBedDecoder{}.decode(missing));
+    CHECK(inspect_dts_access_unit(missing, true).asset().xll.has_core_residual);
+    a.active = true;
+    const auto dependent = packet({a, b}, 2);
+    CHECK(inspect_dts_access_unit(dependent, true).asset().xll.has_core_residual);
+    CHECK(!dts::XllBedDecoder{}.decode(dependent));
+    b.active = true;
+    CHECK(inspect_dts_access_unit(packet({a, b}, 2), true).status == DtsProbeStatus::error);
+    a.active = false;
+    a.mask = 24;
+    CHECK(!dts::XllBedDecoder{}.decode(packet({a, b}, 2)));
+}
+
 void core_residuals() {
     for (bool small : {true, false}) {
         const auto tail = small ? mode1::tail(1, 0, 58, mode1::Mapping::five_one)
@@ -367,5 +417,6 @@ int main() {
     primary_matrix();
     d4_bed();
     hierarchical_mix();
+    replacement_sets();
     core_residuals();
 }

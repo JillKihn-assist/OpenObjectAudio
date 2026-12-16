@@ -259,6 +259,10 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report["dts_exss_core_alignment"], supported and self.library.abi >= (1, 47))
             with patch.object(self.library, "abi", (1, 46)):
                 self.assertFalse(self.library.can_decode_dts_exss_core_alignment())
+        if hasattr(self.library, "can_decode_dts_exss_core_spatial"):
+            self.assertEqual(report["dts_exss_core_spatial"], supported and self.library.abi >= (1, 48))
+            with patch.object(self.library, "abi", (1, 47)):
+                self.assertFalse(self.library.can_decode_dts_exss_core_spatial())
         if hasattr(self.library, "can_decode_dts_native_dual_mono"):
             available = supported and self.library.abi >= (1, 41)
             self.assertEqual(report["dts_native_dual_mono"], available)
@@ -1304,6 +1308,10 @@ class DtsReaderTests(unittest.TestCase):
                 cls.ma_stereo = hd(Path(directory) / "ma-stereo.dts").samples
             if cls.native_core and cls.library.abi >= (1, 46):
                 cls.spans = {n: hd(Path(directory) / f"core-span-{512 * n}.dts").samples for n in (2, 4, 8)}
+            if cls.native_core and cls.library.abi >= (1, 48):
+                cls.d4_units = hd(Path(directory) / "d4-history.dts").samples
+                cls.lcr_units = hd(Path(directory) / "d0-lcr.dts").samples
+                cls.d1_units = hd(Path(directory) / "d1.dts").samples + hd(Path(directory) / "d1-position.dts").samples
             if cls.native_core or cls.features["dts_fixed_heights"]:
                 cls.raw = (Path(directory) / "fixed.dts").read_bytes()
                 cls.residual = (Path(directory) / "residual.dts").read_bytes()
@@ -2167,12 +2175,21 @@ class DtsReaderTests(unittest.TestCase):
                         if mode == "native_exss_mix_v1":
                             self.assertEqual(meta.exss_xll, ooa.dts.DtsExssXll(3, int(first == 0), 0, 0))
                             self.assertEqual(meta.compatibility_fallback, first == 0)
-                        for j, (_, _, expected) in enumerate(reference[first:end]):
-                            self.assertEqual(scene.elements, expected.elements)
-                            for signal in expected.signal_ids:
-                                self.assertEqual(scene.plane(signal)[512 * j:512 * (j + 1)], expected.plane(signal))
+                        if mode in ("native_fixed_heights_v1", "native_hd_objects_v1"):
+                            self.assertTrue(meta.standard_heights)
+                            self.assertEqual(len(scene.elements[0].speakers), 12)
+                        if mode == "native_hd_objects_v1":
+                            self.assertEqual(meta.hd_static_fields, first == 0)
+                            self.assert_split_points(scene, meta, reference[first:end])
+                        self.assert_split_pcm(scene, reference[first:end])
                 if not primed:
                     self.check_exss_span_clone(reader, packets, offset, meta, scene)
+
+    def assert_split_pcm(self, scene, intervals):
+        for j, (_, _, expected) in enumerate(intervals):
+            self.assertEqual(scene.elements, expected.elements)
+            for signal in expected.signal_ids:
+                self.assertEqual(scene.plane(signal)[512 * j:512 * (j + 1)], expected.plane(signal))
 
     def check_exss_span_clone(self, reader, packets, offset, meta, scene):
         reader.reset(epoch=51, start_sample=scene.start_sample, source_byte_offset=offset)
@@ -2187,6 +2204,66 @@ class DtsReaderTests(unittest.TestCase):
             reader.close()
             self.assertEqual(self.collect_dts(branch.decode([packets[6][7:] + packets[7]])),
                              [(offset, meta, scene)])
+
+    def assert_split_points(self, scene, meta, intervals):
+        ids = intervals[0][1].active_ids
+        self.assertEqual((meta.available_ids, meta.active_ids), (ids, ids))
+        folds = {m.hd_fold for _, m, _ in intervals}
+        self.assertEqual(meta.hd_fold, intervals[0][1].hd_fold if len(folds) == 1 else "mixed")
+        self.assertEqual(meta.hd_declarations, intervals[0][1].hd_declarations)
+        self.assertEqual(meta.hd_position_ids, tuple(sorted({i for _, m, _ in intervals for i in m.hd_position_ids})))
+        self.assertEqual(meta.hd_core_residual, any(m.hd_core_residual for _, m, _ in intervals))
+        # Each AU changes the targets. A partial preroll rebases the first
+        # surviving targets onto the configured (possibly negative) origin.
+        self.assertEqual(len(scene.updates), len(ids) * len(intervals))
+        for i in ids:
+            point = 256 + i
+            changes = [u for u in scene.updates if u.element_id == point]
+            self.assertEqual(len(changes), len(intervals))
+            for j, (_, _, expected) in enumerate(intervals):
+                original, = (u for u in expected.updates if u.element_id == point)
+                time = scene.start_sample + 512 * j
+                self.assertEqual(changes[j], replace(original, activation="update" if j else "initial",
+                                                     begin_sample=time, end_sample=time,
+                                                     begin_time=Fraction(time), end_time=Fraction(time)))
+
+    def test_exss_spatial_span_history(self):
+        if not self.native_core or self.library.abi < (1, 48):
+            self.skipTest("requires spatial presentations with split Core frames")
+        for case, mode, units in (("moving D4", "native_hd_objects_v1", self.d4_units),
+                                  ("mixed D1 folds", "native_hd_objects_v1", self.d1_units * 2),
+                                  ("fixed residual", "native_fixed_heights_v1", (self.residual,) * 8)):
+            with self.subTest(case=case):
+                self.check_exss_aligned_history(mode, units, dts_embedded.aligned_units(units, 4))
+
+    def test_exss_object_group_boundaries(self):
+        if not self.native_core or self.library.abi < (1, 48):
+            self.skipTest("requires spatial presentations with split Core frames")
+        # A compatible bed followed by objects, or five points followed by
+        # three, cannot share one frame's element list. Both tails are valid.
+        for units, buffered, skip, counts in ((self.d4_units[:4], True, 1, [0, 5, 5, 5]),
+                                              (self.d4_units[:2] + self.lcr_units, False, 2, [5, 5, 3, 3])):
+            with self.subTest(buffered=buffered), self.library.dts_reader(
+                    presentation="native_hd_objects_v1", input_mode="access_unit") as reader:
+                ordinary = dts_embedded.aligned_units(units, 1, buffered=buffered)
+                reference = self.collect_dts(reader.decode(ordinary))
+                self.assertEqual([len(scene.elements) - 1 for _, _, scene in reference], counts)
+                packets = dts_embedded.aligned_units(units, 4, buffered=buffered)
+                reader.reset()
+                for packet in packets[:-1]:
+                    self.assertEqual(reader.push(packet), (len(packet), None))
+                with self.assertRaises(ooa.Error) as changed:
+                    reader.push(packets[-1])
+                self.assertEqual(changed.exception.status_name, "unsupported")
+                reader.reset(start_sample=skip * 512)
+                for packet in packets[:skip]:
+                    reader.preroll(packet)
+                (_, meta, scene), = self.collect_dts(reader.decode(packets[skip:]))
+                self.assertEqual(meta.exss_core_aus, 4 - skip)
+                self.assertEqual(scene.start_sample, skip * 512)
+                self.assertEqual(scene.sample_count, (4 - skip) * 512)
+                self.assert_split_pcm(scene, reference[skip:])
+                self.assert_split_points(scene, meta, reference[skip:])
 
     def test_exss_extension_span_history(self):
         if not self.native_core or self.library.abi < (1, 47):

@@ -157,6 +157,16 @@ struct ooa_dts_reader {
         return xll->standalone(packet, preroll);
     }
 
+    bool selects_exss() const noexcept {
+#ifdef OOA_HAVE_DTS_CORE
+        if (mix || (native && native->selection().presentation)) return true;
+#endif
+#ifdef OOA_HAVE_DTS_LBR
+        if (express && express->selection().presentation) return true;
+#endif
+        return xll && xll->selection().presentation;
+    }
+
     ooa_dts_exss_selection exss_selection() const noexcept {
         const auto describe = [](const ooa::dts::ExssSelection& s) -> ooa_dts_exss_selection {
             return s.asset_id ? ooa_dts_exss_selection{1, *s.presentation, *s.asset_id} : ooa_dts_exss_selection{};
@@ -586,6 +596,7 @@ ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* 
         for (;;) {
             const auto chunk = r.packets ? uhd_packet(input, r.bytes, r.uhd->directory, directory)
                                : r.uhd ? r.framer.read_uhd(input, r.uhd->directory, directory)
+                                       : r.selects_exss() ? r.framer.read_exss_chain(input)
                                        : finish ? r.framer.finish() : r.framer.push(input);
             if (consumed) *consumed += static_cast<uint32_t>(chunk.consumed_bytes);
             switch (chunk.status) {

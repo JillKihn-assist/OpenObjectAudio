@@ -166,3 +166,10 @@ def alignment_parts(units, distance, *, kind=21, channels=2, rate=48000, buffere
                                 extra=data, offset=offset, delay=int(buffered), sync=not i,
                                 distance=distance, static=not mix and not (begin or i)))
     return tuple(result)
+
+
+def aligned_units(units, distance, *, channels=8, buffered=False):
+    """Construction 21 with static fields inherited from the first physical AU."""
+    parts = alignment_parts(units, distance, channels=channels, buffered=buffered)
+    return tuple(multiplex((part,), order=(0,), masks=(1,), links=(0,), static=i == 0)
+                 for i, part in enumerate(parts))

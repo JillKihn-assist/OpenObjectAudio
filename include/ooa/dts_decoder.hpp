@@ -26,9 +26,14 @@ enum class DtsPcmProfile {
 enum class DtsPresentation { automatic, compatibility_bed, hd_mode1_v1, hd_objects_v1, hd_expanded_sources };
 
 struct DtsPoint {
+    struct Update {
+        unsigned offset{}; // Decoded samples from the start of this output.
+        double azimuth_degrees{}, elevation_degrees{};
+    };
     unsigned index{};
     double azimuth_degrees{}, elevation_degrees{}; // Right-positive azimuth, unit radius.
     std::vector<float> pcm{};
+    std::vector<Update> updates{}; // Subsequent physical AU positions.
 };
 
 enum class DtsDecodeFailure { none, framing, unsupported, corrupt, heights, unsupported_heights,

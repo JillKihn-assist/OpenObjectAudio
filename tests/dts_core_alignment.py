@@ -10,7 +10,7 @@ import unittest
 from cli_tests import wav_payload
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
-from fixtures.dts_embedded import alignment_parts, asset, joined_core, multiplex, split
+from fixtures.dts_embedded import aligned_units, alignment_parts, asset, joined_core, multiplex, split
 from fixtures.dts_mix import Direct, core_range, mix_au
 
 
@@ -134,6 +134,25 @@ class Alignment(unittest.TestCase):
         for role in ('LFE', 'Lsr', 'Rsr'):
             index = report['speakers'].index(role)
             self.assertTrue(any(frame[index] for frame in iter_unpack('<8f', pcm)))
+
+    def test_fixed_heights(self):
+        ordinary = hd(self.root / 'fixed.dts').samples
+        # Independent and residual beds alternate in the same Core window.
+        units = (ordinary[0], (self.root / 'residual.dts').read_bytes(), *ordinary[1:]) * 2
+        _, pcm = self.decode(units, 'fixed-heights')
+        self.assertNotEqual(clip(pcm, 0, 512, 12), clip(pcm, 512, 1024, 12))
+        for i in range(8, 12):
+            self.assertTrue(any(frame[i] for frame in iter_unpack('<12f', pcm)))
+        for period in (2, 4, 8):
+            with self.subTest(distance=period):
+                report, _ = self.compare('fixed-heights', units, aligned_units(units, period), period)
+                self.assertEqual((report['channels'], report['height_units']), (12, 8))
+        # AU 1 needs both the prefix sent in AU 0 and the filters primed by its Core.
+        delayed = aligned_units(units, 4, buffered=True)
+        self.decode(delayed, 'fixed-heights', reject=True)
+        info, after = self.decode(delayed, 'fixed-heights', preroll=1)
+        self.assertEqual(info['height_units'], 7)
+        self.assertTrue(after == clip(pcm, 512, 4096, 12))
 
     def test_mixed_periods(self):
         # Gain and wire order change every AU. The delayed XLL uses an

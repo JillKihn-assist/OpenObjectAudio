@@ -738,19 +738,18 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             if ((config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO) ||
                 (standalone_xll && !info.base_decoded) || (has_uhd_pbr(dts) && dts.uhd_pbr.muted))
                 continue;
-            if (!hd || options.hd->kind != DtsHdKind::objects) {
-                // The track probe outlives both arrays owned by this frame.
-                dts.uhd_objects = {};
-                dts.uhd_static_metadata = {};
+            // The track probe outlives both arrays owned by this frame.
+            dts.uhd_objects = {};
+            dts.uhd_static_metadata = {};
+            if (!hd || options.hd->kind != DtsHdKind::objects)
                 return {info.sample_rate, info.signal_count, info.access_unit != 0, dts};
-            }
             // A stream switch during warmup can replace the first ExSS layout.
             // HD object scenes bind the bed first, including four unfolded
             // heights when present. The catalogue counts the compatibility mix.
             auto bed = sized<ooa_element_view>();
             require(api.frame_element(frame.get(), 0, &bed), "frame_element");
             const auto channels = bed.signal_count - (dts.standard_heights ? 4u : 0u);
-            return {info.sample_rate, channels, info.access_unit != 0};
+            return {info.sample_rate, channels, info.access_unit != 0, dts};
         }
         auto row = scene_frame(api, frame.get(), info, dts, standalone_xll);
         if (hd) {

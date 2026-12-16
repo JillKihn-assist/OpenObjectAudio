@@ -11,6 +11,9 @@ namespace ooa::dts {
 // multi-asset AU validate the chosen payload after resolving the mask.
 DtsHdResult parse_exss_directory(std::span<const std::uint8_t> bytes) noexcept;
 DtsAccessUnitResult inspect_programmes(std::span<const std::uint8_t> bytes, bool at_end) noexcept;
+// The highest ExSS directory defines the available presentations. In the
+// combined directory, bit 8 * substream + asset identifies one voice.
+DtsAccessUnitResult inspect_exss_chain(std::span<const std::uint8_t> bytes, bool at_end) noexcept;
 std::string_view inspect_components(DtsHdAsset& asset, std::span<const std::uint8_t> exss) noexcept;
 
 // The ExSS directory and component inspection already verified sync and extent.

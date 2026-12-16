@@ -492,7 +492,8 @@ const DtsHdProfile *describe_express(const fs::path &path, const ooa_api_v1 &api
 // Probe one programme using its own decoder state. A delayed XLL asset
 // can advance the demuxer, so give it a private cursor in a directory.
 const DtsHdProfile *probe_dts_programme(const fs::path &path, const ooa_api_v1 &api, unsigned stream,
-                                        DtsHdInput &hd, DtsHdUnit unit, std::optional<unsigned> id, object &row) {
+                                        DtsHdInput &hd, DtsHdUnit unit, std::optional<unsigned> id,
+                                        const DtsXllStart &start, object &row) {
     const auto available = [&](const DtsHdProfile &profile) {
         return dts_hd_supported(api, profile) ? &profile : nullptr;
     };
@@ -508,13 +509,11 @@ const DtsHdProfile *probe_dts_programme(const fs::path &path, const ooa_api_v1 &
         throw std::runtime_error("split ExSS Core requires libooa ABI 1.46 with the native Core decoder");
     if (unit.split_core && unit.kind != DtsHdKind::pending_core && api.abi_minor < 47)
         throw std::runtime_error("split ExSS Core extensions and mixing require libooa ABI 1.47");
+    if (unit.split_core && api.abi_minor < 48 &&
+        (unit.kind == DtsHdKind::objects || unit.kind == DtsHdKind::fixed_heights))
+        throw std::runtime_error("split ExSS Core spatial decoding requires libooa ABI 1.48");
     if (unit.kind == DtsHdKind::pending_core)
         unit.kind = first_core_format(path, stream, id).kind;
-    DtsXllStart start;
-    if (unit.kind == DtsHdKind::pending_xll || hd.needs_xll_preroll(unit.kind)) {
-        start = first_xll_presentation(path, stream, id, unit.kind);
-        unit.kind = start.kind;
-    }
     // Object tracks advertise the compatibility mix. Channel readers expose the decoded bed.
     if (unit.channels) row["channels"] = unit.channels;
     if (unit.kind == DtsHdKind::hra && !hra)
@@ -535,7 +534,7 @@ const DtsHdProfile *probe_dts_programme(const fs::path &path, const ooa_api_v1 &
         throw std::runtime_error("buffered mixed XLL requires libooa ABI 1.45");
     if (id && api.abi_minor < 42)
         throw std::runtime_error("native DTS-HD presentation selection requires libooa ABI 1.42");
-    if (id || (unit.buffered_xll && native)) compat = nullptr;
+    if (id || unit.split_core || (unit.buffered_xll && native)) compat = nullptr;
     // The two mono selections share the same coding and layout. No
     // programme is the default for a host that has not selected one.
     for (const auto *profile : {compat, native, hra, xll, available(native_ma), available(native_heights),
@@ -546,7 +545,7 @@ const DtsHdProfile *probe_dts_programme(const fs::path &path, const ooa_api_v1 &
             DtsOptions options;
             options.hd = profile;
             options.exss_presentation = id;
-            if (hd.needs_xll_preroll(profile->kind)) options.xll_start = start;
+            if (hd.needs_xll_preroll(profile->kind, &start)) options.xll_start = start;
             const auto first = read_dts_scene(api, path, 1, nullptr, options, {}, &hd);
             row["codec_supported"] = true;
             row["probe"] = unit.split_core ? "first_core_frame" :
@@ -574,19 +573,40 @@ const DtsHdProfile *probe_dts_programme(const fs::path &path, const ooa_api_v1 &
 
 const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v1 &api, unsigned stream,
                                            DtsHdInput &hd, DtsHdUnit unit, std::optional<unsigned> id, object &row) {
-    if (!unit.split_core || (unit.kind != DtsHdKind::hra && unit.kind != DtsHdKind::ma))
-        return probe_dts_programme(path, api, stream, hd, unit, id, row);
-    // The extension trial consumes a whole group. Rewind before checking
-    // whether the compatible Core is independently playable.
+    DtsXllStart start;
+    const auto can_retry = [&] {
+        return unit.split_core && unit.kind != DtsHdKind::mix && unit.kind != DtsHdKind::pending_core;
+    };
+    // Each trial can consume several physical packets. Reopen the same
+    // programme at its sync AU and retain the measured XLL acquisition time.
+    const auto retry = [&](DtsHdKind kind) {
+        DtsHdInput cursor(path, stream, id, kind);
+        cursor.next();
+        unit.kind = kind;
+        return probe_dts_programme(path, api, stream, cursor, unit, id, start, row);
+    };
     try {
-        if (auto *profile = probe_dts_programme(path, api, stream, hd, unit, id, row)) return profile;
+        if (unit.kind == DtsHdKind::pending_xll || hd.needs_xll_preroll(unit.kind)) {
+            start = first_xll_presentation(path, stream, id, unit.kind);
+            unit.kind = start.kind;
+            unit.split_core |= start.inside_core;
+        }
+        const auto *profile = probe_dts_programme(path, api, stream, hd, unit, id, start, row);
+        if (profile || !can_retry()) return profile;
     } catch (const std::runtime_error &error) {
-        row["dts_extension_diagnostic"] = error.what();
+        if (!can_retry()) throw;
+        if (unit.kind == DtsHdKind::objects || unit.kind == DtsHdKind::fixed_heights)
+            row["dts_spatial_diagnostic"] = error.what();
+        else row["dts_extension_diagnostic"] = error.what();
     }
-    DtsHdInput cursor(path, stream, id);
-    cursor.next();
-    unit.kind = DtsHdKind::pending_core;
-    return probe_dts_programme(path, api, stream, cursor, unit, id, row);
+    if (unit.kind == DtsHdKind::objects || unit.kind == DtsHdKind::fixed_heights) {
+        try {
+            if (auto *profile = retry(DtsHdKind::ma)) return profile;
+        } catch (const std::runtime_error &error) {
+            row["dts_extension_diagnostic"] = error.what();
+        }
+    }
+    return retry(DtsHdKind::pending_core);
 }
 
 void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned stream, object &row) {
@@ -940,6 +960,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_exss_presentation_selection", exss_selection_supported(api)},
                      {"dts_exss_core_span", api.abi_minor >= 46 && dts_hd_supported(api, native_core)},
                      {"dts_exss_core_alignment", api.abi_minor >= 47 && dts_hd_supported(api, native_core)},
+                     {"dts_exss_core_spatial", api.abi_minor >= 48 && dts_hd_supported(api, native_core)},
                      {"dts_native_exss_mix", dts_hd_supported(api, native_mix)},
                      {"dts_exss_mix_drc", api.abi_minor >= 44 && dts_hd_supported(api, native_mix)},
                      {"dts_exss_mix_xll", api.abi_minor >= 45 && dts_hd_supported(api, native_mix)},
@@ -1575,12 +1596,15 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     if (mix && options.dts.start_at_xll && api.abi_minor < 45)
         throw std::runtime_error("--dts-start-at-xll with --dts-native-mix requires libooa ABI 1.45");
     if (options.dts.start_at_xll || (hd && hd->needs_xll_preroll(options.dts.hd->kind))) {
-        auto &start = options.dts.xll_start;
-        start = first_xll_presentation(options.input, hd ? std::optional(hd->container().stream_index()) : std::nullopt,
-                                       options.dts.exss_presentation, options.dts.hd->kind);
-        if (start.audible && !options.dts.start_at_xll)
-            throw std::runtime_error("this presentation needs XLL preroll; use --dts-start-at-xll to omit the "
-                                     "initial " + std::to_string(start.samples) + " samples");
+        const auto stream = hd ? std::optional(hd->container().stream_index()) : std::nullopt;
+        const auto start = first_xll_presentation(options.input, stream, options.dts.exss_presentation,
+                                                  options.dts.hd->kind);
+        if (options.dts.start_at_xll || hd->needs_xll_preroll(options.dts.hd->kind, &start)) {
+            if (start.audible && !options.dts.start_at_xll)
+                throw std::runtime_error("this presentation needs XLL preroll; use --dts-start-at-xll to omit the "
+                                         "initial " + std::to_string(start.samples) + " samples");
+            options.dts.xll_start = start;
+        }
     }
     Consumer(api, options).run_dts_scene(track, movie ? movie->movie_timescale : 0, hd ? &*hd : nullptr);
     return 0;

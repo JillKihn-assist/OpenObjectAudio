@@ -324,6 +324,7 @@ int main(int argc, char** argv) {
 
     write("xll-stereo.dts", pbr::packet({}, independent, {.channels=2}), 1);
     write("xll-short.dts", pbr::packet({}, pbr::View(independent).first(8), {.channels=2}), 1);
+    write("xll-alternates.dts", standalone::alternates(), 1);
     write("xll-residual.dts", pbr::packet({}, standalone::waveform(2, 0, true), {.channels=2}), 1);
     Bytes xll_delay, xll_switch, xll_96;
     for (const auto& au : standalone::delayed()) mode1::append(xll_delay, au);

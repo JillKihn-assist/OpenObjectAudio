@@ -344,7 +344,7 @@ class MixedAudio(unittest.TestCase):
 
     def test_drc_multiple_stages(self):
         # A custom code at the third stage scales the entire sum. For a
-        # main-only request the two lower assets must agree on the gain.
+        # main-only request the two lower assets retain their own curves.
         a, b, c = self.cores
         reference = list(zip(self.source([a]), self.source([b]), self.source([c])))
 
@@ -358,7 +358,61 @@ class MixedAudio(unittest.TestCase):
         main = Matrix(61, IDENTITY, mode=0, limit=7)
         want = [tuple((x + y) * drc_gain(-6) + z for x, y, z in zip(*t)) for t in reference]
         self.check_drc(self.compare([unit(main, (103, 103))], want, mask=7), 3)
-        self.decode([unit(main, (103, 139))], '--presentation', '0', reject=True)
+        want = [tuple(x * drc_gain(-6) + y * drc_gain(3) + z for x, y, z in zip(*t)) for t in reference]
+        self.check_drc(self.compare([unit(main, (103, 139))], want, mask=7), 3)
+
+    def test_drc_distinct_lower_curves(self):
+        # Active IDs 0, 2, 3, 4. The first two are routed differently.
+        # The second contribution has no DRC of its own. The unused ID 1
+        # must affect neither the cumulative limits nor the reported masks.
+        a, b, c = self.cores
+        streams = (self.cores, self.alt, (c, a, b), (b, a, c))
+        sources = tuple(self.source(stream) for stream in streams)
+        for custom in (False, True):
+            middle = (Matrix(55, IDENTITY, mode=3, custom=119) if custom else
+                      Matrix(55, IDENTITY, mode=2, limit=2))
+            stages = (None, Matrix(61, IDENTITY, mode=0, limit=7),
+                      Matrix(49, ((0, 61), (61, 0)), mode=0, limit=4),
+                      middle, Matrix(61, IDENTITY, mode=0, limit=5))
+            units = [mix_au((x, a, y, z, w), stages, masks=(29,),
+                            order=(4, 0, 3, 1, 2) if i == 1 else (1, 2, 4, 3, 0),
+                            drc=(None, 151, None, 139, 95),
+                            rev2=((103, 151), None, None, None, None))
+                     for i, (x, y, z, w) in enumerate(zip(*streams))]
+            for request in (0, 66):
+                with self.subTest(custom=custom, request=request):
+                    first = min(request, 60)
+                    second = min(request, 30) if not custom else 0
+                    third = min(request, 75)
+                    common = drc_gain(-2, request) if custom else 1
+                    want = []
+                    for i, (p, q, r, s) in enumerate(zip(*sources)):
+                        db = (-6, 6)[i // 256 % 2]
+                        # Apply the successive matrices independently to
+                        # each source and use the stage's own capped gain.
+                        primary = (gain(-6) / 32768 * drc_gain(db, first) * drc_gain(db, second) *
+                                   drc_gain(db, third))
+                        added = drc_gain(3, second) * drc_gain(3, third)
+                        want.append(tuple(((x * primary + y) * gain(-3) / 32768 + z * added) * common + w
+                                          for x, y, z, w in zip(p, reversed(q), r, s)))
+                    self.check_drc(self.compare(units, want, mask=29, percent=request),
+                                   9 if request else 0, rev2=1 if request else 0,
+                                   custom=8 if request and custom else 0, percent=request)
+
+    def test_drc_inherited_multi_stage_matrix(self):
+        # A missing matrix carries over routing only. The default mode 2
+        # applies each incoming asset's own curve at each subsequent stage.
+        a, b, c = self.cores
+        streams = (self.cores, self.alt, (c, a, b))
+        controls = (None, Matrix(61, IDENTITY), Matrix(61, IDENTITY))
+        units = [mix_au(inputs, (None,) * 3 if i else controls, masks=(7,), drc=(103, 139, 151))
+                 for i, inputs in enumerate(zip(*streams))]
+        expected = []
+        for i, sample in enumerate(zip(*(self.source(stream) for stream in streams))):
+            p = 100 if i >= 512 else 0
+            expected.append(tuple(x * drc_gain(-6, p) ** 2 + y * drc_gain(3, p) ** 2 + z * drc_gain(6, p)
+                                  for x, y, z in zip(*sample)))
+        self.check_drc(self.compare(units, expected, mask=7), 7)
 
     def test_drc_options(self):
         src, dst = self.root / 'drc.dts', self.root / 'drc.f32'

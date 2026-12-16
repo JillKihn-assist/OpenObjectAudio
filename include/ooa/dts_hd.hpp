@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -36,8 +37,9 @@ struct DtsXllFrame {
     unsigned version{}, channel_sets{}, segments{};
     unsigned segment_size_bits{}, samples_per_segment{}, band_crc{}, fixed_lsb_width{}, mask_bits{};
     bool scalable_lsb{};
-    bool has_core_residual{}; // Complete v1 frame, any channel codes a lossy-core difference.
-    // Union of explicit XLL speaker positions for a one-to-one ExSS asset.
+    bool has_core_residual{}; // Selected sets need Core, or any set if speaker mapping is unresolved.
+    std::uint16_t inactive_sets{}; // One bit per wire set skipped by Table 8-4.
+    // Union of selected XLL speaker positions for a one-to-one ExSS asset.
     // Zero if incomplete. The caller resolves inherited ExSS static fields.
     unsigned direct_speaker_mask{};
     std::uint64_t byte_count{};
@@ -112,6 +114,7 @@ struct DtsHdFrame {
     std::array<DtsHdAsset, 8> assets{}; // Wire order, use index for presentation masks.
     unsigned mix_count{};
     std::array<unsigned, 4> mix_groups{}; // Table 7-10, in signalled configuration order.
+    std::optional<std::uint64_t> timecode{}; // Decoder delivery time in reference-clock ticks.
     bool has_external_primary() const noexcept {
         if (index || !mix_count) return false;
         for (unsigned i = 0; i < asset_count; ++i)

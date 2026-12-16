@@ -313,8 +313,7 @@ std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact) {
 }
 
 // TS 102 114 Table 8-4. The input cursor advances by the protected header.
-ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
-                    MappingPrefix previous) {
+Fields read_set_header(Bytes& data) {
     Fields prefix{BitReader(data)};
     const auto bytes = prefix.read(10) + 1;
     if (bytes < 4 || bytes > data.size()) throw std::string_view("invalid_dts_xll_set_size");
@@ -323,6 +322,12 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     data = data.subspan(bytes);
     Fields fields{BitReader(header.first(bytes - 2))};
     fields.read(10);
+    return fields;
+}
+
+ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
+                    MappingPrefix previous) {
+    auto fields = read_set_header(data);
     ChannelSet set;
     set.channels = fields.read(4) + 1;
     set.residual_mask = fields.read(set.channels) ^ ((1U << set.channels) - 1);
@@ -331,12 +336,13 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     set.bits = fields.read(5) + 1;
     set.storage_bits = fields.read(5) + 1;
     const auto frequency = fields.read(4);
-    // Table 8-5. A set must match the clock directly. Interpolation,
-    // replacement sets and explicit mapping matrices are outside this profile.
+    // Table 8-5. A set must match the clock directly.
     if ((set.storage_bits != 16 && set.storage_bits != 24) || set.bits < 16 || set.bits > set.storage_bits ||
         dts_hd_sample_rates[frequency] != sample_rate ||
-        sample_rate > 192000 || fields.read(4))
+        sample_rate > 192000 || fields.read(2))
         throw std::string_view("unsupported_dts_xll_set");
+    if (fields.read(2) && (carrier != Carrier::bed || !fields.read(1)))
+        throw std::string_view("unsupported_dts_xll_replacement");
     bool embedded{};
     if (carrier == Carrier::bed) {
         const auto mapping = read_mapping(fields.bits, set.channels, previous, frame, data);
@@ -396,7 +402,11 @@ void ChannelSet::write_pcm(unsigned channel, std::span<std::int32_t> scratch,
 Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<ChannelSet> sets,
                       Carrier carrier) {
     const auto bands = sets.front().bands;
-    const auto size = (frame.segment_size_bits * frame.segments * sets.size() * bands + 7) / 8 + 2;
+    // All wire sets have NAVI entries. Only active versions own decoder
+    // state and output planes. Extension layers keep their own set count.
+    const unsigned inactive = carrier == Carrier::bed ? frame.inactive_sets : 0;
+    const auto coded_sets = sets.size() + std::popcount(inactive);
+    const auto size = (frame.segment_size_bits * frame.segments * coded_sets * bands + 7) / 8 + 2;
     if (size > data.size()) throw std::string_view("short_dts_xll_navi");
     const auto navi = carrier != Carrier::uhd ? data.first(size) : data.last(size);
     if (!valid_crc(navi)) throw std::string_view("dts_xll_navi_crc");
@@ -408,13 +418,13 @@ Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<ChannelSet
         // per-segment allocation is needed to hold the low words.
         auto visit = [&](Fields& nav, Bytes& remaining, auto consume) {
             for (unsigned i = 0; i < frame.segments; ++i) {
-                for (unsigned j = 0; j < sets.size(); ++j) {
+                for (unsigned wire = 0, j = 0; wire < coded_sets; ++wire) {
                     const auto code = nav.read(frame.segment_size_bits);
                     if (code >= remaining.size()) throw std::string_view("invalid_dts_xll_segment_size");
                     const auto bytes = static_cast<std::size_t>(code) + 1;
                     auto segment = remaining.first(bytes);
                     remaining = remaining.subspan(bytes);
-                    consume(i * frame.samples_per_segment, j, segment);
+                    if (!(inactive & (1u << wire))) consume(i * frame.samples_per_segment, j++, segment);
                 }
             }
         };

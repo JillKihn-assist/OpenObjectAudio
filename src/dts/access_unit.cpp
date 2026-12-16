@@ -21,7 +21,68 @@ DtsAccessUnitResult invalid(std::size_t offset, std::string_view reason) noexcep
     return {DtsProbeStatus::error, 0, 0, offset, reason};
 }
 
-DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, decltype(&parse_dts_hd) parse) noexcept {
+// TS 102 114 §7.5.2. Higher directories name the assets of earlier
+// substreams too. Keep the wire order and address all components relative
+// to ExSS 0, so the mixer can follow the same logical voice across AUs.
+std::string_view append_directory(DtsAccessUnitResult& unit, const DtsHdFrame& next, std::size_t gap) noexcept {
+    auto& all = unit.hd;
+    if (!all.static_fields || !next.static_fields) return "unsupported_dts_exss_chain_inheritance";
+    if (all.reference_clock != next.reference_clock || all.duration_samples != next.duration_samples)
+        return "unsupported_dts_exss_chain_clock";
+    if (next.timecode) {
+        if (all.timecode && all.timecode != next.timecode) return "unsupported_dts_exss_chain_timecode";
+        all.timecode = next.timecode;
+    }
+    if (all.asset_count + next.asset_count > all.assets.size()) return "unsupported_dts_exss_chain_size";
+    if (next.mix_count) {
+        if (all.mix_count && (all.mix_count != next.mix_count || all.mix_groups != next.mix_groups))
+            return "unsupported_dts_exss_chain_layout";
+        all.mix_count = next.mix_count;
+        all.mix_groups = next.mix_groups;
+    }
+
+    const auto base = all.byte_count + gap;
+    const auto first = next.index * 8;
+    for (const auto& source : std::span(next.assets).first(next.asset_count)) {
+        auto& asset = all.assets[all.asset_count++];
+        asset = source;
+        asset.index += first;
+        asset.byte_offset += base;
+        for (auto& component : std::span(asset.components).first(asset.component_count))
+            component.byte_offset += base;
+        for (unsigned i = 0; i < next.mix_count; ++i) {
+            asset.mix.scale_bits[i] += static_cast<unsigned>(base * 8);
+            asset.mix.map_bits[i] += static_cast<unsigned>(base * 8);
+        }
+    }
+    // ExSS 0 can supply its primary via the separate Core substream.
+    unsigned available = unit.has_core() ? 1u : 0u;
+    for (const auto& asset : std::span(all.assets).first(all.asset_count)) available |= 1u << asset.index;
+    all.presentation_count = next.presentation_count;
+    for (unsigned p = 0; p < next.presentation_count; ++p) {
+        const auto& entry = next.presentations[p];
+        unsigned active{};
+        for (unsigned i = 0; i <= next.index; ++i)
+            active |= entry.asset_masks[i] << (8 * i);
+        if (active & ~available) return "exss_missing_asset";
+        auto& view = all.presentations[p];
+        view = entry;
+        view.asset_masks = {active};
+        if (entry.core_present) {
+            view.core_asset += 8 * entry.core_substream;
+            if (entry.core_substream > next.index || !(available & (1u << view.core_asset)))
+                return "exss_missing_core_asset";
+        }
+    }
+    all.header_bytes = base + next.header_bytes;
+    all.byte_count = base + next.byte_count;
+    unit.consumed_bytes = unit.exss_offset + all.byte_count;
+    return {};
+}
+
+enum class Scope { all_components, programme, chain };
+
+DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, Scope scope) noexcept {
     DtsAccessUnitResult unit;
     unit.status = DtsProbeStatus::frame_ready;
     if (bytes.size() < 4 || !possible_exss(bytes)) {
@@ -52,7 +113,7 @@ DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, decltype(&parse_dts_hd)
         unit.exss_offset = first.consumed_bytes + padding;
     }
 
-    const auto extension = parse(bytes.subspan(unit.exss_offset));
+    const auto extension = dts::parse_exss_directory(bytes.subspan(unit.exss_offset));
     if (extension.status == DtsHdStatus::need_input) {
         if (at_end) return invalid(unit.exss_offset, "truncated_dts_exss");
         return {DtsProbeStatus::need_more, 0, unit.exss_offset + extension.required_bytes};
@@ -60,6 +121,47 @@ DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, decltype(&parse_dts_hd)
     if (extension.status == DtsHdStatus::error) return invalid(unit.exss_offset, extension.error);
     unit.hd = extension.frame;
     if (unit.hd.index) return invalid(unit.exss_offset, "expected_dts_exss_zero");
+    unit.consumed_bytes = unit.exss_offset + unit.hd.byte_count;
+
+    // ExSS 1..3 extend the same AU. Do not deliver only its first asset.
+    for (unsigned index = 1; ; ++index) {
+        auto tail = bytes.subspan(unit.consumed_bytes);
+        // §7.5.1 allows the transport to supply DWORD alignment bytes.
+        // Packed files can also store the substreams back-to-back.
+        const auto gap = scope == Scope::chain && !tail.empty() && tail.front() == 0
+            ? (4 - unit.consumed_bytes % 4) % 4 : 0;
+        const auto offset = unit.consumed_bytes + gap;
+        if (gap) {
+            if (tail.size() < gap)
+                return at_end ? invalid(unit.consumed_bytes, "truncated_dts_alignment")
+                              : DtsAccessUnitResult{DtsProbeStatus::need_more, 0, offset};
+            if (!std::ranges::all_of(tail.first(gap), [](auto b) { return b == 0; }))
+                return invalid(unit.consumed_bytes, "invalid_dts_alignment");
+            tail = tail.subspan(gap);
+        }
+        if (!possible_exss(tail)) break;
+        if (tail.size() < 6 && !at_end) return {DtsProbeStatus::need_more, 0, offset + 6};
+        if (tail.size() < 6 || !(tail[5] >> 6)) break;
+        if (scope != Scope::chain) return invalid(offset, "unsupported_multiple_dts_exss");
+        if ((tail[5] >> 6) != index) return invalid(offset, "invalid_dts_exss_order");
+        const auto next = dts::parse_exss_directory(tail);
+        if (next.status == DtsHdStatus::need_input) {
+            if (at_end) return invalid(offset, "truncated_dts_exss");
+            return {DtsProbeStatus::need_more, 0, offset + next.required_bytes};
+        }
+        if (next.status == DtsHdStatus::error) return invalid(offset, next.error);
+        if (const auto error = append_directory(unit, next.frame, gap); !error.empty())
+            return invalid(offset, error);
+    }
+
+    // A one-asset substream can be inactive in a higher directory.
+    // Wait for the complete AU before inspecting selected payloads.
+    if (scope == Scope::all_components || !unit.hd.multiple_assets()) {
+        const auto exss = bytes.subspan(unit.exss_offset, unit.hd.byte_count);
+        for (auto& item : std::span(unit.hd.assets).first(unit.hd.asset_count))
+            if (const auto error = dts::inspect_components(item, exss); !error.empty())
+                return invalid(unit.exss_offset, error);
+    }
     const auto& asset = unit.hd.assets[0];
     const auto& component = asset.components[0];
     const auto& presentation = unit.hd.presentations[0];
@@ -78,28 +180,22 @@ DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, decltype(&parse_dts_hd)
     if (unit.has_core() && unit.hd.static_fields &&
         unit.core.samples * unit.hd.reference_clock != unit.hd.duration_samples * unit.core.sample_rate)
         return invalid(unit.exss_offset, "dts_substream_duration_mismatch");
-    unit.consumed_bytes = unit.exss_offset + unit.hd.byte_count;
-
-    // ExSS 1..3 extend the same AU. Do not deliver only its first asset.
-    const auto tail = bytes.subspan(unit.consumed_bytes);
-    if (possible_exss(tail)) {
-        if (tail.size() < 6 && !at_end)
-            return {DtsProbeStatus::need_more, 0, unit.consumed_bytes + 6};
-        if (tail.size() >= 6 && (tail[5] >> 6))
-            return invalid(unit.consumed_bytes, "unsupported_multiple_dts_exss");
-    }
     return unit;
 }
 
 } // namespace
 
 DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
-    return inspect_au(bytes, at_end, parse_dts_hd);
+    return inspect_au(bytes, at_end, Scope::all_components);
 }
 
 namespace dts {
 DtsAccessUnitResult inspect_programmes(Bytes bytes, bool at_end) noexcept {
-    return inspect_au(bytes, at_end, parse_exss_directory);
+    return inspect_au(bytes, at_end, Scope::programme);
+}
+
+DtsAccessUnitResult inspect_exss_chain(Bytes bytes, bool at_end) noexcept {
+    return inspect_au(bytes, at_end, Scope::chain);
 }
 
 std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexcept {

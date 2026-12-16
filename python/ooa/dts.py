@@ -289,7 +289,7 @@ class DtsInfo:
     uhd_static_metadata: tuple[DtsUhdStaticMetadata, ...] = ()
     uhd_pbr: DtsUhdPbr | None = None
     core_padding_samples: int = 0  # Alignment at the output rate, included in sample_count.
-    exss_presentation: int | None = None  # Explicit ExSS 0 presentation index.
+    exss_presentation: int | None = None  # Explicit ExSS presentation index.
     exss_asset: int | None = None  # Lowest active logical ID, independent of descriptor order.
     exss_asset_mask: int | None = None  # For exss_mix, bit i denotes logical asset i.
     exss_drc: DtsExssDrc | None = None
@@ -538,6 +538,10 @@ class DtsReader:
     ExSS AUs. DtsInfo.exss_core_aus counts the contributing AUs.
     ABI 1.47 aligns XLL Core, HRA and multi-asset mixes at common Core
     boundaries. The frame covers 1..8 regular AUs, excluding preroll.
+    ABI 1.48 adds fixed heights and HD objects to grouped delivery.
+    Positions are updated at each physical interval. On a chain of ExSS
+    substreams, select the highest directory's presentation. Asset masks
+    use bit 8 * substream + local ID.
     ABI 1.18 reports native ADPCM/high-frequency VQ and clone support separately.
     native_96_24_v1 (ABI 1.19) requires X96 and delivers 88.2 or 96 kHz.
     native_es_v1 (ABI 1.19) requires XCh and delivers a separate back centre.
@@ -786,7 +790,8 @@ class DtsReader:
         In either input mode, supply earlier AUs in order before the first push or finish
         after creation or reset. The configured sample and byte offset refer to the first regular AU.
         For compatible Core and dual mono, prime through the final fragment.
-        XLL Core, HRA and mixed presentations (ABI 1.47) can start within a group.
+        XLL Core, HRA and mixed presentations (ABI 1.47), and native HD objects
+        and fixed heights (ABI 1.48), can start within a group.
         UHD objects (ABI 1.39) start at a sync AU. Supply physical packets in transmission
         order for PBR. Renderer smoothing, DRC and binaural history are separate.
         """

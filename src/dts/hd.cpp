@@ -73,15 +73,36 @@ void check_channel_sets(Fields& fields, Kind kind, std::size_t data_bytes) {
 // for the decoder, which owns the static ExSS mapping across packets.
 // Other mappings still permit NAVI and payload inspection.
 struct XllSpeakerMap {
-    unsigned mask{};
+    unsigned mask{}, groups{}, selected{};
+    std::array<unsigned, 4> speakers{};
     dts::xll::MappingPrefix previous{};
-    bool complete{true};
+    bool complete{true}, coefficients{};
 
-    void add(BitReader& bits, unsigned channels, const DtsXllFrame& frame, Bytes following) {
+    void add(BitReader& bits, unsigned channels, const DtsXllFrame& frame, Bytes following,
+             unsigned group, bool active) {
+        // Table 8-7 and §8.6.2.1. A replacement is local to this XLL
+        // frame. It never changes which ExSS assets enter the mixer.
+        if (group) {
+            groups |= 1u << group;
+            if (active) {
+                if (selected & (1u << group)) throw Failure{"exss_xll_replacement_conflict"};
+                selected |= 1u << group;
+            }
+        }
         if (!complete) return;
         const auto mapping = dts::xll::read_mapping(bits, channels, previous, frame, following);
-        complete = mapping && !(mask & mapping->speakers);
-        if (!complete) return;
+        if (!mapping) {
+            complete = false;
+            return;
+        }
+        coefficients |= mapping->coefficients;
+        if (group) {
+            auto& roles = speakers[group];
+            if (roles && roles != mapping->speakers) complete = false;
+            roles = mapping->speakers;
+        }
+        if (!active) return;
+        if (mask & mapping->speakers) complete = false;
         mask |= mapping->speakers;
         previous.add(*mapping, channels);
     }
@@ -100,7 +121,7 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
     auto offset = component.header_bytes;
     XllSpeakerMap mapping;
     unsigned band_sets{};
-    bool known = true;
+    bool known = true, selected_residual = false;
     for (unsigned i = 0; i < xll.channel_sets; ++i) {
         auto set = data.subspan(offset);
         Fields prefix{BitReader(set)};
@@ -111,15 +132,19 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
         Fields fields{BitReader(set.first(size - 2))};
         fields.skip(10);
         const auto channels = fields.read(4) + 1;
-        if (fields.read(channels) != (1U << channels) - 1) xll.has_core_residual = true;
+        const auto residual = fields.read(channels) != (1U << channels) - 1;
         fields.skip(5 + 5);
         const auto rate = dts_hd_sample_rates[fields.read(4)];
         // §8.3.1 defines the encoded count per band of the first channel set.
         if (i == 0 && rate <= 48000 && xll.samples_per_segment > 256)
             throw Failure{"xll_segment_samples"};
         fields.skip(2); // Sampling-frequency modifier.
-        if (fields.read(2)) fields.skip(1); // Active replacement set.
-        mapping.add(fields.bits, channels, xll, data.subspan(offset + size));
+        const auto group = fields.read(2);
+        const bool active = !group || fields.read(1);
+        xll.has_core_residual |= residual;
+        if (!active) xll.inactive_sets |= static_cast<std::uint16_t>(1u << i);
+        else selected_residual |= residual;
+        mapping.add(fields.bits, channels, xll, data.subspan(offset + size), group, active);
         // For higher rates the extra-band flag follows the speaker map.
         // The ExSS asset's maximum rate is not the coded band count.
         if (rate > 96000 && !mapping.complete) known = false;
@@ -136,7 +161,12 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
         }
         offset += size;
     }
-    if (mapping.complete) xll.direct_speaker_mask = mapping.mask;
+    // The direct replacement profile has one selected version per
+    // group and no matrix whose dimensions depend on alternatives.
+    if (mapping.complete && mapping.groups == mapping.selected && !(mapping.groups && mapping.coefficients)) {
+        xll.direct_speaker_mask = mapping.mask;
+        xll.has_core_residual = selected_residual;
+    }
     if (!known) {
         xll.bands = xll.band_rate = 0;
         return;
@@ -260,7 +290,10 @@ void read_static(Fields& fields, DtsHdFrame& frame) {
     frame.reference_clock = clocks[fields.read(2)];
     if (!frame.reference_clock) throw Failure{"exss_reference_clock"};
     frame.duration_samples = (fields.read(3) + 1) * 512;
-    if (fields.read(1)) fields.skip(36);
+    if (fields.read(1)) {
+        const auto high = fields.read(32);
+        frame.timecode = (std::uint64_t{high} << 4) | fields.read(4);
+    }
     frame.presentation_count = fields.read(3) + 1;
     frame.asset_count = fields.read(3) + 1;
     auto presentations = std::span(frame.presentations).first(frame.presentation_count);
@@ -446,9 +479,6 @@ DtsHdResult dts::parse_exss_directory(Bytes bytes) noexcept {
     DtsHdResult result;
     try {
         inspect(probe.frame, result.frame);
-        if (!result.frame.multiple_assets())
-            if (auto error = inspect_components(result.frame.assets[0], bytes); !error.empty())
-                return {DtsHdStatus::error, 0, error};
         result.status = DtsHdStatus::frame_ready;
         return result;
     } catch (const Failure& failure) {
@@ -458,7 +488,7 @@ DtsHdResult dts::parse_exss_directory(Bytes bytes) noexcept {
 
 DtsHdResult parse_dts_hd(Bytes bytes) noexcept {
     auto result = dts::parse_exss_directory(bytes);
-    if (result.status == DtsHdStatus::frame_ready && result.frame.multiple_assets())
+    if (result.status == DtsHdStatus::frame_ready)
         for (auto& asset : std::span(result.frame.assets).first(result.frame.asset_count))
             if (auto error = dts::inspect_components(asset, bytes); !error.empty())
                 return {DtsHdStatus::error, 0, error};

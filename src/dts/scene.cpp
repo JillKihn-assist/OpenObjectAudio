@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_scene.hpp>
 
+#include <limits>
 #include <utility>
 
 namespace ooa {
@@ -10,6 +11,8 @@ SceneFrameResult bind_dts_scene(const DtsPcmResult& pcm, std::uint64_t epoch, st
     if (pcm.pcm.size() != std::uint64_t{pcm.frames} * pcm.channels)
         return {FrameError::invalid_pcm_length, {}};
 
+    if (start_sample > std::numeric_limits<std::int64_t>::max() - pcm.frames)
+        return {FrameError::invalid_interval, {}};
     SceneFrameData data;
     data.info = {epoch, pcm.sample_rate, start_sample, pcm.frames, {}};
     data.planes.reserve(pcm.channels + pcm.objects.size());
@@ -36,6 +39,15 @@ SceneFrameResult bind_dts_scene(const DtsPcmResult& pcm, std::uint64_t epoch, st
         MonoObject object;
         object.signal = SignalId{id};
         object.initial = PhysicalRamp{start_sample, start_sample, state, state};
+        object.updates.reserve(source.updates.size());
+        for (const auto& update : source.updates) {
+            if (update.offset >= pcm.frames) return {FrameError::invalid_interval, {}};
+            const auto at = start_sample + update.offset;
+            const auto next = to_cartesian({-update.azimuth_degrees, update.elevation_degrees, 1.0});
+            if (!next) return {FrameError::invalid_motion, {}};
+            const ObjectState target{*next, 1.0};
+            object.updates.emplace_back(PhysicalRamp{at, at, target, target});
+        }
         data.planes.push_back({object.signal, source.pcm});
         data.elements.push_back({ElementId{id}, std::move(object)});
     }

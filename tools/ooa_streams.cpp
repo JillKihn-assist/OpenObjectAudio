@@ -335,6 +335,7 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
     if (!au.has_hd()) return;
     const auto& hd = au.hd;
     std::cout << R"(,"exss_bytes":)" << hd.byte_count;
+    if (hd.timecode) std::cout << R"(,"exss_timecode":)" << *hd.timecode;
     if (hd.static_fields) {
         std::cout << R"(,"exss_clock_hz":)" << hd.reference_clock
                   << R"(,"exss_ticks":)" << hd.duration_samples << R"(,"presentations":[)";
@@ -400,6 +401,9 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
         }
         const auto& xll = asset.xll;
         if (xll.navi_bytes) {
+            if (xll.inactive_sets)
+                std::cout << R"(,"xll_channel_sets":)" << xll.channel_sets
+                          << R"(,"xll_inactive_sets":)" << xll.inactive_sets;
             if (xll.bands > 1)
                 std::cout << R"(,"xll_bands":)" << xll.bands << R"(,"xll_band_rate":)" << xll.band_rate;
             if (asset.one_to_one && xll.direct_speaker_mask)
@@ -830,8 +834,14 @@ void inspect(Input& input, std::string_view format) {
     while (input.next()) {
         std::size_t bytes{};
         if (format == "dts") {
-            const auto au = input.parse(inspect_dts_access_unit);
+            auto au = input.parse(dts::inspect_exss_chain);
             bytes = au.consumed_bytes;
+            if (au.hd.multiple_assets()) {
+                const auto exss = input.view().subspan(au.exss_offset, au.hd.byte_count);
+                for (auto& asset : std::span(au.hd.assets).first(au.hd.asset_count))
+                    if (const auto error = dts::inspect_components(asset, exss); !error.empty())
+                        fail(input.offset + au.exss_offset + asset.byte_offset, error);
+            }
             std::cout << R"({"offset":)" << input.offset;
             print_dts(au, input.view().first(bytes));
         } else if (format == "dts-uhd") {
@@ -1175,7 +1185,10 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     unsigned drc_assets{}, drc_rev2{}, drc_custom{};
     unsigned xll_assets{}, core_mask{}, muted_mask{}, fade_in_mask{};
     while (input.next()) {
-        const auto size = input.parse(dts::inspect_programmes).consumed_bytes;
+        auto inspect = dts::inspect_programmes;
+        if constexpr (requires { decoder.selection(); })
+            if (decoder.selection().presentation) inspect = dts::inspect_exss_chain;
+        const auto size = input.parse(inspect).consumed_bytes;
         const auto au = input.view().first(size);
         if constexpr (requires { decoder.pending_core_aus(); })
             if (!decoder.pending_core_aus()) core_origin = input.offset;
@@ -1224,7 +1237,10 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         } else if (rate != block.sample_rate || roles != block.speakers) {
             fail(input.offset, "PCM format changed");
         } else if (profile != block.profile) profile = DtsPcmProfile::unknown;
-        if (block.standard_heights) ++heights;
+        if (block.standard_heights) {
+            if constexpr (requires { decoder.exss_core_aus(); }) heights += std::max(1u, decoder.exss_core_aus());
+            else ++heights;
+        }
         if constexpr (requires { decoder.grouped_fallback_aus(); }) {
             fallbacks += decoder.exss_core_aus() > 1 ? decoder.grouped_fallback_aus() : block.compatibility_fallback;
         } else if (block.compatibility_fallback) ++fallbacks;

@@ -46,6 +46,9 @@ public:
                 if (packet.unit.has_core()) frame.bytes = Bytes(packet.bytes).first(frame.frame_bytes);
                 auto pcm = interval(packet.unit, packet.bytes, index_ < primed_);
                 if (!pcm) {
+                    // A physical AU's local offset cannot be applied to
+                    // the group origin, especially after partial preroll.
+                    pcm.error_offset = 0;
                     output = std::move(pcm);
                     break;
                 }
