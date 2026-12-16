@@ -20,11 +20,17 @@
 namespace {
 // Count only the calling thread. The producer can allocate while a read runs.
 thread_local std::size_t allocations{}, releases{};
+
+// The host creates its handle with nothrow new. Route both allocation
+// forms through the same counter and the allocator paired with free.
+void* allocate(std::size_t size) noexcept {
+    ++allocations;
+    return std::malloc(size ? size : 1);
+}
 }
 
 void* operator new(std::size_t size) {
-    ++allocations;
-    if (auto* p = std::malloc(size ? size : 1)) return p;
+    if (auto* p = allocate(size)) return p;
     throw std::bad_alloc();
 }
 void operator delete(void* p) noexcept {
@@ -32,7 +38,11 @@ void operator delete(void* p) noexcept {
     std::free(p);
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return allocate(size); }
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept { return allocate(size); }
 void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
 void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
 
