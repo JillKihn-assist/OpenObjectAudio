@@ -14,7 +14,7 @@ from dts_ace_mp4 import pair, track as ace_track
 from dts_express_container import express
 from dts_hd_mp4_cli import hd as core_track
 from dts_mp4_fixture import mp4, pcm_track, track
-from fixtures.dts_embedded import embedded, packet, split
+from fixtures.dts_embedded import core_parts, embedded, multiplex, packet, split, split_core
 from truehd_eight import surround
 from truehd_probe import stereo
 from truehd_render_clock import stream
@@ -40,7 +40,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
-    def carrier(self, name, data, *opts):
+    def carrier(self, name, data, *opts, physical_aus=None):
         source = self.root / 'raw.bin'
         source.write_bytes(data)
         direct = self.root / 'direct.iec'
@@ -64,7 +64,9 @@ class Delivery(unittest.TestCase):
         actual = report['input']
         self.assertEqual(actual['periods'], info['bursts'])
         self.assertEqual(actual['carrier_frames'], count)
-        for key in ('format', 'bytes', 'access_units', 'carrier_rate_hz', 'carrier_channels'):
+        # Extracting compatible Core may consume several ExSS AUs per period.
+        self.assertEqual(info['access_units'], actual['access_units'] if physical_aus is None else physical_aus)
+        for key in ('format', 'bytes', 'carrier_rate_hz', 'carrier_channels'):
             self.assertEqual(actual[key], info[key])
         return direct, actual
 
@@ -325,6 +327,51 @@ class Delivery(unittest.TestCase):
                      packet([a[:10]]), packet([a], rate=44100)):
             self.reject_pack('dts-compatible', both + data, *opts)
         self.reject_pack('dts-compatible', both, '--presentation', '2')
+
+    def test_compatible_spans(self):
+        opts = ('--presentation', '0')
+        a, b, c = core_track(self.root / 'core-span-1024.dts').samples
+        longer = core_track(self.root / 'core-span-2048.dts').samples[0]
+        first, last = split_core(a, 2, cuts=(4,))
+        middle = split_core(longer, 4, cuts=(8, 64, 320), inherit=True)
+        source = first + last + b''.join(middle) + b''.join(split_core(c, 2))
+        ref, _ = self.carrier('dts', a + longer + c)
+        expected = ref.read_bytes()
+        path, actual = self.carrier('dts-compatible', source, *opts, physical_aus=8)
+        self.assertEqual((actual['periods'], actual['carrier_frames']), (3, 4096))
+        self.assertEqual(path.read_bytes(), expected)
+
+        # The first programme mixes both assets, yet declares only asset 1
+        # as compatible. The wire order reverses between the two pieces.
+        # Split inside the coded bands so both halves differ by programme.
+        parts = tuple(zip(core_parts(a, 2, cuts=(64,)), core_parts(b, 2, cuts=(64,))))
+
+        def together(i, link):
+            return multiplex(parts[i], order=(i, 1 - i), masks=(3, 1), links=(link, 0))
+
+        data = together(0, 1) + together(1, 1)
+        for index, core in enumerate((b, a)):
+            path, actual = self.carrier('dts-compatible', data, '--presentation', str(index), physical_aus=2)
+            self.assertEqual(actual['access_units'], 1)
+            chosen = path.read_bytes()
+            ref, _ = self.carrier('dts', core)
+            self.assertEqual(chosen, ref.read_bytes())
+        self.reject_pack('dts-compatible', together(0, 1) + together(1, 0), *opts)
+        for broken in (first, last, first + first, first + a, source + first):
+            self.reject_pack('dts-compatible', broken, *opts)
+        # IEC 61937 types I–III have no period for a 4096-sample frame.
+        wide = core_track(self.root / 'core-span-4096.dts').samples[0]
+        self.reject_pack('dts-compatible', b''.join(split_core(wide, 8)), *opts)
+        # Table 5-5 SFREQ=12. Eight 512-tick AUs at 48 kHz also describe
+        # a type III frame of 2048 samples on a 24 kHz Core clock.
+        low_rate = bytearray(longer)
+        low_rate[8] &= ~4
+        data = b''.join(split_core(low_rate, 8, rate=24000))
+        ref, _ = self.carrier('dts', low_rate)
+        expected = ref.read_bytes()
+        path, actual = self.carrier('dts-compatible', data, *opts, physical_aus=8)
+        self.assertEqual((actual['carrier_rate_hz'], actual['carrier_frames']), (24000, 2048))
+        self.assertEqual(path.read_bytes(), expected)
 
     def test_type_iv_sequence(self):
         # Pc = 0x411 can mean 512 ticks over eight lanes or 2048

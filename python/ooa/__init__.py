@@ -521,6 +521,10 @@ class Library:
         """Whether the native ExSS mixer can buffer delayed XLL assets."""
         return self._dts_capability(45, DTS_NATIVE_CORE)
 
+    def can_decode_dts_exss_core_span(self) -> bool:
+        """Whether native Core readers can reassemble a frame spanning several ExSS AUs."""
+        return self._dts_capability(46, DTS_NATIVE_CORE)
+
     def _dts_uhd_capability(self, minor: int, flag: int) -> bool:
         return self.abi >= (1, minor) and bool(self._capability(
             FEATURES.index("dts_uhd_objects"), required_flags=flag).supported)
@@ -690,6 +694,7 @@ class Library:
                 "dts_native_exss_mix": self.can_decode_dts_native_exss_mix(),
                 "dts_exss_mix_drc": self.can_set_dts_exss_mix_drc(),
                 "dts_exss_mix_xll": self.can_decode_dts_exss_mix_xll(),
+                "dts_exss_core_span": self.can_decode_dts_exss_core_span(),
                 "dts_native_ace": self.can_decode_dts_native_ace(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
@@ -767,7 +772,8 @@ class Library:
         UHD XLL peak bit rate buffering and decoder preroll (1.39),
         embedded Express stereo mixes (1.40), dual mono and Core termination (1.41),
         native ExSS 0 programme selection (1.42), multi-asset mixing (1.43),
-        pre-mix dynamic range control (1.44) and delayed XLL assets in mixes (1.45).
+        pre-mix dynamic range control (1.44), delayed XLL assets in mixes (1.45)
+        and embedded Core frames spanning several ExSS AUs (1.46).
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

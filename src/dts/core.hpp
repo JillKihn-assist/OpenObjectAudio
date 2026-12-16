@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core_lfe.hpp"
+#include "core_span.hpp"
 #include "core_subbands.hpp"
 #include "core_synthesis.hpp"
 #include "xll_bed.hpp"
@@ -18,6 +19,8 @@ public:
                          std::optional<unsigned> presentation = {})
         : output_(output), selection_{presentation}, subbands_(coding) {}
     const ExssSelection& selection() const noexcept { return selection_; }
+    unsigned pending_core_aus() const noexcept { return span_.count(); }
+    unsigned exss_core_aus() const noexcept { return core_aus_; }
     const DtsDrc& drc() const noexcept { return drc_; }
     std::optional<unsigned> es_downmix_index() const noexcept { return es_downmix_index_; }
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
@@ -30,6 +33,9 @@ public:
 private:
     Output output_;
     ExssSelection selection_;
+    CoreSpan span_;
+    unsigned core_aus_{};
+    bool priming_span_{};
     DtsDrc drc_{};
     std::optional<unsigned> es_downmix_index_;
     CoreSubbands subbands_;

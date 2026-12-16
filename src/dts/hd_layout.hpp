@@ -26,6 +26,7 @@ inline std::optional<unsigned> exss_samples(unsigned duration, unsigned clock, u
 
 struct HdLayout {
     unsigned clock{}, duration{}, channels{}, groups{}, rate{}, bits{};
+    bool operator==(const HdLayout&) const = default;
 
     std::string_view configure(const DtsHdFrame& frame, const DtsHdAsset& asset) noexcept;
 

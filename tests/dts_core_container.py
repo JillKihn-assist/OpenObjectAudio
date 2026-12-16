@@ -13,7 +13,7 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
 from dts_express_container import movie, mkv_entry
-from fixtures.dts_embedded import embedded, split
+from fixtures.dts_embedded import asset, core_parts, embedded, multiplex, split, split_core
 
 CORE = "--dts-native-core"
 MONO = ["--dts-native-mono-a", "--dts-native-mono-b"]
@@ -45,6 +45,170 @@ class CoreContainer(unittest.TestCase):
         schedule.write_text("".join(f"{a} {n}\n" for a, n in cuts), encoding="ascii")
         got = self.render(path, mode, *options, "--ranges", schedule, "--interval", "256", ears=ears)
         self.assertEqual(got, b"".join(clip(expected, a, a + n, 2) for a, n in cuts))
+
+    def check_spans(self, src, units, distances, *options, offsets=None, mode=CORE):
+        frames = [f for f in self.invoke("inspect", src, mode, *options) if f["type"] == "frame"]
+        self.assertEqual(len(frames), len(distances))
+        index = byte = 0
+        for frame, distance in zip(frames, distances):
+            size = sum(map(len, units[index:index + distance]))
+            start = byte if offsets is None else offsets[index]
+            self.assertEqual((frame["au"], frame["exss_core_aus"], frame["source_byte"],
+                              frame["access_unit_bytes"], frame["start_sample"], frame["sample_count"]),
+                             (index, distance, start, size, index * 512, distance * 512))
+            index += distance
+            byte += size
+        self.assertEqual(index, len(units))
+        return frames
+
+    def test_variable_core_spans(self):
+        # Each group starts with just the sync word. Its remaining fragments
+        # inherit the ExSS fields and finish both the header and the audio.
+        distances = (2, 8, 4)
+        original = self.root / "variable.dts"
+        src = self.root / "variable-exss.dts"
+        cores = [hd(self.root / f"core-span-{512 * n}.dts").samples[i] for i, n in enumerate(distances)]
+        units = []
+        for core, n in zip(cores, distances):
+            cuts = (4, *range(256, len(core), 128))
+            units.extend(split_core(core, n, cuts=cuts, inherit=True))
+        original.write_bytes(b"".join(cores))
+        src.write_bytes(b"".join(units))
+        self.check_spans(src, units, distances)
+        if self.caps["dts_native_core_seek"]:
+            expected = self.render(original, CORE)
+            self.assertEqual(len(expected), sum(distances) * 512 * 8)
+            self.assertTrue(any(expected))
+            self.assertTrue(self.render(src, CORE) == expected)
+            self.ranges(src, CORE, expected, 1024)
+        if self.caps["dts_native_core_binaural_seek"]:
+            expected = self.render(original, CORE, ears=True)
+            self.assertTrue(self.render(src, CORE, ears=True) == expected)
+            self.ranges(src, CORE, expected, 5120, ears=True)
+
+    def test_split_dual_mono_header(self):
+        # AMODE 1 (A+B) occurs in the continuation. The ExSS directory
+        # declares two encoded signals without an L/R speaker assignment.
+        cores = hd(self.root / "core-span-1024.dts").samples
+        dual = [c[:8] + bytes([(c[8] & 0x3f) | 0x40]) + c[9:] for c in cores]
+        raw, src = self.root / "dual-span.dts", self.root / "dual-span.mkv"
+        raw.write_bytes(b"".join(dual))
+        units = tuple(u for c in dual for u in split_core(c, 2, cuts=(4,), speaker_mask=False))
+        src.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, units, 0, "ebml", 64)]))
+        track, = self.invoke("tracks", src)
+        self.assertTrue(track["codec_supported"], track)
+        self.assertEqual((track["channels"], track["dts_mono_options"]), (1, MONO))
+        for option in MONO:
+            self.check_spans(src, units, (2, 2, 2), mode=option)
+            if self.caps["dts_native_core_seek"]:
+                expected = self.render(raw, option)
+                self.assertTrue(self.render(src, option) == expected)
+                self.ranges(src, option, expected, 1024)
+
+    def test_split_core_clock_in_ma(self):
+        # Construction 21. Only the 48 kHz Core is selected. Its AMODE
+        # and sample rate are in the second fragment, after the first XLL.
+        original = self.root / "core-span-1024.dts"
+        extensions = iter(hd(self.root / "ma-192000.dts", repeat=2).samples)
+        units = []
+        for core in hd(original).samples:
+            for i, piece in enumerate((core[:4], core[4:])):
+                part = asset(piece, kind=21, rate=192000, extra=split(next(extensions))[1],
+                             sync=not i, distance=2)
+                units.append(multiplex((part,), order=(0,), masks=(1,), links=(0,)))
+        edits = ((490, 640), (1530, 1330))
+        config = pack(">IIIBIHB", 192000, 0, 0, 24, 2 << 30 | 21 << 25 | 31 << 18, 2, 0)
+        track = Track(tuple(units), 512, 192000, config, 48000, edits, fourcc=b"dtsh")
+        src = self.root / "core-clock.mp4"
+        data, offsets = movie(track, movie_clock=48000, fragmented=True, fragment_size=3)
+        src.write_bytes(data)
+        report, = self.invoke("tracks", src)
+        self.assertEqual((report["sample_rate"], report["dts_profile_option"]), (48000, CORE))
+        self.check_spans(src, units, (2, 2, 2), offsets=offsets[0])
+        if self.caps["dts_native_core_seek"]:
+            full = self.render(original, CORE)
+            expected = b"".join(clip(full, a, a + n, 2) for a, n in edits)
+            self.assertTrue(self.render(src, CORE) == expected)
+            self.ranges(src, CORE, expected, 640)
+
+    def test_laced_core_spans(self):
+        original = self.root / "core-span-2048.dts"
+        units = tuple(u for core in hd(original).samples for u in split_core(core, 4))
+        # Three AUs per lace, four per Core. Both Block cuts lie inside
+        # the middle Core, which retains its first and last 256 samples.
+        laces = [b"".join(units[i:i + 3]) for i in range(0, len(units), 3)]
+        src = self.root / "spans.mkv"
+        for mode in ("xiph", "fixed", "ebml"):
+            with self.subTest(lacing=mode):
+                src.write_bytes(matroska_tracks([mkv_entry(2)],
+                                [(1, 0, laces[:2], 16_000_000, mode, 64),
+                                 (1, 64, laces[2:], -16_000_000, mode, 64)]))
+                track, = self.invoke("tracks", src)
+                self.assertTrue(track["codec_supported"], track)
+                self.assertEqual((track["dts_profile_option"], track["exss_core_aus"]), (CORE, 4))
+                frames = self.check_spans(src, units, (4, 4, 4))
+                self.assertEqual([(f["packet"], f["packet_offset"]) for f in frames],
+                                 [(0, 0), (1, len(units[3])), (2, len(units[6]) + len(units[7]))])
+                if self.caps["dts_native_core_seek"]:
+                    plain = self.render(original, CORE)
+                    expected = clip(plain, 0, 2304, 2) + clip(plain, 3840, 6144, 2)
+                    self.assertTrue(self.render(src, CORE) == expected)
+                    self.ranges(src, CORE, expected, 2304)
+
+    def test_core_spans_across_movie_edits(self):
+        # One programme has four fragments per frame and the other has
+        # twelve full frames. Alternate physical order at every AU.
+        long = self.root / "core-span-2048.dts"
+        parts = [part for core in hd(long).samples for part in core_parts(core, 4)]
+        other = hd(self.root / "core-varying.dts", repeat=4).samples
+        short = self.root / "short.dts"
+        short.write_bytes(b"".join(other))
+        units = tuple(multiplex((asset(core), part), order=(i % 2, 1 - i % 2), masks=(2, 1), links=(1, 0))
+                      for i, (core, part) in enumerate(zip(other, parts)))
+        edits = ((488, 662), (1961, 562), (4781, 954))
+        config = pack(">IIIBIHB", 48000, 0, 0, 24, 19 << 25 | 31 << 18, 2, 0x80)
+        track = Track(units, 512, 48000, config, 48000, edits, fourcc=b"dtsh")
+        src = self.root / "spans.mp4"
+        for frag in (False, True):
+            # Separate mdats in a flat movie and one mdat per moof in a
+            # fragmented movie. Neither stores a complete Core contiguously.
+            data, offsets = movie(pcm_track(), track, movie_clock=48000, fragmented=frag,
+                                  fragment_size=3, separate_mdats=not frag)
+            src.write_bytes(data)
+            programmes = self.invoke("tracks", src)[1]["dts_presentations"]
+            for i, (original, distance) in enumerate(((long, 4), (short, 1))):
+                with self.subTest(fragmented=frag, distance=distance):
+                    entry = programmes[i]
+                    self.assertTrue(entry["codec_supported"], entry)
+                    self.assertEqual((entry["asset_index"], entry["dts_profile_option"]), (1 - i, CORE))
+                    opts = ("--stream", "1", "--presentation", str(i))
+                    counts = (distance,) * (len(units) // distance)
+                    frames = self.check_spans(src, units, counts, *opts, offsets=offsets[1])
+                    self.assertEqual([(f["packet"], f["packet_position"], f["exss_asset"]) for f in frames],
+                                     [(k, offsets[1][k], 1 - i) for k in range(0, len(units), distance)])
+                    if self.caps["dts_native_core_seek"]:
+                        plain = self.render(original, CORE)
+                        expected = b"".join(clip(plain, a, a + n, 2) for a, n in edits)
+                        self.assertTrue(self.render(src, CORE, *opts) == expected)
+                        self.ranges(src, CORE, expected, edits[0][1], *opts)
+
+        # The first split Core ends four bytes short of FSIZE. Both sample
+        # tables and the other programme remain complete across the moof.
+        bad_core = hd(long).samples[0][:-4]
+        bad_parts = core_parts(bad_core, 4, cuts=(128, 256, 384))
+        prefix = tuple(multiplex((asset(c), part), order=(0, 1), masks=(2, 1), links=(1, 0))
+                       for c, part in zip(other, bad_parts))
+        track = Track(prefix, 512, 48000, config, fourcc=b"dtsh")
+        data, offsets = movie(track, fragmented=True, fragment_size=3)
+        src.write_bytes(data)
+        entry, = self.invoke("tracks", src)
+        self.assertEqual([p["codec_supported"] for p in entry["dts_presentations"]], [False, True])
+        rejected = subprocess.run([cli, "inspect", src, CORE, "--presentation", "0"],
+                                  capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+        error, = (json.loads(line) for line in rejected.stderr.splitlines() if line.startswith("{"))
+        self.assertEqual((error["status"], error["au"], error["byte"], error["sample"]),
+                         (-7, 3, offsets[0][3], 0))
 
     def test_programmes_and_partial_windows(self):
         raw = self.root / "core-dual.dts"

@@ -179,8 +179,9 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     auto leading = options.xll_start.units;
     if (hd) {
         if (hd->container().matroska()) packets.emplace(source, true);
+        bool pending{};
         for (;;) {
-            const auto unit = hd->next();
+            const auto unit = hd->next(pending);
             if (unit.empty()) break;
             if (!index) create(hd->sample_rate());
             if (packets && !hd->packet_offset()) packets->add(hd->container().packet_position(), hd->packet());
@@ -189,7 +190,10 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
                 --leading;
                 continue;
             }
-            if (index->append(hd->source_offset(), unit).sample_count != hd->current_frames())
+            const auto samples = index->append(hd->source_offset(), unit).sample_count;
+            pending = samples == 0;
+            if (pending) continue;
+            if (samples != hd->current_frames())
                 throw std::runtime_error("decoded DTS-HD frame disagrees with track clock");
             for (auto slice : hd->windows()) {
                 // Container windows are absolute. The index starts at the
@@ -205,15 +209,21 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
         for (;;) {
             const auto packet = raw.next();
             if (packet.unit.empty()) break;
-            if (!index) create(dts_hd_unit(packet.unit, options.exss_presentation).output_rate(options.hd->kind));
+            if (!index) {
+                const auto unit = dts_hd_unit(packet.unit, options.exss_presentation);
+                create(unit.needs_core_clock(options.hd->kind)
+                           ? first_core_format(input, {}, options.exss_presentation).rate
+                           : unit.output_rate(options.hd->kind));
+            }
             if (leading) {
                 index->preroll(packet.byte_offset, packet.unit);
                 --leading;
             } else index->append(packet.byte_offset, packet.unit);
         }
     }
-    if (!index || !index->decoded_frames()) throw std::runtime_error("DTS-HD input produced no frames");
+    if (!index) throw std::runtime_error("DTS-HD input produced no frames");
     index->finish();
+    if (!index->decoded_frames()) throw std::runtime_error("DTS-HD input produced no frames");
     export_ranges(*index, source, schedule, packets ? &*packets : nullptr, windows, nullptr, hd, options, target,
                   filters, wave, report);
 }

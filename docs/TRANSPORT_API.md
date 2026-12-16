@@ -29,7 +29,7 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 | --- | --- | --- |
 | `OOA_TRANSPORT_AC3` | 单帧 AC-3，或每个子流各六个音频块的 E-AC-3。短帧组合要求主子流块数一致，并从同步边界开始。支持 32、44.1、48 kHz。 | 双通道。AC-3 为源采样率、1,536 帧，E-AC-3 为源采样率的 4 倍、6,144 帧。 |
 | `OOA_TRANSPORT_DTS_CORE` | 一个正常 DTS core 帧，含 512、1,024 或 2,048 个采样。支持 14/16 位和两种字节序。 | 双通道，沿用源采样率和帧长。 |
-| `create_dts_compatible` | ABI 1.4。完整 DTS AU，按节目编号选择兼容 Core。 | 双通道，沿用 Core 的时钟和帧长。 |
+| `create_dts_compatible` | ABI 1.4。每次提交一个完整 DTS AU，按节目编号选择兼容 Core。 | 双通道，每个完整 Core 帧对应一个周期。分片等待期间返回零个周期。 |
 | `OOA_TRANSPORT_DTS_HD` | Core 与 ExSS 0、ExSS 内嵌 Core，或实验性的独立 XLL / LBR。512 或 1,024 个基础时钟刻度。 | 八通道，2,048 或 4,096 帧。 |
 | `OOA_TRANSPORT_DTS_HD_2CH` | ABI 1.2。相同的 AU 格式，另支持 2,048 和 4,096 个刻度。 | 双通道，2,048 至 16,384 帧。 |
 | `create_dts_uhd` | ABI 1.3。完整混音或通用混合的一个物理 AU，首帧须同步。 | 实验性 Type IV profile 1，双通道或八通道，每个 AU 传输 1、2、4 或 8 个周期。 |
@@ -52,11 +52,17 @@ ooa_streams pack dts-compatible movie.mkv core.iec --coded-stream 1 --presentati
 ooa_hdmi --inspect core.iec
 ```
 
-`--coded-stream` 选容器轨道，`--presentation` 选轨道内的节目。`ooa_streams inspect dts` 在静态目录的 `presentations[].compatible_core` 中列出兼容 Core 的子流和资产编号。内嵌 Core 所在资产的 `core_sync_present` 和 `core_component_bytes` 给出同步状态与组件长度。
+`--coded-stream` 选容器轨道，`--presentation` 选轨道内的节目。`ooa_streams inspect dts` 在静态目录的 `presentations[].compatible_core` 中列出兼容 Core 的子流和资产编号。内嵌 Core 所在资产的 `core_sync_present` 和 `core_component_bytes` 给出同步状态与组件长度。首片的 `core_sync_distance` 为 1、2、4 或 8，续片为 0。
 
-输出报告 `format=dts`、`core_presentation` 和实际载波时钟。带独立 Core 子流的输入取原 Core 帧。ExSS 内嵌 Core 从组件边界取出，副本的同步字恢复为 `0x7ffe8001`。需保留扩展时，使用下节的完整 Type IV 载波。
+带独立 Core 子流的输入取原 Core 帧。ExSS 内嵌 Core 按 [TS 102 114 §7.5.3.4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=114) 的同步距离和每个 AU 声明的组件长度重组。同一帧的各片必须指向同一逻辑资产。收到最后一片时，工作线程核对 Core 帧长和 ExSS 总时长，恢复副本的同步字 `0x7ffe8001`，按完整 Core 帧的样本数选择 IEC 类型 I、II 或 III。C++ 单次函数 `pack_iec61937_dts_compatible` 只接受一个 AU 内的完整 Core。
 
-当节目缺少可用的兼容 Core、内嵌 Core 未同步、组件长度与帧长冲突或超出周期容量时，返回 `OOA_TRANSPORT_REJECTED`。[外部测试](../tests/dts_core_reference.py)将 30 条 FFmpeg 编码的 Core 流嵌入 ExSS，20 条在 512 样本周期内可容纳，提取后的 655,360 个 IEC 字节与 FFmpeg 9.1 直接封装原 Core 的结果相同。其余 10 条超出每周期 2,032 字节的载荷上限。
+输出报告 `format=dts`、`core_presentation` 和实际载波时钟。`access_units` 统计输入的物理 AU，`bursts` 统计完整输出周期。例如，48 kHz 的 2,048 样本 Core 分布在四个各含 512 刻度的 48 kHz ExSS AU 中，前面三次 `push` 返回 `OOA_TRANSPORT_OK` 和 `burst_count=0`，第四次返回一个类型 III 周期。此时 `ooa_hdmi --inspect` 从载波中读到一个完整的 Core AU。
+
+节目缺少兼容 Core、分片中断、长度或时钟冲突、周期超出支持范围时，返回 `OOA_TRANSPORT_REJECTED`。例如，4,096 样本 Core 超出类型 I 至 III 的周期范围。接收分片期间遇到流末尾时，`finish` 以输入总字节数报告截断位置。`reset` 丢弃已保存的分片，保留选择的节目编号。
+
+[载波测试](../tests/transport_cli.py)把跨 AU 的 Core 与直接封装同一完整帧的结果逐字节对照，覆盖同步距离 2、4、8 和资产换序。[外部对照程序](../tests/dts_core_reference.py)将 1,024 和 2,048 样本的自写 Core 各三帧拆为 6 和 12 个 AU，提取的 36,864 个载波字节与 FFmpeg 9.1 `spdif` 直接封装完整帧的结果一致。
+
+[外部测试](../tests/dts_core_reference.py)将 30 条 FFmpeg 编码的 Core 流嵌入 ExSS，20 条在 512 样本周期内可容纳，提取后的 655,360 个 IEC 字节与 FFmpeg 9.1 直接封装原 Core 的结果相同。其余 10 条超出每周期 2,032 字节的载荷上限。
 
 ## DTS-HD Type IV
 
@@ -69,7 +75,7 @@ ooa_hdmi --inspect core.iec
 | 2,048 | 8,192 | — | `0x0411` / 32,732 |
 | 4,096 | 16,384 | — | `0x0511` / 65,500 |
 
-带独立 Core 子流的 AU 从正常的大端 16 位 Core 帧开始，按需填零到 32 位边界，随后是一个 ExSS 0。封装器按 Core 的基础采样率和样本数计算周期，并核对 ExSS 时长。[内嵌 Core](formats/dts.md#exss-内嵌-core) 的整个 ExSS 作为载荷传输，保留原同步字。无 Core 的独立 ExSS 0 需要首包声明参考时钟和时长，各资产限独立 XLL 或 LBR。省略静态字段的包沿用最近一次有效声明。相关字段见 [ETSI TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=98)。
+带独立 Core 子流的 AU 从正常的大端 16 位 Core 帧开始，按需填零到 32 位边界，随后是一个 ExSS 0。封装器按 Core 的基础采样率和样本数计算周期，并核对 ExSS 时长。Type IV 的[内嵌 Core](formats/dts.md#exss-内嵌-core)要求每个 AU 携带完整 Core 帧，整个 ExSS 作为载荷传输，保留原同步字。无 Core 的独立 ExSS 0 需要首包声明参考时钟和时长，各资产限独立 XLL 或 LBR。省略静态字段的包沿用最近一次有效声明。相关字段见 [ETSI TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=98)。
 
 例如 48 kHz 的 Express 扩展帧用 32 kHz 参考时钟计时。4,096 个刻度对应 6,144 个节目样本，双通道载波以 128 kHz 交付 16,384 帧，三者都是 128 ms。超出所选载波容量时，整个 AU 返回 `OOA_TRANSPORT_REJECTED`。变更载波通道数需另建句柄。两种封装均保留跨包 XLL 的原始发送顺序。
 
@@ -99,7 +105,7 @@ build/ooa_hdmi --inspect track.iec
 ## 调用和生命周期
 
 1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`，1.4 追加 `create_dts_compatible`。协商失败时输出表保持原值。
-2. 用 `create` 创建句柄。一个工作线程依次调用 `push` 和 `finish`。成功的 `push` 消费整个 AU。AC-3、E-AC-3、DTS Core 和 DTS-HD 每次返回一个周期。DTS-UHD 通过 `push_sequence` 提交，其他格式也可使用此函数。TrueHD MAT 每次返回零到两个周期，即使为零也应提交下一个 AU。
+2. 用对应的构造函数创建句柄。一个工作线程依次调用 `push` 和 `finish`。成功的 `push` 消费整个 AU。AC-3、E-AC-3、独立 DTS Core 和 DTS-HD Type IV 每次返回一个周期。提取兼容 Core 时每次返回零或一个周期，TrueHD MAT 每次返回零到两个周期。返回零个周期时继续提交下一个 AU。DTS-UHD 通过 `push_sequence` 提交，其他格式也可使用此函数。
 3. 按顺序消费 `bursts[0 .. burst_count)`。宿主持有结果结构，`bytes` 和 `error` 指向库内存，借用至同一句柄下一次 `push`、`push_sequence`、`finish`、`reset` 或 `destroy`。跨调用保存或异步交付前复制所需内容。
 4. 流结束时调用一次 `finish`。TrueHD MAT 会填充并返回尚未发出的最后一个周期，空的 TrueHD 流会被拒绝。成功后重复调用返回零个周期。此时继续 `push` 需要先 `reset`。
 5. `reset` 保留格式和队列容量，丢弃待输出数据，重置时钟、ExSS 历史和输入字节位置。卸载库之前用创建句柄的函数表调用 `destroy`。

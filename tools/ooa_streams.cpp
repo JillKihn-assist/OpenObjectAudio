@@ -382,7 +382,8 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
         for (const auto& component : std::span(asset.components).first(asset.component_count)) {
             if (component.kind == DtsHdComponentKind::core) {
                 std::cout << R"(,"core_component_bytes":)" << component.byte_count
-                          << R"(,"core_sync_present":)" << component.sync_present;
+                          << R"(,"core_sync_present":)" << component.sync_present
+                          << R"(,"core_sync_distance":)" << component.sync_distance;
                 continue;
             }
             if (component.kind == DtsHdComponentKind::lbr) {
@@ -1169,11 +1170,20 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     std::vector<SpeakerRole> roles;
     unsigned rate{};
     std::uint64_t frames{}, units{}, fallbacks{}, heights{}, warmed{}, xll_muted{}, xll_faded{};
+    std::uint64_t core_frames{}, core_origin{};
+    unsigned max_core_aus{};
     unsigned drc_assets{}, drc_rev2{}, drc_custom{};
     unsigned xll_assets{}, core_mask{}, muted_mask{}, fade_in_mask{};
     while (input.next()) {
         const auto size = input.parse(dts::inspect_programmes).consumed_bytes;
         const auto au = input.view().first(size);
+        if constexpr (requires { decoder.pending_core_aus(); })
+            if (!decoder.pending_core_aus()) core_origin = input.offset;
+        const auto error_origin = [&] {
+            if constexpr (requires { decoder.pending_core_aus(); })
+                if (!decoder.pending_core_aus()) return core_origin;
+            return input.offset;
+        };
         const bool warming = warmed < preroll.value_or(0);
         if (warming) {
             std::string_view error;
@@ -1181,13 +1191,21 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             else if constexpr (std::is_same_v<Decoder, DtsDecoder>) error = decoder.preroll(au).error;
             else if constexpr (requires { decoder.decode(au, true); }) error = decoder.decode(au, true).error;
             else error = decoder.decode(au).error;
-            if (!error.empty()) fail(input.offset, error);
+            if (!error.empty()) fail(error_origin(), error);
             ++warmed;
             input.advance(size);
             continue;
         }
         auto block = decoder.decode(au);
-        if (!block) fail(input.offset, block.error);
+        if constexpr (requires { decoder.pending_core_aus(); }) {
+            if (decoder.pending_core_aus() && block.error.empty()) {
+                input.advance(size);
+                continue;
+            }
+            max_core_aus = std::max(max_core_aus, decoder.exss_core_aus());
+            ++core_frames;
+        }
+        if (!block) fail(error_origin(), block.error);
         if constexpr (requires { decoder.drc_report(); }) {
             const auto& report = decoder.drc_report();
             drc_assets |= report.asset_mask;
@@ -1214,9 +1232,12 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         }
         write_pcm(output, block.pcm);
         frames += block.frames;
-        ++units;
+        if constexpr (requires { decoder.exss_core_aus(); }) units += std::max(1u, decoder.exss_core_aus());
+        else ++units;
         input.advance(size);
     }
+    if constexpr (requires { decoder.pending_core_aus(); })
+        if (decoder.pending_core_aus()) fail(input.offset, "truncated_dts_exss_core");
     if (!units) fail(input.offset, "preroll leaves no audio to decode");
     if constexpr (requires { decoder.missing_xll(); })
         if (decoder.missing_xll()) fail(input.offset, "truncated_dts_xll_initial_delay");
@@ -1225,6 +1246,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     const char* backend = native ? native : names[static_cast<unsigned>(profile)];
     summary << R"({"format":"f32le","backend_profile":")" << backend
               << R"(","access_units":)" << units;
+    if (max_core_aus > 1)
+        summary << R"(,"core_frames":)" << core_frames << R"(,"exss_core_max_aus":)" << max_core_aus;
     if (!joint.empty()) summary << R"(,"joint_coding":")" << joint << '"';
     if constexpr (requires { decoder.selection(); }) {
         const auto& selection = decoder.selection();

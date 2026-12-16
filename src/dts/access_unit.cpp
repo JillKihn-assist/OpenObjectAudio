@@ -67,11 +67,13 @@ DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, decltype(&parse_dts_hd)
     // presentation selection. Never substitute its first Core by position.
     if (!unit.has_core() && unit.hd.asset_count == 1 && unit.hd.presentation_count == 1 &&
         asset.index == 0 && (!unit.hd.static_fields || presentation.asset_masks[0] == 1) &&
-        component.kind == DtsHdComponentKind::core && component.sync_present) {
+        component.kind == DtsHdComponentKind::core) {
         if (asset.component_mask & 0x00f) return invalid(component.byte_offset, "conflicting_dts_core_location");
-        const auto data = bytes.subspan(component.byte_offset, component.byte_count);
-        if (const auto error = dts::read_embedded_core(data, unit.core); !error.empty())
-            return invalid(component.byte_offset, error);
+        if (component.sync_distance == 1) {
+            const auto data = bytes.subspan(component.byte_offset, component.byte_count);
+            if (const auto error = dts::read_embedded_core(data, unit.core); !error.empty())
+                return invalid(component.byte_offset, error);
+        }
     }
     if (unit.has_core() && unit.hd.static_fields &&
         unit.core.samples * unit.hd.reference_clock != unit.hd.duration_samples * unit.core.sample_rate)
@@ -105,17 +107,20 @@ std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexc
     if (!presentation) {
         if (hd.requires_presentation())
             return "unsupported_dts_exss_selection_required";
-        return {};
+        // A sole embedded Core still needs an active asset declaration,
+        // including on AUs that carry only a fragment of the selected frame.
+        if (unit.asset().components[0].kind != DtsHdComponentKind::core) return {};
     }
-    if (*presentation >= hd.presentation_count) return "unsupported_dts_exss_presentation";
+    const auto index = presentation.value_or(0);
+    if (index >= hd.presentation_count) return "unsupported_dts_exss_presentation";
     // TS 102 114 Table 7-2. Each set bit names an asset ID. Two or
     // more active assets require mixing or replacement instructions.
-    const auto mask = hd.static_fields ? hd.presentations[*presentation].asset_masks[0] : 1u;
+    const auto mask = hd.static_fields ? hd.presentations[index].asset_masks[0] : 1u;
     if (!std::has_single_bit(mask)) return "unsupported_dts_exss_active_assets";
     const auto id = static_cast<unsigned>(std::countr_zero(mask));
     if (asset_id && *asset_id != id) return "unsupported_dts_exss_asset_change";
     if (const auto error = select_asset(unit, au, id); !error.empty()) return error;
-    asset_id = id;
+    if (presentation) asset_id = id;
     return {};
 }
 
@@ -138,8 +143,11 @@ std::string_view ExssSelection::select_asset(DtsAccessUnitResult& unit, Bytes au
     const auto& component = it->components[0];
     if (component.kind == DtsHdComponentKind::core) {
         if (it->component_mask & 0xf) return "invalid_dts_exss_core_location";
-        if (!component.sync_present) return "unsupported_dts_exss_core_fragment";
-        if (!unit.core.in_exss) {
+        if (component.sync_distance != 1) {
+            // The reader reassembles this asset. Its reference can never
+            // come from the separate Core of another presentation.
+            unit.core = {};
+        } else if (!unit.core.in_exss) {
             const auto bytes = au.subspan(unit.exss_offset + component.byte_offset, component.byte_count);
             DtsFrame frame;
             if (const auto error = read_embedded_core(bytes, frame); !error.empty()) return error;

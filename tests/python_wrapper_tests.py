@@ -251,6 +251,10 @@ class WrapperTests(unittest.TestCase):
         supported = self.library.can_decode_dts_native_core()
         report = self.library.capability_report()
         self.assertEqual(report["dts_native_core"], supported)
+        if hasattr(self.library, "can_decode_dts_exss_core_span"):
+            self.assertEqual(report["dts_exss_core_span"], supported and self.library.abi >= (1, 46))
+            with patch.object(self.library, "abi", (1, 45)):
+                self.assertFalse(self.library.can_decode_dts_exss_core_span())
         if hasattr(self.library, "can_decode_dts_native_dual_mono"):
             available = supported and self.library.abi >= (1, 41)
             self.assertEqual(report["dts_native_dual_mono"], available)
@@ -1292,6 +1296,8 @@ class DtsReaderTests(unittest.TestCase):
                 cls.dual = (Path(directory) / "core-dual.dts").read_bytes()
             if cls.native_core and cls.library.abi >= (1, 45):
                 cls.ma_stereo = hd(Path(directory) / "ma-stereo.dts").samples
+            if cls.native_core and cls.library.abi >= (1, 46):
+                cls.spans = {n: hd(Path(directory) / f"core-span-{512 * n}.dts").samples for n in (2, 4, 8)}
             if cls.native_core or cls.features["dts_fixed_heights"]:
                 cls.raw = (Path(directory) / "fixed.dts").read_bytes()
                 cls.residual = (Path(directory) / "residual.dts").read_bytes()
@@ -2002,6 +2008,132 @@ class DtsReaderTests(unittest.TestCase):
                 with reader.clone(0) as copy:
                     reader.close()
                     self.assertEqual(self.collect_dts(copy.decode([next_au[20:]])), selected[1:])
+
+    def test_exss_core_span_timeline(self):
+        if not self.native_core or self.library.abi < (1, 46):
+            self.skipTest("requires split ExSS Core frames")
+        # Alternate full and split frames to distinguish output sequence
+        # numbers from physical AU positions, including short first fragments.
+        cores = (self.core[:192], self.spans[4][0], self.spans[2][1], self.spans[8][2], self.core[192:384])
+        groups = [dts_embedded.split_core(core, n, inherit=True, cuts=(4, 8, 12) if n == 4 else None)
+                  for core, n in zip(cores, (1, 4, 2, 8, 1))]
+        packets = [packet for group in groups for packet in group]
+        stream = b"".join(packets)
+        mode = "native_core_v1"
+        origin = dict(epoch=21, start_sample=-9, source_byte_offset=(1 << 36) + 27)
+        with self.library.dts_reader(presentation=mode, **origin) as reader:
+            reference = self.collect_dts(reader.decode(cores))
+            self.assertTrue(all(m.exss_core_aus == 0 and all(any(p) for p in s.planes)
+                                for _, m, s in reference))
+        for source, chunks in (("access_unit", packets), ("byte_stream", [stream]),
+                               ("byte_stream", [stream[i:i + 41] for i in range(0, len(stream), 41)])):
+            with self.subTest(source=source, chunks=len(chunks)), self.library.dts_reader(
+                    presentation=mode, input_mode=source, exss_presentation=0, **origin) as reader:
+                output = list(reader.decode(chunks))
+                self.assertEqual(len(output), len(cores))
+                unit, offset = 0, origin["source_byte_offset"]
+                for i, frame in enumerate(output):
+                    with frame:
+                        info = frame.info()
+                        size = sum(map(len, groups[i]))
+                        self.assertEqual((info.sequence, info.access_unit, info.source_byte_offset),
+                                         (i, unit, offset))
+                        self.assertEqual(frame.copy(), reference[i][2])
+                        self.assertEqual(frame.dts_info(), replace(reference[i][1], access_unit_bytes=size,
+                                                                  exss_core_aus=len(groups[i]),
+                                                                  exss_presentation=0, exss_asset=0))
+                        unit += len(groups[i])
+                        offset += size
+
+    def test_exss_core_span_preroll_and_snapshot(self):
+        if not self.native_core or self.library.abi < (1, 46):
+            self.skipTest("requires split ExSS Core frames")
+        mode = "native_core_v1"
+        head, target, tail = [dts_embedded.split_core(c, 4) for c in self.spans[4]]
+        with self.library.dts_reader(presentation=mode, input_mode="access_unit") as reader:
+            reference = self.collect_dts(reader.decode(head + target + tail))
+            reader.reset(epoch=51, start_sample=2048, source_byte_offset=reference[1][0])
+            for part in head:
+                history = bytearray(part)
+                reader.preroll(history)
+                history[:] = bytes(len(history))
+            for part in target[:2]:
+                self.assertEqual(reader.push(part), (len(part), None))
+            with reader.clone(0) as branch:
+                reader.reset(epoch=0)
+                self.assertEqual(self.collect_dts(reader.decode(head)), reference[:1])
+                self.assertEqual(self.collect_dts(branch.decode(target[2:] + tail)), reference[1:])
+        with self.library.dts_reader(presentation=mode) as reader:
+            # A fork owns both the collected fragments and the partial AU.
+            prefix = target[0] + target[1][:7]
+            for part in head:
+                reader.preroll(part)
+            self.assertEqual(reader.push(prefix), (len(prefix), None))
+            with reader.clone(93) as branch:
+                reader.close()
+                frame, = branch.decode([target[1][7:] + b"".join(target[2:])])
+                with frame:
+                    self.assertEqual(frame.copy(), replace(reference[1][2], epoch=93, start_sample=0))
+                    self.assertEqual(frame.info().source_byte_offset, 0)
+
+    def test_exss_core_span_end_and_short_view(self):
+        if not self.native_core or self.library.abi < (1, 46):
+            self.skipTest("requires split ExSS Core frames")
+        first, last = dts_embedded.split_core(self.spans[2][0], 2)
+        with self.library.dts_reader(presentation="native_core_v1", input_mode="access_unit",
+                                     start_sample=123, source_byte_offset=56) as reader:
+            reader.push(first)
+            with self.assertRaises(ooa.Error) as truncated:
+                reader.finish()
+            self.assertEqual(truncated.exception.status_name, "truncated")
+            diagnostic = truncated.exception.diagnostic
+            self.assertEqual((diagnostic["access_unit"], diagnostic["byte"], diagnostic["sample"]),
+                             (1, 56 + len(first), 123))
+            # A partial group in preroll precedes the caller's output origin.
+            for submit in (reader.finish, lambda: reader.push(last)):
+                reader.reset(start_sample=123, source_byte_offset=56)
+                reader.preroll(first)
+                with self.assertRaises(ooa.Error) as missing:
+                    submit()
+                self.assertEqual(missing.exception.status_name, "truncated")
+                diagnostic = missing.exception.diagnostic
+                self.assertEqual((diagnostic["access_unit"], diagnostic["byte"], diagnostic["sample"]),
+                                 (None, None, None))
+            reader.reset()
+            frame, = reader.decode([first, last])
+        with frame:
+            complete = frame.dts_info()
+            self.assertEqual(complete.exss_core_aus, 2)
+            short = replace(complete, exss_core_aus=0)
+            with patch.object(self.library, "abi", (1, 45)):
+                self.assertEqual(frame.dts_info(), short)
+            field = ooa.dts.Info.exss_core_aus
+            prefix = ooa.dts.Info(struct_size=field.offset + field.size - 1, exss_core_aus=255)
+            with patch.object(ooa.dts, "sized", return_value=prefix):
+                self.assertEqual(frame.dts_info(), short)
+
+    def test_exss_core_span_dual_mono(self):
+        if not self.native_core or self.library.abi < (1, 46):
+            self.skipTest("requires split ExSS Core frames")
+        cores = self.spans[2]
+        with self.library.dts_reader(presentation="native_core_v1") as reader:
+            reference = self.collect_dts(reader.decode(cores))
+        units = []
+        for core in cores:
+            # AMODE 1 uses the same two independent coded channels as this
+            # stereo fixture. Leave the speaker map unspecified for A+B.
+            dual = bytearray(core)
+            dual[8] = (dual[8] & 0x3f) | 0x40
+            units.extend(dts_embedded.split_core(dual, 2, speaker_mask=False))
+        for ch, mode in enumerate(("native_mono_a_v1", "native_mono_b_v1")):
+            with self.subTest(mode=mode), self.library.dts_reader(
+                    presentation=mode, input_mode="access_unit") as reader:
+                selected = self.collect_dts(reader.decode(units))
+                self.assertEqual(len(selected), len(cores))
+                for (_, metadata, frame), (_, _, stereo) in zip(selected, reference):
+                    self.assertEqual(metadata.exss_core_aus, 2)
+                    self.assertEqual(frame.elements[0].speakers[0].name, "centre")
+                    self.assertEqual(frame.planes, (stereo.planes[ch],))
 
     def test_exss_mix_history(self):
         if not self.native_core or self.library.abi < (1, 43):

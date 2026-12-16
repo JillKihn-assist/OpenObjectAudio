@@ -238,7 +238,10 @@ void read_navigation(Fields& fields, unsigned size_bits, DtsHdAsset& asset) {
             }
         } else if (nav.kind == Kind::core || nav.kind == Kind::lbr) {
             component.sync_present = fields.read(1);
-            if (component.sync_present) fields.skip(2);
+            if (component.sync_present) {
+                const auto distance = fields.read(2);
+                if (nav.kind == Kind::core) component.sync_distance = 1u << distance;
+            }
         } else {
             component.sync_present = true;
         }

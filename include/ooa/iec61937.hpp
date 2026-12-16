@@ -42,6 +42,8 @@ struct Iec61937Result {
 
 // Select the backward-compatible Core declared by one DTS-HD presentation.
 // A standalone Core is presentation zero. Extensions stay out of this carrier.
+// This one-shot call requires a complete frame. For an embedded Core split
+// across AUs, use create_dts_compatible in the transport C API.
 [[nodiscard]] Iec61937Result pack_iec61937_dts_compatible(std::span<const std::uint8_t> access_unit,
                                                          unsigned presentation);
 

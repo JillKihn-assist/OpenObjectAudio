@@ -3,6 +3,7 @@
 
 #include <ooa/dts_hd_burst.hpp>
 #include <ooa/truehd_mat.hpp>
+#include "dts_compatible.hpp"
 #include "dts_uhd_burst.hpp"
 
 #include <algorithm>
@@ -98,7 +99,7 @@ struct ooa_transport {
     std::atomic<State> state{State::open};
     decltype(&ooa::pack_iec61937_ac3) pack{};
     std::optional<ooa::DtsHdBurstPacker> hd;
-    std::optional<unsigned> core_presentation;
+    std::optional<ooa::iec::CompatibleCore> compatible;
     std::optional<Uhd> uhd;
     std::unique_ptr<ooa::TruehdMatPacker> mat;
     std::unique_ptr<OutputQueue> output;
@@ -160,7 +161,7 @@ ooa_transport_status OOA_TRANSPORT_CALL create_dts_compatible(std::uint32_t pres
     if (presentation >= 8) return OOA_TRANSPORT_INVALID_ARGUMENT;
     auto* handle = new (std::nothrow) ooa_transport;
     if (!handle) return OOA_TRANSPORT_OUT_OF_MEMORY;
-    handle->core_presentation = presentation;
+    handle->compatible.emplace(ooa::iec::CompatibleCore{presentation});
     *out = handle;
     return OOA_TRANSPORT_OK;
 }
@@ -204,9 +205,16 @@ ooa_transport_status process(ooa_transport& h, std::span<const std::uint8_t> au,
                 const auto error = uhd.sequence.pack(frame, au, h.bursts);
                 if (!error.empty()) return reject(error, h.offset);
             }
+        } else if (h.compatible) {
+            if (au.empty()) {
+                if (h.compatible->span.pending()) return reject("incomplete DTS Core frame", h.offset);
+            } else {
+                auto result = h.compatible->push(au);
+                if (!result.error.empty()) return reject(result.error, h.offset + result.byte_offset);
+                if (!h.compatible->span.pending()) h.bursts.push_back(std::move(result.burst));
+            }
         } else if (!au.empty()) {
-            auto result = h.core_presentation ? ooa::pack_iec61937_dts_compatible(au, *h.core_presentation)
-                          : h.hd ? h.hd->push(au) : h.pack(au);
+            auto result = h.hd ? h.hd->push(au) : h.pack(au);
             if (!result.error.empty()) return reject(result.error, h.offset + result.byte_offset);
             // IEC 61937-3 §5.3.3 fixes the syncframe block count across bursts.
             if (h.ac3_blocks && h.ac3_blocks != result.blocks_per_syncframe)
@@ -262,6 +270,7 @@ ooa_transport_status OOA_TRANSPORT_CALL reset(ooa_transport* handle) noexcept {
     if (!handle) return OOA_TRANSPORT_INVALID_ARGUMENT;
     if (handle->mat) handle->mat->reset();
     if (handle->hd) handle->hd->reset();
+    if (handle->compatible) handle->compatible->span.reset();
     if (handle->uhd) handle->uhd->framer = {};
     if (handle->output) handle->output->reset();
     handle->state = State::open;

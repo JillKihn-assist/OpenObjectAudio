@@ -130,7 +130,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `profile` | 解码标识，如 `core`、`hd_ma`、`hd_ma_x`、`uhd_xll`。同一标识下可以交付不同的声道呈现 |
 | `standard_heights` | 本帧已还原固定 7.1.4 的四路高度信号 |
 | `compatibility_fallback` | 检测到较低档位的解码结果或初始残差恢复。逐样本精度需单独验证 |
-| `access_unit_bytes` | 此 AU 的字节数。分块读取时 `push()` 还可能接受下一 AU 的部分帧头 |
+| `access_unit_bytes` | 本帧对应的全部 AU 字节数，包含各自的帧头。分块读取时 `push()` 还可能接受下一 AU 的部分帧头 |
 | `available_ids` | DTS-HD 的点对象索引，或 UHD 的可选对象和组 ID，包含默认关闭的成员 |
 | `active_ids` | DTS-HD 的点对象索引，或 UHD 应用选择和组掩码后的活动 ID |
 | `hd_fold` | DTS-HD 对象折叠方式。显式系数为 `"explicit"`，按位置估算为 `"position"`，前方三分量为 `"components"`，显式与位置估算并存为 `"mixed"`。纯声道床、UHD 和 ABI 1.14 之前的库返回 `None` |
@@ -159,6 +159,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `exss_asset_mask` | ABI 1.43 起，`exss_mix` 帧中参与混音的逻辑资产掩码，位 0 对应 ID 0。其他呈现和旧库返回 `None` |
 | `exss_drc` | ABI 1.44 起，`exss_mix` 帧返回 [DtsExssDrc](#exss-混音前动态范围压缩)，标明请求比例和本帧采用的压缩系数来源。其他呈现、旧库或短视图返回 `None` |
 | `exss_xll` | ABI 1.45 起，`exss_mix` 帧返回 [DtsExssXll](#exss-混音中的-xll-延迟)，按逻辑资产 ID 标明本帧的 XLL 播放状态。其他呈现、旧库或短视图返回 `None` |
+| `exss_core_aus` | ABI 1.46 起，每帧[内嵌 Core](#exss-内嵌-core-的跨包读取) 占用的物理 AU 数量为 1、2、4 或 8。其他呈现、旧库或短视图返回 0 |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -174,7 +175,7 @@ ABI 1.28 起，`uhd_xll` 帧提供从 `uhd_presentation_count` 到 `uhd_waveform
 
 `library.can_decode_dts_native_core()` 单独查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_CORE` 标志。结果对应 `library.capability_report()["dts_native_core"]`，ABI 1.17 之前的库返回 `False`。原生后端与 FFmpeg DCA 可独立构建。`library.capabilities()["dts_decode"]` 仍表示 DCA 能力。仅含原生后端时请显式选择上表中的原生呈现，默认的 `"auto"` 需要 DCA。
 
-Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 Core。常规声道床接受 AMODE 0、2 至 9。AMODE 1 须显式选择节目。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。选择 `"native_hra_v1"` 可解出内嵌或外置 XXCH 的后环绕，输出顺序按扬声器身份固定。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持[混合精度的分层及并行逆下混](formats/dts.md#分层与并行逆下混)，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
+Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声道床接受 AMODE 0、2 至 9。AMODE 1 须显式选择节目。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。选择 `"native_hra_v1"` 可解出内嵌或外置 XXCH 的后环绕，输出顺序按扬声器身份固定。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持[混合精度的分层及并行逆下混](formats/dts.md#分层与并行逆下混)，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
 
 `"native_hra_v1"` 要求 44.1 或 48 kHz Core 和内嵌 XXCH 或匹配的 ExSS 扩展。XBR 修正子带信号，XXCH 扩展声道，X96 将输出采样率加倍到 88.2 或 96 kHz。以 `frame.info().sample_rate` 和 `frame.copy().elements[0].speakers` 读取实际时钟和声道顺序。缺少构建能力时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"native_hra_v1"`。具备该能力的读取器收到仅含 Core 的 AU 时，解码返回 `unsupported`。
 
@@ -204,6 +205,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求每个 AU 带有受支持的 C
 | `library.can_decode_dts_native_exss_mix()` | `dts_native_exss_mix` | ABI 1.43。查询 `OOA_DTS_NATIVE_CORE` 并核对库版本 |
 | `library.can_set_dts_exss_mix_drc()` | `dts_exss_mix_drc` | ABI 1.44，支持设置 ExSS 多资产混音前的动态范围压缩比例 |
 | `library.can_decode_dts_exss_mix_xll()` | `dts_exss_mix_xll` | ABI 1.45，支持 ExSS 混音中各路 XLL 的跨包缓冲 |
+| `library.can_decode_dts_exss_core_span()` | `dts_exss_core_span` | ABI 1.46，原生 Core 和双单声道读取器可重组跨多个 ExSS AU 的 Core 帧 |
 | `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
 | `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
@@ -234,6 +236,14 @@ if library.can_select_dts_exss_presentation() and library.can_decode_dts_native_
 原生 Core、ES、96/24、HRA、带 Core 的 XLL、固定高度、HD 对象、独立 XLL 和 Express 呈现要求选定节目只启用一个独立资产。多份资产共同构成一个节目时，使用[多资产混音](#exss-0-多资产混音)。解码器按逻辑 ID 跟踪资产，允许它在相邻 AU 中改变存放顺序。预卷时提交整个复用 AU。`clone()` 和 `reset()` 保留节目索引，切换节目时另建读取器。DTS-UHD 使用[独立的节目选择参数](#dts-uhd-音频呈现选择)。
 
 同时传入 `exss_presentation` 和 `express_presentation`、索引越界或呈现不匹配会抛出 `ValueError`。布尔值和非整数会触发 `TypeError`。解码器可用但库缺少通用选择能力时，显式选择会抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_exss_presentation_selection"`。Express 也可沿用 [ABI 1.24 的入口](#dts-express-节目选择)，在 ABI 1.42 起同样返回节目和资产编号。
+
+### ExSS 内嵌 Core 的跨包读取
+
+ABI 1.46 起，`"native_core_v1"`、`"native_mono_a_v1"` 和 `"native_mono_b_v1"` 可以从多个 ExSS 0 访问单元中重组一帧 Core。使用 `input_mode="access_unit"` 时，每次提交一个完整的物理 AU。收齐一组之前，`reader.push(au)` 返回 `(len(au), None)`。使用默认字节流模式时，`reader.decode()` 按输入顺序自动拼接分片并交付完整帧。
+
+例如，在 48 kHz 码流中，每个 AU 对应 512 个采样点，四个 AU 拼出一帧。连续两帧的 `frame.info().sequence` 分别为 0、1，`access_unit` 分别为 0、4。每帧的 `source_byte_offset` 指向首个 AU，`sample_count` 为 2048，`frame.dts_info().exss_core_aus` 为 4。
+
+`reader.preroll()` 同样逐个接收物理 AU，收齐最后一片后再开始正式读取。`clone(epoch)` 保留当前组的分片和滤波历史，`reset()` 清空二者。输入结束时若仍有未收齐的 Core 帧，排空会抛出 `ooa.Error`（`truncated`）。
 
 ### ExSS 0 多资产混音
 
@@ -706,7 +716,7 @@ if library.can_select_dts_uhd_presentation_scale("table_25"):
 
 DTS-HD 对象帧的 `hd_static_fields` 只描述本 AU 是否提供静态映射。即使该字段为 `True`，解码仍可能依赖先前的 Core 采样和对象逆折叠增益。为复现连续解码的 PCM，含 Core 残差的序列可能需要从流起点预卷。
 
-Core、DTS-HD、Express 与 ACE 呈现均可显式预卷。原生 Core 解码器在每个 AU 更新 Core 滤波器历史，包括主 XLL 全部声道独立编码的 AU。原生 Express 读取器通过预卷建立 LBR 合成历史。两种输入模式下，每次预卷都需要一个完整 AU，接受 `bytes`、`bytearray` 或连续的 `memoryview`。调用成功返回 `None`，随后可以复用输入缓冲区。首次常规输入从 AU 0 开始，使用创建或重置时指定的 `epoch`、`start_sample` 和 `source_byte_offset`。
+Core、DTS-HD、Express 与 ACE 呈现均可显式预卷。原生 Core 解码器在每个完整 Core 帧更新滤波器历史，包括主 XLL 全部声道独立编码的 AU。原生 Express 读取器通过预卷建立 LBR 合成历史。两种输入模式下，每次预卷都需要一个完整 AU，接受 `bytes`、`bytearray` 或连续的 `memoryview`。调用成功返回 `None`，随后可以复用输入缓冲区。首次常规输入从 AU 0 开始，使用创建或重置时指定的 `epoch`、`start_sample` 和 `source_byte_offset`。
 
 ```python
 def decode_target(library, earlier_units, target, start_sample, byte_offset):

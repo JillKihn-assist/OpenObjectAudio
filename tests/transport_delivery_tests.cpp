@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <ooa/iec61937.hpp>
 #include <ooa/transport.h>
 #include "dts_uhd_directory_fixture.hpp"
 #include "fixtures/dts_audio.hpp"
@@ -158,6 +159,71 @@ struct Consumer {
     }
 };
 
+// Tables 7-2 and 7-7. One mono Core spanning two 512-sample ExSS AUs.
+Bytes core_piece(std::span<const std::uint8_t> payload, bool sync) {
+    const auto size = static_cast<unsigned>(payload.size());
+    dts_fixture::Bits b;
+    b.put(32, 0x64582025); b.put(11, 0); b.put(8, 35); b.put(16, 35 + size);
+    b.put(1, 1); b.put(2, 2); b.put(10, 0); // Static fields, 48 kHz, 512 samples.
+    b.put(1, 1); b.put(8, 1); b.put(1, 0); b.put(16, size - 1);
+    const auto end = b.count + 16 * 8;
+    b.put(9, 15); b.put(6, 0); b.put(5, 23); b.put(4, 12); b.put(8, 0);
+    b.put(2, 3); b.put(2, 0); b.put(4, 1); b.put(7, 0);
+    b.put(12, 0x10); b.put(14, size - 1); b.put(1, sync);
+    if (sync) b.put(2, 1);
+    while (b.count < end) b.put(1, 0);
+    b.put(1, 1); b.put(5, 0); // Backward-compatible Core in asset 0.
+    b.data.resize(34);
+    b.crc(5);
+    if (sync) {
+        b.data.insert(b.data.end(), {0x02, 0xb0, 0x92, 0x61});
+        payload = payload.subspan(4);
+    }
+    b.data.insert(b.data.end(), payload.begin(), payload.end());
+    return b.data;
+}
+
+void compatible_span() {
+    const auto source = core(1024, 31);
+    const auto first = core_piece(std::span(source).first(8), true);
+    const auto last = core_piece(std::span(source).subspan(8), false);
+    CHECK(!ooa::pack_iec61937_dts_compatible(first, 0).error.empty());
+    CHECK(!ooa::pack_iec61937_dts_compatible(last, 0).error.empty());
+    const Reference reference(OOA_TRANSPORT_DTS_CORE, {source, source});
+    ooa_transport* h{};
+    CHECK(api.create_dts_compatible(0, &h) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(h, 1) == OOA_TRANSPORT_OK);
+    Consumer consumer{h, reference};
+    ooa_transport_sequence result{};
+    CHECK(submit(h, first, result) == OOA_TRANSPORT_OK && !result.burst_count);
+    CHECK(consumer.read(128) == OOA_TRANSPORT_NEED_INPUT);
+    ooa_transport_result out{};
+    CHECK(api.finish(h, &out) == OOA_TRANSPORT_REJECTED && !out.burst_count);
+    CHECK(out.error_offset == first.size() && out.error);
+    CHECK(submit(h, last, result) == OOA_TRANSPORT_INVALID_STATE);
+    CHECK(api.reset(h) == OOA_TRANSPORT_OK);
+    CHECK(submit(h, first, result) == OOA_TRANSPORT_OK);
+    CHECK(api.reset(h) == OOA_TRANSPORT_OK);
+    CHECK(submit(h, last, result) == OOA_TRANSPORT_REJECTED);
+
+    CHECK(api.reset(h) == OOA_TRANSPORT_OK);
+    for (unsigned i = 0; i < 2; ++i) {
+        auto borrowed = first;
+        CHECK(submit(h, borrowed, result) == OOA_TRANSPORT_OK && !result.burst_count);
+        std::memset(borrowed.data(), 0, borrowed.size()); // The prefix belongs to the worker.
+        CHECK(api.push(h, last.data(), last.size(), &out) == OOA_TRANSPORT_OK);
+        CHECK(out.burst_count == 1 && out.bursts[0].pc == 12 && out.bursts[0].carrier_frames == 1024);
+        if (!i) {
+            CHECK(submit(h, first, result) == OOA_TRANSPORT_OUTPUT_FULL && !result.burst_count);
+            CHECK(consumer.read(4096) == OOA_TRANSPORT_OK);
+        }
+    }
+    CHECK(api.finish(h, &out) == OOA_TRANSPORT_OK && !out.burst_count);
+    CHECK(consumer.read(4096) == OOA_TRANSPORT_OK && consumer.cursor == reference.bytes.size());
+    CHECK(consumer.read(4096) == OOA_TRANSPORT_END);
+    api.destroy(h);
+}
+
 // Fill all eight periods exactly, then exceed the sequence budget by a byte.
 // Each opaque chunk keeps its final variable-width length tier.
 void multi_capacity() {
@@ -246,7 +312,8 @@ void transfer(unsigned format, Units units) {
 } // namespace
 
 int main() {
-    CHECK(ooa_transport_get_api(1, 3, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(ooa_transport_get_api(1, 4, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    compatible_span();
     multi_capacity();
     Units units;
     for (unsigned i = 0; i < 256; ++i) units.push_back(core(512u << (i % 3), i));

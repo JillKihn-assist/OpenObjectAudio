@@ -449,6 +449,10 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
         if (dts.written_size >= offsetof(ooa_dts_info, uhd_static_metadata) + sizeof(dts.uhd_static_metadata))
             row["uhd_static_metadata"] = uhd_rows(dts.uhd_static_metadata, uhd_static_metadata);
     } else {
+        if (api.abi_minor >= 46 &&
+            dts.written_size >= offsetof(ooa_dts_info, exss_core_aus) + sizeof(dts.exss_core_aus) &&
+            dts.exss_core_aus)
+            row["exss_core_aus"] = dts.exss_core_aus;
         if (dts.written_size >= offsetof(ooa_dts_info, exss) + sizeof(dts.exss) && dts.exss.present) {
             row["exss_presentation"] = dts.exss.presentation;
             row["exss_asset"] = dts.exss.asset;
@@ -601,6 +605,14 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
     size_t packet = 0;
     uint64_t elementary = 0, source_end = 0;
     uint64_t primed = 0;
+    // A split Core can cross laces or non-contiguous MP4 samples. Retain
+    // each AU's byte mapping through delivery, including on failure.
+    struct Origin {
+        uint64_t byte, source, packet, offset;
+        int64_t position, pts;
+    };
+    std::vector<Origin> origins;
+    bool continuation{};
     std::span<const uint8_t> remaining;
     for (;;) {
         const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
@@ -608,7 +620,11 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         if (hd) {
             // The catalogue already selected the first AU. Later AUs can
             // complete the delayed XLL frame, even within the same packet.
-            remaining = !consume && elementary == 0 ? hd->current() : hd->next();
+            remaining = !consume && elementary == 0 ? hd->current() : hd->next(continuation);
+            if (!continuation) origins.clear();
+            if (!remaining.empty())
+                origins.push_back({elementary, hd->source_offset(), hd->packet_count() - 1, hd->packet_offset(),
+                                   hd->container().packet_position(), hd->container().packet_pts()});
         } else if (sample) {
             remaining = read_dts_sample(file, *track, packet, buffer);
 #ifdef OOA_CLI_DTS
@@ -649,7 +665,12 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             if (api.dts_diagnostic(handle, &d) == OOA_OK) {
                 if (d.au_known) d.access_unit += primed;
                 if (d.byte_known && (track || hd)) {
-                    if (finish) {
+                    if (hd && !origins.empty() && d.source_byte_offset < elementary + remaining.size()) {
+                        const auto it = std::ranges::find_if(origins.rbegin(), origins.rend(),
+                            [&](const Origin &part) { return part.byte <= d.source_byte_offset; });
+                        if (it != origins.rend()) d.source_byte_offset = it->source + (d.source_byte_offset - it->byte);
+                        else d.byte_known = 0;
+                    } else if (finish) {
                         if (d.source_byte_offset == elementary) d.source_byte_offset = source_end;
                         else d.byte_known = 0;
                     } else {
@@ -673,8 +694,11 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             require(status, options.hd ? options.hd->name : "DTS-UHD");
         }
         remaining = remaining.subspan(used);
+        elementary += used;
+        if (!finish && (sample || hd)) source_end = (sample ? sample->offset : hd->source_offset()) + used;
+        continuation = hd && status == OOA_NEED_INPUT;
         if (status == OOA_NEED_INPUT) {
-            if (!consume) throw std::runtime_error("DTS probe needs more than one access unit");
+            if (!consume && !hd) throw std::runtime_error("DTS probe needs more than one access unit");
             continue;
         }
         std::unique_ptr<ooa_frame, decltype(api.frame_release)> frame(raw, api.frame_release);
@@ -689,16 +713,15 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             ++packet;
         }
         if (hd) {
-            // Catalogue probes share the first AU on the container clock.
-            // Each presentation can render a different sample count over the same interval.
+            // The catalogue uses the directory or full-asset clock. The
+            // selected Core may have a lower rate over that same interval.
             const auto frames = hd->current_frames();
+            const bool probe_clock = !consume && (options.exss_presentation || dts.exss_core_aus > 1);
             if (uint64_t{info.sample_count} * hd->sample_rate() != uint64_t{frames} * info.sample_rate ||
-                ((consume || !options.exss_presentation) && info.sample_rate != hd->sample_rate()))
+                (!probe_clock && info.sample_rate != hd->sample_rate()))
                 throw std::runtime_error("decoded DTS-HD frame disagrees with track clock");
-            info.source_byte_offset = hd->source_offset();
+            info.source_byte_offset = origins.front().source;
         }
-        elementary += used;
-        if (sample || hd) source_end = info.source_byte_offset + used;
         if (!consume) {
             if ((config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO) ||
                 (config.presentation == OOA_DTS_NATIVE_XLL_CORE_V1 && dts.compatibility_fallback) ||
@@ -721,12 +744,11 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         }
         auto row = scene_frame(api, frame.get(), info, dts, standalone_xll);
         if (hd) {
-            const auto &media = hd->container();
-            row["packet"] = hd->packet_count() - 1;
-            row["packet_position"] = media.packet_position();
-            row["packet_offset"] = hd->packet_offset();
-            row["packet_pts"] = media.packet_pts() == AV_NOPTS_VALUE ? json::value(nullptr)
-                                                                     : json::value(media.packet_pts());
+            const auto &first = origins.front();
+            row["packet"] = first.packet;
+            row["packet_position"] = first.position;
+            row["packet_offset"] = first.offset;
+            row["packet_pts"] = first.pts == AV_NOPTS_VALUE ? json::value(nullptr) : json::value(first.pts);
         }
         if (sample) {
             row["decode_time"] = sample->decode_time;

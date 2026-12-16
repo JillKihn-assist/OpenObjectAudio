@@ -378,6 +378,15 @@ int main(int argc, char** argv) {
         varying.insert(varying.end(), unit.begin(), unit.end());
     }
     write("core-varying.dts", varying, 1);
+    // Table 7-7: a Core coded frame can span 2, 4, or 8 ExSS intervals
+    // of 512 samples each. Preserve the independent frame as the PCM oracle.
+    for (unsigned samples : {1024u, 2048u, 4096u}) {
+        Bytes span;
+        for (unsigned amplitude : {16u, 4u, 9u})
+            mode1::append(span, core(samples / 4, false, amplitude, 13, false, {samples / 32}));
+        write("core-span-" + std::to_string(samples) + ".dts", span, 1);
+    }
+    write("core-span-51.dts", core(2048, true, 16, 13, true, {128}), 3);
     // Same two independent signals as the first two core-varying AUs.
     // Split the second at a non-group boundary and align each tail.
     Bytes dual = dual_mono(16);

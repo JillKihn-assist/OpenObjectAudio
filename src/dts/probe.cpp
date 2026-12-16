@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_probe.hpp>
-#include "hd_layout.hpp"
+#include "core_span.hpp"
 
 #include <algorithm>
 #include <array>
@@ -117,11 +117,68 @@ std::string_view exss_header(DtsFrame& frame, Bytes bytes) noexcept {
 std::string_view dts::read_embedded_core(Bytes component, DtsFrame& frame) noexcept {
     if (component.size() < core_prefix_size) return "truncated_dts_core_header";
     if (const auto error = core_header(frame, component); !error.empty()) return error;
-    // One synchronized Core frame per ExSS AU. No borrowing payload
-    // from the next coding component or splitting across access units.
+    // A complete component or the concatenated fragments of one Core.
     if (frame.frame_bytes != component.size()) return "dts_exss_core_size_mismatch";
     frame.bytes = component;
     frame.in_exss = true;
+    return {};
+}
+
+std::string_view dts::CoreSpan::push(DtsAccessUnitResult& part, Bytes au) {
+    const auto& asset = part.asset();
+    const auto& component = asset.components[0];
+    if (component.kind != DtsHdComponentKind::core) {
+        if (pending()) return "interrupted_dts_exss_core";
+        layout_ = {};
+        return {};
+    }
+    if (pending()) {
+        if (component.sync_present) return "early_dts_exss_core_sync";
+        if (id_ != asset.index || components_ != asset.component_mask)
+            return "changed_dts_exss_core_asset";
+    } else {
+        if (!component.sync_present) return "unsupported_dts_exss_core_fragment";
+        distance_ = component.sync_distance;
+        id_ = asset.index;
+        components_ = asset.component_mask;
+        data_.clear();
+    }
+    if (part.hd.static_fields) {
+        const HdLayout here{part.hd.reference_clock, part.hd.duration_samples, asset.channels,
+                            asset.channel_mask, asset.sample_rate, asset.pcm_bits};
+        if (pending() && (here != layout_ || mapped_ != asset.one_to_one))
+            return "changed_dts_exss_core_layout";
+        layout_ = here;
+        mapped_ = asset.one_to_one;
+    }
+    // A single synchronized component has already been checked in place.
+    if (distance_ == 1) return {};
+    if (!layout_.clock) return "missing_dts_exss_core_clock";
+
+    // FSIZE is 14 bits, excluding the implicit last byte. Append exactly
+    // the declared component, even if the Core header itself was split.
+    const auto piece = au.subspan(part.exss_offset + component.byte_offset, component.byte_count);
+    if (piece.size() > 16384 - data_.size()) return "dts_exss_core_size_mismatch";
+    data_.insert(data_.end(), piece.begin(), piece.end());
+    const bool last = count_ + 1 == distance_;
+    if (data_.size() >= core_prefix_size) {
+        DtsFrame frame;
+        if (const auto error = core_header(frame, data_); !error.empty()) return error;
+        if (std::uint64_t{frame.samples} * layout_.clock !=
+            std::uint64_t{layout_.duration} * distance_ * frame.sample_rate)
+            return "invalid_dts_exss_core_duration";
+        if (data_.size() > frame.frame_bytes || (!last && data_.size() == frame.frame_bytes))
+            return "dts_exss_core_size_mismatch";
+        if (last) {
+            if (data_.size() != frame.frame_bytes) return "truncated_dts_exss_core";
+            frame.bytes = data_;
+            frame.in_exss = true;
+            part.core = frame;
+            count_ = 0;
+            return {};
+        }
+    } else if (last) return "truncated_dts_core_header";
+    ++count_;
     return {};
 }
 

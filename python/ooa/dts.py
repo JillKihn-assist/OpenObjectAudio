@@ -117,7 +117,8 @@ class Info(C.Structure):
                              ("uhd_default_representation", U32), ("uhd_default_channel_mask", U32),
                              ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct),
                              ("core_padding_samples", U32), ("reserved_after_padding", U32), ("exss", ExssSelection),
-                             ("exss_asset_mask", U32), ("exss_drc", ExssDrcStruct), ("exss_xll", ExssXllStruct)]
+                             ("exss_asset_mask", U32), ("exss_drc", ExssDrcStruct), ("exss_xll", ExssXllStruct),
+                             ("exss_core_aus", U32)]
 
 
 class AceInfo(C.Structure):
@@ -259,7 +260,7 @@ class DtsExssXll:
 
 @dataclass(frozen=True)
 class DtsInfo:
-    """Backend profile and the actual presentation delivered for one access unit."""
+    """Backend profile and the actual presentation delivered for one output frame."""
     profile: str
     compatibility_fallback: bool
     standard_heights: bool
@@ -293,6 +294,7 @@ class DtsInfo:
     exss_asset_mask: int | None = None  # For exss_mix, bit i denotes logical asset i.
     exss_drc: DtsExssDrc | None = None
     exss_xll: DtsExssXll | None = None
+    exss_core_aus: int = 0  # Physical AUs in an embedded Core frame. Zero when absent or unavailable.
 
 
 def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
@@ -425,7 +427,8 @@ class DtsFrame(NativeFrame):
                        if _has_field(info, "core_padding_samples") else 0,
                        exss_presentation=exss.presentation if exss is not None else None,
                        exss_asset=exss.asset if exss is not None else None, exss_asset_mask=asset_mask,
-                       exss_drc=drc, exss_xll=xll)
+                       exss_drc=drc, exss_xll=xll, exss_core_aus=info.exss_core_aus
+                       if self.library.abi >= (1, 46) and _has_field(info, "exss_core_aus") else 0)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -531,6 +534,9 @@ class DtsReader:
     can deliver a same-rate Core or ES bed with compatibility_fallback.
     Read the current frame's speakers. For fixed heights or a higher
     XLL rate, preroll the initial delay before requesting output.
+    ABI 1.46 reassembles embedded Core frames from 1, 2, 4 or 8 physical
+    ExSS AUs. DtsInfo.exss_core_aus counts the contributing AUs.
+    The frame reports the first AU's position and the group's total byte count.
     ABI 1.18 reports native ADPCM/high-frequency VQ and clone support separately.
     native_96_24_v1 (ABI 1.19) requires X96 and delivers 88.2 or 96 kHz.
     native_es_v1 (ABI 1.19) requires XCh and delivers a separate back centre.
@@ -778,6 +784,7 @@ class DtsReader:
 
         In either input mode, supply earlier AUs in order before the first push or finish
         after creation or reset. The configured sample and byte offset refer to the first regular AU.
+        For a split Core frame (ABI 1.46), prime each ExSS AU through the final fragment.
         UHD objects (ABI 1.39) start at a sync AU. Supply physical packets in transmission
         order for PBR. Renderer smoothing, DRC and binaural history are separate.
         """

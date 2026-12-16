@@ -8,7 +8,8 @@
 
 namespace cli {
 
-enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma, fixed_heights, mix, pending_xll, directory };
+enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma, fixed_heights, mix, pending_xll,
+                       pending_core, directory };
 
 // Timing comes from the coded AU, independently of the requested reader.
 // A multi-asset directory uses ExSS ticks until a presentation is selected.
@@ -25,6 +26,10 @@ struct DtsHdUnit {
     std::optional<DtsSampleEntry> directory_entry{};
     bool mix_preroll{};
     bool requires_presentation() const { return directory_entry.has_value(); }
+    bool needs_core_clock(DtsHdKind selected) const {
+        return kind == DtsHdKind::pending_core && (construction == 20 || construction == 21) &&
+               (selected == DtsHdKind::core || selected == DtsHdKind::dual_mono);
+    }
     unsigned samples_at(unsigned rate, unsigned nominal) const;
     unsigned output_rate(DtsHdKind selected) const {
         if (selected == DtsHdKind::x96 && construction == 16) return 2 * core_rate;
@@ -32,6 +37,14 @@ struct DtsHdUnit {
     }
 };
 DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, std::optional<unsigned> presentation = {});
+// Resolve AMODE and the compatible sample rate only after the entire
+// embedded Core has arrived. Keep the playback cursor at its first AU.
+struct DtsCoreFormat {
+    unsigned rate;
+    DtsHdKind kind;
+};
+DtsCoreFormat first_core_format(const std::filesystem::path &path, std::optional<unsigned> stream,
+                                std::optional<unsigned> presentation);
 // Measure the prefix on the lossless clock, before edits. An edit can
 // already exclude every compatible-only sample from the presentation.
 struct DtsXllStart {
@@ -56,7 +69,8 @@ class DtsHdInput {
         if (selected == DtsHdKind::mix) return mix_preroll_;
         return pending_xll_ && (selected == DtsHdKind::fixed_heights || (selected == DtsHdKind::ma && high_rate_));
     }
-    std::span<const uint8_t> next();
+    // A decoder awaiting a continuation retains every fragment's cuts.
+    std::span<const uint8_t> next(bool continuation = false);
     const TimedAudioInput &container() const { return input_; }
     std::span<const uint8_t> packet() const { return packet_; }
     uint64_t packet_count() const { return packets_; }

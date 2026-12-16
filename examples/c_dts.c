@@ -10,7 +10,7 @@
 static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reader) {
     uint8_t bytes[4096];
     uint32_t size = 0, pos = 0;
-    uint64_t packets = 0, samples = 0, heights = 0, fallback = 0;
+    uint64_t packets = 0, frames = 0, samples = 0, heights = 0, fallback = 0;
     uint64_t muted = 0, faded = 0, padding = 0;
     uint64_t explicit_folds = 0, position_folds = 0, component_folds = 0, mixed_folds = 0;
     for (;;) {
@@ -44,7 +44,7 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
             return 1;
         }
         if (!packets) {
-            printf("%u Hz, %u signals, %u elements, %u position updates in first AU\n",
+            printf("%u Hz, %u signals, %u elements, %u position updates in first frame\n",
                    info.sample_rate, info.signal_count, info.element_count, info.update_count);
             if (metadata.written_size >= offsetof(ooa_dts_info, exss) + sizeof(metadata.exss) && metadata.exss.present)
                 printf("ExSS programme %u, asset %u\n", metadata.exss.presentation, metadata.exss.asset);
@@ -77,7 +77,11 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
                 printf("First AU has %u HD declarations, %u points, position mask 0x%x\n",
                        metadata.hd_declarations, info.update_count, metadata.hd_position_mask);
         }
-        ++packets;
+        ++frames;
+        const unsigned span = api->abi_minor >= 46 &&
+            metadata.written_size >= offsetof(ooa_dts_info, exss_core_aus) + sizeof(metadata.exss_core_aus)
+            ? metadata.exss_core_aus : 0;
+        packets += span ? span : 1;
         samples += info.sample_count;
         if (metadata.written_size >= offsetof(ooa_dts_info, core_padding_samples) + sizeof(metadata.core_padding_samples))
             padding += metadata.core_padding_samples;
@@ -96,6 +100,7 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
         api->frame_release(frame);
     }
     if (!packets) return 1;
+    if (frames != packets) printf("%" PRIu64 " complete Core frames\n", frames);
     printf("%" PRIu64 " AUs, %" PRIu64 " samples, %" PRIu64 " overhead AUs, %" PRIu64 " fallback AUs\n",
            packets, samples, heights, fallback);
     if (muted || faded)

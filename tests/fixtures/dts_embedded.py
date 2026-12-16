@@ -9,16 +9,19 @@ def bits(*fields):
 
 
 def asset(core, *, kind=19, channels=2, rate=48000, extra=b'', static=True,
-          delay=0, offset=0, sync=True, declared=None, stream_id=0):
+          delay=0, offset=0, sync=True, declared=None, stream_id=0, distance=1, speaker_mask=True):
     """Return one descriptor (without ID) and the matching payload."""
-    body = b'' if kind in (5, 14, 17) else bytes.fromhex('02b09261') + core[4:]
+    body = b'' if kind in (5, 14, 17) else core
+    if body and sync:
+        body = bytes.fromhex('02b09261') + core[4:]
     descriptor = ''
     if static:
-        code = {32000: 2, 44100: 6, 48000: 12, 96000: 13, 192000: 14}[rate]
+        code = {24000: 11, 32000: 2, 44100: 6, 48000: 12, 96000: 13, 192000: 14}[rate]
         groups = {1: 1, 2: 2, 4: 6, 5: 7, 6: 0xf, 8: 0x84b}[channels]
         descriptor += bits((3, 0), (5, 23), (4, code), (8, channels - 1), (1, 1))
         descriptor += '0' * ((channels > 2) + (channels > 6))
-        descriptor += bits((1, 1), (2, 2), (12, groups), (3, 0))
+        descriptor += '1' + bits((2, 2), (12, groups)) if speaker_mask else '0'
+        descriptor += '000'  # No speaker remapping.
     if kind in (5, 14):
         descriptor += bits((4, 0), (12, 0x041 if kind == 5 else 0x201))  # Core precedes ExSS.
     elif kind == 17:
@@ -27,7 +30,7 @@ def asset(core, *, kind=19, channels=2, rate=48000, extra=b'', static=True,
         descriptor += bits((4, 0), (12, {19: 0x10, 20: 0x50, 21: 0x210}[kind]),
                            (14, (declared or len(core)) - 1), (1, sync))
         if sync:
-            descriptor += '00'
+            descriptor += bits((2, (1, 2, 4, 8).index(distance)))
     if kind in (5, 20):
         descriptor += bits((14, len(extra) - 1))
     elif kind in (14, 17, 21):
@@ -39,12 +42,12 @@ def asset(core, *, kind=19, channels=2, rate=48000, extra=b'', static=True,
     return descriptor, body + extra
 
 
-def multiplex(assets, *, order, masks, links, clock=2, static=True):
+def multiplex(assets, *, order, masks, links, clock=2, static=True, ticks=512):
     """Masks and compatibility links address IDs independently of storage order."""
     bodies = [assets[i][1] for i in order]
     text = bits((1, static))
     if static:
-        text += bits((2, clock), (3, 0), (1, 0), (3, len(masks) - 1),
+        text += bits((2, clock), (3, ticks // 512 - 1), (1, 0), (3, len(masks) - 1),
                      (3, len(assets) - 1)) + '1' * len(masks)
         text += ''.join(bits((8, mask)) for mask in masks) + '0'
     text += ''.join(bits((16, len(body) - 1)) for body in bodies)
@@ -74,6 +77,26 @@ def packet(cores, *, order=None, links=None, kind=19, channels=2, rate=48000,
                     delay=delay, offset=offset, sync=sync, declared=declared) for core in cores]
     return multiplex(assets, order=order, masks=[1 << i for i in range(len(links))], links=links,
                      clock={32000: 0, 44100: 1}.get(rate, 2), static=static)
+
+
+def core_parts(core, distance, *, cuts=None, inherit=False, channels=2, rate=48000, speaker_mask=True):
+    """Construction 19 contributions. Cuts are cumulative byte offsets into the Core."""
+    if cuts is None:
+        cuts = tuple(len(core) * i // distance for i in range(1, distance))
+    offsets = (0, *cuts, len(core))
+    assert len(offsets) == distance + 1 and offsets[1] >= 4
+    return tuple(asset(core[a:b], sync=not a, distance=distance, static=not inherit or not a,
+                       channels=channels, rate=rate, speaker_mask=speaker_mask)
+                 for a, b in zip(offsets, offsets[1:]))
+
+
+def split_core(core, distance, *, cuts=None, inherit=False, channels=2, rate=48000, speaker_mask=True, ticks=512):
+    """One physical ExSS 0 AU per fragment. Only the first carries the Core sync."""
+    parts = core_parts(core, distance, cuts=cuts, inherit=inherit, channels=channels, rate=rate,
+                       speaker_mask=speaker_mask)
+    clock = {32000: 0, 44100: 1}.get(rate, 2)
+    return tuple(multiplex([part], order=(0,), masks=(1,), links=(0,), clock=clock,
+                           static=not inherit or not i, ticks=ticks) for i, part in enumerate(parts))
 
 
 def split(au):

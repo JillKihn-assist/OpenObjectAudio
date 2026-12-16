@@ -98,6 +98,17 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
     if (const auto error = selection_.apply(unit, bytes); !error.empty()) return packet_failure(error);
+    const auto previous = span_.count();
+    if (previous && preroll != priming_span_) return packet_failure("incomplete_dts_core_preroll");
+    if (output_ == Output::core || output_ == Output::mono_a || output_ == Output::mono_b) {
+        if (const auto error = span_.push(unit, bytes); !error.empty()) return packet_failure(error);
+        if (span_.pending()) {
+            priming_span_ = preroll;
+            failed_ = false;
+            return {};
+        }
+    }
+    core_aus_ = unit.core.in_exss ? previous + 1 : 0;
     return decode_asset(unit, bytes, preroll);
 }
 
@@ -158,6 +169,11 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
             throw std::string_view("unsupported_dts_mix_input_order");
         extension_layout_ = {unit.hd.reference_clock, unit.hd.duration_samples, asset.channels, 0,
                              asset.sample_rate, asset.pcm_bits};
+    } else if (core_asset && core_aus_ > 1) {
+        // A continuation may omit the mapping from the sync AU. CoreSpan
+        // already checked the duration against the whole coding window.
+        if (!span_.mapped()) throw std::string_view("unsupported_dts_exss_core_mapping");
+        extension_layout_ = span_.layout();
     } else if (core_asset) {
         if (const auto error = extension_layout_.configure(unit.hd, asset); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
@@ -196,7 +212,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     es_downmix_index_ = bands.es_downmix_index;
     const auto roles = bands.roles;
     if ((use_external || core_asset) &&
-        (extension_layout_.rate != rate || !extension_layout_.matches(unit, frames, rate) ||
+        (extension_layout_.rate != rate || (core_aus_ <= 1 && !extension_layout_.matches(unit, frames, rate)) ||
          !matches_core(extension_layout_.channels, extension_layout_.groups, roles, frame.lfe != 0)))
         throw std::string_view("invalid_dts_extension_layout");
     if (rate_ && (double_rate ? filters96_.size() : filters_.size()) != roles.size())

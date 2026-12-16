@@ -4,7 +4,7 @@ import argparse
 from dataclasses import dataclass, replace
 from itertools import accumulate
 from pathlib import Path
-from struct import pack
+from struct import iter_unpack, pack
 import subprocess
 import tempfile
 import unittest
@@ -15,7 +15,7 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
 from dts_standalone_xll_cli import standalone
-from fixtures.dts_embedded import asset, layers, multiplex, split
+from fixtures.dts_embedded import asset, core_parts, layers, multiplex, split, split_core
 
 
 @dataclass(frozen=True)
@@ -99,6 +99,157 @@ class Presentations(unittest.TestCase):
         self.decode(source, 'core', status=1)
         self.decode(source, 'core', '--presentation', '5', status=1)
         self.decode(source, 'core', '--presentation', '0', status=1)  # Standalone XLL.
+
+    def test_spanning_core(self):
+        source = self.root / 'span.dts'
+        reference = self.root / 'core-reference.dts'
+        # The last two streams both carry 2048 samples. One has longer
+        # ExSS intervals and the other uses a 48 kHz clock for 24 kHz PCM.
+        for distance, rate, code, ticks in ((2, 32000, 3, 512), (4, 44100, 8, 512), (8, 48000, 13, 512),
+                                            (2, 48000, 13, 1024), (8, 24000, 12, 512)):
+            with self.subTest(distance=distance, rate=rate, ticks=ticks):
+                samples = ticks * distance // (2 if rate == 24000 else 1)
+                cores = hd(self.root / f'core-span-{samples}.dts').samples
+                # Change only SFREQ, leaving the samples and FSIZE intact.
+                cores = [c[:8] + bytes([(c[8] & 0xc3) | (code << 2)]) + c[9:] for c in cores]
+                reference.write_bytes(b''.join(cores))
+                _, expected = self.decode(reference, 'core')
+                # At the first cut the decoder knows just the sync word.
+                # The second Core uses equally sized pieces and no repeated static fields.
+                cuts = (4, *(len(cores[0]) * i // distance for i in range(2, distance)))
+                source.write_bytes(b''.join(au for i, c in enumerate(cores)
+                                            for au in split_core(c, distance, rate=rate, ticks=ticks,
+                                                                 inherit=i == 1, cuts=cuts if i == 0 else None)))
+                report, pcm = self.decode(source, 'core')
+                self.assertEqual((report['sample_rate'], report['frames'], report['access_units'],
+                                  report['core_frames'], report['exss_core_max_aus']),
+                                 (rate, 3 * samples, 3 * distance, 3, distance))
+                self.assertTrue(pcm == expected)
+                entries = rows(subprocess.check_output([args.streams, 'inspect', 'dts', source], text=True))
+                self.assertEqual([row['assets'][0]['core_sync_distance'] for row in entries],
+                                 ([distance] + [0] * (distance - 1)) * 3)
+                summary, primed = self.decode(source, 'core', '--preroll', str(distance))
+                self.assertEqual((summary['preroll_units'], summary['access_units'], summary['core_frames']),
+                                 (distance, 2 * distance, 2))
+                self.assertTrue(primed == expected[samples * 8:])
+                self.decode(source, 'core', '--preroll', str(distance - 1), status=1)
+
+    def test_spanning_surround(self):
+        # The final four bytes of every Core are spare data. Even a sync
+        # pattern there is opaque when the directory marks a continuation.
+        raw = self.root / 'core-span-51.dts'
+        info, expected = self.decode(raw, 'core')
+        self.assertEqual(info['channels'], 6)
+        lfe = info['speakers'].index('LFE')
+        self.assertTrue(any(frame[lfe] for frame in iter_unpack('<6f', expected)))
+        cuts = (4, 8, 12, 256, 512, 1024, 2044)
+        source = self.root / 'surround.dts'
+        alias = bytes.fromhex('02b09261')
+        source.write_bytes(b''.join(au for c in hd(raw).samples
+                                    for au in split_core(c[:-4] + alias, 8, cuts=cuts, channels=6, inherit=True)))
+        report, actual = self.decode(source, 'core')
+        self.assertEqual(report['speakers'], info['speakers'])
+        self.assertTrue(actual == expected)
+        self.assertTrue(self.decode(source, 'core', '--preroll', '8')[1] == expected[4096 * 24:])
+
+    def test_spanning_selection(self):
+        # Asset 0 carries 512 samples per AU. Asset 1 uses variable windows.
+        # Both keep continuous filter histories across directory reordering.
+        short = hd(self.root / 'core-varying.dts').samples
+        spans = (4, 1, 2, 8)
+        long = [hd(self.root / f'core-span-{d * 512}.dts').samples[1] if d > 1 else short[1]
+                for d in spans]
+        parts = [p for c, d in zip(long, spans) for p in core_parts(c, d)]
+        short = [short[i % len(short)] for i in range(len(parts))]
+        source = self.root / 'varying.dts'
+        reference = self.root / 'reference.dts'
+
+        def write(selected):
+            source.write_bytes(b''.join(
+                multiplex((asset(s), part), order=(i % 2, 1 - i % 2), masks=(2, 1), links=(1, 0))
+                for i, (s, part) in enumerate(zip(short, selected))))
+
+        def check(index, cores):
+            reference.write_bytes(b''.join(cores))
+            _, expected = self.decode(reference, 'core')
+            info, pcm = self.decode(source, 'core', '--presentation', str(index))
+            self.assertEqual(info['access_units'], len(parts))
+            self.assertTrue(pcm == expected)
+
+        write(parts)
+        check(0, long)
+        check(1, short)
+        # An unexpected sync in another programme may not poison this one.
+        parts[2] = parts[0]
+        write(parts)
+        self.decode(source, 'core', '--presentation', '0', status=1)
+        check(1, short)
+
+    def test_incomplete_core(self):
+        source = self.root / 'incomplete.dts'
+        core = hd(self.root / 'core-span-2048.dts').samples[0]
+        seq = split_core(core, 4)
+        wrong_clock = split_core(core, 4, rate=44100)
+        wrong_layout = split_core(core, 4, channels=6)
+        invalid = {
+            'orphan': seq[1:],
+            'early sync': seq[:2] + seq,
+            'partial last group': seq + seq[:-1],
+            'shorter than FSIZE': split_core(core[:-4], 4, cuts=(128, 256, 384)),
+            'larger than FSIZE': split_core(core + bytes(4), 4, cuts=(128, 256, 384)),
+            'wrong duration': split_core(core, 2),
+            'clock drift': seq[:1] + wrong_clock[1:2] + seq[2:],
+            'speaker drift': seq[:1] + wrong_layout[1:2] + seq[2:],
+        }
+        for name, units in invalid.items():
+            with self.subTest(name=name):
+                source.write_bytes(b''.join(units))
+                self.decode(source, 'core', status=1)
+
+    def test_inactive_or_conflicting_core(self):
+        # A single descriptor does not imply that the programme selected it.
+        # Reject the error in the sync AU as well as in a continuation.
+        source = self.root / 'inactive.dts'
+        core = hd(self.root / 'core-span-1024.dts').samples[0]
+        parts = core_parts(core, 2)
+        for bad in (0, 1):
+            for conflict in (False, True):
+                units = []
+                for i, (desc, data) in enumerate(parts):
+                    if i == bad and conflict:
+                        # Change the component mask from 0x010 to 0x011.
+                        tail = 14 + 1 + (2 if i == 0 else 0)
+                        desc = desc[:-tail - 1] + '1' + desc[-tail:]
+                    active = int(i != bad or conflict)
+                    units.append(multiplex([(desc, data)], order=(0,), masks=(active,), links=(None,)))
+                source.write_bytes(b''.join(units))
+                for opts in ((), ('--presentation', '0')):
+                    with self.subTest(bad=bad, conflict=conflict, opts=opts):
+                        self.decode(source, 'core', *opts, status=1)
+
+    def test_split_core_error_origin(self):
+        source = self.root / 'broken-frame.dts'
+        dest = self.root / 'broken-frame.pcm'
+        core = hd(self.root / 'core-span-1024.dts').samples[0]
+        first = b''.join(split_core(core, 2))
+        # AMODE 10 is detected by the decoder only after reassembly.
+        # A second sync during a frame instead invalidates that physical AU.
+        unsupported = core[:7] + bytes([core[7] | 2]) + core[8:]
+        start, _ = split_core(core, 2, cuts=(4,))
+        for suffix, au, offset in ((b''.join(split_core(unsupported, 2)), 2, len(first)),
+                                   (start + start, 3, len(first) + len(start))):
+            source.write_bytes(first + suffix)
+            result = subprocess.run([args.streams, 'decode', 'dts-core', source, dest],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(dest.exists())
+            self.assertTrue(result.stderr.startswith(f'byte {offset}:'), result.stderr)
+            if args.cli:
+                result = subprocess.run([args.cli, 'inspect', source, '--dts-native-core'],
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                issue, = rows(result.stderr.splitlines()[0])
+                self.assertEqual((issue['au'], issue['byte'], issue['sample']), (au, offset, 1024))
 
     def invoke(self, *opts):
         result = subprocess.run([args.cli, *opts], capture_output=True, text=True)

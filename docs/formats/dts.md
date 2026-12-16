@@ -222,7 +222,7 @@ build-core/ooa_streams decode dts-xll-core audio.dtshd bed.f32le --preroll 1
 | `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | `ooa_streams decode dts-fixed-heights` 或 `ooa render --dts-native-fixed-heights` | [固定 7.1.4](#固定-714-的数值规则)，摘要为 `native_fixed_heights`。缺少四路高度扩展时返回错误 |
 | `OOA_DTS_NATIVE_HD_OBJECTS_V1` | 完整 CLI 的 `ooa inspect` 或 `ooa render` 加 `--dts-native-objects` | [HD Objects v1](#dts-hd-objects-v1) 及扩展源。沿用逐点逆折叠和位置估算规则 |
 
-以上呈现均要求每个 AU 带可解码的 Core，遇到不支持的编码工具时停止。无 Core 的独立 XLL 主床使用下节入口。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
+Core 和双单声道支持[内嵌 Core 分片](#内嵌-core-分片)。其余呈现要求每个 AU 携带完整 Core。无 Core 的独立 XLL 主床使用[独立入口](#原生-xll-主声道床)。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
 
 **Core 信号。** 支持编码版本 0–7，AMODE 0 至 9。解码器处理线性、块码、Huffman、瞬态比例变化和联合编码，进行 32 子带定点合成，在 Q23 域还原和差声道。LFE 按 D.8 的 512 抽头滤波器进行 64 或 128 倍插值。输出处于播放增益之前。Core 的旧 CRC 字段按位宽跳过，子组同步字和样本总数参与校验。带内嵌 XCh、X96 或 XXCH 的输入可显式选择 `dts-core`。解码器在最后一个主声道同步字之后校验扩展边界，输出主声道的采样率和布局。选择 `dts-hra` 可解出内嵌或外置 XXCH 的后环绕。
 
@@ -262,7 +262,7 @@ ooa_streams decode dts-mono-b dialogue.dts second.f32le
 
 ### ExSS 内嵌 Core
 
-[ETSI TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 定义了三种将 Core 放在扩展子流中的构造。原生解码器按 ExSS 导航定位 Core 和后续组件。`ooa_streams inspect dts` 报告 `core_in_exss=true` 和相对 AU 起点的 `core_offset`。此时 `core_bytes` 已计入 `exss_bytes`，读取下一帧用 `bytes`。
+[ETSI TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 定义了三种将 Core 放在扩展子流中的构造。原生解码器按 ExSS 导航定位 Core 和后续组件。单节目、单资产且一帧 Core 完整落在一个 AU 时，`ooa_streams inspect dts` 报告 `core_in_exss=true` 和相对 AU 起点的 `core_offset`。此时 `core_bytes` 已计入 `exss_bytes`，读取下一帧用 `bytes`。
 
 | 构造 | 资产内容 | 原生呈现 |
 | --- | --- | --- |
@@ -270,11 +270,28 @@ ooa_streams decode dts-mono-b dialogue.dts second.f32le
 | 20 | Core + XXCH | `--dts-native-hra` 输出含后环绕的声道床 |
 | 21 | Core + XLL | `--dts-native-xll-core` 恢复无损主床。按扩展内容可用 `--dts-native-fixed-heights` 或 `--dts-native-objects` |
 
-构造 20、21 也能显式选择兼容 Core。在 ExSS 0 中可按[节目](#exss-0-节目选择)选取资产。Core 每个 AU 携带 [表 7-1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=94) 的同步字 `0x02b09261`。Core 帧长与组件长度须相等，时长由 Core 头和 ExSS 声明共同确定。Core 始终按当前 AU 参与滤波和残差恢复。XLL 可独立跨包，沿用[预卷和切换规则](#xll-跨包缓冲)。缺少同步字的 Core 分片、嵌套 Core 扩展及多资产 PCM 混合留待验证。
+构造 20、21 也能显式选择兼容 Core。在 ExSS 0 中可按[节目](#exss-0-节目选择)选取资产。XXCH 联合解码、XLL 残差恢复及[多资产混音](#exss-0-多资产混音)要求每个 AU 带完整 Core。XLL 可独立跨包，沿用[预卷和切换规则](#xll-跨包缓冲)。
 
 MP4 和分片 MP4 使用 `dtsh`。表 E-3 将 `ddts.CoreLayout` 设为 31，`CoreSize` 为 0。工具还核对构造编号、时钟、帧长及声明的声道组。MKV 通过 `A_DTS` 读取。[文件回归](../../tests/dts_core_container.py)比较多段编辑、跨包 D4 对象、随机访问与独立 Core 子流的渲染结果。固定高度和动态对象分别测试。
 
 [外部对照](../../tests/dts_core_reference.py)用 FFmpeg 9.1 生成 30 条 Core 流，覆盖 32、44.1、48 kHz，768 和 1,509 kbit/s，以及 1、2、4、5、6 声道。将相同音频重封装为构造 19，原生解码的 PCM 与独立 Core 输入逐字节一致。构造 20、21 使用自写样本和独立 Core 加扩展子流的配对结果。发行码流和厂商解码器互通待验证。
+
+#### 内嵌 Core 分片
+
+[ETSI TS 102 114 §7.5.3.4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=114)定义了相邻 Core 同步字之间的 ExSS 帧数。`ooa_streams inspect dts` 在每份资产下报告 `core_component_bytes` 和 `core_sync_distance`。带同步字 `0x02b09261` 的首片报告距离 1、2、4 或 8，续片报告 0。
+
+ABI 1.46 的原生 Core 和双单声道读取器按逻辑资产 ID 选择同一组内的各片。首片可以仅含同步字。解码器逐片读取导航表指定的字节，按 Core 头的 `FSIZE + 1` 验证整帧长度，再核对整帧样本时长与各物理 AU 的时长之和。进入码流时应从带同步字的首片开始。遇到提前同步、组内资产或时钟冲突、末尾缺片时，读取器返回错误。
+
+例如，48 kHz 的 2,048 样本 Core 可以分成四个各占 512 刻度的 48 kHz ExSS AU。通过以下命令读取节目 0，预卷首个完整 Core 帧后输出其余 PCM。
+
+```sh
+ooa_streams inspect dts input.dtshd
+ooa_streams decode dts-core input.dtshd output.f32le --presentation 0 --preroll 4
+```
+
+跨片时，摘要中的 `access_units` 统计正式读取的物理 AU，`core_frames` 统计输出帧，`exss_core_max_aus` 记录一帧最多使用的 AU 数。`ooa inspect` 的 `exss_core_aus` 按帧报告。MKV 和 MP4 的剪辑先按各片的容器时间计算，再从解码后的整帧中取样。详情见 [C 接口](../HOST_API.md#原生-dts-core-系列)、[Python](../PYTHON.md#exss-内嵌-core-的跨包读取)和[兼容 Core 传输](../TRANSPORT_API.md#提取兼容-core)。
+
+[外部对照程序](../../tests/dts_core_reference.py)将[合成样本](../../tests/dts_host_fixture.cpp)按 2、4、8 个 AU 分片，在 32、44.1、48 kHz 下共 129,024 个立体声声道样本与 FFmpeg 9.1 对完整帧的定点解码逐字节一致。另有 5.1 样本共 73,728 个声道样本，原生分片与完整输入的 PCM 完全一致。对照 FFmpeg，五个主声道与定点结果一致，LFE 与浮点结果的最大差为 0.999 个 Q23 单位。
 
 ### Core 文件选轨和跳转
 
@@ -670,7 +687,7 @@ python3 -B tests/dts_ma_reference.py build-core/ooa_streams build-core/ooa_dts_h
 
 ```sh
 python3 -B tests/dts_core_filter_reference.py build-core/ooa_streams
-python3 -B tests/dts_core_reference.py build-core/ooa_streams
+python3 -B tests/dts_core_reference.py build-core/ooa_streams --fixture build-core/ooa_dts_host_fixture
 # 启用测量表后的逐地址验证
 python3 -B tests/dts_core_vq_reference.py build-core/ooa_streams
 python3 -B tests/dts_core_96_filter_reference.py build-core/ooa_streams

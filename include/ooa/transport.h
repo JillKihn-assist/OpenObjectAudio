@@ -136,7 +136,9 @@ typedef struct {
 
     /* ABI 1.4. Supply complete DTS AUs to push. Extract the selected
        presentation's backward-compatible Core as IEC type I, II or III.
-       Index 0..7, fixed until destroy. A standalone Core uses index 0. */
+       Index 0..7, fixed until destroy. A standalone Core uses index 0.
+       An embedded Core split across AUs returns zero bursts until the
+       complete frame arrives. finish rejects an incomplete frame. */
     ooa_transport_status(OOA_TRANSPORT_CALL* create_dts_compatible)(uint32_t presentation, ooa_transport** out);
 } ooa_transport_api_v1;
 

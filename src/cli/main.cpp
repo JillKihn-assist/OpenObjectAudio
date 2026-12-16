@@ -504,6 +504,12 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
     const auto *express = available(native_express);
     const auto *xll = available(native_xll);
     const auto *mix = available(native_mix);
+    const bool split_core = unit.kind == DtsHdKind::pending_core;
+    if (split_core) {
+        if (api.abi_minor < 46 || !core)
+            throw std::runtime_error("split ExSS Core requires libooa ABI 1.46 with the native Core decoder");
+        unit.kind = first_core_format(path, stream, id).kind;
+    }
     DtsXllStart start;
     if (unit.kind == DtsHdKind::pending_xll || unit.mix_preroll) {
         start = first_xll_presentation(path, stream, id, unit.kind);
@@ -543,7 +549,9 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
             if (hd.needs_xll_preroll(profile->kind)) options.xll_start = start;
             const auto first = read_dts_scene(api, path, 1, nullptr, options, {}, &hd);
             row["codec_supported"] = true;
-            row["probe"] = first.delayed ? "first_lossless_access_unit" : "first_access_unit";
+            row["probe"] = split_core ? "first_core_frame" :
+                           first.delayed ? "first_lossless_access_unit" : "first_access_unit";
+            if (split_core) row["exss_core_aus"] = first.dts.exss_core_aus;
             row["channels"] = first.channels;
             row["sample_rate"] = first.sample_rate;
             if (options.xll_start.units) {
@@ -585,7 +593,8 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
                 entry["asset_index"] = selected.asset_index;
                 entry["asset_mask"] = selected.asset_mask;
                 std::optional<DtsHdInput> cursor;
-                if (selected.kind == DtsHdKind::pending_xll || selected.kind == DtsHdKind::xll ||
+                if (selected.kind == DtsHdKind::pending_core || selected.kind == DtsHdKind::pending_xll ||
+                    selected.kind == DtsHdKind::xll ||
                     (selected.kind == DtsHdKind::mix && selected.buffered_xll)) {
                     cursor.emplace(path, stream, id);
                     cursor->next();
@@ -912,6 +921,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_express_stereo", dts_hd_supported(api, express_stereo)},
                      {"dts_express_presentation_selection", express_selection_supported(api)},
                      {"dts_exss_presentation_selection", exss_selection_supported(api)},
+                     {"dts_exss_core_span", api.abi_minor >= 46 && dts_hd_supported(api, native_core)},
                      {"dts_native_exss_mix", dts_hd_supported(api, native_mix)},
                      {"dts_exss_mix_drc", api.abi_minor >= 44 && dts_hd_supported(api, native_mix)},
                      {"dts_exss_mix_xll", api.abi_minor >= 45 && dts_hd_supported(api, native_mix)},

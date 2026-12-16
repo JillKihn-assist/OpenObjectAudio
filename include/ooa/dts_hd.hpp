@@ -27,6 +27,7 @@ struct DtsHdComponent {
     bool sync_present{}; // Verified at the signalled position, including XLL fragments.
     std::size_t sync_offset{}; // Relative to this component when sync_present.
     std::size_t header_bytes{}; // Protected XBR, XXCH, X96 or XLL header, or LBR sync/init length.
+    unsigned sync_distance{}; // Core: 1, 2, 4 or 8 ExSS AUs. Zero on continuation fragments.
 };
 
 // First signalled XLL sync. A v1 common header can declare a frame spanning

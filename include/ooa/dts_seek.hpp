@@ -244,6 +244,8 @@ public:
     // append or destruction of the index. Range reads leave it intact.
     [[nodiscard]] const ooa_dts_info& last_uhd_info() const noexcept requires (!Hd) { return last_uhd_; }
 
+    // A physical ExSS fragment is indexed immediately. Counts are zero
+    // until the closing fragment delivers the entire Core frame (ABI 1.46).
     struct PacketInfo { std::uint32_t sample_count, signal_count; };
 
     // Prime a cloneable reader before its first indexed AU. As with
@@ -299,6 +301,7 @@ public:
             live_ = {};
             throw;
         }
+        if (!decoded.sample_count) return {};
         frames_ += decoded.sample_count;
         delay_ = result.delay_samples;
         visit(std::as_const(result), std::span<const float>(scratch_.pcm), 0u, result.output_frames);
@@ -497,6 +500,9 @@ private:
         std::uint32_t used{};
         const auto status = api_.dts_push(worker.reader.get(), packet.data(),
                                            static_cast<std::uint32_t>(packet.size()), &used, &raw);
+        if constexpr (Hd) {
+            if (status == OOA_NEED_INPUT && used == packet.size() && !history_) return {};
+        }
         check_packet(status, worker.reader, offset);
         std::unique_ptr<ooa_frame, decltype(api_.frame_release)> frame(raw, api_.frame_release);
         decoded.struct_size = sizeof(decoded);
