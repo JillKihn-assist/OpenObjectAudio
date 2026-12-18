@@ -15,8 +15,8 @@ from dts_exss_chain import substream
 from dts_express_container import express
 from dts_hd_mp4_cli import hd as core_track
 from dts_mp4_fixture import mp4, pcm_track, track
-from fixtures.dts_embedded import asset, core_parts, embedded, multiplex, packet, split, split_core
-from fixtures.dts_mix import Direct, mix_au
+from fixtures.dts_embedded import asset, core_parts, embedded, multiplex, omit_static, packet, split, split_core
+from fixtures.dts_mix import Direct, Matrix, mix_au
 from truehd_eight import surround
 from truehd_probe import stereo
 from truehd_render_clock import stream
@@ -562,6 +562,52 @@ class Delivery(unittest.TestCase):
                   (b'', [units[0]], 1, len(units[0])),
                   (b'', [units[1]], 0, payload(units[1]) + len(pieces(y)[1][1])),
                   (self.core_carrier((x, z)), units))
+
+    def test_compatible_exss_chain_inheritance(self):
+        a, b, c = core_track(self.root / 'core-varying.dts').samples
+        count = 12
+        low = [(a, b, c)[i % 3] for i in range(count)]
+        high = [(b, c, a)[i % 3] for i in range(count)]
+
+        def layers(i):
+            # One programme over both layers. Its compatible Core is logical ID 8.
+            return lower(low[i]), upper((high[i],), ((1, 1),), (8,))
+
+        def unit(i, omit=()):
+            return b''.join(omit_static(layer) if n in omit else layer for n, layer in enumerate(layers(i)))
+        full = [unit(i) for i in range(count)]
+        # ExSS 1 inherits from AU 1 on. ExSS 0 inherits on odd AUs and
+        # declares again on even ones, Table 7-2.
+        omitted = [unit(i, () if i == 0 else (1,) if i % 2 == 0 else (0, 1)) for i in range(count)]
+        self.assertLess(len(omitted[1]), len(full[1]))
+        expected = self.core_carrier(high)
+        for data in (full, omitted):
+            path, _ = self.carrier('dts-compatible', b''.join(data), '--presentation', '0')
+            self.assertTrue(path.read_bytes() == expected)
+        # A read starting at AU 2 has a declared ExSS 0 but no ExSS 1 directory.
+        self.assertEqual(self.chain_reject(b''.join(omitted[2:]), 0), len(lower(low[2])))
+        self.assertEqual(self.chain_reject(b''.join(omitted[1:]), 0), 0)
+        # A reset forgets every layer's directory. Complete AUs start again.
+        self.host(0, (expected, omitted),
+                  (b'', omitted[1:2], 0, 0),
+                  (b'', omitted[2:3], 0, len(lower(low[2]))),
+                  (self.core_carrier(high[2:4]), [full[2], omitted[3]]))
+        # A matrix-mixed ExSS 0 only parses with its inherited mixing layout.
+        # Alone, an omitted ExSS 0 keeps the single-substream reading.
+        matrix = Matrix(61, ((0, 61), (49, 0)))
+
+        def mixed(i, omit=()):
+            parts = (mix_au((low[i],), (matrix,), masks=(1,), links=(0,)), upper((high[i],), ((1, 1),), (8,)))
+            return b''.join(omit_static(part) if n in omit else part for n, part in enumerate(parts))
+        data = [mixed(i, (0, 1) if i else ()) for i in range(count)]
+        path, _ = self.carrier('dts-compatible', b''.join(data), '--presentation', '0')
+        self.assertTrue(path.read_bytes() == expected)
+        alone = omit_static(mix_au((low[1],), (matrix,), masks=(1,), links=(0,)))
+        self.assertEqual(self.chain_reject(data[0] + alone, 0), len(data[0]))
+        # Two assets exchanging their order need the static directory.
+        pair = lower(low[0]) + upper((high[0], low[0]), ((1, 1),), (8,), order=(1, 0))
+        moved = lower(low[1]) + omit_static(upper((high[1], low[1]), ((1, 1),), (8,), order=(0, 1)))
+        self.assertEqual(self.chain_reject(pair + moved, 0), len(pair) + len(lower(low[1])))
 
     def test_type_iv_sequence(self):
         # Pc = 0x411 can mean 512 ticks over eight lanes or 2048

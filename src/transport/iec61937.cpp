@@ -204,7 +204,7 @@ Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
 Iec61937Result iec::CompatibleCore::push(std::span<const std::uint8_t> input) {
     // The decoders' presentation path reads the same chain, so a programme
     // number names the same compatible Core in every entry point.
-    auto unit = dts::inspect_exss_chain(input, true);
+    auto unit = dts::inspect_exss_chain(input, true, statics);
     if (!unit.error.empty()) return {unit.error, unit.byte_offset};
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != input.size())
         return {"expected one DTS access unit", unit.consumed_bytes};
