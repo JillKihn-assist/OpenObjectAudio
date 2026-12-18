@@ -207,6 +207,8 @@ int main(int argc, char** argv) try {
     std::uint64_t units{}, majors{}, last_major{}, prefix{};
     std::optional<Anchor> anchor;
     TruehdInput source(input, path, selection);
+    // The probe reports each coded AU once, even where MP4 edits replay it.
+    source.skip_replays();
     const auto stream = source.stream_index();
     for (;;) {
         auto bytes = source.next();
