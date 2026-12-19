@@ -432,7 +432,8 @@ void replacement_matrices() {
     // decoded, so damaging its first segment leaves the output unchanged.
     for (bool version : {false, true}) {
         auto data = packet(version, 5);
-        const auto& frame = inspect_dts_access_unit(data, true).asset().xll;
+        const auto unit = inspect_dts_access_unit(data, true);
+        const auto& frame = unit.asset().xll;
         std::size_t offset = frame.navi_offset + frame.navi_bytes;
         for (unsigned wire = 0; wire < (version ? 1u : 2u); ++wire)
             offset += 1u + (unsigned{data.at(frame.navi_offset + 2 * wire)} << 8 | data.at(frame.navi_offset + 2 * wire + 1));
