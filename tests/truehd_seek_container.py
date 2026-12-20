@@ -164,6 +164,16 @@ class ContainerSeekTests(SeekCase):
                     total = sum(b - a for a, b in spans)
                     self.invoke(data, f'0 1\n{total - 1} 2', '--target', '5.1', reject=True)
 
+    def test_wide_empty_edit(self):
+        # At 24 bytes per frame, exporting this entire silent range would
+        # wrap the byte count to zero. Short reads at either end remain valid.
+        gap = 1 << 61
+        data = mp4((self.units, 48000, None, 0), elst=edit_list((-1, gap), (80, 3), version=1))
+        pcm, stats = self.invoke(data, f'0 2\n{gap - 1} 2', '--target', '5.1')
+        self.assertEqual(stats['frames'], gap + 3)
+        self.assertEqual(pcm, bytes(3 * 24) + self.references[1][0][80 * 24:81 * 24])
+        self.invoke(data, f'0 {gap}', '--target', '5.1', reject=True)
+
     def test_leading_empty_edit(self):
         # 100 ticks at 44.1 kHz place media sample 72 at output frame 109.
         # The movie sum ends the output at 381, one frame before the sum of

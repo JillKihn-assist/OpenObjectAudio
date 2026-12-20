@@ -5,12 +5,12 @@
 #ifdef OOA_TRUEHD_CONTAINERS
 #include "packet_seek_source.hpp"
 #include "truehd_container.hpp"
-#include <map>
 #endif
 
 #include <algorithm>
 #include <charconv>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -46,15 +46,28 @@ public:
 #ifdef OOA_TRUEHD_CONTAINERS
         if (range.stream || range.segment || TruehdContainer::recognizes(input)) {
             container_.emplace(path, range.stream, range.segment);
-            leading_ = silence_ = static_cast<std::uint64_t>(container_->leading_silence());
+            // Intersect the 64-bit empty edit with the requested range
+            // before splitting the selected silence into output blocks.
+            leading_ = static_cast<std::uint64_t>(container_->leading_silence());
+            const auto skipped = std::min(leading_, skip_);
+            skip_ -= skipped;
+            silence_ = std::min(leading_ - skipped, limit_.value_or(leading_));
             starts_ = container_->replay_starts();
             if (!starts_.empty()) {
                 targets_ = starts_;
                 std::ranges::sort(targets_);
                 const auto [end, last] = std::ranges::unique(targets_);
                 targets_.erase(end, last);
+                // Match the seek tool's default checkpoint budget. Keep the
+                // earliest target and sample the sorted distinct starts.
+                // Each unselected edit can replay from a preceding state.
+                constexpr std::uint64_t budget = 128;
+                if (targets_.size() > budget) {
+                    for (std::uint64_t i = 0; i < budget; ++i)
+                        targets_[i] = targets_[i * targets_.size() / budget];
+                    targets_.resize(budget);
+                }
                 bytes_.emplace(input_, container_->matroska());
-                points_.resize(1); // The parked frontier worker.
             }
         }
 #else
@@ -144,8 +157,9 @@ public:
     bool select(unsigned frames, Write write, Fill fill) {
         while (silence_) {
             const auto count = static_cast<unsigned>(std::min<std::uint64_t>(silence_, 1u << 16));
+            if (!fill(count)) return false;
             silence_ -= count;
-            if (!emit(count, [&](unsigned, unsigned n) { return fill(n); })) return false;
+            written_ += count;
         }
         for (unsigned offset = 0; offset < frames;) {
             unsigned count = frames - offset;
@@ -172,9 +186,8 @@ public:
 
 private:
 #ifdef OOA_TRUEHD_CONTAINERS
-    // Each later pass restores the worker saved before the packet holding
-    // its first sample, then rereads the elementary stream from there. The
-    // replay preroll is therefore under one packet plus the worker delay.
+    // Each later pass restores the closest saved worker at or before
+    // its first sample and rereads the elementary stream from there.
     // The worker that reached the furthest packet is parked while others
     // replay, and resumes after the last pass so the whole track is still
     // decoded and checked once.
@@ -184,20 +197,20 @@ private:
         if (!final_ && (finished_ || demux.pass_done())) {
             const auto frontier = demux.media_position();
             if (pass_ < starts_.size()) {
-                const auto found = saved_.find(starts_[pass_++]);
-                if (found == saved_.end()) throw std::runtime_error("MP4 edit extends past the audio track");
-                if (!replaying_ && !ended_) {
-                    save(0u);
-                    points_[0] = {frontier, logical_};
-                }
-                const auto point = points_[found->second];
-                restore(found->second);
+                const auto target = starts_[pass_++];
+                const auto after = std::ranges::upper_bound(points_, target, {}, &Point::media);
+                if (after == points_.begin() || target >= frontier)
+                    throw std::runtime_error("MP4 edit extends past the audio track");
+                if (!replaying_ && !ended_) save(0u);
+                const auto point = *std::prev(after);
+                // Slot zero parks the frontier, so the first point uses slot one.
+                restore(static_cast<unsigned>(after - points_.begin()));
                 demux.replay(point.media, frontier, delay_);
                 cursor_ = point.byte;
                 replaying_ = true;
                 finished_ = false;
                 farthest_ = std::max<std::uint64_t>(farthest_, static_cast<std::uint64_t>(frontier - point.media));
-                preroll_ = std::max<std::uint64_t>(preroll_, static_cast<std::uint64_t>(found->first - point.media));
+                preroll_ = std::max<std::uint64_t>(preroll_, static_cast<std::uint64_t>(target - point.media));
             } else {
                 final_ = true;
                 if (ended_) {
@@ -233,16 +246,10 @@ private:
             if (!packet.empty()) {
                 const auto end = demux.media_position();
                 const auto first = end - demux.packet_samples();
-                std::optional<unsigned> id;
-                while (next_target_ < targets_.size() && targets_[next_target_] < end) {
-                    const auto target = targets_[next_target_++];
-                    if (target < first) continue;
-                    if (!id) {
-                        id = static_cast<unsigned>(points_.size());
-                        save(*id);
-                        points_.push_back({first, logical_});
-                    }
-                    saved_.emplace(target, *id);
+                if (next_target_ < targets_.size() && targets_[next_target_] < end) {
+                    points_.push_back({first, logical_});
+                    save(static_cast<unsigned>(points_.size()));
+                    while (next_target_ < targets_.size() && targets_[next_target_] < end) ++next_target_;
                 }
                 bytes_->add(demux.packet_position(), packet);
                 logical_ += packet.size();
@@ -260,7 +267,6 @@ private:
     };
     std::vector<std::int64_t> starts_, targets_;
     std::vector<Point> points_;
-    std::map<std::int64_t, unsigned> saved_;
     std::optional<cli::PacketSeekSource> bytes_;
     std::size_t pass_{}, next_target_{};
     std::uint64_t logical_{}, cursor_{}, farthest_{}, preroll_{};
@@ -272,7 +278,7 @@ public:
     // media frames from the decoded frontier back to a replay start.
     std::size_t replay_points() const {
 #ifdef OOA_TRUEHD_CONTAINERS
-        return points_.empty() ? 0 : points_.size() - 1;
+        return points_.size();
 #else
         return 0;
 #endif

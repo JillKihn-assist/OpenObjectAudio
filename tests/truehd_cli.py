@@ -9,11 +9,12 @@ import tempfile
 import unittest
 
 from cli_tests import matroska_tracks, mkv_audio, wav_payload
-from truehd_containers import access_units, matroska, mp4, segmented_track, edit_list
+from truehd_containers import access_units, audible, matroska, mp4, segmented_track, edit_list
 from truehd_matrix import rate_vector
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth
 from truehd_render import FRAME_BYTES_51, RenderCase, points, timeline
+from truehd_render_clock import levels, stream
 
 
 class TruehdCliTests(RenderCase):
@@ -116,6 +117,24 @@ class TruehdCliTests(RenderCase):
         segment, = [row for row in rows if row['type'] == 'segment']
         self.assertEqual(segment['leading_silence'], 0)
 
+    def test_replay_checkpoint_budget(self):
+        # Reverse 160 AU excerpts, then alternate repeated starts with
+        # forward jumps past the original frontier and back to the head.
+        units = access_units(stream(192 * 40))
+        edits = [(i * 40 + 3, 6) for i in reversed(range(160))]
+        edits += [(7150, 42), (135, 15), (135, 15), (0, 2), (7660, 20), (100, 20), (7660, 20)]
+        duration = sum(n for _, n in edits)
+        source = self.source('replays.mp4', mp4((units, 48000, None, duration), elst=edit_list(*edits)))
+        rows = self.invoke('decode', source, '--scene')
+        expected = b''.join(struct.pack('<3f', *(v / 512 for v in levels(i // 40)))
+                            for start, n in edits for i in range(start, start + n))
+        self.check_wave(rows, 3, expected)
+        self.assertLessEqual(rows[-1]['replay_states'], 128)
+        self.assertGreaterEqual(rows[-1]['replay_preroll'], 40)
+        # Inspection still visits the coded track once.
+        report = self.invoke('inspect', source)
+        self.assertEqual(report[-1]['frames'], len(units))
+
     def test_inspect_timeline(self):
         eac3 = Path(__file__).with_name('c_api_room.ec3').read_bytes()
         tracks = [mkv_audio(), mkv_audio(b'A_TRUEHD', channels=8)]
@@ -173,6 +192,17 @@ class TruehdCliTests(RenderCase):
         rows = self.invoke('render', raw, '--target', '5.1', '--assume-au-offset')
         self.assertTrue(rows[0]['assume_au_offset'])
         self.check_wave(rows, 6, struct.pack('<6f', -96/512, 0, 0, 0, 0, 0) * 40)
+
+    @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
+    def test_binaural_replays(self):
+        # The first replay resumes from the first AU and drains the filter.
+        # Later passes revisit both the same offset and the short final AU.
+        spans = [9, (55, 90), (0, 353), (85, 116), (85, 100), (344, 353)]
+        edits = [(-1, spans[0]), *((a, b - a) for a, b in spans[1:])]
+        duration = sum(n for _, n in edits)
+        source = self.source('replays.mp4', mp4((self.units, 48000, None, duration), elst=edit_list(*edits)))
+        rows = self.invoke('render', source, '--target', 'binaural')
+        self.check_wave(rows, 2, audible(self.render(self.raw, 'binaural'), spans, 8))
 
     @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
     def test_binaural_discard_padding(self):

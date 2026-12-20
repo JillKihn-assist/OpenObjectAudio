@@ -144,7 +144,7 @@ struct Timeline {
     std::deque<Window> windows{{0, INT64_MAX}};
     // Later passes. Each starts before the previous window ends, so its
     // first sample must be decoded again from an earlier worker state.
-    std::deque<std::deque<Window>> replays{};
+    std::deque<std::vector<Window>> replays{};
     std::int64_t minimum_frames{};
     // Output frames of a leading empty edit, before the first media sample.
     std::int64_t silence{};
@@ -538,10 +538,14 @@ Timeline movie_timeline(const std::filesystem::path& path, const AVStream& strea
             // A window that starts before the previous one ends (a repeat,
             // an earlier edit, or movie rounding that gives an edit one more
             // frame than its media span) needs a second decode, not a cut.
-            auto& pass = timeline.replays.empty() ? timeline.windows : timeline.replays.back();
-            if (pass.empty() || window.begin >= pass.back().end) pass.push_back(window);
-            else if (truehd_edits) timeline.replays.push_back({window});
-            else throw std::runtime_error("overlapping or out-of-order MP4 media edits");
+            if (timeline.replays.empty() && (timeline.windows.empty() || window.begin >= timeline.windows.back().end)) {
+                timeline.windows.push_back(window);
+            } else {
+                if (!truehd_edits) throw std::runtime_error("overlapping or out-of-order MP4 media edits");
+                if (timeline.replays.empty() || window.begin < timeline.replays.back().back().end)
+                    timeline.replays.emplace_back();
+                timeline.replays.back().push_back(window);
+            }
         }
     }
     if (timeline.windows.empty()) throw std::runtime_error("MP4 edits select no PCM samples");
@@ -790,7 +794,8 @@ struct cli::TimedAudioInput::State {
         pending.clear();
         timeline.windows.clear();
         if (!timeline.replays.empty()) {
-            timeline.windows = std::move(timeline.replays.front());
+            const auto& pass = timeline.replays.front();
+            timeline.windows.assign(pass.begin(), pass.end());
             timeline.replays.pop_front();
         }
         append(delay, false);

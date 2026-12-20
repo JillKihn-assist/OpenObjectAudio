@@ -62,6 +62,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     std::ifstream file(request.input, std::ios::binary);
     TruehdRange range;
     range.segment = request.segment;
+    if (request.command == "inspect") range.frames = 0;
     if (source == TruehdSource::container) range.stream = request.stream;
     else if (request.stream.value_or(0)) throw std::runtime_error("raw TrueHD has only stream 0");
     TruehdInput input(file, request.input.c_str(), range);

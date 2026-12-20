@@ -206,6 +206,7 @@ int main(int argc, char** argv) try {
     std::uint64_t payloads{}, last_target{};
     std::uint64_t units{}, majors{}, last_major{}, prefix{};
     std::optional<Anchor> anchor;
+    selection.frames = 0; // Report coded AUs without walking empty edits.
     TruehdInput source(input, path, selection);
     // The probe reports each coded AU once, even where MP4 edits replay it.
     source.skip_replays();

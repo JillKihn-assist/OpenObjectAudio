@@ -195,10 +195,12 @@ public:
     Index::Cost write(u64 start, u64 count, u64 epoch, std::FILE* out) {
         if (!count || start >= frames_ || count > frames_ - start)
             throw std::out_of_range("range_out_of_bounds");
+        const auto stride = index_.channels() * 4;
+        if (count > UINT64_MAX / stride) throw std::overflow_error("PCM range exceeds byte clock");
         if (start < silence_) {
             const auto n = std::min(count, silence_ - start);
-            bytes_.assign(static_cast<std::size_t>(std::min<u64>(n, 1u << 16)) * index_.channels() * 4, 0);
-            for (auto left = n * index_.channels() * 4; left;) {
+            bytes_.assign(static_cast<std::size_t>(std::min<u64>(n, 1u << 16)) * stride, 0);
+            for (auto left = n * stride; left;) {
                 const auto size = static_cast<std::size_t>(std::min<u64>(left, bytes_.size()));
                 if (std::fwrite(bytes_.data(), 1, size, out) != size) throw std::runtime_error("PCM write failed");
                 left -= size;

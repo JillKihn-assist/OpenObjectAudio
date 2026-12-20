@@ -459,6 +459,14 @@ class ContainerTests(RenderCase):
         self.check(mp4((self.aus, 90000, None, 330), movie_clock=44100, elst=edit_list((0, 330))), [(0, 353)])
         self.check(mp4((self.aus, 48000, None, 360)), [(0, 353)])
 
+    def test_mp4_wide_empty_edit_ranges(self):
+        # A version-1 duration can dwarf the media. Read only two frames
+        # at the head and across the transition to sample 80.
+        gap = 1 << 61
+        data = mp4((self.aus, 48000, None, 0), elst=edit_list((-1, gap), (80, 3), version=1))
+        self.check(data, [2], '--frames', '2')
+        self.check(data, [1, (80, 81)], '--start-sample', str(gap - 1), '--frames', '2')
+
     def test_mp4_leading_empty_edit_rounding(self):
         # Separately, 108 124/147 and 272 16/147 frames round up to 382.
         # Their movie sum, 380 140/147, ends the output at frame 381.
