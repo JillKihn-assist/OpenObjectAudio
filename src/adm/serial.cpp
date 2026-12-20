@@ -115,6 +115,8 @@ struct Frame {
     bool local{}; // timeReference local
     std::optional<std::vector<Track>> transport;
     const XmlTreeNode* afe{};
+    // A divided frame's combined chunks, consumed by apply() in place of afe.
+    std::optional<XmlTreeNode> combined;
 };
 
 std::vector<Track> read_transport(const XmlTreeNode& node, const std::string& uri, std::uint32_t channels) {
@@ -162,20 +164,32 @@ std::vector<Track> read_transport(const XmlTreeNode& node, const std::string& ur
     return transport;
 }
 
-std::uint64_t frame_counter(const XmlTreeNode& node, std::string_view id) {
+// FF_ and eight hexadecimal digits (eleven in BS.2125-0), plus _zz, the
+// two-digit hexadecimal chunk index from one, on a divided frame's chunk
+// (BS.2125-1 A1.5.1).
+std::uint64_t frame_counter(const XmlTreeNode& node, std::string_view id, std::optional<std::uint32_t>& chunk) {
     id = trim(id);
-    // FF_ and eight hexadecimal digits (eleven in BS.2125-0), plus _zz on a
-    // divided frame's chunk.
     if (!id.starts_with("FF_"))
         invalid(node, "invalid frameFormatID");
     id.remove_prefix(3);
-    if (id.size() > 3 && id[id.size() - 3] == '_' && hex_digits(id.substr(id.size() - 2)))
+    if (id.size() > 3 && id[id.size() - 3] == '_' && hex_digits(id.substr(id.size() - 2))) {
+        unsigned index{};
+        std::from_chars(id.data() + id.size() - 2, id.data() + id.size(), index, 16);
+        if (index == 0)
+            invalid(node, "chunk index 00 in frameFormatID");
+        chunk = index;
         id.remove_suffix(3);
+    }
     std::uint64_t counter{};
     if ((id.size() != 8 && id.size() != 11) || !hex_digits(id) ||
         std::from_chars(id.data(), id.data() + id.size(), counter, 16).ec != std::errc{} || counter == 0)
         invalid(node, "invalid frameFormatID");
     return counter;
+}
+
+// The element types chunkAdmElement may name (BS.2125-1 Table 12).
+bool adm_element_name(std::string_view name) {
+    return id_attribute(name) || name == "audioBlockFormat";
 }
 
 Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSerialOptions& options) {
@@ -267,7 +281,7 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSeri
                                "countToFull", "numMetadataChunks", "countToSameChunk"});
     auto& h = frame.header;
     h.frame_format_id = trim(required(*format, "frameFormatID"));
-    h.counter = frame_counter(*format, h.frame_format_id);
+    h.counter = frame_counter(*format, h.frame_format_id, h.chunk);
     const auto type = trim(required(*format, "type"));
     if (type == "header")
         h.type = AdmSerialFrameType::header;
@@ -281,8 +295,10 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSeri
         h.type = AdmSerialFrameType::all;
     else
         invalid(*format, "invalid frame type");
-    if (h.type == AdmSerialFrameType::divided)
-        unsupported(*format, "divided S-ADM frames are unsupported");
+    const bool divided = h.type == AdmSerialFrameType::divided;
+    if (divided != h.chunk.has_value())
+        invalid(*format, divided ? "a divided frame's frameFormatID lacks its chunk index"
+                                 : "a chunk index on a frame that is not divided");
     if (const auto* reference = format->attribute("timeReference")) {
         const auto value = trim(*reference);
         if (value == "local")
@@ -294,13 +310,31 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSeri
     if (const auto* flow = format->attribute("flowID"))
         h.flow_id = std::string(trim(*flow));
     if (const auto* count = format->attribute("countToFull")) {
+        // BS.2125-1 Table 10 covers the other four types.
+        if (divided)
+            invalid(*format, "countToFull on a divided frame");
         h.count_to_full = integer(*count);
         if (!h.count_to_full)
             invalid(*format, "invalid countToFull");
     }
+    // Table 11: numMetadataChunks (required) and countToSameChunk belong to
+    // divided frames. A frame has at least two chunks, at most 255 by zz.
     for (const char* name : {"numMetadataChunks", "countToSameChunk"})
-        if (const auto* count = format->attribute(name); count && !integer(*count))
-            invalid(*format, std::string("invalid ") + name);
+        if (const auto* count = format->attribute(name); count && !divided)
+            invalid(*format, std::string(name) + " on a frame that is not divided");
+    if (divided) {
+        const auto chunks = integer(required(*format, "numMetadataChunks"));
+        if (!chunks || *chunks < 2 || *chunks > 255)
+            invalid(*format, "invalid numMetadataChunks");
+        h.chunk_count = static_cast<std::uint32_t>(*chunks);
+        if (*h.chunk > h.chunk_count)
+            invalid(*format, "chunk index beyond numMetadataChunks");
+        if (const auto* count = format->attribute("countToSameChunk")) {
+            h.count_to_same_chunk = integer(*count);
+            if (!h.count_to_same_chunk || *h.count_to_same_chunk == 0)
+                invalid(*format, "invalid countToSameChunk");
+        }
+    }
     h.start = required(*format, "start");
     h.duration = required(*format, "duration");
     frame.start = parse_source_time(trim(h.start), false, frame_time_version, limits, format->where).seconds;
@@ -315,6 +349,14 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSeri
     for (const auto& child : format->children) {
         if (child.uri != uri)
             continue;
+        if (child.local == "chunkAdmElement" && divided) {
+            check_attributes(child, {});
+            const auto name = trim(child.text);
+            if (!child.children.empty() || !adm_element_name(name))
+                invalid(child, "chunkAdmElement must name an ADM element type");
+            h.chunk_elements.emplace_back(name);
+            continue;
+        }
         if (child.local != "changedIDs")
             unsupported(child, "unsupported " + child.local + " in frameFormat");
         check_attributes(child, {});
@@ -547,7 +589,8 @@ void extend(Channel& channel, Channel incoming) {
 
 void apply(State& state, Frame& frame, const XmlLimits& limits) {
     if (frame.afe) {
-        XmlTreeNode afe = *frame.afe;
+        XmlTreeNode afe = frame.combined ? std::move(*frame.combined) : *frame.afe;
+        frame.combined.reset();
         if (!trim(afe.text).empty())
             invalid(afe, "unexpected text in audioFormatExtended");
         canonical_namespace(afe, frame.afe->uri);
@@ -954,6 +997,37 @@ struct AdmSerialReader::Impl {
     std::uint32_t sample_count{}, consumed{};
     bool waiting{};
 
+    // Divided frames (BS.2125-1 A1.2.4, A1.3.3). Each static chunk index
+    // keeps its latest content across the frames of a flow; a frame's last
+    // chunk joins them with its own dynamic elements into one snapshot.
+    struct Part {
+        std::vector<std::pair<std::string, std::string>> attributes; // Of audioFormatExtended.
+        std::vector<XmlTreeNode> elements; // In the ADM namespace.
+        std::size_t bytes{};               // Of the chunk document.
+    };
+    std::map<std::uint32_t, Part> parts;
+    std::size_t part_bytes{};
+    std::optional<std::vector<Track>> part_transport; // The latest selected transport.
+    std::uint32_t chunk_count{};                      // numMetadataChunks of the flow.
+    // The divided frame being received.
+    struct Pending {
+        std::uint64_t counter;
+        std::optional<std::string> flow;
+        ExactSeconds start, duration;
+        AdmSerialTimeReference reference;
+        std::uint32_t last;
+        bool contiguous; // With the previous frame.
+    };
+    std::optional<Pending> pending;
+
+    void forget_chunks() noexcept {
+        parts.clear();
+        part_bytes = 0;
+        part_transport.reset();
+        chunk_count = 0;
+        pending.reset();
+    }
+
     explicit Impl(AdmSerialOptions o)
         : options(std::move(o)),
           xml_limits{options.limits.max_axml_bytes, options.limits.max_xml_depth, options.limits.max_xml_nodes,
@@ -1038,6 +1112,143 @@ struct AdmSerialReader::Impl {
     AdmSerialFrame apply_frame(std::string_view text) {
         const auto root = read_xml_tree(text, xml_limits);
         auto frame = read_frame(root, xml_limits, options);
+        if (frame.header.type == AdmSerialFrameType::divided)
+            return apply_chunk(root, frame, text.size());
+        // Another frame type ends the flow's chunk sequence.
+        forget_chunks();
+        return present(root, frame, frame.header.type != AdmSerialFrameType::intermediate);
+    }
+
+    // A chunk of a divided frame. Chunks of one frame share its counter,
+    // flow, times and numMetadataChunks and arrive in index order; the last
+    // index holds the dynamic metadata and ends the frame.
+    AdmSerialFrame apply_chunk(const XmlTreeNode& root, Frame& frame, std::size_t bytes) {
+        const auto& header = frame.header;
+        const bool same_flow = counter && flow == header.flow_id;
+        if (same_flow && reference != header.time_reference)
+            invalid(root, "timeReference changes within a flow");
+        if (pending && pending->counter == header.counter && pending->flow == header.flow_id) {
+            if (pending->start != frame.start || pending->duration != frame.duration ||
+                pending->reference != header.time_reference || chunk_count != header.chunk_count)
+                invalid(root, "chunks of one divided frame disagree on its times or numMetadataChunks");
+            if (*header.chunk <= pending->last)
+                invalid(root, "divided frame chunk repeated or out of order");
+        } else {
+            if (same_flow && *counter == header.counter)
+                invalid(root, "divided frame chunk after the frame's last chunk");
+            const bool contiguous = same_flow && *counter + 1 == header.counter && end == frame.start;
+            // The flow's numMetadataChunks should stay the same (Table 11);
+            // a frame that does not continue the previous one starts over.
+            if (contiguous && chunk_count && chunk_count != header.chunk_count)
+                invalid(root, "numMetadataChunks changes within a flow");
+            if (!contiguous || !chunk_count) {
+                forget_chunks();
+                chunk_count = header.chunk_count;
+            }
+            pending = Pending{header.counter, header.flow_id, frame.start, frame.duration,
+                              header.time_reference, 0, contiguous};
+        }
+        pending->last = *header.chunk;
+
+        Part part;
+        if (frame.afe) {
+            XmlTreeNode afe = *frame.afe;
+            canonical_namespace(afe, frame.afe->uri);
+            part.attributes = std::move(afe.attributes);
+            part.elements = std::move(afe.children);
+        }
+        if (frame.transport)
+            part_transport = frame.transport;
+        // Identifiers, blocks and transport are checked in isolation, as for
+        // a waiting frame.
+        State isolated;
+        apply(isolated, frame, xml_limits);
+
+        if (*header.chunk != chunk_count) {
+            // A local block time counts from its own frame, so it cannot be
+            // kept for later frames.
+            if (frame.local)
+                for (const auto& element : part.elements)
+                    for (const auto& block : element.children)
+                        if (block.local == "audioBlockFormat" &&
+                            (block.attribute("lstart") || block.attribute("lduration")))
+                            unsupported(block, "a static chunk of a local flow carries frame-relative blocks");
+            part.bytes = bytes;
+            const auto old = parts.find(*header.chunk);
+            const auto kept = part_bytes - (old == parts.end() ? 0 : old->second.bytes);
+            if (bytes > options.limits.max_axml_bytes - kept)
+                throw XmlError(XmlErrorKind::resource_limit, root.where,
+                               "kept S-ADM chunks exceed the AXML byte budget");
+            part_bytes = kept + bytes;
+            parts.insert_or_assign(*header.chunk, std::move(part));
+            AdmSerialFrame result{header, AdmSerialStatus::partial, epoch};
+            sample_count = consumed = 0;
+            return result;
+        }
+
+        // The last chunk. Every static chunk received since the flow became
+        // contiguous makes a complete frame; before that, continuous metadata
+        // stands in for chunks not yet received.
+        const bool contiguous = pending->contiguous;
+        pending.reset();
+        bool all = true;
+        for (std::uint32_t i = 1; i < chunk_count; ++i)
+            all = all && parts.contains(i);
+        const bool continuous = state && contiguous;
+        if (!all && !continuous) {
+            frame.transport.reset();
+            frame.afe = nullptr;
+            return present(root, frame, false);
+        }
+        XmlTreeNode shell;
+        shell.uri = adm_uri;
+        shell.local = "audioFormatExtended";
+        shell.where = frame.afe ? frame.afe->where : root.where;
+        XmlTreeNode combined = shell;
+        std::set<std::string> ids;
+        std::set<std::pair<std::string, std::string>> unkeyed;
+        const auto add = [&](const std::vector<XmlTreeNode>& elements) {
+            for (const auto& element : elements) {
+                const auto* attribute = element.uri == adm_uri ? id_attribute(element.local) : nullptr;
+                if (attribute) {
+                    if (const auto* id = element.attribute(attribute))
+                        ids.insert(key(canonical_adm_id(element.local, *id, element.where)));
+                } else {
+                    unkeyed.emplace(element.uri, element.local);
+                }
+                combined.children.push_back(element);
+            }
+        };
+        for (const auto& [index, kept] : parts) {
+            if (!kept.attributes.empty())
+                combined.attributes = kept.attributes;
+            add(kept.elements);
+        }
+        if (!part.attributes.empty())
+            combined.attributes = part.attributes;
+        add(part.elements);
+        if (!all) {
+            // Channel formats are dynamic: they come from the chunks alone.
+            if (combined.attributes.empty())
+                combined.attributes = state->afe_attributes;
+            for (const auto& [id, element] : state->elements)
+                if (!ids.contains(id))
+                    combined.children.push_back(element);
+            for (const auto& element : state->others)
+                if (!unkeyed.contains({element.uri, element.local}))
+                    combined.children.push_back(element);
+            if (!part_transport)
+                part_transport = state->transport;
+        }
+        if (!part_transport)
+            invalid(root, "divided frames lack a transportTrackFormat");
+        frame.transport = part_transport;
+        frame.afe = &shell;
+        frame.combined = std::move(combined);
+        return present(root, frame, true);
+    }
+
+    AdmSerialFrame present(const XmlTreeNode& root, Frame& frame, bool complete) {
         const auto& header = frame.header;
         const bool same_flow = counter && flow == header.flow_id;
         // BS.2125-1 Table 9: timeReference is fixed for an entire flow.
@@ -1045,7 +1256,6 @@ struct AdmSerialReader::Impl {
             invalid(root, "timeReference changes within a flow");
         const bool contiguous = same_flow && *counter + 1 == header.counter && end == frame.start;
         const bool continuous = state && contiguous;
-        const bool complete = header.type != AdmSerialFrameType::intermediate;
         if (complete && !frame.transport)
             invalid(root, "a complete frame lacks a transportTrackFormat");
         const bool rebuild = complete || frame.afe || frame.transport || !header.changes.empty();
@@ -1189,6 +1399,7 @@ std::uint32_t AdmSerialReader::remaining() const noexcept { return impl_->sample
 void AdmSerialReader::reset() noexcept {
     auto& state = *impl_;
     state.unlock();
+    state.forget_chunks();
     state.counter.reset();
     state.pushed = true;
     state.sample_count = state.consumed = 0;

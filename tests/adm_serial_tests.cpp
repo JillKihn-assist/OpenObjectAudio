@@ -118,18 +118,21 @@ struct FrameText {
     std::string attributes{}; // Extra frameFormat attributes.
     unsigned counter = 0;     // Defaults to k + 1.
     bool namespaced = false;
+    unsigned chunk = 0;          // A divided frame's chunk index.
+    std::string format_children{}; // Such as chunkAdmElement.
 };
 
 std::string frame(const FrameText& f) {
-    char id[16];
+    char id[24];
     std::snprintf(id, sizeof id, "FF_%08X", f.counter ? f.counter : f.k + 1);
+    if (f.chunk) std::snprintf(id + 11, sizeof id - 11, "_%02X", f.chunk);
     std::string text = std::string("<?xml version=\"1.0\"?><frame version=\"ITU-R_BS.2125-1\"") +
                        (f.namespaced ? " xmlns=\"urn:metadata-schema:adm\"" : "") +
                        "><frameHeader><frameFormat frameFormatID=\"" + id + "\" start=\"" + time(10, f.k) +
                        "\" duration=\"00:00:00.02000\" type=\"" + std::string(f.type) +
                        "\" flowID=\"0f3c2a7e-6f8b-4c1d-9a51-2c7d3e4b5a60\"" + f.attributes + ">";
     if (!f.changed.empty()) text += "<changedIDs>" + f.changed + "</changedIDs>";
-    text += "</frameFormat>";
+    text += f.format_children + "</frameFormat>";
     if (f.with_transport) text += transport;
     text += "</frameHeader>";
     if (f.namespaced)
@@ -881,7 +884,7 @@ void rejects_frames() {
     auto local = full(2);
     local.attributes = " timeReference=\"local\"";
     failing(AdmErrorKind::invalid_data, frame(local), __LINE__);
-    failing(AdmErrorKind::unsupported, edit(full(2), "type=\"full\"", "type=\"divided\""), __LINE__);
+    failing(AdmErrorKind::invalid_data, edit(full(2), "type=\"full\"", "type=\"divided\""), __LINE__);
     failing(AdmErrorKind::invalid_data, edit(full(2), "type=\"full\"", "type=\"partial\""), __LINE__);
     failing(AdmErrorKind::invalid_data, edit(full(2), "start=\"10:00:00.04000\"", "start=\"10:00:00.04001\""),
             __LINE__);
@@ -955,6 +958,327 @@ void options_and_limits() {
     CHECK(header.status == AdmSerialStatus::waiting && header.epoch == 8);
 }
 
+// The same frame as divided chunks, laid out as in BS.2125-1 A2.3: chunk 1
+// holds programmes, contents and objects, 2 the pack and stream formats, 3
+// the track formats and UIDs, and the last chunk the channel formats with
+// their blocks. Only the static chunks listed are sent, in that order, then
+// the last one; the first document carries the transport.
+std::vector<std::string> divided(const FrameText& f, const std::vector<unsigned>& statics, unsigned count = 4,
+                                 std::string_view extra = {}) {
+    std::vector<std::string> parts(count + 1);
+    for (std::size_t at = 0; at < f.afe.size();) {
+        const auto open = f.afe.find('<', at);
+        if (open == std::string::npos) break;
+        const auto name_end = f.afe.find_first_of(" />", open + 1);
+        const auto name = f.afe.substr(open + 1, name_end - open - 1);
+        const auto tag_end = f.afe.find('>', open);
+        const auto end = f.afe[tag_end - 1] == '/' ? tag_end + 1
+                                                   : f.afe.find("</" + name + ">", open) + name.size() + 3;
+        unsigned index = count;
+        if (count > 2 && (name == "audioPackFormat" || name == "audioStreamFormat")) index = 2;
+        else if (count > 3 && (name == "audioTrackFormat" || name == "audioTrackUID")) index = 3;
+        else if (name != "audioChannelFormat") index = 1;
+        parts[index] += f.afe.substr(open, end - open);
+        at = end;
+    }
+    std::vector<std::string> docs;
+    auto order = statics;
+    order.push_back(count);
+    for (const auto index : order) {
+        auto c = f;
+        c.type = "divided";
+        c.afe = parts[index];
+        c.with_transport = docs.empty() && f.with_transport;
+        c.chunk = index;
+        c.attributes += " numMetadataChunks=\"" + std::to_string(count) + "\"" + std::string(extra);
+        docs.push_back(frame(c));
+    }
+    return docs;
+}
+
+// A2.3's rotation: the first frame carries every chunk, then one static chunk
+// in turn with the dynamic chunk.
+std::vector<unsigned> rotation(unsigned k, unsigned count = 4) {
+    if (k == 0) {
+        std::vector<unsigned> all;
+        for (unsigned i = 1; i < count; ++i) all.push_back(i);
+        return all;
+    }
+    return {(k - 1) % (count - 1) + 1};
+}
+
+struct Step {
+    unsigned k;
+    std::string reference;          // A frame for the reference reader, if any.
+    std::vector<std::string> chunks; // The same frame as divided chunks.
+};
+
+// Plays a flow of complete or intermediate frames and the same content as
+// divided chunks side by side. Static chunks return partial without PCM; the
+// last chunk must match the reference frame's status, epoch, sample range,
+// accumulated AXML and rendered output.
+Output twin_divided(const std::vector<Step>& steps, std::vector<AdmSerialFrame>* headers = {}) {
+    auto whole = reader(), chunked = reader();
+    Render a(7), b(7);
+    std::uint64_t epoch = 7, last = 7;
+    for (const auto& step : steps) {
+        const auto x = whole->push(step.reference);
+        AdmSerialFrame y;
+        for (std::size_t i = 0; i < step.chunks.size(); ++i) {
+            const auto before = chunked->metadata();
+            y = chunked->push(step.chunks[i]);
+            if (i + 1 == step.chunks.size()) break;
+            CHECK(y.status == AdmSerialStatus::partial && y.header.type == AdmSerialFrameType::divided);
+            CHECK(y.epoch == last && y.header.sample_count == 0 && chunked->remaining() == 0);
+            CHECK(!chunked->read(pcm().data(), frame_samples) && chunked->metadata() == before);
+        }
+        CHECK(y.header.type != AdmSerialFrameType::divided || y.header.chunk == y.header.chunk_count);
+        CHECK(x.status == y.status && x.epoch == y.epoch && x.header.start == y.header.start);
+        CHECK(x.header.start_sample == y.header.start_sample && x.header.sample_count == y.header.sample_count);
+        CHECK(!whole->metadata() == !chunked->metadata());
+        if (whole->metadata()) CHECK(*whole->metadata()->axml == *chunked->metadata()->axml);
+        if (headers) headers->push_back(y);
+        last = y.epoch;
+        if (x.epoch != epoch) {
+            a.reset(epoch = x.epoch);
+            b.reset(epoch);
+        }
+        play(*whole, step.k, a);
+        play(*chunked, step.k, b);
+    }
+    CHECK(a.out.written == b.out.written);
+    for (std::size_t c = 0; c < a.out.planes.size(); ++c) CHECK(a.out.planes[c] == b.out.planes[c]);
+    CHECK(a.out.elements == b.out.elements);
+    return std::move(b.out);
+}
+
+Step pair(const FrameText& reference, const std::vector<unsigned>& statics) {
+    return {reference.k, frame(reference), divided(reference, statics)};
+}
+
+void divided_frames() {
+    // A2.3's flow against the same frames sent whole.
+    std::vector<Step> steps;
+    for (unsigned k = 0; k < frames; ++k) steps.push_back(pair(full(k), rotation(k)));
+    std::vector<AdmSerialFrame> headers;
+    same(reference(), twin_divided(steps, &headers));
+    for (unsigned k = 0; k < frames; ++k) {
+        const auto& h = headers[k];
+        CHECK(h.status == AdmSerialStatus::presented && h.epoch == 7 && h.header.counter == k + 1);
+        CHECK(h.header.chunk == 4u && h.header.chunk_count == 4 && !h.header.transport_tracks);
+    }
+
+    // Two chunks: every static element in chunk 1, sent once.
+    steps.clear();
+    for (unsigned k = 0; k < frames; ++k) {
+        auto f = full(k);
+        steps.push_back({k, frame(f), divided(f, k == 0 ? std::vector<unsigned>{1} : std::vector<unsigned>{}, 2)});
+    }
+    same(reference(), twin_divided(steps));
+
+    // A complete frame stands in for the static chunks not yet received;
+    // later chunks then replace it.
+    steps = {{0, frame(full(0)), {frame(full(0))}}};
+    for (unsigned k = 1; k < frames; ++k) steps.push_back(pair(full(k), rotation(k)));
+    same(reference(), twin_divided(steps));
+    steps = {{0, frame(full(0)), {frame(full(0))}}, {1, frame(intermediate(1)), {frame(intermediate(1))}}};
+    for (unsigned k = 2; k < frames; ++k) steps.push_back(pair(full(k), rotation(k)));
+    same(reference(), twin_divided(steps));
+
+    // Joining late waits until every static chunk has arrived; the whole
+    // flow's counterpart waits on intermediate frames.
+    steps = {{2, frame(intermediate(2)), divided(full(2), rotation(2))},
+             {3, frame(intermediate(3)), divided(full(3), rotation(3))}};
+    for (unsigned k = 4; k < frames; ++k) steps.push_back(pair(full(k), rotation(k)));
+    headers.clear();
+    auto joined = twin_divided(steps, &headers);
+    same(reference(4 * frame_samples), joined, 4 * frame_samples);
+    CHECK(headers[0].status == AdmSerialStatus::waiting && headers[1].status == AdmSerialStatus::waiting);
+    CHECK(headers[2].status == AdmSerialStatus::resynchronised && headers[2].epoch == 8);
+    CHECK(headers[3].status == AdmSerialStatus::presented);
+
+    // A lost frame, or a lost last chunk, drops the kept chunks. The flow
+    // waits for a full set again and resynchronises mid-ramp with
+    // initialization blocks.
+    auto mid = full(5);
+    mid.afe = static_elements() + channel(1, {5}, initial_block(1, 4)) + channel(2, {5}, initial_block(2, 4));
+    for (bool partial_loss : {false, true}) {
+        steps = {pair(full(0), rotation(0)), pair(full(1), rotation(1))};
+        if (partial_loss) steps.push_back({2, frame(full(2)), {divided(full(2), rotation(2)).front()}});
+        auto tail = std::vector<Step>{{3, frame(intermediate(3)), divided(full(3), rotation(3))},
+                                      {4, frame(intermediate(4)), divided(full(4), rotation(4))},
+                                      pair(mid, rotation(5))};
+        if (partial_loss) {
+            // The reference reader sees frame 2 whole: compare from frame 3.
+            auto whole = reader(), chunked = reader();
+            for (const auto& step : steps) {
+                for (const auto& doc : step.chunks) chunked->push(doc);
+                consume(*chunked);
+            }
+            for (const auto& step : tail) {
+                AdmSerialFrame h;
+                for (const auto& doc : step.chunks) h = chunked->push(doc);
+                CHECK(h.status == (step.k == 5 ? AdmSerialStatus::resynchronised : AdmSerialStatus::waiting));
+                CHECK(h.epoch == 8);
+                consume(*chunked);
+            }
+            continue;
+        }
+        steps.insert(steps.end(), tail.begin(), tail.end());
+        headers.clear();
+        const auto recovered = twin_divided(steps, &headers);
+        same(reference(5 * frame_samples), recovered, 5 * frame_samples);
+        CHECK(headers[2].status == AdmSerialStatus::waiting && headers[2].epoch == 8);
+        CHECK(headers[4].status == AdmSerialStatus::resynchronised && headers[4].epoch == 8);
+    }
+
+    // A static chunk lost while joining keeps the flow waiting until it
+    // returns: chunk 3 of frame 3 is missing, so frames 4 and 5 still wait.
+    steps = {{2, frame(intermediate(2)), divided(full(2), rotation(2))},
+             {3, frame(intermediate(3)), divided(full(3), {})}};
+    for (unsigned k = 4; k < frames; ++k) steps.push_back({k, frame(intermediate(k)), divided(full(k), rotation(k))});
+    headers.clear();
+    twin_divided(steps, &headers);
+    for (const auto& h : headers) CHECK(h.status == AdmSerialStatus::waiting);
+
+    // timeReference local: the dynamic chunk's lstart counts from its frame.
+    steps.clear();
+    for (unsigned k = 0; k < frames; ++k) steps.push_back(pair(local(full(k)), rotation(k)));
+    same(reference(), twin_divided(steps));
+
+    // A static chunk takes effect in the frame that carries it. Chunk 1
+    // returns in frame 4 without object 2, which then leaves the scene.
+    const auto without = [](unsigned k) {
+        auto f = full(k);
+        const auto from = f.afe.find("<audioObject audioObjectID=\"AO_1002\"");
+        f.afe.erase(from, f.afe.find("</audioObject>", from) + 14 - from);
+        f.afe.replace(f.afe.find(content()), content().size(), content(false));
+        return f;
+    };
+    steps.clear();
+    for (unsigned k = 0; k < frames; ++k) steps.push_back(pair(k < 4 ? full(k) : without(k), rotation(k)));
+    auto whole = reader(), chunked = reader();
+    for (const auto& step : steps) {
+        AdmSerialFrame h;
+        for (const auto& doc : step.chunks) h = chunked->push(doc);
+        whole->push(step.reference);
+        CHECK(*whole->metadata()->axml == *chunked->metadata()->axml);
+        CHECK(chunked->metadata()->elements.size() == (step.k < 4 ? 2u : 1u));
+        CHECK((chunked->metadata()->axml->find("AO_1002") == std::string::npos) == (step.k >= 4));
+        consume(*whole);
+        consume(*chunked);
+    }
+
+    // Header fields, and reset() and a new flow forget the kept chunks.
+    auto serial = reader();
+    auto first = divided(full(0), rotation(0), 4, " countToSameChunk=\"3\"");
+    first[0].insert(first[0].find("</frameFormat>"), "<chunkAdmElement>audioProgramme</chunkAdmElement>"
+                                                     "<chunkAdmElement> audioObject </chunkAdmElement>");
+    const auto h = serial->push(first[0]);
+    CHECK(h.status == AdmSerialStatus::partial && h.header.chunk == 1u && h.header.chunk_count == 4);
+    CHECK(h.header.count_to_same_chunk == 3u && h.header.frame_format_id == "FF_00000001_01");
+    CHECK((h.header.chunk_elements == std::vector<std::string>{"audioProgramme", "audioObject"}));
+    CHECK(h.header.counter == 1 && h.header.transport_tracks && h.header.start == "10:00:00.00000");
+    for (std::size_t i = 1; i < first.size(); ++i) serial->push(first[i]);
+    consume(*serial);
+    serial->reset();
+    auto next = divided(full(1), rotation(1));
+    CHECK(serial->push(next[0]).status == AdmSerialStatus::partial);
+    const auto wait = serial->push(next[1]);
+    CHECK(wait.status == AdmSerialStatus::waiting && wait.epoch == 8);
+    consume(*serial);
+    auto other = divided(full(2), rotation(0));
+    for (auto& doc : other) doc.replace(doc.find("0f3c2a7e"), 8, "1f3c2a7e");
+    AdmSerialFrame last;
+    for (const auto& doc : other) last = serial->push(doc);
+    CHECK(last.status == AdmSerialStatus::resynchronised && last.epoch == 9);
+}
+
+void divided_failures() {
+    // Each failure drops the kept chunks: the next divided frame waits, and a
+    // frame with every chunk resynchronises.
+    auto serial = reader();
+    for (const auto& doc : divided(full(0), rotation(0))) serial->push(doc);
+    consume(*serial);
+    const auto failing = [&](AdmErrorKind kind, const std::vector<std::string>& docs, int line) {
+        for (std::size_t i = 0; i + 1 < docs.size(); ++i) {
+            serial->push(docs[i]);
+            consume(*serial);
+        }
+        rejects(kind, AdmStage::xml, [&] { serial->push(docs.back()); }, line);
+        CHECK(!serial->metadata() && serial->remaining() == 0);
+        AdmSerialFrame header;
+        for (const auto& doc : divided(full(2), rotation(2))) header = serial->push(doc);
+        CHECK(header.status == AdmSerialStatus::waiting);
+        play(*serial, 2, header);
+        for (const auto& doc : divided(full(3), rotation(0))) header = serial->push(doc);
+        CHECK(header.status == AdmSerialStatus::resynchronised);
+        play(*serial, 3, header);
+    };
+    const auto x = AdmErrorKind::invalid_data;
+    const auto one = divided(full(1), {1, 2, 3});
+    const auto change = [](std::string doc, std::string_view from, std::string_view to) {
+        const auto at = doc.find(from);
+        CHECK(at != std::string::npos);
+        return doc.replace(at, from.size(), to);
+    };
+    // Repeated, out of order, after the last chunk, beyond numMetadataChunks.
+    failing(x, {one[0], one[0]}, __LINE__);
+    failing(x, {one[1], one[0]}, __LINE__);
+    failing(x, {one[0], one[3], one[1]}, __LINE__);
+    failing(x, {change(one[3], "FF_00000002_04", "FF_00000002_05")}, __LINE__);
+    failing(x, {change(one[0], "FF_00000002_01", "FF_00000002_00")}, __LINE__);
+    failing(x, {change(one[0], "FF_00000002_01", "FF_00000002")}, __LINE__);
+    failing(x, {edit(full(1), "FF_00000002", "FF_00000002_01")}, __LINE__);
+    // numMetadataChunks: missing, too small, on another type, or changing
+    // within a frame or a flow; countToFull and countToSameChunk="0".
+    failing(x, {change(one[0], " numMetadataChunks=\"4\"", "")}, __LINE__);
+    failing(x, {change(one[0], "numMetadataChunks=\"4\"", "numMetadataChunks=\"1\"")}, __LINE__);
+    failing(x, {edit(full(1), "type=\"full\"", "type=\"full\" numMetadataChunks=\"4\"")}, __LINE__);
+    failing(x, {one[0], change(one[3], "numMetadataChunks=\"4\"", "numMetadataChunks=\"5\"")}, __LINE__);
+    // Each failure ends with frame 3 presented; frame 4 would continue it.
+    failing(x, {divided(full(4), {1, 2}, 3).front()}, __LINE__);
+    failing(x, {change(one[0], "type=\"divided\"", "type=\"divided\" countToFull=\"1\"")}, __LINE__);
+    failing(x, {change(one[0], "type=\"divided\"", "type=\"divided\" countToSameChunk=\"0\"")}, __LINE__);
+    // Chunks of one frame disagree on the start or the time reference.
+    failing(x, {one[0], change(one[1], "start=\"10:00:00.02000\"", "start=\"10:00:00.04000\"")}, __LINE__);
+    failing(x, {one[0], change(one[1], "type=\"divided\"", "type=\"divided\" timeReference=\"local\"")}, __LINE__);
+    // An element in two chunks, a bad chunkAdmElement, and no transport.
+    auto twice = one;
+    twice[1].insert(twice[1].find("</audioFormatExtended>"),
+                    twice[0].substr(twice[0].find("<audioProgramme "),
+                                    twice[0].find("</audioProgramme>") + 17 - twice[0].find("<audioProgramme ")));
+    failing(x, twice, __LINE__);
+    failing(x, {change(one[0], "</frameFormat>", "<chunkAdmElement>audioThing</chunkAdmElement></frameFormat>")},
+            __LINE__);
+    failing(AdmErrorKind::unsupported,
+            {edit(full(1), "</frameFormat>", "<chunkAdmElement>audioObject</chunkAdmElement></frameFormat>")},
+            __LINE__);
+    auto bare = full(1);
+    bare.with_transport = false;
+    failing(x, divided(bare, {1, 2, 3}), __LINE__);
+    // Blocks timed from their own frame cannot be kept in a static chunk.
+    auto timed = divided(local(full(1)), {1, 2, 3});
+    timed[0].insert(timed[0].find("</audioFormatExtended>"),
+                    local({1, "full", channel(1, {1})}).afe);
+    serial = reader();
+    for (const auto& doc : divided(local(full(0)), rotation(0))) serial->push(doc);
+    consume(*serial);
+    rejects(AdmErrorKind::unsupported, AdmStage::xml, [&] { serial->push(timed[0]); }, __LINE__);
+
+    // Kept chunks share the AXML byte budget with each frame.
+    const auto docs = divided(full(0), rotation(0));
+    AdmSerialOptions small;
+    small.limits.max_axml_bytes = docs[0].size() + docs[1].size() + docs[2].size() - 1;
+    serial = reader(small);
+    serial->push(docs[0]);
+    serial->push(docs[1]);
+    rejects(AdmErrorKind::resource_limit, AdmStage::xml, [&] { serial->push(docs[2]); }, __LINE__);
+    small.limits.max_axml_bytes = frame(full(1)).size();
+    serial = reader(small);
+    CHECK(serial->push(frame(full(1))).status == AdmSerialStatus::presented);
+}
+
 } // namespace
 
 int main() {
@@ -974,6 +1298,8 @@ int main() {
         validate_ids();
         rejects_frames();
         local_time_reference();
+        divided_frames();
+        divided_failures();
         options_and_limits();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
