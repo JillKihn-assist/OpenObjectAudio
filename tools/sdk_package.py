@@ -119,11 +119,9 @@ def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
     ajoc = "ac4_ajoc_objects" in metadata["features"]
     if ajoc and "ac4_ajoc_core" not in metadata["features"]:
         raise BuildError("AC-4 A-JOC object reconstruction requires the A-JOC core")
-    wet = "ac4_ajoc_wet" in metadata["features"]
-    if wet != (ajoc and version >= (1, 66)):
-        raise BuildError("ac4_ajoc_wet capability disagrees with A-JOC objects or ABI")
-    if ("ac4_ajoc_rates" in metadata["features"]) != (ajoc and version >= (1, 68)):
-        raise BuildError("ac4_ajoc_rates capability disagrees with A-JOC objects or ABI")
+    for feature, minor in build_sdk.AC4_AJOC_EXTENSIONS.items():
+        if (feature in metadata["features"]) != (ajoc and version >= (1, minor)):
+            raise BuildError(f"{feature} capability disagrees with A-JOC objects or ABI")
     if version < (1, 61):
         if enabled:
             raise BuildError("AC-4 ASF requires ABI 1.61 or later")
@@ -133,6 +131,7 @@ def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
         raise BuildError("AC-4 ASF capability, material and table receipt disagree")
     if ajoc != ("ac4-ajoc" in dependencies):
         raise BuildError("AC-4 A-JOC object capability and table receipt disagree")
+    wet = "ac4_ajoc_wet" in metadata["features"]
     if wet != ("etsi-ac4-ajoc-pdf" in materials):
         raise BuildError("AC-4 A-JOC wet capability and Part 1 PDF material disagree")
     if not enabled:

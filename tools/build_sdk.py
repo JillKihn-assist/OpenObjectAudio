@@ -105,6 +105,11 @@ MPEGH_FD_MIN_MINOR = {
     "mpegh_fd_objects": 71,
 }
 MPEGH_FD_FEATURES = tuple(MPEGH_FD_MIN_MINOR)
+AC4_AJOC_EXTENSIONS = {
+    "ac4_ajoc_wet": 66,
+    "ac4_ajoc_rates": 68,
+    "ac4_ajoc_adaptive": 72,
+}
 CONFIG_FEATURES = {
     "core": ("truehd_decode", "dts_uhd_objects"),
     "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects",
@@ -813,7 +818,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
         features.extend(("ac4_asf", "ac4_asf_multichannel", "ac4_asf_seven_channels",
                          "ac4_direct_objects", "ac4_oamd", "ac4_ajoc_core"))
     if args.with_ac4_ajoc:
-        features.extend(("ac4_ajoc_objects", "ac4_ajoc_wet", "ac4_ajoc_rates"))
+        features.extend(("ac4_ajoc_objects", *AC4_AJOC_EXTENSIONS))
     joc_signal = "joc" in features
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
                                          args.with_ac4_asf, args.with_ac4_ajoc)
@@ -1102,8 +1107,9 @@ def main(argv: list[str] | None = None) -> int:
                              help="enable AC-4 ASF beds through 7.1, direct dynamic objects and the A-JOC core "
                                   "using KISS FFT and the local ETSI TS 103 190-1 V1.4.1 ZIP")
         command.add_argument("--with-ac4-ajoc", action="store_true",
-                             help="include --with-ac4-asf and reconstruct dry and wet A-JOC objects using the "
-                                  "local ETSI TS 103 190-2 ZIP shared with ISF, TS 103 190-1 V1.4.1 PDF and pdftotext")
+                             help="include --with-ac4-asf and reconstruct A-JOC objects from static or adaptive "
+                                  "downmixes using the local ETSI TS 103 190-2 ZIP shared with ISF, "
+                                  "TS 103 190-1 V1.4.1 PDF and pdftotext")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
                      help="directory of local materials (repeatable), optional only for core with no --with-* options")
