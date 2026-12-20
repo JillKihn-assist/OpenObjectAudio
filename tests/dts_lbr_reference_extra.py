@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from dts_express import run, wrap
-from dts_lbr_short_grid import SILENCE, envelope, reference, stream
+from dts_lbr_short_grid import SILENCE, envelope, reference
 from fixtures.dts_lbr_residual import chunk, le
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -97,9 +97,18 @@ def tonal_stream(rate, embedded, split=False):
     return data
 
 
-def cross_frame(tool, ffmpeg):
+def frame_size(rate):
+    return 1024 if rate < 16000 else 2048 if rate < 32000 else 4096
+
+
+def cross_frame(tool, ffmpeg, pdf):
+    if pdf:
+        from fixtures.dts_lbr_tonal_reference import check_tones, measure_window, read_tables
+        tables = read_tables(pdf)
     for rate in RATES:
-        size = 1024 if rate < 16000 else 2048 if rate < 32000 else 4096
+        size = frame_size(rate)
+        if pdf:
+            measured = measure_window(ffmpeg, RATES[rate], size // 32, tables)
         bed = SURROUND if rate == 48000 else BED
         direct = tonal_stream(rate, False)
         mix = tonal_stream(rate, True)
@@ -118,50 +127,88 @@ def cross_frame(tool, ffmpeg):
                 if role != 'LFE':
                     assert any(plane[9 * size:10 * size]) and not any(plane[10 * size:])
             print(f'{rate} Hz {mode}: {len(pcm) // 4} samples, SNR {min(scores):.2f}..{max(scores):.2f} dB')
+            if pdf:
+                mains = [i for i, role in enumerate(speakers) if role != 'LFE']
+                check_tones(tables, measured, size // 32, speakers == STEREO,
+                            [actual[i] for i in mains], [other[i] for i in mains])
 
 
-def balance_stream(rate, band):
-    # Eight coded bands at quarter bandwidth. Only the primary carries
-    # bands 4..7. The two groups use opposite L/R codes (0,6) and (6,0).
-    low_channels = 2 if rate == 32000 else 1
+def mono_split(rate):
+    # Table 9-20. The coded and output clocks have equal subband widths.
+    return 4000 * (frame_size(rate) // 128) // rate
+
+
+def balance_stream(rate, band, flip):
+    # Eight coded bands. Only the primary carries bands 4..7. Keep the first
+    # group's (0,6) codes fixed. Swap only the second group's two 4-knot sets.
+    low_channels = 2 if mono_split(rate) == 4 else 1
     mask = '0' * 8
     grid = envelope(46) * (2 * low_channels + 2) + '11' * 4
-    grid += '0' * 8 + '01' * 4 + '001100010' * 8 + '01' * 4
+    flat, boost = '01' * 4, '001100010' * 4
+    grid += '0' * 8 + flat + boost + (boost + flat if flip else flat + boost)
     high = le(0x90, 8) + le(8, 4) * 64 + (mask + SILENCE * 2) * 2 + envelope(46) * 4 + '0' * 16
 
     def samples(b):
         pulse = '1' + '0' * 80 + '11' + '0' * 47
-        return '1' * 8 + mask + (pulse if b == band else SILENCE)
+        # The final all-zero TS2 band can end exactly on a byte boundary.
+        # Pack zero in groups of five to avoid a short Huffman lookahead.
+        zero = '0' + le(121, 8) * 26 if b == 7 else SILENCE
+        return '1' * 8 + mask + (pulse if b == band else zero)
 
     first = le(8, 4) * 16 + (mask + SILENCE * low_channels) * 2 + '0' * 8 + samples(4) + samples(5)
     second = le(6, 3) + samples(6) + le(7, 3) + samples(7)
-    return stream(rate, 2, 8, (grid, high, first, second), repeats=3, bitrate=64000)
+    payload = chunk(48, grid) + chunk(64, high) + chunk(80, first) + chunk(96, second)
+    flags = {1024: 0x14, 2048: 0x08, 4096: 0x10}[frame_size(rate)]
+    return wrap(payload, groups=2, sample_code=RATES[rate], flags=flags, bitrate=64000) * 3
 
 
 def partial_mono(tool, ffmpeg):
-    for band in (5, 6):
-        pulse = reference([(80, 0, 46)] * (band - 2) + [(80, 1, 46)], 8, repeats=3)
-        boosted = [x * 2**1.25 for x in pulse]
-        groups = ((pulse, boosted), (boosted, pulse))
-        for rate in (32000, 44100, 48000):
-            _, actual, other = decode(tool, ffmpeg, balance_stream(rate, band), rate, STEREO, 3 * 4096)
-            # Table 9-23 starts groups at band 2. FFmpeg 9.1 starts at the
-            # 2 kHz split (band 4 at 32 kHz). Verify each with direct transforms.
+    def ratio(planes):
+        left, right = (math.hypot(*plane) for plane in planes)
+        return left / right
+
+    def identical(x, y):
+        return all(a.tobytes() == b.tobytes() for a, b in zip(x, y))
+
+    # Table 9-23 starts at band 2. FFmpeg 9.1 starts at the 2 kHz split
+    # and therefore reads just one group at 8, 16 and 32 kHz.
+    gain = 2**1.25
+    for band in range(4, 8):
+        # Band 7 lies one third of the way from the last available Grid 1
+        # centre (6) to the next (9). The latter has no coded envelope.
+        scale = 46 if band < 7 else 46 * 85 // 128
+        for rate in RATES:
+            size = frame_size(rate)
+            _, a, ref_a = decode(tool, ffmpeg, balance_stream(rate, band, False), rate, STEREO, 3 * size)
+            _, b, ref_b = decode(tool, ffmpeg, balance_stream(rate, band, True), rate, STEREO, 3 * size)
             native_group = (band - 2) // 4
-            external_group = (band - (4000 * 32 // rate)) // 4
-            for ch in range(2):
-                native_score = snr(actual[ch], groups[native_group][ch])
-                external_score = snr(other[ch], groups[external_group][ch])
-                assert native_score > 110, ('native', rate, band, ch, native_score)
-                assert external_score > 40, ('ffmpeg', rate, band, ch, external_score)
-            scores = [snr(x, y) for x, y in zip(actual, other)]
-            print(f'{rate} Hz band {band}: OOA/FFmpeg SNR {scores[0]:.2f}, {scores[1]:.2f} dB')
+            external_group = (band - mono_split(rate)) // 4
+            assert identical(a, b) == (native_group == 0), (rate, band)
+            assert identical(ref_a, ref_b) == (external_group == 0), (rate, band)
+            pulse = reference([(80, 0, 46)] * (band - 2) + [(80, 1, scale)], 8, repeats=3, lines=size // 32)
+            boosted = [x * gain for x in pulse]
+            groups = ((pulse, boosted), (boosted, pulse))
+            # Both encodings must match the complete pulse response, not
+            # just the measured level ratio in the active band.
+            minima = []
+            for baseline, changed, group, threshold in (
+                    (a, b, native_group, 110), (ref_a, ref_b, external_group, {1024: 31, 2048: 37, 4096: 40}[size])):
+                worst = min(snr(planes[ch], groups[index][ch])
+                            for planes, index in ((baseline, 0), (changed, group)) for ch in range(2))
+                assert worst > threshold, (rate, band, group, worst)
+                minima.append(worst)
+            scores = [snr(x, y) for x, y in zip(b, ref_b)]
+            print(f'{rate} Hz band {band}: L/R {ratio(a):.6f} -> {ratio(b):.6f}, '
+                  f'FFmpeg {ratio(ref_a):.6f} -> {ratio(ref_b):.6f}, '
+                  f'OOA/FFmpeg SNR {scores[0]:.2f}, {scores[1]:.2f} dB, '
+                  f'direct SNR {minima[0]:.2f}, {minima[1]:.2f} dB')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tool')
     parser.add_argument('--ffmpeg', default='ffmpeg')
+    parser.add_argument('--etsi-pdf', type=Path, help='TS 102 114 V1.6.1 direct PCM check (NumPy, pdftotext)')
     args = parser.parse_args()
-    cross_frame(args.tool, args.ffmpeg)
+    cross_frame(args.tool, args.ffmpeg, args.etsi_pdf)
     partial_mono(args.tool, args.ffmpeg)

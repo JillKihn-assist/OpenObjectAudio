@@ -69,18 +69,19 @@ def window(t, size):
     return sqrt(u ** 3 * (10 - 15 * u + 6 * u ** 2))
 
 
-def reference(pulses, bands, repeats=2):
+def reference(pulses, bands, repeats=2, lines=128):
     # Direct short MDCT and long IMDCT sums, independent of the decoder's
     # DCT-IV folding. Each impulse contributes to two overlapping windows.
-    pcm = [0.] * 4096
+    pcm = [0.] * (32 * lines)
     for b, (pos, sign, scale) in enumerate(pulses, 2):
         gain = 0.645 * 2 ** (scale / 2 - 1.75) * 2 ** -25 * 2 / sqrt(bands)
         for step in (pos // 4, pos // 4 + 1):
             t = pos - 4 * step + 4
             mdct = [cos(pi / 4 * (t + 2.5) * (k + 0.5)) for k in range(4)]
-            for i in range(256):
-                value = sum(x * cos(pi / 128 * (i + 64.5) * (4 * b + k + 0.5)) for k, x in enumerate(mdct))
-                pcm[128 * step + i] += sign * gain * window(t, 8) * window(i, 256) * value
+            for i in range(2 * lines):
+                phase = pi / lines * (i + lines / 2 + 0.5)
+                value = sum(x * cos(phase * (4 * b + k + 0.5)) for k, x in enumerate(mdct))
+                pcm[lines * step + i] += sign * gain * window(t, 8) * window(i, 2 * lines) * value
     return pcm * repeats
 
 
