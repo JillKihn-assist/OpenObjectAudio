@@ -11,6 +11,8 @@ ooa_streams decode mpegh-fd stereo.mhas stereo.f32le
 ooa_streams decode mpegh-oam objects.mhas signals.f32le
 ooa_streams decode mpegh-oam-spread spread.mhas wide.f32le
 ooa_streams decode mpegh-hoa field.mhas acn.f32le
+ooa_streams decode mpegh-mae bed.mhas selected.f32le
+ooa_streams decode mpegh-oam-mae scene.mhas selected-objects.f32le
 ooa_streams decode mpegh-fd movie.mp4 original.f32le --coded-stream 1
 ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline movie
 ```
@@ -19,6 +21,17 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 - [频域声道对](../../src/mpegh/cpe.cpp)可共用窗序列与窗形，也可[逐声道独立选窗](#左右声道独立选窗)。支持左右独立频带数，共窗时可应用全带和逐带 M/S。基础能力覆盖独立长正弦窗帧。[相依帧](#相依帧与随机进入)、[长短窗切换](#长短窗切换)、[KBD 窗与 TNS](#kbd-窗与-tns)分别查询对应能力。当前频域解码要求关闭预测立体声、LTPF、FDP、混叠对称和 FAC。纯声道和声场模式还要求关闭接收端延迟补偿。
 - 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍叠加其合成尾部。随机进入时从带预卷的独立帧或更早的独立帧开始。`--preroll N` 在编码时间轴丢弃前 N 个主访问单元（AU）的输出。内嵌预卷只计入 `embedded_preroll_units`。
 - 默认 `coded` 按编码顺序输出。`--timeline movie` 校验每帧的累计时刻，按照编辑表播放，替代手动预卷。报告 `frames` 为每路输出长度，`access_units` 为贡献样本的主 AU 数。同一段重复使用只解码一次。
+
+## 场景交互
+
+`mpegh-mae` 读取单个声道组，`mpegh-oam-mae` 读取一组点对象及可选的前置声床。两者导出应用初始选择后的信号，保留所有原始 PCM 槽。初始预设取最小 ID，文件摘要中的 `mae_preset_id` 给出该值。没有预设时采用组默认值并报告 `null`。C 和 Python 读取器还能在帧间切换选择，支持带扩散的对象。
+
+- **场景来源**。在第一个 AU 前，从 MHAS 类型 3 包或配置扩展 3 取得[场景目录](mpegh.md#场景与帧)。裸 AU 必须带内嵌场景配置。重复相同的无场景配置后，独立场景须重新出现。等待期间暂停交互，收到同一场景后沿用原选择。切换到不同场景需重置读取器。
+- **信号与组**。当前单流子集要求组覆盖所有逻辑信号。元数据元素 ID 从 0 开始，先列声床，再列对象。移位声道对先恢复顺序，组内成员的列举顺序不改变 PCM。每个切换组接管成员的开关。开启时只播放当前成员，关闭时保留所选 ID。成员须覆盖完整信号组，且只属于一个切换组。参见 [ISO/IEC 23008-9 §5.31](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=44) 和 [ATSC A/342-3 §4.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=9)。
+- **预设与覆盖**。预设条件仅指定所引用的目标，并固定其开关。直接开启某个成员时还会锁定该选择。用户只能修改仍开放的属性。每次选择都从所给预设或目录默认值出发，整组验证通过才生效。未通过的请求保留上次选择。
+- **增益**。[初值原码](https://github.com/Fraunhofer-IIS/mmtmhasparserlib/blob/66fbb4019ceadf02ceaaf19ae18c135184ca8a21/include/mmtmhasparserlib/mhasasipacket.h#L117-L140) q 对应 (q−191)/2 dB。原码 0 对应 −95.5 dB。用户增益在组允许的范围内替换初值。开组按 10^(dB/20) 乘以各槽的合成值，关组交付静音。只对下一完整 AU 及后续 AU 生效。组增益保持到下一次选择。频谱重叠和对象更新持续推进，渲染时再施加 OAM 的独立增益。
+
+上述时序为 [OOA 逐帧控制](../../src/mpegh/interaction.cpp)。范围限单一 LC 主流，场景数据集接受类型 0、1、2、5、8。带位置初值、下混专用替代条件或直接关闭单个切换成员的预设返回不支持。响度补偿、位置交互、多流联动、切换淡变和厂商输出对照仍待验证。
 
 ## 声道元素位数
 
@@ -74,7 +87,7 @@ ABI 1.71 提供 `OOA_CAP_MPEGH_FD_OBJECTS`。C 宿主单独选用 `OOA_MPEGH_FD_
 | 半径 | 0 至 15 | 2^(q/3) / 2 |
 | 线性增益 | −64 至 63 | 10^((q−32)/40)，限制在 0.004 至 5.957 |
 
-字段换算参考 [Ittiam 的反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L674-L713)及 [Fraunhofer 的增益表](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L133-L171)。基本对象模式接收均匀零扩散。动态优先级、屏幕相对位置、分片 OAM、交互混合与对象和声场的混合节目另行验收。配置和帧载荷支持非字节对齐的起点，末尾只允许不足一字节的零填充。
+字段换算参考 [Ittiam 的反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L674-L713)及 [Fraunhofer 的增益表](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L133-L171)。基本对象模式接收均匀零扩散。动态优先级、屏幕相对位置、分片 OAM、对象和声场的混合节目另行验收。配置和帧载荷支持非字节对齐的起点，末尾只允许不足一字节的零填充。
 
 冷启动时第一个目标从起点保持到所在子帧末。预卷和连续解码沿用前一个目标。相邻有效目标之间的空位跨段插值，末尾空位保持最后的目标。此处采用 [Fraunhofer 的时序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L1596-L1671)，[Ittiam 的缺帧保持](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_decode_main.c#L1389-L1410)在内部空位可能产生不同轨迹。每段在最后一个采样点到达目标。整帧裁剪仍推进位置和合成历史。对象干声路径对 `receiverDelayCompensation` 两个取值使用同一时钟，混合组送往 [Ittiam 接收端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_init_config.c#L1486-L1493)时需设为 1。
 

@@ -55,6 +55,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.74 | `mpegh_fd_spread` |
 | 1.75 | `ac4_direct_qmf` |
 | 1.76 | `mpegh_fd_hoa`、`mpegh_fd_element_lengths` |
+| 1.77 | `mpegh_fd_mae` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -199,7 +200,7 @@ with library.ac4_reader(ajoc="wet") as reader:
 
 ## MPEG-H LC 主节目
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。输出为主节目的声道或对象 PCM。HOA、交互控制与提示音混合另行处理。
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。输出为主节目的声道或对象 PCM。HOA、交互控制与提示音混合另行处理。
 
 | 创建选项 | 所需能力 | 接收范围 |
 | --- | --- | --- |
@@ -207,6 +208,7 @@ with library.ac4_reader(ajoc="wet") as reader:
 | `bed=True` | `mpegh_fd_bed`，ABI 1.70 | 单个 CICP 声道组，元素可含单声道（SCE）、声道对（CPE）和低频效果声道（LFE）。两个 SCE 编码的立体声也使用此选项 |
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
+| `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
 | `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [一阶环境声场](formats/mpegh-main.md#一阶环境声场)，四个固定环境分量 |
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1），例如 9.1.6 的 16 路信号。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
@@ -290,6 +292,30 @@ with library.mpegh_reader(objects=True, spread=True) as reader, library.renderer
 手动调用 `push(data)` 返回 `(consumed, block)`。一次最多消费一个 MHAS 包或裸帧。配置包、控制包和未收齐的包会返回 `block=None`，仍需按 `consumed` 前移并重投后缀。从暂停的 `decode()` 切换到手动输入时，读取器会先交付当前分块中的剩余块，此时 `consumed` 为 0。输入结束后调用 `finish()`，取完剩余块，直到返回 `ooa.END`。
 
 遇到码流错误时，异常的 `diagnostic` 属性与 `reader.diagnostic()` 给出阶段、epoch、字节偏移、外层 AU 序号和采样点。出错或跳转后调用 `reset(epoch=…)`，清空缓冲、算术上下文和重叠历史，字节、AU 和采样时钟归零。省略 epoch 时按 uint64 递增。重置保留 `bed` 选项。MHAS 需重新输入配置包，裸帧模式沿用创建时的 `raw_config`。
+
+### MPEG-H 场景交互
+
+`reader.interaction()` 返回独立快照。外置场景尚未到达时为 `None`。可从快照读取 `scene_id`、`preset_id`、`preset_ids` 和 `groups`。每个组列出组 ID、零起点的 `signal_indices`、当前开关与增益、所属切换组和可用操作。
+
+下面的示例先以默认选择解码一帧，再把一个允许调节增益的独立组衰减 3 dB。若输入中还需保留其他自定义项，将它们放在同一次 `select` 中。
+
+```python
+from ooa.mpegh import MpeghControl
+
+with library.mpegh_reader(bed=True, mae=True) as reader:
+    blocks = reader.decode(ooa.read_chunks("programme.mhas"))
+    first = next(blocks)
+    state = reader.interaction()
+    group = next((g for g in state.groups if g.switch_id is None and g.on
+                  and g.allow_gain and g.min_gain_db <= g.gain_db - 3 <= g.max_gain_db), None)
+    if group is not None:
+        reader.select(preset_id=state.preset_id,
+                      controls=[MpeghControl(group.id, gain_db=group.gain_db - 3)])
+    for block in blocks:
+        print(block.start_sample, block.frames)
+```
+
+调用 `reader.select()` 恢复目录默认值。成员切换采用 `MpeghControl(switch_id, switch_group=True, member=group_id)`。增益为绝对 dB 值。选择失败可继续播放，原先的预设和所有覆盖项仍有效。解码后的 PCM 已含组开关和增益，`block.scene()` 仍会绑定 OAM 运动与增益。详见[选择规则](formats/mpegh-main.md#场景交互)和[读取器生命周期](HOST_API.md#mpeg-h-场景交互)。
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 

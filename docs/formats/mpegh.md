@@ -61,7 +61,13 @@
 
 独立场景包和配置扩展 3 都可提供 `scene`。主流的 MAE 目录包含场景 ID（可选）、组、切换组、预设和数据集类型。组的 `members` 为元数据元素 ID，连续范围展开为逐项 ID。切换组列出成员组 ID 和默认组。子流给出首个元数据元素的偏移与最大可用 ID。信号组和 MAE 组分别编号。[ATSC A/342-3 §4.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=8)
 
-同一切换组的成员须允许开关，并使用一致的增益和位置交互范围。检查器在主流配置可确定的元数据 ID 范围内核对成员是否覆盖完整信号组，跨流和 SAOC 映射待核对。场景内的数据集类型须唯一。预设条件的 `reference_id` 默认指向组，数据集 8 指定切换组时还会输出 `switch_group: true`。基础预设与下混扩展各自核对引用、互斥条件和控制权限。输出目录限基础预设，保留开关状态。文字、具体增益与位置变换留给后续处理。[ISO/IEC 23008-9:2023 §5.31](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=44)
+同一切换组的成员须允许开关，并使用一致的增益和位置交互范围。检查器在主流配置可确定的元数据 ID 范围内核对成员是否覆盖完整信号组，跨流和 SAOC 映射待核对。场景内的数据集类型须唯一。检查器分别核对基础预设与下混条件的引用、互斥关系和控制权限。[ISO/IEC 23008-9:2023 §5.31](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=44)
+
+检查器按码流顺序列出 MAE 声明。以下位宽按高位到低位排列，数值保留无符号原码。
+
+- 组的 `allow_gain`、`allow_position` 为真时分别输出 `gain_limits`、`position_limits`。增益范围占 6+5 位。位置范围依次为方位 7+7 位、仰角 5+5 位、距离因数 4+4 位，每对先下限再上限。
+- 预设的 `conditions` 为基础条件。数据集 8 声明特定下混时，`downmixes` 中每项含下混 `id` 和对应的整套 `conditions`。条件的 `reference_id` 默认指向组，带 `switch_group: true` 时指向切换组。
+- 条件的 `on` 为真时，`disable_gain`、`disable_position` 分别标明是否禁用用户的增益与位置调整。作者可独立给出初值 `gain`（8 位）和 `position`（方位 8 位、仰角 6 位、距离因数 4 位）。原码 0 会保留，缺省的初值省略对应键。检查结果只描述控制声明，实际下混选择和 PCM 处理由消费端决定。
 
 每组连续 16 个标签对应一路流。主流使用 1–16，第一子流使用 17–32，依次类推。检查器最多跟踪 128 路。每个配置包替换本路的配置和场景关联。同一路中，场景、裁剪和音频帧须使用当前配置的完整标签。各路可交错出现。[SBTVD TV 3.0 音频指南表 A.2](https://forumsbtvd.org.br/wp-content/uploads/2026/08/SBTVD-TV3.0-OG-04-Audio-Coding.pdf#page=15)
 
@@ -105,4 +111,4 @@
 build/ooa_streams inspect mpegh build/mpegh-windows/windows.mhas
 ```
 
-[独立的 Python 验证器](mpegh-main.md#独立验证器)在本地读取频带与算术表，限独立频域长窗的单个声道对。原生声道组、[低延迟点对象](mpegh-main.md#低延迟对象元数据)及[扩散端点](mpegh-main.md#对象扩散)可经 Python 交付通用场景渲染器。`mpegh-hoa` 可还原一阶固定环境声场。高阶和可变分配、场景交互执行仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。
+[独立的 Python 验证器](mpegh-main.md#独立验证器)在本地读取频带与算术表，限独立频域长窗的单个声道对。原生声道组、[低延迟点对象](mpegh-main.md#低延迟对象元数据)及[扩散端点](mpegh-main.md#对象扩散)可经 Python 交付通用场景渲染器。`mpegh-hoa` 可还原一阶固定环境声场。[场景交互](mpegh-main.md#场景交互)可执行基础预设和组控制。高阶和可变分配、位置交互仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。
