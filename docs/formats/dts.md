@@ -63,7 +63,7 @@ ABI 1.48 的原生读取器按最高编号子流的节目目录选择音频。�
 
 `ooa_streams inspect dts` 对使用了继承值的 AU 输出 `"exss_inherited_static":true`，C++ 的 `DtsHdFrame::inherited_static` 含义相同。原生解码、`pack dts-compatible`、IEC 61937 的 `create_dts_compatible` 和 C 读取器都按上述规则读取。
 
-开发环境无法访问 ETSI 网站，以上条件依据表 7-2 的字段结构和 FFmpeg `libavcodec/dca_exss.c` 的同类处理整理，没有逐条对照规范原文。[继承对照](../../tests/dts_exss_inheritance.py)把上层目录写成每个 AU 完整声明和合法省略两种形式，用原生 XLL 比较 PCM、节目掩码和源偏移，并覆盖首次缺失、分层更新、预卷、跳转、快照、reset、多资产布局和资产 ID 不符。[兼容 Core 提取](../../tests/transport_cli.py)和[跨子流混音](../../tests/dts_exss_chain.py)也对照两种形式。商业发行流互通仍待验证。
+[继承对照](../../tests/dts_exss_inheritance.py)把上层目录写成每个 AU 完整声明和合法省略两种形式，用原生 XLL 比较 PCM、节目掩码和源偏移，并覆盖首次缺失、分层更新、预卷、跳转、快照、reset、多资产布局和资产 ID 不符。[兼容 Core 提取](../../tests/transport_cli.py)和[跨子流混音](../../tests/dts_exss_chain.py)也对照两种形式。商业发行流互通仍待验证。
 
 ## ExSS 0 多资产混音
 
@@ -143,7 +143,7 @@ ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 - 转换在[混音前压缩](#混音前动态范围压缩)、声道缩放和矩阵之前进行。DRC 系数、C.7 线性过渡和后级增益都按输出采样率的 PCM 计算，与同频资产一致。
 - [转换器](../../src/dts/mix_resampler.cpp)使用 161 抽头 Kaiser 窗 sinc（β = 10.06，96 kHz 下截止 22 kHz）。实测通带至 20 kHz 的波动在 ±0.0001 dB 以内，24 kHz 起阻带不高于 −100 dB。升采样的两个相位各自归一为单位直流增益。两种采样率按零相位对齐，48 kHz 的第 k 个样本对应 96 kHz 的第 2k 个样本，不引入额外延迟。
 - 滤波器向后读取 40 个（48→96 kHz）或 80 个（96→48 kHz）输入样本，因此输出比输入晚一个 AU。首个 AU 读取后暂不交付，节目结束时按静音补齐尾部再交付最后一个 AU。总时长与同频节目相同。
-- 预卷 AU 同样送入转换器以建立滤波历史，跳转后的输出与连续解码的对应片段逐位一致。
+- 预卷 AU 同样送入转换器以建立滤波历史，初始等待期间的 XLL 预卷按完整 AU 的时长推进滤波器。显式静音的资产在重采样后保持静音，避免下一帧的声音进入静音末尾。
 
 同频节目保持原有的即时输出，PCM 逐位不变。输出摘要仅在发生转换时给出 `"exss_resampled":true`。宿主接口和 `ooa inspect`、`ooa render` 的 `--dts-native-mix` 尚未报告这一个 AU 的输出延迟，仍拒绝异频资产。按 Core 窗口分组回放的分片 Core 节目暂不支持转换，报告 `unsupported_dts_mix_resampled_core_group`。
 

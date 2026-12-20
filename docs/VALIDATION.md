@@ -365,7 +365,7 @@ C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，四个 profile 下 16
 | 同上，目录中放入同名但内容随机的 `ts_102114v010601p.pdf` | 退出码 4，`digest_mismatch`，给出该文件的实际摘要 |
 | `prepare --ffmpeg ffmpeg`（FFmpeg 6.1.1） | 约 10 秒生成 `core-vq.bin`，摘要与固定值一致；两份 ETSI PDF 和 KISS FFT 源码包列为缺少 |
 
-这一环境无法访问 etsi.org，三套原生配置尚未在本机实际构建，[`dts-native.yml`](../.github/workflows/dts-native.yml) 也未运行。
+三套原生配置的[回归流程](SDK_BUILD.md#原生-dts-可选配置的回归)使用固定摘要的材料。[`dts-native.yml`](../.github/workflows/dts-native.yml) 分开执行材料准备与离线构建。验收时以各配置的 `tests` 结果和安装消费记录为准。
 
 ## SDK 候选包
 

@@ -38,13 +38,13 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | 输入 | 可用能力 | 适用范围 |
 | --- | --- | --- |
 | [AC-3 / E-AC-3 / JOC](docs/formats/eac3-joc.md) | 分帧、独立节目选择、基础声道解码、JOC 信号重构与 [OAMD 场景绑定](docs/formats/joc-scene-binding.md) | 基础 PCM、对象信号和空间渲染分别查询。支持的配置、相位模型和排除项见[首个稳定版本的候选范围](docs/PROFILE.md) |
-| [TrueHD](docs/formats/truehd.md) | 六档采样率的兼容呈现，最高 192 kHz。支持 MKV、MP4、分片与编辑列表 | 第四呈现的对象重构与渲染处于实验阶段，限 48 kHz。床、ISF、动态对象按来源绑定 |
+| [TrueHD](docs/formats/truehd.md) | 六档采样率的兼容呈现，最高 192 kHz。支持 MKV、普通与分片 MP4，编辑列表可包含前导静音、重复和重排区间 | 第四呈现的对象重构与渲染处于实验阶段，限 48 kHz。床、ISF、动态对象按来源绑定 |
 | [DTS Core、ES、96/24、Express、HD HRA / MA](docs/formats/dts.md) | [选轨与跳转](docs/formats/dts.md#core-文件选轨和跳转)、[双单声道](docs/formats/dts.md#双单声道和终止帧)、[Express 内嵌立体声](docs/formats/dts.md#express-内嵌立体声)、独立 XLL、[MA 声道床与固定 7.1.4](docs/formats/dts.md#带-core-的无损声道床与固定高度) | 各路径依赖不同的标准表和构建选项。[固定高度](docs/formats/dts.md#固定-714-的数值规则)与 [DTS-HD 动态对象](docs/formats/dts.md#dts-hd-objects-v1)分别验证 |
-| [DTS-HD 多子流节目](docs/formats/dts.md#跨子流节目) | [跨 AU 的 Core、XLL、XXCH、固定高度和动态对象](docs/formats/dts.md#内嵌-core-分片)、[多资产混音](docs/formats/dts.md#exss-0-多资产混音)、[动态范围压缩](docs/formats/dts.md#混音前动态范围压缩)、[逐资产 XLL 缓冲与切流](docs/formats/dts.md#混音中的-xll-延迟) | 最多四个 ExSS 子流、八份资产描述符，同一采样率。兼容 Core 与主床时钟或布局冲突时[从首个完整帧起播](docs/formats/dts.md#从首个无损帧起播) |
+| [DTS-HD 多子流节目](docs/formats/dts.md#跨子流节目) | [跨 AU 的 Core、XLL、XXCH、固定高度和动态对象](docs/formats/dts.md#内嵌-core-分片)、[多资产混音](docs/formats/dts.md#exss-0-多资产混音)、[动态范围压缩](docs/formats/dts.md#混音前动态范围压缩)、[逐资产 XLL 缓冲与切流](docs/formats/dts.md#混音中的-xll-延迟) | 最多四个 ExSS 子流、八份资产描述符。仅 `ooa_streams decode dts-mix` 支持[混合 48 和 96 kHz 资产](docs/formats/dts.md#异频资产)。兼容 Core 与主床时钟或布局冲突时[从首个完整帧起播](docs/formats/dts.md#从首个无损帧起播) |
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 多呈现、声道床、点对象、Ambisonics 声场、交互调节与随机访问 | [双频带](docs/formats/dts-uhd-objects.md#双频带波形重构)支持 128、176.4、192 kHz。普通和分片 MP4 的 `dtsy` 轨可用后两档。双耳限 48 kHz |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | 实验性完整声道混合解码，输出编码顺序的波形和绑定状态 | 启用 `--with-dts-ace`。声道身份完整时才可渲染 |
-| [ADM / BW64](docs/formats/adm-bw64.md) | 节目与轨道选择、极坐标和 Cartesian 点对象、DirectSpeakers、分数采样时序、随机读取 | C 接口读取，实验性 C++ SDK 另提供写出能力 |
-| [IAMF / OAR](docs/formats/iamf-oar.md) | 选择混音呈现，解码 LPCM、Opus、FLAC、AAC-LC，交付元素 PCM 或渲染扬声器、双耳输出 | 原始 IAMF 和 MP4 的接入范围以及布局取决于构建与节目 |
+| [ADM / BW64](docs/formats/adm-bw64.md) | 节目与轨道选择、极坐标和 Cartesian 点对象、DirectSpeakers、分数采样时序、随机读取 | C 接口读取 BW64。实验性 C++ SDK 另提供写出及 [S-ADM 局部时间与分段帧读取](docs/formats/adm-bw64.md#s-adm-帧序列) |
+| [IAMF / OAR](docs/formats/iamf-oar.md) | 选择混音呈现，解码 LPCM、Opus、FLAC、AAC-LC，交付元素 PCM 或渲染扬声器、双耳输出 | 原始 IAMF 和 MP4 可用。支持[单层 9.1.6 扩展布局](docs/formats/iamf-oar.md#扩展扬声器布局)的场景绑定与渲染 |
 | [AC-4](docs/formats/ac4.md) 和 [MPEG-H MHAS](docs/formats/mpegh.md) | 码流检查与分帧 | 暂限探测和结构信息 |
 
 不同渲染路径支持的布局不同，最高可达 9.1.6。查看[渲染规则](docs/rendering.md)、[原生房间模型](docs/rendering-oamd.md)和 [OOA 房间模型](docs/rendering-ooa-room.md)了解扬声器身份、坐标与增益语义。商业编码器互通和厂商渲染一致性按格式单独记录。

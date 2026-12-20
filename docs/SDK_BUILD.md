@@ -73,7 +73,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 | 配置 | 参数 | 验证内容 |
 | --- | --- | --- |
-| `dts-core` | `--with-dts-core` | Core、XCh、XLL 与 Express 测试通过；VQ、X96、XBR、XXCH、ExSS 与 ACE 测试未注册；宿主与安装测试按无 VQ 的参数运行，验证依赖码本的 ADPCM 帧被拒绝 |
+| `dts-core` | `--with-dts-core` | Core、XCh、XLL 与 Express 测试通过；VQ、X96、XBR、XXCH、依赖 HRA 的 ExSS 测试与 ACE 测试未注册；宿主与安装测试按无 VQ 的参数运行，验证依赖码本的 ADPCM 帧被拒绝 |
 | `dts-vq` | `--with-dts-vq` | 另外运行跨 AU 的 Core 对齐、ExSS 链（含 Python 宿主）、XLL 替换组和逐资产混音；宿主带 `--hra` |
 | `dts-ace` | `--with-dts-ace` | ACE 测试和 `--enabled` 的安装测试运行，原生 Core 系列测试未注册 |
 
