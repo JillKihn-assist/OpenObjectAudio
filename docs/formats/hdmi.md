@@ -191,13 +191,15 @@ Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotyp
 
 启动检查保留队首位置，首次回调才消费队列。中断后停止交付新数据。恢复时停止两端，完成清理，重新确认设备、流 ID、格式 ID 及独占路线，重置队列，从完整 AU 重新预装并启动。TrueHD 从 major sync 重新建立时钟。宿主按媒体时钟选择恢复位置，已送入回调的帧数和接收端已播放的帧数须分别处理。
 
-系统对象的 [`kAudioHardwarePropertyServiceRestarted`](https://developer.apple.com/documentation/coreaudio/kaudiohardwarepropertyservicerestarted) 通知标识 HAL 服务重置。按 macOS SDK 的 `AudioHardware.h` 约定，宿主需重建设备缓存、独占权、流配置和属性监听。适配器先注册服务监听，最后注销它。[通知](https://developer.apple.com/documentation/coreaudio/audioobjectaddpropertylistenerblock(_:_:_:_:))可能在新注册完成后才抵达。`stop()` 等待在途读取结束，逐个注销 I/O 回调和属性监听。收到本次会话的重启通知且 HAL 明确报告对应对象、设备或流的 ID 已失效时，该项清理结束，首个错误仍保留在 `os_status`。其余注销失败项保留 `cleanup_pending`，供宿主重试。
+系统对象的 [`kAudioHardwarePropertyServiceRestarted`](https://developer.apple.com/documentation/coreaudio/kaudiohardwarepropertyservicerestarted) 通知标识 HAL 服务重置。按 macOS SDK 的 `AudioHardware.h` 约定，宿主需重建设备缓存、独占权、流配置和属性监听。适配器先注册服务监听，最后注销它。[通知](https://developer.apple.com/documentation/coreaudio/audioobjectaddpropertylistenerblock(_:_:_:_:))可能在新注册完成后才抵达。`stop()` 等待在途读取结束，逐个注销 I/O 回调和属性监听。服务监听自身收到重启通知，且注销时系统对象已失效，才可结束该项清理。通知延迟期间可能已在新服务建立设备和流回调，需单独核对。
+
+拔线、更换输出流或服务重启后，如果注销 I/O 回调或监听时 HAL 报告相应 ID 已失效，控制线程通过 [`AudioObjectGetPropertyData`](https://developer.apple.com/documentation/coreaudio/audioobjectgetpropertydata%28_%3A_%3A_%3A_%3A_%3A_%3A%29) 读取同一对象的 `kAudioObjectPropertyClass`。再次收到匹配的无效 ID 错误即可结束该对象的清理，首个错误仍保留在 `os_status`。同一个 ID 可能已被新设备或新流复用。属性可读或返回其他错误时保留 `cleanup_pending`，等待注销成功或确认对象已消失。若 ID 持续可读且注销持续失败，重启会一直返回 `busy`。
 
 ### 离线验证
 
 [回调测试](../../tests/hdmi_ac3_tests.cpp)使用实际传输队列，逐字节核对四个 AC-3、两个 E-AC-3 和三个 MAT 1.0 周期，验证首帧、余量、排空、欠载、时钟跳变和中断。MAT 向量含跨分隔标记与周期边界的 AU，变长请求可停在一个八通道帧内部。
 
-[macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，并验证格式错配、注册失败后的回收、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。该测试只链接传输库和系统运行库。
+[macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，并验证格式错配、注册失败后的回收、拔线、输出流替换、ID 复用、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。该测试只链接传输库和系统运行库。
 
 ```sh
 cmake --build build --target ooa_hdmi_ac3_tests ooa_hdmi_coreaudio_tests

@@ -5,6 +5,7 @@
 
 #include <Block.h>
 #include <CoreAudio/CoreAudio.h>
+#include <optional>
 #include <unistd.h>
 
 namespace ooa::hdmi {
@@ -138,13 +139,30 @@ struct CoreAudioAc3::Run {
     Status close() noexcept {
         output->stop();
         // A restart notice may arrive after registrations on the new service.
-        // Remove each registration, retiring a stale object only when the
-        // matching HAL error corroborates this run's restart notification.
+        // Attempt each removal even when a reset has been reported.
+        std::optional<bool> device_gone, stream_gone;
         const auto removed = [&](AudioObjectID id, OSStatus status) {
-            return ok(status) || (output->service_restarted.test() &&
-                (status == kAudioHardwareBadObjectError ||
-                 (id == device && status == kAudioHardwareBadDeviceError) ||
-                 (id == stream && status == kAudioHardwareBadStreamError)));
+            if (ok(status)) return true;
+            const auto invalid_id = [&](OSStatus code) {
+                return code == kAudioHardwareBadObjectError ||
+                       (id == device && code == kAudioHardwareBadDeviceError) ||
+                       (id == stream && code == kAudioHardwareBadStreamError);
+            };
+            if (!invalid_id(status)) return false;
+            // Only the service listener itself was necessarily in place
+            // when this restart occurred.
+            if (id == service.object) return output->service_restarted.test();
+
+            // Check each object once per attempt. A readable class can
+            // belong to a reused ID, so keep ambiguous removals pending.
+            auto& gone = id == device ? device_gone : stream_gone;
+            if (!gone.has_value()) {
+                const Property type{id, kAudioObjectPropertyClass};
+                AudioClassID value{};
+                UInt32 size = sizeof(value);
+                gone = invalid_id(AudioObjectGetPropertyData(id, &type.address, 0, nullptr, &size, &value));
+            }
+            return *gone;
         };
         if (started && ok(AudioDeviceStop(device, proc))) started = false;
         if (proc && removed(device, AudioDeviceDestroyIOProcID(device, proc))) {

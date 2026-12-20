@@ -41,6 +41,7 @@ struct {
     std::vector<Registration> listeners;
     AudioObjectPropertyListenerBlock changed{}, restart{}, deferred{};
     bool restart_during_create{}, delay_notification{};
+    bool device_gone{}, stream_gone{};
     AudioObjectPropertySelector restart_during_add{}, fail_remove{};
     UInt32 inputs{}, outputs{1}, type{kAudioDeviceTransportTypeHDMI};
     AudioStreamID selected{stream};
@@ -60,13 +61,14 @@ void notify_restart(AudioObjectPropertyListenerBlock callback) {
     callback(2, properties);
 }
 
-void reset_service() {
+void reset_service(bool reuse_ids = false) {
     auto callback = Block_copy(hal.restart);
     if (hal.cycle) Block_release(hal.cycle);
     for (const auto& entry : hal.listeners) Block_release(entry.listener);
     hal.cycle = nullptr;
     hal.changed = hal.restart = nullptr;
     hal.listeners.clear();
+    hal.device_gone = hal.stream_gone = !reuse_ids;
     if (hal.delay_notification) {
         hal.deferred = callback;
         return;
@@ -80,6 +82,29 @@ void deliver_restart() {
     notify_restart(hal.deferred);
     Block_release(hal.deferred);
     hal.deferred = nullptr;
+}
+
+// A stream can be replaced on a live device. Unplugging also removes the
+// device and its IOProc. Both events leave the HAL service running.
+void remove_output(bool unplug) {
+    const auto selector = unplug ? kAudioDevicePropertyDeviceIsAlive : kAudioDevicePropertyStreams;
+    for (const auto& entry : hal.listeners) {
+        if (entry.address.mSelector == selector &&
+            (unplug || entry.address.mScope == kAudioObjectPropertyScopeOutput))
+            entry.listener(1, &entry.address);
+    }
+    hal.stream_gone = true;
+    hal.changed = nullptr;
+    if (unplug) {
+        hal.device_gone = true;
+        Block_release(hal.cycle);
+        hal.cycle = nullptr;
+    }
+    std::erase_if(hal.listeners, [&](const auto& entry) {
+        if (entry.id != stream && !(unplug && entry.id == device)) return false;
+        Block_release(entry.listener);
+        return true;
+    });
 }
 } // namespace
 
@@ -99,6 +124,11 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID id, const AudioObjectPropertyA
         return noErr;
     };
     switch (p->mSelector) {
+    case kAudioObjectPropertyClass:
+        if (id == device && hal.device_gone) return kAudioHardwareBadObjectError;
+        if (id == stream && hal.stream_gone) return kAudioHardwareBadStreamError;
+        if (id == device) return put(AudioClassID{kAudioDeviceClassID});
+        return put(AudioClassID{kAudioStreamClassID});
     case kAudioDevicePropertyTransportType: return put(hal.type);
     case kAudioDevicePropertyHogMode: return put(hal.owner);
     case kAudioDevicePropertyStreams: return put(hal.selected);
@@ -114,7 +144,7 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID id, const AudioObjectPropertyA
 OSStatus AudioObjectAddPropertyListenerBlock(AudioObjectID id, const AudioObjectPropertyAddress* p,
                                              dispatch_queue_t, AudioObjectPropertyListenerBlock listener) {
     if (hal.listeners.size() + 1 == hal.fail_listener) return -99;
-    if (p->mSelector == hal.restart_during_add) reset_service();
+    if (p->mSelector == hal.restart_during_add) reset_service(true);
     hal.listeners.push_back({id, *p, Block_copy(listener)});
     if (p->mSelector == kAudioHardwarePropertyServiceRestarted) {
         CHECK(id == kAudioObjectSystemObject && !hal.restart);
@@ -153,7 +183,7 @@ OSStatus AudioObjectRemovePropertyListenerBlock(AudioObjectID id, const AudioObj
 OSStatus AudioDeviceCreateIOProcIDWithBlock(AudioDeviceIOProcID* proc, AudioObjectID id, dispatch_queue_t,
                                             AudioDeviceIOBlock callback) {
     CHECK(id == device && !hal.cycle);
-    if (hal.restart_during_create) reset_service();
+    if (hal.restart_during_create) reset_service(true);
     hal.cycle = Block_copy(callback);
     *proc = reinterpret_cast<AudioDeviceIOProcID>(1); // Opaque token for block registration.
     return noErr;
@@ -279,6 +309,7 @@ int main() {
     Bytes expected;
     const auto start = [&] {
         CHECK(hal.listeners.empty() && !hal.changed && !hal.cycle);
+        hal.device_gone = hal.stream_gone = false;
         ooa_transport_result r{};
         CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
         CHECK(api.push(handle, unit.data(), static_cast<UInt32>(unit.size()), &r) == OOA_TRANSPORT_OK);
@@ -407,13 +438,16 @@ int main() {
     reset_service();
     CHECK(!sink.stop().cleanup_pending && hal.stale_removals == 13);
 
-    // If a reset overlaps creation, HAL can still return a live IOProc.
-    hal.restart_during_create = true;
-    hal.destroy_error = -21;
-    CHECK(start().cleanup_pending && hal.cycle && hal.stale_removals);
-    hal.restart_during_create = false;
-    hal.destroy_error = noErr;
-    CHECK(!sink.stop().cleanup_pending && !hal.cycle);
+    // Retrying must release the new registrations. Stale removals still
+    // report invalid IDs, but the new service has reused both numbers.
+    const auto retry_after_reuse = [&] {
+        const auto retry = sink.stop();
+        CHECK(!hal.cycle && hal.listeners.empty());
+        CHECK(retry.cleanup_pending && retry.os_status == kAudioHardwareBadDeviceError);
+        CHECK(sink.start(device, stream, handle).state == State::busy);
+        hal.device_gone = hal.stream_gone = true;
+        CHECK(!sink.stop().cleanup_pending);
+    };
 
     // A queued notice cannot tell which registrations survived the reset.
     // This IOProc was created on the new service and has already started.
@@ -421,29 +455,38 @@ int main() {
     CHECK(start().state == State::running && hal.cycle && hal.deferred);
     deliver_restart();
     const auto stop_count = hal.stops;
-    hal.destroy_error = -21;
+    hal.destroy_error = kAudioHardwareBadDeviceError;
     const auto first = sink.stop();
-    CHECK(first.state == State::interrupted && first.cleanup_pending && first.os_status == -21);
+    CHECK(first.state == State::interrupted && first.cleanup_pending && first.os_status == hal.destroy_error);
     CHECK(hal.cycle && hal.stops == stop_count + 1);
     cycle(0, hal.cycle);
     CHECK(block == Bytes(block.size()));
     hal.destroy_error = noErr;
+    retry_after_reuse();
+    CHECK(hal.stops == stop_count + 1);
+
+    // Synchronous restart during creation also leaves a live IOProc.
+    hal.delay_notification = false;
+    hal.destroy_error = -21;
+    CHECK(start().cleanup_pending && hal.cycle && hal.stale_removals);
     hal.restart_during_create = false;
-    CHECK(!sink.stop().cleanup_pending && !hal.cycle && hal.stops == stop_count + 1);
+    hal.destroy_error = noErr;
+    retry_after_reuse();
 
     // Reset halfway through listener registration. The previously added
     // listeners are stale, the remaining ones must be removed individually.
+    hal.delay_notification = true;
     constexpr AudioObjectPropertySelector selectors[]{kAudioDevicePropertyHogMode, kAudioStreamPropertyVirtualFormat};
     for (const auto selector : selectors) {
         hal.restart_during_add = selector;
         CHECK(start().state == State::running && hal.deferred);
         deliver_restart();
         hal.fail_remove = selector;
-        hal.remove_error = -22;
+        hal.remove_error = selector == kAudioStreamPropertyVirtualFormat ? kAudioHardwareBadObjectError : -22;
         CHECK(sink.stop().cleanup_pending && !hal.cycle && hal.listeners.size() == 1);
         CHECK(hal.listeners.front().address.mSelector == selector);
         hal.fail_remove = hal.restart_during_add = 0;
-        CHECK(!sink.stop().cleanup_pending && hal.listeners.empty());
+        retry_after_reuse();
     }
     hal.delay_notification = false;
 
@@ -457,7 +500,47 @@ int main() {
     hal.remove_error = noErr;
     CHECK(!sink.stop().cleanup_pending && !hal.restart && hal.listeners.empty());
 
-    CHECK(start().state == State::running && !sink.stop().cleanup_pending);
+    // Only the stream has vanished. An invalid-ID error for a registration
+    // on the still-live device must leave that registration retryable.
+    CHECK(start().state == State::running);
+    remove_output(false);
+    hal.fail_remove = kAudioDevicePropertyHogMode;
+    hal.remove_error = kAudioHardwareBadObjectError;
+    auto stopped = sink.stop();
+    CHECK(stopped.state == State::interrupted && stopped.cleanup_pending);
+    CHECK(!hal.cycle && hal.restart && hal.listeners.size() == 2);
+    hal.fail_remove = 0;
+    hal.remove_error = noErr;
+    CHECK(!sink.stop().cleanup_pending && hal.listeners.empty());
+
+    // A replacement stream or reconnected device can already have
+    // the old ID by the time the control thread calls stop.
+    for (const bool unplug : {false, true}) {
+        CHECK(start().state == State::running);
+        remove_output(unplug);
+        hal.device_gone = hal.stream_gone = false;
+        stopped = sink.stop();
+        CHECK(stopped.cleanup_pending && hal.restart);
+        CHECK(stopped.os_status == (unplug ? kAudioHardwareBadDeviceError : kAudioHardwareBadStreamError));
+        CHECK(sink.start(device, stream, handle).state == State::busy);
+        hal.device_gone = unplug;
+        hal.stream_gone = true;
+        CHECK(!sink.stop().cleanup_pending && hal.listeners.empty());
+    }
+
+    CHECK(start().state == State::running);
+    cycle(0, hal.cycle);
+    remove_output(true);
+    CHECK(hal.restart && hal.listeners.size() == 1);
+    stopped = sink.stop();
+    CHECK(stopped.state == State::interrupted && stopped.submitted_frames == 512);
+    CHECK(stopped.os_status == kAudioHardwareBadDeviceError && !stopped.cleanup_pending);
+    CHECK(hal.listeners.empty() && !hal.restart);
+    CHECK(start().state == State::running);
+    cycle(0, hal.cycle);
+    CHECK(!std::memcmp(expected.data(), block.data(), block.size()));
+    CHECK(!sink.stop().cleanup_pending);
+
     api.destroy(handle);
     cycle(0, stale_io);
     CHECK(block == Bytes(block.size()));
