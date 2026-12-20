@@ -53,6 +53,9 @@ static void push(ooa_mpegh_reader* reader, const uint8_t* data, uint32_t size, o
 /* The host and the loaded library can know different block revisions. */
 static void check_view(const ooa_mpegh_block* b, size_t capacity) {
     size_t full_size = sizeof(*b);
+#if OOA_ABI_MINOR >= 76
+    if (api.abi_minor < 76) full_size = END_FIELD(ooa_mpegh_block, object_spreads);
+#endif
 #if OOA_ABI_MINOR >= 74
     if (api.abi_minor < 74) full_size = END_FIELD(ooa_mpegh_block, object_updates);
 #endif
@@ -104,6 +107,9 @@ static void packets(ooa_mpegh_reader* reader, uint64_t current, int split) {
 #endif
 #if OOA_ABI_MINOR >= 71
         if (api.abi_minor >= 71) CHECK(!b.object_count && !b.object_update_count && !b.object_updates);
+#endif
+#if OOA_ABI_MINOR >= 76
+        if (api.abi_minor >= 76) CHECK(!b.hoa_order && !b.hoa_normalization);
 #endif
         CHECK(b.epoch == current && b.label == 5 && b.independent && !b.preroll_count);
         CHECK(b.source_byte_offset == offsets[i] && b.source_bytes == end - offsets[i]);
@@ -602,7 +608,9 @@ static void spread_packets(void) {
     };
     ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM,
                           .required_flags = OOA_MPEGH_FD_OBJECTS};
-    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    ooa_mpegh_block b;
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = sizeof(b);
     ooa_mpegh_reader* reader = create(c, OOA_OK);
     push(reader, config, sizeof(config), &b, OOA_UNSUPPORTED, 0);
     api.mpegh_destroy(reader);
@@ -661,9 +669,9 @@ static void spread(unsigned enabled) {
     memset(&b, 0xa5, sizeof(b));
     b.struct_size = END_FIELD(ooa_mpegh_block, object_updates);
     push(reader, wide, sizeof(wide), &b, OOA_ABI_MISMATCH, 0);
-    b.struct_size = sizeof(b);
+    b.struct_size = END_FIELD(ooa_mpegh_block, object_spreads);
     push(reader, wide, sizeof(wide), &b, OOA_OK, sizeof(wide));
-    check_view(&b, sizeof(b));
+    check_view(&b, END_FIELD(ooa_mpegh_block, object_spreads));
     CHECK(!b.access_unit && !b.source_byte_offset && b.frames == 1024 && b.channels == 1 && b.pcm);
     CHECK(b.object_count == 1 && b.object_update_count == 1 && b.object_updates && !b.object_updates[0].signal_index);
     CHECK(b.uniform_spread == 1 && !b.reserved_after_spread && b.object_spreads);
@@ -688,6 +696,86 @@ static void spread(unsigned enabled) {
     push(reader, wide, sizeof(wide), &b, OOA_UNSUPPORTED, 0);
     api.mpegh_destroy(reader);
     spread_packets();
+}
+#endif
+
+#if OOA_ABI_MINOR >= 76
+/* fixtures/mpegh_hoa.py config(), frames() and reference(). The dependent
+   AU uses both the spectral overlap and the previous HOA gain exponents. */
+static void hoa(unsigned enabled) {
+    static const uint8_t config[] = {
+        0x0c, 0x19, 0x01, 0x80, 0xc6, 0x6d, 0xd4, 0x22, 0xb3, 0x08, 0x98, 0x00, 0x40, 0x00, 0x00
+    };
+    static const uint8_t first[] = {
+        0xc0, 0x96, 0x51, 0x2b, 0x0c, 0x02, 0x04, 0x8b, 0x40, 0x36, 0x75, 0xa0,
+        0x17, 0x67, 0x05, 0xa0, 0x10, 0x0e, 0xb8, 0xb4, 0x02, 0x01, 0xb7, 0xf8
+    };
+    static const uint8_t next[] = {
+        0x40, 0x48, 0xd1, 0x02, 0x04, 0x8b, 0x80, 0x15, 0x97, 0x00,
+        0x34, 0x8b, 0x80, 0x20, 0x0b, 0xc2, 0xe0, 0x08, 0x03, 0x6c
+    };
+    static const unsigned probes[] = {0, 321, 1023};
+    static const double acn[][3][4] = {
+        {{-0.000016790845, -0.000016912774, 0.000048563397, 0.000080196509},
+         {-0.028767864349, -0.000620351847, 0.035444115116, 0.027196224940},
+         {0.013985068442, 0.022050824893, -0.109429374135, -0.081637261195}},
+        {{0.000048022553, 0.024129851485, -0.102633980115, -0.103892203501},
+         {-0.017479522018, 0.016640396597, 0.111002744580, -0.017034074964},
+         {-0.022619894829, 0.001305685519, -0.192858189992, -0.108137382985}}
+    };
+    const uint32_t features[] = {OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS};
+    for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
+        ooa_capability_query query = {.struct_size = sizeof(query), .feature = features[i]};
+        ooa_capability_info info = {.struct_size = sizeof(info)};
+        if (api.abi_minor < 76) {
+            CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+            continue;
+        }
+        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+        query.required_flags = OOA_MPEGH_FD_HOA;
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    }
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT, .epoch = epoch,
+                          .raw_config = config, .raw_config_bytes = sizeof(config)};
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_HOA;
+    if (api.abi_minor < 76 || !enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_config mixed = {.struct_size = sizeof(mixed), .input_mode = OOA_BYTE_STREAM};
+    const uint32_t modes[] = {OOA_MPEGH_FD_BED, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD};
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        mixed.required_flags = OOA_MPEGH_FD_HOA | modes[i];
+        create(mixed, OOA_UNSUPPORTED);
+    }
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b;
+    const uint32_t minimum = END_FIELD(ooa_mpegh_block, hoa_normalization);
+    for (unsigned au = 0; au < 2; ++au) {
+        const uint8_t* data = au ? next : first;
+        const uint32_t size = au ? sizeof(next) : sizeof(first);
+        const uint32_t short_size = au ? minimum - 1 : END_FIELD(ooa_mpegh_block, object_spreads);
+        memset(&b, 0xa5, sizeof(b));
+        b.struct_size = short_size;
+        push(reader, data, size, &b, OOA_ABI_MISMATCH, 0);
+        CHECK(api.mpegh_finish(reader, &b) == OOA_ABI_MISMATCH);
+        CHECK(((const unsigned char*)&b)[short_size] == 0xa5);
+        b.struct_size = minimum;
+        push(reader, data, size, &b, OOA_OK, size);
+        check_view(&b, minimum);
+        CHECK(b.epoch == epoch && b.access_unit == au && b.independent == !au && b.start_sample == 1024 * au);
+        CHECK(b.source_byte_offset == (au ? sizeof(first) : 0) && b.source_bytes == size);
+        CHECK(b.sample_rate == 48000 && b.frames == 1024 && b.channels == 4 && b.pcm);
+        CHECK(b.hoa_order == 1 && b.hoa_normalization == OOA_HOA_N3D);
+        CHECK(!b.cicp_layout && !b.cicp_speakers && !b.speaker_roles && !b.object_count);
+        CHECK(!b.object_update_count && !b.object_updates && !b.uniform_spread && !b.object_spreads);
+        for (unsigned i = 0; i < 3; ++i)
+            for (unsigned ch = 0; ch < 4; ++ch)
+                CHECK(fabs(b.pcm[4 * probes[i] + ch] - acn[au][i][ch]) < 5e-8);
+    }
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
 }
 #endif
 
@@ -725,6 +813,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 74
     spread(enabled);
+#endif
+#if OOA_ABI_MINOR >= 76
+    hoa(enabled);
 #endif
 
     ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM, .epoch = epoch};

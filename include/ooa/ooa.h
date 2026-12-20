@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 75u
+#define OOA_ABI_MINOR 76u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -242,7 +242,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS,
        OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE, OOA_CAP_MPEGH_FD_BED,
        OOA_CAP_MPEGH_FD_OBJECTS, OOA_CAP_AC4_AJOC_ADAPTIVE, OOA_CAP_AC4_AJOC_ADAPTIVE_CORE,
-       OOA_CAP_MPEGH_FD_SPREAD, OOA_CAP_AC4_DIRECT_QMF };
+       OOA_CAP_MPEGH_FD_SPREAD, OOA_CAP_AC4_DIRECT_QMF,
+       OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1803,7 +1804,13 @@ typedef struct {
 /* ABI 1.74. Query OOA_CAP_MPEGH_FD_SPREAD with zero flags. Combine
    OOA_MPEGH_FD_SPREAD with OOA_MPEGH_FD_OBJECTS to receive the spread
    of each object. Supply a block through object_spreads. */
-enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8u };
+/* ABI 1.76. Query OOA_CAP_MPEGH_FD_HOA with zero flags. Set
+   OOA_MPEGH_FD_HOA alone for a first-order ambient sound field.
+   Supply a block through hoa_normalization. All FD modes parse channel
+   element lengths when signalled in the stream. Query this separately
+   with OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS and zero flags. */
+enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8u,
+       OOA_MPEGH_FD_HOA = 32u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -1841,7 +1848,7 @@ typedef struct {
     uint64_t label;
     uint32_t independent, preroll_count, trim_start, trim_end;
     /* ABI 1.70. CICP layout ID, or zero for an explicit speaker list.
-       Each array has channels - object_count entries in PCM order. The first
+       Outside HOA mode each array has channels - object_count entries in PCM order. The first
        gives exact CICP indices, the second OOA_FRONT_LEFT etc. */
     uint32_t cicp_layout;
     const uint32_t* cicp_speakers;
@@ -1856,6 +1863,9 @@ typedef struct {
        in the same order and on the same untrimmed clock. Otherwise NULL. */
     uint32_t uniform_spread, reserved_after_spread;
     const ooa_mpegh_object_spread* object_spreads;
+    /* ABI 1.76. Order 1 returns four ACN channels (W,Y,Z,X), OOA_HOA_N3D,
+       no bed, no objects and NULL speaker arrays. Order 0 for other modes. */
+    uint32_t hoa_order, hoa_normalization;
 } ooa_mpegh_block;
 
 /* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.

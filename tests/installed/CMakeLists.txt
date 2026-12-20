@@ -136,6 +136,14 @@ function(ooa_installed_pcm_host format enabled)
 endfunction()
 if(DEFINED OOA_EXPECT_MPEGH_FD)
     ooa_installed_pcm_host(mpegh "${OOA_EXPECT_MPEGH_FD}")
+    if("mpegh_fd_hoa" IN_LIST OOA_EXPECTED_FEATURES)
+        add_test(NAME ooa.installed_mpegh_hoa COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_hoa.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+    endif()
+    if("mpegh_fd_element_lengths" IN_LIST OOA_EXPECTED_FEATURES)
+        add_test(NAME ooa.installed_mpegh_lengths COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_lengths.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+    endif()
     if("mpegh_fd_spread" IN_LIST OOA_EXPECTED_FEATURES)
         add_test(NAME ooa.installed_mpegh_spread COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_spread.py" host "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")

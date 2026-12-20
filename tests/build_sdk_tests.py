@@ -702,7 +702,8 @@ directory.mkdir()
                  component("adm", "OOA_ADM_PREFIX", ["libear"]), component("zlib", "OOA_ZLIB_PREFIX"),
                  component("oar", "OOA_OAR_PREFIX")]
         mpegh = ("mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;"
-                 "mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects;mpegh_fd_spread")
+                 "mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects;mpegh_fd_spread;"
+                 "mpegh_fd_hoa;mpegh_fd_element_lengths")
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
                              f"decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;{mpegh}"),
@@ -1313,6 +1314,9 @@ class PackageTests(unittest.TestCase):
         objects = [*bed, "mpegh_fd_objects"]
         abi74 = {"major": 1, "minor": 74}
         spread = [*objects, "mpegh_fd_spread"]
+        abi76 = {"major": 1, "minor": 76}
+        fields = [*spread, "mpegh_fd_hoa", "mpegh_fd_element_lengths"]
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi76, "features": fields})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi74, "features": spread})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi71, "features": objects})
         sdk_package.check_mpegh_fd({"abi": abi71, "features": []})
@@ -1329,6 +1333,8 @@ class PackageTests(unittest.TestCase):
                         {"abi": abi70, "features": objects}, {"abi": abi71, "features": bed},
                         {"abi": abi71, "features": ["mpegh_fd_objects"]},
                         {"abi": abi74, "features": objects}, {"abi": abi71, "features": spread},
+                        {"abi": abi74, "features": fields}, {"abi": abi76, "features": fields[:-1]},
+                        {"abi": abi76, "features": [*spread, "mpegh_fd_element_lengths"]},
                         {"abi": {"major": 1, "minor": 62}},
                         {"materials": {**metadata["materials"], "ffmpeg": "c" * 64}},
                         {"licenses": metadata["licenses"][:-1]}, {"licenses": metadata["licenses"][1:]}):
@@ -1737,6 +1743,8 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["mpegh_fd_bed"])
         self.assertFalse(local["features"]["mpegh_fd_objects"])
         self.assertFalse(local["features"]["mpegh_fd_spread"])
+        self.assertFalse(local["features"]["mpegh_fd_hoa"])
+        self.assertFalse(local["features"]["mpegh_fd_element_lengths"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive_core"])
         self.assertFalse(local["features"]["ac4_direct_qmf"])

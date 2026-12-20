@@ -1542,12 +1542,15 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
             }
         });
     }
-    const auto profile = decoder.object_count() ? "mpegh_oam_fd"
+    const auto profile = mode == mpegh::FdDecoder::Mode::hoa ? "mpegh_hoa_fd"
+                       : decoder.object_count() ? "mpegh_oam_fd"
                        : decoder.cicp_layout() == 2 ? "mpegh_stereo_fd" : "mpegh_bed_fd";
     summary << R"({"profile":")" << profile << R"(","sample_rate":48000,"channels":)" << decoder.channels();
     if (decoder.object_count())
         summary << R"(,"bed_channels":)" << decoder.speakers().size()
                 << R"(,"object_count":)" << decoder.object_count();
+    if (mode == mpegh::FdDecoder::Mode::hoa)
+        summary << R"(,"hoa_order":1,"hoa_normalization":"n3d")";
     if (mode == mpegh::FdDecoder::Mode::spread)
         summary << R"(,"uniform_spread":)" << (decoder.uniform_spread() ? "true" : "false");
     summary << R"(,"cicp_layout":)" << decoder.cicp_layout() << R"(,"cicp_speakers":[)";
@@ -1915,9 +1918,9 @@ constexpr const char* usage =
 #endif
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
-    "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata.\n"
+    "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
@@ -2042,7 +2045,8 @@ int main(int argc, char** argv) {
     constexpr bool asf = false;
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    const bool fd = action == "decode" && (format == "mpegh-fd" || format == "mpegh-oam" || format == "mpegh-oam-spread");
+    const bool fd = action == "decode" && (format == "mpegh-fd" || format == "mpegh-oam" ||
+                                               format == "mpegh-oam-spread" || format == "mpegh-hoa");
 #else
     constexpr bool fd = false;
 #endif
@@ -2236,7 +2240,8 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_MPEGH_FD
         } else if (fd) {
             using Mode = mpegh::FdDecoder::Mode;
-            const auto mode = format == "mpegh-oam-spread" ? Mode::spread
+            const auto mode = format == "mpegh-hoa" ? Mode::hoa
+                            : format == "mpegh-oam-spread" ? Mode::spread
                             : format == "mpegh-oam" ? Mode::objects : Mode::bed;
             decode_mpegh(argv[3], stream, output, mode, preroll.value_or(0), movie_time.value_or(false), summary);
 #endif

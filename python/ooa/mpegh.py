@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H LC frequency-domain speaker channels and objects on a serial worker."""
+"""MPEG-H LC frequency-domain speaker channels, objects and ambient HOA on a serial worker."""
 from __future__ import annotations
 
 from array import array
@@ -8,11 +8,12 @@ from dataclasses import dataclass
 
 from . import F64, ROLES, U32, U64, Speaker
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
-from .scene import Element, Endpoint, ExtentStruct, SceneFrame, Update
+from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update
 
 _MPEGH_FD_BED = 2
 _MPEGH_FD_OBJECTS = 4
 _MPEGH_FD_SPREAD = 8
+_MPEGH_FD_HOA = 32
 _OBJECT_ID_BASE = 0x100  # Bed signal IDs are CICP speaker indices plus one.
 _LABELS = {"front_left": "L", "front_right": "R", "centre": "C", "lfe": "LFE",
            "surround_left": "Ls", "surround_right": "Rs", "side_left": "Lss", "side_right": "Rss",
@@ -55,7 +56,8 @@ class Block(C.Structure):
         ("label", U64), ("independent", U32), ("preroll_count", U32), ("trim_start", U32), ("trim_end", U32),
         ("cicp_layout", U32), ("cicp_speakers", C.POINTER(U32)), ("speaker_roles", C.POINTER(U32)),
         ("object_count", U32), ("object_update_count", U32), ("object_updates", C.POINTER(ObjectUpdate)),
-        ("uniform_spread", U32), ("reserved_after_spread", U32), ("object_spreads", C.POINTER(ObjectSpread))]
+        ("uniform_spread", U32), ("reserved_after_spread", U32), ("object_spreads", C.POINTER(ObjectSpread)),
+        ("hoa_order", U32), ("hoa_normalization", U32)]
 
 
 @dataclass(frozen=True)
@@ -99,7 +101,8 @@ class MpeghBlock:
 
     cicp_speakers and speakers identify the leading bed channels by CICP index and name.
     cicp_layout is zero for an explicit speaker list or an object-only AU. Dry object
-    signals follow the bed in the interleaved PCM.
+    signals follow the bed in the interleaved PCM. HOA mode has no bed or objects.
+    Its four interleaved coefficients follow ACN order (W, Y, Z, X).
     """
 
     epoch: int
@@ -122,10 +125,12 @@ class MpeghBlock:
     object_count: int = 0
     object_updates: tuple[MpeghObjectUpdate, ...] = ()
     uniform_spread: bool | None = None
+    hoa_order: int = 0
+    hoa_normalization: str | None = None
 
     @property
     def bed_channels(self) -> int:
-        return self.channels - self.object_count
+        return 0 if self.hoa_order else self.channels - self.object_count
 
     def _bed(self, ids: tuple[int, ...]) -> Element:
         channels = []
@@ -159,19 +164,25 @@ class MpeghBlock:
         return (*initial.values(), *updates)
 
     def scene(self) -> SceneFrame | None:
-        """Copy the retained bed and objects to an OOA scene. Fully trimmed AUs have no scene.
+        """Copy the retained bed, objects or sound field to an OOA scene. Fully trimmed AUs have no scene.
 
         OOA interpolates speaker gains between unit-distance polar endpoints. The original
         radius remains available in object_updates. PCM carries the dry object signals.
         """
         if not self.frames:
             return None
+        planes = tuple(self.pcm[i::self.channels] for i in range(self.channels))
+        if self.hoa_order:
+            ids = tuple(range(1, self.channels + 1))
+            components = tuple(HoaComponent(n, m) for n in range(self.hoa_order + 1) for m in range(-n, n+1))
+            field = Element(1, "hoa", ids, (), hoa_components=components, hoa_normalization=self.hoa_normalization)
+            return SceneFrame(self.epoch, self.sample_rate, self.start_sample, self.frames,
+                              (0, self.frames), ids, planes, (field,), ())
         bed_ids = tuple(i + 1 for i in self.cicp_speakers)
         object_ids = tuple(_OBJECT_ID_BASE + i for i in range(self.object_count))
         ids = bed_ids + object_ids
         elements = [self._bed(bed_ids)] if bed_ids else []
         elements.extend(Element(i, "object", (i,), ()) for i in object_ids)
-        planes = tuple(self.pcm[i::self.channels] for i in range(self.channels))
         return SceneFrame(self.epoch, self.sample_rate, self.start_sample, self.frames,
                           (0, self.frames), ids, planes, tuple(elements), self._motions(ids))
 
@@ -187,6 +198,9 @@ def _copy(block: Block) -> MpeghBlock:
               block.label, bool(block.independent), block.preroll_count, block.trim_start, block.trim_end)
     if block.written_size < Block.speaker_roles.offset + Block.speaker_roles.size:
         return MpeghBlock(*fields)  # ABI 1.63–1.69 deliver only CICP 2.
+    if block.written_size >= Block.hoa_normalization.offset + Block.hoa_normalization.size and block.hoa_order:
+        return MpeghBlock(*fields, 0, (), (), hoa_order=block.hoa_order,
+                          hoa_normalization=HOA_NORMALIZATIONS[block.hoa_normalization])
     objects, updates, uniform = 0, (), None
     if block.written_size >= Block.object_updates.offset + Block.object_updates.size and block.object_count:
         objects = block.object_count
@@ -213,22 +227,25 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     per AU before trimming. The default accepts one stereo pair. Use bed=True
     for a coded speaker bed or objects=True for low-delay point objects with
     an optional preceding speaker bed. Add spread=True to decode OAM spread
-    and project it onto the polar extents of the output scene.
+    and project it onto the polar extents of the output scene. Use hoa=True
+    alone for one first-order ACN/N3D sound field.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  raw_config: bytes | bytearray | memoryview | None = None,
-                 bed: bool = False, objects: bool = False, spread: bool = False):
+                 bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False):
         config = config_for(Config, input_mode, epoch)
-        for name, value in (("bed", bed), ("objects", objects), ("spread", spread)):
+        for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
-        if bed and objects:
-            raise ValueError("bed and objects are mutually exclusive")
+        if bed + objects + hoa > 1:
+            raise ValueError("bed, objects and hoa are mutually exclusive")
         if spread and not objects:
             raise ValueError("spread requires objects=True")
         feature = "mpegh_fd"
-        if bed:
+        if hoa:
+            config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
+        elif bed:
             config.required_flags, feature = _MPEGH_FD_BED, "mpegh_fd_bed"
         elif spread:
             config.required_flags, feature = _MPEGH_FD_OBJECTS | _MPEGH_FD_SPREAD, "mpegh_fd_spread"
