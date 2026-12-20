@@ -31,6 +31,12 @@ def cta(hex_data, offset=None):
     return block(bytes([2, 3, 4 + len(data) if offset is None else offset, 0x40]) + data)
 
 
+def displayid(hex_data, version=0x20, *, corrupt=False, product=2, extra=0):
+    payload = bytes.fromhex(hex_data)
+    section = bytes([version, len(payload), product, extra]) + payload
+    return block(b'\x70' + section + bytes([(-sum(section) & 255) ^ corrupt]))
+
+
 class Hdmi(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -87,6 +93,49 @@ class Hdmi(unittest.TestCase):
             self.assertEqual(info['input']['carrier_rate_hz'], 192000)
             self.assertIsNone(info['input']['source_channels'])
         self.assertEqual(self.inspect(edid(cta('23 674000')), track)['sad_match'], 'rate_mismatch')
+
+    def test_displayid_cta_audio(self):
+        track = self.carrier('truehd', stereo())
+        # A vendor block with SAD-like bytes, followed by a CTA data block collection.
+        for version in (0x13, 0x20, 0x21):
+            vendor = '7f' if version == 0x13 else '7e'
+            section = displayid(vendor + ' 00 04 23 670400 81 00 07 26 675403 570401 00 00', version)
+            result = self.inspect(edid(section), track)
+            self.assertEqual(result['sad_match'], 'format_rate')
+            self.assertEqual((result['edid']['cta_blocks'], result['edid']['displayid_cta_blocks']), (0, 1))
+            self.assertFalse(result['edid']['basic_audio'])
+            mat, ddp = result['edid']['descriptors']
+            self.assertEqual((mat['block'], mat['object_and_channel_pcm'], mat['pcm_hash_required']),
+                             (1, True, False))
+            self.assertTrue(ddp['joc'])
+        # A vendor-specific restriction in either collection applies to the whole receiver.
+        limited = 'e6 11 46d000 70 01'
+        for mixed, source in ((edid(cta('23 670403'), displayid('81 00 07 ' + limited)), 1),
+                              (edid(cta(limited), displayid('81 00 04 23 670403')), 2)):
+            result = self.inspect(mixed, track)
+            self.assertEqual(result['sad_match'], 'mat_pcm_only')
+            self.assertEqual(result['edid']['descriptors'][0]['block'], source)
+            self.assertFalse(result['edid']['descriptors'][0]['truehd'])
+        self.inspect(edid(cta('e6 11 46d000 70 00'), displayid('81 00 07 ' + limited)), status=1)
+
+    def test_displayid_continuation(self):
+        track = self.carrier('truehd', stereo())
+        first = displayid('81 00 04 23 670403' + ' 00' * 114, extra=1)
+        second = displayid('81 00 07 e6 11 46d000 70 01', product=0)
+        self.assertEqual(self.inspect(edid(first, second), track)['sad_match'], 'mat_pcm_only')
+        self.inspect(edid(first), track, status=1)
+        self.inspect(edid(first, displayid('81 00 04 23 670403')), track, status=1)
+
+    def test_displayid_boundaries(self):
+        # All outer EDID checksums are valid. Each embedded length is local to its container.
+        for section in (displayid('81 00 04 23 670403', corrupt=True), block(bytes.fromhex('70 20 7a')),
+                        displayid('81 00'), displayid('81 00 05 23 670403'),
+                        displayid('81 00 03 23 6704 7e 00 01 03'),
+                        displayid('00 00 00 81 00 04 23 670403')):
+            with self.subTest(prefix=section[:14].hex()):
+                self.inspect(edid(section), status=1)
+        # The override would reconcile the file length, but is only legal in the first CTA extension.
+        self.inspect(edid(displayid('81 00 03 e2 78 02'), cta('23 670403'), count=1), status=1)
 
     def test_single_descriptor_must_match(self):
         track = self.carrier('eac3', Path(__file__).with_name('c_api_room.ec3').read_bytes())

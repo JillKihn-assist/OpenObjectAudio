@@ -59,7 +59,8 @@ void write_input(const Inspection& input) {
 void write_edid(const ooa::hdmi::EdidAudio& edid, const Inspection* input) {
     using ooa::hdmi::sad_rates;
     std::cout << std::boolalpha << R"(,"edid":{"extensions":)" << edid.extensions
-              << R"(,"cta_blocks":)" << edid.cta_blocks << R"(,"basic_audio":)" << edid.basic_audio
+              << R"(,"cta_blocks":)" << edid.cta_blocks << R"(,"displayid_cta_blocks":)" << edid.displayid_cta_blocks
+              << R"(,"basic_audio":)" << edid.basic_audio
               << R"(,"dolby_mat_pcm_48khz_only":)";
     if (edid.dolby_mat_pcm_48_only) std::cout << *edid.dolby_mat_pcm_48_only;
     else std::cout << "null";
