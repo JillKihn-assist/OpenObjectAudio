@@ -219,6 +219,65 @@ void window_switching() {
     CHECK(pcm == initial);
 }
 
+void kbd_and_tns_history() {
+    // A single bin at index 0 with scale 188 has normalized amplitude 1/8.
+    constexpr std::uint8_t kbd[]{0x89, 0x06, 0x2f, 0x03, 0xa9, 0xa0, 0x60};
+    constexpr std::uint8_t empty_kbd[]{0x89, 0x02, 0, 0, 0, 0};
+    constexpr std::uint8_t empty_sine[]{0x88, 0x02, 0, 0, 0, 0};
+    // Same bin as mid, silent side, all M/S. Only the second channel
+    // carries a filter, with compressed 3-bit coefficients (+1, -1).
+    constexpr std::uint8_t before[]{0x98, 0x07, 0x06, 0xf0, 0x3a, 0x9a, 0x02, 0xc4, 0x97, 0xc0};
+    constexpr std::uint8_t after[]{0x98, 0x07, 0x16, 0xf0, 0x3a, 0x9a, 0x02, 0xc4, 0x97, 0xc0};
+    Cpe decoder;
+    Pcm pcm;
+    CHECK(decoder.decode(payload(kbd), pcm).empty());
+    const auto cold = pcm;
+    CHECK(decoder.decode(payload(empty_sine), pcm).empty());
+    // Independent KBD samples from the I0 power series (50 terms).
+    for (const auto& [t, rise] : {std::pair{0u, .0002925615348376497},
+                                  std::pair{255u, .1772555941759858},
+                                  std::pair{767u, .9838813723345111}}) {
+        const auto basis = [](unsigned i) { return std::cos(std::numbers::pi / 2048 * (i + 512.5)) / 8; };
+        CHECK(std::abs(cold[2 * t] - basis(t) * rise) < 1e-8);
+        CHECK(std::abs(pcm[2 * (1023 - t)] - basis(2047 - t) * rise) < 1e-8);
+    }
+
+    // Preserve the KBD shape across a failed sine AU, even though its
+    // preceding transform is silent and the following AU is independent.
+    decoder.reset();
+    CHECK(decoder.decode(payload(empty_kbd), pcm).empty());
+    auto missing_coefficient = payload(after);
+    CHECK(missing_coefficient.limit(70)); // Final signed coefficient lacks its low bit.
+    CHECK(!decoder.decode(missing_coefficient, pcm).empty());
+    CHECK(pcm == Pcm{});
+    CHECK(decoder.decode(payload(before), pcm).empty());
+    for (unsigned i = 0; i < 2048; i += 2) {
+        CHECK(pcm[i] == cold[i]);
+        CHECK(pcm[i + 1] == cold[i]);
+    }
+
+    // After M/S the right channel has an impulse. Expand the two
+    // reflection coefficients to the denominator 1 + a*z^-1 + b*z^-2.
+    const auto plain = wave({{0, 1, 188}});
+    const double b = -std::sin(std::numbers::pi / 9);
+    const double a = std::sin(std::numbers::pi / 7) * (1 + b);
+    const double impulse[]{1, -a, a * a - b, 2 * a * b - a * a * a};
+    Wave filtered{};
+    for (unsigned k = 0; k < 4; ++k) {
+        const auto basis = wave({{k, 1, 188}});
+        for (unsigned t = 0; t < filtered.size(); ++t) filtered[t] += basis[t] * impulse[k];
+    }
+    CHECK(decoder.decode(payload(after), pcm).empty());
+    compare(pcm, 0, plain, plain);
+    compare(pcm, 1, filtered, plain);
+    CHECK(decoder.decode(payload(empty_sine), pcm).empty());
+    compare(pcm, 0, {}, plain);
+    compare(pcm, 1, {}, filtered);
+    decoder.reset();
+    CHECK(decoder.decode(payload(kbd), pcm).empty());
+    CHECK(pcm == cold);
+}
+
 void arithmetic_bounds() {
     // Eleven escapes, (8191, -8190), ARITH_STOP, empty right channel.
     constexpr std::uint8_t limit[]{
@@ -257,5 +316,6 @@ int main() {
     stereo_and_overlap();
     dependent_history();
     window_switching();
+    kbd_and_tns_history();
     arithmetic_bounds();
 }

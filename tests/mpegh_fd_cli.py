@@ -317,8 +317,7 @@ class StereoFD(unittest.TestCase):
         good = bits(frame(GAINS[0]))
         short = bytes.fromhex(SHORT[0])
         first = CFG + packet(2, frame(GAINS[1]))
-        bad = dict(tns=good[:3] + '1' + good[4:],
-                   stereo_prediction=good[:15] + '11' + good[17:],
+        bad = dict(stereo_prediction=good[:15] + '11' + good[17:],
                    common_ltpf=good[:17] + '1' + good[18:], alias=good[:27] + '1' + good[28:],
                    bands=good[:8] + '110010' + good[14:], padding=good[:-1] + '1')
         for name, payload in bad.items():

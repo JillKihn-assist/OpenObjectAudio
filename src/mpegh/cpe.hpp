@@ -9,9 +9,9 @@
 
 namespace ooa::mpegh {
 
-// 48 kHz FD channel pair with common sine windows (1024 or 8 x 128).
-// Window groups share scales and M/S masks. Arithmetic history and
-// synthesis overlap advance per window and per channel.
+// 48 kHz FD channel pair with common sine or KBD windows (1024 or 8 x 128).
+// Window groups share scales and M/S masks. TNS and arithmetic coding
+// operate on individual transforms.
 class Cpe {
 public:
     Cpe();

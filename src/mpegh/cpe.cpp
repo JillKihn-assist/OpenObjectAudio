@@ -11,8 +11,10 @@
 #include <numbers>
 #include <type_traits>
 
-// Read-only tables in the pinned FFmpeg 9.0.2 static libavcodec (aactab.c).
 extern "C" {
+#include <libavutil/mathematics.h>
+
+// Read-only tables in the pinned FFmpeg 9.0.2 static libavcodec (aactab.c).
 extern const std::uint16_t* const ff_swb_offset_1024[];
 extern const std::uint16_t* const ff_swb_offset_128[];
 extern const std::uint32_t ff_aac_scalefactor_code[121];
@@ -49,6 +51,7 @@ bool short_tail(Sequence sequence) {
 
 struct History {
     Sequence sequence{Sequence::initial};
+    bool kbd{};
     std::array<Context, 2> channel{};
 };
 
@@ -167,7 +170,71 @@ void magnitudes(BitReader& bits, std::span<double> bins, std::span<const std::ui
     }
 }
 
-void channel(BitReader& bits, const Windows& windows, unsigned bands, bool independent,
+// ISO/IEC 23003-3 §7.8, ISO/IEC 14496-3 §4.6.9. Each filter covers a
+// descending range of scale-factor bands in a single transform.
+struct Tns {
+    struct Filter {
+        unsigned base, bottom, top, order;
+        bool reverse;
+        std::array<double, 15> reflection;
+    };
+    std::array<Filter, 8> filters{}; // Up to three per long AU, or one per short transform.
+    unsigned count{};
+
+    void parse(BitReader& bits, const Windows& windows) {
+        const bool shorts = windows.length == short_n;
+        for (unsigned base = 0; base < n; base += windows.length) {
+            const auto number = read(bits, shorts ? 1 : 2);
+            if (!number) continue;
+            const unsigned resolution = 3 + read(bits, 1);
+            unsigned top = shorts ? short_bands : long_bands;
+            for (unsigned i = 0; i < number; ++i) {
+                auto& f = filters[count++];
+                f.base = base;
+                f.top = top;
+                top -= std::min(top, read(bits, shorts ? 4 : 6));
+                f.bottom = top;
+                f.order = read(bits, shorts ? 3 : 4);
+                if (!f.order) continue;
+                f.reverse = read(bits, 1);
+                // Compression shortens the transmitted signed integer.
+                // The inverse quantizer uses the original resolution.
+                const unsigned width = resolution - read(bits, 1);
+                for (unsigned j = 0; j < f.order; ++j) {
+                    int q = static_cast<int>(read(bits, width));
+                    if (q >= (1 << (width - 1))) q -= 1 << width;
+                    const int divisor = (1 << resolution) + (q < 0 ? 1 : -1);
+                    f.reflection[j] = std::sin(std::numbers::pi * q / divisor);
+                }
+            }
+        }
+    }
+
+    void apply(const Windows& windows, unsigned bands, Spectrum& spectrum) const {
+        // Table 136 at 48 kHz. Even a common filter has a per-channel limit.
+        const auto limit = std::min(bands, windows.length == short_n ? 14u : 40u);
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& f = filters[i];
+            if (!f.order) continue;
+            const unsigned first = f.base + windows.offsets[std::min(f.bottom, limit)];
+            const unsigned end = f.base + windows.offsets[std::min(f.top, limit)];
+            // All-pole synthesis lattice. Retain the backward errors across
+            // bins of this filter only, avoiding a high-order LPC expansion.
+            std::array<double, 16> delay{};
+            for (unsigned k = first; k < end; ++k) {
+                auto& sample = spectrum[f.reverse ? end - 1 - (k - first) : k];
+                for (unsigned j = f.order; j > 0; --j) {
+                    const double r = f.reflection[j - 1];
+                    sample -= r * delay[j - 1];
+                    delay[j] = delay[j - 1] + r * sample;
+                }
+                delay[0] = sample;
+            }
+        }
+    }
+};
+
+void channel(BitReader& bits, const Windows& windows, unsigned bands, bool independent, Tns* tns,
              std::span<const std::uint8_t> previous, std::span<std::uint8_t> current,
              Spectrum& spectrum) {
     int scale = static_cast<int>(read(bits, 8));
@@ -180,6 +247,7 @@ void channel(BitReader& bits, const Windows& windows, unsigned bands, bool indep
         if (scale < 0 || scale > 255) throw "invalid MPEG-H scale factor"sv;
         levels[i] = std::exp2((scale - 100) * .25);
     }
+    if (tns) tns->parse(bits, windows);
 
     // ISO/IEC 23003-3 Table 34 and §7.4.3. A reset applies to window
     // zero only. Remap the last window by the ratio of transform sizes.
@@ -214,13 +282,13 @@ void channel(BitReader& bits, const Windows& windows, unsigned bands, bool indep
 void pair(BitReader bits, bool independent, const History& previous, History& current,
           std::array<Spectrum, 2>& spectra) {
     if (read(bits, 2)) throw "unsupported MPEG-H time-domain core"sv;
-    if (read(bits, 1)) throw "unsupported MPEG-H TNS"sv;
+    const bool tns_active = read(bits, 1);
     if (!read(bits, 1)) throw "unsupported MPEG-H window configuration"sv;
     // ISO/IEC 23003-3 Tables 93 and 138. Sequence 1 uses the previous
     // right slope to distinguish LONG_START from STOP_START.
     auto& sequence = current.sequence;
     sequence = static_cast<Sequence>(read(bits, 2));
-    if (read(bits, 1)) throw "unsupported MPEG-H window shape"sv;
+    current.kbd = read(bits, 1);
     if (sequence == Sequence::long_start && short_tail(previous.sequence)) sequence = Sequence::stop_start;
     if (previous.sequence != Sequence::initial && short_tail(previous.sequence) != short_head(sequence))
         throw "invalid MPEG-H window transition"sv;
@@ -244,15 +312,35 @@ void pair(BitReader bits, bool independent, const History& previous, History& cu
     for (unsigned i = 0; i < windows.groups * bands; ++i)
         ms[i] = mode == 2 || (mode == 1 && read(bits, 1));
     if (read(bits, 1)) throw "unsupported MPEG-H common LTPF"sv;
+    std::array<Tns, 2> tns;
+    std::array<bool, 2> separate{};
+    bool tns_on_lr = false;
+    if (tns_active) {
+        const bool common = read(bits, 1);
+        tns_on_lr = read(bits, 1);
+        if (common) {
+            tns[0].parse(bits, windows);
+            tns[1] = tns[0];
+        } else if (read(bits, 1)) {
+            separate.fill(true);
+        } else {
+            separate[read(bits, 1)] = true;
+        }
+    }
     const auto prior_length = previous.sequence == Sequence::eight_short ? short_n : n;
     for (unsigned ch = 0; ch < 2; ++ch)
-        channel(bits, windows, ch ? second : first, independent,
+        channel(bits, windows, ch ? second : first, independent, separate[ch] ? &tns[ch] : nullptr,
                 std::span(previous.channel[ch]).first(prior_length / 2),
                 std::span(current.channel[ch]).first(windows.length / 2), spectra[ch]);
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
         throw "invalid MPEG-H frame padding"sv;
 
     auto& [left, right] = spectra;
+    const auto filter = [&] {
+        tns[0].apply(windows, first, left);
+        tns[1].apply(windows, second, right);
+    };
+    if (tns_active && !tns_on_lr) filter();
     for (unsigned w = 0; w < n / windows.length; ++w) {
         const unsigned base = w * windows.length;
         for (unsigned band = 0; band < bands; ++band) {
@@ -264,11 +352,31 @@ void pair(BitReader bits, bool independent, const History& previous, History& cu
             }
         }
     }
+    if (tns_on_lr) filter();
 }
 
 struct FreePlan {
     void operator()(kiss_fft_cfg plan) const noexcept { kiss_fft_free(plan); }
 };
+
+// ISO/IEC 23003-3 §7.9.3.2. The kernel's common I0(pi * alpha) divisor
+// cancels. Its final endpoint I0(0) = 1 belongs only in the denominator.
+template<unsigned length>
+const auto& kbd_rise() {
+    static const auto weights = [] {
+        std::array<double, length> rise;
+        constexpr double beta = std::numbers::pi * (length == short_n ? 6 : 4);
+        double sum = 0;
+        for (unsigned i = 0; i < length; ++i) {
+            const double x = 2. * i / length - 1;
+            sum += av_bessel_i0(beta * std::sqrt(1 - x * x));
+            rise[i] = sum;
+        }
+        for (auto& value : rise) value = std::sqrt(value / (sum + 1));
+        return rise;
+    }();
+    return weights;
+}
 
 template<unsigned length>
 struct Imdct {
@@ -277,7 +385,7 @@ struct Imdct {
     static constexpr double shift = (length + 1) * .5;
     std::unique_ptr<kiss_fft_state, FreePlan> plan{kiss_fft_alloc(2 * length, 1, nullptr, nullptr)};
     std::array<kiss_fft_cpx, length> pre;
-    Window post{window(length)}, input{}, output;
+    Window input{}, output;
 
     Imdct() {
         if (!plan) throw std::bad_alloc();
@@ -292,17 +400,24 @@ struct Imdct {
     // Fold the two window slopes and PCM normalization into the final
     // rotation. A 128-sample slope on a long transform is centred between
     // 448 zeros and 448 ones (reversed on the second half).
-    static Window window(unsigned slope) {
-        Window weights;
+    template<unsigned slope = length>
+    static auto make_windows() {
+        std::array<Window, 2> weights;
+        const auto& rise = kbd_rise<slope>();
         for (unsigned t = 0; t < 2 * length; ++t) {
             const double phase = step * .5 * (t + shift);
-            double position = t + .5;
-            if (slope != length) {
-                const auto distance = std::min(t, 2 * length - 1 - t);
-                position = std::clamp(distance + .5 - (length - slope) / 2, 0., double(slope));
-            }
-            const double gain = std::sin(std::numbers::pi / slope * .5 * position) / (32768 * length);
-            weights[t] = {gain * std::cos(phase), gain * std::sin(phase)};
+            const auto distance = std::min(t, 2 * length - 1 - t);
+            constexpr unsigned pad = (length - slope) / 2;
+            const double position = slope == length ? t + .5
+                : std::clamp(distance + .5 - pad, 0., double(slope));
+            const double sine = std::sin(std::numbers::pi / slope * .5 * position);
+            const double kbd = distance < pad ? 0 : distance >= pad + slope ? 1 : rise[distance - pad];
+            const auto rotate = [phase](double gain) {
+                gain /= 32768 * length;
+                return kiss_fft_cpx{gain * std::cos(phase), gain * std::sin(phase)};
+            };
+            weights[0][t] = rotate(sine);
+            weights[1][t] = rotate(kbd);
         }
         return weights;
     }
@@ -325,22 +440,28 @@ struct Imdct {
 struct Cpe::State {
     Imdct<n> long_fft;
     Imdct<short_n> short_fft;
-    Imdct<n>::Window transition{Imdct<n>::window(short_n)};
     std::array<Spectrum, 2> spectrum, overlap{};
     History history;
 
-    void synthesize(unsigned ch, std::span<float, 2 * n> pcm) noexcept {
+    void synthesize(unsigned ch, const History& current, std::span<float, 2 * n> pcm) noexcept {
+        // Only the first transform inherits the last AU's trailing shape.
+        // On entry both slopes use the transmitted window_shape.
+        const bool head = history.sequence == Sequence::initial ? current.kbd : history.kbd;
+        const bool tail = current.kbd;
         std::array<double, 2 * n> block{};
-        const auto sequence = history.sequence;
+        const auto sequence = current.sequence;
         if (sequence == Sequence::eight_short) {
+            static const auto windows = Imdct<short_n>::make_windows();
             for (unsigned base = 0; base < n; base += short_n) {
                 short_fft.add(std::span(spectrum[ch]).subspan(base, short_n),
                               std::span(block).subspan(flank + base, 2 * short_n),
-                              short_fft.post, short_fft.post);
+                              windows[base ? tail : head], windows[tail]);
             }
         } else {
-            long_fft.add(spectrum[ch], block, short_head(sequence) ? transition : long_fft.post,
-                         short_tail(sequence) ? transition : long_fft.post);
+            static const auto windows = Imdct<n>::make_windows();
+            static const auto transition = Imdct<n>::make_windows<short_n>();
+            long_fft.add(spectrum[ch], block, (short_head(sequence) ? transition : windows)[head],
+                         (short_tail(sequence) ? transition : windows)[tail]);
         }
         for (unsigned t = 0; t < n; ++t) {
             pcm[2 * t + ch] = static_cast<float>(block[t] + overlap[ch][t]);
@@ -362,9 +483,9 @@ void Cpe::reset() noexcept {
 std::string_view Cpe::decode(BitReader bits, std::span<float, 2 * n> interleaved, bool independent) try {
     History current;
     pair(bits, independent, state_->history, current, state_->spectrum);
+    state_->synthesize(0, current, interleaved);
+    state_->synthesize(1, current, interleaved);
     state_->history = current;
-    state_->synthesize(0, interleaved);
-    state_->synthesize(1, interleaved);
     return {};
 } catch (std::string_view error) {
     return error;

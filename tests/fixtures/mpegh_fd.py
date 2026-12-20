@@ -22,6 +22,14 @@ VARIABLE = [
 SHORT = ('88062f03a9a060', ([(0, 1, 188)], []))
 
 
+def bits(data):
+    return ''.join(f'{v:08b}' for v in data)
+
+
+def align(value):
+    return int(value + '0' * (-len(value) % 8), 2).to_bytes((len(value) + 7) // 8, 'big')
+
+
 def reference(spectra):
     """Direct sine-windowed IMDCT and overlap-add, independent of the bit reader."""
     previous = [[0.0] * N for _ in range(2)]

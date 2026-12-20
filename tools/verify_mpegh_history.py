@@ -8,21 +8,24 @@ import struct
 import subprocess
 import tempfile
 
-from verify_mpegh_signal import align, bits, usac
+from verify_mpegh_signal import align_usac, bits, usac
 from fixtures.mpegh_fd import compare, reference
 from fixtures.mpegh_history import BOUNDARIES, HISTORY
 from mpegh_mp4 import CFG, SYNC, packet
 
 
-def project(au, left, right, end):
+def project(au, left, right, end, common_ltpf=None):
     # Offsets belong to the authored AUs. Keep the independence, M/S,
-    # scale factors, arithmetic resets, spectra, signs and FAC fields.
+    # TNS, scale factors, arithmetic resets, spectra, signs and FAC fields.
     # Skip common_ltpf and the per-channel LTPF, FDP and alias fields.
     # A dependent short AU has no FDP and inherits the previous alias bit.
     data = bits(au)
     flags = 2 if data[0] == '0' and data[5:7] == '10' else 3
-    return align(data[:left - 1] + data[left:left + 8] + data[left + 8 + flags:right]
-                 + data[right:right + 8] + data[right + 8 + flags:end])
+    ltpf = left - 1 if common_ltpf is None else common_ltpf
+    shared = (data[:ltpf] + data[ltpf + 1:left + 8] + data[left + 8 + flags:right]
+              + data[right:right + 8] + data[right + 8 + flags:end])
+    # Without decoding sign bits, the final FAC flag bounds the last code.
+    return align_usac(shared, len(shared) - 1)
 
 
 def verify_sequence(args, directory, name, frames, boundaries, expected):

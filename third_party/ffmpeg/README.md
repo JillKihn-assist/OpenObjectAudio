@@ -28,7 +28,7 @@ ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 
 默认配置启用 E-AC-3、AAC、DCA 解码器和 AC-3 解析器，采用标量实现进行数值验证。DCA 输出 DTS 基础声道，OOA 在[独立的高度解码器](../../src/dts/height.cpp)中还原固定 7.1.4 呈现的四路附加信号。AAC decoder 供 libiamf 解 IAMF 的 AAC-LC 子流：[libiamf 配方](../iamf/README.md)得到本前缀时经固定补丁调用它，与 E-AC-3 后端共用同一份 libavcodec。可通过 `CFLAGS`、`LDFLAGS` 启用 sanitizer；主库和测试需使用相应构建配置。CMake 核对构建记录中的补丁与私有头版本。
 
-[MPEG-H 频域声道对](../../src/mpegh/cpe.cpp)链接上述静态库内 `libavcodec/aactab.c` 的只读频带、比例因子及算术概率表。FFmpeg 9.0.2 的该文件 SHA-256 为 `dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce`。这些表是内部符号，升级固定版本时需重新核对符号类型、维度和[频谱向量](../../docs/formats/mpegh-main.md)。外部 USAC 对照只在离线验证阶段使用。
+[MPEG-H 频域声道对](../../src/mpegh/cpe.cpp)链接上述静态库内 `libavcodec/aactab.c` 的只读频带、比例因子及算术概率表。FFmpeg 9.0.2 的该文件 SHA-256 为 `dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce`。这些表是内部符号，升级固定版本时需重新核对符号类型、维度和[频谱向量](../../docs/formats/mpegh-main.md)。KBD 窗的零阶修正贝塞尔函数使用同一前缀的 `libavutil` 公开函数 `av_bessel_i0`。外部 USAC 对照只在离线验证阶段使用。
 
 ## 耦合 AC-3 测试素材
 

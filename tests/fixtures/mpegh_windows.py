@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Self-authored MPEG-H sine-window AUs and a direct time-domain reference."""
+"""Self-authored MPEG-H sine-window AUs and a direct sine/KBD reference."""
+from functools import lru_cache
+from itertools import accumulate
 import math
 
 from .mpegh_fd import N
@@ -66,28 +68,58 @@ UNITS = (
 FRAMES = tuple(bytes.fromhex(unit[0]) for unit in UNITS)
 
 
-def reference(units=UNITS):
+def spectrum(terms):
+    bins = [0.] * N
+    for index, q, scale in terms:
+        bins[index] += math.copysign(abs(q) ** (4 / 3), q) * 2 ** ((scale - 100) / 4)
+    return bins
+
+
+@lru_cache(None)
+def slope(length, kbd):
+    if not kbd:
+        return [math.sin(math.pi * (t + .5) / (2 * length)) for t in range(length)]
+    # Integrate I0(x) = mean(exp(x*cos(theta))) over [0, pi] using 32
+    # midpoint nodes. The constant divisor cancels in the KBD ratio.
+    nodes = [math.cos(math.pi * (j + .5) / 32) for j in range(32)]
+    alpha = 4 if length == N else 6
+    weights = []
+    for t in range(length + 1):
+        x = math.pi * alpha * math.sqrt(1 - (2 * t / length - 1) ** 2)
+        weights.append(sum(math.exp(x * c) for c in nodes))
+    total = sum(weights)
+    return [math.sqrt(v / total) for v in accumulate(weights[:-1])]
+
+
+def synthesize(blocks):
     """Add every windowed cosine directly to a single L/R sample timeline."""
     short = N // 8
     pad = (N - short) // 2
-    rise = [math.sin(math.pi * (t + .5) / (2 * short)) for t in range(short)]
-    edge = [0.] * pad + rise + [1.] * pad
-    full = [math.sin(math.pi * (t + .5) / (2 * N)) for t in range(N)]
-    pcm = [[0., 0.] for _ in range((len(units) + 1) * N)]
-    for i, (_, _, shape, pair) in enumerate(units):
+    pcm = [[0., 0.] for _ in range((len(blocks) + 1) * N)]
+    for i, (shape, kbd, pair) in enumerate(blocks):
+        prior = blocks[i - 1][1] if i else kbd
         if shape == 'short':
-            window = rise + rise[::-1]
+            rise = slope(short, kbd)
+            windows = [slope(short, prior) + rise[::-1]] + [rise + rise[::-1]] * 7
         else:
-            left = edge if shape in ('stop', 'stop-start') else full
-            right = edge if shape in ('start', 'stop-start') else full
-            window = left + right[::-1]
-        n = len(window) // 2
-        for ch, terms in enumerate(pair):
-            for index, q, scale in terms:
+            left = ([0.] * pad + slope(short, prior) + [1.] * pad
+                    if shape in ('stop', 'stop-start') else slope(N, prior))
+            right = ([0.] * pad + slope(short, kbd) + [1.] * pad
+                     if shape in ('start', 'stop-start') else slope(N, kbd))
+            windows = [left + right[::-1]]
+        n = N // len(windows)
+        for ch, bins in enumerate(pair):
+            for index, value in enumerate(bins):
+                if not value:
+                    continue
                 w, k = divmod(index, n)
                 start = i * N + (N - n) // 2 + w * n
-                level = math.copysign(abs(q) ** (4 / 3), q) * 2 ** ((scale - 100) / 4) / (32768 * n)
-                for t, weight in enumerate(window):
+                level = value / (32768 * n)
+                for t, weight in enumerate(windows[w]):
                     angle = math.pi / n * (t + .5 + n / 2) * (k + .5)
                     pcm[start + t][ch] += level * math.cos(angle) * weight
     return [tuple(sample) for sample in pcm[:-N]]
+
+
+def reference(units=UNITS):
+    return synthesize([(shape, False, tuple(map(spectrum, pair))) for _, _, shape, pair in units])

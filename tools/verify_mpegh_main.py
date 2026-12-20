@@ -13,7 +13,7 @@ import tempfile
 
 import numpy as np
 
-from verify_mpegh_signal import N, RATE, align, bits, usac
+from verify_mpegh_signal import N, RATE, align, align_usac, bits, usac
 from fixtures.mpegh_fd import SHORT, VARIABLE, compare, reference
 
 
@@ -187,13 +187,7 @@ def channel_pair(data, tables):
         if bands:
             arithmetic_end = len(result) - np.count_nonzero(q) - 1  # Before signs and FAC.
     r.finish()
-    # FFmpeg 9.1 rewinds 14 bits after arithmetic decoding, but its checked
-    # reader advances at most 8 bits past the packet. Supply any missing
-    # lookahead only to the USAC comparison, after validating the source AU.
-    projected = align(result)
-    if arithmetic_end + 14 > len(projected) * 8 + 8:
-        projected += b'\0'
-    return coefficients, projected
+    return coefficients, align_usac(result, arithmetic_end)
 
 
 class Synthesis:

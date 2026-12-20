@@ -12,6 +12,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from coded_mp4_fixture import full
+from fixtures.mpegh_fd import align, bits
 from mpegh_mp4 import CFG, ROLL_CONFIG, ROLL_MHAC, SYNC, packet, wrap
 
 
@@ -25,12 +26,14 @@ PREROLL = (-176, 180)
 TRIM_START, TRIM_END = 96, 304
 
 
-def bits(data):
-    return ''.join(f'{v:08b}' for v in data)
-
-
-def align(value):
-    return int(value + '0' * (-len(value) % 8), 2).to_bytes((len(value) + 7) // 8, 'big')
+def align_usac(data, arithmetic_end):
+    # FFmpeg 9.1 rewinds 14 bits after arithmetic decoding, but its checked
+    # reader advances at most 8 bits past the packet. Supply the remaining
+    # lookahead to the USAC comparison only, leaving the MPEG-H AU intact.
+    payload = align(data)
+    if arithmetic_end + 14 > len(payload) * 8 + 8:
+        payload += b'\0'
+    return payload
 
 
 def frame(gains, extension=''):
