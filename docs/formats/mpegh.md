@@ -105,4 +105,4 @@
 build/ooa_streams inspect mpegh build/mpegh-windows/windows.mhas
 ```
 
-[独立的 Python 验证器](mpegh-main.md#独立验证器)在本地读取频带与算术表，限独立频域长窗的单个声道对。原生声道组可经 Python 交付通用场景渲染器。对象与 HOA 重构、交互执行仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。
+[独立的 Python 验证器](mpegh-main.md#独立验证器)在本地读取频带与算术表，限独立频域长窗的单个声道对。原生声道组与[低延迟点对象](mpegh-main.md#低延迟对象元数据)可经 Python 交付通用场景渲染器。HOA 重构、场景交互执行仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。

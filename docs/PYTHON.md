@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 ASF 声道、直接对象与 A-JOC 解码、MPEG-H LC 频域声道床解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 ASF 声道、直接对象与 A-JOC 解码、MPEG-H LC 频域声道床与点对象解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -49,6 +49,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.68 | `ac4_ajoc_rates` |
 | 1.69 | `mpegh_fd_separate` |
 | 1.70 | `mpegh_fd_bed` |
+| 1.71 | `mpegh_fd_objects` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -188,14 +189,15 @@ with library.ac4_reader(ajoc="wet") as reader:
 
 ## MPEG-H LC 主节目
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。输出为主节目声道 PCM。对象和 HOA 渲染、交互控制及提示音混合超出此入口的范围。
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。输出为主节目的声道或对象 PCM。HOA、交互控制与提示音混合另行处理。
 
 | 创建选项 | 所需能力 | 接收范围 |
 | --- | --- | --- |
-| `bed=False`（默认） | `mpegh_fd`，ABI 1.63 | CICP 2 的单个立体声对（CPE），输出顺序为 `("L", "R")` |
+| `bed=False, objects=False`（默认） | `mpegh_fd`，ABI 1.63 | CICP 2 的单个立体声对（CPE），输出顺序为 `("L", "R")` |
 | `bed=True` | `mpegh_fd_bed`，ABI 1.70 | 单个 CICP 声道组，元素可含单声道（SCE）、声道对（CPE）和低频效果声道（LFE）。两个 SCE 编码的立体声也使用此选项 |
+| `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
 
-两种输入模式都接受 `bed=True`。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1），例如 9.1.6 的 16 路信号。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。`bed=False` 遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
+两种输入模式都可选择 `bed=True` 或 `objects=True`，两项互斥。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1），例如 9.1.6 的 16 路信号。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
 ABI 1.63 接收独立帧。ABI 1.64 的 `library.capabilities()["mpegh_fd_dependent"]` 为 `True` 时，同一读取器还可以连续解码相依帧。每个 epoch 从独立帧开始，首帧为相依帧时抛出 `ooa.Error`（`unsupported`），即使各路算术编码均声明复位也需要前一帧的重叠样本。MHAS 整帧裁剪只移除输出，该帧仍更新算术上下文与重叠历史。
 
@@ -219,18 +221,18 @@ with library.mpegh_reader(bed=True) as reader:
 `mha1` 采用 `input_mode="access_unit"`。将 `mhaC` 记录内的 MPEG-H 配置载荷传给 `raw_config`，去掉盒头及配置记录的版本、级别、布局和长度字段。每次输入一个完整裸帧。读取器在创建时复制配置。
 
 ```python
-def decode_mha1(library, raw_config, samples, skip_aus=0, *, bed=False):
-    with library.mpegh_reader(input_mode="access_unit", raw_config=raw_config, bed=bed) as reader:
+def decode_mha1(library, raw_config, samples, skip_aus=0, *, bed=False, objects=False):
+    with library.mpegh_reader(input_mode="access_unit", raw_config=raw_config, bed=bed, objects=objects) as reader:
         yield from reader.decode(samples, preroll=skip_aus)
 ```
 
-`ooa.mpegh.MpeghBlock` 对应一个外层 AU。`pcm` 是 Python 自有的 float32 `array('f')`，长度为 `frames * channels`。第 `i` 路信号 `pcm[i::channels]` 对应 `cicp_speakers[i]` 和 `speakers[i]`。PCM、索引和名称在重置或关闭后仍可读取。ABI 1.63–1.69 的输出固定为 `cicp_layout=2`、`cicp_speakers=(0, 1)`、`speakers=("L", "R")`。
+`ooa.mpegh.MpeghBlock` 对应一个外层 AU。`pcm` 是 Python 自有的 float32 `array('f')`，长度为 `frames * channels`。前 `bed_channels` 路声床的 `pcm[i::channels]` 对应 `cicp_speakers[i]` 和 `speakers[i]`。其余 `object_count` 路为对象干声。PCM、索引和名称在重置或关闭后仍可读取。ABI 1.63–1.69 的输出固定为 `cicp_layout=2`、`cicp_speakers=(0, 1)`、`speakers=("L", "R")`。
 
 按 `speakers` 区分声道数相同的布局。例如 CICP 12 和 14 都有八路，前者末两路是后方的 `Lb/Rb`，后者为前上方的 `Tfl/Tfr`。CICP 19 的顺序为 `L, R, C, LFE, Lb, Rb, Lss, Rss, Tfl, Tfr, Tbl, Tbr`。其中 `Lb/Rb` 的方位角为 ±135°，`Lss/Rss` 为 ±90°，其他布局中的 `Ls/Rs` 为 ±110°。
 
 需要精确位置时读取 `cicp_speakers`。例如 CICP 16 和 19 的后上方声道都简称 `Tbl/Tbr`，对应的扬声器索引分别是 `(30, 31)` 和 `(20, 21)`。[9.1.6 示例](../tests/fixtures/mpegh_explicit.py)显式列出 16 个索引，`cicp_layout` 为 0，最后两路为侧上方的 `Tsl/Tsr`。
 
-`block.scene()` 把已裁剪的 PCM 复制到一个 `DirectSpeakers` 声床，保留采样时钟、epoch 和 CICP 方向。整帧裁掉时返回 `None`。同一布局中同时有左右环绕和后环绕、且没有单独侧环绕时，左右环绕送到侧方端口。渲染到相同角色的布局时，每路保持原有增益。下例将 CICP 19 的 7.1.4 码流送到 OOA 的 7.1.4 端口顺序。
+`block.scene()` 将已裁剪的声道信号复制为 `DirectSpeakers`，将每路对象干声与增益轨迹绑定为一个点源，保留采样时钟、epoch 和 CICP 方向。整帧裁掉时返回 `None`。同一布局中同时有左右环绕和后环绕、且没有单独侧环绕时，左右环绕送到侧方端口。渲染到相同角色的布局时，每路保持原有增益。下例将 CICP 19 的 7.1.4 码流送到 OOA 的 7.1.4 端口顺序。
 
 ```python
 with library.mpegh_reader(bed=True) as reader, library.renderer("7.1.4", sample_rate=48000) as renderer:
@@ -241,6 +243,18 @@ with library.mpegh_reader(bed=True) as reader, library.renderer("7.1.4", sample_
             print(audio.start_sample, len(audio.planes))
 ```
 
+对象场景按单位距离的极坐标端点计算扬声器增益。每段在最后一个采样点到达目标。原始半径保存在 `object_updates`，可由宿主单独处理。下例读取对象位置，并渲染到 7.1.4。
+
+```python
+with library.mpegh_reader(objects=True) as reader, library.renderer("7.1.4", sample_rate=48000) as renderer:
+    for block in reader.decode(ooa.read_chunks("objects.mhas")):
+        for update in block.object_updates:
+            print(update.signal_index, update.end_sample, update.last.azimuth, update.last.radius)
+        scene = block.scene()
+        if scene is not None:
+            audio = renderer.process(scene)
+```
+
 输出角色缺失时，可在具备 `library.can_adapt_scene_bed()` 的构建中设置 `adapt_bed=True` 使用通用声床适配。此路径在工作线程执行，处理范围为扬声器信号。
 
 | 字段 | 含义 |
@@ -248,7 +262,9 @@ with library.mpegh_reader(bed=True) as reader, library.renderer("7.1.4", sample_
 | `epoch`、`access_unit`、`independent` | 时间线标识、从零开始的外层 AU 序号和独立帧标志 |
 | `source_byte_offset`、`source_bytes` | 输入字节序列中帧的起点和长度。MHAS 计入音频帧包头，裸帧模式只累计提交的 AU 字节 |
 | `label` | MHAS 主流标签。裸帧为 0 |
-| `cicp_layout` | CICP 布局索引。显式扬声器列表取 0 |
+| `bed_channels`、`object_count` | 两者之和等于 `channels`。对象从第 `bed_channels` 路开始，索引从零起算 |
+| `object_updates` | 按起点和 `signal_index` 排序的元组。`[begin_sample, end_sample)` 位于裁剪前的 AU 内。`first` 和 `last` 各有角度 `azimuth`、`elevation`，线性 `radius` 和 `gain` |
+| `cicp_layout` | CICP 布局索引。显式扬声器列表或纯对象取 0 |
 | `cicp_speakers`、`speakers` | 按 PCM 顺序排列的 CICP 扬声器索引元组和名称元组。两类布局都提供这两个字段，整帧裁去时仍保留全部声道身份 |
 | `sample_rate`、`channels`、`start_sample`、`frames` | 采样率、声道数、裁剪后连续时间线的起始采样点和每声道保留点数 |
 | `trim_start`、`trim_end` | 本帧头尾各已裁去的每声道采样点数。整帧裁去时仍交付空数组，下一帧沿用当前 `start_sample` |
