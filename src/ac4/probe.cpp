@@ -256,7 +256,6 @@ class Directory {
     // Part 2 tables 63–66. Count only fullband static objects. The two LFE
     // flags in a bed assignment are ignored for A-JOC per §6.3.2.10.8.2.
     void ajoc_assignment(unsigned signals) {
-        if (read()) return; // Dynamic objects only.
         unsigned assigned{};
         if (read()) {
             assigned = isf();
@@ -285,20 +284,23 @@ class Directory {
         if (a.ajoc) {
             a.lfe = read();
             unsigned downmix = 5;
-            if (!read()) {
+            a.ajoc_static_downmix = read();
+            if (!a.ajoc_static_downmix) {
                 downmix = read(4) + 1;
-                ajoc_assignment(downmix);
+                if (!read()) ajoc_assignment(downmix);
             }
             if (read()) { // Bounded OAMD common data (§6.2.8.1).
                 if (!read()) (void)read(5);
                 (void)read();
-                if (read()) skip_bytes(read() ? variable(2, 2) : 1);
+                a.ajoc_oamd_extension = read();
+                if (a.ajoc_oamd_extension) skip_bytes(read() ? variable(2, 2) : 1);
             }
             auto upmix = read(4) + 1;
             if (upmix == 16) upmix = variable(3, 16);
             if (a.lfe && upmix == std::numeric_limits<unsigned>::max())
                 throw "AC-4 object count overflow"sv;
-            ajoc_assignment(upmix);
+            a.ajoc_dynamic_only = read();
+            if (!a.ajoc_dynamic_only) ajoc_assignment(upmix);
             a.ajoc_downmix_count = downmix + a.lfe;
             a.object_count = upmix + a.lfe;
             return;

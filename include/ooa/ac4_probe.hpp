@@ -61,6 +61,9 @@ struct Ac4Audio {
     // Object counts include explicitly signalled LFE. A-JOC reports the full and core modes separately.
     unsigned object_count{}, ajoc_downmix_count{};
     bool ajoc{}, lfe{}, dynamic_objects{}; // b_dynamic_objects for direct coding only.
+    bool ajoc_static_downmix{}; // b_static_dmx. Five adaptive inputs need not form a 5.0 bed.
+    bool ajoc_dynamic_only{}; // b_dyn_objects_only for the fullband upmix.
+    bool ajoc_oamd_extension{}; // Additional common data in ac4_substream_info_ajoc.
     bool operator==(const Ac4Audio&) const = default;
 };
 

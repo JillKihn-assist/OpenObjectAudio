@@ -60,6 +60,37 @@ else()
     target_link_libraries(ooa_streams PRIVATE ooa_ac4)
 endif()
 
+if(OOA_AC4_AJOC_TABLES_DIR)
+    if(NOT TARGET ooa_ac4_asf)
+        message(FATAL_ERROR "AC-4 A-JOC reconstruction requires OOA_AC4_ASF_TABLES_DIR")
+    endif()
+    set(ajoc_pin "${PROJECT_SOURCE_DIR}/third_party/etsi/ac4-ajoc-pinned.json")
+    set(ajoc_header "${OOA_AC4_AJOC_TABLES_DIR}/ooa_ac4_ajoc.hpp")
+    set(ajoc_receipt "${OOA_AC4_AJOC_TABLES_DIR}/ooa-ac4-ajoc.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ajoc_pin}" "${ajoc_header}" "${ajoc_receipt}")
+    file(READ "${ajoc_pin}" ajoc_reference)
+    file(READ "${ajoc_receipt}" ajoc_record)
+    foreach(part IN ITEMS part1 part2)
+        string(JSON source GET "${ajoc_reference}" ${part})
+        string(JSON recorded GET "${ajoc_record}" ${part})
+        if(NOT source STREQUAL recorded)
+            message(FATAL_ERROR "AC-4 A-JOC ${part} source differs from third_party/etsi/ac4-ajoc-pinned.json")
+        endif()
+    endforeach()
+    string(JSON ajoc_expected GET "${ajoc_reference}" header_sha256)
+    string(JSON ajoc_recorded GET "${ajoc_record}" output_sha256 ooa_ac4_ajoc.hpp)
+    file(SHA256 "${ajoc_header}" ajoc_actual)
+    if(NOT ajoc_actual STREQUAL ajoc_expected OR NOT ajoc_recorded STREQUAL ajoc_actual)
+        message(FATAL_ERROR "Regenerate A-JOC tables with tools/extract_ac4_ajoc.py")
+    endif()
+    target_sources(ooa_ac4_asf PRIVATE src/ac4/ajoc_matrix.cpp src/ac4/ajoc_qmf.cpp)
+    target_include_directories(ooa_ac4_asf PRIVATE "${OOA_AC4_AJOC_TABLES_DIR}")
+    target_link_libraries(ooa_ac4_asf PRIVATE ooa_qmf)
+    target_compile_definitions(ooa_ac4_asf PUBLIC OOA_HAVE_AC4_AJOC)
+    install(FILES "${ajoc_receipt}" DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/ac4-ajoc"
+        COMPONENT stream-tools EXCLUDE_FROM_ALL)
+endif()
+
 if(OOA_DTS_ACE_TABLES_DIR)
     if(NOT OOA_KISSFFT_PREFIX)
         message(FATAL_ERROR "DTS ACE synthesis requires OOA_KISSFFT_PREFIX")
@@ -286,7 +317,7 @@ install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${ooa_stream_docs}"
     COMPONENT stream-tools EXCLUDE_FROM_ALL)
 install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-objects.md
     docs/formats/ac4.md docs/formats/ac4-mp4.md docs/formats/mpegh.md docs/formats/mpegh-mp4.md
-    docs/formats/ac4-oamd.md docs/formats/ac4-scene.md
+    docs/formats/ac4-oamd.md docs/formats/ac4-scene.md docs/formats/ac4-ajoc.md
     docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/mpegh-main.md
     docs/formats/dts-independent.md docs/formats/hdmi.md docs/formats/wasapi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
@@ -364,6 +395,14 @@ if(BUILD_TESTING)
         ooa_stream_test(ac4_oamd ooa_ac4_asf)
         ooa_stream_test(ac4_synthesis ooa_ac4_asf)
         ooa_stream_test(ac4_resampler ooa_ac4_asf)
+        add_test(NAME ooa.ac4_ajoc_cli COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_ajoc_cli.py" $<TARGET_FILE:ooa_streams>)
+        if(OOA_AC4_AJOC_TABLES_DIR)
+            ooa_stream_test(ac4_matrix ooa_ac4_asf)
+            target_include_directories(ooa_ac4_matrix_tests PRIVATE "${OOA_AC4_AJOC_TABLES_DIR}")
+            add_test(NAME ooa.ac4_ajoc_objects_cli COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_ajoc_objects_cli.py" $<TARGET_FILE:ooa_streams> "${ajoc_header}")
+        endif()
         add_test(NAME ooa.ac4_mono_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_mono_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_stereo_cli COMMAND "${Python3_EXECUTABLE}" -B
@@ -390,6 +429,11 @@ if(BUILD_TESTING)
             add_test(NAME ooa.ac4_asf_tables COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_asf_tables.py"
                 "${OOA_AC4_ASF_ARCHIVE}" "${OOA_AC4_ASF_TABLES_DIR}" ${asf_args})
+            if(OOA_AC4_AJOC_TABLES_DIR AND OOA_ETSI_ISF_ARCHIVE)
+                add_test(NAME ooa.ac4_ajoc_tables COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/ac4_ajoc_tables.py" "${OOA_AC4_ASF_ARCHIVE}"
+                    "${OOA_ETSI_ISF_ARCHIVE}" "${OOA_AC4_AJOC_TABLES_DIR}" ${asf_args})
+            endif()
         endif()
     endif()
     ooa_stream_test(mhas_probe ooa_mhas)

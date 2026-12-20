@@ -250,9 +250,9 @@ struct Metadata : AsfBits {
         return count;
     }
 
-    // Part 2 §§6.2.2.3, 6.2.9. A direct-object presentation has no
-    // channel-coded core. Its correction data uses b_obj_loud_corr.
-    void object_presentation(InputMetadata& input, bool independent, ToolConfig& config) {
+    // Part 2 §§6.2.2.3, 6.2.9. A static A-JOC downmix sets
+    // pres_ch_mode_core to 3 or 4 even though pres_ch_mode stays -1.
+    void object_presentation(InputMetadata& input, bool independent, const Ac4Audio& audio, ToolConfig& config) {
         if (read()) {
             std::uint64_t bytes = read(4) + 1;
             if (bytes == 16) bytes += variable(2);
@@ -279,11 +279,23 @@ struct Metadata : AsfBits {
         if (read()) { // Associated audio scaling and pan.
             for (unsigned i = 0; i < 4; ++i) optional(8);
         }
-        if (read()) {
-            const bool immersive = read();
-            // LoRo, LtRt, 5.X, optional five immersive layouts, 9.X.4.
-            for (unsigned i = 0; i < (immersive ? 9u : 4u); ++i) optional(5);
+        if (audio.ajoc_static_downmix && read()) {
+            skip(6); // LoRo centre and surround.
+            optional(6); // LtRt
+            if (audio.lfe) optional(5);
+            skip(2); // Preferred stereo downmix.
         }
+        const bool correction = read();
+        if (correction) {
+            const bool immersive = read();
+            // LoRo, LtRt, 5.X and five optional immersive layouts.
+            for (unsigned i = 0; i < (immersive ? 8u : 3u); ++i) optional(5);
+        }
+        if (audio.ajoc_static_downmix) {
+            optional(5); // Core 5.X.
+            optional(10); // Core LoRo and LtRt.
+        }
+        if (correction) optional(5); // 9.X.4
         end_of_substream();
     }
 
@@ -339,12 +351,12 @@ InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& 
 }
 
 InputMetadata read_object_metadata(std::span<const std::uint8_t> presentation,
-                                   std::span<const std::uint8_t> audio,
-                                   bool pres_independent, bool audio_independent, ToolConfig& config) {
+                                   std::span<const std::uint8_t> metadata,
+                                   bool pres_independent, const Ac4Audio& audio, ToolConfig& config) {
     auto next = config;
     InputMetadata input;
-    Metadata{{BitReader(presentation)}}.object_presentation(input, pres_independent, next);
-    Metadata{{BitReader(audio)}}.object_audio(input, audio_independent, next);
+    Metadata{{BitReader(presentation)}}.object_presentation(input, pres_independent, audio, next);
+    Metadata{{BitReader(metadata)}}.object_audio(input, audio.independent_mask != 0, next);
     config = next;
     return input;
 }

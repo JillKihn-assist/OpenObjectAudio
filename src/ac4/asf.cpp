@@ -524,7 +524,11 @@ public:
 AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
                        std::span<const std::uint8_t> audio_data) try {
     auto element = audio.channel_mode;
-    if (audio.dynamic_objects && !audio.lfe) {
+    if (audio.ajoc_static_downmix) {
+        // Part 2 §6.2.3.4. The matrix follows the 5.X element directly,
+        // without a byte alignment boundary.
+        element = audio.lfe ? 4 : 3;
+    } else if (audio.dynamic_objects && !audio.lfe) {
         // Part 2 §§6.2.3.2–3. The mode selects a coding element only.
         // Table 60 includes the LFE in n_objects while audio_data_objs
         // also reads it separately. Keep that combination out of scope.

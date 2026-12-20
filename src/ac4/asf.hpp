@@ -13,7 +13,7 @@ namespace ooa::ac4 {
 struct AsfSpectrum {
     static constexpr unsigned max_channels = 8;
     std::string_view error{};
-    std::size_t consumed_bits{}; // Ends before substream fill and byte alignment.
+    std::size_t consumed_bits{}; // End of spectral element, before any A-JOC control data or fill.
     std::array<unsigned, max_channels> max_sfb{}; // First window group of each channel.
     // Scaled MDCT blocks in time order, each occupying its full transform
     // length. Mono uses [0] for centre. Other modes use L, R, optional C,
@@ -23,8 +23,8 @@ struct AsfSpectrum {
     std::array<std::vector<double>, max_channels> lines{};
 };
 
-// One SIMPLE/ASF element (Part 1 channels or Part 2 direct dynamic
-// objects without an explicit LFE). Supply the inspected audio_size byte
+// One SIMPLE/ASF element (Part 1 channels, Part 2 static A-JOC downmix
+// or direct dynamic objects without explicit LFE). Supply the audio_size byte
 // range at rate_factor = rate_fraction = 1. Overlap belongs to synthesis.
 [[nodiscard]] AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
                                     std::span<const std::uint8_t> audio_data);

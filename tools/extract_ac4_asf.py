@@ -22,21 +22,21 @@ BOOKS = (
 )
 
 
-def array(source, name, size):
-    match = re.search(rf"const int(?:32)? {name}\[{size}\]\s*=\s*{{([^}}]*)}};", source)
+def array_literals(source, type_name, name, size):
+    match = re.search(rf"const {type_name}(?:32)? {name}\[{size}\]\s*=\s*{{([^}}]*)}};", source)
     if not match:
         raise ValueError(f"missing {name}[{size}]")
-    values = [int(field, 0) for field in match[1].strip().rstrip(",").split(",")]
+    values = [field.strip() for field in match[1].strip().rstrip(",").split(",")]
     if len(values) != size:
         raise ValueError(f"{name}: expected {size} entries")
     return values
 
 
-def emit(source):
+def huffman_tables(source, books):
     roots, tree = [], []
-    for name, size in BOOKS:
-        lengths = array(source, name + "_LEN", size)
-        codes = array(source, name + "_CW", size)
+    for name, size in books:
+        lengths = [int(v, 0) for v in array_literals(source, "int", name + "_LEN", size)]
+        codes = [int(v, 0) for v in array_literals(source, "int", name + "_CW", size)]
         words = {f"{code:0{width}b}": -1 - index for index, (width, code) in enumerate(zip(lengths, codes))}
         prefixes = {word[:i] for word in words for i in range(len(word))}
         if len(words) != size or not prefixes.isdisjoint(words) or len(prefixes) != size - 1:
@@ -48,37 +48,46 @@ def emit(source):
         links.update(words)
         tree.extend((links[p + "0"], links[p + "1"]) for p in nodes)
 
-    lines = [f"// {PIN['standard']}, {PIN['reference']}. See ooa-ac4-asf.json.", f"// {PIN['notice']}",
-             "#pragma once", "#include <cstdint>", "", "namespace ooa::ac4::asf {",
-             "// Roots: 0 scale factors, 1..11 spectrum, 12..15 DE (ABS_0, DIFF_0, ABS_1, DIFF_1), 16 DRC, 17 SNF.",
-             "// A leaf encodes -1 - index before any codebook offset.",
+    lines = ["// A leaf encodes -1 - index before any codebook offset.",
              "inline constexpr unsigned roots[]{" + ", ".join(map(str, roots)) + "};",
              "inline constexpr std::int16_t tree[][2]{"]
     for i in range(0, len(tree), 8):
         lines.append("    " + " ".join(f"{{{a}, {b}}}," for a, b in tree[i:i + 8]))
+    return [*lines, "};"]
+
+
+def emit(source):
+    lines = [f"// {PIN['standard']}, {PIN['reference']}. See ooa-ac4-asf.json.", f"// {PIN['notice']}",
+             "#pragma once", "#include <cstdint>", "", "namespace ooa::ac4::asf {",
+             "// Roots: 0 scale factors, 1..11 spectrum, 12..15 DE (ABS_0, DIFF_0, ABS_1, DIFF_1), 16 DRC, 17 SNF.",
+             *huffman_tables(source, BOOKS)]
     # Keep the original float literals so conversion to binary32 occurs
     # once in the same compiler as the decoder.
-    noise = source.split("const float32 RANDOM_NOISE_TABLE[256] = {", 1)[1].split("};", 1)[0]
-    values = [value.strip() for value in noise.strip().rstrip(",").split(",")]
-    if len(values) != 256:
-        raise ValueError("expected 256 spectral noise values")
-    lines += ["};", "inline constexpr float random_noise[256]{"]
+    values = array_literals(source, "float", "RANDOM_NOISE_TABLE", 256)
+    lines.append("inline constexpr float random_noise[256]{")
     for i in range(0, len(values), 8):
         lines.append("    " + ", ".join(values[i:i+8]) + ",")
     lines += ["};", "} // namespace ooa::ac4::asf", ""]
     return "\n".join(lines).encode("ascii")
 
 
-def extract(archive, output):
-    data = checked(archive.read_bytes(), PIN["archive_sha256"], archive)
+def read_attachment(archive, pin):
+    data = checked(archive.read_bytes(), pin["archive_sha256"], archive)
     with ZipFile(io.BytesIO(data)) as z:
-        source = checked(z.read(PIN["member"]), PIN["member_sha256"], PIN["member"])
-    header = checked(emit(source.decode("ascii")), PIN["header_sha256"], HEADER)
-    receipt = PIN.copy()
-    receipt["output_sha256"] = {HEADER: receipt.pop("header_sha256")}
+        return checked(z.read(pin["member"]), pin["member_sha256"], pin["member"]).decode("ascii")
+
+
+def write_tables(output, pin, filename, data, record):
+    header = checked(data, pin["header_sha256"], filename)
+    receipt = pin.copy()
+    receipt["output_sha256"] = {filename: receipt.pop("header_sha256")}
     output.mkdir(parents=True, exist_ok=True)
-    (output / HEADER).write_bytes(header)
-    (output / "ooa-ac4-asf.json").write_bytes((json.dumps(receipt, indent=2) + "\n").encode("ascii"))
+    (output / filename).write_bytes(header)
+    (output / record).write_bytes((json.dumps(receipt, indent=2) + "\n").encode("ascii"))
+
+
+def extract(archive, output):
+    write_tables(output, PIN, HEADER, emit(read_attachment(archive, PIN)), "ooa-ac4-asf.json")
 
 
 if __name__ == "__main__":

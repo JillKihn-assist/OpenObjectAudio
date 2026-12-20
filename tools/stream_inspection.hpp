@@ -72,7 +72,8 @@ inline void directory(const Ac4Inspection& info, const std::vector<Ac4Assembled>
                           << R"(,"original_channel_count":)" << a.original_channel_count;
             } else {
                 std::cout << R"(,"object_count":)" << a.object_count << R"(,"lfe":)" << a.lfe;
-                if (a.ajoc) std::cout << R"(,"ajoc_downmix_count":)" << a.ajoc_downmix_count;
+                if (a.ajoc) std::cout << R"(,"ajoc_downmix_count":)" << a.ajoc_downmix_count
+                                      << R"(,"ajoc_static_downmix":)" << a.ajoc_static_downmix;
                 else std::cout << R"(,"dynamic_objects":)" << a.dynamic_objects;
             }
             std::cout << '}';

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/joc_reconstruction.hpp"
+#include "qmf_bands.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,30 +8,6 @@
 
 namespace ooa {
 namespace {
-
-// Start subband of each parameter band, TS 103 420 V1.2.1 §6.5, Table 54.
-std::span<const int> band_starts(std::size_t count) {
-    static constexpr int one[]{0};
-    static constexpr int three[]{0, 3, 14};
-    static constexpr int five[]{0, 1, 3, 9, 23};
-    static constexpr int seven[]{0, 1, 2, 4, 8, 14, 23};
-    static constexpr int nine[]{0, 1, 2, 3, 5, 7, 9, 14, 23};
-    static constexpr int twelve[]{0, 1, 2, 3, 4, 6, 8, 11, 14, 18, 23, 35};
-    static constexpr int fifteen[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 14, 18, 23, 35};
-    static constexpr int twenty_three[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
-                                       14, 16, 18, 20, 23, 26, 30, 35, 41, 48};
-    switch (count) {
-        case 1: return one;
-        case 3: return three;
-        case 5: return five;
-        case 7: return seven;
-        case 9: return nine;
-        case 12: return twelve;
-        case 15: return fifteen;
-        case 23: return twenty_three;
-        default: return {};
-    }
-}
 
 bool valid_row(const JocObjectMatrix& row, std::size_t channels) {
     if (band_starts(row.band_count).empty() ||

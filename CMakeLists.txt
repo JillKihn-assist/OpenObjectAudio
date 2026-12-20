@@ -15,6 +15,7 @@ set(OOA_LIBEAR_PREFIX "" CACHE PATH "Prefix built by tools/build_libear.py")
 set(OOA_DTS_CORE_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_dts_tables.py")
 set(OOA_DTS_ACE_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_dts_ace.py")
 set(OOA_AC4_ASF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_ac4_asf.py")
+set(OOA_AC4_AJOC_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_ac4_ajoc.py")
 set(OOA_AC4_ASF_ARCHIVE "" CACHE FILEPATH "Local TS 103 190-1 archive for independent ASF codebook tests")
 set(OOA_ETSI_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_tables.py")
 set(OOA_ETSI_ISF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_isf_tables.py")
@@ -32,7 +33,7 @@ set(OOA_ZLIB_PREFIX "" CACHE PATH "Private zlib prefix built by third_party/zlib
 
 include(third_party/OOAReleasePaths.cmake)
 ooa_release_paths(${OOA_FFMPEG_PREFIX} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
-    ${OOA_DTS_CORE_TABLES_DIR} ${OOA_DTS_ACE_TABLES_DIR} ${OOA_AC4_ASF_TABLES_DIR}
+    ${OOA_DTS_CORE_TABLES_DIR} ${OOA_DTS_ACE_TABLES_DIR} ${OOA_AC4_ASF_TABLES_DIR} ${OOA_AC4_AJOC_TABLES_DIR}
     ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
     ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX} ${OOA_ZLIB_PREFIX})
 if(APPLE)
@@ -241,10 +242,12 @@ endif()
 if(OOA_KISSFFT_PREFIX)
     include(cmake/OOAKissfft.cmake)
 endif()
-if(OOA_KISSFFT_PREFIX AND OOA_BUILD_JOC_SIGNAL)
+if(OOA_KISSFFT_PREFIX AND (OOA_BUILD_JOC_SIGNAL OR OOA_AC4_AJOC_TABLES_DIR))
     add_library(ooa_qmf STATIC src/qmf.cpp)
     target_link_libraries(ooa_qmf PUBLIC ooa PRIVATE kissfft::kissfft-double)
     set_target_properties(ooa_qmf PROPERTIES CXX_EXTENSIONS OFF)
+endif()
+if(TARGET ooa_qmf AND OOA_BUILD_JOC_SIGNAL)
     add_library(ooa_joc_signal STATIC src/joc_signal_decoder.cpp)
     target_link_libraries(ooa_joc_signal PUBLIC ooa PRIVATE ooa_qmf)
     set_target_properties(ooa_joc_signal PROPERTIES CXX_EXTENSIONS OFF)

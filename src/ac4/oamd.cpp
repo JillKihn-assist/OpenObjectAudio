@@ -14,10 +14,10 @@ struct Timing {
     unsigned sample, ramp;
 };
 
-// TS 103 190-2 §§6.2.2.4 and 6.2.8. This substream has its own prefix
-// codes and update count, distinct from the E-AC-3 OAMD element.
+// TS 103 190-2 §§6.2.2.4 and 6.2.8. The same prefix codes carry
+// dynamic object properties inside either OAMD or audio substreams.
 struct Metadata {
-    BitReader bits;
+    BitReader& bits;
 
     unsigned read(unsigned width = 1) {
         std::uint64_t value;
@@ -49,8 +49,6 @@ struct Metadata {
     }
 
     unsigned timing(std::array<Timing, 7>& times, unsigned samples) {
-        if (read()) common_data();
-        if (!read()) throw "unsupported AC-4 OAMD without explicit timing"sv;
         unsigned offset = 0;
         switch (prefix()) {
         case 2: offset = read() ? (read() ? 24 : 8) : 16; break;
@@ -156,15 +154,28 @@ struct Metadata {
 
 std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, unsigned objects,
                                             bool independent, unsigned frame_samples, bool iframe_global) {
-    Metadata md{BitReader(data)};
+    BitReader bits(data);
+    return decode_timed(bits, objects, independent, frame_samples, iframe_global, true);
+}
+
+std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned objects, bool independent,
+                                                  unsigned frame_samples, bool iframe_global) {
+    return decode_timed(bits, objects, independent, frame_samples, iframe_global, false);
+}
+
+std::vector<ObjectUpdate> OamdState::decode_timed(BitReader& bits, unsigned objects, bool independent,
+                                                  unsigned frame_samples, bool iframe_global, bool separate) {
+    Metadata md{bits};
+    if (separate && md.read()) md.common_data();
+    if (!md.read()) throw "unsupported AC-4 OAMD without explicit timing"sv;
     std::array<Timing, 7> times;
     const auto blocks = md.timing(times, frame_samples);
     if (!blocks && iframe_global) throw "missing AC-4 OAMD I-frame update"sv;
     if ((!blocks || !independent) && previous_.size() != objects)
         throw "expected independent AC-4 OAMD start"sv;
 
-    // §6.3.9.5. Syntax is object-major. Deliver all signals at each
-    // instant together, with signal indices in essence order.
+    // §§6.2.8.3–4. For dynamic objects with one data set both syntaxes
+    // are object-major. Deliver all signals at each instant together.
     std::vector<ObjectUpdate> result(blocks * objects);
     for (unsigned i = 0; i < objects; ++i) {
         auto state = independent ? ObjectUpdate{} : previous_[i];
@@ -177,7 +188,7 @@ std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, 
             result[index] = state;
         }
     }
-    if (md.bits.remaining_bits() >= 8) throw "unexpected bytes after AC-4 OAMD"sv;
+    if (separate && bits.remaining_bits() >= 8) throw "unexpected bytes after AC-4 OAMD"sv;
     if (blocks) previous_.assign(result.end() - objects, result.end());
     return result;
 }

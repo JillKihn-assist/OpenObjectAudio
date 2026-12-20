@@ -1284,8 +1284,8 @@ struct PcmExport {
             if (edits->trailing()) {
                 // A seek over a gap extends the file on the next write.
                 seek(frames - 1, channels);
-                const float silence[8]{};
-                write_bytes(output, silence, channels * sizeof(float));
+                const std::vector<float> silence(channels);
+                write_bytes(output, silence.data(), channels * sizeof(float));
             }
         }
         if (!frames) throw std::runtime_error("no audio after preroll or trimming");
@@ -1299,20 +1299,30 @@ struct PcmExport {
 #endif
 
 #ifdef OOA_HAVE_AC4_ASF
-void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output, bool objects,
+void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output, std::string_view format,
                 std::uint64_t preroll, bool movie_time, std::ostream& summary) {
     ac4::AsfDecoder decoder;
+    const bool core = format == "ac4-ajoc-core", dry = format == "ac4-ajoc-objects";
+    const bool direct = format == "ac4-objects";
+    unsigned downmix_count{};
     PcmExport sink{output, preroll};
     std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{}, previous_offset{};
     double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset) {
         ac4::AsfDecoder::Result result;
         try {
-            result = objects ? decoder.decode_objects(info, data) : decoder.decode(info, data);
+            if (core) result = decoder.decode_ajoc_core(info, data);
+#ifdef OOA_HAVE_AC4_AJOC
+            else if (dry) result = decoder.decode_ajoc_objects(info, data);
+#endif
+            else if (direct) result = decoder.decode_objects(info, data);
+            else result = decoder.decode(info, data);
         } catch (const ac4::PcmOverflow& error) {
             fail(error.origin == ac4::PcmOverflow::filter ? previous_offset : offset, error.message);
         }
         if (!result.error.empty()) fail(offset, result.error);
+        if (core || dry)
+            downmix_count = info.groups[info.programs.front().groups.front()].audio.front().ajoc_downmix_count;
         previous_offset = offset;
         min_level = std::min(min_level, result.input.dialnorm_dbfs);
         max_level = std::max(max_level, result.input.dialnorm_dbfs);
@@ -1349,15 +1359,17 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     } catch (const ac4::PcmOverflow& error) {
         fail(previous_offset, error.message);
     }
-    if (objects)
-        summary << R"({"profile":"ac4_direct_objects_asf","channels":)" << decoder.channels()
+    if (direct || dry)
+        summary << R"({"profile":)" << (dry ? R"("ac4_ajoc_dry_objects")" : R"("ac4_direct_objects_asf")")
+                << R"(,"channels":)" << decoder.channels()
                 << R"(,"objects":)" << decoder.channels();
     else if (decoder.channels() == 1)
         summary << R"({"profile":"ac4_mono_asf","channels":1,"speaker":"C")";
     else if (decoder.channels() == 2)
         summary << R"({"profile":"ac4_stereo_asf","channels":2,"speakers":["L","R"])";
     else {
-        summary << R"({"profile":"ac4_surround_asf","channels":)" << decoder.channels()
+        summary << R"({"profile":)" << (core ? R"("ac4_ajoc_core_asf")" : R"("ac4_surround_asf")")
+                << R"(,"channels":)" << decoder.channels()
                 << R"(,"speakers":["L","R","C","Ls","Rs")";
         if (decoder.channels() >= 7) {
             constexpr const char* pairs[]{R"(,"Lb","Rb")", R"(,"Lw","Rw")", R"(,"Tfl","Tfr")"};
@@ -1366,7 +1378,10 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         if (decoder.channels() % 2 == 0) summary << R"(,"LFE")";
         summary << ']';
     }
-    summary << R"(,"stage":)" << (decoder.frame_rate_index() == 13 ? R"("imdct")" : R"("resampled_imdct")")
+    if (core || dry)
+        summary << R"(,"ajoc_downmix_count":)" << downmix_count << R"(,"object_count":)" << decoder.object_count();
+    const auto stage = dry ? "ajoc_dry_qmf" : decoder.frame_rate_index() == 13 ? "imdct" : "resampled_imdct";
+    summary << R"(,"stage":")" << stage << '"'
             << R"(,"frame_rate_index":)" << decoder.frame_rate_index()
             << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
             << R"(,"input_metadata":{"drc_frames":)" << drc_frames << R"(,"dialogue_frames":)" << dialogue_frames
@@ -1826,8 +1841,12 @@ constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd INPUT\n"
     "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
 #ifdef OOA_HAVE_AC4_ASF
-    "ooa_streams decode ac4-asf|ac4-objects INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
-    "    Part 1 SIMPLE beds or direct Part 2 object signals in source order, before metadata gains.\n"
+    "ooa_streams decode ac4-asf|ac4-objects|ac4-ajoc-core"
+#ifdef OOA_HAVE_AC4_AJOC
+    "|ac4-ajoc-objects"
+#endif
+    " INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "    Pre-gain PCM. A-JOC core is the static 5.0/5.1 downmix.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     "ooa_streams decode mpegh-fd INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
@@ -1946,7 +1965,11 @@ int main(int argc, char** argv) {
     constexpr bool ace = false;
 #endif
 #ifdef OOA_HAVE_AC4_ASF
-    const bool asf = action == "decode" && (format == "ac4-asf" || format == "ac4-objects");
+    const bool asf = action == "decode" && (format == "ac4-asf" || format == "ac4-objects" || format == "ac4-ajoc-core"
+#ifdef OOA_HAVE_AC4_AJOC
+        || format == "ac4-ajoc-objects"
+#endif
+    );
 #else
     constexpr bool asf = false;
 #endif
@@ -2148,7 +2171,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_AC4_ASF
         } else if (asf) {
-            decode_asf(argv[3], stream, output, format == "ac4-objects", preroll.value_or(0), movie_time.value_or(false), summary);
+            decode_asf(argv[3], stream, output, format, preroll.value_or(0), movie_time.value_or(false), summary);
 #endif
         } else if (inspecting) {
             Input input(argv[3], format, stream);
