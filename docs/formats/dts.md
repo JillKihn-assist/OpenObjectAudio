@@ -804,6 +804,24 @@ python3 -B tests/streams_tracks.py build/ooa_streams "$work/vectors" --ffmpeg /p
 
 [制样程序](../../tests/fixtures/dts_reference.rs)先保存母带，再编码。主向量依次单独激励每一路，然后同时激励所有声道。额外八组覆盖分段数、单最低有效位、极值、脉冲、反相和静音。[验证程序](../../tests/dts_reference.py)按扬声器身份重排后逐字节比较，另检查冷启动与中途缺失高度的输出回滚。[AndroidX 抽取测试](https://github.com/androidx/media/pull/2485)两条静音流各 94 个 AU，用于验证分帧、兼容床和传输。[双轨容器对照](../../tests/streams_tracks.py)在 MKV、MP4、MOV 中各检查一条固定 7.1.4 和一条 7.1 流，从第 12 个 AU（从 0 计）开始的输出与完整顺序解码的相应片段逐字节比较。商业发行音轨、独立对象参考及功放输出另行验收。
 
+### ES、96/24 和 HRA 逐声道对照
+
+[扩展层测试](../../tests/dts_xxch_reference_extensions.py)按 [TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282)生成构造 2 至 13 的裸流。44.1 和 48 kHz 两种 Core 时钟各验 15 条流，其中三种带 XCh 的构造分别开启和关闭 ES 矩阵。每条流包含四个连续 AU。各全频声道的脉冲到达时间不同，低频使用独立的正负脉冲。测试逐路核对 5.1、6.1、7.1 的扬声器身份、采样率、帧数和 PCM。
+
+| 对照 | 实测范围与结果 |
+| --- | --- |
+| FFmpeg 9.1 独立进程 | 核对 WAVE 掩码 `0x60f`、`0x70f`、`0x63f` 后按声道重排。606,208 个定点样本逐样本一致。构造 2 的 8,192 个 LFE 样本单独对照浮点路径，最大绝对差 0.999 个 Q23 单位 |
+| 逐路重编码 | 每个全频声道的目标子带值另编码为单声道 Core 或内嵌 X96，由原生合成器解出后独立计算逆混。528,384 个声道样本逐样本一致 |
+| XXCH 后环绕拆组 | 构造 3、5、8、9、12、13 将 Lsr、Rsr 分组并逐 AU 交换传输顺序，262,144 个样本与合组输出逐样本一致。FFmpeg 9.1 对这些拆组输入只交付六路，八路外部对照限合组输入 |
+
+按附录 D.1.1、D.2.1 和 D.2.2，尺度索引 46 对应 144544。量化分配为 2 时，Core 的步长为 1，XBR 为 1/2。在子带 1 上用两倍码值的 XBR 脉冲交替叠加和抵消 Core 脉冲。构造 8 的 XBR 覆盖两路内嵌后环绕，构造 9 的 XBR 只修正 Core 的五路全频声道。X96 在各路子带 32 单独激励。ES 按等功率系数扣除后中置，XXCH 的两个交叉下混系数分别为 +1 和 −1。表中各项覆盖同一批信号，单声道对照与多声道路径共用合成滤波器。
+
+```sh
+python3 -B tests/dts_xxch_reference_extensions.py build-core/ooa_streams --ffmpeg ffmpeg
+```
+
+省略 `--ffmpeg` 时仅运行原生对照。上述测试覆盖自写码流，厂商编码器、独立母带及实际播放设备另行验证。
+
 ### 其他参考信号
 
 [dcadec 测试集 8665d57](https://github.com/foo86/dcadec-samples/tree/8665d5718888f2b9192516f86014cc3642ed653a) 提供 19 份有独立参考 WAV 的信号。[测试脚本](../../tests/dts_corpus.py)从容器中提取 `STRMDATA`，按 `AUPR-HDR` 的原始延迟、原长裁切，按扬声器身份对齐。

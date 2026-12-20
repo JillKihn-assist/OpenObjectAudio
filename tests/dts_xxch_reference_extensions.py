@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Verify non-silent DTS extensions with FFmpeg and separately encoded mono signals."""
+import argparse
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from dts_core_filter_reference import frame as mono32
+from dts_core_96_filter_reference import frame as mono64
+from dts_corpus import ALIASES, WAV_ORDER, protected
+from fixtures.dts_embedded import bits, multiplex
+from streams_oracle import worker
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from verify_audio import FloatWave  # noqa: E402
+
+UNITS = 4
+PRIMARY = (0, 1, 2, 3, 4)  # C, L, R, left and right surround, in coded order
+LAYOUTS = {
+    5: ('FC', 'FL', 'FR', 'Ls', 'Rs'),
+    6: ('FC', 'FL', 'FR', 'Ls', 'Rs', 'BC'),
+    7: ('FC', 'FL', 'FR', 'Lss', 'Rss', 'Lsr', 'Rsr'),
+}
+# Table E-2: full-band channels, correction, location of the extra channels
+# (or of X96 for 5.1) and the native presentation under test.
+CONSTRUCTIONS = {
+    2:  (6, 'none', False, 'dts-es'),
+    3:  (7, 'none', False, 'dts-hra'),
+    4:  (5, 'x96',  False, 'dts-96-24'),
+    5:  (7, 'none', True,  'dts-hra'),
+    6:  (5, 'xbr',  False, 'dts-hra'),
+    7:  (6, 'xbr',  False, 'dts-hra'),
+    8:  (7, 'xbr',  False, 'dts-hra'),
+    9:  (7, 'xbr',  True,  'dts-hra'),
+    10: (5, 'x96',  True,  'dts-96-24'),
+    11: (6, 'x96',  False, 'dts-96-24'),
+    12: (7, 'x96',  False, 'dts-hra'),
+    13: (7, 'x96',  True,  'dts-hra'),
+}
+
+
+def byte_pack(text, size=None):
+    size = size or (len(text) + 7) // 8
+    return int(text.ljust(8 * size, '0'), 2).to_bytes(size, 'big')
+
+
+def pulse(ch, group, band):
+    # The residual can reinforce or cancel a low-band pulse. Each of the
+    # seven speakers has a different arrival time, including the two rears.
+    position = (ch + 3 * group + (5 if band == 32 else band)) % 8
+    sign = 1 if (ch + group + band) % 2 else -1
+    return tuple(sign if i == position else 0 for i in range(8))
+
+
+def block(samples):
+    # Five-level quantizer, least significant digit first (table 5-29).
+    return ''.join(f'{sum((v + 2) * 5**i for i, v in enumerate(samples[j:j+4])):010b}'
+                   for j in (0, 4))
+
+
+def coding(count):
+    # Two active scalar bands, six-bit scales and five-bit allocations.
+    return ('00000' * count + '00001' * count + '00000' * count +
+            '101' * count + '110' * count + '1' * (24 * count))
+
+
+def low(channels, au):
+    out = ''
+    n = len(channels)
+    for g in (2 * au, 2 * au + 1):
+        if channels == PRIMARY:
+            out += '00000'  # one group, all eight samples valid
+        out += '00' * n + '00010' * (2 * n) + '101110' * (2 * n)
+        if channels == PRIMARY:
+            out += bits((32, 0x002800d8), (8, 90))  # LFF=2
+        for ch in channels:
+            out += block(pulse(ch, g, 0)) + block(pulse(ch, g, 1))
+        out += '1' * 16
+    return out
+
+
+def xch(au):
+    return byte_pack(bits((32, 0x5a5a5a5a), (10, 127), (4, 1), (3, 0)) +
+                     coding(1) + low((5,), au), 128)
+
+
+def set_header(text):
+    size = (7 + len(text) + 7) // 8 + 2
+    return protected(bits((7, size - 1)) + text)
+
+
+def xxch(sets, au):
+    # Tables 6-21, 6-23. Lsr folds into Rss with +1, Rsr into Lss with -1.
+    data = []
+    for channels in sets:
+        mask = sum(2 << (ch - 5) for ch in channels)
+        header = bits((3, len(channels) - 1), (5, mask), (2, 3), (6, 61))
+        header += ''.join(bits((11, 0x400 if ch == 5 else 0x200)) for ch in channels)
+        header += ''.join(bits((7, 125 if ch == 5 else 61)) for ch in channels)
+        data.append(set_header(header + coding(len(channels))) + byte_pack(low(channels, au)))
+    size = 11 if len(sets) == 1 else 13
+    frame = bits((32, 0x47004a03), (6, size - 1), (1, 1), (5, 10), (2, len(sets) - 1))
+    frame += ''.join(bits((14, len(part) - 1)) for part in data)
+    return protected(frame + bits((11, 0x627)), 4) + b''.join(data)
+
+
+def xbr(sets, au):
+    # Tables 6-12..16. ABITSH=2 uses half the step of Core ABITS=2.
+    # Double the pulse index, reversing polarity in the second subframe.
+    data = []
+    for channels in sets:
+        n = len(channels)
+        text = ''
+        for g in (2 * au, 2 * au + 1):
+            text += '00' * n + '0010' * n + '110' * n + '101110' * n
+            for ch in channels:
+                text += block([(-2 if g % 2 else 2) * x for x in pulse(ch, g, 1)])
+            text += '1' * 16
+        data.append(byte_pack(text))
+    frame = bits((32, 0x655e315e), (6, 19), (2, len(sets) - 1))
+    frame += ''.join(bits((14, len(part) - 1)) for part in data) + '0'
+    for channels in sets:
+        frame += bits((3, len(channels) - 1), (2, 0)) + '00001' * len(channels)
+    return protected(frame.ljust(18 * 8, '0'), 4) + b''.join(data)
+
+
+def x96(sets, au, embedded):
+    # Tables 6-1..10. Revision 8, one active upper band per channel.
+    data = []
+    for channels in sets:
+        n = len(channels)
+        header = '0' + '100000' * n + '000' * n + '101' * n + '111' * n + '1' * (12 * n)
+        audio = ''
+        for g in (2 * au, 2 * au + 1):
+            audio += '0' * n + '011' * n + '101110' * n
+            audio += ''.join(block(pulse(ch, g, 32)) for ch in channels) + '1' * 16
+        if embedded:
+            return byte_pack(bits((32, 0x1d95f262), (12, 127), (4, 8)) + header + audio, 128)
+        data.append(set_header(header) + byte_pack(audio))
+    frame = bits((32, 0x1d95f262), (6, 13), (4, 8), (1, 1), (2, len(sets) - 1))
+    frame += ''.join(bits((12, len(part) - 1)) for part in data)
+    frame += ''.join(bits((3, len(channels) - 1)) for channels in sets)
+    return protected(frame.ljust(12 * 8, '0'), 4) + b''.join(data)
+
+
+def unit(au, count, layer, rate, *, external, es, split=False):
+    # Table E-2. XBR covers only the channels in the Core substream.
+    sets = (tuple(range(5, count)),) if count > 5 else ()
+    if split:
+        sets = ((6,), (5,)) if au % 2 else ((5,), (6,))
+    rear = xxch(sets, au) if count == 7 else b''
+    high = x96((PRIMARY, *sets), au, count == 5 and not external) if layer == 'x96' else b''
+    residual = xbr((PRIMARY,) if external else (PRIMARY, *sets), au) if layer == 'xbr' else b''
+    tail, ext_id, mask = b'', 0, 1
+    if count == 6:
+        tail, mask = xch(au), 9
+    elif count == 7 and not external:
+        tail, ext_id, mask, rear = rear, 6, 3, b''
+    elif count == 5 and not external and high:
+        tail, ext_id, high = high, 2, b''
+    main = bits((32, 0x7ffe8001), (7, 126), (7, 15), (14, 191 + len(tail)),
+                (6, 9), (4, 13 if rate == 48000 else 8), (5, 29), (5, 0),
+                (3, ext_id), (1, bool(tail)), (1, 0), (2, 2), (2, 0), (4, 7),
+                (2, 0), (3, 5 if count == 6 and es else 6), (6, 0), (4, 1), (3, 4))
+    core = byte_pack(main + coding(5) + low(PRIMARY, au), 192) + tail
+    if not (residual or high or rear):
+        return core
+
+    payload, sizes = b'', ''
+    for flag, component in ((32, residual), (64, rear), (128, high)):
+        if component:
+            mask |= flag
+            part = component + bytes(-len(component) % 4)
+            sizes += bits((12 if flag == 128 else 14, len(part) - 1))
+            payload += part
+    code = (12 if rate == 48000 else 6) + bool(high)
+    groups = {5: 0x0f, 6: 0x1f, 7: 0x84b}[count]
+    descriptor = bits((3, 0), (5, 23), (4, code), (8, count), (1, 1), (1, 0))
+    descriptor += '0' * (count > 5) + bits((1, 1), (2, 2), (12, groups), (7, 0), (12, mask)) + sizes
+    return core + bytes(-len(core) % 4) + multiplex([(descriptor, payload)], order=[0], masks=[1],
+                                                   links=[0], clock=2 if rate == 48000 else 1)
+
+
+def planes(raw, roles, frames):
+    if len(raw) != 4 * len(roles) * frames:
+        raise AssertionError(f'expected {frames} frames for {roles}, got {len(raw)} bytes')
+    rows = struct.iter_unpack(f'<{len(roles)}f', raw)
+    return {role: tuple(sample * 2**23 for sample in plane) for role, plane in zip(roles, zip(*rows))}
+
+
+def native(tool, mode, stream, roles, rate, frames):
+    raw, info = worker(tool, mode, stream, 'decode')
+    profile = mode.replace('dts-', 'native_').replace('-', '_')
+    if (info['backend_profile'] != profile or info['access_units'] != UNITS or info['fallback_units'] or
+            info['sample_rate'] != rate or info['frames'] != frames or
+            info['channels'] != len(roles) or info['speakers'] != list(roles)):
+        raise AssertionError(f'{mode} expected {roles}, {rate} Hz, {frames} frames, got {info}')
+    return planes(raw, roles, frames)
+
+
+def external_decode(ffmpeg, stream, roles, rate, frames, floating=False):
+    command = [ffmpeg, '-nostdin', '-v', 'error', '-xerror']
+    command += ['-cpuflags', '0'] if floating else ['-flags', '+bitexact']
+    command += ['-f', 'dts', '-i', 'pipe:0', '-c:a', 'pcm_f32le']
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / 'reference.wav'
+        subprocess.run([*command, output], input=stream, check=True)
+        with FloatWave(output) as wave:
+            actual = (wave.sample_rate, wave.channels, wave.channel_mask, wave.frames)
+            mask = {6: 0x60f, 7: 0x70f, 8: 0x63f}[len(roles)]
+            if actual != (rate, len(roles), mask, frames):
+                raise AssertionError(f'FFmpeg returned {actual} for {roles} at {rate} Hz')
+            pcm = planes(wave.read(frames), WAV_ORDER[len(roles)], frames)
+    return {role: pcm[ALIASES.get(role, role)] for role in roles}
+
+
+def mono(tool, ch, layer):
+    # Encode the final subband values directly, without any XBR, XCh
+    # or XXCH. Tables D.1.1, D.2.1 and D.2.2 give 144544 in Q23 for
+    # Core +1 and XBR +2 at scale 46. Alternate addition and cancellation.
+    stream = bytearray()
+    for au in range(UNITS):
+        def sample(t, band, start=au * 2):
+            if band not in (0, 1, 32):
+                return 0
+            g = start + t // 8
+            value = pulse(ch, g, band)[t % 8]
+            return value * (2 if g % 2 == 0 else 0) if layer == 'xbr' and band == 1 else value
+
+        stream += mono64([46] * 64, sample) if layer == 'x96' else mono32(0, [46] * 32, sample)
+    mode = 'dts-96-24' if layer == 'x96' else 'dts-core'
+    factor = 2 if layer == 'x96' else 1
+    return native(tool, mode, stream, ['FC'], 48000 * factor, 512 * factor * UNITS)['FC']
+
+
+def expected(monos, count, layer, external, es):
+    ref = {role: monos[ch, 'none' if external and layer == 'xbr' and ch >= 5 else layer]
+           for ch, role in enumerate(LAYOUTS[count])}
+    if count == 6 and es:
+        for role in ('Ls', 'Rs'):
+            ref[role] = tuple(side - (centre * 23170 + 16384) // 32768
+                              for side, centre in zip(ref[role], ref['BC']))
+    if count == 7:
+        ref['Lss'] = tuple(side + rear for side, rear in zip(ref['Lss'], ref['Rsr']))
+        ref['Rss'] = tuple(side - rear for side, rear in zip(ref['Rss'], ref['Lsr']))
+    return ref
+
+
+def check(label, actual, reference):
+    for role, values in reference.items():
+        if actual[role] != values:
+            i = next(i for i, pair in enumerate(zip(actual[role], values)) if pair[0] != pair[1])
+            raise AssertionError(f'{label}, {role} frame {i}: {actual[role][i]} vs {values[i]} Q23')
+
+
+def verify(tool, ffmpeg):
+    # Independently exercise each extension with both base clocks. The
+    # quantized symbols and synthesis filters are unchanged at 44.1 kHz.
+    monos = {(ch, layer): mono(tool, ch, layer) for ch in range(7) for layer in ('none', 'xbr', 'x96')}
+    full, fixed, filtered, peak, split_samples = 0, 0, 0, 0, 0
+    for rate in (44100, 48000):
+        for construction, (count, layer, external, mode) in CONSTRUCTIONS.items():
+            factor = 2 if layer == 'x96' else 1
+            frames = 512 * factor * UNITS
+            coded = LAYOUTS[count]
+            roles = ('FL', 'FR', 'FC', 'LFE', *coded[3:])
+            for es in ((True, False) if count == 6 else (False,)):
+                label = f'{rate} Hz construction {construction}, ES={es}'
+                stream = b''.join(unit(i, count, layer, rate, external=external, es=es) for i in range(UNITS))
+                actual = native(tool, mode, stream, roles, rate * factor, frames)
+                if not all(any(ch) for ch in actual.values()) or len(set(actual.values())) != len(roles):
+                    raise AssertionError(f'{label}: silent or duplicate channel')
+                check(label + ' mono', actual, expected(monos, count, layer, external, es))
+                full += count * frames
+                if ffmpeg:
+                    reference = external_decode(ffmpeg, stream, roles, rate * factor, frames)
+                    if mode == 'dts-es':
+                        # The native ES FIR follows D.8, unlike the fixed decoder.
+                        del reference['LFE']
+                        floating = external_decode(ffmpeg, stream, roles, rate * factor, frames, floating=True)
+                        error = max(abs(x - y) for x, y in zip(actual['LFE'], floating['LFE']))
+                        if not error <= 2:
+                            raise AssertionError(f'{label}: ES LFE peak {error:g} Q23')
+                        peak = max(peak, error)
+                        filtered += frames
+                    check(label + ' FFmpeg', actual, reference)
+                    fixed += len(reference) * frames
+                if count == 7:
+                    # FFmpeg 9.1 returns only the compatibility bed for two
+                    # XXCH sets. Use the verified single-set PCM instead.
+                    split = b''.join(unit(i, count, layer, rate, external=external, es=es, split=True)
+                                     for i in range(UNITS))
+                    check(label + ' split', native(tool, mode, split, roles, rate * factor, frames), actual)
+                    split_samples += len(roles) * frames
+                if construction in (10, 11):
+                    check(label + ' HRA', native(tool, 'dts-hra', stream, roles, rate * factor, frames), actual)
+    print(f'Re-encoded mono and matrices: {full} full-band samples exact')
+    print(f'XXCH alternating rear sets vs paired feeds: {split_samples} samples exact')
+    if ffmpeg:
+        print(f'FFmpeg: {fixed} fixed samples exact, {filtered} floating ES LFE samples, peak {peak:g} Q23')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('tool', type=Path)
+    parser.add_argument('--ffmpeg', help='add external multichannel reference comparisons')
+    args = parser.parse_args()
+    verify(args.tool.resolve(), args.ffmpeg)

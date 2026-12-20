@@ -386,6 +386,8 @@ if(BUILD_TESTING)
             add_test(NAME ooa.dts_xxch_reference COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
                 $<TARGET_FILE:ooa_dts_host_fixture> RearJoint)
+            add_test(NAME ooa.dts_xxch_reference_extensions COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_xxch_reference_extensions.py" $<TARGET_FILE:ooa_streams>)
         endif()
         target_include_directories(ooa_dts_core_lfe_tests PRIVATE "${OOA_DTS_CORE_TABLES_DIR}")
         add_test(NAME ooa.dts_core_cli COMMAND "${Python3_EXECUTABLE}" -B
