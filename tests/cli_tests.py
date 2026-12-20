@@ -2260,6 +2260,8 @@ class AdmFileTests(unittest.TestCase):
             raise unittest.SkipTest("this libooa has no ADM reader")
         cls.renders = caps["features"]["scene_render"]
         cls.binaural = caps["features"]["scene_binaural"]
+        cls.sxml = caps.get("adm_sxml", False)
+        cls.gzip = caps.get("adm_xml_gzip", False)
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -2368,6 +2370,103 @@ class AdmFileTests(unittest.TestCase):
         self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
         self.run_cli("render", path, "--programme", "APR_1002", "--target", "2.0", "-o", output)
         self.assertEqual(wave_planes(output), [[0.25, 0.125], [0.0, 0.0]])
+
+    def test_serial_catalogue_preserves_readable_alternative(self):
+        if not self.sxml:
+            self.skipTest("requires SXML file input")
+        from fixtures.adm_sxml import wave
+
+        def unsupported_frequency(xml):
+            return xml.replace(b'<audioBlockFormat audioBlockFormatID="AB_00031001_00000001"',
+                               b'<frequency typeDefinition="lowPass">150</frequency>'
+                               b'<audioBlockFormat audioBlockFormatID="AB_00031001_00000001"')
+
+        path = self.work / "divided.wav"
+        path.write_bytes(wave(divided=True, edit_xml=unsupported_frequency))
+        fixed, moving = self.rows("programmes", path)
+        self.assertEqual((fixed["id"], fixed["readable_frames"]), ("APR_1002", 144))
+        self.assertEqual((moving["id"], moving["default"], moving["readable"]), ("APR_1001", True, False))
+        left, right, failed = self.rows("tracks", path)
+        self.assertEqual((left["bindings"][0]["programme"], right["bindings"], failed["programme"]),
+                         ("APR_1002", [], "APR_1001"))
+        self.assertEqual(self.rows("inspect", path, "--programme", "APR_1002")[-1]["samples"], 144)
+
+    def test_serial_file_matches_static_adm_render(self):
+        if not self.sxml:
+            self.skipTest("requires SXML file input")
+        from fixtures.adm_sxml import wave
+
+        reference = {}
+        for carrier in ("axml", "bxml", "sxml"):
+            path = self.work / (carrier + ".wav")
+            compressed = self.gzip and carrier != "axml"
+            path.write_bytes(wave(carrier=carrier, compressed=compressed))
+            rows = self.rows("inspect", path)
+            self.assertEqual((rows[0]["xml_carrier"], rows[0]["xml_compressed"], rows[0]["serial_documents"]),
+                             (carrier, compressed, 3 if carrier == "sxml" else 0))
+            self.assertEqual(rows[-1]["samples"], 144)
+            if not self.renders:
+                continue
+            for target in (("5.1", "binaural") if self.binaural else ("5.1",)):
+                output = self.work / f"{carrier}-{target}.wav"
+                self.run_cli("render", path, "--target", target, "-o", output)
+                planes = wave_planes(output)
+                self.assertGreaterEqual(len(planes[0]), 144)
+                self.assertTrue(any(any(plane) for plane in planes))
+                self.assertEqual(planes, reference.setdefault(target, planes))
+
+    def test_adm_xml_selects_catalogue_bindings_and_motion(self):
+        if not self.sxml:
+            self.skipTest("requires SXML file input")
+        from fixtures.adm_sxml import sample, wave
+
+        path, output = self.work / "dual.wav", self.work / "selected.wav"
+        for static in ("axml", "bxml"):
+            # Only the serial catalogue binds track 1 to APR_1003. Track 2
+            # uses the same UID but a different trajectory in each carrier.
+            path.write_bytes(wave(static=static, edit_xml=lambda xml: xml.replace(b"APR_1002", b"APR_1003")))
+            for choice in (None, static, "sxml"):
+                with self.subTest(static=static, choice=choice):
+                    options = ("--adm-xml", choice) if choice else ()
+                    serial = choice == "sxml"
+                    fixed_id = "APR_1003" if serial else "APR_1002"
+                    fixed, point = self.rows("programmes", path, *options)
+                    self.assertEqual((fixed["id"], point["name"]), (fixed_id, "Moving" if serial else "Archive"))
+                    self.assertTrue(fixed["readable"] and point["readable"])
+                    first, second = self.rows("tracks", path, *options)
+                    self.assertEqual([t["bindings"][0]["programme"] for t in (first, second)], [fixed_id, "APR_1001"])
+                    report = self.rows("inspect", path, *options, "--programme", "APR_1001")
+                    self.assertEqual(report[0]["xml_carrier"], choice or static)
+                    if self.renders:
+                        self.run_cli("render", path, *options, "--programme", "APR_1001",
+                                     "--target", "5.1", "--overwrite", "-o", output)
+                        # Each serial block routes 48 samples to L, R, C in
+                        # sequence. The static object stays at the left speaker.
+                        channels = [i // 48 if serial else 0 for i in range(144)]
+                        self.assertEqual(wave_planes(output),
+                                         [[sample(2, i) if c == destination else 0.0
+                                           for i, destination in enumerate(channels)] for c in range(6)])
+
+    def test_adm_xml_requires_selected_chunk(self):
+        if not self.sxml:
+            self.skipTest("requires SXML file input")
+        from fixtures.adm_sxml import wave
+
+        path, output = self.work / "static.wav", self.work / "missing.wav"
+        path.write_bytes(wave(carrier="axml"))
+        for command in ("programmes", "tracks", "inspect", "render"):
+            if command == "render" and not self.renders:
+                continue
+            with self.subTest(command=command):
+                options = ("--target", "5.1", "-o", output) if command == "render" else ()
+                refused = self.run_cli(command, path, "--adm-xml", "sxml", *options, code=1)
+                self.assertEqual(self.diagnostic(refused)["status_name"], "unsupported")
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+        self.run_cli("inspect", path, "--adm-xml", "serial", code=2)
+        self.run_cli("inspect", path, "--adm-xml", "axml", "--dts-uhd", code=2)
+        plain = self.work / "plain.wav"
+        plain.write_bytes(pcm_wave(2, 4))
+        self.run_cli("tracks", plain, "--adm-xml", "axml", code=2)
 
     def test_inspect_reports_lengths_paths_and_exact_motion_times(self):
         rows = self.rows("inspect", self.work / "programmes.wav")

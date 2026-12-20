@@ -66,9 +66,15 @@ object adm_diagnostic(const ooa_adm_diagnostic &d) {
     throw std::runtime_error(std::string(operation) + ": " + diagnostic.message);
 }
 
-ooa::AdmCatalogue read_catalogue(const fs::path &path) {
+ooa::AdmCatalogue read_catalogue(const AdmRequest &request) {
+    auto carrier = ooa::AdmXmlCarrier::none;
+    switch (request.xml_selection) {
+    case OOA_ADM_SELECT_AXML: carrier = ooa::AdmXmlCarrier::axml; break;
+    case OOA_ADM_SELECT_BXML: carrier = ooa::AdmXmlCarrier::bxml; break;
+    case OOA_ADM_SELECT_SXML: carrier = ooa::AdmXmlCarrier::sxml; break;
+    }
     try {
-        return ooa::AdmReader::read_catalogue(path);
+        return ooa::AdmReader::read_catalogue(request.input, {}, carrier);
     } catch (const ooa::AdmReaderError &error) {
         ooa_adm_diagnostic diagnostic{};
         ooa::adm_detail::copy_diagnostic(diagnostic, error.diagnostic());
@@ -94,22 +100,22 @@ ooa_status OOA_CALL read_at(void *context, uint64_t offset, uint8_t *dst, uint64
 // One opened programme: its reader, metadata handle and the file it reads.
 class Reader {
   public:
-    Reader(const ooa_api_v1 &api, const fs::path &path, const std::optional<std::string> &programme, uint64_t epoch,
-           const std::vector<std::string> &complementary = {})
-        : api_(api), file_(path, std::ios::binary) {
-        if (!file_) throw std::runtime_error("cannot open " + path.string());
+    Reader(const ooa_api_v1 &api, const AdmRequest &request, const std::optional<std::string> &programme)
+        : api_(api), file_(fs::path(request.input), std::ios::binary) {
+        if (!file_) throw std::runtime_error("cannot open " + request.input);
         std::error_code ec;
-        const auto bytes = fs::file_size(path, ec);
-        if (ec) throw std::runtime_error("cannot size " + path.string());
+        const auto bytes = fs::file_size(request.input, ec);
+        if (ec) throw std::runtime_error("cannot size " + request.input);
         auto input = sized<ooa_adm_input>();
         input.context = &file_;
         input.read_at = read_at;
         input.byte_count = bytes;
         auto config = sized<ooa_adm_config>();
+        config.required_flags = request.xml_selection;
         config.programme_id = programme ? programme->c_str() : nullptr;
-        config.epoch = epoch;
+        config.epoch = 1;
         std::vector<const char *> chosen;
-        for (const auto &id : complementary) chosen.push_back(id.c_str());
+        for (const auto &id : request.complementary) chosen.push_back(id.c_str());
         config.complementary_objects = chosen.data();
         config.complementary_object_count = static_cast<uint32_t>(chosen.size());
         diagnostic_ = sized<ooa_adm_diagnostic>();
@@ -170,6 +176,7 @@ array complementary_groups(const ooa_api_v1 &api, const ooa_adm_metadata *m, uin
     return groups;
 }
 object input_row(const ooa_adm_metadata_view &v, const AdmRequest &request, const char *intent) {
+    static constexpr const char *carriers[] = {nullptr, "axml", "bxml", "sxml", "serial"};
     return {{"type", "input"},
             {"format", "adm"},
             {"profile", v.profile},
@@ -188,6 +195,9 @@ object input_row(const ooa_adm_metadata_view &v, const AdmRequest &request, cons
             {"programmes", v.programme_count},
             {"elements", v.element_count},
             {"axml_bytes", v.axml_bytes},
+            {"xml_carrier", v.xml_carrier < std::size(carriers) ? text(carriers[v.xml_carrier]) : value(nullptr)},
+            {"xml_compressed", bool(v.xml_compressed)},
+            {"serial_documents", v.serial_documents},
             {"diffuse", bool(v.diffuse)},
             {"byte_coordinates", "file"},
             {"export_extent", v.diffuse || request.target == "binaural" ? "readable_frames_then_renderer_tail"
@@ -566,11 +576,11 @@ bool adm_wave(const fs::path &path) {
 
 #ifdef OOA_CLI_ADM
 void adm_programmes(const ooa_api_v1 &api, const AdmRequest &request) {
-    const auto catalogue = read_catalogue(request.input);
+    const auto catalogue = read_catalogue(request);
     const auto describe = [&](const std::optional<std::string> &id, object row) {
         row["default"] = id == catalogue.default_programme;
         // Each programme is opened as render or inspect would open it.
-        Reader selected(api, request.input, id, 1);
+        Reader selected(api, request, id);
         const bool readable = selected.opened();
         const auto &info = selected.info();
         row["readable"] = readable;
@@ -590,12 +600,12 @@ void adm_programmes(const ooa_api_v1 &api, const AdmRequest &request) {
 }
 
 void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request) {
-    const auto catalogue = read_catalogue(request.input);
+    const auto catalogue = read_catalogue(request);
     // Each physical track with the bindings that every readable programme makes to it.
     std::vector<array> bindings(catalogue.channels);
     array unreadable;
     const auto collect = [&](const std::optional<std::string> &programme) {
-        Reader selected(api, request.input, programme, 1);
+        Reader selected(api, request, programme);
         if (!selected.opened()) {
             unreadable.push_back(object{{"type", "programme_unreadable"}, {"format", "adm"},
                                         {"programme", text(programme)},
@@ -634,7 +644,7 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
     constexpr auto group_end = offsetof(ooa_api_v1, adm_complementary_group) + sizeof(api.adm_complementary_group);
     if (!request.complementary.empty() && (api.written_size < group_end || !api.adm_complementary_group))
         throw std::runtime_error("--complementary requires a libooa with adm_complementary_group");
-    Reader file(api, request.input, request.programme, 1, request.complementary);
+    Reader file(api, request, request.programme);
     file.require_open();
     Report report(request, inspect);
     const auto &info = file.info();
