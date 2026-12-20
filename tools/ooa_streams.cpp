@@ -1439,9 +1439,31 @@ std::int64_t mpegh_movie_samples(const mpegh::Mp4Track& track, const mpegh::Read
     return total;
 }
 
+const char* mpegh_speaker(SpeakerRole role) {
+    using enum SpeakerRole;
+    switch (role) {
+    case front_left: return "L";
+    case front_right: return "R";
+    case centre: return "C";
+    case rear_left: return "Lb";
+    case rear_right: return "Rb";
+    case wide_left: return "Lw";
+    case wide_right: return "Rw";
+    case top_front_left: return "Tfl";
+    case top_front_right: return "Tfr";
+    case top_rear_left: return "Tbl";
+    case top_rear_right: return "Tbr";
+    case top_side_left: return "Tsl";
+    case top_side_right: return "Tsr";
+    case top_front_centre: return "Tfc";
+    case top_rear_centre: return "Tbc";
+    default: return role_name(role);
+    }
+}
+
 void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* output,
                   std::uint64_t preroll, bool movie_time, std::ostream& summary) {
-    mpegh::FdDecoder decoder;
+    mpegh::FdDecoder decoder(true);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
     const auto consume = [&](mpegh::FdResult result, std::uint64_t offset) {
@@ -1449,7 +1471,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
         if (!result.ready) return;
         preframes += result.preroll_count;
         if (!result.independent) ++dependent;
-        sink.emit(result.pcm, 2);
+        sink.emit(result.pcm, decoder.channels());
     };
     if (!stream) {
         Input input(path, "mhas", {});
@@ -1505,16 +1527,23 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
                 }
                 if (!audio.error.empty()) fail(where, audio.error);
                 if (movie_time && media.advance(sample, track.timescale, rate,
-                                                static_cast<unsigned>(audio.pcm.size() / 2)))
+                                                static_cast<unsigned>(audio.pcm.size() / decoder.channels())))
                     fail(where, "MPEG-H sample duration disagrees with decoded audio");
                 consume(audio, where);
             }
         });
     }
-    summary << R"({"profile":"mpegh_stereo_fd","sample_rate":48000,"channels":2,"speakers":["L","R"])"
-            << R"(,"embedded_preroll_units":)" << preframes
+    const auto profile = decoder.cicp_layout() == 2 ? "mpegh_stereo_fd" : "mpegh_bed_fd";
+    summary << R"({"profile":")" << profile << R"(","sample_rate":48000,"channels":)" << decoder.channels()
+            << R"(,"cicp_layout":)" << decoder.cicp_layout() << R"(,"cicp_speakers":[)";
+    for (unsigned i = 0; i < decoder.channels(); ++i)
+        summary << (i ? "," : "") << decoder.cicp_speakers()[i];
+    summary << R"(],"speakers":[)";
+    for (unsigned i = 0; i < decoder.channels(); ++i)
+        summary << (i ? ",\"" : "\"") << mpegh_speaker(decoder.speakers()[i]) << '"';
+    summary << R"(],"embedded_preroll_units":)" << preframes
             << R"(,"dependent_access_units":)" << dependent;
-    sink.finish(2, movie_time, summary);
+    sink.finish(decoder.channels(), movie_time, summary);
 }
 #endif
 

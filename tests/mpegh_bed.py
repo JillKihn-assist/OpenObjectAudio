@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compare MPEG-H channel beds and sample edits against direct cosine synthesis."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from coded_mp4_fixture import box
+from fixtures import mpegh_explicit as explicit
+from fixtures import mpegh_separate
+from fixtures.mpegh_bed import LAYOUTS, audio_bits, compare, config, frames, reference
+from fixtures.mpegh_fd import N, align, bits
+from mpegh_fd_cli import MOVIE, TRACK, roll_extension
+from mpegh_mp4 import SYNC, TRIM, packet, wrap
+
+
+def mhas(cfg, *aus):
+    return SYNC + packet(1, cfg) + b''.join(packet(2, au) for au in aus)
+
+
+def track(cicp, bare):
+    if bare:
+        # The hidden AU supplies a full overlap on each channel. mhaC
+        # supplies the configuration, so the embedded copy can be omitted.
+        cfg = config(cicp, preroll=True)
+        mhac = box(b'mhaC', bytes([1, cfg[0], cicp, 0, len(cfg)]) + cfg)
+        first = audio_bits(cicp, 0)
+        roll = roll_extension(prior=align('10' + first))
+        samples = [align('1' + roll + first), align('00' + audio_bits(cicp, 1))]
+        return samples, [N, N], mhac, reference(cicp, preroll=True)
+    first, second = frames(cicp)
+    samples = [SYNC + packet(1, config(cicp)) + TRIM + packet(2, first),
+               packet(17, b'\x80\x4f') + packet(2, second)]
+    return samples, [N - 96, N - 79], b'', reference(cicp)[96:-79]
+
+
+class ChannelBeds(unittest.TestCase):
+    def decode(self, data, *options, reject=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, target = Path(tmp) / 'input', Path(tmp) / 'output.f32le'
+            source.write_bytes(data)
+            result = subprocess.run([TOOL, 'decode', 'mpegh-fd', source, target, *options],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, int(reject), result.stderr)
+            if reject:
+                self.assertFalse(target.exists())
+                self.assertFalse(result.stdout)
+                return
+            return json.loads(result.stdout), target.read_bytes()
+
+    def check(self, cicp, data, expected, *options, embedded=0, units=2):
+        info, pcm = self.decode(data, *options)
+        speakers = LAYOUTS[cicp]
+        fields = dict(profile='mpegh_stereo_fd' if cicp == 2 else 'mpegh_bed_fd',
+                      sample_rate=48000, channels=len(speakers), cicp_layout=cicp,
+                      speakers=list(speakers), frames=len(expected), access_units=units,
+                      dependent_access_units=1, embedded_preroll_units=embedded)
+        self.assertEqual({k: info[k] for k in fields}, fields)
+        compare(cicp, pcm, expected)
+        return info
+
+    def test_mhas_beds(self):
+        for cicp in LAYOUTS:
+            with self.subTest(cicp=cicp):
+                self.check(cicp, mhas(config(cicp), *frames(cicp)), reference(cicp))
+
+    def test_explicit_speaker_order(self):
+        for preset, (indices, names) in explicit.PRESETS.items():
+            with self.subTest(preset=preset):
+                aus = [explicit.au(indices, i) for i in range(2)]
+                report, pcm = self.decode(mhas(explicit.config(indices, preset=preset), *aus))
+                self.assertEqual((report['cicp_layout'], report['cicp_speakers'], report['speakers']),
+                                 (preset, list(indices), list(names)))
+                compare(preset, pcm, explicit.reference(indices), speakers=names)
+                # The matching explicit list must produce exactly the same signals.
+                self.assertEqual(self.decode(mhas(explicit.config(indices), *aus))[1], pcm)
+
+        indices = explicit.INDICES[::-1]
+        report, pcm = self.decode(mhas(explicit.config(indices), *(explicit.au(indices, i) for i in range(2))))
+        self.assertEqual((report['cicp_layout'], report['cicp_speakers'], report['speakers']),
+                         (0, list(indices), list(explicit.SPEAKERS[::-1])))
+        compare(0, pcm, explicit.reference(), speakers=explicit.SPEAKERS[::-1])
+        # Repeated index, distinct indices with one role, unsupported speaker,
+        # and an explicit 17th signal over the LC level 3 limit.
+        for ids in ((0, 0), (20, 30), (0, 26), (*indices, 10)):
+            with self.subTest(ids=ids):
+                self.decode(mhas(explicit.config(ids), explicit.au(ids, 0)), reject=True)
+
+    def test_lfe_and_shifted_pairs(self):
+        # ISO/IEC 23008-9 Table 16 includes both C6 and C100 (six SCEs).
+        expected = reference(6)
+        sequence = 'S' * 6
+        self.check(6, mhas(config(6, sequence=sequence), *frames(6, sequence=sequence)), expected)
+
+        # The pairs are L/Ls and R/Rs. The second pair skips two free
+        # slots after R (C and LFE), with Ls already occupied.
+        cfg = config(6, sequence='PPSF', shifts=(2, 1))
+        aus = frames(6, sequence='PPSF', frequencies=(4, 8, 5, 9, 6, 1))
+        self.check(6, mhas(cfg, *aus), expected)
+
+        # The LFE and all five other tails survive a fully hidden AU.
+        stream = SYNC + packet(1, cfg) + packet(17, b'\xa4\x00') + b''.join(packet(2, a) for a in aus)
+        self.check(6, stream, expected[N:], units=1)
+
+    def test_single_channel_transitions(self):
+        # Only C transitions through LONG_START, eight KBD short windows
+        # and LONG_STOP. Its short and stop payloads both include TNS.
+        # The two pairs and LFE hold their long windows over all three AUs.
+        aus = []
+        for i, au in ((7, 0), (8, 0), (9, 1)):
+            _, right, end, _ = mpegh_separate.BOUNDARIES[i]
+            centre = ('00' if i == 7 else '01') + bits(mpegh_separate.FRAMES[i])[right:end]
+            front = audio_bits(6, au, sequence='P')
+            rest = audio_bits(6, au, sequence='FP', frequencies=(1, 8, 9))
+            aus.append(align(str(1 - au) + front + centre + rest))
+        bed = reference(6)[:N] + reference(6, preroll=True)
+        centre_pcm = mpegh_separate.reference(range(7, 10))
+        expected = [row[:2] + (c,) + row[3:] for row, (_, c) in zip(bed, centre_pcm)]
+        self.check(6, mhas(config(6), *aus), expected, units=3)
+
+        # LONG_START has the same field widths as ONLY_LONG. A dedicated
+        # LFE must reject it even with no subsequent window to join.
+        raw = bits(frames(6)[0])
+        pos = 1 + len(audio_bits(6, 0, sequence='PS')) + 8
+        self.decode(mhas(config(6), align(raw[:pos] + '01' + raw[pos+2:])), reject=True)
+
+    def test_mp4_and_fragmented_edits(self):
+        for cicp in (6, 19):
+            for codec in (b'mhm1', b'mha1'):
+                bare = codec == b'mha1'
+                samples, ticks, boxes, expected = track(cicp, bare)
+                edge = ticks[0]
+                zeros = (0.,) * len(LAYOUTS[cicp])
+                repeat = expected[edge+10:edge+118]
+                edited = [zeros] * 11 + repeat + expected[edge-31:edge+67] + repeat + [zeros] * 16
+                for start in (None, 2**45 + 5):
+                    with self.subTest(cicp=cicp, codec=codec, start=start):
+                        t = (start or 0) + edge
+                        cuts = [(11, -1), (108, t + 10), (98, t - 31), (108, t + 10), (16, -1)]
+                        data, _ = wrap(*samples, codec=codec, boxes=boxes, ticks=ticks,
+                                       start=start, sync=[True, False], edits=cuts,
+                                       edit_version=int(start is not None))
+                        self.check(cicp, data, expected, *TRACK, embedded=int(bare))
+                        report = self.check(cicp, data, edited, *MOVIE, embedded=int(bare))
+                        self.assertEqual((report['decoded_access_units'], report['empty_edit_frames']), (2, 27))
+
+    def test_layout_and_element_limits(self):
+        for cicp, level in ((6, 11), (16, 12)):
+            with self.subTest(cicp=cicp, level=level):
+                self.decode(mhas(bytes([level]) + config(cicp)[1:], *frames(cicp)), reject=True)
+        # Dedicated LFE routed to BC, then a CPE routed to C/LFE.
+        for cicp, sequence, frequencies in [(4, 'PSF', (4, 5, 6, 1)), (6, 'PPP', (4, 5, 6, 7, 8, 9))]:
+            with self.subTest(cicp=cicp, sequence=sequence):
+                cfg = config(cicp, sequence=sequence)
+                aus = frames(cicp, sequence=sequence, frequencies=frequencies)
+                self.decode(mhas(cfg, *aus), reject=True)
+
+        # An unsupported tool on the first pair, followed by a plain pair.
+        cfg = bits(config(6))
+        self.decode(mhas(align(cfg[:47] + '1' + cfg[48:]), *frames(6)), reject=True)
+        # Same channel count and element order, different speaker identities.
+        self.decode(mhas(config(12), *frames(12)) + mhas(config(14), *frames(14)), reject=True)
+
+    def test_late_failure_discards_pcm(self):
+        cfg = config(19)
+        first, second = frames(19)
+        # The dependent entry needs every channel's arithmetic context.
+        self.decode(mhas(cfg, second), reject=True)
+        # Cut inside the LFE or final pair. Also test FAC on the very
+        # last channel and an extra byte after the final alignment.
+        bad_fac = align('0' + audio_bits(19, 1)[:-1] + '1')
+        for bad in (second[:14], second[:-1], bad_fac, second + b'\0'):
+            with self.subTest(size=len(bad)):
+                self.decode(mhas(cfg, first, bad), reject=True)
+
+
+if __name__ == '__main__':
+    TOOL = sys.argv.pop(1)
+    unittest.main()

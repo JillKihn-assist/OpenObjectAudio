@@ -159,13 +159,15 @@ bool skip_mps212(BitReader& bits, unsigned stereo) noexcept {
            (temporal_shape != 2 || bits.skip(1));
 }
 
-Error channel_config(BitReader& bits, bool pair, bool sbr, unsigned signals, unsigned free_in_group,
-                     bool& plain_pair) noexcept {
+Error channel_config(BitReader& bits, bool sbr, unsigned signals, unsigned free_in_group,
+                     MpeghChannelElement& element) noexcept {
+    const bool pair = element.type == MpeghChannelElement::Type::pair;
     bool enhanced;
     unsigned tools;
     if (!read(bits, 3, tools) || !flag(bits, enhanced) || (enhanced && !bits.skip(13 + unsigned(pair))))
         return "truncated MPEG-H core config";
     if (sbr && !skip_sbr(bits)) return "truncated MPEG-H SBR config";
+    element.plain = !tools && !enhanced && !sbr;
     if (!pair) return {};
     if (sbr) {
         unsigned stereo;
@@ -184,10 +186,11 @@ Error channel_config(BitReader& bits, bool pair, bool sbr, unsigned signals, uns
         if (!read(bits, static_cast<unsigned>(std::bit_width(signals - 1)), distance) ||
             distance + 3 > free_in_group)
             return "invalid MPEG-H shifted channel";
+        element.shift = distance + 1;
     }
     bool lpd{};
     if (!sbr && !flag(bits, lpd)) return "truncated MPEG-H LPD stereo flag";
-    plain_pair = signals == 2 && !tools && !enhanced && !sbr && !shift && !lpd;
+    element.plain &= !lpd;
     return {};
 }
 
@@ -216,10 +219,15 @@ Error read_elements(BitReader& bits, MpeghConfig& config, unsigned signals) {
             const unsigned width = type == 1 ? 2 : 1; // CPE, or single channel / LFE.
             if (covered + width > signals) return "MPEG-H elements exceed signal count";
             while (covered >= group_end) group_end += config.groups[++group].signals;
-            if (type != 2) {
-                const auto error = channel_config(bits, type == 1, config.frame_length_index >= 2,
-                                                  signals, group_end - covered, config.plain_channel_pair);
+            auto& element = config.channel_elements.emplace_back();
+            element.type = static_cast<MpeghChannelElement::Type>(type);
+            if (type == 2) {
+                element.plain = true;
+            } else {
+                const auto error = channel_config(bits, config.frame_length_index >= 2,
+                                                  signals, group_end - covered, element);
                 if (!error.empty()) return error;
+                config.plain_channel_pair = signals == 2 && type == 1 && element.plain;
             }
             covered += width;
         }

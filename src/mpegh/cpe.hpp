@@ -2,29 +2,33 @@
 #pragma once
 
 #include <ooa/bit_reader.hpp>
+#include <ooa/mpegh_stream.hpp>
 
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace ooa::mpegh {
 
-// 48 kHz FD channel pair with common or separate sine/KBD windows.
-// Each channel retains its own transform history (1024 or 8 x 128).
-// Only common windows carry M/S masks.
-class Cpe {
+// PCM slots for one element. Only a CPE has a second slot.
+struct FdElement {
+    MpeghChannelElement::Type type;
+    unsigned first, second{};
+};
+
+// One 48 kHz FD group, sharing the FFT plans across all signals.
+class FdChannels {
 public:
-    Cpe();
-    ~Cpe();
-    Cpe(Cpe&&) noexcept;
-    Cpe& operator=(Cpe&&) noexcept;
-
+    explicit FdChannels(std::vector<FdElement> elements);
+    ~FdChannels();
+    FdChannels(FdChannels&&) noexcept;
+    FdChannels& operator=(FdChannels&&) noexcept;
     void reset() noexcept;
-    // From core_mode[0] through the alignment bits. Start each sequence
-    // with an independent AU. Errors preserve the history and destination.
-    [[nodiscard]] std::string_view decode(BitReader bits, std::span<float, 2048> interleaved,
+    // From the first core element through AU alignment. Parse every
+    // spectrum before committing any overlap, arithmetic state or PCM.
+    [[nodiscard]] std::string_view decode(BitReader bits, std::span<float> interleaved,
                                           bool independent = true);
-
 private:
     struct State;
     std::unique_ptr<State> state_;

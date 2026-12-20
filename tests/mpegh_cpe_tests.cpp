@@ -12,7 +12,11 @@
 
 namespace {
 using ooa::BitReader;
-using ooa::mpegh::Cpe;
+using ooa::mpegh::FdChannels;
+using Kind = ooa::MpeghChannelElement::Type;
+
+FdChannels stereo() { return FdChannels({{Kind::pair, 0, 1}}); }
+
 using Pcm = std::array<float, 2048>;
 using Wave = std::array<double, 2048>;
 
@@ -79,12 +83,12 @@ void stereo_and_overlap() {
     };
     const auto left = wave({{0, 4, 156}, {1, -3, 156}, {6, 2, 154}, {7, 5, 154}, {11, -10, 159}, {26, 4, 163}});
     const auto right = wave({{0, 4, 156}, {1, -3, 156}, {11, -10, 159}, {22, -7, 163}, {23, 1, 163}, {26, -4, 163}});
-    Cpe initial;
+    auto initial = stereo();
     Pcm pcm;
     CHECK(initial.decode(payload(mixed), pcm).empty());
     compare(pcm, 0, left);
     compare(pcm, 1, right);
-    Cpe decoder(std::move(initial));
+    FdChannels decoder(std::move(initial));
     const auto saved = pcm;
     auto damaged = std::to_array(all);
     damaged.back() |= 1; // Nonzero alignment after the final FAC flag.
@@ -124,7 +128,7 @@ void dependent_history() {
     const auto right = wave({{1, -1, 164}, {2, 3, 164}, {5, -2, 164}, {11, 1, 164}});
     const auto next_left = wave({{0, -2, 164}, {2, 1, 164}, {8, 4, 164}, {11, 2, 164}});
     const auto next_right = wave({{0, 3, 158}, {4, 6, 158}, {7, -2, 158}, {9, 1, 158}});
-    Cpe decoder;
+    auto decoder = stereo();
     Pcm pcm;
     CHECK(decoder.decode(payload(first), pcm).empty());
     const auto initial = pcm;
@@ -174,7 +178,7 @@ void window_switching() {
     const auto short_r = wave({{131, -3, 156}, {898, 1, 159}}, Shape::shorts);
     const auto stop_l = wave({{1, 2, 180}}, Shape::stop);
     const auto stop_r = wave({{0, -1, 180}}, Shape::stop);
-    Cpe decoder;
+    auto decoder = stereo();
     Pcm pcm;
     CHECK(decoder.decode(payload(start), pcm).empty());
     compare(pcm, 0, start_l);
@@ -228,7 +232,7 @@ void kbd_and_tns_history() {
     // carries a filter, with compressed 3-bit coefficients (+1, -1).
     constexpr std::uint8_t before[]{0x98, 0x07, 0x06, 0xf0, 0x3a, 0x9a, 0x02, 0xc4, 0x97, 0xc0};
     constexpr std::uint8_t after[]{0x98, 0x07, 0x16, 0xf0, 0x3a, 0x9a, 0x02, 0xc4, 0x97, 0xc0};
-    Cpe decoder;
+    auto decoder = stereo();
     Pcm pcm;
     CHECK(decoder.decode(payload(kbd), pcm).empty());
     const auto cold = pcm;
@@ -295,7 +299,7 @@ void separate_history() {
         0x0a, 0x14, 0x18, 0xa7, 0x00, 0xcb, 0xe3, 0xff, 0x29, 0x48, 0x00, 0x14, 0x5a, 0x2c, 0xb9,
         0xc0
     };
-    Cpe baseline, retry;
+    auto baseline = stereo(), retry = stereo();
     Pcm expected, pcm;
     CHECK(baseline.decode(payload(au8), expected).empty());
     CHECK(retry.decode(payload(au8), pcm).empty());
@@ -314,6 +318,29 @@ void separate_history() {
     }
 }
 
+void late_element_failure() {
+    // fixtures/mpegh_bed.py frames(6), with nonzero centre and LFE.
+    constexpr std::uint8_t first[]{
+        0x88, 0x12, 0x2d, 0x00, 0xd9, 0xd6, 0x80, 0x5d, 0x9c, 0x16, 0x80, 0x40, 0x3a, 0xeb,
+        0x40, 0x08, 0x46, 0x04, 0x09, 0x16, 0x80, 0x78, 0x35, 0xa0, 0x1d, 0x8f, 0x60};
+    constexpr std::uint8_t next[]{
+        0x08, 0x12, 0x2e, 0x00, 0x56, 0x5c, 0x00, 0xd2, 0x2e, 0x00, 0x80, 0x2f,
+        0x2e, 0x00, 0x21, 0xb0, 0x81, 0x22, 0xe0, 0x06, 0x22, 0xe0, 0x06, 0xe8};
+    const std::vector<ooa::mpegh::FdElement> plan{
+        {Kind::pair, 0, 1}, {Kind::single, 2}, {Kind::lfe, 3}, {Kind::pair, 4, 5}};
+    FdChannels baseline(plan), retry(plan);
+    std::array<float, 6 * 1024> expected, actual;
+    CHECK(baseline.decode(payload(first), expected).empty());
+    CHECK(retry.decode(payload(first), actual).empty());
+    // Last pair missing part of its arithmetic word. Neither earlier
+    // channels' tails nor the caller's PCM may advance before the retry.
+    CHECK(!retry.decode(payload(std::span(next).first<23>()), actual, false).empty());
+    CHECK(actual == expected);
+    CHECK(baseline.decode(payload(next), expected, false).empty());
+    CHECK(retry.decode(payload(next), actual, false).empty());
+    CHECK(actual == expected);
+}
+
 void arithmetic_bounds() {
     // Eleven escapes, (8191, -8190), ARITH_STOP, empty right channel.
     constexpr std::uint8_t limit[]{
@@ -323,7 +350,7 @@ void arithmetic_bounds() {
     constexpr std::uint8_t beyond[]{
         0x88, 0x04, 0x00, 0x6c, 0, 0, 0, 0, 0x07, 0xe6, 0xdf, 0xf7, 0xe7, 0x80, 0,
     };
-    Cpe decoder;
+    auto decoder = stereo();
     Pcm pcm;
     CHECK(!decoder.decode(payload(beyond), pcm).empty());
     CHECK(decoder.decode(payload(limit), pcm).empty());
@@ -354,5 +381,6 @@ int main() {
     window_switching();
     kbd_and_tns_history();
     separate_history();
+    late_element_failure();
     arithmetic_bounds();
 }

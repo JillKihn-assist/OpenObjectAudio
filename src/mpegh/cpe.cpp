@@ -10,6 +10,7 @@
 #include <iterator>
 #include <numbers>
 #include <type_traits>
+#include <utility>
 
 extern "C" {
 #include <libavutil/mathematics.h>
@@ -54,7 +55,10 @@ struct ChannelHistory {
     bool kbd{};
     Context context{};
 };
-using History = std::array<ChannelHistory, 2>;
+struct Signal {
+    ChannelHistory history, pending;
+    Spectrum spectrum, overlap{};
+};
 
 struct Windows {
     unsigned length;
@@ -68,7 +72,7 @@ struct Windows {
 
 unsigned read(BitReader& bits, unsigned width) {
     std::uint64_t value;
-    if (!bits.read(width, value)) throw "truncated MPEG-H channel pair"sv;
+    if (!bits.read(width, value)) throw "truncated MPEG-H channel element"sv;
     return static_cast<unsigned>(value);
 }
 
@@ -313,8 +317,31 @@ Sequence transition(Sequence previous, Sequence code) {
     return code;
 }
 
-void pair(BitReader bits, bool independent, const History& previous, History& current,
-          std::array<Spectrum, 2>& spectra) {
+void read_signal(BitReader& bits, bool independent, Signal& s, Tns* tns, Windows& w,
+                 bool common, bool lfe = false) {
+    const auto gain = static_cast<int>(read(bits, 8));
+    if (!common) w = read_windows(bits);
+    if (lfe && w.code != Sequence::only_long) throw "invalid MPEG-H LFE window"sv;
+    s.pending.sequence = transition(s.history.sequence, w.code);
+    s.pending.kbd = w.kbd;
+    const auto prior_length = s.history.sequence == Sequence::eight_short ? short_n : n;
+    channel(bits, w, gain, independent, tns,
+            std::span(s.history.context).first(prior_length / 2),
+            std::span(s.pending.context).first(w.length / 2), s.spectrum);
+}
+
+// An LFE element has neither core_mode nor tns_data_present. A normal
+// single-channel element can also carry the signal for an LFE speaker.
+void single(BitReader& bits, bool independent, Signal& s, bool lfe) {
+    if (!lfe && read(bits, 1)) throw "unsupported MPEG-H time-domain core"sv;
+    const bool filter = !lfe && read(bits, 1);
+    Tns tns;
+    Windows w{};
+    read_signal(bits, independent, s, filter ? &tns : nullptr, w, false, lfe);
+    if (filter) tns.apply(w, s.spectrum);
+}
+
+void pair(BitReader& bits, bool independent, Signal& a, Signal& b) {
     if (read(bits, 2)) throw "unsupported MPEG-H time-domain core"sv;
     const bool tns_active = read(bits, 1);
     const bool common_window = read(bits, 1);
@@ -347,23 +374,13 @@ void pair(BitReader bits, bool independent, const History& previous, History& cu
             separate[read(bits, 1)] = true;
         }
     }
-    for (unsigned ch = 0; ch < 2; ++ch) {
-        const auto gain = static_cast<int>(read(bits, 8));
-        if (!common_window) windows[ch] = read_windows(bits);
-        const auto& w = windows[ch];
-        current[ch].sequence = transition(previous[ch].sequence, w.code);
-        current[ch].kbd = w.kbd;
-        const auto prior_length = previous[ch].sequence == Sequence::eight_short ? short_n : n;
-        channel(bits, w, gain, independent, separate[ch] ? &tns[ch] : nullptr,
-                std::span(previous[ch].context).first(prior_length / 2),
-                std::span(current[ch].context).first(w.length / 2), spectra[ch]);
-    }
-    if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
-        throw "invalid MPEG-H frame padding"sv;
-
+    read_signal(bits, independent, a, separate[0] ? &tns[0] : nullptr, windows[0], common_window);
+    read_signal(bits, independent, b, separate[1] ? &tns[1] : nullptr, windows[1], common_window);
+    auto& left = a.spectrum;
+    auto& right = b.spectrum;
     const auto filter = [&] {
-        for (unsigned ch = 0; ch < 2; ++ch)
-            tns[ch].apply(windows[ch], spectra[ch]);
+        tns[0].apply(windows[0], left);
+        tns[1].apply(windows[1], right);
     };
     // tns_on_lr orders filtering relative to M/S. With separate windows
     // there is no stereo transform, so both orders apply each filter once.
@@ -372,7 +389,6 @@ void pair(BitReader bits, bool independent, const History& previous, History& cu
         return;
     }
     if (tns_active && !tns_on_lr) filter();
-    auto& [left, right] = spectra;
     const auto& win = windows[0];
     for (unsigned w = 0; w < n / win.length; ++w) {
         const unsigned base = w * win.length;
@@ -470,55 +486,72 @@ struct Imdct {
 };
 } // namespace
 
-struct Cpe::State {
+struct FdChannels::State {
+    explicit State(std::vector<FdElement> plan) : elements(std::move(plan)) {
+        std::size_t count = elements.size();
+        for (const auto& e : elements) count += e.type == MpeghChannelElement::Type::pair;
+        signals.resize(count);
+    }
+
+    std::vector<FdElement> elements;
+    std::vector<Signal> signals; // Indexed by output slot, even for shifted pairs.
     Imdct<n> long_fft;
     Imdct<short_n> short_fft;
-    std::array<Spectrum, 2> spectrum, overlap{};
-    History history;
-
-    void synthesize(unsigned ch, const ChannelHistory& current, std::span<float, 2 * n> pcm) noexcept {
+    void synthesize(std::size_t ch, std::span<float> pcm) noexcept {
+        auto& s = signals[ch];
+        const auto& current = s.pending;
         // Only the first transform inherits the last AU's trailing shape.
         // On entry both slopes use the transmitted window_shape.
-        const bool head = history[ch].sequence == Sequence::initial ? current.kbd : history[ch].kbd;
+        const bool head = s.history.sequence == Sequence::initial ? current.kbd : s.history.kbd;
         const bool tail = current.kbd;
         std::array<double, 2 * n> block{};
         const auto sequence = current.sequence;
         if (sequence == Sequence::eight_short) {
             static const auto windows = Imdct<short_n>::make_windows();
             for (unsigned base = 0; base < n; base += short_n) {
-                short_fft.add(std::span(spectrum[ch]).subspan(base, short_n),
+                short_fft.add(std::span(s.spectrum).subspan(base, short_n),
                               std::span(block).subspan(flank + base, 2 * short_n),
                               windows[base ? tail : head], windows[tail]);
             }
         } else {
             static const auto windows = Imdct<n>::make_windows();
             static const auto transition = Imdct<n>::make_windows<short_n>();
-            long_fft.add(spectrum[ch], block, (short_head(sequence) ? transition : windows)[head],
+            long_fft.add(s.spectrum, block, (short_head(sequence) ? transition : windows)[head],
                          (short_tail(sequence) ? transition : windows)[tail]);
         }
         for (unsigned t = 0; t < n; ++t) {
-            pcm[2 * t + ch] = static_cast<float>(block[t] + overlap[ch][t]);
-            overlap[ch][t] = block[n + t];
+            pcm[signals.size() * t + ch] = static_cast<float>(block[t] + s.overlap[t]);
+            s.overlap[t] = block[n + t];
         }
+        s.history = current;
     }
 };
 
-Cpe::Cpe() : state_(std::make_unique<State>()) {}
-Cpe::~Cpe() = default;
-Cpe::Cpe(Cpe&&) noexcept = default;
-Cpe& Cpe::operator=(Cpe&&) noexcept = default;
+FdChannels::FdChannels(std::vector<FdElement> elements) : state_(std::make_unique<State>(std::move(elements))) {}
+FdChannels::~FdChannels() = default;
+FdChannels::FdChannels(FdChannels&&) noexcept = default;
+FdChannels& FdChannels::operator=(FdChannels&&) noexcept = default;
 
-void Cpe::reset() noexcept {
-    state_->overlap = {};
-    state_->history = {};
+void FdChannels::reset() noexcept {
+    for (auto& s : state_->signals) {
+        s.overlap = {};
+        s.history = {};
+    }
 }
 
-std::string_view Cpe::decode(BitReader bits, std::span<float, 2 * n> interleaved, bool independent) try {
-    History current;
-    pair(bits, independent, state_->history, current, state_->spectrum);
-    state_->synthesize(0, current[0], interleaved);
-    state_->synthesize(1, current[1], interleaved);
-    state_->history = current;
+std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved, bool independent) try {
+    auto& signals = state_->signals;
+    if (interleaved.size() != n * signals.size()) return "invalid MPEG-H PCM extent";
+    for (const auto& e : state_->elements) {
+        if (e.type == MpeghChannelElement::Type::pair)
+            pair(bits, independent, signals[e.first], signals[e.second]);
+        else
+            single(bits, independent, signals[e.first], e.type == MpeghChannelElement::Type::lfe);
+    }
+    if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
+        return "invalid MPEG-H frame padding";
+    for (std::size_t ch = 0; ch < signals.size(); ++ch)
+        state_->synthesize(ch, interleaved);
     return {};
 } catch (std::string_view error) {
     return error;

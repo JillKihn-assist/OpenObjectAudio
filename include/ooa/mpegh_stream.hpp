@@ -29,6 +29,13 @@ struct MpeghSignalGroup {
     std::optional<MpeghLayout> layout{}; // Channel override or SAOC downmix layout.
 };
 
+struct MpeghChannelElement {
+    enum class Type { single, pair, lfe };
+    Type type{};
+    unsigned shift{}; // Free slots skipped when assigning the second signal of a pair.
+    bool plain{}; // No extra core, SBR or LPD tools.
+};
+
 struct MpeghConfig {
     unsigned profile_level{}, sample_rate{}, frame_length_index{}, elements{};
     bool receiver_delay_compensation{};
@@ -37,6 +44,7 @@ struct MpeghConfig {
     std::vector<unsigned> element_extensions{}, config_extensions{}; // IDs in coded order.
     bool element_lengths{}, plain_channel_pair{}; // One CPE without additional core, SBR or LPD tools.
     std::size_t syntax_bits{}; // Before byte padding.
+    std::vector<MpeghChannelElement> channel_elements{}; // Coded order, excluding extensions.
 };
 
 struct MpeghGroup {

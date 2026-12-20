@@ -451,6 +451,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/mpegh_fd_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_windows COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_windows.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.mpegh_bed COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_bed.py" $<TARGET_FILE:ooa_streams>)
     endif()
     ooa_stream_test(mpegh_earcon ooa_mhas)
     foreach(suite IN ITEMS iec61937 truehd_mat dts_hd_burst)
