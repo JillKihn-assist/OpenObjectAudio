@@ -81,9 +81,9 @@ flowchart TD
 | `geometry` | 物理坐标、扬声器身份、布局验证、纯排列 | `core` | 不可变布局 |
 | `formats/eac3` | 同步帧、AU 分组、BSI、EMDF、OAMD/JOC payload 定界 | `core` | framing 缓冲、原生语法状态 |
 | `codecs/eac3` | 基础 E-AC-3 PCM、原始声道顺序、codec 延迟与增益状态 | `core`、选定 codec 后端 | codec 历史和输出队列 |
-| [MPEG-H FD](formats/mpegh-main.md) | 单声道对的频域算术解码、M/S、长短窗合成、预卷和逐帧裁剪 | MHAS、固定 FFmpeg 的只读频谱表、双精度 KISS FFT | 每轨配置、两路逐窗算术历史、合成重叠与样本时钟 |
+| [MPEG-H FD](formats/mpegh-main.md) | 单声道对的频域算术解码、M/S、TNS、正弦与 KBD 长短窗合成、预卷和逐帧裁剪 | MHAS、固定 FFmpeg 的只读频谱表、双精度 KISS FFT | 每轨配置、两路逐窗算术历史、合成重叠与样本时钟 |
 | [AC-4 ASF](formats/ac4.md#simpleasf-解码) | Part 1 单声道、立体声、5.0、5.1、7.0 和 7.1 频谱、噪声填充、变长窗合成与重采样 | AC-4 目录、ETSI 码表、双精度 KISS FFT | 每轨重叠历史、元数据配置、滤波前瞻及待交付 AU 的身份。C 宿主和码流工具复用解码器 |
-| [AC-4 A-JOC](formats/ac4-ajoc.md) | 静态下混、干声矩阵、逐对象合成和内嵌 OAMD 定时交付 | ASF 及可选的 Part 1、Part 2 码表和共用 QMF 滤波器组 |
+| [AC-4 A-JOC](formats/ac4-ajoc.md) | 静态下混、干湿声矩阵、逐对象合成和内嵌 OAMD 定时交付 | ASF、Part 1 与 Part 2 码表、QMF 滤波器组 | 各路保留预测、去相关和合成状态。LFE 独立通过滤波器组，预读期间的更新与 PCM 一起交付 |
 | [AC-4 直接对象](formats/ac4-oamd.md) | Part 2 单组对象波形、独立子流 OAMD、定时更新 | ASF 合成、对象元数据、可选 [Cartesian 场景消费](formats/ac4-scene.md) | 信号次序、属性历史与重采样预读同步。渲染端保留各信号的前后扬声器增益 |
 | DTS 分帧和原生扩展 | Core、ExSS、XLL、DTS-UHD 分帧，固定高度、单层或双层对象波形、位置与折叠系数 | 核心位读取器和格式字段 | 帧边界、预测历史、声道组 |
 | [DTS-UHD ACE](formats/dts-uhd.md) | 完整声道混合的 FTOC、声道掩码、流集与独立波形恢复 | 共享 MP4 索引、位读取器、TS 103 491 数值表、双精度 KISS FFT | 按流保存预测、合成与前瞻状态。宿主与码流工具共用声道绑定规则。宿主将前瞻中的 AU 位置与逐帧统计随对应 PCM 一起交付 |
@@ -114,7 +114,7 @@ DTS-HD 和 TrueHD 共享 [Matroska 与 MP4 时间轴](../src/cli/timed_audio.cpp
 
 DTS-UHD 的[宿主索引](../include/ooa/dts_seek.hpp)在完整访问单元边界同时保存解码与场景渲染状态。读取器负责逻辑块和对象预测，渲染器负责各对象的扬声器增益与双耳滤波历史。不可变布局在副本间共享，恢复后按需创建独立计算器。静态双耳检查点只保存有数据的完整声道块、当前未满块和待交付输出，按原环形缓冲位置恢复。文件读取与编辑时间轴由宿主管理。
 
-`ooa_transport_host` 通过独立的[传输 ABI](TRANSPORT_API.md)交付压缩载波，输入为已划分的访问单元。它与 `libooa` 各自持有句柄，调用方选择解码或原码封装。启用队列后，工作线程发布整批周期并回收缓冲，单一消费线程按载波帧复制已发布的数据。`ooa_hdmi` 负责平台查询，独立静态库 [OOA::coreaudio_ac3](formats/hdmi.md#macos-ac-3-输出适配器) 和 [OOA::wasapi](formats/wasapi.md) 由宿主按需链接。离线载波检查与描述符生成可独立运行。
+`ooa_transport_host` 通过独立的[传输 ABI](TRANSPORT_API.md)交付压缩载波，输入为已划分的访问单元。它与 `libooa` 各自持有句柄，调用方选择解码或原码封装。启用队列后，工作线程发布整批周期并回收缓冲，单一消费线程按载波帧复制已发布的数据。`ooa_hdmi` 负责平台查询，独立静态库 [OOA::coreaudio_ac3](formats/hdmi.md#macos-iec-输出适配器) 和 [OOA::wasapi](formats/wasapi.md) 由宿主按需链接。离线载波检查与描述符生成可独立运行。
 
 ### 3.1 JOC 的首条处理路径
 
