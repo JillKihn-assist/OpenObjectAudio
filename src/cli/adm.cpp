@@ -66,7 +66,7 @@ object adm_diagnostic(const ooa_adm_diagnostic &d) {
     throw std::runtime_error(std::string(operation) + ": " + diagnostic.message);
 }
 
-ooa::AdmCatalogue read_catalogue(const AdmRequest &request) {
+ooa::AdmCatalogue read_catalogue(const ooa_api_v1 &api, const AdmRequest &request) {
     auto carrier = ooa::AdmXmlCarrier::none;
     switch (request.xml_selection) {
     case OOA_ADM_SELECT_AXML: carrier = ooa::AdmXmlCarrier::axml; break;
@@ -74,7 +74,9 @@ ooa::AdmCatalogue read_catalogue(const AdmRequest &request) {
     case OOA_ADM_SELECT_SXML: carrier = ooa::AdmXmlCarrier::sxml; break;
     }
     try {
-        return ooa::AdmReader::read_catalogue(request.input, {}, carrier);
+        auto catalogue = ooa::AdmReader::read_catalogue(request.input, {}, carrier, request.transport_id);
+        if (api.abi_minor < 52) catalogue.transport_id.reset();
+        return catalogue;
     } catch (const ooa::AdmReaderError &error) {
         ooa_adm_diagnostic diagnostic{};
         ooa::adm_detail::copy_diagnostic(diagnostic, error.diagnostic());
@@ -97,21 +99,43 @@ ooa_status OOA_CALL read_at(void *context, uint64_t offset, uint8_t *dst, uint64
     return file && uint64_t(file.gcount()) == size ? OOA_OK : OOA_IO_ERROR;
 }
 
+ooa_adm_input open_adm_input(std::ifstream &file, const std::string &path) {
+    file.open(fs::path(path), std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open " + path);
+    std::error_code ec;
+    const auto bytes = fs::file_size(path, ec);
+    if (ec) throw std::runtime_error("cannot size " + path);
+    auto input = sized<ooa_adm_input>();
+    input.context = &file;
+    input.read_at = read_at;
+    input.byte_count = bytes;
+    return input;
+}
+
+ooa_status OOA_CALL emit_transport(void *, const char *id, const char *name, uint32_t tracks, uint32_t uids) noexcept {
+    try {
+        emit(std::cout, {{"type", "transport"}, {"format", "adm"}, {"id", id}, {"name", text(name)},
+                         {"track_count", tracks}, {"uid_count", uids}});
+        return OOA_OK;
+    } catch (const std::bad_alloc &) {
+        return OOA_OUT_OF_MEMORY;
+    } catch (...) {
+        return OOA_IO_ERROR;
+    }
+}
+
 // One opened programme: its reader, metadata handle and the file it reads.
 class Reader {
   public:
     Reader(const ooa_api_v1 &api, const AdmRequest &request, const std::optional<std::string> &programme)
-        : api_(api), file_(fs::path(request.input), std::ios::binary) {
-        if (!file_) throw std::runtime_error("cannot open " + request.input);
-        std::error_code ec;
-        const auto bytes = fs::file_size(request.input, ec);
-        if (ec) throw std::runtime_error("cannot size " + request.input);
-        auto input = sized<ooa_adm_input>();
-        input.context = &file_;
-        input.read_at = read_at;
-        input.byte_count = bytes;
+        : api_(api) {
+        const auto input = open_adm_input(file_, request.input);
         auto config = sized<ooa_adm_config>();
         config.required_flags = request.xml_selection;
+        if (request.transport_id) {
+            config.required_flags |= OOA_ADM_SELECT_TRANSPORT;
+            config.transport_id = request.transport_id->c_str();
+        }
         config.programme_id = programme ? programme->c_str() : nullptr;
         config.epoch = 1;
         std::vector<const char *> chosen;
@@ -198,6 +222,8 @@ object input_row(const ooa_adm_metadata_view &v, const AdmRequest &request, cons
             {"xml_carrier", v.xml_carrier < std::size(carriers) ? text(carriers[v.xml_carrier]) : value(nullptr)},
             {"xml_compressed", bool(v.xml_compressed)},
             {"serial_documents", v.serial_documents},
+            {"transport_id", v.written_size >= offsetof(ooa_adm_metadata_view, transport_id) + sizeof(v.transport_id)
+                                 ? text(v.transport_id) : value(nullptr)},
             {"diffuse", bool(v.diffuse)},
             {"byte_coordinates", "file"},
             {"export_extent", v.diffuse || request.target == "binaural" ? "readable_frames_then_renderer_tail"
@@ -575,10 +601,19 @@ bool adm_wave(const fs::path &path) {
 }
 
 #ifdef OOA_CLI_ADM
+void adm_transports(const ooa_api_v1 &api, const AdmRequest &request) {
+    std::ifstream file;
+    const auto input = open_adm_input(file, request.input);
+    auto diagnostic = sized<ooa_adm_diagnostic>();
+    if (api.adm_file_transports(&input, nullptr, emit_transport, nullptr, &diagnostic) != OOA_OK)
+        fail_adm(diagnostic, "adm_file_transports");
+}
+
 void adm_programmes(const ooa_api_v1 &api, const AdmRequest &request) {
-    const auto catalogue = read_catalogue(request);
+    const auto catalogue = read_catalogue(api, request);
     const auto describe = [&](const std::optional<std::string> &id, object row) {
         row["default"] = id == catalogue.default_programme;
+        row["transport_id"] = text(catalogue.transport_id);
         // Each programme is opened as render or inspect would open it.
         Reader selected(api, request, id);
         const bool readable = selected.opened();
@@ -600,7 +635,7 @@ void adm_programmes(const ooa_api_v1 &api, const AdmRequest &request) {
 }
 
 void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request) {
-    const auto catalogue = read_catalogue(request);
+    const auto catalogue = read_catalogue(api, request);
     // Each physical track with the bindings that every readable programme makes to it.
     std::vector<array> bindings(catalogue.channels);
     array unreadable;
@@ -608,6 +643,7 @@ void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request) {
         Reader selected(api, request, programme);
         if (!selected.opened()) {
             unreadable.push_back(object{{"type", "programme_unreadable"}, {"format", "adm"},
+                                        {"transport_id", text(catalogue.transport_id)},
                                         {"programme", text(programme)},
                                         {"diagnostic", adm_diagnostic(selected.diagnostic())}});
             return;
@@ -628,6 +664,7 @@ void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request) {
     for (uint32_t i = 0; i < catalogue.channels; ++i)
         emit(std::cout, {{"type", "track"},
                          {"format", "adm"},
+                         {"transport_id", text(catalogue.transport_id)},
                          {"track", i + 1},
                          {"codec", "pcm"},
                          {"bits_per_sample", catalogue.bits_per_sample},

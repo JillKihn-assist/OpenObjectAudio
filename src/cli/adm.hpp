@@ -15,10 +15,12 @@ struct AdmRequest {
     std::vector<std::string> complementary;
     std::string binaural_filters; // Empty for the default.
     uint32_t xml_selection{}; // OOA_ADM_SELECT_* or zero for the reader's default.
+    std::optional<std::string> transport_id; // SXML transportTrackFormat.
 };
 // Whether a RIFF, RF64 or BW64 WAVE file carries ADM metadata: an axml, bxml,
 // sxml or chna chunk. A plain WAVE file has none and stays with the container path.
 bool adm_wave(const std::filesystem::path &path);
+void adm_transports(const ooa_api_v1 &api, const AdmRequest &request);
 void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request);
 void adm_programmes(const ooa_api_v1 &api, const AdmRequest &request);
 void adm_consume(const ooa_api_v1 &api, const AdmRequest &request);

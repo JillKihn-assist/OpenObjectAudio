@@ -16,6 +16,7 @@ import sys
 from typing import TYPE_CHECKING, Iterable, Iterator
 
 if TYPE_CHECKING:
+    from .adm import AdmTransport
     from .dts import UhdAdjustment
 
 __all__ = ["Library", "Decoder", "StreamConfig", "Frame", "Speaker", "Error", "CapabilityError",
@@ -234,7 +235,8 @@ TABLE = [
     ("adm_serial_push", (I32, P, P, U64, P, P), 50), ("adm_serial_read", (I32, P, P, U32, P, P), 50),
     ("adm_serial_remaining", (I32, P, P), 50), ("adm_serial_reset", (I32, P), 50),
     ("adm_serial_metadata", (I32, P, P), 50), ("adm_serial_change", (I32, P, U64, P, P), 50),
-    ("adm_serial_chunk_element", (I32, P, U64, P), 50)]
+    ("adm_serial_chunk_element", (I32, P, U64, P), 50),
+    ("adm_file_transports", (I32, P, P, P, P, P), 52)]
 
 
 class Table(C.Structure):
@@ -667,6 +669,10 @@ class Library:
         """Whether the file reader decodes serial ADM in BW64 SXML."""
         return self.abi >= (1, 51) and bool(self._capability(FEATURES.index("adm_read")).supported)
 
+    def can_read_adm_transports(self) -> bool:
+        """Whether the file reader can list and select SXML transport mappings."""
+        return self.abi >= (1, 52) and "adm_file_transports" in self._calls and self.can_read_adm_sxml()
+
     def can_read_adm_xml_gzip(self) -> bool:
         """Whether compressed BXML and SXML payloads can be read."""
         return self.abi >= (1, 51) and bool(
@@ -709,6 +715,7 @@ class Library:
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
                 "adm_serial_read": self.can_read_adm_serial(),
                 "adm_sxml": self.can_read_adm_sxml(),
+                "adm_transports": self.can_read_adm_transports(),
                 "adm_xml_gzip": self.can_read_adm_xml_gzip(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
@@ -830,14 +837,20 @@ class Library:
                          uhd_scale=uhd_scale, uhd_presentation=uhd_presentation, uhd_new_points=uhd_new_points,
                          uhd_bed_order=uhd_bed_order, uhd_adjustments=uhd_adjustments)
 
+    def adm_transports(self, source) -> tuple[AdmTransport, ...]:
+        """List the first SXML frame's transport declarations in document order (ABI 1.52)."""
+        from .adm import adm_transports
+        return adm_transports(self, source)
+
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=(),
-                   xml_carrier: str | None = None):
+                   xml_carrier: str | None = None, transport_id: str | None = None):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary
         file). ABI 1.51 accepts xml_carrier="axml", "bxml" or "sxml" to select a
-        specific metadata chunk. See ooa.adm.AdmReader."""
+        specific metadata chunk. ABI 1.52 accepts transport_id to select an SXML
+        mapping. See ooa.adm.AdmReader."""
         from .adm import AdmReader
         return AdmReader(self, source, programme=programme, epoch=epoch, complementary_objects=complementary_objects,
-                         xml_carrier=xml_carrier)
+                         xml_carrier=xml_carrier, transport_id=transport_id)
 
     def adm_serial_reader(self, *, sample_rate: int, channels: int, programme: str | None = None,
                           transport_id: str | None = None, epoch: int = 0):

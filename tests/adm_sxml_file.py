@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
 
-from fixtures.adm_sxml import sample, wave
+from fixtures.adm_sxml import multi_transport, sample, wave
 
 
 def azimuth(metadata):
@@ -24,6 +24,7 @@ class AdmFileTests(unittest.TestCase):
     def test_file_capabilities(self):
         report = self.library.capability_report()
         self.assertTrue(self.library.can_read_adm_sxml() and report["adm_sxml"])
+        self.assertTrue(self.library.can_read_adm_transports() and report["adm_transports"])
         self.assertEqual((self.library.can_read_adm_xml_gzip(), report["adm_xml_gzip"]), (self.gzip, self.gzip))
 
     def check_frame(self, frame, binding, start, epoch):
@@ -36,7 +37,7 @@ class AdmFileTests(unittest.TestCase):
         self.assertEqual((element.id, element.signal_ids, frame.signal_ids),
                          (binding.element_id, (binding.signal_id,), (binding.signal_id,)))
         track = binding.physical_track
-        angle = (30, -30, 0)[start // 48] if track == 2 else 30
+        angle = (30, -30, 0)[start // 48] if binding.track_uid == "ATU_00000001" else 30
         self.assertEqual((update.kind, update.element_id, update.last.position),
                          ("adm_polar", element.id, (angle, 0, 1)))
         self.assertEqual(list(frame.plane(binding.signal_id)), [sample(track, i) for i in range(start, end)])
@@ -46,6 +47,7 @@ class AdmFileTests(unittest.TestCase):
             meta = reader.metadata
             self.assertEqual((meta.xml_carrier, meta.serial, meta.serial_documents, meta.xml_compressed),
                              (carrier, bool(documents), documents, compressed))
+            self.assertEqual(meta.transport_id, "TP_0001" if documents else None)
             self.assertEqual((meta.sample_rate, meta.channels, meta.source_frames, meta.readable_frames),
                              (48000, 2, 144, 144))
             self.assertEqual((meta.sample_format, meta.bits_per_sample, meta.valid_bits_per_sample),
@@ -81,6 +83,204 @@ class AdmFileTests(unittest.TestCase):
     def test_divided_frames_and_optional_tables(self):
         self.check_programme(wave(divided=True), 24, "APR_1001", documents=4)
         self.check_programme(wave(chna=False, alignment=False), 24, "APR_1002", chna=False)
+
+    def test_transport_directory_uses_opening_header(self):
+        # The damaged second frame only matters when opening a presentation.
+        data = multi_transport(static="axml").replace(b"FF_00000002", b"FF_0000000Z")
+        pcm = data.index(b"data") + 8
+
+        class HeadersOnly(io.BytesIO):
+            def read(self, size=-1):
+                if self.tell() < pcm + 144 * 6 and self.tell() + size > pcm:
+                    raise OSError("transport discovery read PCM")
+                return super().read(size)
+
+        stream = HeadersOnly(data)
+        stream.seek(17)
+        mappings = self.library.adm_transports(stream)
+        self.assertFalse(stream.closed)
+        stream.close()
+        self.assertEqual(mappings, (ooa.adm.AdmTransport("TP_0002", "Alternate", 2, 2),
+                                    ooa.adm.AdmTransport("TP_0001", "Main", 2, 2)))
+        self.rejected(data, stage="xml", transport_id=mappings[0].id)
+
+        def one_uid(xml):
+            unused = b"<audioTrackUIDRef>ATU_00000002</audioTrackUIDRef></audioTrack>"
+            return xml.replace(b'numIDs="2"', b'numIDs="1"').replace(unused, b"</audioTrack>")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "single.wav"
+            path.write_bytes(wave(edit_xml=one_uid))
+            single, = self.library.adm_transports(path)
+        self.assertEqual(single, ooa.adm.AdmTransport("TP_0001", None, 2, 1))
+        with self.assertRaises(ooa.Error) as error:
+            self.library.adm_transports(wave(carrier="axml"))
+        self.assertEqual((error.exception.status_name, error.exception.diagnostic["stage"]),
+                         ("unsupported", "container"))
+
+    def test_source_snapshot_survives_caller_mutation(self):
+        for sliced in (False, True):
+            data = bytearray(multi_transport())
+            if sliced:
+                data = bytearray(b"prefix") + data + b"suffix"
+            source = memoryview(data)[6:-6] if sliced else data
+            with self.library.adm_reader(source, transport_id="TP_0002") as reader:
+                data[:] = bytes(len(data))
+                reader.seek(97)
+                self.assertEqual(reader.read(2).planes[0].tolist(), [sample(1, 97), sample(1, 98)])
+
+    def test_transport_selection_and_seek(self):
+        for divided in (False, True):
+            data = multi_transport(divided=divided, static="axml", compressed=divided and self.gzip)
+            alternate, main = self.library.adm_transports(data)
+            for transport, programme, track, carrier in (
+                    (main, "APR_1001", 2, "sxml"), (alternate, "APR_1001", 1, None), (alternate, "APR_1002", 2, None)):
+                with self.subTest(divided=divided, transport=transport.id, programme=programme):
+                    with self.library.adm_reader(data, transport_id=transport.id, programme=programme,
+                                                 xml_carrier=carrier) as reader:
+                        meta = reader.metadata
+                        binding, = meta.bindings
+                        self.assertEqual((meta.xml_carrier, meta.transport_id, meta.selected_programme),
+                                         ("sxml", transport.id, programme))
+                        self.assertEqual((binding.track_uid, binding.physical_track, binding.chna_row),
+                                         ("ATU_0000000" + programme[-1], track, None))
+                        for start in (0, 48, 96):
+                            self.check_frame(reader.read(), binding, start, 0)
+                            self.assertEqual(reader.current_metadata.transport_id, transport.id)
+                        last = reader.current_metadata
+                        for epoch, start in enumerate((51, 3, 112), 1):
+                            reader.seek(start)
+                            current = reader.current_metadata
+                            self.assertEqual((current.transport_id, current.bindings, current.serial_document),
+                                             (transport.id, (binding,), meta.serial_document + start // 48))
+                            self.check_frame(reader.read(4), binding, start, epoch)
+                    self.assertEqual((meta.transport_id, azimuth(meta), last.transport_id, azimuth(last)),
+                                     (transport.id, 30, transport.id, 0))
+
+    def test_transport_selection_and_binding_failures(self):
+        data = multi_transport()
+        self.rejected(data, "unsupported", "xml")
+        self.rejected(data, "not_found", "binding", transport_id="TP_9999")
+        self.rejected(multi_transport(chna=True), stage="binding", transport_id="TP_0002")
+        changed = data.rsplit(b"TP_0002", 1)
+        self.rejected(b"TP_0003".join(changed), "not_found", "binding", transport_id="TP_0002")
+
+        def omit_transport(xml):
+            start = xml.find(b"<transportTrackFormat ")
+            return xml if start < 0 else xml[:start] + xml[xml.index(b"</frameHeader>"):]
+
+        chna = wave(edit_xml=omit_transport)
+        self.assertEqual(self.library.adm_transports(chna), ())
+        with self.library.adm_reader(chna) as reader:
+            self.assertIsNone(reader.metadata.transport_id)
+            self.assertEqual(reader.metadata.bindings[0].physical_track, 2)
+        self.rejected(chna, "not_found", "binding", transport_id="TP_0001")
+
+    def test_divided_frame_uses_last_declared_interfaces(self):
+        from fixtures.adm_sxml import _document
+
+        first, last = (_document(24, 0, i) for i in (1, 2))
+        start = first.index(b"<transportTrackFormat ")
+        mapping = first[start:first.index(b"</frameHeader>")].replace(b"TP_0001", b"TP_0002")
+        last = last.replace(b"</frameHeader>", mapping + b"</frameHeader>")
+        data = wave(chna=False, divided=True, compressed=self.gzip,
+                    documents=[(0, first), (48, last)] + [
+                        (48, _document(24, i, 2)) for i in (1, 2)])
+        mapping, = self.library.adm_transports(data)
+        self.assertEqual(mapping.id, "TP_0002")
+        for choice in (None, mapping.id):
+            with self.library.adm_reader(data, transport_id=choice) as reader:
+                for pos in (0, 49, 106, 2):
+                    reader.seek(pos)
+                    self.assertEqual(reader.current_metadata.transport_id, mapping.id)
+                    self.assertEqual(reader.read(1).planes[0][0], sample(2, pos))
+        self.rejected(data, "not_found", "binding", transport_id="TP_0001")
+
+    def test_divided_transport_diagnostics_point_into_the_static_chunk(self):
+        def invalid_track(xml):
+            return xml.replace(b'trackID="1"', b'trackID="9"', 1)
+
+        for compressed in (False, True) if self.gzip else (False,):
+            data = multi_transport(divided=True, compressed=compressed, edit_xml=invalid_track)
+            error = self.rejected(data, stage="xml", transport_id="TP_0002")
+            offset = data.index(b"sxml") + 30 if compressed else data.index(b'<audioTrack trackID="9"')
+            self.assertEqual(error["byte"], offset)
+
+    def test_inherited_mapping_expires_on_complete_chunk_set(self):
+        from fixtures.adm_sxml import _document
+
+        full = (48, _document(24, 0))
+        middle = (48, _document(24, 1, 2))
+        final = (48, _document(24, 2, 2))
+        part = _document(24, 2, 1)
+        part = part[:part.index(b"<transportTrackFormat ")] + part[part.index(b"</frameHeader>"):]
+        with self.library.adm_reader(wave(chna=False, documents=[full, middle, final]),
+                                     transport_id="TP_0001") as reader:
+            reader.seek(97)
+            self.assertEqual(reader.current_metadata.transport_id, "TP_0001")
+            self.assertEqual(reader.read(1).planes[0][0], sample(2, 97))
+        complete = [full, middle, (0, part), final]
+        self.rejected(wave(chna=False, documents=complete), "not_found", "binding", transport_id="TP_0001")
+        with self.library.adm_reader(wave(documents=complete)) as reader:
+            reader.seek(97)
+            self.assertIsNone(reader.current_metadata.transport_id)
+            self.assertEqual(reader.read(1).planes[0][0], sample(2, 97))
+
+    def test_programmes_can_use_disjoint_transport_tracks(self):
+        def split(xml):
+            start = xml.find(b"<transportTrackFormat ")
+            if start < 0:
+                return xml
+            # Each programme needs its own interface. Both use track 1
+            # within that interface, so physical track numbers alone cannot bind them.
+            mappings = "".join(
+                f'<transportTrackFormat transportID="TP_000{n}"><audioTrack trackID="1">'
+                f'<audioTrackUIDRef>ATU_0000000{n}</audioTrackUIDRef></audioTrack></transportTrackFormat>'
+                for n in (1, 2))
+            return xml[:start] + mappings.encode() + xml[xml.index(b"</frameHeader>"):]
+
+        data = wave(chna=False, edit_xml=split)
+        self.assertEqual([(t.track_count, t.uid_count) for t in self.library.adm_transports(data)], [(1, 1), (1, 1)])
+        for n in (1, 2):
+            transport = f"TP_000{n}"
+            with self.library.adm_reader(data, transport_id=transport, programme=f"APR_100{n}") as reader:
+                self.assertEqual(reader.metadata.bindings[0].track_uid, f"ATU_0000000{n}")
+                self.assertEqual(sum(frame.sample_count for frame in reader), 144)
+            self.rejected(data, "binding_unresolved", "binding", transport_id=transport, programme=f"APR_100{3 - n}")
+
+    def test_transport_selection_requires_valid_id_and_negotiated_entry(self):
+        stream = io.BytesIO(wave())
+        for identifier, carrier in (("", None), (" \t", None), ("TP_0001\0x", None),
+                                    ("TP_0001", "axml"), ("TP_0001", "bxml")):
+            with self.subTest(identifier=identifier, carrier=carrier), self.assertRaises(ValueError):
+                self.library.adm_reader(stream, transport_id=identifier, xml_carrier=carrier)
+        with self.assertRaises(TypeError):
+            self.library.adm_reader(stream, transport_id=1)
+        for old in (True, False):
+            with self.subTest(old=old), patch.dict(self.library._calls), \
+                    patch.object(self.library, "abi", (1, 51) if old else self.library.abi):
+                if not old:
+                    self.library._calls.pop("adm_file_transports")
+                self.assertFalse(self.library.can_read_adm_transports())
+                self.assertFalse(self.library.capability_report()["adm_transports"])
+                with self.assertRaises(ooa.CapabilityError):
+                    self.library.adm_transports(stream)
+                with self.assertRaises(ooa.CapabilityError):
+                    self.library.adm_reader(stream, transport_id="TP_0001")
+                self.assertEqual(stream.tell(), 0)
+                with self.library.adm_reader(wave()) as reader:
+                    self.assertEqual(reader.read(1).planes[0][0], sample(2, 0))
+
+    def test_transport_callback_failures(self):
+        stream = io.BytesIO(multi_transport())
+        with patch.object(stream, "read", side_effect=OSError), self.assertRaises(ooa.Error) as error:
+            self.library.adm_transports(stream)
+        self.assertIsInstance(error.exception.__cause__, OSError)
+        self.assertEqual((error.exception.status_name, error.exception.diagnostic["byte"]), ("io_error", 0))
+        with patch("ooa.adm.AdmTransport", side_effect=MemoryError) as copy, self.assertRaises(MemoryError):
+            self.library.adm_transports(stream)
+        self.assertEqual(copy.call_count, 1)
+        self.assertEqual(len(self.library.adm_transports(stream)), 2)
 
     def test_source_precision(self):
         # The low bit of signed PCM24 and an out-of-range float must survive conversion.

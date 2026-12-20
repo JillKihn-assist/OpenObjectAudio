@@ -258,6 +258,10 @@ class FileConsumerTests(unittest.TestCase):
         self.assertTrue(loaded.is_absolute() and loaded.is_file(), loaded)
         self.assertEqual(report, normal)
 
+    def test_adm_capabilities(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        self.assertIs(caps["adm_transports"], caps["abi_minor"] >= 52 and caps["features"]["adm_read"])
+
     def test_dts_capabilities(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
         available = caps["abi_minor"] >= 8
@@ -2262,6 +2266,7 @@ class AdmFileTests(unittest.TestCase):
         cls.binaural = caps["features"]["scene_binaural"]
         cls.sxml = caps.get("adm_sxml", False)
         cls.gzip = caps.get("adm_xml_gzip", False)
+        cls.transports = caps["adm_transports"]
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -2467,6 +2472,96 @@ class AdmFileTests(unittest.TestCase):
         plain = self.work / "plain.wav"
         plain.write_bytes(pcm_wave(2, 4))
         self.run_cli("tracks", plain, "--adm-xml", "axml", code=2)
+
+    def test_adm_transports_list_declarations_before_binding(self):
+        from fixtures.adm_sxml import multi_transport, wave
+
+        path = self.work / "transports.wav"
+        path.write_bytes(wave())
+        if not self.transports:
+            self.run_cli("transports", path, code=1)
+            self.run_cli("inspect", path, "--adm-transport", "TP_0001", code=1)
+            return
+        only, = self.rows("transports", path)
+        self.assertEqual((only["id"], only["name"]), ("TP_0001", None))
+        self.assertEqual(self.rows("inspect", path)[0]["transport_id"], "TP_0001")
+
+        path.write_bytes(multi_transport(static="axml", chna=True))
+        self.assertEqual(self.rows("transports", path), [
+            dict(type="transport", format="adm", id="TP_0002", name="Alternate", track_count=2, uid_count=2),
+            dict(type="transport", format="adm", id="TP_0001", name="Main", track_count=2, uid_count=2)])
+        default = self.rows("inspect", path)[0]
+        self.assertEqual((default["xml_carrier"], default["transport_id"]), ("axml", None))
+        # Report the spelling in the selected header even when the query differs in case.
+        choice = ("--adm-transport", "tp_0001")
+        self.assertEqual(self.rows("programmes", path, *choice)[1]["name"], "Moving")
+        selected = self.rows("inspect", path, *choice)[0]
+        self.assertEqual((selected["xml_carrier"], selected["transport_id"]), ("sxml", "TP_0001"))
+        # The alternate order contradicts CHNA but remains visible in the header.
+        conflict = self.diagnostic(self.run_cli("inspect", path, "--adm-transport", "TP_0002", code=1))
+        self.assertEqual((conflict["stage"], conflict["status_name"]), ("binding", "corrupt"))
+
+        path.write_bytes(wave(carrier="axml"))
+        missing = self.diagnostic(self.run_cli("transports", path, code=1))
+        self.assertEqual((missing["operation"], missing["status_name"]), ("adm_file_transports", "unsupported"))
+        self.assertEqual(self.diagnostic(self.run_cli("inspect", path, *choice, code=1))["status_name"], "unsupported")
+
+    def test_adm_transport_selects_physical_pcm_across_serial_frames(self):
+        if not self.transports:
+            self.skipTest("requires SXML transport selection")
+        from fixtures.adm_sxml import multi_transport, sample
+
+        path = self.work / "multi.wav"
+        path.write_bytes(multi_transport(divided=True, compressed=self.gzip))
+        self.assertEqual([r["id"] for r in self.rows("transports", path)], ["TP_0002", "TP_0001"])
+        for identifier, track in (("TP_0002", 1), ("TP_0001", 2)):
+            with self.subTest(transport=identifier):
+                options = ("--adm-transport", identifier)
+                if track == 2:
+                    options += ("--adm-xml", "sxml")
+                programmes = self.rows("programmes", path, *options)
+                self.assertEqual([(p["id"], p["transport_id"], p["readable_frames"]) for p in programmes],
+                                 [("APR_1002", identifier, 144), ("APR_1001", identifier, 144)])
+                tracks = self.rows("tracks", path, *options)
+                self.assertEqual([(r["track"], r["transport_id"], r["bindings"][0]["programme"]) for r in tracks],
+                                 [(i, identifier, "APR_1001" if i == track else "APR_1002") for i in (1, 2)])
+                options += ("--programme", "APR_1001")
+                report = self.rows("inspect", path, *options)
+                self.assertEqual(report[0]["transport_id"], identifier)
+                binding, = [r for r in report if r["type"] == "binding"]
+                self.assertEqual((binding["track_uid"], binding["physical_track"]), ("ATU_00000001", track))
+                if self.renders:
+                    output = self.work / f"{identifier}.wav"
+                    self.run_cli("render", path, *options, "--target", "5.1", "-o", output)
+                    source = json.loads(Path(str(output) + ".jsonl").read_text().splitlines()[0])
+                    self.assertEqual(source["transport_id"], identifier)
+                    self.assertEqual(wave_planes(output), [[sample(track, i) if i // 48 == c else 0.0
+                                                            for i in range(144)] for c in range(6)])
+
+    def test_adm_transport_rejects_ambiguous_missing_and_incompatible_choices(self):
+        if not self.transports:
+            self.skipTest("requires SXML transport selection")
+        from fixtures.adm_sxml import multi_transport
+
+        path, output = self.work / "ambiguous.wav", self.work / "missing.wav"
+        path.write_bytes(multi_transport())
+        for command in ("programmes", "tracks", "inspect", "render"):
+            if command == "render" and not self.renders:
+                continue
+            with self.subTest(command=command):
+                options = ("--target", "5.1", "-o", output) if command == "render" else ()
+                ambiguous = self.diagnostic(self.run_cli(command, path, *options, code=1))
+                self.assertEqual((ambiguous["stage"], ambiguous["status_name"]), ("xml", "unsupported"))
+                missing = self.diagnostic(self.run_cli(command, path, *options, "--adm-transport", "TP_9999", code=1))
+                self.assertEqual((missing["stage"], missing["status_name"]), ("binding", "not_found"))
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+        self.run_cli("inspect", path, "--adm-transport", "", code=2)
+        for incompatible in (("--adm-xml", "axml"), ("--adm-xml", "bxml"), ("--stream", 0),
+                             ("--presentation", 0), ("--dts-uhd",)):
+            self.run_cli("inspect", path, "--adm-transport", "TP_0001", *incompatible, code=2)
+        self.run_cli("transports", path, "--adm-transport", "TP_0001", code=2)
+        path.write_bytes(pcm_wave(2, 4))
+        self.run_cli("tracks", path, "--adm-transport", "TP_0001", code=2)
 
     def test_inspect_reports_lengths_paths_and_exact_motion_times(self):
         rows = self.rows("inspect", self.work / "programmes.wav")

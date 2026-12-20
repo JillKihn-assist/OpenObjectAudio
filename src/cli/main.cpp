@@ -83,6 +83,7 @@ struct Options {
     bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_scene{};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     uint32_t adm_xml{};
+    std::optional<std::string> adm_transport;
     std::string binaural_filters;           // A named filter set; empty for the default.
 };
 void usage() {
@@ -93,6 +94,7 @@ void usage() {
                  "--assume-au-offset treats omitted TrueHD outer offsets as zero for known encoders.\n"
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
+                 "ooa transports ADM.wav\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa inspect INPUT.dts DTS_PROFILE [--stream N] [--presentation P] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dts DTS_PROFILE [--stream N] [--presentation P] --target LAYOUT "
@@ -176,6 +178,8 @@ void usage() {
                  "TrackUIDs, and --programme APR_ID selects an audioProgramme (default: the lowest numeric ID).\n"
                  "ADM programmes, tracks, inspect and render accept --adm-xml axml|bxml|sxml. The default uses\n"
                  "the first available carrier in that order. Explicit selection requires that carrier.\n"
+                 "transports lists the first SXML frame's transportTrackFormat entries. Use --adm-transport TP_ID\n"
+                 "with programmes, tracks, inspect or render to select a mapping and its SXML carrier.\n"
                  "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n"
                  "An ADM file renders to every LAYOUT of the list above, binaural at 48 kHz.\n"
                  "--binaural-filters NAME selects the filter set of a binaural render; capabilities lists them\n"
@@ -242,15 +246,17 @@ Options parse(int argc, char **argv) {
     const auto inspect = o.command == "inspect", decode = o.command == "decode", render = o.command == "render";
     const bool consume = inspect || decode || render;
     const bool catalogue = o.command == "programmes";
-    const bool has_input = consume || catalogue || o.command == "tracks";
+    const bool transports = o.command == "transports";
+    const bool has_input = consume || catalogue || o.command == "tracks" || transports;
     if (!has_input && o.command != "capabilities") throw po::error("unknown command");
     po::options_description flags("Options");
     if (o.command == "capabilities")
         flags.add_options()("library-path", po::bool_switch(&o.library_path), "show the loaded libooa path");
     if (has_input)
         flags.add_options()("input", po::value(&o.input)->required(), "local input file");
-    if (has_input && !decode)
-        flags.add_options()("adm-xml", po::value<std::string>(), "select ADM XML carrier");
+    if (has_input && !decode && !transports)
+        flags.add_options()("adm-xml", po::value<std::string>(), "select ADM XML carrier")(
+            "adm-transport", po::value<std::string>(), "select an SXML transportID");
     if (consume || catalogue)
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
     if (inspect || render) {
@@ -308,6 +314,14 @@ Options parse(int argc, char **argv) {
         else if (name == "bxml") o.adm_xml = OOA_ADM_SELECT_BXML;
         else if (name == "sxml") o.adm_xml = OOA_ADM_SELECT_SXML;
         else throw po::error("--adm-xml expects axml, bxml or sxml");
+    }
+    if (vars.count("adm-transport")) {
+        o.adm_transport = vars["adm-transport"].as<std::string>();
+        if (o.adm_transport->find_first_not_of(" \t\r\n") == std::string::npos)
+            throw po::error("--adm-transport requires a nonempty transportID");
+        if (o.adm_xml && o.adm_xml != OOA_ADM_SELECT_SXML)
+            throw po::error("--adm-transport requires the sxml carrier");
+        o.adm_xml = OOA_ADM_SELECT_SXML;
     }
     if (vars.count("dts-target-loudness")) {
         const auto target = vars["dts-target-loudness"].as<double>();
@@ -801,6 +815,11 @@ bool has_filter_catalogue(const ooa_api_v1 &api) {
     return api.written_size >= offsetof(ooa_api_v1, binaural_filters) + sizeof(api.binaural_filters) &&
            api.binaural_filters;
 }
+bool has_adm_transports(const ooa_api_v1 &api) {
+    return api.abi_minor >= 52 &&
+           api.written_size >= offsetof(ooa_api_v1, adm_file_transports) + sizeof(api.adm_file_transports) &&
+           api.adm_file_transports;
+}
 // The named filter sets of the library's binaural renderers; null without any.
 value binaural_filters(const ooa_api_v1 &api) {
     if (!has_filter_catalogue(api)) return nullptr;
@@ -935,6 +954,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
                      {"adm_sxml", api.abi_minor >= 51 && features.at("adm_read").as_bool()},
+                     {"adm_transports", has_adm_transports(api) && features.at("adm_read").as_bool()},
                      {"adm_xml_gzip", api.abi_minor >= 51 && supports(api, OOA_CAP_ADM_READ, OOA_ADM_XML_GZIP)},
                      {"adm_serial_read", api.abi_minor >= 50 && features.at("adm_read").as_bool() &&
                                          api.written_size >= offsetof(ooa_api_v1, adm_serial_chunk_element) +
@@ -1695,13 +1715,14 @@ int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource sourc
                                 options.stream, options.segment, options.overwrite, config}, source);
     return 0;
 }
-int run_adm(const Options &options) {
+int run_adm(const ooa_api_v1 &api, const Options &options) {
     if (options.presentation) throw po::error("--presentation selects an IAMF mix presentation; use --programme for ADM");
     if (options.stream) throw po::error("an ADM file has no container streams to select; use --programme for ADM");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an ADM file");
     if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
+    if ((options.command == "transports" || options.adm_transport) && !has_adm_transports(api))
+        throw std::runtime_error("transports and --adm-transport require libooa ABI 1.52 with adm_file_transports");
 #ifdef OOA_CLI_ADM
-    const auto api = load_api();
     if (!supports(api, OOA_CAP_ADM_READ))
         throw std::runtime_error("this libooa has no ADM reader (configure with OOA_ADM_PREFIX and OOA_BW64_PREFIX)");
     if (options.adm_xml && api.abi_minor < 51)
@@ -1713,8 +1734,11 @@ int run_adm(const Options &options) {
                                  "OOA_IAMF_PREFIX)");
     require_binaural_filters(api, options.binaural_filters);
     const AdmRequest request{options.command, options.input, options.output, options.target, options.programme_text,
-                             options.overwrite, options.complementary, options.binaural_filters, options.adm_xml};
-    if (options.command == "tracks")
+                             options.overwrite, options.complementary, options.binaural_filters, options.adm_xml,
+                             options.adm_transport};
+    if (options.command == "transports")
+        adm_transports(api, request);
+    else if (options.command == "tracks")
         adm_tracks(api, request);
     else if (options.command == "programmes")
         adm_programmes(api, request);
@@ -1736,19 +1760,23 @@ int main(int argc, char **argv) {
     try {
         auto options = parse(argc, argv);
         const auto api = load_api();
+        if (options.command == "transports") return run_adm(api, options);
         if (!options.input.empty()) {
             if (options.adm_xml) {
-                if (options.dts_scene || !adm_wave(options.input)) throw po::error("--adm-xml requires ADM input");
+                if (options.dts_scene || !adm_wave(options.input))
+                    throw po::error(options.adm_transport ? "--adm-transport requires ADM input"
+                                                         : "--adm-xml requires ADM input");
             } else if (auto result = dispatch_native(api, options)) return *result;
             reject_dts_options(options.dts);
-            const auto source = truehd_source(options.input, options.stream, options.command == "tracks",
-                                              supports(api, OOA_CAP_TRUEHD_DECODE));
+            const auto source = options.adm_xml ? TruehdSource::other
+                : truehd_source(options.input, options.stream, options.command == "tracks",
+                                supports(api, OOA_CAP_TRUEHD_DECODE));
             if (options.segment && source != TruehdSource::container)
                 throw po::error("--segment applies to Matroska TrueHD tracks");
             if (source != TruehdSource::other) return run_truehd(api, options, source);
             if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
         }
-        if (options.adm_xml || (!options.input.empty() && adm_wave(options.input))) return run_adm(options);
+        if (options.adm_xml || (!options.input.empty() && adm_wave(options.input))) return run_adm(api, options);
         if (!options.complementary.empty()) throw po::error("--complementary applies to ADM input");
         eac3_programme(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");

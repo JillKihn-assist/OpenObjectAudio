@@ -11,6 +11,7 @@ interleaved float32 PCM.
 from __future__ import annotations
 
 import ctypes as C
+from contextlib import closing
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -19,17 +20,19 @@ from typing import Iterator, Optional, Tuple
 
 from . import (END, I32, I64, OK, OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, STATUS_NAMES,
                sized, unsigned)
-from .scene import NativeFrame, SceneFrame
+from .scene import NativeFrame, SceneFrame, _has_field
 
-NOT_FOUND, IO_ERROR = -12, -13
+INVALID_STATE, NOT_FOUND, IO_ERROR = -3, -12, -13
 STAGES = ["container", "xml", "binding", "timeline", "reader"]
 XML_CARRIER_FLAGS = {"axml": 2, "bxml": 4, "sxml": 8}
+SELECT_TRANSPORT = 16
 SERIAL_TYPES = ("header", "full", "intermediate", "divided", "all")
 SERIAL_REFERENCES = ("total", "local")
 SERIAL_CHANGES = ("added", "changed", "extended", "expired")
 SERIAL_STATUSES = ("presented", "resynchronised", "waiting", "partial")
 NATIVE_FLOAT_FORMATS = ("f", "@f", "=f", "<f" if sys.byteorder == "little" else ">f")
 READ_AT = C.CFUNCTYPE(I32, P, U64, P, U64)
+TRANSPORT_CALLBACK = C.CFUNCTYPE(I32, P, C.c_char_p, C.c_char_p, U32, U32)
 
 
 class Input(C.Structure):
@@ -40,7 +43,7 @@ class Input(C.Structure):
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("programme_id", C.c_char_p), ("epoch", U64),
                 ("limits", P), ("complementary_objects", C.POINTER(C.c_char_p)),
-                ("complementary_object_count", U32), ("complementary_reserved", U32)]
+                ("complementary_object_count", U32), ("complementary_reserved", U32), ("transport_id", C.c_char_p)]
 
 
 class SerialConfig(C.Structure):
@@ -73,7 +76,8 @@ class MetadataView(C.Structure):
         ("element_count", U64), ("profile", C.c_char_p), ("selected_programme", C.c_char_p), ("axml", P),
         ("axml_bytes", U64), ("sample_format", U32), ("valid_bits_per_sample", U32), ("diffuse", U32),
         ("diffuse_reserved", U32), ("complementary_group_count", U64),
-        ("xml_carrier", U32), ("xml_compressed", U32), ("serial_documents", U64), ("serial_document", U64)]
+        ("xml_carrier", U32), ("xml_compressed", U32), ("serial_documents", U64), ("serial_document", U64),
+        ("transport_id", C.c_char_p)]
 
 
 class ProgrammeView(C.Structure):
@@ -109,6 +113,15 @@ class AdmProgramme:
     name: str
     start: Optional[str]  # As authored.
     end: Optional[str]
+
+
+@dataclass(frozen=True)
+class AdmTransport:
+    """One SXML transportTrackFormat declared in the opening frame header."""
+    id: str
+    name: Optional[str]
+    track_count: int
+    uid_count: int
 
 
 @dataclass(frozen=True)
@@ -159,6 +172,7 @@ class AdmMetadata:
     xml_compressed: bool = False
     serial_documents: int = 0
     serial_document: int = 0
+    transport_id: Optional[str] = None
 
     @property
     def serial(self) -> bool:
@@ -219,7 +233,10 @@ class _Source:
             self.file = self.owned = open(Path(source), "rb")
         elif isinstance(source, (bytes, bytearray, memoryview)):
             view = memoryview(source).cast("B")
-            self.buffer = (C.c_char * len(view)).from_buffer_copy(view) if len(view) else None
+            # c_char_p pins the bytes while read_at copies explicit lengths,
+            # including embedded zeros. Mutable buffers still need a snapshot.
+            self.buffer = C.c_char_p(source if isinstance(source, bytes) else bytes(view))
+            self.address = C.cast(self.buffer, P).value
             self.size = len(view)
             return
         elif hasattr(source, "seek") and hasattr(source, "read"):
@@ -232,12 +249,18 @@ class _Source:
             self.close()
             raise
 
+    def input(self) -> Input:
+        given = sized(Input)
+        given.read_at = READ_AT(self.read_at)
+        given.byte_count = self.size
+        return given
+
     def read_at(self, _context, offset: int, destination: int, size: int) -> int:
         try:
             if offset > self.size or size > self.size - offset:
                 return IO_ERROR
             if self.buffer is not None:
-                C.memmove(destination, C.addressof(self.buffer) + offset, size)
+                C.memmove(destination, self.address + offset, size)
                 return OK
             self.file.seek(offset)
             data = self.file.read(size)
@@ -250,9 +273,37 @@ class _Source:
             return IO_ERROR
 
     def close(self) -> None:
+        self.buffer = None
         if self.owned is not None:
             owned, self.owned = self.owned, None
             owned.close()
+
+
+def adm_transports(library, source) -> Tuple[AdmTransport, ...]:
+    """Copy the first SXML header's mappings without opening a programme."""
+    if not library.can_read_adm_transports():
+        raise CapabilityError("adm_transports")
+    result = []
+    callback_error = None
+
+    @TRANSPORT_CALLBACK
+    def collect(_context, identifier, name, track_count, uid_count):
+        nonlocal callback_error
+        try:
+            result.append(AdmTransport(_text(identifier), _text(name), track_count, uid_count))
+            return OK
+        except BaseException as error:
+            callback_error = error
+            return INVALID_STATE
+
+    with closing(_Source(source)) as src:
+        given, diagnostic = src.input(), sized(DiagnosticStruct)
+        status = library.call("adm_file_transports", C.byref(given), None, collect, None, C.byref(diagnostic))
+        if callback_error is not None:
+            raise callback_error
+        if status != OK:
+            raise Error("adm_file_transports", status, _diagnostic(diagnostic)) from src.error
+    return tuple(result)
 
 
 class AdmReader:
@@ -263,11 +314,16 @@ class AdmReader:
     the programmes, lengths, TrackUIDs, CHNA rows and object paths.
     With both static and serial ADM, the default is the static presentation.
     Set xml_carrier to "axml", "bxml" or "sxml" to require that chunk (ABI 1.51).
+    Set transport_id to select an SXML mapping from Library.adm_transports() (ABI 1.52).
     """
 
     def __init__(self, library, source, *, programme: Optional[str] = None, epoch: int = 0,
-                 complementary_objects: Tuple[str, ...] = (), xml_carrier: Optional[str] = None):
-        library.require("adm_read")
+                 complementary_objects: Tuple[str, ...] = (), xml_carrier: Optional[str] = None,
+                 transport_id: Optional[str] = None):
+        if transport_id is None:
+            library.require("adm_read")
+        elif not library.can_read_adm_transports():
+            raise CapabilityError("adm_transports")
         self.library = library
         self.epoch = unsigned("epoch", epoch, 64)
         if programme is not None and not isinstance(programme, str):
@@ -285,19 +341,23 @@ class AdmReader:
             if library.abi < (1, 51):
                 raise CapabilityError("adm_xml_carrier_selection")
             config.required_flags = XML_CARRIER_FLAGS[xml_carrier]
+        if transport_id is not None:
+            config.transport_id = _identifier("transport_id", transport_id)
+            if not transport_id.strip():
+                raise ValueError("transport_id must be nonempty")
+            if xml_carrier not in (None, "sxml"):
+                raise ValueError("transport_id requires SXML")
+            config.required_flags |= SELECT_TRANSPORT
         self._handle = P()
         self._source = _Source(source)
-        self._callback = READ_AT(self._source.read_at)  # Kept alive for the reader's lifetime.
-        given = sized(Input)
-        given.read_at = self._callback
-        given.byte_count = self._source.size
+        self._input = self._source.input()  # Keeps read_at alive for the reader's lifetime.
         config.programme_id = programme.encode("utf-8") if programme is not None else None
         config.epoch = self.epoch
         chosen = (C.c_char_p * max(len(complementary_objects), 1))(*[o.encode("utf-8") for o in complementary_objects])
         config.complementary_objects = C.cast(chosen, C.POINTER(C.c_char_p))
         config.complementary_object_count = len(complementary_objects)
         diagnostic = sized(DiagnosticStruct)
-        status = library.call("adm_reader_open", C.addressof(given), C.addressof(config), C.byref(self._handle),
+        status = library.call("adm_reader_open", C.addressof(self._input), C.addressof(config), C.byref(self._handle),
                               C.addressof(diagnostic))
         if status != OK:
             self._source.close()
@@ -452,7 +512,8 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
                        "float" if v.sample_format == 1 else "integer", v.valid_bits_per_sample or v.bits_per_sample,
                        bool(v.diffuse), tuple(groups),
                        (None, "axml", "bxml", "sxml", "serial")[v.xml_carrier],
-                       bool(v.xml_compressed), v.serial_documents, v.serial_document)
+                       bool(v.xml_compressed), v.serial_documents, v.serial_document,
+                       _text(v.transport_id) if _has_field(v, "transport_id") else None)
 
 
 def _identifier(name: str, value: Optional[str]) -> Optional[bytes]:
