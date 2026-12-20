@@ -87,7 +87,7 @@ IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染，
 
 ### 其他载体
 
-[TrueHD 离线工具](formats/truehd.md)提供部分 48 kHz 兼容呈现与第四呈现的 PCM，按源列区分床、ISF 与动态对象，核对内嵌和外部 OAMD 的槽位与时间，并按内嵌时间驱动扬声器及双耳渲染。C ABI 1.7 接收裸流，CLI 另处理 MKV 和 MP4。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。分帧边界见 [MHAS](formats/mpegh.md)、[AC-4](formats/ac4.md) 和 [DTS-UHD](formats/dts-uhd.md)。[mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) 可作为目标 PCM 的候选对照。
+[TrueHD 离线工具](formats/truehd.md)提供六档采样率的兼容呈现及 48 kHz 第四呈现的 PCM，按源列区分床、ISF 与动态对象，核对内嵌和外部 OAMD 的槽位与时间，并按内嵌时间驱动扬声器及双耳渲染。C ABI 1.7 接收裸流，CLI 另处理 MKV 和 MP4。MPEG-H 的公开 `mpeghdec` 接口目前以目标 PCM 和交互信息为主。分帧边界见 [MHAS](formats/mpegh.md)、[AC-4](formats/ac4.md) 和 [DTS-UHD](formats/dts-uhd.md)。[mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec/tree/r4.0.1) 可作为目标 PCM 的候选对照。
 
 [固定 7.1.4](formats/dts.md)只交付具名声道。[DTS-UHD XLL 路径](formats/dts-uhd-objects.md)按逻辑块和声道索引绑定声道床、点声源与声场，C ABI 1.8 可逐帧读取信号、位置、运动和增益，1.30 提供声场分量和默认节目类型，1.31 提供声道床顺序和布局混音，1.32 支持矩阵增益平滑，1.33 增加物理点矩阵，1.34 提供[扬声器吸附、排除与扩散](formats/dts-uhd-objects.md#增强点对象控制)，1.35 增加[画面联动与径向扩散](formats/dts-uhd-objects.md#画面联动与径向扩散)，1.36 提供[对象响度与交互控制](formats/dts-uhd-objects.md#对象响度与交互控制)，1.37 从 [XLL 分包](formats/dts-uhd-objects.md#呈现响度与动态范围参数)和 [ACE 内联数据](formats/dts-uhd.md#内联响度与动态范围参数)提取节目响度及动态范围参数，1.38 支持[目标响度与显式曲线压缩](formats/dts-uhd-objects.md#播放电平)，1.39 支持 [XLL 跨包预取](formats/dts-uhd-objects.md#峰值码率缓冲)。DTS:X Pro 的大布局处理、Neural:X 的上混、Virtual:X 的虚拟化以及 Headphone:X 和 Ultra 的设备体验各自需要独立的验收条件。OOA 以具体算法名和输出能力描述相应研究，品牌名称只用于区分技术范围。[DTS 技术说明](https://dts.com/dts-x/)
 

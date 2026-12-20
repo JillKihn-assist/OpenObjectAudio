@@ -313,14 +313,40 @@ struct Selection {
     unsigned last() const { return static_cast<unsigned>(std::bit_width(mask)) - 1; }
 };
 
+// Table 7: L/R, Ls/Rs and Tfl/Tfr each occupy two columns.
+unsigned six_channel_width(unsigned groups) {
+    return static_cast<unsigned>(std::popcount(groups) + std::popcount(groups & 0x19U));
+}
+
+// The horizontal layouts start with L/R. The next three bits independently
+// select C, LFE and Ls/Rs. Result views must outlive the decoder and its copies.
+std::span<const SpeakerRole> horizontal_bed(unsigned groups) {
+    using enum SpeakerRole;
+    static constexpr auto layouts = [] {
+        std::array<std::array<SpeakerRole, 6>, 8> rows{};
+        for (unsigned bits = 1; bits < 16; bits += 2) {
+            auto out = rows[bits >> 1].begin();
+            *out++ = front_left;
+            *out++ = front_right;
+            if (bits & 2) *out++ = centre;
+            if (bits & 4) *out++ = lfe;
+            if (bits & 8) {
+                *out++ = surround_left;
+                *out++ = surround_right;
+            }
+        }
+        return rows;
+    }();
+    if (!(groups & 1) || groups >= 16) throw Failure{"unsupported_layout"};
+    return std::span(layouts[groups >> 1]).first(six_channel_width(groups));
+}
+
 // The 8-channel presentation can be a copy, an independent substream, or
 // a combination. Select by dependency bits, not by physical substream count.
 Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
     using enum SpeakerRole;
     static constexpr SpeakerRole mono[]{centre};
     static constexpr SpeakerRole stereo[]{front_left, front_right};
-    static constexpr SpeakerRole surround[]{front_left, front_right, centre, lfe,
-                                             surround_left, surround_right};
     static constexpr SpeakerRole seven[]{front_left, front_right, centre, lfe,
                                           side_left, side_right, rear_left, rear_right};
     static constexpr SpeakerRole front_height[]{front_left, front_right, centre, lfe,
@@ -353,14 +379,12 @@ Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
         if (map.mono) return {index, mask, mono};
         return {index, mask, stereo};
     }
-    if (mask < 4 && map.six_channel_assignment == 0x0f) return {index, mask, surround};
-    if (mask >= 4) {
-        if (map.eight_channel_assignment == 0x4f && !map.top_side_assignment)
-            return {index, mask, seven};
-        if (map.eight_channel_assignment == 0x1f) {
-            if (map.top_side_assignment) return {index, mask, side_height};
-            return {index, mask, front_height};
-        }
+    if (mask < 4) return {index, mask, horizontal_bed(map.six_channel_assignment)};
+    if (map.eight_channel_assignment == 0x4f && !map.top_side_assignment)
+        return {index, mask, seven};
+    if (map.eight_channel_assignment == 0x1f) {
+        if (map.top_side_assignment) return {index, mask, side_height};
+        return {index, mask, front_height};
     }
     throw Failure{"unsupported_layout"};
 }
@@ -403,11 +427,9 @@ struct TruehdDecoder::State {
                 throw Failure{"unsupported_restart"};
             if (i == 0 && end != (map.mono ? 1U : 2U)) throw Failure{"inconsistent_layout"};
             if (i == 1 && (next.mask & 3) == map.masks[1]) {
-                // The same physical prefix also supplies the 6-channel presentation.
-                // Its L/R, Ls/Rs and Tfl/Tfr bits each contribute a pair (Table 7).
-                const auto groups = map.six_channel_assignment;
-                const auto width = std::popcount(groups) + std::popcount(groups & 0x19U);
-                if (end != static_cast<unsigned>(width)) throw Failure{"inconsistent_layout"};
+                // Table 7 note 2 limits the shared prefix even in a wider presentation.
+                const auto width = six_channel_width(map.six_channel_assignment);
+                if (width > 6 || end != width) throw Failure{"inconsistent_layout"};
             }
             if (i == 2 && fourth && (next.mask & 7) == map.masks[2]) {
                 // Check the shared prefix before appending 31EC columns. In

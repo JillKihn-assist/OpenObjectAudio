@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Self-authored FBA vectors for the two-substream 5.1 presentation."""
+"""Self-authored FBA vectors for two-substream compatibility presentations."""
 import subprocess
 import sys
 import tempfile
@@ -80,6 +80,17 @@ def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=()
     return int(bits, 2).to_bytes(len(bits) // 8, 'big')
 
 
+def horizontal(groups, row, mask=3, time=0):
+    """A six-channel presentation and its copy, sharing both or only the upper substream."""
+    base = bytearray(major('', mask << 4 | mask << 2, 0, 2)[:-2])
+    base[5:8] = (groups << 15 | groups).to_bytes(3, 'big')
+    header = base + word(polynomial_mod(int.from_bytes(base, 'big'), 0x1002d))
+    first = 2 if mask == 3 else 0
+    low = segment(0, row[:2] if first else (-1, -2), time=time)
+    high = segment(first, row[first:], sync=0x31eb, time=time)
+    return unit(header, [low, high], input_timing=(time - 40) % 65536)
+
+
 def rate_vector(code, size):
     """One full AU and one trimmed AU, with expected interleaved 5.1 samples."""
     # Eight seeds of +3, then a unit predictor across the AU boundary.
@@ -106,6 +117,32 @@ class TruehdMatrixTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn(reason, result.stderr)
             self.assertFalse(output.exists())
+
+    def test_horizontal_beds(self):
+        # Distinct values identify each role in the packed s24le output.
+        for groups, order in [(1, 'FL FR'), (3, 'FL FR FC'), (5, 'FL FR LFE'), (7, 'FL FR FC LFE'),
+                              (9, 'FL FR SL SR'), (11, 'FL FR FC SL SR'), (13, 'FL FR LFE SL SR'),
+                              (15, 'FL FR FC LFE SL SR')]:
+            row = tuple(('FL', 'FR', 'FC', 'LFE', 'SL', 'SR').index(role) + 1 for role in order.split())
+            pcm = b''.join(v.to_bytes(3, 'little') for v in row) * 40
+            for mask in ((2,) if groups == 1 else (2, 3)):
+                with self.subTest(groups=groups, mask=mask), tempfile.TemporaryDirectory() as tmp:
+                    source = Path(tmp) / 'bed.thd'
+                    output = source.with_suffix('.s24le')
+                    source.write_bytes(horizontal(groups, row, mask))
+                    summary = subprocess.check_output([EXE, source, output], text=True)
+                    self.assertEqual(summary.strip().split(', ')[-1], order)
+                    self.assertEqual(output.read_bytes(), pcm)
+
+    def test_invalid_horizontal_beds(self):
+        # Equal channel counts cannot hide a switch from centre to LFE.
+        row = (1, 2, 3)
+        self.reject(horizontal(3, row) + horizontal(5, row, time=40), 'layout_changed')
+        self.reject(horizontal(7, row), 'inconsistent_layout')
+        self.reject(horizontal(5, (*row, 4)), 'unsupported_restart')
+        # No L/R pair or non-horizontal groups in a six-channel presentation.
+        self.reject(horizontal(0x0a, row), 'unsupported_layout')
+        self.reject(horizontal(0x11, (*row, 4)), 'unsupported_layout')
 
     def test_invalid_layout_and_matrix(self):
         stereo = segment(0, (3, 4))

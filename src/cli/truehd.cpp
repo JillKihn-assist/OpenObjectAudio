@@ -38,7 +38,7 @@ TruehdSource truehd_source(const fs::path& path, std::optional<unsigned> stream,
 }
 
 namespace {
-json::array channels(const ooa_truehd_block& block, std::vector<uint32_t>& roles) {
+json::array channels(const ooa_truehd_block& block, std::vector<uint32_t>& wave_roles) {
     json::array items;
     for (uint32_t i = 0; i < block.channels; ++i) {
         if (block.slots) {
@@ -46,8 +46,14 @@ json::array channels(const ooa_truehd_block& block, std::vector<uint32_t>& roles
         } else if (block.speaker_roles) {
             auto s = sized<ooa_speaker>();
             s.role = block.speaker_roles[i];
-            roles.push_back(s.role);
             items.emplace_back(speaker(s));
+            // Compatibility Ls/Rs occupy the WAVE side pair. Render targets
+            // retain their own geometry and the sidecar keeps the ABI roles.
+            if (block.layout == OOA_TRUEHD_SIGNALS) {
+                if (s.role == OOA_SURROUND_LEFT) s.role = OOA_SIDE_LEFT;
+                if (s.role == OOA_SURROUND_RIGHT) s.role = OOA_SIDE_RIGHT;
+            }
+            wave_roles.push_back(s.role);
         } else {
             items.emplace_back(ear(i));
         }

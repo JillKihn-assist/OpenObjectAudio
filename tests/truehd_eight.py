@@ -12,11 +12,11 @@ from truehd_matrix import predictor, segment
 from truehd_probe import DYNAMIC, major, polynomial_mod, restart, unit, word
 
 
-def header(mask=7, assignment=0x4f, top_side=False, fourth=False, rate=0):
+def header(mask=7, assignment=0x4f, top_side=False, fourth=False, rate=0, *, six_assignment=0x0f):
     six = 2 if mask == 6 else 3
     info = mask << 4 | six << 2 | (0x80 if fourth else 0)
     base = bytearray(major(DYNAMIC if fourth else '', info, 3 if fourth else 0, 4 if fourth else 3, rate)[:-2])
-    base[6:8] = word(0x8000 | assignment)
+    base[5:8] = (six_assignment << 15 | assignment).to_bytes(3, 'big')
     base[10:12] = word(0x800 if top_side else 0)
     return base + word(polynomial_mod(int.from_bytes(base, 'big'), 0x1002d))
 
@@ -264,6 +264,17 @@ class EightChannelTests(unittest.TestCase):
         self.compare(data, pcm([(10, 20, 30, 40, 70, 80, 50, 60)] * 40), 2)
         self.compare(surround(6), pcm([(-1, -2)] * 40), 0)
         self.compare(surround(6), pcm([(10, 20, 30, 40, 50, 60)] * 40), 1)
+
+    def test_six_channel_prefix_limit(self):
+        # L/R, Ls/Rs and Tfl/Tfr fill all six slots. Adding C produces
+        # seven declared and coded columns even though the total stays eight.
+        def prefix(groups, width):
+            return unit(header(six_assignment=groups), [
+                segment(0, (1, 2)), segment(2, range(3, width + 1)),
+                segment(width, range(width + 1, 9), sync=0x31eb)])
+
+        self.compare(prefix(0x19, 6), pcm([(1, 2, 3, 4, 7, 8, 5, 6)] * 40), 2)
+        self.compare(prefix(0x1b, 7), None, 2, error='inconsistent_layout')
 
     def test_bad_ranges_and_unsupported_tools(self):
         self.compare(surround(lengths=(8, 8, 24)), None, error='too_many_blocks')

@@ -10,7 +10,8 @@ import unittest
 
 from truehd_fourth import THREE, evolution, fourth, matrix, minor
 from truehd_render import LAYOUTS, RAMP_64, RenderCase, points, timeline
-from truehd_matrix import rate_vector
+from truehd_matrix import horizontal, rate_vector, segment
+from truehd_probe import unit
 from truehd_render_clock import FRAMES, WRAP, stream
 
 
@@ -55,6 +56,23 @@ class SeekCase(RenderCase):
 
 
 class SeekTests(SeekCase):
+    def test_copied_surround_bed_across_wrap(self):
+        # Four restart intervals, starting 320 samples before clock wrap.
+        data = bytearray()
+        pcm = bytearray()
+        for au in range(32):
+            row = (au, -au, 40 + au, 80 + au, -80 - au)
+            clock = (65536 - 320 + 40 * au) % 65536
+            if au % 8 == 0:
+                data += horizontal(11, row, time=clock)
+            else:
+                data += unit(b'', [segment(0, row[:2], time=None), segment(2, row[2:], time=None)],
+                             input_timing=(clock - 40) % 65536)
+            pcm += struct.pack('<5f', *(v / 2**23 for v in row)) * 40
+        for index in ('1', '2'):
+            self.check_ranges(data, pcm, 5, [(1180, 100), (313, 56), (0, 47), (313, 56)],
+                              '--presentation', index, '--interval', '80', '--max-checkpoints', '4')
+
     @unittest.skipUnless('--measure' in sys.argv, 'optional 40.96 s random access comparison')
     def test_replay_cost(self):
         if not self.exe:

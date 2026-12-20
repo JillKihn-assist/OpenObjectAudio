@@ -193,16 +193,24 @@ build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headp
 
 默认模式对一、二、三条物理子流分别选择索引 0、1、2，要求该呈现引用末条子流。**四子流文件需显式选择呈现**。工具检查所有子流的外层结构，只解码所选掩码对应的音频块。请求索引 3 时，文件必须声明第四呈现。
 
-| 实际布局 | 物理子流掩码 | C++ 输出顺序 | s24le 文件顺序 |
-| --- | --- | --- | --- |
-| 单声道 | 1 | C | FC |
-| 立体声 | 1 | L R | FL FR |
-| 5.1(side) | 2、3 | L R C LFE Ls Rs | FL FR FC LFE SL SR |
-| 7.1 | 4、5、6、7 | L R C LFE Ls Rs Lb Rb | FL FR FC LFE BL BR SL SR |
-| 5.1.2 顶前 | 4、5、6、7 | L R C LFE Ls Rs Tfl Tfr | FL FR FC LFE SL SR TFL TFR |
-| 5.1.2 顶侧 | 4、5、6、7 | L R C LFE Ls Rs Tsl Tsr | FL FR FC LFE SL SR TSL TSR |
+物理子流掩码的低三位分别选择子流 0、1、2。掩码 1 读取单声道或立体声。掩码 2、3 使用标称 6 路呈现的声道组（表 7），支持以 L/R 为首的水平布局，位 1、2、3 分别加入 C、LFE、Ls/Rs。掩码 4 至 7 使用标称 8 路呈现的声道组（表 10–11）。`0x4f` 要求标志位 11 为零。`0x1f` 在该位为零时表示顶前，为一时表示顶侧。复制呈现须与来源声明相同的扬声器，重启头的列数须与声明相符。
 
-掩码从低位起对应子流 0、1、2。掩码 4 只使用子流 2，掩码 5 使用 0 和 2，掩码 6 使用 1 和 2，掩码 7 使用全部三条。按表 10–11，8 路声道掩码 `0x4f` 配合标志位 11 为零表示 7.1，`0x1f` 按该位区分顶前和顶侧。**7.1 的 C++ 结果沿用 OOA 的侧环绕在前顺序，裸文件按常用的后环绕在前顺序交织**。文件工具打印实际列名。
+| 实际布局 | 声道组 | C++ 和 WAVE 列序 | s24le 文件列序 | `decode --base` 的 `wave_mask` |
+| --- | --- | --- | --- | --- |
+| 单声道 | — | C | FC | 0 或 `0x004` |
+| 立体声 | — 或 `0x01` | L R | FL FR | 0 或 `0x003` |
+| 3.0 | `0x03` | L R C | FL FR FC | `0x007` |
+| 2.1 | `0x05` | L R LFE | FL FR LFE | `0x00b` |
+| 3.1 | `0x07` | L R C LFE | FL FR FC LFE | `0x00f` |
+| quad(side) | `0x09` | L R Ls Rs | FL FR SL SR | `0x603` |
+| 5.0(side) | `0x0b` | L R C Ls Rs | FL FR FC SL SR | `0x607` |
+| quad(side) + LFE | `0x0d` | L R LFE Ls Rs | FL FR LFE SL SR | `0x60b` |
+| 5.1(side) | `0x0f` | L R C LFE Ls Rs | FL FR FC LFE SL SR | `0x60f` |
+| 7.1 | `0x4f` | L R C LFE Ls Rs Lb Rb | FL FR FC LFE BL BR SL SR | 0 |
+| 5.1.2 顶前 | `0x1f` | L R C LFE Ls Rs Tfl Tfr | FL FR FC LFE SL SR TFL TFR | `0x560f` |
+| 5.1.2 顶侧 | `0x1f` | L R C LFE Ls Rs Tsl Tsr | FL FR FC LFE SL SR TSL TSR | 0 |
+
+表中“—”表示直接使用子流 0。单声道和立体声在 44.1、48 kHz 时记录零掩码，更高采样率使用表中的非零值。兼容呈现的 Ls/Rs 在 WAVE 中使用 SL/SR 位，JSONL 的 `channel_order` 保留 C ABI 角色。7.1 的侧环绕排在后环绕之前，顶侧 5.1.2 的 Tsl/Tsr 超出 32 位掩码范围，两者均以 `channel_order` 为准。`ooa_truehd_decode` 导出的 7.1 裸文件按后环绕在前的顺序交织。
 
 [`ooa_truehd_decode`](../../tools/truehd_decode.cpp) 只创建新文件，输出无文件头的 24 位小端交织 PCM。每个样本占三个字节，保持编码整数电平，跳过 DRC 和响度归一化。输入须在字节 0 对齐首个 AU，各重启点须保持选中呈现的列身份。解码出错时移除本次创建的部分输出。
 
@@ -279,7 +287,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 `--sweep` 以有理数计算插值预期值，覆盖 110 组系数与增量、32 组移位与旁路、12 组列置换，共 50,160 个声道样本。`--reference PATH` 可再调用外部对照工具。该工具读取唯一的裸流路径参数，显式解码索引 3，在标准输出写入按槽位交织的 s24le。实测对照使用下文固定的 truehd 0.9.0，要求返回数组中存在第四项。对照程序独立构建，仅用于测试。这些组合向量的覆盖范围与发行曲分开记录。
 
-[预测与生命周期](../../tests/truehd_decoder_tests.cpp)使用自写的单声道递增序列检查跨块预测、分块、选择性参数、重启、校验和尾部裁剪。[残差向量](../../tests/truehd_residual_tests.cpp)覆盖三套前缀码的全部 49 个有效符号。[矩阵向量](../../tests/truehd_matrix.py)以两条自写 5.1 码流验证跨子流依赖、分数系数、旁路位与非自逆声道置换。常规测试均可离线运行。
+[预测与生命周期](../../tests/truehd_decoder_tests.cpp)使用自写的单声道递增序列检查跨块预测、分块、选择性参数、重启、校验和尾部裁剪。[残差向量](../../tests/truehd_residual_tests.cpp)覆盖三套前缀码的全部 49 个有效符号。[双子流向量](../../tests/truehd_matrix.py)核对八种水平声道组的列序与 PCM，另测跨子流依赖、分数系数、旁路位与非自逆置换。[乱序读取](../../tests/truehd_seek.py)对 5.0(side) 呈现及其副本跨时钟回绕取样。常规测试均可离线运行。
 
 [八路测试](../../tests/truehd_eight.py)覆盖四种子流掩码、两块结构、跨列矩阵、非自逆置换、噪声依赖、检查字节、重启和等宽布局变化。手写四子流样本的第四段仅用于验证边界和显式选择。顶前与顶侧身份按格式标志及 C++ 角色核对。
 
@@ -287,7 +295,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 可选八路对照使用 FFmpeg 9.1 分别编码 5.1 和立体声，再把立体声压缩块移到第 6、7 列，沿用原有 FIR 参数和残差，重写第三子流的重启头、矩阵寻址和校验字段。噪声、定频、扫频三组各 1,920 帧。OOA 和 FFmpeg 分别读取组合后的 7.1 码流，46,080 个声道样本与原始信号一致。显式选择 0 和 1 另外核对前两路和前六路。商业编码器的兼容呈现另见下文合成场景。
 
-可选[逐样本对照](../../tests/truehd_pcm.py)先用 FFmpeg 编码和回读，确认编码往返保留原始信号，再让 OOA 解码相同文件并逐字节比较。使用 FFmpeg 9.1 在六档采样率与三种布局下各测 6 条流，覆盖静音、满幅脉冲、分声道正弦、相关 16 位信号、末 AU 仅 1 帧有效、长流时钟回绕。另从每条长流的第 61,440 帧重新起读。108 条完整流加 18 条重启片段共 4,767,642 个声道样本（包含重复检查的尾段），全部一致。此结果仅适用于上述向量和兼容呈现。
+可选[逐样本对照](../../tests/truehd_pcm.py)用 FFmpeg 9.1 编码自写 PCM，再用 FFmpeg 和 OOA 分别解码，与原始信号逐字节比较。六档采样率分别覆盖单声道、立体声、2.1、3.0、3.1、5.0(side)、5.1(side)。每种组合测试静音、满幅脉冲、分声道正弦、相关 16 位信号、末 AU 仅 1 帧有效、长流时钟回绕。另从每条长流的第 61,440 帧重新起读。252 条完整流与 42 条重启片段共 12,713,712 个声道样本（含重复检查的尾段），全部一致。
 
 [增量测试](../../tests/truehd_stream_tests.cpp)覆盖任意字节拆分、截断、EOF 与重置。[文件测试](../../tests/truehd_probe.py)用整数多项式长除法生成带校验的自写头部，覆盖四种子流组合、纯床、动态对象、混合场景、三种 ISF、槽位冲突、配置切换与时钟回绕。合成向量中的音频块仅用于定界。
 
@@ -297,7 +305,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 ```sh
 python3 -B tests/truehd_probe.py build/ooa_truehd_probe --ffmpeg
-python3 -B tests/truehd_pcm.py build/ooa_truehd_decode --channels 1 2 6
+python3 -B tests/truehd_pcm.py build/ooa_truehd_decode --channels 1 2 3 4 5 6
 python3 -B tests/truehd_eight.py build/ooa_truehd_decode --ffmpeg
 python3 -B tests/truehd_fourth.py build/ooa_truehd_decode build/ooa_truehd_probe --ffmpeg --sweep
 python3 -B tests/truehd_render.py build/ooa_truehd_render --ffmpeg
