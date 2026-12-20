@@ -83,7 +83,7 @@ flowchart TD
 | `codecs/eac3` | 基础 E-AC-3 PCM、原始声道顺序、codec 延迟与增益状态 | `core`、选定 codec 后端 | codec 历史和输出队列 |
 | [MPEG-H FD](formats/mpegh-main.md) | SCE、CPE 与 LFE 的频域算术解码、[低延迟 OAM](formats/mpegh-main.md#低延迟对象元数据)、M/S、TNS、正弦与 KBD 长短窗合成、预卷和逐帧裁剪 | MHAS、固定 FFmpeg 的只读频谱表、双精度 KISS FFT | 声道组按 CICP 顺序绑定，后续对象组按组内信号编号绑定。对象时序保留在未裁剪 AU 中。所有声道共用样本时钟和 FFT 计划，分别保留窗形、尾沿、量化上下文和合成重叠。整帧通过校验后统一提交 |
 | [AC-4 ASF](formats/ac4.md#simpleasf-解码) | Part 1 单声道、立体声、5.0、5.1、7.0 和 7.1 频谱、噪声填充、变长窗合成与重采样 | AC-4 目录、ETSI 码表、双精度 KISS FFT | 每轨重叠历史、元数据配置、滤波前瞻及待交付 AU 的身份。C 宿主和码流工具复用解码器 |
-| [AC-4 A-JOC](formats/ac4-ajoc.md) | 静态下混、干湿声矩阵、逐对象合成和内嵌 OAMD 定时交付 | ASF、Part 1 与 Part 2 码表、QMF 滤波器组 | 各路保留预测、去相关和合成状态。LFE 独立通过滤波器组。QMF 与重采样器共用前瞻，按原 AU 排队交付 PCM、来源与对象更新，拼接先排空旧段 |
+| [AC-4 A-JOC](formats/ac4-ajoc.md) | 静态与自适应下混、可变列数的干湿声矩阵、逐对象合成和内嵌 OAMD 定时交付 | ASF、Part 1 与 Part 2 码表、QMF 滤波器组 | 各路保留预测、去相关和合成状态。LFE 独立通过滤波器组。QMF 与重采样器共用前瞻，按原 AU 排队交付 PCM、来源与对象更新，拼接先排空旧段 |
 | [AC-4 直接对象](formats/ac4-oamd.md) | Part 2 单组对象波形、独立子流 OAMD、定时更新 | ASF 合成、对象元数据、可选 [Cartesian 场景消费](formats/ac4-scene.md) | 信号次序、属性历史与重采样预读同步。渲染端保留各信号的前后扬声器增益 |
 | DTS 分帧和原生扩展 | Core、ExSS、XLL、DTS-UHD 分帧，固定高度、单层或双层对象波形、位置与折叠系数 | 核心位读取器和格式字段 | 帧边界、预测历史、声道组 |
 | [DTS-UHD ACE](formats/dts-uhd.md) | 完整声道混合的 FTOC、声道掩码、流集与独立波形恢复 | 共享 MP4 索引、位读取器、TS 103 491 数值表、双精度 KISS FFT | 按流保存预测、合成与前瞻状态。宿主与码流工具共用声道绑定规则。[ACE 和 XLL](../src/dts/uhd_rem_mix.hpp)共用矩阵展开与平滑系数换算，分别处理源行序与增益。宿主将前瞻中的混音、AU 位置与统计随对应 PCM 一起交付 |

@@ -45,6 +45,8 @@ ooa_streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timel
 
 `frames` 是每声道输出点数，含静音和重复段。`access_units` 统计有 PCM 入选的源 AU 数，每个 AU 只计一次。`movie` 另报告 `decoded_access_units` 总解码数和 `empty_edit_frames` 空编辑点数。[测试](../../tests/ac4_movie_cli.py)逐字节核对单声道、立体声、5.1 与 7.1 的电影输出。
 
+[自适应 A-JOC 测试](../../tests/ac4_adaptive.py)按 [Part 2 附录 E.10–11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236) 写入下混和上混全频计数，单独编码的 LFE 另计。逐帧绑定依据音频帧的 TOC。测试在普通和分片 MP4 上对照索引 3、11、13，检查大于 32 位的分片起点、跨帧重复剪辑和空编辑。DSI 只检查声明边界，逐个呈现与 TOC 的对象数匹配仍待验证。
+
 [A-JOC](ac4-ajoc.md#qmf-时钟与边界)按原始输入顺序重构信号，在重采样后按电影时钟取样。一个 AU 对应一个交付块，包括末尾排空的所有区间。`--preroll` 按 AU 数量跳过输出，保留重叠、矩阵、去相关和滤波历史。[干湿声测试](../../tests/ac4_ajoc_wet_cli.py)覆盖索引 3、8、11 的非零分片起点、跨越末帧的区间、空编辑和重复选取。
 
 ## 输入范围

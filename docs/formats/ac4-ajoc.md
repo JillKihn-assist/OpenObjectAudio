@@ -1,4 +1,4 @@
-# AC-4 A-JOC 静态下混与对象重构
+# AC-4 A-JOC 下混与对象重构
 
 `ooa_streams` 可导出静态下混或重构后的对象信号。核心下混保留 5.0 或 5.1 的扬声器身份。对象解码按信号序号交付 PCM 和对应的对象属性。文件输出为对象增益、响度和对白增强处理前的交错 float32 小端 PCM。
 
@@ -6,8 +6,11 @@
 ooa_streams decode ac4-ajoc-core input.ac4 bed.f32le
 ooa_streams decode ac4-ajoc-objects input.ac4 objects.f32le
 ooa_streams decode ac4-ajoc-wet input.ac4 objects.f32le
+ooa_streams decode ac4-ajoc-adaptive adaptive.ac4 dynamic.f32le
 ooa_streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timeline movie
 ```
+
+以下三种入口接收静态下混。[自适应下混](#自适应下混)通过独立选项启用。
 
 | 项目 | 核心下混 | 纯干声重构 | 干湿声重构 |
 | --- | --- | --- | --- |
@@ -21,13 +24,13 @@ ooa_streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timel
 | 去相关器数量 | 跳过上混数据 | 0 | 0–7 |
 | 输出顺序 | L、R、C、Ls、Rs，5.1 追加 LFE | 动态对象 | 可选 LFE 在前，随后为动态对象 |
 
-核心下混在帧率索引 0–12 时以 48 kHz 输出，预读 1 个访问单元。索引 13 支持 44.1 或 48 kHz，核心下混直接交付。两种对象入口覆盖相同的帧率。C 宿主默认保留索引 13，在 ABI 1.68 上查询 `OOA_CAP_AC4_AJOC_RATES` 后，可在任一对象输出标志上按位或入 `OOA_AC4_AJOC_RATES` 扩展到索引 0–12。Python 读取器在库支持时自动启用该位。文件工具根据流头选择时钟。
+核心下混在帧率索引 0–12 时以 48 kHz 输出，预读 1 个访问单元。索引 13 支持 44.1 或 48 kHz，核心下混直接交付。三种对象入口覆盖相同的帧率。C 宿主默认保留索引 13，在 ABI 1.68 上查询 `OOA_CAP_AC4_AJOC_RATES` 后，可在任一对象输出标志上按位或入 `OOA_AC4_AJOC_RATES` 扩展到索引 0–12。Python 读取器在库支持时自动启用该位。文件工具根据流头选择时钟。
 
-[构建核心下混](../SDK_BUILD.md)需要 AC-4 ASF 码表和 KISS FFT。两个对象入口另需同一份 A-JOC 表，包含 QMF 窗、去相关滤波器系数和干湿声 Huffman 码表。
+[构建核心下混](../SDK_BUILD.md)需要 AC-4 ASF 码表和 KISS FFT。对象入口另需同一份 A-JOC 表，包含 QMF 窗、去相关滤波器系数和干湿声 Huffman 码表。
 
 ## 码流选择与身份
 
-[目录](ac4.md#声道与对象声明)要求码流版本 2、一个已启用的版本 1 呈现、一个本地全速子流组和一个音频子流，`b_alternative=0`、`b_ajoc=1`、`b_static_dmx=1`。根据 [Part 2 §6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)，静态下混使用 `audio_data_chan`。自适应下混使用 `var_channel_element`，即使同样包含 5 路全频信号也属于另一种编码。§5.7.2.1 的输入轮换适用于后者。
+[目录](ac4.md#声道与对象声明)要求码流版本 2、一个已启用的版本 1 呈现、一个本地全速子流组和一个音频子流，`b_alternative=0`、`b_ajoc=1`。静态下混的 `b_static_dmx=1`，自适应下混取 0。根据 [Part 2 §6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)，静态下混使用 `audio_data_chan`。自适应下混使用 `var_channel_element`，即使同样包含 5 路全频信号也属于另一种编码。§5.7.2.1 的输入轮换适用于后者。
 
 文件摘要中的 `ajoc_downmix_count` 和 `object_count` 分别是目录声明的核心下混数和完整对象数，都计入显式 LFE。实际导出的信号数以 `channels` 为准。只有对象导出提供 `objects`。例如 5.1 下混重构出 3 路动态对象和 1 路 LFE，核心和对象命令均报告 `ajoc_downmix_count=6`、`object_count=4`，分别导出 6 路和 4 路。宿主端核心下混的 `channel_mode` 为 3 或 4，对象数为零。
 
@@ -41,20 +44,32 @@ ooa_streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timel
 
 [呈现元数据](../../src/ac4/asf_metadata.cpp)按 [Part 2 §§6.2.9、6.3.3.1.28](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=150) 使用 `pres_ch_mode=-1`，`pres_ch_mode_core=3` 或 `4`。解析时分别读取可选的立体声混合系数、对象响度校正和核心校正。对白响度和 DRC 来自呈现子流，`dialogue_present` 对应音频子流的 `b_de_data_present`。文件和宿主均保留处理前的电平。
 
+## 自适应下混
+
+ABI 1.72 的 Full 解码只交付重构对象。以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`，创建时选择 `OOA_AC4_AJOC_ADAPTIVE`。Python 设置 `ajoc="adaptive"`。文件工具 `ac4-ajoc-adaptive` 报告 `profile=ac4_ajoc_adaptive_objects`，沿用干湿声模式的 `stage` 和 `max_decorrelators`。静态入口与自适应入口分别校验下混类型，包括输入数相同的情况。
+
+[信号解析](../../src/ac4/asf.cpp)接收 1–16 路 SIMPLE/ASF 全频输入，可另带一路 LFE。兼容级别 1、2、3 分别限制为 6、8、10 路全频输入，级别 7 可用到 16 路。奇数轨末组可使用双轨加单轨或三轨。静音标志对应传输轨号，静音轨保留原位。每个主对白对象按实际全频下混数读取对白系数。输出保持在对白增强和响度处理之前。
+
+按 [Part 2 伪码 14a、15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=80) 构造矩阵输入。全频输入数 m 至多为 3 时保持原序。m 更大时将末尾 `2 + (m mod 2)` 路移到最前。例如五路编码轨 1、2、3、4、5 依次成为 3、4、5、1、2。LFE 绕过矩阵。干声和去相关输入矩阵各有 m 列。交付时全频对象按重构矩阵行序排列，独立 LFE 在第 0 路。
+
+[两段 OAMD](../../src/ac4/oamd.cpp)分别预测下混和重构对象的位置、增益与活动状态。下混段要求显式时序。上混段可显式传送，也可按 [§6.3.4.7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=174) 在 `b_umx_timing=0` 且 `b_derive_timing_from_dmx=1` 时复用本帧下混段的时刻和渐变长度。上混的属性仍从第二段读取。跨帧预测、重置和序号为零的拼接分别作用于两套状态。
+
+自适应 Core 单独交付仍需确定下混轨与第一段 OAMD 的对应关系，特别是四路以上的轮换。原始 IMDCT 与 Full 输出的参考起点相差半帧，帧率索引 13 下为 1,024 点。现有 `ac4-ajoc-core` 继续接收静态 5.0 和 5.1。
+
 ## 干声矩阵和内嵌 OAMD
 
-[矩阵解码](../../src/ac4/ajoc_matrix.cpp)对每个 QMF 时隙、每个子带计算五路全频复数输入与当前干声矩阵行的乘积之和。对象行按码流顺序保留，非活动行的目标系数为零。稀疏模式中省略的输入列也以零为目标。
+[矩阵解码](../../src/ac4/ajoc_matrix.cpp)对每个 QMF 时隙、每个子带计算各路全频复数输入与当前干声矩阵行的乘积之和。对象行按码流顺序保留，非活动行的目标系数为零。稀疏模式中省略的输入列也以零为目标。
 
 - [Part 2 §§5.7.3.1–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=81) 将 64 个子带映射至 1、3、5、7、9、12、15 或 23 个参数带。干声粗、细量化分别有 51 和 101 级，湿声分别有 21 和 41 级。频率差分按相应级数取模，时间差分以上一目标值为预测量，要求量化精度和频带划分一致。独立音频子流重置预测状态。
 - 依据 Part 2 §6.2.5.3 的 `b_dfonly` 条件，`ajoc_b_nodt` 仅在第一个参数点省略 `diff_type`。存在第二点时仍须读取该位。干声与湿声各自保存差分历史。
 - 每帧可传 0、1 或 2 个参数点。起始时隙必须落在当前帧内，两个点按起始时隙严格递增。渐变长度 1–64 个时隙，可以跨越多个访问单元。零点帧沿用上次曲线及对应的对象活动状态。OOA 按 [§6.3.6.4.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=176) 文字定义，将 `start_pos` 计为第一步。长度为 `L` 时，第 `k` 个参与时隙的进度为 `k/L`，其中 `k=1…L`。新的参数点从前一槽实际值重新起算。该约定明确了伪码 17 中先输出再修改增量所产生的首槽歧义。
-- [解码器](../../src/ac4/asf_decoder.cpp)继续读取 `ajoc_dmx_de_data`，按表 82 定界对白系数，再按 `b_umx_timing=1` 解析 `oamd_timing_data` 和 `oamd_dyndata_single`。支持 `b_dyn_objects_only=1` 的动态点对象，位置、增益、优先级、差分和复用沿用 [AC-4 OAMD](ac4-oamd.md) 的逐对象规则。属性独立性取自音频子流的 `b_audio_ndot`。每次更新的 `sample_offset` 等于起始偏移加 32 倍的 `block_offset_factor`。
+- [解码器](../../src/ac4/asf_decoder.cpp)继续读取 `ajoc_dmx_de_data`，按表 82 定界对白系数，再解析显式或继承的时序与 `oamd_dyndata_single`。支持 `b_dyn_objects_only=1` 的动态点对象，位置、增益、优先级、差分和复用沿用 [AC-4 OAMD](ac4-oamd.md) 的逐对象规则。属性独立性取自音频子流的 `b_audio_ndot`。每次更新的 `sample_offset` 等于起始偏移加 32 倍的 `block_offset_factor`。
 
-宿主按 `object_updates` 获取活动状态、增益和位置等属性，文件导出只写 PCM。对象重构的范围限于静态下混、内嵌 OAMD 和动态全频对象，可选独立 LFE。自适应下混、床或 ISF 分配、独立 OAMD 子流和 OAMD 扩展均在此范围之外。A-SPX、响度与对白增益处理、商业编码器对照另行验证。
+宿主按 `object_updates` 获取活动状态、增益和位置等属性，文件导出只写 PCM。对象重构的范围为静态或自适应下混、内嵌 OAMD 和动态全频对象，可选独立 LFE。床或 ISF 分配、独立 OAMD 子流和 OAMD 扩展均在此范围之外。A-SPX、响度与对白增益处理、商业编码器对照另行验证。
 
 ## 湿声矩阵与去相关
 
-[Part 2 §§5.7.3.5–6](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=88) 中，设五路全频输入为 `x`，干声矩阵为 `A`，湿声矩阵为 `W`。OOA 采用伪码 18 的顺序，先计算每个参数点的目标矩阵，再从前一时隙的实际值向目标插值。
+[Part 2 §§5.7.3.5–6](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=88) 中，设全频输入向量为 `x`，干声矩阵为 `A`，湿声矩阵为 `W`。OOA 采用伪码 18 的顺序，先计算每个参数点的目标矩阵，再从前一时隙的实际值向目标插值。
 
 1. 在每个参数点按各对象自己的分带展开到 64 个 QMF 子带。逐子带计算去相关输入矩阵 `D = |W|ᵀ A`，其中 `|W|` 为各元素的绝对值。
 2. 分别插值 `A`、`W` 和 `D`。每个启用的去相关器处理 `D x` 的对应一路，产生经瞬态衰减后的湿声信号 `y`。
@@ -92,6 +107,8 @@ OOA 把每个重构块的时钟原点放在对应 IMDCT 帧的半帧位置。恒
 段末以一个全长零频谱变换完成 IMDCT 右半窗。随后继续以静音驱动滤波器，直至最后一帧的原有区间完整输出。重采样器在区间外使用静音。序号 0 的拼接先排空旧段，再重建控制和滤波状态。普通独立帧保留连续音频的重叠和滤波器历史。每个输入 AU 对应一个输出块，包括流尾仍待交付的 1–3 块。每次调用 `ac4_finish` 最多返回一块，直至 `OOA_END`。
 
 ## 可重复验证
+
+[自适应向量](../../tests/fixtures/ac4_adaptive.py)分别为 16 路全频输入编码独立频谱。运行 `ooa.ac4_adaptive_cli` 和 `ooa.ac4_adaptive_python`，检查奇偶轨编组、静音掩码、矩阵差分、预读、LFE、继承时序和[电影时间轴](ac4-mp4.md#按电影时间轴导出)。[宿主测试](../../tests/ac4_adaptive.py)另以两段不同的属性历史检查继承前后的多次位置更新。逐路数值对照的范围见[验证记录](../VALIDATION.md#abi-172-的自适应-a-joc)。
 
 [核心向量](../../tests/ac4_ajoc_cli.py)用手算频谱、直接余弦和及卷积核对真实 5.0 和 5.1 采样值。[矩阵测试](../../tests/ac4_matrix_tests.cpp)覆盖码字、参数预测、跨帧插值和 64 个冲激相位。[干声向量](../../tests/ac4_ajoc_objects_cli.py)在独立 IMDCT 结果上计算恒定全频增益下的调制矩阵乘积及十个合成支路，核对连续五帧、六个信号的全部 61,440 个样本，并测试 64 槽增益变化、拼接、预卷和 MP4 裁剪。[宿主测试](../../tests/ac4_ajoc_host.py)核对分块、时间偏移、末块排空与错误后的重置。以上向量均由测试程序自行生成。
 

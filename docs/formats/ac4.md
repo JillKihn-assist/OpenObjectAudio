@@ -82,15 +82,16 @@ Part 1 的呈现标识表示归属关系。[Part 2 §6.3.2.2.4](https://www.etsi
 
 ## A-JOC 下混与对象重构
 
-同一个静态 A-JOC 音频子流可分别导出下混声道或重构对象。三个入口均要求一个已启用的版本 1 呈现、一个全速本地音频子流和 SIMPLE/ASF 编码。
+同一个静态 A-JOC 音频子流可分别导出下混声道或重构对象。[自适应入口](ac4-ajoc.md#自适应下混)输出重构对象。四个入口均要求一个已启用的版本 1 呈现、一个全速本地音频子流和 SIMPLE/ASF 编码。
 
 | 命令 | 交付内容 |
 | --- | --- |
 | `ooa_streams decode ac4-ajoc-core input.ac4 bed.f32le` | 静态 5.0 或 5.1 下混，顺序为 L、R、C、Ls、Rs 和可选 LFE，采用下文的 IMDCT 输出时钟 |
 | `ooa_streams decode ac4-ajoc-objects input.ac4 signals.f32le` | 由静态 5.0 重构 1–17 路动态对象，使用干声矩阵和显式内嵌 OAMD 时序。支持帧率索引 0–13 |
 | `ooa_streams decode ac4-ajoc-wet input.ac4 signals.f32le` | 同一帧率和时序，支持静态 5.0 或 5.1、0–7 个去相关器。带 LFE 时先交付该路，再交付 1–17 路全频对象 |
+| `ooa_streams decode ac4-ajoc-adaptive input.ac4 signals.f32le` | 以 1–16 路自适应下混和可选 LFE 重构动态对象。允许上混继承本帧的下混时序 |
 
-核心下混按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS` 或 `OOA_AC4_AJOC_WET` 时随每块 PCM 获取对象更新。索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
+核心下混按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS`、`OOA_AC4_AJOC_WET` 或 `OOA_AC4_AJOC_ADAPTIVE` 时随每块 PCM 获取对象更新。索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
 
 ## 直接编码的动态对象
 

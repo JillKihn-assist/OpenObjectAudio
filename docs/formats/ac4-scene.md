@@ -11,6 +11,7 @@
 | 直接对象和独立 OAMD 子流 | 1.64 | `ac4_oamd` | `library.ac4_reader(direct_objects=True, bind_oamd=True)` |
 | A-JOC 干声重构和内嵌 OAMD | 1.65 | `ac4_ajoc_objects` | `library.ac4_reader(ajoc="objects")` |
 | A-JOC 干湿声重构、内嵌 OAMD 和可选 LFE | 1.66 | `ac4_ajoc_wet` | `library.ac4_reader(ajoc="wet")` |
+| [自适应 A-JOC](ac4-ajoc.md#自适应下混) 重构对象 | 1.72 | `ac4_ajoc_adaptive` | `library.ac4_reader(ajoc="adaptive")` |
 
 下例计算一段 A-JOC 同步帧文件在 5.1.4 布局上各路的峰值。
 
@@ -74,5 +75,7 @@ A-JOC 解码器已按[矩阵插值规则](ac4-ajoc.md#干声矩阵和内嵌-oamd
 [自写同步帧测试](../../tests/ac4_scene.py)从编码频谱和独立 OAMD 子流开始，在九种布局上逐平面、逐样本核对角点、等功率分配和对象电平。30000/1001 fps 的不等长 AU 覆盖跨帧渐变、连续打断、停用和中途开始时的静音前缀。120 fps 的 40 个 AU 连续切换 280 个位置，每次指定 2048 点渐变，使用独立的三轴等功率公式和逐点递推核对 5.1.4 的十路 PCM。
 
 [A-JOC 宿主测试](../../tests/ac4_ajoc_host.py)在启用场景渲染的构建中将 17 个重构信号送入 5.1.4。第 0 个对象以 −6 dB 送至左前上，第 16 个以单位增益送至右环绕，中间 15 个对象停用。测试逐样本检查这两路的增益及其余八路的静音。
+
+[自适应测试](../../tests/ac4_adaptive.py)从 16 路全频输入和 LFE 重构 18 个信号，分别检查 5.1.4 左前上方的干湿声、右后方的纯湿声和低频输出。首帧继承下混时序，后两帧沿用上混属性，逐点核对增益和其余端口的静音。
 
 本路径接收[已绑定的动态点对象](../PYTHON.md)以及 A-JOC 的独立 LFE。静态 A-JOC 核心下混属于声道 PCM。对象优先级仅供宿主读取。床与 ISF、双耳输出、对白增强、响度归一化和 DRC 均在此路径范围之外。房间映射与过渡曲线是 OOA 自有约定，商业渲染器等价性仍待独立参考验证。
