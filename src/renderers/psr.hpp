@@ -110,21 +110,7 @@ struct VirtualHull {
             return row.x * p.x + row.y * p.y;
 #endif
         };
-        // Step zero tries the previous arc. Only a strict interior hit
-        // can bypass the ordered search, including the test for the cap.
-        const auto candidate = hint ? hint->first : N;
-        for (unsigned step = candidate < N ? 0 : 1; step <= N; ++step) {
-            const auto index = static_cast<std::uint8_t>(step == 0 ? candidate : step - 1);
-            const auto& arc = arcs[index];
-            const double a = project(arc.left), b = project(arc.right);
-            if (step == 0 && (a <= interior || b <= interior)) continue;
-            if (a < -epsilon || b < -epsilon) continue;
-            if (hint) *hint = {index, index};
-            const double l = std::max(0., a), r = std::max(0., b);
-            if (p.z > l + r + epsilon) {
-                if (step == 0) break;
-                continue;
-            }
+        const auto side = [&](const Arc& arc, double l, double r) {
             Gains gains{};
             const auto i = arc.i, j = arc.j;
             // The horizontal contributions from both virtual speakers
@@ -142,6 +128,25 @@ struct VirtualHull {
                 gains[k] += first * folds[i][k] + second * folds[j][k];
             }
             return gains;
+        };
+        // A strict interior hit determines the horizontal arc. The ray can
+        // still move from its side onto the polar face or back again.
+        if (hint && hint->first < N) {
+            const auto& arc = arcs[hint->first];
+            const double a = project(arc.left), b = project(arc.right);
+            if (a > interior && b > interior) {
+                hint->second = hint->first;
+                if (p.z > a + b + epsilon) return pole(p, folds);
+                return side(arc, a, b);
+            }
+        }
+        for (std::uint8_t index = 0; index < N; ++index) {
+            const auto& arc = arcs[index];
+            const double a = project(arc.left), b = project(arc.right);
+            if (a < -epsilon || b < -epsilon) continue;
+            if (hint) *hint = {index, index};
+            const double l = std::max(0., a), r = std::max(0., b);
+            if (p.z <= l + r + epsilon) return side(arc, l, r);
         }
         return pole(p, folds);
     }
@@ -187,8 +192,13 @@ inline const auto folds7 = virtual_folds(equator7, virtual7);
 
 // Lower-hemisphere virtual speakers fold into the equator only. Let
 // point and extent consumers work on exactly the contributing channels.
+// Keep the per-ray dispatch inline in both rectangle and cap sweeps.
+// GCC otherwise calls it for each rectangle sample on the dense path.
 template<class Visit>
-OOA_PSR_INLINE inline auto pan(PsrLayout layout, Vector p, Visit visit, RayHint* hint = nullptr) noexcept {
+#if defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && __has_cpp_attribute(gnu::always_inline)
+[[gnu::always_inline]]
+#endif
+inline auto pan(PsrLayout layout, Vector p, Visit visit, RayHint* hint = nullptr) noexcept {
     const bool upper = p.z > 0;
     p.z = std::abs(p.z);
     if (layout == PsrLayout::surround_5_1_4)

@@ -263,6 +263,16 @@ void virtual_sides(PsrLayout layout, const auto& equator, const auto& hull, cons
         Accumulator actual;
         actual.add(layout, p, 1.);
         check("mixed direct and virtual paths", actual.power, expected);
+
+        // Keep the horizontal projection inside one arc while crossing
+        // the rim of the virtual ring in both directions. Its two basis
+        // coefficients sum to one, so the polar face starts at z = 1.
+        RayHint hint{};
+        for (double z : {.25, 1. - 2 * epsilon, 1., 1. + 2 * epsilon, 1.5, 1., .75}) {
+            const Vector ray{p.x, p.y, z};
+            if (hull.pan(ray, folds, &hint) != hull.pan(ray, folds))
+                throw std::runtime_error("virtual arc history changed the polar transition");
+        }
     }
 }
 

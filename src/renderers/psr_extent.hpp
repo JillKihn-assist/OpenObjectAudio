@@ -76,31 +76,44 @@ struct CapGrid {
         }
     }
 
-    void samples(double az, double el, double weight, auto visit) const noexcept {
+    RayHint* samples(double az, double el, double weight, RayHint* hint, auto visit) const noexcept {
         const Vector p = direction(az, el);
         const double angle = az * std::numbers::pi / 180;
         const double c = std::cos(angle), s = std::sin(angle);
         const Vector east{-s, c, 0};
         const Vector north = cross(p, east);
-        const auto grid = [&](Vector u, double fraction) {
-            if (fraction == 0) return;
+        // Each grid advances its own cursor. Only publish the new position
+        // after the sweep so no ray has to reload a shared pointer.
+        const auto grid = [this, p, weight, visit](Vector u, double fraction, RayHint* cursor) {
+            if (fraction == 0) return cursor;
             const Vector v = cross(p, u);
             for (unsigned i = 0; i < count; ++i) {
                 const auto& ring = rings[i];
                 const double share = weight * fraction * ring.share / bearings.size();
                 const double z = ring.z;
-                for (const auto& [x, y] : ring.offsets)
-                    OOA_PSR_INLINE visit(Vector{z * p.x + x * u.x + y * v.x, z * p.y + x * u.y + y * v.y,
-                                                z * p.z + x * u.z + y * v.z}, share);
+                for (const auto& [x, y] : ring.offsets) {
+                    // Keep the same product rounded first if the compiler
+                    // hoists ring coordinates out of the bearing loop.
+                    const auto coordinate = [&](double axis, double tangent, double normal) {
+#ifdef FP_FAST_FMA
+                        return std::fma(y, normal, std::fma(z, axis, x * tangent));
+#else
+                        return z * axis + x * tangent + y * normal;
+#endif
+                    };
+                    OOA_PSR_INLINE visit(Vector{coordinate(p.x, u.x, v.x), coordinate(p.y, u.y, v.y),
+                                                coordinate(p.z, u.z, v.z)}, share, cursor ? cursor++ : nullptr);
+                }
             }
+            return cursor;
         };
         // The local grid turns with longitude at the poles. A second grid
         // rotates by -sign(el)*az towards a fixed orientation there. Its
         // weight vanishes at the equator, where the turn changes sign.
         const double polar = p.z * p.z;
-        grid(east, 1 - polar);
+        hint = grid(east, 1 - polar, hint);
         const double turn = el < 0 ? s : -s;
-        grid({c * east.x + turn * north.x, c * east.y + turn * north.y, turn * north.z}, polar);
+        return grid({c * east.x + turn * north.x, c * east.y + turn * north.y, turn * north.z}, polar, hint);
     }
 };
 
@@ -236,16 +249,16 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
             spread_axis(az, spread.first, true, [&](double a, double weight, bool reflect) {
                 if (reflect && reuse) return;
                 auto& dest = reflect ? half : sum;
-                const auto add = [&](Vector p, double w) { dest.add(target, p, w, hint ? hint++ : nullptr); };
+                const auto add = [target, &dest](Vector p, double w, RayHint* cursor) { dest.add(target, p, w, cursor); };
                 if (aperture > 0) {
-                    grid.samples(a, el, (1 - full) * weight, add);
+                    hint = grid.samples(a, el, (1 - full) * weight, hint, add);
                 } else {
                     // Extending the meridian through a pole rotates the azimuth by 180°.
                     const double angle = a * std::numbers::pi / 180;
                     const double c = std::cos(angle), s = std::sin(angle);
                     for (unsigned i = 0; i < count; ++i) {
                         const auto [z, radius, share] = latitudes[i];
-                        OOA_PSR_INLINE add({radius * c, radius * s, z}, weight * share);
+                        OOA_PSR_INLINE add({radius * c, radius * s, z}, weight * share, hint ? hint++ : nullptr);
                     }
                 }
             });
@@ -263,7 +276,7 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         }
     }
     if (full > 0)
-        CapGrid(360).samples(0, 90, full, [&](Vector p, double w) { sum.add(layout, p, w); });
+        CapGrid(360).samples(0, 90, full, nullptr, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });
     if (half.total > 0) {
         for (unsigned i = 0; i < sum.power.size(); ++i) {
             const unsigned partner = i == 2 || i == 3 ? i : (i ^ 1); // Keep centre and LFE.
