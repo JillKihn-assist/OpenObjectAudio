@@ -30,7 +30,7 @@ constexpr Alignment alignment[]{
 static_assert(std::size(alignment) == frame_lengths.size());
 } // namespace
 
-AjocQmf::AjocQmf(unsigned fullband_upmix, bool lfe, unsigned index, unsigned inputs)
+AjocQmf::AjocQmf(std::optional<unsigned> fullband_upmix, bool lfe, unsigned index, unsigned inputs)
     : downmix_(inputs + lfe), samples_(internal_samples(index)) {
     const auto [pcm, controls] = alignment[index];
     // The first controlled hop starts at origin in the IMDCT stream.
@@ -43,12 +43,13 @@ AjocQmf::AjocQmf(unsigned fullband_upmix, bool lfe, unsigned index, unsigned inp
     const auto ahead = origin + preview_ * hop;
     lookahead_ = priming_ = (ahead + samples_ - 1) / samples_;
     history_ = lookahead_ * samples_ - ahead;
-    if (right) resampler_.emplace(index, fullband_upmix + lfe);
+    const auto outputs = fullband_upmix.value_or(inputs) + lfe;
+    if (right) resampler_.emplace(index, outputs);
     analysis_.reserve(inputs + lfe);
-    synthesis_.reserve(fullband_upmix + lfe);
+    synthesis_.reserve(outputs);
     for (unsigned ch = 0; ch < inputs + lfe; ++ch) analysis_.emplace_back(ajoc::qwin);
-    for (unsigned o = 0; o < fullband_upmix + lfe; ++o) synthesis_.emplace_back(ajoc::qwin);
-    current_.dry.resize(fullband_upmix, inputs);
+    for (unsigned o = 0; o < outputs; ++o) synthesis_.emplace_back(ajoc::qwin);
+    current_.dry.resize(fullband_upmix.value_or(0), inputs);
     input_.resize((history_ + samples_) * analysis_.size());
     carry_.resize((preview_ * hop - trim) * synthesis_.size());
 }
@@ -102,8 +103,6 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
         // control an unfinished ramp continues through the closing overlap.
         const auto slot = i + preview_;
         if (slot / slots < priming_) continue;
-        const auto frame = slot / slots - priming_;
-        advance(frame < pending_.size() ? pending_[frame].control : hold, slot % slots);
 
         const auto synthesize = [&](unsigned o, const Bands& bands) {
             synthesis_[o].process(bands, pcm);
@@ -116,9 +115,16 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
             }
         };
         // Part 2 §§5.7.2.1–3, 6.2.3.4. The decoder puts the optional
-        // LFE last in analysis order. With only dynamic upmix objects there
-        // are no L/R/C bed slots before its unmodified QMF signal.
+        // LFE last in analysis order. Both dynamic-only outputs put it first.
         if (lfe) synthesize(0, downmix_.back());
+        // §§4.8.3.9, 4.8.7. Core shares the analysis and synthesis
+        // clocks with Full and bypasses all matrix processing.
+        if (!current_.dry.rows) {
+            for (unsigned ch = 0; ch < current_.dry.columns; ++ch) synthesize(ch + lfe, downmix_[ch]);
+            continue;
+        }
+        const auto frame = slot / slots - priming_;
+        advance(frame < pending_.size() ? pending_[frame].control : hold, slot % slots);
 
         // Part 2 §5.7.3.6. Each enabled decorrelator filters one shared
         // input per slot, including slots with a zero target gain.
@@ -157,7 +163,7 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
 }
 
 std::vector<float> AjocQmf::push(std::span<const float> input, AjocFrame frame, FrameClock::Interval interval) {
-    if (pending_.empty()) {
+    if (current_.dry.rows && pending_.empty()) {
         const auto count = frame.layout.count;
         current_.wet.resize(current_.dry.rows * count);
         current_.pre.resize(count, current_.dry.columns);

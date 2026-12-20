@@ -88,6 +88,11 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_core(const Ac4Inspection& info, std::
 }
 
 #ifdef OOA_HAVE_AC4_AJOC
+AsfDecoder::Result AsfDecoder::decode_ajoc_adaptive_core(const Ac4Inspection& info,
+                                                         std::span<const std::uint8_t> bytes, bool qin_order) {
+    return decode_part2(info, bytes, Output::ajoc_core, true, qin_order);
+}
+
 AsfDecoder::Result AsfDecoder::decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
                                                    bool allow_wet, bool adaptive) {
     return decode_part2(info, bytes, allow_wet ? Output::ajoc_wet : Output::ajoc_objects, adaptive);
@@ -95,7 +100,7 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_objects(const Ac4Inspection& info, st
 #endif
 
 AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                           Output output, bool adaptive) {
+                                           Output output, bool adaptive, bool qin_order) {
     if (info.frame.bitstream_version != 2 || info.programs.size() != 1)
         return {"unsupported AC-4 object presentation layout"};
     const auto& program = info.programs.front();
@@ -112,6 +117,10 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span
             return {"unsupported AC-4 coding (requires adaptive A-JOC downmix)"};
         if (!audio.ajoc_downmix_dynamic_only)
             return {"unsupported AC-4 A-JOC downmix assignment"};
+        // Part 2 §5.7.2.1 explicitly rotates only the matrix inputs.
+        // Above three signals the two possible metadata orders diverge.
+        if (output == Output::ajoc_core && !qin_order && audio.ajoc_downmix_count - audio.lfe > 3)
+            return {"unsupported AC-4 adaptive Core signal order without Qin opt-in"};
     } else if (ajoc && !audio.ajoc_static_downmix) {
         return {"unsupported AC-4 coding (requires static A-JOC downmix)"};
     }
@@ -131,9 +140,9 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span
         if ((!adaptive && audio.lfe && output != Output::ajoc_wet) || !audio.ajoc_dynamic_only ||
             audio.object_count > max_ajoc_objects + audio.lfe)
             return {"unsupported AC-4 A-JOC reconstruction profile"};
-        if (group.oamd_substream || audio.ajoc_oamd_extension)
-            return {.error = "unsupported AC-4 A-JOC external or extended OAMD", .oamd_error = true};
     }
+    if ((adaptive || reconstructs(output)) && (group.oamd_substream || audio.ajoc_oamd_extension))
+        return {.error = "unsupported AC-4 A-JOC external or extended OAMD", .oamd_error = true};
     // Part 2 §4.5.2. The presentation, object audio and OAMD each
     // carry their own dependency flag.
     if (info.frame.iframe_global && (!audio.independent_mask || !program.independent))
@@ -151,8 +160,10 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     const auto& audio = group.audio.front();
     const auto count = audio.ajoc ? audio.ajoc_downmix_count :
                        audio.channel_mode ? audio.channel_count : audio.object_count;
-    const auto mode = output == Output::ajoc_core ? (audio.lfe ? 4u : 3u) :
-                      reconstructs(output) && audio.lfe ? object_lfe_first : audio.channel_mode.value_or(UINT32_MAX);
+    const bool adaptive = audio.ajoc && !audio.ajoc_static_downmix;
+    const bool qmf_output = adaptive || reconstructs(output);
+    const auto mode = output == Output::ajoc_core && !adaptive ? (audio.lfe ? 4u : 3u) :
+                      qmf_output && audio.lfe ? object_lfe_first : audio.channel_mode.value_or(UINT32_MAX);
     if (rate_ && (rate_ != frame.sample_rate || index_ != frame.frame_rate_index))
         return {"unsupported AC-4 sample rate or frame rate change"};
     if (rate_ && (mode != mode_ || count != transforms_.size() || audio.object_count != objects_))
@@ -176,13 +187,13 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
 #ifdef OOA_HAVE_AC4_AJOC
     const auto inputs = count - audio.lfe;
     const bool independent = audio.independent_mask != 0;
-    std::optional<AjocFrame> control;
-    const bool adaptive = audio.ajoc && !audio.ajoc_static_downmix;
+    AjocFrame control{};
     OamdSchedule downmix;
     if (adaptive) {
         try {
-            downmix = downmix_oamd_.decode_downmix(tail, count, independent, interval.samples,
-                                                    frame.iframe_global, audio.lfe);
+            auto updates = downmix_oamd_.decode_downmix(tail, count, independent, interval.samples,
+                                                        frame.iframe_global, audio.lfe, downmix);
+            if (output == Output::ajoc_core) result.updates = std::move(updates);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }
@@ -199,7 +210,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
             const auto fullband = audio.object_count - audio.lfe;
             control = read_ajoc_matrix(tail, fullband, matrix_, output == Output::ajoc_wet,
                                        static_cast<unsigned>(n / 64), inputs);
-            result.decorrelators = control->layout.count;
+            result.decorrelators = control.layout.count;
             dialogue_objects_ = dialogue_data(tail, independent, fullband, inputs, dialogue_objects_);
         }
 #endif
@@ -225,18 +236,19 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
         }
     }
 #ifdef OOA_HAVE_AC4_AJOC
-    if (control) {
+    if (reconstructs(output)) {
         try {
             result.updates = oamd_.decode_upmix(tail, audio.object_count, independent, interval.samples,
                                                 frame.iframe_global, audio.lfe, adaptive ? &downmix : nullptr);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }
-        if (start) {
-            if (qmf_) close_segment();
-            qmf_.emplace(audio.object_count - audio.lfe, audio.lfe, frame.frame_rate_index, inputs);
-            lookahead_ = qmf_->lookahead();
-        }
+    }
+    if (qmf_output && start) {
+        if (qmf_) close_segment();
+        const auto upmix = reconstructs(output) ? std::optional{audio.object_count - audio.lfe} : std::nullopt;
+        qmf_.emplace(upmix, audio.lfe, frame.frame_rate_index, inputs);
+        lookahead_ = qmf_->lookahead();
     }
 #endif
     if (!rate_) {
@@ -247,7 +259,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
         channels_ = reconstructs(output) ? objects_ : count;
         transforms_.reserve(count);
         for (unsigned ch = 0; ch < count; ++ch) transforms_.emplace_back(n);
-        if (!reconstructs(output) && index_ != 13) {
+        if (!qmf_output && index_ != 13) {
             resampler_.emplace(index_, count);
             lookahead_ = 1;
         }
@@ -272,8 +284,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     }
     sequence_ = sequence;
 #ifdef OOA_HAVE_AC4_AJOC
-    if (control) {
-        result.pcm = qmf_->push(block, std::move(*control), interval);
+    if (qmf_output) {
+        result.pcm = qmf_->push(block, std::move(control), interval);
         if (result.pcm.empty()) result.pcm = take_closing();
         return result;
     }

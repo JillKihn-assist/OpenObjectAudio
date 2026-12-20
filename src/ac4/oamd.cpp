@@ -161,11 +161,11 @@ std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, 
     return decode_blocks(bits, objects, independent, md.timing(frame_samples), iframe_global, Source::separate, false);
 }
 
-OamdSchedule OamdState::decode_downmix(BitReader& bits, unsigned objects, bool independent,
-                                        unsigned frame_samples, bool iframe_global, bool lfe_first) {
-    const auto schedule = Metadata{bits}.timing(frame_samples);
-    (void)decode_blocks(bits, objects, independent, schedule, iframe_global, Source::downmix, lfe_first);
-    return schedule;
+std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned objects, bool independent,
+                                                    unsigned frame_samples, bool iframe_global, bool lfe_first,
+                                                    OamdSchedule& schedule) {
+    schedule = Metadata{bits}.timing(frame_samples);
+    return decode_blocks(bits, objects, independent, schedule, iframe_global, Source::downmix, lfe_first);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned objects, bool independent,

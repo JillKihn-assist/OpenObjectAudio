@@ -33,8 +33,9 @@ public:
                                                    bool independent, unsigned frame_samples, bool iframe_global);
     // Consume the core portion, preserving its own predictors. Only the
     // timing of this AU can be shared with the full reconstruction.
-    [[nodiscard]] OamdSchedule decode_downmix(BitReader& bits, unsigned objects, bool independent,
-                                              unsigned frame_samples, bool iframe_global, bool lfe_first);
+    [[nodiscard]] std::vector<ObjectUpdate> decode_downmix(BitReader& bits, unsigned objects, bool independent,
+                                                          unsigned frame_samples, bool iframe_global, bool lfe_first,
+                                                          OamdSchedule& schedule);
     // Start at b_umx_timing in the full decode portion of audio_data_ajoc().
     [[nodiscard]] std::vector<ObjectUpdate> decode_upmix(BitReader& bits, unsigned objects,
                                                         bool independent, unsigned frame_samples,

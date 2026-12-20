@@ -15,7 +15,9 @@ namespace ooa::ac4 {
 // lookahead. Each nonempty result represents exactly one original AU.
 class AjocQmf {
 public:
-    explicit AjocQmf(unsigned fullband_upmix, bool lfe = false, unsigned index = 13, unsigned inputs = 5);
+    // Without an upmix, synthesize the adaptive Core inputs directly.
+    explicit AjocQmf(std::optional<unsigned> fullband_upmix, bool lfe = false,
+                     unsigned index = 13, unsigned inputs = 5);
 
     [[nodiscard]] unsigned lookahead() const noexcept { return lookahead_; }
     [[nodiscard]] unsigned pending_count() const noexcept { return static_cast<unsigned>(pending_.size()); }

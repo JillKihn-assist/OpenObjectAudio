@@ -41,6 +41,10 @@ public:
     static constexpr unsigned max_ajoc_objects = 17; // Full-band objects only.
     static constexpr unsigned object_lfe_first = UINT32_MAX - 1;
 #ifdef OOA_HAVE_AC4_AJOC
+    // Core binds the first OAMD portion. More than three full-band
+    // signals require the caller to select the matrix input order (Qin).
+    [[nodiscard]] Result decode_ajoc_adaptive_core(const Ac4Inspection& info,
+                                                   std::span<const std::uint8_t> bytes, bool qin_order = false);
     // Reconstructed signals with in-band updates. Select either static
     // or adaptive downmix for the stream. Wet processing is independent.
     [[nodiscard]] Result decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
@@ -60,7 +64,7 @@ private:
         return output == Output::ajoc_objects || output == Output::ajoc_wet;
     }
     Result decode_part2(const Ac4Inspection& info, std::span<const std::uint8_t> bytes, Output output,
-                        bool adaptive = false);
+                        bool adaptive = false, bool qin_order = false);
     Result decode_audio(const Ac4Inspection& info, const Ac4Group& group,
                         std::span<const std::uint8_t> bytes, Output output);
     std::vector<Synthesis> transforms_;
