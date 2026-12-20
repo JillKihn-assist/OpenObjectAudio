@@ -18,13 +18,15 @@ static uint8_t bytes[2048 * max_units];
 static float* reference;
 
 // The generator's signalling uses mask order. For externally bound mixes
-// it emits LFE and centre first, then the directional pairs in reverse.
+// it emits LFE first, then singletons and pairs in reverse group order.
 static const uint32_t layouts[11][10] = {
     [1] = {OOA_CENTRE},
     [2] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT},
     [6] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_LFE},
     [8] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_LFE, OOA_REAR_LEFT, OOA_REAR_RIGHT,
            OOA_SIDE_LEFT, OOA_SIDE_RIGHT},
+    [9] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_LFE,
+           OOA_BACK_CENTRE, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT},
     [10] = {OOA_CENTRE, OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_LFE,
             OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT}
 };
@@ -153,8 +155,17 @@ static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i
     CHECK(ace.lookahead_samples == samples && ace.channel_count == channels && ace.prediction == cfg->ace.prediction);
     CHECK(ace.sync_frame == (bytes[offsets[i]] == 0x40));
     CHECK(ace.binding == (external ? OOA_DTS_ACE_EXTERNAL : bound ? OOA_DTS_ACE_UNIQUE : OOA_DTS_ACE_PARTIAL));
-    CHECK(ace.coded_known_mask == (bound ? (1u << channels) - 1 : 3));
-    if (!bound) CHECK(ace.coded_roles[0] == OOA_LFE && ace.coded_roles[1] == OOA_CENTRE);
+    CHECK(ace.coded_known_mask == (bound ? (1u << channels) - 1 : channels == 9 ? 1u : 3u));
+    if (!bound) {
+        CHECK(ace.coded_roles[0] == OOA_LFE);
+        if (channels != 9) CHECK(ace.coded_roles[1] == OOA_CENTRE);
+    }
+    if (channels == 9) {
+        const unsigned model[] = {5, 3, 4, 5};
+        CHECK(i < sizeof(model) / sizeof(*model));
+        CHECK(ace.allocation_models[model[i]] == 1 && ace.allocation_models[1] == (i < 2 ? 4u : 0u));
+        CHECK(ace.over_budget_streams == (i == 1 || i == 2) && ace.max_deficit_bits == ace.over_budget_streams);
+    }
     if (channels == 1) {
         CHECK(ace.allocation_models[1] == (i != 3));
         CHECK(ace.streams_with_spare_bytes == (i == 0) && ace.nonzero_spare_streams == (i == 0));
@@ -425,7 +436,7 @@ int main(int argc, char** argv) {
     CHECK(units >= 4 && units <= max_units);
     channels = (unsigned)strtoul(argv[3], NULL, 10);
     rate = (unsigned)strtoul(argv[4], NULL, 10);
-    CHECK(channels == 1 || channels == 2 || channels == 6 || channels == 8 || channels == 10);
+    CHECK(channels == 1 || channels == 2 || channels == 6 || channels == 8 || channels == 9 || channels == 10);
     if (!strcmp(argv[5], "unary21")) cfg.ace.prediction = OOA_DTS_ACE_UNARY21;
     for (unsigned i = 0; i < units; ++i) {
         const unsigned long n = strtoul(argv[first_length + i], NULL, 10);
@@ -443,10 +454,12 @@ int main(int argc, char** argv) {
     if (channels > 2 && units == 4) {
         cfg.ace.source_count = channels;
         cfg.ace.source_roles[0] = OOA_LFE;
-        cfg.ace.source_roles[1] = OOA_CENTRE;
+        if (channels == 9) cfg.ace.source_roles[1] = OOA_BACK_CENTRE;
+        cfg.ace.source_roles[channels == 9 ? 2 : 1] = OOA_CENTRE;
         unsigned slot = channels;
         for (unsigned i = 0; i < channels; ++i) {
-            if (layouts[channels][i] == OOA_CENTRE || layouts[channels][i] == OOA_LFE) continue;
+            if (layouts[channels][i] == OOA_CENTRE || layouts[channels][i] == OOA_BACK_CENTRE ||
+                layouts[channels][i] == OOA_LFE) continue;
             slot -= 2;
             cfg.ace.source_roles[slot] = layouts[channels][i];
             cfg.ace.source_roles[slot + 1] = layouts[channels][++i];

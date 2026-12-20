@@ -120,6 +120,33 @@ void coded_shape() {
     }
 }
 
+void single_side() {
+    // Table 9-70 measures bits per bin across the stereo stream. At
+    // 12 bits over 16 bins, the first refinement rounds to zero. A
+    // three-pulse collision uses six rank bits and one sign bit.
+    for (unsigned side : {0u, 1u}) {
+        Writer w;
+        w.put(3, 1 - side);
+        w.put(4, 1); // No LTS, long, no SHF, no boost.
+        w.put(7, 0b0100001); // +9, then zero residuals.
+        w.put(2, 1);
+        w.put(15, 0x7fff);
+        w.put(3, 0);
+        w.put(5, 30); // One coded band.
+        w.put(4, 0);  // No MS-mono bands.
+        w.put(9, 0b010010000); // Basic curve, slope index 2.
+        w.put(12, 0b000000100000);
+        Stream s{.channels = 2, .effective_bands = 17};
+        Bits bits(w.data);
+        decode_stream(bits, s, nullptr);
+        CHECK(bits.used() == 64 && s.first == side && s.active == 1);
+        CHECK(s.refinement[0] == 0 && s.alloc[0] == 12 && s.unallocated == 0);
+        CHECK(s.lognorm[side][0] == 8.85546875 + 9 - .25);
+        CHECK(s.spectra[1 - side] == Plane{});
+        CHECK(std::abs(s.spectra[side][0] / std::exp2(s.lognorm[side][0]) + 1) < 1e-6);
+    }
+}
+
 void high_resolution() {
     // The threshold uses the complete stream byte count. With only L
     // coded in a stereo stream the threshold is still 1,360 bits.
@@ -189,6 +216,7 @@ int main() try {
     lts_filter();
     prediction();
     coded_shape();
+    single_side();
     high_resolution();
     block_changes();
 } catch (std::string_view error) {

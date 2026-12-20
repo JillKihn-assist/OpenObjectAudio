@@ -89,7 +89,9 @@ void first_budget(Stream& s) {
             continue;
         }
         const int quota = s.alloc[band];
-        const int bins = static_cast<int>(config.size[band]) * channels;
+        // Table 9-70 measures density over the whole stream. Table
+        // 9-72 reads a refinement index only for each active channel.
+        const int bins = static_cast<int>(config.size[band] * s.channels);
         double estimate = quota + bins * config.delta[band];
         if (estimate < 3 * bins) {
             const auto boost = std::round(tables::boost[band] * 1024.) / 1024.;

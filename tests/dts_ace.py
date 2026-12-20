@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Self-authored DTS-UHD full mixes and an analytic single-bin PCM oracle."""
+"""Self-authored DTS-UHD full mixes and an analytic IMDCT reference."""
 import argparse
 from array import array
 from binascii import crc_hqx
@@ -21,7 +21,7 @@ def pack(bits):
     return int(bits.ljust(size * 8, '0'), 2).to_bytes(size, 'big')
 
 
-def spectral(stereo, predicted, pair=0, *, delta='000'):
+def spectral_prefix(stereo, predicted):
     # Full coding, no LTS, long transform, no hole filling, no Golomb boost.
     bits = '10001'
     # Tables 9-46 and 10-8. Only band zero has a nonzero residual.
@@ -36,6 +36,11 @@ def spectral(stereo, predicted, pair=0, *, delta='000'):
     bits += '1' if predicted else '11110'  # 16 of 17 bands uncoded
     if stereo:
         bits += ('1' if predicted else '0000') + '101'  # full-frame L/R, equal quotas
+    return bits
+
+
+def spectral(stereo, predicted, pair=0, *, delta='000'):
+    bits = spectral_prefix(stereo, predicted)
     bits += '01' + (delta if predicted else '1') + '0000'  # basic curve, no adjustments
 
     if stereo:
@@ -120,6 +125,32 @@ def surround(pairs, predicted):
     header += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
     audio = pack(header) + lfe + b''.join(streams)
     return wrap(audio, b'' if predicted else bytes([1, 0, preset << 3]))
+
+
+def mixed_groups():
+    """8.1 with two mono streams (BC, FC) and three pairs (heights, surrounds, fronts)."""
+    # Tables 9-52, 9-65 and 9-69. Each BC packet codes a single band.
+    # The four pulse words start at offsets 52, 36, 36 and 44 bits.
+    headers = (
+        '1110 1 000001 0 001',     # 5, from zero, k=1, quota 4.
+        '101 1010 1 1',            # 3, slope 5, one estimated bit, quota 5.
+        '110 001 001',             # 4, k=2, zero delta preserves 5.
+        '1111 000 001 0001 0 01', # 5, basic, quantize by 4, +1 step.
+    )
+    lfe = pack('0' * 9 + '111' + '00000010' * 16)
+    for i, header in enumerate(headers):
+        prefix = spectral_prefix(False, i > 0)
+        bc = pack(prefix + header.replace(' ', '') + f'{2 * i + 1:03b}{i % 2}')
+        # FC and the three pairs stop after two AUs. Their overlap tails
+        # still contribute to AU 2 while BC continues coding pulses.
+        others = ([spectral(False, i)] + [spectral(True, i, p) for p in range(3)]
+                  if i < 2 else [b'\x40'] * 4)
+        streams = [bc, *others]
+        # Composition code 8, 17 effective bands in every stream.
+        audio = '0000' if i else '11011000' + '11111100' + '00000'
+        audio += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
+        layout = b'' if i else b'\x01' + pack('000001110' + f'{0x3f:016b}' + '00')
+        yield wrap(pack(audio) + lfe + b''.join(streams), layout)
 
 
 def reference(tones):
@@ -288,6 +319,25 @@ def check_prediction(tool):
         raise AssertionError('unused payload tail influenced synthesis')
 
 
+def check_masking(tool):
+    # Zero primary residuals, eleven coded bands, model 3, slope 0,
+    # k=0 and eleven zero deltas. The 44.1 kHz widths give quotas
+    # 7,6,5,5,4,3,6,5,6,1,1. A one-bit deficit leaves 48 shape bits.
+    prefix = '10001' + '00101' + '1' * 15 + '000' + '0110' + '1011' + '1' * 12
+    # On the rank-zero vectors, the sign in the first seven-bit word
+    # is negative. Five six-bit words and two five-bit words follow.
+    # The last zero bit refines only the first band by -1/4.
+    data = frame(pack(prefix + '0000001' + '0' * 41), False, rate=44100)
+    info, pcm = decode(tool, data)
+    if info['max_deficit_bits'] != 1 or info['allocation_models'][3] != 1:
+        raise AssertionError(info)
+    lines = (0, 8, 16, 24, 32, 40, 48, 64)
+    levels = (8.85546875 - .25, 8.7666015625, 8.3984375, 8.021484375,
+              7.8046875, 7.5625, 7.423828125, 7.396484375)
+    parts = [reference([(line, (1 if line else -1) * 2**level)]) for line, level in zip(lines, levels)]
+    compare(pcm, list(map(sum, zip(*parts))), '44.1 kHz model 3')
+
+
 def check_surround(tool):
     declarations = {2: 'FC FL FR Ls Rs LFE', 3: 'FC FL FR LFE Lsr Rsr Lss Rss',
                     4: 'FC FL FR Ls Rs LFE TFL TFR TBL TBR'}
@@ -343,6 +393,41 @@ def check_surround(tool):
                   'LFE,FL,FC,FR,Ls,Rs', 'LFE,FC,FL,FR,FL,FR', 'LFE,FC,FL,FR',
                   'LFE,FC,FL,FR,Lss,Rss', 'LFE,FC,FL,FR,Ls,Rs,', ''):
         decode(tool, surround(2, False), source_order=roles, reject=True)
+
+
+def check_mixed_groups(tool):
+    data = b''.join(mixed_groups())
+    raw, pcm = decode(tool, data)
+    if (raw['binding'] != 'partial' or raw['coded_speakers'] != ['LFE'] + [None] * 8
+            or raw['speakers'] is not None or raw['allocation_models'] != [0, 8, 0, 1, 1, 2]
+            or raw['estimated_masking_streams'] != 1 or raw['over_budget_streams'] != 2
+            or raw['max_deficit_bits'] != 1 or raw['max_spare_bits']):
+        raise AssertionError(raw)
+    # Four actual bits remain for every BC pulse. The middle two
+    # quotas are each corrected down by one bit before reading the rank.
+    level = 9
+    tones = []
+    for i in range(4):
+        tones.append((2 * i + 1, (-1)**i * 2**(8.85546875 + level)))
+        level = math.floor(614 * level) / 1024
+    target = reference(tones)
+    for i in range(4):
+        compare(pcm[9 * N * i + 1:9 * N * (i + 1):9], target[N * i:N * (i + 1)], f'BC AU {i}')
+    others = expected(False, 3)
+    for pair in range(3):
+        others.extend(expected(True, 3, pair))
+    for c, signal in enumerate(others, 2):
+        compare(pcm[c::9], signal + [0.] * N, c)
+    check_preroll(tool, data, pcm, 9, [1, 2, 3])
+
+    declared = 'FC FL FR Ls Rs LFE BC TFL TFR'.split()
+    coded = 'LFE BC FC TFL TFR Ls Rs FL FR'.split()
+    info, mapped = decode(tool, data, source_order=','.join(coded))
+    if info['binding'] != 'external' or info['speakers'] != declared or info['coded_speakers'] != coded:
+        raise AssertionError(info)
+    for i, role in enumerate(declared):
+        if mapped[i::9] != pcm[coded.index(role)::9]:
+            raise AssertionError(f'incorrect mixed stream assignment for {role}')
 
 
 def check_boundaries(tool):
@@ -424,7 +509,9 @@ if __name__ == '__main__':
     check_tones(args.tool)
     check_static_metadata(args.tool)
     check_prediction(args.tool)
+    check_masking(args.tool)
     check_surround(args.tool)
+    check_mixed_groups(args.tool)
     check_boundaries(args.tool)
     if args.androidx:
         check_androidx(args.tool, args.androidx)

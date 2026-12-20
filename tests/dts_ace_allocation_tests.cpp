@@ -11,29 +11,31 @@ using namespace ooa::dts::ace;
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (false)
 
 // Literal MSB-first codewords. The remaining capacity belongs to the bands.
-Stream decode(std::string_view code, unsigned channels = 1, const Stream* prev = nullptr,
-              unsigned bytes = 10, Prediction prediction = Prediction::uniform11) {
+void read_quotas(Stream& s, std::string_view code, const Stream* prev, unsigned bytes) {
     dts_fixture::Bits packet;
     for (char c : code)
         if (c != ' ') packet.put(1, c == '1');
     CHECK(packet.data.size() <= bytes);
     packet.data.resize(bytes);
     Bits input(packet.data);
-    Stream s;
-    s.channels = s.active = channels;
     s.predictive = prev != nullptr;
-    s.prediction = prediction;
-    s.effective_bands = 17;
     const auto& config = tables::bands(s.rate);
     for (unsigned b = 0; b < s.effective_bands; ++b) {
-        s.alloc_max[b] = static_cast<int>(config.alloc_max[b] * channels +
-                                          (channels == 2 ? config.size[b] : 0));
-        s.alloc_min[b] = static_cast<int>(std::max(channels, config.alloc_min[b]));
-        s.lognorm[0][b] = config.log_size[b] / 2;
+        s.alloc_max[b] = static_cast<int>(config.alloc_max[b] * s.active +
+                                          (s.channels == 2 ? config.size[b] : 0));
+        s.alloc_min[b] = static_cast<int>(std::max(s.channels, config.alloc_min[b]));
     }
-    ++s.lognorm[0][1]; // The second band has twice its neighbours' RMS.
     read_allocation(input, s, prev);
     CHECK(input.used() == packet.count);
+}
+
+Stream decode(std::string_view code, unsigned channels = 1, const Stream* prev = nullptr,
+              unsigned bytes = 10, Prediction prediction = Prediction::uniform11) {
+    Stream s{.channels = channels, .effective_bands = 17, .prediction = prediction, .active = channels};
+    for (unsigned b = 0; b < s.effective_bands; ++b)
+        s.lognorm[0][b] = tables::bands(s.rate).log_size[b] / 2;
+    ++s.lognorm[0][1]; // The second band has twice its neighbours' RMS.
+    read_quotas(s, code, prev, bytes);
     return s;
 }
 
@@ -71,6 +73,27 @@ void curves() {
     CHECK(decode("11110 01 1 0000", 1, nullptr, 80).alloc[0] == 63);
 }
 
+void masking() {
+    // 44.1 kHz, bands 6..10 all have 16 bins. The first eleven bands
+    // carry unit RMS, optionally with a one-octave peak. Enumerating
+    // the 8192 Q10 intercepts gives the budgets below.
+    const auto quotas = [](std::string_view code, int peak) {
+        Stream s{.rate = 44100, .effective_bands = 17};
+        for (unsigned b = 0; b < s.effective_bands; ++b)
+            s.lognorm[0][b] = b < 6 ? 1.5 : b < 11 ? 2. : b < 14 ? 2.5 : 2.78125;
+        if (peak >= 0) ++s.lognorm[0][static_cast<unsigned>(peak)];
+        read_quotas(s, code, nullptr, 30);
+        CHECK(s.coded_bands == 11);
+        return s.alloc;
+    };
+    CHECK((quotas("0110 00 1 1", -1) == Bands<int>{18,17,17,16,16,15,29,28,27,25,24}));
+    // Model 2 subtracts a six-bit step from the 16-bit adjustment.
+    CHECK((quotas("0110 100 1 0000", 9) == Bands<int>{17,17,16,15,15,14,27,26,25,34,22}));
+    // Model 3: 11 zero residuals, k=0. The peak raises the estimated
+    // description cost from 11 to 14 bits, giving the curve 218 bits.
+    CHECK((quotas("0110 101 1 1 11111111111", 10) == Bands<int>{16,16,15,14,14,13,25,24,23,22,36}));
+}
+
 void differential() {
     // No previous allocation. The symbols 2, 0 and 1 represent unsigned
     // steps from zero with a guaranteed bit added to each quota.
@@ -99,6 +122,22 @@ void differential() {
     }
 }
 
+void model_switches() {
+    const auto start = decode("11100 101 1 1 111");
+    // Parameter delta code 3 maps slope 0 to 3. At that slope a
+    // 44-bit foundation is (15,15,14). Residuals -16,+1,-2 are
+    // modulo 69, so the first allocation wraps to the maximum.
+    const auto basic = decode("1 111 1 011 1 000110 011111 000010 000011", 1, &start, 14);
+    CHECK((basic.parameter == 3 && basic.alloc == Bands<int>{68,16,12}));
+    // The top pivot is reflected. Codes 1,2,1 map to -1,-1,+1 steps.
+    const auto history = decode("1 110 1 01 001 01", 1, &basic);
+    CHECK((history.parameter == 10 && history.alloc == Bands<int>{62,10,18}));
+    // Model 3 predicts the slope from the reset value 10. Its signed
+    // changes apply to the current (22,28,19) curve, even in a P frame.
+    const auto primary = decode("1 101 011 1 001 01 1", 1, &history);
+    CHECK((primary.parameter == 7 && primary.alloc == Bands<int>{16,34,19}));
+}
+
 void stereo() {
     // Three MS-mono bands. Only regions 0 and 2 contain an LR decision,
     // so region 1 has no allocation mode in the bitstream.
@@ -118,7 +157,9 @@ void stereo() {
 
 int main() {
     curves();
+    masking();
     prediction();
     differential();
+    model_switches();
     stereo();
 }

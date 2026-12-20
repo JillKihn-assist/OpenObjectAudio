@@ -52,6 +52,7 @@ def main():
     for pairs in (2, 3, 4):
         units = (ace.surround(pairs, False), ace.surround(pairs, True)) * 2
         check(args.host, args.tool, units, 2 + pairs * 2)
+    check(args.host, args.tool, tuple(ace.mixed_groups()), 9)
     if args.androidx:
         data = args.androidx.read_bytes()
         rows = ace.inspect(args.tool, data)

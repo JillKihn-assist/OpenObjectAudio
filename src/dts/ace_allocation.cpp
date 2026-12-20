@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <numeric>
 
 namespace ooa::dts::ace {
@@ -49,9 +50,14 @@ int ceil_steps(int amount, int quantum) {
 // the stronger adjacent band. A flat spectrum gives no extra allocation.
 Bands<int> peak_adjustments(const Stream& s, int capacity) {
     const auto& config = tables::bands(s.rate);
+    // Use the actual MDCT width at the Q4 precision of log_band_size.
+    // Table 10-5 lists inconsistent logarithms for 16-bin bands.
+    Bands<double> half_log_size{};
+    for (unsigned b = 0; b < s.effective_bands; ++b)
+        half_log_size[b] = std::round(16 * std::log2(config.size[b])) / 32;
     Bands<int> extra{};
     for (unsigned c = s.first; c < s.first + s.active; ++c) {
-        const auto rms = [&](unsigned b) { return s.lognorm[c][b] - 0.5 * config.log_size[b]; };
+        const auto rms = [&](unsigned b) { return s.lognorm[c][b] - half_log_size[b]; };
         for (unsigned b = 0; b < s.effective_bands; ++b) {
             const double neighbour = b == 0 ? rms(1) : b + 1 == s.effective_bands ? rms(b - 1)
                                                           : std::max(rms(b - 1), rms(b + 1));
