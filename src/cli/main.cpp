@@ -117,7 +117,7 @@ void usage() {
                  "--dts-native-express-stereo [--presentation N] selects the asset's embedded stereo pair.\n"
                  "For native DTS-HD readers, --presentation 0..7 selects an ExSS 0 programme.\n"
                  "--dts-native-mix --presentation N combines the programme's active assets using its mix metadata.\n"
-                 "With dts_exss_mix_resample, 48 and 96 kHz assets mix at the lowest active ID's sample rate.\n"
+                 "Mix 48/96 kHz assets (ABI 1.49) or 44.1/88.2 kHz (1.50) at the lowest active ID's rate.\n"
                  "--dts-mix-drc 0..100 requests pre-mix compression (default 100, limited by the programme).\n"
                  "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"

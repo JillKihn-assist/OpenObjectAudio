@@ -93,7 +93,7 @@ ABI 1.48 起，原生读取器可在[多个 ExSS 子流](formats/dts.md#跨子�
 
 ABI 1.49 起，核对 `api.abi_minor >= 49` 和 `OOA_DTS_NATIVE_CORE` 后，可在节目选择标志上追加 `OOA_DTS_EXSS_MIX_RESAMPLE`，也可同时启用下文的压缩比例。省略转换标志时仍要求各资产采样率相同。CLI 能力名为 `dts_exss_mix_resample`，`--dts-native-mix --presentation N` 在支持时自动启用。
 
-- [48/96 kHz 异频节目](formats/dts.md#异频资产)按最低活动资产 ID 的采样率输出。检查 ABI 次版本及 `written_size` 后读取 `exss_mix_lookahead_samples`。该字段占用部分平台旧结构的尾部填充，仅按结构大小判断会误读旧库。它在 48 和 96 kHz 输出时分别为 40 和 80，时间轴已补偿。同频为 0。
+- [异频节目](formats/dts.md#异频资产)按最低活动资产 ID 的采样率输出。检查 ABI 次版本及 `written_size` 后读取 `exss_mix_lookahead_samples`。该字段占用部分平台旧结构的尾部填充，仅按结构大小判断会误读旧库。48/96 kHz 输出分别为 40 和 80。ABI 1.50 起，同一开关也接受 44.1/88.2 kHz 组合，输出分别为 72 和 144。时间轴已补偿。同频为 0。
 - 异频时 `dts_push` 收齐首组返回 `OOA_NEED_INPUT`，收齐后续组后交付前一组。无分片时每组一个 AU。分片时沿用下文的共同边界，组长可以变化。帧的源位置、字节数、采样范围和 DRC/XLL 掩码均对应实际交付的组，排除预卷。
 - `dts_clone` 保留滤波历史、待交付组和部分输入。`dts_finish` 排出末组，继续调用至 `OOA_END`。缺少 Core 分片时报告 `OOA_TRUNCATED`。同频节目仍在本组收齐时交付。
 

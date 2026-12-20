@@ -10,7 +10,6 @@
 namespace ooa::dts {
 namespace {
 using namespace std::string_view_literals;
-constexpr int half = MixResampler::half_taps;
 
 double bessel_i0(double x) {
     double sum = 1.0, term = 1.0;
@@ -21,16 +20,17 @@ double bessel_i0(double x) {
     }
     return sum;
 }
+} // namespace
 
-// Kaiser window, beta 10.06 (about 100 dB), on a 22 kHz windowed sinc at
-// 96 kHz. Each interpolation phase is normalised to unit DC gain so that a
-// constant input stays constant at the doubled rate.
-struct Taps {
+// Centre the Kaiser-windowed sinc transition between 20 kHz and the
+// lower Nyquist frequency. The shorter 2.05 kHz transition at 44.1 kHz
+// needs more taps than the 4 kHz transition at 48 kHz.
+struct MixResampler::Taps {
+    int half;
     std::vector<double> full;
-    std::array<std::array<double, half + 1>, 2> phases{};
+    std::array<std::vector<double>, 2> phases;
 
-    Taps() : full(2 * half + 1) {
-        constexpr double cutoff = 22000.0 / 96000.0, beta = 10.06;
+    Taps(int radius, double cutoff, double beta) : half(radius), full(2 * half + 1) {
         double sum = 0;
         for (int k = -half; k <= half; ++k) {
             const double x = 2 * cutoff * k;
@@ -40,8 +40,10 @@ struct Taps {
             sum += full[k + half] = 2 * cutoff * sinc * window;
         }
         for (auto& tap : full) tap /= sum;
-        // Output 2m + p reads input m + o with weight h[p - 2o], o in [-40, 40].
+        // Output 2m + p reads input m + o with weight h[p - 2o].
+        // Normalise each interpolation phase to unit DC gain.
         for (int p = 0; p < 2; ++p) {
+            phases[p].resize(half + 1);
             double total = 0;
             for (int o = -half / 2; o <= half / 2; ++o) {
                 const int j = p - 2 * o;
@@ -53,22 +55,27 @@ struct Taps {
     }
 };
 
-const Taps& taps() {
-    static const Taps instance;
-    return instance;
-}
-} // namespace
-
-const std::vector<double>& MixResampler::prototype() { return taps().full; }
-
 bool MixResampler::supported(unsigned input_rate, unsigned output_rate) noexcept {
-    return (input_rate == 48000 && output_rate == 96000) || (input_rate == 96000 && output_rate == 48000);
+    const auto [low, high] = std::minmax(input_rate, output_rate);
+    return (low == 44100 || low == 48000) && high == 2 * low;
 }
 
 MixResampler::MixResampler(unsigned input_rate, unsigned output_rate, unsigned channels)
     : channels_(channels), up_(input_rate < output_rate) {
     if (!supported(input_rate, output_rate) || !channels) throw "unsupported_dts_mix_clock"sv;
+    if (std::min(input_rate, output_rate) == 44100) {
+        static const Taps taps_44100{144, 21025.0 / 88200.0, 10.5};
+        taps_ = &taps_44100;
+    } else {
+        static const Taps taps_48000{80, 22000.0 / 96000.0, 10.06};
+        taps_ = &taps_48000;
+    }
 }
+
+const std::vector<double>& MixResampler::prototype() const noexcept { return taps_->full; }
+
+unsigned MixResampler::lookahead() const noexcept { return up_ ? taps_->half / 2 : taps_->half; }
+unsigned MixResampler::output_lookahead() const noexcept { return up_ ? taps_->half : taps_->half / 2; }
 
 void MixResampler::push(std::span<const float> interleaved) {
     if (ended_ || interleaved.size() % channels_) throw "unsupported_dts_mix_resampler_input"sv;
@@ -80,7 +87,7 @@ std::uint64_t MixResampler::available() const noexcept {
     const auto lead = lookahead();
     std::uint64_t limit = up_ ? 2 * pushed_ : pushed_ / 2;
     if (!ended_) {
-        // Highest input read by output n: n / 2 + 40 upward, 2n + 80 downward.
+        // Highest input read by output n: n / 2 + lead upward, 2n + lead downward.
         const std::uint64_t ready = pushed_ <= lead ? 0
                                     : up_ ? 2 * (pushed_ - lead)
                                           : (pushed_ - lead + 1) / 2;
@@ -96,7 +103,8 @@ float MixResampler::sample(std::int64_t index, unsigned channel) const noexcept 
 
 std::vector<float> MixResampler::read(unsigned frames) {
     if (frames > available()) throw "unsupported_dts_mix_resampler_lookahead"sv;
-    const auto& t = taps();
+    const auto& t = *taps_;
+    const int half = t.half;
     std::vector<float> output(std::size_t{frames} * channels_);
     for (unsigned i = 0; i < frames; ++i) {
         const auto n = static_cast<std::int64_t>(produced_ + i);

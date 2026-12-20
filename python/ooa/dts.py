@@ -548,8 +548,10 @@ class DtsReader:
     Positions are updated at each physical interval. On a chain of ExSS
     substreams, select the highest directory's presentation. Asset masks
     use bit 8 * substream + local ID.
-    ABI 1.49 accepts exss_mix_resample=True for native_exss_mix_v1. When
-    48 and 96 kHz assets mix, the lowest active ID sets the output rate.
+    ABI 1.49 accepts exss_mix_resample=True for native_exss_mix_v1 with
+    48/96 kHz assets. ABI 1.50 also accepts 44.1/88.2 kHz. The lowest
+    active ID sets the output rate. Lookahead is 40/80 output samples
+    for the first pair and 72/144 for the second.
     Each frame waits for the next complete group. Drain the last frame
     with finish() or decode(). The filter lookahead in DtsInfo is already
     accounted for in the delivered timeline.

@@ -324,10 +324,10 @@ struct ExssMixDecoder::Group {
 };
 
 struct ExssMixDecoder::State {
-    unsigned mask{}, rate{};
+    unsigned mask{}, rate{}, lookahead{};
     std::vector<Voice> voices;
     std::optional<Channels> outputs;
-    bool failed{}, resampling{};
+    bool failed{};
     Group held;
     unsigned delivered{}, fallbacks{};
     CoreGroup group;
@@ -344,7 +344,8 @@ struct ExssMixDecoder::State {
     }
 
     // A supplementary voice on another clock shares the reference clock and
-    // AU duration. OOA mixes at the primary rate, 48 kHz with 96 kHz only.
+    // AU duration. The primary clock fixes the filter and output lookahead
+    // for every converted voice in the presentation.
     void check_clock(Voice& voice, const DtsPcmResult& pcm, const DtsPcmResult& primary, bool convert) {
         if (!voice.rate) voice.rate = pcm.sample_rate;
         if (pcm.sample_rate != voice.rate) throw "unsupported_dts_mix_clock"sv;
@@ -352,12 +353,13 @@ struct ExssMixDecoder::State {
             if (pcm.frames != primary.frames) throw "unsupported_dts_mix_clock"sv;
             return;
         }
-        if (!convert || !MixResampler::supported(voice.rate, rate) ||
-            std::uint64_t{pcm.frames} * rate != std::uint64_t{primary.frames} * voice.rate)
+        if (!convert || std::uint64_t{pcm.frames} * rate != std::uint64_t{primary.frames} * voice.rate)
             throw "unsupported_dts_mix_clock"sv;
-        if (!voice.resampler) voice.resampler.emplace(voice.rate, rate, pcm.channels);
+        if (!voice.resampler) {
+            voice.resampler.emplace(voice.rate, rate, pcm.channels);
+            lookahead = voice.resampler->output_lookahead();
+        }
         if (voice.resampler->channels() != pcm.channels) throw "unsupported_dts_mix_layout_change"sv;
-        resampling = true;
     }
 
     // Decode every active asset of one AU and resolve its controls. The
@@ -607,7 +609,7 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
         if (!result) return result;
         // All voices have advanced by a complete group. A resampled
         // voice now has the future samples needed by the preceding one.
-        if (state.resampling) std::swap(next, state.held);
+        if (state.lookahead) std::swap(next, state.held);
         result = deliver(next);
     }
     selection_.asset_id = std::countr_zero(state.mask);
@@ -645,11 +647,10 @@ unsigned ExssMixDecoder::held_bytes() const noexcept { return state_ ? state_->h
 
 unsigned ExssMixDecoder::held_samples() const noexcept { return state_ ? state_->held.samples : 0; }
 
-bool ExssMixDecoder::resampling() const noexcept { return state_ && state_->resampling; }
+bool ExssMixDecoder::resampling() const noexcept { return lookahead_samples() != 0; }
 
 unsigned ExssMixDecoder::lookahead_samples() const noexcept {
-    if (!resampling()) return 0;
-    return state_->rate == 96000 ? MixResampler::half_taps : MixResampler::half_taps / 2;
+    return state_ ? state_->lookahead : 0;
 }
 
 } // namespace ooa::dts

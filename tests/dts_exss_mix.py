@@ -15,7 +15,7 @@ from dts_express_container import mkv_entry, movie
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
-from fixtures.dts_embedded import alignment_parts, asset, bits, multiplex, split
+from fixtures.dts_embedded import alignment_parts, asset, bits, joined_core, multiplex, split
 from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
                               mix_au, stereo_mix, xll_parts)
 from fixtures.mix_resample import resample
@@ -100,7 +100,8 @@ class MixedAudio(unittest.TestCase):
         self.assertEqual(report['backend_profile'], 'native_exss_mix')
         # Voices on one clock keep the immediate, unconverted mix.
         self.assertEqual(report.get('exss_resampled', False), resampled)
-        self.assertEqual(report.get('exss_mix_lookahead_samples', 0), rate // 1200 if resampled else 0)
+        ahead = {44100: 72, 88200: 144, 48000: 40, 96000: 80}
+        self.assertEqual(report.get('exss_mix_lookahead_samples', 0), ahead[rate] if resampled else 0)
         self.assertEqual((report['presentation'], report['asset_index'], report['asset_mask']),
                          (index, (mask & -mask).bit_length() - 1, mask))
         self.assertEqual((report['sample_rate'], report['frames'], report['channels']),
@@ -740,11 +741,47 @@ class MixedAudio(unittest.TestCase):
                    mix_au((self.cores[1], stereo[0]), (None, Direct(61)))]
         self.decode(changed, '--presentation', '0', reject=True)
 
+    def test_resampled_44100_family(self):
+        # Construction 19 carries just the Core. Construction 21 carries
+        # its own 44.1 kHz reference and the 88.2 kHz XLL, including a
+        # residual on AU 1. Decode the unsplit originals independently.
+        ma = hd(self.root / 'ma-88200.dts').samples
+        cores = tuple(split(au)[0] for au in ma)
+        high = xll_parts(ma, buffered=False)
+        low_info, low_data = self.decode(cores, mode='core')
+        high_info, high_data = self.decode(ma, mode='xll-core')
+        for info, data, rate, ticks in ((low_info, low_data, 44100, 512), (high_info, high_data, 88200, 1024)):
+            self.assertEqual((info['sample_rate'], info['frames']), (rate, ticks * len(ma)))
+            self.assertTrue(all(any(plane) for plane in zip(*frames(data))))
+        for rate, other, first, second, main, extra, ticks in (
+                (44100, 88200, cores, high, frames(low_data), frames(high_data), 512),
+                (88200, 44100, high, cores, frames(high_data), frames(low_data), 1024)):
+            # A one-AU programme is delivered only by finish(). A longer
+            # programme needs the next AU at every internal FIR boundary.
+            for count in (1, len(ma)):
+                with self.subTest(primary=rate, aus=count):
+                    units = [mix_au(pair, (None, Direct(61)), clock=44100, rates=(rate, other))
+                             for pair in zip(first[:count], second)]
+                    converted = resample(extra[:count * 512 * other // 44100], other, rate)
+                    expected = [(l + a, r + b) for (l, r), (a, b) in zip(main, converted)]
+                    self.compare(units, expected, rate=rate, ticks=ticks, resampled=True, relative=1e-6)
+
+        # Both are valid, decodable Core frames. The first lasts twice
+        # the ExSS interval, the second uses a different clock family.
+        for core, rate in ((joined_core(cores[:2]), 44100), (self.cores[0], 48000)):
+            unit = mix_au((high[0], core), (None, Direct(61)), clock=44100, rates=(88200, rate))
+            self.decode([unit], '--presentation', '0', reject=True)
+
     def test_resampled_core_groups(self):
+        for clock in (44100, 48000):
+            with self.subTest(clock=clock):
+                self.check_resampled_core_groups(clock)
+
+    def check_resampled_core_groups(self, clock):
         # The Core windows close after 2, 1, 4 and 8 AUs. The last group
         # is the largest, so its duration and DRC must come from the drain.
-        low = self.cores * 5
-        high = hd(self.root / 'ma-96000.dts', repeat=5).samples[:15]
+        high = hd(self.root / f'ma-{clock * 2}.dts', repeat=5).samples[:15]
+        low = self.cores * 5 if clock == 48000 else tuple(split(au)[0] for au in high)
 
         def parts(source, periods, kind, rate):
             offset = 0
@@ -752,16 +789,16 @@ class MixedAudio(unittest.TestCase):
                 yield from alignment_parts(source[offset:offset + period], period, kind=kind, rate=rate, mix=True)
                 offset += period
 
-        first = tuple(parts(low, (2, 1, 4, 8), 19, 48000))
-        second = tuple(parts(high, (2, 1, 2, 2, 4, 4), 21, 96000))
+        first = tuple(parts(low, (2, 1, 4, 8), 19, clock))
+        second = tuple(parts(high, (2, 1, 2, 2, 4, 4), 21, clock * 2))
         # Decode each original, unsplit voice separately. The reference FIR
         # sees the entire programme, including every primed interval.
         a = self.source(low)
         b = frames(self.decode(high, mode='xll-core')[1])
         for primary, extra, main, aux, rate, other in (
-                (first, second, a, b, 48000, 96000), (second, first, b, a, 96000, 48000)):
-            ticks = 512 * rate // 48000
-            units = [mix_au(pair, (None, Direct(0 if i % 2 else 61)), rates=(rate, other),
+                (first, second, a, b, clock, 2 * clock), (second, first, b, a, 2 * clock, clock)):
+            ticks = 512 * rate // clock
+            units = [mix_au(pair, (None, Direct(0 if i % 2 else 61)), rates=(rate, other), clock=clock,
                             order=(i % 2, 1 - i % 2), drc=(103 if i == 0 else None, 139 if i == 14 else None))
                      for i, pair in enumerate(zip(primary, extra))]
             expected = []
@@ -775,7 +812,7 @@ class MixedAudio(unittest.TestCase):
                     report = self.compare(units, expected[skip * ticks:], preroll=skip, rate=rate, ticks=ticks,
                                           resampled=True, relative=1e-6)
                     self.check_drc(report, 2 if skip else 3)
-                    self.check_xll(report, 2 if rate == 48000 else 1)
+                    self.check_xll(report, 2 if rate == clock else 1)
                     if skip < 14:
                         self.assertEqual((report['core_frames'], report['exss_core_max_aus']), (groups, 8))
             self.decode(units[:-1], '--presentation', '0', reject=True)

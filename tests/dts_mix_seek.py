@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Seek a 48/96 kHz ExSS mix on the primary asset's edited PCM clock."""
+"""Seek a mixed-rate ExSS programme on the primary asset's edited PCM clock."""
 import json
 from pathlib import Path
 import re
@@ -14,7 +14,7 @@ from dts_express_container import mkv_entry, movie
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
-from fixtures.dts_embedded import alignment_parts
+from fixtures.dts_embedded import alignment_parts, split
 from fixtures.dts_mix import Direct, mix_au
 
 
@@ -72,7 +72,8 @@ class MixSeek(unittest.TestCase):
         actual, report = self.render(source, rate, target, (*options, '--ranges', self.schedule,
                                                            '--interval', '256', '--max-checkpoints', str(budget)))
         self.assertEqual((report[0]['decoded_samples'], report[0]['edited_samples']), (decoded, length))
-        self.assertEqual(report[0]['exss_mix_lookahead_samples'], 40 * (rate // 48000))
+        ahead = {44100: 72, 88200: 144, 48000: 40, 96000: 80}
+        self.assertEqual(report[0]['exss_mix_lookahead_samples'], ahead[rate])
         self.assertLessEqual(report[-1]['checkpoints'], budget)
         for output in (sequential, report):
             segment, = (row for row in output if row['type'] == 'segment')
@@ -94,6 +95,25 @@ class MixSeek(unittest.TestCase):
                     if count > 1:
                         self.assertGreater(last['checkpoint_frame'], 0)
                         self.assertLess(last['bytes_read'], self.raw.stat().st_size)
+
+    def test_44100_group_boundaries(self):
+        ma = hd(self.root / 'ma-88200.dts', repeat=4).samples
+        low = alignment_parts(tuple(split(au)[0] for au in ma), 4, kind=19, rate=44100, mix=True)
+        high = alignment_parts(ma, 2, rate=88200, mix=True)
+        for voices, rates, ticks in (((low, high), (44100, 88200), 512), ((high, low), (88200, 44100), 1024)):
+            units = tuple(mix_au(pair, (None, Direct(61)), clock=44100, rates=rates) for pair in zip(*voices))
+            self.raw.write_bytes(b''.join(units))
+            rate = rates[0]
+            count = ticks * len(units)
+            with self.subTest(rate=rate):
+                full, _ = self.compare(self.raw, rate, count, ticks * 4)
+                # The 44.1 kHz track delay rounds to one sample on the
+                # 88.2 kHz output and zero on the 44.1 kHz output.
+                mkv = self.root / 'clock.mkv'
+                entry = mkv_entry(2, 44100, codec_delay_ns=8000)
+                mkv.write_bytes(matroska_tracks([entry], [(1, 0, units, 0, 'ebml', None)]))
+                first = 1 if rate == 88200 else 0
+                self.compare(mkv, rate, count, ticks * 4 - first, expected=clip(full, first, count, 2))
 
     def test_split_core_and_preroll(self):
         # The first physical AU primes XLL inside a split Core. The

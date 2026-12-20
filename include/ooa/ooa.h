@@ -1629,6 +1629,7 @@ typedef struct {
 #define OOA_DTS_EXSS_MIX_DRC_PERCENT UINT32_C(0x20000000)
 /* ABI 1.49. Reader configuration only. Allow 48/96 kHz ExSS assets
    sharing a frame duration to mix at the lowest active asset ID's rate.
+   ABI 1.50 also supports 44.1/88.2 kHz within that clock family.
    Requires OOA_DTS_NATIVE_EXSS_MIX_V1 and OOA_DTS_SELECT_EXSS_PRESENTATION.
    Check abi_minor >= 49 and OOA_DTS_NATIVE_CORE before opting in. */
 #define OOA_DTS_EXSS_MIX_RESAMPLE UINT32_C(0x10000000)
@@ -1849,9 +1850,10 @@ typedef struct {
        1..8 excludes preroll. Zero for paths without grouped Core delivery.
        access_unit_bytes spans the group, including its ExSS headers. */
     uint32_t exss_core_aus;
-    /* ABI 1.49. FIR lookahead in output samples (40 at 48 kHz, 80 at
-       96 kHz), zero without conversion. Already compensated in the PCM
-       timeline. Check abi_minor and written_size before reading. */
+    /* ABI 1.49. FIR lookahead in output samples (40/80 at 48/96 kHz,
+       72/144 at 44.1/88.2 kHz since 1.50), zero without conversion.
+       Already compensated in the PCM timeline. Check abi_minor and
+       written_size before reading. */
     uint32_t exss_mix_lookahead_samples;
 } ooa_dts_info;
 

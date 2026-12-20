@@ -1353,6 +1353,8 @@ class DtsReaderTests(unittest.TestCase):
                 cls.dual = (Path(directory) / "core-dual.dts").read_bytes()
             if cls.native_core and cls.library.abi >= (1, 45):
                 cls.ma_stereo = hd(Path(directory) / "ma-stereo.dts").samples
+            if cls.native_core and cls.library.abi >= (1, 50):
+                cls.ma_88200 = hd(Path(directory) / "ma-88200.dts").samples
             if cls.native_core and cls.library.abi >= (1, 46):
                 cls.spans = {n: hd(Path(directory) / f"core-span-{512 * n}.dts").samples for n in (2, 4, 8)}
             if cls.native_core and cls.library.abi >= (1, 48):
@@ -2385,6 +2387,30 @@ class DtsReaderTests(unittest.TestCase):
         high = self.xll["96"]
         size = len(high) // 3
         return cores, xll_parts([high[i:i + size] for i in range(0, len(high), size)], kind=17, buffered=False)
+
+    def test_exss_mix_44100_snapshot(self):
+        if not self.native_core or self.library.abi < (1, 50):
+            self.skipTest("requires 44.1/88.2 kHz ExSS")
+        low = tuple(dts_embedded.split(au)[0] for au in self.ma_88200)
+        high = xll_parts(self.ma_88200, buffered=False)
+        options = dict(presentation="native_exss_mix_v1", exss_presentation=0, exss_mix_resample=True)
+        for voices, rates, count, lead in (((low, high), (44100, 88200), 512, 72),
+                                            ((high, low), (88200, 44100), 1024, 144)):
+            packets = [mix_au(pair, (None, Direct(61)), clock=44100, rates=rates) for pair in zip(*voices)]
+            with self.subTest(rate=rates[0]), self.library.dts_reader(**options) as reader:
+                reference = self.collect_dts(reader.decode(packets))
+                self.assertEqual(len(reference), len(packets))
+                for i, (_, meta, scene) in enumerate(reference):
+                    self.assertEqual(meta.exss_mix_lookahead_samples, lead)
+                    self.assertEqual((scene.sample_rate, scene.start_sample, scene.sample_count),
+                                     (rates[0], count * i, count))
+                reader.reset()
+                # Snapshot with one held interval and an incomplete next AU.
+                first = packets[0] + packets[1][:31]
+                self.assertEqual(reader.push(first), (len(first), None))
+                with reader.clone(0) as branch:
+                    reader.close()
+                    self.assertEqual(self.collect_dts(branch.decode([packets[1][31:], *packets[2:]])), reference)
 
     def test_exss_mix_resampled_pcm_and_drain(self):
         cores, parts = self.mixed_rate_assets()

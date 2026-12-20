@@ -540,7 +540,7 @@ class Library:
         return self._dts_capability(48, DTS_NATIVE_CORE)
 
     def can_decode_dts_exss_mix_resample(self) -> bool:
-        """Whether the native ExSS mixer can combine 48 and 96 kHz assets."""
+        """Whether the native ExSS mixer can combine 48/96 kHz assets (also 44.1/88.2 kHz from ABI 1.50)."""
         return self._dts_capability(49, DTS_NATIVE_CORE)
 
     def _dts_uhd_capability(self, minor: int, flag: int) -> bool:
@@ -807,6 +807,7 @@ class Library:
         ABI 1.48 adds split Core spatial presentations, multiple ExSS
         substreams, per-asset compression and active XLL replacement sets.
         ABI 1.49 adds opt-in 48/96 kHz ExSS mixing with exss_mix_resample.
+        ABI 1.50 also accepts 44.1/88.2 kHz with the same option.
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

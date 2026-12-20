@@ -137,18 +137,26 @@ ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 
 ### 异频资产
 
-例如，48 kHz 的 Core 原声配 96 kHz 的独立 XLL 评论。两路共用 ExSS 参考时钟，每个 AU 的时长相同。[C 接口](../HOST_API.md#exss-0-多资产混音)与 [Python](../PYTHON.md) 显式启用转换。`ooa_streams decode dts-mix` 和支持 ABI 1.49 的 `ooa inspect`、`ooa render` 的 `--dts-native-mix` 自动启用。输出采样率、前瞻和尾部处理遵循以下 OOA 规则，仍需独立编码器与渲染器核对。
+每个 AU 内，各路资产共用 ExSS 参考时钟，解码出的 PCM 时长须相同。例如 44.1 kHz 的 512 个 Core 样本对应 88.2 kHz 的 1,024 个 MA 样本。混音器以最低活动 ID 的资产为主，按它的采样率输出。其他资产可以同频，或在下表的同一行内双向转换。跨行组合、其他倍率和连续读取中的变频均超出支持范围。
 
-- 输出采样率取主资产（最低活动 ID）的采样率。其余资产须为同一采样率，或与之成 48/96 kHz 的 2:1 关系。其他比例、44.1 kHz 系列和中途改变采样率的资产仍报告 `unsupported_dts_mix_clock`。
+[C 接口](../HOST_API.md#exss-0-多资产混音)和 [Python](../PYTHON.md#exss-异频混音) 需显式启用转换。`ooa_streams decode dts-mix` 及 `ooa inspect`、`ooa render` 的 `--dts-native-mix` 自动启用。`exss_mix_lookahead_samples` 按**输出**采样率计数，例如 44.1 → 88.2 kHz 报告 144，反向报告 72。
+
+| 采样率（kHz） | 起始 ABI | 前瞻（样本） | 抽头数 | Kaiser β | 截止频率 | 阻带起点 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 48 ↔ 96 | 1.49 | 40 / 80 | 161 | 10.06 | 22 kHz | 24 kHz |
+| 44.1 ↔ 88.2 | 1.50 | 72 / 144 | 289 | 10.5 | 21.025 kHz | 22.05 kHz |
+
+[转换器](../../src/dts/mix_resampler.cpp)在较高采样率上采用对称的 Kaiser 窗 sinc 滤波器，通带至 20 kHz。升采样的两个相位各自归一为单位直流增益。低采样率的第 k 个样本与高采样率的第 2k 个样本对齐，滤波前瞻已补偿，音频起点和总时长保持不变。这是 OOA 的混音规则，独立编码器与厂商混音器的互通仍待核验。
+
 - 转换在[混音前压缩](#混音前动态范围压缩)、声道缩放和矩阵之前进行。DRC 系数、C.7 线性过渡和后级增益都按输出采样率的 PCM 计算，与同频资产一致。
-- [转换器](../../src/dts/mix_resampler.cpp)使用 161 抽头 Kaiser 窗 sinc（β = 10.06，96 kHz 下截止 22 kHz）。实测通带至 20 kHz 的波动在 ±0.0001 dB 以内，24 kHz 起阻带不高于 −100 dB。升采样的两个相位各自归一为单位直流增益。两种采样率按零相位对齐，48 kHz 的第 k 个样本对应 96 kHz 的第 2k 个样本，不引入额外延迟。
-- 滤波器需要 40 个 48 kHz 样本或 80 个 96 kHz 样本的前瞻。`exss_mix_lookahead_samples` 按**输出**采样率计数，48→96 kHz 报告 80，96→48 kHz 报告 40。转换器补偿了滤波延迟，音频起点和总时长保持不变。
 - 异频混音保留一组音频，收齐下一组时交付。普通节目每组一个 AU，[分片 Core](#内嵌-core-分片) 在各路共同边界分组。结尾按静音延拓滤波窗口，排出最后一组。
 - 预卷 AU 同样送入转换器以建立滤波历史，初始等待期间的 XLL 预卷按完整 AU 的时长推进滤波器。显式静音的资产在重采样后保持静音，避免下一帧的声音进入静音末尾。
 
 同频节目在本组收齐后立即输出，前瞻为 0。`ooa_streams` 仅在发生转换时给出 `"exss_resampled":true` 和前瞻样本数。`ooa tracks` 在节目中、`ooa inspect` 在帧中、`ooa render` 在输入信息中报告前瞻。
 
-[滤波器测试](../../tests/dts_mix_resampler_tests.cpp)用独立的 long double 实现核对系数和逐样本卷积，并以脉冲检查对齐、以正弦和扫频检查通带与混叠、以反相和静音声道检查通道独立性，另验跨 AU 分块、复制后续读和总长度。[混音测试](../../tests/dts_exss_mix.py)用[离线参考](../../tests/fixtures/mix_resample.py)对整段节目一次性滤波，覆盖两种转换方向、AU 1 内的主声道缩放过渡、预卷、单 AU 节目和拒绝情形，误差上限为节目峰值的 10⁻⁶。[文件测试](../../tests/dts_mix_host_cli.py)核对裸流、MKV 同块多帧和 MP4 的跨组裁剪。[随机访问测试](../../tests/dts_mix_seek.py)按连续渲染的样本位置核对回读结果。
+[滤波器测试](../../tests/dts_mix_resampler_tests.cpp)按 1 Hz 步长扫描两个方向的频响。48/96 kHz 的通带最大偏差为 0.00009416 dB，阻带峰值为 −100.65 dB。44.1/88.2 kHz 分别为 0.00005642 dB 和 −104.24 dB。测试另用独立的 long double 实现核对系数和逐样本卷积，用脉冲、正弦、扫频、反相和静音声道检查对齐、混叠及通道独立性，覆盖分块、复制后续读和总长度。
+
+[混音测试](../../tests/dts_exss_mix.py)分别解码自写 Core 和含 XLL 残差的 MA 资产，用[离线参考](../../tests/fixtures/mix_resample.py)对整段节目一次性滤波。两组采样率均验证双向混音、单 AU 收尾、1/2/4/8 个 AU 的 Core 组、预卷、增益过渡和末组 DRC，逐样本误差上限为节目峰值的 10⁻⁶。[文件测试](../../tests/dts_mix_host_cli.py)和[随机访问测试](../../tests/dts_mix_seek.py)用 48/96 kHz 节目核对裸流、MKV、MP4 的跨组裁剪和回读。
 
 ### 混音范围
 
