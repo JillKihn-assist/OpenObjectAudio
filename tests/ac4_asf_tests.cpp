@@ -34,6 +34,7 @@ std::vector<std::uint8_t> pack(std::string_view binary) {
 void reject(const AsfSpectrum& result) {
     CHECK(!result.error.empty() && !result.consumed_bits);
     CHECK(result.lines[0].empty() && result.lines[1].empty());
+    CHECK(result.block_lengths[0].empty() && result.block_lengths[1].empty());
 }
 
 void mono() {
@@ -45,7 +46,8 @@ void mono() {
         const std::uint8_t data[]{0x28, 0x83, 0xc4, word, 0xc2, 0x00, 0xff};
         const auto s = decode(data);
         CHECK(s.error.empty() && s.consumed_bits == 42 && s.max_sfb[0] == 17);
-        CHECK(s.lines[1].empty());
+        CHECK(s.block_lengths[0] == std::vector<unsigned>{2048});
+        CHECK(s.lines[1].empty() && s.block_lengths[1].empty());
         CHECK(s.lines[0].size() == 2048 && s.lines[0][85] == 256 * sign);
         CHECK(std::count(s.lines[0].begin(), s.lines[0].end(), 0.) == 2047);
     }
@@ -102,8 +104,8 @@ void stereo() {
         for (std::size_t n = 0; n < data.size(); ++n) reject(pair(Bytes(data).first(n)));
     }
 
-    // A-SPX, right SSF, partial transform or noise fill.
-    for (const auto bit : {0u, 1u, 11u, 12u, 70u}) {
+    // A-SPX, right SSF or noise fill.
+    for (const auto bit : {0u, 1u, 11u, 70u}) {
         auto bad = headers + left + right;
         bad[bit] = bad[bit] == '0' ? '1' : '0';
         reject(pair(pack(bad)));
@@ -145,9 +147,145 @@ void high_frame_rates() {
             CHECK(std::count(lines.begin(), lines.end(), 0.) == length - 2);
         }
         reject(pair(header + std::bitset<6>(bands + 1).to_string() + "10" + tracks));
-        reject(pair("00101" + bits.substr(5))); // Partial blocks.
         if (length <= 512) reject(pair("00111" + bits.substr(5))); // Reserved transform.
     }
+}
+
+void mixed_windows() {
+    // 1920 = (480 + 480) + 960. The first two windows form one group.
+    // Only one grouping bit is present. Both section headers precede the
+    // spectra, with 3-bit then 5-bit lengths. The first window of band 0
+    // is silent. Deltas +4, +4 apply to band 1 and the next group's band 0.
+    const std::string layout = "0" "10" "11" "000010" "000001" "1";
+    const std::string data = "0001001" "000100000" "1" "01110" "01000" "01100" "01011"
+                             "01100100" "000101" "000101" "0";
+    const std::vector<unsigned> lengths{480, 480, 960};
+    const auto bits = "00" + layout + data;
+    const auto mono = decode(pack(bits), 0);
+    CHECK(mono.error.empty() && mono.consumed_bits == bits.size());
+    CHECK(mono.block_lengths[0] == lengths);
+    const auto& x = mono.lines[0];
+    CHECK(x.size() == 1920 && std::count(x.begin(), x.end(), 0.) == 1916);
+    CHECK(x[481] == 1 && x[4] == -2 && x[487] == 2 && x[963] == -4);
+
+    // SAP time prediction falls back to frequency on a max_sfb change.
+    // Group 0 has alpha=2 for both bands and windows. Group 1 starts at 1.
+    const std::string silent = "0000001" "000000000" "01100100" "0";
+    const auto paired = "001" + layout + "1111" "0101" "0100" + data + silent;
+    const auto s = decode(pack(paired), 0, 48000, 1);
+    CHECK(s.error.empty() && s.consumed_bits == paired.size());
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        CHECK(s.block_lengths[ch] == lengths && s.lines[ch].size() == x.size());
+        for (unsigned i = 0; i < x.size(); ++i) {
+            const double gain = i < 960 ? 0.2 : 0.1;
+            CHECK(std::abs(s.lines[ch][i] - x[i] * (ch ? 1 - gain : 1 + gain)) < 1e-13);
+        }
+    }
+    const auto bytes = pack(paired);
+    for (std::size_t n = 0; n < bytes.size(); ++n) reject(decode(Bytes(bytes).first(n), 0, 48000, 1));
+
+    // Reverse the window transition. Both groups have one band, so the
+    // second group predicts alpha=2+1 despite the change from 768 to 96.
+    const std::string reverse =
+        "001" "0" "11" "00" "000001" "0001" "1111111" "1111" "0101" "0100"
+        "000100000" "0001000" "01110" "1111111" "01100" "01100100" "1" "0"
+        "000000000" "0000000" "01100100" "0";
+    const auto t = decode(pack(reverse), 3, 48000, 1);
+    CHECK(t.error.empty() && t.consumed_bits == reverse.size());
+    const std::vector<unsigned> reverse_lengths{768, 96, 96, 96, 96, 96, 96, 96, 96};
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        CHECK(t.block_lengths[ch] == reverse_lengths && t.lines[ch].size() == 1536);
+        CHECK(std::abs(t.lines[ch][1] - (ch ? 0.8 : 1.2)) < 1e-13);
+        CHECK(std::abs(t.lines[ch][1443] - (ch ? 0.7 : 1.3)) < 1e-13);
+    }
+}
+
+void independent_windows() {
+    // 512 lines, L = two 256s, R = four 128s grouped as 3+1.
+    const std::string bits = "000" "0" "01" "00001" "1" "0" "00" "0001" "110"
+                             "0001000" "01110" "01011" "01100100" "0"
+                             "0001000" "0001000" "01111" "01001" "1" "01101" "01101100" "000100" "0";
+    const auto s = decode(pack(bits), 10, 48000, 1);
+    CHECK(s.error.empty() && s.consumed_bits == bits.size());
+    CHECK(s.block_lengths[0] == std::vector<unsigned>(2, 256));
+    CHECK(s.block_lengths[1] == std::vector<unsigned>(4, 128));
+    const auto& [l, r] = s.lines;
+    CHECK(l.size() == 512 && std::count(l.begin(), l.end(), 0.) == 510 && l[1] == 1 && l[259] == -1);
+    CHECK(r.size() == 512 && std::count(r.begin(), r.end(), 0.) == 509);
+    CHECK(r[0] == 4 && r[129] == -4 && r[386] == 2);
+}
+
+void stereo_groups() {
+    // Two separate 1024 windows. I0 has a unit coefficient at bins 1,5,9
+    // in both groups. I1 is silent. Mask 01/11 leaves the first pair of
+    // group 0 unused. SAP deltas are +2, +1, +1 in transmission order.
+    const std::string layout = "001" "0" "11" "11" "000011" "0";
+    const std::string tracks =
+        "000100010" "000100010" "011100111001110" "011100111001110" "01100100" "11111" "0"
+        "000000010" "000000010" "01100100" "0";
+    struct Case {
+        const char* params;
+        std::array<double, 6> left, right;
+    };
+    const Case cases[]{
+        {"01" "101" "010", {1, 1, 1, 1, 1, 1}, {1, 0, 1, 0, 1, 0}},
+        {"110" "0111" "0" "0101" "0100" "0100", {1, 1, 1.2, 1.1, 1.1, 1.2}, {0, 0, 0.8, 0.9, 0.9, 0.8}},
+        {"110" "0111" "1" "0101" "0100" "0100", {1, 1, 1.2, 1.1, 1.1, 1.3}, {0, 0, 0.8, 0.9, 0.9, 0.7}},
+    };
+    for (const auto& c : cases) {
+        const auto bits = layout + c.params + tracks;
+        const auto s = decode(pack(bits), 13, 44100, 1);
+        CHECK(s.error.empty() && s.consumed_bits == bits.size());
+        for (unsigned ch = 0; ch < 2; ++ch) {
+            CHECK(s.block_lengths[ch] == std::vector<unsigned>(2, 1024));
+            CHECK(s.lines[ch].size() == 2048);
+            for (unsigned i = 0; i < 6; ++i) {
+                const auto bin = (i / 3) * 1024 + (i % 3) * 4 + 1;
+                CHECK(std::abs(s.lines[ch][bin] - (ch ? c.right[i] : c.left[i])) < 1e-13);
+            }
+        }
+    }
+}
+
+void partial_band_limits() {
+    // B.6 and B.7. All windows share one group, including across the
+    // middle of a 16-window frame. Only the final band uses book 1.
+    struct Case {
+        unsigned index, windows, length, last_start;
+        const char* transform;
+        const char* max_sfb;
+        const char* skip;
+    };
+    const Case cases[]{
+        {5, 2, 480, 460, "10", "100100", "111111111111110"},
+        {7, 4, 256, 224, "01", "10100", "111111100"},
+        {5, 4, 240, 224, "01", "10100", "111111100"},
+        {8, 4, 192, 172, "01", "10010", "111111010"},
+        {13, 16, 128, 112, "00000", "1110", "111101"},
+        {0, 16, 120, 112, "00000", "1110", "111101"},
+        {3, 16, 96, 80, "00000", "1100", "111011"},
+    };
+    for (const auto& c : cases) {
+        const auto quads = c.windows * (c.length - c.last_start) / 4;
+        const auto bits = std::string("00") + c.transform + c.max_sfb + std::string(c.windows - 1, '1')
+                        + "0000" + c.skip + "0001000" "01111" + std::string(quads - 2, '1')
+                        + "01011" "01100100" "0";
+        const auto s = decode(pack(bits), c.index);
+        CHECK(s.error.empty() && s.consumed_bits == bits.size());
+        CHECK(s.block_lengths[0] == std::vector<unsigned>(c.windows, c.length));
+        const auto& lines = s.lines[0];
+        CHECK(lines.size() == c.windows * c.length);
+        CHECK(lines[c.last_start] == 1 && lines.back() == -1);
+        CHECK(std::count(lines.begin(), lines.end(), 0.) == c.windows * c.length - 2);
+    }
+    // Sixteen distinct groups. A reserved codebook in the last section
+    // invalidates the whole track, even when earlier groups are silent.
+    std::string separate = "0000000" "0001" "000000000000000";
+    for (unsigned i = 0; i < 15; ++i) separate += "0000000";
+    const auto last = decode(pack(separate + "0001000" "01111" "01100100" "0"));
+    CHECK(last.error.empty() && last.lines[0].size() == 2048 && last.lines[0][1920] == 1);
+    reject(decode(pack(separate + "1100000" "01111" "01100100" "0")));
+    reject(decode(pack("00" "00" "1111" "111" "0000" "111111000" "01100100" "0"), 10)); // 15 > 14.
 }
 
 void codebooks() {
@@ -214,7 +352,7 @@ void invalid_data() {
         {0x20, 0xe0},       // Reserved codebook 12.
         {0x20, 0x80, 0x40}, // Two bands in a one-band spectrum.
         {0x20, 0x8f, 0xc0}, // Escaped section length exceeds max_sfb.
-        {0x80}, {0x40}, {0x00}, {0x20, 0, 0x40}, // A-SPX, SSF, partial blocks, noise fill.
+        {0x80}, {0x40}, {0x20, 0, 0x40}, // A-SPX, SSF, noise fill.
     };
     for (const auto& data : invalid) reject(decode(data));
     constexpr std::uint8_t mono[]{0x20, 0, 0};
@@ -232,6 +370,10 @@ int main() try {
     mono();
     stereo();
     high_frame_rates();
+    mixed_windows();
+    independent_windows();
+    stereo_groups();
+    partial_band_limits();
     codebooks();
     band_limits();
     invalid_data();

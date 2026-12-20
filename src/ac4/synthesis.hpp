@@ -7,8 +7,8 @@
 
 namespace ooa::ac4 {
 
-// TS 103 190-1 §5.5, one continuous channel at a fixed full-frame
-// transform size. Each call emits N pIMDCT samples
+// TS 103 190-1 §5.5, one continuous channel with a fixed frame length.
+// Each call takes one full or partial block and emits N pIMDCT samples
 // before frame alignment, QMF processing or sample-rate conversion.
 class Synthesis {
 public:

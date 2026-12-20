@@ -1606,7 +1606,7 @@ constexpr const char* usage =
     "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
 #ifdef OOA_HAVE_AC4_ASF
     "ooa_streams decode ac4-asf INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK]\n"
-    "    Part 1 mono or stereo, full-frame transforms. Interleaved PCM before metadata processing.\n"
+    "    Part 1 SIMPLE mono or stereo, including block switching. PCM before metadata processing.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"

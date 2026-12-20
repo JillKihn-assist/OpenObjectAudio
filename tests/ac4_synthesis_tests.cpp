@@ -26,7 +26,7 @@ std::vector<double> window(unsigned n) {
     double sum = 0;
     for (unsigned i = 0; i <= n; ++i) {
         const double r = 2. * i / n - 1.;
-        const double alpha = n < 768 ? 4.5 : n < 1536 ? 4. : 3.;
+        const double alpha = n <= 128 ? 6. : n <= 256 ? 5. : n <= 512 ? 4.5 : n <= 1024 ? 4. : 3.;
         const double x = alpha * pi * std::sqrt(1 - r * r);
         for (unsigned j = 0; j < 32; ++j)
             sum += std::exp(x * std::cos(pi * (j + .5) / 32));
@@ -102,6 +102,52 @@ void impulses(unsigned n, std::span<const double> w) {
         for (unsigned t = 0; t < n; ++t) compare(n, t, pcm[t], offset ? 0. : source[t]);
     }
 }
+// Forward-transform impulses on a single PCM timeline. Partial transforms
+// stay centred in a full frame; the shorter neighbour sets each slope.
+void switching(unsigned full) {
+    Synthesis synthesis(full);
+    std::vector<unsigned> sizes{full};
+    for (unsigned n = full / 2; n >= 96; n /= 2) sizes.push_back(n);
+    const auto slope = [](unsigned i, unsigned length, const auto& w) {
+        const auto width = static_cast<unsigned>(w.size() / 2);
+        const auto start = (length - width) / 2;
+        if (i < start) return 0.;
+        return i < start + width ? w[i - start] : 1.;
+    };
+    for (const auto a : sizes) {
+        for (const auto b : sizes) {
+            synthesis.reset();
+            const unsigned lengths[]{full, a, b, full};
+            const auto middle = full + a + full / 2;
+            const auto half = std::min(a, b) / 2;
+            const std::array impulses{middle - half - 1, middle - half, middle - 1, middle, middle + half - 1,
+                                      middle + half};
+            unsigned offset = 0;
+            for (unsigned j = 0; j < 4; ++j) {
+                const auto n = lengths[j];
+                const auto start = offset + (full - n) / 2;
+                const auto left = window(j ? std::min(n, lengths[j - 1]) : n);
+                const auto right = window(j < 3 ? std::min(n, lengths[j + 1]) : n);
+                std::vector<double> spectrum(n);
+                for (unsigned i = 0; i < impulses.size(); ++i) {
+                    const auto t = impulses[i] - start;
+                    if (t >= 2 * n) continue;
+                    const auto gain = t < n ? slope(t, n, left) : slope(2 * n - 1 - t, n, right);
+                    for (unsigned k = 0; k < n; ++k)
+                        spectrum[k] += 2 * (i + 1) * gain * basis(n, t, k);
+                }
+                std::vector<float> pcm(n);
+                CHECK(synthesis.process(spectrum, pcm));
+                for (unsigned i = 0; i < n; ++i) {
+                    const auto it = std::ranges::find(impulses, offset + i);
+                    const auto expected = it == impulses.end() ? 0. : static_cast<double>(it - impulses.begin() + 1);
+                    compare(n, offset + i, pcm[i], expected);
+                }
+                offset += n;
+            }
+        }
+    }
+}
 } // namespace
 
 int main() try {
@@ -109,6 +155,7 @@ int main() try {
         const auto w = window(n);
         tones(n, w);
         impulses(n, w);
+        switching(n);
     }
     try {
         Synthesis short_block(480);

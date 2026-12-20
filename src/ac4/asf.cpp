@@ -14,31 +14,47 @@ namespace {
 using namespace std::string_view_literals;
 
 constexpr unsigned max_bands = 63;
+constexpr unsigned max_windows = 16;
 
-// TS 103 190-1 tables 99, 103 and B.1. The transform precedes resampling.
+// TS 103 190-1 tables 99, 100, 103 and B.1. The transform precedes resampling.
 struct Block {
     unsigned length, bands, transf_length;
     unsigned offset(unsigned band) const;
 };
 
-Block full_block(unsigned rate_index) {
-    const auto length = internal_samples(rate_index);
+Block block_for_length(unsigned length) {
     switch (length) {
     case 2048: return {length, max_bands, 4};
     case 1920: return {length, 61, 4};
     case 1536: return {length, 55, 4};
     case 1024: case 960: return {length, 49, 3};
     case 768: return {length, 43, 3};
-    case 512: return {length, 36, 2};
+    case 512: case 480: return {length, 36, 2};
     case 384: return {length, 33, 2};
+    case 256: case 240: return {length, 20, 1};
+    case 192: return {length, 18, 1};
+    case 128: case 120: return {length, 14, 0};
+    case 96: return {length, 12, 0};
     default: throw "unsupported AC-4 ASF frame length"sv;
     }
 }
 
-// Tables B.4–B.6. Within each family the interior boundaries coincide.
+// Tables B.4–B.7. Within each family the interior boundaries coincide.
 // The final band reaches Nyquist and can have a different width.
 unsigned Block::offset(unsigned band) const {
     if (band == bands) return length;
+    if (transf_length == 0) {
+        if (band <= 5) return 4 * band;
+        if (band <= 8) return 20 + 8 * (band - 5);
+        if (band <= 11) return 44 + 12 * (band - 8);
+        return 80 + 16 * (band - 11);
+    }
+    if (transf_length == 1) {
+        if (band <= 7) return 4 * band;
+        if (band <= 10) return 28 + 8 * (band - 7);
+        constexpr unsigned upper[]{64, 76, 92, 108, 128, 148, 172, 196, 224};
+        return upper[band - 11];
+    }
     if (transf_length == 2) {
         if (band <= 15) return 4 * band;
         if (band <= 20) return 60 + 8 * (band - 15);
@@ -65,7 +81,18 @@ unsigned Block::offset(unsigned band) const {
 
 struct StereoBand {
     bool enabled{};
-    double gain{}; // Mid-to-side prediction gain, zero for ordinary M/S.
+    int alpha{}; // Mid-to-side prediction in tenths, zero for ordinary M/S.
+};
+
+struct WindowGroup {
+    Block block;
+    unsigned start, windows, bands;
+    std::vector<StereoBand> stereo{};
+
+    std::span<double> lines(std::span<double> track, unsigned band, unsigned window) const {
+        const auto first = block.offset(band);
+        return track.subspan(start + window * block.length + first, block.offset(band + 1) - first);
+    }
 };
 
 class Payload {
@@ -117,124 +144,182 @@ class Payload {
         }
     }
 
-    // Tables 21, 23, 37, 38, 106 and 110. A single full block uses six
-    // max_sfb bits and no grouping bits. Shared sf_info implies ASF.
-    unsigned sf_info(Block block, bool shared) {
+    // Tables 37, 38, 100, 103 and 106. A long frame has a single block.
+    // Otherwise each half can signal its own transform for lengths >= 1536.
+    std::vector<WindowGroup> sf_info(Block frame, bool shared) {
         if (!shared && read(1)) throw "unsupported AC-4 speech frontend"sv;
-        if (block.length >= 1536) {
-            if (!read(1)) throw "unsupported AC-4 ASF partial blocks"sv;
+        auto first = frame, second = frame;
+        if (frame.length >= 1536) {
+            if (!read(1)) {
+                first = block_for_length(frame.length >> (4 - read(2)));
+                second = block_for_length(frame.length >> (4 - read(2)));
+            }
         } else {
             const auto transform = read(2);
-            if (transform > block.transf_length) throw "reserved AC-4 ASF transform length"sv;
-            if (transform < block.transf_length) throw "unsupported AC-4 ASF partial blocks"sv;
+            if (transform > frame.transf_length) throw "reserved AC-4 ASF transform length"sv;
+            first = second = block_for_length(frame.length >> (frame.transf_length - transform));
         }
-        const auto bands = read(6);
-        if (bands > block.bands) throw "invalid AC-4 ASF band count"sv;
-        return bands;
+        const auto max_sfb = [&](Block block) {
+            const auto count = read(std::min(6u, 4u + block.transf_length));
+            if (count > block.bands) throw "invalid AC-4 ASF band count"sv;
+            return count;
+        };
+        const bool different = first.length != second.length;
+        const auto bands0 = max_sfb(first);
+        const auto bands1 = different ? max_sfb(second) : bands0;
+
+        // §4.3.6.2.6. A set bit joins adjacent windows. An unequal-length
+        // boundary starts a new group without consuming a grouping bit.
+        std::vector<WindowGroup> groups;
+        for (unsigned start = 0; start < frame.length;) {
+            const bool latter = start >= frame.length / 2;
+            const auto block = latter ? second : first;
+            if (!start || (different && start == frame.length / 2) || !read(1))
+                groups.push_back({block, start, 1, latter ? bands1 : bands0});
+            else
+                ++groups.back().windows;
+            start += block.length;
+        }
+        return groups;
     }
 
-    // Tables 47, 48 and 114. One long window group has frequency deltas only.
-    void chparam_info(std::span<StereoBand> bands) {
+    // Tables 47, 48 and 114. Read masks for all groups before SAP deltas.
+    void chparam_info(std::span<WindowGroup> groups) {
         const auto mode = read(2);
         if (mode == 0) return;
-        if (mode != 3) {
-            for (auto& band : bands) band.enabled = mode == 2 || read(1);
-            return;
+        const bool all = mode == 3 && read(1);
+        for (auto& group : groups) {
+            group.stereo.resize(group.bands);
+            if (mode == 3) {
+                for (unsigned b = 0; b < group.bands; b += 2)
+                    group.stereo[b].enabled = all || read(1);
+            } else {
+                for (auto& band : group.stereo) band.enabled = mode == 2 || read(1);
+            }
         }
+        if (mode != 3) return;
 
-        const bool all = read(1);
-        for (std::size_t i = 0; i < bands.size(); i += 2)
-            bands[i].enabled = all || read(1);
-
-        // §5.3.2 predicts from the preceding pair. V1.2.1 p.167 explicitly
-        // sets alpha_q to zero for an unused pair, omitted in V1.4.1.
-        int alpha = 0;
-        for (std::size_t i = 0; i < bands.size(); i += 2) {
-            alpha = bands[i].enabled ? alpha + symbol(0) - 60 : 0;
-            bands[i].gain = 0.1 * alpha;
-            if (i + 1 < bands.size()) bands[i + 1] = bands[i];
+        // §5.3.2. Time prediction references the preceding group only
+        // when its band count matches. V1.2.1 p.167 explicitly sets alpha
+        // to zero for an unused pair, omitted in V1.4.1.
+        const bool time = groups.size() > 1 && read(1);
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            auto& bands = groups[g].stereo;
+            const bool across = time && g && groups[g - 1].bands == bands.size();
+            for (std::size_t b = 0; b < bands.size(); b += 2) {
+                if (!bands[b].enabled) continue;
+                const int base = across ? groups[g - 1].stereo[b].alpha : (b ? bands[b - 2].alpha : 0);
+                bands[b].alpha = base + symbol(0) - 60;
+                if (b + 1 < bands.size()) bands[b + 1] = bands[b];
+            }
         }
     }
 
-    void sf_data(Block block, unsigned bands, std::span<double> coefficients) {
-        // Table 39. Each section codes one or more bands, with an
-        // additional length field after every all-ones increment.
+    // Table 39. Each section covers at least one band in one group.
+    void sections(Block block, std::span<std::uint8_t> books) {
         const unsigned section_bits = block.transf_length <= 2 ? 3 : 5;
         const unsigned escape = (1u << section_bits) - 1;
-        std::array<unsigned, max_bands> books{};
-        for (unsigned start = 0; start < bands;) {
+        while (!books.empty()) {
             const auto book = read(4);
             if (book > 11) throw "reserved AC-4 ASF codebook"sv;
             unsigned count = 1, increment;
             do {
                 increment = read(section_bits);
                 count += increment;
-                if (count > bands - start) throw "invalid AC-4 ASF section length"sv;
+                if (count > books.size()) throw "invalid AC-4 ASF section length"sv;
             } while (increment == escape);
-            std::fill_n(books.begin() + start, count, book);
-            start += count;
+            std::fill_n(books.begin(), count, static_cast<std::uint8_t>(book));
+            books = books.subspan(count);
+        }
+    }
+
+    void sf_data(std::span<const WindowGroup> groups, std::span<double> coefficients) {
+        // Tables 36, 39–41. Sections for the whole track precede its spectra.
+        std::array<std::array<std::uint8_t, max_bands>, max_windows> books{};
+        for (std::size_t g = 0; g < groups.size(); ++g)
+            sections(groups[g].block, std::span(books[g]).first(groups[g].bands));
+
+        // §5.1.5.2. A band holds whole quads in each window, so tuples can
+        // be decoded directly into window order. A silent band needs no scale.
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            const auto& group = groups[g];
+            for (unsigned b = 0; b < group.bands; ++b) {
+                if (!books[g][b]) continue;
+                bool active = false;
+                for (unsigned w = 0; w < group.windows; ++w) {
+                    auto lines = group.lines(coefficients, b, w);
+                    spectrum(books[g][b], lines);
+                    active = active || std::any_of(lines.begin(), lines.end(), [](double q) { return q != 0; });
+                }
+                if (!active) books[g][b] = 0;
+            }
         }
 
-        const auto band_lines = [&](unsigned band) {
-            const auto begin = block.offset(band);
-            return coefficients.subspan(begin, block.offset(band + 1) - begin);
-        };
-        for (unsigned i = 0; i < bands; ++i)
-            if (books[i]) spectrum(books[i], band_lines(i));
-
-        // §5.1.3. Only nonzero bands advance the differential scale factor.
+        // §5.1.3. All windows of a group share a scale per active band.
+        // The differential predictor continues across group boundaries.
         int scale = static_cast<int>(read(8));
         bool first = true;
-        for (unsigned i = 0; i < bands; ++i) {
-            auto lines = band_lines(i);
-            if (std::all_of(lines.begin(), lines.end(), [](double q) { return q == 0; })) continue;
-            if (!first) {
-                scale += symbol(0) - 60;
-                if (scale < 0 || scale > 255) throw "invalid AC-4 ASF scale factor"sv;
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            const auto& group = groups[g];
+            for (unsigned b = 0; b < group.bands; ++b) {
+                if (!books[g][b]) continue;
+                if (!first) {
+                    scale += symbol(0) - 60;
+                    if (scale < 0 || scale > 255) throw "invalid AC-4 ASF scale factor"sv;
+                }
+                first = false;
+                const auto gain = std::exp2(0.25 * (scale - 100));
+                for (unsigned w = 0; w < group.windows; ++w)
+                    for (auto& q : group.lines(coefficients, b, w))
+                        q *= std::cbrt(std::abs(q)) * gain;
             }
-            first = false;
-            const auto gain = std::exp2(0.25 * (scale - 100));
-            for (auto& q : lines) q *= std::cbrt(std::abs(q)) * gain;
         }
         if (read(1)) throw "unsupported AC-4 ASF noise fill"sv;
+    }
+
+    // §§5.3.3.2 and 5.3.4.1. Apply each matrix to all windows in the group.
+    static void stereo_matrix(const WindowGroup& group, std::span<double> left, std::span<double> right) {
+        for (unsigned b = 0; b < group.stereo.size(); ++b) {
+            if (!group.stereo[b].enabled) continue;
+            const auto gain = group.stereo[b].alpha * 0.1;
+            for (unsigned w = 0; w < group.windows; ++w) {
+                auto l = group.lines(left, b, w);
+                auto r = group.lines(right, b, w);
+                for (std::size_t i = 0; i < l.size(); ++i) {
+                    const auto mid = l[i], residual = r[i];
+                    l[i] = (1 + gain) * mid + residual;
+                    r[i] = (1 - gain) * mid - residual;
+                }
+            }
+        }
     }
 
 public:
     explicit Payload(std::span<const std::uint8_t> bytes) : bits(bytes) {}
 
-    AsfSpectrum decode(Block block, bool stereo) {
+    AsfSpectrum decode(Block frame, bool stereo) {
         // Tables 20–23. Even independent tracks carry both headers before sf_data.
         if (read(stereo ? 2 : 1))
             throw stereo ? "unsupported AC-4 stereo A-SPX"sv : "unsupported AC-4 mono A-SPX"sv;
         const bool shared = stereo && read(1);
-        AsfSpectrum result;
-        std::array<StereoBand, max_bands> params{};
-        result.max_sfb[0] = sf_info(block, shared);
-        if (shared) {
-            result.max_sfb[1] = result.max_sfb[0];
-            chparam_info(std::span(params).first(result.max_sfb[0]));
-        } else if (stereo) {
-            result.max_sfb[1] = sf_info(block, false);
-        }
-        for (unsigned ch = 0; ch < (stereo ? 2u : 1u); ++ch) {
-            result.lines[ch].resize(block.length);
-            sf_data(block, result.max_sfb[ch], result.lines[ch]);
-        }
+        auto left = sf_info(frame, shared);
+        std::vector<WindowGroup> right;
+        if (shared) chparam_info(left);
+        else if (stereo) right = sf_info(frame, false);
 
-        // §§5.3.3.2 and 5.3.4.1. Apply the matrix to the scaled tracks.
-        if (shared) {
-            auto& [left, right] = result.lines;
-            for (unsigned b = 0; b < result.max_sfb[0]; ++b) {
-                if (!params[b].enabled) continue;
-                const auto gain = params[b].gain;
-                const auto end = block.offset(b + 1);
-                for (unsigned i = block.offset(b); i < end; ++i) {
-                    const auto mid = left[i], residual = right[i];
-                    left[i] = (1 + gain) * mid + residual;
-                    right[i] = (1 - gain) * mid - residual;
-                }
-            }
+        AsfSpectrum result;
+        for (unsigned ch = 0; ch < (stereo ? 2u : 1u); ++ch) {
+            const auto& groups = ch == 1 && !shared ? right : left;
+            result.max_sfb[ch] = groups.front().bands;
+            auto& lengths = result.block_lengths[ch];
+            for (const auto& group : groups)
+                lengths.insert(lengths.end(), group.windows, group.block.length);
+            result.lines[ch].resize(frame.length);
+            sf_data(groups, result.lines[ch]);
         }
+        if (shared)
+            for (const auto& group : left)
+                stereo_matrix(group, result.lines[0], result.lines[1]);
         result.consumed_bits = bits.position();
         return result;
     }
@@ -247,7 +332,8 @@ AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
         return {.error = "expected an AC-4 Part 1 mono or stereo substream"};
     if (audio.sample_rate != frame.sample_rate || audio.hsf_substream)
         return {.error = "unsupported AC-4 ASF sampling frequency extension"};
-    return Payload(audio_data).decode(full_block(frame.frame_rate_index), audio.channel_mode == 1);
+    const auto block = block_for_length(internal_samples(frame.frame_rate_index));
+    return Payload(audio_data).decode(block, audio.channel_mode == 1);
 } catch (std::string_view error) {
     return {.error = error};
 }

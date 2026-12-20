@@ -25,7 +25,10 @@ def coded_frame(index, seq, stereo):
     audio = info + sec + [(0b01100, 5), (128, 8), (0, 1)]  # k=3, X=128
     if stereo:
         audio += sec + [(0b01001, 5), (124, 8), (0, 1)]  # k=1, X=-64
-    data = bits(audio)
+    return packet(index, seq, stereo, bits(audio))
+
+
+def packet(index, seq, stereo, data):
     payload = struct.pack('>H', 2 * len(data)) + data + bytes.fromhex('b80100')
     toc = [(0, 2), (seq, 10), (1, 2), (index, 4), (0b1101, 4), (0, 5)]
     if index <= 4 or 7 <= index <= 9:

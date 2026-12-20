@@ -140,8 +140,14 @@ AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const
     for (unsigned ch = 0; ch < count; ++ch) {
         auto& transform = transforms_[ch];
         if (!sequence) transform.reset();
-        if (!transform.process(spectrum.lines[ch], count == 1 ? block : plane))
-            return {"unexpected AC-4 transform length"};
+        auto lines = std::span(spectrum.lines[ch]);
+        auto output = std::span(count == 1 ? block : plane);
+        for (const auto length : spectrum.block_lengths[ch]) {
+            if (!transform.process(lines.first(length), output.first(length)))
+                return {"unexpected AC-4 transform length"};
+            lines = lines.subspan(length);
+            output = output.subspan(length);
+        }
         if (count > 1)
             for (std::size_t i = 0; i < n; ++i) block[i * count + ch] = plane[i];
     }
