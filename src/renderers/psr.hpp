@@ -28,6 +28,14 @@ template<std::size_t N>
 struct VirtualHull {
     using Gains = std::array<double, N>;
     using Folds = std::array<Gains, N>;
+    // Give the direct paths the same row layout as the virtual folds.
+    // The side solve can then combine consecutive channels in registers.
+    static constexpr Folds direct = [] {
+        Folds identity{};
+        for (unsigned i = 0; i < N; ++i) identity[i][i] = 1;
+        return identity;
+    }();
+
     struct Arc {
         Vector left, right; // Rows of the inverse horizontal basis.
         unsigned i, j;
@@ -125,11 +133,14 @@ struct VirtualHull {
             // adding folded and direct amplitudes.
             const double u = .5 * (std::max(0., p.z - r) + std::min(l, p.z));
             const double v = p.z - u;
-            gains[i] = l - u > epsilon ? l - u : 0;
-            gains[j] = r - v > epsilon ? r - v : 0;
+            const double left_direct = l - u > epsilon ? l - u : 0;
+            const double right_direct = r - v > epsilon ? r - v : 0;
             const double first = u > h * epsilon ? u / h : 0;
             const double second = v > h * epsilon ? v / h : 0;
-            for (unsigned k = 0; k < N; ++k) gains[k] += first * folds[i][k] + second * folds[j][k];
+            for (unsigned k = 0; k < N; ++k) {
+                gains[k] = left_direct * direct[i][k] + right_direct * direct[j][k];
+                gains[k] += first * folds[i][k] + second * folds[j][k];
+            }
             return gains;
         }
         return pole(p, folds);

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <type_traits>
 
 namespace ooa::detail {
 namespace psr {
@@ -89,8 +90,8 @@ struct CapGrid {
                 const double share = weight * fraction * ring.share / bearings.size();
                 const double z = ring.z;
                 for (const auto& [x, y] : ring.offsets)
-                    visit(Vector{z * p.x + x * u.x + y * v.x, z * p.y + x * u.y + y * v.y,
-                                 z * p.z + x * u.z + y * v.z}, share);
+                    OOA_PSR_INLINE visit(Vector{z * p.x + x * u.x + y * v.x, z * p.y + x * u.y + y * v.y,
+                                                z * p.z + x * u.z + y * v.z}, share);
             }
         };
         // The local grid turns with longitude at the poles. A second grid
@@ -229,7 +230,8 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         // weights and exchange each left/right pair. Reflection maps the
         // ring bearings onto themselves, including after the polar turn.
         const CapGrid grid(aperture);
-        // Choose the 5.1 or automatic panner once per grid.
+        // A specialized sweep only selects the hemisphere inside the ray loop.
+        // Keep the dense dispatch on GCC to preserve multiply-add rounding.
         const auto sweep = [&](auto target) {
             spread_axis(az, spread.first, true, [&](double a, double weight, bool reflect) {
                 if (reflect && reuse) return;
@@ -243,13 +245,17 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
                     const double c = std::cos(angle), s = std::sin(angle);
                     for (unsigned i = 0; i < count; ++i) {
                         const auto [z, radius, share] = latitudes[i];
-                        add({radius * c, radius * s, z}, weight * share);
+                        OOA_PSR_INLINE add({radius * c, radius * s, z}, weight * share);
                     }
                 }
             });
         };
-        if (layout) sweep(*layout);
-        else sweep(std::nullopt);
+        using enum PsrLayout;
+        if (!layout) sweep(std::nullopt);
+        else if constexpr (!sparse_triangles) sweep(*layout);
+        else if (*layout == surround_5_1_4) sweep(std::integral_constant<PsrLayout, surround_5_1_4>{});
+        else if (*layout == surround_7_1_4) sweep(std::integral_constant<PsrLayout, surround_7_1_4>{});
+        else sweep(std::integral_constant<PsrLayout, surround_7_1>{});
         if (reuse) half = scratch->half;
         else if (scratch && half.total > 0) {
             scratch->key = key;

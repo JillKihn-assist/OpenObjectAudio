@@ -245,6 +245,27 @@ void ray_motion(Layout layout) {
     }
 }
 
+// Each side has two real and two virtual speakers. At height 1/4 the
+// two diagonal splits put that height entirely on opposite endpoints.
+// Their mean leaves direct amplitudes 1/2 and 1/4 at the chosen bearing.
+void virtual_sides(PsrLayout layout, const auto& equator, const auto& hull, const auto& folds) {
+    using namespace ooa::detail::psr;
+    for (const auto& arc : hull.arcs) {
+        const auto a = equator[arc.i], b = equator[arc.j];
+        const Vector p{.625 * a.x + .375 * b.x, .625 * a.y + .375 * b.y, -.25};
+        auto gains = folds[arc.i];
+        for (unsigned k = 0; k < gains.size(); ++k)
+            gains[k] = (.125 / h) * (folds[arc.i][k] + folds[arc.j][k]);
+        gains[arc.i] += .5;
+        gains[arc.j] += .25;
+        auto expected = normalized<12>(gains);
+        for (auto& g : expected) g *= g;
+        Accumulator actual;
+        actual.add(layout, p, 1.);
+        check("mixed direct and virtual paths", actual.power, expected);
+    }
+}
+
 // Enter each upper face, move within it and leave across each edge.
 // On quadrilaterals this also crosses each interior diagonal while
 // the other split can still cover the ray.
@@ -280,6 +301,8 @@ int main() {
     try {
         longitude_motion();
         using namespace ooa::detail::psr;
+        virtual_sides(PsrLayout::surround_5_1_4, equator5, virtual5, folds5);
+        virtual_sides(PsrLayout::surround_7_1_4, equator7, virtual7, folds7);
         upper_motion(PsrLayout::surround_5_1_4, upper54, hemisphere(equator5, heights));
         upper_motion(PsrLayout::surround_7_1_4, upper74, hemisphere(equator7, heights));
         struct Target { Layout layout; unsigned full_band; };
