@@ -813,6 +813,21 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 
 复制 ADM polar 端点参数时，以库交付的参数结构长度为准。较早的 ABI 1.5 库可交付仅带 `channel_lock` 的参数，保留其锁定及距离设置。缺省 `divergence` 为 `(0.0, 0.0)`，`zone_exclusion` 为空元组，`screen_ref` 为 `None`，两个屏幕边缘锁定各为 `None`。启用 `screen_ref` 时，缺省参考屏幕为 BS.2076 的默认 `PolarScreen()`。
 
+### Direct Matrix 与 HOA 近场补偿
+
+`library.can_read_adm_matrix()` 查询 ABI 1.54 的矩阵绑定能力。`binding.channel_id` 标识输出扬声器声道，`binding.matrix_channel_id` 标识矩阵行。计算输出可从 `binding.matrix_terms` 逐项读取 `channel_id`、`track_uid`、`physical_track`、`chna_row`、`transport_id`、`transport_track` 和 `gain`。已预混的输入直接保留源轨，系数元组为空。
+
+`element.hoa_nfc_ref_dist` 给出 HOA 制作半径。`library.can_render_hoa_nfc()` 查询扬声器渲染支持，传 `"scene_binaural"` 查询双耳支持。下例使用等距 2 米的 5.1.4 扬声器。
+
+```python
+with library.adm_reader("field.wav") as reader, library.renderer(
+        "5.1.4", sample_rate=reader.metadata.sample_rate, hoa_playback_distance_m=2.0) as renderer:
+    for frame in reader:
+        consume(renderer.process(frame))
+```
+
+参考半径为正时需要显式播放半径。两端的距离域、增益与分块历史见[近场补偿](rendering.md#hoa-近场补偿)。
+
 ### HOA 分量
 
 每个 `kind == "hoa"` 的场景元素带有 `hoa_normalization`。用 `zip(element.signal_ids, element.hoa_components)` 逐项取得信号 ID 及分量的 `order`、`degree`、`acn`。`reader.current_metadata.bindings` 按槽位保留来源，多个槽可以共享 `element_id`。见[静态 HOA 输入范围](formats/adm-bw64.md#静态-hoa-声场)。
@@ -939,6 +954,8 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 `ooa.iamf.catalogue(library, data, at_end=True)`（ABI 1.5）在解码前列出描述符：两个 profile、描述符字节数、编码配置（`codec_id`、本库能否解码、LPCM 采样率与位深）、音频元素与各 mix presentation（标签、sub-mix 的元素与布局，以及该 presentation 的读取器能否配置：`supported` 与不能时的 `support` 诊断）。字节停在描述符内部且 `at_end` 为假时返回 `None`。
 
 ## 场景与渲染
+
+`library.can_render_psr_5_1()` 查询 5.1 物理点声像能力，能力报告对应 `psr_5_1`。`library.renderer("5.1", sample_rate=48000, point_panner="psr-5.1")` 使用[PSR 方向增益](formats/dts-uhd-objects.md#选择-psr-51)。缺省 `point_panner="ear"`。
 
 `library.decoder(intent=…, native=False)` 的 `intent` 选择解码目标：`"base"`（缺省）交付基础声道的 `Frame`，`"scene"` 解码完整场景（JOC 对象及其 OAMD 元数据），`"inspect"` 只解析元数据；后两者交付 `ooa.scene.SceneFrame`。`StreamConfig.profile` 给出这些帧需要的渲染 profile（0 为通用场景，1 为原生 OAMD）。
 

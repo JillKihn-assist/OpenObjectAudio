@@ -422,6 +422,49 @@ ooa render input.dtsuhd --dts-new-points point-start --target 5.1 -o points.wav
 
 同步帧重新声明元数据，连续播放中相同的活动元素仍沿用渲染历史。帧中途登记的新点按[首次登记规则](#新点的首次登记)开始新的平滑过程。恢复已有时间线时使用同一位置的读取器和渲染器副本。重置两端会从零开始建立平滑与滤波历史。非零系数由 [C ABI 1.9](../HOST_API.md#物理点对象增益平滑) 和 Python 元素字段 `gain_smoothing` 交付。两个检查工具只在值非零时输出该字段。
 
+## 5.1 点声源的独立 PCM 对照
+
+[制样器](../../tests/fixtures/dts_uhd_psr.hpp)以 48 kHz 编码两条 16 位 XLL 波形。两个类型 6 点对象的半径与振幅均为 1，每 512 个样本更新一次位置。对象 7 绑定第二条波形，按码值 0 至 239 顺序走完水平圆周。对象 11 绑定第一条波形，从码值 120 开始，每次前进 73 格并对 240 取余。两条轨迹各经过全部 240 个方向。[TS 103 491 §7.8.11.28.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=117) 将码值 47 和 193 对应到 −110° 和 +110°。
+
+[解码测试](../../tests/dts_uhd_xll_tests.cpp)通过对象绑定逐样本核对两条原始波形，共 245,760 个样本。启用 FFmpeg DCA 后，测试将同一 XLL 块的两个残差段原样装入立体声 ExSS，改写声道映射并将 NAVI 移到段数据之前。DCA 负责解码这两条波形，逐样本与绑定后的 PCM 对照。DTS-UHD 目录、对象位置与渲染由其他步骤验证。
+
+[渲染对照](../../tests/dts_uhd_psr.py)直接从采样时钟和编写的轨迹计算参考 PCM。按 [TS 103 584 §7.3.12](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=57)，5.1 的五路全频扬声器构成水平面上的全部顶点。声源正好落在三角网的边上，[§6.5.2–3](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=36) 的向量声像计算可化为相邻两点的正弦定理。对夹住方位 θ 的相邻方位 a 和 b，将 `[sin(b−θ), sin(θ−a)]` 归一到单位长度，其余通道目标为零。
+
+对象 7 立即切换。对象 11 按 [§5.2.4](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=18) 从零开始平滑。周期内第 n 个样本从 1 起算，增益为 `目标 + (上周期末值 − 目标) × 0.9978ⁿ`。每 24 帧重新发送同步信息，波形从头开始，连续对象的平滑历史跨同步帧保留。测试分别导出两个对象和完整混音，按 L、R、C、LFE、Ls、Rs 顺序比较 3 × 122,880 × 6 个 float32 样本。逐声道绝对误差上限为 10⁻⁶，均方根误差上限为 10⁻⁷。此对照覆盖单位振幅的水平点源及上述历史规则。
+
+### 预定义虚拟扬声器
+
+OOA 的场景渲染器默认使用 EAR 声像算法。5.1 布局下，[TS 103 584 表 34](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=57) 与[表 60](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=65)规定的八个虚拟扬声器具有另一组折叠系数。以仰角 ±45° 的单位点源单独激励各位置，从实际 PCM 测得以下线性增益。
+
+| 方位 | PSR 5.1 预定义折叠 | 默认 EAR |
+| --- | --- | --- |
+| ±45° | 同侧前置 1 | 同侧前置 0.921281，同侧环绕 0.340553，其余三路全频各 0.108420 |
+| ±135° | 同侧环绕 0.948683，对侧环绕 0.316229 | 同侧环绕 0.906308，对侧环绕 0.422618 |
+
+### 选择 PSR 5.1
+
+ABI 1.54 提供可选的 `psr-5.1` 方向增益。标准 5.1 总线按 L、R、C、LFE、Ls、Rs 输出，点源对 LFE 的贡献为零。渲染 DTS-UHD 时可按以下方式选择。
+
+```sh
+ooa render programme.dtsuhd --dts-uhd --target 5.1 --dts-panner psr-5.1 -o programme.wav
+```
+
+[方向增益实现](../../src/renderers/psr_51.hpp)按 [TS 103 584 §§6.3、6.5](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=33) 分别处理两个半球。每个半球有 5 个全频物理点和 4 个虚拟点，形成 7 个三角面和 2 个四边形面。保留每个四边形的两种剖分，共 15 个扬声器三元组。共边解按实际贡献的顶点去重，重叠解取平均。上下半球使用相同的折叠系数。
+
+OOA 将物理声道的直达贡献与虚拟点的线性折叠相加，最后按单位功率归一化。这样，水平声源只激励物理点时也有确定的增益。物理对象的振幅仍由场景层施加一次，沿用原有位置吸附、排除、屏幕映射和逐样本平滑。适用范围为单一半径且半径至少为 1 的物理点。扩散、跨半径区间或球内点返回 `unsupported`。声道床、ADM 对象及 HOA 保持原路径。该模式只定义方向增益，厂商的节目处理和设备输出另行验证。
+
+### 复验与外部参考
+
+以下命令使用启用 CLI、DTS-UHD 场景和 libear 的构建目录。常规测试 `ooa.dts_uhd_psr` 核对默认水平声像。`ooa.dts_psr_51_horizontal` 与 `ooa.dts_psr_51_virtual` 分别核对 PSR 模式的水平轨迹和八个虚拟点。`--keep` 接受新目录。单独使用 `--virtual` 可测量默认 EAR 与表格的差异，超出误差限时返回 1。
+
+```sh
+python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --keep build/psr-horizontal
+python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --psr-51 --keep build/psr-51
+python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --psr-51 --virtual --keep build/psr-virtual
+```
+
+目录内含自写裸流、独立参考 WAVE、`manifest.json`、实际渲染结果和 `report.json`。取得同一输入的厂商 5.1 混音时，保留工具版本、配置、声道次序、延迟与原始文件摘要。复制水平对照清单，将 `mix` 项的 `reference` 改为 `{"kind":"final_mix","target":"5.1","wav":"vendor.wav"}`，按已知延迟设置 `offset_frames`，用 [verify_audio](../../tools/verify_audio.py) 的 `--case mix` 复核。该比较只衡量指定布局的最终混音。厂商对象波形、发行码流互通与硬件输出仍待独立验证。
+
 ## 验证范围
 
 - [分块样本](../../tests/fixtures/dts_uhd_metadata_parts.hpp)首帧的两个对象块合计 32,854 字节。对照流保留相同对象和波形，省略逐对象扩展后装入一个块。两种输入在默认播放、单对象与双对象选择下的 5.1 PCM 逐样本相同。[对象组测试](../../tests/dts_uhd_groups_tests.cpp)还覆盖块重排、嵌套组、共享优先级和 ID 重用。

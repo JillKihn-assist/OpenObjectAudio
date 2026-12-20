@@ -13,6 +13,7 @@
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA 或 S-ADM 的 transportTrackFormat；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根，宿主可选择其他成员；programme／content 激活的 alternativeValueSet |
 | 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock；diffuse（渲染器去相关）；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| [Direct Matrix](#direct-matrix) | 静态 DirectSpeakers 输入和输出，按系数计算或读取预混 PCM |
 | [HOA](#静态-hoa-声场) | 按 pack 实例绑定静态分量，支持 SN3D、N3D 和 FuMa，可从多份同步 PCM 组合声场 |
 | DirectSpeakers | polar 位置与 bounds（含 screenEdgeLock），或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
 
@@ -70,14 +71,34 @@ ooa render stage.wav --adm-transport TP_0001 --adm-input TP_0002=audience.wav --
 
 逐帧输入由宿主按同一采样时钟提交各路 PCM。只有所有接口都覆盖下一样本时，读取位置才会前进。每路提交的缓冲区可以不同长。详见 [C 接口](../HOST_API.md#多接口同步输入)和 [Python 示例](../PYTHON.md#多接口同步输入)。
 
+## Direct Matrix
+
+ABI 1.54 按 [BS.2127-1 §5.2.6、§6.6](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2127-1-202311-I%21%21PDF-E.pdf) 解析静态直接矩阵。根 Matrix pack 的 `inputPackFormatIDRef` 和 `outputPackFormatIDRef` 分别指向输入和输出 DirectSpeakers pack。每个矩阵声道有一个静态块，按 `outputChannelFormatIDRef` 或旧名 `outputChannelIDRef` 与输出槽一一对应。播放顺序由输出 pack 决定。
+
+| TrackUID 引用 | PCM 处理 | 绑定信息 |
+| --- | --- | --- |
+| Matrix pack 与输入 AC | 各行按系数顺序用双精度累加，乘入矩阵块增益，输出 float 平面 | `matrix_channel_id` 标记矩阵 AC，`matrix_terms` 保留每项的源轨与增益 |
+| Matrix pack 与矩阵 AC | 已混合的 PCM 直接交给对应输出声道 | 绑定自身标记轨号与 UID，系数列表为空 |
+
+每个实例须有实体 UID 可以判断处理方式。支持显式静音输入、负线性系数和 dB 增益。按 [BS.2076-3 §12](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=71)，`-inf` dB 对应静音。预混轨已包含声明的延迟，可直接读取。需要对原始轨执行正延迟、相位或变量控制、矩阵编码与解码链时返回 `unsupported`。输入和输出的轨数可以不同。预算按实际样本字宽、交错输入和可能交付的平面数计算。
+
+文件要求跨快照的矩阵绑定和系数稳定。逐帧输入允许在新快照中更新系数。`ooa tracks` 列出物理输入参与的输出，`ooa inspect` 和 `ooa render` 的 `binding` 记录按输出列出输入项。见 [C 宿主接口](../HOST_API.md#矩阵来源与近场参数)与[自写素材](../../tests/fixtures/adm_matrix.py)。
+
 ## 静态 HOA 声场
 
 按 [ITU-R BS.2127-1 §5.2.7.3](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2127-1-202311-I%21%21PDF-E.pdf#page=21)，一次根 pack 分配产生一个 HOA 元素。每个分量保留自己的信号、物理轨和 pack 路径。元数据按绑定槽计数，场景按元素计数。多个对象复用同一批信号时，各自保留场景元素与归一化。
 
 - 支持 common definitions 与自定义 pack。分量由 `order` 和 `degree` 定位，ACN 为 `n(n+1)+m`。物理轨号、CHNA 行序与分量顺序相互独立。
 - 每个有效快照中，每个 HOA 声道提供一个静态块。组内各分量的精确时间区间和归一化须一致，同一组内的阶与度组合唯一。按实际 pack 路径读取继承参数，显式声明须相容。SN3D 为默认值，SN3D 与 N3D 最高 31 阶，FuMa 最高 3 阶。
-- 当前要求每个分量有效增益为 1、`nfcRefDist` 为 0、`screenRef` 为 0。方程、频率处理和同一快照内的多块变化返回 `unsupported`。相邻 S-ADM 完整快照可以各自声明新的块。`intermediate` 通过 `extended` 追加分量块时，只有先前的块对所有使用者都已结束，且两块互不重叠，才会移除旧块。
+- 当前要求每个分量有效增益为 1、`screenRef` 为 0。`nfcRefDist` 可在 pack 或块上声明，沿路径与组内须一致。非零值要求渲染时提供[播放半径](../rendering.md#hoa-近场补偿)。方程、频率处理和同一快照内的多块变化返回 `unsupported`。相邻 S-ADM 完整快照可以各自声明新的块。`intermediate` 通过 `extended` 追加分量块时，只有先前的块对所有使用者都已结束，且两块互不重叠，才会移除旧块。
 - `OOA_HOA` 元素沿用通用场景 API。`max_frame_metadata_bytes` 计入每帧展开的 HOA 分量。`inspect` 输出 `hoa_normalization` 和 `hoa_components`。具有 `OOA_CAP_SCENE_RENDER` 的构建可按[场景渲染合同](../rendering.md)生成扬声器 PCM。
+
+`ooa inspect` 报告 `nfc_ref_dist`。渲染时用 `--hoa-playback-distance` 指定实际或虚拟扬声器的半径，单位为米。`ooa capabilities` 中的 `adm_matrix`、`hoa_nfc`、`hoa_nfc_binaural` 分别对应矩阵读取、扬声器及双耳近场转换。
+
+```sh
+ooa inspect field.wav
+ooa render field.wav --target 5.1.4 --hoa-playback-distance 2 -o stage.wav
+```
 
 ## 源身份与呈现选择
 
@@ -91,7 +112,7 @@ ooa render stage.wav --adm-transport TP_0001 --adm-input TP_0002=audience.wav --
 
 programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativeValueSet`（BS.2076-3 §5.6.5，第 2 版起）。激活只作用于该 programme，或该 content 之下的路径；同一对象在一个呈现中被激活多于一组、引用不在所列对象之内的组，返回 `invalid`；被互补选择剪去的对象上的组保持未激活。每条路径先用激活组中写明的值替换对象值，再检查该路径是否可渲染。省略的参数沿用对象值。支持 `gain`（线性或 dB）、`mute` 和 `audioObjectInteraction`。初始增益按生效的 `gainInteractionRange` 限定。对象缺少 `interact=1` 时，第 3 版将显式交互元素判为 `invalid`，早期版本忽略该元素。`audioObjectLabel` 只作描述。生效的 `headLocked` 与各坐标的 `positionOffset` 须为零，启用的位置交互范围须允许初始偏移为零。例如，AVS 中的 `headLocked=0` 可以覆盖对象的 `headLocked=1`；同一对象在其他 content 路径上仍可继承原值并返回 `unsupported`。元素的对象路径上记录各对象在该路径生效的组（C 接口为 `ooa_adm_path_view.alternative_value_set`）。
 
-同一物理轨可供多个元素使用，单帧只交付一份相应 PCM 平面。静音槽可以共用零平面，各自保留槽位身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
+多个元素可引用同一信号，每帧按信号 ID 交付一份 PCM 平面。逐帧输入中的非零参考半径声场按节目、内容、对象路径与 pack 实例保留元素身份，按 UID 标记信号，换轨时沿用该信号的滤波历史。物理轨号由绑定提供。静音槽可以共用零平面，各自保留槽位身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
 
 ## 时间与增益
 
@@ -281,4 +302,4 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、Matrix、HOA 近场补偿、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
+allocentric 面板器、带延迟的矩阵混合、矩阵编码与解码链、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
