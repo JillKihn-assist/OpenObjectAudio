@@ -5,6 +5,7 @@
 #include <adm/document.hpp>
 #include <adm/elements.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 
@@ -266,13 +267,16 @@ std::pair<std::size_t, Row> read_row(const ParsedDocument& doc, const Properties
                                "unsupported Matrix channel property");
         const auto target = read_block(block, doc, source, fields.first(n), previous, layout, context);
         row.term_count += block.coefficients.size();
+        if (layout.outputs.empty()) {
+            row.widest_block = std::max(row.widest_block, block.coefficients.size());
+            for (const auto& term : block.coefficients)
+                row.max_delay = std::max(row.max_delay, term.delay_samples.value_or(0));
+        }
         fields = fields.subspan(n);
         if (output && output != target)
             throw BindingError(Kind::unsupported, context, source.where, "changing Matrix output channel");
         output = target;
     }
-    if (layout.outputs.empty() && (row.blocks.front().end || row.blocks.front().interpolation > 0))
-        throw BindingError(Kind::unsupported, path, channel.where, "expected a static encoding matrix");
     return {output.value_or(index), std::move(row)};
 }
 } // namespace
@@ -353,6 +357,7 @@ Pack compile(const ParsedDocument& doc, const Properties& properties, const std:
         if (!result.rows[output].blocks.empty())
             throw BindingError(Kind::invalid, path, doc.elements.at(channel).where,
                                "multiple Matrix rows target " + result.outputs[output].channel);
+        result.end = std::max(result.end, row.blocks.back().end);
         result.rows[output] = std::move(row);
     }
     return result;

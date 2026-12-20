@@ -37,12 +37,15 @@ struct Row {
     std::size_t matrix_slot;
     std::vector<Block> blocks;
     std::size_t term_count{}; // Authored coefficients before any cascade expansion.
+    std::size_t widest_block{}; // Maximum number of active terms at one sample.
+    std::uint64_t max_delay{};
 };
 
 struct Pack {
     std::string id;
     allocation::Pack inputs, outputs;
     std::vector<Row> rows; // DirectSpeakers output order, or Matrix channel order for an encoder.
+    std::optional<ExactSeconds> end; // Last timed row end. Absent for an entirely static matrix.
     const Pack* encoder{}; // A decoder's selected encoder in the compiler's pack cache.
 };
 

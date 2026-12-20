@@ -155,6 +155,8 @@ struct AdmMatrixTerm {
     std::uint64_t delay_samples{};
     double coefficient_gain{1.0}, start_coefficient_gain{1.0};
     std::optional<AdmMatrixEncoding> encoding;
+    // A timed encoding stage feeds the decoder through an intermediate bus.
+    std::optional<std::uint64_t> bus_index;
     bool operator==(const AdmMatrixTerm&) const = default;
 };
 
@@ -166,6 +168,13 @@ struct AdmMatrixBlock {
     std::int64_t end_sample{};
     SampleFraction end_fraction{};
     bool operator==(const AdmMatrixBlock&) const = default;
+};
+
+struct AdmMatrixBus {
+    std::string channel_id;
+    std::vector<AdmMatrixTerm> matrix_terms;
+    std::vector<AdmMatrixBlock> matrix_blocks;
+    bool operator==(const AdmMatrixBus&) const = default;
 };
 
 struct AdmElementSource {
@@ -187,6 +196,7 @@ struct AdmElementSource {
     std::vector<AdmMatrixTerm> matrix_terms;
     std::vector<AdmMatrixBlock> matrix_blocks;
     std::optional<std::string> matrix_encode_pack_id;
+    std::vector<AdmMatrixBus> matrix_buses;
     bool operator==(const AdmElementSource&) const = default;
 };
 

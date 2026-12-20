@@ -335,9 +335,6 @@ class MatrixChainTests(unittest.TestCase):
         root = chain.document("applied")
         block(root, mx.MATRIX[1]).find("outputChannelFormatIDRef").text = mx.INPUTS[0]
         self.reject(root, "applied")
-        root = chain.document()
-        block(root, chain.BUSES[0]).attrib.update(rtime="00:00:00.00000S48000", duration="00:00:00.00015S48000")
-        self.reject(root, status="unsupported")
 
 
 if __name__ == "__main__":

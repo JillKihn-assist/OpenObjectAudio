@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <new>
+#include <string>
 #include <vector>
 
 namespace {
@@ -102,14 +103,14 @@ void check_retry(const ooa_api_v1& api, ooa_adm_reader* reader) {
     api.frame_release(frame);
 }
 
-void serial_retry(const ooa_api_v1& api, bool multi, bool delayed) {
-    static constexpr char multi_frame[] =
-        SADM_FRAME("1", "00000", "full") "timeReference='local'/>"
-        "<transportTrackFormat transportID='TP_0001'><audioTrack trackID='1'/></transportTrackFormat>"
-        SADM_TRANSPORT("TP_0002", "2") SADM_METADATA SADM_STATIC_ELEMENTS SADM_CHANNEL("1", "30") SADM_END_FRAME;
-    // The centre input on track 2 is delayed by two samples at 48 kHz.
-    static constexpr char matrix_frame[] =
-        SADM_FRAME("1", "00000", "full") "/>"
+enum class History { none, input, cascade };
+
+// The centre on track 2 travels either through a two-sample delay or
+// through a timed encoder and a decoder with one sample of delay each.
+std::string matrix_frame(bool cascade, bool second) {
+    if (second && !cascade) return SADM_FRAME("2", "00004", "intermediate") "/></frameHeader></frame>";
+    std::string xml = second ? SADM_FRAME("2", "00004", "full") : SADM_FRAME("1", "00000", "full");
+    xml += "/>"
         "<transportTrackFormat transportID='TP_0001'><audioTrack trackID='1'/></transportTrackFormat>"
         SADM_TRANSPORT("TP_0002", "2") SADM_METADATA SADM_PROGRAMME("delay")
         "<audioContent audioContentID='ACO_1001' audioContentName='c'>"
@@ -117,18 +118,43 @@ void serial_retry(const ooa_api_v1& api, bool multi, bool delayed) {
         "<audioObject audioObjectID='AO_1001' audioObjectName='o'>"
         "<audioPackFormatIDRef>AP_00021001</audioPackFormatIDRef>"
         "<audioTrackUIDRef>ATU_00000001</audioTrackUIDRef></audioObject>"
-        "<audioTrackUID UID='ATU_00000001'><audioChannelFormatIDRef>AC_00010003</audioChannelFormatIDRef>"
-        "<audioPackFormatIDRef>AP_00021001</audioPackFormatIDRef></audioTrackUID>"
-        "<audioPackFormat audioPackFormatID='AP_00021001' audioPackFormatName='p' typeLabel='0002'>"
-        "<inputPackFormatIDRef>AP_00010001</inputPackFormatIDRef>"
-        "<outputPackFormatIDRef>AP_00010001</outputPackFormatIDRef>"
+        "<audioTrackUID UID='ATU_00000001'><audioChannelFormatIDRef>AC_00010003</audioChannelFormatIDRef>";
+    xml += cascade ? "<audioPackFormatIDRef>AP_00021002</audioPackFormatIDRef>"
+                   : "<audioPackFormatIDRef>AP_00021001</audioPackFormatIDRef>";
+    xml += "</audioTrackUID>"
+        "<audioPackFormat audioPackFormatID='AP_00021001' audioPackFormatName='p' typeLabel='0002'>";
+    xml += cascade ? "<encodePackFormatIDRef>AP_00021002</encodePackFormatIDRef>"
+                   : "<inputPackFormatIDRef>AP_00010001</inputPackFormatIDRef>";
+    xml += "<outputPackFormatIDRef>AP_00010001</outputPackFormatIDRef>"
         "<audioChannelFormatIDRef>AC_00021001</audioChannelFormatIDRef></audioPackFormat>"
         "<audioChannelFormat audioChannelFormatID='AC_00021001' audioChannelFormatName='c' typeLabel='0002'>"
         "<audioBlockFormat audioBlockFormatID='AB_00021001_00000001'>"
-        "<outputChannelFormatIDRef>AC_00010003</outputChannelFormatIDRef>"
-        "<matrix><coefficient delay='0.05'>AC_00010003</coefficient></matrix>"
-        "</audioBlockFormat></audioChannelFormat>" SADM_END_FRAME;
-    static constexpr char continuation[] = SADM_FRAME("2", "00004", "intermediate") "/></frameHeader></frame>";
+        "<outputChannelFormatIDRef>AC_00010003</outputChannelFormatIDRef>";
+    if (!cascade)
+        return xml + "<matrix><coefficient delay='0.05'>AC_00010003</coefficient></matrix>"
+                     "</audioBlockFormat></audioChannelFormat>" SADM_END_FRAME;
+    xml += "<matrix><coefficient delay='0.025'>AC_00021002</coefficient></matrix>"
+        "</audioBlockFormat></audioChannelFormat>"
+        "<audioPackFormat audioPackFormatID='AP_00021002' audioPackFormatName='encoder' typeLabel='0002'>"
+        "<inputPackFormatIDRef>AP_00010001</inputPackFormatIDRef>"
+        "<audioChannelFormatIDRef>AC_00021002</audioChannelFormatIDRef></audioPackFormat>"
+        "<audioChannelFormat audioChannelFormatID='AC_00021002' audioChannelFormatName='bus' typeLabel='0002'>"
+        "<audioBlockFormat duration='" SADM_DURATION "' ";
+    xml += second ? "audioBlockFormatID='AB_00021002_00000002' rtime='" SADM_DURATION "'><jumpPosition>1</jumpPosition>"
+                  : "audioBlockFormatID='AB_00021002_00000001' rtime='00:00:00.00000'><gain>0.5</gain>";
+    return xml + "<matrix><coefficient delay='0.025'>AC_00010003</coefficient></matrix>"
+                 "</audioBlockFormat></audioChannelFormat>" SADM_END_FRAME;
+}
+
+void serial_retry(const ooa_api_v1& api, bool multi, History history) {
+    static constexpr char multi_frame[] =
+        SADM_FRAME("1", "00000", "full") "timeReference='local'/>"
+        "<transportTrackFormat transportID='TP_0001'><audioTrack trackID='1'/></transportTrackFormat>"
+        SADM_TRANSPORT("TP_0002", "2") SADM_METADATA SADM_STATIC_ELEMENTS SADM_CHANNEL("1", "30") SADM_END_FRAME;
+    const bool delayed = history != History::none;
+    const bool cascade = history == History::cascade;
+    const std::string first = delayed ? matrix_frame(cascade, false) : (multi ? multi_frame : adm_serial_full);
+    const std::string second = delayed ? matrix_frame(cascade, true) : "";
     const ooa_adm_transport_layout layout[] = {{"TP_0001", 1}, {"TP_0002", 2}};
     ooa_adm_serial_config config{sizeof(config), 0, 48000, 2, "APR_1001", "TP_0002"};
     if (multi) {
@@ -157,19 +183,17 @@ void serial_retry(const ooa_api_v1& api, bool multi, bool delayed) {
     // The multi-input retry starts after one delivered sample. Rolling back
     // the whole interval would put both caller blocks on the wrong clock.
     const uint32_t start = multi ? 1 : 0;
-    const auto push = [&](const char* xml, int64_t position) {
-        CHECK(api.adm_serial_push(reader, reinterpret_cast<const uint8_t*>(xml), std::strlen(xml),
+    const auto push = [&](const std::string& xml, int64_t position) {
+        CHECK(api.adm_serial_push(reader, reinterpret_cast<const uint8_t*>(xml.data()), xml.size(),
                                   &view, nullptr) == OOA_OK);
         CHECK(view.start_sample == position && view.sample_count == 4);
     };
     const auto prepare = [&] {
+        push(first, 0);
         if (delayed) {
-            push(matrix_frame, 0);
             CHECK(deliver(pcm, 0, 4) == OOA_OK && frame);
             api.frame_release(frame);
-            push(continuation, 4);
-        } else {
-            push(multi ? multi_frame : adm_serial_full, 0);
+            push(second, 4);
         }
         if (start) {
             CHECK(deliver(pcm + 2 * view.start_sample, 0, start) == OOA_OK && frame);
@@ -197,16 +221,19 @@ void serial_retry(const ooa_api_v1& api, bool multi, bool delayed) {
             CHECK(api.frame_info(frame, &info) == OOA_OK && info.epoch == view.epoch &&
                   info.start_sample == view.start_sample + i);
             const auto source = info.start_sample - (delayed ? 2 : 0);
+            // Output 4 uses the previous frame's bus sample 3 at half gain.
+            // Output 5 uses bus 4 at unity with the previous frame's input 3.
+            const auto gain = cascade && i == 0 ? .5f : 1.f;
             ooa_signal_view signal{sizeof(signal)};
             CHECK(api.frame_signal(frame, 0, &signal) == OOA_OK && signal.sample_count == 1 &&
-                  signal.samples[0] == pcm[2 * source + 1]);
+                  signal.samples[0] == gain * pcm[2 * source + 1]);
             CHECK(api.adm_serial_remaining(reader, &remaining) == OOA_OK && remaining == 3 - i);
             api.frame_release(frame);
         }
     }
     api.adm_serial_destroy(reader);
     std::printf("verified %zu %sserial read allocation failures%s\n", total, multi ? "multi-input " : "",
-                delayed ? " with matrix history" : "");
+                cascade ? " with input and bus history" : delayed ? " with matrix history" : "");
 }
 
 void sxml_retry(const ooa_api_v1& api, Bytes bytes) {
@@ -264,10 +291,9 @@ int main(int argc, char** argv) {
     CHECK(argc == 3);
     ooa_api_v1 api{};
     CHECK(ooa_get_api(1, 53, sizeof(api), &api) == OOA_OK);
-    for (bool multi : {false, true}) {
-        serial_retry(api, multi, false);
-        serial_retry(api, multi, true);
-    }
+    for (bool multi : {false, true})
+        for (auto history : {History::none, History::input, History::cascade})
+            serial_retry(api, multi, history);
     sxml_retry(api, load(argv[2]));
     auto bytes = load(argv[1]);
     ooa_adm_input input{sizeof(input), 0, &bytes, read_at, bytes.size()};

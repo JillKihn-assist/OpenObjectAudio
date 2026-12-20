@@ -786,24 +786,68 @@ class Compiler {
     void record_encoder(const matrix::Pack& decoder, const Selection& selected, std::size_t number,
                         const allocation::Instance& instance, const std::vector<allocation::Input>& inputs) {
         const auto& encoder = *decoder.encoder;
-        const auto& channels = expanded.at(encoder.id);
+        const auto object = selected.objects.empty() ? std::string{} : selected.objects.back().id;
+        auto [entry, fresh] = serial->rows.try_emplace(
+            SerialEncoders::Instance{object, decoder.id, number, encoder.id});
+        if (!fresh) return;
+        const auto source = [&](std::size_t slot) {
+            const auto label = instance.labels[slot];
+            if (!label) return std::string{};
+            const auto& uid = inputs[label - 1].uid;
+            serial->tracks.emplace(uid, rows.at(uid)->track_index);
+            return uid;
+        };
+        if (encoder.end) {
+            charge(selected.path, origin(encoder.id), encoder.inputs.size() + decoder.inputs.size());
+            auto& channels = entry->second.emplace<SerialEncoders::TimedInputs>();
+            for (std::size_t i = 0; i < encoder.inputs.size(); ++i)
+                channels.raw.emplace(encoder.inputs[i].channel, source(i));
+            for (const auto& bus : decoder.inputs)
+                channels.buses.insert(bus.channel);
+            return;
+        }
+        auto& buses = std::get<SerialEncoders::StaticRows>(entry->second);
         for (const auto& row : encoder.rows) {
             const auto& block = row.blocks.front();
             charge(selected.path, block.where, block.coefficients.size());
-            const auto object = selected.objects.empty() ? std::string{} : selected.objects.back().id;
-            auto [entry, fresh] = serial->rows.try_emplace(
-                SerialEncoders::Bus{object, decoder.id, number, encoder.id, channels[row.matrix_slot].channel});
-            if (!fresh) continue;
-            auto& taps = entry->second;
-            for (const auto& term : block.coefficients) {
-                const auto label = instance.labels[term.input_slot];
-                const auto uid = label ? inputs[label - 1].uid : std::string{};
-                if (label) serial->tracks.emplace(uid, rows.at(uid)->track_index);
-                taps.emplace_back(encoder.inputs[term.input_slot].channel, uid, block.gain, term.gain,
-                                  term.delay_samples);
-            }
+            auto& taps = buses[decoder.inputs[row.matrix_slot].channel];
+            for (const auto& term : block.coefficients)
+                taps.emplace_back(encoder.inputs[term.input_slot].channel, source(term.input_slot),
+                                  block.gain, term.gain, term.delay_samples);
             std::ranges::sort(taps);
         }
+    }
+
+    // Each timed stage has its own ranges into its own terms. Only static
+    // encoders are flattened, in which case a decode tap can expand to many terms.
+    std::size_t prepare_matrix_row(const matrix::Row& row, const std::string& channel,
+                                   const std::string& path, const matrix::Pack* flattened = nullptr) {
+        charge(path, origin(channel), row.blocks.size() + row.term_count);
+        std::vector<MatrixBlockTiming>* timing{};
+        if (row.blocks.back().end) {
+            auto [it, fresh] = result.matrix_timing.try_emplace(
+                MatrixTimingKey{channel, flattened ? std::optional(flattened->id) : std::nullopt});
+            if (fresh) {
+                timing = &it->second;
+                timing->reserve(row.blocks.size());
+            }
+        }
+        std::size_t count{};
+        for (const auto& block : row.blocks) {
+            auto width = block.coefficients.size();
+            if (flattened) {
+                width = 0;
+                for (const auto& coefficient : block.coefficients) {
+                    const auto n = flattened->rows[coefficient.input_slot].term_count;
+                    charge(path, block.where, n);
+                    width += n;
+                }
+            }
+            count += width;
+            if (timing)
+                timing->push_back({width, block.start_gain, block.gain, block.interpolation});
+        }
+        return count;
     }
 
     void bind_mix(BoundItem& item, const matrix::Pack& pack, const allocation::Pack& slots,
@@ -811,31 +855,11 @@ class Compiler {
                   const std::string& path) {
         const auto& row = pack.rows[item.slot];
         const auto* encoder = &slots == &pack.inputs ? nullptr : pack.encoder;
+        const auto* flattened = encoder && !encoder->end ? encoder : nullptr;
         const auto context = path + "/" + item.pack_path.front() + "/" + *item.matrix_channel_id;
-        charge(context, origin(*item.matrix_channel_id), row.blocks.size() + row.term_count);
         item.signal = SignalId(result.source.channels + ++mixed_signals);
-        auto term_count = row.term_count;
-        if (encoder) {
-            term_count = 0;
-            for (const auto& block : row.blocks)
-                for (const auto& coefficient : block.coefficients) {
-                    const auto n = encoder->rows[coefficient.input_slot].term_count;
-                    charge(context, block.where, n);
-                    term_count += n;
-                }
-        }
-        item.matrix_terms.reserve(term_count);
-        std::vector<MatrixBlockTiming>* timing{};
-        if (item.matrix_end) {
-            auto [it, fresh] = result.matrix_timing.try_emplace(
-                MatrixTimingKey{*item.matrix_channel_id, encoder ? item.matrix_encode_pack_id : std::nullopt});
-            if (fresh) {
-                timing = &it->second;
-                timing->reserve(row.blocks.size());
-            }
-        }
-        auto bind = [&](std::size_t slot) -> AdmMatrixTerm& {
-            auto& term = item.matrix_terms.emplace_back();
+        item.matrix_terms.reserve(prepare_matrix_row(row, *item.matrix_channel_id, context, flattened));
+        const auto bind = [&](AdmMatrixTerm& term, std::size_t slot) {
             term.channel_id = slots[slot].channel;
             if (auto label = instance.labels[slot]) {
                 term.uid = inputs[label - 1].uid;
@@ -843,31 +867,80 @@ class Compiler {
                 term.physical_track = track.track_index;
                 term.chna_row = track.row;
             }
-            return term;
         };
+        const auto check_delay = [](const matrix::Coefficient& coefficient, const matrix::Block& block,
+                                    const std::string& context) {
+            if (!coefficient.delay_samples)
+                throw BindingError(Kind::resource_limit, context + "/delay", block.where,
+                                   "Matrix delay exceeds the sample counter range");
+        };
+        const auto stage = [](AdmMatrixTerm& term, const matrix::Block& block,
+                              const matrix::Coefficient& coefficient) {
+            term.gain = block.gain * coefficient.gain;
+            term.coefficient_gain = coefficient.gain;
+            term.start_coefficient_gain = coefficient.start_gain;
+            term.delay_samples = *coefficient.delay_samples;
+        };
+        const auto append_bus = [&](std::size_t slot) {
+            const auto& encoded = encoder->rows[slot];
+            auto& bus = item.matrix_buses.emplace_back();
+            bus.channel_id = pack.inputs[slot].channel;
+            const auto bus_path = context + "/" + bus.channel_id;
+            bus.matrix_terms.reserve(prepare_matrix_row(encoded, bus.channel_id, bus_path));
+            for (const auto& part : encoded.blocks)
+                for (const auto& tap : part.coefficients) {
+                    check_delay(tap, part, bus_path);
+                    auto& input = bus.matrix_terms.emplace_back();
+                    bind(input, tap.input_slot);
+                    stage(input, part, tap);
+                }
+        };
+        std::map<std::size_t, std::size_t> buses;
         for (const auto& block : row.blocks) {
-            const auto first = item.matrix_terms.size();
             for (std::size_t i = 0; i < block.coefficients.size(); ++i) {
                 const auto& coefficient = block.coefficients[i];
-                if (!coefficient.delay_samples)
-                    throw BindingError(Kind::resource_limit, context + "/delay", block.where,
-                                       "Matrix delay exceeds the sample counter range");
-                if (encoder) {
-                    const auto& bus = encoder->rows[coefficient.input_slot].blocks.front();
-                    const auto& channel = pack.inputs[coefficient.input_slot].channel;
-                    for (const auto& input : bus.coefficients)
-                        matrix::cascade(bind(input.input_slot), bus, input, channel, block, i, context);
-                } else {
-                    auto& term = bind(coefficient.input_slot);
-                    term.gain = block.gain * coefficient.gain;
-                    term.coefficient_gain = coefficient.gain;
-                    term.start_coefficient_gain = coefficient.start_gain;
-                    term.delay_samples = *coefficient.delay_samples;
+                check_delay(coefficient, block, context);
+                const auto slot = coefficient.input_slot;
+                if (flattened) {
+                    const auto& bus = flattened->rows[slot].blocks.front();
+                    for (const auto& input : bus.coefficients) {
+                        auto& term = item.matrix_terms.emplace_back();
+                        bind(term, input.input_slot);
+                        matrix::cascade(term, bus, input, pack.inputs[slot].channel, block, i, context);
+                    }
+                    continue;
                 }
+                auto& term = item.matrix_terms.emplace_back();
+                stage(term, block, coefficient);
+                if (!encoder) {
+                    bind(term, slot);
+                    continue;
+                }
+                // A repeated decode tap reuses the same bound encoder row,
+                // but can read a different block through its own delay.
+                const auto& encoded = encoder->rows[slot];
+                charge(context, block.where, encoded.widest_block);
+                term.channel_id = pack.inputs[slot].channel;
+                if (term.delay_samples > std::numeric_limits<std::uint64_t>::max() - encoded.max_delay)
+                    throw BindingError(Kind::resource_limit, context + "/" + term.channel_id + "/delay",
+                                       block.where, "Matrix cascade delay exceeds the sample counter range");
+                auto [it, fresh] = buses.try_emplace(slot, item.matrix_buses.size());
+                term.bus_index = it->second;
+                if (fresh) append_bus(slot);
             }
-            if (timing)
-                timing->push_back({item.matrix_terms.size() - first, block.start_gain, block.gain,
-                                   block.interpolation});
+        }
+        // A later serial frame can route a delayed bus that no current
+        // decoder uses. Retain it once per instance after the first row's taps.
+        if (serial && encoder && encoder->end && item.slot == 0) {
+            std::vector<bool> used(encoder->rows.size());
+            for (const auto& output : pack.rows) {
+                charge(context, output.blocks.front().where, output.blocks.size() + output.term_count);
+                for (const auto& part : output.blocks)
+                    for (const auto& tap : part.coefficients)
+                        used[tap.input_slot] = true;
+            }
+            for (std::size_t slot = 0; slot < used.size(); ++slot)
+                if (!used[slot]) append_bus(slot);
         }
     }
 
@@ -947,8 +1020,21 @@ class Compiler {
             if (mix && std::ranges::all_of(instance.labels, [](auto label) { return !label; }))
                 throw BindingError(Kind::unsupported, path + "/" + root.id, origin(root.id),
                                    "Matrix instance needs a UID identifying its input form");
-            if (serial && mix && mix->encoder && root.slots == &mix->encoder->inputs)
-                record_encoder(*mix, selected, instance_number, instance, inputs);
+            if (mix && mix->encoder) {
+                const auto& encoder = *mix->encoder;
+                charge(path, origin(encoder.id), encoder.rows.size());
+                for (const auto& row : encoder.rows) {
+                    const auto& id = mix->inputs[row.matrix_slot].channel;
+                    const auto& last = row.blocks.back();
+                    if (last.end)
+                        result.matrix_encoder_clocks[id].insert(selected.origin);
+                    else if (selected.duration && last.interpolation > *selected.duration)
+                        throw BindingError(Kind::invalid, path + "/" + encoder.id + "/" + id, last.where,
+                                           "Matrix interpolation exceeds object duration");
+                }
+                if (serial && root.slots == &encoder.inputs)
+                    record_encoder(*mix, selected, instance_number, instance, inputs);
+            }
             for (std::size_t s = 0; s < outputs.size(); ++s) {
                 const auto& slot = outputs[s];
                 BoundItem item;
@@ -990,7 +1076,7 @@ class Compiler {
                         item.matrix_encode_pack_id = mix->encoder->id;
                     item.matrix_channel_id = expanded.at(root.id)[source_slot].channel;
                     const auto& last = mix->rows[s].blocks.back();
-                    item.matrix_end = last.end;
+                    item.matrix_end = mix->encoder ? std::max(last.end, mix->encoder->end) : last.end;
                     if (!last.end && item.duration && last.interpolation > *item.duration)
                         throw BindingError(Kind::invalid, path + "/" + root.id + "/" + *item.matrix_channel_id,
                                            last.where, "Matrix interpolation exceeds object duration");

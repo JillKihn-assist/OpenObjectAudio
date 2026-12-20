@@ -34,8 +34,8 @@ public:
     // Exact EOF yields {0,{}}. A negative start, start past EOF or zero
     // capacity throws std::invalid_argument. Returned metadata owns its values.
     PlannedFrame plan_frame(std::int64_t start, std::uint32_t max_frames) const;
-    // A delayed matrix input is needed only while its output speaker is active.
-    bool has_active_samples(const BoundItem& item, std::int64_t begin, std::int64_t end) const;
+    // First active output speaker sample in [begin, end), or end if absent.
+    std::int64_t first_active_sample(const BoundItem& item, std::int64_t begin, std::int64_t end) const;
     // Whether a bound Objects block has a nonzero diffuse.
     bool diffuse() const noexcept;
 

@@ -502,10 +502,13 @@ void matrix_cascade() {
     using K = BindingErrorKind;
     const std::string enc = "AP_00021001", dec = "AP_00021002", centre = "AC_00010003";
     const std::string used = "AC_00021001", other = "AC_00021002", out = "AC_00021003";
-    auto matrix_row = [](const std::string& id, const std::string& terms, std::string output = {}) {
-        return "<audioChannelFormat audioChannelFormatID='" + id + "' audioChannelFormatName='Row'>"
-               "<audioBlockFormat>" + output + "<matrix>" + terms +
-               "</matrix></audioBlockFormat></audioChannelFormat>";
+    auto matrix_row = [](const std::string& id, const std::string& blocks) {
+        return "<audioChannelFormat audioChannelFormatID='" + id + "' audioChannelFormatName='Row'>" +
+               blocks + "</audioChannelFormat>";
+    };
+    auto block = [](const std::string& terms, std::string attributes = {}, std::string fields = {}) {
+        return "<audioBlockFormat " + attributes + ">" + fields + "<matrix>" + terms +
+               "</matrix></audioBlockFormat>";
     };
     const auto encoder = pack(enc, ref("inputPackFormatIDRef", "AP_00010001") +
                                        ref("audioChannelFormatIDRef", other) +
@@ -513,10 +516,13 @@ void matrix_cascade() {
     const auto decoder = pack(dec, ref("encodePackFormatIDRef", enc) +
                                        ref("outputPackFormatIDRef", "AP_00010001") +
                                        ref("audioChannelFormatIDRef", out));
-    auto scene = [&](const std::string& raw, const std::string& encoded) {
-        return encoder + decoder + matrix_row(other, ref("coefficient", centre)) + matrix_row(used, raw) +
-               matrix_row(out, encoded, ref("outputChannelFormatIDRef", centre)) +
+    auto chain = [&](const std::string& blocks, const std::string& encoded) {
+        return encoder + decoder + matrix_row(other, block(ref("coefficient", centre))) + matrix_row(used, blocks) +
+               matrix_row(out, block(encoded, {}, ref("outputChannelFormatIDRef", centre))) +
                object("AO_1001", allocation({dec}, {u1}));
+    };
+    const auto scene = [&](const std::string& raw, const std::string& encoded) {
+        return chain(block(raw), encoded);
     };
     const auto tracks = std::vector{row(u1, centre, enc, 4, 2)};
     auto tap = [](const std::string& channel, const std::string& attributes) {
@@ -560,6 +566,48 @@ void matrix_cascade() {
     rejects(K::resource_limit, [&] { compile_xml(expanded, tracks, {}, pcm, 4095); });
     check(compile_xml(expanded, tracks, {}, pcm, full.work).work == full.work,
           "exact matrix expansion budget");
+
+    const std::string first = "rtime='00:00:00.00000S96000' duration='00:00:00.00003S96000'";
+    const std::string next = "rtime='00:00:00.00003S96000' duration='00:00:00.00010S96000'";
+    const auto a = block(tap(centre, "gain='-0.5' delay='0.03125'"), first, "<gain>0.25</gain>");
+    const auto b = block(tap(centre, "gain='1.5' delay='0.125'"), next,
+                         "<gain>2</gain><jumpPosition interpolationLength='5S96000'>1</jumpPosition>");
+    const auto via = tap(used, "gain='0.5' delay='0.03125'") + tap(other, "gain='-1'") + tap(used, "delay='0.125'");
+    const auto timed = compile_xml(chain(a + b, via), tracks);
+    const auto& mixed = timed.items.at(0);
+    const auto& buses = mixed.matrix_buses;
+    const auto& decode = mixed.matrix_terms;
+    check(buses.size() == 2 && decode.size() == 3 && decode[0].bus_index == 0 &&
+              decode[1].bus_index == 1 && decode[2].bus_index == 0 && !decode[0].physical_track &&
+              !decode[0].encoding && decode[0].gain == .5 && decode[0].delay_samples == 1 &&
+              decode[2].delay_samples == 6,
+          "decode taps share a bus and keep separate gains and delays");
+    const auto& taps = buses[0].matrix_terms;
+    check(buses[0].channel_id == used && taps.size() == 2 && taps[0].uid == u1 &&
+              taps[1].physical_track == 4 && taps[1].chna_row == 2 && taps[0].delay_samples == 1 &&
+              taps[1].delay_samples == 6 && taps[1].start_coefficient_gain == -.5 &&
+              taps[1].coefficient_gain == 1.5 && taps[1].gain == 3 && buses[1].channel_id == other &&
+              buses[1].matrix_terms.at(0).uid == u1,
+          "only the encoder terms bind to PCM in a mixed static and timed pack");
+    const auto& times = timed.matrix_timing.at({used, std::nullopt});
+    check(timed.matrix_timing.size() == 1 && times.size() == 2 && times[1].start_gain == .25 &&
+              times[1].gain == 2 && times[1].interpolation == ExactSeconds(5, 96000) &&
+              mixed.matrix_end == ExactSeconds(13, 96000),
+          "independent encoder row ramp and authored end under an untimed decoder");
+
+    // The overflow occurs on the second block and only on the repeated tap.
+    rejects(K::resource_limit, [&] {
+        compile_xml(chain(a + block(tap(centre, "delay='2e17'"), next),
+                          ref("coefficient", used) + tap(used, "delay='2e17'")), tracks);
+    });
+    // Each tap can select a different source instant. Charge the active
+    // fan-out even though only one physical copy of the bus is stored.
+    const auto fan_out = chain(block(raw, first), encoded);
+    const auto shared = compile_xml(fan_out, tracks);
+    check(shared.items[0].matrix_buses.size() == 1 && shared.items[0].matrix_terms.size() == 64 &&
+              shared.items[0].matrix_buses[0].matrix_terms.size() == 64,
+          "timed encoder storage follows the authored graph");
+    rejects(K::resource_limit, [&] { compile_xml(fan_out, tracks, {}, pcm, 4095); });
 }
 void pruned_selection_work() {
     const auto content_ref = ref("audioContentIDRef", "ACO_1001");

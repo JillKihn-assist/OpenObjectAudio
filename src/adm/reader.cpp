@@ -109,8 +109,12 @@ std::shared_ptr<AdmMetadata> make_metadata(const CompiledTimeline& timeline, boo
         element.matrix_encode_pack_id = item.matrix_encode_pack_id;
         element.matrix_terms = item.matrix_terms;
         element.matrix_blocks = item.matrix_blocks;
-        if (!report_chna_rows)
+        element.matrix_buses = item.matrix_buses;
+        if (!report_chna_rows) {
             for (auto& term : element.matrix_terms) term.chna_row.reset();
+            for (auto& bus : element.matrix_buses)
+                for (auto& term : bus.matrix_terms) term.chna_row.reset();
+        }
         if (item.track) {
             element.physical_track = item.track->track_index;
             if (report_chna_rows) element.chna_row = item.track->row;
@@ -437,6 +441,15 @@ AdmCatalogue serial_catalogue(FileInputs& files, const AdmReaderLimits& limits,
 // File snapshots may replace matrix gains, timing and delays. Retain the
 // identity of each input even if terms are reordered or recur across blocks.
 bool same_sources(const AdmElementSource& a, const AdmElementSource& b) {
+    if (!a.matrix_buses.empty() || !b.matrix_buses.empty()) {
+        // SerialEncoders has already checked every physical input, including
+        // the dormant buses. Only the identity of the output must also match.
+        const auto output = [](const AdmElementSource& row) {
+            return std::tie(row.element, row.signal, row.content, row.object_path, row.pack_path, row.pack_instance,
+                            row.slot, row.channel_id, row.matrix_channel_id, row.matrix_encode_pack_id);
+        };
+        return !a.matrix_buses.empty() && !b.matrix_buses.empty() && output(a) == output(b);
+    }
     if (a == b) return true;
     if (a.matrix_terms.empty() || b.matrix_terms.empty()) return false;
     const auto identity = [](const AdmElementSource& row) {
@@ -512,25 +525,25 @@ public:
     const auto& snapshot() const noexcept { return cursor_.snapshot; }
 
     void seek(std::uint64_t position, std::uint64_t epoch) {
-        // At a trimmed EOF keep the last readable snapshot. A restart
-        // can require a preceding full frame to initialise motion.
-        const auto target = position && position == first_->readable_frames ? position - 1 : position;
-        const auto after = std::ranges::upper_bound(restarts_, target, {}, &Restart::usable_from);
-        auto candidate = begin(epoch);
-        if (after != restarts_.begin()) {
-            const auto& start = std::prev(after)->begin;
-            candidate.next = start.entry;
-            candidate.end = start.sample;
-        }
-        do {
-            advance(candidate);
-            const auto start = candidate.end - candidate.reader->remaining();
-            SerialDelivery::skip(*candidate.reader, static_cast<std::uint32_t>(
-                std::min(position, candidate.end) - start));
-        } while (candidate.end <= target && candidate.next < entries_.size());
+        auto candidate = locate(position, epoch);
         capture(candidate);
         files_.seek(position);
         cursor_ = std::move(candidate);
+    }
+
+    // Recompute intermediate samples on their original document clocks.
+    // Keep the published reader position intact if an input callback fails.
+    void prime_buses(MatrixHistory& history, std::uint64_t at, std::uint64_t end,
+                     std::uint64_t epoch, std::uint32_t capacity) {
+        auto replay = locate(at, epoch);
+        while (at < end) {
+            if (!replay.reader->remaining()) advance(replay);
+            const auto count = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(end - at, std::min(capacity, replay.reader->remaining())));
+            history.append(files_.read(at, count), count, replay.reader->metadata().get(), static_cast<std::int64_t>(at));
+            SerialDelivery::skip(*replay.reader, count);
+            at += count;
+        }
     }
 
     void prepare(std::uint64_t position, std::uint64_t epoch) {
@@ -557,6 +570,26 @@ public:
     void undo(const SceneFrame& frame) noexcept { SerialDelivery::undo(*cursor_.reader, frame); }
 
 private:
+    Cursor locate(std::uint64_t position, std::uint64_t epoch) {
+        // At a trimmed EOF keep the last readable snapshot. A restart
+        // can require a preceding full frame to initialise motion.
+        const auto target = position && position == first_->readable_frames ? position - 1 : position;
+        const auto after = std::ranges::upper_bound(restarts_, target, {}, &Restart::usable_from);
+        auto candidate = begin(epoch);
+        if (after != restarts_.begin()) {
+            const auto& start = std::prev(after)->begin;
+            candidate.next = start.entry;
+            candidate.end = start.sample;
+        }
+        do {
+            advance(candidate);
+            const auto start = candidate.end - candidate.reader->remaining();
+            SerialDelivery::skip(*candidate.reader, static_cast<std::uint32_t>(
+                std::min(position, candidate.end) - start));
+        } while (candidate.end <= target && candidate.next < entries_.size());
+        return candidate;
+    }
+
     Cursor begin(std::uint64_t epoch) const {
         AdmSerialOptions options;
         options.programme_id = options_.programme_id;
@@ -661,10 +694,14 @@ struct AdmReader::Impl {
         history_end.reset();
         history.rewind();
         auto at = position - std::min<std::uint64_t>(position, history.depth());
-        while (at < position) {
-            const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(position - at, max_frames));
-            history.append(files.read(at, count), count);
-            at += count;
+        if (history.has_bus_history() && at < position) {
+            serial->prime_buses(history, at, position, epoch, max_frames);
+        } else {
+            while (at < position) {
+                const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(position - at, max_frames));
+                history.append(files.read(at, count), count);
+                at += count;
+            }
         }
         history_end = position;
     }
@@ -791,7 +828,8 @@ std::shared_ptr<const SceneFrame> AdmReader::read(std::uint32_t max_frames) {
                                std::to_string(static_cast<unsigned>(result.error)) + ")");
     }
     if (state.history.depth()) {
-        state.history.append(pcm, plan.sample_count);
+        state.history_end.reset();
+        state.history.append(pcm, plan.sample_count, current.get(), static_cast<std::int64_t>(state.position));
         state.history_end = state.position + plan.sample_count;
     }
     if (state.serial) {

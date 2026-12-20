@@ -661,17 +661,27 @@ Endpoint endpoint(const Samples& absolute, const Context& ctx) {
             {remainder.convert_to<std::uint64_t>(), absolute.denominator().convert_to<std::uint64_t>()}};
 }
 
-// Only the final S-ADM snapshot has object-relative block times. All timed
-// Matrix rows expose their complete block sequence in the metadata snapshot.
-void compile_matrix_blocks(const BoundPresentation& bound, BoundItem& item, const Samples& origin,
-                           const Samples& rate, std::size_t& checks) {
-    const auto& id = *item.matrix_channel_id;
+using MatrixWindows = std::map<std::pair<MatrixTimingKey, Samples>, const std::vector<AdmMatrixBlock>*>;
+
+// Only the final S-ADM snapshot has object-relative block times. Each
+// Matrix stage keeps its original clock. Delay is applied when reading it.
+void compile_matrix_blocks(const BoundPresentation& bound, const BoundItem& item, const MatrixTimingKey& key,
+                           const Samples& origin, const Samples& rate, std::size_t& checks,
+                           MatrixWindows& windows, std::vector<AdmMatrixBlock>& blocks) {
+    const auto found = bound.matrix_timing.find(key);
+    if (found == bound.matrix_timing.end()) return; // An untimed row in a timed chain.
+    auto [it, fresh] = windows.try_emplace({key, origin}, &blocks);
+    if (!fresh) {
+        blocks = *it->second;
+        return;
+    }
+    const auto& id = key.first;
     const auto& source = bound.document->elements.at(id);
-    const auto& timing = bound.matrix_timing.at(item.matrix_timing_key());
+    const auto& timing = found->second;
     const Context ctx{item_path(bound, item) + "/" + id, source.where};
     if (!charge(checks, timing.size()))
         ctx.fail(Kind::resource_limit, {}, "absolute ramp endpoint check limit");
-    item.matrix_blocks.reserve(timing.size());
+    blocks.reserve(timing.size());
     std::size_t offset{};
     for (std::size_t i = 0; i < timing.size(); ++i) {
         const auto& block = source.blocks[i];
@@ -681,10 +691,10 @@ void compile_matrix_blocks(const BoundPresentation& bound, BoundItem& item, cons
         const auto begin = endpoint(start, details);
         const auto finish = endpoint(start + t.interpolation * rate, details);
         const auto end = endpoint(start + block.duration->seconds * rate, details);
-        item.matrix_blocks.push_back({offset, t.term_count,
-                                      {begin.sample, finish.sample, t.start_gain, t.gain,
-                                       begin.fraction, finish.fraction},
-                                      end.sample, end.fraction});
+        blocks.push_back({offset, t.term_count,
+                          {begin.sample, finish.sample, t.start_gain, t.gain,
+                           begin.fraction, finish.fraction},
+                          end.sample, end.fraction});
         offset += t.term_count;
     }
 }
@@ -774,7 +784,7 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
         const BoundItem* example;
     };
     std::vector<std::map<Samples, Window>> windows(bound.channels.size());
-    std::map<std::pair<MatrixTimingKey, Samples>, const BoundItem*> matrix_windows;
+    MatrixWindows matrix_windows;
     auto checks = limits.max_endpoint_checks;
     for (std::size_t i = 0; i < bound.items.size();) {
         auto& item = bound.items[i];
@@ -791,11 +801,11 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
                 if (item.start + *item.matrix_end > ancestor.end)
                     ctx.fail(Kind::invalid, "duration", "matrix exceeds explicit ancestor " + ancestor.id);
             if (!item.matrix_terms.empty()) {
-                auto [it, fresh] = matrix_windows.try_emplace({item.matrix_timing_key(), origin}, &item);
-                if (fresh)
-                    compile_matrix_blocks(bound, item, origin, rate, checks);
-                else
-                    item.matrix_blocks = it->second->matrix_blocks;
+                compile_matrix_blocks(bound, item, item.matrix_timing_key(), origin, rate, checks,
+                                      matrix_windows, item.matrix_blocks);
+                for (auto& bus : item.matrix_buses)
+                    compile_matrix_blocks(bound, item, {bus.channel_id, std::nullopt}, origin, rate, checks,
+                                          matrix_windows, bus.matrix_blocks);
             }
         }
         if (blocks.back().end) {
@@ -892,21 +902,21 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
     return CompiledTimeline(std::move(data));
 }
 
-bool CompiledTimeline::has_active_samples(const BoundItem& item, std::int64_t begin, std::int64_t end) const {
+std::int64_t CompiledTimeline::first_active_sample(const BoundItem& item, std::int64_t begin, std::int64_t end) const {
     const auto rate = data_->bound.source.sample_rate;
     const Samples origin = item.start * rate;
-    if (item.duration) end = clipped_ceiling(origin + *item.duration * rate, end);
-    if (begin >= end) return false;
+    const auto stop = item.duration ? clipped_ceiling(origin + *item.duration * rate, end) : end;
+    if (begin >= stop) return end;
     const auto& blocks = data_->channels[item.channel_index].blocks;
     const auto first = std::partition_point(blocks.begin(), blocks.end(), [&](const Block& b) {
         return b.end && origin + *b.end <= Samples(begin);
     });
     for (auto it = first; it != blocks.end(); ++it) {
-        const auto at = std::max(begin, clipped_ceiling(origin + it->begin, end));
-        if (at == end) break;
-        if (!it->end || Samples(at) < origin + *it->end) return true;
+        const auto at = std::max(begin, clipped_ceiling(origin + it->begin, stop));
+        if (at == stop) break;
+        if (!it->end || Samples(at) < origin + *it->end) return at;
     }
-    return false;
+    return end;
 }
 
 PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_frames) const {

@@ -904,6 +904,8 @@ using Clocks = std::map<std::string, std::set<ExactSeconds>>;
 
 Clocks channel_clocks(const BoundPresentation& presentation) {
     Clocks result;
+    for (const auto& [id, origins] : presentation.matrix_encoder_clocks)
+        result.emplace(key(id), origins);
     for (const auto& item : presentation.items) {
         result[key(presentation.channels[item.channel_index].id)].insert(item.start);
         if (item.matrix_channel_id) result[key(*item.matrix_channel_id)].insert(item.start);
@@ -1195,7 +1197,7 @@ struct AdmSerialReader::Impl {
             try {
                 return compile_presentation(document, pcm, options.programme_id,
                                             {limits.max_binding_work, limits.max_time_digits}, complementary,
-                                            rebuild ? &current : nullptr);
+                                            &current);
             } catch (const BindingError& error) {
                 if (error.kind == BindingErrorKind::missing_track && (file_format || !options.transports.empty()) && state->transport &&
                     state->transport->multiple_interfaces)
@@ -1238,9 +1240,8 @@ struct AdmSerialReader::Impl {
             if (prune(*state, clocks, position, xml_limits) || changed)
                 presentation = bind(true);
         }
-        // The encoder precedes the decoder delay. A new encoder would
-        // reinterpret already-consumed raw samples. A live input can move
-        // between tracks because its delay history is keyed by UID.
+        // Live sources follow UIDs across track changes. File replay needs
+        // a fixed track map so that priming observes the same physical PCM.
         if (rebuild) {
             if (same_clock && (encoders.rows != current.rows || (file_format && encoders.tracks != current.tracks)))
                 fail(AdmErrorKind::unsupported, AdmStage::binding, "changing S-ADM matrix encoder", root.where);
@@ -1272,6 +1273,8 @@ struct AdmSerialReader::Impl {
             for (auto& element : snapshot->elements) {
                 locate(element);
                 for (auto& term : element.matrix_terms) locate(term);
+                for (auto& bus : element.matrix_buses)
+                    for (auto& term : bus.matrix_terms) locate(term);
             }
         }
         metadata = std::move(snapshot);
@@ -1670,7 +1673,7 @@ struct AdmSerialReader::Impl {
             fail(AdmErrorKind::invalid_data, AdmStage::reader,
                  "S-ADM PCM or metadata produced an invalid scene frame (FrameError " +
                      std::to_string(static_cast<unsigned>(result.error)) + ")");
-        delay_history.append(pcm, count);
+        delay_history.append(pcm, count, metadata.get(), position);
         consumed += count;
         return std::move(result.frame);
     }

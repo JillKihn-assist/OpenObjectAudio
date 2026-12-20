@@ -4,7 +4,9 @@
 #include "document.hpp"
 #include "ooa/adm_reader.hpp"
 
+#include <set>
 #include <tuple>
+#include <variant>
 
 namespace adm {
 class AudioChannelFormat;
@@ -79,8 +81,8 @@ struct HoaPackParameters {
     std::optional<bool> screen_ref;
 };
 
-// A shared decoder row has a different number of terms when expanded
-// through a particular encoder than when read from encoded PCM.
+// Only a decoder expanded through a static encoder has a different
+// number of terms per block than the authored row.
 using MatrixTimingKey = std::pair<std::string, std::optional<std::string>>;
 
 struct BoundItem {
@@ -103,7 +105,8 @@ struct BoundItem {
     std::optional<std::string> matrix_encode_pack_id;
     std::vector<AdmMatrixTerm> matrix_terms; // Empty for a matrix already applied to the PCM.
     std::vector<AdmMatrixBlock> matrix_blocks; // Timeline indexes timed raw terms on the final object clock.
-    std::optional<ExactSeconds> matrix_end; // Last authored end relative to the owning object.
+    std::vector<AdmMatrixBus> matrix_buses;
+    std::optional<ExactSeconds> matrix_end; // Latest authored end of either stage relative to the object.
 
     MatrixTimingKey matrix_timing_key() const {
         return {*matrix_channel_id, matrix_terms.front().encoding ? matrix_encode_pack_id : std::nullopt};
@@ -136,19 +139,30 @@ struct BoundPresentation {
     std::size_t work{};
     std::size_t matrix_block_count{}; // Shared Matrix blocks compiled before the output channels.
     std::map<MatrixTimingKey, std::vector<MatrixBlockTiming>> matrix_timing;
+    // S-ADM also localises encoder channels temporarily unused by the decoder.
+    std::map<std::string, std::set<ExactSeconds>> matrix_encoder_clocks;
 };
 
-// Compare static first-stage definitions across serial snapshots. A decoder
-// may stop using a bus and resume later, so retain all of its encoder inputs.
+// A decoder may stop using a bus and resume later. Keep the complete static
+// definition, or the raw input identities for an independently timed encoder.
 struct SerialEncoders {
-    using Bus = std::tuple<std::string, std::string, std::size_t, std::string, std::string>;
+    using Instance = std::tuple<std::string, std::string, std::size_t, std::string>;
     using Tap = std::tuple<std::string, std::string, double, double, std::optional<std::uint64_t>>;
-    std::map<Bus, std::vector<Tap>> rows;
+    using StaticRows = std::map<std::string, std::vector<Tap>>;
+    // A file pre-scan and subsequent serial frames must address the same
+    // delay histories, even when the decoder uses only a subset of the buses.
+    struct TimedInputs {
+        std::map<std::string, std::string> raw; // AC to UID, empty for silence.
+        std::set<std::string> buses;
+        bool operator==(const TimedInputs&) const = default;
+    };
+    std::map<Instance, std::variant<StaticRows, TimedInputs>> rows;
     std::map<std::string, std::uint32_t> tracks;
 };
 
 // complementary_objects selects one object in each of their complementary
 // groups; the others keep their default.
+// Serial bindings retain unused encoder channels for delayed reads in later frames.
 BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> document, const PcmFormat& pcm,
                                        std::optional<std::string> programme, const BindingLimits& limits,
                                        const std::vector<std::string>& complementary_objects = {},
