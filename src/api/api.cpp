@@ -84,6 +84,10 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #ifdef OOA_HAVE_AC4_ASF
     case OOA_CAP_AC4_ASF:
     case OOA_CAP_AC4_ASF_MULTICHANNEL:
+    case OOA_CAP_AC4_ASF_SEVEN_CHANNELS:
+#endif
+#ifdef OOA_HAVE_MPEGH_FD
+    case OOA_CAP_MPEGH_FD:
 #endif
     case OOA_CAP_TRUEHD_DECODE:
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
@@ -156,7 +160,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_ASF_MULTICHANNEL)
+        if (q.feature > OOA_CAP_AC4_ASF_SEVEN_CHANNELS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -304,7 +308,13 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          ac4_push,
                          ac4_finish,
                          ac4_reset,
-                         ac4_diagnostic};
+                         ac4_diagnostic,
+                         mpegh_create,
+                         mpegh_destroy,
+                         mpegh_push,
+                         mpegh_finish,
+                         mpegh_reset,
+                         mpegh_diagnostic};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

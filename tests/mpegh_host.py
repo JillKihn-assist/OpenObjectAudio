@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MPEG-H LC stereo over the Python host ABI, using original two-tone AUs."""
+import argparse
+import math
+from pathlib import Path
+import sys
+import unittest
+
+from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from verify_mpegh_signal import BINS, N, PREROLL, RATE, frame, preroll
+
+GAINS = ((188, 184), (-184, 180), (184, -184), (-176, -180))
+
+
+class Availability(unittest.TestCase):
+    def test_feature(self):
+        self.assertEqual(library.capabilities()['mpegh_fd'], not args.disabled)
+        self.assertEqual(library.capability_report()['features']['mpegh_fd'], not args.disabled)
+        if args.disabled:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                library.mpegh_reader()
+            self.assertEqual(missing.exception.feature, 'mpegh_fd')
+        else:
+            library.require('mpegh_fd')
+
+
+class MpeghHost(unittest.TestCase):
+    def check_pcm(self, block, gains, previous=None):
+        # Direct IMDCT of one signed unit coefficient per channel. The tail
+        # comes from the preceding full AU, even if all its PCM was trimmed.
+        def tone(n, k, gain):
+            scale = math.copysign(2 ** ((abs(gain) - 100) / 4) / (32768 * N), gain)
+            phase = math.pi / N * (n + 0.5 + N / 2) * (k + 0.5)
+            return scale * math.cos(phase) * math.sin(math.pi / (2 * N) * (n + 0.5))
+
+        self.assertEqual((block.sample_rate, block.channels, block.speakers), (RATE, 2, ('L', 'R')))
+        self.assertEqual(block.frames, N - block.trim_start - block.trim_end)
+        self.assertEqual((block.pcm.typecode, len(block.pcm)), ('f', 2 * block.frames))
+        for i in range(block.frames):
+            n = block.trim_start + i
+            for ch, k in enumerate(BINS):
+                value = tone(n, k, gains[ch])
+                if previous:
+                    value += tone(n + N, k, previous[ch])
+                self.assertAlmostEqual(block.pcm[2*i + ch], value, delta=1e-6)
+
+    def test_mhas_chunks_and_trim(self):
+        stream = SYNC + packet(1, STEREO, 5)
+        trims = ((96, 0), (0, N), (0, 0), (0, 304))
+        ranges = []
+        for gains, (left, right) in zip(GAINS, trims):
+            if left or right:
+                trim = 0xa000 + left if left else 0x8000 + right
+                stream += packet(17, trim.to_bytes(2, 'big'), 5)
+            audio = packet(2, frame(gains), 5)
+            ranges.append((len(stream), len(audio)))
+            stream += audio
+        with library.mpegh_reader(epoch=2**64 - 1) as reader:
+            blocks = list(reader.decode([stream]))
+            reader.reset(epoch=reader.epoch)
+            chunks = (stream[i:i+1] for i in range(len(stream)))
+            self.assertEqual(list(reader.decode(chunks)), blocks)
+            reader.reset()
+            self.assertEqual(reader.epoch, 0)
+        reader.close()
+        with self.assertRaises(ooa.ClosedError):
+            reader.finish()
+
+        self.assertEqual(len(blocks), len(GAINS))
+        clock = 0
+        for i, block in enumerate(blocks):
+            self.assertEqual((block.epoch, block.access_unit, block.start_sample), (2**64 - 1, i, clock))
+            self.assertEqual((block.label, block.independent, block.preroll_count), (5, True, 0))
+            self.assertEqual((block.source_byte_offset, block.source_bytes), ranges[i])
+            self.assertEqual((block.trim_start, block.trim_end), trims[i])
+            self.check_pcm(block, GAINS[i], GAINS[i - 1] if i else None)
+            clock += block.frames
+
+    def test_audio_preroll_and_seek(self):
+        raw = [frame(g, preroll(ROLL_CONFIG) if i == 0 else '0') for i, g in enumerate(GAINS)]
+        config = bytearray(ROLL_CONFIG)
+        with library.mpegh_reader(input_mode='access_unit', raw_config=memoryview(config), epoch=11) as reader:
+            config[:] = bytes(len(config))
+            full = list(reader.decode(raw))
+            reader.reset()
+            # Start one AU before the target to restore overlap at AU 2.
+            seek = list(reader.decode(raw[1:], preroll=1))
+            self.assertEqual([b.pcm for b in seek], [b.pcm for b in full[2:]])
+            self.assertEqual((seek[0].epoch, seek[0].access_unit, seek[0].start_sample), (12, 1, N))
+            self.assertEqual(seek[0].source_byte_offset, len(raw[1]))
+            reader.reset(epoch=11)
+            self.assertEqual(list(reader.decode(raw)), full)
+
+        self.assertEqual(len(full), len(raw))
+        for i, block in enumerate(full):
+            self.assertEqual((block.label, block.preroll_count, block.frames), (0, int(i == 0), N))
+            self.assertEqual((block.access_unit, block.start_sample), (i, i*N))
+            self.assertEqual((block.source_byte_offset, block.source_bytes), (sum(map(len, raw[:i])), len(raw[i])))
+            self.check_pcm(block, GAINS[i], GAINS[i - 1] if i else PREROLL)
+
+        # A MHAS-configured AU with no embedded config has the same overlap.
+        first = frame(GAINS[0], preroll(b''))
+        with library.mpegh_reader() as reader:
+            block, = reader.decode([packet(1, ROLL_CONFIG) + packet(2, first)])
+            self.assertEqual((block.preroll_count, block.pcm), (1, full[0].pcm))
+
+    def test_partial_packets_and_pending_input(self):
+        first, second, third = (packet(2, frame(g)) for g in GAINS[:3])
+        with library.mpegh_reader() as reader:
+            self.assertEqual(reader.push(CFG + first), (len(CFG), None))
+            self.assertEqual(reader.push(first[:-1]), (len(first)-1, None))
+            used, block = reader.push(first[-1:] + second)
+            self.assertEqual((used, block.access_unit), (1, 0))
+            reader.reset()
+            source = bytearray(CFG + first + second)
+            pending = reader.decode([source])
+            self.assertEqual(next(pending).pcm, block.pcm)
+            source[:] = bytes(len(source))
+            pending.close()
+            used, block = reader.push(third)
+            self.assertEqual((used, block.access_unit), (0, 1))
+            self.check_pcm(block, GAINS[1], GAINS[0])
+            used, block = reader.push(third)
+            self.assertEqual((used, block.access_unit), (len(third), 2))
+            self.assertIs(reader.finish(), ooa.END)
+            self.assertIs(reader.finish(), ooa.END)
+            reader.reset()
+            pending = reader.decode([CFG + first + second])
+            next(pending)
+            reader.reset()
+            self.assertEqual(list(pending), [])
+            cold, = reader.decode([CFG + third])
+            self.check_pcm(cold, GAINS[2])
+
+    def test_diagnostics_and_recovery(self):
+        first = CFG + TRIM + packet(2, frame(GAINS[0]))
+        good = frame(GAINS[1])
+        dependent = bytes([good[0] & 0x7f]) + good[1:]
+        with library.mpegh_reader(epoch=18) as reader:
+            for suffix, status, stage in ((packet(2, good)[:-1], 'truncated', 'framing'),
+                                           (packet(2, dependent), 'unsupported', 'base')):
+                with self.assertRaises(ooa.Error) as failed:
+                    list(reader.decode([first + suffix]))
+                self.assertEqual(failed.exception.status_name, status)
+                d = failed.exception.diagnostic
+                self.assertEqual(d, reader.diagnostic())
+                self.assertEqual((d['byte'], d['access_unit'], d['sample']), (len(first), 1, N-96))
+                self.assertEqual((d['stage'], d['epoch']), (stage, reader.epoch))
+                with self.assertRaises(ooa.Error) as retry:
+                    reader.push(first)
+                self.assertEqual(retry.exception.diagnostic, d)
+                reader.reset()
+            recovered, = reader.decode([first])
+            self.assertEqual((recovered.epoch, recovered.access_unit, recovered.start_sample), (20, 0, 0))
+            self.check_pcm(recovered, GAINS[0])
+
+    def test_input_contract(self):
+        for options in (dict(input_mode='access_unit'), dict(raw_config=STEREO)):
+            with self.assertRaises(ooa.Error) as invalid:
+                library.mpegh_reader(**options)
+            self.assertEqual(invalid.exception.status_name, 'invalid_argument')
+        with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
+            with self.assertRaises(ooa.Error) as empty:
+                reader.push(b'')
+            self.assertEqual(empty.exception.status_name, 'invalid_argument')
+            raw = frame(GAINS[0])
+            used, block = reader.push(raw)
+            self.assertEqual((used, block.frames), (len(raw), N))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('library')
+    parser.add_argument('python_dir')
+    parser.add_argument('--disabled', action='store_true')
+    args = parser.parse_args()
+    from python_wrapper_tests import preload_sanitizer
+    preload_sanitizer(args.library)
+    sys.path.insert(0, args.python_dir)
+    import ooa
+    library = ooa.Library(args.library)
+    unittest.main(argv=sys.argv[:1], defaultTest='Availability' if args.disabled else None)

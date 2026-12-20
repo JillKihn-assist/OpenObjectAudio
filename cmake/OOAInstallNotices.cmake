@@ -15,7 +15,7 @@ if(TARGET ooa_renderer)
     ooa_record_archive(libear "${ooa_libear_pin}" "${OOA_LIBEAR_PREFIX}/${ooa_libear_archive}")
     install(DIRECTORY "${OOA_LIBEAR_PREFIX}/share/licenses/" DESTINATION "${ooa_notice_dir}/libear")
 endif()
-if(TARGET ooa_joc_scene_binding OR TARGET ooa_dts_ace OR TARGET ooa_ac4_asf)
+if(TARGET ooa_joc_scene_binding OR TARGET ooa_dts_ace OR TARGET ooa_ac4_asf OR TARGET ooa_mpegh_fd)
     # All consumers use the same static archive. Preserve the existing QMF receipt.
     if(TARGET ooa_joc_scene_binding)
         set(ooa_fft_component qmf-kissfft)
@@ -27,8 +27,8 @@ if(TARGET ooa_joc_scene_binding OR TARGET ooa_dts_ace OR TARGET ooa_ac4_asf)
                   "${OOA_KISSFFT_PREFIX}/share/licenses/kissfft/BSD-3-Clause"
         DESTINATION "${ooa_notice_dir}/${ooa_fft_component}")
 endif()
-if(TARGET ooa_dts_decoder OR TARGET ooa_decoder_session OR (TARGET ooa_iamf_adapter AND "mp4a" IN_LIST ooa_iamf_codecs))
-    # DTS, E-AC-3 and libiamf AAC-LC use the same FFmpeg build.
+if(TARGET ooa_dts_decoder OR TARGET ooa_mpegh_fd OR TARGET ooa_decoder_session OR (TARGET ooa_iamf_adapter AND "mp4a" IN_LIST ooa_iamf_codecs))
+    # DTS, MPEG-H tables, E-AC-3 and libiamf AAC-LC use the same FFmpeg build.
     # Keep build paths out of installed receipts. avformat is linked by file consumers.
     set(entry "${ooa_ffmpeg_identity}")
     set(input_hashes "${ooa_ffmpeg_hashes}")

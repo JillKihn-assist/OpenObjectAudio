@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 62u
+#define OOA_ABI_MINOR 63u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -236,7 +236,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_OAMD_BINAURAL, OOA_CAP_OAMD_PREPARE,
        OOA_CAP_TRUEHD_DECODE, OOA_CAP_TRUEHD_RENDER, OOA_CAP_TRUEHD_ISF, OOA_CAP_TRUEHD_BINAURAL,
        OOA_CAP_DTS_DECODE, OOA_CAP_DTS_FIXED_HEIGHTS, OOA_CAP_DTS_UHD_OBJECTS,
-       OOA_CAP_AC4_ASF, OOA_CAP_AC4_ASF_MULTICHANNEL };
+       OOA_CAP_AC4_ASF, OOA_CAP_AC4_ASF_MULTICHANNEL, OOA_CAP_MPEGH_FD,
+       OOA_CAP_AC4_ASF_SEVEN_CHANNELS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1671,10 +1672,15 @@ typedef struct {
    OOA_BYTE_STREAM accepts arbitrary chunks of AC40/AC41 sync frames.
    A reader has one sample rate, frame rate and channel layout per epoch. */
 typedef struct ooa_ac4_reader ooa_ac4_reader;
-/* ABI 1.62. Query OOA_CAP_AC4_ASF_MULTICHANNEL with zero flags. Set this
-   bit in ooa_ac4_config.required_flags to also accept 5.0 and 5.1.
+/* Set ooa_ac4_config.required_flags after querying with zero flags.
    Zero accepts only mono and stereo. Reset preserves the choice. */
-enum { OOA_AC4_ASF_MULTICHANNEL = 2u };
+enum {
+    /* ABI 1.62. Query OOA_CAP_AC4_ASF_MULTICHANNEL for 5.0 and 5.1. */
+    OOA_AC4_ASF_MULTICHANNEL = 2u,
+    /* ABI 1.63. Query OOA_CAP_AC4_ASF_SEVEN_CHANNELS for modes 5-10.
+       Implies MULTICHANNEL. Supply an output prefix through channel_mode. */
+    OOA_AC4_ASF_SEVEN_CHANNELS = 4u
+};
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
     uint64_t epoch;
@@ -1695,7 +1701,41 @@ typedef struct {
     uint32_t source_bytes, frame_rate_index, sequence_counter, independent, lookahead_access_units;
     double input_dialnorm_dbfs;
     uint32_t drc_present, dialogue_present, emdf_payloads;
+    /* ABI 1.63. Preserve the ABI 1.62 tail padding on 64-bit targets.
+       Modes 0,1,3,4 denote mono, stereo, 5.0 and 5.1. Modes 5-10 use
+       L,R,C,Ls,Rs then Lb,Rb (5/6), Lw,Rw (7/8) or Tfl,Tfr (9/10).
+       Even modes in this range append LFE as the eighth channel. */
+    uint32_t reserved_after_emdf, channel_mode;
 } ooa_ac4_block;
+
+/* ABI 1.63. Optional MPEG-H LC frequency-domain stereo reader.
+   OOA_BYTE_STREAM takes MHAS chunks with in-band configuration.
+   OOA_ACCESS_UNIT takes one bare mha1 frame per push. Supply the raw
+   MPEG-H configuration payload at create time, excluding box headers
+   and the configuration record wrapper. The reader retains its own copy.
+   Set required_flags to zero for both creation and capability queries. */
+typedef struct ooa_mpegh_reader ooa_mpegh_reader;
+typedef struct {
+    uint32_t struct_size, required_flags, input_mode;
+    uint64_t epoch;
+    const uint8_t* raw_config;
+    uint32_t raw_config_bytes;
+} ooa_mpegh_config;
+/* Interleaved L,R PCM is borrowed until the next push, finish, reset
+   or destroy. start_sample counts retained frames from zero per epoch.
+   trim_start and trim_end count discarded samples per channel. Source
+   ranges cover the complete MHAS frame packet including its header, or
+   the bare AU for mha1 (label zero). access_unit counts outer AUs only. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint64_t epoch, access_unit, source_byte_offset;
+    int64_t start_sample;
+    uint32_t sample_rate, frames, channels;
+    const float* pcm;
+    uint32_t source_bytes;
+    uint64_t label;
+    uint32_t independent, preroll_count, trim_start, trim_end;
+} ooa_mpegh_block;
 
 /* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.
    AUTO and COMPATIBILITY_BED return named DirectSpeakers.
@@ -2382,6 +2422,19 @@ typedef struct {
     ooa_status(OOA_CALL* ac4_finish)(ooa_ac4_reader*, ooa_ac4_block*);
     ooa_status(OOA_CALL* ac4_reset)(ooa_ac4_reader*, uint64_t epoch);
     ooa_status(OOA_CALL* ac4_diagnostic)(const ooa_ac4_reader*, ooa_diagnostic*);
+    /* ABI 1.63. Worker-serial. Push consumes up to one MHAS packet or
+       one bare AU. Advance by *consumed on OOA_OK or OOA_NEED_INPUT.
+       Supply an output prefix through pcm. OOA_OK includes fully trimmed
+       AUs (zero frames). Finish checks for incomplete input and returns
+       OOA_END on success. Reset after errors or finish to start a new
+       epoch. Reset retains the input mode and any out-of-band config. */
+    ooa_status(OOA_CALL* mpegh_create)(const ooa_mpegh_config*, ooa_mpegh_reader**);
+    void(OOA_CALL* mpegh_destroy)(ooa_mpegh_reader*);
+    ooa_status(OOA_CALL* mpegh_push)(ooa_mpegh_reader*, const uint8_t*, uint32_t count,
+                                     uint32_t* consumed, ooa_mpegh_block*);
+    ooa_status(OOA_CALL* mpegh_finish)(ooa_mpegh_reader*, ooa_mpegh_block*);
+    ooa_status(OOA_CALL* mpegh_reset)(ooa_mpegh_reader*, uint64_t epoch);
+    ooa_status(OOA_CALL* mpegh_diagnostic)(const ooa_mpegh_reader*, ooa_diagnostic*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

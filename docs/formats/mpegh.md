@@ -66,7 +66,7 @@
 每组连续 16 个标签对应一路流。主流使用 1–16，第一子流使用 17–32，依次类推。检查器最多跟踪 128 路。每个配置包替换本路的配置和场景关联。同一路中，场景、裁剪和音频帧须使用当前配置的完整标签。各路可交错出现。[SBTVD TV 3.0 音频指南表 A.2](https://forumsbtvd.org.br/wp-content/uploads/2026/08/SBTVD-TV3.0-OG-04-Audio-Coding.pdf#page=15)
 
 - 帧的 `config_offset` 和可选 `scene_offset` 为 MHAS 字节流内的包头偏移。MP4 输入按选定轨道的样本编码顺序串接计数。内嵌场景指向配置包。帧首位 `independent` 表示 USAC 独立性。
-- 标签 1–2048 的类型 17 包中，`truncation` 同时出现在本包和下一同标签帧中。`active` 为真时，`samples` 表示裁去的样本数，`from_begin` 为真表示裁去开头，否则裁去结尾。等待该帧时再次配置本路或重复裁剪会报错。[Bleidt 等，MPEG-H 传输与裁剪，图 29–33](https://www.iis.fraunhofer.de/content/dam/iis/en/doc/ame/Conference-Paper/BleidtR-IEEE-2017-Development-of-MPEG-H-TV-Audio-System-for-ATSC-3-0.pdf#page=20)
+- 类型 17 包的载荷长度固定为 2 字节，分包器从包头即可拒绝错误长度。标签 1–2048 的类型 17 包中，`truncation` 同时出现在本包和下一同标签帧中。`active` 为真时，`samples` 表示裁去的样本数，`from_begin` 为真表示裁去开头，否则裁去结尾。等待该帧时再次配置本路或重复裁剪会报错。[Bleidt 等，MPEG-H 传输与裁剪，图 29–33](https://www.iis.fraunhofer.de/content/dam/iis/en/doc/ame/Conference-Paper/BleidtR-IEEE-2017-Development-of-MPEG-H-TV-Audio-System-for-ATSC-3-0.pdf#page=20)
 - 类型 9、10 的 CRC 标签必须与紧邻的下一包一致。CRC 数值和全局保护范围待验证。
 
 ## 帧内采样区间
@@ -97,4 +97,4 @@
 
 [离线测试](../../tests/mhas_probe_tests.cpp)使用自写字节序列，覆盖分块截断、布局与信号数量、嵌套扩展边界、配置切换、交错子流和预卷访问单元的逐位读取。[命令行测试](../../tests/streams_cli.py)覆盖外置场景、预设与单帧裁剪。将自写配置封装为 `mhm1` 样本，用 MediaInfoLib 24.12 独立核对了立体声、混合声道与对象、SAOC 与 HOA 传输组的目录信息。[非零频谱与 USAC 对照](mpegh-reference.md)另核对三种载体的样本时间与范围。PCM 对照使用投影后的 USAC 音频帧，完整 MPEG-H 解码仍需独立验证。
 
-另有[独立的 Python 验证器](mpegh-main.md)在本地读取频带与算术表，从 48 kHz、独立频域长窗的单个声道对合成立体声 PCM。库内压缩音频解码、对象与 HOA 重构、交互执行和 PCM 渲染尚待验证。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。
+另有[独立的 Python 验证器](mpegh-main.md)在本地读取频带与算术表，从 48 kHz、独立频域长窗的单个声道对合成立体声 PCM。[库内读取器](mpegh-main.md#原生读取器)另支持全带和逐带 M/S、逐帧裁剪和初始预卷。对象与 HOA 重构、交互执行及空间渲染仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。

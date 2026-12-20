@@ -1351,7 +1351,11 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     else {
         summary << R"({"profile":"ac4_surround_asf","channels":)" << decoder.channels()
                 << R"(,"speakers":["L","R","C","Ls","Rs")";
-        if (decoder.channels() == 6) summary << R"(,"LFE")";
+        if (decoder.channels() >= 7) {
+            constexpr const char* pairs[]{R"(,"Lb","Rb")", R"(,"Lw","Rw")", R"(,"Tfl","Tfr")"};
+            summary << pairs[(decoder.channel_mode() - 5) / 2];
+        }
+        if (decoder.channels() % 2 == 0) summary << R"(,"LFE")";
         summary << ']';
     }
     summary << R"(,"stage":)" << (decoder.frame_rate_index() == 13 ? R"("imdct")" : R"("resampled_imdct")")

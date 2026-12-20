@@ -17,12 +17,15 @@ class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
         report = library.capability_report()['features']
-        for feature, multichannel in (('ac4_asf', False), ('ac4_asf_multichannel', True)):
-            self.assertEqual(capabilities[feature], not args.disabled)
-            self.assertEqual(report[feature], not args.disabled)
-            if args.disabled:
+        for feature, options, minor in (('ac4_asf', {}, 61),
+                                        ('ac4_asf_multichannel', dict(multichannel=True), 62),
+                                        ('ac4_asf_seven_channels', dict(seven_channels=True), 63)):
+            enabled = not args.disabled and library.abi >= (1, minor)
+            self.assertEqual(capabilities[feature], enabled)
+            self.assertEqual(report[feature], enabled)
+            if not enabled:
                 with self.assertRaises(ooa.CapabilityError) as missing:
-                    library.ac4_reader(multichannel=multichannel)
+                    library.ac4_reader(**options)
                 self.assertEqual(missing.exception.feature, feature)
             else:
                 library.require(feature)
@@ -30,6 +33,8 @@ class Availability(unittest.TestCase):
     def test_explicit_opt_in(self):
         with self.assertRaises(TypeError):
             library.ac4_reader(multichannel='false')
+        with self.assertRaises(TypeError):
+            library.ac4_reader(seven_channels=1)
 
 
 class Ac4Host(unittest.TestCase):
@@ -67,7 +72,7 @@ class Ac4Host(unittest.TestCase):
             self.assertEqual((block.source_byte_offset, block.source_bytes),
                              (sum(map(len, packets[:i])), len(packets[i])))
             self.assertEqual((block.sample_rate, block.frame_rate_index, block.channels), (44100, 13, 1))
-            self.assertEqual(block.speakers, ('C',))
+            self.assertEqual((block.channel_mode, block.speakers), (0, ('C',)))
             self.assertEqual((block.start_sample, block.frames, len(block.pcm)), (i * mono.N, mono.N, mono.N))
             for j, value in enumerate(block.pcm):
                 self.assertAlmostEqual(value, reference[block.start_sample + j], delta=2e-8)
@@ -108,7 +113,7 @@ class Ac4Host(unittest.TestCase):
             self.assertEqual((block.source_byte_offset, block.source_bytes), (sum(map(len, raw[:i])), len(raw[i])))
             self.assertEqual((block.input_dialnorm_dbfs, block.emdf_payloads), (-(92 + i) / 4, int(i == 4)))
             self.assertEqual((block.sample_rate, block.frame_rate_index, block.channels), (48000, 3, 2))
-            self.assertEqual(block.speakers, ('L', 'R'))
+            self.assertEqual((block.channel_mode, block.speakers), (1, ('L', 'R')))
             self.assertEqual((block.start_sample, block.frames), (edges[i], edges[i + 1] - edges[i]))
             self.assertEqual(len(block.pcm), 2 * block.frames)
             for j in (0, 1, 800, block.frames - 1):

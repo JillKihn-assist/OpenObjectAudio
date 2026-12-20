@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from .ac4 import Ac4Reader
     from .adm import AdmTransport
     from .dts import UhdAdjustment
+    from .mpegh import MpeghReader
 
 __all__ = ["Library", "Decoder", "StreamConfig", "Frame", "Speaker", "Error", "CapabilityError",
            "ClosedError", "END", "read_chunks", "ABI_MAJOR", "ABI_MINOR"]
@@ -38,12 +39,14 @@ STAGES = ["input", "framing", "base", "carrier", "joc", "oamd", "reconstruction"
 FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "iamf_decode", "oar_render",
             "adm_read", "scene_binaural", "oamd_binaural", "oamd_prepare",
             "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
-            "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "ac4_asf", "ac4_asf_multichannel"]
+            "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "ac4_asf", "ac4_asf_multichannel",
+            "mpegh_fd", "ac4_asf_seven_channels"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
                  "dts_decode": 8, "dts_fixed_heights": 8, "dts_uhd_objects": 8,
-                 "ac4_asf": 61, "ac4_asf_multichannel": 62}
+                 "ac4_asf": 61, "ac4_asf_multichannel": 62,
+                 "mpegh_fd": 63, "ac4_asf_seven_channels": 63}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -252,7 +255,10 @@ TABLE = [
     ("adm_serial_finish", (I32, P, P), 60),
     ("ac4_create", (I32, P, P), 61), ("ac4_destroy", (None, P), 61),
     ("ac4_push", (I32, P, P, U32, P, P), 61), ("ac4_finish", (I32, P, P), 61),
-    ("ac4_reset", (I32, P, U64), 61), ("ac4_diagnostic", (I32, P, P), 61)]
+    ("ac4_reset", (I32, P, U64), 61), ("ac4_diagnostic", (I32, P, P), 61),
+    ("mpegh_create", (I32, P, P), 63), ("mpegh_destroy", (None, P), 63),
+    ("mpegh_push", (I32, P, P, U32, P, P), 63), ("mpegh_finish", (I32, P, P), 63),
+    ("mpegh_reset", (I32, P, U64), 63), ("mpegh_diagnostic", (I32, P, P), 63)]
 
 
 class Table(C.Structure):
@@ -866,10 +872,17 @@ class Library:
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
 
     def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
-                   multichannel: bool = False) -> Ac4Reader:
-        """Read AC-4 Part 1 SIMPLE/ASF as pre-gain PCM. Opt in to 5.0 and 5.1 with ABI 1.62."""
+                   multichannel: bool = False, seven_channels: bool = False) -> Ac4Reader:
+        """Read AC-4 Part 1 SIMPLE/ASF as pre-gain PCM. Opt in to 5.x (1.62) or 5.x and 7.x (1.63)."""
         from .ac4 import Ac4Reader
-        return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel)
+        return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
+                         seven_channels=seven_channels)
+
+    def mpegh_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
+                     raw_config: bytes | bytearray | memoryview | None = None) -> MpeghReader:
+        """Read MPEG-H LC stereo FD (ABI 1.63) from MHAS or raw AUs with a separate config."""
+        from .mpegh import MpeghReader
+        return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config)
 
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",

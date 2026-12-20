@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 #include <utility>
 
 namespace ooa::ac4 {
@@ -366,9 +367,28 @@ class Payload : AsfBits {
         }
     }
 
-    enum Plane : unsigned { L, R, C, Ls, Rs, LFE };
+    enum Plane : unsigned { L, R, C, Ls, Rs, F, G };
+
+    // Table 33 puts the extra SAP parameters before F/G's sf_info.
+    // Keep the two source layouts (not their earlier matrix stages).
+    struct AdditionalSap {
+        Plane base;
+        std::array<std::vector<WindowGroup>, 2> sides{};
+    };
+    std::optional<AdditionalSap> extra;
 
     void track(unsigned ch, std::span<const WindowGroup> groups) {
+        if (extra && (ch == extra->base || ch == extra->base + 1)) {
+            auto& side = extra->sides[ch - extra->base];
+            for (const auto& g : groups) side.push_back({g.block, g.start, g.windows, g.bands});
+        } else if (extra && (ch == F || ch == G)) {
+            // §5.3.1 requires matching time/frequency layouts per tuple.
+            const auto& side = extra->sides[ch - F];
+            if (!std::ranges::equal(side, groups, [](const WindowGroup& a, const WindowGroup& b) {
+                    return a.block.length == b.block.length && a.windows == b.windows && a.bands == b.bands;
+                }))
+                throw "unsupported AC-4 additional SAP layout mismatch"sv;
+        }
         result.max_sfb[ch] = groups.front().bands;
         auto& lengths = result.block_lengths[ch];
         for (const auto& group : groups)
@@ -415,24 +435,40 @@ class Payload : AsfBits {
         track(second, b);
     }
 
-    // Tables 25 and 180. The output plane numbers follow speaker identity
+    // Tables 182–183. Two_channel_data first reconstructs F/G internally,
+    // then each side couples to D/E for backs or to A/B for wides/heights.
+    void additional_pair() {
+        if (!read()) {
+            extra.reset();
+            return pair_data(F, G, false);
+        }
+        for (auto& side : extra->sides) chparam_info(side, 0);
+        pair_data(F, G, false);
+        for (unsigned i = 0; i < 2; ++i)
+            for (const auto& group : extra->sides[i])
+                stereo_matrix(group, 0, result.lines[extra->base + i], result.lines[F + i]);
+    }
+
+    // Tables 25, 33, 180 and 182. The output plane numbers follow speaker identity
     // even if a bitstream pairs tracks by side or sends the centre last.
-    void five_channel_element(bool has_lfe) {
-        const auto codec = read(3);
+    void surround_element(unsigned mode) {
+        const bool seven = mode >= 5;
+        const auto codec = read(seven ? 2 : 3);
         if (codec >= 5) throw "reserved AC-4 5.X codec mode"sv;
-        if (codec) throw "unsupported AC-4 5.X A-SPX"sv;
-        if (has_lfe) {
+        if (codec) throw "unsupported AC-4 surround A-SPX"sv;
+        if (mode % 2 == 0) {
             // Tables 35 and 106, §6.2.6.3. LFE arrives first with one
             // full transform, bypassing all multichannel matrices.
             const WindowGroup lfe{frame, 0, 1, read(frame.length >= 1536 ? 3 : 2)};
-            track(LFE, std::span{&lfe, 1});
+            track(seven ? 7 : 5, std::span{&lfe, 1});
         }
-        switch (read(2)) {
+        if (seven) extra.emplace(AdditionalSap{mode <= 6 ? Ls : L});
+        const auto config = read(2);
+        switch (config) {
         case 0: {
             const bool by_side = read(1);
             pair_data(L, by_side ? Ls : R, false);
             pair_data(by_side ? R : Ls, Rs, false);
-            track(C, sf_info(true));
             break;
         }
         case 1:
@@ -441,12 +477,13 @@ class Payload : AsfBits {
             break;
         case 2:
             joint_data(std::array{L, R, Ls, Rs});
-            track(C, sf_info(true));
             break;
         case 3:
             joint_data(std::array{L, R, C, Ls, Rs});
             break;
         }
+        if (seven) additional_pair();
+        if (config == 0 || config == 2) track(C, sf_info(true));
     }
 
 public:
@@ -454,7 +491,7 @@ public:
         : AsfBits{BitReader(bytes)}, frame(block), sequence(counter) {}
 
     AsfSpectrum decode(unsigned mode) {
-        // Tables 20–25, §§5.3.4.1–5.3.4.3.
+        // Tables 20–25 and 33, §5.3.4.
         switch (mode) {
         case 0:
             if (read(1)) throw "unsupported AC-4 mono A-SPX"sv;
@@ -472,8 +509,8 @@ public:
                 track(C, sf_info(true));
             }
             break;
-        case 3: case 4:
-            five_channel_element(mode == 4);
+        case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10:
+            surround_element(mode);
             break;
         default:
             throw "unsupported AC-4 channel mode"sv;

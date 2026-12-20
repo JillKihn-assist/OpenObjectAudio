@@ -1,8 +1,27 @@
-# MPEG-H 双声道主节目离线解码
+# MPEG-H LC 立体声主节目
 
-[`verify_mpegh_main.py`](../../tools/verify_mpegh_main.py) 从 MPEG-H 原始帧解出频谱并合成立体声 PCM。输入可以是[裸 MHAS](mpegh.md) 或[普通 MP4 的单流 `mhm1`、`mha1` 轨](mpegh-mp4.md)。脚本限于下述 LC 频域子集。它在源码树内独立运行，`ooa_streams` 负责分包与时序检查，libooa 和 SDK 的解码接口保持原有范围。
+libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-立体声主节目)从裸 MHAS 包或外置配置加原始帧输出左右交错的浮点 PCM。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
 
-## 复现与导出
+## 原生读取器
+
+在[启用 MPEG-H FD 的构建](../SDK_BUILD.md#mpeg-h-fd)中查询 `OOA_CAP_MPEGH_FD`。输出为 48 kHz、小端 32 位浮点左右交错数据。新文件路径须为空闲文件名。轨道编号从 0 起，按容器内全部轨道的顺序计数。
+
+```sh
+ooa_streams decode mpegh-fd stereo.mhas stereo.f32le
+ooa_streams decode mpegh-fd movie.mp4 original.f32le --coded-stream 1
+ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline movie
+```
+
+- [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4，参考布局为 CICP 2，唯一声道组可继承布局或显式指定 CICP 2。配置包含一个声道对，可在其前声明 AudioPreRoll。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
+- [频域声道对](../../src/mpegh/cpe.cpp)每帧独立，1,024 点，共用长正弦窗。支持左右独立频带数、全带和逐带 M/S。比例因子、量化系数和预卷范围见下文。当前范围以外的相依帧、短窗、TNS、预测立体声、接收端延迟补偿、场景交互、对象与 HOA 均单独报告。
+- 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍与其后半窗叠加。随机进入时应提交前一帧恢复历史，或从带初始预卷的正确入口解码。`--preroll N` 在编码时间轴丢弃前 N 个主 AU 的输出。内嵌预卷只计入 `embedded_preroll_units`。
+- 默认 `coded` 按编码顺序输出。`--timeline movie` 校验每帧的累计时刻，按照编辑表播放，替代手动预卷。报告 `frames` 为每路输出长度，`access_units` 为贡献样本的主 AU 数。同一段重复使用只解码一次。
+
+## 独立验证器
+
+[`verify_mpegh_main.py`](../../tools/verify_mpegh_main.py) 使用独立的 Python 算术解码与 NumPy 合成，对照裸流和普通 MP4 内的独立声道对。以下限制与导出命令适用于此脚本。
+
+### 复现与导出
 
 验证环境为 Python 3.13.12、[NumPy 2.5.3（BSD-3-Clause）](https://github.com/numpy/numpy/blob/v2.5.3/LICENSE.txt) 和带原生 USAC 解码器的 FFmpeg 9.1。另需 FFmpeg n9.1 的 [`libavcodec/aactab.c`（LGPL-2.1-or-later）](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/aactab.c)。从该文件读取频带边界、比例因子码表、上下文索引与算术概率表，预期 SHA-256 为 `dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce`。码表由调用方提供，脚本只读数据，所有解码和比对均在本地进行。
 
@@ -18,7 +37,7 @@ python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/
 
 可通过 `--ffmpeg` 指定外部命令路径。脚本以短片段为单位运行，文件上限 16 MiB，最多 4,096 个主访问单元（AU），单个音频帧或配置最多 65,536 字节，MHAS 计入包头。
 
-## 帧与时序
+### 帧与时序
 
 - 单个主流、一个配置，LC Level 1–4、48 kHz、1,024 点帧长、参考布局 CICP 2，单个继承布局的双声道组。元素为可选 AudioPreRoll 和一个声道对。MHAS 还允许同步、缓冲信息和裁剪包。
 - 每帧独立，左右声道均为频域模式，共用长正弦窗。每路可单独指定 `max_sfb`，范围 0–49。支持比例因子差分、带转义的算术码、提前结束和正负系数，量化绝对值上限 8,191。要求工具配置、接收端延迟补偿、元素长度标志、TNS、中侧或预测立体声、LTPF、混叠对称位和 FAC 等均关闭。
@@ -27,7 +46,7 @@ python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/
 
 [ISO/IEC 23008-9:2023 §5.4.6–9、§5.4.18–22、§5.10](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=20) 给出频域字段、比例因子范围、算术频谱与预卷约束。算术数据沿用 [ISO/IEC 23003-3:2020](https://www.iso.org/standard/76385.html) §7.4。独立帧重置上帧的算术上下文。每对系数影响后续符号的概率模型，实际解码到频带末尾或 `ARITH_STOP` 后，再按非零系数读取符号位并定位下一声道。
 
-## PCM 证据
+### PCM 证据
 
 设频谱索引为 `k`、带符号量化值为 `q`、本频带比例因子为 `s`。先计算 `X[k] = q × ∛|q| × 2^((s − 100) / 4)`，再用 2,048 点逆 FFT 及前后相位旋转完成 IMDCT，施加正弦窗并与上帧重叠。导出的 PCM 来自这条路径。
 

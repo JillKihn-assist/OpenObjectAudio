@@ -307,7 +307,18 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(adm_matrix_bus_block), OOA_FIELD_END(adm_serial_write),
     OOA_FIELD_END(adm_serial_write_multi), OOA_FIELD_END(adm_serial_pull), OOA_FIELD_END(adm_serial_finish),
     OOA_FIELD_END(ac4_create), OOA_FIELD_END(ac4_destroy), OOA_FIELD_END(ac4_push), OOA_FIELD_END(ac4_finish),
-    OOA_FIELD_END(ac4_reset), OOA_FIELD_END(ac4_diagnostic))
+    OOA_FIELD_END(ac4_reset), OOA_FIELD_END(ac4_diagnostic),
+    OOA_FIELD_END(mpegh_create), OOA_FIELD_END(mpegh_destroy), OOA_FIELD_END(mpegh_push),
+    OOA_FIELD_END(mpegh_finish), OOA_FIELD_END(mpegh_reset), OOA_FIELD_END(mpegh_diagnostic))
+OOA_LAYOUT(ooa_mpegh_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(epoch),
+    OOA_FIELD_END(raw_config), OOA_FIELD_END(raw_config_bytes))
+OOA_LAYOUT(ooa_mpegh_block,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(epoch), OOA_FIELD_END(access_unit), OOA_FIELD_END(source_byte_offset),
+    OOA_FIELD_END(start_sample), OOA_FIELD_END(sample_rate), OOA_FIELD_END(frames),
+    OOA_FIELD_END(channels), OOA_FIELD_END(pcm), OOA_FIELD_END(source_bytes), OOA_FIELD_END(label),
+    OOA_FIELD_END(independent), OOA_FIELD_END(preroll_count), OOA_FIELD_END(trim_start), OOA_FIELD_END(trim_end))
 OOA_LAYOUT(ooa_ac4_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(epoch))
 OOA_LAYOUT(ooa_ac4_block,
@@ -317,7 +328,7 @@ OOA_LAYOUT(ooa_ac4_block,
     OOA_FIELD_END(channels), OOA_FIELD_END(pcm), OOA_FIELD_END(source_bytes), OOA_FIELD_END(frame_rate_index),
     OOA_FIELD_END(sequence_counter), OOA_FIELD_END(independent), OOA_FIELD_END(lookahead_access_units),
     OOA_FIELD_END(input_dialnorm_dbfs), OOA_FIELD_END(drc_present), OOA_FIELD_END(dialogue_present),
-    OOA_FIELD_END(emdf_payloads))
+    OOA_FIELD_END(emdf_payloads), OOA_FIELD_END(reserved_after_emdf), OOA_FIELD_END(channel_mode))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))

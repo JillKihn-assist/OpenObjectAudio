@@ -84,7 +84,8 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     if (info.consumed_bytes > UINT64_MAX - r.offset)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "AC-4 byte clock overflow");
     const auto au = r.partial.empty() ? bytes.first(info.consumed_bytes) : std::span<const uint8_t>(r.partial);
-    auto result = r.decoder.decode(info, au, (r.config.required_flags & OOA_AC4_ASF_MULTICHANNEL) != 0);
+    const bool seven = (r.config.required_flags & OOA_AC4_ASF_SEVEN_CHANNELS) != 0;
+    auto result = r.decoder.decode(info, au, seven || (r.config.required_flags & OOA_AC4_ASF_MULTICHANNEL), seven);
     if (!result.error.empty()) {
         const auto status = result.error.starts_with("unsupported ") ? OOA_UNSUPPORTED : OOA_CORRUPT;
         return fail(r, status, OOA_STAGE_BASE, result.error.data());
@@ -97,6 +98,7 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     block.source_bytes = static_cast<uint32_t>(info.consumed_bytes);
     block.sample_rate = info.frame.sample_rate;
     block.channels = r.decoder.channels();
+    block.channel_mode = r.decoder.channel_mode();
     block.frame_rate_index = info.frame.frame_rate_index;
     block.sequence_counter = info.frame.sequence_counter;
     block.independent = info.frame.iframe_global;
@@ -119,7 +121,9 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
 ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
                    uint32_t* consumed, ooa_ac4_block* out) noexcept {
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
-    if (out->struct_size < OOA_END_FIELD(ooa_ac4_block, pcm)) return OOA_ABI_MISMATCH;
+    const auto minimum = (reader->config.required_flags & OOA_AC4_ASF_SEVEN_CHANNELS)
+        ? OOA_END_FIELD(ooa_ac4_block, channel_mode) : OOA_END_FIELD(ooa_ac4_block, pcm);
+    if (out->struct_size < minimum) return OOA_ABI_MISMATCH;
 #ifdef OOA_HAVE_AC4_ASF
     auto& r = *reader;
     if (r.diagnostic.status != OOA_OK) return r.diagnostic.status;
@@ -154,7 +158,7 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     *out = nullptr;
     ooa_ac4_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_ac4_config, input_mode)); s != OOA_OK) return s;
-    if (c.required_flags & ~OOA_AC4_ASF_MULTICHANNEL) return OOA_UNSUPPORTED;
+    if (c.required_flags & ~(OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS)) return OOA_UNSUPPORTED;
     if (c.input_mode > OOA_BYTE_STREAM) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_AC4_ASF
     return guarded([&]() -> ooa_status {

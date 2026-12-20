@@ -61,11 +61,11 @@ static void guard(const ooa_ac4_block* b, size_t capacity) {
 
 static void check_stereo(const ooa_ac4_block* b, unsigned au, int raw, float* samples) {
     CHECK(b->struct_size == sizeof(*b) && b->written_size >= END_FIELD(ooa_ac4_block, emdf_payloads));
-    CHECK(b->required_size == sizeof(*b) && b->epoch == (raw ? 0 : epoch));
+    CHECK(b->required_size >= sizeof(*b) && b->epoch == (raw ? 0 : epoch));
     CHECK(b->access_unit == au && b->start_sample == (au ? 1602 : 0));
     CHECK(b->source_byte_offset == (au ? (raw ? raw_first : first) : 0));
     CHECK(b->source_bytes == (raw ? (au ? raw_second : raw_first) : (au ? second : first)));
-    CHECK(b->sample_rate == 48000 && b->channels == 2 && b->frames == (au ? 1601u : 1602u));
+    CHECK(b->sample_rate == 48000 && b->channels == 2 && b->channel_mode == 1 && b->frames == (au ? 1601u : 1602u));
     CHECK(b->frame_rate_index == 3 && b->sequence_counter == 1019 + au && b->independent == !au);
     CHECK(b->lookahead_access_units == 1 && b->input_dialnorm_dbfs == (au ? -24.25 : -23));
     CHECK(b->drc_present == !au && b->dialogue_present == !au && b->emdf_payloads == au);
@@ -191,7 +191,7 @@ static void immediate(ooa_ac4_reader* reader) {
     memset(&b, 0xa5, sizeof(b));
     b.struct_size = through_pcm;
     push(reader, mono[0], sizeof(mono[0]), &b, OOA_OK, sizeof(mono[0]));
-    CHECK(b.written_size == through_pcm && b.required_size == sizeof(b));
+    CHECK(b.written_size == through_pcm && b.required_size >= sizeof(b));
     guard(&b, through_pcm);
     CHECK(b.epoch == epoch + 2 && !b.access_unit && !b.start_sample && !b.source_byte_offset);
     CHECK(b.sample_rate == 44100 && b.frames == 2048 && b.channels == 1);
@@ -228,22 +228,61 @@ static void multichannel(ooa_ac4_config config) {
     config.required_flags = OOA_AC4_ASF_MULTICHANNEL;
     reader = create(config, OOA_OK);
     push(reader, mono[0], sizeof(mono[0]), &b, OOA_OK, sizeof(mono[0]));
-    CHECK(b.channels == 1 && b.epoch == epoch);
+    CHECK(b.channels == 1 && b.channel_mode == 0 && b.epoch == epoch);
     CHECK(api.ac4_reset(reader, epoch + 1) == OOA_OK);
     push(reader, packet, sizeof(packet), &b, OOA_OK, sizeof(packet));
     CHECK(b.epoch == epoch + 1 && !b.access_unit && !b.source_byte_offset && !b.start_sample);
-    CHECK(b.channels == 6 && b.frames == 2048 && b.sample_rate == 48000 && b.pcm);
+    CHECK(b.channels == 6 && b.channel_mode == 4 && b.frames == 2048 && b.sample_rate == 48000 && b.pcm);
     for (unsigned ch = 0; ch < b.channels; ++ch)
         CHECK(fabs(b.pcm[1500 * b.channels + ch] - expected[ch]) < 2e-8);
     CHECK(api.ac4_finish(reader, &b) == OOA_END);
     api.ac4_destroy(reader);
 }
 
+static void seven_channels(ooa_ac4_config config) {
+    /* ac4_surround_cli.frame(10, 1, 2). Independent cosine sums for
+       L,R,C,Ls,Rs,Tfl,Tfr,LFE after both SAP stages, sample 1500. */
+    static const uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x2e, 0x00, 0x17, 0x75, 0x00, 0x07, 0xd0, 0x83, 0x04, 0xa0,
+        0x00, 0x40, 0x08, 0x81, 0xef, 0x0a, 0x14, 0x75, 0x84, 0x2e, 0xb8, 0x04, 0x2a,
+        0xb6, 0x04, 0x2c, 0xba, 0x04, 0x34, 0x34, 0x3d, 0x78, 0x78, 0x50, 0x86, 0xa7,
+        0x00, 0x86, 0xc6, 0xc2, 0x10, 0x86, 0xe6, 0x40, 0xc0, 0x01, 0x00
+    };
+    static const double expected[] = {
+        0.007321420201, -0.001718543239, -0.000362982724, -0.000011274621,
+        0.001669948650, 0.013420337330, 0.004503536158, -0.005392347663
+    };
+    for (unsigned multi = 0; multi <= 1; ++multi) {
+        config.required_flags = multi ? OOA_AC4_ASF_MULTICHANNEL : 0;
+        ooa_ac4_reader* reader = create(config, OOA_OK);
+        ooa_ac4_block b = {.struct_size = offsetof(ooa_ac4_block, channel_mode)};
+        push(reader, packet, sizeof(packet), &b, OOA_UNSUPPORTED, 0);
+        api.ac4_destroy(reader);
+
+        config.required_flags |= OOA_AC4_ASF_SEVEN_CHANNELS;
+        reader = create(config, OOA_OK);
+        memset(&b, 0xa5, sizeof(b));
+        b.struct_size = END_FIELD(ooa_ac4_block, channel_mode) - 1;
+        push(reader, packet, sizeof(packet), &b, OOA_ABI_MISMATCH, 0);
+        CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+        guard(&b, END_FIELD(ooa_ac4_block, channel_mode) - 1);
+        b.struct_size = END_FIELD(ooa_ac4_block, channel_mode);
+        push(reader, packet, sizeof(packet), &b, OOA_OK, sizeof(packet));
+        guard(&b, END_FIELD(ooa_ac4_block, channel_mode));
+        CHECK(b.channel_mode == 10 && b.channels == 8 && b.frames == 2048 && b.pcm);
+        CHECK(!b.access_unit && !b.start_sample && !b.source_byte_offset);
+        for (unsigned ch = 0; ch < b.channels; ++ch)
+            CHECK(fabs(b.pcm[1500 * b.channels + ch] - expected[ch]) < 2e-8);
+        CHECK(api.ac4_finish(reader, &b) == OOA_END);
+        api.ac4_destroy(reader);
+    }
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
-    CHECK(ooa_get_api(OOA_ABI_MAJOR, 62, sizeof(api), &api) == OOA_OK);
-    CHECK(api.abi_minor >= 62 && api.written_size >= END_FIELD(ooa_api_v1, ac4_diagnostic));
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 63, sizeof(api), &api) == OOA_OK);
+    CHECK(api.abi_minor >= 63 && api.written_size >= END_FIELD(ooa_api_v1, ac4_diagnostic));
     CHECK(api.ac4_create && api.ac4_destroy && api.ac4_push && api.ac4_finish && api.ac4_reset && api.ac4_diagnostic);
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_ASF};
     ooa_capability_info info = {.struct_size = sizeof(info)};
@@ -252,15 +291,23 @@ int main(int argc, char** argv) {
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     query.required_flags = OOA_AC4_ASF_MULTICHANNEL;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    query.feature = OOA_CAP_AC4_ASF_SEVEN_CHANNELS;
+    query.required_flags = 0;
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.required_flags = OOA_AC4_ASF_SEVEN_CHANNELS;
+    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
 
     ooa_ac4_config config = {.struct_size = sizeof(config), .input_mode = OOA_BYTE_STREAM, .epoch = epoch};
     if (!enabled) {
         create(config, OOA_UNSUPPORTED);
         config.required_flags = OOA_AC4_ASF_MULTICHANNEL;
         create(config, OOA_UNSUPPORTED);
+        config.required_flags = OOA_AC4_ASF_SEVEN_CHANNELS;
+        create(config, OOA_UNSUPPORTED);
         return 0;
     }
     multichannel(config);
+    seven_channels(config);
     config.required_flags = OOA_AC4_ASF_MULTICHANNEL | 1u;
     create(config, OOA_UNSUPPORTED);
     config.required_flags = 0;

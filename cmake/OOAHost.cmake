@@ -13,7 +13,7 @@ if(TARGET ooa_eac3_backend AND TARGET ooa_joc_scene_binding)
 endif()
 
 add_library(ooa_api_objects OBJECT
-    src/api/ac4.cpp
+    src/api/ac4.cpp src/api/mpegh.cpp
     src/api/api.cpp src/api/dts.cpp src/api/truehd.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp src/api/iamf_host.cpp src/api/adm.cpp)
 target_link_libraries(ooa_api_objects PRIVATE ooa)
 if(TARGET ooa_zlib AND TARGET ooa_adm_reader)
@@ -27,6 +27,7 @@ set_target_properties(ooa_api_objects PROPERTIES CXX_EXTENSIONS OFF)
 set(ooa_host_modules ooa)
 foreach(ooa_module_macro IN ITEMS
         "ooa_ac4_asf|OOA_HAVE_AC4_ASF"
+        "ooa_mpegh_fd|OOA_HAVE_MPEGH_FD"
         "ooa_dts_decoder|OOA_HAVE_DTS"
         "ooa_dts_mix|OOA_HAVE_DTS_CORE"
         "ooa_dts_lbr|OOA_HAVE_DTS_LBR"
@@ -125,20 +126,24 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ooa.truehd_c_api COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/truehd_c_api.py" $<TARGET_FILE:ooa_truehd_c_api_tests> ${ooa_truehd_reference})
-    add_executable(ooa_ac4_host tests/ac4_host.c)
-    target_compile_features(ooa_ac4_host PRIVATE c_std_11)
-    set_target_properties(ooa_ac4_host PROPERTIES C_EXTENSIONS OFF)
-    target_link_libraries(ooa_ac4_host PRIVATE ooa_shared)
-    if(UNIX)
-        target_link_libraries(ooa_ac4_host PRIVATE m)
-    endif()
-    add_test(NAME ooa.ac4_host COMMAND ooa_ac4_host $<TARGET_EXISTS:ooa_ac4_asf>)
-    set(ac4_python_args)
-    if(NOT TARGET ooa_ac4_asf)
-        list(APPEND ac4_python_args --disabled)
-    endif()
-    add_test(NAME ooa.ac4_python COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/ac4_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${ac4_python_args})
+    function(ooa_pcm_host_test format backend)
+        add_executable(ooa_${format}_host tests/${format}_host.c)
+        target_compile_features(ooa_${format}_host PRIVATE c_std_11)
+        set_target_properties(ooa_${format}_host PROPERTIES C_EXTENSIONS OFF)
+        target_link_libraries(ooa_${format}_host PRIVATE ooa_shared)
+        if(UNIX)
+            target_link_libraries(ooa_${format}_host PRIVATE m)
+        endif()
+        add_test(NAME ooa.${format}_host COMMAND ooa_${format}_host $<TARGET_EXISTS:${backend}>)
+        set(python_args)
+        if(NOT TARGET ${backend})
+            list(APPEND python_args --disabled)
+        endif()
+        add_test(NAME ooa.${format}_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/${format}_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${python_args})
+    endfunction()
+    ooa_pcm_host_test(ac4 ooa_ac4_asf)
+    ooa_pcm_host_test(mpegh ooa_mpegh_fd)
     if(TARGET ooa_ac4_asf)
         add_test(NAME ooa.ac4_surround_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_surround_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
@@ -634,7 +639,7 @@ endif()
 
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
-            ooa_ac4_host ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
+            ooa_ac4_host ooa_mpegh_host ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
             ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_ace_host_tests ooa_dts_express_host_tests
             ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host

@@ -49,9 +49,9 @@ struct Metadata : AsfBits {
         }
     }
 
-    // Table 67, 5.0 and 5.1. Downmix coefficients describe a later
+    // Table 67. Downmix coefficients describe a later
     // rendering step. The decoded planes retain their input levels.
-    void five_channel_mix(bool lfe) {
+    void surround_mix(unsigned mode, bool lfe) {
         if (read()) {
             skip(6); // LoRo centre and surround gains.
             optional(5); // LoRo loudness correction.
@@ -60,17 +60,24 @@ struct Metadata : AsfBits {
             if (lfe) optional(5);
             skip(2); // Preferred downmix method.
         }
-        optional(3); // Previous downmix.
-        optional(4); // Previous upmix.
+        if (mode <= 4) {
+            optional(3); // Previous downmix.
+            optional(4); // Previous upmix.
+        } else if (read()) { // No extra bits for 5/2/0.
+            if (mode <= 6) skip(2);
+            else if (mode >= 9) skip(1);
+        }
         skip(4); // Phase and attenuation flags.
     }
 
-    double input_level(unsigned channels, std::optional<unsigned> classifier) {
+    double input_level(const Ac4Audio& audio, std::optional<unsigned> classifier) {
+        const auto channels = audio.channel_count;
+        const bool lfe = channels == 6 || channels == 8;
         const auto dialnorm = read(7);
         if (read()) {
             if (read()) loudness();
             if (channels == 2) optional(5); // Previous downmix.
-            if (channels >= 5) five_channel_mix(channels == 6);
+            if (channels >= 5) surround_mix(*audio.channel_mode, lfe);
             optional(1); // DC blocking.
         }
         // The single-substream profile has no multi-group configuration.
@@ -91,7 +98,8 @@ struct Metadata : AsfBits {
                 optional(1); // R
             }
             if (channels >= 5) skip(2); // Ls, Rs
-            if (channels == 6) skip(1); // LFE
+            if (channels >= 7) skip(2); // Lb/Rb, Lw/Rw or Tfl/Tfr
+            if (lfe) skip(1);
         }
         optional(4); // Event probability.
         return -0.25 * dialnorm;
@@ -121,8 +129,8 @@ struct Metadata : AsfBits {
         }
     }
 
-    // Tables 71–73, 163, 168–169 and §5.7.9.3.2. Both 5_X elements use
-    // three groups: L/R with optional LFE, C and Ls/Rs.
+    // Tables 71–73, 163, 168–169 and §5.7.9.3.2. The extra pair of a
+    // 7_X element shares an existing DRC group with L/R or Ls/Rs.
     void modes(unsigned channels, unsigned length, ToolConfig& config) {
         const unsigned subframe = length == 384 ? 384 : (length == 960 || length == 1920 ? 320 : 256);
         const unsigned subframes = length / subframe;
@@ -224,23 +232,23 @@ struct Metadata : AsfBits {
 };
 } // namespace
 
-InputMetadata read_metadata(std::span<const std::uint8_t> data, unsigned channels,
+InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& audio,
                             std::optional<unsigned> classifier, unsigned frame_length,
                             bool independent, ToolConfig& config) {
     Metadata frame{{BitReader(data)}};
     InputMetadata input;
-    input.dialnorm_dbfs = frame.input_level(channels, classifier);
+    input.dialnorm_dbfs = frame.input_level(audio, classifier);
     std::uint64_t size = frame.read(7);
     if (frame.read()) size += std::uint64_t{frame.variable(3)} << 7;
     auto tools = frame.region(size);
     auto next = independent ? ToolConfig{} : config;
     input.drc = tools.read();
     if (input.drc) {
-        if (independent) tools.modes(channels, frame_length, next);
+        if (independent) tools.modes(audio.channel_count, frame_length, next);
         tools.drc_data(next);
     }
     input.dialogue = tools.read();
-    if (input.dialogue) tools.dialogue(channels, independent, next);
+    if (input.dialogue) tools.dialogue(audio.channel_count, independent, next);
     if (tools.bits.remaining_bits()) throw std::string_view{"AC-4 tool metadata length mismatch"};
     if (frame.read()) input.emdf_payloads = frame.emdf();
     config = next;

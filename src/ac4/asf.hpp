@@ -11,13 +11,13 @@
 namespace ooa::ac4 {
 
 struct AsfSpectrum {
-    static constexpr unsigned max_channels = 6;
+    static constexpr unsigned max_channels = 8;
     std::string_view error{};
     std::size_t consumed_bits{}; // Ends before substream fill and byte alignment.
     std::array<unsigned, max_channels> max_sfb{}; // First window group of each channel.
     // Scaled MDCT blocks in time order, each occupying its full transform
-    // length. Mono uses [0] for centre. Other modes use the applicable
-    // prefix of L, R, C, Ls, Rs, LFE. Unused planes stay empty.
+    // length. Mono uses [0] for centre. Other modes use L, R, optional C,
+    // Ls/Rs and the additional pair of table 88, then LFE if present.
     std::array<std::vector<unsigned>, max_channels> block_lengths{};
     std::array<std::vector<double>, max_channels> lines{};
 };

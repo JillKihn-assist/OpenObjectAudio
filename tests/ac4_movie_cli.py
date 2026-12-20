@@ -83,6 +83,19 @@ class Timeline(unittest.TestCase):
         self.assertEqual(result['empty_edit_frames'], 177)
         self.assertEqual(output, pcm + bytes(4 * (2250 - 2048)) + pcm[:441 * 4])
 
+    def test_eight_channel_trailing_gap(self):
+        packets = program(10, 3)
+        _, pcm = self.run_file(b''.join(packets))
+        dsi = bits([(0, 10), (1, 1), (3, 4), (1, 9), (1, 1), (0, 10), (4, 3), (0, 18), (10, 5), (0, 7)])
+        # 240 kHz movie and media clocks. Span the first AU boundary,
+        # then extend the edited timeline by exactly three 8-channel samples.
+        edits = [(100, 7990), (15, -1)]
+        data, _ = movie([p[4:] for p in packets], [8008] * 5, dsi=dsi, edits=edits,
+                        sync=[True, False, True, False, True])
+        report, output = self.run_file(data, *MOVIE)
+        self.assertEqual((report['frames'], report['channels'], report['empty_edit_frames']), (23, 8, 3))
+        self.assertEqual(output, pcm[1598 * 32:1618 * 32] + bytes(3 * 32))
+
     def test_fragment_offset_and_tail(self):
         packets = [coded_frame(3, i, False) for i in range(3)]
         frames = [p[4:] for p in packets]

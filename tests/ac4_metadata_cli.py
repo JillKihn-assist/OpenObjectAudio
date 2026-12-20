@@ -35,18 +35,29 @@ INDEPENDENT = CENTRE + ((0b010, 3), (0b001, 3), (0b011, 3), (0b11111, 5))
 CROSS = ((1, 1), (1, 2), (2, 2), (1, 3), (0b1101, 4), (0b100, 3), (0b1111, 4), (0, 5))
 
 
-def five_channel_fields(lfe):
-    # Tables 67, 69. LoRo, LtRt and both loudness corrections. Only
-    # 5.1 signals whether an LFE downmix gain follows.
+def surround_fields(mode):
+    # Tables 67, 69. LoRo, LtRt and both loudness corrections.
+    lfe = 'LFE' in surround.SPEAKERS[mode]
     basic = ((91, 7), (1, 1), (0, 1), (1, 1), (4, 3), (5, 3), (1, 1), (16, 5),
              (1, 1), (3, 3), (2, 3), (1, 1), (12, 5))
     if lfe:
         basic += ((1, 1), (9, 5))
     # Preferred LtRt, previous downmix and upmix, phase, attenuation flags and DC.
-    basic += ((2, 2), (1, 1), (2, 3), (1, 1), (1, 4), (1, 2), (1, 2), (3, 2))
+    basic += ((2, 2),)
+    if mode < 5:
+        basic += ((1, 1), (2, 3), (1, 1), (1, 4))
+    elif mode <= 6:
+        basic += ((1, 1), (2, 2))
+    elif mode <= 8:
+        basic += ((1, 1),)
+    else:
+        basic += ((1, 1), (1, 1))
+    basic += ((1, 2), (1, 2), (3, 2))
     # C carries dialogue, L inactive, R active. The surrounds and LFE
     # carry just an activity bit. Event probability follows the classifier.
     active = ((1, 1), (3, 2), (0, 1), (2, 2), (3, 2))
+    if mode >= 5:
+        active += ((2, 2),)
     if lfe:
         active += ((1, 1),)
     return basic + active + ((1, 1), (9, 4))
@@ -114,11 +125,11 @@ class Metadata(unittest.TestCase):
         # A stereo track cannot address a centre dialogue channel.
         self.run_file(coded_frame(3, 1, True, metadata(dialogue=INDEPENDENT)), reject=True)
 
-    def test_five_channel_mix_and_classification(self):
-        # A single wideband gain covers all channels in both layouts.
+    def test_surround_mix_and_classification(self):
+        # A single wideband gain covers all channels.
         wideband = ((1, 1), (0, 11), (1, 3), (9, 6), (0, 1), (0, 2), (68, 7))
-        for mode in (3, 4):
-            prefix = five_channel_fields(mode == 4)
+        for mode in surround.SPEAKERS:
+            prefix = surround_fields(mode)
             data = metadata(wideband, INDEPENDENT, prefix=prefix)
             report, pcm = self.run_file(surround.frame(mode, 1, metadata=data))
             self.assertEqual(report['input_dialnorm_dbfs'], dict(min=-22.75, max=-22.75))
@@ -139,10 +150,10 @@ class Metadata(unittest.TestCase):
         # Keep the parameters, update both panning coefficients.
         update = ((1, 1), (0, 2), (9, 5), (12, 5), (1, 1))
         second = metadata(((1, 1),) + gains, update)
-        # §5.7.9.3.2. A single group falls short of the three in either
-        # 5_X element, including when LFE is absent from the first group.
+        # §5.7.9.3.2. The additional pair and LFE share existing groups.
+        # One group falls short of the three in each surround layout.
         single = metadata(((1, 1),) + DRC_CONFIG + GAINSET)
-        for channel_mode in (3, 4):
+        for channel_mode in surround.SPEAKERS:
             raw = (surround.frame(channel_mode, 1, metadata=first)
                    + surround.frame(channel_mode, 2, sync=False, metadata=second))
             report, pcm = self.run_file(raw, '--preroll', '1')

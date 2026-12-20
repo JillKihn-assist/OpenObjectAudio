@@ -23,18 +23,19 @@ public:
     };
 
     [[nodiscard]] Result decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                bool multichannel = true);
+                                bool multichannel = true, bool seven_channel = true);
     [[nodiscard]] std::vector<float> finish();
     [[nodiscard]] unsigned sample_rate() const noexcept { return rate_; }
     [[nodiscard]] unsigned frame_rate_index() const noexcept { return index_; }
     [[nodiscard]] unsigned channels() const noexcept { return static_cast<unsigned>(transforms_.size()); }
+    [[nodiscard]] unsigned channel_mode() const noexcept { return mode_; }
 
 private:
     std::vector<Synthesis> transforms_;
     FrameClock clock_;
     ToolConfig config_;
     std::optional<Resampler> resampler_;
-    unsigned rate_{}, index_{}, sequence_{};
+    unsigned rate_{}, index_{}, sequence_{}, mode_{};
 };
 
 } // namespace ooa::ac4

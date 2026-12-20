@@ -99,6 +99,14 @@ static void test_prefix(void) {
                            offsetof(ooa_api_v1, ac4_reset) + sizeof(api.ac4_reset),
                            offsetof(ooa_api_v1, ac4_diagnostic) + sizeof(api.ac4_diagnostic),
 #endif
+#if OOA_ABI_MINOR >= 63
+                           offsetof(ooa_api_v1, mpegh_create) + sizeof(api.mpegh_create),
+                           offsetof(ooa_api_v1, mpegh_destroy) + sizeof(api.mpegh_destroy),
+                           offsetof(ooa_api_v1, mpegh_push) + sizeof(api.mpegh_push),
+                           offsetof(ooa_api_v1, mpegh_finish) + sizeof(api.mpegh_finish),
+                           offsetof(ooa_api_v1, mpegh_reset) + sizeof(api.mpegh_reset),
+                           offsetof(ooa_api_v1, mpegh_diagnostic) + sizeof(api.mpegh_diagnostic),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -116,6 +124,12 @@ static void test_prefix(void) {
                 CHECK(copied.adm_file_transports == api.adm_file_transports);
             if (ends[i] >= offsetof(ooa_api_v1, adm_serial_read_multi))
                 CHECK(copied.adm_reader_open_multi == api.adm_reader_open_multi);
+#endif
+#if OOA_ABI_MINOR >= 63
+            if (ends[i] >= offsetof(ooa_api_v1, mpegh_create))
+                CHECK(copied.ac4_diagnostic == api.ac4_diagnostic);
+            if (ends[i] >= offsetof(ooa_api_v1, mpegh_destroy))
+                CHECK(copied.mpegh_create == api.mpegh_create);
 #endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }

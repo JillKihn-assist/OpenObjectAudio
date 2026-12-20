@@ -211,13 +211,16 @@ void multichannel_pairs() {
     for (std::size_t n = 0; n < bytes.size(); ++n) reject(decode(Bytes(bytes).first(n), 10, 48000, 4));
 }
 
+std::string grouped_impulse(unsigned exponent) {
+    return "000100000" "000100000" "01110" "01110" + std::bitset<8>(100 + 4 * exponent).to_string() + "10";
+}
+
 void multichannel_groups() {
     // Two 1024-line groups. Independent time predictors give gains
     // (+0.2,+0.3) and (-0.3,-0.1). Couple the rear tracks by M/S,
     // then leave L,Ls unchanged and apply M/S to R,Rs in group 0 only.
     std::string bits = "00011" "011110000010" "0000" "111101010100" "111100100101" "10" "00" "0110";
-    for (unsigned i = 0; i < 5; ++i)
-        bits += "000100000" "000100000" "01110" "01110" + std::bitset<8>(100 + 4 * i).to_string() + "10";
+    for (unsigned i = 0; i < 5; ++i) bits += grouped_impulse(i);
     const auto s = decode(pack(bits), 13, 48000, 3);
     CHECK(s.error.empty() && s.consumed_bits == bits.size());
     constexpr double expected[][5]{{6.24, -9.2, 0.16, 24, 6.8}, {6.97, -1.3, -0.37, 24, -8}};
@@ -225,6 +228,37 @@ void multichannel_groups() {
         CHECK(s.block_lengths[ch] == std::vector<unsigned>(2, 1024));
         for (unsigned g = 0; g < 2; ++g)
             CHECK(std::abs(s.lines[ch][1024 * g + 1] - expected[g][ch]) < 1e-13);
+    }
+}
+
+void additional_sap() {
+    // Table 33, coding_config 3. Two 1024-line groups with preliminary
+    // A..E = 1,2,4,8,16. M/S of 32 and 64 gives F=96 and G=-32.
+    // Per-side time prediction: +0.2 to +0.3 and -0.3 to -0.1.
+    std::string bits = "00" "11" "011110000010" "0000" "0000000000";
+    for (unsigned i = 0; i < 5; ++i) bits += grouped_impulse(i);
+    bits += "1" "111101010100" "111100100101" "1" "011110000010" "10";
+    bits += grouped_impulse(5) + grouped_impulse(6);
+    const auto data = pack(bits);
+    for (unsigned mode : {5, 7, 9}) {
+        const auto s = decode(data, 13, 48000, mode);
+        CHECK(s.error.empty() && s.consumed_bits == bits.size());
+        constexpr double back[][7]{{1, 2, 4, 105.6, -20.8, -89.6, 52.8}, {1, 2, 4, 106.4, -17.6, -90.4, 49.6}};
+        constexpr double front[][7]{{97.2, -30.6, 4, 8, 16, -95.2, 34.6}, {97.3, -30.2, 4, 8, 16, -95.3, 34.2}};
+        for (unsigned ch = 0; ch < 7; ++ch) {
+            CHECK(s.block_lengths[ch] == std::vector<unsigned>(2, 1024));
+            for (unsigned g = 0; g < 2; ++g) {
+                const auto expected = mode == 5 ? back[g][ch] : front[g][ch];
+                CHECK(std::abs(s.lines[ch][1024 * g + 1] - expected) < 1e-13);
+            }
+        }
+        for (std::size_t n = 0; n < data.size(); ++n) reject(decode(Bytes(data).first(n), 13, 48000, mode));
+    }
+    // Table 98: all other modes require A-SPX.
+    for (unsigned codec = 1; codec < 4; ++codec) {
+        auto other = data;
+        other.front() |= codec << 6;
+        reject(decode(other, 13, 48000, 5));
     }
 }
 
@@ -574,7 +608,7 @@ void invalid_data() {
     constexpr std::uint8_t mono[]{0x20, 0, 0};
     reject(decode(mono, 14));
     const Ac4Frame frame{.sample_rate = 48000, .frame_rate_index = 13};
-    reject(decode_asf(frame, {.sample_rate = 48000, .channel_mode = 5}, mono));
+    reject(decode_asf(frame, {.sample_rate = 48000, .channel_mode = 11}, mono));
     reject(decode_asf(frame, {.sample_rate = 48000, .substream_version = 1, .channel_mode = 1}, mono));
     reject(decode_asf(frame, {.sample_rate = 48000}, mono));
     reject(decode_asf(frame, {.sample_rate = 96000, .channel_mode = 0}, mono));
@@ -588,6 +622,7 @@ int main() try {
     multichannel_matrices();
     multichannel_pairs();
     multichannel_groups();
+    additional_sap();
     noise_fill();
     noise_sequence_and_range();
     high_frame_rates();

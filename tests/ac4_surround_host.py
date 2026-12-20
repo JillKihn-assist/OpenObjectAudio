@@ -37,6 +37,7 @@ class SurroundHost(unittest.TestCase):
             # Python retains the interleaved samples after reset and close.
             self.assertEqual(len(blocks), 5)
             for i, block in enumerate(blocks):
+                self.assertEqual(block.channel_mode, mode)
                 self.assertEqual((block.speakers, block.channels), (SPEAKERS[mode], len(SPEAKERS[mode])))
                 self.assertEqual((block.start_sample, block.frames, len(block.pcm)),
                                  (2048*i, 2048, 2048*block.channels))
@@ -81,6 +82,51 @@ class SurroundHost(unittest.TestCase):
             reader.reset()
             recovered, = reader.decode([frame(3, 1)])
             self.assertEqual((recovered.epoch, recovered.start_sample, recovered.speakers), (28, 0, SPEAKERS[3]))
+
+
+class SevenChannelHost(unittest.TestCase):
+    def setUp(self):
+        if library.abi < (1, 63):
+            self.skipTest('seven-channel opt-in requires ABI 1.63')
+
+    def test_opt_in_and_layout_change(self):
+        rear = frame(6, 1)
+        wide = frame(8, 2)
+        for multichannel in (False, True):
+            with library.ac4_reader(multichannel=multichannel) as reader:
+                with self.assertRaises(ooa.Error) as failed:
+                    reader.push(rear)
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+        with library.ac4_reader(seven_channels=True) as reader:
+            _, first = reader.push(rear)
+            # The width stays at eight, but the extra pair has moved.
+            with self.assertRaises(ooa.Error) as failed:
+                reader.push(wide)
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+            self.assertEqual(failed.exception.diagnostic['byte'], len(rear))
+            reader.reset()
+            other, = reader.decode([wide])
+            self.assertEqual((first.speakers, other.speakers), (SPEAKERS[6], SPEAKERS[8]))
+            reader.reset()
+            smaller, = reader.decode([frame(4, 1)])
+            self.assertEqual(smaller.speakers, SPEAKERS[4])
+
+    def test_channel_modes_and_drain(self):
+        # Each extra pair is exercised with and without LFE. The 7.1
+        # cases go through the resampler, including its final pending AU.
+        for mode in range(5, 11):
+            index = 13 if mode % 2 else 3
+            with self.subTest(mode=mode), library.ac4_reader(input_mode='access_unit', seven_channels=True) as reader:
+                raw = [p[4:] for p in program(mode, index)]
+                blocks = list(reader.decode(raw))
+                reader.reset(epoch=0)
+                self.assertEqual(list(reader.decode(raw, preroll=2)), blocks[2:])
+                self.assertEqual(len(blocks), len(raw))
+                for block in blocks:
+                    self.assertEqual((block.channel_mode, block.speakers), (mode, SPEAKERS[mode]))
+                    self.assertEqual((block.channels, block.lookahead_access_units),
+                                     (len(SPEAKERS[mode]), int(index != 13)))
+                check_pcm(self, mode, index, [sample for block in blocks for sample in block.pcm])
 
 
 if __name__ == '__main__':

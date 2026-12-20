@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/ac4_probe.hpp>
+
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -23,7 +25,7 @@ struct ToolConfig {
     std::optional<Dialogue> dialogue;
 };
 
-InputMetadata read_metadata(std::span<const std::uint8_t> data, unsigned channels,
+InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& audio,
                             std::optional<unsigned> classifier, unsigned frame_length,
                             bool independent, ToolConfig& config);
 

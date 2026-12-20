@@ -111,6 +111,12 @@ ooa_status OOA_CALL ac4_push(ooa_ac4_reader*, const uint8_t*, uint32_t, uint32_t
 ooa_status OOA_CALL ac4_finish(ooa_ac4_reader*, ooa_ac4_block*) noexcept;
 ooa_status OOA_CALL ac4_reset(ooa_ac4_reader*, uint64_t) noexcept;
 ooa_status OOA_CALL ac4_diagnostic(const ooa_ac4_reader*, ooa_diagnostic*) noexcept;
+ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config*, ooa_mpegh_reader**) noexcept;
+void OOA_CALL mpegh_destroy(ooa_mpegh_reader*) noexcept;
+ooa_status OOA_CALL mpegh_push(ooa_mpegh_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_mpegh_block*) noexcept;
+ooa_status OOA_CALL mpegh_finish(ooa_mpegh_reader*, ooa_mpegh_block*) noexcept;
+ooa_status OOA_CALL mpegh_reset(ooa_mpegh_reader*, uint64_t) noexcept;
+ooa_status OOA_CALL mpegh_diagnostic(const ooa_mpegh_reader*, ooa_diagnostic*) noexcept;
 ooa_status OOA_CALL decoder_create(const ooa_decoder_config*, ooa_decoder**) noexcept;
 void OOA_CALL decoder_destroy(ooa_decoder*) noexcept;
 ooa_status OOA_CALL decoder_push(ooa_decoder*, const ooa_input*, uint64_t*) noexcept;

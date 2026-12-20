@@ -7,7 +7,7 @@
 namespace ooa::ac4 {
 
 AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                      bool multichannel) {
+                                      bool multichannel, bool seven_channel) {
     const auto& frame = info.frame;
     if (rate_ && (rate_ != frame.sample_rate || index_ != frame.frame_rate_index))
         return {"unsupported AC-4 sample rate or frame rate change"};
@@ -22,11 +22,15 @@ AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const
     const auto& group = info.groups[program.groups.front()];
     const auto& audio = group.audio.front();
     const unsigned count = audio.channel_count;
-    // Table 88 reserves 3.0 for dialogue in a combined presentation or DE.
-    if (audio.channel_mode == 2) return {"unsupported standalone AC-4 3.0 presentation"};
+    const unsigned mode = *audio.channel_mode;
+    // Tables 86 and 88. Levels 2 and 3 allow more than six signals only
+    // across substreams. The main substream is still limited to 5.1.
+    if (mode == 2) return {"unsupported standalone AC-4 3.0 presentation"};
     if (count > 2 && program.md_compat == 0) return {"AC-4 channel count exceeds md_compat level 0"};
+    if (count > 6 && program.md_compat < 4) return {"AC-4 main configuration exceeds md_compat level"};
     if (count > 2 && !multichannel) return {"unsupported AC-4 multichannel output without opt-in"};
-    if (rate_ && count != channels()) return {"unsupported AC-4 channel layout change"};
+    if (count > 6 && !seven_channel) return {"unsupported AC-4 7.X output without opt-in"};
+    if (rate_ && mode != mode_) return {"unsupported AC-4 channel layout change"};
     const auto& sub = info.substreams[*audio.substream_index];
     // For one full-rate Part 1 audio substream the global flag describes
     // exactly this I-frame flag (§4.3.3.2.7).
@@ -43,7 +47,7 @@ AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const
     const auto n = spectrum.lines[0].size();
     InputMetadata attributes;
     try {
-        attributes = read_metadata(metadata, count, group.content_classifier, static_cast<unsigned>(n),
+        attributes = read_metadata(metadata, audio, group.content_classifier, static_cast<unsigned>(n),
                                    frame.iframe_global, config_);
     } catch (std::string_view error) {
         return {error};
@@ -51,6 +55,7 @@ AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const
     if (!rate_) {
         rate_ = frame.sample_rate;
         index_ = frame.frame_rate_index;
+        mode_ = mode;
         transforms_.reserve(count);
         for (unsigned ch = 0; ch < count; ++ch) transforms_.emplace_back(n);
         if (index_ != 13) resampler_.emplace(index_, count);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "resampler.hpp"
+#include "asf.hpp"
 #include "pcm.hpp"
 
 #include <algorithm>
@@ -42,7 +43,8 @@ struct Resampler::Bank {
 
 Resampler::Resampler(unsigned index, unsigned channels)
     : block_(internal_samples(index)), channels_(channels) {
-    if (!channels || channels > 6) throw std::invalid_argument("unsupported AC-4 channel count");
+    if (!channels || channels > AsfSpectrum::max_channels)
+        throw std::invalid_argument("unsupported AC-4 channel count");
     // Table 83. The worker constructs one shared bank per reduced ratio.
     switch (index) {
     case 0: case 3: case 5: case 8: case 11: {

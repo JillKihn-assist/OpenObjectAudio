@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "internal.hpp"
+
+#ifdef OOA_HAVE_MPEGH_FD
+#include "../mpegh/fd.hpp"
+#endif
+
+struct ooa_mpegh_reader {
+    ooa_diagnostic diagnostic{};
+#ifdef OOA_HAVE_MPEGH_FD
+    ooa::mpegh::FdDecoder decoder;
+    std::vector<uint8_t> partial;
+    uint64_t epoch{}, offset{}, units{};
+    int64_t position{};
+    bool raw{}, ended{};
+#endif
+};
+
+namespace host {
+namespace {
+#ifdef OOA_HAVE_MPEGH_FD
+using namespace ooa;
+
+ooa_status fail(ooa_mpegh_reader& r, ooa_status status, uint32_t stage, const char* message) noexcept {
+    auto& d = r.diagnostic;
+    d.status = status;
+    d.stage = stage;
+    d.message = message;
+    d.epoch = r.epoch;
+    d.byte_known = d.au_known = d.sample_known = 1;
+    d.source_byte_offset = r.offset;
+    d.access_unit = r.units;
+    d.sample = r.position;
+    return status;
+}
+
+ooa_status decode_status(std::string_view error) noexcept {
+    return error.starts_with("unsupported ") ? OOA_UNSUPPORTED : OOA_CORRUPT;
+}
+
+// Borrow complete packets. For a split header the probe asks for the next
+// byte, then for the exact payload end. Never reserve a declared length.
+MhasResult inspect(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& used) {
+    if (r.partial.empty()) {
+        const auto info = probe_mhas_packet(bytes);
+        if (info.status == MhasStatus::need_input) r.partial.assign(bytes.begin(), bytes.end());
+        used = static_cast<uint32_t>(info.status == MhasStatus::need_input ? bytes.size() : info.consumed_bytes);
+        return info;
+    }
+    for (;;) {
+        const auto info = probe_mhas_packet(r.partial);
+        if (info.status != MhasStatus::need_input || bytes.empty()) return info;
+        const auto take = std::min(info.required_bytes - r.partial.size(), bytes.size());
+        r.partial.insert(r.partial.end(), bytes.begin(), bytes.begin() + take);
+        bytes = bytes.subspan(take);
+        used += static_cast<uint32_t>(take);
+    }
+}
+
+ooa_status next(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& used, ooa_mpegh_block* out) {
+    MhasResult info{};
+    if (r.raw) {
+        if (bytes.size() > (64u << 20))
+            return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "MPEG-H sample exceeds 64 MiB");
+        used = static_cast<uint32_t>(bytes.size());
+    } else {
+        info = inspect(r, bytes, used);
+        if (info.status == MhasStatus::need_input) return OOA_NEED_INPUT;
+        if (info.status == MhasStatus::error) return fail(r, OOA_CORRUPT, OOA_STAGE_FRAMING, info.error.data());
+    }
+    const auto length = r.raw ? used : static_cast<uint32_t>(info.consumed_bytes);
+    if (length > UINT64_MAX - r.offset)
+        return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "MPEG-H byte clock overflow");
+    const auto result = r.raw ? r.decoder.decode(bytes) : r.decoder.push(info.packet, r.offset);
+    if (!result.error.empty()) return fail(r, decode_status(result.error), OOA_STAGE_BASE, result.error.data());
+
+    ooa_status status = OOA_NEED_INPUT;
+    if (result.ready) {
+        ooa_mpegh_block block{};
+        block.epoch = r.epoch;
+        block.access_unit = r.units;
+        block.source_byte_offset = r.offset;
+        block.start_sample = r.position;
+        block.sample_rate = 48000;
+        block.channels = 2;
+        block.frames = static_cast<uint32_t>(result.pcm.size() / block.channels);
+        block.pcm = result.pcm.empty() ? nullptr : result.pcm.data();
+        block.source_bytes = length;
+        block.label = info.packet.label;
+        block.independent = 1;
+        block.preroll_count = result.preroll_count;
+        block.trim_start = result.trim_start;
+        block.trim_end = result.trim_end;
+        if (r.position > INT64_MAX - block.frames)
+            return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_TIMELINE, "MPEG-H sample clock overflow");
+        r.position += block.frames;
+        ++r.units;
+        status = output(out, block);
+    }
+    r.offset += length;
+    r.partial.clear();
+    return status;
+}
+#endif
+
+ooa_status validate(ooa_mpegh_reader* reader, ooa_mpegh_block* out) noexcept {
+    if (!reader || !out) return OOA_INVALID_ARGUMENT;
+    if (out->struct_size < OOA_END_FIELD(ooa_mpegh_block, pcm)) return OOA_ABI_MISMATCH;
+    return reader->diagnostic.status;
+}
+} // namespace
+
+ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reader** out) noexcept {
+    if (!out) return OOA_INVALID_ARGUMENT;
+    *out = nullptr;
+    ooa_mpegh_config c{};
+    if (const auto s = input(config, c, OOA_END_FIELD(ooa_mpegh_config, input_mode)); s != OOA_OK) return s;
+    if (c.required_flags) return OOA_UNSUPPORTED;
+    if (c.input_mode == OOA_ACCESS_UNIT) {
+        if (c.struct_size < OOA_END_FIELD(ooa_mpegh_config, raw_config_bytes)) return OOA_ABI_MISMATCH;
+        if (!c.raw_config || !c.raw_config_bytes) return OOA_INVALID_ARGUMENT;
+        if (c.raw_config_bytes > UINT16_MAX) return OOA_LIMIT_EXCEEDED;
+    } else if (c.input_mode != OOA_BYTE_STREAM || c.raw_config || c.raw_config_bytes) {
+        return OOA_INVALID_ARGUMENT;
+    }
+#ifdef OOA_HAVE_MPEGH_FD
+    return guarded([&]() -> ooa_status {
+        auto reader = std::make_unique<ooa_mpegh_reader>();
+        reader->epoch = c.epoch;
+        reader->raw = c.input_mode == OOA_ACCESS_UNIT;
+        if (reader->raw) {
+            const auto error = reader->decoder.configure({c.raw_config, c.raw_config_bytes});
+            if (!error.empty()) return decode_status(error);
+        }
+        *out = reader.release();
+        return OOA_OK;
+    });
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+void OOA_CALL mpegh_destroy(ooa_mpegh_reader* reader) noexcept { delete reader; }
+
+ooa_status OOA_CALL mpegh_push(ooa_mpegh_reader* reader, const uint8_t* bytes, uint32_t count,
+                               uint32_t* consumed, ooa_mpegh_block* out) noexcept {
+    if (!consumed) return OOA_INVALID_ARGUMENT;
+    *consumed = 0;
+    if (count && !bytes) return OOA_INVALID_ARGUMENT;
+    if (const auto s = validate(reader, out); s != OOA_OK) return s;
+#ifdef OOA_HAVE_MPEGH_FD
+    auto& r = *reader;
+    if (r.ended) return OOA_INVALID_STATE;
+    if (r.raw && !count) return OOA_INVALID_ARGUMENT;
+    uint32_t used = 0;
+    const auto status = guarded([&] { return next(r, {bytes, count}, used, out); });
+    if (status < OOA_OK && r.diagnostic.status == OOA_OK)
+        return fail(r, status, OOA_STAGE_HOST_DELIVERY, "MPEG-H worker failure");
+    if (status >= OOA_OK) *consumed = used;
+    return status;
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL mpegh_finish(ooa_mpegh_reader* reader, ooa_mpegh_block* out) noexcept {
+    if (const auto s = validate(reader, out); s != OOA_OK) return s;
+#ifdef OOA_HAVE_MPEGH_FD
+    auto& r = *reader;
+    if (r.ended) return OOA_END;
+    if (!r.partial.empty())
+        return fail(r, OOA_TRUNCATED, OOA_STAGE_FRAMING, probe_mhas_packet(r.partial, true).error.data());
+    if (const auto error = r.decoder.finish(); !error.empty())
+        return fail(r, OOA_TRUNCATED, OOA_STAGE_BASE, error.data());
+    r.ended = true;
+    return OOA_END;
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL mpegh_reset(ooa_mpegh_reader* reader, uint64_t epoch) noexcept {
+    if (!reader) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_MPEGH_FD
+    reader->decoder.reset();
+    reader->partial.clear();
+    reader->epoch = epoch;
+    reader->offset = reader->units = 0;
+    reader->position = 0;
+    reader->ended = false;
+    reader->diagnostic = {};
+    return OOA_OK;
+#else
+    (void)epoch;
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL mpegh_diagnostic(const ooa_mpegh_reader* reader, ooa_diagnostic* out) noexcept {
+    if (!reader) return OOA_INVALID_ARGUMENT;
+    return output(out, reader->diagnostic);
+}
+} // namespace host
