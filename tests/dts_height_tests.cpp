@@ -182,7 +182,7 @@ void adaptive_prediction() {
         data.insert(data.end(), {
             0x05, 0x00, 0x00, 0x27, 0x6c, // 11-byte and 1-byte segments.
             0xa4, 0x04, 0, 0, 0x80, 0, 0x10, 0, 2, 0, 0, // Four +65536 impulses.
-            0x80, 0, 0, 0, 0
+            0x40, 0, 0, 0, 0 // Fresh common linear parameters, zero residuals.
         });
         return data;
     };
@@ -202,6 +202,9 @@ void adaptive_prediction() {
     CHECK(bipolar.present);
     CHECK(bipolar.pcm[0][1] == -3070 && bipolar.pcm[1][1] == 5110);
     CHECK(bipolar.pcm[2][1] == -63250 && bipolar.pcm[3][1] == 65491);
+    auto truncated = frame({2, 3, 128, 253});
+    truncated[truncated.size() - 5] = 0x80; // Reuse requires four more 18-bit codes.
+    reject(a, truncated);
     reject(a, frame({2, 3, 128, 255})); // -128 is outside the quantizer.
 }
 

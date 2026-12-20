@@ -120,6 +120,25 @@ void core_residual() {
     CHECK(frame.assets[0].component_mask == 0x201 && frame.assets[0].xll.has_core_residual);
 }
 
+void descriptor_tail() {
+    // A three-bit initial delay leaves exactly one bit for the secondary
+    // decoder flag in a 12-byte descriptor (TS 102 114 V1.3.1 §7.4.2).
+    auto data = lossless();
+    data[22] = 0x48; data[24] = 0x11; data[25] = 0x80;
+    data[30] = 0x30; data[31] = 0x89;
+    const auto primary = parse(data).assets[0];
+    CHECK(!primary.mix.secondary && !primary.drc.revision);
+    CHECK(primary.xll_delay_frames == 2 && primary.xll_stream_id == 3);
+    data[25] = 0xc0; data[30] = 0x21; data[31] = 0xe1;
+    CHECK(parse(data).assets[0].mix.secondary);
+
+    data[22] = 0x64; data[24] = 8; data[30] = 0x19; data[31] = 0x58;
+    reject(data); // Four-bit delay leaves no secondary flag.
+    data = lossless();
+    data[25] = 0x40; data[30] = 0x09; data[31] = 0x2b;
+    reject(data); // Two-bit delay, Rev2 signalled with no version.
+}
+
 void higher_rate() {
     // 512 samples per segment at 48 kHz exceeds the first channel set's limit.
     auto single = lossless();
@@ -289,6 +308,7 @@ void omitted_static_fields() {
 int main() try {
     xll_navigation();
     core_residual();
+    descriptor_tail();
     higher_rate();
     invalid_sizes_and_protection();
     presentation_assets();

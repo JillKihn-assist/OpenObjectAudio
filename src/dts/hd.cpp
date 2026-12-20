@@ -392,7 +392,9 @@ void read_asset_tail(Fields& descriptor, const DtsHdFrame& frame, DtsHdAsset& as
         read_scales(descriptor, frame, mix);
     }
     mix.secondary = descriptor.read(1);
-    if (!descriptor.read(1)) return;
+    // TS 102 114 V1.3.1 §7.4.2 ends here when the descriptor is byte-aligned.
+    // Once Rev2 is signalled its version and coefficients must fit in this descriptor.
+    if (!descriptor.bits.remaining_bits() || !descriptor.read(1)) return;
     // A newer Rev2 version supersedes the frame code even if its syntax is unknown.
     auto& drc = asset.drc;
     drc.revision = descriptor.read(4);

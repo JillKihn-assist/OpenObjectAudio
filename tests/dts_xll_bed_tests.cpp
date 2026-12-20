@@ -65,6 +65,60 @@ void single_sets() {
     }
 }
 
+// §8.5.2.2. Only L has an adaptive predictor. Common parameters give
+// R the same first partition. Distinct parameters leave R unsplit.
+void reused_partitions() {
+    for (bool common : {false, true}) {
+        Bits header, navi;
+        header.put(10, 11); header.put(4, 1); header.put(2, 3);
+        header.put(5, 15); header.put(5, 15); header.put(4, 12); header.put(4, 0);
+        header.put(4, 0xb); header.put(11, 6); // Direct stereo, 16-bit, 48 kHz.
+        header.put(1, 0); header.put(8, 0x10); header.put(2, 0);
+        header.put(8, 2); // L reflection coefficient +3070 in Q16.
+        header.data.resize(10);
+        header.crc();
+
+        Bytes payload;
+        std::vector<float> expected(512 * 2);
+        int previous = 0;
+        for (unsigned block = 0; block < 4; ++block) {
+            Bits segment;
+            if (block) segment.put(1, block % 2); // Reuse, refresh, reuse.
+            if (!block) {
+                segment.put(1, common);
+                segment.put(common ? 1 : 2, 0); // Linear.
+                segment.put(4, 11); segment.put(4, 6);
+                if (!common) { segment.put(4, 0); segment.put(4, 6); }
+            } else if (block == 2) {
+                segment.put(2, 2); segment.put(4, 3); // Common, four bits throughout.
+            }
+            for (unsigned ch = 0; ch < 2; ++ch) {
+                for (unsigned i = 0; i < 128; ++i) {
+                    const bool first = block < 2 && i == 0 && (!ch || common);
+                    const unsigned width = first ? 12 : block < 2 ? 7 : 4;
+                    const int magnitude = first ? 730 : block < 2 ? 19 : 4;
+                    segment.put(width, 2 * magnitude - ch);
+                    // Prediction continues through both parameter changes.
+                    if (!ch) previous = magnitude - ((3070 * previous + 32768) >> 16);
+                    expected[(block * 128 + i) * 2 + ch] = (ch ? -magnitude : previous) * 0x1p-15f;
+                }
+            }
+            navi.put(16, static_cast<unsigned>(segment.data.size() - 1));
+            payload.insert(payload.end(), segment.data.begin(), segment.data.end());
+        }
+        navi.crc();
+        auto& body = header.data;
+        body.insert(body.end(), navi.data.begin(), navi.data.end());
+        body.insert(body.end(), payload.begin(), payload.end());
+        const auto au = wrap_xll(xll_frame(body, 1, false, 7, 0, 11, 2), 2, 16);
+        const auto decoded = dts::XllBedDecoder{}.decode(au);
+        CHECK(decoded && decoded.pcm == expected);
+#ifdef OOA_TEST_DCA
+        CHECK(DtsDecoder{}.decode(au).pcm == expected);
+#endif
+    }
+}
+
 void direct_sets() {
     for (unsigned bits : {16u, 24u}) {
         Bytes body;
@@ -552,6 +606,7 @@ void core_residuals() {
 
 int main() {
     single_sets();
+    reused_partitions();
     direct_sets();
     extended_speaker_assignments();
     mixed_precision();

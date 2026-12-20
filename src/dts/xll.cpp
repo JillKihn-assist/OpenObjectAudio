@@ -43,7 +43,7 @@ void read_coefficients(Fields& fields, Predictor& predictor) {
 
 struct Coding {
     bool rice{};
-    unsigned isolated{}, initial{}, residual{};
+    unsigned isolated{}, initial{}, initial_samples{}, residual{};
 
     unsigned allocation(Fields& fields, unsigned width) const {
         const auto code = fields.read(width);
@@ -62,8 +62,8 @@ struct Coding {
     }
 };
 
-// §§8.5.2.2–3. The common mode shares both entropy parameters and the
-// number of warm-up samples. Only the first segment has warm-up samples.
+// §§8.5.2.2–3. Reuse retains both entropy partitions, including the
+// length of the first. Prediction itself runs continuously across segments.
 struct Segment {
     bool common{};
     std::array<Coding, 16> coding{};
@@ -79,18 +79,22 @@ struct Segment {
                 code.isolated = !common && code.rice && fields.read(1)
                     ? fields.read(set.allocation_bits) + 1 : 0;
             }
-            for (auto& code : active) {
-                if (!start) code.initial = code.allocation(fields, set.allocation_bits);
+            for (unsigned i = 0; i < active.size(); ++i) {
+                auto& code = active[i];
+                code.initial_samples = 0;
+                if (!start) {
+                    code.initial = code.allocation(fields, set.allocation_bits);
+                    code.initial_samples = common ? band.max_order : band.predictors[i].adaptive;
+                }
                 code.residual = code.allocation(fields, set.allocation_bits);
             }
         }
         for (unsigned ch = 0; ch < set.channels; ++ch) {
             const auto& code = coding[common ? 0 : ch];
-            const auto warmup = start ? 0 : common ? band.max_order : band.predictors[ch].adaptive;
             auto samples = band.pcm[band.order[ch]].subspan(start, count);
-            for (auto& sample : samples.first(warmup))
+            for (auto& sample : samples.first(code.initial_samples))
                 sample = code.sample(fields, code.initial);
-            samples = samples.subspan(warmup);
+            samples = samples.subspan(code.initial_samples);
             if (!code.isolated) {
                 for (auto& sample : samples) sample = code.sample(fields, code.residual);
                 continue;
