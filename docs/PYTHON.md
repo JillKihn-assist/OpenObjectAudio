@@ -47,6 +47,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.65 | `mpegh_fd_short`、`ac4_ajoc_core`、`ac4_ajoc_objects` |
 | 1.66 | `ac4_ajoc_wet`、`mpegh_fd_kbd`、`mpegh_fd_tns` |
 | 1.68 | `ac4_ajoc_rates` |
+| 1.69 | `mpegh_fd_separate` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -191,6 +192,8 @@ with library.ac4_reader(ajoc="wet") as reader:
 ABI 1.63 接收独立帧。ABI 1.64 的 `library.capabilities()["mpegh_fd_dependent"]` 为 `True` 时，同一读取器还可以连续解码相依帧。每个 epoch 从独立帧开始，首帧为相依帧时抛出 `ooa.Error`（`unsupported`），即使两路算术编码均声明复位也需要前一帧的重叠样本。MHAS 整帧裁剪只移除输出，该帧仍更新算术上下文与重叠历史。
 
 ABI 1.65 的 `library.capabilities()["mpegh_fd_short"]` 为 `True` 时，读取器自动处理[长短窗切换](formats/mpegh-main.md)。八个 128 点短窗合成一个 AU，裁剪前仍按每路 1,024 点交付一个块。`preroll` 和 `access_unit` 继续按外层 AU 计数。仅支持长窗的旧库遇到短窗时抛出 `ooa.Error`（`unsupported`）。
+
+ABI 1.69 起，用 `library.require("mpegh_fd_separate")` 确认[左右声道独立选窗](formats/mpegh-main.md#左右声道独立选窗)。长短变换可在两路之间交错出现。读取器自动处理窗形、分组和共窗切换，仍然按每个 AU 交付一块立体声 PCM。整帧裁剪时仍须提交该帧，保留后续合成所需的两路历史。
 
 ABI 1.66 另提供 `mpegh_fd_kbd` 和 `mpegh_fd_tns` 两项能力。前者允许正弦窗与 Kaiser–Bessel 派生窗（KBD）切换，后者支持时域噪声整形（TNS）。两项工具均由码流自动选择，沿用同一个读取器和输出时钟。旧库遇到相应工具时抛出 `ooa.Error`（`unsupported`）。
 

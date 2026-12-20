@@ -99,7 +99,7 @@
 
 [离线测试](../../tests/mhas_probe_tests.cpp)使用自写字节序列，覆盖分块截断、布局与信号数量、嵌套扩展边界、配置切换、交错子流和预卷访问单元的逐位读取。[命令行测试](../../tests/streams_cli.py)覆盖外置场景、预设与单帧裁剪。将自写配置封装为 `mhm1` 样本，用 MediaInfoLib 24.12 独立核对了立体声、混合声道与对象、SAOC 与 HOA 传输组的目录信息。[非零频谱与 USAC 对照](mpegh-reference.md)另核对三种载体的样本时间与范围。PCM 对照使用投影后的 USAC 音频帧，完整 MPEG-H 解码仍需独立验证。
 
-[库内读取器](mpegh-main.md#原生读取器)解码 48 kHz LC 单个立体声声道对，支持共用正弦窗、逐组逐带 M/S、[相依帧、随机进入与预卷](mpegh-main.md#相依帧与随机进入)。ABI 1.65 的 `OOA_CAP_MPEGH_FD_SHORT` 标识长短窗切换能力。按[原生解码复现](mpegh-main.md#原生解码复现)生成测试流后，可用以下命令核对 13 个音频帧包的时钟。偏移 49 和 97 的两个包各自包含八个短窗，均报告 `frame_samples=1024`。窗序列和频谱由解码器读取，检查结果只给出帧级时序。
+[库内读取器](mpegh-main.md#原生读取器)解码 48 kHz LC 单个立体声声道对，支持共用和[左右独立选窗](mpegh-main.md#左右声道独立选窗)、KBD、TNS、共窗时逐组逐带 M/S、[相依帧、随机进入与预卷](mpegh-main.md#相依帧与随机进入)。ABI 1.65 的 `OOA_CAP_MPEGH_FD_SHORT` 标识长短窗切换能力。按[原生解码复现](mpegh-main.md#原生解码复现)生成测试流后，可用以下命令核对 13 个音频帧包的时钟。偏移 49 和 97 的两个包各自包含八个短窗，均报告 `frame_samples=1024`。窗序列和频谱由解码器读取，检查结果只给出帧级时序。
 
 ```sh
 build/ooa_streams inspect mpegh build/mpegh-windows/windows.mhas
