@@ -216,7 +216,10 @@ Iec61937Result iec::CompatibleCore::push(std::span<const std::uint8_t> input) {
         const auto& hd = unit.hd;
         if (presentation >= hd.presentation_count) return {"DTS presentation unavailable", unit.exss_offset};
         const auto& p = hd.presentations[presentation];
-        if (!p.core_present || (hd.static_fields && !(p.asset_masks[0] & (1u << p.core_asset))))
+        // A lone ExSS 0 still has local IDs. A link to a missing
+        // substream must never select the same local ID in ExSS 0.
+        if (!p.core_present || p.core_asset / 8 != p.core_substream ||
+            (hd.static_fields && !(p.asset_masks[0] & (1u << p.core_asset))))
             return {"DTS presentation has no available compatible Core", unit.exss_offset};
         if (auto error = dts::ExssSelection::select_asset(unit, input, p.core_asset); !error.empty()) {
             const auto assets = std::span(hd.assets).first(hd.asset_count);

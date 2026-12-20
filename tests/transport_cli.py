@@ -347,6 +347,14 @@ class Delivery(unittest.TestCase):
             self.reject_pack('dts-compatible', both + data, *opts)
         self.reject_pack('dts-compatible', both, '--presentation', '2')
 
+        # A sole ExSS 0 can carry a link to a missing upper substream.
+        # Local asset 0 is present but cannot stand in for logical asset 8.
+        for static in (True, False):
+            broken = packet([a], links=(8,), static=static)
+            self.assertEqual(self.chain_reject(both + broken, 0), len(both))
+            self.host(0, (self.core_carrier((a, a)), [packet(cores, order=(1, 0)), packet(cores), broken],
+                          2, len(both)), (self.core_carrier((b,)), [packet([b])]))
+
     def test_compatible_spans(self):
         opts = ('--presentation', '0')
         a, b, c = core_track(self.root / 'core-span-1024.dts').samples
