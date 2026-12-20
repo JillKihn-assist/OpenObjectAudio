@@ -58,7 +58,8 @@ struct CoreBands {
     bool perfect{}, sum_front{}, sum_surround{}, es{};
     DtsDrc drc{}; // One code per 256 Core samples, including replicated subframe RANGE.
     std::optional<unsigned> es_downmix_index;
-    std::span<const SpeakerRole> roles;
+    std::array<SpeakerRole, 7> order{};
+    std::span<const SpeakerRole> roles() const { return std::span(order).first(channels.size()); }
     // Signed 24-bit values in Core transmission order, then by 32-sample block and band.
     std::vector<std::vector<CoreBlock>> channels;
     // Combined Core and X96 samples, before the sum/difference matrix.
@@ -85,6 +86,9 @@ private:
     CoreBands decode_frame(const DtsFrame& core, CoreExtension ext, CoreExtensions external,
         std::span<CoreBands> windows, std::span<const std::span<const std::uint8_t>> xxch);
     core::JointCoding coding_;
+#ifdef OOA_HAVE_DTS_HRA
+    unsigned xxch_mask_{};
+#endif
     std::vector<std::array<CoreBlock, 4>> history_;
     std::vector<std::array<CoreBlock96, 4>> history96_;
     std::minstd_rand noise96_;

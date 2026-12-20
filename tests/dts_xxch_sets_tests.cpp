@@ -98,6 +98,44 @@ void hierarchy(unsigned a, unsigned b) {
     }
 }
 
+void speaker_masks() {
+    // The same primary signals may represent LS/RS or Lss/Rss. Replace
+    // the matrix destinations as well, preserving every decoded sample.
+    const auto sides = xxch_core(xxch());
+    const auto surrounds = xxch_core(xxch({.left = 8, .right = 16}, 0x3f));
+    CoreDecoder reader{CoreDecoder::Output::hra};
+    const auto original = reader.decode(sides);
+    CHECK(original && original.speakers[4] == side_left && original.speakers[5] == side_right);
+    const auto changed = reader.decode(surrounds);
+    CHECK(!changed && changed.pcm.empty() && changed.failure == DtsDecodeFailure::unsupported);
+    reader.reset();
+    const auto remapped = reader.decode(surrounds);
+    CHECK(remapped && remapped.pcm == original.pcm);
+    CHECK(remapped.speakers[4] == surround_left && remapped.speakers[5] == surround_right);
+    CHECK(CoreDecoder{}.decode(sides).pcm == CoreDecoder{}.decode(surrounds).pcm);
+
+    // A single Cs has its own XXCH matrix. PCMR.ES alone must not
+    // trigger a second implicit equal-power fold. Send distinct signs
+    // to LFE (last synthesis plane) and Rss, leaving Lss unchanged.
+    auto cs = xxch_core(extension(group(0x40, {61, 0x420, {125, 61}})));
+    cs[12] |= 0x40;
+    const auto six = CoreDecoder{CoreDecoder::Output::hra}.decode(cs);
+    const auto plain = CoreDecoder{CoreDecoder::Output::hra}.decode(xxch_core(xxch({.embedded = false})));
+    const std::vector<SpeakerRole> order{front_left, front_right, centre, lfe, back_centre, side_left, side_right};
+    CHECK(plain && six && six.speakers == order && six.frames == 512 && six.channels == 7);
+    CHECK(six.profile == DtsPcmProfile::hd_hra && !six.compatibility_fallback);
+    for (unsigned i = 0; i < six.frames; ++i) {
+        const int centre_feed = q23(plain, i, 6);
+        for (unsigned c = 0; c < 3; ++c) CHECK(q23(six, i, c) == q23(plain, i, c));
+        CHECK(q23(six, i, 3) == q23(plain, i, 3) - centre_feed);
+        CHECK(q23(six, i, 4) == centre_feed);
+        CHECK(q23(six, i, 5) == q23(plain, i, 4));
+        CHECK(q23(six, i, 6) == q23(plain, i, 5) + centre_feed);
+    }
+    // The fixture's ExSS directory still advertises the eight-channel bed.
+    CHECK(!decode(extension(group(0x40))));
+}
+
 void sample_clocks() {
     const auto compare = [](const Bytes& unit, unsigned factor) {
         const auto expected = CoreDecoder{CoreDecoder::Output::hra}.decode(unit);
@@ -226,6 +264,7 @@ void boundaries() {
 
 int main() {
     packing();
+    speaker_masks();
     sample_clocks();
     joint_x96();
     hierarchy(left, right);

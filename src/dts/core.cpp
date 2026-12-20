@@ -72,15 +72,13 @@ DtsPcmResult interleave(unsigned rate, unsigned frames, unsigned padding,
     result.frames = frames + padding;
     result.channels = static_cast<unsigned>(planes.size());
     result.pcm.resize(result.frames * planes.size());
-    constexpr SpeakerRole order[]{front_left, front_right, centre, lfe, surround_left, surround_right,
-                                  back_centre, side_left, side_right, rear_left, rear_right};
-    for (auto role : order) {
-        const auto plane = std::ranges::find(planes, role, &CorePlane::role);
+    for (const auto& speaker : hd_speakers) {
+        const auto plane = std::ranges::find(planes, speaker.role, &CorePlane::role);
         if (plane == planes.end()) continue;
         const auto dest = result.speakers.size();
         for (unsigned i = 0; i < frames; ++i)
             result.pcm[i * planes.size() + dest] = static_cast<float>(plane->samples[i]) * 0x1p-23f;
-        result.speakers.push_back(role);
+        result.speakers.push_back(speaker.role);
     }
     return result;
 }
@@ -225,7 +223,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     if (!split) bands = subbands_.decode(frame, extension, external);
     drc_ = bands.drc;
     es_downmix_index_ = bands.es_downmix_index;
-    const auto roles = bands.roles;
+    const auto roles = bands.roles();
     if ((use_external || core_asset) &&
         (extension_layout_.rate != rate || (core_aus_ <= 1 && !extension_layout_.matches(unit, frames, rate)) ||
          !matches_core(extension_layout_.channels, extension_layout_.groups, roles, frame.lfe != 0)))
@@ -268,7 +266,10 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
         }
     }
     if (bands.sum_front) sum_difference(planes, roles.front() == centre ? 1 : 0);
-    const bool xch = roles.back() == back_centre && roles.size() == 6;
+    // A Cs carried by XXCH has its own matrix. Only XCh uses the
+    // default ES fold into both compatible surrounds.
+    const bool xch = extension == CoreExtension::xch ||
+        (extension == CoreExtension::x96 && frame.extension_present && frame.extension_id == 0);
     if (bands.sum_surround) sum_difference(planes, frame.audio_mode == 9 ? 3 : 2);
     if ((!bed || waiting) && xch && bands.es) remove_back_centre(std::span(planes).last<3>());
     // XLL needs a matching fixed reference. Lossy HRA can also use

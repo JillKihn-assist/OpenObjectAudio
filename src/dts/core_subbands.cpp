@@ -352,7 +352,7 @@ std::vector<CoreBands> CoreSubbands::decode_windows(const DtsFrame& frame, unsig
     const unsigned lfe_count = width * frame.lfe / 4;
     for (unsigned i = 0; i < count; ++i) {
         auto& window = windows[i];
-        window.roles = output.roles;
+        window.order = output.order;
         window.perfect = output.perfect;
         window.sum_front = output.sum_front;
         window.sum_surround = output.sum_surround;
@@ -388,8 +388,8 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
     if (pcm == 4 || pcm == 7) throw "invalid_dts_core_resolution"sv;
     output.es = (pcm & 1) != 0; // Table 5-17: matrixed surrounds.
     const auto mode = frame.audio_mode;
-    output.roles = core_primary_order(mode);
-    if (output.roles.empty()) throw "unsupported_dts_core_arrangement"sv;
+    auto roles = core_primary_order(mode);
+    if (roles.empty()) throw "unsupported_dts_core_arrangement"sv;
     output.sum_front = bits.read(1) || mode == 3;
     output.sum_surround = bits.read(1);
     bits.read(4); // DIALNORM/UNSPEC, before any playback gain.
@@ -397,41 +397,41 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
         throw "invalid_dts_core_pair"sv;
     const auto subframes = bits.read(4) + 1;
     const auto count = bits.read(3) + 1;
-    if (count != output.roles.size()) throw "invalid_dts_core_channels"sv;
+    if (count != roles.size()) throw "invalid_dts_core_channels"sv;
     const bool embedded_xch = frame.extension_present && frame.extension_id == 0;
     const bool xch = ext == CoreExtension::xch ||
                      (ext == CoreExtension::x96 && !external.x96.empty() && embedded_xch);
     if (xch) {
         if (!embedded_xch || mode != 9) throw "unsupported_dts_xch_carrier"sv;
-        output.roles = es_order;
+        roles = es_order;
     }
+    std::ranges::copy(roles, output.order.begin());
+    auto planes = static_cast<unsigned>(roles.size());
     const bool embedded_xxch = ext == CoreExtension::xxch ||
         (ext == CoreExtension::x96 && !external.x96.empty() && frame.extension_present && frame.extension_id == 6);
 #ifdef OOA_HAVE_DTS_HRA
     const bool xxch = embedded_xxch || !external.xxch.empty() || !xxch_parts.empty();
     if (xxch) {
-        using enum SpeakerRole;
-        static constexpr SpeakerRole order[]{centre, front_left, front_right, side_left, side_right,
-                                              rear_left, rear_right};
         if (mode != 9 ||
             (embedded_xxch ? !frame.extension_present || frame.extension_id != 6 || !external.xxch.empty()
                            : frame.extension_present))
             throw "unsupported_dts_xxch_carrier"sv;
-        output.roles = order;
+        // The XXCH header follows the primary data. Keep the predictor
+        // slots for both possible extra feeds until it is available.
+        planes = static_cast<unsigned>(output.order.size());
     }
     // XBR follows the full-band channels inside the Core substream.
     std::array<XbrLink, 7> links{};
-    const auto covered = external.xbr.empty() ? 0u :
-        static_cast<unsigned>(external.xxch.empty() ? output.roles.size() : count);
+    const auto covered = external.xbr.empty() ? 0u : (external.xxch.empty() ? planes : count);
 #else
     if (embedded_xxch || !external.xxch.empty() || !external.xbr.empty() || !xxch_parts.empty())
         throw "unsupported_dts_hra"sv;
 #endif
 #ifdef OOA_HAVE_DTS_VQ
     if (!(bytes[10] & 1)) history_.clear(); // HFLAG governs inter-frame ADPCM history.
-    history_.resize(output.roles.size());
+    history_.resize(planes);
 #endif
-    output.channels.resize(output.roles.size());
+    output.channels.resize(planes);
     // Tables 5-28/29 still store a complete group for a partial tail.
     // PSC counts the samples that contribute to synthesis in that group.
     const unsigned coded_blocks = (frame.blocks + 7) & ~7u;
@@ -533,10 +533,14 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             while (blocks < width) blocks += group_counts[sf++] * 8;
             if (blocks != width) throw "unsupported_dts_xxch_partition"sv;
             const auto partition = group_counts.subspan(first_sf, sf - first_sf);
-            const auto sets = read_xxch(xxch_parts[i], frame.lfe != 0);
+            const auto layout = read_xxch(xxch_parts[i], frame.lfe != 0);
+            if (xxch_mask_ && xxch_mask_ != layout.mask) throw "unsupported_dts_xxch_layout_change"sv;
+            xxch_mask_ = layout.mask;
+            output.order = layout.order;
+            output.channels.resize(static_cast<unsigned>(std::popcount(layout.mask)));
             auto& mixes = windows[i].xxch;
-            mixes.reserve(sets.size());
-            for (const auto& set : sets) {
+            mixes.reserve(layout.sets.size());
+            for (const auto& set : layout.sets) {
                 const auto first = set.mix.first;
                 const auto limit = first + set.mix.count;
                 Fields header{set.channels};
@@ -560,7 +564,8 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             std::swap(output.channels[5], output.channels[6]);
             std::swap(links[5], links[6]);
         }
-        apply_xbr(external.xbr, std::span(output.channels).first(covered), std::span(links).first(covered),
+        const auto active = embedded_xxch ? output.channels.size() : covered;
+        apply_xbr(external.xbr, std::span(output.channels).first(active), std::span(links).first(active),
                   group_counts, sync_each);
         if (reversed) std::swap(output.channels[5], output.channels[6]);
     }
@@ -571,7 +576,7 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
         if (exss ? (frame.extension_present && !xch && !embedded_xxch) : (embedded.empty() || frame.extension_id != 2))
             throw "unsupported_dts_x96_carrier"sv;
         if (!(bytes[10] & 1)) history96_.clear();
-        history96_.resize(output.roles.size());
+        history96_.resize(output.channels.size());
         decode_extension(output, exss ? external.x96 : embedded, exss, group_counts, frame.blocks, crc, sync_each);
 #else
         throw "unsupported_dts_x96"sv;

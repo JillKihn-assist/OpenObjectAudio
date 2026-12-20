@@ -2,6 +2,8 @@
 #pragma once
 
 #include <ooa/bit_reader.hpp>
+#include <ooa/speaker_layout.hpp>
+#include <array>
 #include <vector>
 
 namespace ooa::dts {
@@ -12,7 +14,7 @@ struct XxchMix {
     unsigned first{}, count{}; // Source planes in canonical synthesis order.
     unsigned targets{}; // Core and preceding sets when downmix is embedded.
     std::int32_t inverse{}; // Q16
-    std::int32_t weight[8][2]{}; // Q15 per destination plane and set-local source.
+    std::int32_t weight[8][2]{}; // Q15 in ascending target bit order, then set-local source.
 };
 
 struct XxchSet {
@@ -21,9 +23,15 @@ struct XxchSet {
     std::span<const std::uint8_t> audio;
 };
 
-std::vector<XxchSet> read_xxch(std::span<const std::uint8_t> data, bool has_lfe);
+struct XxchFrame {
+    unsigned mask{}; // All full-band positions. LFE1 has its own synthesis filter.
+    std::array<SpeakerRole, 7> order{};
+    std::vector<XxchSet> sets;
+};
 
-// Synthesized planes in C, L, R, Lss, Rss, Lsr, Rsr, optional LFE order.
+XxchFrame read_xxch(std::span<const std::uint8_t> data, bool has_lfe);
+
+// Synthesis keeps the five primary channels first and LFE last.
 void restore_xxch(std::span<CorePlane> planes, const XxchMix& mix);
 
 } // namespace ooa::dts

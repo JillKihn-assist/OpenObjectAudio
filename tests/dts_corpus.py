@@ -7,12 +7,14 @@ The corpus and optional reference executable must already be available locally.
 """
 
 import argparse
+from binascii import crc_hqx
 import math
 import struct
 import subprocess
 import wave
 from pathlib import Path
 
+from fixtures.dts_embedded import bits, multiplex, split
 from streams_oracle import worker
 
 
@@ -101,6 +103,98 @@ def check_native_core(tool, path, stream, ffmpeg):
             raise AssertionError(f'{path}: LFE differs by {peak:g} Q23 units')
         print(f'{path.stem} native_core 5 full-band channels exact, LFE peak {peak:g} Q23 units')
     return frames
+
+
+def protected(text, skip=0):
+    length = (len(text) + 7) // 8
+    data = int(text.ljust(length * 8, '0'), 2).to_bytes(length, 'big')
+    return data + struct.pack('>H', crc_hqx(data[skip:], 0xffff))
+
+
+def reassign_xxch(stream, units, rate, primary, extra, groups):
+    """Keep the corpus's two nonzero extra signals and the original inverse mix."""
+    width = max(primary, extra).bit_length()
+    left, right = (8, 16) if primary == 0x3f else (0x200, 0x400)
+    stride = len(stream) // units
+    for offset in range(0, len(stream), stride):
+        core, payload = split(stream[offset:offset + stride])
+        # Table E-2 constructions 5, 9, 13. Preserve the XBR or X96
+        # component and its protected header, if present.
+        start = payload.index(bytes.fromhex('47004a03'))
+        end = payload.index(bytes.fromhex('1d95f262')) if rate == 96000 else len(payload)
+        xbr, payload, x96 = payload[:start], payload[start:end], payload[end:]
+        # Tables 6-21 and 6-23. The single set has 90 bits of coding
+        # parameters after its downmix matrix. Keep those and the audio.
+        header = bits((19 * 8, int.from_bytes(payload[11:30], 'big')))
+        if (payload[4] >> 2 != 10 or
+                header[:59] != bits((7, 20), (3, 1), (5, 6), (2, 3), (6, 55),
+                                    (11, 0x200), (11, 0x400), (7, 119), (7, 119))):
+            raise AssertionError('expected the 11-bit 5+2 XXCH fixture')
+        body = bits((3, 1), (width - 6, extra >> 6), (2, 3), (6, 55),
+                    (width, left), (width, right), (7, 119), (7, 119)) + header[59:149]
+        size = (7 + len(body) + 7) // 8 + 2
+        data = protected(bits((7, size - 1)) + body) + payload[32:]
+        size = (60 + width + 7) // 8 + 2
+        frame = bits((32, 0x47004a03), (6, size - 1), (1, 1), (5, width - 1),
+                     (2, 0), (14, len(data) - 1), (width, primary))
+        xxch = protected(frame, 4) + data
+        xxch += bytes(-len(xxch) % 4)
+        components = 0x41 | (0x20 if xbr else 0) | (0x80 if x96 else 0)
+        desc = bits((3, 0), (5, 23), (4, 13 if x96 else 12), (8, 7), (4, 9), (2, 3),
+                    (16, groups), (3, 0), (4, 0), (12, components))
+        desc += bits(*[(n, len(part) - 1) for n, part in ((14, xbr), (14, xxch), (12, x96)) if part])
+        yield core + multiplex([(desc, xbr + xxch + x96)], order=(0,), masks=(1,), links=(0,))
+
+
+def check_xxch_positions(tool, path, ffmpeg):
+    stream, _, rate, units, block, _, _ = unpack(path)
+    # Positions are specified by Table 6-22. FFmpeg maps several of
+    # them to the same WAVE label, so check the DTS identities separately.
+    variants = [
+        (0x180, 0x040, ['Lsr', 'Rsr']), (0x1800, 0x200, ['FLC', 'FRC']),
+        (0xa000, 0x020, ['TFL', 'TFR']), (0x300000, 0x2000, ['TML', 'TMR']),
+        (0x1800000, 0x8000, ['TBL', 'TBR']), (0x60000, 0x400, ['WL', 'WR']),
+        (0x4040, 0x090, ['BC', 'TFC']),
+    ]
+    count = 0
+    for primary, groups, pair in ((0x3f, 0xf, ['Ls', 'Rs']), (0x627, 0x80b, ['Lss', 'Rss'])):
+        for extra, group, added in variants:
+            data = b''.join(reassign_xxch(stream, units, rate, primary, extra, groups | group))
+            raw, meta = worker(tool, 'dts-hra', data, 'decode')
+            fixed = subprocess.check_output([ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-flags', '+bitexact',
+                                             '-f', 'dts', '-i', '-', '-f', 'f32le', '-'], input=data)
+            # DTS output order and the reference's WAVE order.
+            front = ['FL', 'FR', 'FC', 'LFE']
+            roles = front + pair + added
+            if extra == 0x4040:
+                wave_tail = ['BC', *pair, 'TFC']
+                if primary == 0x627:
+                    roles = front + wave_tail
+            elif extra in (0x180, 0x1800) or (extra == 0x60000 and primary == 0x627):
+                wave_tail = added + pair
+            else:
+                wave_tail = pair + added
+            if (meta['speakers'] != roles or meta['sample_rate'] != rate or meta['frames'] != block * units
+                    or meta['channels'] != 8 or meta['access_units'] != units or meta['height_units']
+                    or meta['backend_profile'] != 'native_hra' or meta['fallback_units']
+                    or len(raw) != len(fixed) or len(raw) != units * block * 32):
+                raise AssertionError(f'XXCH {primary:#x}+{extra:#x}: {meta}')
+            actual = list(zip(*struct.iter_unpack('<8f', raw)))
+            expected = dict(zip(front + wave_tail, zip(*struct.iter_unpack('<8f', fixed))))
+            for role, samples in zip(roles, actual):
+                if not any(samples) or samples != expected[role]:
+                    raise AssertionError(f'XXCH {primary:#x}+{extra:#x}: {role} mismatch or silence')
+            count += len(raw) // 4
+    print(f'{path.stem} reassigned speaker masks: {count} channel samples exact with FFmpeg')
+
+    # FFmpeg 9.1 aliases Ls/Rs and Lss/Rss to a single WAVE pair.
+    # Moving both pairs together keeps the original matrix and PCM order.
+    both = b''.join(reassign_xxch(stream, units, rate, 0x3f, 0x600, 0x80f))
+    original, _ = worker(tool, 'dts-hra', stream, 'decode')
+    raw, meta = worker(tool, 'dts-hra', both, 'decode')
+    if meta['speakers'] != ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs', 'Lss', 'Rss'] or raw != original:
+        raise AssertionError(f'{path}: distinct surround and side feeds differ from the original signals')
+    print(f'{path.stem} Ls/Rs plus Lss/Rss: {len(raw) // 4} channel samples exact with the original stream')
 
 
 def check(tool, path, ffmpeg, native=False):
@@ -205,3 +299,7 @@ if __name__ == '__main__':
         if (core_files, lossless_samples, extensions) != (18, 227328, 8):
             raise AssertionError(f'unexpected coverage: {core_files} Core, {lossless_samples} XLL, {extensions} extended')
         print(f'{core_files} Core streams, {extensions} extensions, {lossless_samples} independent WAV samples exact')
+        if args.ffmpeg:
+            for path in paths:
+                if 'xxch' in path.stem:
+                    check_xxch_positions(args.tool.resolve(), path, args.ffmpeg)
