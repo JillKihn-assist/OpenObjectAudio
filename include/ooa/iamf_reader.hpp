@@ -50,13 +50,13 @@ struct IamfElementInfo {
     std::uint32_t sample_rate{};
     std::uint32_t samples_per_frame{};
     std::optional<std::uint32_t> loudspeaker_layout; // IAMF code, channel elements.
-    std::optional<std::uint32_t> expanded_loudspeaker_layout; // With loudspeaker_layout 15.
     std::uint32_t sub_mix{};
     std::uint32_t headphones_rendering_mode{};
     std::uint32_t binaural_filter_profile{};
     std::uint32_t mix_gain_parameter_id{};
     std::optional<std::uint32_t> position_parameter_id;
     std::optional<double> gain_offset_db;
+    std::optional<std::uint32_t> expanded_loudspeaker_layout; // With loudspeaker_layout 15.
 };
 
 enum class IamfAnimation : std::uint8_t { step, linear, bezier };
@@ -226,11 +226,11 @@ struct IamfDescriptors {
 // What IamfReader(config) makes of a stream's descriptor OBUs: nothing when
 // it configures the selected mix presentation (config.mix_presentation_id, or
 // the first in the stream), otherwise the diagnostic it reports. That covers
-// a presentation this library cannot decode and render, one libiamf's IA
+// a presentation this library cannot decode, one libiamf's IA
 // profile checks drop (IAMF section 6.2), an ID the stream does not carry
 // (not_found), the reader's limits and malformed descriptors. bytes begins the
 // stream; nothing after the descriptor OBUs is read, so data OBUs can still be
-// invalid.
+// invalid. Scene binding and OAR input support are separate from decoding.
 [[nodiscard]] OOA_CPP_PUBLIC std::optional<IamfDiagnostic> iamf_presentation_support(std::span<const std::uint8_t> bytes,
                                                                                     const IamfReaderConfig& config = {});
 

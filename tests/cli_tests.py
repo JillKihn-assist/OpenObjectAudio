@@ -1751,6 +1751,8 @@ class IamfFileTests(unittest.TestCase):
         3 + 7c + u of unit u, (4096 + 1024c) / 32768 in size and negative for odd c, at -6 dB."""
         source = self.work / "expanded916.iamf"
         subprocess.run([fixture, "iamf-expanded", source, "8", "9", "7"], check=True)
+        presentation, = self.lines(self.run_cli("programmes", source))
+        self.assertTrue(presentation["renderable"])
         rows = self.lines(self.run_cli("inspect", source))
         element, = [r for r in rows if r["type"] == "audio_element"]
         self.assertEqual((element["channels"], element["layers"], element["layer_layouts"], element["loudspeaker_layout"],
@@ -1775,6 +1777,12 @@ class IamfFileTests(unittest.TestCase):
         # Stereo-S (expanded code 1) decodes but names no loudspeakers, so neither binds nor renders.
         stereo_s = self.work / "stereo-s.iamf"
         subprocess.run([fixture, "iamf-expanded", stereo_s, "1", "1", "1"], check=True)
+        presentation, = self.lines(self.run_cli("programmes", stereo_s))
+        self.assertFalse(presentation["renderable"])
+        track, = self.lines(self.run_cli("tracks", stereo_s))
+        self.assertFalse(track["codec_supported"])
+        self.assertEqual((track["diagnostic"]["stage"], track["diagnostic"]["element_id"]), ("binding", 20))
+        self.assertEqual(track["diagnostic"]["message"], presentation["reason"])
         rows = self.lines(self.run_cli("inspect", stereo_s))
         element, = [r for r in rows if r["type"] == "audio_element"]
         self.assertEqual((element["loudspeaker_layout"], element["expanded_loudspeaker_layout"]), (15, 1))
@@ -1785,7 +1793,9 @@ class IamfFileTests(unittest.TestCase):
         refused = self.work / "stereo-s.wav"
         call = self.run_cli("render", stereo_s, "--target", "7.1.4", "-o", refused, code=1)
         diagnostic = [json.loads(l) for l in call.stderr.splitlines() if l.startswith(b"{")][-1]
-        self.assertEqual((diagnostic["operation"], diagnostic["element_id"]), ("renderer_create", 20))
+        self.assertEqual((diagnostic["operation"], diagnostic["stage"], diagnostic["element_id"]),
+                         ("render", "binding", 20))
+        self.assertEqual(diagnostic["message"], presentation["reason"])
         self.assertFalse(refused.exists())
 
     def test_binaural_output_runs_the_tail_past_the_trimmed_end(self):

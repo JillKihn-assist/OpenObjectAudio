@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/oar_renderer.hpp"
 
+#include "obu.hpp"
 #include "../iamf_curve.hpp"
 #include "../renderers/head_trajectory.hpp"
 
@@ -138,6 +139,10 @@ double value_at(const IamfSubblock& s, const IamfAnimatedValue& v, std::int64_t 
 }
 
 } // namespace
+
+bool iamf_detail::oar_accepts_channel_layout(const IamfElementDescriptor& e) {
+    return e.loudspeaker_layout && input_layout(*e.loudspeaker_layout, e.expanded_loudspeaker_layout).has_value();
+}
 
 struct OarRenderer::State {
     OarRendererConfig config;

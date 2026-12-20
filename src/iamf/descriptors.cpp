@@ -133,15 +133,18 @@ std::optional<std::uint32_t> aac_lc_sample_rate(std::span<const std::uint8_t> by
     return rates[index];
 }
 
-} // namespace
+// IAMF v2.0.0 section 3.6.2 assigns each speaker pair to a coupled
+// substream. The centres and LFEs, including both of LFE-Pair, are mono.
+struct ExpandedLayout {
+    unsigned substreams, coupled;
+};
+constexpr ExpandedLayout expanded_layouts[]{
+    {1, 0}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, // LFE, Stereo-S/SS/RS/TF/TB
+    {2, 2}, {2, 1}, {9, 7}, {1, 1}, {1, 1}, {1, 1}, // Top-4, 3.0, 9.1.6, Stereo-F/Si/TpSi
+    {3, 3}, {16, 8}, {2, 0}, {2, 1},                 // Top-6, 10.2.9.3, LFE-Pair, Bottom-3
+    {10, 7}, {2, 2}, {1, 0}, {3, 2}};                // 7.1.5.4, Bottom-4, Top-1, Top-5
 
-// Channels of the expanded_loudspeaker_layout codes 0 to 19 (IAMF v2.0.0
-// section 3.6.2); 20 to 255 are reserved.
-std::optional<std::uint32_t> iamf_expanded_layout_channels(std::uint32_t code) {
-    constexpr std::uint8_t channels[]{1, 2, 2, 2, 2, 2, 4, 3, 16, 2, 2, 2, 6, 24, 2, 3, 17, 4, 1, 5};
-    if (code < std::size(channels)) return channels[code];
-    return std::nullopt;
-}
+} // namespace
 
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload) {
     Cursor c(payload);
@@ -221,15 +224,15 @@ std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::ui
             if (k > 0 || head >> 4 != 15) continue;
             if (!c.u8(expanded)) return std::nullopt;
             e.expanded_loudspeaker_layout = expanded;
-            // libiamf sizes its buffers by the layout and does not compare
-            // the coded channels with it: refused here, before libiamf sees
-            // the element. A reserved code is left to presentation_precheck().
-            const auto known = iamf_expanded_layout_channels(expanded);
-            if (e.layers == 1 && known && (substreams != count || substreams + coupled != *known))
-                return invalid("expanded loudspeaker layout " + std::to_string(expanded) + " has " +
-                               std::to_string(*known) + " channels, the element codes " +
-                               std::to_string(substreams + coupled) + " in " + std::to_string(substreams) +
-                               " of its " + std::to_string(count) + " substreams");
+            // libiamf sizes buffers by layout, but opens the codec using the
+            // two signalled counts. Validate both before handing it the OBU.
+            if (e.layers != 1 || expanded >= std::size(expanded_layouts)) continue;
+            const auto expected = expanded_layouts[expanded];
+            if (substreams != count || substreams != expected.substreams || coupled != expected.coupled)
+                return invalid("expanded loudspeaker layout " + std::to_string(expanded) + " requires " +
+                               std::to_string(expected.substreams) + " substreams (" + std::to_string(expected.coupled) +
+                               " coupled), layer declares " + std::to_string(substreams) + " (" +
+                               std::to_string(coupled) + " coupled), element lists " + std::to_string(count));
         }
     } else if (type == 1) { // ambisonics_config: mono or projection, output_channel_count first
         std::uint64_t mode{};
@@ -478,7 +481,7 @@ std::optional<IamfDiagnostic> iamf_detail::presentation_precheck(const IamfDescr
                               "an expanded loudspeaker layout in a scalable channel element: IAMF allows it only "
                               "as the single layer",
                               e->id);
-            if (e->expanded_loudspeaker_layout && !iamf_expanded_layout_channels(*e->expanded_loudspeaker_layout))
+            if (e->expanded_loudspeaker_layout >= std::size(expanded_layouts))
                 return refuse(IamfStage::element, IamfStatus::unsupported,
                               "expanded loudspeaker layout " + std::to_string(*e->expanded_loudspeaker_layout) +
                                   " is reserved in IAMF v2.0.0",

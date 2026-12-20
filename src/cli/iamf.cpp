@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "iamf.hpp"
+#include "../iamf/obu.hpp"
 #include <ooa/iamf_mp4.hpp>
 #include <ooa/oar_renderer.hpp>
 #include <boost/program_options/errors.hpp>
@@ -229,7 +230,7 @@ bool same_elements(const std::vector<IamfElementInfo> &a, const std::vector<Iamf
 // The descriptors and, for each mix presentation, why IamfReader would not
 // decode it: iamf_presentation_support(), a reader configured for that
 // presentation on the descriptor OBUs, so libiamf's IA profile checks count as
-// well. A presentation listed as renderable is the one reading delivers.
+// well. OAR can render a subset of the channel elements the reader delivers.
 // Diagnostics carry file offsets.
 struct Catalogue {
     IamfDescriptors descriptors;
@@ -245,6 +246,23 @@ struct Catalogue {
         auto reason = iamf_presentation_support(head, {.mix_presentation_id = id});
         if (reason) reason->byte_offset = placement.file_offset(reason->byte_offset);
         return reason;
+    }
+    std::optional<IamfDiagnostic> render_refusal(const IamfPresentationDescriptor &p) const {
+        if (auto reason = support(p.id)) return reason;
+        for (const auto &sub : p.sub_mixes) {
+            for (const auto &mix : sub.elements) {
+                // Reader configuration has already resolved the element IDs.
+                const auto &e = *std::ranges::find(descriptors.elements, mix.element_id, &IamfElementDescriptor::id);
+                if (e.type != IamfElementType::channel_based || iamf_detail::oar_accepts_channel_layout(e)) continue;
+                const auto layout = e.expanded_loudspeaker_layout
+                                        ? "expanded loudspeaker layout " + std::to_string(*e.expanded_loudspeaker_layout)
+                                        : "loudspeaker layout " + std::to_string(*e.loudspeaker_layout);
+                return IamfDiagnostic{IamfStage::binding, IamfStatus::unsupported,
+                                      placement.file_offset(descriptors.descriptor_bytes), e.id, 0,
+                                      "no OAR input for " + layout};
+            }
+        }
+        return std::nullopt;
     }
     IamfDiagnostic missing_presentation() const {
         return {IamfStage::obu, IamfStatus::invalid_data, placement.file_offset(descriptors.descriptor_bytes),
@@ -266,7 +284,7 @@ std::variant<Catalogue, IamfDiagnostic> catalogue_of(std::vector<std::uint8_t> b
     bytes.resize(catalogue.descriptors.descriptor_bytes);
     catalogue.head = std::move(bytes);
     catalogue.placement = placement;
-    for (const auto &p : catalogue.descriptors.presentations) catalogue.refusals[p.id] = catalogue.support(p.id);
+    for (const auto &p : catalogue.descriptors.presentations) catalogue.refusals[p.id] = catalogue.render_refusal(p);
     return catalogue;
 }
 
@@ -527,6 +545,8 @@ std::uint32_t select(const IamfRequest &request, const Catalogue &catalogue, con
     // Without a choice, the first mix presentation in the stream.
     const auto id = request.presentation.value_or(d.presentations.front().id);
     if (auto reason = catalogue.refusal(id)) {
+        // PCM and parameters remain available for a layout with no OAR input.
+        if (request.command == "inspect" && reason->stage == IamfStage::binding) return id;
         if (reason->status == IamfStatus::not_found) {
             std::string available;
             for (const auto &p : d.presentations) available += (available.empty() ? "" : ", ") + std::to_string(p.id);

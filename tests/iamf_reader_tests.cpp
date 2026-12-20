@@ -1046,23 +1046,24 @@ void test_expanded_layouts() {
                           " has no named loudspeakers in the scene model");
         }
     }
-    // Coded channels that differ from 9.1.6: one substream fewer (LFE1
-    // missing), one more, and a layer that codes fewer substreams than the
-    // element lists. libiamf would fill the missing channel with silence or
-    // overrun its buffers.
-    for (const auto& [substreams, coupled, listed, message] :
-         std::vector<std::tuple<unsigned, unsigned, unsigned, std::string>>{
-             {8, 7, 8, "expanded loudspeaker layout 8 has 16 channels, the element codes 15 in 8 of its 8 substreams"},
-             {10, 7, 10, "expanded loudspeaker layout 8 has 16 channels, the element codes 17 in 10 of its 10 substreams"},
-             {9, 7, 10, "expanded loudspeaker layout 8 has 16 channels, the element codes 16 in 9 of its 10 substreams"}}) {
-        const auto bad = expanded_layout_stream(8, substreams, coupled, listed);
+    // Nine streams, seven coupled: the other splits adding up to 16 either
+    // pair FC with LFE1, split a required pair or claim more pairs than streams.
+    // LFE-Pair is two independent mono substreams, unlike Stereo-S.
+    IamfDescriptors descriptors;
+    IamfDiagnostic described;
+    CHECK(describe_iamf(expanded_layout_stream(14, 2, 0), true, descriptors, described) == IamfStatus::ok &&
+          descriptors.elements.at(0).channels == 2 && descriptors.elements.at(0).substreams.size() == 2);
+    const auto element_offset = ia_sequence_header().size() + lpcm_codec_config(1, frame).size();
+    for (const auto& [code, substreams, coupled, listed] :
+         std::vector<std::tuple<unsigned, unsigned, unsigned, unsigned>>{
+             {8, 8, 7, 8}, {8, 10, 7, 10}, {8, 9, 7, 10}, {8, 8, 8, 8},
+             {8, 10, 6, 10}, {8, 7, 9, 7}, {14, 1, 1, 1}, {1, 2, 0, 2}}) {
+        const auto bad = expanded_layout_stream(code, substreams, coupled, listed);
         const auto d = rejection(bad);
         CHECK(d.stage == IamfStage::obu && d.status == IamfStatus::invalid_data && d.element_id == 20u &&
-              d.message == message);
-        IamfDescriptors descriptors;
-        IamfDiagnostic described;
+              d.byte_offset == element_offset);
         CHECK(describe_iamf(bad, true, descriptors, described) == IamfStatus::invalid_data &&
-              described.message == message);
+              described.byte_offset == element_offset && described.element_id == d.element_id && described.message == d.message);
     }
     // Reserved expanded codes.
     for (const unsigned code : {20u, 255u}) {

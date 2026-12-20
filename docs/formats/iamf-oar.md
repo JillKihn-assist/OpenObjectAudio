@@ -106,7 +106,7 @@ libiamf 解 LPCM、Opus、FLAC 与 AAC-LC。libiamf 上游以 fdk-aac 解 AAC，
 
 实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）在配置 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 时构建。CMake 核对两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。同一配置启用 `libooa` 的 [IAMF/OAR C ABI 1.3 接口](../HOST_API.md#iamfoar-的-c-接口)，接收原始描述符和时间单元；ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表（[说明](../HOST_API.md#描述符目录与-mp4-中的-iamf-轨abi-15)）。默认核心可独立构建，旧 ABI 1.1 与 1.2 的函数表前缀和既有 E-AC-3/JOC、ADM/BW64 行为保持兼容。
 
-`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深、AAC-LC 的采样率）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否解码与渲染（未知 ID 为 `not_found`；本构建不解码的编码（解码 LPCM、Opus、FLAC，含 FFmpeg 的配方另支持 AAC-LC）、IAMF 不允许该编码的采样率、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码或采样率不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
+`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深、AAC-LC 的采样率）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否配置解码（未知 ID 为 `not_found`；本构建不解码的编码（解码 LPCM、Opus、FLAC，含 FFmpeg 的配方另支持 AAC-LC）、IAMF 不允许该编码的采样率、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码或采样率不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
 
 `IamfReader` 按 `mix_presentation_id` 选择 presentation，未指定时为码流中第一个 mix presentation；两种情况都把所选 ID 交给 libiamf（libiamf 自行选择时优先立体声 presentation）。码流中没有该 ID 时返回 `not_found`，不改选其他 presentation。`IamfReader` 在工作线程串行使用：`push()` 缓存字节并解码每个完整时间单元，`pop()` 依次交付 `IamfFrame`，`finish()` 结束输入，`reset()` 丢弃全部状态（之后须从描述符 OBU 重新开始）。每帧包含：
 
@@ -144,21 +144,21 @@ Ambisonics 描述符的诊断同时用于目录查询和解码。声道映射引
 
 ## 扩展扬声器布局
 
-IAMF v2.0.0 第 3.6.2 节的 `loudspeaker_layout` 15 表示扩展布局：其后一字节 `expanded_loudspeaker_layout` 给出 0–19 的扩展码（LFE、立体声各对、3.0、9.1.6、10.2.9.3、7.1.5.4 等布局或其子集），20–255 保留。该字节只在第一层出现，且规范要求扩展布局元素只有一层。描述符读取器只在第一层读这一字节（此前对任一层的代码 15 都读取），结果记在 `IamfElementDescriptor::expanded_loudspeaker_layout` 与 `IamfElementInfo::expanded_loudspeaker_layout`，CLI 的 `audio_element` 与 `configuration` 行输出同名字段。
+IAMF v2.0.0 第 3.6.2 节的 `loudspeaker_layout` 15 表示扩展布局：其后一字节 `expanded_loudspeaker_layout` 给出 0–19 的扩展码（LFE、立体声各对、3.0、9.1.6、10.2.9.3、7.1.5.4 等布局或其子集），20–255 保留。扩展布局元素只有一层，扩展码位于该层的子流计数及可选输出增益之后。读取器将它记在 `IamfElementDescriptor::expanded_loudspeaker_layout` 与 `IamfElementInfo::expanded_loudspeaker_layout`，CLI 的 `audio_element` 与 `configuration` 行输出同名字段。
 
 | 情况 | 结果 |
 | --- | --- |
 | 扩展码 8（9.1.6），9 个子流、7 个耦合对 | 交付 16 路 PCM，绑定为 16 路具名床；OAR 以 `ck_oar_layout_916` 为输入 |
 | 其他已定义扩展码（0–7、9–19） | 交付 libiamf 解出的 PCM 与参数，不生成场景帧，诊断为 `binding`／`unsupported`：`expanded loudspeaker layout N has no named loudspeakers in the scene model`；OAR 渲染器创建时拒绝该元素 |
-| 单层扩展布局的子流数或声道数与扩展码不符 | 描述符阶段 `obu`／`invalid_data`，指出扩展码、应有声道数和实际编码的声道与子流数（libiamf 对少一个子流的 9.1.6 静默补零 LFE，多一个子流时堆损坏，因此在交给它之前拒绝） |
+| 单层扩展布局的子流数、耦合对数与布局或子流 ID 列表长度冲突 | 描述符阶段 `obu`／`invalid_data`，指出扩展码、预期和实际的子流数、耦合对数与 ID 列表长度 |
 | 保留扩展码（20–255） | 所选 presentation 用到时 `element`／`unsupported`（libiamf 会静默丢弃该 presentation）；目录照常列出 |
 | 多层元素含代码 15 | `element`／`unsupported`；目录照常列出层数与 `layer_layouts`，扩展码只在第一层为 15 时给出 |
 
-9.1.6 的 16 个编码声道依次为 FLc、FRc、FL、FR、SiL、SiR、BL、BR、TpFL、TpFR、TpSiL、TpSiR、TpBL、TpBR、FC、LFE（3.6.2 节表）。固定的 libiamf 交付的平面次序经逐路脉冲实测为编码声道 2、3、14、15、6、7、0、1、4、5、8、9、12、13、10、11，即 liboar 9.1.6 输入的 FL、FR、FC、LFE1、BL、BR、FLc、FRc、SiL、SiR、TpFL、TpFR、TpBL、TpBR、TpSiL、TpSiR。角色按方向取，与 OAR 9.1.6 目标相同：±60° 为 `wide_left`／`wide_right`，±30° 为 `front_left`／`front_right`，其后为 `centre`、`lfe`、`rear_left`／`rear_right`、`side_left`／`side_right`、`top_front_*`、`top_rear_*`、`top_side_*`。元素 mix gain 等增益轨与其他声道床相同。C 宿主在目录与帧视图中看到的 `loudspeaker_layout` 为 15，扩展码由场景元素的扬声器角色体现；视图没有扩展码字段，增加字段需要升 ABI，本次未改 C ABI 布局。
+9.1.6 的 16 个编码声道依次为 FLc、FRc、FL、FR、SiL、SiR、BL、BR、TpFL、TpFR、TpSiL、TpSiR、TpBL、TpBR、FC、LFE（3.6.2 节表）。固定的 libiamf 交付的平面次序经逐路脉冲实测为编码声道 2、3、14、15、6、7、0、1、4、5、8、9、12、13、10、11，即 liboar 9.1.6 输入的 FL、FR、FC、LFE1、BL、BR、FLc、FRc、SiL、SiR、TpFL、TpFR、TpBL、TpBR、TpSiL、TpSiR。角色按方向取，与 OAR 9.1.6 目标相同：±60° 为 `wide_left`／`wide_right`，±30° 为 `front_left`／`front_right`，其后为 `centre`、`lfe`、`rear_left`／`rear_right`、`side_left`／`side_right`、`top_front_*`、`top_rear_*`、`top_side_*`。元素 mix gain 等增益轨与其他声道床相同。C 宿主在目录与帧视图中看到的 `loudspeaker_layout` 为 15，扩展码由场景元素的扬声器角色体现；C ABI 视图布局保持不变。实验性 C++ SDK 的 `IamfElementDescriptor` 和 `IamfElementInfo` 增加了扩展码字段，使用这些结构的客户端需配合新版头文件重新编译。
 
 OAR 9.1.6 目标对该元素为逐路恒等（各平面乘元素增益），7.1.4 目标由 liboar 下混：±60° 一对以 √0.5 分别并入前对和侧对，顶侧一对以 √0.5 分别并入顶前和顶后，其余一一对应，延迟为 0；双耳目标可创建并渲染。
 
-`ooa.iamf_reader`、`ooa.iamf_scalable`、`ooa.iamf_oar_pipeline` 与 `ooa.iamf_host_c_api` 使用[自写 LPCM 码流](../../tests/fixtures/iamf_stream.hpp)的 `expanded_layout_stream`：每个编码声道每帧在第 3 + 7c + u 个样本有一个脉冲（c 为编码声道、u 为帧序号），幅度 (4096 + 1024c)/32768，奇数声道取负。测试核对：整块与随机分块解码的 16 个平面次序、信号 ID 与脉冲位置、幅度、极性；绑定角色与 −6 dB 增益轨；9.1.6 与 7.1.4 目标的每个输出逐样本等于按上述矩阵的期望（差不超过 10⁻⁶）；双耳输出有限且非零；LFE、Stereo-S、3.0、顶层 6 声道等扩展码交付各自的 PCM 并以 `unsupported` 拒绝绑定，Stereo-S 被 OAR 拒绝；15、17 声道及 9 子流 10 耦合的描述符、保留码 20 与 255、两种多层组合的诊断；C 接口的目录、帧视图、扬声器角色、脉冲与经 `oar_create` 的 9.1.6 输出；CLI 测试另核对 `inspect` 的扩展码与绑定结果、`render --target 9.1.6` 的 16 路 WAV 逐样本，以及 Stereo-S 的绑定诊断与渲染拒绝。双耳布局 9 的行为不变。
+`ooa.iamf_reader`、`ooa.iamf_scalable`、`ooa.iamf_oar_pipeline` 与 `ooa.iamf_host_c_api` 使用[自写 LPCM 码流](../../tests/fixtures/iamf_stream.hpp)的 `expanded_layout_stream`：每个编码声道每帧在第 3 + 7c + u 个样本有一个脉冲（c 为编码声道、u 为帧序号），幅度 (4096 + 1024c)/32768，奇数声道取负。测试核对：整块与随机分块解码的 16 个平面次序、信号 ID 与脉冲位置、幅度、极性；绑定角色与 −6 dB 增益轨；9.1.6 与 7.1.4 目标的每个输出逐样本等于按上述矩阵的期望（差不超过 10⁻⁶）；双耳输出有限且非零；LFE、Stereo-S、3.0、顶层 6 声道等扩展码交付各自的 PCM 并以 `unsupported` 拒绝绑定，Stereo-S 被 OAR 拒绝；15、17 声道、子流列表长度冲突、总计 16 路但耦合分组错误、LFE-Pair 与 Stereo-S 的不同耦合要求、保留码 20 与 255 及两种多层组合的诊断；C 接口的目录、帧视图、扬声器角色、脉冲与经 `oar_create` 的 9.1.6 输出；CLI 测试另核对 `inspect` 的扩展码与绑定结果、`render --target 9.1.6` 的 16 路 WAV 逐样本，以及 Stereo-S 在目录、绑定和渲染阶段的诊断。双耳布局 9 的行为不变。
 
 ## 采样率
 
