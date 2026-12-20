@@ -105,6 +105,7 @@ class MhmMovies(MovieTest):
                 self.assertEqual(row['decode_time'], (start or 0) + i * 1024)
                 self.assertEqual((row['duration'], row['timescale']), (1024, 48000))
                 self.assertTrue(row['independent'])
+                self.assertEqual((row['timing']['samples'], row['clock_delta_ticks']), (1024, 0))
                 self.assertEqual(row['mp4_sync'], i == 0)
                 self.assertFalse(set(row) & {'type', 'label', 'header_bytes', 'packet_file_offset'})
             self.assertEqual(first['config'], config['config'])
@@ -113,6 +114,44 @@ class MhmMovies(MovieTest):
             self.assertNotIn('config', second)
             self.assertNotIn('preroll', second)
             self.inspect(data, fmt='mhas', reject=True)
+
+    def test_splice_keeps_the_two_retained_intervals(self):
+        # One 1024-sample interval shared by a tail and the following head.
+        left = CFG + packet(17, bytes.fromhex('8130')) + IFRAME
+        right = CFG + packet(17, bytes.fromhex('a2d0')) + IFRAME
+        for start in (None, 1 << 54):
+            rows = self.inspect(wrap(left, right, NEXT, ticks=[720, 304, 1024],
+                                     sync=[True, True, False], start=start)[0])
+            frames = [r for r in rows if r['type'] == 2]
+            self.assertEqual([(f['timing']['first_sample'], f['timing']['samples']) for f in frames],
+                             [(0, 720), (720, 304), (0, 1024)])
+            self.assertEqual([f['clock_delta_ticks'] for f in frames], [0, 0, 0])
+            self.assertEqual(frames[-1]['decode_time'], (start or 0) + 1024)
+            drift = self.inspect(wrap(left, right, start=start)[0])
+            self.assertEqual(drift[-1]['clock_delta_ticks'], 1024)
+        self.inspect(wrap(CFG + packet(17, bytes.fromhex('8401')) + IFRAME)[0], reject=True)
+        row = self.inspect(wrap(CFG + packet(17, bytes.fromhex('0401')) + IFRAME)[0])[-1]
+        self.assertEqual(row['timing']['samples'], 1024)
+
+    def test_rate_conversion_and_fractional_media_clock(self):
+        for index, count in [(3, 1024), (5, 1536), (6, 2048), (8, 3072)]:
+            config = packet(1, bytes([11, (index << 3) | 1]) + STEREO[2:])
+            row = self.inspect(wrap(config + IFRAME, ticks=[count])[0])[-1]
+            self.assertEqual(row['timing'], dict(sample_rate=48000, frame_samples=count, first_sample=0, samples=count))
+            self.assertEqual(row['clock_delta_ticks'], 0)
+        # LC level 5 at 48 kHz admits two rates. A container timescale
+        # alone cannot establish which one the receiver will use.
+        ambiguous = packet(1, bytes([15]) + STEREO[1:]) + IFRAME
+        row = self.inspect(wrap(ambiguous)[0])[-1]
+        self.assertNotIn('timing', row)
+        self.assertNotIn('clock_delta_ticks', row)
+        cfg = packet(1, bytes([11, 0x21]) + STEREO[2:])
+        # At 44.1 kHz the nearest end ticks are 23, 46, 70 and 93.
+        for start in (None, (1 << 54) + 127):
+            data, _ = movie([cfg + IFRAME, NEXT, NEXT, NEXT], [23, 23, 24, 23], b'mhm1', b'',
+                            scale=1000, start=start, sync=[True, False, False, False])
+            rows = self.inspect(data)
+            self.assertEqual([r['clock_delta_ticks'] for r in rows[1:]], [0] * 4)
 
     def test_mha1_entry_and_frame_boundaries(self):
         empty = box(b'mhaC', b'\x01\x0b\x02\0\0')

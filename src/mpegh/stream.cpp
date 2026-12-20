@@ -550,6 +550,27 @@ Error read_preroll(BitReader bits, bool main_stream, bool lc, MpeghEvent& event)
     return {};
 }
 
+// ISO/IEC 23008-3:2015/Amd.3 Table P6. Restrict timing to LC with
+// 1024-sample core frames. Level 5 permits two output rates at some
+// frequencies, so neither the core nor the MP4 clock identifies one.
+std::optional<MpeghFrameTiming> frame_timing(const MpeghConfig& config) {
+    if (config.frame_length_index != 1 || config.profile_level < 11 || config.profile_level > 15)
+        return {};
+    const bool high = config.profile_level == 15;
+    const unsigned hz = config.sample_rate;
+    unsigned count;
+    switch (hz) {
+    case 96000: case 88200: if (!high) return {}; count = 1024; break;
+    case 64000: case 58800: if (!high) return {}; count = 1536; break;
+    case 48000: case 44100: if (high) return {}; count = 1024; break;
+    case 32000: case 29400: if (high) return {}; count = 1536; break;
+    case 24000: case 22050: count = 2048; break;
+    case 16000: case 14700: count = 3072; break;
+    default: return {};
+    }
+    return MpeghFrameTiming{hz * count / 1024, count, 0, count};
+}
+
 Error read_frame(BitReader bits, bool main_stream, bool preroll, bool lc, MpeghEvent& event) {
     if (!flag(bits, event.independent)) return "missing MPEG-H frame header";
     if (preroll) return read_preroll(bits, main_stream, lc, event);
@@ -569,6 +590,7 @@ MpeghEvent inspect_mpegh_frame(std::span<const std::uint8_t> bytes, const MpeghC
     MpeghEvent event;
     const auto error = read_frame(BitReader(bytes), true, has_preroll(config), low_complexity(config), event);
     if (!error.empty()) return {.error = error};
+    event.timing = frame_timing(config);
     return event;
 }
 
@@ -599,6 +621,7 @@ MpeghEvent MpeghStream::push(const MhasPacket& packet, std::uint64_t offset) {
             if (!error.empty()) return {.error = error};
             next.preroll = has_preroll(*event.config);
             next.low_complexity = low_complexity(*event.config);
+            next.timing = frame_timing(*event.config);
             event.config_offset = offset;
             if (event.scene) next.scene_offset = offset;
             if (track != tracks_.end()) {
@@ -618,11 +641,19 @@ MpeghEvent MpeghStream::push(const MhasPacket& packet, std::uint64_t offset) {
                 track->scene_offset = offset;
             } else if (packet.type == 17) {
                 if (track->truncation) return {.error = "duplicate MPEG-H truncation before frame"};
+                if (track->timing && event.truncation->active &&
+                    event.truncation->samples > track->timing->frame_samples)
+                    return {.error = "MPEG-H truncation exceeds frame"};
                 track->truncation = event.truncation;
             } else {
                 const auto error = read_frame(bits, packet.label <= 16, track->preroll, track->low_complexity, event);
                 if (!error.empty()) return {.error = error};
                 event.truncation = std::exchange(track->truncation, std::nullopt);
+                event.timing = track->timing;
+                if (event.timing && event.truncation && event.truncation->active) {
+                    event.timing->samples -= event.truncation->samples;
+                    if (event.truncation->from_begin) event.timing->first_sample = event.truncation->samples;
+                }
                 event.scene_offset = track->scene_offset;
             }
         }

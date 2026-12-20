@@ -853,6 +853,7 @@ void inspect_ac4_track(const ac4::Mp4Track& track, const ac4::ReadAt& read, bool
     std::vector<std::uint8_t> data;
     std::uint64_t offset{};
     ac4::FrameClock clock;
+    mp4::AudioClock media;
     Ac4Assembler assembler;
     for (const auto& sample : track.samples) {
         Ac4Inspection info;
@@ -861,7 +862,8 @@ void inspect_ac4_track(const ac4::Mp4Track& track, const ac4::ReadAt& read, bool
         std::vector<Ac4Assembled> completed;
         if (detailed) completed = assemble_ac4(assembler, info, data, offset, sample.offset);
         sample_header(sample, offset, track.timescale);
-        streams::ac4_header(info.frame, clock);
+        const auto samples = streams::ac4_header(info.frame, clock);
+        std::cout << R"(,"clock_delta_ticks":)" << media.advance(sample, track.timescale, info.frame.sample_rate, samples);
         if (detailed) streams::directory(info, completed);
         std::cout << R"(,"bytes":)" << data.size() << "}\n";
         offset += data.size();
@@ -877,6 +879,14 @@ void print_packet(const MhasPacket& packet) {
               << R"(,"header_bytes":)" << packet.header_bytes;
 }
 
+void compare_mpegh_clock(mp4::AudioClock& clock, const mpegh::Mp4Sample& sample, unsigned timescale,
+                         const MpeghEvent& frame) {
+    if (const auto& t = frame.timing)
+        std::cout << R"(,"clock_delta_ticks":)" << clock.advance(sample, timescale, t->sample_rate, t->samples);
+    else
+        clock = {};
+}
+
 void inspect_mha1(const mpegh::Mp4Track& track, const mpegh::ReadAt& read) {
     const auto& entry = track.entries.front();
     std::vector<std::uint8_t> bytes(entry.raw_config_bytes);
@@ -886,6 +896,7 @@ void inspect_mha1(const mpegh::Mp4Track& track, const mpegh::ReadAt& read) {
     if (config.config->profile_level != entry.profile_level)
         fail(entry.config_file_offset, "mhaC profile differs from decoder configuration");
     std::uint64_t offset{};
+    mp4::AudioClock clock;
     for (const auto& sample : track.samples) {
         bytes.resize(sample.size);
         if (!read(sample.offset, bytes)) fail(sample.offset, "cannot read mha1 sample");
@@ -899,6 +910,7 @@ void inspect_mha1(const mpegh::Mp4Track& track, const mpegh::ReadAt& read) {
         streams::field("mhac_reference_layout", entry.reference_layout);
         if (!offset) streams::describe(config, false);
         streams::describe(frame, true);
+        compare_mpegh_clock(clock, sample, track.timescale, frame);
         std::cout << R"(,"bytes":)" << sample.size << "}\n";
         offset += sample.size;
     }
@@ -910,6 +922,7 @@ void inspect_mpegh_track(const mpegh::Mp4Track& track, const mpegh::ReadAt& read
         return inspect_mha1(track, read);
     }
     mpegh::SampleReader reader;
+    mp4::AudioClock clock;
     std::uint64_t offset{};
     for (const auto& sample : track.samples) {
         const auto result = reader.read_sample(sample, read, offset);
@@ -920,7 +933,10 @@ void inspect_mpegh_track(const mpegh::Mp4Track& track, const mpegh::ReadAt& read
             streams::field("mhac_profile_level", track.entries.front().profile_level);
             streams::field("mhac_reference_layout", track.entries.front().reference_layout);
             print_packet(item.packet);
-            if (detailed) streams::describe(item.packet, item.event);
+            if (detailed) {
+                streams::describe(item.packet, item.event);
+                if (item.packet.type == 2) compare_mpegh_clock(clock, sample, track.timescale, item.event);
+            }
             std::cout << R"(,"bytes":)" << item.packet.header_bytes + item.packet.payload.size() << "}\n";
         }
         offset += sample.size;

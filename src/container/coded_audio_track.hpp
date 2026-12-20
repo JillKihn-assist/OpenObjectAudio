@@ -13,6 +13,29 @@ struct AudioSample {
     bool sync{true};
 };
 
+// Compare container duration with the cumulative coded sample count. Carry
+// the division remainder across AUs, even at a non-integral media timescale.
+class AudioClock {
+    std::uint64_t next_time_{}, remainder_{};
+    std::int64_t delta_{};
+    unsigned rate_{};
+
+public:
+    std::int64_t advance(const AudioSample& sample, std::uint32_t timescale,
+                         unsigned rate, unsigned samples) noexcept {
+        if (rate != rate_ || sample.decode_time != next_time_) {
+            rate_ = rate;
+            remainder_ = rate / 2; // Round the cumulative end time to the nearest tick.
+            delta_ = 0;
+        }
+        next_time_ = sample.decode_time + sample.duration;
+        const auto ticks = std::uint64_t{samples} * timescale + remainder_;
+        remainder_ = ticks % rate;
+        delta_ += std::int64_t{sample.duration} - static_cast<std::int64_t>(ticks / rate);
+        return delta_;
+    }
+};
+
 struct AudioEdit {
     std::uint64_t segment_duration;
     std::int64_t media_time;

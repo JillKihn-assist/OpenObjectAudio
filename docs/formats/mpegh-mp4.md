@@ -23,6 +23,12 @@ ooa_streams inspect mpegh movie.mp4 --coded-stream 1
 
 媒体时钟取自容器，保留 `tfdt` 的起点和样本表给出的时长。检查器逐包报告裁剪指令，保留编辑列表可能裁掉的编码样本。计算片段时长时，每个样本的 `duration` 只计一次。输出范围止于元数据，PCM 解码、裁剪后的样本数与空间渲染另行验证。
 
+## 时钟对照
+
+两种轨道在 `inspect mpegh` 可推导[帧内采样区间](mpegh.md#帧内采样区间)时，按音频帧报告 `clock_delta_ticks`。它等于容器累计时长减去保留样本总数换算的媒体刻度，后者在累计终点取最近整数。解码时间跳变、输出率改变或无法确定帧长时重新开始对照。
+
+`mhm1` 的容器时长应已反映帧内裁剪。例如两个 1,024 点访问单元分别右裁 304 点、左裁 720 点，两段合计保留 1,024 点。媒体时钟与输出采样率相同时，样本表应依次记录 720 和 304，直接采用这两个时长即可。见 [Bleidt 等，第 VII 节图 32–36](https://www.iis.fraunhofer.de/content/dam/iis/en/doc/ame/Conference-Paper/BleidtR-IEEE-2017-Development-of-MPEG-H-TV-Audio-System-for-ATSC-3-0.pdf)。
+
 ## mhm1 支持范围
 
 - 支持以 `ftyp` 开始、带 `moov` 的文件，分片需与初始化信息位于同一文件。所选音轨含单个 `mhm1` 样本项，媒体数据来自本地 `mdat`。每个样本最多 64 MiB 和 4,096 个包。独立媒体分片、外部数据引用、加密项、非零合成时间偏移及多样本项超出范围。

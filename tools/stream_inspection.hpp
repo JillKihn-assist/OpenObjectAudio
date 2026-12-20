@@ -29,13 +29,14 @@ void field(std::string_view name, const std::optional<T>& value) {
     if (value) std::cout << ",\"" << name << "\":" << *value;
 }
 
-inline void ac4_header(const Ac4Frame& f, ac4::FrameClock& clock) {
+inline unsigned ac4_header(const Ac4Frame& f, ac4::FrameClock& clock) {
     const auto interval = clock.advance(f);
     std::cout << R"(,"version":)" << f.bitstream_version << R"(,"sequence":)" << f.sequence_counter
               << R"(,"sample_rate":)" << f.sample_rate << R"(,"rate_num":)" << f.frame_rate_num
               << R"(,"rate_den":)" << f.frame_rate_den << R"(,"presentations":)" << f.presentations
               << R"(,"crc":)" << f.crc_present << R"(,"base_samples":)" << interval.samples
               << R"(,"resampler_phase":)" << interval.phase;
+    return interval.samples;
 }
 
 inline void directory(const Ac4Inspection& info, const std::vector<Ac4Assembled>& completed) {
@@ -154,6 +155,9 @@ inline void scene(const MpeghScene& s) {
 
 inline void describe(const MpeghEvent& e, bool frame) {
     if (frame) std::cout << R"(,"independent":)" << e.independent;
+    if (const auto& t = e.timing)
+        std::cout << R"(,"timing":{"sample_rate":)" << t->sample_rate << R"(,"frame_samples":)" << t->frame_samples
+                  << R"(,"first_sample":)" << t->first_sample << R"(,"samples":)" << t->samples << '}';
     if (const auto& roll = e.preroll) {
         std::cout << R"(,"preroll":{"config_bit_offset":)" << roll->config_bit_offset
                   << R"(,"config_bytes":)" << roll->config_bytes << R"(,"apply_crossfade":)" << roll->apply_crossfade

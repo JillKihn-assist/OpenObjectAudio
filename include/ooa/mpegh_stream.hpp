@@ -75,6 +75,12 @@ struct MpeghTruncation {
     unsigned samples{};
 };
 
+// Derived from the coded access unit, before container edits. The retained
+// interval is [first_sample, first_sample + samples) in the full output AU.
+struct MpeghFrameTiming {
+    unsigned sample_rate{}, frame_samples{}, first_sample{}, samples{};
+};
+
 struct MpeghPreRoll {
     struct AccessUnit {
         std::size_t bit_offset{}, bytes{};
@@ -92,6 +98,7 @@ struct MpeghEvent {
     std::optional<MpeghScene> scene{}; // Scene packet or embedded configuration extension.
     std::optional<MpeghTruncation> truncation{}; // Truncation packet and corresponding frame.
     std::optional<MpeghPreRoll> preroll{}; // Present AudioPreRoll extension.
+    std::optional<MpeghFrameTiming> timing{}; // Frame with a single known output rate.
     std::uint64_t config_offset{}; // Configuration header for types 1, 2, 3 and coded-stream truncation.
     std::optional<std::uint64_t> scene_offset{}; // Source packet of the frame's scene, if present.
     bool independent{}; // First bit of a frame. Does not establish audio pre-roll.
@@ -116,6 +123,7 @@ private:
         std::optional<std::uint64_t> scene_offset{};
         std::optional<MpeghTruncation> truncation{};
         std::vector<unsigned> group_sizes{}; // Metadata element counts for local switch members.
+        std::optional<MpeghFrameTiming> timing{};
         bool preroll{}, low_complexity{};
     };
     std::vector<Track> tracks_{};

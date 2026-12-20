@@ -129,7 +129,13 @@ class Ac4Movies(MovieTest):
 
     def test_clocks(self):
         for start in (None, 1234):
-            self.check([mono(i) for i in range(5)], [1601, 1602, 1601, 1602, 1602], scale=48000, start=start)
+            frames = [mono(i) for i in range(5)]
+            rows = self.check(frames, [1601, 1602, 1601, 1602, 1602], scale=48000, start=start)
+            self.assertEqual([row['clock_delta_ticks'] for row in rows], [0] * 5)
+            rows = self.check(frames, [1601] * 5, scale=48000, start=start)
+            self.assertEqual([row['clock_delta_ticks'] for row in rows], [0, -1, -1, -2, -3])
+            rows = self.check(frames, [8008] * 5, start=start, fmt='ac4')
+            self.assertEqual([row['clock_delta_ticks'] for row in rows], [3, 1, 4, 2, 0])
         for rate, scale, ticks in [(0, 48000, 2002), (8, 240000, 4004), (11, 240000, 2002),
                                    (13, 44100, 2048), (13, 48000, 2048)]:
             fs = int(scale != 44100)

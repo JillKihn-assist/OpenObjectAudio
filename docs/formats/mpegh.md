@@ -69,6 +69,12 @@
 - 标签 1–2048 的类型 17 包中，`truncation` 同时出现在本包和下一同标签帧中。`active` 为真时，`samples` 表示裁去的样本数，`from_begin` 为真表示裁去开头，否则裁去结尾。等待该帧时再次配置本路或重复裁剪会报错。[Bleidt 等，MPEG-H 传输与裁剪，图 29–33](https://www.iis.fraunhofer.de/content/dam/iis/en/doc/ame/Conference-Paper/BleidtR-IEEE-2017-Development-of-MPEG-H-TV-Audio-System-for-ATSC-3-0.pdf#page=20)
 - 类型 9、10 的 CRC 标签必须与紧邻的下一包一致。CRC 数值和全局保护范围待验证。
 
+## 帧内采样区间
+
+当帧长索引为 1 且 LC 级别与采样率能唯一确定输出时，帧事件的 `timing` 报告重采样后的 `sample_rate`、完整帧长 `frame_samples` 和裁剪后保留的区间 `[first_sample, first_sample + samples)`。该区间来自码流声明，独立于解码器延迟和容器编辑。预卷访问单元用于恢复历史，帧时长只计算当前帧。
+
+[ISO/IEC 23008-3:2015/Amd.3 表 P6](https://cdn.standards.iteh.ai/samples/69561/9e4bc9ef062c4c428c390fac68e2fcc2/ISO-IEC-23008-3-2015-Amd-3-2017.pdf#page=15)规定了各级别的采样率与重采样比。LC 1–4 级在 48、32、24、16 kHz 下，每帧分别对应 48 kHz 输出的 1,024、1,536、2,048、3,072 点。LC 5 级的部分频率有两种合法输出率，此时省略 `timing`。可推导帧长时，生效的裁剪量超出完整帧长会报错。
+
 ## 预卷索引
 
 首个解码元素声明扩展 3（AudioPreRoll）时，检查器从第一帧起检查其存在位。声明使用空配置、逐帧显式长度、单段载荷。帧携带该扩展时输出 `preroll`，按 [ISO/IEC 23003-3:2020 表 71](https://previewnorm.com/iec/ISO%20IEC%2023003-3-2020%20PDF.pdf#page=61) 读取以下内容。

@@ -20,6 +20,9 @@ ooa_streams inspect ac4-toc movie.mp4 --coded-stream 1
 | `assembled[].fragments` | 每个 `frame_offset` 对应一个样本行的 `offset`。片段在文件中的起点是该行的 `mp4_offset + byte_offset − (bytes − mp4_bytes)`，长度为片段的 `byte_count` |
 | `decode_time`、`duration` | 媒体时间轴上的解码起点和时长，以 `timescale` 个刻度为一秒。分片保留 `tfdt` 的起点 |
 | `base_samples` | 基础采样率下按帧率与重采样相位计算的样本数，详见 [TS 103 190-2 §5.11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=110) |
+| `clock_delta_ticks` | 当前连续时间段内，容器累计时长减去按 `base_samples` 累计的时长，单位为媒体刻度。解码时间跳变时从新段起点重新累计 |
+
+例如 29.97 fps、48 kHz 时，序号 0 到 4 共计 8,008 个采样点。若 48,000 刻度的样本表连续五次填写 1,601，最后一帧会报告 −3。按 240,000 刻度表示时，固定时长 8,008 与逐帧整数采样数有周期性偏差，五帧后回到零。检查器只报告差额，保留容器时间与原始序号。
 
 媒体时间尺度和单帧时长采用 [ETSI TS 103 190-1 V1.4.1 表 E.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=304)。以 48 kHz、30000/1001 fps 为例，240,000 刻度时每帧 8,008 个刻度，48,000 刻度时每帧取 1,601 或 1,602。读取器核对每个样本的时长，保留容器给出的整数序列。索引 8 和 11 使用 240,000 刻度，44.1 kHz 只适用索引 13。
 
