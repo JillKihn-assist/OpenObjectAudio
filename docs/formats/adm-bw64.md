@@ -99,7 +99,7 @@ OOA 依据 [BS.2076-3 §9.3](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-B
 | 常量 | 变量 | 处理 |
 | --- | --- | --- |
 | `gain` | `gainVar` | 变量给出有符号线性增益，负值翻转极性。`gainUnit` 仅用于常量 |
-| `phase` | `phaseVar` | 单位为度。180° 的偶数倍保持极性，奇数倍翻转极性。其他角度可用[文件矩阵相移](#文件矩阵相移) |
+| `phase` | `phaseVar` | 单位为度。180° 的偶数倍保持极性，奇数倍翻转极性。其他角度可用[文件矩阵相移](#文件矩阵相移)或[直播矩阵相移](#直播矩阵相移) |
 | `delay` | `delayVar` | 非负毫秒数，沿用[逐级延迟取整](#direct-matrix) |
 
 每个参数的常量和变量只能选其一。宿主在创建读取器时提供一组名称与十进制值，同一组绑定适用于所有快照和跳转。名称区分大小写，首尾不能有空白，首字符不能是正负号。XML 引用 `-g` 表示取变量 `g` 的相反数。缺少绑定返回 `unsupported`。读取器检查选中矩阵链的所有系数，按轨道形态仅执行需要的处理级。
@@ -115,7 +115,7 @@ ooa render input.wav --target 7.1.4 --adm-matrix-var g=0.5 --adm-matrix-var ph=1
 
 ## 文件矩阵相移
 
-ABI 1.59 的 `--adm-matrix-fir` 为可定位文件开启任意角度的相移近似，同时启用[矩阵变量和极性](#矩阵变量和极性)。适用于 AXML、BXML 及单文件和多文件 SXML。逐帧直播接口仍支持整半周极性处理。默认设置保持原有支持范围。
+ABI 1.59 的 `--adm-matrix-fir` 为可定位文件开启任意角度的相移近似，同时启用[矩阵变量和极性](#矩阵变量和极性)。适用于 AXML、BXML 及单文件和多文件 SXML。同步逐帧接口支持整半周极性处理，缓冲逐帧接口另有[独立的 FIR 选项](#直播矩阵相移)。默认设置保持原有支持范围。
 
 ```sh
 ooa inspect scene.wav --adm-matrix-fir
@@ -154,7 +154,7 @@ ABI 1.56 按 [BS.2127-1 §5.2.6](https://www.itu.int/rec/R-REC-BS.2127-1-202311-
 
 ABI 1.57 将分段编码作为 OOA 扩展。输入选择沿用 [BS.2127-1 §5.2.6](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en)，各级分别应用 [BS.2076-3 §9.3](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en) 的系数与块增益。每个中间声道是一条总线，有自己的块边界、延迟和插值。若解码项延迟为 `d`，输出采样 `n` 使用 `n` 时刻的解码增益乘以 `n-d` 时刻的总线值。该值采用 `n-d` 时刻的编码增益，读取再早一个编码延迟的输入。两级之间保留双精度；已经编码的输入直接进入解码级。
 
-连续 S-ADM 的原始输入要求编码 pack、编码声道集合及其源 UID 保持一致。解码器可以调整系数、改变顺序或只使用部分中间声道。直播中 UID 可以移至另一物理轨，文件则保持固定轨序。跨帧延迟按源轨和编码总线分别保留历史。未被当前解码行引用的总线仍会更新已保留的历史。文件跳转按两级最大延迟之和预读，依次应用原快照。直播增大延迟后，若非零输出依赖已丢弃的样本，读取器返回 `unsupported`。重同步从新时间原点开始，原点前视为静音。测试见[静态矩阵链](../../tests/adm_matrix_chain.py)和[双级时序](../../tests/adm_matrix_dynamic.py)。
+连续 S-ADM 的原始输入要求编码 pack、编码声道集合及其源 UID 保持一致。解码器可以调整系数、改变顺序或只使用部分中间声道。直播中 UID 可以移至另一物理轨，文件则保持固定轨序。跨帧延迟按源轨和编码总线分别保留历史。未被当前解码行引用的总线仍会更新已保留的历史。文件跳转按两级最大延迟之和预读，依次应用原快照。同步逐帧模式增大延迟后，若非零输出依赖已丢弃的样本，读取器返回 `unsupported`。重同步从新时间原点开始，原点前视为静音。测试见[静态矩阵链](../../tests/adm_matrix_chain.py)和[双级时序](../../tests/adm_matrix_dynamic.py)。
 
 ## 静态 HOA 声场
 
@@ -294,7 +294,7 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 ## S-ADM 帧序列
 
-`AdmSerialReader` 按 [BS.2125-1](https://www.itu.int/rec/R-REC-BS.2125/en) 逐帧读取串行 ADM。元数据帧与 PCM 分开到达：宿主每次 `push()` 一个帧文档，再以 `read()` 或 `read_multi()` 交付该帧时段的交错 float PCM，读取器返回与 `AdmReader` 相同格式的场景帧（profile `adm_direct_polar_v1`）。实验性 C++ SDK、[C ABI 1.50](../HOST_API.md#s-adm-的-c-接口) 与 [Python](../PYTHON.md#s-adm-帧读取) 共用同一读取器。通过逐帧接口时，宿主负责传输、解包及配对。带 SXML 的文件可直接用[文件读取器](#bxml-与-sxml)打开。
+`AdmSerialReader` 按 [BS.2125-1](https://www.itu.int/rec/R-REC-BS.2125/en) 逐帧读取串行 ADM。元数据帧与 PCM 分开到达：宿主每次 `push()` 一个帧文档，同步模式再以 `read()` 或 `read_multi()` 交付该帧时段的交错 float PCM，读取器返回与 `AdmReader` 相同格式的场景帧（profile `adm_direct_polar_v1`）。实验性 C++ SDK、[C ABI 1.50](../HOST_API.md#s-adm-的-c-接口) 与 [Python](../PYTHON.md#s-adm-帧读取) 共用同一读取器。通过逐帧接口时，宿主负责传输、解包及配对。带 SXML 的文件可直接用[文件读取器](#bxml-与-sxml)打开。
 
 ### 同步合同
 
@@ -303,7 +303,7 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 | 项目 | 规则 |
 | --- | --- |
 | 时钟 | 样本 0 为所选 `audioProgramme` 的 `start`（未选择时取 ID 最小的 programme，尚无 programme 时为时间 0）。帧 `start` 与 `audioProgramme.start` 使用同一时间基准，帧的首样本为 `(start − programme start) × fs`。帧起点相对节目起点的偏移与 `duration` 须落在整样本上，帧起点早于节目起点返回 `invalid` |
-| 覆盖范围 | 一帧描述 `[start, start + duration)` 的 PCM。`push()` 之后须以一次或多次 `read()` 或 `read_multi()` 读完该帧的 `sample_count` 个样本，才能推入下一帧；提前推入返回 `invalid_argument`，状态与未读 PCM 保持不变 |
+| 覆盖范围 | 一帧描述 `[start, start + duration)` 的 PCM。`push()` 之后须向读取器交齐该帧的 `sample_count` 个样本，才能推入下一帧；提前推入返回 `invalid_argument`，状态与未读 PCM 保持不变 |
 | PCM 轨 | 宿主交付 `channels` 路交错 float32。选中 UID 声明的 `sampleRate` 和 `bitDepth` 须分别匹配采样率和 32 位字宽。`trackID` n 对应该接口的第 n 路（从 1 起），超出接口宽度返回 `invalid` |
 | 选轨 | 同一帧的 `transportID` 须唯一。用 `transport_id` 或[接口列表](#多接口同步输入)选择映射，分别检查各接口的 PCM 格式和轨号。等待帧执行相同的选择规则。所选映射以外的轨数可超过宿主输入宽度 |
 | 连续 | 同一 `flowID`、`frameFormatID` 的计数加 1，且 `start` 等于上一帧的终点 |
@@ -311,6 +311,17 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 | 局部时间 | `frameFormat` 的 `timeReference` 缺省为 `total`，块使用 `rtime` 与 `duration`。为 `local` 时块改用 `lstart` 与 `lduration`，从帧 `start` 起计（BS.2125-1 表 9、A1.4.9），五种类型的帧均可使用。`timeReference` 在一个 flow 内固定，新 flow 或 `reset()` 之后可以改变 |
 
 帧头字段按原样交付：ID、计数、类型、flowID、countToFull、`timeReference`、时间字符串、changedIDs、该帧是否携带所选 transport，以及分段帧的段号、`numMetadataChunks`、`countToSameChunk` 与 `chunkAdmElement`。每帧的元数据（`metadata()`）是累积状态写回的 AXML 与 CHNA 行，经与文件读取相同的解析、绑定和时间线编译；元数据随帧更新，宿主以当前帧的 `metadata()` 对照场景元素的来源。
+
+### 直播矩阵相移
+
+ABI 1.60 的缓冲模式采用与[文件相移](#文件矩阵相移)相同的双侧滤波和两级时间线。适用于允许预读的宿主工作线程。输入按 XML 时钟推进，宿主另外提取输出帧和该帧所属的元数据快照。同步模式继续使用原来的读取接口。调用顺序见 [C 接口](../HOST_API.md#直播缓冲模式)和 [Python 示例](../PYTHON.md#s-adm-矩阵相移与缓冲读取)。
+
+设 `W = 2 ceil(3 Fs / 80) − 1`。每段从首个有效样本开始为将来的系数变化保留窗口。原始输入含编码总线时，先由物理轨生成总线，再由总线生成输出，各需 `W` 个后续采样点。其余已同步输入统一等待 `W` 点，包括直接轨和预混轨。48 kHz 下首点需收到 3,600 或 7,199 个输入点。等待同步的空场景可以直接交付。输出时间戳和节目长度保持原值。
+
+- 轨道历史跟随 `audioTrackUID`。同一连续段可以更换物理轨序、跨接口移动 UID、改变各级系数及延迟。映射的 UID 集合、节目声明时长和编码器绑定保持稳定。变更这些身份前应结束并重置读取器。
+- 每级延迟上限 `D` 由 `matrix_max_delay_samples` 给出，零值采用 `floor(Fs / 4)`。每个 UID 和每条编码总线分别保留 `D + W` 个历史点。原始轨额外预留总前瞻，总线预留一级前瞻。滤波系数和滚动窗口共用 `max_matrix_delay_bytes`。可接收但尚未交付的 PCM 上限为总前瞻加一个块，块长最高 4,096，受内存预算约束。
+- 每段排队的快照合计受 `max_axml_bytes`、`max_compiled_items` 和 `max_binding_work` 限制。超限时提交返回 `limit_exceeded`。分段帧的静态段只更新组装状态。
+- 时钟不连续、失去同步或文档处理失败时，读取器按旧段的末尾零延拓，先交付旧段的剩余样本。新段从自己的起点建立历史。`finish()` 封闭最后一段，排空后总交付长度等于已接收长度。`reset()` 直接丢弃全部未交付数据。
 
 ### 局部时间的换算
 
@@ -382,4 +393,4 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-实时输入的非整半周相移、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
+其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
