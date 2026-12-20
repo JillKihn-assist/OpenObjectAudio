@@ -58,6 +58,10 @@ struct Triangle {
     std::array<unsigned, 3> vertices;
     bool sole_triangle; // Exactly three speakers on this supporting plane.
     std::array<Vector, 3> inverse;
+    // A diagonal split contributes to three of the four speakers on
+    // a quadrilateral. Store their slots in ascending speaker order.
+    std::array<std::uint8_t, 4> face{};
+    std::array<std::uint8_t, 3> slots{};
 
     OOA_PSR_INLINE auto solve(Vector p) const noexcept {
         return std::array{dot(inverse[0], p), dot(inverse[1], p), dot(inverse[2], p)};
@@ -164,15 +168,25 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
                 }
                 bool face = true;
                 unsigned coplanar = 0;
-                for (auto p : speakers) {
-                    const double projection = dot(normal, p);
+                std::array<std::uint8_t, N> plane{};
+                for (unsigned v = 0; v < N; ++v) {
+                    const double projection = dot(normal, speakers[v]);
                     if (projection > 1 + epsilon) {
                         face = false;
                         break;
                     }
-                    if (projection >= 1 - epsilon) ++coplanar;
+                    if (projection >= 1 - epsilon) plane[coplanar++] = static_cast<std::uint8_t>(v);
                 }
-                if (face) result.triangles[count++] = {{i, j, k}, coplanar == 3, rows};
+                if (!face) continue;
+                auto& triangle = result.triangles[count++];
+                triangle = {{i, j, k}, coplanar == 3, rows};
+                if (triangle.sole_triangle) continue;
+                if (coplanar != 4) throw "unexpected PSR supporting plane";
+                for (std::uint8_t slot = 0; slot < 4; ++slot) {
+                    triangle.face[slot] = plane[slot];
+                    for (unsigned v = 0; v < 3; ++v)
+                        if (triangle.vertices[v] == plane[slot]) triangle.slots[v] = slot;
+                }
             }
         }
     }

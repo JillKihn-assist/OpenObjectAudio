@@ -48,86 +48,117 @@ inline const auto bearings = [] {
     return points;
 }();
 
-template<class Visit>
-inline void cap_samples(double az, double el, double aperture, double weight, Visit visit) noexcept {
-    const Vector p = direction(az, el);
-    const double angle = az * std::numbers::pi / 180;
-    const double c = std::cos(angle), s = std::sin(angle);
-    const Vector east{-s, c, 0};
-    const Vector north = cross(p, east);
-    const double sine = std::sin(aperture * std::numbers::pi / 720);
-    const double depth = 2 * sine * sine;
-    const auto grid = [&](Vector u, double fraction) {
-        if (fraction == 0) return;
-        const Vector v = cross(p, u);
-        // Ring width in normalized cap area is proportional to the
-        // aperture interval. A partial final ring uses its own midpoint.
-        for (double start = 0; start < aperture; start += ring_degrees) {
-            const double length = std::min<double>(ring_degrees, aperture - start);
-            const double share = weight * fraction * (length / aperture) / 12;
-            // Preserve the transverse radius even if z rounds to unity.
-            const double drop = depth * ((start + .5 * length) / aperture);
-            const double z = 1 - drop;
-            const double radius = std::sqrt(drop * (2 - drop));
-            for (const auto& bearing : bearings) {
-                const double x = radius * bearing[0], y = radius * bearing[1];
-                visit(Vector{z * p.x + x * u.x + y * v.x, z * p.y + x * u.y + y * v.y,
-                             z * p.z + x * u.z + y * v.z}, share);
-            }
-        }
+// Each longitude and both polar orientations share the same local
+// cap coordinates. Rotate these offsets into each tangent frame.
+struct CapGrid {
+    struct Ring {
+        double z, share;
+        std::array<std::array<double, 2>, bearings.size()> offsets;
     };
-    // The local grid turns with longitude at the poles. Rotate a second
-    // grid by -sign(el)*az so that it approaches a fixed orientation there.
-    // Its weight vanishes at the equator, where the rotation changes sign.
-    const double polar = p.z * p.z;
-    grid(east, 1 - polar);
-    const double turn = el < 0 ? s : -s;
-    grid({c * east.x + turn * north.x, c * east.y + turn * north.y, turn * north.z}, polar);
-}
+    std::array<Ring, 360 / ring_degrees> rings;
+    unsigned count{};
+
+    explicit CapGrid(double aperture) noexcept {
+        const double sine = std::sin(aperture * std::numbers::pi / 720);
+        const double depth = 2 * sine * sine;
+        // A partial final ring uses its own equal-area midpoint.
+        for (double start = 0; start < aperture; start += ring_degrees) {
+            auto& ring = rings[count++];
+            const double length = std::min<double>(ring_degrees, aperture - start);
+            ring.share = length / aperture;
+            const double drop = depth * ((start + .5 * length) / aperture);
+            ring.z = 1 - drop;
+            // Preserve the transverse radius even when z rounds to unity.
+            const double radius = std::sqrt(drop * (2 - drop));
+            for (unsigned i = 0; i < bearings.size(); ++i)
+                ring.offsets[i] = {radius * bearings[i][0], radius * bearings[i][1]};
+        }
+    }
+
+    void samples(double az, double el, double weight, auto visit) const noexcept {
+        const Vector p = direction(az, el);
+        const double angle = az * std::numbers::pi / 180;
+        const double c = std::cos(angle), s = std::sin(angle);
+        const Vector east{-s, c, 0};
+        const Vector north = cross(p, east);
+        const auto grid = [&](Vector u, double fraction) {
+            if (fraction == 0) return;
+            const Vector v = cross(p, u);
+            for (unsigned i = 0; i < count; ++i) {
+                const auto& ring = rings[i];
+                const double share = weight * fraction * ring.share / bearings.size();
+                const double z = ring.z;
+                for (const auto& [x, y] : ring.offsets)
+                    visit(Vector{z * p.x + x * u.x + y * v.x, z * p.y + x * u.y + y * v.y,
+                                 z * p.z + x * u.z + y * v.z}, share);
+            }
+        };
+        // The local grid turns with longitude at the poles. A second grid
+        // rotates by -sign(el)*az towards a fixed orientation there. Its
+        // weight vanishes at the equator, where the turn changes sign.
+        const double polar = p.z * p.z;
+        grid(east, 1 - polar);
+        const double turn = el < 0 ? s : -s;
+        grid({c * east.x + turn * north.x, c * east.y + turn * north.y, turn * north.z}, polar);
+    }
+};
 
 struct Accumulator {
     std::array<double, 12> power{};
     double total{};
 
-    // A single upper triangle has three direct contributions. make_hull
-    // lists vertices in descending order, so sum their squares in reverse
-    // to preserve the channel order of the full normalization loop.
-    OOA_PSR_INLINE bool add_single(const auto& hull, Vector p, double weight, RayHint* hint) noexcept {
-        if (!hint || hint->first >= hull.triangles.size()) return false;
-        const auto& triangle = hull.triangles[hint->first];
-        if (!triangle.sole_triangle) return false;
-        const auto g = triangle.solve(p);
-        if (!inside(g)) {
-            // Resume the ordered search without retrying this face.
-            hint->first = static_cast<std::uint8_t>(hull.triangles.size());
-            return false;
-        }
-        const std::array square{g[0] * g[0], g[1] * g[1], g[2] * g[2]};
-        const double scale = weight / (square[2] + square[1] + square[0]);
-        for (unsigned i = 0; i < 3; ++i) power[pcm_plane(triangle.vertices[i])] += scale * square[i];
-        total += weight;
-        return true;
-    }
-
     // Integrate squared amplitudes directly. Unit-power normalization
     // becomes a single scale factor per ray.
+    OOA_PSR_INLINE void integrate(auto gains, double weight, auto vertex) noexcept {
+        double norm = 0;
+        for (auto& g : gains) {
+            g *= g;
+            norm += g;
+        }
+        const double scale = weight / norm;
+        for (unsigned i = 0; i < gains.size(); ++i) power[pcm_plane(vertex(i))] += scale * gains[i];
+        total += weight;
+    }
+
+    // Visit only the contributing speakers on a strict interior hit.
+    // Preserve the ascending channel order of the dense normalization.
+    OOA_PSR_INLINE bool add_face(const auto& hull, Vector p, double weight, RayHint* hint) noexcept {
+        if (!hint || hint->first >= hull.triangles.size()) return false;
+        const auto& a = hull.triangles[hint->first];
+        const auto g = a.solve(p);
+        if (inside(g)) {
+            if (a.sole_triangle) {
+                integrate(std::array{g[2], g[1], g[0]}, weight, [&](unsigned i) { return a.vertices[2 - i]; });
+                return true;
+            }
+            if (hint->second < hull.triangles.size() && hint->first != hint->second) {
+                const auto& b = hull.triangles[hint->second];
+                const auto f = b.solve(p);
+                if (inside(f)) {
+                    // Sum both diagonal splits on the same face before squaring.
+                    std::array<double, 4> gains{};
+                    for (unsigned i = 0; i < 3; ++i) gains[a.slots[i]] = g[i];
+                    for (unsigned i = 0; i < 3; ++i) gains[b.slots[i]] += f[i];
+                    integrate(gains, weight, [&](unsigned i) { return a.face[i]; });
+                    return true;
+                }
+            }
+        }
+        // Resume the ordered search without retrying the same faces.
+        hint->first = static_cast<std::uint8_t>(hull.triangles.size());
+        return false;
+    }
+
     OOA_PSR_INLINE void add(std::optional<PsrLayout> layout, Vector p, double weight, RayHint* hint = nullptr) noexcept {
         const auto accumulate = [&](auto gains) {
-            double norm = 0;
-            for (auto& g : gains) {
-                g *= g;
-                norm += g;
-            }
-            const double scale = weight / norm;
-            for (unsigned i = 0; i < gains.size(); ++i) power[pcm_plane(i)] += scale * gains[i];
+            integrate(gains, weight, [](unsigned i) { return i; });
         };
         if (sparse_triangles && layout && p.z > 0) {
-            if (*layout == PsrLayout::surround_7_1_4 && add_single(upper74, p, weight, hint)) return;
-            if (*layout == PsrLayout::surround_5_1_4 && add_single(upper54, p, weight, hint)) return;
+            if (*layout == PsrLayout::surround_7_1_4 && add_face(upper74, p, weight, hint)) return;
+            if (*layout == PsrLayout::surround_5_1_4 && add_face(upper54, p, weight, hint)) return;
         }
         if (layout) pan(*layout, p, accumulate, hint);
         else accumulate(psr_51_raw(p, hint));
-        total += weight;
     }
 };
 
@@ -197,22 +228,28 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         // On the fixed longitude grid, reflected arcs have the same
         // weights and exchange each left/right pair. Reflection maps the
         // ring bearings onto themselves, including after the polar turn.
-        spread_axis(az, spread.first, true, [&](double a, double weight, bool reflect) {
-            if (reflect && reuse) return;
-            auto& dest = reflect ? half : sum;
-            const auto add = [&](Vector p, double w) { dest.add(layout, p, w, hint ? hint++ : nullptr); };
-            if (aperture > 0) {
-                cap_samples(a, el, aperture, (1 - full) * weight, add);
-            } else {
-                // Extending the meridian through a pole rotates the azimuth by 180°.
-                const double angle = a * std::numbers::pi / 180;
-                const double c = std::cos(angle), s = std::sin(angle);
-                for (unsigned i = 0; i < count; ++i) {
-                    const auto [z, radius, share] = latitudes[i];
-                    add({radius * c, radius * s, z}, weight * share);
+        const CapGrid grid(aperture);
+        // Choose the 5.1 or automatic panner once per grid.
+        const auto sweep = [&](auto target) {
+            spread_axis(az, spread.first, true, [&](double a, double weight, bool reflect) {
+                if (reflect && reuse) return;
+                auto& dest = reflect ? half : sum;
+                const auto add = [&](Vector p, double w) { dest.add(target, p, w, hint ? hint++ : nullptr); };
+                if (aperture > 0) {
+                    grid.samples(a, el, (1 - full) * weight, add);
+                } else {
+                    // Extending the meridian through a pole rotates the azimuth by 180°.
+                    const double angle = a * std::numbers::pi / 180;
+                    const double c = std::cos(angle), s = std::sin(angle);
+                    for (unsigned i = 0; i < count; ++i) {
+                        const auto [z, radius, share] = latitudes[i];
+                        add({radius * c, radius * s, z}, weight * share);
+                    }
                 }
-            }
-        });
+            });
+        };
+        if (layout) sweep(*layout);
+        else sweep(std::nullopt);
         if (reuse) half = scratch->half;
         else if (scratch && half.total > 0) {
             scratch->key = key;
@@ -220,7 +257,7 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         }
     }
     if (full > 0)
-        cap_samples(0, 90, 360, full, [&](Vector p, double w) { sum.add(layout, p, w); });
+        CapGrid(360).samples(0, 90, full, [&](Vector p, double w) { sum.add(layout, p, w); });
     if (half.total > 0) {
         for (unsigned i = 0; i < sum.power.size(); ++i) {
             const unsigned partner = i == 2 || i == 3 ? i : (i ^ 1); // Keep centre and LFE.

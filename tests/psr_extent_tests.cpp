@@ -245,19 +245,17 @@ void ray_motion(Layout layout) {
     }
 }
 
-// Enter each upper face, move within it and leave across a shared edge.
+// Enter each upper face, move within it and leave across each edge.
+// On quadrilaterals this also crosses each interior diagonal while
+// the other split can still cover the ray.
 // Keep the accumulated channel powers between rays so a change in either
 // channel order or multiply-add rounding is observable.
 void upper_motion(PsrLayout layout, const auto& hull, const auto& speakers) {
     using namespace ooa::detail::psr;
     RayHint hint{};
     Accumulator full, moving;
-    for (const auto& triangle : hull.triangles) {
-        const auto [i, j, k] = triangle.vertices;
-        const auto a = speakers[i], b = speakers[j], c = speakers[k];
+    const auto cross_edge = [&](Vector a, Vector b, Vector c) {
         for (const double t : {.39, .38, .37, .17, 1e-9, 1e-13, 0., -1e-13, -1e-9}) {
-            // The highest index may be the only height speaker. Vary
-            // the lowest index so both sides of the edge stay above zero.
             const Vector p{.31 * a.x + .47 * b.x + t * c.x, .31 * a.y + .47 * b.y + t * c.y,
                            .31 * a.z + .47 * b.z + t * c.z};
             const double weight = .011 + .02 * t;
@@ -266,6 +264,13 @@ void upper_motion(PsrLayout layout, const auto& hull, const auto& speakers) {
             if (full.power != moving.power || full.total != moving.total)
                 throw std::runtime_error("upper face transition changed integrated power");
         }
+    };
+    for (const auto& triangle : hull.triangles) {
+        const auto [i, j, k] = triangle.vertices;
+        const auto a = speakers[i], b = speakers[j], c = speakers[k];
+        cross_edge(a, b, c);
+        cross_edge(b, c, a);
+        cross_edge(c, a, b);
     }
 }
 
