@@ -1,0 +1,371 @@
+# SPDX-License-Identifier: Apache-2.0
+"""BS.2088-2 file delivery through the public Python ADM reader."""
+import argparse
+import io
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree
+
+from fixtures.adm_sxml import sample, wave
+
+
+def azimuth(metadata):
+    """Read the latest authored position from the current ADM snapshot."""
+    root = ElementTree.fromstring(metadata.axml)
+    channel = root.find(".//{*}audioChannelFormat[@audioChannelFormatID='AC_00031001']")
+    return float(channel.findall(".//{*}position[@coordinate='azimuth']")[-1].text)
+
+
+class AdmFileTests(unittest.TestCase):
+    def test_file_capabilities(self):
+        report = self.library.capability_report()
+        self.assertTrue(self.library.can_read_adm_sxml() and report["adm_sxml"])
+        self.assertEqual((self.library.can_read_adm_xml_gzip(), report["adm_xml_gzip"]), (self.gzip, self.gzip))
+
+    def check_frame(self, frame, binding, start, epoch):
+        self.assertEqual((frame.start_sample, frame.epoch, frame.sample_rate), (start, epoch, 48000))
+        self.assertGreater(frame.sample_count, 0)
+        end = start + frame.sample_count
+        self.assertLessEqual(end, (start // 48 + 1) * 48)
+        element, = frame.elements
+        update, = frame.updates
+        self.assertEqual((element.id, element.signal_ids, frame.signal_ids),
+                         (binding.element_id, (binding.signal_id,), (binding.signal_id,)))
+        track = binding.physical_track
+        angle = (30, -30, 0)[start // 48] if track == 2 else 30
+        self.assertEqual((update.kind, update.element_id, update.last.position),
+                         ("adm_polar", element.id, (angle, 0, 1)))
+        self.assertEqual(list(frame.plane(binding.signal_id)), [sample(track, i) for i in range(start, end)])
+
+    def check_programme(self, source, bits, programme, *, carrier="sxml", documents=3, compressed=False, chna=True):
+        with self.library.adm_reader(source, programme=programme, epoch=7) as reader:
+            meta = reader.metadata
+            self.assertEqual((meta.xml_carrier, meta.serial, meta.serial_documents, meta.xml_compressed),
+                             (carrier, bool(documents), documents, compressed))
+            self.assertEqual((meta.sample_rate, meta.channels, meta.source_frames, meta.readable_frames),
+                             (48000, 2, 144, 144))
+            self.assertEqual((meta.sample_format, meta.bits_per_sample, meta.valid_bits_per_sample),
+                             ("float" if bits == 32 else "integer", bits, bits))
+            self.assertEqual({p.id: p.name for p in meta.programmes}, {"APR_1001": "Moving", "APR_1002": "Fixed"})
+            self.assertEqual(meta.selected_programme, programme or "APR_1001")
+            binding, = meta.bindings
+            n = 2 if programme == "APR_1002" else 1
+            self.assertEqual(binding.chna_row, 2 - n if chna else None)
+            self.assertEqual((binding.track_uid, binding.physical_track, binding.channel_id, binding.pack_path),
+                             (f"ATU_0000000{n}", 3 - n, f"AC_0003100{n}", (f"AP_0003100{n}",)))
+            start = 0
+            while (frame := reader.read(19)) is not None:
+                self.check_frame(frame, binding, start, 7)
+                self.assertLessEqual(frame.sample_count, 19)
+                start += frame.sample_count
+                self.assertEqual(reader.position, start)
+            self.assertEqual(start, 144)
+            self.assertIsNone(reader.read())
+
+    def test_container_pcm_and_programme_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for container, bits in (("RIFF", 16), ("BW64", 24), ("RF64", 32)):
+                with self.subTest(container=container, bits=bits):
+                    data = wave(container, bits)
+                    path = Path(directory) / f"{container}.wav"
+                    path.write_bytes(data)
+                    self.check_programme(path, bits, None)
+                    stream = io.BytesIO(data)
+                    self.check_programme(stream, bits, "APR_1002")
+                    self.assertFalse(stream.closed)
+
+    def test_divided_frames_and_optional_tables(self):
+        self.check_programme(wave(divided=True), 24, "APR_1001", documents=4)
+        self.check_programme(wave(chna=False, alignment=False), 24, "APR_1002", chna=False)
+
+    def test_source_precision(self):
+        # The low bit of signed PCM24 and an out-of-range float must survive conversion.
+        for bits, encoded, expected in ((24, b"\x01\x00\x00", 2**-23), (32, struct.pack("<f", -1.125), -1.125)):
+            data = bytearray(wave(bits=bits))
+            track2 = data.index(b"data") + 8 + bits // 8
+            data[track2:track2 + len(encoded)] = encoded
+            with self.subTest(bits=bits), self.library.adm_reader(data) as reader:
+                self.assertEqual(reader.read(1).planes[0][0], expected)
+
+    def test_static_axml_and_bxml(self):
+        for carrier in ("axml", "bxml"):
+            with self.subTest(carrier=carrier):
+                self.check_programme(wave(carrier=carrier), 24, "APR_1001", carrier=carrier, documents=0)
+        with self.library.adm_reader(wave(carrier="axml")) as plain, \
+                self.library.adm_reader(wave(carrier="bxml")) as binary:
+            self.assertEqual(binary.metadata.axml, plain.metadata.axml)
+            self.assertEqual(list(binary), list(plain))
+
+    def test_static_and_serial_presentations_share_pcm(self):
+        for static in ("axml", "bxml"):
+            data = wave(static=static)
+            for choice, name, angle in ((None, "Archive", 30), (static, "Archive", 30), ("sxml", "Moving", -30)):
+                with self.subTest(static=static, choice=choice), self.library.adm_reader(
+                        data, xml_carrier=choice) as reader:
+                    meta = reader.metadata
+                    self.assertEqual(meta.xml_carrier, choice or static)
+                    self.assertEqual(next(p.name for p in meta.programmes if p.id == meta.selected_programme), name)
+                    reader.seek(48)
+                    frame = reader.read(2)
+                    self.assertEqual(frame.updates[0].last.position, (angle, 0, 1))
+                    self.assertEqual(list(frame.plane(meta.bindings[0].signal_id)), [sample(2, 48), sample(2, 49)])
+                    self.assertEqual(reader.current_metadata.serial_document, 2 if choice == "sxml" else 0)
+
+    def test_xml_carrier_selection_requires_the_requested_chunk(self):
+        for present, missing in (("sxml", "axml"), ("axml", "bxml"), ("bxml", "sxml")):
+            with self.subTest(present=present, missing=missing):
+                self.rejected(wave(carrier=present), "unsupported", xml_carrier=missing)
+        data = wave(carrier="axml")
+        with self.assertRaises(ValueError):
+            self.library.adm_reader(data, xml_carrier="serial")
+        with self.assertRaises(TypeError):
+            self.library.adm_reader(data, xml_carrier=2)
+        with patch.object(self.library, "abi", (1, 50)):
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.adm_reader(data, xml_carrier="axml")
+            with self.library.adm_reader(data) as reader:
+                self.assertEqual(reader.read(1).sample_count, 1)
+
+    def test_seek_replays_state_and_retains_snapshots(self):
+        for divided in (False, True):
+            # The last full frame needs the preceding rightward target to start its ramp.
+            data = wave(divided=divided).replace(b"<jumpPosition>1", b"<jumpPosition>0")
+            with self.subTest(divided=divided), self.library.adm_reader(data) as reader:
+                binding, = reader.metadata.bindings
+                first = 2 if divided else 1
+                self.assertEqual((reader.metadata.serial_document, azimuth(reader.metadata)), (first, 30))
+                for epoch, start in enumerate((101, 48, 47, 96, 0, 79, 143), 11):
+                    reader.seek(start, epoch=epoch)
+                    self.assertEqual((reader.position, reader.epoch), (start, epoch))
+                    current = reader.current_metadata
+                    self.assertEqual((current.serial_document, azimuth(current)),
+                                     (first + start // 48, (30, -30, 0)[start // 48]))
+                    frame = reader.read()
+                    self.check_frame(frame, binding, start, epoch)
+                    if start >= 96:
+                        ramp, = frame.updates
+                        self.assertEqual((ramp.begin_sample, ramp.end_sample, ramp.first.position),
+                                         (96, 144, (-30, 0, 1)))
+                    self.assertEqual(reader.current_metadata, current)
+                self.assertIsNone(reader.read())
+                reader.seek(144)
+                self.assertIsNone(reader.read())
+                reader.seek(48, epoch=27)
+                middle = reader.current_metadata
+                with self.assertRaises(ooa.Error) as error:
+                    reader.seek(145)
+                self.assertEqual((error.exception.status_name, reader.position, reader.epoch),
+                                 ("invalid_argument", 48, 27))
+                self.check_frame(reader.read(), binding, 48, 27)
+                self.check_frame(reader.read(), binding, 96, 27)
+                self.assertEqual(azimuth(reader.current_metadata), 0)
+            self.assertEqual((azimuth(reader.metadata), azimuth(middle)), (30, -30))
+
+    def test_full_frame_seek_reads_only_the_required_predecessor(self):
+        from fixtures.adm_sxml import _document
+
+        class Source(io.BytesIO):
+            documents = 0
+
+            def read(self, size=-1):
+                data = super().read(size)
+                if data.startswith(b"<frame "):
+                    self.documents += 1
+                return data
+
+        def full(xml):
+            if b"FF_00000002" in xml:
+                xml = _document(24, 1, full=True)
+            return xml.replace(b"<jumpPosition>1", b"<jumpPosition>0")
+
+        source = Source(wave(edit_xml=full))
+        with self.library.adm_reader(source) as reader:
+            frames = list(reader)
+            last = reader.current_metadata
+            source.documents = 0
+            reader.seek(96)
+            self.assertEqual(reader.read().updates, frames[-1].updates)
+            self.assertEqual(reader.current_metadata, last)
+            self.assertEqual(source.documents, 2)
+
+    def test_committed_snapshot_after_io_failures_at_metadata_boundary(self):
+        class Stream(io.BytesIO):
+            fail_at = None
+
+            def read(self, size=-1):
+                if self.tell() == self.fail_at:
+                    self.fail_at = None
+                    raise OSError("interrupted input")
+                return super().read(size)
+
+        data = wave()
+        source = Stream(data)
+        with self.library.adm_reader(source, epoch=2) as reader:
+            binding, = reader.metadata.bindings
+            self.check_frame(reader.read(), binding, 0, 2)
+            # Interrupt the next document, then the PCM read following its replay.
+            xml = data.index(b"<frame ", data.index(b"<frame ") + 1)
+            pcm = data.index(b"data") + 8 + 48 * 6
+            for offset in (xml, pcm):
+                source.fail_at = offset
+                with self.assertRaises(ooa.Error) as error:
+                    reader.read()
+                self.assertEqual((error.exception.status_name, error.exception.diagnostic["byte"]),
+                                 ("io_error", offset))
+                self.assertIsInstance(error.exception.__cause__, OSError)
+                self.assertEqual((reader.position, reader.epoch), (48, 2))
+                self.assertEqual(reader.current_metadata, reader.metadata)
+            reader.seek(48)
+            self.check_frame(reader.read(), binding, 48, 3)
+            self.assertEqual(azimuth(reader.current_metadata), -30)
+
+    def test_seek_to_programme_end_retains_last_readable_snapshot(self):
+        for n in (1, 2):
+            def trim(xml):
+                return xml.replace(b'audioProgrammeName="Moving"',
+                                   f'audioProgrammeName="Moving" end="00:00:00.00{n}00"'.encode())
+
+            with self.subTest(n=n), self.library.adm_reader(wave(edit_xml=trim)) as reader:
+                self.assertEqual(sum(frame.sample_count for frame in reader), n * 48)
+                last = reader.current_metadata
+                self.assertEqual(last.serial_document, n)
+                reader.seek(n * 48)
+                self.assertIsNone(reader.read())
+                self.assertEqual(reader.current_metadata, last)
+
+    def test_scene_boundary_limits_pcm_read(self):
+        def split(xml):
+            if b"FF_00000001" not in xml:
+                return xml.replace(b"AB_00031001_0000000", b"AB_00031001_0000001")
+            start = xml.index(b"<audioBlockFormat ")
+            end = xml.index(b"</audioBlockFormat>") + len(b"</audioBlockFormat>")
+            block = xml[start:end].replace(b'lduration="48', b'lduration="24')
+            second = block.replace(b'_00000001"', b'_00000002"').replace(b'lstart="0', b'lstart="24')
+            return xml[:start] + block + second + xml[end:]
+
+        source = bytearray(wave(bits=32, edit_xml=split))
+        struct.pack_into("<f", source, source.index(b"data") + 8 + 24 * 8, float("nan"))
+        with self.library.adm_reader(source) as reader:
+            self.assertEqual(reader.read(48).sample_count, 24)
+            with self.assertRaises(ooa.Error) as error:
+                reader.read(48)
+            self.assertEqual((error.exception.status_name, reader.position), ("corrupt", 24))
+
+    def test_render_native_frames_after_reader_close(self):
+        if not self.library.capabilities()["scene_render"]:
+            self.skipTest("requires the scene renderer")
+        with self.library.adm_reader(wave(), epoch=3) as reader:
+            frames = list(iter(lambda: reader.read_native(13), None))
+        for frame in frames:
+            self.addCleanup(frame.release)
+        front = ["front_left", "front_right", "centre"]
+        for layout, width in (("2.0", 2), ("5.1", 6), ("7.1", 8), ("7.1.2", 10), ("7.1.4", 12)):
+            with self.subTest(layout=layout), self.library.renderer(layout, sample_rate=48000, epoch=3) as renderer:
+                self.assertEqual([s.name for s in renderer.speakers[:3]], front[:width])
+                start = 0
+                for frame in frames:
+                    output = renderer.process(frame)
+                    self.assertEqual(len(output.planes), width)
+                    for channel, plane in enumerate(output.planes):
+                        self.assertEqual(len(plane), len(output.planes[0]))
+                        for i, actual in enumerate(plane, start):
+                            # Centre is a phantom image at equal power in stereo.
+                            gain = 2**-0.5 if width == 2 and i >= 96 else float(channel == i // 48)
+                            self.assertAlmostEqual(actual, sample(2, i) * gain, delta=1e-6)
+                    start += len(output.planes[0])
+                self.assertEqual(start, 144)
+
+    def rejected(self, data, status="corrupt", stage="container", **options):
+        with self.assertRaises(ooa.Error) as error:
+            with self.library.adm_reader(data, **options):
+                self.fail("unexpectedly opened invalid input")
+        self.assertEqual((error.exception.status_name, error.exception.diagnostic["stage"]),
+                         (status, stage), str(error.exception))
+        return error.exception.diagnostic
+
+    def test_sample_counts_and_alignment_points(self):
+        raw = wave()
+        start = raw.index(b"sxml") + 8
+        table_size, = struct.unpack_from("<Q", raw, start + 2)
+        first = start + 14
+        length, = struct.unpack_from("<I", raw, first)
+        points = start + 10 + table_size
+        for name, offset, fmt, value in (
+            ("table size excludes count", start + 2, "<Q", table_size - 4),
+            ("subchunk size includes header", first, "<I", length + 8),
+            ("sample count differs from PCM", first + 4, "<I", 47),
+            ("alignment point inside XML", points + 4, "<Q", 22),
+            ("alignment point on wrong sample", points + 28, "<Q", 95),
+            ("missing final alignment point", points, "<I", 3),
+        ):
+            with self.subTest(fault=name):
+                data = bytearray(raw)
+                struct.pack_into(fmt, data, offset, value)
+                self.rejected(data)
+        # The sum still matches the file, but each interval must match its XML frame.
+        data = bytearray(raw)
+        struct.pack_into("<I", data, first + 4, 47)
+        struct.pack_into("<I", data, first + 8 + length + 4, 49)
+        self.rejected(data, stage="timeline")
+
+    def test_metadata_clock_and_track_conflicts(self):
+        data = wave()
+        self.rejected(data, "not_found", "binding", programme="APR_10AA")
+        malformed = data.replace(b"FF_00000002", b"FF_0000000Z")
+        error = self.rejected(malformed, stage="xml")
+        self.assertEqual(error["byte"], malformed.index(b"<frameFormat ", malformed.index(b"</frame>")))
+        self.rejected(data.replace(b'start="00:00:00.00000"', b'start="00:00:00.00050"', 1), stage="timeline")
+        self.rejected(data.replace(b'start="00:00:00.00100"', b'start="00:00:00.00150"'), stage="timeline")
+        # Swap both CHNA rows' physical indices, keeping each reference valid.
+        rows = bytearray(data)
+        offset = rows.index(b"chna") + 12
+        rows[offset], rows[offset + 40] = rows[offset + 40], rows[offset]
+        self.assertEqual(self.rejected(rows, stage="binding")["chna_row"], 0)
+        # A new full snapshot cannot silently move the same signal to another track.
+        remapped = bytearray(wave(chna=False))
+        a, b = (remapped.rindex(f'trackID="{track}"'.encode()) + len(b'trackID="') for track in (1, 2))
+        remapped[a], remapped[b] = remapped[b], remapped[a]
+        self.rejected(remapped, "unsupported", "binding")
+
+    def test_xml_compression(self):
+        for carrier in ("sxml", "bxml"):
+            with self.subTest(carrier=carrier):
+                data = bytearray(wave(carrier=carrier, compressed=True))
+                start = data.index(carrier.encode()) + 8
+                if self.gzip:
+                    self.check_programme(data, 24, None, carrier=carrier, documents=3 if carrier == "sxml" else 0,
+                                         compressed=True)
+                    # Damage the gzip trailer while preserving all chunk boundaries.
+                    if carrier == "sxml":
+                        size, = struct.unpack_from("<I", data, start + 14)
+                        end = start + 22 + size
+                    else:
+                        size, = struct.unpack_from("<I", data, start - 4)
+                        end = start + size
+                    damaged = data.copy()
+                    damaged[end - 8] ^= 1
+                    self.rejected(damaged)
+                else:
+                    self.rejected(data, "unsupported")
+                struct.pack_into("<H", data, start, 2)
+                self.rejected(data, "unsupported")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--library", required=True)
+    parser.add_argument("--python-dir", required=True)
+    parser.add_argument("--gzip", action="store_true")
+    args = parser.parse_args()
+    from python_wrapper_tests import preload_sanitizer
+    preload_sanitizer(args.library)
+    sys.path.insert(0, args.python_dir)
+    import ooa
+
+    AdmFileTests.library = ooa.Library(args.library)
+    AdmFileTests.gzip = args.gzip
+    unittest.main(argv=[sys.argv[0]])

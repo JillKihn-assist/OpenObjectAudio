@@ -48,6 +48,14 @@ void operator delete[](void* ptr, const std::nothrow_t&) noexcept { ::operator d
 namespace {
 using Bytes = std::vector<uint8_t>;
 
+Bytes load(const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    CHECK(file.is_open());
+    Bytes bytes{std::istreambuf_iterator<char>(file), {}};
+    CHECK(!file.bad() && !bytes.empty());
+    return bytes;
+}
+
 ooa_status OOA_CALL read_at(void* context, uint64_t offset, uint8_t* output, uint64_t size) {
     const auto& bytes = *static_cast<const Bytes*>(context);
     if (offset > bytes.size() || size > bytes.size() - offset) return OOA_IO_ERROR;
@@ -129,17 +137,65 @@ void serial_retry(const ooa_api_v1& api) {
     api.adm_serial_destroy(reader);
     std::printf("verified %zu serial read allocation failures\n", total);
 }
+
+void sxml_retry(const ooa_api_v1& api, Bytes bytes) {
+    ooa_adm_input input{sizeof(input), 0, &bytes, read_at, bytes.size()};
+    ooa_adm_reader* reader{};
+    CHECK(api.adm_reader_open(&input, nullptr, &reader, nullptr) == OOA_OK);
+    const auto document = [&] {
+        ooa_adm_metadata* metadata{};
+        CHECK(api.adm_reader_metadata(reader, &metadata) == OOA_OK);
+        ooa_adm_metadata_view info{sizeof(info)};
+        CHECK(api.adm_metadata_info(metadata, &info) == OOA_OK);
+        CHECK(info.xml_carrier == OOA_ADM_XML_SXML && info.serial_documents == 3);
+        api.adm_metadata_release(metadata);
+        return info.serial_document;
+    };
+    ooa_frame* frame{};
+    ooa_adm_diagnostic diagnostic{sizeof(diagnostic)};
+    const auto read = [&] { return api.adm_reader_read(reader, 48, &frame, &diagnostic); };
+    const auto first_document = [&] {
+        // Reading up to sample 48 leaves document 1 visible. Seeking directly
+        // to 48 would already select document 2.
+        CHECK(api.adm_reader_seek(reader, 0, 91, nullptr) == OOA_OK);
+        CHECK(read() == OOA_OK && frame);
+        api.frame_release(frame);
+        CHECK(position(api, reader) == 48 && document() == 1);
+    };
+    first_document();
+    CHECK(measure(0, read) == OOA_OK && frame);
+    const auto last = allocations;
+    api.frame_release(frame);
+    CHECK(last && position(api, reader) == 96 && document() == 2);
+
+    // Only fail the last C view allocation, after the XML and PCM were read.
+    first_document();
+    CHECK(measure(last, read) == OOA_OUT_OF_MEMORY && !frame && diagnostic.status == OOA_OUT_OF_MEMORY);
+    CHECK(position(api, reader) == 48 && document() == 1);
+    CHECK(api.adm_reader_read(reader, 2, &frame, &diagnostic) == OOA_OK && frame);
+    CHECK(position(api, reader) == 50 && document() == 2);
+    ooa_frame_info info{sizeof(info)};
+    CHECK(api.frame_info(frame, &info) == OOA_OK && info.epoch == 91 && info.start_sample == 48);
+    CHECK(info.sample_count == 2 && info.signal_count == 1 && info.update_count == 1);
+    ooa_update_view motion{sizeof(motion)};
+    CHECK(api.frame_update(frame, 0, &motion) == OOA_OK && motion.last.position.x == -30);
+    ooa_signal_view signal{sizeof(signal)};
+    CHECK(api.frame_signal(frame, 0, &signal) == OOA_OK && signal.sample_count == 2);
+    // Track 2 alternates sign with magnitude (sample index + 257) / 512.
+    CHECK(signal.samples[0] == 305.f / 512 && signal.samples[signal.sample_stride] == -306.f / 512);
+    api.frame_release(frame);
+    api.adm_reader_destroy(reader);
+    std::printf("verified SXML document transition retry at allocation %zu\n", last);
+}
 } // namespace
 
 int main(int argc, char** argv) {
-    CHECK(argc == 2);
-    std::ifstream file(argv[1], std::ios::binary);
-    CHECK(file.is_open());
-    Bytes bytes{std::istreambuf_iterator<char>(file), {}};
-    CHECK(!file.bad() && !bytes.empty());
+    CHECK(argc == 3);
     ooa_api_v1 api{};
-    CHECK(ooa_get_api(1, 50, sizeof(api), &api) == OOA_OK);
+    CHECK(ooa_get_api(1, 51, sizeof(api), &api) == OOA_OK);
     serial_retry(api);
+    sxml_retry(api, load(argv[2]));
+    auto bytes = load(argv[1]);
     ooa_adm_input input{sizeof(input), 0, &bytes, read_at, bytes.size()};
     ooa_adm_reader* reader{};
     CHECK(api.adm_reader_open(&input, nullptr, &reader, nullptr) == OOA_OK);

@@ -386,6 +386,14 @@ static void programmes(const char* directory) {
     ooa_adm_metadata *metadata = NULL, *bed_metadata = NULL;
     ooa_frame *gap = NULL, *frame = NULL, *bed = NULL, *end = NULL;
     ooa_adm_config selection = {.struct_size = sizeof(selection), .programme_id = "APR_1002", .epoch = 16};
+#if OOA_ABI_MINOR >= 51
+    if (api.abi_minor >= 51) {
+        selection.required_flags = OOA_ADM_SELECT_AXML | OOA_ADM_SELECT_SXML;
+        STATUS(api.adm_reader_open(&input, &selection, &reader, NULL), OOA_INVALID_ARGUMENT);
+        CHECK(!reader && !data.calls);
+        selection.required_flags = OOA_ADM_SELECT_AXML;
+    }
+#endif
     STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
     STATUS(api.adm_reader_open(&input, &selection, &bed_reader, NULL), OOA_OK);
     STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
@@ -401,6 +409,17 @@ static void programmes(const char* directory) {
     ooa_adm_metadata_view view = INIT(ooa_adm_metadata_view);
     STATUS(api.adm_metadata_info(metadata, &view), OOA_OK);
     expect_text(view.selected_programme, "APR_1001");
+#if OOA_ABI_MINOR >= 51
+    if (api.abi_minor >= 51) {
+        CHECK(view.xml_carrier == OOA_ADM_XML_AXML && !view.xml_compressed && view.serial_documents == 0);
+        ooa_adm_metadata_view prefix;
+        memset(&prefix, 0x5a, sizeof(prefix));
+        prefix.struct_size = offsetof(ooa_adm_metadata_view, xml_carrier) + 1;
+        STATUS(api.adm_metadata_info(metadata, &prefix), OOA_OK);
+        CHECK(prefix.written_size == offsetof(ooa_adm_metadata_view, xml_carrier));
+        CHECK(prefix.xml_carrier == UINT32_C(0x5a5a5a5a) && prefix.serial_document == UINT64_C(0x5a5a5a5a5a5a5a5a));
+    }
+#endif
     CHECK(view.programme_count == 2 && view.explicit_version_known && view.explicit_version == 2);
     CHECK(view.source_frames == 4 && view.readable_frames == 4 &&
           view.declared_programme_frames_known && view.declared_programme_frames == 8);

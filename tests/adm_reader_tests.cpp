@@ -376,7 +376,7 @@ void input_diagnostics_and_limits() {
     rejects(AdmErrorKind::unsupported, AdmStage::container, [] { open(stereo_file("")); });
     rejects(AdmErrorKind::unsupported, AdmStage::container, [] { open(stereo_file(chna(0, 0))); });
     rejects(AdmErrorKind::unsupported, AdmStage::container, [] { open(stereo_file(chunk("bxml", "opaque"))); });
-    rejects(AdmErrorKind::unsupported, AdmStage::container,
+    rejects(AdmErrorKind::invalid_data, AdmStage::container,
             [] { open(stereo_file(stereo_chna() + chunk("sxml", "opaque"))); });
     rejects(AdmErrorKind::invalid_data, AdmStage::xml, [] { open(stereo_file(chunk("axml", ""))); });
     rejects(AdmErrorKind::unsupported, AdmStage::xml,

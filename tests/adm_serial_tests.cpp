@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/adm_serial.hpp"
+#include "../src/adm/serial_delivery.hpp"
 #if OOA_TEST_ADM_RENDERER
 #include "ooa/renderer.hpp"
 #endif
@@ -1034,6 +1035,156 @@ std::vector<unsigned> rotation(unsigned k, unsigned count = 4) {
     return {(k - 1) % (count - 1) + 1};
 }
 
+void file_binding() {
+    using adm_detail::ChnaEntry;
+    using adm_detail::SerialDelivery;
+    // The third asset uses definitions outside the current snapshots.
+    const std::vector<ChnaEntry> tracks{{2, "ATU_00000001", "AC_00031001_00", "AP_00031001", 4},
+                                        {1, "ATU_00000002", "AC_00031002_00", "AP_00031002", 7},
+                                        {1, "ATU_00000003", "AC_00031003_00", "AP_00031003", 9}};
+    const auto open = [](std::span<const ChnaEntry> chna, std::vector<std::string> choices = {}) {
+        return SerialDelivery::for_file({.epoch = 7}, {rate, 2, 24, total, false, 16}, chna, std::move(choices));
+    };
+    auto first = full(0);
+    first.with_transport = false;
+    const auto document = edit(first, "<audioTrackUID UID=",
+                               R"(<audioTrackUID sampleRate="48000" bitDepth="16" UID=)");
+    auto serial = open(tracks);
+    CHECK(!serial->push(document).header.transport_tracks);
+    const auto initial = serial->metadata();
+    CHECK(initial->source_frames == total && initial->readable_frames == total && !initial->floating_point);
+    CHECK(initial->bits_per_sample == 24 && initial->valid_bits_per_sample == 16);
+    CHECK(initial->elements.at(0).physical_track == 2 && initial->elements.at(0).chna_row == 4);
+    CHECK(initial->elements.at(1).physical_track == 1 && initial->elements.at(1).chna_row == 7);
+
+    // A metadata-only replay ends partway through a ramp. Compare the
+    // remaining audio, including divided frames, with a static ADM seek.
+    constexpr auto start = frame_samples + 137;
+    SerialDelivery::skip(*serial, frame_samples);
+    serial->push(frame(intermediate(1)));
+    SerialDelivery::skip(*serial, start - frame_samples);
+    Render render(7);
+    const auto scene = serial->read(pcm().data() + 2 * start, frame_samples);
+    CHECK(scene && scene->data().info.start_sample == start && serial->remaining() == 0);
+    const auto* plane = scene->plane(initial->elements.at(0).signal);
+    CHECK(plane && plane->samples.front() == pcm()[2 * start + 1]);
+    render.add(*scene);
+    serial->push(frame(full(2)));
+    CHECK(serial->metadata()->elements.at(0).chna_row == 4);
+    play(*serial, 2, render);
+    for (unsigned k = 3; k < frames; ++k) {
+        auto f = full(k);
+        f.with_transport = false;
+        for (const auto& doc : divided(f, rotation(k - 3)))
+            serial->push(doc);
+        CHECK(serial->metadata()->elements.at(0).chna_row == 4);
+        play(*serial, k, render);
+    }
+    same(reference(start), render.out, start);
+
+    // A dropped interval loses its active graph. An earlier snapshot
+    // remains valid and the next full frame reuses the same source format.
+    serial->reset();
+    CHECK(serial->push(frame(intermediate(1))).status == AdmSerialStatus::waiting);
+    CHECK(!serial->metadata() && initial->elements.at(1).chna_row == 7);
+    SerialDelivery::skip(*serial, serial->remaining());
+    CHECK(serial->push(document).status == AdmSerialStatus::resynchronised);
+    CHECK(serial->metadata()->valid_bits_per_sample == 16);
+
+    // A dangling reference must stay unresolved after its UID expires.
+    SerialDelivery::skip(*serial, frame_samples);
+    auto expire = intermediate(1);
+    expire.changed = R"(<audioTrackUIDRef status="expired">ATU_00000001</audioTrackUIDRef>)";
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] { serial->push(frame(expire)); });
+    CHECK(!serial->metadata() && !serial->remaining());
+    const auto withdrawn = edit(first, "</frameHeader>",
+                                R"(<transportTrackFormat transportID="TP_0001"/></frameHeader>)");
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::binding, [&] { serial->push(withdrawn); });
+
+    const auto with_transport = edit(full(0), "<audioTrackUID UID=", R"(<audioTrackUID bitDepth="24" UID=)");
+    auto only_transport = open({});
+    only_transport->push(with_transport);
+    CHECK(!only_transport->metadata()->elements.at(0).chna_row);
+    CHECK(only_transport->metadata()->elements.at(0).physical_track == 2);
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::binding, [&] { reader()->push(with_transport); });
+    auto live = reader();
+    live->push(frame(full(0)));
+    CHECK(live->metadata()->xml_carrier == AdmXmlCarrier::serial && live->metadata()->floating_point);
+    CHECK(live->metadata()->elements.at(0).chna_row == 1);
+
+    for (const auto field : {R"(sampleRate="44100")", R"(bitDepth="32")"}) {
+        const auto wrong = edit(first, "<audioTrackUID UID=", std::string("<audioTrackUID ") + field + " UID=");
+        const auto error = REJECTS(AdmErrorKind::invalid_data, AdmStage::binding, [&] { open(tracks)->push(wrong); });
+        CHECK(error.chna_row == 4);
+    }
+    auto conflict = tracks;
+    conflict[0].track_index = 1;
+    CHECK(REJECTS(AdmErrorKind::invalid_data, AdmStage::binding,
+                  [&] { open(conflict)->push(with_transport); }).chna_row == 4);
+    conflict = tracks;
+    conflict[1].pack_ref = "AP_00031001";
+    CHECK(REJECTS(AdmErrorKind::invalid_data, AdmStage::xml,
+                  [&] { open(conflict)->push(with_transport); }).chna_row == 7);
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::binding,
+            [&] { open(std::span(tracks).first(1))->push(with_transport); });
+
+    const auto group = edit(first, "</audioObject>",
+                            "<audioComplementaryObjectIDRef>AO_1002</audioComplementaryObjectIDRef></audioObject>");
+    auto alternative = open(tracks, {"AO_1002"});
+    alternative->push(group);
+    SerialDelivery::skip(*alternative, frame_samples);
+    auto ramp = block(2, 1);
+    ramp.insert(ramp.find("</audioBlockFormat>"), "<gain>0.375</gain>");
+    alternative->push(frame({1, "intermediate", channel(2, {}, ramp), false}));
+    CHECK(alternative->metadata()->complementary_groups.at(0).selected == "AO_1002");
+    const auto chosen = alternative->read(pcm().data() + 2 * frame_samples, 1);
+    CHECK(chosen && chosen->data().planes.size() == 1);
+    CHECK(chosen->data().planes[0].samples[0] == pcm()[2 * frame_samples]);
+    const auto& object = std::get<MonoObject>(chosen->data().elements.at(0).content);
+    const auto& motion = std::get<AdmPolarRamp>(object.initial);
+    CHECK(motion.first.azimuth == 40 && motion.last.azimuth == 30);
+    CHECK(motion.first.gain == 1 && motion.last.gain == 0.375);
+}
+
+void file_catalogue() {
+    using adm_detail::SerialDelivery;
+    const auto open = [](std::optional<std::string> programme = {}) {
+        return SerialDelivery::for_file({.programme_id = std::move(programme)}, {rate, 2, 16, total}, {}, {});
+    };
+    // The default programme contains a head-locked object. The programme
+    // listed first uses only the other object and can be presented.
+    auto f = local(full(0));
+    f.afe.insert(f.afe.find("</audioObject>"), "<headLocked>1</headLocked>");
+    f.afe.insert(0, R"(<audioProgramme audioProgrammeID="APR_1002" audioProgrammeName="Second" start="10:00:00.00000">)"
+                    "<audioContentIDRef>ACO_1002</audioContentIDRef></audioProgramme>"
+                    R"(<audioContent audioContentID="ACO_1002" audioContentName="c2">)"
+                    "<audioObjectIDRef>AO_1002</audioObjectIDRef></audioContent>");
+    REJECTS(AdmErrorKind::unsupported, AdmStage::binding, [&] { open()->push(frame(f)); });
+    CHECK(open("APR_1002")->push(frame(f)).status == AdmSerialStatus::presented);
+    for (const auto& docs : {std::vector{frame(f)}, divided(f, rotation(0))}) {
+        auto serial = open();
+        for (std::size_t i = 0; i + 1 < docs.size(); ++i)
+            CHECK(!SerialDelivery::catalogue(*serial, docs[i]));
+        const auto catalogue = SerialDelivery::catalogue(*serial, docs.back());
+        CHECK(catalogue && catalogue->default_programme == "APR_1001" && catalogue->programmes.size() == 2);
+        CHECK(catalogue->programmes.front().id == "APR_1002" && catalogue->programmes.back().id == "APR_1001");
+        CHECK(catalogue->source_frames == total && catalogue->bits_per_sample == 16);
+        CHECK(!serial->metadata() && !serial->remaining());
+    }
+
+    // A live join can abandon an incomplete first frame. A file must
+    // account for every static chunk, including those before the first PCM.
+    auto orphan = full(0);
+    orphan.counter = 9;
+    const auto part = divided(orphan, {1}).front();
+    auto serial = open();
+    CHECK(serial->push(part).status == AdmSerialStatus::partial);
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::timeline, [&] { serial->push(frame(full(0))); });
+    auto live = reader();
+    CHECK(live->push(part).status == AdmSerialStatus::partial);
+    CHECK(live->push(frame(full(0))).status == AdmSerialStatus::presented);
+}
+
 struct Step {
     unsigned k;
     std::string reference;          // A frame for the reference reader, if any.
@@ -1351,6 +1502,8 @@ int main() {
         local_time_reference();
         local_rebinding();
         divided_frames();
+        file_binding();
+        file_catalogue();
         interrupted_divided_frame();
         divided_failures();
         options_and_limits();

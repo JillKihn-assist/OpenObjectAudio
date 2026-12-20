@@ -17,6 +17,8 @@
 
 namespace ooa {
 
+namespace adm_detail { struct SerialDelivery; }
+
 enum class AdmErrorKind {
     invalid_argument, io, invalid_data, unsupported, resource_limit, missing_programme, ambiguous_binding
 };
@@ -66,6 +68,8 @@ struct AdmReaderLimits {
     std::size_t max_pcm_bytes_per_read = 1024 * 1024;
 };
 
+enum class AdmXmlCarrier { none, axml, bxml, sxml, serial };
+
 struct AdmReaderOptions {
     std::optional<std::string> programme_id;
     // At most one audioObject ID per complementary group: the member to
@@ -75,6 +79,8 @@ struct AdmReaderOptions {
     std::vector<std::string> complementary_objects;
     std::uint64_t epoch{};
     AdmReaderLimits limits;
+    // none chooses AXML, BXML, SXML, then CHNA alone, in that order.
+    AdmXmlCarrier xml_carrier{};
 };
 
 struct AdmProgrammeInfo {
@@ -96,6 +102,7 @@ struct AdmPathOccurrence {
     // On an object path: the object's alternativeValueSet that the programme or
     // content activates on this path, whose values replace the object's own.
     std::optional<std::string> alternative_value_set{};
+    bool operator==(const AdmPathOccurrence&) const = default;
 };
 
 // Mutually exclusive objects (audioComplementaryObjectIDRef) that the
@@ -103,6 +110,7 @@ struct AdmPathOccurrence {
 struct AdmComplementaryGroup {
     std::vector<std::string> members;
     std::string selected; // The default unless the options chose another.
+    bool operator==(const AdmComplementaryGroup&) const = default;
 };
 
 struct AdmElementSource {
@@ -116,6 +124,7 @@ struct AdmElementSource {
     std::optional<std::string> uid; // Absent for an explicitly silent slot.
     std::optional<std::uint32_t> physical_track; // One-based.
     std::optional<std::uint32_t> chna_row;       // Zero-based.
+    bool operator==(const AdmElementSource&) const = default;
 };
 
 struct AdmMetadata {
@@ -132,18 +141,22 @@ struct AdmMetadata {
     std::optional<unsigned> explicit_version;
     std::string_view profile = "adm_direct_polar_v1";
     std::vector<AdmElementSource> elements;
-    // Exact authored AXML. Its shared owner also retains the immutable parse graph.
+    // Original AXML, decoded BXML or the current accumulated serial snapshot.
     std::shared_ptr<const std::string> axml;
+    AdmXmlCarrier xml_carrier{};
+    bool xml_compressed{};
+    std::uint64_t serial_documents{}, serial_document{}; // Count and one-based SXML document index.
 };
 
 // Experimental matching-compiler/stdlib interface. Serialize calls on one worker.
-// Accepts BW64, RF64 and RIFF PCM with CHNA and either authored AXML or common definitions.
+// Accepts BW64, RF64 and RIFF PCM. SXML metadata follows the last read or seek.
 // Input and request failures use AdmReaderError. Allocation failures propagate.
 class AdmReader final {
 public:
     // Returns source format, programme definitions and the default programme. Binding happens in open().
     [[nodiscard]] static OOA_CPP_PUBLIC AdmCatalogue read_catalogue(
-        const std::filesystem::path& path, const AdmReaderLimits& limits = {});
+        const std::filesystem::path& path, const AdmReaderLimits& limits = {},
+        AdmXmlCarrier xml_carrier = AdmXmlCarrier::none);
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(
         const std::filesystem::path& path, AdmReaderOptions options = {});
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(
@@ -162,6 +175,7 @@ public:
     [[nodiscard]] OOA_CPP_PUBLIC std::shared_ptr<const AdmMetadata> metadata() const noexcept;
 
 private:
+    friend struct adm_detail::SerialDelivery;
     struct Impl;
     explicit AdmReader(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;

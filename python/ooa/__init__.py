@@ -663,6 +663,15 @@ class Library:
         return self.abi >= (1, 22) and bool(self._capability(
             FEATURES.index("scene_render"), required_flags=SCENE_ADAPT_BED).supported)
 
+    def can_read_adm_sxml(self) -> bool:
+        """Whether the file reader decodes serial ADM in BW64 SXML."""
+        return self.abi >= (1, 51) and bool(self._capability(FEATURES.index("adm_read")).supported)
+
+    def can_read_adm_xml_gzip(self) -> bool:
+        """Whether compressed BXML and SXML payloads can be read."""
+        return self.abi >= (1, 51) and bool(
+            self._capability(FEATURES.index("adm_read"), required_flags=1).supported)
+
     def can_read_adm_serial(self) -> bool:
         """Whether the ADM reader accepts S-ADM documents and interleaved PCM."""
         # The final serial entry marks a complete prefix of the negotiated table.
@@ -699,6 +708,8 @@ class Library:
         uhd = self.can_clone("dts_uhd_objects")
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
                 "adm_serial_read": self.can_read_adm_serial(),
+                "adm_sxml": self.can_read_adm_sxml(),
+                "adm_xml_gzip": self.can_read_adm_xml_gzip(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
@@ -819,11 +830,14 @@ class Library:
                          uhd_scale=uhd_scale, uhd_presentation=uhd_presentation, uhd_new_points=uhd_new_points,
                          uhd_bed_order=uhd_bed_order, uhd_adjustments=uhd_adjustments)
 
-    def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=()):
+    def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=(),
+                   xml_carrier: str | None = None):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary
-        file) with the library's ADM reader. See ooa.adm.AdmReader."""
+        file). ABI 1.51 accepts xml_carrier="axml", "bxml" or "sxml" to select a
+        specific metadata chunk. See ooa.adm.AdmReader."""
         from .adm import AdmReader
-        return AdmReader(self, source, programme=programme, epoch=epoch, complementary_objects=complementary_objects)
+        return AdmReader(self, source, programme=programme, epoch=epoch, complementary_objects=complementary_objects,
+                         xml_carrier=xml_carrier)
 
     def adm_serial_reader(self, *, sample_rate: int, channels: int, programme: str | None = None,
                           transport_id: str | None = None, epoch: int = 0):

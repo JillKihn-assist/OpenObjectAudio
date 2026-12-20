@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 50u
+#define OOA_ABI_MINOR 51u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1192,6 +1192,12 @@ typedef struct {
     const char *frame_format_id, *flow_id, *start, *duration;
     uint64_t change_count, chunk_element_count;
 } ooa_adm_serial_view;
+/* ABI 1.51. Select one independent file description via ooa_adm_config.required_flags.
+   Zero chooses AXML, BXML, SXML, then CHNA alone, in that order.
+   Older libraries reject explicit selection. */
+#define OOA_ADM_SELECT_AXML UINT32_C(2)
+#define OOA_ADM_SELECT_BXML UINT32_C(4)
+#define OOA_ADM_SELECT_SXML UINT32_C(8)
 /* ABI 1.5 appends complementary_objects: at most one audioObject ID per
    complementary group (audioComplementaryObjectIDRef), the member presented
    instead of the group's default; borrowed during open. Before sending a
@@ -1221,6 +1227,10 @@ typedef struct {
     char message[256];       /* Always NUL terminated when written. */
 } ooa_adm_diagnostic;
 enum { OOA_PCM_INTEGER, OOA_PCM_FLOAT };
+/* ABI 1.51. With OOA_CAP_ADM_READ, plain BXML and SXML are available.
+   Query this feature with the following flag for gzip support. */
+#define OOA_ADM_XML_GZIP UINT32_C(1)
+enum { OOA_ADM_XML_NONE, OOA_ADM_XML_AXML, OOA_ADM_XML_BXML, OOA_ADM_XML_SXML, OOA_ADM_XML_SERIAL };
 /* bits_per_sample is the container word. ABI 1.5 appends sample_format
    (OOA_PCM_INTEGER or OOA_PCM_FLOAT) and the bits carrying signal, which an
    integer word may pad below. */
@@ -1238,6 +1248,13 @@ typedef struct {
     /* ABI 1.5: complementary groups the presentation reaches; see
        adm_complementary_group. */
     uint64_t complementary_group_count;
+    /* ABI 1.51. For BXML, axml contains decoded XML. For SXML and live
+       serial input it contains the accumulated ADM snapshot. SXML file
+       snapshots follow the last successful read or seek, initially the
+       first complete frame. Index is one-based, including static chunks.
+       Counts are zero for other carriers. */
+    uint32_t xml_carrier, xml_compressed;
+    uint64_t serial_documents, serial_document;
 } ooa_adm_metadata_view;
 typedef struct {
     OOA_OUT_HEADER;

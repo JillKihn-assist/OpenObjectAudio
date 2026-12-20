@@ -105,7 +105,16 @@ ooa_status options_for(const ooa_adm_config* config, ooa::AdmReaderOptions& opti
     ooa_adm_config c{};
     auto status = input(config, c, sizeof(uint32_t));
     if (status != OOA_OK) return status;
-    if (c.required_flags) return OOA_UNSUPPORTED;
+    switch (c.required_flags) {
+        case 0: break;
+        case OOA_ADM_SELECT_AXML: options.xml_carrier = ooa::AdmXmlCarrier::axml; break;
+        case OOA_ADM_SELECT_BXML: options.xml_carrier = ooa::AdmXmlCarrier::bxml; break;
+        case OOA_ADM_SELECT_SXML: options.xml_carrier = ooa::AdmXmlCarrier::sxml; break;
+        default:
+            if (c.required_flags & ~(OOA_ADM_SELECT_AXML | OOA_ADM_SELECT_BXML | OOA_ADM_SELECT_SXML))
+                return OOA_UNSUPPORTED;
+            return OOA_INVALID_ARGUMENT;
+    }
     if (c.programme_id) options.programme_id = c.programme_id;
     options.epoch = c.epoch;
     if (c.complementary_reserved || (c.complementary_object_count && !c.complementary_objects))
@@ -199,15 +208,13 @@ ooa_status OOA_CALL adm_reader_read(ooa_adm_reader* reader, uint32_t max_frames,
 #ifdef OOA_HAVE_ADM
         if (!reader || !out) return OOA_INVALID_ARGUMENT;
         return reader_call(reader->buffer, d, [&]() -> ooa_status {
+            const auto previous = reader->reader->metadata();
             auto scene = reader->reader->read(max_frames);
             if (!scene) return OOA_END;
-            const auto& info = scene->data().info;
             try {
                 *out = scene_handle(scene, true);
             } catch (...) {
-                // Delivery failed after AdmReader committed. Restore the validated
-                // start position using the local seekable buffer before reporting.
-                reader->reader->seek(static_cast<uint64_t>(info.start_sample), info.epoch);
+                ooa::adm_detail::SerialDelivery::undo(*reader->reader, *scene, previous);
                 throw;
             }
             return OOA_OK;
@@ -454,6 +461,10 @@ ooa_status OOA_CALL adm_metadata_info(const ooa_adm_metadata* metadata, ooa_adm_
     v.declared_programme_frames = m.declared_programme_frames.value_or(0);
     v.programme_count = m.programmes.size();
     v.complementary_group_count = m.complementary_groups.size();
+    v.xml_carrier = static_cast<uint32_t>(m.xml_carrier);
+    v.xml_compressed = m.xml_compressed;
+    v.serial_documents = m.serial_documents;
+    v.serial_document = m.serial_document;
     v.element_count = m.elements.size();
     v.profile = m.profile.data();
     v.selected_programme = text(m.selected_programme);

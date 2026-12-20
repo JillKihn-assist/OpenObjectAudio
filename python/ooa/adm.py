@@ -23,6 +23,7 @@ from .scene import NativeFrame, SceneFrame
 
 NOT_FOUND, IO_ERROR = -12, -13
 STAGES = ["container", "xml", "binding", "timeline", "reader"]
+XML_CARRIER_FLAGS = {"axml": 2, "bxml": 4, "sxml": 8}
 SERIAL_TYPES = ("header", "full", "intermediate", "divided", "all")
 SERIAL_REFERENCES = ("total", "local")
 SERIAL_CHANGES = ("added", "changed", "extended", "expired")
@@ -71,7 +72,8 @@ class MetadataView(C.Structure):
         ("readable_frames", U64), ("declared_programme_frames", U64), ("programme_count", U64),
         ("element_count", U64), ("profile", C.c_char_p), ("selected_programme", C.c_char_p), ("axml", P),
         ("axml_bytes", U64), ("sample_format", U32), ("valid_bits_per_sample", U32), ("diffuse", U32),
-        ("diffuse_reserved", U32), ("complementary_group_count", U64)]
+        ("diffuse_reserved", U32), ("complementary_group_count", U64),
+        ("xml_carrier", U32), ("xml_compressed", U32), ("serial_documents", U64), ("serial_document", U64)]
 
 
 class ProgrammeView(C.Structure):
@@ -153,6 +155,14 @@ class AdmMetadata:
     valid_bits_per_sample: int = 0  # Bits carrying signal.
     diffuse: bool = False  # A selected Objects block is diffuse: render with decorrelate=True.
     complementary_groups: Tuple[AdmComplementaryGroup, ...] = ()
+    xml_carrier: Optional[str] = None
+    xml_compressed: bool = False
+    serial_documents: int = 0
+    serial_document: int = 0
+
+    @property
+    def serial(self) -> bool:
+        return self.xml_carrier in ("sxml", "serial")
 
 
 @dataclass(frozen=True)
@@ -251,10 +261,12 @@ class AdmReader:
     read() returns the next SceneFrame or None at the end of the readable
     programme; seek() moves to a sample and starts a new epoch. metadata holds
     the programmes, lengths, TrackUIDs, CHNA rows and object paths.
+    With both static and serial ADM, the default is the static presentation.
+    Set xml_carrier to "axml", "bxml" or "sxml" to require that chunk (ABI 1.51).
     """
 
     def __init__(self, library, source, *, programme: Optional[str] = None, epoch: int = 0,
-                 complementary_objects: Tuple[str, ...] = ()):
+                 complementary_objects: Tuple[str, ...] = (), xml_carrier: Optional[str] = None):
         library.require("adm_read")
         self.library = library
         self.epoch = unsigned("epoch", epoch, 64)
@@ -264,13 +276,21 @@ class AdmReader:
             raise TypeError("complementary_objects must be audioObjectID strings")
         if complementary_objects:
             library._entry("adm_complementary_group")
+        config = sized(Config)
+        if xml_carrier is not None:
+            if not isinstance(xml_carrier, str):
+                raise TypeError("xml_carrier must be a string")
+            if xml_carrier not in XML_CARRIER_FLAGS:
+                raise ValueError("xml_carrier must be axml, bxml or sxml")
+            if library.abi < (1, 51):
+                raise CapabilityError("adm_xml_carrier_selection")
+            config.required_flags = XML_CARRIER_FLAGS[xml_carrier]
         self._handle = P()
         self._source = _Source(source)
         self._callback = READ_AT(self._source.read_at)  # Kept alive for the reader's lifetime.
         given = sized(Input)
         given.read_at = self._callback
         given.byte_count = self._source.size
-        config = sized(Config)
         config.programme_id = programme.encode("utf-8") if programme is not None else None
         config.epoch = self.epoch
         chosen = (C.c_char_p * max(len(complementary_objects), 1))(*[o.encode("utf-8") for o in complementary_objects])
@@ -283,6 +303,13 @@ class AdmReader:
             self._source.close()
             raise Error("adm_reader_open", status, _diagnostic(diagnostic)) from self._source.error
         self.metadata = _reader_metadata(library, self._handle, "adm_reader_metadata")
+
+    @property
+    def current_metadata(self) -> AdmMetadata:
+        """Snapshot for the most recent read or seek, initially the opening snapshot."""
+        if self.metadata.serial:
+            return _reader_metadata(self.library, self._live(), "adm_reader_metadata")
+        return self.metadata
 
     def __enter__(self):
         return self
@@ -423,7 +450,9 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
                        v.declared_programme_frames if v.declared_programme_frames_known else None,
                        v.readable_frames, tuple(programmes), _text(v.selected_programme), tuple(bindings), axml,
                        "float" if v.sample_format == 1 else "integer", v.valid_bits_per_sample or v.bits_per_sample,
-                       bool(v.diffuse), tuple(groups))
+                       bool(v.diffuse), tuple(groups),
+                       (None, "axml", "bxml", "sxml", "serial")[v.xml_carrier],
+                       bool(v.xml_compressed), v.serial_documents, v.serial_document)
 
 
 def _identifier(name: str, value: Optional[str]) -> Optional[bytes]:

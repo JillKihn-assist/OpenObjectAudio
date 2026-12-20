@@ -3,6 +3,7 @@
 
 #include "bw64_source.hpp"
 #include "reader_detail.hpp"
+#include "serial_delivery.hpp"
 
 #include <adm/document.hpp>
 #include <adm/elements/audio_programme.hpp>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <istream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -59,7 +61,7 @@ std::vector<AdmProgrammeInfo> programme_infos(const ParsedDocument& document) {
     return programmes;
 }
 
-std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timeline) {
+std::shared_ptr<AdmMetadata> make_metadata(const CompiledTimeline& timeline, bool report_chna_rows) {
     const auto& bound = timeline.presentation();
     const auto& document = *bound.document;
     auto metadata = std::make_shared<AdmMetadata>();
@@ -77,6 +79,7 @@ std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timelin
     metadata->selected_programme = bound.programme;
     metadata->explicit_version = document.explicit_version;
     if (!document.axml.empty()) {
+        metadata->xml_carrier = AdmXmlCarrier::axml;
         metadata->axml = std::shared_ptr<const std::string>(bound.document, &document.axml);
     }
     metadata->programmes = programme_infos(document);
@@ -101,7 +104,7 @@ std::shared_ptr<const AdmMetadata> make_metadata(const CompiledTimeline& timelin
         element.uid = item.uid;
         if (item.track) {
             element.physical_track = item.track->track_index;
-            element.chna_row = item.track->row;
+            if (report_chna_rows) element.chna_row = item.track->row;
         }
         metadata->elements.push_back(std::move(element));
     }
@@ -201,13 +204,26 @@ std::uint32_t frame_capacity(const PcmFormat& format, const AdmReaderLimits& lim
         std::min<std::size_t>(capacity, std::numeric_limits<std::uint32_t>::max()));
 }
 
-ParsedDocument read_document(Bw64Source& input, const AdmReaderLimits& limits,
+AdmXmlCarrier select_carrier(const Bw64Source& input, AdmXmlCarrier requested, const SourceName& source) {
+    using enum AdmXmlCarrier;
+    if (requested == none) {
+        if (input.axml()) return axml;
+        if (input.has_bxml()) return bxml;
+        return input.has_sxml() ? sxml : none;
+    }
+    if (requested != axml && requested != bxml && requested != sxml)
+        fail(AdmErrorKind::invalid_argument, AdmStage::container, source, "invalid file XML carrier");
+    if ((requested == axml && !input.axml()) || (requested == bxml && !input.has_bxml()) ||
+        (requested == sxml && !input.has_sxml()))
+        fail(AdmErrorKind::unsupported, AdmStage::container, source, "requested XML carrier is absent");
+    return requested;
+}
+
+ParsedDocument read_document(Bw64Source& input, AdmXmlCarrier carrier, const AdmReaderLimits& limits,
                             const SourceName& source) {
     auto axml = input.take_axml();
-    if (!axml && (input.has_bxml() || input.has_sxml())) {
-        fail(AdmErrorKind::unsupported, AdmStage::container, source,
-             "ADM input uses an alternative XML carrier without AXML");
-    }
+    if (carrier == AdmXmlCarrier::bxml)
+        axml = with_container(source, [&] { return input.read_bxml(); });
     if (axml && axml->empty()) {
         fail(AdmErrorKind::invalid_data, AdmStage::xml, source, "ADM AXML chunk is empty");
     }
@@ -231,7 +247,7 @@ ParsedDocument read_document(Bw64Source& input, const AdmReaderLimits& limits,
 CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
                                   const SourceName& source) {
     const auto& limits = options.limits;
-    auto document = std::make_shared<const ParsedDocument>(read_document(input, limits, source));
+    auto document = std::make_shared<const ParsedDocument>(read_document(input, options.xml_carrier, limits, source));
     auto presentation = with_binding(AdmStage::binding, source, [&] {
         return compile_presentation(std::move(document), input.format(),
                                     std::move(options.programme_id), {limits.max_binding_work},
@@ -243,6 +259,174 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
                                  limits.max_endpoint_checks, limits.max_frame_metadata_bytes});
     });
 }
+
+template<class Operation>
+auto with_serial_xml(Bw64Source& input, const SourceName& source, const SxmlEntry& entry, Operation operation) {
+    const auto xml = with_container(source, [&] { return input.read_xml(entry); });
+    try {
+        return operation(xml);
+    } catch (const AdmReaderError& failure) {
+        auto detail = failure.diagnostic();
+        detail.source = source;
+        if (detail.byte_offset && !input.sxml_compressed()) *detail.byte_offset += entry.offset;
+        else detail.byte_offset = entry.offset;
+        throw AdmReaderError(std::move(detail));
+    }
+}
+
+// A file is one continuous programme. The scan establishes its duration,
+// signal bindings and decorrelation requirements before a renderer opens.
+// Keep the index and one active reader, never the entire XML sequence.
+class SerialFile {
+    struct Start {
+        std::uint64_t sample{};
+        std::size_t entry{};
+    };
+    struct Restart {
+        std::uint64_t usable_from;
+        Start begin;
+    };
+    struct Cursor {
+        std::unique_ptr<AdmSerialReader> reader;
+        std::size_t next{};
+        std::uint64_t end{};
+        std::shared_ptr<const AdmMetadata> snapshot;
+    };
+public:
+    SerialFile(Bw64Source& input, const SourceName& source, AdmReaderOptions options)
+        : input_(input), source_(source), options_(std::move(options)),
+          entries_(with_container(source_, [&] { return input_.index_sxml(); })) {
+        auto scan = begin(options_.epoch);
+        Start previous_full;
+        while (scan.next < entries_.size()) {
+            const Start here{scan.end, scan.next};
+            const auto type = advance(scan);
+            if (type != AdmSerialFrameType::intermediate && type != AdmSerialFrameType::divided) {
+                const auto replay = SerialDelivery::replay(*scan.reader);
+                if (replay != SerialDelivery::Replay::keep)
+                    restarts_.push_back({here.sample, replay == SerialDelivery::Replay::here ? here : previous_full});
+                previous_full = here;
+            }
+            const auto info = scan.reader->metadata();
+            // The opening binding is the identity contract for the file.
+            // Drop its alias to the full XML graph once the scan moves on.
+            if (!first_) {
+                first_.emplace(*info);
+                first_->axml.reset();
+            }
+            diffuse_ |= info->diffuse;
+            SerialDelivery::skip(*scan.reader, scan.reader->remaining());
+        }
+        seek(0, options_.epoch);
+    }
+
+    const auto& snapshot() const noexcept { return cursor_.snapshot; }
+
+    void seek(std::uint64_t position, std::uint64_t epoch) {
+        // At a trimmed EOF keep the last readable snapshot. A restart
+        // can require a preceding full frame to initialise motion.
+        const auto target = position && position == first_->readable_frames ? position - 1 : position;
+        const auto after = std::ranges::upper_bound(restarts_, target, {}, &Restart::usable_from);
+        auto candidate = begin(epoch);
+        if (after != restarts_.begin()) {
+            const auto& start = std::prev(after)->begin;
+            candidate.next = start.entry;
+            candidate.end = start.sample;
+        }
+        do {
+            advance(candidate);
+            const auto start = candidate.end - candidate.reader->remaining();
+            SerialDelivery::skip(*candidate.reader, static_cast<std::uint32_t>(
+                std::min(position, candidate.end) - start));
+        } while (candidate.end <= target && candidate.next < entries_.size());
+        capture(candidate);
+        with_container(source_, [&] { input_.seek(position); });
+        cursor_ = std::move(candidate);
+    }
+
+    void prepare(std::uint64_t position, std::uint64_t epoch) {
+        if (!cursor_.reader) seek(position, epoch);
+        if (!cursor_.reader->remaining()) {
+            try {
+                advance(cursor_);
+                capture(cursor_);
+            } catch (...) {
+                // A failed document invalidates serial history. Rebuild
+                // from the committed position if the caller retries.
+                cursor_ = {};
+                throw;
+            }
+        }
+    }
+
+    PlannedFrame plan(std::uint64_t position, std::uint32_t frames) const {
+        return SerialDelivery::timeline(*cursor_.reader).plan_frame(
+            static_cast<std::int64_t>(position), std::min(frames, cursor_.reader->remaining()));
+    }
+
+    void commit(std::uint32_t frames) noexcept { SerialDelivery::skip(*cursor_.reader, frames); }
+    void undo(const SceneFrame& frame) noexcept { SerialDelivery::undo(*cursor_.reader, frame); }
+
+private:
+    Cursor begin(std::uint64_t epoch) const {
+        AdmSerialOptions options;
+        options.programme_id = options_.programme_id;
+        options.epoch = epoch;
+        options.limits = options_.limits;
+        Cursor cursor;
+        cursor.reader = SerialDelivery::for_file(std::move(options), input_.format(), input_.chna(),
+                                                  options_.complementary_objects);
+        return cursor;
+    }
+
+    [[noreturn]] void reject(const SxmlEntry& entry, AdmErrorKind kind, AdmStage stage, const char* message) const {
+        throw AdmReaderError({kind, stage, message, source_, entry.offset, {}, {}, {}});
+    }
+
+    AdmSerialFrameType advance(Cursor& cursor) {
+        while (cursor.next < entries_.size()) {
+            const auto& entry = entries_[cursor.next++];
+            const auto frame = with_serial_xml(input_, source_, entry, [&](std::string_view xml) {
+                return cursor.reader->push(xml);
+            });
+            if (entry.samples != frame.header.sample_count)
+                reject(entry, AdmErrorKind::invalid_data, AdmStage::timeline, "SXML sample count differs from frame duration");
+            if (frame.status == AdmSerialStatus::partial) continue;
+            if (!entry.samples || frame.header.start_sample != static_cast<std::int64_t>(cursor.end))
+                reject(entry, AdmErrorKind::invalid_data, AdmStage::timeline, "SXML frame is off the file sample clock");
+            if (frame.status != AdmSerialStatus::presented)
+                reject(entry, AdmErrorKind::invalid_data, AdmStage::timeline, "SXML requires a continuous synchronised flow");
+            const auto active = cursor.reader->metadata();
+            if (first_ && (active->selected_programme != first_->selected_programme ||
+                           active->declared_programme_frames != first_->declared_programme_frames ||
+                           active->elements != first_->elements ||
+                           active->complementary_groups != first_->complementary_groups))
+                reject(entry, AdmErrorKind::unsupported, AdmStage::binding, "changing SXML programme or bindings");
+            cursor.end += entry.samples;
+            return frame.header.type;
+        }
+        reject(entries_.back(), AdmErrorKind::invalid_data, AdmStage::timeline, "incomplete divided SXML frame");
+    }
+
+    void capture(Cursor& cursor) const {
+        auto snapshot = std::make_shared<AdmMetadata>(*cursor.reader->metadata());
+        snapshot->xml_carrier = AdmXmlCarrier::sxml;
+        snapshot->xml_compressed = input_.sxml_compressed();
+        snapshot->serial_documents = entries_.size();
+        snapshot->serial_document = cursor.next;
+        snapshot->diffuse = diffuse_;
+        cursor.snapshot = std::move(snapshot);
+    }
+
+    Bw64Source& input_;
+    const SourceName& source_;
+    AdmReaderOptions options_;
+    std::vector<SxmlEntry> entries_;
+    std::vector<Restart> restarts_;
+    bool diffuse_{};
+    std::optional<AdmMetadata> first_;
+    Cursor cursor_;
+};
 
 SignalId adm_signal(const SceneElement& element) {
     if (const auto* object = std::get_if<MonoObject>(&element.content)) {
@@ -260,8 +444,19 @@ struct AdmReader::Impl {
               return Bw64Source(std::forward<Source>(source),
                                 reader_container_limits(options.limits, source_name));
           })), max_frames(frame_capacity(input.format(), options.limits, source_name)),
-          timeline(prepare_timeline(input, options, source_name)),
-          metadata(make_metadata(timeline)), epoch(options.epoch) {
+          epoch(options.epoch) {
+        options.xml_carrier = select_carrier(input, options.xml_carrier, source_name);
+        if (options.xml_carrier == AdmXmlCarrier::sxml) {
+            (void)input.take_axml();
+            serial.emplace(input, source_name, std::move(options));
+            metadata = serial->snapshot();
+        } else {
+            timeline.emplace(prepare_timeline(input, options, source_name));
+            auto info = make_metadata(*timeline);
+            info->xml_carrier = options.xml_carrier;
+            info->xml_compressed = input.bxml_compressed();
+            metadata = std::move(info);
+        }
         for (const auto& element : metadata->elements) {
             tracks.try_emplace(element.signal, element.physical_track);
         }
@@ -270,7 +465,8 @@ struct AdmReader::Impl {
     SourceName source_name;
     Bw64Source input;
     std::uint32_t max_frames;
-    CompiledTimeline timeline;
+    std::optional<CompiledTimeline> timeline;
+    std::optional<SerialFile> serial;
     std::shared_ptr<const AdmMetadata> metadata;
     std::uint64_t epoch;
     std::uint64_t position{};
@@ -279,7 +475,8 @@ struct AdmReader::Impl {
 
     PlannedFrame plan(std::uint32_t frames) const {
         return with_binding(AdmStage::timeline, source_name, [&] {
-            return timeline.plan_frame(static_cast<std::int64_t>(position), frames);
+            if (serial) return serial->plan(position, frames);
+            return timeline->plan_frame(static_cast<std::int64_t>(position), frames);
         });
     }
 
@@ -295,11 +492,36 @@ AdmReaderError::~AdmReaderError() noexcept = default;
 AdmReader::AdmReader(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 AdmReader::~AdmReader() noexcept = default;
 
+// No I/O or allocation on a failed host delivery. The next read realigns PCM.
+void adm_detail::SerialDelivery::undo(AdmReader& reader, const SceneFrame& frame,
+                                      std::shared_ptr<const AdmMetadata> previous) noexcept {
+    auto& state = *reader.impl_;
+    if (state.serial) {
+        state.serial->undo(frame);
+        state.metadata = std::move(previous);
+    }
+    state.position = static_cast<std::uint64_t>(frame.data().info.start_sample);
+}
+
 AdmCatalogue AdmReader::read_catalogue(const std::filesystem::path& path,
-                                       const AdmReaderLimits& limits) {
+                                       const AdmReaderLimits& limits, AdmXmlCarrier xml_carrier) {
     const SourceName source(source_name(path));
     auto input = with_container(source, [&] { return Bw64Source(path, container_limits(limits, source)); });
-    const auto document = read_document(input, limits, source);
+    const auto carrier = select_carrier(input, xml_carrier, source);
+    if (carrier == AdmXmlCarrier::sxml) {
+        const auto entries = with_container(source, [&] { return input.index_sxml(); });
+        AdmSerialOptions options;
+        options.limits = limits;
+        auto reader = SerialDelivery::for_file(std::move(options), input.format(), input.chna(), {});
+        for (const auto& entry : entries) {
+            auto catalogue = with_serial_xml(input, source, entry, [&](std::string_view xml) {
+                return SerialDelivery::catalogue(*reader, xml);
+            });
+            if (catalogue) return std::move(*catalogue);
+        }
+        fail(AdmErrorKind::invalid_data, AdmStage::timeline, source, "incomplete divided SXML frame");
+    }
+    const auto document = read_document(input, carrier, limits, source);
     const auto& format = input.format();
     return {format.sample_rate, format.channels, format.bits_per_sample, format.frame_count,
             programme_infos(document), default_programme_id(document)};
@@ -325,7 +547,12 @@ void AdmReader::seek(std::uint64_t sample, std::uint64_t new_epoch) {
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, impl_->source_name,
              "ADM seek is past readable EOF");
     }
-    impl_->seek_source(sample);
+    if (impl_->serial) {
+        impl_->serial->seek(sample, new_epoch);
+        impl_->metadata = impl_->serial->snapshot();
+    } else {
+        impl_->seek_source(sample);
+    }
     impl_->position = sample;
     impl_->epoch = new_epoch;
 }
@@ -336,11 +563,12 @@ std::shared_ptr<const SceneFrame> AdmReader::read(std::uint32_t max_frames) {
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, state.source_name,
              "ADM read requires positive frame capacity");
     }
-    if (state.position == state.metadata->readable_frames) {
-        return {};
-    }
-
-    auto plan = state.plan(std::min(max_frames, state.max_frames));
+    const auto remaining = state.metadata->readable_frames - state.position;
+    if (!remaining) return {};
+    const auto count = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(std::min(max_frames, state.max_frames), remaining));
+    if (state.serial) state.serial->prepare(state.position, state.epoch);
+    auto plan = state.plan(count);
     const std::size_t channels = state.metadata->channels;
     state.interleaved.resize(std::size_t{plan.sample_count} * channels);
     // A previous read may have consumed PCM before frame construction threw.
@@ -375,6 +603,10 @@ std::shared_ptr<const SceneFrame> AdmReader::read(std::uint32_t max_frames) {
     if (!result) {
         throw std::logic_error("compiled ADM timeline produced an invalid scene frame (FrameError " +
                                std::to_string(static_cast<unsigned>(result.error)) + ")");
+    }
+    if (state.serial) {
+        state.serial->commit(plan.sample_count);
+        state.metadata = state.serial->snapshot();
     }
     state.position += plan.sample_count;
     return std::move(result.frame);

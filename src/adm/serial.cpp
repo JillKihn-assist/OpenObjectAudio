@@ -27,7 +27,7 @@ constexpr std::string_view default_version = "ITU-R_BS.2076-2";
 constexpr unsigned frame_time_version = 2;
 
 [[noreturn]] void fail(AdmErrorKind kind, AdmStage stage, std::string message, XmlLocation where = {}) {
-    AdmDiagnostic diagnostic{kind, stage, std::move(message), std::nullopt, {}, {}, {}, {}};
+    AdmDiagnostic diagnostic{kind, stage, std::move(message), std::nullopt, {}, {}, {}, where.chna_row};
     if (where.line != 0) {
         diagnostic.byte_offset = where.byte;
         diagnostic.xml_line = where.line;
@@ -423,7 +423,9 @@ struct State {
     std::map<std::string, XmlTreeNode> elements; // Keyed, except channels.
     std::map<std::string, Channel> channels;
     std::vector<XmlTreeNode> others; // Unkeyed children of audioFormatExtended.
-    std::vector<Track> transport;
+    // An explicitly empty transport withdraws the tracks. An absent one
+    // permits a BW64 file to supply the mapping for its current UIDs.
+    std::optional<std::vector<Track>> transport;
 
     unsigned version() const {
         // Other spellings are reported when the accumulated document is parsed.
@@ -589,7 +591,8 @@ void extend(Channel& channel, Channel incoming) {
     }
 }
 
-void apply(State& state, Frame& frame, const XmlLimits& limits) {
+void apply(State& state, Frame& frame, const XmlLimits& limits,
+           std::vector<std::string>* programme_order = nullptr) {
     if (frame.afe) {
         XmlTreeNode afe = frame.combined ? std::move(*frame.combined) : *frame.afe;
         frame.combined.reset();
@@ -614,6 +617,8 @@ void apply(State& state, Frame& frame, const XmlLimits& limits) {
             auto id = key(canonical_adm_id(child.local, required(child, attribute), child.where));
             if (!defined.insert(id).second)
                 invalid(child, "duplicate ADM ID " + id);
+            if (programme_order && child.local == "audioProgramme")
+                programme_order->push_back(id);
             if (child.local == "audioChannelFormat") {
                 auto incoming = split_channel(std::move(child), id, state, frame, limits);
                 auto [it, inserted] = state.channels.try_emplace(id, std::move(incoming));
@@ -627,9 +632,10 @@ void apply(State& state, Frame& frame, const XmlLimits& limits) {
         }
     }
     std::set<std::string> expired;
-    for (const auto& track : state.transport)
-        if (track.expired)
-            expired.insert(track.uid);
+    if (state.transport)
+        for (const auto& track : *state.transport)
+            if (track.expired)
+                expired.insert(track.uid);
     if (frame.transport)
         state.transport = std::move(*frame.transport);
     for (const auto& change : frame.header.changes) {
@@ -643,8 +649,9 @@ void apply(State& state, Frame& frame, const XmlLimits& limits) {
     }
     // Keep expiration only for UIDs still referenced by the selected
     // transport, until their definitions are reintroduced.
-    for (auto& track : state.transport)
-        track.expired = expired.contains(track.uid) && !state.elements.contains(track.uid);
+    if (state.transport)
+        for (auto& track : *state.transport)
+            track.expired = expired.contains(track.uid) && !state.elements.contains(track.uid);
 }
 
 std::string escape(std::string_view text, bool attribute) {
@@ -733,7 +740,7 @@ std::string block_id(std::string_view channel, std::size_t index) {
 // are ordered by rtime and renumbered from one; an initialization block
 // becomes a zero-length predecessor of a channel's first block when nothing
 // earlier is known.
-std::string serialize(const State& state, std::size_t limit) {
+std::string serialize(const State& state, std::size_t limit, std::span<const std::string> programme_order = {}) {
     Writer w{{}, limit};
     XmlTreeNode afe;
     afe.uri = adm_uri;
@@ -745,8 +752,12 @@ std::string serialize(const State& state, std::size_t limit) {
     w.start(afe, {}, attributes);
     for (const auto& node : state.others)
         w.element(node, adm_uri);
+    for (const auto& id : programme_order)
+        if (const auto it = state.elements.find(id); it != state.elements.end())
+            w.element(it->second, adm_uri);
     for (const auto& [id, node] : state.elements)
-        w.element(node, adm_uri);
+        if (programme_order.empty() || !id.starts_with("APR_"))
+            w.element(node, adm_uri);
     for (const auto& [id, channel] : state.channels) {
         XmlTreeNode node = channel.shell;
         std::vector<XmlTreeNode> blocks;
@@ -775,15 +786,37 @@ std::string child_text(const XmlTreeNode& node, std::string_view local) {
     return {};
 }
 
-std::vector<ChnaEntry> chna(const State& state, const XmlTreeNode& root) {
+using FileTracks = std::map<std::string, ChnaEntry>;
+
+std::vector<ChnaEntry> chna(const State& state, const XmlTreeNode& root, const FileTracks& file_tracks) {
     std::vector<ChnaEntry> rows;
-    for (const auto& [track, uid, expired] : state.transport) {
+    if (!state.transport) {
+        // A file can carry assets for other intervals. Merging the complete
+        // CHNA would also recreate UIDs that expired in an earlier update.
+        for (auto it = state.elements.lower_bound("ATU_");
+             it != state.elements.end() && it->first.starts_with("ATU_"); ++it)
+            if (const auto match = file_tracks.find(it->first); match != file_tracks.end())
+                rows.push_back(match->second);
+        return rows;
+    }
+    for (const auto& [track, uid, expired] : *state.transport) {
         if (expired)
             continue;
         const auto found = state.elements.find(uid);
         if (found == state.elements.end())
             throw XmlError(XmlErrorKind::invalid, root.where,
                            "transport references " + uid + " without an audioTrackUID");
+        if (!file_tracks.empty()) {
+            const auto match = file_tracks.find(uid);
+            if (match == file_tracks.end())
+                fail(AdmErrorKind::invalid_data, AdmStage::binding, "transport UID missing from CHNA: " + uid);
+            if (match->second.track_index != track)
+                fail(AdmErrorKind::invalid_data, AdmStage::binding, "transport track conflicts with CHNA: " + uid,
+                     {.chna_row = match->second.row});
+            // parse_document merges and checks the track and pack references.
+            rows.push_back(match->second);
+            continue;
+        }
         ChnaEntry row;
         row.track_index = track;
         row.uid = uid;
@@ -977,6 +1010,11 @@ struct AdmSerialReader::Impl {
     AdmSerialOptions options;
     XmlLimits xml_limits;
     std::uint32_t max_frames;
+    std::optional<PcmFormat> file_format;
+    SerialDelivery::Replay replay = SerialDelivery::Replay::keep;
+    bool can_prime{};
+    FileTracks file_tracks;
+    std::vector<std::string> complementary;
 
     // Continuous metadata, present while locked.
     std::optional<State> state;
@@ -1050,26 +1088,36 @@ struct AdmSerialReader::Impl {
         tracks.clear();
     }
 
-    void compile(bool rebuild, const State* previous, const ExactSeconds& programme_start, std::uint64_t start,
+    // Accumulated XML positions refer to the serialised snapshot. Only
+    // actual CHNA indices identify locations in the source file.
+    XmlLocation source_location(const XmlLocation& where) const {
+        return {.chna_row = file_tracks.empty() ? std::nullopt : where.chna_row};
+    }
+
+    ParsedDocument parse_snapshot(const State& snapshot, std::span<const ChnaEntry> rows,
+                                  std::span<const std::string> programme_order = {}) const {
+        auto axml = serialize(snapshot, options.limits.max_axml_bytes, programme_order);
+        try {
+            return parse_document(std::move(axml), rows, xml_limits);
+        } catch (const XmlError& error) {
+            fail(public_kind(error.kind), AdmStage::xml,
+                 std::string("accumulated S-ADM metadata: ") + error.what(), source_location(error.where));
+        }
+    }
+
+    void compile(bool rebuild, bool full, const State* previous, const ExactSeconds& programme_start, std::uint64_t start,
                  std::uint32_t count, const XmlTreeNode& root) {
         const auto& limits = options.limits;
-        const PcmFormat pcm{options.sample_rate, options.channels, 32, start + count, true, 0};
+        const auto pcm = file_format.value_or(PcmFormat{options.sample_rate, options.channels, 32, start + count, true});
+        const auto rows = rebuild ? chna(*state, root, file_tracks) : std::vector<ChnaEntry>{};
         const auto bind = [&](bool parse) {
-            if (parse) {
-                auto axml = serialize(*state, limits.max_axml_bytes);
-                auto rows = chna(*state, root);
-                try {
-                    document = std::make_shared<const ParsedDocument>(
-                        parse_document(std::move(axml), rows, xml_limits));
-                } catch (const XmlError& error) {
-                    fail(public_kind(error.kind), AdmStage::xml,
-                         std::string("accumulated S-ADM metadata: ") + error.what());
-                }
-            }
+            if (parse)
+                document = std::make_shared<const ParsedDocument>(parse_snapshot(*state, rows));
             try {
-                return compile_presentation(document, pcm, options.programme_id, {limits.max_binding_work});
+                return compile_presentation(document, pcm, options.programme_id, {limits.max_binding_work},
+                                            complementary);
             } catch (const BindingError& error) {
-                fail(public_kind(error.kind), AdmStage::binding, error.what());
+                fail(public_kind(error.kind), AdmStage::binding, error.what(), source_location(error.where));
             }
         };
         // Bind on the programme clock first. The same channel ID can have
@@ -1082,13 +1130,27 @@ struct AdmSerialReader::Impl {
             presentation = bind(true);
             clocks = channel_clocks(presentation);
         }
+        replay = SerialDelivery::Replay::keep;
         if (rebuild) {
             const ExactSeconds position(start, options.sample_rate);
+            const auto no_initial = [](const State& s) {
+                return std::ranges::none_of(s.channels, [](const auto& pair) { return pair.second.initial.has_value(); });
+            };
+            const bool self_contained = file_format && full && no_initial(*state);
             // Resolve actual channel users with the same binding as file ADM.
             // If history changes the document, bind the retained snapshot.
             const bool changed = previous &&
                 carry_predecessors(*state, *previous, clocks, channel_clocks(timeline->presentation()),
                                     position, xml_limits);
+            if (file_format && full) {
+                // History can only change channel.initial. A prior full frame
+                // without authored initialisers can prime this one once every
+                // carried initialiser has expired. An intervening metadata
+                // update or divided frame breaks that guarantee.
+                if (!changed) replay = SerialDelivery::Replay::here;
+                else if (can_prime && no_initial(*previous)) replay = SerialDelivery::Replay::previous_full;
+            }
+            can_prime = self_contained;
             if (prune(*state, clocks, position, xml_limits) || changed)
                 presentation = bind(true);
         }
@@ -1097,26 +1159,28 @@ struct AdmSerialReader::Impl {
                                         {limits.max_compiled_blocks, limits.max_compiled_items,
                                          limits.max_endpoint_checks, limits.max_frame_metadata_bytes});
         } catch (const BindingError& error) {
-            fail(public_kind(error.kind), AdmStage::timeline, error.what());
+            fail(public_kind(error.kind), AdmStage::timeline, error.what(), source_location(error.where));
         }
         // The timeline and its metadata now own this interval. Keep only
         // what a following update can still reach before merging its blocks.
         prune(*state, clocks, ExactSeconds(start + count, options.sample_rate), xml_limits);
-        metadata = make_metadata(*timeline);
+        auto snapshot = make_metadata(*timeline, !file_format || !file_tracks.empty());
+        snapshot->xml_carrier = AdmXmlCarrier::serial;
+        metadata = std::move(snapshot);
         tracks.clear();
         for (const auto& element : metadata->elements)
             tracks.try_emplace(element.signal, element.physical_track);
     }
 
-    AdmSerialFrame push(std::string_view text) {
+    AdmSerialFrame push(std::string_view text, AdmCatalogue* catalogue = nullptr) {
         try {
-            return apply_frame(text);
+            return apply_frame(text, catalogue);
         } catch (const XmlError& error) {
             fail(public_kind(error.kind), AdmStage::xml, error.what(), error.where);
         }
     }
 
-    AdmSerialFrame apply_frame(std::string_view text) {
+    AdmSerialFrame apply_frame(std::string_view text, AdmCatalogue* catalogue) {
         const auto root = read_xml_tree(text, xml_limits);
         auto frame = read_frame(root, xml_limits, options);
         const auto& header = frame.header;
@@ -1128,6 +1192,8 @@ struct AdmSerialReader::Impl {
         // Dropping a pending frame breaks continuity even if the next
         // counter and start happen to follow the last completed frame.
         const bool same_frame = pending_flow && pending->counter == header.counter;
+        if (file_format && pending && !same_frame)
+            fail(AdmErrorKind::invalid_data, AdmStage::timeline, "incomplete divided frame in SXML", root.where);
         frame.contiguous = same_frame ? pending->contiguous :
             !pending && same_flow && *counter + 1 == header.counter && end == frame.start;
         if (header.type == AdmSerialFrameType::divided) {
@@ -1135,19 +1201,19 @@ struct AdmSerialReader::Impl {
                 invalid(root, "divided frame chunk after the frame's last chunk");
             if (!same_frame && !frame.contiguous)
                 forget_chunks();
-            return apply_chunk(root, frame, text.size());
+            return apply_chunk(root, frame, text.size(), catalogue);
         }
         if (same_frame)
             invalid(root, "a divided frame cannot end with another frame type");
         // Another frame type ends the flow's chunk sequence.
         forget_chunks();
-        return present(root, frame, frame.header.type != AdmSerialFrameType::intermediate);
+        return present(root, frame, frame.header.type != AdmSerialFrameType::intermediate, catalogue);
     }
 
     // A chunk of a divided frame. Chunks of one frame share its counter,
     // flow, times and numMetadataChunks and arrive in index order; the last
     // index holds the dynamic metadata and ends the frame.
-    AdmSerialFrame apply_chunk(const XmlTreeNode& root, Frame& frame, std::size_t bytes) {
+    AdmSerialFrame apply_chunk(const XmlTreeNode& root, Frame& frame, std::size_t bytes, AdmCatalogue* catalogue) {
         const auto& header = frame.header;
         if (chunk_count && chunk_count != header.chunk_count)
             invalid(root, "numMetadataChunks changes within a flow");
@@ -1213,7 +1279,7 @@ struct AdmSerialReader::Impl {
         if (!all && !(state && frame.contiguous)) {
             frame.transport.reset();
             frame.afe = nullptr;
-            return present(root, frame, false);
+            return present(root, frame, false, catalogue);
         }
         XmlTreeNode shell;
         shell.uri = adm_uri;
@@ -1253,20 +1319,32 @@ struct AdmSerialReader::Impl {
             if (!part_transport)
                 part_transport = state->transport;
         }
-        if (!part_transport)
-            invalid(root, "divided frames lack a transportTrackFormat");
         frame.transport = part_transport;
         frame.afe = &shell;
         frame.combined = std::move(combined);
-        return present(root, frame, true);
+        return present(root, frame, true, catalogue);
     }
 
-    AdmSerialFrame present(const XmlTreeNode& root, Frame& frame, bool complete) {
+    AdmSerialFrame present(const XmlTreeNode& root, Frame& frame, bool complete, AdmCatalogue* catalogue) {
         const auto& header = frame.header;
         const bool same_flow = counter && flow == header.flow_id;
         const bool continuous = state && frame.contiguous;
-        if (complete && !frame.transport)
+        if (complete && !frame.transport && file_tracks.empty())
             invalid(root, "a complete frame lacks a transportTrackFormat");
+        if (catalogue) {
+            if (!complete)
+                fail(AdmErrorKind::invalid_data, AdmStage::timeline, "incomplete initial SXML frame", root.where);
+            State initial;
+            std::vector<std::string> order;
+            apply(initial, frame, xml_limits, &order);
+            // The first frame supplies the origin, independent of which
+            // programme a host might subsequently select.
+            localise(initial, frame.start, {});
+            const auto parsed = parse_snapshot(initial, chna(initial, root, file_tracks), order);
+            *catalogue = {file_format->sample_rate, file_format->channels, file_format->bits_per_sample,
+                          file_format->frame_count, programme_infos(parsed), default_programme_id(parsed)};
+            return {header, AdmSerialStatus::presented, epoch};
+        }
         const bool rebuild = complete || frame.afe || frame.transport || !header.changes.empty();
         std::optional<State> previous;
         if (complete) {
@@ -1299,7 +1377,8 @@ struct AdmSerialReader::Impl {
         result.header.sample_count = count;
         if (state) {
             const auto* history = previous && programme_start == origin ? &*previous : nullptr;
-            compile(rebuild, history, programme_start, static_cast<std::uint64_t>(start), count, root);
+            const bool full = complete && header.type != AdmSerialFrameType::divided;
+            compile(rebuild, full, history, programme_start, static_cast<std::uint64_t>(start), count, root);
             result.status = continuous || !pushed ? AdmSerialStatus::presented : AdmSerialStatus::resynchronised;
             waiting = false;
         } else {
@@ -1387,6 +1466,27 @@ std::unique_ptr<AdmSerialReader> AdmSerialReader::create(AdmSerialOptions option
     return std::unique_ptr<AdmSerialReader>(new AdmSerialReader(std::make_unique<Impl>(std::move(options))));
 }
 
+std::unique_ptr<AdmSerialReader> adm_detail::SerialDelivery::for_file(AdmSerialOptions options, PcmFormat format,
+                                                                     std::span<const ChnaEntry> chna,
+                                                                     std::vector<std::string> complementary) {
+    options.sample_rate = format.sample_rate;
+    options.channels = format.channels;
+    auto reader = AdmSerialReader::create(std::move(options));
+    auto& impl = *reader->impl_;
+    impl.file_format = format;
+    impl.complementary = std::move(complementary);
+    for (const auto& row : chna)
+        impl.file_tracks.emplace(key(row.uid), row);
+    return reader;
+}
+
+std::optional<AdmCatalogue> adm_detail::SerialDelivery::catalogue(AdmSerialReader& reader, std::string_view xml) {
+    AdmCatalogue result;
+    if (reader.impl_->push(xml, &result).status == AdmSerialStatus::partial)
+        return std::nullopt;
+    return result;
+}
+
 AdmSerialFrame AdmSerialReader::push(std::string_view frame) {
     auto& state = *impl_;
     if (state.consumed != state.sample_count)
@@ -1401,6 +1501,18 @@ AdmSerialFrame AdmSerialReader::push(std::string_view frame) {
 
 std::shared_ptr<const SceneFrame> AdmSerialReader::read(const float* interleaved, std::uint32_t max_frames) {
     return impl_->read(interleaved, max_frames);
+}
+
+const adm_detail::CompiledTimeline& adm_detail::SerialDelivery::timeline(const AdmSerialReader& reader) noexcept {
+    return *reader.impl_->timeline;
+}
+
+adm_detail::SerialDelivery::Replay adm_detail::SerialDelivery::replay(const AdmSerialReader& reader) noexcept {
+    return reader.impl_->replay;
+}
+
+void adm_detail::SerialDelivery::skip(AdmSerialReader& reader, std::uint32_t frames) noexcept {
+    reader.impl_->consumed += frames;
 }
 
 void adm_detail::SerialDelivery::undo(AdmSerialReader& reader, const SceneFrame& frame) noexcept {
