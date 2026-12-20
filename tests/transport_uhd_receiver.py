@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline Type IV reception with bitstream-decoders and Amlogic. See docs/TRANSPORT_API.md."""
+"""Offline Type IV reception with bitstream-decoders, Amlogic and optional Media3."""
 import argparse
 from array import array
 from collections import Counter
@@ -8,6 +8,7 @@ from hashlib import sha256
 from io import BytesIO
 from itertools import zip_longest
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -15,7 +16,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from verify_dts_transport import cases
+from verify_dts_transport import ADAPTERS, PINS as REFERENCE_PINS, cases, mp4, packets, pcm_track
 
 
 PINS = {
@@ -47,6 +48,19 @@ def build(refs, root, cc):
     adapter = Path(__file__).resolve().with_suffix('.c')
     subprocess.run([cc, '-std=c11', '-I', root, adapter, '-o', root / 'scanner'], check=True)
     return root / 'receiver', root / 'scanner'
+
+
+def build_media3(refs, root, android_jar):
+    paths = [root, android_jar]
+    for name, digest in REFERENCE_PINS.items():
+        if name.startswith('media3/'):
+            path = refs / name
+            if sha256(path.read_bytes()).hexdigest() != digest:
+                raise ValueError(f'{name}: expected SHA-256 {digest}')
+            paths.append(path)
+    cp = os.pathsep.join(map(str, paths))
+    subprocess.run(['javac', '-cp', cp, '-d', root, ADAPTERS / 'Media3Receiver.java'], check=True)
+    return ['java', '-Djava.awt.headless=true', '-Xmx32m', '-cp', cp, 'Media3Receiver']
 
 
 def read_native(result):
@@ -109,6 +123,111 @@ def scan(scanner, wire, period, subtype):
     return tuple(chunks)
 
 
+def stream_chunks(scanner, wire, first):
+    result = BytesIO(subprocess.check_output([scanner, 'stream-fefe', str(first)], input=wire))
+    while header := result.read(6):
+        start, size = struct.unpack('<IH', header)
+        yield start, result.read(size)
+
+
+def stream(scanner, wire, origin=0):
+    # 8 bytes of preamble plus 12 bytes of FEFE header before each chunk.
+    return [(origin + start - 20, data) for start, data in stream_chunks(scanner, wire, 2)]
+
+
+def check_frame_split(scanner, wire, lanes, bursts, totals):
+    # One interleaved frame first. The period is a multiple of 512, so
+    # subsequent writes split every burst at the same relative position.
+    received = list(stream_chunks(scanner, wire, 2 * lanes))
+    if len(received) != len(bursts):
+        raise AssertionError('HAL burst count changed with the first read size')
+    for (start, data), (pa, expected) in zip(received, bursts):
+        if (start, data) == (pa + 20, expected):
+            totals.update(amlogic_frame_split_chunks=1)
+            continue
+        # With a partial wrapper the pinned HAL can read Pd bytes starting at
+        # the length word itself. Identify this case by both cursor and bytes.
+        length = int.from_bytes(wire[pa + 6:pa + 8], 'little')
+        words = array('H', wire[pa + 6:pa + 6 + length + length % 2])
+        words.byteswap()
+        if lanes != 8 or start != pa + 6 or data != words.tobytes()[:length]:
+            raise AssertionError(f'unexpected HAL read at {start} after a {lanes}-lane frame')
+        totals.update(amlogic_frame_split_pd_reads=1)
+
+
+def check_packets(bursts, byte_rate, wire_bytes, count, timeline):
+    # Measure intervals between observed Pa positions, including all stuffing.
+    base, records = timeline
+    starts = [Fraction(pa, byte_rate) for pa, _ in bursts[::count]] + [Fraction(wire_bytes, byte_rate)]
+    if len(starts) != len(records) + 1:
+        raise AssertionError('unexpected number of received sequences')
+    for i, record in enumerate(records):
+        digest = sha256()
+        for _, data in bursts[i * count:(i + 1) * count]:
+            digest.update(data)
+        if (starts[i], starts[i + 1] - starts[i], 'SHA256:' + digest.hexdigest()) != (
+                base * record['pts'], base * record['duration'], record['data_hash']):
+            raise AssertionError(f'FEFE sequence {i} differs from FFprobe')
+
+
+def check_media3(media3, scanner, wire, bursts, byte_rate, count, timeline, totals):
+    base, records = timeline
+    # First run with a single time origin, then timestamp only first bursts
+    # using their Pa offset and MBControl index. Neither run joins fragments.
+    segments = [(bursts, 0, len(records)), (bursts, 0, len(records))]
+    if count > 1:
+        # Interrupt the last burst of AU 6 two bytes into its audio chunk.
+        # Restart in stuffing, 30 bytes before the final (orphan) chunk of
+        # predictive AU 9. The reader has to find sync AU 10 itself.
+        end = bursts[7 * count - 1][0] + 22
+        start = bursts[10 * count - 1][0] - 30
+        prefix = stream(scanner, wire[:end])
+        suffix = stream(scanner, wire[start:], start)
+        if prefix != bursts[:7 * count - 1] or suffix != bursts[10 * count - 1:]:
+            raise AssertionError('HAL emitted a partial chunk or missed a burst on restart')
+        segments += [(prefix, 0, 6), (suffix, 10, len(records))]
+
+    source = bytearray(struct.pack('>I', len(segments)))
+    expected = []
+    for segment, (chunks, first, stop) in enumerate(segments):
+        source.extend(struct.pack('>I', len(chunks)))
+        for pa, data in chunks:
+            anchor = pa == 0 if segment == 0 else (wire[pa + 9] & 0x1c) == 0
+            time_us = pa * 1000000 // byte_rate if anchor else -1
+            source.extend(struct.pack('>qH', time_us, len(data)) + data)
+        for i in range(first, stop):
+            packet = records[i]
+            # The callback must follow consumption of the AU's last chunk.
+            last = (i - first + 1) * count - 1 + int(segment == 3)
+            expected.append((segment, last, int(base * packet['pts'] * 1000000),
+                             int('K' in packet['flags']), packet['size'], packet['data_hash']))
+
+    rows = subprocess.check_output(media3, input=source).decode().splitlines()
+    if len(rows) != len(expected):
+        raise AssertionError(f'Media3 emitted {len(rows)} of {len(expected)} samples')
+    previous = None
+    for i, (row, (segment, chunk, time_us, key, size, digest)) in enumerate(zip(rows, expected)):
+        group, last, timestamp, flag, length, value = row.split()
+        if (int(group), int(last), int(flag), length, 'SHA256:' + value) != (segment, chunk, key, size, digest):
+            raise AssertionError(f'Media3 sample differs at segment {segment} chunk {chunk}')
+        timestamp = int(timestamp)
+        if segment == 0:
+            # Without further timestamps, only sync headers provide a duration.
+            if previous is not None and 'K' in records[i - 1]['flags']:
+                if timestamp - previous != int(base * records[i - 1]['duration'] * 1000000):
+                    raise AssertionError(f'Media3 sync duration differs at AU {i - 1}')
+                totals.update(media3_sync_intervals=1)
+            previous = timestamp
+            totals.update(media3_origin_only_aus=1, media3_pts_differences=int(timestamp != time_us))
+        elif timestamp != time_us:
+            raise AssertionError(f'Media3 carrier timestamp {timestamp} differs from FFprobe {time_us}')
+        elif segment == 1:
+            totals.update(media3_timed_aus=1)
+        elif segment == 3:
+            totals.update(media3_resumed_aus=1)
+    totals.update(media3_restarts=int(count > 1))
+
+
 def reference(samples, period, count, delay, fefe):
     """Build complete periods from source AUs, their duration and the requested mode."""
     # IEC 61937-5 AMD1 tables 6 and 7. Periods here are in bytes.
@@ -138,7 +257,7 @@ def reference(samples, period, count, delay, fefe):
 
 
 def verify_uhd(scanner, result, wire, track, byte_rate, mode, totals, label):
-    count, delay, fefe = mode
+    lanes, count, delay, fefe = mode
     duration = Fraction(track.ticks, track.clock)
     period = int(duration * byte_rate / count)
     expected, fragments = reference(track.samples, period, count, delay, fefe)
@@ -163,6 +282,13 @@ def verify_uhd(scanner, result, wire, track, byte_rate, mode, totals, label):
             raise AssertionError(f'{label}: Amlogic returned different audio chunks')
     totals.update(amlogic_payloads=len(eligible), amlogic_skipped_chunks=len(fragments) - len(eligible),
                   amlogic_whole_aus=len(eligible) if count == 1 else 0)
+    if len(eligible) == len(fragments):
+        bursts = stream(scanner, wire)
+        if bursts != [(i * period, data) for i, data in enumerate(fragments)]:
+            raise AssertionError(f'{label}: continuous Amlogic scan differs')
+        totals.update(amlogic_stream_chunks=len(bursts))
+        check_frame_split(scanner, wire, lanes, bursts, totals)
+        return bursts
 
 
 def modes_for(name, modes):
@@ -178,11 +304,18 @@ def modes_for(name, modes):
 
 def verify(args, root):
     receiver, scanner = build(args.refs, root, args.cc)
+    media3 = build_media3(args.refs, root, args.android_jar) if args.android_jar else None
     subprocess.run([args.fixture, root], check=True)
     stats = {}
     for name, track, clock, modes in cases(root):
         src = root / f'{name}.es'
         src.write_bytes(b''.join(track.samples))
+        timeline = None
+        if (args.ffprobe or media3) and track.fourcc in (b'dtsx', b'dtsy'):
+            container = root / f'{name}.mp4'
+            container.write_bytes(mp4(pcm_track(), track, fragmented=name in ('ace', '192000-pbr'),
+                                      fragment_size=2)[0])
+            timeline = packets(args.ffprobe or 'ffprobe', container)
         for lanes, count, delay, fefe in modes_for(name, modes):
             suffix = '-fefe' if fefe else ''
             fmt = 'dts-hd' if lanes == 8 else 'dts-hd-2ch'
@@ -205,7 +338,14 @@ def verify(args, root):
             totals = Counter(configs=1, aus=len(track.samples), carrier_bytes=len(wire),
                              native_frames=len(native), native_oversize=oversize)
             if delay:
-                verify_uhd(scanner, result, wire, track, 2 * lanes * rate, (count, delay, fefe), totals, dst.name)
+                byte_rate = 2 * lanes * rate
+                mode = lanes, count, delay, fefe
+                bursts = verify_uhd(scanner, result, wire, track, byte_rate, mode, totals, dst.name)
+                if timeline and bursts:
+                    check_packets(bursts, byte_rate, len(wire), count, timeline)
+                    totals.update(ffprobe_aus=len(timeline[1]))
+                    if media3 and name == 'ace':
+                        check_media3(media3, scanner, wire, bursts, byte_rate, count, timeline, totals)
                 if totals['amlogic_skipped_chunks']:
                     suffix += '-large'
             else:
@@ -224,5 +364,8 @@ if __name__ == '__main__':
     parser.add_argument('fixture', type=Path, help='ooa_dts_host_fixture executable')
     parser.add_argument('--refs', type=Path, required=True, help='three pinned receiver source files')
     parser.add_argument('--cc', default='cc', help='C11 compiler')
+    parser.add_argument('--ffprobe', help='compare the continuous FEFE capture to FFprobe MP4 packets')
+    parser.add_argument('--android-jar', type=Path,
+                        help='also run Media3 DtsReader with refs/media3/ and FFprobe')
     with tempfile.TemporaryDirectory() as directory:
         verify(parser.parse_args(), Path(directory))

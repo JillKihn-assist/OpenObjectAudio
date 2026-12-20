@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Run the pinned Amlogic frame scanner and input conversion on one period at a time.
+// Run the pinned Amlogic frame scanner and input conversion on offline carriers.
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,21 +46,67 @@ static void ring_buffer_read(struct ring_buffer *b, unsigned char *dst, int n) {
     memcpy(dst, b->rd - n, n);
 }
 
+static int read_frame(dtsx_dec_t *dtsx_dec) {
+    struct ring_buffer *input_rbuffer = &dtsx_dec->input_ring_buf;
+    int frame_size;
+#include "aml_read.inc"
+    return frame_size;
+}
+
+// No period or fragment count is supplied. After the initial split, feed
+// 512-byte writes to a single scanner.
+static int stream_fefe(unsigned char *data, unsigned short *words, int first) {
+    if (first < 2 || first > 512 || first % 2) return 2;
+    dtsx_dec_t dec = {.is_iec61937 = true, .inbuf = (unsigned char *)words,
+                      .input_ring_buf = {data, data, data, 2 * MAX_DTS_FRAME_LENGTH}};
+    struct ring_buffer *b = &dec.input_ring_buf;
+    unsigned base = 0;
+    for (int step = first; ; step = 512) {
+        int n = (int)fread(b->wr, 1, step, stdin);
+        if (!n) return ferror(stdin) || fflush(stdout);
+        b->wr += n;
+        dec.remain_size += n;
+        int size;
+        while ((size = read_frame(&dec)) > 0) {
+            if (dec.frame_info.dts_type4_subtype != DTS_TYPE_IV_SUB_TYPE_DTS_UHD) return 2;
+            // The HAL read cursor is just past the last complete carrier word.
+            unsigned start = base + (unsigned)(b->rd - data) - (size + size % 2);
+            for (int i = 0; i < 4; ++i) putchar((start >> (8 * i)) & 255);
+            putchar(size & 255);
+            putchar(size >> 8);
+            if (fwrite(words, 1, size, stdout) != (size_t)size) return 1;
+            // After an odd chunk the scanner trails the read cursor by
+            // one byte. Wait for another header before scanning that tail.
+            if (dec.remain_size < IEC61937_HEADER_LENGTH) break;
+        }
+        // Keep the scanner's position, including an odd chunk's extra byte.
+        // Slide the unread data instead of emulating Android ring wraparound.
+        if (b->size - (b->wr - data) <= 512) {
+            int drop = dec.frame_info.check_pos;
+            if (drop < 512 || drop > b->rd - data) return 2;
+            b->rd -= drop;
+            b->wr -= drop;
+            memmove(data, data + drop, b->wr - data);
+            dec.frame_info.check_pos -= drop;
+            base += drop;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
 #endif
     unsigned char data[2 * MAX_DTS_FRAME_LENGTH];
     unsigned short words[MAX_DTS_FRAME_LENGTH / 2];
+    if (argc == 3 && !strcmp(argv[1], "stream-fefe"))
+        return stream_fefe(data, words, atoi(argv[2]));
     const int period = argc == 2 ? atoi(argv[1]) : 0;
     if (period < 2048 || period > (int)sizeof(data)) return 2;
     while (fread(data, 1, period, stdin) == (size_t)period) {
         dtsx_dec_t dec = {.is_iec61937 = true, .remain_size = period, .inbuf = (unsigned char *)words,
                           .input_ring_buf = {data, data, data + period, period}};
-        dtsx_dec_t *dtsx_dec = &dec;
-        struct ring_buffer *input_rbuffer = &dec.input_ring_buf;
-        int frame_size;
-#include "aml_read.inc"
+        int frame_size = read_frame(&dec);
         putchar(dec.frame_info.dts_type4_subtype);
         putchar(frame_size & 255);
         putchar(frame_size >> 8);

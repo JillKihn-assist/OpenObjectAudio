@@ -349,7 +349,26 @@ X88 还原的 2,124 个分片均与对应的原始字节相同，其中 128 个�
 
 [X88 输入缓冲](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L1159-L1160)按[单块上限 32,768 字节](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L44)分配。表外另有一个 51,184 字节的 Profile 3 AU，以双通道、单突发 FEFE 封装。65,536 字节载波与参考程序一致，通用解析器和测试程序还原了整个 AU。Rust 专用解包器计入一次 `oversize`，测试程序跳过该块的 X88 扫描，在 `dtsy-fefe-large` 中单列 `amlogic_skipped_chunks=1`。
 
-[C 宿主测试](../tests/transport_host_tests.c)另行检查 FEFE 的最小和最大周期。每段恰好容纳 2,020 或 65,508 个压缩字节时封装成功，AU 增加一个字节后被拒绝，相同输入仍可使用 `raw`。这些容量测试只验证封装器。第三方原生多突发封装与重组、厂商解码和设备直通仍待验证。
+[C 宿主测试](../tests/transport_host_tests.c)另行检查 FEFE 的最小和最大周期。每段恰好容纳 2,020 或 65,508 个压缩字节时封装成功，AU 增加一个字节后被拒绝，相同输入仍可使用 `raw`。这些容量测试只验证封装器。
+
+##### 连续 FEFE 输入与时钟
+
+连续输入测试将首个 16 位字单独送给 X88 扫描器，随后每次最多送入 512 字节，保留扫描状态。扫描器自行寻找前导。[C 适配器](../tests/transport_uhd_receiver.c)用 64 KiB 滑动缓冲区代替 Android 环形缓冲区，从读指针、块长和载波字对齐还原音频块的字节位置。44 组 FEFE 载波的 2,124 个分片与原始字节和位置逐一吻合。测试程序从音频块起点回溯 20 字节得到 Pa，按每 AU 的突发数汇总分片，以相邻序列首个 Pa 或文件末尾划分时间。546 个 AU 的摘要、PTS 和时长与 FFprobe 9.1 读取的普通及分片 MP4 包一致。
+
+**首块大小影响 X88 的提取结果。** 对照组把首块改为一个完整载波帧，后续仍按 512 字节交付。每个周期的字节数都是 512 的整数倍，每个突发都在同一相对位置被切开。双通道首块为 4 字节，1,008 个分片全部吻合。八通道首块为 16 字节，1,116 次读取都从 Pa 后 6 字节的 Pd 位置开始，读取长度为 Pd。该版本的[扫描器](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L397-L454)在可读字节数大于 8 时识别前导，大于 20 时才处理 FEFE 块头。脚本按起点和实际返回字节确认这一差异，单列为 `amlogic_frame_split_pd_reads`。下文的分帧和时钟测试使用首块 2 字节的输入。
+
+Profile 2 的 32 组还将 X88 取出的 1,920 个分片逐个交给 [Media3 DtsReader 1.11.1](https://github.com/androidx/media/blob/1.11.1/libraries/extractor/src/main/java/androidx/media3/extractor/ts/DtsReader.java#L161-L261)。[Java 适配器](../tools/dts_transport/Media3Receiver.java)只传分片和下表指定的时间戳。DtsReader 在每个 AU 的末片返回 `sampleMetadata`。两轮各 512 个 AU 的长度、SHA-256 和同步标记均与 FFprobe 一致，含 384 个跨突发 AU。PTS 由各自的有理数起点向下取整至微秒后比较。
+
+| 传给 `packetStarted` 的时间 | DtsReader 报告的 PTS |
+| --- | --- |
+| 仅首个分片传入 0 | 256 个同步帧到下一预测帧的间隔均为 21,333 µs，与 MP4 包时长取整值一致。512 个起点中有 448 个与 MP4 不同。前四个起点为 0、21,333、21,333、42,666 µs，MP4 为 0、21,333、42,666、64,000 µs。 |
+| 每当 MBControl 的序号为 0，传入该分片的 Pa 字节位置除以载波字节率 | 512 个全部吻合。MBControl 由测试程序读取，时间来自载波。 |
+
+[DtsUtil](https://github.com/androidx/media/blob/1.11.1/libraries/extractor/src/main/java/androidx/media3/extractor/DtsUtil.java#L756-L828)从同步帧读取时长，预测帧返回 `TIME_UNSET`。[DtsReader](https://github.com/androidx/media/blob/1.11.1/libraries/extractor/src/main/java/androidx/media3/extractor/ts/DtsReader.java#L415-L426)将该值对应的时长设为零，下一帧沿用预测帧的起点。
+
+24 组多突发输入另测一次中断。以 0 为首个 AU，测试在 AU 6 末片的音频块内只送入前两个字节，X88 保留未完成的分片。调用 DtsReader 的 `seek()` 并丢弃尚未提交的音频后，新的 X88 扫描从 AU 9 末片前 30 字节开始。DtsReader 收到这段预测帧尾部后自行找到同步帧 AU 10。按首片 Pa 授时，恢复的 144 个 AU 的提交位置、内容、同步标记和 PTS 均吻合。
+
+上述分帧结果限定于 FEFE 携带的 Profile 2 完整声道混音。Profile 3 通用混合的分片汇总仍由测试程序完成。第三方原生 MBControl 解析和多突发封装、厂商解码、设备直通及硬件时序仍待验证。
 
 复现需要 Rust 1.89 或更高版本和 C11 编译器。脚本校验 bitstream-decoders 的两个源文件（LGPL-3.0-or-later）与 Amlogic 的一个源文件（Apache-2.0）的 SHA-256，在临时目录独立编译。SDK 的依赖保持原样。
 
@@ -361,6 +380,15 @@ curl -fsSL "$base/dts/iec61937.rs" -o "$rx/iec61937.rs"
 base=https://raw.githubusercontent.com/BrianCliton/hardware_amlogic_x88pro/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder
 curl -fsSL "$base/aml_dtsx_dec_api.c" -o "$rx/aml_dtsx_dec_api.c"
 python3 -B tests/transport_uhd_receiver.py build/ooa_streams build/ooa_dts_host_fixture --refs "$rx"
+```
+
+增加 `--ffprobe ffprobe` 可逐包核对连续输入的时间和摘要。运行 Media3 分帧与跳转测试时，按下节命令准备 `$refs/media3` 的三个 JAR，再执行以下命令。Java 程序使用无窗口桌面 JVM，Android SDK 仅提供类定义。
+
+```sh
+mkdir -p "$rx/media3"
+cp "$refs"/media3/*.jar "$rx/media3/"
+python3 -B tests/transport_uhd_receiver.py build/ooa_streams build/ooa_dts_host_fixture \
+  --refs "$rx" --ffprobe ffprobe --android-jar "$ANDROID_HOME/platforms/android-36/android.jar"
 ```
 
 #### 复现
