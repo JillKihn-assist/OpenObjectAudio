@@ -1190,7 +1190,7 @@ struct AdmSerialReader::Impl {
             try {
                 return compile_presentation(document, pcm, options.programme_id,
                                             {limits.max_binding_work, limits.max_time_digits}, complementary,
-                                            &current);
+                                            &current, options.matrix_variables);
             } catch (const BindingError& error) {
                 if (error.kind == BindingErrorKind::missing_track && (file_format || !options.transports.empty()) && state->transport &&
                     state->transport->multiple_interfaces)
@@ -1676,6 +1676,7 @@ AdmSerialReader::AdmSerialReader(std::unique_ptr<Impl> impl) noexcept : impl_(st
 AdmSerialReader::~AdmSerialReader() noexcept = default;
 
 std::unique_ptr<AdmSerialReader> AdmSerialReader::create(AdmSerialOptions options) {
+    validate_matrix_variables(options.matrix_variables);
     if (options.sample_rate == 0 || (options.channels == 0 && options.transports.empty()))
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, "S-ADM reader requires a sample rate and PCM tracks");
     const auto& l = options.limits;

@@ -105,6 +105,8 @@ struct AdmSerialOptions {
     // Two or more named inputs on a shared sample clock. Their configured
     // order defines global track numbers. channels may be zero to derive it.
     std::vector<AdmTransportLayout> transports;
+    // Same values for every snapshot, including after resynchronisation.
+    std::optional<AdmMatrixVariables> matrix_variables;
 };
 
 // Experimental serial ADM (ITU-R BS.2125) reader. Each S-ADM frame describes

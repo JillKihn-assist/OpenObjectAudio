@@ -166,6 +166,7 @@ struct SerialEncoders {
 BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> document, const PcmFormat& pcm,
                                        std::optional<std::string> programme, const BindingLimits& limits,
                                        const std::vector<std::string>& complementary_objects = {},
-                                       SerialEncoders* serial = nullptr);
+                                       SerialEncoders* serial = nullptr,
+                                       const std::optional<AdmMatrixVariables>& variables = std::nullopt);
 
 } // namespace ooa::adm_detail

@@ -537,6 +537,137 @@ static void check_matrix_bus(const char* directory) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 58
+static void reject_controls(const ooa_adm_input* input, const ooa_adm_config* file,
+                            const ooa_adm_serial_config* live, ooa_status expected) {
+    ooa_adm_reader* reader = NULL;
+    ooa_adm_serial_reader* serial = NULL;
+    ooa_adm_diagnostic diagnostic = INIT(ooa_adm_diagnostic);
+    STATUS(api.adm_reader_open(input, file, &reader, &diagnostic), expected);
+    CHECK(!reader && diagnostic.status == expected);
+    STATUS(api.adm_serial_create(live, &serial, &diagnostic), expected);
+    CHECK(!serial && diagnostic.status == expected);
+}
+
+static void check_control_impulses(ooa_frame* frame, ooa_adm_metadata* metadata) {
+    /* Lo = L - 0.5 C[n-1] - 0.25 Ls. Ro retains the original mix. */
+    const float expected[][6] = {{.25f, 0, 0, -.125f, -.0625f, 0}, {0, .25f, -.0625f, 0, 0, .1875f}};
+    ooa_adm_matrix_term_view centre = INIT(ooa_adm_matrix_term_view);
+    STATUS(api.adm_matrix_term(metadata, 0, 1, &centre), OOA_OK);
+    CHECK(centre.gain == -.5 && centre.delay_samples == 1 && centre.physical_track_known && centre.physical_track == 1);
+    for (unsigned i = 0; i < 2; ++i) {
+        ooa_adm_binding_view binding = INIT(ooa_adm_binding_view);
+        ooa_signal_view signal = INIT(ooa_signal_view);
+        STATUS(api.adm_binding(metadata, i, &binding), OOA_OK);
+        STATUS(api.frame_signal(frame, 0, &signal), OOA_OK);
+        if (signal.signal_id != binding.signal_id) STATUS(api.frame_signal(frame, 1, &signal), OOA_OK);
+        CHECK(signal.signal_id == binding.signal_id && signal.sample_count == 6 && signal.sample_stride);
+        for (unsigned j = 0; j < 6; ++j)
+            CHECK(signal.samples[j * signal.sample_stride] == expected[i][j]);
+    }
+    api.frame_release(frame);
+    api.adm_metadata_release(metadata);
+}
+
+static void check_matrix_controls(const char* directory) {
+    /* Supply a supported file to old libraries to isolate unknown flag handling. */
+    source data = load(directory, "matrix-delay.wav");
+    ooa_adm_input input = {.struct_size = sizeof(input), .context = &data, .read_at = read_at, .byte_count = data.size};
+    const ooa_adm_transport_layout layout[] = {{"TP_0002", 2}, {"TP_0001", 4}};
+    ooa_adm_config file = {.struct_size = sizeof(file), .required_flags = OOA_ADM_SELECT_AXML | OOA_ADM_MATRIX_CONTROLS};
+    ooa_adm_serial_config live = {.struct_size = sizeof(live), .sample_rate = 48000, .epoch = epoch,
+        .required_flags = OOA_ADM_MULTI_TRANSPORT | OOA_ADM_MATRIX_CONTROLS, .transports = layout, .transport_count = 2};
+    if (api.abi_minor < 58) {
+        reject_controls(&input, &file, &live, OOA_UNSUPPORTED);
+        free(data.bytes);
+        return;
+    }
+
+    /* On 32-bit targets the pointer fits in the old config's tail padding.
+       Nonzero bytes there must not be interpreted as a variable table. */
+    ooa_adm_matrix_variable padding = {NULL, NULL};
+    ooa_adm_config legacy_file = {.struct_size = offsetof(ooa_adm_config, matrix_variable_count),
+                                  .matrix_variables = &padding};
+    ooa_adm_serial_config legacy_live = {.struct_size = offsetof(ooa_adm_serial_config, matrix_variable_count),
+                                         .sample_rate = 48000, .channels = 6, .matrix_variables = &padding};
+    ooa_adm_reader* reader = NULL;
+    ooa_adm_serial_reader* stream = NULL;
+    STATUS(api.adm_reader_open(&input, &legacy_file, &reader, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    STATUS(api.adm_serial_create(&legacy_live, &stream, NULL), OOA_OK);
+    api.adm_serial_destroy(stream);
+    free(data.bytes);
+    data = load(directory, "matrix-phase.wav");
+    input.byte_count = data.size;
+
+    /* The count must be complete. Trailing structure padding is optional. */
+    file.struct_size = offsetof(ooa_adm_config, matrix_variable_count) + sizeof(file.matrix_variable_count) - 1;
+    live.struct_size = offsetof(ooa_adm_serial_config, matrix_variable_count) + sizeof(live.matrix_variable_count) - 1;
+    reject_controls(&input, &file, &live, OOA_ABI_MISMATCH);
+    ++file.struct_size;
+    ++live.struct_size;
+    ooa_adm_metadata* metadata = NULL;
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_reader_open(&input, &file, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 6, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    check_control_impulses(frame, metadata);
+
+    file.matrix_variable_count = live.matrix_variable_count = 2;
+    reject_controls(&input, &file, &live, OOA_INVALID_ARGUMENT);
+    const ooa_adm_matrix_variable invalid[] = {
+        {NULL, "1"}, {"", "1"}, {"-a", "1"}, {"+a", "1"}, {" a", "1"}, {"a\t", "1"},
+        {"a", NULL}, {"a", ""}, {"a", "1x"}, {"a", "NaN"}, {"fold", "1"},
+    };
+    ooa_adm_matrix_variable pair[] = {{"fold", "0.5"}, {NULL, NULL}};
+    file.matrix_variables = live.matrix_variables = pair;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        pair[1] = invalid[i];
+        reject_controls(&input, &file, &live, OOA_INVALID_ARGUMENT);
+    }
+
+    char name[] = "fold", gain[] = "0.5", lag[] = "0.03125", phase[] = "180";
+    ooa_adm_matrix_variable variables[] = {{name, gain}, {"lag", lag}, {"turn", phase}, {"rear", "0.25"}};
+    file.matrix_variables = live.matrix_variables = variables;
+    file.matrix_variable_count = live.matrix_variable_count = 4;
+    file.required_flags = OOA_ADM_SELECT_AXML;
+    live.required_flags = OOA_ADM_MULTI_TRANSPORT;
+    reject_controls(&input, &file, &live, OOA_INVALID_ARGUMENT);
+    free(data.bytes);
+
+    data = load(directory, "matrix-controls.wav");
+    input.byte_count = data.size;
+    file.required_flags = OOA_ADM_SELECT_SXML | OOA_ADM_SELECT_TRANSPORT | OOA_ADM_MATRIX_CONTROLS;
+    file.transport_id = "TP_0001";
+    live.required_flags |= OOA_ADM_MATRIX_CONTROLS;
+    ooa_adm_serial_reader* serial = NULL;
+    STATUS(api.adm_reader_open(&input, &file, &reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_create(&live, &serial, NULL), OOA_OK);
+    name[0] = gain[0] = lag[0] = phase[0] = '\0';
+    memset(variables, 0, sizeof(variables));
+    /* Seeking rebuilds the SXML snapshot after the caller has reused its storage. */
+    STATUS(api.adm_reader_seek(reader, 0, epoch, NULL), OOA_OK);
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 6, &frame, NULL), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+    check_control_impulses(frame, metadata);
+
+    source xml = load(directory, "matrix-controls.xml");
+    ooa_adm_serial_view view = INIT(ooa_adm_serial_view);
+    STATUS(api.adm_serial_push(serial, xml.bytes, xml.size, &view, NULL), OOA_OK);
+    free(xml.bytes);
+    const float a[12] = {[2 * 2] = .25f, [5 * 2 + 1] = .25f}; /* C, Rs */
+    const float b[24] = {[1 * 4] = .25f, [3 * 4 + 1] = .25f, [2] = .25f, [4 * 4 + 3] = .25f}; /* R, LFE, L, Ls */
+    const ooa_adm_transport_pcm blocks[] = {{"TP_0002", a, 0, epoch, 48000, 2, 6}, {"TP_0001", b, 0, epoch, 48000, 4, 6}};
+    STATUS(api.adm_serial_metadata(serial, &metadata), OOA_OK);
+    STATUS(api.adm_serial_read_multi(serial, blocks, 2, 6, &frame, NULL), OOA_OK);
+    api.adm_serial_destroy(serial);
+    check_control_impulses(frame, metadata);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 53, sizeof(api), &api), OOA_OK);
@@ -563,6 +694,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     CHECK(capability.supported);
+#if OOA_ABI_MINOR >= 58
+    check_matrix_controls(argv[1]);
+#endif
 #if OOA_ABI_MINOR >= 57
     if (api.abi_minor >= 57) {
         CHECK(api.adm_matrix_bus && api.adm_matrix_bus_term && api.adm_matrix_bus_block);

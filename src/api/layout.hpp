@@ -407,10 +407,13 @@ OOA_LAYOUT(ooa_adm_limits,
     OOA_FIELD_END(max_frame_metadata_bytes), OOA_FIELD_END(max_container_chunks),
     OOA_FIELD_END(max_chna_slots), OOA_FIELD_END(max_ds64_entries),
     OOA_FIELD_END(max_pcm_bytes_per_read), OOA_FIELD_END(max_matrix_delay_bytes))
+// Copy the Matrix pointer and count as one field for both reader configs.
+// On 32-bit targets the pointer can overlap ABI 1.57 tail padding.
 OOA_LAYOUT(ooa_adm_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(programme_id),
     OOA_FIELD_END(epoch), OOA_FIELD_END(limits), OOA_FIELD_END(complementary_objects),
-    OOA_FIELD_END(complementary_object_count), OOA_FIELD_END(complementary_reserved), OOA_FIELD_END(transport_id))
+    OOA_FIELD_END(complementary_object_count), OOA_FIELD_END(complementary_reserved), OOA_FIELD_END(transport_id),
+    OOA_FIELD_END(matrix_variable_count))
 OOA_LAYOUT(ooa_adm_complementary_group_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(members), OOA_FIELD_END(member_count), OOA_FIELD_END(selected))
@@ -423,7 +426,8 @@ OOA_LAYOUT(ooa_adm_diagnostic,
 OOA_LAYOUT(ooa_adm_serial_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(channels), OOA_FIELD_END(programme_id), OOA_FIELD_END(transport_id),
-    OOA_FIELD_END(epoch), OOA_FIELD_END(limits), OOA_FIELD_END(transports), OOA_FIELD_END(transport_count))
+    OOA_FIELD_END(epoch), OOA_FIELD_END(limits), OOA_FIELD_END(transports), OOA_FIELD_END(transport_count),
+    OOA_FIELD_END(matrix_variable_count))
 OOA_LAYOUT(ooa_adm_serial_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(status), OOA_FIELD_END(type), OOA_FIELD_END(time_reference), OOA_FIELD_END(transport_tracks),

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 57u
+#define OOA_ABI_MINOR 58u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1214,6 +1214,15 @@ typedef struct {
     uint64_t max_pcm_bytes_per_read;
     uint64_t max_matrix_delay_bytes; /* ABI 1.55. Zero selects the default 16 MiB. */
 } ooa_adm_limits;
+/* ABI 1.58. Opt in to OOA's Matrix controls at file open or serial create.
+   Values are decimal strings (linear gain, degrees, milliseconds). Names
+   are case-sensitive. A leading '-' in an XML reference negates the value.
+   Phase must be an integral multiple of 180 degrees. An empty table enables
+   constant phase. The array and strings are borrowed only during the call. */
+#define OOA_ADM_MATRIX_CONTROLS UINT32_C(64)
+typedef struct {
+    const char *name, *value;
+} ooa_adm_matrix_variable;
 /* ABI 1.50. Serial ADM (S-ADM), one XML document per frame or divided
    chunk. Requires OOA_CAP_ADM_READ and the serial entries in ooa_api_v1.
    Strings and limits are borrowed for create only. Track IDs start at 1. */
@@ -1229,6 +1238,8 @@ typedef struct {
        or zero to derive it from the list. Read with adm_serial_read_multi. */
     const ooa_adm_transport_layout* transports;
     uint32_t transport_count;
+    const ooa_adm_matrix_variable* matrix_variables;
+    uint32_t matrix_variable_count;
 } ooa_adm_serial_config;
 enum { OOA_ADM_SERIAL_HEADER, OOA_ADM_SERIAL_FULL, OOA_ADM_SERIAL_INTERMEDIATE,
        OOA_ADM_SERIAL_DIVIDED, OOA_ADM_SERIAL_ALL };
@@ -1276,6 +1287,8 @@ typedef struct {
     const char* const* complementary_objects;
     uint32_t complementary_object_count, complementary_reserved;
     const char* transport_id; /* ABI 1.52, borrowed during open, requires OOA_ADM_SELECT_TRANSPORT. */
+    const ooa_adm_matrix_variable* matrix_variables; /* ABI 1.58, OOA_ADM_MATRIX_CONTROLS */
+    uint32_t matrix_variable_count;
 } ooa_adm_config;
 enum { OOA_ADM_STAGE_CONTAINER, OOA_ADM_STAGE_XML, OOA_ADM_STAGE_BINDING, OOA_ADM_STAGE_TIMELINE, OOA_ADM_STAGE_READER };
 /* Byte offsets use the container or AXML origin. XML lines are one-based,

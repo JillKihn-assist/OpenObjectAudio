@@ -17,6 +17,7 @@ using Slots = std::map<std::string, std::size_t>;
 struct Layout {
     std::uint32_t sample_rate;
     std::size_t max_time_digits;
+    const std::optional<AdmMatrixVariables>& variables;
     Slots inputs, outputs;
 };
 
@@ -53,65 +54,126 @@ struct Gain {
     }
 };
 
-// BS.2127-1 §6.6.4: round to nearest, breaking ties toward zero. Keep the
-// decimal exact: 0.035 ms at 100 kHz can round above 3.5 samples in double.
-std::optional<std::uint64_t> delay_samples(const SourceProperty& field, const Layout& layout,
-                                           const std::string& path) {
-    const auto ms = xml_number(field.value);
-    if (!ms || *ms < 0.)
-        throw BindingError(Kind::invalid, path, field.where, "invalid Matrix delay");
-    using Integer = boost::multiprecision::cpp_int;
+// Keep the authored decimal (including exponents) until the delay has
+// been rounded or the phase tested for an exact half-turn. Converting
+// 0.035 ms at 100 kHz to double first can round above 3.5 samples.
+using Integer = boost::multiprecision::cpp_int;
+struct Decimal {
     Integer numerator{}, denominator{1};
+};
+
+std::string_view variable(const SourceProperty& field, const Layout& layout, const std::string& path,
+                          bool& negate) {
+    std::string_view name = field.value;
+    negate = name.starts_with('-');
+    if (negate) name.remove_prefix(1);
+    const auto& vars = *layout.variables;
+    const auto it = vars.find(name);
+    if (it == vars.end())
+        throw BindingError(Kind::unsupported, path + "/" + field.local_name, field.where,
+                           "unbound Matrix variable " + field.value);
+    return it->second;
+}
+
+Decimal decimal(const SourceProperty& field, const Layout& layout, const std::string& path) {
+    bool negate = false;
+    auto text = field.local_name.ends_with("Var") ? variable(field, layout, path, negate)
+                                                  : std::string_view(field.value);
+    const auto value = xml_number(text);
+    if (!value)
+        throw BindingError(Kind::invalid, path, field.where, "invalid Matrix " + field.local_name);
+    text.remove_prefix(text.find_first_not_of(" \t\r\n"));
+    text = text.substr(0, text.find_last_not_of(" \t\r\n") + 1);
+    Decimal d;
     std::size_t digits{};
-    bool decimal{};
-    std::int64_t scale = 3; // milliseconds to seconds
-    const auto e = field.value.find_first_of("eE");
-    for (const char c : std::string_view(field.value).substr(0, e)) {
-        if (c == '.')
-            decimal = true;
+    bool fraction{};
+    std::int64_t scale{};
+    const auto e = text.find_first_of("eE");
+    for (const char c : text.substr(0, e)) {
+        if (c == '.') fraction = true;
         if (c >= '0' && c <= '9') {
             if (++digits > layout.max_time_digits)
-                throw BindingError(Kind::resource_limit, path, field.where, "Matrix delay digit budget");
-            numerator = numerator * 10 + (c - '0');
-            scale += decimal;
+                throw BindingError(Kind::resource_limit, path, field.where, "Matrix decimal digit budget");
+            d.numerator = d.numerator * 10 + (c - '0');
+            scale += fraction;
         }
     }
-    if (*ms == 0.)
-        return 0;
-    if (e != std::string::npos) {
-        const char* first = field.value.data() + e + 1;
+    if (*value == 0.) return d;
+    if (e != text.npos) {
+        const char* first = text.data() + e + 1;
         std::int64_t exponent{};
         // The finite nonzero value and significand budget bound the exponent.
-        std::from_chars(first + (*first == '+'), field.value.data() + field.value.size(), exponent);
+        std::from_chars(first + (*first == '+'), text.data() + text.size(), exponent);
         scale -= exponent;
     }
+    if ((*value < 0) != negate) d.numerator = -d.numerator;
+    if (scale > 0) d.denominator = pow(Integer(10), scale);
+    else if (scale < 0) d.numerator *= pow(Integer(10), -scale);
+    return d;
+}
+
+std::optional<std::uint64_t> delay_samples(const SourceProperty& field, const Layout& layout,
+                                           const std::string& path) {
+    auto [numerator, denominator] = decimal(field, layout, path);
+    if (numerator < 0)
+        throw BindingError(Kind::invalid, path, field.where, "negative Matrix delay");
     numerator *= layout.sample_rate;
-    if (scale > 0)
-        denominator = pow(Integer(10), scale);
-    else if (scale < 0)
-        numerator *= pow(Integer(10), -scale);
-    // ceil(numerator / denominator - 1/2) for a nonnegative delay.
+    denominator *= 1000;
+    // BS.2127-1 §6.6.4: nearest sample, breaking ties toward zero.
     const Integer rounded = (2 * numerator + denominator - 1) / (2 * denominator);
-    if (rounded > std::numeric_limits<std::uint64_t>::max())
-        return {};
+    if (rounded > std::numeric_limits<std::uint64_t>::max()) return {};
     return rounded.convert_to<std::uint64_t>();
 }
 
-bool coefficient_attribute(std::optional<std::uint64_t>& delay, Gain& gain, const SourceProperty& field,
-                           const ParsedDocument& doc, const Layout& layout, const std::string& path) {
-    if (field.local_name == "gain")
-        gain.value = &field;
-    else if (field.local_name == "gainUnit") {
-        if (doc.explicit_version.value_or(0) < 2)
-            throw BindingError(Kind::invalid, path, field.where,
-                               "coefficient gainUnit requires BS.2076-2 or newer");
-        gain.unit = &field;
-    } else if (field.local_name == "delay")
-        delay = delay_samples(field, layout, path);
-    else
-        return false;
-    return true;
-}
+struct Attributes {
+    Gain gain;
+    const SourceProperty *gain_var{}, *phase{}, *delay{};
+
+    bool add(const SourceProperty& field, const ParsedDocument& doc, const Layout& layout,
+             const std::string& path) {
+        const auto& key = field.local_name;
+        if (key == "gain") gain.value = &field;
+        else if (key == "gainUnit") {
+            if (doc.explicit_version.value_or(0) < 2)
+                throw BindingError(Kind::invalid, path, field.where, "coefficient gainUnit requires BS.2076-2 or newer");
+            gain.unit = &field;
+        } else if (layout.variables && key == "gainVar") gain_var = &field;
+        else {
+            const auto set = [&](const SourceProperty*& slot) {
+                if (slot)
+                    throw BindingError(Kind::invalid, path, field.where, "conflicting Matrix " + key);
+                slot = &field;
+            };
+            if (key == "delay" || (layout.variables && key == "delayVar")) set(delay);
+            else if (layout.variables && (key == "phase" || key == "phaseVar")) set(phase);
+            else return false;
+        }
+        return true;
+    }
+
+    Coefficient resolve(std::size_t input, const Layout& layout, const std::string& path) const {
+        double amplitude;
+        if (gain_var) {
+            if (gain.value || gain.unit)
+                throw BindingError(Kind::invalid, path, gain_var->where, "gainVar requires a linear variable alone");
+            bool negate;
+            const auto value = variable(*gain_var, layout, path, negate);
+            amplitude = *xml_number(value); // Finite values checked once at reader creation.
+            if (negate) amplitude = -amplitude;
+        } else amplitude = gain.linear(path);
+
+        bool inverted = false;
+        if (phase) {
+            const auto [degrees, denominator] = decimal(*phase, layout, path);
+            const Integer half = denominator * 180;
+            if (degrees % half != 0)
+                throw BindingError(Kind::unsupported, path, phase->where, "Matrix phase requires whole half-turns");
+            inverted = degrees % (2 * half) != 0;
+            if (inverted) amplitude = -amplitude;
+        }
+        return {input, amplitude, amplitude, delay ? delay_samples(*delay, layout, path) : 0, inverted};
+    }
+};
 
 // BS.2076-3 §9.3 interpolates coefficient gains and the block gain separately.
 // Coefficients can change order. Matching by input channel requires a bijection.
@@ -124,12 +186,14 @@ void interpolate(Block& block, const Block& previous, const std::string& path) {
         fail();
     std::map<std::size_t, double> gains;
     for (const auto& term : previous.coefficients)
-        gains.emplace(term.input_slot, term.gain);
+        gains.emplace(term.input_slot, term.inverted ? -term.gain : term.gain);
     for (auto& term : block.coefficients) {
         const auto match = gains.find(term.input_slot);
         if (match == gains.end())
             fail();
-        term.start_gain = match->second;
+        // Phase switches at the block boundary. Interpolate the signed
+        // linear gain under the new polarity, even at the first sample.
+        term.start_gain = term.inverted ? -match->second : match->second;
         gains.erase(match);
     }
     block.start_gain = previous.gain;
@@ -143,14 +207,12 @@ std::optional<std::size_t> read_block(Block& block, const ParsedDocument& doc, c
                                       const std::string& path) {
     std::optional<std::size_t> output;
     const SourceProperty *matrix{}, *coefficient{}, *importance{};
-    Gain block_gain, coefficient_gain;
+    Gain block_gain;
+    Attributes attributes;
     bool jump{};
-    std::optional<std::uint64_t> delay{0};
     auto finish_coefficient = [&] {
-        if (coefficient) {
-            const auto gain = coefficient_gain.linear(path);
-            block.coefficients.push_back({slot(layout.inputs, *coefficient, path), gain, gain, delay});
-        }
+        if (coefficient)
+            block.coefficients.push_back(attributes.resolve(slot(layout.inputs, *coefficient, path), layout, path));
     };
     for (const auto* p : fields) {
         const auto& name = p->local_name;
@@ -188,15 +250,14 @@ std::optional<std::size_t> read_block(Block& block, const ParsedDocument& doc, c
         } else if (matrix && parent == matrix && !p->attribute && name == "coefficient") {
             finish_coefficient();
             coefficient = p;
-            coefficient_gain = {};
-            delay = 0;
+            attributes = {};
             continue;
         } else if (p->attribute && parent) {
             if (parent == block_gain.value && name == "gainUnit") {
                 block_gain.unit = p;
                 continue;
             }
-            if (parent == coefficient && coefficient_attribute(delay, coefficient_gain, *p, doc, layout, path))
+            if (parent == coefficient && attributes.add(*p, doc, layout, path))
                 continue;
         }
         throw BindingError(Kind::unsupported, path + "/" + name, p->where,
@@ -326,12 +387,12 @@ bool pack_reference(PackLinks& packs, const ParsedDocument& document, const Sour
 Pack compile(const ParsedDocument& doc, const Properties& properties, const std::string& id,
              const allocation::Pack& channels, const allocation::Pack& inputs,
              const allocation::Pack* outputs, std::uint32_t sample_rate, std::size_t max_time_digits,
-             allocation::Budget& budget, const std::string& path) {
+             const std::optional<AdmMatrixVariables>& variables, allocation::Budget& budget, const std::string& path) {
     const auto where = doc.elements.at(id).where;
     if (inputs.empty() || channels.empty() || (outputs && channels.size() != outputs->size()))
         throw BindingError(Kind::invalid, path, where, "empty pack or inconsistent Matrix dimensions");
     Pack result{id};
-    Layout layout{sample_rate, max_time_digits};
+    Layout layout{sample_rate, max_time_digits, variables};
     budget.charge(path, where, inputs.size() + channels.size());
     for (const auto& input : inputs) {
         layout.inputs.emplace(input.channel, result.inputs.size());

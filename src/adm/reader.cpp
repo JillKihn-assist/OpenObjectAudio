@@ -22,6 +22,16 @@
 namespace ooa {
 namespace adm_detail {
 
+void validate_matrix_variables(const std::optional<AdmMatrixVariables>& variables) {
+    if (!variables) return;
+    for (const auto& [name, value] : *variables) {
+        if (name.empty() || name.find_first_of("+- \t\r\n") == 0 ||
+            name.find_last_of(" \t\r\n") == name.size() - 1 || !xml_number(value))
+            throw AdmReaderError({AdmErrorKind::invalid_argument, AdmStage::reader,
+                                  "expected a Matrix variable name and finite decimal value"});
+    }
+}
+
 AdmErrorKind public_kind(XmlErrorKind kind) {
     switch (kind) {
     case XmlErrorKind::invalid: return AdmErrorKind::invalid_data;
@@ -262,7 +272,7 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
     auto presentation = with_binding(AdmStage::binding, source, [&] {
         return compile_presentation(std::move(document), input.format(),
                                     std::move(options.programme_id), {limits.max_binding_work, limits.max_time_digits},
-                                    options.complementary_objects);
+                                    options.complementary_objects, nullptr, options.matrix_variables);
     });
     return with_binding(AdmStage::timeline, source, [&] {
         return compile_timeline(std::move(presentation),
@@ -594,6 +604,7 @@ private:
         AdmSerialOptions options;
         options.programme_id = options_.programme_id;
         options.transport_id = options_.transport_id;
+        options.matrix_variables = options_.matrix_variables;
         options.epoch = epoch;
         options.limits = options_.limits;
         Cursor cursor;
@@ -656,6 +667,7 @@ private:
 struct AdmReader::Impl {
     Impl(FileInputs&& inputs, AdmReaderOptions options)
         : files(std::move(inputs)), epoch(options.epoch) {
+        validate_matrix_variables(options.matrix_variables);
         auto& input = files.primary();
         const auto delay_budget = options.limits.max_matrix_delay_bytes;
         DelayPlan delays;

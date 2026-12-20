@@ -118,10 +118,28 @@ ooa_status file_input(const ooa_adm_input* source, ooa_adm_input& src) {
     return OOA_OK;
 }
 
+template<class Config>
+ooa_status matrix_options(Config& c, std::optional<ooa::AdmMatrixVariables>& variables) {
+    if (!(c.required_flags & OOA_ADM_MATRIX_CONTROLS))
+        return c.matrix_variables || c.matrix_variable_count ? OOA_INVALID_ARGUMENT : OOA_OK;
+    if (c.struct_size < OOA_END_FIELD(Config, matrix_variable_count)) return OOA_ABI_MISMATCH;
+    if (c.matrix_variable_count && !c.matrix_variables) return OOA_INVALID_ARGUMENT;
+    auto& values = variables.emplace();
+    for (uint32_t i = 0; i < c.matrix_variable_count; ++i) {
+        const auto& v = c.matrix_variables[i];
+        if (!v.name || !v.value || !values.try_emplace(v.name, v.value).second)
+            return OOA_INVALID_ARGUMENT;
+    }
+    c.required_flags &= ~OOA_ADM_MATRIX_CONTROLS;
+    return OOA_OK;
+}
+
 ooa_status options_for(const ooa_adm_config* config, ooa::AdmReaderOptions& options) {
     if (!config) return OOA_OK;
     ooa_adm_config c{};
     auto status = input(config, c, sizeof(uint32_t));
+    if (status != OOA_OK) return status;
+    status = matrix_options(c, options.matrix_variables);
     if (status != OOA_OK) return status;
     if (c.required_flags & OOA_ADM_SELECT_TRANSPORT) {
         if (c.struct_size < OOA_END_FIELD(ooa_adm_config, transport_id)) return OOA_ABI_MISMATCH;
@@ -387,8 +405,10 @@ ooa_status OOA_CALL adm_serial_create(const ooa_adm_serial_config* config, ooa_a
         ooa_adm_serial_config c{};
         auto status = input(config, c, OOA_END_FIELD(ooa_adm_serial_config, channels));
         if (status != OOA_OK) return status;
-        if (c.required_flags & ~OOA_ADM_MULTI_TRANSPORT) return OOA_UNSUPPORTED;
         ooa::AdmSerialOptions options;
+        status = matrix_options(c, options.matrix_variables);
+        if (status != OOA_OK) return status;
+        if (c.required_flags & ~OOA_ADM_MULTI_TRANSPORT) return OOA_UNSUPPORTED;
         if (c.required_flags & OOA_ADM_MULTI_TRANSPORT) {
             if (c.struct_size < OOA_END_FIELD(ooa_adm_serial_config, transport_count)) return OOA_ABI_MISMATCH;
             if (!c.transports || c.transport_count < 2) return OOA_INVALID_ARGUMENT;

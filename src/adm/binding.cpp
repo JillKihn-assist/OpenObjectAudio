@@ -157,6 +157,7 @@ class Compiler {
     const ParsedDocument& doc;
     allocation::Budget budget;
     SerialEncoders* serial;
+    const std::optional<AdmMatrixVariables>& variables;
     std::size_t max_time_digits;
     std::map<std::string, const ChnaEntry*> rows;
     std::map<std::string, std::vector<const SourceProperty*>> properties;
@@ -776,7 +777,7 @@ class Compiler {
         const auto& inputs = expand(encoder ? encoder->id : links.input, path);
         const auto* outputs = encoding ? nullptr : &expand(links.output, path);
         auto compiled = matrix::compile(doc, properties, root, matrix_channels, inputs, outputs,
-                                        result.source.sample_rate, max_time_digits, budget, path);
+                                        result.source.sample_rate, max_time_digits, variables, budget, path);
         compiled.encoder = encoder;
         for (const auto& row : compiled.rows)
             result.matrix_block_count += row.blocks.size();
@@ -1271,9 +1272,10 @@ class Compiler {
 
   public:
     Compiler(std::shared_ptr<const ParsedDocument> source, PcmFormat pcm, BindingLimits limits,
-             std::vector<std::string> complementary_objects, SerialEncoders* encoders_out)
+             std::vector<std::string> complementary_objects, SerialEncoders* encoders_out,
+             const std::optional<AdmMatrixVariables>& matrix_variables)
         : result{std::move(source), pcm}, doc(*result.document), budget{limits.max_work}, serial(encoders_out),
-          max_time_digits(limits.max_time_digits),
+          variables(matrix_variables), max_time_digits(limits.max_time_digits),
           requested_objects(std::move(complementary_objects)) {
         for (const auto& [id, e] : doc.elements) {
             if (!id.starts_with("AT_") && !id.starts_with("AS_"))
@@ -1377,7 +1379,8 @@ class Compiler {
 
 BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> document, const PcmFormat& pcm,
                                        std::optional<std::string> programme, const BindingLimits& limits,
-                                       const std::vector<std::string>& complementary_objects, SerialEncoders* serial) {
-    return Compiler(std::move(document), pcm, limits, complementary_objects, serial).run(std::move(programme));
+                                       const std::vector<std::string>& complementary_objects, SerialEncoders* serial,
+                                       const std::optional<AdmMatrixVariables>& variables) {
+    return Compiler(std::move(document), pcm, limits, complementary_objects, serial, variables).run(std::move(programme));
 }
 } // namespace ooa::adm_detail

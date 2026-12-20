@@ -104,3 +104,20 @@ if __name__ == "__main__":
     (directory / "matrix-timed.wav").write_bytes(mx.wave(mx.timed()))
     (directory / "matrix-dynamic.wav").write_bytes(dynamic.wave())
     (directory / "matrix-delay.wav").write_bytes(mx.wave(mx.document(delayed=True)))
+
+    # Equivalent explicit and host-controlled rows. The first six samples
+    # excite L, R, C, LFE, Ls and Rs individually.
+    scene = mx.document(delayed=True)
+    lo = scene.find(f"audioChannelFormat[@audioChannelFormatID='{mx.MATRIX[0]}']//matrix")
+    surround, centre, left = lo.findall("coefficient")
+    left.set("phase", "0")
+    centre.set("phase", "180")
+    surround.attrib = dict(gain="0.25", phase="-180")
+    (directory / "matrix-phase.wav").write_bytes(mx.wave(scene))
+    centre.attrib = dict(gainVar="fold", delayVar="lag", phaseVar="-turn")
+    surround.attrib = dict(gainVar="-rear")
+    packet = mx.serial({"TP_0001": mx.TRACKS}, scene=scene)
+    sxml = adm_sxml._sxml(24, False, False, False, None, [(len(mx.SAMPLES), packet)])
+    wave = mx._bw64(scene, 24, mx.TRACKS, mx.ROWS, mx.SAMPLES, adm_sxml._chunk(b"sxml", sxml))
+    (directory / "matrix-controls.wav").write_bytes(wave)
+    (directory / "matrix-controls.xml").write_bytes(mx.serial(mx.TRANSPORTS, scene=scene))

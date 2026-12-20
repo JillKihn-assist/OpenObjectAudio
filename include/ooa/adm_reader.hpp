@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <istream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -73,6 +74,10 @@ struct AdmReaderLimits {
 
 enum class AdmXmlCarrier { none, axml, bxml, sxml, serial };
 
+// Exact decimal values preserve half-sample delay decisions. A leading
+// minus on a reference in the document negates the named value.
+using AdmMatrixVariables = std::map<std::string, std::string, std::less<>>;
+
 struct AdmReaderOptions {
     std::optional<std::string> programme_id;
     // At most one audioObject ID per complementary group: the member to
@@ -86,6 +91,8 @@ struct AdmReaderOptions {
     AdmXmlCarrier xml_carrier{};
     // Require this SXML transportTrackFormat. Implies the SXML carrier.
     std::optional<std::string> transport_id;
+    // An engaged map enables the OOA polarity and variable extension.
+    std::optional<AdmMatrixVariables> matrix_variables;
 };
 
 struct AdmTransportInfo {
