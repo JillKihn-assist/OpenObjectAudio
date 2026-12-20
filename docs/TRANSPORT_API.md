@@ -89,7 +89,7 @@ ooa_hdmi --inspect core.iec
 
 宿主以最低次版本 3 协商函数表，调用 `create_dts_uhd(channels, bursts_per_au, delay_factor, &handle)`。通道数为 2 或 8。每帧突发数和延迟因子分别可取 1、2、4 或 8。三个参数在句柄生命周期内固定。每次 `push_sequence` 返回一个 `ooa_transport_sequence`，其中包含整组周期。原有的 `push` 对该句柄返回 `OOA_TRANSPORT_INVALID_ARGUMENT`。结束时仍调用 `finish` 并传入 `ooa_transport_result`，空流或 XLL 仍在等待初始音频时返回错误。
 
-OOA 采用实验性的原始帧映射。[离线对照](#独立-exss-与-dts-uhd-的外部对照)覆盖控制字节、周期、重组后的 AU 和时间戳，并用 FFmpeg 通用 IEC 写入函数核对载波字节。完整多突发封装器互通与接收机解码仍待验证。
+OOA 采用实验性的原始帧映射。[离线对照](#独立-exss-与-dts-uhd-的外部对照)覆盖控制字节、周期、重组后的 AU 和时间戳，并用 FFmpeg 通用 IEC 写入函数核对载波字节。[第三方 IEC 接收测试](#dts-uhd-的-iec-软件接收)验证了突发边界和载荷提取，测试程序按表 7 重组 AU。受测的两个 DTS 专用解包器均与此映射不兼容。原生支持 MBControl 的第三方封装器、重组器和接收机解码仍待验证。
 
 - 帧目录（FTOC）确定物理 AU 边界。完整混音和通用混合分别从首帧识别，预测帧继承相应历史。跨帧预取的 XLL 字节保留发送顺序。
 - 载波频率为基础时钟的 4 倍。每个突发的载波帧数为 `4 × 帧刻度 / 突发数`。再乘以 `通道数 / 2` 得到以 IEC 60958 帧计的周期，必须为 512 至 16,384 之间的二次幂。例如 48 kHz、512 刻度、八通道、四突发时，每个周期为 512 个载波帧、2,048 个 IEC 帧，Pc 为 `0x0a11`。
@@ -264,6 +264,43 @@ done
 curl -fsSL "$base/harletty/harletty-bridge/v0.9.0/bridge-family-dts/src/dts_spdif.rs" -o "$rx/dts_spdif.rs"
 curl -fsSL https://static.crates.io/crates/log/log-0.4.34.crate -o "$rx/log.crate"
 python3 -B tests/transport_receiver.py build/ooa_streams build/ooa_dts_host_fixture --refs "$rx"
+```
+
+#### DTS-UHD 的 IEC 软件接收
+
+[接收测试](../tests/transport_uhd_receiver.py)沿用[外部对照](#独立-exss-与-dts-uhd-的外部对照)的 44 组 DTS-UHD 配置和 18 组独立 ExSS 对照。输入使用自写裸 AU，封装端每次读取最多 257 个载波帧。[Rust 接收进程](../tests/transport_uhd_receiver.rs)将相同载波送入 bitstream-decoders 0.2.2 的两个模块，先送 Pa，随后每块最多 509 个 16 位字。该进程只获得载波字节、通道数和采样率。
+
+- [通用 IEC 解析器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L94-L113)按 Pa、Pb 和 Pd 定位载荷并取出完整的 16 位字。测试程序将每个字按高字节在前的顺序读出，依据 [IEC 61937-5 修订版表 6、7](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8) 解析 Pc 与 MBControl，按收到的突发数、序号和字节数重组 AU。逐个核对 Pa 的位置、延迟因子、原始 AU 字节和起止时间。
+- [DTS 专用解包器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L66-L85)把 Pc 的位 8–12 一起作为周期码。profile 1 的码值因而超出 0–5，容量按零计算，全部 2,124 个突发都被[计入 `oversize`](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L204-L212)。同一解包器直接还原了 profile 0 对照组的 25 个独立 XLL 和 60 个 LBR AU，逐个与原始输入吻合。
+
+| DTS-UHD 输入 | 配置 | IEC 解析器提取的突发 | 其中 Pd 为奇数 / 且末字节非零 | 测试程序重组并核对的 AU |
+| --- | ---: | ---: | ---: | ---: |
+| Profile 2 | 32 | 1,920 | 1,008 / 704 | 512 |
+| Profile 3 | 12 | 204 | 84 / 79 | 34 |
+
+另用 [Amlogic X88 Pro HAL](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L397-L416) 检查接收端的帧格式。[C 测试程序](../tests/transport_uhd_receiver.c)每次送入一个完整周期，使用原始扫描函数和[奇数字节及字序处理](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L1418-L1438)。扫描器按 Pc 位 11–12 识别了全部 2,124 个 profile 1 突发，提取到 0 个音频块。profile 0 的 85 个对照 AU 全部还原。
+
+差异在 MBControl 后的 11 字节。[该实现的 DTS-UHD 分支](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L501-L539)检查音频块头，OOA 在此处直接放置原始 AU 分片。下表以 MBControl 为字节 0，按载荷逻辑字序列出测试副本增加的字段。
+
+| 字节 | 测试值 | 依据 |
+| --- | --- | --- |
+| 1 | `01` | 第一个块索引。小端载波的扫描分支接受 1 或 2。 |
+| 2–7 | 全零 | 第二个索引、两个保留字节、Aux1、Aux2 和状态。该分支跳过这些字段，零值由测试选定。 |
+| 8–9 | `FE FE` | 扫描器要求的音频块标识。 |
+| 10–11 | 大端 16 位字节数 | 扫描器按此长度提取音频。测试填入当前分片长度。 |
+
+测试副本保留 Pc、MBControl、分片与周期，按新增头长度更新 Pd 和填充。扫描器逐字节还原了 2,124 个分片，其中 128 个单突发序列各自携带完整 AU。该分支只提取单个块，序号、延迟因子和跨突发重组均由测试程序核对。[IEC 61937-5 修订版 §5.3.5.2、图 9](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8) 将 MBControl 后的内容统称为 DTS Type IV 数据，未规定这 11 字节。该模板仅用于此接收实现的离线对照，厂商解码器和硬件另验。
+
+复现需要 Rust 1.89 或更高版本和 C11 编译器。脚本校验 bitstream-decoders 的两个源文件（LGPL-3.0-or-later）与 Amlogic 的一个源文件（Apache-2.0）的 SHA-256，在临时目录独立编译。SDK 的依赖保持原样。
+
+```sh
+rx=$(mktemp -d)
+base=https://raw.githubusercontent.com/allolive/bitstream-decoders/3c562ba23def223131a43e10cbcb7c4a4f504b22/src
+curl -fsSL "$base/iec.rs" -o "$rx/iec.rs"
+curl -fsSL "$base/dts/iec61937.rs" -o "$rx/iec61937.rs"
+base=https://raw.githubusercontent.com/BrianCliton/hardware_amlogic_x88pro/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder
+curl -fsSL "$base/aml_dtsx_dec_api.c" -o "$rx/aml_dtsx_dec_api.c"
+python3 -B tests/transport_uhd_receiver.py build/ooa_streams build/ooa_dts_host_fixture --refs "$rx"
 ```
 
 #### 复现
