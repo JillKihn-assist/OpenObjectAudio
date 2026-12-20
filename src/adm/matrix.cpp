@@ -5,12 +5,19 @@
 #include <adm/document.hpp>
 #include <adm/elements.hpp>
 
+#include <charconv>
 #include <cmath>
 
 namespace ooa::adm_detail::matrix {
 namespace {
 using Kind = BindingErrorKind;
 using Slots = std::map<std::string, std::size_t>;
+
+struct Layout {
+    std::uint32_t sample_rate;
+    std::size_t max_time_digits;
+    Slots inputs, outputs;
+};
 
 // libadm 0.14 leaves Matrix blocks and pack links to the source projection.
 std::string reference(const char* kind, const SourceProperty& field, const std::string& path) {
@@ -45,8 +52,52 @@ struct Gain {
     }
 };
 
-bool coefficient_attribute(Row& row, Gain& gain, const SourceProperty& field, const ParsedDocument& doc,
-                           const std::string& path) {
+// BS.2127-1 §6.6.4: round to nearest, breaking ties toward zero. Keep the
+// decimal exact: 0.035 ms at 100 kHz can round above 3.5 samples in double.
+std::optional<std::uint64_t> delay_samples(const SourceProperty& field, const Layout& layout,
+                                           const std::string& path) {
+    const auto ms = xml_number(field.value);
+    if (!ms || *ms < 0.)
+        throw BindingError(Kind::invalid, path, field.where, "invalid Matrix delay");
+    using Integer = boost::multiprecision::cpp_int;
+    Integer numerator{}, denominator{1};
+    std::size_t digits{};
+    bool decimal{};
+    std::int64_t scale = 3; // milliseconds to seconds
+    const auto e = field.value.find_first_of("eE");
+    for (const char c : std::string_view(field.value).substr(0, e)) {
+        if (c == '.')
+            decimal = true;
+        if (c >= '0' && c <= '9') {
+            if (++digits > layout.max_time_digits)
+                throw BindingError(Kind::resource_limit, path, field.where, "Matrix delay digit budget");
+            numerator = numerator * 10 + (c - '0');
+            scale += decimal;
+        }
+    }
+    if (*ms == 0.)
+        return 0;
+    if (e != std::string::npos) {
+        const char* first = field.value.data() + e + 1;
+        std::int64_t exponent{};
+        // The finite nonzero value and significand budget bound the exponent.
+        std::from_chars(first + (*first == '+'), field.value.data() + field.value.size(), exponent);
+        scale -= exponent;
+    }
+    numerator *= layout.sample_rate;
+    if (scale > 0)
+        denominator = pow(Integer(10), scale);
+    else if (scale < 0)
+        numerator *= pow(Integer(10), -scale);
+    // ceil(numerator / denominator - 1/2) for a nonnegative delay.
+    const Integer rounded = (2 * numerator + denominator - 1) / (2 * denominator);
+    if (rounded > std::numeric_limits<std::uint64_t>::max())
+        return {};
+    return rounded.convert_to<std::uint64_t>();
+}
+
+bool coefficient_attribute(std::optional<std::uint64_t>& delay, Gain& gain, const SourceProperty& field,
+                           const ParsedDocument& doc, const Layout& layout, const std::string& path) {
     if (field.local_name == "gain")
         gain.value = &field;
     else if (field.local_name == "gainUnit") {
@@ -54,96 +105,166 @@ bool coefficient_attribute(Row& row, Gain& gain, const SourceProperty& field, co
             throw BindingError(Kind::invalid, path, field.where,
                                "coefficient gainUnit requires BS.2076-2 or newer");
         gain.unit = &field;
-    } else if (field.local_name == "delay") {
-        const auto delay = xml_number(field.value);
-        if (!delay || *delay < 0.)
-            throw BindingError(Kind::invalid, path, field.where, "invalid Matrix delay");
-        if (*delay > 0. && !row.positive_delay)
-            row.positive_delay = field.where;
-    } else
+    } else if (field.local_name == "delay")
+        delay = delay_samples(field, layout, path);
+    else
         return false;
     return true;
 }
 
-// Direct matrices have one static block per row. The source projection keeps
-// every coefficient followed by its own attributes, in document order.
-std::pair<std::size_t, Row> read_row(const ParsedDocument& doc, const Properties& properties,
-                                     const std::string& id, std::size_t index, const Slots& inputs,
-                                     const Slots& outputs, allocation::Budget& budget,
-                                     const std::string& path) {
-    const auto& channel = doc.elements.at(id);
-    if (channel.blocks.empty())
-        throw BindingError(Kind::invalid, path, channel.where, "missing Matrix audioBlockFormat");
-    const auto& block = channel.blocks.front();
-    if (channel.blocks.size() != 1 || block.duration || (block.rtime && block.rtime->seconds != 0))
-        throw BindingError(Kind::unsupported, path, block.where, "expected one static Matrix block");
-    if (doc.definitions->lookup(adm::parseAudioChannelFormatId(id))->has<adm::Frequency>())
-        throw BindingError(Kind::unsupported, path, channel.where, "Matrix channel frequency");
+// BS.2076-3 §9.3 interpolates coefficient gains and the block gain separately.
+// Coefficients can change order. Matching by input channel requires a bijection.
+void interpolate(Block& block, const Block& previous, const std::string& path) {
+    const auto fail = [&] {
+        throw BindingError(Kind::unsupported, path, block.where,
+                           "Matrix interpolation requires the same unique input channels");
+    };
+    if (previous.coefficients.size() != block.coefficients.size())
+        fail();
+    std::map<std::size_t, double> gains;
+    for (const auto& term : previous.coefficients)
+        gains.emplace(term.input_slot, term.gain);
+    for (auto& term : block.coefficients) {
+        const auto match = gains.find(term.input_slot);
+        if (match == gains.end())
+            fail();
+        term.start_gain = match->second;
+        gains.erase(match);
+    }
+    block.start_gain = previous.gain;
+}
 
-    Row row{index, {}, {}};
+using Fields = std::span<const SourceProperty* const>;
+
+// The source projection keeps each coefficient followed by its own attributes.
+std::size_t read_block(Block& block, const ParsedDocument& doc, const SourceBlock& source, Fields fields,
+                       const Block* previous, const Layout& layout, const std::string& path) {
     std::optional<std::size_t> output;
     const SourceProperty *matrix{}, *coefficient{}, *importance{};
     Gain block_gain, coefficient_gain;
+    bool jump{};
+    std::optional<std::uint64_t> delay{0};
     auto finish_coefficient = [&] {
-        if (coefficient)
-            row.coefficients.push_back({slot(inputs, *coefficient, path), coefficient_gain.linear(path)});
-    };
-    if (const auto fields = properties.find(id); fields != properties.end()) {
-        for (const auto* p : fields->second) {
-            budget.charge(path, p->where);
-            const auto& name = p->local_name;
-            const auto* parent = p->parent_property ? &doc.properties[*p->parent_property] : nullptr;
-            if (!p->attribute && !parent && p->block_index && p->path == "audioBlockFormat") {
-                if (name == "outputChannelFormatIDRef" || name == "outputChannelIDRef") {
-                    if (output)
-                        throw BindingError(Kind::invalid, path, p->where, "duplicate Matrix output channel");
-                    output = slot(outputs, *p, path);
-                    continue;
-                }
-                if (name == "matrix") {
-                    if (matrix || p->value.find_first_not_of(" \t\r\n") != std::string::npos)
-                        throw BindingError(Kind::invalid, path, p->where,
-                                           "duplicate matrix or unexpected text");
-                    matrix = p;
-                    continue;
-                }
-                if (name == "gain") {
-                    block_gain.value = p;
-                    continue;
-                }
-                if (name == "importance") {
-                    if (importance)
-                        throw BindingError(Kind::invalid, path, p->where, "duplicate Matrix importance");
-                    importance = p;
-                    continue;
-                }
-            } else if (matrix && parent == matrix && !p->attribute && name == "coefficient") {
-                finish_coefficient();
-                coefficient = p;
-                coefficient_gain = {};
-                continue;
-            } else if (p->attribute && parent) {
-                if (parent == block_gain.value && name == "gainUnit") {
-                    block_gain.unit = p;
-                    continue;
-                }
-                if (parent == coefficient && coefficient_attribute(row, coefficient_gain, *p, doc, path))
-                    continue;
-            }
-            throw BindingError(Kind::unsupported, path + "/" + name, p->where,
-                               "unsupported selected Matrix property");
+        if (coefficient) {
+            const auto gain = coefficient_gain.linear(path);
+            block.coefficients.push_back({slot(layout.inputs, *coefficient, path), gain, gain, delay});
         }
+    };
+    for (const auto* p : fields) {
+        const auto& name = p->local_name;
+        const auto* parent = p->parent_property ? &doc.properties[*p->parent_property] : nullptr;
+        if (!p->attribute && !parent && p->path == "audioBlockFormat") {
+            if (name == "outputChannelFormatIDRef" || name == "outputChannelIDRef") {
+                if (output)
+                    throw BindingError(Kind::invalid, path, p->where, "duplicate Matrix output channel");
+                output = slot(layout.outputs, *p, path);
+                continue;
+            }
+            if (name == "matrix") {
+                if (matrix || p->value.find_first_not_of(" \t\r\n") != std::string::npos)
+                    throw BindingError(Kind::invalid, path, p->where,
+                                       "duplicate matrix or unexpected text");
+                matrix = p;
+                continue;
+            }
+            if (name == "gain") {
+                block_gain.value = p;
+                continue;
+            }
+            if (name == "jumpPosition") {
+                jump = p->value == "1"; // Source projection validates the flag.
+                continue;
+            }
+            if (name == "importance") {
+                if (importance)
+                    throw BindingError(Kind::invalid, path, p->where, "duplicate Matrix importance");
+                importance = p;
+                continue;
+            }
+        } else if (matrix && parent == matrix && !p->attribute && name == "coefficient") {
+            finish_coefficient();
+            coefficient = p;
+            coefficient_gain = {};
+            delay = 0;
+            continue;
+        } else if (p->attribute && parent) {
+            if (parent == block_gain.value && name == "gainUnit") {
+                block_gain.unit = p;
+                continue;
+            }
+            if (parent == coefficient && coefficient_attribute(delay, coefficient_gain, *p, doc, layout, path))
+                continue;
+        }
+        throw BindingError(Kind::unsupported, path + "/" + name, p->where,
+                           "unsupported selected Matrix property");
     }
     finish_coefficient();
     if (importance && xml_number(importance->value) != 10)
         throw BindingError(Kind::unsupported, path, importance->where, "non-default Matrix importance");
-    if (!output || row.coefficients.empty())
+    if (!output || block.coefficients.empty())
         throw BindingError(Kind::invalid, path, block.where, "Matrix row requires output and coefficients");
-    const double gain = block_gain.linear(path);
-    for (auto& term : row.coefficients) {
-        term.gain *= gain;
-        if (!std::isfinite(term.gain))
+    block.start_gain = block.gain = block_gain.linear(path);
+    for (const auto& term : block.coefficients)
+        if (!std::isfinite(term.gain * block.gain))
             throw BindingError(Kind::invalid, path, block.where, "unrepresentable Matrix gain");
+    if (jump && source.interpolation_length) {
+        block.interpolation = source.interpolation_length->seconds;
+        if (source.duration && block.interpolation > source.duration->seconds)
+            throw BindingError(Kind::invalid, path, source.interpolation_length->where,
+                               "Matrix interpolation exceeds block duration");
+    }
+    if (previous && block.begin == *previous->end) {
+        if (!jump)
+            block.interpolation = source.duration->seconds;
+        if (block.interpolation > 0)
+            interpolate(block, *previous, path);
+    } else if (block.end)
+        block.interpolation = {}; // First block or a gap: hold the target throughout.
+    return *output;
+}
+
+std::pair<std::size_t, Row> read_row(const ParsedDocument& doc, const Properties& properties,
+                                     const std::string& id, std::size_t index, const Layout& layout,
+                                     allocation::Budget& budget, const std::string& path) {
+    const auto& channel = doc.elements.at(id);
+    if (channel.blocks.empty())
+        throw BindingError(Kind::invalid, path, channel.where, "missing Matrix audioBlockFormat");
+    if (doc.definitions->lookup(adm::parseAudioChannelFormatId(id))->has<adm::Frequency>())
+        throw BindingError(Kind::unsupported, path, channel.where, "Matrix channel frequency");
+    Fields fields;
+    if (const auto found = properties.find(id); found != properties.end())
+        fields = found->second;
+    budget.charge(path, channel.where, fields.size() + channel.blocks.size());
+    Row row{index, {}};
+    row.blocks.reserve(channel.blocks.size());
+    std::optional<std::size_t> output;
+    for (std::size_t i = 0; i < channel.blocks.size(); ++i) {
+        const auto& source = channel.blocks[i];
+        const auto context = path + "/" + (source.id.empty() ? "audioBlockFormat" : source.id);
+        auto& block = row.blocks.emplace_back();
+        block.where = source.where;
+        if (source.rtime)
+            block.begin = source.rtime->seconds;
+        const auto* previous = i ? &row.blocks[i - 1] : nullptr;
+        if (source.duration && source.rtime) {
+            block.end = block.begin + source.duration->seconds;
+            if (previous && block.begin < *previous->end)
+                throw BindingError(Kind::invalid, context, source.rtime->where, "overlapping Matrix blocks");
+        } else if (channel.blocks.size() != 1 || source.duration || block.begin != 0)
+            throw BindingError(Kind::invalid, context, source.where,
+                               "timed Matrix blocks require rtime and duration");
+        std::size_t n{};
+        while (n < fields.size() && fields[n]->block_index == i)
+            ++n;
+        if (n < fields.size() && !fields[n]->block_index)
+            throw BindingError(Kind::unsupported, path + "/" + fields[n]->local_name, fields[n]->where,
+                               "unsupported Matrix channel property");
+        const auto target = read_block(block, doc, source, fields.first(n), previous, layout, context);
+        row.term_count += block.coefficients.size();
+        fields = fields.subspan(n);
+        if (output && *output != target)
+            throw BindingError(Kind::unsupported, context, source.where, "changing Matrix output channel");
+        output = target;
     }
     return {*output, std::move(row)};
 }
@@ -167,21 +288,22 @@ bool pack_reference(Packs& packs, const ParsedDocument& document, const SourcePr
 
 DirectPack compile(const ParsedDocument& doc, const Properties& properties, const std::string& id,
                    const allocation::Pack& channels, const allocation::Pack& inputs,
-                   const allocation::Pack& outputs, allocation::Budget& budget, const std::string& path) {
+                   const allocation::Pack& outputs, std::uint32_t sample_rate, std::size_t max_time_digits,
+                   allocation::Budget& budget, const std::string& path) {
     const auto where = doc.elements.at(id).where;
     if (inputs.empty() || outputs.empty() || channels.size() != outputs.size())
         throw BindingError(Kind::invalid, path, where, "empty pack or inconsistent Matrix dimensions");
     DirectPack result;
-    Slots input_slots, output_slots;
+    Layout layout{sample_rate, max_time_digits};
     budget.charge(path, where, inputs.size() + outputs.size());
     for (const auto& input : inputs) {
-        input_slots.emplace(input.channel, result.inputs.size());
+        layout.inputs.emplace(input.channel, result.inputs.size());
         // BS.2127-1 §5.2.6.1.1: each input UID references the Matrix pack itself.
         result.inputs.push_back({{id}, input.channel});
     }
     for (const auto& output : outputs) {
         budget.charge(path, where, output.packs.size());
-        output_slots.emplace(output.channel, result.outputs.size());
+        layout.outputs.emplace(output.channel, result.outputs.size());
         auto& item = result.outputs.emplace_back(output);
         item.packs.insert(item.packs.begin(), id);
     }
@@ -190,9 +312,8 @@ DirectPack compile(const ParsedDocument& doc, const Properties& properties, cons
     result.rows.resize(outputs.size());
     for (std::size_t i = 0; i < channels.size(); ++i) {
         const auto& channel = channels[i].channel;
-        auto [output, row] = read_row(doc, properties, channel, i, input_slots, output_slots, budget,
-                                      path + "/" + channel);
-        if (!result.rows[output].coefficients.empty())
+        auto [output, row] = read_row(doc, properties, channel, i, layout, budget, path + "/" + channel);
+        if (!result.rows[output].blocks.empty())
             throw BindingError(Kind::invalid, path, doc.elements.at(channel).where,
                                "multiple Matrix rows target " + outputs[output].channel);
         result.rows[output] = std::move(row);

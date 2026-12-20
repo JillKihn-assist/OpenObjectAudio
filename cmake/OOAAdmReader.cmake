@@ -22,7 +22,7 @@ if(BUILD_TESTING)
 endif()
 
 if(TARGET ooa_bw64_source)
-    add_library(ooa_adm_reader STATIC src/adm/reader.cpp src/adm/serial.cpp)
+    add_library(ooa_adm_reader STATIC src/adm/reader.cpp src/adm/matrix_pcm.cpp src/adm/serial.cpp)
     target_link_libraries(ooa_adm_reader PUBLIC ooa PRIVATE ooa_adm_timeline ooa_bw64_source)
     set_target_properties(ooa_adm_reader PROPERTIES CXX_EXTENSIONS OFF)
 

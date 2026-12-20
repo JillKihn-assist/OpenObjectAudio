@@ -3,7 +3,7 @@
 #include "hoa_nfc.hpp"
 #include "layout_mix.hpp"
 #include "mix_levels.hpp"
-#include "psr_51.hpp"
+#include "psr.hpp"
 #include "../adm_screen.hpp"
 #include "../nominal_speaker.hpp"
 #include "../sample_interpolation.hpp"
@@ -70,7 +70,32 @@ struct PannerLayout {
     std::vector<std::size_t> target_indices;
     std::optional<detail::AdmScreenEdges> screen{};
     bool psr_5_1{};
+    std::optional<detail::PsrLayout> psr_auto;
 };
+
+// The fold matrices are in host plane order. Both the role order and the
+// directions matter, as other presets share the same channel counts.
+std::optional<detail::PsrLayout> auto_layout(const SpeakerLayout& target) {
+    using enum SpeakerRole;
+    using enum detail::PsrLayout;
+    constexpr std::array seven{front_left, front_right, centre, lfe, side_left, side_right, rear_left, rear_right};
+    constexpr std::array five{front_left, front_right, centre, lfe, surround_left, surround_right};
+    constexpr std::array heights{top_front_left, top_front_right, top_rear_left, top_rear_right};
+    const auto matches = [](const Speaker& a, SpeakerRole b) {
+        if (a.role != b) return false;
+        if (b == lfe) return true;
+        const auto expected = detail::nominal_speaker(b);
+        return a.position->azimuth == expected.position->azimuth && a.position->elevation == expected.position->elevation;
+    };
+    if (std::ranges::equal(target, seven, matches)) return surround_7_1;
+    const auto speakers = std::span(target);
+    if (speakers.size() < heights.size() || !std::ranges::equal(speakers.last(heights.size()), heights, matches))
+        return {};
+    const auto base = speakers.first(speakers.size() - heights.size());
+    if (std::ranges::equal(base, five, matches)) return surround_5_1_4;
+    if (std::ranges::equal(base, seven, matches)) return surround_7_1_4;
+    return {};
+}
 
 // A target is matched to a BS.2051 layout, or to a base layout extended with
 // channels of 9+10+3, by speaker identity. The labels of top front and top
@@ -293,7 +318,8 @@ struct ObjectCalculator {
 
     explicit ObjectCalculator(const PannerLayout& profile)
         : calculator(profile.layout), targets(profile.target_indices),
-          direct(targets.size()), diffuse(targets.size()), screen(profile.screen), psr_5_1(profile.psr_5_1) {
+          direct(targets.size()), diffuse(targets.size()), screen(profile.screen), psr_5_1(profile.psr_5_1),
+          psr_auto(profile.psr_auto) {
         const auto& layout = profile.layout;
         for (std::size_t c = 0; c < layout.channels().size(); ++c) {
             const auto& channel = layout.channels()[c];
@@ -319,6 +345,7 @@ struct ObjectCalculator {
     std::vector<double> direct, diffuse;
     std::optional<detail::AdmScreenEdges> screen; // Of the reproduction screen.
     bool psr_5_1{};
+    std::optional<detail::PsrLayout> psr_auto;
     // BS.2127 splits an object's gains into a direct part, scaled by
     // sqrt(1 - diffuse), and a diffuse part, scaled by sqrt(diffuse).
     enum class Part { direct, diffuse } part = Part::direct;
@@ -647,17 +674,20 @@ struct ObjectCalculator {
         const AdmExtent extent{controls.arc_cap ? spread.second : spread.first, spread.second, 0};
         const auto& radial = controls.radius;
         const bool interval = radial.radius != radial.radius_aux;
-        if (psr_5_1) {
+        if (psr_5_1 || psr_auto) {
             // The PSR point model supplies directional gains. Snap, screen
             // remapping, exclusions and subsequent smoothing stay in OOA.
             if (spread.first || spread.second || interval || radial.radius < 1.0)
                 throw RenderError::unsupported_object_layout;
-            const auto gains = detail::psr_51_gains(az, el);
-            power.resize(targets.size());
-            for (std::size_t c = 0; c < targets.size(); ++c) {
-                const auto g = gains[targets[c]];
-                power[c] = g * g;
-            }
+            const auto set_power = [&](const auto& gains) {
+                power.resize(targets.size());
+                for (std::size_t c = 0; c < targets.size(); ++c) {
+                    const auto g = gains[targets[c]];
+                    power[c] = g * g;
+                }
+            };
+            if (psr_auto) set_power(detail::psr_gains(*psr_auto, az, el));
+            else set_power(detail::psr_51_gains(az, el));
             if (!controls.excluded.empty()) redistribute(controls.excluded);
             power_gains(state.gain / radial.radius, out);
             return;
@@ -1384,6 +1414,10 @@ EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::u
     : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch), adapt_bed_(options.adapt_bed) {
     if (auto layout = panner_layout(target_)) {
         layout->psr_5_1 = options.psr_5_1;
+        if (options.psr_auto) {
+            layout->psr_auto = auto_layout(target_);
+            if (!layout->psr_auto) return;
+        }
         if (options.screen) layout->screen = detail::adm_screen_edges(*options.screen);
         auto profile = std::make_shared<const PannerLayout>(std::move(*layout));
         try {
@@ -1437,6 +1471,8 @@ RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rat
         }
         auto renderer =
             std::unique_ptr<EarRenderer>(new EarRenderer(std::move(target), sample_rate, epoch, options));
+        if ((options.psr_auto || options.psr_5_1) && !renderer->supports_objects())
+            return {RenderError::unsupported_object_layout, {}};
         if ((options.decorrelate || options.adapt_bed) && !renderer->supports_adm_direct_speakers())
             return {RenderError::unsupported_object_layout, {}};
         return {RenderError::none, std::move(renderer)};

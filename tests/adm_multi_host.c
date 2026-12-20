@@ -8,6 +8,7 @@
 #include <string.h>
 
 #define INIT(type) {.struct_size = sizeof(type)}
+#define BINDING_SIZE_154 (offsetof(ooa_adm_binding_view, matrix_term_count) + sizeof(uint64_t))
 #define CHECK(condition) do { \
     if (!(condition)) { \
         fprintf(stderr, "line %d: %s\n", __LINE__, #condition); \
@@ -185,7 +186,7 @@ static void check_files(const char* directory) {
     ooa_adm_binding_view old = {.struct_size = offsetof(ooa_adm_binding_view, transport_id),
                                 .transport_id = id, .transport_track = UINT32_MAX};
     STATUS(api.adm_binding(original, 0, &old), OOA_OK);
-    const size_t binding_size = api.abi_minor >= 54 ? sizeof(old) : offsetof(ooa_adm_binding_view, matrix_channel_id);
+    const size_t binding_size = api.abi_minor >= 54 ? BINDING_SIZE_154 : offsetof(ooa_adm_binding_view, matrix_channel_id);
     CHECK(old.physical_track_known && old.written_size == old.struct_size && old.required_size >= binding_size);
     CHECK(old.transport_id == id && old.transport_track == UINT32_MAX);
     ooa_frame* held = NULL;
@@ -426,6 +427,75 @@ static void check_matrix_snapshot(const char* directory) {
     api.adm_metadata_release(metadata);
 }
 
+static void check_matrix_timing(const char* directory, int timed) {
+    source data = load(directory, timed ? "matrix-timed.wav" : "matrix-delay.wav");
+    const ooa_adm_input input = {.struct_size = sizeof(input), .context = &data,
+                                 .read_at = read_at, .byte_count = data.size};
+    ooa_adm_limits limits = INIT(ooa_adm_limits);
+    const ooa_adm_config config = {.struct_size = sizeof(config), .limits = &limits};
+    ooa_adm_reader* reader = NULL;
+#if OOA_ABI_MINOR >= 55
+    /* The centre track needs its longest delay once, even when several blocks use it. */
+    const uint64_t bytes = (timed ? 6u : 1u) * sizeof(float);
+    limits.max_matrix_delay_bytes = bytes - 1;
+    ooa_adm_diagnostic diagnostic = INIT(ooa_adm_diagnostic);
+    STATUS(api.adm_reader_open(&input, &config, &reader, &diagnostic), OOA_LIMIT_EXCEEDED);
+    CHECK(!reader && diagnostic.status == OOA_LIMIT_EXCEEDED && diagnostic.stage == OOA_ADM_STAGE_READER);
+    limits.max_matrix_delay_bytes = bytes;
+    if (timed) {
+        /* The four timed blocks share the endpoint budget with other ADM channels. */
+        limits.max_endpoint_checks = 3;
+        STATUS(api.adm_reader_open(&input, &config, &reader, &diagnostic), OOA_LIMIT_EXCEEDED);
+        CHECK(!reader && diagnostic.stage == OOA_ADM_STAGE_TIMELINE);
+        limits.max_endpoint_checks = 4;
+    }
+#endif
+    STATUS(api.adm_reader_open(&input, &config, &reader, NULL), OOA_OK);
+    ooa_adm_metadata* metadata = NULL;
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+
+    /* A 1.54 consumer encounters the timing requirement at the row or the delayed term. */
+    ooa_adm_binding_view row = {.struct_size = BINDING_SIZE_154};
+    STATUS(api.adm_binding(metadata, 0, &row), timed ? OOA_ABI_MISMATCH : OOA_OK);
+    if (!timed) {
+        ooa_adm_matrix_term_view old = {.struct_size = offsetof(ooa_adm_matrix_term_view, gain) + sizeof(double)};
+        STATUS(api.adm_matrix_term(metadata, 0, 0, &old), OOA_OK);
+        CHECK(old.gain == -.25);
+        STATUS(api.adm_matrix_term(metadata, 0, 1, &old), OOA_ABI_MISMATCH);
+    }
+#if OOA_ABI_MINOR >= 55
+    row.struct_size = sizeof(row);
+    STATUS(api.adm_binding(metadata, 0, &row), OOA_OK);
+    CHECK(row.matrix_term_count == (timed ? 12u : 3u) && row.matrix_block_count == (timed ? 4u : 0u));
+    ooa_adm_matrix_block_view block = INIT(ooa_adm_matrix_block_view);
+    STATUS(api.adm_matrix_block(metadata, 0, row.matrix_block_count, &block), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_matrix_block(metadata, UINT64_MAX, 0, &block), OOA_INVALID_ARGUMENT);
+    if (timed) {
+        /* Block 3 starts at 15.25 and finishes its gain ramp at 17.75 samples. */
+        block.struct_size = offsetof(ooa_adm_matrix_block_view, required_size);
+        STATUS(api.adm_matrix_block(metadata, 0, 2, &block), OOA_ABI_MISMATCH);
+        block.struct_size = offsetof(ooa_adm_matrix_block_view, gain) + sizeof(block.gain) - 1;
+        block.gain = .1;
+        STATUS(api.adm_matrix_block(metadata, 0, 2, &block), OOA_OK);
+        CHECK(block.written_size == offsetof(ooa_adm_matrix_block_view, gain) && block.gain == .1);
+        block.struct_size = sizeof(block);
+        STATUS(api.adm_matrix_block(metadata, 0, 2, &block), OOA_OK);
+        CHECK(block.first_term == 6 && block.term_count == 3 && block.start_gain == 2. && block.gain == .5);
+        CHECK(block.begin_sample == 16 && block.begin_fraction.numerator == 3 && block.begin_fraction.denominator == 4);
+        CHECK(block.end_sample == 23 && block.end_fraction.numerator == 0);
+        CHECK(block.interpolation_end_sample == 18 && block.interpolation_end_fraction.numerator == 1 &&
+              block.interpolation_end_fraction.denominator == 4);
+    }
+    ooa_adm_matrix_term_view term = INIT(ooa_adm_matrix_term_view);
+    STATUS(api.adm_matrix_term(metadata, 0, timed ? block.first_term + 1 : 1, &term), OOA_OK);
+    CHECK(term.delay_samples == 1 && term.start_coefficient_gain == (timed ? -.5 : .5));
+    CHECK(term.coefficient_gain == (timed ? .75 : .5) && term.gain == (timed ? .375 : .5));
+#endif
+    api.adm_metadata_release(metadata);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 53, sizeof(api), &api), OOA_OK);
@@ -445,6 +515,10 @@ int main(int argc, char** argv) {
         CHECK(!frame && diagnostic.status == OOA_UNSUPPORTED);
         if (api.adm_matrix_term)
             STATUS(api.adm_matrix_term(NULL, 0, 0, NULL), OOA_UNSUPPORTED);
+#if OOA_ABI_MINOR >= 55
+        if (api.adm_matrix_block)
+            STATUS(api.adm_matrix_block(NULL, 0, 0, NULL), OOA_UNSUPPORTED);
+#endif
         return 0;
     }
     CHECK(capability.supported);
@@ -453,6 +527,13 @@ int main(int argc, char** argv) {
     if (api.abi_minor >= 54) {
         CHECK(api.adm_matrix_term);
         check_matrix_snapshot(argv[1]);
+    }
+    if (api.abi_minor >= 55) {
+#if OOA_ABI_MINOR >= 55
+        CHECK(api.adm_matrix_block);
+#endif
+        check_matrix_timing(argv[1], 0);
+        check_matrix_timing(argv[1], 1);
     }
     return 0;
 }

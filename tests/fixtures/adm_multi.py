@@ -88,7 +88,7 @@ def waves(bits=24, *, compressed=False, divided=False, chna=True, edit_xml=None,
 if __name__ == "__main__":
     import argparse
     from pathlib import Path
-    from adm_matrix import split_waves
+    import adm_matrix as mx
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -98,5 +98,7 @@ if __name__ == "__main__":
         (directory / name).write_bytes(wave)
     for index, (_, xml) in enumerate(documents()):
         (directory / f"frame{index}.xml").write_bytes(xml)
-    for name, data in split_waves().items():
+    for name, data in mx.split_waves().items():
         (directory / f"{name}.wav").write_bytes(data)
+    (directory / "matrix-timed.wav").write_bytes(mx.wave(mx.timed()))
+    (directory / "matrix-delay.wav").write_bytes(mx.wave(mx.document(delayed=True)))

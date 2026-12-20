@@ -2,6 +2,7 @@
 # library compile their existing copies with those annotations disabled.
 add_library(ooa_adm_shared SHARED
     src/adm/reader.cpp
+    src/adm/matrix_pcm.cpp
     src/adm/serial.cpp
     src/adm/writer.cpp
     ${ooa_renderer_sources}

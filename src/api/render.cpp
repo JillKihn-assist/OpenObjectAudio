@@ -505,6 +505,8 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         if (c.profile == OOA_SCENE_PROFILE) {
             allowed_flags = OOA_SCENE_CLONEABLE | OOA_RENDER_HOA_NFC;
             if (c.layout == OOA_5_1) allowed_flags |= OOA_RENDER_PSR_5_1;
+            if (c.layout == OOA_7_1 || c.layout == OOA_5_1_4 || c.layout == OOA_7_1_4)
+                allowed_flags |= OOA_RENDER_PSR_AUTO;
 #if defined(OOA_HAVE_RENDERER) && defined(OOA_HAVE_DTS_STREAMS)
             allowed_flags |= OOA_RENDER_DTS_UHD_V1;
 #endif
@@ -590,6 +592,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
             EarRendererOptions options;
             options.adapt_bed = (c.required_flags & OOA_SCENE_ADAPT_BED) != 0;
             options.psr_5_1 = (c.required_flags & OOA_RENDER_PSR_5_1) != 0;
+            options.psr_auto = (c.required_flags & OOA_RENDER_PSR_AUTO) != 0;
             if (auto st = scene_options(c, options); st != OOA_OK)
                 return st;
             auto setup = EarRenderer::create(r->layout, c.sample_rate, c.epoch, options);

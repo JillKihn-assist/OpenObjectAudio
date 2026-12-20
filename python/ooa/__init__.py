@@ -239,7 +239,8 @@ TABLE = [
     ("adm_file_transports", (I32, P, P, P, P, P), 52),
     ("adm_reader_open_multi", (I32, P, U32, P, P, P), 53),
     ("adm_serial_read_multi", (I32, P, P, U32, U32, P, P), 53),
-    ("adm_matrix_term", (I32, P, U64, U64, P), 54)]
+    ("adm_matrix_term", (I32, P, U64, U64, P), 54),
+    ("adm_matrix_block", (I32, P, U64, U64, P), 55)]
 
 
 class Table(C.Structure):
@@ -655,6 +656,10 @@ class Library:
         """Whether the standard 5.1 scene layout offers PSR panning for physical points."""
         return self._scene_capability("scene_render", 54, 0)
 
+    def can_render_psr_auto(self) -> bool:
+        """Whether the scene renderer offers PSR panning for 7.1, 5.1.4 and 7.1.4."""
+        return self._scene_capability("scene_render", 55, 0)
+
     def can_render_dts_uhd_playback(self, feature: str = "scene_render") -> bool:
         """Whether the scene renderer accepts the ooa_dts_uhd_v1 playback policy."""
         return self._scene_capability(feature, 38, 0) and self._dts_uhd_capability(38, 0)
@@ -693,6 +698,10 @@ class Library:
         """Whether the ADM reader exposes Direct Matrix bindings and their source coefficients."""
         return (self.abi >= (1, 54) and "adm_matrix_term" in self._calls
                 and bool(self._capability(FEATURES.index("adm_read")).supported))
+
+    def can_read_adm_matrix_timing(self) -> bool:
+        """Whether the ADM reader exposes matrix blocks, gain endpoints and input delays."""
+        return self.abi >= (1, 55) and "adm_matrix_block" in self._calls and self.can_read_adm_matrix()
 
     def can_read_adm_xml_gzip(self) -> bool:
         """Whether compressed BXML and SXML payloads can be read."""
@@ -739,11 +748,13 @@ class Library:
                 "adm_transports": self.can_read_adm_transports(),
                 "adm_multi_transport": self.can_read_adm_multi_transport(),
                 "adm_matrix": self.can_read_adm_matrix(),
+                "adm_matrix_timing": self.can_read_adm_matrix_timing(),
                 "adm_xml_gzip": self.can_read_adm_xml_gzip(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "hoa_nfc": self.can_render_hoa_nfc(),
                 "hoa_nfc_binaural": self.can_render_hoa_nfc("scene_binaural"),
                 "psr_5_1": self.can_render_psr_5_1(),
+                "psr_auto": self.can_render_psr_auto(),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
                 "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),

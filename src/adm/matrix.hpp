@@ -14,12 +14,20 @@ bool pack_reference(Packs& packs, const ParsedDocument& document, const SourcePr
 
 struct Coefficient {
     std::size_t input_slot;
-    double gain;
+    double gain, start_gain;
+    std::optional<std::uint64_t> delay_samples; // Empty if too large to apply to raw PCM.
+};
+struct Block {
+    XmlLocation where;
+    ExactSeconds begin, interpolation;
+    std::optional<ExactSeconds> end; // Object-relative seconds. An untimed row has one open block.
+    double gain{1.}, start_gain{1.};
+    std::vector<Coefficient> coefficients;
 };
 struct Row {
     std::size_t matrix_slot;
-    std::vector<Coefficient> coefficients;
-    std::optional<XmlLocation> positive_delay; // Only raw PCM needs delay processing.
+    std::vector<Block> blocks;
+    std::size_t term_count{}; // Storage required by each raw PCM binding.
 };
 
 struct DirectPack {
@@ -30,6 +38,7 @@ struct DirectPack {
 using Properties = std::map<std::string, std::vector<const SourceProperty*>>;
 DirectPack compile(const ParsedDocument& document, const Properties& properties, const std::string& id,
                    const allocation::Pack& channels, const allocation::Pack& inputs,
-                   const allocation::Pack& outputs, allocation::Budget& budget, const std::string& path);
+                   const allocation::Pack& outputs, std::uint32_t sample_rate, std::size_t max_time_digits,
+                   allocation::Budget& budget, const std::string& path);
 
 } // namespace ooa::adm_detail::matrix

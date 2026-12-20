@@ -67,6 +67,8 @@ struct AdmReaderLimits {
     std::uint32_t max_ds64_entries = 4'096;
     // Requested encoded, interleaved and planar PCM payload for one read.
     std::size_t max_pcm_bytes_per_read = 1024 * 1024;
+    // Retained input samples for Direct Matrix delays, shared across output rows.
+    std::size_t max_matrix_delay_bytes = 16 * 1024 * 1024;
 };
 
 enum class AdmXmlCarrier { none, axml, bxml, sxml, serial };
@@ -137,7 +139,19 @@ struct AdmMatrixTerm {
     double gain{};
     std::optional<std::string> transport_id;
     std::optional<std::uint32_t> transport_track;
+    std::uint64_t delay_samples{};
+    double coefficient_gain{1.0}, start_coefficient_gain{1.0};
     bool operator==(const AdmMatrixTerm&) const = default;
+};
+
+// The gain ramp starts at the block start, and may end before the block ends.
+// Times are absolute sample ceilings minus their corresponding fractions.
+struct AdmMatrixBlock {
+    std::uint64_t first_term{}, term_count{};
+    AdmGainRamp gain{};
+    std::int64_t end_sample{};
+    SampleFraction end_fraction{};
+    bool operator==(const AdmMatrixBlock&) const = default;
 };
 
 struct AdmElementSource {
@@ -157,6 +171,7 @@ struct AdmElementSource {
     std::optional<std::uint32_t> transport_track;
     std::optional<std::string> matrix_channel_id;
     std::vector<AdmMatrixTerm> matrix_terms;
+    std::vector<AdmMatrixBlock> matrix_blocks;
     bool operator==(const AdmElementSource&) const = default;
 };
 

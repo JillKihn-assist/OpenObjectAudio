@@ -102,12 +102,33 @@ void check_retry(const ooa_api_v1& api, ooa_adm_reader* reader) {
     api.frame_release(frame);
 }
 
-void serial_retry(const ooa_api_v1& api, bool multi) {
+void serial_retry(const ooa_api_v1& api, bool multi, bool delayed) {
     static constexpr char multi_frame[] =
         SADM_FRAME("1", "00000", "full") "timeReference='local'/>"
         "<transportTrackFormat transportID='TP_0001'><audioTrack trackID='1'/></transportTrackFormat>"
         SADM_TRANSPORT("TP_0002", "2") SADM_METADATA SADM_STATIC_ELEMENTS SADM_CHANNEL("1", "30") SADM_END_FRAME;
-    const auto* xml = multi ? multi_frame : adm_serial_full;
+    // The centre input on track 2 is delayed by two samples at 48 kHz.
+    static constexpr char matrix_frame[] =
+        SADM_FRAME("1", "00000", "full") "/>"
+        "<transportTrackFormat transportID='TP_0001'><audioTrack trackID='1'/></transportTrackFormat>"
+        SADM_TRANSPORT("TP_0002", "2") SADM_METADATA SADM_PROGRAMME("delay")
+        "<audioContent audioContentID='ACO_1001' audioContentName='c'>"
+        "<audioObjectIDRef>AO_1001</audioObjectIDRef></audioContent>"
+        "<audioObject audioObjectID='AO_1001' audioObjectName='o'>"
+        "<audioPackFormatIDRef>AP_00021001</audioPackFormatIDRef>"
+        "<audioTrackUIDRef>ATU_00000001</audioTrackUIDRef></audioObject>"
+        "<audioTrackUID UID='ATU_00000001'><audioChannelFormatIDRef>AC_00010003</audioChannelFormatIDRef>"
+        "<audioPackFormatIDRef>AP_00021001</audioPackFormatIDRef></audioTrackUID>"
+        "<audioPackFormat audioPackFormatID='AP_00021001' audioPackFormatName='p' typeLabel='0002'>"
+        "<inputPackFormatIDRef>AP_00010001</inputPackFormatIDRef>"
+        "<outputPackFormatIDRef>AP_00010001</outputPackFormatIDRef>"
+        "<audioChannelFormatIDRef>AC_00021001</audioChannelFormatIDRef></audioPackFormat>"
+        "<audioChannelFormat audioChannelFormatID='AC_00021001' audioChannelFormatName='c' typeLabel='0002'>"
+        "<audioBlockFormat audioBlockFormatID='AB_00021001_00000001'>"
+        "<outputChannelFormatIDRef>AC_00010003</outputChannelFormatIDRef>"
+        "<matrix><coefficient delay='0.05'>AC_00010003</coefficient></matrix>"
+        "</audioBlockFormat></audioChannelFormat>" SADM_END_FRAME;
+    static constexpr char continuation[] = SADM_FRAME("2", "00004", "intermediate") "/></frameHeader></frame>";
     const ooa_adm_transport_layout layout[] = {{"TP_0001", 1}, {"TP_0002", 2}};
     ooa_adm_serial_config config{sizeof(config), 0, 48000, 2, "APR_1001", "TP_0002"};
     if (multi) {
@@ -122,12 +143,13 @@ void serial_retry(const ooa_api_v1& api, bool multi) {
     ooa_adm_serial_view view{sizeof(view)};
     ooa_adm_diagnostic diagnostic{sizeof(diagnostic)};
     ooa_frame* frame{};
-    const float pcm[] = {0, .25f, 0, -.5f, 0, .75f, 0, -1};
+    const float pcm[] = {0, .25f, 0, -.5f, 0, .75f, 0, -1, 0, .125f, 0, -.375f, 0, .625f, 0, -.875f};
+    const float rejected[8]{};
     const float spare[] = {.125f, .125f, .125f, .125f};
-    const auto deliver = [&](uint32_t start, uint32_t count) {
-        if (!multi) return api.adm_serial_read(reader, pcm + 2 * start, count, &frame, &diagnostic);
+    const auto deliver = [&](const float* input, uint32_t start, uint32_t count) {
+        if (!multi) return api.adm_serial_read(reader, input + 2 * start, count, &frame, &diagnostic);
         const ooa_adm_transport_pcm blocks[] = {
-            {"TP_0002", pcm + 2 * start, view.start_sample + start, view.epoch, 48000, 2, count},
+            {"TP_0002", input + 2 * start, view.start_sample + start, view.epoch, 48000, 2, count},
             {"TP_0001", spare + start, view.start_sample + start, view.epoch, 48000, 1, count},
         };
         return api.adm_serial_read_multi(reader, blocks, 2, count, &frame, &diagnostic);
@@ -135,16 +157,26 @@ void serial_retry(const ooa_api_v1& api, bool multi) {
     // The multi-input retry starts after one delivered sample. Rolling back
     // the whole interval would put both caller blocks on the wrong clock.
     const uint32_t start = multi ? 1 : 0;
-    const auto prepare = [&] {
+    const auto push = [&](const char* xml, int64_t position) {
         CHECK(api.adm_serial_push(reader, reinterpret_cast<const uint8_t*>(xml), std::strlen(xml),
                                   &view, nullptr) == OOA_OK);
-        CHECK(view.sample_count == 4);
+        CHECK(view.start_sample == position && view.sample_count == 4);
+    };
+    const auto prepare = [&] {
+        if (delayed) {
+            push(matrix_frame, 0);
+            CHECK(deliver(pcm, 0, 4) == OOA_OK && frame);
+            api.frame_release(frame);
+            push(continuation, 4);
+        } else {
+            push(multi ? multi_frame : adm_serial_full, 0);
+        }
         if (start) {
-            CHECK(deliver(0, start) == OOA_OK && frame);
+            CHECK(deliver(pcm + 2 * view.start_sample, 0, start) == OOA_OK && frame);
             api.frame_release(frame);
         }
     };
-    const auto read = [&] { return deliver(start, 4 - start); };
+    const auto read = [&] { return deliver(rejected, start, 4 - start); };
     prepare();
     CHECK(measure(0, read) == OOA_OK && frame);
     const auto total = allocations;
@@ -157,20 +189,24 @@ void serial_retry(const ooa_api_v1& api, bool multi) {
         CHECK(diagnostic.status == OOA_OUT_OF_MEMORY);
         uint32_t remaining{};
         CHECK(api.adm_serial_remaining(reader, &remaining) == OOA_OK && remaining == 4 - start);
-        // Retry with a shorter buffer. Neither the XML nor the PCM cursor
-        // should need replay after a failed allocation in a C frame view.
-        CHECK(deliver(start, 1) == OOA_OK && frame);
-        ooa_frame_info info{sizeof(info)};
-        CHECK(api.frame_info(frame, &info) == OOA_OK && info.epoch == view.epoch &&
-              info.start_sample == view.start_sample + start);
-        ooa_signal_view signal{sizeof(signal)};
-        CHECK(api.frame_signal(frame, 0, &signal) == OOA_OK && signal.sample_count == 1 &&
-              signal.samples[0] == pcm[2 * start + 1]);
-        CHECK(api.adm_serial_remaining(reader, &remaining) == OOA_OK && remaining == 3 - start);
-        api.frame_release(frame);
+        // Retry sample by sample with different PCM. A failed C view must
+        // preserve the prior input history and leave no rejected samples in it.
+        for (uint32_t i = start; i < 4; ++i) {
+            CHECK(deliver(pcm + 2 * view.start_sample, i, 1) == OOA_OK && frame);
+            ooa_frame_info info{sizeof(info)};
+            CHECK(api.frame_info(frame, &info) == OOA_OK && info.epoch == view.epoch &&
+                  info.start_sample == view.start_sample + i);
+            const auto source = info.start_sample - (delayed ? 2 : 0);
+            ooa_signal_view signal{sizeof(signal)};
+            CHECK(api.frame_signal(frame, 0, &signal) == OOA_OK && signal.sample_count == 1 &&
+                  signal.samples[0] == pcm[2 * source + 1]);
+            CHECK(api.adm_serial_remaining(reader, &remaining) == OOA_OK && remaining == 3 - i);
+            api.frame_release(frame);
+        }
     }
     api.adm_serial_destroy(reader);
-    std::printf("verified %zu %sserial read allocation failures\n", total, multi ? "multi-input " : "");
+    std::printf("verified %zu %sserial read allocation failures%s\n", total, multi ? "multi-input " : "",
+                delayed ? " with matrix history" : "");
 }
 
 void sxml_retry(const ooa_api_v1& api, Bytes bytes) {
@@ -228,8 +264,10 @@ int main(int argc, char** argv) {
     CHECK(argc == 3);
     ooa_api_v1 api{};
     CHECK(ooa_get_api(1, 53, sizeof(api), &api) == OOA_OK);
-    serial_retry(api, false);
-    serial_retry(api, true);
+    for (bool multi : {false, true}) {
+        serial_retry(api, multi, false);
+        serial_retry(api, multi, true);
+    }
     sxml_retry(api, load(argv[2]));
     auto bytes = load(argv[1]);
     ooa_adm_input input{sizeof(input), 0, &bytes, read_at, bytes.size()};

@@ -141,6 +141,7 @@ using PhysicalRamp = FrameRamp<ObjectState>;
 struct SampleFraction {
     std::uint64_t numerator{};
     std::uint64_t denominator{1};
+    bool operator==(const SampleFraction&) const = default;
 };
 
 // Renderers interpolate the loudspeaker gains of the two endpoints, not the
@@ -155,6 +156,7 @@ struct AdmRamp {
     // Subtract each fraction in [0, 1) from its integer to get the true endpoint.
     SampleFraction begin_fraction{};
     SampleFraction end_fraction{};
+    bool operator==(const AdmRamp&) const = default;
 };
 
 using AdmPolarRamp = AdmRamp<AdmPolarState>;

@@ -209,6 +209,49 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError):
                 self.library.adm_serial_reader(sample_rate=48000, channels=2)
 
+    def test_adm_matrix_timing_capability_and_static_gain(self):
+        from xml.etree.ElementTree import SubElement
+        from fixtures import adm_matrix as mx
+
+        enabled = self.library.abi >= (1, 55) and self.library.capabilities()["adm_read"]
+        self.assertEqual(self.library.can_read_adm_matrix_timing(), enabled)
+        self.assertEqual(self.library.capability_report()["adm_matrix_timing"], enabled)
+        if not self.library.can_read_adm_matrix():
+            return
+        with patch.object(self.library, "abi", (1, 54)):
+            self.assertFalse(self.library.can_read_adm_matrix_timing())
+            self.assertTrue(self.library.can_read_adm_matrix())
+
+        # A zero row gain hides the individual signed coefficients in the ABI 1.54 product.
+        xml = mx.document()
+        left = xml.find(f"audioChannelFormat[@audioChannelFormatID='{mx.MATRIX[0]}']/audioBlockFormat")
+        SubElement(left, "gain").text = "0"
+        source = mx.wave(xml)
+        with self.library.adm_reader(source) as reader:
+            binding = reader.metadata.bindings[0]
+            self.assertEqual(list(reader.read().plane(binding.signal_id)), [0] * len(mx.SAMPLES))
+        self.assertEqual(binding.matrix_blocks, ())
+        self.assertEqual(tuple(t.gain for t in binding.matrix_terms), (0, 0, 0))
+        for term, gain in zip(binding.matrix_terms, (-.25, .5, 1)):
+            self.assertEqual((term.delay_samples, term.start_coefficient_gain, term.coefficient_gain),
+                             (0, gain, gain) if enabled else (None, None, None))
+        if enabled:
+            # Ask the same reader for ABI 1.54 views. A missing coefficient must
+            # remain distinguishable from an explicitly zero coefficient.
+            def legacy_view(kind):
+                view = ooa.sized(kind)
+                if kind is ooa.adm.BindingView:
+                    view.struct_size = kind.matrix_block_count.offset
+                elif kind is ooa.adm.MatrixTermView:
+                    view.struct_size = kind.delay_samples.offset
+                return view
+
+            with patch.object(ooa.adm, "sized", legacy_view), self.library.adm_reader(source) as reader:
+                legacy = reader.metadata.bindings[0]
+            terms = tuple(replace(t, delay_samples=None, start_coefficient_gain=None, coefficient_gain=None)
+                          for t in binding.matrix_terms)
+            self.assertEqual(legacy, replace(binding, matrix_terms=terms))
+
     def test_truehd_table_matches_capabilities(self):
         # ABI 1.7 config through layout, fourth presentation. Check the raw
         # table entries without requiring a high-level TrueHD wrapper.
@@ -5167,6 +5210,13 @@ class SceneTests(unittest.TestCase):
             self.assertAlmostEqual(left_pcm[i], x, delta=1e-7)
             self.assertAlmostEqual(right_pcm[i], y, delta=1e-7)
 
+    def point_impulse(self, position):
+        S = ooa.scene
+        source = S.Endpoint(position, 1)
+        step = S.Update(7, "physical_linear", "initial", 0, 0, source, source)
+        point = S.Element(7, "object", (3,), ())
+        return S.SceneFrame(0, 48000, 0, 1, (0, 1), (3,), (array.array("f", [1]),), (point,), (step,))
+
     def test_point_panner_selection(self):
         enabled = self.library.abi >= (1, 54) and self.library.capabilities()["scene_render"]
         self.assertEqual(self.library.can_render_psr_5_1(), enabled)
@@ -5183,11 +5233,7 @@ class SceneTests(unittest.TestCase):
             return
 
         # The upper left-front virtual speaker folds to FL alone in TS 103 584 Tables 34 and 60.
-        S = ooa.scene
-        source = S.Endpoint((-0.5, 0.5, math.sqrt(0.5)), 1)
-        step = S.Update(7, "physical_linear", "initial", 0, 0, source, source)
-        point = S.Element(7, "object", (3,), ())
-        frame = S.SceneFrame(0, 48000, 0, 1, (0, 1), (3,), (array.array("f", [1]),), (point,), (step,))
+        frame = self.point_impulse((-.5, .5, math.sqrt(.5)))
 
         def gains(**options):
             with self.library.renderer("5.1", sample_rate=48000, **options) as renderer:
@@ -5201,6 +5247,36 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(len(psr), 6)
         for value, expected in zip(psr, (1, 0, 0, 0, 0, 0)):
             self.assertAlmostEqual(value, expected, delta=1e-6)
+
+    def test_point_panner_auto(self):
+        enabled = self.library.abi >= (1, 55) and self.library.capabilities()["scene_render"]
+        self.assertEqual(self.library.can_render_psr_auto(), enabled)
+        self.assertEqual(self.library.capability_report()["psr_auto"], enabled)
+        for layout, profile in (("5.1", "scene"), ("7.1.2", "scene"), ("binaural", "scene"), ("7.1", "oamd")):
+            with self.subTest(layout=layout, profile=profile), self.assertRaises(ValueError):
+                self.library.renderer(layout, profile=profile, sample_rate=48000, point_panner="psr-auto")
+        with patch.object(self.library, "abi", (1, 54) if enabled else self.library.abi):
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.renderer("7.1", sample_rate=48000, point_panner="psr-auto")
+            self.assertEqual(missing.exception.feature, "psr_auto")
+        if not enabled:
+            return
+
+        # Lower front virtual centre. Fold the two -3 dB rays at ±45° onto the
+        # front pair (±30°) and the next pair (±90° or ±110°).
+        frame = self.point_impulse((0, math.sqrt(.5), -math.sqrt(.5)))
+        for layout, count, angle in (("7.1", 8, 90), ("5.1.4", 10, 110), ("7.1.4", 12, 90)):
+            scale = 10 ** (-3 / 20) / math.sin(math.radians(angle - 30))
+            front = scale * math.sin(math.radians(angle - 45))
+            side = scale * math.sin(math.radians(15))
+            expected = (front, front, 1, 0, side, side) + (0,) * (count - 6)
+            norm = math.hypot(*expected)
+            with self.subTest(layout=layout), self.library.renderer(
+                    layout, sample_rate=48000, point_panner="psr-auto") as renderer:
+                planes = renderer.process(frame).planes
+                self.assertEqual(len(planes), count)
+                for plane, gain in zip(planes, expected):
+                    self.assertAlmostEqual(plane[0], gain / norm, delta=1e-6)
 
     def test_point_controls_roundtrip_and_legacy(self):
         S = ooa.scene

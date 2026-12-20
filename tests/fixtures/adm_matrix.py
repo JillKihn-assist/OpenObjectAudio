@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """A 5.1 → stereo ADM Direct Matrix and an independently authored stereo control."""
+from copy import deepcopy
 import struct
 from xml.etree import ElementTree as ET
 
@@ -27,13 +28,13 @@ PACK = "AP_00021001"
 STEREO = "AP_00010002"
 
 
-def expected(*, db=False, delayed=False):
+def expected(*, db=False, delayed=False, samples=SAMPLES):
     """Closed-form Lo/Ro in sample order, independent of the XML and track permutations."""
     # BS.2127-1 §6.6.4 rounds 0.03125 ms at 48 kHz (1.5 samples) to one sample.
     centre_gain = 10 ** (-6 / 20) if db else .5
     rows = []
-    for i, (left, right, centre, _, ls, rs) in enumerate(SAMPLES):
-        lo_centre = (SAMPLES[i - 1][2] if i else 0) if delayed else centre
+    for i, (left, right, centre, _, ls, rs) in enumerate(samples):
+        lo_centre = (samples[i - 1][2] if i else 0) if delayed else centre
         rows.append((left + centre_gain * lo_centre - ls / 4, right - centre / 4 + .75 * rs))
     return tuple(rows)
 
@@ -106,6 +107,52 @@ def document(*, applied=False, legacy=False, db=False, delayed=False):
     return root
 
 
+def timed():
+    """Lo changes at 8.5, 15.25 and 23 samples. Ro remains static."""
+    root = document()
+    root.set("version", "ITU-R_BS.2076-3")
+    channel = root.find(f"audioChannelFormat[@audioChannelFormatID='{MATRIX[0]}']")
+    template = channel.find("audioBlockFormat")
+    channel.remove(template)
+    # Times in quarter-samples. The last two blocks use a short ramp and a step.
+    for n, (start, duration, gain, centre, delay) in enumerate((
+            (0, 34, "1", "0.5", "0.03125"),
+            (34, 27, "2", "-0.5", "0.125"),
+            (61, 31, "0.5", "0.75", "0.03125"),
+            (92, 32, "1", "0.25", "0.03125")), 1):
+        block = deepcopy(template)
+        block.attrib.update(audioBlockFormatID=f"AB_{MATRIX[0][3:]}_{n:08X}",
+                            rtime=f"00:00:00.{start:06}S192000", duration=f"00:00:00.{duration:06}S192000")
+        ET.SubElement(block, "gain").text = gain
+        block.find(f"matrix/coefficient[.='{INPUTS[2]}']").attrib.update(gain=centre, delay=delay)
+        if n >= 3:
+            jump = ET.SubElement(block, "jumpPosition")
+            jump.text = "1"
+            if n == 3:
+                jump.set("interpolationLength", "5S96000")
+        channel.append(block)
+    return root
+
+
+def timed_expected():
+    """BS.2076-3 §9.3 interpolates row and coefficient gains separately."""
+    rows = []
+    for i, (left, right, centre, _, ls, rs) in enumerate(SAMPLES):
+        if i < 8.5:
+            gain, c, delay = 1, .5, 1
+        elif i < 15.25:
+            t = (i - 8.5) / 6.75
+            gain, c, delay = 1 + t, .5 - t, 6
+        elif i < 23:
+            t = min(1, (i - 15.25) / 2.5)
+            gain, c, delay = 2 - 1.5 * t, -.5 + 1.25 * t, 1
+        else:
+            gain, c, delay = 1, .25, 1
+        delayed = SAMPLES[i - delay][2] if i >= delay else 0
+        rows.append((gain * (left + c * delayed - ls / 4), right - centre / 4 + .75 * rs))
+    return tuple(rows)
+
+
 def _bw64(root, bits, tracks, rows, samples, metadata=None):
     step = bits // 8
     stride = step * len(tracks)
@@ -170,30 +217,38 @@ def expansion(repeat=1):
     return _bw64(root, 24, (1, 0), (0, 1), SAMPLES * repeat)
 
 
-def serial(transports, index=0, *, db=False):
+def serial(transports, index=0, *, scene=None):
     """A full S-ADM snapshot with an explicit UID mapping for each transport."""
+    if scene is None:
+        scene = document()
+    rate = scene.find("audioTrackUID").get("sampleRate")
+    start = str(index * len(SAMPLES)).zfill(len(rate))
     frame = ET.Element("frame", version="ITU-R_BS.2125-1")
     header = ET.SubElement(frame, "frameHeader")
     ET.SubElement(header, "frameFormat", frameFormatID=f"FF_{index + 1:08X}", type="full",
-                  start=f"00:00:00.{index * len(SAMPLES):05}S48000", duration=f"{len(SAMPLES)}S48000")
+                  start=f"00:00:00.{start}S{rate}", duration=f"{len(SAMPLES)}S{rate}")
     for key, indices in sorted(transports.items()):
         mapping = ET.SubElement(header, "transportTrackFormat", transportID=key,
                                 numTracks=str(len(indices)), numIDs=str(len(indices)))
         for local_track, k in enumerate(indices, 1):
             track = ET.SubElement(mapping, "audioTrack", trackID=str(local_track))
             ET.SubElement(track, "audioTrackUIDRef").text = UIDS[k]
-    frame.append(document(db=db))
+    frame.append(scene)
     return ET.tostring(frame)
 
 
-def split_waves(*, change=False):
-    """Carry C, Rs separately from the remaining inputs. The first file holds both snapshots."""
-    docs = [(len(SAMPLES), serial(TRANSPORTS)), (len(SAMPLES), serial(TRANSPORTS, 1, db=change))]
+def split_waves(*, change=False, delayed=False):
+    return split_scenes(document(delayed=delayed), document(db=change, delayed=delayed))
+
+
+def split_scenes(*scenes):
+    """Carry C, Rs separately from the remaining inputs. The first file holds the snapshots."""
+    docs = [(len(SAMPLES), serial(TRANSPORTS, i, scene=scene)) for i, scene in enumerate(scenes)]
     metadata = _chunk(b"sxml", _sxml(24, False, False, True, None, docs))
     files = {}
     for key, tracks in TRANSPORTS.items():
         rows = tuple(k for k in ROWS if k in tracks)
-        files[key] = _bw64(document(), 24, tracks, rows, SAMPLES * 2, metadata)
+        files[key] = _bw64(scenes[0], 24, tracks, rows, SAMPLES * len(scenes), metadata)
         metadata = b""
     return files
 
@@ -211,4 +266,5 @@ if __name__ == "__main__":
                           ("db", dict(db=True)), ("delayed", dict(delayed=True))):
         (directory / f"{name}.wav").write_bytes(wave(document(**options)))
     (directory / "reference.wav").write_bytes(reference())
+    (directory / "timed.wav").write_bytes(wave(timed()))
     (directory / "expansion.wav").write_bytes(expansion())

@@ -156,6 +156,7 @@ class Compiler {
     BoundPresentation result;
     const ParsedDocument& doc;
     allocation::Budget budget;
+    std::size_t max_time_digits;
     std::map<std::string, const ChnaEntry*> rows;
     std::map<std::string, std::vector<const SourceProperty*>> properties;
     // libadm synchronizes AT/AS backlinks. Preserve authored claims to detect
@@ -731,29 +732,46 @@ class Compiler {
         const auto& matrix_channels = expand(root, context);
         const auto& inputs = expand(links.input, path);
         const auto& outputs = expand(links.output, path);
-        auto compiled = matrix::compile(doc, properties, root, matrix_channels, inputs, outputs, budget, path);
+        auto compiled = matrix::compile(doc, properties, root, matrix_channels, inputs, outputs,
+                                        result.source.sample_rate, max_time_digits, budget, path);
+        for (const auto& row : compiled.rows)
+            result.matrix_block_count += row.blocks.size();
         return matrices.emplace(root, std::move(compiled)).first->second;
     }
 
     void bind_mix(BoundItem& item, const matrix::Row& row, const allocation::Pack& slots,
                   const allocation::Instance& instance, const std::vector<allocation::Input>& inputs,
                   const std::string& path) {
-        if (row.positive_delay)
-            throw BindingError(Kind::unsupported,
-                               path + "/" + item.pack_path.front() + "/" + *item.matrix_channel_id + "/delay",
-                               *row.positive_delay, "nonzero coefficient delay on raw Matrix inputs");
-        charge(path, origin(*item.matrix_channel_id), row.coefficients.size());
+        const auto context = path + "/" + item.pack_path.front() + "/" + *item.matrix_channel_id;
+        charge(context, origin(*item.matrix_channel_id), row.blocks.size() + row.term_count);
         item.signal = SignalId(result.source.channels + ++mixed_signals);
-        item.matrix_terms.reserve(row.coefficients.size());
-        for (const auto& coefficient : row.coefficients) {
-            auto& term = item.matrix_terms.emplace_back();
-            term.channel_id = slots[coefficient.input_slot].channel;
-            term.gain = coefficient.gain;
-            if (auto label = instance.labels[coefficient.input_slot]) {
-                term.uid = inputs[label - 1].uid;
-                const auto& track = *rows.at(*term.uid);
-                term.physical_track = track.track_index;
-                term.chna_row = track.row;
+        item.matrix_terms.reserve(row.term_count);
+        if (item.matrix_end) {
+            auto [timing, fresh] = result.matrix_timing.try_emplace(*item.matrix_channel_id);
+            if (fresh) {
+                timing->second.reserve(row.blocks.size());
+                for (const auto& block : row.blocks)
+                    timing->second.push_back({block.coefficients.size(), block.start_gain, block.gain,
+                                              block.interpolation});
+            }
+        }
+        for (const auto& block : row.blocks) {
+            for (const auto& coefficient : block.coefficients) {
+                auto& term = item.matrix_terms.emplace_back();
+                term.channel_id = slots[coefficient.input_slot].channel;
+                term.gain = block.gain * coefficient.gain;
+                term.coefficient_gain = coefficient.gain;
+                term.start_coefficient_gain = coefficient.start_gain;
+                if (!coefficient.delay_samples)
+                    throw BindingError(Kind::resource_limit, context + "/delay", block.where,
+                                       "Matrix delay exceeds the sample counter range");
+                term.delay_samples = *coefficient.delay_samples;
+                if (auto label = instance.labels[coefficient.input_slot]) {
+                    term.uid = inputs[label - 1].uid;
+                    const auto& track = *rows.at(*term.uid);
+                    term.physical_track = track.track_index;
+                    term.chna_row = track.row;
+                }
             }
         }
     }
@@ -858,8 +876,14 @@ class Compiler {
                 if (slot.channel.starts_with("AC_0001") && !doc.elements.contains(slot.packs.back()))
                     item.common_pack_id = slot.packs.back();
                 const auto source_slot = direct ? direct->rows[s].matrix_slot : s;
-                if (direct)
+                if (direct) {
                     item.matrix_channel_id = expanded.at(root.id)[source_slot].channel;
+                    const auto& last = direct->rows[s].blocks.back();
+                    item.matrix_end = last.end;
+                    if (!last.end && item.duration && last.interpolation > *item.duration)
+                        throw BindingError(Kind::invalid, path + "/" + root.id + "/" + *item.matrix_channel_id,
+                                           last.where, "Matrix interpolation exceeds object duration");
+                }
                 if (needs_mix)
                     bind_mix(item, direct->rows[s], direct->inputs, instance, inputs, path);
                 else if (auto label = instance.labels[source_slot]) {
@@ -1052,6 +1076,7 @@ class Compiler {
     Compiler(std::shared_ptr<const ParsedDocument> source, PcmFormat pcm, BindingLimits limits,
              std::vector<std::string> complementary_objects)
         : result{std::move(source), pcm}, doc(*result.document), budget{limits.max_work},
+          max_time_digits(limits.max_time_digits),
           requested_objects(std::move(complementary_objects)) {
         for (const auto& [id, e] : doc.elements) {
             if (!id.starts_with("AT_") && !id.starts_with("AS_"))

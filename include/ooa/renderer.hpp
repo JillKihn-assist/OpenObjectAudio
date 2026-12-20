@@ -46,6 +46,8 @@ struct EarRendererOptions {
     double hoa_playback_distance_m{};
     // Physical point panning on the nominal 5.1 bus (TS 103 584).
     bool psr_5_1{};
+    // Use automatic virtual speakers on nominal 7.1, 5.1.4 or 7.1.4.
+    bool psr_auto{};
 };
 
 struct RendererSetup {

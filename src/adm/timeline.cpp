@@ -632,7 +632,7 @@ Integer ceiling(const Samples& samples) {
     return (samples.numerator() + samples.denominator() - 1) / samples.denominator();
 }
 
-std::int64_t clipped_ceiling(const Samples& samples, std::int64_t limit) {
+std::int64_t clipped_ceiling(const ExactSeconds& samples, std::int64_t limit) {
     return samples >= Samples(limit) ? limit : ceiling(samples).convert_to<std::int64_t>();
 }
 
@@ -649,6 +649,34 @@ Endpoint endpoint(const Samples& absolute, const Context& ctx) {
     const Integer remainder = at * absolute.denominator() - absolute.numerator();
     return {at.convert_to<std::int64_t>(),
             {remainder.convert_to<std::uint64_t>(), absolute.denominator().convert_to<std::uint64_t>()}};
+}
+
+// Only the final S-ADM snapshot has object-relative block times. All timed
+// Matrix rows expose their complete block sequence in the metadata snapshot.
+void compile_matrix_blocks(const BoundPresentation& bound, BoundItem& item, const Samples& origin,
+                           const Samples& rate, std::size_t& checks) {
+    const auto& id = *item.matrix_channel_id;
+    const auto& source = bound.document->elements.at(id);
+    const auto& timing = bound.matrix_timing.at(id);
+    const Context ctx{item_path(bound, item) + "/" + id, source.where};
+    if (!charge(checks, timing.size()))
+        ctx.fail(Kind::resource_limit, {}, "absolute ramp endpoint check limit");
+    item.matrix_blocks.reserve(timing.size());
+    std::size_t offset{};
+    for (std::size_t i = 0; i < timing.size(); ++i) {
+        const auto& block = source.blocks[i];
+        const auto& t = timing[i];
+        const auto details = block_context(ctx, &source, i);
+        const auto start = origin + block.rtime->seconds * rate;
+        const auto begin = endpoint(start, details);
+        const auto finish = endpoint(start + t.interpolation * rate, details);
+        const auto end = endpoint(start + block.duration->seconds * rate, details);
+        item.matrix_blocks.push_back({offset, t.term_count,
+                                      {begin.sample, finish.sample, t.start_gain, t.gain,
+                                       begin.fraction, finish.fraction},
+                                      end.sample, end.fraction});
+        offset += t.term_count;
+    }
 }
 
 } // namespace
@@ -678,7 +706,7 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
     auto data = std::make_shared<CompiledTimeline::Data>();
     data->bound = std::move(presentation);
     data->frame_metadata_limit = limits.max_frame_metadata_bytes;
-    const auto& bound = data->bound;
+    auto& bound = data->bound;
     if (bound.items.size() > limits.max_items)
         throw BindingError(Kind::resource_limit, bound.programme.value_or("presentation"), {},
                            "timeline item limit");
@@ -697,7 +725,10 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
                 it->second.push_back(&p);
         }
     }
-    auto remaining = limits.max_blocks;
+    if (bound.matrix_block_count > limits.max_blocks)
+        throw BindingError(Kind::resource_limit, bound.programme.value_or("presentation"), {},
+                           "matrix block limit");
+    auto remaining = limits.max_blocks - bound.matrix_block_count;
     for (const auto& channel : bound.channels) {
         const auto* item = examples.at(data->channels.size());
         const auto* source = authored(*bound.document, channel.id);
@@ -733,14 +764,30 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
         const BoundItem* example;
     };
     std::vector<std::map<Samples, Window>> windows(bound.channels.size());
+    std::map<std::pair<std::string, Samples>, const BoundItem*> matrix_windows;
+    auto checks = limits.max_endpoint_checks;
     for (std::size_t i = 0; i < bound.items.size();) {
-        const auto& item = bound.items[i];
+        auto& item = bound.items[i];
         const auto index = item.channel_index;
         const auto& channel = data->channels[index];
         const auto& blocks = channel.blocks;
         const auto* source = authored(*bound.document, bound.channels[index].id);
         Context ctx{item_path(bound, item), source ? source->where : XmlLocation{}};
         const auto origin = item.start * rate;
+        if (item.matrix_end) {
+            if (item.duration && *item.matrix_end > *item.duration)
+                ctx.fail(Kind::invalid, "duration", "matrix exceeds its object's authored end");
+            for (const auto& ancestor : item.ancestors)
+                if (item.start + *item.matrix_end > ancestor.end)
+                    ctx.fail(Kind::invalid, "duration", "matrix exceeds explicit ancestor " + ancestor.id);
+            if (!item.matrix_terms.empty()) {
+                auto [it, fresh] = matrix_windows.try_emplace({*item.matrix_channel_id, origin}, &item);
+                if (fresh)
+                    compile_matrix_blocks(bound, item, origin, rate, checks);
+                else
+                    item.matrix_blocks = it->second->matrix_blocks;
+            }
+        }
         if (blocks.back().end) {
             // Ordered, non-overlapping relative intervals make the last end the maximum.
             const auto end = origin + *blocks.back().end;
@@ -777,7 +824,7 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
     if (bound.implicit_containment)
         throw *bound.implicit_containment;
 
-    auto checks = limits.max_endpoint_checks;
+    bound.matrix_timing.clear();
     for (std::size_t i = 0; i < windows.size(); ++i) {
         const auto& blocks = data->channels[i].blocks;
         const auto* source = authored(*bound.document, bound.channels[i].id);
@@ -833,6 +880,23 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
         live->packs = std::move(current);
     }
     return CompiledTimeline(std::move(data));
+}
+
+bool CompiledTimeline::has_active_samples(const BoundItem& item, std::int64_t begin, std::int64_t end) const {
+    const auto rate = data_->bound.source.sample_rate;
+    const Samples origin = item.start * rate;
+    if (item.duration) end = clipped_ceiling(origin + *item.duration * rate, end);
+    if (begin >= end) return false;
+    const auto& blocks = data_->channels[item.channel_index].blocks;
+    const auto first = std::partition_point(blocks.begin(), blocks.end(), [&](const Block& b) {
+        return b.end && origin + *b.end <= Samples(begin);
+    });
+    for (auto it = first; it != blocks.end(); ++it) {
+        const auto at = std::max(begin, clipped_ceiling(origin + it->begin, end));
+        if (at == end) break;
+        if (!it->end || Samples(at) < origin + *it->end) return true;
+    }
+    return false;
 }
 
 PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_frames) const {

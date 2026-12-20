@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "../src/renderers/psr_51.hpp"
+#include "../src/renderers/psr.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <numbers>
+#include <span>
 #include <stdexcept>
 
 namespace {
@@ -15,18 +16,23 @@ constexpr double rad = std::numbers::pi / 180;
 const double near_gain = std::pow(10., -0.4576 / 20);
 const double far_gain = std::pow(10., -10. / 20);
 
-void expect(double azimuth, double elevation, Gains expected) {
-    const auto actual = ooa::detail::psr_51_gains(azimuth, elevation);
+template<std::size_t N>
+void compare(double azimuth, double elevation, const std::array<double, N>& actual,
+             const std::array<double, N>& expected, double tolerance = 2e-12) {
     double length = 0;
     for (double g : expected) length = std::hypot(length, g);
     for (unsigned i = 0; i < expected.size(); ++i) {
         const double target = expected[i] / length;
-        if (!(std::abs(actual[i] - target) < 2e-12)) {
+        if (!(std::abs(actual[i] - target) < tolerance)) {
             std::fprintf(stderr, "(%.12g, %.12g) channel %u got %.16g, expected %.16g\n",
                          azimuth, elevation, i, actual[i], target);
-            throw std::runtime_error("PSR 5.1 gain");
+            throw std::runtime_error("PSR gain");
         }
     }
+}
+
+void expect(double azimuth, double elevation, Gains expected) {
+    compare(azimuth, elevation, ooa::detail::psr_51_gains(azimuth, elevation), expected);
 }
 
 void horizontal() {
@@ -102,6 +108,134 @@ void quadrilateral(bool rear, double row_a, double row_b) {
         for (int i = -12; i <= 12; ++i) sample(diagonal + i * 1e-13 * span);
 }
 
+using ooa::detail::PsrLayout;
+using AutoGains = std::array<double, 12>;
+
+struct Speaker {
+    double azimuth;
+    unsigned channel;
+};
+
+std::span<const Speaker> equator(PsrLayout layout) {
+    static constexpr Speaker five[]{{-110, 5}, {-30, 1}, {0, 2}, {30, 0}, {110, 4}};
+    static constexpr Speaker seven[]{{-135, 7}, {-90, 5}, {-30, 1}, {0, 2}, {30, 0}, {90, 4}, {135, 6}};
+    if (layout == PsrLayout::surround_5_1_4) return five;
+    return seven;
+}
+
+// Equatorial unit vector in the basis of its two neighbours. Keep the
+// sine-law denominator: it affects the relative level of the three rays.
+AutoGains horizontal(PsrLayout layout, double a) {
+    const auto speakers = equator(layout);
+    if (a < speakers.front().azimuth) a += 360;
+    for (unsigned i = 0; i < speakers.size(); ++i) {
+        const auto [start, first] = speakers[i];
+        const auto [next, second] = speakers[(i + 1) % speakers.size()];
+        const double end = next > start ? next : next + 360;
+        if (a > end) continue;
+        AutoGains gains{};
+        const double den = std::sin((end - start) * rad);
+        gains[first] = std::sin((end - a) * rad) / den;
+        gains[second] = std::sin((a - start) * rad) / den;
+        return gains;
+    }
+    throw std::runtime_error("equatorial arc");
+}
+
+AutoGains virtual_fold(PsrLayout layout, double a) {
+    const auto left = horizontal(layout, a + 45), right = horizontal(layout, a - 45);
+    const double k = std::pow(10., -3. / 20);
+    auto g = horizontal(layout, a);
+    for (unsigned i = 0; i < g.size(); ++i) g[i] = std::hypot(g[i], k * left[i], k * right[i]);
+    return g;
+}
+
+void automatic_rings(PsrLayout layout) {
+    for (int a = -180; a <= 180; ++a)
+        compare(a, 0, psr_gains(layout, a, 0), horizontal(layout, a));
+    for (const auto [a, channel] : equator(layout)) {
+        auto g = virtual_fold(layout, a);
+        compare(a, -45, psr_gains(layout, a, -45), g);
+        if (layout == PsrLayout::surround_7_1) compare(a, 45, psr_gains(layout, a, 45), g);
+        // The midpoint of the vertical arc gets equal direct and folded amplitudes.
+        g[channel] += 1;
+        compare(a, -22.5, psr_gains(layout, a, -22.5), g);
+    }
+    if (layout == PsrLayout::surround_7_1) return;
+    const unsigned first = layout == PsrLayout::surround_5_1_4 ? 6 : 8;
+    const double heights[]{30, -30, 135, -135};
+    for (unsigned i = 0; i < 4; ++i) {
+        AutoGains expected{};
+        expected[first + i] = 1;
+        compare(heights[i], 30, psr_gains(layout, heights[i], 30), expected);
+    }
+    // Equal left/right gains and zero front/back moment at the zenith.
+    AutoGains zenith{};
+    zenith[first] = zenith[first + 1] = -std::cos(135 * rad);
+    zenith[first + 2] = zenith[first + 3] = std::cos(30 * rad);
+    compare(0, 90, psr_gains(layout, 0, 90), zenith);
+}
+
+void virtual_pole(PsrLayout layout) {
+    AutoGains expected{};
+    const auto add = [&](double azimuth, double weight) {
+        const auto g = virtual_fold(layout, azimuth);
+        for (unsigned i = 0; i < g.size(); ++i) expected[i] += weight * g[i];
+    };
+    // A triangle enclosing the pole has one front and two side/rear
+    // vertices. Their horizontal moments cancel when the weights are
+    // proportional to the sines of the opposite arcs. Multiplicities
+    // count complete triangulations sharing this central triangle.
+    const auto triangles = [&](double right, double left, std::array<int, 3> multiplicities) {
+        double front = -30;
+        for (int copies : multiplicities) {
+            const double r = std::sin((left - front) * rad), l = std::sin((front - right) * rad);
+            const double f = std::sin((360 + right - left) * rad), scale = copies / (r + l + f);
+            add(right, r * scale);
+            add(left, l * scale);
+            add(front, f * scale);
+            front += 30;
+        }
+    };
+    if (layout == PsrLayout::surround_5_1_4) {
+        triangles(-110, 110, {2, 1, 2});
+    } else {
+        triangles(-135, 90, {2, 2, 5});
+        triangles(-135, 135, {5, 4, 5});
+        triangles(-90, 135, {5, 2, 2});
+        // Ten remaining triangulations cross the pole along the ±90° diagonal.
+        add(90, 5);
+        add(-90, 5);
+    }
+    for (double a : {-180., -90., 0., 90., 180.}) {
+        compare(a, -90, psr_gains(layout, a, -90), expected);
+        compare(a, -90 + 1e-7, psr_gains(layout, a, -90 + 1e-7), expected, 1e-8);
+        if (layout == PsrLayout::surround_7_1) compare(a, 90, psr_gains(layout, a, 90), expected);
+    }
+}
+
+void cap_edges(PsrLayout layout) {
+    // Cross every diagonal and perimeter edge of the virtual cap in both
+    // coordinates, including the boundary to the vertical quadrilaterals.
+    const auto speakers = equator(layout);
+    for (const auto a : speakers) {
+        for (const auto b : speakers) {
+            if (a.channel == b.channel) continue;
+            const double x = std::cos(a.azimuth * rad) + .7 * std::cos(b.azimuth * rad);
+            const double y = std::sin(a.azimuth * rad) + .7 * std::sin(b.azimuth * rad);
+            const double az = std::atan2(y, x) / rad, el = -std::atan2(1.7, std::hypot(x, y)) / rad;
+            auto g = psr_gains(layout, az, el);
+            for (double d : {-1e-8, 1e-8}) {
+                compare(az + d, el, psr_gains(layout, az + d, el), g, 1e-8);
+                compare(az, el + d, psr_gains(layout, az, el + d), g, 1e-8);
+            }
+            for (unsigned i = 0; i < g.size(); i += 2)
+                if (i != 2) std::swap(g[i], g[i + 1]);
+            compare(-az, el, psr_gains(layout, -az, el), g);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -113,6 +247,11 @@ int main() {
             quadrilateral(rear, 1, 3);
             quadrilateral(rear, 2, 1);
             quadrilateral(rear, 1, rear ? 2 * std::sin(110 * rad) : 1);
+        }
+        for (auto layout : {PsrLayout::surround_7_1, PsrLayout::surround_5_1_4, PsrLayout::surround_7_1_4}) {
+            automatic_rings(layout);
+            virtual_pole(layout);
+            cap_edges(layout);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

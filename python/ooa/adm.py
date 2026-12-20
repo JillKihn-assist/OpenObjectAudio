@@ -14,6 +14,7 @@ from collections.abc import Mapping
 import ctypes as C
 from contextlib import closing
 from dataclasses import dataclass, field
+from fractions import Fraction
 import os
 from pathlib import Path
 import sys
@@ -21,7 +22,7 @@ from typing import Iterator, Optional, Tuple
 
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, STATUS_NAMES,
                signed, sized, unsigned)
-from .scene import NativeFrame, SceneFrame, _has_field
+from .scene import FractionStruct, NativeFrame, SceneFrame, _fraction, _has_field
 
 INVALID_STATE, NOT_FOUND, IO_ERROR = -3, -12, -13
 STAGES = ["container", "xml", "binding", "timeline", "reader"]
@@ -107,14 +108,23 @@ class BindingView(C.Structure):
         ("uid", C.c_char_p), ("content_occurrence", U64), ("object_path_count", U64), ("pack_path_count", U64),
         ("pack_instance", U64), ("slot", U64), ("physical_track_known", U32), ("physical_track", U32),
         ("chna_row_known", U32), ("chna_row", U32), ("transport_id", C.c_char_p), ("transport_track", U32),
-        ("matrix_channel_id", C.c_char_p), ("matrix_term_count", U64)]
+        ("matrix_channel_id", C.c_char_p), ("matrix_term_count", U64), ("matrix_block_count", U64)]
 
 
 class MatrixTermView(C.Structure):
     _fields_ = OUT_HEADER + [
         ("channel_id", C.c_char_p), ("uid", C.c_char_p), ("transport_id", C.c_char_p),
         ("physical_track_known", U32), ("physical_track", U32), ("chna_row_known", U32), ("chna_row", U32),
-        ("transport_track", U32), ("gain", F64)]
+        ("transport_track", U32), ("gain", F64), ("delay_samples", U64),
+        ("coefficient_gain", F64), ("start_coefficient_gain", F64)]
+
+
+class MatrixBlockView(C.Structure):
+    _fields_ = OUT_HEADER + [
+        ("first_term", U64), ("term_count", U64),
+        ("begin_sample", I64), ("end_sample", I64), ("interpolation_end_sample", I64),
+        ("begin_fraction", FractionStruct), ("end_fraction", FractionStruct),
+        ("interpolation_end_fraction", FractionStruct), ("start_gain", F64), ("gain", F64)]
 
 
 class PathView(C.Structure):
@@ -151,7 +161,12 @@ class AdmTransport:
 
 @dataclass(frozen=True)
 class AdmMatrixTerm:
-    """A Direct Matrix input channel, its source track and its signed linear gain."""
+    """A Direct Matrix input and its source track.
+
+    gain includes the block gain at the end of interpolation. ABI 1.55 also
+    reports the input delay and the coefficient endpoints before block gain.
+    These three fields are None with ABI 1.54.
+    """
     channel_id: str
     track_uid: Optional[str]
     physical_track: Optional[int]
@@ -159,6 +174,28 @@ class AdmMatrixTerm:
     gain: float
     transport_id: Optional[str] = None
     transport_track: Optional[int] = None
+    delay_samples: Optional[int] = None
+    coefficient_gain: Optional[float] = None
+    start_coefficient_gain: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class AdmMatrixBlock:
+    """A timed row using matrix_terms[first_term:first_term + term_count].
+
+    Subtract each fraction from its sample index to get the exact endpoint.
+    start_gain and gain apply to the row separately from the input coefficients.
+    """
+    first_term: int
+    term_count: int
+    begin_sample: int
+    end_sample: int
+    interpolation_end_sample: int
+    begin_fraction: Fraction
+    end_fraction: Fraction
+    interpolation_end_fraction: Fraction
+    start_gain: float
+    gain: float
 
 
 @dataclass(frozen=True)
@@ -182,6 +219,7 @@ class AdmBinding:
     transport_track: Optional[int] = None  # One-based within this transport.
     matrix_channel_id: Optional[str] = None
     matrix_terms: Tuple[AdmMatrixTerm, ...] = ()
+    matrix_blocks: Tuple[AdmMatrixBlock, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -585,10 +623,22 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
             for j in range(b.matrix_term_count):
                 term = sized(MatrixTermView)
                 check("adm_matrix_term", lib.call("adm_matrix_term", handle, i, j, C.addressof(term)))
-                terms.append(AdmMatrixTerm(_text(term.channel_id), _text(term.uid),
-                                           term.physical_track if term.physical_track_known else None,
-                                           term.chna_row if term.chna_row_known else None,
-                                           term.gain, _text(term.transport_id), term.transport_track or None))
+                terms.append(AdmMatrixTerm(
+                    _text(term.channel_id), _text(term.uid), term.physical_track if term.physical_track_known else None,
+                    term.chna_row if term.chna_row_known else None, term.gain,
+                    _text(term.transport_id), term.transport_track or None,
+                    term.delay_samples if _has_field(term, "delay_samples") else None,
+                    term.coefficient_gain if _has_field(term, "coefficient_gain") else None,
+                    term.start_coefficient_gain if _has_field(term, "start_coefficient_gain") else None))
+        blocks = []
+        if _has_field(b, "matrix_block_count"):
+            for j in range(b.matrix_block_count):
+                block = sized(MatrixBlockView)
+                check("adm_matrix_block", lib.call("adm_matrix_block", handle, i, j, C.addressof(block)))
+                blocks.append(AdmMatrixBlock(
+                    block.first_term, block.term_count, block.begin_sample, block.end_sample,
+                    block.interpolation_end_sample, _fraction(block.begin_fraction), _fraction(block.end_fraction),
+                    _fraction(block.interpolation_end_fraction), block.start_gain, block.gain))
         bindings.append(AdmBinding(b.element_id, b.signal_id, _text(b.content_id), b.content_occurrence,
                                    _text(b.channel_id), _text(b.uid), tuple(objects), tuple(packs), b.pack_instance,
                                    b.slot, b.physical_track if b.physical_track_known else None,
@@ -596,7 +646,7 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
                                    _text(b.transport_id) if _has_field(b, "transport_id") else None,
                                    (b.transport_track or None) if _has_field(b, "transport_track") else None,
                                    _text(b.matrix_channel_id) if _has_field(b, "matrix_channel_id") else None,
-                                   tuple(terms)))
+                                   tuple(terms), tuple(blocks)))
     groups = []
     for i in range(v.complementary_group_count):
         g = sized(GroupView)

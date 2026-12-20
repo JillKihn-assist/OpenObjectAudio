@@ -39,6 +39,7 @@ struct BindingError : std::runtime_error {
 // and search transitions over the entire presentation, including repeated paths.
 struct BindingLimits {
     std::size_t max_work;
+    std::size_t max_time_digits = AdmReaderLimits{}.max_time_digits;
 };
 
 struct PathOccurrence {
@@ -94,6 +95,16 @@ struct BoundItem {
     std::optional<HoaPackParameters> hoa;
     std::optional<std::string> matrix_channel_id;
     std::vector<AdmMatrixTerm> matrix_terms; // Empty for a matrix already applied to the PCM.
+    std::vector<AdmMatrixBlock> matrix_blocks; // Timeline indexes timed raw terms on the final object clock.
+    std::optional<ExactSeconds> matrix_end; // Last authored end relative to the owning object.
+};
+
+// Shared by all raw bindings of a timed Matrix channel until timeline compilation.
+// The source blocks retain their exact object-relative rtime and duration.
+struct MatrixBlockTiming {
+    std::size_t term_count;
+    double start_gain, gain;
+    ExactSeconds interpolation;
 };
 
 struct BoundPresentation {
@@ -112,6 +123,8 @@ struct BoundPresentation {
     // Then any unresolved implicit nested duration disqualifies the presentation.
     std::optional<BindingError> implicit_containment;
     std::size_t work{};
+    std::size_t matrix_block_count{}; // Shared Matrix blocks compiled before the output channels.
+    std::map<std::string, std::vector<MatrixBlockTiming>> matrix_timing;
 };
 
 // complementary_objects selects one object in each of their complementary

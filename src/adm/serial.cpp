@@ -904,8 +904,10 @@ using Clocks = std::map<std::string, std::set<ExactSeconds>>;
 
 Clocks channel_clocks(const BoundPresentation& presentation) {
     Clocks result;
-    for (const auto& item : presentation.items)
+    for (const auto& item : presentation.items) {
         result[key(presentation.channels[item.channel_index].id)].insert(item.start);
+        if (item.matrix_channel_id) result[key(*item.matrix_channel_id)].insert(item.start);
+    }
     return result;
 }
 
@@ -1089,6 +1091,7 @@ struct AdmSerialReader::Impl {
     std::optional<CompiledTimeline> timeline;
     std::shared_ptr<const AdmMetadata> metadata;
     SignalBindings bindings;
+    MatrixHistory delay_history;
     LiveHoaIds live_hoa;
 
     // The previous frame, for continuity.
@@ -1156,6 +1159,7 @@ struct AdmSerialReader::Impl {
         timeline.reset();
         metadata.reset();
         bindings.clear();
+        delay_history.clear();
         live_hoa.packs.clear();
     }
 
@@ -1185,7 +1189,7 @@ struct AdmSerialReader::Impl {
             if (parse)
                 document = std::make_shared<const ParsedDocument>(parse_snapshot(*state, rows));
             try {
-                return compile_presentation(document, pcm, options.programme_id, {limits.max_binding_work},
+                return compile_presentation(document, pcm, options.programme_id, {limits.max_binding_work, limits.max_time_digits},
                                             complementary);
             } catch (const BindingError& error) {
                 if (error.kind == BindingErrorKind::missing_track && (file_format || !options.transports.empty()) && state->transport &&
@@ -1259,7 +1263,13 @@ struct AdmSerialReader::Impl {
         }
         metadata = std::move(snapshot);
         bindings = index_bindings(*metadata);
-        if (!file_format) max_frames = frame_capacity(options.channels, options.limits, bindings.size());
+        if (!file_format) {
+            max_frames = frame_capacity(options.channels, options.limits, bindings.size());
+            DelayPlan delays;
+            include_delays(delays, *metadata);
+            delay_history.prepare(delays, options.limits.max_matrix_delay_bytes, true);
+            delay_history.check_live(*timeline, start, start + count);
+        }
     }
 
     AdmSerialFrame push(std::string_view text, AdmCatalogue* catalogue = nullptr,
@@ -1566,6 +1576,7 @@ struct AdmSerialReader::Impl {
         result.header.sample_count = count;
         if (state) {
             const auto* history = previous && programme_start == origin ? &*previous : nullptr;
+            if (!continuous || programme_start != origin) delay_history.clear();
             const bool full = complete && header.type != AdmSerialFrameType::divided;
             compile(rebuild, full, history, programme_start, static_cast<std::uint64_t>(start), count, root);
             result.status = continuous || !pushed ? AdmSerialStatus::presented : AdmSerialStatus::resynchronised;
@@ -1637,18 +1648,15 @@ struct AdmSerialReader::Impl {
             }
         }
         data.info = {epoch, options.sample_rate, position, count, {}};
-        if (!data.elements.empty()) {
-            const PcmBlock single{interleaved, options.channels, 0};
-            if (sources.empty())
-                read_planes(data, bindings, *metadata, std::span(&single, 1));
-            else
-                read_planes(data, bindings, *metadata, sources);
-        }
+        const PcmBlock single{interleaved, options.channels, 0};
+        const auto pcm = sources.empty() ? std::span(&single, 1) : std::span<const PcmBlock>(sources);
+        if (!data.elements.empty()) read_planes(data, bindings, *metadata, pcm, delay_history);
         auto result = SceneFrame::create(data);
         if (!result)
             fail(AdmErrorKind::invalid_data, AdmStage::reader,
                  "S-ADM PCM or metadata produced an invalid scene frame (FrameError " +
                      std::to_string(static_cast<unsigned>(result.error)) + ")");
+        delay_history.append(pcm, count);
         consumed += count;
         return std::move(result.frame);
     }
@@ -1664,7 +1672,7 @@ std::unique_ptr<AdmSerialReader> AdmSerialReader::create(AdmSerialOptions option
     for (const auto value : {l.max_axml_bytes, l.max_xml_expanded_name_bytes, l.max_xml_nodes, l.max_xml_depth,
                              l.max_graph_depth, l.max_expanded_paths, l.max_time_digits, l.max_binding_work,
                              l.max_compiled_blocks, l.max_compiled_items, l.max_endpoint_checks,
-                             l.max_frame_metadata_bytes, l.max_pcm_bytes_per_read})
+                             l.max_frame_metadata_bytes, l.max_pcm_bytes_per_read, l.max_matrix_delay_bytes})
         if (value == 0)
             fail(AdmErrorKind::invalid_argument, AdmStage::reader, "ADM reader limits must be positive");
     auto impl = std::make_unique<Impl>(std::move(options));
@@ -1742,6 +1750,7 @@ void adm_detail::SerialDelivery::skip(AdmSerialReader& reader, std::uint32_t fra
 }
 
 void adm_detail::SerialDelivery::undo(AdmSerialReader& reader, const SceneFrame& frame) noexcept {
+    if (!reader.impl_->file_format) reader.impl_->delay_history.undo(frame.data().info.sample_count);
     reader.impl_->consumed -= frame.data().info.sample_count;
 }
 

@@ -34,6 +34,7 @@ FRAME_RESET_GAIN_HISTORY = 16777216
 FRAME_POINT_CONTROLS = 2147483648
 RENDER_HOA_NFC = 8
 RENDER_PSR_5_1 = 16
+RENDER_PSR_AUTO = 32
 RENDER_DTS_UHD_V1 = 0x80000000  # RenderConfig only.
 DTS_DRC_MODES = ("off", "low", "medium", "high")
 DTS_DRC_STATUSES = ("disabled", "missing", "pending", "default", "none", "preset", "applied")
@@ -593,9 +594,9 @@ class Renderer:
     channels by direction and omits LFE when the target has no LFE. By
     default all bed speakers must match the output by identity.
 
-    Physical points use point_panner="ear" by default. For a 5.1 scene,
-    point_panner="psr-5.1" selects PSR directional gains (ABI 1.54) for
-    points with zero spread and a single radius of at least one.
+    Physical points use point_panner="ear" by default. For points with zero
+    spread and a single radius of at least one, choose "psr-5.1" for 5.1
+    (ABI 1.54) or "psr-auto" for 7.1, 5.1.4 and 7.1.4 (ABI 1.55).
 
     For scene HOA with a positive hoa_nfc_ref_dist, set hoa_playback_distance_m
     to the playback radius in metres (0.1 to 100, ABI 1.54). Zero leaves the
@@ -678,8 +679,14 @@ class Renderer:
             if not library.can_render_psr_5_1():
                 raise CapabilityError("psr_5_1")
             config.required_flags |= RENDER_PSR_5_1
+        elif point_panner == "psr-auto":
+            if profile != "scene" or layout not in ("7.1", "5.1.4", "7.1.4"):
+                raise ValueError("point_panner psr-auto requires profile scene and layout 7.1, 5.1.4 or 7.1.4")
+            if not library.can_render_psr_auto():
+                raise CapabilityError("psr_auto")
+            config.required_flags |= RENDER_PSR_AUTO
         elif point_panner != "ear":
-            raise ValueError("point_panner must be ear or psr-5.1")
+            raise ValueError("point_panner must be ear, psr-5.1 or psr-auto")
         if adapt_bed:
             if not library.can_adapt_scene_bed():
                 raise CapabilityError("scene_adapt_bed")

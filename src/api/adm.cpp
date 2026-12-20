@@ -104,7 +104,8 @@ ooa_status limits_for(const ooa_adm_limits* src, ooa::AdmReaderLimits& target) {
         OOA_ADM_LIMIT(max_expanded_paths) && OOA_ADM_LIMIT(max_time_digits) && OOA_ADM_LIMIT(max_binding_work) &&
         OOA_ADM_LIMIT(max_compiled_blocks) && OOA_ADM_LIMIT(max_compiled_items) && OOA_ADM_LIMIT(max_endpoint_checks) &&
         OOA_ADM_LIMIT(max_frame_metadata_bytes) && OOA_ADM_LIMIT(max_container_chunks) && OOA_ADM_LIMIT(max_chna_slots) &&
-        OOA_ADM_LIMIT(max_ds64_entries) && OOA_ADM_LIMIT(max_pcm_bytes_per_read);
+        OOA_ADM_LIMIT(max_ds64_entries) && OOA_ADM_LIMIT(max_pcm_bytes_per_read) &&
+        OOA_ADM_LIMIT(max_matrix_delay_bytes);
 #undef OOA_ADM_LIMIT
     return representable ? OOA_OK : OOA_LIMIT_EXCEEDED;
 }
@@ -621,6 +622,8 @@ ooa_status OOA_CALL adm_binding(const ooa_adm_metadata* metadata, uint64_t index
     const auto& e = metadata->data->elements[static_cast<size_t>(index)];
     if (e.matrix_channel_id && out && out->struct_size < OOA_END_FIELD(ooa_adm_binding_view, matrix_term_count))
         return OOA_ABI_MISMATCH;
+    if (!e.matrix_blocks.empty() && out && out->struct_size < OOA_END_FIELD(ooa_adm_binding_view, matrix_block_count))
+        return OOA_ABI_MISMATCH;
     ooa_adm_binding_view v{};
     v.element_id = static_cast<uint64_t>(e.element);
     v.signal_id = static_cast<uint64_t>(e.signal);
@@ -642,6 +645,7 @@ ooa_status OOA_CALL adm_binding(const ooa_adm_metadata* metadata, uint64_t index
     v.transport_track = e.transport_track.value_or(0);
     v.matrix_channel_id = text(e.matrix_channel_id);
     v.matrix_term_count = e.matrix_terms.size();
+    v.matrix_block_count = e.matrix_blocks.size();
     return output(out, v);
 #else
     return OOA_UNSUPPORTED;
@@ -655,6 +659,8 @@ ooa_status OOA_CALL adm_matrix_term(const ooa_adm_metadata* metadata, uint64_t b
     const auto& terms = metadata->data->elements[static_cast<size_t>(binding)].matrix_terms;
     if (index >= terms.size()) return OOA_INVALID_ARGUMENT;
     const auto& t = terms[static_cast<size_t>(index)];
+    if (t.delay_samples && out && out->struct_size < OOA_END_FIELD(ooa_adm_matrix_term_view, delay_samples))
+        return OOA_ABI_MISMATCH;
     ooa_adm_matrix_term_view v{};
     v.channel_id = t.channel_id.c_str();
     v.uid = text(t.uid);
@@ -665,6 +671,33 @@ ooa_status OOA_CALL adm_matrix_term(const ooa_adm_metadata* metadata, uint64_t b
     v.transport_id = text(t.transport_id);
     v.transport_track = t.transport_track.value_or(0);
     v.gain = t.gain;
+    v.delay_samples = t.delay_samples;
+    v.coefficient_gain = t.coefficient_gain;
+    v.start_coefficient_gain = t.start_coefficient_gain;
+    return output(out, v);
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL adm_matrix_block(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t index,
+                                     ooa_adm_matrix_block_view* out) noexcept {
+#ifdef OOA_HAVE_ADM
+    if (!metadata || binding >= metadata->data->elements.size()) return OOA_INVALID_ARGUMENT;
+    const auto& blocks = metadata->data->elements[static_cast<size_t>(binding)].matrix_blocks;
+    if (index >= blocks.size()) return OOA_INVALID_ARGUMENT;
+    const auto& b = blocks[static_cast<size_t>(index)];
+    ooa_adm_matrix_block_view v{};
+    v.first_term = b.first_term;
+    v.term_count = b.term_count;
+    v.begin_sample = b.gain.begin_sample;
+    v.end_sample = b.end_sample;
+    v.interpolation_end_sample = b.gain.end_sample;
+    v.begin_fraction = {b.gain.begin_fraction.numerator, b.gain.begin_fraction.denominator};
+    v.end_fraction = {b.end_fraction.numerator, b.end_fraction.denominator};
+    v.interpolation_end_fraction = {b.gain.end_fraction.numerator, b.gain.end_fraction.denominator};
+    v.start_gain = b.gain.first;
+    v.gain = b.gain.last;
     return output(out, v);
 #else
     return OOA_UNSUPPORTED;

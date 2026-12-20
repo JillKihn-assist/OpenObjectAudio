@@ -107,6 +107,7 @@ std::shared_ptr<AdmMetadata> make_metadata(const CompiledTimeline& timeline, boo
         element.uid = item.uid;
         element.matrix_channel_id = item.matrix_channel_id;
         element.matrix_terms = item.matrix_terms;
+        element.matrix_blocks = item.matrix_blocks;
         if (!report_chna_rows)
             for (auto& term : element.matrix_terms) term.chna_row.reset();
         if (item.track) {
@@ -116,62 +117,6 @@ std::shared_ptr<AdmMetadata> make_metadata(const CompiledTimeline& timeline, boo
         metadata->elements.push_back(std::move(element));
     }
     return metadata;
-}
-
-SignalBindings index_bindings(const AdmMetadata& metadata) {
-    SignalBindings bindings;
-    for (std::size_t i = 0; i < metadata.elements.size(); ++i)
-        bindings.try_emplace(metadata.elements[i].signal, i);
-    return bindings;
-}
-
-void read_planes(SceneFrameData& data, const SignalBindings& bindings, const AdmMetadata& metadata,
-                 std::span<const PcmBlock> inputs) {
-    std::set<SignalId> signals;
-    for (const auto& element : data.elements) {
-        if (const auto* object = std::get_if<MonoObject>(&element.content))
-            signals.insert(object->signal);
-        else if (const auto* hoa = std::get_if<HoaScene>(&element.content))
-            for (const auto& component : hoa->components)
-                signals.insert(component.signal);
-        else
-            signals.insert(std::get<AdmDirectSpeaker>(element.content).signal);
-    }
-    struct Input {
-        const float* samples;
-        std::size_t stride;
-        double gain;
-    };
-    const auto input = [&](std::uint32_t track, double gain) {
-        const auto it = std::ranges::lower_bound(inputs, track, {}, [](const PcmBlock& pcm) {
-            return pcm.offset + pcm.channels;
-        });
-        return Input{it->samples + (track - it->offset - 1), it->channels, gain};
-    };
-    std::vector<Input> row;
-    data.planes.reserve(signals.size());
-    for (const auto signal : signals) {
-        const auto& source = metadata.elements[bindings.at(signal)];
-        auto& samples = data.planes.emplace_back(signal, std::vector<float>(data.info.sample_count)).samples;
-        if (source.physical_track) {
-            // Direct and pre-applied tracks already contain their output PCM.
-            const auto channel = input(*source.physical_track, 1.0);
-            for (std::size_t i = 0; i < samples.size(); ++i)
-                samples[i] = channel.samples[i * channel.stride];
-        } else if (!source.matrix_terms.empty()) {
-            row.clear();
-            for (const auto& term : source.matrix_terms)
-                if (term.physical_track) row.push_back(input(*term.physical_track, term.gain));
-            for (std::size_t i = 0; i < samples.size(); ++i) {
-                double sum = 0;
-                for (const auto& term : row) sum += term.gain * term.samples[i * term.stride];
-                if (!std::isfinite(sum) || std::abs(sum) > std::numeric_limits<float>::max())
-                    throw AdmReaderError({AdmErrorKind::invalid_data, AdmStage::reader,
-                                          "matrix output exceeds the PCM range", {}, {}, {}, {}, {}});
-                samples[i] = static_cast<float>(sum);
-            }
-        }
-    }
 }
 
 } // namespace adm_detail
@@ -229,13 +174,13 @@ decltype(auto) with_binding(AdmStage stage, const SourceName& source, Operation&
 }
 
 Bw64Limits container_limits(const AdmReaderLimits& limits, const SourceName& source) {
-    const std::array<std::size_t, 16> all_limits{
+    const std::array<std::size_t, 17> all_limits{
         limits.max_axml_bytes, limits.max_xml_expanded_name_bytes, limits.max_xml_nodes,
         limits.max_xml_depth, limits.max_graph_depth, limits.max_expanded_paths,
         limits.max_time_digits, limits.max_binding_work, limits.max_compiled_blocks,
         limits.max_compiled_items, limits.max_endpoint_checks, limits.max_frame_metadata_bytes,
         limits.max_container_chunks, limits.max_chna_slots, limits.max_ds64_entries,
-        limits.max_pcm_bytes_per_read};
+        limits.max_pcm_bytes_per_read, limits.max_matrix_delay_bytes};
     if (std::ranges::find(all_limits, std::size_t{0}) != all_limits.end()) {
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, source,
              "ADM reader limits must be positive");
@@ -311,7 +256,7 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
     auto document = std::make_shared<const ParsedDocument>(read_document(input, options.xml_carrier, limits, source));
     auto presentation = with_binding(AdmStage::binding, source, [&] {
         return compile_presentation(std::move(document), input.format(),
-                                    std::move(options.programme_id), {limits.max_binding_work},
+                                    std::move(options.programme_id), {limits.max_binding_work, limits.max_time_digits},
                                     options.complementary_objects);
     });
     return with_binding(AdmStage::timeline, source, [&] {
@@ -440,9 +385,7 @@ public:
             with_container(name, [&] { pcm.seek(sample); });
     }
 
-    void read(SceneFrameData& data, const SignalBindings& bindings, const AdmMetadata& metadata) {
-        const auto position = static_cast<std::uint64_t>(data.info.start_sample);
-        const auto count = data.info.sample_count;
+    std::span<const PcmBlock> read(std::uint64_t position, std::uint32_t count) {
         // One matrix row may span several files. Keep the interleaved slices
         // side by side until all sources have delivered the same interval.
         interleaved_.resize(std::size_t{count} * format_.channels);
@@ -460,7 +403,7 @@ public:
             blocks_.push_back({slice.data(), channels, offset});
             offset += channels;
         }
-        read_planes(data, bindings, metadata, blocks_);
+        return blocks_;
     }
 
 private:
@@ -490,6 +433,28 @@ AdmCatalogue serial_catalogue(FileInputs& files, const AdmReaderLimits& limits,
     fail(AdmErrorKind::invalid_data, AdmStage::timeline, source, "incomplete divided SXML frame");
 }
 
+// File snapshots may replace matrix gains, timing and delays. Retain the
+// identity of each input even if terms are reordered or recur across blocks.
+bool same_sources(const AdmElementSource& a, const AdmElementSource& b) {
+    if (a == b) return true;
+    if (a.matrix_terms.empty() || b.matrix_terms.empty()) return false;
+    const auto identity = [](const AdmElementSource& row) {
+        auto result = row;
+        result.matrix_blocks.clear();
+        auto& terms = result.matrix_terms;
+        for (auto& t : terms) {
+            t.delay_samples = 0;
+            t.gain = t.coefficient_gain = t.start_coefficient_gain = 0;
+        }
+        std::ranges::sort(terms, [](const auto& x, const auto& y) {
+            return std::tie(x.channel_id, x.uid) < std::tie(y.channel_id, y.uid);
+        });
+        terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
+        return result;
+    };
+    return identity(a) == identity(b);
+}
+
 // A file is one continuous programme. The scan establishes its duration,
 // signal bindings and decorrelation requirements before a renderer opens.
 // Keep the index and one active reader, never the entire XML sequence.
@@ -509,7 +474,7 @@ class SerialFile {
         std::shared_ptr<const AdmMetadata> snapshot;
     };
 public:
-    SerialFile(FileInputs& files, AdmReaderOptions options)
+    SerialFile(FileInputs& files, AdmReaderOptions options, DelayPlan& delays)
         : files_(files), input_(files.primary()), source_(files.source()), options_(std::move(options)),
           entries_(with_container(source_, [&] { return input_.index_sxml(); })) {
         auto scan = begin(options_.epoch);
@@ -524,6 +489,7 @@ public:
                 previous_full = here;
             }
             const auto info = scan.reader->metadata();
+            include_delays(delays, *info);
             // The opening binding is the identity contract for the file.
             // Drop its alias to the full XML graph once the scan moves on.
             if (!first_) {
@@ -615,7 +581,7 @@ private:
             const auto active = cursor.reader->metadata();
             if (first_ && (active->selected_programme != first_->selected_programme ||
                            active->declared_programme_frames != first_->declared_programme_frames ||
-                           active->elements != first_->elements ||
+                           !std::ranges::equal(active->elements, first_->elements, same_sources) ||
                            active->complementary_groups != first_->complementary_groups))
                 reject(entry, AdmErrorKind::unsupported, AdmStage::binding, "changing SXML programme or bindings");
             cursor.end += entry.samples;
@@ -651,9 +617,11 @@ struct AdmReader::Impl {
     Impl(FileInputs&& inputs, AdmReaderOptions options)
         : files(std::move(inputs)), epoch(options.epoch) {
         auto& input = files.primary();
+        const auto delay_budget = options.limits.max_matrix_delay_bytes;
+        DelayPlan delays;
         options.xml_carrier = files.select(options.xml_carrier, options.transport_id);
         if (options.xml_carrier == AdmXmlCarrier::sxml) {
-            serial.emplace(files, std::move(options));
+            serial.emplace(files, options, delays);
             metadata = serial->snapshot();
         } else {
             timeline.emplace(prepare_timeline(input, options, files.source()));
@@ -661,7 +629,9 @@ struct AdmReader::Impl {
             info->xml_carrier = options.xml_carrier;
             info->xml_compressed = input.bxml_compressed();
             metadata = std::move(info);
+            include_delays(delays, *metadata);
         }
+        history.prepare(delays, delay_budget, false);
         bindings = index_bindings(*metadata);
         max_frames = files.capacity(options.limits, bindings.size());
     }
@@ -674,6 +644,23 @@ struct AdmReader::Impl {
     std::uint64_t epoch;
     std::uint64_t position{};
     SignalBindings bindings;
+    MatrixHistory history;
+    std::optional<std::uint64_t> history_end;
+
+    // Metadata restart points do not limit physical PCM lookback. A seek
+    // or a failed C view publication can resume from any sample.
+    void prime() {
+        if (!history.depth() || history_end == position) return;
+        history_end.reset();
+        history.rewind();
+        auto at = position - std::min<std::uint64_t>(position, history.depth());
+        while (at < position) {
+            const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(position - at, max_frames));
+            history.append(files.read(at, count), count);
+            at += count;
+        }
+        history_end = position;
+    }
 
     PlannedFrame plan(std::uint32_t frames) const {
         return with_binding(AdmStage::timeline, files.source(), [&] {
@@ -787,11 +774,18 @@ std::shared_ptr<const SceneFrame> AdmReader::read(std::uint32_t max_frames) {
     data.info = {state.epoch, state.metadata->sample_rate, static_cast<std::int64_t>(state.position),
                  plan.sample_count, {}};
     data.elements = std::move(plan.elements);
-    state.files.read(data, state.bindings, *state.metadata);
+    state.prime();
+    const auto pcm = state.files.read(state.position, plan.sample_count);
+    const auto& current = state.serial ? state.serial->snapshot() : state.metadata;
+    read_planes(data, state.bindings, *current, pcm, state.history);
     auto result = SceneFrame::create(data);
     if (!result) {
         throw std::logic_error("compiled ADM timeline produced an invalid scene frame (FrameError " +
                                std::to_string(static_cast<unsigned>(result.error)) + ")");
+    }
+    if (state.history.depth()) {
+        state.history.append(pcm, plan.sample_count);
+        state.history_end = state.position + plan.sample_count;
     }
     if (state.serial) {
         state.serial->commit(plan.sample_count);

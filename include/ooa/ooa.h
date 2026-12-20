@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 54u
+#define OOA_ABI_MINOR 55u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -903,6 +903,9 @@ enum {
    Use PSR directional gains for physical points on the standard 5.1 bus.
    Other scene element types retain their normal rendering rules. */
 #define OOA_RENDER_PSR_5_1 16u
+/* ABI 1.55. Automatic virtual speakers on 7.1, 5.1.4 or 7.1.4.
+   Scoped to renderer_create, OOA_SCENE_PROFILE. */
+#define OOA_RENDER_PSR_AUTO 32u
 typedef struct {
     uint32_t struct_size, required_flags;
     uint64_t epoch;
@@ -1200,6 +1203,7 @@ typedef struct {
         max_container_chunks;
     uint32_t max_chna_slots, max_ds64_entries;
     uint64_t max_pcm_bytes_per_read;
+    uint64_t max_matrix_delay_bytes; /* ABI 1.55. Zero selects the default 16 MiB. */
 } ooa_adm_limits;
 /* ABI 1.50. Serial ADM (S-ADM), one XML document per frame or divided
    chunk. Requires OOA_CAP_ADM_READ and the serial entries in ooa_api_v1.
@@ -1327,13 +1331,25 @@ typedef struct {
        A pre-applied row identifies its source track and has no terms. */
     const char* matrix_channel_id;
     uint64_t matrix_term_count;
+    uint64_t matrix_block_count; /* ABI 1.55. Zero for static rows and pre-applied PCM. */
 } ooa_adm_binding_view;
 typedef struct {
     OOA_OUT_HEADER;
     const char *channel_id, *uid, *transport_id;
     uint32_t physical_track_known, physical_track, chna_row_known, chna_row, transport_track;
     double gain; /* Signed linear coefficient, including the matrix block gain. */
+    /* ABI 1.55. Integer delay, then separate coefficient endpoints.
+       gain above is the combined target at the end of the ramp. */
+    uint64_t delay_samples;
+    double coefficient_gain, start_coefficient_gain;
 } ooa_adm_matrix_term_view;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint64_t first_term, term_count;
+    int64_t begin_sample, end_sample, interpolation_end_sample;
+    ooa_sample_fraction begin_fraction, end_fraction, interpolation_end_fraction;
+    double start_gain, gain;
+} ooa_adm_matrix_block_view;
 enum { OOA_ADM_OBJECT_PATH, OOA_ADM_PACK_PATH };
 /* ABI 1.5 appends alternative_value_set: on an object path, the object's
    alternativeValueSet that the programme or content activates on this path,
@@ -2227,6 +2243,10 @@ typedef struct {
        Indices start at zero. The metadata snapshot owns all strings. */
     ooa_status(OOA_CALL* adm_matrix_term)(const ooa_adm_metadata*, uint64_t binding_index, uint64_t term_index,
                                          ooa_adm_matrix_term_view*);
+    /* ABI 1.55. Block indices and first_term are zero-based. The interval
+       is [begin,end) in absolute samples, subtracting the fractions. */
+    ooa_status(OOA_CALL* adm_matrix_block)(const ooa_adm_metadata*, uint64_t binding_index, uint64_t block_index,
+                                          ooa_adm_matrix_block_view*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);
