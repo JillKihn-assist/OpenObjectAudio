@@ -8,15 +8,17 @@
 | [静态 5.0 下混的 A-JOC 干声重构](ac4-ajoc.md) | 1.65 | `OOA_CAP_AC4_AJOC_OBJECTS` | `OOA_AC4_AJOC_OBJECTS` |
 | [静态 5.0 或 5.1 的 A-JOC 干湿声重构](ac4-ajoc.md) | 1.66 | `OOA_CAP_AC4_AJOC_WET` | `OOA_AC4_AJOC_WET` |
 | [自适应下混重构](ac4-ajoc.md#自适应下混) | 1.72 | `OOA_CAP_AC4_AJOC_ADAPTIVE` | `OOA_AC4_AJOC_ADAPTIVE` |
+| [自适应 Core](ac4-ajoc.md#自适应-core) | 1.73 | `OOA_CAP_AC4_AJOC_ADAPTIVE_CORE` | `OOA_AC4_AJOC_ADAPTIVE_CORE`，四路以上全频输入另加 `OOA_AC4_AJOC_QIN_ORDER` |
 
 ## 信号与时刻
 
 按 [ETSI TS 103 190-2 V1.3.1 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44)，单组、单个本地音频子流的动态属性有两种来源。
 
 - 直接编码从同组的 `oamd_substream` 取得时序和 `oamd_dyndata_multi`。对象数量为 1、2、3 或 5。独立性由 `b_oamd_ndot` 指定。
-- A-JOC 从音频子流的上混部分取得 `oamd_dyndata_single`。上混可显式传送时序，自适应下混还可提供同一帧的时间表，位置和增益预测各自独立。全频对象数量为 1–17，受 [兼容级别](ac4-ajoc.md#码流选择与身份)限制。独立性由 `b_audio_ndot` 指定。音频和更新按 [QMF 时钟](ac4-ajoc.md#qmf-时钟与边界)一同交付。
+- 自适应 Core 直接交付下混段的时间与属性，按下混信号序号绑定。
+- A-JOC Full 从音频子流的上混部分取得 `oamd_dyndata_single`。上混可显式传送时序，自适应下混还可提供同一帧的时间表，位置和增益预测各自独立。全频对象数量为 1–17，受 [兼容级别](ac4-ajoc.md#码流选择与身份)限制。独立性由 `b_audio_ndot` 指定。音频和更新按 [QMF 时钟](ac4-ajoc.md#qmf-时钟与边界)一同交付。
 
-按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性顺序与对象信号顺序一致。直接编码采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC 全频对象采用重构矩阵行序。有独立 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于全频对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
+按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性顺序与对象信号顺序一致。直接编码采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC Full 全频对象采用重构矩阵行序。有独立 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于全频对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
 
 码流依次存储每个对象的全部更新。[解析器](../../src/ac4/oamd.cpp)按更新时刻排序，同一时刻按 `signal_index` 递增。若本帧有 `n` 个更新时刻，`object_update_count = n × channels`，每个对象每次都给出完整的属性值。
 

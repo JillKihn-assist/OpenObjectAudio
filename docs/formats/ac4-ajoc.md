@@ -7,6 +7,8 @@ ooa_streams decode ac4-ajoc-core input.ac4 bed.f32le
 ooa_streams decode ac4-ajoc-objects input.ac4 objects.f32le
 ooa_streams decode ac4-ajoc-wet input.ac4 objects.f32le
 ooa_streams decode ac4-ajoc-adaptive adaptive.ac4 dynamic.f32le
+ooa_streams decode ac4-ajoc-adaptive-core downmix.ac4 core.f32le
+ooa_streams decode ac4-ajoc-adaptive-core-qin wide.ac4 core-qin.f32le
 ooa_streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timeline movie
 ```
 
@@ -24,15 +26,15 @@ ooa_streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timel
 | 去相关器数量 | 跳过上混数据 | 0 | 0–7 |
 | 输出顺序 | L、R、C、Ls、Rs，5.1 追加 LFE | 动态对象 | 可选 LFE 在前，随后为动态对象 |
 
-核心下混在帧率索引 0–12 时以 48 kHz 输出，预读 1 个访问单元。索引 13 支持 44.1 或 48 kHz，核心下混直接交付。三种对象入口覆盖相同的帧率。C 宿主默认保留索引 13，在 ABI 1.68 上查询 `OOA_CAP_AC4_AJOC_RATES` 后，可在任一对象输出标志上按位或入 `OOA_AC4_AJOC_RATES` 扩展到索引 0–12。Python 读取器在库支持时自动启用该位。文件工具根据流头选择时钟。
+静态核心下混在帧率索引 0–12 时以 48 kHz 输出，预读 1 个访问单元。索引 13 支持 44.1 或 48 kHz，核心下混直接交付。三种 Full 对象入口覆盖相同的帧率。C 宿主默认保留索引 13，在 ABI 1.68 上查询 `OOA_CAP_AC4_AJOC_RATES` 后，可在任一 Full 输出标志上按位或入 `OOA_AC4_AJOC_RATES` 扩展到索引 0–12。Python 读取器在库支持时自动启用该位。文件工具根据流头选择时钟。
 
-[构建核心下混](../SDK_BUILD.md)需要 AC-4 ASF 码表和 KISS FFT。对象入口另需同一份 A-JOC 表，包含 QMF 窗、去相关滤波器系数和干湿声 Huffman 码表。
+[构建静态核心下混](../SDK_BUILD.md)需要 AC-4 ASF 码表和 KISS FFT。对象入口另需同一份 A-JOC 表，包含 QMF 窗、去相关滤波器系数和干湿声 Huffman 码表。
 
 ## 码流选择与身份
 
 [目录](ac4.md#声道与对象声明)要求码流版本 2、一个已启用的版本 1 呈现、一个本地全速子流组和一个音频子流，`b_alternative=0`、`b_ajoc=1`。静态下混的 `b_static_dmx=1`，自适应下混取 0。根据 [Part 2 §6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)，静态下混使用 `audio_data_chan`。自适应下混使用 `var_channel_element`，即使同样包含 5 路全频信号也属于另一种编码。§5.7.2.1 的输入轮换适用于后者。
 
-文件摘要中的 `ajoc_downmix_count` 和 `object_count` 分别是目录声明的核心下混数和完整对象数，都计入显式 LFE。实际导出的信号数以 `channels` 为准。只有对象导出提供 `objects`。例如 5.1 下混重构出 3 路动态对象和 1 路 LFE，核心和对象命令均报告 `ajoc_downmix_count=6`、`object_count=4`，分别导出 6 路和 4 路。宿主端核心下混的 `channel_mode` 为 3 或 4，对象数为零。
+文件摘要中的 `ajoc_downmix_count` 和 `object_count` 分别是目录声明的核心下混数和完整对象数，都计入显式 LFE。实际导出的信号数以 `channels` 为准。只有对象导出提供 `objects`。例如 5.1 下混重构出 3 路动态对象和 1 路 LFE，核心和对象命令均报告 `ajoc_downmix_count=6`、`object_count=4`，分别导出 6 路和 4 路。宿主端静态核心下混的 `channel_mode` 为 3 或 4，对象数为零。
 
 `ac4-ajoc-objects` 只接收纯干声 5.0 码流。`ac4-ajoc-wet` 支持干湿声重构，也可读取纯干声码流。对应的 C 接口从 ABI 1.66 起提供。`profile` 和 `stage` 表示所选解码路径。干湿声入口另报 `max_decorrelators`，表示所有输入帧声明的最大去相关器数量。该值为 0 表示纯干声，非零时湿声的实际贡献取决于启用标志、矩阵增益和输入信号。
 
@@ -54,7 +56,18 @@ ABI 1.72 的 Full 解码只交付重构对象。以零标志查询 `OOA_CAP_AC4_
 
 [两段 OAMD](../../src/ac4/oamd.cpp)分别预测下混和重构对象的位置、增益与活动状态。下混段要求显式时序。上混段可显式传送，也可按 [§6.3.4.7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=174) 在 `b_umx_timing=0` 且 `b_derive_timing_from_dmx=1` 时复用本帧下混段的时刻和渐变长度。上混的属性仍从第二段读取。跨帧预测、重置和序号为零的拼接分别作用于两套状态。
 
-自适应 Core 单独交付仍需确定下混轨与第一段 OAMD 的对应关系，特别是四路以上的轮换。原始 IMDCT 与 Full 输出的参考起点相差半帧，帧率索引 13 下为 1,024 点。现有 `ac4-ajoc-core` 继续接收静态 5.0 和 5.1。
+## 自适应 Core
+
+ABI 1.73 从第一段 OAMD 取得下混时间表和属性，交付 1–16 路全频动态对象与可选 LFE。参见 [Part 2 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44) 和 [§6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)。Core 校验上混控制头后按音频载荷边界跳过上混数据。上混的矩阵、去相关器和第二段属性由 Full 验证。两种模式都要求下混采用动态对象分配。旧入口 `ac4-ajoc-core` 继续接收静态 5.0 和 5.1。
+
+| 全频下混 | 文件工具 | C 创建标志 | Python |
+| --- | --- | --- | --- |
+| 1–3 路 | `ac4-ajoc-adaptive-core` | `OOA_AC4_AJOC_ADAPTIVE_CORE` | `ajoc="adaptive_core"` |
+| 1–16 路，显式选 Qin | `ac4-ajoc-adaptive-core-qin` | 上述标志按位或 `OOA_AC4_AJOC_QIN_ORDER` | `ajoc="adaptive_core", qin_order=True` |
+
+四路起，两种轨序出现差别。OOA 的 Qin 约定采用 [§5.8.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=96) 中 Core 对白处理的输入索引，按轮换后的顺序配对第一段 OAMD。LFE 单列在前。选择此约定后才能接收四路以上的全频输入。[独立解码器对照](../../tools/ac4_interop/README.md)覆盖两种奇数编组和十六路下混。厂商编码的独立定位参考仍待核对。
+
+Core 和 Full 从同一帧时刻开始，按 [§4.8.3.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=45) 与 [§§4.8.7–8](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=53) 经过 QMF 分析、合成及采样率转换。Core 将全频轨直接送到合成滤波器，旁通混合矩阵与去相关器。帧率索引 0–13 直接可用，和 Full 一样预读 1–3 个 AU，段尾反复排空至 `OOA_END`。文件摘要的 `profile` 为 `ac4_ajoc_adaptive_core`，`stage` 为 `ajoc_core_qmf` 或 `resampled_ajoc_core_qmf`，`downmix_order` 为 `qin`。`objects` 和 `channels` 是实际交付数，`object_count` 仍指目录声明的 Full 信号数。
 
 ## 干声矩阵和内嵌 OAMD
 
@@ -89,7 +102,7 @@ ABI 1.72 的 Full 解码只交付重构对象。以零标志查询 `OOA_CAP_AC4_
 
 令 F 为每个访问单元在重采样前的采样点数。每个 QMF 时隙占 64 点。[Part 1 表 188 和 §§5.7.1–4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=192)给出 PCM 延迟 D、控制延迟 C 和 SIMPLE 的六个历史时隙。[重构器](../../src/ac4/ajoc_qmf.cpp)在下混 IMDCT 序列的 P = C × F − D − 384 处使用首个矩阵参数，之前的输入用于预热分析滤波器。
 
-OOA 把每个重构块的时钟原点放在对应 IMDCT 帧的半帧位置。恒定全带矩阵下，分析和合成滤波器组的冲激峰值延后 577 点，合成后裁剪 T = F / 2 + 577 − P 点。核心下混沿用 IMDCT 时钟。下表各点数均为重采样前的值，预读深度按连续输入的 AU 数计。
+OOA 把每个重构块的时钟原点放在对应 IMDCT 帧的半帧位置。恒定全带矩阵下，分析和合成滤波器组的冲激峰值延后 577 点，合成后裁剪 T = F / 2 + 577 − P 点。静态 Core 沿用 IMDCT 时钟，自适应 Core 与 Full 共享 QMF 时钟。下表各点数均为重采样前的值，预读深度按连续输入的 AU 数计。
 
 | 帧率索引 | F | 每帧时隙 | P | T | 预读 AU |
 | --- | ---: | ---: | ---: | ---: | ---: |

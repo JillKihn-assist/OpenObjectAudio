@@ -51,6 +51,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.70 | `mpegh_fd_bed` |
 | 1.71 | `mpegh_fd_objects` |
 | 1.72 | `ac4_ajoc_adaptive` |
+| 1.73 | `ac4_ajoc_adaptive_core` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -85,7 +86,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## AC-4 ASF 解码
 
-`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, direct_objects=False, bind_oamd=False, ajoc=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
+`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
 
 | 选项 | 最低 ABI | 能力键 | 接收的信号 |
 | --- | --- | --- | --- |
@@ -98,8 +99,9 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `ajoc="objects"` | 1.65 | `ac4_ajoc_objects` | 静态 5.0 下混的干声对象重构及内嵌 OAMD 更新 |
 | `ajoc="wet"` | 1.66 | `ac4_ajoc_wet` | 静态 5.0 或 5.1 下混的干声与去相关湿声重构、独立 LFE 及内嵌 OAMD 更新 |
 | `ajoc="adaptive"` | 1.72 | `ac4_ajoc_adaptive` | 1–16 路全频自适应下混、可选独立 LFE、干湿声重构与内嵌 OAMD |
+| `ajoc="adaptive_core"` | 1.73 | `ac4_ajoc_adaptive_core` | 下混对象与第一段 OAMD。全频输入超过三路时需设 `qin_order=True` |
 
-单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与两个声道选项互斥，`bind_oamd=True` 要求同时启用 `direct_objects=True`。选择任一 A-JOC 模式时，四个布尔选项均须为 `False`。选项冲突或 `ajoc` 字符串取值无效会抛出 `ValueError`，类型错误会抛出 `TypeError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
+单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与两个声道选项互斥，`bind_oamd=True` 要求同时启用 `direct_objects=True`。选择任一 A-JOC 模式时，声道和直接对象选项均须为 `False`。`qin_order=True` 只适用于自适应 Core。选项冲突或 `ajoc` 字符串取值无效会抛出 `ValueError`，类型错误会抛出 `TypeError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
 
 ```python
 with library.ac4_reader(multichannel=True) as reader:
@@ -134,14 +136,15 @@ def decode_samples(library, samples):
 
 直接对象模式接收 `bitstream_version=2`、`presentation_version=1` 的单个呈现，限一个动态对象组、一个全速本地音频子流，排除替代呈现与 LFE。
 
-[A-JOC](formats/ac4-ajoc.md) 的四种模式分别协商。
+[A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 
 - `ajoc="core"` 返回声道模式 3 或 4，`block.object_count == 0`。
 - `ajoc="objects"` 要求静态 5.0 下混、去相关器数量为零。遇到湿声矩阵或 5.1 下混时返回 `unsupported`。
 - `ajoc="wet"` 接受上述干声输入，也按码流中的矩阵重构去相关分量。静态 5.1 下混中的 LFE 独立输出。读取器交付每个对象合成后的波形。
 - `ajoc="adaptive"` 使用[自适应重构](formats/ac4-ajoc.md#自适应下混)。更新按上混信号排列，时序可继承当前下混的时间表。`block.pcm` 交付对象增益处理前的重构信号。
+- `ajoc="adaptive_core"` 交付[下混对象](formats/ac4-ajoc.md#自适应-core)。`qin_order=True` 按矩阵输入顺序绑定下混属性。可直接使用索引 0–13。`block.object_count` 是实际交付的下混信号数，包含独立 LFE。
 
-三种 A-JOC 对象模式要求全频信号均为动态点对象。索引 13 支持 44.1 或 48 kHz。ABI 1.68 起，封装查询 `ac4_ajoc_rates` 并在可用时自动接收索引 0–12，输出 48 kHz。可用 `library.require("ac4_ajoc_rates")` 在打开文件前确认支持。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 支持最多 17 路。预读时 `push()` 返回 `block=None`。流结束后反复调用 `finish()` 直至 `ooa.END`，每次最多交付一块。`decode()` 自动排空。
+三种 A-JOC Full 模式要求全频信号均为动态点对象。索引 13 支持 44.1 或 48 kHz。ABI 1.68 起，封装查询 `ac4_ajoc_rates` 并在可用时自动接收索引 0–12，输出 48 kHz。可用 `library.require("ac4_ajoc_rates")` 在打开文件前确认支持。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 支持最多 17 路。预读时 `push()` 返回 `block=None`。流结束后反复调用 `finish()` 直至 `ooa.END`，每次最多交付一块。`decode()` 自动排空。
 
 直接对象和 A-JOC 重构对象均返回 `block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的信号序号交错，保留应用对象增益前的电平。信号顺序由 `block.lfe_first` 标识。
 
@@ -150,7 +153,7 @@ def decode_samples(library, samples):
 | `0xffffffff` | `False` | 从 0 开始依次为动态点对象 |
 | `0xfffffffe` | `True` | 0 为 LFE，1 起为动态点对象。`object_count` 包含 LFE，最多 18 路 |
 
-`direct_objects=True, bind_oamd=True` 从单独的 OAMD 子流提取更新。`ajoc="objects"`、`ajoc="wet"` 和 `ajoc="adaptive"` 自动绑定音频子流内嵌的 OAMD。绑定支持显式时序与默认空间属性的点对象，区域约束、吸附和扩展数据超出此范围。`block.object_updates` 是由 `ooa.ac4.Ac4ObjectUpdate` 构成的不可变元组，按采样点、信号序号排序，关闭读取器后仍有效。已绑定的块即使本帧没有更新也保留 `block.oamd_bound == True`。只读 PCM 时该标志为 `False`，更新元组为空。
+`direct_objects=True, bind_oamd=True` 从单独的 OAMD 子流提取更新。`ajoc="objects"`、`ajoc="wet"`、`ajoc="adaptive"` 和 `ajoc="adaptive_core"` 自动绑定音频子流内嵌的 OAMD。绑定支持显式时序与默认空间属性的点对象，区域约束、吸附和扩展数据超出此范围。`block.object_updates` 是由 `ooa.ac4.Ac4ObjectUpdate` 构成的不可变元组，按采样点、信号序号排序，关闭读取器后仍有效。已绑定的块即使本帧没有更新也保留 `block.oamd_bound == True`。只读 PCM 时该标志为 `False`，更新元组为空。
 
 ```python
 with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:

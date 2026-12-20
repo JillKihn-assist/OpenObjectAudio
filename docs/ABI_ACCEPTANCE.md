@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.72 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.73 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -17,6 +17,12 @@
 | 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
 | 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | 部分覆盖。OAMD 必要屏幕缺失与实装方向的证据主要来自 C++ 组件，还需通过公开 C 表核对拒绝结果和恢复。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## ABI 1.73 的下混对象
+
+`OOA_CAP_AC4_AJOC_ADAPTIVE_CORE` 随 A-JOC 后端提供，查询标志为零。创建选项 `OOA_AC4_AJOC_ADAPTIVE_CORE` 可与 `OOA_AC4_AJOC_QIN_ORDER` 组合，沿用对象更新与输出块的结构。输出容量不足时保留输入，补足 `object_updates` 指针即可重试。
+
+macOS arm64 上用 1.66–1.73 的头文件编译 [C11 宿主](../tests/ac4_host.c)。每个宿主加载关闭解码、仅启用 ASF、启用 A-JOC 以及带 ASan/UBSan 的完整 A-JOC 四种 1.73 构建。另以七套旧头和 1.73 头逐一核对对应旧库，共 46 组。新能力在旧库上返回 `OOA_UNSUPPORTED`，缺少 A-JOC 的新库返回 `supported=0`。
 
 ## ABI 1.72 的自适应 A-JOC
 

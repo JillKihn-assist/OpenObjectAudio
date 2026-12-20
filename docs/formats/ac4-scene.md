@@ -12,6 +12,7 @@
 | A-JOC 干声重构和内嵌 OAMD | 1.65 | `ac4_ajoc_objects` | `library.ac4_reader(ajoc="objects")` |
 | A-JOC 干湿声重构、内嵌 OAMD 和可选 LFE | 1.66 | `ac4_ajoc_wet` | `library.ac4_reader(ajoc="wet")` |
 | [自适应 A-JOC](ac4-ajoc.md#自适应下混) 重构对象 | 1.72 | `ac4_ajoc_adaptive` | `library.ac4_reader(ajoc="adaptive")` |
+| [自适应 Core](ac4-ajoc.md#自适应-core) 下混对象 | 1.73 | `ac4_ajoc_adaptive_core` | `library.ac4_reader(ajoc="adaptive_core", qin_order=True)` |
 
 下例计算一段 A-JOC 同步帧文件在 5.1.4 布局上各路的峰值。
 
@@ -58,7 +59,7 @@ G(n) = (1 − u(n)) A + u(n) T
 
 零长更新在 B 生效。其余更新在 B 开始，在 B + D 到达目标。更新间隔跨越 AU 时继续原渐变，到达目标后保持。新更新提前到达时，先求出上一采样点已达到的扬声器增益向量，再从该向量向新目标过渡。
 
-A-JOC 解码器已按[矩阵插值规则](ac4-ajoc.md#干声矩阵和内嵌-oamd)在 QMF 时隙内重构信号。此处的 `ramp_samples` 仅控制对象位置与增益在扬声器之间的过渡，单位是输出采样点。
+A-JOC Full 解码器已按[矩阵插值规则](ac4-ajoc.md#干声矩阵和内嵌-oamd)在 QMF 时隙内重构信号。此处的 `ramp_samples` 仅控制对象位置与增益在扬声器之间的过渡，单位是输出采样点。
 
 渲染分两步。首先，`adm_cartesian="allocentric"` 的场景渲染器在独立时间线上为每条更新渲染一个单位样本，读出目标扬声器增益向量。随后，另一台场景渲染器按目标扬声器的实际方向，用 DirectSpeakers 增益渐变把 AC-4 对象 PCM 混入输出。每个对象的历史仅含两个增益向量及其起止时刻。连续打断保持同样的状态规模。
 
