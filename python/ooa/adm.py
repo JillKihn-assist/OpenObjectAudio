@@ -108,7 +108,15 @@ class BindingView(C.Structure):
         ("uid", C.c_char_p), ("content_occurrence", U64), ("object_path_count", U64), ("pack_path_count", U64),
         ("pack_instance", U64), ("slot", U64), ("physical_track_known", U32), ("physical_track", U32),
         ("chna_row_known", U32), ("chna_row", U32), ("transport_id", C.c_char_p), ("transport_track", U32),
-        ("matrix_channel_id", C.c_char_p), ("matrix_term_count", U64), ("matrix_block_count", U64)]
+        ("matrix_channel_id", C.c_char_p), ("matrix_term_count", U64), ("matrix_block_count", U64),
+        ("matrix_encode_pack_id", C.c_char_p)]
+
+
+class MatrixEncoding(C.Structure):
+    _fields_ = [("channel_id", C.c_char_p), ("decode_term_index", U64),
+                ("coefficient_gain", F64), ("block_gain", F64), ("delay_samples", U64),
+                ("decode_coefficient_gain", F64), ("start_decode_coefficient_gain", F64),
+                ("decode_delay_samples", U64)]
 
 
 class MatrixTermView(C.Structure):
@@ -116,7 +124,7 @@ class MatrixTermView(C.Structure):
         ("channel_id", C.c_char_p), ("uid", C.c_char_p), ("transport_id", C.c_char_p),
         ("physical_track_known", U32), ("physical_track", U32), ("chna_row_known", U32), ("chna_row", U32),
         ("transport_track", U32), ("gain", F64), ("delay_samples", U64),
-        ("coefficient_gain", F64), ("start_coefficient_gain", F64)]
+        ("coefficient_gain", F64), ("start_coefficient_gain", F64), ("encoding", MatrixEncoding)]
 
 
 class MatrixBlockView(C.Structure):
@@ -160,12 +168,30 @@ class AdmTransport:
 
 
 @dataclass(frozen=True)
+class AdmMatrixEncoding:
+    """A raw input's path through an intermediate Encode channel (ABI 1.56).
+
+    decode_term_index identifies the original zero-based term in the Decode
+    block. The unprefixed gains and delay belong to the Encode stage.
+    """
+    channel_id: str
+    decode_term_index: int
+    coefficient_gain: float
+    block_gain: float
+    delay_samples: int
+    decode_coefficient_gain: float
+    start_decode_coefficient_gain: float
+    decode_delay_samples: int
+
+
+@dataclass(frozen=True)
 class AdmMatrixTerm:
-    """A Direct Matrix input and its source track.
+    """A matrix input and its source track.
 
     gain includes the block gain at the end of interpolation. ABI 1.55 also
     reports the input delay and the coefficient endpoints before block gain.
-    These three fields are None with ABI 1.54.
+    These three fields are None with ABI 1.54. For a raw Encode/Decode path,
+    delay_samples sums both stages and encoding holds their separate values.
     """
     channel_id: str
     track_uid: Optional[str]
@@ -177,6 +203,7 @@ class AdmMatrixTerm:
     delay_samples: Optional[int] = None
     coefficient_gain: Optional[float] = None
     start_coefficient_gain: Optional[float] = None
+    encoding: Optional[AdmMatrixEncoding] = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +247,7 @@ class AdmBinding:
     matrix_channel_id: Optional[str] = None
     matrix_terms: Tuple[AdmMatrixTerm, ...] = ()
     matrix_blocks: Tuple[AdmMatrixBlock, ...] = ()
+    matrix_encode_pack_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -592,6 +620,21 @@ def _reader_metadata(lib, reader, operation: str) -> Optional[AdmMetadata]:
         lib.call("adm_metadata_release", handle)
 
 
+def _matrix_term(term: MatrixTermView) -> AdmMatrixTerm:
+    encoding = None
+    if _has_field(term, "encoding") and term.encoding.channel_id is not None:
+        e = term.encoding
+        encoding = AdmMatrixEncoding(_text(e.channel_id), e.decode_term_index, e.coefficient_gain, e.block_gain,
+                                     e.delay_samples, e.decode_coefficient_gain, e.start_decode_coefficient_gain,
+                                     e.decode_delay_samples)
+    return AdmMatrixTerm(
+        _text(term.channel_id), _text(term.uid), term.physical_track if term.physical_track_known else None,
+        term.chna_row if term.chna_row_known else None, term.gain, _text(term.transport_id), term.transport_track or None,
+        term.delay_samples if _has_field(term, "delay_samples") else None,
+        term.coefficient_gain if _has_field(term, "coefficient_gain") else None,
+        term.start_coefficient_gain if _has_field(term, "start_coefficient_gain") else None, encoding)
+
+
 def _copy_metadata(lib, handle) -> AdmMetadata:
     def check(operation, status):
         if status != OK:
@@ -623,13 +666,7 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
             for j in range(b.matrix_term_count):
                 term = sized(MatrixTermView)
                 check("adm_matrix_term", lib.call("adm_matrix_term", handle, i, j, C.addressof(term)))
-                terms.append(AdmMatrixTerm(
-                    _text(term.channel_id), _text(term.uid), term.physical_track if term.physical_track_known else None,
-                    term.chna_row if term.chna_row_known else None, term.gain,
-                    _text(term.transport_id), term.transport_track or None,
-                    term.delay_samples if _has_field(term, "delay_samples") else None,
-                    term.coefficient_gain if _has_field(term, "coefficient_gain") else None,
-                    term.start_coefficient_gain if _has_field(term, "start_coefficient_gain") else None))
+                terms.append(_matrix_term(term))
         blocks = []
         if _has_field(b, "matrix_block_count"):
             for j in range(b.matrix_block_count):
@@ -646,7 +683,8 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
                                    _text(b.transport_id) if _has_field(b, "transport_id") else None,
                                    (b.transport_track or None) if _has_field(b, "transport_track") else None,
                                    _text(b.matrix_channel_id) if _has_field(b, "matrix_channel_id") else None,
-                                   tuple(terms), tuple(blocks)))
+                                   tuple(terms), tuple(blocks),
+                                   _text(b.matrix_encode_pack_id) if _has_field(b, "matrix_encode_pack_id") else None))
     groups = []
     for i in range(v.complementary_group_count):
         g = sized(GroupView)

@@ -35,6 +35,7 @@ FRAME_POINT_CONTROLS = 2147483648
 RENDER_HOA_NFC = 8
 RENDER_PSR_5_1 = 16
 RENDER_PSR_AUTO = 32
+RENDER_ADM_ALLOCENTRIC = 64
 RENDER_DTS_UHD_V1 = 0x80000000  # RenderConfig only.
 DTS_DRC_MODES = ("off", "low", "medium", "high")
 DTS_DRC_STATUSES = ("disabled", "missing", "pending", "default", "none", "preset", "applied")
@@ -594,9 +595,13 @@ class Renderer:
     channels by direction and omits LFE when the target has no LFE. By
     default all bed speakers must match the output by identity.
 
-    Physical points use point_panner="ear" by default. For points with zero
-    spread and a single radius of at least one, choose "psr-5.1" for 5.1
-    (ABI 1.54) or "psr-auto" for 7.1, 5.1.4 and 7.1.4 (ABI 1.55).
+    Cartesian ADM objects use adm_cartesian="polar" by default. Select
+    "allocentric" for Cartesian panning on scene speakers or binaural
+    output (ABI 1.56).
+
+    Physical points use point_panner="ear" by default. Choose "psr-5.1"
+    for 5.1 (ABI 1.54) or "psr-auto" for 7.1, 5.1.4 and 7.1.4 (ABI 1.55).
+    ABI 1.56 adds near-field points and spread to both PSR modes.
 
     For scene HOA with a positive hoa_nfc_ref_dist, set hoa_playback_distance_m
     to the playback radius in metres (0.1 to 100, ABI 1.54). Zero leaves the
@@ -624,7 +629,8 @@ class Renderer:
                  binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None,
                  cloneable: bool = False, adapt_bed: bool = False,
                  dts_target_loudness: Optional[float] = None, dts_drc: Optional[str] = None,
-                 hoa_playback_distance_m: float = 0.0, point_panner: str = "ear"):
+                 hoa_playback_distance_m: float = 0.0, point_panner: str = "ear",
+                 adm_cartesian: str = "polar"):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
         if profile not in PROFILES:
@@ -687,6 +693,14 @@ class Renderer:
             config.required_flags |= RENDER_PSR_AUTO
         elif point_panner != "ear":
             raise ValueError("point_panner must be ear, psr-5.1 or psr-auto")
+        if adm_cartesian == "allocentric":
+            if profile != "scene":
+                raise ValueError("adm_cartesian allocentric requires profile scene")
+            if not library.can_render_adm_allocentric("scene_binaural" if binaural else "scene_render"):
+                raise CapabilityError("adm_allocentric_binaural" if binaural else "adm_allocentric")
+            config.required_flags |= RENDER_ADM_ALLOCENTRIC
+        elif adm_cartesian != "polar":
+            raise ValueError("adm_cartesian must be polar or allocentric")
         if adapt_bed:
             if not library.can_adapt_scene_bed():
                 raise CapabilityError("scene_adapt_bed")

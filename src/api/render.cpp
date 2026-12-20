@@ -480,6 +480,7 @@ ooa_status scene_options(const ooa_render_config& c, EarRendererOptions& options
     if (c.decorrelation > 1 || c.decorrelation_reserved)
         return OOA_INVALID_ARGUMENT;
     options.decorrelate = c.decorrelation == 1;
+    options.adm_allocentric = (c.required_flags & OOA_RENDER_ADM_ALLOCENTRIC) != 0;
     options.hoa_playback_distance_m = c.hoa_playback_distance_m;
     if (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN) {
         AdmScreen screen;
@@ -503,7 +504,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         const bool binaural = c.layout == OOA_BINAURAL;
         uint32_t allowed_flags = 0;
         if (c.profile == OOA_SCENE_PROFILE) {
-            allowed_flags = OOA_SCENE_CLONEABLE | OOA_RENDER_HOA_NFC;
+            allowed_flags = OOA_SCENE_CLONEABLE | OOA_RENDER_HOA_NFC | OOA_RENDER_ADM_ALLOCENTRIC;
             if (c.layout == OOA_5_1) allowed_flags |= OOA_RENDER_PSR_5_1;
             if (c.layout == OOA_7_1 || c.layout == OOA_5_1_4 || c.layout == OOA_7_1_4)
                 allowed_flags |= OOA_RENDER_PSR_AUTO;

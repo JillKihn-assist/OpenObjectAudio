@@ -646,6 +646,7 @@ ooa_status OOA_CALL adm_binding(const ooa_adm_metadata* metadata, uint64_t index
     v.matrix_channel_id = text(e.matrix_channel_id);
     v.matrix_term_count = e.matrix_terms.size();
     v.matrix_block_count = e.matrix_blocks.size();
+    v.matrix_encode_pack_id = text(e.matrix_encode_pack_id);
     return output(out, v);
 #else
     return OOA_UNSUPPORTED;
@@ -674,6 +675,12 @@ ooa_status OOA_CALL adm_matrix_term(const ooa_adm_metadata* metadata, uint64_t b
     v.delay_samples = t.delay_samples;
     v.coefficient_gain = t.coefficient_gain;
     v.start_coefficient_gain = t.start_coefficient_gain;
+    if (t.encoding) {
+        const auto& src = *t.encoding;
+        v.encoding = {src.channel_id.c_str(), src.decode_term_index, src.coefficient_gain, src.block_gain,
+                      src.delay_samples, src.decode_coefficient_gain, src.start_decode_coefficient_gain,
+                      src.decode_delay_samples};
+    }
     return output(out, v);
 #else
     return OOA_UNSUPPORTED;

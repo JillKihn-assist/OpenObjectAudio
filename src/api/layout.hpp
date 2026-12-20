@@ -450,13 +450,15 @@ OOA_LAYOUT(ooa_adm_binding_view,
     OOA_FIELD_END(object_path_count), OOA_FIELD_END(pack_path_count), OOA_FIELD_END(pack_instance),
     OOA_FIELD_END(slot), OOA_FIELD_END(physical_track_known), OOA_FIELD_END(physical_track),
     OOA_FIELD_END(chna_row_known), OOA_FIELD_END(chna_row), OOA_FIELD_END(transport_id), OOA_FIELD_END(transport_track),
-    OOA_FIELD_END(matrix_channel_id), OOA_FIELD_END(matrix_term_count), OOA_FIELD_END(matrix_block_count))
+    OOA_FIELD_END(matrix_channel_id), OOA_FIELD_END(matrix_term_count), OOA_FIELD_END(matrix_block_count),
+    OOA_FIELD_END(matrix_encode_pack_id))
 OOA_LAYOUT(ooa_adm_matrix_term_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(channel_id), OOA_FIELD_END(uid), OOA_FIELD_END(transport_id),
     OOA_FIELD_END(physical_track_known), OOA_FIELD_END(physical_track), OOA_FIELD_END(chna_row_known),
     OOA_FIELD_END(chna_row), OOA_FIELD_END(transport_track), OOA_FIELD_END(gain),
-    OOA_FIELD_END(delay_samples), OOA_FIELD_END(coefficient_gain), OOA_FIELD_END(start_coefficient_gain))
+    OOA_FIELD_END(delay_samples), OOA_FIELD_END(coefficient_gain), OOA_FIELD_END(start_coefficient_gain),
+    OOA_FIELD_END(encoding))
 OOA_LAYOUT(ooa_adm_matrix_block_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(first_term), OOA_FIELD_END(term_count), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),

@@ -652,6 +652,10 @@ class Library:
         """Whether the scene renderer accepts a playback distance for HOA near-field compensation."""
         return self._scene_capability(feature, 54, 0)
 
+    def can_render_adm_allocentric(self, feature: str = "scene_render") -> bool:
+        """Whether the scene renderer offers allocentric panning of Cartesian ADM objects."""
+        return self._scene_capability(feature, 56, 0)
+
     def can_render_psr_5_1(self) -> bool:
         """Whether the standard 5.1 scene layout offers PSR panning for physical points."""
         return self._scene_capability("scene_render", 54, 0)
@@ -659,6 +663,10 @@ class Library:
     def can_render_psr_auto(self) -> bool:
         """Whether the scene renderer offers PSR panning for 7.1, 5.1.4 and 7.1.4."""
         return self._scene_capability("scene_render", 55, 0)
+
+    def can_render_psr_extent(self) -> bool:
+        """Whether PSR panning handles near-field points and spread."""
+        return self._scene_capability("scene_render", 56, 0)
 
     def can_render_dts_uhd_playback(self, feature: str = "scene_render") -> bool:
         """Whether the scene renderer accepts the ooa_dts_uhd_v1 playback policy."""
@@ -702,6 +710,10 @@ class Library:
     def can_read_adm_matrix_timing(self) -> bool:
         """Whether the ADM reader exposes matrix blocks, gain endpoints and input delays."""
         return self.abi >= (1, 55) and "adm_matrix_block" in self._calls and self.can_read_adm_matrix()
+
+    def can_read_adm_matrix_chain(self) -> bool:
+        """Whether the ADM reader supports linked Encode and Decode Matrix packs."""
+        return self.abi >= (1, 56) and self.can_read_adm_matrix_timing()
 
     def can_read_adm_xml_gzip(self) -> bool:
         """Whether compressed BXML and SXML payloads can be read."""
@@ -749,12 +761,16 @@ class Library:
                 "adm_multi_transport": self.can_read_adm_multi_transport(),
                 "adm_matrix": self.can_read_adm_matrix(),
                 "adm_matrix_timing": self.can_read_adm_matrix_timing(),
+                "adm_matrix_chain": self.can_read_adm_matrix_chain(),
                 "adm_xml_gzip": self.can_read_adm_xml_gzip(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "hoa_nfc": self.can_render_hoa_nfc(),
                 "hoa_nfc_binaural": self.can_render_hoa_nfc("scene_binaural"),
+                "adm_allocentric": self.can_render_adm_allocentric(),
+                "adm_allocentric_binaural": self.can_render_adm_allocentric("scene_binaural"),
                 "psr_5_1": self.can_render_psr_5_1(),
                 "psr_auto": self.can_render_psr_auto(),
+                "psr_extent": self.can_render_psr_extent(),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
                 "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),
@@ -816,7 +832,8 @@ class Library:
                  decorrelate: bool = False, binaural_block_samples: int | None = None,
                  binaural_filters: str | None = None, cloneable: bool = False, adapt_bed: bool = False,
                  dts_target_loudness: float | None = None, dts_drc: str | None = None,
-                 hoa_playback_distance_m: float = 0.0, point_panner: str = "ear"):
+                 hoa_playback_distance_m: float = 0.0, point_panner: str = "ear",
+                 adm_cartesian: str = "polar"):
         """A scene or native OAMD renderer for a named layout. See ooa.render.Renderer."""
         from .render import Renderer
         return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
@@ -824,7 +841,8 @@ class Library:
                         screen=screen, decorrelate=decorrelate, binaural_block_samples=binaural_block_samples,
                         binaural_filters=binaural_filters, cloneable=cloneable, adapt_bed=adapt_bed,
                         dts_target_loudness=dts_target_loudness, dts_drc=dts_drc,
-                        hoa_playback_distance_m=hoa_playback_distance_m, point_panner=point_panner)
+                        hoa_playback_distance_m=hoa_playback_distance_m, point_panner=point_panner,
+                        adm_cartesian=adm_cartesian)
 
     def binaural_filters(self):
         """The named sets of binaural filters in the library (feature oar_render), as

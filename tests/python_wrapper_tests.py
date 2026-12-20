@@ -231,8 +231,10 @@ class WrapperTests(unittest.TestCase):
             binding = reader.metadata.bindings[0]
             self.assertEqual(list(reader.read().plane(binding.signal_id)), [0] * len(mx.SAMPLES))
         self.assertEqual(binding.matrix_blocks, ())
+        self.assertIsNone(binding.matrix_encode_pack_id)
         self.assertEqual(tuple(t.gain for t in binding.matrix_terms), (0, 0, 0))
         for term, gain in zip(binding.matrix_terms, (-.25, .5, 1)):
+            self.assertIsNone(term.encoding)
             self.assertEqual((term.delay_samples, term.start_coefficient_gain, term.coefficient_gain),
                              (0, gain, gain) if enabled else (None, None, None))
         if enabled:
@@ -251,6 +253,47 @@ class WrapperTests(unittest.TestCase):
             terms = tuple(replace(t, delay_samples=None, start_coefficient_gain=None, coefficient_gain=None)
                           for t in binding.matrix_terms)
             self.assertEqual(legacy, replace(binding, matrix_terms=terms))
+
+    def test_adm_matrix_chain_and_legacy_views(self):
+        from fixtures import adm_matrix as mx
+        from fixtures import adm_matrix_chain as chain
+
+        enabled = self.library.abi >= (1, 56) and self.library.can_read_adm_matrix_timing()
+        self.assertEqual(self.library.can_read_adm_matrix_chain(), enabled)
+        self.assertEqual(self.library.capability_report()["adm_matrix_chain"], enabled)
+        if not enabled:
+            return
+        with patch.object(self.library, "abi", (1, 55)):
+            self.assertFalse(self.library.can_read_adm_matrix_chain())
+            self.assertTrue(self.library.can_read_adm_matrix_timing())
+
+        source = chain.wave()
+        with self.library.adm_reader(source) as reader:
+            binding = reader.metadata.bindings[0]
+        self.assertEqual(binding.matrix_encode_pack_id, chain.ENCODE)
+        # Centre enters the left output twice, once through each intermediate channel.
+        centre = [term for term in binding.matrix_terms if term.channel_id == mx.INPUTS[2]]
+        self.assertEqual([term.encoding for term in centre], [
+            ooa.adm.AdmMatrixEncoding(chain.BUSES[1], 0, -.25, 1.5, 6, .5, .5, 3),
+            ooa.adm.AdmMatrixEncoding(chain.BUSES[0], 1, .5, .5, 1, 1, 1, 1),
+        ])
+        self.assertEqual([(t.delay_samples, t.gain) for t in centre], [(9, -.140625), (2, .1875)])
+
+        # ABI 1.55 views retain the effective gains and delays for both paths.
+        def legacy_view(kind):
+            view = ooa.sized(kind)
+            if kind is ooa.adm.BindingView:
+                view.struct_size = kind.matrix_encode_pack_id.offset
+                view.matrix_encode_pack_id = b"unwritten"
+            elif kind is ooa.adm.MatrixTermView:
+                view.struct_size = kind.encoding.offset
+                view.encoding.channel_id = b"unwritten"
+            return view
+
+        with patch.object(ooa.adm, "sized", legacy_view), self.library.adm_reader(source) as reader:
+            legacy = reader.metadata.bindings[0]
+        terms = tuple(replace(t, encoding=None) for t in binding.matrix_terms)
+        self.assertEqual(legacy, replace(binding, matrix_terms=terms, matrix_encode_pack_id=None))
 
     def test_truehd_table_matches_capabilities(self):
         # ABI 1.7 config through layout, fourth presentation. Check the raw
@@ -5217,6 +5260,61 @@ class SceneTests(unittest.TestCase):
         point = S.Element(7, "object", (3,), ())
         return S.SceneFrame(0, 48000, 0, 1, (0, 1), (3,), (array.array("f", [1]),), (point,), (step,))
 
+    def test_adm_cartesian_selection(self):
+        with self.assertRaises(ValueError):
+            self.library.can_render_adm_allocentric("oamd_render")
+        for profile, mode in (("scene", "unknown"), ("oamd", "allocentric")):
+            with self.subTest(profile=profile, mode=mode), self.assertRaises(ValueError):
+                self.library.renderer("5.1", sample_rate=48000, profile=profile, adm_cartesian=mode)
+        features = self.library.capabilities()
+        report = self.library.capability_report()
+        for layout, feature, key in (("5.1", "scene_render", "adm_allocentric"),
+                                     ("binaural", "scene_binaural", "adm_allocentric_binaural")):
+            enabled = self.library.abi >= (1, 56) and features[feature]
+            self.assertEqual(self.library.can_render_adm_allocentric(feature), enabled)
+            self.assertEqual(report[key], enabled)
+            with patch.object(self.library, "abi", (1, 55) if enabled else self.library.abi):
+                with self.assertRaises(ooa.CapabilityError) as missing:
+                    self.library.renderer(layout, sample_rate=48000, adm_cartesian="allocentric")
+                self.assertEqual(missing.exception.feature, key)
+
+        if not features["scene_render"]:
+            return
+        origin = self.point_impulse((0, 0, 0))
+        step = replace(origin.updates[0], kind="adm_cartesian", begin_time=0, end_time=0)
+        origin = replace(origin, updates=(step,))
+
+        def gains(**options):
+            with self.library.renderer("5.1", sample_rate=48000, **options) as renderer:
+                return tuple(plane[0] for plane in renderer.process(origin).planes)
+
+        default = gains()
+        self.assertEqual(default, gains(adm_cartesian="polar"))
+        if not self.library.can_render_adm_allocentric():
+            return
+        # At the origin, half the power goes to C and half to the surround pair.
+        allocated = gains(adm_cartesian="allocentric")
+        self.assertNotEqual(default, allocated)
+        for value, expected in zip(allocated, (0, 0, math.sqrt(.5), 0, .5, .5)):
+            self.assertAlmostEqual(value, expected, delta=1e-6)
+
+        if self.library.can_render_adm_allocentric("scene_binaural"):
+            # The 9.1.6 virtual layout has a side pair at Y=0. Route the same
+            # impulse through those two speakers directly, including the filter tail.
+            sides = (ooa.Speaker(6, "side_left", 0, None), ooa.Speaker(7, "side_right", 0, None))
+            bed = ooa.scene.Element(7, "direct_speakers", (3, 4), sides)
+            reference = replace(origin, signal_ids=bed.signal_ids, planes=(array.array("f", [math.sqrt(.5)]),) * 2,
+                                elements=(bed,), updates=())
+
+            def ears(frame, **options):
+                with self.library.renderer("binaural", sample_rate=48000, binaural_filters="oar-direct",
+                                           **options) as renderer:
+                    return concatenate([renderer.process(frame), renderer.drain()])
+
+            expected = ears(reference)
+            self.assertGreater(max(map(abs, expected[0])), 0)
+            self.assertEqual(ears(origin, adm_cartesian="allocentric"), expected)
+
     def test_point_panner_selection(self):
         enabled = self.library.abi >= (1, 54) and self.library.capabilities()["scene_render"]
         self.assertEqual(self.library.can_render_psr_5_1(), enabled)
@@ -5277,6 +5375,32 @@ class SceneTests(unittest.TestCase):
                 self.assertEqual(len(planes), count)
                 for plane, gain in zip(planes, expected):
                     self.assertAlmostEqual(plane[0], gain / norm, delta=1e-6)
+
+    def test_psr_near_field_and_spread(self):
+        enabled = self.library.abi >= (1, 56) and self.library.capabilities()["scene_render"]
+        self.assertEqual(self.library.can_render_psr_extent(), enabled)
+        self.assertEqual(self.library.capability_report()["psr_extent"], enabled)
+        if not enabled:
+            return
+        with patch.object(self.library, "abi", (1, 55)):
+            self.assertFalse(self.library.can_render_psr_extent())
+            self.assertTrue(self.library.can_render_psr_auto())
+
+        S = ooa.scene
+        frame = self.point_impulse((0, 1, 0))
+        point = replace(frame.elements[0], point_controls=S.PointControls(spreads=(S.PointSpread(0, 1, 90, 30),)),
+                        point_geometry=S.PointGeometry(radii=(S.PointRadius(0, 1, .5, .5),)))
+        for layout, panner in (("5.1", "psr-5.1"), ("7.1.4", "psr-auto")):
+            with self.subTest(layout=layout), self.library.renderer(
+                    layout, sample_rate=48000, point_panner=panner, adm_cartesian="allocentric") as renderer:
+                block = renderer.process(replace(frame, elements=(point,)))
+                powers = [plane[0] ** 2 for plane in block.planes]
+                self.assertEqual(powers.pop(3), 0)
+                self.assertAlmostEqual(sum(powers), 1, delta=1e-6)
+                # At radius 0.5 half the power is uniform. The angular spread
+                # adds more to front left than to the speaker behind the listener.
+                self.assertGreaterEqual(min(powers), .5 / len(powers) - 1e-6)
+                self.assertGreater(powers[0], powers[-1])
 
     def test_point_controls_roundtrip_and_legacy(self):
         S = ooa.scene

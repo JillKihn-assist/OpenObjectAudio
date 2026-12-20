@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 55u
+#define OOA_ABI_MINOR 56u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -906,6 +906,9 @@ enum {
 /* ABI 1.55. Automatic virtual speakers on 7.1, 5.1.4 or 7.1.4.
    Scoped to renderer_create, OOA_SCENE_PROFILE. */
 #define OOA_RENDER_PSR_AUTO 32u
+/* ABI 1.56. Use allocentric gains for ADM Cartesian objects in a
+   loudspeaker or binaural scene. Other coordinates retain their panner. */
+#define OOA_RENDER_ADM_ALLOCENTRIC 64u
 typedef struct {
     uint32_t struct_size, required_flags;
     uint64_t epoch;
@@ -1332,7 +1335,19 @@ typedef struct {
     const char* matrix_channel_id;
     uint64_t matrix_term_count;
     uint64_t matrix_block_count; /* ABI 1.55. Zero for static rows and pre-applied PCM. */
+    /* ABI 1.56. Linked encode pack for a decode matrix, otherwise NULL. */
+    const char* matrix_encode_pack_id;
 } ooa_adm_binding_view;
+/* ABI 1.56. Provenance of a raw input expanded through an encode matrix.
+   The grouping index refers to the unexpanded term within the decode block. */
+typedef struct {
+    const char* channel_id; /* Intermediate channel, NULL for a single stage. */
+    uint64_t decode_term_index;
+    double coefficient_gain, block_gain;
+    uint64_t delay_samples;
+    double decode_coefficient_gain, start_decode_coefficient_gain;
+    uint64_t decode_delay_samples;
+} ooa_adm_matrix_encoding;
 typedef struct {
     OOA_OUT_HEADER;
     const char *channel_id, *uid, *transport_id;
@@ -1342,6 +1357,8 @@ typedef struct {
        gain above is the combined target at the end of the ramp. */
     uint64_t delay_samples;
     double coefficient_gain, start_coefficient_gain;
+    /* ABI 1.56. Fields above describe the effective gain and summed delay. */
+    ooa_adm_matrix_encoding encoding;
 } ooa_adm_matrix_term_view;
 typedef struct {
     OOA_OUT_HEADER;
