@@ -12,6 +12,10 @@ struct AdmInput {
     std::filesystem::path path;
     std::optional<std::string> transport_id; // Required for each file in a multi-transport presentation.
 };
+struct AdmCartesian {
+    const char *name;
+    uint32_t render_flags, abi_minor;
+};
 struct AdmRequest {
     std::string command, output, target;
     std::vector<AdmInput> inputs; // Positional file first, then --adm-input files in command-line order.
@@ -22,10 +26,11 @@ struct AdmRequest {
     std::string binaural_filters; // Empty for the default.
     uint32_t xml_selection{}; // OOA_ADM_SELECT_* or zero for the reader's default.
     double hoa_playback_distance_m{}; // Zero leaves the playback radius unspecified.
-    bool allocentric{};
+    AdmCartesian cartesian;
 };
 bool has_adm_matrix(const ooa_api_v1 &api);
 bool has_adm_matrix_timing(const ooa_api_v1 &api);
+bool has_adm_matrix_dynamic(const ooa_api_v1 &api);
 // Whether a RIFF, RF64 or BW64 WAVE file carries ADM metadata: an axml, bxml,
 // sxml or chna chunk. A plain WAVE file has none and stays with the container path.
 bool adm_wave(const std::filesystem::path &path);
