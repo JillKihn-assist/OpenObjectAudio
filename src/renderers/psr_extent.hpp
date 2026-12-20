@@ -119,16 +119,20 @@ struct ExtentScratch {
     };
     Key key{};
     Accumulator half;
-    Vector previous{}, hint_centre{};
-    bool crossed{};
 
     // One moving turn and half a reflected turn. At each longitude use
-    // either two cap grids or two full latitude sweeps. Hints can follow
-    // any previous grid, even after a seek or switching objects.
+    // either two cap grids or two full latitude sweeps.
     static constexpr auto longitudes = (360 + 180) / cell_degrees;
     static constexpr auto cap = 2 * (360 / ring_degrees) * bearings.size();
     static constexpr auto rectangle = 2 * (360 / cell_degrees);
-    std::array<RayHint, longitudes * std::max<std::size_t>(cap, rectangle)> hints{};
+
+    // Two sets of face indices let interleaved trajectories resume their
+    // previous grids. Each hit still validates the current ray.
+    struct History {
+        Vector centre{};
+        std::array<RayHint, longitudes * std::max<std::size_t>(cap, rectangle)> hints{};
+    };
+    std::array<History, 2> histories{};
 };
 
 inline auto angular_power(std::optional<PsrLayout> layout, double az, double el, bool arc_cap,
@@ -148,15 +152,12 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         RayHint* hint = nullptr;
         if (scratch) {
             const auto centre = direction(az, el);
-            const bool crossing = dot(centre, scratch->previous) < 0;
-            // A single jump seeds the next trajectory. For interleaved
-            // hemispheres keep the hints for the returning trajectory.
-            if (!crossing || !scratch->crossed || dot(centre, scratch->hint_centre) >= 0) {
-                hint = scratch->hints.data();
-                scratch->hint_centre = centre;
-            }
-            scratch->previous = centre;
-            scratch->crossed = crossing;
+            // Unit vectors maximize their dot product at the nearest
+            // direction. An unused history has zero score.
+            auto& [a, b] = scratch->histories;
+            auto& closest = dot(centre, a.centre) >= dot(centre, b.centre) ? a : b;
+            hint = closest.hints.data();
+            closest.centre = centre;
         }
         // A rectangle shares latitude rows across all longitudes. The
         // moving and fixed grids each span at most one complete turn.

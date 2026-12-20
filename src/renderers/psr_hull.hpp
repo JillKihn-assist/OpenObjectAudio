@@ -7,6 +7,14 @@
 #include <cstdint>
 #include <numbers>
 
+// Let Clang keep the intermediate gains in the ray consumer. Other
+// compilers make their own inlining and contraction decisions.
+#if defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && __has_cpp_attribute(clang::always_inline)
+#define OOA_PSR_INLINE [[clang::always_inline]]
+#else
+#define OOA_PSR_INLINE
+#endif
+
 namespace ooa::detail::psr {
 
 // Axes are front, left, up. Reflect the lower hemisphere into the upper
@@ -48,7 +56,7 @@ struct Triangle {
     bool sole_triangle; // Exactly three speakers on this supporting plane.
     std::array<Vector, 3> inverse;
 
-    auto solve(Vector p) const noexcept {
+    OOA_PSR_INLINE auto solve(Vector p) const noexcept {
         return std::array{dot(inverse[0], p), dot(inverse[1], p), dot(inverse[2], p)};
     }
 };
@@ -74,7 +82,7 @@ struct Hull {
     // ETSI TS 103 584 §6.5.3. On a quadrilateral the ray can meet both
     // diagonal splits. An edge and any triangle containing it represent
     // one solution, even when their third gains straddle the tolerance.
-    std::array<double, Vertices> pan(Vector p, RayHint* hint = nullptr) const noexcept {
+    OOA_PSR_INLINE std::array<double, Vertices> pan(Vector p, RayHint* hint = nullptr) const noexcept {
         std::array<double, Vertices> gains{};
         const auto inside = [](const auto& g) {
             return g[0] > interior && g[1] > interior && g[2] > interior;

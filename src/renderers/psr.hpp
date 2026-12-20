@@ -92,7 +92,7 @@ struct VirtualHull {
         }
     }
 
-    Gains pan(Vector p, const Folds& folds, RayHint* hint = nullptr) const noexcept {
+    OOA_PSR_INLINE Gains pan(Vector p, const Folds& folds, RayHint* hint = nullptr) const noexcept {
         // Pin which product is rounded first. Loop unrolling can otherwise
         // contract opposite products on a hint hit and an ordered search.
         const auto project = [&](Vector row) {
@@ -135,7 +135,7 @@ struct VirtualHull {
         return pole(p, folds);
     }
 
-    Gains pole(Vector p, const Folds& folds) const noexcept {
+    OOA_PSR_INLINE Gains pole(Vector p, const Folds& folds) const noexcept {
         Gains gains{};
         Gains cap{};
         for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);

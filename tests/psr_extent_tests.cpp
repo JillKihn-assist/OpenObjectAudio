@@ -231,10 +231,15 @@ void ray_motion(Layout layout) {
         const auto full = ooa::detail::psr_extent_power(layout, az, el, arc, spread, {});
         const auto moving = ooa::detail::psr_extent_power(layout, az, el, arc, spread, {}, &scratch);
         if (moving.power != full.power) throw std::runtime_error("moving grid changed PSR power");
-        // Start some blocks cold and others immediately after an object
-        // in the opposite hemisphere. Each ray must keep identical power.
+        // Start some blocks cold. Alternate two moving paths and bring
+        // in a third to displace a grid before the first path resumes.
         if (i % 5 == 0) interleaved = {};
-        else (void)ooa::detail::psr_extent_power(layout, az - 180., -el, arc, spread, {}, &interleaved);
+        else {
+            const auto other = az + (i % 3 ? -120. : 120.);
+            const auto expected = ooa::detail::psr_extent_power(layout, other, -el, arc, spread, {});
+            const auto actual = ooa::detail::psr_extent_power(layout, other, -el, arc, spread, {}, &interleaved);
+            if (actual.power != expected.power) throw std::runtime_error("interleaving changed PSR power");
+        }
         const auto resumed = ooa::detail::psr_extent_power(layout, az, el, arc, spread, {}, &interleaved);
         if (moving.power != resumed.power) throw std::runtime_error("block history changed PSR power");
     }
