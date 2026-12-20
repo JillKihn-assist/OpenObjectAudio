@@ -17,11 +17,12 @@ class DtsHdBurstPacker {
     enum class Carrier { eight_channel, two_channel };
     explicit DtsHdBurstPacker(Carrier carrier = Carrier::eight_channel) : carrier_(carrier) {}
     [[nodiscard]] Iec61937Result push(std::span<const std::uint8_t> access_unit);
-    void reset() noexcept { declared_clock_ = declared_ticks_ = 0; }
+    void reset() noexcept { declared_clock_ = declared_ticks_ = lbr_assets_ = 0; }
 
   private:
     Carrier carrier_;
     unsigned declared_clock_{}, declared_ticks_{};
+    unsigned lbr_assets_{}; // Logical IDs whose decoder duration matched the previous ExSS.
     bool declared_core_{};
 };
 

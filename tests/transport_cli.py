@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end carrier clock and offline WASAPI format tests. No device calls."""
+from binascii import crc_hqx
 import json
 from pathlib import Path
 import struct
@@ -12,7 +13,9 @@ from uuid import UUID
 from dts_ace import frame, spectral
 from dts_ace_mp4 import pair, track as ace_track
 from dts_exss_chain import substream
+from dts_express import tonal, wrap
 from dts_express_container import express
+from dts_express_presentations import multiplex as lbr_programmes
 from dts_hd_mp4_cli import hd as core_track
 from dts_mp4_fixture import Track, mp4, pcm_track, track
 from fixtures.dts_embedded import asset, core_parts, embedded, multiplex, omit_static, packet, split, split_core
@@ -337,6 +340,45 @@ class Delivery(unittest.TestCase):
             self.check_type_iv(path, data, 5, len(samples))
             self.run_tool(hdmi, '--wasapi-format', path, str(rate), '3', reject=True)
 
+    def test_lbr_period(self):
+        short = express(48000).samples[0]
+        long = express(48000, flags=4).samples[0]
+        # Both ExSS headers have valid CRCs and 4096 ticks. The 32 kHz
+        # clock requires 6144 samples at 48 kHz, the 48 kHz clock 4096.
+        mismatch = long[:36] + short[36:]
+        self.reject_pack('dts-hd-2ch', mismatch)
+        path, info = self.carrier('dts-hd-2ch', short)
+        self.assertEqual((info['carrier_rate_hz'], info['carrier_frames']), (192000, 16384))
+        reference = path.read_bytes()
+        damaged = bytearray(reference)
+        damaged[20:56:2], damaged[21:56:2] = mismatch[1:36:2], mismatch[:36:2]
+        path.write_bytes(damaged)
+        self.run_tool(hdmi, '--inspect', path, reject=True)
+
+        # Either side can be inherited. A sync-only header retains the
+        # decoder's frame length even when ExSS explicitly changes its own.
+        sync = wrap(tonal(2), groups=2, init=1)
+        half = bytearray(sync)
+        half[8] &= ~2  # ExSS duration code 7 -> 3, 2048 ticks.
+        half[34:36] = struct.pack('>H', crc_hqx(half[5:34], 0xffff))
+        reinit = wrap(tonal(2), groups=2, static=False, flags=4)
+        path, _ = self.carrier('dts-hd-2ch', short + sync)
+        self.host(None, (reference, [short, half], 1, len(short) + 36),
+                  (b'', [sync], 0, 36), (reference, [short, reinit], 1, len(short) + 36),
+                  (path.read_bytes(), [short, sync]))
+
+        # A shared period is valid for assets with different PCM rates.
+        low = express(16000).samples[0]
+        units = [lbr_programmes((low, long), clock=0, order=order) for order in ((1, 0), (0, 1))]
+        _, info = self.carrier('dts-hd-2ch', b''.join(units))
+        self.assertEqual((info['carrier_rate_hz'], info['carrier_frames']), (128000, 32768))
+        self.reject_pack('dts-hd-2ch', lbr_programmes((short, low), clock=0))
+        # Asset 0 moves to the second slot. Only it can omit initialization.
+        self.carrier('dts-hd-2ch', short + lbr_programmes((sync, short)))
+        self.reject_pack('dts-hd-2ch', short + lbr_programmes((short, sync)))
+        xll = (self.root / 'xll-stereo.dts').read_bytes()
+        self.reject_pack('dts-hd-2ch', short + xll + sync)
+
     def test_compatible_core(self):
         opts = ('--presentation', '0')
         for name, kind, channels in [('ma-stereo', 19, 2), ('xxch-5', 20, 8), ('d4-history', 21, 8)]:
@@ -448,7 +490,7 @@ class Delivery(unittest.TestCase):
 
         A segment is (carrier, AUs) or (carrier, AUs, rejected call, offset).
         """
-        args = [host, 'dts-compatible', str(presentation)]
+        args = [host, 'dts-hd-2ch'] if presentation is None else [host, 'dts-compatible', str(presentation)]
         for n, (expected, units, *failure) in enumerate(segments):
             path = self.root / f'host-{n}.iec'
             path.write_bytes(expected)

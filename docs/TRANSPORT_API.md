@@ -77,6 +77,8 @@ ooa_hdmi --inspect core.iec
 
 带独立 Core 子流的 AU 从正常的大端 16 位 Core 帧开始，按需填零到 32 位边界，随后是一个 ExSS 0。封装器按 Core 的基础采样率和样本数计算周期，并核对 ExSS 时长。Type IV 的[内嵌 Core](formats/dts.md#exss-内嵌-core)要求每个 AU 携带完整 Core 帧，整个 ExSS 作为载荷传输，保留原同步字。无 Core 的独立 ExSS 0 需要首包声明参考时钟和时长，各资产限独立 XLL 或 LBR。省略静态字段的包沿用最近一次有效声明。相关字段见 [ETSI TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=98)。
 
+独立 LBR 按逻辑资产编号核对时长。每份资产首次出现时须带[解码初始化头](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=156)。按[表 9-11](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=163)计算标称样本数，1/3 或 2/3 带宽再按[附录 E.2.2.3.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=283)增加 50%。仅带同步字或省略同步字的续帧沿用上一 AU 中同一资产的时长。资产中断或 `reset` 后需重新初始化。各资产可用不同采样率，每份时长都须等于 ExSS 周期。任一冲突使整个 AU 返回 `OOA_TRANSPORT_REJECTED`，`error_offset` 指向相关组件起点。
+
 例如 48 kHz 的 Express 扩展帧用 32 kHz 参考时钟计时。4,096 个刻度对应 6,144 个节目样本，双通道载波以 128 kHz 交付 16,384 帧，三者都是 128 ms。超出所选载波容量时，整个 AU 返回 `OOA_TRANSPORT_REJECTED`。变更载波通道数需另建句柄。两种封装均保留跨包 XLL 的原始发送顺序。
 
 仓库中的 `tests/dts_ma_reference.py` 使用 FFmpeg 9.1 的 `spdif` 复用器。带 Core 的 22 组自写输入覆盖三种基础时钟、四种帧长、完整与跨包 XLL，共 1,695,744 个载波字节一致。独立 ExSS 的[外部对照](#独立-exss-与-dts-uhd-的外部对照)使用 FFmpeg 社区提案中的封装器，逐字节核对 XLL 和 LBR 的完整周期。XLL 另与 Kodi 封装器比较。设备映射范围见 [HDMI 与 DisplayPort](formats/hdmi.md)。
@@ -237,6 +239,32 @@ TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期�
 DTS-UHD 另用 FFmpeg 9.1 的 [Type IV 周期编码](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifenc.c#L179-L192)与[通用 IEC 写入函数](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifenc.c#L836-L907)逐字节对照。FFmpeg 直接读取 MP4 的基础采样率、时基、包时长、PTS 和压缩载荷。[测试适配器](../tools/dts_transport/ffmpeg_uhd.c)按指定载波通道数与突发数换算周期，在每个 AU 起点用已写出的 IEC 帧数核对 PTS。44 组配置覆盖六种周期。Profile 2 的 20,971,520 字节与 Profile 3 的 1,441,792 字节均吻合，包括前导、末尾奇字节和全部填充。
 
 适配器提供传输 profile 1 标志、原始帧均分、MBControl 和 Pd 的字节计数。上述规则仍待原生支持 DTS-UHD 的独立多突发封装器验证。所有路径的接收机解码与硬件时序另行验收。
+
+#### 独立 ExSS 软件接收
+
+[接收测试](../tests/transport_receiver.py)把 Type IV profile 0 载波交给[独立进程](../tests/transport_receiver.rs)，首块 3 字节，后续每块最多 1,021 字节。[Omniphony spdif 0.1.1](https://github.com/mgth/Omniphony/blob/55af2c57d6092f72478c4a8f36350bb71703185e/omniphony-renderer/spdif/src/parser.rs) 搜索前导、报告 Pa 的绝对字节位置并按 Pd 提取载荷，[harletty-bridge 0.9.0](https://github.com/harletty/harletty-bridge/blob/v0.9.0/bridge-family-dts/src/dts_spdif.rs) 恢复字序并按包装头长度取出 AU。测试将每个 AU 与自写输入逐字节对照，用 Pa 偏移和文件末尾位置除以载波字节率，核对各 AU 的起止时间。软件接收仅使用这两个项目的解析模块，解码另用 FFmpeg 9.1。
+
+| 输入 | 配置 / AU / 载波字节 | 解码时钟对照 |
+| --- | ---: | --- |
+| 独立 XLL，双通道及八通道载波 | 8 / 25 / 647,168 | 48 和 96 kHz 立体声共 8 个 AU，7,168 个 PCM 帧 |
+| 独立 LBR，双通道载波 | 18 / 108 / 7,077,888 | 八种采样率、逐帧带同步字的 48 个 AU，122,880 个 PCM 帧 |
+
+全部 133 个 AU 的字节和时间均吻合。上述 56 个解码 AU 的 PCM 时间戳与样本数也逐一吻合。跨包与切流 XLL、含无同步字续帧及延长帧的 LBR 仅对照解包结果和载波时钟。此路径覆盖单突发，DTS-UHD 的 MBControl 及分片重组另验。
+
+复现需 Rust 1.89 或更高版本、FFmpeg 9.1 和上文的两个构建目标。下列命令在临时目录准备两个项目的源文件（GPL-3.0-or-later）及 `log` 0.4.34（MIT 或 Apache-2.0）。脚本离线核对四份输入的 SHA-256 并在独立目录编译接收程序。
+
+```sh
+rx=$(mktemp -d)
+base=https://raw.githubusercontent.com
+rev=55af2c57d6092f72478c4a8f36350bb71703185e
+for file in parser.rs burst.rs
+do
+  curl -fsSL "$base/mgth/Omniphony/$rev/omniphony-renderer/spdif/src/$file" -o "$rx/$file"
+done
+curl -fsSL "$base/harletty/harletty-bridge/v0.9.0/bridge-family-dts/src/dts_spdif.rs" -o "$rx/dts_spdif.rs"
+curl -fsSL https://static.crates.io/crates/log/log-0.4.34.crate -o "$rx/log.crate"
+python3 -B tests/transport_receiver.py build/ooa_streams build/ooa_dts_host_fixture --refs "$rx"
+```
 
 #### 复现
 

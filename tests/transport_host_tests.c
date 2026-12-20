@@ -374,17 +374,20 @@ static uint8_t* load(const char* path, uint32_t* size) {
     return bytes;
 }
 
-/* dts-compatible P SEGMENT [-- SEGMENT ...]. A segment is the expected
- * carrier file, the rejected call and its offset, then one file per AU.
+/* dts-compatible P or dts-hd-2ch, then SEGMENT [-- SEGMENT ...].
+ * A segment is the expected carrier file, the rejected call and its
+ * offset, then one file per AU.
  * The call is - for none, or the zero-based AU index, where the AU count
  * names finish. Bursts before a rejection must match the carrier file.
  * One handle serves every segment, with reset in between, so each later
  * segment also checks recovery. */
-static int dts_compatible_files(int argc, char** argv) {
+static int dts_files(int argc, char** argv) {
     CHECK(argc >= 4);
     ooa_transport* handle;
-    CHECK(api.create_dts_compatible((uint32_t)strtoul(argv[2], NULL, 10), &handle) == OOA_TRANSPORT_OK);
-    for (int i = 3; i < argc; ++i) {
+    const int hd = !strcmp(argv[1], "dts-hd-2ch");
+    if (hd) CHECK(api.create(OOA_TRANSPORT_DTS_HD_2CH, &handle) == OOA_TRANSPORT_OK);
+    else CHECK(api.create_dts_compatible((uint32_t)strtoul(argv[2], NULL, 10), &handle) == OOA_TRANSPORT_OK);
+    for (int i = hd ? 2 : 3; i < argc; ++i) {
         CHECK(i + 2 < argc);
         uint32_t reference_size, cursor = 0;
         uint8_t* reference = load(argv[i++], &reference_size);
@@ -430,9 +433,9 @@ static int dts_compatible_files(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
-    if (argc > 1 && !strcmp(argv[1], "dts-compatible")) {
+    if (argc > 1 && (!strcmp(argv[1], "dts-compatible") || !strcmp(argv[1], "dts-hd-2ch"))) {
         CHECK(ooa_transport_get_api(OOA_TRANSPORT_ABI_MAJOR, 4, sizeof(api), &api) == OOA_TRANSPORT_OK);
-        return dts_compatible_files(argc, argv);
+        return dts_files(argc, argv);
     }
     CHECK(argc == 3);
     negotiate();
