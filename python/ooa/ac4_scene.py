@@ -76,7 +76,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
     """Render consecutive AC-4 AUs with bound OAMD.
 
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
-    object mode with ajoc="objects", "wet" or "adaptive". A dedicated LFE feeds
+    object mode with ajoc="objects", "wet", "adaptive" or "adaptive_core".
+    A dedicated LFE feeds
     only the LFE speaker and is omitted on stereo.
     Start a new iterator after a seek. To retain history, pass preroll AUs through
     this iterator and discard their rendered output. Each yielded block owns its

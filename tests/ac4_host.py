@@ -17,7 +17,8 @@ class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
         report = library.capability_report()['features']
-        object_features = ('ac4_ajoc_objects', 'ac4_ajoc_wet', 'ac4_ajoc_rates')
+        object_features = ('ac4_ajoc_objects', 'ac4_ajoc_wet', 'ac4_ajoc_rates',
+                           'ac4_ajoc_adaptive', 'ac4_ajoc_adaptive_core')
         for feature, options, minor in (('ac4_asf', {}, 61),
                                         ('ac4_asf_multichannel', dict(multichannel=True), 62),
                                         ('ac4_asf_seven_channels', dict(seven_channels=True), 63),
@@ -26,7 +27,11 @@ class Availability(unittest.TestCase):
                                         ('ac4_ajoc_core', dict(ajoc='core'), 65),
                                         ('ac4_ajoc_objects', dict(ajoc='objects'), 65),
                                         ('ac4_ajoc_wet', dict(ajoc='wet'), 66),
-                                        ('ac4_ajoc_rates', None, 68)):
+                                        ('ac4_ajoc_rates', None, 68),
+                                        ('ac4_ajoc_adaptive', dict(ajoc='adaptive'), 72),
+                                        ('ac4_ajoc_adaptive_core', dict(ajoc='adaptive_core'), 73)):
+            if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
+                continue
             backend = args.objects if feature in object_features else not args.disabled
             enabled = backend and library.abi >= (1, minor)
             self.assertEqual(capabilities[feature], enabled)
@@ -53,7 +58,7 @@ class Availability(unittest.TestCase):
         for invalid in ('', 'direct'):
             with self.assertRaises(ValueError):
                 library.ac4_reader(ajoc=invalid)
-        for mode in ('core', 'objects', 'wet'):
+        for mode in ('core', 'objects', 'wet', 'adaptive', 'adaptive_core'):
             for other in ('multichannel', 'seven_channels', 'direct_objects', 'bind_oamd'):
                 with self.subTest(ajoc=mode, option=other), self.assertRaises(ValueError):
                     library.ac4_reader(ajoc=mode, **{other: True})

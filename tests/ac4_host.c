@@ -470,8 +470,14 @@ static void ajoc_rates(ooa_ac4_config config, unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 73
+_Static_assert(OOA_CAP_AC4_AJOC_ADAPTIVE_CORE == 37 && OOA_AC4_AJOC_ADAPTIVE_CORE == 1024u &&
+               OOA_AC4_AJOC_QIN_ORDER == 2048u, "ABI 1.73 adaptive Core identifiers");
+#endif
+
 #if OOA_ABI_MINOR >= 72
-static void ajoc_adaptive(ooa_ac4_config config, unsigned enabled) {
+static void ajoc_adaptive(ooa_ac4_config config, unsigned enabled, uint32_t feature, uint32_t mode, uint32_t option) {
+    const int core = mode != OOA_AC4_AJOC_ADAPTIVE;
     /* fixtures/ac4_adaptive.py: packet(2, False, seq) for seq 0 and 1.
        The third row is the difference of the two dry signals. The second AU
        inherits downmix timing while retaining the upmix positions. */
@@ -493,6 +499,13 @@ static void ajoc_adaptive(ooa_ac4_config config, unsigned enabled) {
         {-0.001549721482, -0.001137284497, -0.000412436985},
         {-0.000585878960, -0.000482941065, -0.000102937894}
     };
+    /* ac4_ajoc_wet_cli.analyze/synthesize with X[1]=8, X[2]=-4, then
+       half those levels. Pass the analysis bands directly to synthesis.
+       Samples 0, 1500 and 2047 span alignment and the closing half-window. */
+    static const double downmix[][3][2] = {
+        {{-0.000060723414, -0.000049094480}, {-0.001548209577, -0.001136175008}, {-0.002765555866, 0.001380632631}},
+        {{-0.002759027528, 0.001381605980}, {-0.000585307367, -0.000482469914}, {-0.001382022048, 0.000690954272}}
+    };
     /* packet(4, True, 0, index=11, wet=True). After QMF, all-pass
        convolution and FIR resampling, sample 399 in LFE, 3+wet, 4, 1, 2,
        wet-only order. */
@@ -509,10 +522,16 @@ static void ajoc_adaptive(ooa_ac4_config config, unsigned enabled) {
     static const double resampled[] = {
         -0.066307946632, -0.034295601669, 0.004146593919, -0.016592622208, 0.008295549107, -0.001117462524
     };
-    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_ADAPTIVE};
+    /* F=384. Direct QMF sums followed by ac4_rate_cli.filtered_at at
+       m*960/1001 for m=7 and 399. LFE, then Q_in tracks 3, 4, 1, 2. */
+    static const double qin[][5] = {
+        {-0.001837789467, 0.006372430916, 0.001019920274, 0.001373018076, 0.001142777737},
+        {-0.066307946632, -0.033145770738, 0.004142548573, -0.016576434777, 0.008287456187}
+    };
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
-    query.required_flags = OOA_AC4_AJOC_ADAPTIVE;
+    query.required_flags = mode;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
 
     ooa_ac4_block b = {.struct_size = sizeof(b)};
@@ -522,8 +541,13 @@ static void ajoc_adaptive(ooa_ac4_config config, unsigned enabled) {
         OOA_AC4_AJOC_WET, OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_RATES, OOA_AC4_AJOC_WET | OOA_AC4_AJOC_RATES
     };
     for (unsigned i = 0; i < sizeof(legacy) / sizeof(*legacy); ++i) {
-        config.required_flags = legacy[i] | OOA_AC4_AJOC_ADAPTIVE;
+        config.required_flags = legacy[i] | mode;
         create(config, OOA_INVALID_ARGUMENT);
+        if (core) {
+            config.required_flags = legacy[i] | option;
+            create(config, OOA_INVALID_ARGUMENT);
+            continue;
+        }
         if (!enabled) continue;
         config.required_flags = legacy[i];
         ooa_ac4_reader* prior = create(config, OOA_OK);
@@ -531,10 +555,20 @@ static void ajoc_adaptive(ooa_ac4_config config, unsigned enabled) {
         api.ac4_destroy(prior);
     }
 
-    config.required_flags = OOA_AC4_AJOC_ADAPTIVE;
+    if (core) {
+        config.required_flags = option;
+        create(config, OOA_INVALID_ARGUMENT);
+        config.required_flags = OOA_AC4_AJOC_ADAPTIVE | option;
+        create(config, OOA_INVALID_ARGUMENT);
+        config.required_flags = OOA_AC4_AJOC_ADAPTIVE | mode;
+        create(config, OOA_INVALID_ARGUMENT);
+        config.required_flags = OOA_AC4_AJOC_RATES | mode;
+        create(config, OOA_INVALID_ARGUMENT);
+    }
+    config.required_flags = mode;
     if (!enabled) {
         create(config, OOA_UNSUPPORTED);
-        config.required_flags |= OOA_AC4_AJOC_RATES;
+        config.required_flags |= option;
         create(config, OOA_UNSUPPORTED);
         return;
     }
@@ -561,31 +595,67 @@ static void ajoc_adaptive(ooa_ac4_config config, unsigned enabled) {
         CHECK(b.source_byte_offset == au * sizeof(head) && b.source_bytes == (au ? sizeof(tail) : sizeof(head)));
         CHECK(b.frame_rate_index == 13 && b.sequence_counter == au && b.independent == !au);
         CHECK(b.frames == 2048 && b.start_sample == au * 2048 && b.lookahead_access_units == 1);
-        CHECK(b.channel_mode == OOA_AC4_OBJECT_SIGNALS && b.channels == 3 && b.pcm);
+        CHECK(b.channel_mode == OOA_AC4_OBJECT_SIGNALS && b.channels == (core ? 2u : 3u) && b.pcm);
         CHECK(b.object_updates && b.object_update_count == b.channels);
         for (unsigned ch = 0; ch < b.channels; ++ch) {
             const ooa_ac4_object_update* u = &b.object_updates[ch];
             CHECK(u->signal_index == ch && u->active && u->gain == 1);
-            CHECK(u->sample_offset == (au ? 39u : 53u) && u->ramp_samples == (au ? 512u : 1536u));
-            CHECK(fabs(u->x - (62. - ch) / 62) < 1e-12 && fabs(u->y - 34. / 62) < 1e-12);
-            CHECK(fabs(b.pcm[1500 * b.channels + ch] - dry[au][ch]) < 2e-9);
+            if (core) {
+                CHECK(u->sample_offset == 7 + 32 * au && u->ramp_samples == 512);
+                CHECK(fabs(u->x - (2. + ch) / 62) < 1e-12 && fabs(u->y - 12. / 62) < 1e-12);
+                CHECK(fabs(b.pcm[ch] - downmix[au][0][ch]) < 2e-9);
+                CHECK(fabs(b.pcm[1500 * b.channels + ch] - downmix[au][1][ch]) < 2e-9);
+                CHECK(fabs(b.pcm[2047 * b.channels + ch] - downmix[au][2][ch]) < 2e-9);
+            } else {
+                CHECK(u->sample_offset == (au ? 39u : 53u) && u->ramp_samples == (au ? 512u : 1536u));
+                CHECK(fabs(u->x - (62. - ch) / 62) < 1e-12 && fabs(u->y - 34. / 62) < 1e-12);
+                CHECK(fabs(b.pcm[1500 * b.channels + ch] - dry[au][ch]) < 2e-9);
+            }
         }
     }
     CHECK(api.ac4_finish(reader, &b) == OOA_END);
     api.ac4_destroy(reader);
 
-    config.required_flags |= OOA_AC4_AJOC_RATES;
+    if (core) {
+        /* packet(2, False, 0, index=3) differs from head only in its TOC.
+           A single pair at 29.97 fps needs no additional reader flags. */
+        static const uint8_t toc[] = {0x04, 0xf3, 0x10, 0x00, 0x01, 0x29, 0x07, 0x85, 0x2a, 0x00, 0x60, 0xa0};
+        uint8_t pair[sizeof(head)];
+        memcpy(pair, head, sizeof(pair));
+        memcpy(pair + 5, toc, sizeof(toc));
+        reader = create(config, OOA_OK);
+        push(reader, pair, sizeof(pair), &b, OOA_NEED_INPUT, sizeof(pair));
+        CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+        CHECK(b.frame_rate_index == 3 && b.lookahead_access_units == 1 && b.frames == 1601);
+        CHECK(b.channels == 2 && b.pcm && b.object_update_count == 2 && b.object_updates);
+        CHECK(b.object_updates[0].sample_offset == 7 && b.object_updates[1].sample_offset == 7);
+        CHECK(fabs(b.pcm[2 * 777] - 0.003926376074) < 2e-9);
+        CHECK(fabs(b.pcm[2 * 777 + 1] + 0.001619561069) < 2e-9);
+        CHECK(api.ac4_finish(reader, &b) == OOA_END);
+        api.ac4_destroy(reader);
+    }
+
+    config.required_flags |= option;
     config.input_mode = OOA_ACCESS_UNIT;
     reader = create(config, OOA_OK);
     push(reader, wet + 4, sizeof(wet) - 4, &b, OOA_NEED_INPUT, sizeof(wet) - 4);
     CHECK(api.ac4_finish(reader, &b) == OOA_OK);
     CHECK(b.frame_rate_index == 11 && b.lookahead_access_units == 3 && b.source_bytes == sizeof(wet) - 4);
     CHECK(b.sample_rate == 48000 && b.frames == 400 && b.start_sample == 0 && b.input_dialnorm_dbfs == -25);
-    CHECK(b.channel_mode == OOA_AC4_OBJECT_SIGNALS_LFE_FIRST && b.channels == 6 && b.pcm);
+    CHECK(b.channel_mode == OOA_AC4_OBJECT_SIGNALS_LFE_FIRST && b.channels == (core ? 5u : 6u) && b.pcm);
     CHECK(b.object_updates && b.object_update_count == b.channels);
     for (unsigned ch = 0; ch < b.channels; ++ch) {
-        CHECK(b.object_updates[ch].signal_index == ch && b.object_updates[ch].sample_offset == 53);
-        CHECK(fabs(b.pcm[399 * b.channels + ch] - resampled[ch]) < 1e-8);
+        const ooa_ac4_object_update* u = &b.object_updates[ch];
+        CHECK(u->signal_index == ch && u->active && u->gain == 1);
+        if (core) {
+            CHECK(u->sample_offset == 7 && u->ramp_samples == 512);
+            if (ch) CHECK(fabs(u->x - (1. + ch) / 62) < 1e-12 && fabs(u->y - 12. / 62) < 1e-12);
+            CHECK(fabs(b.pcm[7 * b.channels + ch] - qin[0][ch]) < 1e-8);
+            CHECK(fabs(b.pcm[399 * b.channels + ch] - qin[1][ch]) < 1e-8);
+        } else {
+            CHECK(u->sample_offset == 53);
+            CHECK(fabs(b.pcm[399 * b.channels + ch] - resampled[ch]) < 1e-8);
+        }
     }
     CHECK(api.ac4_finish(reader, &b) == OOA_END);
     api.ac4_destroy(reader);
@@ -601,7 +671,13 @@ static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     if (api.abi_minor >= 68) ajoc_rates(config, objects);
 #endif
 #if OOA_ABI_MINOR >= 72
-    if (api.abi_minor >= 72) ajoc_adaptive(config, objects);
+    if (api.abi_minor >= 72)
+        ajoc_adaptive(config, objects, OOA_CAP_AC4_AJOC_ADAPTIVE, OOA_AC4_AJOC_ADAPTIVE, OOA_AC4_AJOC_RATES);
+#endif
+#if OOA_ABI_MINOR >= 73
+    if (api.abi_minor >= 73)
+        ajoc_adaptive(config, objects, OOA_CAP_AC4_AJOC_ADAPTIVE_CORE, OOA_AC4_AJOC_ADAPTIVE_CORE,
+                      OOA_AC4_AJOC_QIN_ORDER);
 #endif
     query.feature = OOA_CAP_AC4_AJOC_WET;
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == objects);

@@ -568,7 +568,8 @@ with zipfile.ZipFile(inputs.part1) as a, zipfile.ZipFile(inputs.part2) as b:
             self.assertEqual(self.build("core", asf=True), 0)
             core = self.report("core")
             self.assertEqual(core["build_tree"], "reused")
-            ajoc = ["ac4_ajoc_objects", "ac4_ajoc_wet", "ac4_ajoc_rates", "ac4_ajoc_adaptive"]
+            ajoc = ["ac4_ajoc_objects", "ac4_ajoc_wet", "ac4_ajoc_rates", "ac4_ajoc_adaptive",
+                    "ac4_ajoc_adaptive_core"]
             self.assertEqual(report["features"], [*core["features"], *ajoc])
             self.assertIn("-DOOA_AC4_AJOC_TABLES_DIR=", core["cmake_configure"])
             self.assertIn("-DOOA_ETSI_ISF_ARCHIVE=", core["cmake_configure"])
@@ -1459,12 +1460,16 @@ class PackageTests(unittest.TestCase):
         abi72 = {"major": 1, "minor": 72}
         rates = [*features, "ac4_ajoc_rates"]
         adaptive = [*rates, "ac4_ajoc_adaptive"]
+        abi73 = {"major": 1, "minor": 73}
+        adaptive_core = [*adaptive, "ac4_ajoc_adaptive_core"]
         sdk_package.check_ac4_asf({**metadata, "abi": abi67}, {})
         sdk_package.check_ac4_asf({**metadata, "abi": abi68, "features": rates}, {})
         sdk_package.check_ac4_asf({**metadata, "abi": abi71, "features": rates}, {})
         sdk_package.check_ac4_asf({**metadata, "abi": abi72, "features": adaptive}, {})
+        sdk_package.check_ac4_asf({**metadata, "abi": abi73, "features": adaptive_core}, {})
         for changes in ({"abi": {"major": 1, "minor": 65}}, {"features": features[:-1]},
                         {"abi": abi67, "features": rates}, {"abi": abi68},
+                        {"abi": abi72, "features": adaptive_core}, {"abi": abi73, "features": adaptive},
                         {"abi": abi71, "features": adaptive}, {"abi": abi72, "features": rates},
                         {"abi": abi72, "features": [*features, "ac4_ajoc_adaptive"]},
                         {"features": [*features[:-2], "ac4_ajoc_wet"]},
@@ -1724,6 +1729,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["mpegh_fd_bed"])
         self.assertFalse(local["features"]["mpegh_fd_objects"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive"])
+        self.assertFalse(local["features"]["ac4_ajoc_adaptive_core"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 72u
+#define OOA_ABI_MINOR 73u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -241,7 +241,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_OAMD, OOA_CAP_MPEGH_FD_SHORT, OOA_CAP_AC4_AJOC_CORE,
        OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS,
        OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE, OOA_CAP_MPEGH_FD_BED,
-       OOA_CAP_MPEGH_FD_OBJECTS, OOA_CAP_AC4_AJOC_ADAPTIVE };
+       OOA_CAP_MPEGH_FD_OBJECTS, OOA_CAP_AC4_AJOC_ADAPTIVE, OOA_CAP_AC4_AJOC_ADAPTIVE_CORE };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1714,7 +1714,16 @@ enum {
        Reconstruct objects from an adaptive downmix with dry or wet
        matrices. Supply a block through object_updates. Updates bind
        to reconstructed signals, with any dedicated LFE first. */
-    OOA_AC4_AJOC_ADAPTIVE = 512u
+    OOA_AC4_AJOC_ADAPTIVE = 512u,
+    /* ABI 1.73. Query OOA_CAP_AC4_AJOC_ADAPTIVE_CORE with zero flags.
+       Delivers the adaptive downmix with its own bound OAMD, LFE first
+       if present. All supported frame rates use the Full QMF clock.
+       Supply a block through object_updates and drain until OOA_END. */
+    OOA_AC4_AJOC_ADAPTIVE_CORE = 1024u,
+    /* Only with ADAPTIVE_CORE, required above three full-band inputs.
+       Select Qin order for the first OAMD assignment. Move the final
+       pair (even) or triple (odd) to the front of the full-band tracks. */
+    OOA_AC4_AJOC_QIN_ORDER = 2048u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)

@@ -15,8 +15,10 @@ _AC4_ASF_SEVEN_CHANNELS = 4
 _AC4_DIRECT_OBJECTS = 8
 _AC4_BIND_OAMD = 16
 _AC4_AJOC_RATES = 256
+_AC4_AJOC_QIN_ORDER = 2048
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
-               "wet": (128, "ac4_ajoc_wet"), "adaptive": (512, "ac4_ajoc_adaptive")}
+               "wet": (128, "ac4_ajoc_wet"), "adaptive": (512, "ac4_ajoc_adaptive"),
+               "adaptive_core": (1024, "ac4_ajoc_adaptive_core")}
 _OBJECT_MODE = 0xffffffff
 _OBJECT_MODE_LFE_FIRST = 0xfffffffe
 _LEGACY_MODES = {1: 0, 2: 1, 5: 3, 6: 4}
@@ -128,28 +130,37 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     reconstruction (ABI 1.72). Leave the other signal options disabled.
     Object reconstruction modes automatically enable frame
     rate indices 0–12 when the library reports "ac4_ajoc_rates" (ABI 1.68).
-    Object reconstruction can delay up to three AUs. Call finish() until
+    'adaptive_core' delivers the downmix with its own OAMD on the same
+    clock at all rates. Set qin_order=True to bind four or more full-band
+    signals in matrix input order (ABI 1.73).
+    QMF processing can delay up to three AUs. Call finish() until
     ooa.END or use decode() to drain all remaining blocks.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  multichannel: bool = False, seven_channels: bool = False,
-                 direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None):
+                 direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
+                 qin_order: bool = False):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
-                            ("direct_objects", direct_objects), ("bind_oamd", bind_oamd)):
+                            ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
+                            ("qin_order", qin_order)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
+        if qin_order and ajoc != "adaptive_core":
+            raise ValueError("qin_order requires ajoc='adaptive_core'")
         feature = "ac4_asf"
         if ajoc is not None:
             if not isinstance(ajoc, str):
                 raise TypeError("ajoc must be a string or None")
             if ajoc not in _AJOC_MODES:
-                raise ValueError("ajoc must be 'core', 'objects', 'wet' or 'adaptive'")
+                raise ValueError(f"ajoc must be one of {', '.join(_AJOC_MODES)}")
             if multichannel or seven_channels or direct_objects or bind_oamd:
                 raise ValueError("ajoc is mutually exclusive with channel, direct_objects and bind_oamd options")
             config.required_flags, feature = _AJOC_MODES[ajoc]
-            if ajoc != "core" and library._capability(FEATURES.index("ac4_ajoc_rates")).supported:
+            if qin_order:
+                config.required_flags |= _AC4_AJOC_QIN_ORDER
+            if ajoc in ("objects", "wet", "adaptive") and library._capability(FEATURES.index("ac4_ajoc_rates")).supported:
                 config.required_flags |= _AC4_AJOC_RATES
         elif bind_oamd and not direct_objects:
             raise ValueError("bind_oamd requires direct_objects")
@@ -168,4 +179,4 @@ class Ac4Reader(_PcmReader[Ac4Block]):
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
         super().__init__(library, "ac4", feature, config, Block,
-                         partial(_copy, oamd_bound=bind_oamd or ajoc in ("objects", "wet", "adaptive")))
+                         partial(_copy, oamd_bound=bind_oamd or ajoc not in (None, "core")))

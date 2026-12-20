@@ -31,7 +31,9 @@ struct ooa_ac4_reader {
 namespace host {
 namespace {
 constexpr uint32_t channel_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
-constexpr uint32_t ajoc_objects = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
+constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
+constexpr uint32_t ajoc_objects = ajoc_full | OOA_AC4_AJOC_ADAPTIVE_CORE;
+constexpr uint32_t ajoc_options = OOA_AC4_AJOC_RATES | OOA_AC4_AJOC_QIN_ORDER;
 constexpr uint32_t ajoc_flags = OOA_AC4_AJOC_CORE | ajoc_objects;
 
 #ifdef OOA_HAVE_AC4_ASF
@@ -95,7 +97,9 @@ ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const Ac4Inspection& info, 
     const auto flags = r.config.required_flags;
     if (flags == OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(info, au);
 #ifdef OOA_HAVE_AC4_AJOC
-    if (flags & ajoc_objects) {
+    if (flags & OOA_AC4_AJOC_ADAPTIVE_CORE)
+        return r.decoder.decode_ajoc_adaptive_core(info, au, (flags & OOA_AC4_AJOC_QIN_ORDER) != 0);
+    if (flags & ajoc_full) {
         // Readers predating the rates option expect a single final block.
         if (info.frame.frame_rate_index != 13 && !(flags & OOA_AC4_AJOC_RATES))
             return {"unsupported AC-4 A-JOC frame rate without opt-in"};
@@ -206,10 +210,11 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     ooa_ac4_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_ac4_config, input_mode)); s != OOA_OK) return s;
     const auto flags = c.required_flags;
-    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | ajoc_flags | OOA_AC4_AJOC_RATES))
+    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | ajoc_flags | ajoc_options))
         return OOA_UNSUPPORTED;
-    if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_objects)) return OOA_INVALID_ARGUMENT;
-    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~uint32_t{OOA_AC4_AJOC_RATES}))
+    if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_full)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_AJOC_QIN_ORDER) && !(flags & OOA_AC4_AJOC_ADAPTIVE_CORE)) return OOA_INVALID_ARGUMENT;
+    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~ajoc_options))
         return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_OAMD) && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;

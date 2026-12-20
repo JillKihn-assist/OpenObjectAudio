@@ -109,6 +109,7 @@ AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_wet": 66,
     "ac4_ajoc_rates": 68,
     "ac4_ajoc_adaptive": 72,
+    "ac4_ajoc_adaptive_core": 73,
 }
 CONFIG_FEATURES = {
     "core": ("truehd_decode", "dts_uhd_objects"),

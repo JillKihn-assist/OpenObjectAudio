@@ -18,7 +18,7 @@ static const char* const feature_names[] = {
     "mpegh_fd_dependent", "ac4_direct_objects", "ac4_oamd",
     "mpegh_fd_short", "ac4_ajoc_core", "ac4_ajoc_objects",
     "ac4_ajoc_wet", "mpegh_fd_kbd", "mpegh_fd_tns", "ac4_ajoc_rates", "mpegh_fd_separate", "mpegh_fd_bed",
-    "mpegh_fd_objects", "ac4_ajoc_adaptive"};
+    "mpegh_fd_objects", "ac4_ajoc_adaptive", "ac4_ajoc_adaptive_core"};
 enum { FEATURE_COUNT = sizeof(feature_names) / sizeof(feature_names[0]) };
 
 static void print_string(const char* text) {

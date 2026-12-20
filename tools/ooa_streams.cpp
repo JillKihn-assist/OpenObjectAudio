@@ -1304,6 +1304,8 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
                 std::uint64_t preroll, bool movie_time, std::ostream& summary) {
     ac4::AsfDecoder decoder;
     const bool core = format == "ac4-ajoc-core", adaptive = format == "ac4-ajoc-adaptive";
+    const bool qin = format == "ac4-ajoc-adaptive-core-qin";
+    const bool adaptive_core = qin || format == "ac4-ajoc-adaptive-core";
     const bool wet = adaptive || format == "ac4-ajoc-wet";
     const bool reconstruct = wet || format == "ac4-ajoc-objects";
     const bool direct = format == "ac4-objects";
@@ -1317,6 +1319,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         try {
             if (core) result = decoder.decode_ajoc_core(info, data);
 #ifdef OOA_HAVE_AC4_AJOC
+            else if (adaptive_core) result = decoder.decode_ajoc_adaptive_core(info, data, qin);
             else if (reconstruct) result = decoder.decode_ajoc_objects(info, data, wet, adaptive);
 #endif
             else if (direct) result = decoder.decode_objects(info, data);
@@ -1325,7 +1328,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
             fail(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding] : offset, error.message);
         }
         if (!result.error.empty()) fail(offset, result.error);
-        if (core || reconstruct)
+        if (core || adaptive_core || reconstruct)
             downmix_count = info.groups[info.programs.front().groups.front()].audio.front().ajoc_downmix_count;
         if (wet) max_decorrelators = std::max(max_decorrelators, result.decorrelators);
         pending.push_back(offset);
@@ -1369,8 +1372,10 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     } catch (const ac4::PcmOverflow& error) {
         fail(pending[error.preceding], error.message);
     }
-    if (direct || reconstruct) {
-        const auto profile = direct ? "ac4_direct_objects_asf" : adaptive ? "ac4_ajoc_adaptive_objects"
+    if (direct || adaptive_core || reconstruct) {
+        const auto profile = direct ? "ac4_direct_objects_asf"
+                            : adaptive_core ? "ac4_ajoc_adaptive_core"
+                            : adaptive ? "ac4_ajoc_adaptive_objects"
                             : wet ? "ac4_ajoc_wet_objects" : "ac4_ajoc_dry_objects";
         summary << R"({"profile":")" << profile << '"'
                 << R"(,"channels":)" << decoder.channels()
@@ -1390,14 +1395,14 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         if (decoder.channels() % 2 == 0) summary << R"(,"LFE")";
         summary << ']';
     }
-    if (core || reconstruct)
+    if (core || adaptive_core || reconstruct)
         summary << R"(,"ajoc_downmix_count":)" << downmix_count << R"(,"object_count":)" << decoder.object_count();
-    if (wet) {
-        summary << R"(,"max_decorrelators":)" << max_decorrelators;
-        if (decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first)
-            summary << R"(,"lfe_signal_index":0)";
-    }
-    const auto stage = reconstruct ? (wet ? "ajoc_wet_qmf" : "ajoc_dry_qmf") : "imdct";
+    if (wet) summary << R"(,"max_decorrelators":)" << max_decorrelators;
+    if (adaptive_core) summary << R"(,"downmix_order":"qin")";
+    if (decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first)
+        summary << R"(,"lfe_signal_index":0)";
+    const auto stage = adaptive_core ? "ajoc_core_qmf" : wet ? "ajoc_wet_qmf"
+                     : reconstruct ? "ajoc_dry_qmf" : "imdct";
     summary << R"(,"stage":")" << (decoder.frame_rate_index() == 13 ? "" : "resampled_") << stage << '"'
             << R"(,"frame_rate_index":)" << decoder.frame_rate_index()
             << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
@@ -1897,7 +1902,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_AC4_ASF
     "ooa_streams decode ac4-asf|ac4-objects|ac4-ajoc-core"
 #ifdef OOA_HAVE_AC4_AJOC
-    "|ac4-ajoc-objects|ac4-ajoc-wet|ac4-ajoc-adaptive"
+    "|ac4-ajoc-objects|ac4-ajoc-wet|ac4-ajoc-adaptive|ac4-ajoc-adaptive-core|ac4-ajoc-adaptive-core-qin"
 #endif
     " INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    Pre-gain PCM. A-JOC core is the static 5.0/5.1 downmix.\n"
@@ -2022,6 +2027,7 @@ int main(int argc, char** argv) {
     const bool asf = action == "decode" && (format == "ac4-asf" || format == "ac4-objects" || format == "ac4-ajoc-core"
 #ifdef OOA_HAVE_AC4_AJOC
         || format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet" || format == "ac4-ajoc-adaptive"
+        || format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin"
 #endif
     );
 #else
