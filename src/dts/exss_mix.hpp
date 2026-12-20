@@ -44,6 +44,7 @@ public:
 private:
     struct State;
     ExssSelection selection_;
+    ExssStatics statics_;
     MixDrcReport report_;
     MixXllReport xll_;
     bool all_muted_{}, all_faded_{}, resample_{};

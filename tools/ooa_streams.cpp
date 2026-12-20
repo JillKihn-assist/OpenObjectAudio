@@ -336,6 +336,7 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
     const auto& hd = au.hd;
     std::cout << R"(,"exss_bytes":)" << hd.byte_count;
     if (hd.timecode) std::cout << R"(,"exss_timecode":)" << *hd.timecode;
+    if (hd.inherited_static) std::cout << R"(,"exss_inherited_static":true)";
     if (hd.static_fields) {
         std::cout << R"(,"exss_clock_hz":)" << hd.reference_clock
                   << R"(,"exss_ticks":)" << hd.duration_samples << R"(,"presentations":[)";
@@ -831,10 +832,11 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
 
 void inspect(Input& input, std::string_view format) {
     DtsUhdProbe uhd;
+    dts::ExssStatics statics;
     while (input.next()) {
         std::size_t bytes{};
         if (format == "dts") {
-            auto au = input.parse(dts::inspect_exss_chain);
+            auto au = input.parse([&](Bytes b, bool end) { return dts::inspect_exss_chain(b, end, statics); });
             bytes = au.consumed_bytes;
             if (au.hd.multiple_assets()) {
                 const auto exss = input.view().subspan(au.exss_offset, au.hd.byte_count);
@@ -951,6 +953,7 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
     ooa_transport_result result{};
     ooa_transport_sequence sequence{};
     dts::UhdFramer framer;
+    dts::ExssStatics statics;
     while (input.next()) {
         std::uint32_t size{};
         if (type == OOA_TRANSPORT_TRUEHD_MAT) {
@@ -965,8 +968,9 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
         } else {
             // Compatible Core extraction selects a programme across the
             // whole ExSS chain. Type IV still carries a single ExSS 0.
-            const auto inspect = presentation ? dts::inspect_exss_chain : inspect_dts_access_unit;
-            size = static_cast<std::uint32_t>(input.parse(inspect).consumed_bytes);
+            size = static_cast<std::uint32_t>(input.parse([&](Bytes b, bool end) {
+                return presentation ? dts::inspect_exss_chain(b, end, statics) : inspect_dts_access_unit(b, end);
+            }).consumed_bytes);
         }
         if (uhd) emit([&] { return api.push_sequence(handle, input.view().data(), size, &sequence); }, sequence);
         else emit([&] { return api.push(handle, input.view().data(), size, &result); }, result);
@@ -1221,11 +1225,13 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         if constexpr (requires { decoder.exss_core_aus(); }) units += std::max(1u, decoder.exss_core_aus());
         else ++units;
     };
+    dts::ExssStatics statics;
     while (input.next()) {
-        auto inspect = dts::inspect_programmes;
-        if constexpr (requires { decoder.selection(); })
-            if (decoder.selection().presentation) inspect = dts::inspect_exss_chain;
-        const auto size = input.parse(inspect).consumed_bytes;
+        bool chain{};
+        if constexpr (requires { decoder.selection(); }) chain = decoder.selection().presentation.has_value();
+        const auto size = input.parse([&](Bytes b, bool end) {
+            return chain ? dts::inspect_exss_chain(b, end, statics) : dts::inspect_programmes(b, end);
+        }).consumed_bytes;
         const auto au = input.view().first(size);
         if constexpr (requires { decoder.pending_core_aus(); })
             if (!decoder.pending_core_aus()) core_origin = input.offset;

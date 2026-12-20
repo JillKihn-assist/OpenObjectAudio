@@ -492,13 +492,14 @@ ExssMixDecoder::ExssMixDecoder(unsigned presentation, unsigned drc_percent, bool
     : selection_{presentation}, report_{drc_percent}, resample_(resample) {}
 ExssMixDecoder::~ExssMixDecoder() = default;
 ExssMixDecoder::ExssMixDecoder(const ExssMixDecoder& other)
-    : selection_(other.selection_), report_(other.report_), xll_(other.xll_),
+    : selection_(other.selection_), statics_(other.statics_), report_(other.report_), xll_(other.xll_),
       all_muted_(other.all_muted_), all_faded_(other.all_faded_),
       resample_(other.resample_), state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr) {}
 
 void ExssMixDecoder::reset() noexcept {
     state_.reset();
     selection_.asset_id.reset();
+    statics_.clear();
     report_ = {report_.requested_percent};
     xll_ = {};
     all_muted_ = all_faded_ = false;
@@ -544,7 +545,7 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
     if (!state_) state_ = std::make_unique<State>();
     if (state_->failed) return {.error = "DTS mix decoder requires reset", .failure = DtsDecodeFailure::backend};
     state_->failed = true;
-    auto unit = inspect_exss_chain(bytes, true);
+    auto unit = inspect_exss_chain(bytes, true, statics_);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = DtsDecodeFailure::framing, .error_offset = unit.byte_offset};
