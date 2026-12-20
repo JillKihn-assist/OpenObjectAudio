@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 71u
+#define OOA_ABI_MINOR 72u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -241,7 +241,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_OAMD, OOA_CAP_MPEGH_FD_SHORT, OOA_CAP_AC4_AJOC_CORE,
        OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS,
        OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE, OOA_CAP_MPEGH_FD_BED,
-       OOA_CAP_MPEGH_FD_OBJECTS };
+       OOA_CAP_MPEGH_FD_OBJECTS, OOA_CAP_AC4_AJOC_ADAPTIVE };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1694,7 +1694,7 @@ enum {
     /* Query OOA_CAP_AC4_OAMD. Combine only with DIRECT_OBJECTS and
        supply a block through object_updates. */
     OOA_AC4_BIND_OAMD = 16u,
-    /* ABI 1.65. The three A-JOC output modes are mutually exclusive. Query the
+    /* ABI 1.65. The A-JOC output modes are mutually exclusive. Query the
        corresponding OOA_CAP_AC4_AJOC_* feature with zero flags.
        CORE returns the static 5.0/5.1 downmix through channel_mode.
        OBJECTS returns dry reconstructed signals with OAMD and requires
@@ -1707,9 +1707,14 @@ enum {
        downmix returns OOA_AC4_OBJECT_SIGNALS_LFE_FIRST. */
     OOA_AC4_AJOC_WET = 128u,
     /* ABI 1.68. Query OOA_CAP_AC4_AJOC_RATES with zero flags. Combine
-       with OBJECTS or WET for frame rate indices 0..12. In this mode
+       with OBJECTS, WET or ADAPTIVE for frame rate indices 0..12. Here
        up to three AUs may be pending. Call ac4_finish until OOA_END. */
-    OOA_AC4_AJOC_RATES = 256u
+    OOA_AC4_AJOC_RATES = 256u,
+    /* ABI 1.72. Query OOA_CAP_AC4_AJOC_ADAPTIVE with zero flags.
+       Reconstruct objects from an adaptive downmix with dry or wet
+       matrices. Supply a block through object_updates. Updates bind
+       to reconstructed signals, with any dedicated LFE first. */
+    OOA_AC4_AJOC_ADAPTIVE = 512u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)

@@ -141,6 +141,8 @@ if(BUILD_TESTING)
         elseif(format STREQUAL "ac4")
             if(OOA_AC4_AJOC_TABLES_DIR)
                 list(APPEND python_args --objects)
+                add_test(NAME ooa.ac4_adaptive_python COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/ac4_adaptive.py" host $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
             endif()
             add_test(NAME ooa.ac4_ajoc_python COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_ajoc_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${python_args})

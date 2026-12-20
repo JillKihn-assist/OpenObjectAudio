@@ -408,6 +408,8 @@ if(BUILD_TESTING)
             target_include_directories(ooa_ac4_matrix_tests PRIVATE "${OOA_AC4_AJOC_TABLES_DIR}")
             add_test(NAME ooa.ac4_ajoc_objects_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_ajoc_objects_cli.py" $<TARGET_FILE:ooa_streams> "${ajoc_header}")
+            add_test(NAME ooa.ac4_adaptive_cli COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_adaptive.py" cli $<TARGET_FILE:ooa_streams> "${ajoc_header}")
             add_test(NAME ooa.ac4_ajoc_wet_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_ajoc_wet_cli.py" $<TARGET_FILE:ooa_streams> "${ajoc_header}")
         endif()

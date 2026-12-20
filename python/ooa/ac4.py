@@ -16,7 +16,7 @@ _AC4_DIRECT_OBJECTS = 8
 _AC4_BIND_OAMD = 16
 _AC4_AJOC_RATES = 256
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
-               "wet": (128, "ac4_ajoc_wet")}
+               "wet": (128, "ac4_ajoc_wet"), "adaptive": (512, "ac4_ajoc_adaptive")}
 _OBJECT_MODE = 0xffffffff
 _OBJECT_MODE_LFE_FIRST = 0xfffffffe
 _LEGACY_MODES = {1: 0, 2: 1, 5: 3, 6: 4}
@@ -124,7 +124,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     For A-JOC, choose the 5.0/5.1 downmix ('core') or reconstructed objects
     with bound OAMD. 'objects' accepts dry matrices on a 5.0 downmix. 'wet'
     also accepts decorrelated contributions and 5.1 downmixes with LFE.
-    Leave the other signal options disabled. Both object modes enable frame
+    'adaptive' requires an adaptive downmix and supports both dry and wet
+    reconstruction (ABI 1.72). Leave the other signal options disabled.
+    Object reconstruction modes automatically enable frame
     rate indices 0–12 when the library reports "ac4_ajoc_rates" (ABI 1.68).
     Object reconstruction can delay up to three AUs. Call finish() until
     ooa.END or use decode() to drain all remaining blocks.
@@ -143,7 +145,7 @@ class Ac4Reader(_PcmReader[Ac4Block]):
             if not isinstance(ajoc, str):
                 raise TypeError("ajoc must be a string or None")
             if ajoc not in _AJOC_MODES:
-                raise ValueError("ajoc must be 'core', 'objects' or 'wet'")
+                raise ValueError("ajoc must be 'core', 'objects', 'wet' or 'adaptive'")
             if multichannel or seven_channels or direct_objects or bind_oamd:
                 raise ValueError("ajoc is mutually exclusive with channel, direct_objects and bind_oamd options")
             config.required_flags, feature = _AJOC_MODES[ajoc]
@@ -166,4 +168,4 @@ class Ac4Reader(_PcmReader[Ac4Block]):
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
         super().__init__(library, "ac4", feature, config, Block,
-                         partial(_copy, oamd_bound=bind_oamd or ajoc in ("objects", "wet")))
+                         partial(_copy, oamd_bound=bind_oamd or ajoc in ("objects", "wet", "adaptive")))

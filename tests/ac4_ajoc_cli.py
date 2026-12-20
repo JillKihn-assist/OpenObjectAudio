@@ -68,8 +68,8 @@ def updates(objects, independent, sample_offset=0, lfe=False):
 
 
 def frame(mode, seq, config=0, *, index=13, rate=48000, independent=True, objects=6,
-          adaptive=False, dialnorm=96, compat=1, cross=False, sample_offset=0,
-          update_fields=None, matrix=None, dialogue=((0, 2),), presentation=None,
+          adaptive=False, dmx_count=5, dmx_assignment=((1, 1),), dialnorm=96, compat=1, cross=False,
+          sample_offset=0, update_fields=None, matrix=None, dialogue=((0, 2),), presentation=None,
           metadata=None, audio=None, assignment=((1, 1),), common=((1, 1), (0, 2))):
     lfe = mode == 4
     if audio is None:
@@ -93,11 +93,10 @@ def frame(mode, seq, config=0, *, index=13, rate=48000, independent=True, object
     if 5 <= index <= 12:
         toc += [(0, 1)]
     toc += [(0, 10), (0, 1), (0, 3), (0, 3), sync, (0, 2)]
-    # One audio substream, no external OAMD, A-JOC. The negative
-    # adaptive case announces exactly as many inputs as the 5.X bed.
+    # One audio substream, no external OAMD, A-JOC.
     toc += [(0b101001, 6), (int(lfe), 1), (int(not adaptive), 1)]
     if adaptive:
-        toc += [(4, 4), (1, 1)]
+        toc += [(dmx_count - 1, 4)] + list(dmx_assignment)
     toc += [(1, 1)] + list(common) + [(min(objects-1, 15), 4)]
     if objects >= 16:
         toc += [(objects - 16, 3), (0, 1)]
@@ -114,10 +113,13 @@ def program(mode, index=13, rate=48000, *, objects=6, compat=1, offsets=None, co
             for i, config in enumerate((0, 0, 1, 2, 3))]
 
 
-def mp4(packets, mode=3, start=None, *, objects=6, compat=1, edits=None, index=13):
-    # Annex E.10–11, static channel-coded core, dynamic full decode.
-    body = bits([(31, 5), (compat, 3), (0, 21), (3, 2), (mode-3, 2), (0, 1),
-                 (4, 3), (1, 8), (0, 3), (3, 2), (objects-1, 6), (4, 4), (0, 5)])
+def mp4(packets, mode=3, start=None, *, objects=6, compat=1, edits=None, index=13, adaptive_inputs=None):
+    # Annex E.10–11. The core and A-JOC group independently describe
+    # the downmix. Both object counts exclude a separately coded LFE.
+    core = [(3, 2), (mode-3, 2)] if adaptive_inputs is None else [(2, 2)]
+    group = [(3, 2)] if adaptive_inputs is None else [(2, 2), (adaptive_inputs-1, 4)]
+    body = bits([(31, 5), (compat, 3), (0, 21)] + core + [(0, 1), (4, 3), (1, 8), (0, 3)]
+                + group + [(objects-1, 6), (4, 4), (0, 5)])
     dsi = dsi_v1(index, presentations=[bytes([1, len(body)]) + body])
     # Part 1 Table E.1. The media clock represents each AU exactly.
     # Movie edit durations use 48 kHz, media offsets use the track clock.
@@ -125,9 +127,9 @@ def mp4(packets, mode=3, start=None, *, objects=6, compat=1, edits=None, index=1
     scale, duration = (240000, ticks) if ticks % 5 else (48000, ticks // 5)
     if edits is None:
         edits = [(ticks // 5 + 87, (start or 0) + duration - 33 * (scale // 48000))]
-    data, _ = movie([p[4:] for p in packets], [duration]*5, scale=scale, movie_scale=48000, dsi=dsi,
+    data, _ = movie([p[4:] for p in packets], [duration]*len(packets), scale=scale, movie_scale=48000, dsi=dsi,
                     start=start, edits=edits, edit_version=int(start is not None),
-                    sync=[True, False, True, False, True])
+                    sync=[bool(p[6] & 0x20) for p in packets])
     return data
 
 

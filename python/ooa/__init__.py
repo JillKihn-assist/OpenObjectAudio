@@ -43,7 +43,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "mpegh_fd", "ac4_asf_seven_channels", "mpegh_fd_dependent", "ac4_direct_objects", "ac4_oamd",
             "mpegh_fd_short", "ac4_ajoc_core", "ac4_ajoc_objects",
             "ac4_ajoc_wet", "mpegh_fd_kbd", "mpegh_fd_tns", "ac4_ajoc_rates", "mpegh_fd_separate",
-            "mpegh_fd_bed", "mpegh_fd_objects"]
+            "mpegh_fd_bed", "mpegh_fd_objects", "ac4_ajoc_adaptive"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -53,7 +53,8 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd_dependent": 64, "ac4_direct_objects": 64, "ac4_oamd": 64,
                  "mpegh_fd_short": 65, "ac4_ajoc_core": 65, "ac4_ajoc_objects": 65,
                  "ac4_ajoc_wet": 66, "mpegh_fd_kbd": 66, "mpegh_fd_tns": 66, "ac4_ajoc_rates": 68,
-                 "mpegh_fd_separate": 69, "mpegh_fd_bed": 70, "mpegh_fd_objects": 71}
+                 "mpegh_fd_separate": 69, "mpegh_fd_bed": 70, "mpegh_fd_objects": 71,
+                 "ac4_ajoc_adaptive": 72}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -887,7 +888,7 @@ class Library:
                    multichannel: bool = False, seven_channels: bool = False,
                    direct_objects: bool = False, bind_oamd: bool = False,
                    ajoc: str | None = None) -> Ac4Reader:
-        """Read AC-4 channels or objects. A-JOC modes are 'core', 'objects' (dry) and 'wet' (dry or wet)."""
+        """Read AC-4 channels or objects. A-JOC modes are 'core', 'objects', 'wet' and 'adaptive'."""
         from .ac4 import Ac4Reader
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
                          seven_channels=seven_channels, direct_objects=direct_objects, bind_oamd=bind_oamd,

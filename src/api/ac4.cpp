@@ -31,7 +31,7 @@ struct ooa_ac4_reader {
 namespace host {
 namespace {
 constexpr uint32_t channel_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
-constexpr uint32_t ajoc_objects = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET;
+constexpr uint32_t ajoc_objects = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
 constexpr uint32_t ajoc_flags = OOA_AC4_AJOC_CORE | ajoc_objects;
 
 #ifdef OOA_HAVE_AC4_ASF
@@ -99,7 +99,8 @@ ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const Ac4Inspection& info, 
         // Readers predating the rates option expect a single final block.
         if (info.frame.frame_rate_index != 13 && !(flags & OOA_AC4_AJOC_RATES))
             return {"unsupported AC-4 A-JOC frame rate without opt-in"};
-        return r.decoder.decode_ajoc_objects(info, au, (flags & OOA_AC4_AJOC_WET) != 0);
+        const bool adaptive = (flags & OOA_AC4_AJOC_ADAPTIVE) != 0;
+        return r.decoder.decode_ajoc_objects(info, au, adaptive || (flags & OOA_AC4_AJOC_WET), adaptive);
     }
 #endif
     if (flags & OOA_AC4_DIRECT_OBJECTS)
