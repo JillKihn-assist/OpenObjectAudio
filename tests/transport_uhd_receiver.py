@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline Type IV reception with bitstream-decoders, Amlogic and optional Media3."""
+"""Offline Type IV reception with bitstream-decoders, Amlogic, Media3 and MediaInfoLib."""
 import argparse
 from array import array
 from collections import Counter
@@ -170,6 +170,28 @@ def check_packets(bursts, byte_rate, wire_bytes, count, timeline):
             raise AssertionError(f'FEFE sequence {i} differs from FFprobe')
 
 
+def check_mediainfo(reader, scanner, wire, bursts, byte_rate, timeline, rate, totals):
+    from transport_mediainfo import check_frames, check_smoothing
+
+    lookahead = bursts[0][1]
+    frames = reader.frames(bursts, lookahead)
+    if check_smoothing(frames, timeline[1]):
+        totals.update(mediainfo_pbr_packets=len(timeline[1]), mediainfo_pbr_blocks=len(frames))
+        return
+    check_frames(frames, bursts, byte_rate, len(wire), timeline, rate)
+    totals.update(mediainfo_aus=len(frames), mediainfo_chunks=len(bursts))
+
+    # Restart in stuffing just before the previous pass's last (orphan) chunk.
+    # The elementary parser must skip that chunk and reacquire the next sync AU.
+    start = bursts[-1][0] - 30
+    resumed = stream(scanner, wire[start:] + wire, start)
+    if resumed != [bursts[-1]] + [(len(wire) + pa, data) for pa, data in bursts]:
+        raise AssertionError('X88 did not recover the trailing fragment and next stream')
+    frames = reader.frames(resumed, lookahead)
+    check_frames(frames, resumed, byte_rate, 2 * len(wire), timeline, rate, origin=len(wire))
+    totals.update(mediainfo_restarts=1, mediainfo_resumed_aus=len(frames))
+
+
 def check_media3(media3, scanner, wire, bursts, byte_rate, count, timeline, totals):
     base, records = timeline
     # First run with a single time origin, then timestamp only first bursts
@@ -305,13 +327,17 @@ def modes_for(name, modes):
 def verify(args, root):
     receiver, scanner = build(args.refs, root, args.cc)
     media3 = build_media3(args.refs, root, args.android_jar) if args.android_jar else None
+    mediainfo = None
+    if args.mediainfo_lib:
+        from transport_mediainfo import MediaInfoReader
+        mediainfo = MediaInfoReader(args.mediainfo_lib)
     subprocess.run([args.fixture, root], check=True)
     stats = {}
     for name, track, clock, modes in cases(root):
         src = root / f'{name}.es'
         src.write_bytes(b''.join(track.samples))
         timeline = None
-        if (args.ffprobe or media3) and track.fourcc in (b'dtsx', b'dtsy'):
+        if (args.ffprobe or media3 or mediainfo) and track.fourcc in (b'dtsx', b'dtsy'):
             container = root / f'{name}.mp4'
             container.write_bytes(mp4(pcm_track(), track, fragmented=name in ('ace', '192000-pbr'),
                                       fragment_size=2)[0])
@@ -346,6 +372,8 @@ def verify(args, root):
                     totals.update(ffprobe_aus=len(timeline[1]))
                     if media3 and name == 'ace':
                         check_media3(media3, scanner, wire, bursts, byte_rate, count, timeline, totals)
+                    if mediainfo and track.fourcc == b'dtsy':
+                        check_mediainfo(mediainfo, scanner, wire, bursts, byte_rate, timeline, track.rate, totals)
                 if totals['amlogic_skipped_chunks']:
                     suffix += '-large'
             else:
@@ -367,5 +395,7 @@ if __name__ == '__main__':
     parser.add_argument('--ffprobe', help='compare the continuous FEFE capture to FFprobe MP4 packets')
     parser.add_argument('--android-jar', type=Path,
                         help='also run Media3 DtsReader with refs/media3/ and FFprobe')
+    parser.add_argument('--mediainfo-lib', type=Path,
+                        help='load MediaInfoLib 26.12 for Profile 3 streaming checks with FFprobe')
     with tempfile.TemporaryDirectory() as directory:
         verify(parser.parse_args(), Path(directory))

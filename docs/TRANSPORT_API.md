@@ -345,7 +345,7 @@ python3 -B tests/transport_receiver.py build/ooa_streams build/ooa_dts_host_fixt
 | `fefe` | 2 | 32 | 1,920 | 912 / 656 | 512 | 1,920 |
 | `fefe` | 3 | 12 | 204 | 120 / 116 | 34 | 204 |
 
-X88 还原的 2,124 个分片均与对应的原始字节相同，其中 128 个单突发序列各自携带完整 AU。该分支按[块标识与块长度](#块头与周期容量)提取单个音频块。MBControl 的解析和跨突发重组由测试程序完成。作为对照，Rust 专用解包器与 X88 均直接还原了 18 组 Type IV profile 0 输入中的 25 个独立 XLL 和 60 个 LBR AU。
+X88 还原的 2,124 个分片均与对应的原始字节相同，其中 128 个单突发序列各自携带完整 AU。该分支按[块标识与块长度](#块头与周期容量)提取单个音频块。表中由测试程序解析 MBControl 并跨突发重组，独立分帧见下文的 [Media3](#连续-fefe-输入与时钟) 和 [MediaInfoLib](#profile-3-逐片分帧)。作为对照，Rust 专用解包器与 X88 均直接还原了 18 组 Type IV profile 0 输入中的 25 个独立 XLL 和 60 个 LBR AU。
 
 [X88 输入缓冲](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L1159-L1160)按[单块上限 32,768 字节](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L44)分配。表外另有一个 51,184 字节的 Profile 3 AU，以双通道、单突发 FEFE 封装。65,536 字节载波与参考程序一致，通用解析器和测试程序还原了整个 AU。Rust 专用解包器计入一次 `oversize`，测试程序跳过该块的 X88 扫描，在 `dtsy-fefe-large` 中单列 `amlogic_skipped_chunks=1`。
 
@@ -368,7 +368,17 @@ Profile 2 的 32 组还将 X88 取出的 1,920 个分片逐个交给 [Media3 Dts
 
 24 组多突发输入另测一次中断。以 0 为首个 AU，测试在 AU 6 末片的音频块内只送入前两个字节，X88 保留未完成的分片。调用 DtsReader 的 `seek()` 并丢弃尚未提交的音频后，新的 X88 扫描从 AU 9 末片前 30 字节开始。DtsReader 收到这段预测帧尾部后自行找到同步帧 AU 10。按首片 Pa 授时，恢复的 144 个 AU 的提交位置、内容、同步标记和 PTS 均吻合。
 
-上述分帧结果限定于 FEFE 携带的 Profile 2 完整声道混音。Profile 3 通用混合的分片汇总仍由测试程序完成。第三方原生 MBControl 解析和多突发封装、厂商解码、设备直通及硬件时序仍待验证。
+##### Profile 3 逐片分帧
+
+[MediaInfoLib 26.12 适配器](../tests/transport_mediainfo.py)将 X88 取出的 Profile 3 通用混合分片逐个传给 `Open_Buffer_Continue`。解析器只接收压缩字节，自行识别同步字和帧边界。为满足[下一同步字前瞻](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1574-L1612)，输入末尾额外送入首个分片，计时与摘要覆盖原始载波。
+
+- **常规帧。** 10 组四突发和八突发输入覆盖 44.1、88.2、176.4 和 192 kHz，含 51,184 字节的长帧。解析器从 108 个分片划出 18 个 AU。测试程序按 MediaTrace 的帧偏移和长度取出相应分片，并用起止边界的 Pa 位置或文件末尾计算时间。帧长、同步标记、压缩字节 SHA-256、起点和时长均与 FFprobe 的 MP4 包吻合。同步帧报告的采样率与源信号一致，按参考时钟换算的时长也与载波一致。
+- **重新同步。** 将同一载波重复一次，从首轮最后一个 Pa 前 30 字节启动新的 X88 扫描器。每组的第一个分片都是上轮末帧的尾部。MediaInfoLib 跳过该片后恢复同步，10 次共 18 个 AU 的内容和相对第二轮起点的时间全部吻合。
+- **跨帧预取。** 两组 192 kHz 输入各含 8 个物理 AU，MediaInfoLib 各报告 3 个帧块。[该版本](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1041-L1065)按逻辑音频块长度之和计算帧长。首帧的目录和元数据共 42 字节，加上 6,628 字节逻辑音频得到 6,670 字节。[ETSI TS 103 491 §6.4.16](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=67)规定平滑载荷从下一个 32 位边界开始，实际从偏移 44 起传输 12 字节，物理 AU 共 56 字节。按 6 个帧块各自的目录字段换算，物理长度均与对应的 MP4 包吻合。测试单列 `mediainfo_pbr_blocks` 与 `mediainfo_pbr_packets`，这些帧块排除在独立分帧成功数之外。
+
+以上时间由测试程序从载波位置换算。跨帧预取的连续分帧、第三方原生 MBControl 解析和多突发封装、厂商解码、设备直通及硬件时序仍待验证。
+
+##### 复现软件接收
 
 复现需要 Rust 1.89 或更高版本和 C11 编译器。脚本校验 bitstream-decoders 的两个源文件（LGPL-3.0-or-later）与 Amlogic 的一个源文件（Apache-2.0）的 SHA-256，在临时目录独立编译。SDK 的依赖保持原样。
 
@@ -382,7 +392,14 @@ curl -fsSL "$base/aml_dtsx_dec_api.c" -o "$rx/aml_dtsx_dec_api.c"
 python3 -B tests/transport_uhd_receiver.py build/ooa_streams build/ooa_dts_host_fixture --refs "$rx"
 ```
 
-增加 `--ffprobe ffprobe` 可逐包核对连续输入的时间和摘要。运行 Media3 分帧与跳转测试时，按下节命令准备 `$refs/media3` 的三个 JAR，再执行以下命令。Java 程序使用无窗口桌面 JVM，Android SDK 仅提供类定义。
+增加 `--ffprobe ffprobe` 可逐包核对连续输入的时间和摘要。Profile 3 分帧与重新同步测试另需启用 MediaTrace 的 [MediaInfoLib 26.12](https://github.com/MediaArea/MediaInfoLib/tree/v26.12)。`--mediainfo-lib` 接收动态库路径，例如使用 macOS 上的 Homebrew 安装时可执行以下命令。
+
+```sh
+python3 -B tests/transport_uhd_receiver.py build/ooa_streams build/ooa_dts_host_fixture \
+  --refs "$rx" --ffprobe ffprobe --mediainfo-lib "$(brew --prefix libmediainfo)/lib/libmediainfo.dylib"
+```
+
+运行 Media3 分帧与跳转测试时，按下节命令准备 `$refs/media3` 的三个 JAR，再执行以下命令。Java 程序使用无窗口桌面 JVM，Android SDK 仅提供类定义。
 
 ```sh
 mkdir -p "$rx/media3"
