@@ -34,7 +34,20 @@ target_link_libraries(player PRIVATE OOA::wasapi)
 | DTS-HD | 八路 176.4 或 192 kHz，类型 IV 单突发 | DTS-HD 采样率表和首周期整数样本约束 |
 | TrueHD | 八路 MAT 1.0，176.4 或 192 kHz | 使用封装器从 FBA 主同步头取得的采样率 |
 
-双路 DTS-HD、DTS-UHD 多突发及 MAT 2.0/2.1 实时编码均在此路径之外。离线工具可单独查询其他 MAT 子类型。
+双路 DTS-HD、DTS-UHD 多突发及 MAT 2.0/2.1 实时编码均在此路径之外。
+
+## DD+ Atmos 与 MAT 子类型查询
+
+`ooa_hdmi --wasapi-format` 可离线生成同一份 E-AC-3 载波的两种候选描述符。下例的节目为 48 kHz、5.0，载波为 192 kHz、双路。
+
+```sh
+build/ooa_hdmi --wasapi-format room.iec 48000 0x37
+build/ooa_hdmi --wasapi-format room.iec 48000 0x37 --eac3-atmos
+```
+
+默认的 `requested.eac3_subformat` 为 `ddplus`。在命令末尾加 `--eac3-atmos` 时，该字段为 `ddplus_atmos`，[子类型 GUID](https://github.com/microsoft/win32metadata/blob/f1ccbb0019072335b0142cc6d140127d203d034a/generation/WinSDK/RecompiledIdlHeaders/shared/ksmedia.h#L3516-L3524) 的首字段从 `0000000a` 变为 `0000010a`。两者共用节目参数和载波校验，`input.format` 均为 `eac3`。Windows 上将 `--wasapi-format` 换成 `--check` 可分别查询驱动。该选项仅选择查询格式，码流中的 JOC 和[接收端的 EDID 声明](hdmi.md#接收端-edid)需独立核对。`Output` 仍使用默认 DD+ 描述符。
+
+TrueHD 输入可用 [`--mat-version`](hdmi.md#windows-描述符与端点查询) 分别查询 1.0、2.0 和 2.1。[微软的三个示例](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions#dolby-truehd-mat)都使用 TrueHD 节目。[实时 MAT 2.0](hdmi.md#mat-20-实时编码) 另需把对象 PCM 和元数据编码成包。[Microsoft Spatial Sound](https://learn.microsoft.com/en-us/windows/win32/coreaudio/spatial-sound) 允许应用向系统提交对象音频和位置，[GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudioclient/nf-spatialaudioclient-ispatialaudioobjectbase-getbuffer) 提供写入缓冲，[GetService](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudioclient/nf-spatialaudioclient-ispatialaudioobjectrenderstreambase-getservice) 提供播放时钟和音量服务。公开接口未列出向应用返回 MAT 码流的途径。
 
 ## 启动和逐包交付
 

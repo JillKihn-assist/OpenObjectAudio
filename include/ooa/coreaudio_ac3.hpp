@@ -21,7 +21,7 @@ public:
     struct Status {
         State state{State::stopped};
         std::int32_t os_status{}; // First HAL error in this setup or cleanup attempt.
-        std::uint32_t carrier_rate_hz{};
+        std::uint32_t carrier_rate_hz{}; // Two-word frames on the HAL clock.
         std::uint64_t submitted_frames{}; // Excludes prefetch and unused HAL buffer space.
         double first_output_sample{};     // Valid when submitted_frames > 0.
         bool cleanup_pending{};           // Call stop again to finish unregistering.
@@ -34,7 +34,7 @@ public:
 
     // Explicitly start the selected exclusive HDMI/DP output. Preload a fresh
     // OOA_TRANSPORT_AC3 queue with at least one complete AC-3 period. The
-    // queue is borrowed until stop. Even a failed start may read one period.
+    // queue is borrowed until stop. See <ooa/coreaudio.hpp> for other formats.
     [[nodiscard]] Status start(std::uint32_t device_id, std::uint32_t stream_id,
                                ooa_transport* queue);
     [[nodiscard]] Status status() const noexcept;
@@ -45,6 +45,9 @@ public:
     [[nodiscard]] Status stop() noexcept;
 
 private:
+    friend class CoreAudioOutput;
+    [[nodiscard]] Status start_route(std::uint32_t device_id, std::uint32_t stream_id,
+                                     ooa_transport* queue, std::uint32_t format_id);
     struct Run;
     std::unique_ptr<Run> run_;
     Status last_{};

@@ -1,6 +1,6 @@
 # HDMI 与 DisplayPort 载波检查
 
-`ooa_hdmi` 校验单个封装句柄生成的 [IEC 61937 文件](../TRANSPORT_API.md)。`--inspect`、`--edid` 与 `--wasapi-format` 在各平台均可离线运行，跳过设备查询。`--check` 先验文件，再按平台查询输出格式。探测工具只读，所有报告保留 `"passthrough":"untested"`。需要交付载波的宿主可另行链接 [Windows WASAPI 独占输出适配器](wasapi.md)或 [macOS AC-3 输出适配器](#macos-ac-3-输出适配器)。
+`ooa_hdmi` 校验单个封装句柄生成的 [IEC 61937 文件](../TRANSPORT_API.md)。`--inspect`、`--edid` 与 `--wasapi-format` 在各平台均可离线运行，跳过设备查询。`--check` 先验文件，再按平台查询输出格式。探测工具只读，所有报告保留 `"passthrough":"untested"`。需要交付载波的宿主可另行链接 [Windows WASAPI 独占输出适配器](wasapi.md)或 [macOS IEC 输出适配器](#macos-iec-输出适配器)。
 
 ## 离线校验
 
@@ -57,6 +57,8 @@ build/ooa_hdmi --edid display.bin room.iec
 
 格式子类型覆盖 AC-3、DTS Core、E-AC-3、DTS-HD 和 TrueHD。对象扩展随载波保留。32 kHz 的 E-AC-3 对应 128 kHz 载波，允许离线封装，生成 HDMI 描述符时拒绝。X96 可请求 Core 时钟或其两倍。DTS-HD 的 [HBR 描述符](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/subformat-guids-for-compressed-audio-formats)仅为八通道 176.4 或 192 kHz 载波生成。双通道 Type IV 和 128 kHz 载波限离线检查。节目采样率须使每个周期对应整数个样本，候选值限于 [ETSI TS 102 114 表 7-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)，实际呈现由宿主选择。
 
+E-AC-3 输入可在 `--wasapi-format` 和 Windows `--check` 末尾加 `--eac3-atmos`，单独查询 DD+ Atmos 描述符。此选项只改变请求的子类型，WASAPI 输出适配器沿用默认 DD+。详见 [DD+ Atmos 与 MAT 子类型查询](wasapi.md#dd-atmos-与-mat-子类型查询)。
+
 TrueHD 输入的 `--wasapi-format` 和 Windows `--check` 接受末尾参数 `--mat-version 1.0|2.0|2.1`。默认 1.0，节目掩码最多八个声道。按[微软的 TrueHD 示例](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions#dolby-truehd-mat)，三个独立的 WASAPI 子类型 GUID 的首字段分别为 `0000000c`、`0000010c` 和 `0000030c`。每个版本需单独查询。示例为 96 kHz 7.1 节目生成候选描述符。
 
 ```sh
@@ -106,7 +108,9 @@ Windows 宿主也可评估 [Microsoft Spatial Sound](https://learn.microsoft.com
 | 设备、流 | `output_latency_frames`、`stream_latency_frames`、`device_and_stream_latency_frames` | 设备输出延迟、流延迟及[两者之和](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/latency)。任一项读取失败时总和为 `null`。接收端解码延迟需另测。 |
 | 流 | `max_queue_read_bytes` | 仅当流已启用、`current_route` 为 `documented` 或 `experimental` 且缓冲上限已知时给出。按虚拟格式将最大缓冲换算为字节，再向上取整到完整载波帧，供宿主预留单次读取空间。 |
 
-以双通道 768 kHz MAT 为例，257 帧需要 1,028 字节。传输队列每次交付整数个 16 字节的八通道帧，首次请求 1,040 字节。宿主保留多出的 12 字节，下一次交付 255 帧时只需再读 1,008 字节。两次共交付 512 个双通道帧，正好消耗 128 个八通道帧。排队时钟包括预读的字节，设备交付时钟只计已提交的帧。
+`ooa_hdmi` 的 `max_queue_read_bytes` 供自行实现回调的宿主按需取数。以双通道 768 kHz MAT 为例，257 帧需要 1,028 字节。传输队列每次交付整数个 16 字节的八通道帧，首次请求 1,040 字节。宿主保留多出的 12 字节，下一次交付 255 帧时只需再读 1,008 字节。两次共交付 512 个双通道帧，正好消耗 128 个八通道帧。
+
+[CoreAudioOutput 适配器](#macos-iec-输出适配器)采用固定的 6,144 字节预取缓冲。上述两次回调共从缓冲复制 2,048 字节，保留 4,096 字节供后续回调使用。两种读取方式都将预取量计入队列时钟，设备交付时钟只计已提交的帧。
 
 [模拟宿主](../../tests/hdmi_formats_tests.cpp)通过[传输队列](../TRANSPORT_API.md#按帧读取载波)逐字节核对三个合成 MAT 1.0 周期。测试覆盖上述变长回调、切换时停止两端并重置队列与宿主余量，以及 WASAPI 每次交付 2,304 帧时的短读与排空。两种设备缓冲均为模拟值。
 
@@ -118,7 +122,7 @@ Windows 宿主也可评估 [Microsoft Spatial Sound](https://learn.microsoft.com
 | --- | --- | --- | --- |
 | AC-3 | [`cac3`](https://developer.apple.com/documentation/coreaudiotypes/kaudioformat60958ac3) | 与源一致，32、44.1 或 48 kHz | 1,536 / 6,144 |
 | E-AC-3 | `cec3`、`cc+3`、`cd+3`，实验 | 192 kHz | 6,144 / 24,576 |
-| TrueHD MAT | `mtct`、`mtc+`，实验 | 768 kHz | 15,360 / 61,440 |
+| TrueHD MAT 1.0 | `mtct`、`mtc+`，实验 | 768 kHz | 15,360 / 61,440 |
 | DTS Core、DTS-HD、DTS-UHD | 待验证 | — | — |
 
 `input.two_word_packet` 用双通道帧描述同一字节流。以 48 kHz 系列的 TrueHD MAT 为例，OOA 的 8 通道、192 kHz、3,840 帧与双通道、768 kHz、15,360 帧均为 61,440 字节、20 毫秒。换算保留每个字的顺序。44.1 kHz 系列换算为 705.6 kHz，超出上表的观测范围。DTS 的该字段为 `null`。
@@ -127,13 +131,21 @@ AC-3 和 E-AC-3 的原始编码 ID `ac-3`、`ec-3` 与 IEC 载波分开处理。
 
 宿主须在独立验收中确认格式协商、时钟和实际接收端行为。缺少已验收的压缩路径时，可选择已有解码器输出 PCM 或停止播放。禁止把压缩载波作为 PCM 交给混音、音量或输出链路。
 
-## macOS AC-3 输出适配器
+<a id="macos-ac-3-输出适配器"></a>
 
-`ooa::hdmi::CoreAudioAc3` 是 macOS C++20 宿主可选的静态库，头文件为 `<ooa/coreaudio_ac3.hpp>`。它用[传输 C 接口](../TRANSPORT_API.md#按帧读取载波)消费队列，用 [AudioDeviceIOBlock](https://developer.apple.com/documentation/coreaudio/audiodeviceioblock) 写入选定输出流的回调缓冲。`libooa`、`ooa_transport_host` 与探测命令均保持独立。
+## macOS IEC 输出适配器
+
+macOS C++20 宿主可用 `<ooa/coreaudio.hpp>` 中的 `ooa::hdmi::CoreAudioOutput` 交付 AC-3，并显式选择实验性的 E-AC-3 与 TrueHD MAT 1.0 路线。适配器从[传输 C 接口](../TRANSPORT_API.md#按帧读取载波)消费 IEC 队列，向选定输出流的 [AudioDeviceIOBlock](https://developer.apple.com/documentation/coreaudio/audiodeviceioblock) 回调缓冲写入原始字节。`libooa`、`ooa_transport_host` 与探测命令均保持独立。
+
+宿主向 `start` 传入已协商的 `AudioStreamBasicDescription.mFormatID`。适配器按[上表](#core-audio-格式和证据范围)核对选定 ID、两侧格式和周期。即使两个 ID 的比特率与包长相同，也须逐项匹配。实验 ID 来自[公开的物理格式记录](https://github.com/mpv-player/mpv/issues/18783)，其语义、虚拟格式可用性和接收端表现需在具体设备上另验。ID 本身无法确认 JOC、Atmos 或 MAT 版本。MAT 路径仅交付 TrueHD 访问单元封装的载波。
+
+DTS Core 的 512、1,024、2,048 帧周期与 `cac3` 的 1,536 帧周期不同。八通道 DTS-HD 即使与 MAT 的载波字节率相同，也有各自的周期和数据类型。当前缺少可核对的 DTS 描述符，适配器拒绝 DTS Core、DTS-HD 和 DTS-UHD。
+
+旧入口 `<ooa/coreaudio_ac3.hpp>` 中的 `ooa::hdmi::CoreAudioAc3::start(device_id, stream_id, handle)` 保留 AC-3 专用合同，固定选择 `cac3`。两个入口均使用传输 ABI 1.5，沿用同一安装组件与静态库目标。
 
 ### 构建与接入
 
-使用 AppleClang 在 macOS 上编译适配器和工作线程示例 `examples/coreaudio_ac3.cpp`。示例是供宿主调用的函数，构建与安装仅准备文件。
+使用 AppleClang 在 macOS 上编译适配器和工作线程示例 `examples/coreaudio_ac3.cpp`。`send_iec` 接收封装类型与协商好的格式 ID，`send_ac3` 沿用旧入口。构建与安装仅准备文件。
 
 ```sh
 cmake -S . -B build -DOOA_BUILD_STREAMS=ON -DCMAKE_BUILD_TYPE=Release
@@ -142,7 +154,7 @@ cmake --install build --component transport --prefix /path/to/sdk
 cmake --install build --component coreaudio-ac3 --prefix /path/to/sdk
 ```
 
-`transport` 安装 C 接口与共享库，`coreaudio-ac3` 安装适配器和 `share/OOATransport/examples/coreaudio_ac3.cpp`。将前缀加入 `CMAKE_PREFIX_PATH` 后，在宿主工程中链接适配器。目标传递 C++20、传输共享库和 CoreAudio.framework 依赖。
+`transport` 安装 C 接口与共享库，`coreaudio-ac3` 安装适配器和 `share/OOATransport/examples/coreaudio_ac3.cpp`。将两个组件的安装前缀加入 `CMAKE_PREFIX_PATH` 后，在宿主工程中链接适配器。目标传递 C++20、头文件路径、传输共享库和 CoreAudio.framework 依赖。
 
 ```cmake
 find_package(OOACoreAudio CONFIG REQUIRED)
@@ -151,15 +163,17 @@ target_link_libraries(player PRIVATE OOA::coreaudio_ac3)
 
 ### 启动与交付
 
-1. 宿主选择 HDMI 或 DisplayPort 设备，取得当前进程的[独占权](https://developer.apple.com/documentation/coreaudio/kaudiodevicepropertyhogmode)并完成格式协商。独占权按进程授予，宿主还须保证同一进程内仅此适配器向该流写入。此路径限定为无输入流、仅一条输出流的设备。输出流须已启用，当前物理和虚拟格式均符合上表的 `cac3`，两侧固定采样率和设备标称采样率须等于源采样率。宿主保持此配置直至停止并清理完成。
-2. 通过与适配器链接的同一份传输库调用 `ooa_transport_get_api(1, 1, ...)`，创建 `OOA_TRANSPORT_AC3` 句柄，用 `prepare_output` 设置容量并预装完整 AC-3 帧。示例用八个周期，在 48 kHz 下对应 256 ms。应用可按最大设备缓冲和生产线程调度时间调整预装量。
-3. 在同一控制线程调用 `start(device_id, stream_id, handle)`、`status()`、`stop()` 并销毁适配器。启动时先预读一个周期，核对起始时钟与 IEC 数据类型，再为指定对象[注册属性监听](https://developer.apple.com/documentation/coreaudio/audioobjectaddpropertylistenerblock(_:_:_:_:))、读取当前配置并[注册 I/O 回调](https://developer.apple.com/documentation/coreaudio/audiodevicecreateioprocidwithblock(_:_:_:_:))。校验通过后调用 `AudioDeviceStart`。默认输出、格式、缓冲大小和独占权由宿主管理。
-4. `running` 期间保持单一生产线程，继续 `push` 并在末尾调用 `finish`。队列满时保留本次 AU 供重试。回调独占读取端，按完整周期预取，跨回调保存余量，按四字节载波帧复制。固定包长的回调缓冲保留 HAL 给出的 `mDataByteSize`，末次交付仅覆盖有效前缀。HAL 预清零的余区计入设备调度间隔，交付计数仅包含实际载波。
+1. 宿主选择 HDMI 或 DisplayPort 设备，取得当前进程的[独占权](https://developer.apple.com/documentation/coreaudio/kaudiodevicepropertyhogmode)并完成格式协商。独占权按进程授予，宿主还须保证同一进程内仅此适配器向该流写入。此路径限定为无输入流、仅一条输出流的设备。输出流须已启用。当前物理和虚拟格式须具有相同的 ID，固定采样率和设备标称采样率均等于表中双通道采样率。宿主保持此配置直至停止并清理完成。
+2. 通过与适配器链接的同一份传输库调用 `ooa_transport_get_api(1, 5, ...)`。AC-3 与 E-AC-3 使用 `OOA_TRANSPORT_AC3`，TrueHD 使用 `OOA_TRANSPORT_TRUEHD_MAT`。用 `prepare_output` 设置容量，按完整 AU 预装，直至队列至少有一个完整周期。MAT 的一个 AU 可产生零至两个周期，队列至少需两个槽位。示例容量为八个周期，在 48 kHz 节目下分别可容纳 256 ms 的 AC-3、E-AC-3 或 160 ms 的 MAT。
+3. 在同一控制线程调用 `start(device_id, stream_id, handle, format_id)`、`status()`、`stop()` 并销毁适配器。启动时先用 `peek_output` 读取队首快照，核对起始时钟、IEC 数据类型与请求格式，再为指定对象[注册属性监听](https://developer.apple.com/documentation/coreaudio/audioobjectaddpropertylistenerblock(_:_:_:_:))、读取当前配置并[注册 I/O 回调](https://developer.apple.com/documentation/coreaudio/audiodevicecreateioprocidwithblock(_:_:_:_:))。校验通过后调用 `AudioDeviceStart`。默认输出、格式、缓冲大小和独占权由宿主管理。
+4. `running` 期间保持单一生产线程，继续 `push` 并在末尾调用 `finish`。队列满时重试同一 AU 或末次 `finish`。回调独占读取端，每次从队列预取至多 6,144 字节，跨回调保存余量，按四字节的双通道帧复制。固定包长的回调缓冲保留 HAL 给出的 `mDataByteSize`，末次交付仅覆盖有效前缀。HAL 预清零的余区计入设备调度间隔，交付计数仅包含实际载波。
 5. 轮询到终态或需要取消时，调用 `stop()` 停止消费并注销回调和监听，检查返回的 `state`、`os_status` 和 `cleanup_pending`。生产端也停止后，可重置或销毁传输句柄。清理完成后，宿主可释放独占权和恢复原配置。
 
 `os_status` 保留本次建立或清理过程中首个 HAL 错误。即使启动失败，也需检查 `cleanup_pending`。该字段为真时，消费已停止，HAL 仍有待注销的回调或监听。保留适配器并在控制线程重试 `stop()`，每次只处理未完成的注册。完成前再次启动返回 `busy`。析构时会尝试停止，显式调用 `stop()` 可取得清理结果。若 HAL 持续拒绝注销，宿主须保持包含回调的模块加载，防止遗留回调调用已卸载的代码。
 
 ### 时钟与中断
+
+适配器状态采用 **HAL 双通道帧**。AC-3、E-AC-3 的 `carrier_rate_hz` 与传输队列相同。MAT 的队列时钟为 192 kHz，适配器时钟为 768 kHz，每个队列帧对应四个 HAL 帧。
 
 `submitted_frames` 从零开始，排除预取余量。首帧交付后，`first_output_sample` 记录首个 `inOutputTime.mSampleTime`。已提交区间的末端为 `first_output_sample + submitted_frames`，载波时长为 `submitted_frames / carrier_rate_hz` 秒。回调在收到队尾后，等到 `inNow.mSampleTime` 到达该末端才报告 `drained`。此时钟描述 HAL 调度，外部功放的解码及可听延迟另测。
 
@@ -169,17 +183,21 @@ Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotyp
 | --- | --- |
 | `running`、`drained`、`stopped` | 正在交付或等待末帧、载波排空、主动停止。 |
 | `busy` | 已有一次启动尚未停止。保留原会话，先调用 `stop()`。 |
-| `invalid_source` | 队列缺少完整的首个 AC-3 周期、首帧偏移非零或传输读取失败。检查生产端返回值。 |
+| `invalid_source` | 队列缺少完整周期、首帧偏移非零、输入与请求格式不匹配或传输读取失败。检查 ABI 版本、队列、采样率和格式 ID。 |
 | `unavailable` | 路线不满足启动条件或 HAL 设置失败。检查所选 ID、当前格式和独占状态。 |
 | `interrupted` | 收到设备、流、独占权、格式、服务重启或过载通知，或回调缓冲已不适用。 |
 | `discontinuity` | 样本时钟无效、回调开始时钟回退或停滞、错过调度时刻、输出时刻偏离预期至少半帧或队列位置跳变。 |
 | `underrun` | 已用完已发布周期，生产端尚未完成。检查预装深度和生产速度。 |
 
-中断后停止交付新数据。启动失败也可能已预读首个周期。恢复时停止两端，完成清理，重新确认设备和流 ID 及独占路线，重置队列，从完整 AU 重新预装并启动。宿主按媒体时钟选择恢复位置，已送入回调的帧数和接收端已播放的帧数须分别处理。
+启动检查保留队首位置，首次回调才消费队列。中断后停止交付新数据。恢复时停止两端，完成清理，重新确认设备、流 ID、格式 ID 及独占路线，重置队列，从完整 AU 重新预装并启动。TrueHD 从 major sync 重新建立时钟。宿主按媒体时钟选择恢复位置，已送入回调的帧数和接收端已播放的帧数须分别处理。
+
+系统对象的 [`kAudioHardwarePropertyServiceRestarted`](https://developer.apple.com/documentation/coreaudio/kaudiohardwarepropertyservicerestarted) 通知标识 HAL 服务重置。按 macOS SDK 的 `AudioHardware.h` 约定，宿主需重建设备缓存、独占权、流配置和属性监听。适配器先注册服务监听，最后注销它。[通知](https://developer.apple.com/documentation/coreaudio/audioobjectaddpropertylistenerblock(_:_:_:_:))可能在新注册完成后才抵达。`stop()` 等待在途读取结束，逐个注销 I/O 回调和属性监听。收到本次会话的重启通知且 HAL 明确报告对应对象、设备或流的 ID 已失效时，该项清理结束，首个错误仍保留在 `os_status`。其余注销失败项保留 `cleanup_pending`，供宿主重试。
 
 ### 离线验证
 
-[回调测试](../../tests/hdmi_ac3_tests.cpp)将自写 AC-3 的四个周期经实际传输队列送入模拟回调，对照每个字节、首帧和排空时刻，覆盖变长缓冲、欠载、时钟跳变、中断与重启。[macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)在独立可执行文件中提供 HAL 函数的模拟实现，核对路线拒绝、注册失败后的回收、回调写入、旧回调失效与重新启动。该测试只链接传输库和系统运行库。
+[回调测试](../../tests/hdmi_ac3_tests.cpp)使用实际传输队列，逐字节核对四个 AC-3、两个 E-AC-3 和三个 MAT 1.0 周期，验证首帧、余量、排空、欠载、时钟跳变和中断。MAT 向量含跨分隔标记与周期边界的 AU，变长请求可停在一个八通道帧内部。
+
+[macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，并验证格式错配、注册失败后的回收、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。该测试只链接传输库和系统运行库。
 
 ```sh
 cmake --build build --target ooa_hdmi_ac3_tests ooa_hdmi_coreaudio_tests

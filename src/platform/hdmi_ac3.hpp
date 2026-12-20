@@ -2,6 +2,7 @@
 #pragma once
 
 #include "hdmi_formats.hpp"
+#include "transport_period.hpp"
 
 #include <ooa/coreaudio_ac3.hpp>
 
@@ -12,13 +13,12 @@
 
 namespace ooa::hdmi {
 
-// One run, one consumer. Keeping an entire period lets a variable-size
-// callback cross an AU boundary without ever publishing a partial AU from
-// the producer. The host may poll the submitted clock on its control thread.
-class Ac3Delivery {
+// One run, one consumer. The queue supplies complete carrier frames. The
+// callback can stop after any two-word frame, even inside a MAT carrier frame.
+class CoreAudioDelivery {
     using State = CoreAudioAc3::State;
-    static constexpr unsigned frames = 1536, stride = 4;
-    std::array<std::uint8_t, frames * stride> period_{};
+    static constexpr unsigned stride = 4;
+    std::array<std::uint8_t, 1536 * stride> buffer_{}; // One AC-3 period, 1/4 E-AC-3 or 1/10 MAT.
     ooa_transport* queue_{};
     // read_output has a nonblocking contract in the C ABI. Preserve that
     // contract across the indirect call for Clang's callback analysis.
@@ -28,7 +28,8 @@ class Ac3Delivery {
     using Read = decltype(ooa_transport_api_v1::read_output);
 #endif
     Read read_{};
-    std::uint32_t rate_{}, cursor_{};
+    PacketView packet_{};
+    std::uint32_t format_id_{}, hal_frames_per_queue_frame_{}, cursor_{}, filled_{};
     bool at_end_{};
     double first_sample_{}, next_sample_{}, previous_wakeup_{};
     std::atomic<std::uint64_t> submitted_{};
@@ -50,9 +51,9 @@ class Ac3Delivery {
         unsigned copied = 0;
         State result = State::running;
         while (!at_end_ && copied < bytes) {
-            if (cursor_ == frames) {
+            if (cursor_ == filled_) {
                 ooa_transport_delivery block{};
-                const auto status = read_(queue_, period_.data(), period_.size(), &block);
+                const auto status = read_(queue_, buffer_.data(), buffer_.size(), &block);
                 if (status == OOA_TRANSPORT_END) {
                     at_end_ = true;
                     break;
@@ -61,19 +62,20 @@ class Ac3Delivery {
                     result = status == OOA_TRANSPORT_NEED_INPUT ? State::underrun : State::invalid_source;
                     break;
                 }
-                // The AC-3 producer fixes the format until reset and publishes
-                // whole periods. A changed clock means this consumer lost data.
-                if (block.first_carrier_frame != start + copied / stride) {
+                // Queue and HAL count the same words in groups of 8 and 2
+                // for MAT. The two clocks advance together for AC-3/E-AC-3.
+                if (block.first_carrier_frame * hal_frames_per_queue_frame_ != start + copied / stride) {
                     result = State::discontinuity;
                     break;
                 }
                 cursor_ = 0;
+                filled_ = block.byte_count;
             }
             if (state_.load() != State::running) break;
-            const auto take = std::min(bytes - copied, (frames - cursor_) * stride);
-            std::memcpy(dst + copied, period_.data() + cursor_ * stride, take);
+            const auto take = std::min(bytes - copied, filled_ - cursor_);
+            std::memcpy(dst + copied, buffer_.data() + cursor_, take);
             copied += take;
-            cursor_ += take / stride;
+            cursor_ += take;
         }
 
         // HAL supplies a zeroed fixed-packet buffer. Leave its unused suffix
@@ -85,33 +87,41 @@ class Ac3Delivery {
     }
 
 public:
-    // Consume the first period on the control thread. The shared transport
-    // type also accepts E-AC-3 and the queue handle itself is opaque.
-    bool prime(ooa_transport* queue) noexcept {
+    // Check the requested packet against the same descriptor table as the
+    // offline probe. The IOProc is the first caller to consume any bytes.
+    bool prime(ooa_transport* queue, std::uint32_t format_id = fourcc("cac3")) noexcept {
         ooa_transport_api_v1 api{};
-        if (ooa_transport_get_api(1, 1, sizeof(api), &api) != OOA_TRANSPORT_OK) return false;
-        ooa_transport_delivery first{};
-        if (api.read_output(queue, period_.data(), period_.size(), &first) != OOA_TRANSPORT_OK ||
-            first.first_carrier_frame != 0 || first.carrier_channels != 2 || first.carrier_frames != frames ||
-            (iec::word(period_, 4) & 31) != 1) return false;
+        ooa_transport_period first{};
+        if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
+            api.peek_output(queue, &first) != OOA_TRANSPORT_OK || first.first_carrier_frame) return false;
+        const auto stream = iec::identify(first);
+        const auto packet = packet_view(stream);
+        if (!stream.periods || !packet) return false;
+        const double rate = packet->rate_hz;
+        const StreamFormat requested{format_id, 0x4c, rate, rate, rate, 2, 16, stride,
+                                     packet->frames, packet->frames * stride};
+        const auto evidence = match(stream, requested);
+        if (evidence != Evidence::documented && evidence != Evidence::experimental) return false;
+        packet_ = *packet;
+        format_id_ = format_id;
+        hal_frames_per_queue_frame_ = first.carrier_channels / 2;
         queue_ = queue;
         read_ = static_cast<Read>(api.read_output);
-        rate_ = first.carrier_rate_hz;
         return true;
     }
 
     bool accepts(double nominal_rate, const StreamFormat& physical, const StreamFormat& io) const {
-        iec::Inspection ac3{};
-        ac3.format = iec::Format::ac3;
-        ac3.accept(rate_, 2, frames);
-        return nominal_rate == rate_ && physical.rate == rate_ && io.rate == rate_ &&
-               route(ac3, {&physical, 1}, {&io, 1}) == Evidence::documented;
+        const auto exact = [&](const StreamFormat& f) {
+            return f.id == format_id_ && f.rate == nominal_rate &&
+                   matches_packet(f, nominal_rate, packet_.frames);
+        };
+        return nominal_rate == packet_.rate_hz && exact(physical) && exact(io);
     }
 
     CoreAudioAc3::Status status() const noexcept {
         const auto state = state_.load();
         const auto count = submitted_.load();
-        return {state, 0, rate_, count, count ? first_sample_ : 0.0};
+        return {state, 0, packet_.rate_hz, count, count ? first_sample_ : 0.0};
     }
 
     void interrupt(State reason = State::interrupted) noexcept {

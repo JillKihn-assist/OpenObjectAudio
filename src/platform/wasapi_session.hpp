@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "transport_period.hpp"
 #include "wasapi_format.hpp"
 
 #include <ooa/wasapi.hpp>
@@ -10,25 +11,6 @@
 #include <new>
 
 namespace ooa::wasapi {
-
-// Pc distinguishes AC-3 from E-AC-3 on their shared transport type.
-// All other stream properties come from the producer's validated AU.
-inline iec::Inspection identify(const ooa_transport_period& first) {
-    using enum iec::Format;
-    iec::Inspection stream;
-    switch (first.pc & 31) {
-    case 1: stream.format = ac3; break;
-    case 21: stream.format = eac3; break;
-    case 11: case 12: case 13: stream.format = dts_core; break;
-    case 17: stream.format = first.pc & 0x800 ? dts_uhd : dts_hd; break;
-    case 22: stream.format = truehd_mat; break;
-    default: return {};
-    }
-    stream.accept(first.carrier_rate_hz, first.carrier_channels, first.carrier_frames);
-    stream.source_rate_hz = first.source_rate_hz;
-    stream.source_channels = first.source_channels;
-    return stream;
-}
 
 // The same negotiation and packet lifecycle runs against the Windows
 // client and the in-memory endpoint used by the platform-neutral tests.
@@ -145,7 +127,7 @@ public:
         if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
             api.peek_output(queue, &first) != OOA_TRANSPORT_OK ||
             first.first_carrier_frame != 0) return close(State::invalid_source);
-        const auto stream = identify(first);
+        const auto stream = iec::identify(first);
         if (!stream.periods) return close(State::unsupported_format);
         std::array<std::uint8_t, 52> descriptor{};
         try {

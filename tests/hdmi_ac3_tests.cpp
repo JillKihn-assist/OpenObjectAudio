@@ -2,7 +2,9 @@
 // Exercise the callback with the real C transport queue and host-owned
 // buffers. No HAL calls, including device/format queries.
 #include "../src/platform/hdmi_ac3.hpp"
+#include "fixtures/dts_audio.hpp"
 #include "fixtures/ffmpeg/mono_frame.hpp"
+#include "fixtures/hdmi_mat.hpp"
 
 #include <iostream>
 #include <limits>
@@ -24,9 +26,9 @@ struct Source {
     ooa_transport* queue{};
     Bytes wire;
 
-    Source() {
-        CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
-        CHECK(api.create(OOA_TRANSPORT_AC3, &queue) == OOA_TRANSPORT_OK);
+    explicit Source(unsigned format = OOA_TRANSPORT_AC3) {
+        CHECK(ooa_transport_get_api(1, 5, sizeof(api), &api) == OOA_TRANSPORT_OK);
+        CHECK(api.create(format, &queue) == OOA_TRANSPORT_OK);
         CHECK(api.prepare_output(queue, 4) == OOA_TRANSPORT_OK);
     }
     ~Source() { api.destroy(queue); }
@@ -34,22 +36,31 @@ struct Source {
     void push(const Bytes& unit) {
         ooa_transport_result result{};
         CHECK(api.push(queue, unit.data(), static_cast<std::uint32_t>(unit.size()), &result) == OOA_TRANSPORT_OK);
-        CHECK(result.burst_count == 1);
-        const auto& burst = result.bursts[0];
-        wire.insert(wire.end(), burst.bytes, burst.bytes + burst.byte_count);
+        append(result);
     }
 
     void finish() {
         ooa_transport_result result{};
         CHECK(api.finish(queue, &result) == OOA_TRANSPORT_OK);
+        append(result);
+    }
+
+    void append(const ooa_transport_result& result) {
+        for (unsigned i = 0; i < result.burst_count; ++i) {
+            const auto& burst = result.bursts[i];
+            wire.insert(wire.end(), burst.bytes, burst.bytes + burst.byte_count);
+        }
     }
 };
 
 void selection() {
     Source empty;
-    CHECK(!Ac3Delivery{}.prime(empty.queue));
+    CHECK(!CoreAudioDelivery{}.prime(empty.queue));
     empty.push(eac3_fixture::mono_frame(6, false, false).bytes);
-    CHECK(!Ac3Delivery{}.prime(empty.queue)); // Same transport type, different IEC data type.
+    CHECK(!CoreAudioDelivery{}.prime(empty.queue)); // Same transport type, different IEC data type.
+    CHECK(!CoreAudioDelivery{}.prime(empty.queue, fourcc("ec-3")));
+    CHECK(!CoreAudioDelivery{}.prime(empty.queue, fourcc("lpcm")));
+    CHECK(CoreAudioDelivery{}.prime(empty.queue, fourcc("cc+3")));
 
     for (const auto hz : {32000u, 44100u, 48000u}) {
         Source source;
@@ -60,9 +71,8 @@ void selection() {
         }
         source.push(unit);
         source.push(unit);
-        Ac3Delivery out;
+        CoreAudioDelivery out;
         CHECK(out.prime(source.queue));
-        CHECK(!Ac3Delivery{}.prime(source.queue)); // Already read the first period.
         const auto rate = static_cast<double>(hz);
         const StreamFormat ac3{fourcc("cac3"), 0x4c, rate, rate, rate, 2, 16, 4, 1536, 6144};
         CHECK(out.accepts(rate, ac3, ac3));
@@ -73,19 +83,46 @@ void selection() {
         auto pcm = ac3;
         pcm.id = fourcc("lpcm");
         CHECK(!out.accepts(rate, ac3, pcm) && !out.accepts(rate, pcm, ac3));
+
+        std::uint8_t first[4]{};
+        out.render(first, sizeof(first), 0, 64);
+        CHECK(!CoreAudioDelivery{}.prime(source.queue)); // Queue no longer at frame zero.
     }
 }
 
-void callbacks(std::initializer_list<unsigned> sizes) {
-    Source source;
-    auto unit = eac3_fixture::ac3_mono();
-    for (unsigned i = 0; i < 4; ++i) {
-        unit[5] = static_cast<std::uint8_t>(0x40 + i);
-        source.push(unit);
+void unsupported() {
+    for (const auto code : {1u, 2u}) { // 44.1 and 32 kHz programmes.
+        auto unit = eac3_fixture::mono_frame(6, false, false).bytes;
+        eac3_fixture::write(unit, 32, 2, code);
+        eac3_fixture::update_crc(unit);
+        Source eac3;
+        eac3.push(unit);
+        CHECK(!CoreAudioDelivery{}.prime(eac3.queue, fourcc("cec3")));
     }
+    for (const auto blocks : {16u, 32u, 64u}) {
+        Source core(OOA_TRANSPORT_DTS_CORE);
+        core.push(dts_fixture::core(1024, false, 16, 13, false, {blocks, 0}));
+        CHECK(!CoreAudioDelivery{}.prime(core.queue, fourcc("cac3")));
+    }
+    for (const auto type : {OOA_TRANSPORT_DTS_HD, OOA_TRANSPORT_DTS_HD_2CH}) {
+        auto unit = dts_fixture::core(1024);
+        const auto exss = dts_fixture::exss(2, 16, true);
+        unit.insert(unit.end(), exss.begin(), exss.end());
+        Source hd(type);
+        hd.push(unit);
+        CHECK(!CoreAudioDelivery{}.prime(hd.queue, fourcc("mtct")));
+        CHECK(!CoreAudioDelivery{}.prime(hd.queue, fourcc("cec3")));
+    }
+    Source low_mat(OOA_TRANSPORT_TRUEHD_MAT);
+    low_mat.push(hdmi_fixture::major_sync(true));
+    low_mat.finish();
+    CHECK(!CoreAudioDelivery{}.prime(low_mat.queue, fourcc("mtct")));
+}
+
+void callbacks(Source& source, std::uint32_t id, unsigned rate, std::initializer_list<unsigned> sizes) {
     source.finish();
-    Ac3Delivery out;
-    CHECK(out.prime(source.queue));
+    CoreAudioDelivery out;
+    CHECK(out.prime(source.queue, id));
     CHECK(out.status().submitted_frames == 0);
     constexpr double origin = 8192.25;
     std::size_t sent{};
@@ -102,9 +139,9 @@ void callbacks(std::initializer_list<unsigned> sizes) {
         CHECK(std::all_of(buffer.data() + count, buffer.data() + buffer.size(), [](auto b) { return b == 0xcc; }));
         sent += count;
         const auto report = out.status();
-        CHECK(report.carrier_rate_hz == 48000 && report.submitted_frames == sent / 4);
+        CHECK(report.carrier_rate_hz == rate && report.submitted_frames == sent / 4);
         CHECK(report.first_output_sample == origin);
-        CHECK(report.state == (now >= origin + 4 * 1536 ? State::drained : State::running));
+        CHECK(report.state == (now >= origin + source.wire.size() / 4 ? State::drained : State::running));
         time += frames;
     }
     CHECK(sent == source.wire.size());
@@ -112,11 +149,33 @@ void callbacks(std::initializer_list<unsigned> sizes) {
     CHECK(out.status().state == State::drained);
 }
 
+void ac3_callbacks(std::initializer_list<unsigned> sizes) {
+    Source source;
+    auto unit = eac3_fixture::ac3_mono();
+    for (unsigned i = 0; i < 4; ++i) {
+        unit[5] = static_cast<std::uint8_t>(0x40 + i);
+        source.push(unit);
+    }
+    callbacks(source, fourcc("cac3"), 48000, sizes);
+}
+
+void enhanced_callbacks() {
+    Source enhanced;
+    enhanced.push(eac3_fixture::mono_frame(6, false, false).bytes);
+    enhanced.push(eac3_fixture::mono_with_joc_oamd());
+    callbacks(enhanced, fourcc("cc+3"), 192000, {257, 255, 8215});
+    CHECK(enhanced.wire.size() == 2 * 24576);
+    Source mat(OOA_TRANSPORT_TRUEHD_MAT);
+    for (const auto& unit : hdmi_fixture::mat_units()) mat.push(unit);
+    callbacks(mat, fourcc("mtct"), 768000, {257, 255, 15361, 1});
+    CHECK(mat.wire.size() == 3 * 61440);
+}
+
 void interruptions() {
     Source source;
     auto frame = eac3_fixture::ac3_mono();
     source.push(frame);
-    Ac3Delivery old;
+    CoreAudioDelivery old;
     CHECK(old.prime(source.queue));
     Bytes b(257 * 4);
     old.render(b.data(), 257 * 4, 0, 64);
@@ -131,7 +190,7 @@ void interruptions() {
     b.assign(b.size(), 0xaa);
     old.render(b.data(), 257 * 4, 257, 321);
     CHECK(b == Bytes(b.size(), 0xaa) && old.status().submitted_frames == 257);
-    Ac3Delivery next;
+    CoreAudioDelivery next;
     CHECK(next.prime(source.queue));
     next.render(b.data(), 257 * 4, 888, 999);
     CHECK(!std::memcmp(b.data(), source.wire.data(), b.size()));
@@ -143,7 +202,7 @@ void interruptions() {
     for (const auto size : {0u, 5u, 8u}) {
         Source invalid;
         invalid.push(frame);
-        Ac3Delivery out;
+        CoreAudioDelivery out;
         CHECK(out.prime(invalid.queue));
         out.render(b.data(), size, 0, size == 8 ? std::numeric_limits<double>::quiet_NaN() : 0.0);
         CHECK(out.status().state == (size == 8 ? State::discontinuity : State::interrupted));
@@ -154,7 +213,7 @@ void interruptions() {
 void starvation() {
     Source source;
     source.push(eac3_fixture::ac3_mono());
-    Ac3Delivery out;
+    CoreAudioDelivery out;
     CHECK(out.prime(source.queue));
     Bytes b(1600 * 4, 0xaa);
     out.render(b.data(), 1600 * 4, 0, 64);
@@ -172,7 +231,7 @@ void wakeup_clock() {
         Source source;
         source.push(eac3_fixture::ac3_mono());
         source.finish();
-        Ac3Delivery out;
+        CoreAudioDelivery out;
         CHECK(out.prime(source.queue));
         Bytes block(512 * 4);
         out.render(block.data(), 2048, 900, 1024);
@@ -197,10 +256,12 @@ void wakeup_clock() {
 
 int main() try {
     selection();
-    callbacks({512});
-    callbacks({257, 255, 300, 303});
-    callbacks({1536});
-    callbacks({4103, 2088});
+    unsupported();
+    ac3_callbacks({512});
+    ac3_callbacks({257, 255, 300, 303});
+    ac3_callbacks({1536});
+    ac3_callbacks({4103, 2088});
+    enhanced_callbacks();
     interruptions();
     starvation();
     wakeup_clock();

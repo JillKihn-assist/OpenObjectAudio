@@ -93,34 +93,44 @@ class Delivery(unittest.TestCase):
             self.assertEqual(actual[key], info[key])
         return direct, actual
 
-    def descriptor(self, path, subtype, rate, lanes, content_rate, mask, channels, avg=0):
-        report = self.run_tool(hdmi, '--wasapi-format', path, str(content_rate), hex(mask), str(avg))
+    def descriptor(self, path, subtype, rate, lanes, content_rate, mask, channels, avg=0, *options):
+        extra = () if avg is None else (str(avg),)
+        report = self.run_tool(hdmi, '--wasapi-format', path, str(content_rate), hex(mask), *extra, *options)
         self.assertEqual(report['passthrough'], 'untested')
         self.assertNotIn('endpoints', report)
         raw = bytes.fromhex(report['requested']['wave_format_hex'])
         guid = UUID(subtype + '-0010-8000-00aa00389b71')
         # The encoded programme and the carrier intentionally differ.
         expected = (0xfffe, lanes, rate, rate * lanes * 2, lanes * 2, 16, 34, 16, mask,
-                    guid.bytes_le, content_rate, channels, avg)
+                    guid.bytes_le, content_rate, channels, avg or 0)
         self.assertEqual(struct.unpack('<HHIIHHHHI16sIII', raw), expected)
+        return report
 
     def test_ac3_and_eac3(self):
         path, a = self.carrier('ac3', (HERE / 'c_api_mono.ac3').read_bytes() * 5)
         self.assertEqual(a['source_channels'], 1)
         self.descriptor(path, '00000092-0000', 48000, 2, 48000, 4, 1, 4000)
+        self.run_tool(hdmi, '--wasapi-format', path, '48000', '4', '--eac3-atmos', reject=True)
         path, a = self.carrier('eac3', (HERE / 'c_api_room.ec3').read_bytes() * 5)
         self.assertEqual((a['source_rate_hz'], a['source_channels']), (48000, 5))
-        self.descriptor(path, '0000000a-0cea', 192000, 2, 48000, 0x37, 5)
+        base = self.descriptor(path, '0000000a-0cea', 192000, 2, 48000, 0x37, 5)
+        self.assertEqual(base['requested']['eac3_subformat'], 'ddplus')
+        request = self.descriptor(path, '0000010a-0cea', 192000, 2, 48000, 0x37, 5, None, '--eac3-atmos')
+        self.assertEqual(request['requested']['eac3_subformat'], 'ddplus_atmos')
+        self.assertEqual(request['input'], a)
         # One six-block 3/2 + LFE syncframe with an opaque payload.
         packet = bytearray.fromhex('0b77001f3f80') + bytes(58)
         path, a = self.carrier('eac3', packet)
         self.descriptor(path, '0000000a-0cea', 192000, 2, 48000, 0x3f, 6)
-        for rate, mask in ((44100, 0x3f), (48000, 3), (48000, 0), (48000, 0x8000003f)):
-            self.run_tool(hdmi, '--wasapi-format', path, str(rate), hex(mask), reject=True)
+        self.descriptor(path, '0000010a-0cea', 192000, 2, 48000, 0x3f, 6, 2000, '--eac3-atmos')
+        for opts in ((), ('--eac3-atmos',)):
+            for rate, mask in ((44100, 0x3f), (48000, 3), (48000, 0), (48000, 0x8000003f)):
+                self.run_tool(hdmi, '--wasapi-format', path, str(rate), hex(mask), *opts, reject=True)
         packet[4] |= 0x80
         path, a = self.carrier('eac3', packet)
         self.assertEqual(a['carrier_rate_hz'], 128000)
-        self.run_tool(hdmi, '--wasapi-format', path, '32000', '0x3f', reject=True)
+        for opts in ((), ('--eac3-atmos',)):
+            self.run_tool(hdmi, '--wasapi-format', path, '32000', '0x3f', *opts, reject=True)
 
     def test_variable_dts_periods(self):
         core = bytearray.fromhex('7ffe8001fc3c3ff0b5e00138') + bytes(1012)

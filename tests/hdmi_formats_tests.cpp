@@ -4,6 +4,7 @@
 
 #include "fixtures/dts_audio.hpp"
 #include "fixtures/ffmpeg/mono_frame.hpp"
+#include "fixtures/hdmi_mat.hpp"
 
 #include <ooa/transport.h>
 
@@ -322,33 +323,15 @@ void mat_callbacks(const ooa::iec::Inspection& input, const Data& reference, con
 }
 
 void mat_inspection() {
-    // Synthetic two-channel major from truehd_probe.py. input_timing = -40.
-    Data major{
-        0x80,0x1b,0xff,0xd8,0xf8,0x72,0x6f,0xba,0x00,0x07,0x80,0x0f,0xb7,0x52,0x00,0x00,
-        0x00,0x00,0x8c,0x7f,0x10,0x14,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x4c,0xa0,
-        0x20,0x0a,0xf1,0xea,0x00,0x00,0x01,0x10,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-        0x00,0x02,0xd2,0x80,0xf3,0xd8};
     ooa::TruehdMatPacker packer;
-    std::vector<Data> units{major};
+    const auto units = hdmi_fixture::mat_units();
     Data file;
     const auto append = [&](const ooa::TruehdMatResult& result) {
         CHECK(result.error.empty());
         for (const auto& burst : result.bursts)
             file.insert(file.end(), burst.bytes.begin(), burst.bytes.end());
     };
-    const auto minor = [&](unsigned timing) {
-        // 820 bytes with a single unprotected substream.
-        Data au{0x01,0x9a,std::uint8_t(timing >> 8),std::uint8_t(timing),0x41,0x97};
-        unsigned parity = 15;
-        for (auto c : au) parity ^= c ^ (c >> 4);
-        au[0] |= std::uint8_t(parity << 4);
-        au.resize(820, 0xa1);
-        append(packer.push(au));
-        units.push_back(std::move(au));
-    };
-    append(packer.push(major));
-    minor(437);  // Intersects the middle marker.
-    minor(1879); // Closes two periods and continues into a third.
+    for (const auto& unit : units) append(packer.push(unit));
     append(packer.finish());
     const auto result = inspect(file);
     CHECK(result.error.empty() && result.format == Format::truehd_mat && result.periods == 3);
@@ -363,8 +346,7 @@ void mat_inspection() {
     CHECK(!inspect(file).error.empty()); // Whole period, incomplete last AU.
     file.clear();
     packer.reset();
-    major[8] = 0x80; major[30] = 0xc9; major[31] = 0x9f;
-    append(packer.push(major));
+    append(packer.push(hdmi_fixture::major_sync(true)));
     append(packer.finish());
     const auto low = inspect(file);
     CHECK(low.error.empty() && low.rate_hz == 176400);

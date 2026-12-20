@@ -16,6 +16,7 @@ namespace ooa::wasapi {
 struct Content {
     std::uint32_t rate{}, mask{}, average_bytes_per_sec{};
     std::string_view mat_version{}; // Requested WASAPI subformat. The inspected payload remains TrueHD.
+    bool eac3_atmos{}; // Request the DD+ Atmos GUID independently of JOC detection.
 };
 
 // WAVEFORMATEXTENSIBLE_IEC61937, serialized independently of host packing.
@@ -31,6 +32,8 @@ inline std::array<std::uint8_t, 52> describe(const iec::Inspection& stream, Cont
         throw std::invalid_argument("speaker count disagrees with the coded stream");
     if (!content.mat_version.empty() && stream.format != truehd_mat)
         throw std::invalid_argument("MAT versions apply only to TrueHD inputs");
+    if (content.eac3_atmos && stream.format != eac3)
+        throw std::invalid_argument("the DD+ Atmos subformat applies only to E-AC-3 inputs");
     std::uint32_t subtype{};
     switch (stream.format) {
     case ac3: subtype = 0x92; break;
@@ -38,7 +41,7 @@ inline std::array<std::uint8_t, 52> describe(const iec::Inspection& stream, Cont
     case eac3:
         if (stream.rate_hz == 128000)
             throw std::invalid_argument("HDMI does not support a 128 kHz E-AC-3 carrier");
-        subtype = 0x0a;
+        subtype = content.eac3_atmos ? 0x10a : 0x0a;
         break;
     case dts_hd:
         if (stream.channels != 8 || (stream.rate_hz != 192000 && stream.rate_hz != 176400))

@@ -110,13 +110,14 @@ std::uint32_t number(std::string_view text) {
 constexpr const char* usage =
     "ooa_hdmi --inspect INPUT.iec\n"
     "ooa_hdmi --edid DISPLAY.bin [INPUT.iec]\n"
-    "ooa_hdmi --wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--mat-version VERSION]\n"
+    "ooa_hdmi --wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--eac3-atmos | --mat-version VERSION]\n"
     "These commands run offline. The speaker mask describes the requested decoded programme.\n"
+    "E-AC-3 defaults to DD+. Use --eac3-atmos to request the DD+ Atmos GUID without testing for JOC.\n"
     "For TrueHD only, request WASAPI MAT 1.0 (default), 2.0 or 2.1. The payload stays TrueHD.\n"
 #ifdef __APPLE__
     "ooa_hdmi [--check INPUT.iec]   Query Core Audio formats on HDMI and DisplayPort streams.\n"
 #elif defined(_WIN32)
-    "ooa_hdmi --check INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--mat-version VERSION]\n"
+    "ooa_hdmi --check INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--eac3-atmos | --mat-version VERSION]\n"
     "Query exclusive WASAPI format support on active render endpoints.\n"
 #endif
     ;
@@ -135,7 +136,10 @@ int main(int argc, char** argv) try {
     core_audio = argc == 1 || (query && argc == 3);
 #endif
     std::string_view mat_version;
-    if (wasapi && argc >= 7 && std::string_view(argv[argc - 2]) == "--mat-version") {
+    const bool eac3_atmos = wasapi && argc >= 6 && std::string_view(argv[argc - 1]) == "--eac3-atmos";
+    if (eac3_atmos) {
+        --argc;
+    } else if (wasapi && argc >= 7 && std::string_view(argv[argc - 2]) == "--mat-version") {
         mat_version = argv[argc - 1];
         if (mat_version.empty()) throw std::invalid_argument("expected a MAT version");
         argc -= 2;
@@ -163,7 +167,7 @@ int main(int argc, char** argv) try {
         }
     }
     const ooa::wasapi::Content content = wasapi
-        ? ooa::wasapi::Content{number(argv[3]), number(argv[4]), argc == 6 ? number(argv[5]) : 0, mat_version}
+        ? ooa::wasapi::Content{number(argv[3]), number(argv[4]), argc == 6 ? number(argv[5]) : 0, mat_version, eac3_atmos}
         : ooa::wasapi::Content{};
     const auto descriptor = wasapi ? ooa::wasapi::describe(input, content) : std::array<std::uint8_t, 52>{};
     const char* schema = inspect ? "ooa.iec.v1" : edid ? "ooa.edid.v1" : wasapi ? "ooa.wasapi.v1" :
@@ -179,6 +183,8 @@ int main(int argc, char** argv) try {
                   << R"(,"content_bytes_per_sec":)" << content.average_bytes_per_sec;
         if (input.format == ooa::iec::Format::truehd_mat)
             std::cout << R"(,"mat_version":)" << std::quoted(mat_version.empty() ? "1.0" : mat_version);
+        if (input.format == ooa::iec::Format::eac3)
+            std::cout << R"(,"eac3_subformat":)" << std::quoted(eac3_atmos ? "ddplus_atmos" : "ddplus");
         std::cout << R"(,"wave_format_hex":")";
         constexpr char digits[] = "0123456789abcdef";
         for (auto byte : descriptor) std::cout << digits[byte >> 4] << digits[byte & 15];
