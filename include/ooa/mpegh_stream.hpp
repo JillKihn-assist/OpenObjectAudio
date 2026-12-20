@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <ooa/mhas_probe.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace ooa {
+
+struct MpeghPosition {
+    std::optional<unsigned> cicp{};
+    int azimuth{}, elevation{}; // Degrees, positive left/up. Used with lfe when cicp is absent.
+    bool lfe{}, symmetric{}; // symmetric adds a second speaker at the reflected azimuth.
+};
+
+struct MpeghLayout {
+    unsigned type{}, speaker_count{};
+    std::optional<unsigned> cicp{}; // Type 0, CICP layout index.
+    std::vector<unsigned> speakers{}; // Type 1, CICP loudspeaker indices in coded order.
+    std::vector<MpeghPosition> positions{}; // Type 2, before expanding symmetric pairs.
+};
+
+struct MpeghSignalGroup {
+    unsigned type{}, signals{}; // 0 channels, 1 objects, 2 SAOC transport, 3 HOA transport.
+    std::optional<MpeghLayout> layout{}; // Channel override or SAOC downmix layout.
+};
+
+struct MpeghConfig {
+    unsigned profile_level{}, sample_rate{}, frame_length_index{}, elements{};
+    bool receiver_delay_compensation{};
+    MpeghLayout reference_layout{};
+    std::vector<MpeghSignalGroup> groups{};
+    std::vector<unsigned> element_extensions{}, config_extensions{}; // IDs in coded order.
+};
+
+struct MpeghGroup {
+    unsigned id{};
+    bool allow_on_off{}, default_on{}, allow_position{}, allow_gain{};
+    unsigned position_limits{}, gain_limits{}; // Packed min/max fields for switch consistency.
+    std::vector<unsigned> members{}; // Metadata element IDs.
+};
+
+struct MpeghSwitchGroup {
+    unsigned id{}, default_group{};
+    bool allow_on_off{}, default_on{};
+    std::vector<unsigned> members{}; // Group IDs.
+};
+
+struct MpeghCondition {
+    unsigned reference_id{};
+    bool on{}, switch_group{}, requires_gain{}, requires_position{};
+};
+
+struct MpeghPreset {
+    unsigned id{}, kind{};
+    std::vector<MpeghCondition> conditions{};
+};
+
+struct MpeghScene {
+    bool main_stream{};
+    std::optional<unsigned> id{};
+    unsigned element_offset{}, max_element_id{};
+    std::vector<MpeghGroup> groups{};
+    std::vector<MpeghSwitchGroup> switch_groups{};
+    std::vector<MpeghPreset> presets{};
+    std::vector<unsigned> data_types{}; // IDs of length-delimited MAE data sets.
+};
+
+struct MpeghTruncation {
+    bool active{}, from_begin{};
+    unsigned samples{};
+};
+
+struct MpeghPreRoll {
+    struct AccessUnit {
+        std::size_t bit_offset{}, bytes{};
+        bool independent{};
+    };
+    // Bit offsets are relative to the first bit of the current frame payload.
+    std::size_t config_bit_offset{}, config_bytes{};
+    bool apply_crossfade{};
+    std::vector<AccessUnit> frames{};
+};
+
+struct MpeghEvent {
+    std::string_view error{};
+    std::optional<MpeghConfig> config{}; // Configuration packet.
+    std::optional<MpeghScene> scene{}; // Scene packet or embedded configuration extension.
+    std::optional<MpeghTruncation> truncation{}; // Truncation packet and corresponding frame.
+    std::optional<MpeghPreRoll> preroll{}; // Present AudioPreRoll extension.
+    std::uint64_t config_offset{}; // Configuration header for types 1, 2, 3 and coded-stream truncation.
+    std::optional<std::uint64_t> scene_offset{}; // Source packet of the frame's scene, if present.
+    bool independent{}; // First bit of a frame. Does not establish audio pre-roll.
+};
+
+// Worker-thread inspection of one raw MHAS sequence. Pass packet_ready packets
+// in order with their byte offsets. Events own their data. Errors do not advance
+// stream state. Construct a new stream after a discontinuity.
+class MpeghStream {
+public:
+    [[nodiscard]] MpeghEvent push(const MhasPacket& packet, std::uint64_t offset);
+    [[nodiscard]] std::string_view finish() const noexcept;
+
+private:
+    struct Track {
+        std::uint64_t label{}, config_offset{};
+        std::optional<std::uint64_t> scene_offset{};
+        std::optional<MpeghTruncation> truncation{};
+        std::vector<unsigned> group_sizes{}; // Metadata element counts for local switch members.
+        bool preroll{}, low_complexity{};
+    };
+    std::vector<Track> tracks_{};
+    std::optional<std::uint64_t> crc_label_{};
+};
+
+} // namespace ooa
