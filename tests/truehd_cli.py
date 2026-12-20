@@ -11,8 +11,8 @@ import unittest
 
 from cli_tests import matroska_tracks, mkv_audio, wav_payload
 from truehd_containers import access_units, audible, matroska, mp4, segmented_track, edit_list
-from truehd_matrix import horizontal, rate_vector
-from truehd_eight import surround
+from truehd_matrix import rate_vector, six_channel
+from truehd_eight import independent_bed, surround
 from truehd_fourth import THREE, evolution, fourth
 from truehd_render import FRAME_BYTES_51, RenderCase, points, timeline
 from truehd_render_clock import levels, stream
@@ -67,19 +67,43 @@ class TruehdCliTests(RenderCase):
         self.assertEqual(wav_payload(self.wav), expected)
         self.assertEqual((rows[-1]['type'], rows[-1]['exported_samples']), ('end', len(expected) // stride))
 
-    def test_horizontal_wave_roles(self):
-        names = ('front_left', 'front_right', 'centre', 'lfe', 'surround_left', 'surround_right')
-        # FL FR FC LFE SL SR use WAVE bits 0, 1, 2, 3, 9 and 10.
+    def test_six_channel_wave_roles(self):
+        names = ('front_left', 'front_right', 'centre', 'lfe', 'surround_left', 'surround_right',
+                 'top_front_left', 'top_front_right')
+        # FL FR FC LFE SL SR TFL TFR use WAVE bits 0, 1, 2, 3, 9, 10, 12 and 14.
         for groups, mask, row in [(3, 0x007, (1, 2, 3)), (5, 0x00b, (1, 2, 4)),
                                   (7, 0x00f, (1, 2, 3, 4)), (9, 0x603, (1, 2, 5, 6)),
                                   (11, 0x607, (1, 2, 3, 5, 6)), (13, 0x60b, (1, 2, 4, 5, 6)),
-                                  (15, 0x60f, (1, 2, 3, 4, 5, 6))]:
+                                  (15, 0x60f, (1, 2, 3, 4, 5, 6)), (23, 0x500f, (1, 2, 3, 4, 7, 8)),
+                                  (25, 0x5603, (1, 2, 5, 6, 7, 8))]:
             with self.subTest(groups=groups):
-                src = self.source('bed.thd', horizontal(groups, row))
+                src = self.source('bed.thd', six_channel(groups, row))
                 rows = self.invoke('decode', src, '--base', '--overwrite')
                 pcm = struct.pack(f'<{len(row)}f', *(v / 2**23 for v in row)) * 40
                 self.check_wave(rows, len(row), pcm, expected_mask=mask)
                 self.assertEqual([s['name'] for s in rows[1]['channel_order']], [names[v - 1] for v in row])
+
+    def test_eight_channel_wave_roles(self):
+        # WAVE retains the original group order even when a native mask
+        # would put BC, BL/BR or FLC/FRC before SL/SR.
+        for groups, top_side, mask, roles in [
+            (0x4b, False, 0, 'centre side_left side_right rear_left rear_right'),
+            (0x8f, False, 0, 'centre lfe surround_left surround_right back_centre'),
+            (0x2f, False, 0, 'centre lfe surround_left surround_right front_left_of_centre front_right_of_centre'),
+            (0x1b, True, 0, 'centre surround_left surround_right top_side_left top_side_right'),
+            (0x100f, False, 0, 'centre lfe surround_left surround_right lfe2'),
+            (0x1a1, False, 0x9c3, 'front_left_of_centre front_right_of_centre back_centre top_centre'),
+            (0x80f, False, 0x260f, 'centre lfe surround_left surround_right top_front_centre'),
+        ]:
+            with self.subTest(groups=hex(groups)):
+                names = ['front_left', 'front_right', *roles.split()]
+                count = len(names)
+                row = range(1, count + 1)
+                src = self.source('bed.thd', independent_bed(groups, row, top_side))
+                rows = self.invoke('decode', src, '--base', '--overwrite')
+                self.check_wave(rows, count, struct.pack(f'<{count}f', *(v / 2**23 for v in row)) * 40,
+                                expected_mask=mask)
+                self.assertEqual([s['name'] for s in rows[1]['channel_order']], names)
 
     def test_height_wave_roles(self):
         # WAVE has TFL/TFR bits but no top-side pair in its 32-bit mask.

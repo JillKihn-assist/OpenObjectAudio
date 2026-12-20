@@ -117,8 +117,23 @@ uint64_t ordered_mask(const std::vector<uint32_t> &roles) {
         case OOA_REAR_RIGHT:
             bit = AV_CH_BACK_RIGHT;
             break;
+        case OOA_FRONT_LEFT_OF_CENTRE:
+            bit = AV_CH_FRONT_LEFT_OF_CENTER;
+            break;
+        case OOA_FRONT_RIGHT_OF_CENTRE:
+            bit = AV_CH_FRONT_RIGHT_OF_CENTER;
+            break;
+        case OOA_BACK_CENTRE:
+            bit = AV_CH_BACK_CENTER;
+            break;
+        case OOA_TOP_CENTRE:
+            bit = AV_CH_TOP_CENTER;
+            break;
         case OOA_TOP_FRONT_LEFT:
             bit = AV_CH_TOP_FRONT_LEFT;
+            break;
+        case OOA_TOP_FRONT_CENTRE:
+            bit = AV_CH_TOP_FRONT_CENTER;
             break;
         case OOA_TOP_FRONT_RIGHT:
             bit = AV_CH_TOP_FRONT_RIGHT;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Three-substream FBA. Optional --ffmpeg runs a second decoder on the same vectors."""
+"""Three-substream FBA. --sweep covers all L/R-based beds, --ffmpeg runs a second decoder."""
 import math
 import random
 import subprocess
@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from truehd_matrix import predictor, segment
+from truehd_matrix import predictor, segment, six_channel
 from truehd_probe import DYNAMIC, major, polynomial_mod, restart, unit, word
 
 
@@ -38,6 +38,12 @@ def surround(mask=7, *, time=0, check=0, assignment=0x4f, top_side=False, fourth
         # Deliberately opaque fourth segment. Only its envelope is inspected.
         parts.append(restart(3, time, 12))
     return unit(header(mask, assignment, top_side, fourth, rate), parts, input_timing=(time - size) % 65536)
+
+
+def independent_bed(groups, row, top_side=False, time=0):
+    return unit(header(4, groups, top_side), [
+        segment(0, (-11, -12), time=time), segment(2, (-13, -14, -15, -16), time=time),
+        segment(0, row, sync=0x31eb, time=time)], input_timing=(time - 40) % 65536)
 
 
 def pcm(rows):
@@ -145,7 +151,7 @@ def combined(rows):
 
 
 class EightChannelTests(unittest.TestCase):
-    def compare(self, data, expected, selection=None, *, error=None):
+    def compare(self, data, expected, selection=None, *, error=None, order=None):
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / 'in.thd', Path(tmp) / 'out.s24le'
             src.write_bytes(data)
@@ -158,8 +164,47 @@ class EightChannelTests(unittest.TestCase):
                 return
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(dst.read_bytes(), expected)
+            if order is not None:
+                self.assertEqual(result.stdout.strip().split(', ')[-1].split(), order)
             if EXTERNAL and selection is None:
                 self.assertEqual(reference(data), expected)
+
+    def test_compatibility_assignments(self):
+        # The encoded columns follow Tables 7 and 10. The raw output uses
+        # AVChannel order, including the TFC between TFL and TFR.
+        groups = 'FL+FR FC LFE SL+SR TFL+TFR FLC+FRC BL+BR BC TC SDL+SDR WL+WR TFC LFE2'.split()
+        order = 'FL FR FC LFE BL BR FLC FRC BC SL SR TC TFL TFC TFR WL WR SDL SDR LFE2 TSL TSR'.split()
+        cases = [(10, mask) for mask in (0x2f, 0x4b, 0x8f, 0x10f, 0x20f, 0x40f, 0x80f, 0x100f, 0x1817)]
+        cases += [(11, 0x1b), (11, 0x1d), (7, 0x17)]
+        if SWEEP:
+            cases = ((table, mask) for table in (7, 10, 11)
+                     for mask in range(1, 8192 if table == 10 else 32, 2))
+        for table, mask in cases:
+            names = [name for bit, group in enumerate(groups) if mask & (1 << bit) for name in group.split('+')]
+            if len(names) > (6 if table == 7 else 8) or (table == 11 and len(names) <= 6):
+                continue
+            if table == 11:
+                names[-2:] = ['TSL', 'TSR']
+            with self.subTest(table=table, mask=hex(mask)):
+                row = tuple((-1)**i * (i + 1) for i in range(len(names)))
+                labels = sorted(names, key=order.index)
+                expected = pcm([tuple(row[names.index(name)] for name in labels)] * 40)
+                if table == 7:
+                    data = six_channel(mask, row, mask=2)
+                    self.compare(data, expected, 2, order=labels)
+                    if EXTERNAL:
+                        self.assertEqual(reference(data), expected)
+                else:
+                    self.compare(independent_bed(mask, row, table == 11), expected, order=labels)
+
+    def test_invalid_compatibility_assignments(self):
+        # Flag 11 needs seven or eight speakers and reserves bits 5..12.
+        self.compare(independent_bed(0x17, range(6), True), None, error='unsupported_layout')
+        self.compare(independent_bed(0x2f, range(8), True), None, error='unsupported_layout')
+        self.compare(independent_bed(0x8f | 0x40, range(9)), None, error='unsupported_layout')
+        self.compare(independent_bed(0x8f, range(6)), None, error='incomplete_presentation')
+        data = independent_bed(0x1b, range(7)) + independent_bed(0x1b, range(7), True, time=40)
+        self.compare(data, None, error='layout_changed')
 
     @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg block comparison')
     def test_combined_encoded_blocks(self):
@@ -202,6 +247,18 @@ class EightChannelTests(unittest.TestCase):
         rear = [70] * 8 + [73, 63, 77, 75] + [52] * 28
         self.compare(data, pcm((10 + 5 * max(i-7, 0), 20, 30 if i < 9 else 60, 40,
                                 rear[i], 80, 50, 60) for i in range(40)))
+
+    def test_explicit_predictor_state(self):
+        # The first feedback value is 3, then the residual is always 70.
+        seed = predictor([256], state=[3])
+        data = surround(filters={(0, 6): ('0', seed)})
+        self.compare(data, pcm((10, 20, 30, 40, 73 if i == 0 else 140, 80, 50, 60) for i in range(40)))
+        fir = surround(filters={(0, 6): (seed, '0')})
+        self.compare(fir, None, error='unsupported_filter_state')
+        if EXTERNAL:
+            with self.assertRaises(subprocess.CalledProcessError) as failed:
+                reference(fir)
+            self.assertEqual(failed.exception.stdout, b'')
 
     def test_matrix_order_and_bypass(self):
         data = surround(matrices=[(6, 1, 1, {0: -1, 6: 2}), (1, 0, 1, {2: -1, 6: 1})],
@@ -292,6 +349,9 @@ class EightChannelTests(unittest.TestCase):
 if __name__ == '__main__':
     EXE = sys.argv.pop(1)
     EXTERNAL = '--ffmpeg' in sys.argv
+    SWEEP = '--sweep' in sys.argv
     if EXTERNAL:
         sys.argv.remove('--ffmpeg')
+    if SWEEP:
+        sys.argv.remove('--sweep')
     unittest.main()

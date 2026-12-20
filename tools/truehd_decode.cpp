@@ -3,6 +3,7 @@
 #include "truehd_file.hpp"
 #include "truehd_slots.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <iostream>
@@ -17,27 +18,27 @@ constexpr auto usage = "ooa_truehd_decode [--presentation 0|1|2|3] [--start-samp
 #endif
     "Decode aligned TrueHD audio to interleaved signed 24-bit PCM at its source rate.\n"
     "0/1/2 select compatibility audio. 3 exports fourth-presentation signals in declared slot order.\n"
-    "Four-substream inputs require an explicit selection. 7.1 files use rear before side.\n";
+    "Four-substream inputs require an explicit selection. Compatibility channels follow FFmpeg order.\n";
 
-const char* name(ooa::SpeakerRole role) {
+// Raw s24le has no channel mask. Match FFmpeg's native channel order and
+// report the exact labels used for the exported columns.
+struct RawChannel {
+    ooa::SpeakerRole role;
+    const char* name;
+};
+
+constexpr auto raw_channels() {
     using enum ooa::SpeakerRole;
-    switch (role) {
-    case front_left: return "FL";
-    case front_right: return "FR";
-    case centre: return "FC";
-    case lfe: return "LFE";
-    case side_left:
-    case surround_left: return "SL";
-    case side_right:
-    case surround_right: return "SR";
-    case rear_left: return "BL";
-    case rear_right: return "BR";
-    case top_front_left: return "TFL";
-    case top_front_right: return "TFR";
-    case top_side_left: return "TSL";
-    case top_side_right: return "TSR";
-    default: return "?";
-    }
+    return std::to_array<RawChannel>({
+        {front_left, "FL"}, {front_right, "FR"}, {centre, "FC"}, {lfe, "LFE"},
+        {rear_left, "BL"}, {rear_right, "BR"}, {front_left_of_centre, "FLC"},
+        {front_right_of_centre, "FRC"}, {back_centre, "BC"},
+        {side_left, "SL"}, {side_right, "SR"}, {surround_left, "SL"}, {surround_right, "SR"},
+        {top_centre, "TC"}, {top_front_left, "TFL"}, {top_front_centre, "TFC"},
+        {top_front_right, "TFR"}, {wide_left, "WL"}, {wide_right, "WR"},
+        {surround_direct_left, "SDL"}, {surround_direct_right, "SDR"}, {lfe2, "LFE2"},
+        {top_side_left, "TSL"}, {top_side_right, "TSR"}
+    });
 }
 
 bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation presentation) {
@@ -45,6 +46,7 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
     std::array<std::uint8_t, ooa::TruehdPcmResult::max_frames * ooa::TruehdPcmResult::max_channels * 3> packed;
     std::array<unsigned, ooa::TruehdPcmResult::max_channels> order{};
     std::iota(order.begin(), order.end(), 0U);
+    std::array<const char*, ooa::TruehdPcmResult::max_channels> names{};
     std::span<const ooa::SpeakerRole> speakers;
     std::vector<ooa::OamdSlot> slots;
     unsigned index = 0, rate = 0;
@@ -72,9 +74,17 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
             index = result.presentation;
             rate = result.sample_rate;
             input.output_format(result.channels * 3);
-            // Raw 7.1 consumers conventionally read BL/BR before SL/SR.
-            if (speakers.size() == 8 && speakers[6] == ooa::SpeakerRole::rear_left)
-                order = {0, 1, 2, 3, 6, 7, 4, 5};
+            unsigned column = 0;
+            for (const auto& [role, name] : raw_channels()) {
+                const auto source = std::ranges::find(speakers, role);
+                if (source == speakers.end()) continue;
+                order[column] = static_cast<unsigned>(source - speakers.begin());
+                names[column++] = name;
+            }
+            if (column != speakers.size()) {
+                std::cerr << "Unknown TrueHD compatibility channel\n";
+                return false;
+            }
         }
         return input.select(result.frames, [&](unsigned first, unsigned count) {
             unsigned size = 0;
@@ -98,7 +108,7 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
     const auto frames = input.written();
     std::cout << rate << " Hz, " << (slots.empty() ? speakers.size() : slots.size()) << " channels, " << frames
               << " frames, presentation " << index << ',';
-    for (unsigned j = 0; j < speakers.size(); ++j) std::cout << ' ' << name(speakers[order[j]]);
+    for (unsigned j = 0; j < speakers.size(); ++j) std::cout << ' ' << names[j];
     for (const auto& slot : slots) {
         std::cout << ' ';
         write_truehd_slot(slot);

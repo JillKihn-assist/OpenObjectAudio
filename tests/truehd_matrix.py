@@ -80,7 +80,7 @@ def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=()
     return int(bits, 2).to_bytes(len(bits) // 8, 'big')
 
 
-def horizontal(groups, row, mask=3, time=0):
+def six_channel(groups, row, mask=3, time=0):
     """A six-channel presentation and its copy, sharing both or only the upper substream."""
     base = bytearray(major('', mask << 4 | mask << 2, 0, 2)[:-2])
     base[5:8] = (groups << 15 | groups).to_bytes(3, 'big')
@@ -118,31 +118,34 @@ class TruehdMatrixTests(unittest.TestCase):
             self.assertIn(reason, result.stderr)
             self.assertFalse(output.exists())
 
-    def test_horizontal_beds(self):
+    def test_six_channel_beds(self):
         # Distinct values identify each role in the packed s24le output.
         for groups, order in [(1, 'FL FR'), (3, 'FL FR FC'), (5, 'FL FR LFE'), (7, 'FL FR FC LFE'),
                               (9, 'FL FR SL SR'), (11, 'FL FR FC SL SR'), (13, 'FL FR LFE SL SR'),
-                              (15, 'FL FR FC LFE SL SR')]:
-            row = tuple(('FL', 'FR', 'FC', 'LFE', 'SL', 'SR').index(role) + 1 for role in order.split())
+                              (15, 'FL FR FC LFE SL SR'), (17, 'FL FR TFL TFR'), (19, 'FL FR FC TFL TFR'),
+                              (21, 'FL FR LFE TFL TFR'), (23, 'FL FR FC LFE TFL TFR'),
+                              (25, 'FL FR SL SR TFL TFR')]:
+            row = tuple('FL FR FC LFE SL SR TFL TFR'.split().index(role) + 1 for role in order.split())
             pcm = b''.join(v.to_bytes(3, 'little') for v in row) * 40
             for mask in ((2,) if groups == 1 else (2, 3)):
                 with self.subTest(groups=groups, mask=mask), tempfile.TemporaryDirectory() as tmp:
                     source = Path(tmp) / 'bed.thd'
                     output = source.with_suffix('.s24le')
-                    source.write_bytes(horizontal(groups, row, mask))
+                    source.write_bytes(six_channel(groups, row, mask))
                     summary = subprocess.check_output([EXE, source, output], text=True)
                     self.assertEqual(summary.strip().split(', ')[-1], order)
                     self.assertEqual(output.read_bytes(), pcm)
 
-    def test_invalid_horizontal_beds(self):
+    def test_invalid_six_channel_beds(self):
         # Equal channel counts cannot hide a switch from centre to LFE.
         row = (1, 2, 3)
-        self.reject(horizontal(3, row) + horizontal(5, row, time=40), 'layout_changed')
-        self.reject(horizontal(7, row), 'inconsistent_layout')
-        self.reject(horizontal(5, (*row, 4)), 'unsupported_restart')
-        # No L/R pair or non-horizontal groups in a six-channel presentation.
-        self.reject(horizontal(0x0a, row), 'unsupported_layout')
-        self.reject(horizontal(0x11, (*row, 4)), 'unsupported_layout')
+        self.reject(six_channel(3, row) + six_channel(5, row, time=40), 'layout_changed')
+        self.reject(six_channel(7, row), 'inconsistent_layout')
+        self.reject(six_channel(5, (*row, 4)), 'unsupported_restart')
+        # An L/R pair is required by this profile. Height pairs count towards the six-channel limit.
+        self.reject(six_channel(0x0a, row), 'unsupported_layout')
+        self.reject(six_channel(0x1b, tuple(range(7))), 'inconsistent_layout')
+        self.reject(six_channel(0x0f, row * 2) + six_channel(0x19, row * 2, time=40), 'layout_changed')
 
     def test_invalid_layout_and_matrix(self):
         stereo = segment(0, (3, 4))

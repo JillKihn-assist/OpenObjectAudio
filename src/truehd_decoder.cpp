@@ -313,32 +313,67 @@ struct Selection {
     unsigned last() const { return static_cast<unsigned>(std::bit_width(mask)) - 1; }
 };
 
-// Table 7: L/R, Ls/Rs and Tfl/Tfr each occupy two columns.
-unsigned six_channel_width(unsigned groups) {
-    return static_cast<unsigned>(std::popcount(groups) + std::popcount(groups & 0x19U));
+// Tables 7, 10 and 11 share the first five group widths. Bits 0, 3..6,
+// 9 and 10 describe pairs. Flag 11 changes the identity of group 4.
+constexpr unsigned bed_width(unsigned groups) {
+    return static_cast<unsigned>(std::popcount(groups) + std::popcount(groups & 0x679U));
 }
 
-// The horizontal layouts start with L/R. The next three bits independently
-// select C, LFE and Ls/Rs. Result views must outlive the decoder and its copies.
-std::span<const SpeakerRole> horizontal_bed(unsigned groups) {
+constexpr bool valid_eight_channel_bed(unsigned groups, bool top_side) {
+    const auto width = bed_width(groups);
+    return width <= 8 && (!top_side || (groups < 32 && width > 6)); // Table 12
+}
+
+// The result view must survive decoder reset, copying and destruction.
+// Store only the L/R-based layouts that fit in eight channels.
+template <bool TopSide>
+std::span<const SpeakerRole> compatibility_bed(unsigned groups) {
     using enum SpeakerRole;
-    static constexpr auto layouts = [] {
-        std::array<std::array<SpeakerRole, 6>, 8> rows{};
-        for (unsigned bits = 1; bits < 16; bits += 2) {
-            auto out = rows[bits >> 1].begin();
-            *out++ = front_left;
-            *out++ = front_right;
-            if (bits & 2) *out++ = centre;
-            if (bits & 4) *out++ = lfe;
-            if (bits & 8) {
-                *out++ = surround_left;
-                *out++ = surround_right;
-            }
+    struct Layout {
+        unsigned groups;
+        std::array<SpeakerRole, 8> roles;
+    };
+    constexpr unsigned limit = TopSide ? 32 : 8192;
+    constexpr unsigned count = [] {
+        unsigned n = 0;
+        for (unsigned bits = 1; bits < limit; bits += 2)
+            if (valid_eight_channel_bed(bits, TopSide)) ++n;
+        return n;
+    }();
+    static const auto layouts = [] {
+        std::array<Layout, count> rows{};
+        unsigned n = 0;
+        for (unsigned bits = 1; bits < limit; bits += 2) {
+            if (!valid_eight_channel_bed(bits, TopSide)) continue;
+            auto& row = rows[n++];
+            row.groups = bits;
+            auto out = row.roles.begin();
+            const auto add = [&](unsigned bit, SpeakerRole first, SpeakerRole second = custom) {
+                if (!(bits & (1U << bit))) return;
+                *out++ = first;
+                if (second != custom) *out++ = second;
+            };
+            add(0, front_left, front_right);
+            add(1, centre);
+            add(2, lfe);
+            if (bits & 0x40) add(3, side_left, side_right);
+            else add(3, surround_left, surround_right);
+            if constexpr (TopSide) add(4, top_side_left, top_side_right);
+            else add(4, top_front_left, top_front_right);
+            add(5, front_left_of_centre, front_right_of_centre);
+            add(6, rear_left, rear_right);
+            add(7, back_centre);
+            add(8, top_centre);
+            add(9, surround_direct_left, surround_direct_right);
+            add(10, wide_left, wide_right);
+            add(11, top_front_centre);
+            add(12, lfe2);
         }
         return rows;
     }();
-    if (!(groups & 1) || groups >= 16) throw Failure{"unsupported_layout"};
-    return std::span(layouts[groups >> 1]).first(six_channel_width(groups));
+    const auto row = std::ranges::lower_bound(layouts, groups, {}, &Layout::groups);
+    if (row == layouts.end() || row->groups != groups) throw Failure{"unsupported_layout"};
+    return std::span(row->roles).first(bed_width(groups));
 }
 
 // The 8-channel presentation can be a copy, an independent substream, or
@@ -347,12 +382,6 @@ Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
     using enum SpeakerRole;
     static constexpr SpeakerRole mono[]{centre};
     static constexpr SpeakerRole stereo[]{front_left, front_right};
-    static constexpr SpeakerRole seven[]{front_left, front_right, centre, lfe,
-                                          side_left, side_right, rear_left, rear_right};
-    static constexpr SpeakerRole front_height[]{front_left, front_right, centre, lfe,
-                                                 surround_left, surround_right, top_front_left, top_front_right};
-    static constexpr SpeakerRole side_height[]{front_left, front_right, centre, lfe,
-                                                surround_left, surround_right, top_side_left, top_side_right};
     if (requested == TruehdPresentation::fourth) {
         if (map.sample_rate != 48000) throw Failure{"requires_48khz"};
         if (!map.masks[3]) throw Failure{"missing_fourth_presentation"};
@@ -379,14 +408,9 @@ Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
         if (map.mono) return {index, mask, mono};
         return {index, mask, stereo};
     }
-    if (mask < 4) return {index, mask, horizontal_bed(map.six_channel_assignment)};
-    if (map.eight_channel_assignment == 0x4f && !map.top_side_assignment)
-        return {index, mask, seven};
-    if (map.eight_channel_assignment == 0x1f) {
-        if (map.top_side_assignment) return {index, mask, side_height};
-        return {index, mask, front_height};
-    }
-    throw Failure{"unsupported_layout"};
+    if (mask < 4) return {index, mask, compatibility_bed<false>(map.six_channel_assignment)};
+    const auto groups = map.eight_channel_assignment;
+    return {index, mask, map.top_side_assignment ? compatibility_bed<true>(groups) : compatibility_bed<false>(groups)};
 }
 } // namespace
 
@@ -428,16 +452,13 @@ struct TruehdDecoder::State {
             if (i == 0 && end != (map.mono ? 1U : 2U)) throw Failure{"inconsistent_layout"};
             if (i == 1 && (next.mask & 3) == map.masks[1]) {
                 // Table 7 note 2 limits the shared prefix even in a wider presentation.
-                const auto width = six_channel_width(map.six_channel_assignment);
+                const auto width = bed_width(map.six_channel_assignment);
                 if (width > 6 || end != width) throw Failure{"inconsistent_layout"};
             }
             if (i == 2 && fourth && (next.mask & 7) == map.masks[2]) {
-                // Check the shared prefix before appending 31EC columns. In
-                // Tables 10/11 bits 0, 3..6, 9 and 10 describe pairs.
+                // Check the shared prefix before appending 31EC columns.
                 const auto groups = map.eight_channel_assignment;
-                const auto width = std::popcount(groups) + std::popcount(groups & 0x679U);
-                if (width > 8 || end != static_cast<unsigned>(width) ||
-                    (map.top_side_assignment && (groups > 31 || width <= 6)))
+                if (end != bed_width(groups) || !valid_eight_channel_bed(groups, map.top_side_assignment))
                     throw Failure{"inconsistent_layout"};
             }
             std::array<bool, max_channels> assigned{};

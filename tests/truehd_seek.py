@@ -10,7 +10,7 @@ import unittest
 
 from truehd_fourth import THREE, evolution, fourth, matrix, minor
 from truehd_render import LAYOUTS, RAMP_64, RenderCase, points, timeline
-from truehd_matrix import horizontal, rate_vector, segment
+from truehd_matrix import rate_vector, six_channel, segment
 from truehd_probe import unit
 from truehd_render_clock import FRAMES, WRAP, stream
 
@@ -64,7 +64,7 @@ class SeekTests(SeekCase):
             row = (au, -au, 40 + au, 80 + au, -80 - au)
             clock = (65536 - 320 + 40 * au) % 65536
             if au % 8 == 0:
-                data += horizontal(11, row, time=clock)
+                data += six_channel(11, row, time=clock)
             else:
                 data += unit(b'', [segment(0, row[:2], time=None), segment(2, row[2:], time=None)],
                              input_timing=(clock - 40) % 65536)

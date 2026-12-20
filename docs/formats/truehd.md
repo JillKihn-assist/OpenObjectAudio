@@ -193,7 +193,17 @@ build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headp
 
 默认模式对一、二、三条物理子流分别选择索引 0、1、2，要求该呈现引用末条子流。**四子流文件需显式选择呈现**。工具检查所有子流的外层结构，只解码所选掩码对应的音频块。请求索引 3 时，文件必须声明第四呈现。
 
-物理子流掩码的低三位分别选择子流 0、1、2。掩码 1 读取单声道或立体声。掩码 2、3 使用标称 6 路呈现的声道组（表 7），支持以 L/R 为首的水平布局，位 1、2、3 分别加入 C、LFE、Ls/Rs。掩码 4 至 7 使用标称 8 路呈现的声道组（表 10–11）。`0x4f` 要求标志位 11 为零。`0x1f` 在该位为零时表示顶前，为一时表示顶侧。复制呈现须与来源声明相同的扬声器，重启头的列数须与声明相符。
+物理子流掩码的低三位分别选择子流 0、1、2。掩码 1 读取单声道或立体声。掩码 2、3 读取标称 6 路呈现，掩码 4 至 7 读取标称 8 路呈现。两者均支持以 L/R 为首的标准扬声器布局。复制呈现须与来源声明相同的扬声器，重启头的列数须与声明相符。
+
+按 [Dolby 说明表 7、10–12](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=22)，从低位到高位展开各声道组。下列位号指声道分配字段，标志位 11 位于另一个字段 `flags`。
+
+| 呈现 | 声道分配字段的位序 | 路数限制 |
+| --- | --- | --- |
+| 表 7，标称 6 路 | 位 0–4 依次为 L/R、C、LFE、Ls/Rs、Tfl/Tfr | 至多 6 路 |
+| 表 10，标称 8 路，标志位 11 为零 | 前五位同表 7，位 5–12 依次为 Lsc/Rsc、Lb/Rb、Cb、Tc、Lsd/Rsd、Lw/Rw、Tfc、LFE2 | 至多 8 路 |
+| 表 11，标称 8 路，标志位 11 为一 | 位 0–3 同表 7，位 4 为 Tsl/Tsr，位 5–12 保留 | 7 或 8 路 |
+
+C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在时对应 `side_left/right`，其余布局的 Ls/Rs 对应 `surround_left/right`。Lsc/Rsc 使用 `front_left_of_centre` 和 `front_right_of_centre`，Lw/Rw 使用 `wide_left/right`。以下为常用组合。
 
 | 实际布局 | 声道组 | C++ 和 WAVE 列序 | s24le 文件列序 | `decode --base` 的 `wave_mask` |
 | --- | --- | --- | --- | --- |
@@ -206,11 +216,17 @@ build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headp
 | 5.0(side) | `0x0b` | L R C Ls Rs | FL FR FC SL SR | `0x607` |
 | quad(side) + LFE | `0x0d` | L R LFE Ls Rs | FL FR LFE SL SR | `0x60b` |
 | 5.1(side) | `0x0f` | L R C LFE Ls Rs | FL FR FC LFE SL SR | `0x60f` |
+| 3.1.2 顶前 | `0x17` | L R C LFE Tfl Tfr | FL FR FC LFE TFL TFR | `0x500f` |
+| 4.0.2 顶前 | `0x19` | L R Ls Rs Tfl Tfr | FL FR SL SR TFL TFR | `0x5603` |
+| 6.1 | `0x8f` | L R C LFE Ls Rs Cb | FL FR FC LFE BC SL SR | 0 |
+| 7.0 | `0x4b` | L R C Ls Rs Lb Rb | FL FR FC BL BR SL SR | 0 |
 | 7.1 | `0x4f` | L R C LFE Ls Rs Lb Rb | FL FR FC LFE BL BR SL SR | 0 |
+| 7.1 屏幕内侧对 | `0x2f` | L R C LFE Ls Rs Lsc Rsc | FL FR FC LFE FLC FRC SL SR | 0 |
+| 5.0.2 顶侧 | `0x1b` | L R C Ls Rs Tsl Tsr | FL FR FC SL SR TSL TSR | 0 |
 | 5.1.2 顶前 | `0x1f` | L R C LFE Ls Rs Tfl Tfr | FL FR FC LFE SL SR TFL TFR | `0x560f` |
 | 5.1.2 顶侧 | `0x1f` | L R C LFE Ls Rs Tsl Tsr | FL FR FC LFE SL SR TSL TSR | 0 |
 
-表中“—”表示直接使用子流 0。单声道和立体声在 44.1、48 kHz 时记录零掩码，更高采样率使用表中的非零值。兼容呈现的 Ls/Rs 在 WAVE 中使用 SL/SR 位，JSONL 的 `channel_order` 保留 C ABI 角色。7.1 的侧环绕排在后环绕之前，顶侧 5.1.2 的 Tsl/Tsr 超出 32 位掩码范围，两者均以 `channel_order` 为准。`ooa_truehd_decode` 导出的 7.1 裸文件按后环绕在前的顺序交织。
+表中“—”表示直接使用子流 0。单声道和立体声在 44.1、48 kHz 时记录零掩码，更高采样率使用表中的非零值。兼容呈现的 Ls/Rs 在 WAVE 中使用 SL/SR 位，JSONL 的 `channel_order` 保留 C ABI 角色。若某列超出 WAVE 的 32 位掩码、或各列对应的位号未严格递增，掩码为零，以 `channel_order` 为准。`ooa_truehd_decode` 的兼容呈现按 FFmpeg 原生顺序交织，依次取实际存在的 FL、FR、FC、LFE、BL、BR、FLC、FRC、BC、SL、SR、TC、TFL、TFC、TFR、WL、WR、SDL、SDR、LFE2、TSL、TSR。
 
 [`ooa_truehd_decode`](../../tools/truehd_decode.cpp) 只创建新文件，输出无文件头的 24 位小端交织 PCM。每个样本占三个字节，保持编码整数电平，跳过 DRC 和响度归一化。输入须在字节 0 对齐首个 AU，各重启点须保持选中呈现的列身份。解码出错时移除本次创建的部分输出。
 
@@ -231,7 +247,7 @@ build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headp
 - 所需子流按源列连续拼接。低阶矩阵的系数和旁路位照常消耗，只有最高参与子流的矩阵作用于输出。每行先累加再量化，随后加旁路位，依次原位运算。兼容呈现每块最多 8 行，分数精度至多 14 位。第四呈现最多 16 行。每列的输出移位为 4 位有符号数，范围 −8 到 +7。负值执行算术右移，向负无穷取整，非负值执行左移。移位在最后一行矩阵计算后、输出列重排前执行。`0x31EA` 追加两列噪声输入，`0x31EB` 和 `0x31EC` 使用各行噪声量级。
 - [矩阵噪声](../../src/truehd_dither.hpp)由重启头的 23 位种子推进。按多项式 x²³ + x⁵ + 1，每次取高 16 位并前进 16 步。`0x31EA` 每帧将高、低两个有符号字节乘以 2 的 `dither_shift` 次方。`0x31EB/EC` 每 AU 用 N/2 对字节查表生成 N 项，N 为覆盖标称帧数的最小二次幂。自末行起从 1 计数为 r，AU 内采样从 0 计数为 i，索引为 `(r + (2r+1) × i) mod N`。量级 0 关闭噪声，其他量级将表值乘以 `2^(scale−7)`。
 - `lossless_check` 按移位后的矩阵列累计，随后按 `ch_assign` 重排。进入下一个重启点时核对上个区间的 PCM 校验字节。单独起读时跳过首个前驱校验，末段没有后继重启头。仅在完整块结束并对齐后识别终止字段，所选各子流须声明相同的流尾裁剪量。需要整文件成功的调用方应等待 `finish`。
-- 预测还原、矩阵更新和最终移位的结果须落在有符号 24 位内。显式 FIR 初态和额外块保护返回错误。
+- 预测还原、矩阵更新和最终移位的结果须落在有符号 24 位内。额外块保护返回错误。显式 FIR 初态返回 `unsupported_filter_state`。[FFmpeg 的滤波器解析](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/mlpdec.c#L679-L693)也拒绝该字段。公开高层说明省略了块内滤波器语法，现有证据仅说明解码实现的行为。
 
 [Dolby 高层码流说明](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=18)给出块边界、重启头和终止字段。`block_header()` 与 `block_data()` 的内部规则依据自写码流、已知整数信号及外部编解码器的黑箱对照验证，证据范围限于已测编码工具组合。
 
@@ -291,9 +307,15 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 [八路测试](../../tests/truehd_eight.py)覆盖四种子流掩码、两块结构、跨列矩阵、非自逆置换、噪声依赖、检查字节、重启和等宽布局变化。手写四子流样本的第四段仅用于验证边界和显式选择。顶前与顶侧身份按格式标志及 C++ 角色核对。
 
+预测器对照在第三子流的第 6 列（从零起算）写入单位系数、初态 3 和恒定残差 70。写入 IIR 时，OOA 和 FFmpeg 9.1 均在首帧还原 73，其余 39 帧还原 140。将同一组参数移到 FIR 时，两者均报错并停止输出该 AU。
+
+`--sweep --ffmpeg` 用每列取值不同的自写 40 帧信号检查以 L/R 为首的全部组合。表 7 的 13 组使用复制呈现，表 10 的 756 组和表 11 的 3 组使用独立第三子流。772 个向量共 215,360 个整数样本，OOA 与 FFmpeg 9.1 的 s24le 均与预期逐字节一致。FFmpeg 9.1 在表 11 的三组向量中把顶侧标为顶前，该组只用其 PCM 作数值对照，OOA 的声道身份按表 11 检查。以上覆盖声道分配和输出列序，发行码流的实测范围另见下文。
+
 独立移位对照在 `0x31EA`、`0x31EB`、`0x31EC` 上覆盖全部 16 个移位值。负向移位用整数向下取整公式与 truehd 0.9.0 核对。FFmpeg 9.1 对这些负值报告尚未实现，相关 PCM 只用于记录差异。
 
 可选八路对照使用 FFmpeg 9.1 分别编码 5.1 和立体声，再把立体声压缩块移到第 6、7 列，沿用原有 FIR 参数和残差，重写第三子流的重启头、矩阵寻址和校验字段。噪声、定频、扫频三组各 1,920 帧。OOA 和 FFmpeg 分别读取组合后的 7.1 码流，46,080 个声道样本与原始信号一致。显式选择 0 和 1 另外核对前两路和前六路。商业编码器的兼容呈现另见下文合成场景。
+
+ABI 1.54 的离线复测使用 [oadec 9592dc1 测试素材](https://github.com/blast1see/oadec/blob/9592dc198e078647ff8e9ea0c5ed90c45185571d/crates/oadec-cli/tests/fixtures/README.md)中的六份合成码流，以及 [Netflix Open Content](https://opencontent.netflix.com/) 的 *Sol Levante*（2020，Netflix / Production I.G，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）。从 48 kHz、24 位 IMF 立体声和 5.1 音轨各取第 119 秒起的 96,017 帧，用 FFmpeg 9.1 编码，按 193 字节分块读入 libooa，覆盖时钟回绕及 17 帧短尾。两个片段共 768,136 个整数样本与源 PCM 逐字节相同。八条流的十二组兼容呈现按角色对齐后与 FFmpeg 逐字节相同。两个第四呈现另与已有独立解码器摘要比较。商用编码器合成向量与本地编码的节目片段分别验证码流语法和无损往返，原生发行版节目仍待核对。
 
 可选[逐样本对照](../../tests/truehd_pcm.py)用 FFmpeg 9.1 编码自写 PCM，再用 FFmpeg 和 OOA 分别解码，与原始信号逐字节比较。六档采样率分别覆盖单声道、立体声、2.1、3.0、3.1、5.0(side)、5.1(side)。每种组合测试静音、满幅脉冲、分声道正弦、相关 16 位信号、末 AU 仅 1 帧有效、长流时钟回绕。另从每条长流的第 61,440 帧重新起读。252 条完整流与 42 条重启片段共 12,713,712 个声道样本（含重复检查的尾段），全部一致。
 
@@ -306,7 +328,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 ```sh
 python3 -B tests/truehd_probe.py build/ooa_truehd_probe --ffmpeg
 python3 -B tests/truehd_pcm.py build/ooa_truehd_decode --channels 1 2 3 4 5 6
-python3 -B tests/truehd_eight.py build/ooa_truehd_decode --ffmpeg
+python3 -B tests/truehd_eight.py build/ooa_truehd_decode --ffmpeg --sweep
 python3 -B tests/truehd_fourth.py build/ooa_truehd_decode build/ooa_truehd_probe --ffmpeg --sweep
 python3 -B tests/truehd_render.py build/ooa_truehd_render --ffmpeg
 ```
