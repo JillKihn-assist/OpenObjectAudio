@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build AC-4 ASF Huffman trees from the pinned local TS 103 190-1 ZIP."""
+"""Build AC-4 ASF, DE and DRC Huffman trees from the pinned local TS 103 190-1 ZIP."""
 import argparse
 import io
 import json
@@ -12,8 +12,14 @@ from extract_etsi_tables import checked
 
 PIN = json.loads((Path(__file__).resolve().parents[1] / "third_party/etsi/ac4-asf-pinned.json").read_text("utf-8"))
 HEADER = "ooa_ac4_asf.hpp"
-# Table A.1 holds scale factors. A.2 through A.12 hold spectral books 1 through 11.
-SIZES = (121, 81, 81, 81, 81, 81, 81, 64, 64, 169, 169, 289)
+# Root order follows Tables A.1 to A.12, then A.58 to A.62.
+BOOKS = (
+    ("ASF_HCB_SCALEFAC", 121),
+    *((f"ASF_HCB_{i}", n) for i, n in enumerate((81, 81, 81, 81, 81, 81, 64, 64, 169, 169, 289), 1)),
+    ("DE_HCB_ABS_0", 32), ("DE_HCB_DIFF_0", 63),
+    ("DE_HCB_ABS_1", 61), ("DE_HCB_DIFF_1", 121),
+    ("DRC_HCB", 255),
+)
 
 
 def array(source, name, size):
@@ -28,8 +34,7 @@ def array(source, name, size):
 
 def emit(source):
     roots, tree = [], []
-    for book, size in enumerate(SIZES):
-        name = f"ASF_HCB_{book or 'SCALEFAC'}"
+    for name, size in BOOKS:
         lengths = array(source, name + "_LEN", size)
         codes = array(source, name + "_CW", size)
         words = {f"{code:0{width}b}": -1 - index for index, (width, code) in enumerate(zip(lengths, codes))}
@@ -45,8 +50,9 @@ def emit(source):
 
     lines = [f"// {PIN['standard']}, {PIN['reference']}. See ooa-ac4-asf.json.", f"// {PIN['notice']}",
              "#pragma once", "#include <cstdint>", "", "namespace ooa::ac4::asf {",
-             "// Root 0 selects scale factors, 1..11 select spectral books. A leaf encodes -1 - index.",
-             "inline constexpr unsigned roots[12]{" + ", ".join(map(str, roots)) + "};",
+             "// Roots: 0 scale factors, 1..11 spectrum, 12..15 DE (ABS_0, DIFF_0, ABS_1, DIFF_1), 16 DRC.",
+             "// A leaf encodes -1 - index before any codebook offset.",
+             "inline constexpr unsigned roots[]{" + ", ".join(map(str, roots)) + "};",
              "inline constexpr std::int16_t tree[][2]{"]
     for i in range(0, len(tree), 8):
         lines.append("    " + " ".join(f"{{{a}, {b}}}," for a, b in tree[i:i + 8]))

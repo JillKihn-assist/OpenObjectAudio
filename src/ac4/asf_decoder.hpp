@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "asf_metadata.hpp"
 #include "resampler.hpp"
 #include "synthesis.hpp"
 #include <ooa/ac4_probe.hpp>
@@ -18,7 +19,7 @@ public:
     struct Result {
         std::string_view error{};
         std::vector<float> pcm{}; // Interleaved. Empty during resampler priming.
-        double input_dialnorm_dbfs{}; // From the input AU, before any frame buffering.
+        InputMetadata input{}; // From the input AU, before any frame buffering.
     };
 
     [[nodiscard]] Result decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes);
@@ -30,6 +31,7 @@ public:
 private:
     std::vector<Synthesis> transforms_;
     FrameClock clock_;
+    ToolConfig config_;
     std::optional<Resampler> resampler_;
     unsigned rate_{}, index_{}, sequence_{};
 };

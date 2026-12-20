@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "asf.hpp"
+#include "asf_bits.hpp"
 #include "frame_clock.hpp"
-
-#include <ooa/bit_reader.hpp>
-#include <ooa_ac4_asf.hpp>
 
 #include <algorithm>
 #include <array>
@@ -95,23 +93,7 @@ struct WindowGroup {
     }
 };
 
-class Payload {
-    BitReader bits;
-
-    unsigned read(unsigned width) {
-        std::uint64_t value;
-        if (!bits.read(width, value)) throw "truncated AC-4 ASF data"sv;
-        return static_cast<unsigned>(value);
-    }
-
-    int symbol(unsigned book) {
-        int node = static_cast<int>(asf::roots[book]);
-        do {
-            node = asf::tree[node][read(1)];
-        } while (node >= 0);
-        return -1 - node;
-    }
-
+class Payload : AsfBits {
     // §5.1.2.2. A 12-bit suffix gives the largest permitted magnitude, 8191.
     int extension() {
         unsigned width = 4;
@@ -295,7 +277,7 @@ class Payload {
     }
 
 public:
-    explicit Payload(std::span<const std::uint8_t> bytes) : bits(bytes) {}
+    explicit Payload(std::span<const std::uint8_t> bytes) : AsfBits{BitReader(bytes)} {}
 
     AsfSpectrum decode(Block frame, bool stereo) {
         // Tables 20–23. Even independent tracks carry both headers before sf_data.

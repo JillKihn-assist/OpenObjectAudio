@@ -15,7 +15,7 @@ LENGTHS = (1920, 1920, 2048, 1536, 1536, 960, 960, 1024, 768, 768, 512, 384, 384
 TICKS = (10010, 10000, 9600, 8008, 8000, 5005, 5000, 4800, 4004, 4000, 2400, 2002, 2000)
 
 
-def coded_frame(index, seq, stereo):
+def coded_frame(index, seq, stereo, metadata=b'\xb8\x01\x00'):
     # One full block. Two distinct tones in the first spectral band.
     n = LENGTHS[index]
     transform = (1, 1) if n >= 1536 else (3 if n >= 768 else 2, 2)
@@ -25,11 +25,11 @@ def coded_frame(index, seq, stereo):
     audio = info + sec + [(0b01100, 5), (128, 8), (0, 1)]  # k=3, X=128
     if stereo:
         audio += sec + [(0b01001, 5), (124, 8), (0, 1)]  # k=1, X=-64
-    return packet(index, seq, stereo, bits(audio))
+    return packet(index, seq, stereo, bits(audio), metadata)
 
 
-def packet(index, seq, stereo, data):
-    payload = struct.pack('>H', 2 * len(data)) + data + bytes.fromhex('b80100')
+def packet(index, seq, stereo, data, metadata=b'\xb8\x01\x00'):
+    payload = struct.pack('>H', 2 * len(data)) + data + metadata
     toc = [(0, 2), (seq, 10), (1, 2), (index, 4), (0b1101, 4), (0, 5)]
     if index <= 4 or 7 <= index <= 9:
         toc.append((0, 1))  # one audio substream at transmission rate

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Decode every ASF codeword directly from the compiled ETSI C arrays."""
+"""Decode every ASF, DE and DRC codeword directly from the compiled ETSI C arrays."""
 import argparse
 import hashlib
 import io
@@ -21,6 +21,7 @@ PROBE = r"""
 #include <iterator>
 using int32 = std::int32_t;
 using namespace ooa::ac4::asf;
+static_assert(std::size(roots) == 17);
 
 template<std::size_t N>
 void verify(unsigned book, const int (&lengths)[N], const int32 (&codes)[N]) {
@@ -31,7 +32,7 @@ void verify(unsigned book, const int (&lengths)[N], const int32 (&codes)[N]) {
             node = tree[node][(codes[index] >> --bits) & 1];
         }
         if (bits || node != -1 - static_cast<int>(index)) {
-            std::fprintf(stderr, "ASF book %u, index %zu: node %d with %d bits left\n",
+            std::fprintf(stderr, "AC-4 book %u, index %zu: node %d with %d bits left\n",
                          book, index, node, bits);
             std::exit(1);
         }
@@ -50,10 +51,13 @@ def verify(args, work):
     if hashlib.sha256(member).hexdigest() != pin["member_sha256"]:
         raise ValueError("expected the pinned TS 103 190-1 C attachment")
     # Compile the original declarations, independently of the generator's numeric parser.
-    arrays = member.decode("ascii").partition("/* Annex A.2")[0]
-    code = [PROBE, arrays, "int main() {"]
-    for book in range(12):
-        name = "ASF_HCB_" + (str(book) if book else "SCALEFAC")
+    text = member.decode("ascii")
+    asf = text[:text.index("/* Annex A.2")]
+    metadata = text[text.index("/* Annex A.4"):text.index("/* Annex B")]
+    code = [PROBE, asf, metadata, "int main() {"]
+    names = ["ASF_HCB_SCALEFAC", *(f"ASF_HCB_{n}" for n in range(1, 12)),
+             "DE_HCB_ABS_0", "DE_HCB_DIFF_0", "DE_HCB_ABS_1", "DE_HCB_DIFF_1", "DRC_HCB"]
+    for book, name in enumerate(names):
         code.append(f"    verify({book}, {name}_LEN, {name}_CW);")
     code.append("}")
     source = work / "verify.cpp"

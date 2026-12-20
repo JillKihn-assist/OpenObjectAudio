@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "asf_metadata.hpp"
+#include "asf_bits.hpp"
+#include "fields.hpp"
+
+#include <bit>
+
+namespace ooa::ac4 {
+namespace {
+using namespace std::string_view_literals;
+
+struct Metadata : AsfBits {
+    void optional(unsigned width) {
+        if (read()) (void)read(width);
+    }
+
+    unsigned variable(unsigned width) {
+        unsigned value;
+        if (!variable_bits(bits, width, 0, value)) throw "invalid AC-4 metadata extension"sv;
+        return value;
+    }
+
+    void skip(std::uint64_t length) {
+        if (length > bits.remaining_bits()) throw "AC-4 metadata exceeds substream"sv;
+        (void)bits.skip(static_cast<std::size_t>(length));
+    }
+
+    void loudness() {
+        if (read(2) == 3) (void)read(4);
+        if (read(4)) {
+            optional(3);
+            (void)read();
+        }
+        optional(11); // Relative gate.
+        optional(14); // Speech gate and type.
+        for (unsigned i = 0; i < 4; ++i) optional(11); // Short-term and true peaks.
+        if (read()) {
+            while (!read()) {} // Programme boundary distance.
+            (void)read();
+            optional(11);
+        }
+        optional(13); // Loudness range and practice.
+        optional(11);
+        optional(11);
+        if (read()) {
+            std::uint64_t length = read(5);
+            if (length == 31) length += variable(4);
+            skip(length);
+        }
+    }
+
+    double input_level(unsigned channels, std::optional<unsigned> classifier) {
+        const auto dialnorm = read(7);
+        if (read()) {
+            if (read()) loudness();
+            if (channels == 2) optional(5); // Previous downmix.
+            optional(1); // DC blocking.
+        }
+        // The single-substream profile has no multi-group configuration.
+        // Only the content classifier can signal associated audio or dialogue.
+        if (classifier == 2 || classifier == 3 || classifier == 5) {
+            for (unsigned i = 0; i < 3; ++i) optional(8);
+            if (channels == 1) (void)read(8); // pan_associated
+        }
+        if (classifier == 4) {
+            optional(2);
+            optional(channels == 1 ? 8 : 18);
+        }
+        if (read())
+            for (unsigned i = 0; i < channels; ++i) optional(1);
+        optional(4); // Event probability.
+        return -0.25 * dialnorm;
+    }
+
+    // A declared inner length cannot borrow bits from the next field.
+    Metadata region(std::uint64_t size) {
+        auto inner = *this;
+        skip(size);
+        (void)inner.bits.limit(static_cast<std::size_t>(size));
+        return inner;
+    }
+
+    void compression_curve() {
+        skip(8); // Lower and upper null levels.
+        if (read(4)) {
+            skip(5);
+            optional(9); // Additional boost section.
+        }
+        if (read(5)) {
+            skip(6);
+            optional(10); // Additional cut section.
+        }
+        if (!read()) {
+            skip(32);
+            optional(10); // Adaptive attack and release thresholds.
+        }
+    }
+
+    // Tables 71–73, 163, 168–169. Mono and stereo have one DRC group.
+    void modes(unsigned length, ToolConfig& config) {
+        const unsigned subframe = length == 384 ? 384 : (length == 960 || length == 1920 ? 320 : 256);
+        const unsigned subframes = length / subframe;
+        std::array<std::optional<unsigned>, 8> by_id{};
+        config.modes = read(3) + 1;
+        for (unsigned m = 0; m < config.modes; ++m) {
+            const unsigned id = read(3);
+            if (id > 3) skip(10);
+            unsigned gains = 0;
+            if (read()) {
+                const auto previous = by_id[read(3)];
+                if (!previous) throw "unknown AC-4 DRC repeat profile"sv;
+                gains = *previous;
+            } else if (!read()) { // Custom profile.
+                if (read()) compression_curve();
+                else {
+                    const auto shape = read(2);
+                    gains = shape ? subframes << (shape - 1) : 1;
+                }
+            }
+            by_id[id] = gains;
+            config.gain_counts[m] = gains;
+        }
+        skip(3); // drc_eac3_profile
+    }
+
+    void drc_data(const ToolConfig& config) {
+        if (!config.modes) throw "missing AC-4 DRC configuration"sv;
+        bool curve = false;
+        for (unsigned m = 0; m < config.modes; ++m) {
+            const auto count = config.gain_counts[m];
+            if (!count) {
+                curve = true;
+                continue;
+            }
+            // Table 74 includes the two version bits in the gain set.
+            std::uint64_t size = read(6);
+            if (read()) size += std::uint64_t{variable(2)} << 6;
+            auto set = region(size);
+            const auto version = set.read(2);
+            if (version <= 1) {
+                set.skip(7);
+                for (unsigned i = 1; i < count; ++i) (void)set.symbol(16); // A.62
+            }
+            if (!version && set.bits.remaining_bits()) throw "AC-4 DRC gain size mismatch"sv;
+            // Versions above zero may contain additional opaque bits.
+        }
+        if (curve) skip(3); // Reset flag and reserved bits.
+    }
+
+    // Tables 76–78 and 171. Bound the parameter words without applying
+    // the enhancement or carrying its signal-processing state.
+    void dialogue(unsigned channels, bool independent, ToolConfig& config) {
+        if (independent || read()) {
+            const auto method = read(2);
+            skip(2); // de_max_gain
+            const auto mask = read(3);
+            if (mask & ~(channels == 1 ? 1u : 6u)) throw "invalid AC-4 dialogue channel mask"sv;
+            config.dialogue = ToolConfig::Dialogue{method, static_cast<unsigned>(std::popcount(mask))};
+        }
+        if (!config.dialogue) throw "missing AC-4 dialogue configuration"sv;
+        const auto [method, count] = *config.dialogue;
+        if (!count) return;
+        const auto cross = method & 1;
+        if (cross && count > 1 && (independent || !read())) skip(5);
+        if (!independent && read()) return; // Reuse the preceding parameters.
+        const bool mid_side = !cross && count == 2 && read();
+        const auto absolute = 12 + 2 * cross; // A.58 or A.60
+        const auto parameters = (count - mid_side) * 8;
+        if (independent) (void)symbol(absolute);
+        for (unsigned i = independent ? 1 : 0; i < parameters; ++i)
+            (void)symbol(absolute + 1);
+        if (method >= 2) skip(5);
+    }
+
+    // Tables 18 and 79. Count complete inline payloads, including unknown
+    // types. The terminator is part of the current audio substream.
+    unsigned emdf() {
+        unsigned count = 0;
+        while (const auto id = read(5)) {
+            if (id == 31) (void)variable(5);
+            const auto offset = read();
+            if (offset) (void)variable(11);
+            if (read()) (void)variable(11);
+            if (read()) (void)variable(2);
+            optional(8);
+            if (!read()) {
+                const bool aligned = !offset && read();
+                if (aligned) skip(2);
+                if (offset || aligned) skip(7);
+            }
+            skip(std::uint64_t{variable(8)} * 8);
+            ++count;
+        }
+        return count;
+    }
+};
+} // namespace
+
+InputMetadata read_metadata(std::span<const std::uint8_t> data, unsigned channels,
+                            std::optional<unsigned> classifier, unsigned frame_length,
+                            bool independent, ToolConfig& config) {
+    Metadata frame{{BitReader(data)}};
+    InputMetadata input;
+    input.dialnorm_dbfs = frame.input_level(channels, classifier);
+    std::uint64_t size = frame.read(7);
+    if (frame.read()) size += std::uint64_t{frame.variable(3)} << 7;
+    auto tools = frame.region(size);
+    auto next = independent ? ToolConfig{} : config;
+    input.drc = tools.read();
+    if (input.drc) {
+        if (independent) tools.modes(frame_length, next);
+        tools.drc_data(next);
+    }
+    input.dialogue = tools.read();
+    if (input.dialogue) tools.dialogue(channels, independent, next);
+    if (tools.bits.remaining_bits()) throw std::string_view{"AC-4 tool metadata length mismatch"};
+    if (frame.read()) input.emdf_payloads = frame.emdf();
+    config = next;
+    return input;
+}
+
+} // namespace ooa::ac4

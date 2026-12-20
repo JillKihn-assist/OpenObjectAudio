@@ -1224,6 +1224,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
                 std::uint64_t preroll, std::ostream& summary) {
     ac4::AsfDecoder decoder;
     std::uint64_t units{}, frames{};
+    std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{};
     double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
     const auto emit = [&](std::vector<float> pcm) {
         // The first converted interval is ready one input frame later.
@@ -1236,8 +1237,11 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset) {
         auto result = decoder.decode(info, data);
         if (!result.error.empty()) fail(offset, result.error);
-        min_level = std::min(min_level, result.input_dialnorm_dbfs);
-        max_level = std::max(max_level, result.input_dialnorm_dbfs);
+        min_level = std::min(min_level, result.input.dialnorm_dbfs);
+        max_level = std::max(max_level, result.input.dialnorm_dbfs);
+        drc_frames += result.input.drc;
+        dialogue_frames += result.input.dialogue;
+        emdf_payloads += result.input.emdf_payloads;
         emit(std::move(result.pcm));
     };
     if (stream) {
@@ -1267,6 +1271,8 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     summary << R"(,"stage":)" << (decoder.frame_rate_index() == 13 ? R"("imdct")" : R"("resampled_imdct")")
             << R"(,"frame_rate_index":)" << decoder.frame_rate_index()
             << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
+            << R"(,"input_metadata":{"drc_frames":)" << drc_frames << R"(,"dialogue_frames":)" << dialogue_frames
+            << R"(,"emdf_payloads":)" << emdf_payloads << '}'
             << R"(,"sample_rate":)" << decoder.sample_rate() << R"(,"preroll":)" << preroll
             << R"(,"access_units":)" << units - preroll << R"(,"frames":)" << frames << "}\n";
 }
