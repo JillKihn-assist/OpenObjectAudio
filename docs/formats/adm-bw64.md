@@ -14,6 +14,7 @@
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根，宿主可选择其他成员；programme／content 激活的 alternativeValueSet |
 | 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock；diffuse（渲染器去相关）；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | [Direct Matrix](#direct-matrix) | DirectSpeakers 输入和输出，逐输入延迟、定时增益或预混 PCM |
+| [编码与解码矩阵链](#编码与解码矩阵链) | 静态编码、分段解码，按轨道引用选择执行级数 |
 | [HOA](#静态-hoa-声场) | 按 pack 实例绑定静态分量，支持 SN3D、N3D 和 FuMa，可从多份同步 PCM 组合声场 |
 | DirectSpeakers | polar 位置与 bounds（含 screenEdgeLock），或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
 
@@ -80,7 +81,7 @@ ABI 1.54 按 [BS.2127-1 §5.2.6、§6.6](https://www.itu.int/dms_pubrec/itu-r/re
 | Matrix pack 与输入 AC | 各行按系数顺序用双精度累加，乘入矩阵块增益，输出 float 平面 | `matrix_channel_id` 标记矩阵 AC，`matrix_terms` 保留每项的源轨与增益 |
 | Matrix pack 与矩阵 AC | 已混合的 PCM 直接交给对应输出声道 | 绑定自身标记轨号与 UID，系数列表为空 |
 
-每个实例须有实体 UID 可以判断处理方式。支持显式静音输入、负线性系数和 dB 增益。按 [BS.2076-3 §12](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=71)，`-inf` dB 对应静音。预混轨已包含声明的延迟，可直接读取。需要相位或变量控制、矩阵编码与解码链时返回 `unsupported`。输入和输出的轨数可以不同。预算按实际样本字宽、交错输入和可能交付的平面数计算。
+每个实例须有实体 UID 可以判断处理方式。支持显式静音输入、负线性系数和 dB 增益。按 [BS.2076-3 §12](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=71)，`-inf` dB 对应静音。预混轨已包含声明的延迟，可直接读取。需要相位或变量控制时返回 `unsupported`。输入和输出的轨数可以不同。预算按实际样本字宽、交错输入和可能交付的平面数计算。
 
 ABI 1.55 支持原始输入的非负延迟和分段矩阵。以采样点 `n` 为例，一行输出为 `g(n) × Σ cᵢ(n) xᵢ(n − dᵢ)`。每项的延迟在块内保持恒定。按 [BS.2127-1 §6.6.4](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2127-1-202311-I%21%21PDF-E.pdf#page=35) 以十进制毫秒计算 `dᵢ = ceil(采样率 × delay / 1000 − 0.5)`。恰好半个采样点时向零取整。延迟只改变该路输入，输出时钟和节目长度保持原值。
 
@@ -90,6 +91,22 @@ OOA 依据 [BS.2076-3 §9.3](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-B
 - 连续逐帧输入按 UID 和输入声道 ID 保留历史。同一输入可以移至另一物理轨。首次同步或重同步前的波形按静音处理。新快照实际需要已经丢弃的输入时，`push` 返回 `unsupported`。若所需输入都来自新帧，可直接启用延迟。
 
 `ooa tracks` 列出物理输入参与的输出，`ooa inspect` 和 `ooa render` 的 `binding` 记录按输出列出输入项。见 [C 宿主接口](../HOST_API.md#矩阵来源与近场参数)与[自写素材](../../tests/fixtures/adm_matrix.py)。
+
+## 编码与解码矩阵链
+
+ABI 1.56 按 [BS.2127-1 §5.2.6](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en) 选择输入路径。解码 pack 声明输出 DirectSpeakers pack，编码 pack 声明输入 DirectSpeakers pack。两者可通过 `encodePackFormatIDRef`、`decodePackFormatIDRef` 或相互引用关联。输出声道身份由解码行指定，排列遵循输出 pack。
+
+| 轨道引用的 pack | 轨道引用的声道 | 读取器执行的处理 |
+| --- | --- | --- |
+| 编码 | 原始输入 | 编码，再解码 |
+| 解码 | 编码后中间声道 | 仅解码 |
+| 解码 | 解码后的矩阵行 | 读取已预混的 PCM |
+
+`audioObject` 显式选取解码 pack。缺少显式选择时，读取器可从 CHNA 和关联关系推断唯一解码器。候选多于一个时返回 `binding_unresolved`。每个解码器限一个静态编码器，两个 Matrix pack 均为平铺结构。仅在一端写出 pack 引用也能解析。
+
+原始输入按解码项顺序展开为实际源轨。每级单独把延迟换算成采样点，再相加。比如 48 kHz 下，两级各 0.03125 ms 时，每级 1.5 点取 1，合计 2 点。各级线性增益相乘，同一源轨经不同中间声道到达同一输出时保留每条路径。解码行和系数可分段插值，预混轨保持原值。[来源视图](../HOST_API.md#矩阵来源与近场参数)给出逐级参数和等效系数。
+
+连续 S-ADM 的原始输入要求编码器及其源 UID 保持一致。解码器可以调整系数、改变顺序或只使用部分中间声道。直播中 UID 可以移至另一物理轨，文件则保持固定轨序。跨帧仍使用前述延迟历史规则。测试见[矩阵链](../../tests/adm_matrix_chain.py)。
 
 ## 静态 HOA 声场
 
@@ -137,15 +154,19 @@ DirectSpeakers 块默认采用 BS.2127 的块内固定增益合同，相邻块�
 
 X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1。场景帧按原样保留 X/Y/Z：对象运动为 `AdmCartesianRamp`（C 接口 `OOA_ADM_CARTESIAN`，端点的 `position` 即 X/Y/Z），DirectSpeakers 元素带 `cartesian` 位置，此时不使用其 polar 字段。profile 标识保持 `adm_direct_polar_v1`。
 
-渲染按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向和距离，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。转换后的距离等于 max(|X|, |Y|, |Z|)：立方体表面为 1，内部小于 1，外部大于 1，按下文的距离规则处理。连续 Objects 块存在正时长插值时，前后块须使用同一坐标系。零时长 jump 在边界直接采用新块的坐标和增益。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
+默认 `polar` 模式按 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换求方向和距离，再交给与 polar 相同的点源面板器或 DirectSpeakers 面板器；运动仍在两个端点的扬声器增益之间插值。转换后的距离等于 max(|X|, |Y|, |Z|)：立方体表面为 1，内部小于 1，外部大于 1，按下文的距离规则处理。连续 Objects 块存在正时长插值时，前后块须使用同一坐标系。零时长 jump 在边界直接采用新块的坐标和增益。DirectSpeakers 仍先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；Cartesian bounds 返回 `unsupported`。
 
-BS.2127 为 Cartesian 元数据规定的是 allocentric 面板器。本实现采用转换路径，与 Python EAR 先 `to_polar` 再渲染的结果一致；转换后正好落在扬声器方向上的位置两者相同，其他位置可能明显不同。参考对照与差异见[渲染合同](../rendering.md#adm-cartesian-坐标)。
+ABI 1.56 可对 Cartesian Objects 直接按扬声器立方体分配增益，适用于扬声器和双耳虚拟布局。`--adm-cartesian` 的默认值为 `polar`，可选 `allocentric`。其他坐标与 DirectSpeakers 保持原路由。位置、尺寸与参考结果见[渲染合同](../rendering.md#adm-cartesian-坐标)。
+
+```sh
+ooa render scene.wav --adm-cartesian allocentric --target 7.1.4 -o room.wav
+```
 
 ## 对象尺寸
 
 Objects 块的 width、height、depth 按原值进入场景帧（`AdmExtent`，C 接口为 `ooa_motion` 与 `ooa_update_view` 的 `first_extent`／`last_extent`）。polar 块的 width、height 以度计，范围 0…360，depth 以距离计；Cartesian 块的 width、depth、height 分别沿 X、Y、Z，取 0…1。超出这些范围或为负的值返回 `invalid`；Cartesian 尺寸大于 1 时 BS.2127 的转换没有定义，返回 `unsupported`。全为零即点源。
 
-渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 的 polar extent 面板器（libear `PolarExtentPanner`）把增益分布到尺寸覆盖的方向上，功率归一；depth 在距离 1 ± depth/2 两处计算后合成。Cartesian 块的尺寸随位置一起按 §10 转换为 polar 尺寸。块之间的尺寸变化与位置一样，在两个端点的扬声器增益之间插值。参考对照见[渲染合同](../rendering.md#adm-对象尺寸)。
+渲染按 [BS.2127](https://www.itu.int/rec/R-REC-BS.2127/en) 的 polar extent 面板器（libear `PolarExtentPanner`）把增益分布到尺寸覆盖的方向上，功率归一；depth 在距离 1 ± depth/2 两处计算后合成。默认模式下 Cartesian 块的尺寸随位置一起按 §10 转换为 polar 尺寸。`allocentric` 模式沿三个坐标轴计算尺寸。块之间的尺寸变化与位置一样，在两个端点的扬声器增益之间插值。参考对照见[渲染合同](../rendering.md#adm-对象尺寸)。
 
 ## 距离
 
@@ -309,4 +330,4 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、矩阵相位和变量控制、矩阵编码与解码链、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
+Cartesian DirectSpeakers 原生路由、矩阵相位和变量控制、动态编码矩阵、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。

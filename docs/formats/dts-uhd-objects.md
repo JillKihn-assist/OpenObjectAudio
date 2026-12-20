@@ -451,7 +451,7 @@ ooa render programme.dtsuhd --dts-uhd --target 5.1 --dts-panner psr-5.1 -o progr
 
 [方向增益实现](../../src/renderers/psr_51.hpp)按 [TS 103 584 §§6.3、6.5](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=33) 分别处理两个半球。每个半球有 5 个全频物理点和 4 个虚拟点，形成 7 个三角面和 2 个四边形面。保留每个四边形的两种剖分，共 15 个扬声器三元组。共边解按实际贡献的顶点去重，重叠解取平均。上下半球使用相同的折叠系数。
 
-OOA 将物理声道的直达贡献与虚拟点的线性折叠相加，最后按单位功率归一化。这样，水平声源只激励物理点时也有确定的增益。物理对象的振幅仍由场景层施加一次，沿用原有位置吸附、排除、屏幕映射和逐样本平滑。适用范围为单一半径且半径至少为 1 的物理点。扩散、跨半径区间或球内点返回 `unsupported`。声道床、ADM 对象及 HOA 保持原路径。该模式只定义方向增益，厂商的节目处理和设备输出另行验证。
+OOA 将物理声道的直达贡献与虚拟点的线性折叠相加，最后按单位功率归一化。这样，水平声源只激励物理点时也有确定的增益。物理对象的振幅仍由场景层施加一次，沿用原有位置吸附、排除、屏幕映射和逐样本平滑。ABI 1.54 和 1.55 适用于单一半径且半径至少为 1 的物理点。1.56 对其他半径和扩散使用下述功率模型。声道床、ADM 对象及 HOA 保持原路径。该模式只定义方向增益，厂商的节目处理和设备输出另行验证。
 
 ### 选择 PSR Auto
 
@@ -467,6 +467,24 @@ ooa render programme.dtsuhd --dts-uhd --target 7.1.4 --dts-panner psr-auto -o ro
 
 多个虚拟点共面时，方向跨过对角线会改变覆盖它的三角形数。OOA 对整个凸多边形的每种三角剖分赋予相同权重。五边形有 5 种，七边形有 42 种。共边的同一剖分只计一次，避免方向连续变化时产生增益突跳。这项选择和实际布局几何属于 OOA 的渲染约定，厂商参考输出仍待核对。
 
+### 近场与扩散
+
+ABI 1.56 的两种 PSR 模式共用 [OOA 功率模型](../../src/renderers/psr_extent.hpp)。[TS 103 584 §5.2.1](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=16) 描述单位球点声像，[TS 103 491 §7.8.11.28](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=117) 给出半径和扩散参数。下面的积分、极点方向和近场分布采用 OOA 约定。
+
+对每个全频输出，设 `P` 为角向积分得到的声道功率，`U` 为全频声道数的倒数。单个半径 `r` 的目标功率为
+
+```text
+a = min(r, 1)
+P(r) = (a × P + (1 − a) × U) / max(1, r)²
+```
+
+单位半径保留方向增益。声源移到听者位置时，全频声道等功率。两个不同半径按端点功率取平均。点源对 LFE 的贡献始终为零。声道排除先重分配功率，再开方、应用对象增益与平滑。
+
+- 矩形扩散按方位与仰角的中点求积。每轴从中心向两侧各按 15° 分段，边缘不足一段时按实际宽度加权。最后 30° 逐渐过渡到与中心无关的完整圆周。运动路径穿过极点时，从路径端点恢复经线。
+- 弧形扩散按纬线上的弧取样。每个弧点为一个球冠中心，孔径每 60° 对应一个环，末环占比按剩余孔径计算。各环在归一化球冠面积上的中点取 12 个方向。高纬度按仰角正弦的平方混入经度补偿后的网格。孔径从 300° 到 360° 时渐变为固定整球网格。
+
+声像在宿主工作线程计算。固定位置的增益渐变复用同一控制区间的方向功率。连续运动需对每个采样点求值，大角度弧形与球冠叠加时计算量较高，适合离线渲染。
+
 ### 复验与外部参考
 
 以下命令使用启用 CLI、DTS-UHD 场景和 libear 的构建目录。常规测试 `ooa.dts_uhd_psr` 核对默认水平声像。`ooa.dts_psr_51_horizontal` 与 `ooa.dts_psr_51_virtual` 分别核对 PSR 模式的水平轨迹和八个虚拟点。`--keep` 接受新目录。单独使用 `--virtual` 可测量默认 EAR 与表格的差异，超出误差限时返回 1。
@@ -476,6 +494,7 @@ python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --keep buil
 python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --psr-51 --keep build/psr-51
 python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --psr-51 --virtual --keep build/psr-virtual
 python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --psr-auto --keep build/psr-auto
+python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --extent --keep build/psr-extent
 ```
 
 目录内含自写裸流、独立参考 WAVE、`manifest.json`、实际渲染结果和 `report.json`。取得同一输入的厂商 5.1 混音时，保留工具版本、配置、声道次序、延迟与原始文件摘要。复制水平对照清单，将 `mix` 项的 `reference` 改为 `{"kind":"final_mix","target":"5.1","wav":"vendor.wav"}`，按已知延迟设置 `offset_frames`，用 [verify_audio](../../tools/verify_audio.py) 的 `--case mix` 复核。该比较只衡量指定布局的最终混音。厂商对象波形、发行码流互通与硬件输出仍待独立验证。
