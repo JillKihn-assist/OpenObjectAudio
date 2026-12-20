@@ -9,9 +9,9 @@
 | 配置 | 内容 |
 | --- | --- |
 | `--config core` | 默认核心提供 TrueHD 裸流与 DTS-UHD 多呈现 XLL 点对象解码，使用 C++ 标准库 |
-| `--config read` | 读取器使用带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64 与 zlib 1.4。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 TrueHD、DTS-UHD 点对象、DTS Core/HD、E-AC-3/JOC 和读取 ADM/BW64 而不含任何渲染器的 `libooa` 与 `ooa` CLI |
+| `--config read` | 读取器使用带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64 与 zlib 1.4。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 TrueHD、DTS-UHD 点对象、DTS Core/HD、E-AC-3/JOC、MPEG-H FD 和读取 ADM/BW64 而不含任何渲染器的 `libooa` 与 `ooa` CLI |
 | `--config adm-read` | 核心通过 libadm、Expat、libbw64 与 zlib 1.4 读取 ADM/BW64。libear 同样只为 libadm 配方提供 Boost 头文件。安装产物为能读取 ADM/BW64、TrueHD 和 DTS-UHD XLL 点对象的 `libooa`，不含 FFmpeg、KISS FFT 与 CLI，验证最小的读取组合 |
-| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64、zlib 1.4、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、ADM 和 IAMF/OAR C 接口的 `libooa`、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
+| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64、zlib 1.4、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、MPEG-H FD、ADM 和 IAMF/OAR C 接口的 `libooa`、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
 
 `--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa。FFmpeg、KISS FFT、libear、libadm/Expat 与 zlib 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
 
@@ -73,9 +73,15 @@ cmake --install /tmp/ooa-sdk/build/core-release --config Release \
 
 SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记录表号、来源、权利声明和摘要。KISS FFT 的归档摘要与 BSD-3-Clause 许可只安装一份。与 JOC 共用时沿用 `qmf-kissfft`，单独用于 ACE 时为 `kissfft`。`verify-package` 会核对材料、许可文件及 Python 和可用 CLI 报告的 `dts_native_ace`。上例第二条命令单独安装码流工具，其表来源记录位于 `share/OOAStreams/dts-ace/ooa-dts-ace.json`。
 
+### MPEG-H FD
+
+`read` 与 `full` 复用同一套 [FFmpeg 9.0.2](../third_party/ffmpeg/README.md) 和双精度 KISS FFT。直接配置 CMake 时，启用码流组件并提供含 AAC 的 `OOA_FFMPEG_PREFIX` 与 `OOA_KISSFFT_PREFIX` 即可。安装测试通过 `OOA_EXPECT_MPEGH_FD` 分别核对 C 和 Python 宿主。SDK 打包时检查两份输入归档的来源记录及许可文件。
+
+[立体声主节目](formats/mpegh-main.md)在 ABI 1.63 起使用 `OOA_CAP_MPEGH_FD`。最小构建保留函数表和分包检查，能力报告中的 `mpegh_fd` 为假。
+
 ### AC-4 ASF
 
-四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0 和 5.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。此开关只提供增益处理前的声道 PCM。A-JOC 信号重构、对象绑定和渲染仍待实现。
+四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。此开关只提供增益处理前的声道 PCM。A-JOC 信号重构、对象绑定和渲染仍待实现。
 
 本地构建 `core` 只需 [KISS FFT 131.2.0 源码包](../third_party/kissfft/pinned.json)和 [ETSI TS 103 190-1 V1.4.1 电子附件 ZIP](../third_party/etsi/ac4-asf-pinned.json)。将两份材料保留在本机，使用前核对[附件声明](../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。已启用 ACE 或 JOC 时，ASF 复用同一个双精度 KISS FFT 前缀。
 
@@ -87,7 +93,7 @@ python3 -B tools/build_sdk.py build --config core --with-ac4-asf \
 
 `materials --with-ac4-asf` 在完整材料清单中追加 `etsi-ac4-asf`。构建按 SHA-256 匹配 ZIP，[提取器](../tools/extract_ac4_asf.py)校验包内源码和生成头，`etsi-ac4-asf-tables` 缓存可跨变体复用。构建入口把表目录和本地 ZIP 分别传给 `OOA_AC4_ASF_TABLES_DIR` 与 `OOA_AC4_ASF_ARCHIVE`，供解码器编译和逐码字对照使用。
 
-ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 时另查 `OOA_CAP_AC4_ASF_MULTICHANNEL`，并按[宿主接口](HOST_API.md#ac-4-的-c-接口)设置创建标志。安装测试核对 `features.ac4_asf` 和 `features.ac4_asf_multichannel`，并用 [C11 宿主](../tests/ac4_host.c)和 [Python 封装](../tests/ac4_host.py)读取访问单元和同步帧。SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 以 `ac4-asf` 记录表来源和摘要。打包与验包核对能力、材料、表来源、KISS FFT 许可和摘要。ZIP、包内 C 源文件与生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。
+ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 时另查 `OOA_CAP_AC4_ASF_MULTICHANNEL`，并按[宿主接口](HOST_API.md#ac-4-的-c-接口)设置创建标志。1.63 起，接收 7.0 或 7.1 时查询 `OOA_CAP_AC4_ASF_SEVEN_CHANNELS`。安装测试核对 `features.ac4_asf`、`features.ac4_asf_multichannel` 和 `features.ac4_asf_seven_channels`，并用 [C11 宿主](../tests/ac4_host.c)和 [Python 封装](../tests/ac4_host.py)读取访问单元和同步帧。SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 以 `ac4-asf` 记录表来源和摘要。打包与验包核对能力、材料、表来源、KISS FFT 许可和摘要。ZIP、包内 C 源文件与生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。
 
 ### 原生 DTS 可选配置的回归
 

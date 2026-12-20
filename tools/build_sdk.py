@@ -94,12 +94,12 @@ CONFIG_COMPONENTS = {
 }
 CONFIG_FEATURES = {
     "core": ("truehd_decode", "dts_uhd_objects"),
-    "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects"),
+    "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "mpegh_fd"),
     "adm-read": ("adm_read", "truehd_decode", "dts_uhd_objects"),
     "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read",
              "scene_binaural", "oamd_binaural", "oamd_prepare",
              "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
-             "dts_decode", "dts_fixed_heights", "dts_uhd_objects"),
+             "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "mpegh_fd"),
 }
 
 
@@ -787,7 +787,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     build_type = "Debug" if args.variant == "sanitize" else "Release"
     features = list(CONFIG_FEATURES[args.config])
     if args.with_ac4_asf:
-        features.extend(("ac4_asf", "ac4_asf_multichannel"))
+        features.extend(("ac4_asf", "ac4_asf_multichannel", "ac4_asf_seven_channels"))
     joc_signal = "joc" in features
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every, args.with_ac4_asf)
     needed = sorted({material for component in selected for material in component.materials})
@@ -912,6 +912,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
         expected = f"-DOOA_EXPECTED_FEATURES={';'.join(features)}"
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", expected,
                 f"-DOOA_EXPECT_ADM_GZIP={'ON' if 'adm_read' in features else 'OFF'}",
+                f"-DOOA_EXPECT_MPEGH_FD={'ON' if 'mpegh_fd' in features else 'OFF'}",
                 f"-DOOA_EXPECT_AC4_ASF={'ON' if args.with_ac4_asf else 'OFF'}",
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",
                 f"-DOOA_EXPECT_DTS_ACE={'ON' if args.with_dts_ace else 'OFF'}",

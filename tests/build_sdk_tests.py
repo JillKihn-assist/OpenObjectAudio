@@ -492,7 +492,9 @@ with zipfile.ZipFile(source) as data:
                     self.assertEqual((tables / "ooa_ac4_asf.hpp").read_bytes(), b"coded data")
                     consumer = next(c for c in self.commands if c[:3] == installed)
                     self.assertIn("-DOOA_EXPECT_AC4_ASF=ON", consumer)
-                    self.assertEqual(report["features"], [*features, "ac4_asf", "ac4_asf_multichannel"])
+                    self.assertIn("-DOOA_EXPECT_MPEGH_FD=" + ("ON" if "mpegh_fd" in features else "OFF"), consumer)
+                    self.assertEqual(report["features"], [*features, "ac4_asf", "ac4_asf_multichannel",
+                                                          "ac4_asf_seven_channels"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -624,12 +626,12 @@ directory.mkdir()
                  component("oar", "OOA_OAR_PREFIX")]
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
-                             "decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects"),
+                             "decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd"),
                     "adm-read": (["libear", "adm", "zlib"], "adm_read;truehd_decode;dts_uhd_objects"),
                     "full": (["kissfft", "libear", "adm", "zlib", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural;"
                              "oamd_binaural;oamd_prepare;truehd_decode;truehd_render;truehd_isf;truehd_binaural;"
-                             "dts_decode;dts_fixed_heights;dts_uhd_objects")}
+                             "dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd")}
         passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "adm-read": {"OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
@@ -1195,6 +1197,21 @@ class PackageTests(unittest.TestCase):
         with self.assertRaises(build_sdk.BuildError):
             sdk_package.ace_enabled(metadata)
 
+    def test_mpegh_fd_shared_components(self):
+        notices = "share/OpenObjectAudio/licenses/"
+        metadata = {"abi": {"major": 1, "minor": 63}, "features": ["mpegh_fd"],
+                    "materials": {"ffmpeg": "a" * 64, "kissfft": "b" * 64},
+                    "dependencies": {"FFmpeg": {"archive_sha256": "a" * 64},
+                                     "qmf-kissfft": {"archive_sha256": "b" * 64}},
+                    "licenses": [notices + name for name in ("qmf-kissfft/COPYING", "qmf-kissfft/BSD-3-Clause",
+                                                             "ffmpeg/COPYING.LGPLv2.1")]}
+        sdk_package.check_mpegh_fd(metadata)
+        for changes in ({"abi": {"major": 1, "minor": 62}},
+                        {"materials": {**metadata["materials"], "ffmpeg": "c" * 64}},
+                        {"licenses": metadata["licenses"][:-1]}, {"licenses": metadata["licenses"][1:]}):
+            with self.subTest(changes=changes), self.assertRaises(build_sdk.BuildError):
+                sdk_package.check_mpegh_fd({**metadata, **changes})
+
     def test_ac4_package_requires_the_reader_receipt_and_keeps_table_inputs_local(self):
         (self.sdk / "include/ooa/ooa.h").write_text("#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR 61u\n")
         notices = self.sdk / "share/OpenObjectAudio/licenses"
@@ -1221,8 +1238,12 @@ class PackageTests(unittest.TestCase):
         abi62 = {"major": 1, "minor": 62}
         surround = ["ac4_asf", "ac4_asf_multichannel"]
         sdk_package.check_ac4_asf({**metadata, "features": surround, "abi": abi62}, {})
+        abi63 = {"major": 1, "minor": 63}
+        seven = [*surround, "ac4_asf_seven_channels"]
+        sdk_package.check_ac4_asf({**metadata, "features": seven, "abi": abi63}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
                         {"abi": abi62}, {"features": surround},
+                        {"abi": abi62, "features": seven}, {"abi": abi63, "features": surround},
                         {"features": ["ac4_asf_multichannel"], "abi": abi62},
                         {"dependencies": {"kissfft": dependencies["kissfft"]}},
                         {"materials": {**metadata["materials"], "etsi-ac4-asf": "e" * 64}},

@@ -91,12 +91,29 @@ def check_kissfft(metadata: dict) -> None:
             raise BuildError(f"missing KISS FFT license file {name}")
 
 
+def check_mpegh_fd(metadata: dict) -> None:
+    if "mpegh_fd" not in metadata["features"]:
+        return
+    abi = metadata["abi"]
+    if (abi["major"], abi["minor"]) < (1, 63):
+        raise BuildError("MPEG-H FD requires ABI 1.63 or later")
+    archive = metadata["materials"].get("ffmpeg")
+    if not archive or metadata["dependencies"].get("FFmpeg", {}).get("archive_sha256") != archive:
+        raise BuildError("MPEG-H spectral table source differs from the SDK materials")
+    if "share/OpenObjectAudio/licenses/ffmpeg/COPYING.LGPLv2.1" not in metadata["licenses"]:
+        raise BuildError("missing FFmpeg license file")
+    check_kissfft(metadata)
+
+
 def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
     enabled = "ac4_asf" in metadata["features"]
     surround = "ac4_asf_multichannel" in metadata["features"]
     abi = metadata["abi"]
     if surround != (enabled and (abi["major"], abi["minor"]) >= (1, 62)):
         raise BuildError("AC-4 multichannel capability disagrees with ASF reader or ABI")
+    seven = "ac4_asf_seven_channels" in metadata["features"]
+    if seven != (enabled and (abi["major"], abi["minor"]) >= (1, 63)):
+        raise BuildError("AC-4 seven-channel capability disagrees with ASF reader or ABI")
     if (abi["major"], abi["minor"]) < (1, 61):
         if enabled:
             raise BuildError("AC-4 ASF requires ABI 1.61 or later")
@@ -355,6 +372,7 @@ def package(args) -> int:
         # directory of the build machine; nothing reads them to find files.
         "build_paths_in_binaries": binary_leaks,
     }
+    check_mpegh_fd(metadata)
     check_ac4_asf(metadata, listing["files"])
     extras = {METADATA: (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()}
     archive_name = stem + FORMATS[args.format]
@@ -582,6 +600,7 @@ def verify(args) -> int:
     manifest = json.loads((root / "share/OpenObjectAudio/licenses/manifest.json").read_text())
     if manifest != metadata["dependencies"]:
         raise BuildError(f"dependency manifest differs from {METADATA}")
+    check_mpegh_fd(metadata)
     check_ac4_asf(metadata, present["files"])
     ace = ace_enabled(metadata)
     library_sha = manifest["OpenObjectAudio"]["sha256"]
