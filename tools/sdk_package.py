@@ -92,9 +92,13 @@ def check_kissfft(metadata: dict) -> None:
 
 
 def check_mpegh_fd(metadata: dict) -> None:
-    if "mpegh_fd" not in metadata["features"]:
-        return
+    enabled = "mpegh_fd" in metadata["features"]
+    history = "mpegh_fd_dependent" in metadata["features"]
     abi = metadata["abi"]
+    if history != (enabled and (abi["major"], abi["minor"]) >= (1, 64)):
+        raise BuildError("MPEG-H history capability disagrees with FD reader or ABI")
+    if not enabled:
+        return
     if (abi["major"], abi["minor"]) < (1, 63):
         raise BuildError("MPEG-H FD requires ABI 1.63 or later")
     archive = metadata["materials"].get("ffmpeg")
@@ -114,6 +118,9 @@ def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
     seven = "ac4_asf_seven_channels" in metadata["features"]
     if seven != (enabled and (abi["major"], abi["minor"]) >= (1, 63)):
         raise BuildError("AC-4 seven-channel capability disagrees with ASF reader or ABI")
+    for feature in ("ac4_direct_objects", "ac4_oamd"):
+        if (feature in metadata["features"]) != (enabled and (abi["major"], abi["minor"]) >= (1, 64)):
+            raise BuildError(f"{feature} capability disagrees with ASF reader or ABI")
     if (abi["major"], abi["minor"]) < (1, 61):
         if enabled:
             raise BuildError("AC-4 ASF requires ABI 1.61 or later")

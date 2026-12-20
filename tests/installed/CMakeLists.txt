@@ -122,6 +122,12 @@ endif()
 if(DEFINED OOA_EXPECT_AC4_ASF)
     ooa_installed_pcm_host(ac4 "${OOA_EXPECT_AC4_ASF}")
     if(OOA_EXPECT_AC4_ASF)
+        if("scene_render" IN_LIST OOA_EXPECTED_FEATURES)
+            add_test(NAME ooa.installed_ac4_scene COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_scene.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+        endif()
+        add_test(NAME ooa.installed_ac4_objects COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_objects_host.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
         add_test(NAME ooa.installed_ac4_surround COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_surround_host.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
     endif()

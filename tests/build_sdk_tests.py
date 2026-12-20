@@ -494,7 +494,7 @@ with zipfile.ZipFile(source) as data:
                     self.assertIn("-DOOA_EXPECT_AC4_ASF=ON", consumer)
                     self.assertIn("-DOOA_EXPECT_MPEGH_FD=" + ("ON" if "mpegh_fd" in features else "OFF"), consumer)
                     self.assertEqual(report["features"], [*features, "ac4_asf", "ac4_asf_multichannel",
-                                                          "ac4_asf_seven_channels"])
+                                                          "ac4_asf_seven_channels", "ac4_direct_objects", "ac4_oamd"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -626,12 +626,12 @@ directory.mkdir()
                  component("oar", "OOA_OAR_PREFIX")]
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
-                             "decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd"),
+                             "decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent"),
                     "adm-read": (["libear", "adm", "zlib"], "adm_read;truehd_decode;dts_uhd_objects"),
                     "full": (["kissfft", "libear", "adm", "zlib", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural;"
                              "oamd_binaural;oamd_prepare;truehd_decode;truehd_render;truehd_isf;truehd_binaural;"
-                             "dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd")}
+                             "dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent")}
         passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "adm-read": {"OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
@@ -1206,7 +1206,11 @@ class PackageTests(unittest.TestCase):
                     "licenses": [notices + name for name in ("qmf-kissfft/COPYING", "qmf-kissfft/BSD-3-Clause",
                                                              "ffmpeg/COPYING.LGPLv2.1")]}
         sdk_package.check_mpegh_fd(metadata)
-        for changes in ({"abi": {"major": 1, "minor": 62}},
+        abi64 = {"major": 1, "minor": 64}
+        history = ["mpegh_fd", "mpegh_fd_dependent"]
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi64, "features": history})
+        for changes in ({"abi": abi64}, {"features": history}, {"features": history[1:], "abi": abi64},
+                        {"abi": {"major": 1, "minor": 62}},
                         {"materials": {**metadata["materials"], "ffmpeg": "c" * 64}},
                         {"licenses": metadata["licenses"][:-1]}, {"licenses": metadata["licenses"][1:]}):
             with self.subTest(changes=changes), self.assertRaises(build_sdk.BuildError):
@@ -1241,8 +1245,13 @@ class PackageTests(unittest.TestCase):
         abi63 = {"major": 1, "minor": 63}
         seven = [*surround, "ac4_asf_seven_channels"]
         sdk_package.check_ac4_asf({**metadata, "features": seven, "abi": abi63}, {})
+        abi64 = {"major": 1, "minor": 64}
+        objects = [*seven, "ac4_direct_objects", "ac4_oamd"]
+        sdk_package.check_ac4_asf({**metadata, "features": objects, "abi": abi64}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
                         {"abi": abi62}, {"features": surround},
+                        {"abi": abi64, "features": objects[:-1]}, {"abi": abi63, "features": objects},
+                        {"abi": abi64, "features": [*seven, "ac4_oamd"]},
                         {"abi": abi62, "features": seven}, {"abi": abi63, "features": surround},
                         {"features": ["ac4_asf_multichannel"], "abi": abi62},
                         {"dependencies": {"kissfft": dependencies["kissfft"]}},

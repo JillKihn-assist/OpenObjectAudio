@@ -94,12 +94,12 @@ CONFIG_COMPONENTS = {
 }
 CONFIG_FEATURES = {
     "core": ("truehd_decode", "dts_uhd_objects"),
-    "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "mpegh_fd"),
+    "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "mpegh_fd", "mpegh_fd_dependent"),
     "adm-read": ("adm_read", "truehd_decode", "dts_uhd_objects"),
     "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read",
              "scene_binaural", "oamd_binaural", "oamd_prepare",
              "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
-             "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "mpegh_fd"),
+             "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "mpegh_fd", "mpegh_fd_dependent"),
 }
 
 
@@ -787,7 +787,8 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     build_type = "Debug" if args.variant == "sanitize" else "Release"
     features = list(CONFIG_FEATURES[args.config])
     if args.with_ac4_asf:
-        features.extend(("ac4_asf", "ac4_asf_multichannel", "ac4_asf_seven_channels"))
+        features.extend(("ac4_asf", "ac4_asf_multichannel", "ac4_asf_seven_channels",
+                         "ac4_direct_objects", "ac4_oamd"))
     joc_signal = "joc" in features
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every, args.with_ac4_asf)
     needed = sorted({material for component in selected for material in component.materials})
@@ -1068,7 +1069,7 @@ def main(argv: list[str] | None = None) -> int:
                              help="enable experimental ACE in libooa and ooa_streams using KISS FFT "
                                   "and a local ETSI TS 103 491 V1.2.1 PDF")
         command.add_argument("--with-ac4-asf", action="store_true",
-                             help="enable mono, stereo, 5.0 and 5.1 AC-4 ASF in libooa and ooa_streams using KISS FFT "
+                             help="enable AC-4 ASF beds through 7.1 and direct dynamic objects using KISS FFT "
                                   "and the local ETSI TS 103 190-1 V1.4.1 ZIP")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],

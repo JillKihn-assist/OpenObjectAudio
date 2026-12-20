@@ -2,7 +2,7 @@
 
 `tools/build_sdk.py` 串联仓库已有的依赖脚本、第三方 CMake 配方与主 CMake 流程：构建固定依赖，配置并构建 libooa，运行 CTest，安装 SDK，再把安装目录迁移一次并在新位置执行独立消费测试。依赖脚本、补丁、固定版本与收据格式保持不变，本入口只负责编排、缓存与报告。
 
-完整构建和 read 构建中的 `ooa_streams` 与常规 CLI 使用同一个 FFmpeg 9.0.2 前缀，复用 DCA、E-AC-3、AAC 与容器解封装的相应组件。原生 DTS:X 高度处理由 OOA 完成。`OOA_BUILD_STREAMS=OFF` 可在直接配置 CMake 时关闭这些独立模块。默认 SDK 的安装内容保持原有边界，额外组件分别使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 或 `--component transport` 安装。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
+完整构建和 read 构建中的 `ooa_streams` 与常规 CLI 使用同一个 FFmpeg 9.0.2 前缀，复用 DCA、E-AC-3、AAC 与容器解封装的相应组件。原生 DTS:X 高度处理由 OOA 完成。`OOA_BUILD_STREAMS=OFF` 可在直接配置 CMake 时关闭这些独立模块。默认 SDK 的安装内容保持原有边界，额外组件分别使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 或 `--component transport` 安装。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-ac-3-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
 
 ## 配置
 
@@ -77,11 +77,11 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 `read` 与 `full` 复用同一套 [FFmpeg 9.0.2](../third_party/ffmpeg/README.md) 和双精度 KISS FFT。直接配置 CMake 时，启用码流组件并提供含 AAC 的 `OOA_FFMPEG_PREFIX` 与 `OOA_KISSFFT_PREFIX` 即可。安装测试通过 `OOA_EXPECT_MPEGH_FD` 分别核对 C 和 Python 宿主。SDK 打包时检查两份输入归档的来源记录及许可文件。
 
-[立体声主节目](formats/mpegh-main.md)在 ABI 1.63 起使用 `OOA_CAP_MPEGH_FD`。最小构建保留函数表和分包检查，能力报告中的 `mpegh_fd` 为假。
+[立体声主节目](formats/mpegh-main.md)在 ABI 1.63 起使用 `OOA_CAP_MPEGH_FD`。1.64 起支持 `OOA_CAP_MPEGH_FD_DEPENDENT`，`mpegh_fd_dependent` 与 `mpegh_fd` 同时启用。最小构建保留函数表和分包检查，能力报告中的 `mpegh_fd` 为假。
 
 ### AC-4 ASF
 
-四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。此开关只提供增益处理前的声道 PCM。A-JOC 信号重构、对象绑定和渲染仍待实现。
+四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。ABI 1.64 起，该选项同时编译 [Part 2 直接对象和 OAMD](formats/ac4-oamd.md)，对应 `ac4_direct_objects`、`ac4_oamd`。读取器交付增益处理前的 PCM 和所选更新。[扬声器渲染](formats/ac4-scene.md)还需启用 libear 的场景渲染路径。A-JOC 信号重构待实现。
 
 本地构建 `core` 只需 [KISS FFT 131.2.0 源码包](../third_party/kissfft/pinned.json)和 [ETSI TS 103 190-1 V1.4.1 电子附件 ZIP](../third_party/etsi/ac4-asf-pinned.json)。将两份材料保留在本机，使用前核对[附件声明](../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。已启用 ACE 或 JOC 时，ASF 复用同一个双精度 KISS FFT 前缀。
 
