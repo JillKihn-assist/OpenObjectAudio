@@ -16,7 +16,7 @@
 | [Direct Matrix](#direct-matrix) | DirectSpeakers 输入和输出，逐输入延迟、定时增益或预混 PCM |
 | [编码与解码矩阵链](#编码与解码矩阵链) | 编码和解码可各自分段，按轨道引用选择执行级数 |
 | [HOA](#静态-hoa-声场) | 按 pack 实例绑定静态分量，支持 SN3D、N3D 和 FuMa，可从多份同步 PCM 组合声场 |
-| DirectSpeakers | polar 位置与 bounds（含 screenEdgeLock），或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
+| DirectSpeakers | polar 或 [Cartesian 位置](#cartesian-坐标)，支持各轴范围与 screenEdgeLock；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
 
