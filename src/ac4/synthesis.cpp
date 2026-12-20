@@ -21,14 +21,24 @@ struct FreePlan {
     void operator()(kiss_fft_cfg plan) const noexcept { kiss_fft_free(plan); }
 };
 
-// §5.5.3 Table 186, alpha = 3. I0(pi*alpha) cancels in the cumulative
-// ratio. Each term of I0(x) follows from the last by (x/2)^2 / k^2.
-void make_window(std::span<double> rise) {
+// §5.5.3 Table 186. Fixed-size blocks at the base sampling frequency.
+double window_alpha(std::size_t n) {
+    switch (n) {
+    case 2048: case 1920: case 1536: return 3.;
+    case 1024: case 960: case 768: return 4.;
+    case 512: case 384: return 4.5;
+    default: throw std::invalid_argument("Unsupported AC-4 full block length");
+    }
+}
+
+// I0(pi*alpha) cancels in the cumulative ratio. Each term of I0(x)
+// follows from the last by (x/2)^2 / k^2.
+void make_window(std::span<double> rise, double alpha) {
     const double n = static_cast<double>(rise.size());
     double total = 0;
     for (std::size_t i = 0; i < rise.size(); ++i) {
         const double t = static_cast<double>(i) / n;
-        const double quarter_x2 = 9 * pi * pi * t * (1 - t);
+        const double quarter_x2 = alpha * alpha * pi * pi * t * (1 - t);
         double kernel = 1, term = 1;
         for (unsigned k = 1; term > std::numeric_limits<double>::epsilon() * kernel; ++k) {
             term *= quarter_x2 / (k * k);
@@ -48,21 +58,18 @@ struct Synthesis::State {
     std::vector<kiss_fft_cpx> input, output;
     std::vector<double> rise, overlap;
 
-    explicit State(std::size_t n)
+    State(std::size_t n, double alpha)
         : plan(kiss_fft_alloc(static_cast<int>(n / 2), 1, nullptr, nullptr)),
           phase(n / 2), input(n / 2), output(n / 2), rise(n), overlap(n) {
         if (!plan) throw std::bad_alloc();
         for (std::size_t i = 0; i < phase.size(); ++i)
             phase[i] = std::polar(1., pi * (static_cast<double>(i) + .125) / static_cast<double>(n));
-        make_window(rise);
+        make_window(rise, alpha);
     }
 };
 
-Synthesis::Synthesis(std::size_t frame_length) {
-    if (frame_length != 1536 && frame_length != 1920 && frame_length != 2048)
-        throw std::invalid_argument("Unsupported AC-4 long block length");
-    state_ = std::make_unique<State>(frame_length);
-}
+Synthesis::Synthesis(std::size_t frame_length)
+    : state_(std::make_unique<State>(frame_length, window_alpha(frame_length))) {}
 Synthesis::~Synthesis() = default;
 Synthesis::Synthesis(Synthesis&&) noexcept = default;
 Synthesis& Synthesis::operator=(Synthesis&&) noexcept = default;

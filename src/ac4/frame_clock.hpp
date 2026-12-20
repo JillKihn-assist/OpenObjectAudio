@@ -2,8 +2,17 @@
 #pragma once
 
 #include <ooa/ac4_probe.hpp>
+#include <array>
 
 namespace ooa::ac4 {
+
+// TS 103 190-1 Tables 83 and 84, base-rate transform before resampling.
+constexpr unsigned internal_samples(unsigned index) noexcept {
+    constexpr std::array<unsigned, 14> lengths{
+        1920, 1920, 2048, 1536, 1536, 960, 960, 1024, 768, 768, 512, 384, 384, 2048
+    };
+    return index < lengths.size() ? lengths[index] : 0;
+}
 
 // ETSI TS 103 190-2 §5.11 Table 47. Advance once per complete sync
 // frame, before any presentation-specific rate conversion. The phase

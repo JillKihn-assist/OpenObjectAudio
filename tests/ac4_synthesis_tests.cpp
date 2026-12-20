@@ -26,7 +26,8 @@ std::vector<double> window(unsigned n) {
     double sum = 0;
     for (unsigned i = 0; i <= n; ++i) {
         const double r = 2. * i / n - 1.;
-        const double x = 3 * pi * std::sqrt(1 - r * r);
+        const double alpha = n < 768 ? 4.5 : n < 1536 ? 4. : 3.;
+        const double x = alpha * pi * std::sqrt(1 - r * r);
         for (unsigned j = 0; j < 32; ++j)
             sum += std::exp(x * std::cos(pi * (j + .5) / 32));
         w[i] = sum;
@@ -104,13 +105,13 @@ void impulses(unsigned n, std::span<const double> w) {
 } // namespace
 
 int main() try {
-    for (const unsigned n : {1536u, 1920u, 2048u}) {
+    for (const unsigned n : {384u, 512u, 768u, 960u, 1024u, 1536u, 1920u, 2048u}) {
         const auto w = window(n);
         tones(n, w);
         impulses(n, w);
     }
     try {
-        Synthesis short_block(1024);
+        Synthesis short_block(480);
         throw std::runtime_error("Unexpected partial block support");
     } catch (const std::invalid_argument&) {}
     return 0;

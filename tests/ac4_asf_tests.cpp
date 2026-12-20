@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -18,13 +19,21 @@ void check(bool ok, const char* expression, int line) {
 }
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-AsfSpectrum decode(Bytes data, unsigned index = 13, unsigned rate = 48000) {
-    return decode_mono_asf({.sample_rate = rate, .frame_rate_index = index},
-                           {.sample_rate = rate, .channel_mode = 0}, data);
+AsfSpectrum decode(Bytes data, unsigned index = 13, unsigned rate = 48000, unsigned mode = 0) {
+    return decode_asf({.sample_rate = rate, .frame_rate_index = index},
+                      {.sample_rate = rate, .channel_mode = mode}, data);
+}
+
+std::vector<std::uint8_t> pack(std::string_view binary) {
+    std::vector<std::uint8_t> bytes((binary.size() + 7) / 8);
+    for (std::size_t i = 0; i < binary.size(); ++i)
+        if (binary[i] == '1') bytes[i / 8] |= 0x80 >> (i % 8);
+    return bytes;
 }
 
 void reject(const AsfSpectrum& result) {
-    CHECK(!result.error.empty() && result.lines.empty() && !result.consumed_bits);
+    CHECK(!result.error.empty() && !result.consumed_bits);
+    CHECK(result.lines[0].empty() && result.lines[1].empty());
 }
 
 void mono() {
@@ -35,14 +44,110 @@ void mono() {
         const auto word = static_cast<std::uint8_t>(sign < 0 ? 9 : 14);
         const std::uint8_t data[]{0x28, 0x83, 0xc4, word, 0xc2, 0x00, 0xff};
         const auto s = decode(data);
-        CHECK(s.error.empty() && s.consumed_bits == 42 && s.max_sfb == 17);
-        CHECK(s.lines.size() == 2048 && s.lines[85] == 256 * sign);
-        CHECK(std::count(s.lines.begin(), s.lines.end(), 0.) == 2047);
+        CHECK(s.error.empty() && s.consumed_bits == 42 && s.max_sfb[0] == 17);
+        CHECK(s.lines[1].empty());
+        CHECK(s.lines[0].size() == 2048 && s.lines[0][85] == 256 * sign);
+        CHECK(std::count(s.lines[0].begin(), s.lines[0].end(), 0.) == 2047);
     }
     constexpr std::uint8_t silence[]{0x20, 0x00, 0x00};
     const auto s = decode(silence, 3);
-    CHECK(s.error.empty() && s.consumed_bits == 18 && s.max_sfb == 0);
-    CHECK(s.lines.size() == 1536 && std::count(s.lines.begin(), s.lines.end(), 0.) == 1536);
+    CHECK(s.error.empty() && s.consumed_bits == 18 && s.max_sfb[0] == 0);
+    CHECK(s.lines[0].size() == 1536 && std::count(s.lines[0].begin(), s.lines[0].end(), 0.) == 1536);
+}
+
+void stereo() {
+    // Two independent long-window headers, two bands on the left and one
+    // on the right. Book 1 (0,±1,0,0) at reference scales 108 and 104.
+    const std::string headers = "000" "01000010" "01000001";
+    const std::string left = "000100001" "01110" "01001" "01101100" "1" "0";
+    const std::string right = "000100000" "01001" "01101000" "0";
+    const auto pair = [](Bytes data) { return decode(data, 13, 48000, 1); };
+    const auto independent = pair(pack(headers + left + right));
+    CHECK(independent.error.empty() && independent.consumed_bits == 71);
+    CHECK(independent.max_sfb[0] == 2 && independent.max_sfb[1] == 1);
+    const auto& [l, r] = independent.lines;
+    CHECK(l.size() == 2048 && l[1] == 4 && l[5] == -4 && std::count(l.begin(), l.end(), 0.) == 2046);
+    CHECK(r.size() == 2048 && r[1] == -2 && std::count(r.begin(), r.end(), 0.) == 2047);
+
+    // Common header. Each band has (I0,I1)=(4,-2) on its second line.
+    const std::string common = "001" "1000101";
+    const std::string tracks =
+        "000100100" "0111001110011100111001110" "01101100" "1111" "0"
+        "000100100" "0100101001010010100101001" "01101000" "1111" "0";
+    struct Case {
+        const char* params;
+        std::array<double, 5> left, right;
+    };
+    const Case cases[]{
+        {"00", {4, 4, 4, 4, 4}, {-2, -2, -2, -2, -2}},
+        {"01" "10100", {2, 4, 2, 4, 4}, {6, -2, 6, -2, -2}},
+        {"10", {2, 2, 2, 2, 2}, {6, 6, 6, 6, 6}},
+        // Full SAP. Pair deltas +2, -3, +1 give alpha = 2, -1, 0.
+        {"111" "0101" "0010" "0100", {2.8, 2.8, 1.6, 1.6, 2}, {5.2, 5.2, 6.4, 6.4, 6}},
+        // Mask 101. The skipped pair resets the last predictor to zero.
+        {"110" "101" "0101" "0010", {2.8, 2.8, 4, 4, 0.8}, {5.2, 5.2, -2, -2, 7.2}},
+    };
+    for (const auto& c : cases) {
+        const auto binary = common + c.params + tracks;
+        const auto data = pack(binary);
+        const auto s = pair(data);
+        CHECK(s.error.empty() && s.consumed_bits == binary.size());
+        for (unsigned ch = 0; ch < 2; ++ch) {
+            const auto& lines = s.lines[ch];
+            CHECK(s.max_sfb[ch] == 5 && lines.size() == 2048);
+            CHECK(std::count(lines.begin(), lines.end(), 0.) == 2043);
+            const auto& expected = ch == 0 ? c.left : c.right;
+            for (unsigned b = 0; b < 5; ++b) CHECK(std::abs(lines[b * 4 + 1] - expected[b]) < 1e-13);
+        }
+        for (std::size_t n = 0; n < data.size(); ++n) reject(pair(Bytes(data).first(n)));
+    }
+
+    // A-SPX, right SSF, partial transform or noise fill.
+    for (const auto bit : {0u, 1u, 11u, 12u, 70u}) {
+        auto bad = headers + left + right;
+        bad[bit] = bad[bit] == '0' ? '1' : '0';
+        reject(pair(pack(bad)));
+    }
+    reject(pair(pack(headers + left + "1100" + right.substr(4)))); // Reserved right codebook.
+}
+
+void high_frame_rates() {
+    // Tables B.5–B.6. Skip all but the highest band, using the escaped
+    // section length and the one-band section for the chosen transform.
+    struct Case {
+        unsigned index, length, bands, start;
+        const char* sections;
+    };
+    constexpr auto a = "0000" "11111" "10000" "0001" "00000"; // 48 + 1
+    constexpr auto b = "0000" "11111" "01010" "0001" "00000"; // 42 + 1
+    constexpr auto c = "0000" "111111111111" "110" "0001" "000"; // 35 + 1
+    constexpr auto d = "0000" "111111111111" "011" "0001" "000"; // 32 + 1
+    const Case cases[]{
+        {5, 960, 49, 928, a}, {6, 960, 49, 928, a}, {7, 1024, 49, 928, a},
+        {8, 768, 43, 736, b}, {9, 768, 43, 736, b}, {10, 512, 36, 460, c},
+        {11, 384, 33, 364, d}, {12, 384, 33, 364, d},
+    };
+    for (auto [index, length, bands, start, sections] : cases) {
+        // M/S at the two endpoints of the last band. I0 = (+0.5,-0.5),
+        // I1 = (-1,0). Book 1 uses a single '1' for each zero quad.
+        const std::string header = length <= 512 ? "00110" : "00111";
+        const auto quads = (length - start) / 4;
+        const auto tracks = std::string(sections) + "01111" + std::string(quads - 2, '1') + "01011" "011000000"
+                          + sections + "01000" + std::string(quads - 1, '1') + "011001000";
+        const auto bits = header + std::bitset<6>(bands).to_string() + "10" + tracks;
+        const auto pair = [index](const std::string& input) { return decode(pack(input), index, 48000, 1); };
+        const auto s = pair(bits);
+        CHECK(s.error.empty() && s.consumed_bits == bits.size());
+        for (unsigned ch = 0; ch < 2; ++ch) {
+            const auto& lines = s.lines[ch];
+            CHECK(s.max_sfb[ch] == bands && lines.size() == length);
+            CHECK(lines[start] == (ch == 0 ? -0.5 : 1.5) && lines.back() == -0.5);
+            CHECK(std::count(lines.begin(), lines.end(), 0.) == length - 2);
+        }
+        reject(pair(header + std::bitset<6>(bands + 1).to_string() + "10" + tracks));
+        reject(pair("00101" + bits.substr(5))); // Partial blocks.
+        if (length <= 512) reject(pair("00111" + bits.substr(5))); // Reserved transform.
+    }
 }
 
 void codebooks() {
@@ -60,13 +165,13 @@ void codebooks() {
         11, -8, 0, 1,  -12, 6, 1, 0,   -16, 8191, 0, -4};
     constexpr int scale[]{102, 106, 104, 105, 104, 100, 160, 100, 102, 102, 102};
     const auto s = decode(data, 2);
-    CHECK(s.error.empty() && s.consumed_bits == 378 && s.max_sfb == 11 && s.lines.size() == 2048);
+    CHECK(s.error.empty() && s.consumed_bits == 378 && s.max_sfb[0] == 11 && s.lines[0].size() == 2048);
     for (unsigned i = 0; i < std::size(q); ++i) {
         const double expected = std::copysign(std::pow(std::abs(q[i]), 4. / 3.), q[i])
                               * std::pow(2., (scale[i / 4] - 100) / 4.);
-        CHECK(std::abs(expected - s.lines[i]) <= std::abs(expected) * 1e-13);
+        CHECK(std::abs(expected - s.lines[0][i]) <= std::abs(expected) * 1e-13);
     }
-    CHECK(std::count(s.lines.begin() + std::size(q), s.lines.end(), 0.) == 2048 - std::size(q));
+    CHECK(std::count(s.lines[0].begin() + std::size(q), s.lines[0].end(), 0.) == 2048 - std::size(q));
     for (unsigned n = 0; n < std::size(data); ++n) reject(decode(Bytes(data).first(n)));
 }
 
@@ -82,9 +187,9 @@ void band_limits() {
         {b, 1, 48000, 1920, 61}, {c, 2, 48000, 2048, 63}, {c, 13, 44100, 2048, 63}};
     for (auto [bytes, index, rate, length, bands] : cases) {
         const auto s = decode(bytes, index, rate);
-        CHECK(s.error.empty() && s.consumed_bits == 61 && s.max_sfb == bands);
-        CHECK(s.lines.size() == length && s.lines.back() == -0.5);
-        CHECK(std::count(s.lines.begin(), s.lines.end(), 0.) == length - 1);
+        CHECK(s.error.empty() && s.consumed_bits == 61 && s.max_sfb[0] == bands);
+        CHECK(s.lines[0].size() == length && s.lines[0].back() == -0.5);
+        CHECK(std::count(s.lines[0].begin(), s.lines[0].end(), 0.) == length - 1);
     }
     reject(decode(c, 1));
     reject(decode(b, 3));
@@ -93,9 +198,9 @@ void band_limits() {
     // consumes a scale difference (+4) relative to the first active band.
     constexpr std::uint8_t gaps[]{0x23, 0x08, 0x00, 0x02, 0x10, 0x00, 0x82, 0xea, 0x59, 0x05, 0x00};
     const auto s = decode(gaps);
-    CHECK(s.error.empty() && s.consumed_bits == 81 && s.max_sfb == 6);
-    CHECK(s.lines[9] == 1 && s.lines[21] == -2);
-    CHECK(std::count(s.lines.begin(), s.lines.end(), 0.) == 2046);
+    CHECK(s.error.empty() && s.consumed_bits == 81 && s.max_sfb[0] == 6);
+    CHECK(s.lines[0][9] == 1 && s.lines[0][21] == -2);
+    CHECK(std::count(s.lines[0].begin(), s.lines[0].end(), 0.) == 2046);
 }
 
 void invalid_data() {
@@ -113,16 +218,20 @@ void invalid_data() {
     };
     for (const auto& data : invalid) reject(decode(data));
     constexpr std::uint8_t mono[]{0x20, 0, 0};
-    reject(decode(mono, 7));
+    reject(decode(mono, 14));
     const Ac4Frame frame{.sample_rate = 48000, .frame_rate_index = 13};
-    reject(decode_mono_asf(frame, {.sample_rate = 48000, .channel_mode = 1}, mono));
-    reject(decode_mono_asf(frame, {.sample_rate = 96000, .channel_mode = 0}, mono));
-    reject(decode_mono_asf(frame, {.hsf_substream = 1, .sample_rate = 48000, .channel_mode = 0}, mono));
+    reject(decode_asf(frame, {.sample_rate = 48000, .channel_mode = 2}, mono));
+    reject(decode_asf(frame, {.sample_rate = 48000, .substream_version = 1, .channel_mode = 1}, mono));
+    reject(decode_asf(frame, {.sample_rate = 48000}, mono));
+    reject(decode_asf(frame, {.sample_rate = 96000, .channel_mode = 0}, mono));
+    reject(decode_asf(frame, {.hsf_substream = 1, .sample_rate = 48000, .channel_mode = 0}, mono));
 }
 } // namespace
 
 int main() try {
     mono();
+    stereo();
+    high_frame_rates();
     codebooks();
     band_limits();
     invalid_data();

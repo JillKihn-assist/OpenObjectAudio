@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/ac4_probe.hpp>
 
-#include <ooa/bit_reader.hpp>
+#include "fields.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,20 +23,7 @@ bool valid_crc(std::span<const std::uint8_t> protected_bytes) noexcept {
     return remainder == 0;
 }
 
-// §4.2.2. On continuation the next digit starts after all shorter encodings.
-bool variable_bits(BitReader& bits, unsigned width, unsigned bias, unsigned& result) noexcept {
-    std::uint64_t value{}, group{};
-    while (bits.read(width + 1, group)) {
-        value += group >> 1;
-        if (value > std::numeric_limits<unsigned>::max() - bias) return false;
-        if ((group & 1) == 0) {
-            result = static_cast<unsigned>(value) + bias;
-            return true;
-        }
-        value = (value + 1) << width;
-    }
-    return false;
-}
+using ac4::variable_bits;
 
 // Tables 83 and 84. Index 13 advances by 2048 base samples at either frequency.
 struct Rate { unsigned num, den; };

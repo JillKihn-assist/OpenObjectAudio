@@ -2,7 +2,7 @@
 #include "stream_inspection.hpp"
 #include "../src/ac4/mp4.hpp"
 #ifdef OOA_HAVE_AC4_ASF
-#include "../src/ac4/mono_decoder.hpp"
+#include "../src/ac4/asf_decoder.hpp"
 #endif
 #include "../src/mpegh/mp4.hpp"
 #include <ooa/dts_access_unit.hpp>
@@ -44,6 +44,7 @@
 #include <iomanip>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -1221,12 +1222,23 @@ void write_pcm(std::FILE* output, std::span<float> samples) {
 #ifdef OOA_HAVE_AC4_ASF
 void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output,
                 std::uint64_t preroll, std::ostream& summary) {
-    ac4::MonoDecoder decoder;
-    std::array<float, ac4::MonoDecoder::samples> pcm;
-    std::uint64_t units{};
+    ac4::AsfDecoder decoder;
+    std::uint64_t units{}, frames{};
+    double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
+    const auto emit = [&](std::vector<float> pcm) {
+        // The first converted interval is ready one input frame later.
+        // Count output units, including the last one returned at EOF.
+        if (pcm.empty()) return;
+        if (++units <= preroll) return;
+        frames += pcm.size() / decoder.channels();
+        write_pcm(output, pcm);
+    };
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset) {
-        if (const auto error = decoder.decode(info, data, pcm); !error.empty()) fail(offset, error);
-        if (units++ >= preroll) write_pcm(output, pcm);
+        auto result = decoder.decode(info, data);
+        if (!result.error.empty()) fail(offset, result.error);
+        min_level = std::min(min_level, result.input_dialnorm_dbfs);
+        max_level = std::max(max_level, result.input_dialnorm_dbfs);
+        emit(std::move(result.pcm));
     };
     if (stream) {
         visit_movie(path, *stream, true, ac4::read_mp4, &ac4::Mp4Summary::ac4,
@@ -1246,10 +1258,17 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
             input.advance(info.consumed_bytes);
         }
     }
-    if (units <= preroll) throw std::runtime_error("preroll leaves no audio to decode");
-    summary << R"({"profile":"ac4_mono_asf","stage":"imdct","channels":1,"speaker":"C","sample_rate":)"
-            << decoder.sample_rate() << R"(,"preroll":)" << preroll << R"(,"access_units":)" << units - preroll
-            << R"(,"frames":)" << (units - preroll) * pcm.size() << "}\n";
+    emit(decoder.finish());
+    if (!frames) throw std::runtime_error("preroll leaves no audio to decode");
+    if (decoder.channels() == 1)
+        summary << R"({"profile":"ac4_mono_asf","channels":1,"speaker":"C")";
+    else
+        summary << R"({"profile":"ac4_stereo_asf","channels":2,"speakers":["L","R"])";
+    summary << R"(,"stage":)" << (decoder.frame_rate_index() == 13 ? R"("imdct")" : R"("resampled_imdct")")
+            << R"(,"frame_rate_index":)" << decoder.frame_rate_index()
+            << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
+            << R"(,"sample_rate":)" << decoder.sample_rate() << R"(,"preroll":)" << preroll
+            << R"(,"access_units":)" << units - preroll << R"(,"frames":)" << frames << "}\n";
 }
 #endif
 
@@ -1587,7 +1606,7 @@ constexpr const char* usage =
     "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
 #ifdef OOA_HAVE_AC4_ASF
     "ooa_streams decode ac4-asf INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK]\n"
-    "    Part 1 mono, fixed long windows, rate index 13. IMDCT output before metadata processing.\n"
+    "    Part 1 mono or stereo, full-frame transforms. Interleaved PCM before metadata processing.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"

@@ -85,8 +85,9 @@ python3 -B tools/extract_ac4_asf.py "$archive" build/ac4-tables
 cmake -S . -B build/asf -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
   -DOOA_BUILD_STREAMS=ON -DOOA_KISSFFT_PREFIX=/tmp/ooa-kissfft \
   -DOOA_AC4_ASF_TABLES_DIR="$PWD/build/ac4-tables" -DOOA_AC4_ASF_ARCHIVE="$archive"
-cmake --build build/asf --target ooa_streams ooa_ac4_probe_tests ooa_ac4_asf_tests ooa_ac4_synthesis_tests
+cmake --build build/asf --target ooa_streams ooa_ac4_probe_tests ooa_ac4_asf_tests \
+  ooa_ac4_synthesis_tests ooa_ac4_resampler_tests
 ctest --test-dir build/asf --output-on-failure -R '^ooa\.ac4_'
 ```
 
-[`tests/ac4_asf_tables.py`](../../tests/ac4_asf_tables.py) 直接编译固定附件的数组，将 1,362 个码字输入生成树，核对解出的索引和位数。`stream-tools` 安装组件保留 `share/OOAStreams/ac4-asf/ooa-ac4-asf.json` 和 KISS FFT 许可。[单声道解码范围](../../docs/formats/ac4.md#单声道-asf-解码)
+[`tests/ac4_asf_tables.py`](../../tests/ac4_asf_tables.py) 直接编译固定附件的数组，将 1,362 个码字输入生成树，核对解出的索引和位数。`stream-tools` 安装组件保留 `share/OOAStreams/ac4-asf/ooa-ac4-asf.json` 和 KISS FFT 许可。[单声道与立体声解码范围](../../docs/formats/ac4.md#单声道与立体声-asf-解码)

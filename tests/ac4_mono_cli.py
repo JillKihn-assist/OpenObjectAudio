@@ -14,7 +14,8 @@ from ac4_mp4 import bits, movie
 N = 2048
 
 
-def frame(seq, sign, rate=48000, *, independent=True, speech=False, compat=0, metadata=b'\xb8\x01\x00'):
+def frame(seq, sign, rate=48000, *, independent=True, speech=False, compat=0,
+          metadata=b'\xb8\x01\x00', content=None):
     # Long SIMPLE/ASF. Bands 0..15 are empty. Book 1 codes (0, ±1, 0, 0)
     # then the zero quad in band 16, bins 84 to 91. Scale factor 132.
     symbol = {1: (0b01110, 5), -1: (0b01001, 5), 0: (1, 1)}[sign]
@@ -25,7 +26,10 @@ def frame(seq, sign, rate=48000, *, independent=True, speech=False, compat=0, me
               (int(independent), 1), (1, 1), (0, 1), (1, 1), (0, 1), (compat, 3), (0, 12)]
     if rate == 48000:
         header.append((0, 1))
-    header.extend([(0, 2), (int(independent), 1), (0, 4), (1, 2), (1, 1), (len(payload), 11)])
+    header.extend([(0, 1), (int(content is not None), 1)])
+    if content is not None:
+        header.extend([(content, 3), (0, 1)])
+    header.extend([(int(independent), 1), (0, 4), (1, 2), (1, 1), (len(payload), 11)])
     raw = bits(header) + payload
     return b'\xac\x40' + struct.pack('>H', len(raw)) + raw
 
@@ -99,6 +103,29 @@ class Mono(unittest.TestCase):
                      first + frame(3, 1, 44100), first + frame(3, 1, speech=True), first + splice[:-1]):
             self.run_file(data, reject=True)
         self.run_file(first, '--preroll', '1', reject=True)
+
+    def test_metadata_scope(self):
+        # Only an associated mono signal carries pan_associated.
+        assoc = bits([(96, 7), (0, 4), (128, 8), (0, 2), (2, 7), (0, 4)])
+        for content in (2, 3, 5):
+            good = frame(1, 1, content=content, compat=2, metadata=assoc)
+            report, pcm = self.run_file(good)
+            self.assertEqual(report['input_dialnorm_dbfs'], {'min': -24, 'max': -24})
+            self.assertEqual(pcm, self.run_file(frame(1, 1))[1])
+            short = frame(1, 1, content=content, compat=2, metadata=assoc[:-1])
+            self.run_file(short + frame(2, 1), reject=True)
+        # Loudness extension, DC flag, dialogue gain and pan, C classifier,
+        # event probability, then DRC and dialogue enhancement flags.
+        fields = [(87, 7), (3, 2), (0, 6), (0, 10), (1, 1), (4, 5), (15, 4),
+                  (3, 2), (1, 1), (0, 2), (1, 1), (55, 8), (7, 3), (1, 1), (3, 4)]
+        metadata = bits(fields + [(2, 7), (0, 4)])
+        second = frame(2, -1, content=4, metadata=metadata)
+        summary, pcm = self.run_file(frame(1, 1) + second, '--preroll', '1')
+        self.assertEqual(summary['input_dialnorm_dbfs'], {'min': -23, 'max': -21.75})
+        self.assertEqual(pcm, self.run_file(frame(1, 1) + frame(2, -1), '--preroll', '1')[1])
+        for size in (0, 1, 127):
+            bad = bits(fields + [(size, 7), (0, 4)])
+            self.run_file(frame(1, 1, content=4, metadata=bad), reject=True)
 
 
 if __name__ == '__main__':
