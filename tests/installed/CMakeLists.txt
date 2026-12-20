@@ -224,6 +224,8 @@ if(OOA_EXPECTED_FEATURES)
             "${CMAKE_CURRENT_SOURCE_DIR}/../adm_matrix_chain.py" ${sxml_args})
         add_test(NAME ooa.installed_adm_matrix_dynamic COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../adm_matrix_dynamic.py" ${sxml_args})
+        add_test(NAME ooa.installed_adm_matrix_controls COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../adm_matrix_controls.py" ${sxml_args})
         if("scene_render" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_adm_allocentric COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/../adm_allocentric.py" ${sxml_args})

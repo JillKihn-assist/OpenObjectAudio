@@ -335,6 +335,86 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual((error.exception.operation, error.exception.status_name),
                          ("adm_matrix_bus_block", "abi_mismatch"))
 
+    def test_adm_matrix_controls_capability_and_legacy(self):
+        from fixtures import adm_matrix as mx
+
+        enabled = self.library.abi >= (1, 58) and self.library.can_read_adm_matrix_dynamic()
+        self.assertEqual(self.library.can_read_adm_matrix_controls(), enabled)
+        self.assertEqual(self.library.capability_report()["adm_matrix_controls"], enabled)
+        if not self.library.can_read_adm_matrix_dynamic():
+            return
+        with patch.object(self.library, "abi", (1, 57)):
+            with self.library.adm_reader(mx.wave(mx.document()), matrix_variables=None) as reader:
+                self.assertEqual(reader.metadata.bindings[0].matrix_terms[1].gain, .5)
+            readers = (
+                lambda: self.library.adm_reader(b"", matrix_variables={}),
+                lambda: self.library.adm_multi_reader({}, matrix_variables={"gain": 1}),
+                lambda: self.library.adm_serial_reader(sample_rate=48000, channels=6, matrix_variables={}),
+            )
+            for open_reader in readers:
+                with self.assertRaises(ooa.CapabilityError) as missing:
+                    open_reader()
+                self.assertEqual(missing.exception.feature, "adm_matrix_controls")
+
+    def test_adm_matrix_controls_across_readers(self):
+        from fixtures import adm_matrix as mx
+
+        if not self.library.can_read_adm_matrix_controls():
+            self.skipTest("ADM matrix controls require ABI 1.58")
+        scene = mx.document()
+        left, right = (scene.find(f"audioChannelFormat[@audioChannelFormatID='{channel}']"
+                                  f"/audioBlockFormat/matrix/coefficient[.='{mx.INPUTS[2]}']") for channel in mx.MATRIX)
+        left.set("phase", "180")
+        source = mx.wave(scene)
+        with self.assertRaises(ooa.Error) as error:
+            self.library.adm_reader(source)
+        self.assertEqual(error.exception.status_name, "unsupported")
+        with self.library.adm_reader(source, matrix_variables={}) as reader:
+            self.assertEqual(reader.metadata.bindings[0].matrix_terms[1].gain, -.5)
+        with self.assertRaises(ooa.Error) as error:
+            self.library.adm_reader(source, xml_carrier="sxml", matrix_variables={})
+        self.assertEqual((error.exception.status_name, error.exception.diagnostic["stage"]), ("unsupported", "container"))
+
+        left.attrib = dict(gainVar="G", phaseVar="turn", delayVar="dt")
+        right.attrib = dict(gainVar="-g", delayVar="DT")
+        # Both delays convert to the same binary64 value. Only DT is exactly 1.5 samples.
+        values = {"G": .25, "g": .75, "turn": 180, "dt": "0.0312500000000000001", "DT": "0.03125"}
+
+        def check(reader):
+            terms = [b.matrix_terms[1] for b in reader.metadata.bindings]
+            self.assertEqual([(t.coefficient_gain, t.delay_samples) for t in terms], [(-.25, 2), (-.75, 1)])
+
+        with self.library.adm_reader(mx.wave(scene), xml_carrier="axml", matrix_variables=values) as reader:
+            check(reader)
+        with self.library.adm_multi_reader(mx.split_scenes(scene), matrix_variables=values) as reader:
+            check(reader)
+        for transports in ({"TP_0001": mx.TRACKS}, mx.TRANSPORTS):
+            layout = {key: len(tracks) for key, tracks in transports.items()}
+            options = dict(transports=layout) if len(layout) > 1 else dict(channels=6)
+            bindings = values.copy()
+            with self.library.adm_serial_reader(sample_rate=48000, matrix_variables=bindings, **options) as reader:
+                bindings.clear()
+                document = mx.serial(transports, scene=scene)
+                reader.push(document)
+                check(reader)
+                reader.reset()
+                reader.push(document)
+                check(reader)
+
+    def test_adm_matrix_controls_argument_errors(self):
+        if not self.library.can_read_adm_matrix_controls():
+            self.skipTest("ADM matrix controls require ABI 1.58")
+        for kind, cases in ((TypeError, ([], {1: 2}, {"g": True}, {"g": 1j})),
+                            (ValueError, ({"": 1}, {"+g": 1}, {"-g": 1}, {"g\0": 1}, {"g": "1\0"},
+                                          {"g": math.nan}, {"g": math.inf}))):
+            for variables in cases:
+                with self.subTest(variables=variables), self.assertRaises(kind):
+                    self.library.adm_serial_reader(sample_rate=48000, channels=6, matrix_variables=variables)
+        # Python float() accepts underscores. The XML number grammar rejects them.
+        with self.assertRaises(ooa.Error) as error:
+            self.library.adm_serial_reader(sample_rate=48000, channels=6, matrix_variables={"g": "1_0"})
+        self.assertEqual(error.exception.status_name, "invalid_argument")
+
     def test_truehd_table_matches_capabilities(self):
         # ABI 1.7 config through layout, fourth presentation. Check the raw
         # table entries without requiring a high-level TrueHD wrapper.

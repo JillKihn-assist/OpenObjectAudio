@@ -15,6 +15,7 @@ import ctypes as C
 from contextlib import closing
 from dataclasses import dataclass, field
 from fractions import Fraction
+from numbers import Real
 import os
 from pathlib import Path
 import sys
@@ -29,6 +30,7 @@ STAGES = ["container", "xml", "binding", "timeline", "reader"]
 XML_CARRIER_FLAGS = {"axml": 2, "bxml": 4, "sxml": 8}
 SELECT_TRANSPORT = 16
 MULTI_TRANSPORT = 32
+MATRIX_CONTROLS = 64
 SERIAL_TYPES = ("header", "full", "intermediate", "divided", "all")
 SERIAL_REFERENCES = ("total", "local")
 SERIAL_CHANGES = ("added", "changed", "extended", "expired")
@@ -57,16 +59,22 @@ class TransportPcm(C.Structure):
                 ("frame_count", U32)]
 
 
+class MatrixVariable(C.Structure):
+    _fields_ = [("name", C.c_char_p), ("value", C.c_char_p)]
+
+
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("programme_id", C.c_char_p), ("epoch", U64),
                 ("limits", P), ("complementary_objects", C.POINTER(C.c_char_p)),
-                ("complementary_object_count", U32), ("complementary_reserved", U32), ("transport_id", C.c_char_p)]
+                ("complementary_object_count", U32), ("complementary_reserved", U32), ("transport_id", C.c_char_p),
+                ("matrix_variables", C.POINTER(MatrixVariable)), ("matrix_variable_count", U32)]
 
 
 class SerialConfig(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("sample_rate", U32), ("channels", U32),
                 ("programme_id", C.c_char_p), ("transport_id", C.c_char_p), ("epoch", U64), ("limits", P),
-                ("transports", C.POINTER(TransportLayout)), ("transport_count", U32)]
+                ("transports", C.POINTER(TransportLayout)), ("transport_count", U32),
+                ("matrix_variables", C.POINTER(MatrixVariable)), ("matrix_variable_count", U32)]
 
 
 class SerialView(C.Structure):
@@ -438,6 +446,32 @@ def _identifier(name: str, value: str) -> bytes:
     return value.encode("utf-8")
 
 
+def _matrix_controls(library, config, variables):
+    if variables is None:
+        return
+    if not library.can_read_adm_matrix_controls():
+        raise CapabilityError("adm_matrix_controls")
+    if not isinstance(variables, Mapping):
+        raise TypeError("matrix_variables must be a mapping keyed by variable name")
+    config.required_flags |= MATRIX_CONTROLS
+    entries = []
+    for name, value in variables.items():
+        key = _identifier("matrix variable name", name)
+        if not key or key.startswith((b"+", b"-")):
+            raise ValueError("matrix variable names must be nonempty and cannot start with '+' or '-'")
+        if not isinstance(value, str):
+            if isinstance(value, bool) or not isinstance(value, Real):
+                raise TypeError("matrix variable values must be real numbers or decimal strings")
+            if not -sys.float_info.max <= value <= sys.float_info.max:
+                raise ValueError("matrix variable values must be finite")
+            value = str(int(value)) if isinstance(value, int) else repr(float(value))
+        # libooa parses decimal delays exactly, including half-sample ties.
+        entries.append(MatrixVariable(key, _identifier("matrix variable value", value)))
+    if entries:
+        config.matrix_variable_count = unsigned("matrix_variable_count", len(entries), 32)
+        config.matrix_variables = (MatrixVariable * len(entries))(*entries)
+
+
 def _transport_map(mapping):
     if not isinstance(mapping, Mapping):
         raise TypeError("expected a mapping keyed by transport ID")
@@ -469,11 +503,16 @@ class AdmReader:
     With both static and serial ADM, the default is the static presentation.
     Set xml_carrier to "axml", "bxml" or "sxml" to require that chunk (ABI 1.51).
     Set transport_id to select an SXML mapping from Library.adm_transports() (ABI 1.52).
+    With ABI 1.58, matrix_variables={} enables phase in multiples of 180 degrees.
+    Map case-sensitive names to linear gains, degrees or milliseconds for gainVar,
+    phaseVar or delayVar. Decimal strings preserve exact delays. None keeps the
+    original matrix behaviour.
     """
 
     def __init__(self, library, source, *, programme: Optional[str] = None, epoch: int = 0,
                  complementary_objects: Tuple[str, ...] = (), xml_carrier: Optional[str] = None,
-                 transport_id: Optional[str] = None, _multi: bool = False):
+                 transport_id: Optional[str] = None, matrix_variables: Mapping[str, float | str] | None = None,
+                 _multi: bool = False):
         if _multi:
             if not library.can_read_adm_multi_transport():
                 raise CapabilityError("adm_multi_transport")
@@ -509,6 +548,7 @@ class AdmReader:
             library._entry("adm_complementary_group")
             config.complementary_object_count = len(chosen)
             config.complementary_objects = (C.c_char_p * len(chosen))(*chosen)
+        _matrix_controls(library, config, matrix_variables)
         self._handle = P()
         self._sources = []
         try:
@@ -745,10 +785,12 @@ class AdmSerialReader:
     the whole interval and yields scenes without elements.
     With transports={id: channels, ...}, use read_multi() or read_multi_native().
     Configuration order defines the global tracks. Blocks may arrive in any order.
+    matrix_variables uses the same units and names as AdmReader and applies to all frames.
     """
 
     def __init__(self, library, *, sample_rate: int, channels: Optional[int] = None, programme: Optional[str] = None,
-                 transport_id: Optional[str] = None, epoch: int = 0, transports: Optional[Mapping[str, int]] = None):
+                 transport_id: Optional[str] = None, epoch: int = 0, transports: Optional[Mapping[str, int]] = None,
+                 matrix_variables: Mapping[str, float | str] | None = None):
         self.library, self._handle = library, P()
         config = sized(SerialConfig)
         self._transports = {}
@@ -775,6 +817,7 @@ class AdmSerialReader:
         if transport_id is not None:
             config.transport_id = _identifier("transport_id", transport_id)
         config.epoch = unsigned("epoch", epoch, 64)
+        _matrix_controls(library, config, matrix_variables)
         diagnostic = sized(DiagnosticStruct)
         status = library.call("adm_serial_create", C.byref(config), C.byref(self._handle), C.byref(diagnostic))
         if status != OK:
