@@ -28,7 +28,7 @@ cmake --build build --config Release --target ooa_streams ooa_hdmi
 cmake --install build --config Release --component stream-tools --prefix /path/to/tools
 ```
 
-需要向设备交付载波的 C++20 宿主可另装 [Windows WASAPI 独占输出](formats/wasapi.md)或 [macOS AC-3 输出](formats/hdmi.md#macos-ac-3-输出适配器)组件。两者都从传输队列读取数据，各自限定可用的格式。DTS-UHD 两种映射目前只提供封装和离线检查。
+需要向设备交付载波的 C++20 宿主可另装 [Windows WASAPI 独占输出](formats/wasapi.md)或 [macOS IEC 输出](formats/hdmi.md#macos-iec-输出适配器)组件。两者都从传输队列读取数据，各自限定可用的格式。DTS-UHD 两种映射目前只提供封装和离线检查。
 
 ## 输入和载波
 
@@ -289,16 +289,30 @@ DTS-UHD 另用 FFmpeg 9.1 的 [Type IV 周期编码](https://github.com/FFmpeg/F
 
 #### 独立 ExSS 软件接收
 
-[接收测试](../tests/transport_receiver.py)把 Type IV profile 0 载波交给[独立进程](../tests/transport_receiver.rs)，首块 3 字节，后续每块最多 1,021 字节。[Omniphony spdif 0.1.1](https://github.com/mgth/Omniphony/blob/55af2c57d6092f72478c4a8f36350bb71703185e/omniphony-renderer/spdif/src/parser.rs) 搜索前导、报告 Pa 的绝对字节位置并按 Pd 提取载荷，[harletty-bridge 0.9.0](https://github.com/harletty/harletty-bridge/blob/v0.9.0/bridge-family-dts/src/dts_spdif.rs) 恢复字序并按包装头长度取出 AU。测试将每个 AU 与自写输入逐字节对照，用 Pa 偏移和文件末尾位置除以载波字节率，核对各 AU 的起止时间。软件接收仅使用这两个项目的解析模块，解码另用 FFmpeg 9.1。
+[接收测试](../tests/transport_receiver.py)把 Type IV profile 0 载波交给[独立进程](../tests/transport_receiver.rs)，首块 3 字节，后续每块最多 1,021 字节。[Omniphony spdif 0.1.1](https://github.com/mgth/Omniphony/blob/55af2c57d6092f72478c4a8f36350bb71703185e/omniphony-renderer/spdif/src/parser.rs) 搜索前导、报告 Pa 的绝对字节位置并按 Pd 提取载荷，[harletty-bridge 0.9.0](https://github.com/harletty/harletty-bridge/blob/v0.9.0/bridge-family-dts/src/dts_spdif.rs) 恢复字序并按包装头长度取出 AU。测试用 Pa 偏移和文件末尾位置除以预期载波字节率，核对各 AU 的起止时间。35 组配置的 184 个 AU 均与自写输入逐字节相同，起止时间吻合。下表按载波配置累计，解码列分别统计接收后的裸流。
 
-| 输入 | 配置 / AU / 载波字节 | 解码时钟对照 |
-| --- | ---: | --- |
-| 独立 XLL，双通道及八通道载波 | 8 / 25 / 647,168 | 48 和 96 kHz 立体声共 8 个 AU，7,168 个 PCM 帧 |
-| 独立 LBR，双通道载波 | 18 / 108 / 7,077,888 | 八种采样率、逐帧带同步字的 48 个 AU，122,880 个 PCM 帧 |
+| 输入 | 配置 / AU / 载波字节 | FFmpeg 9.1 直接解码的 AU / PCM 帧 | OOA 原生解码的 AU / PCM 帧 |
+| --- | ---: | ---: | ---: |
+| 独立 XLL，双通道及八通道载波 | 11 / 40 / 991,232 | 23 / 20,992 | 40 / 29,696 |
+| 独立 LBR，双通道载波 | 24 / 144 / 9,437,184 | 54 / 147,456 | 144 / 451,584 |
 
-全部 133 个 AU 的字节和时间均吻合。上述 56 个解码 AU 的 PCM 时间戳与样本数也逐一吻合。跨包与切流 XLL、含无同步字续帧及延长帧的 LBR 仅对照解包结果和载波时钟。此路径覆盖单突发，DTS-UHD 的 MBControl 及分片重组另验。
+**XLL 的样本与时钟。** FFmpeg 解出 48 和 96 kHz 立体声、48 kHz 5.1.2，逐 AU 的 float32 摘要均与编码前的斜坡信号一致。预取样本含两组三帧序列，第二组反向排列三段波形。每组的第二个 AU 分别提前携带下一帧的 4 或 1,536 字节，末 AU 只有续片。双通道和八通道载波均观察到以下结果。
 
-复现需 Rust 1.89 或更高版本、FFmpeg 9.1 和上文的两个构建目标。下列命令在临时目录准备两个项目的源文件（GPL-3.0-or-later）及 `log` 0.4.34（MIT 或 Apache-2.0）。脚本离线核对四份输入的 SHA-256 并在独立目录编译接收程序。
+- FFprobe 9.1 从裸流读出全部物理 AU 的正确边界。两组末 AU 均缺 PTS 和时长。FFmpeg `framehash` 给出每 AU 1,024 个样本，第二组的起点依次为 2,048、3,072、4,096，较载波各早 1,024 个样本。两种载波合计 4 个压缩包缺时钟、6 个 PCM 起点偏早。
+- 将相同 AU 按每包 960 刻度写入 90 kHz 分片 MP4，FFprobe 读取的包摘要、PTS 和时长均与载波吻合。FFmpeg 解出的 12 个 AU 的 PCM 摘要与起止时间也吻合。
+- 从第二组 Pa 之前 7 个字节重新启动软件接收器，按新起点计时。两次均重新找到前导，FFmpeg 从恢复的裸流解出共 6 个 AU、6,144 个 PCM 帧，时间与样本一致。
+
+OOA 另用[自写波形](../tests/fixtures/dts_xll_standalone.hpp)核对全部 111,616 个 XLL 声道样本，包括起播等待、切换流 ID 的静音与淡入、并行矩阵。这三类输入的 17 个 AU 仍缺外部解码对照。
+
+**LBR 的续帧与延长帧。** 常规时长覆盖八种采样率的立体声和逐帧改变增益的 48 kHz 5.1。FFmpeg 直接解码逐帧带同步字的一组，54 个 AU 的 PCM 起止时间均吻合。另一组交替使用仅带同步字和省略同步字的续帧。OOA 对两组的输出逐字节一致。与 FFmpeg 逐 AU、逐声道比较，132 组信噪比为 30.07 至 57.55 dB。
+
+在 48 kHz 立体声裸流上，FFmpeg 9.1 直接读取省略同步字的续帧时报告 `Invalid LBR sync word`，读取逐帧带同步字的 6,144 样本延长帧时报告 `LBR decoder not initialized`。这两类输入仍需其他解码器直接对照。
+
+36 个延长 AU 均为 128 ms，分别在 12、24、48 kHz 下输出 1,536、3,072、6,144 个样本。测试另编同频率音调的常规帧，交给 FFmpeg 按 8、16、32 kHz 解码。每帧从样本 0 开始取两侧时间相同的点，即 OOA 每 3 个样本与参考每 2 个样本比较一次。90 组主声道信噪比为 22.82 至 39.12 dB。5.1 的 LFE 单独检查每帧六个周期的已知音调。
+
+**文件跳转。** 可选 `--cli` 让 OOA 原生读取器消费接收进程还原的 AU，逐包核对字节位置、长度、采样率和样本区间。由实测 Pa 时间选取末尾、逆序跨 AU、开头和重复读取区间。254 次读取共 9,564 个 PCM 帧，与顺序渲染的对应字节一致。此项验证文件读取器，设备锁定及实际输出时延另测。
+
+复现需 Rust 1.89 或更高版本、FFmpeg 和 FFprobe 9.1，以及上文的两个构建目标。下列命令在临时目录准备两个项目的源文件（GPL-3.0-or-later）及 `log` 0.4.34（MIT 或 Apache-2.0）。脚本离线核对四份输入的 SHA-256 并在独立目录编译接收程序。核对 OOA 原生解码、信噪比和文件跳转时，在最后一条命令加上 `--cli build/ooa`，使用启用了原生 XLL、Express 和扬声器区间渲染的构建。
 
 ```sh
 rx=$(mktemp -d)
