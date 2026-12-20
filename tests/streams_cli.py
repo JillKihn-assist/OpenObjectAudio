@@ -330,8 +330,10 @@ class StreamFiles(unittest.TestCase):
         group, = asi['scene']['groups']
         preset, = asi['scene']['presets']
         self.assertEqual((asi['scene']['id'], group['id'], group['members']), (7, 4, [0, 1]))
+        self.assertNotIn('position_limits', group)
+        self.assertNotIn('downmixes', preset)
         self.assertEqual((preset['id'], preset['kind'], preset['conditions']),
-                         (2, 7, [{'reference_id': 4, 'on': True}]))
+                         (2, 7, [dict(reference_id=4, on=True, disable_gain=False, disable_position=True)]))
         self.assertEqual([f['independent'] for f in (first, second)], [True, False])
         self.assertEqual(first['truncation'], {'active': True, 'from_begin': True, 'samples': 96})
         self.assertNotIn('truncation', second)
@@ -342,6 +344,34 @@ class StreamFiles(unittest.TestCase):
         self.assertEqual(len(wrong_label.stdout.splitlines()), 1)
         self.invoke('mpegh', data[:first['offset']], reject=True)  # Pending truncation at EOF.
         self.invoke('mpegh', bytes.fromhex('28020b19'), reject=True)
+
+    def test_mpegh_preset_controls(self):
+        # Two mono groups share switch 23. Data set 8 identifies the base
+        # switch condition and supplies three independent downmix choices.
+        data = bytes.fromhex('28090b190042000008000068308124b252d533dd500202c59296a99eea8010'
+                             '21bc14962c072102ff2d8a7b46000378ef82c500c0000061b86012600080')
+        _, asi = self.invoke('mpegh', data)
+        scene = asi['scene']
+        switch, = scene['switch_groups']
+        self.assertEqual(switch, dict(id=23, members=[36, 88], default_group=88, allow_on_off=True, default_on=False))
+        self.assertEqual([g['id'] for g in scene['groups']], switch['members'])
+        for group in scene['groups']:
+            self.assertEqual(group['gain_limits'], (53 << 5) | 8)
+            self.assertEqual(group['position_limits'],
+                             (73 << 25) | (37 << 18) | (21 << 13) | (9 << 8) | (9 << 4) | 14)
+        preset, = scene['presets']
+        self.assertEqual(preset['conditions'], [dict(reference_id=23, switch_group=True, on=True,
+                                                     disable_gain=True, disable_position=False,
+                                                     gain=203, position=(138 << 10) | (30 << 4) | 13)])
+        self.assertEqual(preset['downmixes'], [
+            dict(id=95, conditions=[dict(reference_id=88, on=True, disable_gain=False,
+                                         disable_position=True, gain=0, position=0)]),
+            dict(id=3, conditions=[dict(reference_id=23, switch_group=True, on=False)]),
+            dict(id=12, conditions=[dict(reference_id=36, on=True, disable_gain=True, disable_position=False)]),
+        ])
+        invalid = bytearray(data)
+        invalid[49] ^= 8  # Downmix 95 now targets absent group 89.
+        self.invoke('mpegh', invalid, reject=True)
 
     def test_mpegh_preroll_offsets(self):
         data = bytes.fromhex('28090b19008002166020004810c1d216320100042cc04001200050002b')

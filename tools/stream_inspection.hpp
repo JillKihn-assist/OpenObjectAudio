@@ -124,6 +124,17 @@ inline void layout(const MpeghLayout& l) {
     std::cout << '}';
 }
 
+inline void condition(const MpeghCondition& c) {
+    std::cout << R"({"reference_id":)" << c.reference_id << R"(,"on":)" << c.on;
+    if (c.switch_group) std::cout << R"(,"switch_group":true)";
+    if (c.on) {
+        std::cout << R"(,"disable_gain":)" << c.disable_gain << R"(,"disable_position":)" << c.disable_position;
+        field("gain", c.gain);
+        field("position", c.position);
+    }
+    std::cout << '}';
+}
+
 inline void scene(const MpeghScene& s) {
     std::cout << R"(,"scene":{"main_stream":)" << s.main_stream << R"(,"element_offset":)" << s.element_offset
               << R"(,"max_element_id":)" << s.max_element_id;
@@ -131,7 +142,10 @@ inline void scene(const MpeghScene& s) {
     std::cout << R"(,"groups":)";
     list(s.groups, [](const auto& g) {
         std::cout << R"({"id":)" << g.id << R"(,"allow_on_off":)" << g.allow_on_off << R"(,"default_on":)" << g.default_on
-                  << R"(,"allow_position":)" << g.allow_position << R"(,"allow_gain":)" << g.allow_gain << R"(,"members":)";
+                  << R"(,"allow_position":)" << g.allow_position << R"(,"allow_gain":)" << g.allow_gain;
+        if (g.allow_position) std::cout << R"(,"position_limits":)" << g.position_limits;
+        if (g.allow_gain) std::cout << R"(,"gain_limits":)" << g.gain_limits;
+        std::cout << R"(,"members":)";
         numbers(g.members);
         std::cout << '}';
     });
@@ -145,11 +159,15 @@ inline void scene(const MpeghScene& s) {
     std::cout << R"(,"presets":)";
     list(s.presets, [](const auto& p) {
         std::cout << R"({"id":)" << p.id << R"(,"kind":)" << p.kind << R"(,"conditions":)";
-        list(p.conditions, [](const auto& c) {
-            std::cout << R"({"reference_id":)" << c.reference_id << R"(,"on":)" << c.on;
-            if (c.switch_group) std::cout << R"(,"switch_group":true)";
-            std::cout << '}';
-        });
+        list(p.conditions, condition);
+        if (!p.downmixes.empty()) {
+            std::cout << R"(,"downmixes":)";
+            list(p.downmixes, [](const auto& mix) {
+                std::cout << R"({"id":)" << mix.id << R"(,"conditions":)";
+                list(mix.conditions, condition);
+                std::cout << '}';
+            });
+        }
         std::cout << '}';
     });
     std::cout << R"(,"data_types":)";

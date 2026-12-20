@@ -325,12 +325,14 @@ Error read_conditions(BitReader& bits, std::vector<MpeghCondition>& conditions, 
             !read(bits, condition.switch_group ? 5 : 7, condition.reference_id) || !flag(bits, condition.on))
             return "truncated MPEG-H preset condition";
         if (condition.on) {
-            bool disable_gain, gain, disable_position, position;
-            if (!flag(bits, disable_gain) || !flag(bits, gain) || (gain && !bits.skip(8)) ||
-                !flag(bits, disable_position) || !flag(bits, position) || (position && !bits.skip(18)))
+            bool gain, position;
+            if (!flag(bits, condition.disable_gain) || !flag(bits, gain) ||
+                (gain && !read(bits, 8, condition.gain.emplace())) ||
+                !flag(bits, condition.disable_position) || !flag(bits, position) ||
+                (position && !read(bits, 18, condition.position.emplace())))
                 return "truncated MPEG-H preset controls";
-            condition.requires_gain = !disable_gain || gain;
-            condition.requires_position = !disable_position || position;
+            condition.requires_gain = !condition.disable_gain || gain;
+            condition.requires_position = !condition.disable_position || position;
         }
     }
     return {};
@@ -374,11 +376,12 @@ Error preset_extension(BitReader bits, const SceneIndex& directory, MpeghScene& 
         if (!downmix) continue;
         unsigned count;
         if (!read(bits, 5, count)) return "truncated MPEG-H downmix count";
+        preset.downmixes.reserve(count);
         for (unsigned i = 0; i < count; ++i) {
-            if (!bits.skip(7)) return "truncated MPEG-H preset downmix ID";
-            std::vector<MpeghCondition> conditions;
-            if (auto error = read_conditions(bits, conditions, true); !error.empty()) return error;
-            if (auto error = check_conditions(directory, conditions); !error.empty()) return error;
+            auto& mix = preset.downmixes.emplace_back();
+            if (!read(bits, 7, mix.id)) return "truncated MPEG-H preset downmix ID";
+            if (auto error = read_conditions(bits, mix.conditions, true); !error.empty()) return error;
+            if (auto error = check_conditions(directory, mix.conditions); !error.empty()) return error;
         }
     }
     if (bits.remaining_bits() >= 8) return "trailing MPEG-H preset extension data";

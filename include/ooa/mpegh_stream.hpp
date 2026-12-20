@@ -61,7 +61,8 @@ struct MpeghConfig {
 struct MpeghGroup {
     unsigned id{};
     bool allow_on_off{}, default_on{}, allow_position{}, allow_gain{};
-    unsigned position_limits{}, gain_limits{}; // Packed min/max fields for switch consistency.
+    // Packed min/max pairs for azimuth (7+7), elevation (5+5), distance (4+4) and gain (6+5), MSB first.
+    unsigned position_limits{}, gain_limits{};
     std::vector<unsigned> members{}; // Metadata element IDs.
 };
 
@@ -74,11 +75,19 @@ struct MpeghSwitchGroup {
 struct MpeghCondition {
     unsigned reference_id{};
     bool on{}, switch_group{}, requires_gain{}, requires_position{};
+    bool disable_gain{}, disable_position{}; // Interaction flags present only for an on condition.
+    std::optional<unsigned> gain{}, position{}; // Raw 8-bit gain and packed azimuth/elevation/distance (8/6/4).
+};
+
+struct MpeghDownmix {
+    unsigned id{};
+    std::vector<MpeghCondition> conditions{};
 };
 
 struct MpeghPreset {
     unsigned id{}, kind{};
     std::vector<MpeghCondition> conditions{};
+    std::vector<MpeghDownmix> downmixes{}; // Alternative condition sets, in coded order.
 };
 
 struct MpeghScene {
