@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../src/renderers/psr_extent.hpp"
+
+#include <cstdio>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+
+using ooa::detail::PsrLayout;
+using Layout = std::optional<PsrLayout>;
+using Power = std::array<double, 12>;
+
+Power point(Layout layout, double az, double el) {
+    Power result{};
+    const auto square = [&](const auto& gains) {
+        for (unsigned i = 0; i < gains.size(); ++i) result[i] = gains[i] * gains[i];
+    };
+    if (layout) square(psr_gains(*layout, az, el));
+    else square(ooa::detail::psr_51_gains(az, el));
+    return result;
+}
+
+void check(const char* test, const Power& actual, const Power& expected) {
+    for (unsigned i = 0; i < actual.size(); ++i) {
+        if (!(std::abs(actual[i] - expected[i]) < 2e-12)) {
+            std::fprintf(stderr, "%s plane %u got %.16g, expected %.16g\n", test, i, actual[i], expected[i]);
+            throw std::runtime_error("PSR extent power");
+        }
+    }
+}
+
+void distance(Layout layout, unsigned full_band) {
+    const auto render = [&](double r, double aux, double width = 0, double height = 0) {
+        return ooa::detail::psr_extent_power(layout, 0, 0, true, {0, 1, width, height}, {0, 1, r, aux});
+    };
+    Power uniform{}, near{}, span{};
+    for (unsigned i = 0; i <= full_band; ++i) {
+        if (i == 3) continue;
+        uniform[i] = 1. / full_band;
+        near[i] = .5 * uniform[i] + (i == 2 ? .5 : 0.);
+        span[i] = .5 * near[i] + (i == 2 ? .125 : 0.);
+    }
+    check("at listener", render(0, 0, 120, 42).power, uniform);
+    check("inside", render(.5, .5).power, near);
+    check("near to far", render(.5, 2).power, span);
+    check("far to near", render(2, .5).power, span);
+
+    // A finite source amplitude can be as large as its distance. Factoring
+    // out the nearer distance keeps both far endpoint powers representable.
+    const double far = std::numeric_limits<double>::max();
+    const auto scaled = render(far, far / 2);
+    if (scaled.scale_radius != far / 2) throw std::runtime_error("far attenuation");
+    check("two far radii", scaled.power, {0, 0, .625});
+
+    for (double el : {-80., -24., 0., 13., 71.}) {
+        const auto p = ooa::detail::psr_extent_power(layout, -43, el, false, {}, {0, 1, 2, 2});
+        if (p.scale_radius != 2 || p.power != point(layout, -43, el))
+            throw std::runtime_error("single distant point");
+    }
+}
+
+void angular(Layout layout) {
+    const auto render = [&](double az, double el, bool arc, double w, double h) {
+        return ooa::detail::psr_extent_power(layout, az, el, arc, {0, 1, w, h}, {}).power;
+    };
+    // Mirror symmetry of the two horizontal speaker arcs. The samples at
+    // 7.5° and 22.5° exchange the power of the centre and the left speaker.
+    for (bool arc : {false, true}) {
+        check("horizontal", render(0, 0, arc, 60, 0), {.25, .25, .5});
+        const double a = std::sin(.75 * std::numbers::pi / 180);
+        const double b = std::sin(29.25 * std::numbers::pi / 180);
+        const double side = .5 * a * a / (a * a + b * b);
+        check("smallest coded width", render(0, 0, arc, 3, 0), {side, side, 1 - 2 * side});
+        check("full turn", render(21, 19, arc, 360, 48), render(-95, 19, arc, 360, 48));
+    }
+    for (double sign : {-1., 1.}) {
+        Power meridian{};
+        for (const auto& p : {point(layout, 25, sign * 60), point(layout, 25, sign * 75),
+                              point(layout, 25, sign * 90), point(layout, -155, sign * 75)})
+            for (unsigned i = 0; i < p.size(); ++i) meridian[i] += p[i] / 4;
+        check("cross pole", render(25, sign * 82.5, false, 0, 60), meridian);
+    }
+
+    // At the pole equal-area cells become latitude bands with uniformly
+    // spaced longitudes. The entire sphere comprises six such bands.
+    const auto latitude = [&](double sine) {
+        const auto el = std::asin(sine) * 180 / std::numbers::pi;
+        Power result{};
+        for (int az = -165; az <= 165; az += 30) {
+            const auto p = point(layout, az, el);
+            for (unsigned i = 0; i < p.size(); ++i) result[i] += p[i] / 12;
+        }
+        return result;
+    };
+    check("north cap", render(23, 90, true, 90, 60), latitude(.5 + std::numbers::sqrt3 / 4));
+    check("south cap", render(39, -90, true, 0, 60), latitude(-.5 - std::numbers::sqrt3 / 4));
+    // A 90° aperture covers one full ring and half of the next, with
+    // equal-area coordinates 1/3 and 5/6 of the way from pole to edge.
+    const double depth = 1 - std::numbers::sqrt2 / 2;
+    auto partial = latitude(1 - depth / 3);
+    const auto tail = latitude(1 - 5 * depth / 6);
+    for (unsigned i = 0; i < partial.size(); ++i) partial[i] = (2 * partial[i] + tail[i]) / 3;
+    check("partial cap ring", render(0, 90, true, 0, 90), partial);
+    Power sphere{};
+    for (int j = -5; j <= 5; j += 2) {
+        const auto ring = latitude(j / 6.);
+        for (unsigned i = 0; i < ring.size(); ++i) sphere[i] += ring[i] / 6;
+    }
+    check("complete sphere", render(-125, 19, true, 135, 360), sphere);
+}
+
+void spread_boundaries(Layout layout) {
+    constexpr double delta = 1e-8;
+    for (int angle = 0; angle <= 360; angle += 30) {
+        for (bool arc : {false, true}) {
+            for (bool first : {false, true}) {
+                const auto sample = [&](double t) {
+                    const ooa::PointSpread span{0, 1, first ? t : 0, first ? 0 : t};
+                    return ooa::detail::psr_extent_power(layout, 17, 24, arc, span, {}).power;
+                };
+                const auto before = sample(std::max(0., angle - delta));
+                const auto after = sample(std::min(360., angle + delta));
+                for (unsigned i = 0; i < before.size(); ++i) {
+                    if (!(std::abs(before[i] - after[i]) < delta)) {
+                        std::fprintf(stderr, "spread boundary %d° plane %u power %.12g -> %.12g\n",
+                                     angle, i, before[i], after[i]);
+                        throw std::runtime_error("discontinuous spread");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void cap_motion(Layout layout) {
+    // The two endpoints approach the pole from opposite meridians. A
+    // longitude-dependent bearing grid would rotate as the ray reaches it.
+    constexpr double delta = 1e-7;
+    for (const double width : {0., 48.}) {
+        for (const double aperture : {150., 180., 240.}) {
+            const auto cap = [&](double a, double e) {
+                return ooa::detail::psr_extent_power(layout, a, e, true, {0, 1, width, aperture}, {}).power;
+            };
+            const auto continuous = [](const Power& a, const Power& b) {
+                for (unsigned i = 0; i < a.size(); ++i) {
+                    const double step = std::abs(std::sqrt(a[i]) - std::sqrt(b[i]));
+                    if (!(step < delta)) {
+                        std::fprintf(stderr, "cap transition plane %u gain step %.12g\n", i, step);
+                        throw std::runtime_error("discontinuous spherical cap");
+                    }
+                }
+            };
+            for (double sign : {-1., 1.}) {
+                const auto pole = cap(0, sign * 90);
+                continuous(pole, cap(15, sign * (90 - delta)));
+                continuous(pole, cap(-165, sign * (90 - delta)));
+                continuous(cap(17, 0), cap(17, sign * delta));
+                continuous(cap(-180 + delta, sign * 47), cap(180 - delta, sign * 47));
+            }
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    try {
+        struct Target { Layout layout; unsigned full_band; };
+        for (const auto& [layout, n] : {Target{std::nullopt, 5}, Target{PsrLayout::surround_7_1, 7},
+                                        Target{PsrLayout::surround_5_1_4, 9}, Target{PsrLayout::surround_7_1_4, 11}}) {
+            distance(layout, n);
+            angular(layout);
+            spread_boundaries(layout);
+            cap_motion(layout);
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+}

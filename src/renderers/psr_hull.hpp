@@ -25,7 +25,7 @@ inline constexpr std::array equator7{left, right, centre, Vector{0, 1, 0}, Vecto
 
 inline Vector direction(double azimuth_deg, double elevation_deg) noexcept {
     const double a = azimuth_deg * std::numbers::pi / 180, e = elevation_deg * std::numbers::pi / 180;
-    return {std::cos(e) * std::cos(a), std::cos(e) * std::sin(a), std::abs(std::sin(e))};
+    return {std::cos(e) * std::cos(a), std::cos(e) * std::sin(a), std::sin(e)};
 }
 
 constexpr Vector cross(Vector a, Vector b) noexcept {

@@ -3,7 +3,8 @@
 #include "hoa_nfc.hpp"
 #include "layout_mix.hpp"
 #include "mix_levels.hpp"
-#include "psr.hpp"
+#include "allocentric.hpp"
+#include "psr_extent.hpp"
 #include "../adm_screen.hpp"
 #include "../nominal_speaker.hpp"
 #include "../sample_interpolation.hpp"
@@ -69,6 +70,7 @@ struct PannerLayout {
     ear::Layout layout;
     std::vector<std::size_t> target_indices;
     std::optional<detail::AdmScreenEdges> screen{};
+    bool adm_allocentric{};
     bool psr_5_1{};
     std::optional<detail::PsrLayout> psr_auto;
 };
@@ -321,9 +323,11 @@ struct ObjectCalculator {
           direct(targets.size()), diffuse(targets.size()), screen(profile.screen), psr_5_1(profile.psr_5_1),
           psr_auto(profile.psr_auto) {
         const auto& layout = profile.layout;
+        if (profile.adm_allocentric) allocentric.emplace();
         for (std::size_t c = 0; c < layout.channels().size(); ++c) {
             const auto& channel = layout.channels()[c];
             if (channel.isLfe()) continue;
+            if (allocentric) allocentric->add(c, channel.name());
             const auto p = channel.polarPosition();
             loudspeakers.push_back({c, p.azimuth, p.elevation, unit_vector(p.azimuth, p.elevation)});
             const auto n = channel.polarPositionNominal();
@@ -341,6 +345,7 @@ struct ObjectCalculator {
     }
 
     ear::GainCalculatorObjects calculator;
+    std::optional<detail::AllocentricPanner> allocentric;
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
     std::optional<detail::AdmScreenEdges> screen; // Of the reproduction screen.
@@ -469,10 +474,15 @@ struct ObjectCalculator {
     void gains(double azimuth, double elevation, double gain, Gains& out, const AdmExtent& extent = {},
                double distance = 1.0) {
         calculate(azimuth, elevation, gain, extent, distance);
+        direct_gains(1., out);
+    }
+
+    void direct_gains(double scale, Gains& out) const {
         for (std::size_t c = 0; c < direct.size(); ++c) {
-            if (!(std::abs(direct[c]) <= std::numeric_limits<float>::max()))
+            const auto value = direct[c] * scale;
+            if (!(std::abs(value) <= std::numeric_limits<float>::max()))
                 throw RenderError::numeric_overflow;
-            out[c] = static_cast<float>(direct[c]);
+            out[c] = static_cast<float>(value);
         }
     }
 
@@ -620,13 +630,19 @@ struct ObjectCalculator {
     // BS.2127 section 10 converts the position and the size with it. The
     // converted distance is max(|x|, |y|, |z|), taken exactly so that the cube
     // surface stays at unit distance.
-    void gains(const AdmCartesianState& state, Gains& out) {
+    void via_polar(const AdmCartesianState& state, Gains& out) {
         const auto& e = state.extent;
         const auto [p, size] = ear::conversion::extentCartToPolar({state.x, state.y, state.z},
                                                                   {e.width, e.height, e.depth});
         const auto distance = std::max({std::abs(state.x), std::abs(state.y), std::abs(state.z)});
         gains(p.azimuth, p.elevation, state.gain * share(state.diffuse), out, {size.width, size.height, size.depth},
               distance);
+    }
+
+    void gains(const AdmCartesianState& state, Gains& out) {
+        if (!allocentric) return via_polar(state, out);
+        allocentric->gains(state, direct);
+        direct_gains(state.gain * share(state.diffuse), out);
     }
 
     struct PointPanning {
@@ -651,7 +667,7 @@ struct ObjectCalculator {
         return true;
     }
 
-    void gains(const ObjectState& state, Gains& out, const PointPanning& controls) {
+    void gains(const ObjectState& state, Gains& out, const PointPanning& controls, const PhysicalRamp& path) {
         if (part == Part::diffuse) { // Physical objects have no diffuse part.
             std::fill(out.begin(), out.end(), 0.0f);
             return;
@@ -661,6 +677,15 @@ struct ObjectCalculator {
         if (scale == 0.0) throw RenderError::undefined_physical_direction;
         const auto direction = *to_polar({p.x / scale, p.y / scale, p.z / scale});
         double az = direction.azimuth, el = direction.elevation;
+        // A rectangular spread is oriented along the path's meridian. At
+        // a pole recover it from the authored endpoints, even after a seek.
+        if ((psr_5_1 || psr_auto) && !controls.arc_cap && controls.spread.second > 0 &&
+            p.x == 0 && p.y == 0 && path.begin_sample < path.end_sample) {
+            const auto& a = path.first.position;
+            const auto& b = path.last.position;
+            const auto& axis = (a.x || a.y) ? a : b;
+            if (axis.x || axis.y) az = std::atan2(-axis.x, axis.y) * 180 / std::numbers::pi;
+        }
         const bool linked = place_point(controls, az, el);
         if (controls.snap_chord > 0) {
             if (const auto* speaker = lock(unit_vector(az, el), AdmChannelLock{controls.snap_chord},
@@ -675,21 +700,12 @@ struct ObjectCalculator {
         const auto& radial = controls.radius;
         const bool interval = radial.radius != radial.radius_aux;
         if (psr_5_1 || psr_auto) {
-            // The PSR point model supplies directional gains. Snap, screen
-            // remapping, exclusions and subsequent smoothing stay in OOA.
-            if (spread.first || spread.second || interval || radial.radius < 1.0)
-                throw RenderError::unsupported_object_layout;
-            const auto set_power = [&](const auto& gains) {
-                power.resize(targets.size());
-                for (std::size_t c = 0; c < targets.size(); ++c) {
-                    const auto g = gains[targets[c]];
-                    power[c] = g * g;
-                }
-            };
-            if (psr_auto) set_power(detail::psr_gains(*psr_auto, az, el));
-            else set_power(detail::psr_51_gains(az, el));
+            const auto [powers, scale_radius] = detail::psr_extent_power(psr_auto, az, el, controls.arc_cap,
+                                                                        spread, radial);
+            power.resize(targets.size());
+            for (std::size_t c = 0; c < targets.size(); ++c) power[c] = powers[targets[c]];
             if (!controls.excluded.empty()) redistribute(controls.excluded);
-            power_gains(state.gain / radial.radius, out);
+            power_gains(state.gain / scale_radius, out);
             return;
         }
         // OOA radial rule: EAR distance-dependent width inside the unit
@@ -763,12 +779,25 @@ struct ObjectCalculator {
     void render(const PhysicalRamp& ramp, const float* input, ObjectBuffer& out,
                 std::int64_t origin, std::int64_t sample, std::int64_t stop, const PointPanning& controls) {
         Gains values(targets.size());
+        const auto& a = ramp.first.position;
+        const auto& b = ramp.last.position;
+        // A gain-only fade reuses the same directional powers for this
+        // control interval. Keep gain interpolation and smoothing sample-exact.
+        const bool fixed_psr = (psr_5_1 || psr_auto) && part == Part::direct &&
+                               a.x == b.x && a.y == b.y && a.z == b.z;
+        const auto first = sample;
         for (; sample < std::min(stop, ramp.end_sample); ++sample) {
-            gains(sample_physical(ramp, sample), values, controls);
+            const auto state = sample_physical(ramp, sample);
+            if (fixed_psr && sample != first) {
+                const auto scale = std::max(1.0, std::min(controls.radius.radius, controls.radius.radius_aux));
+                power_gains(state.gain / scale, values);
+            } else {
+                gains(state, values, controls, ramp);
+            }
             out.physical(input, sample - origin, 1, values);
         }
         if (sample < stop) {
-            gains(ramp.last, values, controls);
+            gains(ramp.last, values, controls, ramp);
             out.physical(input, sample - origin, stop - sample, values);
         }
         // A subsequent frame may enable smoothing after an instantaneous step.
@@ -783,7 +812,7 @@ struct ObjectCalculator {
         if (ramp.coordinates == IamfCoordinates::polar)
             gains(AdmPolarState{p[0], p[1], p[2]}, out);
         else
-            gains(AdmCartesianState{p[0], p[1], p[2]}, out);
+            via_polar(AdmCartesianState{p[0], p[1], p[2]}, out);
     }
 
     // A moving position pans at every sample until its subblock ends; a held
@@ -1413,6 +1442,7 @@ EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::u
                          const EarRendererOptions& options)
     : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch), adapt_bed_(options.adapt_bed) {
     if (auto layout = panner_layout(target_)) {
+        layout->adm_allocentric = options.adm_allocentric;
         layout->psr_5_1 = options.psr_5_1;
         if (options.psr_auto) {
             layout->psr_auto = auto_layout(target_);
@@ -1471,7 +1501,7 @@ RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rat
         }
         auto renderer =
             std::unique_ptr<EarRenderer>(new EarRenderer(std::move(target), sample_rate, epoch, options));
-        if ((options.psr_auto || options.psr_5_1) && !renderer->supports_objects())
+        if ((options.adm_allocentric || options.psr_auto || options.psr_5_1) && !renderer->supports_objects())
             return {RenderError::unsupported_object_layout, {}};
         if ((options.decorrelate || options.adapt_bed) && !renderer->supports_adm_direct_speakers())
             return {RenderError::unsupported_object_layout, {}};

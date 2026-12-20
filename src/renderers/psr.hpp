@@ -105,13 +105,18 @@ auto folded(const std::array<double, 2 * N>& gains, const std::array<std::array<
 } // namespace psr
 
 // Unit point source on a nominal OOA target, in PCM plane order.
-[[nodiscard]] inline std::array<double, 12> psr_gains(PsrLayout layout, double azimuth_deg, double elevation_deg) noexcept {
+[[nodiscard]] inline std::array<double, 12> psr_gains(PsrLayout layout, psr::Vector p) noexcept {
     using namespace psr;
-    const auto p = direction(azimuth_deg, elevation_deg);
+    const bool upper = p.z > 0;
+    p.z = std::abs(p.z);
     if (layout == PsrLayout::surround_5_1_4)
-        return elevation_deg > 0 ? output(upper54.pan(p)) : folded(virtual5.pan(p), folds5);
-    if (layout == PsrLayout::surround_7_1_4 && elevation_deg > 0) return output(upper74.pan(p));
+        return upper ? output(upper54.pan(p)) : folded(virtual5.pan(p), folds5);
+    if (layout == PsrLayout::surround_7_1_4 && upper) return output(upper74.pan(p));
     return folded(virtual7.pan(p), folds7);
+}
+
+[[nodiscard]] inline auto psr_gains(PsrLayout layout, double azimuth_deg, double elevation_deg) noexcept {
+    return psr_gains(layout, psr::direction(azimuth_deg, elevation_deg));
 }
 
 } // namespace ooa::detail

@@ -2224,6 +2224,53 @@ void point_spread_segments() {
     }
 }
 
+void psr_motion() {
+    auto setup = EarRenderer::create(seven_one_four_target(), 48000, 7, {.psr_auto = true});
+    check(bool(setup.renderer), "PSR renderer");
+    auto sample = [&](PhysicalRamp ramp, bool arc, std::int64_t at, std::uint32_t count) {
+        setup.renderer->reset(7);
+        auto data = point(at, count, ramp);
+        data.elements[0].point_controls = PointControls{0, arc, {}, {{0, count, 0, 150}}};
+        return render(*setup.renderer, data).planes;
+    };
+    for (bool arc : {false, true}) {
+        for (double z : {-1., 1.}) {
+            const PhysicalRamp path{0, 2, {{-1e-9, 4e-9, z}, 1}, {{1e-9, -4e-9, z}, 1}};
+            const auto through = sample(path, arc, 0, 3);
+            const auto centre = sample(path, arc, 1, 1);
+            for (std::size_t i = 0; i < through.size(); ++i) {
+                close(through[i][0], through[i][1], 1e-6, "spread approaches pole");
+                close(through[i][1], through[i][2], 1e-6, "spread leaves pole");
+                check(through[i][1] == centre[i][0], "pole orientation survives partition");
+            }
+        }
+    }
+
+    const PhysicalRamp fade{0, 47, {{1, 1, .125}, .125}, {{1, 1, .125}, 2}};
+    auto data = point(0, 48, fade);
+    auto& source = data.elements.front();
+    source.point_controls = PointControls{0, true, {}, {{0, 13, 47, 150}, {13, 48, 75, 30}}};
+    source.point_geometry = PointGeometry{{}, {{0, 27, 2, 3}, {27, 48, .25, 1}}};
+    setup.renderer->reset(7);
+    const auto all = render(*setup.renderer, data);
+    // Split into instantaneous samples to force an independent panner
+    // evaluation on each side of a control change.
+    for (unsigned i : {0u, 5u, 12u, 13u, 22u, 26u, 27u, 45u, 47u}) {
+        const auto state = sample_physical(fade, i);
+        auto single = point(i, 1, PhysicalRamp{i, i, state, state});
+        auto spread = source.point_controls->spreads[i >= 13];
+        auto radius = source.point_geometry->radii[i >= 27];
+        spread.begin = radius.begin = 0;
+        spread.end = radius.end = 1;
+        single.elements[0].point_controls = PointControls{0, true, {}, {spread}};
+        single.elements[0].point_geometry = PointGeometry{{}, {radius}};
+        setup.renderer->reset(7);
+        const auto one = render(*setup.renderer, single);
+        for (std::size_t c = 0; c < all.planes.size(); ++c)
+            check(one.planes[c][0] == all.planes[c][i], "PSR fade across control segments");
+    }
+}
+
 void point_screen_mapping() {
     const auto layout = seven_one_four_target();
     // This offset Cartesian display spans [0,45] in azimuth. Its top
@@ -2758,6 +2805,7 @@ int main() {
         layout_mix_history();
         point_snap_and_exclusion();
         point_spread_segments();
+        psr_motion();
         point_screen_mapping();
         point_radius_and_spread();
         physical_layout_mixes();

@@ -48,6 +48,8 @@ struct EarRendererOptions {
     bool psr_5_1{};
     // Use automatic virtual speakers on nominal 7.1, 5.1.4 or 7.1.4.
     bool psr_auto{};
+    // Use the loudspeaker cube for ADM Cartesian objects.
+    bool adm_allocentric{};
 };
 
 struct RendererSetup {
