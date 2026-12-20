@@ -94,15 +94,15 @@ def expected_pcm():
     w = [3*coarse]*3 + [2*coarse]*11 + [-2*coarse]*50
     # Each decorrelator receives a distinct weighted sum of the inputs.
     u0, u1, u2 = [], [], []
-    for g, l, r in zip(ramp, left, right):
-        u0.append([g*(abs(k)*a*x + 3*fine*b*y) for k, x, y in zip(w, l, r)])
-        u1.append([g*2*coarse*a*x for x in l])
-        u2.append([g*5*fine*b*y for y in r])
+    for g, left_bands, right_bands in zip(ramp, left, right):
+        u0.append([g*(abs(k)*a*x + 3*fine*b*y) for k, x, y in zip(w, left_bands, right_bands)])
+        u1.append([g*2*coarse*a*x for x in left_bands])
+        u2.append([g*5*fine*b*y for y in right_bands])
     rows = ([], [], [])
     wet = decorrelate(u0, 0), decorrelate(u1, 2), decorrelate(u2, 1)
-    for g, l, r, y0, y1, y2 in zip(ramp, left, right, *wet):
-        rows[0].append([g*(a*x + k*p - 2*coarse*q) for x, k, p, q in zip(l, w, y0, y1)])
-        rows[1].append([g*(b*x - 3*fine*p + 5*fine*q) for x, p, q in zip(r, y0, y2)])
+    for g, left_bands, right_bands, y0, y1, y2 in zip(ramp, left, right, *wet):
+        rows[0].append([g*(a*x + k*p - 2*coarse*q) for x, k, p, q in zip(left_bands, w, y0, y1)])
+        rows[1].append([g*(b*x - 3*fine*p + 5*fine*q) for x, p, q in zip(right_bands, y0, y2)])
         rows[2].append([g*4*coarse*p for p in y0])
     return [synthesize(row) for row in rows]
 

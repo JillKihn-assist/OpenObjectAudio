@@ -3987,7 +3987,8 @@ class DtsReaderTests(unittest.TestCase):
                     compressed = linked.process(frame)
                     # Object 7 is 6 dB below 11. A shared detector preserves their relative level.
                     left, _, centre = compressed.planes[:3]
-                    self.assertLess(max(abs(l * 10 ** (-6 / 20) - c) for l, c in zip(left, centre)), 1e-6)
+                    self.assertLess(max(abs(front * 10 ** (-6 / 20) - mid)
+                                        for front, mid in zip(left, centre)), 1e-6)
                     if not compressed.start_sample:
                         self.assertGreater(compressed.dts_playback.drc_max_db, 0)
             self.assertEqual(len(blocks), 8)
