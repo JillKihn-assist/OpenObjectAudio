@@ -45,6 +45,14 @@ static void push(ooa_mpegh_reader* reader, const uint8_t* data, uint32_t size, o
     }
 }
 
+/* Capacities end on field boundaries. A pre-1.70 library only knows trim_end. */
+static void check_view(const ooa_mpegh_block* b, size_t capacity) {
+    const size_t full_size = api.abi_minor >= 70 ? sizeof(*b) : END_FIELD(ooa_mpegh_block, trim_end);
+    CHECK(b->struct_size == capacity && b->required_size >= full_size);
+    CHECK(b->written_size == (capacity < full_size ? capacity : full_size));
+    for (size_t i = capacity; i < sizeof(*b); ++i) CHECK(((const unsigned char*)b)[i] == 0xa5);
+}
+
 static void samples(const ooa_mpegh_block* b, const double expected[3][2]) {
     const uint32_t probes[] = {0, 321, b->frames - 1};
     CHECK(b->pcm && b->sample_rate == 48000 && b->channels == 2);
@@ -72,7 +80,14 @@ static void packets(ooa_mpegh_reader* reader, uint64_t current, int split) {
         /* The following packet stays with the caller, even on NEED_INPUT. */
         push(reader, stream + pos, sizeof(stream) - pos, &b, frame ? OOA_OK : OOA_NEED_INPUT, end - pos);
         if (!frame) continue;
-        CHECK(b.written_size >= END_FIELD(ooa_mpegh_block, trim_end) && b.required_size >= sizeof(b));
+        check_view(&b, sizeof(b));
+#if OOA_ABI_MINOR >= 70
+        if (api.abi_minor >= 70) {
+            CHECK(b.cicp_layout == 2 && b.channels == 2 && b.speaker_roles);
+            CHECK(b.cicp_speakers && b.cicp_speakers[0] == 0 && b.cicp_speakers[1] == 1);
+            CHECK(b.speaker_roles[0] == OOA_FRONT_LEFT && b.speaker_roles[1] == OOA_FRONT_RIGHT);
+        }
+#endif
         CHECK(b.epoch == current && b.label == 5 && b.independent && !b.preroll_count);
         CHECK(b.source_byte_offset == offsets[i] && b.source_bytes == end - offsets[i]);
         CHECK(b.access_unit == i / 2 - 1 && b.start_sample == (i == 2 ? 0 : 928));
@@ -282,7 +297,11 @@ static void raw_samples(void) {
     CHECK(!b.epoch && !b.label && !b.source_byte_offset && b.source_bytes == sizeof(pre));
     CHECK(!b.access_unit && !b.start_sample && b.frames == 1024 && b.preroll_count == 1);
     samples(&b, first);
+    /* The 1.69 view ends at trim_end. */
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_mpegh_block, trim_end);
     push(reader, next, sizeof(next), &b, OOA_OK, sizeof(next));
+    check_view(&b, END_FIELD(ooa_mpegh_block, trim_end));
     CHECK(b.access_unit == 1 && b.start_sample == 1024 && b.frames == 1024 && !b.preroll_count);
     CHECK(b.source_byte_offset == sizeof(pre) && b.source_bytes == sizeof(next) && !b.trim_start && !b.trim_end);
     samples(&b, second);
@@ -291,14 +310,70 @@ static void raw_samples(void) {
     memset(&b, 0xa5, sizeof(b));
     b.struct_size = END_FIELD(ooa_mpegh_block, pcm);
     push(reader, pre, sizeof(pre), &b, OOA_OK, sizeof(pre));
-    CHECK(b.epoch == epoch && !b.start_sample && !b.access_unit && b.written_size == b.struct_size);
-    for (size_t i = b.struct_size; i < sizeof(b); ++i) CHECK(((const unsigned char*)&b)[i] == 0xa5);
+    check_view(&b, END_FIELD(ooa_mpegh_block, pcm));
+    CHECK(b.epoch == epoch && !b.start_sample && !b.access_unit);
     samples(&b, first);
     push(reader, next, sizeof(next) - 1, &b, OOA_CORRUPT, 0);
     ooa_diagnostic d = {.struct_size = sizeof(d)};
     CHECK(api.mpegh_diagnostic(reader, &d) == OOA_OK && d.stage == OOA_STAGE_BASE && d.source_byte_offset == sizeof(pre));
     api.mpegh_destroy(reader);
 }
+
+#if OOA_ABI_MINOR >= 70
+static void bed(unsigned enabled) {
+    /* fixtures/mpegh_bed.py config(6), frames(6)[0]. */
+    static const uint8_t config[] = {0x0c, 0x19, 0x01, 0x80, 0x0a, 0x32, 0x00, 0x04, 0x80, 0x00};
+    static const uint8_t au[] = {
+        0x88, 0x12, 0x2d, 0x00, 0xd9, 0xd6, 0x80, 0x5d, 0x9c, 0x16, 0x80, 0x40, 0x3a, 0xeb,
+        0x40, 0x08, 0x46, 0x04, 0x09, 0x16, 0x80, 0x78, 0x35, 0xa0, 0x1d, 0x8f, 0x60
+    };
+    static const struct { uint32_t role, bin; } channels[] = {
+        {OOA_FRONT_LEFT, 4}, {OOA_FRONT_RIGHT, 5}, {OOA_CENTRE, 6},
+        {OOA_LFE, 1}, {OOA_SURROUND_LEFT, 8}, {OOA_SURROUND_RIGHT, 9}
+    };
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_MPEGH_FD_BED};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.required_flags = OOA_MPEGH_FD_BED;
+    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT, .epoch = epoch,
+                          .raw_config = config, .raw_config_bytes = sizeof(config)};
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_BED;
+    if (!enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b;
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_mpegh_block, speaker_roles) - 1;
+    push(reader, au, sizeof(au), &b, OOA_ABI_MISMATCH, 0);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_ABI_MISMATCH);
+    CHECK(((const unsigned char*)&b)[END_FIELD(ooa_mpegh_block, speaker_roles) - 1] == 0xa5);
+    b.struct_size = END_FIELD(ooa_mpegh_block, speaker_roles);
+    push(reader, au, sizeof(au), &b, OOA_OK, sizeof(au));
+    check_view(&b, END_FIELD(ooa_mpegh_block, speaker_roles));
+    CHECK(b.epoch == epoch && !b.access_unit && !b.source_byte_offset && b.source_bytes == sizeof(au));
+    CHECK(b.independent && !b.start_sample && b.frames == 1024 && b.sample_rate == 48000);
+    CHECK(b.cicp_layout == 6 && b.channels == 6 && b.speaker_roles && b.pcm);
+    /* Direct sine-windowed IMDCT. Scale 180 gives 2^20 / (32768 * 1024) = 1/32. */
+    const double step = acos(-1.0) / 1024;
+    for (unsigned ch = 0; ch < b.channels; ++ch) {
+        CHECK(b.cicp_speakers && b.cicp_speakers[ch] == ch);
+        CHECK(b.speaker_roles[ch] == channels[ch].role);
+        const unsigned k = channels[ch].bin;
+        const double gain = (k % 2 ? -pow(2.0, 4.0 / 3.0) : 1.0) / 32;
+        for (unsigned n = 0; n < b.frames; ++n) {
+            const double value = gain * cos(step * (n + 512.5) * (k + 0.5)) * sin(step * (n + 0.5) / 2);
+            CHECK(fabs(b.pcm[n * b.channels + ch] - value) < 5e-8);
+        }
+    }
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+#endif
 
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
@@ -326,6 +401,9 @@ int main(int argc, char** argv) {
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     query.required_flags = 1;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+#if OOA_ABI_MINOR >= 70
+    if (api.abi_minor >= 70) bed(enabled);
+#endif
 
     ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM, .epoch = epoch};
     if (!enabled) {

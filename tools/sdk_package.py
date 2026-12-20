@@ -95,14 +95,11 @@ def check_mpegh_fd(metadata: dict) -> None:
     enabled = "mpegh_fd" in metadata["features"]
     abi = metadata["abi"]
     version = abi["major"], abi["minor"]
-    for feature, minor in (("mpegh_fd_dependent", 64), ("mpegh_fd_short", 65),
-                           ("mpegh_fd_kbd", 66), ("mpegh_fd_tns", 66), ("mpegh_fd_separate", 69)):
+    for feature, minor in build_sdk.MPEGH_FD_MIN_MINOR.items():
         if (feature in metadata["features"]) != (enabled and version >= (1, minor)):
             raise BuildError(f"{feature} capability disagrees with MPEG-H FD reader or ABI")
     if not enabled:
         return
-    if version < (1, 63):
-        raise BuildError("MPEG-H FD requires ABI 1.63 or later")
     archive = metadata["materials"].get("ffmpeg")
     if not archive or metadata["dependencies"].get("FFmpeg", {}).get("archive_sha256") != archive:
         raise BuildError("MPEG-H spectral table source differs from the SDK materials")

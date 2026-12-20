@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H LC stereo over the Python host ABI with self-authored spectral vectors."""
+"""MPEG-H LC speaker channels over the Python host ABI with self-authored spectral vectors."""
 import argparse
 import math
 from pathlib import Path
 import sys
 import unittest
 
-from fixtures import mpegh_separate, mpegh_tns, mpegh_windows
+from fixtures import mpegh_bed, mpegh_explicit, mpegh_separate, mpegh_tns, mpegh_windows
 from fixtures.mpegh_fd import reference
 from fixtures.mpegh_history import HISTORY
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
@@ -23,7 +23,7 @@ class Availability(unittest.TestCase):
         report = library.capability_report()['features']
         for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64), ('mpegh_fd_short', 65),
                                ('mpegh_fd_kbd', 66), ('mpegh_fd_tns', 66),
-                               ('mpegh_fd_separate', 69)):
+                               ('mpegh_fd_separate', 69), ('mpegh_fd_bed', 70)):
             enabled = not args.disabled and library.abi >= (1, minor)
             if library.abi >= (1, minor):
                 self.assertIn(feature, capabilities)
@@ -35,6 +35,10 @@ class Availability(unittest.TestCase):
             self.assertEqual(missing.exception.feature, 'mpegh_fd')
         else:
             library.require('mpegh_fd')
+        if 'mpegh_fd_bed' in capabilities and not capabilities['mpegh_fd_bed']:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                library.mpegh_reader(bed=True)
+            self.assertEqual(missing.exception.feature, 'mpegh_fd_bed')
 
 
 class MpeghHost(unittest.TestCase):
@@ -139,12 +143,13 @@ class MpeghHost(unittest.TestCase):
             reader.reset()
             reject_entry(both_reset)
 
-    def check_reference(self, block, expected):
-        self.assertEqual((block.sample_rate, block.channels, block.speakers), (RATE, 2, ('L', 'R')))
-        self.assertEqual((block.frames, len(block.pcm), len(expected)), (N, 2*N, N))
-        for n, pair in enumerate(expected):
-            for ch, value in enumerate(pair):
-                self.assertAlmostEqual(block.pcm[2*n + ch], value, delta=2e-8)
+    def check_reference(self, block, expected, speakers=('L', 'R')):
+        channels = len(speakers)
+        self.assertEqual((block.sample_rate, block.channels, block.speakers), (RATE, channels, speakers))
+        self.assertEqual((block.frames, len(block.pcm), len(expected)), (N, channels*N, N))
+        for n, sample in enumerate(expected):
+            for ch, value in enumerate(sample):
+                self.assertAlmostEqual(block.pcm[channels*n + ch], value, delta=2e-8)
 
     def check_sequence(self, raw, full, expected, discard):
         self.assertEqual(len(full), len(raw))
@@ -243,6 +248,130 @@ class MpeghHost(unittest.TestCase):
         # The common code immediately after this hidden AU needs two
         # different leading slopes and two different arithmetic lengths.
         self.check_sequence(raw, full, mpegh_separate.reference(), discard=3)
+
+    def test_bed_opt_in(self):
+        # Two single-channel elements still require opt-in, even in CICP 2.
+        for layout in (2, 6):
+            config = mpegh_bed.config(layout)
+            with self.assertRaises(ooa.Error) as failed:
+                library.mpegh_reader(input_mode='access_unit', raw_config=config)
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+            with library.mpegh_reader() as reader, self.assertRaises(ooa.Error) as failed:
+                reader.push(packet(1, config))
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+
+        if 'mpegh_fd_bed' not in ooa.FEATURES:  # An older installed Python package.
+            return
+        with self.assertRaises(TypeError):
+            library.mpegh_reader(bed='false')
+        stereo = CFG + packet(2, frame(GAINS[0]))
+        with library.mpegh_reader() as reader:
+            block, = reader.decode([stereo])
+        self.assertEqual((block.cicp_layout, block.cicp_speakers, block.speakers), (2, (0, 1), ('L', 'R')))
+        if library.abi >= (1, 70):
+            with library.mpegh_reader(bed=True) as reader:
+                self.assertEqual(list(reader.decode([stereo])), [block])
+
+    def test_bed_pcm_and_seek(self):
+        if library.abi < (1, 70):
+            self.skipTest('coded speaker beds require ABI 1.70')
+        for layout, speakers in mpegh_bed.LAYOUTS.items():
+            with self.subTest(layout=layout):
+                raw = mpegh_bed.frames(layout)
+                config = mpegh_bed.config(layout)
+                with library.mpegh_reader(bed=True, input_mode='access_unit', raw_config=config) as reader:
+                    blocks = list(reader.decode(raw * 2))
+                    reader.reset()
+                    # Seek to the second independent entry. Its successor needs
+                    # arithmetic contexts and overlap for every coded element.
+                    resumed, = reader.decode(raw, preroll=1)
+                self.assertEqual(len(blocks), 4)
+                self.assertEqual((resumed.epoch, resumed.access_unit, resumed.start_sample), (1, 1, N))
+                self.assertEqual(resumed.pcm, blocks[3].pcm)
+                self.assertEqual((resumed.cicp_layout, resumed.speakers), (layout, speakers))
+                expected = mpegh_bed.reference(layout)
+                for i, block in enumerate(blocks[:2]):
+                    self.assertEqual((block.cicp_layout, block.independent, block.start_sample), (layout, i == 0, i*N))
+                    self.check_reference(block, expected[i*N:(i+1)*N], speakers)
+
+    def test_bed_trim_and_layout_reset(self):
+        if library.abi < (1, 70):
+            self.skipTest('coded speaker beds require ABI 1.70')
+        first, second = (packet(2, au) for au in mpegh_bed.frames(19))
+        config = packet(1, mpegh_bed.config(19))
+        stream = config + packet(17, (0x8000 + N).to_bytes(2, 'big')) + first + TRIM + second
+        with library.mpegh_reader(bed=True) as reader:
+            _, full = reader.decode([config + first + second])
+            reader.reset()
+            hidden, trimmed = reader.decode(stream[i:i+1] for i in range(len(stream)))
+            reader.reset()
+            mono, = reader.decode([packet(1, mpegh_bed.config(1)) + packet(2, mpegh_bed.frames(1)[0])])
+        self.assertEqual((mono.epoch, mono.cicp_layout, mono.cicp_speakers, mono.speakers), (2, 1, (2,), ('C',)))
+        for block in (hidden, trimmed):
+            self.assertEqual((block.cicp_layout, block.speakers, block.channels), (19, mpegh_bed.LAYOUTS[19], 12))
+            self.assertEqual(block.cicp_speakers, (0, 1, 2, 3, 8, 9, 13, 14, 17, 18, 20, 21))
+            self.assertEqual((block.epoch, block.start_sample), (1, 0))
+        self.assertEqual((hidden.frames, hidden.trim_end, len(hidden.pcm)), (0, N, 0))
+        self.assertEqual((trimmed.frames, trimmed.trim_start, trimmed.source_byte_offset),
+                         (N - 96, 96, len(stream) - len(second)))
+        self.assertEqual(trimmed.pcm, full.pcm[96*full.channels:])
+
+    def test_explicit_bed_order(self):
+        if library.abi < (1, 70):
+            self.skipTest('coded speaker beds require ABI 1.70')
+        config, raw = mpegh_explicit.CONFIG, mpegh_explicit.FRAMES
+        with library.mpegh_reader(bed=True, input_mode='access_unit', raw_config=config) as reader:
+            full = list(reader.decode(raw))
+        stream = packet(1, config) + b''.join(packet(2, au) for au in raw)
+        with library.mpegh_reader(bed=True) as reader:
+            resumed, = reader.decode([stream], preroll=1)
+            reader.reset()
+            # A new list can retain the same role names (Tbl/Tbr) at different positions.
+            indices = (19, 22, 25, 30, 31)
+            top, = reader.decode([packet(1, mpegh_explicit.config(indices)) + packet(2, mpegh_explicit.au(indices, 0))])
+        self.assertEqual(top.cicp_speakers, indices)
+        self.assertEqual(top.speakers, ('Tfc', 'Tbc', 'TC', 'Tbl', 'Tbr'))
+        self.assertEqual(len(full), 2)
+        self.assertEqual(resumed.pcm, full[1].pcm)
+        for block in (*full, resumed):
+            self.assertEqual((block.cicp_layout, block.cicp_speakers), (0, mpegh_explicit.INDICES))
+        self.assertEqual(resumed.speakers, mpegh_explicit.SPEAKERS)
+        expected = mpegh_explicit.reference()
+        for i, block in enumerate(full):
+            self.check_reference(block, expected[i*N:(i+1)*N], mpegh_explicit.SPEAKERS)
+
+    def test_bed_scene_routing(self):
+        if library.abi < (1, 70) or not library.capabilities()['scene_render']:
+            self.skipTest('requires MPEG-H beds and the scene renderer')
+        # The coded 7.1.4 and 9.1.6 sequences have rears before sides.
+        # 9.1.6 also carries top rear before top side.
+        for cicp, target, slots in (
+                (2, '2.0', range(2)), (6, '5.1', range(6)), (12, '7.1', range(8)), (16, '5.1.4', range(10)),
+                (19, '7.1.4', (0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11)),
+                (0, '9.1.6', (0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11, 14, 15, 12, 13))):
+            with self.subTest(layout=target):
+                cfg = mpegh_bed.config(cicp) if cicp else mpegh_explicit.CONFIG
+                aus = mpegh_bed.frames(cicp) if cicp else mpegh_explicit.FRAMES
+                with library.mpegh_reader(bed=True, epoch=3) as reader:
+                    raw = packet(1, cfg) + TRIM + b''.join(packet(2, au) for au in aus)
+                    blocks = list(reader.decode([raw]))
+                    reader.reset()
+                    hidden, = reader.decode([packet(1, cfg) + packet(17, b'\xa4\x00') + packet(2, aus[0])])
+                    self.assertIsNone(hidden.scene())
+                with library.renderer(target, sample_rate=RATE, epoch=3) as renderer:
+                    self.assertEqual([b.start_sample for b in blocks], [0, N - 96])
+                    for block in blocks:
+                        scene = block.scene()
+                        expected = tuple(block.pcm[i::block.channels] for i in slots)
+                        self.assertEqual((scene.epoch, scene.sample_count), (3, block.frames))
+                        if cicp in (16, 19):
+                            pos = scene.elements[0].speakers[-2].position
+                            self.assertEqual(pos, (110 if cicp == 16 else 135, 35, 1.))
+                        for i in range(len(block.pcm)):
+                            block.pcm[i] = 0
+                        out = renderer.process(scene)
+                        self.assertEqual((out.start_sample, out.delay_samples), (block.start_sample, 0))
+                        self.assertEqual(tuple(out.planes), expected)
 
     def test_partial_packets_and_pending_input(self):
         first, second, third = (packet(2, frame(g)) for g in GAINS[:3])

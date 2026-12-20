@@ -92,8 +92,18 @@ CONFIG_COMPONENTS = {
     "adm-read": ("adm", "bw64", "zlib"),
     "full": None,
 }
-MPEGH_FD_FEATURES = ("mpegh_fd", "mpegh_fd_dependent", "mpegh_fd_short", "mpegh_fd_kbd", "mpegh_fd_tns",
-                     "mpegh_fd_separate")
+# The same backend enables all of these. Older packages declare only the
+# features introduced by their installed ABI.
+MPEGH_FD_MIN_MINOR = {
+    "mpegh_fd": 63,
+    "mpegh_fd_dependent": 64,
+    "mpegh_fd_short": 65,
+    "mpegh_fd_kbd": 66,
+    "mpegh_fd_tns": 66,
+    "mpegh_fd_separate": 69,
+    "mpegh_fd_bed": 70,
+}
+MPEGH_FD_FEATURES = tuple(MPEGH_FD_MIN_MINOR)
 CONFIG_FEATURES = {
     "core": ("truehd_decode", "dts_uhd_objects"),
     "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects",

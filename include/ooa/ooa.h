@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 69u
+#define OOA_ABI_MINOR 70u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -240,7 +240,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_ASF_SEVEN_CHANNELS, OOA_CAP_MPEGH_FD_DEPENDENT, OOA_CAP_AC4_DIRECT_OBJECTS,
        OOA_CAP_AC4_OAMD, OOA_CAP_MPEGH_FD_SHORT, OOA_CAP_AC4_AJOC_CORE,
        OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS,
-       OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE };
+       OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE, OOA_CAP_MPEGH_FD_BED };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1771,7 +1771,11 @@ typedef struct {
    derived windows and temporal noise shaping, selected by the bitstream.
    OOA_CAP_MPEGH_FD_SEPARATE (1.69) permits separate channel windows and
    transitions back to common windows with distinct previous slopes.
-   Set required_flags to zero for both creation and capability queries. */
+   ABI 1.70. Query OOA_CAP_MPEGH_FD_BED with zero flags. Set
+   OOA_MPEGH_FD_BED on creation for one CICP loudspeaker group with
+   SCE, CPE and LFE elements. The default remains a single stereo pair.
+   Bed mode requires output capacity through speaker_roles. */
+enum { OOA_MPEGH_FD_BED = 2u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -1779,7 +1783,7 @@ typedef struct {
     const uint8_t* raw_config;
     uint32_t raw_config_bytes;
 } ooa_mpegh_config;
-/* Interleaved L,R PCM is borrowed until the next push, finish, reset
+/* Interleaved PCM and both speaker arrays are borrowed until the next push, finish, reset
    or destroy. start_sample counts retained frames from zero per epoch.
    trim_start and trim_end count discarded samples per channel. Source
    ranges cover the complete MHAS frame packet including its header, or
@@ -1793,6 +1797,12 @@ typedef struct {
     uint32_t source_bytes;
     uint64_t label;
     uint32_t independent, preroll_count, trim_start, trim_end;
+    /* ABI 1.70. CICP layout ID, or zero for an explicit speaker list.
+       Each array has channels entries in interleaved PCM order. The first
+       gives exact CICP indices, the second OOA_FRONT_LEFT etc. */
+    uint32_t cicp_layout;
+    const uint32_t* cicp_speakers;
+    const uint32_t* speaker_roles;
 } ooa_mpegh_block;
 
 /* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.

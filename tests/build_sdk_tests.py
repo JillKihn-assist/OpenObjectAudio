@@ -699,7 +699,8 @@ directory.mkdir()
         every = [component("kissfft", "OOA_KISSFFT_PREFIX"), component("libear", "OOA_LIBEAR_PREFIX"),
                  component("adm", "OOA_ADM_PREFIX", ["libear"]), component("zlib", "OOA_ZLIB_PREFIX"),
                  component("oar", "OOA_OAR_PREFIX")]
-        mpegh = "mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate"
+        mpegh = ("mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;"
+                 "mpegh_fd_separate;mpegh_fd_bed")
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
                              f"decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;{mpegh}"),
@@ -1302,6 +1303,10 @@ class PackageTests(unittest.TestCase):
         separate = [*tns, "mpegh_fd_separate"]
         sdk_package.check_mpegh_fd({**metadata, "abi": abi69, "features": separate})
         sdk_package.check_mpegh_fd({"abi": abi69, "features": []})
+        abi70 = {"major": 1, "minor": 70}
+        bed = [*separate, "mpegh_fd_bed"]
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi70, "features": bed})
+        sdk_package.check_mpegh_fd({"abi": abi70, "features": []})
         for changes in ({"abi": abi64}, {"features": history}, {"features": history[1:], "abi": abi64},
                         {"abi": abi65, "features": history}, {"abi": abi64, "features": short},
                         {"abi": abi65, "features": ["mpegh_fd_short"]},
@@ -1310,6 +1315,8 @@ class PackageTests(unittest.TestCase):
                         {"abi": abi66, "features": [*short, "mpegh_fd_kbd"]},
                         {"abi": abi68, "features": separate}, {"abi": abi69, "features": tns},
                         {"abi": abi69, "features": ["mpegh_fd_separate"]},
+                        {"abi": abi69, "features": bed}, {"abi": abi70, "features": separate},
+                        {"abi": abi70, "features": ["mpegh_fd_bed"]},
                         {"abi": {"major": 1, "minor": 62}},
                         {"materials": {**metadata["materials"], "ffmpeg": "c" * 64}},
                         {"licenses": metadata["licenses"][:-1]}, {"licenses": metadata["licenses"][1:]}):
@@ -1697,6 +1704,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["dts_fixed_heights"])
         self.assertFalse(local["features"]["dts_uhd_objects"])
         self.assertFalse(local["features"]["ac4_asf"])
+        self.assertFalse(local["features"]["mpegh_fd_bed"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])
