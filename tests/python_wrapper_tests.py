@@ -1572,6 +1572,25 @@ class DtsAceTests(unittest.TestCase):
             for channel, values in enumerate(ace.expected(True, len(units))):
                 ace.compare(pcm[channel], values, channel)
 
+    def test_verified_roles_resolve_ace_header_before_binding(self):
+        if self.library.abi < (1, 65):
+            self.skipTest("ACE header disambiguation requires ABI 1.65")
+        unit, planes, _ = next(ace.ambiguous_layouts())
+        with self.reader() as unknown:
+            with self.assertRaises(ooa.Error) as failure:
+                unknown.push(unit)
+            self.assertEqual(failure.exception.status_name, "unsupported")
+        for name, has_loudness in (("centre", True), ("top_rear_centre", False)):
+            roles = (ooa.ROLES.index(name),)
+            with self.reader(ace_source_order=roles) as reader:
+                for epoch in (1, 2):
+                    reader.reset(epoch=epoch)
+                    frame, = reader.decode([unit[:5], unit[5:]])
+                    with frame:
+                        self.assertEqual(frame.ace_info().coded_roles, roles)
+                        self.assertEqual(bool(frame.dts_info().uhd_static_metadata), has_loudness)
+                        ace.compare(frame.copy().planes[0], planes[0], name)
+
     def test_partial_pcm_and_verified_source_permutation(self):
         units = (ace.surround(4, False), ace.surround(4, True))
         # The fixture encodes LFE and centre first, then four pairs in

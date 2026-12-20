@@ -54,6 +54,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
 
     Start each epoch with an independent AU. Libraries with mpegh_fd_dependent
     retain decoding history across AUs, including those fully trimmed in MHAS.
+    With mpegh_fd_short, window switching is automatic. Eight short windows
+    still produce a single block of 1,024 frames before trimming.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,

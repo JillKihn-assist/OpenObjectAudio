@@ -69,8 +69,9 @@ def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: 
 
 
 def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Iterator[RenderedBlock]:
-    """Render consecutive AUs from ac4_reader(direct_objects=True, bind_oamd=True).
+    """Render consecutive AC-4 AUs with bound OAMD.
 
+    Use ac4_reader(direct_objects=True, bind_oamd=True) or ac4_reader(ajoc="objects").
     Start a new iterator after a seek. To retain history, pass preroll AUs through
     this iterator and discard their rendered output. Each yielded block owns its
     planes in the selected loudspeaker layout's order.
@@ -89,7 +90,7 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
             library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch) as renderer:
         for block in chain((first,), stream):
             if not block.oamd_bound or not block.object_count:
-                raise ValueError("AC-4 rendering requires direct objects with bound OAMD")
+                raise ValueError("AC-4 rendering requires object signals with bound OAMD")
             if (block.start_sample != expected or block.epoch != first.epoch or
                     block.sample_rate != first.sample_rate or block.channels != first.channels):
                 raise ValueError("expected contiguous AC-4 blocks of one epoch, rate and object count")

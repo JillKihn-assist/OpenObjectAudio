@@ -1019,8 +1019,9 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "truehd_decode", "truehd_render",  "truehd_isf",    "truehd_binaural",
                                   "dts_decode",    "dts_fixed_heights", "dts_uhd_objects", "ac4_asf",
                                   "ac4_asf_multichannel", "mpegh_fd", "ac4_asf_seven_channels",
-                                  "mpegh_fd_dependent", "ac4_direct_objects", "ac4_oamd"};
-    static_assert(std::size(names) == OOA_CAP_AC4_OAMD + 1);
+                                  "mpegh_fd_dependent", "ac4_direct_objects", "ac4_oamd",
+                                  "mpegh_fd_short", "ac4_ajoc_core", "ac4_ajoc_objects"};
+    static_assert(std::size(names) == OOA_CAP_AC4_AJOC_OBJECTS + 1);
     object features;
     value native_profile, truehd_profile;
     object supported_native, supported_truehd;

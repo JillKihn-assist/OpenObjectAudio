@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
 
+#include <bit>
+
 #ifdef OOA_HAVE_AC4_ASF
 #include "../ac4/asf_decoder.hpp"
 #include "../ac4/pcm.hpp"
@@ -26,6 +28,7 @@ struct ooa_ac4_reader {
 namespace host {
 namespace {
 constexpr uint32_t channel_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
+constexpr uint32_t ajoc_flags = OOA_AC4_AJOC_CORE | OOA_AC4_AJOC_OBJECTS;
 
 #ifdef OOA_HAVE_AC4_ASF
 using namespace ooa;
@@ -84,6 +87,17 @@ ooa_status deliver(ooa_ac4_reader& r, ooa_ac4_block block,
     return output(out, block);
 }
 
+ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const Ac4Inspection& info, std::span<const uint8_t> au) {
+    const auto flags = r.config.required_flags;
+    if (flags == OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(info, au);
+#ifdef OOA_HAVE_AC4_AJOC
+    if (flags == OOA_AC4_AJOC_OBJECTS) return r.decoder.decode_ajoc_objects(info, au);
+#endif
+    if (flags & OOA_AC4_DIRECT_OBJECTS)
+        return r.decoder.decode_objects(info, au, (flags & OOA_AC4_BIND_OAMD) != 0);
+    return r.decoder.decode(info, au, (flags & channel_flags) != 0, (flags & OOA_AC4_ASF_SEVEN_CHANNELS) != 0);
+}
+
 ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& used, ooa_ac4_block* out) {
     if (r.config.input_mode == OOA_ACCESS_UNIT && bytes.size() > 0xffffff)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "AC-4 sample exceeds 24-bit frame length");
@@ -96,10 +110,7 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     if (info.consumed_bytes > UINT64_MAX - r.offset)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "AC-4 byte clock overflow");
     const auto au = r.partial.empty() ? bytes.first(info.consumed_bytes) : std::span<const uint8_t>(r.partial);
-    const auto flags = r.config.required_flags;
-    auto result = (flags & OOA_AC4_DIRECT_OBJECTS)
-        ? r.decoder.decode_objects(info, au, (flags & OOA_AC4_BIND_OAMD) != 0)
-        : r.decoder.decode(info, au, (flags & channel_flags) != 0, (flags & OOA_AC4_ASF_SEVEN_CHANNELS) != 0);
+    auto result = decode_au(r, info, au);
     if (!result.error.empty()) {
         const auto status = result.error.starts_with("unsupported ") ? OOA_UNSUPPORTED : OOA_CORRUPT;
         return fail(r, status, result.oamd_error ? OOA_STAGE_OAMD : OOA_STAGE_BASE, result.error.data());
@@ -116,15 +127,15 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     block.frame_rate_index = info.frame.frame_rate_index;
     block.sequence_counter = info.frame.sequence_counter;
     block.independent = info.frame.iframe_global;
-    block.lookahead_access_units = info.frame.frame_rate_index != 13;
+    block.lookahead_access_units = r.decoder.lookahead();
     block.input_dialnorm_dbfs = result.input.dialnorm_dbfs;
     block.drc_present = result.input.drc;
     block.dialogue_present = result.input.dialogue;
     block.emdf_payloads = result.input.emdf_payloads;
     r.offset += block.source_bytes;
     r.partial.clear();
-    // The centred FIR and its metadata advance together. The final AU
-    // stays pending until finish, with its own clock and source identity.
+    // Resampling and A-JOC reconstruction delay the PCM. Keep its source
+    // identity and updates together until the next AU or finish.
     if (block.lookahead_access_units) {
         block = std::exchange(r.pending, block);
         result.updates.swap(r.pending_updates);
@@ -140,8 +151,9 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     const auto flags = reader->config.required_flags;
     auto minimum = OOA_END_FIELD(ooa_ac4_block, pcm);
-    if (flags & OOA_AC4_BIND_OAMD) minimum = OOA_END_FIELD(ooa_ac4_block, object_updates);
-    else if (flags & (OOA_AC4_ASF_SEVEN_CHANNELS | OOA_AC4_DIRECT_OBJECTS))
+    if (flags & (OOA_AC4_BIND_OAMD | OOA_AC4_AJOC_OBJECTS))
+        minimum = OOA_END_FIELD(ooa_ac4_block, object_updates);
+    else if (flags & (OOA_AC4_ASF_SEVEN_CHANNELS | OOA_AC4_DIRECT_OBJECTS | OOA_AC4_AJOC_CORE))
         minimum = OOA_END_FIELD(ooa_ac4_block, channel_mode);
     if (out->struct_size < minimum) return OOA_ABI_MISMATCH;
 #ifdef OOA_HAVE_AC4_ASF
@@ -178,13 +190,16 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     *out = nullptr;
     ooa_ac4_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_ac4_config, input_mode)); s != OOA_OK) return s;
-    if (c.required_flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD)) return OOA_UNSUPPORTED;
-    if ((c.required_flags & OOA_AC4_DIRECT_OBJECTS) && (c.required_flags & channel_flags))
-        return OOA_INVALID_ARGUMENT;
-    if ((c.required_flags & OOA_AC4_BIND_OAMD) && !(c.required_flags & OOA_AC4_DIRECT_OBJECTS))
-        return OOA_INVALID_ARGUMENT;
+    const auto flags = c.required_flags;
+    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | ajoc_flags)) return OOA_UNSUPPORTED;
+    if ((flags & ajoc_flags) && !std::has_single_bit(flags)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_BIND_OAMD) && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;
     if (c.input_mode > OOA_BYTE_STREAM) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_AC4_ASF
+#ifndef OOA_HAVE_AC4_AJOC
+    if (flags == OOA_AC4_AJOC_OBJECTS) return OOA_UNSUPPORTED;
+#endif
     return guarded([&]() -> ooa_status {
         auto reader = std::make_unique<ooa_ac4_reader>();
         reader->config = c;

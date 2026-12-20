@@ -93,13 +93,14 @@ def check_kissfft(metadata: dict) -> None:
 
 def check_mpegh_fd(metadata: dict) -> None:
     enabled = "mpegh_fd" in metadata["features"]
-    history = "mpegh_fd_dependent" in metadata["features"]
     abi = metadata["abi"]
-    if history != (enabled and (abi["major"], abi["minor"]) >= (1, 64)):
-        raise BuildError("MPEG-H history capability disagrees with FD reader or ABI")
+    version = abi["major"], abi["minor"]
+    for feature, minor in (("mpegh_fd_dependent", 64), ("mpegh_fd_short", 65)):
+        if (feature in metadata["features"]) != (enabled and version >= (1, minor)):
+            raise BuildError(f"{feature} capability disagrees with MPEG-H FD reader or ABI")
     if not enabled:
         return
-    if (abi["major"], abi["minor"]) < (1, 63):
+    if version < (1, 63):
         raise BuildError("MPEG-H FD requires ABI 1.63 or later")
     archive = metadata["materials"].get("ffmpeg")
     if not archive or metadata["dependencies"].get("FFmpeg", {}).get("archive_sha256") != archive:
@@ -111,33 +112,44 @@ def check_mpegh_fd(metadata: dict) -> None:
 
 def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
     enabled = "ac4_asf" in metadata["features"]
-    surround = "ac4_asf_multichannel" in metadata["features"]
     abi = metadata["abi"]
-    if surround != (enabled and (abi["major"], abi["minor"]) >= (1, 62)):
-        raise BuildError("AC-4 multichannel capability disagrees with ASF reader or ABI")
-    seven = "ac4_asf_seven_channels" in metadata["features"]
-    if seven != (enabled and (abi["major"], abi["minor"]) >= (1, 63)):
-        raise BuildError("AC-4 seven-channel capability disagrees with ASF reader or ABI")
-    for feature in ("ac4_direct_objects", "ac4_oamd"):
-        if (feature in metadata["features"]) != (enabled and (abi["major"], abi["minor"]) >= (1, 64)):
+    version = abi["major"], abi["minor"]
+    for feature, minor in (("ac4_asf_multichannel", 62), ("ac4_asf_seven_channels", 63),
+                           ("ac4_direct_objects", 64), ("ac4_oamd", 64), ("ac4_ajoc_core", 65)):
+        if (feature in metadata["features"]) != (enabled and version >= (1, minor)):
             raise BuildError(f"{feature} capability disagrees with ASF reader or ABI")
-    if (abi["major"], abi["minor"]) < (1, 61):
+    ajoc = "ac4_ajoc_objects" in metadata["features"]
+    if ajoc and "ac4_ajoc_core" not in metadata["features"]:
+        raise BuildError("AC-4 A-JOC object reconstruction requires the A-JOC core")
+    if version < (1, 61):
         if enabled:
             raise BuildError("AC-4 ASF requires ABI 1.61 or later")
         return
     materials, dependencies = metadata["materials"], metadata["dependencies"]
     if enabled != ("etsi-ac4-asf" in materials) or enabled != ("ac4-asf" in dependencies):
         raise BuildError("AC-4 ASF capability, material and table receipt disagree")
+    if ajoc != ("ac4-ajoc" in dependencies):
+        raise BuildError("AC-4 A-JOC object capability and table receipt disagree")
     if not enabled:
         return
     receipt = dependencies["ac4-asf"]
     if receipt["archive_sha256"] != materials["etsi-ac4-asf"]:
         raise BuildError("AC-4 ASF table receipt differs from the SDK materials")
-    # The ZIP, its C source and the generated table stay on the build machine.
+    # The ZIPs, their C sources and the generated tables stay on the build machine.
     local = {receipt["archive_sha256"], receipt["member_sha256"], receipt["output_sha256"]["ooa_ac4_asf.hpp"]}
+    if ajoc:
+        tables = dependencies["ac4-ajoc"]
+        for part, material, shared in (("part1", "etsi-ac4-asf", "ac4-asf"), ("part2", "etsi-isf", "isf")):
+            source = tables[part]
+            if source["archive_sha256"] != materials.get(material):
+                raise BuildError(f"AC-4 A-JOC {part} table receipt differs from the SDK materials")
+            if shared in dependencies and source["member_sha256"] != dependencies[shared]["member_sha256"]:
+                raise BuildError(f"AC-4 A-JOC {part} source differs from {shared}")
+            local.update((source["archive_sha256"], source["member_sha256"]))
+        local.add(tables["output_sha256"]["ooa_ac4_ajoc.hpp"])
     for path, digest in files.items():
         if digest in local:
-            raise BuildError(f"AC-4 ASF build material in SDK: {path}")
+            raise BuildError(f"AC-4 {'A-JOC' if ajoc else 'ASF'} build material in SDK: {path}")
     check_kissfft(metadata)
 
 

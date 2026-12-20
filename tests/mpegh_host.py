@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import unittest
 
+from fixtures import mpegh_windows
 from fixtures.mpegh_fd import reference
 from fixtures.mpegh_history import HISTORY
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
@@ -20,7 +21,7 @@ class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
         report = library.capability_report()['features']
-        for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64)):
+        for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64), ('mpegh_fd_short', 65)):
             enabled = not args.disabled and library.abi >= (1, minor)
             self.assertEqual(capabilities[feature], enabled)
             self.assertEqual(report[feature], enabled)
@@ -134,38 +135,61 @@ class MpeghHost(unittest.TestCase):
             reader.reset()
             reject_entry(both_reset)
 
-    def test_dependent_pcm_and_full_trim(self):
-        if library.abi < (1, 64):
-            self.skipTest('dependent frames require ABI 1.64')
-        raw = [bytes.fromhex(au) for au, _ in HISTORY]
-        expected = reference([bins for _, bins in HISTORY])
-        with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
-            full = list(reader.decode(raw))
-            reader.reset(epoch=0)
-            self.assertEqual(list(reader.decode(raw, preroll=2)), full[2:])
+    def check_sequence(self, raw, full, expected, discard):
         self.assertEqual(len(full), len(raw))
+        self.assertEqual(len(expected), len(full) * N)
         for i, block in enumerate(full):
-            self.assertEqual((block.independent, block.access_unit, block.start_sample), (i == 0, i, i*N))
+            independent = bool(raw[i][0] & 0x80)
+            self.assertEqual((block.independent, block.access_unit, block.start_sample), (independent, i, i*N))
             self.assertEqual((block.frames, block.channels, len(block.pcm)), (N, 2, 2*N))
             for n, pair in enumerate(expected[i*N:(i+1)*N]):
                 for ch, value in enumerate(pair):
                     self.assertAlmostEqual(block.pcm[2*n + ch], value, delta=1e-6)
 
-        # Discard AU 1. AU 2 still uses its right arithmetic context and both tails.
+        # Trimming a whole AU must preserve its arithmetic and synthesis history.
         packets = [packet(2, au) for au in raw]
-        packets.insert(1, packet(17, (0x8000 + N).to_bytes(2, 'big')))
+        packets.insert(discard, packet(17, (0x8000 + N).to_bytes(2, 'big')))
         stream = CFG + b''.join(packets)
         with library.mpegh_reader() as reader:
             trimmed = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
         self.assertEqual(len(trimmed), len(full))
         clock = 0
         for i, block in enumerate(trimmed):
-            self.assertEqual((block.access_unit, block.independent, block.start_sample), (i, i == 0, clock))
-            if i == 1:
+            self.assertEqual((block.access_unit, block.independent, block.start_sample), (i, full[i].independent, clock))
+            if i == discard:
                 self.assertEqual((block.frames, block.trim_end, len(block.pcm)), (0, N, 0))
             else:
                 self.assertEqual(block.pcm, full[i].pcm)
                 clock += N
+
+    def test_dependent_pcm_and_full_trim(self):
+        if library.abi < (1, 64):
+            self.skipTest('dependent frames require ABI 1.64')
+        raw = [bytes.fromhex(au) for au, _ in HISTORY]
+        with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
+            full = list(reader.decode(raw))
+            reader.reset(epoch=0)
+            self.assertEqual(list(reader.decode(raw, preroll=2)), full[2:])
+        self.check_sequence(raw, full, reference([bins for _, bins in HISTORY]), discard=1)
+
+    def test_short_windows_and_seek(self):
+        raw = mpegh_windows.FRAMES
+        # AU 10 is an independent frame with eight short windows. Its successor
+        # needs the short tail even when seeking directly to this entry.
+        entry = 10
+        with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
+            if library.abi < (1, 65):
+                with self.assertRaises(ooa.Error) as failed:
+                    reader.push(raw[entry])
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+                return
+            full = list(reader.decode(raw))
+            reader.reset()
+            seek = list(reader.decode(raw[entry:], preroll=1))
+            self.assertEqual([b.pcm for b in seek], [b.pcm for b in full[entry+1:]])
+            self.assertEqual((seek[0].epoch, seek[0].access_unit, seek[0].start_sample), (1, 1, N))
+        # The first stop-start transition follows the fully trimmed short AU.
+        self.check_sequence(raw, full, mpegh_windows.reference(), discard=7)
 
     def test_partial_packets_and_pending_input(self):
         first, second, third = (packet(2, frame(g)) for g in GAINS[:3])

@@ -40,14 +40,16 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "adm_read", "scene_binaural", "oamd_binaural", "oamd_prepare",
             "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
             "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "ac4_asf", "ac4_asf_multichannel",
-            "mpegh_fd", "ac4_asf_seven_channels", "mpegh_fd_dependent", "ac4_direct_objects", "ac4_oamd"]
+            "mpegh_fd", "ac4_asf_seven_channels", "mpegh_fd_dependent", "ac4_direct_objects", "ac4_oamd",
+            "mpegh_fd_short", "ac4_ajoc_core", "ac4_ajoc_objects"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
                  "dts_decode": 8, "dts_fixed_heights": 8, "dts_uhd_objects": 8,
                  "ac4_asf": 61, "ac4_asf_multichannel": 62,
                  "mpegh_fd": 63, "ac4_asf_seven_channels": 63,
-                 "mpegh_fd_dependent": 64, "ac4_direct_objects": 64, "ac4_oamd": 64}
+                 "mpegh_fd_dependent": 64, "ac4_direct_objects": 64, "ac4_oamd": 64,
+                 "mpegh_fd_short": 65, "ac4_ajoc_core": 65, "ac4_ajoc_objects": 65}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -874,15 +876,17 @@ class Library:
 
     def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                    multichannel: bool = False, seven_channels: bool = False,
-                   direct_objects: bool = False, bind_oamd: bool = False) -> Ac4Reader:
-        """Read AC-4 ASF channels or direct object signals with optional OAMD updates."""
+                   direct_objects: bool = False, bind_oamd: bool = False,
+                   ajoc: str | None = None) -> Ac4Reader:
+        """Read AC-4 channels or objects. For A-JOC select ajoc='core' or ajoc='objects'."""
         from .ac4 import Ac4Reader
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
-                         seven_channels=seven_channels, direct_objects=direct_objects, bind_oamd=bind_oamd)
+                         seven_channels=seven_channels, direct_objects=direct_objects, bind_oamd=bind_oamd,
+                         ajoc=ajoc)
 
     def mpegh_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                      raw_config: bytes | bytearray | memoryview | None = None) -> MpeghReader:
-        """Read MPEG-H LC stereo FD from MHAS or raw AUs. ABI 1.64 adds dependent frames."""
+        """Read MPEG-H LC stereo FD from MHAS or raw AUs, including short windows from ABI 1.65."""
         from .mpegh import MpeghReader
         return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config)
 

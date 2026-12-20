@@ -87,10 +87,15 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_ASF_SEVEN_CHANNELS:
     case OOA_CAP_AC4_DIRECT_OBJECTS:
     case OOA_CAP_AC4_OAMD:
+    case OOA_CAP_AC4_AJOC_CORE:
+#endif
+#ifdef OOA_HAVE_AC4_AJOC
+    case OOA_CAP_AC4_AJOC_OBJECTS:
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     case OOA_CAP_MPEGH_FD:
     case OOA_CAP_MPEGH_FD_DEPENDENT:
+    case OOA_CAP_MPEGH_FD_SHORT:
 #endif
     case OOA_CAP_TRUEHD_DECODE:
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
@@ -163,7 +168,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_OAMD)
+        if (q.feature > OOA_CAP_AC4_AJOC_OBJECTS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

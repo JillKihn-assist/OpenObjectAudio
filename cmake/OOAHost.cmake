@@ -138,6 +138,12 @@ if(BUILD_TESTING)
         set(python_args)
         if(NOT TARGET ${backend})
             list(APPEND python_args --disabled)
+        elseif(format STREQUAL "ac4")
+            if(OOA_AC4_AJOC_TABLES_DIR)
+                list(APPEND python_args --objects)
+            endif()
+            add_test(NAME ooa.ac4_ajoc_python COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_ajoc_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${python_args})
         endif()
         add_test(NAME ooa.${format}_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/${format}_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${python_args})

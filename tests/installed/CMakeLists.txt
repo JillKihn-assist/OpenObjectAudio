@@ -112,6 +112,12 @@ function(ooa_installed_pcm_host format enabled)
     add_test(NAME ooa.installed_${format} COMMAND ooa_installed_${format} "$<BOOL:${enabled}>")
     if(NOT enabled)
         set(python_args --disabled)
+    elseif(format STREQUAL "ac4")
+        if(OOA_EXPECT_AC4_AJOC)
+            set(python_args --objects)
+        endif()
+        add_test(NAME ooa.installed_ac4_ajoc COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_ajoc_host.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}" ${python_args})
     endif()
     add_test(NAME ooa.installed_${format}_python COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/../${format}_host.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}" ${python_args})

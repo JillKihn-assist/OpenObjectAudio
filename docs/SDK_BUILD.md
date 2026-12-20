@@ -2,7 +2,7 @@
 
 `tools/build_sdk.py` 串联仓库已有的依赖脚本、第三方 CMake 配方与主 CMake 流程：构建固定依赖，配置并构建 libooa，运行 CTest，安装 SDK，再把安装目录迁移一次并在新位置执行独立消费测试。依赖脚本、补丁、固定版本与收据格式保持不变，本入口只负责编排、缓存与报告。
 
-完整构建和 read 构建中的 `ooa_streams` 与常规 CLI 使用同一个 FFmpeg 9.0.2 前缀，复用 DCA、E-AC-3、AAC 与容器解封装的相应组件。原生 DTS:X 高度处理由 OOA 完成。`OOA_BUILD_STREAMS=OFF` 可在直接配置 CMake 时关闭这些独立模块。默认 SDK 的安装内容保持原有边界，额外组件分别使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 或 `--component transport` 安装。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-ac-3-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
+完整构建和 read 构建中的 `ooa_streams` 与常规 CLI 使用同一个 FFmpeg 9.0.2 前缀，复用 DCA、E-AC-3、AAC 与容器解封装的相应组件。原生 DTS:X 高度处理由 OOA 完成。`OOA_BUILD_STREAMS=OFF` 可在直接配置 CMake 时关闭这些独立模块。默认 SDK 的安装内容保持原有边界，额外组件分别使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 或 `--component transport` 安装。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-ac-3-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
 
 ## 配置
 
@@ -77,11 +77,11 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 `read` 与 `full` 复用同一套 [FFmpeg 9.0.2](../third_party/ffmpeg/README.md) 和双精度 KISS FFT。直接配置 CMake 时，启用码流组件并提供含 AAC 的 `OOA_FFMPEG_PREFIX` 与 `OOA_KISSFFT_PREFIX` 即可。安装测试通过 `OOA_EXPECT_MPEGH_FD` 分别核对 C 和 Python 宿主。SDK 打包时检查两份输入归档的来源记录及许可文件。
 
-[立体声主节目](formats/mpegh-main.md)在 ABI 1.63 起使用 `OOA_CAP_MPEGH_FD`。1.64 起支持 `OOA_CAP_MPEGH_FD_DEPENDENT`，`mpegh_fd_dependent` 与 `mpegh_fd` 同时启用。最小构建保留函数表和分包检查，能力报告中的 `mpegh_fd` 为假。
+[立体声主节目](formats/mpegh-main.md)从 ABI 1.63 起使用 `OOA_CAP_MPEGH_FD`。1.64 加入相依帧能力 `OOA_CAP_MPEGH_FD_DEPENDENT`，1.65 加入过渡窗和分组八短窗能力 `OOA_CAP_MPEGH_FD_SHORT`，每个访问单元仍为 1,024 个样本。当前 `read` 和 `full` 同时启用 `mpegh_fd`、`mpegh_fd_dependent` 和 `mpegh_fd_short`。最小构建保留函数表和分包检查，以上三项均为假。打包和验包按所装 SDK 的 ABI 核对能力。
 
 ### AC-4 ASF
 
-四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。ABI 1.64 起，该选项同时编译 [Part 2 直接对象和 OAMD](formats/ac4-oamd.md)，对应 `ac4_direct_objects`、`ac4_oamd`。读取器交付增益处理前的 PCM 和所选更新。[扬声器渲染](formats/ac4-scene.md)还需启用 libear 的场景渲染路径。A-JOC 信号重构待实现。
+四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。ABI 1.64 起，该选项同时编译 [Part 2 直接对象和 OAMD](formats/ac4-oamd.md)，对应 `ac4_direct_objects`、`ac4_oamd`。读取器交付增益处理前的 PCM 和所选更新。[扬声器渲染](formats/ac4-scene.md)还需启用 libear 的场景渲染路径。ABI 1.65 起，ASF 另提供 [A-JOC 静态下混](#ac-4-a-joc)。
 
 本地构建 `core` 只需 [KISS FFT 131.2.0 源码包](../third_party/kissfft/pinned.json)和 [ETSI TS 103 190-1 V1.4.1 电子附件 ZIP](../third_party/etsi/ac4-asf-pinned.json)。将两份材料保留在本机，使用前核对[附件声明](../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。已启用 ACE 或 JOC 时，ASF 复用同一个双精度 KISS FFT 前缀。
 
@@ -94,6 +94,27 @@ python3 -B tools/build_sdk.py build --config core --with-ac4-asf \
 `materials --with-ac4-asf` 在完整材料清单中追加 `etsi-ac4-asf`。构建按 SHA-256 匹配 ZIP，[提取器](../tools/extract_ac4_asf.py)校验包内源码和生成头，`etsi-ac4-asf-tables` 缓存可跨变体复用。构建入口把表目录和本地 ZIP 分别传给 `OOA_AC4_ASF_TABLES_DIR` 与 `OOA_AC4_ASF_ARCHIVE`，供解码器编译和逐码字对照使用。
 
 ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 时另查 `OOA_CAP_AC4_ASF_MULTICHANNEL`，并按[宿主接口](HOST_API.md#ac-4-的-c-接口)设置创建标志。1.63 起，接收 7.0 或 7.1 时查询 `OOA_CAP_AC4_ASF_SEVEN_CHANNELS`。安装测试核对 `features.ac4_asf`、`features.ac4_asf_multichannel` 和 `features.ac4_asf_seven_channels`，并用 [C11 宿主](../tests/ac4_host.c)和 [Python 封装](../tests/ac4_host.py)读取访问单元和同步帧。SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 以 `ac4-asf` 记录表来源和摘要。打包与验包核对能力、材料、表来源、KISS FFT 许可和摘要。ZIP、包内 C 源文件与生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。
+
+### AC-4 A-JOC
+
+四种配置均可选用以下方式构建 ABI 1.65 的 A-JOC 读取器。宿主按[所需输出](HOST_API.md#ac-4-的-c-接口)查询能力，在创建时单独指定对应标志。
+
+| 构建选项 | A-JOC 能力 | 输出 | 安装测试 |
+| --- | --- | --- | --- |
+| `--with-ac4-asf` | `ac4_ajoc_core` | `OOA_AC4_AJOC_CORE` 交付静态 5.0 或 5.1 下混 | `OOA_EXPECT_AC4_ASF=ON`、`OOA_EXPECT_AC4_AJOC=OFF` |
+| `--with-ac4-ajoc` | 包含 ASF 的全部能力，另启用 `ac4_ajoc_objects` | `OOA_AC4_AJOC_OBJECTS` 交付 dry 矩阵重构的对象信号与 OAMD 更新 | 两项均为 `ON` |
+
+`core --with-ac4-ajoc` 需要 KISS FFT 和两份 [ETSI 电子附件](../third_party/etsi/README.md#ts-103-190-的-ac-4-a-joc-码表与-qmf-窗)。Part 1 复用 ASF 的 `etsi-ac4-asf`，Part 2 复用 ISF 的 `etsi-isf`。A-JOC 引用的 Part 2 V1.3.1 和 ISF 引用的 V1.2.1 附件摘要相同。该配置保持 `OOA_BUILD_JOC_SIGNAL=OFF`，只编译 ASF 和 A-JOC 所需的表。
+
+```sh
+python3 -B tools/build_sdk.py build --config core --with-ac4-ajoc \
+  --materials /path/to/materials --materials /path/to/standards \
+  --cache /tmp/ooa-ajoc/cache --build /tmp/ooa-ajoc/build --install /tmp/ooa-ajoc/install
+```
+
+`materials --with-ac4-ajoc` 在两份 ZIP 的 `needed_by` 中列出 `etsi-ac4-ajoc-tables`。构建调用[提取器](../tools/extract_ac4_ajoc.py)生成 QMF 窗和 dry 矩阵码表，Release 与 sanitize 共享缓存。直接配置 CMake 时在 ASF 的参数之外增加 `OOA_AC4_AJOC_TABLES_DIR`，并以 `OOA_AC4_ASF_ARCHIVE` 和 `OOA_ETSI_ISF_ARCHIVE` 指向本地 ZIP，供逐表对照使用。
+
+安装清单的 `ac4-ajoc` 项来自 `ooa-ac4-ajoc.json`。打包与验包会核对对象重构能力、两个 ZIP 的摘要和共享来源，并按摘要拒绝包含原始附件、包内 C 文件或生成头的 SDK。只启用 ASF 时，`ac4_ajoc_core` 使用 `ac4-asf` 的来源记录。
 
 ### 原生 DTS 可选配置的回归
 

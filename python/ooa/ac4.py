@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""AC-4 ASF channel and direct object decoding on a serial worker."""
+"""AC-4 ASF channels, direct objects and A-JOC on a serial worker."""
 from __future__ import annotations
 
 from array import array
@@ -14,6 +14,7 @@ _AC4_ASF_MULTICHANNEL = 2
 _AC4_ASF_SEVEN_CHANNELS = 4
 _AC4_DIRECT_OBJECTS = 8
 _AC4_BIND_OAMD = 16
+_AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects")}
 _OBJECT_MODE = 0xffffffff
 _LEGACY_MODES = {1: 0, 2: 1, 5: 3, 6: 4}
 _SURROUND = ("L", "R", "C", "Ls", "Rs")
@@ -83,12 +84,12 @@ class Ac4Block:
 
     @property
     def speakers(self) -> tuple[str, ...]:
-        """Speaker identities in PCM order, or an empty tuple for direct objects."""
+        """Speaker identities in PCM order, or an empty tuple for object signals."""
         return _SPEAKERS[self.channel_mode]
 
     @property
     def object_count(self) -> int:
-        """Number of direct object signals, zero for speaker channels."""
+        """Number of direct or reconstructed object signals, zero for speaker channels."""
         return self.channels if self.channel_mode == _OBJECT_MODE else 0
 
 
@@ -109,20 +110,32 @@ def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
 
 
 class Ac4Reader(_PcmReader[Ac4Block]):
-    """Supply AC40/AC41 sync frame chunks or one raw_ac4_frame per MP4 sample."""
+    """Supply AC40/AC41 sync frame chunks or one raw_ac4_frame per MP4 sample.
+
+    For A-JOC, choose the 5.0/5.1 downmix ('core') or reconstructed object PCM
+    with bound OAMD ('objects'). Leave the other signal options disabled.
+    """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  multichannel: bool = False, seven_channels: bool = False,
-                 direct_objects: bool = False, bind_oamd: bool = False):
+                 direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("direct_objects", direct_objects), ("bind_oamd", bind_oamd)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
-        if bind_oamd and not direct_objects:
-            raise ValueError("bind_oamd requires direct_objects")
         feature = "ac4_asf"
-        if direct_objects:
+        if ajoc is not None:
+            if not isinstance(ajoc, str):
+                raise TypeError("ajoc must be a string or None")
+            if ajoc not in _AJOC_MODES:
+                raise ValueError("ajoc must be 'core' or 'objects'")
+            if multichannel or seven_channels or direct_objects or bind_oamd:
+                raise ValueError("ajoc is mutually exclusive with channel, direct_objects and bind_oamd options")
+            config.required_flags, feature = _AJOC_MODES[ajoc]
+        elif bind_oamd and not direct_objects:
+            raise ValueError("bind_oamd requires direct_objects")
+        elif direct_objects:
             if multichannel or seven_channels:
                 raise ValueError("direct_objects is mutually exclusive with multichannel and seven_channels")
             config.required_flags = _AC4_DIRECT_OBJECTS
@@ -136,4 +149,5 @@ class Ac4Reader(_PcmReader[Ac4Block]):
         elif multichannel:
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
-        super().__init__(library, "ac4", feature, config, Block, partial(_copy, oamd_bound=bind_oamd))
+        super().__init__(library, "ac4", feature, config, Block,
+                         partial(_copy, oamd_bound=bind_oamd or ajoc == "objects"))

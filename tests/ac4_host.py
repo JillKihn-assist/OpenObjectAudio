@@ -21,8 +21,11 @@ class Availability(unittest.TestCase):
                                         ('ac4_asf_multichannel', dict(multichannel=True), 62),
                                         ('ac4_asf_seven_channels', dict(seven_channels=True), 63),
                                         ('ac4_direct_objects', dict(direct_objects=True), 64),
-                                        ('ac4_oamd', dict(direct_objects=True, bind_oamd=True), 64)):
-            enabled = not args.disabled and library.abi >= (1, minor)
+                                        ('ac4_oamd', dict(direct_objects=True, bind_oamd=True), 64),
+                                        ('ac4_ajoc_core', dict(ajoc='core'), 65),
+                                        ('ac4_ajoc_objects', dict(ajoc='objects'), 65)):
+            backend = args.objects if feature == 'ac4_ajoc_objects' else not args.disabled
+            enabled = backend and library.abi >= (1, minor)
             self.assertEqual(capabilities[feature], enabled)
             self.assertEqual(report[feature], enabled)
             if not enabled:
@@ -37,6 +40,17 @@ class Availability(unittest.TestCase):
             library.ac4_reader(multichannel='false')
         with self.assertRaises(TypeError):
             library.ac4_reader(seven_channels=1)
+
+    def test_ajoc_selection(self):
+        with self.assertRaises(TypeError):
+            library.ac4_reader(ajoc=False)
+        for invalid in ('', 'direct'):
+            with self.assertRaises(ValueError):
+                library.ac4_reader(ajoc=invalid)
+        for mode in ('core', 'objects'):
+            for other in ('multichannel', 'seven_channels', 'direct_objects', 'bind_oamd'):
+                with self.subTest(ajoc=mode, option=other), self.assertRaises(ValueError):
+                    library.ac4_reader(ajoc=mode, **{other: True})
 
 
 class Ac4Host(unittest.TestCase):
@@ -192,7 +206,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('library')
     parser.add_argument('python_dir')
-    parser.add_argument('--disabled', action='store_true')
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument('--disabled', action='store_true')
+    backend.add_argument('--objects', action='store_true', help='expect A-JOC object reconstruction')
     args = parser.parse_args()
     from python_wrapper_tests import preload_sanitizer
     preload_sanitizer(args.library)

@@ -177,6 +177,42 @@ static void dependent_history(void) {
     api.mpegh_destroy(reader);
 }
 
+/* LONG_START, two groups of 2+6 short transforms, LONG_STOP. The
+   interleaved probes come from direct cosine summation. */
+static void grouped_windows(void) {
+    static const uint8_t data[] = {
+        0x58, 0x10, 8, 0x8a, 0x06, 0x2e, 0x03, 0xaa, 0xc0, 0x3d, 0xc0,
+        0x58, 0x10, 16, 0x0c, 0x1b, 0xf1, 0x48, 0x70, 0x4f, 0x55, 0x45,
+        0xd6, 0x9c, 0x36, 0x93, 0x84, 0x3d, 0x54, 0xd8,
+        0x58, 0x10, 8, 0x0e, 0x06, 0x2d, 0x01, 0x0d, 0x68, 0x08, 0x00
+    };
+    static const double expected[][3][2] = {
+        {{0.000033870495, -0.000021467796}, {0.008524072579, 0.016578341216}, {-0.044160251332, 0.027989648962}},
+        {{-0.044228057328, 0.027690710174}, {-0.059850358661, -0.017998416220}, {0, 0}},
+        {{0, 0}, {0.000251467352, -0.000077284891}, {0.055809143137, 0.022080132161}}
+    };
+    ooa_mpegh_config config = {.struct_size = sizeof(config), .input_mode = OOA_BYTE_STREAM};
+    ooa_mpegh_reader* reader = create(config, OOA_OK);
+    ooa_mpegh_block block = {.struct_size = sizeof(block)};
+    push(reader, stream, 10, &block, OOA_NEED_INPUT, 10);
+    unsigned offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned bytes = 3 + data[offset + 2];
+        push(reader, data + offset, bytes - 1, &block, OOA_NEED_INPUT, bytes - 1);
+        push(reader, data + offset + bytes - 1, sizeof(data) - offset - bytes + 1, &block, OOA_OK, 1);
+        CHECK(block.source_byte_offset == 10 + offset && block.source_bytes == bytes);
+        CHECK(block.access_unit == i && block.start_sample == i * 1024 && block.frames == 1024);
+        samples(&block, expected[i]);
+        if (i == 1) {
+            CHECK(fabs(block.pcm[1200] + 0.001735948641) < 5e-8);
+            CHECK(fabs(block.pcm[1201] + 0.001245970641) < 5e-8);
+        }
+        offset += bytes;
+    }
+    CHECK(api.mpegh_finish(reader, &block) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+
 static void raw_samples(void) {
     /* AudioPreRoll begins with the same configuration at bit 15 and
        VARIABLE[0] at bit 107. Current L,R are (20,+1,188), (31,+1,184).
@@ -235,14 +271,16 @@ static void raw_samples(void) {
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
-    CHECK(ooa_get_api(OOA_ABI_MAJOR, 64, sizeof(api), &api) == OOA_OK);
-    CHECK(api.abi_minor >= 64 && api.written_size >= END_FIELD(ooa_api_v1, mpegh_diagnostic));
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 65, sizeof(api), &api) == OOA_OK);
+    CHECK(api.abi_minor >= 65 && api.written_size >= END_FIELD(ooa_api_v1, mpegh_diagnostic));
     CHECK(api.mpegh_create && api.mpegh_destroy && api.mpegh_push && api.mpegh_finish &&
           api.mpegh_reset && api.mpegh_diagnostic);
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_MPEGH_FD};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     query.feature = OOA_CAP_MPEGH_FD_DEPENDENT;
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.feature = OOA_CAP_MPEGH_FD_SHORT;
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     query.required_flags = 1;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
@@ -276,5 +314,6 @@ int main(int argc, char** argv) {
     api.mpegh_destroy(reader);
     raw_samples();
     dependent_history();
+    grouped_windows();
     return 0;
 }

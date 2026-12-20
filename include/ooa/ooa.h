@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 64u
+#define OOA_ABI_MINOR 65u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -238,7 +238,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_DTS_DECODE, OOA_CAP_DTS_FIXED_HEIGHTS, OOA_CAP_DTS_UHD_OBJECTS,
        OOA_CAP_AC4_ASF, OOA_CAP_AC4_ASF_MULTICHANNEL, OOA_CAP_MPEGH_FD,
        OOA_CAP_AC4_ASF_SEVEN_CHANNELS, OOA_CAP_MPEGH_FD_DEPENDENT, OOA_CAP_AC4_DIRECT_OBJECTS,
-       OOA_CAP_AC4_OAMD };
+       OOA_CAP_AC4_OAMD, OOA_CAP_MPEGH_FD_SHORT, OOA_CAP_AC4_AJOC_CORE,
+       OOA_CAP_AC4_AJOC_OBJECTS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1686,7 +1687,14 @@ enum {
     OOA_AC4_DIRECT_OBJECTS = 8u,
     /* Query OOA_CAP_AC4_OAMD. Combine only with DIRECT_OBJECTS and
        supply a block through object_updates. */
-    OOA_AC4_BIND_OAMD = 16u
+    OOA_AC4_BIND_OAMD = 16u,
+    /* ABI 1.65. Each A-JOC option must be used alone. Query the
+       corresponding OOA_CAP_AC4_AJOC_* feature with zero flags.
+       CORE returns the static 5.0/5.1 downmix through channel_mode.
+       OBJECTS returns dry reconstructed signals with OAMD and requires
+       a block through object_updates. Drain delayed PCM with ac4_finish. */
+    OOA_AC4_AJOC_CORE = 32u,
+    OOA_AC4_AJOC_OBJECTS = 64u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 typedef struct {
@@ -1721,10 +1729,10 @@ typedef struct {
        L,R,C,Ls,Rs then Lb,Rb (5/6), Lw,Rw (7/8) or Tfl,Tfr (9/10).
        Even modes in this range append LFE as the eighth channel.
        OOA_AC4_OBJECT_SIGNALS (1.64): channels counts interleaved
-       direct object signals, in source order, without a speaker map. */
+       direct or reconstructed object signals, without a speaker map. */
     uint32_t reserved_after_emdf, channel_mode;
     /* ABI 1.64. Preserve 1.63 tail padding. Updates are in time order
-       then signal order. With BIND_OAMD, retain previous values until
+       then signal order. With BIND_OAMD or AJOC_OBJECTS, retain values until
        the next update, including in a block without new updates. */
     uint32_t reserved_after_channel_mode, object_update_count;
     const ooa_ac4_object_update* object_updates;
@@ -1738,6 +1746,8 @@ typedef struct {
    OOA_CAP_MPEGH_FD_DEPENDENT (1.64) permits dependent frames after an
    independent AU. Preserve all intervening AUs, including fully trimmed
    ones. Decode from an independent entry point to restore state on seek.
+   OOA_CAP_MPEGH_FD_SHORT (1.65) covers transitions and grouped eight-short
+   windows within the same 1024-sample AU clock.
    Set required_flags to zero for both creation and capability queries. */
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
@@ -1869,8 +1879,9 @@ enum { OOA_DTS_ACE_UNIQUE, OOA_DTS_ACE_PARTIAL, OOA_DTS_ACE_EXTERNAL };
 /* ABI 1.23. An inline group, read only when fully covered by the
    enclosing configuration. Zero selects Table 9-56 and coded order.
    UNARY21 selects the experimental predictive allocation syntax.
-   To supply a verified ordering, list every role in coded order:
-   low frequency, singletons, then adjacent left/right pairs. */
+   Supply every role in coded order, low frequency, individual mono
+   streams, then left/right pairs from the stereo streams. In ABI 1.65
+   this order can also distinguish two valid metadata header layouts. */
 typedef struct {
     uint32_t prediction, source_count;
     uint32_t source_roles[OOA_DTS_ACE_MAX_CHANNELS];
