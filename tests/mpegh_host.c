@@ -213,6 +213,38 @@ static void grouped_windows(void) {
     api.mpegh_destroy(reader);
 }
 
+/* fixtures/mpegh_tns.py AU 0 has common TNS, AU 1 switches
+   to a KBD tail with individual left and right filters. */
+static void tns_windows(void) {
+    static const uint8_t common[] = {
+        0x98, 0x0e, 0x3f, 0x79, 0x03, 0xc0, 0x80, 0x23, 0xda, 0x00, 0x06, 0x0b,
+        0x46, 0x54, 0x4b, 0x4a, 0x40, 0x2e, 0x4d, 0x46, 0x54
+    };
+    static const uint8_t separate[] = {
+        0x1b, 0x16, 0x1d, 0x20, 0x07, 0x87, 0xc2, 0x00, 0x1e, 0x00, 0x20, 0x1e,
+        0x00, 0x1e, 0xe9, 0xe7, 0xeb, 0x8f, 0xd6, 0x35, 0x10, 0x05, 0x81, 0x32,
+        0x07, 0x68, 0x68, 0x22, 0x5c, 0xc0
+    };
+    const double first[][2] = {
+        {0.000008398909, -0.000001440789}, {0.001838200871, 0.002686048122}, {-0.010950473117, 0.001878496517}
+    };
+    const double second[][2] = {
+        {-0.011057715055, 0.002028312088}, {-0.004522711676, -0.012231174007}, {0.000869630451, -0.007931710234}
+    };
+    ooa_mpegh_config cfg = {.struct_size = sizeof(cfg), .input_mode = OOA_ACCESS_UNIT,
+                            .raw_config = stream + 3, .raw_config_bytes = 7};
+    ooa_mpegh_reader* reader = create(cfg, OOA_OK);
+    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    push(reader, common, sizeof(common), &b, OOA_OK, sizeof(common));
+    CHECK(b.independent && b.frames == 1024 && !b.start_sample);
+    samples(&b, first);
+    push(reader, separate, sizeof(separate), &b, OOA_OK, sizeof(separate));
+    CHECK(!b.independent && b.frames == 1024 && b.start_sample == 1024);
+    samples(&b, second);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+
 static void raw_samples(void) {
     /* AudioPreRoll begins with the same configuration at bit 15 and
        VARIABLE[0] at bit 107. Current L,R are (20,+1,188), (31,+1,184).
@@ -271,8 +303,8 @@ static void raw_samples(void) {
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
-    CHECK(ooa_get_api(OOA_ABI_MAJOR, 65, sizeof(api), &api) == OOA_OK);
-    CHECK(api.abi_minor >= 65 && api.written_size >= END_FIELD(ooa_api_v1, mpegh_diagnostic));
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 66, sizeof(api), &api) == OOA_OK);
+    CHECK(api.abi_minor >= 66 && api.written_size >= END_FIELD(ooa_api_v1, mpegh_diagnostic));
     CHECK(api.mpegh_create && api.mpegh_destroy && api.mpegh_push && api.mpegh_finish &&
           api.mpegh_reset && api.mpegh_diagnostic);
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_MPEGH_FD};
@@ -281,6 +313,10 @@ int main(int argc, char** argv) {
     query.feature = OOA_CAP_MPEGH_FD_DEPENDENT;
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     query.feature = OOA_CAP_MPEGH_FD_SHORT;
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.feature = OOA_CAP_MPEGH_FD_KBD;
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.feature = OOA_CAP_MPEGH_FD_TNS;
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     query.required_flags = 1;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
@@ -315,5 +351,6 @@ int main(int argc, char** argv) {
     raw_samples();
     dependent_history();
     grouped_windows();
+    tns_windows();
     return 0;
 }

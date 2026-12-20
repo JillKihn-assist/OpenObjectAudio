@@ -23,8 +23,9 @@ class Availability(unittest.TestCase):
                                         ('ac4_direct_objects', dict(direct_objects=True), 64),
                                         ('ac4_oamd', dict(direct_objects=True, bind_oamd=True), 64),
                                         ('ac4_ajoc_core', dict(ajoc='core'), 65),
-                                        ('ac4_ajoc_objects', dict(ajoc='objects'), 65)):
-            backend = args.objects if feature == 'ac4_ajoc_objects' else not args.disabled
+                                        ('ac4_ajoc_objects', dict(ajoc='objects'), 65),
+                                        ('ac4_ajoc_wet', dict(ajoc='wet'), 66)):
+            backend = args.objects if feature in ('ac4_ajoc_objects', 'ac4_ajoc_wet') else not args.disabled
             enabled = backend and library.abi >= (1, minor)
             self.assertEqual(capabilities[feature], enabled)
             self.assertEqual(report[feature], enabled)
@@ -47,7 +48,7 @@ class Availability(unittest.TestCase):
         for invalid in ('', 'direct'):
             with self.assertRaises(ValueError):
                 library.ac4_reader(ajoc=invalid)
-        for mode in ('core', 'objects'):
+        for mode in ('core', 'objects', 'wet'):
             for other in ('multichannel', 'seven_channels', 'direct_objects', 'bind_oamd'):
                 with self.subTest(ajoc=mode, option=other), self.assertRaises(ValueError):
                     library.ac4_reader(ajoc=mode, **{other: True})

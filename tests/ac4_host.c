@@ -350,7 +350,7 @@ static void ajoc_prefix(ooa_ac4_config config) {
         0x0c, 0x86, 0xf8, 0x32, 0x33, 0xe0, 0xc9, 0x2f, 0x83, 0x26, 0x3e, 0x0c,
         0x9e, 0xf8, 0x30, 0x00, 0x20
     };
-    const unsigned objects = config.required_flags == OOA_AC4_AJOC_OBJECTS;
+    const unsigned objects = config.required_flags != OOA_AC4_AJOC_CORE;
     const uint32_t minimum = objects ? END_FIELD(ooa_ac4_block, object_updates)
                                      : END_FIELD(ooa_ac4_block, channel_mode);
     ooa_ac4_reader* reader = create(config, OOA_OK);
@@ -384,11 +384,50 @@ static void ajoc_prefix(ooa_ac4_config config) {
     api.ac4_destroy(reader);
 }
 
+/* First 5.1 AU of fixtures/ac4_wet.py. Probe before the next IMDCT
+   block can affect synthesis. The last plane has only a wet send. */
+static void wet_lfe(ooa_ac4_config config) {
+    static const uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x96, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x53, 0xe1,
+        0x4a, 0x80, 0x18, 0x87, 0x60, 0x04, 0x00, 0x01, 0x06, 0x04, 0x40, 0xf7,
+        0x80, 0x73, 0xe6, 0x3f, 0x9b, 0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbb, 0xff, 0xff, 0xba, 0x61,
+        0xfc, 0xff, 0xdd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xdd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 0xbd, 0xa3, 0x20, 0xc1, 0x00, 0x32,
+        0x00, 0x0c, 0x84, 0x10, 0x03, 0x21, 0xfe, 0x83, 0xfd, 0xc3, 0x73, 0xe0,
+        0x9f, 0x34, 0x9c, 0x71, 0x14, 0x04, 0x91, 0x35, 0x0e, 0x02, 0x00, 0x90,
+        0x1f, 0x06, 0x43, 0x7c, 0x19, 0x19, 0xf0, 0x60, 0x00, 0x20
+    };
+    static const double expected[] = {-0.0044657838345, -0.0000155169098, -0.0002739774521, 8.82929285e-9};
+    config.required_flags = OOA_AC4_AJOC_WET;
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    ooa_ac4_block block = {.struct_size = sizeof(block)};
+    push(reader, packet, 3, &block, OOA_NEED_INPUT, 3);
+    push(reader, packet + 3, sizeof(packet) - 3, &block, OOA_NEED_INPUT, sizeof(packet) - 3);
+    CHECK(api.ac4_finish(reader, &block) == OOA_OK);
+    CHECK(block.channel_mode == OOA_AC4_OBJECT_SIGNALS_LFE_FIRST && block.channels == 4);
+    CHECK(block.frames == 2048 && !block.start_sample && block.lookahead_access_units == 1);
+    CHECK(block.object_update_count == 4 && block.object_updates && block.pcm);
+    for (unsigned ch = 0; ch < block.channels; ++ch) {
+        CHECK(block.object_updates[ch].signal_index == ch);
+        CHECK(fabs(block.pcm[4 * 400 + ch] - expected[ch]) < 5e-10);
+    }
+    CHECK(block.object_updates[0].active && block.object_updates[0].gain == 1);
+    CHECK(api.ac4_finish(reader, &block) == OOA_END);
+    api.ac4_destroy(reader);
+}
+
 static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_OBJECTS};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported <= enabled);
     const unsigned objects = info.supported;
+    query.feature = OOA_CAP_AC4_AJOC_WET;
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == objects);
     query.required_flags = OOA_AC4_AJOC_OBJECTS;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
     if (enabled) {
@@ -398,12 +437,19 @@ static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     config.required_flags = OOA_AC4_AJOC_OBJECTS;
     if (objects) ajoc_prefix(config);
     else create(config, OOA_UNSUPPORTED);
-    const uint32_t ajoc[] = {OOA_AC4_AJOC_CORE, OOA_AC4_AJOC_OBJECTS};
+    config.required_flags = OOA_AC4_AJOC_WET;
+    if (objects) {
+        ajoc_prefix(config);
+        wet_lfe(config);
+    } else create(config, OOA_UNSUPPORTED);
+    const uint32_t ajoc[] = {OOA_AC4_AJOC_CORE, OOA_AC4_AJOC_OBJECTS, OOA_AC4_AJOC_WET};
     const uint32_t other[] = {OOA_AC4_ASF_MULTICHANNEL, OOA_AC4_ASF_SEVEN_CHANNELS,
                               OOA_AC4_DIRECT_OBJECTS, OOA_AC4_BIND_OAMD};
-    config.required_flags = OOA_AC4_AJOC_CORE | OOA_AC4_AJOC_OBJECTS;
-    create(config, OOA_INVALID_ARGUMENT);
     for (unsigned i = 0; i < sizeof(ajoc) / sizeof(*ajoc); ++i) {
+        for (unsigned j = 0; j < i; ++j) {
+            config.required_flags = ajoc[i] | ajoc[j];
+            create(config, OOA_INVALID_ARGUMENT);
+        }
         for (unsigned j = 0; j < sizeof(other) / sizeof(*other); ++j) {
             config.required_flags = ajoc[i] | other[j];
             create(config, OOA_INVALID_ARGUMENT);
@@ -414,8 +460,8 @@ static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
-    CHECK(ooa_get_api(OOA_ABI_MAJOR, 65, sizeof(api), &api) == OOA_OK);
-    CHECK(api.abi_minor >= 65 && api.written_size >= END_FIELD(ooa_api_v1, ac4_diagnostic));
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 66, sizeof(api), &api) == OOA_OK);
+    CHECK(api.abi_minor >= 66 && api.written_size >= END_FIELD(ooa_api_v1, ac4_diagnostic));
     CHECK(api.ac4_create && api.ac4_destroy && api.ac4_push && api.ac4_finish && api.ac4_reset && api.ac4_diagnostic);
     static const struct { uint32_t feature, flags; } profiles[] = {
         {OOA_CAP_AC4_ASF, 0},

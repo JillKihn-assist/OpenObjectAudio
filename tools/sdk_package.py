@@ -95,7 +95,8 @@ def check_mpegh_fd(metadata: dict) -> None:
     enabled = "mpegh_fd" in metadata["features"]
     abi = metadata["abi"]
     version = abi["major"], abi["minor"]
-    for feature, minor in (("mpegh_fd_dependent", 64), ("mpegh_fd_short", 65)):
+    for feature, minor in (("mpegh_fd_dependent", 64), ("mpegh_fd_short", 65),
+                           ("mpegh_fd_kbd", 66), ("mpegh_fd_tns", 66)):
         if (feature in metadata["features"]) != (enabled and version >= (1, minor)):
             raise BuildError(f"{feature} capability disagrees with MPEG-H FD reader or ABI")
     if not enabled:
@@ -121,6 +122,9 @@ def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
     ajoc = "ac4_ajoc_objects" in metadata["features"]
     if ajoc and "ac4_ajoc_core" not in metadata["features"]:
         raise BuildError("AC-4 A-JOC object reconstruction requires the A-JOC core")
+    wet = "ac4_ajoc_wet" in metadata["features"]
+    if wet != (ajoc and version >= (1, 66)):
+        raise BuildError("ac4_ajoc_wet capability disagrees with A-JOC objects or ABI")
     if version < (1, 61):
         if enabled:
             raise BuildError("AC-4 ASF requires ABI 1.61 or later")
@@ -130,15 +134,24 @@ def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
         raise BuildError("AC-4 ASF capability, material and table receipt disagree")
     if ajoc != ("ac4-ajoc" in dependencies):
         raise BuildError("AC-4 A-JOC object capability and table receipt disagree")
+    if wet != ("etsi-ac4-ajoc-pdf" in materials):
+        raise BuildError("AC-4 A-JOC wet capability and Part 1 PDF material disagree")
     if not enabled:
         return
     receipt = dependencies["ac4-asf"]
     if receipt["archive_sha256"] != materials["etsi-ac4-asf"]:
         raise BuildError("AC-4 ASF table receipt differs from the SDK materials")
-    # The ZIPs, their C sources and the generated tables stay on the build machine.
+    # The PDF, ZIPs, their C sources and the generated tables stay on the build machine.
     local = {receipt["archive_sha256"], receipt["member_sha256"], receipt["output_sha256"]["ooa_ac4_asf.hpp"]}
     if ajoc:
         tables = dependencies["ac4-ajoc"]
+        if wet != ("part1_pdf" in tables):
+            raise BuildError("AC-4 A-JOC wet capability and Part 1 PDF receipt disagree")
+        if wet:
+            pdf = materials["etsi-ac4-ajoc-pdf"]
+            if not pdf or tables["part1_pdf"].get("archive_sha256") != pdf:
+                raise BuildError("AC-4 A-JOC Part 1 PDF receipt differs from the SDK materials")
+            local.add(pdf)
         for part, material, shared in (("part1", "etsi-ac4-asf", "ac4-asf"), ("part2", "etsi-isf", "isf")):
             source = tables[part]
             if source["archive_sha256"] != materials.get(material):

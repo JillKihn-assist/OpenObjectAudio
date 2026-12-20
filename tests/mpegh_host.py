@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import unittest
 
-from fixtures import mpegh_windows
+from fixtures import mpegh_tns, mpegh_windows
 from fixtures.mpegh_fd import reference
 from fixtures.mpegh_history import HISTORY
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
@@ -21,7 +21,8 @@ class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
         report = library.capability_report()['features']
-        for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64), ('mpegh_fd_short', 65)):
+        for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64), ('mpegh_fd_short', 65),
+                               ('mpegh_fd_kbd', 66), ('mpegh_fd_tns', 66)):
             enabled = not args.disabled and library.abi >= (1, minor)
             self.assertEqual(capabilities[feature], enabled)
             self.assertEqual(report[feature], enabled)
@@ -135,16 +136,20 @@ class MpeghHost(unittest.TestCase):
             reader.reset()
             reject_entry(both_reset)
 
+    def check_reference(self, block, expected):
+        self.assertEqual((block.sample_rate, block.channels, block.speakers), (RATE, 2, ('L', 'R')))
+        self.assertEqual((block.frames, len(block.pcm), len(expected)), (N, 2*N, N))
+        for n, pair in enumerate(expected):
+            for ch, value in enumerate(pair):
+                self.assertAlmostEqual(block.pcm[2*n + ch], value, delta=2e-8)
+
     def check_sequence(self, raw, full, expected, discard):
         self.assertEqual(len(full), len(raw))
         self.assertEqual(len(expected), len(full) * N)
         for i, block in enumerate(full):
             independent = bool(raw[i][0] & 0x80)
             self.assertEqual((block.independent, block.access_unit, block.start_sample), (independent, i, i*N))
-            self.assertEqual((block.frames, block.channels, len(block.pcm)), (N, 2, 2*N))
-            for n, pair in enumerate(expected[i*N:(i+1)*N]):
-                for ch, value in enumerate(pair):
-                    self.assertAlmostEqual(block.pcm[2*n + ch], value, delta=1e-6)
+            self.check_reference(block, expected[i*N:(i+1)*N])
 
         # Trimming a whole AU must preserve its arithmetic and synthesis history.
         packets = [packet(2, au) for au in raw]
@@ -190,6 +195,32 @@ class MpeghHost(unittest.TestCase):
             self.assertEqual((seek[0].epoch, seek[0].access_unit, seek[0].start_sample), (1, 1, N))
         # The first stop-start transition follows the fully trimmed short AU.
         self.check_sequence(raw, full, mpegh_windows.reference(), discard=7)
+
+    def test_kbd_and_tns(self):
+        raw = mpegh_tns.FRAMES
+        # Independent entries isolate TNS on sine windows, KBD long-start
+        # and short windows without TNS, and finally both tools together.
+        with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
+            for entry in (0, 6, 10, 13):
+                with self.subTest(entry=entry):
+                    reader.reset()
+                    if library.abi < (1, 66):
+                        with self.assertRaises(ooa.Error) as failed:
+                            reader.push(raw[entry])
+                        self.assertEqual(failed.exception.status_name, 'unsupported')
+                    else:
+                        used, block = reader.push(raw[entry])
+                        self.assertEqual((used, block.start_sample, block.independent), (len(raw[entry]), 0, True))
+                        self.check_reference(block, mpegh_tns.reference([entry]))
+            if library.abi < (1, 66):
+                return
+            reader.reset()
+            full = list(reader.decode(raw))
+            reader.reset()
+            seek = list(reader.decode(raw[6:], preroll=1))
+            self.assertEqual([b.pcm for b in seek], [b.pcm for b in full[7:]])
+        # Keep the first short AU's filtered overlap even when it has no output.
+        self.check_sequence(raw, full, mpegh_tns.reference(), discard=2)
 
     def test_partial_packets_and_pending_input(self):
         first, second, third = (packet(2, frame(g)) for g in GAINS[:3])

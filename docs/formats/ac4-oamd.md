@@ -1,20 +1,21 @@
 # AC-4 动态点对象与采样时序
 
-[C 宿主](../HOST_API.md#ac-4-的-c-接口)根据编码方式选择读取器。两种绑定入口的输出块均须覆盖 `object_updates`。每个块同时交付增益处理前的对象 PCM 和本块发生的属性更新。宿主负责应用增益、平滑和空间渲染。
+[C 宿主](../HOST_API.md#ac-4-的-c-接口)根据编码方式选择读取器。绑定入口的输出块须覆盖 `object_updates`。每个块同时交付增益处理前的对象 PCM 和本块发生的属性更新。宿主负责应用增益、平滑和空间渲染。
 
 | 输入 | 最低 ABI | 能力查询 | 创建读取器时的 `required_flags` |
 | --- | --- | --- | --- |
 | [直接编码动态对象](ac4.md#直接编码的动态对象) | 1.64 | `OOA_CAP_AC4_OAMD` | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_BIND_OAMD` |
 | [静态 5.0 下混的 A-JOC 干声重构](ac4-ajoc.md) | 1.65 | `OOA_CAP_AC4_AJOC_OBJECTS` | `OOA_AC4_AJOC_OBJECTS` |
+| [静态 5.0 或 5.1 的 A-JOC 干湿声重构](ac4-ajoc.md) | 1.66 | `OOA_CAP_AC4_AJOC_WET` | `OOA_AC4_AJOC_WET` |
 
 ## 信号与时刻
 
 按 [ETSI TS 103 190-2 V1.3.1 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44)，单组、单个本地音频子流的动态属性有两种来源。
 
 - 直接编码从同组的 `oamd_substream` 取得时序和 `oamd_dyndata_multi`。对象数量为 1、2、3 或 5。独立性由 `b_oamd_ndot` 指定。
-- A-JOC 从音频子流的上混部分取得显式时序和 `oamd_dyndata_single`。对象数量为 1–17，受 [兼容级别](ac4-ajoc.md#码流选择与身份)限制。独立性由 `b_audio_ndot` 指定。音频和更新按 [QMF 时钟](ac4-ajoc.md#qmf-时钟与边界)一同交付。
+- A-JOC 从音频子流的上混部分取得显式时序和 `oamd_dyndata_single`。全频对象数量为 1–17，受 [兼容级别](ac4-ajoc.md#码流选择与身份)限制。独立性由 `b_audio_ndot` 指定。音频和更新按 [QMF 时钟](ac4-ajoc.md#qmf-时钟与边界)一同交付。
 
-按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性顺序与对象信号顺序一致。直接编码采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC 采用重构矩阵行序。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
+按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性顺序与对象信号顺序一致。直接编码采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC 全频对象采用重构矩阵行序。有独立 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于全频对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
 
 码流依次存储每个对象的全部更新。[解析器](../../src/ac4/oamd.cpp)按更新时刻排序，同一时刻按 `signal_index` 递增。若本帧有 `n` 个更新时刻，`object_update_count = n × channels`，每个对象每次都给出完整的属性值。
 

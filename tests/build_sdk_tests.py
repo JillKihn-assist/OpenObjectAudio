@@ -522,16 +522,25 @@ with zipfile.ZipFile(source) as data:
         part2 = self.materials / "renamed part 2"
         with zipfile.ZipFile(part2, "w") as data:
             data.writestr("dry", b"dry matrix")
+        pdf = self.materials / "renamed part 1 pdf"
+        pdf.write_bytes(b"decorrelator coefficients")
         pins = build_sdk.material_pins()
         pins["etsi-isf"] = dict(name="etsi-isf", sha256=build_sdk.digest_file(part2), url="local")
-        (self.repo / "third_party/etsi/ac4-ajoc-pinned.json").touch()
+        pdf_pin = dict(standard="Part 1", source_url="https://example.invalid/part1.pdf", notice="test",
+                       archive_sha256=build_sdk.digest_file(pdf))
+        (self.repo / "third_party/etsi/ac4-ajoc-pinned.json").write_text(json.dumps({"part1_pdf": pdf_pin}))
         (self.repo / "tools/extract_ac4_ajoc.py").write_text("""
-import sys, zipfile
+import argparse, zipfile
 from pathlib import Path
-part1, part2, directory = map(Path, sys.argv[1:])
-directory.mkdir()
-with zipfile.ZipFile(part1) as a, zipfile.ZipFile(part2) as b:
-    (directory / "ooa_ac4_ajoc.hpp").write_bytes(a.read("table") + b.read("dry"))
+args = argparse.ArgumentParser()
+for name in ("part1", "part2", "directory"):
+    args.add_argument(name, type=Path)
+args.add_argument("--part1-pdf", type=Path, required=True)
+inputs = args.parse_args()
+inputs.directory.mkdir()
+with zipfile.ZipFile(inputs.part1) as a, zipfile.ZipFile(inputs.part2) as b:
+    header = inputs.directory / "ooa_ac4_ajoc.hpp"
+    header.write_bytes(a.read("table") + b.read("dry") + inputs.part1_pdf.read_bytes())
 """)
         with self.with_fft(), mock.patch.object(build_sdk, "material_pins", pins.copy):
             with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
@@ -539,18 +548,20 @@ with zipfile.ZipFile(part1) as a, zipfile.ZipFile(part2) as b:
             rows = {row["name"]: row["needed_by"] for row in json.loads(output.getvalue())}
             self.assertEqual(rows["etsi-ac4-asf"], ["etsi-ac4-asf-tables", "etsi-ac4-ajoc-tables"])
             self.assertEqual(rows["etsi-isf"], ["etsi-ac4-ajoc-tables"])
+            self.assertEqual(rows["etsi-ac4-ajoc-pdf"], ["etsi-ac4-ajoc-tables"])
             self.assertEqual(self.build("core", ajoc=True), 0)
             report = self.report("core")
             self.assertEqual([c["component"] for c in report["components"]],
                              ["kissfft", "etsi-ac4-asf-tables", "etsi-ac4-ajoc-tables"])
-            self.assertEqual(report["features"][-2:], ["ac4_ajoc_core", "ac4_ajoc_objects"])
+            self.assertEqual(report["features"][-3:], ["ac4_ajoc_core", "ac4_ajoc_objects", "ac4_ajoc_wet"])
             flags = dict(arg[2:].split("=", 1) for arg in report["cmake_configure"] if arg.startswith("-D"))
             self.assertEqual(flags["OOA_BUILD_JOC_SIGNAL"], "OFF")
             self.assertEqual(flags["OOA_ETSI_ISF_TABLES_DIR"], "")
             self.assertEqual(Path(flags["OOA_AC4_ASF_ARCHIVE"]), part1)
             self.assertEqual(Path(flags["OOA_ETSI_ISF_ARCHIVE"]), part2)
+            self.assertEqual(Path(flags["OOA_AC4_AJOC_PDF"]), pdf)
             directory = Path(flags["OOA_AC4_AJOC_TABLES_DIR"])
-            self.assertEqual((directory / "ooa_ac4_ajoc.hpp").read_bytes(), b"coded datadry matrix")
+            self.assertEqual((directory / "ooa_ac4_ajoc.hpp").read_bytes(), b"coded datadry matrix" + pdf.read_bytes())
             consumer = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo / "tests/installed")])
             self.assertIn("-DOOA_EXPECT_AC4_ASF=ON", consumer)
             self.assertIn("-DOOA_EXPECT_AC4_AJOC=ON", consumer)
@@ -559,12 +570,18 @@ with zipfile.ZipFile(part1) as a, zipfile.ZipFile(part2) as b:
             core = self.report("core")
             self.assertEqual(core["build_tree"], "reused")
             self.assertNotIn("ac4_ajoc_objects", core["features"])
+            self.assertNotIn("ac4_ajoc_wet", core["features"])
             self.assertIn("-DOOA_AC4_AJOC_TABLES_DIR=", core["cmake_configure"])
             self.assertIn("-DOOA_ETSI_ISF_ARCHIVE=", core["cmake_configure"])
+            self.assertIn("-DOOA_AC4_AJOC_PDF=", core["cmake_configure"])
+            pdf.rename(self.materials / "part1.pdf").write_bytes(b"changed")
+            self.assertEqual(self.build("core", ajoc=True), 4)
+            self.assertEqual(self.report("core")["mismatched_materials"][0]["name"], "etsi-ac4-ajoc-pdf")
+            (self.materials / "part1.pdf").unlink()
             part2.unlink()
             self.assertEqual(self.build("core", ajoc=True), 3)
             self.assertEqual(self.report("core")["blocked_components"],
-                             [{"component": "etsi-ac4-ajoc-tables", "missing": ["etsi-isf"]}])
+                             [{"component": "etsi-ac4-ajoc-tables", "missing": ["etsi-isf", "etsi-ac4-ajoc-pdf"]}])
 
     def test_ace_adds_an_independent_native_decoder_to_each_sdk(self):
         pdf = self.materials / "renamed.pdf"
@@ -685,12 +702,13 @@ directory.mkdir()
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
                              "decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;"
-                             "mpegh_fd;mpegh_fd_dependent;mpegh_fd_short"),
+                             "mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns"),
                     "adm-read": (["libear", "adm", "zlib"], "adm_read;truehd_decode;dts_uhd_objects"),
                     "full": (["kissfft", "libear", "adm", "zlib", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural;"
                              "oamd_binaural;oamd_prepare;truehd_decode;truehd_render;truehd_isf;truehd_binaural;"
-                             "dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short")}
+                             "dts_decode;dts_fixed_heights;dts_uhd_objects;"
+                             "mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns")}
         passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "adm-read": {"OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
@@ -1098,7 +1116,7 @@ class PinTests(unittest.TestCase):
                 self.assertTrue((build_sdk.ROOT / path).is_file(), path)
         self.assertEqual(json.loads(json.dumps(pins)), pins)
         ajoc = build_sdk.load_json("third_party/etsi/ac4-ajoc-pinned.json")
-        for part, name in (("part1", "etsi-ac4-asf"), ("part2", "etsi-isf")):
+        for part, name in (("part1", "etsi-ac4-asf"), ("part2", "etsi-isf"), ("part1_pdf", "etsi-ac4-ajoc-pdf")):
             self.assertEqual(ajoc[part]["archive_sha256"], pins[name]["sha256"])
 
     def test_ac4_and_ace_share_one_fft_dependency(self):
@@ -1276,9 +1294,15 @@ class PackageTests(unittest.TestCase):
         abi65 = {"major": 1, "minor": 65}
         short = [*history, "mpegh_fd_short"]
         sdk_package.check_mpegh_fd({**metadata, "abi": abi65, "features": short})
+        abi66 = {"major": 1, "minor": 66}
+        current = [*short, "mpegh_fd_kbd", "mpegh_fd_tns"]
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi66, "features": current})
         for changes in ({"abi": abi64}, {"features": history}, {"features": history[1:], "abi": abi64},
                         {"abi": abi65, "features": history}, {"abi": abi64, "features": short},
                         {"abi": abi65, "features": ["mpegh_fd_short"]},
+                        {"abi": abi65, "features": current}, {"abi": abi66, "features": current[-2:]},
+                        {"abi": abi66, "features": [*short, "mpegh_fd_tns"]},
+                        {"abi": abi66, "features": [*short, "mpegh_fd_kbd"]},
                         {"abi": {"major": 1, "minor": 62}},
                         {"materials": {**metadata["materials"], "ffmpeg": "c" * 64}},
                         {"licenses": metadata["licenses"][:-1]}, {"licenses": metadata["licenses"][1:]}):
@@ -1345,8 +1369,8 @@ class PackageTests(unittest.TestCase):
                 with self.assertRaisesRegex(build_sdk.BuildError, "AC-4 ASF build material in SDK"):
                     self.package("leaked")
 
-    def test_ajoc_package_verifies_shared_sources_and_keeps_both_attachments_local(self):
-        manifest, dependencies, materials, asf_files = self.ac4_sdk(65)
+    def ajoc_sdk(self, minor):
+        manifest, dependencies, materials, asf_files = self.ac4_sdk(minor)
         local = (b"second zip", b"second source", b"ajoc table")
         archive_sha, member_sha, header_sha = (hashlib.sha256(payload).hexdigest() for payload in local)
         materials["etsi-isf"] = {"sha256": archive_sha}
@@ -1354,9 +1378,14 @@ class PackageTests(unittest.TestCase):
                    "part2": {"archive_sha256": archive_sha, "member_sha256": member_sha},
                    "output_sha256": {"ooa_ac4_ajoc.hpp": header_sha}}
         dependencies["ac4-ajoc"] = receipt
-        manifest.write_text(json.dumps(dependencies))
         features = ["ac4_asf", "ac4_asf_multichannel", "ac4_asf_seven_channels", "ac4_direct_objects",
                     "ac4_oamd", "ac4_ajoc_core", "ac4_ajoc_objects"]
+        return manifest, dependencies, materials, features, (*asf_files, *local)
+
+    def test_ajoc_package_verifies_shared_sources_and_keeps_both_attachments_local(self):
+        manifest, dependencies, materials, features, local = self.ajoc_sdk(65)
+        receipt = dependencies["ac4-ajoc"]
+        manifest.write_text(json.dumps(dependencies))
         self.write_report(features=features, materials=materials)
         package = self.package("ajoc")
         with tarfile.open(package) as archive:
@@ -1375,12 +1404,39 @@ class PackageTests(unittest.TestCase):
                         {"materials": {k: v for k, v in metadata["materials"].items() if k != "etsi-isf"}}):
             with self.subTest(changes=changes), self.assertRaises(build_sdk.BuildError):
                 sdk_package.check_ac4_asf({**metadata, **changes}, {})
-        for payload in (*asf_files, *local):
+        for payload in local:
             with self.subTest(payload=payload):
                 (self.sdk / "renamed").write_bytes(payload)
                 self.write_report(features=features, materials=materials)
                 with self.assertRaisesRegex(build_sdk.BuildError, "AC-4 A-JOC build material in SDK"):
                     self.package("leaked")
+
+    def test_ajoc_wet_package_requires_part1_pdf_receipt_but_keeps_pdf_local(self):
+        manifest, dependencies, materials, features, _ = self.ajoc_sdk(66)
+        features.append("ac4_ajoc_wet")
+        pdf = b"local Part 1 PDF"
+        digest = hashlib.sha256(pdf).hexdigest()
+        materials["etsi-ac4-ajoc-pdf"] = {"sha256": digest}
+        dry = dependencies["ac4-ajoc"]
+        dependencies["ac4-ajoc"] = {**dry, "part1_pdf": {"archive_sha256": digest}}
+        manifest.write_text(json.dumps(dependencies))
+        self.write_report(features=features, materials=materials)
+        package = self.package("wet")
+        with tarfile.open(package) as archive:
+            root = package.name.removesuffix(".tar.gz")
+            metadata = json.loads(archive.extractfile(f"{root}/{sdk_package.METADATA}").read())
+        self.assertEqual(metadata["materials"]["etsi-ac4-ajoc-pdf"], digest)
+        for changes in ({"abi": {"major": 1, "minor": 65}}, {"features": features[:-1]},
+                        {"features": [*features[:-2], "ac4_ajoc_wet"]},
+                        {"dependencies": {**dependencies, "ac4-ajoc": dry}},
+                        {"materials": {k: v for k, v in metadata["materials"].items() if k != "etsi-ac4-ajoc-pdf"}},
+                        {"materials": {**metadata["materials"], "etsi-ac4-ajoc-pdf": "e" * 64}}):
+            with self.subTest(changes=changes), self.assertRaises(build_sdk.BuildError):
+                sdk_package.check_ac4_asf({**metadata, **changes}, {})
+        (self.sdk / "renamed").write_bytes(pdf)
+        self.write_report(features=features, materials=materials)
+        with self.assertRaisesRegex(build_sdk.BuildError, "AC-4 A-JOC build material in SDK"):
+            self.package("leaked")
 
     def test_zip_package_is_reproducible_and_unpacks_to_its_checksums(self):
         (self.sdk / "lib/libooa.so.0").unlink(missing_ok=True)

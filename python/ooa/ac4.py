@@ -14,11 +14,14 @@ _AC4_ASF_MULTICHANNEL = 2
 _AC4_ASF_SEVEN_CHANNELS = 4
 _AC4_DIRECT_OBJECTS = 8
 _AC4_BIND_OAMD = 16
-_AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects")}
+_AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
+               "wet": (128, "ac4_ajoc_wet")}
 _OBJECT_MODE = 0xffffffff
+_OBJECT_MODE_LFE_FIRST = 0xfffffffe
 _LEGACY_MODES = {1: 0, 2: 1, 5: 3, 6: 4}
 _SURROUND = ("L", "R", "C", "Ls", "Rs")
-_SPEAKERS = {_OBJECT_MODE: (), 0: ("C",), 1: ("L", "R"), 3: _SURROUND, 4: _SURROUND + ("LFE",),
+_SPEAKERS = {_OBJECT_MODE: (), _OBJECT_MODE_LFE_FIRST: (), 0: ("C",), 1: ("L", "R"),
+             3: _SURROUND, 4: _SURROUND + ("LFE",),
              5: _SURROUND + ("Lb", "Rb"), 6: _SURROUND + ("Lb", "Rb", "LFE"),
              7: _SURROUND + ("Lw", "Rw"), 8: _SURROUND + ("Lw", "Rw", "LFE"),
              9: _SURROUND + ("Tfl", "Tfr"), 10: _SURROUND + ("Tfl", "Tfr", "LFE")}
@@ -44,7 +47,7 @@ class Block(C.Structure):
 
 @dataclass(frozen=True)
 class Ac4ObjectUpdate:
-    """OAMD state for one interleaved signal, timed relative to its output block."""
+    """OAMD state for one signal, timed relative to its block. Ignore x, y, z for LFE."""
 
     signal_index: int
     sample_offset: int
@@ -89,8 +92,13 @@ class Ac4Block:
 
     @property
     def object_count(self) -> int:
-        """Number of direct or reconstructed object signals, zero for speaker channels."""
-        return self.channels if self.channel_mode == _OBJECT_MODE else 0
+        """Number of object signals, including any leading LFE. Zero for speaker channels."""
+        return self.channels if self.channel_mode in (_OBJECT_MODE, _OBJECT_MODE_LFE_FIRST) else 0
+
+    @property
+    def lfe_first(self) -> bool:
+        """True for an object block whose signal 0 carries a dedicated LFE."""
+        return self.channel_mode == _OBJECT_MODE_LFE_FIRST
 
 
 def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
@@ -112,8 +120,10 @@ def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
 class Ac4Reader(_PcmReader[Ac4Block]):
     """Supply AC40/AC41 sync frame chunks or one raw_ac4_frame per MP4 sample.
 
-    For A-JOC, choose the 5.0/5.1 downmix ('core') or reconstructed object PCM
-    with bound OAMD ('objects'). Leave the other signal options disabled.
+    For A-JOC, choose the 5.0/5.1 downmix ('core') or reconstructed objects
+    with bound OAMD. 'objects' accepts dry matrices on a 5.0 downmix. 'wet'
+    also accepts decorrelated contributions and 5.1 downmixes with LFE.
+    Leave the other signal options disabled.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
@@ -129,7 +139,7 @@ class Ac4Reader(_PcmReader[Ac4Block]):
             if not isinstance(ajoc, str):
                 raise TypeError("ajoc must be a string or None")
             if ajoc not in _AJOC_MODES:
-                raise ValueError("ajoc must be 'core' or 'objects'")
+                raise ValueError("ajoc must be 'core', 'objects' or 'wet'")
             if multichannel or seven_channels or direct_objects or bind_oamd:
                 raise ValueError("ajoc is mutually exclusive with channel, direct_objects and bind_oamd options")
             config.required_flags, feature = _AJOC_MODES[ajoc]
@@ -150,4 +160,4 @@ class Ac4Reader(_PcmReader[Ac4Block]):
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
         super().__init__(library, "ac4", feature, config, Block,
-                         partial(_copy, oamd_bound=bind_oamd or ajoc == "objects"))
+                         partial(_copy, oamd_bound=bind_oamd or ajoc in ("objects", "wet")))

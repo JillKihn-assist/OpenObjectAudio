@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """A-JOC downmix and reconstructed signals through the versioned AC-4 reader."""
 import argparse
+from array import array
+from dataclasses import replace
 import sys
 import unittest
 
@@ -8,6 +10,7 @@ from ac4_ajoc_cli import check_pcm, frame, program
 from ac4_host import protected
 from ac4_objects_cli import frame as direct_frame
 from ac4_surround_cli import SPEAKERS, frame as channel_frame
+from fixtures.ac4_wet import matrix, wet_program
 
 
 class AjocCore(unittest.TestCase):
@@ -64,9 +67,147 @@ class AjocCore(unittest.TestCase):
 
 
 class AjocObjects(unittest.TestCase):
-    def test_lfe_and_resampling_require_core(self):
-        # These AUs have a supported static downmix. An explicit request
-        # for object signals must reject both without falling back to it.
+    def test_wet_selection_and_history(self):
+        packets = wet_program()
+        with library.ac4_reader(ajoc='objects') as reader:
+            with self.assertRaises(ooa.Error) as failure:
+                reader.push(packets[0])
+            self.assertEqual(failure.exception.status_name, 'unsupported')
+            reader.reset(epoch=9)
+            dry = list(reader.decode(program(3)))
+
+        if library.abi < (1, 66):
+            return
+        with library.ac4_reader(ajoc='wet', epoch=9) as reader:
+            stream = b''.join(packets)
+            blocks = list(reader.decode(stream[i:i+7] for i in range(0, len(stream), 7)))
+            reader.reset(epoch=9)
+            self.assertEqual(list(reader.decode(packets, preroll=2)), blocks[2:])
+            reader.reset(epoch=9)
+            self.assertEqual(list(reader.decode(program(3))), dry)
+
+        self.assertEqual(len(blocks), len(packets))
+        for i, block in enumerate(blocks):
+            self.assertEqual((block.epoch, block.access_unit, block.sequence_counter), (9, i, i))
+            self.assertEqual((block.source_byte_offset, block.source_bytes),
+                             (sum(map(len, packets[:i])), len(packets[i])))
+            self.assertEqual((block.start_sample, block.frames, block.sample_rate), (2048*i, 2048, 48000))
+            self.assertEqual((block.independent, block.lookahead_access_units), (i % 2 == 0, 1))
+            self.assertEqual((block.object_count, block.channels, block.speakers, len(block.pcm)), (3, 3, (), 6144))
+            self.assertFalse(block.lfe_first)
+            self.assertTrue(block.oamd_bound)
+            self.assertEqual([(u.signal_index, u.sample_offset) for u in block.object_updates],
+                             [(j, 33*i) for j in range(3)])
+        # Object 2 has no dry path. Seven QMF delay slots less the 289-sample
+        # crop and the zero first synthesis tap put its onset at sample 160.
+        wet = blocks[0].pcm[2::3]
+        self.assertEqual(next(i for i, sample in enumerate(wet) if sample), 160)
+        self.assertGreater(max(map(abs, wet)), 1e-5)
+
+    def test_wet_gain_through_empty_update_and_drain(self):
+        if library.abi < (1, 66):
+            self.skipTest('wet reconstruction requires ABI 1.66')
+        # Activate the pure wet row at top front left with -6 dB gain.
+        fields = [(1, 1), (0, 1), (1, 3), (0, 6), (0, 2), (0b10, 2), (0b10, 2)]
+        fields += [(0, 1), (0, 3), (20, 6), (0, 6), (0, 6), (1, 1), (15, 4), (3, 2), (0, 1)]
+        first = frame(3, 0, objects=3, matrix=matrix(0), update_fields=fields)[4:]
+        second = frame(3, 1, objects=3, matrix=matrix(1), independent=False,
+                       update_fields=[(1, 1), (0, 1), (0, 3)])[4:]
+        with library.ac4_reader(ajoc='wet', input_mode='access_unit') as reader:
+            self.assertEqual(reader.push(first), (len(first), None))
+            used, head = reader.push(second)
+            self.assertEqual(used, len(second))
+            tail = reader.finish()
+            self.assertIs(reader.finish(), ooa.END)
+        self.assertEqual([u.signal_index for u in head.object_updates if u.active], [2])
+        self.assertEqual((tail.start_sample, tail.oamd_bound, tail.object_updates), (2048, True, ()))
+        self.assertTrue(any(head.pcm[2::3]) and any(tail.pcm[2::3]))
+        if library.can_render_adm_allocentric():
+            from ooa.ac4_scene import render_objects
+            outputs = list(render_objects(library, [head, tail], layout='5.1.4'))
+            self.assertEqual(len(outputs), 2)
+            for block, output in zip((head, tail), outputs):
+                self.assertEqual((output.start_sample, output.sample_count, len(output.planes)),
+                                 (block.start_sample, 2048, 10))
+                for ch, plane in enumerate(output.planes):
+                    if ch == 6:
+                        for actual, wet in zip(plane, block.pcm[2::3]):
+                            self.assertAlmostEqual(actual, wet * 10**(-6/20), delta=2e-8)
+                    else:
+                        self.assertFalse(any(plane))
+
+    def test_wet_lfe_identity_and_routing(self):
+        if library.abi < (1, 66):
+            self.skipTest('A-JOC LFE reconstruction requires ABI 1.66')
+        with library.ac4_reader(ajoc='wet') as reader:
+            blocks = list(reader.decode(wet_program(lfe=True)))
+            reader.reset()
+            plain = list(reader.decode(wet_program()))
+        self.assertEqual((len(blocks), len(plain)), (5, 5))
+        for i, (block, points) in enumerate(zip(blocks, plain)):
+            self.assertEqual((block.channel_mode, block.lfe_first, block.speakers), (0xfffffffe, True, ()))
+            self.assertEqual((block.object_count, block.channels, block.start_sample), (4, 4, i*2048))
+            self.assertTrue(any(block.pcm[::4]))
+            self.assertEqual([(u.signal_index, u.sample_offset) for u in block.object_updates],
+                             [(j, i*33) for j in range(4)])
+            for ch in range(3):
+                self.assertEqual(block.pcm[ch+1::4], points.pcm[ch::3])
+                self.assertEqual(block.object_updates[ch+1], replace(points.object_updates[ch], signal_index=ch+1))
+        if library.can_render_adm_allocentric():
+            from ooa.ac4_scene import render_objects
+            for layout, width in (('2.0', 2), ('5.1', 6), ('7.1', 8), ('5.1.4', 10)):
+                with self.subTest(layout=layout):
+                    outputs = list(render_objects(library, blocks, layout=layout))
+                    reference = list(render_objects(library, plain, layout=layout))
+                    self.assertEqual((len(outputs), len(reference)), (5, 5))
+                    for block, out, ref in zip(blocks, outputs, reference):
+                        self.assertEqual(len(out.planes), width)
+                        for ch, plane in enumerate(out.planes):
+                            self.assertEqual(plane, block.pcm[::4] if ch == 3 else ref.planes[ch])
+            # Same width and epoch, but signal 0 changes from LFE to a point.
+            with library.ac4_reader(ajoc='objects') as reader:
+                four_points = list(reader.decode(program(3, objects=4)))
+            with self.assertRaises(ValueError):
+                list(render_objects(library, [blocks[0], four_points[1]], layout='5.1'))
+
+    def test_lfe_ramp_interruption(self):
+        if library.abi < (1, 66):
+            self.skipTest('A-JOC LFE reconstruction requires ABI 1.66')
+        # LFE rises to -6 dB over 512 samples starting at 2016. The next AU
+        # interrupts the rise at sample 2080. All full-band points stay off.
+        rise = [(1, 1), (0, 1), (1, 3), (63, 6), (1, 2), (0, 4), (20, 6), (0, 1)] + [(2, 2)]*3
+        fall = [(1, 1), (0, 1), (1, 3), (1, 6), (1, 2)] + [(2, 2)]*4
+        with library.ac4_reader(ajoc='wet') as reader:
+            head, tail = reader.decode([frame(4, 0, objects=3, update_fields=rise),
+                                        frame(4, 1, objects=3, independent=False, update_fields=fall)])
+        self.assertEqual([u.signal_index for u in head.object_updates if u.active], [0])
+        self.assertAlmostEqual(head.object_updates[0].gain, 10**(-6/20))
+        self.assertFalse(tail.object_updates[0].active)
+        if library.can_render_adm_allocentric():
+            from ooa.ac4_scene import render_objects
+            # Probe both sides of every edge with signed impulses.
+            probes = array('f', [0]) * (4096*4)
+            for edge in (2016, 2048, 2080, 2592):
+                probes[4*(edge-1)], probes[4*edge] = 1, -1
+            blocks = [replace(head, pcm=probes[:8192]), replace(tail, pcm=probes[8192:])]
+            for layout, width in (('2.0', 2), ('5.1.2', 8), ('7.1.4', 12)):
+                with self.subTest(layout=layout):
+                    output = list(render_objects(library, blocks, layout=layout))
+                    self.assertEqual(len(output), 2)
+                    for block in output:
+                        self.assertEqual((len(block.planes), block.sample_count), (width, 2048))
+                        for ch, plane in enumerate(block.planes):
+                            if ch != 3:
+                                self.assertFalse(any(plane))
+                                continue
+                            for n, value in enumerate(plane, block.start_sample):
+                                a = max(0, min(64, n-2016+1)) / 513
+                                b = max(0, min(513, n-2080+1)) / 513
+                                self.assertAlmostEqual(value, probes[4*n] * 10**(-6/20) * a * (1-b), delta=1e-8)
+
+    def test_dry_only_rejects_lfe_and_resampling(self):
+        # Both have a supported static downmix. The dry 5.0 profile must
+        # reject these AUs without falling back to speaker channels.
         with library.ac4_reader(ajoc='objects') as reader:
             for packet in (frame(4, 0), frame(3, 0, index=3)):
                 with self.assertRaises(ooa.Error) as failure:

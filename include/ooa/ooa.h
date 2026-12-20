@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 65u
+#define OOA_ABI_MINOR 66u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -239,7 +239,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_ASF, OOA_CAP_AC4_ASF_MULTICHANNEL, OOA_CAP_MPEGH_FD,
        OOA_CAP_AC4_ASF_SEVEN_CHANNELS, OOA_CAP_MPEGH_FD_DEPENDENT, OOA_CAP_AC4_DIRECT_OBJECTS,
        OOA_CAP_AC4_OAMD, OOA_CAP_MPEGH_FD_SHORT, OOA_CAP_AC4_AJOC_CORE,
-       OOA_CAP_AC4_AJOC_OBJECTS };
+       OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1694,16 +1694,24 @@ enum {
        OBJECTS returns dry reconstructed signals with OAMD and requires
        a block through object_updates. Drain delayed PCM with ac4_finish. */
     OOA_AC4_AJOC_CORE = 32u,
-    OOA_AC4_AJOC_OBJECTS = 64u
+    OOA_AC4_AJOC_OBJECTS = 64u,
+    /* ABI 1.66. Select alone after querying OOA_CAP_AC4_AJOC_WET.
+       Accept both dry and decorrelated A-JOC matrices. The same
+       object_updates prefix and delayed delivery rules apply. A 5.1
+       downmix returns OOA_AC4_OBJECT_SIGNALS_LFE_FIRST. */
+    OOA_AC4_AJOC_WET = 128u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
+#define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
     uint64_t epoch;
 } ooa_ac4_config;
 /* ABI 1.64. Each update addresses one zero-based interleaved signal.
    PCM offsets are relative to this block. Positions are room coordinates
-   from left to right, front to back and down to up. Gain is linear. */
+   from left to right, front to back and down to up. Gain is linear.
+   In LFE_FIRST mode signal zero carries LFE, with no spatial coordinates.
+   Apply its timed gain and activity to the LFE feed only. */
 typedef struct {
     uint32_t signal_index, sample_offset, ramp_samples, active;
     double gain, priority, x, y, z;
@@ -1729,10 +1737,12 @@ typedef struct {
        L,R,C,Ls,Rs then Lb,Rb (5/6), Lw,Rw (7/8) or Tfl,Tfr (9/10).
        Even modes in this range append LFE as the eighth channel.
        OOA_AC4_OBJECT_SIGNALS (1.64): channels counts interleaved
-       direct or reconstructed object signals, without a speaker map. */
+       direct or reconstructed object signals, without a speaker map.
+       OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (1.66): channels includes
+       one LFE signal followed by 1 to 17 full-band object signals. */
     uint32_t reserved_after_emdf, channel_mode;
     /* ABI 1.64. Preserve 1.63 tail padding. Updates are in time order
-       then signal order. With BIND_OAMD or AJOC_OBJECTS, retain values until
+       then signal order. With bound or reconstructed objects, retain values until
        the next update, including in a block without new updates. */
     uint32_t reserved_after_channel_mode, object_update_count;
     const ooa_ac4_object_update* object_updates;
@@ -1748,6 +1758,8 @@ typedef struct {
    ones. Decode from an independent entry point to restore state on seek.
    OOA_CAP_MPEGH_FD_SHORT (1.65) covers transitions and grouped eight-short
    windows within the same 1024-sample AU clock.
+   OOA_CAP_MPEGH_FD_KBD and OOA_CAP_MPEGH_FD_TNS (1.66) cover Kaiser-Bessel
+   derived windows and temporal noise shaping, selected by the bitstream.
    Set required_flags to zero for both creation and capability queries. */
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {

@@ -12,15 +12,17 @@ from .render import RenderedBlock, Renderer
 from .scene import AdmDirectSpeaker, Element, Endpoint, GainRamp, SceneFrame, Update
 
 
-def _targets(panner: Renderer, block: Ac4Block, origin: int) -> tuple[tuple[float, ...], ...]:
+def _point_targets(panner: Renderer, block: Ac4Block, origin: int) -> tuple[tuple[float, ...], ...]:
     # Render one unit sample per target on a separate clock. Each output
     # column is the full speaker-gain vector for that update, in bus order.
     motions = []
-    for i, u in enumerate(block.object_updates):
+    for u in block.object_updates:
+        if block.lfe_first and u.signal_index == 0:
+            continue
         # TS 103 190-2 §6.3.9.8.4: left to right, front to back, signed height.
         point = Endpoint((2 * u.x - 1, 1 - 2 * u.y, u.z), u.gain if u.active else 0.0)
-        t = origin + i
-        motions.append(Update(1, "adm_cartesian", "update" if i else "initial", t, t, point, point, t, t))
+        t = origin + len(motions)
+        motions.append(Update(1, "adm_cartesian", "update" if motions else "initial", t, t, point, point, t, t))
     count = len(motions)
     if not count:
         return ()
@@ -52,8 +54,7 @@ def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: 
         signal = index + 1
         ids.append(signal)
         planes.append(block.pcm[begin*n + index:end*n:n])
-        # Reuse the native DirectSpeakers gain interpolator at the actual
-        # direction of each output. LFE has no send from a Cartesian point.
+        # Use the native DirectSpeakers gain interpolator for every route.
         for ch, speaker in enumerate(speakers):
             last = ramp.target[ch]
             first = ramp.start[ch] if at < ramp.end else last
@@ -61,8 +62,11 @@ def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: 
                 continue
             envelope = (GainRamp(ramp.begin, ramp.end, ramp.begin, ramp.end, first)
                         if first != last else None)
-            route = AdmDirectSpeaker(signal, *speaker.position, last, (None, None), (None, None),
-                                     (None, None), None, None, None, (), gain_ramp=envelope)
+            # LFE1 routes by label. ADM still requires a nominal position.
+            lfe = speaker.name == "lfe"
+            position = (0, -30, 1) if lfe else speaker.position
+            route = AdmDirectSpeaker(signal, *position, last, (None, None), (None, None),
+                                     (None, None), None, None, None, ("LFE1",) if lfe else (), gain_ramp=envelope)
             elements.append(Element(signal + ch*n, "adm_direct_speaker", (signal,), (), route))
     return SceneFrame(block.epoch, block.sample_rate, at, end - begin, (0, end - begin),
                       tuple(ids), tuple(planes), tuple(elements))
@@ -71,7 +75,9 @@ def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: 
 def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Iterator[RenderedBlock]:
     """Render consecutive AC-4 AUs with bound OAMD.
 
-    Use ac4_reader(direct_objects=True, bind_oamd=True) or ac4_reader(ajoc="objects").
+    Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
+    object mode with ajoc="objects" or ajoc="wet". A dedicated LFE feeds
+    only the LFE speaker and is omitted on stereo.
     Start a new iterator after a seek. To retain history, pass preroll AUs through
     this iterator and discard their rendered output. Each yielded block owns its
     planes in the selected loudspeaker layout's order.
@@ -92,13 +98,15 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
             if not block.oamd_bound or not block.object_count:
                 raise ValueError("AC-4 rendering requires object signals with bound OAMD")
             if (block.start_sample != expected or block.epoch != first.epoch or
-                    block.sample_rate != first.sample_rate or block.channels != first.channels):
-                raise ValueError("expected contiguous AC-4 blocks of one epoch, rate and object count")
+                    block.sample_rate != first.sample_rate or block.channels != first.channels or
+                    block.channel_mode != first.channel_mode):
+                raise ValueError("expected contiguous AC-4 blocks of one epoch, rate and object layout")
             if block.sequence_counter == 0:
                 ramps.clear()
             planes = tuple(array("f") for _ in renderer.speakers)
-            targets = _targets(panner, block, origin)
+            targets = _point_targets(panner, block, origin)
             origin += len(targets)
+            points = iter(targets)
 
             def append(begin, end):
                 part = renderer.process(_scene(block, renderer.speakers, ramps, begin, end))
@@ -106,12 +114,15 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
                     dest.extend(src)
 
             begin = 0
-            entries = zip(block.object_updates, targets)
-            for at, group in groupby(entries, key=lambda row: row[0].sample_offset):
+            for at, group in groupby(block.object_updates, key=lambda update: update.sample_offset):
                 if at > begin:
                     append(begin, at)
                 t = block.start_sample + at
-                for u, target in group:
+                for u in group:
+                    if block.lfe_first and u.signal_index == 0:
+                        target = tuple(u.gain if u.active and s.name == "lfe" else 0.0 for s in renderer.speakers)
+                    else:
+                        target = next(points)
                     old = ramps.get(u.signal_index)
                     start = old.previous(t) if old else (0.0,) * len(target)
                     # OOA's D+1 convention puts the old gain one sample before activation.

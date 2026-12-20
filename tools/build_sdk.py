@@ -92,15 +92,16 @@ CONFIG_COMPONENTS = {
     "adm-read": ("adm", "bw64", "zlib"),
     "full": None,
 }
+MPEGH_FD_FEATURES = ("mpegh_fd", "mpegh_fd_dependent", "mpegh_fd_short", "mpegh_fd_kbd", "mpegh_fd_tns")
 CONFIG_FEATURES = {
     "core": ("truehd_decode", "dts_uhd_objects"),
     "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects",
-             "mpegh_fd", "mpegh_fd_dependent", "mpegh_fd_short"),
+             *MPEGH_FD_FEATURES),
     "adm-read": ("adm_read", "truehd_decode", "dts_uhd_objects"),
     "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read",
              "scene_binaural", "oamd_binaural", "oamd_prepare",
              "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
-             "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "mpegh_fd", "mpegh_fd_dependent", "mpegh_fd_short"),
+             "dts_decode", "dts_fixed_heights", "dts_uhd_objects", *MPEGH_FD_FEATURES),
 }
 
 
@@ -699,16 +700,15 @@ def run(command: list[str], log, **kwargs) -> None:
 def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=False, with_ac4_ajoc=False):
     pins, parts = material_pins(), components()
 
-    def etsi_material(name, source, digest):
-        pin = load_json(source)
+    def etsi_material(name, pin, digest="archive_sha256"):
         pins[name] = material_row(name, {
             "project": pin["standard"], "archive_url": pin["source_url"],
             "archive_sha256": pin[digest], "license": pin["notice"]})
-        return pin
 
     if with_dts_core:
         source = "third_party/etsi/dts-pinned.json"
-        dts = etsi_material("etsi-dts", source, "pdf_sha256")
+        dts = load_json(source)
+        etsi_material("etsi-dts", dts, "pdf_sha256")
         inputs = ["etsi-dts"]
         step = ["{python}", "-B", "tools/extract_dts_tables.py", "{etsi-dts}", "{prefix}"]
         if with_dts_vq:
@@ -723,23 +723,26 @@ def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=F
                                variant_sensitive=False, cmake="OOA_DTS_CORE_TABLES_DIR"))
     if with_dts_ace:
         source = "third_party/etsi/dts-ace-pinned.json"
-        etsi_material("etsi-dts-ace", source, "pdf_sha256")
+        etsi_material("etsi-dts-ace", load_json(source), "pdf_sha256")
         parts.append(Component("etsi-dts-ace-tables", ["etsi-dts-ace"],
                                [source, "tools/extract_dts_ace.py", "tools/extract_etsi_tables.py"],
                                [["{python}", "-B", "tools/extract_dts_ace.py", "{etsi-dts-ace}", "{prefix}"]],
                                variant_sensitive=False, cmake="OOA_DTS_ACE_TABLES_DIR"))
     if with_ac4_asf or with_ac4_ajoc:
         source = "third_party/etsi/ac4-asf-pinned.json"
-        etsi_material("etsi-ac4-asf", source, "archive_sha256")
+        etsi_material("etsi-ac4-asf", load_json(source))
         asf_inputs = [source, "tools/extract_ac4_asf.py", "tools/extract_etsi_tables.py"]
         parts.append(Component("etsi-ac4-asf-tables", ["etsi-ac4-asf"], asf_inputs,
                                [["{python}", "-B", "tools/extract_ac4_asf.py", "{etsi-ac4-asf}", "{prefix}"]],
                                variant_sensitive=False, cmake="OOA_AC4_ASF_TABLES_DIR"))
         if with_ac4_ajoc:
-            parts.append(Component("etsi-ac4-ajoc-tables", ["etsi-ac4-asf", "etsi-isf"],
-                                   [*asf_inputs, "third_party/etsi/ac4-ajoc-pinned.json", "tools/extract_ac4_ajoc.py"],
+            ajoc = "third_party/etsi/ac4-ajoc-pinned.json"
+            etsi_material("etsi-ac4-ajoc-pdf", load_json(ajoc)["part1_pdf"])
+            parts.append(Component("etsi-ac4-ajoc-tables", ["etsi-ac4-asf", "etsi-isf", "etsi-ac4-ajoc-pdf"],
+                                   [*asf_inputs, ajoc, "tools/extract_ac4_ajoc.py"],
                                    [["{python}", "-B", "tools/extract_ac4_ajoc.py", "{etsi-ac4-asf}", "{etsi-isf}",
-                                     "{prefix}"]], variant_sensitive=False, cmake="OOA_AC4_AJOC_TABLES_DIR"))
+                                     "{prefix}", "--part1-pdf", "{etsi-ac4-ajoc-pdf}"]],
+                                   variant_sensitive=False, cmake="OOA_AC4_AJOC_TABLES_DIR"))
     return pins, parts
 
 
@@ -798,7 +801,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
         features.extend(("ac4_asf", "ac4_asf_multichannel", "ac4_asf_seven_channels",
                          "ac4_direct_objects", "ac4_oamd", "ac4_ajoc_core"))
     if args.with_ac4_ajoc:
-        features.append("ac4_ajoc_objects")
+        features.extend(("ac4_ajoc_objects", "ac4_ajoc_wet"))
     joc_signal = "joc" in features
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
                                          args.with_ac4_asf, args.with_ac4_ajoc)
@@ -861,6 +864,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     configure += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]
     configure.append(f"-DOOA_ETSI_ISF_ARCHIVE={archives.get('etsi-isf', '')}")
     configure.append(f"-DOOA_AC4_ASF_ARCHIVE={archives.get('etsi-ac4-asf', '')}")
+    configure.append(f"-DOOA_AC4_AJOC_PDF={archives.get('etsi-ac4-ajoc-pdf', '')}")
     report["cmake_configure"] = configure
     (build_dir / TREE_RECORD).unlink(missing_ok=True)
     run(configure, log, env=env)
@@ -1086,8 +1090,8 @@ def main(argv: list[str] | None = None) -> int:
                              help="enable AC-4 ASF beds through 7.1, direct dynamic objects and the A-JOC core "
                                   "using KISS FFT and the local ETSI TS 103 190-1 V1.4.1 ZIP")
         command.add_argument("--with-ac4-ajoc", action="store_true",
-                             help="include --with-ac4-asf and reconstruct A-JOC objects using the additional "
-                                  "local ETSI TS 103 190-2 ZIP shared with ISF")
+                             help="include --with-ac4-asf and reconstruct dry and wet A-JOC objects using the "
+                                  "local ETSI TS 103 190-2 ZIP shared with ISF, TS 103 190-1 V1.4.1 PDF and pdftotext")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
                      help="directory of local materials (repeatable), optional only for core with no --with-* options")
