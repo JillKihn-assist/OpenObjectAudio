@@ -1,6 +1,6 @@
 # MPEG-H 3D Audio 的 MHAS 分包与场景检查
 
-两种命令默认从裸 MHAS 流的第一个包头开始，每包输出一行 JSON。对单流 `mhm1` MP4，追加 [`--coded-stream N`](mpegh-mp4.md) 选择轨道并检查样本边界。MPEG-2 TS 和 IEC 61937 突发数据需先提取其中的 MHAS 字节。
+两种命令默认从裸 MHAS 流的第一个包头开始，每包输出一行 JSON。追加 [`--coded-stream N`](mpegh-mp4.md) 可检查单流 `mhm1` MP4 的样本边界。`inspect mpegh` 还可检查将配置与帧分开存放的 `mha1` 轨。MPEG-2 TS 和 IEC 61937 突发数据需先提取其中的 MHAS 字节。
 
 | 命令 | 适用输入 | 检查内容 |
 | --- | --- | --- |

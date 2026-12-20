@@ -417,9 +417,9 @@ Error scene_directory(BitReader& bits, MpeghScene& scene, std::span<const unsign
     return {};
 }
 
-Error read_scene(BitReader bits, std::uint64_t label, MpeghScene& scene, std::span<const unsigned> sizes) {
+Error read_scene(BitReader bits, bool main_stream, MpeghScene& scene, std::span<const unsigned> sizes) {
     if (!flag(bits, scene.main_stream)) return "truncated MPEG-H scene";
-    if (scene.main_stream != (label <= 16)) return "MPEG-H scene role disagrees with label";
+    if (scene.main_stream != main_stream) return "MPEG-H scene role disagrees with stream";
     if (scene.main_stream) {
         if (const auto error = scene_directory(bits, scene, sizes); !error.empty()) return error;
     } else {
@@ -440,7 +440,7 @@ bool has_preroll(const MpeghConfig& config) noexcept {
     return !config.element_extensions.empty() && config.element_extensions.front() == 3;
 }
 
-Error read_config(BitReader bits, std::uint64_t label, MpeghEvent& event, std::vector<unsigned>& sizes) {
+Error read_config(BitReader bits, bool main_stream, MpeghEvent& event, std::vector<unsigned>& sizes) {
     auto& config = event.config.emplace();
     unsigned frequency;
     if (!read(bits, 8, config.profile_level) || !read(bits, 5, frequency))
@@ -483,7 +483,7 @@ Error read_config(BitReader bits, std::uint64_t label, MpeghEvent& event, std::v
             if (id == 3) {
                 if (event.scene) return "duplicate MPEG-H scene config extension";
                 (void)payload.limit(length);
-                const auto error = read_scene(payload, label, event.scene.emplace(), sizes);
+                const auto error = read_scene(payload, main_stream, event.scene.emplace(), sizes);
                 if (!error.empty()) return error;
                 if (low_complexity(config) && !lengths && !event.scene->switch_groups.empty())
                     return "MPEG-H LC embedded switch groups require element lengths";
@@ -497,7 +497,7 @@ Error read_config(BitReader bits, std::uint64_t label, MpeghEvent& event, std::v
 
 // ISO/IEC 23003-3:2020 Table 71. Both the extension data and the AUs
 // inside it carry byte counts but can begin at any bit position.
-Error read_preroll(BitReader bits, std::uint64_t label, bool lc, MpeghEvent& event) {
+Error read_preroll(BitReader bits, bool main_stream, bool lc, MpeghEvent& event) {
     bool present;
     if (!flag(bits, present)) return "truncated MPEG-H AudioPreRoll flag";
     if (!present) return {};
@@ -523,7 +523,7 @@ Error read_preroll(BitReader bits, std::uint64_t label, bool lc, MpeghEvent& eve
         (void)config_bits.limit(preroll.config_bytes * 8);
         MpeghEvent embedded;
         std::vector<unsigned> sizes;
-        const auto error = read_config(config_bits, label, embedded, sizes);
+        const auto error = read_config(config_bits, main_stream, embedded, sizes);
         if (!error.empty()) return error;
         embedded_preroll = has_preroll(*embedded.config);
     }
@@ -549,7 +549,28 @@ Error read_preroll(BitReader bits, std::uint64_t label, bool lc, MpeghEvent& eve
     if (bits.remaining_bits() >= 8) return "trailing MPEG-H AudioPreRoll data";
     return {};
 }
+
+Error read_frame(BitReader bits, bool main_stream, bool preroll, bool lc, MpeghEvent& event) {
+    if (!flag(bits, event.independent)) return "missing MPEG-H frame header";
+    if (preroll) return read_preroll(bits, main_stream, lc, event);
+    return {};
+}
 } // namespace
+
+MpeghEvent inspect_mpegh_config(std::span<const std::uint8_t> bytes) {
+    MpeghEvent event;
+    std::vector<unsigned> sizes;
+    if (const auto error = read_config(BitReader(bytes), true, event, sizes); !error.empty())
+        return {.error = error};
+    return event;
+}
+
+MpeghEvent inspect_mpegh_frame(std::span<const std::uint8_t> bytes, const MpeghConfig& config) {
+    MpeghEvent event;
+    const auto error = read_frame(BitReader(bytes), true, has_preroll(config), low_complexity(config), event);
+    if (!error.empty()) return {.error = error};
+    return event;
+}
 
 MpeghEvent MpeghStream::push(const MhasPacket& packet, std::uint64_t offset) {
     if (crc_label_ && *crc_label_ != packet.label) return {.error = "MHAS CRC label mismatch"};
@@ -574,7 +595,7 @@ MpeghEvent MpeghStream::push(const MhasPacket& packet, std::uint64_t offset) {
             if (track != tracks_.end() && track->truncation)
                 return {.error = "MPEG-H configuration interrupts pending truncation"};
             Track next{packet.label, offset};
-            const auto error = read_config(BitReader(packet.payload), packet.label, event, next.group_sizes);
+            const auto error = read_config(BitReader(packet.payload), packet.label <= 16, event, next.group_sizes);
             if (!error.empty()) return {.error = error};
             next.preroll = has_preroll(*event.config);
             next.low_complexity = low_complexity(*event.config);
@@ -592,18 +613,15 @@ MpeghEvent MpeghStream::push(const MhasPacket& packet, std::uint64_t offset) {
             event.config_offset = track->config_offset;
             BitReader bits(packet.payload);
             if (packet.type == 3) {
-                const auto error = read_scene(bits, packet.label, event.scene.emplace(), track->group_sizes);
+                const auto error = read_scene(bits, packet.label <= 16, event.scene.emplace(), track->group_sizes);
                 if (!error.empty()) return {.error = error};
                 track->scene_offset = offset;
             } else if (packet.type == 17) {
                 if (track->truncation) return {.error = "duplicate MPEG-H truncation before frame"};
                 track->truncation = event.truncation;
             } else {
-                if (!flag(bits, event.independent)) return {.error = "missing MPEG-H frame header"};
-                if (track->preroll) {
-                    const auto error = read_preroll(bits, packet.label, track->low_complexity, event);
-                    if (!error.empty()) return {.error = error};
-                }
+                const auto error = read_frame(bits, packet.label <= 16, track->preroll, track->low_complexity, event);
+                if (!error.empty()) return {.error = error};
                 event.truncation = std::exchange(track->truncation, std::nullopt);
                 event.scene_offset = track->scene_offset;
             }

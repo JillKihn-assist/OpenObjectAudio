@@ -11,9 +11,12 @@ using mp4::ReadAt;
 using Mp4Result = mp4::AudioResult;
 using Mp4Sample = mp4::AudioSample;
 
-// Optional mhaC signalling. MHAS carries the active configuration in-band.
+// mhm1 carries the active configuration in-band. mha1 uses the raw
+// configuration in mhaC, parsed only for the selected track.
 struct Mp4Config {
     std::optional<unsigned> profile_level, reference_layout;
+    std::uint64_t config_file_offset{};
+    std::size_t raw_config_bytes{}; // Nonzero only for mha1.
 };
 using Mp4Track = mp4::AudioTrack<Mp4Config>;
 

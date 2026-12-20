@@ -47,7 +47,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | [S-ADM](docs/formats/adm-bw64.md#s-adm-帧序列) | 逐帧接收 XML 和交错 PCM，支持局部时间、分段、增量更新、断流重同步与[直播矩阵相移](docs/formats/adm-bw64.md#直播矩阵相移) | [帧接口](docs/HOST_API.md#s-adm-的-c-接口)由宿主交付数据。[文件接口](docs/formats/adm-bw64.md#bxml-与-sxml)支持连续节目、gzip、传输映射、[多接口同步输入](docs/formats/adm-bw64.md#多接口同步输入)和样本定位 |
 | [IAMF / OAR](docs/formats/iamf-oar.md) | 选择混音呈现，解码 LPCM、Opus、FLAC、AAC-LC，交付元素 PCM 或渲染扬声器、双耳输出 | 原始 IAMF 和 MP4 可用。支持[单层 9.1.6 扩展布局](docs/formats/iamf-oar.md#扩展扬声器布局)的场景绑定与渲染 |
 | [AC-4](docs/formats/ac4.md) | `ooa_streams inspect ac4-toc` 展开呈现和对象声明，重组高帧率音频分片 | 裸流及 [MP4 / fMP4](docs/formats/ac4-mp4.md)。频谱解码和对象重构待实现 |
-| [MPEG-H MHAS](docs/formats/mpegh.md) | `ooa_streams inspect mpegh` 关联配置、场景、裁剪和预卷，支持 [mhm1 轨](docs/formats/mpegh-mp4.md)。[提取提示音 PCM](docs/formats/mpegh-earcon.md) | 提示音限裸流标签 2049。主节目压缩解码和渲染待实现 |
+| [MPEG-H MHAS](docs/formats/mpegh.md) | `ooa_streams inspect mpegh` 关联配置、场景、裁剪和预卷，支持 [mhm1 和 mha1 轨](docs/formats/mpegh-mp4.md)。[提取提示音 PCM](docs/formats/mpegh-earcon.md) | 提示音限裸流标签 2049。主节目压缩解码和渲染待实现 |
 
 不同渲染路径支持的布局不同，最高可达 9.1.6。查看[渲染规则](docs/rendering.md)、[原生房间模型](docs/rendering-oamd.md)和 [OOA 房间模型](docs/rendering-ooa-room.md)了解扬声器身份、坐标与增益语义。商业编码器互通和厂商渲染一致性按格式单独记录。
 

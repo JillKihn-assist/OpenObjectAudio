@@ -152,10 +152,8 @@ inline void scene(const MpeghScene& s) {
     std::cout << '}';
 }
 
-inline void describe(const MhasPacket& packet, const MpeghEvent& e) {
-    if (packet.type == 1 || packet.type == 2 || packet.type == 3 || (packet.type == 17 && packet.label <= 2048))
-        std::cout << R"(,"config_offset":)" << e.config_offset;
-    if (packet.type == 2) std::cout << R"(,"independent":)" << e.independent;
+inline void describe(const MpeghEvent& e, bool frame) {
+    if (frame) std::cout << R"(,"independent":)" << e.independent;
     if (const auto& roll = e.preroll) {
         std::cout << R"(,"preroll":{"config_bit_offset":)" << roll->config_bit_offset
                   << R"(,"config_bytes":)" << roll->config_bytes << R"(,"apply_crossfade":)" << roll->apply_crossfade
@@ -192,6 +190,12 @@ inline void describe(const MhasPacket& packet, const MpeghEvent& e) {
     if (const auto& t = e.truncation)
         std::cout << R"(,"truncation":{"active":)" << t->active << R"(,"from_begin":)" << t->from_begin
                   << R"(,"samples":)" << t->samples << '}';
+}
+
+inline void describe(const MhasPacket& packet, const MpeghEvent& e) {
+    if (packet.type == 1 || packet.type == 2 || packet.type == 3 || (packet.type == 17 && packet.label <= 2048))
+        std::cout << R"(,"config_offset":)" << e.config_offset;
+    describe(e, packet.type == 2);
 }
 
 } // namespace ooa::streams

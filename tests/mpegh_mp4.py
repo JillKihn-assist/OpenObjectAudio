@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-stream MHAS samples in ordinary and fragmented MP4."""
+"""Single-stream MPEG-H samples in ordinary and fragmented MP4."""
 import sys
 import unittest
 
@@ -25,10 +25,24 @@ IFRAME = packet(2, b'\x80')  # Independence flag only, no audio decoding.
 NEXT = packet(2, b'\0')
 FIRST = SYNC + CFG + SCENE + BUFFER + TRIM + IFRAME
 MHAC = box(b'mhaC', bytes([1, 11, 2, 0, len(STEREO)]) + STEREO)
+ROLL_CONFIG = bytes.fromhex('0b1900800216602000')
+ROLL_AU = bytes.fromhex('c1d216320100042cc04001200050002b')
+ROLL_MHAC = box(b'mhaC', bytes([1, 11, 2, 0, len(ROLL_CONFIG)]) + ROLL_CONFIG)
 
 
 def wrap(*samples, codec=b'mhm1', boxes=b'', ticks=None, **options):
     return movie(samples, ticks or [1024] * len(samples), codec, boxes, scale=48000, **options)
+
+
+def append_fragment(data, sample, *, sync=True):
+    header = full(b'tfhd', words(7, 1024, len(sample), 0 if sync else 0x10000), 0x20038)
+
+    def moof(offset):
+        run = full(b'trun', words(1, offset), 1)
+        return box(b'moof', full(b'mfhd', words(2)) + box(b'traf', header + run))
+
+    prefix = data + moof(len(moof(0)) + 8)
+    return prefix + box(b'mdat', sample), len(prefix) + 8
 
 
 class MhmMovies(MovieTest):
@@ -57,38 +71,81 @@ class MhmMovies(MovieTest):
                     self.assertNotIn('truncation', rows[-1])
                     self.assertEqual(rows[-1]['scene_offset'], len(SYNC + CFG))
 
+    def check_preroll(self, data, position, roll):
+        raw = ''.join(f'{v:08b}' for v in data)
+
+        def extract(offset, size):
+            start = 8 * position + offset
+            return int(raw[start:start + 8 * size], 2).to_bytes(size, 'big')
+
+        self.assertEqual(extract(roll['config_bit_offset'], roll['config_bytes']), ROLL_CONFIG)
+        inner, = roll['frames']
+        self.assertEqual(extract(inner['bit_offset'], inner['bytes']), b'\x80\x01')
+
     def test_preroll_source_bits(self):
-        config = bytes.fromhex('0b1900800216602000')
-        au = bytes.fromhex('c1d216320100042cc04001200050002b')
+        cfg = packet(1, ROLL_CONFIG)
         for start in (None, 1000):
-            data, _ = wrap(packet(1, config) + packet(2, au), start=start)
+            data, _ = wrap(cfg + packet(2, ROLL_AU), start=start)
             _, frame = self.inspect(data)
-            base = (frame['packet_file_offset'] + frame['header_bytes']) * 8
-            raw = ''.join(f'{v:08b}' for v in data)
+            self.check_preroll(data, frame['packet_file_offset'] + frame['header_bytes'], frame['preroll'])
+            self.inspect(wrap(cfg + packet(2, ROLL_AU[:-1]), start=start)[0], reject=True)
 
-            def extract(offset, size):
-                return int(raw[base + offset:base + offset + 8 * size], 2).to_bytes(size, 'big')
+    def test_mha1_out_of_band(self):
+        config, pre, _ = self.inspect(packet(1, ROLL_CONFIG) + packet(2, ROLL_AU) + IFRAME, stream=None)
+        for start in (None, (1 << 34) + 128):
+            data, pos = wrap(ROLL_AU, b'\x80', codec=b'mha1', boxes=ROLL_MHAC, sync=[True, False], start=start)
+            first, second = self.inspect(data)
+            for i, row in enumerate((first, second)):
+                self.assertEqual(row['sample_entry'], 'mha1')
+                self.assertEqual((row['mhac_profile_level'], row['mhac_reference_layout']), (11, 2))
+                self.assertEqual(row['config_file_offset'], data.index(ROLL_MHAC) + 13)
+                self.assertEqual((row['offset'], row['mp4_offset']), (i * len(ROLL_AU), pos + i * len(ROLL_AU)))
+                self.assertEqual(row['bytes'], 1 if i else len(ROLL_AU))
+                self.assertEqual(row['mp4_bytes'], row['bytes'])
+                self.assertEqual(row['decode_time'], (start or 0) + i * 1024)
+                self.assertEqual((row['duration'], row['timescale']), (1024, 48000))
+                self.assertTrue(row['independent'])
+                self.assertEqual(row['mp4_sync'], i == 0)
+                self.assertFalse(set(row) & {'type', 'label', 'header_bytes', 'packet_file_offset'})
+            self.assertEqual(first['config'], config['config'])
+            self.assertEqual(first['preroll'], pre['preroll'])
+            self.check_preroll(data, first['mp4_offset'], first['preroll'])
+            self.assertNotIn('config', second)
+            self.assertNotIn('preroll', second)
+            self.inspect(data, fmt='mhas', reject=True)
 
-            roll = frame['preroll']
-            self.assertEqual(extract(roll['config_bit_offset'], roll['config_bytes']), config)
-            inner, = roll['frames']
-            self.assertEqual(extract(inner['bit_offset'], inner['bytes']), b'\x80\x01')
-            self.inspect(wrap(packet(1, config) + packet(2, au[:-1]), start=start)[0], reject=True)
+    def test_mha1_entry_and_frame_boundaries(self):
+        empty = box(b'mhaC', b'\x01\x0b\x02\0\0')
+        wrong_profile = box(b'mhaC', bytes([1, 12, 2, 0, len(ROLL_CONFIG)]) + ROLL_CONFIG)
+        for boxes in (b'', empty, wrong_profile, ROLL_MHAC * 2, ROLL_MHAC + box(b'maeI', b''),
+                      ROLL_MHAC + box(b'maeM', b''), box(b'mhaC', b'\x01\x0b\x02\0\x01\x0b')):
+            with self.subTest(boxes=boxes):
+                self.inspect(wrap(ROLL_AU, codec=b'mha1', boxes=boxes)[0], reject=True)
+        self.inspect(wrap(ROLL_AU, codec=b'mha1', boxes=ROLL_MHAC, channels=2)[0], reject=True)
+        for start in (None, 0):
+            for frame in (b'', b'\x80', ROLL_AU[:-1], CFG + IFRAME):
+                data, _ = wrap(frame, ROLL_AU, codec=b'mha1', boxes=ROLL_MHAC, start=start)
+                self.inspect(data, reject=True)
+            data, _ = wrap(b'\x80', codec=b'mha1', boxes=ROLL_MHAC, sync=[False], start=start)
+            self.inspect(data, reject=True)
+
+    def test_mha1_fragment_access(self):
+        first, _ = wrap(ROLL_AU, codec=b'mha1', boxes=ROLL_MHAC, start=2400)
+        data, pos = append_fragment(first, ROLL_AU)
+        _, second = self.inspect(data)
+        self.assertEqual((second['mp4_offset'], second['decode_time']), (pos, 3424))
+        self.check_preroll(data, pos, second['preroll'])
+        self.inspect(append_fragment(first, b'\x80', sync=False)[0], reject=True)
+        self.inspect(append_fragment(first, b'\x80', sync=True)[0], reject=True)
 
     def test_fragment_reconfiguration(self):
         data, _ = wrap(FIRST, ticks=[928], start=20)
         next_sample = packet(1, STEREO, 2) + packet(2, b'\x80', 2)
-        header = full(b'tfhd', words(7, 1024, len(next_sample)), 0x20018)
-
-        def moof(offset):
-            run = full(b'trun', words(1, offset), 1)
-            return box(b'moof', full(b'mfhd', words(2)) + box(b'traf', header + run))
-
-        prefix = data + moof(len(moof(0)) + 8)
-        rows = self.inspect(prefix + box(b'mdat', next_sample))
+        data, pos = append_fragment(data, next_sample)
+        rows = self.inspect(data)
         cfg, frame = rows[-2:]
-        self.assertEqual(cfg['packet_file_offset'], len(prefix) + 8)
-        self.assertEqual(frame['packet_file_offset'], len(prefix) + 8 + len(packet(1, STEREO, 2)))
+        self.assertEqual(cfg['packet_file_offset'], pos)
+        self.assertEqual(frame['packet_file_offset'], pos + len(packet(1, STEREO, 2)))
         self.assertEqual((frame['decode_time'], frame['config_offset'], frame['label']), (948, len(FIRST), 2))
         self.assertNotIn('scene_offset', frame)
 

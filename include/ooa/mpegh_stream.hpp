@@ -97,6 +97,11 @@ struct MpeghEvent {
     bool independent{}; // First bit of a frame. Does not establish audio pre-roll.
 };
 
+// Single-stream sample entries carry a separate configuration and bare
+// frames. The spans start at the first config or frame bit, without MHAS.
+[[nodiscard]] MpeghEvent inspect_mpegh_config(std::span<const std::uint8_t> bytes);
+[[nodiscard]] MpeghEvent inspect_mpegh_frame(std::span<const std::uint8_t> bytes, const MpeghConfig& config);
+
 // Worker-thread inspection of one raw MHAS sequence. Pass packet_ready packets
 // in order with their byte offsets. Events own their data. Errors do not advance
 // stream state. Construct a new stream after a discontinuity.

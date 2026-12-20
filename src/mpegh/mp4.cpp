@@ -5,7 +5,7 @@ namespace ooa::mpegh {
 namespace {
 using namespace mp4;
 
-struct MhmFormat : CodedAudio {
+struct MpegHFormat : CodedAudio {
     using File = Mp4File;
     using Track = Mp4Track;
     static constexpr auto composition_error = "composition offsets in an MPEG-H track";
@@ -23,13 +23,21 @@ struct MhmFormat : CodedAudio {
     static void configure(Track& track, const Mp4Summary& summary, const std::vector<Box>& info,
                           const std::vector<Box>& entries) {
         const auto& entry = entries.front();
-        if (entry.type != code("mhm1"))
-            fail(Issue::unsupported, entry.offset, "expected single-stream mhm1, found " + fourcc(entry.type));
+        const bool raw = entry.type == code("mha1");
+        if (!raw && entry.type != code("mhm1"))
+            fail(Issue::unsupported, entry.offset, "expected single-stream MPEG-H, found " + fourcc(entry.type));
         const auto boxes = audio_boxes(summary, info, entries, "MPEG-H");
         if (const auto* multi = find(boxes, code("maeM")))
             fail(Issue::unsupported, multi->offset, "multi-stream MPEG-H signalling");
-        // ISO/IEC 23008-3:2015/Amd.2, 20.4 and 20.6. The optional
-        // configuration record never substitutes for in-band packets.
+        // ISO/IEC 23008-3:2015/Amd.2 §§20.4–6. Only mha1 uses the box
+        // as the decoder configuration for the samples that follow.
+        if (raw) {
+            auto header = entry.cursor();
+            header.skip(16);
+            if (header.uint(2)) invalid(entry.offset, "nonzero mha1 channel count");
+            if (const auto* scene = find(boxes, code("maeI")))
+                fail(Issue::unsupported, scene->offset, "external MPEG-H scene in mha1");
+        }
         auto& config = track.entries.emplace_back();
         if (const auto* mhac = find(boxes, code("mhaC"))) {
             if (std::ranges::count(boxes, code("mhaC"), &Box::type) != 1)
@@ -40,19 +48,24 @@ struct MhmFormat : CodedAudio {
             config.reference_layout = static_cast<unsigned>(c.uint(1));
             const auto length = c.uint(2);
             if (length != c.remaining()) invalid(mhac->offset, "invalid mhaC configuration length");
+            if (raw) {
+                config.config_file_offset = c.offset();
+                config.raw_config_bytes = c.remaining();
+            }
         }
+        if (raw && !config.raw_config_bytes) invalid(entry.offset, "missing mha1 configuration");
     }
 
     static void initial(Track& track, const std::vector<Box>& table, std::uint64_t) {
         apply_sync_samples(track, table);
         if (!track.samples.empty() && !track.samples.front().sync)
-            invalid(track.samples.front().offset, "mhm1 track must start with a sync sample");
+            invalid(track.samples.front().offset, "MPEG-H track must start with a sync sample");
     }
 
     void validate(const Track&, const Sample& sample) const {
-        if (!sample.size) invalid(sample.offset, "empty mhm1 sample");
+        if (!sample.size) invalid(sample.offset, "empty MPEG-H sample");
         if (sample.size > Limits::max_box_bytes)
-            fail(Issue::unsupported, sample.offset, "mhm1 sample exceeds inspection limit");
+            fail(Issue::unsupported, sample.offset, "MPEG-H sample exceeds inspection limit");
         media_extent(media, sample, "MPEG-H");
     }
 
@@ -63,7 +76,7 @@ struct MhmFormat : CodedAudio {
 } // namespace
 
 Mp4File read_mp4(std::uint64_t size, const ReadAt& read) {
-    return mp4::read_index<MhmFormat>(size, read, {});
+    return mp4::read_index<MpegHFormat>(size, read, {});
 }
 
 Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read, std::uint64_t offset) {

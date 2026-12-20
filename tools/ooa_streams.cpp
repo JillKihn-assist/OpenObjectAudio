@@ -877,7 +877,38 @@ void print_packet(const MhasPacket& packet) {
               << R"(,"header_bytes":)" << packet.header_bytes;
 }
 
+void inspect_mha1(const mpegh::Mp4Track& track, const mpegh::ReadAt& read) {
+    const auto& entry = track.entries.front();
+    std::vector<std::uint8_t> bytes(entry.raw_config_bytes);
+    if (!read(entry.config_file_offset, bytes)) fail(entry.config_file_offset, "cannot read mhaC");
+    const auto config = inspect_mpegh_config(bytes);
+    if (!config.error.empty()) fail(entry.config_file_offset, config.error);
+    if (config.config->profile_level != entry.profile_level)
+        fail(entry.config_file_offset, "mhaC profile differs from decoder configuration");
+    std::uint64_t offset{};
+    for (const auto& sample : track.samples) {
+        bytes.resize(sample.size);
+        if (!read(sample.offset, bytes)) fail(sample.offset, "cannot read mha1 sample");
+        const auto frame = inspect_mpegh_frame(bytes, *config.config);
+        if (!frame.error.empty()) fail(sample.offset, frame.error);
+        if (sample.sync && (!frame.independent || !frame.preroll))
+            fail(sample.offset, "expected independent mha1 sync sample with AudioPreRoll");
+        sample_header(sample, offset, track.timescale);
+        std::cout << R"(,"sample_entry":"mha1","config_file_offset":)" << entry.config_file_offset;
+        streams::field("mhac_profile_level", entry.profile_level);
+        streams::field("mhac_reference_layout", entry.reference_layout);
+        if (!offset) streams::describe(config, false);
+        streams::describe(frame, true);
+        std::cout << R"(,"bytes":)" << sample.size << "}\n";
+        offset += sample.size;
+    }
+}
+
 void inspect_mpegh_track(const mpegh::Mp4Track& track, const mpegh::ReadAt& read, bool detailed) {
+    if (track.entries.front().raw_config_bytes) {
+        if (!detailed) throw std::runtime_error("mha1 contains bare frames, use inspect mpegh");
+        return inspect_mha1(track, read);
+    }
     mpegh::SampleReader reader;
     std::uint64_t offset{};
     for (const auto& sample : track.samples) {
