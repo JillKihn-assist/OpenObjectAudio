@@ -491,7 +491,9 @@ Clang arm64 优化构建在 5.1.4 和 7.1.4 下可[成对积分](../VALIDATION.m
 
 连续移动时，每条积分射线先尝试上次所在的三角形、两种对角线分割或虚拟弧段，并用当前方向重新计算增益。越界或靠近边缘时按原顺序搜索。每个计算器保存两组射线索引，优先选择与当前中心方向点积较大的一组。索引只影响搜索次序，实际增益由当前方向决定。macOS arm64 上每个计算器的积分工作区为 20,928 字节，其中两组索引占 20,736 字节。详见[运动性能对照](../VALIDATION.md#psr-交替运动)。
 
-[基准工具](../../tools/benchmark_psr.py)按相同场景比较两个安装目录，核对 PCM 并记录包含 Python 输出复制的处理时间。预热和计时各用独立的渲染器，计时从方向缓存为空的首块开始。`--blocks` 和 `--frames` 分别控制块数和每块采样点数。
+[基准工具](../../tools/benchmark_psr.py)按相同场景比较两个安装目录，核对 PCM 并记录包含 Python 输出复制的处理时间。预热和计时各用独立的渲染器，计时从方向缓存为空的首块开始。`--blocks` 和 `--frames` 分别控制合成轨迹的块数和每块采样点数。
+
+`over_budget_blocks` 统计渲染用时超过该块音频时长的次数。`max_overrun_us` 为最大的超出时间，`max_overrun_start_sample` 为对应块的起点。所有块均按时完成时，两项分别为 0 和 `null`。计时按实际交付的每块点数和 48 kHz 计算，包括 Python 输出复制，解码和设备传输另计。
 
 ```sh
 python3 tools/benchmark_psr.py --library sdk --reference previous-sdk --layout 7.1.4 --case wide-arc-cap two-holds --blocks 8 --frames 256

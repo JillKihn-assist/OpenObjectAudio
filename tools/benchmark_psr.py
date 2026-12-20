@@ -134,6 +134,9 @@ def measure(path, layout, case, args):
 def render(lib, layout, case, args):
     panner = "psr-5.1" if layout == "5.1" else "psr-auto"
     timings = []
+    over_budget = 0
+    largest_overrun = 0
+    overrun_start = None
     cpu_ns = 0
     pcm = array("f")
     samples = 0
@@ -157,6 +160,13 @@ def render(lib, layout, case, args):
                 if (block.start_sample != samples or block.sample_count != frame.info().sample_count
                         or len(block.planes) != CHANNELS[layout] or block.delay_samples or any(block.planes[3])):
                     raise RuntimeError(f"{layout} {case} at {samples}: unexpected clock, layout or LFE")
+                # Use each output block's actual duration, including short DTS AUs.
+                excess = elapsed * RATE - block.sample_count * 1_000_000_000
+                if excess > 0:
+                    over_budget += 1
+                    if excess > largest_overrun:
+                        largest_overrun = excess
+                        overrun_start = block.start_sample
                 samples += block.sample_count
                 for plane in block.planes:
                     pcm.extend(plane)
@@ -165,6 +175,8 @@ def render(lib, layout, case, args):
     us = sum(timings)
     return {"abi": lib.abi, "blocks": len(timings), "samples": samples, "warmup_block_us": cold_us,
             "median_block_us": statistics.median(timings), "max_block_us": max(timings),
+            "over_budget_blocks": over_budget, "max_overrun_us": largest_overrun / (RATE * 1000),
+            "max_overrun_start_sample": overrun_start,
             "us_per_sample": us / samples, "cpu_us_per_sample": cpu_ns / (samples * 1000),
             "render_seconds_per_audio_second": us * RATE / (samples * 1e6),
             "host_peak_mib": peak_mib(), "pcm_sha256": hashlib.sha256(pcm).hexdigest()}, pcm
