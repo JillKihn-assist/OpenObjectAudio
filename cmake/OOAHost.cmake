@@ -139,6 +139,10 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ooa.ac4_python COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/ac4_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${ac4_python_args})
+    if(TARGET ooa_ac4_asf)
+        add_test(NAME ooa.ac4_surround_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_surround_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
+    endif()
     add_executable(ooa_c_api_tests tests/c_api_tests.c)
     target_compile_features(ooa_c_api_tests PRIVATE c_std_11)
     set_target_properties(ooa_c_api_tests PROPERTIES C_EXTENSIONS OFF)

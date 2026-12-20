@@ -75,7 +75,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 ### AC-4 ASF
 
-四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道和立体声解码](formats/ac4.md#单声道与立体声-asf-解码)。默认关闭。此开关只提供增益处理前的声道 PCM。A-JOC 信号重构、对象绑定和渲染仍待实现。
+四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0 和 5.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。此开关只提供增益处理前的声道 PCM。A-JOC 信号重构、对象绑定和渲染仍待实现。
 
 本地构建 `core` 只需 [KISS FFT 131.2.0 源码包](../third_party/kissfft/pinned.json)和 [ETSI TS 103 190-1 V1.4.1 电子附件 ZIP](../third_party/etsi/ac4-asf-pinned.json)。将两份材料保留在本机，使用前核对[附件声明](../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。已启用 ACE 或 JOC 时，ASF 复用同一个双精度 KISS FFT 前缀。
 
@@ -87,7 +87,7 @@ python3 -B tools/build_sdk.py build --config core --with-ac4-asf \
 
 `materials --with-ac4-asf` 在完整材料清单中追加 `etsi-ac4-asf`。构建按 SHA-256 匹配 ZIP，[提取器](../tools/extract_ac4_asf.py)校验包内源码和生成头，`etsi-ac4-asf-tables` 缓存可跨变体复用。构建入口把表目录和本地 ZIP 分别传给 `OOA_AC4_ASF_TABLES_DIR` 与 `OOA_AC4_ASF_ARCHIVE`，供解码器编译和逐码字对照使用。
 
-ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。安装测试核对 `features.ac4_asf`，并用 [C11 宿主](../tests/ac4_host.c)和 [Python 封装](../tests/ac4_host.py)读取访问单元和同步帧。SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 以 `ac4-asf` 记录表来源和摘要。打包与验包核对能力、材料、表来源、KISS FFT 许可和摘要。ZIP、包内 C 源文件与生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。
+ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 时另查 `OOA_CAP_AC4_ASF_MULTICHANNEL`，并按[宿主接口](HOST_API.md#ac-4-的-c-接口)设置创建标志。安装测试核对 `features.ac4_asf` 和 `features.ac4_asf_multichannel`，并用 [C11 宿主](../tests/ac4_host.c)和 [Python 封装](../tests/ac4_host.py)读取访问单元和同步帧。SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 以 `ac4-asf` 记录表来源和摘要。打包与验包核对能力、材料、表来源、KISS FFT 许可和摘要。ZIP、包内 C 源文件与生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。
 
 ### 原生 DTS 可选配置的回归
 

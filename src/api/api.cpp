@@ -83,6 +83,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
 #ifdef OOA_HAVE_AC4_ASF
     case OOA_CAP_AC4_ASF:
+    case OOA_CAP_AC4_ASF_MULTICHANNEL:
 #endif
     case OOA_CAP_TRUEHD_DECODE:
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
@@ -155,7 +156,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_ASF)
+        if (q.feature > OOA_CAP_AC4_ASF_MULTICHANNEL)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

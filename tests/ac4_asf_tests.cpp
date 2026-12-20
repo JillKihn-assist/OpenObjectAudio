@@ -5,6 +5,7 @@
 #include <array>
 #include <bitset>
 #include <cmath>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -35,8 +36,8 @@ std::vector<std::uint8_t> pack(std::string_view binary) {
 
 void reject(const AsfSpectrum& result) {
     CHECK(!result.error.empty() && !result.consumed_bits);
-    CHECK(result.lines[0].empty() && result.lines[1].empty());
-    CHECK(result.block_lengths[0].empty() && result.block_lengths[1].empty());
+    for (const auto& lines : result.lines) CHECK(lines.empty());
+    for (const auto& lengths : result.block_lengths) CHECK(lengths.empty());
 }
 
 void mono() {
@@ -69,7 +70,8 @@ void stereo() {
     const auto independent = pair(pack(headers + left + right));
     CHECK(independent.error.empty() && independent.consumed_bits == 71);
     CHECK(independent.max_sfb[0] == 2 && independent.max_sfb[1] == 1);
-    const auto& [l, r] = independent.lines;
+    const auto& l = independent.lines[0];
+    const auto& r = independent.lines[1];
     CHECK(l.size() == 2048 && l[1] == 4 && l[5] == -4 && std::count(l.begin(), l.end(), 0.) == 2046);
     CHECK(r.size() == 2048 && r[1] == -2 && std::count(r.begin(), r.end(), 0.) == 2047);
 
@@ -113,6 +115,117 @@ void stereo() {
         reject(pair(pack(bad)));
     }
     reject(pair(pack(headers + left + "1100" + right.substr(4)))); // Reserved right codebook.
+}
+
+// One active line at bin 1 in a single band. Book 1 encodes (0,+1,0,0).
+std::string impulse(unsigned exponent, bool short_section = false) {
+    return std::string(short_section ? "0001000" : "000100000") + "01110"
+         + std::bitset<8>(100 + 4 * exponent).to_string() + "0";
+}
+
+void check_impulses(const std::string& bits, unsigned mode, std::initializer_list<double> levels) {
+    const auto bytes = pack(bits);
+    const auto s = decode(bytes, 13, 48000, mode);
+    CHECK(s.error.empty() && s.consumed_bits == bits.size());
+    unsigned ch = 0;
+    for (const auto level : levels) {
+        const auto& lines = s.lines[ch];
+        CHECK(s.max_sfb[ch] == 1 && s.block_lengths[ch] == std::vector<unsigned>{2048});
+        CHECK(lines.size() == 2048 && std::abs(lines[1] - level) < 1e-13);
+        CHECK(std::count(lines.begin(), lines.end(), 0.) == 2047);
+        ++ch;
+    }
+    for (; ch < s.lines.size(); ++ch) CHECK(s.lines[ch].empty() && s.block_lengths[ch].empty());
+    reject(decode(Bytes(bytes).first(bytes.size() - 1), 13, 48000, mode));
+}
+
+void multichannel_matrices() {
+    // Table 178 evaluated by row against [1,2,4] with SAP gains +0.2,-0.3.
+    constexpr double front[][3]{
+        {6.24, -1.2, 0.16}, {0.6, 6.38, 0.42}, {5.64, 4.76, -3.2},
+        {-1.7, 6.4, 3.7}, {5.2, -1.8, 5.8}, {1.9, 0.1, 6.8},
+        {4.6, 3.4, 3.4}, {3.2, 6.4, 1.6}, {0.4, 3.6, 5.8},
+        {7.84, 1.2, 5.76}, {2.2, 5.54, 6.06}, {7.32, 5.48, -2.4},
+    };
+    const auto three = impulse(0) + impulse(1) + impulse(2);
+    const auto rear = impulse(3) + impulse(4);
+    for (unsigned i = 0; i < std::size(front); ++i) {
+        const auto [l, r, c] = front[i];
+        const auto header = "1000001" + std::bitset<4>(i).to_string() + "1110101" "1110010";
+        check_impulses("01" + header + three, 2, {l, r, c});
+        // 5.0 configuration 1. A separate M/S pair supplies Ls,Rs.
+        check_impulses("00001" + header + three + "1100000110" + rear, 3, {l, r, c, 24, -8});
+
+        // Table 179 with [1,2,4,8,16]. The remaining three parameters
+        // are M/S, SAP -0.3 and SAP +0.1. LFE carries its own +32.
+        const auto five = header + "10" "1110010" "1110100" + three + rear;
+        check_impulses("000001" + impulse(5) + "11" + five, 4,
+                       {0.7 * l + 24, 1.1 * r - 8, c, 1.3 * l - 24, 0.9 * r + 8, 32});
+    }
+
+    // §5.3.3.4. Four-channel matrix with gains +0.2, 0, -0.3, +0.1.
+    // Input [1,2,4,8] followed by a separate centre track.
+    const auto four = "1000001" "1110101" "10" "1110010" "1110100" + three + impulse(3);
+    check_impulses("00010" + four + "01000001" + impulse(4), 3, {14.24, -5.32, 16, -7.84, 2.92});
+
+    // Supply complete, otherwise decodable data for undefined selectors.
+    for (unsigned i = 12; i < 16; ++i) {
+        const auto header = "1000001" + std::bitset<4>(i).to_string();
+        reject(decode(pack("01" + header + "0000" + three), 13, 48000, 2));
+        reject(decode(pack("00011" + header + "0000000000" + three + rear), 13, 48000, 3));
+    }
+}
+
+void multichannel_pairs() {
+    // 3.0 configuration 0 uses stereo_data and mono_data(0), each
+    // independent track carrying an explicit frontend selector.
+    const auto lr = "0" "01000001" "01000001" + impulse(0) + impulse(1);
+    check_impulses("00" + lr + "01000001" + impulse(2), 2, {1, 2, 4});
+    reject(decode(pack("00" + lr + "11000001" + impulse(2)), 13, 48000, 2)); // Centre SSF.
+
+    // Table 180. Independent two_channel_data skips the frontend bits.
+    // The next element uses masked M/S and the final one is the centre.
+    const auto pairs = "0" "1000001" "1000001" + impulse(0) + impulse(1)
+                     + "1" "1000001" "011" + impulse(2) + impulse(3) + "01000001" + impulse(4);
+    check_impulses("000000" + pairs, 3, {1, 2, 16, 12, -4});
+    check_impulses("000001" + pairs, 3, {1, 12, 16, 2, -4});
+    for (unsigned codec = 1; codec < 8; ++codec)
+        reject(decode(pack(std::bitset<3>(codec).to_string() + "000" + pairs), 13, 48000, 3));
+
+    // A 512-line frame has a two-bit LFE header. Group Ls as two
+    // 256-line windows while all other channels use one transform.
+    const auto bits = "000" "01" + impulse(5, true) + "001"
+                    + "0" "10000001" "01000011" + impulse(0, true)
+                    + "0001000" "1" "01110" "01101000" "0"
+                    + "1" "10000001" "00" + impulse(2, true) + impulse(3, true)
+                    + "010000001" + impulse(4, true);
+    const auto bytes = pack(bits);
+    const auto s = decode(bytes, 10, 48000, 4);
+    CHECK(s.error.empty() && s.consumed_bits == bits.size());
+    constexpr double levels[]{1, 4, 16, 2, 8, 32};
+    for (unsigned ch = 0; ch < std::size(levels); ++ch) {
+        CHECK(s.block_lengths[ch] == std::vector<unsigned>(ch == 3 ? 2 : 1, ch == 3 ? 256 : 512));
+        CHECK(s.lines[ch].size() == 512 && s.lines[ch][ch == 3 ? 257 : 1] == levels[ch]);
+        CHECK(std::count(s.lines[ch].begin(), s.lines[ch].end(), 0.) == 511);
+    }
+    for (std::size_t n = 0; n < bytes.size(); ++n) reject(decode(Bytes(bytes).first(n), 10, 48000, 4));
+}
+
+void multichannel_groups() {
+    // Two 1024-line groups. Independent time predictors give gains
+    // (+0.2,+0.3) and (-0.3,-0.1). Couple the rear tracks by M/S,
+    // then leave L,Ls unchanged and apply M/S to R,Rs in group 0 only.
+    std::string bits = "00011" "011110000010" "0000" "111101010100" "111100100101" "10" "00" "0110";
+    for (unsigned i = 0; i < 5; ++i)
+        bits += "000100000" "000100000" "01110" "01110" + std::bitset<8>(100 + 4 * i).to_string() + "10";
+    const auto s = decode(pack(bits), 13, 48000, 3);
+    CHECK(s.error.empty() && s.consumed_bits == bits.size());
+    constexpr double expected[][5]{{6.24, -9.2, 0.16, 24, 6.8}, {6.97, -1.3, -0.37, 24, -8}};
+    for (unsigned ch = 0; ch < 5; ++ch) {
+        CHECK(s.block_lengths[ch] == std::vector<unsigned>(2, 1024));
+        for (unsigned g = 0; g < 2; ++g)
+            CHECK(std::abs(s.lines[ch][1024 * g + 1] - expected[g][ch]) < 1e-13);
+    }
 }
 
 void noise_fill() {
@@ -311,7 +424,8 @@ void independent_windows() {
     CHECK(s.error.empty() && s.consumed_bits == bits.size());
     CHECK(s.block_lengths[0] == std::vector<unsigned>(2, 256));
     CHECK(s.block_lengths[1] == std::vector<unsigned>(4, 128));
-    const auto& [l, r] = s.lines;
+    const auto& l = s.lines[0];
+    const auto& r = s.lines[1];
     CHECK(l.size() == 512 && std::count(l.begin(), l.end(), 0.) == 510 && l[1] == 1 && l[259] == -1);
     CHECK(r.size() == 512 && std::count(r.begin(), r.end(), 0.) == 509);
     CHECK(r[0] == 4 && r[129] == -4 && r[386] == 2);
@@ -460,7 +574,7 @@ void invalid_data() {
     constexpr std::uint8_t mono[]{0x20, 0, 0};
     reject(decode(mono, 14));
     const Ac4Frame frame{.sample_rate = 48000, .frame_rate_index = 13};
-    reject(decode_asf(frame, {.sample_rate = 48000, .channel_mode = 2}, mono));
+    reject(decode_asf(frame, {.sample_rate = 48000, .channel_mode = 5}, mono));
     reject(decode_asf(frame, {.sample_rate = 48000, .substream_version = 1, .channel_mode = 1}, mono));
     reject(decode_asf(frame, {.sample_rate = 48000}, mono));
     reject(decode_asf(frame, {.sample_rate = 96000, .channel_mode = 0}, mono));
@@ -471,6 +585,9 @@ void invalid_data() {
 int main() try {
     mono();
     stereo();
+    multichannel_matrices();
+    multichannel_pairs();
+    multichannel_groups();
     noise_fill();
     noise_sequence_and_range();
     high_frame_rates();

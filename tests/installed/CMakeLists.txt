@@ -112,6 +112,9 @@ if(DEFINED OOA_EXPECT_AC4_ASF)
     add_test(NAME ooa.installed_ac4 COMMAND ooa_installed_ac4 "$<BOOL:${OOA_EXPECT_AC4_ASF}>")
     if(NOT OOA_EXPECT_AC4_ASF)
         set(ac4_python_args --disabled)
+    else()
+        add_test(NAME ooa.installed_ac4_surround COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_surround_host.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
     endif()
     add_test(NAME ooa.installed_ac4_python COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_host.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}" ${ac4_python_args})

@@ -787,7 +787,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     build_type = "Debug" if args.variant == "sanitize" else "Release"
     features = list(CONFIG_FEATURES[args.config])
     if args.with_ac4_asf:
-        features.append("ac4_asf")
+        features.extend(("ac4_asf", "ac4_asf_multichannel"))
     joc_signal = "joc" in features
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every, args.with_ac4_asf)
     needed = sorted({material for component in selected for material in component.materials})
@@ -1067,7 +1067,7 @@ def main(argv: list[str] | None = None) -> int:
                              help="enable experimental ACE in libooa and ooa_streams using KISS FFT "
                                   "and a local ETSI TS 103 491 V1.2.1 PDF")
         command.add_argument("--with-ac4-asf", action="store_true",
-                             help="enable mono/stereo AC-4 ASF in libooa and ooa_streams using KISS FFT "
+                             help="enable mono, stereo, 5.0 and 5.1 AC-4 ASF in libooa and ooa_streams using KISS FFT "
                                   "and the local ETSI TS 103 190-1 V1.4.1 ZIP")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],

@@ -6,7 +6,8 @@
 
 namespace ooa::ac4 {
 
-AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes) {
+AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
+                                      bool multichannel) {
     const auto& frame = info.frame;
     if (rate_ && (rate_ != frame.sample_rate || index_ != frame.frame_rate_index))
         return {"unsupported AC-4 sample rate or frame rate change"};
@@ -20,6 +21,12 @@ AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const
     // Part 1 presentations create one inline audio descriptor per group.
     const auto& group = info.groups[program.groups.front()];
     const auto& audio = group.audio.front();
+    const unsigned count = audio.channel_count;
+    // Table 88 reserves 3.0 for dialogue in a combined presentation or DE.
+    if (audio.channel_mode == 2) return {"unsupported standalone AC-4 3.0 presentation"};
+    if (count > 2 && program.md_compat == 0) return {"AC-4 channel count exceeds md_compat level 0"};
+    if (count > 2 && !multichannel) return {"unsupported AC-4 multichannel output without opt-in"};
+    if (rate_ && count != channels()) return {"unsupported AC-4 channel layout change"};
     const auto& sub = info.substreams[*audio.substream_index];
     // For one full-rate Part 1 audio substream the global flag describes
     // exactly this I-frame flag (§4.3.3.2.7).
@@ -31,12 +38,10 @@ AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const
     const auto spectrum = decode_asf(frame, audio, bytes.subspan(*sub.audio_offset, *sub.audio_bytes));
     if (!spectrum.error.empty()) return {spectrum.error};
 
-    const unsigned count = audio.channel_count;
     const auto audio_end = *sub.audio_offset + *sub.audio_bytes;
     const auto metadata = bytes.subspan(audio_end, sub.byte_offset + sub.byte_count - audio_end);
     const auto n = spectrum.lines[0].size();
     InputMetadata attributes;
-    if (rate_ && count != channels()) return {"unsupported AC-4 channel layout change"};
     try {
         attributes = read_metadata(metadata, count, group.content_classifier, static_cast<unsigned>(n),
                                    frame.iframe_global, config_);

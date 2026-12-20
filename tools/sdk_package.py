@@ -93,7 +93,10 @@ def check_kissfft(metadata: dict) -> None:
 
 def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
     enabled = "ac4_asf" in metadata["features"]
+    surround = "ac4_asf_multichannel" in metadata["features"]
     abi = metadata["abi"]
+    if surround != (enabled and (abi["major"], abi["minor"]) >= (1, 62)):
+        raise BuildError("AC-4 multichannel capability disagrees with ASF reader or ABI")
     if (abi["major"], abi["minor"]) < (1, 61):
         if enabled:
             raise BuildError("AC-4 ASF requires ABI 1.61 or later")

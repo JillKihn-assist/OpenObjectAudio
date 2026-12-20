@@ -1017,8 +1017,9 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "isf",           "realtime",       "iamf_decode",   "oar_render",
                                   "adm_read",      "scene_binaural", "oamd_binaural", "oamd_prepare",
                                   "truehd_decode", "truehd_render",  "truehd_isf",    "truehd_binaural",
-                                  "dts_decode",    "dts_fixed_heights", "dts_uhd_objects", "ac4_asf"};
-    static_assert(std::size(names) == OOA_CAP_AC4_ASF + 1);
+                                  "dts_decode",    "dts_fixed_heights", "dts_uhd_objects", "ac4_asf",
+                                  "ac4_asf_multichannel"};
+    static_assert(std::size(names) == OOA_CAP_AC4_ASF_MULTICHANNEL + 1);
     object features;
     value native_profile, truehd_profile;
     object supported_native, supported_truehd;

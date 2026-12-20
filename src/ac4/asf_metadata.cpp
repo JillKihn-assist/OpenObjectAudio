@@ -49,11 +49,28 @@ struct Metadata : AsfBits {
         }
     }
 
+    // Table 67, 5.0 and 5.1. Downmix coefficients describe a later
+    // rendering step. The decoded planes retain their input levels.
+    void five_channel_mix(bool lfe) {
+        if (read()) {
+            skip(6); // LoRo centre and surround gains.
+            optional(5); // LoRo loudness correction.
+            optional(6); // LtRt centre and surround gains.
+            optional(5); // LtRt loudness correction.
+            if (lfe) optional(5);
+            skip(2); // Preferred downmix method.
+        }
+        optional(3); // Previous downmix.
+        optional(4); // Previous upmix.
+        skip(4); // Phase and attenuation flags.
+    }
+
     double input_level(unsigned channels, std::optional<unsigned> classifier) {
         const auto dialnorm = read(7);
         if (read()) {
             if (read()) loudness();
             if (channels == 2) optional(5); // Previous downmix.
+            if (channels >= 5) five_channel_mix(channels == 6);
             optional(1); // DC blocking.
         }
         // The single-substream profile has no multi-group configuration.
@@ -66,8 +83,16 @@ struct Metadata : AsfBits {
             optional(2);
             optional(channels == 1 ? 8 : 18);
         }
-        if (read())
-            for (unsigned i = 0; i < channels; ++i) optional(1);
+        if (read()) {
+            // Table 69. Only active front channels carry a dialogue flag.
+            if (channels != 2) optional(1); // C
+            if (channels >= 2) {
+                optional(1); // L
+                optional(1); // R
+            }
+            if (channels >= 5) skip(2); // Ls, Rs
+            if (channels == 6) skip(1); // LFE
+        }
         optional(4); // Event probability.
         return -0.25 * dialnorm;
     }
@@ -96,8 +121,9 @@ struct Metadata : AsfBits {
         }
     }
 
-    // Tables 71–73, 163, 168–169. Mono and stereo have one DRC group.
-    void modes(unsigned length, ToolConfig& config) {
+    // Tables 71–73, 163, 168–169 and §5.7.9.3.2. Both 5_X elements use
+    // three groups: L/R with optional LFE, C and Ls/Rs.
+    void modes(unsigned channels, unsigned length, ToolConfig& config) {
         const unsigned subframe = length == 384 ? 384 : (length == 960 || length == 1920 ? 320 : 256);
         const unsigned subframes = length / subframe;
         std::array<std::optional<unsigned>, 8> by_id{};
@@ -114,7 +140,8 @@ struct Metadata : AsfBits {
                 if (read()) compression_curve();
                 else {
                     const auto shape = read(2);
-                    gains = shape ? subframes << (shape - 1) : 1;
+                    const auto groups = channels >= 5 ? 3u : 1u;
+                    gains = shape ? (groups * subframes) << (shape - 1) : 1;
                 }
             }
             by_id[id] = gains;
@@ -154,14 +181,15 @@ struct Metadata : AsfBits {
             const auto method = read(2);
             skip(2); // de_max_gain
             const auto mask = read(3);
-            if (mask & ~(channels == 1 ? 1u : 6u)) throw "invalid AC-4 dialogue channel mask"sv;
+            const auto available = channels == 1 ? 1u : channels == 2 ? 6u : 7u; // L, R, C
+            if (mask & ~available) throw "invalid AC-4 dialogue channel mask"sv;
             config.dialogue = ToolConfig::Dialogue{method, static_cast<unsigned>(std::popcount(mask))};
         }
         if (!config.dialogue) throw "missing AC-4 dialogue configuration"sv;
         const auto [method, count] = *config.dialogue;
         if (!count) return;
         const auto cross = method & 1;
-        if (cross && count > 1 && (independent || !read())) skip(5);
+        if (cross && count > 1 && (independent || !read())) skip(5 * (count - 1));
         if (!independent && read()) return; // Reuse the preceding parameters.
         const bool mid_side = !cross && count == 2 && read();
         const auto absolute = 12 + 2 * cross; // A.58 or A.60
@@ -208,7 +236,7 @@ InputMetadata read_metadata(std::span<const std::uint8_t> data, unsigned channel
     auto next = independent ? ToolConfig{} : config;
     input.drc = tools.read();
     if (input.drc) {
-        if (independent) tools.modes(frame_length, next);
+        if (independent) tools.modes(channels, frame_length, next);
         tools.drc_data(next);
     }
     input.dialogue = tools.read();

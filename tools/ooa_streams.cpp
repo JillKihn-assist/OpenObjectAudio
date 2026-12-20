@@ -1279,8 +1279,14 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     if (!frames) throw std::runtime_error("preroll leaves no audio to decode");
     if (decoder.channels() == 1)
         summary << R"({"profile":"ac4_mono_asf","channels":1,"speaker":"C")";
-    else
+    else if (decoder.channels() == 2)
         summary << R"({"profile":"ac4_stereo_asf","channels":2,"speakers":["L","R"])";
+    else {
+        summary << R"({"profile":"ac4_surround_asf","channels":)" << decoder.channels()
+                << R"(,"speakers":["L","R","C","Ls","Rs")";
+        if (decoder.channels() == 6) summary << R"(,"LFE")";
+        summary << ']';
+    }
     summary << R"(,"stage":)" << (decoder.frame_rate_index() == 13 ? R"("imdct")" : R"("resampled_imdct")")
             << R"(,"frame_rate_index":)" << decoder.frame_rate_index()
             << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
@@ -1625,7 +1631,7 @@ constexpr const char* usage =
     "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
 #ifdef OOA_HAVE_AC4_ASF
     "ooa_streams decode ac4-asf INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK]\n"
-    "    Part 1 SIMPLE mono or stereo, including block switching. PCM before metadata processing.\n"
+    "    Part 1 SIMPLE mono, stereo, 5.0 or 5.1, including block switching. PCM before metadata processing.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"

@@ -10,6 +10,10 @@ from typing import Iterable, Iterator
 from . import (ACCESS_UNIT, BYTE_STREAM, END, F64, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
                ClosedError, Error, _decoder_diagnostic, sized, unsigned)
 
+_AC4_ASF_MULTICHANNEL = 2
+_SPEAKERS = {1: ("C",), 2: ("L", "R"),
+             5: ("L", "R", "C", "Ls", "Rs"), 6: ("L", "R", "C", "Ls", "Rs", "LFE")}
+
 
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("input_mode", U32), ("epoch", U64)]
@@ -26,7 +30,7 @@ class Block(C.Structure):
 
 @dataclass(frozen=True)
 class Ac4Block:
-    """One output AU. pcm owns frames * channels floats, mono C or interleaved L,R."""
+    """One output AU. pcm owns frames * channels floats interleaved in speakers order."""
 
     epoch: int
     access_unit: int
@@ -45,6 +49,11 @@ class Ac4Block:
     drc_present: bool
     dialogue_present: bool
     emdf_payloads: int
+
+    @property
+    def speakers(self) -> tuple[str, ...]:
+        """Channel identities in PCM order. The LFE channel in 5.1 comes last."""
+        return _SPEAKERS[self.channels]
 
 
 def _copy(block: Block) -> Ac4Block:
@@ -66,14 +75,18 @@ def _buffer(data):
 class Ac4Reader:
     """Supply AC40/AC41 sync frame chunks or one raw_ac4_frame per MP4 sample."""
 
-    def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0):
+    def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
+                 multichannel: bool = False):
         self.library, self._handle = library, P()
         if input_mode not in ("byte_stream", "access_unit"):
             raise ValueError("input_mode must be byte_stream or access_unit")
+        if not isinstance(multichannel, bool):
+            raise TypeError("multichannel must be a boolean")
         config = sized(Config)
         config.input_mode = BYTE_STREAM if input_mode == "byte_stream" else ACCESS_UNIT
         config.epoch = unsigned("epoch", epoch, 64)
-        library.require("ac4_asf")
+        config.required_flags = _AC4_ASF_MULTICHANNEL if multichannel else 0
+        library.require("ac4_asf_multichannel" if multichannel else "ac4_asf")
         status = library.call("ac4_create", C.byref(config), C.byref(self._handle))
         if status != OK:
             raise Error("ac4_create", status)

@@ -13,7 +13,8 @@ static const char* const feature_names[] = {
     "isf",           "realtime",       "iamf_decode",   "oar_render",
     "adm_read",      "scene_binaural", "oamd_binaural", "oamd_prepare",
     "truehd_decode", "truehd_render",  "truehd_isf",    "truehd_binaural",
-    "dts_decode",    "dts_fixed_heights", "dts_uhd_objects", "ac4_asf"};
+    "dts_decode",    "dts_fixed_heights", "dts_uhd_objects", "ac4_asf",
+    "ac4_asf_multichannel"};
 enum { FEATURE_COUNT = sizeof(feature_names) / sizeof(feature_names[0]) };
 
 static void print_string(const char* text) {

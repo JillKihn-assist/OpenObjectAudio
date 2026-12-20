@@ -206,24 +206,62 @@ static void immediate(ooa_ac4_reader* reader) {
     push(reader, mono[0], sizeof(mono[0]), &b, OOA_INVALID_STATE, 0);
 }
 
+static void multichannel(ooa_ac4_config config) {
+    /* ac4_surround_cli.frame(4, 1). Direct IMDCT at sample 1500,
+       in L, R, C, Ls, Rs, LFE order. */
+    static const uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x25, 0x00, 0x17, 0x74, 0x40, 0x07, 0x08, 0x30, 0x3a,
+        0x00, 0x30, 0x04, 0x40, 0xf7, 0x80, 0x41, 0x84, 0x20, 0x73, 0x80, 0x42,
+        0xab, 0x63, 0x09, 0x84, 0x2c, 0xba, 0x04, 0x34, 0x34, 0x10, 0x84, 0x37,
+        0x32, 0x00, 0xc0, 0x01, 0x00
+    };
+    static const double expected[] = {
+        0.003355512314, 0.001824289759, -0.0003629827243, 0.004155116279, 0.004016390184, -0.005392347663
+    };
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    push(reader, packet, sizeof(packet), &b, OOA_UNSUPPORTED, 0);
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == OOA_UNSUPPORTED && d.stage == OOA_STAGE_BASE);
+    api.ac4_destroy(reader);
+
+    config.required_flags = OOA_AC4_ASF_MULTICHANNEL;
+    reader = create(config, OOA_OK);
+    push(reader, mono[0], sizeof(mono[0]), &b, OOA_OK, sizeof(mono[0]));
+    CHECK(b.channels == 1 && b.epoch == epoch);
+    CHECK(api.ac4_reset(reader, epoch + 1) == OOA_OK);
+    push(reader, packet, sizeof(packet), &b, OOA_OK, sizeof(packet));
+    CHECK(b.epoch == epoch + 1 && !b.access_unit && !b.source_byte_offset && !b.start_sample);
+    CHECK(b.channels == 6 && b.frames == 2048 && b.sample_rate == 48000 && b.pcm);
+    for (unsigned ch = 0; ch < b.channels; ++ch)
+        CHECK(fabs(b.pcm[1500 * b.channels + ch] - expected[ch]) < 2e-8);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
-    CHECK(ooa_get_api(OOA_ABI_MAJOR, 61, sizeof(api), &api) == OOA_OK);
-    CHECK(api.abi_minor >= 61 && api.written_size >= END_FIELD(ooa_api_v1, ac4_diagnostic));
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 62, sizeof(api), &api) == OOA_OK);
+    CHECK(api.abi_minor >= 62 && api.written_size >= END_FIELD(ooa_api_v1, ac4_diagnostic));
     CHECK(api.ac4_create && api.ac4_destroy && api.ac4_push && api.ac4_finish && api.ac4_reset && api.ac4_diagnostic);
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_ASF};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
-    query.required_flags = 1;
+    query.feature = OOA_CAP_AC4_ASF_MULTICHANNEL;
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.required_flags = OOA_AC4_ASF_MULTICHANNEL;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
 
     ooa_ac4_config config = {.struct_size = sizeof(config), .input_mode = OOA_BYTE_STREAM, .epoch = epoch};
     if (!enabled) {
         create(config, OOA_UNSUPPORTED);
+        config.required_flags = OOA_AC4_ASF_MULTICHANNEL;
+        create(config, OOA_UNSUPPORTED);
         return 0;
     }
-    config.required_flags = 1;
+    multichannel(config);
+    config.required_flags = OOA_AC4_ASF_MULTICHANNEL | 1u;
     create(config, OOA_UNSUPPORTED);
     config.required_flags = 0;
     config.input_mode = 2;

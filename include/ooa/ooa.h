@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 61u
+#define OOA_ABI_MINOR 62u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -236,7 +236,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_OAMD_BINAURAL, OOA_CAP_OAMD_PREPARE,
        OOA_CAP_TRUEHD_DECODE, OOA_CAP_TRUEHD_RENDER, OOA_CAP_TRUEHD_ISF, OOA_CAP_TRUEHD_BINAURAL,
        OOA_CAP_DTS_DECODE, OOA_CAP_DTS_FIXED_HEIGHTS, OOA_CAP_DTS_UHD_OBJECTS,
-       OOA_CAP_AC4_ASF };
+       OOA_CAP_AC4_ASF, OOA_CAP_AC4_ASF_MULTICHANNEL };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1671,12 +1671,17 @@ typedef struct {
    OOA_BYTE_STREAM accepts arbitrary chunks of AC40/AC41 sync frames.
    A reader has one sample rate, frame rate and channel layout per epoch. */
 typedef struct ooa_ac4_reader ooa_ac4_reader;
+/* ABI 1.62. Query OOA_CAP_AC4_ASF_MULTICHANNEL with zero flags. Set this
+   bit in ooa_ac4_config.required_flags to also accept 5.0 and 5.1.
+   Zero accepts only mono and stereo. Reset preserves the choice. */
+enum { OOA_AC4_ASF_MULTICHANNEL = 2u };
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
     uint64_t epoch;
 } ooa_ac4_config;
 /* The reader owns pcm until its next push, finish, reset or destroy.
-   Mono is C. Stereo is interleaved L,R. frames counts samples per channel.
+   frames counts samples per channel. Interleaved channel order:
+   1: C. 2: L,R. 5: L,R,C,Ls,Rs. 6: L,R,C,Ls,Rs,LFE.
    start_sample and access_unit count from zero after create/reset.
    source_byte_offset counts input bytes, excluding any container headers.
    Metadata belongs to this output AU, including after resampling. The

@@ -8,8 +8,7 @@
 #endif
 
 struct ooa_ac4_reader {
-    uint64_t epoch{};
-    uint32_t mode{};
+    ooa_ac4_config config{};
     ooa_diagnostic diagnostic{};
 #ifdef OOA_HAVE_AC4_ASF
     ooa::ac4::AsfDecoder decoder;
@@ -33,7 +32,7 @@ ooa_status fail(ooa_ac4_reader& r, ooa_status status, uint32_t stage, const char
     d.status = status;
     d.stage = stage;
     d.message = message;
-    d.epoch = r.epoch;
+    d.epoch = r.config.epoch;
     d.byte_known = d.au_known = 1;
     d.source_byte_offset = source ? source->source_byte_offset : r.offset;
     d.access_unit = source ? source->access_unit : r.units;
@@ -43,7 +42,7 @@ ooa_status fail(ooa_ac4_reader& r, ooa_status status, uint32_t stage, const char
 // Probe in place for complete AUs. Copy just the unfinished sync frame,
 // stopping at its declared end even when the chunk contains a second AU.
 Ac4Inspection inspect(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& used) {
-    if (r.mode == OOA_ACCESS_UNIT) {
+    if (r.config.input_mode == OOA_ACCESS_UNIT) {
         used = static_cast<uint32_t>(bytes.size());
         return inspect_ac4_sample(bytes);
     }
@@ -74,7 +73,7 @@ ooa_status deliver(ooa_ac4_reader& r, ooa_ac4_block block, ooa_ac4_block* out) {
 }
 
 ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& used, ooa_ac4_block* out) {
-    if (r.mode == OOA_ACCESS_UNIT && bytes.size() > 0xffffff)
+    if (r.config.input_mode == OOA_ACCESS_UNIT && bytes.size() > 0xffffff)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "AC-4 sample exceeds 24-bit frame length");
     const auto info = inspect(r, bytes, used);
     if (info.status == Ac4Status::need_input) return OOA_NEED_INPUT;
@@ -85,14 +84,14 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     if (info.consumed_bytes > UINT64_MAX - r.offset)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "AC-4 byte clock overflow");
     const auto au = r.partial.empty() ? bytes.first(info.consumed_bytes) : std::span<const uint8_t>(r.partial);
-    auto result = r.decoder.decode(info, au);
+    auto result = r.decoder.decode(info, au, (r.config.required_flags & OOA_AC4_ASF_MULTICHANNEL) != 0);
     if (!result.error.empty()) {
         const auto status = result.error.starts_with("unsupported ") ? OOA_UNSUPPORTED : OOA_CORRUPT;
         return fail(r, status, OOA_STAGE_BASE, result.error.data());
     }
 
     ooa_ac4_block block{};
-    block.epoch = r.epoch;
+    block.epoch = r.config.epoch;
     block.access_unit = r.units++;
     block.source_byte_offset = r.offset;
     block.source_bytes = static_cast<uint32_t>(info.consumed_bytes);
@@ -155,13 +154,12 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     *out = nullptr;
     ooa_ac4_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_ac4_config, input_mode)); s != OOA_OK) return s;
-    if (c.required_flags) return OOA_UNSUPPORTED;
+    if (c.required_flags & ~OOA_AC4_ASF_MULTICHANNEL) return OOA_UNSUPPORTED;
     if (c.input_mode > OOA_BYTE_STREAM) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_AC4_ASF
     return guarded([&]() -> ooa_status {
         auto reader = std::make_unique<ooa_ac4_reader>();
-        reader->epoch = c.epoch;
-        reader->mode = c.input_mode;
+        reader->config = c;
         *out = reader.release();
         return OOA_OK;
     });
@@ -177,7 +175,7 @@ ooa_status OOA_CALL ac4_push(ooa_ac4_reader* reader, const uint8_t* bytes, uint3
     if (!consumed) return OOA_INVALID_ARGUMENT;
     *consumed = 0;
     if (count && !bytes) return OOA_INVALID_ARGUMENT;
-    if (reader && reader->mode == OOA_ACCESS_UNIT && !count) return OOA_INVALID_ARGUMENT;
+    if (reader && reader->config.input_mode == OOA_ACCESS_UNIT && !count) return OOA_INVALID_ARGUMENT;
     return advance(reader, {bytes, count}, consumed, out);
 }
 
@@ -187,10 +185,10 @@ ooa_status OOA_CALL ac4_finish(ooa_ac4_reader* reader, ooa_ac4_block* out) noexc
 
 ooa_status OOA_CALL ac4_reset(ooa_ac4_reader* reader, uint64_t epoch) noexcept {
     if (!reader) return OOA_INVALID_ARGUMENT;
-    const auto mode = reader->mode;
+    const auto config = reader->config;
     *reader = {};
-    reader->mode = mode;
-    reader->epoch = epoch;
+    reader->config = config;
+    reader->config.epoch = epoch;
     return OOA_OK;
 }
 

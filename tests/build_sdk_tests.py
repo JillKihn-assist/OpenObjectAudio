@@ -492,7 +492,7 @@ with zipfile.ZipFile(source) as data:
                     self.assertEqual((tables / "ooa_ac4_asf.hpp").read_bytes(), b"coded data")
                     consumer = next(c for c in self.commands if c[:3] == installed)
                     self.assertIn("-DOOA_EXPECT_AC4_ASF=ON", consumer)
-                    self.assertEqual(report["features"], [*features, "ac4_asf"])
+                    self.assertEqual(report["features"], [*features, "ac4_asf", "ac4_asf_multichannel"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -1218,7 +1218,12 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(metadata["features"], ["ac4_asf"])
         self.assertEqual(metadata["dependencies"], dependencies)
         self.assertEqual(metadata["materials"], {k: v["sha256"] for k, v in materials.items()})
+        abi62 = {"major": 1, "minor": 62}
+        surround = ["ac4_asf", "ac4_asf_multichannel"]
+        sdk_package.check_ac4_asf({**metadata, "features": surround, "abi": abi62}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
+                        {"abi": abi62}, {"features": surround},
+                        {"features": ["ac4_asf_multichannel"], "abi": abi62},
                         {"dependencies": {"kissfft": dependencies["kissfft"]}},
                         {"materials": {**metadata["materials"], "etsi-ac4-asf": "e" * 64}},
                         {"materials": {**metadata["materials"], "kissfft": "e" * 64}},

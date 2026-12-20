@@ -326,6 +326,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/ac4_mono_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_stereo_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_stereo_cli.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.ac4_surround_cli COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_surround_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_switch_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_switch_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_rate_cli COMMAND "${Python3_EXECUTABLE}" -B

@@ -22,7 +22,8 @@ public:
         InputMetadata input{}; // From the input AU, before any frame buffering.
     };
 
-    [[nodiscard]] Result decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes);
+    [[nodiscard]] Result decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
+                                bool multichannel = true);
     [[nodiscard]] std::vector<float> finish();
     [[nodiscard]] unsigned sample_rate() const noexcept { return rate_; }
     [[nodiscard]] unsigned frame_rate_index() const noexcept { return index_; }

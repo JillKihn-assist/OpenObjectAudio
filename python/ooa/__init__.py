@@ -38,11 +38,12 @@ STAGES = ["input", "framing", "base", "carrier", "joc", "oamd", "reconstruction"
 FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "iamf_decode", "oar_render",
             "adm_read", "scene_binaural", "oamd_binaural", "oamd_prepare",
             "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
-            "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "ac4_asf"]
+            "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "ac4_asf", "ac4_asf_multichannel"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
-                 "dts_decode": 8, "dts_fixed_heights": 8, "dts_uhd_objects": 8, "ac4_asf": 61}
+                 "dts_decode": 8, "dts_fixed_heights": 8, "dts_uhd_objects": 8,
+                 "ac4_asf": 61, "ac4_asf_multichannel": 62}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -864,10 +865,11 @@ class Library:
                 intent: str = "base", native: bool = False) -> "Decoder":
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
 
-    def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0) -> Ac4Reader:
-        """Read AC-4 Part 1 SIMPLE/ASF as mono or stereo PCM before gain processing (ABI 1.61)."""
+    def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
+                   multichannel: bool = False) -> Ac4Reader:
+        """Read AC-4 Part 1 SIMPLE/ASF as pre-gain PCM. Opt in to 5.0 and 5.1 with ABI 1.62."""
         from .ac4 import Ac4Reader
-        return Ac4Reader(self, input_mode=input_mode, epoch=epoch)
+        return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel)
 
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",

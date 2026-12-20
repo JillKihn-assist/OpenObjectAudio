@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 单声道与立体声 ASF 解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 单声道、立体声、5.0 和 5.1 ASF 解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -41,6 +41,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.7 | `truehd_decode`、`truehd_render`、`truehd_isf`、`truehd_binaural` |
 | 1.8 | `dts_decode`、`dts_fixed_heights`、`dts_uhd_objects` |
 | 1.61 | `ac4_asf` |
+| 1.62 | `ac4_asf_multichannel` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -73,14 +74,16 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 `Frame` 的 `planes` 是每个信号一个 `array('f')`，顺序与配置中的扬声器顺序一致；`signal_ids`、`start_sample`（源样本时钟）、`epoch`、`codec_valid`（帧内有效区间，未知端为 `None`）、`access_unit`、`source_byte_offset` 与 `filter_tail` 一并给出。库交付的帧在复制后立即释放，因此 Python 侧数据完全自有：关闭会话或丢弃库对象后仍然有效。会话只保留当前配置用于标注后续帧；确认新配置或 reset 后，旧配置只由已交付的帧继续持有，长时间反复 reset 不会累积。
 
-## AC-4 单声道与立体声
+## AC-4 ASF 解码
 
-`library.ac4_reader(input_mode="byte_stream", epoch=0)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [Part 1 SIMPLE/ASF 音频子流](formats/ac4.md#单声道与立体声-asf-解码)。`library.capabilities()["ac4_asf"]` 单独报告这项能力。ABI 低于 1.61 或构建时关闭此项，查询返回 `False`，创建读取器会抛出 `ooa.CapabilityError`。
+`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [Part 1 SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。默认接收单声道和立体声，能力键为 `ac4_asf`（ABI 1.61）。遇到有效的 5.0 或 5.1 输入时，默认读取器抛出 `ooa.Error`（`unsupported`）。
+
+设置 `multichannel=True` 可同时接收 5.0 和 5.1，输出保留源声道布局。可通过 `library.capabilities()["ac4_asf_multichannel"]` 查询此选项（ABI 1.62）。库版本过低或构建时关闭 ASF 时，对应能力为 `False`，创建读取器会抛出 `ooa.CapabilityError`。
 
 ```python
-with library.ac4_reader() as reader:
+with library.ac4_reader(multichannel=True) as reader:
     for block in reader.decode(ooa.read_chunks("track.ac4")):
-        print(block.start_sample, block.frames, block.sample_rate, block.pcm[:4])
+        print(block.start_sample, block.frames, block.speakers, block.pcm[:block.channels])
 ```
 
 默认模式接受任意分块的 AC40、AC41 同步帧。读取 MP4 时，由宿主从选定轨道按编码顺序取出样本。使用 `input_mode="access_unit"`，每次传入一个完整的 `raw_ac4_frame`，省去同步头和 CRC。下面的函数从独立帧开始解码，预卷第一个 AU。
@@ -93,7 +96,7 @@ def decode_samples(library, samples):
 
 `decode(chunks, preroll=N)` 完成分块重投与末帧排空。前 N 个 AU 参加重叠相加和滤波，迭代器从 `access_unit >= N` 的输出块开始交付，默认 N 为 0。预卷保留原始时钟，例如 48 kHz、帧率索引 3、序号从 0 开始的流，预卷一个 AU 后首个块的 `start_sample` 为 1,601。容器编辑和目标区间裁剪由宿主处理。
 
-`ooa.ac4.Ac4Block` 的 `pcm` 是 Python 自有的 float32 `array('f')`，重置或关闭读取器后仍可使用。单声道为中置 C，立体声按 L、R 交错。数组长度为 `frames * channels`。PCM 保持增益处理前的合成电平。动态范围控制、对白增强和对象渲染另行处理。
+`ooa.ac4.Ac4Block` 的 `pcm` 是 Python 自有的 float32 `array('f')`，重置或关闭读取器后仍可使用。数组长度为 `frames * channels`。样本按 `block.speakers` 的顺序交错，单声道为 `("C",)`，立体声为 `("L", "R")`，5.0 为 `("L", "R", "C", "Ls", "Rs")`，5.1 在末尾追加 `"LFE"`。PCM 保持增益处理前的合成电平。动态范围控制、对白增强和对象渲染另行处理。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -106,7 +109,7 @@ def decode_samples(library, samples):
 
 手动输入时，`push(data)` 返回 `(consumed, block)`。按 `consumed` 前移并重投剩余字节。同步帧尚未收齐或重采样器等待下一帧时，`block` 为 `None`。暂停 `decode()` 后改用手动输入，读取器会先处理当前分块的剩余字节。此时若 `push()` 交付缓冲中的块，`consumed` 为 0，再次提交同一份新输入即可。输入结束后反复调用 `finish()`，取出剩余块，直到返回 `ooa.END`。
 
-同一 epoch 的采样率、帧率索引和声道布局固定。码流错误会抛出 `ooa.Error`，`diagnostic` 记录阶段、字节位置与 AU 序号。出错、跳转或换流后，调用 `reset(epoch=…)` 清空缓冲和滤波历史，从独立帧重新开始。省略 epoch 时按 uint64 递增，AU、字节和采样时钟从零计数。
+同一 epoch 的采样率、帧率索引和声道布局固定。码流错误会抛出 `ooa.Error`，`diagnostic` 记录阶段、字节位置与 AU 序号。出错、跳转或换流后，调用 `reset(epoch=…)` 清空缓冲和滤波历史，从独立帧重新开始。重置保留 `input_mode` 和 `multichannel`。省略 epoch 时按 uint64 递增，AU、字节和采样时钟从零计数。
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 

@@ -8,7 +8,7 @@
 
 namespace ooa::ac4 {
 
-// Worker-side conversion of interleaved mono or stereo blocks to 48 kHz
+// Worker-side conversion of interleaved blocks through 5.1 to 48 kHz
 // for frame_rate_index 0..12. Index 13 already uses the external clock.
 class Resampler {
 public:

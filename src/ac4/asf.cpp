@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 
 namespace ooa::ac4 {
 namespace {
@@ -86,7 +87,8 @@ struct StereoBand {
 struct WindowGroup {
     Block block;
     unsigned start, windows, bands;
-    std::vector<StereoBand> stereo{};
+    // Up to five chparam_info elements share the transform and grouping.
+    std::array<std::vector<StereoBand>, 5> stereo{};
 
     std::span<double> lines(std::span<double> track, unsigned band, unsigned window) const {
         const auto first = block.offset(band);
@@ -105,6 +107,17 @@ struct WindowGroup {
         }
         return 1.44269504 * std::log(energy / count);
     }
+};
+
+// Tables 178 and 179 factor into ordered two-track operations (§5.3.3.2).
+// Each selector gives the two pairs acting on the first three tracks.
+// The first output of a pair replaces its first input, likewise the second.
+struct Pair { unsigned first, second; };
+constexpr Pair front_pairs[][2]{
+    {{0, 1}, {0, 2}}, {{1, 0}, {1, 2}}, {{0, 2}, {0, 1}},
+    {{1, 2}, {0, 2}}, {{0, 2}, {1, 2}}, {{2, 1}, {0, 1}},
+    {{1, 0}, {2, 0}}, {{0, 1}, {2, 1}}, {{2, 0}, {1, 0}},
+    {{2, 1}, {2, 0}}, {{2, 0}, {2, 1}}, {{1, 2}, {1, 0}},
 };
 
 // Pseudocodes 24 and 57. A track starts at draw 255 * (sequence % 256),
@@ -132,6 +145,10 @@ struct SnfNoise {
 };
 
 class Payload : AsfBits {
+    const Block frame;
+    const unsigned sequence;
+    AsfSpectrum result;
+
     // §5.1.2.2. A 12-bit suffix gives the largest permitted magnitude, 8191.
     int extension() {
         unsigned width = 4;
@@ -166,8 +183,8 @@ class Payload : AsfBits {
 
     // Tables 37, 38, 100, 103 and 106. A long frame has a single block.
     // Otherwise each half can signal its own transform for lengths >= 1536.
-    std::vector<WindowGroup> sf_info(Block frame, bool shared) {
-        if (!shared && read(1)) throw "unsupported AC-4 speech frontend"sv;
+    std::vector<WindowGroup> sf_info(bool frontend_flag) {
+        if (frontend_flag && read(1)) throw "unsupported AC-4 speech frontend"sv;
         auto first = frame, second = frame;
         if (frame.length >= 1536) {
             if (!read(1)) {
@@ -204,17 +221,18 @@ class Payload : AsfBits {
     }
 
     // Tables 47, 48 and 114. Read masks for all groups before SAP deltas.
-    void chparam_info(std::span<WindowGroup> groups) {
+    void chparam_info(std::span<WindowGroup> groups, unsigned stage) {
         const auto mode = read(2);
         if (mode == 0) return;
         const bool all = mode == 3 && read(1);
         for (auto& group : groups) {
-            group.stereo.resize(group.bands);
+            auto& bands = group.stereo[stage];
+            bands.resize(group.bands);
             if (mode == 3) {
                 for (unsigned b = 0; b < group.bands; b += 2)
-                    group.stereo[b].enabled = all || read(1);
+                    bands[b].enabled = all || read(1);
             } else {
-                for (auto& band : group.stereo) band.enabled = mode == 2 || read(1);
+                for (auto& band : bands) band.enabled = mode == 2 || read(1);
             }
         }
         if (mode != 3) return;
@@ -224,11 +242,11 @@ class Payload : AsfBits {
         // to zero for an unused pair, omitted in V1.4.1.
         const bool time = groups.size() > 1 && read(1);
         for (std::size_t g = 0; g < groups.size(); ++g) {
-            auto& bands = groups[g].stereo;
+            auto& bands = groups[g].stereo[stage];
             const bool across = time && g && groups[g - 1].bands == bands.size();
             for (std::size_t b = 0; b < bands.size(); b += 2) {
                 if (!bands[b].enabled) continue;
-                const int base = across ? groups[g - 1].stereo[b].alpha : (b ? bands[b - 2].alpha : 0);
+                const int base = across ? groups[g - 1].stereo[stage][b].alpha : (b ? bands[b - 2].alpha : 0);
                 bands[b].alpha = base + symbol(0) - 60;
                 if (b + 1 < bands.size()) bands[b + 1] = bands[b];
             }
@@ -256,7 +274,7 @@ class Payload : AsfBits {
     // Table 42 and §5.1.4.2. The first nonzero band also anchors any
     // preceding gaps. Later nonzero bands replace the running reference.
     void noise_fill(std::span<const WindowGroup> groups, std::span<double> coefficients,
-                    const BandBooks& books, unsigned sequence) {
+                    const BandBooks& books) {
         const auto initial_level = [&] {
             for (std::size_t g = 0; g < groups.size(); ++g)
                 for (unsigned b = 0; b < groups[g].bands; ++b)
@@ -285,7 +303,7 @@ class Payload : AsfBits {
         }
     }
 
-    void sf_data(std::span<const WindowGroup> groups, std::span<double> coefficients, unsigned sequence) {
+    void sf_data(std::span<const WindowGroup> groups, std::span<double> coefficients) {
         // Tables 36, 39–41. Sections for the whole track precede its spectra.
         BandBooks books{};
         for (std::size_t g = 0; g < groups.size(); ++g)
@@ -326,14 +344,16 @@ class Payload : AsfBits {
                         q *= std::cbrt(std::abs(q)) * gain;
             }
         }
-        if (read(1)) noise_fill(groups, coefficients, books, sequence);
+        if (read(1)) noise_fill(groups, coefficients, books);
     }
 
-    // §§5.3.3.2 and 5.3.4.1. Apply each matrix to all windows in the group.
-    static void stereo_matrix(const WindowGroup& group, std::span<double> left, std::span<double> right) {
-        for (unsigned b = 0; b < group.stereo.size(); ++b) {
-            if (!group.stereo[b].enabled) continue;
-            const auto gain = group.stereo[b].alpha * 0.1;
+    // §5.3.3.2. Apply each matrix to all windows in the group.
+    static void stereo_matrix(const WindowGroup& group, unsigned stage,
+                              std::span<double> left, std::span<double> right) {
+        const auto& bands = group.stereo[stage];
+        for (unsigned b = 0; b < bands.size(); ++b) {
+            if (!bands[b].enabled) continue;
+            const auto gain = bands[b].alpha * 0.1;
             for (unsigned w = 0; w < group.windows; ++w) {
                 auto l = group.lines(left, b, w);
                 auto r = group.lines(right, b, w);
@@ -346,46 +366,132 @@ class Payload : AsfBits {
         }
     }
 
-public:
-    explicit Payload(std::span<const std::uint8_t> bytes) : AsfBits{BitReader(bytes)} {}
+    enum Plane : unsigned { L, R, C, Ls, Rs, LFE };
 
-    AsfSpectrum decode(Block frame, bool stereo, unsigned sequence) {
-        // Tables 20–23. Even independent tracks carry both headers before sf_data.
-        if (read(stereo ? 2 : 1))
-            throw stereo ? "unsupported AC-4 stereo A-SPX"sv : "unsupported AC-4 mono A-SPX"sv;
-        const bool shared = stereo && read(1);
-        auto left = sf_info(frame, shared);
-        std::vector<WindowGroup> right;
-        if (shared) chparam_info(left);
-        else if (stereo) right = sf_info(frame, false);
+    void track(unsigned ch, std::span<const WindowGroup> groups) {
+        result.max_sfb[ch] = groups.front().bands;
+        auto& lengths = result.block_lengths[ch];
+        for (const auto& group : groups)
+            lengths.insert(lengths.end(), group.windows, group.block.length);
+        result.lines[ch].resize(frame.length);
+        sf_data(groups, result.lines[ch]);
+    }
 
-        AsfSpectrum result;
-        for (unsigned ch = 0; ch < (stereo ? 2u : 1u); ++ch) {
-            const auto& groups = ch == 1 && !shared ? right : left;
-            result.max_sfb[ch] = groups.front().bands;
-            auto& lengths = result.block_lengths[ch];
-            for (const auto& group : groups)
-                lengths.insert(lengths.end(), group.windows, group.block.length);
-            result.lines[ch].resize(frame.length);
-            sf_data(groups, result.lines[ch], sequence);
+    // Tables 23 and 26–32. The tracks of a joint element share sf_info.
+    // Decode all parameters first, then apply them in transmission order.
+    template<std::size_t N>
+    void joint_data(std::array<Plane, N> channels) {
+        auto groups = sf_info(false);
+        constexpr auto stages = N == 2 ? 1 : N == 3 ? 2 : N;
+        std::array<Pair, stages> pairs;
+        if constexpr (N == 2) {
+            pairs = {{{0, 1}}};
+        } else if constexpr (N == 4) {
+            // §5.3.3.4. Couple front and rear pairs, then left and right.
+            pairs = {{{0, 1}, {2, 3}, {0, 2}, {1, 3}}};
+        } else {
+            const auto selector = read(4);
+            if (selector >= std::size(front_pairs)) throw "invalid AC-4 ASF channel matrix"sv;
+            const auto& [first, second] = front_pairs[selector];
+            if constexpr (N == 3) pairs = {{first, second}};
+            else pairs = {{first, second, {3, 4}, {0, 3}, {1, 4}}};
         }
-        if (shared)
-            for (const auto& group : left)
-                stereo_matrix(group, result.lines[0], result.lines[1]);
+        for (unsigned i = 0; i < stages; ++i) chparam_info(groups, i);
+        for (auto ch : channels) track(ch, groups);
+        for (unsigned i = 0; i < stages; ++i) {
+            auto [a, b] = pairs[i];
+            for (const auto& group : groups)
+                stereo_matrix(group, i, result.lines[channels[a]], result.lines[channels[b]]);
+        }
+    }
+
+    // Independent stereo_data signals a frontend for each track. In
+    // two_channel_data both are implicitly ASF, even with separate headers.
+    void pair_data(Plane first, Plane second, bool frontend_flags) {
+        if (read(1)) return joint_data(std::array{first, second});
+        const auto a = sf_info(frontend_flags);
+        const auto b = sf_info(frontend_flags);
+        track(first, a);
+        track(second, b);
+    }
+
+    // Tables 25 and 180. The output plane numbers follow speaker identity
+    // even if a bitstream pairs tracks by side or sends the centre last.
+    void five_channel_element(bool has_lfe) {
+        const auto codec = read(3);
+        if (codec >= 5) throw "reserved AC-4 5.X codec mode"sv;
+        if (codec) throw "unsupported AC-4 5.X A-SPX"sv;
+        if (has_lfe) {
+            // Tables 35 and 106, §6.2.6.3. LFE arrives first with one
+            // full transform, bypassing all multichannel matrices.
+            const WindowGroup lfe{frame, 0, 1, read(frame.length >= 1536 ? 3 : 2)};
+            track(LFE, std::span{&lfe, 1});
+        }
+        switch (read(2)) {
+        case 0: {
+            const bool by_side = read(1);
+            pair_data(L, by_side ? Ls : R, false);
+            pair_data(by_side ? R : Ls, Rs, false);
+            track(C, sf_info(true));
+            break;
+        }
+        case 1:
+            joint_data(std::array{L, R, C});
+            pair_data(Ls, Rs, false);
+            break;
+        case 2:
+            joint_data(std::array{L, R, Ls, Rs});
+            track(C, sf_info(true));
+            break;
+        case 3:
+            joint_data(std::array{L, R, C, Ls, Rs});
+            break;
+        }
+    }
+
+public:
+    Payload(std::span<const std::uint8_t> bytes, Block block, unsigned counter)
+        : AsfBits{BitReader(bytes)}, frame(block), sequence(counter) {}
+
+    AsfSpectrum decode(unsigned mode) {
+        // Tables 20–25, §§5.3.4.1–5.3.4.3.
+        switch (mode) {
+        case 0:
+            if (read(1)) throw "unsupported AC-4 mono A-SPX"sv;
+            track(0, sf_info(true));
+            break;
+        case 1:
+            if (read(2)) throw "unsupported AC-4 stereo A-SPX"sv;
+            pair_data(L, R, true);
+            break;
+        case 2:
+            if (read(1)) throw "unsupported AC-4 3.0 A-SPX"sv;
+            if (read(1)) joint_data(std::array{L, R, C});
+            else {
+                pair_data(L, R, true);
+                track(C, sf_info(true));
+            }
+            break;
+        case 3: case 4:
+            five_channel_element(mode == 4);
+            break;
+        default:
+            throw "unsupported AC-4 channel mode"sv;
+        }
         result.consumed_bits = bits.position();
-        return result;
+        return std::move(result);
     }
 };
 } // namespace
 
 AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
                        std::span<const std::uint8_t> audio_data) try {
-    if ((audio.channel_mode != 0 && audio.channel_mode != 1) || audio.substream_version != 0)
-        return {.error = "unsupported AC-4 coding (requires a Part 1 mono or stereo substream)"};
+    if (!audio.channel_mode || audio.substream_version != 0)
+        return {.error = "unsupported AC-4 coding (requires a Part 1 channel substream)"};
     if (audio.sample_rate != frame.sample_rate || audio.hsf_substream)
         return {.error = "unsupported AC-4 ASF sampling frequency extension"};
     const auto block = block_for_length(internal_samples(frame.frame_rate_index));
-    return Payload(audio_data).decode(block, audio.channel_mode == 1, frame.sequence_counter);
+    return Payload(audio_data, block, frame.sequence_counter).decode(*audio.channel_mode);
 } catch (std::string_view error) {
     return {.error = error};
 }
