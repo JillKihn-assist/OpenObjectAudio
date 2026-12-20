@@ -9,7 +9,7 @@
 
 namespace ooa::mpegh {
 
-// Independent 48 kHz FD channel pair. Only the synthesis overlap spans AUs.
+// 48 kHz FD channel pair with per-channel arithmetic history and overlap.
 class Cpe {
 public:
     Cpe();
@@ -18,9 +18,10 @@ public:
     Cpe& operator=(Cpe&&) noexcept;
 
     void reset() noexcept;
-    // From core_mode[0] through the frame's alignment bits. On error the
-    // previous overlap and destination both remain untouched.
-    [[nodiscard]] std::string_view decode(BitReader bits, std::span<float, 2048> interleaved);
+    // From core_mode[0] through the alignment bits. Start each sequence
+    // with an independent AU. Errors preserve the history and destination.
+    [[nodiscard]] std::string_view decode(BitReader bits, std::span<float, 2048> interleaved,
+                                          bool independent = true);
 
 private:
     struct State;

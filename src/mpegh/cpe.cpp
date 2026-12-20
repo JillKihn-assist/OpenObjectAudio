@@ -28,6 +28,8 @@ using namespace std::string_view_literals;
 constexpr unsigned n = 1024;
 constexpr unsigned max_bands = 49;
 using Spectrum = std::array<double, n>;
+using Context = std::array<std::uint8_t, n / 2>;
+using ContextPair = std::array<Context, 2>;
 static_assert(std::is_same_v<kiss_fft_scalar, double>);
 
 unsigned read(BitReader& bits, unsigned width) {
@@ -106,14 +108,19 @@ public:
     }
 };
 
-void magnitudes(BitReader& bits, std::span<double> bins) {
+void magnitudes(BitReader& bits, std::span<double> bins, const Context& previous, Context& current) {
+    // ISO/IEC 23003-3 §7.4.3. Every uncoded pair, including those after
+    // ARITH_STOP or above max_sfb, contributes the context of (0, 0).
+    current.fill(1);
+    if (bins.empty()) return;
     Arithmetic arithmetic(bits);
-    // Independence clears the cross-frame context. Only three recent
-    // pairs in this window contribute to the remaining context.
-    std::array<unsigned, 3> history{};
-    for (unsigned i = 0; i < bins.size(); i += 2) {
-        unsigned context = history[2];
-        if (i >= 8 && history[0] + history[1] + history[2] < 5) context += 1 << 16;
+    for (unsigned i = 0; i < bins.size() / 2; ++i) {
+        // Long windows map one-to-one across frames. Pack the three
+        // neighbours in the previous window above the last decoded pair.
+        auto context = unsigned{previous[i]} << 8;
+        if (i + 1 < previous.size()) context |= unsigned{previous[i + 1]} << 12;
+        if (i) context |= (unsigned{previous[i - 1]} << 4) | current[i - 1];
+        if (i > 3 && current[i - 3] + current[i - 2] + current[i - 1] < 5) context |= 1 << 16;
         unsigned level = 0;
         unsigned msb;
         while ((msb = arithmetic.symbol(model(context + (std::min(level, 7u) << 17)))) == 16) {
@@ -126,15 +133,20 @@ void magnitudes(BitReader& bits, std::span<double> bins) {
             a = 2 * a + (tail & 1);
             b = 2 * b + (tail >> 1);
         }
-        history = {history[1], history[2], std::min(15u, a + b + 1)};
-        bins[i] = a;
-        bins[i + 1] = b;
+        current[i] = static_cast<std::uint8_t>(std::min(15u, a + b + 1));
+        bins[2 * i] = a;
+        bins[2 * i + 1] = b;
     }
 }
 
-void channel(BitReader& bits, unsigned bands, Spectrum& spectrum) {
+void channel(BitReader& bits, unsigned bands, bool independent, const Context& previous,
+             Context& current, Spectrum& spectrum) {
     int scale = static_cast<int>(read(bits, 8));
-    if (read(bits, 3)) throw "unsupported MPEG-H LTPF or alias symmetry"sv;
+    if (read(bits, 1)) throw "unsupported MPEG-H LTPF"sv;
+    // Independent long windows carry prev_aliasing_symmetry here.
+    // Dependent long windows inherit that value and signal fdp_data_present.
+    if (!independent && read(bits, 1)) throw "unsupported MPEG-H FDP"sv;
+    if (read(bits, independent ? 2 : 1)) throw "unsupported MPEG-H alias symmetry"sv;
     std::array<double, max_bands> levels;
     for (unsigned band = 0; band < bands; ++band) {
         if (band) scale += scale_delta(bits);
@@ -143,7 +155,9 @@ void channel(BitReader& bits, unsigned bands, Spectrum& spectrum) {
     }
     const auto* offsets = ff_swb_offset_1024[3]; // 48 kHz
     spectrum.fill(0);
-    if (bands) magnitudes(bits, std::span(spectrum).first(offsets[bands]));
+    static constexpr Context cleared{};
+    const bool reset = independent || read(bits, 1);
+    magnitudes(bits, std::span(spectrum).first(offsets[bands]), reset ? cleared : previous, current);
     for (unsigned band = 0; band < bands; ++band) {
         for (unsigned k = offsets[band]; k < offsets[band + 1]; ++k) {
             auto& q = spectrum[k];
@@ -153,7 +167,8 @@ void channel(BitReader& bits, unsigned bands, Spectrum& spectrum) {
     if (read(bits, 1)) throw "unsupported MPEG-H FAC"sv;
 }
 
-void pair(BitReader bits, Spectrum& left, Spectrum& right) {
+void pair(BitReader bits, bool independent, const ContextPair& previous, ContextPair& current,
+          std::array<Spectrum, 2>& spectra) {
     if (read(bits, 2)) throw "unsupported MPEG-H time-domain core"sv;
     if (read(bits, 1)) throw "unsupported MPEG-H TNS"sv;
     if (!read(bits, 1) || read(bits, 3)) throw "unsupported MPEG-H window configuration"sv;
@@ -167,8 +182,9 @@ void pair(BitReader bits, Spectrum& left, Spectrum& right) {
     for (unsigned band = 0; band < bands; ++band)
         ms[band] = mode == 2 || (mode == 1 && read(bits, 1));
     if (read(bits, 1)) throw "unsupported MPEG-H common LTPF"sv;
-    channel(bits, first, left);
-    channel(bits, second, right);
+    auto& [left, right] = spectra;
+    channel(bits, first, independent, previous[0], current[0], left);
+    channel(bits, second, independent, previous[1], current[1], right);
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
         throw "invalid MPEG-H frame padding"sv;
 
@@ -193,6 +209,7 @@ struct Cpe::State {
     std::array<kiss_fft_cpx, n> pre;
     std::array<kiss_fft_cpx, 2 * n> post, input{}, output;
     std::array<Spectrum, 2> spectrum, overlap{};
+    ContextPair history{};
 
     State() {
         if (!plan) throw std::bad_alloc();
@@ -235,10 +252,13 @@ Cpe& Cpe::operator=(Cpe&&) noexcept = default;
 
 void Cpe::reset() noexcept {
     state_->overlap = {};
+    state_->history = {};
 }
 
-std::string_view Cpe::decode(BitReader bits, std::span<float, 2 * n> interleaved) try {
-    pair(bits, state_->spectrum[0], state_->spectrum[1]);
+std::string_view Cpe::decode(BitReader bits, std::span<float, 2 * n> interleaved, bool independent) try {
+    ContextPair current;
+    pair(bits, independent, state_->history, current, state_->spectrum);
+    state_->history = current;
     state_->synthesize(0, interleaved);
     state_->synthesize(1, interleaved);
     return {};

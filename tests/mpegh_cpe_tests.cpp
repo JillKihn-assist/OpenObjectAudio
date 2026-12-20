@@ -96,6 +96,57 @@ void stereo_and_overlap() {
     CHECK(pcm == Pcm{});
 }
 
+void dependent_history() {
+    // Three bands per channel. The two dependent encodings carry the
+    // same spectra, with arith_reset_flag = 0/0 and 1/1 respectively.
+    constexpr std::uint8_t first[]{
+        0x88, 0x0e, 0x28, 0x00, 0x18, 0x2d, 0x19, 0x51, 0x2d, 0x29, 0x00, 0xb9, 0x35, 0x19, 0x50,
+    };
+    constexpr std::uint8_t dependent[]{
+        0x08, 0x0e, 0x29, 0x00, 0xe7, 0x90, 0x71, 0x6e, 0x9e, 0x02, 0x0a, 0xbb, 0x3f, 0xf6, 0x24, 0x9a,
+    };
+    constexpr std::uint8_t restart[]{
+        0x08, 0x0e, 0x29, 0x01, 0x6a, 0x8c, 0x69, 0x4f, 0x74, 0xf0, 0x2c, 0xb7, 0x39, 0xa7, 0x29, 0xb3, 0xa0,
+    };
+    const auto left = wave({{0, 5, 160}, {1, -2, 160}, {6, 1, 160}, {10, -4, 160}});
+    const auto right = wave({{1, -1, 164}, {2, 3, 164}, {5, -2, 164}, {11, 1, 164}});
+    const auto next_left = wave({{0, -2, 164}, {2, 1, 164}, {8, 4, 164}, {11, 2, 164}});
+    const auto next_right = wave({{0, 3, 158}, {4, 6, 158}, {7, -2, 158}, {9, 1, 158}});
+    Cpe decoder;
+    Pcm pcm;
+    CHECK(decoder.decode(payload(first), pcm).empty());
+    const auto initial = pcm;
+
+    auto prediction = std::to_array(dependent);
+    prediction[3] |= 0x10; // fdp_data_present on the left channel
+    CHECK(!decoder.decode(payload(prediction), pcm, false).empty());
+    auto truncated = payload(dependent);
+    CHECK(truncated.limit(76)); // Ends before the right channel's arith_reset_flag.
+    CHECK(!decoder.decode(truncated, pcm, false).empty());
+    auto damaged = std::to_array(dependent);
+    damaged.back() |= 1; // FAC after both arithmetic payloads.
+    CHECK(!decoder.decode(payload(damaged), pcm, false).empty());
+    CHECK(pcm == initial);
+
+    CHECK(decoder.decode(payload(dependent), pcm, false).empty());
+    compare(pcm, 0, next_left, left);
+    compare(pcm, 1, next_right, right);
+    const auto continued = pcm;
+
+    // Arithmetic independence preserves the synthesis overlap. A seek
+    // clears both histories before replaying the same pair of AUs.
+    CHECK(decoder.decode(payload(first), pcm).empty());
+    compare(pcm, 0, left, next_left);
+    compare(pcm, 1, right, next_right);
+    CHECK(decoder.decode(payload(restart), pcm, false).empty());
+    CHECK(pcm == continued);
+    decoder.reset();
+    CHECK(decoder.decode(payload(first), pcm).empty());
+    CHECK(pcm == initial);
+    CHECK(decoder.decode(payload(dependent), pcm, false).empty());
+    CHECK(pcm == continued);
+}
+
 void arithmetic_bounds() {
     // Eleven escapes, (8191, -8190), ARITH_STOP, empty right channel.
     constexpr std::uint8_t limit[]{
@@ -132,5 +183,6 @@ void arithmetic_bounds() {
 
 int main() {
     stereo_and_overlap();
+    dependent_history();
     arithmetic_bounds();
 }
