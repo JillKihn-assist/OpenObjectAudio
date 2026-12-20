@@ -7,6 +7,10 @@
 #include "../src/ac4/pcm.hpp"
 #endif
 #include "../src/mpegh/mp4.hpp"
+#include "../src/container/pcm_edits.hpp"
+#ifdef OOA_HAVE_MPEGH_FD
+#include "../src/mpegh/fd.hpp"
+#endif
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
 #include "../src/dts/hd_objects.hpp"
@@ -1228,45 +1232,74 @@ void write_pcm(std::FILE* output, std::span<float> samples) {
     write_little_endian(output, samples);
 }
 
-#ifdef OOA_HAVE_AC4_ASF
-void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output,
-                std::uint64_t preroll, bool movie_time, std::ostream& summary) {
-    ac4::AsfDecoder decoder;
-    std::optional<ac4::Movie> edits;
-    std::uint64_t units{}, frames{}, previous_offset{}, media_units{};
-    std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{};
-    double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
-    const auto seek = [&](std::uint64_t frame) {
-        const auto stride = decoder.channels() * sizeof(float);
-        if (frame > INT64_MAX / stride) throw std::runtime_error("AC-4 movie exceeds output file limits");
+#if defined(OOA_HAVE_AC4_ASF) || defined(OOA_HAVE_MPEGH_FD)
+// Apply edits to complete output intervals only. Filter lookahead may
+// deliver a block one AU late, and one source block may be used repeatedly.
+struct PcmExport {
+    std::FILE* output;
+    std::uint64_t preroll;
+    std::optional<mp4::PcmEdits> edits{};
+    std::uint64_t units{}, frames{}, media_units{};
+
+    void seek(std::uint64_t frame, unsigned channels) const {
+        const auto stride = channels * sizeof(float);
+        if (frame > INT64_MAX / stride) throw std::runtime_error("MP4 movie exceeds output file limits");
         const auto pos = static_cast<std::int64_t>(frame * stride);
 #ifdef _WIN32
         const auto error = _fseeki64(output, pos, SEEK_SET);
 #else
         const auto error = fseeko(output, pos, SEEK_SET);
 #endif
-        if (error) throw std::runtime_error("cannot seek in AC-4 movie output");
-    };
-    const auto emit = [&](std::vector<float> pcm) {
-        // Count delivered intervals, including the one held until EOF.
-        if (pcm.empty() || ++units <= preroll) return;
-        const auto channels = decoder.channels();
+        if (error) throw std::runtime_error("cannot seek in MP4 movie output");
+    }
+
+    void emit(std::span<float> pcm, unsigned channels) {
+        if (++units <= preroll || pcm.empty()) return;
         const auto count = static_cast<unsigned>(pcm.size() / channels);
         if (!edits) {
+            ++media_units;
             frames += count;
             write_pcm(output, pcm);
             return;
         }
-        to_little_endian(std::span(pcm));
+        to_little_endian(pcm);
         bool used = false;
         edits->write(count, [&](std::uint64_t destination, std::size_t first, std::size_t n) {
-            if (destination != frames) seek(destination);
+            if (destination != frames) seek(destination, channels);
             write_bytes(output, pcm.data() + first * channels, n * channels * sizeof(float));
             frames = destination + n;
             used = true;
         });
         media_units += used;
-    };
+    }
+
+    void finish(unsigned channels, bool movie_time, std::ostream& summary) {
+        if (edits) {
+            frames = edits->finish();
+            if (edits->trailing()) {
+                // A seek over a gap extends the file on the next write.
+                seek(frames - 1, channels);
+                const float silence[8]{};
+                write_bytes(output, silence, channels * sizeof(float));
+            }
+        }
+        if (!frames) throw std::runtime_error("no audio after preroll or trimming");
+        if (movie_time)
+            summary << R"(,"timeline":"movie","decoded_access_units":)" << units
+                    << R"(,"empty_edit_frames":)" << (edits ? edits->silence() : 0);
+        summary << R"(,"preroll":)" << preroll << R"(,"access_units":)" << media_units
+                << R"(,"frames":)" << frames << "}\n";
+    }
+};
+#endif
+
+#ifdef OOA_HAVE_AC4_ASF
+void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output,
+                std::uint64_t preroll, bool movie_time, std::ostream& summary) {
+    ac4::AsfDecoder decoder;
+    PcmExport sink{output, preroll};
+    std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{}, previous_offset{};
+    double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset) {
         ac4::AsfDecoder::Result result;
         try {
@@ -1281,14 +1314,14 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         drc_frames += result.input.drc;
         dialogue_frames += result.input.dialogue;
         emdf_payloads += result.input.emdf_payloads;
-        emit(std::move(result.pcm));
+        if (!result.pcm.empty()) sink.emit(result.pcm, decoder.channels());
     };
     if (stream) {
         visit_movie(path, *stream, true, ac4::read_mp4, &ac4::Mp4Summary::ac4,
                     [&](const ac4::Mp4Track& track, const ac4::ReadAt& read, bool detailed, unsigned clock) {
             if (movie_time) {
                 const auto available = ac4::movie_samples(track, read);
-                if (!track.edits.empty()) edits.emplace(track, clock, available);
+                if (!track.edits.empty()) sink.edits.emplace(track, clock, track.entries.front().sample_rate, available);
             }
             auto next_time = track.samples.front().decode_time;
             visit_ac4_samples(track, read, detailed, [&](const auto& sample, const auto& info, Bytes data) {
@@ -1306,21 +1339,11 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         }
     }
     try {
-        emit(decoder.finish());
+        auto tail = decoder.finish();
+        if (!tail.empty()) sink.emit(tail, decoder.channels());
     } catch (const ac4::PcmOverflow& error) {
         fail(previous_offset, error.message);
     }
-    if (edits) {
-        frames = edits->finish();
-        // Seeking over empty edits keeps the interleaved file zero-filled.
-        // Extend the file explicitly if it ends in an empty edit.
-        if (edits->trailing()) {
-            seek(frames - 1);
-            const float silence[6]{};
-            write_bytes(output, silence, decoder.channels() * sizeof(float));
-        }
-    }
-    if (!frames) throw std::runtime_error("preroll leaves no audio to decode");
     if (decoder.channels() == 1)
         summary << R"({"profile":"ac4_mono_asf","channels":1,"speaker":"C")";
     else if (decoder.channels() == 2)
@@ -1331,16 +1354,123 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         if (decoder.channels() == 6) summary << R"(,"LFE")";
         summary << ']';
     }
-    if (movie_time)
-        summary << R"(,"timeline":"movie","decoded_access_units":)" << units
-                << R"(,"empty_edit_frames":)" << (edits ? edits->silence() : 0);
     summary << R"(,"stage":)" << (decoder.frame_rate_index() == 13 ? R"("imdct")" : R"("resampled_imdct")")
             << R"(,"frame_rate_index":)" << decoder.frame_rate_index()
             << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
             << R"(,"input_metadata":{"drc_frames":)" << drc_frames << R"(,"dialogue_frames":)" << dialogue_frames
             << R"(,"emdf_payloads":)" << emdf_payloads << '}'
-            << R"(,"sample_rate":)" << decoder.sample_rate() << R"(,"preroll":)" << preroll
-            << R"(,"access_units":)" << (edits ? media_units : units - preroll) << R"(,"frames":)" << frames << "}\n";
+            << R"(,"sample_rate":)" << decoder.sample_rate();
+    sink.finish(decoder.channels(), movie_time, summary);
+}
+#endif
+
+#ifdef OOA_HAVE_MPEGH_FD
+// Repeated edits need the exact extent before any PCM is written. A media
+// clock at least as fast as the output clock identifies each endpoint
+// uniquely. With a coarser clock only mhm1 can hide a variable trim.
+std::int64_t mpegh_movie_samples(const mpegh::Mp4Track& track, const mpegh::ReadAt& read, unsigned rate) {
+    if (track.entries.front().raw_config_bytes)
+        return static_cast<std::int64_t>(track.samples.size()) * 1024;
+    if (track.timescale >= rate) {
+        std::uint64_t ticks = 0;
+        const auto limit = (std::uint64_t{1024} * track.timescale + rate - 1) / rate;
+        for (const auto& sample : track.samples) {
+            if (sample.duration > limit) fail(sample.offset, "invalid MPEG-H sample duration");
+            ticks += sample.duration;
+        }
+        return static_cast<std::int64_t>(ticks / track.timescale * rate +
+            (ticks % track.timescale * rate + track.timescale / 2) / track.timescale);
+    }
+    mpegh::SampleReader reader;
+    std::uint64_t offset = 0;
+    std::int64_t total = 0;
+    for (const auto& sample : track.samples) {
+        const auto result = reader.read_sample(sample, read, offset);
+        if (result.status != mpegh::Mp4Result::Status::ok) fail(result.error_offset, result.message);
+        for (const auto& item : reader.packets) {
+            if (item.packet.type != 2) continue;
+            if (!item.event.timing) fail(sample.offset, "unsupported MPEG-H frame clock");
+            total += item.event.timing->samples;
+        }
+        offset += sample.size;
+    }
+    return total;
+}
+
+void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* output,
+                  std::uint64_t preroll, bool movie_time, std::ostream& summary) {
+    mpegh::FdDecoder decoder;
+    PcmExport sink{output, preroll};
+    std::uint64_t preframes{};
+    const auto consume = [&](mpegh::FdResult result, std::uint64_t offset) {
+        if (!result.error.empty()) fail(offset, result.error);
+        if (!result.ready) return;
+        preframes += result.preroll_count;
+        sink.emit(result.pcm, 2);
+    };
+    if (!stream) {
+        Input input(path, "mhas", {});
+        while (input.next()) {
+            const auto packet = input.parse(probe_mhas_packet);
+            consume(decoder.push(packet.packet, input.offset), input.offset);
+            input.advance(packet.consumed_bytes);
+        }
+        if (const auto error = decoder.finish(); !error.empty()) fail(input.offset, error);
+    } else {
+        visit_movie(path, *stream, true, mpegh::read_mp4, &mpegh::Mp4Summary::mpegh,
+                    [&](const mpegh::Mp4Track& track, const mpegh::ReadAt& read, bool, unsigned clock) {
+            const auto& entry = track.entries.front();
+            std::vector<std::uint8_t> bytes(entry.raw_config_bytes);
+            if (entry.raw_config_bytes) {
+                if (!read(entry.config_file_offset, bytes)) fail(entry.config_file_offset, "cannot read mhaC");
+                if (const auto error = decoder.configure(bytes); !error.empty()) fail(entry.config_file_offset, error);
+                if (bytes.front() != entry.profile_level)
+                    fail(entry.config_file_offset, "mhaC profile differs from decoder configuration");
+            }
+            constexpr unsigned rate = 48000;
+            if (movie_time && !track.edits.empty())
+                sink.edits.emplace(track, clock, rate, mpegh_movie_samples(track, read, rate));
+            mp4::AudioClock media;
+            auto next_time = track.samples.front().decode_time;
+            mpegh::SampleReader reader;
+            std::uint64_t offset{};
+            for (const auto& sample : track.samples) {
+                if (sample.decode_time != next_time) fail(sample.offset, "discontinuous MPEG-H decode time");
+                next_time += sample.duration;
+                mpegh::FdResult audio;
+                auto where = sample.offset;
+                if (entry.raw_config_bytes) {
+                    bytes.resize(sample.size);
+                    if (!read(sample.offset, bytes)) fail(sample.offset, "cannot read mha1 sample");
+                    audio = decoder.decode(bytes);
+                    if (audio.error.empty() && sample.sync && !audio.preroll_count)
+                        fail(where, "expected independent mha1 sync sample with AudioPreRoll");
+                } else {
+                    const auto result = reader.read_sample(sample, read, offset);
+                    if (result.status != mpegh::Mp4Result::Status::ok) fail(result.error_offset, result.message);
+                    // The sample reader ensures exactly one audio packet.
+                    for (const auto& item : reader.packets) {
+                        const auto pos = sample.offset + (item.offset - offset);
+                        const auto event = decoder.accept(item.packet, item.event);
+                        if (!event.error.empty()) fail(pos, event.error);
+                        if (event.ready) {
+                            audio = event;
+                            where = pos;
+                        }
+                    }
+                    offset += sample.size;
+                }
+                if (!audio.error.empty()) fail(where, audio.error);
+                if (movie_time && media.advance(sample, track.timescale, rate,
+                                                static_cast<unsigned>(audio.pcm.size() / 2)))
+                    fail(where, "MPEG-H sample duration disagrees with decoded audio");
+                consume(audio, where);
+            }
+        });
+    }
+    summary << R"({"profile":"mpegh_stereo_fd","sample_rate":48000,"channels":2,"speakers":["L","R"])"
+            << R"(,"embedded_preroll_units":)" << preframes;
+    sink.finish(2, movie_time, summary);
 }
 #endif
 
@@ -1678,7 +1808,11 @@ constexpr const char* usage =
     "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
 #ifdef OOA_HAVE_AC4_ASF
     "ooa_streams decode ac4-asf INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
-    "    Part 1 SIMPLE mono, stereo, 5.0 or 5.1. Movie edits replace manual preroll. PCM before metadata processing.\n"
+    "    Part 1 SIMPLE mono, stereo, 5.X or 7.X. Movie edits replace manual preroll. PCM before metadata processing.\n"
+#endif
+#ifdef OOA_HAVE_MPEGH_FD
+    "ooa_streams decode mpegh-fd INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "    48 kHz MPEG-H LC stereo FD, independent long windows, MHAS or single-stream mhm1/mha1.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
@@ -1797,7 +1931,12 @@ int main(int argc, char** argv) {
 #else
     constexpr bool asf = false;
 #endif
-    const bool decoding = asf || (action == "decode" && (dca || native_core || express || ace || format == "dts-xll"));
+#ifdef OOA_HAVE_MPEGH_FD
+    const bool fd = action == "decode" && format == "mpegh-fd";
+#else
+    constexpr bool fd = false;
+#endif
+    const bool decoding = fd || asf || (action == "decode" && (dca || native_core || express || ace || format == "dts-xll"));
     std::optional<std::uint64_t> preroll;
     std::optional<bool> movie_time;
     const bool pack_uhd = packing && format == "dts-uhd";
@@ -1829,7 +1968,7 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_CODED_TRACK
     const bool coded_track = format != "dts-uhd" || packing;
 #else
-    const bool coded_track = asf || (ace && !packing) || pack_uhd || ac4_movie || mpegh_movie;
+    const bool coded_track = fd || asf || (ace && !packing) || pack_uhd || ac4_movie || mpegh_movie;
 #endif
     for (int i = first_option; i < argc; i += 2) {
         if (inspecting && format == "dts-uhd-objects" && !presentation &&
@@ -1923,7 +2062,7 @@ int main(int argc, char** argv) {
             continue;
         }
 #endif
-        if (asf && !movie_time && std::string_view(argv[i]) == "--timeline") {
+        if ((asf || fd) && !movie_time && std::string_view(argv[i]) == "--timeline") {
             const std::string_view value(argv[i + 1]);
             if (value != "coded" && value != "movie") {
                 std::cerr << "expected --timeline coded or movie\n";
@@ -1973,6 +2112,10 @@ int main(int argc, char** argv) {
         } else if (mpegh_movie && stream) {
             visit_movie(argv[3], *stream, format == "mpegh", mpegh::read_mp4, &mpegh::Mp4Summary::mpegh,
                         inspect_mpegh_track);
+#ifdef OOA_HAVE_MPEGH_FD
+        } else if (fd) {
+            decode_mpegh(argv[3], stream, output, preroll.value_or(0), movie_time.value_or(false), summary);
+#endif
 #ifdef OOA_HAVE_AC4_ASF
         } else if (asf) {
             decode_asf(argv[3], stream, output, preroll.value_or(0), movie_time.value_or(false), summary);

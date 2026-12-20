@@ -23,6 +23,7 @@ void check(bool ok, const char* expression, int line) {
 void incomplete(Bytes prefix) {
     const auto partial = probe_mhas_packet(prefix);
     CHECK(partial.status == MhasStatus::need_input);
+    CHECK(partial.required_bytes > prefix.size());
     CHECK(partial.consumed_bytes == 0 && partial.error.empty() && partial.packet.payload.empty());
     const auto final = probe_mhas_packet(prefix, true);
     CHECK(final.status == MhasStatus::error);
@@ -72,6 +73,7 @@ void escaped_fields() {
         bytes.resize(packet_size + 1, 0x5a);
         bytes.back() = 0xcc;
         for (std::size_t i = 1; i <= header.size(); ++i) incomplete(Bytes(bytes).first(i));
+        CHECK(probe_mhas_packet(Bytes(bytes).first(header.size())).required_bytes == packet_size);
         incomplete(Bytes(bytes).first(packet_size - 1));
         const auto result = probe_mhas_packet(bytes);
         CHECK(result.status == MhasStatus::packet_ready && result.consumed_bytes == packet_size);
@@ -156,6 +158,10 @@ void malformed() {
     reject({0xe0, 0x00, 0x03}); // Sync gap cannot have a three-byte field.
     reject({0xe0, 0x40, 0x01}); // CRC16 cannot fit in the declared byte.
     reject({0xe0, 0xe7, 0xff, 0x00, 0x00, 0x00}); // Oversized buffer info, header only.
+    reject({0xe1, 0x48, 0x00}); // Audio truncation always carries two bytes.
+    reject({0xe1, 0x48, 0x01});
+    reject({0xe1, 0x48, 0x03});
+    reject({0xe1, 0x4f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff});
     reject({0x08, 0x00}); // Fill with nonzero label.
     reject({0x20, 0x01, 0x0b});
     reject({0x40, 0x01, 0x80});
@@ -316,7 +322,8 @@ void associations() {
     CHECK(!push({0x48, 0x01, 0}, 99).error.empty()); // Retired main label.
     const auto changed = push({0x50, 0x01, 0x80}, 99);
     CHECK(changed.config_offset == 90 && !changed.scene_offset && !changed.truncation);
-    CHECK(!push({0xe1, 0x50, 0x01, 0x80}, 102).error.empty()); // Short trim.
+    constexpr std::uint8_t short_trim[]{0x80};
+    CHECK(!stream.push({17, 2, 3, short_trim}, 102).error.empty());
     CHECK(!push({0xe1, 0x50, 0x02, 0xc0, 0}, 102).error.empty()); // Reserved bit.
     CHECK(push({0xe0, 0x70, 0x04, 0, 0, 0, 0}, 102).error.empty()); // CRC32 label 2.
     CHECK(!stream.finish().empty());

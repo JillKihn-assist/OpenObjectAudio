@@ -21,7 +21,7 @@ ooa_stream_module(transport src/transport/iec61937.cpp src/transport/truehd_mat.
 target_link_libraries(ooa_transport PRIVATE ooa_dts)
 
 add_executable(ooa_streams tools/ooa_streams.cpp)
-target_link_libraries(ooa_streams PRIVATE ooa_transport_host ooa_mhas ooa_dts_uhd_scene)
+target_link_libraries(ooa_streams PRIVATE ooa_transport_host ooa_dts_uhd_scene)
 set_target_properties(ooa_streams PROPERTIES CXX_EXTENSIONS OFF)
 # Static linkers resolve libavformat against libavcodec and libavutil
 # from left to right. Introduce the file stack before the codec-only path.
@@ -88,7 +88,20 @@ if(OOA_DTS_ACE_TABLES_DIR)
     install(FILES "${ace_receipt}" DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/dts-ace"
         COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
-if(TARGET ooa_dts_ace OR TARGET ooa_ac4_asf)
+if(TARGET ooa_ffmpeg_dependencies)
+    # Reuse the spectral tables in the same static AAC backend as IAMF.
+    string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
+    if(TARGET kissfft::kissfft-double AND ooa_codecs MATCHES "\"--enable-decoder=aac\"")
+        ooa_stream_module(mpegh_fd src/mpegh/fd.cpp src/mpegh/cpe.cpp)
+        target_link_libraries(ooa_mpegh_fd PUBLIC ooa_mhas PRIVATE ooa_ffmpeg_dependencies kissfft::kissfft-double)
+        target_link_libraries(ooa_streams PRIVATE ooa_mpegh_fd)
+        target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_MPEGH_FD)
+    endif()
+endif()
+if(NOT TARGET ooa_mpegh_fd)
+    target_link_libraries(ooa_streams PRIVATE ooa_mhas)
+endif()
+if(TARGET ooa_dts_ace OR TARGET ooa_ac4_asf OR TARGET ooa_mpegh_fd)
     install(DIRECTORY "${OOA_KISSFFT_PREFIX}/share/licenses/kissfft/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/kissfft" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
@@ -186,7 +199,6 @@ endif()
 # Reuse the exact backend already selected for E-AC-3 and IAMF/AAC.
 # Prefixes predating DCA still support inspection and transport.
 if(TARGET ooa_ffmpeg_dependencies)
-    string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
     if(ooa_codecs MATCHES "\"--enable-decoder=dca\"")
         ooa_stream_module(dts_decoder src/dts/decoder.cpp)
         target_link_libraries(ooa_dts_decoder PRIVATE ooa_dts ooa_ffmpeg_dependencies)
@@ -249,7 +261,7 @@ install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-o
     docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/mpegh-main.md
     docs/formats/dts-independent.md docs/formats/hdmi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
-if(TARGET ooa_container_io OR TARGET ooa_dts_decoder)
+if(TARGET ooa_container_io OR TARGET ooa_dts_decoder OR TARGET ooa_mpegh_fd)
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
         CONTENT "${ooa_ffmpeg_file_identity}\n")
     install(FILES "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json" "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1"
@@ -349,6 +361,11 @@ if(BUILD_TESTING)
         endif()
     endif()
     ooa_stream_test(mhas_probe ooa_mhas)
+    if(TARGET ooa_mpegh_fd)
+        ooa_stream_test(mpegh_cpe ooa_mpegh_fd)
+        add_test(NAME ooa.mpegh_fd_cli COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_fd_cli.py" $<TARGET_FILE:ooa_streams>)
+    endif()
     ooa_stream_test(mpegh_earcon ooa_mhas)
     foreach(suite IN ITEMS iec61937 truehd_mat dts_hd_burst)
         ooa_stream_test(${suite} ooa_transport)

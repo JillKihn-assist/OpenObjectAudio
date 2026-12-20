@@ -8,7 +8,11 @@ from coded_mp4_fixture import MovieTest, box, full, movie, words
 
 def packet(kind, payload, label=1):
     # Small MHAS payloads, including extended packet types and labels.
-    fields = f'{min(kind, 7):03b}' + (f'{kind-7:08b}' if kind >= 7 else '')
+    fields = f'{min(kind, 7):03b}'
+    if kind >= 7:
+        fields += f'{min(kind - 7, 255):08b}'
+    if kind >= 262:
+        fields += f'{kind - 262:08b}'
     fields += f'{min(label, 3):02b}' + (f'{label-3:08b}' if label >= 3 else '')
     fields += f'{len(payload):011b}'
     return int(fields, 2).to_bytes(len(fields) // 8, 'big') + payload

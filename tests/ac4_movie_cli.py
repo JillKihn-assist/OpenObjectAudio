@@ -70,6 +70,19 @@ class Timeline(unittest.TestCase):
         self.assertEqual(result['empty_edit_frames'], silent)
         self.assertEqual(result['access_units'], 3)
 
+    def test_rounded_media_end_before_gap(self):
+        packet = mono.frame(0, 1, 44100)
+        _, pcm = self.run_file(packet)
+        dsi = bits([(0, 11), (13, 4), (1, 9), (1, 1), (0, 42)])
+        data, _ = movie([packet[4:]], [2048], scale=44100, dsi=dsi,
+                        edits=[(47, 0), (4, -1), (10, 0)], movie_scale=1000)
+        result, output = self.run_file(data, *MOVIE)
+        # Ceil(51 ms) is sample 2250 even though the first 47 ms end
+        # 25 samples beyond the available PCM.
+        self.assertEqual(result['frames'], 2691)
+        self.assertEqual(result['empty_edit_frames'], 177)
+        self.assertEqual(output, pcm + bytes(4 * (2250 - 2048)) + pcm[:441 * 4])
+
     def test_fragment_offset_and_tail(self):
         packets = [coded_frame(3, i, False) for i in range(3)]
         frames = [p[4:] for p in packets]

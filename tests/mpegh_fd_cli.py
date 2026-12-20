@@ -1,0 +1,263 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check native MPEG-H FD PCM against direct cosine synthesis and authored sample cuts."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from coded_mp4_fixture import movie
+from fixtures.mpegh_fd import N, SHORT, VARIABLE, compare, reference
+from mpegh_mp4 import (BUFFER, CFG, ROLL_CONFIG, ROLL_MHAC, SCENE, STEREO, SYNC, TRIM,
+                       append_fragment, packet, wrap)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from verify_mpegh_signal import BINS, align, bits, frame
+
+
+TRACK = ('--coded-stream', '1')
+MOVIE = (*TRACK, '--timeline', 'movie')
+GAINS = [(188, 184), (-184, 180), (184, -184)]
+
+
+def tones(pair):
+    return [[(k, 1 if gain > 0 else -1, abs(gain))] for k, gain in zip(BINS, pair)]
+
+
+# Insert the absent-extension flag after independence and realign the
+# 195-bit variable-spectrum AU. The last five bits of the fixture are padding.
+PRIOR = align('10' + bits(bytes.fromhex(VARIABLE[0][0]))[1:-5])
+
+
+def initial(config=b'', prior=PRIOR, crossfade=False):
+    # The configuration begins at bit 15 and the embedded AU at bit 35 or
+    # 107. Their byte counts exclude the surrounding partial bytes.
+    body = f'{len(config):04b}' + bits(config) + f'{int(crossfade)}001'
+    body += f'{len(prior):016b}' + bits(prior)
+    return frame(GAINS[0], '10' + f'{len(body) // 8:08b}' + body)
+
+
+class StereoFD(unittest.TestCase):
+    def run_file(self, data, *flags, error=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, target = Path(tmp) / 'input', Path(tmp) / 'out.f32le'
+            source.write_bytes(data)
+            result = subprocess.run([TOOL, 'decode', 'mpegh-fd', source, target, *flags],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, error, result.stderr)
+            if error:
+                self.assertFalse(target.exists())
+                self.assertFalse(result.stdout)
+                return
+            return json.loads(result.stdout), target.read_bytes()
+
+    def check(self, data, expected, units, *flags):
+        info, pcm = self.run_file(data, *flags)
+        fields = dict(profile='mpegh_stereo_fd', sample_rate=48000, channels=2,
+                      speakers=['L', 'R'], frames=len(expected), access_units=units)
+        self.assertEqual({key: info[key] for key in fields}, fields)
+        compare(pcm, expected)
+        return info
+
+    def test_variable_spectra_and_short_arithmetic_tail(self):
+        # Escapes on both coefficients, early stop, unequal band counts and
+        # bin 801, interleaved with a three-bit final arithmetic segment.
+        sequence = [VARIABLE[0], SHORT, SHORT, VARIABLE[1]]
+        raw = SYNC + CFG + BUFFER + b''.join(packet(2, bytes.fromhex(au)) for au, _ in sequence)
+        expected = reference([pair for _, pair in sequence])
+        self.check(raw, expected, 4)
+        info = self.check(raw, expected[2*N:], 2, '--preroll', '2')
+        self.assertEqual((info['preroll'], info['embedded_preroll_units']), (2, 0))
+        self.run_file(raw, '--preroll', '4', error=1)
+
+    def test_config_scope(self):
+        # An explicit CICP 2 group and the inherited layout describe the
+        # same two outputs. Exercise the top supported LC level as well.
+        cfg = bits(STEREO)
+        audio = packet(2, frame(GAINS[0]))
+        explicit = align('00001110' + cfg[8:39] + '1' + '00000010' + cfg[40:])
+        self.check(packet(1, explicit) + audio, reference([tones(GAINS[0])]), 1)
+        # Each configuration has two signals and passes metadata inspection.
+        # Two single-channel elements in particular cannot consume a CPE.
+        unsupported = dict(dual_mono=cfg[:40] + '00010' + '000000'*2 + '0',
+                           delay=cfg[:17] + '1' + cfg[18:],
+                           rate_44100=cfg[:8] + '00100' + cfg[13:],
+                           lc5='00001111' + cfg[8:], core_tool=cfg[:47] + '1' + cfg[48:])
+        for name, data in unsupported.items():
+            with self.subTest(name=name):
+                self.run_file(packet(1, align(data)) + audio, error=1)
+
+    def test_private_packets_preserve_timing(self):
+        prefix = CFG + packet(17, bytes.fromhex('a020'))
+        frame_packet = packet(2, frame(GAINS[0]))
+        private = b''.join(packet(kind, CFG, label=17) for kind in (128, 261, 390, 517))
+        self.check(prefix + private + frame_packet, reference([tones(GAINS[0])])[32:], 1)
+        for kind in (127, 262, 389):
+            self.run_file(prefix + packet(kind, CFG) + frame_packet, error=1)
+
+    def test_mid_side_masks(self):
+        data = bits(frame(GAINS[0]))
+        # Band 5 contains the mid coefficient at 20. Band 7 contains side
+        # at 31. Alternate a selective mask and a full mask across one overlap.
+        partial = align(data[:15] + '01' + '00000100' + data[17:])
+        full = align(data[:15] + '10' + data[17:])
+        mid, side = tones(GAINS[0])
+        expected = reference([(mid, mid + side), (mid + side, mid + [(31, -1, 184)])])
+        self.check(CFG + packet(2, partial) + packet(2, full), expected, 2)
+
+    def test_repeated_config_and_truncation(self):
+        frames = [CFG + packet(2, frame(g)) for g in GAINS]
+        expected = reference(list(map(tones, GAINS)))
+        self.check(b''.join(frames), expected, 3)
+        # A sync sample at the next fragment repeats the same config.
+        data, _ = wrap(*frames[:2], start=241, edits=[])
+        self.check(append_fragment(data, frames[2])[0], expected, 3, *TRACK)
+        # Drop a whole AU from the middle. Its back half still contributes
+        # to the following AU even though its front half emitted no samples.
+        hidden = CFG + packet(17, b'\xa4\x00') + packet(2, frame(GAINS[1]))
+        self.check(frames[0] + hidden + frames[2], expected[:N] + expected[2*N:], 2)
+        self.run_file(hidden, error=1)
+
+    def test_unaligned_preroll_and_movie_edits(self):
+        warm = reference([VARIABLE[0][1], *map(tones, GAINS)])[N:]
+        for codec in (b'mha1', b'mhm1'):
+            bare = codec == b'mha1'
+            frames = [initial(ROLL_CONFIG if bare else b''), *(frame(g, '0') for g in GAINS[1:])]
+            samples = warm
+            ticks = [N, N, N]
+            if not bare:
+                frames = [SYNC + packet(1, ROLL_CONFIG) + TRIM + packet(2, frames[0]),
+                          packet(2, frames[1]), packet(17, b'\x81\x30') + packet(2, frames[2])]
+                samples = warm[96:-304]
+                ticks = [N - 96, N, N - 304]
+                self.check(b''.join(frames), samples, 3)
+
+            # The edits revisit a region in AU 3 and cross the AU 2/3
+            # boundary. One tick at 90 kHz represents 8/15 of a sample.
+            edge = sum(ticks[:2])
+            repeat = samples[edge+23:edge+103]
+            edited = ([(0, 0)] * 32 + repeat + samples[edge-120:edge+120]
+                      + repeat + [(0, 0)] * 64)
+            for start in (None, 2**55 + 13):
+                with self.subTest(codec=codec, start=start):
+                    cut = (start or 0) + edge
+                    edits = [(60, -1), (150, cut + 23), (450, cut - 120), (150, cut + 23), (120, -1)]
+                    data, _ = wrap(*frames, codec=codec, boxes=ROLL_MHAC if bare else b'',
+                                   ticks=ticks, sync=[True, False, False], start=start,
+                                   movie_scale=90000, edit_version=int(start is not None), edits=edits)
+                    self.check(data, samples, 3, *TRACK)
+                    info = self.check(data, samples[ticks[0]:], 2, *TRACK, '--timeline', 'coded', '--preroll', '1')
+                    self.assertEqual((info['preroll'], info['embedded_preroll_units']), (1, 1))
+                    info = self.check(data, edited, 2, *MOVIE)
+                    self.assertEqual((info['timeline'], info['embedded_preroll_units']), ('movie', 1))
+                    self.assertEqual(info['decoded_access_units'], 3)
+                    self.assertEqual(info['empty_edit_frames'], 96)
+
+    def test_rounded_end_does_not_advance_replay(self):
+        # An AU ends at 21 1/3 ms. The muxer rounded its duration to 22 ms.
+        data, _ = movie([CFG + packet(2, frame(GAINS[0]))], [N], b'mhm1', b'', scale=48000,
+                        movie_scale=1000, edits=[(22, 0), (4, -1), (10, 0)])
+        pcm = reference([tones(GAINS[0])])
+        info = self.check(data, pcm + [(0, 0)] * (26 * 48 - N) + pcm[:480], 1, *MOVIE)
+        self.assertEqual(info['empty_edit_frames'], 4 * 48)
+
+    def test_movie_uses_cumulative_media_clock(self):
+        # With a 1 kHz media clock the three cumulative endpoints are
+        # 19, 41 and 62 ticks after a 96-sample trim of the first AU.
+        frames = [CFG + (TRIM if i == 0 else b'') + packet(2, frame(g)) for i, g in enumerate(GAINS)]
+        full = reference(list(map(tones, GAINS)))
+        pcm = full[96:]
+        for origin in (None, 2**45 + 3):
+            cuts = [(20, (origin or 0) + 11), (62, origin or 0)]
+            data, _ = movie(frames, [19, 22, 21], b'mhm1', b'', scale=1000, start=origin,
+                            edits=cuts, edit_version=int(origin is not None))
+            self.check(data, pcm[528:1488] + pcm, 3, *MOVIE)
+        # The final tick agrees, but the middle AU is one tick early.
+        self.run_file(movie(frames, [19, 21, 22], b'mhm1', b'', scale=1000, edits=[])[0], *MOVIE, error=1)
+        # At 90 kHz three cropped samples move the first endpoint by 5.625
+        # ticks. Later AUs use the residual fraction for rounding.
+        trimmed = [CFG + packet(17, bytes.fromhex('a003')) + packet(2, frame(g)) for g in GAINS]
+        data, _ = movie(trimmed, [1914, 1915, 1914], b'mhm1', b'', scale=90000,
+                        edits=[(64, 0)], movie_scale=1000)
+        self.check(data, full[3:N] + full[N+3:2*N] + full[2*N+3:], 3, *MOVIE)
+
+    def test_identity_edit_preserves_subtick_audio(self):
+        # At 1 kHz a 10-sample fragment ends at the same rounded tick
+        # as it starts. A lone open edit means the complete decoded track.
+        first = CFG + packet(17, bytes.fromhex('83f6')) + packet(2, frame(GAINS[0]))
+        for edits in ([], [(0, 0)]):
+            data, _ = movie([first], [0], b'mhm1', b'', scale=1000, start=101, edits=edits)
+            self.check(data, reference([tones(GAINS[0])])[:10], 1, *MOVIE)
+
+    def test_precise_movie_edits_can_select_the_last_partial_media_tick(self):
+        first = CFG + packet(2, frame(GAINS[0]))
+        pcm = reference([tones(GAINS[0])])
+        # The declared 21 ms fall 16 samples short of the actual AU.
+        def edited(start, duration):
+            return movie([first], [21], b'mhm1', b'', scale=1000,
+                         movie_scale=48000, edits=[(duration, start)])[0]
+        self.check(edited(0, N), pcm, 1, *MOVIE)
+        self.check(edited(21, 16), pcm[-16:], 1, *MOVIE)
+        self.run_file(edited(21, 17), *MOVIE, error=1)
+        self.run_file(edited(22, 1), *MOVIE, error=1)
+
+    def test_fractional_media_start_and_movie_duration(self):
+        # The media start is 944 + 8/15 samples. Add the movie duration of
+        # 623 + 377/1001 before rounding the endpoint to get [945, 1568).
+        origin = 2**55 + 13
+        frames = [CFG + packet(2, frame(g)) for g in GAINS[:2]]
+        data, _ = movie(frames, [1920, 1920], b'mhm1', b'', scale=90000, start=origin,
+                        movie_scale=1001, edits=[(13, origin + 1771)], edit_version=1)
+        self.check(data, reference(list(map(tones, GAINS[:2])))[945:1568], 2, *MOVIE)
+
+    def test_preroll_rejections(self):
+        cfg = packet(1, ROLL_CONFIG)
+        first = cfg + packet(2, initial())
+        changed = bytes([12]) + ROLL_CONFIG[1:]
+        # The outer CPE is complete even when the embedded one is short.
+        for au in (initial(prior=PRIOR[:-1]), initial(changed), initial(crossfade=True)):
+            with self.subTest(au=au.hex()):
+                self.run_file(cfg + packet(2, au), error=1)
+        self.run_file(first + packet(2, initial()), error=1)
+
+    def test_late_decode_error_removes_partial_pcm(self):
+        good = bits(frame(GAINS[0]))
+        short = bytes.fromhex(SHORT[0])
+        first = CFG + packet(2, frame(GAINS[1]))
+        bad = dict(dependent='0' + good[1:], tns=good[:3] + '1' + good[4:],
+                   stereo_prediction=good[:15] + '11' + good[17:],
+                   common_ltpf=good[:17] + '1' + good[18:], alias=good[:27] + '1' + good[28:],
+                   bands=good[:8] + '110010' + good[14:], padding=good[:-1] + '1')
+        for name, payload in bad.items():
+            with self.subTest(name=name):
+                self.run_file(first + packet(2, align(payload)), error=1)
+        for suffix in (packet(2, short[:-1]), packet(2, short + b'\0'), packet(2, short)[:-1], TRIM,
+                       packet(1, bytes([12]) + STEREO[1:]) + packet(2, short),
+                       packet(1, STEREO, 2) + packet(2, short, 2),
+                       packet(1, STEREO, 17) + packet(2, short, 17)):
+            with self.subTest(suffix=suffix.hex()):
+                self.run_file(first + suffix, error=1)
+        self.run_file(CFG + SCENE + packet(2, short), error=1)
+
+    def test_track_and_timeline_rejections(self):
+        first = CFG + packet(2, frame(GAINS[0]))
+        data, _ = wrap(first)
+        self.run_file(data, '--coded-stream', '0', error=1)
+        self.run_file(first, '--timeline', 'movie', error=2)
+        self.run_file(data, *MOVIE, '--preroll', '1', error=2)
+        self.run_file(wrap(first, ticks=[N - 1])[0], *MOVIE, error=1)
+        self.run_file(wrap(first, edits=[(11, N - 10)])[0], *MOVIE, error=1)
+        self.run_file(wrap(frame(GAINS[0], '0'), codec=b'mha1', boxes=ROLL_MHAC)[0],
+                      *TRACK, error=1)
+        # The default edit drops the first AU. A truncated warm-up still
+        # invalidates the following overlap in both timelines.
+        damaged, _ = wrap(initial()[:-1], frame(GAINS[1], '0'), codec=b'mha1',
+                          boxes=ROLL_MHAC, sync=[True, False])
+        self.run_file(damaged, *MOVIE, error=1)
+        self.run_file(damaged, *TRACK, '--preroll', '1', error=1)
+
+
+if __name__ == '__main__':
+    TOOL = sys.argv.pop(1)
+    unittest.main()

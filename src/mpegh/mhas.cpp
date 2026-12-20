@@ -32,7 +32,7 @@ bool valid_length(std::uint16_t type, std::uint64_t length) noexcept {
     case 1: case 2: case 3: return length != 0;
     case 6: return length == 1; // Sync.
     case 7: return length == 2 || length == 5 || length == 8; // Sync gap.
-    case 9: return length == 2; // CRC16.
+    case 9: case 17: return length == 2; // CRC16 or audio truncation.
     case 10: return length == 4; // CRC32.
     case 14: return length == 1 || length == 2 || length == 5 || length == 9; // Buffer info.
     case 15: return length == 3; // Global CRCs include a one-byte protection header.
@@ -53,8 +53,9 @@ bool valid_control_field(std::uint16_t type, std::span<const std::uint8_t> paylo
     return escaped_value(bits, {15, 24, 32}, value) && bits.remaining_bits() == 0;
 }
 
-MhasResult incomplete(bool at_end, std::string_view error) noexcept {
-    return at_end ? MhasResult{MhasStatus::error, 0, error} : MhasResult{MhasStatus::need_input};
+MhasResult incomplete(bool at_end, std::string_view error, std::size_t required) noexcept {
+    return at_end ? MhasResult{MhasStatus::error, 0, error}
+                  : MhasResult{.status = MhasStatus::need_input, .required_bytes = required};
 }
 
 } // namespace
@@ -66,7 +67,7 @@ MhasResult probe_mhas_packet(std::span<const std::uint8_t> bytes, bool at_end) n
     if (!escaped_value(bits, {3, 8, 8}, type) ||
         !escaped_value(bits, {2, 8, 32}, label) ||
         !escaped_value(bits, {11, 24, 24}, length))
-        return incomplete(at_end, "truncated MHAS packet header");
+        return incomplete(at_end, "truncated MHAS packet header", bytes.size() + 1);
 
     const auto packet_type = static_cast<std::uint16_t>(type);
     if (!valid_label(packet_type, label))
@@ -77,7 +78,7 @@ MhasResult probe_mhas_packet(std::span<const std::uint8_t> bytes, bool at_end) n
     // The base header is 16 bits. Every extension adds whole bytes.
     const auto header = bits.position() / 8;
     if (length > bytes.size() - header)
-        return incomplete(at_end, "truncated MHAS packet payload");
+        return incomplete(at_end, "truncated MHAS packet payload", header + static_cast<std::size_t>(length));
     const auto payload = bytes.subspan(header, static_cast<std::size_t>(length));
     if (type == 6 && payload.front() != 0xa5)
         return {MhasStatus::error, 0, "invalid MHAS sync word"};

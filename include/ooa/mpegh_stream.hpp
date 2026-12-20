@@ -35,6 +35,8 @@ struct MpeghConfig {
     MpeghLayout reference_layout{};
     std::vector<MpeghSignalGroup> groups{};
     std::vector<unsigned> element_extensions{}, config_extensions{}; // IDs in coded order.
+    bool element_lengths{}, plain_channel_pair{}; // One CPE without additional core, SBR or LPD tools.
+    std::size_t syntax_bits{}; // Before byte padding.
 };
 
 struct MpeghGroup {
@@ -102,6 +104,7 @@ struct MpeghEvent {
     std::uint64_t config_offset{}; // Configuration header for types 1, 2, 3 and coded-stream truncation.
     std::optional<std::uint64_t> scene_offset{}; // Source packet of the frame's scene, if present.
     bool independent{}; // First bit of a frame. Does not establish audio pre-roll.
+    std::size_t audio_bit_offset{}; // After independence and any leading AudioPreRoll element.
 };
 
 // Single-stream sample entries carry a separate configuration and bare

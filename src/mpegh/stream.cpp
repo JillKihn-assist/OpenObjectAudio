@@ -159,9 +159,11 @@ bool skip_mps212(BitReader& bits, unsigned stereo) noexcept {
            (temporal_shape != 2 || bits.skip(1));
 }
 
-Error channel_config(BitReader& bits, bool pair, bool sbr, unsigned signals, unsigned free_in_group) noexcept {
+Error channel_config(BitReader& bits, bool pair, bool sbr, unsigned signals, unsigned free_in_group,
+                     bool& plain_pair) noexcept {
     bool enhanced;
-    if (!bits.skip(3) || !flag(bits, enhanced) || (enhanced && !bits.skip(13 + unsigned(pair))))
+    unsigned tools;
+    if (!read(bits, 3, tools) || !flag(bits, enhanced) || (enhanced && !bits.skip(13 + unsigned(pair))))
         return "truncated MPEG-H core config";
     if (sbr && !skip_sbr(bits)) return "truncated MPEG-H SBR config";
     if (!pair) return {};
@@ -183,13 +185,15 @@ Error channel_config(BitReader& bits, bool pair, bool sbr, unsigned signals, uns
             distance + 3 > free_in_group)
             return "invalid MPEG-H shifted channel";
     }
-    if (!sbr && !bits.skip(1)) return "truncated MPEG-H LPD stereo flag";
+    bool lpd{};
+    if (!sbr && !flag(bits, lpd)) return "truncated MPEG-H LPD stereo flag";
+    plain_pair = signals == 2 && !tools && !enhanced && !sbr && !shift && !lpd;
     return {};
 }
 
-Error read_elements(BitReader& bits, MpeghConfig& config, unsigned signals, bool& lengths) {
+Error read_elements(BitReader& bits, MpeghConfig& config, unsigned signals) {
     std::uint64_t count;
-    if (!escaped_value(bits, {4, 8, 16}, count) || !flag(bits, lengths))
+    if (!escaped_value(bits, {4, 8, 16}, count) || !flag(bits, config.element_lengths))
         return "truncated MPEG-H decoder configuration";
     config.elements = static_cast<unsigned>(count) + 1;
     unsigned covered{}, group{}, group_end = config.groups.front().signals;
@@ -214,7 +218,7 @@ Error read_elements(BitReader& bits, MpeghConfig& config, unsigned signals, bool
             while (covered >= group_end) group_end += config.groups[++group].signals;
             if (type != 2) {
                 const auto error = channel_config(bits, type == 1, config.frame_length_index >= 2,
-                                                  signals, group_end - covered);
+                                                  signals, group_end - covered, config.plain_channel_pair);
                 if (!error.empty()) return error;
             }
             covered += width;
@@ -459,8 +463,7 @@ Error read_config(BitReader bits, bool main_stream, MpeghEvent& event, std::vect
     if (const auto error = read_layout(bits, config.reference_layout); !error.empty()) return error;
     unsigned signals{};
     if (const auto error = read_groups(bits, config, signals); !error.empty()) return error;
-    bool lengths;
-    if (const auto error = read_elements(bits, config, signals, lengths); !error.empty()) return error;
+    if (const auto error = read_elements(bits, config, signals); !error.empty()) return error;
 
     // SAOC transport counts do not establish metadata element IDs.
     for (const auto& group : config.groups) {
@@ -485,13 +488,14 @@ Error read_config(BitReader bits, bool main_stream, MpeghEvent& event, std::vect
                 (void)payload.limit(length);
                 const auto error = read_scene(payload, main_stream, event.scene.emplace(), sizes);
                 if (!error.empty()) return error;
-                if (low_complexity(config) && !lengths && !event.scene->switch_groups.empty())
+                if (low_complexity(config) && !config.element_lengths && !event.scene->switch_groups.empty())
                     return "MPEG-H LC embedded switch groups require element lengths";
             }
             config.config_extensions.push_back(static_cast<unsigned>(id));
         }
     }
     if (bits.remaining_bits() >= 8) return "trailing MPEG-H configuration data";
+    config.syntax_bits = bits.position();
     return {};
 }
 
@@ -500,6 +504,7 @@ Error read_config(BitReader bits, bool main_stream, MpeghEvent& event, std::vect
 Error read_preroll(BitReader bits, bool main_stream, bool lc, MpeghEvent& event) {
     bool present;
     if (!flag(bits, present)) return "truncated MPEG-H AudioPreRoll flag";
+    event.audio_bit_offset = bits.position();
     if (!present) return {};
     bool use_default;
     unsigned bytes;
@@ -511,6 +516,7 @@ Error read_preroll(BitReader bits, bool main_stream, bool lc, MpeghEvent& event)
         bytes = 253 + extra;
     }
     if (!bits.limit(bytes * 8)) return "truncated MPEG-H AudioPreRoll payload";
+    event.audio_bit_offset = bits.position() + bits.remaining_bits();
     auto& preroll = event.preroll.emplace();
     std::uint64_t size;
     if (!escaped_value(bits, {4, 4, 8}, size)) return "truncated MPEG-H AudioPreRoll config length";
@@ -573,6 +579,7 @@ std::optional<MpeghFrameTiming> frame_timing(const MpeghConfig& config) {
 
 Error read_frame(BitReader bits, bool main_stream, bool preroll, bool lc, MpeghEvent& event) {
     if (!flag(bits, event.independent)) return "missing MPEG-H frame header";
+    event.audio_bit_offset = bits.position();
     if (preroll) return read_preroll(bits, main_stream, lc, event);
     return {};
 }

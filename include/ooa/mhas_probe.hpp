@@ -22,6 +22,7 @@ struct MhasResult {
     std::size_t consumed_bytes{};
     std::string_view error{};
     MhasPacket packet{};
+    std::size_t required_bytes{}; // Next prefix size on need_input, including the MHAS header.
 };
 
 // Start at a known MHAS packet boundary. Only packet_ready consumes bytes.
