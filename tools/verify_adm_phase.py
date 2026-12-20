@@ -4,7 +4,7 @@
 # requires-python = ">=3.10,<3.13"
 # dependencies = ["numpy==1.26.4"]
 # ///
-"""Check the installed ADM reader's frequency response and two-stage SXML seeks.
+"""Check file phase response and two-stage SXML seeks, plus live input since ABI 1.60.
 
 uv run --python 3.12 tools/verify_adm_phase.py --sdk /path/to/sdk
 """
@@ -216,7 +216,7 @@ def serial_windows(lib):
                 np.testing.assert_allclose(pcm, reference[start:stop], rtol=0, atol=1e-7)
                 peak = max(peak, float(np.max(np.abs(pcm - reference[start:stop]))))
             print(json.dumps(dict(transports=len(files), seeks=len(regions) - 1, peak_pcm_error=peak)))
-        if lib.can_read_adm_serial_fir():
+        if lib.abi >= (1, 60):
             live_windows(lib, mapping, documents, x, baseline)
 
 
