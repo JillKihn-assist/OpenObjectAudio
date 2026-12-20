@@ -25,7 +25,8 @@ class Availability(unittest.TestCase):
         for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64), ('mpegh_fd_short', 65),
                                ('mpegh_fd_kbd', 66), ('mpegh_fd_tns', 66),
                                ('mpegh_fd_separate', 69), ('mpegh_fd_bed', 70), ('mpegh_fd_objects', 71),
-                               ('mpegh_fd_spread', 74), ('mpegh_fd_hoa', 76), ('mpegh_fd_element_lengths', 76)):
+                               ('mpegh_fd_spread', 74), ('mpegh_fd_hoa', 76), ('mpegh_fd_element_lengths', 76),
+                               ('mpegh_fd_mae', 77)):
             if minor >= 71 and feature not in ooa.FEATURES:  # Older installed Python package.
                 continue
             enabled = not args.disabled and library.abi >= (1, minor)
@@ -39,11 +40,13 @@ class Availability(unittest.TestCase):
             self.assertEqual(missing.exception.feature, 'mpegh_fd')
         else:
             library.require('mpegh_fd')
-        for mode in ('bed', 'objects', 'spread', 'hoa'):
+        for mode in ('bed', 'objects', 'spread', 'hoa', 'mae'):
             feature = 'mpegh_fd_' + mode
             if feature in capabilities and not capabilities[feature]:
                 with self.assertRaises(ooa.CapabilityError) as missing:
                     options = dict(objects=True, spread=True) if mode == 'spread' else {mode: True}
+                    if mode == 'mae':
+                        options['bed'] = True
                     library.mpegh_reader(**options)
                 self.assertEqual(missing.exception.feature, feature)
 

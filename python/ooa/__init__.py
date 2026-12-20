@@ -44,7 +44,8 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "mpegh_fd_short", "ac4_ajoc_core", "ac4_ajoc_objects",
             "ac4_ajoc_wet", "mpegh_fd_kbd", "mpegh_fd_tns", "ac4_ajoc_rates", "mpegh_fd_separate",
             "mpegh_fd_bed", "mpegh_fd_objects", "ac4_ajoc_adaptive", "ac4_ajoc_adaptive_core",
-            "mpegh_fd_spread", "ac4_direct_qmf", "mpegh_fd_hoa", "mpegh_fd_element_lengths"]
+            "mpegh_fd_spread", "ac4_direct_qmf", "mpegh_fd_hoa", "mpegh_fd_element_lengths",
+            "mpegh_fd_mae"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -56,7 +57,8 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "ac4_ajoc_wet": 66, "mpegh_fd_kbd": 66, "mpegh_fd_tns": 66, "ac4_ajoc_rates": 68,
                  "mpegh_fd_separate": 69, "mpegh_fd_bed": 70, "mpegh_fd_objects": 71,
                  "ac4_ajoc_adaptive": 72, "ac4_ajoc_adaptive_core": 73, "mpegh_fd_spread": 74,
-                 "ac4_direct_qmf": 75, "mpegh_fd_hoa": 76, "mpegh_fd_element_lengths": 76}
+                 "ac4_direct_qmf": 75, "mpegh_fd_hoa": 76, "mpegh_fd_element_lengths": 76,
+                 "mpegh_fd_mae": 77}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -268,7 +270,8 @@ TABLE = [
     ("ac4_reset", (I32, P, U64), 61), ("ac4_diagnostic", (I32, P, P), 61),
     ("mpegh_create", (I32, P, P), 63), ("mpegh_destroy", (None, P), 63),
     ("mpegh_push", (I32, P, P, U32, P, P), 63), ("mpegh_finish", (I32, P, P), 63),
-    ("mpegh_reset", (I32, P, U64), 63), ("mpegh_diagnostic", (I32, P, P), 63)]
+    ("mpegh_reset", (I32, P, U64), 63), ("mpegh_diagnostic", (I32, P, P), 63),
+    ("mpegh_interaction", (I32, P, P), 77), ("mpegh_select", (I32, P, P), 77)]
 
 
 class Table(C.Structure):
@@ -898,14 +901,16 @@ class Library:
 
     def mpegh_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                      raw_config: bytes | bytearray | memoryview | None = None,
-                     bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False) -> MpeghReader:
+                     bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
+                     mae: bool = False) -> MpeghReader:
         """Read MPEG-H LC FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
         with an optional preceding bed (objects=True, ABI 1.71). For object spread,
         use objects=True, spread=True (ABI 1.74). Use hoa=True alone for an ambient
-        first-order ACN/N3D sound field (ABI 1.76)."""
+        first-order ACN/N3D sound field (ABI 1.76). Add mae=True to bed or objects
+        mode for interactive groups, switches and presets (ABI 1.77)."""
         from .mpegh import MpeghReader
         return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config,
-                           bed=bed, objects=objects, spread=spread, hoa=hoa)
+                           bed=bed, objects=objects, spread=spread, hoa=hoa, mae=mae)
 
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",

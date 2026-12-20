@@ -8,9 +8,11 @@
 struct ooa_mpegh_reader {
     ooa_diagnostic diagnostic{};
 #ifdef OOA_HAVE_MPEGH_FD
-    explicit ooa_mpegh_reader(ooa::mpegh::FdDecoder::Mode mode) : decoder(mode) {}
+    ooa_mpegh_reader(ooa::mpegh::FdDecoder::Mode mode, bool mae) : decoder(mode, mae) {}
     ooa::mpegh::FdDecoder decoder;
     std::vector<uint32_t> roles;
+    std::vector<ooa_mpegh_group> groups;
+    std::vector<uint32_t> preset_ids;
     std::vector<ooa_mpegh_object_update> updates;
     std::vector<ooa_mpegh_object_spread> spreads;
     std::vector<uint8_t> partial;
@@ -166,10 +168,10 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_mpegh_config, input_mode)); s != OOA_OK) return s;
     constexpr uint32_t spread_flags = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD;
     if (c.required_flags == OOA_MPEGH_FD_SPREAD) return OOA_INVALID_ARGUMENT;
-    if (c.required_flags && c.required_flags != OOA_MPEGH_FD_BED &&
-        c.required_flags != OOA_MPEGH_FD_OBJECTS && c.required_flags != spread_flags &&
-        c.required_flags != OOA_MPEGH_FD_HOA)
-        return OOA_UNSUPPORTED;
+    const bool mae = c.required_flags & OOA_MPEGH_FD_MAE;
+    const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE};
+    if (flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS && flags != spread_flags &&
+        (mae || (flags && flags != OOA_MPEGH_FD_HOA))) return OOA_UNSUPPORTED;
     if (c.input_mode == OOA_ACCESS_UNIT) {
         if (c.struct_size < OOA_END_FIELD(ooa_mpegh_config, raw_config_bytes)) return OOA_ABI_MISMATCH;
         if (!c.raw_config || !c.raw_config_bytes) return OOA_INVALID_ARGUMENT;
@@ -180,11 +182,11 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
 #ifdef OOA_HAVE_MPEGH_FD
     return guarded([&]() -> ooa_status {
         using Mode = ooa::mpegh::FdDecoder::Mode;
-        const auto mode = c.required_flags == OOA_MPEGH_FD_HOA ? Mode::hoa
-                        : c.required_flags == spread_flags ? Mode::spread
-                        : c.required_flags == OOA_MPEGH_FD_OBJECTS ? Mode::objects
-                        : c.required_flags == OOA_MPEGH_FD_BED ? Mode::bed : Mode::stereo;
-        auto reader = std::make_unique<ooa_mpegh_reader>(mode);
+        const auto mode = flags == OOA_MPEGH_FD_HOA ? Mode::hoa
+                        : flags == spread_flags ? Mode::spread
+                        : flags == OOA_MPEGH_FD_OBJECTS ? Mode::objects
+                        : flags == OOA_MPEGH_FD_BED ? Mode::bed : Mode::stereo;
+        auto reader = std::make_unique<ooa_mpegh_reader>(mode, mae);
         reader->epoch = c.epoch;
         reader->raw = c.input_mode == OOA_ACCESS_UNIT;
         if (reader->raw) {
@@ -251,6 +253,79 @@ ooa_status OOA_CALL mpegh_reset(ooa_mpegh_reader* reader, uint64_t epoch) noexce
     return OOA_OK;
 #else
     (void)epoch;
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL mpegh_interaction(ooa_mpegh_reader* reader, ooa_mpegh_interaction* out) noexcept {
+    if (!reader || !out) return OOA_INVALID_ARGUMENT;
+    if (out->struct_size < OOA_END_FIELD(ooa_mpegh_interaction, preset_ids)) return OOA_ABI_MISMATCH;
+#ifdef OOA_HAVE_MPEGH_FD
+    if (!reader->decoder.interactive()) return OOA_INVALID_STATE;
+    if (reader->diagnostic.status != OOA_OK) return reader->diagnostic.status;
+    const auto* interaction = reader->decoder.interaction();
+    if (!interaction) return OOA_NEED_INPUT;
+    return guarded([&]() -> ooa_status {
+        const auto& scene = interaction->scene();
+        const auto states = interaction->states();
+        reader->groups.resize(states.size());
+        for (std::size_t i = 0; i < states.size(); ++i) {
+            const auto& group = scene.groups[i];
+            const auto& state = states[i];
+            uint32_t mask{};
+            for (auto index : group.members) mask |= uint32_t{1} << index;
+            reader->groups[i] = {group.id, state.switch_id.value_or(OOA_MPEGH_NONE), mask, state.on, state.selected,
+                                 state.allow_on_off, state.allow_member, state.allow_gain,
+                                 state.gain_db, state.min_gain_db, state.max_gain_db};
+        }
+        reader->preset_ids.resize(scene.presets.size());
+        std::ranges::transform(scene.presets, reader->preset_ids.begin(), &MpeghPreset::id);
+        ooa_mpegh_interaction view{};
+        view.scene_id = scene.id.value_or(OOA_MPEGH_NONE);
+        view.preset_id = interaction->preset_id().value_or(OOA_MPEGH_NONE);
+        view.group_count = static_cast<uint32_t>(states.size());
+        view.preset_count = static_cast<uint32_t>(scene.presets.size());
+        view.groups = reader->groups.data();
+        view.preset_ids = view.preset_count ? reader->preset_ids.data() : nullptr;
+        return output(out, view);
+    });
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL mpegh_select(ooa_mpegh_reader* reader, const ooa_mpegh_selection* selection) noexcept {
+    if (!reader) return OOA_INVALID_ARGUMENT;
+    ooa_mpegh_selection request{};
+    if (const auto s = input(selection, request, OOA_END_FIELD(ooa_mpegh_selection, controls)); s != OOA_OK) return s;
+    if (request.required_flags) return OOA_UNSUPPORTED;
+    if (request.control_count && !request.controls) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_MPEGH_FD
+    if (!reader->decoder.interactive() || reader->ended) return OOA_INVALID_STATE;
+    if (reader->diagnostic.status != OOA_OK) return reader->diagnostic.status;
+    auto* interaction = reader->decoder.interaction();
+    if (!interaction) return OOA_NEED_INPUT;
+    if (request.control_count > interaction->states().size()) return OOA_INVALID_ARGUMENT;
+    return guarded([&]() -> ooa_status {
+        std::vector<mpegh::InteractionControl> controls(request.control_count);
+        for (std::size_t i = 0; i < controls.size(); ++i) {
+            const auto& c = request.controls[i];
+            if (c.fields & ~(OOA_MPEGH_SET_ON | OOA_MPEGH_SET_MEMBER | OOA_MPEGH_SET_GAIN)) return OOA_UNSUPPORTED;
+            if (c.switch_group > 1 || ((c.fields & OOA_MPEGH_SET_ON) && c.on > 1)) return OOA_INVALID_ARGUMENT;
+            auto& target = controls[i];
+            target.id = c.id;
+            target.switch_group = c.switch_group;
+            if (c.fields & OOA_MPEGH_SET_ON) target.on = c.on;
+            if (c.fields & OOA_MPEGH_SET_MEMBER) target.member = c.member;
+            if (c.fields & OOA_MPEGH_SET_GAIN) target.gain_db = c.gain_db;
+        }
+        std::optional<unsigned> preset;
+        if (request.preset_id != OOA_MPEGH_NONE) preset = request.preset_id;
+        const auto error = interaction->select(preset, controls);
+        if (error.empty()) return OOA_OK;
+        return error.starts_with("unsupported ") ? OOA_UNSUPPORTED : OOA_INVALID_ARGUMENT;
+    });
+#else
     return OOA_UNSUPPORTED;
 #endif
 }

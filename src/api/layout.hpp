@@ -309,7 +309,15 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(ac4_create), OOA_FIELD_END(ac4_destroy), OOA_FIELD_END(ac4_push), OOA_FIELD_END(ac4_finish),
     OOA_FIELD_END(ac4_reset), OOA_FIELD_END(ac4_diagnostic),
     OOA_FIELD_END(mpegh_create), OOA_FIELD_END(mpegh_destroy), OOA_FIELD_END(mpegh_push),
-    OOA_FIELD_END(mpegh_finish), OOA_FIELD_END(mpegh_reset), OOA_FIELD_END(mpegh_diagnostic))
+    OOA_FIELD_END(mpegh_finish), OOA_FIELD_END(mpegh_reset), OOA_FIELD_END(mpegh_diagnostic),
+    OOA_FIELD_END(mpegh_interaction), OOA_FIELD_END(mpegh_select))
+OOA_LAYOUT(ooa_mpegh_selection,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(preset_id),
+    OOA_FIELD_END(control_count), OOA_FIELD_END(controls))
+OOA_LAYOUT(ooa_mpegh_interaction,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(scene_id), OOA_FIELD_END(preset_id), OOA_FIELD_END(group_count),
+    OOA_FIELD_END(preset_count), OOA_FIELD_END(groups), OOA_FIELD_END(preset_ids))
 OOA_LAYOUT(ooa_mpegh_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(epoch),
     OOA_FIELD_END(raw_config), OOA_FIELD_END(raw_config_bytes))

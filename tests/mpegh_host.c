@@ -779,6 +779,114 @@ static void hoa(unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 77
+/* fixtures/mpegh_mae.py STEREO as an MHAS packet (label 5) and embedded()
+   as a raw configuration. Preset 9 mutes both slots, 7 locks them at +6 dB. */
+static void mae(unsigned enabled) {
+    static const uint8_t scene[] = {
+        0x78, 0x10, 0x12, 0xc3, 0x40, 0xb0, 0xdd, 0x50, 0x04, 0x04, 0x00,
+        0x04, 0x90, 0x03, 0x01, 0xc0, 0x0c, 0x3e, 0x5c, 0x00, 0x40
+    };
+    static const uint8_t raw[] = {
+        0x0b, 0x19, 0x00, 0x80, 0x02, 0x02, 0x01, 0x0f, 0xc0, 0xf0, 0xd0, 0x2c, 0x37, 0x54,
+        0x01, 0x01, 0x00, 0x01, 0x24, 0x00, 0xc0, 0x70, 0x03, 0x0f, 0x97, 0x00, 0x10, 0x00
+    };
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_MAE};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM,
+                          .required_flags = OOA_MPEGH_FD_BED | OOA_MPEGH_FD_MAE};
+    if (api.abi_minor < 77) {
+        CHECK(api.written_size == END_FIELD(ooa_api_v1, mpegh_diagnostic));
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.written_size >= END_FIELD(ooa_api_v1, mpegh_select) && api.mpegh_interaction && api.mpegh_select);
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags = OOA_MPEGH_FD_MAE;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_config other = c;
+    const uint32_t invalid[] = {0, OOA_MPEGH_FD_HOA, OOA_MPEGH_FD_BED | OOA_MPEGH_FD_SPREAD,
+                                OOA_MPEGH_FD_BED | OOA_MPEGH_FD_OBJECTS};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        other.required_flags = invalid[i] | OOA_MPEGH_FD_MAE;
+        create(other, OOA_UNSUPPORTED);
+    }
+    other.required_flags = OOA_MPEGH_FD_BED;
+    ooa_mpegh_reader* r = create(other, OOA_OK);
+    ooa_mpegh_interaction view = {.struct_size = sizeof(view)};
+    ooa_mpegh_selection s = {.struct_size = sizeof(s), .preset_id = OOA_MPEGH_NONE};
+    CHECK(api.mpegh_interaction(r, &view) == OOA_INVALID_STATE);
+    CHECK(api.mpegh_select(r, &s) == OOA_INVALID_STATE);
+    api.mpegh_destroy(r);
+
+    r = create(c, OOA_OK);
+    ooa_mpegh_block b = {.struct_size = END_FIELD(ooa_mpegh_block, speaker_roles)};
+    push(r, stream, 10, &b, OOA_NEED_INPUT, 10);
+    push(r, scene, sizeof(scene) - 1, &b, OOA_NEED_INPUT, sizeof(scene) - 1);
+    CHECK(api.mpegh_interaction(r, &view) == OOA_NEED_INPUT);
+    CHECK(api.mpegh_select(r, &s) == OOA_NEED_INPUT);
+    push(r, scene + sizeof(scene) - 1, 1, &b, OOA_NEED_INPUT, 1);
+    view.struct_size = END_FIELD(ooa_mpegh_interaction, preset_ids) - 1;
+    CHECK(api.mpegh_interaction(r, &view) == OOA_ABI_MISMATCH);
+    view.struct_size++;
+    CHECK(api.mpegh_interaction(r, &view) == OOA_OK && view.written_size == view.struct_size);
+    CHECK(view.scene_id == 13 && view.preset_id == 7 && view.group_count == 1 && view.groups);
+    CHECK(view.preset_count == 2 && view.preset_ids && view.preset_ids[0] == 9 && view.preset_ids[1] == 7);
+    CHECK(view.groups[0].id == 48 && view.groups[0].signal_mask == 3 && view.groups[0].switch_id == OOA_MPEGH_NONE);
+    CHECK(view.groups[0].on && view.groups[0].gain_db == 6 && !view.groups[0].allow_gain);
+
+    CHECK(api.mpegh_select(r, &s) == OOA_OK);
+    CHECK(api.mpegh_interaction(r, &view) == OOA_OK && view.preset_id == OOA_MPEGH_NONE);
+    CHECK(view.groups[0].on && view.groups[0].gain_db == 0 && view.groups[0].allow_gain);
+    CHECK(view.groups[0].min_gain_db == -10 && view.groups[0].max_gain_db == 8);
+    ooa_mpegh_control gain = {.id = 48, .fields = OOA_MPEGH_SET_GAIN, .gain_db = -6};
+    s.control_count = 1;
+    CHECK(api.mpegh_select(r, &s) == OOA_INVALID_ARGUMENT);
+    s.controls = &gain;
+    s.struct_size = END_FIELD(ooa_mpegh_selection, controls) - 1;
+    CHECK(api.mpegh_select(r, &s) == OOA_ABI_MISMATCH);
+    s.struct_size++;
+    CHECK(api.mpegh_select(r, &s) == OOA_OK);
+    s.required_flags = 1;
+    CHECK(api.mpegh_select(r, &s) == OOA_UNSUPPORTED);
+    s.required_flags = 0;
+    s.preset_id = 8;
+    CHECK(api.mpegh_select(r, &s) == OOA_INVALID_ARGUMENT);
+    /* The preset exists but forbids the override. Neither may take effect. */
+    s.preset_id = 7;
+    CHECK(api.mpegh_select(r, &s) == OOA_INVALID_ARGUMENT);
+    CHECK(api.mpegh_interaction(r, &view) == OOA_OK && view.preset_id == OOA_MPEGH_NONE);
+    CHECK(view.groups[0].gain_db == -6);
+    push(r, stream + 16, 10, &b, OOA_OK, 10);
+    CHECK(b.frames == 1024 && b.channels == 2 && b.pcm);
+    /* Same last left sample as packets(), with the surviving user gain. */
+    CHECK(fabs(b.pcm[2046] - (-0.088320502665 * pow(10.0, -6.0 / 20))) < 5e-8);
+    CHECK(api.mpegh_reset(r, epoch) == OOA_OK && api.mpegh_interaction(r, &view) == OOA_NEED_INPUT);
+    api.mpegh_destroy(r);
+
+    c.input_mode = OOA_ACCESS_UNIT;
+    c.raw_config = raw;
+    c.raw_config_bytes = sizeof(raw);
+    r = create(c, OOA_OK);
+    CHECK(api.mpegh_interaction(r, &view) == OOA_OK && view.preset_id == 7);
+    s = (ooa_mpegh_selection){.struct_size = sizeof(s), .preset_id = 9};
+    CHECK(api.mpegh_select(r, &s) == OOA_OK);
+    CHECK(api.mpegh_reset(r, epoch) == OOA_OK);
+    push(r, stream + 19, 7, &b, OOA_OK, 7);
+    CHECK(b.epoch == epoch && b.frames == 1024 && b.channels == 2 && b.pcm);
+    for (unsigned i = 0; i < b.frames * b.channels; ++i) CHECK(b.pcm[i] == 0);
+    CHECK(api.mpegh_finish(r, &b) == OOA_END);
+    CHECK(api.mpegh_interaction(r, &view) == OOA_OK && view.preset_id == 9 && !view.groups[0].on);
+    CHECK(api.mpegh_select(r, &s) == OOA_INVALID_STATE);
+    api.mpegh_destroy(r);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -816,6 +924,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 76
     hoa(enabled);
+#endif
+#if OOA_ABI_MINOR >= 77
+    mae(enabled);
 #endif
 
     ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM, .epoch = epoch};

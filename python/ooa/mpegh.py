@@ -5,15 +5,21 @@ from __future__ import annotations
 from array import array
 import ctypes as C
 from dataclasses import dataclass
+from numbers import Real
+from typing import Iterable
 
-from . import F64, ROLES, U32, U64, Speaker
+from . import F64, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, Speaker, sized, unsigned
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
 from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update
 
 _MPEGH_FD_BED = 2
 _MPEGH_FD_OBJECTS = 4
 _MPEGH_FD_SPREAD = 8
+_MPEGH_FD_MAE = 16
 _MPEGH_FD_HOA = 32
+_NONE = 0xffffffff
+_SET_ON, _SET_MEMBER, _SET_GAIN = 1, 2, 4
+_FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
 _OBJECT_ID_BASE = 0x100  # Bed signal IDs are CICP speaker indices plus one.
 _LABELS = {"front_left": "L", "front_right": "R", "centre": "C", "lfe": "LFE",
            "surround_left": "Ls", "surround_right": "Rs", "side_left": "Lss", "side_right": "Rss",
@@ -38,6 +44,27 @@ class Config(C.Structure):
     _fields_ = CONFIG_FIELDS + [("raw_config", C.POINTER(C.c_ubyte)), ("raw_config_bytes", U32)]
 
 
+class Control(C.Structure):
+    _fields_ = [("id", U32), ("switch_group", U32), ("fields", U32), ("on", U32),
+                ("member", U32), ("gain_db", C.c_float)]
+
+
+class Selection(C.Structure):
+    _fields_ = [("struct_size", U32), ("required_flags", U32), ("preset_id", U32),
+                ("control_count", U32), ("controls", C.POINTER(Control))]
+
+
+class Group(C.Structure):
+    _fields_ = [("id", U32), ("switch_id", U32), ("signal_mask", U32), ("on", U32), ("selected", U32),
+                ("allow_on_off", U32), ("allow_member", U32), ("allow_gain", U32), ("gain_db", C.c_float),
+                ("min_gain_db", C.c_float), ("max_gain_db", C.c_float)]
+
+
+class Interaction(C.Structure):
+    _fields_ = OUT_HEADER + [("scene_id", U32), ("preset_id", U32), ("group_count", U32), ("preset_count", U32),
+                            ("groups", C.POINTER(Group)), ("preset_ids", C.POINTER(U32))]
+
+
 class ObjectPoint(C.Structure):
     _fields_ = [("azimuth", F64), ("elevation", F64), ("radius", F64), ("gain", F64)]
 
@@ -58,6 +85,51 @@ class Block(C.Structure):
         ("object_count", U32), ("object_update_count", U32), ("object_updates", C.POINTER(ObjectUpdate)),
         ("uniform_spread", U32), ("reserved_after_spread", U32), ("object_spreads", C.POINTER(ObjectSpread)),
         ("hoa_order", U32), ("hoa_normalization", U32)]
+
+
+@dataclass(frozen=True)
+class MpeghControl:
+    """Override one group or switch by ID. Only switches accept a member group ID.
+
+    Each supplied gain is absolute in dB. Omitted fields retain the preset or group default.
+    """
+
+    id: int
+    switch_group: bool = False
+    on: bool | None = None
+    member: int | None = None
+    gain_db: float | None = None
+
+
+@dataclass(frozen=True)
+class MpeghGroup:
+    """State and permissions for a group of zero-based interleaved PCM slots.
+
+    A switch keeps its selected member while muted. Gain limits apply to user
+    controls when allow_gain is true. The lower limit may be negative infinity.
+    """
+
+    id: int
+    switch_id: int | None
+    signal_indices: tuple[int, ...]
+    on: bool
+    selected: bool
+    allow_on_off: bool
+    allow_member: bool
+    allow_gain: bool
+    gain_db: float
+    min_gain_db: float
+    max_gain_db: float
+
+
+@dataclass(frozen=True)
+class MpeghInteraction:
+    """Snapshot of the current MAE scene, effective groups and available preset IDs."""
+
+    scene_id: int | None
+    preset_id: int | None
+    groups: tuple[MpeghGroup, ...]
+    preset_ids: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -100,8 +172,9 @@ class MpeghBlock:
     """One outer AU with trimmed PCM and the original object updates, even after a full trim.
 
     cicp_speakers and speakers identify the leading bed channels by CICP index and name.
-    cicp_layout is zero for an explicit speaker list or an object-only AU. Dry object
-    signals follow the bed in the interleaved PCM. HOA mode has no bed or objects.
+    cicp_layout is zero for an explicit speaker list or an object-only AU. Object
+    signals follow the bed in the interleaved PCM. In MAE mode, PCM already
+    includes group gains and mutes. HOA mode has no bed or objects.
     Its four interleaved coefficients follow ACN order (W, Y, Z, X).
     """
 
@@ -167,7 +240,7 @@ class MpeghBlock:
         """Copy the retained bed, objects or sound field to an OOA scene. Fully trimmed AUs have no scene.
 
         OOA interpolates speaker gains between unit-distance polar endpoints. The original
-        radius remains available in object_updates. PCM carries the dry object signals.
+        radius remains available in object_updates. OAM gain stays in the updates.
         """
         if not self.frames:
             return None
@@ -185,6 +258,43 @@ class MpeghBlock:
         elements.extend(Element(i, "object", (i,), ()) for i in object_ids)
         return SceneFrame(self.epoch, self.sample_rate, self.start_sample, self.frames,
                           (0, self.frames), ids, planes, tuple(elements), self._motions(ids))
+
+
+def _boolean(name: str, value: bool) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a boolean")
+    return value
+
+
+def _control(value: MpeghControl) -> Control:
+    if not isinstance(value, MpeghControl):
+        raise TypeError("controls requires ooa.mpegh.MpeghControl entries")
+    row = Control(unsigned("id", value.id, 32), _boolean("switch_group", value.switch_group))
+    if value.on is not None:
+        row.fields |= _SET_ON
+        row.on = _boolean("on", value.on)
+    if value.member is not None:
+        row.fields |= _SET_MEMBER
+        row.member = unsigned("member", value.member, 32)
+    if value.gain_db is not None:
+        if isinstance(value.gain_db, bool) or not isinstance(value.gain_db, Real):
+            raise TypeError("gain_db must be a real number")
+        if not -_FLOAT32_MAX <= value.gain_db <= _FLOAT32_MAX:
+            raise ValueError("gain_db must be a finite float32")
+        row.fields |= _SET_GAIN
+        row.gain_db = value.gain_db
+    return row
+
+
+def _optional_id(value: int) -> int | None:
+    return None if value == _NONE else value
+
+
+def _group(g: Group) -> MpeghGroup:
+    indices = tuple(i for i in range(g.signal_mask.bit_length()) if g.signal_mask & (1 << i))
+    return MpeghGroup(g.id, _optional_id(g.switch_id), indices, bool(g.on), bool(g.selected),
+                      bool(g.allow_on_off), bool(g.allow_member), bool(g.allow_gain),
+                      g.gain_db, g.min_gain_db, g.max_gain_db)
 
 
 def _point(p: ObjectPoint, extent: ExtentStruct | None) -> MpeghObjectPoint:
@@ -228,20 +338,26 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     for a coded speaker bed or objects=True for low-delay point objects with
     an optional preceding speaker bed. Add spread=True to decode OAM spread
     and project it onto the polar extents of the output scene. Use hoa=True
-    alone for one first-order ACN/N3D sound field.
+    alone for one first-order ACN/N3D sound field. With mae=True, the bed
+    or objects stream must carry a complete scene before the first AU.
+    The initial selection uses the lowest preset ID, or the group defaults
+    if the scene has no presets. Reset keeps the selection in raw access unit
+    mode and clears the scene in MHAS mode.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  raw_config: bytes | bytearray | memoryview | None = None,
-                 bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False):
+                 bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
+                 mae: bool = False):
         config = config_for(Config, input_mode, epoch)
-        for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa)):
-            if not isinstance(value, bool):
-                raise TypeError(f"{name} must be a boolean")
+        for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa), ("mae", mae)):
+            _boolean(name, value)
         if bed + objects + hoa > 1:
             raise ValueError("bed, objects and hoa are mutually exclusive")
         if spread and not objects:
             raise ValueError("spread requires objects=True")
+        if mae and not (bed or objects):
+            raise ValueError("mae requires bed=True or objects=True")
         feature = "mpegh_fd"
         if hoa:
             config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
@@ -251,7 +367,39 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             config.required_flags, feature = _MPEGH_FD_OBJECTS | _MPEGH_FD_SPREAD, "mpegh_fd_spread"
         elif objects:
             config.required_flags, feature = _MPEGH_FD_OBJECTS, "mpegh_fd_objects"
+        if mae:
+            config.required_flags |= _MPEGH_FD_MAE
+            feature = "mpegh_fd_mae"
         if raw_config is not None:
             data = buffer_for(raw_config)
             config.raw_config, config.raw_config_bytes = data, len(data)
         super().__init__(library, "mpegh", feature, config, Block, _copy)
+
+    def interaction(self) -> MpeghInteraction | None:
+        """Copy the MAE scene and selection, or return None while awaiting scene input."""
+        info = sized(Interaction)
+        status = self.library.call("mpegh_interaction", self._live(), C.byref(info))
+        if status == NEED_INPUT:
+            return None
+        if status != OK:
+            self._fail("mpegh_interaction", status)
+        groups = tuple(_group(g) for g in info.groups[:info.group_count])
+        return MpeghInteraction(_optional_id(info.scene_id), _optional_id(info.preset_id),
+                                groups, tuple(info.preset_ids[:info.preset_count]))
+
+    def select(self, *, preset_id: int | None = None, controls: Iterable[MpeghControl] = ()) -> None:
+        """Atomically replace the selection for the next AU. Apply controls to the
+        preset or, with None, to the signalled group defaults. Supply at most
+        one control per target.
+        """
+        selection = sized(Selection)
+        selection.preset_id = _NONE if preset_id is None else unsigned("preset_id", preset_id, 32)
+        if preset_id == _NONE:
+            raise ValueError("preset_id 0xffffffff is reserved for None")
+        rows = tuple(_control(item) for item in controls)
+        if rows:
+            selection.control_count = unsigned("control_count", len(rows), 32)
+            selection.controls = (Control * len(rows))(*rows)
+        status = self.library.call("mpegh_select", self._live(), C.byref(selection))
+        if status != OK:
+            self._fail("mpegh_select", status)

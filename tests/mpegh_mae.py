@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MPEG-H MAE group, switch and preset controls over authored FD signals."""
+import sys
+import unittest
+
+from fixtures import mpegh_bed as bed, mpegh_mae as mae, mpegh_oam as oam, mpegh_spread as spread
+from fixtures.mpegh_fd import N, align
+from mpegh_fd_cli import TRACK
+from mpegh_mp4 import SYNC, TRIM, box, packet, wrap
+from mpegh_oam import ObjectFile
+
+
+def mhas(config, scene, *frames):
+    return SYNC + packet(1, config) + packet(3, scene) + b''.join(packet(2, f) for f in frames)
+
+
+def scaled(reference, *decibels):
+    gains = [0. if db is None else 10 ** (db / 20) for db in decibels]
+    return [tuple(x * g for x, g in zip(row, gains)) for row in reference]
+
+
+def raw(config):
+    return library.mpegh_reader(mae=True, bed=True, input_mode='access_unit', raw_config=config)
+
+
+class MaeHost(unittest.TestCase):
+    def check_pcm(self, block, expected):
+        channels = len(expected[0])
+        self.assertEqual((block.channels, block.frames, block.sample_rate), (channels, len(expected), 48000))
+        self.assertEqual(len(block.pcm), channels * len(expected))
+        for i, row in enumerate(expected):
+            for ch, x in enumerate(row):
+                self.assertAlmostEqual(block.pcm[i*channels + ch], x, delta=1e-7,
+                                       msg=f'AU {block.access_unit}, signal {ch}, sample {i}')
+
+    def test_opt_in(self):
+        self.assertTrue(library.capabilities()['mpegh_fd_mae'])
+        with self.assertRaises(TypeError):
+            library.mpegh_reader(mae=1, bed=True)
+        for options in ({}, dict(hoa=True)):
+            with self.assertRaises(ValueError):
+                library.mpegh_reader(mae=True, **options)
+        with library.mpegh_reader(mae=True, bed=True) as reader:
+            self.assertIsNone(reader.interaction())
+            with self.assertRaises(ooa.Error):
+                reader.select(preset_id=7)
+            self.assertIsNone(reader.push(packet(1, bed.config(2)))[1])
+            self.assertIsNone(reader.interaction())
+            with self.assertRaises(ooa.Error):
+                reader.push(packet(2, bed.frames(2)[0]))
+        with library.mpegh_reader(bed=True) as reader, self.assertRaises(ooa.Error):
+            list(reader.decode([mhas(bed.config(2), mae.STEREO, *bed.frames(2))]))
+
+    def test_repeated_configuration_requires_a_current_scene(self):
+        cfg = packet(1, bed.config(2))
+        scene = packet(3, mae.STEREO)
+        first, second = bed.frames(2)
+        with library.mpegh_reader(mae=True, bed=True) as reader:
+            reader.push(cfg)
+            reader.push(scene)
+            reader.select(preset_id=9)
+            reader.push(packet(2, first))
+            reader.push(cfg)
+            self.assertIsNone(reader.interaction())
+            with self.assertRaises(ooa.Error):
+                reader.select(preset_id=7)
+            reader.push(scene)
+            self.assertEqual(reader.interaction().preset_id, 9)
+            self.assertFalse(any(reader.push(packet(2, second))[1].pcm))
+
+    def test_embedded_scene_and_defaults(self):
+        first, second = bed.frames(2, sequence='P')
+        dry = bed.reference(2)
+        with raw(mae.embedded()) as reader:
+            initial = reader.interaction()
+            self.assertEqual((initial.scene_id, initial.preset_id), (13, 7))
+            self.assertCountEqual(initial.preset_ids, (9, 7))
+            group, = initial.groups
+            self.assertEqual((group.id, group.signal_indices, group.switch_id), (48, (0, 1), None))
+            self.assertEqual((group.on, group.gain_db, group.allow_on_off, group.allow_gain), (True, 6, False, False))
+            self.check_pcm(reader.push(first)[1], scaled(dry[:N], 6, 6))
+            reader.select(preset_id=9)
+            self.assertFalse(reader.interaction().groups[0].on)
+            self.assertFalse(any(reader.push(second)[1].pcm))
+
+            reader.reset()
+            self.assertEqual(reader.interaction().preset_id, 9)
+            reader.select()
+            defaults = reader.interaction()
+            self.assertIsNone(defaults.preset_id)
+            group, = defaults.groups
+            self.assertEqual((group.on, group.gain_db, group.allow_on_off, group.allow_gain), (True, 0, True, True))
+            self.assertEqual((group.min_gain_db, group.max_gain_db), (-10, 8))
+            self.check_pcm(reader.push(first)[1], dry[:N])
+        self.assertEqual(initial.groups[0].gain_db, 6)
+
+    def test_switch_and_dry_history(self):
+        data = mhas(oam.config(True), mae.MIXED, *oam.frames(True))
+        dry = oam.reference(True)
+        with library.mpegh_reader(mae=True, objects=True) as reader:
+            # Both AUs are in the same input chunk. The new selection must
+            # affect the second, including the overlap from the muted objects.
+            output = reader.decode([data])
+            first = next(output)
+            initial = reader.interaction()
+            self.assertEqual(initial.preset_id, 7)
+            self.assertEqual([(g.id, g.signal_indices, g.switch_id, g.selected, g.on) for g in initial.groups],
+                             [(48, (0, 1), 7, True, True), (77, (2, 3), 7, False, False)])
+            self.check_pcm(first, scaled(dry[:N], -3, -3, None, None))
+            reader.select(preset_id=7, controls=(Control(7, switch_group=True, member=77, gain_db=4),))
+            objects = reader.interaction().groups[1]
+            self.assertEqual((objects.on, objects.allow_on_off, objects.allow_member, objects.allow_gain,
+                              objects.gain_db), (True, False, True, True, 4))
+            second, = output
+            self.assertEqual((second.access_unit, second.start_sample, second.independent), (1, N, False))
+            self.check_pcm(second, scaled(dry[N:], None, None, 4, 4))
+            # MAE changes the PCM. OAM endpoints, including their own gains,
+            # must follow the metadata history even for muted objects.
+            with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=oam.config(True)) as dry_reader:
+                a, b = dry_reader.decode(oam.frames(True))
+            self.assertEqual((first.object_updates, second.object_updates), (a.object_updates, b.object_updates))
+            reader.reset()
+            self.assertIsNone(reader.interaction())
+            a, b = reader.decode(data[i:i+1] for i in range(len(data)))
+            self.assertEqual(a.pcm, first.pcm)
+            self.check_pcm(b, scaled(dry[N:], -3, -3, None, None))
+
+    def test_switch_permissions_and_atomicity(self):
+        first, second = oam.frames(True)
+        with library.mpegh_reader(mae=True, objects=True) as reader:
+            for p in (packet(1, oam.config(True)), packet(3, mae.MIXED)):
+                self.assertEqual(reader.push(p), (len(p), None))
+            reader.select(controls=(Control(7, switch_group=True, member=77, on=False),))
+            self.assertEqual([(g.on, g.selected) for g in reader.interaction().groups], [(False, False), (False, True)])
+            self.assertFalse(any(reader.push(packet(2, first))[1].pcm))
+
+            reader.select(preset_id=9)
+            locked = reader.interaction()
+            member = locked.groups[1]
+            self.assertEqual((member.on, member.allow_member, member.allow_gain, member.gain_db), (True, False, False, 6))
+            for preset, control in ((9, Control(7, switch_group=True, member=48)),
+                                    (9, Control(7, switch_group=True, gain_db=1)),
+                                    (7, Control(7, switch_group=True, on=False)),
+                                    (None, Control(7, switch_group=True, member=76)),
+                                    (None, Control(77, gain_db=1))):
+                with self.subTest(preset=preset, control=control), self.assertRaises(ooa.Error):
+                    reader.select(preset_id=preset, controls=(control,))
+                self.assertEqual(reader.interaction(), locked)
+            # Repeated scene packets must preserve the current selection.
+            reader.push(packet(3, mae.MIXED))
+            self.check_pcm(reader.push(packet(2, second))[1], scaled(oam.reference(True)[N:], None, None, 6, 6))
+
+    def test_independent_groups_and_spread(self):
+        cfg, first, second = spread.pair()
+        payload = mae.scene([mae.BED, mae.OBJECTS], scene_id=None, maximum=3)
+        dry = oam.reference(True)
+        with library.mpegh_reader(mae=True, objects=True, spread=True) as reader:
+            output = reader.decode([mhas(cfg, payload, first, second)])
+            a = next(output)
+            self.check_pcm(a, dry[:N])
+            self.assertFalse(a.uniform_spread)
+            self.assertEqual(a.object_updates[0].last.spread, (0., 0., 0.))
+            reader.select(controls=(Control(48, gain_db=-10), Control(77, gain_db=8)))
+            selected = reader.interaction()
+            self.assertEqual((selected.scene_id, selected.preset_id, selected.preset_ids), (None, None, ()))
+            for bad in (Control(77, gain_db=8.01), Control(77, gain_db=-10.01), Control(48, gain_db=0)):
+                with self.subTest(bad=bad), self.assertRaises(ooa.Error):
+                    reader.select(controls=(Control(48, on=False), bad))
+                self.assertEqual(reader.interaction(), selected)
+            b, = output
+            self.check_pcm(b, scaled(dry[N:], -10, -10, 8, 8))
+            self.assertEqual(b.object_updates[-1].last.spread, (60., 60., 1.5))
+
+    def test_logical_signal_order(self):
+        # Coded order L, Ls, R, Rs, C, LFE. Group 77 selects the first
+        # pair by logical slot, while group 31 contains just the LFE.
+        cfg = bed.config(6, sequence='PPSF', shifts=(2, 1))
+        frames = bed.frames(6, sequence='PPSF', frequencies=(4, 8, 5, 9, 6, 1))
+        payload = mae.scene([mae.group(77, (4, 0), on=False), mae.group(31, (3,)),
+                             mae.group(19, (1, 2, 5))], [mae.preset(0, 31, gain=203)], maximum=5)
+        data = mhas(cfg, payload, *frames)
+        dry = bed.reference(6)
+        with library.mpegh_reader(mae=True, bed=True) as reader:
+            output = reader.decode(data[i:i+1] for i in range(len(data)))
+            self.check_pcm(next(output), scaled(dry[:N], None, 0, 0, 6, None, 0))
+            self.assertEqual(reader.interaction().preset_id, 0)
+            reader.select(controls=(Control(77, on=True),))
+            self.check_pcm(next(output), dry[N:])
+
+    def test_zero_gain_code(self):
+        # The preset's code zero is finite (-95.5 dB). The group's zero
+        # lower-limit code instead permits finite gains below -63 dB.
+        payload = mae.scene([mae.group(48, (0, 1), minimum=0)], [mae.preset(7, 48, gain=0)])
+        with raw(mae.embedded(payload)) as reader:
+            first, second = bed.frames(2, sequence='P')
+            g, = reader.interaction().groups
+            self.assertEqual((g.min_gain_db, g.gain_db), (-float('inf'), -95.5))
+            dry = bed.reference(2)
+            a = reader.push(first)[1]
+            reader.select(preset_id=7, controls=(Control(48, gain_db=-74),))
+            b = reader.push(second)[1]
+            for block, level in ((a, -95.5), (b, -74)):
+                peak = max(map(abs, block.pcm))
+                target = max(abs(x) for row in dry[block.start_sample:block.start_sample+N] for x in row)
+                self.assertAlmostEqual(peak / target, 10 ** (level / 20), delta=1e-10)
+
+    def test_group_gain_and_object_ramp(self):
+        if not library.capabilities()['scene_render']:
+            self.skipTest('requires the scene renderer')
+        from mpegh_oam_render import LAYOUTS
+        positions = (((20, 0, 6, 32), (-20, 0, 0, 20)), ((-20, 0, 0, 8), (20, 0, 6, 32)))
+        for cicp, layout, slots in LAYOUTS:
+            channels = len(slots)
+            config = oam.config(bed_cicp=cicp, step=N)
+            groups = [mae.group(48, tuple(reversed(range(channels)))),
+                      mae.group(77, (channels, channels+1), contiguous=True)]
+            scene = mae.scene(groups, [mae.preset(4, 77, gain=203, locked=True)], maximum=channels+1)
+            frames = [oam.au(i, align(oam.intra(coords)), bed_cicp=cicp) for i, coords in enumerate(positions)]
+            dry = oam.reference(bed_cicp=cicp)
+            with library.mpegh_reader(mae=True, objects=True) as reader:
+                blocks = reader.decode([mhas(config, scene, *frames)])
+                first = next(blocks)
+                reader.select(controls=(Control(48, gain_db=-10), Control(77, gain_db=8)))
+                second, = blocks
+            with self.subTest(layout=layout), library.renderer(layout, sample_rate=48000) as renderer:
+                for k, block in enumerate((first, second)):
+                    gains = (0, 6) if not k else (-10, 8)
+                    expected = scaled(dry[k*N:(k+1)*N], *([gains[0]]*channels + [gains[1]]*2))
+                    self.check_pcm(block, expected)
+                    out = renderer.process(block.scene())
+                    self.assertEqual((out.start_sample, out.sample_count, out.delay_samples), (k*N, N, 0))
+                    for n, row in enumerate(expected):
+                        # The two objects exchange the front speakers over AU 1.
+                        t = (n+1)/N if k else 0.
+                        x, y = row[-2:]
+                        target = [row[ch] for ch in slots]
+                        target[0] += (1-t)*x + t*y
+                        target[1] += t*x*10**(-.6) + (1-t)*y*10**(-.3)
+                        for ch, sample in enumerate(target):
+                            self.assertAlmostEqual(out.planes[ch][n], sample, delta=1e-7)
+                self.assertIsNone(renderer.drain())
+
+    def test_unsupported_scenes(self):
+        # Downmix ID 2 replaces the base ON condition by OFF.
+        downmix = mae.scene([mae.BED], [mae.preset(7, 48)], extension='01' '00001' '0000010' '0000' '0' '0110000' '0')
+        position = mae.scene([mae.group(48, (0, 1), position=True)], [mae.preset(7, 48, position=True)])
+        for payload in (downmix, position, mae.scene([mae.BED], maximum=0)):
+            with self.subTest(payload=payload.hex()), self.assertRaises(ooa.Error) as rejected:
+                raw(mae.embedded(payload))
+            self.assertEqual(rejected.exception.status_name, 'unsupported')
+        with library.mpegh_reader(mae=True, bed=True) as reader:
+            first, second = bed.frames(2)
+            data = mhas(bed.config(2), mae.STEREO, first) + packet(3, mae.scene([mae.BED])) + packet(2, second)
+            output = reader.decode([data])
+            self.assertEqual(next(output).frames, N)
+            with self.assertRaises(ooa.Error) as rejected:
+                next(output)
+            self.assertEqual(rejected.exception.status_name, 'unsupported')
+
+
+class MaeCli(ObjectFile):
+    def test_mhas_and_mhm1(self):
+        cfg = oam.config(True)
+        first, second = oam.frames(True)
+        head = mhas(cfg, mae.MIXED) + TRIM + packet(2, first)
+        tail = packet(2, second)
+        movie, _ = wrap(head, tail, ticks=[N-96, N], sync=[True, False])
+        expected = scaled(oam.reference(True)[96:], -3, -3, None, None)
+        for data, options in ((head + tail, ()), (movie, TRACK)):
+            report, pcm = self.decode(data, *options, profile='mpegh-oam-mae')
+            self.assertEqual((report['profile'], report['mae_preset_id'], report['frames']),
+                             ('mpegh_oam_fd', 7, len(expected)))
+            bed.compare('MAE', pcm, expected, speakers=['L', 'R', 'X', 'Y'])
+        change = packet(3, mae.scene([mae.BED, mae.OBJECTS], maximum=3))
+        self.decode(head + change + tail, profile='mpegh-oam-mae', reject=True)
+
+    def test_mha1_preroll(self):
+        front = bed.audio_bits(2, 0, sequence='P')
+        first = align('1' + oam.roll(align('10' + front)) + front)
+        second = align('00' + bed.audio_bits(2, 1, sequence='P'))
+        for payload, chosen, level in ((mae.STEREO, 7, 6), (mae.scene([mae.BED]), None, 0)):
+            cfg = mae.embedded(payload, preroll=True)
+            boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg)
+            data, _ = wrap(first, second, codec=b'mha1', boxes=boxes, sync=[True, False])
+            report, pcm = self.decode(data, *TRACK, profile='mpegh-mae')
+            self.assertEqual((report['profile'], report['mae_preset_id'], report['embedded_preroll_units']),
+                             ('mpegh_stereo_fd', chosen, 1))
+            bed.compare(2, pcm, scaled(bed.reference(2, preroll=True), level, level))
+
+
+if __name__ == '__main__':
+    from python_wrapper_tests import preload_sanitizer
+    preload_sanitizer(sys.argv[1])
+    sys.path.insert(0, sys.argv[2])
+    import ooa
+    from ooa.mpegh import MpeghControl as Control
+    library = ooa.Library(sys.argv[1])
+    suites = ['MaeHost']
+    if len(sys.argv) == 4:
+        ObjectFile.tool = sys.argv[3]
+        suites.append('MaeCli')
+    unittest.main(argv=sys.argv[:1], defaultTest=suites)

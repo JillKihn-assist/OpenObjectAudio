@@ -110,6 +110,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_MPEGH_FD_SPREAD:
     case OOA_CAP_MPEGH_FD_HOA:
     case OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS:
+    case OOA_CAP_MPEGH_FD_MAE:
 #endif
     case OOA_CAP_TRUEHD_DECODE:
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
@@ -182,7 +183,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS)
+        if (q.feature > OOA_CAP_MPEGH_FD_MAE)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -336,7 +337,9 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          mpegh_push,
                          mpegh_finish,
                          mpegh_reset,
-                         mpegh_diagnostic};
+                         mpegh_diagnostic,
+                         mpegh_interaction,
+                         mpegh_select};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

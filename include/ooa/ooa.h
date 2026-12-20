@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 76u
+#define OOA_ABI_MINOR 77u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -243,7 +243,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE, OOA_CAP_MPEGH_FD_BED,
        OOA_CAP_MPEGH_FD_OBJECTS, OOA_CAP_AC4_AJOC_ADAPTIVE, OOA_CAP_AC4_AJOC_ADAPTIVE_CORE,
        OOA_CAP_MPEGH_FD_SPREAD, OOA_CAP_AC4_DIRECT_QMF,
-       OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS };
+       OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS, OOA_CAP_MPEGH_FD_MAE };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1810,7 +1810,7 @@ typedef struct {
    element lengths when signalled in the stream. Query this separately
    with OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS and zero flags. */
 enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8u,
-       OOA_MPEGH_FD_HOA = 32u };
+       OOA_MPEGH_FD_MAE = 16u, OOA_MPEGH_FD_HOA = 32u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -1867,6 +1867,41 @@ typedef struct {
        no bed, no objects and NULL speaker arrays. Order 0 for other modes. */
     uint32_t hoa_order, hoa_normalization;
 } ooa_mpegh_block;
+
+/* ABI 1.77. Opt in with OOA_MPEGH_FD_MAE plus BED or OBJECTS
+   (with optional SPREAD). Query OOA_CAP_MPEGH_FD_MAE with zero flags.
+   A complete scene must precede the first AU. The initial selection is
+   the lowest preset ID if present, otherwise the signalled defaults.
+   PCM includes the selected group gains. Apply the independent OAM
+   endpoint gains at rendering time. */
+#define OOA_MPEGH_NONE UINT32_MAX
+enum { OOA_MPEGH_SET_ON = 1u, OOA_MPEGH_SET_MEMBER = 2u, OOA_MPEGH_SET_GAIN = 4u };
+/* Address a group or a switch by ID. Only switches accept SET_MEMBER.
+   For a switch member use switch_group=1 and the switch ID. Supply at
+   most one record per target. Gain is absolute, in dB. */
+typedef struct {
+    uint32_t id, switch_group, fields, on, member;
+    float gain_db;
+} ooa_mpegh_control;
+typedef struct {
+    uint32_t struct_size, required_flags, preset_id, control_count;
+    const ooa_mpegh_control* controls;
+} ooa_mpegh_selection;
+/* signal_mask bit i selects PCM slot i. switch_id is OOA_MPEGH_NONE
+   for independent groups. selected retains the member even when muted.
+   min_gain_db can be negative infinity. The gain limits apply to user
+   controls only. Check allow_gain before using them. */
+typedef struct {
+    uint32_t id, switch_id, signal_mask, on, selected;
+    uint32_t allow_on_off, allow_member, allow_gain;
+    float gain_db, min_gain_db, max_gain_db;
+} ooa_mpegh_group;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t scene_id, preset_id, group_count, preset_count;
+    const ooa_mpegh_group* groups;
+    const uint32_t* preset_ids;
+} ooa_mpegh_interaction;
 
 /* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.
    AUTO and COMPATIBILITY_BED return named DirectSpeakers.
@@ -2568,6 +2603,15 @@ typedef struct {
     ooa_status(OOA_CALL* mpegh_finish)(ooa_mpegh_reader*, ooa_mpegh_block*);
     ooa_status(OOA_CALL* mpegh_reset)(ooa_mpegh_reader*, uint64_t epoch);
     ooa_status(OOA_CALL* mpegh_diagnostic)(const ooa_mpegh_reader*, ooa_diagnostic*);
+    /* ABI 1.77. Return NEED_INPUT until the MAE scene is available.
+       Interaction arrays are borrowed until the next reader operation.
+       Absent scene, preset or switch IDs use OOA_MPEGH_NONE. Presets
+       follow declaration order and may require unsupported tools. */
+    ooa_status(OOA_CALL* mpegh_interaction)(ooa_mpegh_reader*, ooa_mpegh_interaction*);
+    /* Replace the complete selection for the next AU. OOA_MPEGH_NONE
+       starts from group defaults. Errors preserve the current selection.
+       Raw reset retains the selection. MHAS reset discards the scene. */
+    ooa_status(OOA_CALL* mpegh_select)(ooa_mpegh_reader*, const ooa_mpegh_selection*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);
