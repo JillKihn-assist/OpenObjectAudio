@@ -23,9 +23,10 @@ PINS = {
     # bitstream-decoders 0.2.2, 3c562ba23def223131a43e10cbcb7c4a4f504b22, LGPL-3.0-or-later.
     'iec.rs': '40d0f1df4b791d03c1be75c7339520926cfd887af35eefca14b64875730952d5',
     'iec61937.rs': 'cd9ad23fc3c5527768ee88341f8f18b274b6a1618d01a8449c55bd9b63054263',
-    # Amlogic X88 Pro HAL, b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c, Apache-2.0.
-    'aml_dtsx_dec_api.c': 'ba52a6862e0a76cb73f7eb6e1eb0362a1481383c0eaad768026d51ecc14a940d',
 }
+
+# Amlogic X88 Pro HAL, b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c, Apache-2.0.
+AML_PIN = 'ba52a6862e0a76cb73f7eb6e1eb0362a1481383c0eaad768026d51ecc14a940d'
 
 # MAX_DTS_FRAME_LENGTH in the pinned HAL (lines 44 and 1159). Its input
 # buffer holds the extracted audio chunk, not the entire IEC period.
@@ -40,14 +41,21 @@ def build(refs, root, cc):
         (root / name).write_bytes(data)
     (root / 'receiver.rs').write_bytes(Path(__file__).with_suffix('.rs').read_bytes())
     subprocess.run(['rustc', '--edition=2024', 'receiver.rs'], check=True, cwd=root)
+    return root / 'receiver', build_scanner(refs, root, cc)
+
+
+def build_scanner(refs, root, cc):
+    data = (refs / 'aml_dtsx_dec_api.c').read_bytes()
+    if sha256(data).hexdigest() != AML_PIN:
+        raise ValueError(f'aml_dtsx_dec_api.c: expected SHA-256 {AML_PIN}')
     # Keep the original notice, constants, byte swap, sync and frame scanners,
     # and the input read block immediately before the vendor codec call.
-    src = (root / 'aml_dtsx_dec_api.c').read_bytes().splitlines(keepends=True)
+    src = data.splitlines(keepends=True)
     (root / 'aml_scan.inc').write_bytes(b''.join(src[:15] + src[43:87] + src[302:310] + src[331:634]))
     (root / 'aml_read.inc').write_bytes(b''.join(src[1417:1438]))
     adapter = Path(__file__).resolve().with_suffix('.c')
     subprocess.run([cc, '-std=c11', '-I', root, adapter, '-o', root / 'scanner'], check=True)
-    return root / 'receiver', root / 'scanner'
+    return root / 'scanner'
 
 
 def build_media3(refs, root, android_jar):
@@ -123,11 +131,15 @@ def scan(scanner, wire, period, subtype):
     return tuple(chunks)
 
 
-def stream_chunks(scanner, wire, first):
-    result = BytesIO(subprocess.check_output([scanner, 'stream-fefe', str(first)], input=wire))
+def scanner_records(command, data):
+    result = BytesIO(subprocess.check_output(command, input=data))
     while header := result.read(6):
         start, size = struct.unpack('<IH', header)
         yield start, result.read(size)
+
+
+def stream_chunks(scanner, wire, first):
+    return scanner_records([scanner, 'stream-fefe', str(first)], wire)
 
 
 def stream(scanner, wire, origin=0):

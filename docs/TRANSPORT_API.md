@@ -376,7 +376,20 @@ Profile 2 的 32 组还将 X88 取出的 1,920 个分片逐个交给 [Media3 Dts
 - **重新同步。** 将同一载波重复一次，从首轮最后一个 Pa 前 30 字节启动新的 X88 扫描器。每组的第一个分片都是上轮末帧的尾部。MediaInfoLib 跳过该片后恢复同步，10 次共 18 个 AU 的内容和相对第二轮起点的时间全部吻合。
 - **跨帧预取。** 两组 192 kHz 输入各含 8 个物理 AU，MediaInfoLib 各报告 3 个帧块。[该版本](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1041-L1065)按逻辑音频块长度之和计算帧长。首帧的目录和元数据共 42 字节，加上 6,628 字节逻辑音频得到 6,670 字节。[ETSI TS 103 491 §6.4.16](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=67)规定平滑载荷从下一个 32 位边界开始，实际从偏移 44 起传输 12 字节，物理 AU 共 56 字节。按 6 个帧块各自的目录字段换算，物理长度均与对应的 MP4 包吻合。测试单列 `mediainfo_pbr_blocks` 与 `mediainfo_pbr_packets`，这些帧块排除在独立分帧成功数之外。
 
-以上时间由测试程序从载波位置换算。跨帧预取的连续分帧、第三方原生 MBControl 解析和多突发封装、厂商解码、设备直通及硬件时序仍待验证。
+##### 预取流连续分帧与冷启动
+
+[预取接收测试](../tests/transport_pbr_receiver.py)使用两个独立的 X88 扫描器实例。第一个从 FEFE 载波中提取音频块。第二个逐块接收压缩字节，走[裸流分支](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L568-L626)，按相邻 FTOC 同步字的距离划分物理 AU。第二个实例只看到各块的压缩字节，末尾额外送入开头两个分片供前瞻。测试程序将返回的字节偏移映射到首片 Pa，以相邻 Pa 或载波末尾计算时间。32 个 AU 的长度、同步标记、SHA-256、PTS 和时长均与 FFprobe 9.1 读取的 96 kHz 时基 MP4 包一致。
+
+| [测试信号](../tests/fixtures/dts_uhd_pbr.hpp) | 载波通道 / 每 AU 突发数 | 连续输入分片 / AU | 重启次数 / 恢复 AU | 5.1 PCM 帧（含重启） |
+| --- | --- | ---: | ---: | ---: |
+| 48 kHz，普通 MP4 | 2 / 2、4 | 48 / 16 | 6 / 24 | 20,480 |
+| 192 kHz，分片 MP4 | 8 / 4、8 | 96 / 16 | 6 / 24 | 81,920 |
+
+**从残片开始接收。** 每组分别从 AU 1、3、5 末片的 Pa 前 30 字节重启。将末片直接交给裸流分支，48 个 AU 的长度都正确，内容却全部错位。该分支用[本次调用的首个同步位置](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L572-L622)跳过残片。两个同步字分次到达时，读指针仍从残片起点取数。测试宿主按 MBControl 的 BurstIndex 丢弃序号非零的开头分片，再启动裸流扫描。这三处的下一组都从同步 AU 开始，恢复的 48 个 AU 均与 MP4 的内容和绝对时间吻合。
+
+**解码时钟。** [OOA 原生解码与渲染](formats/dts-uhd-objects.md#峰值码率缓冲)直接消费裸流扫描器返回的 AU。从 AU 0、2、4、6 冷启动时，首个可播 AU 依次为 3、4、5、6。按各次起点核对采样率、起始样本和等待状态，102,400 帧 5.1 输出中有 30,720 帧等待静音。六路样本均与自写波形及前后方位的预期值相差不超过 `1e-6`。
+
+这些结果限于测试信号中同步字可唯一定位的帧。X88 裸流扫描依赖下一个同步字。按 PBR 字段独立推算物理帧长、第三方原生 MBControl 解析和多突发封装、厂商解码、设备直通与硬件时序仍待验证。
 
 ##### 复现软件接收
 
@@ -392,7 +405,14 @@ curl -fsSL "$base/aml_dtsx_dec_api.c" -o "$rx/aml_dtsx_dec_api.c"
 python3 -B tests/transport_uhd_receiver.py build/ooa_streams build/ooa_dts_host_fixture --refs "$rx"
 ```
 
-增加 `--ffprobe ffprobe` 可逐包核对连续输入的时间和摘要。Profile 3 分帧与重新同步测试另需启用 MediaTrace 的 [MediaInfoLib 26.12](https://github.com/MediaArea/MediaInfoLib/tree/v26.12)。`--mediainfo-lib` 接收动态库路径，例如使用 macOS 上的 Homebrew 安装时可执行以下命令。
+预取流测试只需上述 `aml_dtsx_dec_api.c`、C11 编译器、FFprobe 和支持 DTS-UHD XLL 场景渲染的 `ooa`。
+
+```sh
+python3 -B tests/transport_pbr_receiver.py build/ooa_streams build/ooa_dts_host_fixture \
+  --refs "$rx" --ffprobe ffprobe --cli build/ooa
+```
+
+为 `transport_uhd_receiver.py` 增加 `--ffprobe ffprobe` 可逐包核对连续输入的时间和摘要。Profile 3 分帧与重新同步测试另需启用 MediaTrace 的 [MediaInfoLib 26.12](https://github.com/MediaArea/MediaInfoLib/tree/v26.12)。`--mediainfo-lib` 接收动态库路径，例如使用 macOS 上的 Homebrew 安装时可执行以下命令。
 
 ```sh
 python3 -B tests/transport_uhd_receiver.py build/ooa_streams build/ooa_dts_host_fixture \
