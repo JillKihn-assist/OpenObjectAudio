@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H LC frequency-domain speaker channels on a serial worker."""
+"""MPEG-H LC frequency-domain speaker channels and point objects on a serial worker."""
 from __future__ import annotations
 
 from array import array
 import ctypes as C
 from dataclasses import dataclass
 
-from . import ROLES, U32, U64, Speaker
+from . import F64, ROLES, U32, U64, Speaker
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
-from .scene import Element, SceneFrame
+from .scene import Element, Endpoint, SceneFrame, Update
 
 _MPEGH_FD_BED = 2
+_MPEGH_FD_OBJECTS = 4
+_OBJECT_ID_BASE = 0x100  # Bed signal IDs are CICP speaker indices plus one.
 _LABELS = {"front_left": "L", "front_right": "R", "centre": "C", "lfe": "LFE",
            "surround_left": "Ls", "surround_right": "Rs", "side_left": "Lss", "side_right": "Rss",
            "rear_left": "Lb", "rear_right": "Rb", "back_centre": "BC", "wide_left": "Lw", "wide_right": "Rw",
@@ -34,17 +36,58 @@ class Config(C.Structure):
     _fields_ = CONFIG_FIELDS + [("raw_config", C.POINTER(C.c_ubyte)), ("raw_config_bytes", U32)]
 
 
+class ObjectPoint(C.Structure):
+    _fields_ = [("azimuth", F64), ("elevation", F64), ("radius", F64), ("gain", F64)]
+
+
+class ObjectUpdate(C.Structure):
+    _fields_ = [("signal_index", U32), ("begin_sample", U32), ("end_sample", U32),
+                ("first", ObjectPoint), ("last", ObjectPoint)]
+
+
 class Block(C.Structure):
     _fields_ = BLOCK_FIELDS + [
         ("label", U64), ("independent", U32), ("preroll_count", U32), ("trim_start", U32), ("trim_end", U32),
-        ("cicp_layout", U32), ("cicp_speakers", C.POINTER(U32)), ("speaker_roles", C.POINTER(U32))]
+        ("cicp_layout", U32), ("cicp_speakers", C.POINTER(U32)), ("speaker_roles", C.POINTER(U32)),
+        ("object_count", U32), ("object_update_count", U32), ("object_updates", C.POINTER(ObjectUpdate))]
+
+
+@dataclass(frozen=True)
+class MpeghObjectPoint:
+    """OAM endpoint. Angles are in degrees, positive left and up. Radius and gain are linear."""
+
+    azimuth: float
+    elevation: float
+    radius: float
+    gain: float
+
+    def _endpoint(self) -> Endpoint:
+        return Endpoint((self.azimuth, self.elevation, 1.), self.gain)
+
+
+@dataclass(frozen=True)
+class MpeghObjectUpdate:
+    """One object's ramp over [begin_sample, end_sample) in the untrimmed 1,024-sample AU.
+
+    signal_index is the zero-based interleaved PCM index, including any preceding bed.
+    For retained sample j, interpolate the two speaker gain vectors at
+    (trim_start + j - begin_sample + 1) / (end_sample - begin_sample).
+    """
+
+    signal_index: int
+    begin_sample: int
+    end_sample: int
+    first: MpeghObjectPoint
+    last: MpeghObjectPoint
 
 
 @dataclass(frozen=True)
 class MpeghBlock:
-    """One outer AU after MHAS trimming. cicp_layout is zero for an explicit speaker list.
+    """One outer AU with trimmed PCM and the original object updates, even after a full trim.
 
-    cicp_speakers and speakers identify each interleaved PCM channel by CICP index and name.
+    cicp_speakers and speakers identify the leading bed channels by CICP index and name.
+    cicp_layout is zero for an explicit speaker list or an object-only AU. Dry object
+    signals follow the bed in the interleaved PCM.
     """
 
     epoch: int
@@ -64,12 +107,14 @@ class MpeghBlock:
     cicp_layout: int = 2
     cicp_speakers: tuple[int, ...] = (0, 1)
     speakers: tuple[str, ...] = ("L", "R")
+    object_count: int = 0
+    object_updates: tuple[MpeghObjectUpdate, ...] = ()
 
-    def scene(self) -> SceneFrame | None:
-        """Copy a retained block to one DirectSpeakers bed. Fully trimmed AUs have no scene."""
-        if not self.frames:
-            return None
-        ids = tuple(i + 1 for i in self.cicp_speakers)
+    @property
+    def bed_channels(self) -> int:
+        return self.channels - self.object_count
+
+    def _bed(self, ids: tuple[int, ...]) -> Element:
         channels = []
         for index, label in zip(self.cicp_speakers, self.speakers):
             role = _ROLES[label]
@@ -79,10 +124,47 @@ class MpeghBlock:
         # occupy the side ports. Retain their actual source directions.
         labels = set(self.speakers)
         sides = {"Ls", "Rs", "Lb", "Rb"} <= labels and labels.isdisjoint(("Lss", "Rss"))
-        bed = Element(1, "direct_speakers", ids, tuple(channels), surround_side_pair=sides)
+        return Element(1, "direct_speakers", ids, tuple(channels), surround_side_pair=sides)
+
+    def _motions(self, ids: tuple[int, ...]) -> tuple[Update, ...]:
+        # OAM reaches the target on the final sample of each interval. Anchor
+        # both ends one sample earlier to retain that phase through a trim.
+        origin = self.start_sample - self.trim_start - 1
+        initial, updates = {}, []
+        for u in self.object_updates:
+            begin, end = origin + u.begin_sample, origin + u.end_sample
+            if begin >= self.start_sample + self.frames:
+                break
+            element = ids[u.signal_index]
+            at_start = begin <= self.start_sample
+            motion = Update(element, "adm_polar", "initial" if at_start else "update", begin, end,
+                            u.first._endpoint(), u.last._endpoint(), begin, end)
+            if at_start:
+                initial[element] = motion
+            else:
+                updates.append(motion)
+        return (*initial.values(), *updates)
+
+    def scene(self) -> SceneFrame | None:
+        """Copy the retained bed and objects to an OOA scene. Fully trimmed AUs have no scene.
+
+        OOA interpolates speaker gains between unit-distance polar endpoints. The original
+        radius remains available in object_updates. PCM carries the dry object signals.
+        """
+        if not self.frames:
+            return None
+        bed_ids = tuple(i + 1 for i in self.cicp_speakers)
+        object_ids = tuple(_OBJECT_ID_BASE + i for i in range(self.object_count))
+        ids = bed_ids + object_ids
+        elements = [self._bed(bed_ids)] if bed_ids else []
+        elements.extend(Element(i, "object", (i,), ()) for i in object_ids)
         planes = tuple(self.pcm[i::self.channels] for i in range(self.channels))
         return SceneFrame(self.epoch, self.sample_rate, self.start_sample, self.frames,
-                          (0, self.frames), ids, planes, (bed,))
+                          (0, self.frames), ids, planes, tuple(elements), self._motions(ids))
+
+
+def _point(p: ObjectPoint) -> MpeghObjectPoint:
+    return MpeghObjectPoint(p.azimuth, p.elevation, p.radius, p.gain)
 
 
 def _copy(block: Block) -> MpeghBlock:
@@ -91,9 +173,16 @@ def _copy(block: Block) -> MpeghBlock:
               block.label, bool(block.independent), block.preroll_count, block.trim_start, block.trim_end)
     if block.written_size < Block.speaker_roles.offset + Block.speaker_roles.size:
         return MpeghBlock(*fields)  # ABI 1.63–1.69 deliver only CICP 2.
-    indices = tuple(block.cicp_speakers[:block.channels])
-    speakers = tuple(_LABELS[ROLES[role]] for role in block.speaker_roles[:block.channels])
-    return MpeghBlock(*fields, block.cicp_layout, indices, speakers)
+    objects, updates = 0, ()
+    if block.written_size >= Block.object_updates.offset + Block.object_updates.size and block.object_count:
+        objects = block.object_count
+        updates = tuple(MpeghObjectUpdate(u.signal_index, u.begin_sample, u.end_sample,
+                                          _point(u.first), _point(u.last))
+                        for u in block.object_updates[:block.object_update_count])
+    bed = range(block.channels - objects)
+    indices = tuple(block.cicp_speakers[i] for i in bed)
+    speakers = tuple(_LABELS[ROLES[block.speaker_roles[i]]] for i in bed)
+    return MpeghBlock(*fields, block.cicp_layout, indices, speakers, objects, updates)
 
 
 class MpeghReader(_PcmReader[MpeghBlock]):
@@ -104,18 +193,26 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     Window switching (mpegh_fd_short), KBD windows (mpegh_fd_kbd), temporal
     noise shaping (mpegh_fd_tns) and separate channel windows (mpegh_fd_separate)
     follow the bitstream automatically. Each channel delivers 1,024 samples
-    per AU before trimming. The default accepts one stereo pair. Set bed=True
-    to accept coded speaker beds and read each block's speakers in PCM order.
+    per AU before trimming. The default accepts one stereo pair. Use bed=True
+    for a coded speaker bed or objects=True for low-delay point objects with
+    an optional preceding speaker bed.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
-                 raw_config: bytes | bytearray | memoryview | None = None, bed: bool = False):
+                 raw_config: bytes | bytearray | memoryview | None = None,
+                 bed: bool = False, objects: bool = False):
         config = config_for(Config, input_mode, epoch)
-        if not isinstance(bed, bool):
-            raise TypeError("bed must be a boolean")
+        for name, value in (("bed", bed), ("objects", objects)):
+            if not isinstance(value, bool):
+                raise TypeError(f"{name} must be a boolean")
+        if bed and objects:
+            raise ValueError("bed and objects are mutually exclusive")
+        feature = "mpegh_fd"
         if bed:
-            config.required_flags = _MPEGH_FD_BED
+            config.required_flags, feature = _MPEGH_FD_BED, "mpegh_fd_bed"
+        elif objects:
+            config.required_flags, feature = _MPEGH_FD_OBJECTS, "mpegh_fd_objects"
         if raw_config is not None:
             data = buffer_for(raw_config)
             config.raw_config, config.raw_config_bytes = data, len(data)
-        super().__init__(library, "mpegh", "mpegh_fd_bed" if bed else "mpegh_fd", config, Block, _copy)
+        super().__init__(library, "mpegh", feature, config, Block, _copy)

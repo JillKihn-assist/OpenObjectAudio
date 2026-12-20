@@ -102,6 +102,7 @@ MPEGH_FD_MIN_MINOR = {
     "mpegh_fd_tns": 66,
     "mpegh_fd_separate": 69,
     "mpegh_fd_bed": 70,
+    "mpegh_fd_objects": 71,
 }
 MPEGH_FD_FEATURES = tuple(MPEGH_FD_MIN_MINOR)
 CONFIG_FEATURES = {

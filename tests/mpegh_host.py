@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H LC speaker channels over the Python host ABI with self-authored spectral vectors."""
+"""MPEG-H LC beds and objects over the Python host ABI with self-authored spectral vectors."""
 import argparse
 import math
 from pathlib import Path
@@ -7,7 +7,8 @@ import sys
 import unittest
 
 from fixtures import mpegh_bed, mpegh_explicit, mpegh_separate, mpegh_tns, mpegh_windows
-from fixtures.mpegh_fd import reference
+from fixtures import mpegh_oam as oam
+from fixtures.mpegh_fd import align, reference
 from fixtures.mpegh_history import HISTORY
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
 
@@ -23,7 +24,9 @@ class Availability(unittest.TestCase):
         report = library.capability_report()['features']
         for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64), ('mpegh_fd_short', 65),
                                ('mpegh_fd_kbd', 66), ('mpegh_fd_tns', 66),
-                               ('mpegh_fd_separate', 69), ('mpegh_fd_bed', 70)):
+                               ('mpegh_fd_separate', 69), ('mpegh_fd_bed', 70), ('mpegh_fd_objects', 71)):
+            if feature == 'mpegh_fd_objects' and feature not in ooa.FEATURES:  # Older installed Python package.
+                continue
             enabled = not args.disabled and library.abi >= (1, minor)
             if library.abi >= (1, minor):
                 self.assertIn(feature, capabilities)
@@ -35,10 +38,12 @@ class Availability(unittest.TestCase):
             self.assertEqual(missing.exception.feature, 'mpegh_fd')
         else:
             library.require('mpegh_fd')
-        if 'mpegh_fd_bed' in capabilities and not capabilities['mpegh_fd_bed']:
-            with self.assertRaises(ooa.CapabilityError) as missing:
-                library.mpegh_reader(bed=True)
-            self.assertEqual(missing.exception.feature, 'mpegh_fd_bed')
+        for mode in ('bed', 'objects'):
+            feature = 'mpegh_fd_' + mode
+            if feature in capabilities and not capabilities[feature]:
+                with self.assertRaises(ooa.CapabilityError) as missing:
+                    library.mpegh_reader(**{mode: True})
+                self.assertEqual(missing.exception.feature, feature)
 
 
 class MpeghHost(unittest.TestCase):
@@ -143,8 +148,8 @@ class MpeghHost(unittest.TestCase):
             reader.reset()
             reject_entry(both_reset)
 
-    def check_reference(self, block, expected, speakers=('L', 'R')):
-        channels = len(speakers)
+    def check_reference(self, block, expected, speakers=('L', 'R'), objects=0):
+        channels = len(speakers) + objects
         self.assertEqual((block.sample_rate, block.channels, block.speakers), (RATE, channels, speakers))
         self.assertEqual((block.frames, len(block.pcm), len(expected)), (N, channels*N, N))
         for n, sample in enumerate(expected):
@@ -372,6 +377,152 @@ class MpeghHost(unittest.TestCase):
                         out = renderer.process(scene)
                         self.assertEqual((out.start_sample, out.delay_samples), (block.start_sample, 0))
                         self.assertEqual(tuple(out.planes), expected)
+
+    def test_object_opt_in(self):
+        # A stereo reference layout does not turn the two objects into a coded pair.
+        cases = [(oam.config(), {})]
+        if library.abi >= (1, 70) and 'mpegh_fd_bed' in ooa.FEATURES:
+            cases.append((oam.config(True), dict(bed=True)))
+        if library.abi >= (1, 71) and 'mpegh_fd_objects' in ooa.FEATURES:
+            cases.append((STEREO, dict(objects=True)))
+            cases.append((oam.config(last=True), dict(objects=True)))
+        for config, mode in cases:
+            with self.assertRaises(ooa.Error) as failed:
+                library.mpegh_reader(input_mode='access_unit', raw_config=config, **mode)
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+        if 'mpegh_fd_objects' in ooa.FEATURES:
+            with self.assertRaises(TypeError):
+                library.mpegh_reader(objects='false')
+            with self.assertRaises(ValueError):
+                library.mpegh_reader(objects=True, bed=True)
+
+    def require_objects(self):
+        if library.abi < (1, 71) or 'mpegh_fd_objects' not in ooa.FEATURES:
+            self.skipTest('MPEG-H objects require ABI 1.71')
+
+    def check_object_updates(self, block, bed_channels, states):
+        # Time-major pairs, each addressed by its actual interleaved PCM slot.
+        order = [(bed_channels + j, n, n + 512) for n in (0, 512) for j in (0, 1)]
+        updates = block.object_updates
+        self.assertEqual([(u.signal_index, u.begin_sample, u.end_sample) for u in updates], order)
+        for i, update in enumerate(updates):
+            step, obj = divmod(i, 2)
+            for point, state in ((update.first, states[step]), (update.last, states[step+1])):
+                az, el, radius, gain = state[obj]
+                self.assertEqual((point.azimuth, point.elevation), (1.5*az, 3*el))
+                self.assertAlmostEqual(point.radius, 2**(radius/3)/2)
+                self.assertAlmostEqual(point.gain, 10**((gain - 32)/40))
+
+    def test_object_signals_updates_and_seek(self):
+        self.require_objects()
+        for bed in (False, True):
+            with self.subTest(bed=bed):
+                config, raw = oam.config(bed), oam.frames(bed)
+                with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=config) as reader:
+                    first, second = reader.decode(raw)
+                    reader.reset()
+                    resumed, = reader.decode(raw, preroll=1)
+                self.assertEqual((resumed.epoch, resumed.access_unit, resumed.start_sample), (1, 1, N))
+                self.assertEqual((resumed.object_updates, resumed.pcm), (second.object_updates, second.pcm))
+
+                dry = oam.reference(bed)
+                count = 2 if bed else 0
+                states = (oam.START, oam.START, oam.MIDDLE, oam.MOVED, oam.END)
+                for i, block in enumerate((first, second)):
+                    self.assertEqual((block.bed_channels, block.object_count), (count, 2))
+                    self.assertEqual((block.cicp_layout, block.cicp_speakers), (2, (0, 1)) if bed else (0, ()))
+                    self.check_reference(block, dry[i*N:(i+1)*N], ('L', 'R') if bed else (), objects=2)
+                    scene = block.scene()
+                    self.assertEqual([e.kind for e in scene.elements], ['direct_speakers'] * bed + ['object'] * 2)
+                    self.check_object_updates(block, count, states[2*i:2*i+3])
+                    for j, obj in enumerate(scene.elements[-2:]):
+                        slot = count + j
+                        self.assertEqual(obj.signal_ids, (scene.signal_ids[slot],))
+                        self.assertEqual(scene.plane(obj.signal_ids[0]), block.pcm[slot::block.channels])
+
+    def check_object_mix(self, out, dry, au, bed, head, tail, pair):
+        for n in range(head, N-tail):
+            # The two 512-sample ramps reach their targets at 511 and 1023.
+            t = (n % 512 + 1) / 512
+            swapped = 1 - t if n < 512 else t
+            x_right = 1. if au == 0 and n < 512 else 10**(-12/20)
+            sample = dry[au*N + n]
+            x, y = sample[-2:]
+            expected = [0.] * len(out.planes)
+            if bed:
+                expected[:2] = sample[:2]
+            expected[0] += (1-swapped)*x
+            expected[1] += (1-swapped)*y*10**(-6/20)
+            expected[pair] += swapped*y
+            expected[pair+1] += swapped*x*x_right
+            for ch, value in enumerate(expected):
+                self.assertAlmostEqual(out.planes[ch][n-head], value, delta=5e-8)
+
+    def test_object_render_preroll_and_trim(self):
+        self.require_objects()
+        if not library.capabilities()['scene_render']:
+            self.skipTest('requires the scene renderer')
+        # A routes X front left and Y front right at -6 dB. B swaps the
+        # signals on the selected pair at -12 and 0 dB respectively.
+        # The hidden AU ends there at unity. Radius changes leave point gains intact.
+        a = ((20, 0, 0, 32), (-20, 0, 6, 20))
+        # OAM angle codes and first output slot of the pair. Slots 6/7 are
+        # rear (±135°, 0°) in 7.1 and top front (±30°, 30°) in 5.1.4.
+        for target, channels, bed, trims, az, el, pair in (
+                ('2.0', 2, False, (0, 0), 20, 0, 0), ('5.1', 6, True, (-192, 96), 20, 0, 0),
+                ('7.1', 8, True, (-N, 96), 90, 0, 6), ('5.1.4', 10, False, (613, -73), 20, 10, 6)):
+            with self.subTest(target=target):
+                b = ((-az, el, 6, 8), (az, el, 0, 32))
+                hidden = ((-az, el, 3, 32), (az, el, 3, 32))
+                payload = align('1' + oam.intra(a) + '1' + oam.intra(b))
+                previous = align('1' + oam.intra(a) + '1' + oam.intra(hidden))
+                prior = oam.au(0, previous, bed, roll='0')
+                raw = (oam.au(0, payload, bed, roll=oam.roll(prior)), oam.au(1, payload, bed, roll='0'))
+                stream = packet(1, oam.config(bed, preroll=True))
+                for trim, au in zip(trims, raw):
+                    if trim:
+                        value = (0xa000 if trim > 0 else 0x8000) + abs(trim)
+                        stream += packet(17, value.to_bytes(2, 'big'))
+                    stream += packet(2, au)
+                with library.mpegh_reader(objects=True, epoch=7) as reader:
+                    blocks = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
+                self.assertEqual([block.preroll_count for block in blocks], [1, 0])
+                dry = oam.reference(bed, preroll=True)
+                clock = 0
+                with library.renderer(target, sample_rate=RATE, epoch=7) as renderer:
+                    for i, block in enumerate(blocks):
+                        head, tail = max(0, trims[i]), max(0, -trims[i])
+                        self.assertEqual((block.trim_start, block.trim_end, block.frames), (head, tail, N-head-tail))
+                        self.check_object_updates(block, 2 if bed else 0, (b if i else hidden, a, b))
+                        scene = block.scene()
+                        if not block.frames:
+                            self.assertIsNone(scene)
+                            continue
+                        self.assertEqual((scene.start_sample, scene.sample_count), (clock, block.frames))
+                        self.assertEqual({u.kind for u in scene.updates}, {'adm_polar'})
+                        out = renderer.process(scene)
+                        self.assertEqual((out.start_sample, out.delay_samples, len(out.planes)), (clock, 0, channels))
+                        self.check_object_mix(out, dry, i, bed, head, tail, pair)
+                        clock += block.frames
+
+    def test_object_metadata_errors_and_reset(self):
+        self.require_objects()
+        first, second = oam.frames()
+        with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=oam.config()) as reader:
+            for bad, status in ((oam.au(1, None), 'unsupported'), (oam.au(1, b'\0'), 'corrupt')):
+                reader.push(first)
+                with self.assertRaises(ooa.Error) as failed:
+                    reader.push(bad)
+                self.assertEqual(failed.exception.status_name, status)
+                d = failed.exception.diagnostic
+                self.assertEqual((d['access_unit'], d['byte'], d['sample']), (1, len(first), N))
+                reader.reset()
+            with self.assertRaises(ooa.Error) as cold:
+                reader.push(second)
+            self.assertEqual(cold.exception.status_name, 'unsupported')
+            reader.reset()
+            recovered, = reader.decode([first])
+            self.assertEqual((recovered.start_sample, recovered.epoch, recovered.object_count), (0, 3, 2))
 
     def test_partial_packets_and_pending_input(self):
         first, second, third = (packet(2, frame(g)) for g in GAINS[:3])

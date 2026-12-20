@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 70u
+#define OOA_ABI_MINOR 71u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -240,7 +240,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_ASF_SEVEN_CHANNELS, OOA_CAP_MPEGH_FD_DEPENDENT, OOA_CAP_AC4_DIRECT_OBJECTS,
        OOA_CAP_AC4_OAMD, OOA_CAP_MPEGH_FD_SHORT, OOA_CAP_AC4_AJOC_CORE,
        OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS,
-       OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE, OOA_CAP_MPEGH_FD_BED };
+       OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE, OOA_CAP_MPEGH_FD_BED,
+       OOA_CAP_MPEGH_FD_OBJECTS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1774,8 +1775,12 @@ typedef struct {
    ABI 1.70. Query OOA_CAP_MPEGH_FD_BED with zero flags. Set
    OOA_MPEGH_FD_BED on creation for one CICP loudspeaker group with
    SCE, CPE and LFE elements. The default remains a single stereo pair.
-   Bed mode requires output capacity through speaker_roles. */
-enum { OOA_MPEGH_FD_BED = 2u };
+   Bed mode requires output capacity through speaker_roles.
+   ABI 1.71. Query OOA_CAP_MPEGH_FD_OBJECTS with zero flags. Create
+   with OOA_MPEGH_FD_OBJECTS alone to receive one group of point objects
+   with low-delay metadata, optionally preceded by a loudspeaker bed.
+   This mode requires output capacity through object_updates. */
+enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -1783,7 +1788,19 @@ typedef struct {
     const uint8_t* raw_config;
     uint32_t raw_config_bytes;
 } ooa_mpegh_config;
-/* Interleaved PCM and both speaker arrays are borrowed until the next push, finish, reset
+/* ABI 1.71. Angles in degrees, positive left/up. Radius and gain are
+   linear. A zero-spread point uses the direction and gain for playback. */
+typedef struct {
+    double azimuth, elevation, radius, gain;
+} ooa_mpegh_object_point;
+/* signal_index addresses the interleaved PCM from zero. For a retained
+   sample j, k = trim_start + j. In [begin_sample,end_sample) interpolate
+   speaker gains from first to last at (k - begin + 1) / (end - begin). */
+typedef struct {
+    uint32_t signal_index, begin_sample, end_sample;
+    ooa_mpegh_object_point first, last;
+} ooa_mpegh_object_update;
+/* Interleaved PCM and all arrays are borrowed until the next push, finish, reset
    or destroy. start_sample counts retained frames from zero per epoch.
    trim_start and trim_end count discarded samples per channel. Source
    ranges cover the complete MHAS frame packet including its header, or
@@ -1798,11 +1815,17 @@ typedef struct {
     uint64_t label;
     uint32_t independent, preroll_count, trim_start, trim_end;
     /* ABI 1.70. CICP layout ID, or zero for an explicit speaker list.
-       Each array has channels entries in interleaved PCM order. The first
+       Each array has channels - object_count entries in PCM order. The first
        gives exact CICP indices, the second OOA_FRONT_LEFT etc. */
     uint32_t cicp_layout;
     const uint32_t* cicp_speakers;
     const uint32_t* speaker_roles;
+    /* ABI 1.71. Dry object signals follow the speaker channels. With no
+       bed, cicp_layout is zero and the two speaker pointers are NULL.
+       Updates cover the full 1024-sample AU even when fully trimmed,
+       ordered by begin_sample then signal_index. */
+    uint32_t object_count, object_update_count;
+    const ooa_mpegh_object_update* object_updates;
 } ooa_mpegh_block;
 
 /* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.

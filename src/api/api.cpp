@@ -103,6 +103,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_MPEGH_FD_TNS:
     case OOA_CAP_MPEGH_FD_SEPARATE:
     case OOA_CAP_MPEGH_FD_BED:
+    case OOA_CAP_MPEGH_FD_OBJECTS:
 #endif
     case OOA_CAP_TRUEHD_DECODE:
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
@@ -175,7 +176,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_MPEGH_FD_BED)
+        if (q.feature > OOA_CAP_MPEGH_FD_OBJECTS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

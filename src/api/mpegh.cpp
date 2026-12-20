@@ -8,9 +8,10 @@
 struct ooa_mpegh_reader {
     ooa_diagnostic diagnostic{};
 #ifdef OOA_HAVE_MPEGH_FD
-    explicit ooa_mpegh_reader(bool bed) : decoder(bed) {}
+    explicit ooa_mpegh_reader(ooa::mpegh::FdDecoder::Mode mode) : decoder(mode) {}
     ooa::mpegh::FdDecoder decoder;
     std::vector<uint32_t> roles;
+    std::vector<ooa_mpegh_object_update> updates;
     std::vector<uint8_t> partial;
     uint64_t epoch{}, offset{}, units{};
     int64_t position{};
@@ -86,11 +87,26 @@ ooa_status next(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& u
         block.sample_rate = 48000;
         block.channels = r.decoder.channels();
         block.cicp_layout = r.decoder.cicp_layout();
-        block.cicp_speakers = r.decoder.cicp_speakers().data();
-        r.roles.resize(block.channels);
+        block.object_count = r.decoder.object_count();
+        r.roles.resize(r.decoder.speakers().size());
         std::ranges::transform(r.decoder.speakers(), r.roles.begin(),
                                [](SpeakerRole role) { return static_cast<uint32_t>(role); });
-        block.speaker_roles = r.roles.data();
+        if (!r.roles.empty()) {
+            block.cicp_speakers = r.decoder.cicp_speakers().data();
+            block.speaker_roles = r.roles.data();
+        }
+        const auto updates = r.decoder.object_updates();
+        if (!updates.empty()) {
+            const auto point = [](const mpegh::ObjectPoint& p) {
+                return ooa_mpegh_object_point{p.azimuth, p.elevation, p.radius, p.gain};
+            };
+            r.updates.resize(updates.size());
+            std::ranges::transform(updates, r.updates.begin(), [&](const auto& ramp) {
+                return ooa_mpegh_object_update{ramp.signal, ramp.begin, ramp.end, point(ramp.first), point(ramp.last)};
+            });
+            block.object_update_count = static_cast<uint32_t>(r.updates.size());
+            block.object_updates = r.updates.data();
+        }
         block.frames = static_cast<uint32_t>(result.pcm.size() / block.channels);
         block.pcm = result.pcm.empty() ? nullptr : result.pcm.data();
         block.source_bytes = length;
@@ -115,7 +131,9 @@ ooa_status validate(ooa_mpegh_reader* reader, ooa_mpegh_block* out) noexcept {
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     if (out->struct_size < OOA_END_FIELD(ooa_mpegh_block, pcm)) return OOA_ABI_MISMATCH;
 #ifdef OOA_HAVE_MPEGH_FD
-    if (reader->decoder.bed_enabled() && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, speaker_roles))
+    using Mode = mpegh::FdDecoder::Mode;
+    if ((reader->decoder.mode() == Mode::bed && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, speaker_roles)) ||
+        (reader->decoder.mode() == Mode::objects && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, object_updates)))
         return OOA_ABI_MISMATCH;
 #endif
     return reader->diagnostic.status;
@@ -127,7 +145,8 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     *out = nullptr;
     ooa_mpegh_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_mpegh_config, input_mode)); s != OOA_OK) return s;
-    if (c.required_flags && c.required_flags != OOA_MPEGH_FD_BED) return OOA_UNSUPPORTED;
+    if (c.required_flags && c.required_flags != OOA_MPEGH_FD_BED && c.required_flags != OOA_MPEGH_FD_OBJECTS)
+        return OOA_UNSUPPORTED;
     if (c.input_mode == OOA_ACCESS_UNIT) {
         if (c.struct_size < OOA_END_FIELD(ooa_mpegh_config, raw_config_bytes)) return OOA_ABI_MISMATCH;
         if (!c.raw_config || !c.raw_config_bytes) return OOA_INVALID_ARGUMENT;
@@ -137,7 +156,10 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     }
 #ifdef OOA_HAVE_MPEGH_FD
     return guarded([&]() -> ooa_status {
-        auto reader = std::make_unique<ooa_mpegh_reader>(c.required_flags == OOA_MPEGH_FD_BED);
+        using Mode = ooa::mpegh::FdDecoder::Mode;
+        const auto mode = c.required_flags == OOA_MPEGH_FD_OBJECTS ? Mode::objects
+                        : c.required_flags == OOA_MPEGH_FD_BED ? Mode::bed : Mode::stereo;
+        auto reader = std::make_unique<ooa_mpegh_reader>(mode);
         reader->epoch = c.epoch;
         reader->raw = c.input_mode == OOA_ACCESS_UNIT;
         if (reader->raw) {
