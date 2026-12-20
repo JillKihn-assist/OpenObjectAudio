@@ -487,7 +487,7 @@ P(r) = (a × P + (1 − a) × U) / max(1, r)²
 
 连续移动时，每条积分射线先尝试上次所在的三角形、两种对角线分割或虚拟弧段，并用当前方向重新计算增益。越界或靠近边缘时按原顺序搜索。单次跳转会更新索引。若连续两次相邻中心方向的夹角都大于 90°，且当前方向与留存索引对应的中心夹角也大于 90°，则直接按原顺序搜索，保留索引供返回的轨迹使用。在 macOS arm64 上，每个 PSR 计算器的积分工作区为 10,568 字节，其中索引占 10,368 字节。运动与交替轨迹的测量见[性能对照](../VALIDATION.md#psr-连续运动)。
 
-[基准工具](../../tools/benchmark_psr.py)按相同场景比较两个安装目录，核对 PCM 并记录包含 Python 输出复制的处理时间。`--blocks` 和 `--frames` 分别控制块数和每块采样点数。
+[基准工具](../../tools/benchmark_psr.py)按相同场景比较两个安装目录，核对 PCM 并记录包含 Python 输出复制的处理时间。预热和计时各用独立的渲染器，计时从方向缓存为空的首块开始。`--blocks` 和 `--frames` 分别控制块数和每块采样点数。
 
 ```sh
 python3 tools/benchmark_psr.py --library sdk --reference previous-sdk --layout 7.1.4 --case wide-arc-cap two-holds --blocks 8 --frames 256

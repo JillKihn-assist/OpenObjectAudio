@@ -4,8 +4,9 @@
 
 python3 -B tools/benchmark_psr.py --library build/libooa.so --reference old-sdk
 
-Each case runs in a fresh process. Timings exclude setup, warm-up, frame creation
-and DTS decoding. Peak RSS includes the Python host and retained output PCM.
+Each case runs in a fresh process. A separate renderer warms up the first block.
+Timings exclude setup, warm-up, frame creation and DTS decoding. Peak RSS includes
+the Python host and retained output PCM.
 """
 import argparse
 from array import array
@@ -136,14 +137,17 @@ def render(lib, layout, case, args):
     cpu_ns = 0
     pcm = array("f")
     samples = 0
+    # reset() preserves direction powers. On a short motion that can
+    # turn every sample in the first timed block into a cache hit.
+    for frame in frames(lib, case, args):
+        with frame, lib.renderer(layout, sample_rate=RATE, point_panner=panner) as warmup:
+            start = perf_counter_ns()
+            warmup.process(frame)
+            cold_us = (perf_counter_ns() - start) / 1000
+        break
     with lib.renderer(layout, sample_rate=RATE, point_panner=panner) as renderer:
         for frame in frames(lib, case, args):
             with frame:
-                if not timings:
-                    start = perf_counter_ns()
-                    renderer.process(frame)
-                    cold_us = (perf_counter_ns() - start) / 1000
-                    renderer.reset(0)
                 cpu_start = process_time_ns()
                 start = perf_counter_ns()
                 block = renderer.process(frame)
