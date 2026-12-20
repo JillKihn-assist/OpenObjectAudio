@@ -18,6 +18,7 @@ struct Layout {
     std::uint32_t sample_rate;
     std::size_t max_time_digits;
     const std::optional<AdmMatrixVariables>& variables;
+    bool fir;
     Slots inputs, outputs;
 };
 
@@ -163,15 +164,24 @@ struct Attributes {
         } else amplitude = gain.linear(path);
 
         bool inverted = false;
+        double residual{};
         if (phase) {
             const auto [degrees, denominator] = decimal(*phase, layout, path);
             const Integer half = denominator * 180;
-            if (degrees % half != 0)
+            if (!layout.fir && degrees % half != 0)
                 throw BindingError(Kind::unsupported, path, phase->where, "Matrix phase requires whole half-turns");
-            inverted = degrees % (2 * half) != 0;
+            // Reduce before conversion so large turns and nearly exact
+            // half-turns keep the low digits of the authored decimal.
+            Integer angle = degrees % (2 * half);
+            if (angle > half) angle -= 2 * half;
+            if (angle < -half) angle += 2 * half;
+            inverted = abs(angle) * 2 > half;
+            if (inverted) angle += angle < 0 ? half : -half;
+            if (angle != 0)
+                residual = boost::multiprecision::cpp_rational(angle, denominator).convert_to<double>();
             if (inverted) amplitude = -amplitude;
         }
-        return {input, amplitude, amplitude, delay ? delay_samples(*delay, layout, path) : 0, inverted};
+        return {input, amplitude, amplitude, delay ? delay_samples(*delay, layout, path) : 0, inverted, residual};
     }
 };
 
@@ -387,12 +397,13 @@ bool pack_reference(PackLinks& packs, const ParsedDocument& document, const Sour
 Pack compile(const ParsedDocument& doc, const Properties& properties, const std::string& id,
              const allocation::Pack& channels, const allocation::Pack& inputs,
              const allocation::Pack* outputs, std::uint32_t sample_rate, std::size_t max_time_digits,
-             const std::optional<AdmMatrixVariables>& variables, allocation::Budget& budget, const std::string& path) {
+             const std::optional<AdmMatrixVariables>& variables, bool fir,
+             allocation::Budget& budget, const std::string& path) {
     const auto where = doc.elements.at(id).where;
     if (inputs.empty() || channels.empty() || (outputs && channels.size() != outputs->size()))
         throw BindingError(Kind::invalid, path, where, "empty pack or inconsistent Matrix dimensions");
     Pack result{id};
-    Layout layout{sample_rate, max_time_digits, variables};
+    Layout layout{sample_rate, max_time_digits, variables, fir};
     budget.charge(path, where, inputs.size() + channels.size());
     for (const auto& input : inputs) {
         layout.inputs.emplace(input.channel, result.inputs.size());

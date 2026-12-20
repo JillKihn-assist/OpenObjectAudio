@@ -2,6 +2,7 @@
 #include <ooa/ooa.h>
 #include "fixtures/adm_serial.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -549,13 +550,10 @@ static void reject_controls(const ooa_adm_input* input, const ooa_adm_config* fi
     CHECK(!serial && diagnostic.status == expected);
 }
 
-static void check_control_impulses(ooa_frame* frame, ooa_adm_metadata* metadata) {
-    /* Lo = L - 0.5 C[n-1] - 0.25 Ls. Ro retains the original mix. */
-    const float expected[][6] = {{.25f, 0, 0, -.125f, -.0625f, 0}, {0, .25f, -.0625f, 0, 0, .1875f}};
-    ooa_adm_matrix_term_view centre = INIT(ooa_adm_matrix_term_view);
-    STATUS(api.adm_matrix_term(metadata, 0, 1, &centre), OOA_OK);
-    CHECK(centre.gain == -.5 && centre.delay_samples == 1 && centre.physical_track_known && centre.physical_track == 1);
+static void check_impulses(ooa_frame* frame, ooa_adm_metadata* metadata, const float lo[6], float tolerance) {
+    const float ro[] = {0, .25f, -.0625f, 0, 0, .1875f};
     for (unsigned i = 0; i < 2; ++i) {
+        const float* expected = i ? ro : lo;
         ooa_adm_binding_view binding = INIT(ooa_adm_binding_view);
         ooa_signal_view signal = INIT(ooa_signal_view);
         STATUS(api.adm_binding(metadata, i, &binding), OOA_OK);
@@ -563,10 +561,25 @@ static void check_control_impulses(ooa_frame* frame, ooa_adm_metadata* metadata)
         if (signal.signal_id != binding.signal_id) STATUS(api.frame_signal(frame, 1, &signal), OOA_OK);
         CHECK(signal.signal_id == binding.signal_id && signal.sample_count == 6 && signal.sample_stride);
         for (unsigned j = 0; j < 6; ++j)
-            CHECK(signal.samples[j * signal.sample_stride] == expected[i][j]);
+            CHECK(fabsf(signal.samples[j * signal.sample_stride] - expected[j]) <= (i ? 0.f : tolerance));
     }
     api.frame_release(frame);
     api.adm_metadata_release(metadata);
+}
+
+static void check_control_impulses(ooa_frame* frame, ooa_adm_metadata* metadata) {
+    /* Lo = L - 0.5 C[n-1] - 0.25 Ls. Ro retains the original mix. */
+    const float lo[] = {.25f, 0, 0, -.125f, -.0625f, 0};
+    ooa_adm_matrix_term_view centre = INIT(ooa_adm_matrix_term_view);
+#if OOA_ABI_MINOR >= 59
+    centre.phase_degrees = 999.;
+#endif
+    STATUS(api.adm_matrix_term(metadata, 0, 1, &centre), OOA_OK);
+    CHECK(centre.gain == -.5 && centre.delay_samples == 1 && centre.physical_track_known && centre.physical_track == 1);
+#if OOA_ABI_MINOR >= 59
+    CHECK(centre.phase_degrees == (api.abi_minor >= 59 ? 0. : 999.));
+#endif
+    check_impulses(frame, metadata, lo, 0.f);
 }
 
 static void check_matrix_controls(const char* directory) {
@@ -668,6 +681,100 @@ static void check_matrix_controls(const char* directory) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 59
+static void check_fir_impulses(ooa_adm_reader* reader, int multi) {
+    ooa_frame* frame = NULL;
+    ooa_adm_metadata* metadata = NULL;
+    STATUS(api.adm_reader_read(reader, 6, &frame, NULL), OOA_OK);
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    api.adm_reader_destroy(reader);
+
+    /* A 1.58 view can still read the surround term, but cannot represent the centre. */
+    const uint32_t old_size = offsetof(ooa_adm_matrix_term_view, phase_degrees);
+    ooa_adm_matrix_term_view term = {.struct_size = old_size, .phase_degrees = 999.};
+    STATUS(api.adm_matrix_term(metadata, 0, 0, &term), OOA_OK);
+    CHECK(term.gain == -.25 && term.written_size == old_size && term.phase_degrees == 999.);
+    STATUS(api.adm_matrix_term(metadata, 0, 1, &term), OOA_ABI_MISMATCH);
+    term.struct_size = old_size + sizeof(term.phase_degrees) - 1;
+    STATUS(api.adm_matrix_term(metadata, 0, 1, &term), OOA_ABI_MISMATCH);
+    ++term.struct_size;
+    STATUS(api.adm_matrix_term(metadata, 0, 1, &term), OOA_OK);
+    CHECK(term.written_size == term.struct_size && term.phase_degrees == -45. && term.gain == -.5);
+    CHECK(term.start_coefficient_gain == -.5 && term.coefficient_gain == -.5 && !term.delay_samples);
+    CHECK(term.physical_track_known && term.physical_track == (multi ? 5u : 1u));
+    if (multi) CHECK(term.transport_id && !strcmp(term.transport_id, "TP_0002") && term.transport_track == 1);
+
+    /* C[2] = 0.25. The centre tap is cos(135°)/8. At offsets ±1 and +3
+       the contribution is -sin(135°) * 2 * Blackman(k)/(8πk), radius 3600. */
+    const float lo[] = {.25f, .056269752f, -.088388348f, -.056269752f, -.0625f, -.018756537f};
+    check_impulses(frame, metadata, lo, 1e-7f);
+}
+
+static void check_matrix_fir(const char* directory) {
+    /* A known-good file isolates rejection of the new flag on old libraries. */
+    source data = load(directory, api.abi_minor < 59 ? "matrix-delay.wav" : "matrix-fir.wav");
+    const ooa_adm_input input = {.struct_size = sizeof(input), .context = &data,
+                                 .read_at = read_at, .byte_count = data.size};
+    ooa_adm_limits limits = INIT(ooa_adm_limits);
+    ooa_adm_config file = {.struct_size = sizeof(file), .required_flags = OOA_ADM_MATRIX_FIR, .limits = &limits};
+    ooa_adm_serial_config live = {.struct_size = sizeof(live), .required_flags = OOA_ADM_MATRIX_FIR,
+                                  .sample_rate = 48000, .channels = 6};
+    if (api.abi_minor < 59) {
+        reject_controls(&input, &file, &live, OOA_UNSUPPORTED);
+        free(data.bytes);
+        return;
+    }
+    ooa_adm_serial_reader* serial = NULL;
+    STATUS(api.adm_serial_create(&live, &serial, NULL), OOA_UNSUPPORTED);
+    CHECK(!serial);
+    char angle[] = "-135";
+    const ooa_adm_matrix_variable variable = {"turn", angle};
+    live.matrix_variables = &variable;
+    live.matrix_variable_count = 1;
+    STATUS(api.adm_serial_create(&live, &serial, NULL), OOA_UNSUPPORTED);
+    CHECK(!serial);
+    live.required_flags |= OOA_ADM_MATRIX_CONTROLS;
+    STATUS(api.adm_serial_create(&live, &serial, NULL), OOA_UNSUPPORTED);
+    CHECK(!serial);
+
+    ooa_adm_reader* reader = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_UNSUPPORTED);
+    file.required_flags = OOA_ADM_MATRIX_CONTROLS;
+    STATUS(api.adm_reader_open(&input, &file, &reader, NULL), OOA_UNSUPPORTED);
+    file.required_flags = OOA_ADM_MATRIX_FIR;
+    file.struct_size = offsetof(ooa_adm_config, matrix_variable_count) + sizeof(file.matrix_variable_count) - 1;
+    STATUS(api.adm_reader_open(&input, &file, &reader, NULL), OOA_ABI_MISMATCH);
+    ++file.struct_size;
+    ooa_adm_diagnostic diagnostic = INIT(ooa_adm_diagnostic);
+    limits.max_matrix_delay_bytes = 1024;
+    STATUS(api.adm_reader_open(&input, &file, &reader, &diagnostic), OOA_LIMIT_EXCEEDED);
+    CHECK(!reader && diagnostic.status == OOA_LIMIT_EXCEEDED && diagnostic.stage == OOA_ADM_STAGE_READER);
+    limits.max_matrix_delay_bytes = 0;
+    STATUS(api.adm_reader_open(&input, &file, &reader, NULL), OOA_OK);
+    check_fir_impulses(reader, 0);
+    free(data.bytes);
+
+    source a = load(directory, "matrix-fir-TP_0001.wav"), b = load(directory, "matrix-fir-TP_0002.wav");
+    const ooa_adm_file_transport inputs[] = {
+        {"TP_0001", {.struct_size = sizeof(ooa_adm_input), .context = &a, .read_at = read_at, .byte_count = a.size}},
+        {"TP_0002", {.struct_size = sizeof(ooa_adm_input), .context = &b, .read_at = read_at, .byte_count = b.size}},
+    };
+    file.required_flags |= OOA_ADM_SELECT_SXML;
+    STATUS(api.adm_reader_open_multi(inputs, 2, &file, &reader, NULL), OOA_UNSUPPORTED);
+    file.matrix_variables = &variable;
+    file.matrix_variable_count = 1;
+    STATUS(api.adm_reader_open_multi(inputs, 2, &file, &reader, NULL), OOA_OK);
+    check_fir_impulses(reader, 1);
+    file.required_flags |= OOA_ADM_MATRIX_CONTROLS;
+    STATUS(api.adm_reader_open_multi(inputs, 2, &file, &reader, NULL), OOA_OK);
+    angle[0] = '\0';
+    STATUS(api.adm_reader_seek(reader, 0, epoch, NULL), OOA_OK);
+    check_fir_impulses(reader, 1);
+    free(a.bytes);
+    free(b.bytes);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 53, sizeof(api), &api), OOA_OK);
@@ -694,6 +801,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     CHECK(capability.supported);
+#if OOA_ABI_MINOR >= 59
+    check_matrix_fir(argv[1]);
+#endif
 #if OOA_ABI_MINOR >= 58
     check_matrix_controls(argv[1]);
 #endif

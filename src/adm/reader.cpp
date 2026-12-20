@@ -272,7 +272,8 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
     auto presentation = with_binding(AdmStage::binding, source, [&] {
         return compile_presentation(std::move(document), input.format(),
                                     std::move(options.programme_id), {limits.max_binding_work, limits.max_time_digits},
-                                    options.complementary_objects, nullptr, options.matrix_variables);
+                                    options.complementary_objects, nullptr, options.matrix_variables,
+                                    options.matrix_fir);
     });
     return with_binding(AdmStage::timeline, source, [&] {
         return compile_timeline(std::move(presentation),
@@ -380,10 +381,11 @@ public:
         return carrier;
     }
 
-    std::unique_ptr<AdmSerialReader> serial(AdmSerialOptions options, std::vector<std::string> complementary) const {
+    std::unique_ptr<AdmSerialReader> serial(AdmSerialOptions options, std::vector<std::string> complementary,
+                                            bool matrix_fir = false) const {
         options.transports = layouts_;
         const auto rows = layouts_.empty() ? files_.front().pcm.chna() : std::span<const ChnaEntry>(combined_chna_);
-        return SerialDelivery::for_file(std::move(options), format_, rows, std::move(complementary));
+        return SerialDelivery::for_file(std::move(options), format_, rows, std::move(complementary), matrix_fir);
     }
 
     std::uint32_t capacity(const AdmReaderLimits& limits, std::size_t signals) const {
@@ -474,7 +476,7 @@ bool same_sources(const AdmElementSource& a, const AdmElementSource& b) {
         }
         for (auto& t : terms) {
             t.delay_samples = 0;
-            t.gain = t.coefficient_gain = t.start_coefficient_gain = 0;
+            t.gain = t.coefficient_gain = t.start_coefficient_gain = t.phase_degrees = 0;
         }
         std::ranges::sort(terms, [](const auto& x, const auto& y) {
             return std::tie(x.channel_id, x.uid) < std::tie(y.channel_id, y.uid);
@@ -487,7 +489,7 @@ bool same_sources(const AdmElementSource& a, const AdmElementSource& b) {
 
 // A file is one continuous programme. The scan establishes its duration,
 // signal bindings and decorrelation requirements before a renderer opens.
-// Keep the index and one active reader, never the entire XML sequence.
+// Keep the index, the delivery cursor and an optional FIR preview cursor.
 class SerialFile {
     struct Start {
         std::uint64_t sample{};
@@ -504,7 +506,7 @@ class SerialFile {
         std::shared_ptr<const AdmMetadata> snapshot;
     };
 public:
-    SerialFile(FileInputs& files, AdmReaderOptions options, DelayPlan& delays)
+    SerialFile(FileInputs& files, AdmReaderOptions options, DelayPlan& delays, MatrixFir* fir)
         : files_(files), input_(files.primary()), source_(files.source()), options_(std::move(options)),
           entries_(with_container(source_, [&] { return input_.index_sxml(); })) {
         auto scan = begin(options_.epoch);
@@ -519,6 +521,7 @@ public:
                 previous_full = here;
             }
             const auto info = scan.reader->metadata();
+            if (fir) fir->include(*info);
             include_delays(delays, *info);
             // The opening binding is the identity contract for the file.
             // Drop its alias to the full XML graph once the scan moves on.
@@ -579,6 +582,28 @@ public:
     void commit(std::uint32_t frames) noexcept { SerialDelivery::skip(*cursor_.reader, frames); }
     void undo(const SceneFrame& frame) noexcept { SerialDelivery::undo(*cursor_.reader, frame); }
 
+    // The right wing can cross several XML snapshots. Keep its reader
+    // separate so future metadata is never published to the current caller.
+    void encode(MatrixFir& fir, std::uint64_t at, std::uint64_t end, std::uint64_t epoch) {
+        if (!preview_.reader || preview_.end - preview_.reader->remaining() != at)
+            preview_ = locate(at, epoch);
+        while (at < end) {
+            if (!preview_.reader->remaining()) {
+                try {
+                    advance(preview_);
+                } catch (...) {
+                    preview_ = {};
+                    throw;
+                }
+            }
+            const auto count = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(end - at, preview_.reader->remaining()));
+            fir.encode(*preview_.reader->metadata(), static_cast<std::int64_t>(at), count);
+            SerialDelivery::skip(*preview_.reader, count);
+            at += count;
+        }
+    }
+
 private:
     Cursor locate(std::uint64_t position, std::uint64_t epoch) {
         // At a trimmed EOF keep the last readable snapshot. A restart
@@ -608,7 +633,7 @@ private:
         options.epoch = epoch;
         options.limits = options_.limits;
         Cursor cursor;
-        cursor.reader = files_.serial(std::move(options), options_.complementary_objects);
+        cursor.reader = files_.serial(std::move(options), options_.complementary_objects, options_.matrix_fir);
         return cursor;
     }
 
@@ -660,6 +685,7 @@ private:
     bool diffuse_{};
     std::optional<AdmMetadata> first_;
     Cursor cursor_;
+    Cursor preview_;
 };
 
 } // namespace
@@ -667,13 +693,15 @@ private:
 struct AdmReader::Impl {
     Impl(FileInputs&& inputs, AdmReaderOptions options)
         : files(std::move(inputs)), epoch(options.epoch) {
+        if (options.matrix_fir && !options.matrix_variables) options.matrix_variables.emplace();
         validate_matrix_variables(options.matrix_variables);
+        if (options.matrix_fir) fir.emplace();
         auto& input = files.primary();
         const auto delay_budget = options.limits.max_matrix_delay_bytes;
         DelayPlan delays;
         options.xml_carrier = files.select(options.xml_carrier, options.transport_id);
         if (options.xml_carrier == AdmXmlCarrier::sxml) {
-            serial.emplace(files, options, delays);
+            serial.emplace(files, options, delays, fir ? &*fir : nullptr);
             metadata = serial->snapshot();
         } else {
             timeline.emplace(prepare_timeline(input, options, files.source()));
@@ -681,11 +709,17 @@ struct AdmReader::Impl {
             info->xml_carrier = options.xml_carrier;
             info->xml_compressed = input.bxml_compressed();
             metadata = std::move(info);
+            if (fir) fir->include(*metadata);
             include_delays(delays, *metadata);
         }
-        history.prepare(delays, delay_budget, false);
         bindings = index_bindings(*metadata);
         max_frames = files.capacity(options.limits, bindings.size());
+        if (fir && fir->active()) {
+            max_frames = fir->prepare(delay_budget, max_frames, metadata->readable_frames);
+        } else {
+            fir.reset();
+            history.prepare(delays, delay_budget, false);
+        }
     }
 
     FileInputs files;
@@ -697,7 +731,41 @@ struct AdmReader::Impl {
     std::uint64_t position{};
     SignalBindings bindings;
     MatrixHistory history;
+    std::optional<MatrixFir> fir;
     std::optional<std::uint64_t> history_end;
+
+    // Move each stage's right edge only once on sequential reads. A seek
+    // rebuilds both wings, starting with the oldest needed encoded sample.
+    void prepare_fir(std::uint32_t count) {
+        const auto length = metadata->readable_frames;
+        const auto ahead = [length](std::uint64_t n, MatrixFir::Reach reach) {
+            return n + std::min(length - n, reach.future);
+        };
+        const auto behind = [](std::uint64_t n, MatrixFir::Reach reach) {
+            return n - std::min(n, reach.past);
+        };
+        const bool sequential = history_end == position;
+        history_end.reset();
+        auto bus = sequential ? ahead(position, fir->encoded) : behind(position, fir->encoded);
+        auto raw = sequential ? ahead(bus, fir->raw) : behind(bus, fir->raw);
+        const auto end = ahead(position + count, fir->encoded);
+        while (bus < end) {
+            const auto step = static_cast<std::uint32_t>(std::min<std::uint64_t>(end - bus, max_frames));
+            const auto input_end = ahead(bus + step, fir->raw);
+            while (raw < input_end) {
+                const auto batch = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(input_end - raw, max_frames));
+                fir->push(files.read(raw, batch), raw, batch);
+                raw += batch;
+            }
+            if (fir->has_buses()) {
+                if (serial) serial->encode(*fir, bus, bus + step, epoch);
+                else fir->encode(*metadata, static_cast<std::int64_t>(bus), step);
+            }
+            bus += step;
+        }
+        history_end = position + count;
+    }
 
     // Metadata restart points do not limit physical PCM lookback. A seek
     // or a failed C view publication can resume from any sample.
@@ -830,10 +898,15 @@ std::shared_ptr<const SceneFrame> AdmReader::read(std::uint32_t max_frames) {
     data.info = {state.epoch, state.metadata->sample_rate, static_cast<std::int64_t>(state.position),
                  plan.sample_count, {}};
     data.elements = std::move(plan.elements);
-    state.prime();
-    const auto pcm = state.files.read(state.position, plan.sample_count);
+    std::span<const PcmBlock> pcm;
+    if (state.fir) {
+        state.prepare_fir(plan.sample_count);
+    } else {
+        state.prime();
+        pcm = state.files.read(state.position, plan.sample_count);
+    }
     const auto& current = state.serial ? state.serial->snapshot() : state.metadata;
-    read_planes(data, state.bindings, *current, pcm, state.history);
+    read_planes(data, state.bindings, *current, pcm, state.history, state.fir ? &*state.fir : nullptr);
     auto result = SceneFrame::create(data);
     if (!result) {
         throw std::logic_error("compiled ADM timeline produced an invalid scene frame (FrameError " +

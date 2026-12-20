@@ -26,6 +26,7 @@ struct Coefficient {
     double gain, start_gain;
     std::optional<std::uint64_t> delay_samples; // Empty if too large to apply to raw PCM.
     bool inverted{}; // Applied to both gain endpoints of this block.
+    double phase_degrees{};
 };
 struct Block {
     XmlLocation where;
@@ -54,7 +55,8 @@ using Properties = std::map<std::string, std::vector<const SourceProperty*>>;
 Pack compile(const ParsedDocument& document, const Properties& properties, const std::string& id,
              const allocation::Pack& channels, const allocation::Pack& inputs,
              const allocation::Pack* outputs, std::uint32_t sample_rate, std::size_t max_time_digits,
-             const std::optional<AdmMatrixVariables>& variables, allocation::Budget& budget, const std::string& path);
+             const std::optional<AdmMatrixVariables>& variables, bool fir,
+             allocation::Budget& budget, const std::string& path);
 void cascade(AdmMatrixTerm& term, const Block& encoder, const Coefficient& input,
              const std::string& channel, const Block& decoder, std::size_t index, const std::string& path);
 

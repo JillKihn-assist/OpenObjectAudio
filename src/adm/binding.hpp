@@ -167,6 +167,7 @@ BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> doc
                                        std::optional<std::string> programme, const BindingLimits& limits,
                                        const std::vector<std::string>& complementary_objects = {},
                                        SerialEncoders* serial = nullptr,
-                                       const std::optional<AdmMatrixVariables>& variables = std::nullopt);
+                                       const std::optional<AdmMatrixVariables>& variables = std::nullopt,
+                                       bool matrix_fir = false);
 
 } // namespace ooa::adm_detail

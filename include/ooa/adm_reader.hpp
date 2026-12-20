@@ -68,7 +68,7 @@ struct AdmReaderLimits {
     std::uint32_t max_ds64_entries = 4'096;
     // Requested encoded, interleaved and planar PCM payload for one read.
     std::size_t max_pcm_bytes_per_read = 1024 * 1024;
-    // Retained input samples for Direct Matrix delays, shared across output rows.
+    // Matrix history, including the kernel and lookahead windows in FIR mode.
     std::size_t max_matrix_delay_bytes = 16 * 1024 * 1024;
 };
 
@@ -93,6 +93,8 @@ struct AdmReaderOptions {
     std::optional<std::string> transport_id;
     // An engaged map enables the OOA polarity and variable extension.
     std::optional<AdmMatrixVariables> matrix_variables;
+    // Opt into centred quadrature filtering. Available on seekable inputs only.
+    bool matrix_fir{};
 };
 
 struct AdmTransportInfo {
@@ -150,8 +152,8 @@ struct AdmMatrixEncoding {
     bool operator==(const AdmMatrixEncoding&) const = default;
 };
 
-// One contribution to a matrix output. For a cascade the outer term carries
-// the effective linear coefficients and the sum of the two integer delays.
+// A flattened path (encoding present) combines both gains and delays.
+// A bus reference instead reports just the decoder's gain, phase and delay.
 struct AdmMatrixTerm {
     std::string channel_id;
     std::optional<std::string> uid;
@@ -162,8 +164,9 @@ struct AdmMatrixTerm {
     std::uint64_t delay_samples{};
     double coefficient_gain{1.0}, start_coefficient_gain{1.0};
     std::optional<AdmMatrixEncoding> encoding;
-    // A timed encoding stage feeds the decoder through an intermediate bus.
+    // Timed encoders and FIR mode retain intermediate buses.
     std::optional<std::uint64_t> bus_index;
+    double phase_degrees{}; // Residual phase after folding polarity into the gains.
     bool operator==(const AdmMatrixTerm&) const = default;
 };
 

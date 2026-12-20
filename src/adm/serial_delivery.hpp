@@ -12,7 +12,7 @@ struct SerialDelivery {
     // BW64 owns the sample clock and word format. read() still takes normalised floats.
     static std::unique_ptr<AdmSerialReader> for_file(AdmSerialOptions options, PcmFormat format,
                                                      std::span<const ChnaEntry> chna,
-                                                     std::vector<std::string> complementary);
+                                                     std::vector<std::string> complementary, bool matrix_fir = false);
     // Feed the first snapshot to a fresh file reader; static chunks return
     // nullopt. The catalogue requires no selected programme or PCM delivery.
     static std::optional<AdmCatalogue> catalogue(AdmSerialReader& reader, std::string_view xml);

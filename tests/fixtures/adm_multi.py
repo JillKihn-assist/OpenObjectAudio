@@ -121,3 +121,19 @@ if __name__ == "__main__":
     wave = mx._bw64(scene, 24, mx.TRACKS, mx.ROWS, mx.SAMPLES, adm_sxml._chunk(b"sxml", sxml))
     (directory / "matrix-controls.wav").write_bytes(wave)
     (directory / "matrix-controls.xml").write_bytes(mx.serial(mx.TRANSPORTS, scene=scene))
+
+    # Keep the six impulses isolated throughout the FIR's lookahead. AXML
+    # specifies the angle directly. The two-file SXML mix takes it from the host.
+    impulses = mx.SAMPLES[:6] + ((0,) * 6,) * (len(mx.SAMPLES) - 6)
+    scene = mx.document()
+    centre = scene.find(f"audioChannelFormat[@audioChannelFormatID='{mx.MATRIX[0]}']//coefficient[.='{mx.INPUTS[2]}']")
+    centre.set("phase", "135")
+    (directory / "matrix-fir.wav").write_bytes(mx._bw64(scene, 24, mx.TRACKS, mx.ROWS, impulses))
+    centre.attrib = dict(gain="0.5", phaseVar="-turn")
+    packet = mx.serial(mx.TRANSPORTS, scene=scene)
+    sxml = adm_sxml._sxml(24, False, False, False, None, [(len(impulses), packet)])
+    for name, tracks in mx.TRANSPORTS.items():
+        rows = tuple(k for k in mx.ROWS if k in tracks)
+        metadata = adm_sxml._chunk(b"sxml", sxml) if name == "TP_0001" else b""
+        wave = mx._bw64(scene, 24, tracks, rows, impulses, metadata)
+        (directory / f"matrix-fir-{name}.wav").write_bytes(wave)

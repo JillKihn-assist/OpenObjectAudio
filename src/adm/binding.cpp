@@ -158,6 +158,7 @@ class Compiler {
     allocation::Budget budget;
     SerialEncoders* serial;
     const std::optional<AdmMatrixVariables>& variables;
+    bool matrix_fir;
     std::size_t max_time_digits;
     std::map<std::string, const ChnaEntry*> rows;
     std::map<std::string, std::vector<const SourceProperty*>> properties;
@@ -777,7 +778,7 @@ class Compiler {
         const auto& inputs = expand(encoder ? encoder->id : links.input, path);
         const auto* outputs = encoding ? nullptr : &expand(links.output, path);
         auto compiled = matrix::compile(doc, properties, root, matrix_channels, inputs, outputs,
-                                        result.source.sample_rate, max_time_digits, variables, budget, path);
+                                        result.source.sample_rate, max_time_digits, variables, matrix_fir, budget, path);
         compiled.encoder = encoder;
         for (const auto& row : compiled.rows)
             result.matrix_block_count += row.blocks.size();
@@ -798,7 +799,7 @@ class Compiler {
             serial->tracks.emplace(uid, rows.at(uid)->track_index);
             return uid;
         };
-        if (encoder.end) {
+        if (encoder.end || matrix_fir) {
             charge(selected.path, origin(encoder.id), encoder.inputs.size() + decoder.inputs.size());
             auto& channels = entry->second.emplace<SerialEncoders::TimedInputs>();
             for (std::size_t i = 0; i < encoder.inputs.size(); ++i)
@@ -856,7 +857,9 @@ class Compiler {
                   const std::string& path) {
         const auto& row = pack.rows[item.slot];
         const auto* encoder = &slots == &pack.inputs ? nullptr : pack.encoder;
-        const auto* flattened = encoder && !encoder->end ? encoder : nullptr;
+        // A centred filter observes each stage's own edges and clock.
+        // Keep bus identities stable even when an SXML phase changes to zero.
+        const auto* flattened = encoder && !encoder->end && !matrix_fir ? encoder : nullptr;
         const auto context = path + "/" + item.pack_path.front() + "/" + *item.matrix_channel_id;
         item.signal = SignalId(result.source.channels + ++mixed_signals);
         item.matrix_terms.reserve(prepare_matrix_row(row, *item.matrix_channel_id, context, flattened));
@@ -881,6 +884,7 @@ class Compiler {
             term.coefficient_gain = coefficient.gain;
             term.start_coefficient_gain = coefficient.start_gain;
             term.delay_samples = *coefficient.delay_samples;
+            term.phase_degrees = coefficient.phase_degrees;
         };
         const auto append_bus = [&](std::size_t slot) {
             const auto& encoded = encoder->rows[slot];
@@ -932,7 +936,7 @@ class Compiler {
         }
         // A later serial frame can route a delayed bus that no current
         // decoder uses. Retain it once per instance after the first row's taps.
-        if (serial && encoder && encoder->end && item.slot == 0) {
+        if (serial && encoder && !flattened && item.slot == 0) {
             std::vector<bool> used(encoder->rows.size());
             for (const auto& output : pack.rows) {
                 charge(context, output.blocks.front().where, output.blocks.size() + output.term_count);
@@ -1273,9 +1277,9 @@ class Compiler {
   public:
     Compiler(std::shared_ptr<const ParsedDocument> source, PcmFormat pcm, BindingLimits limits,
              std::vector<std::string> complementary_objects, SerialEncoders* encoders_out,
-             const std::optional<AdmMatrixVariables>& matrix_variables)
+             const std::optional<AdmMatrixVariables>& matrix_variables, bool fir)
         : result{std::move(source), pcm}, doc(*result.document), budget{limits.max_work}, serial(encoders_out),
-          variables(matrix_variables), max_time_digits(limits.max_time_digits),
+          variables(matrix_variables), matrix_fir(fir), max_time_digits(limits.max_time_digits),
           requested_objects(std::move(complementary_objects)) {
         for (const auto& [id, e] : doc.elements) {
             if (!id.starts_with("AT_") && !id.starts_with("AS_"))
@@ -1380,7 +1384,8 @@ class Compiler {
 BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> document, const PcmFormat& pcm,
                                        std::optional<std::string> programme, const BindingLimits& limits,
                                        const std::vector<std::string>& complementary_objects, SerialEncoders* serial,
-                                       const std::optional<AdmMatrixVariables>& variables) {
-    return Compiler(std::move(document), pcm, limits, complementary_objects, serial, variables).run(std::move(programme));
+                                       const std::optional<AdmMatrixVariables>& variables, bool matrix_fir) {
+    return Compiler(std::move(document), pcm, limits, complementary_objects, serial, variables, matrix_fir)
+        .run(std::move(programme));
 }
 } // namespace ooa::adm_detail

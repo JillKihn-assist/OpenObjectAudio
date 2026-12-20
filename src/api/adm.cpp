@@ -139,6 +139,10 @@ ooa_status options_for(const ooa_adm_config* config, ooa::AdmReaderOptions& opti
     ooa_adm_config c{};
     auto status = input(config, c, sizeof(uint32_t));
     if (status != OOA_OK) return status;
+    if (c.required_flags & OOA_ADM_MATRIX_FIR) {
+        options.matrix_fir = true;
+        c.required_flags = (c.required_flags & ~OOA_ADM_MATRIX_FIR) | OOA_ADM_MATRIX_CONTROLS;
+    }
     status = matrix_options(c, options.matrix_variables);
     if (status != OOA_OK) return status;
     if (c.required_flags & OOA_ADM_SELECT_TRANSPORT) {
@@ -405,10 +409,10 @@ ooa_status OOA_CALL adm_serial_create(const ooa_adm_serial_config* config, ooa_a
         ooa_adm_serial_config c{};
         auto status = input(config, c, OOA_END_FIELD(ooa_adm_serial_config, channels));
         if (status != OOA_OK) return status;
+        if (c.required_flags & ~(OOA_ADM_MULTI_TRANSPORT | OOA_ADM_MATRIX_CONTROLS)) return OOA_UNSUPPORTED;
         ooa::AdmSerialOptions options;
         status = matrix_options(c, options.matrix_variables);
         if (status != OOA_OK) return status;
-        if (c.required_flags & ~OOA_ADM_MULTI_TRANSPORT) return OOA_UNSUPPORTED;
         if (c.required_flags & OOA_ADM_MULTI_TRANSPORT) {
             if (c.struct_size < OOA_END_FIELD(ooa_adm_serial_config, transport_count)) return OOA_ABI_MISMATCH;
             if (!c.transports || c.transport_count < 2) return OOA_INVALID_ARGUMENT;
@@ -692,7 +696,10 @@ ooa_status write_matrix_term(const std::vector<ooa::AdmMatrixTerm>& terms, uint6
         return OOA_ABI_MISMATCH;
     if (t.bus_index && out && out->struct_size < OOA_END_FIELD(ooa_adm_matrix_term_view, bus_index))
         return OOA_ABI_MISMATCH;
+    if (t.phase_degrees && out && out->struct_size < OOA_END_FIELD(ooa_adm_matrix_term_view, phase_degrees))
+        return OOA_ABI_MISMATCH;
     ooa_adm_matrix_term_view v{};
+    v.phase_degrees = t.phase_degrees;
     v.bus_index_known = t.bus_index.has_value();
     v.bus_index = t.bus_index.value_or(0);
     v.channel_id = t.channel_id.c_str();

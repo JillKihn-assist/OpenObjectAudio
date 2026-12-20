@@ -1074,6 +1074,7 @@ struct AdmSerialReader::Impl {
     // metadata state machine without reserving even one sample of PCM.
     std::optional<std::uint32_t> max_frames;
     std::optional<PcmFormat> file_format;
+    bool file_matrix_fir{};
     std::uint64_t xml_origin{};
     SerialDelivery::Replay replay = SerialDelivery::Replay::keep;
     bool can_prime{};
@@ -1190,7 +1191,7 @@ struct AdmSerialReader::Impl {
             try {
                 return compile_presentation(document, pcm, options.programme_id,
                                             {limits.max_binding_work, limits.max_time_digits}, complementary,
-                                            &current, options.matrix_variables);
+                                            &current, options.matrix_variables, file_matrix_fir);
             } catch (const BindingError& error) {
                 if (error.kind == BindingErrorKind::missing_track && (file_format || !options.transports.empty()) && state->transport &&
                     state->transport->multiple_interfaces)
@@ -1693,12 +1694,14 @@ std::unique_ptr<AdmSerialReader> AdmSerialReader::create(AdmSerialOptions option
 
 std::unique_ptr<AdmSerialReader> adm_detail::SerialDelivery::for_file(AdmSerialOptions options, PcmFormat format,
                                                                      std::span<const ChnaEntry> chna,
-                                                                     std::vector<std::string> complementary) {
+                                                                     std::vector<std::string> complementary,
+                                                                     bool matrix_fir) {
     options.sample_rate = format.sample_rate;
     options.channels = format.channels;
     // The file reader has validated the container format and limits.
     auto impl = std::make_unique<AdmSerialReader::Impl>(std::move(options));
     impl->file_format = format;
+    impl->file_matrix_fir = matrix_fir;
     impl->complementary = std::move(complementary);
     for (const auto& row : chna)
         if (!impl->file_tracks.emplace(key(row.uid), row).second)

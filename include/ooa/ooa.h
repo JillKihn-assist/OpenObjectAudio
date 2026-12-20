@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 58u
+#define OOA_ABI_MINOR 59u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1212,7 +1212,7 @@ typedef struct {
         max_container_chunks;
     uint32_t max_chna_slots, max_ds64_entries;
     uint64_t max_pcm_bytes_per_read;
-    uint64_t max_matrix_delay_bytes; /* ABI 1.55. Zero selects the default 16 MiB. */
+    uint64_t max_matrix_delay_bytes; /* Matrix history and FIR windows. Zero selects 16 MiB. */
 } ooa_adm_limits;
 /* ABI 1.58. Opt in to OOA's Matrix controls at file open or serial create.
    Values are decimal strings (linear gain, degrees, milliseconds). Names
@@ -1220,6 +1220,10 @@ typedef struct {
    Phase must be an integral multiple of 180 degrees. An empty table enables
    constant phase. The array and strings are borrowed only during the call. */
 #define OOA_ADM_MATRIX_CONTROLS UINT32_C(64)
+/* ABI 1.59. Seekable ADM files only. Enables Matrix controls and the
+   centred OOA Hilbert FIR, with lookahead on each applied matrix stage.
+   Positive phase advances a cosine. Output length and timestamps stay fixed. */
+#define OOA_ADM_MATRIX_FIR UINT32_C(128)
 typedef struct {
     const char *name, *value;
 } ooa_adm_matrix_variable;
@@ -1356,7 +1360,7 @@ typedef struct {
     uint64_t matrix_block_count; /* ABI 1.55. Zero for static rows and pre-applied PCM. */
     /* ABI 1.56. Linked encode pack for a decode matrix, otherwise NULL. */
     const char* matrix_encode_pack_id;
-    /* ABI 1.57. Timed encoding rows referenced by decoder terms. */
+    /* ABI 1.57. Encoding rows for timed or FIR chains, including retained SXML buses. */
     uint64_t matrix_bus_count;
 } ooa_adm_binding_view;
 /* ABI 1.56. Provenance of a raw input expanded through an encode matrix.
@@ -1378,11 +1382,14 @@ typedef struct {
        gain above is the combined target at the end of the ramp. */
     uint64_t delay_samples;
     double coefficient_gain, start_coefficient_gain;
-    /* ABI 1.56. Fields above describe the effective gain and summed delay. */
+    /* ABI 1.56. For flattened paths only, fields above combine gains and delays. */
     ooa_adm_matrix_encoding encoding;
     /* ABI 1.57. When set, the input is a bus in the same binding. */
     uint32_t bus_index_known;
     uint64_t bus_index;
+    /* ABI 1.59. Residual degrees in [-90, 90]. The gain endpoints already
+       include any polarity inversion. Zero requires no quadrature signal. */
+    double phase_degrees;
 } ooa_adm_matrix_term_view;
 typedef struct {
     OOA_OUT_HEADER;

@@ -23,6 +23,34 @@ struct DelaySource {
 };
 // Leaf object, decoder pack and instance, encoder pack, encoded channel.
 using BusKey = std::tuple<std::string, std::string, std::size_t, std::string, std::string>;
+
+// Seekable files can supply both sides of a centred phase filter. Physical
+// tracks and encoded buses advance on separate clocks, ahead of delivery.
+class MatrixFir {
+    template<class T> struct Window {
+        std::uint64_t past{};
+        std::vector<T> samples;
+        bool written{};
+    };
+    std::map<std::uint32_t, Window<float>> inputs_;
+    std::map<BusKey, Window<double>> buses_;
+    std::vector<double> kernel_;
+    std::uint64_t frames_{};
+    std::uint32_t radius_{};
+    void stage(const auto& row, std::int64_t start, std::uint32_t count,
+               auto&& lookup, auto&& store) const;
+public:
+    struct Reach { std::uint64_t past{}, future{}; };
+    Reach raw, encoded;
+    void include(const AdmMetadata& metadata);
+    bool active() const noexcept { return radius_ != 0; }
+    bool has_buses() const noexcept { return !buses_.empty(); }
+    std::uint32_t prepare(std::size_t budget, std::uint32_t capacity, std::uint64_t frames);
+    void push(std::span<const PcmBlock> pcm, std::uint64_t start, std::uint32_t count);
+    void encode(const AdmMetadata& snapshot, std::int64_t start, std::uint32_t count);
+    void mix(std::span<float> samples, std::int64_t start, const AdmElementSource& source) const;
+};
+
 struct DelayPlan {
     std::map<DelayKey, DelaySource> inputs;
     std::map<BusKey, std::uint64_t> buses;
@@ -69,6 +97,6 @@ public:
 using SignalBindings = std::map<SignalId, std::size_t>;
 SignalBindings index_bindings(const AdmMetadata& metadata);
 void read_planes(SceneFrameData& data, const SignalBindings& bindings, const AdmMetadata& metadata,
-                 std::span<const PcmBlock> inputs, const MatrixHistory& history);
+                 std::span<const PcmBlock> inputs, const MatrixHistory& history, const MatrixFir* fir = nullptr);
 
 } // namespace ooa::adm_detail
