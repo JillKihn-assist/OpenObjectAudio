@@ -2,7 +2,7 @@
 
 BW64 读取器使用 [zlib 1.4](https://zlib.net/) 解压 gzip 封装的 XML。上游作者为 Jean-loup Gailly 和 Mark Adler，源码使用 [Zlib 许可](https://zlib.net/zlib_license.html)。配方保留原始源码和许可，使用上游 CMake 的静态目标及 `z_` 符号前缀。
 
-[pinned.json](pinned.json) 记录官方源码归档与 SHA-256。也可从[上游历史归档](https://zlib.net/fossils/zlib-1.4.tar.gz) 获取相同的文件。准备好归档后，使用 CMake 3.20+ 和 C 编译器离线构建。
+[pinned.json](pinned.json) 记录[上游 1.4 发布页](https://github.com/madler/zlib/releases/tag/v1.4)的源码归档与 SHA-256。也可从[上游历史归档](https://zlib.net/fossils/zlib-1.4.tar.gz) 获取相同的文件。准备好归档后，使用 CMake 3.20+ 和 C 编译器离线构建。
 
 ```sh
 cmake -S third_party/zlib -B build/zlib -DCMAKE_BUILD_TYPE=Release \
