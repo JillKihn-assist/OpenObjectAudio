@@ -14,6 +14,8 @@ option(OOA_BUILD_JOC_SIGNAL "Build JOC signal reconstruction when KISS FFT is av
 set(OOA_LIBEAR_PREFIX "" CACHE PATH "Prefix built by tools/build_libear.py")
 set(OOA_DTS_CORE_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_dts_tables.py")
 set(OOA_DTS_ACE_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_dts_ace.py")
+set(OOA_AC4_ASF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_ac4_asf.py")
+set(OOA_AC4_ASF_ARCHIVE "" CACHE FILEPATH "Local TS 103 190-1 archive for independent ASF codebook tests")
 set(OOA_ETSI_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_tables.py")
 set(OOA_ETSI_ISF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_isf_tables.py")
 set(OOA_ETSI_ISF_ARCHIVE "" CACHE FILEPATH "Local TS 103 190-2 archive for independent ISF table tests")
@@ -30,7 +32,8 @@ set(OOA_ZLIB_PREFIX "" CACHE PATH "Private zlib prefix built by third_party/zlib
 
 include(third_party/OOAReleasePaths.cmake)
 ooa_release_paths(${OOA_FFMPEG_PREFIX} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
-    ${OOA_DTS_CORE_TABLES_DIR} ${OOA_DTS_ACE_TABLES_DIR} ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
+    ${OOA_DTS_CORE_TABLES_DIR} ${OOA_DTS_ACE_TABLES_DIR} ${OOA_AC4_ASF_TABLES_DIR}
+    ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
     ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX} ${OOA_ZLIB_PREFIX})
 if(APPLE)
     # Mach-O debug maps record the linker's absolute object and archive paths.

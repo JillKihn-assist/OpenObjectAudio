@@ -30,6 +30,33 @@ if(TARGET ooa_container_io)
     target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_CODED_TRACK)
 endif()
 
+if(OOA_AC4_ASF_TABLES_DIR)
+    if(NOT OOA_KISSFFT_PREFIX)
+        message(FATAL_ERROR "AC-4 ASF synthesis requires OOA_KISSFFT_PREFIX")
+    endif()
+    set(asf_pin "${PROJECT_SOURCE_DIR}/third_party/etsi/ac4-asf-pinned.json")
+    set(asf_header "${OOA_AC4_ASF_TABLES_DIR}/ooa_ac4_asf.hpp")
+    set(asf_receipt "${OOA_AC4_ASF_TABLES_DIR}/ooa-ac4-asf.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${asf_pin}" "${asf_header}" "${asf_receipt}")
+    file(READ "${asf_pin}" asf_reference)
+    file(READ "${asf_receipt}" asf_record)
+    string(JSON asf_expected GET "${asf_reference}" header_sha256)
+    string(JSON asf_archive GET "${asf_reference}" archive_sha256)
+    string(JSON asf_actual_archive GET "${asf_record}" archive_sha256)
+    string(JSON asf_recorded GET "${asf_record}" output_sha256 ooa_ac4_asf.hpp)
+    file(SHA256 "${asf_header}" asf_actual)
+    if(NOT asf_actual STREQUAL asf_expected OR NOT asf_recorded STREQUAL asf_actual OR NOT asf_archive STREQUAL asf_actual_archive)
+        message(FATAL_ERROR "Regenerate AC-4 ASF tables from ETSI TS 103 190-1 with tools/extract_ac4_asf.py")
+    endif()
+    ooa_stream_module(ac4_asf src/ac4/asf.cpp src/ac4/synthesis.cpp src/ac4/mono_decoder.cpp)
+    target_include_directories(ooa_ac4_asf PRIVATE "${OOA_AC4_ASF_TABLES_DIR}")
+    target_link_libraries(ooa_ac4_asf PRIVATE kissfft::kissfft-double)
+    target_link_libraries(ooa_streams PRIVATE ooa_ac4_asf)
+    target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_AC4_ASF)
+    install(FILES "${asf_receipt}" DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/ac4-asf"
+        COMPONENT stream-tools EXCLUDE_FROM_ALL)
+endif()
+
 if(OOA_DTS_ACE_TABLES_DIR)
     if(NOT OOA_KISSFFT_PREFIX)
         message(FATAL_ERROR "DTS ACE synthesis requires OOA_KISSFFT_PREFIX")
@@ -57,6 +84,8 @@ if(OOA_DTS_ACE_TABLES_DIR)
     target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_DTS_ACE)
     install(FILES "${ace_receipt}" DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/dts-ace"
         COMPONENT stream-tools EXCLUDE_FROM_ALL)
+endif()
+if(TARGET ooa_dts_ace OR TARGET ooa_ac4_asf)
     install(DIRECTORY "${OOA_KISSFFT_PREFIX}/share/licenses/kissfft/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/kissfft" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
@@ -214,7 +243,7 @@ install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${ooa_stream_docs}"
     COMPONENT stream-tools EXCLUDE_FROM_ALL)
 install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-objects.md
     docs/formats/ac4.md docs/formats/ac4-mp4.md docs/formats/mpegh.md docs/formats/mpegh-mp4.md
-    docs/formats/mpegh-earcon.md docs/formats/hdmi.md
+    docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/hdmi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 if(TARGET ooa_container_io OR TARGET ooa_dts_decoder)
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
@@ -285,6 +314,21 @@ if(BUILD_TESTING)
             $<TARGET_FILE:ooa_dts_host_fixture> NativeCore)
     endif()
     ooa_stream_test(ac4_probe ooa_ac4)
+    if(TARGET ooa_ac4_asf)
+        ooa_stream_test(ac4_asf ooa_ac4_asf)
+        ooa_stream_test(ac4_synthesis ooa_ac4_asf)
+        add_test(NAME ooa.ac4_mono_cli COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_mono_cli.py" $<TARGET_FILE:ooa_streams>)
+        if(OOA_AC4_ASF_ARCHIVE)
+            set(asf_args --cxx "${CMAKE_CXX_COMPILER}")
+            if(OOA_ENABLE_SANITIZERS)
+                list(APPEND asf_args --sanitizers)
+            endif()
+            add_test(NAME ooa.ac4_asf_tables COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_asf_tables.py"
+                "${OOA_AC4_ASF_ARCHIVE}" "${OOA_AC4_ASF_TABLES_DIR}" ${asf_args})
+        endif()
+    endif()
     ooa_stream_test(mhas_probe ooa_mhas)
     ooa_stream_test(mpegh_earcon ooa_mhas)
     foreach(suite IN ITEMS iec61937 truehd_mat dts_hd_burst)

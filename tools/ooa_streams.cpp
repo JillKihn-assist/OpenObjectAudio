@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "stream_inspection.hpp"
 #include "../src/ac4/mp4.hpp"
+#ifdef OOA_HAVE_AC4_ASF
+#include "../src/ac4/mono_decoder.hpp"
+#endif
 #include "../src/mpegh/mp4.hpp"
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
@@ -849,16 +852,22 @@ auto assemble_ac4(Ac4Assembler& assembler, const Ac4Inspection& info, Bytes data
     return std::move(result.completed);
 }
 
-void inspect_ac4_track(const ac4::Mp4Track& track, const ac4::ReadAt& read, bool detailed) {
+void visit_ac4_samples(const ac4::Mp4Track& track, const ac4::ReadAt& read, bool detailed, auto consume) {
     std::vector<std::uint8_t> data;
-    std::uint64_t offset{};
-    ac4::FrameClock clock;
-    mp4::AudioClock media;
-    Ac4Assembler assembler;
     for (const auto& sample : track.samples) {
         Ac4Inspection info;
         const auto result = ac4::read_sample(track, sample, read, data, info, detailed);
         if (result.status != ac4::Mp4Result::Status::ok) fail(result.error_offset, result.message);
+        consume(sample, info, data);
+    }
+}
+
+void inspect_ac4_track(const ac4::Mp4Track& track, const ac4::ReadAt& read, bool detailed) {
+    std::uint64_t offset{};
+    ac4::FrameClock clock;
+    mp4::AudioClock media;
+    Ac4Assembler assembler;
+    visit_ac4_samples(track, read, detailed, [&](const auto& sample, const Ac4Inspection& info, Bytes data) {
         std::vector<Ac4Assembled> completed;
         if (detailed) completed = assemble_ac4(assembler, info, data, offset, sample.offset);
         sample_header(sample, offset, track.timescale);
@@ -867,7 +876,7 @@ void inspect_ac4_track(const ac4::Mp4Track& track, const ac4::ReadAt& read, bool
         if (detailed) streams::directory(info, completed);
         std::cout << R"(,"bytes":)" << data.size() << "}\n";
         offset += data.size();
-    }
+    });
     if (const auto error = assembler.finish(); !error.empty()) {
         const auto& last = track.samples.back();
         fail(last.offset + last.size, error);
@@ -943,7 +952,7 @@ void inspect_mpegh_track(const mpegh::Mp4Track& track, const mpegh::ReadAt& read
     }
 }
 
-void inspect_movie(const char* path, unsigned stream, bool detailed, auto index, auto matches, auto inspect_track) {
+void visit_movie(const char* path, unsigned stream, bool detailed, auto index, auto matches, auto visit_track) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto size = file.tellg();
     if (size < 0) throw std::runtime_error("cannot open input");
@@ -956,7 +965,7 @@ void inspect_movie(const char* path, unsigned stream, bool detailed, auto index,
     for (const auto& track : movie.tracks) {
         if (track.index != stream) continue;
         if (track.samples.empty()) throw std::runtime_error("empty audio track");
-        inspect_track(track, read, detailed);
+        visit_track(track, read, detailed);
         return;
     }
     for (const auto& entry : movie.all_tracks)
@@ -1196,6 +1205,41 @@ void write_pcm(std::FILE* output, std::span<float> samples) {
     static_assert(sizeof(float) == 4);
     write_little_endian(output, samples);
 }
+
+#ifdef OOA_HAVE_AC4_ASF
+void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output,
+                std::uint64_t preroll, std::ostream& summary) {
+    ac4::MonoDecoder decoder;
+    std::array<float, ac4::MonoDecoder::samples> pcm;
+    std::uint64_t units{};
+    const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset) {
+        if (const auto error = decoder.decode(info, data, pcm); !error.empty()) fail(offset, error);
+        if (units++ >= preroll) write_pcm(output, pcm);
+    };
+    if (stream) {
+        visit_movie(path, *stream, true, ac4::read_mp4, &ac4::Mp4Summary::ac4,
+                    [&](const ac4::Mp4Track& track, const ac4::ReadAt& read, bool detailed) {
+            auto next_time = track.samples.front().decode_time;
+            visit_ac4_samples(track, read, detailed, [&](const auto& sample, const auto& info, Bytes data) {
+                if (sample.decode_time != next_time) fail(sample.offset, "discontinuous AC-4 decode time");
+                consume(info, data, sample.offset);
+                next_time += sample.duration;
+            });
+        });
+    } else {
+        Input input(path, "ac4", {});
+        while (input.next()) {
+            const auto info = input.parse(inspect_ac4_frame);
+            consume(info, input.view().first(info.consumed_bytes), input.offset);
+            input.advance(info.consumed_bytes);
+        }
+    }
+    if (units <= preroll) throw std::runtime_error("preroll leaves no audio to decode");
+    summary << R"({"profile":"ac4_mono_asf","stage":"imdct","channels":1,"speaker":"C","sample_rate":)"
+            << decoder.sample_rate() << R"(,"preroll":)" << preroll << R"(,"access_units":)" << units - preroll
+            << R"(,"frames":)" << (units - preroll) * pcm.size() << "}\n";
+}
+#endif
 
 // A raw file has one channel layout. Inspection can describe successive
 // mono and stereo sequences even when a single s16le file cannot hold both.
@@ -1529,6 +1573,10 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd INPUT\n"
     "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
+#ifdef OOA_HAVE_AC4_ASF
+    "ooa_streams decode ac4-asf INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK]\n"
+    "    Part 1 mono, fixed long windows, rate index 13. IMDCT output before metadata processing.\n"
+#endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
     "ooa_streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
@@ -1641,7 +1689,12 @@ int main(int argc, char** argv) {
 #else
     constexpr bool ace = false;
 #endif
-    const bool decoding = action == "decode" && (dca || native_core || express || ace || format == "dts-xll");
+#ifdef OOA_HAVE_AC4_ASF
+    const bool asf = action == "decode" && format == "ac4-asf";
+#else
+    constexpr bool asf = false;
+#endif
+    const bool decoding = asf || (action == "decode" && (dca || native_core || express || ace || format == "dts-xll"));
     std::optional<std::uint64_t> preroll;
     const bool pack_uhd = packing && format == "dts-uhd";
     const bool pack_core = packing && format == "dts-compatible";
@@ -1672,7 +1725,7 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_CODED_TRACK
     const bool coded_track = format != "dts-uhd" || packing;
 #else
-    const bool coded_track = (ace && !packing) || pack_uhd || ac4_movie || mpegh_movie;
+    const bool coded_track = asf || (ace && !packing) || pack_uhd || ac4_movie || mpegh_movie;
 #endif
     for (int i = first_option; i < argc; i += 2) {
         if (inspecting && format == "dts-uhd-objects" && !presentation &&
@@ -1793,11 +1846,20 @@ int main(int argc, char** argv) {
     }
     std::FILE* output{};
     try {
+        std::ostringstream summary;
+        if (!inspecting) {
+            output = std::fopen(argv[4], "wbx");
+            if (!output) throw std::runtime_error("expected a new writable output file");
+        }
         if (ac4_movie && stream) {
-            inspect_movie(argv[3], *stream, format == "ac4-toc", ac4::read_mp4, &ac4::Mp4Summary::ac4, inspect_ac4_track);
+            visit_movie(argv[3], *stream, format == "ac4-toc", ac4::read_mp4, &ac4::Mp4Summary::ac4, inspect_ac4_track);
         } else if (mpegh_movie && stream) {
-            inspect_movie(argv[3], *stream, format == "mpegh", mpegh::read_mp4, &mpegh::Mp4Summary::mpegh,
-                          inspect_mpegh_track);
+            visit_movie(argv[3], *stream, format == "mpegh", mpegh::read_mp4, &mpegh::Mp4Summary::mpegh,
+                        inspect_mpegh_track);
+#ifdef OOA_HAVE_AC4_ASF
+        } else if (asf) {
+            decode_asf(argv[3], stream, output, preroll.value_or(0), summary);
+#endif
         } else if (inspecting) {
             Input input(argv[3], format, stream);
 #ifdef OOA_HAVE_DTS_ACE
@@ -1811,9 +1873,6 @@ int main(int argc, char** argv) {
             else inspect(input, format);
         } else {
             Input input(argv[3], decoding && !ace ? "dts" : format, stream);
-            output = std::fopen(argv[4], "wbx");
-            if (!output) throw std::runtime_error("expected a new writable output file");
-            std::ostringstream summary;
             if (extracting) earcons(input, output, summary);
             else if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd, presentation);
 #ifdef OOA_HAVE_DTS_ACE
@@ -1841,6 +1900,8 @@ int main(int argc, char** argv) {
             }
 #endif
             else decode(input, output, dts::XllBedDecoder{presentation}, preroll, summary, "native_xll_bed");
+        }
+        if (output) {
             const int error = std::fclose(output);
             output = nullptr;
             if (error) {

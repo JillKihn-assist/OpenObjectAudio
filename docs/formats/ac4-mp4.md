@@ -5,7 +5,7 @@ ooa_streams inspect ac4 movie.mp4 --coded-stream 1
 ooa_streams inspect ac4-toc movie.mp4 --coded-stream 1
 ```
 
-`--coded-stream` 按 `moov` 中所有 `trak` 的顺序从 0 编号，示例选择第二条轨。第一条命令检查各帧的 TOC 前缀，第二条还解析呈现、组和子流目录。两者都按编码顺序逐样本输出 JSONL，保留播放编辑列表可能裁掉的样本。能力范围止于元数据检查，PCM 解码、对象绑定和渲染另行验证。
+`--coded-stream` 按 `moov` 中所有 `trak` 的顺序从 0 编号，示例选择第二条轨。第一条命令检查各帧的 TOC 前缀，第二条还解析呈现、组和子流目录。两者都按编码顺序逐样本输出 JSONL，保留播放编辑列表可能裁掉的样本。以上两条命令用于元数据检查。[单声道 ASF 解码](ac4.md#单声道-asf-解码)另有命令，采用相同的轨道选择和样本边界。
 
 ## 样本位置与时间
 
