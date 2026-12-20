@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（OOA）为播放器、音频工具和研究应用提供对象音频处理库 `libooa`。宿主可以读取每条源信号的 PCM、声道或对象身份、空间位置和增益变化，也可以将场景渲染到扬声器或耳机。音频设备、播放队列和用户界面由宿主管理。
 
-**0.2.0 开发预览 · C ABI 1.67 · C++20**
+**0.2.0 开发预览 · C ABI 1.68 · C++20**
 
 [支持矩阵](docs/SUPPORT.md) · [构建 SDK](docs/SDK_BUILD.md) · [C 接口与 CLI](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [宿主示例](examples/README.md)
 
@@ -46,7 +46,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | [ADM / BW64](docs/formats/adm-bw64.md) | 节目与轨道选择、极坐标和 [Cartesian 对象与 DirectSpeakers](docs/formats/adm-bw64.md#cartesian-坐标)、直接矩阵及[双级时变矩阵链](docs/formats/adm-bw64.md#编码与解码矩阵链)、[矩阵变量和极性](docs/formats/adm-bw64.md#矩阵变量和极性)、[离线相移](docs/formats/adm-bw64.md#文件矩阵相移)、静态 HOA 与[近场补偿](docs/rendering.md#hoa-近场补偿)、分数采样时序、随机读取 | C、Python 和 CLI 读取 AXML、BXML 与 SXML。实验性 C++ SDK 另提供 AXML 写出 |
 | [S-ADM](docs/formats/adm-bw64.md#s-adm-帧序列) | 逐帧接收 XML 和交错 PCM，支持局部时间、分段、增量更新、断流重同步与[直播矩阵相移](docs/formats/adm-bw64.md#直播矩阵相移) | [帧接口](docs/HOST_API.md#s-adm-的-c-接口)由宿主交付数据。[文件接口](docs/formats/adm-bw64.md#bxml-与-sxml)支持连续节目、gzip、传输映射、[多接口同步输入](docs/formats/adm-bw64.md#多接口同步输入)和样本定位 |
 | [IAMF / OAR](docs/formats/iamf-oar.md) | 选择混音呈现，解码 LPCM、Opus、FLAC、AAC-LC，交付元素 PCM 或渲染扬声器、双耳输出 | 原始 IAMF 和 MP4 可用。支持[单层 9.1.6 扩展布局](docs/formats/iamf-oar.md#扩展扬声器布局)的场景绑定与渲染 |
-| [AC-4](docs/formats/ac4.md) | `ooa_streams inspect ac4-toc` 展开呈现和对象声明，重组高帧率音频分片 | 裸流及 [MP4 / fMP4](docs/formats/ac4-mp4.md)。[SIMPLE/ASF](docs/formats/ac4.md#simpleasf-解码) 支持单声道、立体声、5.0、5.1 及[六种 7.0、7.1 布局](docs/formats/ac4.md#70-与-71)。文件工具可按[电影时间轴](docs/formats/ac4-mp4.md#按电影时间轴导出)裁剪。[直接动态对象](docs/formats/ac4.md#直接编码的动态对象)支持 1、2、3、5 路信号、[OAMD 绑定](docs/formats/ac4-oamd.md)和 [OOA 扬声器渲染](docs/formats/ac4-scene.md)。[A-JOC](docs/formats/ac4-ajoc.md)提供静态 5.0/5.1 下混，可按干湿声矩阵重构 1–17 路全频动态对象和可选的 LFE 信号，并绑定内嵌 OAMD。[C 接口](docs/HOST_API.md#ac-4-的-c-接口)、Python 与码流工具交付增益处理前的 PCM |
+| [AC-4](docs/formats/ac4.md) | `ooa_streams inspect ac4-toc` 展开呈现和对象声明，重组高帧率音频分片 | 裸流及 [MP4 / fMP4](docs/formats/ac4-mp4.md)。[SIMPLE/ASF](docs/formats/ac4.md#simpleasf-解码) 支持单声道、立体声、5.0、5.1 及[六种 7.0、7.1 布局](docs/formats/ac4.md#70-与-71)。文件工具可按[电影时间轴](docs/formats/ac4-mp4.md#按电影时间轴导出)裁剪。[直接动态对象](docs/formats/ac4.md#直接编码的动态对象)支持 1、2、3、5 路信号、[OAMD 绑定](docs/formats/ac4-oamd.md)和 [OOA 扬声器渲染](docs/formats/ac4-scene.md)。[A-JOC](docs/formats/ac4-ajoc.md)提供静态 5.0/5.1 下混，在[帧率索引 0–13](docs/formats/ac4-ajoc.md#qmf-时钟与边界)上按干湿声矩阵重构 1–17 路全频动态对象和可选的 LFE 信号，并绑定内嵌 OAMD。[C 接口](docs/HOST_API.md#ac-4-的-c-接口)、Python 与码流工具交付增益处理前的 PCM |
 | [MPEG-H MHAS](docs/formats/mpegh.md) | `ooa_streams inspect mpegh` 关联配置、场景、裁剪和预卷，支持 [mhm1 和 mha1 轨](docs/formats/mpegh-mp4.md)。[提取提示音 PCM](docs/formats/mpegh-earcon.md) | [主节目解码](docs/formats/mpegh-main.md)经 C、Python 和 `ooa_streams decode mpegh-fd` 输出 48 kHz 立体声。支持 LC 频域的正弦窗、KBD 窗、长短切换、时域噪声整形（TNS）、M/S、相依帧与随机访问点预卷。提示音限裸流标签 2049。对象与 HOA 重构待实现 |
 
 不同渲染路径支持的布局不同，最高可达 9.1.6。查看[渲染规则](docs/rendering.md)、[原生房间模型](docs/rendering-oamd.md)和 [OOA 房间模型](docs/rendering-ooa-room.md)了解扬声器身份、坐标与增益语义。商业编码器互通和厂商渲染一致性按格式单独记录。
@@ -86,7 +86,7 @@ Moonwake 是首个集成客户端。OOA 独立维护源码、接口、测试与�
 
 [DTS-UHD 多突发](docs/TRANSPORT_API.md#dts-uhd-多突发)提供实验性离线封装。工具可从裸流、普通 MP4 或分片 MP4 读取压缩帧，每帧拆为 1、2、4 或 8 个突发。接收机互通待验证。
 
-[DTS-UHD 接收对照](docs/TRANSPORT_API.md#dts-uhd-的-iec-软件接收)中，通用 IEC 解析器能提取分片。选择 `--uhd-payload fefe` 后，Amlogic 扫描器也能提取音频块。跨突发重组由测试程序完成。
+[DTS-UHD 接收对照](docs/TRANSPORT_API.md#dts-uhd-的-iec-软件接收)中，通用 IEC 解析器能提取分片。选择 `--uhd-payload fefe` 后，Amlogic 扫描器也能提取音频块。[Media3](docs/TRANSPORT_API.md#连续-fefe-输入与时钟)能从这些分片还原 Profile 2 音频帧，时间戳由接收适配器按每帧首片提供。
 
 [`ooa_hdmi`](docs/formats/hdmi.md) 提供离线载波检查、macOS Core Audio 和 Windows WASAPI 格式查询。已协商的 macOS HDMI 或 DisplayPort 路由可显式接入 [Core Audio 输出适配器](docs/formats/hdmi.md#macos-iec-输出适配器)，交付 AC-3 或实验性的 E-AC-3、TrueHD MAT 1.0。[Windows 独占输出适配器](docs/formats/wasapi.md)支持五类载波。回调、按包交付和中断恢复通过模拟端点验证。设备协商、实际直通和接收端解码仍需硬件验收。实时 PCM 转 MAT 2.0 编码尚未提供。
 
