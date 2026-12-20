@@ -46,7 +46,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | [ADM / BW64](docs/formats/adm-bw64.md) | 节目与轨道选择、极坐标和 [Cartesian 对象与 DirectSpeakers](docs/formats/adm-bw64.md#cartesian-坐标)、直接矩阵及[双级时变矩阵链](docs/formats/adm-bw64.md#编码与解码矩阵链)、[矩阵变量和极性](docs/formats/adm-bw64.md#矩阵变量和极性)、[离线相移](docs/formats/adm-bw64.md#文件矩阵相移)、静态 HOA 与[近场补偿](docs/rendering.md#hoa-近场补偿)、分数采样时序、随机读取 | C、Python 和 CLI 读取 AXML、BXML 与 SXML。实验性 C++ SDK 另提供 AXML 写出 |
 | [S-ADM](docs/formats/adm-bw64.md#s-adm-帧序列) | 逐帧接收 XML 和交错 PCM，支持局部时间、分段、增量更新、断流重同步与[直播矩阵相移](docs/formats/adm-bw64.md#直播矩阵相移) | [帧接口](docs/HOST_API.md#s-adm-的-c-接口)由宿主交付数据。[文件接口](docs/formats/adm-bw64.md#bxml-与-sxml)支持连续节目、gzip、传输映射、[多接口同步输入](docs/formats/adm-bw64.md#多接口同步输入)和样本定位 |
 | [IAMF / OAR](docs/formats/iamf-oar.md) | 选择混音呈现，解码 LPCM、Opus、FLAC、AAC-LC，交付元素 PCM 或渲染扬声器、双耳输出 | 原始 IAMF 和 MP4 可用。支持[单层 9.1.6 扩展布局](docs/formats/iamf-oar.md#扩展扬声器布局)的场景绑定与渲染 |
-| [AC-4](docs/formats/ac4.md) | `ooa_streams inspect ac4-toc` 展开呈现和对象声明，重组高帧率音频分片 | 裸流及 [MP4 / fMP4](docs/formats/ac4-mp4.md)。频谱解码和对象重构待实现 |
+| [AC-4](docs/formats/ac4.md) | `ooa_streams inspect ac4-toc` 展开呈现和对象声明，重组高帧率音频分片 | 裸流及 [MP4 / fMP4](docs/formats/ac4-mp4.md)。可选[单声道 ASF 解码](docs/formats/ac4.md#单声道-asf-解码)输出增益处理前的内部 PCM |
 | [MPEG-H MHAS](docs/formats/mpegh.md) | `ooa_streams inspect mpegh` 关联配置、场景、裁剪和预卷，支持 [mhm1 和 mha1 轨](docs/formats/mpegh-mp4.md)。[提取提示音 PCM](docs/formats/mpegh-earcon.md) | 提示音限裸流标签 2049。主节目压缩解码和渲染待实现 |
 
 不同渲染路径支持的布局不同，最高可达 9.1.6。查看[渲染规则](docs/rendering.md)、[原生房间模型](docs/rendering-oamd.md)和 [OOA 房间模型](docs/rendering-ooa-room.md)了解扬声器身份、坐标与增益语义。商业编码器互通和厂商渲染一致性按格式单独记录。
