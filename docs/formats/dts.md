@@ -182,6 +182,16 @@ ooa render film.mkv --stream 1 --dts-native-express-stereo --presentation 0 --ta
 
 [合成码流](../../tests/dts_express.py)给混音和原声道床分配不同频率，再与独立编码的立体声逐样本比较。八帧混音音调与 FFmpeg 9.1 独立进程的左右声道对照得到 42.82 至 43.36 dB 信噪比。[容器测试](../../tests/dts_express_container.py)覆盖 MKV 内的资产换序、普通及分片 MP4 的编辑与跳转。商业发行流待验证。
 
+### Express 跨帧音调和共享子带
+
+[独立进程对照](../../tests/dts_lbr_reference_extra.py)使用自写信号。8、12、16、22.05、24、32、44.1、48 kHz 各有两条 11 AU 序列，覆盖 5.0、5.1 或内嵌立体声。每条序列包含五种时间分辨率、主声道轮换、两帧包络尾部和一帧静音。16 条序列共 1,622,016 个声道样值。以 FFmpeg 9.1 输出为参考，帧长 1,024、2,048 和 4,096 时的最低逐声道信噪比分别为 31.19、37.66 和 44.44 dB。带内嵌立体声和仅含声床的两种写法，原声床输出逐位一致。
+
+另以 6 条流的 147,456 个值核对共享子带增益。32 kHz、四分之一带宽、8 个子带、两组相反平衡码的输入，在第 6 号子带出现分歧。OOA 从子带 2 开始每四带分组，FFmpeg 9.1 的输出符合从 2 kHz 分界处的子带 4 开始分组。左右声道在两实现间的信噪比分别为 −2.81 和 4.75 dB。用各自分组的脉冲增益和直接变换公式对照，OOA 高于 110 dB，FFmpeg 高于 40 dB。[TS 102 114 表 9-23](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=172)列出从子带 2 开始的字段读取顺序，合成时的分组语义仍需独立编码器或参考输出核实。
+
+```sh
+python3 -B tests/dts_lbr_reference_extra.py build/ooa_streams --ffmpeg ffmpeg
+```
+
 ### Express 节目选择
 
 `ooa_streams inspect dts` 在带静态字段的 AU 上列出 `presentations`。每个节目的 `asset_mask` 按资产 ID 编号，位 0 对应 `assets[].index=0`。例如掩码 2 选择 ID 1，即使它存放在第一项。节目和资产的语义见 [TS 102 114 第 7.5.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)。
