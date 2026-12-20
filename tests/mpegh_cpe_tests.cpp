@@ -278,6 +278,42 @@ void kbd_and_tns_history() {
     CHECK(pcm == cold);
 }
 
+// fixtures/mpegh_separate.py: one long and one short window in AU 8,
+// then the opposite transforms in AU 9 before a common transition.
+void separate_history() {
+    constexpr std::uint8_t au8[]{
+        0x92, 0xd2, 0x21, 0x40, 0x35, 0xf8, 0x53, 0x79, 0x9a, 0x3e, 0x8e, 0xf1, 0x57, 0x10, 0x80,
+        0x10, 0x0a, 0x28, 0x26, 0xad, 0xcd, 0xfa, 0xe0, 0x14, 0xfa, 0x48, 0xc5, 0xa0, 0x3f, 0xcc
+    };
+    constexpr std::uint8_t au9[]{
+        0x13, 0x94, 0xbd, 0xfc, 0x00, 0x05, 0xc6, 0x20, 0x1a, 0x8b, 0x7d, 0xe0, 0xe3, 0xdf, 0xff,
+        0xcd, 0xa8, 0xbf, 0xf8, 0xc3, 0x09, 0x73, 0x41, 0x2f, 0x9b, 0x94, 0x1e, 0x08, 0xff, 0xf7,
+        0x4b, 0x00, 0x29, 0xcb, 0xf6, 0xca, 0xa2, 0xc2, 0x80, 0x58, 0x89, 0xdf, 0x62, 0x69, 0xff,
+        0xfb, 0xd6, 0xde, 0x00
+    };
+    constexpr std::uint8_t au10[]{
+        0x0a, 0x14, 0x18, 0xa7, 0x00, 0xcb, 0xe3, 0xff, 0x29, 0x48, 0x00, 0x14, 0x5a, 0x2c, 0xb9,
+        0xc0
+    };
+    Cpe baseline, retry;
+    Pcm expected, pcm;
+    CHECK(baseline.decode(payload(au8), expected).empty());
+    CHECK(retry.decode(payload(au8), pcm).empty());
+    // Damage the second channel after consuming the entire first one.
+    // Neither the destination nor either lane's history may advance.
+    for (unsigned length : {298u, 320u, 383u}) {
+        auto partial = payload(au9);
+        CHECK(partial.limit(length));
+        CHECK(!retry.decode(partial, pcm, false).empty());
+        CHECK(pcm == expected);
+    }
+    for (auto au : {payload(au9), payload(au10)}) {
+        CHECK(baseline.decode(au, expected, false).empty());
+        CHECK(retry.decode(au, pcm, false).empty());
+        CHECK(pcm == expected);
+    }
+}
+
 void arithmetic_bounds() {
     // Eleven escapes, (8191, -8190), ARITH_STOP, empty right channel.
     constexpr std::uint8_t limit[]{
@@ -317,5 +353,6 @@ int main() {
     dependent_history();
     window_switching();
     kbd_and_tns_history();
+    separate_history();
     arithmetic_bounds();
 }

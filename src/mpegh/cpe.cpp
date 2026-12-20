@@ -49,15 +49,19 @@ bool short_tail(Sequence sequence) {
            sequence == Sequence::stop_start;
 }
 
-struct History {
+struct ChannelHistory {
     Sequence sequence{Sequence::initial};
     bool kbd{};
-    std::array<Context, 2> channel{};
+    Context context{};
 };
+using History = std::array<ChannelHistory, 2>;
 
 struct Windows {
     unsigned length;
     const std::uint16_t* offsets;
+    Sequence code;
+    bool kbd;
+    unsigned bands;
     unsigned groups{1};
     std::array<unsigned, 8> group{};
 };
@@ -210,9 +214,9 @@ struct Tns {
         }
     }
 
-    void apply(const Windows& windows, unsigned bands, Spectrum& spectrum) const {
+    void apply(const Windows& windows, Spectrum& spectrum) const {
         // Table 136 at 48 kHz. Even a common filter has a per-channel limit.
-        const auto limit = std::min(bands, windows.length == short_n ? 14u : 40u);
+        const auto limit = std::min(windows.bands, windows.length == short_n ? 14u : 40u);
         for (unsigned i = 0; i < count; ++i) {
             const auto& f = filters[i];
             if (!f.order) continue;
@@ -234,10 +238,10 @@ struct Tns {
     }
 };
 
-void channel(BitReader& bits, const Windows& windows, unsigned bands, bool independent, Tns* tns,
+void channel(BitReader& bits, const Windows& windows, int scale, bool independent, Tns* tns,
              std::span<const std::uint8_t> previous, std::span<std::uint8_t> current,
              Spectrum& spectrum) {
-    int scale = static_cast<int>(read(bits, 8));
+    const auto bands = windows.bands;
     if (read(bits, 1)) throw "unsupported MPEG-H LTPF"sv;
     if (!independent && windows.length == n && read(bits, 1)) throw "unsupported MPEG-H FDP"sv;
     if (read(bits, independent ? 2 : 1)) throw "unsupported MPEG-H alias symmetry"sv;
@@ -279,47 +283,63 @@ void channel(BitReader& bits, const Windows& windows, unsigned bands, bool indep
     if (read(bits, 1)) throw "unsupported MPEG-H FAC"sv;
 }
 
-void pair(BitReader bits, bool independent, const History& previous, History& current,
-          std::array<Spectrum, 2>& spectra) {
-    if (read(bits, 2)) throw "unsupported MPEG-H time-domain core"sv;
-    const bool tns_active = read(bits, 1);
-    if (!read(bits, 1)) throw "unsupported MPEG-H window configuration"sv;
-    // ISO/IEC 23003-3 Tables 93 and 138. Sequence 1 uses the previous
-    // right slope to distinguish LONG_START from STOP_START.
-    auto& sequence = current.sequence;
-    sequence = static_cast<Sequence>(read(bits, 2));
-    current.kbd = read(bits, 1);
-    if (sequence == Sequence::long_start && short_tail(previous.sequence)) sequence = Sequence::stop_start;
-    if (previous.sequence != Sequence::initial && short_tail(previous.sequence) != short_head(sequence))
-        throw "invalid MPEG-H window transition"sv;
+unsigned read_bands(BitReader& bits, bool shorts) {
+    const auto bands = read(bits, shorts ? 4 : 6);
+    if (bands > (shorts ? short_bands : long_bands)) throw "invalid MPEG-H max_sfb"sv;
+    return bands;
+}
 
-    const bool shorts = sequence == Sequence::eight_short;
-    Windows windows = shorts ? Windows{short_n, ff_swb_offset_128[3]} : Windows{n, ff_swb_offset_1024[3]};
-    const unsigned width = shorts ? 4 : 6;
-    const auto first = read(bits, width);
+Windows read_windows(BitReader& bits) {
+    const auto code = static_cast<Sequence>(read(bits, 2));
+    const bool kbd = read(bits, 1);
+    const bool shorts = code == Sequence::eight_short;
+    Windows windows{shorts ? short_n : n, shorts ? ff_swb_offset_128[3] : ff_swb_offset_1024[3],
+                    code, kbd, read_bands(bits, shorts)};
     if (shorts) {
         for (unsigned w = 1; w < 8; ++w) {
             if (!read(bits, 1)) ++windows.groups;
             windows.group[w] = windows.groups - 1;
         }
     }
-    const auto second = read(bits, 1) ? first : read(bits, width);
-    const auto bands = std::max(first, second);
-    if (bands > (shorts ? short_bands : long_bands)) throw "invalid MPEG-H max_sfb"sv;
-    const auto mode = read(bits, 2);
-    if (mode == 3) throw "unsupported MPEG-H complex stereo prediction"sv;
-    std::array<bool, max_group_bands> ms;
-    for (unsigned i = 0; i < windows.groups * bands; ++i)
-        ms[i] = mode == 2 || (mode == 1 && read(bits, 1));
+    return windows;
+}
+
+// ISO/IEC 23003-3 Tables 93 and 138. A common code describes the new
+// transform. Each channel still joins its own preceding slope.
+Sequence transition(Sequence previous, Sequence code) {
+    if (code == Sequence::long_start && short_tail(previous)) return Sequence::stop_start;
+    if (previous != Sequence::initial && short_tail(previous) != short_head(code))
+        throw "invalid MPEG-H window transition"sv;
+    return code;
+}
+
+void pair(BitReader bits, bool independent, const History& previous, History& current,
+          std::array<Spectrum, 2>& spectra) {
+    if (read(bits, 2)) throw "unsupported MPEG-H time-domain core"sv;
+    const bool tns_active = read(bits, 1);
+    const bool common_window = read(bits, 1);
+    std::array<Windows, 2> windows{};
+    std::array<bool, max_group_bands> ms{};
+    unsigned bands = 0;
+    if (common_window) {
+        windows[0] = read_windows(bits);
+        windows[1] = windows[0];
+        if (!read(bits, 1)) windows[1].bands = read_bands(bits, windows[0].length == short_n);
+        const auto mode = read(bits, 2);
+        if (mode == 3) throw "unsupported MPEG-H complex stereo prediction"sv;
+        if (mode) bands = std::max(windows[0].bands, windows[1].bands);
+        for (unsigned i = 0; i < windows[0].groups * bands; ++i)
+            ms[i] = mode == 2 || (mode == 1 && read(bits, 1));
+    }
     if (read(bits, 1)) throw "unsupported MPEG-H common LTPF"sv;
     std::array<Tns, 2> tns;
     std::array<bool, 2> separate{};
     bool tns_on_lr = false;
     if (tns_active) {
-        const bool common = read(bits, 1);
+        const bool common_tns = common_window && read(bits, 1);
         tns_on_lr = read(bits, 1);
-        if (common) {
-            tns[0].parse(bits, windows);
+        if (common_tns) {
+            tns[0].parse(bits, windows[0]);
             tns[1] = tns[0];
         } else if (read(bits, 1)) {
             separate.fill(true);
@@ -327,25 +347,38 @@ void pair(BitReader bits, bool independent, const History& previous, History& cu
             separate[read(bits, 1)] = true;
         }
     }
-    const auto prior_length = previous.sequence == Sequence::eight_short ? short_n : n;
-    for (unsigned ch = 0; ch < 2; ++ch)
-        channel(bits, windows, ch ? second : first, independent, separate[ch] ? &tns[ch] : nullptr,
-                std::span(previous.channel[ch]).first(prior_length / 2),
-                std::span(current.channel[ch]).first(windows.length / 2), spectra[ch]);
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        const auto gain = static_cast<int>(read(bits, 8));
+        if (!common_window) windows[ch] = read_windows(bits);
+        const auto& w = windows[ch];
+        current[ch].sequence = transition(previous[ch].sequence, w.code);
+        current[ch].kbd = w.kbd;
+        const auto prior_length = previous[ch].sequence == Sequence::eight_short ? short_n : n;
+        channel(bits, w, gain, independent, separate[ch] ? &tns[ch] : nullptr,
+                std::span(previous[ch].context).first(prior_length / 2),
+                std::span(current[ch].context).first(w.length / 2), spectra[ch]);
+    }
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
         throw "invalid MPEG-H frame padding"sv;
 
-    auto& [left, right] = spectra;
     const auto filter = [&] {
-        tns[0].apply(windows, first, left);
-        tns[1].apply(windows, second, right);
+        for (unsigned ch = 0; ch < 2; ++ch)
+            tns[ch].apply(windows[ch], spectra[ch]);
     };
+    // tns_on_lr orders filtering relative to M/S. With separate windows
+    // there is no stereo transform, so both orders apply each filter once.
+    if (!bands) {
+        if (tns_active) filter();
+        return;
+    }
     if (tns_active && !tns_on_lr) filter();
-    for (unsigned w = 0; w < n / windows.length; ++w) {
-        const unsigned base = w * windows.length;
+    auto& [left, right] = spectra;
+    const auto& win = windows[0];
+    for (unsigned w = 0; w < n / win.length; ++w) {
+        const unsigned base = w * win.length;
         for (unsigned band = 0; band < bands; ++band) {
-            if (!ms[windows.group[w] * bands + band]) continue;
-            for (unsigned k = base + windows.offsets[band]; k < base + windows.offsets[band + 1]; ++k) {
+            if (!ms[win.group[w] * bands + band]) continue;
+            for (unsigned k = base + win.offsets[band]; k < base + win.offsets[band + 1]; ++k) {
                 const double mid = left[k], side = right[k];
                 left[k] = mid + side;
                 right[k] = mid - side;
@@ -443,10 +476,10 @@ struct Cpe::State {
     std::array<Spectrum, 2> spectrum, overlap{};
     History history;
 
-    void synthesize(unsigned ch, const History& current, std::span<float, 2 * n> pcm) noexcept {
+    void synthesize(unsigned ch, const ChannelHistory& current, std::span<float, 2 * n> pcm) noexcept {
         // Only the first transform inherits the last AU's trailing shape.
         // On entry both slopes use the transmitted window_shape.
-        const bool head = history.sequence == Sequence::initial ? current.kbd : history.kbd;
+        const bool head = history[ch].sequence == Sequence::initial ? current.kbd : history[ch].kbd;
         const bool tail = current.kbd;
         std::array<double, 2 * n> block{};
         const auto sequence = current.sequence;
@@ -483,8 +516,8 @@ void Cpe::reset() noexcept {
 std::string_view Cpe::decode(BitReader bits, std::span<float, 2 * n> interleaved, bool independent) try {
     History current;
     pair(bits, independent, state_->history, current, state_->spectrum);
-    state_->synthesize(0, current, interleaved);
-    state_->synthesize(1, current, interleaved);
+    state_->synthesize(0, current[0], interleaved);
+    state_->synthesize(1, current[1], interleaved);
     state_->history = current;
     return {};
 } catch (std::string_view error) {

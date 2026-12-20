@@ -15,15 +15,23 @@ from mpegh_mp4 import CFG, SYNC, packet
 
 
 def project(au, left, right, end, common_ltpf=None):
-    # Offsets belong to the authored AUs. Keep the independence, M/S,
-    # TNS, scale factors, arithmetic resets, spectra, signs and FAC fields.
-    # Skip common_ltpf and the per-channel LTPF, FDP and alias fields.
-    # A dependent short AU has no FDP and inherits the previous alias bit.
+    # Offsets belong to the authored AUs. Keep window, stereo, TNS,
+    # scale factor, arithmetic reset, spectrum, sign and FAC bits.
     data = bits(au)
-    flags = 2 if data[0] == '0' and data[5:7] == '10' else 3
+    common = data[4] == '1'
     ltpf = left - 1 if common_ltpf is None else common_ltpf
-    shared = (data[:ltpf] + data[ltpf + 1:left + 8] + data[left + 8 + flags:right]
-              + data[right:right + 8] + data[right + 8 + flags:end])
+    shared = data[:ltpf] + data[ltpf + 1:left]
+    for gain, stop in ((left, right), (right, end)):
+        # With separate windows, each ICS follows its global gain.
+        offset = gain + 8
+        ics = 5 if common else offset
+        short = data[ics:ics + 2] == '10'
+        if not common:
+            offset += 14 if short else 9
+        # Skip LTPF, FDP and alias flags. A dependent short channel
+        # omits FDP and inherits the previous alias bit.
+        flags = 2 if data[0] == '0' and short else 3
+        shared += data[gain:offset] + data[offset + flags:stop]
     # Without decoding sign bits, the final FAC flag bounds the last code.
     return align_usac(shared, len(shared) - 1)
 
