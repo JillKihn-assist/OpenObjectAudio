@@ -274,6 +274,10 @@ if(BUILD_TESTING)
     target_compile_features(ooa_adm_transports_host PRIVATE c_std_11)
     set_target_properties(ooa_adm_transports_host PROPERTIES C_EXTENSIONS OFF)
     target_link_libraries(ooa_adm_transports_host PRIVATE ooa_shared)
+    add_executable(ooa_adm_multi_host tests/adm_multi_host.c)
+    target_compile_features(ooa_adm_multi_host PRIVATE c_std_11)
+    set_target_properties(ooa_adm_multi_host PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_adm_multi_host PRIVATE ooa_shared)
     add_executable(ooa_adm_c_api_tests tests/adm_c_api_tests.c)
     target_compile_features(ooa_adm_c_api_tests PRIVATE c_std_11)
     target_link_libraries(ooa_adm_c_api_tests PRIVATE ooa_shared)
@@ -289,11 +293,21 @@ if(BUILD_TESTING)
         set_tests_properties(ooa.adm_c_api_fixture PROPERTIES FIXTURES_SETUP adm_c_data)
         add_test(NAME ooa.adm_serial_host COMMAND ooa_adm_serial_host_tests)
         set(ooa_sxml_args --library "$<TARGET_FILE:ooa_shared>" --python-dir "${PROJECT_SOURCE_DIR}/python")
+        add_test(NAME ooa.adm_hoa COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/adm_hoa.py" ${ooa_sxml_args})
         if(TARGET ooa_zlib)
             list(APPEND ooa_sxml_args --gzip)
         endif()
         add_test(NAME ooa.adm_sxml_file COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/adm_sxml_file.py" ${ooa_sxml_args})
+        add_test(NAME ooa.adm_multi COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/adm_multi.py" ${ooa_sxml_args})
+        set(ooa_multi_dir "${PROJECT_BINARY_DIR}/adm-multi-inputs")
+        add_test(NAME ooa.adm_multi_inputs COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/fixtures/adm_multi.py" "${ooa_multi_dir}")
+        set_tests_properties(ooa.adm_multi_inputs PROPERTIES FIXTURES_SETUP adm_multi_inputs)
+        add_test(NAME ooa.adm_multi_host COMMAND ooa_adm_multi_host "${ooa_multi_dir}")
+        set_tests_properties(ooa.adm_multi_host PROPERTIES FIXTURES_REQUIRED adm_multi_inputs)
         add_test(NAME ooa.adm_sxml_fixture COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/fixtures/adm_sxml.py" "${PROJECT_BINARY_DIR}/adm-serial.wav"
             --multi "${PROJECT_BINARY_DIR}/adm-multi.wav")
@@ -322,6 +336,7 @@ if(BUILD_TESTING)
     else()
         add_test(NAME ooa.adm_serial_host_disabled COMMAND ooa_adm_serial_host_tests --disabled)
         add_test(NAME ooa.adm_transports_disabled COMMAND ooa_adm_transports_host --disabled)
+        add_test(NAME ooa.adm_multi_disabled COMMAND ooa_adm_multi_host --disabled)
         add_test(NAME ooa.adm_c_api_disabled COMMAND ooa_adm_c_api_tests "${adm_fixture_dir}" --disabled)
     endif()
     # frame_create for ADM DirectSpeakers and fractional polar endpoints; with the ADM
@@ -575,7 +590,7 @@ if(OOA_ENABLE_SANITIZERS)
             ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
             ooa_dts_hra_seek_tests ooa_dts_xll_buffer_host_tests ooa_dts_standalone_xll_host_tests
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
-            ooa_adm_serial_host_tests ooa_adm_transports_host
+            ooa_adm_serial_host_tests ooa_adm_transports_host ooa_adm_multi_host
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
             ooa_stream_lifetime_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_cli ooa_cli_fixture)

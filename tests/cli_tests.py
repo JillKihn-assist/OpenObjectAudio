@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 from fractions import Fraction
 from pathlib import Path
 import struct
@@ -261,6 +262,7 @@ class FileConsumerTests(unittest.TestCase):
     def test_adm_capabilities(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
         self.assertIs(caps["adm_transports"], caps["abi_minor"] >= 52 and caps["features"]["adm_read"])
+        self.assertIs(caps["adm_multi_transport"], caps["abi_minor"] >= 53 and caps["features"]["adm_read"])
 
     def test_dts_capabilities(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
@@ -2267,6 +2269,8 @@ class AdmFileTests(unittest.TestCase):
         cls.sxml = caps.get("adm_sxml", False)
         cls.gzip = caps.get("adm_xml_gzip", False)
         cls.transports = caps["adm_transports"]
+        cls.multi_transport = caps["adm_multi_transport"]
+        cls.hoa = caps["abi_minor"] >= 53
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -2562,6 +2566,155 @@ class AdmFileTests(unittest.TestCase):
         self.run_cli("transports", path, "--adm-transport", "TP_0001", code=2)
         path.write_bytes(pcm_wave(2, 4))
         self.run_cli("tracks", path, "--adm-transport", "TP_0001", code=2)
+
+    def adm_files(self, **options):
+        from fixtures.adm_multi import waves
+
+        paths = (self.work / "first.wav", self.work / "second = B.wav", self.work / "reference.wav")
+        for path, content in zip(paths, waves(**options)):
+            path.write_bytes(content)
+        return paths
+
+    def test_adm_inputs_bind_each_transport_to_its_local_track(self):
+        from fixtures.adm_multi import waves
+
+        def add_spare(xml):
+            if b"<transportTrackFormat " not in xml:
+                return xml
+            return xml.replace(b"</frameHeader>", b'<transportTrackFormat transportID="TP_0003">'
+                               b'<audioTrack trackID="1"/></transportTrackFormat></frameHeader>')
+
+        main, second, _ = self.adm_files(divided=True, compressed=self.gzip, second_track=2, edit_xml=add_spare)
+        # TP_0003 comes last in XML but before TP_0002 in physical file order.
+        spare = self.work / "spare.wav"
+        spare.write_bytes(waves(chna=False)[1])
+        args = (main, "--adm-transport", "tp_0001", "--adm-input", f"TP_0003={spare}", "--adm-input", f"TP_0002={second}")
+        if not self.multi_transport:
+            output = self.work / "rejected.wav"
+            for command in ("programmes", "tracks", "inspect", "render"):
+                options = ("--target", "5.1", "-o", output) if command == "render" else ()
+                refused = self.run_cli(command, *args, *options, code=1)
+                self.assertIn(b"ABI 1.53", refused.stderr)
+            self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+            return
+        programme, = self.rows("programmes", *args)
+        self.assertEqual((programme["id"], programme["readable"], programme["readable_frames"], programme["elements"]),
+                         ("APR_1001", True, 144, 2))
+        tracks = self.rows("tracks", *args)
+        self.assertEqual([(t["track"], t["transport_id"], t["transport_track"]) for t in tracks],
+                         [(1, "TP_0001", 1), (2, None, None), (3, None, None), (4, "TP_0002", 2)])
+        self.assertEqual(tracks[1]["bindings"] + tracks[2]["bindings"], [])
+        rows = self.rows("inspect", *args, "--adm-xml", "sxml", "--programme", "APR_1001")
+        self.assertEqual((rows[0]["xml_carrier"], rows[0]["channels"], rows[0]["transport_id"], rows[-1]["samples"]),
+                         ("sxml", 4, None, 144))
+        for bindings in ([b for t in tracks for b in t["bindings"]], [r for r in rows if r["type"] == "binding"]):
+            self.assertEqual(sorted((b["track_uid"], b["physical_track"], b["transport_id"], b["transport_track"])
+                                    for b in bindings),
+                             [("ATU_00000001", 1, "TP_0001", 1), ("ATU_00000002", 4, "TP_0002", 2)])
+
+    def test_adm_inputs_match_merged_axml_pcm(self):
+        self.require_renderer()
+        if not self.multi_transport:
+            self.skipTest("requires synchronised SXML input")
+        from fixtures.adm_multi import sample
+
+        main, second, reference = self.adm_files(chna=False)
+        args = (main, "--adm-transport", "TP_0001", "--adm-input", f"TP_0002={second}")
+        for target, channels in (("2.0", 2), ("5.1", 6), ("7.1", 8), ("5.1.4", 10)):
+            with self.subTest(target=target):
+                merged = self.work / f"merged-{target}.wav"
+                output = self.work / f"pair-{target}.wav"
+                self.run_cli("render", reference, "--target", target, "-o", merged)
+                self.run_cli("render", *args, "--target", target, "-o", output)
+                planes = wave_planes(output)
+                self.assertEqual((len(planes), len(planes[0])), (channels, 144))
+                self.assertEqual(planes, wave_planes(merged))
+                if target == "5.1":
+                    self.assertEqual(planes[:2], [[sample(t, i) for i in range(144)] for t in (1, 2)])
+
+    def test_adm_inputs_reject_conflicting_or_incomplete_mappings(self):
+        main, second, _ = self.adm_files()
+        primary = ("--adm-transport", "TP_0001")
+        extra = ("--adm-input", f"TP_0002={second}")
+        mapping = primary + extra
+        for invalid in (extra, (*primary, "--adm-input", "TP_0002"), (*primary, "--adm-input", "TP_0002="),
+                        (*primary, "--adm-input", f" ={second}"), (*primary, "--adm-input", f" tp_0001 ={second}"),
+                        (*mapping, "--adm-input", f"tp_0002={second}"),
+                        (*mapping, "--adm-xml", "axml"), (*mapping, "--stream", 0)):
+            with self.subTest(invalid=invalid):
+                self.run_cli("inspect", main, *invalid, code=2)
+        self.run_cli("transports", main, *mapping, code=2)
+        if self.multi_transport:
+            self.adm_files(second_frames=143)
+            for command in ("programmes", "tracks", "inspect"):
+                diagnostic = self.diagnostic(self.run_cli(command, main, *mapping, code=1))
+                self.assertEqual((diagnostic["stage"], diagnostic["status_name"]), ("container", "corrupt"))
+                self.assertTrue(diagnostic["message"].startswith("TP_0002: "), diagnostic)
+                if command == "inspect":
+                    self.assertEqual(diagnostic["operation"], "adm_reader_open_multi")
+
+    def test_adm_inputs_protect_all_files_from_report_and_wave_overwrite(self):
+        if not self.multi_transport:
+            self.skipTest("requires synchronised SXML input")
+        main, second, _ = self.adm_files()
+        args = (main, "--adm-transport", "TP_0001", "--adm-input", f"TP_0002={second}")
+        for source in (main, second):
+            content = source.read_bytes()
+            self.run_cli("inspect", *args, "--overwrite", "-o", source, code=1)
+            if self.renders:
+                self.run_cli("render", *args, "--overwrite", "--target", "5.1", "-o", source, code=1)
+                self.assertFalse(Path(str(source) + ".jsonl").exists())
+            self.assertEqual(source.read_bytes(), content)
+        output = self.work / "alias.wav"
+        report = Path(str(output) + ".jsonl")
+        os.link(second, report)
+        self.run_cli("inspect", *args, "--overwrite", "-o", report, code=1)
+        if self.renders:
+            self.run_cli("render", *args, "--overwrite", "--target", "5.1", "-o", output, code=1)
+        self.assertTrue(report.samefile(second))
+        self.assertFalse(output.exists())
+
+    def test_adm_hoa_components_follow_signals_and_share_the_pack_element(self):
+        if not self.hoa:
+            self.skipTest("requires ADM HOA scene binding")
+        from fixtures import adm_hoa as hoa
+        from xml.etree import ElementTree as ET
+
+        source = self.work / "soundfield.wav"
+        harmonics = ((0, 0), (1, -1), (1, 0), (1, 1))
+        for normalization, instances in (("sn3d", 1), ("n3d", 2)):
+            with self.subTest(normalization=normalization):
+                document = hoa.document(shared=instances == 2)
+                if normalization == "n3d":
+                    ET.SubElement(document.find("audioPackFormat"), "normalization").text = "N3D"
+                source.write_bytes(hoa.wave(document))
+                rows = self.rows("inspect", source)
+                bindings = [r for r in rows if r["type"] == "binding"]
+                frame, = [r for r in rows if r["type"] == "frame"]
+                self.assertEqual((len(bindings), len(frame["signals"]), len(frame["elements"])),
+                                 (4 * instances, 4, instances))
+                self.assertEqual({b["element_id"] for b in bindings}, {e["id"] for e in frame["elements"]})
+                for element in frame["elements"]:
+                    self.assertEqual((element["kind"], element["hoa_normalization"]), (6, normalization))
+                    components = element["hoa_components"]
+                    self.assertEqual([c["signal_id"] for c in components], element["signals"])
+                    bound = {b["signal_id"]: b for b in bindings if b["element_id"] == element["id"]}
+                    self.assertEqual(set(bound), set(frame["signals"]))
+                    self.assertCountEqual(element["signals"], bound.keys())
+                    for component in components:
+                        binding = bound[component["signal_id"]]
+                        acn = hoa.TRACKS[binding["physical_track"] - 1]
+                        self.assertEqual((component["acn"], component["order"], component["degree"]),
+                                         (acn, *harmonics[acn]))
+                if self.renders:
+                    output = self.work / f"{normalization}.wav"
+                    self.run_cli("render", source, "--target", "5.1", "-o", output)
+                    report = [json.loads(row) for row in Path(str(output) + ".jsonl").read_text().splitlines()]
+                    self.assertEqual([r["elements"] for r in report if r["type"] == "frame"], [frame["elements"]])
+                    planes = wave_planes(output)
+                    self.assertEqual([len(p) for p in planes], [len(hoa.SAMPLES)] * 6)
+                    self.assertGreater(planes[0][1], 0)
+                    self.assertLess(planes[1][1], 0)
 
     def test_inspect_reports_lengths_paths_and_exact_motion_times(self):
         rows = self.rows("inspect", self.work / "programmes.wav")

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import sys
-from typing import TYPE_CHECKING, Iterable, Iterator
+from typing import TYPE_CHECKING, Iterable, Iterator, Mapping
 
 if TYPE_CHECKING:
     from .adm import AdmTransport
@@ -236,7 +236,9 @@ TABLE = [
     ("adm_serial_remaining", (I32, P, P), 50), ("adm_serial_reset", (I32, P), 50),
     ("adm_serial_metadata", (I32, P, P), 50), ("adm_serial_change", (I32, P, U64, P, P), 50),
     ("adm_serial_chunk_element", (I32, P, U64, P), 50),
-    ("adm_file_transports", (I32, P, P, P, P, P), 52)]
+    ("adm_file_transports", (I32, P, P, P, P, P), 52),
+    ("adm_reader_open_multi", (I32, P, U32, P, P, P), 53),
+    ("adm_serial_read_multi", (I32, P, P, U32, U32, P, P), 53)]
 
 
 class Table(C.Structure):
@@ -673,6 +675,11 @@ class Library:
         """Whether the file reader can list and select SXML transport mappings."""
         return self.abi >= (1, 52) and "adm_file_transports" in self._calls and self.can_read_adm_sxml()
 
+    def can_read_adm_multi_transport(self) -> bool:
+        """Whether file and serial readers can combine synchronised S-ADM transports."""
+        return (self.abi >= (1, 53) and "adm_reader_open_multi" in self._calls
+                and "adm_serial_read_multi" in self._calls and self.can_read_adm_serial())
+
     def can_read_adm_xml_gzip(self) -> bool:
         """Whether compressed BXML and SXML payloads can be read."""
         return self.abi >= (1, 51) and bool(
@@ -716,6 +723,7 @@ class Library:
                 "adm_serial_read": self.can_read_adm_serial(),
                 "adm_sxml": self.can_read_adm_sxml(),
                 "adm_transports": self.can_read_adm_transports(),
+                "adm_multi_transport": self.can_read_adm_multi_transport(),
                 "adm_xml_gzip": self.can_read_adm_xml_gzip(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
@@ -852,12 +860,21 @@ class Library:
         return AdmReader(self, source, programme=programme, epoch=epoch, complementary_objects=complementary_objects,
                          xml_carrier=xml_carrier, transport_id=transport_id)
 
-    def adm_serial_reader(self, *, sample_rate: int, channels: int, programme: str | None = None,
-                          transport_id: str | None = None, epoch: int = 0):
-        """Read S-ADM frames with separate interleaved float32 PCM (ABI 1.50). See ooa.adm.AdmSerialReader."""
+    def adm_multi_reader(self, sources: Mapping[str, object], *, programme: str | None = None,
+                         epoch: int = 0, complementary_objects=()):
+        """Open synchronised WAVE sources keyed by transport ID (ABI 1.53).
+        The first source supplies SXML. Mapping order defines the global track numbers."""
+        from .adm import AdmReader
+        return AdmReader(self, sources, programme=programme, epoch=epoch,
+                         complementary_objects=complementary_objects, _multi=True)
+
+    def adm_serial_reader(self, *, sample_rate: int, channels: int | None = None, programme: str | None = None,
+                          transport_id: str | None = None, epoch: int = 0, transports: Mapping[str, int] | None = None):
+        """Read S-ADM frames with separate interleaved float32 PCM (ABI 1.50).
+        For synchronised inputs pass transports={id: channels, ...} and use read_multi() (ABI 1.53)."""
         from .adm import AdmSerialReader
         return AdmSerialReader(self, sample_rate=sample_rate, channels=channels, programme=programme,
-                               transport_id=transport_id, epoch=epoch)
+                               transport_id=transport_id, epoch=epoch, transports=transports)
 
 
 def _decoder_diagnostic(library: Library, operation: str, handle) -> dict:

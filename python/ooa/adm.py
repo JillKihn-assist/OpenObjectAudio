@@ -10,6 +10,7 @@ interleaved float32 PCM.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes as C
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -19,13 +20,14 @@ import sys
 from typing import Iterator, Optional, Tuple
 
 from . import (END, I32, I64, OK, OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, STATUS_NAMES,
-               sized, unsigned)
+               signed, sized, unsigned)
 from .scene import NativeFrame, SceneFrame, _has_field
 
 INVALID_STATE, NOT_FOUND, IO_ERROR = -3, -12, -13
 STAGES = ["container", "xml", "binding", "timeline", "reader"]
 XML_CARRIER_FLAGS = {"axml": 2, "bxml": 4, "sxml": 8}
 SELECT_TRANSPORT = 16
+MULTI_TRANSPORT = 32
 SERIAL_TYPES = ("header", "full", "intermediate", "divided", "all")
 SERIAL_REFERENCES = ("total", "local")
 SERIAL_CHANGES = ("added", "changed", "extended", "expired")
@@ -40,6 +42,20 @@ class Input(C.Structure):
                 ("byte_count", U64)]
 
 
+class FileTransport(C.Structure):
+    _fields_ = [("transport_id", C.c_char_p), ("input", Input)]
+
+
+class TransportLayout(C.Structure):
+    _fields_ = [("id", C.c_char_p), ("channels", U32)]
+
+
+class TransportPcm(C.Structure):
+    _fields_ = [("transport_id", C.c_char_p), ("interleaved", C.POINTER(C.c_float)),
+                ("start_sample", I64), ("epoch", U64), ("sample_rate", U32), ("channels", U32),
+                ("frame_count", U32)]
+
+
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("programme_id", C.c_char_p), ("epoch", U64),
                 ("limits", P), ("complementary_objects", C.POINTER(C.c_char_p)),
@@ -48,7 +64,8 @@ class Config(C.Structure):
 
 class SerialConfig(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("sample_rate", U32), ("channels", U32),
-                ("programme_id", C.c_char_p), ("transport_id", C.c_char_p), ("epoch", U64), ("limits", P)]
+                ("programme_id", C.c_char_p), ("transport_id", C.c_char_p), ("epoch", U64), ("limits", P),
+                ("transports", C.POINTER(TransportLayout)), ("transport_count", U32)]
 
 
 class SerialView(C.Structure):
@@ -89,7 +106,7 @@ class BindingView(C.Structure):
         ("element_id", U64), ("signal_id", U64), ("content_id", C.c_char_p), ("channel_id", C.c_char_p),
         ("uid", C.c_char_p), ("content_occurrence", U64), ("object_path_count", U64), ("pack_path_count", U64),
         ("pack_instance", U64), ("slot", U64), ("physical_track_known", U32), ("physical_track", U32),
-        ("chna_row_known", U32), ("chna_row", U32)]
+        ("chna_row_known", U32), ("chna_row", U32), ("transport_id", C.c_char_p), ("transport_track", U32)]
 
 
 class PathView(C.Structure):
@@ -137,10 +154,12 @@ class AdmBinding:
     pack_path: Tuple[str, ...]
     pack_instance: int
     slot: int
-    physical_track: Optional[int]  # One-based, as CHNA numbers tracks.
+    physical_track: Optional[int]  # One-based across transports in configuration order.
     chna_row: Optional[int]  # Zero-based.
     # Per object_path entry: the alternativeValueSet active on this path, or None.
     alternative_value_sets: Tuple[Optional[str], ...] = ()
+    transport_id: Optional[str] = None
+    transport_track: Optional[int] = None  # One-based within this transport.
 
 
 @dataclass(frozen=True)
@@ -306,6 +325,36 @@ def adm_transports(library, source) -> Tuple[AdmTransport, ...]:
     return tuple(result)
 
 
+def _identifier(name: str, value: str) -> bytes:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    if "\0" in value:
+        raise ValueError(f"{name} contains a null character")
+    return value.encode("utf-8")
+
+
+def _transport_map(mapping):
+    if not isinstance(mapping, Mapping):
+        raise TypeError("expected a mapping keyed by transport ID")
+    if not 2 <= len(mapping) <= 65535:
+        raise ValueError("expected 2 to 65535 transports")
+    inputs = {}
+    for identifier, value in mapping.items():
+        # Match S-ADM's case-insensitive IDs and surrounding XML whitespace.
+        key = _identifier("transport_id", identifier).strip(b" \t\r\n").upper()
+        if not key or key in inputs:
+            raise ValueError("transport IDs must be nonempty and unique")
+        inputs[key] = value
+    return inputs
+
+
+def _copy_scene(frame: Optional[NativeFrame]) -> Optional[SceneFrame]:
+    if frame is None:
+        return None
+    with frame:
+        return frame.copy()
+
+
 class AdmReader:
     """One ADM programme read through the C reader. Use as a context manager or call close().
 
@@ -319,19 +368,19 @@ class AdmReader:
 
     def __init__(self, library, source, *, programme: Optional[str] = None, epoch: int = 0,
                  complementary_objects: Tuple[str, ...] = (), xml_carrier: Optional[str] = None,
-                 transport_id: Optional[str] = None):
-        if transport_id is None:
+                 transport_id: Optional[str] = None, _multi: bool = False):
+        if _multi:
+            if not library.can_read_adm_multi_transport():
+                raise CapabilityError("adm_multi_transport")
+        elif transport_id is None:
             library.require("adm_read")
         elif not library.can_read_adm_transports():
             raise CapabilityError("adm_transports")
         self.library = library
         self.epoch = unsigned("epoch", epoch, 64)
-        if programme is not None and not isinstance(programme, str):
-            raise TypeError("programme must be an audioProgrammeID string")
-        if isinstance(complementary_objects, str) or not all(isinstance(o, str) for o in complementary_objects):
+        if isinstance(complementary_objects, str):
             raise TypeError("complementary_objects must be audioObjectID strings")
-        if complementary_objects:
-            library._entry("adm_complementary_group")
+        chosen = tuple(_identifier("audioObjectID", o) for o in complementary_objects)
         config = sized(Config)
         if xml_carrier is not None:
             if not isinstance(xml_carrier, str):
@@ -348,21 +397,37 @@ class AdmReader:
             if xml_carrier not in (None, "sxml"):
                 raise ValueError("transport_id requires SXML")
             config.required_flags |= SELECT_TRANSPORT
-        self._handle = P()
-        self._source = _Source(source)
-        self._input = self._source.input()  # Keeps read_at alive for the reader's lifetime.
-        config.programme_id = programme.encode("utf-8") if programme is not None else None
+        if programme is not None:
+            config.programme_id = _identifier("programme", programme)
         config.epoch = self.epoch
-        chosen = (C.c_char_p * max(len(complementary_objects), 1))(*[o.encode("utf-8") for o in complementary_objects])
-        config.complementary_objects = C.cast(chosen, C.POINTER(C.c_char_p))
-        config.complementary_object_count = len(complementary_objects)
-        diagnostic = sized(DiagnosticStruct)
-        status = library.call("adm_reader_open", C.addressof(self._input), C.addressof(config), C.byref(self._handle),
-                              C.addressof(diagnostic))
-        if status != OK:
-            self._source.close()
-            raise Error("adm_reader_open", status, _diagnostic(diagnostic)) from self._source.error
-        self.metadata = _reader_metadata(library, self._handle, "adm_reader_metadata")
+        if chosen:
+            library._entry("adm_complementary_group")
+            config.complementary_object_count = len(chosen)
+            config.complementary_objects = (C.c_char_p * len(chosen))(*chosen)
+        self._handle = P()
+        self._sources = []
+        try:
+            # Keep each read_at callback alive until the native reader is destroyed.
+            if _multi:
+                sources = _transport_map(source)
+                self._input = (FileTransport * len(sources))()
+                for i, (identifier, item) in enumerate(sources.items()):
+                    src = _Source(item)
+                    self._sources.append(src)
+                    self._input[i] = FileTransport(identifier, src.input())
+                operation, args = "adm_reader_open_multi", (self._input, len(sources))
+            else:
+                self._sources.append(_Source(source))
+                self._input = self._sources[0].input()
+                operation, args = "adm_reader_open", (C.byref(self._input),)
+            diagnostic = sized(DiagnosticStruct)
+            status = library.call(operation, *args, C.byref(config), C.byref(self._handle), C.byref(diagnostic))
+            if status != OK:
+                self._fail(operation, status, diagnostic)
+            self.metadata = _reader_metadata(library, self._handle, "adm_reader_metadata")
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def current_metadata(self) -> AdmMetadata:
@@ -399,8 +464,10 @@ class AdmReader:
         if self._handle:
             handle, self._handle = self._handle, P()
             self.library.call("adm_reader_destroy", handle)
-        if getattr(self, "_source", None) is not None:
-            self._source.close()
+        self._input = None
+        for src in self._sources:
+            src.close()
+        self._sources.clear()
 
     def _live(self):
         if not self._handle:
@@ -408,17 +475,14 @@ class AdmReader:
         return self._handle
 
     def _fail(self, operation: str, status: int, diagnostic: DiagnosticStruct):
-        error = self._source.error
-        self._source.error = None
+        error = next((src.error for src in self._sources if src.error is not None), None)
+        for src in self._sources:
+            src.error = None
         raise Error(operation, status, _diagnostic(diagnostic)) from error
 
     def read(self, max_frames: int = 4096) -> Optional[SceneFrame]:
         """The next frame, at most max_frames long, or None at the end of the programme."""
-        frame = self.read_native(max_frames)
-        if frame is None:
-            return None
-        with frame:
-            return frame.copy()
+        return _copy_scene(self.read_native(max_frames))
 
     def read_native(self, max_frames: int = 4096) -> Optional[NativeFrame]:
         """As read(), but hands out the native frame reference for a renderer;
@@ -497,7 +561,9 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
         bindings.append(AdmBinding(b.element_id, b.signal_id, _text(b.content_id), b.content_occurrence,
                                    _text(b.channel_id), _text(b.uid), tuple(objects), tuple(packs), b.pack_instance,
                                    b.slot, b.physical_track if b.physical_track_known else None,
-                                   b.chna_row if b.chna_row_known else None, tuple(alternatives)))
+                                   b.chna_row if b.chna_row_known else None, tuple(alternatives),
+                                   _text(b.transport_id) if _has_field(b, "transport_id") else None,
+                                   (b.transport_track or None) if _has_field(b, "transport_track") else None))
     groups = []
     for i in range(v.complementary_group_count):
         g = sized(GroupView)
@@ -516,40 +582,50 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
                        _text(v.transport_id) if _has_field(v, "transport_id") else None)
 
 
-def _identifier(name: str, value: Optional[str]) -> Optional[bytes]:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise TypeError(f"{name} must be a string")
-    if "\0" in value:
-        raise ValueError(f"{name} contains a null character")
-    return value.encode("utf-8")
-
-
 class AdmSerialReader:
     """Push one S-ADM frame or chunk, then read the corresponding interleaved PCM.
 
     Calls on a reader must be serial. Advance by the scene's sample_count
     per channel. A static chunk consumes no PCM. A waiting frame consumes
     the whole interval and yields scenes without elements.
+    With transports={id: channels, ...}, use read_multi() or read_multi_native().
+    Configuration order defines the global tracks. Blocks may arrive in any order.
     """
 
-    def __init__(self, library, *, sample_rate: int, channels: int, programme: Optional[str] = None,
-                 transport_id: Optional[str] = None, epoch: int = 0):
+    def __init__(self, library, *, sample_rate: int, channels: Optional[int] = None, programme: Optional[str] = None,
+                 transport_id: Optional[str] = None, epoch: int = 0, transports: Optional[Mapping[str, int]] = None):
         self.library, self._handle = library, P()
-        if not library.can_read_adm_serial():
-            raise CapabilityError("adm_serial_read")
         config = sized(SerialConfig)
+        self._transports = {}
+        if transports is None:
+            if not library.can_read_adm_serial():
+                raise CapabilityError("adm_serial_read")
+            if channels is None:
+                raise TypeError("channels is required for a single transport")
+        else:
+            if not library.can_read_adm_multi_transport():
+                raise CapabilityError("adm_multi_transport")
+            if transport_id is not None:
+                raise ValueError("transport_id and transports are mutually exclusive")
+            self._transports = {key: unsigned("channels", count, 32)
+                                for key, count in _transport_map(transports).items()}
+            config.required_flags = MULTI_TRANSPORT
+            config.transport_count = len(self._transports)
+            config.transports = (TransportLayout * config.transport_count)(
+                *(TransportLayout(key, count) for key, count in self._transports.items()))
         config.sample_rate = unsigned("sample_rate", sample_rate, 32)
-        config.channels = unsigned("channels", channels, 32)
-        config.programme_id = _identifier("programme", programme)
-        config.transport_id = _identifier("transport_id", transport_id)
+        config.channels = unsigned("channels", channels, 32) if channels is not None else 0
+        if programme is not None:
+            config.programme_id = _identifier("programme", programme)
+        if transport_id is not None:
+            config.transport_id = _identifier("transport_id", transport_id)
         config.epoch = unsigned("epoch", epoch, 64)
         diagnostic = sized(DiagnosticStruct)
         status = library.call("adm_serial_create", C.byref(config), C.byref(self._handle), C.byref(diagnostic))
         if status != OK:
             raise Error("adm_serial_create", status, _diagnostic(diagnostic))
-        self._channels = config.channels
+        self._sample_rate = config.sample_rate
+        self._channels = config.channels or sum(self._transports.values())
         # Match frame_capacity() for the default AdmReaderLimits::max_pcm_bytes_per_read.
         self._copy_capacity = (1024 * 1024) // (2 * (self._channels + 1) * C.sizeof(C.c_float))
 
@@ -615,37 +691,70 @@ class AdmSerialReader:
 
     def read(self, interleaved) -> Optional[SceneFrame]:
         """Copy the next scene from a float32 buffer, or return None at the end of the interval."""
-        frame = self.read_native(interleaved)
-        if frame is None:
-            return None
-        with frame:
-            return frame.copy()
+        return _copy_scene(self.read_native(interleaved))
 
-    def read_native(self, interleaved) -> Optional[NativeFrame]:
-        """As read(), retaining a native scene frame for the caller to release."""
-        handle = self._live()
+    def _pcm(self, interleaved, channels, limit=None):
         pcm = memoryview(interleaved)
         if (pcm.ndim != 1 or not pcm.c_contiguous or pcm.format not in NATIVE_FLOAT_FORMATS
                 or pcm.itemsize != C.sizeof(C.c_float)):
             raise TypeError("interleaved must be a contiguous one-dimensional float32 buffer")
-        frames, extra = divmod(len(pcm), self._channels)
+        frames, extra = divmod(len(pcm), channels)
         if extra:
             raise ValueError("interleaved must contain whole sample frames")
-        frames = unsigned("max_frames", frames, 32)
-        # The memoryview pins a writable buffer for the call. For read-only
-        # or unaligned input copy at most one read of the current interval.
-        samples = C.addressof(C.c_char.from_buffer(pcm)) if frames and not pcm.readonly else None
-        if frames and (samples is None or samples % C.alignment(C.c_float)):
-            frames = min(frames, self.remaining, self._copy_capacity)
-            samples = (C.c_float * (frames * self._channels)).from_buffer_copy(pcm)
+        frames = unsigned("max_frames", frames, 32) if limit is None else min(frames, limit)
+        # The ctypes array pins a writable buffer for the call. Copy at most
+        # one read of the current interval for read-only or unaligned input.
+        if frames and not pcm.readonly and C.addressof(C.c_char.from_buffer(pcm)) % C.alignment(C.c_float) == 0:
+            return (C.c_float * (frames * channels)).from_buffer(pcm), frames
+        frames = min(frames, self.remaining, self._copy_capacity)
+        return (C.c_float * (frames * channels)).from_buffer_copy(pcm), frames
+
+    def _read(self, operation, handle, *args) -> Optional[NativeFrame]:
         out, diagnostic = P(), sized(DiagnosticStruct)
         frame = NativeFrame(self.library, out)
-        status = self.library.call("adm_serial_read", handle, samples, frames, C.byref(out), C.byref(diagnostic))
+        status = self.library.call(operation, handle, *args, C.byref(out), C.byref(diagnostic))
         if status == END:
             return None
         if status != OK:
-            raise Error("adm_serial_read", status, _diagnostic(diagnostic))
+            raise Error(operation, status, _diagnostic(diagnostic))
         return frame
+
+    def read_native(self, interleaved) -> Optional[NativeFrame]:
+        """As read(), retaining a native scene frame for the caller to release."""
+        handle = self._live()
+        if self._transports:
+            raise ValueError("use read_multi() with multiple transports")
+        samples, frames = self._pcm(interleaved, self._channels)
+        return self._read("adm_serial_read", handle, samples, frames)
+
+    def read_multi(self, blocks: Mapping[str, object], *, start_sample: int, epoch: int,
+                   max_frames: int = 4096) -> Optional[SceneFrame]:
+        """Copy a scene from synchronised interleaved float32 blocks keyed by transport ID.
+
+        Use the pushed header's start_sample and returned epoch. Advance each block
+        and start_sample by the returned sample_count. The shortest block, scene
+        boundaries and max_frames limit each read. Returns None when drained.
+        """
+        return _copy_scene(self.read_multi_native(blocks, start_sample=start_sample, epoch=epoch, max_frames=max_frames))
+
+    def read_multi_native(self, blocks: Mapping[str, object], *, start_sample: int, epoch: int,
+                          max_frames: int = 4096) -> Optional[NativeFrame]:
+        """As read_multi(), retaining a native scene frame for the caller to release."""
+        handle = self._live()
+        if not self._transports:
+            raise ValueError("read_multi() requires a reader configured with transports")
+        buffers = _transport_map(blocks)
+        if buffers.keys() != self._transports.keys():
+            raise ValueError("blocks must match the configured transport IDs")
+        start_sample = signed("start_sample", start_sample, 64)
+        epoch = unsigned("epoch", epoch, 64)
+        max_frames = unsigned("max_frames", max_frames, 32)
+        inputs = (TransportPcm * len(self._transports))()
+        for i, (key, buffer) in enumerate(buffers.items()):
+            channels = self._transports[key]
+            pcm, count = self._pcm(buffer, channels, max_frames)
+            inputs[i] = TransportPcm(key, pcm, start_sample, epoch, self._sample_rate, channels, count)
+        return self._read("adm_serial_read_multi", handle, inputs, len(inputs), max_frames)
 
     @property
     def remaining(self) -> int:

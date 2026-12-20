@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/ooa.h>
+#include "fixtures/adm_serial.h"
+
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define INIT(type) {.struct_size = sizeof(type)}
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "line %d: %s\n", __LINE__, #condition); \
+        exit(1); \
+    } \
+} while (0)
+#define STATUS(call, expected) do { \
+    const ooa_status actual = (call); \
+    if (actual != (expected)) { \
+        fprintf(stderr, "line %d: %s returned %d, expected %d\n", __LINE__, #call, (int)actual, (int)(expected)); \
+        exit(1); \
+    } \
+} while (0)
+
+static ooa_api_v1 api;
+static const uint64_t epoch = UINT64_C(4294967301);
+
+typedef struct {
+    uint8_t* bytes;
+    size_t size;
+    int fail;
+    uint64_t failed_offset;
+} source;
+
+static source load(const char* directory, const char* name) {
+    char path[4096];
+    const int length = snprintf(path, sizeof(path), "%s/%s", directory, name);
+    CHECK(length > 0 && (size_t)length < sizeof(path));
+    FILE* file = fopen(path, "rb");
+    CHECK(file && fseek(file, 0, SEEK_END) == 0);
+    const long size = ftell(file);
+    CHECK(size > 0 && fseek(file, 0, SEEK_SET) == 0);
+    source data = {.bytes = malloc((size_t)size), .size = (size_t)size, .failed_offset = UINT64_MAX};
+    CHECK(data.bytes && fread(data.bytes, 1, data.size, file) == data.size);
+    CHECK(fclose(file) == 0);
+    return data;
+}
+
+static ooa_status OOA_CALL read_at(void* context, uint64_t offset, uint8_t* dst, uint64_t size) {
+    source* data = context;
+    CHECK(data && size && offset <= data->size && size <= data->size - offset);
+    if (data->fail) {
+        data->failed_offset = offset;
+        return OOA_IO_ERROR;
+    }
+    memcpy(dst, data->bytes + (size_t)offset, (size_t)size);
+    return OOA_OK;
+}
+
+static float sample(int track, int index) {
+    return track == 1 ? -(float)(index + 1) / 256.f : (index % 2 ? -1.f : 1.f) * (float)(index + 257) / 512.f;
+}
+
+static void check_scene(const ooa_frame* frame, const ooa_adm_metadata* metadata, int file,
+                        uint64_t expected_epoch, int start, uint32_t count) {
+    ooa_frame_info info = INIT(ooa_frame_info);
+    STATUS(api.frame_info(frame, &info), OOA_OK);
+    CHECK(info.epoch == expected_epoch && info.start_sample == start && info.sample_count == count);
+    CHECK(info.sample_rate == 48000 && info.profile == OOA_SCENE_PROFILE && info.scene_bound);
+    CHECK(info.signal_count == 2 && info.element_count == 2);
+    ooa_adm_metadata_view view = INIT(ooa_adm_metadata_view);
+    STATUS(api.adm_metadata_info(metadata, &view), OOA_OK);
+    CHECK(view.xml_carrier == (file ? OOA_ADM_XML_SXML : OOA_ADM_XML_SERIAL));
+    CHECK(!view.transport_id && view.element_count == 2 && view.channels == (file ? 2u : 3u));
+    CHECK(view.selected_programme && !strcmp(view.selected_programme, "APR_1001"));
+    if (file) {
+        CHECK(view.readable_frames == 144 && view.serial_documents == 3);
+        CHECK(view.serial_document == (uint64_t)(start / 48 + 1));
+    }
+
+    /* Join by identity. The binding, scene and plane arrays may differ in order. */
+    unsigned seen = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        ooa_adm_binding_view binding = INIT(ooa_adm_binding_view);
+        STATUS(api.adm_binding(metadata, i, &binding), OOA_OK);
+        CHECK(binding.written_size >= offsetof(ooa_adm_binding_view, transport_track) + sizeof(binding.transport_track));
+        CHECK(binding.uid && binding.transport_id && binding.transport_track == 1);
+        const int first = !strcmp(binding.uid, "ATU_00000001");
+        CHECK(first || !strcmp(binding.uid, "ATU_00000002"));
+        CHECK(!strcmp(binding.transport_id, first ? "TP_0001" : "TP_0002"));
+        seen |= first ? 1u : 2u;
+        const uint32_t global = file ? (first ? 1u : 2u) : (first ? 3u : 1u);
+        CHECK(binding.physical_track_known && binding.physical_track == global);
+        CHECK(file ? binding.chna_row_known && binding.chna_row == 0 : !binding.chna_row_known);
+        ooa_element_view object = INIT(ooa_element_view);
+        STATUS(api.frame_element(frame, 0, &object), OOA_OK);
+        if (object.element_id != binding.element_id) STATUS(api.frame_element(frame, 1, &object), OOA_OK);
+        CHECK(object.element_id == binding.element_id && object.kind == OOA_OBJECT);
+        CHECK(object.signal_count == 1 && object.signal_ids[0] == binding.signal_id);
+        ooa_signal_view signal = INIT(ooa_signal_view);
+        STATUS(api.frame_signal(frame, 0, &signal), OOA_OK);
+        if (signal.signal_id != binding.signal_id) STATUS(api.frame_signal(frame, 1, &signal), OOA_OK);
+        CHECK(signal.signal_id == binding.signal_id && signal.sample_count == count && signal.sample_stride);
+        for (uint32_t j = 0; j < count; ++j)
+            CHECK(signal.samples[j * signal.sample_stride] == sample(first ? 1 : 2, start + (int)j));
+    }
+    CHECK(seen == 3);
+}
+
+static ooa_adm_metadata* file_snapshot(ooa_adm_reader* reader, uint64_t position, uint64_t document) {
+    uint64_t sample_position = UINT64_MAX;
+    STATUS(api.adm_reader_position(reader, &sample_position), OOA_OK);
+    CHECK(sample_position == position);
+    ooa_adm_metadata* metadata = NULL;
+    ooa_adm_metadata_view view = INIT(ooa_adm_metadata_view);
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    STATUS(api.adm_metadata_info(metadata, &view), OOA_OK);
+    CHECK(view.serial_document == document);
+    return metadata;
+}
+
+static void check_file_errors(const ooa_adm_file_transport inputs[2]) {
+    /* Both files carry local track 1. Fail the same header read at the same
+       byte in each file, using the single input error as the common detail. */
+    ooa_adm_reader* reader = NULL;
+    ooa_adm_diagnostic single = INIT(ooa_adm_diagnostic);
+    source* first = inputs[0].input.context;
+    first->fail = 1;
+    STATUS(api.adm_reader_open(&inputs[0].input, NULL, &reader, &single), OOA_IO_ERROR);
+    CHECK(!reader && single.byte_known && single.message_bytes && single.message_bytes == strlen(single.message));
+    first->fail = 0;
+    for (size_t i = 0; i < 2; ++i) {
+        source* failing = inputs[i].input.context;
+        const char* id = inputs[i].transport_id;
+        const size_t length = strlen(id);
+        ooa_adm_diagnostic diagnostic = INIT(ooa_adm_diagnostic);
+        failing->failed_offset = UINT64_MAX;
+        failing->fail = 1;
+        STATUS(api.adm_reader_open_multi(inputs, 2, NULL, &reader, &diagnostic), OOA_IO_ERROR);
+        failing->fail = 0;
+        CHECK(!reader && diagnostic.byte_known && diagnostic.byte_offset == failing->failed_offset);
+        CHECK(diagnostic.stage == single.stage && diagnostic.byte_offset == single.byte_offset);
+        CHECK(diagnostic.message_bytes == length + 2 + single.message_bytes);
+        CHECK(!strncmp(diagnostic.message, id, length) && !strncmp(diagnostic.message + length, ": ", 2));
+        CHECK(!strcmp(diagnostic.message + length + 2, single.message));
+    }
+
+    /* Truncation applies to the combined message, including the transport ID. */
+    char long_id[sizeof(single.message) + 1];
+    memset(long_id, 'x', sizeof(long_id) - 1);
+    long_id[sizeof(long_id) - 1] = 0;
+    ooa_adm_file_transport named[] = {{long_id, inputs[0].input}, inputs[1]};
+    ooa_adm_diagnostic truncated = INIT(ooa_adm_diagnostic);
+    first->fail = 1;
+    STATUS(api.adm_reader_open_multi(named, 2, NULL, &reader, &truncated), OOA_IO_ERROR);
+    first->fail = 0;
+    CHECK(!reader && truncated.message_bytes == strlen(long_id) + 2 + single.message_bytes);
+    CHECK(!memcmp(truncated.message, long_id, sizeof(truncated.message) - 1));
+    CHECK(truncated.message[sizeof(truncated.message) - 1] == 0);
+}
+
+static void check_files(const char* directory) {
+    source first = load(directory, "main.wav"), second = load(directory, "second.wav");
+    char id[] = "TP_0002";
+    ooa_adm_file_transport inputs[] = {
+        {"TP_0001", {.struct_size = sizeof(ooa_adm_input), .context = &first, .read_at = read_at, .byte_count = first.size}},
+        {id, {.struct_size = sizeof(ooa_adm_input), .context = &second, .read_at = read_at, .byte_count = second.size}},
+    };
+    check_file_errors(inputs);
+    ooa_adm_reader* reader = NULL;
+    ooa_adm_config config = {.struct_size = sizeof(config), .epoch = epoch, .required_flags = OOA_ADM_SELECT_SXML};
+    STATUS(api.adm_reader_open_multi(inputs, 1, &config, &reader, NULL), OOA_INVALID_ARGUMENT);
+    config.required_flags = OOA_ADM_SELECT_TRANSPORT;
+    config.transport_id = id;
+    STATUS(api.adm_reader_open_multi(inputs, 2, &config, &reader, NULL), OOA_INVALID_ARGUMENT);
+    config.transport_id = NULL;
+    config.required_flags = OOA_ADM_SELECT_SXML;
+    inputs[1].input.struct_size = offsetof(ooa_adm_input, byte_count);
+    STATUS(api.adm_reader_open_multi(inputs, 2, &config, &reader, NULL), OOA_ABI_MISMATCH);
+    inputs[1].input.struct_size = sizeof(ooa_adm_input);
+    STATUS(api.adm_reader_open_multi(inputs, 2, &config, &reader, NULL), OOA_OK);
+    id[0] = '\0';
+    memset(inputs, 0, sizeof(inputs));
+    ooa_adm_metadata* original = file_snapshot(reader, 0, 1);
+    ooa_adm_binding_view old = {.struct_size = offsetof(ooa_adm_binding_view, transport_id),
+                                .transport_id = id, .transport_track = UINT32_MAX};
+    STATUS(api.adm_binding(original, 0, &old), OOA_OK);
+    CHECK(old.physical_track_known && old.written_size == old.struct_size && old.required_size >= sizeof(old));
+    CHECK(old.transport_id == id && old.transport_track == UINT32_MAX);
+    ooa_frame* held = NULL;
+    STATUS(api.adm_reader_read(reader, 144, &held, NULL), OOA_OK);
+
+    /* The second input fails just as the reader enters the next XML document. */
+    second.failed_offset = UINT64_MAX;
+    second.fail = 1;
+    ooa_frame* frame = held;
+    ooa_adm_diagnostic diagnostic = INIT(ooa_adm_diagnostic);
+    STATUS(api.adm_reader_read(reader, 144, &frame, &diagnostic), OOA_IO_ERROR);
+    CHECK(!frame && diagnostic.status == OOA_IO_ERROR && diagnostic.byte_known);
+    CHECK(second.failed_offset != UINT64_MAX && diagnostic.byte_offset == second.failed_offset);
+    CHECK(!strncmp(diagnostic.message, "TP_0002: ", sizeof("TP_0002: ") - 1));
+    api.adm_metadata_release(file_snapshot(reader, 48, 1));
+    second.fail = 0;
+    STATUS(api.adm_reader_seek(reader, 48, epoch + 1, &diagnostic), OOA_OK);
+    CHECK(!diagnostic.byte_known);
+    api.adm_metadata_release(file_snapshot(reader, 48, 2));
+    for (int start = 48; start < 144; start += 48) {
+        STATUS(api.adm_reader_read(reader, 144, &frame, NULL), OOA_OK);
+        ooa_adm_metadata* current = file_snapshot(reader, (uint64_t)start + 48, (uint64_t)(start / 48 + 1));
+        check_scene(frame, current, 1, epoch + 1, start, 48);
+        api.adm_metadata_release(current);
+        api.frame_release(frame);
+    }
+    STATUS(api.adm_reader_read(reader, 1, &frame, NULL), OOA_END);
+    CHECK(!frame);
+    api.adm_reader_destroy(reader);
+    free(first.bytes);
+    free(second.bytes);
+    check_scene(held, original, 1, epoch, 0, 48);
+    api.adm_metadata_release(original);
+    api.frame_release(held);
+}
+
+static uint32_t remaining(const ooa_adm_serial_reader* reader) {
+    uint32_t value = UINT32_MAX;
+    STATUS(api.adm_serial_remaining(reader, &value), OOA_OK);
+    return value;
+}
+
+static void check_serial_config(ooa_adm_serial_config config) {
+    ooa_adm_serial_reader* reader = NULL;
+    config.channels = 3;
+    config.struct_size = offsetof(ooa_adm_serial_config, transport_count);
+    STATUS(api.adm_serial_create(&config, &reader, NULL), OOA_ABI_MISMATCH);
+    config.struct_size = sizeof(config);
+    config.required_flags = 0;
+    STATUS(api.adm_serial_create(&config, &reader, NULL), OOA_INVALID_ARGUMENT);
+    config.required_flags = OOA_ADM_MULTI_TRANSPORT;
+    config.transport_id = "TP_0001";
+    STATUS(api.adm_serial_create(&config, &reader, NULL), OOA_INVALID_ARGUMENT);
+    config.transport_id = NULL;
+    config.channels = 2;
+    STATUS(api.adm_serial_create(&config, &reader, NULL), OOA_INVALID_ARGUMENT);
+    config.channels = 3;
+    STATUS(api.adm_serial_create(&config, &reader, NULL), OOA_OK);
+    api.adm_serial_destroy(reader);
+
+    /* A 1.52 caller only exposes one interleaved input, even with a nonzero tail. */
+    config.struct_size = offsetof(ooa_adm_serial_config, transports);
+    config.required_flags = 0;
+    config.channels = 2;
+    config.transport_id = "TP_0002";
+    STATUS(api.adm_serial_create(&config, &reader, NULL), OOA_OK);
+    ooa_adm_serial_view view = INIT(ooa_adm_serial_view);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)adm_serial_full, sizeof(adm_serial_full) - 1, &view, NULL), OOA_OK);
+    ooa_adm_metadata* metadata = NULL;
+    ooa_adm_metadata_view snapshot = INIT(ooa_adm_metadata_view);
+    ooa_adm_binding_view binding = INIT(ooa_adm_binding_view);
+    binding.transport_id = config.transport_id;
+    binding.transport_track = UINT32_MAX;
+    STATUS(api.adm_serial_metadata(reader, &metadata), OOA_OK);
+    STATUS(api.adm_metadata_info(metadata, &snapshot), OOA_OK);
+    STATUS(api.adm_binding(metadata, 0, &binding), OOA_OK);
+    const float pcm[] = {-.25f, .5f};
+    const ooa_adm_transport_pcm blocks[] = {
+        {"TP_0001", pcm, 0, epoch, 48000, 1, 1}, {"TP_0002", pcm + 1, 0, epoch, 48000, 1, 1},
+    };
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_serial_read_multi(reader, blocks, 2, 1, &frame, NULL), OOA_INVALID_ARGUMENT);
+    CHECK(!frame && remaining(reader) == 4);
+    STATUS(api.adm_serial_read(reader, pcm, 1, &frame, NULL), OOA_OK);
+    CHECK(remaining(reader) == 3);
+    api.frame_release(frame);
+    api.adm_serial_destroy(reader);
+    CHECK(snapshot.transport_id && !strcmp(snapshot.transport_id, "TP_0002"));
+    CHECK(binding.physical_track_known && binding.physical_track == 2);
+    CHECK(!binding.transport_id && !binding.transport_track);
+    api.adm_metadata_release(metadata);
+}
+
+static void reject(ooa_adm_serial_reader* reader, const ooa_adm_transport_pcm* blocks, uint32_t count) {
+    const uint32_t before = remaining(reader);
+    ooa_adm_diagnostic diagnostic = INIT(ooa_adm_diagnostic);
+    ooa_frame* frame = NULL;
+    STATUS(api.adm_serial_read_multi(reader, blocks, count, 1, &frame, &diagnostic), OOA_INVALID_ARGUMENT);
+    CHECK(!frame && diagnostic.status == OOA_INVALID_ARGUMENT && remaining(reader) == before);
+}
+
+static void check_retries(ooa_adm_serial_reader* reader, const ooa_adm_transport_pcm* blocks) {
+    ooa_frame* frame = NULL;
+    const float interleaved[] = {1, 2, 3};
+    STATUS(api.adm_serial_read(reader, interleaved, 1, &frame, NULL), OOA_INVALID_ARGUMENT);
+    CHECK(!frame && remaining(reader) == 37);
+    reject(reader, NULL, 0);
+    reject(reader, blocks, 1);
+    ooa_adm_transport_pcm bad[] = {blocks[0], blocks[0]};
+    reject(reader, bad, 2);
+    bad[1].transport_id = "TP_0003";
+    reject(reader, bad, 2);
+    bad[1] = blocks[1];
+    bad[1].interleaved = NULL;
+    reject(reader, bad, 2);
+    bad[1] = blocks[1];
+    bad[1].frame_count = 0;
+    reject(reader, bad, 2);
+    bad[1] = blocks[1];
+    ++bad[1].channels;
+    bad[1].frame_count = 1;
+    reject(reader, bad, 2);
+    bad[1] = blocks[1];
+    bad[1].sample_rate = 44100;
+    reject(reader, bad, 2);
+    bad[1] = blocks[1];
+    --bad[1].start_sample;
+    reject(reader, bad, 2);
+    --bad[0].start_sample; /* Both agree with each other but lag behind the reader. */
+    reject(reader, bad, 2);
+    bad[0] = blocks[0];
+    bad[1] = blocks[1];
+    bad[1].epoch -= UINT64_C(1) << 32;
+    reject(reader, bad, 2);
+    bad[0].epoch = bad[1].epoch;
+    reject(reader, bad, 2);
+}
+
+static void check_live(const char* directory) {
+    /* TP_0002 comes first in the layout. Its spare track makes the PCM stride observable. */
+    char id[] = "TP_0002";
+    ooa_adm_transport_layout layout[] = {{id, 2}, {"TP_0001", 1}};
+    ooa_adm_serial_config config = {.struct_size = sizeof(config), .required_flags = OOA_ADM_MULTI_TRANSPORT,
+        .programme_id = "APR_1001", .sample_rate = 48000, .epoch = epoch, .transports = layout, .transport_count = 2};
+    check_serial_config(config);
+    ooa_adm_serial_reader* reader = NULL;
+    STATUS(api.adm_serial_create(&config, &reader, NULL), OOA_OK);
+    id[0] = '\0';
+    memset(layout, 0, sizeof(layout));
+    const char* documents[] = {"frame0.xml", "frame1.xml", "frame2.xml"};
+    ooa_frame* held = NULL;
+    ooa_adm_metadata* original = NULL;
+    for (int n = 0; n < 3; ++n) {
+        const int start = 48 * n;
+        source xml = load(directory, documents[n]);
+        ooa_adm_serial_view view = INIT(ooa_adm_serial_view);
+        STATUS(api.adm_serial_push(reader, xml.bytes, xml.size, &view, NULL), OOA_OK);
+        free(xml.bytes);
+        CHECK(view.epoch == epoch && view.start_sample == start && view.sample_count == 48);
+        CHECK(view.status == OOA_ADM_SERIAL_PRESENTED && view.transport_tracks == (n != 1));
+        CHECK(view.type == (n == 1 ? OOA_ADM_SERIAL_INTERMEDIATE : OOA_ADM_SERIAL_FULL));
+        ooa_adm_metadata* metadata = NULL;
+        STATUS(api.adm_serial_metadata(reader, &metadata), OOA_OK);
+        float mono[48], stereo[96];
+        for (int i = 0; i < 48; ++i) {
+            mono[i] = sample(1, start + i);
+            stereo[2 * i] = sample(2, start + i);
+            stereo[2 * i + 1] = .125f;
+        }
+
+        /* First the shorter block, then the caller's limit, then the rest of the interval. */
+        ooa_adm_transport_pcm blocks[] = {
+            {"TP_0001", mono, start, epoch, 48000, 1, 48}, {"TP_0002", stereo, start, epoch, 48000, 2, 11},
+        };
+        ooa_frame* frame = NULL;
+        STATUS(api.adm_serial_read_multi(reader, blocks, 2, 48, &frame, NULL), OOA_OK);
+        CHECK(remaining(reader) == 37);
+        if (n == 0) {
+            held = frame;
+            original = metadata;
+        } else {
+            check_scene(frame, metadata, 0, epoch, start, 11);
+            api.frame_release(frame);
+        }
+        blocks[0] = (ooa_adm_transport_pcm){"TP_0002", stereo + 22, start + 11, epoch, 48000, 2, 37};
+        blocks[1] = (ooa_adm_transport_pcm){"TP_0001", mono + 11, start + 11, epoch, 48000, 1, 37};
+        if (n == 1) check_retries(reader, blocks);
+        STATUS(api.adm_serial_read_multi(reader, blocks, 2, 7, &frame, NULL), OOA_OK);
+        check_scene(frame, metadata, 0, epoch, start + 11, 7);
+        api.frame_release(frame);
+        for (int i = 0; i < 2; ++i) {
+            blocks[i].interleaved += 7 * blocks[i].channels;
+            blocks[i].start_sample += 7;
+            blocks[i].frame_count -= 7;
+        }
+        STATUS(api.adm_serial_read_multi(reader, blocks, 2, 48, &frame, NULL), OOA_OK);
+        check_scene(frame, metadata, 0, epoch, start + 18, 30);
+        api.frame_release(frame);
+        STATUS(api.adm_serial_read_multi(reader, NULL, 0, 48, &frame, NULL), OOA_END);
+        CHECK(!frame && remaining(reader) == 0);
+        if (n) api.adm_metadata_release(metadata);
+        memset(mono, 0, sizeof(mono));
+        memset(stereo, 0, sizeof(stereo));
+    }
+    STATUS(api.adm_serial_reset(reader), OOA_OK);
+    api.adm_serial_destroy(reader);
+    check_scene(held, original, 0, epoch, 0, 11);
+    api.adm_metadata_release(original);
+    api.frame_release(held);
+}
+
+int main(int argc, char** argv) {
+    CHECK(argc == 2);
+    STATUS(ooa_get_api(OOA_ABI_MAJOR, 53, sizeof(api), &api), OOA_OK);
+    CHECK(api.abi_minor >= 53 && api.written_size >= offsetof(ooa_api_v1, adm_serial_read_multi) +
+          sizeof(api.adm_serial_read_multi) && api.adm_reader_open_multi && api.adm_serial_read_multi);
+    const ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_ADM_READ};
+    ooa_capability_info capability = INIT(ooa_capability_info);
+    STATUS(api.query_capability(&query, &capability), OOA_OK);
+    if (!strcmp(argv[1], "--disabled")) {
+        CHECK(!capability.supported);
+        ooa_adm_diagnostic diagnostic = INIT(ooa_adm_diagnostic);
+        ooa_adm_reader* reader = NULL;
+        STATUS(api.adm_reader_open_multi(NULL, 0, NULL, &reader, &diagnostic), OOA_UNSUPPORTED);
+        CHECK(!reader && diagnostic.status == OOA_UNSUPPORTED);
+        ooa_frame* frame = NULL;
+        STATUS(api.adm_serial_read_multi(NULL, NULL, 0, 1, &frame, &diagnostic), OOA_UNSUPPORTED);
+        CHECK(!frame && diagnostic.status == OOA_UNSUPPORTED);
+        return 0;
+    }
+    CHECK(capability.supported);
+    check_files(argv[1]);
+    check_live(argv[1]);
+    return 0;
+}
