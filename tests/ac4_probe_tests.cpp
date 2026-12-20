@@ -2,6 +2,7 @@
 #include <ooa/ac4_probe.hpp>
 
 #include <array>
+#include <bitset>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,21 @@ void reject(Bytes bytes) {
     CHECK(result.consumed_bytes == 0 && result.required_bytes == 0);
 }
 
+void reject_toc(Bytes bytes) {
+    CHECK(probe_ac4_frame(bytes, true).status == Ac4Status::frame_ready);
+    const auto r = inspect_ac4_frame(bytes, true);
+    CHECK(r.status == Ac4Status::error && !r.error.empty() && r.consumed_bytes == 0);
+    CHECK(r.programs.empty() && r.groups.empty() && r.substreams.empty());
+}
+
+Ac4Inspection inspect(Bytes bytes) {
+    auto r = inspect_ac4_frame(bytes, true);
+    if (!r.error.empty()) throw std::runtime_error(std::string(r.error));
+    CHECK(r.status == Ac4Status::frame_ready && r.consumed_bytes == bytes.size());
+    CHECK(r.programs.size() == r.frame.presentations);
+    return r;
+}
+
 Ac4Frame complete(Bytes bytes) {
     const auto result = probe_ac4_frame(bytes);
     CHECK(result.status == Ac4Status::frame_ready && result.error.empty());
@@ -51,8 +67,19 @@ void incremental() {
             const auto result = probe_ac4_frame(prefix);
             CHECK(result.status == Ac4Status::need_input && result.consumed_bytes == 0);
             CHECK(result.required_bytes > n && result.required_bytes <= frame.size());
+            const auto deep = inspect_ac4_frame(prefix);
+            CHECK(deep.status == result.status && deep.required_bytes == result.required_bytes);
             if (n) reject(prefix);
         }
+        const auto r = inspect(frame);
+        CHECK(r.toc_bytes == 8 && r.programs[0].groups == std::vector<unsigned>{0});
+        const auto& a = r.groups.at(0).audio.at(0);
+        CHECK(a.channel_mode == 0 && a.channel_count == 1 && a.original_channel_count == 1);
+        CHECK(a.substream_index == 0 && a.independent_mask == 1 && a.sample_rate == r.frame.sample_rate);
+        const auto& s = r.substreams.at(0);
+        CHECK(s.size_present && s.byte_count == 8 && s.byte_offset == (frame.size() == sizeof(extended) ? 15 : 12));
+        CHECK(s.audio_offset == s.byte_offset + 2 && s.audio_bytes == 3);
+        CHECK(frame[*s.audio_offset] == 0x20 && frame[*s.audio_offset + *s.audio_bytes] == 0xb8);
         stream.insert(stream.end(), frame.begin(), frame.end());
     }
     // Keep the last frame incomplete. A valid first frame still consumes exactly its own bytes.
@@ -92,6 +119,12 @@ void toc() {
     const auto frame = complete(multi);
     CHECK(frame.sequence_counter == 0 && frame.frame_rate_num == 30 && frame.frame_rate_den == 1);
     CHECK(frame.presentations == 6 && frame.payload_base == 41);
+    const auto r = inspect(multi);
+    CHECK(r.toc_bytes == 30 && r.substreams.size() == 1 && r.substreams[0].byte_offset == 75);
+    for (unsigned i = 0; i < 6; ++i) {
+        CHECK(r.programs.at(i).id == i && r.programs[i].groups.at(0) == i);
+        CHECK(r.groups.at(i).audio.at(0).substream_index == 0);
+    }
 
     // Zero presentations. Exercise each defined clock without relying on audio decoding.
     std::uint8_t empty[]{0xac, 0x40, 0x00, 0x06, 0x40, 0x07, 0x41, 0x80, 0x10, 0x00};
@@ -108,6 +141,264 @@ void toc() {
     }
     const std::uint8_t v2[]{0xac, 0x40, 0x00, 0x06, 0x80, 0x07, 0x40, 0xc0, 0x08, 0x00};
     CHECK(complete(v2).bitstream_version == 2);
+}
+
+// Handwritten MSB-first TOC fields, followed by opaque test payloads.
+// The payload marker bytes test bounds and ownership, not audio decoding.
+using Data = std::vector<std::uint8_t>;
+Data packet(std::string_view fields, Data payload) {
+    Data bytes{0xac, 0x40, 0, 0};
+    unsigned bit{};
+    for (const auto c : fields) {
+        if (c == ' ') continue;
+        CHECK(c == '0' || c == '1');
+        if (!(bit % 8)) bytes.push_back(0);
+        if (c == '1') bytes.back() |= static_cast<std::uint8_t>(0x80U >> (bit % 8));
+        ++bit;
+    }
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    bytes[2] = static_cast<std::uint8_t>((bytes.size() - 4) >> 8);
+    bytes[3] = static_cast<std::uint8_t>(bytes.size() - 4);
+    return bytes;
+}
+
+void shared_groups() {
+    // Presentation 1 uses M+E and dialogue. Disabled presentation 2 reuses
+    // the M+E group. Only the dialogue group references an OAMD substream.
+    const std::string first = "10 0000000001 0 1 0011 1 01 000 0 0 "
+                              "0 000 10 111 1 010 0 0000000000 0 0 000 001 0 0 01 00 ";
+    const std::string second = "1 10 111 1 100 0 0000000000 10 000 0 0 01 01 ";
+    const std::string groups = "1 0 1 1 11111101 0 1 10 0 0 1 10 1 001 0 "
+                               "1 0 1 0 1 1 11 000 0 001 1 0 0 0 1 11 010 1 100 0 ";
+    const std::string table = "00 010 00000000010 00000000011 00000001000 00000000010 00000001000";
+    Data data{1, 2, 3, 4, 5, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 6, 17, 18, 19, 20, 21, 22};
+    auto frame = packet(first + second + groups + table, data);
+    const auto r = inspect(frame);
+    CHECK(r.toc_bytes == 27 && r.programs.size() == 2 && r.groups.size() == 2 && r.substreams.size() == 5);
+    const auto& p = r.programs.front();
+    CHECK(p.version == 1 && p.config == 0 && p.id == 1 && p.enabled && p.presentation_substream == 0);
+    CHECK((p.groups == std::vector<unsigned>{0, 1}) && p.md_compat == 7);
+    const auto& q = r.programs.back();
+    CHECK(!q.enabled && q.id == 2 && q.presentation_substream == 1 && q.groups == std::vector<unsigned>{0});
+    CHECK(r.groups[0].content_classifier == 1 && r.groups[1].content_classifier == 4);
+    const auto& music = r.groups[0].audio.at(0);
+    CHECK(music.channel_mode == 12 && music.channel_count == 12 && music.original_channel_count == 8);
+    CHECK(music.substream_index == 2 && music.sample_rate == 48000);
+    CHECK(r.groups[1].oamd_substream == 3 && r.substreams[3].byte_offset == 44 && !r.substreams[3].audio_bytes);
+    const auto& dialogue = r.groups[1].audio.at(0);
+    CHECK(!dialogue.channel_mode && !dialogue.ajoc && dialogue.object_count == 1 && dialogue.substream_index == 4);
+    CHECK(r.substreams[2].audio_offset == 38 && r.substreams[4].audio_offset == 48);
+    CHECK(frame[*r.substreams[2].audio_offset] == 7 && frame[*r.substreams[4].audio_offset] == 17);
+
+    // An audio_size crossing into the next substream must fail even though
+    // enough bytes remain in the complete input.
+    frame[37] = 14;
+    reject_toc(frame);
+    data.pop_back();
+    reject_toc(packet(first + second + groups + table, data));
+    data.push_back(22);
+    reject_toc(packet(first + "1 10 111 1 100 10 0000000000 10 000 0 0 01 01 " + groups + table, data));
+    reject_toc(packet(first + "1 10 111 1 100 0 0000000000 10 000 0 0 01 10 " + groups + table, data));
+}
+
+void embedded_and_fragmented() {
+    // Bitstream v1, config 7. The nested group starts off the byte boundary.
+    const std::string wrapper = "01 0000000001 0 1 1101 1 1 0 0 111 000 10 011 0 0000000000 0 ";
+    const std::string stereo = "1 0 0000000000 0 1 0 1 1 1 10 0 0 1 01 0 0 0 11 00 "
+                               "0 0 10 00000000010 00000001000";
+    const Data data{0, 0, 0, 6, 1, 2, 3, 4, 5, 6};
+    const auto v1 = inspect(packet(wrapper + "00100 0 " + stereo, data));
+    CHECK(v1.programs.at(0).version == 1 && v1.programs[0].alternative && v1.programs[0].md_compat == 3);
+    CHECK(v1.groups.at(0).audio.at(0).substream_version == 1 && v1.groups[0].audio[0].channel_count == 2);
+    CHECK(v1.substreams.at(1).audio_offset == 22 && v1.substreams[1].audio_bytes == 3);
+    reject_toc(packet(wrapper + "00011 0 " + stereo, data));
+    // A length-delimited extension in version 0 may resemble a nested
+    // presentation, but configuration 7 is defined only in version 1.
+    reject_toc(packet("00 0000000001 0 1 1101 1 1 0 0 111 000 0 011 0 0000000000 0 00101 0 "
+                      "1 000 0 0000000000 0 1 0 1 1 10 0 0 1 01 0 0 0 11 00 000000 "
+                      "0 0 10 00000000010 00000001000", data));
+
+    // 120 fps, 1/4-rate A-JOC. Three fullband downmix assignments, common
+    // OAMD extension and 17 fullband upmix signals plus an explicit LFE.
+    const std::string prefix = "10 0000000100 0 1 1100 0 1 0 0 1 110 111 0 11 0000000000 0 000 0 0 01 00 "
+                               "1 0 1 0 0 1 1 0 0010 0 0 0 0 10 0000 0001 0010 "
+                               "1 0 11001 1 1 0 00000000 ";
+    const std::string suffix = "0 0 0 1 0 0000001111 0 0 1 01 0 10 00000000010 00000000000";
+    const auto fragment = inspect(packet(prefix + "1111 0010 " + suffix, {1, 2}));
+    CHECK(fragment.programs.at(0).rate_fraction == 4 && fragment.programs[0].version == 2);
+    const auto& a = fragment.groups.at(0).audio.at(0);
+    CHECK(a.ajoc && a.lfe && a.ajoc_downmix_count == 4 && a.object_count == 18);
+    CHECK(fragment.substreams.at(1).byte_count == 0 && !fragment.substreams[1].audio_offset);
+    reject_toc(packet(prefix + "0011 " + suffix, {1, 2})); // Five static signals in four tracks.
+}
+
+void external_groups() {
+    // Config 5. Group 0 lives on another PID. Local group 1 carries two
+    // channel descriptions and appears first in presentation order.
+    const std::string header = "10 0000000001 0 1 1101 1 1 0 1 0000000000000001 1 " + std::string(128, '0');
+    const std::string program = "0 101 10 111 0 0000000000 0 1 00 ";
+    const std::string groups = "0 0 1 0 1 1 0 001 1 1 0 0 1 1 100 0 "
+                               "1 0 0 00 1 111111101 1 1 11 11 0 1 01 111111110 0 0 1 10 1 000 0 ";
+    const auto r = inspect(packet(header + program + "001 000 0 0 01 00 " + groups +
+                                  "11 00000000010 00000001000 00000001000",
+                                  {0, 1, 0, 6, 1, 2, 3, 4, 5, 6, 0, 6, 7, 8, 9, 10, 11, 12}));
+    const auto& p = r.programs.at(0);
+    CHECK((p.multi_pid && p.config == 5 && p.groups == std::vector<unsigned>{1, 0}));
+    const auto& external = r.groups.at(0).audio.at(0);
+    CHECK(!r.groups[0].oamd_substream && !external.substream_index && external.lfe && external.object_count == 2);
+    const auto& local = r.groups.at(1).audio;
+    CHECK(local.at(0).sample_rate == 192000 && local[0].channel_mode == 14 && local[0].channel_count == 14);
+    CHECK(local.at(1).channel_mode == 15 && local[1].channel_count == 24 && local[1].substream_index == 2);
+
+    // group_index = UINT32_MAX. Extending the clock array by max_index+1
+    // must fail before allocating storage.
+    reject_toc(packet(header + program +
+        "111 101 101 101 101 101 101 101 101 101 101 101 101 101 101 011 000 000 0 0 01 00", {}));
+
+    const auto emdf = inspect(packet("00 0000000001 0 1 0011 1 1 0 0 110 0 01 00 000 1 00 00 00 01 0",
+                                     {1, 2, 3}));
+    CHECK(emdf.groups.empty() && !emdf.programs.at(0).md_compat && emdf.programs[0].config == 6);
+    CHECK(emdf.programs[0].emdf_substreams.at(0) == 0 && !emdf.substreams.at(0).audio_bytes);
+}
+
+void legacy_components() {
+    // Config 2: 7.1 plus HSF, stereo associate, two forms of language tag,
+    // 5- and 3-bit bitrate indicators, and an additional EMDF substream.
+    const auto r = inspect(packet(
+        "00 0000000001 0 1 0011 1 1 0 0 010 0 100 1 010 0 0000000000 1 "
+        "1111011 10 1 00111 1 1 000 1 0 000011 01100101 01101110 01100111 1 00 10 "
+        "10 0 1 010 1 101 1 1 1 1001111111111111 1 01 "
+        "1 1 01 00 000 1 11 000 01 00 00000000 "
+        "00 000 00000001000 00000001000 00000000001 00000000001",
+        {0, 6, 1, 2, 3, 4, 5, 6, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14}));
+    const auto& p = r.programs.at(0);
+    CHECK(p.config == 2 && p.pre_virtualized && p.emdf_substreams == std::vector<unsigned>{3});
+    const auto& main = r.groups.at(0).audio.at(0);
+    CHECK(main.hsf_substream == 2 && main.channel_mode == 8 && main.sample_rate == 96000);
+    CHECK(r.groups.at(1).content_classifier == 5 && r.groups[1].audio.at(0).sample_rate == 48000);
+    CHECK(r.substreams.at(2).byte_offset == 47 && r.substreams.at(3).byte_offset == 48);
+
+    const std::string clock = "00 0000000001 0 1 0011 1 1 0 1 0 000 0 11 0000000000 0 0 0 0 1010 ";
+    const std::string table = "0 0 00 000 00000001000 00000001000 00000001000 00000001000";
+    Data data;
+    for (unsigned i = 0; i < 4; ++i) data.insert(data.end(), std::end(plain) - 8, std::end(plain));
+    const auto many = inspect(packet(clock + "00 " + table, data));
+    CHECK(many.programs.at(0).rate_factor == 4 && many.groups.at(0).audio.at(0).independent_mask == 5);
+    for (unsigned i = 0; i < 4; ++i) CHECK(many.substreams.at(i).audio_offset == 19 + 8 * i);
+    reject_toc(packet(clock + "01 " + table, data)); // Span, not just its first index, must fit.
+}
+
+void size_extensions() {
+    const std::string mono = "00 0000000001 0 1 0011 1 1 0 1 0 000 0 0 0000000000 0 0 0 0 1 00 0 0 01 ";
+    const auto implicit = inspect(packet(mono + "0", {0, 2, 0x11, 0x22, 0x33, 0x44}));
+    const auto& s = implicit.substreams.at(0);
+    CHECK(!s.size_present && s.byte_count == 6 && s.audio_bytes == 1);
+
+    // Substream = 32*1024 + 5 bytes. audio_size = 32768, one metadata
+    // byte, and two bytes of frame fill outside the substream.
+    Data data(32775);
+    data[1] = 1;
+    data[2] = 2;
+    const auto large = inspect(packet(mono + "1 1 0000000101 001 111 000", data));
+    const auto& a = large.substreams.at(0);
+    CHECK(a.byte_count == 32773 && a.audio_offset == a.byte_offset + 3 && a.audio_bytes == 32768);
+    reject_toc(packet(mono + "1 0 0000000010", {0, 1, 0, 0})); // Truncated size extension.
+    reject_toc(packet(mono + "1 1 0000000000 001 111 000", {0, 2, 0x11}));
+}
+
+void presentation_ids() {
+    const std::string legacy = "1 0 000 1 010 0 0000000000 0 0 0 0 1 00 0 0 ";
+    const auto r = inspect(packet("00 0000000001 0 1 0011 1 01 000 0 " + legacy + legacy + "01 0",
+                                  {0, 6, 1, 2, 3, 4, 5, 6}));
+    CHECK(r.programs.at(0).id == 1 && r.programs.at(1).id == 1);
+    const std::string grouped = "1 10 111 1 010 01 0000000000 0 000 0 0 01 00 ";
+    const std::string header = "10 0000000000 0 1 1000 1 01 000 0 0 ";
+    const std::string tail = "1 0 1 1 0 0 0 1 01 0 10 00000000001 00000000001";
+    reject_toc(packet(header + grouped + grouped + tail, {1, 2}));
+}
+
+// At 120 fps two presentations share the /2 payload (index 2), a third
+// uses /4 (index 3). Presentation metadata is in the respective first frame.
+Data mixed_frame(unsigned sequence, const Data& half, const Data& quarter, bool stereo = false) {
+    const bool first2 = sequence % 2 == 0;
+    const bool first4 = sequence % 4 == 0;
+    const std::string sync2 = first2 ? "1" : "0";
+    const std::string sync4 = first4 ? "1" : "0";
+    const auto length = [](std::size_t n) { return std::bitset<11>(n).to_string(); };
+    const auto fields = "10 " + std::bitset<10>(sequence).to_string() + " 0 1 1100 " + sync4 + " 01 010 0 0 "
+        "1 10 111 1 010 10 0000000000 0 000 0 0 0 " + sync2 + " 00 "
+        "1 10 111 1 100 10 0000000000 0 000 0 0 0 " + sync2 + " 00 "
+        "1 10 111 1 110 11 0000000000 0 001 0 0 0 " + sync4 + " 01 "
+        "1 0 1 1 " + (stereo ? "10" : "0") + " 0 0 " + sync2 + " 10 0 "
+        "1 0 1 1 0 0 0 " + sync4 + " 11 000 0 "
+        "00 000 " + length(first2) + length(first4) + length(half.size()) + length(quarter.size());
+    Data data;
+    if (first2) data.push_back(0xaa);
+    if (first4) data.push_back(0xbb);
+    data.insert(data.end(), half.begin(), half.end());
+    data.insert(data.end(), quarter.begin(), quarter.end());
+    return packet(fields, data);
+}
+
+void assembly() {
+    const Data first{0, 6, 0x20, 0, 0, 0xb8, 1, 0};
+    const Data second{0, 7, 0, 0x44, 0x55, 0x66, 0x77};
+    // 1020 -> 1 wraps in the middle of both units. Split audio_size, its
+    // extension, and the audio itself across boundaries including empty pieces.
+    const std::array frames{
+        mixed_frame(1020, {0}, {}),
+        mixed_frame(1, {6, 0x20, 0, 0, 0xb8, 1, 0}, {0, 7}),
+        mixed_frame(2, first, {0, 0x44}),
+        mixed_frame(3, {}, {0x55, 0x66, 0x77})};
+    Ac4Assembler assembler;
+    std::uint64_t offset = 1ULL << 33;
+    std::array<std::uint64_t, 4> offsets{};
+    for (unsigned i = 0; i < frames.size(); ++i) {
+        offsets[i] = offset;
+        const auto ready = assembler.push(inspect(frames[i]), frames[i], offset);
+        offset += frames[i].size();
+        CHECK(ready.error.empty());
+        CHECK(ready.completed.size() == (i == 3 ? 2U : i % 2));
+        if (!(i % 2)) continue;
+        const auto& a = ready.completed.front();
+        CHECK(a.substream_index == 2 && a.rate_fraction == 2 && a.fragments.size() == 2);
+        CHECK(a.bytes == first && a.audio_offset == 2 && a.audio_bytes == 3);
+        CHECK(a.fragments[0].sequence == (i == 1 ? 1020U : 2U) && a.fragments[1].sequence == i);
+        if (i == 3) {
+            const auto& b = ready.completed.back();
+            CHECK(b.substream_index == 3 && b.rate_fraction == 4 && b.fragments.size() == 4);
+            CHECK(b.bytes == second && b.audio_offset == 3 && b.audio_bytes == 3);
+            Data recovered;
+            for (unsigned j = 0; j < 4; ++j) {
+                const auto& f = b.fragments[j];
+                CHECK(f.frame_offset == offsets[j]);
+                const auto piece = Bytes(frames[j]).subspan(f.byte_offset, f.byte_count);
+                recovered.insert(recovered.end(), piece.begin(), piece.end());
+            }
+            CHECK(recovered == second && b.fragments[0].byte_count == 0);
+        }
+    }
+    CHECK(assembler.finish().empty());
+
+    auto wrong = frames[2];
+    wrong[6] |= 0x20; // First /2 frame, still a /4 continuation.
+    reject_toc(wrong);
+    const auto push = [&](const Data& frame) { return assembler.push(inspect(frame), frame, 0); };
+    CHECK(!push(frames[1]).error.empty()); // Standalone continuation.
+    CHECK(push(frames[0]).error.empty() && !push(frames[2]).error.empty()); // Missing frame 1.
+    CHECK(push(frames[0]).error.empty() && !push(mixed_frame(1, {}, {}, true)).error.empty());
+    CHECK(push(frames[0]).error.empty() && !push(mixed_frame(1, {30}, {})).error.empty()); // Audio overrun.
+    CHECK(push(frames[0]).error.empty() && !assembler.finish().empty());
+    CHECK(assembler.finish().empty());
+    const auto splice = mixed_frame(0, first, first);
+    CHECK(push(frames[0]).error.empty() && !push(splice).error.empty());
+    CHECK(push(splice).error.empty() && !push(mixed_frame(6, {}, {})).error.empty()); // Wrong /4 phase.
+    CHECK(push(splice).error.empty() && push(mixed_frame(5, {}, {})).completed.size() == 1);
+    CHECK(push(mixed_frame(6, first, {})).error.empty());
+    CHECK(push(mixed_frame(7, {}, {})).completed.size() == 2 && assembler.finish().empty());
+    CHECK(push(frames[0]).error.empty());
+    assembler.reset();
+    CHECK(push(Data(std::begin(plain), std::end(plain))).completed.empty() && assembler.finish().empty());
 }
 
 void boundaries() {
@@ -172,6 +463,13 @@ void boundaries() {
 int main() try {
     incremental();
     toc();
+    shared_groups();
+    embedded_and_fragmented();
+    external_groups();
+    legacy_components();
+    size_extensions();
+    presentation_ids();
+    assembly();
     boundaries();
     return 0;
 } catch (const std::exception& error) {

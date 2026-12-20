@@ -3,8 +3,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace ooa {
 
@@ -36,5 +38,93 @@ struct Ac4Result {
 // Inspects the common TOC prefix through payload_base. No audio decoding.
 [[nodiscard]] Ac4Result probe_ac4_frame(std::span<const std::uint8_t> bytes,
                                         bool at_end = false) noexcept;
+
+struct Ac4Substream {
+    std::size_t byte_offset{}, byte_count{}; // Offsets from sync word. Count includes possible tail fill if implicit.
+    bool size_present{};
+    // Only populated for unfragmented audio. Excludes the size header and subsequent metadata.
+    std::optional<std::size_t> audio_offset{}, audio_bytes{};
+    // One representative descriptor per fragmented audio payload, even
+    // when several presentations or groups refer to this table entry.
+    struct Source {
+        unsigned rate_fraction{}, group_index{}, audio_index{};
+    };
+    std::optional<Source> fragment_source{};
+};
+
+struct Ac4Audio {
+    std::optional<unsigned> substream_index{}, hsf_substream{}; // Absent for external groups.
+    unsigned sample_rate{}, substream_version{};
+    unsigned independent_mask{}; // Bit i describes substream_index + i.
+    std::optional<unsigned> channel_mode{}; // ch_mode in Part 1 table 88 or Part 2 table 56.
+    unsigned channel_count{}, original_channel_count{}; // Encoded width and signalled original width.
+    // Object counts include explicitly signalled LFE. A-JOC reports the full and core modes separately.
+    unsigned object_count{}, ajoc_downmix_count{};
+    bool ajoc{}, lfe{};
+    bool operator==(const Ac4Audio&) const = default;
+};
+
+struct Ac4Group {
+    std::optional<unsigned> oamd_substream{}, content_classifier{};
+    std::vector<Ac4Audio> audio{};
+};
+
+struct Ac4Presentation {
+    unsigned version{}, rate_factor{1}, rate_fraction{1};
+    std::optional<unsigned> id{}, config{}, md_compat{}, presentation_substream{};
+    std::vector<unsigned> groups{}; // Role order, indices into Ac4Inspection::groups.
+    std::vector<unsigned> emdf_substreams{};
+    bool enabled{true}, pre_virtualized{}, multi_pid{}, alternative{};
+};
+
+struct Ac4Inspection : Ac4Result {
+    std::size_t toc_bytes{}; // Byte-aligned TOC, excluding sync and size fields.
+    std::vector<Ac4Presentation> programs{};
+    std::vector<Ac4Group> groups{};
+    std::vector<Ac4Substream> substreams{};
+};
+
+// Same framing contract as probe_ac4_frame. Resolves the full directory on a
+// worker thread. The result owns its descriptors and retains no input spans.
+[[nodiscard]] Ac4Inspection inspect_ac4_frame(std::span<const std::uint8_t> bytes,
+                                              bool at_end = false);
+
+struct Ac4Fragment {
+    unsigned sequence{};
+    std::uint64_t frame_offset{}; // Supplied by the caller.
+    std::size_t byte_offset{}, byte_count{}; // Relative to that frame's sync word.
+};
+
+struct Ac4Assembled {
+    unsigned substream_index{}, rate_fraction{};
+    std::vector<std::uint8_t> bytes{}; // One complete ac4_substream including its metadata.
+    std::size_t audio_offset{}, audio_bytes{}; // Relative to bytes.
+    std::vector<Ac4Fragment> fragments{};
+};
+
+struct Ac4Assembly {
+    std::string_view error{};
+    std::vector<Ac4Assembled> completed{}; // Only fragmented local audio, once per physical substream.
+};
+
+// One assembler per elementary stream on a worker thread. Supply consecutive
+// frame_ready inspections and the corresponding sync frames. Errors and finish
+// clear all partial payloads. Use reset at an intentional seek.
+class Ac4Assembler {
+public:
+    [[nodiscard]] Ac4Assembly push(const Ac4Inspection& inspection,
+                                   std::span<const std::uint8_t> bytes, std::uint64_t frame_offset);
+    [[nodiscard]] std::string_view finish() noexcept;
+    void reset() noexcept;
+
+private:
+    struct Partial {
+        Ac4Assembled packet{};
+        Ac4Audio coding{};
+    };
+    std::vector<Partial> pending_{};
+    std::size_t substreams_{};
+    unsigned sequence_{}, version_{}, rate_index_{};
+};
 
 } // namespace ooa

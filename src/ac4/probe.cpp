@@ -3,8 +3,11 @@
 
 #include <ooa/bit_reader.hpp>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <limits>
+#include <utility>
 
 namespace ooa {
 namespace {
@@ -43,8 +46,7 @@ constexpr std::array<Rate, 14> rates_48k{{
 }};
 
 // TS 103 190-1 §4.2.3.1 and TS 103 190-2 §6.2.1.1 share this prefix.
-std::string_view read_toc_prefix(std::span<const std::uint8_t> raw, Ac4Frame& frame) noexcept {
-    BitReader bits(raw);
+std::string_view read_toc_prefix(BitReader& bits, Ac4Frame& frame) noexcept {
     std::uint64_t version{}, sequence{}, has_wait{}, wait{};
     if (!bits.read(2, version)) return "truncated AC-4 version";
     if (version == 3) return "unsupported AC-4 bitstream version";
@@ -91,9 +93,7 @@ std::string_view read_toc_prefix(std::span<const std::uint8_t> raw, Ac4Frame& fr
     return {};
 }
 
-} // namespace
-
-Ac4Result probe_ac4_frame(std::span<const std::uint8_t> bytes, bool at_end) noexcept {
+Ac4Result read_frame(std::span<const std::uint8_t> bytes, bool at_end, BitReader& bits) noexcept {
     const auto incomplete = [at_end](std::size_t required) {
         return at_end ? Ac4Result{Ac4Status::error, 0, 0, "truncated AC-4 sync frame"}
                       : Ac4Result{Ac4Status::need_input, 0, required};
@@ -117,9 +117,558 @@ Ac4Result probe_ac4_frame(std::span<const std::uint8_t> bytes, bool at_end) noex
     if (bytes.size() < frame.byte_count) return incomplete(frame.byte_count);
     if (frame.crc_present && !valid_crc(bytes.subspan(2, frame.byte_count - 2)))
         return {Ac4Status::error, 0, 0, "AC-4 CRC mismatch"};
-    const auto error = read_toc_prefix(bytes.subspan(header, frame.raw_frame_bytes), frame);
+    bits = BitReader(bytes.subspan(header, frame.raw_frame_bytes));
+    const auto error = read_toc_prefix(bits, frame);
     if (!error.empty()) return {Ac4Status::error, 0, 0, error};
     return {Ac4Status::frame_ready, frame.byte_count, 0, {}, frame};
+}
+
+using namespace std::string_view_literals;
+
+// Part 1 table 16 and Part 2 §6.2.2.2. A fragmented payload is not
+// necessarily headed by audio_size and can even be empty (§5.1.3).
+std::pair<std::size_t, std::size_t> audio_range(std::span<const std::uint8_t> bytes) {
+    BitReader data(bytes);
+    std::uint64_t header;
+    if (!data.read(16, header)) throw "truncated AC-4 audio size"sv;
+    auto size = header >> 1;
+    if (header & 1) {
+        unsigned high{};
+        if (!variable_bits(data, 7, 0, high)) throw "invalid AC-4 audio size extension"sv;
+        size += std::uint64_t{high} << 15;
+    }
+    if (size > data.remaining_bits() / 8) throw "AC-4 audio exceeds substream"sv;
+    return {data.position() / 8, static_cast<std::size_t>(size)};
+}
+
+// b_audio_ndot can vary between the first fragment and its continuations.
+Ac4Audio audio_coding(Ac4Audio a) {
+    a.independent_mask = 0;
+    return a;
+}
+
+// Part 1 §4.2.3 and Part 2 §6.2.1. Presentations can share a group, so the
+// group's frame clock is resolved before reading its variable number of flags.
+struct Clock {
+    unsigned factor{}, fraction{};
+    bool operator==(const Clock&) const = default;
+};
+
+class Directory {
+    BitReader bits;
+    Ac4Inspection& out;
+    const Ac4Frame& frame;
+    std::vector<unsigned> presentation_ids;
+    // Bound expansion of short descriptors independently of the 24-bit sync frame size.
+    std::uint64_t entries_left{65536};
+
+    void account(std::uint64_t count) {
+        if (count > entries_left) throw "AC-4 directory exceeds inspection limit"sv;
+        entries_left -= count;
+    }
+
+    unsigned read(unsigned width = 1) {
+        std::uint64_t value;
+        if (!bits.read(width, value)) throw "truncated AC-4 TOC"sv;
+        return static_cast<unsigned>(value);
+    }
+
+    void skip_bytes(std::uint64_t count) {
+        if (count > bits.remaining_bits() / 8) throw "truncated AC-4 extension"sv;
+        (void)bits.skip(static_cast<std::size_t>(count) * 8);
+    }
+
+    unsigned variable(unsigned width, unsigned bias = 0) {
+        unsigned value;
+        if (!variable_bits(bits, width, bias, value)) throw "invalid AC-4 integer extension"sv;
+        return value;
+    }
+
+    unsigned index(unsigned width = 2) {
+        const auto n = read(width);
+        return n == (1U << width) - 1 ? variable(2, n) : n;
+    }
+
+    unsigned count() {
+        const auto n = read(2);
+        return n ? n : variable(2, 4);
+    }
+
+    unsigned multiple() {
+        const auto n = read(2) + 2;
+        return n == 5 ? variable(2, n) : n;
+    }
+
+    void emdf(Ac4Presentation& p) {
+        (void)index(); // emdf_version
+        if (read(3) == 7) (void)variable(3, 7);
+        if (read()) {
+            account(1);
+            p.emdf_substreams.push_back(index());
+        }
+        constexpr unsigned lengths[]{0, 1, 4, 16};
+        const auto primary = lengths[read(2)];
+        skip_bytes(primary + lengths[read(2)]);
+    }
+
+    void content(Ac4Group& group) {
+        if (!read()) return;
+        group.content_classifier = read(3);
+        if (read()) {
+            if (read()) (void)read(17); // Serial tag start and chunk.
+            else skip_bytes(read(6));
+        }
+    }
+
+    // Part 1 table 88 and Part 2 table 56 use the same prefix tree up to 7.1.
+    unsigned channel_mode(bool grouped) {
+        if (!read()) return 0;
+        if (!read()) return 1;
+        const auto short_code = read(2);
+        if (short_code < 3) return 2 + short_code;
+        const auto code = read(3);
+        if (code < 6) return 5 + code;
+        if (!grouped) throw "reserved AC-4 channel mode"sv;
+        if (code == 6) return 11 + read();
+        const auto extension = read(2);
+        if (extension == 3) throw "reserved AC-4 channel mode"sv;
+        return 13 + extension;
+    }
+
+    // Part 2 tables 57–59 distinguish coded and original channels.
+    void channels(Ac4Audio& a, bool grouped) {
+        const auto mode = channel_mode(grouped);
+        constexpr unsigned widths[]{1, 2, 3, 5, 6, 7, 8, 7, 8, 7, 8, 11, 12, 13, 14, 24};
+        a.channel_mode = mode;
+        a.channel_count = a.original_channel_count = widths[mode];
+        if (mode >= 11 && mode <= 14) {
+            if (!read()) a.original_channel_count -= 2;
+            if (!read()) --a.original_channel_count;
+            a.original_channel_count -= 4 - 2 * static_cast<unsigned>(std::popcount(read(2)));
+        }
+    }
+
+    unsigned isf() {
+        constexpr unsigned sizes[]{4, 8, 10, 14, 15, 30};
+        const auto config = read(3);
+        if (config >= std::size(sizes)) throw "reserved AC-4 ISF configuration"sv;
+        return sizes[config];
+    }
+
+    // Part 2 tables 63–66. Count only fullband static objects. The two LFE
+    // flags in a bed assignment are ignored for A-JOC per §6.3.2.10.8.2.
+    void ajoc_assignment(unsigned signals) {
+        if (read()) return; // Dynamic objects only.
+        unsigned assigned{};
+        if (read()) {
+            assigned = isf();
+        } else if (read()) {
+            constexpr unsigned beds[]{2, 3, 5, 7, 9, 7, 9, 11};
+            assigned = beds[read(3)];
+        } else if (read()) {
+            if (read()) {
+                assigned = static_cast<unsigned>(std::popcount(read(17) & ~((1U << 3) | (1U << 16))));
+            } else {
+                const auto flags = read(10);
+                assigned = 2 * static_cast<unsigned>(std::popcount(flags & 0x1f9U)) + ((flags >> 1) & 1);
+            }
+        } else {
+            assigned = 1 + read(static_cast<unsigned>(std::bit_width(signals - 1)));
+            if (assigned > signals) throw "invalid AC-4 bed assignment count"sv;
+            for (unsigned i = 0; i < assigned; ++i)
+                if (read(4) == 3) throw "reserved AC-4 bed assignment"sv;
+            return;
+        }
+        if (assigned > signals) throw "AC-4 static objects exceed A-JOC signals"sv;
+    }
+
+    void objects(Ac4Audio& a) {
+        a.ajoc = read();
+        if (a.ajoc) {
+            a.lfe = read();
+            unsigned downmix = 5;
+            if (!read()) {
+                downmix = read(4) + 1;
+                ajoc_assignment(downmix);
+            }
+            if (read()) { // Bounded OAMD common data (§6.2.8.1).
+                if (!read()) (void)read(5);
+                (void)read();
+                if (read()) skip_bytes(read() ? variable(2, 2) : 1);
+            }
+            auto upmix = read(4) + 1;
+            if (upmix == 16) upmix = variable(3, 16);
+            if (a.lfe && upmix == std::numeric_limits<unsigned>::max())
+                throw "AC-4 object count overflow"sv;
+            ajoc_assignment(upmix);
+            a.ajoc_downmix_count = downmix + a.lfe;
+            a.object_count = upmix + a.lfe;
+            return;
+        }
+
+        // Table 60 defines the track count. A bed or ISF assignment can
+        // extend across multiple substreams and is not a local track count.
+        constexpr unsigned fullband[]{0, 1, 2, 3, 5};
+        const auto code = read(3);
+        if (code >= std::size(fullband)) throw "reserved AC-4 object count"sv;
+        if (read()) {
+            a.lfe = read();
+        } else if (read()) {
+            if (read()) { // Bed start.
+                if (read()) (void)read(3);
+                else (void)read(read() ? 17 : 10);
+            }
+        } else if (read()) {
+            if (read()) (void)isf();
+        } else {
+            skip_bytes(read(4));
+        }
+        a.object_count = fullband[code] + a.lfe;
+    }
+
+    void audio(Ac4Group& group, unsigned factor, bool grouped, bool channel, bool present, bool hsf) {
+        account(1);
+        auto& a = group.audio.emplace_back();
+        if (grouped) a.substream_version = channel && frame.bitstream_version == 1 ? read() : 1;
+        if (channel) channels(a, grouped);
+        else objects(a);
+        a.sample_rate = frame.sample_rate;
+        if (frame.sample_rate == 48000 && read()) a.sample_rate *= read() ? 4 : 2;
+        if (read() && (read(3) & 1)) (void)read(2); // Part 1 table 90.
+        if (a.channel_mode && *a.channel_mode >= 7 && *a.channel_mode <= 10) (void)read();
+        if (!grouped) content(group);
+        for (unsigned i = 0; i < factor; ++i) a.independent_mask |= read() << i;
+        if (present) {
+            a.substream_index = index();
+            if (hsf) a.hsf_substream = index();
+        }
+    }
+
+    void group(unsigned factor) {
+        auto& g = out.groups.emplace_back();
+        const bool present = read();
+        const bool hsf = read();
+        const auto n = read() ? 1 : multiple();
+        const bool channel = read();
+        if (!channel && read()) {
+            (void)read(); // b_oamd_ndot
+            if (present) g.oamd_substream = index();
+        }
+        for (unsigned i = 0; i < n; ++i) audio(g, factor, true, channel, present, hsf);
+        content(g);
+    }
+
+    void clock(Ac4Presentation& p, bool grouped) {
+        const auto f = frame.frame_rate_index;
+        p.rate_factor = 1;
+        if ((f <= 4 || (f >= 7 && f <= 9)) && read())
+            p.rate_factor = (f >= 2 && f <= 4 && read()) ? 4 : 2;
+        if (grouped && f >= 5 && f <= 12 && p.rate_factor == 1 && read())
+            p.rate_fraction = (f >= 10 && read()) ? 4 : 2;
+    }
+
+    void configuration(Ac4Presentation& p) {
+        p.config.reset();
+        if (!read()) p.config = index(3);
+    }
+
+    void components(Ac4Presentation& p, bool grouped) {
+        bool hsf{};
+        unsigned n = 1;
+        if (p.config) {
+            if (grouped) p.multi_pid = read();
+            else hsf = read();
+            if (*p.config <= 4) n = *p.config < 3 ? 2 : 3;
+            else if (*p.config == 5 && grouped) n = multiple();
+            else if (*p.config > 5) throw "unsupported AC-4 presentation configuration"sv;
+        }
+        account(n);
+        for (unsigned i = 0; i < n; ++i) {
+            if (frame.bitstream_version == 2) {
+                p.groups.push_back(index(3));
+            } else {
+                p.groups.push_back(static_cast<unsigned>(out.groups.size()));
+                if (grouped) group(p.rate_factor);
+                else audio(out.groups.emplace_back(), p.rate_factor, false, true, true, hsf && i == 0);
+            }
+        }
+    }
+
+    void additional_emdf(Ac4Presentation& p) {
+        const auto n = count();
+        for (unsigned i = 0; i < n; ++i) emdf(p);
+    }
+
+    void presentation_body(Ac4Presentation& p, bool grouped) {
+        if (p.config == 6) {
+            additional_emdf(p);
+            return;
+        }
+        const bool embedded = grouped && frame.bitstream_version == 1;
+        if (!embedded) p.md_compat = read(3);
+        if (read()) {
+            p.id = variable(2);
+            // Part 1 IDs indicate membership. Only Part 2 §6.3.2.2.4a
+            // assigns a unique identifier in ac4_presentation_v1_info.
+            if (grouped) presentation_ids.push_back(*p.id);
+        }
+        clock(p, grouped);
+        if (frame.iframe_global && frame.sequence_counter % p.rate_fraction)
+            throw "AC-4 continuation declares a global I-frame"sv;
+        emdf(p);
+        if (grouped && read()) p.enabled = read();
+
+        if (!grouped && p.version == 1) {
+            // A version-1 wrapper counts the nested presentation in bytes
+            // relative to this bit position, not to the start of the TOC.
+            (void)read(); // b_hsf_ext of the wrapper
+            std::uint64_t length = read(5);
+            if (read()) length += std::uint64_t{variable(2)} << 5;
+            auto nested = bits;
+            skip_bytes(length);
+            std::swap(nested, bits);
+            (void)bits.limit(static_cast<std::size_t>(length) * 8);
+            configuration(p);
+            presentation_body(p, true);
+            bits = nested;
+        } else {
+            components(p, grouped);
+        }
+        p.pre_virtualized |= read() != 0;
+        const bool additional = read();
+        if (grouped) {
+            p.alternative = read();
+            (void)read(); // b_pres_ndot
+            p.presentation_substream = index();
+        }
+        if (additional) additional_emdf(p);
+    }
+
+    void presentations() {
+        const bool grouped = frame.bitstream_version == 2;
+        if (grouped && read()) {
+            (void)read(16);
+            if (read()) skip_bytes(16);
+        }
+        account(frame.presentations);
+        for (unsigned i = 0; i < frame.presentations; ++i) {
+            auto& p = out.programs.emplace_back();
+            configuration(p);
+            while (read())
+                if (++p.version > 2) throw "unsupported AC-4 presentation version"sv;
+            // Part 2 table 4: only version 1 can contain a wrapped presentation.
+            const bool wrapper = frame.bitstream_version == 1 && p.config == 7;
+            if (grouped ? p.version == 0 : p.version != static_cast<unsigned>(wrapper))
+                throw "invalid AC-4 presentation version"sv;
+            presentation_body(p, grouped);
+        }
+        std::sort(presentation_ids.begin(), presentation_ids.end());
+        if (std::adjacent_find(presentation_ids.begin(), presentation_ids.end()) != presentation_ids.end())
+            throw "duplicate AC-4 presentation ID"sv;
+    }
+
+    std::vector<Clock> resolve_groups() {
+        std::vector<Clock> clocks;
+        for (const auto& p : out.programs) {
+            const Clock c{p.rate_factor, p.rate_fraction};
+            for (const auto i : p.groups) {
+                if (i >= clocks.size()) {
+                    const auto start = static_cast<unsigned>(clocks.size());
+                    if (frame.bitstream_version == 2) account(std::uint64_t{i} - start + 1);
+                    clocks.resize(std::size_t{i} + 1);
+                }
+                if (clocks[i].factor && clocks[i] != c) throw "conflicting AC-4 group clocks"sv;
+                clocks[i] = c;
+            }
+        }
+        if (frame.bitstream_version == 2) {
+            for (const auto c : clocks) {
+                if (!c.factor) throw "unsupported unreferenced AC-4 substream group"sv;
+                group(c.factor);
+            }
+        }
+        return clocks;
+    }
+
+    void table() {
+        const auto n = count();
+        const bool explicit_size = n > 1 || read();
+        account(n);
+        for (unsigned i = 0; i < n; ++i) {
+            auto& s = out.substreams.emplace_back();
+            s.size_present = explicit_size;
+            if (explicit_size) {
+                const bool more = read();
+                std::uint64_t size = read(10);
+                if (more) size += std::uint64_t{variable(2)} << 10;
+                if (size > frame.raw_frame_bytes) throw "invalid AC-4 substream size"sv;
+                s.byte_count = static_cast<std::size_t>(size);
+            }
+        }
+        (void)bits.align_to_byte();
+        out.toc_bytes = bits.position() / 8;
+        if (frame.payload_base > bits.remaining_bits() / 8) throw "AC-4 payload base exceeds frame"sv;
+        auto remaining = bits.remaining_bits() / 8 - frame.payload_base;
+        const auto raw_end = frame.byte_count - (frame.crc_present ? 2 : 0);
+        for (auto& s : out.substreams) {
+            s.byte_offset = raw_end - remaining;
+            if (!explicit_size) s.byte_count = remaining;
+            if (s.byte_count > remaining) throw "AC-4 substream exceeds frame"sv;
+            remaining -= s.byte_count;
+        }
+    }
+
+    void references(std::span<const std::uint8_t> input, const std::vector<Clock>& clocks) {
+        // Table 50 maps each reference type to one payload syntax. A shared
+        // index must not be interpreted as both audio and metadata.
+        enum class Kind { unused, audio, fragment, hsf, presentation, emdf, oamd };
+        std::vector<Kind> kinds(out.substreams.size());
+        const auto bind = [&](std::optional<unsigned> i, Kind kind) {
+            if (!i) return;
+            if (*i >= kinds.size()) throw "invalid AC-4 substream index"sv;
+            auto& current = kinds[*i];
+            if (current == kind) return;
+            if (current != Kind::unused) throw "conflicting AC-4 substream references"sv;
+            current = kind;
+            if (kind == Kind::audio) {
+                auto& s = out.substreams[*i];
+                const auto [offset, size] = audio_range(input.subspan(s.byte_offset, s.byte_count));
+                s.audio_offset = s.byte_offset + offset;
+                s.audio_bytes = size;
+            }
+        };
+        for (const auto& p : out.programs) {
+            bind(p.presentation_substream, Kind::presentation);
+            for (const auto i : p.emdf_substreams) bind(i, Kind::emdf);
+        }
+        for (unsigned i = 0; i < out.groups.size(); ++i) {
+            const auto& g = out.groups[i];
+            bind(g.oamd_substream, Kind::oamd);
+            for (unsigned k = 0; k < g.audio.size(); ++k) {
+                const auto& a = g.audio[k];
+                bind(a.hsf_substream, Kind::hsf);
+                if (!a.substream_index) continue;
+                if (clocks[i].fraction == 1) {
+                    for (unsigned j = 0; j < clocks[i].factor; ++j) bind(*a.substream_index + j, Kind::audio);
+                    continue;
+                }
+                // Part 2 §6.2.1.4: a fraction > 1 implies factor = 1.
+                bind(a.substream_index, Kind::fragment);
+                auto& source = out.substreams[*a.substream_index].fragment_source;
+                if (source) {
+                    const auto& other = out.groups[source->group_index].audio[source->audio_index];
+                    if (source->rate_fraction != clocks[i].fraction || audio_coding(a) != audio_coding(other))
+                        throw "conflicting AC-4 fragment descriptors"sv;
+                } else {
+                    source = Ac4Substream::Source{clocks[i].fraction, i, k};
+                }
+            }
+        }
+    }
+
+public:
+    Directory(BitReader prefix, Ac4Inspection& result) : bits(prefix), out(result), frame(result.frame) {}
+
+    void parse(std::span<const std::uint8_t> input) {
+        presentations();
+        const auto clocks = resolve_groups();
+        table();
+        references(input, clocks);
+    }
+};
+} // namespace
+
+Ac4Result probe_ac4_frame(std::span<const std::uint8_t> bytes, bool at_end) noexcept {
+    BitReader bits({});
+    return read_frame(bytes, at_end, bits);
+}
+
+Ac4Inspection inspect_ac4_frame(std::span<const std::uint8_t> bytes, bool at_end) try {
+    BitReader bits({});
+    Ac4Inspection result;
+    static_cast<Ac4Result&>(result) = read_frame(bytes, at_end, bits);
+    if (result.status == Ac4Status::frame_ready) Directory(bits, result).parse(bytes);
+    return result;
+} catch (std::string_view error) {
+    return {{Ac4Status::error, 0, 0, error}};
+}
+
+Ac4Assembly Ac4Assembler::push(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
+                               std::uint64_t frame_offset) try {
+    const auto& frame = info.frame;
+    if (info.status != Ac4Status::frame_ready || bytes.size() < frame.byte_count)
+        throw "incomplete AC-4 frame for assembly"sv;
+    const auto sequence = frame.sequence_counter;
+    if (!pending_.empty()) {
+        // A splice (0) starts a new unit. Its successor may have any nonzero
+        // sequence counter, but the phase must still match each partial unit.
+        if (!sequence || (sequence_ && sequence != sequence_ % 1020 + 1))
+            throw "discontinuous AC-4 fragment sequence"sv;
+        if (version_ != frame.bitstream_version || rate_index_ != frame.frame_rate_index ||
+            substreams_ != info.substreams.size())
+            throw "AC-4 frame configuration changed during assembly"sv;
+    }
+
+    // §5.1.3. Both lists are in physical substream order. Walk each table
+    // entry once regardless of the number of presentations sharing it.
+    Ac4Assembly result;
+    std::vector<Partial> next;
+    auto previous = pending_.begin();
+    for (unsigned i = 0; i < info.substreams.size(); ++i) {
+        const auto& s = info.substreams[i];
+        if (!s.fragment_source) continue;
+        const auto [fraction, group, audio] = *s.fragment_source;
+        const auto coding = audio_coding(info.groups[group].audio[audio]);
+        const auto phase = sequence % fraction;
+        Partial part;
+        if (phase == 0) {
+            part.packet.substream_index = i;
+            part.packet.rate_fraction = fraction;
+            part.coding = coding;
+        } else {
+            if (previous == pending_.end() || previous->packet.substream_index != i ||
+                previous->packet.rate_fraction != fraction || previous->packet.fragments.size() != phase)
+                throw "missing or misaligned AC-4 audio fragment"sv;
+            if (previous->coding != coding) throw "AC-4 audio coding changed during assembly"sv;
+            part = std::move(*previous++);
+        }
+
+        auto& packet = part.packet;
+        const auto fragment = bytes.subspan(s.byte_offset, s.byte_count);
+        packet.fragments.push_back({sequence, frame_offset, s.byte_offset, s.byte_count});
+        packet.bytes.insert(packet.bytes.end(), fragment.begin(), fragment.end());
+        if (phase + 1 == fraction) {
+            const auto [offset, size] = audio_range(packet.bytes);
+            packet.audio_offset = offset;
+            packet.audio_bytes = size;
+            result.completed.push_back(std::move(packet));
+        } else {
+            next.push_back(std::move(part));
+        }
+    }
+    if (previous != pending_.end()) throw "missing AC-4 audio fragment"sv;
+    pending_ = std::move(next);
+    sequence_ = sequence;
+    version_ = frame.bitstream_version;
+    rate_index_ = frame.frame_rate_index;
+    substreams_ = info.substreams.size();
+    return result;
+} catch (std::string_view error) {
+    reset();
+    return {error};
+} catch (...) {
+    reset();
+    throw;
+}
+
+std::string_view Ac4Assembler::finish() noexcept {
+    const bool complete = pending_.empty();
+    reset();
+    return complete ? std::string_view{} : "truncated AC-4 audio fragment sequence"sv;
+}
+
+void Ac4Assembler::reset() noexcept {
+    pending_.clear();
 }
 
 } // namespace ooa
