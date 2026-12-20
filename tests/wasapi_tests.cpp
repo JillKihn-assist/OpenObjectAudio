@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: Apache-2.0
+// The real transport queue feeds a memory-only endpoint. No Windows API.
+#include "../src/platform/wasapi_session.hpp"
+#include "fixtures/dts_audio.hpp"
+#include "fixtures/ffmpeg/mono_frame.hpp"
+
+#include <cstdlib>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+namespace {
+using namespace ooa::wasapi;
+using State = Output::State;
+using Bytes = std::vector<std::uint8_t>;
+constexpr Output::Settings mono{48000, 4};
+constexpr Output::Settings stereo{48000, 3};
+
+void check(bool ok, const char* expression, int line) {
+    if (!ok) {
+        std::cerr << line << ": " << expression << '\n';
+        std::exit(1);
+    }
+}
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+struct Source {
+    ooa_transport_api_v1 api{};
+    ooa_transport* queue{};
+    Bytes wire;
+
+    explicit Source(unsigned format = OOA_TRANSPORT_AC3) {
+        CHECK(ooa_transport_get_api(1, 5, sizeof(api), &api) == OOA_TRANSPORT_OK);
+        CHECK((format ? api.create(format, &queue) : api.create_dts_uhd(8, 8, 4, &queue)) == OOA_TRANSPORT_OK);
+        CHECK(api.prepare_output(queue, 8) == OOA_TRANSPORT_OK);
+    }
+    ~Source() { api.destroy(queue); }
+
+    void append(const auto& result) {
+        for (unsigned i = 0; i < result.burst_count; ++i) {
+            const auto& b = result.bursts[i];
+            wire.insert(wire.end(), b.bytes, b.bytes + b.byte_count);
+        }
+    }
+    void push(const Bytes& au) {
+        ooa_transport_sequence result{};
+        CHECK(api.push_sequence(queue, au.data(), static_cast<unsigned>(au.size()), &result) == OOA_TRANSPORT_OK);
+        append(result);
+    }
+    void finish() {
+        ooa_transport_result result{};
+        CHECK(api.finish(queue, &result) == OOA_TRANSPORT_OK);
+        append(result);
+    }
+};
+
+struct Endpoint {
+    static constexpr int not_aligned = -1, unsupported = -2, disconnected = -3, timed_out = -4,
+                         buffer_error = -6;
+    static State failure(int hr) {
+        if (hr == disconnected) return State::interrupted;
+        if (hr == timed_out) return State::timeout;
+        if (hr == unsupported) return State::unsupported_format;
+        return State::unavailable;
+    }
+
+    std::uint32_t frames{512}, aligned{}, stride{};
+    std::array<std::uint8_t, 52> descriptor{};
+    std::wstring id;
+    std::vector<std::int64_t> periods;
+    Bytes packet, received;
+    unsigned opens{}, reactivations{}, starts{}, stops{}, gets{}, releases{}, waits{}, polls{}, reads{};
+    int open_error{}, wait_error{}, get_error{}, release_error{}, stop_error{}, imprecise{};
+    bool active{}, acquired{};
+    std::uint64_t ticks{}, qpc{};
+    int open(const wchar_t* name, const std::array<std::uint8_t, 52>& format) {
+        ++opens;
+        CHECK(!active);
+        id = name;
+        descriptor = format;
+        stride = ooa::iec::word(format, 12);
+        received.clear();
+        ticks = qpc = 0;
+        return open_error;
+    }
+    int minimum_period(std::int64_t& value) { value = 40000; return 0; }
+    int initialize(std::int64_t value) {
+        periods.push_back(value);
+        return aligned && !reactivations ? not_aligned : 0;
+    }
+    int reactivate() { ++reactivations; return 0; }
+    int size(std::uint32_t& value) { value = aligned && !reactivations ? aligned : frames; return 0; }
+    int connect(std::uint64_t& frequency) {
+        packet.resize(frames * stride);
+        const unsigned rate = ooa::iec::word(descriptor, 4) | (ooa::iec::word(descriptor, 6) << 16);
+        frequency = rate * 3;
+        return 0;
+    }
+    int get_buffer(unsigned count, std::uint8_t*& data) {
+        CHECK(count == frames && !acquired && (active || received.empty()));
+        ++gets;
+        if (get_error) return get_error;
+        acquired = true;
+        data = packet.data();
+        return 0;
+    }
+    int release_buffer(unsigned count) {
+        CHECK(count == frames && acquired);
+        acquired = false;
+        ++releases;
+        if (release_error) return release_error;
+        received.insert(received.end(), packet.begin(), packet.end());
+        return 0;
+    }
+    int start() {
+        CHECK(!active && received == packet && !acquired);
+        ++starts;
+        active = true;
+        return 0;
+    }
+    int wait(unsigned) {
+        CHECK(active);
+        ++waits;
+        ticks = 3 * (received.size() / stride - frames);
+        return wait_error;
+    }
+    int position(std::uint64_t& value, std::uint64_t& timestamp) {
+        ++reads;
+        if (imprecise > 0) { --imprecise; return 1; }
+        value = ticks;
+        timestamp = ++qpc;
+        return 0;
+    }
+    void wait_for_clock() { ++polls; ticks = 3 * received.size() / stride; }
+    int close(bool started) {
+        CHECK(active == started && !acquired);
+        if (started) ++stops;
+        active = false;
+        return stop_error;
+    }
+};
+
+void deliver(Source& source, Output::Settings settings, unsigned frames) {
+    source.finish();
+    std::istringstream input(std::string(source.wire.begin(), source.wire.end()));
+    const auto stream = ooa::iec::inspect_bursts(input);
+    CHECK(stream.error.empty());
+    Endpoint device;
+    device.frames = frames;
+    Session session(device);
+    // A rejected request must leave frame zero available for negotiation.
+    if (stream.source_channels) {
+        auto wrong = settings;
+        wrong.speaker_mask = stream.source_channels == 1 ? stereo.speaker_mask : mono.speaker_mask;
+        CHECK(session.start(L"selected", source.queue, wrong).state == State::unsupported_format);
+    }
+    if (stream.source_rate_hz) {
+        auto wrong = settings;
+        wrong.content_rate_hz *= 2;
+        CHECK(session.start(L"selected", source.queue, wrong).state == State::unsupported_format);
+    }
+    CHECK(!device.opens);
+    auto status = session.start(L"selected", source.queue, settings);
+    CHECK(status.state == State::running && status.buffer_frames == frames);
+    CHECK(device.descriptor == describe(stream, {settings.content_rate_hz, settings.speaker_mask}));
+    CHECK(device.id == L"selected" && status.carrier_rate_hz == stream.rate_hz);
+    CHECK(status.submitted_frames == frames && !device.waits);
+    CHECK(session.start(L"other", source.queue, settings).state == State::busy);
+    CHECK(device.opens == 1 && device.id == L"selected");
+    device.imprecise = 1;
+    while (status.state == State::running) status = session.pump(1000);
+    CHECK(status.state == State::drained && !status.hresult && !status.trailing_frames);
+    CHECK(status.submitted_frames == stream.carrier_frames() && device.received == source.wire);
+    CHECK(status.clock_position == stream.carrier_frames() * 3 && status.clock_frequency == stream.rate_hz * 3);
+    CHECK(device.polls == 1 && device.reads == device.waits + 2);
+    CHECK(device.gets == device.releases && device.gets == device.waits);
+    CHECK(session.stop().state == State::drained && device.stops == 1);
+}
+
+void carriers() {
+    Source ac3;
+    auto frame = eac3_fixture::ac3_mono();
+    for (unsigned i = 0; i < 3; ++i) {
+        frame[5] = static_cast<std::uint8_t>(0x40 + i);
+        ac3.push(frame);
+    }
+    deliver(ac3, {48000, 4, 0, 0, 4608}, 1152); // A packet straddles two different periods.
+
+    Source eac3;
+    eac3.push(eac3_fixture::mono_frame(6, false, false).bytes);
+    deliver(eac3, mono, 2048);
+
+    Source core(OOA_TRANSPORT_DTS_CORE);
+    core.push(dts_fixture::core());
+    core.push(dts_fixture::core(384, false, 16, 13, false, {32, 0}));
+    deliver(core, stereo, 768);
+
+    auto unit = dts_fixture::core(1024);
+    const auto exss = dts_fixture::exss(2, 16, true);
+    unit.insert(unit.end(), exss.begin(), exss.end());
+    Source hd(OOA_TRANSPORT_DTS_HD);
+    hd.push(unit);
+    deliver(hd, stereo, 1024);
+
+    Source mat(OOA_TRANSPORT_TRUEHD_MAT);
+    // Synthetic two-channel FBA major sync from truehd_probe.py.
+    mat.push({0x80,0x1b,0xff,0xd8,0xf8,0x72,0x6f,0xba,0x00,0x07,0x80,0x0f,0xb7,0x52,0x00,0x00,
+              0x00,0x00,0x8c,0x7f,0x10,0x14,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x4c,0xa0,
+              0x20,0x0a,0xf1,0xea,0x00,0x00,0x01,0x10,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+              0x00,0x02,0xd2,0x80,0xf3,0xd8});
+    deliver(mat, stereo, 1280);
+
+    Endpoint device;
+    Session session(device);
+    Source two(OOA_TRANSPORT_DTS_HD_2CH);
+    two.push(unit);
+    CHECK(session.start(L"id", two.queue, stereo).state == State::unsupported_format);
+    Source uhd(0);
+    Bytes sync{0x40,0x41,0x1b,0xf2,0x2a,0x18,0x03,0x20,0x60,0x73,0x6e};
+    for (unsigned i = 11; i < 26; ++i) sync.push_back(static_cast<std::uint8_t>(i));
+    uhd.push(sync);
+    CHECK(session.start(L"id", uhd.queue, stereo).state == State::unsupported_format);
+    Source mismatch;
+    CHECK(session.start(L"id", mismatch.queue, mono).state == State::invalid_source);
+    mismatch.push(frame);
+    CHECK(session.start(L"id", mismatch.queue, {44100, 4}).state == State::unsupported_format);
+    CHECK(!device.opens);
+    CHECK(session.start(L"id", mismatch.queue, mono).state == State::running);
+    CHECK(session.stop().state == State::stopped);
+    CHECK(session.start(L"id", mismatch.queue, mono).state == State::invalid_source);
+    CHECK(device.opens == 1);
+}
+
+void negotiation_and_restart() {
+    Endpoint device;
+    Session session(device);
+    Source source;
+    source.push(eac3_fixture::ac3_mono());
+    device.aligned = 256;
+    auto status = session.start(L"id", source.queue, {48000, 4, 0, 128});
+    CHECK(status.state == State::running && device.reactivations == 1);
+    CHECK(device.periods == std::vector<std::int64_t>({40000, 53333}));
+    CHECK(status.buffer_frames == 512 && status.submitted_frames == 512);
+    device.release_error = Endpoint::disconnected;
+    device.stop_error = -5;
+    status = session.pump(1000);
+    CHECK(status.state == State::interrupted && status.hresult == Endpoint::disconnected);
+    CHECK(status.submitted_frames == 512 && device.stops == 1 && !device.active);
+    CHECK(session.pump(1000).state == State::interrupted && device.gets == 2);
+
+    CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+    source.push(eac3_fixture::ac3_mono());
+    source.finish();
+    device.release_error = device.stop_error = 0;
+    status = session.start(L"new route", source.queue, mono);
+    CHECK(status.state == State::running && !status.hresult && !status.clock_position);
+    CHECK(device.opens == 2 && device.id == L"new route" && device.starts == 2);
+    CHECK(session.stop().state == State::stopped && device.stops == 2);
+}
+
+void short_packet() {
+    for (unsigned length : {1536u, 0u}) {
+        Source source;
+        source.push(eac3_fixture::ac3_mono());
+        source.finish();
+        Endpoint device;
+        device.frames = 1024;
+        Session session(device);
+        auto status = session.start(L"id", source.queue, {48000, 4, 0, 0, length});
+        if (!length) {
+            CHECK(status.state == State::running);
+            status = session.pump(1000);
+        }
+        CHECK(status.state == State::incomplete_packet && status.trailing_frames == 512);
+        CHECK(status.submitted_frames == (length ? 0u : 1024u));
+        CHECK(device.gets == (length ? 0u : 1u) && device.gets == device.releases);
+        CHECK(device.starts == device.gets && device.polls == device.gets);
+        CHECK(std::equal(device.received.begin(), device.received.end(), source.wire.begin()));
+        if (length) {
+            device.frames = 1536;
+            CHECK(session.start(L"id", source.queue, mono).state == State::running);
+            CHECK(session.pump(1000).state == State::drained);
+            CHECK(device.received == source.wire);
+        }
+    }
+    Source source;
+    source.push(eac3_fixture::ac3_mono());
+    Endpoint device;
+    device.frames = 1024;
+    Session session(device);
+    CHECK(session.start(L"id", source.queue, mono).state == State::running);
+    CHECK(session.pump(1000).state == State::underrun);
+    CHECK(device.gets == 1 && device.stops == 1 && !device.polls);
+}
+
+void buffer_retry() {
+    for (bool repeated : {false, true}) {
+        Endpoint device;
+        device.frames = 1536;
+        Session session(device);
+        Source source;
+        auto unit = eac3_fixture::ac3_mono();
+        source.push(unit);
+        CHECK(session.start(L"id", source.queue, mono).state == State::running);
+        unit[5] |= 1;
+        source.push(unit);
+        device.get_error = Endpoint::buffer_error;
+        const auto deferred = session.pump(1000);
+        CHECK(deferred.state == State::running && deferred.submitted_frames == 1536);
+        CHECK(device.gets == 2 && device.releases == 1);
+        unit[5] |= 2;
+        source.push(unit);
+        source.finish();
+        if (repeated) {
+            CHECK(session.pump(1000).hresult == Endpoint::buffer_error);
+            CHECK(!device.active && device.gets == 3 && device.releases == 1);
+        } else {
+            device.get_error = 0;
+            CHECK(session.pump(1000).submitted_frames == 3072);
+            CHECK(session.pump(1000).submitted_frames == 4608);
+            CHECK(session.pump(1000).state == State::drained);
+            CHECK(device.received == source.wire && device.releases == 3);
+        }
+    }
+}
+
+struct ManualClock {
+    using time_point = std::chrono::steady_clock::time_point;
+    static inline time_point time{};
+    static time_point now() { return time; }
+};
+
+void drain_deadline() {
+    using namespace std::chrono_literals;
+    struct Delayed : Endpoint {
+        unsigned polls_until_played{};
+        int wait(unsigned timeout) {
+            CHECK(timeout == 100);
+            ManualClock::time += 75ms;
+            ticks = 100;
+            return 0;
+        }
+        void wait_for_clock() {
+            ManualClock::time += 1ms;
+            if (++polls >= polls_until_played) ticks = 3 * frames;
+        }
+    };
+    for (unsigned delay : {24u, 26u}) {
+        Delayed device;
+        device.frames = 1536;
+        device.polls_until_played = delay;
+        Source source;
+        source.push(eac3_fixture::ac3_mono());
+        source.finish();
+        Session<Delayed, ManualClock> session(device);
+        CHECK(session.start(L"id", source.queue, mono).state == State::running);
+        const auto start = ManualClock::now();
+        const auto status = session.pump(100);
+        CHECK(status.state == (delay == 24 ? State::drained : State::timeout));
+        CHECK(ManualClock::now() - start == (delay == 24 ? 99ms : 100ms));
+        CHECK(device.stops == 1 && device.releases == 1);
+    }
+}
+
+void failures() {
+    Endpoint device;
+    Session session(device);
+    Source unsupported;
+    unsupported.push(eac3_fixture::ac3_mono());
+    device.open_error = Endpoint::unsupported;
+    CHECK(session.start(L"id", unsupported.queue, mono).state == State::unsupported_format);
+    CHECK(device.periods.empty() && !device.gets);
+    device.open_error = 0;
+    CHECK(session.start(L"alternate", unsupported.queue, mono).state == State::running);
+    CHECK(session.stop().state == State::stopped);
+
+    for (int error : {Endpoint::timed_out, Endpoint::disconnected, 1}) {
+        Source source;
+        source.push(eac3_fixture::ac3_mono());
+        CHECK(session.start(L"id", source.queue, mono).state == State::running);
+        if (error == Endpoint::timed_out) device.wait_error = error;
+        if (error == Endpoint::disconnected) device.get_error = error;
+        if (error == 1) device.imprecise = 2;
+        auto status = session.pump(1000);
+        CHECK(status.state == Endpoint::failure(error) && status.hresult == error);
+        CHECK(status.submitted_frames == 512 && !device.active);
+        device.wait_error = device.get_error = 0;
+    }
+
+    struct ClockJump : Endpoint {
+        int position(std::uint64_t& value, std::uint64_t& timestamp) {
+            const auto hr = Endpoint::position(value, timestamp);
+            if (reads == 3) value = 0;
+            return hr;
+        }
+    } jump;
+    Session moving(jump);
+    Source source;
+    source.push(eac3_fixture::ac3_mono());
+    source.finish();
+    CHECK(moving.start(L"id", source.queue, mono).state == State::running);
+    CHECK(moving.pump(1000).state == State::running);
+    CHECK(moving.pump(1000).state == State::running);
+    CHECK(moving.pump(1000).state == State::discontinuity);
+    CHECK(jump.stops == 1 && !jump.polls);
+}
+} // namespace
+
+int main() {
+    carriers();
+    negotiation_and_restart();
+    short_packet();
+    buffer_retry();
+    drain_deadline();
+    failures();
+    return 0;
+}

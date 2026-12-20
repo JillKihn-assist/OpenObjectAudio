@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Call on a dedicated worker with a host-selected render endpoint.
+// A separate producer has preloaded the transport queue and continues
+// to push complete AUs, retrying OUTPUT_FULL and finishing at EOF.
+#include <ooa/wasapi.hpp>
+
+#include <windows.h>
+#include <atomic>
+
+using ooa::wasapi::Output;
+
+Output::Status send_iec61937(const wchar_t* endpoint_id, ooa_transport* queue,
+                             Output::Settings settings, const std::atomic_bool& cancel) {
+    if (cancel.load()) return {};
+    const auto hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr)) return {Output::State::unavailable, hr};
+    struct Apartment {
+        ~Apartment() { CoUninitialize(); }
+    } apartment;
+
+    Output output;
+    auto status = output.start(endpoint_id, queue, settings);
+    while (status.state == Output::State::running) {
+        if (cancel.load()) return output.stop();
+        status = output.pump();
+    }
+    // On interruption, stop the producer before resetting the queue.
+    // Refill from a new sync point and explicitly call again to reopen.
+    return status;
+}

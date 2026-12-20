@@ -1090,11 +1090,13 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
 
     ooa_transport_api_v1 api{};
     ooa_transport* handle{};
-    const unsigned minor = presentation ? 4 : uhd ? 3 : type == OOA_TRANSPORT_DTS_HD_2CH ? 2 : chunk_frames ? 1 : 0;
+    const unsigned minor = uhd && uhd->fefe ? 5 : presentation ? 4 : uhd ? 3 :
+                           type == OOA_TRANSPORT_DTS_HD_2CH ? 2 : chunk_frames ? 1 : 0;
     if (ooa_transport_get_api(1, minor, sizeof(api), &api) != OOA_TRANSPORT_OK)
         throw std::runtime_error("transport ABI unavailable");
     const auto opened = presentation ? api.create_dts_compatible(*presentation, &handle)
-                      : uhd ? api.create_dts_uhd(uhd->channels, uhd->count, uhd->delay_factor, &handle)
+                      : uhd ? (uhd->fefe ? api.create_dts_uhd_fefe : api.create_dts_uhd)(
+                                       uhd->channels, uhd->count, uhd->delay_factor, &handle)
                             : api.create(type, &handle);
     if (opened != OOA_TRANSPORT_OK) throw std::runtime_error("could not open the transport worker");
     const std::unique_ptr<ooa_transport, decltype(api.destroy)> owner(handle, api.destroy);
@@ -1170,8 +1172,10 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
               << R"(,"carrier_rate_hz":)" << rate << R"(,"carrier_channels":)" << channels
               << R"(,"bytes":)" << total;
     if (presentation) summary << R"(,"core_presentation":)" << *presentation;
-    if (uhd)
+    if (uhd) {
         summary << R"(,"bursts_per_au":)" << uhd->count << R"(,"delay_factor":)" << uhd->delay_factor;
+        if (uhd->fefe) summary << R"(,"uhd_payload":"fefe")";
+    }
     if (chunk_frames)
         summary << R"(,"chunk_frames":)" << chunk_frames << R"(,"output_reads":)" << reads
                 << R"(,"carrier_frames":)" << delivered;
@@ -1840,8 +1844,8 @@ constexpr const char* usage =
     "ooa_streams pack ac3|eac3|dts|dts-hd|dts-hd-2ch|truehd INPUT NEW.iec [--chunk-frames N]\n"
     "ooa_streams pack dts-compatible INPUT NEW.iec --presentation N [--chunk-frames N]\n"
     "ooa_streams pack dts-uhd INPUT NEW.iec --delay-factor 1|2|4|8 [--bursts-per-au 1|2|4|8]\n"
-    "    [--carrier-channels 2|8] [--chunk-frames N] [--coded-stream MP4_TRACK]\n"
-    "Experimental raw DTS-UHD mapping. Defaults to 4 bursts and 8 carrier channels.\n"
+    "    [--carrier-channels 2|8] [--uhd-payload raw|fefe] [--chunk-frames N] [--coded-stream MP4_TRACK]\n"
+    "Experimental DTS-UHD mappings. Defaults to raw, 4 bursts and 8 carrier channels.\n"
     "ooa_streams decode "
 #ifdef OOA_HAVE_DTS_ACE
     "dts-ace|"
@@ -1957,6 +1961,7 @@ int main(int argc, char** argv) {
     const bool pack_uhd = packing && format == "dts-uhd";
     const bool pack_core = packing && format == "dts-compatible";
     std::optional<unsigned> delay_factor, burst_count, carrier_channels;
+    std::optional<bool> fefe;
     std::optional<std::uint16_t> chunk_frames;
     std::optional<unsigned> presentation, mix_drc;
     std::optional<DtsUhdIndexWidth> source_index;
@@ -1969,7 +1974,7 @@ int main(int argc, char** argv) {
                arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
-               arg == "--carrier-channels";
+               arg == "--carrier-channels" || arg == "--uhd-payload";
     };
     if (!(inspecting || packing || decoding || extracting) || argc < first_option || (argc - first_option) % 2 ||
         (earcon && argc != first_option) ||
@@ -2032,6 +2037,15 @@ int main(int argc, char** argv) {
             if (opt == "--delay-factor" && !delay_factor && parse_count(argv[i + 1], delay_factor)) continue;
             if (opt == "--bursts-per-au" && !burst_count && parse_count(argv[i + 1], burst_count)) continue;
             if (opt == "--carrier-channels" && !carrier_channels && parse_count(argv[i + 1], carrier_channels)) continue;
+            if (opt == "--uhd-payload" && !fefe) {
+                const std::string_view value = argv[i + 1];
+                if (value != "raw" && value != "fefe") {
+                    std::cerr << "expected raw or fefe for the DTS-UHD payload\n";
+                    return 2;
+                }
+                fefe = value == "fefe";
+                continue;
+            }
         }
         if (packing && !chunk_frames && std::string_view(argv[i]) == "--chunk-frames") {
             if (parse_count(argv[i + 1], chunk_frames) && *chunk_frames) continue;
@@ -2109,7 +2123,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (pack_uhd) {
-        uhd = iec::UhdSequence{carrier_channels.value_or(8), burst_count.value_or(4), delay_factor.value_or(0)};
+        uhd = iec::UhdSequence{carrier_channels.value_or(8), burst_count.value_or(4), delay_factor.value_or(0),
+                               fefe.value_or(false)};
         if (!uhd->valid()) {
             std::cerr << "expected --delay-factor and bursts per AU in 1,2,4,8 and 2 or 8 carrier channels\n";
             return 2;

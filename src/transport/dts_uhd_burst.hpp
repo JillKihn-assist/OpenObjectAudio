@@ -9,6 +9,7 @@ namespace ooa::iec {
 
 struct UhdSequence {
     unsigned channels, count, delay_factor;
+    bool fefe{};
 
     bool valid() const {
         return (channels == 2 || channels == 8) && std::has_single_bit(count) && count <= 8 &&

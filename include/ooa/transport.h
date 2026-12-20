@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 4u
+#define OOA_TRANSPORT_ABI_MINOR 5u
 
 typedef int32_t ooa_transport_status;
 enum {
@@ -93,6 +93,16 @@ typedef struct {
     uint32_t carrier_frames, byte_count;
 } ooa_transport_delivery;
 
+/* ABI 1.5. Descriptor of the next unread IEC period. first_carrier_frame
+   points to the next unread frame, even in a partially consumed period.
+   carrier_frames is the full period length. Each source field is zero
+   when carrier packing cannot establish that presentation property. */
+typedef struct {
+    uint64_t first_carrier_frame;
+    uint32_t carrier_rate_hz, source_rate_hz, source_channels;
+    uint16_t carrier_channels, carrier_frames, pc, pd;
+} ooa_transport_period;
+
 /* Serial worker-thread API. Packing can allocate. No devices are opened.
    push borrows exactly one complete AU for this call. OK consumes it even
    when burst_count is zero. finish flushes in one call and is idempotent
@@ -140,6 +150,18 @@ typedef struct {
        An embedded Core split across AUs returns zero bursts until the
        complete frame arrives. finish rejects an incomplete frame. */
     ooa_transport_status(OOA_TRANSPORT_CALL* create_dts_compatible)(uint32_t presentation, ooa_transport** out);
+
+    /* ABI 1.5. Experimental DTS-UHD FEFE mapping. Same parameters and
+       push_sequence contract as create_dts_uhd. Each MBControl byte is
+       followed by 01, six zero bytes, FE FE, the big-endian 16-bit
+       fragment length and the fragment. Pd counts all 12 header bytes
+       and the fragment, excluding word padding. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* create_dts_uhd_fefe)(uint32_t carrier_channels,
+        uint32_t bursts_per_au, uint32_t delay_factor, ooa_transport** out);
+    /* Single queue consumer, like read_output. Copies metadata without
+       consuming any bytes. No allocation or lock. Returns NEED_INPUT or
+       END for an empty queue. Reset and destruction require quiescence. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* peek_output)(ooa_transport*, ooa_transport_period* out);
 } ooa_transport_api_v1;
 
 /* Returns the largest complete table fitting table_size (at least the

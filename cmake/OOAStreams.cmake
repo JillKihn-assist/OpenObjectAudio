@@ -229,32 +229,37 @@ target_include_directories(ooa_transport_host PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 set_target_properties(ooa_transport_host PROPERTIES CXX_EXTENSIONS OFF
-    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.4.0)
+    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.5.0)
+
+# Device adapters are separate opt-in packages. The queue stays platform-neutral.
+function(ooa_device_adapter name package component)
+    add_library(ooa_${name} STATIC src/platform/${name}.cpp)
+    target_compile_features(ooa_${name} PUBLIC cxx_std_20)
+    set_target_properties(ooa_${name} PROPERTIES EXPORT_NAME ${name} CXX_EXTENSIONS OFF)
+    target_link_libraries(ooa_${name} PUBLIC ooa_transport_host ${ARGN})
+    if(OOA_ENABLE_SANITIZERS)
+        target_compile_options(ooa_${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(ooa_${name} INTERFACE -fsanitize=address,undefined)
+    endif()
+    add_library(ooa_${name}_example OBJECT examples/${name}.cpp)
+    target_link_libraries(ooa_${name}_example PRIVATE ooa_${name})
+    install(TARGETS ooa_${name} EXPORT ${package}Targets COMPONENT ${component} EXCLUDE_FROM_ALL)
+    install(FILES include/ooa/${name}.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa"
+        COMPONENT ${component} EXCLUDE_FROM_ALL)
+    install(FILES examples/${name}.cpp DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport/examples"
+        COMPONENT ${component} EXCLUDE_FROM_ALL)
+    install(EXPORT ${package}Targets NAMESPACE OOA::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${package}" COMPONENT ${component} EXCLUDE_FROM_ALL)
+    install(FILES cmake/${package}Config.cmake
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/${package}" COMPONENT ${component} EXCLUDE_FROM_ALL)
+endfunction()
 if(APPLE)
     target_link_options(ooa_transport_host PRIVATE "LINKER:-exported_symbol,_ooa_transport_get_api")
-    # Device calls live in a separate opt-in macOS host, outside libooa
-    # and the platform-neutral transport queue.
     if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-        add_library(ooa_coreaudio_ac3 STATIC src/platform/coreaudio_ac3.cpp)
-        target_compile_features(ooa_coreaudio_ac3 PUBLIC cxx_std_20)
-        set_target_properties(ooa_coreaudio_ac3 PROPERTIES EXPORT_NAME coreaudio_ac3 CXX_EXTENSIONS OFF)
-        target_link_libraries(ooa_coreaudio_ac3 PUBLIC ooa_transport_host "-framework CoreAudio")
-        if(OOA_ENABLE_SANITIZERS)
-            target_compile_options(ooa_coreaudio_ac3 PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-            target_link_options(ooa_coreaudio_ac3 INTERFACE -fsanitize=address,undefined)
-        endif()
-        add_library(ooa_coreaudio_ac3_example OBJECT examples/coreaudio_ac3.cpp)
-        target_link_libraries(ooa_coreaudio_ac3_example PRIVATE ooa_coreaudio_ac3)
-        install(TARGETS ooa_coreaudio_ac3 EXPORT OOACoreAudioTargets COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
-        install(FILES include/ooa/coreaudio_ac3.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa"
-            COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
-        install(FILES examples/coreaudio_ac3.cpp DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport/examples"
-            COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
-        install(EXPORT OOACoreAudioTargets NAMESPACE OOA::
-            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OOACoreAudio" COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
-        install(FILES cmake/OOACoreAudioConfig.cmake
-            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OOACoreAudio" COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
+        ooa_device_adapter(coreaudio_ac3 OOACoreAudio coreaudio-ac3 "-framework CoreAudio")
     endif()
+elseif(WIN32)
+    ooa_device_adapter(wasapi OOAWASAPI wasapi ole32)
 elseif(UNIX)
     set(ooa_transport_map "${CMAKE_CURRENT_LIST_DIR}/transport.map")
     target_link_options(ooa_transport_host PRIVATE "LINKER:--version-script=${ooa_transport_map}")
@@ -268,7 +273,7 @@ install(EXPORT OOATransportTargets NAMESPACE OOA:: FILE OOATransportConfig.cmake
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OOATransport" COMPONENT transport EXCLUDE_FROM_ALL)
 install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport"
     COMPONENT transport EXCLUDE_FROM_ALL)
-install(FILES docs/formats/hdmi.md docs/formats/dts.md
+install(FILES docs/formats/hdmi.md docs/formats/wasapi.md docs/formats/dts.md
     DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport/formats" COMPONENT transport EXCLUDE_FROM_ALL)
 
 # Optional local tools carry the transport runtime. Installing the C SDK
@@ -283,7 +288,7 @@ install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-o
     docs/formats/ac4.md docs/formats/ac4-mp4.md docs/formats/mpegh.md docs/formats/mpegh-mp4.md
     docs/formats/ac4-oamd.md docs/formats/ac4-scene.md
     docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/mpegh-main.md
-    docs/formats/dts-independent.md docs/formats/hdmi.md
+    docs/formats/dts-independent.md docs/formats/hdmi.md docs/formats/wasapi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 if(TARGET ooa_container_io OR TARGET ooa_dts_decoder OR TARGET ooa_mpegh_fd)
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
@@ -435,6 +440,8 @@ if(BUILD_TESTING)
 
     ooa_stream_test(hdmi_ac3 ooa_transport)
     target_link_libraries(ooa_hdmi_ac3_tests PRIVATE ooa_transport_host)
+    ooa_stream_test(wasapi ooa_transport)
+    target_link_libraries(ooa_wasapi_tests PRIVATE ooa_transport_host)
     if(TARGET ooa_coreaudio_ac3)
         # The test supplies its own HAL. Any new OS calls must first be
         # covered by the mock or the offline executable will fail to link.

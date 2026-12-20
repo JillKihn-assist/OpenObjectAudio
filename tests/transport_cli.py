@@ -84,6 +84,7 @@ class Delivery(unittest.TestCase):
         self.assertNotIn('devices', report)
         self.assertNotIn('endpoints', report)
         actual = report['input']
+        self.assertEqual(actual.get('uhd_payload'), info.get('uhd_payload'))
         self.assertEqual(actual['periods'], info['bursts'])
         self.assertEqual(actual['carrier_frames'], count)
         # Extracting compatible Core may consume several ExSS AUs per period.
@@ -247,6 +248,26 @@ class Delivery(unittest.TestCase):
         data = (self.root / 'objects-128000.dtsuhd').read_bytes()
         _, info = self.carrier('dts-uhd', data, '--delay-factor', '1')
         self.assertEqual((info['carrier_rate_hz'], info['carrier_frames']), (128000, 4096))
+
+    def test_multi_fefe(self):
+        data = b''.join(pair())
+        opts = ('--delay-factor', '2', '--bursts-per-au', '4')
+        path, info = self.carrier('dts-uhd', data, *opts, '--uhd-payload', 'fefe')
+        self.assertEqual((info['uhd_payload'], info['access_units']), ('fefe', 2))
+        wire = path.read_bytes()
+        period = len(wire) // info['periods']
+        # A later piece cannot change wrapper, reserved bytes, marker or length.
+        for index in (8, 12, 16, 18):
+            changed = bytearray(wire)
+            changed[period + index] ^= 1
+            path.write_bytes(changed)
+            self.run_tool(hdmi, '--inspect', path, reject=True)
+        raw, _ = self.carrier('dts-uhd', data, *opts)
+        reference = raw.read_bytes()
+        result, _ = self.carrier('dts-uhd', data, *opts, '--uhd-payload', 'raw')
+        self.assertEqual(reference, result.read_bytes())
+        self.reject_pack('dts-uhd', data, *opts, '--uhd-payload', 'auto')
+        self.reject_pack('dts-uhd', data, *opts, '--uhd-payload', 'raw', '--uhd-payload', 'fefe')
 
     def test_multi_pbr_capacity(self):
         # Four 512-frame periods on two lanes hold 4 * (2048 - 8 - 8 - 1)

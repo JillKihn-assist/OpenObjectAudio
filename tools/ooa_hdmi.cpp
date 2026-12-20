@@ -44,6 +44,7 @@ void write_input(const Inspection& input) {
     else std::cout << "null";
     if (input.format == ooa::iec::Format::dts_uhd)
         std::cout << R"(,"bursts_per_au":)" << input.bursts_per_au << R"(,"delay_factor":)" << input.delay_factor;
+    if (input.uhd_fefe) std::cout << R"(,"uhd_payload":"fefe")";
 #ifdef __APPLE__
     std::cout << R"(,"two_word_packet":)";
     if (const auto view = ooa::hdmi::packet_view(input)) {

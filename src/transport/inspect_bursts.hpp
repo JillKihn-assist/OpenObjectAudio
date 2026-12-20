@@ -28,6 +28,7 @@ struct Inspection {
     std::uint32_t source_channels{}; // Zero for unknown or varying configurations.
     std::uint64_t access_units{};
     unsigned bursts_per_au{}, delay_factor{};
+    bool uhd_fefe{};
     std::uint64_t carrier_frames() const noexcept { return channels ? bytes / (2 * channels) : 0; }
 
     bool permits_source_rate(std::uint32_t hz) const noexcept {
@@ -79,6 +80,9 @@ public:
         if (!out.periods && !next_) {
             out.bursts_per_au = count;
             out.delay_factor = factor;
+            // First AU starts with a sync word (0x40 or 0x71), whereas
+            // the experimental chunk wrapper starts with 0x01 after MBControl.
+            out.uhd_fefe = wire[8] == 1;
         }
         if (count != out.bursts_per_au || factor != out.delay_factor)
             return "DTS-UHD multi-burst configuration changed";
@@ -89,7 +93,10 @@ public:
         if (period_bytes_ != wire.size() || pd > previous_size_ || pd + 1 < first_size_)
             return "inconsistent DTS-UHD fragments";
         previous_size_ = pd;
-        for (unsigned i = 1; i < pd; ++i) au_.push_back(wire[8 + (i ^ 1u)]);
+        if (out.uhd_fefe && (pd <= 12 || wire[8] != 1 || word(wire, 10) || word(wire, 12) ||
+                             word(wire, 14) || word(wire, 16) != 0xfefe || word(wire, 18) != pd - 12))
+            return "invalid DTS-UHD FEFE chunk";
+        for (unsigned i = out.uhd_fefe ? 12 : 1; i < pd; ++i) au_.push_back(wire[8 + (i ^ 1u)]);
         for (unsigned i = pd; i < period_bytes_ - 8; ++i)
             if (wire[8 + (i ^ 1u)]) return "nonzero DTS-UHD padding";
         if (++next_ != count) return {};

@@ -1,0 +1,64 @@
+# Windows WASAPI 独占输出
+
+`ooa::wasapi::Output` 在宿主工作线程上把 [IEC 61937 队列](../TRANSPORT_API.md#按帧读取载波)交给指定的 Windows 播放端点。它单独链接为 C++20 静态库，使用 `ooa_transport_get_api(1, 5, ...)` 取得传输 ABI 1.5 的队列接口。设备查询、原码交付和 PCM 解码可分别部署。独占输出会占用端点，宿主负责取得用户选择、管理前后台切换并提供退出原码输出的方式。
+
+## 构建与安装
+
+在 Windows 桌面工程中使用同一套 C++ 工具链和运行库构建适配器与宿主。安装时一并提供传输共享库及其运行时依赖。
+
+```sh
+cmake -S . -B build -DOOA_BUILD_STREAMS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --target ooa_wasapi ooa_wasapi_example
+cmake --install build --config Release --component transport --prefix C:/sdk
+cmake --install build --config Release --component wasapi --prefix C:/sdk
+```
+
+宿主将安装前缀加入 `CMAKE_PREFIX_PATH`，包含 `<ooa/wasapi.hpp>`。目标传递 C++20、传输共享库和 `ole32` 依赖。
+
+```cmake
+find_package(OOAWASAPI CONFIG REQUIRED)
+target_link_libraries(player PRIVATE OOA::wasapi)
+```
+
+[工作线程示例](../../examples/wasapi.cpp)提供 `send_iec61937` 函数。构建与安装仅准备文件。运行时，宿主显式传入 UTF-16 端点 ID、已预装的传输句柄、节目配置和取消标志。
+
+## 节目与载波
+
+宿主用 `Output::Settings` 指明已选节目的采样率 `content_rate_hz`、[WAVE 扬声器掩码](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/channel-mask) `speaker_mask` 和可选的 `average_bytes_per_sec`。适配器根据首个 IEC 周期的元数据构造与[离线工具](hdmi.md)相同的 [52 字节格式](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions)。`carrier_channels` 只表示每帧载波字数。首周期的 `source_rate_hz` 和 `source_channels` 有值时，适配器分别核对节目采样率和掩码的置位数。值为零的字段由宿主按实际节目确定。具体扬声器身份和所选扩展由宿主核实，节目配置在播放期间须保持一致。
+
+| 队列数据 | 允许的输出 | 节目采样率检查 |
+| --- | --- | --- |
+| AC-3 | 双路 | 等于载波时钟 |
+| E-AC-3 | 双路，排除 128 kHz 载波 | 载波时钟的四分之一 |
+| DTS Core，含提取的兼容 Core | 双路，类型 I、II、III 可变周期 | 普通 Core、XCH 和 XXCH 使用 Core 时钟。扩展采样率未确定时允许 Core 时钟或两倍 |
+| DTS-HD | 八路 176.4 或 192 kHz，类型 IV 单突发 | DTS-HD 采样率表和首周期整数样本约束 |
+| TrueHD | 八路 MAT 1.0，176.4 或 192 kHz | 使用封装器从 FBA 主同步头取得的采样率 |
+
+双路 DTS-HD、DTS-UHD 多突发及 MAT 2.0/2.1 实时编码均在此路径之外。离线工具可单独查询其他 MAT 子类型。
+
+## 启动和逐包交付
+
+1. 使用适配器链接的同一份传输库创建队列。生产线程调用 `prepare_output`，预装至少一个实际设备缓冲所需的完整 IEC 周期，随后持续 `push`，在末尾调用 `finish`。遇到 `OUTPUT_FULL` 时保留当前输入并重试。消费端只用 `read_output` 接收数据。
+2. 在同一个已初始化 COM 的工作线程上创建、调用和销毁适配器。`start(endpoint_id, queue, settings)` 通过 `peek_output` 读取首周期描述，要求下一帧位置为零。格式或缓冲长度协商失败时，宿主可直接复用原队列重试。预装设备缓冲后，即使 `Start` 失败也已消耗队列数据。适配器只获取指定的播放端点，要求 [IsFormatSupported](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported) 精确接受独占格式。选定端点失效时由宿主决定新的输出路线。
+3. `requested_frames` 按载波帧计，零表示首个 IEC 周期。请求时长取该值折算的时间与设备最短周期中的较大值。按 [Initialize 的独占事件约定](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)，缓冲时长和调度周期相等。驱动要求对齐时读取建议帧数，释放原音频客户端，重新激活、核对格式，按四舍五入的 100 纳秒数重试一次。最终的 `buffer_frames` 来自成功初始化后的 `GetBufferSize`。
+4. 适配器注册[自动复位事件](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-seteventhandle)，在 `Start` 前写入第一个完整缓冲。返回 `running` 后持续调用 `pump()`。每次等待一个事件，再从队列备齐整包，随后才调用 `GetBuffer`、复制和 [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer)。一个缓冲可以跨 IEC 周期，逐字节保留载波内容。若 [GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-getbuffer) 返回 `AUDCLNT_E_BUFFER_ERROR`，保留当前包到下一次事件重试一次，连续失败则结束交付。宿主负责工作线程调度，避免在相邻两次 `pump` 之间执行耗时任务。
+5. `stop()` 取消活动流。终态已释放端点、音频客户端、服务接口和事件，重复停止保留终态。再次启动活动对象会返回 `busy`，原交付继续。宿主在生产和消费都停止后才重置或销毁队列。
+
+## 末包、时钟和恢复
+
+独占事件模式每次必须释放整包。文件输入可将精确的载波总帧数填入 `total_frames`。若除以 `buffer_frames` 有余数，启动前返回 `incomplete_packet` 和 `trailing_frames`，提交数为零。已声明的长度仍需与队列结束位置相符。
+
+流式输入把 `total_frames` 留为零。收到 `END` 后，不足一包的余帧跳过提交，等待已提交数据排空后返回 `incomplete_packet`，`trailing_frames` 给出未提交帧数。此时最后一个 IEC 周期可能只交付了前缀。宿主可按可整除的设备缓冲长度重开，或选择另一条交付路径。队列尚未结束却无法供齐整包时立即报告 `underrun`。
+
+`submitted_frames` 仅计成功释放的完整缓冲，包含启动前预装，可能领先于硬件进度。`clock_position / (double)clock_frequency` 是 [IAudioClock 报告的流内秒数](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)，`qpc_100ns` 是该次测量对应的性能计数器时间。设备位置可暂时保持不变。读数精度降低时重试一次。位置或性能计数器倒退、继续提交时播放时钟已超过已提交区间、队列首帧跳变均报告 `discontinuity`。整包交付至 `END` 后，最后一次 `pump` 等待设备时钟追上已提交时长才返回 `drained`。该时刻只描述 Windows 端点，接收端缓存、解码延迟和扬声器实际发声时刻仍需独立测量。
+
+`pump(timeout_ms)` 接受 1 至 4,294,967,294 毫秒，默认 2,000 毫秒。一次调用的事件等待与末包排空共用同一截止时间。连续观察到时钟停滞达到该时长也会返回 `timeout`。线程调度和驱动调用可能延迟实际返回。主线程可通过工作线程的取消标志在两次调用之间停止交付。系统错误保留在 `hresult`。设备或资源失效、音频服务停止返回 `interrupted`，事件停止到达可能先触发 `timeout`。按[微软指定端点的恢复流程](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error)，宿主停下生产线程，重置队列，从可独立起播的 AU 重新预装，再用相同或新选定的端点调用 `start`。恢复时重新协商格式和设备时钟。跨设备续播需要宿主重新定位。
+
+## 验证范围
+
+```sh
+cmake --build build --config Release --target ooa_wasapi_tests
+ctest --test-dir build -C Release -R '^ooa\.wasapi$' --output-on-failure
+```
+
+[模拟端点测试](../../tests/wasapi_tests.cpp)把自写 AU 送入真实传输队列，以离线检查器核对描述符，逐字节比较五类载波。测试覆盖节目参数冲突、协商失败后复用队列、驱动对齐、预装、跨周期、短读、时钟回退、设备失效和重开。可控时钟核对 100 毫秒预算中事件等待占用 75 毫秒时的排空边界。Windows x64 设备层与宿主示例通过交叉编译和链接。测试进程只使用内存端点，实际驱动协商、设备时钟、硬件切换与接收端解码待实测。

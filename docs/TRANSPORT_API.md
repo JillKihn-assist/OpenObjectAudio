@@ -1,12 +1,12 @@
 # IEC 61937 封装与分帧交付
 
-`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.4 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
+`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.5 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
 
 宿主负责解封装、划分 AU 和选择输出路径。封装器在工作线程上运行，允许分配内存。它只生成字节流，不打开音频设备。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
 
 ## 安装与链接
 
-从源码根目录构建并显式安装 `transport` 组件。
+从源码根目录构建并显式安装 `transport` 组件，取得 C 头文件、传输共享库和 CMake 导出目标。
 
 ```sh
 cmake -S . -B build -DOOA_BUILD_STREAMS=ON -DCMAKE_BUILD_TYPE=Release
@@ -21,6 +21,15 @@ find_package(OOATransport CONFIG REQUIRED)
 target_link_libraries(player PRIVATE OOA::transport_host)
 ```
 
+命令行工具单独安装。组件 `stream-tools` 包含 `ooa_streams`、`ooa_hdmi` 和传输共享库。使用下列命令可在同一构建目录中准备工具。
+
+```sh
+cmake --build build --config Release --target ooa_streams ooa_hdmi
+cmake --install build --config Release --component stream-tools --prefix /path/to/tools
+```
+
+需要向设备交付载波的 C++20 宿主可另装 [Windows WASAPI 独占输出](formats/wasapi.md)或 [macOS AC-3 输出](formats/hdmi.md#macos-ac-3-输出适配器)组件。两者都从传输队列读取数据，各自限定可用的格式。DTS-UHD 两种映射目前只提供封装和离线检查。
+
 ## 输入和载波
 
 每个句柄在创建时选定一种格式。每次 `push` 或 `push_sequence` 提交一个非空、完整的 AU，数据在调用期间有效。
@@ -32,7 +41,7 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 | `create_dts_compatible` | ABI 1.4。每次提交一个完整 DTS AU，按节目编号选择兼容 Core。 | 双通道，每个完整 Core 帧对应一个周期。分片等待期间返回零个周期。 |
 | `OOA_TRANSPORT_DTS_HD` | Core 与 ExSS 0、ExSS 内嵌 Core，或实验性的独立 XLL / LBR。512 或 1,024 个基础时钟刻度。 | 八通道，2,048 或 4,096 帧。 |
 | `OOA_TRANSPORT_DTS_HD_2CH` | ABI 1.2。相同的 AU 格式，另支持 2,048 和 4,096 个刻度。 | 双通道，2,048 至 16,384 帧。 |
-| `create_dts_uhd` | ABI 1.3。完整混音或通用混合的一个物理 AU，首帧须同步。 | 实验性 Type IV profile 1，双通道或八通道，每个 AU 传输 1、2、4 或 8 个周期。 |
+| `create_dts_uhd`、`create_dts_uhd_fefe` | 完整混音或通用混合的一个物理 AU，首帧须同步。ABI 1.3 提供原始分片，1.5 增加 FEFE 块头选项。 | 实验性 [Type IV profile 1](#dts-uhd-多突发)，双通道或八通道，每个 AU 传输 1、2、4 或 8 个周期。 |
 | `OOA_TRANSPORT_TRUEHD_MAT` | 一个 TrueHD FBA AU。首个 AU 须含 major sync。保持采样率和流顺序，以首个 `input_timing` 为时钟起点。 | 八通道、3,840 帧。44.1 kHz 系列用 176.4 kHz，48 kHz 系列用 192 kHz。 |
 
 同一条流的载波频率保持固定。E-AC-3 每个同步帧包含的音频块数在 AU 内及相邻 AU 之间保持一致。例如，前一个 AU 包含两个三块帧时，下一 AU 仍须由两个三块帧组成。改变频率或分组前先排空并重置句柄。TrueHD 时钟导致数据重叠或需要插入空周期时，封装器会拒绝该 AU。
@@ -41,7 +50,7 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 
 `ooa_transport_burst.bytes` 含完整前导、负载和填充，按小端 16 位载波字交错排列。`byte_count = carrier_frames × carrier_channels × 2`，周期秒数为 `(double)carrier_frames / carrier_rate_hz`。载波通道数描述传输字排列，与节目声道布局无关。宿主须保持字节原样，避开音量、重采样和 PCM 混音路径。
 
-`pc` 和 `pd` 分别是原始 burst-info 与 length-code。AC-3 和 DTS core 的 `pd` 按位计，E-AC-3 和 TrueHD MAT 按字节计。DTS-HD 的 `pd` 包含包装头及 16 字节对齐填充，排除八字节 IEC 前导。交付整个周期时始终使用 `byte_count`。
+`pc` 和 `pd` 分别是原始 burst-info 与 length-code。AC-3 和 DTS Core 的 `pd` 按位计，其余格式按字节计。DTS-HD 的 `pd` 包含包装头及 16 字节对齐填充。DTS-UHD 的 `pd` 包含控制字节、可选块头和本段数据。八字节 IEC 前导始终排除在 `pd` 之外。交付整个周期时使用 `byte_count`。
 
 ## 提取兼容 Core
 
@@ -85,34 +94,61 @@ ooa_hdmi --inspect core.iec
 
 ## DTS-UHD 多突发
 
-[IEC 61937-5 修订版 §5.3.5.2、表 7](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8) 规定 Type IV profile 1 的周期和控制字节。一个序列正好承载一个音频帧。这里的 profile 1 表示传输模式，DTS-UHD 的 Profile 2 和 3 描述编码内容。
+[IEC 61937-5 修订版 §5.3.5.2](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=7) 规定 Type IV profile 1 的一个序列承载一个音频帧。即使序列只有一个突发，载荷也以 MBControl 开头。Pc 的位 11–12 表示传输模式，取值 2、3 [留作后续定义](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=9)。DTS-UHD 的 Profile 2、3 描述编码内容，二者都可使用这里的传输模式。
 
-宿主以最低次版本 3 协商函数表，调用 `create_dts_uhd(channels, bursts_per_au, delay_factor, &handle)`。通道数为 2 或 8。每帧突发数和延迟因子分别可取 1、2、4 或 8。三个参数在句柄生命周期内固定。每次 `push_sequence` 返回一个 `ooa_transport_sequence`，其中包含整组周期。原有的 `push` 对该句柄返回 `OOA_TRANSPORT_INVALID_ARGUMENT`。结束时仍调用 `finish` 并传入 `ooa_transport_result`，空流或 XLL 仍在等待初始音频时返回错误。
+### 选择载荷
 
-OOA 采用实验性的原始帧映射。[离线对照](#独立-exss-与-dts-uhd-的外部对照)覆盖控制字节、周期、重组后的 AU 和时间戳，并用 FFmpeg 通用 IEC 写入函数核对载波字节。[第三方 IEC 接收测试](#dts-uhd-的-iec-软件接收)验证了突发边界和载荷提取，测试程序按表 7 重组 AU。受测的两个 DTS 专用解包器均与此映射不兼容。原生支持 MBControl 的第三方封装器、重组器和接收机解码仍待验证。
+OOA 提供两种实验性映射。设 `n` 为本段的压缩字节数，`P` 为每个突发周期的 IEC 60958 帧数。两种映射保留相同的 AU、分片顺序和载波时钟。
 
-- 帧目录（FTOC）确定物理 AU 边界。完整混音和通用混合分别从首帧识别，预测帧继承相应历史。跨帧预取的 XLL 字节保留发送顺序。
-- 载波频率为基础时钟的 4 倍。每个突发的载波帧数为 `4 × 帧刻度 / 突发数`。再乘以 `通道数 / 2` 得到以 IEC 60958 帧计的周期，必须为 512 至 16,384 之间的二次幂。例如 48 kHz、512 刻度、八通道、四突发时，每个周期为 512 个载波帧、2,048 个 IEC 帧，Pc 为 `0x0a11`。
-- AU 从 FTOC 首字节开始均分，余数从第一段起逐段多分一个字节。每段至少一个字节，前置一个 MBControl。Pd 计入该控制字节。每周期保留 8 字节前导和至少 8 字节零间隔。奇数长度末字节位于最后一个载波字的高位。
-- MBControl 的最高位为零，位 6–5 记录突发数的二进制对数，位 4–2 记录从零开始的序号，位 1–0 按 8、4、2、1 的次序编码延迟因子。按规范计算的名义总延迟为 `帧时长 × (1 + 1 / 延迟因子)`。调用方显式选择因子，设备延迟需实测。
+| CLI 选项 | C 函数表入口 | 最低 ABI | 每段 Pd | 每段最多容纳的压缩字节 |
+| --- | --- | --- | --- | --- |
+| `--uhd-payload raw`（默认） | `create_dts_uhd` | 1.3 | `1 + n` | `4 × P − 17` |
+| `--uhd-payload fefe` | `create_dts_uhd_fefe` | 1.5 | `12 + n` | `4 × P − 28` |
 
-每个物理 AU 的容量上限为 `突发数 × (4 × 每周期 IEC 帧数 − 17)` 字节。选择配置时须计入[提前发送的 XLL 数据](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=66)。例如[预取测试](../tests/transport_cli.py)中，48 kHz 基础时钟、512 刻度、双通道四突发的容量为 8,124 字节。192 kHz 节目的第五个物理 AU 含 8,136 字节，封装器拒绝该 AU。改用双突发后每 AU 的容量为 8,158 字节，前五个 AU 均可传输。
+两个入口参数均为 `(carrier_channels, bursts_per_au, delay_factor, &handle)`。通道数为 2 或 8。每帧突发数和延迟因子各自可取 1、2、4 或 8。映射和三个参数在句柄生命周期内固定，`reset` 保留这些选择。原有 `create_dts_uhd` 始终生成 `raw`。需要 FEFE 的宿主通过 `ooa_transport_get_api(1, 5, sizeof(api), &api)` 协商函数表，旧版库返回 `OOA_TRANSPORT_ABI_MISMATCH`。
 
-文件工具默认使用八通道、四突发，必须指定 `--delay-factor`。默认构建支持裸流及普通和分片 MP4 的 `dtsx`、`dtsy` 轨。`--coded-stream` 按从零开始的文件轨序号选轨，保留编辑区间外的压缩帧。MP4 样本边界、同步标记、时钟和帧长须与帧目录吻合。
+每次 `push_sequence` 接收一个完整的物理 AU，成功时通过 `ooa_transport_sequence` 返回全部周期。启用队列时，容量至少为 `bursts_per_au`。空位不足会返回 `OOA_TRANSPORT_OUTPUT_FULL`，读出足够的周期后重试同一 AU。两种句柄调用 `push` 均返回 `OOA_TRANSPORT_INVALID_ARGUMENT`。结束时调用 `finish` 并传入 `ooa_transport_result`，空流或 XLL 仍在等待初始音频时返回错误。
+
+### 块头与周期容量
+
+帧目录（FTOC）确定物理 AU 边界。首帧须同步，预测帧继承完整混音或通用混合的历史。OOA 从 FTOC 首字节开始按字节均分 AU，余数从第一段起逐段多分一个字节。每段至少一个字节。跨帧预取的 XLL 字节保留原始发送顺序。
+
+- 载波频率为基础时钟的 4 倍。每个突发的载波帧数为 `4 × 帧刻度 / 突发数`，再乘以 `通道数 / 2` 得到 `P`。按[表 6](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=6)，`P` 必须为 512 至 16,384 之间的二次幂。例如 48 kHz、512 刻度、八通道、四突发时，每个周期为 512 个载波帧、2,048 个 IEC 帧，Pc 为 `0x0a11`。
+- [表 7](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8)规定 MBControl 的最高位为零，位 6–5 记录突发数的二进制对数，位 4–2 记录从零开始的序号，位 1–0 按 8、4、2、1 的次序编码延迟因子。名义总延迟为 `帧时长 × (1 + 1 / 延迟因子)`，设备延迟需实测。
+- 每周期共 `4 × P` 字节，含 8 字节前导和至少 8 字节零间隔。[Pd](https://cdn.standards.iteh.ai/samples/101993/f9c9621694de4bdcbc934f16d281bf1d/IEC-61937-1-2021.pdf#page=13) 按载荷字节计。按 [IEC 61937-1 §6.1.2](https://cdn.standards.iteh.ai/samples/101993/f9c9621694de4bdcbc934f16d281bf1d/IEC-61937-1-2021.pdf#page=12)，奇数长度的末字节位于最后一个载波字的高位，低位补零，补字节排除在 Pd 之外。
+
+`raw` 在 MBControl 后直接放置分片。`fefe` 在每个突发内增加 11 字节，字段位置取自 [Amlogic X88 Pro HAL 的 DTS-UHD 扫描分支](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L501-L539)。[IEC 图 9](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8) 将 MBControl 后的内容统称为 DTS Type IV 数据。下表给出 OOA 的 FEFE 约定，以 MBControl 为逻辑字节 0。
+
+| 逻辑字节 | 值 | 含义 |
+| --- | --- | --- |
+| 0 | MBControl | 每个突发独立的控制字节 |
+| 1 | `01` | 第一块索引。受测的小端载波扫描分支接受 1 或 2，OOA 固定为 1 |
+| 2–7 | 全零 | 第二块索引、两个保留字节、Aux1、Aux2 和状态。该分支跳过这些字段，零值由 OOA 选定 |
+| 8–9 | `FE FE` | 音频块标识 |
+| 10–11 | 大端 16 位的 `n` | 当前分片的压缩字节数 |
+| 12 起 | `n` 个字节 | 当前分片 |
+
+输出文件按小端 16 位字存放。以 Pa 为文件内相对偏移 0，FEFE 模式在偏移 8、9 依次写入 `01`、MBControl，偏移 16–17 为 `FE FE`，偏移 18–19 为小端的 `n`。从偏移 20 起，每对压缩字节按同样的字序存放。
+
+一个物理 AU 的上限为突发数乘以[每段容量](#选择载荷)，须计入[提前发送的 XLL 数据](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=66)。例如[预取测试](../tests/transport_cli.py)中的 192 kHz 节目使用 48 kHz 基础时钟、512 刻度、双通道载波。四突发时 `raw` 和 `fefe` 的容量分别为 8,124 和 8,080 字节，第五个物理 AU 的 8,136 字节超出两者的上限。改用双突发，容量分别为 8,158 和 8,136 字节，该 AU 正好填满 FEFE 的两个分片。超出容量时 `push_sequence` 拒绝整个 AU。
+
+### 文件输入与报告
+
+`ooa_streams pack dts-uhd` 默认使用 `raw`、八通道、四突发，须指定 `--delay-factor`。FEFE 输出的 JSON 报告增加 `"uhd_payload":"fefe"`，默认或显式 `raw` 沿用原有字段。默认构建支持裸流及普通和分片 MP4 的 `dtsx`、`dtsy` 轨。读取 MP4 时使用 `--coded-stream` 按从零开始的文件轨序号选轨，保留编辑区间外的压缩帧。MP4 样本边界、同步标记、时钟和帧长须与帧目录吻合。
 
 按 [ETSI TS 103 491 附录 F.2、F.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=269)，Profile 2（`dtsx`）要求完整声道混音，Profile 3（`dtsy`）可使用完整声道混音或通用混合。[FTOC 的完整混音标志](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=54)表示单个呈现。封装工具支持[表示类型 0](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=254) 的完整声道 ACE 混音，要求 MP4 声道掩码的置位数等于样本条目声明的波形数。这类混音每帧有 1,024 个采样，`dtsx` 使用 48 kHz，`dtsy` 使用 44.1 或 48 kHz。该路径仅检查封装所需的结构，具体扬声器身份、音频解码和对象绑定另行验证。
 
-[DVB 的 DTS-UHD 输出模型](https://www.etsi.org/deliver/etsi_ts/103200_103299/103285/01.03.01_60/ts_103285v010301p.pdf#page=127)包含渲染后转码再通过 HDMI、ARC 或 eARC 传输的路径。这里的多突发模式保留原始 AU，接收端对这种输入的支持需要单独确认。
+[DVB 的 DTS-UHD 输出模型](https://www.etsi.org/deliver/etsi_ts/103200_103299/103285/01.04.01_60/ts_103285v010401p.pdf#page=145)包含渲染后转码的路径。这里的多突发模式保留原始 AU。[软件接收测试](#dts-uhd-的-iec-软件接收)覆盖了两种映射的载波和重组结果，接收端解码和硬件时序仍需单独确认。
 
 ```sh
 build/ooa_streams pack dts-uhd input.dtsuhd output.iec --delay-factor 2 --bursts-per-au 4 --carrier-channels 8
-build/ooa_streams pack dts-uhd movie.mp4 track.iec --coded-stream 1 --delay-factor 2 --chunk-frames 257
+build/ooa_streams pack dts-uhd movie.mp4 track.iec --coded-stream 1 --delay-factor 2 --uhd-payload fefe --chunk-frames 257
 build/ooa_hdmi --inspect track.iec
 ```
 
 ## 调用和生命周期
 
-1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`，1.4 追加 `create_dts_compatible`。协商失败时输出表保持原值。
+1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列读取时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`，1.4 追加 `create_dts_compatible`，1.5 依次追加 `create_dts_uhd_fefe` 和 `peek_output`。协商失败时输出表保持原值。
 2. 用对应的构造函数创建句柄。一个工作线程依次调用 `push` 和 `finish`。成功的 `push` 消费整个 AU。AC-3、E-AC-3、独立 DTS Core 和 DTS-HD Type IV 每次返回一个周期。提取兼容 Core 时每次返回零或一个周期，TrueHD MAT 每次返回零到两个周期。返回零个周期时继续提交下一个 AU。DTS-UHD 通过 `push_sequence` 提交，其他格式也可使用此函数。
 3. 按顺序消费 `bursts[0 .. burst_count)`。宿主持有结果结构，`bytes` 和 `error` 指向库内存，借用至同一句柄下一次 `push`、`push_sequence`、`finish`、`reset` 或 `destroy`。跨调用保存或异步交付前复制所需内容。
 4. 流结束时调用一次 `finish`。TrueHD MAT 会填充并返回尚未发出的最后一个周期，空的 TrueHD 流会被拒绝。成功后重复调用返回零个周期。此时继续 `push` 需要先 `reset`。
@@ -122,9 +158,20 @@ build/ooa_hdmi --inspect track.iec
 
 默认只交付完整周期。首次 `push` 前或 `reset` 后，调用 `prepare_output(handle, capacity_periods)` 启用队列。容量按周期计，零关闭队列。单个 TrueHD AU 最多同时结束两个 MAT 周期，每次提交前须有两个空位，排空尾部最多需要一个。DTS-UHD 每次需为整组突发预留空位。其余格式每次提交需要一个空位。一个周期读完后才释放其位置。
 
-工作线程仍收到相同的借用视图。选择队列输出时，数据只从 `read_output` 交给下游，以免重复播放。一个消费线程可与工作线程并行。读取只复制已发布的完整载波帧，可跨多个周期。缓冲分配和回收由工作线程负责。调用 `prepare_output`、`reset` 或 `destroy` 前先停止两端。
+工作线程仍收到相同的借用视图。选择队列输出时，数据只从 `read_output` 交给下游，以免重复播放。单个消费线程可与工作线程并行。`peek_output` 和 `read_output` 共用这个消费线程，两者均无分配、无锁。缓冲分配和回收由工作线程负责。调用 `prepare_output`、`reset` 或 `destroy` 前先停止两端。
 
-`read_output(handle, dst, capacity_bytes, &delivery)` 按字节接收容量。有数据时至少应容纳一帧，多余的零散字节保留原值。成功时 `byte_count` 可能小于容量，尾部由宿主处理。每次只推进实际交付的 `carrier_frames`。本次首帧从建流或重置后的第零帧起算，时间为 `first_carrier_frame / (double)carrier_rate_hz`。该时钟包括前导与间隔，独立于解码后 PCM 的时钟。
+ABI 1.5 提供可选的 `peek_output(handle, &period)`。[Windows WASAPI 适配器](formats/wasapi.md#启动和逐包交付)使用它在协商端点格式前取得队首周期的元数据。函数将快照复制到宿主持有的 `ooa_transport_period`，队列内容和读取位置保持原样。
+
+| 快照字段 | 单位和范围 |
+| --- | --- |
+| `first_carrier_frame` | 下一个未读载波帧的序号，从零起算。部分读取同一周期后，该值随已交付帧数推进。 |
+| `carrier_frames`、`carrier_rate_hz`、`carrier_channels` | 当前完整周期的帧数、载波频率和每帧的 16 位字数。部分读取后仍报告整个周期的长度。 |
+| `pc`、`pd` | 当前周期前导中的原始值。 |
+| `source_rate_hz`、`source_channels` | 当前周期可由封装器确认的节目采样率和声道数。各项独立取值，未知项为零。 |
+
+例如从首个 1,536 帧的 AC-3 周期读出 257 帧，再调用 `peek_output` 时，`first_carrier_frame` 为 257，`carrier_frames` 仍为 1,536。队列为空时，生产端仍在接收输入则返回 `OOA_TRANSPORT_NEED_INPUT`，成功结束且队列已排空则返回 `OOA_TRANSPORT_END`。失败或空队列时，传入的快照结构清零。
+
+`read_output(handle, dst, capacity_bytes, &delivery)` 按字节接收容量，只复制已发布的完整载波帧，可跨多个周期。有数据时至少应容纳一帧，多余的零散字节保留原值。成功时 `byte_count` 可能小于容量，尾部由宿主处理。每次只推进实际交付的 `carrier_frames`。本次首帧从建流或重置后的第零帧起算，时间为 `first_carrier_frame / (double)carrier_rate_hz`。该时钟包括前导与间隔，独立于解码后 PCM 的时钟。
 
 `OOA_TRANSPORT_OK` 表示成功。失败时没有可消费的周期。
 
@@ -141,7 +188,7 @@ build/ooa_hdmi --inspect track.iec
 
 ## C11 示例
 
-下例将已分帧的输入写入宿主打开的二进制文件。最后一次循环排空尾部周期。
+下例适用于通过 `api.create` 创建的格式。宿主按顺序提交已分帧的输入，将载波写入打开的二进制文件。最后一次循环排空尾部周期。[DTS-UHD](#dts-uhd-多突发)使用专用构造函数和 `push_sequence`。
 
 ```c
 #include <ooa/transport.h>
@@ -221,7 +268,7 @@ TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期�
 
 ### 独立 ExSS 与 DTS-UHD 的外部对照
 
-[`verify_dts_transport.py`](../tools/verify_dts_transport.py) 用自写素材生成普通和分片 MP4，轨道 0 为 PCM，轨道 1 为待测流。DTS-UHD 从 MP4 选轨封装，独立 ExSS 从同一组裸 AU 封装。两者都从队列按 257 帧读取。
+[`verify_dts_transport.py`](../tools/verify_dts_transport.py) 用自写素材生成普通和分片 MP4，轨道 0 为 PCM，轨道 1 为待测流。DTS-UHD 从 MP4 选轨，使用默认 `raw` 映射封装。独立 ExSS 从同一组裸 AU 封装。两者都从队列按 257 帧读取。FEFE 的逐字节对照见[软件接收测试](#dts-uhd-的-iec-软件接收)。
 
 [FFprobe 9.1](https://ffmpeg.org/ffprobe.html) 逐包读取轨道 1 的 PTS、时长、长度和 SHA-256。脚本按 IEC 61937-5 修订版表 6、7 解析 OOA 输出，以前导位置和载波速率计算时间，按 Pd 取出载荷，在每个 AU 边界核对四项数据。分片长度取自载波，序号、突发数和延迟因子逐个核对。[Media3 DtsUtil](https://developer.android.com/reference/androidx/media3/extractor/DtsUtil) 接收连在一起的重组结果，自行分帧，核对帧长、采样率、微秒时长和 MIME 类型。省略时钟的帧沿用最近一次声明。
 
@@ -268,28 +315,27 @@ python3 -B tests/transport_receiver.py build/ooa_streams build/ooa_dts_host_fixt
 
 #### DTS-UHD 的 IEC 软件接收
 
-[接收测试](../tests/transport_uhd_receiver.py)沿用[外部对照](#独立-exss-与-dts-uhd-的外部对照)的 44 组 DTS-UHD 配置和 18 组独立 ExSS 对照。输入使用自写裸 AU，封装端每次读取最多 257 个载波帧。[Rust 接收进程](../tests/transport_uhd_receiver.rs)将相同载波送入 bitstream-decoders 0.2.2 的两个模块，先送 Pa，随后每块最多 509 个 16 位字。该进程只获得载波字节、通道数和采样率。
+[接收测试](../tests/transport_uhd_receiver.py)对同一批自写裸 AU 分别使用默认 `raw` 和显式 `--uhd-payload fefe`。两组各含 44 种配置，封装端每次从队列读取最多 257 个载波帧。Python 参考程序直接从原始 AU、时长和指定参数生成两种预期载波，分别与 CLI 输出逐字节比较。每种映射均有 22,413,312 个字节吻合，范围包括前导、控制字节、分片、可选块头和全部填充。
 
-- [通用 IEC 解析器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L94-L113)按 Pa、Pb 和 Pd 定位载荷并取出完整的 16 位字。测试程序将每个字按高字节在前的顺序读出，依据 [IEC 61937-5 修订版表 6、7](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8) 解析 Pc 与 MBControl，按收到的突发数、序号和字节数重组 AU。逐个核对 Pa 的位置、延迟因子、原始 AU 字节和起止时间。
-- [DTS 专用解包器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L66-L85)把 Pc 的位 8–12 一起作为周期码。profile 1 的码值因而超出 0–5，容量按零计算，全部 2,124 个突发都被[计入 `oversize`](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L204-L212)。同一解包器直接还原了 profile 0 对照组的 25 个独立 XLL 和 60 个 LBR AU，逐个与原始输入吻合。
+[Rust 接收进程](../tests/transport_uhd_receiver.rs)只获得实际载波字节、通道数和采样率，将相同输入交给 bitstream-decoders 0.2.2 的两个模块。首块只含 Pa，随后每块最多 509 个 16 位字。
 
-| DTS-UHD 输入 | 配置 | IEC 解析器提取的突发 | 其中 Pd 为奇数 / 且末字节非零 | 测试程序重组并核对的 AU |
-| --- | ---: | ---: | ---: | ---: |
-| Profile 2 | 32 | 1,920 | 1,008 / 704 | 512 |
-| Profile 3 | 12 | 204 | 84 / 79 | 34 |
+- [通用 IEC 解析器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L94-L113)按 Pa、Pb 和 Pd 定位载荷并取出完整的 16 位字。Python 测试程序读出 Pc 与 MBControl，按突发数、序号和实际长度重组 AU。FEFE 模式同时核对块长。两种映射各重组 546 个 AU，逐一核对 Pa 的位置、延迟因子、原始 AU 字节和起止时间。
+- [DTS 专用解包器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L66-L85)把 Pc 的位 8–12 一起作为周期码。profile 1 的码值因而超出 0–5，容量按零计算，两种映射各有 2,124 个突发[计入 `oversize`](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L204-L212)。
 
-另用 [Amlogic X88 Pro HAL](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L397-L416) 检查接收端的帧格式。[C 测试程序](../tests/transport_uhd_receiver.c)每次送入一个完整周期，使用原始扫描函数和[奇数字节及字序处理](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L1418-L1438)。扫描器按 Pc 位 11–12 识别了全部 2,124 个 profile 1 突发，提取到 0 个音频块。profile 0 的 85 个对照 AU 全部还原。
+[C 测试程序](../tests/transport_uhd_receiver.c)每次将 CLI 生成的一个完整周期原样送入 [Amlogic X88 Pro HAL 的扫描函数](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L397-L416)，沿用它的[奇数字节及字序处理](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L1418-L1438)。扫描器按 Pc 位 11–12 识别两种映射的全部突发。下表中的“非零尾”仅统计 Pd 为奇数且最后一个有效字节非零的突发。
 
-差异在 MBControl 后的 11 字节。[该实现的 DTS-UHD 分支](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L501-L539)检查音频块头，OOA 在此处直接放置原始 AU 分片。下表以 MBControl 为字节 0，按载荷逻辑字序列出测试副本增加的字段。
+| 映射 | 内容 Profile | 配置 | 通用 IEC 提取的突发 | Pd 奇数 / 非零尾 | 测试程序重组的 AU | X88 还原的分片 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `raw` | 2 | 32 | 1,920 | 1,008 / 704 | 512 | 0 |
+| `raw` | 3 | 12 | 204 | 84 / 79 | 34 | 0 |
+| `fefe` | 2 | 32 | 1,920 | 912 / 656 | 512 | 1,920 |
+| `fefe` | 3 | 12 | 204 | 120 / 116 | 34 | 204 |
 
-| 字节 | 测试值 | 依据 |
-| --- | --- | --- |
-| 1 | `01` | 第一个块索引。小端载波的扫描分支接受 1 或 2。 |
-| 2–7 | 全零 | 第二个索引、两个保留字节、Aux1、Aux2 和状态。该分支跳过这些字段，零值由测试选定。 |
-| 8–9 | `FE FE` | 扫描器要求的音频块标识。 |
-| 10–11 | 大端 16 位字节数 | 扫描器按此长度提取音频。测试填入当前分片长度。 |
+X88 还原的 2,124 个分片均与对应的原始字节相同，其中 128 个单突发序列各自携带完整 AU。该分支按[块标识与块长度](#块头与周期容量)提取单个音频块。MBControl 的解析和跨突发重组由测试程序完成。作为对照，Rust 专用解包器与 X88 均直接还原了 18 组 Type IV profile 0 输入中的 25 个独立 XLL 和 60 个 LBR AU。
 
-测试副本保留 Pc、MBControl、分片与周期，按新增头长度更新 Pd 和填充。扫描器逐字节还原了 2,124 个分片，其中 128 个单突发序列各自携带完整 AU。该分支只提取单个块，序号、延迟因子和跨突发重组均由测试程序核对。[IEC 61937-5 修订版 §5.3.5.2、图 9](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8) 将 MBControl 后的内容统称为 DTS Type IV 数据，未规定这 11 字节。该模板仅用于此接收实现的离线对照，厂商解码器和硬件另验。
+[X88 输入缓冲](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L1159-L1160)按[单块上限 32,768 字节](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L44)分配。表外另有一个 51,184 字节的 Profile 3 AU，以双通道、单突发 FEFE 封装。65,536 字节载波与参考程序一致，通用解析器和测试程序还原了整个 AU。Rust 专用解包器计入一次 `oversize`，测试程序跳过该块的 X88 扫描，在 `dtsy-fefe-large` 中单列 `amlogic_skipped_chunks=1`。
+
+[C 宿主测试](../tests/transport_host_tests.c)另行检查 FEFE 的最小和最大周期。每段恰好容纳 2,020 或 65,508 个压缩字节时封装成功，AU 增加一个字节后被拒绝，相同输入仍可使用 `raw`。这些容量测试只验证封装器。第三方原生多突发封装与重组、厂商解码和设备直通仍待验证。
 
 复现需要 Rust 1.89 或更高版本和 C11 编译器。脚本校验 bitstream-decoders 的两个源文件（LGPL-3.0-or-later）与 Amlogic 的一个源文件（Apache-2.0）的 SHA-256，在临时目录独立编译。SDK 的依赖保持原样。
 

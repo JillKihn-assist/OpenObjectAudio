@@ -1,6 +1,6 @@
 # HDMI 与 DisplayPort 载波检查
 
-`ooa_hdmi` 校验单个封装句柄生成的 [IEC 61937 文件](../TRANSPORT_API.md)。`--inspect`、`--edid` 与 `--wasapi-format` 在各平台均可离线运行，跳过设备查询。`--check` 先验文件，再按平台查询输出格式。探测工具只读，所有报告保留 `"passthrough":"untested"`。macOS 宿主可另行链接 [AC-3 输出适配器](#macos-ac-3-输出适配器)，在已经协商的独占路线上显式启动交付。
+`ooa_hdmi` 校验单个封装句柄生成的 [IEC 61937 文件](../TRANSPORT_API.md)。`--inspect`、`--edid` 与 `--wasapi-format` 在各平台均可离线运行，跳过设备查询。`--check` 先验文件，再按平台查询输出格式。探测工具只读，所有报告保留 `"passthrough":"untested"`。需要交付载波的宿主可另行链接 [Windows WASAPI 独占输出适配器](wasapi.md)或 [macOS AC-3 输出适配器](#macos-ac-3-输出适配器)。
 
 ## 离线校验
 
@@ -14,11 +14,18 @@ build/ooa_hdmi --wasapi-format room.iec 48000 0x37
 
 `--inspect` 输出 `ooa.iec.v1`。工具从前导和长度还原 AU。单突发和 MAT 通过重新封装核对周期、包装头和填充。MAT 访问单元可跨越中间标记和周期边界，检查包括时钟与最终排空。音频有效性需另行解码检查。
 
-`input.access_units` 是压缩访问单元数，`periods` 是载波周期数，`carrier_frames` 是所有周期的载波帧数之和。总时长为 `carrier_frames / carrier_rate_hz` 秒。DTS 的周期可变，`min_carrier_frames` 和 `max_carrier_frames` 给出范围。Type IV 单突发用首个 AU 的时长与前导共同确定载波通道数。八通道报告 `dts-hd`，双通道报告 `dts-hd-2ch`，整条流沿用初始通道数与载波率。
+`input.access_units` 是压缩访问单元数，`periods` 是载波周期数，`carrier_frames` 是所有周期的载波帧数之和。总时长为 `carrier_frames / carrier_rate_hz` 秒。DTS 的周期可变，`min_carrier_frames` 和 `max_carrier_frames` 给出范围。DTS-HD Type IV profile 0 用首个 AU 的时长与前导共同确定载波通道数。八通道报告 `dts-hd`，双通道报告 `dts-hd-2ch`，整条流沿用初始通道数与载波率。
 
-[DTS-UHD 多突发](../TRANSPORT_API.md#dts-uhd-多突发)报告 `dts-uhd`、每个 AU 的突发数 `bursts_per_au` 和延迟因子 `delay_factor`。检查器核对控制字节、分片顺序、长度与补零，重组后按帧目录核对边界、时钟和序列总时长。仅完整序列计入有效周期。此实验映射限离线检查，尚无对应的 WASAPI 描述符或 Core Audio 格式。
+[DTS-UHD 多突发](../TRANSPORT_API.md#dts-uhd-多突发)报告 `input.format="dts-uhd"`、每个 AU 的突发数 `bursts_per_au` 和延迟因子 `delay_factor`。检查器根据首个突发中紧接 MBControl 的字节识别映射。原始分片沿用既有报告，FEFE 块头映射增加 `input.uhd_payload="fefe"`。突发数为 1 时同样按 Type IV profile 1 检查。
 
-`source_rate_hz` 和 `source_channels` 描述压缩节目的采样率与声道数。AC-3、单一独立子流的 E-AC-3 及无扩展的常规 DTS Core 可核对两项。DTS Core 使用 [ETSI TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的 AMODE 和 LFF。TrueHD、含多个子流的 E-AC-3 及 XCH、XXCH 只核对采样率。需要选择资产、解析扩展或全流数值不一致的字段为 `null`。
+```sh
+build/ooa_streams pack dts-uhd input.dtsuhd chunks.iec --delay-factor 2 --uhd-payload fefe
+build/ooa_hdmi --inspect chunks.iec
+```
+
+检查器逐段核对控制字节、分片顺序、长度与补零。FEFE 每段另验[块索引、六个零字节、块标识和分片长度](../TRANSPORT_API.md#块头与周期容量)，要求块长等于 Pd 减 12。重组后按帧目录核对 AU 边界、时钟和序列总时长。仅完整序列计入有效周期。两种映射均限离线检查，[软件接收测试](../TRANSPORT_API.md#dts-uhd-的-iec-软件接收)中的分片提取结果只适用于受测扫描器。WASAPI 和 Core Audio 的设备格式映射仍待验证。
+
+`source_rate_hz` 和 `source_channels` 描述压缩节目的采样率与声道数。AC-3、单一独立子流的 E-AC-3 及无扩展的常规 DTS Core 可核对两项。DTS Core 使用 [ETSI TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的 AMODE 和 LFF。DTS-UHD、TrueHD、含多个子流的 E-AC-3 及 XCH、XXCH 只核对采样率。需要选择资产、解析扩展或全流数值不一致的字段为 `null`。
 
 ## 接收端 EDID
 
@@ -63,6 +70,8 @@ Windows 的 `ooa_hdmi --check room.iec 48000 0x37` 使用同一描述符，逐�
 对于接受描述符的端点，`minimum_period_100ns` 来自 [GetDevicePeriod](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getdeviceperiod) 的独占模式最短调度周期，以 100 纳秒为单位。跳过查询或查询失败时该值为 `null`。查询失败另记 `period_hresult`，保留格式查询结果，进程返回 1。
 
 宿主使用[独占事件模式](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)时，给 `Initialize` 的缓冲时长和调度周期须相等且大于零。实际帧数取初始化后的 `GetBufferSize`，乘以描述符中的 `nBlockAlign` 得到每次提交的完整字节数。先在宿主缓冲中备齐数据，再调用 `GetBuffer` 和 [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer)。文件播放前可用载波总帧数核对末次提交能否填满，余帧需另选缓冲长度或交付方式。
+
+[Windows WASAPI 输出适配器](wasapi.md)提供上述独占事件交付流程。Windows 宿主另装 `transport` 与 `wasapi` 组件，链接 `OOA::wasapi`。适配器用[传输 ABI 1.5 的 `peek_output`](../TRANSPORT_API.md#按帧读取载波)读取队首周期的快照，在指定端点协商格式，按整包提交载波。可交付 AC-3、E-AC-3、DTS Core、八通道 DTS-HD 和 TrueHD MAT 1.0。MAT 2.0、2.1 仅提供描述符查询。设备时钟、切换恢复和接收端解码需在实际链路上验证。
 
 ## MAT 2.0 实时编码
 
@@ -110,7 +119,7 @@ Windows 宿主也可评估 [Microsoft Spatial Sound](https://learn.microsoft.com
 | AC-3 | [`cac3`](https://developer.apple.com/documentation/coreaudiotypes/kaudioformat60958ac3) | 与源一致，32、44.1 或 48 kHz | 1,536 / 6,144 |
 | E-AC-3 | `cec3`、`cc+3`、`cd+3`，实验 | 192 kHz | 6,144 / 24,576 |
 | TrueHD MAT | `mtct`、`mtc+`，实验 | 768 kHz | 15,360 / 61,440 |
-| DTS Core、DTS-HD | 待验证 | — | — |
+| DTS Core、DTS-HD、DTS-UHD | 待验证 | — | — |
 
 `input.two_word_packet` 用双通道帧描述同一字节流。以 48 kHz 系列的 TrueHD MAT 为例，OOA 的 8 通道、192 kHz、3,840 帧与双通道、768 kHz、15,360 帧均为 61,440 字节、20 毫秒。换算保留每个字的顺序。44.1 kHz 系列换算为 705.6 kHz，超出上表的观测范围。DTS 的该字段为 `null`。
 

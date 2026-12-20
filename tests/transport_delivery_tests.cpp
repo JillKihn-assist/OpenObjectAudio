@@ -150,9 +150,17 @@ struct Consumer {
         CHECK(capacity < buffer.size());
         std::memset(buffer.data(), 0xa5, capacity + 1);
         ooa_transport_delivery d{1, 1, 1, 1, 1};
+        ooa_transport_period period{};
         const auto a = allocations, r = releases;
+        const auto peeked = api.peek_output(handle, &period);
         const auto status = api.read_output(handle, buffer.data(), capacity, &d);
         CHECK(allocations == a && releases == r);
+        // Only a previously empty queue can acquire data between these calls.
+        if (peeked == OOA_TRANSPORT_OK) {
+            CHECK(period.first_carrier_frame == cursor / (2 * reference.channels));
+            CHECK(period.carrier_channels == reference.channels && period.carrier_rate_hz == reference.rate);
+            CHECK(status == OOA_TRANSPORT_OK || status == OOA_TRANSPORT_INVALID_ARGUMENT);
+        } else if (peeked != OOA_TRANSPORT_NEED_INPUT) CHECK(status == peeked);
         CHECK(d.byte_count <= capacity);
         for (auto i = d.byte_count; i <= capacity; ++i) CHECK(buffer[i] == 0xa5);
         if (status == OOA_TRANSPORT_OK) {
@@ -322,7 +330,7 @@ void transfer(unsigned format, Units units) {
 } // namespace
 
 int main() {
-    CHECK(ooa_transport_get_api(1, 4, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(ooa_transport_get_api(1, 5, sizeof(api), &api) == OOA_TRANSPORT_OK);
     compatible_span();
     multi_capacity();
     Units units;

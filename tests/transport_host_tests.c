@@ -45,9 +45,11 @@ static void negotiate(void) {
     old.table.destroy(handle);
 
     const uint32_t v12 = offsetof(ooa_transport_api_v1, create_dts_uhd);
-    memset(&api, 0xa5, sizeof(api));
     const uint32_t v13 = offsetof(ooa_transport_api_v1, create_dts_compatible);
-    CHECK(ooa_transport_get_api(1, 4, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    const uint32_t v14 = offsetof(ooa_transport_api_v1, create_dts_uhd_fefe);
+    memset(&api, 0xa5, sizeof(api));
+    CHECK(ooa_transport_get_api(1, 5, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 4, v14 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 3, v13 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 1, v12 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     for (size_t i = 0; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
@@ -60,6 +62,11 @@ static void negotiate(void) {
     CHECK(ooa_transport_get_api(1, 3, v13, &api) == OOA_TRANSPORT_OK);
     CHECK(api.abi_minor == 3 && api.written_size == v13 && api.create_dts_uhd && api.push_sequence);
     for (size_t i = v13; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
+    CHECK(ooa_transport_get_api(1, 4, v14, &api) == OOA_TRANSPORT_OK);
+    CHECK(api.abi_minor == 4 && api.written_size == v14 && api.create_dts_compatible);
+    for (size_t i = v14; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
+    CHECK(api.create_dts_compatible(0, &handle) == OOA_TRANSPORT_OK);
+    api.destroy(handle);
     CHECK(ooa_transport_get_api(1, 2, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
     CHECK(api.written_size == sizeof(api) && api.abi_minor >= 1);
@@ -147,6 +154,38 @@ static void ac3(const char* path, int enhanced) {
     CHECK(api.prepare_output(handle, 0) == OOA_TRANSPORT_OK);
     CHECK(api.push(handle, au, size, &result) == OOA_TRANSPORT_OK && result.burst_count == 1);
     no_output(handle, 16, OOA_TRANSPORT_INVALID_STATE);
+    api.destroy(handle);
+}
+
+static void peek_periods(void) {
+    uint8_t au[64] = {0x0b, 0x77, 0, 0x1f, 0x32, 0x80};
+    ooa_transport* handle;
+    ooa_transport_result result;
+    ooa_transport_period p;
+    CHECK(api.create(OOA_TRANSPORT_AC3, &handle) == OOA_TRANSPORT_OK);
+    CHECK(api.peek_output(handle, &p) == OOA_TRANSPORT_INVALID_STATE);
+    CHECK(api.prepare_output(handle, 2) == OOA_TRANSPORT_OK);
+    CHECK(api.peek_output(handle, &p) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.push(handle, au, sizeof(au), &result) == OOA_TRANSPORT_OK);
+    au[4] = 0x34; /* Next period is stereo with the same carrier clock. */
+    CHECK(api.push(handle, au, sizeof(au), &result) == OOA_TRANSPORT_OK);
+    CHECK(api.finish(handle, &result) == OOA_TRANSPORT_OK);
+    uint8_t bytes[6144 * 4];
+    ooa_transport_delivery d;
+    for (unsigned ch = 1; ch <= 2; ++ch) {
+        CHECK(api.peek_output(handle, &p) == OOA_TRANSPORT_OK);
+        CHECK(p.source_channels == ch && p.source_rate_hz == 48000);
+        CHECK(p.first_carrier_frame == (ch - 1) * 6144 && p.carrier_frames == 6144);
+        CHECK(p.carrier_rate_hz == 192000 && p.carrier_channels == 2 && p.pc == 21 && p.pd == sizeof(au));
+        CHECK(api.read_output(handle, bytes, 4, &d) == OOA_TRANSPORT_OK);
+        CHECK(d.first_carrier_frame == p.first_carrier_frame && word(bytes) == 0xf872);
+        CHECK(api.peek_output(handle, &p) == OOA_TRANSPORT_OK);
+        CHECK(p.first_carrier_frame == d.first_carrier_frame + 1 && p.carrier_frames == 6144 && p.source_channels == ch);
+        CHECK(api.read_output(handle, bytes, sizeof(bytes) - 4, &d) == OOA_TRANSPORT_OK && d.carrier_frames == 6143);
+    }
+    CHECK(api.peek_output(handle, &p) == OOA_TRANSPORT_END && !p.carrier_frames);
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    CHECK(api.peek_output(handle, &p) == OOA_TRANSPORT_NEED_INPUT);
     api.destroy(handle);
 }
 
@@ -315,33 +354,40 @@ static void mat(void) {
     api.destroy(handle);
 }
 
-static void uhd(void) {
-    uint8_t sync[26] = {0x40,0x41,0x1b,0xf2,0x2a,0x18,0x03,0x20,0x60,0x73,0x6e};
+static const uint8_t uhd_sync[] = {
+    0x40, 0x41, 0x1b, 0xf2, 0x2a, 0x18, 0x03, 0x20, 0x60, 0x73, 0x6e,
+    11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25};
+
+static void uhd(int fefe) {
     const uint8_t next[17] = {0x71,0xc4,0x42,0xe8,0x14,0x0b};
-    for (unsigned i = 11; i < sizeof(sync); ++i) sync[i] = (uint8_t)i;
     ooa_transport* handle;
     ooa_transport_result old;
     ooa_transport_sequence result;
-    CHECK(api.create_dts_uhd(4, 8, 1, &handle) == OOA_TRANSPORT_INVALID_ARGUMENT && !handle);
-    CHECK(api.create_dts_uhd(8, 16, 1, &handle) == OOA_TRANSPORT_INVALID_ARGUMENT && !handle);
-    CHECK(api.create_dts_uhd(8, 8, 3, &handle) == OOA_TRANSPORT_INVALID_ARGUMENT && !handle);
-    CHECK(api.create_dts_uhd(8, 8, 4, &handle) == OOA_TRANSPORT_OK);
+    ooa_transport_status(OOA_TRANSPORT_CALL* create)(uint32_t, uint32_t, uint32_t, ooa_transport**) =
+        fefe ? api.create_dts_uhd_fefe : api.create_dts_uhd;
+    CHECK(create(4, 8, 1, &handle) == OOA_TRANSPORT_INVALID_ARGUMENT && !handle);
+    CHECK(create(8, 16, 1, &handle) == OOA_TRANSPORT_INVALID_ARGUMENT && !handle);
+    CHECK(create(8, 8, 3, &handle) == OOA_TRANSPORT_INVALID_ARGUMENT && !handle);
+    CHECK(create(8, 8, 4, &handle) == OOA_TRANSPORT_OK);
     CHECK(api.prepare_output(handle, 7) == OOA_TRANSPORT_INVALID_ARGUMENT);
     CHECK(api.prepare_output(handle, 8) == OOA_TRANSPORT_OK);
-    CHECK(api.push(handle, sync, sizeof(sync), &old) == OOA_TRANSPORT_INVALID_ARGUMENT && !old.burst_count);
-    CHECK(api.push_sequence(handle, sync, sizeof(sync), &result) == OOA_TRANSPORT_OK);
+    CHECK(api.push(handle, uhd_sync, sizeof(uhd_sync), &old) == OOA_TRANSPORT_INVALID_ARGUMENT && !old.burst_count);
+    CHECK(api.push_sequence(handle, uhd_sync, sizeof(uhd_sync), &result) == OOA_TRANSPORT_OK);
     CHECK(result.burst_count == 8);
     static uint8_t wire[65536];
     unsigned cursor = 0;
     for (unsigned i = 0; i < 8; ++i) {
         const ooa_transport_burst* b = &result.bursts[i];
         const unsigned n = i < 2 ? 4 : 3;
-        carrier(b, 192000, 8, 512, 0x0a11, 1 + n);
-        CHECK(b->bytes[9] == (0x61 | (i << 2)));
-        for (unsigned j = 1; j <= n; ++j) CHECK(b->bytes[8 + (j ^ 1)] == sync[cursor++]);
+        const uint8_t header[] = {(uint8_t)(0x61 | (i << 2)), 1, 0, 0, 0, 0, 0, 0, 0xfe, 0xfe, 0, (uint8_t)n};
+        const unsigned prefix = fefe ? sizeof(header) : 1;
+        carrier(b, 192000, 8, 512, 0x0a11, prefix + n);
+        payload(b, 8, header, prefix);
+        for (unsigned j = 0; j < n; ++j) CHECK(b->bytes[8 + ((prefix + j) ^ 1)] == uhd_sync[cursor++]);
+        for (unsigned j = b->pd; j < b->byte_count - 8; ++j) CHECK(b->bytes[8 + (j ^ 1)] == 0);
         memcpy(wire + 8192 * i, b->bytes, 8192);
     }
-    CHECK(cursor == sizeof(sync));
+    CHECK(cursor == sizeof(uhd_sync));
     read_frames(handle, sizeof(wire) - 16, 0, 4095, 192000, 8, wire);
     CHECK(api.push_sequence(handle, next, sizeof(next), &result) == OOA_TRANSPORT_OUTPUT_FULL);
     CHECK(!result.burst_count && !result.error);
@@ -354,11 +400,47 @@ static void uhd(void) {
     CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
     CHECK(api.finish(handle, &old) == OOA_TRANSPORT_REJECTED);
     CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
-    uint8_t combined[sizeof(sync) + sizeof(next)];
-    memcpy(combined, sync, sizeof(sync));
-    memcpy(combined + sizeof(sync), next, sizeof(next));
+    uint8_t combined[sizeof(uhd_sync) + sizeof(next)];
+    memcpy(combined, uhd_sync, sizeof(uhd_sync));
+    memcpy(combined + sizeof(uhd_sync), next, sizeof(next));
     CHECK(api.push_sequence(handle, combined, sizeof(combined), &result) == OOA_TRANSPORT_REJECTED);
-    CHECK(result.error_offset == sizeof(sync) && !result.burst_count);
+    CHECK(result.error_offset == sizeof(uhd_sync) && !result.burst_count);
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    CHECK(api.push_sequence(handle, uhd_sync, sizeof(uhd_sync), &result) == OOA_TRANSPORT_OK);
+    read_frames(handle, sizeof(wire), 0, 4096, 192000, 8, wire);
+    api.destroy(handle);
+}
+
+static void uhd_capacity(unsigned channels, unsigned count, unsigned n) {
+    /* 48 kHz, 1024 ticks. Eight-byte predictive FTOC with a 16-bit audio
+       length (prefix 111). Fill the FEFE period exactly, then exceed it by
+       one byte on the first fragment of the next AU. */
+    static uint8_t au[65509] = {0x71,0xc4,0x42,0xe8,0x1f};
+    const unsigned size = n * count;
+    const unsigned length = size - 8 - (512 + 2048 + 8192);
+    au[5] = (uint8_t)(0x80 | (length >> 9));
+    au[6] = (uint8_t)(length >> 1);
+    au[7] = (uint8_t)(length << 7);
+    for (unsigned i = 8; i <= size; ++i) au[i] = (uint8_t)i;
+    ooa_transport* handle;
+    ooa_transport_sequence r;
+    CHECK(api.create_dts_uhd_fefe(channels, count, 1, &handle) == OOA_TRANSPORT_OK);
+    CHECK(api.push_sequence(handle, uhd_sync, sizeof(uhd_sync), &r) == OOA_TRANSPORT_OK);
+    CHECK(api.push_sequence(handle, au, size, &r) == OOA_TRANSPORT_OK && r.burst_count == count);
+    for (unsigned i = 0; i < count; ++i) {
+        const ooa_transport_burst* b = &r.bursts[i];
+        CHECK(b->pd == n + 12 && b->byte_count == n + 28 && word(b->bytes + 18) == n);
+        payload(b, 20, au + n * i, n);
+        for (unsigned j = n + 20; j < b->byte_count; ++j) CHECK(!b->bytes[j]);
+    }
+    au[7] |= 0x80;
+    CHECK(api.push_sequence(handle, au, size + 1, &r) == OOA_TRANSPORT_REJECTED);
+    CHECK(!r.burst_count && r.error && r.error_offset == sizeof(uhd_sync) + size);
+    api.destroy(handle);
+    CHECK(api.create_dts_uhd(channels, count, 1, &handle) == OOA_TRANSPORT_OK);
+    CHECK(api.push_sequence(handle, uhd_sync, sizeof(uhd_sync), &r) == OOA_TRANSPORT_OK);
+    CHECK(api.push_sequence(handle, au, size + 1, &r) == OOA_TRANSPORT_OK && r.burst_count == count);
+    CHECK(r.bursts[0].pd == n + 2);
     api.destroy(handle);
 }
 
@@ -445,8 +527,12 @@ int main(int argc, char** argv) {
     ac3(argv[1], 0);
     ac3(argv[2], 1);
     eac3_stream();
+    peek_periods();
     dts();
-    uhd();
+    uhd(0);
+    uhd(1);
+    uhd_capacity(2, 8, 2020);
+    uhd_capacity(8, 1, 65508);
     mat();
     return 0;
 }

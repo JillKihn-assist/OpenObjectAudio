@@ -15,19 +15,29 @@ std::string_view UhdSequence::pack(const dts::UhdUnit& unit, std::span<const std
         return "unsupported DTS-UHD burst period";
     const auto pc = static_cast<std::uint16_t>(0x0811 | ((std::countr_zero(period) - 9) << 8));
 
-    // Experimental raw-FTOC mapping. Each payload starts with MBControl.
-    // Split at byte boundaries, putting one extra byte in each early burst.
+    // Split the physical AU evenly, giving the early bursts one extra byte.
+    // Both mappings count MBControl and the optional chunk header in Pd.
+    const std::size_t header = fefe ? 12 : 1;
     const auto part = au.size() / count;
     const auto extra = au.size() % count;
-    if (!part || 1 + part + (extra != 0) > period * 4 - detail::iec61937_overhead)
+    const auto largest = part + (extra != 0);
+    if (!part || largest > period * 4 - detail::iec61937_overhead - header)
         return "DTS-UHD access unit outside multi-burst capacity";
-    std::vector<std::uint8_t> payload;
+    std::vector<std::uint8_t> payload(header + largest);
+    if (fefe) {
+        payload[1] = 1; // Keep the second index, reserved bytes, Aux1, Aux2 and status at zero.
+        payload[8] = payload[9] = 0xfe;
+    }
     bursts.reserve(count);
     for (unsigned i = 0; i < count; ++i) {
         const auto n = part + (i < extra);
-        payload.resize(1 + n);
+        payload.resize(header + n);
         payload[0] = control(i);
-        std::ranges::copy(au.first(n), payload.begin() + 1);
+        if (fefe) {
+            payload[10] = static_cast<std::uint8_t>(n >> 8);
+            payload[11] = static_cast<std::uint8_t>(n);
+        }
+        std::ranges::copy(au.first(n), payload.data() + header);
         bursts.push_back(detail::pack_iec61937_be(payload, unit.clock * 4, static_cast<std::uint16_t>(channels),
                                                   static_cast<std::uint16_t>(frames), pc,
                                                   static_cast<std::uint16_t>(payload.size())));
