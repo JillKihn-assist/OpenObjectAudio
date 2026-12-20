@@ -79,7 +79,7 @@ ooa_hdmi --inspect core.iec
 
 例如 48 kHz 的 Express 扩展帧用 32 kHz 参考时钟计时。4,096 个刻度对应 6,144 个节目样本，双通道载波以 128 kHz 交付 16,384 帧，三者都是 128 ms。超出所选载波容量时，整个 AU 返回 `OOA_TRANSPORT_REJECTED`。变更载波通道数需另建句柄。两种封装均保留跨包 XLL 的原始发送顺序。
 
-仓库中的 `tests/dts_ma_reference.py` 使用 FFmpeg 9.1 的 `spdif` 复用器。带 Core 的 22 组自写输入覆盖三种基础时钟、四种帧长、完整与跨包 XLL，共 1,695,744 个载波字节一致。独立 ExSS 的[外部对照](#独立-exss-与-dts-uhd-的外部对照)覆盖 XLL 和 LBR 的帧长、时钟与载荷，其中 XLL 另与 Kodi 封装器逐字节比较完整周期。设备映射范围见 [HDMI 与 DisplayPort](formats/hdmi.md)。
+仓库中的 `tests/dts_ma_reference.py` 使用 FFmpeg 9.1 的 `spdif` 复用器。带 Core 的 22 组自写输入覆盖三种基础时钟、四种帧长、完整与跨包 XLL，共 1,695,744 个载波字节一致。独立 ExSS 的[外部对照](#独立-exss-与-dts-uhd-的外部对照)使用 FFmpeg 社区提案中的封装器，逐字节核对 XLL 和 LBR 的完整周期。XLL 另与 Kodi 封装器比较。设备映射范围见 [HDMI 与 DisplayPort](formats/hdmi.md)。
 
 ## DTS-UHD 多突发
 
@@ -219,12 +219,16 @@ TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期�
 
 | 输入 | 配置 / AU / 突发 | 比对结果 |
 | --- | ---: | --- |
-| 独立 XLL，含 96 kHz、跨包预取和流 ID 切换 | 8 / 25 / 25 | FFprobe 与 Media3 均吻合。[Kodi 21.3 PackDTSHD](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp#L132) 生成的 647,168 个载波字节与 OOA 完全一致。 |
-| 独立 LBR，含 32 kHz 参考时钟下的 48 kHz、6,144 样本帧 | 4 / 24 / 24 | FFprobe 与 Media3 均吻合。每周期 65,536 字节，超过 [Kodi 21.3 缓冲容量](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h#L14)。 |
-| DTS-UHD Profile 2，双通道和八通道，所有突发数与延迟因子组合 | 32 / 512 / 1,920 | FFprobe 与 Media3 均吻合。覆盖奇数字节载荷、非整除分片和预测帧。 |
-| DTS-UHD Profile 3，含 176.4 和 192 kHz、跨帧预取 | 6 / 22 / 132 | FFprobe 逐包吻合。Media3 的 DTS-UHD 解析范围限于 Profile 2。 |
+| 独立 XLL，含 96 kHz、跨包预取和流 ID 切换 | 8 / 25 / 25 | FFprobe 与 Media3 均吻合。[Kodi 21.3 PackDTSHD](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp#L132) 和 FFmpeg 提案各生成 647,168 个载波字节，分别与 OOA 完全一致。 |
+| 独立 LBR，8 至 48 kHz，含 6,144 样本帧 | 10 / 60 / 60 | FFprobe 与 Media3 均吻合。FFmpeg 提案生成的 3,932,160 个载波字节与 OOA 完全一致。每周期 65,536 字节，超过 [Kodi 21.3 缓冲容量](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h#L14)。 |
+| DTS-UHD Profile 2，双通道和八通道，所有突发数与延迟因子组合 | 32 / 512 / 1,920 | FFprobe、Media3 与 MediaInfo 均吻合。覆盖奇数字节载荷、非整除分片和预测帧。 |
+| DTS-UHD Profile 3，双通道和八通道，含 44.1、88.2、176.4 和 192 kHz | 12 / 34 / 204 | FFprobe 逐包吻合。MediaInfo 核对其中 18 个无预取 AU。另 16 个 AU 含跨帧预取。 |
 
-数量按配置累计。Kodi 对照程序接收原始 AU 和按 MP4 时长及指定载波算出的周期，测量范围限于封装。LBR 与 DTS-UHD 的 IEC 解析器由本项目按公开表格编写，外部参考覆盖容器和表中所列的帧头。两者仍待独立封装器逐字节对照。所有路径的接收机解码与硬件时序另行验收。
+数量按配置累计。Kodi 对照程序接收原始 AU 和按 MP4 时长及指定载波算出的周期。[FFmpeg 社区提案 24424](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/24424) 的对照构建取自作者的[固定提交](https://code.ffmpeg.org/piotrasd/FFmpeg/src/commit/75679cb578d5d3cf8cd282592cbb0af5cf2707b0/libavformat/spdifenc.c)，与正式版 FFmpeg 9.1 分开测试。9.1 的 `spdif` 复用器拒绝独立 ExSS。提案版本直接读取 MP4 轨道 1，以包时长、媒体时基和指定的 IEC 60958 帧率确定周期。例如六声道 LBR 在 90 kHz 媒体时钟下每包 11,520 刻度，对应 48 kHz 的 6,144 个节目样本。OOA 读取裸流中的 32 kHz 参考时钟和 4,096 个刻度。两端均交付 128 ms 的双通道周期，比较范围包括前导、包装头、压缩负载与全部填充。
+
+[MediaInfo 26.12](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1511-L1612) 对重组后的 DTS-UHD 裸流独立分帧。脚本核对帧偏移、长度、同步标记以及同步帧的时长、参考时钟和采样率。该解析器需要前瞻下一个同步字，脚本只在它的输入末尾附加首个同步 AU，比对止于附加数据之前。MediaInfo [按逻辑块长度计算帧长](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1041-L1065)，跨帧预取时物理 AU 长度另由预取字段确定。内容 Profile 取自 MP4 声明，MediaInfo 的裸流标签只[依赖主版本号](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L218)。
+
+DTS-UHD 的 IEC 多突发解析由本项目按公开表格实现。外部工具核对容器与帧头，多突发载波仍待独立封装器逐字节对照。所有路径的接收机解码与硬件时序另行验收。
 
 #### 复现
 
@@ -248,4 +252,31 @@ jar=guava-33.3.1-jre.jar
 curl -fsSL "https://repo.maven.apache.org/maven2/com/google/guava/guava/33.3.1-jre/$jar" -o "$refs/media3/$jar"
 python3 -B tools/verify_dts_transport.py build/ooa_streams build/ooa_dts_host_fixture \
   --refs "$refs" --android-jar "$ANDROID_HOME/platforms/android-36/android.jar"
+```
+
+默认运行会比对脚本中保存的 10 份 LBR 完整载波 SHA-256，计入 `pinned_lbr_bytes`。如需现场生成 XLL 和 LBR 参考载波，可单独编译提案版本（LGPL-2.1-or-later）。以下命令使用该提交的原始归档，只启用 MOV 解复用、SPDIF 复用及本地文件和管道协议。
+
+```sh
+(
+  set -e
+  cd "$refs"
+  rev=75679cb578d5d3cf8cd282592cbb0af5cf2707b0
+  curl -fsSL "https://code.ffmpeg.org/piotrasd/FFmpeg/archive/$rev.tar.gz" -o ff.tar.gz
+  echo '69a0b1d3942fbb8bc2977d5223f89e83bda3307454ab9cec2ca77791a9c7b724  ff.tar.gz' | shasum -a 256 -c -
+  tar -xzf ff.tar.gz
+  mkdir ref-build
+  cd ref-build
+  ../ffmpeg/configure --disable-everything --disable-autodetect --disable-doc --disable-debug \
+    --disable-ffplay --disable-ffprobe --disable-network --enable-protocol=file,pipe \
+    --enable-demuxer=mov --enable-muxer=spdif --extra-version=exss-75679cb5
+  make -j2 ffmpeg
+)
+```
+
+两个扩展选项可分别启用。`--exss-ffmpeg` 比对现场生成的全部载波字节，计入 `ffmpeg_exss_bytes`。`--mediainfo` 需要支持 XML 跟踪的 [MediaInfo CLI 26.12](https://mediaarea.net/en/MediaInfo/Download/Source)（BSD-2-Clause），计入 `mediainfo_aus`。从源码编译时为 MediaInfoLib 启用 `--enable-trace`。参考程序独立运行，SDK 保持原有依赖。
+
+```sh
+python3 -B tools/verify_dts_transport.py build/ooa_streams build/ooa_dts_host_fixture \
+  --refs "$refs" --android-jar "$ANDROID_HOME/platforms/android-36/android.jar" \
+  --exss-ffmpeg "$refs/ref-build/ffmpeg" --mediainfo mediainfo
 ```
