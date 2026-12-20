@@ -817,6 +817,8 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 
 `library.can_read_adm_matrix()` 查询 ABI 1.54 的矩阵绑定能力。`binding.channel_id` 标识输出扬声器声道，`binding.matrix_channel_id` 标识矩阵行。计算输出可从 `binding.matrix_terms` 逐项读取 `channel_id`、`track_uid`、`physical_track`、`chna_row`、`transport_id`、`transport_track` 和 `gain`。已预混的输入直接保留源轨，系数元组为空。
 
+`library.can_read_adm_matrix_timing()` 查询 ABI 1.55 的矩阵时序。`binding.matrix_blocks` 为空时使用静态绑定。每个定时块的 `begin_sample - begin_fraction` 给出精确起点，插值终点与块结束采用同一表示。`binding.matrix_terms[block.first_term:block.first_term + block.term_count]` 选择块内输入。`delay_samples`、`start_coefficient_gain` 和 `coefficient_gain` 分别给出输入延迟及两端的系数，旧库未提供这些值时为 `None`。读取器已将[两级增益与延迟](formats/adm-bw64.md#direct-matrix)应用于 PCM。
+
 `element.hoa_nfc_ref_dist` 给出 HOA 制作半径。`library.can_render_hoa_nfc()` 查询扬声器渲染支持，传 `"scene_binaural"` 查询双耳支持。下例使用等距 2 米的 5.1.4 扬声器。
 
 ```python
@@ -955,7 +957,7 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 
 ## 场景与渲染
 
-`library.can_render_psr_5_1()` 查询 5.1 物理点声像能力，能力报告对应 `psr_5_1`。`library.renderer("5.1", sample_rate=48000, point_panner="psr-5.1")` 使用[PSR 方向增益](formats/dts-uhd-objects.md#选择-psr-51)。缺省 `point_panner="ear"`。
+`library.can_render_psr_5_1()` 查询 5.1 物理点声像能力，能力报告对应 `psr_5_1`。`library.renderer("5.1", sample_rate=48000, point_panner="psr-5.1")` 使用[PSR 方向增益](formats/dts-uhd-objects.md#选择-psr-51)。ABI 1.55 的 `library.can_render_psr_auto()` 对应 `psr_auto`。例如 `library.renderer("7.1.4", sample_rate=48000, point_panner="psr-auto")` 可按实际布局构造[虚拟扬声器](formats/dts-uhd-objects.md#选择-psr-auto)，另支持 7.1 和 5.1.4。缺省 `point_panner="ear"`。
 
 `library.decoder(intent=…, native=False)` 的 `intent` 选择解码目标：`"base"`（缺省）交付基础声道的 `Frame`，`"scene"` 解码完整场景（JOC 对象及其 OAMD 元数据），`"inspect"` 只解析元数据；后两者交付 `ooa.scene.SceneFrame`。`StreamConfig.profile` 给出这些帧需要的渲染 profile（0 为通用场景，1 为原生 OAMD）。
 

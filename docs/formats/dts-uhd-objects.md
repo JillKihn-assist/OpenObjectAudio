@@ -453,6 +453,20 @@ ooa render programme.dtsuhd --dts-uhd --target 5.1 --dts-panner psr-5.1 -o progr
 
 OOA 将物理声道的直达贡献与虚拟点的线性折叠相加，最后按单位功率归一化。这样，水平声源只激励物理点时也有确定的增益。物理对象的振幅仍由场景层施加一次，沿用原有位置吸附、排除、屏幕映射和逐样本平滑。适用范围为单一半径且半径至少为 1 的物理点。扩散、跨半径区间或球内点返回 `unsupported`。声道床、ADM 对象及 HOA 保持原路径。该模式只定义方向增益，厂商的节目处理和设备输出另行验证。
 
+### 选择 PSR Auto
+
+ABI 1.55 的 `psr-auto` 按 OOA 的 7.1、5.1.4 或 7.1.4 扬声器位置计算点声像。`psr-5.1` 沿用 5.1 预定义折叠。两个选项的半径和扩散限制相同。默认采用 EAR。
+
+```sh
+ooa render programme.dtsuhd --dts-uhd --target 7.1.4 --dts-panner psr-auto -o room.wav
+```
+
+[方向增益](../../src/renderers/psr.hpp)采用 [TS 103 584 §6.3.3](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=28) 的自动构造方法。水平层的前置左右为 ±30°，5.1.4 的环绕为 ±110°，7.1 和 7.1.4 的侧面与后方分别为 ±90° 和 ±135°。四个高度扬声器采用 ±30° 和 ±135° 的方位，仰角均为 30°。
+
+缺少扬声器的半球在每个水平主声道的方位生成一处仰角或俯角 45° 的虚拟点。沿该方位及左右偏移 45° 的三条射线投向水平层，外侧两条衰减 3 dB。按功率合成三个方向的折叠系数，再将虚拟点的贡献加到物理声道，归一化至单位功率。点源对 LFE 的贡献为零。
+
+多个虚拟点共面时，方向跨过对角线会改变覆盖它的三角形数。OOA 对整个凸多边形的每种三角剖分赋予相同权重。五边形有 5 种，七边形有 42 种。共边的同一剖分只计一次，避免方向连续变化时产生增益突跳。这项选择和实际布局几何属于 OOA 的渲染约定，厂商参考输出仍待核对。
+
 ### 复验与外部参考
 
 以下命令使用启用 CLI、DTS-UHD 场景和 libear 的构建目录。常规测试 `ooa.dts_uhd_psr` 核对默认水平声像。`ooa.dts_psr_51_horizontal` 与 `ooa.dts_psr_51_virtual` 分别核对 PSR 模式的水平轨迹和八个虚拟点。`--keep` 接受新目录。单独使用 `--virtual` 可测量默认 EAR 与表格的差异，超出误差限时返回 1。
@@ -461,6 +475,7 @@ OOA 将物理声道的直达贡献与虚拟点的线性折叠相加，最后按�
 python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --keep build/psr-horizontal
 python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --psr-51 --keep build/psr-51
 python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --psr-51 --virtual --keep build/psr-virtual
+python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --psr-auto --keep build/psr-auto
 ```
 
 目录内含自写裸流、独立参考 WAVE、`manifest.json`、实际渲染结果和 `report.json`。取得同一输入的厂商 5.1 混音时，保留工具版本、配置、声道次序、延迟与原始文件摘要。复制水平对照清单，将 `mix` 项的 `reference` 改为 `{"kind":"final_mix","target":"5.1","wav":"vendor.wav"}`，按已知延迟设置 `offset_frames`，用 [verify_audio](../../tools/verify_audio.py) 的 `--case mix` 复核。该比较只衡量指定布局的最终混音。厂商对象波形、发行码流互通与硬件输出仍待独立验证。

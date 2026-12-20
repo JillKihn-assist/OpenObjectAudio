@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（OOA）为播放器、音频工具和研究应用提供对象音频处理库 `libooa`。宿主可以读取每条源信号的 PCM、声道或对象身份、空间位置和增益变化，也可以将场景渲染到扬声器或耳机。音频设备、播放队列和用户界面由宿主管理。
 
-**0.2.0 开发预览 · C ABI 1.54 · C++20**
+**0.2.0 开发预览 · C ABI 1.55 · C++20**
 
 [支持矩阵](docs/SUPPORT.md) · [构建 SDK](docs/SDK_BUILD.md) · [C 接口与 CLI](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [宿主示例](examples/README.md)
 
@@ -41,9 +41,9 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | [TrueHD](docs/formats/truehd.md) | 六档采样率的[兼容呈现](docs/formats/truehd.md#选择兼容呈现)，最高 192 kHz，支持非满配高度布局。支持 MKV、普通与分片 MP4，编辑列表支持首尾及段间静音、区间重复和重排 | 第四呈现的对象重构与渲染处于实验阶段，限 48 kHz。床、ISF、动态对象按来源绑定 |
 | [DTS Core、ES、96/24、Express、HD HRA / MA](docs/formats/dts.md) | [选轨与跳转](docs/formats/dts.md#core-文件选轨和跳转)、[双单声道](docs/formats/dts.md#双单声道和终止帧)、[Express 内嵌立体声](docs/formats/dts.md#express-内嵌立体声)、独立 XLL、[MA 声道床与固定 7.1.4](docs/formats/dts.md#带-core-的无损声道床与固定高度) | 各路径依赖不同的标准表和构建选项。[固定高度](docs/formats/dts.md#固定-714-的数值规则)与 [DTS-HD 动态对象](docs/formats/dts.md#dts-hd-objects-v1)分别验证 |
 | [DTS-HD 多子流节目](docs/formats/dts.md#跨子流节目) | [跨 AU 的 Core、XLL、XXCH、固定高度和动态对象](docs/formats/dts.md#内嵌-core-分片)、[多资产混音](docs/formats/dts.md#exss-0-多资产混音)、[动态范围压缩](docs/formats/dts.md#混音前动态范围压缩)、[逐资产 XLL 缓冲与切流](docs/formats/dts.md#混音中的-xll-延迟) | 最多四个 ExSS 子流、八份资产描述符。C、Python 和 CLI 支持[混合 44.1/88.2 或 48/96 kHz 资产](docs/formats/dts.md#异频资产)，输出沿用主资产时钟。兼容 Core 与主床时钟或布局冲突时[从首个完整帧起播](docs/formats/dts.md#从首个无损帧起播) |
-| [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 多呈现、声道床、点对象、Ambisonics 声场、交互调节与随机访问。[可选 PSR 5.1 点声像与独立对照](docs/formats/dts-uhd-objects.md#51-点声源的独立-pcm-对照) | [双频带](docs/formats/dts-uhd-objects.md#双频带波形重构)支持 128、176.4、192 kHz。普通和分片 MP4 的 `dtsy` 轨可用后两档。双耳限 48 kHz |
+| [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 多呈现、声道床、点对象、Ambisonics 声场、交互调节与随机访问。[PSR 点声像](docs/formats/dts-uhd-objects.md#选择-psr-auto)支持 5.1、7.1、5.1.4 和 7.1.4 | [双频带](docs/formats/dts-uhd-objects.md#双频带波形重构)支持 128、176.4、192 kHz。普通和分片 MP4 的 `dtsy` 轨可用后两档。双耳限 48 kHz |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | 实验性完整声道混合解码，输出编码顺序的波形和绑定状态 | 启用 `--with-dts-ace`。声道身份完整时才可渲染 |
-| [ADM / BW64](docs/formats/adm-bw64.md) | 节目与轨道选择、极坐标和 Cartesian 点对象、DirectSpeakers、[Direct Matrix](docs/formats/adm-bw64.md#direct-matrix)、静态 HOA 与[近场补偿](docs/rendering.md#hoa-近场补偿)、分数采样时序、随机读取 | C、Python 和 CLI 读取 AXML、BXML 与 SXML。实验性 C++ SDK 另提供 AXML 写出 |
+| [ADM / BW64](docs/formats/adm-bw64.md) | 节目与轨道选择、极坐标和 Cartesian 点对象、DirectSpeakers、[支持延迟和分段增益的 Direct Matrix](docs/formats/adm-bw64.md#direct-matrix)、静态 HOA 与[近场补偿](docs/rendering.md#hoa-近场补偿)、分数采样时序、随机读取 | C、Python 和 CLI 读取 AXML、BXML 与 SXML。实验性 C++ SDK 另提供 AXML 写出 |
 | [S-ADM](docs/formats/adm-bw64.md#s-adm-帧序列) | 逐帧接收 XML 和交错 PCM，支持局部时间、分段、增量更新与断流重同步 | [帧接口](docs/HOST_API.md#s-adm-的-c-接口)由宿主交付数据。[文件接口](docs/formats/adm-bw64.md#bxml-与-sxml)支持连续节目、gzip、传输映射、[多接口同步输入](docs/formats/adm-bw64.md#多接口同步输入)和样本定位 |
 | [IAMF / OAR](docs/formats/iamf-oar.md) | 选择混音呈现，解码 LPCM、Opus、FLAC、AAC-LC，交付元素 PCM 或渲染扬声器、双耳输出 | 原始 IAMF 和 MP4 可用。支持[单层 9.1.6 扩展布局](docs/formats/iamf-oar.md#扩展扬声器布局)的场景绑定与渲染 |
 | [AC-4](docs/formats/ac4.md) 和 [MPEG-H MHAS](docs/formats/mpegh.md) | 码流检查与分帧 | 暂限探测和结构信息 |
