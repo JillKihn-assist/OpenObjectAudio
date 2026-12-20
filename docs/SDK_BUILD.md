@@ -57,7 +57,7 @@ VQ 构建通过 ABI 1.18 的 `OOA_DTS_NATIVE_VQ` 查询识别。仅使用 PDF �
 
 四种配置均可追加 `--with-dts-ace`，为 `libooa` 和 `ooa_streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)。`core` 和 `adm-read` 增加双精度 KISS FFT 和 ACE 表，`read` 和 `full` 复用 JOC 已有的 KISS FFT。该选项独立于 FFmpeg、原生 DTS Core 与 VQ。
 
-从 ABI 1.23 起，宿主以 `OOA_CAP_DTS_DECODE` 和 `required_flags = OOA_DTS_NATIVE_ACE` 查询支持状态，未启用时查询成功且 `supported = 0`。支持时可用 `OOA_DTS_NATIVE_ACE_V1` 读取访问单元或连续字节流。无标志的 `dts_decode` 仍指 DCA。`ooa_streams` 另可从普通或分片 MP4 中选择 `dtsx` 音轨。
+从 ABI 1.23 起，宿主以 `OOA_CAP_DTS_DECODE` 和 `required_flags = OOA_DTS_NATIVE_ACE` 查询支持状态，未启用时查询成功且 `supported = 0`。支持时可用 `OOA_DTS_NATIVE_ACE_V1` 读取访问单元或连续字节流。ABI 1.67 起，`dts_native_ace_rem` 报告[已知输入行序的矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。扬声器渲染另查场景能力。无标志的 `dts_decode` 仍指 DCA。`ooa_streams` 另可从普通或分片 MP4 中选择 `dtsx` 音轨。
 
 下例只需 [KISS FFT 固定版本的源码包](../third_party/kissfft/pinned.json)、[ETSI TS 103 491 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf) 的本地 PDF 和 Poppler 的 `pdftotext`。
 
