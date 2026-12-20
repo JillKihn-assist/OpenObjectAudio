@@ -268,6 +268,7 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["adm_matrix_chain"], caps["abi_minor"] >= 56 and caps["adm_matrix_timing"])
         self.assertIs(caps["adm_matrix_dynamic"], caps["abi_minor"] >= 57 and caps["adm_matrix_chain"])
         self.assertIs(caps["adm_matrix_controls"], caps["abi_minor"] >= 58 and caps["features"]["adm_read"])
+        self.assertIs(caps["adm_matrix_fir"], caps["abi_minor"] >= 59 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_allocentric"], caps["abi_minor"] >= 56 and caps["features"]["scene_render"])
         self.assertIs(caps["adm_allocentric_binaural"], caps["abi_minor"] >= 56 and caps["features"]["scene_binaural"])
         self.assertIs(caps["adm_allocentric_direct"], caps["abi_minor"] >= 57 and caps["features"]["scene_render"])
@@ -2291,6 +2292,7 @@ class AdmFileTests(unittest.TestCase):
         cls.matrix_chain = caps["adm_matrix_chain"]
         cls.matrix_dynamic = caps["adm_matrix_dynamic"]
         cls.matrix_controls = caps["adm_matrix_controls"]
+        cls.matrix_fir = caps["adm_matrix_fir"]
         cls.allocentric = caps["adm_allocentric"]
         cls.allocentric_direct = caps["adm_allocentric_direct"]
         cls.cartesian_bounds = caps["abi_minor"] >= 57
@@ -2771,17 +2773,22 @@ class AdmFileTests(unittest.TestCase):
         for malformed in ("gain", "=1", "gain=", " gain=1", "gain =1", "-gain=1", "+gain=1"):
             self.run_cli("inspect", source, "--adm-matrix-var", malformed, code=2)
         self.run_cli("tracks", source, "--adm-matrix-var", "c=1", "--adm-matrix-var", "c=2", code=2)
-        for options in (("--adm-matrix-controls",), ("--adm-matrix-var", "gain=1")):
+        requests = (
+            (("--adm-matrix-controls",), self.matrix_controls, b"ABI 1.58"),
+            (("--adm-matrix-var", "gain=1"), self.matrix_controls, b"ABI 1.58"),
+            (("--adm-matrix-fir",), self.matrix_fir, b"ABI 1.59"),
+        )
+        for options, available, required in requests:
             self.run_cli("tracks", plain, *options, code=2)
             self.run_cli("inspect", source, "--dts-uhd", *options, code=2)
             self.run_cli("transports", source, *options, code=2)
-            if not self.matrix_controls:
+            if not available:
                 # An older reader could otherwise silently accept the ordinary stereo source.
                 output = self.work / "legacy.wav"
                 for command in ("programmes", "tracks", "inspect", "render"):
                     target = ("--target", "2.0", "-o", output) if command == "render" else ()
                     refused = self.run_cli(command, source, *options, *target, code=1)
-                    self.assertIn(b"ABI 1.58", refused.stderr)
+                    self.assertIn(required, refused.stderr)
                 self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
 
     def test_adm_matrix_phase_requires_opt_in_and_inverts_the_centre(self):
@@ -2801,6 +2808,57 @@ class AdmFileTests(unittest.TestCase):
         self.assertEqual([row["matrix_terms"][1]["coefficient_gain"] for row in (left, right)], [-.5, -.25])
         expected = [(lo - sample[2], ro) for (lo, ro), sample in zip(mix.expected(), mix.SAMPLES)]
         self.check_matrix_render(args, expected, rows)
+
+    def test_adm_matrix_fir_quarter_turn(self):
+        if not self.matrix_fir:
+            self.skipTest("requires ADM Matrix FIR")
+        from fixtures import adm_matrix as mix
+
+        source = self.work / "quarter-turn.wav"
+        scene = self.matrix_with_centre(gain="0.5", phase="90")
+        offsets = range(-4, 5)
+        samples = [(0, 0, .25 if k == 0 else 0, 0, 0, 0) for k in offsets]
+        source.write_bytes(mix._bw64(scene, 24, mix.TRACKS, mix.ROWS, samples))
+        for options in ((), ("--adm-matrix-controls",)):
+            refusal = self.diagnostic(self.run_cli("inspect", source, *options, code=1))
+            self.assertEqual((refusal["stage"], refusal["status_name"]), ("binding", "unsupported"))
+        args = (source, "--adm-matrix-fir")
+        programme, = self.rows("programmes", *args)
+        self.assertEqual((programme["readable"], programme["readable_frames"]), (True, len(samples)))
+        track = self.rows("tracks", *args)[mix.TRACKS.index(2)]
+        self.assertEqual([(b["matrix_channel_id"], b.get("phase_degrees")) for b in track["bindings"]],
+                         [(mix.MATRIX[0], 90), (mix.MATRIX[1], None)])
+        rows = self.rows("inspect", *args)
+        left, right = [r for r in rows if r["type"] == "binding"]
+        self.assertEqual(left["matrix_terms"][1]["phase_degrees"], 90)
+        self.assertNotIn("phase_degrees", right["matrix_terms"][1])
+        # A positive quarter turn advances the cosine. Lo has positive taps before the
+        # impulse and negative taps after it. Ro retains its unfiltered -1/4 centre mix.
+        expected = []
+        for k in offsets:
+            angle = math.pi * k / 3600  # Blackman radius at 48 kHz.
+            window = .42 + .5 * math.cos(angle) + .08 * math.cos(2 * angle)
+            expected.append((-.25 * window / (math.pi * k) if k % 2 else 0, -.0625 if k == 0 else 0))
+        self.check_matrix_render(args, expected, rows)
+
+    def test_adm_matrix_fir_reports_phase_only_updates_across_transports(self):
+        if not self.matrix_fir:
+            self.skipTest("requires ADM Matrix FIR")
+        from fixtures import adm_matrix as mix
+
+        scenes = [self.matrix_with_centre(gain="0.5", phaseVar=ref) for ref in ("phi", "-phi")]
+        for key, data in mix.split_scenes(*scenes).items():
+            (self.work / key).write_bytes(data)
+        args = (self.work / "TP_0002", "--adm-transport", "TP_0002", "--adm-input", f"TP_0001={self.work / 'TP_0001'}",
+                "--adm-matrix-controls", "--adm-matrix-fir", "--adm-matrix-var", "phi=135")
+        rows = self.rows("inspect", *args)
+        left = next(r for r in rows if r["type"] == "binding")
+        change, = [r for r in rows if "matrix_bindings" in r]
+        update, = change["matrix_bindings"]
+        self.assertEqual((change["serial_document"], change["start_sample"]), (2, len(mix.SAMPLES)))
+        taps = [row["matrix_terms"][1] for row in (left, update)]
+        self.assertEqual([(t["transport_id"], t["gain"], t["phase_degrees"]) for t in taps],
+                         [("TP_0002", -.5, -45), ("TP_0002", -.5, 45)])
 
     def test_adm_matrix_variables_follow_both_sxml_snapshots(self):
         if not self.matrix_controls:

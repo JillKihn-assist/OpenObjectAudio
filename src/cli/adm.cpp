@@ -157,7 +157,7 @@ class Reader {
         : api_(api), files_(request.inputs.size()), reader_(nullptr, api.adm_reader_destroy),
           metadata_(nullptr, api.adm_metadata_release) {
         auto config = sized<ooa_adm_config>();
-        config.required_flags = request.xml_selection;
+        config.required_flags = request.xml_selection | request.matrix_controls.flags;
         config.programme_id = programme ? programme->c_str() : nullptr;
         config.epoch = 1;
         std::vector<const char *> chosen;
@@ -165,10 +165,9 @@ class Reader {
         config.complementary_objects = chosen.data();
         config.complementary_object_count = static_cast<uint32_t>(chosen.size());
         std::vector<ooa_adm_matrix_variable> variables;
-        if (request.matrix_controls) {
-            config.required_flags |= OOA_ADM_MATRIX_CONTROLS;
-            variables.reserve(request.matrix_controls->size());
-            for (const auto &[name, value] : *request.matrix_controls)
+        if (!request.matrix_controls.variables.empty()) {
+            variables.reserve(request.matrix_controls.variables.size());
+            for (const auto &[name, value] : request.matrix_controls.variables)
                 variables.push_back({name.c_str(), value.c_str()});
             config.matrix_variables = variables.data();
             config.matrix_variable_count = static_cast<uint32_t>(variables.size());
@@ -403,6 +402,9 @@ void matrix_details(object &row, const ooa_adm_matrix_term_view &term) {
     if (term.written_size >= offsetof(ooa_adm_matrix_term_view, bus_index) + sizeof(term.bus_index) &&
         term.bus_index_known)
         row["bus_index"] = term.bus_index;
+    if (term.written_size >= offsetof(ooa_adm_matrix_term_view, phase_degrees) + sizeof(term.phase_degrees) &&
+        term.phase_degrees != 0)
+        row["phase_degrees"] = term.phase_degrees;
 }
 object matrix_block(const ooa_adm_matrix_block_view &b) {
     return {{"first_term", b.first_term}, {"term_count", b.term_count},

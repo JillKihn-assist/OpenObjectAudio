@@ -17,8 +17,10 @@ struct AdmCartesian {
     const char *name;
     uint32_t render_flags, abi_minor;
 };
-// An engaged, empty map enables literal phase without variable bindings.
-using AdmMatrixControls = std::optional<std::map<std::string, std::string>>;
+struct AdmMatrixControls {
+    uint32_t flags{}; // Literal phase can be enabled without variable bindings.
+    std::map<std::string, std::string> variables;
+};
 struct AdmRequest {
     std::string command, output, target;
     std::vector<AdmInput> inputs; // Positional file first, then --adm-input files in command-line order.

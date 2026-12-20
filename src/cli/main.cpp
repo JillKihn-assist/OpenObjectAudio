@@ -196,6 +196,8 @@ void usage() {
                  "ADM programmes, tracks, inspect and render accept --adm-xml axml|bxml|sxml. The default uses\n"
                  "the first available carrier in that order. Explicit selection requires that carrier.\n"
                  "These commands also accept --adm-matrix-controls for Matrix phase in multiples of 180 degrees.\n"
+                 "--adm-matrix-fir enables those controls and approximates other phases with an offline FIR.\n"
+                 "Matrix terms report nonzero phase_degrees after folding polarity into the gain.\n"
                  "--adm-matrix-var NAME=VALUE enables controls and binds one decimal value (linear gain, phase\n"
                  "in degrees or delay in milliseconds). The last '=' separates the case-sensitive name from its\n"
                  "value. Repeat for each variable.\n"
@@ -286,6 +288,7 @@ Options parse(int argc, char **argv) {
             "adm-transport", po::value<std::string>(), "select an SXML transportID")(
             "adm-input", po::value<std::vector<std::string>>()->composing(), "additional SXML transportID=file")(
             "adm-matrix-controls", "enable ADM Matrix phase and variable controls")(
+            "adm-matrix-fir", "enable ADM Matrix controls with offline FIR phase shifts")(
             "adm-matrix-var", po::value<std::vector<std::string>>()->composing(), "bind an ADM Matrix NAME=VALUE");
     if (consume || catalogue)
         flags.add_options()("stream", po::value<int>(), "zero-based container stream index");
@@ -348,7 +351,9 @@ Options parse(int argc, char **argv) {
         else if (name == "sxml") o.adm_xml = OOA_ADM_SELECT_SXML;
         else throw po::error("--adm-xml expects axml, bxml or sxml");
     }
-    if (vars.count("adm-matrix-controls") || vars.count("adm-matrix-var")) o.adm_matrix_controls.emplace();
+    if (vars.count("adm-matrix-controls") || vars.count("adm-matrix-var"))
+        o.adm_matrix_controls.flags |= OOA_ADM_MATRIX_CONTROLS;
+    if (vars.count("adm-matrix-fir")) o.adm_matrix_controls.flags |= OOA_ADM_MATRIX_FIR;
     if (vars.count("adm-matrix-var")) {
         for (const auto &item : vars["adm-matrix-var"].as<std::vector<std::string>>()) {
             const auto split = item.rfind('=');
@@ -357,7 +362,7 @@ Options parse(int argc, char **argv) {
             const auto name = item.substr(0, split);
             if (name.find_first_of("+- \t\r\n") == 0 || name.find_last_of(" \t\r\n") == name.size() - 1)
                 throw po::error("invalid ADM Matrix variable name: " + name);
-            if (!o.adm_matrix_controls->try_emplace(name, item.substr(split + 1)).second)
+            if (!o.adm_matrix_controls.variables.try_emplace(name, item.substr(split + 1)).second)
                 throw po::error("duplicate ADM Matrix variable: " + name);
         }
     }
@@ -1063,6 +1068,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"adm_matrix_chain", api.abi_minor >= 56 && matrix_timing},
                      {"adm_matrix_dynamic", has_adm_matrix_dynamic(api) && features.at("adm_read").as_bool()},
                      {"adm_matrix_controls", api.abi_minor >= 58 && features.at("adm_read").as_bool()},
+                     {"adm_matrix_fir", api.abi_minor >= 59 && features.at("adm_read").as_bool()},
                      {"adm_sxml", api.abi_minor >= 51 && features.at("adm_read").as_bool()},
                      {"adm_transports", has_adm_transports(api) && features.at("adm_read").as_bool()},
                      {"adm_multi_transport", has_adm_multi_transport(api) && features.at("adm_read").as_bool()},
@@ -1845,7 +1851,9 @@ int run_adm(const ooa_api_v1 &api, const Options &options) {
         throw std::runtime_error("this libooa has no ADM reader (configure with OOA_ADM_PREFIX and OOA_BW64_PREFIX)");
     if (options.adm_xml && api.abi_minor < 51)
         throw std::runtime_error("--adm-xml requires libooa ABI 1.51");
-    if (options.adm_matrix_controls && api.abi_minor < 58)
+    if ((options.adm_matrix_controls.flags & OOA_ADM_MATRIX_FIR) && api.abi_minor < 59)
+        throw std::runtime_error("--adm-matrix-fir requires libooa ABI 1.59");
+    if (options.adm_matrix_controls.flags && api.abi_minor < 58)
         throw std::runtime_error("--adm-matrix-controls and --adm-matrix-var require libooa ABI 1.58");
     const auto &cartesian = options.adm_cartesian ? *options.adm_cartesian : adm_polar;
     if (api.abi_minor < cartesian.abi_minor)
@@ -1889,11 +1897,13 @@ int main(int argc, char **argv) {
         const auto api = load_api();
         if (options.command == "transports") return run_adm(api, options);
         const bool adm_requested = options.adm_xml || options.hoa_playback_distance_m || options.adm_cartesian ||
-                                   options.adm_matrix_controls;
+                                   options.adm_matrix_controls.flags;
         if (!options.input.empty()) {
             if (adm_requested) {
                 if (options.dts_scene || !adm_wave(options.input)) {
-                    if (options.adm_matrix_controls)
+                    if (options.adm_matrix_controls.flags & OOA_ADM_MATRIX_FIR)
+                        throw po::error("--adm-matrix-fir requires ADM input");
+                    if (options.adm_matrix_controls.flags)
                         throw po::error("--adm-matrix-controls and --adm-matrix-var require ADM input");
                     if (options.adm_cartesian) throw po::error("--adm-cartesian requires ADM input");
                     if (options.hoa_playback_distance_m) throw po::error("--hoa-playback-distance requires ADM input");
