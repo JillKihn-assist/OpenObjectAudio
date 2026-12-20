@@ -1,8 +1,15 @@
-# MPEG-H 3D Audio 的 MHAS 分包检查
+# MPEG-H 3D Audio 的 MHAS 分包与场景检查
 
-`ooa_streams inspect mhas INPUT` 从裸 MHAS 流的第一个包头开始，按声明长度逐包检查。输入由调用方识别并解封装。MP4 文件、MPEG-2 TS 和 IEC 61937 突发数据需先提取其中的 MHAS 字节。
+两种命令默认从裸 MHAS 流的第一个包头开始，每包输出一行 JSON。对单流 `mhm1` MP4，追加 [`--coded-stream N`](mpegh-mp4.md) 选择轨道并检查样本边界。MPEG-2 TS 和 IEC 61937 突发数据需先提取其中的 MHAS 字节。
+
+| 命令 | 适用输入 | 检查内容 |
+| --- | --- | --- |
+| `ooa_streams inspect mhas INPUT` | 从已知包边界开始的任意片段 | 包头、声明长度、标签取值和部分控制字段 |
+| `ooa_streams inspect mpegh INPUT` | 各音频流带初始配置的连续序列 | 分包检查、解码器配置目录、场景信息、帧与配置及裁剪的关联、预卷索引 |
 
 包数按传输包统计。配置包、音频帧包与场景信息包分别对应类型 1、2、3。一个访问单元可以同时带主流和多个子流的音频帧包，包数无法直接换算为 PCM 样本数或播放时长。同步包为可选项，包内的同步字节属于当前载荷。[ATSC A/342-3:2026-04 §5.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=12) 与 [Fraunhofer IIS 的 IEC 61937-13 说明](https://github.com/Fraunhofer-IIS/iec61937-13/wiki/Readers-guide-to-IEC61937%E2%80%9313) 分别说明了流封装与访问单元的组成。
+
+[提示音 PCM 提取](mpegh-earcon.md)单独处理裸流的标签 2049。该标签的类型 17 包可标记提示音序列结束，独立于主节目裁剪。
 
 ## 包头与标签
 
@@ -16,10 +23,10 @@
 
 包头长 2–15 字节，载荷从下一字节开始。载荷字段和类型编号见 [ISO/IEC 23008-3:2019/Amd.1 表 220、223](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=11)，标签约束见 [ISO/IEC 23008-3:2026/FDAM 1 表 229](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1)。
 
-| 类型 | 标签范围 | 载荷检查 |
+| 类型 | 标签范围 | `inspect mhas` 的载荷检查 |
 | --- | --- | --- |
 | 6 同步 | 0 | 恰好一个字节 `A5`，完整包为 `C0 01 A5` |
-| 1 配置、2 音频帧、3 场景信息 | 主流 1–16，子流 17 起 | 至少一个字节，内部语法待解码器验证 |
+| 1 配置、2 音频帧、3 场景信息 | 主流 1–16，子流 17 起 | 至少一个字节 |
 | 7 同步间隔 | 0 | `escapedValue(16,24,24)` 占 2、5 或 8 字节 |
 | 9/10 CRC16、CRC32 | 保留原值，关联到后续包 | 分别为 2、4 字节 |
 | 14 缓冲区信息 | 保留原值 | 仅含存在位和对齐位时为 1 字节，附带 `escapedValue(15,24,32)` 时共 2、5 或 9 字节 |
@@ -30,10 +37,58 @@
 | 20/21 PCM 配置与数据 | 2049 起 | 按声明长度定界 |
 | 其他类型 | 保留原值 | 按声明长度定界 |
 
+## 配置与信号组
+
+`inspect mpegh` 在配置包的 `config` 字段中给出以下信息。
+
+- `profile_level` 保留 8 位原值。例如 11–13 对应 LC Level 1–3，16–18 对应 Baseline Level 1–3。配置符合特定 profile 的全部工具和资源约束仍需解码器验证。[ATSC A/342-3 §5.2.2.1](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=13)
+- `sample_rate` 为 USAC 配置采样率，单位 Hz。支持表索引和索引 31 后的 24 位显式值。`frame_length_index` 是 `coreSbrFrameLengthIndex`，`receiver_delay_compensation` 是接收端延迟补偿标志。解码输出还受重采样、预卷和裁剪影响。
+- `reference_layout` 为参考扬声器布局。`groups` 按码流顺序排列，数组下标为信号组 ID。组内的 `signals` 对类型 0、1、2、3 分别表示声道数、对象信号数、SAOC 传输声道数、HOA 传输声道数。声道组省略 `layout` 时沿用参考布局，SAOC 组的 `layout` 表示显式下混布局。[ISO/IEC 23008-3:2019/Amd.1 表 14](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=5)
+- `elements` 包含单声道元素、声道对、LFE 与扩展元素。检查器按 1、2、1、0 累加编码信号数，与各组信号数之和核对。`element_extensions` 和 `config_extensions` 按出现顺序列出扩展类型，载荷以各自字节长度为界。元素扩展中的对象元数据和 HOA 仍保留为传输声明。非零 `qceIndex` 的四声道元素超出当前范围。[扩展语法与类型表 23、75](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=6)
+
+布局的 `speaker_count` 包含低频声道和镜像声道。参考布局与源信号数量可以不同，例如 7.1.4 参考布局可配有一个显式双声道组和一个对象组。声道组的信号数须与该组实际使用的布局一致。声道对第二路启用移位时，在首路占位后跳过 `shiftChannel1 + 1` 个空位，目标仍须落在本信号组内。[ISO/IEC 23008-9:2023 §5.3.3](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=17)
+
+| 布局 `type` | 字段与范围 |
+| --- | --- |
+| 0 | `cicp` 为布局编号，当前识别 1–7、9–20 |
+| 1 | `speakers` 按码流顺序列出 CICP 扬声器编号，当前识别 0–10、13–42 |
+| 2 | `positions` 每项含 CICP 扬声器编号，或以度为单位的 `azimuth`、`elevation` 和低频标志 `lfe`。正角朝左、朝上。`symmetric` 为真时另含方位角相反的镜像扬声器 |
+| 3 | 供稿模式，仅有数量。用作参考布局时限单个继承此布局的声道组 |
+
+布局字段依据 [ISO/IEC 23008-9 §5.2](https://cdn.standards.iteh.ai/samples/81584/e2422559713e4808b1cfd32c478a612c/ISO-IEC-23008-9-2022.pdf#page=15) 和 [ISO/IEC 23091-3](https://cdn.standards.iteh.ai/samples/73413/31689288a99444fd9faff17a2d49bb6f/ISO-IEC-23091-3-2018.pdf#page=8) 的编号体系。字段边界可对照 [MediaInfoLib 的 MPEG-H 解析器](https://github.com/MediaArea/MediaInfoLib/blob/master/Source/MediaInfo/Audio/File_Mpegh3da.cpp)。
+
+## 场景与帧
+
+独立场景包和配置扩展 3 都可提供 `scene`。主流的 MAE 目录包含场景 ID（可选）、组、切换组、预设和数据集类型。组的 `members` 为元数据元素 ID，连续范围展开为逐项 ID。切换组列出成员组 ID 和默认组。子流给出首个元数据元素的偏移与最大可用 ID。信号组和 MAE 组分别编号。[ATSC A/342-3 §4.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=8)
+
+同一切换组的成员须允许开关，并使用一致的增益和位置交互范围。检查器在主流配置可确定的元数据 ID 范围内核对成员是否覆盖完整信号组，跨流和 SAOC 映射待核对。场景内的数据集类型须唯一。预设条件的 `reference_id` 默认指向组，数据集 8 指定切换组时还会输出 `switch_group: true`。基础预设与下混扩展各自核对引用、互斥条件和控制权限。输出目录限基础预设，保留开关状态。文字、具体增益与位置变换留给后续处理。[ISO/IEC 23008-9:2023 §5.31](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=44)
+
+每组连续 16 个标签对应一路流。主流使用 1–16，第一子流使用 17–32，依次类推。检查器最多跟踪 128 路。每个配置包替换本路的配置和场景关联。同一路中，场景、裁剪和音频帧须使用当前配置的完整标签。各路可交错出现。[SBTVD TV 3.0 音频指南表 A.2](https://forumsbtvd.org.br/wp-content/uploads/2026/08/SBTVD-TV3.0-OG-04-Audio-Coding.pdf#page=15)
+
+- 帧的 `config_offset` 和可选 `scene_offset` 为 MHAS 字节流内的包头偏移。MP4 输入按选定轨道的样本编码顺序串接计数。内嵌场景指向配置包。帧首位 `independent` 表示 USAC 独立性。
+- 标签 1–2048 的类型 17 包中，`truncation` 同时出现在本包和下一同标签帧中。`active` 为真时，`samples` 表示裁去的样本数，`from_begin` 为真表示裁去开头，否则裁去结尾。等待该帧时再次配置本路或重复裁剪会报错。[Bleidt 等，MPEG-H 传输与裁剪，图 29–33](https://www.iis.fraunhofer.de/content/dam/iis/en/doc/ame/Conference-Paper/BleidtR-IEEE-2017-Development-of-MPEG-H-TV-Audio-System-for-ATSC-3-0.pdf#page=20)
+- 类型 9、10 的 CRC 标签必须与紧邻的下一包一致。CRC 数值和全局保护范围待验证。
+
+## 预卷索引
+
+首个解码元素声明扩展 3（AudioPreRoll）时，检查器从第一帧起检查其存在位。声明使用空配置、逐帧显式长度、单段载荷。帧携带该扩展时输出 `preroll`，按 [ISO/IEC 23003-3:2020 表 71](https://previewnorm.com/iec/ISO%20IEC%2023003-3-2020%20PDF.pdf#page=61) 读取以下内容。
+
+| 字段 | 含义 |
+| --- | --- |
+| `config_bit_offset`、`config_bytes` | 预卷内嵌配置的起始位和字节数。长度为零时省略配置，偏移记为零。内嵌配置单独检查，外层帧仍关联当前 MHAS 配置包 |
+| `apply_crossfade` | 码流指定的交叉淡化标志 |
+| `frames` | 按解码顺序列出每个前置访问单元的 `bit_offset`、`bytes` 与 `independent` |
+
+两类位偏移都相对于**当前音频帧包的载荷首位**，可从非字节边界开始。读取时先限制整个扩展的长度，再分别限制配置和前置访问单元。首个前置访问单元须独立，内层禁止递归预卷。LC 及其 Baseline 子集最多带一个前置访问单元。[ISO/IEC 23008-9:2023 §5.3.6、5.4.5、5.10 和 5.34.2.9](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=18)
+
+例如，测试向量中内嵌配置从第 15 位开始，长 9 字节，首个前置访问单元从第 107 位开始，长 2 字节。索引可用于截取前置码流。解码器启动延迟、交叉淡化和可听首样本仍需 PCM 验证。
+
 ## 分块与证据范围
 
 库内的 [`probe_mhas_packet`](../../include/ooa/mhas_probe.hpp) 复用 OOA 的 `BitReader`，借用调用方字节。每次 `packet_ready` 交付一个包，按 `consumed_bytes` 前移。其余状态消费零字节。遇到 `need_input` 时保留当前包的全部前缀，追加数据后重新提交。最终调用设置 `at_end=true`，空输入返回 `end`，残缺包返回 `error`。错误停在当前包起点。
 
-同步间隔和缓冲区信息的扩展字段在本包内读取，实际编码长度须与声明一致。CRC 包只核对字段长度和表中的标签范围。CRC 数值、保护范围和跨包标签关联留给流级校验。
+检查连续流时，在工作线程把每个已完成的包及其起始字节偏移交给 [`MpeghStream::push`](../../include/ooa/mpegh_stream.hpp)。返回的事件拥有自己的目录数据。解析出错时保留上一个成功包的状态。输入结束时调用 `finish()` 检查仍在等待后续包的 CRC 和裁剪。跳转后从新的配置序列开始，重新创建检查器。
 
-[离线测试](../../tests/mhas_probe_tests.cpp)使用自写字节序列，检查逐包长度、扩展标签、分块截断、错标及载荷内嵌同步字节。分包结果只覆盖表中列出的条件。配置与帧的跨包关联、编解码 profile、对象和 HOA 信号、交互与渲染均待独立验证。此阶段仅使用 OOA 代码和 C++20 标准库。
+[离线测试](../../tests/mhas_probe_tests.cpp)使用自写字节序列，覆盖分块截断、布局与信号数量、嵌套扩展边界、配置切换、交错子流和预卷访问单元的逐位读取。[命令行测试](../../tests/streams_cli.py)覆盖外置场景、预设与单帧裁剪。将自写配置封装为 `mhm1` 样本，用 MediaInfoLib 24.12 独立核对了立体声、混合声道与对象、SAOC 与 HOA 传输组的目录信息。音频帧只覆盖帧头与预卷语法，未包含可播放音频参考。
+
+当前工具使用 OOA 代码和 C++20 标准库。压缩音频解码、对象与 HOA 重构、交互执行和 PCM 渲染尚待验证。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。

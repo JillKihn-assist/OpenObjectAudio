@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-#include <ooa/ac4_probe.hpp>
+#include "stream_inspection.hpp"
+#include "../src/ac4/mp4.hpp"
+#include "../src/mpegh/mp4.hpp"
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
 #include "../src/dts/hd_objects.hpp"
@@ -23,6 +25,7 @@
 #include <ooa/dts_uhd_scene.hpp>
 #include <ooa/eac3_access_unit.hpp>
 #include <ooa/mhas_probe.hpp>
+#include <ooa/mpegh_earcon.hpp>
 #include <ooa/transport.h>
 
 #ifdef OOA_HAVE_CODED_TRACK
@@ -830,8 +833,95 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
     if (probe.waiting_for_xll()) fail(input.offset, "truncated_dts_uhd_initial_delay");
 }
 
+// Report both clocks: a byte position in the selected elementary
+// stream, and the source sample's physical extent and decode time.
+void sample_header(const auto& sample, std::uint64_t offset, std::uint32_t timescale) {
+    std::cout << R"({"offset":)" << offset << R"(,"mp4_offset":)" << sample.offset
+              << R"(,"mp4_bytes":)" << sample.size << R"(,"mp4_sync":)" << sample.sync
+              << R"(,"decode_time":)" << sample.decode_time << R"(,"duration":)" << sample.duration
+              << R"(,"timescale":)" << timescale;
+}
+
+auto assemble_ac4(Ac4Assembler& assembler, const Ac4Inspection& info, Bytes data,
+                  std::uint64_t offset, std::uint64_t file_offset) {
+    auto result = assembler.push(info, data, offset);
+    if (!result.error.empty()) fail(file_offset, result.error);
+    return std::move(result.completed);
+}
+
+void inspect_ac4_track(const ac4::Mp4Track& track, const ac4::ReadAt& read, bool detailed) {
+    std::vector<std::uint8_t> data;
+    std::uint64_t offset{};
+    ac4::FrameClock clock;
+    Ac4Assembler assembler;
+    for (const auto& sample : track.samples) {
+        Ac4Inspection info;
+        const auto result = ac4::read_sample(track, sample, read, data, info, detailed);
+        if (result.status != ac4::Mp4Result::Status::ok) fail(result.error_offset, result.message);
+        std::vector<Ac4Assembled> completed;
+        if (detailed) completed = assemble_ac4(assembler, info, data, offset, sample.offset);
+        sample_header(sample, offset, track.timescale);
+        streams::ac4_header(info.frame, clock);
+        if (detailed) streams::directory(info, completed);
+        std::cout << R"(,"bytes":)" << data.size() << "}\n";
+        offset += data.size();
+    }
+    if (const auto error = assembler.finish(); !error.empty()) {
+        const auto& last = track.samples.back();
+        fail(last.offset + last.size, error);
+    }
+}
+
+void print_packet(const MhasPacket& packet) {
+    std::cout << R"(,"type":)" << packet.type << R"(,"label":)" << packet.label
+              << R"(,"header_bytes":)" << packet.header_bytes;
+}
+
+void inspect_mpegh_track(const mpegh::Mp4Track& track, const mpegh::ReadAt& read, bool detailed) {
+    mpegh::SampleReader reader;
+    std::uint64_t offset{};
+    for (const auto& sample : track.samples) {
+        const auto result = reader.read_sample(sample, read, offset);
+        if (result.status != mpegh::Mp4Result::Status::ok) fail(result.error_offset, result.message);
+        for (const auto& item : reader.packets) {
+            sample_header(sample, item.offset, track.timescale);
+            std::cout << R"(,"packet_file_offset":)" << sample.offset + (item.offset - offset);
+            streams::field("mhac_profile_level", track.entries.front().profile_level);
+            streams::field("mhac_reference_layout", track.entries.front().reference_layout);
+            print_packet(item.packet);
+            if (detailed) streams::describe(item.packet, item.event);
+            std::cout << R"(,"bytes":)" << item.packet.header_bytes + item.packet.payload.size() << "}\n";
+        }
+        offset += sample.size;
+    }
+}
+
+void inspect_movie(const char* path, unsigned stream, bool detailed, auto index, auto matches, auto inspect_track) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size < 0) throw std::runtime_error("cannot open input");
+    const auto read = [&](std::uint64_t pos, std::span<std::uint8_t> bytes) {
+        file.seekg(static_cast<std::streamoff>(pos));
+        return bool(file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+    };
+    const auto movie = index(size, read);
+    if (movie.status != decltype(movie.status)::ok) fail(movie.error_offset, movie.message);
+    for (const auto& track : movie.tracks) {
+        if (track.index != stream) continue;
+        if (track.samples.empty()) throw std::runtime_error("empty audio track");
+        inspect_track(track, read, detailed);
+        return;
+    }
+    for (const auto& entry : movie.all_tracks)
+        if (entry.index == stream && entry.*matches) fail(entry.error_offset, entry.message);
+    throw std::runtime_error("expected a track of the selected audio format");
+}
+
 void inspect(Input& input, std::string_view format) {
     DtsUhdProbe uhd;
+    MpeghStream mpegh;
+    ac4::FrameClock clock;
+    Ac4Assembler assembler;
     dts::ExssStatics statics;
     while (input.next()) {
         std::size_t bytes{};
@@ -853,21 +943,36 @@ void inspect(Input& input, std::string_view format) {
                       << R"(,"sample_rate":)" << frame.sample_rate << R"(,"samples":)" << frame.samples
                       << R"(,"ftoc_bytes":)" << frame.ftoc_bytes << R"(,"metadata_bytes":)" << frame.metadata_bytes
                       << R"(,"audio_bytes":)" << frame.audio_bytes;
-        } else if (format == "ac4") {
-            const auto frame = input.parse(probe_ac4_frame).frame;
-            bytes = frame.byte_count;
-            std::cout << R"({"offset":)" << input.offset << R"(,"version":)" << frame.bitstream_version
-                      << R"(,"sequence":)" << frame.sequence_counter << R"(,"sample_rate":)" << frame.sample_rate
-                      << R"(,"rate_num":)" << frame.frame_rate_num << R"(,"rate_den":)" << frame.frame_rate_den
-                      << R"(,"presentations":)" << frame.presentations << R"(,"crc":)" << frame.crc_present;
-        } else if (format == "mhas") {
+        } else if (format == "ac4" || format == "ac4-toc") {
+            Ac4Inspection info;
+            if (format == "ac4-toc") info = input.parse(inspect_ac4_frame);
+            else info.frame = input.parse(probe_ac4_frame).frame;
+            bytes = info.frame.byte_count;
+            std::vector<Ac4Assembled> completed;
+            if (format == "ac4-toc")
+                completed = assemble_ac4(assembler, info, input.view().first(bytes), input.offset, input.offset);
+            std::cout << R"({"offset":)" << input.offset;
+            streams::ac4_header(info.frame, clock);
+            if (format == "ac4-toc") streams::directory(info, completed);
+        } else if (format == "mhas" || format == "mpegh") {
             const auto packet = input.parse(probe_mhas_packet).packet;
             bytes = packet.header_bytes + packet.payload.size();
-            std::cout << R"({"offset":)" << input.offset << R"(,"type":)" << packet.type
-                      << R"(,"label":)" << packet.label << R"(,"header_bytes":)" << packet.header_bytes;
+            MpeghEvent event;
+            if (format == "mpegh") {
+                event = mpegh.push(packet, input.offset);
+                if (!event.error.empty()) fail(input.offset, event.error);
+            }
+            std::cout << R"({"offset":)" << input.offset;
+            print_packet(packet);
+            if (format == "mpegh") streams::describe(packet, event);
         } else throw std::runtime_error("unknown inspection format");
         std::cout << R"(,"bytes":)" << bytes << "}\n";
         input.advance(bytes);
+    }
+    if (format == "ac4-toc") {
+        if (const auto error = assembler.finish(); !error.empty()) fail(input.offset, error);
+    } else if (format == "mpegh") {
+        if (const auto error = mpegh.finish(); !error.empty()) fail(input.offset, error);
     }
 }
 
@@ -1030,14 +1135,58 @@ const char* role_name(SpeakerRole role) {
     }
 }
 
+template<class Sample>
+void write_little_endian(std::FILE* output, std::span<Sample> samples) {
+    if constexpr (std::endian::native == std::endian::big) {
+        auto data = std::as_writable_bytes(samples);
+        for (std::size_t i = 0; i < data.size(); i += sizeof(Sample))
+            std::reverse(data.begin() + i, data.begin() + i + sizeof(Sample));
+    }
+    write_bytes(output, samples.data(), samples.size_bytes());
+}
+
 void write_pcm(std::FILE* output, std::span<float> samples) {
     static_assert(sizeof(float) == 4);
-    if constexpr (std::endian::native == std::endian::big) {
-        auto data = std::as_writable_bytes(std::span(samples));
-        for (std::size_t i = 0; i < data.size(); i += 4)
-            std::reverse(data.begin() + i, data.begin() + i + 4);
+    write_little_endian(output, samples);
+}
+
+// A raw file has one channel layout. Inspection can describe successive
+// mono and stereo sequences even when a single s16le file cannot hold both.
+void earcons(Input& input, std::FILE* output, std::ostream& summary) {
+    MpeghEarcons stream;
+    unsigned channels{};
+    std::uint64_t frames{}, sequences{};
+    while (input.next()) {
+        const auto packet = input.parse(probe_mhas_packet).packet;
+        auto event = stream.push(packet, input.offset);
+        if (!event.error.empty()) fail(input.offset, event.error);
+        if (auto& pcm = event.pcm) {
+            if (output) {
+                if (channels && channels != pcm->channels) fail(input.offset, "earcon channel layout changed");
+                write_little_endian(output, std::span(pcm->samples));
+            } else {
+                std::cout << R"({"info_offset":)" << pcm->info_offset << R"(,"config_offset":)" << pcm->config_offset
+                          << R"(,"data_offset":)" << pcm->data_offset << R"(,"last":)" << pcm->last
+                          << R"(,"sample_rate":)" << pcm->sample_rate << R"(,"frames":)" << pcm->frames
+                          << R"(,"channels":)" << pcm->channels << R"(,"loudness_code":)" << pcm->loudness_code;
+                streams::field("attenuation_code", pcm->attenuation_code);
+                std::cout << R"(,"signal_ids":)";
+                streams::numbers(std::span(pcm->signal_ids).first(pcm->channels));
+                std::cout << R"(,"speakers":)";
+                streams::numbers(std::span(pcm->speakers).first(pcm->channels));
+                std::cout << "}\n";
+            }
+            channels = pcm->channels;
+            frames += pcm->frames;
+            sequences += pcm->last;
+        }
+        input.advance(packet.header_bytes + packet.payload.size());
     }
-    write_bytes(output, samples.data(), samples.size() * sizeof(float));
+    if (const auto error = stream.finish(); !error.empty()) fail(input.offset, error);
+    if (!output) return;
+    if (!frames) fail(input.offset, "no MPEG-H earcon PCM");
+    summary << R"({"format":"s16le","sample_rate":48000,"channels":)" << channels
+            << R"(,"frames":)" << frames << R"(,"sequences":)" << sequences << "}\n";
 }
 
 #ifdef OOA_HAVE_DTS_ACE
@@ -1331,7 +1480,10 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 }
 
 constexpr const char* usage =
-    "ooa_streams inspect dts|dts-uhd|ac4|mhas INPUT\n"
+    "ooa_streams inspect dts|dts-uhd INPUT\n"
+    "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
+    "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
+    "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
     "ooa_streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
     "    [--dts-new-points strict|object-defaults|point-start] [--dts-bed-order strict|mask]\n"
 #ifdef OOA_HAVE_DTS_ACE
@@ -1398,6 +1550,8 @@ int main(int argc, char** argv) {
     const std::string_view action = argc > 1 ? argv[1] : "";
     const std::string_view format = argc > 2 ? argv[2] : "";
     const bool inspecting = action == "inspect";
+    const bool earcon = format == "mpegh-earcon";
+    const bool extracting = action == "extract" && earcon;
     const bool packing = action == "pack";
     bool dca = false;
 #ifdef OOA_HAVE_DCA
@@ -1459,16 +1613,19 @@ int main(int argc, char** argv) {
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
                arg == "--carrier-channels";
     };
-    if (!(inspecting || packing || decoding) || argc < first_option || (argc - first_option) % 2 ||
+    if (!(inspecting || packing || decoding || extracting) || argc < first_option || (argc - first_option) % 2 ||
+        (earcon && argc != first_option) ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
         std::cerr << usage;
         return 2;
     }
     std::optional<unsigned> stream;
+    const bool ac4_movie = inspecting && (format == "ac4" || format == "ac4-toc");
+    const bool mpegh_movie = inspecting && (format == "mhas" || format == "mpegh");
 #ifdef OOA_HAVE_CODED_TRACK
     const bool coded_track = format != "dts-uhd" || packing;
 #else
-    const bool coded_track = (ace && !packing) || pack_uhd;
+    const bool coded_track = (ace && !packing) || pack_uhd || ac4_movie || mpegh_movie;
 #endif
     for (int i = first_option; i < argc; i += 2) {
         if (inspecting && format == "dts-uhd-objects" && !presentation &&
@@ -1589,13 +1746,19 @@ int main(int argc, char** argv) {
     }
     std::FILE* output{};
     try {
-        if (inspecting) {
+        if (ac4_movie && stream) {
+            inspect_movie(argv[3], *stream, format == "ac4-toc", ac4::read_mp4, &ac4::Mp4Summary::ac4, inspect_ac4_track);
+        } else if (mpegh_movie && stream) {
+            inspect_movie(argv[3], *stream, format == "mpegh", mpegh::read_mp4, &mpegh::Mp4Summary::mpegh,
+                          inspect_mpegh_track);
+        } else if (inspecting) {
             Input input(argv[3], format, stream);
 #ifdef OOA_HAVE_DTS_ACE
             if (ace) inspect_ace(input);
             else
 #endif
-            if (format == "dts-uhd-objects")
+            if (earcon) earcons(input, nullptr, std::cout);
+            else if (format == "dts-uhd-objects")
                 inspect_uhd_objects(input, source_index.value_or(DtsUhdIndexWidth::automatic), presentation,
                                     new_points.value_or(DtsUhdNewPoints::strict), bed_order.value_or(DtsUhdBedOrder::strict));
             else inspect(input, format);
@@ -1604,7 +1767,8 @@ int main(int argc, char** argv) {
             output = std::fopen(argv[4], "wbx");
             if (!output) throw std::runtime_error("expected a new writable output file");
             std::ostringstream summary;
-            if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd, presentation);
+            if (extracting) earcons(input, output, summary);
+            else if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd, presentation);
 #ifdef OOA_HAVE_DTS_ACE
             else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
                                      ace_source, summary);

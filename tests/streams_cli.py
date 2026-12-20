@@ -279,6 +279,116 @@ class StreamFiles(unittest.TestCase):
             self.invoke(fmt, data[:-1], reject=True)
             self.invoke(fmt, b'', reject=True)
 
+    def test_ac4_base_clock_and_splice(self):
+        # Table 47 gives five output lengths for each fractional rate.
+        for index, lengths in [(3, [1601, 1602, 1601, 1602, 1602]),
+                               (8, [800, 801, 801, 801, 801]),
+                               (11, [400, 400, 401, 400, 401])]:
+            def frame(seq):
+                timing = (seq << 12) | (1 << 10) | (index << 6) | 0x34
+                return bytes.fromhex('ac400010') + timing.to_bytes(3, 'big') + bytes.fromhex('000020c0400006200000b80100')
+            for counters, phases in [([0, 1, 2, 3, 4], [0, 1, 2, 3, 4]),
+                                     ([1019, 1020, 1, 0, 0, 1], [4, 0, 1, 2, 3, 1])]:
+                rows = self.invoke('ac4', b''.join(map(frame, counters)))
+                self.assertEqual([r['resampler_phase'] for r in rows], phases)
+                self.assertEqual([r['base_samples'] for r in rows], [lengths[p] for p in phases])
+
+    def test_ac4_presentation_routes_and_payload_boundaries(self):
+        # Two presentations share group 0. Group 1 signals an object and OAMD.
+        data = bytes.fromhex('ac4000328014e802f4000044df000405bfd634abc0c758100200602001008001'
+                             '234567890006200000b801009abc0006200000b80100')
+        first, second = self.invoke('ac4-toc', data * 2)
+        self.assertEqual((first['toc_bytes'], second['offset']), (27, len(data)))
+        self.assertEqual([(p['id'], p['groups'], p['presentation_substream'], p['enabled'])
+                          for p in first['programs']], [(1, [0, 1], 0, True), (2, [0], 1, False)])
+        channels, objects = first['groups']
+        bed, = channels['audio']
+        source, = objects['audio']
+        self.assertEqual((bed['substream_index'], bed['channel_mode'], bed['channel_count'],
+                          bed['original_channel_count']), (2, 12, 12, 8))
+        self.assertEqual((objects['oamd_substream'], source['substream_index'], source['object_count']), (3, 4, 1))
+        self.assertEqual([(s['byte_offset'], s['byte_count']) for s in first['substreams']],
+                         [(31, 2), (33, 3), (36, 8), (44, 2), (46, 8)])
+        self.assertEqual([(s['audio_offset'], s['audio_bytes']) for s in first['substreams'] if 'audio_offset' in s],
+                         [(38, 3), (48, 3)])
+        bad = bytearray(data)
+        bad[47] = 0x10
+        self.assertEqual(self.invoke('ac4', bad)[0]['presentations'], 2)
+        rejected = self.invoke('ac4-toc', data + bad, reject=True)
+        self.assertEqual(json.loads(rejected.stdout), first)
+        self.assertIn(f'byte {len(data)}:'.encode(), rejected.stderr)
+
+    def test_mpegh_scene_and_frame_association(self):
+        # Synthetic CPE configuration and an external MAE scene. The frame
+        # payloads carry the independence bit only, with no audio reference.
+        data = bytes.fromhex('c001a528070b190080020200680dc1c084d80c06000111c0248008e14802a060480180480100')
+        sync, cfg, asi, trim, first, second = self.invoke('mpegh', data)
+        self.assertEqual((sync['type'], cfg['offset'], asi['offset'], trim['type']), (6, 3, 12, 17))
+        c = cfg['config']
+        self.assertEqual((c['profile_level'], c['sample_rate'], c['reference_layout']['cicp'],
+                          c['groups'][0]['signals'], c['elements']), (11, 48000, 2, 2, 1))
+        group, = asi['scene']['groups']
+        preset, = asi['scene']['presets']
+        self.assertEqual((asi['scene']['id'], group['id'], group['members']), (7, 4, [0, 1]))
+        self.assertEqual((preset['id'], preset['kind'], preset['conditions']),
+                         (2, 7, [{'reference_id': 4, 'on': True}]))
+        self.assertEqual([f['independent'] for f in (first, second)], [True, False])
+        self.assertEqual(first['truncation'], {'active': True, 'from_begin': True, 'samples': 96})
+        self.assertNotIn('truncation', second)
+        for frame in (first, second):
+            self.assertEqual((frame['config_offset'], frame['scene_offset']), (3, 12))
+        wrong_label = self.invoke('mpegh', bytes.fromhex('28070b190080020200500180'), reject=True)
+        self.assertIn(b'byte 9:', wrong_label.stderr)
+        self.assertEqual(len(wrong_label.stdout.splitlines()), 1)
+        self.invoke('mpegh', data[:first['offset']], reject=True)  # Pending truncation at EOF.
+        self.invoke('mpegh', bytes.fromhex('28020b19'), reject=True)
+
+    def test_mpegh_preroll_offsets(self):
+        data = bytes.fromhex('28090b19008002166020004810c1d216320100042cc04001200050002b')
+        _, frame = self.invoke('mpegh', data)
+        self.assertEqual(frame['preroll'], {
+            'config_bit_offset': 15, 'config_bytes': 9, 'apply_crossfade': True,
+            'frames': [{'bit_offset': 107, 'bytes': 2, 'independent': True}]})
+        self.invoke('mpegh', bytes.fromhex('28090b19008002166020004806c0812000380b'), reject=True)
+
+    def test_mpegh_earcon_extraction(self):
+        # Stereo IDs 37 and 5, dynamic attenuation. Signed sample data
+        # starts at bit 45 of the label-2049 PACTYP_PCMDATA payload.
+        stereo = bytes.fromhex('e19ff8000037f807034ab0010ab008e1bff8000037f8060218c942aec0'
+                               'e15ff8000037f8028000e1dff8000037f81602942b0000240003fff8'
+                               '000ffff8000091a5d4cab3c0')
+        mono = bytes.fromhex('e19ff8000037f8040100b010e1bff8000037f8060018c01759e0e15ff800'
+                             '0037f8028000e1dff8000037f80e000000160003fffc00000005fffc')
+        config = bytes.fromhex('28070b190080020200')
+        frame = bytes.fromhex('480180')
+        trim = bytes.fromhex('e14802a060')
+        combined = config + trim + stereo + frame
+        packets = self.invoke('mpegh', combined)
+        self.assertEqual(packets[-1]['truncation']['samples'], 96)
+        self.assertEqual(packets[-3]['truncation']['samples'], 0)
+        self.assertNotIn('config_offset', packets[-3])
+        a, b = self.invoke('mpegh-earcon', combined + mono + frame)
+        self.assertEqual((a['signal_ids'], a['speakers'], a['attenuation_code']), ([37, 5], [0, 1], 96))
+        self.assertEqual((a['frames'], b['frames'], b['speakers']), (4, 5, [2]))
+        self.assertEqual(combined[a['data_offset']:], stereo[39:] + frame)
+
+        def extract(data):
+            self.src.write_bytes(data)
+            return subprocess.run([TOOL, 'extract', 'mpegh-earcon', self.src, self.dst],
+                                  capture_output=True, timeout=15)
+
+        for data in (config + frame, combined + mono + frame, combined + stereo[:-1]):
+            self.assertEqual(extract(data).returncode, 1)
+            self.assertFalse(self.dst.exists())
+        result = extract(combined + stereo + frame)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), dict(format='s16le', sample_rate=48000,
+                                                        channels=2, frames=8, sequences=2))
+        expected = struct.pack('<8h', -32768, 32767, 1, -1, 0, 0x1234, -0x4567, 0x5678) * 2
+        self.assertEqual(self.dst.read_bytes(), expected)
+        self.assertEqual(extract(mono).returncode, 1)
+        self.assertEqual(self.dst.read_bytes(), expected)
+
     def test_express_initialization_and_chunks(self):
         # Different high nibbles exercise the two 20-bit little-endian rates.
         init = bytearray(wrap(subwoofer(96) + tonal(5), flags=0x0c))

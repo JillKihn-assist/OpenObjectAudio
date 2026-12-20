@@ -14,8 +14,8 @@ ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
     src/dts/uhd_xll.cpp src/dts/uhd_scene.cpp)
 target_link_libraries(ooa_dts_uhd_scene PUBLIC ooa_dts)
-ooa_stream_module(ac4 src/ac4/probe.cpp)
-ooa_stream_module(mhas src/mpegh/mhas.cpp)
+ooa_stream_module(ac4 src/ac4/probe.cpp src/ac4/mp4.cpp)
+ooa_stream_module(mhas src/mpegh/mhas.cpp src/mpegh/stream.cpp src/mpegh/mp4.cpp src/mpegh/earcon.cpp)
 ooa_stream_module(transport src/transport/iec61937.cpp src/transport/truehd_mat.cpp
     src/transport/dts_hd_burst.cpp src/transport/dts_uhd_burst.cpp)
 target_link_libraries(ooa_transport PRIVATE ooa_dts)
@@ -213,7 +213,8 @@ set(ooa_stream_docs "${CMAKE_INSTALL_DATADIR}/OOAStreams")
 install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${ooa_stream_docs}"
     COMPONENT stream-tools EXCLUDE_FROM_ALL)
 install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-objects.md
-    docs/formats/ac4.md docs/formats/mpegh.md docs/formats/hdmi.md
+    docs/formats/ac4.md docs/formats/ac4-mp4.md docs/formats/mpegh.md docs/formats/mpegh-mp4.md
+    docs/formats/mpegh-earcon.md docs/formats/hdmi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 if(TARGET ooa_container_io OR TARGET ooa_dts_decoder)
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
@@ -285,6 +286,7 @@ if(BUILD_TESTING)
     endif()
     ooa_stream_test(ac4_probe ooa_ac4)
     ooa_stream_test(mhas_probe ooa_mhas)
+    ooa_stream_test(mpegh_earcon ooa_mhas)
     foreach(suite IN ITEMS iec61937 truehd_mat dts_hd_burst)
         ooa_stream_test(${suite} ooa_transport)
     endforeach()
@@ -339,6 +341,12 @@ if(BUILD_TESTING)
     target_link_libraries(ooa_transport_delivery_tests PRIVATE ooa_transport Threads::Threads)
     set_target_properties(ooa_transport_delivery_tests PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.transport_delivery COMMAND ooa_transport_delivery_tests)
+    add_test(NAME ooa.hdmi_cli COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/hdmi_cli.py" $<TARGET_FILE:ooa_hdmi> $<TARGET_FILE:ooa_streams>)
+    add_test(NAME ooa.mpegh_mp4 COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/mpegh_mp4.py" $<TARGET_FILE:ooa_streams>)
+    add_test(NAME ooa.ac4_mp4 COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/ac4_mp4.py" $<TARGET_FILE:ooa_streams>)
     add_test(NAME ooa.transport_cli COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/transport_cli.py" $<TARGET_FILE:ooa_streams>
         $<TARGET_FILE:ooa_hdmi> $<TARGET_FILE:ooa_dts_host_fixture> $<TARGET_FILE:ooa_transport_host_tests>)

@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <ooa/mhas_probe.hpp>
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace ooa {
+
+struct MpeghEarconPcm {
+    unsigned sample_rate{48000}, channels{}, frames{}; // frames is the sample count per signal.
+    std::array<unsigned, 2> signal_ids{}, speakers{}; // First channels entries, in CICP speaker order.
+    unsigned loudness_code{};
+    std::optional<unsigned> attenuation_code{}; // Applies to the accompanying program when mixed.
+    bool last{};
+    std::uint64_t info_offset{}, config_offset{}, data_offset{}; // MHAS packet headers.
+    std::vector<std::int16_t> samples{}; // Interleaved signed PCM, before gain or mixing.
+};
+
+struct MpeghEarconEvent {
+    std::string_view error{};
+    std::optional<MpeghEarconPcm> pcm{}; // Only on PACTYP_PCMDATA.
+};
+
+// Worker-thread extraction of the ATSC A/342-3:2026-04 A.6 subset on label
+// 2049. Pass all packet_ready packets in stream order, including main frames.
+// Errors preserve the last accepted state. Events own their sample data.
+class MpeghEarcons {
+public:
+    [[nodiscard]] MpeghEarconEvent push(const MhasPacket& packet, std::uint64_t offset);
+    [[nodiscard]] std::string_view finish() const noexcept;
+
+private:
+    enum class Stage { info, config, data, last_data };
+    struct Gain {
+        unsigned loudness{}, mode{}, attenuation{};
+        bool operator==(const Gain&) const = default;
+    };
+    Stage stage_{Stage::info};
+    bool pcm_since_main_{};
+    unsigned channels_{};
+    std::array<unsigned, 2> ids_{};
+    std::optional<Gain> gain_{}; // Persist across repeated configurations until the end marker.
+    std::uint64_t info_offset_{}, config_offset_{};
+};
+
+} // namespace ooa

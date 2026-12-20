@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: Apache-2.0
+"""AC-4 coded samples in ISO BMFF, independently authored from Annex E."""
+from struct import pack
+import sys
+import unittest
+
+from coded_mp4_fixture import MovieTest, box, full, movie as coded_movie, words
+
+
+def bits(fields):
+    s = ''.join(f'{value:0{width}b}' for value, width in fields)
+    return int(s + '0' * (-len(s) % 8), 2).to_bytes((len(s) + 7) // 8, 'big')
+
+
+def mono(seq, sync=True):
+    # Self-authored mono presentation from ac4_probe_tests.cpp, 30000/1001 fps.
+    return pack('>HB', seq << 4 | 4, 0xd4 | sync << 5) + bytes.fromhex('000020c0400006200000b80100')
+
+
+def directory(rate, fs=1):
+    # Version 2, zero presentations and one implicitly sized substream.
+    return bits([(2, 2), (0, 11), (fs, 1), (rate, 4), (1, 1), (0, 4), (1, 2), (0, 1)]) + b'\0\0'
+
+
+def dsi_v1(rate, fs=1, *, version=2, presentations=()):
+    fields = [(1, 3), (version, 7), (fs, 1), (rate, 4), (len(presentations), 9)]
+    if version == 2:
+        fields += [(0, 1)]  # b_program_id
+    return bits(fields + [(1, 2), (0, 64)]) + b''.join(presentations)
+
+
+# Version 0 with a single mono presentation. No bitrate or language fields.
+DSI = bits([(0, 10), (1, 1), (3, 4), (1, 9), (1, 1), (0, 10), (0, 21), (0, 9), (0, 2)])
+
+
+def movie(frames, deltas, *, scale=240000, dsi=DSI, extra=b'', **options):
+    # Channel count and sampling rate are advisory, even for a 44.1 kHz TOC.
+    boxes = (box(b'dac4', dsi) if dsi is not None else b'') + extra
+    return coded_movie(frames, deltas, b'ac-4', boxes, scale=scale, channels=2, **options)
+
+
+class Ac4Movies(MovieTest):
+    format_name = 'ac4-toc'
+
+    def check(self, frames, deltas, *, start=None, scale=240000, fmt='ac4-toc', **options):
+        data, pos = movie(frames, deltas, start=start, scale=scale, **options)
+        rows = self.inspect(data, fmt=fmt)
+        self.assertEqual(len(rows), len(frames))
+        stream = bytearray()
+        time = start or 0
+        for row, frame, delta in zip(rows, frames, deltas):
+            n = len(frame)
+            stream += b'\xac\x40' + (pack('>H', n) if n < 65535 else b'\xff\xff' + n.to_bytes(3, 'big')) + frame
+            self.assertEqual((row['mp4_offset'], row['mp4_bytes']), (pos, n))
+            self.assertEqual((row['decode_time'], row['duration'], row['timescale']), (time, delta, scale))
+            pos += n
+            time += delta
+        reference = self.inspect(stream, stream=None, fmt=fmt)
+        self.assertEqual([{k: row[k] for k in ref} for row, ref in zip(rows, reference)], reference)
+        self.assertEqual(len(rows), len(reference))
+        return rows
+
+    def test_coded_order(self):
+        frames = [mono(0), mono(1, False), mono(2)]
+        for fmt in ('ac4', 'ac4-toc'):
+            for start in (None, (1 << 34) + 72):
+                rows = self.check(frames, [8008] * 3, start=start, sync=[True, False, True],
+                                  compact=True, fmt=fmt)
+                self.assertEqual([r['sequence'] for r in rows], [0, 1, 2])
+                self.assertEqual([r['mp4_sync'] for r in rows], [True, False, True])
+                if fmt == 'ac4-toc':
+                    s, = rows[0]['substreams']
+                    self.assertEqual((s['byte_offset'], s['audio_offset'], s['audio_bytes']), (12, 14, 3))
+        data, _ = movie(frames, [8008] * 3)
+        self.inspect(data, stream=0, reject=True)
+
+    def test_fragmented_audio_offsets(self):
+        # v2 mono at 59.94 and 120 fps. The two audio_size bytes
+        # straddle transmission frames, including a zero-byte first slice.
+        for rate, scale, delta, chunks in [
+            (8, 240000, 4004, ['8026337a400012c540040080a100', '8036137a400002c14000038006200000b80100']),
+            (12, 48000, 400, ['8047337ac00012c540040000a1', '8057137ac00002c14000008000',
+                              '8067137ac00002c1400001000620', '8077137ac00002c1400002800000b80100']),
+        ]:
+            frames = list(map(bytes.fromhex, chunks))
+            n = len(frames)
+            for start in (None, 450):
+                options = dict(scale=scale, start=start, dsi=dsi_v1(rate))
+                rows = self.check(frames, [delta] * n, sync=[True] + [False] * (n-1), **options)
+                self.assertFalse(any('assembled' in row for row in rows[:-1]))
+                unit, = rows[-1]['assembled']
+                self.assertEqual((unit['substream_index'], unit['rate_fraction'], unit['byte_count']), (1, n, 8))
+                slices = []
+                self.assertEqual(len(unit['fragments']), n)
+                for row, frame, part in zip(rows, frames, unit['fragments']):
+                    self.assertEqual((part['frame_offset'], part['sequence']), (row['offset'], row['sequence']))
+                    offset = part['byte_offset'] - (row['bytes'] - row['mp4_bytes'])
+                    slices.append(frame[offset:offset + part['byte_count']])
+                full_audio = b''.join(slices)
+                self.assertEqual(full_audio, bytes.fromhex('0006200000b80100'))
+                begin = unit['audio_offset']
+                self.assertEqual(full_audio[begin:begin + unit['audio_bytes']], b'\x20\x00\x00')
+                partial, _ = movie(frames[:-1], [delta] * (n-1), sync=[True] + [False] * (n-2), **options)
+                self.inspect(partial, reject=True)
+
+    def test_lengths(self):
+        sizes = (65534, 65535, 65536)
+        frames = [mono(i).ljust(n, b'\0') for i, n in enumerate(sizes)]
+        rows = self.check(frames, [8008] * 3)
+        self.assertEqual([r['bytes'] for r in rows], [65538, 65542, 65543])
+        self.assertEqual([r['substreams'][0]['byte_offset'] for r in rows], [12, 15, 15])
+
+    def test_fragment_defaults(self):
+        # No tfdt in the second fragment. Carry on from the previous sample,
+        # with non-sync tfhd defaults overridden for the first sample only.
+        first, _ = movie([mono(0)], [8008], start=59000)
+        header = full(b'tfhd', words(7, 8008, 16, 0x10000), 0x20038)
+
+        def moof(delta):
+            run = full(b'trun', words(2, delta, 0), 5)
+            return box(b'moof', full(b'mfhd', words(2)) + box(b'traf', header + run))
+
+        prefix = first + moof(len(moof(0)) + 8)
+        data = prefix + box(b'mdat', mono(1) + mono(2, False))
+        rows = self.inspect(data)
+        self.assertEqual([r['decode_time'] for r in rows], [59000, 67008, 75016])
+        self.assertEqual([r['mp4_offset'] for r in rows[1:]], [len(prefix) + 8, len(prefix) + 24])
+        self.assertEqual([r['iframe_global'] for r in rows], [True, True, False])
+
+    def test_clocks(self):
+        for start in (None, 1234):
+            self.check([mono(i) for i in range(5)], [1601, 1602, 1601, 1602, 1602], scale=48000, start=start)
+        for rate, scale, ticks in [(0, 48000, 2002), (8, 240000, 4004), (11, 240000, 2002),
+                                   (13, 44100, 2048), (13, 48000, 2048)]:
+            fs = int(scale != 44100)
+            rows = self.check([directory(rate, fs)], [ticks], dsi=dsi_v1(rate, fs), scale=scale)
+            self.assertEqual(rows[0]['sample_rate'], 48000 if fs else 44100)
+
+    def test_dsi_v1(self):
+        # TS 103 190-2 E.6.1 permits a different presentation count in the TOC.
+        cfg = dsi_v1(3, version=0)
+        rows = self.check([mono(0)], [8008], dsi=cfg)
+        self.assertEqual(rows[0]['presentations'], 1)
+        future = b'\x09\xff\x00\x03' + bytes(258)
+        cfg = dsi_v1(8, presentations=[future])
+        self.check([directory(8)], [4004], dsi=cfg)
+        self.inspect(movie([directory(8)], [4004], dsi=cfg[:-1])[0], reject=True)
+
+    def test_dsi_presentation_boundaries(self):
+        # One mono substream in the two presentation syntaxes. Version 1
+        # also carries an alternative name, a target and an extended ID.
+        v0 = bits([(31, 5), (0, 21), (1, 24), (0, 9), (0, 2)])
+        v1 = bits([(31, 5), (0, 23), (1, 1), (0, 5), (1, 24), (0, 2),
+                   (5, 3), (1, 8), (0, 3), (1, 24), (0, 4), (1, 1)])
+        v1 += b'\x00\x03alt' + bits([(1, 5), (0, 11)]) + b'\x02\x01'
+        for version, body in enumerate((v0, v1)):
+            record = bytes([version, len(body)]) + body
+            self.check([directory(8)], [4004], dsi=dsi_v1(8, presentations=[record]))
+            # Bytes in the next record cannot complete the preceding one.
+            for n in (1, len(body) - 1):
+                short = bytes([version, n]) + body[:n]
+                cfg = dsi_v1(8, presentations=[short, record])
+                self.inspect(movie([directory(8)], [4004], dsi=cfg)[0], reject=True)
+
+    def test_invalid_index(self):
+        for start in (None, 0):
+            data, pos = movie([mono(0)], [8008], start=start)
+            # An otherwise valid frame outside mdat must still be rejected.
+            self.inspect(data[:pos-4] + b'free' + data[pos:], reject=True)
+            for opts in [dict(offset_delta=-1), dict(offset_delta=1), dict(scale=90000),
+                         dict(dsi=DSI[:-1]), dict(dsi=None), dict(extra=box(b'dac4', DSI)),
+                         dict(dsi=dsi_v1(3)[:-1]), dict(external=True)]:
+                with self.subTest(start=start, opts=opts):
+                    self.inspect(movie([mono(0)], [8008], start=start, **opts)[0], reject=True)
+            self.inspect(movie([mono(0)], [1600], start=start, scale=48000)[0], reject=True)
+            self.inspect(movie([b''], [8008], start=start)[0], reject=True)
+        self.inspect(movie([mono(0, False)], [8008], sync=[False], start=0)[0], reject=True)
+        self.inspect(movie([mono(0)], [8008], start=(1 << 64) - 1)[0], reject=True)
+
+    def test_sample_diagnostics(self):
+        bad_audio_size = mono(1)[:8] + b'\xff\xfe' + bytes(6)
+        shallow = self.inspect(movie([bad_audio_size], [8008])[0], fmt='ac4')
+        self.assertEqual(shallow[0]['sequence'], 1)
+        for frame in (b'\x00', mono(1, False), directory(3), bad_audio_size):
+            data, pos = movie([mono(0), frame], [8008, 8008])
+            error = self.inspect(data, reject=True)
+            self.assertIn(f'byte {pos + len(mono(0))}:', error)
+
+
+if __name__ == '__main__':
+    Ac4Movies.tool = sys.argv.pop(1)
+    unittest.main()

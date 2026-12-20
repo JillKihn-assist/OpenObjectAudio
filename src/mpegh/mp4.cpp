@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "mp4.hpp"
+
+namespace ooa::mpegh {
+namespace {
+using namespace mp4;
+
+struct MhmFormat : CodedAudio {
+    using File = Mp4File;
+    using Track = Mp4Track;
+    static constexpr auto composition_error = "composition offsets in an MPEG-H track";
+
+    static bool selected(const File& file) { return file.mpegh_entry_seen; }
+    static bool select(File& file, Mp4Summary& summary, const std::vector<Box>& entries) {
+        summary.mpegh = std::ranges::any_of(entries, [](const Box& b) {
+            return b.type == code("mhm1") || b.type == code("mhm2") ||
+                   b.type == code("mha1") || b.type == code("mha2");
+        });
+        file.mpegh_entry_seen |= summary.mpegh;
+        return summary.mpegh;
+    }
+
+    static void configure(Track& track, const Mp4Summary& summary, const std::vector<Box>& info,
+                          const std::vector<Box>& entries) {
+        const auto& entry = entries.front();
+        if (entry.type != code("mhm1"))
+            fail(Issue::unsupported, entry.offset, "expected single-stream mhm1, found " + fourcc(entry.type));
+        const auto boxes = audio_boxes(summary, info, entries, "MPEG-H");
+        if (const auto* multi = find(boxes, code("maeM")))
+            fail(Issue::unsupported, multi->offset, "multi-stream MPEG-H signalling");
+        // ISO/IEC 23008-3:2015/Amd.2, 20.4 and 20.6. The optional
+        // configuration record never substitutes for in-band packets.
+        auto& config = track.entries.emplace_back();
+        if (const auto* mhac = find(boxes, code("mhaC"))) {
+            if (std::ranges::count(boxes, code("mhaC"), &Box::type) != 1)
+                invalid(mhac->offset, "multiple mhaC boxes");
+            auto c = mhac->cursor();
+            if (c.uint(1) != 1) fail(Issue::unsupported, mhac->offset, "unsupported mhaC version");
+            config.profile_level = static_cast<unsigned>(c.uint(1));
+            config.reference_layout = static_cast<unsigned>(c.uint(1));
+            const auto length = c.uint(2);
+            if (length != c.remaining()) invalid(mhac->offset, "invalid mhaC configuration length");
+        }
+    }
+
+    static void initial(Track& track, const std::vector<Box>& table, std::uint64_t) {
+        apply_sync_samples(track, table);
+        if (!track.samples.empty() && !track.samples.front().sync)
+            invalid(track.samples.front().offset, "mhm1 track must start with a sync sample");
+    }
+
+    void validate(const Track&, const Sample& sample) const {
+        if (!sample.size) invalid(sample.offset, "empty mhm1 sample");
+        if (sample.size > Limits::max_box_bytes)
+            fail(Issue::unsupported, sample.offset, "mhm1 sample exceeds inspection limit");
+        media_extent(media, sample, "MPEG-H");
+    }
+
+    static void finish(File& file) {
+        if (selected(file) && !file.movie_timescale) invalid(0, "empty movie timescale");
+    }
+};
+} // namespace
+
+Mp4File read_mp4(std::uint64_t size, const ReadAt& read) {
+    return mp4::read_index<MhmFormat>(size, read, {});
+}
+
+Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read, std::uint64_t offset) {
+    using Status = Mp4Result::Status;
+    packets.clear();
+    bytes_.resize(sample.size);
+    if (!read(sample.offset, bytes_)) return {Status::read_error, sample.offset, "cannot read mhm1 sample"};
+    bool config{}, frame{};
+    for (std::size_t at = 0; at < bytes_.size();) {
+        const auto where = sample.offset + at;
+        // Bound the event directory even for runs of two-byte fill packets.
+        if (packets.size() == 4096)
+            return {Status::unsupported, where, "too many MHAS packets in one sample"};
+        const auto result = probe_mhas_packet(std::span(bytes_).subspan(at), true);
+        if (result.status != MhasStatus::packet_ready)
+            return {Status::invalid_data, where, std::string(result.error)};
+        const auto& packet = result.packet;
+        if (packet.label > 16) return {Status::unsupported, where, "non-main MHAS label in mhm1"};
+        // ISO/IEC 23008-3, 20.6.1. Each sample closes exactly one frame.
+        switch (packet.type) {
+        case 1:
+            if (!sample.sync || config || frame) return {Status::invalid_data, where, "misplaced mhm1 configuration"};
+            config = true;
+            break;
+        case 2:
+            if (frame) return {Status::invalid_data, where, "multiple frames in mhm1 sample"};
+            if (sample.sync && !config)
+                return {Status::unsupported, where, "mhm1 sync sample without in-band configuration"};
+            frame = true;
+            break;
+        case 3:
+            if (packets.empty() || packets.back().packet.type != 1)
+                return {Status::unsupported, where, "mhm1 scene must follow configuration"};
+            break;
+        case 9: case 10:
+            return {Status::invalid_data, where, "MHAS packet CRC in mhm1"};
+        case 17:
+            if (frame) return {Status::invalid_data, where, "mhm1 truncation after frame"};
+            break;
+        }
+        auto event = stream_.push(packet, offset + at);
+        if (!event.error.empty()) return {Status::invalid_data, where, std::string(event.error)};
+        if (packet.type == 2 && sample.sync && !event.independent)
+            return {Status::invalid_data, where, "dependent frame in mhm1 sync sample"};
+        packets.push_back({offset + at, packet, std::move(event)});
+        at += result.consumed_bytes;
+    }
+    if (!frame) return {Status::invalid_data, sample.offset, "missing frame in mhm1 sample"};
+    return {};
+}
+} // namespace ooa::mpegh
