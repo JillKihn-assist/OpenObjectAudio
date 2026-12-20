@@ -489,6 +489,15 @@ void replacement_matrices() {
     // The custom builder codes plain ramps, so the folds are not undone
     // exactly. The selection itself must still be accepted.
     CHECK(dts::XllBedDecoder{}.decode(custom({front, version(centre_a, 2, true), version(centre_b, 6, false), rear})));
+    // The optional primary Lo/Ro matrix covers only L/R. A supplementary
+    // version without a fold contributes its own C, even in hierarchical mode.
+    static constexpr unsigned stereo[]{497, 0, 0, 497};
+    const Set reduced{.channels = 2, .first_channel = 0, .mask = 6, .matrix = stereo, .embedded = false};
+    for (bool second : {false, true}) {
+        const auto data = custom({reduced, version({}, 2, !second, false), version({}, 6, second, false)}, 3, 3);
+        verify(dts::XllBedDecoder{}.decode(data),
+               {{front_left, 0}, {front_right, 1}, {centre, second ? 6u : 2u}}, 24);
+    }
     // Conflicting or missing selections and a version with another position.
     rejected(custom({front, version(centre_a, 2, true), version(centre_b, 6, true), rear}));
     rejected(custom({front, version(centre_a, 2, false), version(centre_b, 6, false), rear}));
@@ -501,6 +510,16 @@ void replacement_matrices() {
     rejected(custom({front, version(centre_a, 2, true), version(reserved, 6, false), rear}));
     static constexpr unsigned short_matrix[]{497, 241, 497};
     rejected(custom({front, version(centre_a, 2, true), version(short_matrix, 6, false), rear}));
+    // A CRC-valid, correctly mapped version cannot store a 20-bit signal
+    // in 16 bits. Reject the subheader even when this version is inactive.
+    auto invalid = version(centre_b, 6, false);
+    invalid.precision = 20;
+    invalid.storage = 16;
+    const auto malformed = custom({front, version(centre_a, 2, true), invalid, rear});
+    const auto probe = inspect_dts_access_unit(malformed, true);
+    CHECK(probe.status == DtsProbeStatus::frame_ready && probe.asset().xll.direct_speaker_mask == 0x3f);
+    const auto result = dts::XllBedDecoder{}.decode(malformed);
+    CHECK(!result && result.failure == DtsDecodeFailure::unsupported && result.pcm.empty());
     // Hierarchical rows also cover earlier supplementary channels, so the
     // surround row count would depend on which version is counted.
     static constexpr unsigned rows[]{473, 497, 0, 0, 473, 0, 241, 0, 473, 0, 0, 0};

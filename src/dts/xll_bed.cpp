@@ -182,18 +182,17 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     auto upper = std::span(pcm).subspan(plane_size);
     xll::MappingPrefix previous;
     for (unsigned wire = 0, index = 0; wire < frame.channel_sets; ++wire) {
-        if (frame.inactive_sets & (1u << wire)) {
-            xll::read_set_header(data);
-            continue;
-        }
-        auto& set = used[index++];
-        set = xll::read_set(data, frame, layout.rate, xll::Carrier::bed, previous);
-        previous.add(set.map, set.channels);
+        auto set = xll::read_set(data, frame, layout.rate, xll::Carrier::bed, previous);
         // ExSS reports the asset ceiling. The set carries its effective
         // precision independently of its 16- or 24-bit storage width.
         if (set.bits > layout.bits)
             return {.error = "XLL precision exceeds ExSS maximum", .failure = Failure::corrupt};
+        // Validate every subheader, but only selected versions contribute
+        // matrix inputs, decoder state and output planes.
+        if (frame.inactive_sets & (1u << wire)) continue;
+        previous.add(set.map, set.channels);
         set.bind_planes(planes, upper, samples);
+        used[index++] = std::move(set);
     }
     if (previous.primary_sets > xll::max_primary || used.size() - previous.primary_sets > xll::max_supplementary)
         throw std::string_view("unsupported_dts_xll_groups");

@@ -313,7 +313,7 @@ std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact) {
 }
 
 // TS 102 114 Table 8-4. The input cursor advances by the protected header.
-Fields read_set_header(Bytes& data) {
+static Fields read_set_header(Bytes& data) {
     Fields prefix{BitReader(data)};
     const auto bytes = prefix.read(10) + 1;
     if (bytes < 4 || bytes > data.size()) throw std::string_view("invalid_dts_xll_set_size");
@@ -341,8 +341,10 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
         dts_hd_sample_rates[frequency] != sample_rate ||
         sample_rate > 192000 || fields.read(2))
         throw std::string_view("unsupported_dts_xll_set");
-    if (fields.read(2) && (carrier != Carrier::bed || !fields.read(1)))
-        throw std::string_view("unsupported_dts_xll_replacement");
+    if (fields.read(2)) {
+        if (carrier != Carrier::bed) throw std::string_view("unsupported_dts_xll_replacement");
+        fields.read(1); // Activity is already recorded in frame.inactive_sets.
+    }
     bool embedded{};
     if (carrier == Carrier::bed) {
         const auto mapping = read_mapping(fields.bits, set.channels, previous, frame, data);
