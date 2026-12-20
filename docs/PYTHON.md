@@ -813,6 +813,10 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 
 复制 ADM polar 端点参数时，以库交付的参数结构长度为准。较早的 ABI 1.5 库可交付仅带 `channel_lock` 的参数，保留其锁定及距离设置。缺省 `divergence` 为 `(0.0, 0.0)`，`zone_exclusion` 为空元组，`screen_ref` 为 `None`，两个屏幕边缘锁定各为 `None`。启用 `screen_ref` 时，缺省参考屏幕为 BS.2076 的默认 `PolarScreen()`。
 
+### HOA 分量
+
+每个 `kind == "hoa"` 的场景元素带有 `hoa_normalization`。用 `zip(element.signal_ids, element.hoa_components)` 逐项取得信号 ID 及分量的 `order`、`degree`、`acn`。`reader.current_metadata.bindings` 按槽位保留来源，多个槽可以共享 `element_id`。见[静态 HOA 输入范围](formats/adm-bw64.md#静态-hoa-声场)。
+
 ### BXML 与 SXML 文件
 
 `library.can_read_adm_sxml()` 查询 ABI 1.51 的文件读取能力，`library.can_read_adm_xml_gzip()` 查询 gzip。两者对应 `capability_report()` 的 `adm_sxml`、`adm_xml_gzip`。两类文件都使用 `library.adm_reader()`。默认按 AXML、BXML、SXML、单独 CHNA 的顺序选择。参数 `xml_carrier` 可以指定 `"axml"`、`"bxml"` 或 `"sxml"`，适用于同一文件携带多份独立描述的情况。
@@ -844,13 +848,44 @@ with library.adm_reader("recording.wav", transport_id="TP_0002", programme="APR_
 
 `current_metadata.transport_id` 跟随实际读取或跳转后的快照。旧版库、静态 ADM 及仅由 CHNA 指定轨道的快照返回 `None`。在缺少该能力的库上尝试枚举或显式选择会抛出 `CapabilityError`。
 
+### 多接口同步输入
+
+`library.can_read_adm_multi_transport()` 对应 `capability_report()["adm_multi_transport"]`，要求 ABI 1.53 的两项读取入口。`adm_multi_reader` 按映射的迭代顺序分配全局轨号。第一个文件提供 SXML，所有文件的第一个样本须对齐。
+
+```python
+sources = {"TP_0001": "stage.wav", "TP_0002": "audience.wav"}
+with library.adm_multi_reader(sources) as reader:
+    for binding in reader.metadata.bindings:
+        print(binding.transport_id, binding.transport_track, binding.physical_track)
+    for frame in reader:
+        consume(frame)
+```
+
+逐帧输入指定各接口的声道数。下例的 `left` 与 `right` 为同一起点的单声道 float32 缓冲区，各自覆盖完整区间。实际消费量由最短缓冲区、场景边界及读取上限共同决定。
+
+```python
+layout = {"TP_0001": 1, "TP_0002": 1}
+with library.adm_serial_reader(sample_rate=48000, transports=layout) as reader:
+    for xml, left, right in intervals:
+        packet = reader.push(xml)
+        offset = 0
+        while reader.remaining:
+            blocks = {"TP_0001": memoryview(left)[offset:], "TP_0002": memoryview(right)[offset:]}
+            frame = reader.read_multi(blocks, epoch=packet.epoch,
+                                      start_sample=packet.header.start_sample + offset, max_frames=512)
+            consume(frame)
+            offset += frame.sample_count
+```
+
+多声道接口按 `offset * channels` 切片。`read_multi_native` 返回须由调用方释放的原生帧。单接口使用快照的 `transport_id`。多接口按绑定读取大写接口 ID 与本地轨号，快照级 ID 为 `None`。
+
 ## S-ADM 帧读取
 
-`library.adm_serial_reader(*, sample_rate, channels, programme=None, transport_id=None, epoch=0)` 创建 `ooa.adm.AdmSerialReader`。宿主按[帧序列的同步规则](formats/adm-bw64.md#s-adm-帧序列)提供 XML 文档和对应时段的交错 float32 PCM。每个读取器在同一工作线程上依次调用。容器解包和网络接收由宿主负责。
+`library.adm_serial_reader(*, sample_rate, channels=None, programme=None, transport_id=None, epoch=0, transports=None)` 创建 `ooa.adm.AdmSerialReader`。宿主按[帧序列的同步规则](formats/adm-bw64.md#s-adm-帧序列)提供 XML 文档和对应时段的交错 float32 PCM。每个读取器在同一工作线程上依次调用。容器解包和网络接收由宿主负责。
 
 `library.can_read_adm_serial()` 和 `library.capability_report()["adm_serial_read"]` 要求 ABI 至少为 1.50，并具备 `adm_read` 能力和完整的串行读取函数表。缺少任一条件时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"adm_serial_read"`。文件读取器仍按 `adm_read` 查询。
 
-`programme` 按 `audioProgrammeID` 选择节目，默认规则与文件读取器相同。`transport_id` 选择 `transportTrackFormat`，帧含多个传输映射时须指定。所选映射中的 `trackID` 从 1 起，依次对应 `channels` 条输入轨。
+`programme` 按 `audioProgrammeID` 选择节目，默认规则与文件读取器相同。单接口模式中，帧含多个传输映射时用 `transport_id` 选择 `transportTrackFormat`。所选映射中的 `trackID` 从 1 起，依次对应 `channels` 条输入轨。
 
 ```python
 # intervals 逐项提供一份 XML 和该时段的交错 array('f')。静态段附空数组。

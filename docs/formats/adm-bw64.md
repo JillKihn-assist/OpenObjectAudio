@@ -13,6 +13,7 @@
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA 或 S-ADM 的 transportTrackFormat；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根，宿主可选择其他成员；programme／content 激活的 alternativeValueSet |
 | 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock；diffuse（渲染器去相关）；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| [HOA](#静态-hoa-声场) | 按 pack 实例绑定静态分量，支持 SN3D、N3D 和 FuMa，可从多份同步 PCM 组合声场 |
 | DirectSpeakers | polar 位置与 bounds（含 screenEdgeLock），或不带 bounds 的 Cartesian 位置；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
@@ -50,9 +51,33 @@ ooa render recording.wav --adm-transport TP_0002 --programme APR_1001 --target 5
 ```
 
 - `transports` 核对 SXML 子表并读取首帧，按声明顺序列出 ID、可选名称、实际的 audioTrack 数和 UID 引用数。目录只描述首帧。轨道格式、绑定和后续帧的连续性在打开节目时核对。
-- 同时有多套映射时须选择接口。选择 ID 隐含 SXML，也可同时传 `--adm-xml sxml`。匹配时忽略 ID 的 ASCII 大小写和首尾空白，快照保留声明的大小写。单套映射可自动选择。仅 CHNA 提供轨道关系时，SXML 传输目录为空。
+- 单文件有多套映射时须选择接口。选择 ID 隐含 SXML，也可同时传 `--adm-xml sxml`。匹配时忽略 ID 的 ASCII 大小写和首尾空白，快照保留声明的大小写。单套映射可自动选择。仅 CHNA 提供轨道关系时，SXML 传输目录为空。
 - 分段帧使用截至末段最近一次声明的映射集合。该帧未声明新映射时，沿用既有分段映射。由非分段帧临时继承的映射仅在静态段尚未到齐时有效。更新、随机跳转和预读沿用同一个选择。
-- 选择的接口缺席时返回 `not_found`。多接口中，所选节目依赖的 UID 在当前映射上没有轨道时返回 `binding_unresolved`。CHNA 与所选接口的物理轨号冲突时返回 `corrupt`。一个读取器只消费一个接口的 PCM，所需 UID 分布在多个接口的节目仍需宿主准备同步且映射完整的输入。
+- 选择的接口缺席时返回 `not_found`。多接口中，所选节目依赖的 UID 在当前映射上没有轨道时返回 `binding_unresolved`。CHNA 与所选接口的物理轨号冲突时返回 `corrupt`。节目跨接口时，可一并提供各路 PCM。
+
+### 多接口同步输入
+
+ABI 1.53 支持从同一个 SXML 场景和多份 PCM 读取节目。首个文件携带 SXML。用 `--adm-transport` 指明它的接口，每个附加文件传一个 `--adm-input ID=文件`。`programmes`、`tracks`、`inspect` 和 `render` 共用这些参数。
+
+```sh
+ooa tracks stage.wav --adm-transport TP_0001 --adm-input TP_0002=audience.wav
+ooa render stage.wav --adm-transport TP_0001 --adm-input TP_0002=audience.wav --target 5.1 -o hall.wav
+```
+
+文件须具有相同采样率、样本数和 PCM 表示（含有效位数）。宿主负责保证样本 0 对齐。每个文件可有不同的声道数，各自的 CHNA 按文件内轨号核对。总轨数上限为 65,535，读取器按所有输入合计容器、CHNA 和 PCM 预算。各文件按同一个样本位置读取和跳转。
+
+例如第一份文件有两轨，第二份有一轨。两个接口的本地轨号 1 分别对应全局轨号 1 和 3。绑定给出 `transport_id`、`transport_track`、`physical_track` 和来源文件内的 `chna_row`。多路使用大写接口 ID，缺少实际 CHNA 行时保留空值。多路共享场景内的 UID 必须能唯一定位。一次有效的映射声明须涵盖配置的全部接口，分段帧按末段之前或末段本身最近的一组声明解析。局部时钟换算和分段重同步沿用[帧序列](#s-adm-帧序列)规则。
+
+逐帧输入由宿主按同一采样时钟提交各路 PCM。只有所有接口都覆盖下一样本时，读取位置才会前进。每路提交的缓冲区可以不同长。详见 [C 接口](../HOST_API.md#多接口同步输入)和 [Python 示例](../PYTHON.md#多接口同步输入)。
+
+## 静态 HOA 声场
+
+按 [ITU-R BS.2127-1 §5.2.7.3](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2127-1-202311-I%21%21PDF-E.pdf#page=21)，一次根 pack 分配产生一个 HOA 元素。每个分量保留自己的信号、物理轨和 pack 路径。元数据按绑定槽计数，场景按元素计数。多个对象复用同一批信号时，各自保留场景元素与归一化。
+
+- 支持 common definitions 与自定义 pack。分量由 `order` 和 `degree` 定位，ACN 为 `n(n+1)+m`。物理轨号、CHNA 行序与分量顺序相互独立。
+- 每个有效快照中，每个 HOA 声道提供一个静态块。组内各分量的精确时间区间和归一化须一致，同一组内的阶与度组合唯一。按实际 pack 路径读取继承参数，显式声明须相容。SN3D 为默认值，SN3D 与 N3D 最高 31 阶，FuMa 最高 3 阶。
+- 当前要求每个分量有效增益为 1、`nfcRefDist` 为 0、`screenRef` 为 0。方程、频率处理和同一快照内的多块变化返回 `unsupported`。相邻 S-ADM 完整快照可以各自声明新的块。`intermediate` 通过 `extended` 追加分量块时，只有先前的块对所有使用者都已结束，且两块互不重叠，才会移除旧块。
+- `OOA_HOA` 元素沿用通用场景 API。`max_frame_metadata_bytes` 计入每帧展开的 HOA 分量。`inspect` 输出 `hoa_normalization` 和 `hoa_components`。具有 `OOA_CAP_SCENE_RENDER` 的构建可按[场景渲染合同](../rendering.md)生成扬声器 PCM。
 
 ## 源身份与呈现选择
 
@@ -66,7 +91,7 @@ ooa render recording.wav --adm-transport TP_0002 --programme APR_1001 --target 5
 
 programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativeValueSet`（BS.2076-3 §5.6.5，第 2 版起）。激活只作用于该 programme，或该 content 之下的路径；同一对象在一个呈现中被激活多于一组、引用不在所列对象之内的组，返回 `invalid`；被互补选择剪去的对象上的组保持未激活。每条路径先用激活组中写明的值替换对象值，再检查该路径是否可渲染。省略的参数沿用对象值。支持 `gain`（线性或 dB）、`mute` 和 `audioObjectInteraction`。初始增益按生效的 `gainInteractionRange` 限定。对象缺少 `interact=1` 时，第 3 版将显式交互元素判为 `invalid`，早期版本忽略该元素。`audioObjectLabel` 只作描述。生效的 `headLocked` 与各坐标的 `positionOffset` 须为零，启用的位置交互范围须允许初始偏移为零。例如，AVS 中的 `headLocked=0` 可以覆盖对象的 `headLocked=1`；同一对象在其他 content 路径上仍可继承原值并返回 `unsupported`。元素的对象路径上记录各对象在该路径生效的组（C 接口为 `ooa_adm_path_view.alternative_value_set`）。
 
-同一物理轨可供多个元素使用，单帧只交付一份相应 PCM 平面。静音槽可以共用零平面，但各自保留元素身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
+同一物理轨可供多个元素使用，单帧只交付一份相应 PCM 平面。静音槽可以共用零平面，各自保留槽位身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
 
 ## 时间与增益
 
@@ -170,16 +195,16 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 ## S-ADM 帧序列
 
-`AdmSerialReader` 按 [BS.2125-1](https://www.itu.int/rec/R-REC-BS.2125/en) 逐帧读取串行 ADM。元数据帧与 PCM 分开到达：宿主每次 `push()` 一个帧文档，再以 `read()` 交付该帧时段的交错 float PCM，读取器返回与 `AdmReader` 相同格式的场景帧（profile `adm_direct_polar_v1`）。实验性 C++ SDK、[C ABI 1.50](../HOST_API.md#s-adm-的-c-接口) 与 [Python](../PYTHON.md#s-adm-帧读取) 共用同一读取器。通过逐帧接口时，宿主负责传输、解包及配对。带 SXML 的文件可直接用[文件读取器](#bxml-与-sxml)打开。
+`AdmSerialReader` 按 [BS.2125-1](https://www.itu.int/rec/R-REC-BS.2125/en) 逐帧读取串行 ADM。元数据帧与 PCM 分开到达：宿主每次 `push()` 一个帧文档，再以 `read()` 或 `read_multi()` 交付该帧时段的交错 float PCM，读取器返回与 `AdmReader` 相同格式的场景帧（profile `adm_direct_polar_v1`）。实验性 C++ SDK、[C ABI 1.50](../HOST_API.md#s-adm-的-c-接口) 与 [Python](../PYTHON.md#s-adm-帧读取) 共用同一读取器。通过逐帧接口时，宿主负责传输、解包及配对。带 SXML 的文件可直接用[文件读取器](#bxml-与-sxml)打开。
 
 ### 同步合同
 
 | 项目 | 规则 |
 | --- | --- |
 | 时钟 | 样本 0 为所选 `audioProgramme` 的 `start`（未选择时取 ID 最小的 programme，尚无 programme 时为时间 0）。帧 `start` 与 `audioProgramme.start` 使用同一时间基准，帧的首样本为 `(start − programme start) × fs`。帧起点相对节目起点的偏移与 `duration` 须落在整样本上，帧起点早于节目起点返回 `invalid` |
-| 覆盖范围 | 一帧描述 `[start, start + duration)` 的 PCM。`push()` 之后须以一次或多次 `read()` 读完该帧的 `sample_count` 个样本，才能推入下一帧；提前推入返回 `invalid_argument`，状态与未读 PCM 保持不变 |
-| PCM 轨 | 宿主交付 `channels` 路交错 float32。选中 UID 声明的 `sampleRate` 和 `bitDepth` 须分别匹配采样率和 32 位字宽。所选 `transportTrackFormat` 的 `trackID` n 对应第 n 路（从 1 起），超出 `channels` 返回 `invalid` |
-| 选轨 | 同一帧的 `transportID` 须唯一。携带 transport 的帧按 `transport_id` 选择后，按所选映射检查 PCM 格式和轨号。等待帧执行相同的选择规则。所选映射以外的轨数可超过宿主输入宽度 |
+| 覆盖范围 | 一帧描述 `[start, start + duration)` 的 PCM。`push()` 之后须以一次或多次 `read()` 或 `read_multi()` 读完该帧的 `sample_count` 个样本，才能推入下一帧；提前推入返回 `invalid_argument`，状态与未读 PCM 保持不变 |
+| PCM 轨 | 宿主交付 `channels` 路交错 float32。选中 UID 声明的 `sampleRate` 和 `bitDepth` 须分别匹配采样率和 32 位字宽。`trackID` n 对应该接口的第 n 路（从 1 起），超出接口宽度返回 `invalid` |
+| 选轨 | 同一帧的 `transportID` 须唯一。用 `transport_id` 或[接口列表](#多接口同步输入)选择映射，分别检查各接口的 PCM 格式和轨号。等待帧执行相同的选择规则。所选映射以外的轨数可超过宿主输入宽度 |
 | 连续 | 同一 `flowID`、`frameFormatID` 的计数加 1，且 `start` 等于上一帧的终点 |
 | 节目末尾 | 超出 programme `end` 的 PCM 仍须读完，得到不含元素的场景帧 |
 | 局部时间 | `frameFormat` 的 `timeReference` 缺省为 `total`，块使用 `rtime` 与 `duration`。为 `local` 时块改用 `lstart` 与 `lduration`，从帧 `start` 起计（BS.2125-1 表 9、A1.4.9），五种类型的帧均可使用。`timeReference` 在一个 flow 内固定，新 flow 或 `reset()` 之后可以改变 |
@@ -238,7 +263,7 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 ### 未支持
 
-非 PCM 的 `audioTrack`、同一帧中多个 `transportTrackFormat` 且未以 `transport_id` 选择、帧头元素上未定义的属性均返回 `unsupported`，带帧内行列位置。局部帧的块所在通道若被起点不同的多个对象使用，`rtime` 无法唯一确定，返回 `unsupported`（timeline）。`profileList` 不参与处理。帧文档与累积 AXML 分别受 `AdmReaderLimits` 的 XML 预算约束，单帧或累积 AXML 超出字节预算时返回 `resource_limit`。
+非 PCM 的 `audioTrack`、同一帧中多个 `transportTrackFormat` 且未指定接口、帧头元素上未定义的属性均返回 `unsupported`，带帧内行列位置。局部帧的块所在通道若被起点不同的多个对象使用，`rtime` 无法唯一确定，返回 `unsupported`（timeline）。`profileList` 不参与处理。帧文档与累积 AXML 分别受 `AdmReaderLimits` 的 XML 预算约束，单帧或累积 AXML 超出字节预算时返回 `resource_limit`。
 
 ### 验证范围
 
@@ -256,4 +281,4 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、Matrix、HOA、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
+allocentric 面板器、Matrix、HOA 近场补偿、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
