@@ -14,6 +14,7 @@ _AC4_ASF_MULTICHANNEL = 2
 _AC4_ASF_SEVEN_CHANNELS = 4
 _AC4_DIRECT_OBJECTS = 8
 _AC4_BIND_OAMD = 16
+_AC4_DIRECT_QMF = 4096
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
@@ -133,6 +134,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     'adaptive_core' delivers the downmix with its own OAMD on the same
     clock at all rates. Set qin_order=True to bind four or more full-band
     signals in matrix input order (ABI 1.73).
+    With direct_objects=True, add direct_qmf=True for the same QMF clock
+    as A-JOC, with or without separate OAMD (ABI 1.75).
     QMF processing can delay up to three AUs. Call finish() until
     ooa.END or use decode() to drain all remaining blocks.
     """
@@ -140,13 +143,15 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  multichannel: bool = False, seven_channels: bool = False,
                  direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
-                 qin_order: bool = False):
+                 qin_order: bool = False, direct_qmf: bool = False):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
-                            ("qin_order", qin_order)):
+                            ("qin_order", qin_order), ("direct_qmf", direct_qmf)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
+        if direct_qmf and not direct_objects:
+            raise ValueError("direct_qmf requires direct_objects")
         if qin_order and ajoc != "adaptive_core":
             raise ValueError("qin_order requires ajoc='adaptive_core'")
         feature = "ac4_asf"
@@ -172,6 +177,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
             if bind_oamd:
                 config.required_flags |= _AC4_BIND_OAMD
                 feature = "ac4_oamd"
+            if direct_qmf:
+                config.required_flags |= _AC4_DIRECT_QMF
+                feature = "ac4_direct_qmf"
         elif seven_channels:
             config.required_flags = _AC4_ASF_SEVEN_CHANNELS
             feature = "ac4_asf_seven_channels"

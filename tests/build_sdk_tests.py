@@ -569,7 +569,7 @@ with zipfile.ZipFile(inputs.part1) as a, zipfile.ZipFile(inputs.part2) as b:
             core = self.report("core")
             self.assertEqual(core["build_tree"], "reused")
             ajoc = ["ac4_ajoc_objects", "ac4_ajoc_wet", "ac4_ajoc_rates", "ac4_ajoc_adaptive",
-                    "ac4_ajoc_adaptive_core"]
+                    "ac4_ajoc_adaptive_core", "ac4_direct_qmf"]
             self.assertEqual(report["features"], [*core["features"], *ajoc])
             self.assertIn("-DOOA_AC4_AJOC_TABLES_DIR=", core["cmake_configure"])
             self.assertIn("-DOOA_ETSI_ISF_ARCHIVE=", core["cmake_configure"])
@@ -1466,13 +1466,17 @@ class PackageTests(unittest.TestCase):
         adaptive = [*rates, "ac4_ajoc_adaptive"]
         abi73 = {"major": 1, "minor": 73}
         adaptive_core = [*adaptive, "ac4_ajoc_adaptive_core"]
+        abi75 = {"major": 1, "minor": 75}
+        direct_qmf = [*adaptive_core, "ac4_direct_qmf"]
         sdk_package.check_ac4_asf({**metadata, "abi": abi67}, {})
         sdk_package.check_ac4_asf({**metadata, "abi": abi68, "features": rates}, {})
         sdk_package.check_ac4_asf({**metadata, "abi": abi71, "features": rates}, {})
         sdk_package.check_ac4_asf({**metadata, "abi": abi72, "features": adaptive}, {})
         sdk_package.check_ac4_asf({**metadata, "abi": abi73, "features": adaptive_core}, {})
+        sdk_package.check_ac4_asf({**metadata, "abi": abi75, "features": direct_qmf}, {})
         for changes in ({"abi": {"major": 1, "minor": 65}}, {"features": features[:-1]},
                         {"abi": abi67, "features": rates}, {"abi": abi68},
+                        {"abi": abi73, "features": direct_qmf}, {"abi": abi75, "features": adaptive_core},
                         {"abi": abi72, "features": adaptive_core}, {"abi": abi73, "features": adaptive},
                         {"abi": abi71, "features": adaptive}, {"abi": abi72, "features": rates},
                         {"abi": abi72, "features": [*features, "ac4_ajoc_adaptive"]},
@@ -1735,6 +1739,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["mpegh_fd_spread"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive_core"])
+        self.assertFalse(local["features"]["ac4_direct_qmf"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])

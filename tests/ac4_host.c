@@ -338,6 +338,128 @@ static void direct_objects(ooa_ac4_config config) {
     }
 }
 
+#if OOA_ABI_MINOR >= 75
+_Static_assert(OOA_CAP_AC4_DIRECT_QMF == 39 && OOA_AC4_DIRECT_QMF == 4096u,
+               "ABI 1.75 direct object QMF identifiers");
+
+static void direct_clock(ooa_ac4_config config) {
+    /* ac4_objects_cli.frame(2, seq, dialnorm=100+seq) with
+       timing(7, (seq, 1)), position(2, 12), position(3, 12).
+       X[1]=8, X[2]=-/+4 after M/S. Probe both signals at each update
+       using direct IMDCT sums, optional QMF analysis/synthesis and FIR. */
+    static const struct {
+        unsigned index, ticks, ahead, presentation;
+        uint8_t frame[42];
+        double imdct[4][2], qmf[4][2];
+    } vectors[] = {
+        {13, 10240, 1, 17,
+         {0xac, 0x40, 0x00, 0x25, 0x80, 0x03, 0x73, 0x10, 0x00, 0x02, 0x56, 0x94, 0xcc, 0x01,
+          0x80, 0x90, 0x18, 0x64, 0x04, 0x00, 0xce, 0x72, 0x02, 0x84, 0x64, 0xf2, 0x19, 0x93,
+          0xc0, 0x00, 0x10, 0x30, 0x61, 0x03, 0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20},
+         {{-0.000003855418, -0.000010895093}, {0.000911758572, 0.004040679429},
+          {0.000538670283, 0.003919156734}, {0.000171943684, 0.003756163875}},
+         {{-0.000054723849, -0.000006535301}, {-0.000836993102, -0.003870211774},
+          {-0.000374831667, -0.003604008816}, {0.000100388825, -0.003302465659}}},
+        {8, 4004, 2, 18,
+         {0xac, 0x40, 0x00, 0x26, 0x80, 0x06, 0x33, 0x10, 0x00, 0x00, 0x95, 0xa5, 0x19, 0x80,
+          0x30, 0x12, 0x03, 0x00, 0x64, 0x04, 0x00, 0xce, 0x72, 0x02, 0x84, 0x64, 0xf2, 0x19,
+          0x93, 0xc0, 0x00, 0x10, 0x38, 0x30, 0x81, 0xce, 0x01, 0x02, 0x9b, 0x00, 0x00, 0x20},
+         {{-0.000005515754, -0.000014281666}, {0.000674881852, 0.010215188972},
+          {-0.001626114370, 0.008727551501}, {-0.003699590317, 0.006540824962}},
+         {{0.000616980006, 0.000058757386}, {0.000210127598, -0.008706478995},
+          {0.003666153496, -0.006160215075}, {0.006968112786, -0.003362937295}}},
+        {11, 2002, 3, 18,
+         {0xac, 0x40, 0x00, 0x25, 0x80, 0x06, 0xf3, 0x10, 0x00, 0x01, 0x2b, 0x4a, 0x33, 0x00,
+          0x60, 0x24, 0x05, 0x80, 0x64, 0x04, 0x00, 0xce, 0x72, 0x02, 0x84, 0x64, 0xf2, 0x19,
+          0x93, 0xc0, 0x00, 0x0e, 0x30, 0x30, 0x87, 0x38, 0x04, 0x29, 0xb0, 0x00, 0x20},
+         {{-0.000012836913, -0.000029143297}, {-0.004099183298, 0.016721225258},
+          {-0.011314504599, 0.006603044549}, {-0.016779435672, -0.006789239828}},
+         {{0.002516159372, 0.000230385502}, {0.009156329707, -0.010714911406},
+          {0.020954808496, 0.000255627631}, {0.026877317508, 0.009693320554}}}
+    };
+    const int qmf = (config.required_flags & OOA_AC4_DIRECT_QMF) != 0;
+    const int bind = (config.required_flags & OOA_AC4_BIND_OAMD) != 0;
+    const unsigned skip = config.input_mode == OOA_ACCESS_UNIT ? 4 : 0;
+    const uint32_t minimum = bind ? END_FIELD(ooa_ac4_block, object_updates)
+                                  : END_FIELD(ooa_ac4_block, channel_mode);
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    for (unsigned i = 0; i < sizeof(vectors) / sizeof(*vectors); ++i) {
+        if (i) CHECK(api.ac4_reset(reader, epoch + i) == OOA_OK);
+        const unsigned index = vectors[i].index, ticks = vectors[i].ticks;
+        const unsigned ahead = qmf ? vectors[i].ahead : (index != 13);
+        const unsigned pres = vectors[i].presentation;
+        const double (*expected)[2] = qmf ? vectors[i].qmf : vectors[i].imdct;
+        const unsigned bytes = 4 + vectors[i].frame[3] - skip;
+        ooa_ac4_block b = {.struct_size = minimum - 1};
+        push(reader, vectors[i].frame + skip, bytes, &b, OOA_ABI_MISMATCH, 0);
+        b.struct_size = minimum;
+        for (unsigned n = 0; n < 4 + ahead; ++n) {
+            if (n < 4) {
+                uint8_t frame[sizeof(vectors[i].frame)];
+                memcpy(frame, vectors[i].frame, sizeof(frame));
+                frame[5] |= (uint8_t)(n << 4);
+                frame[pres] += (uint8_t)n;
+                frame[pres + 5] |= (uint8_t)(n << 3);
+                push(reader, frame + skip, bytes, &b, n < ahead ? OOA_NEED_INPUT : OOA_OK, bytes);
+                if (n < ahead) continue;
+            } else {
+                CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+            }
+            const unsigned au = n - ahead, offset = 7 + 32 * au;
+            CHECK(b.epoch == epoch + i && b.access_unit == au && b.sequence_counter == au);
+            CHECK(b.source_bytes == bytes && b.source_byte_offset == au * bytes);
+            CHECK(b.frame_rate_index == index && b.sample_rate == (index == 13 ? 44100u : 48000u));
+            CHECK(b.lookahead_access_units == ahead && b.start_sample == au * ticks / 5);
+            CHECK(b.frames == (au + 1) * ticks / 5 - au * ticks / 5 && b.input_dialnorm_dbfs == -25. - au / 4.);
+            CHECK(b.channel_mode == OOA_AC4_OBJECT_SIGNALS && b.channels == 2 && b.pcm);
+            if (bind) CHECK(b.object_update_count == 2 && b.object_updates);
+            else if (b.struct_size == sizeof(b)) CHECK(!b.object_update_count && !b.object_updates);
+            for (unsigned ch = 0; ch < 2; ++ch) {
+                CHECK(fabs(b.pcm[2 * offset + ch] - expected[au][ch]) < 5e-9);
+                if (!bind) continue;
+                const ooa_ac4_object_update* u = &b.object_updates[ch];
+                CHECK(u->signal_index == ch && u->sample_offset == offset && u->ramp_samples == 512);
+                CHECK(u->active && u->gain == 1 && fabs(u->x - (2. + ch) / 62) < 1e-12);
+            }
+            b.struct_size = sizeof(b);
+        }
+        CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    }
+    api.ac4_destroy(reader);
+}
+
+static void direct_qmf(ooa_ac4_config config, unsigned asf, unsigned enabled) {
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_DIRECT_QMF};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 75) {
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+        config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_DIRECT_QMF;
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.required_flags = OOA_AC4_DIRECT_QMF;
+    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    const uint32_t invalid[] = {
+        0, OOA_AC4_BIND_OAMD, OOA_AC4_ASF_MULTICHANNEL, OOA_AC4_AJOC_CORE,
+        OOA_AC4_AJOC_ADAPTIVE_CORE, OOA_AC4_DIRECT_OBJECTS | OOA_AC4_AJOC_RATES,
+        OOA_AC4_DIRECT_OBJECTS | OOA_AC4_AJOC_QIN_ORDER
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        config.required_flags = invalid[i] | OOA_AC4_DIRECT_QMF;
+        create(config, OOA_INVALID_ARGUMENT);
+    }
+    for (unsigned bind = 0; bind <= 1; ++bind) {
+        config.input_mode = bind ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
+        config.required_flags = OOA_AC4_DIRECT_OBJECTS | (bind ? OOA_AC4_BIND_OAMD : 0);
+        if (asf) direct_clock(config);
+        config.required_flags |= OOA_AC4_DIRECT_QMF;
+        if (enabled) direct_clock(config);
+        else create(config, OOA_UNSUPPORTED);
+    }
+}
+#endif
+
 static void ajoc_prefix(ooa_ac4_config config) {
     /* ac4_ajoc_cli.frame(3, 0, sample_offset=33). Six dry signals
        reconstructed from a 5.0 core, with one timed update per signal. */
@@ -667,6 +789,9 @@ static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     ooa_capability_info info = {.struct_size = sizeof(info)};
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported <= enabled);
     const unsigned objects = info.supported;
+#if OOA_ABI_MINOR >= 75
+    direct_qmf(config, enabled, objects);
+#endif
 #if OOA_ABI_MINOR >= 68
     if (api.abi_minor >= 68) ajoc_rates(config, objects);
 #endif

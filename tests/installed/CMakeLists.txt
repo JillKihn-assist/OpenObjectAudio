@@ -116,6 +116,10 @@ function(ooa_installed_pcm_host format enabled)
         if(OOA_EXPECT_AC4_AJOC)
             set(python_args --objects)
         endif()
+        if("ac4_direct_qmf" IN_LIST OOA_EXPECTED_FEATURES)
+            add_test(NAME ooa.installed_ac4_direct_qmf COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_direct_qmf.py" host "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+        endif()
         if("ac4_ajoc_adaptive_core" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_adaptive_core COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_adaptive_core.py" host "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
