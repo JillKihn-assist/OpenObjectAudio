@@ -52,6 +52,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.71 | `mpegh_fd_objects` |
 | 1.72 | `ac4_ajoc_adaptive` |
 | 1.73 | `ac4_ajoc_adaptive_core` |
+| 1.74 | `mpegh_fd_spread` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -195,13 +196,14 @@ with library.ac4_reader(ajoc="wet") as reader:
 
 ## MPEG-H LC 主节目
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。输出为主节目的声道或对象 PCM。HOA、交互控制与提示音混合另行处理。
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。输出为主节目的声道或对象 PCM。HOA、交互控制与提示音混合另行处理。
 
 | 创建选项 | 所需能力 | 接收范围 |
 | --- | --- | --- |
 | `bed=False, objects=False`（默认） | `mpegh_fd`，ABI 1.63 | CICP 2 的单个立体声对（CPE），输出顺序为 `("L", "R")` |
 | `bed=True` | `mpegh_fd_bed`，ABI 1.70 | 单个 CICP 声道组，元素可含单声道（SCE）、声道对（CPE）和低频效果声道（LFE）。两个 SCE 编码的立体声也使用此选项 |
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
+| `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
 
 两种输入模式都可选择 `bed=True` 或 `objects=True`，两项互斥。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1），例如 9.1.6 的 16 路信号。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
@@ -227,8 +229,9 @@ with library.mpegh_reader(bed=True) as reader:
 `mha1` 采用 `input_mode="access_unit"`。将 `mhaC` 记录内的 MPEG-H 配置载荷传给 `raw_config`，去掉盒头及配置记录的版本、级别、布局和长度字段。每次输入一个完整裸帧。读取器在创建时复制配置。
 
 ```python
-def decode_mha1(library, raw_config, samples, skip_aus=0, *, bed=False, objects=False):
-    with library.mpegh_reader(input_mode="access_unit", raw_config=raw_config, bed=bed, objects=objects) as reader:
+def decode_mha1(library, raw_config, samples, skip_aus=0, *, bed=False, objects=False, spread=False):
+    with library.mpegh_reader(input_mode="access_unit", raw_config=raw_config,
+                              bed=bed, objects=objects, spread=spread) as reader:
         yield from reader.decode(samples, preroll=skip_aus)
 ```
 
@@ -249,13 +252,13 @@ with library.mpegh_reader(bed=True) as reader, library.renderer("7.1.4", sample_
             print(audio.start_sample, len(audio.planes))
 ```
 
-对象场景按单位距离的极坐标端点计算扬声器增益。每段在最后一个采样点到达目标。原始半径保存在 `object_updates`，可由宿主单独处理。下例读取对象位置，并渲染到 7.1.4。
+对象场景按单位距离的极坐标端点计算扬声器增益。每段在最后一个采样点到达目标。原始半径保存在 `object_updates`，可由宿主单独处理。开启 `spread=True` 后，端点的 `spread` 元组按宽度、垂直角度和线性深度排列。`uniform_spread` 为 `True` 时只有第一项携带角度，为 `False` 时三项独立，关闭选项时为 `None`。`scene()` 自动投影扩散尺寸。下例读取位置和扩散并渲染到 7.1.4。
 
 ```python
-with library.mpegh_reader(objects=True) as reader, library.renderer("7.1.4", sample_rate=48000) as renderer:
+with library.mpegh_reader(objects=True, spread=True) as reader, library.renderer("7.1.4", sample_rate=48000) as renderer:
     for block in reader.decode(ooa.read_chunks("objects.mhas")):
         for update in block.object_updates:
-            print(update.signal_index, update.end_sample, update.last.azimuth, update.last.radius)
+            print(update.signal_index, update.end_sample, update.last.azimuth, update.last.radius, update.last.spread)
         scene = block.scene()
         if scene is not None:
             audio = renderer.process(scene)

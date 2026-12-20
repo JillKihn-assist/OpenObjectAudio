@@ -1,6 +1,6 @@
 # MPEG-H LC 主节目
 
-libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-主节目)从裸 MHAS 包或外置配置加原始帧输出交错的浮点 PCM，支持声道床、点对象及二者的组合。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
+libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-主节目)从裸 MHAS 包或外置配置加原始帧输出交错的浮点 PCM，支持声道床、对象及二者的组合。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
 
 ## 原生读取器
 
@@ -9,11 +9,12 @@ libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](
 ```sh
 ooa_streams decode mpegh-fd stereo.mhas stereo.f32le
 ooa_streams decode mpegh-oam objects.mhas signals.f32le
+ooa_streams decode mpegh-oam-spread spread.mhas wide.f32le
 ooa_streams decode mpegh-fd movie.mp4 original.f32le --coded-stream 1
 ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline movie
 ```
 
-- [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4。`mpegh-fd` 要求单个声道组继承参考布局或指定完全相同的扬声器序列。`mpegh-oam` 读取[含点对象的节目](#低延迟对象元数据)。首个音频元素前可声明 AudioPreRoll。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
+- [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4。`mpegh-fd` 要求单个声道组继承参考布局或指定完全相同的扬声器序列。`mpegh-oam` 读取[含点对象的节目](#低延迟对象元数据)，`mpegh-oam-spread` 还接收[对象扩散](#对象扩散)。首个音频元素前可声明 AudioPreRoll。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
 - [频域声道对](../../src/mpegh/cpe.cpp)可共用窗序列与窗形，也可[逐声道独立选窗](#左右声道独立选窗)。支持左右独立频带数，共窗时可应用全带和逐带 M/S。基础能力覆盖独立长正弦窗帧。[相依帧](#相依帧与随机进入)、[长短窗切换](#长短窗切换)、[KBD 窗与 TNS](#kbd-窗与-tns)分别查询对应能力。当前频域解码要求关闭预测立体声、LTPF、FDP、混叠对称和 FAC。纯声道模式还要求关闭接收端延迟补偿。
 - 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍叠加其合成尾部。随机进入时从带预卷的独立帧或更早的独立帧开始。`--preroll N` 在编码时间轴丢弃前 N 个主访问单元（AU）的输出。内嵌预卷只计入 `embedded_preroll_units`。
 - 默认 `coded` 按编码顺序输出。`--timeline movie` 校验每帧的累计时刻，按照编辑表播放，替代手动预卷。报告 `frames` 为每路输出长度，`access_units` 为贡献样本的主 AU 数。同一段重复使用只解码一次。
@@ -54,11 +55,31 @@ ABI 1.71 提供 `OOA_CAP_MPEGH_FD_OBJECTS`。C 宿主单独选用 `OOA_MPEGH_FD_
 | 半径 | 0 至 15 | 2^(q/3) / 2 |
 | 线性增益 | −64 至 63 | 10^((q−32)/40)，限制在 0.004 至 5.957 |
 
-字段换算参考 [Ittiam 的反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L674-L713)及 [Fraunhofer 的增益表](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L133-L171)。当前范围为零扩散、无动态优先级的点对象，屏幕相对位置、分片 OAM、交互混合和 HOA 另行验收。配置和帧载荷支持非字节对齐的起点，末尾只允许不足一字节的零填充。
+字段换算参考 [Ittiam 的反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L674-L713)及 [Fraunhofer 的增益表](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L133-L171)。基本对象模式接收均匀零扩散。动态优先级、屏幕相对位置、分片 OAM、交互混合和 HOA 另行验收。配置和帧载荷支持非字节对齐的起点，末尾只允许不足一字节的零填充。
 
 冷启动时第一个目标从起点保持到所在子帧末。预卷和连续解码沿用前一个目标。相邻有效目标之间的空位跨段插值，末尾空位保持最后的目标。此处采用 [Fraunhofer 的时序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L1596-L1671)，[Ittiam 的缺帧保持](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_decode_main.c#L1389-L1410)在内部空位可能产生不同轨迹。每段在最后一个采样点到达目标。整帧裁剪仍推进位置和合成历史。对象干声路径对 `receiverDelayCompensation` 两个取值使用同一时钟，混合组送往 [Ittiam 接收端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_init_config.c#L1486-L1493)时需设为 1。
 
 [自写码流](../../tests/fixtures/mpegh_oam.py)覆盖纯对象和混合组。[导出测试](../../tests/mpegh_oam.py)核对干声，[渲染测试](../../tests/mpegh_oam_render.py)按扬声器端点单独计算增益，核对 2、6、8、10、12 路 PCM。第三方编码器互通及商业渲染器输出仍待对照。
+
+## 对象扩散
+
+ABI 1.74 以 `OOA_CAP_MPEGH_FD_SPREAD` 单独报告扩散。C 创建标志为 `OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD`，Python 使用 `objects=True, spread=True`。文件工具选用 `mpegh-oam-spread`，仍写交错干声，摘要另报 `uniform_spread`。各时刻的尺寸由 C 和 Python 交付。
+
+| 端点分量 | 绝对码位数 | 差分位数上限 | 接收码值 q | 换算 |
+| --- | ---: | ---: | --- | --- |
+| W，水平半开角 | 7 | 8 | 0–120 | 1.5° × q |
+| H，垂直半开角 | 5 | 6 | 0–30 | 3° × q |
+| D，深度 | 4 | 5 | 0–15 | (2^(q/3) − 1) / 2 |
+
+均匀扩散只发送 W，端点中 H 和 D 为零。非均匀扩散逐对象发送 W、H、D。帧内编码中三项共享固定或公共属性标志。差分编码中三项分别选择是否改变，按有符号码更新。参考 [ISO/IEC 23008-9 §5.14](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=29)、[帧内字段](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L185-L289)与[反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L685-L703)。重建码超出表内范围时返回 `unsupported`。
+
+非均匀扩散的动态绝对刷新采用 [Fraunhofer 的 7、5、4 位顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L328-L345)。所查 [Ittiam 解码端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L435-L455)读取 7、5、5 位，[编码端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_oam_enc_ld.c#L490-L516)写出 7、7、7 位。末尾零填充可能掩盖宽度差异，读取器按单一语法解码。固定非零属性涉及绝对刷新时，沿用基本模式的限制。
+
+### 扬声器投影
+
+`block.scene()` 将扩散映射为 OOA 的 ADM 极坐标尺寸。均匀端点使用 `(2W, 2W, 0)`，非均匀端点使用 `(2W, 2H, D)`。对象中心沿用单位距离，编码半径另存。每个端点先按 [libear 的极坐标尺寸规则](https://github.com/ebu/libear/blob/2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15/src/object_based/polar_extent.cpp#L202-L213)计算各扬声器增益，再按原始 AU 的时间线插值。此投影使用 OOA 的渲染规则。MPEG-H 参考渲染器还需单独对照。
+
+[自写码流](../../tests/fixtures/mpegh_spread.py)在一个声床和两个对象中交错更新三项尺寸，覆盖连续帧、空子帧和复位。[验证](../../tests/mpegh_spread.py)对照交错干声、5.1.4 动态增益以及五种布局的单轴响应和总功率。
 
 ## 长短窗切换
 

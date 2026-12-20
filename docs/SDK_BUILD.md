@@ -89,12 +89,13 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 | 1.69 | `mpegh_fd_separate` | `OOA_CAP_MPEGH_FD_SEPARATE` | 两个声道可分别使用一次长变换或八次短变换 |
 | 1.70 | `mpegh_fd_bed` | `OOA_CAP_MPEGH_FD_BED` | 单个 CICP 扬声器组的单声道与多声道声床 |
 | 1.71 | `mpegh_fd_objects` | `OOA_CAP_MPEGH_FD_OBJECTS` | 一组带低延迟对象音频元数据（OAM）的动态点对象，组前可带一个声床 |
+| 1.74 | `mpegh_fd_spread` | `OOA_CAP_MPEGH_FD_SPREAD` | [均匀和非均匀对象扩散](formats/mpegh-main.md#对象扩散)及端点时序 |
 
 宿主查询上表各项时将 `ooa_capability_query.required_flags` 设为零。创建时，`ooa_mpegh_config.required_flags = 0` 保持立体声行为。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 
 读取纯声床时，先确认 `OOA_CAP_MPEGH_FD_BED` 可用，再将 `ooa_mpegh_config.required_flags` 设为 `OOA_MPEGH_FD_BED`。使用 ABI 1.70 的完整 `ooa_mpegh_block` 接收交错 PCM，按 `channels`、`cicp_layout`、`cicp_speakers` 和 `speaker_roles` 确定声道数、布局与顺序。
 
-读取对象时，以零标志查询 `OOA_CAP_MPEGH_FD_OBJECTS`。确认可用后，将 `ooa_mpegh_config.required_flags` 设为 `OOA_MPEGH_FD_OBJECTS`（值为 4）。纯对象节目和带声床的对象节目均单独使用这一标志。
+读取对象时，以零标志查询 `OOA_CAP_MPEGH_FD_OBJECTS`。确认可用后，将 `ooa_mpegh_config.required_flags` 设为 `OOA_MPEGH_FD_OBJECTS`（值为 4）。读取点对象时单独使用这一标志。接收扩散前查询 `OOA_CAP_MPEGH_FD_SPREAD`，在创建时加上 `OOA_MPEGH_FD_SPREAD`，并提供覆盖 `object_spreads` 的输出容量。
 
 对象模式下，`ooa_mpegh_block` 的容量须覆盖 ABI 1.71 的 `object_updates`。交错 PCM 的前 `channels - object_count` 路为声床，随后是各对象的干声。OAM 更新中的 `signal_index` 从零开始索引这组 PCM。要得到目标扬声器的混音，需另行渲染。详见 [MPEG-H 的 C 接口](HOST_API.md#mpeg-h-的-c-接口)。
 
