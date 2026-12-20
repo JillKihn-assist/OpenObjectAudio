@@ -730,6 +730,10 @@ class Library:
         """Whether ADM readers accept half-turn phase shifts and named matrix variables."""
         return self.abi >= (1, 58) and self.can_read_adm_matrix_dynamic()
 
+    def can_read_adm_matrix_fir(self) -> bool:
+        """Whether ADM file readers can approximate matrix phase shifts with an FIR filter."""
+        return self.abi >= (1, 59) and self.can_read_adm_matrix_controls()
+
     def can_read_adm_xml_gzip(self) -> bool:
         """Whether compressed BXML and SXML payloads can be read."""
         return self.abi >= (1, 51) and bool(
@@ -779,6 +783,7 @@ class Library:
                 "adm_matrix_chain": self.can_read_adm_matrix_chain(),
                 "adm_matrix_dynamic": self.can_read_adm_matrix_dynamic(),
                 "adm_matrix_controls": self.can_read_adm_matrix_controls(),
+                "adm_matrix_fir": self.can_read_adm_matrix_fir(),
                 "adm_xml_gzip": self.can_read_adm_xml_gzip(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "hoa_nfc": self.can_render_hoa_nfc(),
@@ -920,25 +925,29 @@ class Library:
 
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=(),
                    xml_carrier: str | None = None, transport_id: str | None = None,
-                   matrix_variables: Mapping[str, float | str] | None = None):
+                   matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary
         file). ABI 1.51 accepts xml_carrier="axml", "bxml" or "sxml" to select a
         specific metadata chunk. ABI 1.52 accepts transport_id to select an SXML
         mapping. ABI 1.58 accepts matrix_variables={} for half-turn phase shifts
-        or a mapping of names to values. See ooa.adm.AdmReader for units."""
+        or a mapping of names to values. ABI 1.59 adds matrix_fir=True for
+        approximate phase shifts. See ooa.adm.AdmReader for units."""
         from .adm import AdmReader
         return AdmReader(self, source, programme=programme, epoch=epoch, complementary_objects=complementary_objects,
-                         xml_carrier=xml_carrier, transport_id=transport_id, matrix_variables=matrix_variables)
+                         xml_carrier=xml_carrier, transport_id=transport_id, matrix_variables=matrix_variables,
+                         matrix_fir=matrix_fir)
 
     def adm_multi_reader(self, sources: Mapping[str, object], *, programme: str | None = None,
                          epoch: int = 0, complementary_objects=(),
-                         matrix_variables: Mapping[str, float | str] | None = None):
+                         matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False):
         """Open synchronised WAVE sources keyed by transport ID (ABI 1.53).
         The first source supplies SXML. Mapping order defines the global track numbers.
-        matrix_variables applies to the shared matrix across all sources (ABI 1.58)."""
+        matrix_variables (ABI 1.58) and matrix_fir (ABI 1.59) apply to the shared
+        matrix across all sources. See ooa.adm.AdmReader."""
         from .adm import AdmReader
         return AdmReader(self, sources, programme=programme, epoch=epoch,
-                         complementary_objects=complementary_objects, matrix_variables=matrix_variables, _multi=True)
+                         complementary_objects=complementary_objects, matrix_variables=matrix_variables,
+                         matrix_fir=matrix_fir, _multi=True)
 
     def adm_serial_reader(self, *, sample_rate: int, channels: int | None = None, programme: str | None = None,
                           transport_id: str | None = None, epoch: int = 0, transports: Mapping[str, int] | None = None,

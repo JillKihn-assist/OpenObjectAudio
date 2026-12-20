@@ -31,6 +31,7 @@ XML_CARRIER_FLAGS = {"axml": 2, "bxml": 4, "sxml": 8}
 SELECT_TRANSPORT = 16
 MULTI_TRANSPORT = 32
 MATRIX_CONTROLS = 64
+MATRIX_FIR = 128
 SERIAL_TYPES = ("header", "full", "intermediate", "divided", "all")
 SERIAL_REFERENCES = ("total", "local")
 SERIAL_CHANGES = ("added", "changed", "extended", "expired")
@@ -133,7 +134,7 @@ class MatrixTermView(C.Structure):
         ("physical_track_known", U32), ("physical_track", U32), ("chna_row_known", U32), ("chna_row", U32),
         ("transport_track", U32), ("gain", F64), ("delay_samples", U64),
         ("coefficient_gain", F64), ("start_coefficient_gain", F64), ("encoding", MatrixEncoding),
-        ("bus_index_known", U32), ("bus_index", U64)]
+        ("bus_index_known", U32), ("bus_index", U64), ("phase_degrees", F64)]
 
 
 class MatrixBusView(C.Structure):
@@ -205,8 +206,11 @@ class AdmMatrixTerm:
     reports the input delay and the coefficient endpoints before block gain.
     These three fields are None with ABI 1.54. For a flattened Encode/Decode
     path, delay_samples sums both stages and encoding holds their separate
-    values. A timed encoder supplies a zero-based bus_index into the binding's
-    matrix_buses. The term then describes the Decode stage alone.
+    values. Timed encoders and chains opened with matrix_fir=True use a
+    zero-based bus_index into the binding's matrix_buses. A term with
+    bus_index describes the Decode stage alone.
+    The signed gains include whole half-turns of phase. phase_degrees gives
+    the residual FIR angle in [-90, 90] degrees, zero before ABI 1.59.
     """
     channel_id: str
     track_uid: Optional[str]
@@ -220,6 +224,7 @@ class AdmMatrixTerm:
     start_coefficient_gain: Optional[float] = None
     encoding: Optional[AdmMatrixEncoding] = None
     bus_index: Optional[int] = None
+    phase_degrees: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -446,11 +451,15 @@ def _identifier(name: str, value: str) -> bytes:
     return value.encode("utf-8")
 
 
-def _matrix_controls(library, config, variables):
+def _matrix_controls(library, config, variables, *, matrix_fir=False):
+    if matrix_fir:
+        if not library.can_read_adm_matrix_fir():
+            raise CapabilityError("adm_matrix_fir")
+        config.required_flags |= MATRIX_FIR
+    elif variables is not None and not library.can_read_adm_matrix_controls():
+        raise CapabilityError("adm_matrix_controls")
     if variables is None:
         return
-    if not library.can_read_adm_matrix_controls():
-        raise CapabilityError("adm_matrix_controls")
     if not isinstance(variables, Mapping):
         raise TypeError("matrix_variables must be a mapping keyed by variable name")
     config.required_flags |= MATRIX_CONTROLS
@@ -505,14 +514,18 @@ class AdmReader:
     Set transport_id to select an SXML mapping from Library.adm_transports() (ABI 1.52).
     With ABI 1.58, matrix_variables={} enables phase in multiples of 180 degrees.
     Map case-sensitive names to linear gains, degrees or milliseconds for gainVar,
-    phaseVar or delayVar. Decimal strings preserve exact delays. None keeps the
-    original matrix behaviour.
+    phaseVar or delayVar. Decimal strings preserve exact delays.
+    With ABI 1.59, matrix_fir=True enables these controls and approximates
+    residual phase shifts with a centred Hilbert FIR. Positive angles advance
+    a cosine. The reader looks ahead while preserving timestamps and length.
+    Constant phases work with matrix_variables=None or {} in this mode.
+    Both controls are off by default.
     """
 
     def __init__(self, library, source, *, programme: Optional[str] = None, epoch: int = 0,
                  complementary_objects: Tuple[str, ...] = (), xml_carrier: Optional[str] = None,
                  transport_id: Optional[str] = None, matrix_variables: Mapping[str, float | str] | None = None,
-                 _multi: bool = False):
+                 matrix_fir: bool = False, _multi: bool = False):
         if _multi:
             if not library.can_read_adm_multi_transport():
                 raise CapabilityError("adm_multi_transport")
@@ -548,7 +561,7 @@ class AdmReader:
             library._entry("adm_complementary_group")
             config.complementary_object_count = len(chosen)
             config.complementary_objects = (C.c_char_p * len(chosen))(*chosen)
-        _matrix_controls(library, config, matrix_variables)
+        _matrix_controls(library, config, matrix_variables, matrix_fir=matrix_fir)
         self._handle = P()
         self._sources = []
         try:
@@ -690,7 +703,8 @@ def _matrix_term(term: MatrixTermView) -> AdmMatrixTerm:
         term.delay_samples if _has_field(term, "delay_samples") else None,
         term.coefficient_gain if _has_field(term, "coefficient_gain") else None,
         term.start_coefficient_gain if _has_field(term, "start_coefficient_gain") else None, encoding,
-        term.bus_index if _has_field(term, "bus_index") and term.bus_index_known else None)
+        term.bus_index if _has_field(term, "bus_index") and term.bus_index_known else None,
+        term.phase_degrees if _has_field(term, "phase_degrees") else 0.0)
 
 
 def _copy_metadata(lib, handle) -> AdmMetadata:

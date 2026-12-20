@@ -357,13 +357,13 @@ class WrapperTests(unittest.TestCase):
                 self.assertEqual(missing.exception.feature, "adm_matrix_controls")
 
     def test_adm_matrix_controls_across_readers(self):
+        from adm_matrix_controls import coefficient
         from fixtures import adm_matrix as mx
 
         if not self.library.can_read_adm_matrix_controls():
             self.skipTest("ADM matrix controls require ABI 1.58")
         scene = mx.document()
-        left, right = (scene.find(f"audioChannelFormat[@audioChannelFormatID='{channel}']"
-                                  f"/audioBlockFormat/matrix/coefficient[.='{mx.INPUTS[2]}']") for channel in mx.MATRIX)
+        left, right = (coefficient(scene, channel, mx.INPUTS[2]) for channel in mx.MATRIX)
         left.set("phase", "180")
         source = mx.wave(scene)
         with self.assertRaises(ooa.Error) as error:
@@ -414,6 +414,77 @@ class WrapperTests(unittest.TestCase):
         with self.assertRaises(ooa.Error) as error:
             self.library.adm_serial_reader(sample_rate=48000, channels=6, matrix_variables={"g": "1_0"})
         self.assertEqual(error.exception.status_name, "invalid_argument")
+
+    def test_adm_matrix_fir_capability_and_legacy(self):
+        from adm_matrix_controls import coefficient
+        from fixtures import adm_matrix as mx
+
+        enabled = self.library.abi >= (1, 59) and self.library.can_read_adm_matrix_controls()
+        self.assertEqual(self.library.can_read_adm_matrix_fir(), enabled)
+        self.assertEqual(self.library.capability_report()["adm_matrix_fir"], enabled)
+        if not self.library.can_read_adm_matrix():
+            return
+        with patch.object(self.library, "abi", min(self.library.abi, (1, 58))):
+            self.assertFalse(self.library.can_read_adm_matrix_fir())
+            for open_reader, source, variables in ((self.library.adm_reader, b"", None),
+                                                    (self.library.adm_multi_reader, {}, {"angle": 45})):
+                with self.assertRaises(ooa.CapabilityError) as missing:
+                    open_reader(source, matrix_fir=True, matrix_variables=variables)
+                self.assertEqual(missing.exception.feature, "adm_matrix_fir")
+        if not self.library.can_read_adm_matrix_controls():
+            return
+
+        # ABI 1.58 readers write the signed gain and leave the residual phase unwritten.
+        def legacy_view(kind):
+            view = ooa.sized(kind)
+            if kind is ooa.adm.MatrixTermView:
+                view.struct_size = kind.phase_degrees.offset
+                view.phase_degrees = 45
+            return view
+
+        scene = mx.document()
+        centre = coefficient(scene, mx.MATRIX[0], mx.INPUTS[2])
+        centre.set("phase", "180")
+        with patch.object(ooa.adm, "sized", legacy_view):
+            with self.library.adm_reader(mx.wave(scene), matrix_variables={}) as reader:
+                term = reader.metadata.bindings[0].matrix_terms[1]
+            self.assertEqual((term.gain, term.phase_degrees), (-.5, 0))
+            if enabled:
+                centre.set("phase", "45")
+                with self.assertRaises(ooa.Error) as error:
+                    self.library.adm_reader(mx.wave(scene), matrix_fir=True)
+                self.assertEqual((error.exception.operation, error.exception.status_name),
+                                 ("adm_matrix_term", "abi_mismatch"))
+
+    def test_adm_matrix_fir_file_and_multi(self):
+        from adm_matrix_controls import coefficient
+        from fixtures import adm_matrix as mx
+
+        if not self.library.can_read_adm_matrix_fir():
+            self.skipTest("ADM Matrix FIR requires ABI 1.59")
+        scene = mx.document()
+        centre = coefficient(scene, mx.MATRIX[0], mx.INPUTS[2])
+        centre.set("phase", "135")
+        source = mx.wave(scene)
+        with self.assertRaises(ooa.Error) as error:
+            self.library.adm_reader(source, matrix_variables={})
+        self.assertEqual(error.exception.status_name, "unsupported")
+        with self.library.adm_reader(source, matrix_fir=True) as reader:
+            left = reader.metadata.bindings[0]
+            pcm = reader.read().plane(left.signal_id)
+        term = left.matrix_terms[1]
+        self.assertEqual((term.gain, term.coefficient_gain, term.phase_degrees), (-.5, -.5, -45))
+        with self.library.adm_reader(source, xml_carrier="axml", matrix_fir=True, matrix_variables={}) as reader:
+            self.assertEqual(reader.metadata.bindings[0], left)
+            self.assertEqual(reader.read().plane(left.signal_id), pcm)
+
+        centre.attrib = dict(phaseVar="angle", gainVar="fold")
+        with self.library.adm_multi_reader(mx.split_scenes(scene), matrix_fir=True,
+                                           matrix_variables={"angle": "135", "fold": .5}) as reader:
+            binding = reader.metadata.bindings[0]
+            tap = binding.matrix_terms[1]
+            self.assertEqual((tap.transport_id, tap.gain, tap.phase_degrees), ("TP_0002", -.5, -45))
+            self.assertEqual(reader.read().plane(binding.signal_id), pcm)
 
     def test_truehd_table_matches_capabilities(self):
         # ABI 1.7 config through layout, fourth presentation. Check the raw

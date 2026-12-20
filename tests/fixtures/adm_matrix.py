@@ -153,10 +153,10 @@ def timed_expected():
     return tuple(rows)
 
 
-def _bw64(root, bits, tracks, rows, samples, metadata=None):
+def _bw64(root, bits, tracks, rows, samples, metadata=None, *, rate=48000):
     step = bits // 8
     stride = step * len(tracks)
-    fmt = struct.pack("<HHIIHH", 1, len(tracks), 48000, 48000 * stride, stride, bits)
+    fmt = struct.pack("<HHIIHH", 1, len(tracks), rate, rate * stride, stride, bits)
     chna = bytearray(struct.pack("<HH", len(tracks), len(rows)))
     for k in rows:
         uid = root.find(f"audioTrackUID[@UID='{UIDS[k]}']")
