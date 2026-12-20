@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read AC-4 through the Python package and the versioned host ABI."""
+import argparse
+import sys
+import unittest
+
+
+def protected(packet):
+    # Annex G. Divide the length field and payload followed by 16 zero bits.
+    remainder = int.from_bytes(packet[2:], 'big') << 16
+    while remainder.bit_length() > 16:
+        remainder ^= 0x18005 << (remainder.bit_length() - 17)
+    return b'\xac\x41' + packet[2:] + remainder.to_bytes(2, 'big')
+
+
+class Availability(unittest.TestCase):
+    def test_feature(self):
+        self.assertEqual(library.capabilities()['ac4_asf'], not args.disabled)
+        self.assertEqual(library.capability_report()['features']['ac4_asf'], not args.disabled)
+        if args.disabled:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                library.ac4_reader()
+            self.assertEqual(missing.exception.feature, 'ac4_asf')
+        else:
+            library.require('ac4_asf')
+
+
+class Ac4Host(unittest.TestCase):
+    def test_sync_frames(self):
+        tools = md.metadata(((1, 1),) + md.DRC_CONFIG + md.GAINSET, md.INDEPENDENT)
+        packets = [mono.frame(1019, 1, 44100, metadata=tools),
+                   protected(mono.frame(1020, -1, 44100, independent=False)), mono.frame(1, 0, 44100)]
+        stream = b''.join(packets)
+        with library.ac4_reader(epoch=2**64 - 1) as reader:
+            full = list(reader.decode([stream]))
+            reader.reset(epoch=reader.epoch)
+            self.assertEqual(list(reader.decode(stream[i:i+1] for i in range(len(stream)))), full)
+            reader.reset(epoch=reader.epoch)
+            remaining = memoryview(stream)
+            for packet, expected in zip(packets, full):
+                used, block = reader.push(remaining)
+                self.assertEqual((used, block), (len(packet), expected))
+                remaining = remaining[used:]
+            self.assertEqual(len(remaining), 0)
+            self.assertIs(reader.finish(), ooa.END)
+            reader.reset()
+            self.assertEqual(reader.epoch, 0)
+        reader.close()
+        with self.assertRaises(ooa.ClosedError):
+            reader.finish()
+
+        # Read all floats after destruction. The three spectra differ and overlap.
+        self.assertEqual([b.sequence_counter for b in full], [1019, 1020, 1])
+        self.assertEqual([b.independent for b in full], [True, False, True])
+        self.assertEqual([(b.drc_present, b.dialogue_present) for b in full],
+                         [(True, True), (False, False), (False, False)])
+        reference = mono.reference()
+        for i, block in enumerate(full):
+            self.assertEqual((block.epoch, block.access_unit, block.lookahead_access_units), (2**64 - 1, i, 0))
+            self.assertEqual((block.source_byte_offset, block.source_bytes),
+                             (sum(map(len, packets[:i])), len(packets[i])))
+            self.assertEqual((block.sample_rate, block.frame_rate_index, block.channels), (44100, 13, 1))
+            self.assertEqual((block.start_sample, block.frames, len(block.pcm)), (i * mono.N, mono.N, mono.N))
+            for j, value in enumerate(block.pcm):
+                self.assertAlmostEqual(value, reference[block.start_sample + j], delta=2e-8)
+
+    def test_raw_samples_lookahead_and_preroll(self):
+        # Five AUs at 30000/1001 fps. Change dialnorm every AU and attach
+        # a frame-aligned EMDF payload to the last, drained AU.
+        emdf = ((3, 5), (0, 5), (0b110, 3), (4, 5), (3, 2), (2, 8), (0, 1), (0x00ff, 16), (0, 5))
+        raw = []
+        for i in range(5):
+            info = md.metadata(emdf=emdf if i == 4 else ())
+            raw.append(rates.coded_frame(3, i, True, bytes([2 * (92 + i)]) + info[1:])[4:])
+        dsi = bits([(0, 10), (1, 1), (3, 4), (1, 9), (1, 1), (0, 31), (1, 5), (0, 6)])
+        data, offset = movie(raw, [8008] * 5, dsi=dsi, start=2**40 + 11)
+        with library.ac4_reader(input_mode='access_unit', epoch=17) as reader:
+            blocks = []
+            for i, unit in enumerate(raw):
+                used, block = reader.push(memoryview(data)[offset:offset + len(unit)])
+                self.assertEqual(used, len(unit))
+                offset += used
+                if i == 0:
+                    self.assertIsNone(block)
+                else:
+                    self.assertEqual(block.access_unit, i - 1)
+                    blocks.append(block)
+            blocks.append(reader.finish())
+            self.assertIs(reader.finish(), ooa.END)
+            self.assertIs(reader.finish(), ooa.END)
+            for n in (1, 4, 5):
+                reader.reset(epoch=17)
+                self.assertEqual(list(reader.decode(raw, preroll=n)), blocks[n:])
+
+        edges = [0, 1601, 3203, 4804, 6406, 8008]
+        window = rates.window(1536)
+        signals = [rates.reference(1536, k, gain, window) for k, gain in ((3, 128), (1, -64))]
+        for i, block in enumerate(blocks):
+            self.assertEqual((block.access_unit, block.sequence_counter, block.lookahead_access_units), (i, i, 1))
+            self.assertEqual((block.source_byte_offset, block.source_bytes), (sum(map(len, raw[:i])), len(raw[i])))
+            self.assertEqual((block.input_dialnorm_dbfs, block.emdf_payloads), (-(92 + i) / 4, int(i == 4)))
+            self.assertEqual((block.sample_rate, block.frame_rate_index, block.channels), (48000, 3, 2))
+            self.assertEqual((block.start_sample, block.frames), (edges[i], edges[i + 1] - edges[i]))
+            self.assertEqual(len(block.pcm), 2 * block.frames)
+            for j in (0, 1, 800, block.frames - 1):
+                for ch, signal in enumerate(signals):
+                    t = (edges[i] + j) * 960 / 1001
+                    target = rates.filtered_at(signal, t, 48000 * 960 / 1001)
+                    self.assertAlmostEqual(block.pcm[2 * j + ch], target, delta=5e-8)
+
+    def test_diagnostic_and_reset(self):
+        first, second = mono.frame(1, 1), protected(mono.frame(2, -1))
+        bad_crc = second[:-1] + bytes([second[-1] ^ 1])
+        with library.ac4_reader(epoch=28) as reader:
+            for suffix, status in ((bad_crc, 'corrupt'), (second[:-1], 'truncated')):
+                with self.assertRaises(ooa.Error) as failed:
+                    list(reader.decode([first + suffix]))
+                self.assertEqual(failed.exception.status_name, status)
+                d = failed.exception.diagnostic
+                self.assertEqual(d, reader.diagnostic())
+                self.assertEqual((d['stage'], d['epoch'], d['byte'], d['access_unit']),
+                                 ('framing', reader.epoch, len(first), 1))
+                with self.assertRaises(ooa.Error) as retry:
+                    reader.push(first)
+                self.assertEqual(retry.exception.diagnostic, d)
+                reader.reset()
+            # Reset while a chunk still contains a second AU.
+            pending = reader.decode([bytearray(first + second)])
+            prior = next(pending)
+            reader.reset()
+            self.assertEqual(list(pending), [])
+            block, = reader.decode([first])
+            self.assertEqual((block.epoch, block.access_unit, block.start_sample), (31, 0, 0))
+            self.assertEqual(block.pcm, prior.pcm)
+
+    def test_partial_input_and_ownership(self):
+        first, second = rates.coded_frame(3, 1, True), protected(rates.coded_frame(3, 2, True))
+        with library.ac4_reader() as reader:
+            self.assertEqual(reader.push(b''), (0, None))
+            self.assertEqual(reader.push(first[:-1]), (len(first) - 1, None))
+            self.assertEqual(reader.push(first[-1:] + second), (1, None))
+            used, leading = reader.push(second)
+            self.assertEqual(used, len(second))
+            last = reader.finish()
+            self.assertIs(reader.finish(), ooa.END)
+            reader.reset(epoch=0)
+            self.assertEqual(list(reader.decode([first + second], preroll=1)), [last])
+            reader.reset(epoch=0)
+            self.assertEqual(list(reader.decode([first, second])), [leading, last])
+            with self.assertRaises(ooa.Error) as ended:
+                reader.push(first)
+            self.assertEqual(ended.exception.status_name, 'invalid_state')
+
+    def test_rejected_input_and_suspended_chunks(self):
+        first, second = mono.frame(1, 1), protected(mono.frame(2, -1))
+        with library.ac4_reader(input_mode='access_unit') as raw:
+            with self.assertRaises(ooa.Error) as empty:
+                list(raw.decode([b'']))
+            self.assertEqual(empty.exception.status_name, 'invalid_argument')
+            used, expected = raw.push(first[4:])
+            self.assertEqual((used, expected.access_unit), (len(first) - 4, 0))
+        self.assertTrue(raw.closed)
+        with library.ac4_reader() as reader:
+            source = bytearray(first + second)
+            pending = reader.decode([source])
+            self.assertEqual(next(pending).pcm, expected.pcm)
+            source[:] = bytes(len(source))
+            pending.close()
+            trailing = reader.finish()
+            self.assertEqual((trailing.access_unit, trailing.source_byte_offset, trailing.source_bytes),
+                             (1, len(first), len(second)))
+            self.assertIs(reader.finish(), ooa.END)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('library')
+    parser.add_argument('python_dir')
+    parser.add_argument('--disabled', action='store_true')
+    args = parser.parse_args()
+    from python_wrapper_tests import preload_sanitizer
+    preload_sanitizer(args.library)
+    sys.path.insert(0, args.python_dir)
+    import ooa
+    if not args.disabled:
+        import ac4_metadata_cli as md
+        import ac4_mono_cli as mono
+        import ac4_rate_cli as rates
+        from ac4_mp4 import bits, movie
+    library = ooa.Library(args.library)
+    unittest.main(argv=sys.argv[:1], defaultTest='Availability' if args.disabled else None)

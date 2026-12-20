@@ -16,6 +16,7 @@ import sys
 from typing import TYPE_CHECKING, Iterable, Iterator, Mapping
 
 if TYPE_CHECKING:
+    from .ac4 import Ac4Reader
     from .adm import AdmTransport
     from .dts import UhdAdjustment
 
@@ -37,11 +38,11 @@ STAGES = ["input", "framing", "base", "carrier", "joc", "oamd", "reconstruction"
 FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "iamf_decode", "oar_render",
             "adm_read", "scene_binaural", "oamd_binaural", "oamd_prepare",
             "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
-            "dts_decode", "dts_fixed_heights", "dts_uhd_objects"]
+            "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "ac4_asf"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
-                 "dts_decode": 8, "dts_fixed_heights": 8, "dts_uhd_objects": 8}
+                 "dts_decode": 8, "dts_fixed_heights": 8, "dts_uhd_objects": 8, "ac4_asf": 61}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -247,7 +248,10 @@ TABLE = [
     ("adm_serial_write", (I32, P, P, U32, P, P), 60),
     ("adm_serial_write_multi", (I32, P, P, U32, U32, P, P), 60),
     ("adm_serial_pull", (I32, P, U32, P, P, P), 60),
-    ("adm_serial_finish", (I32, P, P), 60)]
+    ("adm_serial_finish", (I32, P, P), 60),
+    ("ac4_create", (I32, P, P), 61), ("ac4_destroy", (None, P), 61),
+    ("ac4_push", (I32, P, P, U32, P, P), 61), ("ac4_finish", (I32, P, P), 61),
+    ("ac4_reset", (I32, P, U64), 61), ("ac4_diagnostic", (I32, P, P), 61)]
 
 
 class Table(C.Structure):
@@ -859,6 +863,11 @@ class Library:
     def decoder(self, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1,
                 intent: str = "base", native: bool = False) -> "Decoder":
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
+
+    def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0) -> Ac4Reader:
+        """Read AC-4 Part 1 SIMPLE/ASF as mono or stereo PCM before gain processing (ABI 1.61)."""
+        from .ac4 import Ac4Reader
+        return Ac4Reader(self, input_mode=input_mode, epoch=epoch)
 
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",

@@ -580,6 +580,20 @@ Ac4Inspection inspect_ac4_frame(std::span<const std::uint8_t> bytes, bool at_end
     return {{Ac4Status::error, 0, 0, error}};
 }
 
+Ac4Inspection inspect_ac4_sample(std::span<const std::uint8_t> bytes) try {
+    BitReader bits(bytes);
+    Ac4Inspection result;
+    result.frame.raw_frame_bytes = result.frame.byte_count = bytes.size();
+    if (const auto error = read_toc_prefix(bits, result.frame); !error.empty())
+        return {{Ac4Status::error, 0, 0, error}};
+    Directory(bits, result).parse(bytes);
+    result.consumed_bytes = bytes.size();
+    result.status = Ac4Status::frame_ready;
+    return result;
+} catch (std::string_view error) {
+    return {{Ac4Status::error, 0, 0, error}};
+}
+
 Ac4Assembly Ac4Assembler::push(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
                                std::uint64_t frame_offset) try {
     const auto& frame = info.frame;

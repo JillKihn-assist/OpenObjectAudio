@@ -9,12 +9,12 @@ namespace ooa::ac4 {
 AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes) {
     const auto& frame = info.frame;
     if (rate_ && (rate_ != frame.sample_rate || index_ != frame.frame_rate_index))
-        return {"AC-4 sample rate or frame rate changed"};
+        return {"unsupported AC-4 sample rate or frame rate change"};
     if (frame.bitstream_version > 1 || info.programs.size() != 1)
-        return {"expected one AC-4 Part 1 presentation"};
+        return {"unsupported AC-4 presentation layout (requires one Part 1 presentation)"};
     const auto& program = info.programs.front();
     if (program.version || program.groups.size() != 1 || program.rate_factor != 1)
-        return {"expected one full-rate AC-4 Part 1 substream"};
+        return {"unsupported AC-4 substream layout (requires one full-rate Part 1 substream)"};
     if (program.md_compat == 5 || program.md_compat == 6)
         return {"reserved AC-4 Part 1 compatibility level"};
     // Part 1 presentations create one inline audio descriptor per group.
@@ -36,7 +36,7 @@ AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const
     const auto metadata = bytes.subspan(audio_end, sub.byte_offset + sub.byte_count - audio_end);
     const auto n = spectrum.lines[0].size();
     InputMetadata attributes;
-    if (rate_ && count != channels()) return {"AC-4 channel layout changed"};
+    if (rate_ && count != channels()) return {"unsupported AC-4 channel layout change"};
     try {
         attributes = read_metadata(metadata, count, group.content_classifier, static_cast<unsigned>(n),
                                    frame.iframe_global, config_);

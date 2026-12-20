@@ -75,7 +75,7 @@ python3 tests/isf_tables_tests.py /path/to/ts_10319002v010201p0.zip /tmp/ooa-isf
 
 ## TS 103 190-1 的 AC-4 ASF 码表
 
-[提取器](../../tools/extract_ac4_asf.py)从 [TS 103 190-1 V1.4.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf) 的[电子附件](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p0.zip)读取 17 本 Huffman 码书，按[固定摘要](ac4-asf-pinned.json)校验 ZIP、包内 C 文件和生成头 `ooa_ac4_asf.hpp`。附件和生成头留在本地构建目录。使用前核对附件权利声明和适用条件。
+[提取器](../../tools/extract_ac4_asf.py)从 [TS 103 190-1 V1.4.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf) 的[电子附件](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p0.zip)读取 18 本 Huffman 码书及表 C.10 的 256 个单精度噪声值，按[固定摘要](ac4-asf-pinned.json)校验 ZIP、包内 C 文件和生成头 `ooa_ac4_asf.hpp`。附件和生成头留在本地构建目录。使用前核对附件权利声明和适用条件。
 
 | 标准表号 | `roots` 下标 | 用途 | 码字数 |
 | --- | --- | --- | ---: |
@@ -83,14 +83,15 @@ python3 tests/isf_tables_tests.py /path/to/ts_10319002v010201p0.zip /tmp/ooa-isf
 | A.2 至 A.12 | 1 至 11 | ASF 频谱 | 1,241 |
 | A.58 至 A.61 | 12 至 15 | 对白增强，依次为 `DE_HCB_ABS_0`、`DE_HCB_DIFF_0`、`DE_HCB_ABS_1`、`DE_HCB_DIFF_1` | 277 |
 | A.62 | 16 | 动态范围控制 `DRC_HCB` | 255 |
+| A.13 | 17 | 频谱噪声填充 `ASF_HCB_SNF` | 22 |
 
 每个叶节点保存 `-1 - index`，其中 `index` 为附件中的原始索引。标准函数 `huff_decode_diff` 从索引中减去 `cb_off`，表 A.58 至 A.62 的偏移量依次为 0、31、30、60 和 127。元数据与音频处理范围见 [AC-4 解码说明](../../docs/formats/ac4.md)。
 
-本选项用于本地构建 `ooa_streams`。已有 12 本码书的构建可沿用原 ZIP，重新生成头文件和 `ooa-ac4-asf.json`，再将 `OOA_AC4_ASF_TABLES_DIR` 指向新目录。先按 [KISS FFT](../kissfft/README.md) 准备 131.2.0 双精度前缀。从源码树根目录运行以下命令，`OOA_AC4_ASF_ARCHIVE` 用于额外的逐码字对照。
+本选项用于本地构建 `libooa` 和 `ooa_streams`。旧版码表目录可沿用原 ZIP，重新生成头文件和 `ooa-ac4-asf.json`，再将 `OOA_AC4_ASF_TABLES_DIR` 指向新目录。先按 [KISS FFT](../kissfft/README.md) 准备 131.2.0 双精度前缀。从源码树根目录运行以下命令，`OOA_AC4_ASF_ARCHIVE` 用于额外的逐码字对照。
 
 ```sh
 archive=/path/to/ts_10319001v010401p0.zip
-tables="$PWD/build/ac4-tables-17"
+tables="$PWD/build/ac4-tables-18"
 python3 -B tools/extract_ac4_asf.py "$archive" "$tables"
 cmake -S . -B build/asf -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
   -DOOA_BUILD_STREAMS=ON -DOOA_KISSFFT_PREFIX=/tmp/ooa-kissfft \
@@ -100,4 +101,4 @@ cmake --build build/asf --target ooa_streams ooa_ac4_probe_tests ooa_ac4_asf_tes
 ctest --test-dir build/asf --output-on-failure -R '^ooa\.ac4_'
 ```
 
-[`tests/ac4_asf_tables.py`](../../tests/ac4_asf_tables.py) 直接编译固定附件的数组，将 1,894 个码字逐位输入生成树，核对解出的索引和消耗的位数。`stream-tools` 安装组件保留 `share/OOAStreams/ac4-asf/ooa-ac4-asf.json` 和 KISS FFT 许可。
+[`tests/ac4_asf_tables.py`](../../tests/ac4_asf_tables.py) 直接编译固定附件的数组，将 1,916 个码字逐位输入生成树，核对解出的索引和消耗的位数，另逐项比对 256 个噪声值。`stream-tools` 安装组件保留 `share/OOAStreams/ac4-asf/ooa-ac4-asf.json` 和 KISS FFT 许可。

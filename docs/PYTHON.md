@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 单声道与立体声 ASF 解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -40,6 +40,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.6 | `oamd_binaural`、`oamd_prepare` |
 | 1.7 | `truehd_decode`、`truehd_render`、`truehd_isf`、`truehd_binaural` |
 | 1.8 | `dts_decode`、`dts_fixed_heights`、`dts_uhd_objects` |
+| 1.61 | `ac4_asf` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -71,6 +72,41 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 `StreamConfig` 包含 config ID、确认的 epoch、采样率、原生节目 ID 与 `presentation_id`、扬声器身份（`Speaker` 的 role、名称、custom ID 与已知时的极坐标）、信号数、所在 AU 与字节位置、起始样本、延迟与尾长。
 
 `Frame` 的 `planes` 是每个信号一个 `array('f')`，顺序与配置中的扬声器顺序一致；`signal_ids`、`start_sample`（源样本时钟）、`epoch`、`codec_valid`（帧内有效区间，未知端为 `None`）、`access_unit`、`source_byte_offset` 与 `filter_tail` 一并给出。库交付的帧在复制后立即释放，因此 Python 侧数据完全自有：关闭会话或丢弃库对象后仍然有效。会话只保留当前配置用于标注后续帧；确认新配置或 reset 后，旧配置只由已交付的帧继续持有，长时间反复 reset 不会累积。
+
+## AC-4 单声道与立体声
+
+`library.ac4_reader(input_mode="byte_stream", epoch=0)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [Part 1 SIMPLE/ASF 音频子流](formats/ac4.md#单声道与立体声-asf-解码)。`library.capabilities()["ac4_asf"]` 单独报告这项能力。ABI 低于 1.61 或构建时关闭此项，查询返回 `False`，创建读取器会抛出 `ooa.CapabilityError`。
+
+```python
+with library.ac4_reader() as reader:
+    for block in reader.decode(ooa.read_chunks("track.ac4")):
+        print(block.start_sample, block.frames, block.sample_rate, block.pcm[:4])
+```
+
+默认模式接受任意分块的 AC40、AC41 同步帧。读取 MP4 时，由宿主从选定轨道按编码顺序取出样本。使用 `input_mode="access_unit"`，每次传入一个完整的 `raw_ac4_frame`，省去同步头和 CRC。下面的函数从独立帧开始解码，预卷第一个 AU。
+
+```python
+def decode_samples(library, samples):
+    with library.ac4_reader(input_mode="access_unit") as reader:
+        yield from reader.decode(samples, preroll=1)
+```
+
+`decode(chunks, preroll=N)` 完成分块重投与末帧排空。前 N 个 AU 参加重叠相加和滤波，迭代器从 `access_unit >= N` 的输出块开始交付，默认 N 为 0。预卷保留原始时钟，例如 48 kHz、帧率索引 3、序号从 0 开始的流，预卷一个 AU 后首个块的 `start_sample` 为 1,601。容器编辑和目标区间裁剪由宿主处理。
+
+`ooa.ac4.Ac4Block` 的 `pcm` 是 Python 自有的 float32 `array('f')`，重置或关闭读取器后仍可使用。单声道为中置 C，立体声按 L、R 交错。数组长度为 `frames * channels`。PCM 保持增益处理前的合成电平。动态范围控制、对白增强和对象渲染另行处理。
+
+| 字段 | 含义 |
+| --- | --- |
+| `epoch`、`access_unit`、`start_sample` | 当前时间线标识、从零开始的 AU 序号和每声道起始采样点 |
+| `source_byte_offset`、`source_bytes` | 该 AU 在输入字节序列里的起点和长度。同步帧计入帧头与 CRC，MP4 模式只累计传入的样本字节 |
+| `sample_rate`、`frames`、`channels` | 输出采样率、每声道采样点数和声道数 |
+| `frame_rate_index`、`sequence_counter`、`independent` | 码流帧率索引、传输序号和独立帧标志 |
+| `lookahead_access_units` | 索引 13 为 0，索引 0–12 重采样需前瞻一个 AU。交付延后，采样时钟保持原位 |
+| `input_dialnorm_dbfs`、`drc_present`、`dialogue_present`、`emdf_payloads` | 此输出 AU 的对白参考电平、动态范围与对白增强数据标志、内嵌 EMDF 载荷数 |
+
+手动输入时，`push(data)` 返回 `(consumed, block)`。按 `consumed` 前移并重投剩余字节。同步帧尚未收齐或重采样器等待下一帧时，`block` 为 `None`。暂停 `decode()` 后改用手动输入，读取器会先处理当前分块的剩余字节。此时若 `push()` 交付缓冲中的块，`consumed` 为 0，再次提交同一份新输入即可。输入结束后反复调用 `finish()`，取出剩余块，直到返回 `ooa.END`。
+
+同一 epoch 的采样率、帧率索引和声道布局固定。码流错误会抛出 `ooa.Error`，`diagnostic` 记录阶段、字节位置与 AU 序号。出错、跳转或换流后，调用 `reset(epoch=…)` 清空缓冲和滤波历史，从独立帧重新开始。省略 epoch 时按 uint64 递增，AU、字节和采样时钟从零计数。
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 
@@ -1170,6 +1206,8 @@ with library.decoder(intent="scene", native=True) as decoder:
 加载 ASan 构建的 libooa 时，Python 进程需要在启动时载入 sanitizer 运行时。Linux 上用 `LD_PRELOAD` 依次载入 libooa 依赖的 `libasan` 与 `libstdc++`；后者让 ASan 能解析 C++ 异常拦截，libooa 在部分路径内部抛出并捕获异常。宿主解释器自身的分配不计入泄漏检测。安装测试中的 `preload_sanitizer` 演示了这一步。
 
 ## 测试
+
+[AC-4 宿主测试](../tests/ac4_host.py)逐样本核对 44.1 kHz 单声道与直接余弦求和的结果，并用全流卷积抽查 48 kHz 立体声的重采样输出。测试覆盖 AC40/AC41 逐字节及整块输入、分片 MP4 样本、前瞻与预卷、末帧元数据、复制后的 PCM、CRC 和截断诊断、重置与关闭。使用 `--disabled` 检查旧库或关闭此项的构建。
 
 [安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。完整场景用 `c_api_room.ec3` 检验：`inspect` 意图的元素、更新与来源和 CLI `inspect` 逐帧相同，原生 OAMD 渲染（缺省与 `ooa-room-v1`）的 5.1.4 输出与 CLI `render` 写出的 WAVE 逐位相同。给出 `OOA_ADM_FIXTURE_DIR`（`ooa_adm_c_api_fixture` 写入的目录）时另测 ADM 读取：节目、长度、TrackUID、CHNA 行与对象路径；PCM 与 DirectSpeakers 字段；运动的精确分数时刻；seek、position、关闭后的帧与元数据；路径、bytes、memoryview 与文件对象读出相同的帧，文件对象不被关闭；节目缺席、XML 损坏与文件读取异常的诊断；同一 ADM 帧的 Python 副本（经 `frame_create` 重建）与原生帧渲染结果逐位相同，高度床各扬声器只在自己的输出声道出现，渲染器 epoch 不符时拒绝、reset 后恢复。
 

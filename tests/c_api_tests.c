@@ -91,6 +91,14 @@ static void test_prefix(void) {
                            offsetof(ooa_api_v1, adm_serial_pull) + sizeof(api.adm_serial_pull),
                            offsetof(ooa_api_v1, adm_serial_finish) + sizeof(api.adm_serial_finish),
 #endif
+#if OOA_ABI_MINOR >= 61
+                           offsetof(ooa_api_v1, ac4_create) + sizeof(api.ac4_create),
+                           offsetof(ooa_api_v1, ac4_destroy) + sizeof(api.ac4_destroy),
+                           offsetof(ooa_api_v1, ac4_push) + sizeof(api.ac4_push),
+                           offsetof(ooa_api_v1, ac4_finish) + sizeof(api.ac4_finish),
+                           offsetof(ooa_api_v1, ac4_reset) + sizeof(api.ac4_reset),
+                           offsetof(ooa_api_v1, ac4_diagnostic) + sizeof(api.ac4_diagnostic),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {

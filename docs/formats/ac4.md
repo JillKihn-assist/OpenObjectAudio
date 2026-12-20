@@ -79,7 +79,7 @@ TOC 前缀止于 `payload_base`，语法见 [TS 103 190-1 §4.2.3.1](https://www
 
 ## 单声道与立体声 ASF 解码
 
-`ooa_streams decode ac4-asf` 解码一个 Part 1 SIMPLE/ASF 音频子流。参见[本地码表构建说明](../../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。此选项只影响码流工具，C ABI 的解码器能力保持不变。
+`ooa_streams decode ac4-asf` 解码一个 Part 1 SIMPLE/ASF 音频子流。参见[本地码表构建说明](../../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。[C ABI 1.61](../HOST_API.md#ac-4-的-c-接口)、[Python](../PYTHON.md) 和码流工具共用同一解码器。
 
 ```sh
 ooa_streams decode ac4-asf track.ac4 output.f32le
@@ -102,6 +102,14 @@ ooa_streams decode ac4-asf movie.mp4 output.f32le --coded-stream 1 --preroll 1
 | 3 | 每两个频带共享 SAP 系数。对启用的频带，记两路频谱为 M、D，增益为 g，左声道为 (1+g)M+D，右声道为 (1−g)M−D |
 
 稀疏 SAP 在跳过频带对后，将下一频带对的预测起点置零。[V1.2.1 §5.3.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.02.01_60/ts_10319001v010201p.pdf#page=167)明确给出此赋值。[V1.4.1 §5.3.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=174)的伪码省略了这一步。
+
+### 频谱噪声填充
+
+[TS 103 190-1 §5.1.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=143)用已编码频带的平均功率作为噪声电平参考。按同组全部窗计算频带功率，首个非零频带也为其前面的空带提供参考。空带用 A.13 差分码字调整电平，转义值保留空带，并保持预测值和随机序列的位置。填充在左右声道矩阵运算前完成。
+
+OOA 按表 42 和 §4.3.6.6.1 将存在位置 1 解释为启用。每条频谱轨依据本帧序号重新初始化随机序列。[伪代码 57](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=172)的两处自增按照伪代码 24 的每 255 次取值跳转关系执行。[噪声填充测试](../../tests/ac4_snf_cli.py)直接从固定附件中的 C.10 表读取随机数，用独立索引和余弦和核对 PCM。商业码流的双轨噪声相关性待独立解码器核验。
+
+合成和重采样保留超过单位幅值的信号。实际输出超出 float32 可表示范围时中止解码，按发生溢出的音频区间报告源位置。由后续输入或排空触发的滤波错误归属于前一帧。
 
 ### 长短窗切换
 
@@ -142,6 +150,6 @@ ooa_streams decode ac4-asf movie.mp4 output.f32le --coded-stream 1 --preroll 1
 
 - 支持 AC40、带 CRC 的 AC41 同步帧及[普通和分片 MP4](ac4-mp4.md)。容器模式按编码顺序解码，保留编辑列表以外的样本，要求所选片段解码时间连续。单个输出文件保持采样率、帧率索引和声道布局固定。
 - 工具数据用于检查结构和统计输入。输出保持 IMDCT 级的数值尺度，播放前应核对电平。响度增益、动态范围处理、对白增强、控制延迟补偿及 EMDF 载荷语义另行验收。
-- 频谱噪声填充、SSF、A-SPX、高采样率扩展、QMF、多子流混音与对象渲染超出当前范围。
+- SSF、A-SPX、高采样率扩展、QMF、多子流混音与对象渲染超出当前范围。
 
 [单声道](../../tests/ac4_mono_cli.py)和[立体声](../../tests/ac4_stereo_cli.py)以自写正负谱线和独立余弦和逐点核对合成结果。[时钟测试](../../tests/ac4_rate_cli.py)另用全流直接卷积在各区间边界和内部取样，覆盖普通和分片 MP4、回绕、拼接和预卷。[滤波器测试](../../tests/ac4_resampler_tests.cpp)核对通带、混叠、冲激位置与声道隔离。商业节目和独立成品解码器对照待补。

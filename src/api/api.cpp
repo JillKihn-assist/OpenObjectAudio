@@ -81,6 +81,9 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #ifdef OOA_HAVE_DTS
     case OOA_CAP_DTS_FIXED_HEIGHTS:
 #endif
+#ifdef OOA_HAVE_AC4_ASF
+    case OOA_CAP_AC4_ASF:
+#endif
     case OOA_CAP_TRUEHD_DECODE:
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
     case OOA_CAP_TRUEHD_ISF:
@@ -152,7 +155,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_DTS_UHD_OBJECTS)
+        if (q.feature > OOA_CAP_AC4_ASF)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -294,7 +297,13 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          adm_serial_write,
                          adm_serial_write_multi,
                          adm_serial_pull,
-                         adm_serial_finish};
+                         adm_serial_finish,
+                         ac4_create,
+                         ac4_destroy,
+                         ac4_push,
+                         ac4_finish,
+                         ac4_reset,
+                         ac4_diagnostic};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

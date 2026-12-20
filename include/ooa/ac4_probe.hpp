@@ -89,6 +89,10 @@ struct Ac4Inspection : Ac4Result {
 [[nodiscard]] Ac4Inspection inspect_ac4_frame(std::span<const std::uint8_t> bytes,
                                               bool at_end = false);
 
+// One complete raw_ac4_frame, as stored in an MP4 sample. All byte offsets
+// refer to the first byte of the TOC, without a sync word or length prefix.
+[[nodiscard]] Ac4Inspection inspect_ac4_sample(std::span<const std::uint8_t> bytes);
+
 struct Ac4Fragment {
     unsigned sequence{};
     std::uint64_t frame_offset{}; // Supplied by the caller.

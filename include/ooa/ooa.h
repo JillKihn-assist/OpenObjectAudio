@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 60u
+#define OOA_ABI_MINOR 61u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -235,7 +235,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_IAMF_DECODE, OOA_CAP_OAR_RENDER, OOA_CAP_ADM_READ, OOA_CAP_SCENE_BINAURAL,
        OOA_CAP_OAMD_BINAURAL, OOA_CAP_OAMD_PREPARE,
        OOA_CAP_TRUEHD_DECODE, OOA_CAP_TRUEHD_RENDER, OOA_CAP_TRUEHD_ISF, OOA_CAP_TRUEHD_BINAURAL,
-       OOA_CAP_DTS_DECODE, OOA_CAP_DTS_FIXED_HEIGHTS, OOA_CAP_DTS_UHD_OBJECTS };
+       OOA_CAP_DTS_DECODE, OOA_CAP_DTS_FIXED_HEIGHTS, OOA_CAP_DTS_UHD_OBJECTS,
+       OOA_CAP_AC4_ASF };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1665,6 +1666,32 @@ typedef struct {
     uint32_t oamd_bytes, offset_known, sample_offset, uninterpreted_extra;
 } ooa_truehd_block;
 
+/* ABI 1.61. Optional Part 1 SIMPLE / ASF reader, pre-gain PCM.
+   OOA_ACCESS_UNIT accepts one raw_ac4_frame per push (one MP4 sample).
+   OOA_BYTE_STREAM accepts arbitrary chunks of AC40/AC41 sync frames.
+   A reader has one sample rate, frame rate and channel layout per epoch. */
+typedef struct ooa_ac4_reader ooa_ac4_reader;
+typedef struct {
+    uint32_t struct_size, required_flags, input_mode;
+    uint64_t epoch;
+} ooa_ac4_config;
+/* The reader owns pcm until its next push, finish, reset or destroy.
+   Mono is C. Stereo is interleaved L,R. frames counts samples per channel.
+   start_sample and access_unit count from zero after create/reset.
+   source_byte_offset counts input bytes, excluding any container headers.
+   Metadata belongs to this output AU, including after resampling. The
+   lookahead delays delivery and does not shift the output sample clock. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint64_t epoch, access_unit, source_byte_offset;
+    int64_t start_sample;
+    uint32_t sample_rate, frames, channels;
+    const float* pcm;
+    uint32_t source_bytes, frame_rate_index, sequence_counter, independent, lookahead_access_units;
+    double input_dialnorm_dbfs;
+    uint32_t drc_present, dialogue_present, emdf_payloads;
+} ooa_ac4_block;
+
 /* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.
    AUTO and COMPATIBILITY_BED return named DirectSpeakers.
    FIXED_HEIGHTS denotes the verified 48 kHz 7.1.4 presentation.
@@ -2338,6 +2365,18 @@ typedef struct {
     /* After supplying all PCM, finish once or repeatedly and pull until
        OOA_END. Call adm_serial_reset before starting a new stream. */
     ooa_status(OOA_CALL* adm_serial_finish)(ooa_adm_serial_reader*, ooa_adm_diagnostic*);
+    /* ABI 1.61. Push consumes at most one AU, or part of a sync frame.
+       Advance by *consumed on OOA_OK (one block) or OOA_NEED_INPUT (partial
+       input or resampler priming). Supply an output prefix through pcm.
+       Finish returns the last pending block, then OOA_END. Reset after a
+       stream error or before supplying a new stream after finish. */
+    ooa_status(OOA_CALL* ac4_create)(const ooa_ac4_config*, ooa_ac4_reader**);
+    void(OOA_CALL* ac4_destroy)(ooa_ac4_reader*);
+    ooa_status(OOA_CALL* ac4_push)(ooa_ac4_reader*, const uint8_t*, uint32_t count,
+                                   uint32_t* consumed, ooa_ac4_block*);
+    ooa_status(OOA_CALL* ac4_finish)(ooa_ac4_reader*, ooa_ac4_block*);
+    ooa_status(OOA_CALL* ac4_reset)(ooa_ac4_reader*, uint64_t epoch);
+    ooa_status(OOA_CALL* ac4_diagnostic)(const ooa_ac4_reader*, ooa_diagnostic*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

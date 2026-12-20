@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ooa/ooa.h>
+
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+#define END_FIELD(T, field) (offsetof(T, field) + sizeof(((T*)0)->field))
+
+static ooa_api_v1 api;
+static const uint64_t epoch = UINT64_C(0x10000002a);
+
+/* ac4_mono_cli.frame(17, 1, 44100) and a dependent frame with X[85] = -256. */
+static const uint8_t mono[][23] = {
+    {0xac, 0x40, 0x00, 0x13, 0x01, 0x13, 0x74, 0x00, 0x00, 0x83, 0x01, 0x60,
+     0x00, 0x0c, 0x28, 0x83, 0xc4, 0x0e, 0xc2, 0x00, 0xb8, 0x01, 0x00},
+    {0xac, 0x40, 0x00, 0x13, 0x01, 0x23, 0x54, 0x00, 0x00, 0x03, 0x01, 0x60,
+     0x00, 0x0c, 0x28, 0x83, 0xc4, 0x09, 0xc2, 0x00, 0xb8, 0x01, 0x00}
+};
+
+/* ac4_rate_cli.coded_frame(3, seq, True) with ac4_metadata_cli tools.
+   1019 carries a default DRC curve and hybrid stereo dialogue. Dependent
+   1020 carries one aligned EMDF payload, extended length and CRC (0x18005). */
+static const uint8_t stereo[] = {
+    0xac, 0x40, 0x00, 0x1b, 0x3f, 0xb4, 0xf4, 0x00, 0x02, 0x10, 0x60, 0x4c,
+    0x00, 0x10, 0x30, 0x41, 0x03, 0x20, 0x02, 0x04, 0xbe, 0x00, 0xb8, 0x1a,
+    0x20, 0x24, 0x73, 0x43, 0x40, 0x00, 0x24,
+    0xac, 0x41, 0xff, 0xff, 0x00, 0x00, 0x1d, 0x3f, 0xc4, 0xd4, 0x00, 0x02,
+    0x00, 0x60, 0x54, 0x00, 0x10, 0x30, 0x41, 0x03, 0x20, 0x02, 0x04, 0xbe,
+    0x00, 0xc2, 0x01, 0x08, 0xc1, 0x89, 0x82, 0x00, 0x3f, 0xee, 0xea, 0x80,
+    0x55, 0xe8
+};
+enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_second = second - 7 - 2 };
+enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
+
+static ooa_ac4_reader* create(ooa_ac4_config config, ooa_status expected) {
+    ooa_ac4_reader* reader = (ooa_ac4_reader*)1;
+    CHECK(api.ac4_create(&config, &reader) == expected);
+    CHECK((reader != NULL) == (expected == OOA_OK));
+    return reader;
+}
+
+static void push(ooa_ac4_reader* reader, const uint8_t* data, uint32_t size, ooa_ac4_block* b,
+                 ooa_status expected, uint32_t bytes) {
+    uint32_t used = UINT32_MAX;
+    ooa_status status = api.ac4_push(reader, data, size, &used, b);
+    if (status != expected || used != bytes) {
+        fprintf(stderr, "push(%u) returned %d and consumed %u, expected %d and %u\n",
+                size, status, used, expected, bytes);
+        exit(1);
+    }
+}
+
+static void guard(const ooa_ac4_block* b, size_t capacity) {
+    CHECK(b->struct_size == capacity);
+    for (size_t i = capacity; i < sizeof(*b); ++i) CHECK(((const unsigned char*)b)[i] == 0xa5);
+}
+
+static void check_stereo(const ooa_ac4_block* b, unsigned au, int raw, float* samples) {
+    CHECK(b->struct_size == sizeof(*b) && b->written_size >= END_FIELD(ooa_ac4_block, emdf_payloads));
+    CHECK(b->required_size == sizeof(*b) && b->epoch == (raw ? 0 : epoch));
+    CHECK(b->access_unit == au && b->start_sample == (au ? 1602 : 0));
+    CHECK(b->source_byte_offset == (au ? (raw ? raw_first : first) : 0));
+    CHECK(b->source_bytes == (raw ? (au ? raw_second : raw_first) : (au ? second : first)));
+    CHECK(b->sample_rate == 48000 && b->channels == 2 && b->frames == (au ? 1601u : 1602u));
+    CHECK(b->frame_rate_index == 3 && b->sequence_counter == 1019 + au && b->independent == !au);
+    CHECK(b->lookahead_access_units == 1 && b->input_dialnorm_dbfs == (au ? -24.25 : -23));
+    CHECK(b->drc_present == !au && b->dialogue_present == !au && b->emdf_payloads == au);
+
+    /* Direct IMDCT and convolution from ac4_rate_cli.reference/filtered_at.
+       L[3]=128, R[1]=-64. Truncate each input at 3072 before filtering.
+       Output m starts at source position (6406 + m) * 960/1001 - 4*1536. */
+    static const double expected[][3][2] = {
+        {{0.000034219849, 0.000017087980}, {-0.009180488908, 0.001974340927}, {-0.059115901124, -0.029502756486}},
+        {{-0.058656840191, -0.029388894785}, {-0.069268735681, 0.032377558046}, {-0.067210509962, -0.033484070123}}
+    };
+    const uint32_t probes[] = {0, 777, b->frames - 1};
+    CHECK(b->pcm);
+    for (unsigned i = 0; i < 3; ++i)
+        for (unsigned ch = 0; ch < 2; ++ch)
+            CHECK(fabs(b->pcm[2 * probes[i] + ch] - expected[au][i][ch]) < 5e-8);
+    const size_t length = 2 * b->frames * sizeof(float);
+    float* saved = samples + 2 * b->start_sample;
+    if (raw) memcpy(saved, b->pcm, length);
+    else CHECK(memcmp(saved, b->pcm, length) == 0);
+}
+
+static void delayed(ooa_ac4_reader* reader, int raw, float* samples) {
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    if (raw) {
+        push(reader, stereo + 4, raw_first, &b, OOA_NEED_INPUT, raw_first);
+        push(reader, NULL, raw_second, &b, OOA_INVALID_ARGUMENT, 0);
+        memset(&b, 0xa5, sizeof(b));
+        b.struct_size = through_pcm - 1;
+        push(reader, stereo + first + 7, raw_second, &b, OOA_ABI_MISMATCH, 0);
+        guard(&b, through_pcm - 1);
+        b.struct_size = sizeof(b);
+        push(reader, stereo + first + 7, raw_second, &b, OOA_OK, raw_second);
+    } else {
+        /* An oversized chunk stops at the first AU even during priming.
+           Split the second across its sync word, length, payload and CRC. */
+        push(reader, stereo, 2, &b, OOA_NEED_INPUT, 2);
+        push(reader, stereo + 2, sizeof(stereo) - 2, &b, OOA_NEED_INPUT, first - 2);
+        for (size_t i = first; i < sizeof(stereo); ++i)
+            push(reader, stereo + i, 1, &b, i + 1 == sizeof(stereo) ? OOA_OK : OOA_NEED_INPUT, 1);
+    }
+    check_stereo(&b, 0, raw, samples);
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = through_pcm - 1;
+    CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+    guard(&b, through_pcm - 1);
+    b.struct_size = sizeof(b);
+    CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+    check_stereo(&b, 1, raw, samples);
+    if (raw) push(reader, stereo + 4, raw_first, &b, OOA_INVALID_STATE, 0);
+    else push(reader, stereo, first, &b, OOA_INVALID_STATE, 0);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+}
+
+static void framing_error(ooa_ac4_reader* reader, ooa_status error) {
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    CHECK(api.ac4_reset(reader, epoch + 1) == OOA_OK);
+    push(reader, stereo, sizeof(stereo), &b, OOA_NEED_INPUT, first);
+    push(reader, stereo + first, second - 1, &b, OOA_NEED_INPUT, second - 1);
+    if (error == OOA_CORRUPT) {
+        const uint8_t wrong = stereo[sizeof(stereo) - 1] ^ 1;
+        push(reader, &wrong, 1, &b, OOA_CORRUPT, 0);
+    }
+    CHECK(api.ac4_finish(reader, &b) == error);
+    push(reader, stereo, first, &b, error, 0);
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == error && d.epoch == epoch + 1);
+    CHECK(d.stage == OOA_STAGE_FRAMING && d.message && d.message[0]);
+    CHECK(d.au_known && d.access_unit == 1 && d.byte_known && d.source_byte_offset == first);
+}
+
+enum overflow_point { transform, filter_on_push, filter_on_finish };
+
+static void pcm_overflow(ooa_ac4_reader* reader, enum overflow_point point) {
+    /* ac4_rate_cli.coded_frame(3, 0, False), followed by 16 separate 96-point
+       windows with nine bands each. Book 3 codes (0,0,0,+2) at scale 67,
+       then 70 SNF deltas of +4 and 73 escapes. Direct IMDCT peaks at
+       0.95287 * FLT_MAX. Convolution reaches 1.00461 * FLT_MAX at m=1508. */
+    uint8_t tone[] = {
+        0xac, 0x40, 0x00, 0x11, 0x00, 0x04, 0xf4, 0x00, 0x00, 0x20, 0xc0, 0x48,
+        0x00, 0x08, 0x20, 0x88, 0x19, 0x00, 0xb8, 0x01, 0x00
+    };
+    uint8_t rising[] = {
+        0xac, 0x40, 0x00, 0x81, 0x00, 0x14, 0xf4, 0x00, 0x00, 0x20, 0xc3, 0xc8, 0x00, 0xe8,
+        0x01, 0x20, 0x00, 0x0c, 0x07, 0x01, 0xc8, 0x72, 0x1c, 0x87, 0x21, 0xc8, 0x72, 0x1c,
+        0x87, 0x21, 0xc8, 0x72, 0x1c, 0x87, 0x21, 0xc8, 0x72, 0x1c, 0x83, 0x48, 0x71, 0xc7,
+        0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71,
+        0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c,
+        0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7,
+        0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x1c, 0x71, 0xc7, 0x33, 0x33, 0x33, 0x33, 0x33,
+        0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+        0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+        0x33, 0x33, 0x33, 0x30, 0xb8, 0x01, 0x00
+    };
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    CHECK(api.ac4_reset(reader, epoch) == OOA_OK);
+    push(reader, tone, sizeof(tone), &b, OOA_NEED_INPUT, sizeof(tone));
+    if (point == transform) {
+        rising[40] += 0x20; /* Scale 68 overflows in the current AU before resampling. */
+        push(reader, rising, sizeof(rising), &b, OOA_CORRUPT, 0);
+    } else {
+        push(reader, rising, sizeof(rising), &b, OOA_OK, sizeof(rising));
+        CHECK(b.access_unit == 0 && b.frames == 1601);
+        if (point == filter_on_push) {
+            tone[5] = 0x24; /* Sequence 2 supplies lookahead for AU 1. */
+            push(reader, tone, sizeof(tone), &b, OOA_CORRUPT, 0);
+        } else {
+            CHECK(api.ac4_finish(reader, &b) == OOA_CORRUPT);
+        }
+    }
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == OOA_CORRUPT);
+    CHECK(d.au_known && d.access_unit == 1 && d.byte_known && d.source_byte_offset == sizeof(tone));
+}
+
+static void immediate(ooa_ac4_reader* reader) {
+    /* Reset discards the partial frame and pending stereo block. The new
+       epoch uses 44.1 kHz mono and emits each AU immediately. */
+    CHECK(api.ac4_reset(reader, epoch + 2) == OOA_OK);
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == OOA_OK);
+    ooa_ac4_block b;
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = through_pcm;
+    push(reader, mono[0], sizeof(mono[0]), &b, OOA_OK, sizeof(mono[0]));
+    CHECK(b.written_size == through_pcm && b.required_size == sizeof(b));
+    guard(&b, through_pcm);
+    CHECK(b.epoch == epoch + 2 && !b.access_unit && !b.start_sample && !b.source_byte_offset);
+    CHECK(b.sample_rate == 44100 && b.frames == 2048 && b.channels == 1);
+    /* ac4_mono_cli.reference() samples across the overlap boundary. */
+    CHECK(b.pcm && fabs(b.pcm[2047] - 0.093990475926) < 2e-8);
+    b.struct_size = sizeof(b);
+    push(reader, mono[1], sizeof(mono[1]), &b, OOA_OK, sizeof(mono[1]));
+    CHECK(b.access_unit == 1 && b.source_byte_offset == sizeof(mono[0]) && b.start_sample == 2048);
+    CHECK(b.sequence_counter == 18 && !b.independent && !b.lookahead_access_units && b.frame_rate_index == 13);
+    CHECK(b.frames == 2048 && b.pcm && fabs(b.pcm[0] - 0.082487185697) < 2e-8);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    push(reader, mono[0], sizeof(mono[0]), &b, OOA_INVALID_STATE, 0);
+}
+
+int main(int argc, char** argv) {
+    CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
+    const unsigned enabled = argv[1][0] == '1';
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 61, sizeof(api), &api) == OOA_OK);
+    CHECK(api.abi_minor >= 61 && api.written_size >= END_FIELD(ooa_api_v1, ac4_diagnostic));
+    CHECK(api.ac4_create && api.ac4_destroy && api.ac4_push && api.ac4_finish && api.ac4_reset && api.ac4_diagnostic);
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_ASF};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.required_flags = 1;
+    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+
+    ooa_ac4_config config = {.struct_size = sizeof(config), .input_mode = OOA_BYTE_STREAM, .epoch = epoch};
+    if (!enabled) {
+        create(config, OOA_UNSUPPORTED);
+        return 0;
+    }
+    config.required_flags = 1;
+    create(config, OOA_UNSUPPORTED);
+    config.required_flags = 0;
+    config.input_mode = 2;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.input_mode = OOA_ACCESS_UNIT;
+    config.struct_size = END_FIELD(ooa_ac4_config, input_mode) - 1;
+    create(config, OOA_ABI_MISMATCH);
+    config.struct_size = END_FIELD(ooa_ac4_config, input_mode);
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    float samples[2 * (1602 + 1601)];
+    delayed(reader, 1, samples);
+    api.ac4_destroy(reader);
+
+    config.struct_size = sizeof(config);
+    config.input_mode = OOA_BYTE_STREAM;
+    reader = create(config, OOA_OK);
+    delayed(reader, 0, samples);
+    pcm_overflow(reader, transform);
+    pcm_overflow(reader, filter_on_push);
+    pcm_overflow(reader, filter_on_finish);
+    framing_error(reader, OOA_CORRUPT);
+    framing_error(reader, OOA_TRUNCATED);
+    immediate(reader);
+    api.ac4_destroy(reader);
+    return 0;
+}
