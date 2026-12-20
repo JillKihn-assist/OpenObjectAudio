@@ -827,6 +827,14 @@ with library.adm_reader("input.wav", matrix_variables=values) as reader:
     frame = reader.read(1024)
 ```
 
+`library.can_read_adm_matrix_fir()` 查询 ABI 1.59 的[文件矩阵相移](formats/adm-bw64.md#文件矩阵相移)。文件和多文件读取器可传 `matrix_fir=True`，常量相位可直接使用，`matrix_variables` 用于绑定变量。`term.phase_degrees` 返回已拆分极性后的余角，静态与时变双级链都通过 `binding.matrix_buses` 交付中间声道。
+
+```python
+with library.adm_reader("scene.wav", matrix_fir=True, matrix_variables={"ph": 37.25}) as reader:
+    reader.seek(48000)
+    frame = reader.read(1024)
+```
+
 `library.can_read_adm_matrix_dynamic()` 查询 ABI 1.57 的双级时序。若 `term.bus_index is not None`，用 `bus = binding.matrix_buses[term.bus_index]` 查找编码声道。`bus.channel_id` 给出身份，`bus.matrix_terms` 和 `bus.matrix_blocks` 给出编码输入与块时序。此时外层的 `term.delay_samples` 仅表示解码延迟。每份快照独立编号。
 
 `library.can_render_adm_allocentric()` 和 `library.can_render_adm_allocentric("scene_binaural")` 分别查询扬声器和双耳可用性。创建时传 `library.renderer("7.1.4", sample_rate=48000, adm_cartesian="allocentric")` 为 Cartesian 对象选用扬声器立方体。默认 `adm_cartesian="polar"` 保持原有转换。ABI 1.57 可用 `library.can_render_adm_allocentric_direct()` 或 `library.can_render_adm_allocentric_direct("scene_binaural")` 查询原生 DirectSpeakers。`adm_cartesian="direct"` 仅对 DirectSpeakers 生效，`"all"` 同时启用两项。`x_min` 到 `z_max` 六个可选边界以 `None` 表示省略。

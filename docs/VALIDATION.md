@@ -2,6 +2,59 @@
 
 本文定义格式能力的证明条件。验收记录应标明库版本、依赖版本、语料哈希、配置、参考实现、比较方法和未覆盖范围。表中的门槛是验收要求；实现状态由对应测试记录确认。
 
+## ABI 1.59 的相移和外部制作验证
+
+### 文件矩阵
+
+[单元与文件对照](../tests/adm_matrix_fir.py)用有限长度的独立卷积和稳态余弦，检查相位符号、整周取余、前后边界、双级滤波、预混轨、换块和跳转。限制读取回调只提供有效滤波区间，在 48 kHz 下首个输出允许读取 3,600 点输入，两级串联允许读取 7,199 点。下一块因前瞻数据不足而失败时，读取位置与 epoch 保持原值，恢复数据后重试结果与顺序读取逐位相同。
+
+[频响复验](../tools/verify_adm_phase.py)从实际读取器获取两路冲激响应，检查直流和奈奎斯特频率，并以 1/8 Hz 间隔测量 20 Hz 至奈奎斯特频率以下 20 Hz 的通带。8、32、44.1、48、88.2、96、192 kHz 的 +90° 与 −37.25° 共 14 组，峰值幅度误差小于 0.0031 dB，峰值相位误差小于 0.011°。这些是单级稳态响应，文件边界的瞬态与级联误差另计。
+
+```sh
+uv run --python 3.12 tools/verify_adm_phase.py --sdk /path/to/sdk
+```
+
+macOS arm64 的长文件对照另用双精度 SciPy 全长卷积。8 份 AXML 输入合计 428,100 帧，采样率为 44.1、48 和 96 kHz。另用 48 kHz 的 6 个不等长快照组成 48,000 帧单文件与双接口 SXML，编码和解码延迟最大分别为 9,888 和 6,954 点。共 1,133 块、144 次定位、2,107,556 次标量比较（含重复读取），最大绝对差小于 5.36×10⁻⁸。分块和跳转后的 float32 输出与顺序读取逐位一致。此处的相移参考为 [OOA 定义](formats/adm-bw64.md#文件矩阵相移)，EAR 的参考渲染范围排除相位控制。
+
+同一[复验脚本](../tools/verify_adm_phase.py)还用 NumPy 对六个不等长快照做整段频域卷积，逐级施加相移、采样延迟与系数渐变。单文件和双接口各定位 17 次，核对返回快照、时间与输出。两种配置的峰值绝对差均小于 1.45×10⁻⁸。
+
+### 动态对象制作
+
+[制作器](../tools/adm_interop/author.cpp)直接链接上游 libadm 和 libbw64，版本由 [CMake 配置](../tools/adm_interop/CMakeLists.txt)中的仓库锁定文件确定。制作器和 OOA 的解析器共享上游来源。原版 libadm 0.14 写出对象和轨道信息，两份分数时间文件由制作器补写 `audioFormatExtended` 的第 2 版版本属性。
+
+[对象验证工具](../tools/verify_adm_objects.py)读取三份 48 kHz、24 位、各 5,123 帧的 RIFF 文件。极坐标与 Cartesian 对象的物理轨序和 CHNA 行序相反，覆盖半采样边界、整块渐变、10 ms 跳变插值及立即切换。对齐 EAR 和 OOA 的实际扬声器坐标，同时保留 BS.2051 标称身份。六种布局共 18 组 EAR 对照，前方两个方向另有 12 组闭式对照，最大绝对差小于 1.10×10⁻⁸。合并下一节的 48 组输入输出，1.58 和 1.59 共比较 66 份渲染文件，5,454,174 个 PCM 值逐位一致。
+
+准备 Boost 1.92 和按 SHA-256 命名的 [SDK 依赖归档](SDK_BUILD.md)后运行以下命令。
+
+```sh
+cmake -S tools/adm_interop -B build/author -DMATERIALS=/path/to/archives -DCMAKE_BUILD_TYPE=Release
+cmake --build build/author --parallel
+uv run --python 3.12 tools/verify_adm_objects.py --author build/author/adm_objects_author --ooa /path/to/sdk/bin/ooa
+```
+
+### PSR 连续运动
+
+[基准工具](../tools/benchmark_psr.py)在 macOS arm64 上对比 1.58 与 1.59 的 Release SDK。5.1、7.1、5.1.4 和 7.1.4 的 84 组输出共 10,543,104 个 PCM 值，逐位一致。另用 [C++ 射线与分块对照](../tests/psr_extent_tests.cpp)检查三角形边界、跨半球交错及历史清空。
+
+以下为 7.1.4 单对象、354° × 354° 扩散的每采样点墙钟耗时。每次 8 块，每块 256 点，取五次中位数，含 Python 输出复制。交替轨迹的方位角相差 120°，两条轨迹同时移动。宽弧与球冠叠加的自由移动仍高于 48 kHz 下的单采样时间 20.83 µs。
+
+| 运动 | 1.58（µs） | 1.59（µs） |
+| --- | ---: | ---: |
+| 矩形自由移动 | 29.48 | 19.24 |
+| 弧与球冠水平移动 | 26.61 | 19.81 |
+| 弧与球冠自由移动 | 79.99 | 58.70 |
+| 每点切换轨迹 | 77.80 | 70.21 |
+| 每两点切换轨迹 | 80.02 | 68.47 |
+
+用完整构建的合成码流生成器运行 84 组对照，随后单独测量表中的五种运动。
+
+```sh
+mkdir -p build/psr-input
+build/ooa_dts_host_fixture build/psr-input --psr
+python3 tools/benchmark_psr.py --library sdk --reference previous-sdk --layout 5.1 7.1 5.1.4 7.1.4 --dts-dir build/psr-input
+python3 tools/benchmark_psr.py --library sdk --reference previous-sdk --layout 7.1.4 --case wide-rectangle horizontal wide-arc-cap alternating paired
+```
+
 ## ABI 1.58 的外部写入与控制验证
 
 [互通脚本](../tools/verify_adm_interop.py)使用 [EBU EAR 5bb17b4](https://github.com/ebu/ebu_adm_renderer/tree/5bb17b4278e8e67f24f90efb7a81a8aea7aed4f3) 制作 8 份 48 kHz、24 位的 BS.2076-2 BW64 文件。三份 Cartesian DirectSpeakers 使用不同时间表示，五份静态 Matrix 覆盖直接矩阵和两级链的原始、中间及预混输入。脚本用 EAR 和 `ooa` 独立渲染至 2.0、5.1、7.1、5.1.2 顶前、5.1.4、7.1.4，核对帧数、采样率、扬声器身份及各声道 PCM。首次运行由 uv 获取脚本指定的测试依赖。

@@ -99,7 +99,7 @@ OOA 依据 [BS.2076-3 §9.3](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-B
 | 常量 | 变量 | 处理 |
 | --- | --- | --- |
 | `gain` | `gainVar` | 变量给出有符号线性增益，负值翻转极性。`gainUnit` 仅用于常量 |
-| `phase` | `phaseVar` | 单位为度。180° 的偶数倍保持极性，奇数倍翻转极性。其他角度返回 `unsupported` |
+| `phase` | `phaseVar` | 单位为度。180° 的偶数倍保持极性，奇数倍翻转极性。其他角度可用[文件矩阵相移](#文件矩阵相移) |
 | `delay` | `delayVar` | 非负毫秒数，沿用[逐级延迟取整](#direct-matrix) |
 
 每个参数的常量和变量只能选其一。宿主在创建读取器时提供一组名称与十进制值，同一组绑定适用于所有快照和跳转。名称区分大小写，首尾不能有空白，首字符不能是正负号。XML 引用 `-g` 表示取变量 `g` 的相反数。缺少绑定返回 `unsupported`。读取器检查选中矩阵链的所有系数，按轨道形态仅执行需要的处理级。
@@ -113,6 +113,31 @@ ooa inspect input.wav --adm-matrix-controls
 ooa render input.wav --target 7.1.4 --adm-matrix-var g=0.5 --adm-matrix-var ph=180 --adm-matrix-var lag=0.03125 -o mix.wav
 ```
 
+## 文件矩阵相移
+
+ABI 1.59 的 `--adm-matrix-fir` 为可定位文件开启任意角度的相移近似，同时启用[矩阵变量和极性](#矩阵变量和极性)。适用于 AXML、BXML 及单文件和多文件 SXML。逐帧直播接口仍支持整半周极性处理。默认设置保持原有支持范围。
+
+```sh
+ooa inspect scene.wav --adm-matrix-fir
+ooa render scene.wav --adm-matrix-fir --adm-matrix-var ph=37.25 --target 7.1.4 -o mix.wav
+```
+
+这是 OOA 的文件处理规则。角度单位来自 [BS.2076-3 表 A1-16](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=23)。采用[解析信号](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.hilbert.html)的正频率约定，正角度把 `cos(ωt)` 移到 `cos(ωt + φ)`。按精确十进制数对整周取余，将极性并入本块的两个系数端点。例如 135° 表示负增益和 −45° 余角。`phase_degrees` 报告余角，CLI 在余角为零时省略该字段。
+
+对采样率 `Fs`，取偶数半径 `R = 2 ceil(3 Fs / 80)`。对每个正奇数 `k < R` 取对称 [Blackman 窗](https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.windows.blackman.html)。令 `d` 为该项的整数延迟，`m = n − d`，计算下式时角度换算成弧度。
+
+```text
+w[k] = 0.42 + 0.5 cos(πk/R) + 0.08 cos(2πk/R)
+q[m] = Σ 2 w[k] (x[m−k] − x[m+k]) / (πk)
+y[n] = c[n] (x[m] cos(φ) − q[m] sin(φ))
+```
+
+`m < 0` 时该项为零。每级输入在可读节目区间外按零延拓。每行累加各项后再施加行增益。相位与延迟在块首切换，增益按既有时间线插值。±90° 的同相分量精确为零。滤波接近直流与奈奎斯特频率时会衰减，节目边界会有瞬态，峰值可能高于输入。
+
+原始轨经过两级矩阵时保留独立的双精度中间总线，包括静态编码器。先按编码时刻计算总线，再按解码时刻对总线延迟和移相。已编码和已预混的轨道分别跳过已完成的处理级。快照切换时，预读使用未来样本所属的原始 XML，宿主仍取得当前输出的快照。
+
+48 kHz 时每级最多向前读 3,599 点。两级零延迟的首个输出样本最多需要 7,199 点输入。读取器在跳转后重建左右窗口，按节目时钟交付原长度，时间戳保持不变。`max_matrix_delay_bytes` 包含滤波系数、物理轨和中间总线的滚动窗口，预算不足时先缩短单次输出，连一个采样点都无法交付时返回 `limit_exceeded`。性能与误差见[验证记录](../VALIDATION.md#abi-159-的相移和外部制作验证)。
+
 ## 编码与解码矩阵链
 
 ABI 1.56 按 [BS.2127-1 §5.2.6](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en) 选择输入路径。解码 pack 声明输出 DirectSpeakers pack，编码 pack 声明输入 DirectSpeakers pack。两者可通过 `encodePackFormatIDRef`、`decodePackFormatIDRef` 或相互引用关联。输出声道身份由解码行指定，排列遵循输出 pack。
@@ -125,7 +150,7 @@ ABI 1.56 按 [BS.2127-1 §5.2.6](https://www.itu.int/rec/R-REC-BS.2127-1-202311-
 
 `audioObject` 显式选取解码 pack。缺少显式选择时，读取器可从 CHNA 和关联关系推断唯一解码器。候选多于一个时返回 `binding_unresolved`。每个解码器限一个编码器，两个 Matrix pack 均为平铺结构。仅在一端写出 pack 引用也能解析。
 
-编码器为静态时，原始输入按解码项顺序展开为实际源轨。每级单独把延迟换算成采样点，再相加。比如 48 kHz 下，两级各 0.03125 ms 时，每级 1.5 点取 1，合计 2 点。各级线性增益相乘，同一源轨经不同中间声道到达同一输出时保留每条路径。解码行和系数可分段插值，预混轨保持原值。[来源视图](../HOST_API.md#矩阵来源与近场参数)给出逐级参数和等效系数。
+在普通矩阵模式下，静态编码器的原始输入按解码项顺序展开为实际源轨。每级单独把延迟换算成采样点，再相加。比如 48 kHz 下，两级各 0.03125 ms 时，每级 1.5 点取 1，合计 2 点。各级线性增益相乘，同一源轨经不同中间声道到达同一输出时保留每条路径。解码行和系数可分段插值，预混轨保持原值。[来源视图](../HOST_API.md#矩阵来源与近场参数)给出逐级参数和等效系数。
 
 ABI 1.57 将分段编码作为 OOA 扩展。输入选择沿用 [BS.2127-1 §5.2.6](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en)，各级分别应用 [BS.2076-3 §9.3](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en) 的系数与块增益。每个中间声道是一条总线，有自己的块边界、延迟和插值。若解码项延迟为 `d`，输出采样 `n` 使用 `n` 时刻的解码增益乘以 `n-d` 时刻的总线值。该值采用 `n-d` 时刻的编码增益，读取再早一个编码延迟的输入。两级之间保留双精度；已经编码的输入直接进入解码级。
 
@@ -357,4 +382,4 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-非整半周相移、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
+实时输入的非整半周相移、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
