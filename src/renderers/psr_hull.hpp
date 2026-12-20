@@ -18,7 +18,8 @@ namespace ooa::detail::psr {
 #define OOA_PSR_INLINE [[clang::always_inline]]
 inline constexpr bool sparse_triangles = true;
 #if defined(__aarch64__) && defined(FP_FAST_FMA) && __has_builtin(__builtin_elementwise_fma) && \
-    __has_builtin(__builtin_elementwise_min) && __has_builtin(__builtin_elementwise_max) && __has_builtin(__builtin_reduce_and)
+    __has_builtin(__builtin_elementwise_min) && __has_builtin(__builtin_elementwise_max) && \
+    __has_builtin(__builtin_reduce_min) && __has_builtin(__builtin_reduce_max)
 #define OOA_PSR_PAIRED
 #endif
 #else
@@ -44,7 +45,6 @@ inline double minimum(double a, double b) noexcept { return std::min(a, b); }
 using Pair = double __attribute__((ext_vector_type(2)));
 inline Pair positive(Pair value) noexcept { return __builtin_elementwise_max(Pair{}, value); }
 inline Pair minimum(Pair a, Pair b) noexcept { return __builtin_elementwise_min(a, b); }
-inline bool both(auto mask) noexcept { return __builtin_reduce_and(mask) != 0; }
 #endif
 
 inline constexpr double h = std::numbers::sqrt2 / 2;
@@ -119,7 +119,7 @@ inline bool inside(const std::array<double, 3>& g) noexcept {
 
 #ifdef OOA_PSR_PAIRED
 inline bool inside(const std::array<Pair, 3>& g) noexcept {
-    return both(minimum(minimum(g[0], g[1]), g[2]) > interior);
+    return __builtin_reduce_min(minimum(minimum(g[0], g[1]), g[2])) > interior;
 }
 #endif
 

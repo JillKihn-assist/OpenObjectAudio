@@ -244,17 +244,18 @@ struct PairedSum : PowerSum<Pair> {
         const auto& arc = hull.arcs[hint->first];
         const auto project = [&](Vector r) { return __builtin_elementwise_fma(Pair(r.x), p.x, r.y * p.y); };
         const Pair l = project(arc.left), r = project(arc.right);
-        if (!both(minimum(l, r) > interior)) return false;
+        if (__builtin_reduce_min(minimum(l, r)) <= interior) return false;
         p.z = -p.z;
         const auto side = p.z <= l + r + epsilon;
-        if (!both(side) && !both(~side)) return false;
+        if (side[0] != side[1]) return false;
         const auto add = [&](auto gains) { integrate(gains, weight, [](unsigned k) { return k; }); };
         hint->second = hint->first;
-        if (both(side)) {
+        if (side[0]) {
             // Dispatch by arc so the two direct speakers and the nonzero
             // folded channels are known when the side solve is inlined.
             const auto per_arc = [&]<std::size_t... I>(std::index_sequence<I...>) {
-                ((hint->first == I ? add(hull.side(folds, hull.arcs[I], p.z, l, r)) : void()), ...);
+                const auto index = hint->first;
+                ((index == I ? add(hull.side(folds, hull.arcs[I], p.z, l, r)) : void()), ...);
             };
             OOA_PSR_INLINE per_arc(std::make_index_sequence<N>{});
         } else {
@@ -265,11 +266,11 @@ struct PairedSum : PowerSum<Pair> {
 
     OOA_PSR_INLINE void add(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
         constexpr bool seven = Layout == PsrLayout::surround_7_1_4;
-        if (p.z[0] > 0. && p.z[1] > 0.) {
+        if (__builtin_reduce_min(p.z) > 0.) {
             if constexpr (seven) {
                 if (add_face(upper74, p, weight, hint)) return;
             } else if (add_face(upper54, p, weight, hint)) return;
-        } else if (p.z[0] <= 0. && p.z[1] <= 0.) {
+        } else if (__builtin_reduce_max(p.z) <= 0.) {
             if constexpr (seven) {
                 if (lower(virtual7, folds7, p, weight, hint)) return;
             } else if (lower(virtual5, folds5, p, weight, hint)) return;
