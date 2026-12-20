@@ -1329,19 +1329,23 @@ class DtsCliTests(unittest.TestCase):
                     self.assertLess(max(map(abs, plane)), 1e-7)
 
     def test_uhd_point_panner_scope_and_abi(self):
-        option = ("--dts-panner", "psr-5.1")
-        output = ("--target", "5.1", "-o", self.wav)
-        self.invoke("inspect", self.objects, *option, code=2)
-        self.invoke("decode", self.objects, "--scene", "-o", self.wav, *option, code=2)
-        self.invoke("render", self.objects, *output, "--dts-panner", "unknown", code=2)
-        self.invoke("render", self.objects, *output, "--dts-native-objects", *option, code=2)
-        self.invoke("render", Path(__file__).with_name("c_api_room.ec3"), *output, *option, code=2)
-        for layout in ("2.0", "5.1.2", "7.1", "binaural"):
-            self.invoke("render", self.objects, "--target", layout, "-o", self.wav, *option, code=2)
-        if not (self.caps["psr_5_1"] and self.features["dts_uhd_objects"]):
-            refused = self.invoke("render", self.objects, *output, *option, code=1)
-            if self.features["dts_uhd_objects"] and self.caps["abi_minor"] < 54:
-                self.assertIn("ABI 1.54", refused.stderr)
+        self.invoke("render", self.objects, "--target", "5.1", "-o", self.wav, "--dts-panner", "unknown", code=2)
+        layouts = ("2.0", "5.1", "5.1.2", "5.1.2-top-front", "5.1.4", "7.1", "7.1.2", "7.1.4", "9.1.6", "binaural")
+        uhd_render = self.features["dts_uhd_objects"] and self.features["scene_render"]
+        for name, minor, targets in (("psr-5.1", 54, ("5.1",)), ("psr-auto", 55, ("7.1", "5.1.4", "7.1.4"))):
+            option = ("--dts-panner", name)
+            output = ("--target", targets[0], "-o", self.wav)
+            self.invoke("inspect", self.objects, *option, code=2)
+            self.invoke("decode", self.objects, "--scene", "-o", self.wav, *option, code=2)
+            self.invoke("render", self.objects, *output, "--dts-native-objects", *option, code=2)
+            self.invoke("render", Path(__file__).with_name("c_api_room.ec3"), *output, *option, code=2)
+            for layout in layouts:
+                if layout not in targets:
+                    self.invoke("render", self.objects, "--target", layout, "-o", self.wav, *option, code=2)
+            if not uhd_render or self.caps["abi_minor"] < minor:
+                refused = self.invoke("render", self.objects, *output, *option, code=1)
+                if self.features["dts_uhd_objects"] and self.caps["abi_minor"] < minor:
+                    self.assertIn(f"ABI 1.{minor}", refused.stderr)
         self.assertFalse(self.wav.exists() or self.sidecar.exists())
 
     def test_uhd_point_panner_is_opt_in_and_leaves_beds_and_hoa_unchanged(self):
@@ -1358,23 +1362,30 @@ class DtsCliTests(unittest.TestCase):
         self.assertGreater(ear[4][0], .05)
         self.assertAlmostEqual(psr[0][0], 9000 / 32768, delta=1e-7)
         self.assertLess(max(abs(plane[0]) for plane in psr[1:]), 1e-7)
-        for name, args in (("bed", ("--dts-bed-order", "mask")), ("hoa", ())):
-            path = self.work / f"{name}.dtsuhd"
-            _, _, reference = self.render(path, "5.1", *args)
-            _, _, actual = self.render(path, "5.1", *args, *option)
-            self.assertEqual(actual, reference)
+        for target in ("5.1", "7.1", "5.1.4", "7.1.4"):
+            if target != "5.1" and not self.caps["psr_auto"]:
+                continue
+            panner = "psr-5.1" if target == "5.1" else "psr-auto"
+            for name, args in (("bed", ("--dts-bed-order", "mask", "--adapt-bed")), ("hoa", ())):
+                path = self.work / f"{name}.dtsuhd"
+                _, _, reference = self.render(path, target, *args)
+                _, _, actual = self.render(path, target, *args, "--dts-panner", panner)
+                self.assertEqual(actual, reference)
 
     def test_uhd_psr_rejects_spread_and_near_points_without_fallback(self):
         if not (self.caps["psr_5_1"] and self.features["dts_uhd_objects"]):
             self.skipTest("requires PSR 5.1 rendering and DTS-UHD")
-        for name in ("enhanced-width", "geometry-radial"):
-            path = self.work / f"{name}.dtsuhd"
-            self.render(path, "5.1")
-            previous = self.wav.read_bytes(), self.sidecar.read_bytes()
-            refused = self.invoke("render", path, "--target", "5.1", "--dts-panner", "psr-5.1",
-                                  "--overwrite", "-o", self.wav, code=1)
-            self.assertEqual(json.loads(refused.stderr.splitlines()[0])["status"], -4)
-            self.assertEqual((self.wav.read_bytes(), self.sidecar.read_bytes()), previous)
+        for target, panner in (("5.1", "psr-5.1"), ("7.1.4", "psr-auto")):
+            if panner == "psr-auto" and not self.caps["psr_auto"]:
+                continue
+            for name in ("enhanced-width", "geometry-radial"):
+                path = self.work / f"{name}.dtsuhd"
+                self.render(path, target)
+                previous = self.wav.read_bytes(), self.sidecar.read_bytes()
+                refused = self.invoke("render", path, "--target", target, "--dts-panner", panner,
+                                      "--overwrite", "-o", self.wav, code=1)
+                self.assertEqual(json.loads(refused.stderr.splitlines()[0])["status"], -4)
+                self.assertEqual((self.wav.read_bytes(), self.sidecar.read_bytes()), previous)
 
     def test_uhd_playback_options_and_abi(self):
         uhd = self.caps["abi_minor"] >= 38 and self.features["dts_uhd_objects"]

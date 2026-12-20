@@ -38,6 +38,9 @@ namespace po = boost::program_options;
 using json::object;
 using json::value;
 
+constexpr DtsPanner psr_5_1{"psr-5.1", OOA_RENDER_PSR_5_1, 54};
+constexpr DtsPanner psr_auto{"psr-auto", OOA_RENDER_PSR_AUTO, 55};
+
 constexpr DtsHdProfile hd_mode1{"dts-hd-mode1", "dts_hd_mode1_v1", "DTS-HD Mode 1 v1", 13,
                                  OOA_DTS_MODE1_SCENE, OOA_DTS_HD_MODE1_V1};
 constexpr DtsHdProfile hd_objects{"dts-hd-objects", "dts_hd_objects_v1", "DTS-HD Objects v1", 14,
@@ -150,7 +153,8 @@ void usage() {
                  "DTS-UHD render: --dts-screen none|WIDTH,ASPECT[,AZ,EL] sets the playback screen for linked points.\n"
                  "WIDTH is the horizontal angle in degrees, ASPECT is width/height. The centre defaults to 0,0\n"
                  "(degrees, left/up positive). The default screen spans 58 degrees at aspect 1.78.\n"
-                 "--dts-panner psr-5.1 selects PSR direction gains for DTS-UHD physical points on --target 5.1.\n"
+                 "DTS-UHD render: --dts-panner psr-5.1 selects PSR direction gains on --target 5.1.\n"
+                 "Use --dts-panner psr-auto for physical points on --target 7.1, 5.1.4 or 7.1.4.\n"
                  "PSR requires zero spread and a point radius of at least 1. EAR remains the default.\n"
                  "Beds and HOA keep their usual rendering.\n"
                  "DTS-UHD render: --dts-target-loudness DB (-40 to 0) and --dts-drc low|medium|high opt into\n"
@@ -375,15 +379,20 @@ Options parse(int argc, char **argv) {
     if (o.dts.playback_enabled() && vars.count("dts-object"))
         throw po::error("--dts-target-loudness and --dts-drc require a complete presentation without --dts-object");
     if (vars.count("dts-panner")) {
-        if (vars["dts-panner"].as<std::string>() != "psr-5.1")
-            throw po::error("--dts-panner expects psr-5.1");
-        if (o.target != "5.1") throw po::error("--dts-panner psr-5.1 requires --target 5.1");
-        o.dts.psr_5_1 = true;
+        const auto &name = vars["dts-panner"].as<std::string>();
+        if (name == psr_5_1.name) {
+            if (o.target != "5.1") throw po::error("--dts-panner psr-5.1 requires --target 5.1");
+            o.dts.panner = &psr_5_1;
+        } else if (name == psr_auto.name) {
+            if (o.target != "7.1" && o.target != "5.1.4" && o.target != "7.1.4")
+                throw po::error("--dts-panner psr-auto requires --target 7.1, 5.1.4 or 7.1.4");
+            o.dts.panner = &psr_auto;
+        } else throw po::error("--dts-panner expects psr-5.1 or psr-auto");
     }
     o.dts_scene = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
                   vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-bed-order") ||
                   vars.count("dts-scale") || vars.count("dts-screen") || vars.count("dts-adjust") ||
-                  o.dts.psr_5_1 || o.dts.playback_enabled();
+                  o.dts.panner || o.dts.playback_enabled();
     if (vars.count("dts-screen"))
         parse_dts_screen(vars["dts-screen"].as<std::string>(), o.dts);
     for (const auto &profile : dts_hd_profiles) {
@@ -1001,10 +1010,12 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
-                     {"psr_5_1", api.abi_minor >= 54 && features.at("scene_render").as_bool()},
+                     {"psr_5_1", api.abi_minor >= psr_5_1.abi_minor && features.at("scene_render").as_bool()},
+                     {"psr_auto", api.abi_minor >= psr_auto.abi_minor && features.at("scene_render").as_bool()},
                      {"hoa_nfc", api.abi_minor >= 54 && features.at("scene_render").as_bool()},
                      {"hoa_nfc_binaural", api.abi_minor >= 54 && features.at("scene_binaural").as_bool()},
                      {"adm_matrix", has_adm_matrix(api) && features.at("adm_read").as_bool()},
+                     {"adm_matrix_timing", has_adm_matrix_timing(api) && features.at("adm_read").as_bool()},
                      {"adm_sxml", api.abi_minor >= 51 && features.at("adm_read").as_bool()},
                      {"adm_transports", has_adm_transports(api) && features.at("adm_read").as_bool()},
                      {"adm_multi_transport", has_adm_multi_transport(api) && features.at("adm_read").as_bool()},
@@ -1649,8 +1660,9 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
             throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
         if (!supports(api, OOA_CAP_DTS_UHD_OBJECTS))
             throw std::runtime_error("this libooa has no DTS-UHD XLL scene decoder (OOA_BUILD_STREAMS=ON)");
-        if (options.dts.psr_5_1 && api.abi_minor < 54)
-            throw std::runtime_error("--dts-panner psr-5.1 requires libooa ABI 1.54");
+        if (const auto *panner = options.dts.panner; panner && api.abi_minor < panner->abi_minor)
+            throw std::runtime_error(std::string("--dts-panner ") + panner->name + " requires libooa ABI 1." +
+                                     std::to_string(panner->abi_minor));
         if (options.dts.playback_enabled() && api.abi_minor < 38)
             throw std::runtime_error("--dts-target-loudness and --dts-drc require libooa ABI 1.38");
         if (!options.dts.adjustments.empty() && api.abi_minor < 36)
@@ -1714,7 +1726,7 @@ std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
     if (options.dts.hd || is_dts_uhd(options.input)) return run_dts_scene(api, options);
     if (!options.dts_scene && is_iamf(options.input)) return run_iamf(options);
     const auto movie = dts_movie(options.input);
-    if (options.dts.psr_5_1 && !movie.uhd_entry_seen)
+    if (options.dts.panner && !movie.uhd_entry_seen)
         throw po::error("--dts-panner requires a DTS-UHD input");
     if (options.dts_scene) return run_dts_scene(api, options, movie.uhd_entry_seen ? &movie : nullptr);
     if (movie.all_tracks.empty()) {

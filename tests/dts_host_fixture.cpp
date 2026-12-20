@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
     if (psr) {
         write("psr.dtsuhd", dts_uhd_fixture::psr(), 1);
         write("psr-virtual.dtsuhd", dts_uhd_fixture::psr_virtual(), 1);
+        write("psr-auto.dtsuhd", dts_uhd_fixture::psr_auto(), 1);
         return 0;
     }
     write("objects.dtsuhd", dts_uhd_fixture::frame(1024), 2);

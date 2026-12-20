@@ -30,6 +30,11 @@ struct DtsHdProfile {
 
 inline constexpr std::array dts_drc_names{"off", "low", "medium", "high"};
 
+struct DtsPanner {
+    const char *name;
+    uint32_t render_flag, abi_minor;
+};
+
 struct DtsOptions {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
     bool start_at_xll{};
@@ -38,7 +43,7 @@ struct DtsOptions {
     std::optional<unsigned> mix_drc_percent;
     std::optional<uint32_t> uhd_presentation; // Ordinal among selectable presentations.
     bool adapt_bed{};
-    bool psr_5_1{};
+    const DtsPanner *panner{}; // Null keeps EAR.
     uint32_t screen_mode{OOA_ADM_SCREEN_DEFAULT};
     ooa_adm_screen screen{};
     std::vector<uint8_t> object_ids;
@@ -56,7 +61,7 @@ struct DtsOptions {
 
     void configure_renderer(ooa_render_config &config) const {
         if (adapt_bed) config.required_flags |= OOA_SCENE_ADAPT_BED;
-        if (psr_5_1) config.required_flags |= OOA_RENDER_PSR_5_1;
+        if (panner) config.required_flags |= panner->render_flag;
         if (playback_enabled()) {
             config.required_flags |= OOA_RENDER_DTS_UHD_V1;
             config.dts_playback = playback;

@@ -46,4 +46,24 @@ inline Bytes psr_virtual() {
     return stream;
 }
 
+// Object 7 visits all physical and generated speakers and points between
+// layers. Object 11 crosses both poles and all azimuths with smoothing.
+inline Bytes psr_auto() {
+    Bytes stream;
+    unsigned step = 0;
+    for (unsigned el : {5u, 19u, 30u, 43u, 59u, 60u, 61u, 70u, 80u, 90u, 101u, 115u}) {
+        for (unsigned az : {0u, 20u, 30u, 40u, 47u, 60u, 80u, 90u, 100u, 110u,
+                            120u, 130u, 140u, 150u, 160u, 180u, 193u, 200u, 210u, 220u}) {
+            auto md = group_data::header(true, {7, 11});
+            group_data::source(md, 1, {az}, 60, false, true, 0, el);
+            group_data::source(md, 0, {(120 + 73 * step) % 240}, 60, false, true, 22,
+                               (37 * step) % 121);
+            const auto packet = group_data::access_unit(std::move(md.data), 0);
+            stream.insert(stream.end(), packet.begin(), packet.end());
+            ++step;
+        }
+    }
+    return stream;
+}
+
 } // namespace dts_uhd_fixture

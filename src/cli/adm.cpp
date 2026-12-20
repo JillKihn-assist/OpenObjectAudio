@@ -28,6 +28,11 @@ bool has_adm_matrix(const ooa_api_v1 &api) {
            api.written_size >= offsetof(ooa_api_v1, adm_matrix_term) + sizeof(api.adm_matrix_term) &&
            api.adm_matrix_term;
 }
+bool has_adm_matrix_timing(const ooa_api_v1 &api) {
+    return api.abi_minor >= 55 && has_adm_matrix(api) &&
+           api.written_size >= offsetof(ooa_api_v1, adm_matrix_block) + sizeof(api.adm_matrix_block) &&
+           api.adm_matrix_block;
+}
 
 namespace {
 uint32_t le32(const unsigned char *p) {
@@ -175,11 +180,7 @@ class Reader {
         }
         if (status_ != OOA_OK) return;
         reader_.reset(reader);
-        ooa_adm_metadata *metadata = nullptr;
-        require(api_.adm_reader_metadata(reader, &metadata), "adm_reader_metadata");
-        metadata_.reset(metadata);
-        info_ = sized<ooa_adm_metadata_view>();
-        require(api_.adm_metadata_info(metadata, &info_), "adm_metadata_info");
+        refresh_metadata();
     }
     Reader(const Reader &) = delete;
     Reader &operator=(const Reader &) = delete;
@@ -191,6 +192,15 @@ class Reader {
     const ooa_adm_diagnostic &diagnostic() const { return diagnostic_; }
     const ooa_adm_metadata_view &info() const { return info_; }
     const ooa_adm_metadata *metadata() const { return metadata_.get(); }
+    bool refresh_metadata() {
+        const auto previous = info_.serial_document;
+        ooa_adm_metadata *metadata = nullptr;
+        require(api_.adm_reader_metadata(reader_.get(), &metadata), "adm_reader_metadata");
+        metadata_.reset(metadata);
+        info_ = sized<ooa_adm_metadata_view>();
+        require(api_.adm_metadata_info(metadata, &info_), "adm_metadata_info");
+        return previous != info_.serial_document;
+    }
     // The next block of frames, or null at the end of the readable programme.
     std::unique_ptr<ooa_frame, decltype(ooa_api_v1::frame_release)> read() {
         ooa_frame *frame = nullptr;
@@ -270,6 +280,7 @@ void track_source(object &row, const auto &s, bool transport) {
 struct Binding {
     object row;
     std::vector<ooa_adm_matrix_term_view> terms; // Borrowed from the metadata snapshot.
+    std::vector<ooa_adm_matrix_block_view> blocks;
 };
 Binding binding(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i, bool multi) {
     auto b = sized<ooa_adm_binding_view>();
@@ -299,6 +310,7 @@ Binding binding(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i, bo
                {"pack_path", std::move(packs)}};
     track_source(row, b, multi);
     std::vector<ooa_adm_matrix_term_view> terms;
+    std::vector<ooa_adm_matrix_block_view> blocks;
     if (b.written_size >= offsetof(ooa_adm_binding_view, matrix_term_count) + sizeof(b.matrix_term_count) &&
         b.matrix_channel_id) {
         if (!has_adm_matrix(api)) throw std::runtime_error("matrix binding requires libooa ABI 1.54");
@@ -308,11 +320,53 @@ Binding binding(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i, bo
             require(api.adm_matrix_term(m, i, j, &term), "adm_matrix_term");
             terms.push_back(term);
         }
+        if (b.written_size >= offsetof(ooa_adm_binding_view, matrix_block_count) + sizeof(b.matrix_block_count) &&
+            b.matrix_block_count) {
+            if (!has_adm_matrix_timing(api)) throw std::runtime_error("timed matrix requires libooa ABI 1.55");
+            for (uint64_t j = 0; j < b.matrix_block_count; ++j) {
+                auto block = sized<ooa_adm_matrix_block_view>();
+                require(api.adm_matrix_block(m, i, j, &block), "adm_matrix_block");
+                blocks.push_back(block);
+            }
+        }
     }
-    return {std::move(row), std::move(terms)};
+    return {std::move(row), std::move(terms), std::move(blocks)};
 }
 value fraction(ooa_sample_fraction f) {
     return f.numerator ? value(array{f.numerator, f.denominator}) : value(nullptr);
+}
+void matrix_timing(object &row, const ooa_adm_matrix_term_view &term) {
+    if (term.written_size >= offsetof(ooa_adm_matrix_term_view, start_coefficient_gain) +
+                                 sizeof(term.start_coefficient_gain)) {
+        row["delay_samples"] = term.delay_samples;
+        row["coefficient_gain"] = term.coefficient_gain;
+        row["start_coefficient_gain"] = term.start_coefficient_gain;
+    }
+}
+object matrix_block(const ooa_adm_matrix_block_view &b) {
+    return {{"first_term", b.first_term}, {"term_count", b.term_count},
+            {"begin_sample", b.begin_sample}, {"end_sample", b.end_sample},
+            {"interpolation_end_sample", b.interpolation_end_sample},
+            {"begin_fraction", fraction(b.begin_fraction)}, {"end_fraction", fraction(b.end_fraction)},
+            {"interpolation_end_fraction", fraction(b.interpolation_end_fraction)},
+            {"start_gain", b.start_gain}, {"gain", b.gain}};
+}
+object binding_row(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i, bool multi) {
+    auto [row, terms, blocks] = binding(api, m, i, multi);
+    if (row.contains("matrix_channel_id")) {
+        auto &inputs = row["matrix_terms"].emplace_array();
+        for (const auto &term : terms) {
+            object input{{"channel_id", term.channel_id}, {"gain", term.gain}};
+            track_source(input, term, true);
+            matrix_timing(input, term);
+            inputs.emplace_back(std::move(input));
+        }
+        if (has_adm_matrix_timing(api)) {
+            auto &timing = row["matrix_blocks"].emplace_array();
+            for (const auto &block : blocks) timing.emplace_back(matrix_block(block));
+        }
+    }
+    return row;
 }
 value optional_double(ooa_adm_optional_double v) { return v.present ? value(v.value) : value(nullptr); }
 // screenEdgeLock as [horizontal, vertical], each an edge name or null.
@@ -744,16 +798,25 @@ void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request) {
             bindings[index - 1].push_back(std::move(row));
         };
         for (uint64_t i = 0; i < selected.info().element_count; ++i) {
-            auto [row, terms] = binding(api, selected.metadata(), i, multi);
+            auto [row, terms, blocks] = binding(api, selected.metadata(), i, multi);
             if (terms.empty()) {
                 add_track(std::move(row)); // Direct or already mixed.
                 continue;
             }
-            for (const auto &term : terms) {
+            const auto add_input = [&](const ooa_adm_matrix_term_view &term) {
                 track_source(row, term, multi);
                 row["input_channel_id"] = term.channel_id;
                 row["gain"] = term.gain;
+                matrix_timing(row, term);
                 add_track(row);
+            };
+            if (blocks.empty()) {
+                for (const auto &term : terms) add_input(term);
+            } else {
+                for (const auto &block : blocks) {
+                    row["matrix_block"] = matrix_block(block);
+                    for (uint64_t j = 0; j < block.term_count; ++j) add_input(terms.at(block.first_term + j));
+                }
             }
         }
     };
@@ -800,17 +863,12 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
         row["selected"] = info.selected_programme && std::string_view(info.selected_programme) == p.id;
         emit(report.out(), std::move(row));
     }
+    const bool multi = request.inputs.size() > 1;
+    std::map<uint64_t, object> serial_matrices;
     for (uint64_t i = 0; i < info.element_count; ++i) {
-        auto [row, terms] = binding(api, file.metadata(), i, request.inputs.size() > 1);
-        if (row.contains("matrix_channel_id")) {
-            array inputs;
-            for (const auto &term : terms) {
-                object input{{"channel_id", term.channel_id}, {"gain", term.gain}};
-                track_source(input, term, true);
-                inputs.emplace_back(std::move(input));
-            }
-            row["matrix_terms"] = std::move(inputs);
-        }
+        auto row = binding_row(api, file.metadata(), i, multi);
+        if (info.serial_documents > 1 && row.contains("matrix_blocks"))
+            serial_matrices.emplace(i, row);
         emit(report.out(), std::move(row));
     }
     std::optional<Render> render;
@@ -820,6 +878,20 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
         auto f = sized<ooa_frame_info>();
         require(api.frame_info(frame.get(), &f), "frame_info");
         auto row = frame_row(api, frame.get(), f);
+        // SXML fixes track identities, but a new snapshot can change the mix.
+        if (!serial_matrices.empty() && frames && file.refresh_metadata()) {
+            array changes;
+            for (auto &[index, previous] : serial_matrices) {
+                auto current = binding_row(api, file.metadata(), index, multi);
+                if (current == previous) continue;
+                previous = current;
+                changes.emplace_back(std::move(current));
+            }
+            if (!changes.empty()) {
+                row["serial_document"] = info.serial_document;
+                row["matrix_bindings"] = std::move(changes);
+            }
+        }
         ++frames;
         samples += f.sample_count;
         if (render)

@@ -531,6 +531,8 @@ if(OOA_CLI_BOOST_PREFIX)
                 "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-51)
             add_test(NAME ooa.dts_psr_51_virtual COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-51 --virtual)
+            add_test(NAME ooa.dts_psr_auto COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-auto)
         endif()
         if(TARGET ooa_dts_decoder)
             foreach(suite IN ITEMS dts_hd_container_cli dts_hd_mp4_cli)

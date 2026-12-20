@@ -264,6 +264,7 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["adm_transports"], caps["abi_minor"] >= 52 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_multi_transport"], caps["abi_minor"] >= 53 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_matrix"], caps["abi_minor"] >= 54 and caps["features"]["adm_read"])
+        self.assertIs(caps["adm_matrix_timing"], caps["abi_minor"] >= 55 and caps["features"]["adm_read"])
         self.assertIs(caps["hoa_nfc"], caps["abi_minor"] >= 54 and caps["features"]["scene_render"])
         self.assertIs(caps["hoa_nfc_binaural"], caps["abi_minor"] >= 54 and caps["features"]["scene_binaural"])
 
@@ -274,6 +275,7 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["features"]["dts_fixed_heights"], available and args.dts)
         self.assertIs(caps["features"]["dts_uhd_objects"], available and args.dts_uhd)
         self.assertIs(caps["psr_5_1"], caps["abi_minor"] >= 54 and caps["features"]["scene_render"])
+        self.assertIs(caps["psr_auto"], caps["abi_minor"] >= 55 and caps["features"]["scene_render"])
         seek = caps["abi_minor"] >= 10 and args.dts_uhd
         self.assertIs(caps["dts_uhd_seek"], seek and caps["features"]["scene_render"])
         self.assertIs(caps["dts_uhd_binaural_seek"], seek and caps["features"]["scene_binaural"])
@@ -2276,6 +2278,7 @@ class AdmFileTests(unittest.TestCase):
         cls.multi_transport = caps["adm_multi_transport"]
         cls.hoa = caps["abi_minor"] >= 53
         cls.matrix = caps["adm_matrix"]
+        cls.matrix_timing = caps["adm_matrix_timing"]
         cls.nfc = caps["abi_minor"] >= 54
 
     def setUp(self):
@@ -2695,10 +2698,15 @@ class AdmFileTests(unittest.TestCase):
                          [(mix.INPUTS[k], mix.MATRIX[k], None) for k in (0, 1)])
         expected = (((4, -.25), (2, .5), (0, 1)), ((1, 1), (2, -.25), (5, .75)))
         for row, terms in zip(bindings, expected):
-            self.assertEqual(row["matrix_terms"], [
+            inputs = [
                 dict(channel_id=mix.INPUTS[k], track_uid=mix.UIDS[k], physical_track=mix.TRACKS.index(k) + 1,
                      chna_row=mix.ROWS.index(k), transport_id=None, transport_track=None, gain=gain)
-                for k, gain in terms])
+                for k, gain in terms]
+            if self.matrix_timing:
+                self.assertEqual(row["matrix_blocks"], [])
+                for term in inputs:
+                    term.update(delay_samples=0, coefficient_gain=term["gain"], start_coefficient_gain=term["gain"])
+            self.assertEqual(row["matrix_terms"], inputs)
         # Centre feeds both outputs. LFE feeds neither.
         tracks = self.rows("tracks", source)
         self.assertEqual(len(tracks), len(mix.TRACKS))
@@ -2716,6 +2724,93 @@ class AdmFileTests(unittest.TestCase):
             self.assertEqual([r for r in report if r["type"] == "binding"], bindings)
             self.assertEqual(tuple(zip(*wave_planes(output))), mix.expected())
 
+    def check_matrix_render(self, args, expected, rows):
+        if not self.renders:
+            return
+        output = self.work / "stereo.wav"
+        self.run_cli("render", *args, "--target", "2.0", "-o", output)
+        report = [json.loads(row) for row in Path(str(output) + ".jsonl").read_text().splitlines()]
+        self.assertEqual([r for r in report if r["type"] == "binding"], [r for r in rows if r["type"] == "binding"])
+        self.assertEqual([r["matrix_bindings"] for r in report if "matrix_bindings" in r],
+                         [r["matrix_bindings"] for r in rows if "matrix_bindings" in r])
+        left, right = wave_planes(output)
+        self.assertEqual(len(left), len(expected))
+        for actual, reference in zip(zip(left, right), expected):
+            for sample, target in zip(actual, reference):
+                self.assertAlmostEqual(sample, target, delta=1e-7)
+
+    def test_adm_matrix_static_coefficient_delay(self):
+        if not self.matrix:
+            self.skipTest("requires ADM Direct Matrix")
+        from fixtures import adm_matrix as mix
+
+        source = self.work / "delay.wav"
+        source.write_bytes(mix.wave(mix.document(delayed=True)))
+        if not self.matrix_timing:
+            self.assertEqual(self.diagnostic(self.run_cli("inspect", source, code=1))["status_name"], "unsupported")
+            return
+        rows = self.rows("inspect", source)
+        left, right = [r for r in rows if r["type"] == "binding"]
+        self.assertEqual(left["matrix_blocks"], [])
+        self.assertEqual([t["delay_samples"] for t in left["matrix_terms"]], [0, 1, 0])
+        self.assertEqual([t["delay_samples"] for t in right["matrix_terms"]], [0, 0, 0])
+        self.check_matrix_render((source,), mix.expected(delayed=True), rows)
+
+    def test_adm_matrix_timed_blocks_and_coefficient_endpoints(self):
+        if not self.matrix:
+            self.skipTest("requires ADM Direct Matrix")
+        from fixtures import adm_matrix as mix
+
+        source = self.work / "timed.wav"
+        source.write_bytes(mix.wave(mix.timed()))
+        if not self.matrix_timing:
+            self.assertEqual(self.diagnostic(self.run_cli("inspect", source, code=1))["status_name"], "unsupported")
+            return
+        rows = self.rows("inspect", source)
+        left, right = [r for r in rows if r["type"] == "binding"]
+        self.assertEqual(right["matrix_blocks"], [])
+        blocks = left["matrix_blocks"]
+        # Block times are sample ceilings minus exact fractions. The third
+        # interpolation ends at 17.75 samples, before its block ends at 23.
+        self.assertEqual([(b["first_term"], b["term_count"], b["begin_sample"], b["begin_fraction"],
+                           b["end_sample"], b["end_fraction"], b["interpolation_end_sample"],
+                           b["interpolation_end_fraction"], b["start_gain"], b["gain"]) for b in blocks],
+                         [(0, 3, 0, None, 9, [1, 2], 0, None, 1, 1),
+                          (3, 3, 9, [1, 2], 16, [3, 4], 16, [3, 4], 1, 2),
+                          (6, 3, 16, [3, 4], 23, None, 18, [1, 4], 2, .5),
+                          (9, 3, 23, None, 31, None, 23, None, 1, 1)])
+        centre = [t for t in left["matrix_terms"] if t["channel_id"] == mix.INPUTS[2]]
+        self.assertEqual([(t["delay_samples"], t["start_coefficient_gain"], t["coefficient_gain"], t["gain"])
+                          for t in centre],
+                         [(1, .5, .5, .5), (6, .5, -.5, -1), (1, -.5, .75, .375), (1, .25, .25, .25)])
+        track = self.rows("tracks", source)[mix.TRACKS.index(2)]
+        entries = [b for b in track["bindings"] if b["matrix_channel_id"] == mix.MATRIX[0]]
+        self.assertEqual([b["matrix_block"] for b in entries], blocks)
+        self.assertEqual([(b["delay_samples"], b["gain"]) for b in entries],
+                         [(t["delay_samples"], t["gain"]) for t in centre])
+        self.check_matrix_render((source,), mix.timed_expected(), rows)
+
+    def test_adm_matrix_gain_change_applies_to_delayed_input_across_sxml_frames(self):
+        if not self.matrix_timing:
+            self.skipTest("requires timed ADM Direct Matrix")
+        from fixtures import adm_matrix as mix
+
+        for key, data in mix.split_waves(change=True, delayed=True).items():
+            (self.work / key).write_bytes(data)
+        args = (self.work / "TP_0002", "--adm-transport", "TP_0002", "--adm-input", f"TP_0001={self.work / 'TP_0001'}")
+        rows = self.rows("inspect", *args)
+        first, second = [r for r in rows if r["type"] == "frame"]
+        self.assertNotIn("matrix_bindings", first)
+        self.assertEqual((second["serial_document"], second["start_sample"]), (2, len(mix.SAMPLES)))
+        update, = second["matrix_bindings"]
+        self.assertEqual(update["matrix_channel_id"], mix.MATRIX[0])
+        term = update["matrix_terms"][1]
+        self.assertEqual((term["track_uid"], term["delay_samples"], term["transport_id"]), (mix.UIDS[2], 1, "TP_0002"))
+        self.assertAlmostEqual(term["gain"], 10 ** (-6 / 20))
+        original = mix.expected(delayed=True)
+        changed = mix.expected(samples=mix.SAMPLES * 2, delayed=True, db=True)
+        self.check_matrix_render(args, original + changed[len(original):], rows)
+
     def test_adm_matrix_transport_tracks_are_local_to_each_file(self):
         if not self.matrix:
             self.skipTest("requires ADM Direct Matrix")
@@ -2726,6 +2821,7 @@ class AdmFileTests(unittest.TestCase):
         args = (self.work / "TP_0002", "--adm-transport", "TP_0002", "--adm-input", f"TP_0001={self.work / 'TP_0001'}")
         tracks = self.rows("tracks", *args)
         rows = self.rows("inspect", *args)
+        self.assertFalse(any("matrix_bindings" in r for r in rows))
         terms = [term for r in rows if r["type"] == "binding" for term in r["matrix_terms"]]
         self.assertEqual(len(terms), 6)
         for term in terms:

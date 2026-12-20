@@ -34,6 +34,7 @@ class DtsSeekTests(unittest.TestCase):
         cls.playback = caps["dts_uhd_playback"]
         cls.pbr = caps["dts_uhd_pbr"]
         cls.psr = caps["psr_5_1"]
+        cls.psr_auto = caps["psr_auto"]
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -118,11 +119,16 @@ class DtsSeekTests(unittest.TestCase):
         points = track(self.work / "psr-virtual.dtsuhd")
         data, _ = mp4(pcm_track(), points, fragmented=True, fragment_size=2)
         self.movie.write_bytes(data)
-        self.compare(self.movie, [(3071, 513), (511, 514), (0, 1), (4095, 1)],
-                     "--stream", "1", "--dts-panner", "psr-5.1", target="5.1", object_ids=(7,),
-                     seek=("--interval", "512"))
-        report = rows(self.report.read_text(encoding="utf-8"))
-        self.assertEqual(report[0]["dts_panner"], "psr-5.1")
+        for target in ("5.1", "7.1", "5.1.4", "7.1.4"):
+            if target != "5.1" and not self.psr_auto:
+                continue
+            panner = "psr-5.1" if target == "5.1" else "psr-auto"
+            with self.subTest(target=target):
+                self.compare(self.movie, [(3071, 513), (511, 514), (0, 1), (4095, 1)],
+                             "--stream", "1", "--dts-panner", panner, target=target, object_ids=(7,),
+                             seek=("--interval", "512"))
+                report = rows(self.report.read_text(encoding="utf-8"))
+                self.assertEqual(report[0]["dts_panner"], panner)
 
     def test_raw_predictive_history_and_budget(self):
         # Repeating the same sync + predictive pair retains object gain history.
