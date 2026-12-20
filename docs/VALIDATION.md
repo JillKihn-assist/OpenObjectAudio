@@ -353,7 +353,7 @@ C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，四个 profile 下 16
 
 ### 原生 DTS 可选配置
 
-[`tools/dts_native_check.py`](SDK_BUILD.md#原生-dts-可选配置的回归) 的分类逻辑由 `ooa.dts_native_check` 以脚本化的测试清单、CTest 日志和 `build_sdk` 报告验证：三套配置各自的完整清单无问题，缺测试、多测试、宿主参数属于其他配置、清单缺失、缺材料、摘要不符和测试失败分别得到不同状态；材料目录位于源码树内时拒绝。`ooa.build_sdk` 另验证使用固定下载名但内容不同的 PDF 使构建以退出码 4 停止，`materials --check` 给出该文件的路径和摘要。
+[`tools/dts_native_check.py`](SDK_BUILD.md#原生-dts-可选配置的回归) 的分类逻辑由 `ooa.dts_native_check` 验证。脚本化的测试清单和 `build_sdk` 报告覆盖三套配置、注册差异、宿主参数、材料位置与摘要，以及构建树和安装消费工程中的缺失结果与失败项。独立小型 CTest 工程用 `DISABLED`、`SKIP_RETURN_CODE` 和普通通过项核对 JUnit 结果分类。`ooa.build_sdk` 另验证使用固定下载名但内容不同的 PDF 使构建以退出码 4 停止，`materials --check` 给出该文件的路径和摘要。
 
 2026-12-18 在 Ubuntu 24.04.5 LTS 容器（x86_64、4 核、GCC 13.3.0、CMake 3.28.3、Python 3.13）上的本机结果：
 

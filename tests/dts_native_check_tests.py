@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for tools/dts_native_check.py with scripted test listings, logs and SDK builds."""
+"""Native DTS registration, real CTest outcomes and scripted SDK builds."""
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -82,44 +83,43 @@ class RegistrationTests(unittest.TestCase):
                          [{"tree": "installed", "problem": "not_listed"}])
 
 
-LOG = """Start testing: Dec 18 15:00 UTC
-----------------------------------------------------------
-1/3 Testing: ooa.dts_exss_chain
-1/3 Test: ooa.dts_exss_chain
-Output:
-----------------------------------------------------------
-...s.
-OK (skipped=2)
-<end of output>
-Test time =   0.50 sec
-----------------------------------------------------------
-Test Passed.
-"ooa.dts_exss_chain" end time: Dec 18 15:00 UTC
-2/3 Testing: ooa.dts_mix_sets
-2/3 Test: ooa.dts_mix_sets
-Output:
-----------------------------------------------------------
-mix mismatch
-<end of output>
-Test Failed.
-3/3 Testing: ooa.dts_core
-3/3 Test: ooa.dts_core
-"""
-
-
 class ResultTests(unittest.TestCase):
-    def test_log_gives_outcome_and_skips(self):
+    def test_ctest_skipped_and_disabled_tests_are_distinct_from_passes(self):
+        if b"--output-junit" not in subprocess.check_output(["ctest", "--help"]):
+            self.skipTest("JUnit reports require CTest 3.21")
         with tempfile.TemporaryDirectory() as temporary:
-            log = Path(temporary) / "LastTest.log"
-            log.write_text(LOG)
-            self.assertEqual(check.test_results(log), {
-                "ooa.dts_exss_chain": {"result": "passed", "skipped": 2},
-                "ooa.dts_mix_sets": {"result": "failed", "skipped": 0},
-                "ooa.dts_core": {"result": "not_finished", "skipped": 0}})
-            self.assertEqual(check.test_results(Path(temporary) / "absent.log"), {})
+            tree = Path(temporary)
+            (tree / "CTestTestfile.cmake").write_text("""
+add_test("actual" "cmake" "-E" "echo" "OK (skipped=2)")
+add_test("skipped" "cmake" "-E" "false")
+set_tests_properties("skipped" PROPERTIES SKIP_RETURN_CODE 1)
+add_test("disabled" "cmake" "-E" "true")
+set_tests_properties("disabled" PROPERTIES DISABLED TRUE)
+""")
+            listing = build_sdk.test_listing(tree, "Release")
+            build_sdk.run_ctest(tree, "Release", lambda _: None, os.environ.copy(), listing, record_results=True)
+            results = {row["name"]: (row["result"], row["skipped"]) for row in listing}
+            self.assertEqual(results, {"actual": ("passed", 2), "skipped": ("skipped", 0),
+                                       "disabled": ("skipped", 0)})
+            (tree / "CTestTestfile.cmake").write_text('add_test("fails" "cmake" "-E" "false")\n')
+            listing = build_sdk.test_listing(tree, "Release")
+            with self.assertRaises(build_sdk.BuildError):
+                build_sdk.run_ctest(tree, "Release", lambda _: None, os.environ.copy(), listing, record_results=True)
+            self.assertEqual(listing[0]["result"], "failed")
+
+    @mock.patch.object(check.sys, "platform", "linux")
+    @mock.patch.object(check.socket, "if_nameindex")
+    def test_inherited_isolation_requires_loopback_alone(self, interfaces):
+        interfaces.return_value = [(1, "lo")]
+        prefix, _ = check.offline_prefix("inherited")
+        self.assertEqual(prefix, [])
+        interfaces.return_value = [(1, "lo"), (2, "eth0")]
+        with self.assertRaises(SystemExit) as error:
+            check.offline_prefix("inherited")
+        self.assertEqual(error.exception.code, 2)
 
 
-def fake_build(status, profile, problem=None):
+def fake_build(status, profile, problem=None, outcomes=None):
     """A build_sdk stand-in that writes the report the real script writes."""
     def run(command, **kwargs):
         if "--build" not in command:
@@ -138,9 +138,11 @@ def fake_build(status, profile, problem=None):
                 build = without(build, problem)
             report["build_tests"] = build
             report["consumer_tests"] = {check.CONSUMER: installed}
-            log = tree / "Testing/Temporary/LastTest.log"
-            log.parent.mkdir(parents=True)
-            log.write_text("".join(f"1/1 Testing: {t['name']}\nTest Passed.\n" for t in build))
+            if "--test-results" in command:
+                for test in build + installed:
+                    outcome = (outcomes or {}).get(test["name"], "passed")
+                    if outcome:
+                        test.update(result=outcome, skipped=0)
         (tree / "ooa-sdk-build.json").write_text(json.dumps(report))
         code = {"ok": 0, "missing_materials": 3, "digest_mismatch": 4}.get(status, 1)
         return subprocess.CompletedProcess(command, code)
@@ -148,13 +150,13 @@ def fake_build(status, profile, problem=None):
 
 
 class RunTests(unittest.TestCase):
-    def run_check(self, status, problem=None):
+    def run_check(self, status, problem=None, outcomes=None):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             argv = ["run", "--profile", "dts-vq", "--materials", str(root / "materials"), "--cache",
                     str(root / "cache"), "--build", str(root / "build"), "--install", str(root / "install"),
                     "--offline", "off"]
-            with mock.patch.object(check.subprocess, "run", fake_build(status, PROFILES["dts-vq"], problem)), \
+            with mock.patch.object(check.subprocess, "run", fake_build(status, PROFILES["dts-vq"], problem, outcomes)), \
                     contextlib.redirect_stdout(io.StringIO()):
                 code = check.main(argv)
             return code, json.loads((root / "build" / check.REPORT).read_text())
@@ -172,6 +174,14 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["profiles"][0]["mismatched"][0]["sha256"], "00")
         _, report = self.run_check("ok")
         self.assertEqual(report["profiles"][0]["tests"]["ooa.dts_exss_chain"], {"result": "passed", "skipped": 0})
+
+    def test_each_watched_test_needs_a_passing_result(self):
+        for test in ("ooa.dts_exss_chain", "ooa.installed_python"):
+            for outcome in (None, "skipped", "failed"):
+                with self.subTest(test=test, outcome=outcome):
+                    code, report = self.run_check("ok", outcomes={test: outcome})
+                    self.assertEqual((code, report["status"]), (1, "failed"))
+                    self.assertEqual(report["profiles"][0]["tests"][test]["result"], outcome or "not_run")
 
     def test_materials_inside_the_source_tree_are_refused(self):
         with tempfile.TemporaryDirectory() as temporary, self.assertRaises(SystemExit):

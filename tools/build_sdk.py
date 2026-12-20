@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlparse
+from xml.etree import ElementTree
 
 import build_ffmpeg_backend
 from build_libear import cmake_cache
@@ -319,6 +321,46 @@ def test_listing(tree: Path, build_type: str, env: dict | None = None) -> list[d
     except (ValueError, KeyError, TypeError):
         return None
     return [{"name": test["name"], "command": [str(part) for part in test.get("command", [])]} for test in tests]
+
+
+def run_ctest(tree: Path, build_type: str, log, env: dict, listing: list[dict] | None, *,
+              record_results: bool, jobs: int | None = None) -> None:
+    command = ["ctest", "--test-dir", str(tree), "-C", build_type, "--no-tests=error", "--output-on-failure"]
+    if jobs:
+        command.extend(["-j", str(jobs)])
+    if not record_results or not listing:
+        run(command, log, env=env)
+        return
+    # LastTest.log can mark skipped and disabled tests as passed. Keep the
+    # structured outcomes before the temporary consumer build tree goes away.
+    with tempfile.TemporaryDirectory(dir=tree) as folder:
+        junit = Path(folder) / "results.xml"
+        try:
+            run([*command, "--output-junit", str(junit)], log, env=env)
+            if not junit.is_file():
+                raise BuildError(f"missing CTest JUnit report in {tree}, --test-results requires CTest 3.21+")
+        finally:
+            if junit.is_file():
+                record_ctest_results(junit, listing)
+
+
+def record_ctest_results(junit: Path, listing: list[dict]) -> None:
+    try:
+        results = {case.attrib["name"]: case for case in ElementTree.parse(junit).iter("testcase")}
+    except ElementTree.ParseError as error:
+        raise BuildError(f"invalid CTest JUnit report in {junit.parent}: {error}") from error
+    for test in listing:
+        case = results.get(test["name"])
+        if case is None:
+            continue
+        if case.find("skipped") is not None or case.get("status") in ("notrun", "disabled"):
+            test["result"] = "skipped"
+        elif case.get("status") == "run" and case.find("failure") is None and case.find("error") is None:
+            test["result"] = "passed"
+        else:
+            test["result"] = "failed"
+        skipped = re.search(r"^(?:OK|FAILED) .*?\bskipped=(\d+)", case.findtext("system-out") or "", re.MULTILINE)
+        test["skipped"] = int(skipped.group(1)) if skipped else 0
 
 
 def stage_material(path: Path, name: str, directory: Path) -> Path:
@@ -791,9 +833,8 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     # What the tree registered, so an optional configuration can be checked for the tests it must run.
     report["build_tests"] = test_listing(build_dir, build_type, env)
     if not args.skip_tests:
-        run(["ctest", "--test-dir", str(build_dir), "-C", build_type, "--no-tests=error",
-             "--output-on-failure", "-j", str(args.jobs)],
-            log, env=env)
+        run_ctest(build_dir, build_type, log, env, report["build_tests"],
+                  record_results=args.test_results, jobs=args.jobs)
     report["tests"] = "skipped" if args.skip_tests else "passed"
 
     # Install into a private directory, move it once to prove relocation, consume it there, then publish.
@@ -828,9 +869,9 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
             libdir = str(directory.parent.parent)
             inherited = env.get(variable)
             test_env[variable] = libdir + os.pathsep + inherited if inherited else libdir
-        report.setdefault("consumer_tests", {})[source] = test_listing(tree, build_type, test_env)
-        run(["ctest", "--test-dir", str(tree), "-C", build_type, "--no-tests=error", "--output-on-failure"],
-            log, env=test_env)
+        listing = test_listing(tree, build_type, test_env)
+        report.setdefault("consumer_tests", {})[source] = listing
+        run_ctest(tree, build_type, log, test_env, listing, record_results=args.test_results)
         consumers.append(source)
 
     try:
@@ -1009,6 +1050,8 @@ def main(argv: list[str] | None = None) -> int:
     sdk.add_argument("--install", type=Path, required=True, help="installed SDKs, one per configuration")
     sdk.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     sdk.add_argument("--skip-tests", action="store_true", help="skip the build-tree CTest run")
+    sdk.add_argument("--test-results", action="store_true",
+                     help="record per-test results in the build report using CTest 3.21+ JUnit output")
     cleanup = commands.add_parser("prune", help="delete cached prefixes that the given build reports do not use")
     cleanup.add_argument("--cache", type=Path, required=True)
     cleanup.add_argument("--keep", type=Path, action="append", required=True, help="ooa-sdk-build.json to keep")

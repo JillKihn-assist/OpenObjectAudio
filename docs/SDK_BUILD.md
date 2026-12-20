@@ -69,7 +69,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 ### 原生 DTS 可选配置的回归
 
-常规 CI 只构建默认配置，`ooa.dts_exss_chain` 等测试只在启用对应表时注册。[`tools/dts_native_check.py`](../tools/dts_native_check.py) 在本机或手动启动的 CI 中复用 `build_sdk.py`，对三套配置分别构建、测试、安装和消费：
+常规 CI 使用默认的 DTS 构建选项，`ooa.dts_exss_chain` 等测试只在启用对应表时注册。[`tools/dts_native_check.py`](../tools/dts_native_check.py) 在本机或手动启动的 CI 中复用 `build_sdk.py`，对三套配置分别构建、测试、安装和消费。此项回归使用 CTest 3.21 起提供的 JUnit 报告。
 
 | 配置 | 参数 | 验证内容 |
 | --- | --- | --- |
@@ -87,9 +87,9 @@ python3 -B tools/dts_native_check.py run --materials /path/to/materials \
 
 `prepare` 只写材料目录：缺少 `core-vq.bin` 且给出 `--ffmpeg` 时运行测量脚本，再按摘要列出每份材料的状态、文件名和来源。PDF 与 KISS FFT 源码包需自行下载到该目录。`run` 不下载任何内容，材料目录不得位于源码、构建、安装或缓存目录内。`--profile` 可重复指定，默认三套全跑。
 
-Linux 上 `run` 默认在新的网络命名空间中运行整个构建（`--offline auto`，需要 `unshare` 和非特权用户命名空间）。`--offline require` 在无法隔离时报错，`off` 不隔离。macOS 和 Windows 不隔离，摘要中记录这一点。
+Linux 上 `--offline auto` 使用 `unshare` 建立非特权用户命名空间和网络命名空间，系统限制该操作时会在摘要中标明未隔离。macOS 和 Windows 的默认模式也会记录未隔离。`--offline require` 在无法新建命名空间时退出。`--offline inherited` 适用于外部已创建网络命名空间的 Linux 任务，工具会检查网络接口仅有回环设备。`--offline off` 显式关闭隔离。
 
-结果写入 `BUILD/dts-native-check.json`，每套配置列出参数、网络隔离方式、关注测试的结果和 unittest 跳过数，以及注册问题。退出码区分以下情况：
+结果写入 `BUILD/dts-native-check.json`，每套配置列出参数、网络隔离方式、构建树与安装消费工程的必测项结果、unittest 跳过数和注册问题。每个必测 CTest 都须实际通过。Python 套件内部的可选用例跳过数单独统计。
 
 | 退出码 | 状态 | 含义 |
 | --- | --- | --- |
@@ -97,10 +97,10 @@ Linux 上 `run` 默认在新的网络命名空间中运行整个构建（`--offl
 | 3 | `missing_materials` | 材料目录中没有符合摘要的文件 |
 | 4 | `digest_mismatch` | 有文件使用了固定的下载名，但摘要不符 |
 | 5 | `unregistered` | 必需测试未注册、不应出现的测试被注册，或宿主测试的参数属于其他配置 |
-| 1 | `failed` | 构建或测试失败 |
+| 1 | `failed` | 构建或测试失败，或已注册的必测项缺少结果、被禁用或跳过 |
 | 2 | — | 参数错误、材料目录位置错误或无法离线 |
 
-[`dts-native.yml`](../.github/workflows/dts-native.yml) 只能手动启动。它在 `ubuntu-24.04` 上安装 Poppler 和 FFmpeg，从固定来源下载并核对材料，允许非特权用户命名空间后以 `--offline require` 运行三套配置。
+[`dts-native.yml`](../.github/workflows/dts-native.yml) 只能手动启动。它在 `ubuntu-24.04` 上安装 Poppler 和 FFmpeg，从固定来源下载并核对材料。工作流用 `sudo unshare --net` 为构建进程创建独立网络命名空间，随即通过 `setpriv` 切回 runner 身份，以 `--offline inherited` 运行三套配置。系统的 AppArmor 用户命名空间策略保持原样。
 
 ### macOS 完整配置
 
@@ -136,7 +136,7 @@ Sanitizer 变体与 Debug 配置不在 Windows 完整配置的支持范围内（
 
 ## 外部材料
 
-完整配置只读取本地归档，不下载、不接受额外条款。归档按 SHA-256 识别，文件名不限；入口每次运行都会计算材料目录中每个文件的摘要，因此该目录宜只存放材料。以下命令列出所需材料、来源地址、固定摘要和用途；加 `--check DIR` 时同时报告目录中已有哪些材料，缺项时退出码为 3。
+完整配置只读取本地归档，不下载、不接受额外条款。归档按 SHA-256 识别，文件名不限。入口每次运行都会计算材料目录中每个文件的摘要，因此该目录宜只存放材料。以下命令列出所需材料、来源地址、固定摘要和用途。加 `--check DIR` 时同时报告目录中已有哪些材料，缺项时退出码为 3。若缺项对应的固定下载名下有摘要不符的文件，退出码为 4。
 
 ```sh
 python3 tools/build_sdk.py materials --check /path/to/materials
@@ -155,7 +155,7 @@ python3 tools/build_sdk.py materials --check /path/to/materials
 
 PFFFT 与 libiamf 的构建材料为固定提交的 `git archive` 普通 tar，按 LF 换行写出。`materials` 输出的 `git` 字段给出仓库、提交、目录前缀和路径。macOS 工作流用部分克隆和稀疏检出生成 libiamf 的 `code/` 归档，再核对固定摘要。libiamf 完整标签树约含 5 GB 一致性测试素材。
 
-缺少材料时，入口仍构建材料齐全且依赖已就绪的组件，然后逐项列出缺失材料的名称、地址和摘要，以退出码 3 结束，不进入 libooa 构建。
+缺少材料时，入口仍构建材料齐全且依赖已就绪的组件，然后逐项列出缺失材料的名称、地址和摘要，按上述退出码结束，保留已有的 libooa 安装。
 
 ## 使用
 
@@ -214,7 +214,7 @@ CMake 只在首次配置时从环境读取编译器与编译参数。入口因�
 
 ## 报告
 
-`ooa-sdk-build.json` 记录配置、变体、源码提交及工作树是否有未提交改动、缓存/构建/安装/材料目录、实际使用的材料路径与摘要、目标平台与 CMake 选中的编译器（不含路径）、每个组件的身份键、前缀路径和是否复用、构建树状态（`fresh`、`reused` 或 `reconfigured`）、CMake 配置参数、测试结论、已运行的消费工程、安装位置，以及发布后 SDK 中每个文件的 SHA-256、可执行文件列表与每个符号链接的目标。缺少材料时记录 `missing_materials` 与 `blocked_components`，状态为 `missing_materials`。若材料目录中有使用固定下载名但摘要不符的文件，另记录 `mismatched_materials`，状态为 `digest_mismatch`，退出码为 4。构建后 `build_tests` 记录构建树注册的测试及其命令，`consumer_tests` 按消费工程记录同样内容。构建失败时报告仍会写出，状态为 `failed`，并附 `error`。
+`ooa-sdk-build.json` 记录配置、变体、源码提交及工作树是否有未提交改动、缓存/构建/安装/材料目录、实际使用的材料路径与摘要、目标平台与 CMake 选中的编译器（不含路径）、每个组件的身份键、前缀路径和是否复用、构建树状态（`fresh`、`reused` 或 `reconfigured`）、CMake 配置参数、测试结论、已运行的消费工程、安装位置，以及发布后 SDK 中每个文件的 SHA-256、可执行文件列表与每个符号链接的目标。缺少材料时记录 `missing_materials` 与 `blocked_components`，状态为 `missing_materials`。若材料目录中有使用固定下载名但摘要不符的文件，另记录 `mismatched_materials`，状态为 `digest_mismatch`，退出码为 4。构建后 `build_tests` 记录构建树注册的测试及其命令，`consumer_tests` 按消费工程记录同样内容。加 `--test-results` 后，两个清单还会记录各项的 CTest 执行结果与 Python unittest 跳过数。构建失败时报告仍会写出，状态为 `failed`，并附 `error`。
 
 ## 候选包
 

@@ -19,8 +19,8 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import re
 import shutil
+import socket
 import subprocess
 import sys
 
@@ -174,36 +174,14 @@ def registration_problems(profile: Profile, build_tests: list[dict] | None,
     return problems
 
 
-TEST_START = re.compile(r"^\d+/\d+ Testing: (\S+)$")
-SKIPPED = re.compile(r"\bskipped=(\d+)")
-
-
-def test_results(log: Path) -> dict[str, dict]:
-    """Outcome and unittest skip count of each test in CTest's LastTest.log."""
-    results: dict[str, dict] = {}
-    if not log.is_file():
-        return results
-    current = None
-    for line in log.read_text(errors="replace").splitlines():
-        start = TEST_START.match(line)
-        if start:
-            current = {"result": "not_finished", "skipped": 0}
-            results[start.group(1)] = current
-        elif current is None:
-            continue
-        elif line == "Test Passed.":
-            current["result"] = "passed"
-        elif line.startswith("Test Failed") or line.startswith("Test Skipped"):
-            current["result"] = "failed" if line.startswith("Test Failed") else "skipped"
-        elif (skipped := SKIPPED.search(line)) and line.startswith(("OK", "FAILED")):
-            current["skipped"] = int(skipped.group(1))
-    return results
-
-
 def offline_prefix(mode: str) -> tuple[list[str], str]:
     """A command prefix that removes network access, and how it was obtained."""
     if mode == "off":
         return [], "not isolated (--offline off)"
+    if mode == "inherited":
+        if not sys.platform.startswith("linux") or [name for _, name in socket.if_nameindex()] != ["lo"]:
+            usage("--offline inherited requires a Linux network namespace with only loopback")
+        return [], "isolated: inherited loopback-only network namespace"
     unshare = shutil.which("unshare") if sys.platform.startswith("linux") else None
     if unshare:
         prefix = [unshare, "--map-current-user", "--net"]
@@ -241,8 +219,8 @@ def run_profile(name: str, args, prefix: list[str], network: str) -> dict:
     profile = PROFILES[name]
     tree, sdk = args.build / name, args.install / name
     command = [*prefix, sys.executable, "-B", str(ROOT / "tools/build_sdk.py"), "build", "--config", CONFIG,
-               *profile.options, "--variant", args.variant, "--cache", str(args.cache), "--build", str(tree),
-               "--install", str(sdk), "--jobs", str(args.jobs)]
+               *profile.options, "--test-results", "--variant", args.variant, "--cache", str(args.cache),
+               "--build", str(tree), "--install", str(sdk), "--jobs", str(args.jobs)]
     for directory in args.materials:
         command += ["--materials", str(directory)]
     print(f"[dts_native_check] {name}: {' '.join(command)}", flush=True)
@@ -260,23 +238,27 @@ def run_profile(name: str, args, prefix: list[str], network: str) -> dict:
         return result
     consumers = (report.get("consumer_tests") or {}).get(CONSUMER)
     problems = []
-    if "build_tests" in report:
-        problems = registration_problems(profile, report["build_tests"], consumers)
+    build = report.get("build_tests")
+    if "build_tests" in report or stage == "ok":
+        problems = registration_problems(profile, build, consumers)
         if consumers is None and stage != "ok":
             # Consumers run after the build tests; a build-tree failure leaves them unlisted.
             problems = [p for p in problems if p["tree"] != "installed"]
     required, absent = required_and_absent(profile)
-    results = test_results(built / "Testing/Temporary/LastTest.log")
-    watched = sorted(required | BUILD_VARIANTS.keys() - absent)
-    result["tests"] = {test: results.get(test, {"result": "not_run", "skipped": 0}) for test in watched}
+    watched = sorted((required | BUILD_VARIANTS.keys() | CONSUMER_VARIANTS.keys()) - absent)
+    results = {row["name"]: row for listing in (build, consumers) for row in listing or []}
+    result["tests"] = {
+        name: {"result": results.get(name, {}).get("result", "not_run"),
+               "skipped": results.get(name, {}).get("skipped", 0)} for name in watched}
     result["installed_consumers"] = report.get("installed_consumers", [])
     result["problems"] = problems
-    failed = [test for test, outcome in result["tests"].items() if outcome["result"] == "failed"]
+    failed = [test for test, outcome in result["tests"].items() if outcome["result"] != "passed"]
     if problems:
         result["status"] = "unregistered"
     elif code != 0 or stage != "ok" or failed:
         result["status"] = "failed"
-        result["error"] = report.get("error") or (f"build_sdk exited {code}" if code else None)
+        result["error"] = report.get("error") or (f"build_sdk exited {code}" if code else
+                                                   f"no passing result for {', '.join(failed)}")
     else:
         result["status"] = "ok"
     return result
@@ -375,8 +357,9 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--install", type=Path, required=True, help="installed SDKs, one directory per profile")
     check.add_argument("--variant", choices=("release", "sanitize"), default="release")
     check.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
-    check.add_argument("--offline", choices=("auto", "require", "off"), default="auto",
-                       help="run the build without network: auto when the platform allows, require or off")
+    check.add_argument("--offline", choices=("auto", "require", "inherited", "off"), default="auto",
+                       help="use a new network namespace (auto or require), verify an inherited "
+                            "loopback-only Linux namespace, or disable isolation (off)")
     check.add_argument("--report", type=Path, help=f"summary path (default BUILD/{REPORT})")
     args = parser.parse_args(argv)
     args.profile = args.profile or ["all"]
