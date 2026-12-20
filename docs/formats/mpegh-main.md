@@ -13,21 +13,47 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 ```
 
 - [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4，参考布局为 CICP 2，唯一声道组可继承布局或显式指定 CICP 2。配置包含一个声道对，可在其前声明 AudioPreRoll。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
-- [频域声道对](../../src/mpegh/cpe.cpp)每帧 1,024 点，共用长正弦窗。支持左右独立频带数、全带和逐带 M/S。比例因子、量化系数和预卷范围见下文。当前范围以外的短窗、TNS、预测立体声、接收端延迟补偿、场景交互、对象与 HOA 均单独报告。
-- 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍与其后半窗叠加。随机进入时从带预卷的独立帧或更早的独立帧开始。`--preroll N` 在编码时间轴丢弃前 N 个主 AU 的输出。内嵌预卷只计入 `embedded_preroll_units`。
+- [频域声道对](../../src/mpegh/cpe.cpp)共用正弦窗，支持左右独立频带数、全带和逐带 M/S。基础能力覆盖独立长窗帧。[相依帧](#相依帧与随机进入)和[长短窗切换](#长短窗切换)分别查询对应能力。当前解码范围限频域立体声，要求关闭 TNS、预测立体声、LTPF、FDP、混叠对称、FAC 和接收端延迟补偿。场景交互、对象与 HOA 渲染另行处理。
+- 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍叠加其合成尾部。随机进入时从带预卷的独立帧或更早的独立帧开始。`--preroll N` 在编码时间轴丢弃前 N 个主访问单元（AU）的输出。内嵌预卷只计入 `embedded_preroll_units`。
 - 默认 `coded` 按编码顺序输出。`--timeline movie` 校验每帧的累计时刻，按照编辑表播放，替代手动预卷。报告 `frames` 为每路输出长度，`access_units` 为贡献样本的主 AU 数。同一段重复使用只解码一次。
+
+## 长短窗切换
+
+ABI 1.65 的 `OOA_CAP_MPEGH_FD_SHORT` 覆盖过渡窗和分组八短窗。左右声道共用窗序列和分组。每个主 AU 裁剪前合成每路 1,024 点，宿主按一个块接收。长变换含 1,024 个频谱系数，短变换每窗 128 个。两类变换的每路 `max_sfb` 分别为 0–49 和 0–14。
+
+| 序列码 | 合成窗 | 前沿 | 后沿 |
+| --- | --- | --- | --- |
+| 0 | `ONLY_LONG` | 长 | 长 |
+| 1，前一帧为长后沿或尚无历史 | `LONG_START` | 长 | 短 |
+| 1，前一帧为短后沿 | `STOP_START` | 短 | 短 |
+| 2 | `EIGHT_SHORT` | 短 | 短 |
+| 3 | `LONG_STOP` | 短 | 长 |
+
+连续解码时，当前前沿须与上一帧后沿匹配，即使当前 AU 独立也要检查。前后沿失配时 C 接口返回 `OOA_CORRUPT`，选择其他窗形时返回 `OOA_UNSUPPORTED`。过渡窗仍用长变换，短前沿依次为 448 点零、128 点正弦上升沿、448 点单位增益，短后沿次序反转。八短窗各合成 256 点，从本帧第 448 点起每隔 128 点叠加一次，点号从 0 起算。
+
+八短窗的 7 个分组位逐一指示相邻窗是否同组，形成 1–8 组。组内相同频带共用各声道的比例因子和该频带的 M/S 选择。量化系数、符号和算术上下文逐窗解码。解码器先按各路比例因子还原频谱，再对选中的频带计算 `L = M + S`、`R = M − S`。
 
 ## 相依帧与随机进入
 
-ABI 1.64 的 `OOA_CAP_MPEGH_FD_DEPENDENT` 覆盖长窗算术历史。按 [ISO/IEC 23003-3 勘误 §7.4.3](https://cdn.standards.iteh.ai/samples/61751/ab49709a17b047bd9dd6ee41f7e03d05/ISO-IEC-23003-3-2012-Cor-1-2012.pdf#page=8)记录每路上一窗的量化系数对。独立入口清空两路概率上下文。后续相依帧的每路 `arith_reset_flag` 单独生效。频带上界之外和提前结束后的系数对按零系数处理。相依帧启用 FDP 时超出当前范围。
+ABI 1.64 起查询 `OOA_CAP_MPEGH_FD_DEPENDENT`。解码器按 [ISO/IEC 23003-3 勘误 §7.4.3](https://cdn.standards.iteh.ai/samples/61751/ab49709a17b047bd9dd6ee41f7e03d05/ISO-IEC-23003-3-2012-Cor-1-2012.pdf#page=8)记录每路上一窗的量化系数对上下文。频带上界之外和提前结束后的系数对按零系数处理。独立 AU 重置两路算术上下文，相依 AU 的 `arith_reset_flag` 按声道生效。八短窗中，重置只作用于第一窗，其余七窗各自承接前一窗。沿用历史且变换长度改变时，当前第 `i` 对使用上一窗第 `floor(i × 上一窗变换长度 / 当前窗变换长度)` 对的上下文，索引从 0 起算。
 
-首帧缺少历史时仅接收独立 AU。重复传输相同配置保留上下文。每个[即时播放帧](https://www.iis.fraunhofer.de/content/dam/iis/en/doc/ame/Conference-Paper/BleidtR-IEEE-2017-Development-of-MPEG-H-TV-Audio-System-for-ATSC-3-0.pdf#page=20)可含一个独立前置帧。连续播放保持在播尾窗，冷启动从内嵌帧初始化尾窗。两种情况均按外层时间计数。相同配置、关闭交叉淡化且外层独立时支持后续即时播放帧。命令行分别报告 `dependent_access_units` 和 `embedded_preroll_units`。
+合成重叠跨独立 AU 保留。重复传输相同配置也保留窗序列、重叠样本和算术历史。调用 `mpegh_reset` 后三者一起清空，首帧须独立。跳转时可从目标前的独立 AU 开始连续解码，丢弃目标前的输出。例如从独立八短窗 AU 开始，解码完该 AU 后，下一帧即可使用其末窗算术上下文和合成尾部。
 
-[原生对照](../../tools/verify_mpegh_history.py)使用[自写信号](../../tests/fixtures/mpegh_history.py)与 FFmpeg 9.1 USAC 共享语法投影，逐声道核对连续输出。投影由向量的已知字段位置生成，完整 MPEG-H 码流在第三方产品的解码结果另行验证。
+[即时播放帧](https://www.iis.fraunhofer.de/content/dam/iis/en/doc/ame/Conference-Paper/BleidtR-IEEE-2017-Development-of-MPEG-H-TV-Audio-System-for-ATSC-3-0.pdf#page=20)可内嵌一个独立前置 AU，要求外层 AU 独立、配置相同且关闭交叉淡化。冷启动用内嵌帧初始化窗序列和重叠，连续播放沿用在播历史。两种情况均按外层时间计数。命令行分别报告 `dependent_access_units` 和 `embedded_preroll_units`。
+
+## 原生解码复现
+
+从源码树根目录运行以下命令。前两项分别使用[相依长窗](../../tests/fixtures/mpegh_history.py)和[长短窗切换](../../tests/fixtures/mpegh_windows.py)的自写频谱，要求启用 MPEG-H FD 的 `ooa_streams` 和带 USAC 解码器的 FFmpeg 9.1。可用 `--ffmpeg` 指定可执行文件。第二条命令在新目录中保留 MHAS 原流、USAC 投影和原生 PCM。第三项核对 MP4 编辑、内嵌预卷、频带越界、截断和填充错误。
 
 ```sh
 python3 -B tools/verify_mpegh_history.py --streams build/ooa_streams
+python3 -B tools/verify_mpegh_windows.py --streams build/ooa_streams --output build/mpegh-windows
+python3 -B tests/mpegh_windows.py build/ooa_streams
 ```
+
+[切换序列](../../tools/verify_mpegh_windows.py)共 13 个 AU，其中 10 个相依，每声道 13,312 点。包含连续 `STOP_START`、8 组各 14 个频带、左右频带数不同、逐组 M/S 和单路算术重置。原生 PCM 与直接余弦合成的最大绝对差小于 `1.73e-9`，与 FFmpeg 输出的最大绝对差小于 `7.46e-9`。两项均逐点比较左右声道，验收上限为 `1e-6`。
+
+原生解码器读取完整自写 MHAS 流。[投影脚本](../../tools/verify_mpegh_history.py)按已知字段位置剔除 MPEG-H 专有标志，FFmpeg 只解码共用的 USAC 语法。两条路径使用同源概率表。完整 MPEG-H 原流的第三方解码仍待验证。
 
 ## 独立验证器
 

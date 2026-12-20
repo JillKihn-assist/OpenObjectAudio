@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/mpegh/cpe.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <initializer_list>
@@ -32,15 +33,26 @@ struct Bin {
     int scale;
 };
 
-// Direct cosine sum over the expected decoded L/R spectra.
-Wave wave(std::initializer_list<Bin> bins) {
+enum class Shape { full, start, shorts, stop };
+
+// Direct cosine sum over L/R spectra. A short bin index includes the
+// transform's position within the frame: index = 128 * window + k.
+Wave wave(std::initializer_list<Bin> bins, Shape shape = Shape::full) {
     Wave result{};
-    for (const auto& [k, value, scale] : bins) {
+    const unsigned length = shape == Shape::shorts ? 128 : 1024;
+    for (const auto& [index, value, scale] : bins) {
+        const auto k = index % length;
+        const auto start = shape == Shape::shorts ? 448 + index - k : 0;
         const auto amplitude = std::copysign(std::pow(std::abs(value), 4. / 3), value)
-                             * std::exp2((scale - 100) / 4.) / (32768 * 1024);
-        for (unsigned t = 0; t < result.size(); ++t) {
-            const double basis = std::cos(std::numbers::pi / 1024 * (t + 512.5) * (k + .5));
-            result[t] += amplitude * basis * std::sin(std::numbers::pi / 2048 * (t + .5));
+                             * std::exp2((scale - 100) / 4.) / (32768 * length);
+        for (unsigned t = 0; t < 2 * length; ++t) {
+            const double basis = std::cos(std::numbers::pi / length * (t + .5 + length / 2) * (k + .5));
+            double window = std::sin(std::numbers::pi / (2 * length) * (t + .5));
+            if (shape == Shape::start && t >= 1024)
+                window = std::cos(std::numbers::pi / 256 * std::clamp(t + .5 - 1472, 0., 128.));
+            if (shape == Shape::stop && t < 1024)
+                window = std::sin(std::numbers::pi / 256 * std::clamp(t + .5 - 448, 0., 128.));
+            result[start + t] += amplitude * basis * window;
         }
     }
     return result;
@@ -147,6 +159,66 @@ void dependent_history() {
     CHECK(pcm == continued);
 }
 
+void window_switching() {
+    // One band on each side, groups 2+6, neither channel resets between
+    // frames. The last short transform contributes only to the next AU.
+    constexpr std::uint8_t start[]{0x8a, 0x06, 0x2e, 0x03, 0xaa, 0xc0, 0x3d, 0xc0};
+    constexpr std::uint8_t shorts[]{
+        0x0c, 0x1b, 0xf1, 0x48, 0x70, 0x4f, 0x55, 0x45, 0xd6, 0x9c, 0x36, 0x93, 0x84, 0x3d, 0x54, 0xd8,
+    };
+    constexpr std::uint8_t stop[]{0x0e, 0x06, 0x2d, 0x01, 0x0d, 0x68, 0x08, 0x00};
+    constexpr std::uint8_t full[]{0x88, 0x02, 0, 0, 0, 0};
+    const auto start_l = wave({{0, 1, 184}}, Shape::start);
+    const auto start_r = wave({{3, -2, 176}}, Shape::start);
+    const auto short_l = wave({{1, 1, 164}, {896, 2, 160}}, Shape::shorts);
+    const auto short_r = wave({{131, -3, 156}, {898, 1, 159}}, Shape::shorts);
+    const auto stop_l = wave({{1, 2, 180}}, Shape::stop);
+    const auto stop_r = wave({{0, -1, 180}}, Shape::stop);
+    Cpe decoder;
+    Pcm pcm;
+    CHECK(decoder.decode(payload(start), pcm).empty());
+    compare(pcm, 0, start_l);
+    compare(pcm, 1, start_r);
+    const auto initial = pcm;
+
+    auto invalid = std::to_array(shorts);
+    invalid[1] |= 0xf0; // 15 bands exceeds the 48 kHz short-window table.
+    CHECK(!decoder.decode(payload(invalid), pcm, false).empty());
+    CHECK(!decoder.decode(payload(full), pcm).empty()); // Incompatible left slope.
+    auto truncated = payload(shorts);
+    CHECK(truncated.limit(115)); // Within the second channel's short spectra.
+    CHECK(!decoder.decode(truncated, pcm, false).empty());
+    auto damaged = std::to_array(shorts);
+    damaged.back() |= 1;
+    CHECK(!decoder.decode(payload(damaged), pcm, false).empty());
+    CHECK(pcm == initial);
+
+    CHECK(decoder.decode(payload(shorts), pcm, false).empty());
+    compare(pcm, 0, short_l, start_l);
+    compare(pcm, 1, short_r, start_r);
+    CHECK(decoder.decode(payload(stop), pcm, false).empty());
+    compare(pcm, 0, stop_l, short_l);
+    compare(pcm, 1, stop_r, short_r);
+    CHECK(decoder.decode(payload(full), pcm).empty());
+    compare(pcm, 0, {}, stop_l);
+    compare(pcm, 1, {}, stop_r);
+
+    CHECK(decoder.decode(payload(start), pcm).empty());
+    CHECK(decoder.decode(payload(shorts), pcm, false).empty());
+    // An independent frame signalled as 1 after eight short windows is
+    // STOP_START. Its leading edge is short and its trailing edge matches
+    // the original LONG_START, so the next dependent AU can be replayed.
+    CHECK(decoder.decode(payload(start), pcm).empty());
+    compare(pcm, 0, wave({{0, 1, 184}}, Shape::stop), short_l);
+    compare(pcm, 1, wave({{3, -2, 176}}, Shape::stop), short_r);
+    CHECK(decoder.decode(payload(shorts), pcm, false).empty());
+    compare(pcm, 0, short_l, start_l);
+    compare(pcm, 1, short_r, start_r);
+    decoder.reset();
+    CHECK(decoder.decode(payload(start), pcm).empty());
+    CHECK(pcm == initial);
+}
+
 void arithmetic_bounds() {
     // Eleven escapes, (8191, -8190), ARITH_STOP, empty right channel.
     constexpr std::uint8_t limit[]{
@@ -164,7 +236,7 @@ void arithmetic_bounds() {
     compare(pcm, 0, high);
     compare(pcm, 1, {});
 
-    // SHORT is a 56-bit AU starting at bit 3, with only three bits for
+    // A 56-bit long-window AU starts at bit 3, with only three bits for
     // the second arithmetic payload. The following five bits belong
     // to the enclosing element and must stay outside the preview.
     constexpr std::uint8_t nested[]{0xb1, 0x00, 0xc5, 0xe0, 0x75, 0x34, 0x0c, 0x1f};
@@ -184,5 +256,6 @@ void arithmetic_bounds() {
 int main() {
     stereo_and_overlap();
     dependent_history();
+    window_switching();
     arithmetic_bounds();
 }

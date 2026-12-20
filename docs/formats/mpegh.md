@@ -75,6 +75,8 @@
 
 [ISO/IEC 23008-3:2015/Amd.3 表 P6](https://cdn.standards.iteh.ai/samples/69561/9e4bc9ef062c4c428c390fac68e2fcc2/ISO-IEC-23008-3-2015-Amd-3-2017.pdf#page=15)规定了各级别的采样率与重采样比。LC 1–4 级在 48、32、24、16 kHz 下，每帧分别对应 48 kHz 输出的 1,024、1,536、2,048、3,072 点。LC 5 级的部分频率有两种合法输出率，此时省略 `timing`。可推导帧长时，生效的裁剪量超出完整帧长会报错。
 
+在 48 kHz LC 立体声主节目中，[长窗、过渡窗和八短窗](mpegh-main.md#长短窗切换)的 `frame_samples` 均为 1,024。检查器从配置和裁剪包计算区间。解码器在合成时核对窗序列，再取出区间内的 PCM。整帧裁剪后 `samples` 为零，解码器仍保留末窗算术上下文和重叠样本。
+
 ## 预卷索引
 
 首个解码元素声明扩展 3（AudioPreRoll）时，检查器从第一帧起检查其存在位。声明使用空配置、逐帧显式长度、单段载荷。帧携带该扩展时输出 `preroll`，按 [ISO/IEC 23003-3:2020 表 71](https://previewnorm.com/iec/ISO%20IEC%2023003-3-2020%20PDF.pdf#page=61) 读取以下内容。
@@ -97,4 +99,10 @@
 
 [离线测试](../../tests/mhas_probe_tests.cpp)使用自写字节序列，覆盖分块截断、布局与信号数量、嵌套扩展边界、配置切换、交错子流和预卷访问单元的逐位读取。[命令行测试](../../tests/streams_cli.py)覆盖外置场景、预设与单帧裁剪。将自写配置封装为 `mhm1` 样本，用 MediaInfoLib 24.12 独立核对了立体声、混合声道与对象、SAOC 与 HOA 传输组的目录信息。[非零频谱与 USAC 对照](mpegh-reference.md)另核对三种载体的样本时间与范围。PCM 对照使用投影后的 USAC 音频帧，完整 MPEG-H 解码仍需独立验证。
 
-另有[独立的 Python 验证器](mpegh-main.md)在本地读取频带与算术表，从 48 kHz、独立频域长窗的单个声道对合成立体声 PCM。[库内读取器](mpegh-main.md#原生读取器)另支持全带和逐带 M/S、[相依帧与连续随机访问点](mpegh-main.md#相依帧与随机进入)、逐帧裁剪及预卷。对象与 HOA 重构、交互执行及空间渲染仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。
+[库内读取器](mpegh-main.md#原生读取器)解码 48 kHz LC 单个立体声声道对，支持共用正弦窗、逐组逐带 M/S、[相依帧、随机进入与预卷](mpegh-main.md#相依帧与随机进入)。ABI 1.65 的 `OOA_CAP_MPEGH_FD_SHORT` 标识长短窗切换能力。按[原生解码复现](mpegh-main.md#原生解码复现)生成测试流后，可用以下命令核对 13 个音频帧包的时钟。偏移 49 和 97 的两个包各自包含八个短窗，均报告 `frame_samples=1024`。窗序列和频谱由解码器读取，检查结果只给出帧级时序。
+
+```sh
+build/ooa_streams inspect mpegh build/mpegh-windows/windows.mhas
+```
+
+[独立的 Python 验证器](mpegh-main.md#独立验证器)在本地读取频带与算术表，限独立频域长窗的单个声道对。对象与 HOA 重构、交互执行及空间渲染仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。

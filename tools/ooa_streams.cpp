@@ -1831,7 +1831,7 @@ constexpr const char* usage =
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     "ooa_streams decode mpegh-fd INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
-    "    48 kHz MPEG-H LC stereo FD, long windows starting at an independent AU. MHAS or single-stream mhm1/mha1.\n"
+    "    48 kHz MPEG-H LC stereo FD, long and grouped short windows. MHAS or single-stream mhm1/mha1.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
