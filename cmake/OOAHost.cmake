@@ -297,6 +297,12 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/adm_hoa.py" ${ooa_sxml_args})
         add_test(NAME ooa.adm_matrix COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/adm_matrix.py" ${ooa_sxml_args})
+        add_test(NAME ooa.adm_matrix_chain COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/adm_matrix_chain.py" ${ooa_sxml_args})
+        if(TARGET ooa_renderer)
+            add_test(NAME ooa.adm_allocentric COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/adm_allocentric.py" ${ooa_sxml_args})
+        endif()
         if(TARGET ooa_zlib)
             list(APPEND ooa_sxml_args --gzip)
         endif()
@@ -531,6 +537,8 @@ if(OOA_CLI_BOOST_PREFIX)
                 "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-51)
             add_test(NAME ooa.dts_psr_51_virtual COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-51 --virtual)
+            add_test(NAME ooa.dts_psr_extent COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --extent)
             add_test(NAME ooa.dts_psr_auto COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-auto)
         endif()

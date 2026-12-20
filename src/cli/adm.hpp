@@ -22,6 +22,7 @@ struct AdmRequest {
     std::string binaural_filters; // Empty for the default.
     uint32_t xml_selection{}; // OOA_ADM_SELECT_* or zero for the reader's default.
     double hoa_playback_distance_m{}; // Zero leaves the playback radius unspecified.
+    bool allocentric{};
 };
 bool has_adm_matrix(const ooa_api_v1 &api);
 bool has_adm_matrix_timing(const ooa_api_v1 &api);

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare DTS-UHD point objects with independent ETSI TS 103 584 calculations."""
+"""Compare DTS-UHD output with independent unit-sphere and OOA extent calculations."""
 import argparse
 import json
 import math
@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from cli_tests import wave_with_fact
-from fixtures.psr_reference import LAYOUTS, auto_panner
+from fixtures.psr_reference import LAYOUTS, extent_gains, point_panner
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import verify_audio  # noqa: E402
@@ -44,7 +44,7 @@ def pan(code):
 def auto_positions(layout):
     # Object 7 visits a grid in degrees. Object 11 uses the original
     # horizontal permutation plus an independent elevation cycle.
-    gains = auto_panner(layout)
+    gains = point_panner(layout)
     directions = (-180, -150, -135, -120, -110, -90, -60, -45, -30, -15,
                   0, 15, 30, 45, 60, 90, 110, 120, 135, 150)
     step = 0
@@ -53,6 +53,21 @@ def auto_positions(layout):
             jump = azimuth((120 + 73 * step) % 240), ((37 * step) % 121 - 60) * 1.5
             yield gains(az, el), gains(*jump)
             step += 1
+
+
+def extent_positions(layout):
+    # Authored angles in degrees and normalized distances, independently
+    # decoded from TS 103 491 §§7.8.11.28.2–7. The two objects have the
+    # same parameters but different angular modes and smoothing.
+    pan = point_panner(layout)
+    front = [(-30, 0, r, r, 0, 0) for r in (0, 1 / 32, .5, 31 / 32, 1, 65 / 64, 2, 1025 / 64)]
+    for point in (*front, (-30, 0, .5, 2, 0, 0),
+                  (0, 0, 1, 1, 3, 0), (110, 15, 1, 1, 18, 0), (-110, -15, 1, 1, 0, 24),
+                  (-180, 30, 1, 1, 66, 30), (-45, 82.5, .75, 1.25, 24, 90),
+                  (45, -82.5, 1025 / 64, 2, 0, 228), (0, 90, 1, 1, 24, 72),
+                  (0, -90, 1, 1, 24, 72), (166.5, 0, 1, 1, 360, 0),
+                  (105, -13.5, 1, 1, 18, 360), (0, 0, 1, 1, 0, 0)):
+        yield extent_gains(pan, *point, arc=False), extent_gains(pan, *point, arc=True)
 
 
 def trajectories(positions, channels, sync):
@@ -95,10 +110,13 @@ def virtual():
 
 
 def references(args):
-    if args.psr_auto:
+    if args.extent or args.psr_auto:
+        positions, stream = ((extent_positions, "psr-extent.dtsuhd") if args.extent else
+                             (auto_positions, "psr-auto.dtsuhd"))
         for target, layout in LAYOUTS.items():
-            pcm = trajectories(auto_positions(layout), len(layout), sync=1)
-            yield target, list(layout), "psr-auto.dtsuhd", pcm
+            if args.psr_auto and target == "5.1":
+                continue
+            yield target, list(layout), stream, trajectories(positions(layout), len(layout), sync=1)
     elif args.virtual:
         yield "5.1", SPEAKERS, "psr-virtual.dtsuhd", virtual()
     else:
@@ -108,17 +126,20 @@ def references(args):
 
 def check(args, root):
     subprocess.run([args.fixture, root, "--psr"], check=True)
-    panner = ["--dts-panner", args.panner] if args.panner else []
-    metadata = [{"type": "frame", "path": "render.delay_samples", "equals": 0}]
-    if args.panner:
-        metadata.append({"type": "input", "path": "dts_panner", "equals": args.panner})
     cases = []
     for target, speakers, stream, signals in references(args):
+        mode = args.panner
+        if args.extent:
+            mode = "psr-5.1" if target == "5.1" else "psr-auto"
+        panner = ["--dts-panner", mode] if mode else []
+        metadata = [{"type": "frame", "path": "render.delay_samples", "equals": 0}]
+        if mode:
+            metadata.append({"type": "input", "path": "dts_panner", "equals": mode})
         channels = len(speakers)
         size = channels * 4
         fmt = struct.pack("<HHIIHHH", 3, channels, 48000, 48000 * size, size, 32, 0)
         for name, pcm in signals.items():
-            case_id = f"{target}-{name}" if args.psr_auto else name
+            case_id = f"{target}-{name}" if args.psr_auto or args.extent else name
             frames = len(pcm) // size
             reference = root / f"reference-{case_id}.wav"
             reference.write_bytes(wave_with_fact(fmt, frames, pcm))
@@ -153,11 +174,13 @@ if __name__ == "__main__":
                       help="select the psr-5.1 DTS point panner")
     mode.add_argument("--psr-auto", dest="panner", action="store_const", const="psr-auto",
                       help="probe automatic virtual speakers on 7.1, 5.1.4 and 7.1.4")
+    mode.add_argument("--extent", action="store_true",
+                      help="check radial and angular extent on all four PSR layouts")
     parser.add_argument("--virtual", action="store_true",
                         help="probe the predefined virtual speakers instead of the horizontal grid")
     options = parser.parse_args()
     options.psr_auto = options.panner == "psr-auto"
-    if options.psr_auto and options.virtual:
+    if (options.psr_auto or options.extent) and options.virtual:
         parser.error("--virtual selects the 5.1 probes")
     if options.keep:
         options.keep.mkdir(parents=True)

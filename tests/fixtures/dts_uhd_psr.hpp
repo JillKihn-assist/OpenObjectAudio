@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "dts_uhd_groups.hpp"
+#include "dts_uhd_enhanced.hpp"
 
 namespace dts_uhd_fixture {
 
@@ -62,6 +62,45 @@ inline Bytes psr_auto() {
             stream.insert(stream.end(), packet.begin(), packet.end());
             ++step;
         }
+    }
+    return stream;
+}
+
+// TS 103 491 Table 7-34. Both points have the same geometry. Object 7
+// uses width and height, object 11 a horizontal arc and spherical cap.
+inline Bytes psr_extent() {
+    struct Point {
+        unsigned azimuth, elevation, radius, auxiliary, first, second;
+    };
+    constexpr Point path[]{
+        // Fixed front left, moving through the reference sphere.
+        {100, 60, 0, 0, 0, 0}, {100, 60, 1, 1, 0, 0}, {100, 60, 16, 16, 0, 0},
+        {100, 60, 31, 31, 0, 0}, {100, 60, 32, 32, 0, 0}, {100, 60, 33, 33, 0, 0},
+        {100, 60, 40, 40, 0, 0}, {100, 60, 63, 63, 0, 0}, {100, 60, 16, 40, 0, 0},
+        // Separate axes, wrap at the rear and cross both poles.
+        {120, 60, 32, 32, 1, 0}, {193, 70, 32, 32, 6, 0}, {47, 50, 32, 32, 0, 7},
+        {0, 80, 32, 32, 14, 8}, {90, 115, 24, 36, 7, 18}, {150, 5, 63, 40, 0, 41},
+        {120, 120, 32, 32, 7, 15}, {120, 0, 32, 32, 7, 15},
+        // Full horizontal and vertical extents, then collapse to centre.
+        {231, 60, 32, 32, 63, 0}, {190, 51, 32, 32, 6, 63}, {120, 60, 32, 32, 0, 0},
+    };
+    Bytes stream;
+    for (const auto& p : path) {
+        auto md = group_data::header(true, {7, 11});
+        for (unsigned waveform : {1u, 0u}) {
+            const auto mode = waveform ? Enhanced::width : Enhanced::arc;
+            enhanced_data::object(md, mode, 0, 0, false, waveform);
+            md.put(2, 3); md.put(6, p.radius);
+            md.put(1, 1); md.put(8, p.azimuth);
+            md.put(2, 3); md.put(7, p.elevation);
+            if (p.radius == p.auxiliary) md.put(1, 0);
+            else { md.put(2, 3); md.put(6, p.auxiliary); }
+            md.put(2, 3); md.put(6, p.first);
+            md.put(2, 3); md.put(6, p.second);
+            md.put(2, 3); md.put(5, waveform ? 0 : 22); md.put(1, 0);
+        }
+        const auto packet = group_data::access_unit(std::move(md.data), 0);
+        stream.insert(stream.end(), packet.begin(), packet.end());
     }
     return stream;
 }

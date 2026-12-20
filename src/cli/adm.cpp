@@ -315,6 +315,9 @@ Binding binding(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i, bo
         b.matrix_channel_id) {
         if (!has_adm_matrix(api)) throw std::runtime_error("matrix binding requires libooa ABI 1.54");
         row["matrix_channel_id"] = b.matrix_channel_id;
+        if (b.written_size >= offsetof(ooa_adm_binding_view, matrix_encode_pack_id) + sizeof(b.matrix_encode_pack_id) &&
+            b.matrix_encode_pack_id)
+            row["matrix_encode_pack_id"] = b.matrix_encode_pack_id;
         for (uint64_t j = 0; j < b.matrix_term_count; ++j) {
             auto term = sized<ooa_adm_matrix_term_view>();
             require(api.adm_matrix_term(m, i, j, &term), "adm_matrix_term");
@@ -335,12 +338,24 @@ Binding binding(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i, bo
 value fraction(ooa_sample_fraction f) {
     return f.numerator ? value(array{f.numerator, f.denominator}) : value(nullptr);
 }
-void matrix_timing(object &row, const ooa_adm_matrix_term_view &term) {
+void matrix_details(object &row, const ooa_adm_matrix_term_view &term) {
     if (term.written_size >= offsetof(ooa_adm_matrix_term_view, start_coefficient_gain) +
                                  sizeof(term.start_coefficient_gain)) {
         row["delay_samples"] = term.delay_samples;
         row["coefficient_gain"] = term.coefficient_gain;
         row["start_coefficient_gain"] = term.start_coefficient_gain;
+    }
+    if (term.written_size >= offsetof(ooa_adm_matrix_term_view, encoding) + sizeof(term.encoding) &&
+        term.encoding.channel_id) {
+        const auto &e = term.encoding;
+        row["encoding"] = object{{"channel_id", e.channel_id},
+                                 {"decode_term_index", e.decode_term_index},
+                                 {"coefficient_gain", e.coefficient_gain},
+                                 {"block_gain", e.block_gain},
+                                 {"delay_samples", e.delay_samples},
+                                 {"decode_coefficient_gain", e.decode_coefficient_gain},
+                                 {"start_decode_coefficient_gain", e.start_decode_coefficient_gain},
+                                 {"decode_delay_samples", e.decode_delay_samples}};
     }
 }
 object matrix_block(const ooa_adm_matrix_block_view &b) {
@@ -358,7 +373,7 @@ object binding_row(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i,
         for (const auto &term : terms) {
             object input{{"channel_id", term.channel_id}, {"gain", term.gain}};
             track_source(input, term, true);
-            matrix_timing(input, term);
+            matrix_details(input, term);
             inputs.emplace_back(std::move(input));
         }
         if (has_adm_matrix_timing(api)) {
@@ -561,6 +576,7 @@ class Render {
         config.epoch = 1;
         config.layout = layout;
         config.decorrelation = info.diffuse;
+        if (request.allocentric) config.required_flags |= OOA_RENDER_ADM_ALLOCENTRIC;
         if (playback_distance_m_) {
             config.required_flags |= OOA_RENDER_HOA_NFC;
             config.hoa_playback_distance_m = playback_distance_m_;
@@ -597,6 +613,7 @@ class Render {
                              {"signal_ids", nullptr},
                              {"target", request.target},
                              {"render_profile", "scene"},
+                             {"adm_cartesian", request.allocentric ? "allocentric" : "polar"},
                              {"decorrelation", bool(info.diffuse)},
                              {"hoa_playback_distance_m", playback_distance_m_ ? value(playback_distance_m_) : value(nullptr)},
                              {"binaural_filters", binaural ? value(filters) : value(nullptr)},
@@ -804,11 +821,12 @@ void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request) {
                 continue;
             }
             const auto add_input = [&](const ooa_adm_matrix_term_view &term) {
-                track_source(row, term, multi);
-                row["input_channel_id"] = term.channel_id;
-                row["gain"] = term.gain;
-                matrix_timing(row, term);
-                add_track(row);
+                auto input = row;
+                track_source(input, term, multi);
+                input["input_channel_id"] = term.channel_id;
+                input["gain"] = term.gain;
+                matrix_details(input, term);
+                add_track(std::move(input));
             };
             if (blocks.empty()) {
                 for (const auto &term : terms) add_input(term);

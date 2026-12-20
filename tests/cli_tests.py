@@ -265,6 +265,9 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["adm_multi_transport"], caps["abi_minor"] >= 53 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_matrix"], caps["abi_minor"] >= 54 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_matrix_timing"], caps["abi_minor"] >= 55 and caps["features"]["adm_read"])
+        self.assertIs(caps["adm_matrix_chain"], caps["abi_minor"] >= 56 and caps["adm_matrix_timing"])
+        self.assertIs(caps["adm_allocentric"], caps["abi_minor"] >= 56 and caps["features"]["scene_render"])
+        self.assertIs(caps["adm_allocentric_binaural"], caps["abi_minor"] >= 56 and caps["features"]["scene_binaural"])
         self.assertIs(caps["hoa_nfc"], caps["abi_minor"] >= 54 and caps["features"]["scene_render"])
         self.assertIs(caps["hoa_nfc_binaural"], caps["abi_minor"] >= 54 and caps["features"]["scene_binaural"])
 
@@ -276,6 +279,7 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["features"]["dts_uhd_objects"], available and args.dts_uhd)
         self.assertIs(caps["psr_5_1"], caps["abi_minor"] >= 54 and caps["features"]["scene_render"])
         self.assertIs(caps["psr_auto"], caps["abi_minor"] >= 55 and caps["features"]["scene_render"])
+        self.assertIs(caps["psr_extent"], caps["abi_minor"] >= 56 and caps["features"]["scene_render"])
         seek = caps["abi_minor"] >= 10 and args.dts_uhd
         self.assertIs(caps["dts_uhd_seek"], seek and caps["features"]["scene_render"])
         self.assertIs(caps["dts_uhd_binaural_seek"], seek and caps["features"]["scene_binaural"])
@@ -2279,6 +2283,8 @@ class AdmFileTests(unittest.TestCase):
         cls.hoa = caps["abi_minor"] >= 53
         cls.matrix = caps["adm_matrix"]
         cls.matrix_timing = caps["adm_matrix_timing"]
+        cls.matrix_chain = caps["adm_matrix_chain"]
+        cls.allocentric = caps["adm_allocentric"]
         cls.nfc = caps["abi_minor"] >= 54
 
     def setUp(self):
@@ -2698,6 +2704,7 @@ class AdmFileTests(unittest.TestCase):
                          [(mix.INPUTS[k], mix.MATRIX[k], None) for k in (0, 1)])
         expected = (((4, -.25), (2, .5), (0, 1)), ((1, 1), (2, -.25), (5, .75)))
         for row, terms in zip(bindings, expected):
+            self.assertNotIn("matrix_encode_pack_id", row)
             inputs = [
                 dict(channel_id=mix.INPUTS[k], track_uid=mix.UIDS[k], physical_track=mix.TRACKS.index(k) + 1,
                      chna_row=mix.ROWS.index(k), transport_id=None, transport_track=None, gain=gain)
@@ -2727,7 +2734,7 @@ class AdmFileTests(unittest.TestCase):
     def check_matrix_render(self, args, expected, rows):
         if not self.renders:
             return
-        output = self.work / "stereo.wav"
+        output = self.work / f"{args[0].stem}-stereo.wav"
         self.run_cli("render", *args, "--target", "2.0", "-o", output)
         report = [json.loads(row) for row in Path(str(output) + ".jsonl").read_text().splitlines()]
         self.assertEqual([r for r in report if r["type"] == "binding"], [r for r in rows if r["type"] == "binding"])
@@ -2738,6 +2745,61 @@ class AdmFileTests(unittest.TestCase):
         for actual, reference in zip(zip(left, right), expected):
             for sample, target in zip(actual, reference):
                 self.assertAlmostEqual(sample, target, delta=1e-7)
+
+    def test_adm_matrix_chain_keeps_both_centre_paths_and_skips_pre_applied_stages(self):
+        if not self.matrix_chain:
+            self.skipTest("requires linked ADM matrices")
+        from fixtures import adm_matrix as mix, adm_matrix_chain as chain
+
+        # C reaches Lo via both buses. Each delay rounds at its own stage.
+        expected = [
+            (-.140625, 9, dict(channel_id=chain.BUSES[1], decode_term_index=0, coefficient_gain=-.25,
+                               block_gain=1.5, delay_samples=6, decode_coefficient_gain=.5,
+                               start_decode_coefficient_gain=.5, decode_delay_samples=3)),
+            (.1875, 2, dict(channel_id=chain.BUSES[0], decode_term_index=1, coefficient_gain=.5,
+                            block_gain=.5, delay_samples=1, decode_coefficient_gain=1,
+                            start_decode_coefficient_gain=1, decode_delay_samples=1))]
+        for form, count in (("raw", 7), ("encoded", 2), ("applied", 0)):
+            with self.subTest(form=form):
+                source = self.work / f"{form}.wav"
+                source.write_bytes(chain.wave(form))
+                rows = self.rows("inspect", source)
+                left, right = [r for r in rows if r["type"] == "binding"]
+                tracks = self.rows("tracks", source)
+                bindings = [b for track in tracks for b in track["bindings"]]
+                self.assertEqual(len(bindings), 2 * max(1, count))
+                for row in (left, right, *bindings):
+                    self.assertEqual(row["matrix_encode_pack_id"], chain.ENCODE)
+                for row in (left, right):
+                    self.assertEqual(len(row["matrix_terms"]), count)
+                if form == "raw":
+                    centre = [t for t in left["matrix_terms"] if t["channel_id"] == mix.INPUTS[2]]
+                    track = tracks[mix.TRACKS.index(2)]
+                    inputs = [b for b in track["bindings"] if b["matrix_channel_id"] == mix.MATRIX[0]]
+                    for paths in (centre, inputs):
+                        self.assertEqual([(t["gain"], t["delay_samples"], t["encoding"]) for t in paths], expected)
+                else:
+                    for term in (*left["matrix_terms"], *right["matrix_terms"], *bindings):
+                        self.assertNotIn("encoding", term)
+                self.check_matrix_render((source,), chain.STEREO, rows)
+
+    def test_adm_matrix_chain_keeps_decode_ramps_when_terms_change_order(self):
+        if not self.matrix_chain:
+            self.skipTest("requires linked ADM matrices")
+        from fixtures import adm_matrix as mix, adm_matrix_chain as chain
+
+        source = self.work / "timed-pair.wav"
+        source.write_bytes(chain.timed_pair())
+        # The left surround reaches Lo through bus A, which moves from second to first.
+        surround = self.rows("tracks", source)[mix.TRACKS.index(4)]
+        terms = [b for b in surround["bindings"] if b["matrix_channel_id"] == mix.MATRIX[0]]
+        self.assertEqual([(b["matrix_block"]["begin_sample"], b["encoding"]["decode_term_index"],
+                           b["encoding"]["start_decode_coefficient_gain"], b["encoding"]["decode_coefficient_gain"])
+                          for b in terms], [(0, 1, 1, 1), (15, 0, 1, .25)])
+        raw, _, encoded, _ = [r for r in self.rows("inspect", source) if r["type"] == "binding"]
+        self.assertEqual([row["encoding"] for row in raw["matrix_terms"] if row["channel_id"] == mix.INPUTS[4]],
+                         [b["encoding"] for b in terms])
+        self.assertFalse(any("encoding" in row for row in encoded["matrix_terms"]))
 
     def test_adm_matrix_static_coefficient_delay(self):
         if not self.matrix:
@@ -3051,6 +3113,62 @@ class AdmFileTests(unittest.TestCase):
         for speaker, plane in zip(segment["speakers"], wave_planes(output)):
             for got, want in zip(plane, expected.get(speaker["name"], [0] * 4)):
                 self.assertAlmostEqual(got, want, delta=1e-6, msg=speaker["name"])
+
+    def test_adm_cartesian_requires_an_adm_render(self):
+        source = self.work / "cartesian.wav"
+        plain = self.work / "plain.wav"
+        plain.write_bytes(pcm_wave(1, 4))
+        output = self.work / "rejected.wav"
+        options = ("--target", "7.1.4", "-o", output, "--adm-cartesian")
+        self.run_cli("inspect", source, "--adm-cartesian", "allocentric", code=2)
+        self.run_cli("render", source, *options, "unknown", code=2)
+        self.run_cli("render", source, *options, "polar", "--dts-uhd", code=2)
+        for mode in ("polar", "allocentric"):
+            self.run_cli("render", plain, *options, mode, code=2)
+        if self.renders and not self.allocentric:
+            refused = self.run_cli("render", source, *options, "allocentric", code=1)
+            self.assertIn(b"ABI 1.56", refused.stderr)
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+
+    def test_adm_cartesian_panner_selects_speaker_and_binaural_pcm(self):
+        self.require_renderer()
+        from fixtures import adm_allocentric as room
+
+        source = self.work / "room.wav"
+        source.write_bytes(room.wave())
+
+        def render(target, mode=None):
+            output = self.work / f"{target}-{mode}.wav"
+            options = ("--adm-cartesian", mode) if mode else ()
+            self.run_cli("render", source, "--target", target, "-o", output, *options)
+            rows = [json.loads(line) for line in Path(str(output) + ".jsonl").read_text().splitlines()]
+            segment, = [r for r in rows if r["type"] == "segment"]
+            self.assertEqual(segment["adm_cartesian"], mode or "polar")
+            planes = wave_planes(output)
+            self.assertEqual(rows[-1]["exported_samples"], len(planes[0]))
+            return planes
+
+        default = render("7.1.4")
+        self.assertEqual(render("7.1.4", "polar"), default)
+        if not self.allocentric:
+            return
+        speakers = render("7.1.4", "allocentric")
+        self.assertEqual(len(speakers), 12)
+        self.assertEqual(len(speakers[0]), len(room.SAMPLES))
+        # Rear-left corner, then room centre between the two side speakers.
+        for c, plane in enumerate(speakers):
+            self.assertAlmostEqual(plane[0], room.SAMPLES[0] if c == 6 else 0, delta=1e-6)
+            centre = room.SAMPLES[room.LENGTH] / math.sqrt(2) if c in (4, 5) else 0
+            self.assertAlmostEqual(plane[room.LENGTH], centre, delta=1e-6)
+        self.assertNotEqual(speakers, default)
+        if self.binaural:
+            ears = render("binaural", "allocentric")
+            polar = render("binaural")
+            self.assertEqual(len(ears), 2)
+            self.assertEqual(len(ears[0]), len(polar[0]))
+            for actual, reference in zip(ears, polar):
+                self.assertGreater(max(map(abs, actual)), 1e-5)
+                self.assertGreater(max(abs(x - y) for x, y in zip(actual, reference)), 1e-5)
 
     def test_object_sizes_are_reported_and_spread_the_source(self):
         frame, = [r for r in self.rows("inspect", self.work / "extent.wav") if r["type"] == "frame"]

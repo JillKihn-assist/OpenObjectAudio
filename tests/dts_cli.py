@@ -12,6 +12,7 @@ import unittest
 
 from cli_tests import chna_chunk, wave_planes, wave_with_fact
 from dts_mp4_fixture import mp4, pcm_track, track
+from fixtures.psr_reference import LAYOUTS, extent_gains, point_panner
 
 
 GAIN = 23170 / 32768  # Q15 gain code 54 on waveform 0; waveform 1 is at unity.
@@ -1372,14 +1373,30 @@ class DtsCliTests(unittest.TestCase):
                 _, _, actual = self.render(path, target, *args, "--dts-panner", panner)
                 self.assertEqual(actual, reference)
 
-    def test_uhd_psr_rejects_spread_and_near_points_without_fallback(self):
+    def test_uhd_psr_extent_across_predicted_frames(self):
         if not (self.caps["psr_5_1"] and self.features["dts_uhd_objects"]):
             self.skipTest("requires PSR 5.1 rendering and DTS-UHD")
+        # A change at sample 512 is inherited at the next AU (sample 1024).
+        # The third period ends at the first new position in that AU.
+        held = {"enhanced-width": (0, 0, 1, 1, 18, 24, False),
+                "enhanced-arc": (0, 0, 1, 1, 18, 24, True),
+                "geometry-radial": (-30, 0, .5, .5, 0, 0, False)}
         for target, panner in (("5.1", "psr-5.1"), ("7.1.4", "psr-auto")):
             if panner == "psr-auto" and not self.caps["psr_auto"]:
                 continue
-            for name in ("enhanced-width", "geometry-radial"):
+            pan = point_panner(LAYOUTS[target])
+            for name, point in held.items():
                 path = self.work / f"{name}.dtsuhd"
+                if self.caps.get("psr_extent", False):
+                    _, _, pcm = self.render(path, target, "--dts-panner", panner)
+                    expected = extent_gains(pan, *point)
+                    for i in range(512, 1536):
+                        sample, = xll_inputs(1, i)
+                        error = max(abs(p[i] - sample * g) for p, g in zip(pcm, expected))
+                        self.assertLess(error, 1e-7, f"{name} {target} sample {i}")
+                    continue
+                # Older PSR libraries refuse these points and preserve
+                # the default render and its metadata on disk.
                 self.render(path, target)
                 previous = self.wav.read_bytes(), self.sidecar.read_bytes()
                 refused = self.invoke("render", path, "--target", target, "--dts-panner", panner,

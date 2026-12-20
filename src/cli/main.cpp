@@ -89,6 +89,7 @@ struct Options {
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     uint32_t adm_xml{};
     std::vector<AdmInput> adm_inputs; // Explicit SXML mappings, starting with --adm-transport.
+    std::string adm_cartesian;
     double hoa_playback_distance_m{};
     std::string binaural_filters;           // A named filter set; empty for the default.
 };
@@ -155,7 +156,8 @@ void usage() {
                  "(degrees, left/up positive). The default screen spans 58 degrees at aspect 1.78.\n"
                  "DTS-UHD render: --dts-panner psr-5.1 selects PSR direction gains on --target 5.1.\n"
                  "Use --dts-panner psr-auto for physical points on --target 7.1, 5.1.4 or 7.1.4.\n"
-                 "PSR requires zero spread and a point radius of at least 1. EAR remains the default.\n"
+                 "With psr_extent, both PSR modes use OOA power rules for spread and near-field points.\n"
+                 "Earlier versions require zero spread and a radius of at least 1. EAR remains the default.\n"
                  "Beds and HOA keep their usual rendering.\n"
                  "DTS-UHD render: --dts-target-loudness DB (-40 to 0) and --dts-drc low|medium|high opt into\n"
                  "ooa_dts_uhd_v1 independently. Both imply --dts-uhd and require a complete presentation\n"
@@ -168,7 +170,7 @@ void usage() {
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
                  "ooa inspect ADM.wav [--programme APR_ID] [--complementary AO_ID]... [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... --target LAYOUT --output FILE.wav "
-                 "[--hoa-playback-distance METRES] [--overwrite]\n"
+                 "[--adm-cartesian polar|allocentric] [--hoa-playback-distance METRES] [--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
                  "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,9.1.6,binaural} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1,ooa-isf-916-approx-v1}] "
@@ -194,6 +196,7 @@ void usage() {
                  "--adm-input TP_0002=second.wav per additional transport. PCM tracks follow file order.\n"
                  "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n"
                  "An ADM file renders to every LAYOUT of the list above, binaural at 48 kHz.\n"
+                 "--adm-cartesian selects polar conversion (default) or allocentric panning for Cartesian objects.\n"
                  "--hoa-playback-distance sets the playback radius for ADM HOA near-field compensation (0.1 to 100 m).\n"
                  "--binaural-filters NAME selects the filter set of a binaural render; capabilities lists them\n"
                  "(default: oar-ambient for JOC, TrueHD, DTS scenes and ADM, each element's own for IAMF).\n";
@@ -303,6 +306,7 @@ Options parse(int argc, char **argv) {
         flags.add_options()("assume-au-offset", po::bool_switch(&o.assume_au_offset),
                             "allow omitted zero outer offset in TrueHD")("target", po::value(&o.target)->required(), "target layout")(
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
+            "adm-cartesian", po::value(&o.adm_cartesian), "panner for ADM Cartesian objects")(
             "hoa-playback-distance", po::value<double>(), "ADM HOA playback radius in metres")(
             "binaural-filters", po::value(&o.binaural_filters), "named filter set of a binaural render");
     if (render)
@@ -357,6 +361,8 @@ Options parse(int argc, char **argv) {
             }
         }
     }
+    if (vars.count("adm-cartesian") && o.adm_cartesian != "polar" && o.adm_cartesian != "allocentric")
+        throw po::error("--adm-cartesian expects polar or allocentric");
     if (vars.count("hoa-playback-distance")) {
         const auto distance = vars["hoa-playback-distance"].as<double>();
         if (!(distance >= 0.1 && distance <= 100))
@@ -1007,15 +1013,20 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
     const bool uhd = features.at("dts_uhd_objects").as_bool();
     const bool playback = api.abi_minor >= 38 && uhd;
+    const bool matrix_timing = has_adm_matrix_timing(api) && features.at("adm_read").as_bool();
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
                      {"psr_5_1", api.abi_minor >= psr_5_1.abi_minor && features.at("scene_render").as_bool()},
                      {"psr_auto", api.abi_minor >= psr_auto.abi_minor && features.at("scene_render").as_bool()},
+                     {"psr_extent", api.abi_minor >= 56 && features.at("scene_render").as_bool()},
                      {"hoa_nfc", api.abi_minor >= 54 && features.at("scene_render").as_bool()},
                      {"hoa_nfc_binaural", api.abi_minor >= 54 && features.at("scene_binaural").as_bool()},
+                     {"adm_allocentric", api.abi_minor >= 56 && features.at("scene_render").as_bool()},
+                     {"adm_allocentric_binaural", api.abi_minor >= 56 && features.at("scene_binaural").as_bool()},
                      {"adm_matrix", has_adm_matrix(api) && features.at("adm_read").as_bool()},
-                     {"adm_matrix_timing", has_adm_matrix_timing(api) && features.at("adm_read").as_bool()},
+                     {"adm_matrix_timing", matrix_timing},
+                     {"adm_matrix_chain", api.abi_minor >= 56 && matrix_timing},
                      {"adm_sxml", api.abi_minor >= 51 && features.at("adm_read").as_bool()},
                      {"adm_transports", has_adm_transports(api) && features.at("adm_read").as_bool()},
                      {"adm_multi_transport", has_adm_multi_transport(api) && features.at("adm_read").as_bool()},
@@ -1798,6 +1809,9 @@ int run_adm(const ooa_api_v1 &api, const Options &options) {
         throw std::runtime_error("this libooa has no ADM reader (configure with OOA_ADM_PREFIX and OOA_BW64_PREFIX)");
     if (options.adm_xml && api.abi_minor < 51)
         throw std::runtime_error("--adm-xml requires libooa ABI 1.51");
+    const bool allocentric = options.adm_cartesian == "allocentric";
+    if (allocentric && api.abi_minor < 56)
+        throw std::runtime_error("--adm-cartesian allocentric requires libooa ABI 1.56");
     if (options.hoa_playback_distance_m && api.abi_minor < 54)
         throw std::runtime_error("--hoa-playback-distance requires libooa ABI 1.54");
     if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
@@ -1808,7 +1822,7 @@ int run_adm(const ooa_api_v1 &api, const Options &options) {
     require_binaural_filters(api, options.binaural_filters);
     AdmRequest request{options.command, options.output, options.target, options.adm_inputs, options.programme_text,
                        options.overwrite, options.complementary, options.binaural_filters, options.adm_xml,
-                       options.hoa_playback_distance_m};
+                       options.hoa_playback_distance_m, allocentric};
     if (request.inputs.empty()) request.inputs.push_back({options.input, std::nullopt});
     if (options.command == "transports")
         adm_transports(api, request);
@@ -1835,10 +1849,11 @@ int main(int argc, char **argv) {
         auto options = parse(argc, argv);
         const auto api = load_api();
         if (options.command == "transports") return run_adm(api, options);
-        const bool adm_requested = options.adm_xml || options.hoa_playback_distance_m;
+        const bool adm_requested = options.adm_xml || options.hoa_playback_distance_m || !options.adm_cartesian.empty();
         if (!options.input.empty()) {
             if (adm_requested) {
                 if (options.dts_scene || !adm_wave(options.input)) {
+                    if (!options.adm_cartesian.empty()) throw po::error("--adm-cartesian requires ADM input");
                     if (options.hoa_playback_distance_m) throw po::error("--hoa-playback-distance requires ADM input");
                     throw po::error(options.adm_inputs.empty() ? "--adm-xml requires ADM input"
                                                                : "--adm-transport requires ADM input");
