@@ -920,7 +920,7 @@ with library.adm_serial_reader(sample_rate=48000, transports=layout) as reader:
 
 ## S-ADM 帧读取
 
-`library.adm_serial_reader(*, sample_rate, channels=None, programme=None, transport_id=None, epoch=0, transports=None)` 创建 `ooa.adm.AdmSerialReader`。宿主按[帧序列的同步规则](formats/adm-bw64.md#s-adm-帧序列)提供 XML 文档和对应时段的交错 float32 PCM。每个读取器在同一工作线程上依次调用。容器解包和网络接收由宿主负责。
+`library.adm_serial_reader(*, sample_rate, channels=None, programme=None, transport_id=None, epoch=0, transports=None, matrix_variables=None, matrix_fir=False, matrix_max_delay_samples=0)` 创建 `ooa.adm.AdmSerialReader`。宿主按[帧序列的同步规则](formats/adm-bw64.md#s-adm-帧序列)提供 XML 文档和对应时段的交错 float32 PCM。每个读取器在同一工作线程上依次调用。容器解包和网络接收由宿主负责。
 
 `library.can_read_adm_serial()` 和 `library.capability_report()["adm_serial_read"]` 要求 ABI 至少为 1.50，并具备 `adm_read` 能力和完整的串行读取函数表。缺少任一条件时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"adm_serial_read"`。文件读取器仍按 `adm_read` 查询。
 
@@ -955,6 +955,40 @@ with library.adm_serial_reader(sample_rate=48000, channels=channels, transport_i
 `metadata` 每次访问时复制当前累积的 `AdmMetadata`，等待同步时为 `None`。局部时间块在累积 AXML 中已换算为 `rtime` 和 `duration`。已取得的帧头、元数据和场景副本在下次推帧、重置和关闭后仍然有效。
 
 提前推帧会抛出 `ooa.Error`（`invalid_argument`），可继续读取当前 PCM。文档解析或绑定失败时，异常的 `diagnostic` 包含阶段、消息与可用的错误位置，读取器清空连续状态。`reset()` 还会丢弃未读 PCM 和已保存的分段。随后用完整帧或齐全的分段恢复同步。`close()` 可重复调用，关闭后再次操作读取器会抛出 `ooa.ClosedError`。
+
+### S-ADM 矩阵相移与缓冲读取
+
+`library.can_read_adm_serial_fir()` 和 `library.capability_report()["adm_serial_fir"]` 查询 ABI 1.60 的缓冲读取能力。`matrix_fir=True` 启用矩阵变量和居中 Hilbert FIR 相移近似。滤波器可前瞻后续连续区间的 PCM，输出保留原始时间戳。48 kHz 时单级前瞻 3,599 个样本，编码和解码两级合计前瞻 7,198 个样本。
+
+`matrix_max_delay_samples` 限制每一级矩阵的系数延迟，单位为样本，默认值 0 选用采样率的四分之一（48 kHz 时为 12,000）。非零上限仅用于缓冲模式。
+
+缓冲模式将输入和输出分开。`write(interleaved)` 返回每轨实际接收的样本数。`remaining` 表示当前输入区间每轨还需提交的样本数，降至 0 即可推下一份 XML。若 `remaining` 仍为正且写入返回 0，先取出可用场景，再从相同位置继续写。下例的每份 PCM 覆盖对应的完整区间。
+
+```python
+def drain(reader):
+    while (item := reader.pull(512)) is not None:
+        frame, metadata = item
+        consume(frame, metadata)
+
+channels = 6
+with library.adm_serial_reader(sample_rate=48000, channels=channels, matrix_fir=True) as reader:
+    for xml, pcm in intervals:
+        reader.push(xml)
+        samples = memoryview(pcm)
+        offset = 0
+        while reader.remaining:
+            count = reader.write(samples[offset:offset + 4096 * channels])
+            offset += count * channels
+            drain(reader)
+    reader.finish()
+    drain(reader)
+```
+
+多接口用 `write_multi(blocks, *, start_sample, epoch, max_frames=4096)`，输入格式和时钟与 [`read_multi`](#多接口同步输入) 相同。按返回的样本数推进所有接口及 `start_sample`。
+
+`pull(max_frames=4096)` 返回 `(SceneFrame, AdmMetadata)`。第二项是输出所属区间的快照，等待同步的场景对应 `None`。`reader.metadata` 始终跟随输入。`pull_native()` 接受相同参数，第一项为需用 `with` 或 `release()` 释放的 `NativeFrame`，第二项仍为 Python 副本。原生交付成功后，若 Python 复制帧或快照时发生异常，封装会释放原生引用，下一次取帧从已交付区间的末尾继续。
+
+`pull()` 返回 `None` 表示需要更多输入。最后一个区间写完后调用 `finish()`，继续取帧至 `None` 即排空。再次输入前调用 `reset()`，这也会丢弃尚未交付的输出和滤波历史。
 
 ## IAMF 与 OAR
 

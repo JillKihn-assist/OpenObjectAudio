@@ -121,7 +121,50 @@ def serial_files(samples, edges, encode, decode, mapping):
         rows = tuple(i for i in mx.ROWS if i in tracks)
         files[key] = mx._bw64(root, 24, tracks, rows, samples, metadata)
         metadata = b""
-    return files
+    return files, frames
+
+
+def live_windows(lib, mapping, documents, x, baseline):
+    """Deliver the same programme in irregular PCM blocks without a file cursor."""
+    multi = len(mapping) > 1
+    config = (dict(transports={k: len(t) for k, t in mapping.items()}) if multi
+              else dict(channels=x.shape[0]))
+    inputs = {k: x[list(t)].T.astype("f", order="C").ravel() for k, t in mapping.items()}
+    sent = received = 0
+    with lib.adm_serial_reader(sample_rate=48000, matrix_fir=True, **config) as reader:
+        def collect():
+            nonlocal received
+            while (item := reader.pull(509)) is not None:
+                frame, metadata = item
+                if (frame.start_sample != received or frame.epoch != 0 or not frame.sample_count
+                        or not received + frame.sample_count <= sent):
+                    raise ValueError(f"live S-ADM clock mismatch at {received}")
+                pcm = np.stack([frame.plane(row.signal_id) for row in metadata.bindings], axis=1)
+                expected = baseline[received:received + frame.sample_count]
+                np.testing.assert_array_equal(pcm.view(np.uint32), expected.view(np.uint32))
+                received += frame.sample_count
+
+        for length, xml in documents:
+            header = reader.push(xml)
+            end = sent + length
+            while reader.remaining:
+                stop = min(end, sent + 1 + (sent % 4093))
+                blocks = {k: inputs[k][sent*len(t):stop*len(t)] for k, t in mapping.items()}
+                if multi:
+                    used = reader.write_multi(blocks, start_sample=sent, epoch=header.epoch)
+                else:
+                    used = reader.write(blocks["TP_0001"])
+                sent += used
+                before = received
+                collect()
+                if not used and received == before:
+                    raise ValueError("live S-ADM stalled")
+        before_finish = received
+        reader.finish()
+        collect()
+    if received != len(baseline):
+        raise ValueError("live S-ADM length mismatch")
+    print(json.dumps(dict(transports=len(mapping), live_frames=received, tail_frames=received - before_finish)))
 
 
 def serial_windows(lib):
@@ -138,7 +181,7 @@ def serial_windows(lib):
     samples = x.T.tolist()
     baseline = None
     for mapping in ({"TP_0001": mx.TRACKS}, mx.TRANSPORTS):
-        files = serial_files(samples, edges, encode, decode, mapping)
+        files, documents = serial_files(samples, edges, encode, decode, mapping)
         if len(files) == 1:
             reader = lib.adm_reader(files["TP_0001"], matrix_fir=True)
         else:
@@ -173,6 +216,8 @@ def serial_windows(lib):
                 np.testing.assert_allclose(pcm, reference[start:stop], rtol=0, atol=1e-7)
                 peak = max(peak, float(np.max(np.abs(pcm - reference[start:stop]))))
             print(json.dumps(dict(transports=len(files), seeks=len(regions) - 1, peak_pcm_error=peak)))
+        if lib.can_read_adm_serial_fir():
+            live_windows(lib, mapping, documents, x, baseline)
 
 
 if __name__ == "__main__":

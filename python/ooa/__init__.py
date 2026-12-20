@@ -243,7 +243,11 @@ TABLE = [
     ("adm_matrix_block", (I32, P, U64, U64, P), 55),
     ("adm_matrix_bus", (I32, P, U64, U64, P), 57),
     ("adm_matrix_bus_term", (I32, P, U64, U64, U64, P), 57),
-    ("adm_matrix_bus_block", (I32, P, U64, U64, U64, P), 57)]
+    ("adm_matrix_bus_block", (I32, P, U64, U64, U64, P), 57),
+    ("adm_serial_write", (I32, P, P, U32, P, P), 60),
+    ("adm_serial_write_multi", (I32, P, P, U32, U32, P, P), 60),
+    ("adm_serial_pull", (I32, P, U32, P, P, P), 60),
+    ("adm_serial_finish", (I32, P, P), 60)]
 
 
 class Table(C.Structure):
@@ -734,6 +738,10 @@ class Library:
         """Whether ADM file readers can approximate matrix phase shifts with an FIR filter."""
         return self.abi >= (1, 59) and self.can_read_adm_matrix_controls()
 
+    def can_read_adm_serial_fir(self) -> bool:
+        """Whether buffered S-ADM input supports matrix phase shifts across intervals."""
+        return self.abi >= (1, 60) and "adm_serial_finish" in self._calls and self.can_read_adm_multi_transport()
+
     def can_read_adm_xml_gzip(self) -> bool:
         """Whether compressed BXML and SXML payloads can be read."""
         return self.abi >= (1, 51) and bool(
@@ -784,6 +792,7 @@ class Library:
                 "adm_matrix_dynamic": self.can_read_adm_matrix_dynamic(),
                 "adm_matrix_controls": self.can_read_adm_matrix_controls(),
                 "adm_matrix_fir": self.can_read_adm_matrix_fir(),
+                "adm_serial_fir": self.can_read_adm_serial_fir(),
                 "adm_xml_gzip": self.can_read_adm_xml_gzip(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "hoa_nfc": self.can_render_hoa_nfc(),
@@ -951,14 +960,17 @@ class Library:
 
     def adm_serial_reader(self, *, sample_rate: int, channels: int | None = None, programme: str | None = None,
                           transport_id: str | None = None, epoch: int = 0, transports: Mapping[str, int] | None = None,
-                          matrix_variables: Mapping[str, float | str] | None = None):
+                          matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False,
+                          matrix_max_delay_samples: int = 0):
         """Read S-ADM frames with separate interleaved float32 PCM (ABI 1.50).
         For synchronised inputs pass transports={id: channels, ...} and use read_multi() (ABI 1.53).
-        matrix_variables applies to all pushed documents (ABI 1.58). See ooa.adm.AdmReader."""
+        matrix_variables applies to all pushed documents (ABI 1.58). With matrix_fir=True,
+        use write() or write_multi(), pull() and finish() (ABI 1.60). See ooa.adm.AdmSerialReader."""
         from .adm import AdmSerialReader
         return AdmSerialReader(self, sample_rate=sample_rate, channels=channels, programme=programme,
                                transport_id=transport_id, epoch=epoch, transports=transports,
-                               matrix_variables=matrix_variables)
+                               matrix_variables=matrix_variables, matrix_fir=matrix_fir,
+                               matrix_max_delay_samples=matrix_max_delay_samples)
 
 
 def _decoder_diagnostic(library: Library, operation: str, handle) -> dict:

@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import weakref
 
 import dts_ace as ace
@@ -209,6 +209,38 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError):
                 self.library.adm_serial_reader(sample_rate=48000, channels=2)
 
+    def short_table(self, last):
+        """Negotiate a table ending one byte short of the requested entry."""
+        entry = self.library._dll.ooa_get_api
+
+        def prefix(major, minimum, capacity, out):
+            return entry(major, minimum, min(capacity, last.offset + last.size - 1), out)
+
+        with patch.object(ctypes, "CDLL") as load:
+            load.return_value.ooa_get_api = prefix
+            return ooa.Library(library_path)
+
+    def test_adm_serial_fir_capability_and_legacy(self):
+        enabled = self.library.abi >= (1, 60) and self.library.capabilities()["adm_read"]
+        self.assertEqual(self.library.can_read_adm_serial_fir(), enabled)
+        self.assertEqual(self.library.capability_report()["adm_serial_fir"], enabled)
+        if not self.library.can_read_adm_serial():
+            return
+        with patch.object(self.library, "abi", min(self.library.abi, (1, 59))):
+            self.assertFalse(self.library.can_read_adm_serial_fir())
+            for layout in (dict(channels=2), dict(transports={"TP_0001": 1, "TP_0002": 1})):
+                if "transports" in layout and not self.library.can_read_adm_multi_transport():
+                    continue
+                with self.assertRaises(ooa.CapabilityError) as missing:
+                    self.library.adm_serial_reader(sample_rate=48000, matrix_fir=True, **layout)
+                self.assertEqual(missing.exception.feature, "adm_serial_fir")
+        if enabled:
+            short = self.short_table(ooa.Table.adm_serial_finish)
+            self.assertFalse(short.can_read_adm_serial_fir())
+            self.assertTrue(short.can_read_adm_matrix_fir())
+            with self.assertRaises(ooa.CapabilityError):
+                short.adm_serial_reader(sample_rate=48000, channels=2, matrix_fir=True)
+
     def test_adm_matrix_timing_capability_and_static_gain(self):
         from xml.etree.ElementTree import SubElement
         from fixtures import adm_matrix as mx
@@ -318,16 +350,7 @@ class WrapperTests(unittest.TestCase):
         encoder = bus.matrix_blocks[1]
         centre = bus.matrix_terms[encoder.first_term + 2]
         self.assertEqual((centre.track_uid, centre.delay_samples, centre.bus_index), (mx.UIDS[2], 6, None))
-        # Negotiate a table ending one byte short of the final bus entry.
-        entry = self.library._dll.ooa_get_api
-        last = ooa.Table.adm_matrix_bus_block
-
-        def prefix(major, minimum, capacity, out):
-            return entry(major, minimum, min(capacity, last.offset + last.size - 1), out)
-
-        with patch.object(ctypes, "CDLL") as load:
-            load.return_value.ooa_get_api = prefix
-            short = ooa.Library(library_path)
+        short = self.short_table(ooa.Table.adm_matrix_bus_block)
         self.assertFalse(short.can_read_adm_matrix_dynamic())
         self.assertTrue(short.can_read_adm_matrix_chain())
         with self.assertRaises(ooa.Error) as error:
@@ -485,6 +508,47 @@ class WrapperTests(unittest.TestCase):
             tap = binding.matrix_terms[1]
             self.assertEqual((tap.transport_id, tap.gain, tap.phase_degrees), ("TP_0002", -.5, -45))
             self.assertEqual(reader.read().plane(binding.signal_id), pcm)
+
+    def test_adm_serial_fir_pcm_and_native_ownership(self):
+        from adm_matrix import interleaved
+        from adm_matrix_controls import coefficient
+        from fixtures import adm_matrix as mx
+
+        if not self.library.can_read_adm_serial_fir():
+            self.skipTest("buffered S-ADM requires ABI 1.60")
+        scene = mx.document()
+        coefficient(scene, mx.MATRIX[0], mx.INPUTS[2]).set("phase", "45")
+        with self.library.adm_reader(mx.wave(scene), matrix_fir=True) as reference:
+            expected = reference.read().plane(reference.metadata.bindings[0].signal_id)
+
+        for single in (True, False):
+            with self.subTest(single=single):
+                tracks = {"TP_0001": mx.TRACKS} if single else mx.TRANSPORTS
+                layout = dict(channels=6) if single else dict(transports={k: len(v) for k, v in tracks.items()})
+                with self.library.adm_serial_reader(
+                        sample_rate=48000, epoch=9, matrix_fir=True, **layout) as reader:
+                    event = reader.push(mx.serial(tracks, scene=scene))
+                    if single:
+                        consumed = reader.write(memoryview(interleaved()).toreadonly())
+                    else:
+                        blocks = {}
+                        for key, order in reversed(tracks.items()):
+                            storage = bytearray(b"x" + interleaved(mx.SAMPLES, order).tobytes())
+                            blocks[key] = memoryview(storage)[1:].cast("f")
+                        consumed = reader.write_multi(blocks, start_sample=event.header.start_sample, epoch=event.epoch)
+                    self.assertEqual((consumed, reader.remaining, reader.pull()), (len(mx.SAMPLES), 0, None))
+                    reader.finish()
+                    native, metadata = reader.pull_native(7)
+                    tail, snapshot = reader.pull()
+                    self.assertIsNone(reader.pull())
+                    reader.reset()
+                with native:
+                    head = native.copy()
+                self.assertEqual(metadata, snapshot)
+                left = metadata.bindings[0]
+                self.assertEqual(left.matrix_terms[1].phase_degrees, 45)
+                self.assertEqual((head.epoch, head.start_sample, head.sample_count, tail.start_sample), (9, 0, 7, 7))
+                self.assertEqual(head.plane(left.signal_id) + tail.plane(left.signal_id), expected)
 
     def test_truehd_table_matches_capabilities(self):
         # ABI 1.7 config through layout, fourth presentation. Check the raw
@@ -4723,6 +4787,61 @@ class AdmSerialReaderTests(unittest.TestCase):
                 reader.push(self.document())
             self.assertEqual((missing.exception.status_name, missing.exception.diagnostic["stage"]),
                              ("not_found", "binding"))
+
+    def test_buffered_mode_and_input_ranges(self):
+        if not self.library.can_read_adm_serial_fir():
+            self.skipTest("buffered S-ADM requires ABI 1.60")
+        config = dict(sample_rate=48000, channels=2, transport_id="TP_0002")
+        for enabled, limit in ((False, 1), (True, -1), (True, 1 << 32)):
+            with self.subTest(enabled=enabled, limit=limit), self.assertRaises(ValueError):
+                self.library.adm_serial_reader(**config, matrix_fir=enabled, matrix_max_delay_samples=limit)
+        with self.reader() as reader:
+            reader.push(self.document())
+            for operation in (reader.pull, reader.finish, lambda: reader.write(self.pcm)):
+                with self.assertRaises(ooa.Error) as wrong_mode:
+                    operation()
+                self.assertEqual(wrong_mode.exception.status_name, "invalid_argument")
+            self.assertEqual(reader.read(self.pcm).planes[0], self.pcm[1::2])
+        with self.library.adm_serial_reader(**config, matrix_fir=True) as reader:
+            reader.push(self.document())
+            with self.assertRaises(ooa.Error) as wrong_mode:
+                reader.read(self.pcm)
+            self.assertEqual((wrong_mode.exception.status_name, reader.remaining), ("invalid_argument", 48))
+            self.assertEqual(reader.write(self.pcm), 48)
+            self.assertEqual(reader.write(self.pcm), 0)
+            reader.finish()
+            with self.assertRaises(ValueError):
+                reader.pull(1 << 32)
+            frame, metadata = reader.pull()
+            self.assertEqual(frame.plane(metadata.bindings[0].signal_id), self.pcm[1::2])
+        for operation in (reader.pull, reader.finish, lambda: reader.write(self.pcm)):
+            with self.assertRaises(ooa.ClosedError):
+                operation()
+
+    def test_buffered_metadata_copy_failure_releases_both_handles(self):
+        if not self.library.can_read_adm_serial_fir():
+            self.skipTest("buffered S-ADM requires ABI 1.60")
+        with self.library.adm_serial_reader(sample_rate=48000, channels=2, transport_id="TP_0002",
+                                            matrix_fir=True) as reader:
+            reader.push(self.document())
+            reader.write(self.pcm)
+            reader.finish()
+            releases = {name: Mock(wraps=self.library._calls[name])
+                        for name in ("frame_release", "adm_metadata_release")}
+            with patch.dict(self.library._calls, releases), \
+                    patch.object(ooa.adm, "_copy_metadata", side_effect=MemoryError):
+                try:
+                    reader.pull_native(7)
+                except MemoryError:
+                    # The traceback still holds the native frame wrapper at this point.
+                    for release in releases.values():
+                        release.assert_called_once()
+                        self.assertTrue(release.call_args.args[0])
+                else:
+                    self.fail("metadata allocation failure should propagate")
+            tail, metadata = reader.pull()
+            self.assertEqual((tail.start_sample, tail.sample_count), (7, 41))
+            self.assertEqual(tail.plane(metadata.bindings[0].signal_id), self.pcm[15::2])
 
     def test_local_frames_transport_and_partial_reads(self):
         with self.reader() as reader:

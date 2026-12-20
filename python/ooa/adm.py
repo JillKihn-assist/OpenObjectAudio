@@ -21,8 +21,8 @@ from pathlib import Path
 import sys
 from typing import Iterator, Optional, Tuple
 
-from . import (END, F64, I32, I64, OK, OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, STATUS_NAMES,
-               signed, sized, unsigned)
+from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, U32, U64, CapabilityError,
+               ClosedError, Error, STATUS_NAMES, signed, sized, unsigned)
 from .scene import FractionStruct, NativeFrame, SceneFrame, _fraction, _has_field
 
 INVALID_STATE, NOT_FOUND, IO_ERROR = -3, -12, -13
@@ -32,6 +32,7 @@ SELECT_TRANSPORT = 16
 MULTI_TRANSPORT = 32
 MATRIX_CONTROLS = 64
 MATRIX_FIR = 128
+SERIAL_FIR = 256
 SERIAL_TYPES = ("header", "full", "intermediate", "divided", "all")
 SERIAL_REFERENCES = ("total", "local")
 SERIAL_CHANGES = ("added", "changed", "extended", "expired")
@@ -75,7 +76,8 @@ class SerialConfig(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("sample_rate", U32), ("channels", U32),
                 ("programme_id", C.c_char_p), ("transport_id", C.c_char_p), ("epoch", U64), ("limits", P),
                 ("transports", C.POINTER(TransportLayout)), ("transport_count", U32),
-                ("matrix_variables", C.POINTER(MatrixVariable)), ("matrix_variable_count", U32)]
+                ("matrix_variables", C.POINTER(MatrixVariable)), ("matrix_variable_count", U32),
+                ("matrix_max_delay_samples", U32)]
 
 
 class SerialView(C.Structure):
@@ -453,9 +455,14 @@ def _identifier(name: str, value: str) -> bytes:
 
 def _matrix_controls(library, config, variables, *, matrix_fir=False):
     if matrix_fir:
-        if not library.can_read_adm_matrix_fir():
-            raise CapabilityError("adm_matrix_fir")
-        config.required_flags |= MATRIX_FIR
+        if isinstance(config, SerialConfig):
+            if not library.can_read_adm_serial_fir():
+                raise CapabilityError("adm_serial_fir")
+            config.required_flags |= SERIAL_FIR
+        else:
+            if not library.can_read_adm_matrix_fir():
+                raise CapabilityError("adm_matrix_fir")
+            config.required_flags |= MATRIX_FIR
     elif variables is not None and not library.can_read_adm_matrix_controls():
         raise CapabilityError("adm_matrix_controls")
     if variables is None:
@@ -684,6 +691,10 @@ def _reader_metadata(lib, reader, operation: str) -> Optional[AdmMetadata]:
         return None
     if status != OK:
         raise Error(operation, status)
+    return _take_metadata(lib, handle)
+
+
+def _take_metadata(lib, handle) -> AdmMetadata:
     try:
         return _copy_metadata(lib, handle)
     finally:
@@ -800,11 +811,17 @@ class AdmSerialReader:
     With transports={id: channels, ...}, use read_multi() or read_multi_native().
     Configuration order defines the global tracks. Blocks may arrive in any order.
     matrix_variables uses the same units and names as AdmReader and applies to all frames.
+
+    With matrix_fir=True (ABI 1.60), advance by the count returned from write()
+    or write_multi(). Pull ready frames after each write. After the last input,
+    call finish() and pull until empty. matrix_max_delay_samples bounds the
+    coefficient delay at each stage, with zero selecting a quarter of a second.
     """
 
     def __init__(self, library, *, sample_rate: int, channels: Optional[int] = None, programme: Optional[str] = None,
                  transport_id: Optional[str] = None, epoch: int = 0, transports: Optional[Mapping[str, int]] = None,
-                 matrix_variables: Mapping[str, float | str] | None = None):
+                 matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False,
+                 matrix_max_delay_samples: int = 0):
         self.library, self._handle = library, P()
         config = sized(SerialConfig)
         self._transports = {}
@@ -831,7 +848,10 @@ class AdmSerialReader:
         if transport_id is not None:
             config.transport_id = _identifier("transport_id", transport_id)
         config.epoch = unsigned("epoch", epoch, 64)
-        _matrix_controls(library, config, matrix_variables)
+        config.matrix_max_delay_samples = unsigned("matrix_max_delay_samples", matrix_max_delay_samples, 32)
+        if config.matrix_max_delay_samples and not matrix_fir:
+            raise ValueError("matrix_max_delay_samples requires matrix_fir=True")
+        _matrix_controls(library, config, matrix_variables, matrix_fir=matrix_fir)
         diagnostic = sized(DiagnosticStruct)
         status = library.call("adm_serial_create", C.byref(config), C.byref(self._handle), C.byref(diagnostic))
         if status != OK:
@@ -953,8 +973,12 @@ class AdmSerialReader:
                           max_frames: int = 4096) -> Optional[NativeFrame]:
         """As read_multi(), retaining a native scene frame for the caller to release."""
         handle = self._live()
+        inputs, max_frames = self._multi_pcm(blocks, start_sample, epoch, max_frames)
+        return self._read("adm_serial_read_multi", handle, inputs, len(inputs), max_frames)
+
+    def _multi_pcm(self, blocks, start_sample, epoch, max_frames):
         if not self._transports:
-            raise ValueError("read_multi() requires a reader configured with transports")
+            raise ValueError("multiple inputs require a reader configured with transports")
         buffers = _transport_map(blocks)
         if buffers.keys() != self._transports.keys():
             raise ValueError("blocks must match the configured transport IDs")
@@ -966,20 +990,86 @@ class AdmSerialReader:
             channels = self._transports[key]
             pcm, count = self._pcm(buffer, channels, max_frames)
             inputs[i] = TransportPcm(key, pcm, start_sample, epoch, self._sample_rate, channels, count)
-        return self._read("adm_serial_read_multi", handle, inputs, len(inputs), max_frames)
+        return inputs, max_frames
+
+    def _write(self, operation, handle, *args) -> int:
+        consumed, diagnostic = U32(), sized(DiagnosticStruct)
+        status = self.library.call(operation, handle, *args, C.byref(consumed), C.byref(diagnostic))
+        if status not in (OK, NEED_OUTPUT, END):
+            raise Error(operation, status, _diagnostic(diagnostic))
+        return consumed.value
+
+    def write(self, interleaved) -> int:
+        """Buffer float32 PCM for matrix_fir. Returns the accepted sample count per track.
+
+        If zero while remaining is positive, pull output before retrying the same input.
+        """
+        handle = self._live()
+        if self._transports:
+            raise ValueError("use write_multi() with multiple transports")
+        samples, frames = self._pcm(interleaved, self._channels)
+        return self._write("adm_serial_write", handle, samples, frames)
+
+    def write_multi(self, blocks: Mapping[str, object], *, start_sample: int, epoch: int,
+                    max_frames: int = 4096) -> int:
+        """As write(), accepting synchronised blocks keyed by transport ID.
+
+        Start at the pushed header's start_sample and returned epoch. Advance
+        each block and start_sample by the returned count before the next call.
+        """
+        handle = self._live()
+        inputs, max_frames = self._multi_pcm(blocks, start_sample, epoch, max_frames)
+        return self._write("adm_serial_write_multi", handle, inputs, len(inputs), max_frames)
+
+    def pull(self, max_frames: int = 4096) -> tuple[SceneFrame, AdmMetadata | None] | None:
+        """Copy a buffered scene and its metadata. Waiting scenes have no metadata.
+
+        None means more input is needed, or the stream is drained after finish().
+        """
+        result = self.pull_native(max_frames)
+        if result is None:
+            return None
+        frame, metadata = result
+        with frame:
+            return frame.copy(), metadata
+
+    def pull_native(self, max_frames: int = 4096) -> tuple[NativeFrame, AdmMetadata | None] | None:
+        """As pull(), retaining a native scene frame for the caller to release."""
+        handle = self._live()
+        max_frames = unsigned("max_frames", max_frames, 32)
+        out, metadata, diagnostic = P(), P(), sized(DiagnosticStruct)
+        frame = NativeFrame(self.library, out)
+        status = self.library.call("adm_serial_pull", handle, max_frames, C.byref(out), C.byref(metadata),
+                                   C.byref(diagnostic))
+        if status in (NEED_INPUT, END):
+            return None
+        if status != OK:
+            raise Error("adm_serial_pull", status, _diagnostic(diagnostic))
+        try:
+            return frame, _take_metadata(self.library, metadata) if metadata else None
+        except BaseException:
+            frame.release()
+            raise
+
+    def finish(self) -> None:
+        """End buffered input after the last interval. Pull until empty, then reset() to reuse."""
+        diagnostic = sized(DiagnosticStruct)
+        status = self.library.call("adm_serial_finish", self._live(), C.byref(diagnostic))
+        if status != OK:
+            raise Error("adm_serial_finish", status, _diagnostic(diagnostic))
 
     @property
     def remaining(self) -> int:
-        """Unread samples per track for this interval."""
+        """Input samples still required per track for this interval."""
         value = U32()
         self._call("adm_serial_remaining", C.byref(value))
         return value.value
 
     @property
     def metadata(self) -> Optional[AdmMetadata]:
-        """A copy of the current accumulated ADM snapshot, or None until synchronised."""
+        """Latest input snapshot, or None until synchronised. pull() supplies the output snapshot."""
         return _reader_metadata(self.library, self._live(), "adm_serial_metadata")
 
     def reset(self) -> None:
-        """Discard the current interval, accumulated metadata and kept chunks."""
+        """Discard the current interval, buffered input and output, metadata and kept chunks."""
         self._call("adm_serial_reset")
