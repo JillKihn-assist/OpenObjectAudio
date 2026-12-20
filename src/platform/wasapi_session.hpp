@@ -83,7 +83,7 @@ class Session {
         return hr;
     }
 
-    bool sample_clock(typename Clock::time_point deadline) noexcept {
+    bool sample_clock(typename Clock::time_point pump_start, std::chrono::milliseconds timeout) noexcept {
         std::uint64_t position{}, qpc{};
         auto hr = device_.position(position, qpc);
         // S_FALSE indicates an imprecise reading. Bound the retry.
@@ -93,7 +93,7 @@ class Session {
             return false;
         }
         const auto now = Clock::now();
-        if (now >= deadline) {
+        if (now - pump_start >= timeout) {
             close(State::timeout);
             return false;
         }
@@ -104,6 +104,11 @@ class Session {
         if (position > status_.clock_position) last_progress_ = now;
         status_.clock_position = position;
         status_.qpc_100ns = qpc;
+        // A stall can span several events and continue into the drain loop.
+        if (now - last_progress_ >= timeout) {
+            close(State::timeout);
+            return false;
+        }
         return true;
     }
 
@@ -178,10 +183,9 @@ public:
         if (status_.state != State::running) return status_;
         if (!timeout_ms || timeout_ms == UINT32_MAX) return close(State::timeout);
         const auto timeout = std::chrono::milliseconds(timeout_ms);
-        const auto deadline = Clock::now() + timeout;
+        const auto pump_start = Clock::now();
         if (auto hr = device_.wait(timeout_ms)) return failed(hr);
-        if (!sample_clock(deadline)) return status_;
-        if (Clock::now() - last_progress_ >= timeout) return close(State::timeout);
+        if (!sample_clock(pump_start, timeout)) return status_;
         const auto end = static_cast<double>(status_.submitted_frames) / status_.carrier_rate_hz;
         const auto state = retry_ ? State::running : prepare();
         if (state == State::drained || state == State::incomplete_packet) {
@@ -189,7 +193,7 @@ public:
             // one has played. Stop only once the device clock catches up.
             while (played_seconds() < end) {
                 device_.wait_for_clock();
-                if (!sample_clock(deadline)) return status_;
+                if (!sample_clock(pump_start, timeout)) return status_;
             }
             return close(state);
         }

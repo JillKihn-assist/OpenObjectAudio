@@ -362,6 +362,42 @@ void drain_deadline() {
     }
 }
 
+void stalled_drain() {
+    using namespace std::chrono_literals;
+    struct Stalled : Endpoint {
+        bool resumes{};
+        int wait(unsigned) {
+            ManualClock::time += 32ms; // One 1536-frame AC-3 packet at 48 kHz.
+            return 0;
+        }
+        void wait_for_clock() {
+            ManualClock::time += 1ms;
+            ++polls;
+            if (resumes && polls == 15) ticks = 3 * frames;
+            if (polls == 17) ticks = 6 * frames;
+        }
+    };
+    for (bool resumes : {true, false}) {
+        Stalled device;
+        device.frames = 1536;
+        device.resumes = resumes;
+        Source source;
+        source.push(eac3_fixture::ac3_mono());
+        source.push(eac3_fixture::ac3_mono());
+        source.finish();
+        Session<Stalled, ManualClock> session(device);
+        CHECK(session.start(L"id", source.queue, mono).state == State::running);
+        const auto start = ManualClock::now();
+        CHECK(session.pump(80).state == State::running);
+        const auto status = session.pump(80);
+        // Both packets are submitted. Only a position change at 79 ms
+        // permits waiting past the original stall limit for EOF at 81 ms.
+        CHECK(status.state == (resumes ? State::drained : State::timeout));
+        CHECK(ManualClock::now() - start == (resumes ? 81ms : 80ms));
+        CHECK(device.stops == 1 && device.received == source.wire);
+    }
+}
+
 void failures() {
     Endpoint device;
     Session session(device);
@@ -412,6 +448,7 @@ int main() {
     short_packet();
     buffer_retry();
     drain_deadline();
+    stalled_drain();
     failures();
     return 0;
 }
