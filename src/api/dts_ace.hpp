@@ -4,7 +4,9 @@
 #include "../dts/ace.hpp"
 #include <ooa/ooa.h>
 #include <ooa/scene_frame.hpp>
+#include <array>
 #include <memory>
+#include <span>
 
 namespace host {
 
@@ -13,6 +15,8 @@ namespace host {
 struct AceStream {
     explicit AceStream(const ooa_dts_ace_options& options);
     ooa_dts_ace_options options;
+    std::array<ooa::SpeakerRole, OOA_DTS_ACE_MAX_CHANNELS> roles{};
+    std::span<const ooa::SpeakerRole> source() const noexcept { return {roles.data(), options.source_count}; }
     ooa::DtsUhdProbe probe;
     ooa::dts::ace::Decoder decoder;
     ooa::SpeakerLayout output_layout;

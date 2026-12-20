@@ -18,7 +18,7 @@
 #include "../src/dts/lbr_frame.hpp"
 #ifdef OOA_HAVE_DTS_ACE
 #include "../src/dts/ace.hpp"
-#include "../src/dts/ace_layout.hpp"
+#include "../src/dts/uhd_layout.hpp"
 #endif
 #include "../src/dts/uhd_mp4.hpp"
 #include "../src/transport/dts_uhd_burst.hpp"
@@ -235,14 +235,15 @@ public:
     }
 
 #ifdef OOA_HAVE_DTS_ACE
-    auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format) {
+    auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format, std::span<const SpeakerRole> source = {}) {
         // One complete AU per sample. A short sample cannot borrow bytes
         // from its neighbour, even when the file stores them back to back.
         const auto* sample = uhd_sample();
         const auto frame = parse([&](Bytes b, bool end) {
             return probe.probe_frame(b, end || sample != nullptr);
         }).frame;
-        auto packet = dts::ace::parse_packet(frame, view().first(frame.frame_bytes), format);
+        const auto mask = sample ? uhd_track_->entries.front().channel_mask : 0u;
+        auto packet = dts::ace::parse_packet(frame, view().first(frame.frame_bytes), format, {mask, source});
         if (sample) {
             const auto& config = uhd_track_->entries.front();
             if (frame.frame_bytes != sample->size || frame.sync_frame != sample->sync ||
@@ -1523,16 +1524,20 @@ void earcons(Input& input, std::FILE* output, std::ostream& summary) {
 }
 
 #ifdef OOA_HAVE_DTS_ACE
-SpeakerLayout ace_source_order(std::string_view names, const SpeakerLayout& layout) {
-    SpeakerLayout source;
+std::vector<SpeakerRole> ace_source_order(std::string_view names) {
+    std::vector<SpeakerRole> source;
     for (;;) {
         const auto end = names.find(',');
-        const auto speaker = std::ranges::find_if(layout, [&](const Speaker& s) {
-            return names.substr(0, end) == role_name(s.role);
-        });
-        if (speaker == layout.end() || source.size() == layout.size())
+        const auto name = names.substr(0, end);
+        auto role = SpeakerRole::custom;
+        for (const auto& group : dts::uhd_layout_detail::groups) {
+            if (name == role_name(group.first)) role = group.first;
+            else if (group.second != SpeakerRole::custom && name == role_name(group.second)) role = group.second;
+            if (role != SpeakerRole::custom) break;
+        }
+        if (role == SpeakerRole::custom || source.size() == 10)
             throw std::runtime_error("expected coded speaker names from declared_speakers");
-        source.push_back(*speaker);
+        source.push_back(role);
         if (end == names.npos) return source;
         names.remove_prefix(end + 1);
     }
@@ -1607,6 +1612,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
                 std::ostream& summary) try {
     DtsUhdProbe probe;
     dts::ace::Decoder decoder(prediction);
+    const auto roles = source ? ace_source_order(*source) : std::vector<SpeakerRole>{};
     dts::ace::AllocationStats stats;
     dts::ace::Format format;
     SpeakerLayout layout;
@@ -1626,10 +1632,10 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
         ++units;
     };
     while (input.next()) {
-        const auto [frame, packet] = input.parse_ace(probe, format);
+        const auto [frame, packet] = input.parse_ace(probe, format, roles);
         if (layout.empty()) {
             layout = packet.layout;
-            order = dts::ace::channel_order(packet, source ? ace_source_order(*source, layout) : SpeakerLayout{});
+            order = dts::ace::channel_order(packet, roles);
         }
         emit(decoder.decode(packet, frame.sync_frame));
         stats += decoder.allocation_stats();

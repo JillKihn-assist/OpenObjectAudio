@@ -16,43 +16,70 @@ using enum SpeakerRole;
 using uhd_layout_detail::Group;
 using uhd_layout_detail::groups;
 
-SpeakerLayout mask_layout(Bits bits, unsigned index, const Format& fmt, bool strict_end) {
+// Parse both shapes before checking playback support. An unsupported
+// gain or representation still describes a possible channel layout.
+struct Header {
+    SpeakerLayout layout;
+    std::shared_ptr<const DtsUhdStaticMetadata> parameters;
+    unsigned representation{}, gain{60};
+
+    SpeakerLayout commit(Format& fmt) {
+        if (representation) throw "unsupported_ace_presentation"sv;
+        if (gain != 60) throw "unsupported_ace_object_gain"sv;
+        // Front/rear pairs at 45 and 60 degrees share OOA speaker roles.
+        if (!validate_layout(layout, LayoutPurpose::source_description))
+            throw "unsupported_ace_speaker"sv;
+        fmt.static_metadata = std::move(parameters);
+        return std::move(layout);
+    }
+};
+
+Header mask_layout(Bits bits, unsigned index, const Format& fmt, bool strict_end) {
     const auto mask = index < std::size(uhd_presets) ? uhd_presets[index] : bits.read(index == 14 ? 16 : 32);
     if (!uhd_layout_detail::valid_mask(mask)) throw "invalid_ace_channel_mask"sv;
     if (index >= 2 && bits.flag()) throw "unsupported_ace_rendering_exception"sv;
-    if (bits.flag() && bits.flag() && bits.read(6) != 60) throw "unsupported_ace_object_gain"sv;
+    const auto gain = bits.flag() && bits.flag() ? bits.read(6) : 60u;
     // The alternative header can carry a different object representation.
     if (strict_end && (bits.left() >= 8 || bits.read(bits.left())))
         throw "unsupported_ace_metadata_suffix"sv;
     auto channels = uhd_layout_detail::expand(mask);
     // F.2.2 limits the complete mix to nine full-band channels and one LFE.
     if (channels.mono + 2 * channels.stereo > 9 || channels.low > 1) throw "invalid_ace_profile2_layout"sv;
-    if (channels.mono != fmt.mono || channels.stereo != fmt.stereo || channels.low != fmt.lfe)
+    // Tables 7-28 and 9-17 count speakers and coded streams separately.
+    // A left/right mask bit can be carried by two independent mono streams.
+    if (channels.low != fmt.lfe || channels.layout.size() != fmt.channels() || channels.stereo < fmt.stereo)
         throw "invalid_ace_stream_layout"sv;
-    // Front and rear height pairs at 45 and 60 degrees have distinct
-    // positions but share OOA roles. A layout containing both needs new IDs.
-    if (!validate_layout(channels.layout, LayoutPurpose::source_description))
-        throw "unsupported_ace_speaker"sv;
-    return std::move(channels.layout);
+    return {.layout = std::move(channels.layout), .parameters = {}, .gain = gain};
 }
 
-SpeakerLayout with_loudness(Bits bits, Format& fmt, bool compatibility) {
+Header with_loudness(Bits bits, const Format& fmt, bool compatibility) {
     auto parameters = read_full_mix_parameters(bits.cursor());
-    if (bits.read(3)) throw "unsupported_ace_presentation"sv;
-    const auto index = bits.read(4);
-    auto layout = mask_layout(bits, index, fmt, compatibility);
-    fmt.static_metadata = std::make_shared<const DtsUhdStaticMetadata>(std::move(parameters));
-    return layout;
+    const auto representation = bits.read(3);
+    // Table 7-23. Matrix and binaural forms also have a channel mask.
+    // Parse it for disambiguation, without offering ordinary bed decoding.
+    if (representation > 3) throw "unsupported_ace_presentation"sv;
+    // Table 7-26: the binaural representation implies stereo.
+    const auto index = representation == 3 ? 1u : bits.read(4);
+    auto header = mask_layout(bits, index, fmt, compatibility);
+    header.parameters = std::make_shared<const DtsUhdStaticMetadata>(std::move(parameters));
+    header.representation = representation;
+    return header;
+}
+
+bool matches(LayoutHint hint, const SpeakerLayout& layout) {
+    if (hint.channel_mask && uhd_channel_mask(layout) != hint.channel_mask) return false;
+    return hint.source.empty() ||
+        std::ranges::is_permutation(layout, hint.source, {}, &Speaker::role);
 }
 } // namespace
 
-SpeakerLayout read_layout(std::span<const std::uint8_t> metadata, Format& fmt) {
+SpeakerLayout read_layout(std::span<const std::uint8_t> metadata, Format& fmt, LayoutHint hint) {
     Bits bits(metadata);
     if (bits.read(8) != 1) throw "unsupported_ace_metadata_chunk"sv;
     if (bits.flag()) throw "invalid_ace_presentation_index"sv;
     // §7.5.2.1 omits the four scale flags. Table 7-5 also occurs on
     // the wire with four zero flags before the static metadata flag.
-    if (bits.flag()) return with_loudness(bits, fmt, false);
+    if (bits.flag()) return with_loudness(bits, fmt, false).commit(fmt);
     if (bits.read(3)) throw "unsupported_ace_presentation"sv;
     auto longer = bits;
     const auto index = bits.read(4);
@@ -62,59 +89,83 @@ SpeakerLayout read_layout(std::span<const std::uint8_t> metadata, Format& fmt) {
         auto suffix = bits;
         const auto extended = suffix.read(4);
         if (fmt.mono == 1 && !fmt.stereo && !fmt.lfe && extended >= 8 && suffix.left() < 16)
-            return mask_layout(bits, 0, fmt, true);
-        return mask_layout(suffix, extended, fmt, false);
+            return mask_layout(bits, 0, fmt, true).commit(fmt);
+        return mask_layout(suffix, extended, fmt, false).commit(fmt);
     }
     // Presets 8..13 and explicit masks 14..15 start with the same one
-    // bit as the longer form's L&D flag. Its minimum record is 23 bits
-    // (flag, 8-bit measurement, 6 profile flags, representation, mask, gain).
-    if (index < 8 || longer.left() < 23) return mask_layout(bits, index, fmt, true);
+    // bit as the longer form's L&D flag. Its minimum record is 19 bits
+    // (flag, 8-bit measurement, 6 profile flags, representation and gain).
+    if (index < 8 || longer.left() < 19) return mask_layout(bits, index, fmt, true).commit(fmt);
     longer.skip(1);
-    // A short preset ends in at most 20 bits including alignment. Only
-    // an explicit 16/32-bit mask can overlap a complete L&D record.
-    if (index < 14) return with_loudness(longer, fmt, true);
-    SpeakerLayout compact;
+    // A short preset ends in at most 20 bits including alignment.
+    if (index < 14 && longer.left() >= 20) return with_loudness(longer, fmt, true).commit(fmt);
+    Header compact;
     try {
         compact = mask_layout(bits, index, fmt, true);
     } catch (std::string_view) {
-        return with_loudness(longer, fmt, true);
+        return with_loudness(longer, fmt, true).commit(fmt);
     }
+    Header extended;
     try {
-        with_loudness(longer, fmt, true);
+        extended = with_loudness(longer, fmt, true);
     } catch (std::string_view) {
-        return compact;
+        return compact.commit(fmt);
     }
-    throw "unsupported_ace_metadata_prefix"sv;
+    const bool use_short = matches(hint, compact.layout);
+    if (use_short == matches(hint, extended.layout)) throw "unsupported_ace_metadata_prefix"sv;
+    if (use_short) return compact.commit(fmt);
+    return extended.commit(fmt);
 }
 
-ChannelOrder channel_order(const Packet& sync, std::span<const Speaker> source) {
+ChannelOrder channel_order(const Packet& sync, std::span<const SpeakerRole> roles) {
     ChannelOrder order;
-    if (!source.empty()) {
+    const auto& format = sync.format;
+    const auto stereo_begin = format.lfe + format.mono;
+    const auto bass = [](SpeakerRole role) { return role == lfe || role == lfe2; };
+    if (!roles.empty()) {
+        SpeakerLayout source;
+        for (auto role : roles) {
+            const auto it = std::ranges::find(sync.layout, role, &Speaker::role);
+            if (it == sync.layout.end()) throw "invalid_ace_source_order"sv;
+            source.push_back(*it);
+        }
         auto permutation = make_channel_permutation(source, sync.layout);
         if (!permutation) throw "invalid_ace_source_order"sv;
+        // The permutation covers every declared speaker once. Once LFE and
+        // the actual stereo streams are assigned, all other slots are mono.
+        if (format.lfe && !bass(source.front().role)) throw "invalid_ace_source_group"sv;
+        for (std::size_t i = stereo_begin; i < source.size(); i += 2) {
+            const auto group = std::ranges::find(groups, source[i].role, &Group::first);
+            if (group == std::end(groups) || group->second != source[i + 1].role)
+                throw "invalid_ace_source_group"sv;
+        }
         order.source_for_output = std::move(permutation.source_for_target);
+        order.coded_roles.reserve(source.size());
+        for (const auto& speaker : source) order.coded_roles.emplace_back(speaker.role);
+        return order;
     }
-    const auto& format = sync.format;
+
     order.coded_roles.resize(sync.layout.size());
+    unsigned pairs = 0;
+    const Group* pair = nullptr;
     for (std::size_t i = 0; i < sync.layout.size();) {
-        // read_layout emits each mask group left first, including when
-        // two different elevation flags use the same pair of role names.
         const auto first = sync.layout[i].role;
         const auto group = std::ranges::find(groups, first, &Group::first);
-        const bool pair = group->second != custom;
-        const bool bass = first == lfe || first == lfe2;
-        const unsigned width = pair ? 2 : 1;
-        const unsigned start = bass ? 0 : format.lfe + (pair ? format.mono : 0);
-        const unsigned count = bass ? format.lfe : pair ? format.stereo : format.mono;
-        if (!source.empty() || count == 1) {
-            const auto slot = source.empty() ? start : order.source_for_output[i];
-            if (!source.empty() && (slot < start || slot >= start + width * count ||
-                (pair && ((slot - start) % 2 || order.source_for_output[i + 1] != slot + 1))))
-                throw "invalid_ace_source_group"sv;
-            order.coded_roles[slot] = first;
-            if (pair) order.coded_roles[slot + 1] = group->second;
+        if (group->second != custom) {
+            ++pairs;
+            pair = group;
+            i += 2;
+        } else {
+            if (bass(first)) order.coded_roles[0] = first;
+            else if (format.mono == 1) order.coded_roles[format.lfe] = first;
+            ++i;
         }
-        i += width;
+    }
+    // A sole stereo stream still has several candidates if another
+    // declared pair occupies two mono slots.
+    if (format.stereo == 1 && pairs == 1) {
+        order.coded_roles[stereo_begin] = pair->first;
+        order.coded_roles[stereo_begin + 1] = pair->second;
     }
     return order;
 }

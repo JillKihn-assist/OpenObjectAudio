@@ -13,7 +13,7 @@
 enum { samples = 1024, max_units = 256 };
 static ooa_api_v1 api;
 static uint32_t channels, rate, units, offsets[max_units + 1];
-static int static_ld;
+static int static_ld, split_pair;
 static uint8_t bytes[2048 * max_units];
 static float* reference;
 
@@ -131,7 +131,7 @@ static void verify_levels(const ooa_frame* frame, uint64_t epoch, unsigned i) {
 
 static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i, unsigned cut) {
     const unsigned external = cfg->ace.source_count != 0;
-    const unsigned bound = external || channels <= 2;
+    const unsigned bound = external || (channels <= 2 && !split_pair);
     const uint32_t* declared = layouts[channels];
     ooa_frame_info info = INIT(ooa_frame_info);
     CHECK(api.frame_info(frame, &info) == OOA_OK);
@@ -155,10 +155,11 @@ static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i
     CHECK(ace.lookahead_samples == samples && ace.channel_count == channels && ace.prediction == cfg->ace.prediction);
     CHECK(ace.sync_frame == (bytes[offsets[i]] == 0x40));
     CHECK(ace.binding == (external ? OOA_DTS_ACE_EXTERNAL : bound ? OOA_DTS_ACE_UNIQUE : OOA_DTS_ACE_PARTIAL));
-    CHECK(ace.coded_known_mask == (bound ? (1u << channels) - 1 : channels == 9 ? 1u : 3u));
-    if (!bound) {
+    const unsigned known = split_pair ? (channels > 2) : channels == 9 ? 1u : 3u;
+    CHECK(ace.coded_known_mask == (bound ? (1u << channels) - 1 : known));
+    if (!bound && known) {
         CHECK(ace.coded_roles[0] == OOA_LFE);
-        if (channels != 9) CHECK(ace.coded_roles[1] == OOA_CENTRE);
+        if (known & 2u) CHECK(ace.coded_roles[1] == OOA_CENTRE);
     }
     if (channels == 9) {
         const unsigned model[] = {5, 3, 4, 5};
@@ -430,8 +431,9 @@ int main(int argc, char** argv) {
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--enabled"))) return 0;
     CHECK(argc >= 10);
     static_ld = !strcmp(argv[6], "--static-ld");
+    split_pair = !strcmp(argv[6], "--split-pair");
     if (static_ld && api.abi_minor < 37) return 0;
-    const unsigned first_length = 6 + (unsigned)static_ld;
+    const unsigned first_length = 6 + (unsigned)(static_ld || split_pair);
     units = (unsigned)argc - first_length;
     CHECK(units >= 4 && units <= max_units);
     channels = (unsigned)strtoul(argv[3], NULL, 10);
@@ -451,7 +453,18 @@ int main(int argc, char** argv) {
     packets(cfg);
     split_stream(cfg);
     if (channels == 6) packet_errors(cfg);
-    if (channels > 2 && units == 4) {
+    if (split_pair) {
+        const uint32_t dual[] = {OOA_FRONT_RIGHT, OOA_FRONT_LEFT};
+        const uint32_t mix[] = {OOA_LFE, OOA_SURROUND_RIGHT, OOA_CENTRE, OOA_SURROUND_LEFT,
+                                OOA_FRONT_LEFT, OOA_FRONT_RIGHT};
+        const uint32_t height[] = {OOA_LFE, OOA_TOP_REAR_RIGHT, OOA_CENTRE, OOA_TOP_REAR_LEFT,
+                                   OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_TOP_FRONT_LEFT,
+                                   OOA_TOP_FRONT_RIGHT, OOA_FRONT_LEFT, OOA_FRONT_RIGHT};
+        CHECK(channels == 2 || channels == 6 || channels == 10);
+        cfg.ace.source_count = channels;
+        const uint32_t* order = channels == 2 ? dual : channels == 6 ? mix : height;
+        memcpy(cfg.ace.source_roles, order, channels * sizeof(uint32_t));
+    } else if (channels > 2 && units == 4) {
         cfg.ace.source_count = channels;
         cfg.ace.source_roles[0] = OOA_LFE;
         if (channels == 9) cfg.ace.source_roles[1] = OOA_BACK_CENTRE;
@@ -464,6 +477,8 @@ int main(int argc, char** argv) {
             cfg.ace.source_roles[slot] = layouts[channels][i];
             cfg.ace.source_roles[slot + 1] = layouts[channels][++i];
         }
+    }
+    if (cfg.ace.source_count) {
         packets(cfg);
         split_stream(cfg);
     }

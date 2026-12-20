@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Profile 2 MP4 sample boundaries, track selection and coded-order PCM."""
 import argparse
+from array import array
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -87,6 +88,8 @@ class AceMovies(unittest.TestCase):
                   track(pair() * 2, 6), track(ace.static_frames(), 6)]
         for pairs, mask in ((2, 0x3f), (3, 0x7a7), (4, 0x0180a03f)):
             tracks.append(track((ace.surround(pairs, False), ace.surround(pairs, True)) * 2, mask))
+        for pairs, mask in ((0, 6), (1, 0x3f), (3, 0x0180a03f)):
+            tracks.append(track((ace.split_pair(pairs, False), ace.split_pair(pairs, True)) * 2, mask))
         for opts in (dict(co64=True), dict(fragmented=True, fragment_size=2, sync='first')):
             movie, positions = mp4(*tracks, **opts)
             self.movie.write_bytes(movie)
@@ -119,6 +122,42 @@ class AceMovies(unittest.TestCase):
         if sys.byteorder == 'big':
             reference.byteswap()
         self.assertTrue(self.audio.read_bytes() == reference.tobytes())
+
+    def test_ambiguous_metadata(self):
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                self.check_ambiguous(fragmented)
+
+    def check_ambiguous(self, fragmented):
+        for unit, planes, candidates in ace.ambiguous_layouts():
+            for index, (mask, declared, order, loudness) in enumerate(candidates):
+                with self.subTest(mask=hex(mask)):
+                    self.movie.write_bytes(mp4(track((unit,), mask), fragmented=fragmented)[0])
+                    row, = self.invoke('inspect', 0)
+                    self.assertEqual(row['declared_speakers'], declared)
+                    codes = [m['measurements'][0]['loudness_code'] for m in row['uhd_static_metadata']]
+                    self.assertEqual(codes, [] if loudness is None else [loudness])
+                    default = 'unique' if len(planes) == 1 else 'partial'
+                    for binding, output in ((default, order), ('external', declared)):
+                        options = ['--ace-source-order', ','.join(order)] if binding == 'external' else []
+                        summary, = self.invoke('decode', 0, *options)
+                        self.assertEqual(summary['declared_speakers'], declared)
+                        self.assertEqual(summary['binding'], binding)
+                        self.assertEqual(summary['speakers'], None if binding == 'partial' else output)
+                        pcm = array('f', self.audio.read_bytes())
+                        self.audio.unlink()
+                        if sys.byteorder == 'big':
+                            pcm.byteswap()
+                        for i, role in enumerate(output):
+                            ace.compare(pcm[i::len(planes)], planes[order.index(role)], role)
+
+                    # The other interpretation has a valid source order
+                    # on its own but conflicts with this track's udts.
+                    other = candidates[1 - index][2]
+                    self.invoke('decode', 0, '--ace-source-order', ','.join(other), reject=True)
+            # A same-size mask describing neither candidate cannot resolve the prefix.
+            wrong = 0x02000000 if len(planes) == 1 else 0x00061987
+            self.reject(mp4(track((unit,), wrong), fragmented=fragmented)[0])
 
     def test_rear_height_and_lower_front(self):
         # Table 7-28 groups a pair. Table B-5 addresses the two speakers separately.

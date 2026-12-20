@@ -106,9 +106,19 @@ void routing() {
     p.layout = read_layout(metadata(14, 0x1013), 2, 1, 1);
     const auto multi = channel_order(p);
     CHECK(multi.coded_roles == Roles({lfe2, std::nullopt, std::nullopt, front_left, front_right}));
-    const auto& d = p.layout;
-    const auto mapped = channel_order(p, SpeakerLayout{d[4], d[3], d[0], d[1], d[2]});
+    const auto mapped = channel_order(p, std::array{lfe2, back_centre, centre, front_left, front_right});
     CHECK(mapped.source_for_output == std::vector<std::size_t>({2, 3, 4, 1, 0}));
+
+    // Three mono streams carry C and two members of one of four pairs.
+    // Only the LFE has a unique position in the coded stream.
+    p.format.mono = p.format.stereo = 3;
+    p.layout = read_layout(metadata(7), 3, 3, 1);
+    Roles partial(10);
+    partial[0] = lfe;
+    CHECK(channel_order(p).coded_roles == partial);
+    const auto split = channel_order(p, std::array{lfe, top_rear_right, centre, top_rear_left,
+        surround_left, surround_right, top_front_left, top_front_right, front_left, front_right});
+    CHECK(split.source_for_output == std::vector<std::size_t>({2, 8, 9, 4, 5, 0, 6, 7, 3, 1}));
 }
 
 void inline_loudness() {
@@ -132,6 +142,13 @@ void inline_loudness() {
     // a valid longer L&D header and a front centre, both mono.
     const auto dual = metadata(14, 0x4000, false);
     CHECK(failure(dual, 1, 0, 0) == "unsupported_ace_metadata_prefix");
+    // A 32-bit mask with five singles and two pairs also reads as
+    // inline loudness plus four pairs, two of them split into mono.
+    const auto split = metadata(15, 0x38191, false, -2);
+    CHECK(failure(split, 5, 2, 0) == "unsupported_ace_metadata_prefix");
+    // Binaural implies two signals. The next bits cannot be read as a
+    // 6.1 preset to manufacture a second interpretation.
+    CHECK(read_layout(metadata(14, 0x480d, false), 2, 2, 1).size() == 7);
     // A 16-bit mask can also be the only valid interpretation.
     CHECK(read_layout(metadata(14, 0x000b, false), 1, 1, 1).size() == 4);
 }
@@ -141,7 +158,9 @@ void invalid() {
     for (auto end = data.begin(); end != data.end(); ++end)
         CHECK(failure(Bytes(data.begin(), end), 1, 4, 1) == "short_ace_payload");
     CHECK(failure({1, 0, 0x38}, 1, 0, 0) == "invalid_ace_stream_layout");
-    CHECK(failure(metadata(7), 3, 3, 1) == "invalid_ace_stream_layout");
+    CHECK(failure(metadata(7), 2, 3, 1) == "invalid_ace_stream_layout");
+    CHECK(failure(metadata(14, 0x11), 0, 1, 0) == "invalid_ace_stream_layout"); // Two centres, no pair.
+    CHECK(failure(metadata(3), 4, 1, 0) == "invalid_ace_stream_layout"); // Missing LFE.
     CHECK(failure(metadata(9), 1, 5, 1) == "invalid_ace_profile2_layout");
     CHECK(failure(metadata(8), 2, 4, 1) == "invalid_ace_profile2_layout");
     CHECK(failure(metadata(10), 4, 9, 2) == "invalid_ace_profile2_layout");

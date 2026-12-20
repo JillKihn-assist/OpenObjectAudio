@@ -590,7 +590,8 @@ ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32
         auto stage = OOA_STAGE_CARRIER;
         std::span<const ooa::dts::ace::Plane> block;
         try {
-            const auto packet = ooa::dts::ace::parse_packet(header, chunk.unit, ace.decoder.format());
+            const auto packet = ooa::dts::ace::parse_packet(header, chunk.unit, ace.decoder.format(),
+                                                             {.source = ace.source()});
             if (!ace.info.channel_count) {
                 stage = OOA_STAGE_BINDING;
                 ace.bind(packet);

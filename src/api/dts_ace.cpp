@@ -5,27 +5,22 @@
 
 namespace host {
 using namespace ooa;
-using namespace std::string_view_literals;
 
 AceStream::AceStream(const ooa_dts_ace_options& config)
     : options(config), decoder(config.prediction == OOA_DTS_ACE_UNARY21
-        ? dts::ace::Prediction::unary21 : dts::ace::Prediction::uniform11) {}
+        ? dts::ace::Prediction::unary21 : dts::ace::Prediction::uniform11) {
+    for (unsigned i = 0; i < options.source_count; ++i)
+        roles[i] = static_cast<SpeakerRole>(options.source_roles[i]);
+}
 
 void AceStream::bind(const dts::ace::Packet& packet) {
     const auto& layout = packet.layout;
-    SpeakerLayout source;
-    for (unsigned i = 0; i < options.source_count; ++i) {
-        const auto role = static_cast<SpeakerRole>(options.source_roles[i]);
-        const auto it = std::ranges::find(layout, role, &Speaker::role);
-        if (it == layout.end()) throw "invalid_ace_source_order"sv;
-        source.push_back(*it);
-    }
-    auto order = dts::ace::channel_order(packet, source);
+    auto order = dts::ace::channel_order(packet, source());
     source_for_output = std::move(order.source_for_output);
     info.prediction = options.prediction;
     info.lookahead_samples = std::tuple_size_v<dts::ace::Plane>;
     info.channel_count = static_cast<uint32_t>(layout.size());
-    info.binding = source.empty() ? OOA_DTS_ACE_UNIQUE : OOA_DTS_ACE_EXTERNAL;
+    info.binding = source().empty() ? OOA_DTS_ACE_UNIQUE : OOA_DTS_ACE_EXTERNAL;
     for (unsigned i = 0; i < layout.size(); ++i) {
         info.declared[i] = speaker(layout[i]);
         if (const auto role = order.coded_roles[i]) {

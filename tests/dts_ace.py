@@ -127,6 +127,31 @@ def surround(pairs, predicted):
     return wrap(audio, b'' if predicted else bytes([1, 0, preset << 3]))
 
 
+def split_pair(pairs, predicted, *, metadata=None):
+    """Two mono streams carry a right and left speaker in that order."""
+    # Table 9-17 explicit composition, 17 effective bands per stream.
+    # The mono pulses use bins 7 and 1, then 2 and 6 with inverted signs.
+    head = spectral_prefix(False, predicted) + '01' + ('000' if predicted else '1') + '0000'
+    right = pack(head + ('0100' if predicted else '1111'))
+    left = pack(head + ('1101' if predicted else '0010'))
+    if pairs:
+        # LFE, right mono, FC, left mono, then the remaining stereo pairs.
+        counts = '10' + '0' + '1101' + {1: '10', 3: '1101'}[pairs]
+        lfe = pack('0' * 9 + '111' + '00000010' * 16)
+        streams = [right, spectral(False, predicted), left]
+        streams.extend(spectral(True, predicted, i) for i in range(pairs))
+    else:
+        counts = '0' + '1100' + '0'
+        lfe = b''
+        streams = [right, left]
+    header = '0000' if predicted else '11011000' + '11111110' + counts + '00000'
+    if lfe:
+        header += f'{len(lfe):05b}'
+    header += ''.join(payload_size(len(s)) for s in streams)
+    layout = b'' if predicted else metadata or bytes([1, 0, {0: 1, 1: 3, 3: 7}[pairs] << 3])
+    return wrap(pack(header) + lfe + b''.join(streams), layout)
+
+
 def mixed_groups():
     """8.1 with two mono streams (BC, FC) and three pairs (heights, surrounds, fronts)."""
     # Tables 9-52, 9-65 and 9-69. Each BC packet codes a single band.
@@ -180,12 +205,16 @@ def expected(stereo, count, pair=0):
     return [reference([a, b, (0, 0)][:count]) for a, b in zip(initial, following)]
 
 
-def inspect(tool, data):
+def inspect(tool, data, *, reject=False):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         source.write_bytes(data)
-        rows = subprocess.check_output([tool, 'inspect', 'dts-ace', source]).splitlines()
-    reports = list(map(json.loads, rows))
+        result = subprocess.run([tool, 'inspect', 'dts-ace', source], capture_output=True)
+    if result.returncode != int(reject):
+        raise AssertionError(result)
+    if reject:
+        return
+    reports = list(map(json.loads, result.stdout.splitlines()))
     offset = 0
     for row in reports:
         payload = row['lfe_bytes'] + sum(s['bytes'] for s in row['streams'])
@@ -294,6 +323,65 @@ def check_static_metadata(tool):
     decode(tool, frame(spectral(True, False), True, metadata=short), reject=True)
 
 
+def ambiguous_layouts():
+    """One AU, coded reference planes and two possible metadata interpretations.
+
+    Each candidate gives the MP4 mask, declared roles, source order and loudness code.
+    """
+    # Explicit 16-bit TBC or a measurement followed by preset 0 (FC).
+    mono = frame(spectral(False, False), False, metadata=bytes.fromhex('01 07 20 00 00'))
+    yield mono, expected(False, 1), (
+        (0x00400000, ['TBC'], ['TBC'], None),
+        (0x00000001, ['FC'], ['FC'], 50),
+    )
+
+    # Five distinct mono pulses and two stereo streams. Mask 0x38191
+    # has five singletons. In the longer form mask 0x645 splits two pairs.
+    prefix = spectral_prefix(False, False) + '0110000'
+    signals = [pack(prefix + f'{i:03b}0') for i in range(5)]
+    planes = [reference([(i, 2 ** (8.85546875 + 9))]) for i in range(5)]
+    for pair in range(2):
+        signals.append(spectral(True, False, pair))
+        planes.extend(expected(True, 1, pair))
+    head = '11011000' + '11111110' + '0' + '111100' + '1100' + '00000'
+    audio = pack(head + ''.join(payload_size(len(s)) for s in signals)) + b''.join(signals)
+    yield wrap(audio, bytes.fromhex('01 07 80 01 c0 c8 a0')), planes, (
+        (0x0f884041, 'FC BC TFC TC TBL TBR BFC BFL BFR'.split(), 'FC BC TFC TC BFC TBL TBR BFL BFR'.split(), None),
+        (0x00061999, 'FC Ls Rs Lsr Rsr FLC FRC WL WR'.split(), 'Rs Rsr FC Lsr Ls WL WR FLC FRC'.split(), 56),
+    )
+
+
+def check_ambiguous_layouts(tool):
+    for data, planes, candidates in ambiguous_layouts():
+        inspect(tool, data, reject=True)
+        decode(tool, data, reject=True)
+        for _, declared, order, _ in candidates:
+            info, pcm = decode(tool, data, source_order=','.join(order))
+            if (info['binding'] != 'external' or info['speakers'] != declared
+                    or info['declared_speakers'] != declared or info['coded_speakers'] != order):
+                raise AssertionError(info)
+            for i, role in enumerate(declared):
+                compare(pcm[i::len(order)], planes[order.index(role)], role)
+            decode(tool, data, source_order=','.join(['FL', *order[1:]]), reject=True)
+
+    # Each pair of headers is syntactically valid. Only one carries
+    # a supported channel representation at unity gain.
+    level = 2 ** (8.85546875 + 9)
+    for header, left, right, unsupported in (
+            ('01 07 00 02 20', 'Ls', 'Rs', 'FR,FL'),     # Longer form carries 2D matrix stereo.
+            ('01 07 40 00 3f 00', 'TBL', 'TBR', 'FR,FL'),  # Gain codes 60 (short) and 56 (long).
+            ('01 07 40 00 3f 80', 'FL', 'FR', 'TBR,TBL')):  # 62 (short) and 60 (long).
+        data = split_pair(0, False, metadata=bytes.fromhex(header))
+        inspect(tool, data, reject=True)
+        decode(tool, data, reject=True)
+        decode(tool, data, source_order=unsupported, reject=True)
+        info, pcm = decode(tool, data, source_order=f'{right},{left}')
+        if info['speakers'] != [left, right] or info['binding'] != 'external':
+            raise AssertionError(info)
+        compare(pcm[::2], reference([(1, level)]), left)
+        compare(pcm[1::2], reference([(7, -level)]), right)
+
+
 def check_prediction(tool):
     # In a one-band signal the slope only changes the header. A three-bit
     # unary symbol leaves exactly the same bits for the spectral pulses.
@@ -393,6 +481,49 @@ def check_surround(tool):
                   'LFE,FL,FC,FR,Ls,Rs', 'LFE,FC,FL,FR,FL,FR', 'LFE,FC,FL,FR',
                   'LFE,FC,FL,FR,Lss,Rss', 'LFE,FC,FL,FR,Ls,Rs,', ''):
         decode(tool, surround(2, False), source_order=roles, reject=True)
+
+
+def check_split_pair(tool):
+    first = 2 ** (8.85546875 + 9)
+    second = 2 ** (8.85546875 + 614 * 9 / 1024)
+    right = reference([(7, -first), (2, second)])
+    left = reference([(1, first), (6, -second)])
+    for pairs, layout, sources in (
+            (0, 'FL FR', ('FR FL',)),
+            (1, 'FC FL FR Ls Rs LFE', ('LFE Rs FC Ls FL FR', 'LFE FR FC FL Ls Rs')),
+            (3, 'FC FL FR Ls Rs LFE TFL TFR TBL TBR', ('LFE TBR FC TBL Ls Rs TFL TFR FL FR',))):
+        data = split_pair(pairs, False) + split_pair(pairs, True)
+        declared = layout.split()
+        count = len(declared)
+        known = ['LFE'] + [None] * (count - 1) if pairs else [None, None]
+        signals = [right, *expected(False, 2), left] if pairs else [right, left]
+        for pair in range(pairs):
+            signals.extend(expected(True, 2, pair))
+        raw, pcm = decode(tool, data)
+        sync, _ = inspect(tool, data)
+        for row in (raw, sync):
+            if (row['binding'] != 'partial' or row['coded_speakers'] != known
+                    or row['speakers'] is not None or row['declared_speakers'] != declared):
+                raise AssertionError(row)
+        for i, signal in enumerate(signals, count - len(signals)):
+            compare(pcm[i::count], signal, i)
+        for source in sources:
+            order = source.split()
+            for cut in (0, 1):
+                info, mapped = decode(tool, data, source_order=','.join(order), preroll=cut)
+                if info['binding'] != 'external' or info['coded_speakers'] != order or info['speakers'] != declared:
+                    raise AssertionError(info)
+                for i, name in enumerate(declared):
+                    if mapped[i::count] != pcm[order.index(name) + cut * N * count::count]:
+                        raise AssertionError(f'wrong split source for {name} at cut {cut}')
+
+    # Either 5.1 pair can occupy the stereo slot. Crossed and reversed pairs fail.
+    data = split_pair(1, False)
+    for roles in ('LFE,Rs,FC,Ls,FR,FL', 'LFE,Rs,FC,FL,Ls,FR', 'Rs,LFE,FC,Ls,FL,FR'):
+        decode(tool, data, source_order=roles, reject=True)
+    # A new grouping under the same mask would give the pending MDCT
+    # overlaps and the external map a different source identity.
+    decode(tool, data + surround(2, False), source_order='LFE,Rs,FC,Ls,FL,FR', reject=True)
 
 
 def check_mixed_groups(tool):
@@ -508,9 +639,11 @@ if __name__ == '__main__':
     args = parser.parse_args()
     check_tones(args.tool)
     check_static_metadata(args.tool)
+    check_ambiguous_layouts(args.tool)
     check_prediction(args.tool)
     check_masking(args.tool)
     check_surround(args.tool)
+    check_split_pair(args.tool)
     check_mixed_groups(args.tool)
     check_boundaries(args.tool)
     if args.androidx:

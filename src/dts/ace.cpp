@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ace.hpp"
-#include "ace_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -45,7 +44,7 @@ unsigned low_size(Bits& bits) {
 }
 } // namespace
 
-Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous) {
+Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous, LayoutHint hint) {
     const auto audio = unit.last(frame.audio_bytes);
     Bits bits(audio);
     if (bits.flag() != frame.sync_frame) throw "ace_sync_mismatch"sv;
@@ -69,7 +68,7 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
     fmt.compact = compact;
     if (frame.sync_frame) {
         composition(bits, fmt);
-        p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt);
+        p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt, hint);
     }
 
     const auto lfe_bytes = fmt.lfe ? low_size(bits) : 0;

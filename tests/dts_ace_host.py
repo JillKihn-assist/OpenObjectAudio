@@ -8,7 +8,7 @@ import tempfile
 import dts_ace as ace
 
 
-def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, plain=None):
+def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, plain=None, split=False):
     stream = b''.join(units)
     info, pcm = ace.decode(tool, stream if plain is None else b''.join(plain), prediction=prediction)
     if (info['channels'] != channels or info['sample_rate'] != rate
@@ -19,8 +19,8 @@ def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, pl
         reference = Path(tmp) / 'reference.pcm'
         source.write_bytes(stream)
         reference.write_bytes(pcm.tobytes())  # Native floats, interleaved in coded order.
-        subprocess.run([host, source, reference, str(channels), str(rate), prediction,
-                        *(['--static-ld'] if plain is not None else []),
+        flags = ['--static-ld'] if plain is not None else ['--split-pair'] if split else []
+        subprocess.run([host, source, reference, str(channels), str(rate), prediction, *flags,
                         *(str(len(unit)) for unit in units)], check=True)
 
 
@@ -52,6 +52,9 @@ def main():
     for pairs in (2, 3, 4):
         units = (ace.surround(pairs, False), ace.surround(pairs, True)) * 2
         check(args.host, args.tool, units, 2 + pairs * 2)
+    for pairs, count in ((0, 2), (1, 6), (3, 10)):
+        units = (ace.split_pair(pairs, False), ace.split_pair(pairs, True)) * 2
+        check(args.host, args.tool, units, count, split=True)
     check(args.host, args.tool, tuple(ace.mixed_groups()), 9)
     if args.androidx:
         data = args.androidx.read_bytes()

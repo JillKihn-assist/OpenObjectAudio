@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ace_lfe.hpp"
+#include "ace_layout.hpp"
 #include "ace_stream.hpp"
 #include <ooa/dts_uhd_probe.hpp>
 #include <ooa/dts_uhd_objects.hpp>
@@ -30,7 +31,7 @@ struct Packet {
     std::array<Bytes, 9> payloads{};
 };
 
-Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous);
+Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous, LayoutHint hint = {});
 
 // Full-range streams with coded bands in a single AU or an accumulated run.
 struct AllocationStats {
