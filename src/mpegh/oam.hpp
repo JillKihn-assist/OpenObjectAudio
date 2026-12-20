@@ -36,7 +36,7 @@ public:
 
     // Called within the FD parser's bit-error boundary. Defer history
     // updates until all audio elements and AU padding have been read.
-    [[nodiscard]] BitReader payload(BitReader&) const;
+    [[nodiscard]] unsigned default_bytes() const noexcept { return default_bytes_; }
     void decode(BitReader, bool independent);
     void reset() noexcept;
 

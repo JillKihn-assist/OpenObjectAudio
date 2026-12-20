@@ -68,6 +68,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
 
     // The object path exposes synchronous dry stems and OAM on the
     // core clock. It has no STFT format-converter delay to compensate.
+    const bool hoa = mode_ == Mode::hoa;
     const bool spread = mode_ == Mode::spread;
     const bool objects = mode_ == Mode::objects || spread;
     if (c.profile_level < 11 || c.profile_level > 14 || c.sample_rate != 48000 ||
@@ -78,12 +79,14 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
     constexpr unsigned signal_limit[]{5, 9, 16, ObjectMetadata::max_objects};
     const bool has_bed = c.groups.front().type == 0;
     if (c.reference_layout.speaker_count > reference_limit[level] ||
-        c.groups.size() != unsigned(has_bed) + unsigned(objects) ||
-        (objects && c.groups.back().type != 1))
+        c.groups.size() != unsigned(has_bed) + unsigned(objects) + unsigned(hoa) ||
+        (objects && c.groups.back().type != 1) ||
+        (hoa && (has_bed || c.groups.front().type != 3 || c.groups.front().signals != HoaAmbience::channels)))
         return "unsupported MPEG-H signal groups";
     const auto bed_count = has_bed ? c.groups.front().signals : 0u;
     const auto object_count = objects ? c.groups.back().signals : 0u;
-    if (bed_count + object_count > signal_limit[level]) return "unsupported MPEG-H signal count";
+    const auto signal_count = hoa ? HoaAmbience::channels : bed_count + object_count;
+    if (signal_count > signal_limit[level]) return "unsupported MPEG-H signal count";
 
     const auto& group_layout = c.groups.front().layout;
     const auto& source = group_layout ? *group_layout : c.reference_layout;
@@ -99,8 +102,9 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
     }
     const bool preroll = !c.element_extensions.empty() && c.element_extensions.front() == 3;
     if ((mode_ == Mode::stereo && (c.reference_layout.cicp != 2 || !c.plain_channel_pair)) ||
-        c.element_lengths || !c.config_extensions.empty() || c.object_metadata.size() != unsigned(objects) ||
-        c.element_extensions.size() != unsigned(preroll) + unsigned(objects))
+        !c.config_extensions.empty() || c.object_metadata.size() != unsigned(objects) ||
+        c.hoa_metadata.size() != unsigned(hoa) ||
+        c.element_extensions.size() != unsigned(preroll) + unsigned(objects) + unsigned(hoa))
         return "unsupported MPEG-H elements or coding tools";
     const auto pad = bytes.size() * 8 - c.syntax_bits;
     if (bytes.back() & ((1u << pad) - 1)) return "invalid MPEG-H configuration padding";
@@ -108,7 +112,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
     // only unassigned slots after placing its first channel. The config
     // reader has checked its distance and the total number of signals.
     using Kind = MpeghChannelElement::Type;
-    std::vector<unsigned> free(bed_count + object_count);
+    std::vector<unsigned> free(signal_count);
     std::iota(free.begin(), free.end(), 0u);
     std::vector<FdElement> plan;
     std::size_t bed_elements = 0;
@@ -135,7 +139,15 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
         if (auto error = oam_.emplace().configure(bytes, metadata, bed_count, object_count, spread); !error.empty())
             return error;
     }
-    core_.emplace(std::move(plan));
+    if (hoa) {
+        const auto& metadata = c.hoa_metadata.front();
+        if (metadata.fragmented || metadata.preceding_elements)
+            return "unsupported MPEG-H HOA extension layout";
+        const auto config = *BitReader::from_range({bytes, metadata.bit_offset, metadata.bytes * 8});
+        if (auto error = hoa_.emplace().configure(config, c.profile_level, metadata.default_bytes); !error.empty())
+            return error;
+    }
+    core_.emplace(std::move(plan), c.element_lengths);
     indices_ = std::move(indices);
     speakers_ = std::move(roles);
     const auto& layout = objects ? source : c.reference_layout;
@@ -188,6 +200,7 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     if (!event.independent && (!started_ || event.preroll))
         return {"unsupported dependent MPEG-H entry point"};
     auto* metadata = oam_ ? &*oam_ : nullptr;
+    auto* hoa = hoa_ ? &*hoa_ : nullptr;
     if (event.preroll) {
         const auto& pre = *event.preroll;
         if (pre.apply_crossfade || pre.frames.size() != 1)
@@ -211,12 +224,12 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
             const auto& au = pre.frames.front();
             auto prior = *BitReader::from_range({bytes, au.bit_offset, au.bytes * 8});
             (void)prior.skip(2); // independent, without nested preroll
-            if (auto err = core_->decode(prior, samples_, true, metadata); !err.empty()) return {err};
+            if (auto err = core_->decode(prior, samples_, true, metadata, hoa); !err.empty()) return {err};
         }
     }
     BitReader current(bytes);
     (void)current.skip(event.audio_bit_offset);
-    if (auto err = core_->decode(current, samples_, event.independent, metadata); !err.empty()) return {err};
+    if (auto err = core_->decode(current, samples_, event.independent, metadata, hoa); !err.empty()) return {err};
     started_ = true;
     const auto& t = *event.timing;
     return {{}, true, event.independent, std::span(samples_).subspan(t.first_sample * channels(), t.samples * channels()),
@@ -232,10 +245,12 @@ void FdDecoder::reset() noexcept {
     if (raw_) {
         core_->reset();
         if (oam_) oam_->reset();
+        if (hoa_) hoa_->reset();
     } else {
         config_.clear();
         core_.reset();
         oam_.reset();
+        hoa_.reset();
         indices_.clear();
         speakers_.clear();
         layout_ = 0;

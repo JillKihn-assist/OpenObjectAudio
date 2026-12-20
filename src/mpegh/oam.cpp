@@ -72,20 +72,6 @@ std::string_view ObjectMetadata::configure(std::span<const std::uint8_t> bytes,
     return message;
 }
 
-BitReader ObjectMetadata::payload(BitReader& frame) const {
-    if (!read(frame, 1)) throw "unsupported missing MPEG-H object metadata"sv;
-    unsigned length = default_bytes_;
-    if (!read(frame, 1)) {
-        length = read(frame, 8);
-        if (length == 255) length = 253 + read(frame, 16);
-    }
-    if (!length) throw "invalid MPEG-H object metadata length"sv;
-    auto bits = frame;
-    if (!frame.skip(length * 8)) throw "truncated MPEG-H object payload"sv;
-    (void)bits.limit(length * 8);
-    return bits;
-}
-
 void ObjectMetadata::decode(BitReader bits, bool independent) {
     // ISO/IEC 23008-3, object_metadata_low_delay. Intra frames group
     // values by field. Dynamic frames update selected objects one by one.

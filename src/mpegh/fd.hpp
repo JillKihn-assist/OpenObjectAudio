@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cpe.hpp"
+#include "hoa.hpp"
 #include "oam.hpp"
 #include <ooa/speaker_layout.hpp>
 
@@ -12,7 +13,7 @@ namespace ooa::mpegh {
 struct FdResult {
     std::string_view error{};
     bool ready{}, independent{};
-    std::span<float> pcm{}; // Speaker feeds, then dry objects. Valid until the next frame.
+    std::span<float> pcm{}; // Speaker feeds then dry objects, or ACN/N3D. Valid until the next frame.
     unsigned preroll_count{}, trim_start{}, trim_end{};
 };
 
@@ -20,7 +21,7 @@ struct FdResult {
 // out-of-band configuration. MHAS carries its configuration in packets.
 class FdDecoder {
 public:
-    enum class Mode { stereo, bed, objects, spread };
+    enum class Mode { stereo, bed, objects, spread, hoa };
     explicit FdDecoder(Mode mode) : mode_(mode) {}
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
     [[nodiscard]] unsigned object_count() const noexcept { return oam_ ? oam_->count() : 0; }
@@ -31,7 +32,9 @@ public:
     [[nodiscard]] unsigned cicp_layout() const noexcept { return layout_; }
     [[nodiscard]] std::span<const std::uint32_t> cicp_speakers() const noexcept { return indices_; }
     [[nodiscard]] std::span<const SpeakerRole> speakers() const noexcept { return speakers_; }
-    [[nodiscard]] unsigned channels() const noexcept { return static_cast<unsigned>(speakers_.size()) + object_count(); }
+    [[nodiscard]] unsigned channels() const noexcept {
+        return hoa_ ? HoaAmbience::channels : static_cast<unsigned>(speakers_.size()) + object_count();
+    }
     using Bytes = std::span<const std::uint8_t>;
     [[nodiscard]] std::string_view configure(Bytes raw_config);
     [[nodiscard]] FdResult decode(Bytes raw_frame);
@@ -47,6 +50,7 @@ private:
     MpeghStream stream_;
     Mode mode_;
     std::optional<ObjectMetadata> oam_;
+    std::optional<HoaAmbience> hoa_;
     unsigned layout_{};
     std::vector<std::uint32_t> indices_;
     std::vector<SpeakerRole> speakers_;

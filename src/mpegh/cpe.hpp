@@ -12,6 +12,7 @@
 namespace ooa::mpegh {
 
 class ObjectMetadata;
+class HoaAmbience;
 
 // PCM slots for one element. Only a CPE has a second slot.
 struct FdElement {
@@ -22,7 +23,7 @@ struct FdElement {
 // One 48 kHz FD programme, sharing the FFT plans across all signals.
 class FdChannels {
 public:
-    explicit FdChannels(std::vector<FdElement> elements);
+    explicit FdChannels(std::vector<FdElement> elements, bool element_lengths = false);
     ~FdChannels();
     FdChannels(FdChannels&&) noexcept;
     FdChannels& operator=(FdChannels&&) noexcept;
@@ -30,7 +31,8 @@ public:
     // From the first core element through AU alignment. Parse every
     // spectrum before committing any overlap, arithmetic state or PCM.
     [[nodiscard]] std::string_view decode(BitReader bits, std::span<float> interleaved,
-                                          bool independent = true, ObjectMetadata* oam = nullptr);
+                                          bool independent = true, ObjectMetadata* oam = nullptr,
+                                          HoaAmbience* hoa = nullptr);
 private:
     struct State;
     std::unique_ptr<State> state_;
