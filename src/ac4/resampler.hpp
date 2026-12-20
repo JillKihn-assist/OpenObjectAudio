@@ -8,10 +8,11 @@
 
 namespace ooa::ac4 {
 
-// Worker-side conversion of interleaved blocks through 7.1 to 48 kHz
+// Worker-side conversion of interleaved channels or objects to 48 kHz
 // for frame_rate_index 0..12. Index 13 already uses the external clock.
 class Resampler {
 public:
+    static constexpr unsigned radius = 64;
     Resampler(unsigned frame_rate_index, unsigned channels);
 
     // The centred FIR needs 64 input samples of lookahead. Each push
@@ -21,6 +22,9 @@ public:
                                           FrameClock::Interval interval, bool splice);
     // Return the last interval with silence outside the signal support.
     [[nodiscard]] std::vector<float> finish();
+    // The QMF bank can supply the FIR's right wing in the same call.
+    [[nodiscard]] std::vector<float> convert(std::span<const float> interleaved,
+                                             FrameClock::Interval interval, std::span<const float> next);
 
 private:
     struct Bank;
@@ -29,6 +33,7 @@ private:
     unsigned pending_{}, remainder_{};
     std::vector<float> buffer_; // History, pending block, lookahead.
 
+    void stage(std::span<const float> interleaved, FrameClock::Interval interval);
     std::vector<float> emit(std::span<const float> next);
 };
 

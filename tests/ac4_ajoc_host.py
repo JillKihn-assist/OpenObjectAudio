@@ -6,9 +6,11 @@ from dataclasses import replace
 import sys
 import unittest
 
-from ac4_ajoc_cli import check_pcm, frame, program
+from ac4_ajoc_cli import check_pcm, dry_matrix, frame, program, updates
+from ac4_mp4 import bits
 from ac4_host import protected
 from ac4_objects_cli import frame as direct_frame
+from ac4_rate_cli import TICKS
 from ac4_surround_cli import SPEAKERS, frame as channel_frame
 from fixtures.ac4_wet import matrix, wet_program
 
@@ -205,11 +207,13 @@ class AjocObjects(unittest.TestCase):
                                 b = max(0, min(513, n-2080+1)) / 513
                                 self.assertAlmostEqual(value, probes[4*n] * 10**(-6/20) * a * (1-b), delta=1e-8)
 
-    def test_dry_only_rejects_lfe_and_resampling(self):
-        # Both have a supported static downmix. The dry 5.0 profile must
-        # reject these AUs without falling back to speaker channels.
+    def test_dry_only_profile_limits(self):
+        # A supported static downmix must never substitute for objects.
+        rejected = [frame(4, 0)]
+        if library.abi < (1, 68):
+            rejected.append(frame(3, 0, index=3))
         with library.ac4_reader(ajoc='objects') as reader:
-            for packet in (frame(4, 0), frame(3, 0, index=3)):
+            for packet in rejected:
                 with self.assertRaises(ooa.Error) as failure:
                     reader.push(packet)
                 self.assertEqual(failure.exception.status_name, 'unsupported')
@@ -306,6 +310,200 @@ class AjocObjects(unittest.TestCase):
         with library.ac4_reader(ajoc='objects', input_mode='access_unit', epoch=43) as clean:
             expected, = clean.decode([first])
         self.assertEqual(recovered, expected)
+
+
+class AjocRates(unittest.TestCase):
+    def setUp(self):
+        if library.abi < (1, 68):
+            self.skipTest('A-JOC resampling requires ABI 1.68')
+
+    def test_terminal_overlap_diagnostic(self):
+        # Eight separate 96-sample windows. Increasing noise-fill gains
+        # put the overflow in the right half of the last IMDCT window.
+        quiet = [(0, 4), (0, 5), (100, 8), (0, 1)]
+        info = [(3, 2), (1, 6)]
+        sections = [(1, 4), (0, 3), (0, 4), (7, 3), (0, 3)] + [(0, 4), (7, 3), (1, 3)]*7
+        rising = sections + [(12, 5), (112, 8), (1, 1)] + [(7, 6)]*70 + [(3, 4)]
+        data = [(0, 3), (0, 4), (0, 2), (9, 4), (0, 7)] + info + rising + quiet + [(0, 1)]
+        data += info*2 + quiet*2 + [(0, 1)] + info + quiet
+        data += dry_matrix(1) + [(0, 2)] + updates(1, True)
+        first = frame(3, 1, index=9, objects=1)
+        last = frame(3, 2, index=9, objects=1, audio=bits(data))
+        for splice in (False, True):
+            with self.subTest(splice=splice), library.ac4_reader(ajoc='objects') as reader:
+                self.assertEqual(reader.push(first), (len(first), None))
+                self.assertEqual(reader.push(last), (len(last), None))
+                with self.assertRaises(ooa.Error) as failure:
+                    if splice:
+                        reader.push(frame(3, 0, index=9, objects=1))
+                    else:
+                        reader.finish()
+                diag = failure.exception.diagnostic
+                self.assertEqual((diag['stage'], diag['access_unit'], diag['byte']), ('base', 1, len(first)))
+
+    def push_and_drain(self, reader, units, deliveries, *, raw=False):
+        # A byte-stream push sees the whole suffix. A raw push sees
+        # exactly one MP4 sample. Both deliver at most one AU per call.
+        stream = None if raw else memoryview(b''.join(units))
+        position = 0
+        blocks = []
+        for i, unit in enumerate(units):
+            used, block = reader.push(unit if raw else stream[position:])
+            self.assertEqual(used, len(unit))
+            position += used
+            if deliveries[i] is None:
+                self.assertIsNone(block)
+            else:
+                self.assertEqual(block.access_unit, deliveries[i])
+                blocks.append(block)
+        while len(blocks) < len(units):
+            block = reader.finish()
+            self.assertIsNot(block, ooa.END)
+            self.assertEqual(block.access_unit, len(blocks))
+            blocks.append(block)
+        self.assertIs(reader.finish(), ooa.END)
+        return blocks
+
+    def test_wrapped_clocks_and_drain(self):
+        # Table 47. Start at phase 4, then cross 1020 -> 1 with both
+        # independent and dependent frames. Use the last legal update.
+        counters = (1019, 1020, 1, 2, 3)
+        for index, ticks in enumerate(TICKS):
+            edges = [(4+i)*ticks//5 - 4*ticks//5 for i in range(6)]
+            offsets = [b-a-1 for a, b in zip(edges, edges[1:])]
+            delay = 1 if index < 5 else 2 if index < 11 else 3
+            deliveries = [None] * delay + list(range(5-delay))
+            for mode, width in (('objects', 6), ('wet', 4)):
+                with self.subTest(index=index, mode=mode):
+                    wet = mode == 'wet'
+                    if wet:
+                        packets = wet_program(lfe=True, index=index, counters=counters, offsets=offsets)
+                        units = [p[4:] for p in packets]
+                    else:
+                        units = program(3, index, counters=counters, offsets=offsets)
+                        units[1] = protected(units[1])
+                    with library.ac4_reader(ajoc=mode, epoch=17,
+                                            input_mode='access_unit' if wet else 'byte_stream') as reader:
+                        blocks = self.push_and_drain(reader, units, deliveries, raw=wet)
+                        reader.reset(epoch=17)
+                        chunks = units
+                        if not wet:
+                            stream = b''.join(units)
+                            chunks = (stream[i:i+7] for i in range(0, len(stream), 7))
+                        self.assertEqual(list(reader.decode(chunks, preroll=3)), blocks[3:])
+                    for i, block in enumerate(blocks):
+                        self.assertEqual((block.epoch, block.sequence_counter, block.independent),
+                                         (17, counters[i], i % 2 == 0))
+                        self.assertEqual((block.source_byte_offset, block.source_bytes),
+                                         (sum(map(len, units[:i])), len(units[i])))
+                        self.assertEqual((block.sample_rate, block.frame_rate_index, block.lookahead_access_units),
+                                         (48000, index, delay))
+                        self.assertEqual((block.start_sample, block.frames), (edges[i], edges[i+1]-edges[i]))
+                        self.assertEqual((block.object_count, block.channels, block.lfe_first, block.speakers),
+                                         (width, width, wet, ()))
+                        self.assertEqual(len(block.pcm), width * block.frames)
+                        self.assertTrue(block.oamd_bound)
+                        self.assertEqual([(u.signal_index, u.sample_offset) for u in block.object_updates],
+                                         [(j, offsets[i]) for j in range(width)])
+                        for ch in range(width):
+                            self.assertTrue(any(block.pcm[ch::width]))
+
+    def test_splice_phase_and_scene(self):
+        # 119.88 Hz. Splice after one and three pending AUs, then
+        # splice again while two AUs of the earlier segment await delivery.
+        counters = (15, 0, 17, 18, 0, 0, 1, 2)
+        sizes = (400, 400, 401, 400, 401, 400, 400, 401)
+        deliveries = (None, 0, None, None, 1, 2, 3, 4)
+
+        def packet(i, seq):
+            return frame(4, seq, index=11, objects=3, matrix=matrix(0), sample_offset=sizes[i]-1,
+                         dialnorm=92+i)
+
+        units = [packet(i, seq) for i, seq in enumerate(counters)]
+        with library.ac4_reader(ajoc='wet') as reader:
+            blocks = self.push_and_drain(reader, units, deliveries)
+            # Stop iteration with unconsumed sync frames in Python and
+            # delayed output in C. finish() must exhaust both in order.
+            reader.reset(epoch=0)
+            pending = reader.decode([b''.join(units)])
+            self.assertEqual(next(pending), blocks[0])
+            pending.close()
+            self.assertEqual([reader.finish() for _ in units[1:]], blocks[1:])
+            self.assertIs(reader.finish(), ooa.END)
+            # Each zero continues the phase. Decode the four segments
+            # independently with matching phases and fresh filter history.
+            expected = []
+            for start, segment in ((0, (15,)), (1, (16, 17, 18)), (4, (19,)), (5, (0, 1, 2))):
+                reader.reset()
+                expected.extend(reader.decode(packet(i, seq) for i, seq in enumerate(segment, start)))
+        self.assertEqual(len(blocks), len(expected))
+        for i, (block, clean) in enumerate(zip(blocks, expected)):
+            self.assertEqual((block.sequence_counter, block.input_dialnorm_dbfs), (counters[i], -(92+i)/4))
+            self.assertEqual((block.start_sample, block.frames), (sum(sizes[:i]), sizes[i]))
+            self.assertEqual((block.pcm, block.object_updates), (clean.pcm, clean.object_updates))
+        if library.can_render_adm_allocentric():
+            from ooa.ac4_scene import render_objects
+            rendered = list(render_objects(library, blocks, layout='5.1.4'))
+            self.assertEqual(len(rendered), len(blocks))
+            for i, (out, block) in enumerate(zip(rendered, blocks)):
+                self.assertEqual((out.start_sample, out.sample_count, len(out.planes)),
+                                 (block.start_sample, block.frames, 10))
+                lfe = block.pcm[::4]
+                if i == 0 or counters[i] == 0:
+                    self.assertFalse(any(any(p[:-1]) for p in out.planes))
+                    self.assertNotEqual(lfe[-1], 0)
+                    self.assertEqual(out.planes[3][-1], lfe[-1])
+                else:
+                    self.assertEqual(out.planes[3], lfe)
+
+    def test_maximum_width_and_reset_while_delayed(self):
+        with library.ac4_reader(ajoc='wet') as reader:
+            packets = wet_program(lfe=True, index=11, objects=17)
+            for unit in packets[:3]:
+                self.assertEqual(reader.push(unit), (len(unit), None))
+            reader.reset()
+            blocks = list(reader.decode(packets))
+        with library.ac4_reader(ajoc='wet') as reader:
+            plain = list(reader.decode(wet_program(index=11, objects=17)))
+        self.assertEqual((len(blocks), len(plain)), (5, 5))
+        for i, (block, points) in enumerate(zip(blocks, plain)):
+            self.assertEqual((block.epoch, block.access_unit, block.start_sample), (1, i, points.start_sample))
+            self.assertEqual((block.lfe_first, block.object_count, block.channels), (True, 18, 18))
+            self.assertEqual([u.signal_index for u in block.object_updates], list(range(18)))
+            self.assertTrue(any(block.pcm[::18]))
+            for j in range(17):
+                self.assertTrue(any(points.pcm[j::17]))
+                self.assertEqual(block.pcm[j+1::18], points.pcm[j::17])
+
+    def test_bad_input_discards_delayed_objects(self):
+        prefix = program(3, 11)[:3]
+        # Slot 6 is outside a 384-sample transform. Sample 400 is
+        # legal in AU 2 but outside AU 3 on the output clock.
+        bad = dry_matrix(6)
+        bad[3] = (6*64, 11)
+        errors = ((frame(3, 3, index=11, matrix=bad), 'corrupt', 'base'),
+                  (frame(3, 3, index=11, sample_offset=400), 'corrupt', 'oamd'),
+                  (protected(frame(3, 3, index=11))[:-1], 'truncated', 'framing'))
+        for packet, status, stage in errors:
+            with self.subTest(stage=stage), library.ac4_reader(ajoc='objects', epoch=9) as reader:
+                for unit in prefix:
+                    self.assertEqual(reader.push(unit), (len(unit), None))
+                with self.assertRaises(ooa.Error) as failure:
+                    if status == 'truncated':
+                        self.assertEqual(reader.push(packet), (len(packet), None))
+                        reader.finish()
+                    else:
+                        reader.push(packet)
+                self.assertEqual(failure.exception.status_name, status)
+                d = failure.exception.diagnostic
+                self.assertEqual((d['stage'], d['access_unit'], d['byte'], d['epoch']),
+                                 (stage, 3, sum(map(len, prefix)), 9))
+                with self.assertRaises(ooa.Error) as retry:
+                    reader.finish()
+                self.assertEqual(retry.exception.diagnostic, d)
+                reader.reset()
+                recovered, = reader.decode(prefix[:1])
+                self.assertEqual((recovered.epoch, recovered.access_unit, recovered.start_sample), (10, 0, 0))
 
 
 if __name__ == '__main__':

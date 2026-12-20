@@ -553,7 +553,8 @@ with zipfile.ZipFile(inputs.part1) as a, zipfile.ZipFile(inputs.part2) as b:
             report = self.report("core")
             self.assertEqual([c["component"] for c in report["components"]],
                              ["kissfft", "etsi-ac4-asf-tables", "etsi-ac4-ajoc-tables"])
-            self.assertEqual(report["features"][-3:], ["ac4_ajoc_core", "ac4_ajoc_objects", "ac4_ajoc_wet"])
+            self.assertEqual(report["features"][-4:],
+                             ["ac4_ajoc_core", "ac4_ajoc_objects", "ac4_ajoc_wet", "ac4_ajoc_rates"])
             flags = dict(arg[2:].split("=", 1) for arg in report["cmake_configure"] if arg.startswith("-D"))
             self.assertEqual(flags["OOA_BUILD_JOC_SIGNAL"], "OFF")
             self.assertEqual(flags["OOA_ETSI_ISF_TABLES_DIR"], "")
@@ -569,8 +570,7 @@ with zipfile.ZipFile(inputs.part1) as a, zipfile.ZipFile(inputs.part2) as b:
             self.assertEqual(self.build("core", asf=True), 0)
             core = self.report("core")
             self.assertEqual(core["build_tree"], "reused")
-            self.assertNotIn("ac4_ajoc_objects", core["features"])
-            self.assertNotIn("ac4_ajoc_wet", core["features"])
+            self.assertEqual(core["features"], report["features"][:-3])
             self.assertIn("-DOOA_AC4_AJOC_TABLES_DIR=", core["cmake_configure"])
             self.assertIn("-DOOA_ETSI_ISF_ARCHIVE=", core["cmake_configure"])
             self.assertIn("-DOOA_AC4_AJOC_PDF=", core["cmake_configure"])
@@ -1348,12 +1348,15 @@ class PackageTests(unittest.TestCase):
         abi65 = {"major": 1, "minor": 65}
         core = [*objects, "ac4_ajoc_core"]
         sdk_package.check_ac4_asf({**metadata, "features": core, "abi": abi65}, {})
+        abi68 = {"major": 1, "minor": 68}
+        sdk_package.check_ac4_asf({**metadata, "features": core, "abi": abi68}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
                         {"abi": abi62}, {"features": surround},
                         {"abi": abi64, "features": objects[:-1]}, {"abi": abi63, "features": objects},
                         {"abi": abi64, "features": [*seven, "ac4_oamd"]},
                         {"abi": abi65, "features": objects}, {"abi": abi64, "features": core},
                         {"abi": abi65, "features": [*core, "ac4_ajoc_objects"]},
+                        {"abi": abi68, "features": [*core, "ac4_ajoc_rates"]},
                         {"abi": abi62, "features": seven}, {"abi": abi63, "features": surround},
                         {"features": ["ac4_asf_multichannel"], "abi": abi62},
                         {"dependencies": {"kissfft": dependencies["kissfft"]}},
@@ -1426,7 +1429,13 @@ class PackageTests(unittest.TestCase):
             root = package.name.removesuffix(".tar.gz")
             metadata = json.loads(archive.extractfile(f"{root}/{sdk_package.METADATA}").read())
         self.assertEqual(metadata["materials"]["etsi-ac4-ajoc-pdf"], digest)
+        abi67 = {"major": 1, "minor": 67}
+        abi68 = {"major": 1, "minor": 68}
+        rates = [*features, "ac4_ajoc_rates"]
+        sdk_package.check_ac4_asf({**metadata, "abi": abi67}, {})
+        sdk_package.check_ac4_asf({**metadata, "abi": abi68, "features": rates}, {})
         for changes in ({"abi": {"major": 1, "minor": 65}}, {"features": features[:-1]},
+                        {"abi": abi67, "features": rates}, {"abi": abi68},
                         {"features": [*features[:-2], "ac4_ajoc_wet"]},
                         {"dependencies": {**dependencies, "ac4-ajoc": dry}},
                         {"materials": {k: v for k, v in metadata["materials"].items() if k != "etsi-ac4-ajoc-pdf"}},

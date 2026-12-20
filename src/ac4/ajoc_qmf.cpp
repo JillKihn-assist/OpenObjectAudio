@@ -10,8 +10,6 @@
 namespace ooa::ac4 {
 namespace {
 constexpr unsigned hop = 64;
-constexpr unsigned samples = internal_samples(13);
-constexpr unsigned slots = samples / hop;
 constexpr unsigned channels = ajoc_channels;
 using Bands = std::array<std::complex<double>, hop>;
 using Downmix = std::array<Bands, channels + 1>; // Optional LFE follows the five fullband inputs.
@@ -24,23 +22,34 @@ Bands apply_row(const AjocRow& row, const Downmix& downmix) {
     return result;
 }
 
-// Part 1 Table 188 and §5.7.1. In SIMPLE mode the six QMF history slots
-// commute with analysis. One frame of control delay puts the first input
-// hop at IMDCT sample 1312. The bank pair peaks at 577, so trimming 289
-// samples after synthesis aligns sample 0 with the half-frame IMDCT origin.
-constexpr unsigned delay = 352 + 6 * hop;
-constexpr unsigned trim = delay + 577 - samples / 2;
-constexpr unsigned preview = (trim + hop - 1) / hop;
-constexpr unsigned history = delay - preview * hop;
-constexpr unsigned carry = preview * hop - trim;
+// TS 103 190-1 Table 188, in frame_rate_index order. SIMPLE mode
+// retains six QMF slots (§5.7.1), independent of the transform length.
+struct Alignment { unsigned pcm, controls; };
+constexpr Alignment alignment[]{
+    {288,1}, {288,1}, {352,1}, {96,1}, {96,1}, {960,2}, {960,2},
+    {1056,2}, {672,2}, {672,2}, {1312,4}, {864,4}, {864,4}, {352,1}
+};
+static_assert(std::size(alignment) == frame_lengths.size());
 } // namespace
 
-AjocQmf::AjocQmf(unsigned fullband_upmix, bool lfe) {
+AjocQmf::AjocQmf(unsigned fullband_upmix, bool lfe, unsigned index) : samples_(internal_samples(index)) {
+    const auto [pcm, controls] = alignment[index];
+    // The first controlled hop starts at origin in the IMDCT stream.
+    // Remove the bank pair's 577-sample peak delay relative to half a
+    // transform. Process enough whole hops to supply the FIR's right wing.
+    const auto origin = controls * samples_ - pcm - 6 * hop;
+    const auto trim = samples_ / 2 + 577 - origin;
+    const auto right = index == 13 ? 0 : Resampler::radius;
+    preview_ = (trim + right + hop - 1) / hop;
+    const auto ahead = origin + preview_ * hop;
+    lookahead_ = priming_ = (ahead + samples_ - 1) / samples_;
+    history_ = lookahead_ * samples_ - ahead;
+    if (right) resampler_.emplace(index, fullband_upmix + lfe);
     for (unsigned ch = 0; ch < channels + lfe; ++ch) analysis_.emplace_back(ajoc::qwin);
     for (unsigned o = 0; o < fullband_upmix + lfe; ++o) synthesis_.emplace_back(ajoc::qwin);
     current_.dry.resize(fullband_upmix);
-    samples_.resize((history + samples) * analysis_.size());
-    carry_.resize(carry * synthesis_.size());
+    input_.resize((history_ + samples_) * analysis_.size());
+    carry_.resize((preview_ * hop - trim) * synthesis_.size());
 }
 
 void AjocQmf::advance(const AjocFrame& frame, unsigned slot) {
@@ -70,36 +79,41 @@ void AjocQmf::advance(const AjocFrame& frame, unsigned slot) {
     --remaining_;
 }
 
-std::vector<float> AjocQmf::emit(std::span<const float> input, const AjocFrame& next) {
-    // A whole number of hops covers the synthesis trim. Preserve the
-    // surplus samples for the following AU, including on the first push.
+std::vector<float> AjocQmf::emit(std::span<const float> input) {
     const auto inputs = analysis_.size();
     const bool lfe = inputs > channels;
     const auto objects = synthesis_.size();
-    std::vector<float> output(pending_ ? samples * objects : 0);
-    if (pending_)
-        std::transform(carry_.begin(), carry_.end(), output.begin(),
-                       [](double x) { return pcm_sample(x, PcmOverflow::filter); });
-    std::ranges::copy(input, samples_.data() + history * inputs);
+    const auto carry = carry_.size() / objects;
+    const auto slots = samples_ / hop;
+    std::vector<float> output(priming_ ? 0 : samples_ * objects);
+    const auto checked = [](double x) { return pcm_sample(x, PcmOverflow::filter); };
+    if (!priming_) std::ranges::transform(carry_, output.begin(), checked);
+    auto current = input_.begin() + history_ * inputs;
+    if (input.empty()) std::fill(current, input_.end(), 0.f);
+    else std::ranges::copy(input, current);
     Downmix downmix;
     std::array<double, hop> pcm;
+    const AjocFrame hold{};
     for (unsigned i = 0; i < slots; ++i) {
         for (unsigned ch = 0; ch < inputs; ++ch) {
-            for (unsigned n = 0; n < hop; ++n) pcm[n] = samples_[(i * hop + n) * inputs + ch];
+            for (unsigned n = 0; n < hop; ++n) pcm[n] = input_[(i * hop + n) * inputs + ch];
             analysis_[ch].process(pcm, downmix[ch]);
         }
-        const auto slot = i + preview;
-        if (slot >= slots) advance(next, slot - slots);
-        else if (pending_) advance(*pending_, slot);
-        else continue; // Prime analysis before the first control slot.
+        // At 120 fps the preview alone spans more than a whole AU.
+        // Before the first control only analysis runs; after the last
+        // control an unfinished ramp continues through the closing overlap.
+        const auto slot = i + preview_;
+        if (slot / slots < priming_) continue;
+        const auto frame = slot / slots - priming_;
+        advance(frame < pending_.size() ? pending_[frame].control : hold, slot % slots);
 
         const auto synthesize = [&](unsigned o, const Bands& bands) {
             synthesis_[o].process(bands, pcm);
             for (unsigned n = 0; n < hop; ++n) {
                 const auto position = carry + i * hop + n;
-                if (position >= samples)
-                    carry_[(position - samples) * objects + o] = pcm[n];
-                else if (pending_)
+                if (position >= samples_)
+                    carry_[(position - samples_) * objects + o] = pcm[n];
+                else if (!priming_)
                     output[position * objects + o] = pcm_sample(pcm[n], PcmOverflow::filter);
             }
         };
@@ -124,12 +138,28 @@ std::vector<float> AjocQmf::emit(std::span<const float> input, const AjocFrame& 
             synthesize(o + lfe, mixed);
         }
     }
-    std::ranges::copy(input.last(history * inputs), samples_.begin());
-    return output;
+    std::copy(input_.begin() + samples_ * inputs, input_.end(), input_.begin());
+    if (priming_) {
+        --priming_;
+        return {};
+    }
+    const auto interval = pending_.front().interval;
+    pending_.pop_front();
+    if (!resampler_) return output;
+    // The right wing is silence at a splice or EOS, even if the QMF
+    // filter tail itself continues beyond the final programme sample.
+    const auto end = output.size();
+    if (!pending_.empty()) {
+        output.resize(end + Resampler::radius * objects);
+        std::transform(carry_.begin(), carry_.begin() + Resampler::radius * objects,
+                       output.begin() + end, checked);
+    }
+    const std::span<const float> all(output);
+    return resampler_->convert(all.first(end), interval, all.subspan(end));
 }
 
-std::vector<float> AjocQmf::push(std::span<const float> input, AjocFrame frame) {
-    if (!pending_) {
+std::vector<float> AjocQmf::push(std::span<const float> input, AjocFrame frame, FrameClock::Interval interval) {
+    if (pending_.empty()) {
         const auto count = frame.layout.count;
         current_.wet.resize(current_.dry.size() * count);
         current_.pre.resize(count);
@@ -137,16 +167,17 @@ std::vector<float> AjocQmf::push(std::span<const float> input, AjocFrame frame) 
         for (unsigned d = 0; d < count; ++d)
             if (frame.layout.enabled[d]) wet_.emplace_back().index = d;
     }
-    auto output = emit(input, frame);
-    pending_ = std::move(frame);
-    return output;
+    pending_.push_back({std::move(frame), interval});
+    return emit(input);
 }
 
 std::vector<float> AjocQmf::finish(std::span<const float> tail) {
-    if (!pending_) return {};
-    auto output = emit(tail, {}); // Continue the last ramp through the synthesis trim.
-    pending_.reset();
-    return output;
+    if (pending_.empty()) return {};
+    while (priming_) {
+        (void)emit(tail);
+        tail = {};
+    }
+    return emit(tail);
 }
 
 } // namespace ooa::ac4

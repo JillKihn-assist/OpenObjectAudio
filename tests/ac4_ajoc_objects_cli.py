@@ -8,32 +8,36 @@ import sys
 import unittest
 
 from ac4_ajoc_cli import AjocFile, core_element, dry_matrix, frame, mp4, program, surround
+from ac4_ajoc_wet_cli import alignment
 from ac4_mp4 import bits
+from ac4_rate_cli import LENGTHS, TICKS, filtered_at
 
 
-def qmf_uniform(signal, gain):
+def qmf_uniform(signal, gain, n=2048):
     # Part 1 §§5.7.3–4. For a frequency-independent row the real
     # modulation product is a cosine sum over all 64 subbands. It
     # vanishes unless the two phase indices sum to 128 (+1) or 0 (−1).
     # Place each slot's ten taps directly on the absolute PCM timeline.
-    frames = len(signal) - 2048
+    start, trim = alignment(n)
+    frames = len(signal) - n
     output = [0.] * frames
-    for slot in range(frames // 64 + 5):
-        last = 2048 - 352 - 6*64 + slot*64 + 63
-        u = [sum(QWIN[i]*signal[last-i] for i in range(j, 640, 128)) for j in range(128)]
+    for slot in range((frames + trim + 63)//64):
+        last = start + slot*64 + 63
+        u = [sum(QWIN[i]*signal[last-i] for i in range(j, 640, 128) if 0 <= last-i < len(signal))
+             for j in range(128)]
         u[0] = -u[0]
         level = gain(slot)
         for tap, window in enumerate(QWIN):
-            index = slot*64 + tap - 289
+            index = slot*64 + tap - trim
             if 0 <= index < frames:
                 output[index] += level * window * u[-tap % 128]
     return output
 
 
-def basis(channel, spectra):
+def basis(channel, spectra, n=2048):
     # A final silent transform closes the previous right half-window.
-    blocks = [(2048, [(k, v) for k, v in enumerate(row[channel], 1) if v]) for row in spectra]
-    return array('f', surround.switching.reference(blocks + [(2048, [])]))
+    blocks = [(n, [(k, v) for k, v in enumerate(row[channel], 1) if v]) for row in spectra]
+    return array('f', surround.switching.reference(blocks + [(n, [])], full=n))
 
 
 class DryObjects(AjocFile):
@@ -49,7 +53,7 @@ class DryObjects(AjocFile):
         self.assertNotIn('speakers', report)
         actual = struct.unpack('<61440f', data)
         reference = [qmf_uniform(basis(i, surround.SPECTRA), lambda t: 1025/1024) for i in range(5)]
-        reference.append([l-r for l, r in zip(reference[0], reference[1])])
+        reference.append([left-right for left, right in zip(reference[0], reference[1])])
         for ch, plane in enumerate(reference):
             error = max(abs(x-y) for x, y in zip(actual[ch::6], plane))
             self.assertLess(error, 4e-9, f'object {ch}')
@@ -84,6 +88,33 @@ class DryObjects(AjocFile):
         self.assertLess(max(abs(x-y) for x, y in zip(struct.unpack('<6144f', data), expected)), 4e-9)
         self.run_file(first + frame(3, 0, objects=1, matrix=hold, rate=44100), reject=True)
 
+    def test_last_slot_and_long_ramp(self):
+        # A 64-slot ramp can span 12 AUs. Probe both sides of every
+        # boundary, including 1020 -> 1 and the final overlap.
+        count = 14
+        hold = [(0, 3), (1, 1), (0, 3)]
+        for index, (n, ticks) in enumerate(zip(LENGTHS, TICKS)):
+            with self.subTest(index=index):
+                start = n//64 - 1
+                matrix = dry_matrix(1)
+                matrix[3] = (start*64 + 63, 11)
+                raw = b''.join(frame(3, (1018+i)%1020 + 1, objects=1, index=index, independent=i == 0,
+                                     matrix=hold if i else matrix) for i in range(count))
+                report, data = self.run_file(raw)
+                self.assertEqual(report['stage'], 'resampled_ajoc_dry_qmf')
+                boundaries = [(i+4)*ticks//5 - 4*ticks//5 for i in range(count+1)]
+                samples = struct.unpack(f'<{boundaries[-1]}f', data)
+                signal = basis(0, [surround.SPECTRA[0]]*count, n)
+                reference = array('f', qmf_uniform(signal, lambda t: min(1, max(0, (t+1-start)/64))*1025/1024, n))
+                hz = 48000*5*n/ticks
+                for edge in boundaries:
+                    for m in range(max(edge-3, 0), min(edge+4, len(samples))):
+                        t = (4*ticks//5+m)*5*n/ticks - 4*n
+                        self.assertAlmostEqual(samples[m], filtered_at(reference, t, hz), delta=4e-9)
+                if start < 31:
+                    matrix[3] = ((start+1)*64, 11)
+                    self.run_file(frame(3, 0, objects=1, index=index, matrix=matrix), reject=True)
+
     def test_dialogue_and_oamd_do_not_apply_gain(self):
         # Table 82: every prefix length, followed by a repeated
         # configuration with new coefficients, then coefficient reuse.
@@ -110,7 +141,7 @@ class DryObjects(AjocFile):
         short = bits(core_element(3, 0, 13) + dry_matrix(6)[:-3])
         no_blocks = [(1, 1), (0, 4)]
         extension = [(1, 1), (0, 1), (1, 1), (0, 1), (0, 8)]
-        for packet in (frame(4, 0), frame(3, 0, adaptive=True), frame(3, 0, index=3),
+        for packet in (frame(4, 0), frame(3, 0, adaptive=True),
                        frame(3, 0, objects=18, compat=7), frame(3, 0, assignment=bed),
                        frame(3, 0, audio=short), frame(3, 0, matrix=[(1, 3)]),
                        frame(3, 0, update_fields=no_blocks), frame(3, 0, common=extension),

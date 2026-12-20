@@ -125,6 +125,8 @@ def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
     wet = "ac4_ajoc_wet" in metadata["features"]
     if wet != (ajoc and version >= (1, 66)):
         raise BuildError("ac4_ajoc_wet capability disagrees with A-JOC objects or ABI")
+    if ("ac4_ajoc_rates" in metadata["features"]) != (ajoc and version >= (1, 68)):
+        raise BuildError("ac4_ajoc_rates capability disagrees with A-JOC objects or ABI")
     if version < (1, 61):
         if enabled:
             raise BuildError("AC-4 ASF requires ABI 1.61 or later")

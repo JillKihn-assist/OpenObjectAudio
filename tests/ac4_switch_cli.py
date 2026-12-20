@@ -65,7 +65,8 @@ def pair(seq, left, right, sap):
 @lru_cache(None)
 def kbd(n):
     # Table 186. Integrate I0 at midpoints, cancelling common constants.
-    alpha = {2048: 3, 1536: 3, 1024: 4, 768: 4, 512: 4.5, 384: 4.5, 256: 5, 128: 6, 96: 6}[n]
+    alpha = {2048: 3, 1920: 3, 1536: 3, 1024: 4, 960: 4, 768: 4,
+             512: 4.5, 384: 4.5, 256: 5, 128: 6, 96: 6}[n]
     nodes = [math.cos(math.pi * (i + .5) / 48) for i in range(48)]
     kernel = []
     for i in range(n + 1):

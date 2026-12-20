@@ -7,13 +7,14 @@ import ctypes as C
 from dataclasses import dataclass
 from functools import partial
 
-from . import F64, U32
+from . import F64, FEATURES, U32
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
 
 _AC4_ASF_MULTICHANNEL = 2
 _AC4_ASF_SEVEN_CHANNELS = 4
 _AC4_DIRECT_OBJECTS = 8
 _AC4_BIND_OAMD = 16
+_AC4_AJOC_RATES = 256
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
                "wet": (128, "ac4_ajoc_wet")}
 _OBJECT_MODE = 0xffffffff
@@ -123,7 +124,10 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     For A-JOC, choose the 5.0/5.1 downmix ('core') or reconstructed objects
     with bound OAMD. 'objects' accepts dry matrices on a 5.0 downmix. 'wet'
     also accepts decorrelated contributions and 5.1 downmixes with LFE.
-    Leave the other signal options disabled.
+    Leave the other signal options disabled. Both object modes enable frame
+    rate indices 0–12 when the library reports "ac4_ajoc_rates" (ABI 1.68).
+    Object reconstruction can delay up to three AUs. Call finish() until
+    ooa.END or use decode() to drain all remaining blocks.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
@@ -143,6 +147,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
             if multichannel or seven_channels or direct_objects or bind_oamd:
                 raise ValueError("ajoc is mutually exclusive with channel, direct_objects and bind_oamd options")
             config.required_flags, feature = _AJOC_MODES[ajoc]
+            if ajoc != "core" and library._capability(FEATURES.index("ac4_ajoc_rates")).supported:
+                config.required_flags |= _AC4_AJOC_RATES
         elif bind_oamd and not direct_objects:
             raise ValueError("bind_oamd requires direct_objects")
         elif direct_objects:

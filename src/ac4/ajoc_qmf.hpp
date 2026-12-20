@@ -3,21 +3,26 @@
 
 #include "ajoc_decorr.hpp"
 #include "ajoc_matrix.hpp"
+#include "resampler.hpp"
 #include <ooa/qmf.hpp>
 
+#include <deque>
 #include <optional>
 
 namespace ooa::ac4 {
 
-// One static SIMPLE 5.0/5.1 downmix, index 13. A new segment starts with a
-// fresh bank. Each output belongs to the preceding matrix and metadata AU.
+// One static SIMPLE 5.0/5.1 segment. The QMF and FIR share input
+// lookahead. Each nonempty result represents exactly one original AU.
 class AjocQmf {
 public:
-    explicit AjocQmf(unsigned fullband_upmix, bool lfe = false);
+    explicit AjocQmf(unsigned fullband_upmix, bool lfe = false, unsigned index = 13);
 
-    [[nodiscard]] std::vector<float> push(std::span<const float> interleaved, AjocFrame frame);
-    // The last IMDCT right half is windowed against a zero spectrum.
-    [[nodiscard]] std::vector<float> finish(std::span<const float> tail);
+    [[nodiscard]] unsigned lookahead() const noexcept { return lookahead_; }
+    [[nodiscard]] unsigned pending_count() const noexcept { return static_cast<unsigned>(pending_.size()); }
+    [[nodiscard]] std::vector<float> push(std::span<const float> interleaved, AjocFrame frame,
+                                          FrameClock::Interval interval = {});
+    // Supply the closing IMDCT overlap on the first call, then no input.
+    [[nodiscard]] std::vector<float> finish(std::span<const float> tail = {});
 
 private:
     struct WetSignal {
@@ -28,14 +33,20 @@ private:
     std::vector<QmfAnalysis> analysis_;
     std::vector<QmfSynthesis> synthesis_;
     std::vector<WetSignal> wet_;
-    std::optional<AjocFrame> pending_;
+    struct Pending {
+        AjocFrame control;
+        FrameClock::Interval interval;
+    };
+    std::deque<Pending> pending_;
+    std::optional<Resampler> resampler_;
+    unsigned samples_, preview_, history_, lookahead_, priming_;
     AjocMatrix current_, target_;
     unsigned remaining_{};
-    std::vector<float> samples_;
+    std::vector<float> input_;
     std::vector<double> carry_;
 
     void advance(const AjocFrame& frame, unsigned slot);
-    std::vector<float> emit(std::span<const float> samples, const AjocFrame& next);
+    std::vector<float> emit(std::span<const float> input);
 };
 
 } // namespace ooa::ac4

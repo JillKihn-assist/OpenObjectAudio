@@ -81,7 +81,7 @@ void decode_row(BitReader& bits, const AjocLayout& layout, const Control& contro
 }
 } // namespace
 
-AjocFrame read_ajoc_matrix(BitReader& bits, unsigned upmix, AjocState& state, bool allow_wet) {
+AjocFrame read_ajoc_matrix(BitReader& bits, unsigned upmix, AjocState& state, bool allow_wet, unsigned slots) {
     AjocFrame frame;
     auto& layout = frame.layout;
     layout.count = field(bits, 3);
@@ -98,7 +98,7 @@ AjocFrame read_ajoc_matrix(BitReader& bits, unsigned upmix, AjocState& state, bo
         auto& point = frame.points[i];
         point.start = field(bits, 5);
         point.length = field(bits, 6) + 1;
-        if (i && point.start <= frame.points[i - 1].start)
+        if (point.start >= slots || (i && point.start <= frame.points[i - 1].start))
             throw "invalid AC-4 A-JOC data point position"sv;
         point.matrix.dry.resize(upmix);
         point.matrix.wet.resize(upmix * layout.count);

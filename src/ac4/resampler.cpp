@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "resampler.hpp"
-#include "asf.hpp"
 #include "pcm.hpp"
 
 #include <algorithm>
@@ -10,9 +9,6 @@
 #include <stdexcept>
 
 namespace ooa::ac4 {
-namespace {
-constexpr unsigned radius = 64;
-}
 
 // TS 103 190-1 §6.2.15 leaves the anti-alias filter to the decoder.
 // Window the sinc with a four-term Nuttall window, centring the transition
@@ -43,7 +39,7 @@ struct Resampler::Bank {
 
 Resampler::Resampler(unsigned index, unsigned channels)
     : block_(internal_samples(index)), channels_(channels) {
-    if (!channels || channels > AsfSpectrum::max_channels)
+    if (!channels || channels > 18) // Up to 17 full-band A-JOC signals plus LFE.
         throw std::invalid_argument("unsupported AC-4 channel count");
     // Table 83. The worker constructs one shared bank per reduced ratio.
     switch (index) {
@@ -68,6 +64,18 @@ Resampler::Resampler(unsigned index, unsigned channels)
 }
 
 std::vector<float> Resampler::push(std::span<const float> input, FrameClock::Interval interval, bool splice) {
+    auto output = splice ? finish() : emit(input);
+    stage(input, interval);
+    return output;
+}
+
+std::vector<float> Resampler::convert(std::span<const float> input, FrameClock::Interval interval,
+                                      std::span<const float> next) {
+    stage(input, interval);
+    return emit(next);
+}
+
+void Resampler::stage(std::span<const float> input, FrameClock::Interval interval) {
     // TS 103 190-2 §5.11, Table 47. The previous integer output boundary
     // falls remainder/up input samples before the start of this block.
     const unsigned ticks = block_ * bank_->up;
@@ -75,11 +83,9 @@ std::vector<float> Resampler::push(std::span<const float> input, FrameClock::Int
     if (input.size() != block_ * channels_ || interval.samples != (ticks + remainder) / bank_->down)
         throw std::invalid_argument("inconsistent AC-4 resampling interval");
 
-    auto output = splice ? finish() : emit(input);
     std::copy(input.begin(), input.end(), buffer_.begin() + radius * channels_);
     pending_ = interval.samples;
     remainder_ = remainder;
-    return output;
 }
 
 std::vector<float> Resampler::finish() { return emit({}); }
@@ -87,6 +93,8 @@ std::vector<float> Resampler::finish() { return emit({}); }
 std::vector<float> Resampler::emit(std::span<const float> next) {
     if (!pending_) return {};
     const unsigned side = radius * channels_;
+    if (!next.empty() && next.size() < side)
+        throw std::invalid_argument("incomplete AC-4 resampling lookahead");
     if (next.empty()) std::fill_n(buffer_.end() - side, side, 0.f);
     else std::copy_n(next.begin(), side, buffer_.end() - side);
 

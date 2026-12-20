@@ -8,6 +8,7 @@ namespace ooa::ac4 {
 
 struct PcmOverflow {
     enum Origin { synthesis, filter } origin;
+    unsigned preceding{}; // Already completed blocks in a splice drain.
     static constexpr auto message = "AC-4 PCM exceeds float32 range";
 };
 

@@ -421,11 +421,63 @@ static void wet_lfe(ooa_ac4_config config) {
     api.ac4_destroy(reader);
 }
 
+#if OOA_ABI_MINOR >= 68
+static void ajoc_rates(ooa_ac4_config config, unsigned enabled) {
+    /* ac4_ajoc_cli.frame(3, seq, index=11, objects=1, sample_offset=399).
+       The three control frames have identical payloads and different clocks. */
+    uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x31, 0x80, 0x06, 0xf3, 0x10, 0x00, 0x01, 0x29, 0x70,
+        0x25, 0x40, 0x0c, 0x10, 0x80, 0x60, 0x04, 0x00, 0x00, 0x3a, 0x01, 0x03,
+        0x04, 0x21, 0xce, 0x01, 0x2a, 0xb6, 0x30, 0x4c, 0x25, 0x97, 0x40, 0x9a,
+        0x1a, 0x08, 0x21, 0x37, 0x32, 0x05, 0x00, 0x1f, 0x87, 0xce, 0xf2, 0x60,
+        0x80, 0xf8, 0x30, 0x00, 0x20
+    };
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_RATES};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    config.required_flags = OOA_AC4_AJOC_RATES;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags |= OOA_AC4_AJOC_CORE;
+    create(config, OOA_INVALID_ARGUMENT);
+    const uint32_t modes[] = {OOA_AC4_AJOC_OBJECTS, OOA_AC4_AJOC_WET};
+    for (unsigned i = 0; i < 2; ++i) {
+        config.required_flags = modes[i] | OOA_AC4_AJOC_RATES;
+        ooa_ac4_reader* reader = create(config, enabled ? OOA_OK : OOA_UNSUPPORTED);
+        if (!enabled) continue;
+        ooa_ac4_block b = {.struct_size = sizeof(b)};
+        for (unsigned n = 0; n < 3; ++n) {
+            packet[5] = (uint8_t)((n << 4) | 6);
+            push(reader, packet, sizeof(packet), &b, OOA_NEED_INPUT, sizeof(packet));
+        }
+        for (unsigned n = 0; n < 3; ++n) {
+            b.struct_size = END_FIELD(ooa_ac4_block, object_updates) - 1;
+            CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+            b.struct_size = sizeof(b);
+            CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+            CHECK(b.access_unit == n && b.source_byte_offset == n * sizeof(packet));
+            CHECK(b.lookahead_access_units == 3 && b.start_sample == n * 400 && b.frames == 400 + (n == 2));
+            CHECK(b.object_update_count == 1 && b.object_updates[0].sample_offset == 399);
+            push(reader, packet, sizeof(packet), &b, OOA_INVALID_STATE, 0);
+        }
+        CHECK(api.ac4_finish(reader, &b) == OOA_END);
+        api.ac4_destroy(reader);
+        config.required_flags = modes[i];
+        reader = create(config, OOA_OK);
+        packet[5] = 6;
+        push(reader, packet, sizeof(packet), &b, OOA_UNSUPPORTED, 0);
+        api.ac4_destroy(reader);
+    }
+}
+#endif
+
 static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_OBJECTS};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported <= enabled);
     const unsigned objects = info.supported;
+#if OOA_ABI_MINOR >= 68
+    if (api.abi_minor >= 68) ajoc_rates(config, objects);
+#endif
     query.feature = OOA_CAP_AC4_AJOC_WET;
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == objects);
     query.required_flags = OOA_AC4_AJOC_OBJECTS;

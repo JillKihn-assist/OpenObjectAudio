@@ -5,6 +5,7 @@
 #include "../src/ac4/asf_decoder.hpp"
 #include "../src/ac4/movie.hpp"
 #include "../src/ac4/pcm.hpp"
+#include <deque>
 #endif
 #include "../src/mpegh/mp4.hpp"
 #include "../src/container/pcm_edits.hpp"
@@ -1307,7 +1308,8 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     const bool direct = format == "ac4-objects";
     unsigned downmix_count{}, max_decorrelators{};
     PcmExport sink{output, preroll};
-    std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{}, previous_offset{};
+    std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{};
+    std::deque<std::uint64_t> pending;
     double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset) {
         ac4::AsfDecoder::Result result;
@@ -1319,19 +1321,22 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
             else if (direct) result = decoder.decode_objects(info, data);
             else result = decoder.decode(info, data);
         } catch (const ac4::PcmOverflow& error) {
-            fail(error.origin == ac4::PcmOverflow::filter ? previous_offset : offset, error.message);
+            fail(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding] : offset, error.message);
         }
         if (!result.error.empty()) fail(offset, result.error);
         if (core || reconstruct)
             downmix_count = info.groups[info.programs.front().groups.front()].audio.front().ajoc_downmix_count;
         if (wet) max_decorrelators = std::max(max_decorrelators, result.decorrelators);
-        previous_offset = offset;
+        pending.push_back(offset);
         min_level = std::min(min_level, result.input.dialnorm_dbfs);
         max_level = std::max(max_level, result.input.dialnorm_dbfs);
         drc_frames += result.input.drc;
         dialogue_frames += result.input.dialogue;
         emdf_payloads += result.input.emdf_payloads;
-        if (!result.pcm.empty()) sink.emit(result.pcm, decoder.channels());
+        if (!result.pcm.empty()) {
+            sink.emit(result.pcm, decoder.channels());
+            pending.pop_front();
+        }
     };
     if (stream) {
         visit_movie(path, *stream, true, ac4::read_mp4, &ac4::Mp4Summary::ac4,
@@ -1356,10 +1361,12 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         }
     }
     try {
-        auto tail = decoder.finish();
-        if (!tail.empty()) sink.emit(tail, decoder.channels());
+        for (auto tail = decoder.finish(); !tail.empty(); tail = decoder.finish()) {
+            sink.emit(tail, decoder.channels());
+            pending.pop_front();
+        }
     } catch (const ac4::PcmOverflow& error) {
-        fail(previous_offset, error.message);
+        fail(pending[error.preceding], error.message);
     }
     if (direct || reconstruct) {
         const auto profile = direct ? "ac4_direct_objects_asf" : wet ? "ac4_ajoc_wet_objects" : "ac4_ajoc_dry_objects";
@@ -1388,9 +1395,8 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         if (decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first)
             summary << R"(,"lfe_signal_index":0)";
     }
-    const auto stage = reconstruct ? (wet ? "ajoc_wet_qmf" : "ajoc_dry_qmf")
-                                   : (decoder.frame_rate_index() == 13 ? "imdct" : "resampled_imdct");
-    summary << R"(,"stage":")" << stage << '"'
+    const auto stage = reconstruct ? (wet ? "ajoc_wet_qmf" : "ajoc_dry_qmf") : "imdct";
+    summary << R"(,"stage":")" << (decoder.frame_rate_index() == 13 ? "" : "resampled_") << stage << '"'
             << R"(,"frame_rate_index":)" << decoder.frame_rate_index()
             << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
             << R"(,"input_metadata":{"drc_frames":)" << drc_frames << R"(,"dialogue_frames":)" << dialogue_frames

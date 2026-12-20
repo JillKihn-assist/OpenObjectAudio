@@ -1,16 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A-JOC PCM from direct IMDCT and QMF sums, impulse convolution and ducking."""
+"""A-JOC PCM from direct IMDCT and QMF sums, impulse convolution, ducking and FIR."""
 from array import array
 from cmath import exp, pi
+from functools import partial
 from pathlib import Path
 import re
 import struct
 import sys
 import unittest
 
-from ac4_ajoc_cli import AjocFile, frame, mp4, program
+from ac4_ajoc_cli import AjocFile, frame, mp4, program, transform_length
+import ac4_rate_cli as rates
 from ac4_switch_cli import reference
-from fixtures.ac4_wet import matrix, wet_program
+from fixtures.ac4_wet import lines, matrix, prediction_packet, wet_program
+
+
+# Part 1 Table 188. The first controlled QMF hop follows d_ctrl whole
+# frames less the PCM delay and six history hops. The two banks peak 577
+# samples later. Deliver from the midpoint of the first IMDCT window.
+def alignment(n):
+    pcm, control = {1920: (288, 1), 2048: (352, 1), 1536: (96, 1),
+                    960: (960, 2), 1024: (1056, 2), 768: (672, 2),
+                    512: (1312, 4), 384: (864, 4)}[n]
+    start = control*n - pcm - 6*64
+    return start, n//2 + 577 - start
 
 
 def tables(header):
@@ -25,27 +38,30 @@ def tables(header):
     return array('f', map(float, re.findall(r'float\(([^)]+)\)', qwin))), coeffs
 
 
-def analyze(lines, amplitudes):
+def analyze(n, bins, amplitudes):
     # Part 1 Pseudocode 65. Place all frames, including the final right
     # half-window, on one time axis. Index each tap from the newest sample.
-    blocks = [(2048, [(k, a) for k in lines]) for a in amplitudes]
-    pcm = array('f', reference(blocks + [(2048, [])]))
-    modulation = [[exp(1j*pi/128 * (sb+.5) * (2*n-1)) for n in range(128)] for sb in range(64)]
-    for t in range(32 * len(blocks) + 5):
-        last = 2048 - 352 - 6*64 + t*64 + 63
-        u = [sum(QWIN[i]*pcm[last-i] for i in range(n, 640, 128)) for n in range(128)]
+    blocks = [(n, [(k, a) for k in bins]) for a in amplitudes]
+    pcm = array('f', reference(blocks + [(n, [])], full=n))
+    start, trim = alignment(n)
+    modulation = [[exp(1j*pi/128 * (sb+.5) * (2*j-1)) for j in range(128)] for sb in range(64)]
+    for t in range((n * len(blocks) + trim + 63) // 64):
+        last = start + t*64 + 63
+        u = [sum(QWIN[i]*pcm[last-i] for i in range(j, 640, 128) if 0 <= last-i < len(pcm))
+             for j in range(128)]
         yield [sum(v*m for v, m in zip(u, row)) for row in modulation]
 
 
-def synthesize(slots):
+def synthesize(slots, n, count):
     # Pseudocode 66. Scatter each slot directly to its ten synthesis
-    # hops, keeping only samples on the five-AU delivery timeline.
-    output = [0.] * (5*2048)
-    modulation = [[exp(1j*pi/128 * (sb+.5) * (2*n-255))/64 for sb in range(64)] for n in range(128)]
+    # hops, keeping only samples on this segment's delivery timeline.
+    _, trim = alignment(n)
+    output = [0.] * (count*n)
+    modulation = [[exp(1j*pi/128 * (sb+.5) * (2*j-255))/64 for sb in range(64)] for j in range(128)]
     for t, bands in enumerate(slots):
         v = [sum(x*m for x, m in zip(bands, row)).real for row in modulation]
         for i, w in enumerate(QWIN):
-            sample = 64*t + i - 289
+            sample = 64*t + i - trim
             if 0 <= sample < len(output):
                 output[sample] += w * v[i % 128]
     return output
@@ -82,13 +98,40 @@ def decorrelate(slots, filter_id):
     return out
 
 
-def expected_pcm():
-    left = list(analyze((1, 385, 1201), (16, 1/16, 1/16, 8, 1)))
-    right = list(analyze((33, 401, 1261), (2, 8, 1/32, 2, 16)))
-    # Part 2 Pseudocode 18. All three target matrices share a linear
-    # ramp. Fade in from slot 0, then out from the fifth AU (slot 128).
-    # Applying the ramp before the matrix product would square the gain.
-    ramp = [min(1, (t+1)/64, max(0, 1-(t-127)/36)) for t in range(len(left))]
+def resample(signal, index, phases):
+    # Part 2 Table 47. Project each output instant onto the continuous
+    # input timeline. Only the phase origin can jump after a splice.
+    if index == 13:
+        return signal
+    n, ticks = rates.LENGTHS[index], rates.TICKS[index]
+    hz = 48000 * 5*n / ticks
+    output = []
+    for au, phase in enumerate(phases):
+        for m in range(phase*ticks // 5, (phase+1)*ticks // 5):
+            position = (au - phase)*n + m*5*n / ticks
+            output.append(rates.filtered_at(signal, position, hz))
+    return output
+
+
+def expected_pcm(index, phases, wide=False):
+    n = transform_length(index)
+    count = len(phases)
+    l_bins, r_bins = lines(index)
+    left = list(analyze(n, l_bins, (16, 1/16, 1/16, 8, 1)[:count]))
+    right = list(analyze(n, r_bins, (2, 8, 1/32, 2, 16)[:count]))
+    lfe = analyze(n, (0,), (32, 2, 1, 16, .5)[:count])
+    # Part 2 Pseudocode 18. Apply the ramp to each target matrix after
+    # multiplication. AU 2 jumps to unity even on shorter transforms.
+    # Continue only transmitted ramps across the final synthesis trim.
+    slots = n // 64
+    ramp = []
+    for t in range(len(left)):
+        if count == 5 and t >= 4*slots:
+            ramp.append(max(0, 1 - (t - 4*slots + 1)/36))
+        elif count >= 3 and t >= 2*slots:
+            ramp.append(1.)
+        else:
+            ramp.append(min(1, (t+1)/64))
     coarse, fine = 205/1024, 205/2048
     a, b = 5*coarse, -10*fine
     w = [3*coarse]*3 + [2*coarse]*11 + [-2*coarse]*50
@@ -104,57 +147,124 @@ def expected_pcm():
         rows[0].append([g*(a*x + k*p - 2*coarse*q) for x, k, p, q in zip(left_bands, w, y0, y1)])
         rows[1].append([g*(b*x - 3*fine*p + 5*fine*q) for x, p, q in zip(right_bands, y0, y2)])
         rows[2].append([g*4*coarse*p for p in y0])
-    return [synthesize(row) for row in rows]
+    for row in (lfe, *rows):
+        yield resample(synthesize(row, n, count), index, phases)
+    if wide:
+        # The last 14 rows are dry L/R pairs. Each successive pair
+        # adds one positive coarse gain step.
+        pairs = []
+        for source in (left, right):
+            row = ([g*coarse*x for x in bands] for g, bands in zip(ramp, source))
+            pairs.append(resample(synthesize(row, n, count), index, phases))
+        for gain in range(1, 8):
+            for plane in pairs:
+                yield [gain*x for x in plane]
 
 
 class WetObjects(AjocFile):
     kind = 'ac4-ajoc-wet'
 
-    def test_reconstruction_and_clock(self):
-        packets = wet_program()
-        raw = b''.join(packets)
-        report, data = self.run_file(raw)
-        self.assertEqual((report['profile'], report['stage']), ('ac4_ajoc_wet_objects', 'ajoc_wet_qmf'))
-        self.assertEqual(report['max_decorrelators'], 3)
-        self.assertNotIn('lfe_signal_index', report)
-        self.assertEqual((report['channels'], report['objects'], report['ajoc_downmix_count'],
-                          report['object_count'], report['sample_rate'], report['frames']),
-                         (3, 3, 5, 3, 48000, 10240))
-        actual = struct.unpack('<30720f', data)
-        for ch, expected in enumerate(expected_pcm()):
-            error = max(abs(x-y) for x, y in zip(actual[ch::3], expected))
-            self.assertLess(error, 4e-9, f'object {ch}')
-        # The wet-only row starts after seven low-band delay slots less
-        # the synthesis trim, followed by one zero window tap.
-        wet = actual[2::3]
-        self.assertEqual(next(i for i, v in enumerate(wet) if v), 7*64 - 289 + 1)
-        self.assertGreater(max(map(abs, wet)), 1e-4)
-        self.assertEqual(self.run_file(raw * 2)[1], data * 2)
-        self.assertEqual(self.run_file(raw, '--preroll', '2')[1], data[4096*12:])
-        movie = mp4(packets, objects=3)
-        self.assertEqual(self.run_file(movie, '--coded-stream', '1', '--timeline', 'movie')[1],
-                         data[2015*12:4150*12])
-        self.run_file(raw, kind='ac4-ajoc-objects', reject=True)
+    def check_pcm(self, data, index, phases=range(5), wide=False):
+        planes = list(expected_pcm(index, phases, wide))
+        samples = len(planes[0])
+        actual = struct.unpack(f'<{len(planes)*samples}f', data)
+        for ch, expected in enumerate(planes):
+            error, i = max((abs(x-y), i) for i, (x, y) in enumerate(zip(actual[ch::len(planes)], expected)))
+            # The QMF block and final FIR output are each rounded to
+            # float32. Keep the 4e-9 floor for low-level signals.
+            tolerance = max(4e-9, max(map(abs, expected)) * 2**-23)
+            self.assertLess(error, tolerance, f'signal {ch}, sample {i}')
 
-    def test_lfe_bypass(self):
-        # Part 2 Pseudocode 15. With only dynamic full-band objects, no
-        # L/R/C bed precedes LFE. Its gain is unity through both banks.
-        packets = wet_program(lfe=True)
+    def decode_wet(self, index, lfe):
+        packets = wet_program(lfe=lfe, index=index)
         raw = b''.join(packets)
         report, data = self.run_file(raw)
+        samples = 10240 if index == 13 else rates.TICKS[index]
+        stage = 'ajoc_wet_qmf' if index == 13 else 'resampled_ajoc_wet_qmf'
+        self.assertEqual((report['profile'], report['stage']), ('ac4_ajoc_wet_objects', stage))
+        self.assertEqual((report['max_decorrelators'], report['access_units'], report['frame_rate_index'],
+                          report['sample_rate'], report['frames']), (3, 5, index, 48000, samples))
+        width = 3 + lfe
         self.assertEqual((report['channels'], report['objects'], report['ajoc_downmix_count'],
-                          report['object_count'], report['max_decorrelators'], report['lfe_signal_index']),
-                         (4, 4, 6, 4, 3, 0))
-        actual = struct.unpack('<40960f', data)
-        lfe = synthesize(analyze((0,), (32, 2, 1, 16, .5)))
-        self.assertLess(max(abs(x-y) for x, y in zip(actual[::4], lfe)), 4e-9)
-        # Adding LFE cannot change the five full-band matrix inputs.
-        _, plain = self.run_file(b''.join(wet_program()))
-        self.assertEqual(b''.join(data[i+4:i+16] for i in range(0, len(data), 16)), plain)
-        movie = mp4(packets, mode=4, objects=3)
-        self.assertEqual(self.run_file(movie, '--coded-stream', '1', '--timeline', 'movie')[1],
-                         data[2015*16:4150*16])
-        self.run_file(raw, kind='ac4-ajoc-objects', reject=True)
+                          report['object_count']), (width, width, 5+lfe, width))
+        if lfe:
+            self.assertEqual(report['lfe_signal_index'], 0)
+        else:
+            self.assertNotIn('lfe_signal_index', report)
+        stride = width*4
+        self.assertEqual(self.run_file(raw * 2)[1], data * 2)
+        self.assertEqual(self.run_file(raw, '--preroll', '2')[1], data[(2*samples//5)*stride:])
+        if index == 13:
+            movie = mp4(packets, mode=3+lfe, objects=3)
+            self.assertEqual(self.run_file(movie, '--coded-stream', '1', '--timeline', 'movie')[1],
+                             data[2015*stride:4150*stride])
+            self.run_file(raw, kind='ac4-ajoc-objects', reject=True)
+        return data
+
+    def test_reconstruction_and_clock(self):
+        for index in range(14):
+            with self.subTest(index=index):
+                plain = self.decode_wet(index, False)
+                data = self.decode_wet(index, True)
+                self.check_pcm(data, index)
+                # Part 2 Pseudocode 15. LFE bypasses both matrices.
+                self.assertEqual(b''.join(data[i+4:i+16] for i in range(0, len(data), 16)), plain)
+                if index == 13:
+                    # Seven low-band delay slots less the synthesis trim,
+                    # followed by a zero window tap.
+                    wet = struct.unpack('<30720f', plain)[2::3]
+                    self.assertEqual(next(i for i, v in enumerate(wet) if v), 7*64 - 289 + 1)
+                    self.assertGreater(max(map(abs, wet)), 1e-4)
+
+    def test_wide_output(self):
+        for index in (11, 13):
+            with self.subTest(index=index):
+                packets = wet_program(lfe=True, index=index, objects=17)
+                report, data = self.run_file(b''.join(packets))
+                self.assertEqual((report['objects'], report['lfe_signal_index'], report['max_decorrelators']),
+                                 (18, 0, 3))
+                self.check_pcm(data, index, wide=True)
+
+    def test_fractional_splices(self):
+        # Start at phase 4, cross the counter wrap, then splice twice.
+        # Zero inherits the next phase. Counter 7 jumps to phase 2 with
+        # continuous overlap, QMF, decorrelators and FIR inside segment 3.
+        for index in (3, 8, 11):
+            with self.subTest(index=index):
+                first = wet_program(lfe=True, index=index, counters=(1019, 1020, 1, 2, 3))[:3]
+                last = wet_program(lfe=True, index=index, counters=(0, 7, 8, 9, 10))
+                raw = b''.join(first + last[:1] + last[:3])
+                report, data = self.run_file(raw)
+                self.assertEqual(report['access_units'], 7)
+                start = 0
+                ticks = rates.TICKS[index]
+                for phases in ((4, 0, 1), (2,), (3, 2, 3)):
+                    stop = start + sum((p+1)*ticks//5 - p*ticks//5 for p in phases)
+                    self.check_pcm(data[start*16:stop*16], index, phases)
+                    start = stop
+                self.assertEqual((report['frames'], len(data)), (start, start*16))
+                skip = ticks - 4*ticks//5 + 3*ticks//5
+                self.assertEqual(self.run_file(raw, '--preroll', '4')[1], data[skip*16:])
+
+    def test_fractional_movie_cuts(self):
+        # Revisit a cut spanning the final AU boundary, with a silent
+        # edit and a return to the segment head. Both banks and the FIR
+        # operate on the original contiguous source before any cuts.
+        for index in (3, 8, 11):
+            with self.subTest(index=index):
+                packets = wet_program(lfe=True, index=index)
+                report, pcm = self.run_file(b''.join(packets))
+                origin = 2**35 + 7
+                first = 4*rates.TICKS[index]//5 - 11
+                cut = (49, origin + 5*first - 1)  # One 240 kHz tick before the first sample.
+                data = mp4(packets, mode=4, start=origin, objects=3, index=index,
+                           edits=[cut, (3, -1), (31, origin), cut])
+                args = ('--coded-stream', '1')
+                self.assertEqual(self.run_file(data, *args), (report, pcm))
+                summary, audio = self.run_file(data, *args, '--timeline', 'movie')
+                excerpt = pcm[first*16:(first+49)*16]
+                self.assertEqual(audio, excerpt + bytes(3*16) + pcm[:31*16] + excerpt)
+                self.assertEqual((summary['decoded_access_units'], summary['empty_edit_frames']), (5, 3))
 
     def test_lfe_metadata_and_dimensions(self):
         # §6.2.3.4. DE has three full-band flags and five coefficients
@@ -171,27 +281,25 @@ class WetObjects(AjocFile):
     def test_wet_predictor_and_sparse_enable(self):
         # Only the last decorrelator is enabled, so only one sparse mask
         # bit follows the five dry bits. Indices 0 and 6 select D0.
-        def packet(seq, count, wet, delta=False):
-            fields = [(count, 3), (1, count), (1, 1), (1, 2), (0, 11), (31, 5), (16, 5), (1, 1)]
-            fields += [(0, 1), (1, 1), (0, 1), (1, 1)] if delta else [(1, 1), (15, 4)]
-            return frame(3, seq, objects=1, matrix=fields + [wet], independent=seq == 0, rate=44100)
-
-        start = packet(0, 7, (0x34, 6))
-        absolute = packet(1, 7, (0xd4, 8))
-        # WET_COARSE_DT +1 and DRY_COARSE_DT +0 yield indices 14, 30.
-        delta = packet(1, 7, (3, 2), delta=True)
-        report, pcm = self.run_file(start + delta)
-        self.assertEqual((report['sample_rate'], report['max_decorrelators']), (44100, 7))
-        self.assertEqual(self.run_file(start + absolute)[1], pcm)
-        single = packet(0, 1, (0x34, 6)) + packet(1, 1, (0xd4, 8))
-        self.assertEqual(self.run_file(single)[1], pcm)
-        # Sequence zero permits a layout change. The maximum count
-        # describes the entire file even after draining the first segment.
-        joined, data = self.run_file(start + delta + single)
-        self.assertEqual(joined['max_decorrelators'], 7)
-        self.assertEqual(data, pcm * 2)
-        self.assertNotEqual(self.run_file(start + packet(1, 7, (0x34, 6)))[1], pcm)
-        self.run_file(start + packet(1, 1, (0xd4, 8)), reject=True)
+        for index, rate, lfe in ((13, 44100, False), (12, 48000, True)):
+            with self.subTest(index=index):
+                packet = partial(prediction_packet, index=index, rate=rate, lfe=lfe)
+                start = packet(0, 7, (0x34, 6))
+                absolute = packet(1, 7, (0xd4, 8))
+                # WET_COARSE_DT +1 and DRY_COARSE_DT +0 yield indices 14, 30.
+                delta = packet(1, 7, (3, 2), delta=True)
+                report, pcm = self.run_file(start + delta)
+                self.assertEqual((report['sample_rate'], report['max_decorrelators']), (rate, 7))
+                self.assertEqual(self.run_file(start + absolute)[1], pcm)
+                single = packet(0, 1, (0x34, 6)) + packet(1, 1, (0xd4, 8))
+                self.assertEqual(self.run_file(single)[1], pcm)
+                # Sequence zero permits a layout change. The maximum count
+                # describes the entire file even after draining the first segment.
+                joined, data = self.run_file(start + delta + single)
+                self.assertEqual(joined['max_decorrelators'], 7)
+                self.assertEqual(data, pcm * 2)
+                self.assertNotEqual(self.run_file(start + packet(1, 7, (0x34, 6)))[1], pcm)
+                self.run_file(start + packet(1, 1, (0xd4, 8)), reject=True)
 
     def test_dry_and_pre_gain(self):
         dry = b''.join(program(3))

@@ -801,7 +801,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
         features.extend(("ac4_asf", "ac4_asf_multichannel", "ac4_asf_seven_channels",
                          "ac4_direct_objects", "ac4_oamd", "ac4_ajoc_core"))
     if args.with_ac4_ajoc:
-        features.extend(("ac4_ajoc_objects", "ac4_ajoc_wet"))
+        features.extend(("ac4_ajoc_objects", "ac4_ajoc_wet", "ac4_ajoc_rates"))
     joc_signal = "joc" in features
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
                                          args.with_ac4_asf, args.with_ac4_ajoc)

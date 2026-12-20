@@ -70,6 +70,11 @@ private:
     AjocState matrix_;
     std::optional<AjocQmf> qmf_;
     unsigned dialogue_objects_{};
+    // A splice can complete up to three old intervals at once. Feed
+    // these out while the fresh analysis bank is being primed.
+    std::vector<std::vector<float>> closing_;
+    void close_segment();
+    std::vector<float> take_closing();
 #endif
     unsigned rate_{}, index_{}, sequence_{}, mode_{}, channels_{}, objects_{}, lookahead_{};
 };

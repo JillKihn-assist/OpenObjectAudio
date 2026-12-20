@@ -118,8 +118,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span
         return {"AC-4 A-JOC reconstructed objects exceed md_compat level"};
     if (reconstructs(output)) {
         if ((audio.lfe && output != Output::ajoc_wet) || !audio.ajoc_dynamic_only ||
-            audio.object_count > max_ajoc_objects + audio.lfe ||
-            info.frame.frame_rate_index != 13)
+            audio.object_count > max_ajoc_objects + audio.lfe)
             return {"unsupported AC-4 A-JOC reconstruction profile"};
         if (group.oamd_substream || audio.ajoc_oamd_extension)
             return {.error = "unsupported AC-4 A-JOC external or extended OAMD", .oamd_error = true};
@@ -176,7 +175,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
                 // Part 2 §6.2.3.4 excludes the LFE from both matrices and
                 // dialogue flags, then restores it as the first OAMD signal.
                 const auto fullband = audio.object_count - audio.lfe;
-                control = read_ajoc_matrix(tail, fullband, matrix_, output == Output::ajoc_wet);
+                control = read_ajoc_matrix(tail, fullband, matrix_, output == Output::ajoc_wet,
+                                           static_cast<unsigned>(n / 64));
                 result.decorrelators = control->layout.count;
                 dialogue_objects_ = dialogue_data(tail, independent, fullband, dialogue_objects_);
             }
@@ -213,8 +213,9 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
             return {.error = error, .oamd_error = true};
         }
         if (start) {
-            if (qmf_) result.pcm = finish();
-            qmf_.emplace(audio.object_count - audio.lfe, audio.lfe);
+            if (qmf_) close_segment();
+            qmf_.emplace(audio.object_count - audio.lfe, audio.lfe, frame.frame_rate_index);
+            lookahead_ = qmf_->lookahead();
         }
     }
 #endif
@@ -224,10 +225,12 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
         mode_ = mode;
         objects_ = audio.object_count;
         channels_ = reconstructs(output) ? objects_ : count;
-        lookahead_ = index_ != 13 || reconstructs(output);
         transforms_.reserve(count);
         for (unsigned ch = 0; ch < count; ++ch) transforms_.emplace_back(n);
-        if (index_ != 13) resampler_.emplace(index_, count);
+        if (!reconstructs(output) && index_ != 13) {
+            resampler_.emplace(index_, count);
+            lookahead_ = 1;
+        }
     }
 
     // The right half of the previous block belongs to this output.
@@ -250,8 +253,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     sequence_ = sequence;
 #ifdef OOA_HAVE_AC4_AJOC
     if (control) {
-        auto previous = qmf_->push(block, std::move(*control));
-        if (!previous.empty()) result.pcm = std::move(previous);
+        result.pcm = qmf_->push(block, std::move(*control), interval);
+        if (result.pcm.empty()) result.pcm = take_closing();
         return result;
     }
 #endif
@@ -259,28 +262,43 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     return result;
 }
 
+#ifdef OOA_HAVE_AC4_AJOC
+void AsfDecoder::close_segment() {
+    // Complete the final IMDCT right window once. Further QMF hops
+    // see silence, with the old matrix, filter and SRC histories.
+    const auto n = internal_samples(index_);
+    const auto count = transforms_.size();
+    std::vector<double> silence(n);
+    std::vector<float> plane(n), tail(n * count);
+    try {
+        for (std::size_t ch = 0; ch < count; ++ch) {
+            (void)transforms_[ch].process(silence, plane);
+            for (unsigned i = 0; i < n; ++i) tail[i * count + ch] = plane[i];
+        }
+        for (auto pcm = qmf_->finish(tail); !pcm.empty(); pcm = qmf_->finish())
+            closing_.push_back(std::move(pcm));
+    } catch (const PcmOverflow& error) {
+        // The closing transform belongs to the last input. A QMF or
+        // SRC failure instead belongs to the interval being delivered.
+        auto preceding = static_cast<unsigned>(closing_.size());
+        if (error.origin == PcmOverflow::synthesis) preceding += qmf_->pending_count() - 1;
+        throw PcmOverflow{PcmOverflow::filter, preceding};
+    }
+    qmf_.reset();
+}
+
+std::vector<float> AsfDecoder::take_closing() {
+    if (closing_.empty()) return {};
+    auto pcm = std::move(closing_.front());
+    closing_.erase(closing_.begin());
+    return pcm;
+}
+#endif
+
 std::vector<float> AsfDecoder::finish() {
 #ifdef OOA_HAVE_AC4_AJOC
-    if (qmf_) {
-        // Complete the last IMDCT overlap with a silent full-length
-        // transform so QMF sees the right half of the final block.
-        const auto n = internal_samples(index_);
-        const auto count = transforms_.size();
-        std::vector<double> silence(n);
-        std::vector<float> plane(n), tail(n * count);
-        try {
-            for (std::size_t ch = 0; ch < count; ++ch) {
-                (void)transforms_[ch].process(silence, plane);
-                for (unsigned i = 0; i < n; ++i) tail[i * count + ch] = plane[i];
-            }
-        } catch (const PcmOverflow&) {
-            // At a splice the pending AU owns this overlap.
-            throw PcmOverflow{PcmOverflow::filter};
-        }
-        auto block = qmf_->finish(tail);
-        qmf_.reset();
-        return block;
-    }
+    if (qmf_) close_segment();
+    if (!closing_.empty()) return take_closing();
 #endif
     return resampler_ ? resampler_->finish() : std::vector<float>{};
 }

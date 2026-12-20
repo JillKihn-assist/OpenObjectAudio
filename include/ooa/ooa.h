@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 67u
+#define OOA_ABI_MINOR 68u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -239,7 +239,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_ASF, OOA_CAP_AC4_ASF_MULTICHANNEL, OOA_CAP_MPEGH_FD,
        OOA_CAP_AC4_ASF_SEVEN_CHANNELS, OOA_CAP_MPEGH_FD_DEPENDENT, OOA_CAP_AC4_DIRECT_OBJECTS,
        OOA_CAP_AC4_OAMD, OOA_CAP_MPEGH_FD_SHORT, OOA_CAP_AC4_AJOC_CORE,
-       OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS };
+       OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS,
+       OOA_CAP_AC4_AJOC_RATES };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1692,18 +1693,22 @@ enum {
     /* Query OOA_CAP_AC4_OAMD. Combine only with DIRECT_OBJECTS and
        supply a block through object_updates. */
     OOA_AC4_BIND_OAMD = 16u,
-    /* ABI 1.65. Each A-JOC option must be used alone. Query the
+    /* ABI 1.65. The three A-JOC output modes are mutually exclusive. Query the
        corresponding OOA_CAP_AC4_AJOC_* feature with zero flags.
        CORE returns the static 5.0/5.1 downmix through channel_mode.
        OBJECTS returns dry reconstructed signals with OAMD and requires
        a block through object_updates. Drain delayed PCM with ac4_finish. */
     OOA_AC4_AJOC_CORE = 32u,
     OOA_AC4_AJOC_OBJECTS = 64u,
-    /* ABI 1.66. Select alone after querying OOA_CAP_AC4_AJOC_WET.
+    /* ABI 1.66. Select after querying OOA_CAP_AC4_AJOC_WET.
        Accept both dry and decorrelated A-JOC matrices. The same
        object_updates prefix and delayed delivery rules apply. A 5.1
        downmix returns OOA_AC4_OBJECT_SIGNALS_LFE_FIRST. */
-    OOA_AC4_AJOC_WET = 128u
+    OOA_AC4_AJOC_WET = 128u,
+    /* ABI 1.68. Query OOA_CAP_AC4_AJOC_RATES with zero flags. Combine
+       with OBJECTS or WET for frame rate indices 0..12. In this mode
+       up to three AUs may be pending. Call ac4_finish until OOA_END. */
+    OOA_AC4_AJOC_RATES = 256u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -2466,7 +2471,7 @@ typedef struct {
     /* ABI 1.61. Push consumes at most one AU, or part of a sync frame.
        Advance by *consumed on OOA_OK (one block) or OOA_NEED_INPUT (partial
        input or resampler priming). Supply an output prefix through pcm.
-       Finish returns the last pending block, then OOA_END. Reset after a
+       Finish returns one block per call until OOA_END. Reset after a
        stream error or before supplying a new stream after finish. */
     ooa_status(OOA_CALL* ac4_create)(const ooa_ac4_config*, ooa_ac4_reader**);
     void(OOA_CALL* ac4_destroy)(ooa_ac4_reader*);

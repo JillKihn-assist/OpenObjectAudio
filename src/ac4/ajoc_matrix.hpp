@@ -50,6 +50,6 @@ struct AjocState {
 // Reads exactly ajoc() at the current bit position. Clear prediction
 // history for an independent substream.
 [[nodiscard]] AjocFrame read_ajoc_matrix(BitReader& bits, unsigned upmix, AjocState& state,
-                                         bool allow_wet = false);
+                                         bool allow_wet = false, unsigned slots = 32);
 
 } // namespace ooa::ac4

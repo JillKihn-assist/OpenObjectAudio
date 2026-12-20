@@ -31,6 +31,7 @@ ooa_streams inspect ac4-toc movie.mp4 --coded-stream 1
 ```sh
 ooa_streams decode ac4-asf movie.mp4 movie.f32le --coded-stream 1 --timeline movie
 ooa_streams decode ac4-asf movie.mp4 coded.f32le --coded-stream 1 --timeline coded --preroll 2
+ooa_streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timeline movie
 ```
 
 默认的 `coded` 模式按编码顺序交付，`--preroll` 可省略指定数量的开头 AU。`movie` 模式以编辑列表控制播放范围，要求选择 MP4 轨并将手动预卷保持为零。两种模式都按顺序合成和滤波，保留跨 AU 历史。C 读取器接收宿主提供的编码样本，文件级编辑由文件工具处理。
@@ -43,6 +44,8 @@ ooa_streams decode ac4-asf movie.mp4 coded.f32le --coded-stream 1 --timeline cod
 以 48 kHz、每帧 8,008 个媒体刻度、媒体时钟 240 kHz 为例，从第 8,008 个刻度开始播放时，首个保留的 PCM 样本下标为 1,602。三个 AU 从序号 0 开始可交付 4,804 个样本。即使把最后四个刻度单列为一段，输出仍为 4,804 个样本。
 
 `frames` 是每声道输出点数，含静音和重复段。`access_units` 统计有 PCM 入选的源 AU 数，每个 AU 只计一次。`movie` 另报告 `decoded_access_units` 总解码数和 `empty_edit_frames` 空编辑点数。[测试](../../tests/ac4_movie_cli.py)逐字节核对单声道、立体声、5.1 与 7.1 的电影输出。
+
+[A-JOC](ac4-ajoc.md#qmf-时钟与边界)按原始输入顺序重构信号，在重采样后按电影时钟取样。一个 AU 对应一个交付块，包括末尾排空的所有区间。`--preroll` 按 AU 数量跳过输出，保留重叠、矩阵、去相关和滤波历史。[干湿声测试](../../tests/ac4_ajoc_wet_cli.py)覆盖索引 3、8、11 的非零分片起点、跨越末帧的区间、空编辑和重复选取。
 
 ## 输入范围
 

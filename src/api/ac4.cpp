@@ -17,8 +17,11 @@ struct ooa_ac4_reader {
     std::vector<uint8_t> partial;
     std::vector<float> samples;
     std::vector<ooa_ac4_object_update> updates;
-    ooa_ac4_block pending{};
-    std::vector<ooa::ac4::ObjectUpdate> pending_updates;
+    struct Pending {
+        ooa_ac4_block block;
+        std::vector<ooa::ac4::ObjectUpdate> updates;
+    };
+    std::vector<Pending> pending;
     uint64_t offset{}, units{};
     int64_t position{};
     bool ended{};
@@ -92,11 +95,23 @@ ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const Ac4Inspection& info, 
     const auto flags = r.config.required_flags;
     if (flags == OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(info, au);
 #ifdef OOA_HAVE_AC4_AJOC
-    if (flags & ajoc_objects) return r.decoder.decode_ajoc_objects(info, au, flags == OOA_AC4_AJOC_WET);
+    if (flags & ajoc_objects) {
+        // Readers predating the rates option expect a single final block.
+        if (info.frame.frame_rate_index != 13 && !(flags & OOA_AC4_AJOC_RATES))
+            return {"unsupported AC-4 A-JOC frame rate without opt-in"};
+        return r.decoder.decode_ajoc_objects(info, au, (flags & OOA_AC4_AJOC_WET) != 0);
+    }
 #endif
     if (flags & OOA_AC4_DIRECT_OBJECTS)
         return r.decoder.decode_objects(info, au, (flags & OOA_AC4_BIND_OAMD) != 0);
     return r.decoder.decode(info, au, (flags & channel_flags) != 0, (flags & OOA_AC4_ASF_SEVEN_CHANNELS) != 0);
+}
+
+ooa_status deliver_pending(ooa_ac4_reader& r, ooa_ac4_block* out) {
+    const auto& first = r.pending.front();
+    const auto status = deliver(r, first.block, first.updates, out);
+    r.pending.erase(r.pending.begin());
+    return status;
 }
 
 ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& used, ooa_ac4_block* out) {
@@ -135,15 +150,12 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     block.emdf_payloads = result.input.emdf_payloads;
     r.offset += block.source_bytes;
     r.partial.clear();
-    // Resampling and A-JOC reconstruction delay the PCM. Keep its source
-    // identity and updates together until the next AU or finish.
-    if (block.lookahead_access_units) {
-        block = std::exchange(r.pending, block);
-        result.updates.swap(r.pending_updates);
-    }
-    if (result.pcm.empty()) return OOA_NEED_INPUT;
     r.samples = std::move(result.pcm);
-    return deliver(r, block, result.updates, out);
+    if (!block.lookahead_access_units) return deliver(r, block, result.updates, out);
+    // The source clock advances on input. Metadata follows the oldest
+    // audible block, including during a splice or a multi-block drain.
+    r.pending.push_back({block, std::move(result.updates)});
+    return r.samples.empty() ? OOA_NEED_INPUT : deliver_pending(r, out);
 }
 #endif
 
@@ -160,18 +172,19 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
 #ifdef OOA_HAVE_AC4_ASF
     auto& r = *reader;
     if (r.diagnostic.status != OOA_OK) return r.diagnostic.status;
-    if (r.ended) return consumed ? OOA_INVALID_STATE : OOA_END;
+    if (r.ended && consumed) return OOA_INVALID_STATE;
     uint32_t used = 0;
     const auto status = guarded([&]() -> ooa_status {
         try {
             if (consumed) return next(r, bytes, used, out);
             if (!r.partial.empty()) return fail(r, OOA_TRUNCATED, OOA_STAGE_FRAMING, "truncated AC-4 sync frame");
             r.ended = true;
+            if (r.pending.empty()) return OOA_END;
             r.samples = r.decoder.finish();
-            return r.samples.empty() ? OOA_END : deliver(r, r.pending, r.pending_updates, out);
+            return deliver_pending(r, out);
         } catch (const ac4::PcmOverflow& error) {
             return fail(r, OOA_CORRUPT, OOA_STAGE_BASE, error.message,
-                        error.origin == ac4::PcmOverflow::filter ? &r.pending : nullptr);
+                        error.origin == ac4::PcmOverflow::filter ? &r.pending[error.preceding].block : nullptr);
         }
     });
     if (status < OOA_OK && r.diagnostic.status == OOA_OK)
@@ -192,8 +205,11 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     ooa_ac4_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_ac4_config, input_mode)); s != OOA_OK) return s;
     const auto flags = c.required_flags;
-    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | ajoc_flags)) return OOA_UNSUPPORTED;
-    if ((flags & ajoc_flags) && !std::has_single_bit(flags)) return OOA_INVALID_ARGUMENT;
+    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | ajoc_flags | OOA_AC4_AJOC_RATES))
+        return OOA_UNSUPPORTED;
+    if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_objects)) return OOA_INVALID_ARGUMENT;
+    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~uint32_t{OOA_AC4_AJOC_RATES}))
+        return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_OAMD) && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;
     if (c.input_mode > OOA_BYTE_STREAM) return OOA_INVALID_ARGUMENT;

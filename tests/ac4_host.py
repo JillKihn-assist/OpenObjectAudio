@@ -17,6 +17,7 @@ class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
         report = library.capability_report()['features']
+        object_features = ('ac4_ajoc_objects', 'ac4_ajoc_wet', 'ac4_ajoc_rates')
         for feature, options, minor in (('ac4_asf', {}, 61),
                                         ('ac4_asf_multichannel', dict(multichannel=True), 62),
                                         ('ac4_asf_seven_channels', dict(seven_channels=True), 63),
@@ -24,14 +25,18 @@ class Availability(unittest.TestCase):
                                         ('ac4_oamd', dict(direct_objects=True, bind_oamd=True), 64),
                                         ('ac4_ajoc_core', dict(ajoc='core'), 65),
                                         ('ac4_ajoc_objects', dict(ajoc='objects'), 65),
-                                        ('ac4_ajoc_wet', dict(ajoc='wet'), 66)):
-            backend = args.objects if feature in ('ac4_ajoc_objects', 'ac4_ajoc_wet') else not args.disabled
+                                        ('ac4_ajoc_wet', dict(ajoc='wet'), 66),
+                                        ('ac4_ajoc_rates', None, 68)):
+            backend = args.objects if feature in object_features else not args.disabled
             enabled = backend and library.abi >= (1, minor)
             self.assertEqual(capabilities[feature], enabled)
             self.assertEqual(report[feature], enabled)
             if not enabled:
                 with self.assertRaises(ooa.CapabilityError) as missing:
-                    library.ac4_reader(**options)
+                    if options is None:  # Optional extension of both object modes.
+                        library.require(feature)
+                    else:
+                        library.ac4_reader(**options)
                 self.assertEqual(missing.exception.feature, feature)
             else:
                 library.require(feature)

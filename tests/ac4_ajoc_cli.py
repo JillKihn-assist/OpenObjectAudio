@@ -10,8 +10,13 @@ import unittest
 
 from ac4_mp4 import bits, dsi_v1, movie
 import ac4_objects_cli as direct
+from ac4_rate_cli import LENGTHS, TICKS
 import ac4_surround_cli as surround
 from ac4_surround_cli import check_pcm
+
+
+def transform_length(index):
+    return 2048 if index == 13 else LENGTHS[index]
 
 
 def core_element(mode, config, index, cross=False):
@@ -19,7 +24,7 @@ def core_element(mode, config, index, cross=False):
     # fixture. Count their bits before byte_align: ajoc() starts immediately
     # after the last SNF flag. Configurations 0 and 2 append a separate C.
     data = surround.coded_audio(mode, config, index, cross=cross)
-    n = 2048 if index == 13 else surround.rates.LENGTHS[index]
+    n = transform_length(index)
     info = 7 if n >= 1536 else 8
     pulse = 22 if n <= 512 else 24  # two bands, one four-tuple is zero
     size = 5 + (pulse * 5) + (4*info + 7, 2*info + 16, 2*info + 14, info + 26)[config]
@@ -101,20 +106,26 @@ def frame(mode, seq, config=0, *, index=13, rate=48000, independent=True, object
     return b'\xac\x40' + struct.pack('>H', len(raw)) + raw
 
 
-def program(mode, index=13, rate=48000, *, objects=6, compat=1):
-    return [frame(mode, i, config, index=index, rate=rate, objects=objects, compat=compat,
-                  independent=i % 2 == 0, cross=i == 1)
+def program(mode, index=13, rate=48000, *, objects=6, compat=1, offsets=None, counters=range(5)):
+    if offsets is None:
+        offsets = (0,) * 5
+    return [frame(mode, counters[i], config, index=index, rate=rate, objects=objects, compat=compat,
+                  independent=i % 2 == 0, cross=i == 1, sample_offset=offsets[i])
             for i, config in enumerate((0, 0, 1, 2, 3))]
 
 
-def mp4(packets, mode=3, start=None, *, objects=6, compat=1, edits=None):
+def mp4(packets, mode=3, start=None, *, objects=6, compat=1, edits=None, index=13):
     # Annex E.10–11, static channel-coded core, dynamic full decode.
     body = bits([(31, 5), (compat, 3), (0, 21), (3, 2), (mode-3, 2), (0, 1),
                  (4, 3), (1, 8), (0, 3), (3, 2), (objects-1, 6), (4, 4), (0, 5)])
-    dsi = dsi_v1(13, presentations=[bytes([1, len(body)]) + body])
+    dsi = dsi_v1(index, presentations=[bytes([1, len(body)]) + body])
+    # Part 1 Table E.1. The media clock represents each AU exactly.
+    # Movie edit durations use 48 kHz, media offsets use the track clock.
+    ticks = 5 * 2048 if index == 13 else TICKS[index]
+    scale, duration = (240000, ticks) if ticks % 5 else (48000, ticks // 5)
     if edits is None:
-        edits = [(2135, (start or 0) + 2015)]
-    data, _ = movie([p[4:] for p in packets], [2048]*5, scale=48000, movie_scale=48000, dsi=dsi,
+        edits = [(ticks // 5 + 87, (start or 0) + duration - 33 * (scale // 48000))]
+    data, _ = movie([p[4:] for p in packets], [duration]*5, scale=scale, movie_scale=48000, dsi=dsi,
                     start=start, edits=edits, edit_version=int(start is not None),
                     sync=[True, False, True, False, True])
     return data

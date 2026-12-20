@@ -107,13 +107,15 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 
 ### AC-4 A-JOC
 
-四种配置均可构建 [A-JOC 读取器](formats/ac4-ajoc.md)。宿主按[所需输出](HOST_API.md#ac-4-的-c-接口)查询能力，在创建时单独指定对应标志。`--with-ac4-ajoc` 包含 `--with-ac4-asf` 的全部能力。
+四种配置均可构建 [A-JOC 读取器](formats/ac4-ajoc.md)。宿主按[所需输出](HOST_API.md#ac-4-的-c-接口)查询能力，在创建时从下表选择一种模式。`--with-ac4-ajoc` 包含 `--with-ac4-asf` 的全部能力。
 
 | 构建选项 | A-JOC 能力 | 创建标志 | 输出 |
 | --- | --- | --- | --- |
 | `--with-ac4-asf` | `ac4_ajoc_core`（1.65） | `OOA_AC4_AJOC_CORE` | 静态 5.0 或 5.1 下混 |
 | `--with-ac4-ajoc` | `ac4_ajoc_objects`（1.65） | `OOA_AC4_AJOC_OBJECTS` | 干声矩阵重构的对象信号与 OAMD 更新 |
 | `--with-ac4-ajoc` | `ac4_ajoc_wet`（1.66） | `OOA_AC4_AJOC_WET` | 接收干声和湿声矩阵，交付重构的对象信号与 OAMD 更新 |
+
+单独使用任一对象模式标志时，C 读取器接收帧率索引 13。ABI 1.68 起，`--with-ac4-ajoc` 同时提供 `ac4_ajoc_rates`。要接收索引 0–12 的 48 kHz 输出，C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_RATES`，创建时将 `OOA_AC4_AJOC_RATES` 与 `OOA_AC4_AJOC_OBJECTS` 或 `OOA_AC4_AJOC_WET` 之一按位或。Python 封装和 `ooa_streams` 在能力可用时自动启用。静态下混沿用 `OOA_AC4_AJOC_CORE`。
 
 `core --with-ac4-ajoc` 需要 KISS FFT、[两份 ETSI 电子附件和 Part 1 V1.4.1 PDF](../third_party/etsi/README.md#ts-103-190-的-ac-4-a-joc-码表与-qmf-窗)。将 Poppler 的 `pdftotext` 加入 `PATH`。从 1.65 升级时可复用两个 ZIP，Part 1 取自 ASF 的 `etsi-ac4-asf`，Part 2 取自 ISF 的 `etsi-isf`。该配置保持 `OOA_BUILD_JOC_SIGNAL=OFF`，只编译 ASF 和 A-JOC 所需的表。
 
@@ -127,7 +129,7 @@ python3 -B tools/build_sdk.py build --config core --with-ac4-ajoc \
 
 直接配置 CMake 时在 ASF 的参数之外增加 `OOA_AC4_AJOC_TABLES_DIR`。逐表对照使用 `OOA_AC4_ASF_ARCHIVE`、`OOA_ETSI_ISF_ARCHIVE` 和 `OOA_AC4_AJOC_PDF`，分别指向 Part 1 ZIP、Part 2 ZIP 和 Part 1 PDF。安装测试启用 `OOA_EXPECT_AC4_ASF` 和 `OOA_EXPECT_AC4_AJOC`。只选 ASF 时将后者设为 `OFF`。
 
-安装清单的 `ac4-ajoc` 项来自 `ooa-ac4-ajoc.json`。打包与验包核对对象重构能力、两个 ZIP 的摘要和共享来源。ABI 1.66 起，湿声能力还要求 `part1_pdf.archive_sha256` 与构建材料记录一致。原始附件、PDF、包内 C 文件和生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。只启用 ASF 时，`ac4_ajoc_core` 使用 `ac4-asf` 的来源记录。
+安装清单的 `ac4-ajoc` 项来自 `ooa-ac4-ajoc.json`。打包与验包核对对象重构能力、两个 ZIP 的摘要和共享来源。ABI 1.66 起，湿声能力还要求 `part1_pdf.archive_sha256` 与构建材料记录一致。ABI 1.68 起，启用对象重构的 SDK 须同时列出 `ac4_ajoc_rates`，沿用现有材料记录。原始附件、PDF、包内 C 文件和生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。只启用 ASF 时，`ac4_ajoc_core` 使用 `ac4-asf` 的来源记录。
 
 ### 原生 DTS 可选配置的回归
 

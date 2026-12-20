@@ -46,6 +46,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.64 | `mpegh_fd_dependent`、`ac4_direct_objects`、`ac4_oamd` |
 | 1.65 | `mpegh_fd_short`、`ac4_ajoc_core`、`ac4_ajoc_objects` |
 | 1.66 | `ac4_ajoc_wet`、`mpegh_fd_kbd`、`mpegh_fd_tns` |
+| 1.68 | `ac4_ajoc_rates` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -134,7 +135,7 @@ def decode_samples(library, samples):
 - `ajoc="objects"` 要求静态 5.0 下混、去相关器数量为零。遇到湿声矩阵或 5.1 下混时返回 `unsupported`。
 - `ajoc="wet"` 接受上述干声输入，也按码流中的矩阵重构去相关分量。静态 5.1 下混中的 LFE 独立输出。读取器交付每个对象合成后的波形。
 
-两种 A-JOC 对象模式要求全频信号均为动态点对象、帧率索引 13，采样率为 44.1 或 48 kHz。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 支持最多 17 路。解码器预读一个 AU，对齐重构波形和对象更新。首次提交完整 AU 时，`push()` 返回 `block=None`，末块由 `finish()` 交付，`decode()` 自动排空。
+两种 A-JOC 对象模式要求全频信号均为动态点对象。索引 13 支持 44.1 或 48 kHz。ABI 1.68 起，封装查询 `ac4_ajoc_rates` 并在可用时自动接收索引 0–12，输出 48 kHz。可用 `library.require("ac4_ajoc_rates")` 在打开文件前确认支持。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 支持最多 17 路。预读时 `push()` 返回 `block=None`。流结束后反复调用 `finish()` 直至 `ooa.END`，每次最多交付一块。`decode()` 自动排空。
 
 直接对象和 A-JOC 重构对象均返回 `block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的信号序号交错，保留应用对象增益前的电平。信号顺序由 `block.lfe_first` 标识。
 
@@ -176,7 +177,7 @@ with library.ac4_reader(ajoc="wet") as reader:
 | `source_byte_offset`、`source_bytes` | 该 AU 在输入字节序列里的起点和长度。同步帧计入帧头与 CRC，MP4 模式只累计传入的样本字节 |
 | `sample_rate`、`frames`、`channels` | 输出采样率、每路采样点数和信号路数 |
 | `frame_rate_index`、`sequence_counter`、`independent` | 码流帧率索引、传输序号和独立帧标志 |
-| `lookahead_access_units` | A-JOC 对象重构为 1。其余模式在索引 13 时为 0，索引 0–12 重采样需前瞻一个 AU。交付延后，采样时钟保持原位 |
+| `lookahead_access_units` | A-JOC 对象重构在索引 0–4 和 13 时为 1，5–10 时为 2，11–12 时为 3。其余模式在索引 13 时为 0，索引 0–12 重采样需前瞻一个 AU。交付延后，采样时钟保持原位 |
 | `input_dialnorm_dbfs`、`drc_present`、`dialogue_present`、`emdf_payloads` | 此输出 AU 的对白参考电平、动态范围与对白增强数据标志、内嵌 EMDF 载荷数。直接对象和 A-JOC 模式下，前两项来自呈现，后两项来自音频子流 |
 
 手动输入时，`push(data)` 返回 `(consumed, block)`。按 `consumed` 前移并重投剩余字节。同步帧尚未收齐或解码器等待下一帧时，`block` 为 `None`。暂停 `decode()` 后改用手动输入，读取器会先处理当前分块的剩余字节。此时若 `push()` 交付缓冲中的块，`consumed` 为 0，再次提交同一份新输入即可。输入结束后反复调用 `finish()`，取出剩余块，直到返回 `ooa.END`。

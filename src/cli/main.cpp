@@ -1021,8 +1021,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "ac4_asf_multichannel", "mpegh_fd", "ac4_asf_seven_channels",
                                   "mpegh_fd_dependent", "ac4_direct_objects", "ac4_oamd",
                                   "mpegh_fd_short", "ac4_ajoc_core", "ac4_ajoc_objects",
-                                  "ac4_ajoc_wet", "mpegh_fd_kbd", "mpegh_fd_tns"};
-    static_assert(std::size(names) == OOA_CAP_MPEGH_FD_TNS + 1);
+                                  "ac4_ajoc_wet", "mpegh_fd_kbd", "mpegh_fd_tns", "ac4_ajoc_rates"};
+    static_assert(std::size(names) == OOA_CAP_AC4_AJOC_RATES + 1);
     object features;
     value native_profile, truehd_profile;
     object supported_native, supported_truehd;
