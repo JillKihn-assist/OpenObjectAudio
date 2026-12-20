@@ -18,11 +18,13 @@ struct AsfSpectrum {
     // Scaled MDCT blocks in time order, each occupying its full transform
     // length. Mono uses [0] for centre. Other modes use L, R, optional C,
     // Ls/Rs and the additional pair of table 88, then LFE if present.
+    // Direct objects retain these element output slots without speakers.
     std::array<std::vector<unsigned>, max_channels> block_lengths{};
     std::array<std::vector<double>, max_channels> lines{};
 };
 
-// One Part 1 SIMPLE/ASF frame. Supply the inspected audio_size byte
+// One SIMPLE/ASF element (Part 1 channels or Part 2 direct dynamic
+// objects without an explicit LFE). Supply the inspected audio_size byte
 // range at rate_factor = rate_fraction = 1. Overlap belongs to synthesis.
 [[nodiscard]] AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
                                     std::span<const std::uint8_t> audio_data);

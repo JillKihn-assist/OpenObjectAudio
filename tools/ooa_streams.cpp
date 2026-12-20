@@ -1294,7 +1294,7 @@ struct PcmExport {
 #endif
 
 #ifdef OOA_HAVE_AC4_ASF
-void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output,
+void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output, bool objects,
                 std::uint64_t preroll, bool movie_time, std::ostream& summary) {
     ac4::AsfDecoder decoder;
     PcmExport sink{output, preroll};
@@ -1303,7 +1303,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset) {
         ac4::AsfDecoder::Result result;
         try {
-            result = decoder.decode(info, data);
+            result = objects ? decoder.decode_objects(info, data) : decoder.decode(info, data);
         } catch (const ac4::PcmOverflow& error) {
             fail(error.origin == ac4::PcmOverflow::filter ? previous_offset : offset, error.message);
         }
@@ -1344,7 +1344,10 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     } catch (const ac4::PcmOverflow& error) {
         fail(previous_offset, error.message);
     }
-    if (decoder.channels() == 1)
+    if (objects)
+        summary << R"({"profile":"ac4_direct_objects_asf","channels":)" << decoder.channels()
+                << R"(,"objects":)" << decoder.channels();
+    else if (decoder.channels() == 1)
         summary << R"({"profile":"ac4_mono_asf","channels":1,"speaker":"C")";
     else if (decoder.channels() == 2)
         summary << R"({"profile":"ac4_stereo_asf","channels":2,"speakers":["L","R"])";
@@ -1811,8 +1814,8 @@ constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd INPUT\n"
     "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
 #ifdef OOA_HAVE_AC4_ASF
-    "ooa_streams decode ac4-asf INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
-    "    Part 1 SIMPLE mono, stereo, 5.X or 7.X. Movie edits replace manual preroll. PCM before metadata processing.\n"
+    "ooa_streams decode ac4-asf|ac4-objects INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "    Part 1 SIMPLE beds or direct Part 2 object signals in source order, before metadata gains.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     "ooa_streams decode mpegh-fd INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
@@ -1931,7 +1934,7 @@ int main(int argc, char** argv) {
     constexpr bool ace = false;
 #endif
 #ifdef OOA_HAVE_AC4_ASF
-    const bool asf = action == "decode" && format == "ac4-asf";
+    const bool asf = action == "decode" && (format == "ac4-asf" || format == "ac4-objects");
 #else
     constexpr bool asf = false;
 #endif
@@ -2122,7 +2125,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_AC4_ASF
         } else if (asf) {
-            decode_asf(argv[3], stream, output, preroll.value_or(0), movie_time.value_or(false), summary);
+            decode_asf(argv[3], stream, output, format == "ac4-objects", preroll.value_or(0), movie_time.value_or(false), summary);
 #endif
         } else if (inspecting) {
             Input input(argv[3], format, stream);

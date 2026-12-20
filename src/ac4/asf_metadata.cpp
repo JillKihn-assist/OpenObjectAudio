@@ -25,16 +25,28 @@ struct Metadata : AsfBits {
         (void)bits.skip(static_cast<std::size_t>(length));
     }
 
-    void loudness() {
-        if (read(2) == 3) (void)read(4);
-        if (read(4)) {
-            optional(3);
-            (void)read();
+    // Part 1 table 16 and Part 2 §§6.2.2.2–3 end in byte_align.
+    // A complete trailing byte belongs outside the declared substream.
+    void end_of_substream() const {
+        if (bits.remaining_bits() >= 8) throw "unexpected bytes after AC-4 metadata"sv;
+    }
+
+    enum class Loudness { part1, presentation, substream };
+
+    void loudness(Loudness source) {
+        if (source == Loudness::substream) {
+            (void)read(); // b_loudcorr_dialgate
+        } else {
+            if (read(2) == 3) (void)read(4);
+            if (read(4)) {
+                optional(3);
+                (void)read();
+            }
         }
         optional(11); // Relative gate.
         optional(14); // Speech gate and type.
         for (unsigned i = 0; i < 4; ++i) optional(11); // Short-term and true peaks.
-        if (read()) {
+        if (source != Loudness::substream && read()) {
             while (!read()) {} // Programme boundary distance.
             (void)read();
             optional(11);
@@ -42,6 +54,7 @@ struct Metadata : AsfBits {
         optional(13); // Loudness range and practice.
         optional(11);
         optional(11);
+        if (source != Loudness::part1) optional(8); // Real-time loudness compensation.
         if (read()) {
             std::uint64_t length = read(5);
             if (length == 31) length += variable(4);
@@ -75,7 +88,7 @@ struct Metadata : AsfBits {
         const bool lfe = channels == 6 || channels == 8;
         const auto dialnorm = read(7);
         if (read()) {
-            if (read()) loudness();
+            if (read()) loudness(Loudness::part1);
             if (channels == 2) optional(5); // Previous downmix.
             if (channels >= 5) surround_mix(*audio.channel_mode, lfe);
             optional(1); // DC blocking.
@@ -113,6 +126,12 @@ struct Metadata : AsfBits {
         return inner;
     }
 
+    Metadata sized_region(unsigned width) {
+        std::uint64_t size = read(width);
+        if (read()) size += std::uint64_t{variable(3)} << width;
+        return region(size);
+    }
+
     void compression_curve() {
         skip(8); // Lower and upper null levels.
         if (read(4)) {
@@ -131,7 +150,7 @@ struct Metadata : AsfBits {
 
     // Tables 71–73, 163, 168–169 and §5.7.9.3.2. The extra pair of a
     // 7_X element shares an existing DRC group with L/R or Ls/Rs.
-    void modes(unsigned channels, unsigned length, ToolConfig& config) {
+    void modes(unsigned groups, unsigned length, ToolConfig& config) {
         const unsigned subframe = length == 384 ? 384 : (length == 960 || length == 1920 ? 320 : 256);
         const unsigned subframes = length / subframe;
         std::array<std::optional<unsigned>, 8> by_id{};
@@ -148,7 +167,7 @@ struct Metadata : AsfBits {
                 if (read()) compression_curve();
                 else {
                     const auto shape = read(2);
-                    const auto groups = channels >= 5 ? 3u : 1u;
+                    if (shape && !groups) throw "unsupported AC-4 object DRC channel groups"sv;
                     gains = shape ? (groups * subframes) << (shape - 1) : 1;
                 }
             }
@@ -189,6 +208,7 @@ struct Metadata : AsfBits {
             const auto method = read(2);
             skip(2); // de_max_gain
             const auto mask = read(3);
+            if (!channels && mask) throw "unsupported AC-4 object dialogue channel mask"sv;
             const auto available = channels == 1 ? 1u : channels == 2 ? 6u : 7u; // L, R, C
             if (mask & ~available) throw "invalid AC-4 dialogue channel mask"sv;
             config.dialogue = ToolConfig::Dialogue{method, static_cast<unsigned>(std::popcount(mask))};
@@ -229,28 +249,102 @@ struct Metadata : AsfBits {
         }
         return count;
     }
+
+    // Part 2 §§6.2.2.3, 6.2.9. A direct-object presentation has no
+    // channel-coded core. Its correction data uses b_obj_loud_corr.
+    void object_presentation(InputMetadata& input, bool independent, ToolConfig& config) {
+        if (read()) {
+            std::uint64_t bytes = read(4) + 1;
+            if (bytes == 16) bytes += variable(2);
+            (void)bits.align_to_byte();
+            auto extra = region(bytes * 8);
+            extra.skip(2); // Immersive indicator and common OAMD timing.
+            if (extra.read()) {
+                extra.optional(16);
+                extra.skip(11); // Advanced DE threshold and gain.
+            }
+        }
+        input.dialnorm_dbfs = -0.25 * read(7);
+        if (read()) loudness(Loudness::presentation);
+        auto drc = sized_region(5);
+        input.drc = drc.read();
+        if (independent) config.modes = 0;
+        if (input.drc) {
+            // Table 69 only defines multiband groupings for channel
+            // layouts. Curves and a single wideband gain need none.
+            if (independent) drc.modes(0, 0, config);
+            drc.drc_data(config);
+        }
+        if (drc.bits.remaining_bits()) throw "AC-4 DRC metadata length mismatch"sv;
+        if (read()) { // Associated audio scaling and pan.
+            for (unsigned i = 0; i < 4; ++i) optional(8);
+        }
+        if (read()) {
+            const bool immersive = read();
+            // LoRo, LtRt, 5.X, optional five immersive layouts, 9.X.4.
+            for (unsigned i = 0; i < (immersive ? 9u : 4u); ++i) optional(5);
+        }
+        end_of_substream();
+    }
+
+    // Part 2 §§6.2.2.2, 6.2.7. The descriptor has no channel_mode.
+    // The channel element selected for ASF does not supply one here.
+    void object_audio(InputMetadata& input, bool independent, ToolConfig& config) {
+        if (read()) {
+            if (read()) {
+                skip(8); // Substream loudness.
+                if (read()) loudness(Loudness::substream);
+            }
+            optional(1); // DC blocking.
+        }
+        if (read()) {
+            optional(2); // Dialog max gain.
+            optional(18); // Two pan values and selector.
+        }
+        (void)read(); // b_channels_classifier: no speaker flags.
+        optional(4); // Event probability.
+        auto tools = sized_region(7);
+        if (independent) config.dialogue.reset();
+        input.dialogue = tools.read();
+        if (input.dialogue) tools.dialogue(0, independent, config);
+        if (tools.bits.remaining_bits()) throw "AC-4 object tool metadata length mismatch"sv;
+        if (read()) input.emdf_payloads = emdf();
+        end_of_substream();
+    }
 };
 } // namespace
 
 InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& audio,
                             std::optional<unsigned> classifier, unsigned frame_length,
-                            bool independent, ToolConfig& config) {
+                            bool size_present, ToolConfig& config) {
     Metadata frame{{BitReader(data)}};
     InputMetadata input;
     input.dialnorm_dbfs = frame.input_level(audio, classifier);
-    std::uint64_t size = frame.read(7);
-    if (frame.read()) size += std::uint64_t{frame.variable(3)} << 7;
-    auto tools = frame.region(size);
+    auto tools = frame.sized_region(7);
+    const bool independent = audio.independent_mask != 0;
     auto next = independent ? ToolConfig{} : config;
     input.drc = tools.read();
     if (input.drc) {
-        if (independent) tools.modes(audio.channel_count, frame_length, next);
+        if (independent) tools.modes(audio.channel_count >= 5 ? 3 : 1, frame_length, next);
         tools.drc_data(next);
     }
     input.dialogue = tools.read();
     if (input.dialogue) tools.dialogue(audio.channel_count, independent, next);
     if (tools.bits.remaining_bits()) throw std::string_view{"AC-4 tool metadata length mismatch"};
     if (frame.read()) input.emdf_payloads = frame.emdf();
+    // A single implicitly sized substream shares its span with fill_area.
+    if (size_present) frame.end_of_substream();
+    config = next;
+    return input;
+}
+
+InputMetadata read_object_metadata(std::span<const std::uint8_t> presentation,
+                                   std::span<const std::uint8_t> audio,
+                                   bool pres_independent, bool audio_independent, ToolConfig& config) {
+    auto next = config;
+    InputMetadata input;
+    Metadata{{BitReader(presentation)}}.object_presentation(input, pres_independent, next);
+    Metadata{{BitReader(audio)}}.object_audio(input, audio_independent, next);
     config = next;
     return input;
 }

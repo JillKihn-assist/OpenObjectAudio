@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "oamd.hpp"
+#include "fields.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+namespace ooa::ac4 {
+namespace {
+using namespace std::string_view_literals;
+
+struct Timing {
+    unsigned sample, ramp;
+};
+
+// TS 103 190-2 §§6.2.2.4 and 6.2.8. This substream has its own prefix
+// codes and update count, distinct from the E-AC-3 OAMD element.
+struct Metadata {
+    BitReader bits;
+
+    unsigned read(unsigned width = 1) {
+        std::uint64_t value;
+        if (!bits.read(width, value)) throw "truncated AC-4 OAMD field"sv;
+        return static_cast<unsigned>(value);
+    }
+
+    unsigned prefix() { return read() ? 2 + read() : 0; } // 0, 10, 11
+
+    void common_data() {
+        if (!read()) (void)read(5); // Master screen size applies to screen anchors.
+        (void)read(); // Bed distribution.
+        if (read()) {
+            unsigned size = 1;
+            if (read() && !variable_bits(bits, 2, 2, size))
+                throw "invalid AC-4 OAMD common extension size"sv;
+            if (size > bits.remaining_bits() / 8) throw "truncated AC-4 OAMD common extension"sv;
+            throw "unsupported AC-4 OAMD common extension"sv;
+        }
+    }
+
+    unsigned ramp() {
+        constexpr unsigned fixed[]{0, 512, 1536};
+        constexpr unsigned table[]{32, 64, 128, 256, 320, 480, 1000, 1001,
+                                   1024, 1600, 1601, 1602, 1920, 2000, 2002, 2048};
+        const auto code = read(2);
+        if (code < 3) return fixed[code];
+        return read() ? table[read(4)] : read(11);
+    }
+
+    unsigned timing(std::array<Timing, 7>& times, unsigned samples) {
+        if (read()) common_data();
+        if (!read()) throw "unsupported AC-4 OAMD without explicit timing"sv;
+        unsigned offset = 0;
+        switch (prefix()) {
+        case 2: offset = read() ? (read() ? 24 : 8) : 16; break;
+        case 3: offset = read(5); break;
+        }
+        const auto blocks = read(3);
+        for (unsigned b = 0; b < blocks; ++b) {
+            const auto sample = offset + 32 * read(6);
+            if (sample >= samples || (b && sample <= times[b - 1].sample))
+                throw "invalid AC-4 OAMD update time"sv;
+            times[b] = {sample, ramp()};
+        }
+        return blocks;
+    }
+
+    // Tables 100–102. Gain inheritance points across objects in the
+    // same block. Basic-info reuse instead points back in time.
+    void basic(ObjectUpdate& u, const ObjectUpdate* neighbor) {
+        u.gain = u.priority = 1;
+        if (read()) return;
+        const auto code = prefix();
+        if (code != 3) {
+            switch (prefix()) {
+            case 0: {
+                const auto value = read(6);
+                const auto db = (value < 15 ? 15.0 : 14.0) - value;
+                u.gain = std::pow(10.0, db / 20);
+                break;
+            }
+            case 2: u.gain = 0; break;
+            case 3:
+                if (!neighbor) throw "AC-4 OAMD gain lacks preceding object"sv;
+                u.gain = neighbor->gain;
+                break;
+            }
+        }
+        if (code) u.priority = read(5) / 31.0;
+    }
+
+    // §6.3.9.8.4 uses standard-precision grid points as predictors.
+    double delta(double previous, int scale, int minimum) {
+        const auto code = static_cast<int>(read(3));
+        const auto change = code < 4 ? code : code - 8;
+        const auto base = static_cast<int>(std::round(previous * scale));
+        return std::clamp(base + change, minimum, scale) / static_cast<double>(scale);
+    }
+
+    void render(ObjectUpdate& u, bool no_delta) {
+        // PART_REUSE sends other, zone, position in that order.
+        unsigned mask = 7;
+        if (!no_delta) {
+            if (read()) mask = 0;
+            else if (read()) mask = read(3);
+        }
+        if (mask & 1) {
+            if (!no_delta && read()) {
+                u.x = delta(u.x, 62, 0);
+                u.y = delta(u.y, 62, 0);
+                u.z = delta(u.z, 15, -15);
+            } else {
+                u.x = std::min(62U, read(6)) / 62.0;
+                u.y = std::min(62U, read(6)) / 62.0;
+                const auto sign = read() ? 1.0 : -1.0;
+                u.z = sign * read(4) / 15.0;
+            }
+        }
+        if (mask & 2) {
+            if (!read()) {
+                // Table 103 indexes flags from the first transmitted bit.
+                // V1.2.1 table 137 gives the equivalent integer mask.
+                const auto flags = read(3);
+                if ((flags & 6) || ((flags & 1) && read(3)))
+                    throw "unsupported AC-4 OAMD zone constraints or snap"sv;
+            }
+        } else if (!u.active) {
+            // Table 99 disables elevation while inactive. Reactivation
+            // needs an explicit zone update for the point profile.
+            throw "unsupported AC-4 OAMD reuse of inactive zone defaults"sv;
+        }
+        if ((mask & 4) && !read() && read(4))
+            throw "unsupported AC-4 OAMD additional rendering properties"sv;
+    }
+
+    void update(ObjectUpdate& u, bool no_delta, const ObjectUpdate* neighbor) {
+        if (read()) {
+            u.active = false;
+            u.gain = u.priority = 0;
+            u.x = u.y = 0.5;
+            u.z = 0;
+        } else {
+            if (no_delta || !read()) basic(u, neighbor);
+            render(u, no_delta);
+            u.active = true;
+        }
+        if (read()) {
+            const auto size = 1 + read(4);
+            if (size > bits.remaining_bits() / 8) throw "truncated AC-4 OAMD object extension"sv;
+            throw "unsupported AC-4 OAMD object extension"sv;
+        }
+    }
+};
+} // namespace
+
+std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, unsigned objects,
+                                            bool independent, unsigned frame_samples, bool iframe_global) {
+    Metadata md{BitReader(data)};
+    std::array<Timing, 7> times;
+    const auto blocks = md.timing(times, frame_samples);
+    if (!blocks && iframe_global) throw "missing AC-4 OAMD I-frame update"sv;
+    if ((!blocks || !independent) && previous_.size() != objects)
+        throw "expected independent AC-4 OAMD start"sv;
+
+    // §6.3.9.5. Syntax is object-major. Deliver all signals at each
+    // instant together, with signal indices in essence order.
+    std::vector<ObjectUpdate> result(blocks * objects);
+    for (unsigned i = 0; i < objects; ++i) {
+        auto state = independent ? ObjectUpdate{} : previous_[i];
+        state.signal_index = i;
+        for (unsigned b = 0; b < blocks; ++b) {
+            const auto index = b * objects + i;
+            md.update(state, independent && !b, i ? &result[index - 1] : nullptr);
+            state.sample_offset = times[b].sample;
+            state.ramp_samples = times[b].ramp;
+            result[index] = state;
+        }
+    }
+    if (md.bits.remaining_bits() >= 8) throw "unexpected bytes after AC-4 OAMD"sv;
+    if (blocks) previous_.assign(result.end() - objects, result.end());
+    return result;
+}
+} // namespace ooa::ac4

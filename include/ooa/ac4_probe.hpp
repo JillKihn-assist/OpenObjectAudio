@@ -60,13 +60,14 @@ struct Ac4Audio {
     unsigned channel_count{}, original_channel_count{}; // Encoded width and signalled original width.
     // Object counts include explicitly signalled LFE. A-JOC reports the full and core modes separately.
     unsigned object_count{}, ajoc_downmix_count{};
-    bool ajoc{}, lfe{};
+    bool ajoc{}, lfe{}, dynamic_objects{}; // b_dynamic_objects for direct coding only.
     bool operator==(const Ac4Audio&) const = default;
 };
 
 struct Ac4Group {
     std::optional<unsigned> oamd_substream{}, content_classifier{};
     std::vector<Ac4Audio> audio{};
+    bool oamd_independent{}; // b_oamd_ndot for the separate OAMD substream.
 };
 
 struct Ac4Presentation {
@@ -75,6 +76,7 @@ struct Ac4Presentation {
     std::vector<unsigned> groups{}; // Role order, indices into Ac4Inspection::groups.
     std::vector<unsigned> emdf_substreams{};
     bool enabled{true}, pre_virtualized{}, multi_pid{}, alternative{};
+    bool independent{}; // b_pres_ndot for presentation_substream.
 };
 
 struct Ac4Inspection : Ac4Result {

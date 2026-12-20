@@ -309,7 +309,8 @@ class Directory {
         constexpr unsigned fullband[]{0, 1, 2, 3, 5};
         const auto code = read(3);
         if (code >= std::size(fullband)) throw "reserved AC-4 object count"sv;
-        if (read()) {
+        a.dynamic_objects = read();
+        if (a.dynamic_objects) {
             a.lfe = read();
         } else if (read()) {
             if (read()) { // Bed start.
@@ -349,7 +350,7 @@ class Directory {
         const auto n = read() ? 1 : multiple();
         const bool channel = read();
         if (!channel && read()) {
-            (void)read(); // b_oamd_ndot
+            g.oamd_independent = read();
             if (present) g.oamd_substream = index();
         }
         for (unsigned i = 0; i < n; ++i) audio(g, factor, true, channel, present, hsf);
@@ -436,7 +437,7 @@ class Directory {
         const bool additional = read();
         if (grouped) {
             p.alternative = read();
-            (void)read(); // b_pres_ndot
+            p.independent = read();
             p.presentation_substream = index();
         }
         if (additional) additional_emdf(p);

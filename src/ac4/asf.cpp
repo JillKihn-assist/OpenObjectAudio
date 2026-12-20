@@ -523,12 +523,25 @@ public:
 
 AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
                        std::span<const std::uint8_t> audio_data) try {
-    if (!audio.channel_mode || audio.substream_version != 0)
-        return {.error = "unsupported AC-4 coding (requires a Part 1 channel substream)"};
+    auto element = audio.channel_mode;
+    if (audio.dynamic_objects && !audio.lfe) {
+        // Part 2 §§6.2.3.2–3. The mode selects a coding element only.
+        // Table 60 includes the LFE in n_objects while audio_data_objs
+        // also reads it separately. Keep that combination out of scope.
+        switch (audio.object_count) {
+        case 1: element = 0; break;
+        case 2: element = 1; break;
+        case 3: element = 2; break;
+        case 5: element = 3; break;
+        default: return {.error = "unsupported AC-4 direct object count"};
+        }
+    } else if (!element || audio.substream_version != 0) {
+        return {.error = "unsupported AC-4 ASF coding configuration"};
+    }
     if (audio.sample_rate != frame.sample_rate || audio.hsf_substream)
         return {.error = "unsupported AC-4 ASF sampling frequency extension"};
     const auto block = block_for_length(internal_samples(frame.frame_rate_index));
-    return Payload(audio_data, block, frame.sequence_counter).decode(*audio.channel_mode);
+    return Payload(audio_data, block, frame.sequence_counter).decode(*element);
 } catch (std::string_view error) {
     return {.error = error};
 }

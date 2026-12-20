@@ -15,7 +15,7 @@ N = 2048
 
 
 def frame(seq, sign, rate=48000, *, independent=True, speech=False, compat=0,
-          metadata=b'\xb8\x01\x00', content=None):
+          metadata=b'\xb8\x01\x00', content=None, sized=True):
     # Long SIMPLE/ASF. Bands 0..15 are empty. Book 1 codes (0, ±1, 0, 0)
     # then the zero quad in band 16, bins 84 to 91. Scale factor 132.
     symbol = {1: (0b01110, 5), -1: (0b01001, 5), 0: (1, 1)}[sign]
@@ -29,7 +29,9 @@ def frame(seq, sign, rate=48000, *, independent=True, speech=False, compat=0,
     header.extend([(0, 1), (int(content is not None), 1)])
     if content is not None:
         header.extend([(content, 3), (0, 1)])
-    header.extend([(int(independent), 1), (0, 4), (1, 2), (1, 1), (len(payload), 11)])
+    header.extend([(int(independent), 1), (0, 4), (1, 2), (int(sized), 1)])
+    if sized:
+        header.append((len(payload), 11))
     raw = bits(header) + payload
     return b'\xac\x40' + struct.pack('>H', len(raw)) + raw
 
@@ -105,6 +107,11 @@ class Mono(unittest.TestCase):
         self.run_file(first, '--preroll', '1', reject=True)
 
     def test_metadata_scope(self):
+        # With no substream_size, the remaining bytes after metadata can
+        # belong to raw_ac4_frame's trailing fill_area (tables 2, 14, 16).
+        padded = b'\xb8\x01\x00\x55'
+        self.assertEqual(self.run_file(frame(1, 1, metadata=padded, sized=False)), self.run_file(frame(1, 1)))
+        self.run_file(frame(1, 1, metadata=padded), reject=True)
         # Only an associated mono signal carries pan_associated.
         assoc = bits([(96, 7), (0, 4), (128, 8), (0, 2), (2, 7), (0, 4)])
         for content in (2, 3, 5):

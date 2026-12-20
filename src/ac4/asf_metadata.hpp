@@ -27,6 +27,12 @@ struct ToolConfig {
 
 InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& audio,
                             std::optional<unsigned> classifier, unsigned frame_length,
-                            bool independent, ToolConfig& config);
+                            bool size_present, ToolConfig& config);
+
+// Version 1 uses separate presentation (dialnorm and DRC) and audio
+// (dialogue and EMDF) payloads with independent history boundaries.
+InputMetadata read_object_metadata(std::span<const std::uint8_t> presentation,
+                                   std::span<const std::uint8_t> audio,
+                                   bool pres_independent, bool audio_independent, ToolConfig& config);
 
 } // namespace ooa::ac4

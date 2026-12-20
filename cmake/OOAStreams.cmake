@@ -49,7 +49,7 @@ if(OOA_AC4_ASF_TABLES_DIR)
         message(FATAL_ERROR "Regenerate AC-4 ASF tables from ETSI TS 103 190-1 with tools/extract_ac4_asf.py")
     endif()
     ooa_stream_module(ac4_asf src/ac4/asf.cpp src/ac4/synthesis.cpp
-        src/ac4/resampler.cpp src/ac4/asf_metadata.cpp src/ac4/asf_decoder.cpp)
+        src/ac4/resampler.cpp src/ac4/asf_metadata.cpp src/ac4/asf_decoder.cpp src/ac4/oamd.cpp)
     target_include_directories(ooa_ac4_asf PRIVATE "${OOA_AC4_ASF_TABLES_DIR}")
     target_link_libraries(ooa_ac4_asf PRIVATE ooa_ac4 kissfft::kissfft-double)
     target_link_libraries(ooa_streams PRIVATE ooa_ac4_asf)
@@ -281,6 +281,7 @@ install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${ooa_stream_docs}"
     COMPONENT stream-tools EXCLUDE_FROM_ALL)
 install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-objects.md
     docs/formats/ac4.md docs/formats/ac4-mp4.md docs/formats/mpegh.md docs/formats/mpegh-mp4.md
+    docs/formats/ac4-oamd.md
     docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/mpegh-main.md
     docs/formats/dts-independent.md docs/formats/hdmi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
@@ -355,12 +356,15 @@ if(BUILD_TESTING)
     ooa_stream_test(ac4_probe ooa_ac4)
     if(TARGET ooa_ac4_asf)
         ooa_stream_test(ac4_asf ooa_ac4_asf)
+        ooa_stream_test(ac4_oamd ooa_ac4_asf)
         ooa_stream_test(ac4_synthesis ooa_ac4_asf)
         ooa_stream_test(ac4_resampler ooa_ac4_asf)
         add_test(NAME ooa.ac4_mono_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_mono_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_stereo_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_stereo_cli.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.ac4_objects_cli COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_objects_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_surround_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_surround_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_switch_cli COMMAND "${Python3_EXECUTABLE}" -B

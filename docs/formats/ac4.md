@@ -56,7 +56,9 @@ TOC 前缀止于 `payload_base`，语法见 [TS 103 190-1 §4.2.3.1](https://www
 3. 查组内 `audio`。每项的 `substream_index` 是首个音频子流，`hsf_substream` 指向高频扩展，`sample_rate` 已计入采样率倍数。外部组可仅有描述而缺少本流索引。`rate_factor` 指定从首个索引起连续读取的子流数，`independent_mask` 的第 i 位表示第 i 个子流能否独立于先前帧解码。
 4. 从顶层 `substreams` 取字节区间。所有 `byte_offset` 和 `audio_offset` 都以本帧同步字为原点。首个子流位于帧头长度加 `toc_bytes` 加 `payload_base`，后续位置由[子流表](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=81)的长度累加得到。`size_present=false` 时，唯一子流的 `byte_count` 是到原始帧末尾的可用上限，可能包含尾部填充。
 
-未分片音频的 `audio_offset`、`audio_bytes` 由子流内的 `audio_size` 定界，范围含音频对齐填充，随后是元数据。Part 1 的呈现标识表示归属关系。[Part 2 §6.3.2.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157) 要求 `ac4_presentation_v1_info` 中显式提供的标识在当前目录内唯一。
+未分片音频的 `audio_offset`、`audio_bytes` 由子流内的 `audio_size` 定界，范围含音频对齐填充，随后是元数据。解码时，显式定长的音频和呈现子流在元数据之后只允许 0–7 位字节对齐。末个子流之后的帧级填充按 [Part 1 §4.3.1.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=71) 跳过。
+
+Part 1 的呈现标识表示归属关系。[Part 2 §6.3.2.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157) 要求 `ac4_presentation_v1_info` 中显式提供的标识在当前目录内唯一。
 
 ## 高帧率音频分片
 
@@ -72,10 +74,37 @@ TOC 前缀止于 `payload_base`，语法见 [TS 103 190-1 §4.2.3.1](https://www
 
 - 声道子流的 `channel_mode` 是 [Part 1 表 88](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=77) 或 [Part 2 表 56](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=160) 的 `ch_mode`。`channel_count` 为编码宽度，`original_channel_count` 按后环绕、中置和顶部存在标志折算原始宽度。例如 7.1.4 编码中的后环绕和两路顶部若标记为静音，原始宽度为 8。
 - 对象子流的 `object_count` 按 [Part 2 §6.3.2.8–10](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=161) 读取。直接编码按表 60 计数，码字 5–7 保留。A-JOC 的 `object_count` 对应完整模式，`ajoc_downmix_count` 对应核心下混，两者均计入显式 `b_lfe`。`lfe` 只反映该标志。床或 ISF 的分配描述可以跨子流，单个描述的扬声器数与当前子流的信号数有别。
+- 直接编码子流的 `dynamic_objects` 表示 `b_dynamic_objects`。呈现的 `independent` 和组的 `oamd_independent` 分别记录呈现与 OAMD 子流的独立解码标志。
 
-目录检查限制每帧最多 65,536 项描述与索引引用，拒绝越界索引、矛盾的共享组帧率、互相冲突的子流类型及超出子流的音频长度。版本 2 要求每个组都能从引用它的呈现确定帧率。语言标签、OAMD 扩展和保留数据按语法定界。A-JOC 信号重构、对象与 OAMD 的实际绑定及渲染仍待实现。
+目录检查限制每帧最多 65,536 项描述与索引引用，拒绝越界索引、矛盾的共享组帧率、互相冲突的子流类型及超出子流的音频长度。版本 2 要求每个组都能从引用它的呈现确定帧率。语言标签、OAMD 扩展和保留数据按语法定界。
 
 [离线测试](../../tests/ac4_probe_tests.cpp)使用自写单声道同步帧和目录向量，CRC 期望值由多项式长除法独立计算。目录向量以标记字节核对子流位置，覆盖共享组、内联组、分片、倍帧率、扩展长度和截断边界。该模块仅使用 OOA 的 `BitReader` 和 C++20 标准库。
+
+## 直接编码的动态对象
+
+```sh
+ooa_streams decode ac4-objects objects.ac4 objects.f32le
+ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeline movie
+```
+
+文件工具的 `ac4_direct_objects_asf` 输出按采样点交错的 float32 小端对象信号。`channels` 和 `objects` 都表示每个采样点的信号数。第 `t` 个采样点的第 `i` 个对象位于 `pcm[t * objects + i]`，序号从 0 起算。文件只含增益和空间处理前的 PCM，时间轴、预卷和 `stage` 与下文的声道解码相同。
+
+[解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流中的一个已启用版本 1 呈现，要求一个本地组和一个全速音频子流，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`、`b_dynamic_objects=1`、`b_lfe=0`。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
+
+按 [Part 2 §6.2.3.2–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=126)，1、2、3、5 个对象分别采用单路、双路、3.0、5.0 元素的编码语法。SIMPLE/ASF 频谱经矩阵还原后按元素输出顺序合成，每个对象独立保留重叠历史。序号表示当前流内的信号位置，无扬声器标签。表 60 的对象总数包含显式 LFE，§6.2.3.2 还在选择编码元素之前单独读取 LFE。两处计数的对应关系待独立向量确认。床、ISF、多子流组装与 A-JOC 重构另行处理。
+
+按 [§4.8.5.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=51) 和 [§6.2.2.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=123)，`input_dialnorm_dbfs` 和 DRC 来自呈现子流。对白增强与内嵌 EMDF 计数来自音频子流。这两处工具配置分别按 `b_pres_ndot` 和 `b_audio_ndot` 延续。DRC 支持压缩曲线和单增益，按声道分组的增益和指定扬声器的对白增强超出对象解码范围。
+
+### 对象与 OAMD 绑定
+
+[C 接口](../HOST_API.md#ac-4-的-c-接口)通过 `OOA_AC4_DIRECT_OBJECTS` 选择对象信号，此时 `channel_mode=OOA_AC4_OBJECT_SIGNALS`。叠加 `OOA_AC4_BIND_OAMD` 时，读取器要求独立的 OAMD 子流。[Python](../PYTHON.md#ac-4-asf-解码) 使用 `ac4_reader(direct_objects=True, bind_oamd=True)`。文件命令 `ac4-objects` 仅提取信号。
+
+[OAMD 读取器](ac4-oamd.md)按 [§6.3.9.5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188) 将 `oamd_dyndata_multi` 逐对象对应到信号序号。宿主收到的 `object_updates` 按采样时刻、信号序号依次排列。`signal_index` 索引本块交错 PCM。`sample_offset` 从本块首个输出采样点算起，`ramp_samples` 以输出采样点计。重采样的前瞻同时延后交付 PCM 与对应的属性。某帧没有更新时，沿用最近的属性。
+
+- 每个更新给出活动状态、线性增益、归一化优先级和房间坐标。X 从左到右、Y 从前到后，范围均为 0 到 1。Z 从下到上，范围为 −1 到 1，屏幕中心高度为 0。
+- 支持显式时序、标准精度的绝对和差分位置、属性复用及默认空间属性。首帧和拼接要求 `b_oamd_ndot=1`。[点对象渲染](ac4-scene.md)由 Python 调用库内扬声器渲染器完成。附加渲染参数、扩展精度和替代呈现另行处理。
+
+[文件测试](../../tests/ac4_objects_cli.py)用自写码流、手算频谱矩阵、余弦和与直接卷积核对各对象的 PCM，并验证普通及分片 MP4 的裁剪。[宿主测试](../../tests/ac4_objects_host.py)覆盖输出身份、分块、前瞻与重置。
 
 ## SIMPLE/ASF 解码
 
