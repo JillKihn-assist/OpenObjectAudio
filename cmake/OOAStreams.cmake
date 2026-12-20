@@ -232,6 +232,29 @@ set_target_properties(ooa_transport_host PROPERTIES CXX_EXTENSIONS OFF
     EXPORT_NAME transport_host SOVERSION 1 VERSION 1.4.0)
 if(APPLE)
     target_link_options(ooa_transport_host PRIVATE "LINKER:-exported_symbol,_ooa_transport_get_api")
+    # Device calls live in a separate opt-in macOS host, outside libooa
+    # and the platform-neutral transport queue.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        add_library(ooa_coreaudio_ac3 STATIC src/platform/coreaudio_ac3.cpp)
+        target_compile_features(ooa_coreaudio_ac3 PUBLIC cxx_std_20)
+        set_target_properties(ooa_coreaudio_ac3 PROPERTIES EXPORT_NAME coreaudio_ac3 CXX_EXTENSIONS OFF)
+        target_link_libraries(ooa_coreaudio_ac3 PUBLIC ooa_transport_host "-framework CoreAudio")
+        if(OOA_ENABLE_SANITIZERS)
+            target_compile_options(ooa_coreaudio_ac3 PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(ooa_coreaudio_ac3 INTERFACE -fsanitize=address,undefined)
+        endif()
+        add_library(ooa_coreaudio_ac3_example OBJECT examples/coreaudio_ac3.cpp)
+        target_link_libraries(ooa_coreaudio_ac3_example PRIVATE ooa_coreaudio_ac3)
+        install(TARGETS ooa_coreaudio_ac3 EXPORT OOACoreAudioTargets COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
+        install(FILES include/ooa/coreaudio_ac3.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa"
+            COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
+        install(FILES examples/coreaudio_ac3.cpp DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport/examples"
+            COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
+        install(EXPORT OOACoreAudioTargets NAMESPACE OOA::
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OOACoreAudio" COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
+        install(FILES cmake/OOACoreAudioConfig.cmake
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OOACoreAudio" COMPONENT coreaudio-ac3 EXCLUDE_FROM_ALL)
+    endif()
 elseif(UNIX)
     set(ooa_transport_map "${CMAKE_CURRENT_LIST_DIR}/transport.map")
     target_link_options(ooa_transport_host PRIVATE "LINKER:--version-script=${ooa_transport_map}")
@@ -405,6 +428,16 @@ if(BUILD_TESTING)
             ooa_stream_test(${suite} ooa_dts)
         endif()
     endforeach()
+
+    ooa_stream_test(hdmi_ac3 ooa_transport)
+    target_link_libraries(ooa_hdmi_ac3_tests PRIVATE ooa_transport_host)
+    if(TARGET ooa_coreaudio_ac3)
+        # The test supplies its own HAL. Any new OS calls must first be
+        # covered by the mock or the offline executable will fail to link.
+        ooa_stream_test(hdmi_coreaudio ooa_transport)
+        target_sources(ooa_hdmi_coreaudio_tests PRIVATE src/platform/coreaudio_ac3.cpp)
+        target_link_libraries(ooa_hdmi_coreaudio_tests PRIVATE ooa_transport_host)
+    endif()
 
     add_executable(ooa_transport_host_tests tests/transport_host_tests.c)
     target_compile_features(ooa_transport_host_tests PRIVATE c_std_11)
