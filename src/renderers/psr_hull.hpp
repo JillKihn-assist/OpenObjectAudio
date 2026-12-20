@@ -81,9 +81,18 @@ struct Triangle {
     bool sole_triangle; // Exactly three speakers on this supporting plane.
     std::array<Vector, 3> inverse;
     // A diagonal split contributes to three of the four speakers on
-    // a quadrilateral. Store their slots in ascending speaker order.
+    // a quadrilateral. Record the omitted slot in ascending speaker order.
     std::array<std::uint8_t, 4> face{};
-    std::array<std::uint8_t, 3> slots{};
+    std::uint8_t missing{};
+
+    template<class T>
+    OOA_PSR_INLINE auto expand(std::array<T, 3> gains) const noexcept {
+        // Triangle rows descend by speaker, while face slots ascend.
+        std::array<T, 4> out{};
+        for (unsigned i = 0; i < 4; ++i)
+            if (i != missing) out[i] = gains[i < missing ? 2 - i : 3 - i];
+        return out;
+    }
 
     OOA_PSR_INLINE auto solve(auto p) const noexcept {
         return std::array{dot(inverse[0], p), dot(inverse[1], p), dot(inverse[2], p)};
@@ -212,8 +221,7 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
                 if (coplanar != 4) throw "unexpected PSR supporting plane";
                 for (std::uint8_t slot = 0; slot < 4; ++slot) {
                     triangle.face[slot] = plane[slot];
-                    for (unsigned v = 0; v < 3; ++v)
-                        if (triangle.vertices[v] == plane[slot]) triangle.slots[v] = slot;
+                    if (plane[slot] != i && plane[slot] != j && plane[slot] != k) triangle.missing = slot;
                 }
             }
         }

@@ -246,6 +246,35 @@ void ray_motion(Layout layout) {
 }
 
 #ifdef OOA_PSR_PAIRED
+template<PsrLayout layout>
+void paired_folds(const auto& equator, const auto& hull) {
+    using namespace ooa::detail::psr;
+    PairedSum<layout> paired;
+    Accumulator first, second;
+    RayHint hint{};
+    const auto compare = [&](Vector a, Vector b) {
+        paired.add({{a.x, b.x}, {a.y, b.y}, {a.z, b.z}}, Pair{.23, .19}, &hint);
+        first.add(layout, a, .23);
+        second.add(layout, b, .19);
+        if (first.power != paired.lane(0).power || second.power != paired.lane(1).power)
+            throw std::runtime_error("paired virtual folds changed individual powers");
+    };
+    for (const auto& arc : hull.arcs) {
+        const auto a = equator[arc.i], b = equator[arc.j];
+        const auto ray = [&](double z) -> Vector {
+            return {.625 * a.x + .375 * b.x, .625 * a.y + .375 * b.y, z};
+        };
+        // Warm each arc, then move both lanes onto the polar face at
+        // different times. The last pair straddles the equator.
+        compare(ray(-.25), ray(-.24));
+        compare(ray(-.49), ray(-.5));
+        compare(ray(-1.), ray(-1. - 2 * epsilon));
+        compare(ray(-1.02), ray(-1.04));
+        compare(ray(-2.5), ray(-2.51));
+        compare(ray(-.001), ray(.001));
+    }
+}
+
 void paired_motion(PsrLayout layout) {
     using namespace ooa::detail::psr;
     ExtentScratch scratch;
@@ -337,12 +366,14 @@ void upper_motion(PsrLayout layout, const auto& hull, const auto& speakers) {
 
 int main() {
     try {
+        using namespace ooa::detail::psr;
         longitude_motion();
 #ifdef OOA_PSR_PAIRED
+        paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5);
+        paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7);
         paired_motion(PsrLayout::surround_5_1_4);
         paired_motion(PsrLayout::surround_7_1_4);
 #endif
-        using namespace ooa::detail::psr;
         virtual_sides(PsrLayout::surround_5_1_4, equator5, virtual5, folds5);
         virtual_sides(PsrLayout::surround_7_1_4, equator7, virtual7, folds7);
         upper_motion(PsrLayout::surround_5_1_4, upper54, hemisphere(equator5, heights));

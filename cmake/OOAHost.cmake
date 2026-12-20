@@ -282,6 +282,10 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
     add_test(NAME ooa.c_api_ffi COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/c_api_ffi.py" "$<TARGET_FILE:ooa_shared>")
+    if(TARGET ooa_renderer)
+        add_test(NAME ooa.psr_motion COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/psr_motion.py" --library "$<TARGET_FILE:ooa_shared>")
+    endif()
     add_executable(ooa_c_api_allocation_tests tests/c_api_allocation_tests.cpp)
     target_compile_features(ooa_c_api_allocation_tests PRIVATE cxx_std_20)
     target_link_libraries(ooa_c_api_allocation_tests PRIVATE ooa_c)

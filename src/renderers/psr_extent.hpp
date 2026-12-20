@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 namespace ooa::detail {
 namespace psr {
@@ -130,13 +131,21 @@ struct CapGrid {
                 const auto& ring = rings[i];
                 const T share = weight * fraction * ring.share / bearings.size();
                 const double z = ring.z;
-                for (const auto& [x, y] : ring.offsets) {
-                    // Keep the same product rounded first if the compiler
-                    // hoists ring coordinates out of the bearing loop.
-                    const Ray<T> ray{coordinate(x, y, z, p.x, u.x, v.x),
-                                     coordinate(x, y, z, p.y, u.y, v.y),
-                                     coordinate(x, y, z, p.z, u.z, v.z)};
-                    OOA_PSR_INLINE visit(ray, share, cursor ? cursor++ : nullptr);
+                // Keep the first rounded product fixed across both paths.
+                const auto make_ray = [&](std::array<double, 2> offset) {
+                    const auto [x, y] = offset;
+                    return Ray<T>{coordinate(x, y, z, p.x, u.x, v.x),
+                                  coordinate(x, y, z, p.y, u.y, v.y),
+                                  coordinate(x, y, z, p.z, u.z, v.z)};
+                };
+                if constexpr (std::is_same_v<T, double>) {
+                    for (const auto offset : ring.offsets)
+                        OOA_PSR_INLINE visit(make_ray(offset), share, cursor ? cursor++ : nullptr);
+                } else {
+                    // Rotate the ring together, then visit in bearing order.
+                    std::array<Ray<T>, bearings.size()> rays;
+                    std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(), make_ray);
+                    for (const auto ray : rays) OOA_PSR_INLINE visit(ray, share, cursor++);
                 }
             }
             return cursor;
@@ -181,9 +190,9 @@ struct PowerSum {
                 const auto f = b.solve(p);
                 if (inside(f)) {
                     // Sum both diagonal splits on the same face before squaring.
-                    std::array<T, 4> gains{};
-                    for (unsigned i = 0; i < 3; ++i) gains[a.slots[i]] = g[i];
-                    for (unsigned i = 0; i < 3; ++i) gains[b.slots[i]] += f[i];
+                    auto gains = a.expand(g);
+                    const auto other = b.expand(f);
+                    for (unsigned i = 0; i < gains.size(); ++i) gains[i] += other[i];
                     integrate(gains, weight, [&](unsigned i) { return a.face[i]; });
                     return true;
                 }
@@ -228,7 +237,9 @@ struct PairedSum : PowerSum<Pair> {
         integrate(gains, weight, [](unsigned k) { return k; });
     }
 
-    OOA_PSR_INLINE bool lower(const auto& hull, const auto& folds, Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
+    template<std::size_t N>
+    OOA_PSR_INLINE bool lower(const VirtualHull<N>& hull, const auto& folds, Ray<Pair> p, Pair weight,
+                              RayHint* hint) noexcept {
         if (hint->first >= hull.arcs.size()) return false;
         const auto& arc = hull.arcs[hint->first];
         const auto project = [&](Vector r) { return __builtin_elementwise_fma(Pair(r.x), p.x, r.y * p.y); };
@@ -237,19 +248,28 @@ struct PairedSum : PowerSum<Pair> {
         p.z = -p.z;
         const auto side = p.z <= l + r + epsilon;
         if (!both(side) && !both(~side)) return false;
-        const auto gains = both(side) ? hull.side(folds, arc, p.z, l, r) : hull.pole(p, folds);
+        const auto add = [&](auto gains) { integrate(gains, weight, [](unsigned k) { return k; }); };
         hint->second = hint->first;
-        integrate(gains, weight, [](unsigned k) { return k; });
+        if (both(side)) {
+            // Dispatch by arc so the two direct speakers and the nonzero
+            // folded channels are known when the side solve is inlined.
+            const auto per_arc = [&]<std::size_t... I>(std::index_sequence<I...>) {
+                ((hint->first == I ? add(hull.side(folds, hull.arcs[I], p.z, l, r)) : void()), ...);
+            };
+            OOA_PSR_INLINE per_arc(std::make_index_sequence<N>{});
+        } else {
+            add(hull.pole(p, folds));
+        }
         return true;
     }
 
     OOA_PSR_INLINE void add(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
         constexpr bool seven = Layout == PsrLayout::surround_7_1_4;
-        if (both(p.z > 0.)) {
+        if (p.z[0] > 0. && p.z[1] > 0.) {
             if constexpr (seven) {
                 if (add_face(upper74, p, weight, hint)) return;
             } else if (add_face(upper54, p, weight, hint)) return;
-        } else if (both(p.z <= 0.)) {
+        } else if (p.z[0] <= 0. && p.z[1] <= 0.) {
             if constexpr (seven) {
                 if (lower(virtual7, folds7, p, weight, hint)) return;
             } else if (lower(virtual5, folds5, p, weight, hint)) return;

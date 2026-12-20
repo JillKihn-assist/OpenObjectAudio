@@ -36,6 +36,11 @@ struct VirtualHull {
         return identity;
     }();
 
+    static constexpr auto outer(Vector p) noexcept {
+        return std::array{Vector{h * (p.x + p.y), h * (p.y - p.x), 0},
+                          Vector{h * (p.x - p.y), h * (p.y + p.x), 0}};
+    }
+
     struct Arc {
         Vector left, right; // Rows of the inverse horizontal basis.
         unsigned i, j;
@@ -48,6 +53,10 @@ struct VirtualHull {
     std::array<Arc, N> arcs{};
     std::array<Vector, N> base{};
     std::array<Diagonal, N * (N - 3) / 2> diagonals{};
+
+#ifdef OOA_PSR_PAIRED
+    std::array<std::array<bool, N>, N> active{};
+#endif
 
     consteval VirtualHull(std::array<Vector, N> equator, std::array<unsigned, N> order) {
         auto ring = equator;
@@ -98,6 +107,21 @@ struct VirtualHull {
                 if (!root) diagonals[d++] = edge;
             }
         }
+#ifdef OOA_PSR_PAIRED
+        // On the horizontal plane each outer ray contributes only to
+        // the endpoints of its arc. Keep the actual amplitudes in folds.
+        for (unsigned i = 0; i < N; ++i) {
+            active[i][i] = true;
+            for (const auto ray : outer(equator[i])) {
+                for (const auto& arc : arcs) {
+                    const double l = dot(arc.left, ray), r = dot(arc.right, ray);
+                    if (l < -epsilon || r < -epsilon) continue;
+                    if (l > epsilon) active[i][arc.i] = true;
+                    if (r > epsilon) active[i][arc.j] = true;
+                }
+            }
+        }
+#endif
     }
 
     template<class T>
@@ -118,7 +142,8 @@ struct VirtualHull {
         // With the lanes occupied by different samples, address
         // the two direct speakers by index.
         if constexpr (std::is_same_v<T, Pair>) {
-            for (unsigned k = 0; k < N; ++k) gains[k] = first * folds[i][k] + second * folds[j][k];
+            for (unsigned k = 0; k < N; ++k)
+                if (active[i][k] || active[j][k]) gains[k] = first * folds[i][k] + second * folds[j][k];
             gains[i] += left_direct;
             gains[j] += right_direct;
             return gains;
@@ -169,11 +194,24 @@ struct VirtualHull {
         for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
         for (const auto& edge : diagonals) {
             const T distance = positive(dot(edge.normal, p));
+#ifdef OOA_PSR_PAIRED
+            // Both distances are nonnegative after clipping to the half-space.
+            if constexpr (std::is_same_v<T, Pair>) {
+                if (distance[0] + distance[1] == 0.) continue;
+            }
+#endif
             for (unsigned i = 0; i < N; ++i) cap[i] += distance * edge.change[i];
         }
         for (unsigned i = 0; i < N; ++i) {
             const T contribution = cap[i] > epsilon ? cap[i] : T{};
-            for (unsigned k = 0; k < N; ++k) gains[k] += contribution * folds[i][k];
+            for (unsigned k = 0; k < N; ++k) {
+#ifdef OOA_PSR_PAIRED
+                if constexpr (std::is_same_v<T, Pair>) {
+                    if (!active[i][k]) continue;
+                }
+#endif
+                gains[k] += contribution * folds[i][k];
+            }
         }
         return gains;
     }
@@ -190,9 +228,9 @@ auto virtual_folds(const std::array<Vector, N>& equator, const VirtualHull<N>& h
     constexpr double side_power = 0.5011872336272722;
     std::array<std::array<double, N>, N> folds{};
     for (unsigned i = 0; i < N; ++i) {
-        const auto [x, y, z] = equator[i];
-        const auto a = hull.pan({h * (x + y), h * (y - x), 0}, {});
-        const auto b = hull.pan({h * (x - y), h * (y + x), 0}, {});
+        const auto [left, right] = hull.outer(equator[i]);
+        const auto a = hull.pan(left, {});
+        const auto b = hull.pan(right, {});
         for (unsigned j = 0; j < N; ++j)
             folds[i][j] = std::sqrt((i == j) + side_power * (a[j] * a[j] + b[j] * b[j]));
     }
