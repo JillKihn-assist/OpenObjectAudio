@@ -305,7 +305,7 @@ struct Stage {
     DtsPcmResult pcm; // Empty when the voice is resampled.
     Gains previous, current;
     StageLevels level;
-    bool last{};
+    bool last{}, muted{};
 };
 
 struct Pending {
@@ -390,19 +390,21 @@ struct ExssMixDecoder::State {
             const auto bit = 1u << id;
             if (kind == Source::ma || kind == Source::xll) xll.asset_mask |= bit;
             const auto* core = std::get_if<CoreDecoder>(&voice.decoder);
+            const HdLayout* waiting_layout{};
             if (const auto* bed = std::get_if<XllBedDecoder>(&voice.decoder)) {
                 if (bed->muted()) {
                     xll.muted_mask |= bit;
-                    if (preroll && pcm.error.empty()) pcm = xll_interval(bed->layout());
+                    if (preroll && pcm.error.empty()) waiting_layout = &bed->layout();
                 }
                 if (bed->fade_in()) xll.fade_in_mask |= bit;
             } else if (pcm.compatibility_fallback) {
                 xll.core_mask |= bit;
                 if (xll_requires_preroll(part)) {
                     if (!preroll) throw "unsupported_dts_mix_xll_requires_preroll"sv;
-                    pcm = xll_interval(core->xll_layout());
+                    waiting_layout = &core->xll_layout();
                 }
             }
+            if (waiting_layout) pcm = xll_interval(*waiting_layout);
             if (!pcm) return pcm;
             if (voice.roles.empty()) voice.roles = pcm.speakers;
             if (pcm.speakers != voice.roles) throw "unsupported_dts_mix_layout_change"sv;
@@ -458,8 +460,13 @@ struct ExssMixDecoder::State {
                 step.previous = voice.gains.main.empty() ? current : voice.gains;
                 step.current = current;
             }
-            if (voice.resampler) voice.resampler->push(pcm.pcm);
-            else step.pcm = std::move(pcm);
+            if (voice.resampler) {
+                // A layout-only XLL preroll still spans a full interval on
+                // this voice's input clock. Its FIR history starts silent.
+                if (waiting_layout) pcm.pcm.resize(pcm.frames * pcm.channels);
+                voice.resampler->push(pcm.pcm);
+                step.muted = xll.muted_mask & bit;
+            } else step.pcm = std::move(pcm);
             if (update) voice.gains = std::move(next);
         }
         output.profile = DtsPcmProfile::exss_mix;
@@ -481,6 +488,9 @@ struct ExssMixDecoder::State {
             if (auto& resampler = voices[step.voice].resampler) {
                 step.pcm.channels = resampler->channels();
                 step.pcm.pcm = resampler->read(output.frames);
+                // FIR support straddles AU boundaries. Keep an explicit XLL
+                // mute silent while applying the stage's main and post gains.
+                if (step.muted) std::ranges::fill(step.pcm.pcm, 0.0f);
             }
             if (!pending.preroll) combine(output, step.pcm, step.previous, step.current, step.last, step.level);
         }

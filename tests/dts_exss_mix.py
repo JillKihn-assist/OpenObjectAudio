@@ -104,6 +104,7 @@ class MixedAudio(unittest.TestCase):
                          (index, (mask & -mask).bit_length() - 1, mask))
         self.assertEqual((report['sample_rate'], report['frames'], report['channels']),
                          (rate, ticks * (len(units) - preroll), len(expected[0])))
+        self.assertEqual(report['access_units'], len(units) - preroll)
         decoded = frames(data, report['channels'])
         self.assertEqual(len(decoded), len(expected))
         # A relative bound scales with the programme peak, for quiet fixtures.
@@ -645,14 +646,53 @@ class MixedAudio(unittest.TestCase):
                     self.check_xll(report, 3)
                     self.check_drc(report, 3, percent=percent)
 
+    def test_resampled_xll_wait(self):
+        # Both standalone assets wait through AU 0. The converter's
+        # lookahead must keep the entire reported mute silent.
+        low = (self.root / 'xll-stereo.dts').read_bytes()
+        high = self.high_units()
+        low_pcm = frames(self.decode([low] * 2, mode='xll')[1])
+        high_pcm = frames(self.decode(high, mode='xll')[1])
+        down = resample(high_pcm[1024:], 96000, 48000)
+        assets = (xll_parts([low] * 3, kind=17), xll_parts(high, kind=17))
+        units = [mix_au(pair, (None, Direct(61)), rates=(48000, 96000)) for pair in zip(*assets)]
+        audible = [(l + a, r + b) for (l, r), (a, b) in zip(low_pcm, down)]
+        expected = [(0., 0.)] * 512 + audible
+        report = self.compare(units, expected, resampled=True, relative=1e-6)
+        self.check_xll(report, 3, muted=3, counts=(0, 1, 0))
+        report = self.compare(units, audible, preroll=1, resampled=True, relative=1e-6)
+        self.check_xll(report, 3)
+
+    def test_resampled_ma_preroll(self):
+        # A 48 kHz compatible Core cannot supply the waiting 96 kHz MA
+        # voice. Another 96 kHz voice already has real filter history.
+        ma = hd(self.root / 'ma-96000.dts').samples
+        high = self.high_units()
+        assets = (self.cores, xll_parts(ma), xll_parts(high, kind=17, buffered=False))
+        controls = (None, Matrix(0, IDENTITY), Matrix(61, ((0, 61), (61, 0)), mode=1, limit=7))
+        units = [mix_au(triple, controls, rates=(48000, 96000, 96000), masks=(7,),
+                        order=(2, 1, 0) if i == 1 else (0, 1, 2), drc=(None, None, 103 if i == 1 else 127))
+                 for i, triple in enumerate(zip(*assets))]
+        self.decode(units, '--presentation', '0', reject=True)
+        left = resample(frames(self.decode(ma, mode='xll-core')[1])[1024:], 96000, 48000)
+        right = resample(frames(self.decode(high, mode='xll')[1]), 96000, 48000)[512:]
+        expected = [tuple(x + y * drc_gain(-6 if i < 512 else 0) for x, y in zip(a, reversed(b)))
+                    for i, (a, b) in enumerate(zip(left, right))]
+        report = self.compare(units, expected, mask=7, preroll=1, resampled=True, relative=1e-6)
+        self.check_xll(report, 6)
+        self.check_drc(report, 4)
+
+    def high_units(self):
+        data = (self.root / 'xll-96.dts').read_bytes()
+        size = len(data) // 3
+        return [data[i:i + size] for i in range(0, len(data), size)]
+
     def test_resampled_voices(self):
         # Same reference clock and duration, 48 and 96 kHz voices. The
         # primary sets the output rate. The reference converts the whole
         # programme offline with silence on both sides, so the decoder's
         # one-AU hold, its drain and its seek history must all disappear.
-        data = (self.root / 'xll-96.dts').read_bytes()
-        size = len(data) // 3
-        high = [data[i:i + size] for i in range(0, len(data), size)]
+        high = self.high_units()
         parts = xll_parts(high, kind=17, buffered=False)
         lossless = frames(self.decode([b''.join(high)], mode='xll')[1])
         core = self.source(self.cores)
