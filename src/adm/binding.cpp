@@ -156,6 +156,7 @@ class Compiler {
     BoundPresentation result;
     const ParsedDocument& doc;
     allocation::Budget budget;
+    SerialEncoders* serial;
     std::size_t max_time_digits;
     std::map<std::string, const ChnaEntry*> rows;
     std::map<std::string, std::vector<const SourceProperty*>> properties;
@@ -163,7 +164,8 @@ class Compiler {
     // contradictions that synchronization can otherwise replace.
     std::map<std::string, std::vector<std::pair<std::string, XmlLocation>>> stream_claims;
     std::map<std::string, allocation::Pack> expanded;
-    std::map<std::string, matrix::DirectPack> matrices;
+    std::map<std::string, matrix::Pack> matrices;
+    matrix::Associations associations;
     std::uint64_t mixed_signals{};
     std::map<std::string, std::size_t> channels;
     using Edges = std::vector<PathOccurrence>;
@@ -212,7 +214,7 @@ class Compiler {
     }
 
     void preflight(const std::string& id, const std::string& path, const Alternative& alternative = {},
-                   HoaPackParameters* hoa = nullptr, matrix::Packs* links = nullptr) {
+                   HoaPackParameters* hoa = nullptr, matrix::PackLinks* links = nullptr) {
         const auto it = properties.find(id);
         if (it == properties.end())
             return;
@@ -709,6 +711,22 @@ class Compiler {
         for (const auto& input : inputs)
             if (candidates.insert(input.pack).second)
                 pending.push_back(input.pack);
+        // Resolve only actual encoders. An unrelated decoder's reference
+        // cannot turn an otherwise playable direct pack into an encoder.
+        for (auto& root : pending) {
+            if (!root.starts_with("AP_0002")) continue;
+            const auto it = associations.decoders.find(root);
+            if (it == associations.decoders.end()) continue;
+            matrix::PackLinks links;
+            preflight(root, path, {}, nullptr, &links);
+            if (links.input.empty() || !links.output.empty()) continue;
+            if (it->second.size() != 1)
+                throw BindingError(Kind::ambiguous, path + "/" + root, origin(root),
+                                   "multiple decoders for Matrix input");
+            candidates.erase(root);
+            root = *it->second.begin();
+            candidates.insert(root);
+        }
         while (!pending.empty()) {
             auto id = std::move(pending.back());
             pending.pop_back();
@@ -719,60 +737,137 @@ class Compiler {
         return candidates;
     }
 
-    const matrix::DirectPack& direct_matrix(const std::string& root, const std::string& context) {
-        if (const auto found = matrices.find(root); found != matrices.end())
-            return found->second;
+    const matrix::Pack& matrix_pack(const std::string& root, const std::string& context,
+                                    bool encoding = false) {
         const auto path = context + "/" + root;
-        matrix::Packs links;
+        const auto check_role = [&](bool encoder) {
+            if (encoding && !encoder)
+                throw BindingError(Kind::invalid, path, origin(root), "expected an encoding Matrix pack");
+            if (!encoding && encoder)
+                throw BindingError(Kind::unsupported, path, origin(root), "a Matrix root must define outputs");
+        };
+        if (const auto found = matrices.find(root); found != matrices.end()) {
+            check_role(found->second.outputs.empty());
+            return found->second;
+        }
+        matrix::PackLinks links;
         preflight(root, path, {}, nullptr, &links);
         if (links.input.empty() && links.output.empty())
             throw BindingError(Kind::invalid, path, origin(root), "Matrix pack lacks input and output links");
-        if (links.input.empty() || links.output.empty() || !edges(root, "audioPackFormatIDRef").empty())
-            throw BindingError(Kind::unsupported, path, origin(root), "expected a flat Direct Matrix pack");
+        check_role(links.output.empty());
+        if (!edges(root, "audioPackFormatIDRef").empty())
+            throw BindingError(Kind::unsupported, path, origin(root), "expected a flat Matrix pack");
+        if (const auto incoming = associations.encoders.find(root); incoming != associations.encoders.end()) {
+            charge(path, origin(root), incoming->second.size());
+            links.encoders.insert(incoming->second.begin(), incoming->second.end());
+        }
+        if ((!links.input.empty() && !links.encoders.empty()) ||
+            (!links.output.empty() && !links.decoders.empty()))
+            throw BindingError(Kind::invalid, path, origin(root), "inconsistent Matrix pack roles");
+        const matrix::Pack* encoder = nullptr;
+        if (links.input.empty()) {
+            if (links.encoders.empty())
+                throw BindingError(Kind::invalid, path, origin(root), "decoding matrix lacks an encoder");
+            if (links.encoders.size() > 1)
+                throw BindingError(Kind::unsupported, path, origin(root), "multiple encoding matrices");
+            encoder = &matrix_pack(*links.encoders.begin(), path, true);
+        }
         const auto& matrix_channels = expand(root, context);
-        const auto& inputs = expand(links.input, path);
-        const auto& outputs = expand(links.output, path);
+        const auto& inputs = expand(encoder ? encoder->id : links.input, path);
+        const auto* outputs = encoding ? nullptr : &expand(links.output, path);
         auto compiled = matrix::compile(doc, properties, root, matrix_channels, inputs, outputs,
                                         result.source.sample_rate, max_time_digits, budget, path);
+        compiled.encoder = encoder;
         for (const auto& row : compiled.rows)
             result.matrix_block_count += row.blocks.size();
         return matrices.emplace(root, std::move(compiled)).first->second;
     }
 
-    void bind_mix(BoundItem& item, const matrix::Row& row, const allocation::Pack& slots,
+    void record_encoder(const matrix::Pack& decoder, const Selection& selected, std::size_t number,
+                        const allocation::Instance& instance, const std::vector<allocation::Input>& inputs) {
+        const auto& encoder = *decoder.encoder;
+        const auto& channels = expanded.at(encoder.id);
+        for (const auto& row : encoder.rows) {
+            const auto& block = row.blocks.front();
+            charge(selected.path, block.where, block.coefficients.size());
+            const auto object = selected.objects.empty() ? std::string{} : selected.objects.back().id;
+            auto [entry, fresh] = serial->rows.try_emplace(
+                SerialEncoders::Bus{object, decoder.id, number, encoder.id, channels[row.matrix_slot].channel});
+            if (!fresh) continue;
+            auto& taps = entry->second;
+            for (const auto& term : block.coefficients) {
+                const auto label = instance.labels[term.input_slot];
+                const auto uid = label ? inputs[label - 1].uid : std::string{};
+                if (label) serial->tracks.emplace(uid, rows.at(uid)->track_index);
+                taps.emplace_back(encoder.inputs[term.input_slot].channel, uid, block.gain, term.gain,
+                                  term.delay_samples);
+            }
+            std::ranges::sort(taps);
+        }
+    }
+
+    void bind_mix(BoundItem& item, const matrix::Pack& pack, const allocation::Pack& slots,
                   const allocation::Instance& instance, const std::vector<allocation::Input>& inputs,
                   const std::string& path) {
+        const auto& row = pack.rows[item.slot];
+        const auto* encoder = &slots == &pack.inputs ? nullptr : pack.encoder;
         const auto context = path + "/" + item.pack_path.front() + "/" + *item.matrix_channel_id;
         charge(context, origin(*item.matrix_channel_id), row.blocks.size() + row.term_count);
         item.signal = SignalId(result.source.channels + ++mixed_signals);
-        item.matrix_terms.reserve(row.term_count);
+        auto term_count = row.term_count;
+        if (encoder) {
+            term_count = 0;
+            for (const auto& block : row.blocks)
+                for (const auto& coefficient : block.coefficients) {
+                    const auto n = encoder->rows[coefficient.input_slot].term_count;
+                    charge(context, block.where, n);
+                    term_count += n;
+                }
+        }
+        item.matrix_terms.reserve(term_count);
+        std::vector<MatrixBlockTiming>* timing{};
         if (item.matrix_end) {
-            auto [timing, fresh] = result.matrix_timing.try_emplace(*item.matrix_channel_id);
+            auto [it, fresh] = result.matrix_timing.try_emplace(
+                MatrixTimingKey{*item.matrix_channel_id, encoder ? item.matrix_encode_pack_id : std::nullopt});
             if (fresh) {
-                timing->second.reserve(row.blocks.size());
-                for (const auto& block : row.blocks)
-                    timing->second.push_back({block.coefficients.size(), block.start_gain, block.gain,
-                                              block.interpolation});
+                timing = &it->second;
+                timing->reserve(row.blocks.size());
             }
         }
+        auto bind = [&](std::size_t slot) -> AdmMatrixTerm& {
+            auto& term = item.matrix_terms.emplace_back();
+            term.channel_id = slots[slot].channel;
+            if (auto label = instance.labels[slot]) {
+                term.uid = inputs[label - 1].uid;
+                const auto& track = *rows.at(*term.uid);
+                term.physical_track = track.track_index;
+                term.chna_row = track.row;
+            }
+            return term;
+        };
         for (const auto& block : row.blocks) {
-            for (const auto& coefficient : block.coefficients) {
-                auto& term = item.matrix_terms.emplace_back();
-                term.channel_id = slots[coefficient.input_slot].channel;
-                term.gain = block.gain * coefficient.gain;
-                term.coefficient_gain = coefficient.gain;
-                term.start_coefficient_gain = coefficient.start_gain;
+            const auto first = item.matrix_terms.size();
+            for (std::size_t i = 0; i < block.coefficients.size(); ++i) {
+                const auto& coefficient = block.coefficients[i];
                 if (!coefficient.delay_samples)
                     throw BindingError(Kind::resource_limit, context + "/delay", block.where,
                                        "Matrix delay exceeds the sample counter range");
-                term.delay_samples = *coefficient.delay_samples;
-                if (auto label = instance.labels[coefficient.input_slot]) {
-                    term.uid = inputs[label - 1].uid;
-                    const auto& track = *rows.at(*term.uid);
-                    term.physical_track = track.track_index;
-                    term.chna_row = track.row;
+                if (encoder) {
+                    const auto& bus = encoder->rows[coefficient.input_slot].blocks.front();
+                    const auto& channel = pack.inputs[coefficient.input_slot].channel;
+                    for (const auto& input : bus.coefficients)
+                        matrix::cascade(bind(input.input_slot), bus, input, channel, block, i, context);
+                } else {
+                    auto& term = bind(coefficient.input_slot);
+                    term.gain = block.gain * coefficient.gain;
+                    term.coefficient_gain = coefficient.gain;
+                    term.start_coefficient_gain = coefficient.start_gain;
+                    term.delay_samples = *coefficient.delay_samples;
                 }
             }
+            if (timing)
+                timing->push_back({item.matrix_terms.size() - first, block.start_gain, block.gain,
+                                   block.interpolation});
         }
     }
 
@@ -782,7 +877,7 @@ class Compiler {
         const auto& path = selected.path;
         charge(path, where, packs.size() + uids.size());
         std::vector<allocation::Input> inputs;
-        std::map<std::string, bool> applied;
+        std::map<std::string, std::set<std::string>> matrix_inputs;
         std::size_t silence = 0;
         for (const auto& uid : uids) {
             if (uid.id == silence_uid) {
@@ -790,15 +885,8 @@ class Compiler {
                 continue;
             }
             const auto& input = inputs.emplace_back(resolve(uid, path));
-            if (input.pack.starts_with("AP_0002")) {
-                // BS.2127-1 §5.2.6.1.1: Matrix channel UIDs carry the result;
-                // DirectSpeakers channel UIDs carry the operands.
-                const bool processed = input.channel.starts_with("AC_0002");
-                auto [mode, fresh] = applied.emplace(input.pack, processed);
-                if (!fresh && mode->second != processed)
-                    throw BindingError(Kind::unsupported, path + "/" + input.pack, uid.where,
-                                       "mixed input and pre-applied UIDs for one Matrix pack");
-            }
+            if (input.pack.starts_with("AP_0002"))
+                matrix_inputs[input.pack].insert(input.channel);
         }
         std::map<std::string, std::size_t> counts;
         for (const auto& pack : packs)
@@ -810,11 +898,30 @@ class Compiler {
         for (const auto& [root, count] : counts) {
             const allocation::Pack* slots;
             if (root.starts_with("AP_0002")) {
-                const auto& direct = direct_matrix(root, path);
-                if (!applied.contains(root))
+                const auto& pack = matrix_pack(root, path);
+                // BS.2127-1 §5.2.6.1.1. Encoded and pre-applied PCM both
+                // identify Matrix channels. Match their actual pack membership.
+                const auto carried = [&](const allocation::Pack& channels) {
+                    const auto it = matrix_inputs.find(channels.front().packs.front());
+                    if (it == matrix_inputs.end())
+                        return false;
+                    charge(path, origin(root), channels.size());
+                    return std::ranges::any_of(channels, [&](const auto& channel) {
+                        return it->second.contains(channel.channel);
+                    });
+                };
+                const auto& applied = expanded.at(root);
+                const bool mixed = carried(applied), operands = carried(pack.inputs);
+                if (mixed && operands)
+                    throw BindingError(Kind::unsupported, path + "/" + root, origin(root),
+                                       "mixed input and pre-applied UIDs for one Matrix pack");
+                if (mixed || operands)
+                    slots = mixed ? &applied : &pack.inputs;
+                else if (pack.encoder && carried(pack.encoder->inputs))
+                    slots = &pack.encoder->inputs;
+                else
                     throw BindingError(silence ? Kind::unsupported : Kind::contradictory, path + "/" + root,
                                        origin(root), "Matrix pack needs a UID identifying its input form");
-                slots = applied.at(root) ? &expanded.at(root) : &direct.inputs;
             } else if (root.starts_with("AP_0001") || root.starts_with("AP_0003") ||
                        root.starts_with("AP_0004"))
                 slots = &expand(root, path);
@@ -832,14 +939,16 @@ class Compiler {
             const bool hoa = root.id.starts_with("AP_0004");
             const auto first = ElementId(result.items.size() + 1);
             const auto matrix = matrices.find(root.id);
-            const auto* direct = matrix == matrices.end() ? nullptr : &matrix->second;
-            const auto& outputs = direct ? direct->outputs : *root.slots;
-            const bool needs_mix = direct && !applied.at(root.id);
+            const auto* mix = matrix == matrices.end() ? nullptr : &matrix->second;
+            const auto& outputs = mix ? mix->outputs : *root.slots;
+            const bool needs_mix = mix && root.slots != &expanded.at(root.id);
             // A repeated root can leave one entire instance silent even when
             // the other instances have identifiable physical inputs.
-            if (direct && std::ranges::all_of(instance.labels, [](auto label) { return !label; }))
+            if (mix && std::ranges::all_of(instance.labels, [](auto label) { return !label; }))
                 throw BindingError(Kind::unsupported, path + "/" + root.id, origin(root.id),
                                    "Matrix instance needs a UID identifying its input form");
+            if (serial && mix && mix->encoder && root.slots == &mix->encoder->inputs)
+                record_encoder(*mix, selected, instance_number, instance, inputs);
             for (std::size_t s = 0; s < outputs.size(); ++s) {
                 const auto& slot = outputs[s];
                 BoundItem item;
@@ -849,7 +958,7 @@ class Compiler {
                 auto pack_path = path;
                 for (const auto& p : slot.packs) {
                     pack_path += "/" + p;
-                    if (direct && p == root.id)
+                    if (mix && p == root.id)
                         continue; // The Matrix pack and its I/O links were checked before allocation.
                     auto [pack, fresh] = checked_packs.try_emplace(p);
                     if (fresh)
@@ -875,17 +984,19 @@ class Compiler {
                 item.slot = s;
                 if (slot.channel.starts_with("AC_0001") && !doc.elements.contains(slot.packs.back()))
                     item.common_pack_id = slot.packs.back();
-                const auto source_slot = direct ? direct->rows[s].matrix_slot : s;
-                if (direct) {
+                const auto source_slot = mix ? mix->rows[s].matrix_slot : s;
+                if (mix) {
+                    if (mix->encoder)
+                        item.matrix_encode_pack_id = mix->encoder->id;
                     item.matrix_channel_id = expanded.at(root.id)[source_slot].channel;
-                    const auto& last = direct->rows[s].blocks.back();
+                    const auto& last = mix->rows[s].blocks.back();
                     item.matrix_end = last.end;
                     if (!last.end && item.duration && last.interpolation > *item.duration)
                         throw BindingError(Kind::invalid, path + "/" + root.id + "/" + *item.matrix_channel_id,
                                            last.where, "Matrix interpolation exceeds object duration");
                 }
                 if (needs_mix)
-                    bind_mix(item, direct->rows[s], direct->inputs, instance, inputs, path);
+                    bind_mix(item, *mix, *root.slots, instance, inputs, path);
                 else if (auto label = instance.labels[source_slot]) {
                     item.uid = inputs[label - 1].uid;
                     item.track = *rows.at(*item.uid);
@@ -1074,8 +1185,8 @@ class Compiler {
 
   public:
     Compiler(std::shared_ptr<const ParsedDocument> source, PcmFormat pcm, BindingLimits limits,
-             std::vector<std::string> complementary_objects)
-        : result{std::move(source), pcm}, doc(*result.document), budget{limits.max_work},
+             std::vector<std::string> complementary_objects, SerialEncoders* encoders_out)
+        : result{std::move(source), pcm}, doc(*result.document), budget{limits.max_work}, serial(encoders_out),
           max_time_digits(limits.max_time_digits),
           requested_objects(std::move(complementary_objects)) {
         for (const auto& [id, e] : doc.elements) {
@@ -1092,8 +1203,10 @@ class Compiler {
             rows.emplace(adm::formatId(adm::parseAudioTrackUidId(row.uid)), &row);
         for (const auto& p : doc.properties)
             if (p.kind == PropertyKind::processing && p.alternative_id.empty() &&
-                (p.owner_id.starts_with("AC_0002") || !p.owner_id.starts_with("AC_")))
+                (p.owner_id.starts_with("AC_0002") || !p.owner_id.starts_with("AC_"))) {
                 properties[p.owner_id].push_back(&p);
+                associations.index(p);
+            }
     }
 
     BoundPresentation run(std::optional<std::string> requested) {
@@ -1178,7 +1291,7 @@ class Compiler {
 
 BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> document, const PcmFormat& pcm,
                                        std::optional<std::string> programme, const BindingLimits& limits,
-                                       const std::vector<std::string>& complementary_objects) {
-    return Compiler(std::move(document), pcm, limits, complementary_objects).run(std::move(programme));
+                                       const std::vector<std::string>& complementary_objects, SerialEncoders* serial) {
+    return Compiler(std::move(document), pcm, limits, complementary_objects, serial).run(std::move(programme));
 }
 } // namespace ooa::adm_detail

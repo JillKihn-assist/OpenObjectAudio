@@ -33,7 +33,7 @@ std::size_t slot(const Slots& slots, const SourceProperty& field, const std::str
     auto match = slots.find(id);
     if (match == slots.end())
         throw BindingError(Kind::invalid, path + "/" + field.local_name, field.where,
-                           id + " outside the referenced DirectSpeakers pack");
+                           id + " outside the referenced pack");
     return match->second;
 }
 
@@ -137,8 +137,9 @@ void interpolate(Block& block, const Block& previous, const std::string& path) {
 using Fields = std::span<const SourceProperty* const>;
 
 // The source projection keeps each coefficient followed by its own attributes.
-std::size_t read_block(Block& block, const ParsedDocument& doc, const SourceBlock& source, Fields fields,
-                       const Block* previous, const Layout& layout, const std::string& path) {
+std::optional<std::size_t> read_block(Block& block, const ParsedDocument& doc, const SourceBlock& source,
+                                      Fields fields, const Block* previous, const Layout& layout,
+                                      const std::string& path) {
     std::optional<std::size_t> output;
     const SourceProperty *matrix{}, *coefficient{}, *importance{};
     Gain block_gain, coefficient_gain;
@@ -155,6 +156,8 @@ std::size_t read_block(Block& block, const ParsedDocument& doc, const SourceBloc
         const auto* parent = p->parent_property ? &doc.properties[*p->parent_property] : nullptr;
         if (!p->attribute && !parent && p->path == "audioBlockFormat") {
             if (name == "outputChannelFormatIDRef" || name == "outputChannelIDRef") {
+                if (layout.outputs.empty())
+                    throw BindingError(Kind::invalid, path, p->where, "an encoding row has no output reference");
                 if (output)
                     throw BindingError(Kind::invalid, path, p->where, "duplicate Matrix output channel");
                 output = slot(layout.outputs, *p, path);
@@ -201,8 +204,10 @@ std::size_t read_block(Block& block, const ParsedDocument& doc, const SourceBloc
     finish_coefficient();
     if (importance && xml_number(importance->value) != 10)
         throw BindingError(Kind::unsupported, path, importance->where, "non-default Matrix importance");
-    if (!output || block.coefficients.empty())
-        throw BindingError(Kind::invalid, path, block.where, "Matrix row requires output and coefficients");
+    if (!output && !layout.outputs.empty())
+        throw BindingError(Kind::invalid, path, block.where, "missing Matrix output channel");
+    if (block.coefficients.empty())
+        throw BindingError(Kind::invalid, path, block.where, "missing Matrix coefficients");
     block.start_gain = block.gain = block_gain.linear(path);
     for (const auto& term : block.coefficients)
         if (!std::isfinite(term.gain * block.gain))
@@ -220,7 +225,7 @@ std::size_t read_block(Block& block, const ParsedDocument& doc, const SourceBloc
             interpolate(block, *previous, path);
     } else if (block.end)
         block.interpolation = {}; // First block or a gap: hold the target throughout.
-    return *output;
+    return output;
 }
 
 std::pair<std::size_t, Row> read_row(const ParsedDocument& doc, const Properties& properties,
@@ -262,62 +267,116 @@ std::pair<std::size_t, Row> read_row(const ParsedDocument& doc, const Properties
         const auto target = read_block(block, doc, source, fields.first(n), previous, layout, context);
         row.term_count += block.coefficients.size();
         fields = fields.subspan(n);
-        if (output && *output != target)
+        if (output && output != target)
             throw BindingError(Kind::unsupported, context, source.where, "changing Matrix output channel");
         output = target;
     }
-    return {*output, std::move(row)};
+    if (layout.outputs.empty() && (row.blocks.front().end || row.blocks.front().interpolation > 0))
+        throw BindingError(Kind::unsupported, path, channel.where, "expected a static encoding matrix");
+    return {output.value_or(index), std::move(row)};
 }
 } // namespace
 
-bool pack_reference(Packs& packs, const ParsedDocument& document, const SourceProperty& field,
+void Associations::index(const SourceProperty& field) {
+    const bool encode = field.local_name == "encodePackFormatIDRef";
+    if (!field.owner_id.starts_with("AP_0002") || (!encode && field.local_name != "decodePackFormatIDRef") ||
+        field.parent_property || field.attribute || field.path != "audioPackFormat")
+        return;
+    try {
+        const auto target = canonical_adm_id("audioPackFormat", field.value, field.where);
+        const auto& encoder = encode ? target : field.owner_id;
+        const auto& decoder = encode ? field.owner_id : target;
+        encoders[decoder].insert(encoder);
+        decoders[encoder].insert(decoder);
+    } catch (const XmlError&) {
+        // A malformed reference is diagnosed by pack_reference if its owner is selected.
+    }
+}
+
+bool pack_reference(PackLinks& packs, const ParsedDocument& document, const SourceProperty& field,
                     const std::string& path) {
     const bool input = field.local_name == "inputPackFormatIDRef";
-    if (!input && field.local_name != "outputPackFormatIDRef")
+    const bool encode = field.local_name == "encodePackFormatIDRef";
+    const bool association = encode || field.local_name == "decodePackFormatIDRef";
+    if (!association && !input && field.local_name != "outputPackFormatIDRef")
         return false;
-    auto& id = input ? packs.input : packs.output;
-    if (!id.empty())
-        throw BindingError(Kind::invalid, path, field.where, "duplicate " + field.local_name);
-    id = reference("audioPackFormat", field, path);
+    auto id = reference("audioPackFormat", field, path);
     if (!document.definitions->lookup(adm::parseAudioPackFormatId(id)))
         throw BindingError(Kind::invalid, path, field.where, "unresolved " + id);
+    if (association) {
+        if (!id.starts_with("AP_0002") || id == field.owner_id)
+            throw BindingError(Kind::invalid, path, field.where, "expected a distinct Matrix pack");
+        if (!(encode ? packs.encoders : packs.decoders).insert(id).second)
+            throw BindingError(Kind::invalid, path, field.where, "duplicate " + field.local_name);
+        return true;
+    }
     if (!id.starts_with("AP_0001"))
         throw BindingError(Kind::unsupported, path, field.where, "expected a DirectSpeakers pack");
+    auto& target = input ? packs.input : packs.output;
+    if (!target.empty())
+        throw BindingError(Kind::invalid, path, field.where, "duplicate " + field.local_name);
+    target = std::move(id);
     return true;
 }
 
-DirectPack compile(const ParsedDocument& doc, const Properties& properties, const std::string& id,
-                   const allocation::Pack& channels, const allocation::Pack& inputs,
-                   const allocation::Pack& outputs, std::uint32_t sample_rate, std::size_t max_time_digits,
-                   allocation::Budget& budget, const std::string& path) {
+Pack compile(const ParsedDocument& doc, const Properties& properties, const std::string& id,
+             const allocation::Pack& channels, const allocation::Pack& inputs,
+             const allocation::Pack* outputs, std::uint32_t sample_rate, std::size_t max_time_digits,
+             allocation::Budget& budget, const std::string& path) {
     const auto where = doc.elements.at(id).where;
-    if (inputs.empty() || outputs.empty() || channels.size() != outputs.size())
+    if (inputs.empty() || channels.empty() || (outputs && channels.size() != outputs->size()))
         throw BindingError(Kind::invalid, path, where, "empty pack or inconsistent Matrix dimensions");
-    DirectPack result;
+    Pack result{id};
     Layout layout{sample_rate, max_time_digits};
-    budget.charge(path, where, inputs.size() + outputs.size());
+    budget.charge(path, where, inputs.size() + channels.size());
     for (const auto& input : inputs) {
         layout.inputs.emplace(input.channel, result.inputs.size());
         // BS.2127-1 §5.2.6.1.1: each input UID references the Matrix pack itself.
         result.inputs.push_back({{id}, input.channel});
     }
-    for (const auto& output : outputs) {
-        budget.charge(path, where, output.packs.size());
-        layout.outputs.emplace(output.channel, result.outputs.size());
-        auto& item = result.outputs.emplace_back(output);
-        item.packs.insert(item.packs.begin(), id);
+    if (outputs) {
+        for (const auto& output : *outputs) {
+            budget.charge(path, where, output.packs.size());
+            layout.outputs.emplace(output.channel, result.outputs.size());
+            auto& item = result.outputs.emplace_back(output);
+            item.packs.insert(item.packs.begin(), id);
+        }
     }
     // BS.2127-1 §5.2.6.4: the output references establish a bijection, even
     // when the Matrix and DirectSpeakers packs list their channels differently.
-    result.rows.resize(outputs.size());
+    result.rows.resize(channels.size());
     for (std::size_t i = 0; i < channels.size(); ++i) {
         const auto& channel = channels[i].channel;
+        if (layout.inputs.contains(channel))
+            throw BindingError(Kind::invalid, path, where, "shared encoding and decoding channel " + channel);
         auto [output, row] = read_row(doc, properties, channel, i, layout, budget, path + "/" + channel);
         if (!result.rows[output].blocks.empty())
             throw BindingError(Kind::invalid, path, doc.elements.at(channel).where,
-                               "multiple Matrix rows target " + outputs[output].channel);
+                               "multiple Matrix rows target " + result.outputs[output].channel);
         result.rows[output] = std::move(row);
     }
     return result;
+}
+
+// A static first stage commutes with the decoder's per-input delay. Keep
+// the individual taps in decode/encode order, including repeated sources.
+void cascade(AdmMatrixTerm& term, const Block& encoder, const Coefficient& input,
+             const std::string& channel, const Block& decoder, std::size_t index, const std::string& path) {
+    const auto& output = decoder.coefficients[index];
+    if (!input.delay_samples ||
+        *input.delay_samples > std::numeric_limits<std::uint64_t>::max() - *output.delay_samples)
+        throw BindingError(Kind::resource_limit, path + "/" + channel + "/delay", encoder.where,
+                           "Matrix cascade delay exceeds the sample counter range");
+    const auto scale = input.gain * encoder.gain;
+    term.coefficient_gain = scale * output.gain;
+    term.start_coefficient_gain = scale * output.start_gain;
+    term.gain = term.coefficient_gain * decoder.gain;
+    if (!std::isfinite(term.coefficient_gain) || !std::isfinite(term.start_coefficient_gain) ||
+        !std::isfinite(term.gain))
+        throw BindingError(Kind::invalid, path + "/" + channel, decoder.where,
+                           "unrepresentable Matrix cascade gain");
+    term.delay_samples = *input.delay_samples + *output.delay_samples;
+    term.encoding = AdmMatrixEncoding{channel, index, input.gain, encoder.gain, *input.delay_samples,
+                                      output.gain, output.start_gain, *output.delay_samples};
 }
 } // namespace ooa::adm_detail::matrix

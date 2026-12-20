@@ -4,6 +4,8 @@
 #include "document.hpp"
 #include "ooa/adm_reader.hpp"
 
+#include <tuple>
+
 namespace adm {
 class AudioChannelFormat;
 }
@@ -77,6 +79,10 @@ struct HoaPackParameters {
     std::optional<bool> screen_ref;
 };
 
+// A shared decoder row has a different number of terms when expanded
+// through a particular encoder than when read from encoded PCM.
+using MatrixTimingKey = std::pair<std::string, std::optional<std::string>>;
+
 struct BoundItem {
     ElementId element{}; // All slots of one allocated HOA stream share this ID.
     SignalId signal{};
@@ -94,9 +100,14 @@ struct BoundItem {
     double gain{1.0};
     std::optional<HoaPackParameters> hoa;
     std::optional<std::string> matrix_channel_id;
+    std::optional<std::string> matrix_encode_pack_id;
     std::vector<AdmMatrixTerm> matrix_terms; // Empty for a matrix already applied to the PCM.
     std::vector<AdmMatrixBlock> matrix_blocks; // Timeline indexes timed raw terms on the final object clock.
     std::optional<ExactSeconds> matrix_end; // Last authored end relative to the owning object.
+
+    MatrixTimingKey matrix_timing_key() const {
+        return {*matrix_channel_id, matrix_terms.front().encoding ? matrix_encode_pack_id : std::nullopt};
+    }
 };
 
 // Shared by all raw bindings of a timed Matrix channel until timeline compilation.
@@ -124,13 +135,23 @@ struct BoundPresentation {
     std::optional<BindingError> implicit_containment;
     std::size_t work{};
     std::size_t matrix_block_count{}; // Shared Matrix blocks compiled before the output channels.
-    std::map<std::string, std::vector<MatrixBlockTiming>> matrix_timing;
+    std::map<MatrixTimingKey, std::vector<MatrixBlockTiming>> matrix_timing;
+};
+
+// Compare static first-stage definitions across serial snapshots. A decoder
+// may stop using a bus and resume later, so retain all of its encoder inputs.
+struct SerialEncoders {
+    using Bus = std::tuple<std::string, std::string, std::size_t, std::string, std::string>;
+    using Tap = std::tuple<std::string, std::string, double, double, std::optional<std::uint64_t>>;
+    std::map<Bus, std::vector<Tap>> rows;
+    std::map<std::string, std::uint32_t> tracks;
 };
 
 // complementary_objects selects one object in each of their complementary
 // groups; the others keep their default.
 BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> document, const PcmFormat& pcm,
                                        std::optional<std::string> programme, const BindingLimits& limits,
-                                       const std::vector<std::string>& complementary_objects = {});
+                                       const std::vector<std::string>& complementary_objects = {},
+                                       SerialEncoders* serial = nullptr);
 
 } // namespace ooa::adm_detail

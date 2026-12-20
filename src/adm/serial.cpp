@@ -1036,8 +1036,8 @@ bool carry_predecessors(State& state, const State& previous, const Clocks& clock
         if (*before->rtime + *duration > *first.rtime)
             fail(AdmErrorKind::invalid_data, AdmStage::timeline, "authored block overlaps its predecessor",
                  first.node.where);
-        // Each HOA snapshot describes a static basis. Only objects and
-        // direct speakers can interpolate from a preceding endpoint.
+        // HOA describes a static basis. Objects, DirectSpeakers and Matrix
+        // channels can all interpolate from a preceding endpoint.
         if (id.starts_with("AC_0004"))
             continue;
         // Carry the endpoint alone. Replaying the old interval would make
@@ -1092,6 +1092,7 @@ struct AdmSerialReader::Impl {
     std::shared_ptr<const AdmMetadata> metadata;
     SignalBindings bindings;
     MatrixHistory delay_history;
+    SerialEncoders encoders;
     LiveHoaIds live_hoa;
 
     // The previous frame, for continuity.
@@ -1160,6 +1161,7 @@ struct AdmSerialReader::Impl {
         metadata.reset();
         bindings.clear();
         delay_history.clear();
+        encoders = {};
         live_hoa.packs.clear();
     }
 
@@ -1180,17 +1182,20 @@ struct AdmSerialReader::Impl {
         }
     }
 
-    void compile(bool rebuild, bool full, const State* previous, const ExactSeconds& programme_start, std::uint64_t start,
-                 std::uint32_t count, const XmlTreeNode& root) {
+    void compile(bool rebuild, bool full, bool same_clock, const State* previous, const ExactSeconds& programme_start,
+                 std::uint64_t start, std::uint32_t count, const XmlTreeNode& root) {
         const auto& limits = options.limits;
         const auto pcm = file_format.value_or(PcmFormat{options.sample_rate, options.channels, 32, start + count, true});
         const auto rows = rebuild ? chna(*state, root, file_tracks, layout, options.transports) : std::vector<ChnaEntry>{};
+        SerialEncoders current;
         const auto bind = [&](bool parse) {
+            current = {};
             if (parse)
                 document = std::make_shared<const ParsedDocument>(parse_snapshot(*state, rows));
             try {
-                return compile_presentation(document, pcm, options.programme_id, {limits.max_binding_work, limits.max_time_digits},
-                                            complementary);
+                return compile_presentation(document, pcm, options.programme_id,
+                                            {limits.max_binding_work, limits.max_time_digits}, complementary,
+                                            rebuild ? &current : nullptr);
             } catch (const BindingError& error) {
                 if (error.kind == BindingErrorKind::missing_track && (file_format || !options.transports.empty()) && state->transport &&
                     state->transport->multiple_interfaces)
@@ -1232,6 +1237,14 @@ struct AdmSerialReader::Impl {
             can_prime = self_contained;
             if (prune(*state, clocks, position, xml_limits) || changed)
                 presentation = bind(true);
+        }
+        // The encoder precedes the decoder delay. A new encoder would
+        // reinterpret already-consumed raw samples. A live input can move
+        // between tracks because its delay history is keyed by UID.
+        if (rebuild) {
+            if (same_clock && (encoders.rows != current.rows || (file_format && encoders.tracks != current.tracks)))
+                fail(AdmErrorKind::unsupported, AdmStage::binding, "changing S-ADM matrix encoder", root.where);
+            encoders = std::move(current);
         }
         try {
             timeline = compile_timeline(std::move(presentation),
@@ -1576,9 +1589,10 @@ struct AdmSerialReader::Impl {
         result.header.sample_count = count;
         if (state) {
             const auto* history = previous && programme_start == origin ? &*previous : nullptr;
-            if (!continuous || programme_start != origin) delay_history.clear();
+            const bool same_clock = continuous && programme_start == origin;
+            if (!same_clock) delay_history.clear();
             const bool full = complete && header.type != AdmSerialFrameType::divided;
-            compile(rebuild, full, history, programme_start, static_cast<std::uint64_t>(start), count, root);
+            compile(rebuild, full, same_clock, history, programme_start, static_cast<std::uint64_t>(start), count, root);
             result.status = continuous || !pushed ? AdmSerialStatus::presented : AdmSerialStatus::resynchronised;
             waiting = false;
         } else {

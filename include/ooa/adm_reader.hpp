@@ -131,7 +131,20 @@ struct AdmComplementaryGroup {
     bool operator==(const AdmComplementaryGroup&) const = default;
 };
 
-// One contribution to a Direct Matrix output, in coefficient order.
+// Source of a contribution that traverses both encode and decode matrices.
+// The decode term index is local to its block, before expanding the encoder.
+struct AdmMatrixEncoding {
+    std::string channel_id;
+    std::uint64_t decode_term_index{};
+    double coefficient_gain{}, block_gain{};
+    std::uint64_t delay_samples{};
+    double decode_coefficient_gain{}, start_decode_coefficient_gain{};
+    std::uint64_t decode_delay_samples{};
+    bool operator==(const AdmMatrixEncoding&) const = default;
+};
+
+// One contribution to a matrix output. For a cascade the outer term carries
+// the effective linear coefficients and the sum of the two integer delays.
 struct AdmMatrixTerm {
     std::string channel_id;
     std::optional<std::string> uid;
@@ -141,6 +154,7 @@ struct AdmMatrixTerm {
     std::optional<std::uint32_t> transport_track;
     std::uint64_t delay_samples{};
     double coefficient_gain{1.0}, start_coefficient_gain{1.0};
+    std::optional<AdmMatrixEncoding> encoding;
     bool operator==(const AdmMatrixTerm&) const = default;
 };
 
@@ -172,6 +186,7 @@ struct AdmElementSource {
     std::optional<std::string> matrix_channel_id;
     std::vector<AdmMatrixTerm> matrix_terms;
     std::vector<AdmMatrixBlock> matrix_blocks;
+    std::optional<std::string> matrix_encode_pack_id;
     bool operator==(const AdmElementSource&) const = default;
 };
 

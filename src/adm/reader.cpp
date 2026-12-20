@@ -106,6 +106,7 @@ std::shared_ptr<AdmMetadata> make_metadata(const CompiledTimeline& timeline, boo
         element.channel_id = bound.channels.at(item.channel_index).id;
         element.uid = item.uid;
         element.matrix_channel_id = item.matrix_channel_id;
+        element.matrix_encode_pack_id = item.matrix_encode_pack_id;
         element.matrix_terms = item.matrix_terms;
         element.matrix_blocks = item.matrix_blocks;
         if (!report_chna_rows)
@@ -442,6 +443,12 @@ bool same_sources(const AdmElementSource& a, const AdmElementSource& b) {
         auto result = row;
         result.matrix_blocks.clear();
         auto& terms = result.matrix_terms;
+        // Serial input checks all encoder sources, including unused buses.
+        // A new decode matrix may use a different subset of those buses.
+        if (terms.front().encoding) {
+            terms.clear();
+            return result;
+        }
         for (auto& t : terms) {
             t.delay_samples = 0;
             t.gain = t.coefficient_gain = t.start_coefficient_gain = 0;

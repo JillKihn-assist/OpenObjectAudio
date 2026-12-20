@@ -498,6 +498,69 @@ void routing_and_work() {
           "exact charged-work limit");
     std::cout << "128 mono instances: " << many.work << " work units\n";
 }
+void matrix_cascade() {
+    using K = BindingErrorKind;
+    const std::string enc = "AP_00021001", dec = "AP_00021002", centre = "AC_00010003";
+    const std::string used = "AC_00021001", other = "AC_00021002", out = "AC_00021003";
+    auto matrix_row = [](const std::string& id, const std::string& terms, std::string output = {}) {
+        return "<audioChannelFormat audioChannelFormatID='" + id + "' audioChannelFormatName='Row'>"
+               "<audioBlockFormat>" + output + "<matrix>" + terms +
+               "</matrix></audioBlockFormat></audioChannelFormat>";
+    };
+    const auto encoder = pack(enc, ref("inputPackFormatIDRef", "AP_00010001") +
+                                       ref("audioChannelFormatIDRef", other) +
+                                       ref("audioChannelFormatIDRef", used));
+    const auto decoder = pack(dec, ref("encodePackFormatIDRef", enc) +
+                                       ref("outputPackFormatIDRef", "AP_00010001") +
+                                       ref("audioChannelFormatIDRef", out));
+    auto scene = [&](const std::string& raw, const std::string& encoded) {
+        return encoder + decoder + matrix_row(other, ref("coefficient", centre)) + matrix_row(used, raw) +
+               matrix_row(out, encoded, ref("outputChannelFormatIDRef", centre)) +
+               object("AO_1001", allocation({dec}, {u1}));
+    };
+    const auto tracks = std::vector{row(u1, centre, enc, 4, 2)};
+    auto tap = [](const std::string& channel, const std::string& attributes) {
+        return "<coefficient " + attributes + ">" + channel + "</coefficient>";
+    };
+    // Two paths use the same bus. Its sibling is present in the encoder only.
+    const auto pair = scene(tap(centre, "gain='-0.5' delay='0.03125'"),
+                            tap(used, "gain='0.5' delay='0.03125'") + tap(used, "delay='0.125'"));
+    const auto bound = compile_xml(pair, tracks);
+    const auto& terms = bound.items.at(0).matrix_terms;
+    check(terms.size() == 2 && terms[0].channel_id == centre && terms[0].uid == u1 &&
+              terms[0].encoding.value().channel_id == used && terms[1].encoding.value().decode_term_index == 1 &&
+              terms[0].delay_samples == 2 && terms[1].delay_samples == 7 &&
+              terms[0].gain == -.25 && terms[1].gain == -.5,
+          "a repeated encoding bus keeps each tap and each stage rounds its own delay");
+    rejects(K::unsupported, [&] {
+        compile_xml(pair + object("AO_1002", allocation({enc}, {u1})), tracks);
+    });
+    rejects(K::unsupported, [&] {
+        const auto second =
+            pack("AP_00021003", ref("inputPackFormatIDRef", "AP_00010001") +
+                                    ref("decodePackFormatIDRef", dec) + ref("audioChannelFormatIDRef", used));
+        compile_xml(pair + second, tracks);
+    });
+
+    // Each independent delay fits the sample counter. Their sum exceeds it.
+    auto overflow = scene(tap(centre, "delay='2e17'"), tap(used, "delay='2e17'"));
+    rejects(K::resource_limit, [&] { compile_xml(overflow, tracks); });
+    auto gain = scene(tap(centre, "gain='1e200'"), tap(used, "gain='1e200'"));
+    rejects(K::invalid, [&] { compile_xml(gain, tracks); });
+    // Two short rows can produce a quadratic number of contributions.
+    std::string raw, encoded;
+    for (int i = 0; i < 64; ++i) {
+        auto delay = "delay='" + std::to_string(i) + "'";
+        raw += tap(centre, delay);
+        encoded += tap(used, delay);
+    }
+    auto expanded = scene(raw, encoded);
+    const auto full = compile_xml(expanded, tracks);
+    check(full.items[0].matrix_terms.size() == 4096, "all cascaded delay taps");
+    rejects(K::resource_limit, [&] { compile_xml(expanded, tracks, {}, pcm, 4095); });
+    check(compile_xml(expanded, tracks, {}, pcm, full.work).work == full.work,
+          "exact matrix expansion budget");
+}
 void pruned_selection_work() {
     const auto content_ref = ref("audioContentIDRef", "ACO_1001");
     const auto member = ref("audioObjectIDRef", "AO_1002");
@@ -634,6 +697,7 @@ int main() {
         alternative_values();
         complementary_choice();
         routing_and_work();
+        matrix_cascade();
         pruned_selection_work();
         carrier_version();
         time_bounds();

@@ -657,7 +657,7 @@ void compile_matrix_blocks(const BoundPresentation& bound, BoundItem& item, cons
                            const Samples& rate, std::size_t& checks) {
     const auto& id = *item.matrix_channel_id;
     const auto& source = bound.document->elements.at(id);
-    const auto& timing = bound.matrix_timing.at(id);
+    const auto& timing = bound.matrix_timing.at(item.matrix_timing_key());
     const Context ctx{item_path(bound, item) + "/" + id, source.where};
     if (!charge(checks, timing.size()))
         ctx.fail(Kind::resource_limit, {}, "absolute ramp endpoint check limit");
@@ -764,7 +764,7 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
         const BoundItem* example;
     };
     std::vector<std::map<Samples, Window>> windows(bound.channels.size());
-    std::map<std::pair<std::string, Samples>, const BoundItem*> matrix_windows;
+    std::map<std::pair<MatrixTimingKey, Samples>, const BoundItem*> matrix_windows;
     auto checks = limits.max_endpoint_checks;
     for (std::size_t i = 0; i < bound.items.size();) {
         auto& item = bound.items[i];
@@ -781,7 +781,7 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
                 if (item.start + *item.matrix_end > ancestor.end)
                     ctx.fail(Kind::invalid, "duration", "matrix exceeds explicit ancestor " + ancestor.id);
             if (!item.matrix_terms.empty()) {
-                auto [it, fresh] = matrix_windows.try_emplace({*item.matrix_channel_id, origin}, &item);
+                auto [it, fresh] = matrix_windows.try_emplace({item.matrix_timing_key(), origin}, &item);
                 if (fresh)
                     compile_matrix_blocks(bound, item, origin, rate, checks);
                 else
