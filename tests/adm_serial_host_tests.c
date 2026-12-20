@@ -64,6 +64,13 @@ static void check_scene(const ooa_frame* scene, const ooa_adm_metadata* metadata
         return;
     }
     CHECK(info.element_count == 1 && info.signal_count == 1 && info.update_count == 1);
+#if OOA_ABI_MINOR >= 52
+    if (api.abi_minor >= 52) {
+        ooa_adm_metadata_view view = INIT(ooa_adm_metadata_view);
+        STATUS(api.adm_metadata_info(metadata, &view), OOA_OK);
+        text_is(view.transport_id, "TP_0002");
+    }
+#endif
     ooa_adm_binding_view binding = INIT(ooa_adm_binding_view);
     ooa_element_view object = INIT(ooa_element_view);
     ooa_signal_view signal = INIT(ooa_signal_view);

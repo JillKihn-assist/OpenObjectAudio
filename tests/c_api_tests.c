@@ -67,6 +67,9 @@ static void test_prefix(void) {
                            offsetof(ooa_api_v1, adm_serial_change) + sizeof(api.adm_serial_change),
                            offsetof(ooa_api_v1, adm_serial_chunk_element) + sizeof(api.adm_serial_chunk_element),
 #endif
+#if OOA_ABI_MINOR >= 52
+                           offsetof(ooa_api_v1, adm_file_transports) + sizeof(api.adm_file_transports),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {

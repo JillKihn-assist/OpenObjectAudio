@@ -15,6 +15,7 @@ std::optional<double> xml_number(std::string_view value);
 
 enum class BindingErrorKind {
     missing_programme,
+    missing_track,
     invalid,
     contradictory,
     ambiguous,

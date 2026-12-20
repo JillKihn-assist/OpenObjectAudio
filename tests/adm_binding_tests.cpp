@@ -415,10 +415,11 @@ void routing_and_work() {
     check(mismatch.where.chna_row == 1, "UID/PCM mismatch location");
     tracks.front().track_index = 9;
     rejects(K::invalid, [&] { compile_xml(common, tracks); });
-    rejects(K::invalid, [&] {
+    const auto missing = rejects(K::missing_track, [&] {
         compile_xml(defs + object("AO_1001", allocation({mono}, {u1})) +
                     "<audioTrackUID UID='ATU_00000001'/>");
     });
+    check(missing.path == "AO_1001/ATU_00000001" && !missing.where.chna_row, "unmapped object UID");
 
     // Two authored AS definitions claim the same AT. libadm's reciprocal setter
     // updates its existing backlink, while the source retains both origins.

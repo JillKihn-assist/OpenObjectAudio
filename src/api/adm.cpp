@@ -100,11 +100,29 @@ ooa_status limits_for(const ooa_adm_limits* src, ooa::AdmReaderLimits& target) {
     return representable ? OOA_OK : OOA_LIMIT_EXCEEDED;
 }
 
+ooa_status file_input(const ooa_adm_input* source, ooa_adm_input& src) {
+    const auto status = input(source, src, OOA_END_FIELD(ooa_adm_input, byte_count));
+    if (status != OOA_OK) return status;
+    if (src.required_flags) return OOA_UNSUPPORTED;
+    if (!src.read_at || src.byte_count > INT64_MAX) return OOA_INVALID_ARGUMENT;
+    return OOA_OK;
+}
+
 ooa_status options_for(const ooa_adm_config* config, ooa::AdmReaderOptions& options) {
     if (!config) return OOA_OK;
     ooa_adm_config c{};
     auto status = input(config, c, sizeof(uint32_t));
     if (status != OOA_OK) return status;
+    if (c.required_flags & OOA_ADM_SELECT_TRANSPORT) {
+        if (c.struct_size < OOA_END_FIELD(ooa_adm_config, transport_id)) return OOA_ABI_MISMATCH;
+        if ((c.required_flags & (OOA_ADM_SELECT_AXML | OOA_ADM_SELECT_BXML)) || !c.transport_id ||
+            std::string_view(c.transport_id).find_first_not_of(" \t\r\n") == std::string_view::npos)
+            return OOA_INVALID_ARGUMENT;
+        options.transport_id = c.transport_id;
+        c.required_flags &= ~OOA_ADM_SELECT_TRANSPORT;
+    } else if (c.transport_id) {
+        return OOA_INVALID_ARGUMENT;
+    }
     switch (c.required_flags) {
         case 0: break;
         case OOA_ADM_SELECT_AXML: options.xml_carrier = ooa::AdmXmlCarrier::axml; break;
@@ -175,10 +193,8 @@ ooa_status OOA_CALL adm_reader_open(const ooa_adm_input* source, const ooa_adm_c
 #ifdef OOA_HAVE_ADM
         if (!out) return OOA_INVALID_ARGUMENT;
         ooa_adm_input src{};
-        auto status = input(source, src, OOA_END_FIELD(ooa_adm_input, byte_count));
+        auto status = file_input(source, src);
         if (status != OOA_OK) return status;
-        if (src.required_flags) return OOA_UNSUPPORTED;
-        if (!src.read_at || src.byte_count > INT64_MAX) return OOA_INVALID_ARGUMENT;
         ooa::AdmReaderOptions options;
         status = options_for(config, options);
         if (status != OOA_OK) return status;
@@ -189,6 +205,33 @@ ooa_status OOA_CALL adm_reader_open(const ooa_adm_input* source, const ooa_adm_c
         });
         if (status == OOA_OK) *out = handle.release();
         return status;
+#else
+        return OOA_UNSUPPORTED;
+#endif
+    });
+}
+
+ooa_status OOA_CALL adm_file_transports(const ooa_adm_input* source, const ooa_adm_limits* limits,
+                                        ooa_adm_transport_callback visit, void* context,
+                                        ooa_adm_diagnostic* diagnostic) noexcept {
+    return diagnose(diagnostic, [&](ooa_adm_diagnostic& d) -> ooa_status {
+#ifdef OOA_HAVE_ADM
+        if (!visit) return OOA_INVALID_ARGUMENT;
+        ooa_adm_input src{};
+        auto status = file_input(source, src);
+        if (status != OOA_OK) return status;
+        ooa::AdmReaderLimits budget;
+        status = limits_for(limits, budget);
+        if (status != OOA_OK) return status;
+        ReadAtBuffer buffer(src);
+        return reader_call(buffer, d, [&]() -> ooa_status {
+            const auto entries = ooa::AdmReader::read_transports(std::make_unique<std::istream>(&buffer), budget);
+            for (const auto& entry : entries) {
+                const auto rc = visit(context, entry.id.c_str(), text(entry.name), entry.track_count, entry.uid_count);
+                if (rc != OOA_OK) return rc;
+            }
+            return OOA_OK;
+        });
 #else
         return OOA_UNSUPPORTED;
 #endif
@@ -465,6 +508,7 @@ ooa_status OOA_CALL adm_metadata_info(const ooa_adm_metadata* metadata, ooa_adm_
     v.xml_compressed = m.xml_compressed;
     v.serial_documents = m.serial_documents;
     v.serial_document = m.serial_document;
+    v.transport_id = text(m.transport_id);
     v.element_count = m.elements.size();
     v.profile = m.profile.data();
     v.selected_programme = text(m.selected_programme);

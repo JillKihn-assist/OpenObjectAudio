@@ -20,7 +20,8 @@ namespace ooa {
 namespace adm_detail { struct SerialDelivery; }
 
 enum class AdmErrorKind {
-    invalid_argument, io, invalid_data, unsupported, resource_limit, missing_programme, ambiguous_binding
+    invalid_argument, io, invalid_data, unsupported, resource_limit, missing_programme, ambiguous_binding,
+    missing_transport, unmapped_track
 };
 enum class AdmStage { container, xml, binding, timeline, reader };
 
@@ -81,6 +82,14 @@ struct AdmReaderOptions {
     AdmReaderLimits limits;
     // none chooses AXML, BXML, SXML, then CHNA alone, in that order.
     AdmXmlCarrier xml_carrier{};
+    // Require this SXML transportTrackFormat. Implies the SXML carrier.
+    std::optional<std::string> transport_id;
+};
+
+struct AdmTransportInfo {
+    std::string id;
+    std::optional<std::string> name;
+    std::uint32_t track_count{}, uid_count{};
 };
 
 struct AdmProgrammeInfo {
@@ -94,6 +103,7 @@ struct AdmCatalogue {
     std::vector<AdmProgrammeInfo> programmes; // In document order.
     // The smallest programme ID. Absent when the file presents root objects or CHNA alone.
     std::optional<std::string> default_programme;
+    std::optional<std::string> transport_id;
 };
 
 struct AdmPathOccurrence {
@@ -146,6 +156,7 @@ struct AdmMetadata {
     AdmXmlCarrier xml_carrier{};
     bool xml_compressed{};
     std::uint64_t serial_documents{}, serial_document{}; // Count and one-based SXML document index.
+    std::optional<std::string> transport_id; // Active mapping, including inherited assignments.
 };
 
 // Experimental matching-compiler/stdlib interface. Serialize calls on one worker.
@@ -153,10 +164,17 @@ struct AdmMetadata {
 // Input and request failures use AdmReaderError. Allocation failures propagate.
 class AdmReader final {
 public:
+    // In authored order, from the initial SXML frame. Selection and track
+    // validation take place when opening a specific presentation.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::vector<AdmTransportInfo> read_transports(
+        const std::filesystem::path& path, const AdmReaderLimits& limits = {});
+    [[nodiscard]] static OOA_CPP_PUBLIC std::vector<AdmTransportInfo> read_transports(
+        std::unique_ptr<std::istream> stream, const AdmReaderLimits& limits = {});
     // Returns source format, programme definitions and the default programme. Binding happens in open().
     [[nodiscard]] static OOA_CPP_PUBLIC AdmCatalogue read_catalogue(
         const std::filesystem::path& path, const AdmReaderLimits& limits = {},
-        AdmXmlCarrier xml_carrier = AdmXmlCarrier::none);
+        AdmXmlCarrier xml_carrier = AdmXmlCarrier::none,
+        std::optional<std::string> transport_id = {});
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(
         const std::filesystem::path& path, AdmReaderOptions options = {});
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 51u
+#define OOA_ABI_MINOR 52u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1198,6 +1198,13 @@ typedef struct {
 #define OOA_ADM_SELECT_AXML UINT32_C(2)
 #define OOA_ADM_SELECT_BXML UINT32_C(4)
 #define OOA_ADM_SELECT_SXML UINT32_C(8)
+/* ABI 1.52. Require transport_id and the SXML carrier. Libraries through
+   1.51 reject this flag so explicit requests cannot select a default track. */
+#define OOA_ADM_SELECT_TRANSPORT UINT32_C(16)
+/* Borrowed strings valid during this call. name is NULL if absent.
+   Return OOA_OK to continue, or an error status to stop enumeration. */
+typedef ooa_status (OOA_CALL *ooa_adm_transport_callback)(void* context, const char* id, const char* name,
+                                                         uint32_t track_count, uint32_t uid_count);
 /* ABI 1.5 appends complementary_objects: at most one audioObject ID per
    complementary group (audioComplementaryObjectIDRef), the member presented
    instead of the group's default; borrowed during open. Before sending a
@@ -1212,6 +1219,7 @@ typedef struct {
     const ooa_adm_limits* limits;
     const char* const* complementary_objects;
     uint32_t complementary_object_count, complementary_reserved;
+    const char* transport_id; /* ABI 1.52, borrowed during open, requires OOA_ADM_SELECT_TRANSPORT. */
 } ooa_adm_config;
 enum { OOA_ADM_STAGE_CONTAINER, OOA_ADM_STAGE_XML, OOA_ADM_STAGE_BINDING, OOA_ADM_STAGE_TIMELINE, OOA_ADM_STAGE_READER };
 /* Byte offsets use the container or AXML origin. XML lines are one-based,
@@ -1255,6 +1263,8 @@ typedef struct {
        Counts are zero for other carriers. */
     uint32_t xml_carrier, xml_compressed;
     uint64_t serial_documents, serial_document;
+    /* ABI 1.52. Effective S-ADM transportID, or NULL without a transport mapping. */
+    const char* transport_id;
 } ooa_adm_metadata_view;
 typedef struct {
     OOA_OUT_HEADER;
@@ -2141,6 +2151,11 @@ typedef struct {
     /* Zero-based in authored order. Out-of-range indices return OOA_NOT_FOUND. */
     ooa_status(OOA_CALL* adm_serial_change)(const ooa_adm_serial_reader*, uint64_t index, const char** id, uint32_t* status);
     ooa_status(OOA_CALL* adm_serial_chunk_element)(const ooa_adm_serial_reader*, uint64_t index, const char** name);
+    /* ABI 1.52. Enumerate declarations in the first SXML frame, in document
+       order. No programme selection or PCM decoding. Synchronous on the
+       caller's worker. A non-OK callback result is returned immediately. */
+    ooa_status(OOA_CALL* adm_file_transports)(const ooa_adm_input*, const ooa_adm_limits*,
+                                            ooa_adm_transport_callback, void* context, ooa_adm_diagnostic*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

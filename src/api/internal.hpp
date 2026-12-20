@@ -173,6 +173,8 @@ ooa_status OOA_CALL adm_serial_reset(ooa_adm_serial_reader*) noexcept;
 ooa_status OOA_CALL adm_serial_metadata(const ooa_adm_serial_reader*, ooa_adm_metadata**) noexcept;
 ooa_status OOA_CALL adm_serial_change(const ooa_adm_serial_reader*, uint64_t index, const char** id, uint32_t* status) noexcept;
 ooa_status OOA_CALL adm_serial_chunk_element(const ooa_adm_serial_reader*, uint64_t index, const char** name) noexcept;
+ooa_status OOA_CALL adm_file_transports(const ooa_adm_input*, const ooa_adm_limits*, ooa_adm_transport_callback,
+                                        void*, ooa_adm_diagnostic*) noexcept;
 void OOA_CALL adm_metadata_release(ooa_adm_metadata*) noexcept;
 ooa_status OOA_CALL adm_metadata_info(const ooa_adm_metadata*, ooa_adm_metadata_view*) noexcept;
 ooa_status OOA_CALL adm_programme(const ooa_adm_metadata*, uint64_t index, ooa_adm_programme_view*) noexcept;

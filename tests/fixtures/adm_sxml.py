@@ -85,11 +85,12 @@ def _document(bits, index, part=None, *, full=False):
       {transport}</frameHeader>{_adm(elements)}</frame>""".encode()
 
 
-def _sxml(bits, divided, compressed, alignment, edit_xml):
+def _sxml(bits, divided, compressed, alignment, edit_xml, documents):
     # BS.2088-2 §7. The byte origin is fmtType. Only outer RIFF chunks are padded.
-    documents = [(48, _document(bits, i, 2 if divided else None)) for i in range(3)]
-    if divided:
-        documents.insert(0, (0, _document(bits, 0, 1)))
+    if documents is None:
+        documents = [(48, _document(bits, i, 2 if divided else None)) for i in range(3)]
+        if divided:
+            documents.insert(0, (0, _document(bits, 0, 1)))
     table = bytearray(struct.pack("<I", len(documents)))
     points = []
     start = 0
@@ -116,7 +117,7 @@ def _chunk(name, payload, extended=False):
 
 
 def wave(container="BW64", bits=24, *, compressed=False, divided=False, chna=True, carrier="sxml", alignment=True,
-         edit_xml=None, static=None):
+         edit_xml=None, static=None, documents=None):
     """144 samples per channel. Use 16/24 for signed integer PCM, 32 for IEEE float."""
     stride = 2 * (bits // 8)
     fmt = struct.pack("<HHIIHH", 3 if bits == 32 else 1, 2, 48000, 48000 * stride, stride, bits)
@@ -126,7 +127,7 @@ def wave(container="BW64", bits=24, *, compressed=False, divided=False, chna=Tru
                                     f"AC_0003100{n}_00".encode(), f"AP_0003100{n}".encode()) for n in (2, 1))
         chunks += _chunk(b"chna", struct.pack("<HH", 2, 2) + rows)
     if carrier == "sxml":
-        xml = _sxml(bits, divided, compressed, alignment, edit_xml)
+        xml = _sxml(bits, divided, compressed, alignment, edit_xml, documents)
     else:
         xml = _adm(_elements(bits) + _channels()).encode()
         if carrier == "bxml":
@@ -151,8 +152,34 @@ def wave(container="BW64", bits=24, *, compressed=False, divided=False, chna=Tru
     return struct.pack("<4sI4s", container.encode(), 0xffffffff, b"WAVE") + _chunk(b"ds64", ds64) + chunks
 
 
+def multi_transport(**kwargs):
+    """Two descriptions of different physical track orders, sharing the same UIDs."""
+    kwargs.setdefault("chna", False)
+    edit = kwargs.pop("edit_xml", None)
+
+    def add_mapping(xml):
+        start = xml.find(b"<transportTrackFormat ")
+        if start >= 0:
+            end = xml.index(b"</transportTrackFormat>", start) + len(b"</transportTrackFormat>")
+            main = xml[start:end].replace(b'TP_0001"', b'TP_0001" transportName="Main"')
+            alternate = main.replace(b"TP_0001", b"TP_0002").replace(b"Main", b"Alternate")
+            alternate = alternate.replace(b'trackID="1"', b'trackID="X"').replace(
+                b'trackID="2"', b'trackID="1"').replace(b'trackID="X"', b'trackID="2"')
+            xml = xml[:start] + alternate + main + xml[end:]
+        return edit(xml) if edit else xml
+
+    return wave(edit_xml=add_mapping, **kwargs)
+
+
 if __name__ == "__main__":
-    import sys
+    import argparse
     from pathlib import Path
 
-    Path(sys.argv[1]).write_bytes(wave())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("single", type=Path, nargs="?")
+    parser.add_argument("--multi", type=Path)
+    args = parser.parse_args()
+    if args.single:
+        args.single.write_bytes(wave())
+    if args.multi:
+        args.multi.write_bytes(multi_transport())

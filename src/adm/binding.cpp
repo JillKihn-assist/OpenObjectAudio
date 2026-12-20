@@ -522,7 +522,7 @@ class Compiler {
         const std::string path = context + "/" + ref.id;
         const auto row = rows.find(ref.id);
         if (row == rows.end())
-            throw BindingError(Kind::invalid, path, ref.where, "selected UID has no CHNA physical track");
+            throw BindingError(Kind::missing_track, path, ref.where, "selected UID has no physical PCM track");
         const auto& track = *row->second;
         const XmlLocation where{0, 0, 0, track.row};
         if (track.track_ref == unassigned_track_format)

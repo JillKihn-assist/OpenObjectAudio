@@ -282,7 +282,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          adm_serial_reset,
                          adm_serial_metadata,
                          adm_serial_change,
-                         adm_serial_chunk_element};
+                         adm_serial_chunk_element,
+                         adm_file_transports};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

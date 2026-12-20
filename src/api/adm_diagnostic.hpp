@@ -17,8 +17,10 @@ inline ooa_status diagnostic_status(AdmErrorKind kind) noexcept {
     case invalid_data: return OOA_CORRUPT;
     case unsupported: return OOA_UNSUPPORTED;
     case resource_limit: return OOA_LIMIT_EXCEEDED;
-    case missing_programme: return OOA_NOT_FOUND;
-    case ambiguous_binding: return OOA_BINDING_UNRESOLVED;
+    case missing_programme:
+    case missing_transport: return OOA_NOT_FOUND;
+    case ambiguous_binding:
+    case unmapped_track: return OOA_BINDING_UNRESOLVED;
     }
     return OOA_DEPENDENCY_ERROR;
 }

@@ -16,6 +16,10 @@ struct SerialDelivery {
     // Feed the first snapshot to a fresh file reader; static chunks return
     // nullopt. The catalogue requires no selected programme or PCM delivery.
     static std::optional<AdmCatalogue> catalogue(AdmSerialReader& reader, std::string_view xml);
+    static bool transports(AdmSerialReader& reader, std::string_view xml, std::vector<AdmTransportInfo>& result);
+    // File position of the XML supplying the current diagnostic. A divided
+    // frame's effective mapping may have arrived in an earlier chunk.
+    static std::uint64_t& xml_origin(AdmSerialReader& reader) noexcept;
     static const CompiledTimeline& timeline(const AdmSerialReader& reader) noexcept;
     // Known restart point that preserves this frame and its successors.
     enum class Replay { keep, here, previous_full };

@@ -299,7 +299,7 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(adm_serial_create), OOA_FIELD_END(adm_serial_destroy),
     OOA_FIELD_END(adm_serial_push), OOA_FIELD_END(adm_serial_read), OOA_FIELD_END(adm_serial_remaining),
     OOA_FIELD_END(adm_serial_reset), OOA_FIELD_END(adm_serial_metadata),
-    OOA_FIELD_END(adm_serial_change), OOA_FIELD_END(adm_serial_chunk_element))
+    OOA_FIELD_END(adm_serial_change), OOA_FIELD_END(adm_serial_chunk_element), OOA_FIELD_END(adm_file_transports))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))
@@ -405,7 +405,7 @@ OOA_LAYOUT(ooa_adm_limits,
 OOA_LAYOUT(ooa_adm_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(programme_id),
     OOA_FIELD_END(epoch), OOA_FIELD_END(limits), OOA_FIELD_END(complementary_objects),
-    OOA_FIELD_END(complementary_object_count), OOA_FIELD_END(complementary_reserved))
+    OOA_FIELD_END(complementary_object_count), OOA_FIELD_END(complementary_reserved), OOA_FIELD_END(transport_id))
 OOA_LAYOUT(ooa_adm_complementary_group_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(members), OOA_FIELD_END(member_count), OOA_FIELD_END(selected))
@@ -437,7 +437,7 @@ OOA_LAYOUT(ooa_adm_metadata_view,
     OOA_FIELD_END(axml), OOA_FIELD_END(axml_bytes), OOA_FIELD_END(sample_format),
     OOA_FIELD_END(valid_bits_per_sample), OOA_FIELD_END(diffuse), OOA_FIELD_END(diffuse_reserved),
     OOA_FIELD_END(complementary_group_count), OOA_FIELD_END(xml_carrier), OOA_FIELD_END(xml_compressed),
-    OOA_FIELD_END(serial_documents), OOA_FIELD_END(serial_document))
+    OOA_FIELD_END(serial_documents), OOA_FIELD_END(serial_document), OOA_FIELD_END(transport_id))
 OOA_LAYOUT(ooa_adm_programme_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(id), OOA_FIELD_END(name), OOA_FIELD_END(start), OOA_FIELD_END(end))

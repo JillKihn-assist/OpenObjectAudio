@@ -32,6 +32,7 @@ AdmErrorKind public_kind(XmlErrorKind kind) {
 AdmErrorKind public_kind(BindingErrorKind kind) {
     switch (kind) {
     case BindingErrorKind::missing_programme: return AdmErrorKind::missing_programme;
+    case BindingErrorKind::missing_track:
     case BindingErrorKind::invalid:
     case BindingErrorKind::contradictory: return AdmErrorKind::invalid_data;
     case BindingErrorKind::ambiguous: return AdmErrorKind::ambiguous_binding;
@@ -204,8 +205,15 @@ std::uint32_t frame_capacity(const PcmFormat& format, const AdmReaderLimits& lim
         std::min<std::size_t>(capacity, std::numeric_limits<std::uint32_t>::max()));
 }
 
-AdmXmlCarrier select_carrier(const Bw64Source& input, AdmXmlCarrier requested, const SourceName& source) {
+AdmXmlCarrier select_carrier(const Bw64Source& input, AdmXmlCarrier requested, const SourceName& source,
+                             const std::optional<std::string>& transport = {}) {
     using enum AdmXmlCarrier;
+    if (transport) {
+        if (transport->find_first_not_of(" \t\r\n") == std::string::npos ||
+            (requested != none && requested != sxml))
+            fail(AdmErrorKind::invalid_argument, AdmStage::container, source, "transport selection requires SXML and an ID");
+        requested = sxml;
+    }
     if (requested == none) {
         if (input.axml()) return axml;
         if (input.has_bxml()) return bxml;
@@ -261,17 +269,41 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
 }
 
 template<class Operation>
-auto with_serial_xml(Bw64Source& input, const SourceName& source, const SxmlEntry& entry, Operation operation) {
+auto with_serial_xml(Bw64Source& input, const SourceName& source, const SxmlEntry& entry,
+                     AdmSerialReader& reader, Operation operation) {
     const auto xml = with_container(source, [&] { return input.read_xml(entry); });
+    auto& origin = SerialDelivery::xml_origin(reader);
+    origin = entry.offset;
     try {
         return operation(xml);
     } catch (const AdmReaderError& failure) {
         auto detail = failure.diagnostic();
         detail.source = source;
-        if (detail.byte_offset && !input.sxml_compressed()) *detail.byte_offset += entry.offset;
-        else detail.byte_offset = entry.offset;
+        if (detail.byte_offset && !input.sxml_compressed()) *detail.byte_offset += origin;
+        else detail.byte_offset = origin;
         throw AdmReaderError(std::move(detail));
     }
+}
+
+// Discover the interfaces before a host can select one. SXML chunk sizes
+// and sample offsets are checked, but neither binding nor PCM is needed.
+template<class Input>
+std::vector<AdmTransportInfo> file_transports(Input&& data, const AdmReaderLimits& limits, const SourceName& source) {
+    auto input = with_container(source, [&] {
+        return Bw64Source(std::forward<Input>(data), container_limits(limits, source));
+    });
+    select_carrier(input, AdmXmlCarrier::sxml, source);
+    const auto entries = with_container(source, [&] { return input.index_sxml(); });
+    AdmSerialOptions options;
+    options.limits = limits;
+    auto reader = SerialDelivery::for_file(std::move(options), input.format(), {}, {});
+    std::vector<AdmTransportInfo> result;
+    for (const auto& entry : entries) {
+        if (with_serial_xml(input, source, entry, *reader, [&](std::string_view xml) {
+                return SerialDelivery::transports(*reader, xml, result);
+            })) return result;
+    }
+    fail(AdmErrorKind::invalid_data, AdmStage::timeline, source, "incomplete divided SXML frame");
 }
 
 // A file is one continuous programme. The scan establishes its duration,
@@ -371,6 +403,7 @@ private:
     Cursor begin(std::uint64_t epoch) const {
         AdmSerialOptions options;
         options.programme_id = options_.programme_id;
+        options.transport_id = options_.transport_id;
         options.epoch = epoch;
         options.limits = options_.limits;
         Cursor cursor;
@@ -386,7 +419,7 @@ private:
     AdmSerialFrameType advance(Cursor& cursor) {
         while (cursor.next < entries_.size()) {
             const auto& entry = entries_[cursor.next++];
-            const auto frame = with_serial_xml(input_, source_, entry, [&](std::string_view xml) {
+            const auto frame = with_serial_xml(input_, source_, entry, *cursor.reader, [&](std::string_view xml) {
                 return cursor.reader->push(xml);
             });
             if (entry.samples != frame.header.sample_count)
@@ -445,7 +478,7 @@ struct AdmReader::Impl {
                                 reader_container_limits(options.limits, source_name));
           })), max_frames(frame_capacity(input.format(), options.limits, source_name)),
           epoch(options.epoch) {
-        options.xml_carrier = select_carrier(input, options.xml_carrier, source_name);
+        options.xml_carrier = select_carrier(input, options.xml_carrier, source_name, options.transport_id);
         if (options.xml_carrier == AdmXmlCarrier::sxml) {
             (void)input.take_axml();
             serial.emplace(input, source_name, std::move(options));
@@ -503,18 +536,30 @@ void adm_detail::SerialDelivery::undo(AdmReader& reader, const SceneFrame& frame
     state.position = static_cast<std::uint64_t>(frame.data().info.start_sample);
 }
 
+std::vector<AdmTransportInfo> AdmReader::read_transports(const std::filesystem::path& path,
+                                                         const AdmReaderLimits& limits) {
+    return file_transports(path, limits, source_name(path));
+}
+
+std::vector<AdmTransportInfo> AdmReader::read_transports(std::unique_ptr<std::istream> stream,
+                                                         const AdmReaderLimits& limits) {
+    return file_transports(std::move(stream), limits, std::nullopt);
+}
+
 AdmCatalogue AdmReader::read_catalogue(const std::filesystem::path& path,
-                                       const AdmReaderLimits& limits, AdmXmlCarrier xml_carrier) {
+                                       const AdmReaderLimits& limits, AdmXmlCarrier xml_carrier,
+                                       std::optional<std::string> transport_id) {
     const SourceName source(source_name(path));
     auto input = with_container(source, [&] { return Bw64Source(path, container_limits(limits, source)); });
-    const auto carrier = select_carrier(input, xml_carrier, source);
+    const auto carrier = select_carrier(input, xml_carrier, source, transport_id);
     if (carrier == AdmXmlCarrier::sxml) {
         const auto entries = with_container(source, [&] { return input.index_sxml(); });
         AdmSerialOptions options;
         options.limits = limits;
+        options.transport_id = std::move(transport_id);
         auto reader = SerialDelivery::for_file(std::move(options), input.format(), input.chna(), {});
         for (const auto& entry : entries) {
-            auto catalogue = with_serial_xml(input, source, entry, [&](std::string_view xml) {
+            auto catalogue = with_serial_xml(input, source, entry, *reader, [&](std::string_view xml) {
                 return SerialDelivery::catalogue(*reader, xml);
             });
             if (catalogue) return std::move(*catalogue);
@@ -524,7 +569,7 @@ AdmCatalogue AdmReader::read_catalogue(const std::filesystem::path& path,
     const auto document = read_document(input, carrier, limits, source);
     const auto& format = input.format();
     return {format.sample_rate, format.channels, format.bits_per_sample, format.frame_count,
-            programme_infos(document), default_programme_id(document)};
+            programme_infos(document), default_programme_id(document), {}};
 }
 
 std::unique_ptr<AdmReader> AdmReader::open(const std::filesystem::path& path,
