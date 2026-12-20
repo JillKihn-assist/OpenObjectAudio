@@ -400,7 +400,7 @@ class Payload : AsfBits {
     // Tables 23 and 26–32. The tracks of a joint element share sf_info.
     // Decode all parameters first, then apply them in transmission order.
     template<std::size_t N>
-    void joint_data(std::array<Plane, N> channels) {
+    void joint_data(std::array<unsigned, N> channels) {
         auto groups = sf_info(false);
         constexpr auto stages = N == 2 ? 1 : N == 3 ? 2 : N;
         std::array<Pair, stages> pairs;
@@ -427,7 +427,7 @@ class Payload : AsfBits {
 
     // Independent stereo_data signals a frontend for each track. In
     // two_channel_data both are implicitly ASF, even with separate headers.
-    void pair_data(Plane first, Plane second, bool frontend_flags) {
+    void pair_data(unsigned first, unsigned second, bool frontend_flags) {
         if (read(1)) return joint_data(std::array{first, second});
         const auto a = sf_info(frontend_flags);
         const auto b = sf_info(frontend_flags);
@@ -449,6 +449,13 @@ class Payload : AsfBits {
                 stereo_matrix(group, 0, result.lines[extra->base + i], result.lines[F + i]);
     }
 
+    // Tables 35 and 106. The LFE has one full transform and bypasses
+    // every joint coding stage, including those of a variable element.
+    void lfe_track(unsigned ch) {
+        const WindowGroup low{frame, 0, 1, read(frame.length >= 1536 ? 3 : 2)};
+        track(ch, std::span{&low, 1});
+    }
+
     // Tables 25, 33, 180 and 182. The output plane numbers follow speaker identity
     // even if a bitstream pairs tracks by side or sends the centre last.
     void surround_element(unsigned mode) {
@@ -456,12 +463,7 @@ class Payload : AsfBits {
         const auto codec = read(seven ? 2 : 3);
         if (codec >= 5) throw "reserved AC-4 5.X codec mode"sv;
         if (codec) throw "unsupported AC-4 surround A-SPX"sv;
-        if (mode % 2 == 0) {
-            // Tables 35 and 106, §6.2.6.3. LFE arrives first with one
-            // full transform, bypassing all multichannel matrices.
-            const WindowGroup lfe{frame, 0, 1, read(frame.length >= 1536 ? 3 : 2)};
-            track(seven ? 7 : 5, std::span{&lfe, 1});
-        }
+        if (mode % 2 == 0) lfe_track(seven ? 7 : 5);
         if (seven) extra.emplace(AdditionalSap{mode <= 6 ? Ls : L});
         const auto config = read(2);
         switch (config) {
@@ -472,14 +474,14 @@ class Payload : AsfBits {
             break;
         }
         case 1:
-            joint_data(std::array{L, R, C});
+            joint_data(std::array<unsigned, 3>{L, R, C});
             pair_data(Ls, Rs, false);
             break;
         case 2:
-            joint_data(std::array{L, R, Ls, Rs});
+            joint_data(std::array<unsigned, 4>{L, R, Ls, Rs});
             break;
         case 3:
-            joint_data(std::array{L, R, C, Ls, Rs});
+            joint_data(std::array<unsigned, 5>{L, R, C, Ls, Rs});
             break;
         }
         if (seven) additional_pair();
@@ -489,6 +491,27 @@ class Payload : AsfBits {
 public:
     Payload(std::span<const std::uint8_t> bytes, Block block, unsigned counter)
         : AsfBits{BitReader(bytes)}, frame(block), sequence(counter) {}
+
+    AsfSpectrum adaptive(unsigned inputs, bool lfe) {
+        // Part 2 §§6.2.3.4, 6.2.4.4. Masked signals still carry coded silence.
+        if (read()) (void)read(inputs);
+        if (read()) throw "unsupported AC-4 adaptive A-SPX"sv;
+        if (lfe) lfe_track(inputs);
+
+        // Pseudocode 14a puts the final pair or triple first in QMF order.
+        // Write directly to those slots so overlap and filter history follow
+        // each input across changes of var_coding_config.
+        const auto tail = std::min(inputs, 2 + inputs % 2);
+        for (unsigned ch = tail; ch < inputs; ch += 2) pair_data(ch, ch + 1, false);
+        if (tail == 3 && read()) {
+            joint_data(std::array{0u, 1u, 2u});
+        } else {
+            if (tail >= 2) pair_data(0, 1, false);
+            if (tail % 2) track(tail - 1, sf_info(true));
+        }
+        result.consumed_bits = bits.position();
+        return std::move(result);
+    }
 
     AsfSpectrum decode(unsigned mode) {
         // Tables 20–25 and 33, §5.3.4.
@@ -503,7 +526,7 @@ public:
             break;
         case 2:
             if (read(1)) throw "unsupported AC-4 3.0 A-SPX"sv;
-            if (read(1)) joint_data(std::array{L, R, C});
+            if (read(1)) joint_data(std::array<unsigned, 3>{L, R, C});
             else {
                 pair_data(L, R, true);
                 track(C, sf_info(true));
@@ -523,7 +546,13 @@ public:
 
 AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
                        std::span<const std::uint8_t> audio_data) try {
+    if (audio.sample_rate != frame.sample_rate || audio.hsf_substream)
+        return {.error = "unsupported AC-4 ASF sampling frequency extension"};
+    const auto block = block_for_length(internal_samples(frame.frame_rate_index));
+    Payload payload(audio_data, block, frame.sequence_counter);
     auto element = audio.channel_mode;
+    if (audio.ajoc && !audio.ajoc_static_downmix)
+        return payload.adaptive(audio.ajoc_downmix_count - audio.lfe, audio.lfe);
     if (audio.ajoc_static_downmix) {
         // Part 2 §6.2.3.4. The matrix follows the 5.X element directly,
         // without a byte alignment boundary.
@@ -542,10 +571,7 @@ AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
     } else if (!element || audio.substream_version != 0) {
         return {.error = "unsupported AC-4 ASF coding configuration"};
     }
-    if (audio.sample_rate != frame.sample_rate || audio.hsf_substream)
-        return {.error = "unsupported AC-4 ASF sampling frequency extension"};
-    const auto block = block_for_length(internal_samples(frame.frame_rate_index));
-    return Payload(audio_data, block, frame.sequence_counter).decode(*element);
+    return payload.decode(*element);
 } catch (std::string_view error) {
     return {.error = error};
 }

@@ -11,11 +11,11 @@
 
 namespace ooa::ac4 {
 
-// One static SIMPLE 5.0/5.1 segment. The QMF and FIR share input
+// One SIMPLE downmix segment. The QMF and FIR share input
 // lookahead. Each nonempty result represents exactly one original AU.
 class AjocQmf {
 public:
-    explicit AjocQmf(unsigned fullband_upmix, bool lfe = false, unsigned index = 13);
+    explicit AjocQmf(unsigned fullband_upmix, bool lfe = false, unsigned index = 13, unsigned inputs = 5);
 
     [[nodiscard]] unsigned lookahead() const noexcept { return lookahead_; }
     [[nodiscard]] unsigned pending_count() const noexcept { return static_cast<unsigned>(pending_.size()); }
@@ -31,6 +31,7 @@ private:
         std::array<std::complex<double>, 64> bands;
     };
     std::vector<QmfAnalysis> analysis_;
+    std::vector<std::array<std::complex<double>, 64>> downmix_;
     std::vector<QmfSynthesis> synthesis_;
     std::vector<WetSignal> wet_;
     struct Pending {
@@ -45,7 +46,7 @@ private:
     std::vector<float> input_;
     std::vector<double> carry_;
 
-    void advance(const AjocFrame& frame, unsigned slot);
+    void advance(AjocFrame& frame, unsigned slot);
     std::vector<float> emit(std::span<const float> input);
 };
 

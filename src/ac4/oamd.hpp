@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ooa/bit_reader.hpp>
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -16,6 +17,13 @@ struct ObjectUpdate {
     double x{}, y{}, z{}; // Left to right, front to back, floor to ceiling.
 };
 
+// A-JOC may reference the current AU's downmix timing in the upmix.
+struct OamdSchedule {
+    struct Time { unsigned sample, ramp; };
+    std::array<Time, 7> times{};
+    unsigned count{};
+};
+
 // One non-alternative group of dynamic objects. The clock
 // is the output PCM clock for this AU. Updates are ordered by sample,
 // then signal index. A global I-frame needs an update per object.
@@ -23,15 +31,21 @@ class OamdState {
 public:
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
                                                    bool independent, unsigned frame_samples, bool iframe_global);
+    // Consume the core portion, preserving its own predictors. Only the
+    // timing of this AU can be shared with the full reconstruction.
+    [[nodiscard]] OamdSchedule decode_downmix(BitReader& bits, unsigned objects, bool independent,
+                                              unsigned frame_samples, bool iframe_global, bool lfe_first);
     // Start at b_umx_timing in the full decode portion of audio_data_ajoc().
     [[nodiscard]] std::vector<ObjectUpdate> decode_upmix(BitReader& bits, unsigned objects,
                                                         bool independent, unsigned frame_samples,
-                                                        bool iframe_global, bool lfe_first);
+                                                        bool iframe_global, bool lfe_first,
+                                                        const OamdSchedule* inherit = nullptr);
 
 private:
-    enum class Source { separate, upmix, upmix_lfe_first };
-    std::vector<ObjectUpdate> decode_timed(BitReader& bits, unsigned objects, bool independent,
-                                          unsigned frame_samples, bool iframe_global, Source source);
+    enum class Source { separate, downmix, upmix };
+    std::vector<ObjectUpdate> decode_blocks(BitReader& bits, unsigned objects, bool independent,
+                                           const OamdSchedule& schedule, bool iframe_global,
+                                           Source source, bool lfe_first);
     std::vector<ObjectUpdate> previous_;
 };
 

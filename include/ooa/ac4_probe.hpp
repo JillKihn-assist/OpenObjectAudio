@@ -64,6 +64,7 @@ struct Ac4Audio {
     bool ajoc_static_downmix{}; // b_static_dmx. Five adaptive inputs need not form a 5.0 bed.
     bool ajoc_dynamic_only{}; // b_dyn_objects_only for the fullband upmix.
     bool ajoc_oamd_extension{}; // Additional common data in ac4_substream_info_ajoc.
+    bool ajoc_downmix_dynamic_only{}; // Adaptive downmix assignment, excluding the separate LFE.
     bool operator==(const Ac4Audio&) const = default;
 };
 

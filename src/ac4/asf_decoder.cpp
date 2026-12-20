@@ -25,7 +25,7 @@ void check_ajoc_header(BitReader tail, unsigned objects) {
 #ifdef OOA_HAVE_AC4_AJOC
 // Part 2 §§6.2.3.5, 6.3.6.6. Even before gain processing the number of
 // main dialogue objects determines the size of a dependent frame.
-unsigned dialogue_data(BitReader& bits, bool independent, unsigned objects, unsigned previous) {
+unsigned dialogue_data(BitReader& bits, bool independent, unsigned objects, unsigned inputs, unsigned previous) {
     const auto read = [&](unsigned width = 1) {
         std::uint64_t value;
         if (!bits.read(width, value)) throw "truncated AC-4 A-JOC dialogue data"sv;
@@ -40,9 +40,9 @@ unsigned dialogue_data(BitReader& bits, bool independent, unsigned objects, unsi
         for (unsigned i = 0; i < objects; ++i) count += read();
     }
     if (independent || configured || !keep) {
-        // Table 82. Each of the five downmix coefficients is coded as
+        // Table 82. Each downmix coefficient is coded as
         // 0, 1111 or a five-bit word starting with 100..1110.
-        for (unsigned i = 0; i < count * 5; ++i)
+        for (unsigned i = 0; i < count * inputs; ++i)
             if (read() && read(3) != 7) (void)read();
     }
     return count;
@@ -89,13 +89,13 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_core(const Ac4Inspection& info, std::
 
 #ifdef OOA_HAVE_AC4_AJOC
 AsfDecoder::Result AsfDecoder::decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                                   bool allow_wet) {
-    return decode_part2(info, bytes, allow_wet ? Output::ajoc_wet : Output::ajoc_objects);
+                                                   bool allow_wet, bool adaptive) {
+    return decode_part2(info, bytes, allow_wet ? Output::ajoc_wet : Output::ajoc_objects, adaptive);
 }
 #endif
 
 AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                           Output output) {
+                                           Output output, bool adaptive) {
     if (info.frame.bitstream_version != 2 || info.programs.size() != 1)
         return {"unsupported AC-4 object presentation layout"};
     const auto& program = info.programs.front();
@@ -107,17 +107,28 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span
         return {"unsupported AC-4 object coding (requires one local audio substream)"};
     const auto& audio = group.audio.front();
     const bool ajoc = output == Output::ajoc_core || reconstructs(output);
-    if (ajoc && !audio.ajoc_static_downmix)
+    if (adaptive) {
+        if (!audio.ajoc || audio.ajoc_static_downmix)
+            return {"unsupported AC-4 coding (requires adaptive A-JOC downmix)"};
+        if (!audio.ajoc_downmix_dynamic_only)
+            return {"unsupported AC-4 A-JOC downmix assignment"};
+    } else if (ajoc && !audio.ajoc_static_downmix) {
         return {"unsupported AC-4 coding (requires static A-JOC downmix)"};
+    }
     if (!ajoc && !audio.dynamic_objects)
         return {"unsupported AC-4 object coding (requires direct dynamic objects)"};
     // Part 2 table 55 excludes the separately coded LFE from both limits.
     if (program.md_compat == 0 || (program.md_compat >= 4 && program.md_compat < 7))
         return {"invalid AC-4 object presentation compatibility level"};
-    if (ajoc && program.md_compat != 7 && audio.object_count - audio.lfe > (program.md_compat == 3 ? 17u : 15u))
-        return {"AC-4 A-JOC reconstructed objects exceed md_compat level"};
+    if (ajoc && program.md_compat != 7) {
+        constexpr unsigned tracks[]{0, 6, 8, 10};
+        if (adaptive && audio.ajoc_downmix_count - audio.lfe > tracks[*program.md_compat])
+            return {"AC-4 A-JOC downmix exceeds md_compat level"};
+        if (audio.object_count - audio.lfe > (program.md_compat == 3 ? 17u : 15u))
+            return {"AC-4 A-JOC reconstructed objects exceed md_compat level"};
+    }
     if (reconstructs(output)) {
-        if ((audio.lfe && output != Output::ajoc_wet) || !audio.ajoc_dynamic_only ||
+        if ((!adaptive && audio.lfe && output != Output::ajoc_wet) || !audio.ajoc_dynamic_only ||
             audio.object_count > max_ajoc_objects + audio.lfe)
             return {"unsupported AC-4 A-JOC reconstruction profile"};
         if (group.oamd_substream || audio.ajoc_oamd_extension)
@@ -159,29 +170,39 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     const auto metadata = bytes.subspan(audio_end, sub.byte_offset + sub.byte_count - audio_end);
     const auto n = spectrum.lines[0].size();
     Result result;
-#ifdef OOA_HAVE_AC4_AJOC
-    std::optional<AjocFrame> control;
-#endif
+    const auto interval = clock_.advance(frame);
     BitReader tail(payload);
-    try {
-        if (audio.ajoc) {
-            (void)tail.skip(spectrum.consumed_bits);
-            if (output == Output::ajoc_core) check_ajoc_header(tail, audio.object_count - audio.lfe);
+    if (audio.ajoc) (void)tail.skip(spectrum.consumed_bits);
 #ifdef OOA_HAVE_AC4_AJOC
-            else {
-                const bool independent = audio.independent_mask != 0;
-                if (start) matrix_ = {};
-                else if (independent) matrix_.reset_prediction();
-                // Part 2 §6.2.3.4 excludes the LFE from both matrices and
-                // dialogue flags, then restores it as the first OAMD signal.
-                const auto fullband = audio.object_count - audio.lfe;
-                control = read_ajoc_matrix(tail, fullband, matrix_, output == Output::ajoc_wet,
-                                           static_cast<unsigned>(n / 64));
-                result.decorrelators = control->layout.count;
-                dialogue_objects_ = dialogue_data(tail, independent, fullband, dialogue_objects_);
-            }
-#endif
+    const auto inputs = count - audio.lfe;
+    const bool independent = audio.independent_mask != 0;
+    std::optional<AjocFrame> control;
+    const bool adaptive = audio.ajoc && !audio.ajoc_static_downmix;
+    OamdSchedule downmix;
+    if (adaptive) {
+        try {
+            downmix = downmix_oamd_.decode_downmix(tail, count, independent, interval.samples,
+                                                    frame.iframe_global, audio.lfe);
+        } catch (std::string_view error) {
+            return {.error = error, .oamd_error = true};
         }
+    }
+#endif
+    try {
+        if (output == Output::ajoc_core) check_ajoc_header(tail, audio.object_count - audio.lfe);
+#ifdef OOA_HAVE_AC4_AJOC
+        if (reconstructs(output)) {
+            if (start) matrix_ = {};
+            else if (independent) matrix_.reset_prediction();
+            // Part 2 §6.2.3.4 excludes LFE from both matrices and dialogue
+            // flags, then restores it as the first OAMD signal.
+            const auto fullband = audio.object_count - audio.lfe;
+            control = read_ajoc_matrix(tail, fullband, matrix_, output == Output::ajoc_wet,
+                                       static_cast<unsigned>(n / 64), inputs);
+            result.decorrelators = control->layout.count;
+            dialogue_objects_ = dialogue_data(tail, independent, fullband, inputs, dialogue_objects_);
+        }
+#endif
         if (audio.channel_mode) {
             result.input = read_metadata(metadata, audio, group.content_classifier, static_cast<unsigned>(n),
                                          sub.size_present, config_);
@@ -194,7 +215,6 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     } catch (std::string_view error) {
         return {error};
     }
-    const auto interval = clock_.advance(frame);
     if (output == Output::bound) {
         const auto& oamd = info.substreams[*group.oamd_substream];
         try {
@@ -207,14 +227,14 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
 #ifdef OOA_HAVE_AC4_AJOC
     if (control) {
         try {
-            result.updates = oamd_.decode_upmix(tail, audio.object_count, audio.independent_mask != 0,
-                                                interval.samples, frame.iframe_global, audio.lfe);
+            result.updates = oamd_.decode_upmix(tail, audio.object_count, independent, interval.samples,
+                                                frame.iframe_global, audio.lfe, adaptive ? &downmix : nullptr);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }
         if (start) {
             if (qmf_) close_segment();
-            qmf_.emplace(audio.object_count - audio.lfe, audio.lfe, frame.frame_rate_index);
+            qmf_.emplace(audio.object_count - audio.lfe, audio.lfe, frame.frame_rate_index, inputs);
             lookahead_ = qmf_->lookahead();
         }
     }

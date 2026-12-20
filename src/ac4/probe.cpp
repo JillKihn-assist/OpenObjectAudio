@@ -287,7 +287,8 @@ class Directory {
             a.ajoc_static_downmix = read();
             if (!a.ajoc_static_downmix) {
                 downmix = read(4) + 1;
-                if (!read()) ajoc_assignment(downmix);
+                a.ajoc_downmix_dynamic_only = read();
+                if (!a.ajoc_downmix_dynamic_only) ajoc_assignment(downmix);
             }
             if (read()) { // Bounded OAMD common data (§6.2.8.1).
                 if (!read()) (void)read(5);

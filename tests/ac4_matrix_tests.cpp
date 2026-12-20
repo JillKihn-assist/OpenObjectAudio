@@ -38,6 +38,10 @@ void reject(std::string_view data, unsigned objects, AjocState& state, bool wet 
     CHECK(false);
 }
 
+bool zero_row(std::span<const AjocGains> row) {
+    return row.size() == 5 && std::ranges::all_of(row, [](const auto& gains) { return gains == AjocGains{}; });
+}
+
 void matrices() {
     // Sparse rows with two data points, followed by an inactive object.
     // All six dry books have different codewords. DF wraps twice at 51.
@@ -65,7 +69,7 @@ void matrices() {
         CHECK(b.matrix.dry[1][1][sb] == (sb < 14 ? 9 : 11) * step);
         CHECK(b.matrix.dry[1][0][sb] == 0);
     }
-    CHECK(a.matrix.dry[2] == AjocRow{} && b.matrix.dry[2] == AjocRow{});
+    CHECK(zero_row(a.matrix.dry[2]) && zero_row(b.matrix.dry[2]));
 
     // A sparse omission predicts zero gain, so a +10 fine DT on input 2
     // reaches the same level as F0 index 60 on an explicitly coded input.
@@ -116,7 +120,7 @@ void wet_matrices() {
         CHECK(b.pre[0][0][sb] == 370 * step * step);
         CHECK(b.pre[2][0][sb] == band * 10 * step * step);
     }
-    CHECK(a.pre[1] == AjocRow{} && b.pre[1] == AjocRow{});
+    CHECK(zero_row(a.pre[1]) && zero_row(b.pre[1]));
     CHECK(a.wet[2] == AjocGains{} && b.wet[8] == AjocGains{});
     (void)parse("011" "101" "110" "00" "0", 3, state, true);
     // Continue d2 from its omitted (zero) target after a zero-point AU.

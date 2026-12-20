@@ -41,9 +41,10 @@ public:
     static constexpr unsigned max_ajoc_objects = 17; // Full-band objects only.
     static constexpr unsigned object_lfe_first = UINT32_MAX - 1;
 #ifdef OOA_HAVE_AC4_AJOC
-    // Fullband upmix with in-band dynamic object updates. Wet is opt-in.
+    // Reconstructed signals with in-band updates. Select either static
+    // or adaptive downmix for the stream. Wet processing is independent.
     [[nodiscard]] Result decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                             bool allow_wet = false);
+                                             bool allow_wet = false, bool adaptive = false);
 #endif
     [[nodiscard]] std::vector<float> finish();
     [[nodiscard]] unsigned sample_rate() const noexcept { return rate_; }
@@ -58,7 +59,8 @@ private:
     static bool reconstructs(Output output) {
         return output == Output::ajoc_objects || output == Output::ajoc_wet;
     }
-    Result decode_part2(const Ac4Inspection& info, std::span<const std::uint8_t> bytes, Output output);
+    Result decode_part2(const Ac4Inspection& info, std::span<const std::uint8_t> bytes, Output output,
+                        bool adaptive = false);
     Result decode_audio(const Ac4Inspection& info, const Ac4Group& group,
                         std::span<const std::uint8_t> bytes, Output output);
     std::vector<Synthesis> transforms_;
@@ -67,6 +69,7 @@ private:
     OamdState oamd_;
     std::optional<Resampler> resampler_;
 #ifdef OOA_HAVE_AC4_AJOC
+    OamdState downmix_oamd_;
     AjocState matrix_;
     std::optional<AjocQmf> qmf_;
     unsigned dialogue_objects_{};
