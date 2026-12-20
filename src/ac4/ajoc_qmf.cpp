@@ -117,8 +117,8 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
         // Part 2 §§5.7.2.1–3, 6.2.3.4. The decoder puts the optional
         // LFE last in analysis order. Both dynamic-only outputs put it first.
         if (lfe) synthesize(0, downmix_.back());
-        // §§4.8.3.9, 4.8.7. Core shares the analysis and synthesis
-        // clocks with Full and bypasses all matrix processing.
+        // §§4.8.3.9, 4.8.7. Direct objects and adaptive Core
+        // share the Full clock and bypass all matrix processing.
         if (!current_.dry.rows) {
             for (unsigned ch = 0; ch < current_.dry.columns; ++ch) synthesize(ch + lfe, downmix_[ch]);
             continue;

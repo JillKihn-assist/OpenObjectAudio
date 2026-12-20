@@ -11,11 +11,11 @@
 
 namespace ooa::ac4 {
 
-// One SIMPLE downmix segment. The QMF and FIR share input
+// One SIMPLE object segment. The QMF and FIR share input
 // lookahead. Each nonempty result represents exactly one original AU.
 class AjocQmf {
 public:
-    // Without an upmix, synthesize the adaptive Core inputs directly.
+    // Direct objects and adaptive Core bypass the upmix.
     explicit AjocQmf(std::optional<unsigned> fullband_upmix, bool lfe = false,
                      unsigned index = 13, unsigned inputs = 5);
 

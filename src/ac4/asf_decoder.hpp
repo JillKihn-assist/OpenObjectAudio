@@ -34,8 +34,9 @@ public:
                                 bool multichannel = true, bool seven_channel = true);
     // Part 2, one direct dynamic object substream. channels() counts
     // object signals in element output order. channel_mode() is UINT32_MAX.
+    // Select the IMDCT or shared object QMF clock for the whole stream.
     [[nodiscard]] Result decode_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                        bool bind_oamd = false);
+                                        bool bind_oamd = false, bool direct_qmf = false);
     // Part 2 static downmix only. The 5.X output is channel-based.
     [[nodiscard]] Result decode_ajoc_core(const Ac4Inspection& info, std::span<const std::uint8_t> bytes);
     static constexpr unsigned max_ajoc_objects = 17; // Full-band objects only.
@@ -59,7 +60,10 @@ public:
     [[nodiscard]] unsigned channel_mode() const noexcept { return mode_; }
 
 private:
-    enum class Output { channels, signals, bound, ajoc_core, ajoc_objects, ajoc_wet };
+    enum class Output { channels, signals, bound, signals_qmf, bound_qmf, ajoc_core, ajoc_objects, ajoc_wet };
+    static bool binds_direct(Output output) {
+        return output == Output::bound || output == Output::bound_qmf;
+    }
     static bool reconstructs(Output output) {
         return output == Output::ajoc_objects || output == Output::ajoc_wet;
     }

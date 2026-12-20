@@ -79,7 +79,14 @@ AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const
 }
 
 AsfDecoder::Result AsfDecoder::decode_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                             bool bind_oamd) {
+                                             bool bind_oamd, bool direct_qmf) {
+    if (direct_qmf) {
+#ifdef OOA_HAVE_AC4_AJOC
+        return decode_part2(info, bytes, bind_oamd ? Output::bound_qmf : Output::signals_qmf);
+#else
+        return {"unsupported AC-4 direct object QMF output"};
+#endif
+    }
     return decode_part2(info, bytes, bind_oamd ? Output::bound : Output::signals);
 }
 
@@ -147,9 +154,9 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span
     // carry their own dependency flag.
     if (info.frame.iframe_global && (!audio.independent_mask || !program.independent))
         return {"conflicting AC-4 I-frame flags"};
-    if (output == Output::bound && !group.oamd_substream)
+    if (binds_direct(output) && !group.oamd_substream)
         return {.error = "unsupported AC-4 object binding without an OAMD substream", .oamd_error = true};
-    if (output == Output::bound && info.frame.iframe_global && !group.oamd_independent)
+    if (binds_direct(output) && info.frame.iframe_global && !group.oamd_independent)
         return {.error = "conflicting AC-4 OAMD I-frame flags", .oamd_error = true};
     return decode_audio(info, group, bytes, output);
 }
@@ -161,7 +168,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     const auto count = audio.ajoc ? audio.ajoc_downmix_count :
                        audio.channel_mode ? audio.channel_count : audio.object_count;
     const bool adaptive = audio.ajoc && !audio.ajoc_static_downmix;
-    const bool qmf_output = adaptive || reconstructs(output);
+    const bool qmf_output = adaptive || reconstructs(output) ||
+                            output == Output::signals_qmf || output == Output::bound_qmf;
     const auto mode = output == Output::ajoc_core && !adaptive ? (audio.lfe ? 4u : 3u) :
                       qmf_output && audio.lfe ? object_lfe_first : audio.channel_mode.value_or(UINT32_MAX);
     if (rate_ && (rate_ != frame.sample_rate || index_ != frame.frame_rate_index))
@@ -226,7 +234,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     } catch (std::string_view error) {
         return {error};
     }
-    if (output == Output::bound) {
+    if (binds_direct(output)) {
         const auto& oamd = info.substreams[*group.oamd_substream];
         try {
             result.updates = oamd_.decode(bytes.subspan(oamd.byte_offset, oamd.byte_count), count,
