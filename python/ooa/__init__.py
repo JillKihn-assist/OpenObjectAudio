@@ -69,6 +69,7 @@ DTS_NATIVE_ACE = 8192
 DTS_SELECT_EXPRESS_PRESENTATION = 16384
 DTS_SELECT_EXSS_PRESENTATION = 0x40000000  # ooa_dts_config only.
 DTS_EXSS_MIX_DRC_PERCENT = 0x20000000  # ooa_dts_config only.
+DTS_EXSS_MIX_RESAMPLE = 0x10000000  # ooa_dts_config only.
 DTS_NATIVE_XLL = 32768
 DTS_UHD_INDEX_LAST = 65536
 DTS_UHD_INDEX_COUNT = 131072
@@ -533,6 +534,10 @@ class Library:
         """Whether split Core frames can feed native HD objects and fixed heights."""
         return self._dts_capability(48, DTS_NATIVE_CORE)
 
+    def can_decode_dts_exss_mix_resample(self) -> bool:
+        """Whether the native ExSS mixer can combine 48 and 96 kHz assets."""
+        return self._dts_capability(49, DTS_NATIVE_CORE)
+
     def _dts_uhd_capability(self, minor: int, flag: int) -> bool:
         return self.abi >= (1, minor) and bool(self._capability(
             FEATURES.index("dts_uhd_objects"), required_flags=flag).supported)
@@ -705,6 +710,7 @@ class Library:
                 "dts_exss_core_span": self.can_decode_dts_exss_core_span(),
                 "dts_exss_core_alignment": self.can_decode_dts_exss_core_alignment(),
                 "dts_exss_core_spatial": self.can_decode_dts_exss_core_spatial(),
+                "dts_exss_mix_resample": self.can_decode_dts_exss_mix_resample(),
                 "dts_native_ace": self.can_decode_dts_native_ace(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
@@ -767,6 +773,7 @@ class Library:
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
                    ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
                    exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
+                   exss_mix_resample: bool = False,
                    uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
                    uhd_new_points: str = "strict", uhd_bed_order: str = "strict",
                    uhd_adjustments: Iterable[UhdAdjustment] | None = None):
@@ -787,13 +794,15 @@ class Library:
         split Core alignment for XLL, XXCH and multi-asset mixes (1.47).
         ABI 1.48 adds split Core spatial presentations, multiple ExSS
         substreams, per-asset compression and active XLL replacement sets.
+        ABI 1.49 adds opt-in 48/96 kHz ExSS mixing with exss_mix_resample.
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset,
                          ace_prediction=ace_prediction, ace_source_order=ace_source_order,
                          express_presentation=express_presentation, exss_presentation=exss_presentation,
-                         exss_mix_drc_percent=exss_mix_drc_percent, uhd_source_index=uhd_source_index,
+                         exss_mix_drc_percent=exss_mix_drc_percent, exss_mix_resample=exss_mix_resample,
+                         uhd_source_index=uhd_source_index,
                          uhd_scale=uhd_scale, uhd_presentation=uhd_presentation, uhd_new_points=uhd_new_points,
                          uhd_bed_order=uhd_bed_order, uhd_adjustments=uhd_adjustments)
 

@@ -51,6 +51,11 @@ static int read_stream(FILE* input, const ooa_api_v1* api, ooa_dts_reader* reade
             if (api->abi_minor >= 43 && metadata.profile == OOA_DTS_EXSS_MIX &&
                 metadata.written_size >= offsetof(ooa_dts_info, exss_asset_mask) + sizeof(metadata.exss_asset_mask))
                 printf("Mixed asset mask 0x%x\n", metadata.exss_asset_mask);
+            if (api->abi_minor >= 49 &&
+                metadata.written_size >= offsetof(ooa_dts_info, exss_mix_lookahead_samples) +
+                                         sizeof(metadata.exss_mix_lookahead_samples) &&
+                metadata.exss_mix_lookahead_samples)
+                printf("Mix filter lookahead %u output samples\n", metadata.exss_mix_lookahead_samples);
             if (api->abi_minor >= 44 && metadata.profile == OOA_DTS_EXSS_MIX &&
                 metadata.written_size >= offsetof(ooa_dts_info, exss_drc) + sizeof(metadata.exss_drc))
                 printf("Pre-mix DRC requested %u%%, assets 0x%x, Rev2 0x%x, custom 0x%x\n",
@@ -186,6 +191,8 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Requires libooa ABI 1.%u with native DTS Core\n", minor);
             return 1;
         }
+        if (cfg.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 && api.abi_minor >= 49)
+            cfg.required_flags |= OOA_DTS_EXSS_MIX_RESAMPLE;
     }
     if (cfg.presentation == OOA_DTS_NATIVE_EXPRESS_V1 || cfg.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1 ||
         cfg.presentation == OOA_DTS_NATIVE_XLL_V1) {

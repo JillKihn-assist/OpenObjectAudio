@@ -117,6 +117,7 @@ void usage() {
                  "--dts-native-express-stereo [--presentation N] selects the asset's embedded stereo pair.\n"
                  "For native DTS-HD readers, --presentation 0..7 selects an ExSS 0 programme.\n"
                  "--dts-native-mix --presentation N combines the programme's active assets using its mix metadata.\n"
+                 "With dts_exss_mix_resample, 48 and 96 kHz assets mix at the lowest active ID's sample rate.\n"
                  "--dts-mix-drc 0..100 requests pre-mix compression (default 100, limited by the programme).\n"
                  "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
@@ -489,8 +490,8 @@ const DtsHdProfile *describe_express(const fs::path &path, const ooa_api_v1 &api
     return preferred;
 }
 
-// Probe one programme using its own decoder state. A delayed XLL asset
-// can advance the demuxer, so give it a private cursor in a directory.
+// A mix or a delayed XLL asset can advance the demuxer while probing
+// the first output. Each such programme needs a private cursor.
 const DtsHdProfile *probe_dts_programme(const fs::path &path, const ooa_api_v1 &api, unsigned stream,
                                         DtsHdInput &hd, DtsHdUnit unit, std::optional<unsigned> id,
                                         const DtsXllStart &start, object &row) {
@@ -550,7 +551,9 @@ const DtsHdProfile *probe_dts_programme(const fs::path &path, const ooa_api_v1 &
             row["codec_supported"] = true;
             row["probe"] = unit.split_core ? "first_core_frame" :
                            first.delayed ? "first_lossless_access_unit" : "first_access_unit";
-            if (unit.split_core) row["exss_core_aus"] = first.dts.exss_core_aus;
+            if (unit.split_core) row["exss_core_aus"] = dts_group_aus(api, first.dts);
+            if (const auto lookahead = dts_mix_lookahead(api, first.dts))
+                row["exss_mix_lookahead_samples"] = *lookahead;
             row["channels"] = first.channels;
             row["sample_rate"] = first.sample_rate;
             if (options.xll_start.units) {
@@ -631,8 +634,7 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
                 entry["asset_mask"] = selected.asset_mask;
                 std::optional<DtsHdInput> cursor;
                 if (selected.split_core || selected.kind == DtsHdKind::pending_xll ||
-                    selected.kind == DtsHdKind::xll ||
-                    (selected.kind == DtsHdKind::mix && selected.buffered_xll)) {
+                    selected.kind == DtsHdKind::xll || selected.kind == DtsHdKind::mix) {
                     cursor.emplace(path, stream, id);
                     cursor->next();
                 }
@@ -964,6 +966,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_exss_mix", dts_hd_supported(api, native_mix)},
                      {"dts_exss_mix_drc", api.abi_minor >= 44 && dts_hd_supported(api, native_mix)},
                      {"dts_exss_mix_xll", api.abi_minor >= 45 && dts_hd_supported(api, native_mix)},
+                     {"dts_exss_mix_resample", dts_exss_mix_resample(api)},
                      {"dts_native_exss_mix_seek", dts_hd_seek_supported(api, false, native_mix)},
                      {"dts_native_exss_mix_binaural_seek", dts_hd_seek_supported(api, true, native_mix)},
                      {"dts_native_xll", dts_hd_supported(api, native_xll)},
@@ -1109,7 +1112,10 @@ class Consumer {
         read_dts_scene(api_, options_.input, epoch_, track, options_.dts,
                        [&](const ooa_frame *frame, const ooa_frame_info &info, object row) {
             if (!frames_) {
-                emit(*report_, dts_input(track, options_.dts, info.sample_rate, hd));
+                auto input = dts_input(track, options_.dts, info.sample_rate, hd);
+                if (const auto lookahead = row.if_contains("exss_mix_lookahead_samples"))
+                    input["exss_mix_lookahead_samples"] = *lookahead;
+                emit(*report_, std::move(input));
                 if (render_) configure_renderer(info.profile, info.sample_rate);
             }
             if (hd) {

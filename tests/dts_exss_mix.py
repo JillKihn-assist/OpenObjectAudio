@@ -15,7 +15,7 @@ from dts_express_container import mkv_entry, movie
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
-from fixtures.dts_embedded import asset, bits, multiplex, split
+from fixtures.dts_embedded import alignment_parts, asset, bits, multiplex, split
 from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
                               mix_au, stereo_mix, xll_parts)
 from fixtures.mix_resample import resample
@@ -78,7 +78,7 @@ class MixedAudio(unittest.TestCase):
         if reject:
             self.assertEqual(proc.returncode, 1, proc.stderr)
             self.assertFalse(dst.exists())
-            return
+            return proc.stderr
         self.assertEqual(proc.returncode, 0, proc.stderr)
         report, = rows(proc.stdout)
         data = dst.read_bytes()
@@ -100,6 +100,7 @@ class MixedAudio(unittest.TestCase):
         self.assertEqual(report['backend_profile'], 'native_exss_mix')
         # Voices on one clock keep the immediate, unconverted mix.
         self.assertEqual(report.get('exss_resampled', False), resampled)
+        self.assertEqual(report.get('exss_mix_lookahead_samples', 0), rate // 1200 if resampled else 0)
         self.assertEqual((report['presentation'], report['asset_index'], report['asset_mask']),
                          (index, (mask & -mask).bit_length() - 1, mask))
         self.assertEqual((report['sample_rate'], report['frames'], report['channels']),
@@ -738,14 +739,73 @@ class MixedAudio(unittest.TestCase):
         changed = [mix_au((self.cores[0], parts[0]), (None, Direct(61)), rates=(48000, 96000)),
                    mix_au((self.cores[1], stereo[0]), (None, Direct(61)))]
         self.decode(changed, '--presentation', '0', reject=True)
-        if args.cli:
-            # The C API reports no output delay, so it keeps rejecting the clock.
-            src, dst = self.root / 'resampled.dts', self.root / 'resampled.wav'
-            src.write_bytes(b''.join(mix_au((x, y), (None, Direct(61)), rates=(48000, 96000))
-                                     for x, y in zip(self.cores, parts)))
-            cmd = [args.cli, 'render', src, '--dts-native-mix', '--presentation', '0', '--target', '2.0',
-                   '--overwrite', '-o', dst]
-            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+
+    def test_resampled_core_groups(self):
+        # The Core windows close after 2, 1, 4 and 8 AUs. The last group
+        # is the largest, so its duration and DRC must come from the drain.
+        low = self.cores * 5
+        high = hd(self.root / 'ma-96000.dts', repeat=5).samples[:15]
+
+        def parts(source, periods, kind, rate):
+            offset = 0
+            for period in periods:
+                yield from alignment_parts(source[offset:offset + period], period, kind=kind, rate=rate, mix=True)
+                offset += period
+
+        first = tuple(parts(low, (2, 1, 4, 8), 19, 48000))
+        second = tuple(parts(high, (2, 1, 2, 2, 4, 4), 21, 96000))
+        # Decode each original, unsplit voice separately. The reference FIR
+        # sees the entire programme, including every primed interval.
+        a = self.source(low)
+        b = frames(self.decode(high, mode='xll-core')[1])
+        for primary, extra, main, aux, rate, other in (
+                (first, second, a, b, 48000, 96000), (second, first, b, a, 96000, 48000)):
+            ticks = 512 * rate // 48000
+            units = [mix_au(pair, (None, Direct(0 if i % 2 else 61)), rates=(rate, other),
+                            order=(i % 2, 1 - i % 2), drc=(103 if i == 0 else None, 139 if i == 14 else None))
+                     for i, pair in enumerate(zip(primary, extra))]
+            expected = []
+            for n, (u, v) in enumerate(zip(main, resample(aux, other, rate))):
+                i, t = divmod(n, ticks)
+                scale = drc_gain(-6) if not i else (1 - t / ticks if i % 2 else t / ticks)
+                send = drc_gain(3) if i == 14 else 1
+                expected.append(tuple(x * scale + y * send for x, y in zip(u, v)))
+            for skip, groups in ((0, 4), (1, 4), (2, 3), (6, 2), (7, 1), (14, 1)):
+                with self.subTest(primary=rate, preroll=skip):
+                    report = self.compare(units, expected[skip * ticks:], preroll=skip, rate=rate, ticks=ticks,
+                                          resampled=True, relative=1e-6)
+                    self.check_drc(report, 2 if skip else 3)
+                    self.check_xll(report, 2 if rate == 48000 else 1)
+                    if skip < 14:
+                        self.assertEqual((report['core_frames'], report['exss_core_max_aus']), (groups, 8))
+            self.decode(units[:-1], '--presentation', '0', reject=True)
+
+    def test_group_error_after_partial_preroll(self):
+        first = alignment_parts(hd(self.root / 'ma-stereo.dts').samples[:4], 4, mix=True)
+        second = alignment_parts(hd(self.root / 'ma-96000.dts', repeat=2).samples[:4], 4, rate=96000, mix=True)
+        units = [mix_au(pair, (None, Direct(scale)), rates=(48000, 96000))
+                 for pair, scale in zip(zip(first, second), (61, 62, 61, 61))]
+        # The mix error becomes visible at the last fragment. Its source
+        # starts after the primed fragment, at the first audible interval.
+        error = self.decode(units, '--presentation', '0', '--preroll', '1', reject=True)
+        self.assertEqual(error.strip(), f'byte {len(units[0])}: invalid_dts_mix_scale')
+
+    def test_resampled_core_recovery(self):
+        # One of the four intervals in the first group uses the compatible
+        # Core. Priming it consumes its filter history and hides its fallback.
+        low = hd(self.root / 'ma-stereo.dts', repeat=2).samples[:8]
+        high = (self.high_units() * 3)[:8]
+        main = self.source([split(low[0])[0]]) + frames(self.decode(low, mode='xll-core')[1])[512:]
+        extra = frames(self.decode(high, mode='xll')[1])
+        up = resample(main, 48000, 96000)
+        parts = alignment_parts(low, 4, buffered=True, mix=True)
+        units = [mix_au(pair, (None, Direct(61)), rates=(96000, 48000))
+                 for pair in zip(xll_parts(high, kind=17, buffered=False), parts)]
+        expected = [tuple(x + y for x, y in zip(a, b)) for a, b in zip(extra, up)]
+        for skip in (0, 1):
+            report = self.compare(units, expected[skip * 1024:], preroll=skip, rate=96000, ticks=1024,
+                                  resampled=True, relative=1e-6)
+            self.check_xll(report, 3, core=0 if skip else 2, counts=(1 - skip, 0, 0))
 
     def test_express(self):
         path = self.root / 'express.dts'

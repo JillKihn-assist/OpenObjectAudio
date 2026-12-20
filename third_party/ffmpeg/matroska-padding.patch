@@ -8,7 +8,31 @@
  
      /* WebM DASH Manifest live flag */
      int is_live;
-@@ -4147,6 +4148,26 @@
+@@ -3566,6 +3567,23 @@
+ 
+     matroska_convert_tags(s);
+ 
++    // Preserve the original delay for presentations whose decoded clock
++    // differs from SamplingFrequency. Set zero too, after importing tags.
++    if (matroska->ooa_export_block_padding) {
++        MatroskaTrack *tracks = matroska->tracks.elem;
++        for (i = 0; i < matroska->tracks.nb_elem; i++) {
++            AVStream *st = tracks[i].stream;
++            if (!st || st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
++                continue;
++            if (tracks[i].codec_delay > INT64_MAX)
++                return AVERROR_INVALIDDATA;
++            res = av_dict_set_int(&st->metadata, "ooa_codec_delay_ns",
++                                  tracks[i].codec_delay, 0);
++            if (res < 0)
++                return res;
++        }
++    }
++
+     res = matroska_parse_dovi_streams(s);
+     if (res < 0)
+         return res;
+@@ -4147,6 +4165,26 @@
      }
  
      return 0;
@@ -35,7 +59,7 @@
  }
  
  static int matroska_parse_frame(MatroskaDemuxContext *matroska,
-@@ -4230,7 +4251,14 @@
+@@ -4230,7 +4268,14 @@
          }
      }
  
@@ -51,18 +75,17 @@
          uint8_t *side_data = av_packet_new_side_data(pkt,
                                                       AV_PKT_DATA_SKIP_SAMPLES,
                                                       10);
-@@ -5032,12 +5060,27 @@
-     .read_close     = matroska_read_close,
+@@ -5033,11 +5078,26 @@
  };
  #endif
-+
+ 
 +static const AVOption matroska_options[] = {
-+    { "ooa_export_block_padding", "Export original Block DiscardPadding in signed nanoseconds",
++    { "ooa_export_block_padding", "Export track CodecDelay and Block DiscardPadding in nanoseconds",
 +      offsetof(MatroskaDemuxContext, ooa_export_block_padding), AV_OPT_TYPE_BOOL,
 +      { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
 +    { NULL },
 +};
- 
++
 +static const AVClass matroska_class = {
 +    .class_name = "Matroska demuxer",
 +    .item_name  = av_default_item_name,

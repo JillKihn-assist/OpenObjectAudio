@@ -7,6 +7,7 @@ extern "C" {
 #include <ooa/eac3_stream_framer.hpp>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <memory>
 #include <span>
@@ -40,7 +41,7 @@ struct PacketSamples {
 struct PacketCodec {
     const char *name;
     bool (*supports)(const AVCodecParameters &);
-    int64_t (*sample_count)(const AVPacket &, int sample_rate, unsigned frames_per_au);
+    std::function<int64_t(const AVPacket &, int sample_rate, unsigned frames_per_au)> sample_count;
     bool ignore_editlist{};
 };
 
@@ -61,6 +62,7 @@ class InputFile {
     bool raw() const;
     bool mov() const;
     bool matroska() const;
+    int64_t codec_delay_ns() const;
 
   private:
     struct PendingPacket {

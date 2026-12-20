@@ -318,12 +318,18 @@ struct Pending {
 };
 } // namespace
 
+struct ExssMixDecoder::Group {
+    std::vector<Pending> intervals;
+    unsigned aus{}, bytes{}, samples{};
+};
+
 struct ExssMixDecoder::State {
     unsigned mask{}, rate{};
     std::vector<Voice> voices;
     std::optional<Channels> outputs;
-    bool failed{}, resampling{}, waiting{};
-    std::optional<Pending> held;
+    bool failed{}, resampling{};
+    Group held;
+    unsigned delivered{}, fallbacks{};
     CoreGroup group;
 
     void select(const DtsHdFrame& hd, unsigned selected) {
@@ -509,9 +515,14 @@ ExssMixDecoder::ExssMixDecoder(const ExssMixDecoder& other)
 void ExssMixDecoder::reset() noexcept {
     state_.reset();
     selection_ = {selection_.presentation};
+    clear_reports();
+}
+
+void ExssMixDecoder::clear_reports() noexcept {
     report_ = {report_.requested_percent};
     xll_ = {};
     all_muted_ = all_faded_ = false;
+    if (state_) state_->delivered = state_->fallbacks = 0;
 }
 
 unsigned ExssMixDecoder::asset_mask() const noexcept { return state_ ? state_->mask : 0; }
@@ -519,10 +530,10 @@ unsigned ExssMixDecoder::asset_mask() const noexcept { return state_ ? state_->m
 unsigned ExssMixDecoder::pending_core_aus(bool include_preroll) const noexcept {
     return state_ ? state_->group.pending(include_preroll) : 0;
 }
-unsigned ExssMixDecoder::exss_core_aus() const noexcept { return state_ ? state_->group.delivered() : 0; }
+unsigned ExssMixDecoder::exss_core_aus() const noexcept { return state_ ? state_->delivered : 0; }
 
 unsigned ExssMixDecoder::grouped_fallback_aus() const noexcept {
-    return state_ ? state_->group.fallbacks() : 0;
+    return state_ ? state_->fallbacks : 0;
 }
 
 bool ExssMixDecoder::missing_xll() const noexcept {
@@ -535,22 +546,41 @@ bool ExssMixDecoder::missing_xll() const noexcept {
     });
 }
 
-void ExssMixDecoder::deliver(const MixDrcReport& drc, const MixXllReport& xll) noexcept {
-    report_.asset_mask |= drc.asset_mask;
-    report_.rev2_mask |= drc.rev2_mask;
-    report_.custom_mask |= drc.custom_mask;
-    xll_.asset_mask |= xll.asset_mask;
-    xll_.core_mask |= xll.core_mask;
-    xll_.muted_mask |= xll.muted_mask;
-    xll_.fade_in_mask |= xll.fade_in_mask;
-    // Asset masks describe occurrences. A whole-frame mute or fade
-    // requires every interval, including intervals of shorter voices.
-    const auto mask = state_->mask;
-    all_muted_ &= xll.muted_mask == mask;
-    all_faded_ &= xll.fade_in_mask == mask;
+DtsPcmResult ExssMixDecoder::deliver(Group& ready) {
+    DtsPcmResult output;
+    for (auto& interval : ready.intervals) {
+        auto pcm = state_->mix(interval);
+        if (interval.preroll) continue;
+        if (!output) output = std::move(pcm);
+        else CoreGroup::append(output, pcm);
+    }
+    if (!output) return {};
+
+    // Publish only the delivered intervals. The incoming group may have
+    // a different size, DRC curve or XLL recovery state.
+    if (ready.intervals.size() > 1) state_->delivered = ready.aus;
+    all_muted_ = all_faded_ = true;
+    for (const auto& interval : ready.intervals) {
+        if (interval.preroll) continue;
+        const auto& drc = interval.drc;
+        const auto& xll = interval.xll;
+        report_.asset_mask |= drc.asset_mask;
+        report_.rev2_mask |= drc.rev2_mask;
+        report_.custom_mask |= drc.custom_mask;
+        xll_.asset_mask |= xll.asset_mask;
+        xll_.core_mask |= xll.core_mask;
+        xll_.muted_mask |= xll.muted_mask;
+        xll_.fade_in_mask |= xll.fade_in_mask;
+        state_->fallbacks += xll.core_mask != 0;
+        // Whole-frame mute and fade require every interval of every voice.
+        all_muted_ &= xll.muted_mask == state_->mask;
+        all_faded_ &= xll.fade_in_mask == state_->mask;
+    }
+    return output;
 }
 
 DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
+    clear_reports();
     if (!state_) state_ = std::make_unique<State>();
     if (state_->failed) return {.error = "DTS mix decoder requires reset", .failure = DtsDecodeFailure::backend};
     state_->failed = true;
@@ -558,68 +588,68 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = DtsDecodeFailure::framing, .error_offset = unit.byte_offset};
-    report_ = {report_.requested_percent};
-    xll_ = {};
     state_->select(unit.hd, *selection_.presentation);
-    all_muted_ = all_faded_ = true;
-    state_->waiting = false;
     auto& state = *state_;
-    auto result = state.group.decode(unit, bytes, state.mask, preroll, [&](auto& part, Bytes packet, bool prime) {
-        Pending next;
-        auto pcm = state.prepare(part, packet, prime, resample_, report_.requested_percent, next);
-        if (!pcm) return pcm;
-        if (!state.resampling) {
-            // Voices on the output clock mix without delay.
-            pcm = state.mix(next);
-            if (!prime) deliver(next.drc, next.xll);
-            return pcm;
-        }
-        // A resampled voice needs the following AU before its last
-        // samples are known. Grouped Core replay cannot hold an interval.
-        if (state.group.pending()) throw "unsupported_dts_mix_resampled_core_group"sv;
-        auto ready = std::exchange(state.held, std::move(next));
-        if (ready) {
-            pcm = state.mix(*ready);
-            if (!ready->preroll) {
-                deliver(ready->drc, ready->xll);
-                return pcm;
+    Group next;
+    auto result = state.group.replay(unit, bytes, state.mask, preroll,
+        [&](auto& part, Bytes packet, bool prime, DtsPcmResult& status) {
+            auto& interval = next.intervals.emplace_back();
+            status = state.prepare(part, packet, prime, resample_, report_.requested_percent, interval);
+            if (!status) return false;
+            if (!prime) {
+                ++next.aus;
+                next.bytes += static_cast<unsigned>(packet.size());
+                next.samples += interval.output.frames;
             }
-        }
-        state.waiting = true;
-        return DtsPcmResult{};
-    });
-    if (result || (result.error.empty() && (state.group.pending() || state.waiting))) {
-        selection_.asset_id = std::countr_zero(state.mask);
-        state.failed = false;
+            return true;
+        });
+    if (!state.group.pending()) {
+        if (!result) return result;
+        // All voices have advanced by a complete group. A resampled
+        // voice now has the future samples needed by the preceding one.
+        if (state.resampling) std::swap(next, state.held);
+        result = deliver(next);
     }
+    selection_.asset_id = std::countr_zero(state.mask);
+    state.failed = false;
     return result;
 } catch (std::string_view error) {
     return packet_failure(error);
 }
 
 DtsPcmResult ExssMixDecoder::finish() try {
-    if (!state_ || state_->failed || !state_->held) return {};
+    clear_reports();
+    if (!state_ || state_->failed) return {};
     auto& state = *state_;
+    if (state.group.pending()) {
+        state.failed = true;
+        return packet_failure("truncated_dts_exss_core");
+    }
+    if (!holding()) return {};
     state.failed = true;
-    report_ = {report_.requested_percent};
-    xll_ = {};
-    all_muted_ = all_faded_ = true;
-    // The end of the programme pads every resampled voice with silence.
     for (auto& voice : state.voices)
         if (voice.resampler) voice.resampler->end();
-    auto ready = std::move(*state.held);
-    state.held.reset();
-    auto pcm = state.mix(ready);
+    auto ready = std::exchange(state.held, {});
+    auto pcm = deliver(ready);
     state.failed = false;
-    if (ready.preroll) return {};
-    deliver(ready.drc, ready.xll);
     return pcm;
 } catch (std::string_view error) {
     return packet_failure(error);
 }
 
-bool ExssMixDecoder::holding() const noexcept { return state_ && state_->held; }
+bool ExssMixDecoder::holding() const noexcept { return state_ && !state_->held.intervals.empty(); }
+
+unsigned ExssMixDecoder::held_aus() const noexcept { return state_ ? state_->held.aus : 0; }
+
+unsigned ExssMixDecoder::held_bytes() const noexcept { return state_ ? state_->held.bytes : 0; }
+
+unsigned ExssMixDecoder::held_samples() const noexcept { return state_ ? state_->held.samples : 0; }
 
 bool ExssMixDecoder::resampling() const noexcept { return state_ && state_->resampling; }
+
+unsigned ExssMixDecoder::lookahead_samples() const noexcept {
+    if (!resampling()) return 0;
+    return state_->rate == 96000 ? MixResampler::half_taps : MixResampler::half_taps / 2;
+}
 
 } // namespace ooa::dts

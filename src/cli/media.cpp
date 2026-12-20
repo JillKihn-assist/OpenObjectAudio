@@ -45,21 +45,24 @@ int read_packet(AVFormatContext *input, AVPacket *packet) {
     return status;
 }
 
-int64_t block_padding_ns(const AVPacket &packet) {
-    size_t size = 0;
-    const auto *data = av_packet_get_side_data(&packet, AV_PKT_DATA_STRINGS_METADATA, &size);
-    if (!data) return 0;
-    Dictionary fields;
-    av_check(av_packet_unpack_dictionary(data, size, &fields.entries), "read Matroska Block metadata");
-    const auto *field = av_dict_get(fields.entries, "ooa_discard_padding_ns", nullptr, 0);
+int64_t matroska_ns(const AVDictionary *metadata, const char *key) {
+    const auto *field = av_dict_get(metadata, key, nullptr, 0);
     if (!field) return 0;
     const std::string_view value(field->value);
     int64_t ns;
     const auto end = value.data() + value.size();
     const auto parsed = std::from_chars(value.data(), end, ns);
     if (parsed.ec != std::errc{} || parsed.ptr != end)
-        throw std::runtime_error("invalid Matroska DiscardPadding");
+        throw std::runtime_error(std::string("invalid Matroska timing field ") + key);
     return ns;
+}
+int64_t block_padding_ns(const AVPacket &packet) {
+    size_t size = 0;
+    const auto *data = av_packet_get_side_data(&packet, AV_PKT_DATA_STRINGS_METADATA, &size);
+    if (!data) return 0;
+    Dictionary fields;
+    av_check(av_packet_unpack_dictionary(data, size, &fields.entries), "read Matroska Block metadata");
+    return matroska_ns(fields.entries, "ooa_discard_padding_ns");
 }
 }
 void av_check(int code, const char *operation) {
@@ -84,6 +87,9 @@ bool InputFile::mov() const {
 }
 bool InputFile::matroska() const {
     return is_matroska(*context_);
+}
+int64_t InputFile::codec_delay_ns() const {
+    return matroska_ns(stream().metadata, "ooa_codec_delay_ns");
 }
 
 InputContext open_input(const fs::path &path, bool ignore_editlist) {

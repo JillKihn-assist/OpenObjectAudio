@@ -33,29 +33,44 @@ public:
     // mask == 0 denotes the single asset already selected by the caller.
     template<class Decode>
     DtsPcmResult decode(DtsAccessUnitResult& unit, Bytes bytes, unsigned mask, bool preroll, Decode interval) {
-        if (!collect(unit, bytes, mask, preroll)) return {};
-        if (packets_.empty()) return interval(unit, bytes, preroll);
-        DtsPcmResult output;
-        delivered_ = pending(false);
         fallbacks_ = 0;
+        return replay(unit, bytes, mask, preroll, [&](auto& part, Bytes packet, bool prime, DtsPcmResult& output) {
+            auto pcm = interval(part, packet, prime);
+            if (!pcm) {
+                output = std::move(pcm);
+                return false;
+            }
+            if (prime && !preroll) return true;
+            fallbacks_ += pcm.compatibility_fallback;
+            if (!output || preroll) output = std::move(pcm);
+            else append(output, pcm);
+            return true;
+        });
+    }
+
+    // Replay only after the last fragment arrives. A mixer can prepare all
+    // intervals here and defer their PCM until its filter has enough input.
+    template<class Visit>
+    DtsPcmResult replay(DtsAccessUnitResult& unit, Bytes bytes, unsigned mask, bool preroll, Visit interval) {
+        if (!collect(unit, bytes, mask, preroll)) return {};
+        DtsPcmResult output;
+        if (packets_.empty()) {
+            interval(unit, bytes, preroll, output);
+            return output;
+        }
+        delivered_ = pending(false);
         try {
             for (index_ = 0; index_ < packets_.size(); ++index_) {
                 auto& packet = packets_[index_];
                 // Only an external primary can accompany the split assets.
                 auto& frame = packet.unit.core;
                 if (packet.unit.has_core()) frame.bytes = Bytes(packet.bytes).first(frame.frame_bytes);
-                auto pcm = interval(packet.unit, packet.bytes, index_ < primed_);
-                if (!pcm) {
+                if (!interval(packet.unit, packet.bytes, index_ < primed_, output)) {
                     // A physical AU's local offset cannot be applied to
                     // the group origin, especially after partial preroll.
-                    pcm.error_offset = 0;
-                    output = std::move(pcm);
+                    output.error_offset = 0;
                     break;
                 }
-                if (index_ < primed_ && !preroll) continue;
-                fallbacks_ += pcm.compatibility_fallback;
-                if (!output || preroll) output = std::move(pcm);
-                else append(output, pcm);
             }
         } catch (std::string_view error) {
             // After collection, failures refer to the assembled group.
@@ -71,10 +86,10 @@ public:
     // Bind the interval before checking extension clocks or selecting a
     // residual reference. Decode the entire predictor window exactly once.
     CoreBands slice(DtsAccessUnitResult& unit, CoreSubbands& decoder);
+    static void append(DtsPcmResult& output, const DtsPcmResult& part);
 
 private:
     bool collect(const DtsAccessUnitResult& unit, Bytes bytes, unsigned mask, bool preroll);
-    static void append(DtsPcmResult& output, const DtsPcmResult& part);
     std::vector<CoreSpan> spans_;
     std::vector<Packet> packets_;
     std::vector<Window> windows_;

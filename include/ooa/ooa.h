@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 48u
+#define OOA_ABI_MINOR 49u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1599,6 +1599,11 @@ typedef struct {
    Check abi_minor >= 44 and the native Core decoder capability.
    Capability queries keep the OOA_LAYOUT_MIX_SMOOTHING meaning. */
 #define OOA_DTS_EXSS_MIX_DRC_PERCENT UINT32_C(0x20000000)
+/* ABI 1.49. Reader configuration only. Allow 48/96 kHz ExSS assets
+   sharing a frame duration to mix at the lowest active asset ID's rate.
+   Requires OOA_DTS_NATIVE_EXSS_MIX_V1 and OOA_DTS_SELECT_EXSS_PRESENTATION.
+   Check abi_minor >= 49 and OOA_DTS_NATIVE_CORE before opting in. */
+#define OOA_DTS_EXSS_MIX_RESAMPLE UINT32_C(0x10000000)
 /* One adjustment per distinct object ID (0..223). All values are finite.
    gain_db in [-200,12], with -200 denoting mute. Deltas in [-180,180]
    degrees, positive left and up. At each active occurrence, a request
@@ -1816,6 +1821,10 @@ typedef struct {
        1..8 excludes preroll. Zero for paths without grouped Core delivery.
        access_unit_bytes spans the group, including its ExSS headers. */
     uint32_t exss_core_aus;
+    /* ABI 1.49. FIR lookahead in output samples (40 at 48 kHz, 80 at
+       96 kHz), zero without conversion. Already compensated in the PCM
+       timeline. Check abi_minor and written_size before reading. */
+    uint32_t exss_mix_lookahead_samples;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.
@@ -2022,6 +2031,11 @@ typedef struct {
        The static flag refers to the first regular AU, residual use and
        position masks cover all regular intervals. A changing fold method
        reports OOA_DTS_FOLD_MIXED.
+       With OOA_DTS_EXSS_MIX_RESAMPLE, a mixed-rate programme holds
+       one complete group for lookahead (a single AU without splits).
+       The next complete group releases it. Finish emits the last group.
+       Source byte positions, AU counts and samples describe the released
+       group. Equal-rate programmes retain immediate delivery.
        Call finish until OOA_END. Reset after a stream error or discontinuity.
        Delivered frames survive reset and destruction. dts_frame_info returns
        OOA_NOT_FOUND on frames produced by other sources. */

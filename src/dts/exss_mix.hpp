@@ -18,8 +18,8 @@ struct MixXllReport {
 // synthesis and coefficient history, keyed by ID rather than wire order.
 //
 // With resample set, a supplementary voice at 48 or 96 kHz joins a primary
-// at the other rate. Output then lags input by one AU: decode() returns an
-// empty success while it holds the first AU, and finish() drains the last.
+// at the other rate. Output then waits for the next complete Core group
+// (one AU for unsplit audio). finish() drains the last complete group.
 class ExssMixDecoder {
 public:
     explicit ExssMixDecoder(unsigned presentation, unsigned drc_percent = 100, bool resample = false);
@@ -28,8 +28,14 @@ public:
     void reset() noexcept;
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> au, bool preroll = false);
     [[nodiscard]] DtsPcmResult finish();
+    // A held group can consist entirely of preroll. Its counts include
+    // only audible intervals, on the source byte and primary sample clocks.
     bool holding() const noexcept;
+    unsigned held_aus() const noexcept;
+    unsigned held_bytes() const noexcept;
+    unsigned held_samples() const noexcept;
     bool resampling() const noexcept;
+    unsigned lookahead_samples() const noexcept; // FIR support on the primary clock.
     const ExssSelection& selection() const noexcept { return selection_; }
     unsigned asset_mask() const noexcept;
     unsigned pending_core_aus(bool include_preroll = true) const noexcept;
@@ -43,12 +49,14 @@ public:
 
 private:
     struct State;
+    struct Group;
     ExssSelection selection_;
     MixDrcReport report_;
     MixXllReport xll_;
     bool all_muted_{}, all_faded_{}, resample_{};
     std::unique_ptr<State> state_;
-    void deliver(const MixDrcReport& drc, const MixXllReport& xll) noexcept;
+    void clear_reports() noexcept;
+    DtsPcmResult deliver(Group& ready);
 };
 
 } // namespace ooa::dts

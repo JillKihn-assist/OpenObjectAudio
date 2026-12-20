@@ -324,7 +324,7 @@ OOA_LAYOUT(ooa_dts_info,
     OOA_FIELD_END(uhd_objects), OOA_FIELD_END(uhd_static_metadata), OOA_FIELD_END(uhd_pbr),
     OOA_FIELD_END(core_padding_samples), OOA_FIELD_END(reserved_after_padding), OOA_FIELD_END(exss),
     OOA_FIELD_END(exss_asset_mask), OOA_FIELD_END(exss_drc), OOA_FIELD_END(exss_xll),
-    OOA_FIELD_END(exss_core_aus))
+    OOA_FIELD_END(exss_core_aus), OOA_FIELD_END(exss_mix_lookahead_samples))
 OOA_LAYOUT(ooa_truehd_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(presentation), OOA_FIELD_END(layout),
     OOA_FIELD_END(epoch), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Iterator
 
-from . import (ACCESS_UNIT, BYTE_STREAM, DTS_EXSS_MIX_DRC_PERCENT, DTS_HD_EXPANDED_SOURCES,
+from . import (ACCESS_UNIT, BYTE_STREAM, DTS_EXSS_MIX_DRC_PERCENT, DTS_EXSS_MIX_RESAMPLE, DTS_HD_EXPANDED_SOURCES,
                DTS_SELECT_EXPRESS_PRESENTATION, DTS_SELECT_EXSS_PRESENTATION, DTS_SELECT_UHD_PRESENTATION,
                DTS_UHD_BED_MASK_ORDER, DTS_UHD_NEW_POINTS, DTS_UHD_SCALES, DTS_UHD_SOURCE_INDICES,
                END, F64, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
@@ -118,7 +118,7 @@ class Info(C.Structure):
                              ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct),
                              ("core_padding_samples", U32), ("reserved_after_padding", U32), ("exss", ExssSelection),
                              ("exss_asset_mask", U32), ("exss_drc", ExssDrcStruct), ("exss_xll", ExssXllStruct),
-                             ("exss_core_aus", U32)]
+                             ("exss_core_aus", U32), ("exss_mix_lookahead_samples", U32)]
 
 
 class AceInfo(C.Structure):
@@ -295,6 +295,7 @@ class DtsInfo:
     exss_drc: DtsExssDrc | None = None
     exss_xll: DtsExssXll | None = None
     exss_core_aus: int = 0  # Physical AUs in an embedded Core frame. Zero when absent or unavailable.
+    exss_mix_lookahead_samples: int = 0  # Filter lookahead at the output rate, already time-aligned.
 
 
 def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
@@ -407,6 +408,7 @@ class DtsFrame(NativeFrame):
         exss = info.exss if _has_field(info, "exss") and info.exss.present else None
         # The mask occupies ABI 1.42 tail padding on 64-bit hosts.
         asset_mask = drc = xll = None
+        lookahead = 0
         if profile == "exss_mix":
             if self.library.abi >= (1, 43) and _has_field(info, "exss_asset_mask"):
                 asset_mask = info.exss_asset_mask
@@ -416,6 +418,9 @@ class DtsFrame(NativeFrame):
             if self.library.abi >= (1, 45) and _has_field(info, "exss_xll"):
                 states = info.exss_xll
                 xll = DtsExssXll(states.asset_mask, states.core_mask, states.muted_mask, states.fade_in_mask)
+            # On 64-bit hosts this field occupies ABI 1.48 tail padding.
+            if self.library.abi >= (1, 49) and _has_field(info, "exss_mix_lookahead_samples"):
+                lookahead = info.exss_mix_lookahead_samples
         return DtsInfo(profile, bool(info.compatibility_fallback), bool(info.standard_heights), info.access_unit_bytes,
                        available, active, fold, declarations, position_ids, static_fields, core_residual,
                        bool(flags & HD_XLL_MUTED), bool(flags & HD_XLL_FADE_IN), scale_mode, scale_mask, scale_codes,
@@ -428,7 +433,8 @@ class DtsFrame(NativeFrame):
                        exss_presentation=exss.presentation if exss is not None else None,
                        exss_asset=exss.asset if exss is not None else None, exss_asset_mask=asset_mask,
                        exss_drc=drc, exss_xll=xll, exss_core_aus=info.exss_core_aus
-                       if self.library.abi >= (1, 46) and _has_field(info, "exss_core_aus") else 0)
+                       if self.library.abi >= (1, 46) and _has_field(info, "exss_core_aus") else 0,
+                       exss_mix_lookahead_samples=lookahead)
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -542,6 +548,11 @@ class DtsReader:
     Positions are updated at each physical interval. On a chain of ExSS
     substreams, select the highest directory's presentation. Asset masks
     use bit 8 * substream + local ID.
+    ABI 1.49 accepts exss_mix_resample=True for native_exss_mix_v1. When
+    48 and 96 kHz assets mix, the lowest active ID sets the output rate.
+    Each frame waits for the next complete group. Drain the last frame
+    with finish() or decode(). The filter lookahead in DtsInfo is already
+    accounted for in the delivered timeline.
     ABI 1.18 reports native ADPCM/high-frequency VQ and clone support separately.
     native_96_24_v1 (ABI 1.19) requires X96 and delivers 88.2 or 96 kHz.
     native_es_v1 (ABI 1.19) requires XCh and delivers a separate back centre.
@@ -568,6 +579,7 @@ class DtsReader:
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
                  ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
                  exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
+                 exss_mix_resample: bool = False,
                  uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
                  uhd_new_points: str = "strict", uhd_bed_order: str = "strict",
                  uhd_adjustments: Iterable[UhdAdjustment] | None = None):
@@ -602,6 +614,12 @@ class DtsReader:
                 raise ValueError("exss_mix_drc_percent must be in 0..100")
             config.required_flags |= DTS_EXSS_MIX_DRC_PERCENT
             config.exss_mix_drc_percent = exss_mix_drc_percent
+        if not isinstance(exss_mix_resample, bool):
+            raise TypeError("exss_mix_resample must be a boolean")
+        if exss_mix_resample:
+            if presentation != "native_exss_mix_v1":
+                raise ValueError("exss_mix_resample requires presentation='native_exss_mix_v1'")
+            config.required_flags |= DTS_EXSS_MIX_RESAMPLE
         if uhd_presentation is not None:
             if presentation != "uhd_objects":
                 raise ValueError("uhd_presentation requires presentation='uhd_objects'")
@@ -692,7 +710,10 @@ class DtsReader:
             if not library.can_decode_dts_native_ace():
                 raise CapabilityError(presentation)
         elif presentation == "native_exss_mix_v1":
-            if exss_mix_drc_percent is None:
+            if exss_mix_resample:
+                if not library.can_decode_dts_exss_mix_resample():
+                    raise CapabilityError("dts_exss_mix_resample")
+            elif exss_mix_drc_percent is None:
                 if not library.can_decode_dts_native_exss_mix():
                     raise CapabilityError(presentation)
             elif not library.can_set_dts_exss_mix_drc():

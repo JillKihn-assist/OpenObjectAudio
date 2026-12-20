@@ -35,6 +35,7 @@ from dts_hd_mp4_cli import hd
 from fixtures import dts_embedded
 from fixtures.dts_lbr_downmix import stereo_pairs
 from fixtures.dts_mix import Direct, Matrix, delayed_mix, drc_mix, mix_au, stereo_mix, xll_parts
+from fixtures.mix_resample import resample
 
 TESTS = Path(__file__).resolve().parent
 # The optional native DTS decoders an SDK was configured with, by capability report key.
@@ -428,6 +429,28 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(self.library.capability_report()["dts_exss_mix_xll"], enabled)
         with patch.object(self.library, "abi", (1, 44)):
             self.assertFalse(self.library.can_decode_dts_exss_mix_xll())
+
+    def test_dts_exss_mix_resample_capability_and_options(self):
+        if self.library.abi < (1, 49) and not hasattr(self.library, "can_decode_dts_exss_mix_resample"):
+            self.skipTest("installed Python package predates mixed-rate ExSS")
+        options = dict(presentation="native_exss_mix_v1", exss_presentation=0)
+        enabled = self.library.can_decode_dts_exss_mix_resample()
+        self.assertEqual(enabled, self.library.abi >= (1, 49) and self.library.can_decode_dts_native_core())
+        self.assertEqual(self.library.capability_report()["dts_exss_mix_resample"], enabled)
+        for value in (None, 0, 1, "false"):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                self.library.dts_reader(**options, exss_mix_resample=value)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="native_core_v1", exss_presentation=0, exss_mix_resample=True)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="native_exss_mix_v1", exss_mix_resample=True)
+        with patch.object(self.library, "abi", (1, 48) if enabled else self.library.abi):
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(**options, exss_mix_resample=True)
+            self.assertEqual(missing.exception.feature, "dts_exss_mix_resample")
+            if self.library.can_decode_dts_native_exss_mix():
+                with self.library.dts_reader(**options) as reader:
+                    self.assertIs(reader.finish(), ooa.END)
 
     def test_dts_express_selection_capability_and_options(self):
         if self.library.abi < (1, 24) and not hasattr(self.library, "can_select_dts_express_presentation"):
@@ -2339,6 +2362,175 @@ class DtsReaderTests(unittest.TestCase):
             diagnostic = caught.exception.diagnostic
             self.assertEqual(caught.exception.status_name, "unsupported")
             self.assertEqual((diagnostic["access_unit"], diagnostic["byte"]), (0, 123))
+
+    def mixed_rate_assets(self):
+        if not self.native_core or self.library.abi < (1, 49):
+            self.skipTest("requires mixed-rate ExSS")
+        cores = [self.core[i:i + 192] for i in range(0, len(self.core), 192)]
+        high = self.xll["96"]
+        size = len(high) // 3
+        return cores, xll_parts([high[i:i + size] for i in range(0, len(high), size)], kind=17, buffered=False)
+
+    def test_exss_mix_resampled_pcm_and_drain(self):
+        cores, parts = self.mixed_rate_assets()
+        with self.library.dts_reader(presentation="native_core_v1") as reader:
+            low = concatenate(s for _, _, s in self.collect_dts(reader.decode([self.core])))
+        with self.library.dts_reader(presentation="native_xll_v1") as reader:
+            high = concatenate(s for _, _, s in self.collect_dts(reader.decode([self.xll["96"]])))
+        options = dict(presentation="native_exss_mix_v1", exss_presentation=0, exss_mix_resample=True,
+                       exss_mix_drc_percent=50, start_sample=-57, source_byte_offset=123)
+        for rates, voices, main, extra, ticks, lead in (
+                ((48000, 96000), (cores, parts), low, high, 512, 40),
+                ((96000, 48000), (parts, cores), high, low, 1024, 80)):
+            # Alternate wire order. Apply DRC to the primary, secondary and both in turn.
+            packets = [mix_au(pair, (None, Matrix(61, ((61, 0), (0, 61)), mode=i, limit=7)),
+                              rates=rates, drc=(103, 139), order=(1 - i % 2, i % 2))
+                       for i, pair in enumerate(zip(*voices))]
+            converted = resample(zip(*extra), rates[1], rates[0])
+            with self.subTest(rate=rates[0]), self.library.dts_reader(**options, input_mode="access_unit") as reader:
+                self.assertEqual(reader.push(packets[0]), (len(packets[0]), None))
+                reference = []
+                for i, packet in enumerate(packets):
+                    if i + 1 < len(packets):
+                        used, frame = reader.push(packets[i + 1])
+                        self.assertEqual(used, len(packets[i + 1]))
+                    else:
+                        frame = reader.finish()
+                    with frame:
+                        info, meta, scene = frame.info(), frame.dts_info(), frame.copy()
+                    offset = 123 + sum(map(len, packets[:i]))
+                    self.assertEqual((info.sequence, info.access_unit, info.source_byte_offset), (i, i, offset))
+                    self.assertEqual((meta.access_unit_bytes, meta.exss_mix_lookahead_samples), (len(packet), lead))
+                    self.assertEqual(meta.exss_drc, ooa.dts.DtsExssDrc(50, i + 1, 0, 0))
+                    self.assertEqual((scene.sample_rate, scene.start_sample, scene.sample_count),
+                                     (rates[0], i * ticks - 57, ticks))
+                    a, b = (1.0 if i == 1 else 10 ** (-3 / 20)), (1.0 if i == 0 else 10 ** (1.5 / 20))
+                    for c, plane in enumerate(scene.planes):
+                        for n, sample in enumerate(plane, i * ticks):
+                            self.assertAlmostEqual(sample, a * main[c][n] + b * converted[n][c], delta=2e-7)
+                    reference.append((offset, meta, scene))
+                self.assertIs(reader.finish(), ooa.END)
+            raw = b"".join(packets)
+            with self.library.dts_reader(**options) as reader:
+                chunks = (raw[i:i + 37] for i in range(0, len(raw), 37))
+                self.assertEqual(self.collect_dts(reader.decode(chunks)), reference)
+                reader.reset(epoch=51, start_sample=ticks - 57, source_byte_offset=reference[1][0])
+                reader.preroll(packets[0])
+                prefix = packets[1] + packets[2][:17]
+                self.assertEqual(reader.push(prefix), (len(prefix), None))
+                with reader.clone(0) as branch:
+                    reader.close()
+                    self.assertEqual(self.collect_dts(branch.decode([packets[2][17:]])), reference[1:])
+
+    def mixed_rate_groups(self, span):
+        _, parts = self.mixed_rate_assets()
+        primary = dts_embedded.alignment_parts(self.ma_stereo * 4, span, mix=True)
+        return [mix_au((part, parts[i % len(parts)]), (None, Direct(61)), rates=(48000, 96000))
+                for i, part in enumerate(primary)]
+
+    def test_exss_mix_resampled_core_groups(self):
+        options = dict(presentation="native_exss_mix_v1", exss_presentation=0, exss_mix_resample=True)
+        ordinary = self.mixed_rate_groups(1)
+        with self.library.dts_reader(**options) as reader:
+            reference = self.collect_dts(reader.decode(ordinary))
+        for span in (2, 4, 8):
+            units = self.mixed_rate_groups(span)
+            with self.subTest(span=span), self.library.dts_reader(
+                    **options, input_mode="access_unit", start_sample=71, source_byte_offset=89) as reader:
+                reader.preroll(units[0])
+                for i, packet in enumerate(units[1:], 1):
+                    used, frame = reader.push(packet)
+                    self.assertEqual(used, len(packet))
+                    if i + 1 < 2 * span or (i + 1) % span:
+                        self.assertIsNone(frame)
+                        continue
+                    self.check_mixed_group(frame, units, reference, i + 1 - span, span)
+                self.check_mixed_group(reader.finish(), units, reference, len(units), span)
+                self.assertIs(reader.finish(), ooa.END)
+
+    def check_mixed_group(self, frame, units, reference, end, span):
+        first = max(1, end - span)
+        with frame:
+            info, meta, scene = frame.info(), frame.dts_info(), frame.copy()
+        self.assertEqual((info.sequence, info.access_unit), (end // span - 1, first - 1))
+        self.assertEqual(info.source_byte_offset, 89 + sum(map(len, units[1:first])))
+        self.assertEqual((meta.exss_core_aus, meta.access_unit_bytes, meta.exss_mix_lookahead_samples),
+                         (end - first, sum(map(len, units[first:end])), 40))
+        self.assertEqual((scene.start_sample, scene.sample_count), (71 + (first - 1) * 512, (end - first) * 512))
+        self.assert_split_pcm(scene, reference[first:end])
+
+    def test_exss_mix_resampled_diagnostics_and_reset(self):
+        # After one preroll AU, the first group holds three regular AUs.
+        # Fragments advance the byte and AU cursors within the next group.
+        # Only a complete group advances its sample clock.
+        warm, *packets = self.mixed_rate_groups(4)[:8]
+        damaged = bytearray(packets[-1])
+        damaged[16] ^= 1  # ExSS header CRC
+        last_sample = (1 << 63) - 1 - 7 * 512
+        last_byte = (1 << 64) - 1 - sum(map(len, packets))
+        for mode in ("access_unit", "byte_stream"):
+            with self.subTest(mode=mode), self.library.dts_reader(
+                    presentation="native_exss_mix_v1", exss_presentation=0, exss_mix_resample=True,
+                    input_mode=mode) as reader:
+                for status, stage, sample, offset, feed, au in (
+                        ("truncated", "framing", -73, 91, packets[:-1], 6),
+                        ("corrupt", "framing", -73, 91, [*packets[:-1], damaged], 6),
+                        ("limit_exceeded", "input", -73, last_byte + 1, packets, 6),
+                        ("limit_exceeded", "timeline", last_sample + 1, 91, packets, 3)):
+                    with self.subTest(stage=stage, status=status):
+                        reader.reset(start_sample=sample, source_byte_offset=offset)
+                        reader.preroll(warm)
+                        with self.assertRaises(ooa.Error) as failed:
+                            next(reader.decode(feed))
+                        d = failed.exception.diagnostic
+                        self.assertEqual((failed.exception.status_name, d["stage"]), (status, stage))
+                        self.assertEqual((d["access_unit"], d["byte"], d["sample"]),
+                                         (au, offset + sum(map(len, packets[:au])), sample + 3 * 512))
+                reader.reset(start_sample=last_sample, source_byte_offset=last_byte)
+                reader.preroll(warm)
+                first, last = self.collect_dts(reader.decode(packets))
+                self.assertEqual((first[0], first[2].start_sample), (last_byte, last_sample))
+                self.assertEqual((last[0] + last[1].access_unit_bytes, last[2].start_sample + last[2].sample_count),
+                                 ((1 << 64) - 1, (1 << 63) - 1))
+
+    def test_exss_mix_resample_opt_in_and_short_view(self):
+        cores, parts = self.mixed_rate_assets()
+        mixed = mix_au((cores[0], parts[0]), (None, Direct(61)), rates=(48000, 96000))
+        stereo = stereo_mix(self.core)[0]
+        options = dict(presentation="native_exss_mix_v1", exss_presentation=0, input_mode="access_unit")
+        with self.library.dts_reader(**options) as strict:
+            with self.assertRaises(ooa.Error) as caught:
+                strict.push(mixed)
+            self.assertEqual(caught.exception.status_name, "unsupported")
+            strict.reset(epoch=0)
+            reference = self.collect_dts(strict.decode([stereo]))
+        with self.library.dts_reader(**options, exss_mix_resample=True) as reader:
+            self.assertEqual(reader.push(mixed), (len(mixed), None))
+            with reader.finish() as frame:
+                complete = frame.dts_info()
+                self.assertEqual(complete.exss_mix_lookahead_samples, 40)
+                old = replace(complete, exss_mix_lookahead_samples=0)
+                with patch.object(self.library, "abi", (1, 48)):
+                    self.assertEqual(frame.dts_info(), old)
+                field = ooa.dts.Info.exss_mix_lookahead_samples
+                prefix = ooa.dts.Info(struct_size=field.offset, exss_mix_lookahead_samples=255)
+                with patch.object(ooa.dts, "sized", return_value=prefix):
+                    self.assertEqual(frame.dts_info(), old)
+            self.assertIs(reader.finish(), ooa.END)
+            reader.reset()
+            self.assertEqual(reader.push(mixed), (len(mixed), None))
+            low, = xll_parts([self.xll["stereo"]], kind=17, buffered=False)
+            with self.assertRaises(ooa.Error) as changed:
+                reader.push(mix_au((cores[1], low), (None, Direct(61))))
+            self.assertEqual(changed.exception.status_name, "unsupported")
+            d = changed.exception.diagnostic
+            self.assertEqual((d["access_unit"], d["byte"], d["sample"]), (1, len(mixed), 512))
+            reader.reset(epoch=0)
+            used, frame = reader.push(stereo)
+            self.assertEqual(used, len(stereo))
+            self.assertEqual(self.collect_dts([frame]), reference)
+            self.assertEqual(reference[0][1].exss_mix_lookahead_samples, 0)
+            self.assertIs(reader.finish(), ooa.END)
 
     def test_exss_mix_history(self):
         if not self.native_core or self.library.abi < (1, 43):

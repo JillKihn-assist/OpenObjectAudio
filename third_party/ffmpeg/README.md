@@ -42,7 +42,7 @@ ffmpeg -hide_banner -loglevel error -f lavfi \
 
 为新的输出目录指定 `--with-file-io`，即可在同一版本的 FFmpeg 中构建 libavformat。此配置启用 file 协议，AC-3、E-AC-3、MOV/MP4、Matroska 和 WAVE demuxer，以及 float32 little-endian PCM encoder 和 WAVE muxer。网络协议、avdevice 和 FFmpeg 命令行程序均关闭。WAVE demuxer 供测试复读导出结果。
 
-`matroska-padding.patch` 属于本地文件配置。Matroska demuxer 的私有选项 `ooa_export_block_padding` 默认关闭。CLI 启用它后，非零的 Block `DiscardPadding` 以原始带符号纳秒值写入各 lace 的 packet 字典字段 `ooa_discard_padding_ns`。同一 Block 的各 lace 具有相同裁剪值。通用 demuxer 仍通过 `AV_PKT_DATA_SKIP_SAMPLES` 提供 CodecDelay。
+`matroska-padding.patch` 属于本地文件配置。Matroska demuxer 的私有选项 `ooa_export_block_padding` 默认关闭。CLI 启用它后，非零的 Block `DiscardPadding` 以原始带符号纳秒值写入各 lace 的 packet 字典字段 `ooa_discard_padding_ns`。同一 Block 的各 lace 具有相同裁剪值。每条音轨在读取标签后写入 `ooa_codec_delay_ns`，保存原始 `CodecDelay`，缺省值为零。DTS 和 TrueHD 文件时间轴按所选呈现的 PCM 采样率直接换算。通用 demuxer 仍通过 `AV_PKT_DATA_SKIP_SAMPLES` 提供按轨道时钟量化的 CodecDelay。
 
 `ooa-backend.json` 记录实际配置以及 `matroska-padding.patch`、`libavformat.a` 的 SHA-256。CMake 配置时核对两项散列。安装 CLI 时，`OpenObjectAudio/cli-licenses/ffmpeg.json` 记录其 FFmpeg 输入；核心库的依赖清单只记录实际链接的解码配置。
 

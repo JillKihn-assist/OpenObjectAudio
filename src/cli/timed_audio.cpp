@@ -669,13 +669,12 @@ struct cli::TimedAudioInput::State {
 
     void open_timeline(const std::filesystem::path& path, bool truehd_edits) {
         const auto& stream = input.stream();
-        const auto& codec = *stream.codecpar;
         if (input.mov()) {
             timeline = movie_timeline(path, stream, audio_clock, truehd_edits);
         } else {
-            // CodecDelay is track-wide. Block DiscardPadding is independent.
-            if (codec.initial_padding < 0) throw std::runtime_error("invalid Matroska CodecDelay");
-            timeline.windows.front().begin = av_rescale(codec.initial_padding, audio_clock.pcm.den, codec.sample_rate);
+            // Quantize the track delay once, on the selected presentation's
+            // PCM clock. initial_padding is already rounded to the track rate.
+            timeline.windows.front().begin = av_rescale(input.codec_delay_ns(), audio_clock.pcm.den, 1'000'000'000);
         }
     }
 
@@ -862,10 +861,6 @@ unsigned TimedAudioInput::container_sample_rate() const {
 
 std::int64_t TimedAudioInput::leading_silence() const {
     return state_->timeline.silence;
-}
-
-unsigned TimedAudioInput::frames_per_au() const {
-    return state_->audio_clock.frames_per_au;
 }
 
 bool TimedAudioInput::matroska() const {

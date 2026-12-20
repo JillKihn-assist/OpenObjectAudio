@@ -81,7 +81,7 @@ with library.dts_reader(
     input_mode="byte_stream", presentation="auto", object_ids=None,
     epoch=0, start_sample=0, source_byte_offset=0,
     ace_prediction=None, ace_source_order=None, express_presentation=None, exss_presentation=None,
-    exss_mix_drc_percent=None,
+    exss_mix_drc_percent=None, exss_mix_resample=False,
     uhd_source_index="auto", uhd_scale="strict", uhd_presentation=None,
     uhd_new_points="strict", uhd_bed_order="strict",
 ) as reader:
@@ -160,6 +160,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `exss_drc` | ABI 1.44 起，`exss_mix` 帧返回 [DtsExssDrc](#exss-混音前动态范围压缩)，标明请求比例和本帧采用的压缩系数来源。其他呈现、旧库或短视图返回 `None` |
 | `exss_xll` | ABI 1.45 起，`exss_mix` 帧返回 [DtsExssXll](#exss-混音中的-xll-延迟)，按逻辑资产 ID 标明本帧的 XLL 播放状态。其他呈现、旧库或短视图返回 `None` |
 | `exss_core_aus` | ABI 1.46 起，每帧[内嵌 Core](#exss-内嵌-core-的跨包读取) 的同步距离为 1、2、4 或 8。ABI 1.47 的扩展和混音分组按实际交付的 1 至 8 个物理 AU 计数。其他呈现、旧库或短视图返回 0 |
+| `exss_mix_lookahead_samples` | ABI 1.49 起，[异频混音](#exss-异频混音)的滤波器前瞻长度，单位为输出样本。48 kHz 时为 40，96 kHz 时为 80。同频混音、其他呈现、旧库或短视图返回 0 |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -208,6 +209,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_decode_dts_exss_core_span()` | `dts_exss_core_span` | ABI 1.46，原生 Core 和双单声道读取器可重组跨多个 ExSS AU 的 Core 帧 |
 | `library.can_decode_dts_exss_core_alignment()` | `dts_exss_core_alignment` | ABI 1.47，将跨 AU 的 Core 对齐到 XLL、XXCH 和混音。XXCH 另查 `can_decode_dts_native_hra()` |
 | `library.can_decode_dts_exss_core_spatial()` | `dts_exss_core_spatial` | ABI 1.48，原生 HD 对象和固定高度可使用跨 AU 的 Core 参考 |
+| `library.can_decode_dts_exss_mix_resample()` | `dts_exss_mix_resample` | ABI 1.49 且原生 Core 可用，支持显式启用 48 与 96 kHz 资产混音 |
 | `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
 | `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
@@ -255,7 +257,7 @@ ABI 1.48 起，`native_hd_objects_v1` 与 `native_fixed_heights_v1` 也能按组
 
 ABI 1.48 支持[跨子流节目](formats/dts.md#跨子流节目)。`exss_presentation` 选择最高层目录中的节目。每个资产的逻辑 ID 等于 `8 * substream + local_id`，可用 `divmod(id, 8)` 取回子流和局部编号。整包输入时，一个 AU 包含按序排列的全部子流。
 
-若某个节目同时启用电影原声与评论音轨，显式选择 `"native_exss_mix_v1"` 并传入节目索引。读取器按码流的声道路由与增益混合采样率相同的资产。输出的 `scene.elements[0].speakers` 给出混音后的扬声器顺序。资产在码流中的排列可以变化，掩码始终使用逻辑 ID。例如 `0b101` 表示 ID 0 和 2 参与了混音。
+若某个节目同时启用电影原声与评论音轨，显式选择 `"native_exss_mix_v1"` 并传入节目索引。读取器默认混合采样率相同的资产，按码流指定的声道路由与增益输出。`scene.elements[0].speakers` 给出混音后的扬声器顺序。资产在码流中的排列可以变化，掩码始终使用逻辑 ID。例如 `0b101` 表示 ID 0 和 2 参与了混音。
 
 ```python
 if library.can_decode_dts_native_exss_mix():
@@ -267,6 +269,28 @@ if library.can_decode_dts_native_exss_mix():
 ```
 
 首个节目也需要传入 `exss_presentation=0`。省略索引会抛出 `ValueError`。库缺少混音能力时，`ooa.CapabilityError.feature` 为 `"native_exss_mix_v1"`。混音能力查询只确认入口可用，参与混音的每份资产还需要相应的原生解码器。跳转时可预卷完整 AU 或克隆读取器，沿用各资产的合成历史和增益过渡状态。
+
+#### ExSS 异频混音
+
+ABI 1.49 起，`exss_mix_resample=True` 允许 48 和 96 kHz 的资产按[OOA 的重采样规则](formats/dts.md#异频资产)混音。各路 AU 时长须一致，输出采样率取最低活动逻辑 ID 对应资产的采样率。重采样先于动态范围压缩和声道路由。同频节目保持即时交付。
+
+```python
+if library.can_decode_dts_exss_mix_resample():
+    with library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=0,
+                            exss_mix_resample=True, exss_mix_drc_percent=50) as reader:
+        for frame in reader.decode(ooa.read_chunks("commentary.dts")):
+            with frame:
+                info, meta = frame.info(), frame.dts_info()
+                print(info.sample_rate, info.start_sample, meta.exss_mix_lookahead_samples)
+```
+
+异频混音缓存一个完整组。普通节目每组一个 AU，分片 Core 按各路的共同边界分组。收齐下一组时，`push()` 交付上一组。手动读取时反复调用 `finish()` 至 `ooa.END`，取出最后一组。`decode()` 自动排空。滤波器的前瞻已在 PCM 时间线上补偿，按每帧的 `sample_count` 推进即可。
+
+帧头、DRC 和 XLL 状态都对应当前交付的组。`source_byte_offset` 和 `access_unit` 指向组内首个正式 AU，`meta.exss_core_aus or 1` 给出该帧覆盖的正式 AU 数。预卷建立滤波历史，`clone(epoch)` 保留待交付的组和后续分片，`reset()` 清空缓冲与历史。
+
+若最后一组 Core 缺片，排空会报告 `truncated`。例如每组 4 个 AU，预卷首包后再提交 6 个正式 AU，读取器持有首组的 3 个正式 AU 和下一组的 3 片。此时排空，诊断的 `access_unit` 为 6，`byte` 指向已提交数据末尾，`sample` 指向第二组起点。
+
+默认值 `False` 沿用原有行为，遇到异频资产时报告 `unsupported`。显式启用时，其他采样率组合或中途改变资产采样率也会报告 `unsupported`。参数须为布尔值，其他类型触发 `TypeError`。在其他呈现上启用会触发 `ValueError`。库缺少该能力时，`ooa.CapabilityError.feature` 为 `"dts_exss_mix_resample"`。
 
 #### ExSS 混音前动态范围压缩
 

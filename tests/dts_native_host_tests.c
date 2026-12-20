@@ -548,6 +548,30 @@ int main(int argc, char** argv) {
     CHECK(argc == 1 || argc == 2 || high_rate || (argc == 3 && !strcmp(argv[2], "--vq")));
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     const uint32_t enabled = argc >= 2, vq = argc == 3;
+#if OOA_ABI_MINOR >= 49
+    if (api.abi_minor >= 49) {
+        const uint32_t mode = OOA_DTS_NATIVE_EXSS_MIX_V1;
+        const uint32_t flag = OOA_DTS_EXSS_MIX_RESAMPLE;
+        const uint32_t select = OOA_DTS_SELECT_EXSS_PRESENTATION;
+        reject_config(mode, flag, 0, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_NATIVE_CORE_V1, select | flag, 0, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_UHD_OBJECTS, flag, 0, OOA_UNSUPPORTED);
+        if (enabled) {
+            // Resampling alone reads no fields past the programme ID.
+            ooa_dts_config cfg = {.struct_size = offsetof(ooa_dts_config, exss_mix_drc_percent),
+                                  .required_flags = select | flag, .presentation = mode};
+            ooa_dts_reader* reader = NULL;
+            CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+            api.dts_destroy(reader);
+            cfg.required_flags |= OOA_DTS_EXSS_MIX_DRC_PERCENT;
+            CHECK(api.dts_create(&cfg, &reader) == OOA_ABI_MISMATCH && !reader);
+            cfg.struct_size = sizeof(cfg);
+            cfg.exss_mix_drc_percent = 60;
+            CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
+            api.dts_destroy(reader);
+        } else reject_config(mode, select | flag, 0, OOA_UNSUPPORTED);
+    }
+#endif
 #if OOA_ABI_MINOR >= 44
     if (api.abi_minor >= 44) {
         const uint32_t flag = OOA_DTS_EXSS_MIX_DRC_PERCENT;

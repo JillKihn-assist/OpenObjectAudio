@@ -1222,8 +1222,11 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         }
         write_pcm(output, block.pcm);
         frames += block.frames;
-        if constexpr (requires { decoder.exss_core_aus(); }) units += std::max(1u, decoder.exss_core_aus());
-        else ++units;
+        if constexpr (requires { decoder.exss_core_aus(); }) {
+            units += std::max(1u, decoder.exss_core_aus());
+            max_core_aus = std::max(max_core_aus, decoder.exss_core_aus());
+            ++core_frames;
+        } else ++units;
     };
     while (input.next()) {
         const auto size = input.parse([&](Bytes b, bool end) {
@@ -1231,14 +1234,14 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             else return dts::inspect_programmes(b, end);
         }).consumed_bytes;
         const auto au = input.view().first(size);
+        const bool warming = warmed < preroll.value_or(0);
         if constexpr (requires { decoder.pending_core_aus(); })
-            if (!decoder.pending_core_aus()) core_origin = input.offset;
+            if (!decoder.pending_core_aus(warming)) core_origin = input.offset;
         const auto error_origin = [&] {
             if constexpr (requires { decoder.pending_core_aus(); })
                 if (!decoder.pending_core_aus()) return core_origin;
             return input.offset;
         };
-        const bool warming = warmed < preroll.value_or(0);
         if (warming) {
             std::string_view error;
             if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>) error = decoder.preroll(au);
@@ -1256,10 +1259,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
                 input.advance(size);
                 continue;
             }
-            max_core_aus = std::max(max_core_aus, decoder.exss_core_aus());
-            ++core_frames;
         }
-        // A resampled mix delivers each AU when the next one arrives.
+        // A resampled mix waits for the next complete group.
         if constexpr (requires { decoder.holding(); }) {
             if (block.error.empty() && !block && decoder.holding()) {
                 input.advance(size);
@@ -1270,6 +1271,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         consume(block);
         input.advance(size);
     }
+    if constexpr (requires { decoder.pending_core_aus(); })
+        if (decoder.pending_core_aus()) fail(input.offset, "truncated_dts_exss_core");
     if constexpr (requires { decoder.finish(); }) {
         if (decoder.holding()) {
             auto block = decoder.finish();
@@ -1277,8 +1280,6 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             if (block) consume(block);
         }
     }
-    if constexpr (requires { decoder.pending_core_aus(); })
-        if (decoder.pending_core_aus()) fail(input.offset, "truncated_dts_exss_core");
     if (!units) fail(input.offset, "preroll leaves no audio to decode");
     if constexpr (requires { decoder.missing_xll(); })
         if (decoder.missing_xll()) fail(input.offset, "truncated_dts_xll_initial_delay");
@@ -1304,7 +1305,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
                 << R"(,"exss_xll":{"asset_mask":)" << xll_assets
                 << R"(,"core_mask":)" << core_mask << R"(,"muted_mask":)" << muted_mask
                 << R"(,"fade_in_mask":)" << fade_in_mask << '}';
-        if (decoder.resampling()) summary << R"(,"exss_resampled":true)";
+        if (decoder.resampling())
+            summary << R"(,"exss_resampled":true,"exss_mix_lookahead_samples":)" << decoder.lookahead_samples();
     }
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     if constexpr (requires { decoder.muted(); decoder.fade_in(); })

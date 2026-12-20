@@ -68,7 +68,8 @@ template<class Index>
 void export_ranges(const Index &index, std::ifstream &source, std::ifstream &schedule, PacketSeekSource *packets,
                    std::vector<Window> &windows, const DtsTrack *track, const DtsHdInput *hd,
                    const DtsOptions &options, const std::string &target, const std::string &filters,
-                   const std::filesystem::path &wave, std::ostream &report) {
+                   const std::filesystem::path &wave, std::ostream &report,
+                   std::optional<unsigned> mix_lookahead = {}) {
     source.clear();
     if (!track && !hd) windows.push_back({0, static_cast<int64_t>(index.frames())});
     std::vector<Edit> edits;
@@ -89,6 +90,7 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
     const auto mask = ordered_mask(roles);
     WaveFile output(wave, index.sample_rate(), index.channels(), mask);
     auto header = dts_input(track, options, index.sample_rate(), hd);
+    if (mix_lookahead) header["exss_mix_lookahead_samples"] = *mix_lookahead;
     header["decoded_samples"] = index.decoded_frames();
     header["edited_samples"] = length;
     emit(report, std::move(header));
@@ -176,12 +178,26 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     // Native channel beds take their clock from the first AU.
     if (options.hd->kind == DtsHdKind::objects) create(48000);
     std::optional<PacketSeekSource> packets;
+    std::optional<unsigned> mix_lookahead;
+    const auto delivered = [&](const ooa_frame_info &frame, const ooa_dts_info &dts) {
+        if (!mix_lookahead) mix_lookahead = dts_mix_lookahead(api, dts);
+        if (!hd) return;
+        hd->deliver(frame, dts_group_aus(api, dts));
+        for (auto slice : hd->windows()) {
+            // Container windows are absolute. The index starts at the
+            // first delivered AU, even when edits cut into that AU.
+            slice.begin -= reader.start_sample;
+            slice.end -= reader.start_sample;
+            if (!windows.empty() && windows.back().end == slice.begin) windows.back().end = slice.end;
+            else windows.push_back(slice);
+        }
+    };
+    const auto discard_pcm = [](const auto&...) {};
     auto leading = options.xll_start.units;
     if (hd) {
         if (hd->container().matroska()) packets.emplace(source, true);
-        bool pending{};
         for (;;) {
-            const auto unit = hd->next(pending);
+            const auto unit = hd->next();
             if (unit.empty()) break;
             if (!index) create(hd->sample_rate());
             if (packets && !hd->packet_offset()) packets->add(hd->container().packet_position(), hd->packet());
@@ -190,19 +206,8 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
                 --leading;
                 continue;
             }
-            const auto samples = index->append(hd->source_offset(), unit).sample_count;
-            pending = samples == 0;
-            if (pending) continue;
-            if (samples != hd->current_frames())
-                throw std::runtime_error("decoded DTS-HD frame disagrees with track clock");
-            for (auto slice : hd->windows()) {
-                // Container windows are absolute. The index starts at the
-                // first delivered AU, even when edits cut into that AU.
-                slice.begin -= reader.start_sample;
-                slice.end -= reader.start_sample;
-                if (!windows.empty() && windows.back().end == slice.begin) windows.back().end = slice.end;
-                else windows.push_back(slice);
-            }
+            hd->queue_current();
+            index->append(hd->source_offset(), unit, discard_pcm, delivered);
         }
     } else {
         DtsRawInput raw(source);
@@ -218,13 +223,14 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
             if (leading) {
                 index->preroll(packet.byte_offset, packet.unit);
                 --leading;
-            } else index->append(packet.byte_offset, packet.unit);
+            } else if (options.hd->kind == DtsHdKind::mix && !mix_lookahead)
+                index->append(packet.byte_offset, packet.unit, discard_pcm, delivered);
+            else index->append(packet.byte_offset, packet.unit);
         }
     }
-    if (!index) throw std::runtime_error("DTS-HD input produced no frames");
-    index->finish();
-    if (!index->decoded_frames()) throw std::runtime_error("DTS-HD input produced no frames");
+    if (index) index->finish(discard_pcm, delivered);
+    if (!index || !index->decoded_frames()) throw std::runtime_error("DTS-HD input produced no frames");
     export_ranges(*index, source, schedule, packets ? &*packets : nullptr, windows, nullptr, hd, options, target,
-                  filters, wave, report);
+                  filters, wave, report, mix_lookahead);
 }
 } // namespace cli

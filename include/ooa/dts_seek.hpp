@@ -206,6 +206,7 @@ protected:
         }
         if (Hd && (input.required_flags & OOA_DTS_SELECT_EXSS_PRESENTATION)) minor = std::max(minor, 42u);
         if (mix && (input.required_flags & OOA_DTS_EXSS_MIX_DRC_PERCENT)) minor = 44;
+        if (mix && (input.required_flags & OOA_DTS_EXSS_MIX_RESAMPLE)) minor = 49;
         check(ooa_get_api(1, minor, sizeof(api_), &api_));
         if constexpr (Hd) {
             // Native channel readers always restore filter history from
@@ -244,8 +245,8 @@ public:
     // append or destruction of the index. Range reads leave it intact.
     [[nodiscard]] const ooa_dts_info& last_uhd_info() const noexcept requires (!Hd) { return last_uhd_; }
 
-    // A physical ExSS fragment is indexed immediately. Counts are zero
-    // until the closing fragment delivers the entire Core frame (ABI 1.46).
+    // Counts describe delivered PCM. A physical AU enters the index
+    // immediately, even while a Core group or mix lookahead is pending.
     struct PacketInfo { std::uint32_t sample_count, signal_count; };
 
     // Prime a cloneable reader before its first indexed AU. As with
@@ -270,11 +271,11 @@ public:
     // The visitor borrows (result, interleaved block, first, count).
     // Sequential delivery includes the leading delay and full filter tail.
     // A decoder or renderer error ends the build, not a read of its valid prefix.
-    // An optional UHD container check sees both decoded views before
-    // rendering, so an invalid packet never becomes part of the index.
+    // An optional container check sees both decoded views before rendering.
+    // For delayed delivery, supply the same check to finish().
     template<class Visit, class Check = std::nullptr_t>
     PacketInfo append(std::uint64_t offset, std::span<const std::uint8_t> packet, Visit&& visit,
-                      Check&& validate = nullptr) requires (!Hd || std::is_same_v<Check, std::nullptr_t>) {
+                      Check&& validate = nullptr) {
         require_live();
         if (packet.empty() || packet.size() > UINT32_MAX || offset > UINT64_MAX - packet.size())
             throw std::invalid_argument(Hd ? "invalid DTS-HD access unit extent" : "invalid DTS-UHD access unit extent");
@@ -284,7 +285,8 @@ public:
         ooa_render_result result{};
         try {
             ooa_dts_info info{};
-            result = process(live_, offset, packet, scratch_, decoded, !Hd || history_ ? &info : nullptr, validate);
+            const bool inspect = !Hd || history_ || !std::is_same_v<std::remove_cvref_t<Check>, std::nullptr_t>;
+            result = process(live_, offset, packet, scratch_, decoded, inspect ? &info : nullptr, validate);
             Packet entry{offset, static_cast<std::uint32_t>(packet.size())};
             if (history_) {
                 const auto first = history_->append(packets_.size(), info);
@@ -301,21 +303,20 @@ public:
             live_ = {};
             throw;
         }
-        if (!decoded.sample_count) return {};
-        frames_ += decoded.sample_count;
-        delay_ = result.delay_samples;
-        visit(std::as_const(result), std::span<const float>(scratch_.pcm), 0u, result.output_frames);
-        return {decoded.sample_count, decoded.signal_count};
+        return record(decoded, result, visit);
     }
 
     PacketInfo append(std::uint64_t offset, std::span<const std::uint8_t> packet) {
         return append(offset, packet, [](const auto&...) {});
     }
 
-    template<class Visit> void finish(Visit&& visit) {
+    template<class Visit, class Check = std::nullptr_t> void finish(Visit&& visit, Check&& validate = nullptr) {
         require_live();
         auto worker = std::move(live_);
-        auto result = drain(worker, scratch_);
+        finish_decoder(worker, scratch_, [&](const auto& decoded, const auto& result) {
+            record(decoded, result, visit);
+        }, validate);
+        auto result = drain_renderer(worker, scratch_);
         finished_ = true;
         if (result.output_frames)
             visit(std::as_const(result), std::span<const float>(scratch_.pcm), 0u, result.output_frames);
@@ -367,7 +368,8 @@ public:
             ooa_frame_info decoded{};
             deliver(process(worker, packets_[i].offset, load(i), scratch, decoded));
         }
-        if (count) deliver(drain(worker, scratch));
+        if (count) finish_decoder(worker, scratch, [&](const auto&, const auto& result) { deliver(result); });
+        if (count) deliver(drain_renderer(worker, scratch));
         if (count) throw std::runtime_error(Hd ? "short DTS-HD replay" : "short DTS-UHD replay");
         return cost;
     }
@@ -397,12 +399,18 @@ private:
             throw std::runtime_error((Hd ? "DTS-HD worker status " : "DTS-UHD worker status ") + std::to_string(status));
     }
 
-    void check_packet(ooa_status status, const Reader& reader, std::uint64_t offset) const {
+    void check_packet(ooa_status status, const Reader& reader, std::optional<std::uint64_t> offset = {}) const {
         if (status == OOA_OK) return;
         ooa_diagnostic d{};
         d.struct_size = sizeof(d);
-        if (api_.dts_diagnostic(reader.get(), &d) == OOA_OK && d.message)
-            throw std::runtime_error(std::string(d.message) + " in AU at byte " + std::to_string(offset));
+        if (api_.dts_diagnostic(reader.get(), &d) == OOA_OK && d.message) {
+            // A group can fail on a later fragment. Clones retain the
+            // indexed AU numbering, while history replay restarts at zero.
+            if (!history_ && d.au_known && d.access_unit < packets_.size())
+                offset = packets_[static_cast<std::size_t>(d.access_unit)].offset;
+            if (!offset) throw std::runtime_error(d.message);
+            throw std::runtime_error(std::string(d.message) + " in AU at byte " + std::to_string(*offset));
+        }
         check(status);
     }
 
@@ -492,6 +500,15 @@ private:
         points_.push_back({frames_, packets_.size(), clone(live_, 0)});
     }
 
+    template<class Visit>
+    PacketInfo record(const ooa_frame_info& decoded, const ooa_render_result& result, Visit& visit) {
+        if (!decoded.sample_count) return {};
+        frames_ += decoded.sample_count;
+        delay_ = result.delay_samples;
+        visit(result, std::span<const float>(scratch_.pcm), 0u, result.output_frames);
+        return {decoded.sample_count, decoded.signal_count};
+    }
+
     template<class Check = std::nullptr_t>
     ooa_render_result process(Worker& worker, std::uint64_t offset, std::span<const std::uint8_t> packet,
                               Scratch& scratch, ooa_frame_info& decoded, ooa_dts_info* info = nullptr,
@@ -504,6 +521,12 @@ private:
             if (status == OOA_NEED_INPUT && used == packet.size() && !history_) return {};
         }
         check_packet(status, worker.reader, offset);
+        return render(worker, raw, scratch, decoded, info, validate);
+    }
+
+    template<class Check>
+    ooa_render_result render(Worker& worker, ooa_frame* raw, Scratch& scratch, ooa_frame_info& decoded,
+                             ooa_dts_info* info, Check& validate) const {
         std::unique_ptr<ooa_frame, decltype(api_.frame_release)> frame(raw, api_.frame_release);
         decoded.struct_size = sizeof(decoded);
         check(api_.frame_info(raw, &decoded));
@@ -524,10 +547,24 @@ private:
         return result;
     }
 
-    ooa_render_result drain(Worker& worker, Scratch& scratch) const {
-        ooa_frame* frame{};
-        const auto end = api_.dts_finish(worker.reader.get(), &frame);
-        if (end != OOA_END) check(end);
+    // A delayed mix still owns PCM at EOF. Feed it through the same
+    // renderer before draining any binaural filter tail.
+    template<class Visit, class Check = std::nullptr_t>
+    void finish_decoder(Worker& worker, Scratch& scratch, Visit&& deliver, Check&& validate = nullptr) const {
+        for (;;) {
+            ooa_frame* raw{};
+            const auto status = api_.dts_finish(worker.reader.get(), &raw);
+            if (status == OOA_END) return;
+            check_packet(status, worker.reader);
+            ooa_frame_info decoded{};
+            ooa_dts_info info{};
+            constexpr bool inspect = !std::is_same_v<std::remove_cvref_t<Check>, std::nullptr_t>;
+            const auto result = render(worker, raw, scratch, decoded, inspect ? &info : nullptr, validate);
+            deliver(decoded, result);
+        }
+    }
+
+    ooa_render_result drain_renderer(Worker& worker, Scratch& scratch) const {
         ooa_render_result result{};
         result.struct_size = sizeof(result);
         const auto status = api_.renderer_drain(worker.renderer.get(), &result);
@@ -566,7 +603,9 @@ public:
 // tonal and residual tails. ABI 1.24 also retains explicit Express
 // presentation selection at every checkpoint. ABI 1.25 standalone XLL
 // snapshots include pending contributions. ABI 1.43 mix snapshots retain
-// each asset's history and the previous gains. Scene binaural requires 48 kHz.
+// each asset's history and the previous gains. ABI 1.49 resampling retains
+// the pending group and conversion history at the primary asset's clock.
+// Scene binaural requires 48 kHz.
 // Other readers rebuild decoder history separately. Cost counts all bytes
 // and decoder preroll submissions, including a retry. preroll_frames starts
 // at the renderer checkpoint, just as for UHD.

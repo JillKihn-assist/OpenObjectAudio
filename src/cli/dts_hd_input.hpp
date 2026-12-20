@@ -4,6 +4,8 @@
 #include "mp4_edits.hpp"
 #include "timed_audio.hpp"
 
+#include <ooa/ooa.h>
+#include <deque>
 #include <vector>
 
 namespace cli {
@@ -67,7 +69,6 @@ class DtsHdInput {
     DtsHdInput(const std::filesystem::path &path, std::optional<unsigned> stream,
                std::optional<unsigned> presentation = {}, std::optional<DtsHdKind> selected = {});
     unsigned sample_rate() const { return input_.sample_rate(); }
-    unsigned current_frames() const { return frames_; }
     bool needs_xll_preroll(DtsHdKind selected, const DtsXllStart *start = nullptr) const {
         if (selected == DtsHdKind::mix) return mix_preroll_;
         if (!pending_xll_) return false;
@@ -78,22 +79,40 @@ class DtsHdInput {
         if (selected == DtsHdKind::ma) return rate_change_ || (grouped && incompatible_core_);
         return selected == DtsHdKind::fixed_heights;
     }
-    // A decoder awaiting a continuation retains every fragment's cuts.
-    std::span<const uint8_t> next(bool continuation = false);
+    std::span<const uint8_t> next();
     const TimedAudioInput &container() const { return input_; }
     std::span<const uint8_t> packet() const { return packet_; }
     uint64_t packet_count() const { return packets_; }
     size_t packet_offset() const { return offset_; }
     uint64_t source_offset() const;
     // Catalogue probes can retry the same AU with another reader.
-    std::span<const uint8_t> current() const {
-        return packet_.subspan(offset_, packet_.size() - remaining_.size() - offset_);
-    }
+    std::span<const uint8_t> retry();
+    struct Origin {
+        uint64_t source, packet, offset;
+        int64_t position, pts;
+    };
+    // Queue each regular AU. A frame can consume several AUs and arrive
+    // while the decoder owns the following group, or during drain.
+    void queue_current();
+    Origin deliver(const ooa_frame_info &info, unsigned aus, bool probe_clock = false);
+    std::optional<uint64_t> map_byte(uint64_t byte) const;
     const std::vector<Window> &windows() const { return windows_; }
 
   private:
-    bool variable_clock_{}, pending_xll_{}, embedded_core_{}, rate_change_{}, incompatible_core_{}, mix_preroll_{};
+    struct PacketCounter;
+    struct Interval {
+        unsigned bytes, frames; // An AU fits inside one AVPacket (signed 32-bit size).
+    };
+    struct Pending {
+        Origin origin;
+        uint64_t byte;
+        unsigned frames;
+        std::vector<Window> windows;
+    };
+    bool pending_xll_{}, embedded_core_{}, rate_change_{}, incompatible_core_{}, mix_preroll_{};
     unsigned frames_{};
+    std::deque<Interval> intervals_;
+    std::deque<Pending> pending_;
     TimedAudioInput input_;
     std::span<const uint8_t> packet_, remaining_;
     size_t offset_{};
