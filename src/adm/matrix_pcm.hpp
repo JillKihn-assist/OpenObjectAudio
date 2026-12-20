@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "source.hpp"
 #include <ooa/adm_reader.hpp>
 #include <map>
 #include <span>
@@ -24,8 +25,8 @@ struct DelaySource {
 // Leaf object, decoder pack and instance, encoder pack, encoded channel.
 using BusKey = std::tuple<std::string, std::string, std::size_t, std::string, std::string>;
 
-// Seekable files can supply both sides of a centred phase filter. Physical
-// tracks and encoded buses advance on separate clocks, ahead of delivery.
+// Both stages advance ahead of delivery. Files index physical tracks
+// directly. Live windows follow track UIDs across transport changes.
 class MatrixFir {
     template<class T> struct Window {
         std::uint64_t past{};
@@ -35,7 +36,12 @@ class MatrixFir {
     std::map<std::uint32_t, Window<float>> inputs_;
     std::map<BusKey, Window<double>> buses_;
     std::vector<double> kernel_;
-    std::uint64_t frames_{};
+    std::map<std::string, std::uint32_t> uid_slots_;
+    std::vector<std::uint32_t> tracks_;
+    const auto& input(const auto& term) const {
+        return inputs_.at(tracks_.empty() ? *term.physical_track : uid_slots_.at(*term.uid)).samples;
+    }
+    std::uint64_t origin_{}, frames_{};
     std::uint32_t radius_{};
     void stage(const auto& row, std::int64_t start, std::uint32_t count,
                auto&& lookup, auto&& store) const;
@@ -43,9 +49,13 @@ public:
     struct Reach { std::uint64_t past{}, future{}; };
     Reach raw, encoded;
     void include(const AdmMetadata& metadata);
+    void bind_live(const AdmMetadata&, std::span<const ChnaEntry>, std::uint32_t max_delay,
+                   std::uint64_t start, bool initial);
+    void set_end(std::uint64_t end) noexcept { frames_ = end; }
     bool active() const noexcept { return radius_ != 0; }
     bool has_buses() const noexcept { return !buses_.empty(); }
-    std::uint32_t prepare(std::size_t budget, std::uint32_t capacity, std::uint64_t frames);
+    std::uint32_t capacity(std::size_t budget, std::uint32_t maximum) const;
+    void allocate(std::uint32_t block);
     void push(std::span<const PcmBlock> pcm, std::uint64_t start, std::uint32_t count);
     void encode(const AdmMetadata& snapshot, std::int64_t start, std::uint32_t count);
     void mix(std::span<float> samples, std::int64_t start, const AdmElementSource& source) const;

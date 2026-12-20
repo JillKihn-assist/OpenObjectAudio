@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "matrix_pcm.hpp"
 #include "timeline.hpp"
+#include "xml_arena.hpp"
 #include "../sample_interpolation.hpp"
 
 #include <algorithm>
@@ -410,13 +411,58 @@ void MatrixHistory::mix(std::span<float> samples, std::int64_t start, const AdmE
     });
 }
 
+static std::uint32_t fir_radius(std::uint32_t rate) {
+    return static_cast<std::uint32_t>(2 * ((3ULL * rate + 79) / 80));
+}
+
+void MatrixFir::bind_live(const AdmMetadata& metadata, std::span<const ChnaEntry> rows,
+                          std::uint32_t max_delay, std::uint64_t start, bool initial) {
+    // A later snapshot can activate a previously unused input. Retain
+    // the negotiated history of each UID from the first write.
+    if (initial) {
+        origin_ = start;
+        radius_ = fir_radius(metadata.sample_rate);
+        raw = {std::uint64_t(max_delay) + radius_ - 1, radius_ - 1};
+        tracks_.resize(rows.size());
+    } else if (rows.size() != tracks_.size()) {
+        reject(AdmErrorKind::unsupported, "changing buffered S-ADM track identities");
+    }
+    for (const auto& row : rows) {
+        const auto id = canonical_adm_id("audioTrackUID", row.uid, {});
+        if (initial) {
+            const auto slot = static_cast<std::uint32_t>(uid_slots_.size());
+            uid_slots_.emplace(id, slot);
+            inputs_[slot].past = raw.past;
+        }
+        const auto it = uid_slots_.find(id);
+        if (it == uid_slots_.end())
+            reject(AdmErrorKind::unsupported, "changing buffered S-ADM track identities");
+        tracks_[it->second] = row.track_index;
+    }
+    const auto check = [max_delay](const auto& terms) {
+        for (const auto& term : terms)
+            if ((term.physical_track || term.bus_index) && term.delay_samples > max_delay)
+                reject(AdmErrorKind::resource_limit, "Matrix delay exceeds the live delay limit");
+    };
+    for (const auto& row : metadata.elements) {
+        check(row.matrix_terms);
+        for (const auto& bus : row.matrix_buses) {
+            check(bus.matrix_terms);
+            if (initial) {
+                encoded = raw;
+                buses_[bus_key(row, row.object_path, bus)].past = encoded.past;
+            }
+        }
+    }
+}
+
 void MatrixFir::include(const AdmMetadata& metadata) {
     // Even a bus currently unused by the decoder can provide a future
     // filter's left wing. Collect all source identities during the file scan.
     auto include_tap = [&](auto& window, Reach& reach, const AdmMatrixTerm& tap) {
         std::uint64_t wing{};
         if (tap.phase_degrees != 0) {
-            radius_ = static_cast<std::uint32_t>(2 * ((3ULL * metadata.sample_rate + 79) / 80));
+            radius_ = fir_radius(metadata.sample_rate);
             wing = radius_ - 1; // Last nonzero tap is odd.
         }
         if (tap.delay_samples > std::numeric_limits<std::uint64_t>::max() - wing)
@@ -444,8 +490,7 @@ void MatrixFir::include(const AdmMetadata& metadata) {
     }
 }
 
-std::uint32_t MatrixFir::prepare(std::size_t budget, std::uint32_t capacity, std::uint64_t frames) {
-    frames_ = frames;
+std::uint32_t MatrixFir::capacity(std::size_t budget, std::uint32_t maximum) const {
     const auto charge = [&](std::uint64_t count, std::size_t width) {
         if (count > budget / width)
             reject(AdmErrorKind::resource_limit, "Matrix phase windows exceed the delay budget");
@@ -464,8 +509,14 @@ std::uint32_t MatrixFir::prepare(std::size_t budget, std::uint32_t capacity, std
         charge(encoded.future, sizeof(double));
     }
     const auto stride = inputs_.size() * sizeof(float) + buses_.size() * sizeof(double);
-    const auto block = static_cast<std::uint32_t>(std::min<std::size_t>(capacity, budget / stride));
+    if (!stride) return maximum;
+    const auto block = static_cast<std::uint32_t>(std::min<std::size_t>(maximum, budget / stride));
     if (!block) reject(AdmErrorKind::resource_limit, "Matrix phase windows cannot hold one frame");
+    return block;
+}
+
+void MatrixFir::allocate(std::uint32_t block) {
+    const auto ahead = raw.future + encoded.future;
     for (auto& [track, lane] : inputs_) lane.samples.resize(lane.past + ahead + block);
     for (auto& [key, lane] : buses_) lane.samples.resize(lane.past + encoded.future + block);
 
@@ -477,12 +528,16 @@ std::uint32_t MatrixFir::prepare(std::size_t budget, std::uint32_t capacity, std
         const auto a = pi * k / radius_;
         kernel_[i] = 2 * (.42 + .5 * std::cos(a) + .08 * std::cos(2 * a)) / (pi * k);
     }
-    return block;
 }
 
 void MatrixFir::push(std::span<const PcmBlock> pcm, std::uint64_t start, std::uint32_t count) {
-    for (auto& [track, lane] : inputs_) {
+    for (const auto track : tracks_) {
         const auto src = channel(pcm, track);
+        for (std::size_t i = 0; i < count; ++i)
+            if (!std::isfinite(src[i])) reject(AdmErrorKind::invalid_data, "nonfinite buffered matrix input");
+    }
+    for (auto& [track, lane] : inputs_) {
+        const auto src = channel(pcm, tracks_.empty() ? track : tracks_[track]);
         auto& x = lane.samples;
         auto pos = static_cast<std::size_t>(start % x.size());
         for (std::size_t i = 0; i < count; ++i) {
@@ -495,10 +550,10 @@ void MatrixFir::push(std::span<const PcmBlock> pcm, std::uint64_t start, std::ui
 namespace {
 // The caller has already supplied the entire in-file support of the
 // transform. Samples outside the programme are zero, with no circular wrap.
-double quadrature(const auto& x, std::uint64_t at, std::uint64_t length,
+double quadrature(const auto& x, std::uint64_t at, std::uint64_t origin, std::uint64_t end,
                   std::span<const double> kernel) noexcept {
-    const auto before = std::min<std::uint64_t>((at + 1) / 2, kernel.size());
-    const auto after = std::min<std::uint64_t>((length - at) / 2, kernel.size());
+    const auto before = std::min<std::uint64_t>((at - origin + 1) / 2, kernel.size());
+    const auto after = std::min<std::uint64_t>((end - at) / 2, kernel.size());
     auto left = static_cast<std::size_t>((at + x.size() - 1) % x.size());
     auto right = static_cast<std::size_t>((at + 1) % x.size());
     double q{};
@@ -524,17 +579,18 @@ void MatrixFir::stage(const auto& row, std::int64_t start, std::uint32_t count,
         const auto stop = start + std::min<std::int64_t>(end - start, sums.size());
         visit_blocks(row, start, stop, [&](auto first, auto last, Terms terms, const AdmGainRamp* ramp) {
             for (const auto& term : terms) {
-                if ((!term.physical_track && !term.bus_index) || term.delay_samples >= static_cast<std::uint64_t>(last))
+                if ((!term.physical_track && !term.bus_index) ||
+                    term.delay_samples >= static_cast<std::uint64_t>(last) - origin_)
                     continue;
                 const auto& x = lookup(term);
                 const auto delay = static_cast<std::int64_t>(term.delay_samples);
                 const auto angle = term.phase_degrees * std::numbers::pi / 180.;
                 const auto real = std::abs(term.phase_degrees) == 90. ? 0. : std::cos(angle);
                 const auto imag = std::sin(angle);
-                for (auto n = std::max(first, delay); n < last; ++n) {
+                for (auto n = std::max(first, static_cast<std::int64_t>(origin_) + delay); n < last; ++n) {
                     const auto m = static_cast<std::uint64_t>(n - delay);
                     double value = real * x[m % x.size()];
-                    if (imag != 0.) value -= imag * quadrature(x, m, frames_, kernel_);
+                    if (imag != 0.) value -= imag * quadrature(x, m, origin_, frames_, kernel_);
                     sums[static_cast<std::size_t>(n - start)] += Gains(ramp, n).coefficient(term) * value;
                 }
             }
@@ -558,7 +614,7 @@ void MatrixFir::encode(const AdmMetadata& snapshot, std::int64_t start, std::uin
             if (it == buses_.end() || it->second.written) continue;
             auto& lane = it->second;
             stage(bus, start, count, [&](const AdmMatrixTerm& t) -> const auto& {
-                return inputs_.at(*t.physical_track).samples;
+                return input(t);
             }, [&](std::int64_t n, double sum) {
                 lane.samples[static_cast<std::uint64_t>(n) % lane.samples.size()] = sum;
             });
@@ -569,7 +625,7 @@ void MatrixFir::encode(const AdmMetadata& snapshot, std::int64_t start, std::uin
 
 void MatrixFir::mix(std::span<float> samples, std::int64_t start, const AdmElementSource& source) const {
     if (source.physical_track) {
-        const auto& x = inputs_.at(*source.physical_track).samples;
+        const auto& x = input(source);
         const auto offset = static_cast<std::uint64_t>(start) % x.size();
         const auto first = std::min(samples.size(), x.size() - static_cast<std::size_t>(offset));
         std::copy_n(x.data() + offset, first, samples.data());
@@ -584,7 +640,7 @@ void MatrixFir::mix(std::span<float> samples, std::int64_t start, const AdmEleme
     const auto count = static_cast<std::uint32_t>(samples.size());
     if (source.matrix_buses.empty()) {
         stage(source, start, count, [&](const AdmMatrixTerm& t) -> const auto& {
-            return inputs_.at(*t.physical_track).samples;
+            return input(t);
         }, store);
     } else {
         stage(source, start, count, [&](const AdmMatrixTerm& t) -> const auto& {

@@ -3,6 +3,7 @@
 
 #include "reader_detail.hpp"
 #include "serial_delivery.hpp"
+#include "serial_buffer.hpp"
 #include "xml_arena.hpp"
 #include "xml_tree.hpp"
 
@@ -1074,7 +1075,10 @@ struct AdmSerialReader::Impl {
     // metadata state machine without reserving even one sample of PCM.
     std::optional<std::uint32_t> max_frames;
     std::optional<PcmFormat> file_format;
-    bool file_matrix_fir{};
+    // A discontinuity seals the old clock. Accept PCM for its successor
+    // only after the host has consumed the tail.
+    std::unique_ptr<SerialBuffer> buffer, draining;
+    bool finished{};
     std::uint64_t xml_origin{};
     SerialDelivery::Replay replay = SerialDelivery::Replay::keep;
     bool can_prime{};
@@ -1191,7 +1195,7 @@ struct AdmSerialReader::Impl {
             try {
                 return compile_presentation(document, pcm, options.programme_id,
                                             {limits.max_binding_work, limits.max_time_digits}, complementary,
-                                            &current, options.matrix_variables, file_matrix_fir);
+                                            &current, options.matrix_variables, options.matrix_fir);
             } catch (const BindingError& error) {
                 if (error.kind == BindingErrorKind::missing_track && (file_format || !options.transports.empty()) && state->transport &&
                     state->transport->multiple_interfaces)
@@ -1275,6 +1279,7 @@ struct AdmSerialReader::Impl {
         bindings = index_bindings(*metadata);
         if (!file_format) {
             max_frames = frame_capacity(options.channels, options.limits, bindings.size());
+            if (options.matrix_fir) return;
             DelayPlan delays;
             include_delays(delays, *metadata);
             delay_history.prepare(delays, options.limits.max_matrix_delay_bytes, true);
@@ -1581,12 +1586,12 @@ struct AdmSerialReader::Impl {
             unsupported(root, "frame duration exceeds the sample timeline or one read");
         const auto count = static_cast<std::uint32_t>(samples);
 
+        const bool same_clock = continuous && programme_start == origin;
         AdmSerialFrame result{header, {}, {}};
         result.header.start_sample = start;
         result.header.sample_count = count;
         if (state) {
             const auto* history = previous && programme_start == origin ? &*previous : nullptr;
-            const bool same_clock = continuous && programme_start == origin;
             if (!same_clock) delay_history.clear();
             const bool full = complete && header.type != AdmSerialFrameType::divided;
             compile(rebuild, full, same_clock, history, programme_start, static_cast<std::uint64_t>(start), count, root);
@@ -1599,8 +1604,12 @@ struct AdmSerialReader::Impl {
         // The scenes of a frame that does not continue the previous one, or
         // that moves the sample clock to another programme start, start a
         // new epoch.
-        if (pushed && (!frame.contiguous || programme_start != origin))
-            ++epoch;
+        result.epoch = epoch + (pushed && (!frame.contiguous || programme_start != origin));
+        if (options.matrix_fir && !file_format) {
+            if (!same_clock || waiting) seal();
+            if (!buffer) buffer = std::make_unique<SerialBuffer>(result.epoch, start);
+            buffer->append(options, timeline, metadata, std::move(bindings), count, *max_frames);
+        }
         origin = programme_start;
         pushed = true;
         counter = header.counter;
@@ -1610,21 +1619,33 @@ struct AdmSerialReader::Impl {
         start_sample = start;
         sample_count = count;
         consumed = 0;
-        result.epoch = epoch;
+        epoch = result.epoch;
         return result;
     }
 
-    std::shared_ptr<const SceneFrame> read(const float* interleaved, std::uint32_t frames,
-                                           std::span<const AdmTransportPcm> inputs = {}) {
-        if (consumed == sample_count)
-            return {};
+    void seal() noexcept {
+        if (buffer && !buffer->empty()) draining = std::move(buffer);
+        else buffer.reset();
+    }
+
+    struct Sources {
+        PcmBlock single;
+        std::vector<PcmBlock> named;
+        std::span<const PcmBlock> blocks() const {
+            return named.empty() ? std::span(&single, 1) : std::span<const PcmBlock>(named);
+        }
+    };
+
+    // Validate every interface against the input clock before touching
+    // either the synchronous history or the buffered windows.
+    Sources source_blocks(const float* interleaved, std::uint32_t& frames,
+                          std::span<const AdmTransportPcm> inputs) {
         if (frames == 0 || (!interleaved && inputs.empty()))
             fail(AdmErrorKind::invalid_argument, AdmStage::reader, "S-ADM read requires PCM and positive capacity");
         const auto position = start_sample + consumed;
-        // Do not change any reader state until every interface covers the
-        // same next sample. A shorter block only shortens this delivery.
-        std::vector<PcmBlock> sources;
+        Sources result{{interleaved, options.channels, 0}, {}};
         if (!inputs.empty()) {
+            auto& sources = result.named;
             if (inputs.size() != options.transports.size())
                 fail(AdmErrorKind::invalid_argument, AdmStage::reader, "one PCM block is required per transport");
             sources.resize(inputs.size());
@@ -1641,7 +1662,26 @@ struct AdmSerialReader::Impl {
             }
         }
         if (!max_frames) max_frames = frame_capacity(options.channels, options.limits);
-        auto count = std::min({frames, sample_count - consumed, *max_frames});
+        frames = std::min({frames, sample_count - consumed, *max_frames});
+        return result;
+    }
+
+    std::uint32_t write(const float* interleaved, std::uint32_t frames, std::span<const AdmTransportPcm> inputs) {
+        if (consumed == sample_count) return 0;
+        const auto pcm = source_blocks(interleaved, frames, inputs);
+        if (draining) return 0;
+        const auto n = buffer->write(pcm.blocks(), frames);
+        consumed += n;
+        return n;
+    }
+
+    std::shared_ptr<const SceneFrame> read(const float* interleaved, std::uint32_t count,
+                                           std::span<const AdmTransportPcm> inputs = {}) {
+        if (options.matrix_fir)
+            fail(AdmErrorKind::invalid_argument, AdmStage::reader, "buffered S-ADM requires write and pull");
+        if (consumed == sample_count) return {};
+        const auto position = start_sample + consumed;
+        const auto pcm = source_blocks(interleaved, count, inputs);
         SceneFrameData data;
         if (!waiting && timeline) {
             const auto readable = static_cast<std::int64_t>(timeline->presentation().readable_frames);
@@ -1659,15 +1699,13 @@ struct AdmSerialReader::Impl {
             }
         }
         data.info = {epoch, options.sample_rate, position, count, {}};
-        const PcmBlock single{interleaved, options.channels, 0};
-        const auto pcm = sources.empty() ? std::span(&single, 1) : std::span<const PcmBlock>(sources);
-        if (!data.elements.empty()) read_planes(data, bindings, *metadata, pcm, delay_history);
+        if (!data.elements.empty()) read_planes(data, bindings, *metadata, pcm.blocks(), delay_history);
         auto result = SceneFrame::create(data);
         if (!result)
             fail(AdmErrorKind::invalid_data, AdmStage::reader,
                  "S-ADM PCM or metadata produced an invalid scene frame (FrameError " +
                      std::to_string(static_cast<unsigned>(result.error)) + ")");
-        delay_history.append(pcm, count, metadata.get(), position);
+        delay_history.append(pcm.blocks(), count, metadata.get(), position);
         consumed += count;
         return std::move(result.frame);
     }
@@ -1677,6 +1715,9 @@ AdmSerialReader::AdmSerialReader(std::unique_ptr<Impl> impl) noexcept : impl_(st
 AdmSerialReader::~AdmSerialReader() noexcept = default;
 
 std::unique_ptr<AdmSerialReader> AdmSerialReader::create(AdmSerialOptions options) {
+    if (options.matrix_fir && !options.matrix_variables) options.matrix_variables.emplace();
+    if (!options.matrix_fir && options.matrix_max_delay_samples)
+        fail(AdmErrorKind::invalid_argument, AdmStage::reader, "a live matrix delay limit requires buffered delivery");
     validate_matrix_variables(options.matrix_variables);
     if (options.sample_rate == 0 || (options.channels == 0 && options.transports.empty()))
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, "S-ADM reader requires a sample rate and PCM tracks");
@@ -1701,7 +1742,7 @@ std::unique_ptr<AdmSerialReader> adm_detail::SerialDelivery::for_file(AdmSerialO
     // The file reader has validated the container format and limits.
     auto impl = std::make_unique<AdmSerialReader::Impl>(std::move(options));
     impl->file_format = format;
-    impl->file_matrix_fir = matrix_fir;
+    impl->options.matrix_fir = matrix_fir;
     impl->complementary = std::move(complementary);
     for (const auto& row : chna)
         if (!impl->file_tracks.emplace(key(row.uid), row).second)
@@ -1724,12 +1765,17 @@ bool adm_detail::SerialDelivery::transports(AdmSerialReader& reader, std::string
 
 AdmSerialFrame AdmSerialReader::push(std::string_view frame) {
     auto& state = *impl_;
+    if (state.finished)
+        fail(AdmErrorKind::invalid_argument, AdmStage::reader, "reset after finishing S-ADM input");
     if (state.consumed != state.sample_count)
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, "S-ADM frame pushed before the previous PCM was read");
     try {
         return state.push(frame);
     } catch (...) {
+        state.seal();
+        auto tail = std::move(state.draining);
         reset();
+        state.draining = std::move(tail);
         throw;
     }
 }
@@ -1745,6 +1791,48 @@ std::shared_ptr<const SceneFrame> AdmSerialReader::read_multi(std::span<const Ad
     if (impl_->options.transports.empty())
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, "read_multi requires named PCM inputs");
     return impl_->read(nullptr, max_frames, inputs);
+}
+
+bool AdmSerialReader::buffered() const noexcept { return impl_->options.matrix_fir; }
+bool AdmSerialReader::finished() const noexcept { return impl_->finished; }
+
+std::uint32_t AdmSerialReader::write(const float* pcm, std::uint32_t frames) {
+    if (!buffered() || !impl_->options.transports.empty())
+        fail(AdmErrorKind::invalid_argument, AdmStage::reader, "write requires buffered single-input S-ADM");
+    return impl_->write(pcm, frames, {});
+}
+
+std::uint32_t AdmSerialReader::write_multi(std::span<const AdmTransportPcm> inputs, std::uint32_t frames) {
+    if (!buffered() || impl_->options.transports.empty())
+        fail(AdmErrorKind::invalid_argument, AdmStage::reader, "write_multi requires buffered named S-ADM inputs");
+    return impl_->write(nullptr, frames, inputs);
+}
+
+AdmSerialOutput AdmSerialReader::pull(std::uint32_t frames) {
+    if (!buffered() || !frames)
+        fail(AdmErrorKind::invalid_argument, AdmStage::reader, "pull requires buffered S-ADM and positive capacity");
+    auto& state = *impl_;
+    auto* next = state.draining ? state.draining.get() : state.buffer.get();
+    if (!next) return {};
+    try {
+        return next->pull(frames, state.options.sample_rate, bool(state.draining), state.delay_history);
+    } catch (const BindingError& error) {
+        fail(public_kind(error.kind), AdmStage::timeline, error.what(), state.source_location(error.where));
+    }
+}
+
+void AdmSerialReader::commit_pull() noexcept {
+    if (impl_->draining) {
+        impl_->draining->commit();
+        if (impl_->draining->empty()) impl_->draining.reset();
+    } else if (impl_->buffer) impl_->buffer->commit();
+}
+
+void AdmSerialReader::finish() {
+    if (!buffered() || remaining() || impl_->pending)
+        fail(AdmErrorKind::invalid_argument, AdmStage::reader, "finish requires complete buffered S-ADM input");
+    impl_->seal();
+    impl_->finished = true;
 }
 
 const adm_detail::CompiledTimeline& adm_detail::SerialDelivery::timeline(const AdmSerialReader& reader) noexcept {
@@ -1775,6 +1863,9 @@ void AdmSerialReader::reset() noexcept {
     state.unlock();
     state.forget_chunks();
     state.counter.reset();
+    state.buffer.reset();
+    state.draining.reset();
+    state.finished = false;
     state.pushed = true;
     state.sample_count = state.consumed = 0;
 }

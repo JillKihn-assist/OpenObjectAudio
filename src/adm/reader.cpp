@@ -715,7 +715,9 @@ struct AdmReader::Impl {
         bindings = index_bindings(*metadata);
         max_frames = files.capacity(options.limits, bindings.size());
         if (fir && fir->active()) {
-            max_frames = fir->prepare(delay_budget, max_frames, metadata->readable_frames);
+            max_frames = fir->capacity(delay_budget, max_frames);
+            fir->set_end(metadata->readable_frames);
+            fir->allocate(max_frames);
         } else {
             fir.reset();
             history.prepare(delays, delay_budget, false);

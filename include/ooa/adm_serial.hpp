@@ -107,6 +107,14 @@ struct AdmSerialOptions {
     std::vector<AdmTransportLayout> transports;
     // Same values for every snapshot, including after resynchronisation.
     std::optional<AdmMatrixVariables> matrix_variables;
+    // Buffered input uses write/write_multi and pull instead of read/read_multi.
+    bool matrix_fir{};
+    std::uint32_t matrix_max_delay_samples{}; // Per stage. Zero selects a quarter second.
+};
+
+struct AdmSerialOutput {
+    std::shared_ptr<const SceneFrame> frame;
+    std::shared_ptr<const AdmMetadata> metadata; // Snapshot at output time, null while waiting.
 };
 
 // Experimental serial ADM (ITU-R BS.2125) reader. Each S-ADM frame describes
@@ -144,6 +152,19 @@ public:
     // unread sample and epoch. Advance each block by the returned length.
     [[nodiscard]] OOA_CPP_PUBLIC std::shared_ptr<const SceneFrame> read_multi(
         std::span<const AdmTransportPcm> inputs, std::uint32_t max_frames);
+    // In buffered mode advance input by the accepted count, then pull all
+    // available output. Zero with remaining input requests a pull first.
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t write(const float* interleaved, std::uint32_t max_frames);
+    [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t write_multi(
+        std::span<const AdmTransportPcm> inputs, std::uint32_t max_frames);
+    // Preview the next output. Commit only after successfully taking ownership.
+    // An empty frame needs more input until finish() has sealed the last segment.
+    [[nodiscard]] OOA_CPP_PUBLIC AdmSerialOutput pull(std::uint32_t max_frames);
+    OOA_CPP_PUBLIC void commit_pull() noexcept;
+    OOA_CPP_PUBLIC void finish();
+    // True once input is sealed. Call pull until it returns an empty frame.
+    [[nodiscard]] OOA_CPP_PUBLIC bool finished() const noexcept;
+    [[nodiscard]] OOA_CPP_PUBLIC bool buffered() const noexcept;
     // Samples of the current frame not yet read.
     [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t remaining() const noexcept;
     // Drops the metadata state, any kept divided chunks and any unread PCM:

@@ -237,6 +237,38 @@ void check_serial() {
     check(next && next->data().info.start_sample == 2 && serial->metadata()->elements.size() == 1 &&
           next->plane(serial->metadata()->elements[0].signal)->samples == std::vector<float>{0.25f, -0.25f},
           "incorrect divided S-ADM PCM");
+
+    // Queue both intervals. The divided frame can arrive before the first
+    // output, but cannot seal the stream until its last chunk is present.
+    options.matrix_fir = true;
+    auto buffered = ooa::AdmSerialReader::create(options);
+    const auto opening = buffered->push(serial_frame(2, "00:00:01.00000", "full", afe.c_str()));
+    check(buffered->buffered() && buffered->write(interleaved, 2) == 2, "buffered input failed");
+    const auto initial = buffered->metadata();
+    check(buffered->push(chunk(statics, 1)).status == ooa::AdmSerialStatus::partial,
+          "buffered static chunk was not retained");
+    try {
+        buffered->finish();
+        throw std::runtime_error("accepted an incomplete divided frame");
+    } catch (const ooa::AdmReaderError& error) {
+        check(error.diagnostic().kind == ooa::AdmErrorKind::invalid_argument && !buffered->finished(),
+              "incorrect partial frame diagnostic");
+    }
+    check(buffered->push(chunk(channel, 2)).header.start_sample == 2 &&
+          buffered->write(interleaved, 2) == 2 && !buffered->pull(4).frame, "incorrect lookahead");
+    const auto second = buffered->metadata();
+    buffered->finish();
+    check(buffered->finished() && buffered->pull(2).metadata == initial, "missing initial snapshot");
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto [scene, snapshot] = buffered->pull(1);
+        check(scene && snapshot == (i < 2 ? initial : second) &&
+              scene->data().info.start_sample == i && scene->data().info.epoch == opening.epoch &&
+              scene->plane(snapshot->elements[0].signal)->samples == std::vector<float>{interleaved[1 + 2*(i%2)]},
+              "incorrect buffered S-ADM preview or clock");
+        buffered->commit_pull();
+    }
+    check(!buffered->pull(1).frame, "buffered S-ADM output longer than input");
+
     try {
         (void)serial->push("<frame");
     } catch (const ooa::AdmReaderError& error) {
