@@ -12,6 +12,8 @@ namespace psr {
 
 // OOA quadrature for the angular metadata in TS 103 491 §7.8.11.28.
 // TS 103 584 §5.2.1 specifies the point panner on the unit sphere.
+inline constexpr unsigned cell_degrees = 15;
+
 template<class Visit>
 inline void spread_axis(double centre_deg, double width, bool reflect_full, Visit sample) noexcept {
     const double half = .5 * width;
@@ -22,8 +24,8 @@ inline void spread_axis(double centre_deg, double width, bool reflect_full, Visi
     // Grow the interval outwards. Each new edge cell starts with zero
     // weight, leaving all completed 15° cells in place.
     const auto span = [&](double centre, double radius, double weight, bool reflect) {
-        for (double start = 0; start < radius; start += 15) {
-            const double length = std::min(15., radius - start);
+        for (double start = 0; start < radius; start += cell_degrees) {
+            const double length = std::min<double>(cell_degrees, radius - start);
             const double offset = start + .5 * length;
             const double share = weight * length / (2 * radius);
             if (!reflect) sample(centre - offset, share, false);
@@ -96,16 +98,30 @@ struct Accumulator {
                 norm += g;
             }
             const double scale = weight / norm;
-            for (unsigned i = 0; i < gains.size(); ++i) power[i] += scale * gains[i];
+            for (unsigned i = 0; i < gains.size(); ++i) power[pcm_plane(i)] += scale * gains[i];
         };
-        if (layout) accumulate(psr_raw(*layout, p));
+        if (layout) pan(*layout, p, accumulate);
         else accumulate(psr_51_raw(p));
         total += weight;
     }
 };
 
+// Above 330° the fixed longitude contribution depends on latitude and
+// spread, but not on the moving centre's longitude. Keep the weighted
+// half-grid intact so the summation order is unchanged on a cache hit.
+struct FixedLongitude {
+    struct Key {
+        std::optional<PsrLayout> layout;
+        double elevation, width, height;
+        bool arc_cap;
+        bool operator==(const Key&) const = default;
+    };
+    Key key{};
+    Accumulator half;
+};
+
 inline auto angular_power(std::optional<PsrLayout> layout, double az, double el, bool arc_cap,
-                          PointSpread spread) noexcept {
+                          PointSpread spread, FixedLongitude* fixed) noexcept {
     Accumulator sum, half;
     const auto aperture = arc_cap ? spread.second : 0.;
     // A latitude arc collapses at either pole. A complete sphere has no
@@ -116,20 +132,39 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         spread.first = 0;
     }
     if (full < 1) {
+        const FixedLongitude::Key key{layout, el, spread.first, spread.second, arc_cap};
+        const bool reuse = fixed && spread.first > 330 && fixed->key == key;
+        // A rectangle shares latitude rows across all longitudes. The
+        // moving and fixed grids each span at most one complete turn.
+        struct Latitude { double sine, cosine, weight; };
+        std::array<Latitude, 2 * (360 / cell_degrees)> latitudes;
+        unsigned count = 0;
+        if (aperture == 0) {
+            spread_axis(el, spread.second, false, [&](double e, double weight, bool) {
+                const double angle = e * std::numbers::pi / 180;
+                latitudes[count++] = {std::sin(angle), std::cos(angle), weight};
+            });
+        }
         // On the fixed longitude grid, reflected arcs have the same
         // weights and exchange each left/right pair. Reflection maps the
         // ring bearings onto themselves, including after the polar turn.
         spread_axis(az, spread.first, true, [&](double a, double weight, bool reflect) {
+            if (reflect && reuse) return;
             auto& dest = reflect ? half : sum;
             if (aperture > 0) {
                 cap_samples(a, el, aperture, (1 - full) * weight, [&](Vector p, double w) { dest.add(layout, p, w); });
             } else {
                 // Extending the meridian through a pole rotates the azimuth by 180°.
-                spread_axis(el, spread.second, false, [&](double e, double we, bool) {
-                    dest.add(layout, direction(a, e), weight * we);
-                });
+                const double angle = a * std::numbers::pi / 180;
+                const double c = std::cos(angle), s = std::sin(angle);
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto [z, radius, share] = latitudes[i];
+                    dest.add(layout, {radius * c, radius * s, z}, weight * share);
+                }
             }
         });
+        if (reuse) half = fixed->half;
+        else if (fixed && half.total > 0) *fixed = {key, half};
     }
     if (full > 0)
         cap_samples(0, 90, 360, full, [&](Vector p, double w) { sum.add(layout, p, w); });
@@ -155,7 +190,8 @@ struct PsrExtentPower {
 // Both radial endpoints use the same angular distribution. Factor out
 // the nearer attenuation to preserve a finite gain/radius for large radii.
 [[nodiscard]] inline PsrExtentPower psr_extent_power(std::optional<PsrLayout> layout, double az, double el,
-                                                     bool arc_cap, PointSpread spread, PointRadius radial) noexcept {
+                                                     bool arc_cap, PointSpread spread, PointRadius radial,
+                                                     psr::FixedLongitude* fixed = nullptr) noexcept {
     PsrExtentPower out;
     out.scale_radius = std::max(1., std::min(radial.radius, radial.radius_aux));
     double directional = 0, uniform = 0;
@@ -177,7 +213,7 @@ struct PsrExtentPower {
             if (layout) point(psr_gains(*layout, az, el));
             else point(psr_51_gains(az, el));
         } else {
-            const auto sum = psr::angular_power(layout, az, el, arc_cap, spread);
+            const auto sum = psr::angular_power(layout, az, el, arc_cap, spread, fixed);
             const double scale = directional / sum.total;
             for (unsigned i = 0; i < sum.power.size(); ++i) out.power[i] = sum.power[i] * scale;
         }

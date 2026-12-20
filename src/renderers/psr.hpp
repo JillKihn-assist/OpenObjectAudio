@@ -150,28 +150,22 @@ auto virtual_folds(const std::array<Vector, N>& equator, const VirtualHull<N>& h
 inline const auto folds5 = virtual_folds(equator5, virtual5);
 inline const auto folds7 = virtual_folds(equator7, virtual7);
 
-template<std::size_t N>
-auto output(const std::array<double, N>& gains) noexcept {
-    std::array<double, 12> out{};
-    for (unsigned i = 0; i < N; ++i) out[i < 3 ? i : i + 1] = gains[i]; // Skip LFE.
-    return out;
+// Lower-hemisphere virtual speakers fold into the equator only. Let
+// point and extent consumers work on exactly the contributing channels.
+template<class Visit>
+inline auto pan(PsrLayout layout, Vector p, Visit visit) noexcept {
+    const bool upper = p.z > 0;
+    p.z = std::abs(p.z);
+    if (layout == PsrLayout::surround_5_1_4)
+        return upper ? visit(upper54.pan(p)) : visit(virtual5.pan(p, folds5));
+    if (layout == PsrLayout::surround_7_1_4 && upper) return visit(upper74.pan(p));
+    return visit(virtual7.pan(p, folds7));
 }
 
 } // namespace psr
 
-// Point amplitudes in PCM plane order, before unit-power normalization.
-[[nodiscard]] inline std::array<double, 12> psr_raw(PsrLayout layout, psr::Vector p) noexcept {
-    using namespace psr;
-    const bool upper = p.z > 0;
-    p.z = std::abs(p.z);
-    if (layout == PsrLayout::surround_5_1_4)
-        return upper ? output(upper54.pan(p)) : output(virtual5.pan(p, folds5));
-    if (layout == PsrLayout::surround_7_1_4 && upper) return output(upper74.pan(p));
-    return output(virtual7.pan(p, folds7));
-}
-
 [[nodiscard]] inline auto psr_gains(PsrLayout layout, psr::Vector p) noexcept {
-    return psr::normalized(psr_raw(layout, p));
+    return psr::pan(layout, p, [](const auto& gains) { return psr::normalized<12>(gains); });
 }
 
 [[nodiscard]] inline auto psr_gains(PsrLayout layout, double azimuth_deg, double elevation_deg) noexcept {

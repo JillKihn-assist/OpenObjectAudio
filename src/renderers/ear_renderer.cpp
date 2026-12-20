@@ -367,6 +367,7 @@ struct ObjectCalculator {
     };
     std::array<PsrEntry, 8> psr_cache{};
     std::size_t psr_used{}, psr_next{};
+    detail::psr::FixedLongitude psr_fixed;
     // BS.2127 splits an object's gains into a direct part, scaled by
     // sqrt(1 - diffuse), and a diffuse part, scaled by sqrt(diffuse).
     enum class Part { direct, diffuse } part = Part::direct;
@@ -728,7 +729,7 @@ struct ObjectCalculator {
                 for (const auto& entry : std::span(psr_cache).first(psr_used))
                     if (entry.key == key) return entry.value;
                 auto& slot = psr_cache[psr_next];
-                slot = {key, detail::psr_extent_power(psr_auto, az, el, controls.arc_cap, spread, radial)};
+                slot = {key, detail::psr_extent_power(psr_auto, az, el, controls.arc_cap, spread, radial, &psr_fixed)};
                 psr_next = (psr_next + 1) % psr_cache.size();
                 psr_used = std::min(psr_used + 1, psr_cache.size());
                 return slot.value;

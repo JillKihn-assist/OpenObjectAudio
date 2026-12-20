@@ -120,12 +120,19 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
     return result;
 }
 
-template<std::size_t N>
-inline auto normalized(std::array<double, N> out) noexcept {
+// The panners only carry full-band gains. Insert the LFE slot at the
+// PCM boundary, after any per-ray power calculations.
+constexpr unsigned pcm_plane(unsigned i) noexcept {
+    return i < 3 ? i : i + 1;
+}
+
+template<std::size_t Channels, std::size_t N>
+inline auto normalized(const std::array<double, N>& gains) noexcept {
     double power = 0;
-    for (const auto g : out) power += g * g;
+    for (const auto g : gains) power += g * g;
     const double scale = 1 / std::sqrt(power);
-    for (auto& g : out) g *= scale;
+    std::array<double, Channels> out{};
+    for (unsigned i = 0; i < N; ++i) out[pcm_plane(i)] = gains[i] * scale;
     return out;
 }
 

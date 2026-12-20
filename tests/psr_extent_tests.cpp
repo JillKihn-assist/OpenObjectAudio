@@ -176,10 +176,37 @@ void cap_motion(Layout layout) {
     }
 }
 
+void longitude_motion() {
+    ooa::detail::psr::FixedLongitude fixed;
+    const auto move = [&](Layout layout, double el, bool arc, double w, double h) {
+        const ooa::PointSpread spread{0, 1, w, h};
+        for (const double az : {-179., 13., 87.}) {
+            const ooa::PointRadius radial{0, 1, az < 0 ? 1. : .5, 2.};
+            const auto expected = ooa::detail::psr_extent_power(layout, az, el, arc, spread, radial);
+            const auto actual = ooa::detail::psr_extent_power(layout, az, el, arc, spread, radial, &fixed);
+            if (actual.power != expected.power || actual.scale_radius != expected.scale_radius)
+                throw std::runtime_error("fixed longitude grid changed moving source");
+        }
+    };
+    // Vary one grid coordinate at a time. A stationary latitude permits
+    // reuse even as the longitude and radial attenuation change.
+    using enum PsrLayout;
+    Layout layout = surround_7_1_4;
+    move(layout, 0, true, 354, 354);
+    move(layout, 43, true, 354, 354);
+    move(layout, 43, true, 342, 354);
+    move(layout, 43, true, 342, 72);
+    move(layout, 43, false, 342, 72);
+    move(std::nullopt, 43, false, 342, 72);
+    move(surround_5_1_4, -90, false, 360, 354);
+    move(surround_5_1_4, -90, true, 360, 354);
+}
+
 } // namespace
 
 int main() {
     try {
+        longitude_motion();
         struct Target { Layout layout; unsigned full_band; };
         for (const auto& [layout, n] : {Target{std::nullopt, 5}, Target{PsrLayout::surround_7_1, 7},
                                         Target{PsrLayout::surround_5_1_4, 9}, Target{PsrLayout::surround_7_1_4, 11}}) {
