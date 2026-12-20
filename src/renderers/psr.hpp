@@ -3,6 +3,8 @@
 
 #include "psr_51.hpp"
 
+#include <algorithm>
+
 namespace ooa::detail {
 
 enum class PsrLayout { surround_7_1, surround_5_1_4, surround_7_1_4 };
@@ -19,64 +21,126 @@ inline constexpr std::array heights{
 inline constexpr auto upper54 = make_hull<7 + 2 * 4>(hemisphere(equator5, heights));
 inline constexpr auto upper74 = make_hull<9 + 2 * 4>(hemisphere(equator7, heights));
 
-// On a pentagon or heptagon, averaging all triangles containing a ray
-// changes their relative weights abruptly across a diagonal. Average the
-// full triangulations instead. At a fixed edge of a convex polygon, each
-// choice of third vertex leaves two independently triangulated subpolygons.
+// ETSI TS 103 584 §§6.3.3.2–4 on OOA geometry. Each empty hemisphere
+// receives a ring at |el|=45°, one virtual speaker per equatorial ray.
+// The sides are quadrilaterals, the polar face a pentagon or heptagon.
 template<std::size_t N>
-consteval auto cap_splits(const std::array<unsigned, N>& order) {
-    constexpr unsigned catalan[]{1, 1, 2, 5, 14, 42}; // n vertices have C(n-2) triangulations.
-    std::array<std::uint64_t, 1u << N> masks{};
-    const auto mark = [&](auto self, unsigned a, unsigned b, unsigned index, std::uint64_t bit) -> void {
-        for (unsigned i = a + 1; i < b; ++i) {
-            const auto right_count = catalan[b - i - 1];
-            const auto pairs = catalan[i - a - 1] * right_count;
-            if (index >= pairs) {
-                index -= pairs;
-                continue;
-            }
-            masks[(1u << order[a]) | (1u << order[i]) | (1u << order[b])] |= bit;
-            self(self, a, i, index / right_count, bit);
-            self(self, i, b, index % right_count, bit);
-            break;
-        }
+struct VirtualHull {
+    using Gains = std::array<double, N>;
+    using Folds = std::array<Gains, N>;
+    struct Arc {
+        Vector left, right; // Rows of the inverse horizontal basis.
+        unsigned i, j;
     };
-    for (unsigned i = 0; i < catalan[N - 2]; ++i) mark(mark, 0, N - 1, i, std::uint64_t{1} << i);
-    return masks;
-}
+    struct Diagonal {
+        Vector normal;
+        Gains change;
+    };
 
-// ETSI TS 103 584 §§6.3.3.2–4 on OOA geometry. Equatorial gaps are
-// below 180 degrees. Each empty hemisphere receives a ring at |el|=45,
-// one virtual speaker per full-range equatorial speaker. This gives one
-// quadrilateral per arc plus all n-choose-3 triangles of the polar cap.
-template<std::size_t N>
-consteval auto virtual_hull(std::array<Vector, N> equator, std::array<unsigned, N> azimuth_order) {
-    auto ring = equator;
-    for (auto& p : ring) p = {h * p.x, h * p.y, h};
-    auto hull = make_hull<4 * N + N * (N - 1) * (N - 2) / 6>(hemisphere(equator, ring));
-    const auto splits = cap_splits(azimuth_order);
-    for (auto& t : hull.triangles) {
-        const auto [i, j, k] = t.vertices; // descending indices
-        if (k >= N) t.cap_splits = splits[(1u << (i - N)) | (1u << (j - N)) | (1u << (k - N))];
+    std::array<Arc, N> arcs{};
+    std::array<Vector, N> base{};
+    std::array<Diagonal, N * (N - 3) / 2> diagonals{};
+
+    consteval VirtualHull(std::array<Vector, N> equator, std::array<unsigned, N> order) {
+        auto ring = equator;
+        for (auto& p : ring) p = {h * p.x, h * p.y, h};
+        unsigned d = 0;
+        for (unsigned a = 0; a < N; ++a) {
+            const auto i = order[a], next = order[(a + 1) % N];
+            const auto x = equator[i], y = equator[next];
+            const auto det = cross(x, y).z;
+            arcs[a] = {{y.y / det, -y.x / det, 0}, {-x.y / det, x.x / det, 0}, i, next};
+
+            // For each complete triangulation start in the triangle on
+            // edge (0,N-1) and walk to the ray. Crossing a diagonal adds
+            // the new triangle's inverse minus the previous inverse. Both
+            // agree on the diagonal, so this difference acts only along
+            // its normal n, positive on the arc from a to b.
+            for (unsigned b = a + 2; b < N; ++b) {
+                const bool root = a == 0 && b == N - 1;
+                const auto j = order[b];
+                const Vector n = cross(ring[j], ring[i]);
+                Diagonal edge{n, {}};
+                for (unsigned t = 1; t < N; ++t) {
+                    const unsigned span = b - a;
+                    if (t == span) continue;
+                    const auto k = order[(a + t) % N];
+                    // A triangle occurs once per independent triangulation
+                    // of the three remaining polygons. A gap of m edges
+                    // leaves C(m-1) possibilities. The common divisor
+                    // (5 or 42 triangulations) cancels in normalization.
+                    constexpr unsigned catalan[]{1, 1, 2, 5, 14};
+                    const auto lo = std::min(t, span), hi = std::max(t, span);
+                    const auto copies = catalan[lo - 1] * catalan[hi - lo - 1] * catalan[N - hi - 1];
+                    const double scale = copies / dot(n, ring[k]);
+                    const auto add = [&](unsigned v, Vector row) {
+                        if (root) {
+                            base[v].x += scale * row.x;
+                            base[v].y += scale * row.y;
+                            base[v].z += scale * row.z;
+                        } else {
+                            const double sign = t < span ? 1 : -1;
+                            edge.change[v] += sign * scale * dot(row, n) / dot(n, n);
+                        }
+                    };
+                    add(i, cross(ring[k], ring[j]));
+                    add(j, cross(ring[i], ring[k]));
+                    add(k, n);
+                }
+                if (!root) diagonals[d++] = edge;
+            }
+        }
     }
-    return hull;
-}
 
-inline constexpr auto virtual5 = virtual_hull(equator5, {4, 1, 2, 0, 3});
-inline constexpr auto virtual7 = virtual_hull(equator7, {6, 4, 1, 2, 0, 3, 5});
+    Gains pan(Vector p, const Folds& folds) const noexcept {
+        Gains gains{};
+        for (const auto& [left, right, i, j] : arcs) {
+            const double a = dot(left, p), b = dot(right, p);
+            if (a < -epsilon || b < -epsilon) continue;
+            const double l = std::max(0., a), r = std::max(0., b);
+            if (p.z > l + r + epsilon) continue;
+            // The horizontal contributions from both virtual speakers
+            // total p.z at 45°. The two diagonal splits give the smallest
+            // and largest possible left contribution. Average them before
+            // adding folded and direct amplitudes.
+            const double u = .5 * (std::max(0., p.z - r) + std::min(l, p.z));
+            const double v = p.z - u;
+            gains[i] = l - u > epsilon ? l - u : 0;
+            gains[j] = r - v > epsilon ? r - v : 0;
+            const double first = u > h * epsilon ? u / h : 0;
+            const double second = v > h * epsilon ? v / h : 0;
+            for (unsigned k = 0; k < N; ++k) gains[k] += first * folds[i][k] + second * folds[j][k];
+            return gains;
+        }
+
+        Gains cap{};
+        for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
+        for (const auto& edge : diagonals) {
+            const double distance = std::max(0., dot(edge.normal, p));
+            for (unsigned i = 0; i < N; ++i) cap[i] += distance * edge.change[i];
+        }
+        for (unsigned i = 0; i < N; ++i) {
+            const double contribution = cap[i] > epsilon ? cap[i] : 0;
+            for (unsigned k = 0; k < N; ++k) gains[k] += contribution * folds[i][k];
+        }
+        return gains;
+    }
+};
+
+inline constexpr VirtualHull<5> virtual5(equator5, {4, 1, 2, 0, 3});
+inline constexpr VirtualHull<7> virtual7(equator7, {6, 4, 1, 2, 0, 3, 5});
 
 // §6.3.3.6. Project each virtual speaker to three equatorial rays at
 // azimuth offsets -45, 0, +45. The centre hits the same-index speaker.
 // Sum their powers, with each outer ray attenuated by 3 dB.
-template<std::size_t N, std::size_t Vertices, std::size_t Faces>
-auto virtual_folds(const std::array<Vector, N>& equator, const Hull<Vertices, Faces>& hull) noexcept {
-    static_assert(Vertices == 2 * N);
+template<std::size_t N>
+auto virtual_folds(const std::array<Vector, N>& equator, const VirtualHull<N>& hull) noexcept {
     constexpr double side_power = 0.5011872336272722;
     std::array<std::array<double, N>, N> folds{};
     for (unsigned i = 0; i < N; ++i) {
         const auto [x, y, z] = equator[i];
-        const auto a = hull.pan({h * (x + y), h * (y - x), 0});
-        const auto b = hull.pan({h * (x - y), h * (y + x), 0});
+        const auto a = hull.pan({h * (x + y), h * (y - x), 0}, {});
+        const auto b = hull.pan({h * (x - y), h * (y + x), 0}, {});
         for (unsigned j = 0; j < N; ++j)
             folds[i][j] = std::sqrt((i == j) + side_power * (a[j] * a[j] + b[j] * b[j]));
     }
@@ -90,31 +154,24 @@ template<std::size_t N>
 auto output(const std::array<double, N>& gains) noexcept {
     std::array<double, 12> out{};
     for (unsigned i = 0; i < N; ++i) out[i < 3 ? i : i + 1] = gains[i]; // Skip LFE.
-    return normalized(out);
-}
-
-template<std::size_t Vertices, std::size_t N>
-auto folded(const std::array<double, Vertices>& gains, const std::array<std::array<double, N>, N>& folds) noexcept {
-    static_assert(Vertices == 2 * N);
-    std::array<double, N> mixed{};
-    for (unsigned i = 0; i < N; ++i) {
-        mixed[i] = gains[i];
-        for (unsigned j = 0; j < N; ++j) mixed[i] += gains[N + j] * folds[j][i];
-    }
-    return output(mixed);
+    return out;
 }
 
 } // namespace psr
 
-// Unit point source on a nominal OOA target, in PCM plane order.
-[[nodiscard]] inline std::array<double, 12> psr_gains(PsrLayout layout, psr::Vector p) noexcept {
+// Point amplitudes in PCM plane order, before unit-power normalization.
+[[nodiscard]] inline std::array<double, 12> psr_raw(PsrLayout layout, psr::Vector p) noexcept {
     using namespace psr;
     const bool upper = p.z > 0;
     p.z = std::abs(p.z);
     if (layout == PsrLayout::surround_5_1_4)
-        return upper ? output(upper54.pan(p)) : folded(virtual5.pan(p), folds5);
+        return upper ? output(upper54.pan(p)) : output(virtual5.pan(p, folds5));
     if (layout == PsrLayout::surround_7_1_4 && upper) return output(upper74.pan(p));
-    return folded(virtual7.pan(p), folds7);
+    return output(virtual7.pan(p, folds7));
+}
+
+[[nodiscard]] inline auto psr_gains(PsrLayout layout, psr::Vector p) noexcept {
+    return psr::normalized(psr_raw(layout, p));
 }
 
 [[nodiscard]] inline auto psr_gains(PsrLayout layout, double azimuth_deg, double elevation_deg) noexcept {

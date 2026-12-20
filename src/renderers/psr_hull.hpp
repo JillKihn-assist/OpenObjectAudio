@@ -2,10 +2,8 @@
 #pragma once
 
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <numbers>
 
 namespace ooa::detail::psr {
@@ -46,8 +44,8 @@ constexpr auto hemisphere(const std::array<Vector, N>& equator, const std::array
 
 struct Triangle {
     std::array<unsigned, 3> vertices;
+    bool sole_triangle; // Exactly three speakers on this supporting plane.
     std::array<Vector, 3> inverse;
-    std::uint64_t cap_splits{}; // Triangulations containing this triangle, for caps larger than four.
 };
 
 inline constexpr double epsilon = 1e-12;
@@ -62,21 +60,13 @@ struct Hull {
     std::array<double, Vertices> pan(Vector p) const noexcept {
         std::array<double, Vertices> gains{};
         unsigned first = 0;
-        std::uint64_t covered = 0;
-        for (const auto& [v, inverse, splits] : triangles) {
+        for (const auto& [v, sole_triangle, inverse] : triangles) {
             const std::array g{dot(inverse[0], p), dot(inverse[1], p), dot(inverse[2], p)};
             if (g[0] < -epsilon || g[1] < -epsilon || g[2] < -epsilon) continue;
-            if (splits) {
-                // OOA automatic mode counts each full cap triangulation
-                // once, including on its diagonals and at its vertices.
-                if (first) continue;
-                const auto weight = std::popcount(splits & ~covered);
-                covered |= splits;
-                for (unsigned i = 0; i < 3; ++i)
-                    if (g[i] > epsilon) gains[v[i]] += weight * g[i];
-                continue;
+            if (!first && sole_triangle && g[0] > epsilon && g[1] > epsilon && g[2] > epsilon) {
+                for (unsigned i = 0; i < 3; ++i) gains[v[i]] = g[i];
+                return gains;
             }
-            if (covered) continue;
             unsigned active = 0;
             for (unsigned i = 0; i < 3; ++i)
                 if (g[i] > epsilon) active |= 1u << v[i];
@@ -87,8 +77,7 @@ struct Hull {
             if (first) break;
             first = active;
         }
-        // The mean's divisor cancels in final normalization. Equatorial
-        // rays used to construct virtual folds have just one solution.
+        // The mean's divisor cancels in final normalization.
         return gains;
     }
 };
@@ -114,13 +103,16 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
                     normal.z += row.z /= det;
                 }
                 bool face = true;
+                unsigned coplanar = 0;
                 for (auto p : speakers) {
-                    if (dot(normal, p) > 1 + epsilon) {
+                    const double projection = dot(normal, p);
+                    if (projection > 1 + epsilon) {
                         face = false;
                         break;
                     }
+                    if (projection >= 1 - epsilon) ++coplanar;
                 }
-                if (face) result.triangles[count++] = {{i, j, k}, rows};
+                if (face) result.triangles[count++] = {{i, j, k}, coplanar == 3, rows};
             }
         }
     }

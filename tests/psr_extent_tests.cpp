@@ -73,6 +73,20 @@ void angular(Layout layout) {
         const double side = .5 * a * a / (a * a + b * b);
         check("smallest coded width", render(0, 0, arc, 3, 0), {side, side, 1 - 2 * side});
         check("full turn", render(21, 19, arc, 360, 48), render(-95, 19, arc, 360, 48));
+
+        // At 354°, blend the 22 full cells and two 12° edge cells
+        // with a complete turn. Evaluate both sides independently.
+        for (double el : {-37., 61.}) {
+            Power combined{};
+            const auto add = [&](double az, double weight) {
+                const auto p = render(az, el, arc, 0, 354);
+                for (unsigned i = 0; i < p.size(); ++i) combined[i] += weight * p[i];
+            };
+            for (int j = -12; j < 12; ++j) add((j + .5) * 15, .8 / 24);
+            for (int j = -11; j < 11; ++j) add(39 + (j + .5) * 15, .2 * 15 / 354);
+            for (double edge : {-171., 171.}) add(39 + edge, .2 * 12 / 354);
+            check("partial and complete turn", render(39, el, arc, 354, 354), combined);
+        }
     }
     for (double sign : {-1., 1.}) {
         Power meridian{};

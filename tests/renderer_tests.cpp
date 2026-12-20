@@ -2253,8 +2253,8 @@ void psr_motion() {
     source.point_geometry = PointGeometry{{}, {{0, 27, 2, 3}, {27, 48, .25, 1}}};
     setup.renderer->reset(7);
     const auto all = render(*setup.renderer, data);
-    // Split into instantaneous samples to force an independent panner
-    // evaluation on each side of a control change.
+    // A clone starts with a fresh calculator. Evaluate each instantaneous
+    // reference without reusing powers computed during the full ramp.
     for (unsigned i : {0u, 5u, 12u, 13u, 22u, 26u, 27u, 45u, 47u}) {
         const auto state = sample_physical(fade, i);
         auto single = point(i, 1, PhysicalRamp{i, i, state, state});
@@ -2264,11 +2264,42 @@ void psr_motion() {
         spread.end = radius.end = 1;
         single.elements[0].point_controls = PointControls{0, true, {}, {spread}};
         single.elements[0].point_geometry = PointGeometry{{}, {radius}};
-        setup.renderer->reset(7);
-        const auto one = render(*setup.renderer, single);
+        auto reference = setup.renderer->clone(7);
+        check(bool(reference), "PSR reference clone");
+        reference->reset(7);
+        const auto one = render(*reference, single);
         for (std::size_t c = 0; c < all.planes.size(); ++c)
             check(one.planes[c][0] == all.planes[c][i], "PSR fade across control segments");
     }
+}
+
+void psr_shared_direction() {
+    const auto layout = make_layout(LayoutPreset::surround_5_1);
+    auto setup = EarRenderer::create(layout, 48000, 7, {.psr_5_1 = true});
+    check(bool(setup.renderer), "shared PSR direction");
+    const ObjectState a{{0, 1, 0}}, b{{0, 1, 0}, .25};
+    const auto step = [&](int at, SpeakerLayout first, SpeakerLayout second, double radius,
+                          double pair, double centre) {
+        auto data = point(at, 1, PhysicalRamp{at, at, a, a});
+        data.elements.push_back({kit, MonoObject{voice, PhysicalRamp{at, at, b, b}, {}}});
+        data.elements[0].point_controls = PointControls{0, false, std::move(first), {}};
+        data.elements[1].point_controls = PointControls{0, false, std::move(second), {}};
+        data.elements[1].point_geometry = PointGeometry{{}, {{0, 1, radius, radius}}};
+        if (at == 1) std::ranges::reverse(data.elements);
+        const auto input = SceneFrame::create(data, {{singer, .5}, {kit, .5}});
+        check(bool(input), "coincident physical objects");
+        const auto out = setup.renderer->process(*input.frame);
+        check(bool(out.audio), "coincident PSR render");
+        for (unsigned i = 0; i < layout.size(); ++i)
+            close(out.audio->planes[i][0], i < 2 ? pair : i == 2 ? centre : 0, 1e-6,
+                  "per-object PSR exclusion, attenuation and smoothing");
+    };
+    // Both objects point to centre. First redirect the louder one,
+    // then suppress it and double the quieter one's radius. Releasing
+    // the first object starts from silence while the other changes route.
+    step(0, {layout[2]}, {}, 1, std::sqrt(.125), .125);
+    step(1, {layout[0], layout[1], layout[2], layout[4], layout[5]}, {}, 2, 0, .125);
+    step(2, {}, {layout[2]}, 1, .25 * std::sqrt(.125), .5);
 }
 
 void point_screen_mapping() {
@@ -2806,6 +2837,7 @@ int main() {
         point_snap_and_exclusion();
         point_spread_segments();
         psr_motion();
+        psr_shared_direction();
         point_screen_mapping();
         point_radius_and_spread();
         physical_layout_mixes();

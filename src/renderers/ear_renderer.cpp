@@ -351,6 +351,20 @@ struct ObjectCalculator {
     std::optional<detail::AdmScreenEdges> screen; // Of the reproduction screen.
     bool psr_5_1{};
     std::optional<detail::PsrLayout> psr_auto;
+    // Cache power before output permutation and exclusions. A small ring
+    // lets interleaved stationary objects share the same renderer across
+    // reads without storing a history for every object ID.
+    struct PsrKey {
+        double azimuth, elevation, width, height, radius, radius_aux;
+        bool arc;
+        bool operator==(const PsrKey&) const = default;
+    };
+    struct PsrEntry {
+        PsrKey key;
+        detail::PsrExtentPower value;
+    };
+    std::array<PsrEntry, 8> psr_cache{};
+    std::size_t psr_used{}, psr_next{};
     // BS.2127 splits an object's gains into a direct part, scaled by
     // sqrt(1 - diffuse), and a diffuse part, scaled by sqrt(diffuse).
     enum class Part { direct, diffuse } part = Part::direct;
@@ -700,12 +714,27 @@ struct ObjectCalculator {
         const auto& radial = controls.radius;
         const bool interval = radial.radius != radial.radius_aux;
         if (psr_5_1 || psr_auto) {
-            const auto [powers, scale_radius] = detail::psr_extent_power(psr_auto, az, el, controls.arc_cap,
-                                                                        spread, radial);
+            // At full aperture the integration grid loses its centre on
+            // that axis. The listener and a complete cap have no direction.
+            const bool uniform = radial.radius == 0 && radial.radius_aux == 0;
+            const bool sphere = controls.arc_cap && spread.second == 360;
+            const PsrKey key{uniform || sphere || spread.first == 360 ? 0 : az,
+                             uniform || spread.second == 360 ? 0 : el,
+                             uniform || sphere ? 0 : spread.first, uniform ? 0 : spread.second,
+                             radial.radius, radial.radius_aux, controls.arc_cap};
+            const auto& result = [&]() -> const detail::PsrExtentPower& {
+                for (const auto& entry : std::span(psr_cache).first(psr_used))
+                    if (entry.key == key) return entry.value;
+                auto& slot = psr_cache[psr_next];
+                slot = {key, detail::psr_extent_power(psr_auto, az, el, controls.arc_cap, spread, radial)};
+                psr_next = (psr_next + 1) % psr_cache.size();
+                psr_used = std::min(psr_used + 1, psr_cache.size());
+                return slot.value;
+            }();
             power.resize(targets.size());
-            for (std::size_t c = 0; c < targets.size(); ++c) power[c] = powers[targets[c]];
+            for (std::size_t c = 0; c < targets.size(); ++c) power[c] = result.power[targets[c]];
             if (!controls.excluded.empty()) redistribute(controls.excluded);
-            power_gains(state.gain / scale_radius, out);
+            power_gains(state.gain / result.scale_radius, out);
             return;
         }
         // OOA radial rule: EAR distance-dependent width inside the unit
@@ -789,8 +818,8 @@ struct ObjectCalculator {
         for (; sample < std::min(stop, ramp.end_sample); ++sample) {
             const auto state = sample_physical(ramp, sample);
             if (fixed_psr && sample != first) {
-                const auto scale = std::max(1.0, std::min(controls.radius.radius, controls.radius.radius_aux));
-                power_gains(state.gain / scale, values);
+                const auto& radius = controls.radius;
+                power_gains(state.gain / std::max(1.0, std::min(radius.radius, radius.radius_aux)), values);
             } else {
                 gains(state, values, controls, ramp);
             }

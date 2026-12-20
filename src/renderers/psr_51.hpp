@@ -5,8 +5,8 @@
 
 namespace ooa::detail {
 
-// Unit point source, output L R C LFE Ls Rs.
-[[nodiscard]] inline std::array<double, 6> psr_51_gains(psr::Vector p) noexcept {
+// Point amplitudes before normalization, output L R C LFE Ls Rs.
+[[nodiscard]] inline std::array<double, 6> psr_51_raw(psr::Vector p) noexcept {
     using namespace psr;
     // ETSI TS 103 584, Table 3 and §6.3.2.1. Tables 34 and 60 have
     // identical folds, so the two hemispheres share the same 15 triangles.
@@ -19,11 +19,15 @@ namespace ooa::detail {
     // §6.5.2 and Tables 34, 60. Convert -0.4576 dB and -10 dB to
     // amplitude before adding the virtual contributions to the direct ones.
     constexpr double same = 0.948680557214704, opposite = 0.31622776601683794;
-    return normalized(std::array<double, 6>{
+    return std::array<double, 6>{
         gains[L] + gains[front_l], gains[R] + gains[front_r], gains[C], 0,
         gains[Ls] + same * gains[rear_l] + opposite * gains[rear_r],
         gains[Rs] + same * gains[rear_r] + opposite * gains[rear_l],
-    });
+    };
+}
+
+[[nodiscard]] inline auto psr_51_gains(psr::Vector p) noexcept {
+    return psr::normalized(psr_51_raw(p));
 }
 
 [[nodiscard]] inline auto psr_51_gains(double azimuth_deg, double elevation_deg) noexcept {

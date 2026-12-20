@@ -214,6 +214,45 @@ void virtual_pole(PsrLayout layout) {
     }
 }
 
+void virtual_cap(PsrLayout layout) {
+    // Intersect rays with the ring plane. Off the diagonals, each
+    // triangulation contains exactly one triangle covering the point.
+    // Its three gains are proportional to the opposite subtriangle areas.
+    struct Point { double x, y; };
+    const auto area = [](Point a, Point b, Point c) {
+        return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    };
+    const auto speakers = equator(layout);
+    const auto vertex = [&](unsigned i) {
+        const auto az = speakers[i].azimuth * rad;
+        return Point{std::cos(az), std::sin(az)};
+    };
+    for (double az : {-173., -127., -62., 11., 49., 98., 156.}) {
+        for (double el : {-72., -81.}) {
+            const Point p{std::cos(az * rad) / std::tan(-el * rad), std::sin(az * rad) / std::tan(-el * rad)};
+            AutoGains expected{};
+            for (unsigned i = 0; i < speakers.size(); ++i)
+                for (unsigned j = i + 1; j < speakers.size(); ++j)
+                    for (unsigned k = j + 1; k < speakers.size(); ++k) {
+                        const auto a = vertex(i), b = vertex(j), c = vertex(k);
+                        const double u = area(p, b, c), v = area(a, p, c), w = area(a, b, p);
+                        if (std::min({u, v, w}) < 0) continue;
+                        constexpr unsigned ways[]{1, 1, 2, 5, 14};
+                        const auto copies = ways[j - i - 1] * ways[k - j - 1] * ways[speakers.size() + i - k - 1];
+                        const auto add = [&](unsigned index, double weight) {
+                            const auto fold = virtual_fold(layout, speakers[index].azimuth);
+                            for (unsigned n = 0; n < fold.size(); ++n)
+                                expected[n] += fold[n] * weight * copies / area(a, b, c);
+                        };
+                        add(i, u);
+                        add(j, v);
+                        add(k, w);
+                    }
+            compare(az, el, psr_gains(layout, az, el), expected);
+        }
+    }
+}
+
 void cap_edges(PsrLayout layout) {
     // Cross every diagonal and perimeter edge of the virtual cap in both
     // coordinates, including the boundary to the vertical quadrilaterals.
@@ -251,6 +290,7 @@ int main() {
         for (auto layout : {PsrLayout::surround_7_1, PsrLayout::surround_5_1_4, PsrLayout::surround_7_1_4}) {
             automatic_rings(layout);
             virtual_pole(layout);
+            virtual_cap(layout);
             cap_edges(layout);
         }
     } catch (const std::exception& error) {

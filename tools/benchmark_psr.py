@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Measure offline Renderer.process(NativeFrame) calls, including Python output copies.
+
+python3 -B tools/benchmark_psr.py --library build/libooa.so --reference old-sdk
+
+Each case runs in a fresh process. Timings exclude setup, warm-up, frame creation
+and DTS decoding. Peak RSS includes the Python host and retained output PCM.
+"""
+import argparse
+from array import array
+from concurrent.futures import ProcessPoolExecutor
+import hashlib
+import json
+import math
+import multiprocessing
+from pathlib import Path
+import statistics
+import sys
+from time import perf_counter_ns, process_time_ns
+
+
+RATE = 48000
+CHANNELS = {"5.1": 6, "7.1": 8, "5.1.4": 10, "7.1.4": 12}
+# Arc/cap mode, horizontal width, vertical height or aperture (degrees).
+CASES = {
+    "point": (False, 0, 0),
+    "rectangle": (False, 54, 27),
+    "wide-rectangle": (False, 354, 354),
+    "arc": (True, 354, 0),
+    "cap": (True, 0, 354),
+    "wide-arc-cap": (True, 354, 354),
+    "horizontal": (True, 354, 354),
+    "sphere": (True, 354, 360),
+    "hold": (True, 354, 354),
+    "two-holds": (True, 354, 354),
+    "steps": (True, 354, 354),
+    "gain": (True, 354, 354),
+    "snap": (True, 354, 354),
+    "meridian": (False, 24, 72),
+    "polar-cap": (True, 72, 90),
+    "controls": (True, 120, 66),
+}
+
+
+def frames(lib, case, args):
+    from ooa import scene as s
+    from ooa.render import create_native
+
+    if case.endswith(".dtsuhd"):
+        with lib.dts_reader(presentation="uhd_objects") as reader:
+            yield from reader.decode([(args.dts_dir / case).read_bytes()])
+        return
+
+    n = args.frames
+    duration = n * args.blocks
+    a, b = (-.73, .52, -.31), (.39, .68, .62)
+    if case == "horizontal":
+        a, b = (-.73, .52, 0.), (.39, .68, 0.)
+    if case in ("meridian", "polar-cap"):
+        # Cross the zenith halfway through the ramp. Keep the original
+        # endpoints in every frame, including the frame starting at the pole.
+        a, b = (-.015625, .03125, 1.), (.015625, -.03125, 1.)
+    first = s.Endpoint(a, .25 if case == "gain" else 1.)
+    held = case in ("hold", "two-holds")
+    last = s.Endpoint(a if held or case == "gain" else b, 1.)
+    end = 0 if held else duration
+    motion = s.Update(7, "physical_linear", "initial", 0, end, first, last)
+    arc_cap, w, h = CASES[case]
+    spreads = (s.PointSpread(0, n, w, h),)
+    geometry = None
+    if case == "controls":
+        # Non-coincident spread and radius boundaries inside the moving ramp.
+        spreads = (s.PointSpread(0, n // 3, w, h), s.PointSpread(n // 3, n, 48, 18))
+        geometry = s.PointGeometry(radii=(s.PointRadius(n // 4, 3 * n // 4, .5, 2),))
+    controls = s.PointControls(arc_cap, 90 if case == "snap" else 0, spreads=spreads)
+    element = s.Element(7, "object", (1,), (), gain_smoothing=.9978 if case in ("gain", "steps", "controls") else 0,
+                        point_controls=controls, point_geometry=geometry)
+    elements, ids, motions = (element,), (1,), (motion,)
+    if case == "two-holds":
+        other = s.Endpoint(b, 1.)
+        elements += (s.Element(11, "object", (2,), (), point_controls=controls),)
+        ids += (2,)
+        motions += (s.Update(11, "physical_linear", "initial", 0, 0, other, other),)
+    for start in range(0, duration, n):
+        if case == "steps":
+            t = math.tau * (start // n) / args.blocks
+            point = s.Endpoint((math.cos(t), math.sin(t), math.sin(3 * t)), 1.)
+            motions = (s.Update(7, "physical_linear", "initial", start, start, point, point),)
+        signals = (array("f", ((i % 251 - 125.5) / 256 for i in range(start, start + n))),)
+        if case == "two-holds":
+            signals += (array("f", ((i % 61 - 30.5) / 128 for i in range(start, start + n))),)
+        frame = s.SceneFrame(0, RATE, start, n, (0, n), ids, signals, elements, motions)
+        yield create_native(lib, frame)
+
+
+def peak_mib():
+    if sys.platform in ("linux", "darwin"):
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return rss / (1024 if sys.platform == "linux" else 1024 ** 2)
+    return None
+
+
+def measure(path, layout, case, args):
+    sys.path.insert(0, str(args.python_dir))
+    from ooa import Error, Library
+
+    try:
+        lib = Library.from_prefix(path) if path.is_dir() else Library(path.resolve())
+        if not lib.can_render_psr_extent():
+            raise RuntimeError(f"{path} requires ABI 1.56 or later with scene rendering")
+        return render(lib, layout, case, args)
+    except Error as exc:
+        # The parent loading the results may have no ooa module on its path.
+        raise RuntimeError(f"{path} {layout} {case}: {exc}") from None
+
+
+def render(lib, layout, case, args):
+    panner = "psr-5.1" if layout == "5.1" else "psr-auto"
+    timings = []
+    cpu_ns = 0
+    pcm = array("f")
+    samples = 0
+    with lib.renderer(layout, sample_rate=RATE, point_panner=panner) as renderer:
+        for frame in frames(lib, case, args):
+            with frame:
+                if not timings:
+                    start = perf_counter_ns()
+                    renderer.process(frame)
+                    cold_us = (perf_counter_ns() - start) / 1000
+                    renderer.reset(0)
+                cpu_start = process_time_ns()
+                start = perf_counter_ns()
+                block = renderer.process(frame)
+                elapsed = perf_counter_ns() - start
+                cpu_ns += process_time_ns() - cpu_start
+                timings.append(elapsed / 1000)
+                if (block.start_sample != samples or block.sample_count != frame.info().sample_count
+                        or len(block.planes) != CHANNELS[layout] or block.delay_samples or any(block.planes[3])):
+                    raise RuntimeError(f"{layout} {case} at {samples}: unexpected clock, layout or LFE")
+                samples += block.sample_count
+                for plane in block.planes:
+                    pcm.extend(plane)
+    if not any(pcm) or not all(map(math.isfinite, pcm)):
+        raise RuntimeError(f"{layout} {case}: missing, silent or non-finite output")
+    us = sum(timings)
+    return {"abi": lib.abi, "blocks": len(timings), "samples": samples, "warmup_block_us": cold_us,
+            "median_block_us": statistics.median(timings), "max_block_us": max(timings),
+            "us_per_sample": us / samples, "cpu_us_per_sample": cpu_ns / (samples * 1000),
+            "render_seconds_per_audio_second": us * RATE / (samples * 1e6),
+            "host_peak_mib": peak_mib(), "pcm_sha256": hashlib.sha256(pcm).hexdigest()}, pcm
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--library", type=Path, required=True, help="libooa shared library or SDK prefix")
+    parser.add_argument("--reference", type=Path, help="reference shared library or SDK prefix")
+    parser.add_argument("--python-dir", type=Path, default=Path(__file__).resolve().parents[1] / "python")
+    parser.add_argument("--layout", choices=CHANNELS, nargs="+", default=["7.1.4"])
+    parser.add_argument("--case", choices=CASES, nargs="+", default=list(CASES))
+    parser.add_argument("--frames", type=int, default=256, help="samples per synthetic block")
+    parser.add_argument("--blocks", type=int, default=8, help="blocks per synthetic motion")
+    parser.add_argument("--dts-dir", type=Path, help="also measure files from ooa_dts_host_fixture DIR --psr")
+    args = parser.parse_args()
+    if args.frames < 1 or args.blocks < 1:
+        parser.error("--frames and --blocks must be positive")
+    if args.frames < 4 and "controls" in args.case:
+        parser.error("the controls case needs at least 4 samples per block")
+    if args.dts_dir:
+        args.case.extend(("psr.dtsuhd", "psr-auto.dtsuhd", "psr-extent.dtsuhd"))
+
+    def run(path, layout, case):
+        with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as worker:
+            return worker.submit(measure, path, layout, case, args).result()
+
+    results = []
+    for layout in args.layout:
+        for case in args.case:
+            row = {"layout": layout, "case": case}
+            if args.reference:
+                reference, expected = run(args.reference, layout, case)
+                row["reference"] = reference
+            actual, pcm = run(args.library, layout, case)
+            row["library"] = actual
+            if args.reference:
+                if len(pcm) != len(expected) or actual["blocks"] != reference["blocks"]:
+                    raise RuntimeError(f"{layout} {case}: output lengths differ")
+                row["speedup"] = reference["us_per_sample"] / actual["us_per_sample"]
+                row["bit_identical"] = reference["pcm_sha256"] == actual["pcm_sha256"]
+                row["max_abs_delta"] = 0 if row["bit_identical"] else max(abs(a - b) for a, b in zip(pcm, expected))
+            results.append(row)
+    print(json.dumps({"sample_rate": RATE, "library": args.library, "reference": args.reference,
+                      "results": results}, default=str, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError) as error:
+        sys.exit(str(error))

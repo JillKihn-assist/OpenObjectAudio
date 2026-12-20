@@ -13,28 +13,37 @@ namespace psr {
 // OOA quadrature for the angular metadata in TS 103 491 §7.8.11.28.
 // TS 103 584 §5.2.1 specifies the point panner on the unit sphere.
 template<class Visit>
-inline void spread_axis(double centre_deg, double width, Visit sample) noexcept {
+inline void spread_axis(double centre_deg, double width, bool reflect_full, Visit sample) noexcept {
     const double half = .5 * width;
     if (half == 0) {
-        sample(centre_deg, 1.);
+        sample(centre_deg, 1., false);
         return;
     }
     // Grow the interval outwards. Each new edge cell starts with zero
     // weight, leaving all completed 15° cells in place.
-    const auto span = [&](double centre, double radius, double weight) {
+    const auto span = [&](double centre, double radius, double weight, bool reflect) {
         for (double start = 0; start < radius; start += 15) {
             const double length = std::min(15., radius - start);
             const double offset = start + .5 * length;
             const double share = weight * length / (2 * radius);
-            sample(centre - offset, share);
-            sample(centre + offset, share);
+            if (!reflect) sample(centre - offset, share, false);
+            sample(centre + offset, share, reflect);
         }
     };
     // Fade to a fixed grid over the last pair of cells of a full turn.
     const double full = std::max(0., (width - 330) / 30);
-    if (full < 1) span(centre_deg, half, 1 - full);
-    if (full > 0) span(0, 180, full);
+    if (full < 1) span(centre_deg, half, 1 - full, false);
+    if (full > 0) span(0, 180, full, reflect_full);
 }
+
+inline const auto bearings = [] {
+    std::array<std::array<double, 2>, 12> points{};
+    for (unsigned j = 0; j < points.size(); ++j) {
+        const double theta = (j + .5) * std::numbers::pi / 6;
+        points[j] = {std::cos(theta), std::sin(theta)};
+    }
+    return points;
+}();
 
 template<class Visit>
 inline void cap_samples(double az, double el, double aperture, double weight, Visit visit) noexcept {
@@ -57,9 +66,8 @@ inline void cap_samples(double az, double el, double aperture, double weight, Vi
             const double drop = depth * ((start + .5 * length) / aperture);
             const double z = 1 - drop;
             const double radius = std::sqrt(drop * (2 - drop));
-            for (int j = 0; j < 12; ++j) {
-                const double theta = (j + .5) * std::numbers::pi / 6;
-                const double x = radius * std::cos(theta), y = radius * std::sin(theta);
+            for (const auto& bearing : bearings) {
+                const double x = radius * bearing[0], y = radius * bearing[1];
                 visit(Vector{z * p.x + x * u.x + y * v.x, z * p.y + x * u.y + y * v.y,
                              z * p.z + x * u.z + y * v.z}, share);
             }
@@ -74,30 +82,65 @@ inline void cap_samples(double az, double el, double aperture, double weight, Vi
     grid({c * east.x + turn * north.x, c * east.y + turn * north.y, turn * north.z}, polar);
 }
 
-template<class Visit>
-inline void angular_samples(double az, double el, bool arc_cap, PointSpread spread, Visit visit) noexcept {
-    if (!arc_cap || spread.second == 0) {
-        // Extending the meridian through a pole rotates the azimuth by 180°.
-        spread_axis(az, spread.first, [&](double a, double wa) {
-            spread_axis(el, spread.second, [&](double e, double we) { visit(direction(a, e), wa * we); });
-        });
-        return;
-    }
+struct Accumulator {
+    std::array<double, 12> power{};
+    double total{};
 
+    // Integrate squared amplitudes directly. Unit-power normalization
+    // becomes a single scale factor per ray.
+    void add(std::optional<PsrLayout> layout, Vector p, double weight) noexcept {
+        const auto accumulate = [&](auto gains) {
+            double norm = 0;
+            for (auto& g : gains) {
+                g *= g;
+                norm += g;
+            }
+            const double scale = weight / norm;
+            for (unsigned i = 0; i < gains.size(); ++i) power[i] += scale * gains[i];
+        };
+        if (layout) accumulate(psr_raw(*layout, p));
+        else accumulate(psr_51_raw(p));
+        total += weight;
+    }
+};
+
+inline auto angular_power(std::optional<PsrLayout> layout, double az, double el, bool arc_cap,
+                          PointSpread spread) noexcept {
+    Accumulator sum, half;
+    const auto aperture = arc_cap ? spread.second : 0.;
     // A latitude arc collapses at either pole. A complete sphere has no
     // preferred axis, so blend in one north-pole grid over the last ring.
-    const auto aperture = spread.second;
     const double full = std::max(0., (aperture - 300) / 60);
+    if (aperture > 0 && std::abs(el) == 90) {
+        az = 0;
+        spread.first = 0;
+    }
     if (full < 1) {
-        if (std::abs(el) == 90) {
-            az = 0;
-            spread.first = 0;
-        }
-        spread_axis(az, spread.first, [&](double a, double weight) {
-            cap_samples(a, el, aperture, (1 - full) * weight, visit);
+        // On the fixed longitude grid, reflected arcs have the same
+        // weights and exchange each left/right pair. Reflection maps the
+        // ring bearings onto themselves, including after the polar turn.
+        spread_axis(az, spread.first, true, [&](double a, double weight, bool reflect) {
+            auto& dest = reflect ? half : sum;
+            if (aperture > 0) {
+                cap_samples(a, el, aperture, (1 - full) * weight, [&](Vector p, double w) { dest.add(layout, p, w); });
+            } else {
+                // Extending the meridian through a pole rotates the azimuth by 180°.
+                spread_axis(el, spread.second, false, [&](double e, double we, bool) {
+                    dest.add(layout, direction(a, e), weight * we);
+                });
+            }
         });
     }
-    if (full > 0) cap_samples(0, 90, 360, full, visit);
+    if (full > 0)
+        cap_samples(0, 90, 360, full, [&](Vector p, double w) { sum.add(layout, p, w); });
+    if (half.total > 0) {
+        for (unsigned i = 0; i < sum.power.size(); ++i) {
+            const unsigned partner = i == 2 || i == 3 ? i : (i ^ 1); // Keep centre and LFE.
+            sum.power[i] += half.power[i] + half.power[partner];
+        }
+        sum.total += 2 * half.total;
+    }
+    return sum;
 }
 
 } // namespace psr
@@ -127,16 +170,17 @@ struct PsrExtentPower {
     if (interval) endpoint(radial.radius_aux, .5);
 
     if (directional > 0) {
-        double sum = 0;
-        psr::angular_samples(az, el, arc_cap, spread, [&](psr::Vector p, double weight) {
-            const auto add = [&](const auto& gains) {
-                for (unsigned i = 0; i < gains.size(); ++i) out.power[i] += weight * gains[i] * gains[i];
+        if (spread.first == 0 && spread.second == 0) {
+            const auto point = [&](const auto& gains) {
+                for (unsigned i = 0; i < gains.size(); ++i) out.power[i] = gains[i] * gains[i] * directional;
             };
-            if (layout) add(psr_gains(*layout, p));
-            else add(psr_51_gains(p));
-            sum += weight;
-        });
-        for (auto& value : out.power) value *= directional / sum;
+            if (layout) point(psr_gains(*layout, az, el));
+            else point(psr_51_gains(az, el));
+        } else {
+            const auto sum = psr::angular_power(layout, az, el, arc_cap, spread);
+            const double scale = directional / sum.total;
+            for (unsigned i = 0; i < sum.power.size(); ++i) out.power[i] = sum.power[i] * scale;
+        }
     }
     if (uniform > 0) {
         using enum PsrLayout;
