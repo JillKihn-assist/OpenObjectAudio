@@ -31,7 +31,7 @@ ooa_streams inspect mpegh movie.mp4 --coded-stream 1
 
 ## 主节目电影时间轴
 
-[`ooa_streams decode mpegh-fd`](mpegh-main.md#原生读取器)、[`mpegh-oam`](mpegh-main.md#低延迟对象元数据) 和 [`mpegh-oam-spread`](mpegh-main.md#对象扩散) 支持上述两种轨道。选择 `--timeline movie` 后，要求解码时间连续且每个 AU 的 `clock_delta_ticks` 为零。相邻 AU 的整数时长可以不同。例如 1 kHz 媒体时钟下，三个 48 kHz 帧中第一帧左裁 96 点，累计终点为 19、41、62 刻度，各帧时长依次为 19、22、21 刻度。
+[`ooa_streams decode mpegh-fd`](mpegh-main.md#原生读取器)、[`mpegh-oam`](mpegh-main.md#低延迟对象元数据)、[`mpegh-oam-spread`](mpegh-main.md#对象扩散) 和 [`mpegh-hoa`](mpegh-main.md#一阶环境声场) 支持上述两种轨道。选择 `--timeline movie` 后，要求解码时间连续且每个 AU 的 `clock_delta_ticks` 为零。相邻 AU 的整数时长可以不同。例如 1 kHz 媒体时钟下，三个 48 kHz 帧中第一帧左裁 96 点，累计终点为 19、41、62 刻度，各帧时长依次为 19、22、21 刻度。
 
 重复和乱序编辑需要先确定可用的 PCM 总长度。`mha1` 每个样本对应 1,024 点。`mhm1` 的媒体时钟达到 48 kHz 时，按累计时长换算点数。低于 48 kHz 时先读帧头和裁剪信息，再执行一次解码。此时媒体时钟可能丢失不足一个刻度的尾部，编辑范围按准确的 PCM 总长度核对。普通文件和分片文件共用[媒体区间映射](../../src/container/pcm_edits.hpp)。一倍速编辑支持空段、重复、重排和分数采样端点。含空段时，后续片段的起点按累计电影时间向上取整，前段受源长度限制留下的间隔保持静音。`empty_edit_frames` 只统计显式空编辑。分片文件中唯一的零时长、零起点媒体编辑保留全轨 PCM，包括裁剪后短于半个媒体刻度的尾帧。
 
