@@ -185,7 +185,8 @@ static void check_files(const char* directory) {
     ooa_adm_binding_view old = {.struct_size = offsetof(ooa_adm_binding_view, transport_id),
                                 .transport_id = id, .transport_track = UINT32_MAX};
     STATUS(api.adm_binding(original, 0, &old), OOA_OK);
-    CHECK(old.physical_track_known && old.written_size == old.struct_size && old.required_size >= sizeof(old));
+    const size_t binding_size = api.abi_minor >= 54 ? sizeof(old) : offsetof(ooa_adm_binding_view, matrix_channel_id);
+    CHECK(old.physical_track_known && old.written_size == old.struct_size && old.required_size >= binding_size);
     CHECK(old.transport_id == id && old.transport_track == UINT32_MAX);
     ooa_frame* held = NULL;
     STATUS(api.adm_reader_read(reader, 144, &held, NULL), OOA_OK);
