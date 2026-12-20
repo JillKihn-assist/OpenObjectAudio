@@ -1,5 +1,7 @@
 # MPEG-H 主节目测试向量与 USAC 频谱对照
 
+直接从原帧解码频谱和 PCM 的操作见[双声道主节目离线解码](mpegh-main.md)。
+
 [`verify_mpegh_signal.py`](../../tools/verify_mpegh_signal.py) 生成 48 kHz 双声道主节目，分别检查裸 [MHAS](mpegh.md) 和 [`mhm1`、`mha1` 轨](mpegh-mp4.md)的帧位置与时钟。三者共用同一组非零量化频谱。**PCM 对照仅使用 FFmpeg 的 MPEG-D USAC 解码器。** OOA 在此流程中负责检查 MPEG-H 码流。完整 MPEG-H 解码器对原帧的接受程度、起始延迟、裁剪后的实际输出，以及对象与空间渲染仍需独立验证。
 
 ## 复现

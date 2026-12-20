@@ -246,7 +246,8 @@ install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${ooa_stream_docs}"
     COMPONENT stream-tools EXCLUDE_FROM_ALL)
 install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-objects.md
     docs/formats/ac4.md docs/formats/ac4-mp4.md docs/formats/mpegh.md docs/formats/mpegh-mp4.md
-    docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/hdmi.md
+    docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/mpegh-main.md
+    docs/formats/dts-independent.md docs/formats/hdmi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 if(TARGET ooa_container_io OR TARGET ooa_dts_decoder)
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
