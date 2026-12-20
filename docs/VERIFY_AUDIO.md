@@ -39,7 +39,7 @@ python3 tools/verify_audio.py cases.json --cli /path/to/sdk/bin/ooa \
 
 - `input` 二选一：`path`（相对清单目录或绝对路径）或 `asset`（`corpus` 清单中的 id）。给出 `corpus` 时先执行语料校验，其结果写入报告；语料不符时整体失败。每个用例启动前再次核对按语料 ID 引用的文件与登记哈希。文件身份不符时跳过该用例，按文件角色记为 `input_asset_mismatch` 或 `reference_asset_mismatch`。
 - `command` 是 CLI 参数数组，各含一个完整的 `{input}` 与 `{output}` 参数。工具以参数数组启动子进程，不经过 shell。
-- `segments` 按 sidecar 中 `segment` 行的顺序对应每个输出 WAVE；配置变化产生的后续文件同样逐个声明。每段必须声明 `speakers`（扬声器身份名称，按输出顺序）或 `signal_ids`，以及采样率、样本数和参考文件。
+- `segments` 按 sidecar 中 `segment` 行的顺序对应每个输出 WAVE。每段声明采样率、样本数、参考文件及按输出列排列的身份。扬声器使用 `speakers`，带信号编号的场景使用 `signal_ids`，TrueHD 第四呈现的源列使用 `slots`。
 - `reference.kind` 为 `regression`（同一实现先前输出的回归对照）、`independent`（独立参考，例如分别编码的源信号或独立计算）或 `final_mix`（其他产品对某一目标输出的最终混音，例如厂商播放器渲染到 7.1.4 的结果）。`final_mix` 必须用非空的 `reference.target` 写明该目标输出，其他两类不得给出 `target`。与最终混音相符只说明该目标输出一致，不说明源信号、对象或其他布局。
 - `summary.by_reference_kind` 统计所选用例声明的各类参考段数，`final_mix_targets` 列出所选用例声明的全部最终混音目标。参考缺失或 CLI 提前退出的用例也计入这两项。`passed_by_reference_kind` 统计通过比较的段数。用例级检查（例如元数据或分段总数）失败时，该用例各段的通过数均记为零。单段比较失败只影响本段通过数和整个用例的状态。
 - `reference.offset_frames`（可选，非负整数，默认 0）声明比较前跳过的参考帧数，例如语料 `capture.delay_frames` 记录的播放器延迟。报告记录声明值和对齐后的参考帧数。偏移超过参考长度时，该段记为 `reference_offset_out_of_range`。跳过的样本仍计入 NaN/Inf 检查。
@@ -49,12 +49,30 @@ python3 tools/verify_audio.py cases.json --cli /path/to/sdk/bin/ooa \
 - `pcm.reference_saturates: true`（只用于 `tolerance`）说明整数 PCM 参考在满幅处削波：比较前先把输出中超出参考格式范围的样本限制到该范围（16 位为 −1 到 32767/32768），与把输出写成同一格式时相同。被限制的样本数逐声道记在报告的 `saturated_actual`。参考不是整数 PCM 时该段记为 `saturation_needs_integer_reference`。限制只作用于超出满幅的输出；参考在满幅而输出未达满幅时照常计误差。
 - `metadata` 按行类型与该类型的序号（默认 0）选取 sidecar 行，用点分路径取字段（数组下标用数字），与 `equals` 做 JSON 值比较。
 
+### TrueHD 源列
+
+`ooa decode --scene` 将[第四呈现](formats/truehd.md#载体和呈现)的槽位写入 `segment.channel_order`。清单用 `slots` 单独声明每列的完整 [`ooa_slot`](../include/ooa/ooa.h) 整数字段。下例依次声明 LFE 和两个动态对象。
+
+```json
+{
+  "slots": [
+    {"kind":2, "bed_instance":0, "bed_role":3, "isf_format":0, "isf_ring":0, "isf_number":0, "dynamic_ordinal":0},
+    {"kind":4, "bed_instance":0, "bed_role":0, "isf_format":0, "isf_ring":0, "isf_number":0, "dynamic_ordinal":0},
+    {"kind":4, "bed_instance":0, "bed_role":0, "isf_format":0, "isf_ring":0, "isf_number":0, "dynamic_ordinal":1}
+  ]
+}
+```
+
+工具逐列核对槽位，身份或顺序不符记为 `slot_identity`。例如 ISF 中环和上环各自的第 1 列使用相同的 `isf_number`，由 `isf_ring` 区分。PCM 对照独立执行。参考 WAVE 按编码后的槽位顺序交织，逐列一致只验证这些信号，渲染输出另按目标布局核对。
+
+`ooa decode --base` 按 [TrueHD 兼容呈现的导出规则](../src/cli/truehd.cpp)处理环绕声道。清单和 sidecar 保留 `surround_left`、`surround_right`。核对输出和参考 WAVE 掩码时，这两列分别对应 `side_left`、`side_right`，后环绕位仍会报错。报告的 `speakers.expected` 与 `wave_speakers.expected` 分列两种名称。渲染目标沿用各自的扬声器身份。
+
 ## 比较规则
 
 - 输出与参考可以是 IEEE float32，或 16、24、32 位整数 PCM 的 RIFF/RF64 WAVE（含 `WAVE_FORMAT_EXTENSIBLE`）。整数样本按 `值 ÷ 2^(位数−1)` 换成 float32 再比较，等于该值的 float 输出逐位相同；报告记录两边的 `sample_format`。两者按固定块大小流式读取，sidecar 逐行读取，长音频不整体载入内存。
 - 声道保持原始顺序，样本保持原始时间对齐，不交换声道、不归一化增益；除声明的 `reference.offset_frames` 外不平移。采样率、声道数、样本数分别核对。
-- 多段输出的每个 `segment` 须由同一文件名的 `segment_end` 结束。TrueHD 渲染与 DTS 区间导出只写一个文件，使用输出文件名、`channel_order` 或 `speakers` 中的扬声器身份和 `end.exported_samples` 进行核对。缺少结束记录的段记为 `sidecar_missing_end`，文件名与当前段不符或没有对应段的结束记录记为 `sidecar_orphan_end` 并列出其文件名。`segment` 记录的 `rate` 与 WAVE 实际采样率不符记为 `sidecar_sample_rate`，结束记录的样本数与 WAVE 帧数不符记为 `sidecar_sample_count`。
-- 输出或参考的 `WAVE_FORMAT_EXTENSIBLE` 声道掩码非零且可解释（每个置位都有对应的扬声器名、置位数不多于声道数）时，按置位从低到高得到前若干声道的扬声器名，与清单声明的 `speakers` 逐路比较，不符分别记为 `output_speaker_identity` 或 `reference_speaker_identity`。普通 float WAVE、零掩码、含无名置位或置位多于声道的掩码不提供可核对的身份，只声明 `signal_ids` 的对象信号也不看掩码；这些情况仍按 sidecar 的扬声器与信号身份核对。
+- 多段输出的每个 `segment` 须由同一文件名的 `segment_end` 结束。TrueHD 解码、渲染与 DTS 区间导出只写一个文件，使用输出文件名、`channel_order` 或 `speakers` 中的列身份和 `end.exported_samples` 进行核对。缺少结束记录的段记为 `sidecar_missing_end`，文件名与当前段不符或没有对应段的结束记录记为 `sidecar_orphan_end` 并列出其文件名。`segment` 记录的 `rate` 与 WAVE 实际采样率不符记为 `sidecar_sample_rate`，结束记录的样本数与 WAVE 帧数不符记为 `sidecar_sample_count`。
+- 输出或参考的 `WAVE_FORMAT_EXTENSIBLE` 声道掩码非零且可解释（每个置位都有对应的扬声器名、置位数不多于声道数）时，按置位从低到高得到前若干声道的扬声器名，与清单 `speakers` 对应的 WAVE 名称逐路比较，不符分别记为 `output_speaker_identity` 或 `reference_speaker_identity`。普通 float WAVE、零掩码、含无名置位或置位多于声道的掩码由 sidecar 提供扬声器身份。只声明 `signal_ids` 或 `slots` 的信号按 sidecar 中的列身份核对。
 - 逐声道报告最大绝对误差、RMS 误差、首个不同样本位置，以及输出和参考中的 NaN/Inf 个数。任何非有限样本都使校验失败；与 NaN 的差值按无穷大计。样本数不同时，重叠部分照常比较并同时报告样本数失败。
 - 报告记录工具版本、清单摘要、CLI 路径与摘要、`ooa capabilities` 给出的库版本与 ABI、每个输入/输出/参考的 SHA-256、执行参数、子进程退出码与 stderr 末尾，以及每项失败原因。
 
@@ -63,3 +81,5 @@ python3 tools/verify_audio.py cases.json --cli /path/to/sdk/bin/ooa \
 `tests/verify_audio_tests.py` 用脚本化 CLI 检查：相同输出及同形状的零样本段通过；交换两个不同声道、身份顺序改变、截短、偏移一个样本、增益变化、超出阈值、NaN/Inf（包括参考末尾之后的样本）、子进程失败、缺失输出与参考、指向本次输出的参考、运行中被改写的参考、元数据和分段数量不符、缺少或错配的 `segment_end`、sidecar 采样率与 WAVE 不符都给出明确失败；相同的单声道 PCM 在参考掩码标为前右而清单与输出为中置时报身份不符，输出自身掩码与清单不符同样失败，后环绕掩码不被当作侧环绕或泛称环绕；普通 WAVE、零掩码与无法解释的掩码以及对象信号按原有身份通过；容差缺省或参考类型不明的清单被拒绝；16、24（EXTENSIBLE）、32 位整数参考与等于其缩放值的 float 输出逐位相同，未量化的输出只在半个量化步长的容差内通过；在满幅处削波的 16 位参考只有声明 `reference_saturates` 时才与超出满幅的输出相符，被限制的样本数逐声道与超出满幅的样本数相同，输出在削波处未达满幅时仍然失败，float 参考与 `exact` 模式不接受该选项；按语料 id 指定的参考经 `--corpus-root` 找到且报告带出该资产的 `capture`，未知 id 或同时给出 `wav` 与 `asset` 被拒绝，参考字节改变时语料校验失败；8 位 PCM 与截断在样本帧内部的数据被拒绝。`final_mix` 参考缺少或给出空白 `target`、其他类型带 `target` 时清单被拒绝，失败的最终混音段计入段数而不计入通过数；参考开头多出 7 帧时，只有 `offset_frames` 恰为 7 才通过，负数、小数、布尔值或字符串偏移被拒绝。每个声道使用不同频率与极性的已知信号。CTest 名称为 `ooa.verify_audio`。
 
 启用 CLI 时，`ooa.verify_audio_cli` 用真实 CLI 解码自写的 16 声道多 dependent 素材。参考由各源单独编码后分别解码、按声道身份组装，与组合解码的结果逐位相同；交换、偏移、增益和截短后的参考均被检出，截断输入的解码失败也被报告。
+
+[`ooa.truehd_cli`](../tests/truehd_cli.py) 用独立构造的 24 位整数参考核对 5.1 兼容声道和 14 列混合场景，分别检验后环绕掩码、错误的声道名称、跨环交换 ISF 槽位和交换动态对象 PCM。

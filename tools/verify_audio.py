@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import array
-import hashlib
 import json
 import math
 import os
@@ -16,7 +15,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corpus_manifest  # noqa: E402  (shared provenance checks)
 
-TOOL_VERSION = "2"
+TOOL_VERSION = "3"
 SCHEMA_VERSION = 1
 CHUNK_FRAMES = 1 << 15
 PCM = 1
@@ -28,6 +27,7 @@ PCM_SUBFORMAT = bytes.fromhex("0100000000001000800000aa00389b71")
 # encoded source or an independent computation; final_mix: another product's final
 # output for one named target, whose conclusions hold only for that target.
 REFERENCE_KINDS = ("regression", "independent", "final_mix")
+SLOT_FIELDS = {"kind", "bed_instance", "bed_role", "isf_format", "isf_ring", "isf_number", "dynamic_ordinal"}
 # WAVE_FORMAT_EXTENSIBLE channel-mask bits and the speaker names the ooa CLI reports for
 # those positions. Channels take the set bits in increasing order.
 MASK_SPEAKERS = {0x1: "front_left", 0x2: "front_right", 0x4: "centre", 0x8: "lfe", 0x10: "rear_left",
@@ -332,13 +332,17 @@ class Sidecar:
     def __init__(self, path: Path, checks: list[dict]):
         self.segments = []
         self.orphan_ends = []
+        self.wave_names = {}
         self.metadata = [{"check": check, "seen": 0, "actual": None, "found": False} for check in checks]
         open_segment = None
         with path.open(encoding="utf-8") as rows:
             for line in rows:
                 row = json.loads(line)
                 kind = row.get("type")
-                if kind == "segment":
+                if kind == "input" and row.get("codec") == "truehd" and row.get("presentation") == 2:
+                    # TrueHD --base keeps Ls/Rs in the ABI and writes the WAVE side pair.
+                    self.wave_names = {"surround_left": "side_left", "surround_right": "side_right"}
+                elif kind == "segment":
                     open_segment = {**row, "ended": False, "end_samples": None}
                     self.segments.append(open_segment)
                 elif kind == "segment_end":
@@ -378,6 +382,12 @@ def valid_file_source(source: object, path_key: str) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def valid_slots(slots: object) -> bool:
+    return (isinstance(slots, list) and bool(slots)
+            and all(isinstance(slot, dict) and slot.keys() == SLOT_FIELDS
+                    and all(type(v) is int for v in slot.values()) for slot in slots))
+
+
 def validate(document: object) -> list[dict]:
     require(isinstance(document, dict) and document.get("schema_version") == SCHEMA_VERSION,
             f"schema_version must be {SCHEMA_VERSION}")
@@ -407,8 +417,13 @@ def validate(document: object) -> list[dict]:
                 require(type(segment.get(key)) is int and segment[key] >= 0, f"{name}: segment {key} must be an integer")
             speakers = segment.get("speakers")
             signal_ids = segment.get("signal_ids")
-            require(speakers is not None or signal_ids is not None,
-                    f"{name}: each segment must declare speakers or signal_ids")
+            if "slots" in segment:
+                require(speakers is None and signal_ids is None and valid_slots(segment["slots"]),
+                        f"{name}: slots must be a nonempty array of complete ooa_slot records, "
+                        "separate from speakers and signal_ids")
+            else:
+                require(speakers is not None or signal_ids is not None,
+                        f"{name}: each segment must declare speakers, signal_ids or slots")
             for label, values, kind in (("speakers", speakers, str), ("signal_ids", signal_ids, int)):
                 require(values is None or (isinstance(values, list) and values
                                            and all(type(v) is kind for v in values)),
@@ -476,7 +491,7 @@ def pin_file(source: dict, role: str, base: Path, work: Path, assets: dict) -> d
     return pinned
 
 
-def check_segment(expected: dict, produced: dict | None, directory: Path, pinned: dict) -> dict:
+def check_segment(expected: dict, produced: dict | None, directory: Path, pinned: dict, wave_names: dict) -> dict:
     result = {"file": produced.get("file") if produced else None,
               "reference": {"kind": expected["reference"]["kind"], "wav": expected["reference"].get("wav"),
                             "asset": expected["reference"].get("asset"), "pinned_sha256": pinned["sha256"],
@@ -495,14 +510,20 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
         return result
     output = directory / produced["file"]
     reference_path = pinned["path"]
-    order = produced.get("speakers", produced.get("channel_order"))
-    actual_speakers = [speaker.get("name") for speaker in order or []]
-    result["speakers"] = {"expected": expected.get("speakers"), "actual": actual_speakers}
-    if expected.get("speakers") is not None and actual_speakers != expected["speakers"]:
-        failures.append("speaker_identity")
-    result["signal_ids"] = {"expected": expected.get("signal_ids"), "actual": produced.get("signal_ids")}
-    if expected.get("signal_ids") is not None and produced.get("signal_ids") != expected["signal_ids"]:
-        failures.append("signal_identity")
+    if "slots" in expected:
+        order = produced.get("channel_order")
+        result["slots"] = {"expected": expected["slots"], "actual": order}
+        if not valid_slots(order) or order != expected["slots"]:
+            failures.append("slot_identity")
+    else:
+        order = produced.get("speakers", produced.get("channel_order"))
+        actual_speakers = [speaker.get("name") for speaker in order or []]
+        result["speakers"] = {"expected": expected.get("speakers"), "actual": actual_speakers}
+        if expected.get("speakers") is not None and actual_speakers != expected["speakers"]:
+            failures.append("speaker_identity")
+        result["signal_ids"] = {"expected": expected.get("signal_ids"), "actual": produced.get("signal_ids")}
+        if expected.get("signal_ids") is not None and produced.get("signal_ids") != expected["signal_ids"]:
+            failures.append("signal_identity")
     if not produced.get("ended"):
         failures.append("sidecar_missing_end")
     if not output.is_file():
@@ -528,7 +549,7 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
                 failures.append("reference_offset_out_of_range")
                 return result
             aligned_frames = reference.frames - offset
-            declared = len(expected.get("speakers") or expected.get("signal_ids"))
+            declared = len(expected.get("speakers") or expected.get("signal_ids") or expected["slots"])
             result["sample_rate"] = {"expected": expected["sample_rate"], "actual": actual.sample_rate,
                                      "reference": reference.sample_rate, "sidecar": produced.get("rate")}
             result["channels"] = {"expected": declared, "actual": actual.channels, "reference": reference.channels}
@@ -548,12 +569,13 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
             # A channel mask that names speakers must agree with the declared order. Object
             # signals and files without a usable mask rely on the identities checked above.
             if expected.get("speakers") is not None:
-                layouts = {"actual": mask_layout(actual), "reference": mask_layout(reference)}
+                wave_order = [wave_names.get(s, s) for s in expected["speakers"]]
+                layouts = {"expected": wave_order, "actual": mask_layout(actual), "reference": mask_layout(reference)}
                 result["wave_speakers"] = layouts
                 for side, failure in (("actual", "output_speaker_identity"),
                                       ("reference", "reference_speaker_identity")):
                     named = layouts[side]["speakers"]
-                    if named is not None and named != expected["speakers"][:len(named)]:
+                    if named is not None and named != wave_order[:len(named)]:
                         failures.append(failure)
             # A reference stored as integer PCM cannot hold values beyond full scale. When
             # the manifest says it was clipped there, the output is limited the same way.
@@ -635,7 +657,7 @@ def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, asse
         result["failures"].append("sidecar_orphan_end")
         result["orphan_segment_ends"] = sidecar.orphan_ends
     result["segments"] = [check_segment(segment, sidecar.segments[i] if i < len(sidecar.segments) else None,
-                                        directory, pinned[i])
+                                        directory, pinned[i], sidecar.wave_names)
                           for i, segment in enumerate(expected)]
     result["metadata"] = []
     for entry in sidecar.metadata:

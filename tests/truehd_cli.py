@@ -9,11 +9,12 @@ import sys
 import tempfile
 import unittest
 
-from cli_tests import matroska_tracks, mkv_audio, wav_payload
+from cli_tests import matroska_tracks, mkv_audio, wav_payload, wave_with_fact
 from truehd_containers import access_units, audible, matroska, mp4, segmented_track, edit_list
 from truehd_matrix import rate_vector, six_channel
-from truehd_eight import independent_bed, surround
+from truehd_eight import independent_bed, pcm as encode_pcm24, surround
 from truehd_fourth import THREE, evolution, fourth
+from truehd_probe import MIXED
 from truehd_render import FRAME_BYTES_51, RenderCase, points, timeline
 from truehd_render_clock import levels, stream
 
@@ -227,6 +228,56 @@ class TruehdCliTests(RenderCase):
         self.assertEqual(self.wav.read_bytes(), b'previous output')
         self.assertFalse(self.sidecar.exists())
 
+    def verify_audio(self, case, label, failures):
+        tool = Path(__file__).resolve().parents[1] / 'tools' / 'verify_audio.py'
+        manifest = self.root / 'cases.json'
+        manifest.write_text(json.dumps({'schema_version': 1, 'cases': [case]}))
+        call = subprocess.run([sys.executable, '-B', tool, manifest, '--cli', self.cli,
+                               '--work', self.root / label], capture_output=True, text=True)
+        self.assertEqual(call.returncode, int(bool(failures)), call.stderr or call.stdout)
+        report = json.loads(call.stdout)
+        segment = report['cases'][0]['segments'][0]
+        self.assertEqual(segment['failures'], failures)
+        self.assertEqual(segment['samples']['sidecar'], case['segments'][0]['samples'])
+        kind = case['segments'][0]['reference']['kind']
+        self.assertEqual(report['summary']['passed_by_reference_kind'][kind], int(not failures))
+
+    def verify_signals(self, mode, source, identities, row, mask, label, failures):
+        count = len(row)
+        fmt = struct.pack('<HHIIHHHHI', 0xfffe, count, 48000, 48000 * count * 3, count * 3,
+                          24, 22, 24, mask) + bytes.fromhex('0100000000001000800000aa00389b71')
+        ref = self.source('reference.wav', wave_with_fact(fmt, 40, encode_pcm24([row] * 40)))
+        case = {'id': mode, 'input': {'path': source.name},
+                'command': ['decode', '{input}', '--' + mode, '-o', '{output}'],
+                'segments': [{'sample_rate': 48000, 'samples': 40, **identities,
+                              'reference': {'kind': 'independent', 'wav': ref.name}, 'pcm': {'mode': 'exact'}}]}
+        self.verify_audio(case, label, failures)
+
+    def test_verify_compatibility_surrounds(self):
+        row = (1, 2, 3, 4, 5, 6)
+        source = self.source('surround.thd', six_channel(15, row))
+        speakers = ['front_left', 'front_right', 'centre', 'lfe', 'surround_left', 'surround_right']
+        self.verify_signals('base', source, {'speakers': speakers}, row, 0x60f, 'side', [])
+        self.verify_signals('base', source, {'speakers': speakers}, row, 0x3f, 'rear', ['reference_speaker_identity'])
+        speakers[-2:] = ['side_left', 'side_right']
+        self.verify_signals('base', source, {'speakers': speakers}, row, 0x60f, 'wrong-role', ['speaker_identity'])
+
+    def test_verify_fourth_slot_order(self):
+        # C, LFE, middle and upper ISF rings, two dynamic signals.
+        source = self.source('mixed.thd', fourth(MIXED, 0))
+        slot = dict(bed_instance=0, bed_role=0, isf_format=0, isf_ring=0, isf_number=0, dynamic_ordinal=0)
+        slots = [dict(slot, kind=2, bed_role=role) for role in (2, 3)]
+        slots += [dict(slot, kind=3, isf_format=2, isf_ring=ring, isf_number=n)
+                  for ring, size in enumerate((7, 3)) for n in range(1, size + 1)]
+        slots += [dict(slot, kind=4, dynamic_ordinal=n) for n in range(2)]
+        row = list(range(1, 15))
+        self.verify_signals('scene', source, {'slots': slots}, row, 0, 'mixed', [])
+        wrong_ring = slots.copy()
+        wrong_ring[2], wrong_ring[9] = wrong_ring[9], wrong_ring[2]
+        self.verify_signals('scene', source, {'slots': wrong_ring}, row, 0, 'swapped-isf', ['slot_identity'])
+        row[-2], row[-1] = row[-1], row[-2]
+        self.verify_signals('scene', source, {'slots': slots}, row, 0, 'swapped-pcm', ['pcm_not_exact'])
+
     def test_verify_delayed_final_mix(self):
         # Exercise the single-output sidecar with an authored 13-frame delay.
         delayed = self.source('delay.mp4', mp4((self.units, 48000, None, 366),
@@ -239,20 +290,9 @@ class TruehdCliTests(RenderCase):
                 'command': ['render', '{input}', '--target', '5.1', '-o', '{output}'],
                 'segments': [{'sample_rate': 48000, 'samples': 353, 'speakers': speakers,
                               'reference': reference, 'pcm': {'mode': 'exact'}}]}
-        tool = Path(__file__).resolve().parents[1] / 'tools' / 'verify_audio.py'
-        for label, expected in [('aligned', 0), ('swapped', 1)]:
-            if label == 'swapped':
-                speakers[0], speakers[1] = speakers[1], speakers[0]
-            manifest = self.root / 'cases.json'
-            manifest.write_text(json.dumps({'schema_version': 1, 'cases': [case]}))
-            call = subprocess.run([sys.executable, '-B', tool, manifest, '--cli', self.cli,
-                                   '--work', self.root / label], capture_output=True, text=True)
-            self.assertEqual(call.returncode, expected, call.stderr or call.stdout)
-            report = json.loads(call.stdout)
-            self.assertEqual(report['summary']['passed_by_reference_kind']['final_mix'], int(not expected))
-            segment = report['cases'][0]['segments'][0]
-            self.assertEqual(segment['samples']['sidecar'], 353)
-            self.assertEqual(segment['failures'], ['speaker_identity'] if expected else [])
+        self.verify_audio(case, 'aligned', [])
+        speakers[0], speakers[1] = speakers[1], speakers[0]
+        self.verify_audio(case, 'swapped', ['speaker_identity'])
 
     def test_replay_checkpoint_budget(self):
         # Reverse 160 AU excerpts, then alternate repeated starts with
