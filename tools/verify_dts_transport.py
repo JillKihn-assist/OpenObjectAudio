@@ -260,6 +260,14 @@ def verify(args, root):
                 if wire != reference:
                     raise AssertionError(f'{label}: differs from FFmpeg ExSS muxer')
                 totals['ffmpeg_exss_bytes'] += len(reference)
+            if args.uhd_writer and uhd:
+                # The test adapter supplies raw-FTOC splitting and MBControl.
+                # FFmpeg reads MP4 timing, maps the Type IV period and writes IEC words.
+                reference = subprocess.check_output([
+                    args.uhd_writer, container, str(lanes), str(count), str(delay)])
+                if wire != reference:
+                    raise AssertionError(f'{label}: differs from FFmpeg IEC writer with Profile 1 adapter')
+                totals['ffmpeg_iec_writer_bytes'] += len(reference)
             totals.update(configs=1, aus=len(records), bursts=info['bursts'],
                           carrier_bytes=len(wire), payload_bytes=len(restored))
     print(json.dumps(stats, indent=2))
@@ -273,6 +281,7 @@ if __name__ == '__main__':
     parser.add_argument('--android-jar', type=Path, required=True, help='Android SDK platform android.jar')
     parser.add_argument('--ffprobe', default='ffprobe')
     parser.add_argument('--exss-ffmpeg', type=Path, help='optional FFmpeg with coreless ExSS support (proposal 24424)')
+    parser.add_argument('--uhd-writer', type=Path, help='optional ffmpeg_uhd adapter for the FFmpeg 9.1 IEC writer')
     parser.add_argument('--mediainfo', type=Path, help='optional MediaInfo CLI with XML trace support')
     parser.add_argument('--cxx', default='c++')
     args = parser.parse_args()

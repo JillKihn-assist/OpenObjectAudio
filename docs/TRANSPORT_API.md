@@ -87,12 +87,14 @@ ooa_hdmi --inspect core.iec
 
 宿主以最低次版本 3 协商函数表，调用 `create_dts_uhd(channels, bursts_per_au, delay_factor, &handle)`。通道数为 2 或 8。每帧突发数和延迟因子分别可取 1、2、4 或 8。三个参数在句柄生命周期内固定。每次 `push_sequence` 返回一个 `ooa_transport_sequence`，其中包含整组周期。原有的 `push` 对该句柄返回 `OOA_TRANSPORT_INVALID_ARGUMENT`。结束时仍调用 `finish` 并传入 `ooa_transport_result`，空流或 XLL 仍在等待初始音频时返回错误。
 
-OOA 采用实验性的原始帧映射。[离线对照](#独立-exss-与-dts-uhd-的外部对照)覆盖控制字节、周期、重组后的 AU 和时间戳。多突发封装器互通与接收机解码仍待验证。
+OOA 采用实验性的原始帧映射。[离线对照](#独立-exss-与-dts-uhd-的外部对照)覆盖控制字节、周期、重组后的 AU 和时间戳，并用 FFmpeg 通用 IEC 写入函数核对载波字节。完整多突发封装器互通与接收机解码仍待验证。
 
 - 帧目录（FTOC）确定物理 AU 边界。完整混音和通用混合分别从首帧识别，预测帧继承相应历史。跨帧预取的 XLL 字节保留发送顺序。
 - 载波频率为基础时钟的 4 倍。每个突发的载波帧数为 `4 × 帧刻度 / 突发数`。再乘以 `通道数 / 2` 得到以 IEC 60958 帧计的周期，必须为 512 至 16,384 之间的二次幂。例如 48 kHz、512 刻度、八通道、四突发时，每个周期为 512 个载波帧、2,048 个 IEC 帧，Pc 为 `0x0a11`。
 - AU 从 FTOC 首字节开始均分，余数从第一段起逐段多分一个字节。每段至少一个字节，前置一个 MBControl。Pd 计入该控制字节。每周期保留 8 字节前导和至少 8 字节零间隔。奇数长度末字节位于最后一个载波字的高位。
 - MBControl 的最高位为零，位 6–5 记录突发数的二进制对数，位 4–2 记录从零开始的序号，位 1–0 按 8、4、2、1 的次序编码延迟因子。按规范计算的名义总延迟为 `帧时长 × (1 + 1 / 延迟因子)`。调用方显式选择因子，设备延迟需实测。
+
+每个物理 AU 的容量上限为 `突发数 × (4 × 每周期 IEC 帧数 − 17)` 字节。选择配置时须计入[提前发送的 XLL 数据](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=66)。例如[预取测试](../tests/transport_cli.py)中，48 kHz 基础时钟、512 刻度、双通道四突发的容量为 8,124 字节。192 kHz 节目的第五个物理 AU 含 8,136 字节，封装器拒绝该 AU。改用双突发后每 AU 的容量为 8,158 字节，前五个 AU 均可传输。
 
 文件工具默认使用八通道、四突发，必须指定 `--delay-factor`。默认构建支持裸流及普通和分片 MP4 的 `dtsx`、`dtsy` 轨。`--coded-stream` 按从零开始的文件轨序号选轨，保留编辑区间外的压缩帧。MP4 样本边界、同步标记、时钟和帧长须与帧目录吻合。
 
@@ -232,7 +234,9 @@ TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期�
 
 [MediaInfo 26.12](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1511-L1612) 对重组后的 DTS-UHD 裸流独立分帧。脚本核对帧偏移、长度、同步标记以及同步帧的时长、参考时钟和采样率。该解析器需要前瞻下一个同步字，脚本只在它的输入末尾附加首个同步 AU，比对止于附加数据之前。MediaInfo [按逻辑块长度计算帧长](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1041-L1065)，跨帧预取时物理 AU 长度另由预取字段确定。内容 Profile 取自 MP4 声明，MediaInfo 的裸流标签只[依赖主版本号](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L218)。
 
-DTS-UHD 的 IEC 多突发解析由本项目按公开表格实现。外部工具核对容器与帧头，多突发载波仍待独立封装器逐字节对照。所有路径的接收机解码与硬件时序另行验收。
+DTS-UHD 另用 FFmpeg 9.1 的 [Type IV 周期编码](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifenc.c#L179-L192)与[通用 IEC 写入函数](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifenc.c#L836-L907)逐字节对照。FFmpeg 直接读取 MP4 的基础采样率、时基、包时长、PTS 和压缩载荷。[测试适配器](../tools/dts_transport/ffmpeg_uhd.c)按指定载波通道数与突发数换算周期，在每个 AU 起点用已写出的 IEC 帧数核对 PTS。44 组配置覆盖六种周期。Profile 2 的 20,971,520 字节与 Profile 3 的 1,441,792 字节均吻合，包括前导、末尾奇字节和全部填充。
+
+适配器提供传输 profile 1 标志、原始帧均分、MBControl 和 Pd 的字节计数。上述规则仍待原生支持 DTS-UHD 的独立多突发封装器验证。所有路径的接收机解码与硬件时序另行验收。
 
 #### 复现
 
@@ -277,10 +281,30 @@ python3 -B tools/verify_dts_transport.py build/ooa_streams build/ooa_dts_host_fi
 )
 ```
 
-两个扩展选项可分别启用。`--exss-ffmpeg` 比对现场生成的全部载波字节，计入 `ffmpeg_exss_bytes`。`--mediainfo` 需要支持 XML 跟踪的 [MediaInfo CLI 26.12](https://mediaarea.net/en/MediaInfo/Download/Source)（BSD-2-Clause），计入 `mediainfo_aus`。从源码编译时为 MediaInfoLib 启用 `--enable-trace`。参考程序独立运行，SDK 保持原有依赖。
+用 [FFmpeg 9.1 正式版](https://ffmpeg.org/releases/)（LGPL-2.1-or-later）构建 DTS-UHD 测试适配器。适配器直接编入上游的 `spdifenc.c` 以调用内部函数。
+
+```sh
+(
+  set -e
+  adapter="$PWD/tools/dts_transport/ffmpeg_uhd.c"
+  cd "$refs"
+  curl -fsSL https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz -o ffmpeg-9.1.tar.xz
+  echo '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  ffmpeg-9.1.tar.xz' | shasum -a 256 -c -
+  tar -xf ffmpeg-9.1.tar.xz
+  cd ffmpeg-9.1
+  ./configure --disable-everything --disable-programs --disable-autodetect --disable-doc --disable-debug \
+    --disable-avdevice --disable-avfilter --disable-swresample --disable-swscale --disable-network \
+    --disable-optimizations --enable-protocol=file --enable-demuxer=mov --enable-muxer=spdif
+  make -j1 libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a
+  cc -std=c17 -DHAVE_AV_CONFIG_H -Wno-pointer-sign -I. "$adapter" libavformat/libavformat.a \
+    libavcodec/libavcodec.a libavutil/libavutil.a -lm -lpthread -o "$refs/ffmpeg_uhd"
+)
+```
+
+三个扩展选项可分别启用。`--exss-ffmpeg` 比对独立 ExSS 载波，计入 `ffmpeg_exss_bytes`。`--uhd-writer` 比对上述适配器生成的载波，计入 `ffmpeg_iec_writer_bytes`。`--mediainfo` 需要支持 XML 跟踪的 [MediaInfo CLI 26.12](https://mediaarea.net/en/MediaInfo/Download/Source)（BSD-2-Clause），计入 `mediainfo_aus`。从源码编译时为 MediaInfoLib 启用 `--enable-trace`。参考程序独立运行，SDK 保持原有依赖。
 
 ```sh
 python3 -B tools/verify_dts_transport.py build/ooa_streams build/ooa_dts_host_fixture \
   --refs "$refs" --android-jar "$ANDROID_HOME/platforms/android-36/android.jar" \
-  --exss-ffmpeg "$refs/ref-build/ffmpeg" --mediainfo mediainfo
+  --exss-ffmpeg "$refs/ref-build/ffmpeg" --uhd-writer "$refs/ffmpeg_uhd" --mediainfo mediainfo
 ```

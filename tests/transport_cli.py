@@ -245,6 +245,18 @@ class Delivery(unittest.TestCase):
         _, info = self.carrier('dts-uhd', data, '--delay-factor', '1')
         self.assertEqual((info['carrier_rate_hz'], info['carrier_frames']), (128000, 4096))
 
+    def test_multi_pbr_capacity(self):
+        # Four 512-frame periods on two lanes hold 4 * (2048 - 8 - 8 - 1)
+        # AU bytes. Prefetch pushes the fifth physical AU over that budget.
+        plain = track(self.root / 'objects-192000-pbr-reference.dtsuhd')
+        prefetch = track(self.root / 'objects-192000-pbr.dtsuhd')
+        self.check_multi(plain.samples, 48000, plain.ticks, plain.rate, 2, 4, 2)
+        self.check_multi(prefetch.samples[:4], 48000, prefetch.ticks, prefetch.rate, 2, 4, 2)
+        self.reject_pack('dts-uhd', b''.join(prefetch.samples[:5]), '--carrier-channels', '2',
+                         '--bursts-per-au', '4', '--delay-factor', '2')
+        # With two preambles and gaps the same prefix fits in 8158 bytes per AU.
+        self.check_multi(prefetch.samples[:5], 48000, prefetch.ticks, prefetch.rate, 2, 2, 2)
+
     def test_multi_mp4(self):
         samples = pair()
         tracks = [pcm_track(), ace_track(samples * 2, 6), track(self.root / 'objects-192000-pbr.dtsuhd')]
