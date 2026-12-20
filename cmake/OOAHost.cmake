@@ -154,6 +154,10 @@ if(BUILD_TESTING)
     endfunction()
     ooa_pcm_host_test(ac4 ooa_ac4_asf)
     ooa_pcm_host_test(mpegh ooa_mpegh_fd)
+    if(TARGET ooa_mpegh_fd)
+        add_test(NAME ooa.mpegh_spread_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_spread.py" host $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
+    endif()
     if(TARGET ooa_mpegh_fd AND TARGET ooa_renderer)
         add_test(NAME ooa.mpegh_oam_render COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_oam_render.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")

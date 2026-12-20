@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Dry MPEG-H spread decoding, independent OAM targets and projected loudspeaker PCM."""
+import math
+import sys
+import unittest
+
+from fixtures import mpegh_oam as oam, mpegh_spread as spread
+from fixtures.mpegh_bed import compare
+from fixtures.mpegh_fd import N, align
+from mpegh_oam import ObjectFile
+from mpegh_bed import mhas
+from mpegh_mp4 import SYNC, packet
+
+
+PROFILE = 'mpegh-oam-spread'
+ZERO, MAX = (0., 0., 0.), (180., 90., 15.5)
+PARTIAL = (25.5, 9., (2**(1/3) - 1)/2)
+MEDIUM = (60., 60., 1.5)
+# Paired targets before the first sample and after samples 255, 767 and 1023.
+START, SWAP, END = (ZERO, MAX), (MAX, ZERO), (PARTIAL, MEDIUM)
+STATES = ((START, START, SWAP, SWAP), (SWAP, START, END, END))
+EDGES = (0, 256, 768, N)
+
+
+class SpreadCli(ObjectFile):
+    def test_dry_signals(self):
+        cases = ((spread.single(120), True, [(x,) for x, _ in oam.reference()[:N]], ['X']),
+                 (spread.pair(), False, oam.reference(True), ['L', 'R', 'X', 'Y']))
+        for vector, uniform, expected, signals in cases:
+            with self.subTest(uniform=uniform):
+                data = mhas(*vector)
+                report, pcm = self.decode(data, profile=PROFILE)
+                self.assertIs(report['uniform_spread'], uniform)
+                self.assertEqual(report['profile'], 'mpegh_oam_fd')
+                self.assertEqual((report['channels'], report['frames']), (len(signals), len(expected)))
+                self.assertEqual((report['bed_channels'], report['object_count']), (0, 1) if uniform else (2, 2))
+                compare('spread', pcm, expected, speakers=signals)
+                self.decode(data, reject=True)
+
+    def test_point_compatibility_and_late_error(self):
+        data = mhas(*spread.single(0))
+        old, pcm = self.decode(data)
+        new, current = self.decode(data, profile=PROFILE)
+        self.assertIs(new.pop('uniform_spread'), True)
+        self.assertEqual((new, current), (old, pcm))
+        cfg, first, _ = spread.pair()
+        payload = align('1' + spread.DELTA + '01' + spread.ABSOLUTE + '0')
+        bad = oam.au(1, payload[:-1], True)
+        self.decode(mhas(cfg, first, bad), profile=PROFILE, reject=True)
+
+
+def decode(config, *aus, enabled=True):
+    with library.mpegh_reader(objects=True, spread=enabled, input_mode='access_unit', raw_config=config) as reader:
+        return list(reader.decode(aus))
+
+
+class SpreadHost(unittest.TestCase):
+    def test_opt_in(self):
+        self.assertTrue(library.capabilities()['mpegh_fd_spread'])
+        with self.assertRaises(TypeError):
+            library.mpegh_reader(objects=True, spread=1)
+        with self.assertRaises(ValueError):
+            library.mpegh_reader(spread=True)
+        for fields in ((1,), (0, 0, 0)):
+            with self.assertRaises(ooa.Error) as failed:
+                decode(*spread.single(*fields), enabled=False)
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+        old, = decode(*spread.single(0), enabled=False)
+        current, = decode(*spread.single(0))
+        self.assertIsNone(old.uniform_spread)
+        self.assertIs(current.uniform_spread, True)
+        self.assertEqual(old.scene(), current.scene())
+
+    def test_projection(self):
+        for codes, raw, extent in (
+                ((40,), (60., 0., 0.), (120., 120., 0.)),
+                ((40, 0, 0), (60., 0., 0.), (120., 0., 0.)),
+                ((0, 20, 0), (0., 60., 0.), (0., 120., 0.)),
+                ((0, 0, 6), (0., 0., 1.5), (0., 0., 1.5)),
+                ((120, 30, 15), MAX, (360., 180., 15.5)),
+                ((120,), (180., 0., 0.), (360., 360., 0.))):
+            with self.subTest(codes=codes):
+                block, = decode(*spread.single(*codes))
+                self.assertIs(block.uniform_spread, len(codes) == 1)
+                update, = block.object_updates
+                self.assertEqual((update.first.spread, update.last.spread), (raw, raw))
+                self.assertEqual(update.first.radius, 2.)
+                motion, = block.scene().updates
+                self.assertEqual(motion.first.position, (30., 0., 1.))
+                self.assertEqual((motion.first.extent, motion.last.extent), (extent, extent))
+
+    def test_uniform_512(self):
+        cfg = oam.config(sequence='S', step=512)
+        point = '1' + spread.POSITION
+        first = oam.au(0, align('1' + point + '0000000' + '1' + point + '1111000'), sequence='S')
+        # A 9-bit change is capped at 8 bits for width. A fresh absolute
+        # width follows immediately, without height or depth flags.
+        delta = '00' '1' '111' '0000' '1' '10001000'
+        absolute = '01' '1' + spread.POSITION + '0010001'
+        second = oam.au(1, align('1' + delta + '1' + absolute), sequence='S')
+        a, b = decode(cfg, first, second)
+        for block, widths in ((a, (0., 0., 180.)), (b, (180., 0., 25.5))):
+            self.assertIs(block.uniform_spread, True)
+            self.assertEqual(len(block.object_updates), 2)
+            for i, update in enumerate(block.object_updates):
+                self.assertEqual((update.begin_sample, update.end_sample), (i*512, (i+1)*512))
+                self.assertEqual(update.first.spread, (widths[i], 0., 0.))
+                self.assertEqual(update.last.spread, (widths[i+1], 0., 0.))
+
+    def test_object_order_and_subframes(self):
+        cfg, first, second = spread.pair()
+        with library.mpegh_reader(objects=True, spread=True, input_mode='access_unit', raw_config=cfg) as reader:
+            a, b, restart = reader.decode((first, second, first))
+            reader.reset()
+            fresh, = reader.decode([first])
+        # An independent AU supplies new targets. During continuous playback it
+        # still ramps from the previous endpoint. A seek clears that history.
+        self.assertEqual(fresh.object_updates, a.object_updates)
+        self.assertNotEqual(restart.object_updates, a.object_updates)
+        for block, states in zip((a, b, restart), (*STATES, (END, START, SWAP, SWAP))):
+            self.assertIs(block.uniform_spread, False)
+            self.assertEqual((block.speakers, block.object_count), (('L', 'R'), 2))
+            self.assertEqual(len(block.object_updates), 6)
+            for n, u in enumerate(block.object_updates):
+                i, obj = divmod(n, 2)
+                self.assertEqual((u.signal_index, u.begin_sample, u.end_sample), (obj+2, EDGES[i], EDGES[i+1]))
+                for point, target in ((u.first, states[i][obj]), (u.last, states[i+1][obj])):
+                    self.assertEqual(point.spread[:2], target[:2])
+                    self.assertAlmostEqual(point.spread[2], target[2], places=12)
+
+    def test_common_and_fixed(self):
+        cfg = oam.config(oam=b'\xc0')
+        common = oam.au(0, align(spread.PAIR + '01' + spread.MAX))
+        # Object 0 omitted, object 1 subtracts three height codes only.
+        delta = oam.au(1, align('00' '0' '1' '001' '0000' '0' '1' '101' '0'))
+        _, block = decode(cfg, common, delta)
+        self.assertEqual([u.last.spread for u in block.object_updates], [MAX, (180., 81., 15.5)])
+
+        fixed = oam.au(0, align(spread.PAIR + '1' + '0000000' '00000' '0110'))
+        # A fixed tuple takes no differential flags, even with depth alone.
+        turn = oam.au(1, align('00' '1' '000' '101000' '1' '000' '0000'))
+        _, block = decode(cfg, fixed, turn)
+        self.assertEqual([u.last.azimuth for u in block.object_updates], [31.5, 30.])
+        self.assertEqual([u.last.spread for u in block.object_updates], [(0., 0., 1.5)] * 2)
+        with self.assertRaises(ooa.Error) as failed:
+            decode(cfg, fixed, oam.au(1, align('01' '0' '1' + spread.POSITION)))
+        self.assertEqual(failed.exception.status_name, 'unsupported')
+
+    def test_bad_values_and_payloads(self):
+        for fields in ((121,), (0, 31, 0)):
+            with self.assertRaises(ooa.Error) as failed:
+                decode(*spread.single(*fields))
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+        for seed, changes in (((0, 0, 0), ('11100', '01110', '00111')),
+                              ((120, 30, 15), ('10100', '01010', '00101'))):
+            for change in changes:
+                # A two-bit difference crosses the lower or upper bound of one axis.
+                delta = oam.au(1, align('00' '1' '000' '0000' + change), sequence='S')
+                with self.subTest(seed=seed, change=change):
+                    with self.assertRaises(ooa.Error) as failed:
+                        decode(*spread.single(*seed), delta)
+                    self.assertEqual(failed.exception.status_name, 'unsupported')
+
+        cfg, valid = spread.single(0, 0)
+        full = '1' + spread.POSITION + spread.MAX
+        for bits in (full[:-2], full + '1'):
+            with self.assertRaises(ooa.Error) as failed:
+                decode(cfg, valid, oam.au(1, align(bits), sequence='S'))
+            self.assertEqual(failed.exception.status_name, 'corrupt')
+            self.assertEqual(failed.exception.diagnostic['access_unit'], 1)
+        # An intra in the first slot cannot authorize a delta later in this independent AU.
+        cfg, first, _ = spread.pair()
+        mixed = oam.au(0, align('1' + spread.FIRST + '01' + spread.DELTA + '0'), True)
+        with self.assertRaises(ooa.Error) as failed:
+            decode(cfg, first, mixed)
+        self.assertEqual(failed.exception.status_name, 'corrupt')
+
+    def test_axis_pcm(self):
+        if not library.capabilities()['scene_render']:
+            self.skipTest('requires the scene renderer')
+        dry = [x for x, _ in oam.reference()[:N]]
+        for layout, channels in (('2.0', 2), ('5.1', 6), ('7.1', 8), ('5.1.4', 10), ('7.1.4', 12)):
+            for codes in ((40, 0, 0), (0, 20, 0), (0, 0, 6), (120,)):
+                with self.subTest(layout=layout, codes=codes), library.renderer(layout, sample_rate=48000) as renderer:
+                    block, = decode(*spread.single(*codes))
+                    out = renderer.process(block.scene())
+                    self.assertEqual((len(out.planes), out.sample_count, out.delay_samples), (channels, N, 0))
+                    # The co-located point at +30° goes entirely to L. Each
+                    # isolated dimension must send signal to another speaker.
+                    self.assertGreater(max(abs(x) for plane in out.planes[1:] for x in plane), 1e-3)
+                    if channels > 2:
+                        self.assertFalse(any(out.planes[3]))
+                    for n, x in enumerate(dry):
+                        power = sum(plane[n]**2 for plane in out.planes)
+                        self.assertAlmostEqual(power, x*x, delta=1e-9)
+                        if channels == 2 and codes == (120,):
+                            for plane in out.planes:
+                                self.assertAlmostEqual(plane[n], x / math.sqrt(2), delta=1e-7)
+
+    def test_trimmed_pair_pcm(self):
+        if not library.capabilities()['scene_render']:
+            self.skipTest('requires the scene renderer')
+        # Direct libear 0.9.0 GainCalculatorObjects, BS.2051 4+5+0,
+        # U±110 at (±135°, 30°) for the 5.1.4 target. Object
+        # (az, el, r) = (30, 0, 1), extent = (2W, 2H, D).
+        gains = {
+            ZERO: (1, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            MAX: (.661515096, .194199189, .290304689, 0, .394662256, .379299176,
+                  .213595854, .162426018, .185713696, .185166300),
+            PARTIAL: (.897564190, .001351105, .372127829, 0, .154660202, 0,
+                      .177755446, .006344477, .018456692, 0),
+            MEDIUM: (.609812463, .236571846, .329224026, 0, .391266085, .289054365,
+                     .338518227, .200798293, .209802698, .167930860),
+        }
+        cfg, first, second = spread.pair()
+        dry = oam.reference(True)
+        for trims in ((379, -73), (-N, 97)):
+            stream = SYNC + packet(1, cfg)
+            for cut, au in zip(trims, (first, second)):
+                value = (0xa000 if cut > 0 else 0x8000) + abs(cut)
+                stream += packet(17, value.to_bytes(2, 'big')) + packet(2, au)
+            with library.mpegh_reader(objects=True, spread=True) as reader:
+                blocks = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
+            self.assertEqual(len(blocks), 2)
+            clock = 0
+            with self.subTest(trims=trims), library.renderer('5.1.4', sample_rate=48000) as renderer:
+                for i, (cut, block) in enumerate(zip(trims, blocks)):
+                    head, tail = max(0, cut), max(0, -cut)
+                    self.assertEqual((block.trim_start, block.trim_end, block.frames), (head, tail, N-head-tail))
+                    if not block.frames:
+                        self.assertIsNone(block.scene())
+                        self.assertEqual(block.object_updates[-2].last.spread, MAX)
+                        continue
+                    out = renderer.process(block.scene())
+                    self.assertEqual((out.start_sample, out.sample_count, out.delay_samples, len(out.planes)),
+                                     (clock, block.frames, 0, 10))
+                    clock += block.frames
+                    for n in range(head, N-tail):
+                        slot = 0 if n < 256 else 1 if n < 768 else 2
+                        t = (n - EDGES[slot] + 1) / (EDGES[slot+1] - EDGES[slot])
+                        left, right, x, y = dry[i*N+n]
+                        row = [left, right] + [0.] * 8
+                        for obj, sample in enumerate((x, y)):
+                            start = gains[STATES[i][slot][obj]]
+                            end = gains[STATES[i][slot+1][obj]]
+                            for ch in range(10):
+                                row[ch] += sample * ((1-t)*start[ch] + t*end[ch])
+                        for ch, value in enumerate(row):
+                            self.assertAlmostEqual(out.planes[ch][n-head], value, delta=5e-7,
+                                                   msg=f'AU {i}, sample {n}, channel {ch}')
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == 'cli':
+        ObjectFile.tool = sys.argv[2]
+        unittest.main(argv=sys.argv[:1], defaultTest='SpreadCli')
+    elif sys.argv[1] == 'host':
+        from python_wrapper_tests import preload_sanitizer
+        preload_sanitizer(sys.argv[2])
+        sys.path.insert(0, sys.argv[3])
+        import ooa
+        library = ooa.Library(sys.argv[2])
+        unittest.main(argv=sys.argv[:1], defaultTest='SpreadHost')
+    else:
+        sys.exit('Expected cli STREAMS or host LIBRARY PYTHON_DIR')

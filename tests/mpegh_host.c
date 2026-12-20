@@ -53,6 +53,9 @@ static void push(ooa_mpegh_reader* reader, const uint8_t* data, uint32_t size, o
 /* The host and the loaded library can know different block revisions. */
 static void check_view(const ooa_mpegh_block* b, size_t capacity) {
     size_t full_size = sizeof(*b);
+#if OOA_ABI_MINOR >= 74
+    if (api.abi_minor < 74) full_size = END_FIELD(ooa_mpegh_block, object_updates);
+#endif
 #if OOA_ABI_MINOR >= 71
     if (api.abi_minor < 71) full_size = END_FIELD(ooa_mpegh_block, speaker_roles);
 #endif
@@ -463,7 +466,9 @@ static void object_packets(void) {
     ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM,
                           .required_flags = OOA_MPEGH_FD_OBJECTS};
     ooa_mpegh_reader* reader = create(c, OOA_OK);
-    ooa_mpegh_block b = {.struct_size = END_FIELD(ooa_mpegh_block, object_updates)};
+    ooa_mpegh_block b;
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_mpegh_block, object_updates);
     /* Switching to an object-only stream must clear both borrowed speaker pointers. */
     const uint8_t config_header[] = {0x38, 0x10, sizeof(mixed_config)};
     const uint8_t frame_header[] = {0x58, 0x10, sizeof(mixed_first)};
@@ -544,6 +549,148 @@ static void objects(unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 74
+static void extent(ooa_extent actual, ooa_extent expected) {
+    CHECK(actual.width == expected.width && actual.height == expected.height);
+    CHECK(fabs(actual.depth - expected.depth) < 1e-12);
+}
+
+/* fixtures/mpegh_spread.py pair(). Each row gives both signals' targets.
+   The first AU is fully trimmed. Its final targets seed the next AU. */
+static void spread_block(const ooa_mpegh_block* b, unsigned au) {
+    static const ooa_extent targets[][2] = {
+        {{0, 0, 0}, {180, 90, 15.5}},
+        {{180, 90, 15.5}, {0, 0, 0}},
+        {{25.5, 9, 0.1299605249474366}, {60, 60, 1.5}}
+    };
+    static const unsigned rows[][4] = {{0, 0, 1, 1}, {1, 0, 2, 2}};
+    static const unsigned times[] = {0, 256, 768, 1024};
+    const ooa_mpegh_object_point position = {30, 0, 2, 1};
+    check_view(b, sizeof(*b));
+    CHECK(b->access_unit == au && b->independent == !au && !b->start_sample);
+    CHECK(b->trim_start == (au ? 96 : 1024) && b->frames == 1024 - b->trim_start);
+    CHECK((b->pcm != NULL) == (b->frames != 0));
+    CHECK(b->channels == 4 && b->cicp_layout == 2 && b->object_count == 2);
+    CHECK(b->object_update_count == 6 && b->object_updates && b->object_spreads);
+    CHECK(!b->uniform_spread && !b->reserved_after_spread);
+    for (unsigned i = 0; i < 6; ++i) {
+        const unsigned slot = i / 2, object = i % 2;
+        const ooa_mpegh_object_update* u = &b->object_updates[i];
+        CHECK(u->signal_index == 2 + object);
+        CHECK(u->begin_sample == times[slot] && u->end_sample == times[slot + 1]);
+        point(u->first, position);
+        point(u->last, position);
+        extent(b->object_spreads[i].first, targets[rows[au][slot]][object]);
+        extent(b->object_spreads[i].last, targets[rows[au][slot + 1]][object]);
+    }
+    for (unsigned ch = 0; ch < b->channels; ++ch) cosine_signal(b, ch, 4 + ch);
+}
+
+static void spread_packets(void) {
+    static const uint8_t config[] = {
+        0x38, 0x10, 13, 0x0c, 0x19, 0x00, 0x82, 0x02, 0x21, 0x32, 0x01, 0xa9, 0x10, 0x60, 0x00, 0x00
+    };
+    static const uint8_t first[] = {
+        0x58, 0x10, 38, 0x88, 0x12, 0x2d, 0x00, 0xd9, 0xd6, 0x80, 0x5d, 0x9c, 0x42, 0x5a, 0x28,
+        0x80, 0xb2, 0x80, 0x00, 0x00, 0xf1, 0xef, 0x68, 0xa2, 0x02, 0xca, 0x03, 0xc7, 0xbc, 0x00,
+        0x00, 0x05, 0xa0, 0x10, 0x0e, 0xb8, 0xb4, 0x02, 0x01, 0xb7, 0xf8
+    };
+    static const uint8_t next[] = {
+        0x58, 0x10, 37, 0x08, 0x12, 0x2e, 0x00, 0x56, 0x5c, 0x00, 0xd2, 0x84, 0xe7, 0x86, 0x23,
+        0x16, 0x3e, 0x17, 0x8b, 0xd7, 0xac, 0x50, 0x06, 0x40, 0x44, 0x63, 0x14, 0x01, 0x90, 0x28,
+        0xa3, 0x0b, 0x80, 0x20, 0x0b, 0xc2, 0xe0, 0x08, 0x03, 0x6c
+    };
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM,
+                          .required_flags = OOA_MPEGH_FD_OBJECTS};
+    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    push(reader, config, sizeof(config), &b, OOA_UNSUPPORTED, 0);
+    api.mpegh_destroy(reader);
+
+    c.required_flags |= OOA_MPEGH_FD_SPREAD;
+    reader = create(c, OOA_OK);
+    push(reader, config, sizeof(config), &b, OOA_NEED_INPUT, sizeof(config));
+    push(reader, stream + 26, 6, &b, OOA_NEED_INPUT, 6);
+    push(reader, first, sizeof(first), &b, OOA_OK, sizeof(first));
+    spread_block(&b, 0);
+    push(reader, stream + 10, 6, &b, OOA_NEED_INPUT, 6);
+    push(reader, next, 3, &b, OOA_NEED_INPUT, 3);
+    /* A short view must preserve both the partial packet and the predictor. */
+    b.struct_size = END_FIELD(ooa_mpegh_block, object_spreads) - 1;
+    push(reader, next + 3, sizeof(next) - 3, &b, OOA_ABI_MISMATCH, 0);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_ABI_MISMATCH);
+    b.struct_size = sizeof(b);
+    push(reader, next + 3, sizeof(next) - 3, &b, OOA_OK, sizeof(next) - 3);
+    spread_block(&b, 1);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+
+static void spread(unsigned enabled) {
+    /* fixtures/mpegh_spread.py single(120), single(0), single(121). */
+    static const uint8_t config[] = {0x0c, 0x19, 0x00, 0x80, 0x40, 0x2d, 0x44, 0xc8, 0x00};
+    static const uint8_t wide[] = {0xc0, 0xb1, 0x40, 0x19, 0x07, 0x80, 0x05, 0xa0, 0x10, 0x0e, 0xb8};
+    static const uint8_t zero[] = {0xc0, 0xb1, 0x40, 0x19, 0x00, 0x00, 0x05, 0xa0, 0x10, 0x0e, 0xb8};
+    static const uint8_t beyond[] = {0xc0, 0xb1, 0x40, 0x19, 0x07, 0x90, 0x05, 0xa0, 0x10, 0x0e, 0xb8};
+    const uint32_t flags = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD;
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_MPEGH_FD_SPREAD};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT, .required_flags = flags,
+                          .raw_config = config, .raw_config_bytes = sizeof(config)};
+    if (api.abi_minor < 74) {
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.required_flags = OOA_MPEGH_FD_SPREAD;
+    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_SPREAD;
+    create(c, OOA_INVALID_ARGUMENT);
+    c.required_flags = OOA_MPEGH_FD_BED | OOA_MPEGH_FD_SPREAD;
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_BED | flags;
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = flags;
+    if (!enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b;
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_mpegh_block, object_updates);
+    push(reader, wide, sizeof(wide), &b, OOA_ABI_MISMATCH, 0);
+    b.struct_size = sizeof(b);
+    push(reader, wide, sizeof(wide), &b, OOA_OK, sizeof(wide));
+    check_view(&b, sizeof(b));
+    CHECK(!b.access_unit && !b.source_byte_offset && b.frames == 1024 && b.channels == 1 && b.pcm);
+    CHECK(b.object_count == 1 && b.object_update_count == 1 && b.object_updates && !b.object_updates[0].signal_index);
+    CHECK(b.uniform_spread == 1 && !b.reserved_after_spread && b.object_spreads);
+    const ooa_extent uniform = {180, 0, 0};
+    extent(b.object_spreads[0].first, uniform);
+    extent(b.object_spreads[0].last, uniform);
+    cosine_signal(&b, 0, 6);
+    push(reader, beyond, sizeof(beyond), &b, OOA_UNSUPPORTED, 0);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_UNSUPPORTED);
+    CHECK(api.mpegh_reset(reader, epoch) == OOA_OK);
+    push(reader, zero, sizeof(zero), &b, OOA_OK, sizeof(zero));
+    CHECK(b.epoch == epoch && !b.access_unit && b.uniform_spread == 1 && b.object_spreads);
+    const ooa_extent none = {0, 0, 0};
+    extent(b.object_spreads[0].first, none);
+    extent(b.object_spreads[0].last, none);
+    api.mpegh_destroy(reader);
+
+    c.required_flags = OOA_MPEGH_FD_OBJECTS;
+    reader = create(c, OOA_OK);
+    push(reader, zero, sizeof(zero), &b, OOA_OK, sizeof(zero));
+    CHECK(b.object_update_count == 1 && b.object_updates && !b.uniform_spread && !b.object_spreads);
+    push(reader, wide, sizeof(wide), &b, OOA_UNSUPPORTED, 0);
+    api.mpegh_destroy(reader);
+    spread_packets();
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -575,6 +722,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 71
     objects(enabled);
+#endif
+#if OOA_ABI_MINOR >= 74
+    spread(enabled);
 #endif
 
     ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM, .epoch = epoch};

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 73u
+#define OOA_ABI_MINOR 74u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -241,7 +241,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_OAMD, OOA_CAP_MPEGH_FD_SHORT, OOA_CAP_AC4_AJOC_CORE,
        OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS,
        OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE, OOA_CAP_MPEGH_FD_BED,
-       OOA_CAP_MPEGH_FD_OBJECTS, OOA_CAP_AC4_AJOC_ADAPTIVE, OOA_CAP_AC4_AJOC_ADAPTIVE_CORE };
+       OOA_CAP_MPEGH_FD_OBJECTS, OOA_CAP_AC4_AJOC_ADAPTIVE, OOA_CAP_AC4_AJOC_ADAPTIVE_CORE,
+       OOA_CAP_MPEGH_FD_SPREAD };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1794,7 +1795,10 @@ typedef struct {
    with OOA_MPEGH_FD_OBJECTS alone to receive one group of point objects
    with low-delay metadata, optionally preceded by a loudspeaker bed.
    This mode requires output capacity through object_updates. */
-enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u };
+/* ABI 1.74. Query OOA_CAP_MPEGH_FD_SPREAD with zero flags. Combine
+   OOA_MPEGH_FD_SPREAD with OOA_MPEGH_FD_OBJECTS to receive the spread
+   of each object. Supply a block through object_spreads. */
+enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -1814,6 +1818,9 @@ typedef struct {
     uint32_t signal_index, begin_sample, end_sample;
     ooa_mpegh_object_point first, last;
 } ooa_mpegh_object_update;
+/* OAM half-angles (degrees) and linear depth, before renderer projection.
+   Uniform spread carries width only. Height and depth then equal zero. */
+typedef struct { ooa_extent first, last; } ooa_mpegh_object_spread;
 /* Interleaved PCM and all arrays are borrowed until the next push, finish, reset
    or destroy. start_sample counts retained frames from zero per epoch.
    trim_start and trim_end count discarded samples per channel. Source
@@ -1840,6 +1847,10 @@ typedef struct {
        ordered by begin_sample then signal_index. */
     uint32_t object_count, object_update_count;
     const ooa_mpegh_object_update* object_updates;
+    /* ABI 1.74. In spread mode, one entry per object_updates element
+       in the same order and on the same untrimmed clock. Otherwise NULL. */
+    uint32_t uniform_spread, reserved_after_spread;
+    const ooa_mpegh_object_spread* object_spreads;
 } ooa_mpegh_block;
 
 /* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.

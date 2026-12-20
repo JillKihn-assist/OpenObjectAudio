@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H LC frequency-domain speaker channels and point objects on a serial worker."""
+"""MPEG-H LC frequency-domain speaker channels and objects on a serial worker."""
 from __future__ import annotations
 
 from array import array
@@ -8,10 +8,11 @@ from dataclasses import dataclass
 
 from . import F64, ROLES, U32, U64, Speaker
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
-from .scene import Element, Endpoint, SceneFrame, Update
+from .scene import Element, Endpoint, ExtentStruct, SceneFrame, Update
 
 _MPEGH_FD_BED = 2
 _MPEGH_FD_OBJECTS = 4
+_MPEGH_FD_SPREAD = 8
 _OBJECT_ID_BASE = 0x100  # Bed signal IDs are CICP speaker indices plus one.
 _LABELS = {"front_left": "L", "front_right": "R", "centre": "C", "lfe": "LFE",
            "surround_left": "Ls", "surround_right": "Rs", "side_left": "Lss", "side_right": "Rss",
@@ -45,11 +46,16 @@ class ObjectUpdate(C.Structure):
                 ("first", ObjectPoint), ("last", ObjectPoint)]
 
 
+class ObjectSpread(C.Structure):
+    _fields_ = [("first", ExtentStruct), ("last", ExtentStruct)]
+
+
 class Block(C.Structure):
     _fields_ = BLOCK_FIELDS + [
         ("label", U64), ("independent", U32), ("preroll_count", U32), ("trim_start", U32), ("trim_end", U32),
         ("cicp_layout", U32), ("cicp_speakers", C.POINTER(U32)), ("speaker_roles", C.POINTER(U32)),
-        ("object_count", U32), ("object_update_count", U32), ("object_updates", C.POINTER(ObjectUpdate))]
+        ("object_count", U32), ("object_update_count", U32), ("object_updates", C.POINTER(ObjectUpdate)),
+        ("uniform_spread", U32), ("reserved_after_spread", U32), ("object_spreads", C.POINTER(ObjectSpread))]
 
 
 @dataclass(frozen=True)
@@ -61,8 +67,14 @@ class MpeghObjectPoint:
     radius: float
     gain: float
 
-    def _endpoint(self) -> Endpoint:
-        return Endpoint((self.azimuth, self.elevation, 1.), self.gain)
+    # OAM half-angles in degrees and linear depth. Uniform OAM carries only width.
+    spread: tuple[float, float, float] = (0., 0., 0.)
+
+    def _endpoint(self, uniform: bool | None) -> Endpoint:
+        width, height, depth = self.spread
+        # ADM extent uses full angular widths. Keep the point projection at unit radius.
+        extent = (2*width, 2*(width if uniform else height), depth)
+        return Endpoint((self.azimuth, self.elevation, 1.), self.gain, extent)
 
 
 @dataclass(frozen=True)
@@ -109,6 +121,7 @@ class MpeghBlock:
     speakers: tuple[str, ...] = ("L", "R")
     object_count: int = 0
     object_updates: tuple[MpeghObjectUpdate, ...] = ()
+    uniform_spread: bool | None = None
 
     @property
     def bed_channels(self) -> int:
@@ -138,7 +151,7 @@ class MpeghBlock:
             element = ids[u.signal_index]
             at_start = begin <= self.start_sample
             motion = Update(element, "adm_polar", "initial" if at_start else "update", begin, end,
-                            u.first._endpoint(), u.last._endpoint(), begin, end)
+                            u.first._endpoint(self.uniform_spread), u.last._endpoint(self.uniform_spread), begin, end)
             if at_start:
                 initial[element] = motion
             else:
@@ -163,8 +176,9 @@ class MpeghBlock:
                           (0, self.frames), ids, planes, tuple(elements), self._motions(ids))
 
 
-def _point(p: ObjectPoint) -> MpeghObjectPoint:
-    return MpeghObjectPoint(p.azimuth, p.elevation, p.radius, p.gain)
+def _point(p: ObjectPoint, extent: ExtentStruct | None) -> MpeghObjectPoint:
+    spread = (extent.width, extent.height, extent.depth) if extent is not None else (0., 0., 0.)
+    return MpeghObjectPoint(p.azimuth, p.elevation, p.radius, p.gain, spread)
 
 
 def _copy(block: Block) -> MpeghBlock:
@@ -173,16 +187,19 @@ def _copy(block: Block) -> MpeghBlock:
               block.label, bool(block.independent), block.preroll_count, block.trim_start, block.trim_end)
     if block.written_size < Block.speaker_roles.offset + Block.speaker_roles.size:
         return MpeghBlock(*fields)  # ABI 1.63–1.69 deliver only CICP 2.
-    objects, updates = 0, ()
+    objects, updates, uniform = 0, (), None
     if block.written_size >= Block.object_updates.offset + Block.object_updates.size and block.object_count:
         objects = block.object_count
+        if block.written_size >= Block.object_spreads.offset + Block.object_spreads.size and block.object_spreads:
+            uniform = bool(block.uniform_spread)
         updates = tuple(MpeghObjectUpdate(u.signal_index, u.begin_sample, u.end_sample,
-                                          _point(u.first), _point(u.last))
-                        for u in block.object_updates[:block.object_update_count])
+                                          _point(u.first, block.object_spreads[i].first if uniform is not None else None),
+                                          _point(u.last, block.object_spreads[i].last if uniform is not None else None))
+                        for i, u in enumerate(block.object_updates[:block.object_update_count]))
     bed = range(block.channels - objects)
     indices = tuple(block.cicp_speakers[i] for i in bed)
     speakers = tuple(_LABELS[ROLES[block.speaker_roles[i]]] for i in bed)
-    return MpeghBlock(*fields, block.cicp_layout, indices, speakers, objects, updates)
+    return MpeghBlock(*fields, block.cicp_layout, indices, speakers, objects, updates, uniform)
 
 
 class MpeghReader(_PcmReader[MpeghBlock]):
@@ -195,21 +212,26 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     follow the bitstream automatically. Each channel delivers 1,024 samples
     per AU before trimming. The default accepts one stereo pair. Use bed=True
     for a coded speaker bed or objects=True for low-delay point objects with
-    an optional preceding speaker bed.
+    an optional preceding speaker bed. Add spread=True to decode OAM spread
+    and project it onto the polar extents of the output scene.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  raw_config: bytes | bytearray | memoryview | None = None,
-                 bed: bool = False, objects: bool = False):
+                 bed: bool = False, objects: bool = False, spread: bool = False):
         config = config_for(Config, input_mode, epoch)
-        for name, value in (("bed", bed), ("objects", objects)):
+        for name, value in (("bed", bed), ("objects", objects), ("spread", spread)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
         if bed and objects:
             raise ValueError("bed and objects are mutually exclusive")
+        if spread and not objects:
+            raise ValueError("spread requires objects=True")
         feature = "mpegh_fd"
         if bed:
             config.required_flags, feature = _MPEGH_FD_BED, "mpegh_fd_bed"
+        elif spread:
+            config.required_flags, feature = _MPEGH_FD_OBJECTS | _MPEGH_FD_SPREAD, "mpegh_fd_spread"
         elif objects:
             config.required_flags, feature = _MPEGH_FD_OBJECTS, "mpegh_fd_objects"
         if raw_config is not None:

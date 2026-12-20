@@ -1546,6 +1546,8 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     if (decoder.object_count())
         summary << R"(,"bed_channels":)" << decoder.speakers().size()
                 << R"(,"object_count":)" << decoder.object_count();
+    if (mode == mpegh::FdDecoder::Mode::spread)
+        summary << R"(,"uniform_spread":)" << (decoder.uniform_spread() ? "true" : "false");
     summary << R"(,"cicp_layout":)" << decoder.cicp_layout() << R"(,"cicp_speakers":[)";
     for (unsigned i = 0; i < decoder.cicp_speakers().size(); ++i)
         summary << (i ? "," : "") << decoder.cicp_speakers()[i];
@@ -1905,11 +1907,15 @@ constexpr const char* usage =
     "|ac4-ajoc-objects|ac4-ajoc-wet|ac4-ajoc-adaptive|ac4-ajoc-adaptive-core|ac4-ajoc-adaptive-core-qin"
 #endif
     " INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
-    "    Pre-gain PCM. A-JOC core is the static 5.0/5.1 downmix.\n"
+    "    Pre-gain PCM. ac4-ajoc-core exports the static 5.0/5.1 downmix.\n"
+#ifdef OOA_HAVE_AC4_AJOC
+    "    ac4-ajoc-adaptive-core exports downmix objects. Select -qin for four or more full-band tracks.\n"
+#endif
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa_streams decode mpegh-fd|mpegh-oam INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
-    "    48 kHz MPEG-H LC stereo FD, long and grouped short windows. MHAS or single-stream mhm1/mha1.\n"
+    "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
+    "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
@@ -2034,7 +2040,7 @@ int main(int argc, char** argv) {
     constexpr bool asf = false;
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    const bool fd = action == "decode" && (format == "mpegh-fd" || format == "mpegh-oam");
+    const bool fd = action == "decode" && (format == "mpegh-fd" || format == "mpegh-oam" || format == "mpegh-oam-spread");
 #else
     constexpr bool fd = false;
 #endif
@@ -2228,8 +2234,9 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_MPEGH_FD
         } else if (fd) {
             using Mode = mpegh::FdDecoder::Mode;
-            decode_mpegh(argv[3], stream, output, format == "mpegh-oam" ? Mode::objects : Mode::bed,
-                         preroll.value_or(0), movie_time.value_or(false), summary);
+            const auto mode = format == "mpegh-oam-spread" ? Mode::spread
+                            : format == "mpegh-oam" ? Mode::objects : Mode::bed;
+            decode_mpegh(argv[3], stream, output, mode, preroll.value_or(0), movie_time.value_or(false), summary);
 #endif
 #ifdef OOA_HAVE_AC4_ASF
         } else if (asf) {

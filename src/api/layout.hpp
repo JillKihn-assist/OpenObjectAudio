@@ -320,7 +320,8 @@ OOA_LAYOUT(ooa_mpegh_block,
     OOA_FIELD_END(channels), OOA_FIELD_END(pcm), OOA_FIELD_END(source_bytes), OOA_FIELD_END(label),
     OOA_FIELD_END(independent), OOA_FIELD_END(preroll_count), OOA_FIELD_END(trim_start), OOA_FIELD_END(trim_end),
     OOA_FIELD_END(cicp_layout), OOA_FIELD_END(cicp_speakers), OOA_FIELD_END(speaker_roles),
-    OOA_FIELD_END(object_count), OOA_FIELD_END(object_update_count), OOA_FIELD_END(object_updates))
+    OOA_FIELD_END(object_count), OOA_FIELD_END(object_update_count), OOA_FIELD_END(object_updates),
+    OOA_FIELD_END(uniform_spread), OOA_FIELD_END(reserved_after_spread), OOA_FIELD_END(object_spreads))
 OOA_LAYOUT(ooa_ac4_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(epoch))
 OOA_LAYOUT(ooa_ac4_block,

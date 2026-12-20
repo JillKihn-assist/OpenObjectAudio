@@ -457,6 +457,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/mpegh_windows.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_bed COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_bed.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.mpegh_spread_cli COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_spread.py" cli $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_oam COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_oam.py" $<TARGET_FILE:ooa_streams>)
     endif()

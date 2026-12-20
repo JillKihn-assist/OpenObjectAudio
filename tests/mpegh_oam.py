@@ -16,12 +16,12 @@ from mpegh_fd_cli import MOVIE, TRACK
 from mpegh_mp4 import SYNC, TRIM, packet, wrap
 
 
-class ObjectAudio(unittest.TestCase):
+class ObjectFile(unittest.TestCase):
     def decode(self, data, *options, reject=False, profile='mpegh-oam'):
         with tempfile.TemporaryDirectory() as tmp:
             source, target = Path(tmp) / 'input', Path(tmp) / 'out.f32le'
             source.write_bytes(data)
-            result = subprocess.run([TOOL, 'decode', profile, source, target, *options], capture_output=True)
+            result = subprocess.run([self.tool, 'decode', profile, source, target, *options], capture_output=True)
             self.assertEqual(result.returncode, int(reject), result.stderr)
             if reject:
                 self.assertFalse(target.exists())
@@ -29,6 +29,8 @@ class ObjectAudio(unittest.TestCase):
                 return
             return json.loads(result.stdout), target.read_bytes()
 
+
+class ObjectAudio(ObjectFile):
     def check(self, data, expected, *options, bed=False, embedded=0, units=2):
         report, pcm = self.decode(data, *options)
         speakers = ['L', 'R'] if bed else []
@@ -191,5 +193,5 @@ class ObjectAudio(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    TOOL = sys.argv.pop(1)
+    ObjectFile.tool = sys.argv.pop(1)
     unittest.main()

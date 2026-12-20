@@ -103,6 +103,7 @@ MPEGH_FD_MIN_MINOR = {
     "mpegh_fd_separate": 69,
     "mpegh_fd_bed": 70,
     "mpegh_fd_objects": 71,
+    "mpegh_fd_spread": 74,
 }
 MPEGH_FD_FEATURES = tuple(MPEGH_FD_MIN_MINOR)
 AC4_AJOC_EXTENSIONS = {
