@@ -81,7 +81,8 @@ flowchart TD
 | `geometry` | 物理坐标、扬声器身份、布局验证、纯排列 | `core` | 不可变布局 |
 | `formats/eac3` | 同步帧、AU 分组、BSI、EMDF、OAMD/JOC payload 定界 | `core` | framing 缓冲、原生语法状态 |
 | `codecs/eac3` | 基础 E-AC-3 PCM、原始声道顺序、codec 延迟与增益状态 | `core`、选定 codec 后端 | codec 历史和输出队列 |
-| [AC-4 ASF](formats/ac4.md#simpleasf-解码) | Part 1 单声道、立体声、5.0 和 5.1 频谱、噪声填充、变长窗合成与重采样 | AC-4 目录、ETSI 码表、双精度 KISS FFT | 每轨重叠历史、元数据配置、滤波前瞻及待交付 AU 的身份。C 宿主和码流工具复用解码器 |
+| [MPEG-H FD](formats/mpegh-main.md) | 单声道对的频域算术解码、M/S、长窗合成、预卷和逐帧裁剪 | MHAS、固定 FFmpeg 的只读频谱表、双精度 KISS FFT | 每轨配置、声道对重叠与样本时钟 |
+| [AC-4 ASF](formats/ac4.md#simpleasf-解码) | Part 1 单声道、立体声、5.0、5.1、7.0 和 7.1 频谱、噪声填充、变长窗合成与重采样 | AC-4 目录、ETSI 码表、双精度 KISS FFT | 每轨重叠历史、元数据配置、滤波前瞻及待交付 AU 的身份。C 宿主和码流工具复用解码器 |
 | DTS 分帧和原生扩展 | Core、ExSS、XLL、DTS-UHD 分帧，固定高度、单层或双层对象波形、位置与折叠系数 | 核心位读取器和格式字段 | 帧边界、预测历史、声道组 |
 | [DTS-UHD ACE](formats/dts-uhd.md) | 完整声道混合的 FTOC、声道掩码、流集与独立波形恢复 | 共享 MP4 索引、位读取器、TS 103 491 数值表、双精度 KISS FFT | 按流保存预测、合成与前瞻状态。宿主与码流工具共用声道绑定规则。宿主将前瞻中的 AU 位置与逐帧统计随对应 PCM 一起交付 |
 | DTS-UHD 对象解码 | 单流多呈现目录、按呈现独立维护的元数据历史、节目或对象与组选择、独立 XLL 源、波形到声道床、点对象和声场的绑定，布局混音系数 | 位读取器、XLL 预测与残差、场景 | 逻辑音频块、对象状态、采样时钟 |

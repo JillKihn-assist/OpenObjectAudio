@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.62 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.63 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -17,6 +17,12 @@
 | 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
 | 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | 部分覆盖。OAMD 必要屏幕缺失与实装方向的证据主要来自 C++ 组件，还需通过公开 C 表核对拒绝结果和恢复。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## ABI 1.63 的压缩音频读取器
+
+在 macOS arm64 上，`ooa_api_v1` 由 1,040 增至 1,088 字节。六个 [MPEG-H 入口](HOST_API.md#mpeg-h-的-c-接口)位于表尾。`ooa_mpegh_config` 和 `ooa_mpegh_block` 分别为 40、104 字节。[C11](../tests/mpegh_host.c) 与 [Python](../tests/mpegh_host.py) 分别验证分块、预卷、诊断与重置。缺少后端时能力查询返回关闭，创建返回 `OOA_UNSUPPORTED`。
+
+`ooa_ac4_block` 从 120 增至 128 字节。对 1.62 宿主，库写入 120 字节并报告 `required_size=128`。1.62 自带的 AC-4 测试将完整尺寸限定为 120，两处判断改成允许大于等于调用方容量后，旧头文件下的 PCM 和诊断验证通过。宿主应按 `written_size` 判断字段可用性。新标志 `OOA_AC4_ASF_SEVEN_CHANNELS` 要求接收块覆盖 `channel_mode`，旧标志仍至多接收 5.1。
 
 ## AC-4 ASF 读取器
 
