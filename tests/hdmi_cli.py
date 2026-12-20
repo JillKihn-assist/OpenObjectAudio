@@ -152,6 +152,21 @@ class Hdmi(unittest.TestCase):
         empty = edid(cta('23 570403', offset=4), block(bytes.fromhex('70 03 08 40 23 570403')))
         self.assertEqual(self.inspect(empty, track)['sad_match'], 'not_declared')
 
+    def test_dts_programme_rate(self):
+        # DTS SAD with all seven CTA rates. 16 kHz has no corresponding bit.
+        receiver = edid(cta('23 3f7fff'))
+        core = bytearray.fromhex('7ffe8001fc3c3ff0b5e00138') + bytes(1012)
+        for rate_code, extension, rate, match in ((13, 0, 48000, 'format_rate_channels'),
+                                                  (2, 0, 16000, 'rate_mismatch'),
+                                                  (13, 0x50, None, 'format_only')):  # X96
+            core[8] = (core[8] & 0xc3) | (rate_code << 2)
+            core[10] = extension
+            track = self.carrier('dts', core)
+            info = self.inspect(receiver, track)
+            self.assertEqual(info['input']['source_rate_hz'], rate)
+            self.assertEqual(info['sad_match'], match)
+            track.unlink()
+
     def test_invalid_blocks_and_input(self):
         good = edid(cta('23 670401'))
         for data in (b'', good[:128], good + bytes(128), good[:-1], good[:-1] + bytes([good[-1] ^ 1]),

@@ -65,8 +65,8 @@ struct EdidAudio {
         std::string_view result = "not_declared";
         for (const auto& sad : descriptors) {
             if (sad.code != code) continue;
-            if (found == sad_rates.end()) return "format_only";
-            if (!(sad.rates & (1u << (found - sad_rates.begin())))) {
+            if (!input.source_rate_hz) return "format_only";
+            if (found == sad_rates.end() || !(sad.rates & (1u << (found - sad_rates.begin())))) {
                 if (result == "not_declared") result = "rate_mismatch";
                 continue;
             }

@@ -94,6 +94,11 @@ bool endpoint(IMMDeviceCollection& devices, UINT index, const WAVEFORMATEX& form
         hr = client.ptr->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &format, nullptr);
         if (hr == S_OK || hr == AUDCLNT_E_UNSUPPORTED_FORMAT) step = nullptr;
     }
+    // GetDevicePeriod is legal before Initialize. It gives the exclusive
+    // minimum, not the actual buffer size negotiated by a playback host.
+    REFERENCE_TIME minimum{};
+    const bool supported = !step && hr == S_OK;
+    const auto timing = supported ? client.ptr->GetDevicePeriod(nullptr, &minimum) : S_OK;
 
     std::cout << R"({"index":)" << index << R"(,"endpoint_id":)";
     write_string(id.get());
@@ -108,8 +113,16 @@ bool endpoint(IMMDeviceCollection& devices, UINT index, const WAVEFORMATEX& form
     hex(std::cout, static_cast<std::uint32_t>(hr), 8);
     std::cout << '"';
     if (step) std::cout << R"(,"error_at":")" << step << '"';
+    std::cout << R"(,"minimum_period_100ns":)";
+    if (supported && timing == S_OK) std::cout << minimum;
+    else std::cout << "null";
+    if (timing != S_OK) {
+        std::cout << R"(,"period_hresult":"0x)";
+        hex(std::cout, static_cast<std::uint32_t>(timing), 8);
+        std::cout << '"';
+    }
     std::cout << '}';
-    return !step;
+    return !step && timing == S_OK;
 }
 
 int failure(const char* step, HRESULT hr) {

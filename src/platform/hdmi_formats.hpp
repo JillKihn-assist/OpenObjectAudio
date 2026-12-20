@@ -80,6 +80,13 @@ inline std::optional<PacketView> packet_view(const iec::Inspection& stream) {
     }
 }
 
+// read_output returns whole carrier frames. A two-word MAT callback may
+// finish inside one of those frames. Keep the excess for the next callback.
+inline std::uint64_t queue_read_bytes(const iec::Inspection& stream, std::uint64_t requested_bytes) {
+    const auto stride = 2u * stream.channels;
+    return (requested_bytes + stride - 1) / stride * stride;
+}
+
 enum class Evidence { documented, experimental, pcm_only, no_match, unknown };
 
 inline Evidence match(const iec::Inspection& stream, const StreamFormat& f) {

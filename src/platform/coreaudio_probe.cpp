@@ -43,9 +43,9 @@ struct Probe {
     }
 
     template<class T>
-    std::optional<T> value(AudioObjectID object, AudioObjectPropertySelector selector) {
-        const AudioObjectPropertyAddress address{selector, kAudioObjectPropertyScopeGlobal,
-                                                 kAudioObjectPropertyElementMain};
+    std::optional<T> value(AudioObjectID object, AudioObjectPropertySelector selector,
+                           AudioObjectPropertyScope scope = kAudioObjectPropertyScopeGlobal) {
+        const AudioObjectPropertyAddress address{selector, scope, kAudioObjectPropertyElementMain};
         T result{};
         UInt32 size = sizeof(result);
         const auto status = AudioObjectGetPropertyData(object, &address, 0, nullptr, &size, &result);
@@ -143,7 +143,38 @@ void write_formats(std::span<const StreamFormat> formats, const Inspection* inpu
     std::cout << ']';
 }
 
-void write_stream(Probe& probe, AudioStreamID stream, const Inspection* input) {
+void write_frames(std::optional<std::uint64_t> frames) {
+    if (frames) std::cout << *frames;
+    else std::cout << "null";
+}
+
+struct DeviceTiming {
+    std::optional<UInt32> max_frames, latency;
+};
+
+DeviceTiming write_timing(Probe& probe, AudioDeviceID device) {
+    const auto minimum = probe.value<UInt32>(device, kAudioDevicePropertyBufferFrameSize);
+    // The variable-size selector is optional. When present its UInt32 value
+    // is the largest buffer size, and BufferFrameSize is the smallest.
+    const AudioObjectPropertyAddress variable{kAudioDevicePropertyUsesVariableBufferFrameSizes,
+                                              kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    const auto maximum = AudioObjectHasProperty(device, &variable)
+        ? probe.value<UInt32>(device, variable.mSelector) : minimum;
+    const auto latency = probe.value<UInt32>(device, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput);
+    const auto rate = probe.value<Float64>(device, kAudioDevicePropertyNominalSampleRate);
+    std::cout << R"(,"nominal_rate_hz":)";
+    if (rate) write_rate(*rate);
+    else std::cout << "null";
+    std::cout << R"(,"io_buffer_min_frames":)";
+    write_frames(minimum);
+    std::cout << R"(,"io_buffer_max_frames":)";
+    write_frames(maximum);
+    std::cout << R"(,"output_latency_frames":)";
+    write_frames(latency);
+    return {maximum, latency};
+}
+
+void write_stream(Probe& probe, AudioStreamID stream, const Inspection* input, const DeviceTiming& timing) {
     const auto physical = probe.available(stream, kAudioStreamPropertyAvailablePhysicalFormats);
     std::cout << R"({"stream_id":)" << stream << R"(,"physical_formats":)";
     write_formats(physical, input);
@@ -152,6 +183,8 @@ void write_stream(Probe& probe, AudioStreamID stream, const Inspection* input) {
         const auto p = probe.current(stream, kAudioStreamPropertyPhysicalFormat);
         const auto v = probe.current(stream, kAudioStreamPropertyVirtualFormat);
         const auto current = p && v ? route(*input, {&*p, 1}, {&*v, 1}) : Evidence::unknown;
+        const auto active = probe.value<UInt32>(stream, kAudioStreamPropertyIsActive);
+        const auto latency = probe.value<UInt32>(stream, kAudioStreamPropertyLatency);
         std::cout << R"(,"virtual_formats":)";
         write_formats(io, input);
         std::cout << R"(,"current_physical_format":)";
@@ -161,7 +194,18 @@ void write_stream(Probe& probe, AudioStreamID stream, const Inspection* input) {
         if (v) write_format(*v, input);
         else std::cout << "null";
         std::cout << R"(,"available_route":)" << std::quoted(label(route(*input, physical, io)))
-                  << R"(,"current_route":)" << std::quoted(label(current));
+                  << R"(,"current_route":)" << std::quoted(label(current))
+                  << R"(,"io_enabled":)" << (active ? *active ? "true" : "false" : "null")
+                  << R"(,"stream_latency_frames":)";
+        write_frames(latency);
+        std::cout << R"(,"device_and_stream_latency_frames":)";
+        if (latency && timing.latency) std::cout << std::uint64_t{*timing.latency} + *latency;
+        else std::cout << "null";
+        std::cout << R"(,"max_queue_read_bytes":)";
+        if (active.value_or(0) && timing.max_frames &&
+            (current == Evidence::documented || current == Evidence::experimental)) {
+            std::cout << queue_read_bytes(*input, std::uint64_t{*timing.max_frames} * v->bytes_per_frame);
+        } else std::cout << "null";
     }
     std::cout << '}';
 }
@@ -183,11 +227,12 @@ int ooa::hdmi::report_devices(const iec::Inspection* input) {
         if (!first) std::cout << ',';
         first = false;
         std::cout << R"({"device_id":)" << device << R"(,"transport":")"
-                  << (type == kAudioDeviceTransportTypeHDMI ? "hdmi" : "displayport")
-                  << R"(","streams":[)";
+                  << (type == kAudioDeviceTransportTypeHDMI ? "hdmi" : "displayport") << '"';
+        const auto timing = input ? write_timing(probe, device) : DeviceTiming{};
+        std::cout << R"(,"streams":[)";
         for (std::size_t i = 0; i < streams.size(); ++i) {
             if (i) std::cout << ',';
-            write_stream(probe, streams[i], input);
+            write_stream(probe, streams[i], input, timing);
         }
         std::cout << "]}";
     }

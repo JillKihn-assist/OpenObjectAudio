@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/platform/hdmi_formats.hpp"
+#include "../src/platform/wasapi_format.hpp"
 
 #include "fixtures/dts_audio.hpp"
 #include "fixtures/ffmpeg/mono_frame.hpp"
 
+#include <ooa/transport.h>
+
 #include <array>
+#include <cstring>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -236,6 +240,87 @@ void dts_inspection() {
     CHECK(changed.min_frames == 2048 && changed.max_frames == 4096);
 }
 
+// Simulate a host staging complete callback buffers before handing them to
+// the device. The queue clock counts prefetched frames, including any carry.
+void mat_callbacks(const ooa::iec::Inspection& input, const Data& reference, const std::vector<Data>& units) {
+    ooa_transport_api_v1 api{};
+    CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    ooa_transport* handle{};
+    CHECK(api.create(OOA_TRANSPORT_TRUEHD_MAT, &handle) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(handle, 3) == OOA_TRANSPORT_OK);
+    ooa_transport_result result{};
+    const auto submit = [&] {
+        for (const auto& unit : units)
+            CHECK(api.push(handle, unit.data(), static_cast<std::uint32_t>(unit.size()), &result) == OOA_TRANSPORT_OK);
+    };
+
+    const auto stride = 2u * input.channels;
+    std::size_t pending{}, delivered{};
+    Data staging, output;
+    const auto prepare = [&](unsigned max_bytes) {
+        staging.resize(max_bytes + stride - 1);
+        output.resize(max_bytes);
+        pending = delivered = 0;
+    };
+    const auto transfer = [&](unsigned bytes) -> ooa_transport_status {
+        if (pending < bytes) {
+            ooa_transport_delivery block{};
+            const auto demand = queue_read_bytes(input, bytes - pending);
+            CHECK(demand + pending <= staging.size());
+            const auto status = api.read_output(handle, staging.data() + pending,
+                                                static_cast<std::uint32_t>(demand), &block);
+            if (status != OOA_TRANSPORT_OK) return status;
+            CHECK(block.carrier_rate_hz == input.rate_hz && block.carrier_channels == input.channels);
+            CHECK(block.first_carrier_frame * stride == delivered + pending);
+            pending += block.byte_count;
+            if (pending < bytes) return OOA_TRANSPORT_NEED_INPUT;
+        }
+        std::memcpy(output.data(), staging.data(), bytes);
+        pending -= bytes;
+        std::memmove(staging.data(), staging.data() + bytes, pending);
+        CHECK(delivered + bytes <= reference.size());
+        CHECK(std::memcmp(output.data(), reference.data() + delivered, bytes) == 0);
+        delivered += bytes;
+        return OOA_TRANSPORT_OK;
+    };
+
+    // Core Audio two-word frames. Successive callbacks split a carrier frame.
+    submit();
+    CHECK(api.finish(handle, &result) == OOA_TRANSPORT_OK);
+    prepare(257 * mat.bytes_per_frame);
+    CHECK(queue_read_bytes(input, output.size()) == 1040);
+    for (unsigned i = 0; i < 90; ++i) {
+        CHECK(transfer(257 * mat.bytes_per_frame) == OOA_TRANSPORT_OK && pending == 12);
+        CHECK(transfer(255 * mat.bytes_per_frame) == OOA_TRANSPORT_OK && !pending);
+    }
+    CHECK(delivered == reference.size());
+    CHECK(transfer(257 * mat.bytes_per_frame) == OOA_TRANSPORT_END);
+
+    // Disconnect with a partial carrier frame retained. A fresh route
+    // starts at the preamble and resets both clocks.
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    submit();
+    prepare(257 * mat.bytes_per_frame);
+    CHECK(transfer(257 * mat.bytes_per_frame) == OOA_TRANSPORT_OK && pending == 12);
+    CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+
+    // WASAPI exclusive event mode, simulated GetBufferSize = 2,304 frames.
+    // The fourth event needs the tail from finish before a full submission.
+    const auto wave = ooa::wasapi::describe(input, {48000, 3});
+    const unsigned bytes = 2304 * ooa::iec::word(wave, 12);
+    prepare(bytes);
+    submit();
+    for (unsigned i = 0; i < 3; ++i) CHECK(transfer(bytes) == OOA_TRANSPORT_OK);
+    const auto last = output;
+    CHECK(transfer(bytes) == OOA_TRANSPORT_NEED_INPUT && pending == 768 * stride);
+    CHECK(output == last && delivered == 3 * bytes);
+    CHECK(api.finish(handle, &result) == OOA_TRANSPORT_OK);
+    CHECK(transfer(bytes) == OOA_TRANSPORT_OK);
+    CHECK(transfer(bytes) == OOA_TRANSPORT_OK);
+    CHECK(transfer(bytes) == OOA_TRANSPORT_END && !pending && delivered == reference.size());
+    api.destroy(handle);
+}
+
 void mat_inspection() {
     // Synthetic two-channel major from truehd_probe.py. input_timing = -40.
     Data major{
@@ -244,6 +329,7 @@ void mat_inspection() {
         0x20,0x0a,0xf1,0xea,0x00,0x00,0x01,0x10,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
         0x00,0x02,0xd2,0x80,0xf3,0xd8};
     ooa::TruehdMatPacker packer;
+    std::vector<Data> units{major};
     Data file;
     const auto append = [&](const ooa::TruehdMatResult& result) {
         CHECK(result.error.empty());
@@ -258,6 +344,7 @@ void mat_inspection() {
         au[0] |= std::uint8_t(parity << 4);
         au.resize(820, 0xa1);
         append(packer.push(au));
+        units.push_back(std::move(au));
     };
     append(packer.push(major));
     minor(437);  // Intersects the middle marker.
@@ -270,6 +357,7 @@ void mat_inspection() {
     CHECK(view && view->frames * 4 == 61440 && view->rate_hz == 768000);
     CHECK(view->frames * result.rate_hz == result.min_frames * view->rate_hz);
     CHECK(route(result, std::array{mat}, std::array{mat}) == Evidence::experimental);
+    mat_callbacks(result, file, units);
     corrupt(file, {5, 6, 8, 28, 33, 30716, 61416, 61440 + 6, 61440 + 30716, file.size() - 1});
     file.resize(2 * 61440);
     CHECK(!inspect(file).error.empty()); // Whole period, incomplete last AU.
