@@ -274,6 +274,8 @@ struct Projector {
         const bool typed_block = typed_positions || hoa || owner.starts_with("AC_0005");
         std::set<std::pair<std::string, std::string>> positions;
         std::optional<bool> cartesian;
+        Node* nominal_y = nullptr;
+        Attribute* vertical_lock = nullptr;
         for (auto* child = n.first_node(); child; child = child->next_sibling()) {
             const Text field = child->name();
             check_version(owner, "audioBlockFormat", *child);
@@ -297,6 +299,16 @@ struct Projector {
                 if (cartesian && *cartesian != is_cartesian)
                     invalid(child, "mixed position coordinate systems");
                 cartesian = is_cartesian;
+                if (direct && is_cartesian) {
+                    if (coord == "Y" && bound.empty())
+                        nominal_y = child;
+                    if (auto* lock = child->first_attribute("screenEdgeLock")) {
+                        if (!bound.empty() || coord == "Y")
+                            invalid(lock, "Cartesian screenEdgeLock requires a nominal X or Z position");
+                        if (coord == "Z")
+                            vertical_lock = lock;
+                    }
+                }
                 if (direct)
                     attributes(*child, owner, index, "audioBlockFormat/position", {"coordinate", "bound"});
                 else
@@ -337,8 +349,15 @@ struct Projector {
             if (!has_axis(*cartesian ? "X" : "azimuth") || !has_axis(*cartesian ? "Y" : "elevation"))
                 invalid(&n, "position lacks a required unbounded coordinate");
             for (const auto& [axis, bound] : positions) {
-                if (!bound.empty() && !has_axis(axis))
+                // BS.2076-3 Table A1-14 allows bounds on the implicit Z = 0.
+                if (!bound.empty() && !has_axis(axis) && !(direct && axis == "Z"))
                     invalid(&n, "position bound lacks its coordinate value");
+            }
+            // BS.2076-3 §5.4.3.1 assigns the vertical lock to Z. The pinned
+            // libadm reads it from Y. Adapt only the graph parser's DOM.
+            if (vertical_lock) {
+                vertical_lock->parent()->remove_attribute(vertical_lock);
+                nominal_y->append_attribute(vertical_lock);
             }
             auto* flag = n.first_node("cartesian");
             if (flag && Text(flag->value()) != (*cartesian ? "1" : "0"))

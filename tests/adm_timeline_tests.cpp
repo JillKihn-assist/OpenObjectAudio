@@ -393,11 +393,40 @@ void cartesian() {
     auto routed = render(bed, 0, {4});
     expect(routed[0], {1, 1, 0, 0});
     expect(routed[1], {0, 0, 1, 1});
+
+    const auto bounded = xyz("-0.25", "0.5", "0.125") +
+        "<position coordinate='X' bound='min'>-1</position><position coordinate='X' bound='max'>0</position>"
+        "<position coordinate='Y' bound='min'>-0.5</position><position coordinate='Y' bound='max'>1</position>"
+        "<position coordinate='Z' bound='min'>-0.125</position><position coordinate='Z' bound='max'>0.75</position>";
+    const auto sparse = xyz("-0.25", "0.5", {}, false) +
+        "<position coordinate='X' bound='max'>0</position><position coordinate='Z' bound='min'>-1</position>";
+    bed = speakers(cblock(bounded, {}, times(0, 2)) +
+                   cblock(bounded, gain(0) + "<jumpPosition>0</jumpPosition>", times(2, 4)) +
+                   cblock(sparse, {}, times(6, 2)));
+    const auto held = frame(bed.plan_frame(4, 4), 4, 48000);
+    const auto& full = std::get<AdmDirectSpeaker>(held->data().elements.at(0).content);
+    check(held->data().info.sample_count == 2 && full.gain_ramp && full.gain_ramp->begin_sample == 2 &&
+              full.gain_ramp->end_sample == 6 && full.x_min == -1 && full.x_max == 0 &&
+              full.y_min == -.5 && full.y_max == 1 && full.z_min == -.125 && full.z_max == .75,
+          "seeking within a Cartesian gain ramp preserves all six bounds");
+    const auto tail = frame(bed.plan_frame(6, 2), 6, 48000);
+    const auto& one = std::get<AdmDirectSpeaker>(tail->data().elements.at(0).content);
+    check(one.signal == full.signal && !one.gain_ramp && one.cartesian && one.cartesian->z == 0 &&
+              !one.x_min && one.x_max == 0 && !one.y_min && !one.y_max && one.z_min == -1 && !one.z_max,
+          "Cartesian bounds retain presence, including bounds on implicit Z");
     e = rejects(Kind::unsupported, [&] {
-        speakers(cblock(xyz("1", "1", "0") + "<position coordinate='X' bound='min'>0.5</position>",
-                        "<speakerLabel>M-030</speakerLabel>"));
+        speakers(cblock(sparse, {}, times(0, 2)) +
+                 cblock(sparse + "<position coordinate='Y' bound='max'>1</position>",
+                        gain(0) + "<jumpPosition>0</jumpPosition>", times(2, 2)));
     });
-    check(e.path.ends_with("/position/bound"), "Cartesian bound diagnostic " + e.path);
+    check(e.path.ends_with("[1]/jumpPosition"), "Cartesian bounds changed during a gain ramp " + e.path);
+    for (const auto* bad : {"<position coordinate='X' bound='min'>0.5</position>",
+                            "<position coordinate='Y' bound='min'>0.75</position>"
+                            "<position coordinate='Y' bound='max'>0.25</position>",
+                            "<position coordinate='Z' bound='max'>-0.5</position>"}) {
+        e = rejects(Kind::invalid, [&] { speakers(cblock(xyz("0", "0.5") + bad)); });
+        check(e.path.ends_with("/position/bound"), "reversed Cartesian bounds " + e.path);
+    }
 }
 void extent() {
     // A point at +30 degrees grows into a 60 by 20 degree source with depth over
@@ -684,6 +713,30 @@ void screen() {
         direct("<position coordinate='azimuth'>20</position><position coordinate='azimuth' bound='min' "
                "screenEdgeLock='left'>0</position><position coordinate='elevation'>0</position>");
     });
+    // Z can precede Y. Locks move only the nominal position at render time.
+    const auto corner = direct("<position coordinate='Z' screenEdgeLock='bottom'>0.25</position>"
+                               "<position coordinate='Y' bound='min'>-0.5</position>"
+                               "<position coordinate='Y'>1</position>"
+                               "<position coordinate='X' screenEdgeLock='right'>-0.25</position>");
+    const auto snapshot = frame(corner.plan_frame(0, 1), 0, 48000);
+    const auto& locked_speaker = std::get<AdmDirectSpeaker>(snapshot->data().elements.at(0).content);
+    check(locked_speaker.cartesian && locked_speaker.cartesian->x == -.25 &&
+              locked_speaker.cartesian->z == .25 && locked_speaker.y_min == -.5 &&
+              locked_speaker.screen_edge_lock.horizontal == AdmScreenEdge::right &&
+              locked_speaker.screen_edge_lock.vertical == AdmScreenEdge::bottom,
+          "Cartesian speaker locks use X and Z and preserve the authored coordinates");
+    for (const auto* bad : {"<position coordinate='Y' screenEdgeLock='top'>1</position>",
+                            "<position coordinate='Y'>1</position>"
+                            "<position coordinate='Z' screenEdgeLock='right'>0</position>",
+                            "<position coordinate='Y'>1</position>"
+                            "<position coordinate='Z' bound='max' screenEdgeLock='top'>1</position>"}) {
+        try {
+            direct(std::string("<position coordinate='X'>0</position>") + bad);
+            throw std::runtime_error("accepted misplaced Cartesian screen edge lock");
+        } catch (const XmlError& e) {
+            check(e.kind == XmlErrorKind::invalid, "Cartesian lock axis diagnostic");
+        }
+    }
 
     auto invalid = [&](std::string reference) {
         return rejects(Kind::invalid, [&] { in_programme(block({}), reference); });

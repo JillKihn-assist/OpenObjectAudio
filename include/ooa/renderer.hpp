@@ -50,6 +50,8 @@ struct EarRendererOptions {
     bool psr_auto{};
     // Use the loudspeaker cube for ADM Cartesian objects.
     bool adm_allocentric{};
+    // Native Cartesian routing for ADM DirectSpeakers is separately selectable.
+    bool adm_allocentric_direct{};
 };
 
 struct RendererSetup {

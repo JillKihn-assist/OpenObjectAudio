@@ -258,9 +258,17 @@ struct AdmDirectSpeaker {
     // routing is the same: the gain moves from first to last (equal to gain)
     // over the ramp and holds after it.
     std::optional<AdmGainRamp> gain_ramp;
-    // Moves the polar position to the reproduction screen's edges when the
-    // channel is not routed by label.
+    // Moves the nominal position to the screen edges after label routing.
     AdmScreenEdgeLock screen_edge_lock{};
+    // Cartesian bounds in the ADM speaker cube. Missing bounds use the
+    // nominal coordinate of that axis.
+    std::optional<double> x_min, x_max, y_min, y_max, z_min, z_max;
+
+    bool requires_cartesian_routing() const noexcept {
+        return cartesian && (x_min || x_max || y_min || y_max || z_min || z_max ||
+                             screen_edge_lock.horizontal != AdmScreenEdge::none ||
+                             screen_edge_lock.vertical != AdmScreenEdge::none);
+    }
 };
 
 // Normalisation of a higher-order Ambisonics signal's spherical harmonics

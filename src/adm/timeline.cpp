@@ -162,11 +162,18 @@ AdmDirectSpeaker read_target(const adm::AudioBlockFormatDirectSpeakers& block,
     AdmDirectSpeaker result;
     if (block.has<adm::CartesianSpeakerPosition>()) {
         const auto p = block.get<adm::CartesianSpeakerPosition>();
-        if (p.has<adm::XMin>() || p.has<adm::XMax>() || p.has<adm::YMin>() || p.has<adm::YMax>() ||
-            p.has<adm::ZMin>() || p.has<adm::ZMax>())
-            ctx.fail(Kind::unsupported, "position/bound", "Cartesian DirectSpeakers bounds");
         result.cartesian = cartesian(p);
-        result.position = {};
+        result.x_min = parameter<adm::XMin>(p);
+        result.x_max = parameter<adm::XMax>(p);
+        result.y_min = parameter<adm::YMin>(p);
+        result.y_max = parameter<adm::YMax>(p);
+        result.z_min = parameter<adm::ZMin>(p);
+        result.z_max = parameter<adm::ZMax>(p);
+        const auto& pos = *result.cartesian;
+        if (result.x_min.value_or(pos.x) > result.x_max.value_or(pos.x) ||
+            result.y_min.value_or(pos.y) > result.y_max.value_or(pos.y) ||
+            result.z_min.value_or(pos.z) > result.z_max.value_or(pos.z))
+            ctx.fail(Kind::invalid, "position/bound", "reversed speaker bounds");
     } else {
         const auto p = block.get<adm::SphericalSpeakerPosition>();
         result.position = polar(p);
@@ -277,10 +284,9 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatObjects& b, co
     return false;
 }
 
-bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers& b,
-              const SourceBlock& source) {
+bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers&, const SourceBlock&) {
     if (edge_lock_attribute(p))
-        return !b.has<adm::CartesianSpeakerPosition>();
+        return true;
     if (p.attribute || p.parent_property || p.path != "audioBlockFormat")
         return false;
     if (p.local_name == "cartesian")
@@ -393,6 +399,8 @@ bool same_routing(const AdmDirectSpeaker& a, const AdmDirectSpeaker& b) {
     };
     return p.azimuth == q.azimuth && p.elevation == q.elevation && p.distance == q.distance &&
            xyz(a.cartesian) == xyz(b.cartesian) && a.speaker_labels == b.speaker_labels &&
+           a.x_min == b.x_min && a.x_max == b.x_max && a.y_min == b.y_min &&
+           a.y_max == b.y_max && a.z_min == b.z_min && a.z_max == b.z_max &&
            a.azimuth_min == b.azimuth_min && a.azimuth_max == b.azimuth_max && a.elevation_min == b.elevation_min &&
            a.elevation_max == b.elevation_max && a.distance_min == b.distance_min &&
            a.distance_max == b.distance_max && a.low_pass == b.low_pass && a.high_pass == b.high_pass &&
@@ -490,7 +498,9 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
         }
         if constexpr (std::is_same_v<B, adm::AudioBlockFormatDirectSpeakers>) {
             auto& speaker = std::get<AdmDirectSpeaker>(block.target);
-            if (!speaker.cartesian) {
+            if (speaker.cartesian) {
+                speaker.screen_edge_lock = edge_lock(value.template get<adm::CartesianSpeakerPosition>());
+            } else {
                 speaker.screen_edge_lock = edge_lock(value.template get<adm::SphericalSpeakerPosition>());
                 // Common definitions supply typed locks without authored AXML attributes.
                 if (raw) check_edge_locks(properties, index, speaker.screen_edge_lock, block_ctx);

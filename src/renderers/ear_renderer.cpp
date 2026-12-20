@@ -4,6 +4,7 @@
 #include "layout_mix.hpp"
 #include "mix_levels.hpp"
 #include "allocentric.hpp"
+#include "allocentric_direct.hpp"
 #include "psr_extent.hpp"
 #include "../adm_screen.hpp"
 #include "../nominal_speaker.hpp"
@@ -71,6 +72,7 @@ struct PannerLayout {
     std::vector<std::size_t> target_indices;
     std::optional<detail::AdmScreenEdges> screen{};
     bool adm_allocentric{};
+    bool adm_allocentric_direct{};
     bool psr_5_1{};
     std::optional<detail::PsrLayout> psr_auto;
 };
@@ -1305,14 +1307,18 @@ namespace {
 
 struct AdmDirectCalculator {
     explicit AdmDirectCalculator(const PannerLayout& profile)
-        : calculator(profile.layout), targets(profile.target_indices), gains(targets.size()), screen(profile.screen) {}
+        : calculator(profile.layout), targets(profile.target_indices), gains(targets.size()), screen(profile.screen) {
+        if (profile.adm_allocentric_direct) allocentric.emplace(profile.layout, screen);
+    }
 
     ear::GainCalculatorDirectSpeakers calculator;
+    std::optional<detail::AllocentricDirectPanner> allocentric;
     std::vector<std::size_t> targets;
     std::vector<double> gains;
     std::optional<detail::AdmScreenEdges> screen; // Of the reproduction screen.
 
-    void render(const AdmDirectSpeaker& speaker, const SceneFrame& frame, RenderedAudio& out) {
+    void via_polar(const AdmDirectSpeaker& speaker) {
+        if (speaker.requires_cartesian_routing()) throw RenderError::unsupported_adm_direct_speaker;
         // A Cartesian nominal position takes the BS.2127 section 10 conversion;
         // labels and pack rules still route first.
         const auto p = speaker.cartesian
@@ -1356,6 +1362,11 @@ struct AdmDirectCalculator {
         } catch (const ear::invalid_argument&) {
             throw RenderError::unsupported_adm_direct_speaker;
         }
+    }
+
+    void render(const AdmDirectSpeaker& speaker, const SceneFrame& frame, RenderedAudio& out) {
+        if (speaker.cartesian && allocentric) allocentric->gains(speaker, gains);
+        else via_polar(speaker);
 
         const auto& input = frame.plane(speaker.signal)->samples;
         const double peak = speaker.gain_ramp ? std::max(speaker.gain_ramp->first, speaker.gain) : speaker.gain;
@@ -1472,6 +1483,7 @@ EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::u
     : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch), adapt_bed_(options.adapt_bed) {
     if (auto layout = panner_layout(target_)) {
         layout->adm_allocentric = options.adm_allocentric;
+        layout->adm_allocentric_direct = options.adm_allocentric_direct;
         layout->psr_5_1 = options.psr_5_1;
         if (options.psr_auto) {
             layout->psr_auto = auto_layout(target_);
@@ -1532,7 +1544,8 @@ RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rat
             std::unique_ptr<EarRenderer>(new EarRenderer(std::move(target), sample_rate, epoch, options));
         if ((options.adm_allocentric || options.psr_auto || options.psr_5_1) && !renderer->supports_objects())
             return {RenderError::unsupported_object_layout, {}};
-        if ((options.decorrelate || options.adapt_bed) && !renderer->supports_adm_direct_speakers())
+        if ((options.decorrelate || options.adapt_bed || options.adm_allocentric_direct) &&
+            !renderer->supports_adm_direct_speakers())
             return {RenderError::unsupported_object_layout, {}};
         return {RenderError::none, std::move(renderer)};
     } catch (const std::bad_alloc&) {

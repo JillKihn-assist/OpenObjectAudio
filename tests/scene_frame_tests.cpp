@@ -188,6 +188,26 @@ void adm_direct_speaker_metadata() {
     reject([](auto& s) { s.high_pass = -1; });
     reject([=](auto& s) { s.gain = nan; });
     reject([](auto& s) { s.gain = -.5; });
+    reject([](auto& s) { s.x_min = -1; });
+
+    speaker = {};
+    speaker.signal = strings;
+    speaker.cartesian = CartesianPosition{-.25, .75, 0};
+    speaker.x_min = -1;
+    speaker.y_max = 1;
+    speaker.z_min = speaker.z_max = 0;
+    writable = speaker;
+    result = build(data);
+    const auto& cube = std::get<AdmDirectSpeaker>(result->data().elements.front().content);
+    check(cube.x_min == -1 && !cube.x_max && !cube.y_min && cube.y_max == 1 &&
+          cube.z_min == 0 && cube.z_max == 0, "Cartesian bounds retain absent and explicit zero endpoints");
+    reject([](auto& s) { s.elevation_max = 1; });
+    reject([](auto& s) { s.x_min = 0; }); // Maximum defaults to X.
+    reject([](auto& s) { s.y_max = .5; }); // Minimum defaults to Y.
+    reject([](auto& s) { s.z_max = -.25; });
+    reject([=](auto& s) { s.x_min = -inf; });
+    reject([=](auto& s) { s.y_max = nan; });
+    reject([=](auto& s) { s.cartesian->z = inf; }); // Explicit bounds on both sides.
 }
 
 struct Sample {

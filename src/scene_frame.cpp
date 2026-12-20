@@ -201,6 +201,28 @@ bool valid_bed_layout(const DirectSpeakers& bed) {
 }
 
 bool valid(const AdmDirectSpeaker& speaker) noexcept {
+    if (!valid(speaker.screen_edge_lock) || !is_valid(speaker.position) ||
+        !finite_nonnegative(speaker.low_pass.value_or(0.0)) ||
+        !finite_nonnegative(speaker.high_pass.value_or(0.0)) || !finite_nonnegative(speaker.gain))
+        return false;
+    if (speaker.gain_ramp &&
+        (!ordered_endpoints(*speaker.gain_ramp) || !finite_nonnegative(speaker.gain_ramp->first) ||
+         speaker.gain_ramp->last != speaker.gain))
+        return false;
+    if (speaker.cartesian) {
+        if (speaker.azimuth_min || speaker.azimuth_max || speaker.elevation_min ||
+            speaker.elevation_max || speaker.distance_min || speaker.distance_max)
+            return false;
+        const auto p = *speaker.cartesian;
+        const CartesianPosition min{speaker.x_min.value_or(p.x), speaker.y_min.value_or(p.y),
+                                    speaker.z_min.value_or(p.z)};
+        const CartesianPosition max{speaker.x_max.value_or(p.x), speaker.y_max.value_or(p.y),
+                                    speaker.z_max.value_or(p.z)};
+        return is_valid(p) && is_valid(min) && is_valid(max) &&
+               min.x <= max.x && min.y <= max.y && min.z <= max.z;
+    }
+    if (speaker.x_min || speaker.x_max || speaker.y_min || speaker.y_max || speaker.z_min || speaker.z_max)
+        return false;
     const auto p = speaker.position;
     const PolarPosition min{speaker.azimuth_min.value_or(p.azimuth),
                             speaker.elevation_min.value_or(p.elevation),
@@ -208,21 +230,8 @@ bool valid(const AdmDirectSpeaker& speaker) noexcept {
     const PolarPosition max{speaker.azimuth_max.value_or(p.azimuth),
                             speaker.elevation_max.value_or(p.elevation),
                             speaker.distance_max.value_or(p.distance)};
-    if (!valid(speaker.screen_edge_lock)) return false;
-    if (speaker.gain_ramp &&
-        (!ordered_endpoints(*speaker.gain_ramp) || !finite_nonnegative(speaker.gain_ramp->first) ||
-         speaker.gain_ramp->last != speaker.gain))
-        return false;
-    const bool bounded = speaker.azimuth_min || speaker.azimuth_max || speaker.elevation_min ||
-                         speaker.elevation_max || speaker.distance_min || speaker.distance_max;
-    // Polar bounds do not apply to a Cartesian position.
-    if (speaker.cartesian && (!is_valid(*speaker.cartesian) || bounded)) return false;
     // Only elevation and distance have linearly ordered bounds.
-    return is_valid(p) && is_valid(min) && is_valid(max) &&
-           min.elevation <= max.elevation && min.distance <= max.distance &&
-           finite_nonnegative(speaker.low_pass.value_or(0.0)) &&
-           finite_nonnegative(speaker.high_pass.value_or(0.0)) &&
-           finite_nonnegative(speaker.gain);
+    return is_valid(min) && is_valid(max) && min.elevation <= max.elevation && min.distance <= max.distance;
 }
 
 bool full_band_layout(const SpeakerLayout& layout) {

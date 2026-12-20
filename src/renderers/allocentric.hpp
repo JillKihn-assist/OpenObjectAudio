@@ -19,11 +19,13 @@ namespace ooa::detail {
 // BS.2127-1 §§7.3.9–11. The qualified layouts use one or two planes,
 // with the lowest at z=0. Gain and the direct/diffuse split follow panning.
 class AllocentricPanner {
+public:
     struct Position {
         std::string_view name;
         double x, y, z;
     };
 
+private:
     // §11.2 tables 5–8 and 13–14 share the coordinates of common labels.
     // The extra top-side and wide pairs of the OOA layouts use table 12.
     static constexpr Position positions[]{
@@ -161,7 +163,7 @@ class AllocentricPanner {
 
 public:
     // Add each directional channel once in the panner layout's index space.
-    void add(std::size_t channel, std::string_view name) {
+    Position add(std::size_t channel, std::string_view name) {
         const auto it = std::ranges::find(positions, name, &Position::name);
         if (it == std::end(positions)) throw std::invalid_argument("Unknown allocentric loudspeaker");
         Speaker next{channel, {it->x}, {it->y}, {it->z}};
@@ -177,6 +179,7 @@ public:
             }
         }
         speakers_[count_++] = next;
+        return *it;
     }
 
     void gains(const AdmCartesianState& state, std::span<double> out) const noexcept {
