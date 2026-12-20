@@ -21,8 +21,8 @@ void padding(BitReader& bits) {
 
 // Low-delay fields are transmitted in this order. Only the radius and
 // spread have unsigned absolute values. All changes are signed.
-enum Field : unsigned { azimuth, elevation, radius, gain, spread };
-constexpr unsigned widths[]{8, 6, 4, 7, 7};
+enum Field : unsigned { azimuth, elevation, radius, gain, spread, height, depth };
+constexpr unsigned widths[]{8, 6, 4, 7, 7, 5, 4};
 
 int signed_code(BitReader& bits, unsigned n) {
     const int raw = static_cast<int>(read(bits, n));
@@ -31,22 +31,26 @@ int signed_code(BitReader& bits, unsigned n) {
 }
 
 int absolute_value(BitReader& bits, unsigned field) {
-    return field == radius || field == spread ? static_cast<int>(read(bits, widths[field]))
+    return field == radius || field >= spread ? static_cast<int>(read(bits, widths[field]))
                                               : signed_code(bits, widths[field]);
 }
 
-ObjectPoint point(const std::array<int, 5>& q) {
-    if (q[spread]) throw "unsupported MPEG-H object spread"sv;
+ObjectPoint point(const std::array<int, 7>& q, bool allow_spread) {
+    if (!allow_spread && q[spread]) throw "unsupported MPEG-H object spread"sv;
+    if (q[spread] < 0 || q[spread] > 120 || q[height] < 0 || q[height] > 30 ||
+        q[depth] < 0 || q[depth] > 15)
+        throw "unsupported MPEG-H object spread range"sv;
     if (std::abs(q[azimuth]) > 120 || std::abs(q[elevation]) > 30 ||
         q[radius] < 0 || q[radius] > 15 || q[gain] < -64 || q[gain] > 63)
         throw "unsupported MPEG-H object coordinate or gain range"sv;
     return {q[azimuth] * 1.5, q[elevation] * 3., std::exp2(q[radius] / 3.) * .5,
-            std::clamp(std::pow(10., (q[gain] - 32) / 40.), .004, 5.957)};
+            std::clamp(std::pow(10., (q[gain] - 32) / 40.), .004, 5.957),
+            {q[spread] * 1.5, q[height] * 3., (std::exp2(q[depth] / 3.) - 1.) * .5}};
 }
 } // namespace
 
 std::string_view ObjectMetadata::configure(std::span<const std::uint8_t> bytes,
-    const MpeghObjectMetadata& config, unsigned bed_channels, unsigned object_count) try {
+    const MpeghObjectMetadata& config, unsigned bed_channels, unsigned object_count, bool allow_spread) try {
     if (config.fragmented) return "unsupported fragmented MPEG-H object metadata";
     auto bits = *BitReader::from_range({bytes, config.bit_offset, config.bytes * 8});
     if (!read(bits, 1)) return "unsupported MPEG-H efficient object metadata";
@@ -54,8 +58,10 @@ std::string_view ObjectMetadata::configure(std::span<const std::uint8_t> bytes,
     if (step_ != 256 && step_ != 512 && step_ != 1024) return "invalid MPEG-H object frame length";
     if (read(bits, 1) && read(bits, object_count)) return "unsupported MPEG-H screen-relative objects";
     if (read(bits, 1)) return "unsupported MPEG-H dynamic object priority";
-    if (!read(bits, 1)) return "unsupported MPEG-H nonuniform spread";
+    uniform_spread_ = read(bits, 1);
+    if (!uniform_spread_ && !allow_spread) return "unsupported MPEG-H nonuniform spread";
     padding(bits);
+    allow_spread_ = allow_spread;
     count_ = object_count;
     first_signal_ = bed_channels;
     preceding_ = config.preceding_elements;
@@ -84,13 +90,18 @@ void ObjectMetadata::decode(BitReader bits, bool independent) {
     // ISO/IEC 23008-3, object_metadata_low_delay. Intra frames group
     // values by field. Dynamic frames update selected objects one by one.
     auto next = history_;
+    const unsigned fields = uniform_spread_ ? spread + 1 : depth + 1;
     const auto update = [&] {
         if (read(bits, 1)) {
             for (unsigned f = 0; f < next.fixed.size(); ++f) {
                 next.fixed[f] = count_ > 1 && read(bits, 1);
                 const bool common = next.fixed[f] || (count_ > 1 && read(bits, 1));
+                // All spread components share one fixed/common decision.
+                // Each object's entire tuple precedes the next object's width.
+                const auto end = f == spread ? fields : f + 1;
                 for (unsigned i = 0; i < count_; ++i)
-                    next.values[i][f] = common && i ? next.values[0][f] : absolute_value(bits, f);
+                    for (unsigned j = f; j < end; ++j)
+                        next.values[i][j] = common && i ? next.values[0][j] : absolute_value(bits, j);
             }
             return;
         }
@@ -100,8 +111,8 @@ void ObjectMetadata::decode(BitReader bits, bool independent) {
             if (!read(bits, 1)) continue;
             auto& q = next.values[i];
             const auto width = absolute ? 0 : read(bits, 3) + 2;
-            for (unsigned f = 0; f < q.size(); ++f) {
-                if (next.fixed[f]) {
+            for (unsigned f = 0; f < fields; ++f) {
+                if (next.fixed[f < spread ? f : spread]) {
                     // Fixed nonzero values have differing interpretations
                     // on absolute refresh. Preserve the known subset.
                     if (absolute && q[f]) throw "unsupported MPEG-H fixed field refresh"sv;
@@ -124,9 +135,9 @@ void ObjectMetadata::decode(BitReader bits, bool independent) {
         if (!present && !begin) throw "empty MPEG-H object frame"sv;
         if (present) update();
         for (unsigned i = 0; i < count_; ++i) {
-            const auto last = point(next.values[i]);
+            const auto last = point(next.values[i], allow_spread_);
             const auto first = begin ? ramps_[ramps_.size() - count_].last
-                : history_.initialized ? point(history_.values[i]) : last;
+                : history_.initialized ? point(history_.values[i], allow_spread_) : last;
             ramps_.push_back({first_signal_ + i, begin, end, first, last});
         }
         next.initialized = true;

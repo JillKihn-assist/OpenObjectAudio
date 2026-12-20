@@ -10,8 +10,12 @@
 
 namespace ooa::mpegh {
 
+struct ObjectSpread {
+    double width, height, depth; // Degrees, degrees, linear. Uniform spread carries width alone.
+};
 struct ObjectPoint {
     double azimuth, elevation, radius, gain;
+    ObjectSpread spread{};
 };
 struct ObjectRamp {
     unsigned signal, begin, end;
@@ -24,9 +28,10 @@ class ObjectMetadata {
 public:
     static constexpr unsigned max_objects = 28; // LC Level 4 active core signals
     [[nodiscard]] std::string_view configure(std::span<const std::uint8_t> bytes,
-        const MpeghObjectMetadata&, unsigned bed_channels, unsigned object_count);
+        const MpeghObjectMetadata&, unsigned bed_channels, unsigned object_count, bool allow_spread = false);
     [[nodiscard]] std::size_t preceding_elements() const noexcept { return preceding_; }
     [[nodiscard]] unsigned count() const noexcept { return count_; }
+    [[nodiscard]] bool uniform_spread() const noexcept { return uniform_spread_; }
     [[nodiscard]] std::span<const ObjectRamp> ramps() const noexcept { return ramps_; }
 
     // Called within the FD parser's bit-error boundary. Defer history
@@ -36,7 +41,7 @@ public:
     void reset() noexcept;
 
 private:
-    using Codes = std::array<int, 5>;
+    using Codes = std::array<int, 7>;
     struct Predictor {
         std::array<Codes, max_objects> values{};
         std::array<bool, 5> fixed{};
@@ -44,6 +49,7 @@ private:
     };
     unsigned first_signal_{}, count_{}, step_{}, default_bytes_{};
     std::size_t preceding_{};
+    bool uniform_spread_{}, allow_spread_{};
     Predictor history_;
     std::vector<ObjectRamp> ramps_;
 };

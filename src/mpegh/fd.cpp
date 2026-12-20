@@ -68,7 +68,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
 
     // The object path exposes synchronous dry stems and OAM on the
     // core clock. It has no STFT format-converter delay to compensate.
-    const bool objects = mode_ == Mode::objects;
+    const bool spread = mode_ == Mode::spread;
+    const bool objects = mode_ == Mode::objects || spread;
     if (c.profile_level < 11 || c.profile_level > 14 || c.sample_rate != 48000 ||
         c.frame_length_index != 1 || (!objects && c.receiver_delay_compensation))
         return "unsupported MPEG-H frame profile";
@@ -131,7 +132,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
     if (objects) {
         const auto& metadata = c.object_metadata.front();
         if (metadata.preceding_elements != bed_elements) return "unsupported MPEG-H object metadata position";
-        if (auto error = oam_.emplace().configure(bytes, metadata, bed_count, object_count); !error.empty())
+        if (auto error = oam_.emplace().configure(bytes, metadata, bed_count, object_count, spread); !error.empty())
             return error;
     }
     core_.emplace(std::move(plan));

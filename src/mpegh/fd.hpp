@@ -20,10 +20,11 @@ struct FdResult {
 // out-of-band configuration. MHAS carries its configuration in packets.
 class FdDecoder {
 public:
-    enum class Mode { stereo, bed, objects };
+    enum class Mode { stereo, bed, objects, spread };
     explicit FdDecoder(Mode mode) : mode_(mode) {}
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
     [[nodiscard]] unsigned object_count() const noexcept { return oam_ ? oam_->count() : 0; }
+    [[nodiscard]] bool uniform_spread() const noexcept { return oam_ && oam_->uniform_spread(); }
     [[nodiscard]] std::span<const ObjectRamp> object_updates() const noexcept {
         return oam_ ? oam_->ramps() : std::span<const ObjectRamp>{};
     }
