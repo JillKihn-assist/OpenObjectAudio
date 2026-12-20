@@ -205,6 +205,34 @@ class DynamicMatrixTests(unittest.TestCase):
                 self.check_pcm(reader.read(pcm), reader.metadata.bindings, expected, n)
                 self.assertEqual(reader.remaining, 0)
 
+    def test_new_delay_at_the_zero_endpoint_of_an_encoder_ramp(self):
+        # The first tap has weight zero at n. At n+1 it needs either
+        # the current frame's impulse (one sample) or missing history (two).
+        n = len(mx.SAMPLES)
+        mapping = {"TP_0001": mx.TRACKS}
+        silence = array("f", [0]) * (6 * n)
+        impulse = silence[:]
+        impulse[mx.TRACKS.index(0)] = 1
+        left = f"matrix/coefficient[.='{mx.INPUTS[0]}']"
+        first = snapshot(0)
+        block(first, chain.BUSES[0]).find(left).set("gain", "0")
+        for delay, milliseconds in ((1, "0.02"), (2, "0.04")):
+            second = snapshot(1, ramp=False)
+            block(second, chain.BUSES[0]).find(left).set("delay", milliseconds)
+            with self.subTest(delay=delay), library.adm_serial_reader(sample_rate=48000, channels=6) as reader:
+                reader.push(mx.serial(mapping, scene=first))
+                reader.read(silence)
+                packet = mx.serial(mapping, 1, scene=second)
+                if delay == 2:
+                    with self.assertRaises(ooa.Error) as error:
+                        reader.push(packet)
+                    self.assertEqual(error.exception.status_name, "unsupported")
+                    continue
+                reader.push(packet)
+                expected = [(0, 0)] * (2 * n)
+                expected[n + 1] = (.375 / n, -.125 / n)
+                self.check_pcm(reader.read(impulse), reader.metadata.bindings, expected, n)
+
     def test_sxml_delayed_decoder_and_seek(self):
         # At sample 79 the far tap first reaches A from the second snapshot.
         # A seek must reconstruct the encoder ramp and its input delay before decoding.
