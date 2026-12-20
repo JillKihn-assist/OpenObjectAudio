@@ -18,7 +18,7 @@ public:
     Synthesis& operator=(Synthesis&&) noexcept;
 
     // A size mismatch leaves both the destination and the overlap intact.
-    [[nodiscard]] bool process(std::span<const double> spectrum, std::span<float> pcm) noexcept;
+    [[nodiscard]] bool process(std::span<const double> spectrum, std::span<float> pcm);
     void reset() noexcept;
 
 private:

@@ -21,7 +21,7 @@ ooa_stream_module(transport src/transport/iec61937.cpp src/transport/truehd_mat.
 target_link_libraries(ooa_transport PRIVATE ooa_dts)
 
 add_executable(ooa_streams tools/ooa_streams.cpp)
-target_link_libraries(ooa_streams PRIVATE ooa_transport_host ooa_ac4 ooa_mhas ooa_dts_uhd_scene)
+target_link_libraries(ooa_streams PRIVATE ooa_transport_host ooa_mhas ooa_dts_uhd_scene)
 set_target_properties(ooa_streams PROPERTIES CXX_EXTENSIONS OFF)
 # Static linkers resolve libavformat against libavcodec and libavutil
 # from left to right. Introduce the file stack before the codec-only path.
@@ -51,11 +51,13 @@ if(OOA_AC4_ASF_TABLES_DIR)
     ooa_stream_module(ac4_asf src/ac4/asf.cpp src/ac4/synthesis.cpp
         src/ac4/resampler.cpp src/ac4/asf_metadata.cpp src/ac4/asf_decoder.cpp)
     target_include_directories(ooa_ac4_asf PRIVATE "${OOA_AC4_ASF_TABLES_DIR}")
-    target_link_libraries(ooa_ac4_asf PRIVATE kissfft::kissfft-double)
+    target_link_libraries(ooa_ac4_asf PRIVATE ooa_ac4 kissfft::kissfft-double)
     target_link_libraries(ooa_streams PRIVATE ooa_ac4_asf)
     target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_AC4_ASF)
     install(FILES "${asf_receipt}" DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/ac4-asf"
         COMPONENT stream-tools EXCLUDE_FROM_ALL)
+else()
+    target_link_libraries(ooa_streams PRIVATE ooa_ac4)
 endif()
 
 if(OOA_DTS_ACE_TABLES_DIR)
@@ -330,6 +332,8 @@ if(BUILD_TESTING)
         add_test(NAME ooa.ac4_metadata_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_metadata_cli.py" $<TARGET_FILE:ooa_streams>)
         if(OOA_AC4_ASF_ARCHIVE)
+            add_test(NAME ooa.ac4_snf_cli COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_snf_cli.py" $<TARGET_FILE:ooa_streams> "${OOA_AC4_ASF_ARCHIVE}")
             set(asf_args --cxx "${CMAKE_CXX_COMPILER}")
             if(OOA_ENABLE_SANITIZERS)
                 list(APPEND asf_args --sanitizers)

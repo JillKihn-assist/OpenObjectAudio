@@ -136,13 +136,18 @@ class Stereo(unittest.TestCase):
         self.run_file(mono.frame(1, 1) + frame(2, direct), '--preroll', '1', reject=True)
         self.run_file(frame(1, direct, associate=pair()), reject=True)
         self.run_file(frame(1, direct, sync=False), reject=True)
-        # The right track starts at bit 48. Shortening audio_size leaves
-        # metadata starting with 110, exactly the missing deltas and noise bit.
+        # Right track starts at bit 48. Only band 0 has a pulse. Two
+        # escape words leave bands 1 and 2 empty. Bit 81 (one-based)
+        # completes the last escape, as would the first metadata bit.
+        escaped = direct[:6] + bits([(1, 4), (2, 5), (Y[0], 5), (1, 1), (1, 1),
+                                     (124, 8), (1, 1), (0b0011, 4), (0b0011, 4)])
+        self.assertEqual(self.run_file(first + frame(2, escaped))[1],
+                         self.run_file(first + frame(2, pair(x=X[:2], y=Y[:1])))[1])
         for label, bad in (
             ('short audio_size', direct[:-1]),
             ('right SSF', direct[:1] + bytes([direct[1] | 0x10]) + direct[2:]),
             ('right reserved book', direct[:6] + bytes([direct[6] ^ 0xd0]) + direct[7:]),
-            ('right noise fill', direct[:-1] + bytes([direct[-1] | 0x20])),
+            ('short right noise delta', escaped[:-1]),
             ('short SAP', bits([(0, 2), (1, 1), (1, 1), (3, 6), (3, 2), (1, 1), (0, 3)])),
         ):
             with self.subTest(case=label):

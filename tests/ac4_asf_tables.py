@@ -20,8 +20,9 @@ PROBE = r"""
 #include <cstdlib>
 #include <iterator>
 using int32 = std::int32_t;
+using float32 = float;
 using namespace ooa::ac4::asf;
-static_assert(std::size(roots) == 17);
+static_assert(std::size(roots) == 18);
 
 template<std::size_t N>
 void verify(unsigned book, const int (&lengths)[N], const int32 (&codes)[N]) {
@@ -54,9 +55,12 @@ def verify(args, work):
     text = member.decode("ascii")
     asf = text[:text.index("/* Annex A.2")]
     metadata = text[text.index("/* Annex A.4"):text.index("/* Annex B")]
-    code = [PROBE, asf, metadata, "int main() {"]
+    start = text.index("const float32 RANDOM_NOISE_TABLE")
+    noise = text[start:text.index("};", start) + 2]
+    code = [PROBE, asf, metadata, noise, "int main() {",
+            "    for (unsigned i = 0; i < 256; ++i) if (random_noise[i] != RANDOM_NOISE_TABLE[i]) return 1;"]
     names = ["ASF_HCB_SCALEFAC", *(f"ASF_HCB_{n}" for n in range(1, 12)),
-             "DE_HCB_ABS_0", "DE_HCB_DIFF_0", "DE_HCB_ABS_1", "DE_HCB_DIFF_1", "DRC_HCB"]
+             "DE_HCB_ABS_0", "DE_HCB_DIFF_0", "DE_HCB_ABS_1", "DE_HCB_DIFF_1", "DRC_HCB", "ASF_HCB_SNF"]
     for book, name in enumerate(names):
         code.append(f"    verify({book}, {name}_LEN, {name}_CW);")
     code.append("}")

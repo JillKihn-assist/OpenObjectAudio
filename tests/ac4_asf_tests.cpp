@@ -6,6 +6,7 @@
 #include <bitset>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -19,8 +20,9 @@ void check(bool ok, const char* expression, int line) {
 }
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-AsfSpectrum decode(Bytes data, unsigned index = 13, unsigned rate = 48000, unsigned mode = 0) {
-    return decode_asf({.sample_rate = rate, .frame_rate_index = index},
+AsfSpectrum decode(Bytes data, unsigned index = 13, unsigned rate = 48000, unsigned mode = 0,
+                   unsigned sequence = 0) {
+    return decode_asf({.sequence_counter = sequence, .sample_rate = rate, .frame_rate_index = index},
                       {.sample_rate = rate, .channel_mode = mode}, data);
 }
 
@@ -104,13 +106,113 @@ void stereo() {
         for (std::size_t n = 0; n < data.size(); ++n) reject(pair(Bytes(data).first(n)));
     }
 
-    // A-SPX, right SSF or noise fill.
-    for (const auto bit : {0u, 1u, 11u, 70u}) {
+    // A-SPX or right SSF.
+    for (const auto bit : {0u, 1u, 11u}) {
         auto bad = headers + left + right;
         bad[bit] = bad[bit] == '0' ? '1' : '0';
         reject(pair(pack(bad)));
     }
     reject(pair(pack(headers + left + "1100" + right.substr(4)))); // Reserved right codebook.
+}
+
+void noise_fill() {
+    // First draws from Table C.10 at sequence 0. The two indices traverse
+    // adjacent triangular numbers (0,1), (1,3), (3,6), ... before wrap.
+    constexpr float draws[]{
+        1.61312103f, 0.326880991f, -0.310893983f, 1.31978106f,
+        1.12594199f, -0.547692060f, -1.44154811f, -0.645716012f,
+        -0.522976995f, -0.586849034f, 0.294001997f, -0.570960045f,
+        0.186626017f, 2.13662601f, 0.177919984f, -1.92299998f,
+        -0.425566971f, 0.340749025f, -0.400041997f, -0.916306019f};
+
+    // Bands 1 and 5 carry +2 and -4. Band 2 is a coded zero quad.
+    // SNF deltas +2, +2, escape, -2, 0 yield gains 2, 2, 0, 1, ~2.
+    const std::string bits =
+        "001000111" "000000000" "000100001" "000000001" "000100000" "000000000"
+        "01110" "1" "01001" "01101000" "000101" "1" "000110" "000110" "0011" "110" "0110";
+    const auto bytes = pack(bits);
+    const auto s = decode(bytes);
+    CHECK(s.error.empty() && s.consumed_bits == bits.size());
+    const auto& x = s.lines[0];
+    CHECK(x[5] == 2 && x[21] == -4 && std::count(x.begin(), x.end(), 0.) == 2048 - 18);
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(x[i] == 2 * draws[i]);
+        CHECK(x[8 + i] == 2 * draws[4 + i]);
+        CHECK(x[12 + i] == 0 && x[16 + i] == draws[8 + i]);
+        CHECK(std::abs(x[24 + i] - 2 * draws[12 + i]) < 1e-8);
+    }
+    for (std::size_t n = 0; n < bytes.size(); ++n) reject(decode(Bytes(bytes).first(n)));
+
+    // One +2 in the second of two 480 windows gives mean square 1/2.
+    // Deltas +1, 0, +2 cross the switch to a single 960 window.
+    const std::string mixed =
+        "000" "10" "11" "000011" "000001" "1" "0001010" "000000000"
+        "1" "01110" "1111" "01101000" "1" "0111" "0110" "000110";
+    const auto m = decode(pack(mixed), 0);
+    CHECK(m.error.empty() && m.consumed_bits == mixed.size() && m.lines[0][481] == 2);
+    constexpr unsigned starts[]{4, 484, 8, 488, 960};
+    for (unsigned i = 0; i < std::size(draws); ++i)
+        CHECK(std::abs(m.lines[0][starts[i / 4] + i % 4] - (i < 16 ? 1 : 2) * draws[i]) < 1e-8);
+
+    // Each track starts its own sequence. Noise gains 1 and 2 precede
+    // SAP with alpha=2, so L = 3.2 * noise and R = -1.2 * noise.
+    const std::string track = "000100001" "01110" "1" "01101000" "1";
+    const auto stereo = "001" "1000010" "111" "0101" + track + "0110" + track + "000110";
+    const auto pair = decode(pack(stereo), 13, 48000, 1);
+    CHECK(pair.error.empty() && pair.consumed_bits == stereo.size());
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(std::abs(pair.lines[0][4 + i] - 3.2 * draws[i]) < 1e-13);
+        CHECK(std::abs(pair.lines[1][4 + i] + 1.2 * draws[i]) < 1e-13);
+    }
+    const auto truncated = pack(stereo);
+    reject(decode(Bytes(truncated).first(truncated.size() - 1), 13, 48000, 1));
+
+    // Independent tracks. L signals SNF with no gaps. R gets the
+    // reference for its silent first window from the second group.
+    const std::string separate =
+        "000" "01000001" "00" "11" "11" "000001" "0"
+        "000100000" "01110" "01101000" "1"
+        "000000000" "000100000" "01001" "01101000" "1" "0110";
+    const auto lr = decode(pack(separate), 13, 48000, 1);
+    CHECK(lr.error.empty() && lr.consumed_bits == separate.size());
+    CHECK(lr.lines[0][1] == 2 && lr.lines[1][1025] == -2);
+    for (unsigned i = 0; i < 4; ++i) CHECK(lr.lines[1][i] == draws[i]);
+
+    // No coded reference. Pseudocode 22 leaves the initial level at -1000.
+    const auto silent = decode(pack("001000001" "000000000" "01100100" "1" "000111"));
+    CHECK(silent.error.empty() && silent.consumed_bits == 33);
+    CHECK(silent.lines[0][0] == std::ldexp(double(draws[0]), -498));
+    const auto empty = decode(pack("001000000" "01100100" "1"));
+    CHECK(empty.error.empty() && empty.consumed_bits == 18);
+}
+
+void noise_sequence_and_range() {
+    // Sixteen 128 windows, fourteen bands each. A single +2 in the first
+    // band gives unit RMS. All remaining 223 bands carry SNF deltas.
+    std::string prefix = "0000000" "1110" "000000000000000" "0001000" "0000111101";
+    for (unsigned i = 1; i < 16; ++i) prefix += "0000111110";
+    prefix += "01110" "01101000" "1";
+    const auto run = [&](unsigned sequence, std::string_view delta = "0110", unsigned dip = 0) {
+        auto bits = prefix;
+        for (unsigned b = 0; b < 223; ++b) bits += b < dip ? "0000001" : delta;
+        auto s = decode(pack(bits), 13, 48000, 0, sequence);
+        CHECK(s.error.empty() && s.consumed_bits == bits.size());
+        return s;
+    };
+    const auto a = run(0), b = run(1);
+    CHECK(b.lines[0][4] == -0.0493859984f);
+    CHECK(std::equal(a.lines[0].begin() + 4 + 255, a.lines[0].end(), b.lines[0].begin() + 4));
+    CHECK(run(256).lines == a.lines);
+    CHECK(run(1020).lines[0][4] == 2.10838318f);
+
+    // +4 throughout. In the second run 135 initial -16 deltas underflow
+    // the gain before it recovers. Both runs must reach the same draws.
+    const auto peak = run(0, "000111"), dip = run(0, "000111", 135);
+    CHECK(std::abs(peak.lines[0].back()) > std::numeric_limits<float>::max());
+    for (unsigned i = 2032; i < 2048; ++i) {
+        CHECK(peak.lines[0][i] == std::ldexp(a.lines[0][i], 446));
+        CHECK(dip.lines[0][i] == std::ldexp(a.lines[0][i], -904));
+    }
 }
 
 void high_frame_rates() {
@@ -352,7 +454,7 @@ void invalid_data() {
         {0x20, 0xe0},       // Reserved codebook 12.
         {0x20, 0x80, 0x40}, // Two bands in a one-band spectrum.
         {0x20, 0x8f, 0xc0}, // Escaped section length exceeds max_sfb.
-        {0x80}, {0x40}, {0x20, 0, 0x40}, // A-SPX, SSF, noise fill.
+        {0x80}, {0x40}, // A-SPX, SSF.
     };
     for (const auto& data : invalid) reject(decode(data));
     constexpr std::uint8_t mono[]{0x20, 0, 0};
@@ -369,6 +471,8 @@ void invalid_data() {
 int main() try {
     mono();
     stereo();
+    noise_fill();
+    noise_sequence_and_range();
     high_frame_rates();
     mixed_windows();
     independent_windows();

@@ -3,6 +3,7 @@
 #include "../src/ac4/mp4.hpp"
 #ifdef OOA_HAVE_AC4_ASF
 #include "../src/ac4/asf_decoder.hpp"
+#include "../src/ac4/pcm.hpp"
 #endif
 #include "../src/mpegh/mp4.hpp"
 #include <ooa/dts_access_unit.hpp>
@@ -1223,7 +1224,7 @@ void write_pcm(std::FILE* output, std::span<float> samples) {
 void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output,
                 std::uint64_t preroll, std::ostream& summary) {
     ac4::AsfDecoder decoder;
-    std::uint64_t units{}, frames{};
+    std::uint64_t units{}, frames{}, previous_offset{};
     std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{};
     double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
     const auto emit = [&](std::vector<float> pcm) {
@@ -1235,8 +1236,14 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         write_pcm(output, pcm);
     };
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset) {
-        auto result = decoder.decode(info, data);
+        ac4::AsfDecoder::Result result;
+        try {
+            result = decoder.decode(info, data);
+        } catch (const ac4::PcmOverflow& error) {
+            fail(error.origin == ac4::PcmOverflow::filter ? previous_offset : offset, error.message);
+        }
         if (!result.error.empty()) fail(offset, result.error);
+        previous_offset = offset;
         min_level = std::min(min_level, result.input.dialnorm_dbfs);
         max_level = std::max(max_level, result.input.dialnorm_dbfs);
         drc_frames += result.input.drc;
@@ -1262,7 +1269,11 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
             input.advance(info.consumed_bytes);
         }
     }
-    emit(decoder.finish());
+    try {
+        emit(decoder.finish());
+    } catch (const ac4::PcmOverflow& error) {
+        fail(previous_offset, error.message);
+    }
     if (!frames) throw std::runtime_error("preroll leaves no audio to decode");
     if (decoder.channels() == 1)
         summary << R"({"profile":"ac4_mono_asf","channels":1,"speaker":"C")";

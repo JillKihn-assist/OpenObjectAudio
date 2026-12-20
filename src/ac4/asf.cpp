@@ -13,6 +13,7 @@ using namespace std::string_view_literals;
 
 constexpr unsigned max_bands = 63;
 constexpr unsigned max_windows = 16;
+using BandBooks = std::array<std::array<std::uint8_t, max_bands>, max_windows>;
 
 // TS 103 190-1 tables 99, 100, 103 and B.1. The transform precedes resampling.
 struct Block {
@@ -90,6 +91,43 @@ struct WindowGroup {
     std::span<double> lines(std::span<double> track, unsigned band, unsigned window) const {
         const auto first = block.offset(band);
         return track.subspan(start + window * block.length + first, block.offset(band + 1) - first);
+    }
+
+    // §5.1.4.2. Measure a nonzero band's mean square over all windows
+    // in its group, including windows where that band is silent.
+    double log_power(std::span<double> track, unsigned band) const {
+        double energy = 0;
+        unsigned count = 0;
+        for (unsigned w = 0; w < windows; ++w) {
+            const auto bins = lines(track, band, w);
+            for (const auto x : bins) energy += x * x;
+            count += static_cast<unsigned>(bins.size());
+        }
+        return 1.44269504 * std::log(energy / count);
+    }
+};
+
+// Pseudocodes 24 and 57. A track starts at draw 255 * (sequence % 256),
+// always at step zero. The two index increments in 57 give the same
+// state after 255 draws as the next reset within the 256-frame cycle.
+struct SnfNoise {
+    std::uint8_t step{}, offset, state, current;
+
+    explicit SnfNoise(unsigned sequence)
+        : offset(static_cast<std::uint8_t>(sequence)),
+          state(static_cast<std::uint8_t>(1 + offset + 255 * offset * (255 + offset) / 2)),
+          current(static_cast<std::uint8_t>(32386 * offset)) {}
+
+    float next() {
+        const float value = asf::random_noise[current] + asf::random_noise[state];
+        if (++step == 255) {
+            ++current;
+            ++offset;
+            step = 0;
+        }
+        current += step;
+        state += 1 + offset + step;
+        return value;
     }
 };
 
@@ -215,9 +253,41 @@ class Payload : AsfBits {
         }
     }
 
-    void sf_data(std::span<const WindowGroup> groups, std::span<double> coefficients) {
+    // Table 42 and §5.1.4.2. The first nonzero band also anchors any
+    // preceding gaps. Later nonzero bands replace the running reference.
+    void noise_fill(std::span<const WindowGroup> groups, std::span<double> coefficients,
+                    const BandBooks& books, unsigned sequence) {
+        const auto initial_level = [&] {
+            for (std::size_t g = 0; g < groups.size(); ++g)
+                for (unsigned b = 0; b < groups[g].bands; ++b)
+                    if (books[g][b]) return groups[g].log_power(coefficients, b);
+            return -1000.; // Pseudocode 22, no nonzero band in the track.
+        };
+        double level = initial_level();
+        SnfNoise noise(sequence);
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            const auto& group = groups[g];
+            for (unsigned b = 0; b < group.bands; ++b) {
+                if (books[g][b]) {
+                    level = group.log_power(coefficients, b);
+                    continue;
+                }
+                const int delta = symbol(17) - 17; // Table A.13
+                if (delta == -17) continue; // Escape consumes neither level nor noise.
+                level += delta;
+                // At most 224 bands, delta <= 4 and coded log power < 114.
+                // Keep the predictor in log space even when the gain underflows.
+                const auto gain = std::exp2(0.5 * level);
+                for (unsigned w = 0; w < group.windows; ++w)
+                    for (auto& x : group.lines(coefficients, b, w))
+                        x = noise.next() * gain;
+            }
+        }
+    }
+
+    void sf_data(std::span<const WindowGroup> groups, std::span<double> coefficients, unsigned sequence) {
         // Tables 36, 39–41. Sections for the whole track precede its spectra.
-        std::array<std::array<std::uint8_t, max_bands>, max_windows> books{};
+        BandBooks books{};
         for (std::size_t g = 0; g < groups.size(); ++g)
             sections(groups[g].block, std::span(books[g]).first(groups[g].bands));
 
@@ -256,7 +326,7 @@ class Payload : AsfBits {
                         q *= std::cbrt(std::abs(q)) * gain;
             }
         }
-        if (read(1)) throw "unsupported AC-4 ASF noise fill"sv;
+        if (read(1)) noise_fill(groups, coefficients, books, sequence);
     }
 
     // §§5.3.3.2 and 5.3.4.1. Apply each matrix to all windows in the group.
@@ -279,7 +349,7 @@ class Payload : AsfBits {
 public:
     explicit Payload(std::span<const std::uint8_t> bytes) : AsfBits{BitReader(bytes)} {}
 
-    AsfSpectrum decode(Block frame, bool stereo) {
+    AsfSpectrum decode(Block frame, bool stereo, unsigned sequence) {
         // Tables 20–23. Even independent tracks carry both headers before sf_data.
         if (read(stereo ? 2 : 1))
             throw stereo ? "unsupported AC-4 stereo A-SPX"sv : "unsupported AC-4 mono A-SPX"sv;
@@ -297,7 +367,7 @@ public:
             for (const auto& group : groups)
                 lengths.insert(lengths.end(), group.windows, group.block.length);
             result.lines[ch].resize(frame.length);
-            sf_data(groups, result.lines[ch]);
+            sf_data(groups, result.lines[ch], sequence);
         }
         if (shared)
             for (const auto& group : left)
@@ -311,11 +381,11 @@ public:
 AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
                        std::span<const std::uint8_t> audio_data) try {
     if ((audio.channel_mode != 0 && audio.channel_mode != 1) || audio.substream_version != 0)
-        return {.error = "expected an AC-4 Part 1 mono or stereo substream"};
+        return {.error = "unsupported AC-4 coding (requires a Part 1 mono or stereo substream)"};
     if (audio.sample_rate != frame.sample_rate || audio.hsf_substream)
         return {.error = "unsupported AC-4 ASF sampling frequency extension"};
     const auto block = block_for_length(internal_samples(frame.frame_rate_index));
-    return Payload(audio_data).decode(block, audio.channel_mode == 1);
+    return Payload(audio_data).decode(block, audio.channel_mode == 1, frame.sequence_counter);
 } catch (std::string_view error) {
     return {.error = error};
 }

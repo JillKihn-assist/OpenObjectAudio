@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "resampler.hpp"
+#include "pcm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -99,7 +100,7 @@ std::vector<float> Resampler::emit(std::span<const float> next) {
             double sum = 0;
             for (unsigned k = 0; k < row.size(); ++k)
                 sum += row[k] * buffer_[(first + k) * channels_ + c];
-            out[m * channels_ + c] = static_cast<float>(sum);
+            out[m * channels_ + c] = pcm_sample(sum, PcmOverflow::filter);
         }
     }
     if (next.empty()) std::fill_n(buffer_.begin(), side, 0.f);

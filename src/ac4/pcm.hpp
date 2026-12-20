@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cmath>
+#include <limits>
+
+namespace ooa::ac4 {
+
+struct PcmOverflow {
+    enum Origin { synthesis, filter } origin;
+    static constexpr auto message = "AC-4 PCM exceeds float32 range";
+};
+
+// Noise-fill deltas can accumulate over all groups. Check the actual
+// sample after overlap or filtering, keeping headroom above unity.
+inline float pcm_sample(double sample, PcmOverflow::Origin origin) {
+    if (!(std::abs(sample) <= std::numeric_limits<float>::max()))
+        throw PcmOverflow{origin};
+    return static_cast<float>(sample);
+}
+
+} // namespace ooa::ac4

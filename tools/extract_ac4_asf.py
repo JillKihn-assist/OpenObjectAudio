@@ -12,13 +12,13 @@ from extract_etsi_tables import checked
 
 PIN = json.loads((Path(__file__).resolve().parents[1] / "third_party/etsi/ac4-asf-pinned.json").read_text("utf-8"))
 HEADER = "ooa_ac4_asf.hpp"
-# Root order follows Tables A.1 to A.12, then A.58 to A.62.
+# Root order follows Tables A.1 to A.12, then A.58 to A.62. A.13 is appended at index 17.
 BOOKS = (
     ("ASF_HCB_SCALEFAC", 121),
     *((f"ASF_HCB_{i}", n) for i, n in enumerate((81, 81, 81, 81, 81, 81, 64, 64, 169, 169, 289), 1)),
     ("DE_HCB_ABS_0", 32), ("DE_HCB_DIFF_0", 63),
     ("DE_HCB_ABS_1", 61), ("DE_HCB_DIFF_1", 121),
-    ("DRC_HCB", 255),
+    ("DRC_HCB", 255), ("ASF_HCB_SNF", 22),
 )
 
 
@@ -50,12 +50,21 @@ def emit(source):
 
     lines = [f"// {PIN['standard']}, {PIN['reference']}. See ooa-ac4-asf.json.", f"// {PIN['notice']}",
              "#pragma once", "#include <cstdint>", "", "namespace ooa::ac4::asf {",
-             "// Roots: 0 scale factors, 1..11 spectrum, 12..15 DE (ABS_0, DIFF_0, ABS_1, DIFF_1), 16 DRC.",
+             "// Roots: 0 scale factors, 1..11 spectrum, 12..15 DE (ABS_0, DIFF_0, ABS_1, DIFF_1), 16 DRC, 17 SNF.",
              "// A leaf encodes -1 - index before any codebook offset.",
              "inline constexpr unsigned roots[]{" + ", ".join(map(str, roots)) + "};",
              "inline constexpr std::int16_t tree[][2]{"]
     for i in range(0, len(tree), 8):
         lines.append("    " + " ".join(f"{{{a}, {b}}}," for a, b in tree[i:i + 8]))
+    # Keep the original float literals so conversion to binary32 occurs
+    # once in the same compiler as the decoder.
+    noise = source.split("const float32 RANDOM_NOISE_TABLE[256] = {", 1)[1].split("};", 1)[0]
+    values = [value.strip() for value in noise.strip().rstrip(",").split(",")]
+    if len(values) != 256:
+        raise ValueError("expected 256 spectral noise values")
+    lines += ["};", "inline constexpr float random_noise[256]{"]
+    for i in range(0, len(values), 8):
+        lines.append("    " + ", ".join(values[i:i+8]) + ",")
     lines += ["};", "} // namespace ooa::ac4::asf", ""]
     return "\n".join(lines).encode("ascii")
 

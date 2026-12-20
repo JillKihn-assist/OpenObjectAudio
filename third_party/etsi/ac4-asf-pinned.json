@@ -1,10 +1,10 @@
 {
   "standard": "ETSI TS 103 190-1 V1.4.1 (2025-07)",
-  "reference": "Annex A.1, A.4 and A.5, Tables A.1 to A.12 and A.58 to A.62",
+  "reference": "Tables A.1 to A.13, A.58 to A.62 and C.10",
   "source_url": "https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p0.zip",
   "archive_sha256": "8c827f84e568c2df541e4ac51a1d4cf81fdf2dc48e9aaefcadf608811f7e3ea4",
   "member": "ts_103190_tables.c",
   "member_sha256": "5832889afb5828b567447f59c219c820baea5cf864c698833de0f9cc6249d483",
   "notice": "Copyright (c) ETSI 2025 and European Broadcasting Union 2025. All rights reserved.",
-  "header_sha256": "84c3fc103fd50cc1a43b41ba5c59c3155acaae9efc2cc2413d855b76fda49d03"
+  "header_sha256": "d7940bd3a72b228af30e3fd693cf47fc969ab4f4b67a35aa938973f81edaa4ed"
 }

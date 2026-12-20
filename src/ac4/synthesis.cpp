@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "synthesis.hpp"
 #include "frame_clock.hpp"
+#include "pcm.hpp"
 
 #include <kiss_fft.h>
 
@@ -98,7 +99,7 @@ void Synthesis::reset() noexcept {
     state_->previous = 0;
 }
 
-bool Synthesis::process(std::span<const double> spectrum, std::span<float> pcm) noexcept {
+bool Synthesis::process(std::span<const double> spectrum, std::span<float> pcm) {
     auto& [transforms, input, y, time, overlap, previous] = *state_;
     const auto n = spectrum.size();
     const auto full = overlap.size();
@@ -143,7 +144,8 @@ bool Synthesis::process(std::span<const double> spectrum, std::span<float> pcm) 
     for (std::size_t i = 0; i < width; ++i)
         overlap[start + i] = rise[i] * time[lead + i] + rise[width - 1 - i] * overlap[start + i];
     std::copy_n(time.begin() + lead + width, lead, overlap.begin() + start + width);
-    std::copy_n(overlap.begin(), n, pcm.begin());
+    for (std::size_t i = 0; i < n; ++i)
+        pcm[i] = pcm_sample(overlap[i], PcmOverflow::synthesis);
     const auto skip = (full - n) / 2;
     // Source and destination can overlap when N is less than F/3.
     for (std::size_t i = 0; i < skip; ++i) overlap[i] = overlap[n + i];
