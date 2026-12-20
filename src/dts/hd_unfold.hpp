@@ -24,6 +24,7 @@ public:
     [[nodiscard]] DtsPcmResult apply(DtsPcmResult bed, const DtsAccessUnitResult& unit,
                                     const HdExtension& extension, bool recovering = false);
     bool has_reference() const noexcept { return reference_channels != 0; }
+    bool bed_only() const noexcept { return started && !has_reference(); }
 
 private:
     using PositionGains = std::array<std::optional<std::array<double, 8>>, HdObjects::max_points>;

@@ -25,6 +25,7 @@ public:
         bool switched;
     };
     Selection select(DtsHdAsset& asset, std::span<const std::uint8_t> exss);
+    bool synced() const noexcept { return synced_; }
 
 private:
     std::optional<unsigned> stream_;

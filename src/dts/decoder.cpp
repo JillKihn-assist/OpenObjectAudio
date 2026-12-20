@@ -3,6 +3,7 @@
 #include <ooa/dts_access_unit.hpp>
 #include "hd_unfold.hpp"
 #include "speaker_masks.hpp"
+#include "xll_bed.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -152,6 +153,8 @@ struct DtsDecoder::State {
     AVFrame* frame{};
     HdLayout hd{};
     dts::HdUnfold unfold;
+    dts::XllBuffer xll_buffer;
+    bool fixed_core_history{};
     bool failed{};
 
     ~State() {
@@ -173,7 +176,7 @@ struct DtsDecoder::State {
     }
 
     DtsPcmResult decode(std::span<const std::uint8_t> bytes, DtsPresentation presentation, bool preroll) {
-        const auto unit = inspect_dts_access_unit(bytes, true);
+        auto unit = inspect_dts_access_unit(bytes, true);
         if (unit.status != DtsProbeStatus::frame_ready)
             return {.error = unit.error.empty() ? "empty DTS access unit" : unit.error,
                     .failure = Failure::framing, .error_offset = unit.byte_offset};
@@ -183,13 +186,50 @@ struct DtsDecoder::State {
             return {.error = "embedded DTS-HD Core requires the native reader", .failure = Failure::unsupported};
         if (const auto error = configure_hd(unit, hd); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
+        auto exss = bytes.subspan(unit.exss_offset);
+        auto& asset = unit.asset();
+        bool waiting = false;
+        // DCA buffers the original packets itself. Match the extension to
+        // the bed due now, even when the signalled sync is for a future AU.
+        const bool automatic = presentation == DtsPresentation::automatic;
+        // Once a plain bed is established, DCA owns its complete history.
+        // Joining its smoothing period partway would miss earlier prefetch.
+        const bool heights = hd.channels == 8 && !unfold.bed_only() &&
+            (xll_buffer.synced() || dts::height_prefix(asset.xll) || (preroll && !asset.xll.navi_bytes));
+        const bool resolve = automatic ? heights : presentation != DtsPresentation::compatibility_bed;
+        if (resolve && asset.component_mask == 0x201) {
+            // On cold entry DCA tries byte zero before the declared offset.
+            // The directory has already verified four bytes at that offset.
+            const auto& component = asset.components[0];
+            if (!xll_buffer.synced() && component.sync_offset &&
+                !std::memcmp(exss.data() + component.byte_offset, "\x41\xa2\x95\x47", 4))
+                return {.error = "ambiguous initial DTS:X sync", .failure = Failure::unsupported_heights,
+                        .error_offset = unit.exss_offset + component.byte_offset};
+            try {
+                const auto due = xll_buffer.select(asset, exss);
+                if (due.switched)
+                    return {.error = "DTS:X stream changed, reset or select compatibility_bed",
+                            .failure = Failure::unsupported_heights};
+                exss = due.frame;
+            } catch (std::string_view error) {
+                return dts::packet_failure(error);
+            }
+            waiting = exss.empty();
+            if (waiting) asset.xll = {};
+        }
         dts::HdExtension extension;
-        if (auto error = unfold.prepare(unit, bytes.subspan(unit.exss_offset), hd, presentation, extension))
-            return *error;
-        // FFmpeg 9.0.2 uses the lossy Core during initial multi-set residual
-        // recovery. Its public profile and frame flags still describe XLL.
-        const auto& xll = unit.hd.assets[0].xll;
-        const bool recovering = !context && unit.has_core() && xll.channel_sets > 1 && xll.has_core_residual;
+        // An initial Core preroll primes DCA without committing to a bed layout.
+        if (!waiting || !preroll) {
+            if (auto error = unfold.prepare(unit, exss, hd, presentation, extension)) {
+                if (exss.data() != bytes.data() + unit.exss_offset) error->error_offset = 0;
+                return *error;
+            }
+            if (unfold.bed_only() && xll_buffer.synced()) xll_buffer = {};
+        }
+        // DCA forces lossy multi-set recovery without previous fixed-point
+        // Core history, even when its public profile still describes XLL.
+        const auto& xll = asset.xll;
+        const bool recovering = !fixed_core_history && unit.has_core() && xll.channel_sets > 1 && xll.has_core_residual;
         if (recovering && unfold.has_reference() && !preroll)
             return {.error = "DTS:X height recovery requires preroll or compatibility_bed",
                     .failure = Failure::unsupported_heights};
@@ -204,7 +244,11 @@ struct DtsDecoder::State {
         if (sent < 0 || avcodec_receive_frame(context, frame) < 0)
             return {.error = "FFmpeg dca failed to decode the access unit", .failure = Failure::corrupt};
         const auto profile = profile_of(context->profile);
-        if (presentation == DtsPresentation::automatic && profile == Profile::hd_ma_x && !unfold.has_reference())
+        if (waiting && !fell_back(profile, unit.core, asset.component_mask))
+            return {.error = "DCA and XLL disagree on initial decoding delay",
+                    .failure = Failure::unsupported_heights};
+        fixed_core_history = unit.has_core() && (asset.component_mask & 0x200) && profile != Profile::express;
+        if (automatic && profile == Profile::hd_ma_x && !unfold.has_reference())
             return {.error = "unverified DTS:X height payload, select compatibility_bed", .failure = Failure::unsupported_heights};
         const auto reference = !recovering && unfold.has_reference() ? hd.channels : 0;
         auto bed = copy_frame(*frame, profile, unit, hd, reference, extension.fixed.present, recovering);

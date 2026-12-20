@@ -33,8 +33,8 @@ std::optional<DtsPcmResult> HdUnfold::prepare(const DtsAccessUnitResult& unit,
                             .failure = Failure::unsupported_heights, .error_offset = offset};
     started = true;
     if (!channels) return {};
-    // The native path resolves the frame due on this AU before unfolding.
-    // DCA object extraction requires a complete, co-located frame.
+    // Both decoders resolve the complete XLL frame due on this AU
+    // before binding its height or object extension to the bed.
     if (unit.core.sample_rate != 48000 || asset.component_mask != (unit.core.in_exss ? 0x210u : 0x201u) ||
         asset.components[asset.first_extension_index()].byte_count != asset.xll.byte_count || asset.xll_delay_frames ||
         hd.rate != 48000 || hd.bits != 24 || hd.channels != channels ||
