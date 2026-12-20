@@ -19,7 +19,9 @@ class Availability(unittest.TestCase):
         report = library.capability_report()['features']
         for feature, options, minor in (('ac4_asf', {}, 61),
                                         ('ac4_asf_multichannel', dict(multichannel=True), 62),
-                                        ('ac4_asf_seven_channels', dict(seven_channels=True), 63)):
+                                        ('ac4_asf_seven_channels', dict(seven_channels=True), 63),
+                                        ('ac4_direct_objects', dict(direct_objects=True), 64),
+                                        ('ac4_oamd', dict(direct_objects=True, bind_oamd=True), 64)):
             enabled = not args.disabled and library.abi >= (1, minor)
             self.assertEqual(capabilities[feature], enabled)
             self.assertEqual(report[feature], enabled)

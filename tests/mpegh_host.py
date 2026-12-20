@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H LC stereo over the Python host ABI, using original two-tone AUs."""
+"""MPEG-H LC stereo over the Python host ABI with self-authored spectral vectors."""
 import argparse
 import math
 from pathlib import Path
 import sys
 import unittest
 
+from fixtures.mpegh_fd import reference
+from fixtures.mpegh_history import HISTORY
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -16,8 +18,12 @@ GAINS = ((188, 184), (-184, 180), (184, -184), (-176, -180))
 
 class Availability(unittest.TestCase):
     def test_feature(self):
-        self.assertEqual(library.capabilities()['mpegh_fd'], not args.disabled)
-        self.assertEqual(library.capability_report()['features']['mpegh_fd'], not args.disabled)
+        capabilities = library.capabilities()
+        report = library.capability_report()['features']
+        for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64)):
+            enabled = not args.disabled and library.abi >= (1, minor)
+            self.assertEqual(capabilities[feature], enabled)
+            self.assertEqual(report[feature], enabled)
         if args.disabled:
             with self.assertRaises(ooa.CapabilityError) as missing:
                 library.mpegh_reader()
@@ -106,6 +112,61 @@ class MpeghHost(unittest.TestCase):
             block, = reader.decode([packet(1, ROLL_CONFIG) + packet(2, first)])
             self.assertEqual((block.preroll_count, block.pcm), (1, full[0].pcm))
 
+    def test_dependent_frame_entry(self):
+        # Even resetting both arithmetic contexts does not supply the prior overlap.
+        seed, dependent, both_reset = (bytes.fromhex(HISTORY[i][0]) for i in (0, 1, -1))
+        with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
+            def reject_entry(cold):
+                with self.assertRaises(ooa.Error) as failed:
+                    reader.push(cold)
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+                d = failed.exception.diagnostic
+                self.assertEqual((d['stage'], d['epoch'], d['access_unit'], d['byte']), ('base', reader.epoch, 0, 0))
+
+            reject_entry(dependent)
+            reader.reset()
+            _, block = reader.push(seed)
+            self.assertTrue(block.independent)
+            if library.abi < (1, 64):
+                with self.assertRaises(ooa.Error) as failed:
+                    reader.push(dependent)
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+            reader.reset()
+            reject_entry(both_reset)
+
+    def test_dependent_pcm_and_full_trim(self):
+        if library.abi < (1, 64):
+            self.skipTest('dependent frames require ABI 1.64')
+        raw = [bytes.fromhex(au) for au, _ in HISTORY]
+        expected = reference([bins for _, bins in HISTORY])
+        with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
+            full = list(reader.decode(raw))
+            reader.reset(epoch=0)
+            self.assertEqual(list(reader.decode(raw, preroll=2)), full[2:])
+        self.assertEqual(len(full), len(raw))
+        for i, block in enumerate(full):
+            self.assertEqual((block.independent, block.access_unit, block.start_sample), (i == 0, i, i*N))
+            self.assertEqual((block.frames, block.channels, len(block.pcm)), (N, 2, 2*N))
+            for n, pair in enumerate(expected[i*N:(i+1)*N]):
+                for ch, value in enumerate(pair):
+                    self.assertAlmostEqual(block.pcm[2*n + ch], value, delta=1e-6)
+
+        # Discard AU 1. AU 2 still uses its right arithmetic context and both tails.
+        packets = [packet(2, au) for au in raw]
+        packets.insert(1, packet(17, (0x8000 + N).to_bytes(2, 'big')))
+        stream = CFG + b''.join(packets)
+        with library.mpegh_reader() as reader:
+            trimmed = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
+        self.assertEqual(len(trimmed), len(full))
+        clock = 0
+        for i, block in enumerate(trimmed):
+            self.assertEqual((block.access_unit, block.independent, block.start_sample), (i, i == 0, clock))
+            if i == 1:
+                self.assertEqual((block.frames, block.trim_end, len(block.pcm)), (0, N, 0))
+            else:
+                self.assertEqual(block.pcm, full[i].pcm)
+                clock += N
+
     def test_partial_packets_and_pending_input(self):
         first, second, third = (packet(2, frame(g)) for g in GAINS[:3])
         with library.mpegh_reader() as reader:
@@ -137,10 +198,10 @@ class MpeghHost(unittest.TestCase):
     def test_diagnostics_and_recovery(self):
         first = CFG + TRIM + packet(2, frame(GAINS[0]))
         good = frame(GAINS[1])
-        dependent = bytes([good[0] & 0x7f]) + good[1:]
+        excess_padding = good + b'\x00'
         with library.mpegh_reader(epoch=18) as reader:
             for suffix, status, stage in ((packet(2, good)[:-1], 'truncated', 'framing'),
-                                           (packet(2, dependent), 'unsupported', 'base')):
+                                           (packet(2, excess_padding), 'corrupt', 'base')):
                 with self.assertRaises(ooa.Error) as failed:
                     list(reader.decode([first + suffix]))
                 self.assertEqual(failed.exception.status_name, status)

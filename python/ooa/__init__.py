@@ -40,13 +40,14 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "adm_read", "scene_binaural", "oamd_binaural", "oamd_prepare",
             "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
             "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "ac4_asf", "ac4_asf_multichannel",
-            "mpegh_fd", "ac4_asf_seven_channels"]
+            "mpegh_fd", "ac4_asf_seven_channels", "mpegh_fd_dependent", "ac4_direct_objects", "ac4_oamd"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
                  "dts_decode": 8, "dts_fixed_heights": 8, "dts_uhd_objects": 8,
                  "ac4_asf": 61, "ac4_asf_multichannel": 62,
-                 "mpegh_fd": 63, "ac4_asf_seven_channels": 63}
+                 "mpegh_fd": 63, "ac4_asf_seven_channels": 63,
+                 "mpegh_fd_dependent": 64, "ac4_direct_objects": 64, "ac4_oamd": 64}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -872,15 +873,16 @@ class Library:
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
 
     def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
-                   multichannel: bool = False, seven_channels: bool = False) -> Ac4Reader:
-        """Read AC-4 Part 1 SIMPLE/ASF as pre-gain PCM. Opt in to 5.x (1.62) or 5.x and 7.x (1.63)."""
+                   multichannel: bool = False, seven_channels: bool = False,
+                   direct_objects: bool = False, bind_oamd: bool = False) -> Ac4Reader:
+        """Read AC-4 ASF channels or direct object signals with optional OAMD updates."""
         from .ac4 import Ac4Reader
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
-                         seven_channels=seven_channels)
+                         seven_channels=seven_channels, direct_objects=direct_objects, bind_oamd=bind_oamd)
 
     def mpegh_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                      raw_config: bytes | bytearray | memoryview | None = None) -> MpeghReader:
-        """Read MPEG-H LC stereo FD (ABI 1.63) from MHAS or raw AUs with a separate config."""
+        """Read MPEG-H LC stereo FD from MHAS or raw AUs. ABI 1.64 adds dependent frames."""
         from .mpegh import MpeghReader
         return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config)
 

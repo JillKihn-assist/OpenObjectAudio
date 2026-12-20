@@ -1408,11 +1408,12 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
                   std::uint64_t preroll, bool movie_time, std::ostream& summary) {
     mpegh::FdDecoder decoder;
     PcmExport sink{output, preroll};
-    std::uint64_t preframes{};
+    std::uint64_t preframes{}, dependent{};
     const auto consume = [&](mpegh::FdResult result, std::uint64_t offset) {
         if (!result.error.empty()) fail(offset, result.error);
         if (!result.ready) return;
         preframes += result.preroll_count;
+        if (!result.independent) ++dependent;
         sink.emit(result.pcm, 2);
     };
     if (!stream) {
@@ -1476,7 +1477,8 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
         });
     }
     summary << R"({"profile":"mpegh_stereo_fd","sample_rate":48000,"channels":2,"speakers":["L","R"])"
-            << R"(,"embedded_preroll_units":)" << preframes;
+            << R"(,"embedded_preroll_units":)" << preframes
+            << R"(,"dependent_access_units":)" << dependent;
     sink.finish(2, movie_time, summary);
 }
 #endif
@@ -1819,7 +1821,7 @@ constexpr const char* usage =
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     "ooa_streams decode mpegh-fd INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
-    "    48 kHz MPEG-H LC stereo FD, independent long windows, MHAS or single-stream mhm1/mha1.\n"
+    "    48 kHz MPEG-H LC stereo FD, long windows starting at an independent AU. MHAS or single-stream mhm1/mha1.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"

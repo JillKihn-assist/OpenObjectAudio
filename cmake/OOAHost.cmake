@@ -145,6 +145,12 @@ if(BUILD_TESTING)
     ooa_pcm_host_test(ac4 ooa_ac4_asf)
     ooa_pcm_host_test(mpegh ooa_mpegh_fd)
     if(TARGET ooa_ac4_asf)
+        if(TARGET ooa_renderer)
+            add_test(NAME ooa.ac4_scene COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_scene.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
+        endif()
+        add_test(NAME ooa.ac4_objects_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_objects_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
         add_test(NAME ooa.ac4_surround_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_surround_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
     endif()

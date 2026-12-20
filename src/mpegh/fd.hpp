@@ -10,7 +10,7 @@ namespace ooa::mpegh {
 
 struct FdResult {
     std::string_view error{};
-    bool ready{};
+    bool ready{}, independent{};
     std::span<float> pcm{}; // Interleaved L,R, valid until the next frame.
     unsigned preroll_count{}, trim_start{}, trim_end{};
 };

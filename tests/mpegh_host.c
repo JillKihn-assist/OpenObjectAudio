@@ -130,6 +130,53 @@ static void errors(ooa_mpegh_reader* reader) {
     CHECK(api.mpegh_diagnostic(reader, &d) == OOA_OK && d.status == OOA_OK);
 }
 
+/* Independent seed then two dependent frames from fixtures/mpegh_history.py.
+   The middle AU is fully trimmed but primes both overlap and arithmetic
+   contexts. The following left channel resets its arithmetic context. */
+static void dependent_history(void) {
+    static const uint8_t seed[] = {
+        0x58, 0x10, 15, 0x88, 0x0e, 0x28, 0x00, 0x18, 0x2d, 0x19, 0x51,
+        0x2d, 0x29, 0x00, 0xb9, 0x35, 0x19, 0x50
+    };
+    static const uint8_t prior[] = {
+        0x58, 0x10, 16, 0x08, 0x0e, 0x29, 0x00, 0xe7, 0x90, 0x71, 0x6e,
+        0x9e, 0x02, 0x0a, 0xbb, 0x3f, 0xf6, 0x24, 0x9a
+    };
+    static const uint8_t target[] = {
+        0x58, 0x10, 25, 0x08, 0x20, 0x33, 0x68, 0xa1, 0x00, 0x2c, 0xc7,
+        0x0a, 0xd7, 0xff, 0x41, 0xae, 0x9a, 0x0a, 0x2a, 0x52, 0x80, 0x36, 0x66,
+        0xca, 0xe6, 0xca, 0x7e, 0xe0
+    };
+    const double probes[][2] = {
+        {-0.007437590704, -0.005765767268}, {0.000224975289, -0.002359807659}, {0.007449320185, -0.014957261675}
+    };
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM};
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    float pcm[2048];
+    for (unsigned trim = 0; trim <= 1; ++trim) {
+        CHECK(api.mpegh_reset(reader, trim) == OOA_OK);
+        push(reader, stream, 10, &b, OOA_NEED_INPUT, 10);
+        push(reader, seed, sizeof(seed), &b, OOA_OK, sizeof(seed));
+        CHECK(b.independent && b.frames == 1024);
+        if (trim) push(reader, stream + 26, 6, &b, OOA_NEED_INPUT, 6);
+        for (unsigned i = 0; i < sizeof(prior); ++i)
+            push(reader, prior + i, 1, &b, i + 1 == sizeof(prior) ? OOA_OK : OOA_NEED_INPUT, 1);
+        CHECK(!b.independent && b.frames == (trim ? 0 : 1024) && (b.pcm == NULL) == trim);
+        push(reader, target, sizeof(target), &b, OOA_OK, sizeof(target));
+        CHECK(!b.independent && b.access_unit == 2 && b.start_sample == (trim ? 1024 : 2048));
+        CHECK(b.frames == 1024 && b.epoch == trim);
+        samples(&b, probes);
+        if (trim) CHECK(!memcmp(pcm, b.pcm, sizeof(pcm)));
+        else memcpy(pcm, b.pcm, sizeof(pcm));
+        CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    }
+    CHECK(api.mpegh_reset(reader, 2) == OOA_OK);
+    push(reader, stream, 10, &b, OOA_NEED_INPUT, 10);
+    push(reader, prior, sizeof(prior), &b, OOA_UNSUPPORTED, 0);
+    api.mpegh_destroy(reader);
+}
+
 static void raw_samples(void) {
     /* AudioPreRoll begins with the same configuration at bit 15 and
        VARIABLE[0] at bit 107. Current L,R are (20,+1,188), (31,+1,184).
@@ -188,12 +235,14 @@ static void raw_samples(void) {
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
-    CHECK(ooa_get_api(OOA_ABI_MAJOR, 63, sizeof(api), &api) == OOA_OK);
-    CHECK(api.abi_minor >= 63 && api.written_size >= END_FIELD(ooa_api_v1, mpegh_diagnostic));
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 64, sizeof(api), &api) == OOA_OK);
+    CHECK(api.abi_minor >= 64 && api.written_size >= END_FIELD(ooa_api_v1, mpegh_diagnostic));
     CHECK(api.mpegh_create && api.mpegh_destroy && api.mpegh_push && api.mpegh_finish &&
           api.mpegh_reset && api.mpegh_diagnostic);
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_MPEGH_FD};
     ooa_capability_info info = {.struct_size = sizeof(info)};
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    query.feature = OOA_CAP_MPEGH_FD_DEPENDENT;
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     query.required_flags = 1;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
@@ -226,5 +275,6 @@ int main(int argc, char** argv) {
     packets(reader, epoch + 6, 1);
     api.mpegh_destroy(reader);
     raw_samples();
+    dependent_history();
     return 0;
 }

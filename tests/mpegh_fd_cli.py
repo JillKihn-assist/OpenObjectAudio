@@ -9,6 +9,7 @@ import unittest
 
 from coded_mp4_fixture import movie
 from fixtures.mpegh_fd import N, SHORT, VARIABLE, compare, reference
+from fixtures.mpegh_history import BOUNDARIES, HISTORY
 from mpegh_mp4 import (BUFFER, CFG, ROLL_CONFIG, ROLL_MHAC, SCENE, STEREO, SYNC, TRIM,
                        append_fragment, packet, wrap)
 
@@ -30,12 +31,21 @@ def tones(pair):
 PRIOR = align('10' + bits(bytes.fromhex(VARIABLE[0][0]))[1:-5])
 
 
-def initial(config=b'', prior=PRIOR, crossfade=False):
+def roll_extension(config=b'', prior=PRIOR, crossfade=False):
     # The configuration begins at bit 15 and the embedded AU at bit 35 or
     # 107. Their byte counts exclude the surrounding partial bytes.
     body = f'{len(config):04b}' + bits(config) + f'{int(crossfade)}001'
     body += f'{len(prior):016b}' + bits(prior)
-    return frame(GAINS[0], '10' + f'{len(body) // 8:08b}' + body)
+    return '10' + f'{len(body) // 8:08b}' + body
+
+
+def initial(config=b'', prior=PRIOR, crossfade=False):
+    return frame(GAINS[0], roll_extension(config, prior, crossfade))
+
+
+def history_with_extension(index, extension='0'):
+    au = bits(bytes.fromhex(HISTORY[index][0]))
+    return align(au[0] + extension + au[1:BOUNDARIES[index][2]])
 
 
 class StereoFD(unittest.TestCase):
@@ -70,6 +80,62 @@ class StereoFD(unittest.TestCase):
         info = self.check(raw, expected[2*N:], 2, '--preroll', '2')
         self.assertEqual((info['preroll'], info['embedded_preroll_units']), (2, 0))
         self.run_file(raw, '--preroll', '4', error=1)
+
+    def test_arithmetic_history_and_independent_reentry(self):
+        # Re-enter at the seed. Independence resets both arithmetic models
+        # but the previous dependent AU still supplies the synthesis tail.
+        sequence = HISTORY + HISTORY[:2]
+        frames = [packet(2, bytes.fromhex(code)) for code, _ in sequence]
+        raw = CFG + b''.join(frames)
+        expected = reference([pair for _, pair in sequence])
+        self.check(raw, expected, len(sequence))
+        self.check(raw, expected[2*N:], len(sequence) - 2, '--preroll', '2')
+
+    def test_dependent_track_samples_and_edits(self):
+        spectra = [pair for _, pair in HISTORY]
+        for codec in (b'mhm1', b'mha1'):
+            bare = codec == b'mha1'
+            if bare:
+                frames = [history_with_extension(0, roll_extension(ROLL_CONFIG))]
+                frames.extend(history_with_extension(i) for i in range(1, len(HISTORY)))
+                expected = reference([VARIABLE[0][1], *spectra])[N:]
+            else:
+                frames = [packet(2, bytes.fromhex(code)) for code, _ in HISTORY]
+                frames[0] = CFG + frames[0]
+                expected = reference(spectra)
+            boxes = ROLL_MHAC if bare else b''
+            sync = [True] + [False] * (len(frames) - 1)
+            for start in (None, 2**45 + 3):
+                with self.subTest(codec=codec, start=start):
+                    # Start the movie on the first non-sync sample. Its
+                    # history comes from the AU preceding the edit.
+                    edits = [(len(expected) - N, (start or 0) + N)]
+                    data, _ = wrap(*frames, codec=codec, boxes=boxes, sync=sync,
+                                   start=start, edits=edits, edit_version=int(start is not None))
+                    self.check(data, expected, len(frames), *TRACK)
+                    self.check(data, expected[N:], len(frames) - 1, *MOVIE)
+                    bad, _ = wrap(frames[0], frames[1] if bare else CFG + frames[1],
+                                  codec=codec, boxes=boxes, start=start)
+                    self.run_file(bad, *TRACK, error=1)
+
+    def test_dependent_entry_and_tools(self):
+        # Even two arithmetic resets leave a dependent AU without its overlap.
+        for index in (1, -1):
+            self.run_file(CFG + packet(2, bytes.fromhex(HISTORY[index][0])), error=1)
+        prior = history_with_extension(0)
+        outer = history_with_extension(1, roll_extension(prior=prior))
+        self.run_file(packet(1, ROLL_CONFIG) + packet(2, outer), error=1)
+
+        seed = CFG + packet(2, bytes.fromhex(HISTORY[0][0]))
+        dependent = bytes.fromhex(HISTORY[1][0])
+        self.run_file(seed + packet(2, dependent[:-1]), error=1)
+        # Dependent gain is followed by LTPF, FDP and current alias symmetry.
+        payload = bits(dependent)
+        for gain in BOUNDARIES[1][:2]:
+            for pos in range(gain + 8, gain + 11):
+                with self.subTest(bit=pos):
+                    bad = align(payload[:pos] + '1' + payload[pos+1:])
+                    self.run_file(seed + packet(2, bad), error=1)
 
     def test_config_scope(self):
         # An explicit CICP 2 group and the inherited layout describe the
@@ -219,13 +285,39 @@ class StereoFD(unittest.TestCase):
         for au in (initial(prior=PRIOR[:-1]), initial(changed), initial(crossfade=True)):
             with self.subTest(au=au.hex()):
                 self.run_file(cfg + packet(2, au), error=1)
-        self.run_file(first + packet(2, initial()), error=1)
+        self.run_file(first + packet(2, initial(changed)), error=1)
+        self.run_file(first + packet(2, initial(crossfade=True)), error=1)
+
+    def test_later_random_access_point_and_cold_entry(self):
+        # One second of continuous audio with an IPF every 24 frames.
+        # The last AU before the second IPF provides its embedded preroll.
+        previous = history_with_extension(0)
+        ipf = history_with_extension(0, roll_extension(ROLL_CONFIG, previous))
+        sequence = [ipf] + [history_with_extension(1), previous] * 11 + [previous]
+        expected = reference([HISTORY[0][1], HISTORY[0][1]] +
+                             [HISTORY[i][1] for i in (1, 0) * 11] + [HISTORY[0][1]])[N:]
+        config = packet(1, ROLL_CONFIG)
+        mhas = config + b''.join(packet(2, x) for x in sequence)
+        report = self.check(mhas * 2, expected * 2, 48)
+        self.assertEqual((report['embedded_preroll_units'], report['dependent_access_units']), (2, 22))
+        movie_input, _ = wrap(*(sequence * 2), codec=b'mha1', boxes=ROLL_MHAC,
+                              sync=([True] + [False] * 23) * 2, edits=[(N * 24, N * 24)])
+        self.check(movie_input, expected, 24, *MOVIE)
+        cold, _ = wrap(*sequence, codec=b'mha1', boxes=ROLL_MHAC, sync=[True] + [False] * 23, edits=[])
+        self.assertEqual(self.run_file(movie_input, *MOVIE)[1], self.run_file(cold, *TRACK)[1])
+
+        # A distinct embedded tail discriminates cold and continuous
+        # entry. Only the cold decoder should consume that extra AU.
+        other = history_with_extension(0, roll_extension(ROLL_CONFIG))
+        second = config + packet(2, other)
+        self.check(mhas + second, expected + expected[:N], 25)
+        self.check(second, reference([VARIABLE[0][1], HISTORY[0][1]])[N:], 1)
 
     def test_late_decode_error_removes_partial_pcm(self):
         good = bits(frame(GAINS[0]))
         short = bytes.fromhex(SHORT[0])
         first = CFG + packet(2, frame(GAINS[1]))
-        bad = dict(dependent='0' + good[1:], tns=good[:3] + '1' + good[4:],
+        bad = dict(tns=good[:3] + '1' + good[4:],
                    stereo_prediction=good[:15] + '11' + good[17:],
                    common_ltpf=good[:17] + '1' + good[18:], alias=good[:27] + '1' + good[28:],
                    bands=good[:8] + '110010' + good[14:], padding=good[:-1] + '1')

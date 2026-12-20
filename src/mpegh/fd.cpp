@@ -64,10 +64,13 @@ FdResult FdDecoder::accept(const MhasPacket& packet, const MpeghEvent& event) {
 
 FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     if (!event.error.empty()) return {event.error};
-    if (!event.independent) return {"unsupported dependent MPEG-H frame"};
+    // The independent entry initializes both spectral contexts. A repeated
+    // configuration alone neither primes the decoder nor clears its overlap.
+    if (!event.independent && (!started_ || event.preroll))
+        return {"unsupported dependent MPEG-H entry point"};
     if (event.preroll) {
         const auto& pre = *event.preroll;
-        if (started_ || pre.apply_crossfade || pre.frames.size() != 1)
+        if (pre.apply_crossfade || pre.frames.size() != 1)
             return {"unsupported MPEG-H AudioPreRoll sequence"};
         // The inspector bounded the config and inner AU within the declared
         // extension. These byte-sized payloads can start at any bit offset.
@@ -81,18 +84,22 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
                     return {"unsupported MPEG-H preroll configuration change"};
             }
         }
-        const auto& au = pre.frames.front();
-        auto prior = *BitReader::from_range({bytes, au.bit_offset, au.bytes * 8});
-        // An LC pre-roll AU is independent and cannot itself carry pre-roll.
-        (void)prior.skip(2);
-        if (auto err = pair_.decode(prior, samples_); !err.empty()) return {err};
+        // At a random access point the embedded AU supplies the preceding
+        // overlap. During uninterrupted playback that history is already
+        // live. Keep the marker in the block for MP4 sync validation.
+        if (!started_) {
+            const auto& au = pre.frames.front();
+            auto prior = *BitReader::from_range({bytes, au.bit_offset, au.bytes * 8});
+            (void)prior.skip(2); // independent, without nested preroll
+            if (auto err = pair_.decode(prior, samples_); !err.empty()) return {err};
+        }
     }
     BitReader current(bytes);
     (void)current.skip(event.audio_bit_offset);
-    if (auto err = pair_.decode(current, samples_); !err.empty()) return {err};
+    if (auto err = pair_.decode(current, samples_, event.independent); !err.empty()) return {err};
     started_ = true;
     const auto& t = *event.timing;
-    return {{}, true, std::span(samples_).subspan(t.first_sample * 2, t.samples * 2),
+    return {{}, true, event.independent, std::span(samples_).subspan(t.first_sample * 2, t.samples * 2),
             unsigned(event.preroll.has_value()), t.first_sample, t.frame_samples - t.first_sample - t.samples};
 }
 

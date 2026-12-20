@@ -278,36 +278,97 @@ static void seven_channels(ooa_ac4_config config) {
     }
 }
 
+static void direct_objects(ooa_ac4_config config) {
+    /* ac4_objects_cli.frame(3, 0, index=3, dialnorm=95).
+       Direct cosine sums and convolution at sample 1500, in object order. */
+    static const uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x2c, 0x80, 0x04, 0xf3, 0x10, 0x00, 0x01, 0x2b, 0x4e,
+        0x33, 0x00, 0x60, 0x2c, 0x08, 0x00, 0x5f, 0x04, 0x00, 0xc8, 0x80, 0x20,
+        0x3e, 0x0c, 0x8e, 0xf8, 0x32, 0x73, 0xe0, 0xc0, 0x00, 0x18, 0x61, 0x4f,
+        0x58, 0x42, 0xeb, 0x80, 0x42, 0xab, 0x60, 0x42, 0xcb, 0xa0, 0x00, 0x20
+    };
+    static const double expected[] = {-0.017785771352, -0.007551824520, -0.008588279637};
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_ASF_MULTICHANNEL;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_ASF_SEVEN_CHANNELS;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags = OOA_AC4_BIND_OAMD;
+    create(config, OOA_INVALID_ARGUMENT);
+
+    for (unsigned bind = 0; bind <= 1; ++bind) {
+        config.required_flags = OOA_AC4_DIRECT_OBJECTS | (bind ? OOA_AC4_BIND_OAMD : 0);
+        ooa_ac4_reader* reader = create(config, OOA_OK);
+        ooa_ac4_block b = {.struct_size = sizeof(b)};
+        push(reader, mono[0], sizeof(mono[0]), &b, OOA_UNSUPPORTED, 0);
+        CHECK(api.ac4_reset(reader, epoch + 1) == OOA_OK);
+
+        /* An undersized output must leave both the input and the pending
+           AU available for a retry with the required prefix. */
+        const uint32_t minimum = bind ? END_FIELD(ooa_ac4_block, object_updates)
+                                      : END_FIELD(ooa_ac4_block, channel_mode);
+        memset(&b, 0xa5, sizeof(b));
+        b.struct_size = minimum - 1;
+        push(reader, packet, sizeof(packet), &b, OOA_ABI_MISMATCH, 0);
+        guard(&b, minimum - 1);
+        b.struct_size = minimum;
+        push(reader, packet, sizeof(packet), &b, OOA_NEED_INPUT, sizeof(packet));
+        b.struct_size = minimum - 1;
+        CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+        guard(&b, minimum - 1);
+        b.struct_size = minimum;
+        CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+        guard(&b, minimum);
+        CHECK(b.written_size == minimum && b.channel_mode == OOA_AC4_OBJECT_SIGNALS);
+        CHECK(b.epoch == epoch + 1 && !b.access_unit && !b.start_sample && !b.source_byte_offset);
+        CHECK(b.source_bytes == sizeof(packet) && b.input_dialnorm_dbfs == -23.75 && b.lookahead_access_units == 1);
+        CHECK(b.sample_rate == 48000 && b.frames == 1601 && b.channels == 3 && b.pcm);
+        for (unsigned ch = 0; ch < b.channels; ++ch)
+            CHECK(fabs(b.pcm[1500 * b.channels + ch] - expected[ch]) < 5e-8);
+        if (bind) {
+            CHECK(b.object_updates && b.object_update_count == b.channels);
+            for (unsigned i = 0; i < b.channels; ++i) {
+                const ooa_ac4_object_update* u = b.object_updates + i;
+                CHECK(u->signal_index == i && u->active && !u->sample_offset && !u->ramp_samples);
+                CHECK(u->gain == 1 && u->priority == 1 && fabs(u->x - 7. * i / 62) < 1e-12);
+                CHECK(u->y == .5 && u->z == 0);
+            }
+        }
+        CHECK(api.ac4_finish(reader, &b) == OOA_END);
+        api.ac4_destroy(reader);
+    }
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
-    CHECK(ooa_get_api(OOA_ABI_MAJOR, 63, sizeof(api), &api) == OOA_OK);
-    CHECK(api.abi_minor >= 63 && api.written_size >= END_FIELD(ooa_api_v1, ac4_diagnostic));
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 64, sizeof(api), &api) == OOA_OK);
+    CHECK(api.abi_minor >= 64 && api.written_size >= END_FIELD(ooa_api_v1, ac4_diagnostic));
     CHECK(api.ac4_create && api.ac4_destroy && api.ac4_push && api.ac4_finish && api.ac4_reset && api.ac4_diagnostic);
-    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_ASF};
+    static const struct { uint32_t feature, flags; } profiles[] = {
+        {OOA_CAP_AC4_ASF, 0},
+        {OOA_CAP_AC4_ASF_MULTICHANNEL, OOA_AC4_ASF_MULTICHANNEL},
+        {OOA_CAP_AC4_ASF_SEVEN_CHANNELS, OOA_AC4_ASF_SEVEN_CHANNELS},
+        {OOA_CAP_AC4_DIRECT_OBJECTS, OOA_AC4_DIRECT_OBJECTS},
+        {OOA_CAP_AC4_OAMD, OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD}
+    };
     ooa_capability_info info = {.struct_size = sizeof(info)};
-    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
-    query.feature = OOA_CAP_AC4_ASF_MULTICHANNEL;
-    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
-    query.required_flags = OOA_AC4_ASF_MULTICHANNEL;
-    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
-    query.feature = OOA_CAP_AC4_ASF_SEVEN_CHANNELS;
-    query.required_flags = 0;
-    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
-    query.required_flags = OOA_AC4_ASF_SEVEN_CHANNELS;
-    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
-
     ooa_ac4_config config = {.struct_size = sizeof(config), .input_mode = OOA_BYTE_STREAM, .epoch = epoch};
-    if (!enabled) {
-        create(config, OOA_UNSUPPORTED);
-        config.required_flags = OOA_AC4_ASF_MULTICHANNEL;
-        create(config, OOA_UNSUPPORTED);
-        config.required_flags = OOA_AC4_ASF_SEVEN_CHANNELS;
-        create(config, OOA_UNSUPPORTED);
-        return 0;
+    for (unsigned i = 0; i < sizeof(profiles) / sizeof(*profiles); ++i) {
+        ooa_capability_query query = {.struct_size = sizeof(query), .feature = profiles[i].feature};
+        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+        if (profiles[i].flags) {
+            query.required_flags = profiles[i].flags;
+            CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+        }
+        if (!enabled) {
+            config.required_flags = profiles[i].flags;
+            create(config, OOA_UNSUPPORTED);
+        }
     }
+    if (!enabled) return 0;
     multichannel(config);
     seven_channels(config);
+    direct_objects(config);
     config.required_flags = OOA_AC4_ASF_MULTICHANNEL | 1u;
     create(config, OOA_UNSUPPORTED);
     config.required_flags = 0;

@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 单声道、立体声、5.0、5.1、7.0 和 7.1 ASF 解码、MPEG-H LC 频域立体声主节目解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 ASF 声道与直接对象信号解码、MPEG-H LC 频域立体声主节目解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -43,6 +43,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.61 | `ac4_asf` |
 | 1.62 | `ac4_asf_multichannel` |
 | 1.63 | `mpegh_fd`、`ac4_asf_seven_channels` |
+| 1.64 | `mpegh_fd_dependent`、`ac4_direct_objects`、`ac4_oamd` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -77,15 +78,17 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## AC-4 ASF 解码
 
-`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [Part 1 SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。读取器保留源声道布局。用 `library.capabilities()` 查询所需的能力键。
+`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, direct_objects=False, bind_oamd=False)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
 
-| 选项 | 最低 ABI | 能力键 | 接收的布局 |
+| 选项 | 最低 ABI | 能力键 | 接收的信号 |
 | --- | --- | --- | --- |
 | 默认 | 1.61 | `ac4_asf` | 单声道、立体声 |
 | `multichannel=True` | 1.62 | `ac4_asf_multichannel` | 默认布局及 5.0、5.1 |
 | `seven_channels=True` | 1.63 | `ac4_asf_seven_channels` | 上述布局及 7.0、7.1 |
+| `direct_objects=True` | 1.64 | `ac4_direct_objects` | 1、2、3 或 5 路直接动态对象 |
+| `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
 
-单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入布局超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
+单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与两个声道选项互斥，`bind_oamd=True` 要求同时启用 `direct_objects=True`。选项冲突会抛出 `ValueError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
 
 ```python
 with library.ac4_reader(multichannel=True) as reader:
@@ -105,7 +108,7 @@ def decode_samples(library, samples):
 
 `ooa.ac4.Ac4Block` 的 `pcm` 是 Python 自有的 float32 `array('f')`，重置或关闭读取器后仍可使用。数组长度为 `frames * channels`。PCM 保持增益处理前的合成电平。动态范围控制、对白增强和对象渲染另行处理。
 
-样本按 `block.speakers` 的顺序交错。`channel_mode` 标识源声道模式。ABI 1.61 和 1.62 中每种输出宽度只对应一个模式，由封装按声道数还原。ABI 1.63 直接提供模式，可区分同为 7.1 的三种扬声器排列。
+声道模式下，`block.object_count` 为 0，样本按 `block.speakers` 的顺序交错。`channel_mode` 标识源声道模式。ABI 1.61 和 1.62 中每种输出宽度只对应一个模式，由封装按声道数还原。ABI 1.63 直接提供模式，可区分同为 7.1 的三种扬声器排列。
 
 | `channel_mode` | 声道顺序 |
 | --- | --- |
@@ -118,22 +121,44 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
+直接对象模式接收 `bitstream_version=2`、`presentation_version=1` 的单个呈现，限一个动态对象组、一个全速本地音频子流，排除替代呈现与 LFE。此时 `block.channel_mode == 0xffffffff`、`block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的对象输出序号交错，序号仅用于索引信号。A-JOC 重构超出此模式的范围。
+
+启用 `bind_oamd` 后，读取器从单独的 OAMD 子流提取更新。当前支持显式时序与默认空间属性的点对象，区域约束、吸附和扩展数据超出此范围。`block.object_updates` 是由 `ooa.ac4.Ac4ObjectUpdate` 构成的不可变元组，按采样点、信号序号排序，关闭读取器后仍有效。已绑定的块即使本帧没有更新也保留 `block.oamd_bound == True`。默认只读 PCM 时该标志为 `False`，更新元组为空。
+
+```python
+with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:
+    for block in reader.decode(ooa.read_chunks("objects.ac4")):
+        for update in block.object_updates:
+            at = block.start_sample + update.sample_offset
+            print(at, update.signal_index, update.active, update.x, update.y, update.z)
+```
+
+每条更新的 `signal_index` 对应 `block.pcm[signal_index::block.channels]`。块内偏移 `sample_offset` 和过渡长度 `ramp_samples` 都按每路输出采样点计。`active` 为活动标志，`gain` 为线性增益，`priority` 为 0 到 1 的归一化优先级。`x` 从左到右、`y` 从前到后均取 0 到 1，`z` 从下到上取 −1 到 1。
+
+宿主从每路信号的首个更新时刻开始应用对象状态，保留到下一次更新，包括更新元组为空的区间。`preroll=N` 会跳过前 N 块及其更新。若要精确复现连续渲染，从节目起点或最近的序号 0 拼接点开始，以 `preroll=0` 处理更新，再按目标时刻裁切。中途的独立 AU 可以恢复信号解码，连续打断的增益过渡仍可能依赖更早的历史。
+
+用 `from ooa.ac4_scene import render_objects` 引入[点对象扬声器渲染](formats/ac4-scene.md)。对启用 OAMD 绑定的读取器，`render_objects(library, reader.decode(chunks), layout="5.1.4")` 逐 AU 返回 `RenderedBlock`。
+
+以下字段适用于两种信号模式。
+
 | 字段 | 含义 |
 | --- | --- |
-| `epoch`、`access_unit`、`start_sample` | 当前时间线标识、从零开始的 AU 序号和每声道起始采样点 |
+| `epoch`、`access_unit`、`start_sample` | 当前时间线标识、从零开始的 AU 序号和每路起始采样点 |
 | `source_byte_offset`、`source_bytes` | 该 AU 在输入字节序列里的起点和长度。同步帧计入帧头与 CRC，MP4 模式只累计传入的样本字节 |
-| `sample_rate`、`frames`、`channels` | 输出采样率、每声道采样点数和声道数 |
+| `sample_rate`、`frames`、`channels` | 输出采样率、每路采样点数和信号路数 |
 | `frame_rate_index`、`sequence_counter`、`independent` | 码流帧率索引、传输序号和独立帧标志 |
 | `lookahead_access_units` | 索引 13 为 0，索引 0–12 重采样需前瞻一个 AU。交付延后，采样时钟保持原位 |
-| `input_dialnorm_dbfs`、`drc_present`、`dialogue_present`、`emdf_payloads` | 此输出 AU 的对白参考电平、动态范围与对白增强数据标志、内嵌 EMDF 载荷数 |
+| `input_dialnorm_dbfs`、`drc_present`、`dialogue_present`、`emdf_payloads` | 此输出 AU 的对白参考电平、动态范围与对白增强数据标志、内嵌 EMDF 载荷数。直接对象模式的前两项来自呈现，后两项来自音频子流 |
 
 手动输入时，`push(data)` 返回 `(consumed, block)`。按 `consumed` 前移并重投剩余字节。同步帧尚未收齐或重采样器等待下一帧时，`block` 为 `None`。暂停 `decode()` 后改用手动输入，读取器会先处理当前分块的剩余字节。此时若 `push()` 交付缓冲中的块，`consumed` 为 0，再次提交同一份新输入即可。输入结束后反复调用 `finish()`，取出剩余块，直到返回 `ooa.END`。
 
-同一 epoch 的采样率、帧率索引和声道布局固定。码流错误会抛出 `ooa.Error`，`diagnostic` 记录阶段、字节位置与 AU 序号。出错、跳转或换流后，调用 `reset(epoch=…)` 清空缓冲和滤波历史，从独立帧重新开始。重置保留 `input_mode`、`multichannel` 和 `seven_channels`。省略 epoch 时按 uint64 递增，AU、字节和采样时钟从零计数。
+同一 epoch 的采样率、帧率索引及声道布局或对象路数固定。码流错误会抛出 `ooa.Error`，`diagnostic` 记录阶段、字节位置与 AU 序号。出错、跳转或换流后，调用 `reset(epoch=…)` 清空缓冲和滤波历史，从独立帧重新开始。重置保留输入模式与信号选项。省略 epoch 时按 uint64 递增，AU、字节和采样时钟从零计数。
 
 ## MPEG-H LC 立体声主节目
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None)` 创建 `ooa.mpegh.MpeghReader`，需要 ABI 1.63。旧库或关闭此模块的构建中，`library.capabilities()["mpegh_fd"]` 返回 `False`，创建时抛出 `ooa.CapabilityError`。读取器支持 LC Level 1–4 的部分频域工具，限 48 kHz、单个立体声对的独立长正弦窗帧，每帧 1,024 点。输出仅含主节目双声道 PCM。对象和 HOA 渲染、交互控制及提示音混合超出此入口的范围。
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None)` 创建 `ooa.mpegh.MpeghReader`，最低要求 ABI 1.63。旧库或关闭此模块的构建中，`library.capabilities()["mpegh_fd"]` 返回 `False`，创建时抛出 `ooa.CapabilityError`。读取器支持 LC Level 1–4 的部分频域工具，限 48 kHz、单个立体声对、长正弦窗，每帧 1,024 点。输出仅含主节目双声道 PCM。对象和 HOA 渲染、交互控制及提示音混合超出此入口的范围。
+
+ABI 1.63 接收独立帧。ABI 1.64 的 `library.capabilities()["mpegh_fd_dependent"]` 为 `True` 时，同一读取器还可以连续解码相依帧。每个 epoch 从独立帧开始，首帧为相依帧时抛出 `ooa.Error`（`unsupported`），即使两路算术编码均声明复位也需要前一帧的重叠样本。MHAS 整帧裁剪只移除输出，该帧仍更新算术上下文与重叠历史。
 
 默认模式接收任意分块的 [MHAS](formats/mpegh.md) 字节，配置随码流提供。对于 [MP4 的单流轨道](formats/mpegh-mp4.md)，由宿主解封装并按编码顺序提交样本。`mhm1` 样本保留 MHAS 包头，沿用默认模式。容器编辑与媒体时钟换算由宿主完成。
 
@@ -162,11 +187,11 @@ def decode_mha1(library, raw_config, samples, skip_aus=0):
 | `trim_start`、`trim_end` | 本帧头尾各已裁去的每声道采样点数。整帧裁去时仍交付空数组，下一帧沿用当前 `start_sample` |
 | `preroll_count` | 首帧内嵌的 AudioPreRoll 前置 AU 数，取 0 或 1。前置 AU 参与重叠相加，输出时钟从首个外层 AU 开始 |
 
-`decode(chunks, preroll=N)` 自动处理分块并读到结束。参数 `preroll` 按外层 AU 计数，保留 `access_unit >= N` 的块，维持原采样时钟。跳转到中间帧时可从前一独立 AU 开始输入并设置 `preroll=1`，用该帧恢复重叠历史。内嵌 AudioPreRoll 由解码器自动处理。
+`decode(chunks, preroll=N)` 自动处理分块并读到结束。参数 `preroll` 按外层 AU 计数，保留 `access_unit >= N` 的块，维持原采样时钟。跳转时从目标之前的独立 AU 开始，连续提交到目标帧，用 `preroll` 跳过目标之前的全部 AU。例如，从独立帧开始，随后两帧相依，要从第二个相依帧交付 PCM 时设置 `preroll=2`。内嵌 AudioPreRoll 由解码器自动处理。
 
 手动调用 `push(data)` 返回 `(consumed, block)`。一次最多消费一个 MHAS 包或裸帧。配置包、控制包和未收齐的包会返回 `block=None`，仍需按 `consumed` 前移并重投后缀。从暂停的 `decode()` 切换到手动输入时，读取器会先交付当前分块中的剩余块，此时 `consumed` 为 0。输入结束后调用 `finish()`，取完剩余块，直到返回 `ooa.END`。
 
-遇到码流错误时，异常的 `diagnostic` 属性与 `reader.diagnostic()` 给出阶段、epoch、字节偏移、外层 AU 序号和采样点。出错或跳转后调用 `reset(epoch=…)`，清空缓冲和重叠历史，字节、AU 和采样时钟归零。省略 epoch 时按 uint64 递增。MHAS 需重新输入配置包，裸帧模式沿用创建时的 `raw_config`。
+遇到码流错误时，异常的 `diagnostic` 属性与 `reader.diagnostic()` 给出阶段、epoch、字节偏移、外层 AU 序号和采样点。出错或跳转后调用 `reset(epoch=…)`，清空缓冲、算术上下文和重叠历史，字节、AU 和采样时钟归零。省略 epoch 时按 uint64 递增。MHAS 需重新输入配置包，裸帧模式沿用创建时的 `raw_config`。
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 
@@ -1271,7 +1296,9 @@ with library.decoder(intent="scene", native=True) as decoder:
 
 [AC-4 多声道测试](../tests/ac4_surround_host.py)核对各模式的声道顺序、PCM 和重采样尾帧，覆盖同为 8 声道时后方与宽声道布局的切换。
 
-[MPEG-H 宿主测试](../tests/mpegh_host.py)用自写双频信号逐点对照正弦窗 IMDCT 和重叠相加，覆盖逐字节 MHAS、整帧裁剪后的历史、裸帧、内嵌预卷、跳转和异常恢复。使用 `--disabled` 检查旧库或关闭此项的构建。
+[AC-4 对象测试](../tests/ac4_objects_host.py)核对直接对象信号的排列、PCM、读取器选项与 OAMD 更新。
+
+[MPEG-H 宿主测试](../tests/mpegh_host.py)用自写双频信号与[相依帧频谱](../tests/fixtures/mpegh_history.py)逐点对照正弦窗 IMDCT 和重叠相加，覆盖逐字节 MHAS、整帧裁剪后的历史、裸帧、内嵌预卷、跳转和异常恢复。使用 `--disabled` 检查旧库或关闭此项的构建。
 
 [安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。完整场景用 `c_api_room.ec3` 检验：`inspect` 意图的元素、更新与来源和 CLI `inspect` 逐帧相同，原生 OAMD 渲染（缺省与 `ooa-room-v1`）的 5.1.4 输出与 CLI `render` 写出的 WAVE 逐位相同。给出 `OOA_ADM_FIXTURE_DIR`（`ooa_adm_c_api_fixture` 写入的目录）时另测 ADM 读取：节目、长度、TrackUID、CHNA 行与对象路径；PCM 与 DirectSpeakers 字段；运动的精确分数时刻；seek、position、关闭后的帧与元数据；路径、bytes、memoryview 与文件对象读出相同的帧，文件对象不被关闭；节目缺席、XML 损坏与文件读取异常的诊断；同一 ADM 帧的 Python 副本（经 `frame_create` 重建）与原生帧渲染结果逐位相同，高度床各扬声器只在自己的输出声道出现，渲染器 epoch 不符时拒绝、reset 后恢复。
 

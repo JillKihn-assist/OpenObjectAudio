@@ -1,0 +1,66 @@
+# AC-4 直接对象的扬声器渲染
+
+[`ooa.ac4_scene.render_objects`](../../python/ooa/ac4_scene.py) 把已绑定的 AC-4 房间点对象送入 libooa 的 Cartesian 场景渲染器。Python 负责划分时间区间和衔接对象状态，C++ 负责声像计算、扬声器增益插值与 PCM 混合。此路径在宿主工作线程上分配内存，适用于离线处理和预渲染。
+
+## 使用
+
+使用 ABI 1.64 或更高版本，并确认 `library.capabilities()["ac4_oamd"]` 与 `library.can_render_adm_allocentric()` 均为真。下例计算一段 AC-4 同步帧文件在 5.1.4 布局上各路的峰值。
+
+```python
+import ooa
+from ooa.ac4_scene import render_objects
+
+
+def peaks(library, path):
+    result = [0.0] * 10
+    with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:
+        blocks = reader.decode(ooa.read_chunks(path))
+        for audio in render_objects(library, blocks, layout="5.1.4"):
+            for i, plane in enumerate(audio.planes):
+                result[i] = max(result[i], max(map(abs, plane)))
+    return result
+```
+
+每个输入 AU 对应一个 `RenderedBlock`，保留每路起点和样本数。输出为自有的 float32 平面，渲染延迟和尾长均为零。解码器的重采样前瞻仍见 [AC-4 解码](ac4.md)。提前停止迭代时，可调用生成器的 `close()` 释放渲染器。
+
+可选布局为 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4` 和 `9.1.6`。输出顺序沿用对应的 [场景渲染器](../PYTHON.md)。例如 5.1.4 依次为左、右、中、LFE、左环绕、右环绕、左前上、右前上、左后上、右后上。直接点对象只送到全频扬声器，LFE 平面静音。
+
+## 坐标与增益
+
+[ETSI TS 103 190-2 V1.3.1 §6.3.9.8.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=191) 规定了房间坐标。OOA 将左右、前后两轴以房间中心为原点展开到 ADM 扬声器立方体，保留有符号的高度。
+
+| AC-4 房间坐标 | ADM Cartesian |
+| --- | --- |
+| 左墙 0，右墙 1 | `X = 2x − 1` |
+| 前墙 0，后墙 1 | `Y = 1 − 2y` |
+| 地面 −1，主平面 0，天花板 1 | `Z = z` |
+
+目标向量为 `T = gain × P(X,Y,Z)`，其中 `gain` 是读取器给出的线性幅度，停用对象的目标向量为零。`P` 由 [libooa 的 allocentric 点声像算法](../rendering.md#adm-cartesian-坐标)计算，依据 [ITU-R BS.2127-1 §7.3.10、§11.2](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I)。现有布局的最低层为主平面，负高度落到该层。多个对象对同一扬声器的贡献按幅度相加，输出可超过满刻度。
+
+## 样本时钟与打断
+
+[§6.3.9.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=185) 给出更新时间和过渡长度。对每个 `signal_index`，取 `B = block.start_sample + sample_offset`、`D = ramp_samples`。OOA 采用以下逐扬声器插值约定，`A` 表示前一采样点 `B − 1` 的增益向量。
+
+```text
+n ≥ B
+u(n) = min(1, (n − B + 1) / (D + 1))
+G(n) = (1 − u(n)) A + u(n) T
+```
+
+零长更新在 B 生效。其余更新在 B 开始，在 B + D 到达目标。更新间隔跨越 AU 时继续原渐变，到达目标后保持。新更新提前到达时，先求出上一采样点已达到的扬声器增益向量，再从该向量向新目标过渡。
+
+渲染分两步。首先，`adm_cartesian="allocentric"` 的场景渲染器在独立时间线上为每条更新渲染一个单位样本，读出目标扬声器增益向量。随后，另一台场景渲染器按目标扬声器的实际方向，用 DirectSpeakers 增益渐变把 AC-4 对象 PCM 混入输出。每个对象的历史仅含两个增益向量及其起止时刻。连续打断保持同样的状态规模。
+
+一次迭代使用采样时刻连续、epoch、采样率和对象数固定的已绑定块。纯信号块或时间线中断触发 `ValueError`。每次开始迭代和序号 0 的拼接点都从静音起步，首条更新前保留静音时长。普通独立帧以及序号 1020 回绕到 1 时延续历史。
+
+### 跳转与连续性
+
+独立 AU 可重新启动信号解码。若要逐样本重现连续渲染，从节目起点或最近的序号 0 拼接点开始，使用 `preroll=0` 让渲染器消费全部预卷更新，再按目标时刻裁切扬声器输出。仅在能确认各对象的旧过渡均已收敛、解码与重采样历史也已恢复时，才可改用更晚的起点。
+
+连续打断会把上一次的增益带进下一次过渡。例如每秒 120 帧、每次更新采用 2,048 点斜坡，反复激活同一目标后，早期状态的影响仍可能超过 3,200 点。单次过渡的最大时长无法确定整个节目的预卷长度。
+
+## 证据与范围
+
+[自写同步帧测试](../../tests/ac4_scene.py)从编码频谱和独立 OAMD 子流开始，在九种布局上逐平面、逐样本核对角点、等功率分配和对象电平。30000/1001 fps 的不等长 AU 覆盖跨帧渐变、连续打断、停用和中途开始时的静音前缀。120 fps 的 40 个 AU 连续切换 280 个位置，每次指定 2048 点渐变，使用独立的三轴等功率公式和逐点递推核对 5.1.4 的十路 PCM。
+
+本路径限于[读取器支持的直接编码动态点对象](../PYTHON.md)。对象优先级仅供宿主读取。A-JOC、床与 ISF、双耳输出、对白增强、响度归一化和 DRC 均在此路径范围之外。房间映射与过渡曲线是 OOA 自有约定，商业渲染器等价性仍待独立参考验证。

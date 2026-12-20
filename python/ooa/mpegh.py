@@ -50,7 +50,11 @@ def _copy(block: Block) -> MpeghBlock:
 
 
 class MpeghReader(_PcmReader[MpeghBlock]):
-    """Supply MHAS chunks, or pass the raw MPEG-H config and one bare mha1 AU per push."""
+    """Supply MHAS chunks, or pass the raw MPEG-H config and one bare mha1 AU per push.
+
+    Start each epoch with an independent AU. Libraries with mpegh_fd_dependent
+    retain decoding history across AUs, including those fully trimmed in MHAS.
+    """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  raw_config: bytes | bytearray | memoryview | None = None):

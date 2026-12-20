@@ -13,9 +13,21 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 ```
 
 - [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4，参考布局为 CICP 2，唯一声道组可继承布局或显式指定 CICP 2。配置包含一个声道对，可在其前声明 AudioPreRoll。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
-- [频域声道对](../../src/mpegh/cpe.cpp)每帧独立，1,024 点，共用长正弦窗。支持左右独立频带数、全带和逐带 M/S。比例因子、量化系数和预卷范围见下文。当前范围以外的相依帧、短窗、TNS、预测立体声、接收端延迟补偿、场景交互、对象与 HOA 均单独报告。
-- 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍与其后半窗叠加。随机进入时应提交前一帧恢复历史，或从带初始预卷的正确入口解码。`--preroll N` 在编码时间轴丢弃前 N 个主 AU 的输出。内嵌预卷只计入 `embedded_preroll_units`。
+- [频域声道对](../../src/mpegh/cpe.cpp)每帧 1,024 点，共用长正弦窗。支持左右独立频带数、全带和逐带 M/S。比例因子、量化系数和预卷范围见下文。当前范围以外的短窗、TNS、预测立体声、接收端延迟补偿、场景交互、对象与 HOA 均单独报告。
+- 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍与其后半窗叠加。随机进入时从带预卷的独立帧或更早的独立帧开始。`--preroll N` 在编码时间轴丢弃前 N 个主 AU 的输出。内嵌预卷只计入 `embedded_preroll_units`。
 - 默认 `coded` 按编码顺序输出。`--timeline movie` 校验每帧的累计时刻，按照编辑表播放，替代手动预卷。报告 `frames` 为每路输出长度，`access_units` 为贡献样本的主 AU 数。同一段重复使用只解码一次。
+
+## 相依帧与随机进入
+
+ABI 1.64 的 `OOA_CAP_MPEGH_FD_DEPENDENT` 覆盖长窗算术历史。按 [ISO/IEC 23003-3 勘误 §7.4.3](https://cdn.standards.iteh.ai/samples/61751/ab49709a17b047bd9dd6ee41f7e03d05/ISO-IEC-23003-3-2012-Cor-1-2012.pdf#page=8)记录每路上一窗的量化系数对。独立入口清空两路概率上下文。后续相依帧的每路 `arith_reset_flag` 单独生效。频带上界之外和提前结束后的系数对按零系数处理。相依帧启用 FDP 时超出当前范围。
+
+首帧缺少历史时仅接收独立 AU。重复传输相同配置保留上下文。每个[即时播放帧](https://www.iis.fraunhofer.de/content/dam/iis/en/doc/ame/Conference-Paper/BleidtR-IEEE-2017-Development-of-MPEG-H-TV-Audio-System-for-ATSC-3-0.pdf#page=20)可含一个独立前置帧。连续播放保持在播尾窗，冷启动从内嵌帧初始化尾窗。两种情况均按外层时间计数。相同配置、关闭交叉淡化且外层独立时支持后续即时播放帧。命令行分别报告 `dependent_access_units` 和 `embedded_preroll_units`。
+
+[原生对照](../../tools/verify_mpegh_history.py)使用[自写信号](../../tests/fixtures/mpegh_history.py)与 FFmpeg 9.1 USAC 共享语法投影，逐声道核对连续输出。投影由向量的已知字段位置生成，完整 MPEG-H 码流在第三方产品的解码结果另行验证。
+
+```sh
+python3 -B tools/verify_mpegh_history.py --streams build/ooa_streams
+```
 
 ## 独立验证器
 

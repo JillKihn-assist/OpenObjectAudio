@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 63u
+#define OOA_ABI_MINOR 64u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -237,7 +237,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_TRUEHD_DECODE, OOA_CAP_TRUEHD_RENDER, OOA_CAP_TRUEHD_ISF, OOA_CAP_TRUEHD_BINAURAL,
        OOA_CAP_DTS_DECODE, OOA_CAP_DTS_FIXED_HEIGHTS, OOA_CAP_DTS_UHD_OBJECTS,
        OOA_CAP_AC4_ASF, OOA_CAP_AC4_ASF_MULTICHANNEL, OOA_CAP_MPEGH_FD,
-       OOA_CAP_AC4_ASF_SEVEN_CHANNELS };
+       OOA_CAP_AC4_ASF_SEVEN_CHANNELS, OOA_CAP_MPEGH_FD_DEPENDENT, OOA_CAP_AC4_DIRECT_OBJECTS,
+       OOA_CAP_AC4_OAMD };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1679,14 +1680,28 @@ enum {
     OOA_AC4_ASF_MULTICHANNEL = 2u,
     /* ABI 1.63. Query OOA_CAP_AC4_ASF_SEVEN_CHANNELS for modes 5-10.
        Implies MULTICHANNEL. Supply an output prefix through channel_mode. */
-    OOA_AC4_ASF_SEVEN_CHANNELS = 4u
+    OOA_AC4_ASF_SEVEN_CHANNELS = 4u,
+    /* ABI 1.64. Query OOA_CAP_AC4_DIRECT_OBJECTS. For raw signals use alone with
+       a block through channel_mode. Object signals are not a speaker bed. */
+    OOA_AC4_DIRECT_OBJECTS = 8u,
+    /* Query OOA_CAP_AC4_OAMD. Combine only with DIRECT_OBJECTS and
+       supply a block through object_updates. */
+    OOA_AC4_BIND_OAMD = 16u
 };
+#define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
     uint64_t epoch;
 } ooa_ac4_config;
-/* The reader owns pcm until its next push, finish, reset or destroy.
-   frames counts samples per channel. Interleaved channel order:
+/* ABI 1.64. Each update addresses one zero-based interleaved signal.
+   PCM offsets are relative to this block. Positions are room coordinates
+   from left to right, front to back and down to up. Gain is linear. */
+typedef struct {
+    uint32_t signal_index, sample_offset, ramp_samples, active;
+    double gain, priority, x, y, z;
+} ooa_ac4_object_update;
+/* The reader owns pcm and object_updates until its next push, finish,
+   reset or destroy. frames counts samples per channel. Interleaved channel order:
    1: C. 2: L,R. 5: L,R,C,Ls,Rs. 6: L,R,C,Ls,Rs,LFE.
    start_sample and access_unit count from zero after create/reset.
    source_byte_offset counts input bytes, excluding any container headers.
@@ -1704,8 +1719,15 @@ typedef struct {
     /* ABI 1.63. Preserve the ABI 1.62 tail padding on 64-bit targets.
        Modes 0,1,3,4 denote mono, stereo, 5.0 and 5.1. Modes 5-10 use
        L,R,C,Ls,Rs then Lb,Rb (5/6), Lw,Rw (7/8) or Tfl,Tfr (9/10).
-       Even modes in this range append LFE as the eighth channel. */
+       Even modes in this range append LFE as the eighth channel.
+       OOA_AC4_OBJECT_SIGNALS (1.64): channels counts interleaved
+       direct object signals, in source order, without a speaker map. */
     uint32_t reserved_after_emdf, channel_mode;
+    /* ABI 1.64. Preserve 1.63 tail padding. Updates are in time order
+       then signal order. With BIND_OAMD, retain previous values until
+       the next update, including in a block without new updates. */
+    uint32_t reserved_after_channel_mode, object_update_count;
+    const ooa_ac4_object_update* object_updates;
 } ooa_ac4_block;
 
 /* ABI 1.63. Optional MPEG-H LC frequency-domain stereo reader.
@@ -1713,6 +1735,9 @@ typedef struct {
    OOA_ACCESS_UNIT takes one bare mha1 frame per push. Supply the raw
    MPEG-H configuration payload at create time, excluding box headers
    and the configuration record wrapper. The reader retains its own copy.
+   OOA_CAP_MPEGH_FD_DEPENDENT (1.64) permits dependent frames after an
+   independent AU. Preserve all intervening AUs, including fully trimmed
+   ones. Decode from an independent entry point to restore state on seek.
    Set required_flags to zero for both creation and capability queries. */
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {

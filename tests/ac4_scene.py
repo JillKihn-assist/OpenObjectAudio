@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Self-authored AC-4 sync frames to loudspeaker PCM via the installed Python API."""
+import math
+import sys
+import unittest
+
+from ac4_mp4 import bits
+from ac4_objects_cli import check_pcm, frame
+
+
+# Room grid coordinates. A fourth field selects an explicit gain code.
+LEFT = (0, 0, -15)
+REAR_RIGHT = (62, 62, 0)
+UP_LEFT = (0, 0, 15)
+UP_REAR_RIGHT = (62, 62, 15)
+CENTRE = (31, 0, 0, 20)  # -6 dB
+SIDE = (0, 31, 0, 12)  # +3 dB
+
+
+def metadata(*events, independent=True):
+    """Explicit timing, followed by full positions in object-major order."""
+    if not events:
+        return bits([(0b010000, 6)])
+    offset = events[0][0] % 32
+    fields = [(0b0111, 4), (offset, 5), (len(events), 3)]
+    for sample, duration, _ in events:
+        fields += [(sample // 32, 6), (3, 2)]
+        fields += [(31, 5)] if duration == 2048 else [(0, 1), (duration, 11)]
+    for i in range(len(events[0][2])):
+        for b, (_, _, points) in enumerate(events):
+            point = points[i]
+            if point is None:
+                fields += [(0b10, 2)]  # Inactive.
+                continue
+            initial = independent and b == 0
+            fields += [(0, 1 if initial else 2)]
+            fields += [(1, 1)] if len(point) == 3 else [(0, 3), (point[3], 6)]
+            if not initial:
+                fields += [(0, 3)]  # New rendering data, absolute position.
+            x, y, z = point[:3]
+            fields += [(x, 6), (y, 6), (int(z > 0), 1), (abs(z), 4), (0b110, 3)]
+    return bits(fields)
+
+
+def decode(*packets):
+    stream = b"".join(packets)
+    with library.ac4_reader(direct_objects=True, bind_oamd=True, epoch=9) as reader:
+        return list(reader.decode(stream[i:i+7] for i in range(0, len(stream), 7)))
+
+
+class Ac4Scene(unittest.TestCase):
+    def test_object_assignment_and_levels(self):
+        packet = frame(5, 0, oamd=metadata((0, 0, (LEFT, REAR_RIGHT, UP_LEFT, CENTRE, SIDE))))
+        block, = decode(packet)
+        check_pcm(self, 5, 13, block.pcm)
+        # Derive corner routes and equal-power midpoints directly in bus order.
+        half = math.sqrt(.5)
+        for layout, width, rear, top, side in (
+                ("2.0", 2, 1, 0, {0: 1}),
+                ("5.1", 6, 5, 0, {0: half, 4: half}),
+                ("5.1.2", 8, 5, 6, {0: half, 4: half}),
+                ("5.1.2-top-front", 8, 5, 6, {0: half, 4: half}),
+                ("5.1.4", 10, 5, 6, {0: half, 4: half}),
+                ("7.1", 8, 7, 0, {4: 1}),
+                ("7.1.2", 10, 7, 8, {4: 1}),
+                ("7.1.4", 12, 7, 8, {4: 1}),
+                ("9.1.6", 16, 7, 10, {4: 1})):
+            with self.subTest(layout=layout):
+                rendered, = render_objects(library, [block], layout=layout)
+                self.assertEqual((rendered.start_sample, rendered.sample_count, len(rendered.planes)),
+                                 (0, block.frames, width))
+                self.assertIsNone(rendered.native_profile)
+                centre = {0: half, 1: half} if width == 2 else {2: 1}
+                routes = ({0: 1}, {rear: 1}, {top: 1}, centre, side)
+                levels = (1, 1, 1, 10**(-6/20), 10**(3/20))
+                for channel, plane in enumerate(rendered.planes):
+                    sends = [(j, r[channel]*levels[j]) for j, r in enumerate(routes) if channel in r]
+                    for i, sample in enumerate(plane):
+                        expected = sum(block.pcm[5*i+j]*scale for j, scale in sends)
+                        self.assertAlmostEqual(sample, expected, delta=1e-8)
+
+    def test_fractional_clock_and_interrupted_ramps(self):
+        # The second AU's final sample starts a ramp that crosses the entire
+        # third AU. Two successive changes interrupt it in the fourth AU.
+        def dependent(*events):
+            return metadata(*events, independent=False)
+
+        updates = (metadata((95, 64, [LEFT])), dependent((1601, 2048, [UP_REAR_RIGHT])),
+                   dependent(), dependent((64, 512, [CENTRE]), (256, 128, [REAR_RIGHT])),
+                   dependent(), dependent((33, 32, [None])))
+        blocks = decode(*(frame(1, i, index=3, independent=i == 0, oamd=md) for i, md in enumerate(updates)))
+        outputs = list(render_objects(library, blocks, layout="5.1.4"))
+        self.assertEqual([o.start_sample for o in outputs], [0, 1601, 3203, 4804, 6406, 8008])
+
+        def transition(at, duration, sample):
+            return min(1, max(0, (sample - at + 1) / (duration + 1)))
+
+        for block, output in zip(blocks, outputs):
+            self.assertEqual((block.frames, output.delay_samples, output.filter_tail),
+                             (output.sample_count, 0, False))
+            for i, source in enumerate(block.pcm):
+                t = block.start_sample + i
+                a = transition(95, 64, t)
+                b = transition(3202, 2048, min(t, 4867))
+                c = transition(4868, 512, min(t, 5059))
+                d = transition(5060, 128, t)
+                mute = transition(8041, 32, t)
+                gains = {0: a*(1-b)*(1-c)*(1-d), 9: b*(1-c)*(1-d),
+                         2: 10**(-6/20)*c*(1-d), 5: d*(1-mute)}
+                for ch, plane in enumerate(output.planes):
+                    self.assertAlmostEqual(plane[i], source*gains.get(ch, 0), delta=2e-9,
+                                           msg=f"sample {t}, channel {ch}")
+
+        # Entering midstream without the earlier OAMD cannot infer a position.
+        gap, resumed = render_objects(library, blocks[2:4], layout="5.1.4")
+        self.assertTrue(all(not any(p) for p in gap.planes))
+        self.assertTrue(all(not any(p[:64]) for p in resumed.planes))
+        self.assertTrue(any(resumed.planes[2][64:]))
+
+    def test_continuous_interruptions(self):
+        # 120 fps, 400 samples per AU. Each maximum-length ramp is cut
+        # short by the next of 280 distinct positions, seven per AU.
+        packets, vectors = [], {}
+        for seq in range(40):
+            events = []
+            for j in range(7):
+                k = 7*seq + j
+                x, y, z = (17*k) % 63, (5*k) % 61, (7*k) % 16
+                events.append((32*j, 2048, [(x, y, z)]))
+                # Independent equal-power splits for the rows of 5.1.4.
+                lr = math.pi * x / 124
+                left, right = math.cos(lr), math.sin(lr)
+                front, rear = math.cos(math.pi*y/124), math.sin(math.pi*y/124)
+                low, high = math.cos(math.pi*z/30), math.sin(math.pi*z/30)
+                side = math.sin(math.pi * abs(x-31) / 62)
+                centre = math.cos(math.pi * abs(x-31) / 62)
+                vectors[400*seq + 32*j] = (
+                    low*front*side if x < 31 else 0, low*front*side if x > 31 else 0,
+                    low*front*centre, 0, low*rear*left, low*rear*right,
+                    high*front*left, high*front*right, high*rear*left, high*rear*right)
+            packets.append(frame(1, seq, index=12, oamd=metadata(*events)))
+        blocks = decode(*packets)
+        outputs = list(render_objects(library, blocks, layout="5.1.4"))
+        self.assertEqual(sum(o.sample_count for o in outputs), 16000)
+        gains = [0.] * 10
+        for block, output in zip(blocks, outputs):
+            for i, sample in enumerate(block.pcm):
+                t = block.start_sample + i
+                if t in vectors:
+                    target, end = vectors[t], t + 2048
+                for ch, final in enumerate(target):
+                    gains[ch] += (final - gains[ch]) / (end - t + 1)
+                    self.assertAlmostEqual(output.planes[ch][i], gains[ch]*sample, delta=3e-9)
+
+    def test_splice_and_wrap(self):
+        first = frame(1, 1020, rate=44100, oamd=metadata((0, 0, [LEFT])))
+        current = metadata((128, 0, [REAR_RIGHT]))
+        blocks = decode(first, frame(1, 1, rate=44100, oamd=current), frame(1, 0, rate=44100, oamd=current))
+        _, wrap, splice = render_objects(library, blocks, layout="2.0")
+        self.assertEqual(wrap.planes[0][:128], blocks[1].pcm[:128])
+        self.assertTrue(all(not any(p[:128]) for p in splice.planes))
+        for block, output in zip(blocks[1:], (wrap, splice)):
+            self.assertFalse(any(output.planes[0][128:]))
+            self.assertEqual(output.planes[1][128:], block.pcm[128:])
+
+    def test_unbound_and_discontinuous_input(self):
+        with library.ac4_reader(direct_objects=True) as reader:
+            with self.assertRaises(ValueError):
+                list(render_objects(library, reader.decode([frame(1, 0)]), layout="2.0"))
+        blocks = decode(frame(1, 0), frame(1, 1), frame(1, 2))
+        with self.assertRaises(ValueError):
+            list(render_objects(library, blocks[::2], layout="2.0"))
+        with self.assertRaises(ValueError):
+            list(render_objects(library, blocks, layout="binaural"))
+
+
+if __name__ == "__main__":
+    from python_wrapper_tests import preload_sanitizer
+    preload_sanitizer(sys.argv[1])
+    sys.path.insert(0, sys.argv[2])
+    import ooa
+    from ooa.ac4_scene import render_objects
+    library = ooa.Library(sys.argv[1])
+    unittest.main(argv=sys.argv[:1])

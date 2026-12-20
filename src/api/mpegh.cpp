@@ -87,7 +87,7 @@ ooa_status next(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& u
         block.pcm = result.pcm.empty() ? nullptr : result.pcm.data();
         block.source_bytes = length;
         block.label = info.packet.label;
-        block.independent = 1;
+        block.independent = result.independent;
         block.preroll_count = result.preroll_count;
         block.trim_start = result.trim_start;
         block.trim_end = result.trim_end;
