@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/ooa.h>
 #include <ooa/oamd_renderer.hpp>
+#include "../src/backends/ffmpeg_eac3_decoder.hpp"
 #include "fixtures/ffmpeg/dependent_frame.hpp"
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <vector>
@@ -199,11 +203,9 @@ Bytes metadata(unsigned slots, unsigned programme, unsigned width, const Bytes& 
     return body.bytes;
 }
 
-// Six blocks of 5.0, plus the dependent pair required by each seven-column
-// downmix. Metadata belongs to the final syncframe of the selected programme.
-Bytes scene_unit(const Bytes& native, unsigned sequence, unsigned config = 0, unsigned rows = 2,
-                 bool lfe2 = false) {
-    const bool seven = config == 1 || config == 2 || config == 4;
+bool seven_columns(unsigned config) { return config == 1 || config == 2 || config == 4; }
+
+Bytes scene_emdf(const Bytes& native, unsigned sequence, unsigned config, unsigned rows) {
     Bits joc;
     joc.put(config, 3);
     joc.put(rows - 1, 6);
@@ -215,13 +217,23 @@ Bytes scene_unit(const Bytes& native, unsigned sequence, unsigned config = 0, un
     for (unsigned i = 0; i < rows; ++i) {
         joc.put(0, i);  // zero differences before the selected column
         joc.put(3, 2);  // coarse symbol +1 on this row's column
-        joc.put(0, (seven ? 7 : 5) - i - 1);
+        joc.put(0, (seven_columns(config) ? 7 : 5) - i - 1);
     }
-    const auto emdf = container(11, native, {}, {}, joc.bytes);
+    return container(11, native, {}, {}, joc.bytes);
+}
+
+enum class Lfe { none, primary, second };
+
+// Six blocks of 5.0 or 5.1, plus the dependent pair required by each seven-column
+// downmix. Metadata belongs to the final syncframe of the selected programme.
+Bytes scene_unit(const Bytes& native, unsigned sequence, unsigned config = 0, unsigned rows = 2,
+                 Lfe lfe = Lfe::none) {
+    const auto emdf = scene_emdf(native, sequence, config, rows);
     const std::array<std::optional<uint8_t>, 5> later{};
     const eac3_fixture::ChannelCoding coding{.later_dynrng = later, .dither_only = true};
-    auto unit = eac3_fixture::channel_frame(7, false, 0, false, {}, {}, coding);
-    if (seven || lfe2) {
+    auto unit = eac3_fixture::channel_frame(7, lfe == Lfe::primary, 0, false, {}, {}, coding);
+    const bool lfe2 = lfe == Lfe::second;
+    if (seven_columns(config) || lfe2) {
         const auto map = lfe2 ? 0x0002 : config == 1 ? 0x0200 : 0x0010;
         auto dep = eac3_fixture::channel_frame(lfe2 ? 1 : 2, false, 0, true, map, {}, coding);
         eac3_fixture::put_auxiliary_data(dep, emdf);
@@ -232,20 +244,22 @@ Bytes scene_unit(const Bytes& native, unsigned sequence, unsigned config = 0, un
     return unit;
 }
 
-void push_scene(const ooa_api_v1& a, ooa_decoder* d, const Bytes& bytes) {
+void push_scene(const ooa_api_v1& a, ooa_decoder* d, const Bytes& bytes, uint64_t epoch = 0) {
     ooa_input input{sizeof(input)};
     input.bytes = bytes.data();
     input.byte_count = bytes.size();
+    input.epoch = epoch;
     uint64_t used{};
     CHECK(a.decoder_push(d, &input, &used) == OOA_OK && used == bytes.size());
 }
 
-ooa_frame* first_scene(const ooa_api_v1& a, ooa_decoder* d, const Bytes& bytes, ooa_stream_config& config) {
-    push_scene(a, d, bytes);
+ooa_frame* first_scene(const ooa_api_v1& a, ooa_decoder* d, const Bytes& bytes, ooa_stream_config& config,
+                       uint64_t epoch = 0) {
+    push_scene(a, d, bytes, epoch);
     ooa_frame* frame{};
     CHECK(a.decoder_receive(d, &frame) == OOA_CONFIG_CHANGED && !frame);
     CHECK(a.decoder_pending_config(d, &config) == OOA_OK && config.profile == OOA_OAMD_PROFILE);
-    CHECK(a.decoder_accept_config(d, config.config_id, 0) == OOA_OK);
+    CHECK(a.decoder_accept_config(d, config.config_id, epoch) == OOA_OK);
     CHECK(a.decoder_receive(d, &frame) == OOA_OK && frame);
     return frame;
 }
@@ -289,6 +303,25 @@ void render_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
     ooa_capability_info cap{sizeof(cap)};
     CHECK(a.query_capability(&query, &cap) == OOA_OK);
     if (!cap.supported) return;
+
+    // Stereo in R/L order qualifies. Change geometry and identity separately.
+    ooa_speaker speakers[]{{sizeof(ooa_speaker), OOA_FRONT_RIGHT, 0, 1, -30, 0, 1},
+                           {sizeof(ooa_speaker), OOA_FRONT_LEFT, 0, 1, 30, 0, 1}};
+    ooa_render_config custom{sizeof(custom)};
+    custom.profile = OOA_OAMD_PROFILE;
+    custom.sample_rate = 48000;
+    custom.layout = OOA_LAYOUT_CUSTOM;
+    custom.speakers = {speakers, 2, sizeof(ooa_speaker)};
+    ooa_renderer* reversed{};
+    CHECK(a.renderer_create(&custom, &reversed) == OOA_OK);
+    ooa_speaker_view first{sizeof(first)};
+    CHECK(a.renderer_speaker(reversed, 0, &first) == OOA_OK && first.speaker.role == OOA_FRONT_RIGHT);
+    a.renderer_destroy(reversed);
+    speakers[0].azimuth = -45;
+    CHECK(a.renderer_create(&custom, &reversed) == OOA_UNSUPPORTED && !reversed);
+    speakers[0].azimuth = -30;
+    speakers[0].role = OOA_SIDE_RIGHT;
+    CHECK(a.renderer_create(&custom, &reversed) == OOA_UNSUPPORTED && !reversed);
 
     using Error = ooa::OamdRenderError;
     const auto reject = [&](unsigned layout, const Bytes& trim, Error reason) {
@@ -334,6 +367,126 @@ void render_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
 
 constexpr auto lr = 0b0'0001'00'01'0000000001; // standard L/R
 
+void programme_diagnostics(const ooa_api_v1& a) {
+    using Issue = ooa::Eac3SubstreamIssue;
+    using eac3_fixture::channel_frame;
+    const std::array<std::optional<uint8_t>, 5> later{};
+    const auto prefix = channel_frame(1, false, 1024, false, {}, {}, {.later_dynrng = later});
+    const eac3_fixture::ChannelCoding selected{.later_dynrng = later, .dither_only = true, .substream_id = 1};
+    const auto primary = channel_frame(7, false, 0, false, {}, {}, selected);
+    const auto dual = channel_frame(0, false, 0, false, {}, {}, selected);
+    const auto dep = [&](unsigned id, unsigned acmod, std::optional<uint16_t> map, bool last = true) {
+        return channel_frame(acmod, false, 4096 + 512 * id, true, map, {},
+                             {.later_dynrng = later, .substream_id = id, .last_dependent = last});
+    };
+    const auto join = [](std::initializer_list<Bytes> frames) {
+        Bytes bytes;
+        for (const auto& frame : frames) bytes.insert(bytes.end(), frame.begin(), frame.end());
+        return bytes;
+    };
+
+    // One mapped dual mono and two separate dependents encode the same L/R
+    // coefficients (4096, 4608). Only the final syncframe carries JOC/OAMD.
+    const auto emdf = scene_emdf(metadata(2, lr, 19), 1, 0, 2);
+    auto pair = dep(0, 0, 0xa000);
+    const auto left = dep(0, 1, 0x8000, false);
+    auto right = dep(1, 1, 0x2000);
+    eac3_fixture::put_auxiliary_data(pair, emdf);
+    eac3_fixture::put_auxiliary_data(right, emdf);
+    const auto split = join({prefix, primary, left, right});
+
+    ooa_decoder_config cfg{sizeof(cfg)};
+    cfg.intent = OOA_COMPLETE_SCENE;
+    cfg.presentation_source_id = 8;
+    ooa_decoder* decoder{};
+    CHECK(a.decoder_create(&cfg, &decoder) == OOA_UNSUPPORTED && !decoder);
+    cfg.presentation_source_id = 1;
+    CHECK(a.decoder_create(&cfg, &decoder) == OOA_OK);
+    uint64_t epoch = cfg.epoch;
+    const auto decode = [&](const Bytes& unit, size_t owner) {
+        ooa_stream_config config{sizeof(config)};
+        auto* frame = first_scene(a, decoder, unit, config, epoch);
+        ooa_source_view source{sizeof(source)};
+        CHECK(a.frame_source(frame, 0, &source) == OOA_OK && source.audio_owner && source.source_byte_offset == owner);
+        CHECK(a.decoder_finish(decoder) == OOA_OK);
+        std::array<std::vector<float>, 2> pcm;
+        while (frame) {
+            ooa_frame_info info{sizeof(info)};
+            CHECK(a.frame_info(frame, &info) == OOA_OK && info.epoch == epoch && !info.access_unit);
+            CHECK(info.scene_bound && info.signal_count == 2 && info.presentation_source_id == 1 &&
+                  info.source_byte_offset == prefix.size());
+            const auto valid = info.codec_valid;
+            CHECK(valid.begin_known && valid.end_known && valid.begin <= valid.end && valid.end <= info.sample_count);
+            CHECK(info.start_sample + valid.begin == int64_t(pcm[0].size()));
+            for (unsigned i = 0; i < pcm.size(); ++i) {
+                ooa_signal_view signal{sizeof(signal)};
+                CHECK(a.frame_signal(frame, i, &signal) == OOA_OK && signal.sample_count == info.sample_count);
+                for (unsigned n = valid.begin; n < valid.end; ++n)
+                    pcm[i].push_back(signal.samples[n * signal.sample_stride]);
+            }
+            a.frame_release(frame);
+            const auto status = a.decoder_receive(decoder, &frame);
+            CHECK(status == (frame ? OOA_OK : OOA_END));
+        }
+        CHECK(pcm[0].size() == 1536);
+        return pcm;
+    };
+    const auto reference = decode(join({prefix, primary, pair}), prefix.size() + primary.size());
+    CHECK(reference[0] != reference[1]);
+    for (const auto& plane : reference)
+        CHECK(std::ranges::any_of(plane, [](float sample) { return sample != 0; }));
+
+    // Swapping only the dependent maps must exchange both reconstructed rows.
+    CHECK(a.decoder_reset(decoder, ++epoch) == OOA_OK);
+    auto last_left = dep(1, 1, 0x8000);
+    eac3_fixture::put_auxiliary_data(last_left, emdf);
+    const auto swapped = join({prefix, primary, dep(0, 1, 0x2000, false), last_left});
+    const auto reversed = decode(swapped, swapped.size() - last_left.size());
+    CHECK(reversed[0] == reference[1] && reversed[1] == reference[0]);
+
+    const auto reject = [&](Issue issue, const Bytes& before, const Bytes& offending, const Bytes& after = {}) {
+        CHECK(a.decoder_reset(decoder, ++epoch) == OOA_OK);
+        ooa_stream_config config{sizeof(config)};
+        a.frame_release(first_scene(a, decoder, split, config, epoch));
+        const auto bytes = join({before, offending, after});
+        ooa_input input{sizeof(input)};
+        input.epoch = epoch;
+        input.bytes = bytes.data();
+        input.byte_count = bytes.size();
+        input.offset_known = 1;
+        input.source_byte_offset = (uint64_t{1} << 32) + 93;
+        uint64_t used{};
+        CHECK(a.decoder_push(decoder, &input, &used) == OOA_OK && used == bytes.size());
+        ooa_frame* frame{};
+        CHECK(a.decoder_receive(decoder, &frame) == OOA_UNSUPPORTED && !frame);
+        ooa_diagnostic diag{sizeof(diag)};
+        CHECK(a.decoder_diagnostic(decoder, &diag) == OOA_OK && diag.status == OOA_UNSUPPORTED &&
+              diag.stage == OOA_STAGE_BASE && diag.epoch == epoch);
+        CHECK(diag.au_known && diag.access_unit == 1 && diag.sample_known && diag.sample == 1536);
+        CHECK(diag.byte_known && diag.source_byte_offset == input.source_byte_offset + before.size() && !diag.bit_known);
+        CHECK(diag.written_size >= offsetof(ooa_diagnostic, backend_detail) + sizeof(diag.backend_detail));
+        CHECK(diag.backend_known && diag.backend_stage == unsigned(ooa::Eac3DecodeStage::input) &&
+              diag.backend_status == unsigned(ooa::Eac3DecodeStatus::unsupported_substream) &&
+              diag.backend_detail == int(issue));
+        CHECK(a.decoder_push(decoder, &input, &used) == OOA_INVALID_STATE && !used);
+        CHECK(a.decoder_reset(decoder, ++epoch) == OOA_OK);
+        CHECK(a.decoder_diagnostic(decoder, &diag) == OOA_OK && diag.status == OOA_OK && !diag.backend_known);
+        CHECK(decode(split, split.size() - right.size()) == reference);
+    };
+    reject(Issue::presentation_not_found, {}, prefix);
+    reject(Issue::conflicting_dependent_channels, join({prefix, primary, left}), last_left);
+    reject(Issue::dual_mono_with_dependent, join({prefix, dual}), dep(0, 1, 0x8000));
+    reject(Issue::dual_mono_dependent_without_channel_map, join({prefix, primary}), dep(0, 0, {}));
+    reject(Issue::dual_mono_with_multiple_dependents, prefix, dual, join({left, right}));
+    reject(Issue::dual_mono_with_multiple_dependents, join({prefix, primary, left}), dep(1, 0, 0x6000));
+
+    // The 5.1 primary and D0..D2 contribute 6 + 4 + 4 + 2 positions. D3 adds the seventeenth.
+    const auto full = join({prefix, channel_frame(7, true, 0, false, {}, {}, selected),
+                            dep(0, 6, 0x0380, false), dep(1, 6, 0x0050, false), dep(2, 2, 0x0004, false)});
+    reject(Issue::channel_union_exceeds_limit, full, dep(3, 1, 0x0008));
+    a.decoder_destroy(decoder);
+}
+
 void scene_diagnostics(const ooa_api_v1& a) {
     const auto stereo = metadata(2, lr, 19);
     const auto first = scene_unit(stereo, 1);
@@ -367,7 +520,7 @@ void scene_diagnostics(const ooa_api_v1& a) {
     using Binding = ooa::JocBindingStatus;
     const auto two_lfes = metadata(4, 0b0'0001'01'000'01'0000000101'1, 23); // L/R/LFE, then LFE
     const auto second_lfe = metadata(3, 0b0'0001'00'01'1000000001, 19); // L/R/LFE2
-    reject(scene_unit(second_lfe, 1, 0, 2, true), OOA_UNSUPPORTED, OOA_STAGE_RECONSTRUCTION,
+    reject(scene_unit(second_lfe, 1, 0, 2, Lfe::second), OOA_UNSUPPORTED, OOA_STAGE_RECONSTRUCTION,
            int(ooa::JocSignalStatus::incompatible_base_layout));
     for (const auto& layout : {two_lfes, second_lfe})
         reject(scene_unit(layout, 1), OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, int(Binding::unsupported_lfe_assignment));
@@ -384,6 +537,10 @@ void scene_diagnostics(const ooa_api_v1& a) {
         reject(next, OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, int(Binding::unresolved_program), true);
 
     reject(scene_unit(stereo, 1, 0, 1), OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, int(Binding::incompatible_rows));
+    const auto lr_lfe = metadata(3, 0b0'0001'00'01'0000000101, 19);
+    reject(scene_unit(lr_lfe, 1), OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, int(Binding::missing_lfe));
+    reject(scene_unit(stereo, 1, 0, 2, Lfe::primary), OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING,
+           int(Binding::unexpected_lfe));
     auto missing = first;
     // cfg0, two rows, sequence 1, both side_info_present flags clear.
     const Bytes absent_rows{0x00, 0x80, 0x00, 0x04};
@@ -412,6 +569,14 @@ void scene_diagnostics(const ooa_api_v1& a) {
     auto shifted_carrier = eac3_fixture::mono_frame(6, false, false).bytes;
     eac3_fixture::put_auxiliary_data(shifted_carrier, container(11, stereo, 1, {}, two_row_joc));
     reject(shifted_carrier, OOA_UNSUPPORTED, OOA_STAGE_CARRIER, OOA_CARRIER_SHIFTED_JOC);
+    auto partial = eac3_fixture::mono_frame(6, false, false).bytes;
+    eac3_fixture::put_auxiliary_data(partial, container(11, stereo, {}, 64, two_row_joc));
+    reject(partial, OOA_UNSUPPORTED, OOA_STAGE_CARRIER, OOA_CARRIER_PARTIAL_JOC);
+    auto short_group = eac3_fixture::mono_frame(3, false, false).bytes;
+    eac3_fixture::put_auxiliary_data(short_group, container(11, stereo, {}, {}, two_row_joc));
+    auto short_groups = short_group;
+    short_groups.insert(short_groups.end(), short_group.begin(), short_group.end());
+    reject(short_groups, OOA_UNSUPPORTED, OOA_STAGE_CARRIER, OOA_CARRIER_SHORT_FRAME);
 }
 
 void scene_timing(const ooa_api_v1& a) {
@@ -471,6 +636,7 @@ int main() {
     CHECK(a.query_capability(&q, &cap) == OOA_OK);
     encoded_source_marker(a, cap.supported);
     if (cap.supported) {
+        programme_diagnostics(a);
         scene_diagnostics(a);
         scene_timing(a);
     }

@@ -34,27 +34,27 @@
 2. 首包、基础格式变化、JOC 序列重启或中断、下混配置或行数改变、OAMD 槽位改变均触发配置边界。边界上先检查重构输入，再核对槽位、LFE 归属和行数。保留 ISF 格式会清空槽位，即使在正常包之后仍触发边界检查。
 3. 随后检查默认数据集的元素和 OAMD 问题。连续包若保持同一组槽位，会直接走这一步。绑定时还要按媒体顺序解析沿用的属性，渲染器只接收已交付的帧。
 
-表中“C 会话”指 [`ooa.c_api_metadata`](../tests/c_api_metadata_tests.cpp)，使用合成的 E-AC-3 访问单元，经 C 函数表创建解码器、送入数据、确认适用的配置并读取帧或诊断。渲染测试使用同一路径交付的帧。其余测试按文件列出，C++ 单元测试仅覆盖对应组件。
+表中“C 会话”指 [`ooa.c_api_metadata`](../tests/c_api_metadata_tests.cpp)，使用合成的 E-AC-3 访问单元，经 C 函数表创建解码器、送入数据、确认适用的配置并读取帧或诊断。自定义阵列在创建渲染器时验证。渲染阶段的测试使用解码器交付的帧。其余测试按文件列出，C++ 单元测试仅覆盖对应组件。
 
 | 输入条件 | 返回 | 阶段 | 原因 | 证据 |
 | --- | --- | --- | --- | --- |
-| 节目 ID 超出 0…7 | `decoder_create` 返回 `OOA_UNSUPPORTED` | — | 创建失败，无会话 | `decoder_session_tests.cpp` |
-| 所选节目缺席 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `presentation_not_found` | `decoder_session_tests.cpp`、`eac3_decoder_tests.cpp` |
-| 两个以上 dependent 争用同一位置 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `conflicting_dependent_channels` | `eac3_decoder_tests.cpp` |
-| 双单声道主流带 dependent，或双单声道 dependent 缺少映射或属于多 dependent 组 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `dual_mono_with_dependent`、`dual_mono_with_multiple_dependents` 或 `dual_mono_dependent_without_channel_map` | `eac3_decoder_tests.cpp` |
-| 多 dependent 合并后超过 16 个位置 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `channel_union_exceeds_limit` | `eac3_decoder_tests.cpp` |
+| 节目 ID 超出 0…7 | `decoder_create` 返回 `OOA_UNSUPPORTED` | — | 创建失败，无会话 | C 会话（ID 8） |
+| 所选节目缺席 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `presentation_not_found` | C 会话 |
+| 两个以上 dependent 争用同一位置 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `conflicting_dependent_channels` | C 会话（两路争用左声道） |
+| 双单声道主流带 dependent，或双单声道 dependent 缺少映射或属于多 dependent 组 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `dual_mono_with_dependent`、`dual_mono_with_multiple_dependents` 或 `dual_mono_dependent_without_channel_map` | C 会话（主流和 dependent 各两种组合） |
+| 多 dependent 合并后超过 16 个位置 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `channel_union_exceeds_limit` | C 会话（第 17 个位置）、`eac3_decoder_tests.cpp`（16 个位置的基础 PCM） |
 | 所选节目为 converted-from-AC-3 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `converted_from_ac3` | C 会话 |
 | converted-from-AC-3 后跟 dependent | `OOA_CORRUPT` | `OOA_STAGE_BASE` | 分组次序非法，后端 `invalid_access_unit` | C 会话 |
 | 末尾缺少同步帧字节或不足六个音频块 | 字节流在 `decoder_finish` 后返回 `OOA_TRUNCATED`，完整访问单元模式返回 `OOA_CORRUPT` | 字节流为 `OOA_STAGE_FRAMING`，完整访问单元为 `OOA_STAGE_BASE` | 字节流为 `truncated_frame`、`truncated_header` 或 `invalid_block_count`，完整访问单元为后端 `invalid_access_unit` | C 会话（缺字节、缺音频块）、`decoder_session_tests.cpp` |
 | 缺少 JOC/OAMD 配对 | `OOA_BINDING_UNRESOLVED` | `OOA_STAGE_CARRIER` | `detail` 为载体关联状态，例如 `OOA_CARRIER_MISSING_BOTH` | C 会话 |
-| 已配对，时间组短于 1536 样本、JOC 有偏移或只覆盖部分样本 | `OOA_UNSUPPORTED` | `OOA_STAGE_CARRIER` | `OOA_CARRIER_SHORT_FRAME`、`OOA_CARRIER_SHIFTED_JOC` 或 `OOA_CARRIER_PARTIAL_JOC` | C 会话（JOC 偏移）、`joc_payload_selection_tests.cpp` |
+| 已配对，时间组短于 1536 样本、JOC 有偏移或只覆盖部分样本 | `OOA_UNSUPPORTED` | `OOA_STAGE_CARRIER` | `OOA_CARRIER_SHORT_FRAME`、`OOA_CARRIER_SHIFTED_JOC` 或 `OOA_CARRIER_PARTIAL_JOC` | C 会话（每组 768 样本、偏移 1 样本、覆盖 64 样本） |
 | OAMD 版本高于 v0 | `OOA_UNSUPPORTED` | `OOA_STAGE_OAMD` | `unsupported_version` | C 会话 |
 | 配置 3/4 在 48 kHz 以外 | `OOA_UNSUPPORTED` | `OOA_STAGE_RECONSTRUCTION` | `unsupported_phase_shift` | C 会话（配置 3，44.1 kHz）、`joc_signal_decoder_tests.cpp` |
 | 基础布局与 JOC 矩阵列不匹配，包括基础声道含 LFE2 | `OOA_UNSUPPORTED` | `OOA_STAGE_RECONSTRUCTION` | `incompatible_base_layout` | C 会话（dependent 映射 LFE2）、`decoder_session_tests.cpp` |
 | 缺少重构矩阵行 | `OOA_UNSUPPORTED` | `OOA_STAGE_RECONSTRUCTION` | `missing_matrix` | C 会话、`joc_signal_decoder_tests.cpp` |
 | 配置边界上槽位为空、非标准多标签次序待定或节目类别保留 | `OOA_BINDING_UNRESOLVED` | `OOA_STAGE_BINDING` | `unresolved_program`，包括保留 ISF 格式 | C 会话（首包、连续包改变槽位、序列重启） |
 | 重构输入合格、槽位次序明确，OAMD 声明 LFE2 或多个 LFE | `OOA_BINDING_UNRESOLVED` | `OOA_STAGE_BINDING` | `unsupported_lfe_assignment` | C 会话、`joc_scene_binding_tests.cpp` |
-| 非 LFE 槽位数与行数不符，或唯一 LFE 旁路与床不匹配 | `OOA_BINDING_UNRESOLVED` | `OOA_STAGE_BINDING` | `incompatible_rows`、`missing_lfe` 或 `unexpected_lfe` | C 会话（行数）、`joc_scene_binding_tests.cpp` |
+| 非 LFE 槽位数与行数不符，或唯一 LFE 旁路与床不匹配 | `OOA_BINDING_UNRESOLVED` | `OOA_STAGE_BINDING` | `incompatible_rows`、`missing_lfe` 或 `unexpected_lfe` | C 会话（行数、缺少或多出一路 LFE） |
 | 默认对象元素或 trim 元素的 reserved 字段非零 | `OOA_BINDING_UNRESOLVED` | `OOA_STAGE_BINDING` | `unresolved_program` | C 会话 |
 | 默认数据集出现未知元素 | `OOA_UNSUPPORTED` | `OOA_STAGE_OAMD` | `OOA_ISSUE_UNKNOWN_ELEMENT` | C 会话 |
 | 连续包槽位保持不变，改用非标准多标签次序或带保留类别 | `OOA_BINDING_UNRESOLVED` | `OOA_STAGE_OAMD` | `OOA_ISSUE_UNVERIFIED_NONSTANDARD_ORDER` 或 `OOA_ISSUE_RESERVED_PROGRAM_CATEGORY` | C 会话（连续 L/R） |
@@ -62,10 +62,14 @@
 | 活动槽位选中有效的 listener 或 top/bottom balance | `OOA_UNSUPPORTED` | `OOA_STAGE_OAMD_RENDER` | `unsupported_balance`，先于 ISF 矩阵查询 | C 会话（9.1.6 配置 8） |
 | 5.1.X 目标启用 warp，活动槽位为非 LFE 床或 ISF | `OOA_UNSUPPORTED` | `OOA_STAGE_OAMD_RENDER` | `unsupported_warp` | C 会话（5.1 ISF）、`oamd_renderer_tests.cpp` |
 | 9.1.6 的活动 ISF 槽位通过控制检查 | `OOA_UNSUPPORTED` | `OOA_STAGE_OAMD_RENDER` | `missing_isf_matrix` | C 会话、`oamd_renderer_tests.cpp` |
-| 自定义阵列本身合法，但与具名目标的身份或几何不匹配 | `renderer_create` 返回 `OOA_UNSUPPORTED` | — | 具名布局允许声道置换 | `oamd_renderer_tests.cpp` |
+| 自定义阵列本身合法，但与具名目标的身份或几何不匹配 | `renderer_create` 返回 `OOA_UNSUPPORTED` | — | 具名布局允许声道置换 | C 会话（R/L 顺序通过，单独改变角色或角度时拒绝） |
 | 查询音频回调渲染能力 | `query_capability(OOA_CAP_REALTIME)` 返回 `OOA_OK`、`supported=0` | — | 仅工作线程处理 | `c_api_tests.c` |
 
 `decoder_diagnostic` 和 `renderer_diagnostic` 的状态与阶段用于程序分支。读取可选字段前先核对 `written_size` 覆盖完整字段，再检查对应的 `*_known`。字节、比特、AU、样本位置分别由 `byte_known`、`bit_known`、`au_known`、`sample_known` 标识。后端提供诊断时 `backend_known` 标识 `backend_stage`、`backend_status` 与 `backend_detail`。渲染诊断中的元素、槽位、原生问题和属性来源各自使用 `element_known`、`slot_known`、`issue_known` 与 `origin_known`。例如缺少 ISF 矩阵时可定位槽位，`native_issue` 与 `property_origin` 均可缺省。
+
+节目选择测试先交付节目 1 的首帧，再送入源字节位置超过 4 GiB 的第二个完整访问单元。节目缺席时诊断指向单元起点。声道争用和合并超限指向首次引发问题的 dependent。双单声道主流带一个 dependent 时定位到该 dependent，多 dependent 组则定位到双单声道同步帧。七组失败均核对 AU 序号 1、样本 1536 和后端原因。失败后再次送入数据返回 `OOA_INVALID_STATE`，消费 0 字节。
+
+以新 epoch 重置并确认配置后，用两路单声道 dependent 分别传送 L、R，与一条显式映射到 L/R 的双单声道 dependent 对照。两种输入的 JOC/OAMD 均位于所选节目的最后一个同步帧。排空后两路重构信号各 1536 个有效样本逐一相同。仅交换两路单声道的映射时，两条重构信号随之互换。
 
 `OOA_ISSUE_*` 和 `OOA_CARRIER_*` 是公开常量，须结合状态和阶段解释。表内其余原因名对应内部枚举，数值和消息仅供排查。会话跳过保留的 alternate 数据集，在按媒体顺序绑定时解析缺少前驱的属性。独立渲染器测试还能通过直接构造原生帧触发 `reserved_metadata`、`unsupported_element` 等结果，完整会话可能已经在解析或绑定时拒绝相同内容。
 
@@ -92,13 +96,13 @@
 | 精确时间 | 持续流测试逐周期核对源时钟、PTS／DTS 与未移相路径。C 会话逐一验证配置 0…4 的配置报告、帧起点、尾长和实际有效区间，每个 1536 样本的访问单元排空后覆盖 1536 个有效样本。播放宿主核对 seek 后的位置 | 满足 | — |
 | 状态转换 | 配置确认、EOF 与重复 `finish`、reset；两次 JOC 序列重启（三个配置，后两个以新 epoch 确认）；seek（0–4 单元预滚动）与目标切换（0–4 个保留帧，配置边界后只用新配置的帧）逐样本对照连续播放，差异与斜坡规则的预测相符；200 次 seek 与 reset 循环逐样本相同；沿用属性在 reset 后缺少前驱、重新编码后恢复（OAMD 解析测试） | 满足（自写与 DEE 素材） | 斜坡规则只在 DEE 一种编码链的素材上测量；其他编码器的更新间隔与斜坡长度，以及跨 seek 点沿用属性的素材（恢复点更远）需要相应素材 |
 | 所有权 | 帧引用计数、reset 与会话销毁后仍可读的帧（持续流测试）；ASan/UBSan | 满足 | — |
-| 旧宿主 | 构建树与安装目录都运行以 ABI 1.1 至 1.5 头文件编译的 C 宿主。1.5 与 1.6 的双向换库见 [ABI 验收](ABI_ACCEPTANCE.md)；1.0 结构前缀测试。ABI 1.4 发布时的全部 C 宿主（含 ADM、IAMF 宿主与示例）冻结保存，每次安装以所建配置的能力运行；Linux 上另把它们链接到从发布提交构建的 ABI 1.4 库，再换成当前库运行已编译的二进制，见 [ABI 1.4 宿主](../tests/abi/1.4/clients/README.md)与[验证记录](VALIDATION.md#abi-14-宿主与最小依赖组合)。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) | 满足 | — |
+| 旧宿主 | [构建树](../cmake/OOAHost.cmake)与[安装目录](../tests/installed/CMakeLists.txt)都运行以 ABI 1.1 至 1.8 头文件编译的 C 宿主。1.5 与 1.6 的双向换库见 [ABI 验收](ABI_ACCEPTANCE.md)。另有 1.0 结构前缀测试。ABI 1.4 发布时的全部 C 宿主（含 ADM、IAMF 宿主与示例）冻结保存，每次安装以所建配置的能力运行。Linux 上另把它们链接到从发布提交构建的 ABI 1.4 库，再换成当前库运行已编译的二进制，见 [ABI 1.4 宿主](../tests/abi/1.4/clients/README.md)与[验证记录](VALIDATION.md#abi-14-宿主与最小依赖组合)。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) | 满足 | — |
 | 长流内存 | ABI 1.4 联合 CI 的 Linux、macOS、Windows Release 任务各完成 8,192 AU × 4 周期、两次 reset 与 30 个进程内存检查点，运行内场景与 PCM 摘要一致。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)，ABI 1.3 的记录见[三平台验证](VALIDATION.md#abi-13-三平台验证) | 部分 | 更多输入和状态序列下的资源上限 |
 | 独立数值对照 | 五份真实素材的跨平台输出一致；DEE 床的声道身份由编码器输入次序独立给出 | 部分 | 与商业参考渲染（如 Dolby Reference Player）在同一信号上的逐声道对照及误差预算 |
-| 错误诊断 | 截断、损坏、不支持组合的阶段与原因测试，各排除项的返回见[排除项与诊断](#排除项与诊断)；解析路径的 sanitizer 运行；覆盖引导的解析 fuzz：本 profile 的访问单元、EMDF、OAMD 与 JOC 四个入口在 Linux x64 上以 libFuzzer 与 ASan/UBSan 各运行 300 秒，无失败，各平台的每次 CTest 重放种子与保存的回归输入，见[解析 fuzz](VALIDATION.md#解析-fuzz) | 满足 | fuzz 为手动触发的限时运行，没有持续运行；部分排除项仅在 C++ 组件层测试，见下文 |
+| 错误诊断 | C 接口验证合成输入的状态、阶段和故障位置，见[排除项与诊断](#排除项与诊断)。访问单元、EMDF、OAMD 与 JOC 四个解析入口在 Linux x64 上以 libFuzzer 与 ASan/UBSan 各运行 300 秒，无失败。各平台 CTest 重放种子与保存的回归输入，见[解析 fuzz](VALIDATION.md#解析-fuzz) | 满足 | fuzz 为手动触发的限时运行。组合错误的诊断顺序仍需更多编码链的语料 |
 | 可复现安装包 | `tools/build_sdk.py` 从固定材料在 Linux、macOS 与 Windows 的完整 SDK 工作流中构建、测试并验证迁移后的安装消费，重跑时复用全部依赖；`package` 把发布的 SDK 打成带源码提交、ABI、依赖许可与逐文件摘要的归档，两次打包字节相同，`verify-package` 在新目录中消费通过。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) 与[SDK 候选包](VALIDATION.md#sdk-候选包) | 满足 | 包未发布；第三方组件与 ETSI 表的再分发条款尚未核对；Release 工作流要求[构建路径检查](SDK_BUILD.md#构建路径)通过 |
 | 支持平台清单 | Linux x64、macOS arm64 与 Windows x64 的完整 SDK 工作流，Linux 另有 ASan/UBSan；清单与各平台的编译器见[支持平台](#支持平台) | 满足 | Linux arm64 只在默认核心中持续验证 |
-| 稳定 C ABI | ABI 1.48 处于开发预览。旧宿主、输入边界、生命周期等 11 项已[逐项核对](ABI_ACCEPTANCE.md) | 未满足 | 部分语义与上下文测试、同一候选版本的跨平台换库和实际宿主验证、正式冻结与稳定承诺 |
+| 稳定 C ABI | ABI 1.49 处于开发预览。旧宿主、输入边界、生命周期等 11 项已[逐项核对](ABI_ACCEPTANCE.md) | 未满足 | 部分语义与上下文测试、同一候选版本的跨平台换库和实际宿主验证、正式冻结与稳定承诺 |
 
 ## 支持平台
 
@@ -123,7 +127,7 @@ ABI 1.6 的 JOC 双耳输出和扬声器计划处于开发预览，各自具有�
 3. **默认算法**：`native_room_s420_s448_v2`（ID 1）的渲染规则与目标布局。改变输出数值的修正使用新的算法 ID，ID 1 继续按原规则执行。ID 2、ID 3 与 ID 4 不受本 profile 约束。
 4. **平台**：[支持平台](#支持平台)中的平台在本 profile 下不移除。
 
-C 接口按[版本规则](API_DESIGN.md#1-分发和版本)演进：minor 版本只追加函数和可选字段，保留既有结构前缀与缺省行为。每次构建都运行以 ABI 1.1 至 1.5 头文件编译的宿主，Linux 另将按 ABI 1.4 发布提交构建、链接的 C 宿主二进制换用当前库运行，见[旧宿主](#m6-核对表)。ABI 1 冻结之后，这一检查扩展到冻结版本的宿主。`OOA_CAP_REALTIME` 的发布与本 profile 分开，见[路线图 M6](ROADMAP.md#9-m6c-abi-1-与首个稳定-profile)。
+C 接口按[版本规则](API_DESIGN.md#1-分发和版本)演进。minor 版本只追加函数和可选字段，保留既有结构前缀与缺省行为。构建测试运行以 ABI 1.1 至 1.8 头文件编译的宿主，Linux 另将按 ABI 1.4 发布提交构建、链接的 C 宿主二进制换用当前库运行，见[旧宿主](#m6-核对表)。ABI 1 冻结之后，这一检查扩展到冻结版本的宿主。`OOA_CAP_REALTIME` 的发布与本 profile 分开，见[路线图 M6](ROADMAP.md#9-m6c-abi-1-与首个稳定-profile)。
 
 ## 仍需的证据
 
@@ -131,6 +135,5 @@ C 接口按[版本规则](API_DESIGN.md#1-分发和版本)演进：minor 版本�
 - **受控 ISF 的商业参考**：`ooa_isf_reference_v1` 以固定 5.1.4 参考矩阵近似 ISF 的角向控制。纳入稳定范围需要同一 ISF 信号在受控 trim、warp、balance 下的商业参考多声道输出，用来确定连续编码系数与控制施加位置并给出误差预算。
 - **更多编码工具组合**：许可明确、非 DEE 编码链产生的 JOC 素材，覆盖不同对象数与 JOC 配置。
 - **长流资源边界**。持续流和反复取消已在固定采样点检查活跃分配，见[资源验证](../tests/STREAM_LIFETIME.md)。更多编码组合、频繁切换与采样间的峰值仍需测量。
-- **排除项的 C 接口测试**：补充多 dependent 冲突、双单声道组合、合并超限等目前在内部组件上验证的情况。对其他编码器产生的组合输入，继续核对先失败的检查与位置。
 - **稳定 C ABI**：正式冻结的 ABI 版本，以及包的发布、第三方组件与 ETSI 表的再分发条款核对。
 - **实时资格**（不属于稳定发布门槛）：OAMD 原生渲染器已拆分为工作线程准备与回调执行，执行零分配并与 `process` 逐位相同；声明 `OOA_CAP_REALTIME` 前需要在目标机器上以 Release 构建测量最坏耗时、分位数据与超时次数，见[准备与执行测试](../tests/REALTIME.md)。
