@@ -288,6 +288,7 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
     }
     if (options.exss_presentation) row["presentation"] = *options.exss_presentation;
     if (options.uhd_presentation) row["dts_uhd_presentation"] = *options.uhd_presentation;
+    if (options.psr_5_1) row["dts_panner"] = "psr-5.1";
     if (options.playback_enabled()) {
         const auto &p = options.playback;
         row["dts_playback"] = json::object{{"profile", "ooa_dts_uhd_v1"},

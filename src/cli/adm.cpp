@@ -23,6 +23,12 @@ using json::array;
 using json::object;
 using json::value;
 
+bool has_adm_matrix(const ooa_api_v1 &api) {
+    return api.abi_minor >= 54 &&
+           api.written_size >= offsetof(ooa_api_v1, adm_matrix_term) + sizeof(api.adm_matrix_term) &&
+           api.adm_matrix_term;
+}
+
 namespace {
 uint32_t le32(const unsigned char *p) {
     return p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
@@ -251,9 +257,21 @@ object input_row(const ooa_adm_metadata_view &v, const AdmRequest &request, cons
             {"export_extent", v.diffuse || request.target == "binaural" ? "readable_frames_then_renderer_tail"
                                                                         : "readable_frames"}};
 }
-// The source identity of element binding i: TrackUID, CHNA row and physical
-// track (one-based, as CHNA numbers them), and the object and pack paths.
-object binding_row(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i, bool multi) {
+// The same track identity describes a direct binding and each matrix input.
+void track_source(object &row, const auto &s, bool transport) {
+    row["track_uid"] = text(s.uid);
+    row["physical_track"] = known(s.physical_track_known, s.physical_track);
+    row["chna_row"] = known(s.chna_row_known, s.chna_row);
+    if (transport) {
+        row["transport_id"] = text(s.transport_id);
+        row["transport_track"] = s.transport_track ? value(s.transport_track) : value(nullptr);
+    }
+}
+struct Binding {
+    object row;
+    std::vector<ooa_adm_matrix_term_view> terms; // Borrowed from the metadata snapshot.
+};
+Binding binding(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i, bool multi) {
     auto b = sized<ooa_adm_binding_view>();
     require(api.adm_binding(m, i, &b), "adm_binding");
     array objects, packs;
@@ -272,22 +290,26 @@ object binding_row(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i,
     object row{{"type", "binding"},
                {"element_id", b.element_id},
                {"signal_id", b.signal_id},
-               {"track_uid", text(b.uid)},
                {"channel_id", text(b.channel_id)},
                {"content_id", text(b.content_id)},
                {"content_occurrence", b.content_occurrence},
-               {"physical_track", known(b.physical_track_known, b.physical_track)},
-               {"chna_row", known(b.chna_row_known, b.chna_row)},
                {"pack_instance", b.pack_instance},
                {"slot", b.slot},
                {"object_path", std::move(objects)},
                {"pack_path", std::move(packs)}};
-    if (multi) {
-        const bool source = b.written_size >= offsetof(ooa_adm_binding_view, transport_track) + sizeof(b.transport_track);
-        row["transport_id"] = source ? text(b.transport_id) : value(nullptr);
-        row["transport_track"] = source && b.transport_track ? value(b.transport_track) : value(nullptr);
+    track_source(row, b, multi);
+    std::vector<ooa_adm_matrix_term_view> terms;
+    if (b.written_size >= offsetof(ooa_adm_binding_view, matrix_term_count) + sizeof(b.matrix_term_count) &&
+        b.matrix_channel_id) {
+        if (!has_adm_matrix(api)) throw std::runtime_error("matrix binding requires libooa ABI 1.54");
+        row["matrix_channel_id"] = b.matrix_channel_id;
+        for (uint64_t j = 0; j < b.matrix_term_count; ++j) {
+            auto term = sized<ooa_adm_matrix_term_view>();
+            require(api.adm_matrix_term(m, i, j, &term), "adm_matrix_term");
+            terms.push_back(term);
+        }
     }
-    return row;
+    return {std::move(row), std::move(terms)};
 }
 value fraction(ooa_sample_fraction f) {
     return f.numerator ? value(array{f.numerator, f.denominator}) : value(nullptr);
@@ -357,6 +379,8 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
             static constexpr const char *names[] = {"n3d", "sn3d", "fuma"};
             auto &element = elements.back().as_object();
             element["hoa_normalization"] = e.hoa_normalization < std::size(names) ? names[e.hoa_normalization] : "unknown";
+            if (e.written_size >= offsetof(ooa_element_view, hoa_nfc_ref_dist) + sizeof(e.hoa_nfc_ref_dist))
+                element["nfc_ref_dist"] = e.hoa_nfc_ref_dist;
             array components;
             const auto *data = static_cast<const unsigned char *>(e.hoa_components.data);
             for (uint32_t j = 0; j < e.hoa_components.count; ++j) {
@@ -470,7 +494,8 @@ class Report {
 class Render {
   public:
     Render(const ooa_api_v1 &api, const AdmRequest &request, const ooa_adm_metadata_view &info, Report &report)
-        : api_(api), report_(report), renderer_(nullptr, api.renderer_destroy) {
+        : api_(api), report_(report), renderer_(nullptr, api.renderer_destroy),
+          playback_distance_m_(request.hoa_playback_distance_m) {
         const auto [layout, channels] = targets.at(request.target);
         const bool binaural = layout == OOA_BINAURAL;
         if (binaural && info.sample_rate != 48000)
@@ -482,6 +507,10 @@ class Render {
         config.epoch = 1;
         config.layout = layout;
         config.decorrelation = info.diffuse;
+        if (playback_distance_m_) {
+            config.required_flags |= OOA_RENDER_HOA_NFC;
+            config.hoa_playback_distance_m = playback_distance_m_;
+        }
         const std::string filters = request.binaural_filters.empty() ? "oar-ambient" : request.binaural_filters;
         if (binaural) config.binaural_filters = filters.c_str();
         ooa_renderer *renderer = nullptr;
@@ -515,6 +544,7 @@ class Render {
                              {"target", request.target},
                              {"render_profile", "scene"},
                              {"decorrelation", bool(info.diffuse)},
+                             {"hoa_playback_distance_m", playback_distance_m_ ? value(playback_distance_m_) : value(nullptr)},
                              {"binaural_filters", binaural ? value(filters) : value(nullptr)},
                              {"input_profile", info.profile},
                              {"programme", text(info.selected_programme)}});
@@ -527,7 +557,7 @@ class Render {
         buffer.planes = outputs.data();
         buffer.frame_capacity = block_frames;
         auto result = sized<ooa_render_result>();
-        check(api_.renderer_process(renderer_.get(), frame, &buffer, &result), "renderer_process");
+        check(api_.renderer_process(renderer_.get(), frame, &buffer, &result), "renderer_process", &row);
         const auto begin = result.codec_valid.begin_known ? result.codec_valid.begin : 0;
         const auto end = result.codec_valid.end_known ? result.codec_valid.end : result.output_frames;
         array slices;
@@ -579,13 +609,22 @@ class Render {
     uint32_t tail_samples() const { return tail_; }
 
   private:
-    void check(ooa_status status, const char *operation) {
+    void check(ooa_status status, const char *operation, const object *frame = nullptr) {
         if (status == OOA_OK) return;
         auto d = sized<ooa_diagnostic>();
         if (renderer_ && api_.renderer_diagnostic(renderer_.get(), &d) == OOA_OK) {
             auto row = diagnostic(d);
             row["operation"] = operation;
             row["format"] = "adm";
+            if (status == OOA_UNSUPPORTED && frame && !playback_distance_m_) {
+                for (const auto &element : frame->at("elements").as_array()) {
+                    const auto *radius = element.as_object().if_contains("nfc_ref_dist");
+                    if (radius && radius->as_double() > 0) {
+                        row["hint"] = "HOA with positive nfcRefDist requires --hoa-playback-distance METRES";
+                        break;
+                    }
+                }
+            }
             emit(std::cerr, std::move(row));
         }
         require(status, operation);
@@ -593,6 +632,7 @@ class Render {
     const ooa_api_v1 &api_;
     Report &report_;
     std::unique_ptr<ooa_renderer, decltype(ooa_api_v1::renderer_destroy)> renderer_;
+    double playback_distance_m_;
     std::vector<std::vector<float>> planes_;
     std::unique_ptr<WaveFile> wave_;
     fs::path segment_;
@@ -694,15 +734,27 @@ void adm_tracks(const ooa_api_v1 &api, const AdmRequest &request) {
                                         {"diagnostic", adm_diagnostic(selected.diagnostic())}});
             return;
         }
-        for (uint64_t i = 0; i < selected.info().element_count; ++i) {
-            auto row = binding_row(api, selected.metadata(), i, multi);
+        const auto add_track = [&](object row) {
             const auto track = row.at("physical_track");
-            if (!track.is_number()) continue; // A silent slot occupies no track.
+            if (!track.is_number()) return; // A silent slot occupies no track.
             const auto index = track.to_number<uint64_t>();
             if (index < 1 || index > bindings.size()) throw std::runtime_error("binding names a track beyond the file");
             row.erase("type");
             row["programme"] = text(programme);
             bindings[index - 1].push_back(std::move(row));
+        };
+        for (uint64_t i = 0; i < selected.info().element_count; ++i) {
+            auto [row, terms] = binding(api, selected.metadata(), i, multi);
+            if (terms.empty()) {
+                add_track(std::move(row)); // Direct or already mixed.
+                continue;
+            }
+            for (const auto &term : terms) {
+                track_source(row, term, multi);
+                row["input_channel_id"] = term.channel_id;
+                row["gain"] = term.gain;
+                add_track(row);
+            }
         }
     };
     if (catalogue.programmes.empty()) collect(std::nullopt);
@@ -748,8 +800,19 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
         row["selected"] = info.selected_programme && std::string_view(info.selected_programme) == p.id;
         emit(report.out(), std::move(row));
     }
-    for (uint64_t i = 0; i < info.element_count; ++i)
-        emit(report.out(), binding_row(api, file.metadata(), i, request.inputs.size() > 1));
+    for (uint64_t i = 0; i < info.element_count; ++i) {
+        auto [row, terms] = binding(api, file.metadata(), i, request.inputs.size() > 1);
+        if (row.contains("matrix_channel_id")) {
+            array inputs;
+            for (const auto &term : terms) {
+                object input{{"channel_id", term.channel_id}, {"gain", term.gain}};
+                track_source(input, term, true);
+                inputs.emplace_back(std::move(input));
+            }
+            row["matrix_terms"] = std::move(inputs);
+        }
+        emit(report.out(), std::move(row));
+    }
     std::optional<Render> render;
     if (!inspect) render.emplace(api, request, info, report);
     uint64_t frames = 0, samples = 0;

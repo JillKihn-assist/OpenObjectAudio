@@ -263,6 +263,9 @@ class FileConsumerTests(unittest.TestCase):
         caps = json.loads(self.run_cli("capabilities").stdout)
         self.assertIs(caps["adm_transports"], caps["abi_minor"] >= 52 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_multi_transport"], caps["abi_minor"] >= 53 and caps["features"]["adm_read"])
+        self.assertIs(caps["adm_matrix"], caps["abi_minor"] >= 54 and caps["features"]["adm_read"])
+        self.assertIs(caps["hoa_nfc"], caps["abi_minor"] >= 54 and caps["features"]["scene_render"])
+        self.assertIs(caps["hoa_nfc_binaural"], caps["abi_minor"] >= 54 and caps["features"]["scene_binaural"])
 
     def test_dts_capabilities(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
@@ -270,6 +273,7 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["features"]["dts_decode"], available and args.dts)
         self.assertIs(caps["features"]["dts_fixed_heights"], available and args.dts)
         self.assertIs(caps["features"]["dts_uhd_objects"], available and args.dts_uhd)
+        self.assertIs(caps["psr_5_1"], caps["abi_minor"] >= 54 and caps["features"]["scene_render"])
         seek = caps["abi_minor"] >= 10 and args.dts_uhd
         self.assertIs(caps["dts_uhd_seek"], seek and caps["features"]["scene_render"])
         self.assertIs(caps["dts_uhd_binaural_seek"], seek and caps["features"]["scene_binaural"])
@@ -2271,6 +2275,8 @@ class AdmFileTests(unittest.TestCase):
         cls.transports = caps["adm_transports"]
         cls.multi_transport = caps["adm_multi_transport"]
         cls.hoa = caps["abi_minor"] >= 53
+        cls.matrix = caps["adm_matrix"]
+        cls.nfc = caps["abi_minor"] >= 54
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -2674,6 +2680,82 @@ class AdmFileTests(unittest.TestCase):
         self.assertTrue(report.samefile(second))
         self.assertFalse(output.exists())
 
+    def test_adm_matrix_terms_and_track_bindings(self):
+        if not self.matrix:
+            self.skipTest("requires ADM Direct Matrix")
+        from fixtures import adm_matrix as mix
+
+        source = self.work / "matrix.wav"
+        source.write_bytes(mix.wave(mix.document()))
+        rows = self.rows("inspect", source)
+        bindings = [r for r in rows if r["type"] == "binding"]
+        frame, = [r for r in rows if r["type"] == "frame"]
+        self.assertEqual([r["signal_id"] for r in bindings], frame["signals"])
+        self.assertEqual([(r["channel_id"], r["matrix_channel_id"], r["physical_track"]) for r in bindings],
+                         [(mix.INPUTS[k], mix.MATRIX[k], None) for k in (0, 1)])
+        expected = (((4, -.25), (2, .5), (0, 1)), ((1, 1), (2, -.25), (5, .75)))
+        for row, terms in zip(bindings, expected):
+            self.assertEqual(row["matrix_terms"], [
+                dict(channel_id=mix.INPUTS[k], track_uid=mix.UIDS[k], physical_track=mix.TRACKS.index(k) + 1,
+                     chna_row=mix.ROWS.index(k), transport_id=None, transport_track=None, gain=gain)
+                for k, gain in terms])
+        # Centre feeds both outputs. LFE feeds neither.
+        tracks = self.rows("tracks", source)
+        self.assertEqual(len(tracks), len(mix.TRACKS))
+        for index, track in enumerate(tracks):
+            k = mix.TRACKS[index]
+            self.assertEqual([(b["physical_track"], b["track_uid"], b["chna_row"], b["input_channel_id"],
+                               b["matrix_channel_id"], b["channel_id"], b["gain"]) for b in track["bindings"]],
+                             [(index + 1, mix.UIDS[k], mix.ROWS.index(k), mix.INPUTS[k],
+                               mix.MATRIX[j], mix.INPUTS[j], gain)
+                              for j, terms in enumerate(expected) for source_id, gain in terms if source_id == k])
+        if self.renders:
+            output = self.work / "stereo.wav"
+            self.run_cli("render", source, "--target", "2.0", "-o", output)
+            report = [json.loads(row) for row in Path(str(output) + ".jsonl").read_text().splitlines()]
+            self.assertEqual([r for r in report if r["type"] == "binding"], bindings)
+            self.assertEqual(tuple(zip(*wave_planes(output))), mix.expected())
+
+    def test_adm_matrix_transport_tracks_are_local_to_each_file(self):
+        if not self.matrix:
+            self.skipTest("requires ADM Direct Matrix")
+        from fixtures import adm_matrix as mix
+
+        for key, data in mix.split_waves().items():
+            (self.work / key).write_bytes(data)
+        args = (self.work / "TP_0002", "--adm-transport", "TP_0002", "--adm-input", f"TP_0001={self.work / 'TP_0001'}")
+        tracks = self.rows("tracks", *args)
+        rows = self.rows("inspect", *args)
+        terms = [term for r in rows if r["type"] == "binding" for term in r["matrix_terms"]]
+        self.assertEqual(len(terms), 6)
+        for term in terms:
+            k = mix.UIDS.index(term["track_uid"])
+            key, local = next((key, indices) for key, indices in mix.TRANSPORTS.items() if k in indices)
+            chna = [i for i in mix.ROWS if i in local].index(k)
+            physical = mix.TRACKS.index(k) + 1
+            track = tracks[physical - 1]
+            self.assertEqual((term["physical_track"], term["transport_id"], term["transport_track"], term["chna_row"]),
+                             (physical, key, local.index(k) + 1, chna))
+            self.assertEqual((track["transport_id"], track["transport_track"]), (key, local.index(k) + 1))
+            self.assertIn((term["track_uid"], term["gain"]), [(b["track_uid"], b["gain"]) for b in track["bindings"]])
+
+    def test_adm_pre_applied_matrix_uses_original_tracks(self):
+        if not self.matrix:
+            self.skipTest("requires ADM Direct Matrix")
+        from fixtures import adm_matrix as mix
+
+        source = self.work / "pre-applied.wav"
+        source.write_bytes(mix.wave(mix.document(applied=True)))
+        bindings = [r for r in self.rows("inspect", source) if r["type"] == "binding"]
+        self.assertEqual([(r["matrix_channel_id"], r["matrix_terms"], r["track_uid"], r["physical_track"])
+                          for r in bindings], [(mix.MATRIX[k], [], mix.UIDS[k], 2 - k) for k in (0, 1)])
+        self.assertEqual([[b["matrix_channel_id"] for b in t["bindings"]] for t in self.rows("tracks", source)],
+                         [[mix.MATRIX[1]], [mix.MATRIX[0]]])
+        if self.renders:
+            output = self.work / "stereo.wav"
+            self.run_cli("render", source, "--target", "2.0", "-o", output)
+            self.assertEqual(tuple(zip(*wave_planes(output))), mix.expected())
+
     def test_adm_hoa_components_follow_signals_and_share_the_pack_element(self):
         if not self.hoa:
             self.skipTest("requires ADM HOA scene binding")
@@ -2715,6 +2797,79 @@ class AdmFileTests(unittest.TestCase):
                     self.assertEqual([len(p) for p in planes], [len(hoa.SAMPLES)] * 6)
                     self.assertGreater(planes[0][1], 0)
                     self.assertLess(planes[1][1], 0)
+
+    def test_adm_hoa_playback_distance_requires_adm_render_and_supported_radius(self):
+        source = self.work / "common-stereo.wav"
+        plain = self.work / "plain.wav"
+        plain.write_bytes(pcm_wave(2, 4))
+        output = self.work / "rejected.wav"
+        options = ("--target", "5.1", "-o", output, "--hoa-playback-distance")
+        self.run_cli("inspect", source, "--hoa-playback-distance", 2, code=2)
+        self.run_cli("render", plain, *options, 2, code=2)
+        self.run_cli("render", source, *options, 2, "--dts-uhd", code=2)
+        for radius in (0, .099, 100.01, "inf", "nan"):
+            with self.subTest(radius=radius):
+                self.run_cli("render", source, *options, radius, code=2)
+        if not self.nfc:
+            refused = self.run_cli("render", source, *options, 2, code=1)
+            self.assertIn(b"ABI 1.54", refused.stderr)
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+
+    def test_adm_hoa_reference_and_playback_radii(self):
+        if not self.nfc:
+            self.skipTest("requires ADM HOA near-field compensation")
+        from fixtures import adm_hoa as hoa
+        from xml.etree import ElementTree as ET
+
+        radius = 1.25
+        plain = self.work / "plain-hoa.wav"
+        source = self.work / "nfc.wav"
+        root = hoa.document()
+        plain.write_bytes(hoa.wave(root))
+        ET.SubElement(root.find("audioPackFormat"), "nfcRefDist").text = str(radius)
+        source.write_bytes(hoa.wave(root))
+        for path, expected in ((plain, 0), (source, radius)):
+            frame, = [r for r in self.rows("inspect", path) if r["type"] == "frame"]
+            self.assertEqual(frame["elements"][0]["nfc_ref_dist"], expected)
+        if not self.renders:
+            return
+        refused = self.work / "unspecified.wav"
+        error = self.run_cli("render", source, "--target", "5.1", "-o", refused, code=1)
+        diagnostic = self.diagnostic(error)
+        self.assertEqual((diagnostic["operation"], diagnostic["status"]), ("renderer_process", -4))
+        self.assertIn("--hoa-playback-distance", diagnostic["hint"])
+        self.assertFalse(refused.exists() or Path(str(refused) + ".jsonl").exists())
+
+        def render(path, target, distance):
+            output = self.work / f"{path.stem}-{target}-{distance}.wav"
+            args = ("--hoa-playback-distance", distance) if distance else ()
+            self.run_cli("render", path, "--target", target, "-o", output, *args)
+            report = [json.loads(row) for row in Path(str(output) + ".jsonl").read_text().splitlines()]
+            segment, = [r for r in report if r["type"] == "segment"]
+            self.assertEqual(segment["hoa_playback_distance_m"], distance)
+            return wave_planes(output)
+
+        control = render(plain, "5.1", None)
+        self.assertEqual(render(plain, "5.1", 100), control)
+        self.assertEqual(render(source, "5.1", radius), control)
+        playback = .1
+        corrected = render(source, "5.1", playback)
+        self.assertEqual([len(p) for p in corrected], [len(hoa.SAMPLES)] * 6)
+        # The first impulse isolates W. The remaining directional mix obeys
+        # the first-order bilinear transfer (s + c/Rref)/(s + c/Rplay).
+        a, b = (343 / (2 * 48000 * r) for r in (radius, playback))
+        for before, after in zip(control, corrected):
+            x = y = 0
+            for row, original, actual in zip(hoa.SAMPLES, before, after):
+                w = before[0] * row[0]
+                signal = original - w
+                y = ((1 + a) * signal + (a - 1) * x + (1 - b) * y) / (1 + b)
+                self.assertAlmostEqual(actual, w + y, delta=1e-6)
+                x = signal
+        if self.binaural:
+            ears = render(plain, "binaural", None)
+            self.assertEqual(render(source, "binaural", radius), ears)
+            self.assertNotEqual(render(source, "binaural", playback), ears)
 
     def test_inspect_reports_lengths_paths_and_exact_motion_times(self):
         rows = self.rows("inspect", self.work / "programmes.wav")

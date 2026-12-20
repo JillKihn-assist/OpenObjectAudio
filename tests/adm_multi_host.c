@@ -396,6 +396,35 @@ static void check_live(const char* directory) {
     api.frame_release(held);
 }
 
+static void check_matrix_snapshot(const char* directory) {
+    source a = load(directory, "TP_0002.wav"), b = load(directory, "TP_0001.wav");
+    const ooa_adm_file_transport inputs[] = {
+        {"TP_0002", {.struct_size = sizeof(ooa_adm_input), .context = &a, .read_at = read_at, .byte_count = a.size}},
+        {"TP_0001", {.struct_size = sizeof(ooa_adm_input), .context = &b, .read_at = read_at, .byte_count = b.size}},
+    };
+    ooa_adm_reader* reader = NULL;
+    ooa_adm_metadata* metadata = NULL;
+    STATUS(api.adm_reader_open_multi(inputs, 2, NULL, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(a.bytes);
+    free(b.bytes);
+
+    /* Older bindings cannot distinguish a calculated row from a silent slot. */
+    ooa_adm_binding_view row = {.struct_size = offsetof(ooa_adm_binding_view, matrix_channel_id)};
+    STATUS(api.adm_binding(metadata, 0, &row), OOA_ABI_MISMATCH);
+    row.struct_size = sizeof(row);
+    STATUS(api.adm_binding(metadata, 0, &row), OOA_OK);
+    CHECK(row.matrix_term_count == 3 && !row.physical_track_known && row.matrix_channel_id);
+    ooa_adm_matrix_term_view term = INIT(ooa_adm_matrix_term_view);
+    STATUS(api.adm_matrix_term(metadata, 0, 1, &term), OOA_OK);
+    CHECK(term.gain == 0.5 && term.physical_track_known && term.physical_track == 1);
+    CHECK(term.transport_track == 1 && term.transport_id && !strcmp(term.transport_id, "TP_0002"));
+    STATUS(api.adm_matrix_term(metadata, 0, row.matrix_term_count, &term), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_matrix_term(metadata, UINT64_MAX, 0, &term), OOA_INVALID_ARGUMENT);
+    api.adm_metadata_release(metadata);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 53, sizeof(api), &api), OOA_OK);
@@ -413,10 +442,16 @@ int main(int argc, char** argv) {
         ooa_frame* frame = NULL;
         STATUS(api.adm_serial_read_multi(NULL, NULL, 0, 1, &frame, &diagnostic), OOA_UNSUPPORTED);
         CHECK(!frame && diagnostic.status == OOA_UNSUPPORTED);
+        if (api.adm_matrix_term)
+            STATUS(api.adm_matrix_term(NULL, 0, 0, NULL), OOA_UNSUPPORTED);
         return 0;
     }
     CHECK(capability.supported);
     check_files(argv[1]);
     check_live(argv[1]);
+    if (api.abi_minor >= 54) {
+        CHECK(api.adm_matrix_term);
+        check_matrix_snapshot(argv[1]);
+    }
     return 0;
 }

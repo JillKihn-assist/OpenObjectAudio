@@ -20,6 +20,7 @@
 #include "fixtures/dts_uhd_point_activity.hpp"
 #include "fixtures/dts_uhd_point_rem.hpp"
 #include "fixtures/dts_uhd_presentations.hpp"
+#include "fixtures/dts_uhd_psr.hpp"
 #include "fixtures/dts_uhd_split.hpp"
 #include "fixtures/dts_uhd_static.hpp"
 #ifdef OOA_HAVE_DTS_LBR
@@ -31,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <tuple>
 
 using namespace dts_fixture;
@@ -138,7 +140,8 @@ static Bytes scale_sweep(unsigned smoothing = 0) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+    const bool psr = argc == 3 && std::string_view(argv[2]) == "--psr";
+    if (argc != 2 && !psr) return 2;
     const std::filesystem::path root(argv[1]);
     std::filesystem::create_directories(root);
     const auto write = [&](const std::filesystem::path& name, const Bytes& bytes, unsigned count) {
@@ -147,6 +150,11 @@ int main(int argc, char** argv) {
         while (count--) file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         file.close();
     };
+    if (psr) {
+        write("psr.dtsuhd", dts_uhd_fixture::psr(), 1);
+        write("psr-virtual.dtsuhd", dts_uhd_fixture::psr_virtual(), 1);
+        return 0;
+    }
     write("objects.dtsuhd", dts_uhd_fixture::frame(1024), 2);
     write("objects-44100.dtsuhd", dts_uhd_fixture::frame(1024, true, {1, 0, 6}), 2);
     write("objects-88200.dtsuhd", dts_uhd_fixture::frame(1024, true, {1, 1, 7}), 2);

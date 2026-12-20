@@ -295,6 +295,8 @@ if(BUILD_TESTING)
         set(ooa_sxml_args --library "$<TARGET_FILE:ooa_shared>" --python-dir "${PROJECT_SOURCE_DIR}/python")
         add_test(NAME ooa.adm_hoa COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/adm_hoa.py" ${ooa_sxml_args})
+        add_test(NAME ooa.adm_matrix COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/adm_matrix.py" ${ooa_sxml_args})
         if(TARGET ooa_zlib)
             list(APPEND ooa_sxml_args --gzip)
         endif()
@@ -523,6 +525,12 @@ if(OOA_CLI_BOOST_PREFIX)
                 "${PROJECT_SOURCE_DIR}/tests/dts_seek_cli.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture>)
             add_test(NAME ooa.dts_mp4_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_mp4_cli.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture>)
+            add_test(NAME ooa.dts_uhd_psr COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture>)
+            add_test(NAME ooa.dts_psr_51_horizontal COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-51)
+            add_test(NAME ooa.dts_psr_51_virtual COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-51 --virtual)
         endif()
         if(TARGET ooa_dts_decoder)
             foreach(suite IN ITEMS dts_hd_container_cli dts_hd_mp4_cli)
@@ -591,7 +599,7 @@ if(OOA_ENABLE_SANITIZERS)
             ooa_dts_hra_seek_tests ooa_dts_xll_buffer_host_tests ooa_dts_standalone_xll_host_tests
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_serial_host_tests ooa_adm_transports_host ooa_adm_multi_host
-            ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player
+            ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player ooa_scene_c_api_tests
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
             ooa_stream_lifetime_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_cli ooa_cli_fixture)
         if(TARGET ${ooa_consumer})

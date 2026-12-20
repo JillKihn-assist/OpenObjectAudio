@@ -86,6 +86,7 @@ struct Options {
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     uint32_t adm_xml{};
     std::vector<AdmInput> adm_inputs; // Explicit SXML mappings, starting with --adm-transport.
+    double hoa_playback_distance_m{};
     std::string binaural_filters;           // A named filter set; empty for the default.
 };
 void usage() {
@@ -149,6 +150,9 @@ void usage() {
                  "DTS-UHD render: --dts-screen none|WIDTH,ASPECT[,AZ,EL] sets the playback screen for linked points.\n"
                  "WIDTH is the horizontal angle in degrees, ASPECT is width/height. The centre defaults to 0,0\n"
                  "(degrees, left/up positive). The default screen spans 58 degrees at aspect 1.78.\n"
+                 "--dts-panner psr-5.1 selects PSR direction gains for DTS-UHD physical points on --target 5.1.\n"
+                 "PSR requires zero spread and a point radius of at least 1. EAR remains the default.\n"
+                 "Beds and HOA keep their usual rendering.\n"
                  "DTS-UHD render: --dts-target-loudness DB (-40 to 0) and --dts-drc low|medium|high opt into\n"
                  "ooa_dts_uhd_v1 independently. Both imply --dts-uhd and require a complete presentation\n"
                  "(omit --dts-object). DRC applies explicit curves only. The default leaves levels unchanged.\n"
@@ -160,7 +164,7 @@ void usage() {
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
                  "ooa inspect ADM.wav [--programme APR_ID] [--complementary AO_ID]... [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... --target LAYOUT --output FILE.wav "
-                 "[--overwrite]\n"
+                 "[--hoa-playback-distance METRES] [--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
                  "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,9.1.6,binaural} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1,ooa-isf-916-approx-v1}] "
@@ -186,6 +190,7 @@ void usage() {
                  "--adm-input TP_0002=second.wav per additional transport. PCM tracks follow file order.\n"
                  "--complementary AO_ID presents that audioObject instead of its complementary group's default.\n"
                  "An ADM file renders to every LAYOUT of the list above, binaural at 48 kHz.\n"
+                 "--hoa-playback-distance sets the playback radius for ADM HOA near-field compensation (0.1 to 100 m).\n"
                  "--binaural-filters NAME selects the filter set of a binaural render; capabilities lists them\n"
                  "(default: oar-ambient for JOC, TrueHD, DTS scenes and ADM, each element's own for IAMF).\n";
 }
@@ -294,10 +299,12 @@ Options parse(int argc, char **argv) {
         flags.add_options()("assume-au-offset", po::bool_switch(&o.assume_au_offset),
                             "allow omitted zero outer offset in TrueHD")("target", po::value(&o.target)->required(), "target layout")(
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
+            "hoa-playback-distance", po::value<double>(), "ADM HOA playback radius in metres")(
             "binaural-filters", po::value(&o.binaural_filters), "named filter set of a binaural render");
     if (render)
         flags.add_options()("adapt-bed", po::bool_switch(&o.dts.adapt_bed), "adapt DTS bed to target speakers")(
             "dts-screen", po::value<std::string>(), "DTS-UHD playback screen")(
+            "dts-panner", po::value<std::string>(), "DTS-UHD physical point panner")(
             "dts-target-loudness", po::value<double>(), "DTS-UHD programme target in dB")(
             "dts-drc", po::value<std::string>(), "DTS-UHD low, medium or high dynamic range control")(
             "ranges", po::value<std::string>(), "DTS scene PCM ranges after edits")(
@@ -346,6 +353,12 @@ Options parse(int argc, char **argv) {
             }
         }
     }
+    if (vars.count("hoa-playback-distance")) {
+        const auto distance = vars["hoa-playback-distance"].as<double>();
+        if (!(distance >= 0.1 && distance <= 100))
+            throw po::error("--hoa-playback-distance expects a radius in [0.1,100] metres");
+        o.hoa_playback_distance_m = distance;
+    }
     if (vars.count("dts-target-loudness")) {
         const auto target = vars["dts-target-loudness"].as<double>();
         if (!(target >= -40 && target <= 0))
@@ -361,9 +374,16 @@ Options parse(int argc, char **argv) {
     }
     if (o.dts.playback_enabled() && vars.count("dts-object"))
         throw po::error("--dts-target-loudness and --dts-drc require a complete presentation without --dts-object");
+    if (vars.count("dts-panner")) {
+        if (vars["dts-panner"].as<std::string>() != "psr-5.1")
+            throw po::error("--dts-panner expects psr-5.1");
+        if (o.target != "5.1") throw po::error("--dts-panner psr-5.1 requires --target 5.1");
+        o.dts.psr_5_1 = true;
+    }
     o.dts_scene = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
                   vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-bed-order") ||
-                  vars.count("dts-scale") || vars.count("dts-screen") || vars.count("dts-adjust") || o.dts.playback_enabled();
+                  vars.count("dts-scale") || vars.count("dts-screen") || vars.count("dts-adjust") ||
+                  o.dts.psr_5_1 || o.dts.playback_enabled();
     if (vars.count("dts-screen"))
         parse_dts_screen(vars["dts-screen"].as<std::string>(), o.dts);
     for (const auto &profile : dts_hd_profiles) {
@@ -981,6 +1001,10 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
+                     {"psr_5_1", api.abi_minor >= 54 && features.at("scene_render").as_bool()},
+                     {"hoa_nfc", api.abi_minor >= 54 && features.at("scene_render").as_bool()},
+                     {"hoa_nfc_binaural", api.abi_minor >= 54 && features.at("scene_binaural").as_bool()},
+                     {"adm_matrix", has_adm_matrix(api) && features.at("adm_read").as_bool()},
                      {"adm_sxml", api.abi_minor >= 51 && features.at("adm_read").as_bool()},
                      {"adm_transports", has_adm_transports(api) && features.at("adm_read").as_bool()},
                      {"adm_multi_transport", has_adm_multi_transport(api) && features.at("adm_read").as_bool()},
@@ -1625,6 +1649,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
             throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
         if (!supports(api, OOA_CAP_DTS_UHD_OBJECTS))
             throw std::runtime_error("this libooa has no DTS-UHD XLL scene decoder (OOA_BUILD_STREAMS=ON)");
+        if (options.dts.psr_5_1 && api.abi_minor < 54)
+            throw std::runtime_error("--dts-panner psr-5.1 requires libooa ABI 1.54");
         if (options.dts.playback_enabled() && api.abi_minor < 38)
             throw std::runtime_error("--dts-target-loudness and --dts-drc require libooa ABI 1.38");
         if (!options.dts.adjustments.empty() && api.abi_minor < 36)
@@ -1688,6 +1714,8 @@ std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
     if (options.dts.hd || is_dts_uhd(options.input)) return run_dts_scene(api, options);
     if (!options.dts_scene && is_iamf(options.input)) return run_iamf(options);
     const auto movie = dts_movie(options.input);
+    if (options.dts.psr_5_1 && !movie.uhd_entry_seen)
+        throw po::error("--dts-panner requires a DTS-UHD input");
     if (options.dts_scene) return run_dts_scene(api, options, movie.uhd_entry_seen ? &movie : nullptr);
     if (movie.all_tracks.empty()) {
         if (movie.uhd_entry_seen) throw std::runtime_error(movie.message);
@@ -1758,6 +1786,8 @@ int run_adm(const ooa_api_v1 &api, const Options &options) {
         throw std::runtime_error("this libooa has no ADM reader (configure with OOA_ADM_PREFIX and OOA_BW64_PREFIX)");
     if (options.adm_xml && api.abi_minor < 51)
         throw std::runtime_error("--adm-xml requires libooa ABI 1.51");
+    if (options.hoa_playback_distance_m && api.abi_minor < 54)
+        throw std::runtime_error("--hoa-playback-distance requires libooa ABI 1.54");
     if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
         throw std::runtime_error("this libooa has no scene renderer for ADM content (configure with OOA_LIBEAR_PREFIX)");
     if (options.target == "binaural" && !supports(api, OOA_CAP_SCENE_BINAURAL))
@@ -1765,7 +1795,8 @@ int run_adm(const ooa_api_v1 &api, const Options &options) {
                                  "OOA_IAMF_PREFIX)");
     require_binaural_filters(api, options.binaural_filters);
     AdmRequest request{options.command, options.output, options.target, options.adm_inputs, options.programme_text,
-                       options.overwrite, options.complementary, options.binaural_filters, options.adm_xml};
+                       options.overwrite, options.complementary, options.binaural_filters, options.adm_xml,
+                       options.hoa_playback_distance_m};
     if (request.inputs.empty()) request.inputs.push_back({options.input, std::nullopt});
     if (options.command == "transports")
         adm_transports(api, request);
@@ -1792,14 +1823,17 @@ int main(int argc, char **argv) {
         auto options = parse(argc, argv);
         const auto api = load_api();
         if (options.command == "transports") return run_adm(api, options);
+        const bool adm_requested = options.adm_xml || options.hoa_playback_distance_m;
         if (!options.input.empty()) {
-            if (options.adm_xml) {
-                if (options.dts_scene || !adm_wave(options.input))
+            if (adm_requested) {
+                if (options.dts_scene || !adm_wave(options.input)) {
+                    if (options.hoa_playback_distance_m) throw po::error("--hoa-playback-distance requires ADM input");
                     throw po::error(options.adm_inputs.empty() ? "--adm-xml requires ADM input"
                                                                : "--adm-transport requires ADM input");
+                }
             } else if (auto result = dispatch_native(api, options)) return *result;
             reject_dts_options(options.dts);
-            const auto source = options.adm_xml ? TruehdSource::other
+            const auto source = adm_requested ? TruehdSource::other
                 : truehd_source(options.input, options.stream, options.command == "tracks",
                                 supports(api, OOA_CAP_TRUEHD_DECODE));
             if (options.segment && source != TruehdSource::container)
@@ -1807,7 +1841,7 @@ int main(int argc, char **argv) {
             if (source != TruehdSource::other) return run_truehd(api, options, source);
             if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
         }
-        if (options.adm_xml || (!options.input.empty() && adm_wave(options.input))) return run_adm(api, options);
+        if (adm_requested || (!options.input.empty() && adm_wave(options.input))) return run_adm(api, options);
         if (!options.complementary.empty()) throw po::error("--complementary applies to ADM input");
         eac3_programme(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");

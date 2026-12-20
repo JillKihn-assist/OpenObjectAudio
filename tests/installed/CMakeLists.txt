@@ -218,6 +218,8 @@ if(OOA_EXPECTED_FEATURES)
         set(sxml_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
         add_test(NAME ooa.installed_adm_hoa COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../adm_hoa.py" ${sxml_args})
+        add_test(NAME ooa.installed_adm_matrix COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../adm_matrix.py" ${sxml_args})
         if(OOA_EXPECT_ADM_GZIP)
             list(APPEND sxml_args --gzip)
         endif()

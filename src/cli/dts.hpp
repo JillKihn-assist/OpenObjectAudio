@@ -38,6 +38,7 @@ struct DtsOptions {
     std::optional<unsigned> mix_drc_percent;
     std::optional<uint32_t> uhd_presentation; // Ordinal among selectable presentations.
     bool adapt_bed{};
+    bool psr_5_1{};
     uint32_t screen_mode{OOA_ADM_SCREEN_DEFAULT};
     ooa_adm_screen screen{};
     std::vector<uint8_t> object_ids;
@@ -55,6 +56,7 @@ struct DtsOptions {
 
     void configure_renderer(ooa_render_config &config) const {
         if (adapt_bed) config.required_flags |= OOA_SCENE_ADAPT_BED;
+        if (psr_5_1) config.required_flags |= OOA_RENDER_PSR_5_1;
         if (playback_enabled()) {
             config.required_flags |= OOA_RENDER_DTS_UHD_V1;
             config.dts_playback = playback;

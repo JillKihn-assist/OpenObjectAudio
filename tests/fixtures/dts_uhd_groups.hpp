@@ -24,7 +24,8 @@ inline Bits header(bool sync, std::initializer_list<unsigned> ids) {
 
 // Type 6 single point or type 7 triplet referencing one XLL channel.
 inline void source(Bits& md, unsigned waveform, std::initializer_list<unsigned> azimuths,
-                   unsigned gain = 60, bool fixed = true, bool active = true, unsigned smoothing = 0) {
+                   unsigned gain = 60, bool fixed = true, bool active = true, unsigned smoothing = 0,
+                   unsigned elevation = 60) {
     const bool triplet = azimuths.size() == 3;
     md.put(1, 1); md.put(1, fixed); md.put(1, active);
     md.put(3, triplet ? 7 : 6); md.put(3, 7); md.put(1, 0);
@@ -37,7 +38,9 @@ inline void source(Bits& md, unsigned waveform, std::initializer_list<unsigned> 
     unsigned index = 0;
     for (auto azimuth : azimuths) {
         if (triplet) md.put(2, index++);
-        md.put(2, 1); md.put(8, azimuth); md.put(1, 0);
+        md.put(2, 1); md.put(8, azimuth);
+        if (elevation == 60) md.put(1, 0);
+        else { md.put(2, 3); md.put(7, elevation); }
     }
     md.put(2, 3); md.put(5, smoothing); md.put(1, 0); // Explicit lambda, no extension.
 }

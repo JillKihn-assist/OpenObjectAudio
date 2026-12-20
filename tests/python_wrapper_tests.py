@@ -5167,6 +5167,41 @@ class SceneTests(unittest.TestCase):
             self.assertAlmostEqual(left_pcm[i], x, delta=1e-7)
             self.assertAlmostEqual(right_pcm[i], y, delta=1e-7)
 
+    def test_point_panner_selection(self):
+        enabled = self.library.abi >= (1, 54) and self.library.capabilities()["scene_render"]
+        self.assertEqual(self.library.can_render_psr_5_1(), enabled)
+        self.assertEqual(self.library.capability_report()["psr_5_1"], enabled)
+        for layout, profile, panner in (("5.1", "scene", "unknown"), ("5.1", "oamd", "psr-5.1"),
+                                         ("7.1", "scene", "psr-5.1"), ("binaural", "scene", "psr-5.1")):
+            with self.subTest(layout=layout, profile=profile, panner=panner), self.assertRaises(ValueError):
+                self.library.renderer(layout, sample_rate=48000, profile=profile, point_panner=panner)
+        with patch.object(self.library, "abi", (1, 53) if enabled else self.library.abi):
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.renderer("5.1", sample_rate=48000, point_panner="psr-5.1")
+            self.assertEqual(missing.exception.feature, "psr_5_1")
+        if not enabled:
+            return
+
+        # The upper left-front virtual speaker folds to FL alone in TS 103 584 Tables 34 and 60.
+        S = ooa.scene
+        source = S.Endpoint((-0.5, 0.5, math.sqrt(0.5)), 1)
+        step = S.Update(7, "physical_linear", "initial", 0, 0, source, source)
+        point = S.Element(7, "object", (3,), ())
+        frame = S.SceneFrame(0, 48000, 0, 1, (0, 1), (3,), (array.array("f", [1]),), (point,), (step,))
+
+        def gains(**options):
+            with self.library.renderer("5.1", sample_rate=48000, **options) as renderer:
+                return tuple(plane[0] for plane in renderer.process(frame).planes)
+
+        default = gains()
+        self.assertEqual(default, gains(point_panner="ear"))
+        self.assertAlmostEqual(default[0], .921281, delta=1e-6)
+        self.assertAlmostEqual(default[4], .340553, delta=1e-6)
+        psr = gains(point_panner="psr-5.1")
+        self.assertEqual(len(psr), 6)
+        for value, expected in zip(psr, (1, 0, 0, 0, 0, 0)):
+            self.assertAlmostEqual(value, expected, delta=1e-6)
+
     def test_point_controls_roundtrip_and_legacy(self):
         S = ooa.scene
         if self.library.abi < (1, 34) and not hasattr(S, "PointControls"):

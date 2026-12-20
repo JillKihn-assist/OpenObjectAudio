@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <ooa/dts_uhd_scene.hpp>
 #include <ooa/dts_uhd_xll.hpp>
 #include "../src/dts/xll_bed.hpp"
 
+#include "fixtures/dts_uhd_psr.hpp"
 #include "fixtures/dts_uhd_split.hpp"
 
 #include <algorithm>
@@ -176,16 +178,80 @@ Bytes channel_sets(bool pair) {
     return data;
 }
 
-Bytes common_header(unsigned sets, unsigned segment_exponent, unsigned bytes, unsigned band_crc = 0) {
+Bytes common_header(unsigned sets, unsigned segment_exponent, unsigned bytes, unsigned band_crc = 0,
+                    unsigned mask_bits = 1) {
     const unsigned size = 16 + (4 - bytes % 4) % 4;
     Bits header;
     header.put(32, 0x41a29547); header.put(4, 0); header.put(8, size - 1);
     header.put(5, 15); header.put(16, bytes + size - 1);
     header.put(4, sets - 1); header.put(4, 1); header.put(4, segment_exponent);
-    header.put(5, 11); header.put(2, band_crc); header.put(6, 0);
+    header.put(5, 11); header.put(2, band_crc); header.put(1, 0); header.put(5, mask_bits - 1);
     header.data.resize(size - 2);
     header.crc(4);
     return header.data;
+}
+
+#ifdef OOA_TEST_DCA
+// TS 102 114 §8.3. Replace the unmapped 8-byte subheader of the
+// two-channel fixture with direct L/R. Move the two 12-bit NAVI lengths
+// and their CRC ahead of the residuals, leaving both segments intact.
+Bytes psr_stereo(std::span<const std::uint8_t> chunk) {
+    CHECK(chunk.size() == 8 + 1026 + 1025 + 5);
+    Bits set;
+    set.put(10, 11); set.put(4, 1); set.put(2, 3);
+    set.put(5, 15); set.put(5, 15); set.put(4, 12); set.put(4, 0);
+    set.put(4, 0xb); set.put(11, 6); set.put(13, 0);
+    set.data.resize(10);
+    set.crc();
+    set.data.insert(set.data.end(), chunk.end() - 5, chunk.end());
+    set.data.insert(set.data.end(), chunk.begin() + 8, chunk.end() - 5);
+    auto xll = common_header(1, 8, static_cast<unsigned>(set.data.size()), 0, 11);
+    xll.insert(xll.end(), set.data.begin(), set.data.end());
+    return dts_fixture::wrap_xll(xll, 2, 16);
+}
+#endif
+
+// Verify the two unprocessed signals behind the TS 103 584 comparison.
+// Read through each object's binding so a waveform swap also fails here.
+void psr_waveforms() {
+    const auto bytes = dts_uhd_fixture::psr();
+    std::span<const std::uint8_t> input{bytes};
+    DtsUhdDirectoryProbe probe;
+    DtsUhdSceneDecoder decoder;
+#ifdef OOA_TEST_DCA
+    DtsDecoder dca;
+#endif
+    for (unsigned step = 0; step < 240; ++step) {
+        const auto unit = probe.probe_frame(input, true);
+        CHECK(unit.status == DtsProbeStatus::frame_ready && unit.consumed_bytes <= input.size());
+        const auto decoded = decoder.decode(unit.frame, 1, step * 512);
+        CHECK(decoded && decoded.waveform_count == 2);
+#ifdef OOA_TEST_DCA
+        CHECK(unit.frame.audio.size() == 2 && unit.frame.audio[1].id == 0x41);
+        const auto reference = dca.decode(psr_stereo(unit.frame.audio[1].bytes));
+        CHECK(reference && reference.profile == DtsPcmProfile::hd_ma && !reference.compatibility_fallback);
+        CHECK(reference.channels == 2 && reference.frames == 512);
+#endif
+        const auto& elements = decoded.frame->data().elements;
+        for (unsigned id : {7u, 11u}) {
+            const auto it = std::ranges::find(elements, ElementId{1 + 256 * id}, &SceneElement::id);
+            CHECK(it != elements.end());
+            const auto signal = std::get<MonoObject>(it->content).signal;
+            const auto* plane = decoded.frame->plane(signal);
+            CHECK(plane && plane->samples.size() == 512);
+            for (unsigned n = 0; n < 512; ++n) {
+                const int t = static_cast<int>((step % 24) * 512 + n);
+                const int magnitude = (id == 7 ? 9000 : 3000) + t;
+                const int sample = (t & (id == 7 ? 2 : 1)) ? -magnitude : magnitude;
+                CHECK(plane->samples[n] == sample / 32768.0f);
+#ifdef OOA_TEST_DCA
+                CHECK(plane->samples[n] == reference.pcm[2 * n + (id == 7 ? 1 : 0)]);
+#endif
+            }
+        }
+        input = input.subspan(unit.consumed_bytes);
+    }
+    CHECK(input.empty());
 }
 
 void multi_set_navigation() {
@@ -361,6 +427,7 @@ void boundaries() {
 
 int main() try {
     independent_planes();
+    psr_waveforms();
     split_planes();
     multi_set_navigation();
     long_segments();
