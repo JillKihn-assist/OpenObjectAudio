@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+cmake_minimum_required(VERSION 3.24)
+project(adm_objects_author LANGUAGES CXX)
+include(FetchContent)
+set(CMAKE_CXX_STANDARD 20)
+
+# Build stock EBU sources (Apache-2.0), separate from the SDK's private variants.
+set(MATERIALS "" CACHE PATH "Local archives named by SHA-256, as in the SDK build")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/adm/pinned.json" adm_pin)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/bw64/pinned.json" bw64_pin)
+string(JSON adm_sha GET "${adm_pin}" adm archive_sha256)
+string(JSON bw64_sha GET "${bw64_pin}" archive_sha256)
+string(JSON boost_version GET "${adm_pin}" boost version)
+find_package(Boost ${boost_version} EXACT REQUIRED)
+foreach(lib IN ITEMS adm bw64)
+    set(archive "${MATERIALS}/${${lib}_sha}")
+    if(NOT EXISTS "${archive}")
+        message(FATAL_ERROR "Supply -DMATERIALS with the lib${lib} archive ${${lib}_sha}")
+    endif()
+    FetchContent_Declare(stock_${lib} URL "${archive}" URL_HASH SHA256=${${lib}_sha})
+endforeach()
+FetchContent_MakeAvailable(stock_adm stock_bw64)
+
+add_executable(adm_objects_author author.cpp)
+target_link_libraries(adm_objects_author PRIVATE adm bw64)
