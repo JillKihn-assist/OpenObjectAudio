@@ -1,0 +1,10 @@
+{
+  "standard": "ETSI TS 103 190-1 V1.4.1 (2025-07)",
+  "reference": "Annex A.1, Tables A.1 to A.12",
+  "source_url": "https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p0.zip",
+  "archive_sha256": "8c827f84e568c2df541e4ac51a1d4cf81fdf2dc48e9aaefcadf608811f7e3ea4",
+  "member": "ts_103190_tables.c",
+  "member_sha256": "5832889afb5828b567447f59c219c820baea5cf864c698833de0f9cc6249d483",
+  "notice": "Copyright (c) ETSI 2025 and European Broadcasting Union 2025. All rights reserved.",
+  "header_sha256": "c92e715bbbdf1dbea4c90a1887ac2d5bb5efe909d52447122fc61fecf51d9894"
+}

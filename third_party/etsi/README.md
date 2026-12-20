@@ -72,3 +72,21 @@ python3 tests/isf_tables_tests.py /path/to/ts_10319002v010201p0.zip /tmp/ooa-isf
 ```
 
 生成的 `ooa_etsi_isf_tables.hpp` 保留 60 张表的 C float 字面量，提供 `ooa::etsi_ts103190::isf_matrices`。各行按 M/U/L/Z 环分量标识，各列使用 A.27 的全频扬声器身份，顺序沿用附件中对应矩阵的存储顺序。规范表 A.25、A.26 的 50、70、90 后缀在附件中写作 5、7、9。LFE 单独传递。两只顶置扬声器的矩阵使用 Tl/Tr，四只顶置扬声器的矩阵使用 Tfl/Tfr/Tbl/Tbr。9.x.2 在七个地面声道后依次存放屏幕左右 Lscr/Rscr 和顶部 Tl/Tr。9.x.4 先存放四个顶部输出，再存放 Lscr/Rscr。生成目录中的 `provenance.json` 记录来源、权利说明、60 张表的维度及头文件 SHA-256。使用和分发附件数据时适用 ETSI 及其贡献者的权利与授权条件。
+
+## TS 103 190-1 的 AC-4 ASF 码表
+
+[TS 103 190-1 V1.4.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf) 的[电子附件](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p0.zip)中，A.1 表给出比例因子码书，A.2 至 A.12 表给出 11 本频谱码书。[提取器](../../tools/extract_ac4_asf.py)核对[固定版本和摘要](ac4-asf-pinned.json)，在本地生成前缀树及来源记录。附件和生成头留在构建目录。使用前核对附件权利声明和适用条件。
+
+先按 [KISS FFT](../kissfft/README.md) 准备 131.2.0 双精度前缀。从源码树根目录运行以下命令，`OOA_AC4_ASF_ARCHIVE` 用于额外的逐码字对照。
+
+```sh
+archive=/path/to/ts_10319001v010401p0.zip
+python3 -B tools/extract_ac4_asf.py "$archive" build/ac4-tables
+cmake -S . -B build/asf -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DOOA_BUILD_STREAMS=ON -DOOA_KISSFFT_PREFIX=/tmp/ooa-kissfft \
+  -DOOA_AC4_ASF_TABLES_DIR="$PWD/build/ac4-tables" -DOOA_AC4_ASF_ARCHIVE="$archive"
+cmake --build build/asf --target ooa_streams ooa_ac4_probe_tests ooa_ac4_asf_tests ooa_ac4_synthesis_tests
+ctest --test-dir build/asf --output-on-failure -R '^ooa\.ac4_'
+```
+
+[`tests/ac4_asf_tables.py`](../../tests/ac4_asf_tables.py) 直接编译固定附件的数组，将 1,362 个码字输入生成树，核对解出的索引和位数。`stream-tools` 安装组件保留 `share/OOAStreams/ac4-asf/ooa-ac4-asf.json` 和 KISS FFT 许可。[单声道解码范围](../../docs/formats/ac4.md#单声道-asf-解码)
