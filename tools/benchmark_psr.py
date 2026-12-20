@@ -30,6 +30,8 @@ CASES = {
     "arc": (True, 354, 0),
     "cap": (True, 0, 354),
     "wide-arc-cap": (True, 354, 354),
+    "alternating": (True, 354, 354),
+    "paired": (True, 354, 354),
     "horizontal": (True, 354, 354),
     "sphere": (True, 354, 360),
     "hold": (True, 354, 354),
@@ -87,6 +89,18 @@ def frames(lib, case, args):
             t = math.tau * (start // n) / args.blocks
             point = s.Endpoint((math.cos(t), math.sin(t), math.sin(3 * t)), 1.)
             motions = (s.Update(7, "physical_linear", "initial", start, start, point, point),)
+        if case in ("alternating", "paired"):
+            # Two moving paths separated by 120 degrees. Advance both
+            # continuously to avoid hitting the cache of held positions.
+            stride = 1 if case == "alternating" else 2
+            updates = []
+            for i in range(start, start + n):
+                t = math.tau * i / duration
+                az = t + ((i // stride) % 2) * math.tau / 3
+                point = s.Endpoint((math.cos(az), math.sin(az), .125 * math.sin(t)), 1.)
+                updates.append(s.Update(7, "physical_linear", "initial" if i == start else "update",
+                                        i, i, point, point))
+            motions = tuple(updates)
         signals = (array("f", ((i % 251 - 125.5) / 256 for i in range(start, start + n))),)
         if case == "two-holds":
             signals += (array("f", ((i % 61 - 30.5) / 128 for i in range(start, start + n))),)

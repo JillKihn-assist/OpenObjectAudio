@@ -6,7 +6,7 @@
 namespace ooa::detail {
 
 // Point amplitudes before normalization, output L R C Ls Rs.
-[[nodiscard]] inline std::array<double, 5> psr_51_raw(psr::Vector p) noexcept {
+[[nodiscard]] inline std::array<double, 5> psr_51_raw(psr::Vector p, psr::RayHint* hint = nullptr) noexcept {
     using namespace psr;
     // ETSI TS 103 584, Table 3 and §6.3.2.1. Tables 34 and 60 have
     // identical folds, so the two hemispheres share the same 15 triangles.
@@ -14,7 +14,7 @@ namespace ooa::detail {
     static constexpr std::array upper{Vector{.5, .5, h}, Vector{.5, -.5, h}, Vector{-.5, .5, h}, Vector{-.5, -.5, h}};
     static constexpr auto hull = make_hull<7 + 2 * 4>(hemisphere(equator5, upper));
     p.z = std::abs(p.z);
-    const auto gains = hull.pan(p);
+    const auto gains = hull.pan(p, hint);
 
     // §6.5.2 and Tables 34, 60. Convert -0.4576 dB and -10 dB to
     // amplitude before adding the virtual contributions to the direct ones.

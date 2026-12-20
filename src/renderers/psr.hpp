@@ -92,13 +92,33 @@ struct VirtualHull {
         }
     }
 
-    Gains pan(Vector p, const Folds& folds) const noexcept {
-        Gains gains{};
-        for (const auto& [left, right, i, j] : arcs) {
-            const double a = dot(left, p), b = dot(right, p);
+    Gains pan(Vector p, const Folds& folds, RayHint* hint = nullptr) const noexcept {
+        // Pin which product is rounded first. Loop unrolling can otherwise
+        // contract opposite products on a hint hit and an ordered search.
+        const auto project = [&](Vector row) {
+#ifdef FP_FAST_FMA
+            return std::fma(row.x, p.x, row.y * p.y);
+#else
+            return row.x * p.x + row.y * p.y;
+#endif
+        };
+        // Step zero tries the previous arc. Only a strict interior hit
+        // can bypass the ordered search, including the test for the cap.
+        const auto candidate = hint ? hint->first : N;
+        for (unsigned step = candidate < N ? 0 : 1; step <= N; ++step) {
+            const auto index = static_cast<std::uint8_t>(step == 0 ? candidate : step - 1);
+            const auto& arc = arcs[index];
+            const double a = project(arc.left), b = project(arc.right);
+            if (step == 0 && (a <= interior || b <= interior)) continue;
             if (a < -epsilon || b < -epsilon) continue;
+            if (hint) *hint = {index, index};
             const double l = std::max(0., a), r = std::max(0., b);
-            if (p.z > l + r + epsilon) continue;
+            if (p.z > l + r + epsilon) {
+                if (step == 0) break;
+                continue;
+            }
+            Gains gains{};
+            const auto i = arc.i, j = arc.j;
             // The horizontal contributions from both virtual speakers
             // total p.z at 45°. The two diagonal splits give the smallest
             // and largest possible left contribution. Average them before
@@ -112,7 +132,11 @@ struct VirtualHull {
             for (unsigned k = 0; k < N; ++k) gains[k] += first * folds[i][k] + second * folds[j][k];
             return gains;
         }
+        return pole(p, folds);
+    }
 
+    Gains pole(Vector p, const Folds& folds) const noexcept {
+        Gains gains{};
         Gains cap{};
         for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
         for (const auto& edge : diagonals) {
@@ -153,13 +177,13 @@ inline const auto folds7 = virtual_folds(equator7, virtual7);
 // Lower-hemisphere virtual speakers fold into the equator only. Let
 // point and extent consumers work on exactly the contributing channels.
 template<class Visit>
-inline auto pan(PsrLayout layout, Vector p, Visit visit) noexcept {
+inline auto pan(PsrLayout layout, Vector p, Visit visit, RayHint* hint = nullptr) noexcept {
     const bool upper = p.z > 0;
     p.z = std::abs(p.z);
     if (layout == PsrLayout::surround_5_1_4)
-        return upper ? visit(upper54.pan(p)) : visit(virtual5.pan(p, folds5));
-    if (layout == PsrLayout::surround_7_1_4 && upper) return visit(upper74.pan(p));
-    return visit(virtual7.pan(p, folds7));
+        return upper ? visit(upper54.pan(p, hint)) : visit(virtual5.pan(p, folds5, hint));
+    if (layout == PsrLayout::surround_7_1_4 && upper) return visit(upper74.pan(p, hint));
+    return visit(virtual7.pan(p, folds7, hint));
 }
 
 } // namespace psr

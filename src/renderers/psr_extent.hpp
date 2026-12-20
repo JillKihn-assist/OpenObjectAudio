@@ -13,6 +13,7 @@ namespace psr {
 // OOA quadrature for the angular metadata in TS 103 491 §7.8.11.28.
 // TS 103 584 §5.2.1 specifies the point panner on the unit sphere.
 inline constexpr unsigned cell_degrees = 15;
+inline constexpr unsigned ring_degrees = 60;
 
 template<class Visit>
 inline void spread_axis(double centre_deg, double width, bool reflect_full, Visit sample) noexcept {
@@ -61,8 +62,8 @@ inline void cap_samples(double az, double el, double aperture, double weight, Vi
         const Vector v = cross(p, u);
         // Ring width in normalized cap area is proportional to the
         // aperture interval. A partial final ring uses its own midpoint.
-        for (double start = 0; start < aperture; start += 60) {
-            const double length = std::min(60., aperture - start);
+        for (double start = 0; start < aperture; start += ring_degrees) {
+            const double length = std::min<double>(ring_degrees, aperture - start);
             const double share = weight * fraction * (length / aperture) / 12;
             // Preserve the transverse radius even if z rounds to unity.
             const double drop = depth * ((start + .5 * length) / aperture);
@@ -90,7 +91,7 @@ struct Accumulator {
 
     // Integrate squared amplitudes directly. Unit-power normalization
     // becomes a single scale factor per ray.
-    void add(std::optional<PsrLayout> layout, Vector p, double weight) noexcept {
+    void add(std::optional<PsrLayout> layout, Vector p, double weight, RayHint* hint = nullptr) noexcept {
         const auto accumulate = [&](auto gains) {
             double norm = 0;
             for (auto& g : gains) {
@@ -100,16 +101,16 @@ struct Accumulator {
             const double scale = weight / norm;
             for (unsigned i = 0; i < gains.size(); ++i) power[pcm_plane(i)] += scale * gains[i];
         };
-        if (layout) pan(*layout, p, accumulate);
-        else accumulate(psr_51_raw(p));
+        if (layout) pan(*layout, p, accumulate, hint);
+        else accumulate(psr_51_raw(p, hint));
         total += weight;
     }
 };
 
-// Above 330° the fixed longitude contribution depends on latitude and
-// spread, but not on the moving centre's longitude. Keep the weighted
-// half-grid intact so the summation order is unchanged on a cache hit.
-struct FixedLongitude {
+struct ExtentScratch {
+    // Above 330° the fixed longitude contribution depends on latitude and
+    // spread, but not on the moving centre's longitude. Keep the weighted
+    // half-grid intact so the summation order is unchanged on a cache hit.
     struct Key {
         std::optional<PsrLayout> layout;
         double elevation, width, height;
@@ -118,10 +119,20 @@ struct FixedLongitude {
     };
     Key key{};
     Accumulator half;
+    Vector previous{}, hint_centre{};
+    bool crossed{};
+
+    // One moving turn and half a reflected turn. At each longitude use
+    // either two cap grids or two full latitude sweeps. Hints can follow
+    // any previous grid, even after a seek or switching objects.
+    static constexpr auto longitudes = (360 + 180) / cell_degrees;
+    static constexpr auto cap = 2 * (360 / ring_degrees) * bearings.size();
+    static constexpr auto rectangle = 2 * (360 / cell_degrees);
+    std::array<RayHint, longitudes * std::max<std::size_t>(cap, rectangle)> hints{};
 };
 
 inline auto angular_power(std::optional<PsrLayout> layout, double az, double el, bool arc_cap,
-                          PointSpread spread, FixedLongitude* fixed) noexcept {
+                          PointSpread spread, ExtentScratch* scratch) noexcept {
     Accumulator sum, half;
     const auto aperture = arc_cap ? spread.second : 0.;
     // A latitude arc collapses at either pole. A complete sphere has no
@@ -132,12 +143,25 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         spread.first = 0;
     }
     if (full < 1) {
-        const FixedLongitude::Key key{layout, el, spread.first, spread.second, arc_cap};
-        const bool reuse = fixed && spread.first > 330 && fixed->key == key;
+        const ExtentScratch::Key key{layout, el, spread.first, spread.second, arc_cap};
+        const bool reuse = scratch && spread.first > 330 && scratch->key == key;
+        RayHint* hint = nullptr;
+        if (scratch) {
+            const auto centre = direction(az, el);
+            const bool crossing = dot(centre, scratch->previous) < 0;
+            // A single jump seeds the next trajectory. For interleaved
+            // hemispheres keep the hints for the returning trajectory.
+            if (!crossing || !scratch->crossed || dot(centre, scratch->hint_centre) >= 0) {
+                hint = scratch->hints.data();
+                scratch->hint_centre = centre;
+            }
+            scratch->previous = centre;
+            scratch->crossed = crossing;
+        }
         // A rectangle shares latitude rows across all longitudes. The
         // moving and fixed grids each span at most one complete turn.
         struct Latitude { double sine, cosine, weight; };
-        std::array<Latitude, 2 * (360 / cell_degrees)> latitudes;
+        std::array<Latitude, ExtentScratch::rectangle> latitudes;
         unsigned count = 0;
         if (aperture == 0) {
             spread_axis(el, spread.second, false, [&](double e, double weight, bool) {
@@ -151,20 +175,24 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         spread_axis(az, spread.first, true, [&](double a, double weight, bool reflect) {
             if (reflect && reuse) return;
             auto& dest = reflect ? half : sum;
+            const auto add = [&](Vector p, double w) { dest.add(layout, p, w, hint ? hint++ : nullptr); };
             if (aperture > 0) {
-                cap_samples(a, el, aperture, (1 - full) * weight, [&](Vector p, double w) { dest.add(layout, p, w); });
+                cap_samples(a, el, aperture, (1 - full) * weight, add);
             } else {
                 // Extending the meridian through a pole rotates the azimuth by 180°.
                 const double angle = a * std::numbers::pi / 180;
                 const double c = std::cos(angle), s = std::sin(angle);
                 for (unsigned i = 0; i < count; ++i) {
                     const auto [z, radius, share] = latitudes[i];
-                    dest.add(layout, {radius * c, radius * s, z}, weight * share);
+                    add({radius * c, radius * s, z}, weight * share);
                 }
             }
         });
-        if (reuse) half = fixed->half;
-        else if (fixed && half.total > 0) *fixed = {key, half};
+        if (reuse) half = scratch->half;
+        else if (scratch && half.total > 0) {
+            scratch->key = key;
+            scratch->half = half;
+        }
     }
     if (full > 0)
         cap_samples(0, 90, 360, full, [&](Vector p, double w) { sum.add(layout, p, w); });
@@ -191,7 +219,7 @@ struct PsrExtentPower {
 // the nearer attenuation to preserve a finite gain/radius for large radii.
 [[nodiscard]] inline PsrExtentPower psr_extent_power(std::optional<PsrLayout> layout, double az, double el,
                                                      bool arc_cap, PointSpread spread, PointRadius radial,
-                                                     psr::FixedLongitude* fixed = nullptr) noexcept {
+                                                     psr::ExtentScratch* scratch = nullptr) noexcept {
     PsrExtentPower out;
     out.scale_radius = std::max(1., std::min(radial.radius, radial.radius_aux));
     double directional = 0, uniform = 0;
@@ -213,7 +241,7 @@ struct PsrExtentPower {
             if (layout) point(psr_gains(*layout, az, el));
             else point(psr_51_gains(az, el));
         } else {
-            const auto sum = psr::angular_power(layout, az, el, arc_cap, spread, fixed);
+            const auto sum = psr::angular_power(layout, az, el, arc_cap, spread, scratch);
             const double scale = directional / sum.total;
             for (unsigned i = 0; i < sum.power.size(); ++i) out.power[i] = sum.power[i] * scale;
         }

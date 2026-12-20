@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <numbers>
 
 namespace ooa::detail::psr {
@@ -46,9 +47,25 @@ struct Triangle {
     std::array<unsigned, 3> vertices;
     bool sole_triangle; // Exactly three speakers on this supporting plane.
     std::array<Vector, 3> inverse;
+
+    auto solve(Vector p) const noexcept {
+        return std::array{dot(inverse[0], p), dot(inverse[1], p), dot(inverse[2], p)};
+    }
 };
 
 inline constexpr double epsilon = 1e-12;
+
+// A moving grid ray often stays in the same triangle, pair of diagonal
+// splits or virtual arc. Indices only suggest where to try the new ray.
+struct RayHint {
+    std::uint8_t first{}, second{};
+};
+
+// Stay clear of all neighbours' tolerance bands. For these hulls the
+// gap 1 - n.s of a speaker off a supporting plane is between 1/8 and 4.
+// Three gains at -epsilon can cover at most 12*epsilon of gap. Opposite
+// sides of a quad diagonal have inverse gain ratios below 2.
+inline constexpr double interior = 128 * epsilon;
 
 template<std::size_t Vertices, std::size_t Faces>
 struct Hull {
@@ -57,14 +74,41 @@ struct Hull {
     // ETSI TS 103 584 §6.5.3. On a quadrilateral the ray can meet both
     // diagonal splits. An edge and any triangle containing it represent
     // one solution, even when their third gains straddle the tolerance.
-    std::array<double, Vertices> pan(Vector p) const noexcept {
+    std::array<double, Vertices> pan(Vector p, RayHint* hint = nullptr) const noexcept {
         std::array<double, Vertices> gains{};
+        const auto inside = [](const auto& g) {
+            return g[0] > interior && g[1] > interior && g[2] > interior;
+        };
+        if (hint && hint->first < Faces && hint->second < Faces) {
+            const auto& a = triangles[hint->first];
+            const auto g = a.solve(p);
+            if (inside(g)) {
+                if (a.sole_triangle) {
+                    for (unsigned i = 0; i < 3; ++i) gains[a.vertices[i]] = g[i];
+                    return gains;
+                }
+                if (hint->first != hint->second) {
+                    const auto& b = triangles[hint->second];
+                    const auto f = b.solve(p);
+                    if (inside(f)) {
+                        for (unsigned i = 0; i < 3; ++i) gains[a.vertices[i]] = g[i];
+                        for (unsigned i = 0; i < 3; ++i) gains[b.vertices[i]] += f[i];
+                        return gains;
+                    }
+                }
+            }
+        }
+
+        // On a miss or near any edge, keep the canonical search order.
         unsigned first = 0;
-        for (const auto& [v, sole_triangle, inverse] : triangles) {
-            const std::array g{dot(inverse[0], p), dot(inverse[1], p), dot(inverse[2], p)};
+        for (std::uint8_t index = 0; index < Faces; ++index) {
+            const auto& triangle = triangles[index];
+            const auto& v = triangle.vertices;
+            const auto g = triangle.solve(p);
             if (g[0] < -epsilon || g[1] < -epsilon || g[2] < -epsilon) continue;
-            if (!first && sole_triangle && g[0] > epsilon && g[1] > epsilon && g[2] > epsilon) {
+            if (!first && triangle.sole_triangle && g[0] > epsilon && g[1] > epsilon && g[2] > epsilon) {
                 for (unsigned i = 0; i < 3; ++i) gains[v[i]] = g[i];
+                if (hint) *hint = {index, index};
                 return gains;
             }
             unsigned active = 0;
@@ -74,7 +118,11 @@ struct Hull {
             if (first && (shared == first || shared == active)) continue;
             for (unsigned i = 0; i < 3; ++i)
                 if (g[i] > epsilon) gains[v[i]] += g[i];
-            if (first) break;
+            if (first) {
+                if (hint) hint->second = index;
+                break;
+            }
+            if (hint) *hint = {index, index};
             first = active;
         }
         // The mean's divisor cancels in final normalization.

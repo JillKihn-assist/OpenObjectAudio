@@ -177,13 +177,13 @@ void cap_motion(Layout layout) {
 }
 
 void longitude_motion() {
-    ooa::detail::psr::FixedLongitude fixed;
+    ooa::detail::psr::ExtentScratch scratch;
     const auto move = [&](Layout layout, double el, bool arc, double w, double h) {
         const ooa::PointSpread spread{0, 1, w, h};
         for (const double az : {-179., 13., 87.}) {
             const ooa::PointRadius radial{0, 1, az < 0 ? 1. : .5, 2.};
             const auto expected = ooa::detail::psr_extent_power(layout, az, el, arc, spread, radial);
-            const auto actual = ooa::detail::psr_extent_power(layout, az, el, arc, spread, radial, &fixed);
+            const auto actual = ooa::detail::psr_extent_power(layout, az, el, arc, spread, radial, &scratch);
             if (actual.power != expected.power || actual.scale_radius != expected.scale_radius)
                 throw std::runtime_error("fixed longitude grid changed moving source");
         }
@@ -202,6 +202,44 @@ void longitude_motion() {
     move(surround_5_1_4, -90, true, 360, 354);
 }
 
+void ray_motion(Layout layout) {
+    using namespace ooa::detail::psr;
+    RayHint hint;
+    const auto check_ray = [&](double az, double el) {
+        const auto p = direction(az, el);
+        Accumulator full, moving;
+        full.add(layout, p, 1.);
+        moving.add(layout, p, 1., &hint);
+        if (moving.power != full.power) throw std::runtime_error("ray history changed PSR power");
+    };
+    // Approach the same edges from opposite faces, including the virtual
+    // ring, the shared equator and the diagonals through the pole.
+    for (double sign : {-1., 1.}) {
+        for (double az : {-135., -110., -90., -45., -30., 0., 30., 45., 90., 110., 135., 180.}) {
+            for (double el : {-45., 0., 30., 45., 90.}) {
+                for (double d : {2., 1., 1e-9, 5e-11, 0., -5e-11, -1e-9, -1.})
+                    check_ray(az + sign * d, el - sign * d);
+            }
+        }
+    }
+
+    ExtentScratch scratch, interleaved;
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto az = 35. + i * .25, el = -1.5 + i * .25;
+        const bool arc = i % 4 != 0;
+        const ooa::PointSpread spread{0, 1, 354. + .125 * i, 359. - .125 * i};
+        const auto full = ooa::detail::psr_extent_power(layout, az, el, arc, spread, {});
+        const auto moving = ooa::detail::psr_extent_power(layout, az, el, arc, spread, {}, &scratch);
+        if (moving.power != full.power) throw std::runtime_error("moving grid changed PSR power");
+        // Start some blocks cold and others immediately after an object
+        // in the opposite hemisphere. Each ray must keep identical power.
+        if (i % 5 == 0) interleaved = {};
+        else (void)ooa::detail::psr_extent_power(layout, az - 180., -el, arc, spread, {}, &interleaved);
+        const auto resumed = ooa::detail::psr_extent_power(layout, az, el, arc, spread, {}, &interleaved);
+        if (moving.power != resumed.power) throw std::runtime_error("block history changed PSR power");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -214,6 +252,7 @@ int main() {
             angular(layout);
             spread_boundaries(layout);
             cap_motion(layout);
+            ray_motion(layout);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
