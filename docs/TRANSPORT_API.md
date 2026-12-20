@@ -79,7 +79,7 @@ ooa_hdmi --inspect core.iec
 
 例如 48 kHz 的 Express 扩展帧用 32 kHz 参考时钟计时。4,096 个刻度对应 6,144 个节目样本，双通道载波以 128 kHz 交付 16,384 帧，三者都是 128 ms。超出所选载波容量时，整个 AU 返回 `OOA_TRANSPORT_REJECTED`。变更载波通道数需另建句柄。两种封装均保留跨包 XLL 的原始发送顺序。
 
-仓库中的 `tests/dts_ma_reference.py` 使用 FFmpeg 9.1 的 `spdif` 复用器。带 Core 的 22 组自写输入覆盖三种基础时钟、四种帧长、完整与跨包 XLL，共 1,695,744 个载波字节一致。独立 ExSS 的验证覆盖原始 AU 还原、容器选轨、时长与队列交付。该路径仍需独立封装器或接收机参考。设备映射范围见 [HDMI 与 DisplayPort](formats/hdmi.md)。
+仓库中的 `tests/dts_ma_reference.py` 使用 FFmpeg 9.1 的 `spdif` 复用器。带 Core 的 22 组自写输入覆盖三种基础时钟、四种帧长、完整与跨包 XLL，共 1,695,744 个载波字节一致。独立 ExSS 的[外部对照](#独立-exss-与-dts-uhd-的外部对照)覆盖 XLL 和 LBR 的帧长、时钟与载荷，其中 XLL 另与 Kodi 封装器逐字节比较完整周期。设备映射范围见 [HDMI 与 DisplayPort](formats/hdmi.md)。
 
 ## DTS-UHD 多突发
 
@@ -87,7 +87,7 @@ ooa_hdmi --inspect core.iec
 
 宿主以最低次版本 3 协商函数表，调用 `create_dts_uhd(channels, bursts_per_au, delay_factor, &handle)`。通道数为 2 或 8。每帧突发数和延迟因子分别可取 1、2、4 或 8。三个参数在句柄生命周期内固定。每次 `push_sequence` 返回一个 `ooa_transport_sequence`，其中包含整组周期。原有的 `push` 对该句柄返回 `OOA_TRANSPORT_INVALID_ARGUMENT`。结束时仍调用 `finish` 并传入 `ooa_transport_result`，空流或 XLL 仍在等待初始音频时返回错误。
 
-OOA 采用实验性的原始帧映射。以下载荷约定已用自写码流离线验证，仍需与独立封装器、接收机比对。
+OOA 采用实验性的原始帧映射。[离线对照](#独立-exss-与-dts-uhd-的外部对照)覆盖控制字节、周期、重组后的 AU 和时间戳。多突发封装器互通与接收机解码仍待验证。
 
 - 帧目录（FTOC）确定物理 AU 边界。完整混音和通用混合分别从首帧识别，预测帧继承相应历史。跨帧预取的 XLL 字节保留发送顺序。
 - 载波频率为基础时钟的 4 倍。每个突发的载波帧数为 `4 × 帧刻度 / 突发数`。再乘以 `通道数 / 2` 得到以 IEC 60958 帧计的周期，必须为 512 至 16,384 之间的二次幂。例如 48 kHz、512 刻度、八通道、四突发时，每个周期为 512 个载波帧、2,048 个 IEC 帧，Pc 为 `0x0a11`。
@@ -209,4 +209,43 @@ python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_hos
 
 TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期，脚本仅在参考输入末尾追加下一周期的首个 AU，保留它在合成流中的原始 `input_timing`。比较范围止于该 AU 所属周期之前，包含 OOA 末周期的全部标记和填充。
 
-本次 FFmpeg 9.1 的 `spdif` 解复用器仅用于表中第一行。Type IV 和 MAT 的结果限于封装对照。独立 ExSS、DTS-UHD 多突发、接收机解码与硬件时序仍需各自的外部验证。
+本次 FFmpeg 9.1 的 `spdif` 解复用器仅用于表中第一行。表中 Type IV 和 MAT 的结果限于封装对照。
+
+### 独立 ExSS 与 DTS-UHD 的外部对照
+
+[`verify_dts_transport.py`](../tools/verify_dts_transport.py) 用自写素材生成普通和分片 MP4，轨道 0 为 PCM，轨道 1 为待测流。DTS-UHD 从 MP4 选轨封装，独立 ExSS 从同一组裸 AU 封装。两者都从队列按 257 帧读取。
+
+[FFprobe 9.1](https://ffmpeg.org/ffprobe.html) 逐包读取轨道 1 的 PTS、时长、长度和 SHA-256。脚本按 IEC 61937-5 修订版表 6、7 解析 OOA 输出，以前导位置和载波速率计算时间，按 Pd 取出载荷，在每个 AU 边界核对四项数据。分片长度取自载波，序号、突发数和延迟因子逐个核对。[Media3 DtsUtil](https://developer.android.com/reference/androidx/media3/extractor/DtsUtil) 接收连在一起的重组结果，自行分帧，核对帧长、采样率、微秒时长和 MIME 类型。省略时钟的帧沿用最近一次声明。
+
+| 输入 | 配置 / AU / 突发 | 比对结果 |
+| --- | ---: | --- |
+| 独立 XLL，含 96 kHz、跨包预取和流 ID 切换 | 8 / 25 / 25 | FFprobe 与 Media3 均吻合。[Kodi 21.3 PackDTSHD](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp#L132) 生成的 647,168 个载波字节与 OOA 完全一致。 |
+| 独立 LBR，含 32 kHz 参考时钟下的 48 kHz、6,144 样本帧 | 4 / 24 / 24 | FFprobe 与 Media3 均吻合。每周期 65,536 字节，超过 [Kodi 21.3 缓冲容量](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h#L14)。 |
+| DTS-UHD Profile 2，双通道和八通道，所有突发数与延迟因子组合 | 32 / 512 / 1,920 | FFprobe 与 Media3 均吻合。覆盖奇数字节载荷、非整除分片和预测帧。 |
+| DTS-UHD Profile 3，含 176.4 和 192 kHz、跨帧预取 | 6 / 22 / 132 | FFprobe 逐包吻合。Media3 的 DTS-UHD 解析范围限于 Profile 2。 |
+
+数量按配置累计。Kodi 对照程序接收原始 AU 和按 MP4 时长及指定载波算出的周期，测量范围限于封装。LBR 与 DTS-UHD 的 IEC 解析器由本项目按公开表格编写，外部参考覆盖容器和表中所列的帧头。两者仍待独立封装器逐字节对照。所有路径的接收机解码与硬件时序另行验收。
+
+#### 复现
+
+使用上文的构建目标、FFprobe 9.1、C++20 编译器、JDK 17 或更高版本和 Android SDK Platform 36。下面的命令在临时目录准备 Kodi 21.3 源文件（GPL-2.0-or-later）、AndroidX Media3 1.11.1 和 Guava 33.3.1-jre（Apache-2.0）。脚本离线校验各文件 SHA-256，编译并单独运行参考程序。Kodi 的声道映射和日志入口在测试中用桩函数隔离。参考依赖仅供测试。
+
+```sh
+refs=$(mktemp -d)
+mkdir "$refs/kodi" "$refs/media3"
+base=https://raw.githubusercontent.com/xbmc/xbmc/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils
+for f in AEBitstreamPacker.cpp AEBitstreamPacker.h AEPackIEC61937.cpp AEPackIEC61937.h AEStreamInfo.h
+do
+  curl -fsSL "$base/$f" -o "$refs/kodi/$f"
+done
+base=https://dl.google.com/dl/android/maven2/androidx/media3
+for f in media3-common media3-extractor
+do
+  curl -fsSL "$base/$f/1.11.1/$f-1.11.1.aar" -o "$refs/$f.aar"
+  unzip -p "$refs/$f.aar" classes.jar > "$refs/media3/$f.jar"
+done
+jar=guava-33.3.1-jre.jar
+curl -fsSL "https://repo.maven.apache.org/maven2/com/google/guava/guava/33.3.1-jre/$jar" -o "$refs/media3/$jar"
+python3 -B tools/verify_dts_transport.py build/ooa_streams build/ooa_dts_host_fixture \
+  --refs "$refs" --android-jar "$ANDROID_HOME/platforms/android-36/android.jar"
+```
