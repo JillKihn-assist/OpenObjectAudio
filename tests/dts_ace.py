@@ -69,7 +69,9 @@ def wrap(audio, layout=b'', rate=48000):
 
 
 def payload_size(size):
-    return f'1{size:02b}' if size < 4 else f'01{size-4:07b}'
+    if size < 4:
+        return f'1{size:02b}'
+    return f'01{size-4:07b}' if size < 132 else f'001{size-132:09b}'
 
 
 def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False, padding=0, mask=None,
@@ -95,12 +97,16 @@ def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False
     return wrap(audio, layout if sync else b'', rate)
 
 
-def static_frames(*, compat=False):
+def gain_bits(code):
+    return '0' if code is None else f'11{code:06b}'
+
+
+def static_frames(*, compat=False, gains=(None, None)):
     """Five stereo AUs. Each of two inline L&D sets spans a sync and its prediction."""
     # §7.5.2.1 omits the four scale flags in a full mix. Table 7-5
     # compatibility streams may signal their absence with four zeros.
     prefix = '0' + ('0000' if compat else '') + '1'  # AP 0, inline static metadata.
-    layout = '000' + '0001' + '0'  # Type 0, stereo, default gain.
+    layout = '000' + '0001'  # Type 0, stereo.
     first = f'{28:06b}11' + '00' + '101010' + '00'  # Medium speech curve 5.
     second = f'{41:06b}01' + '11111' + f'{11482:015b}' + '1'
     second += ''.join(f'{code:06b}' for code in (5, 44, 20, 63, 33, 53))
@@ -108,13 +114,13 @@ def static_frames(*, compat=False):
     payload = spectral(True, False)
     following = frame(spectral(True, True), True, sync=False)
 
-    def sync(bits):
-        return frame(payload, True, metadata=b'\x01' + pack(prefix + bits + layout))
+    def sync(bits, code):
+        return frame(payload, True, metadata=b'\x01' + pack(prefix + bits + layout + gain_bits(code)))
 
-    return sync(first), following, sync(second), following, frame(payload, True)
+    return sync(first, gains[0]), following, sync(second, gains[1]), following, frame(payload, True)
 
 
-def surround(pairs, predicted):
+def surround(pairs, predicted, *, gain=None):
     # Configurations 5.1, 7.1 and 5.1.4. The LFE is a constant 1 at
     # the native rate (8-bit resolution, 0 dB, Rice parameter 7).
     lfe = pack('0' * 9 + '111' + '00000010' * 16)
@@ -124,7 +130,8 @@ def surround(pairs, predicted):
     header = '0000' if predicted else '11011000' + code + '00000'
     header += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
     audio = pack(header) + lfe + b''.join(streams)
-    return wrap(audio, b'' if predicted else bytes([1, 0, preset << 3]))
+    layout = bytes([1, 0]) + pack(f'0{preset:04b}0' + gain_bits(gain))
+    return wrap(audio, b'' if predicted else layout)
 
 
 def split_pair(pairs, predicted, *, metadata=None):
@@ -317,6 +324,15 @@ def check_static_metadata(tool):
             raise AssertionError('inline metadata changed stereo PCM')
         check_preroll(tool, data, pcm, 2, [1, 3, 4])
 
+        # The same coded stereo tones span a mute, an equal-power
+        # attenuation and a return to the default at the last sync.
+        data = b''.join(static_frames(compat=compat, gains=(0, 54)))
+        rows = inspect(tool, data)
+        if [row['object_gain'] for row in rows] != [0, 0, 23170 / 32768, 23170 / 32768, 1]:
+            raise AssertionError(rows)
+        if decode(tool, data)[1].tobytes() != plain.tobytes():
+            raise AssertionError('playback gain changed decoded stereo PCM')
+
     # A valid FTOC ends the metadata chunk before the 15-bit curve code.
     # The ACE payload must remain inaccessible to the metadata parser.
     short = b'\x01' + pack('01' + f'{28:06b}11' + '11111')
@@ -326,13 +342,22 @@ def check_static_metadata(tool):
 def ambiguous_layouts():
     """One AU, coded reference planes and two possible metadata interpretations.
 
-    Each candidate gives the MP4 mask, declared roles, source order and loudness code.
+    Each candidate gives the MP4 mask, roles, source order, loudness code and Q15 gain.
     """
     # Explicit 16-bit TBC or a measurement followed by preset 0 (FC).
     mono = frame(spectral(False, False), False, metadata=bytes.fromhex('01 07 20 00 00'))
     yield mono, expected(False, 1), (
-        (0x00400000, ['TBC'], ['TBC'], None),
-        (0x00000001, ['FC'], ['FC'], 50),
+        (0x00400000, ['TBC'], ['TBC'], None, 32768),
+        (0x00000001, ['FC'], ['FC'], 50, 32768),
+    )
+
+    # Two mono streams can be a rear height pair (gain code 60)
+    # or a front pair with inline loudness and gain code 56.
+    level = 2 ** (8.85546875 + 9)
+    pair = split_pair(0, False, metadata=bytes.fromhex('01 07 40 00 3f 00'))
+    yield pair, [reference([(7, -level)]), reference([(1, level)])], (
+        (0x01800000, ['TBL', 'TBR'], ['TBR', 'TBL'], None, 32768),
+        (0x00000006, ['FL', 'FR'], ['FR', 'FL'], 52, 26029),
     )
 
     # Five distinct mono pulses and two stereo streams. Mask 0x38191
@@ -346,8 +371,8 @@ def ambiguous_layouts():
     head = '11011000' + '11111110' + '0' + '111100' + '1100' + '00000'
     audio = pack(head + ''.join(payload_size(len(s)) for s in signals)) + b''.join(signals)
     yield wrap(audio, bytes.fromhex('01 07 80 01 c0 c8 a0')), planes, (
-        (0x0f884041, 'FC BC TFC TC TBL TBR BFC BFL BFR'.split(), 'FC BC TFC TC BFC TBL TBR BFL BFR'.split(), None),
-        (0x00061999, 'FC Ls Rs Lsr Rsr FLC FRC WL WR'.split(), 'Rs Rsr FC Lsr Ls WL WR FLC FRC'.split(), 56),
+        (0x0f884041, 'FC BC TFC TC TBL TBR BFC BFL BFR'.split(), 'FC BC TFC TC BFC TBL TBR BFL BFR'.split(), None, 32768),
+        (0x00061999, 'FC Ls Rs Lsr Rsr FLC FRC WL WR'.split(), 'Rs Rsr FC Lsr Ls WL WR FLC FRC'.split(), 56, 32768),
     )
 
 
@@ -355,7 +380,7 @@ def check_ambiguous_layouts(tool):
     for data, planes, candidates in ambiguous_layouts():
         inspect(tool, data, reject=True)
         decode(tool, data, reject=True)
-        for _, declared, order, _ in candidates:
+        for _, declared, order, _, _ in candidates:
             info, pcm = decode(tool, data, source_order=','.join(order))
             if (info['binding'] != 'external' or info['speakers'] != declared
                     or info['declared_speakers'] != declared or info['coded_speakers'] != order):
@@ -364,12 +389,11 @@ def check_ambiguous_layouts(tool):
                 compare(pcm[i::len(order)], planes[order.index(role)], role)
             decode(tool, data, source_order=','.join(['FL', *order[1:]]), reject=True)
 
-    # Each pair of headers is syntactically valid. Only one carries
-    # a supported channel representation at unity gain.
+    # Each pair of headers is syntactically valid. The chosen layout
+    # determines which gain or representation the decoder must evaluate.
     level = 2 ** (8.85546875 + 9)
     for header, left, right, unsupported in (
             ('01 07 00 02 20', 'Ls', 'Rs', 'FR,FL'),     # Longer form carries 2D matrix stereo.
-            ('01 07 40 00 3f 00', 'TBL', 'TBR', 'FR,FL'),  # Gain codes 60 (short) and 56 (long).
             ('01 07 40 00 3f 80', 'FL', 'FR', 'TBR,TBL')):  # 62 (short) and 60 (long).
         data = split_pair(0, False, metadata=bytes.fromhex(header))
         inspect(tool, data, reject=True)
@@ -596,12 +620,17 @@ def check_boundaries(tool):
     decode(tool, data, preroll=2, reject=True)
 
 
-def check_androidx(tool, path):
-    # External regression for the documented sample. The 30 Hz observation
-    # and repeated reads check continuity; this sample has no PCM oracle.
+def read_androidx(path):
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != '3b1d5cbb9f7350fb19ddd2904ce746ae9a526a2cab9fefd7592c2892a5706919':
         raise ValueError('expected the demuxed sample_dts_uhd.ts from AndroidX Media')
+    return data
+
+
+def check_androidx(tool, path):
+    # External regression for the documented sample. The 30 Hz observation
+    # and repeated reads check continuity; this sample has no PCM oracle.
+    data = read_androidx(path)
     reports = inspect(tool, data)
     if len(reports) != 234 or [i for i, row in enumerate(reports) if row['sync']] != [0, 93, 187]:
         raise AssertionError('unexpected AndroidX sync points')

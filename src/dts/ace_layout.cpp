@@ -2,6 +2,7 @@
 #include "ace_layout.hpp"
 #include "ace.hpp"
 #include "uhd_layout.hpp"
+#include "uhd_rem.hpp"
 #include "uhd_static.hpp"
 
 #include <algorithm>
@@ -16,19 +17,21 @@ using enum SpeakerRole;
 using uhd_layout_detail::Group;
 using uhd_layout_detail::groups;
 
-// Parse both shapes before checking playback support. An unsupported
-// gain or representation still describes a possible channel layout.
+// Choose the header from its layout before checking the selected
+// representation and the range of its gain code.
 struct Header {
     SpeakerLayout layout;
     std::shared_ptr<const DtsUhdStaticMetadata> parameters;
     unsigned representation{}, gain{60};
+    bool rem{};
 
     SpeakerLayout commit(Format& fmt) {
         if (representation) throw "unsupported_ace_presentation"sv;
-        if (gain != 60) throw "unsupported_ace_object_gain"sv;
+        if (rem) throw "unsupported_ace_rendering_exception"sv;
         // Front/rear pairs at 45 and 60 degrees share OOA speaker roles.
         if (!validate_layout(layout, LayoutPurpose::source_description))
             throw "unsupported_ace_speaker"sv;
+        fmt.object_gain = uhd_gain(gain, "invalid_ace_object_gain"sv);
         fmt.static_metadata = std::move(parameters);
         return std::move(layout);
     }
@@ -37,11 +40,9 @@ struct Header {
 Header mask_layout(Bits bits, unsigned index, const Format& fmt, bool strict_end) {
     const auto mask = index < std::size(uhd_presets) ? uhd_presets[index] : bits.read(index == 14 ? 16 : 32);
     if (!uhd_layout_detail::valid_mask(mask)) throw "invalid_ace_channel_mask"sv;
-    if (index >= 2 && bits.flag()) throw "unsupported_ace_rendering_exception"sv;
+    const bool rem = index >= 2 && bits.flag();
+    if (rem && !strict_end) throw "unsupported_ace_rendering_exception"sv;
     const auto gain = bits.flag() && bits.flag() ? bits.read(6) : 60u;
-    // The alternative header can carry a different object representation.
-    if (strict_end && (bits.left() >= 8 || bits.read(bits.left())))
-        throw "unsupported_ace_metadata_suffix"sv;
     auto channels = uhd_layout_detail::expand(mask);
     // F.2.2 limits the complete mix to nine full-band channels and one LFE.
     if (channels.mono + 2 * channels.stereo > 9 || channels.low > 1) throw "invalid_ace_profile2_layout"sv;
@@ -49,7 +50,16 @@ Header mask_layout(Bits bits, unsigned index, const Format& fmt, bool strict_end
     // A left/right mask bit can be carried by two independent mono streams.
     if (channels.low != fmt.lfe || channels.layout.size() != fmt.channels() || channels.stereo < fmt.stereo)
         throw "invalid_ace_stream_layout"sv;
-    return {.layout = std::move(channels.layout), .parameters = {}, .gain = gain};
+    // §§7.8.11.22–23. Object 256 updates once, at the first tick.
+    // A complete REM and its smoothing parameter can make this header
+    // as long as an alternative header with inline loudness.
+    if (rem) {
+        read_rem(bits.cursor(), fmt.channels() - fmt.lfe, true, nullptr);
+        if (bits.flag() && bits.flag()) bits.skip(5);
+    }
+    if (strict_end && (bits.left() >= 8 || bits.read(bits.left())))
+        throw "unsupported_ace_metadata_suffix"sv;
+    return {.layout = std::move(channels.layout), .parameters = {}, .gain = gain, .rem = rem};
 }
 
 Header with_loudness(Bits bits, const Format& fmt, bool compatibility) {
@@ -97,8 +107,6 @@ SpeakerLayout read_layout(std::span<const std::uint8_t> metadata, Format& fmt, L
     // (flag, 8-bit measurement, 6 profile flags, representation and gain).
     if (index < 8 || longer.left() < 19) return mask_layout(bits, index, fmt, true).commit(fmt);
     longer.skip(1);
-    // A short preset ends in at most 20 bits including alignment.
-    if (index < 14 && longer.left() >= 20) return with_loudness(longer, fmt, true).commit(fmt);
     Header compact;
     try {
         compact = mask_layout(bits, index, fmt, true);

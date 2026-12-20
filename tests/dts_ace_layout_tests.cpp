@@ -12,12 +12,13 @@ using namespace ooa;
 using namespace std::string_view_literals;
 using dts_fixture::Bytes;
 
-SpeakerLayout read_layout(const Bytes& bytes, unsigned mono, unsigned stereo, unsigned low) {
+SpeakerLayout read_layout(const Bytes& bytes, unsigned mono, unsigned stereo, unsigned low,
+                          dts::ace::LayoutHint hint = {}) {
     dts::ace::Format fmt;
     fmt.mono = mono;
     fmt.stereo = stereo;
     fmt.lfe = low;
-    return dts::ace::read_layout(bytes, fmt);
+    return dts::ace::read_layout(bytes, fmt, hint);
 }
 
 void check(bool result, int line) {
@@ -42,13 +43,40 @@ Bytes metadata(unsigned index, unsigned mask = 0, bool scale_flags = true, int g
     return b.data;
 }
 
-std::string_view failure(const Bytes& bytes, unsigned mono, unsigned stereo, unsigned low) {
+std::string_view failure(const Bytes& bytes, unsigned mono, unsigned stereo, unsigned low,
+                         dts::ace::LayoutHint hint = {}) {
     try {
-        (void)read_layout(bytes, mono, stereo, low);
+        (void)read_layout(bytes, mono, stereo, low, hint);
     } catch (std::string_view reason) {
         return reason;
     }
     return {};
+}
+
+void rem_headers() {
+    using enum SpeakerRole;
+    constexpr std::array front{centre, front_left, front_right};
+    constexpr std::array height{top_front_centre, top_rear_left, top_rear_right};
+    // Table 7-36. Explicit mask 0x3, shared REM to TC with code 54
+    // on the centre row. The long form describes a height bed.
+    const Bytes explicit_mask{1, 7, 0, 1, 0xd0, 0x10, 0x0f, 0x60};
+    CHECK(failure(explicit_mask, 1, 1, 0) == "unsupported_ace_metadata_prefix");
+    CHECK(failure(explicit_mask, 1, 1, 0, {.source = front}) == "unsupported_ace_rendering_exception");
+    dts::ace::Format fmt;
+    fmt.mono = fmt.stereo = 1;
+    const auto layout = dts::ace::read_layout(explicit_mask, fmt, {.source = height});
+    CHECK(layout[0].role == top_front_centre && fmt.object_gain == 23170. / 32768);
+
+    // Preset 11 with a signed REM and a negative centre coefficient.
+    // The long form names exactly the same speakers but has gain code 48.
+    const Bytes preset{1, 5, 0xc2, 0, 0x16, 0xf0};
+    CHECK(failure(preset, 1, 1, 0, {.source = front}) == "unsupported_ace_metadata_prefix");
+    // Wider destination masks run out of coefficient rows in the
+    // short interpretation. The complete longer headers remain valid.
+    const auto mixed = dts::ace::read_layout(Bytes{1, 7, 0, 1, 0xd0, 0, 0x2f, 0x60}, fmt);
+    CHECK(mixed[0].role == centre && mixed[1].role == top_rear_left && fmt.object_gain == 23170. / 32768);
+    const auto ordinary = dts::ace::read_layout(Bytes{1, 5, 0xc2, 0x80, 0x16, 0xf0}, fmt);
+    CHECK(ordinary[0].role == centre && ordinary[1].role == front_left && fmt.object_gain == 16423. / 32768);
 }
 
 void beds() {
@@ -78,16 +106,30 @@ void beds() {
     CHECK(dual.size() == 5 && dual[3].role == lfe && dual[4].role == lfe2);
     CHECK(!dual[3].position && !dual[4].position);
     CHECK(dts::uhd_layout(dts::uhd_presets[9]).size() == 12);
+}
 
+void object_gain() {
+    using enum SpeakerRole;
+    // §5.2.2.1, including the boundaries of the three dB grids,
+    // equal power and the two ways to select the predefined value.
+    constexpr struct { int code, q15; } levels[]{
+        {-1, 32768}, {-2, 32768}, {0, 0}, {1, 41}, {15, 1036}, {16, 1163},
+        {30, 5827}, {31, 6172}, {54, 23170}, {59, 30935}, {60, 32768}};
     for (const bool flags : {false, true}) {
-        for (const int gain : {-2, -1, 60}) {
-            const auto single = read_layout(metadata(0, 0, flags, gain), 1, 0, 0);
+        dts::ace::Format mono, stereo;
+        mono.mono = stereo.stereo = 1;
+        for (const auto [code, expected] : levels) {
+            const auto single = dts::ace::read_layout(metadata(0, 0, flags, code), mono);
+            const auto lr = dts::ace::read_layout(metadata(1, 0, flags, code), stereo);
             CHECK(single.size() == 1 && single[0].role == centre);
-            const auto lr = read_layout(metadata(1, 0, flags, gain), 0, 1, 0);
             CHECK(lr.size() == 2 && lr[0].role == front_left && lr[1].role == front_right);
+            CHECK(mono.object_gain == expected / 32768.0 && stereo.object_gain == mono.object_gain);
         }
-        for (const int gain : {0, 35, 59, 63})
-            CHECK(failure(metadata(0, 0, flags, gain), 1, 0, 0) == "unsupported_ace_object_gain");
+        for (const int gain : {61, 62, 63})
+            CHECK(failure(metadata(0, 0, flags, gain), 1, 0, 0) == "invalid_ace_object_gain");
+        auto truncated = metadata(0, 0, flags, 54);
+        truncated.pop_back();
+        CHECK(failure(truncated, 1, 0, 0) == "short_ace_payload");
     }
 }
 
@@ -181,7 +223,9 @@ void invalid() {
 
 int main() try {
     beds();
+    object_gain();
     inline_loudness();
+    rem_headers();
     routing();
     invalid();
 } catch (std::string_view error) {

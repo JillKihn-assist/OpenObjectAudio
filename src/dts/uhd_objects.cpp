@@ -3,6 +3,7 @@
 
 #include "uhd_fields.hpp"
 #include "uhd_layout.hpp"
+#include "uhd_rem.hpp"
 #include "uhd_static.hpp"
 #include "spatial_codes.hpp"
 
@@ -85,13 +86,6 @@ DtsUhdInteraction read_interaction(Fields& f, bool positioned) {
     return limits;
 }
 
-// §5.2.2.1: the three dB grids meet at -30 and -15 dB. Code 54 denotes
-// the equal-power coefficient, quantized from 1/sqrt(2), in Q15.
-double gain_for(unsigned code, std::string_view error = "invalid_dts_uhd_object_gain"sv) {
-    if (code > 60) throw error;
-    return code ? dts::gain_q15(code) / 32768.0 : 0.0;
-}
-
 // TS 103 491 §§7.8.11.18–19. Keep the matrix sparse and retain the
 // transmitted input order. Output rows are always indexed by ACN.
 DtsUhdHoa read_hoa(Fields& f, unsigned id, unsigned chunk, unsigned first, unsigned count) {
@@ -130,7 +124,7 @@ DtsUhdHoa read_hoa(Fields& f, unsigned id, unsigned chunk, unsigned first, unsig
             // coefficient is twice the positive scale in §5.2.2.1.
             for (unsigned mask = f.read(rows); mask; mask &= mask - 1) {
                 const double sign = f.read(1) ? -1.0 : 1.0;
-                const double scale = gain_for(f.read(6), "invalid_dts_uhd_hoa_coefficient"sv);
+                const double scale = dts::uhd_gain(f.read(6), "invalid_dts_uhd_hoa_coefficient"sv);
                 field.terms.push_back({input, static_cast<unsigned>(std::countr_zero(mask)), sign * 2 * scale});
             }
         }
@@ -173,32 +167,6 @@ DtsUhdHoa read_hoa(Fields& f, unsigned id, unsigned chunk, unsigned first, unsig
         throw "unsupported_dts_uhd_hoa_adapter"sv;
     }
     return field;
-}
-
-// §7.8.11.29–30. Each set maps the original full-band waveforms to a
-// named output bus. Layout choice belongs to the destination renderer.
-DtsUhdRem read_rem(Fields& f, unsigned count, bool channel_based) {
-    DtsUhdRem result;
-    result.share = channel_based && f.read(1);
-    const unsigned sets = f.read(2) + 1;
-    result.matrices.reserve(sets);
-    for (unsigned i = 0; i < sets; ++i) {
-        const bool signed_coefficients = f.read(1);
-        const auto mask = f.variable({12, 16, 20, 32}, false);
-        if (mask & dts::uhd_lfe_bits) throw "invalid_dts_uhd_rem_channel_mask"sv;
-        auto& matrix = result.matrices.emplace_back();
-        matrix.layout = dts::uhd_layout(mask);
-        matrix.extend = f.read(1);
-        for (unsigned input = 0; input < count; ++input) {
-            for (auto bits = f.read(static_cast<unsigned>(matrix.layout.size())); bits; bits &= bits - 1) {
-                const auto output = static_cast<unsigned>(std::countr_zero(bits));
-                const double sign = signed_coefficients && f.read(1) ? -1.0 : 1.0;
-                const auto gain = gain_for(f.read(6), "invalid_dts_uhd_rem_coefficient"sv);
-                matrix.terms.push_back({input, output, sign * gain});
-            }
-        }
-    }
-    return result;
 }
 
 double decode_radius(unsigned code) {
@@ -380,12 +348,15 @@ struct Object {
             const bool first = start && !offset;
             if (!inherited && (first || f.read(1))) {
                 if (fixed && !first) throw "unsupported_dts_uhd_static_update"sv;
-                if (const auto code = f.update(first, gain_present, 6)) gain = gain_for(*code);
+                if (const auto code = f.update(first, gain_present, 6)) gain = dts::uhd_gain(*code);
                 if (!hoa && !bed) positions(f, first);
                 // Table 7-32 passes the object-start *frame* flag for
                 // every updated tick, even the second one in the first AU.
-                if (rem_inputs && (start || f.read(1)))
-                    rem = std::make_shared<const DtsUhdRem>(read_rem(f, rem_inputs, bool(bed)));
+                if (rem_inputs && (start || f.read(1))) {
+                    auto matrix = std::make_shared<DtsUhdRem>();
+                    dts::read_rem(f.bits, rem_inputs, bool(bed), matrix.get());
+                    rem = std::move(matrix);
+                }
             }
             if (!emit) continue;
             if (rem_inputs) track->periods.push_back(rem);

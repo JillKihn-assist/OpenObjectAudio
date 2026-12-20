@@ -23,6 +23,7 @@ struct AceStream {
     std::vector<std::size_t> source_for_output;
     ooa_dts_ace_info info{};
     uint32_t pending_bytes{};
+    double pending_gain{1.0};
     std::shared_ptr<const ooa::DtsUhdStaticMetadata> pending_static;
 
     void bind(const ooa::dts::ace::Packet& packet);

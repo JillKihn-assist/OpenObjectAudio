@@ -39,6 +39,7 @@ void AceStream::bind(const dts::ace::Packet& packet) {
 
 void AceStream::remember(const DtsUhdFrame& header) {
     pending_bytes = static_cast<uint32_t>(header.frame_bytes);
+    pending_gain = decoder.format().object_gain;
     pending_static = decoder.format().static_metadata;
     info.sync_frame = header.sync_frame;
     const auto& stats = decoder.allocation_stats();
@@ -64,6 +65,9 @@ SceneFrameResult AceStream::scene(std::span<const dts::ace::Plane> pcm, uint64_t
         if (!bed.layout.empty()) bed.signals.push_back(id);
     }
     if (!bed.layout.empty()) data.elements.push_back({ElementId{1}, std::move(bed)});
+    // The sole full-mix object feeds every output. Keep its source
+    // planes unscaled and apply its gain before playback processing.
+    if (pending_gain != 1.0) return SceneFrame::create(data, {}, {{UINT32_MAX, pending_gain}});
     return SceneFrame::create(data);
 }
 } // namespace host

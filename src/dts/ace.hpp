@@ -19,6 +19,7 @@ struct Format {
     bool deemphasis{}, compact{};
     std::array<unsigned, 9> bands{};
     std::shared_ptr<const DtsUhdStaticMetadata> static_metadata;
+    double object_gain{1.0}; // Linear playback gain for the complete mix, including LFE.
     unsigned streams() const { return mono + stereo; }
     unsigned channels() const { return lfe + mono + 2 * stereo; }
 };

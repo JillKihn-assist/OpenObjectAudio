@@ -1608,6 +1608,7 @@ void inspect_ace(Input& input) try {
         std::cout << R"(,"bytes":)" << frame.frame_bytes
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"samples":)" << frame.samples << R"(,"audio_bytes":)" << frame.audio_bytes
+                  << R"(,"object_gain":)" << packet.format.object_gain
                   << R"(,"ace_header_bytes":)" << packet.header_bytes << R"(,"padding_bytes":)" << packet.padding
                   << R"(,"lfe_bytes":)" << packet.lfe.size() << R"(,"streams":[)";
         for (unsigned i = 0; i < previous.streams(); ++i) {

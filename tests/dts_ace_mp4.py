@@ -130,11 +130,12 @@ class AceMovies(unittest.TestCase):
 
     def check_ambiguous(self, fragmented):
         for unit, planes, candidates in ace.ambiguous_layouts():
-            for index, (mask, declared, order, loudness) in enumerate(candidates):
+            for index, (mask, declared, order, loudness, q15) in enumerate(candidates):
                 with self.subTest(mask=hex(mask)):
                     self.movie.write_bytes(mp4(track((unit,), mask), fragmented=fragmented)[0])
                     row, = self.invoke('inspect', 0)
                     self.assertEqual(row['declared_speakers'], declared)
+                    self.assertEqual(row['object_gain'], q15 / 32768)
                     codes = [m['measurements'][0]['loudness_code'] for m in row['uhd_static_metadata']]
                     self.assertEqual(codes, [] if loudness is None else [loudness])
                     default = 'unique' if len(planes) == 1 else 'partial'
@@ -156,7 +157,7 @@ class AceMovies(unittest.TestCase):
                     other = candidates[1 - index][2]
                     self.invoke('decode', 0, '--ace-source-order', ','.join(other), reject=True)
             # A same-size mask describing neither candidate cannot resolve the prefix.
-            wrong = 0x02000000 if len(planes) == 1 else 0x00061987
+            wrong = {1: 0x02000000, 2: 0x30, 9: 0x00061987}[len(planes)]
             self.reject(mp4(track((unit,), wrong), fragmented=fragmented)[0])
 
     def test_rear_height_and_lower_front(self):

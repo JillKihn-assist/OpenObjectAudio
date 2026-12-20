@@ -13,7 +13,7 @@
 enum { samples = 1024, max_units = 256 };
 static ooa_api_v1 api;
 static uint32_t channels, rate, units, offsets[max_units + 1];
-static int static_ld, split_pair;
+static int static_ld, split_pair, object_gain;
 static uint8_t bytes[2048 * max_units];
 static float* reference;
 
@@ -51,6 +51,13 @@ static ooa_dts_reader* clone_reader(const ooa_dts_reader* reader, uint64_t epoch
 
 static uint32_t length(unsigned i) {
     return offsets[i + 1] - offsets[i];
+}
+
+/* Q15 codes 0 and 54, each followed by one prediction, then a
+   final sync with the gain absent. The source planes stay unscaled. */
+static double playback_gain(unsigned i) {
+    if (!object_gain || i >= 4) return 1;
+    return i < 2 ? 0 : 23170.0 / 32768;
 }
 
 static void short_view(const ooa_frame* frame) {
@@ -119,7 +126,7 @@ static void verify_levels(const ooa_frame* frame, uint64_t epoch, unsigned i) {
     const double gain_db = i < 2 ? -3.0 : i < 4 ? -6.5 : 0;
     CHECK(p->normalization_db == gain_db);
     /* 10^(-3/20), 10^(-6.5/20), then unity after the clear. */
-    const double multiplier = i < 2 ? 0.7079457843841379 : i < 4 ? 0.47315125896148047 : 1;
+    const double multiplier = playback_gain(i) * (i < 2 ? 0.7079457843841379 : i < 4 ? 0.47315125896148047 : 1);
     for (unsigned n = 0; n < samples; ++n)
         for (unsigned c = 0; c < 2; ++c) {
             const double diff = pcm[c][n] - multiplier * reference[(i * samples + n) * 2 + c];
@@ -141,6 +148,15 @@ static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i
     CHECK(info.sample_count == samples && info.sample_rate == rate && !info.delay_samples);
     CHECK(info.base_decoded && info.profile == OOA_SCENE_PROFILE && info.intent == OOA_BASE_AUDIO);
     CHECK(info.scene_bound == bound && info.element_count == bound && info.signal_count == channels);
+#if OOA_ABI_MINOR >= 27
+    if (playback_gain(i) != 1) {
+        const ooa_output_gain* level = info.output_gains.data;
+        CHECK(info.output_gains.count == 1 && level && level->struct_size <= info.output_gains.stride);
+        CHECK(level->full_band_channels == UINT32_MAX && level->gain == playback_gain(i));
+        info.struct_size = offsetof(ooa_frame_info, output_gains);
+        CHECK(api.frame_info(frame, &info) == OOA_ABI_MISMATCH);
+    } else CHECK(!info.output_gains.count);
+#endif
     ooa_dts_info dts = INIT(ooa_dts_info);
     CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.profile == OOA_DTS_UHD_ACE);
     CHECK(dts.access_unit_bytes == length(i) && !dts.compatibility_fallback);
@@ -249,7 +265,9 @@ static void render_surround(const ooa_frame* frame, const ooa_dts_config* source
             while (slot < 6 && layouts[6][slot] != dst.speaker.role) ++slot;
             ooa_signal_view signal = INIT(ooa_signal_view);
             CHECK(api.frame_signal(frame, slot, &signal) == OOA_OK);
-            CHECK(!memcmp(pcm[c], signal.samples, sizeof(pcm[c])));
+            if (!object_gain) CHECK(!memcmp(pcm[c], signal.samples, sizeof(pcm[c])));
+            else for (unsigned n = 0; n < samples; ++n)
+                CHECK(pcm[c][n] == (float)(signal.samples[n] * playback_gain(au)));
         }
     }
     api.renderer_destroy(renderer);
@@ -433,7 +451,9 @@ int main(int argc, char** argv) {
     static_ld = !strcmp(argv[6], "--static-ld");
     split_pair = !strcmp(argv[6], "--split-pair");
     if (static_ld && api.abi_minor < 37) return 0;
-    const unsigned first_length = 6 + (unsigned)(static_ld || split_pair);
+    unsigned first_length = 6 + (unsigned)(static_ld || split_pair);
+    object_gain = !strcmp(argv[first_length], "--object-gain");
+    if (object_gain) ++first_length;
     units = (unsigned)argc - first_length;
     CHECK(units >= 4 && units <= max_units);
     channels = (unsigned)strtoul(argv[3], NULL, 10);
