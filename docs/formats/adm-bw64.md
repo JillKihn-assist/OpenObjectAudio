@@ -139,7 +139,7 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 ## S-ADM 帧序列
 
-`AdmSerialReader` 按 [BS.2125-1](https://www.itu.int/rec/R-REC-BS.2125/en) 逐帧读取串行 ADM。元数据帧与 PCM 分开到达：宿主每次 `push()` 一个帧文档，再以 `read()` 交付该帧时段的交错 float PCM，读取器返回与 `AdmReader` 相同格式的场景帧（profile `adm_direct_polar_v1`）。目前只有这一进程内接口，原型仅在实验性 C++ SDK 中提供，C ABI 暂不包含；ST 2110-41、BW64 内的 S-ADM 等运输方式在此之上逐个接入并各自验收。
+`AdmSerialReader` 按 [BS.2125-1](https://www.itu.int/rec/R-REC-BS.2125/en) 逐帧读取串行 ADM。元数据帧与 PCM 分开到达：宿主每次 `push()` 一个帧文档，再以 `read()` 交付该帧时段的交错 float PCM，读取器返回与 `AdmReader` 相同格式的场景帧（profile `adm_direct_polar_v1`）。实验性 C++ SDK、[C ABI 1.50](../HOST_API.md#s-adm-的-c-接口) 与 [Python](../PYTHON.md#s-adm-帧读取) 共用同一读取器。宿主负责传输、解包及配对。ST 2110-41 与 BW64 内的 S-ADM 等运输方式各自验收。
 
 ### 同步合同
 

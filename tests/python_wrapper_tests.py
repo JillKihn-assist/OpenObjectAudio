@@ -194,6 +194,21 @@ class WrapperTests(unittest.TestCase):
                 self.library.decoder()
             self.assertEqual(raised.exception.feature, "decode")
 
+    def test_serial_adm_capability_and_abi(self):
+        enabled = self.library.abi >= (1, 50) and self.library.capabilities()["adm_read"]
+        self.assertEqual(self.library.can_read_adm_serial(), enabled)
+        self.assertEqual(self.library.capability_report()["adm_serial_read"], enabled)
+        with patch.object(self.library, "abi", (1, 49) if enabled else self.library.abi):
+            self.assertFalse(self.library.can_read_adm_serial())
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.adm_serial_reader(sample_rate=48000, channels=2)
+            self.assertEqual(missing.exception.feature, "adm_serial_read")
+        if enabled:
+            self.library._calls.pop("adm_serial_chunk_element")
+            self.assertFalse(self.library.can_read_adm_serial())
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.adm_serial_reader(sample_rate=48000, channels=2)
+
     def test_truehd_table_matches_capabilities(self):
         # ABI 1.7 config through layout, fourth presentation. Check the raw
         # table entries without requiring a high-level TrueHD wrapper.
@@ -4327,6 +4342,220 @@ class DtsReaderTests(unittest.TestCase):
                 self.assertAlmostEqual(direct[front][i], expected, delta=1e-7)
                 self.assertAlmostEqual(direct[surround][i], pcm * gain * (1 - decay), delta=1e-7)
         self.assertLess(max(abs(v) for plane in direct[2:4] for v in plane), 1e-7)
+
+
+class AdmSerialReaderTests(unittest.TestCase):
+    """One mono object in 1 ms local-time frames. Each transport selects a different PCM track."""
+    static = """<audioProgramme audioProgrammeID="APR_1001" audioProgrammeName="Point" start="00:00:01.00000">
+        <audioContentIDRef>ACO_1001</audioContentIDRef></audioProgramme>
+        <audioContent audioContentID="ACO_1001" audioContentName="Source">
+        <audioObjectIDRef>AO_1001</audioObjectIDRef></audioContent>
+        <audioObject audioObjectID="AO_1001" audioObjectName="Point">
+        <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+        </audioObject>
+        <audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Mono" typeLabel="0003">
+        <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef></audioPackFormat>
+        <audioTrackUID UID="ATU_00000001"><audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+        <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef></audioTrackUID>"""
+    flow = "93be4da6-6570-4e75-9963-5953b224615e"
+
+    def document(self, index=0, kind="full", chunk=None):
+        frame_id = f"FF_{index + 1:08X}"
+        attributes, children = 'countToFull="1"', ""
+        if chunk is not None:
+            frame_id += f"_{chunk:02X}"
+            kind = "divided"
+            attributes = 'numMetadataChunks="2" countToSameChunk="3"'
+            if chunk == 1:
+                children = ("<chunkAdmElement>audioProgramme</chunkAdmElement>"
+                            "<chunkAdmElement>audioObject</chunkAdmElement>")
+        if kind == "intermediate":
+            children = ('<changedIDs><audioChannelFormatIDRef status="extended">AC_00031001</audioChannelFormatIDRef>'
+                        '</changedIDs>')
+        transport, elements = "", ""
+        if kind == "full" or chunk == 1:
+            transport = "".join(f'<transportTrackFormat transportID="TP_000{track}"><audioTrack trackID="{track}">'
+                                '<audioTrackUIDRef>ATU_00000001</audioTrackUIDRef></audioTrack></transportTrackFormat>'
+                                for track in (1, 2))
+            elements = self.static
+        if chunk != 1:
+            elements += f"""<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Point"
+                typeLabel="0003"><audioBlockFormat audioBlockFormatID="AB_00031001_{index + 1:08X}"
+                lstart="0S48000" lduration="48S48000"><position coordinate="azimuth">{30 - 10 * index}</position>
+                <position coordinate="elevation">0</position><position coordinate="distance">1</position>
+                <jumpPosition>1</jumpPosition></audioBlockFormat></audioChannelFormat>"""
+        return f"""<frame version="ITU-R_BS.2125-1"><frameHeader><frameFormat frameFormatID="{frame_id}"
+            start="00:00:01.{index * 100:05d}" duration="00:00:00.00100" type="{kind}" flowID="{self.flow}"
+            timeReference="local" {attributes}>{children}</frameFormat>{transport}</frameHeader>
+            <audioFormatExtended>{elements}</audioFormatExtended></frame>"""
+
+    def setUp(self):
+        self.library = ooa.Library(library_path)
+        if not self.library.can_read_adm_serial():
+            self.skipTest("this SDK has no S-ADM reader")
+        self.pcm = array.array("f", (v for i in range(48) for v in (-0.5, i / 64)))
+
+    def reader(self):
+        return self.library.adm_serial_reader(sample_rate=48000, channels=2, programme="APR_1001",
+                                              transport_id="TP_0002", epoch=7)
+
+    def test_config_and_transport_selection(self):
+        for option in ({"channels": -1}, {"sample_rate": 1 << 32}, {"epoch": 1 << 64}, {"transport_id": "TP_0001\0x"}):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                self.library.adm_serial_reader(**{"sample_rate": 48000, "channels": 2, **option})
+        with self.assertRaises(ooa.Error) as invalid:
+            self.library.adm_serial_reader(sample_rate=0, channels=2)
+        self.assertEqual((invalid.exception.status_name, invalid.exception.diagnostic["stage"]),
+                         ("invalid_argument", "reader"))
+        with self.library.adm_serial_reader(sample_rate=48000, channels=2) as reader:
+            with self.assertRaises(ooa.Error) as ambiguous:
+                reader.push(self.document())
+            self.assertEqual(ambiguous.exception.status_name, "unsupported")
+        with self.library.adm_serial_reader(sample_rate=48000, channels=2, transport_id="TP_0001") as reader:
+            reader.push(self.document())
+            self.assertEqual(reader.read(self.pcm).planes[0], self.pcm[::2])
+        with self.library.adm_serial_reader(sample_rate=48000, channels=2, programme="APR_1002",
+                                            transport_id="TP_0001") as reader:
+            with self.assertRaises(ooa.Error) as missing:
+                reader.push(self.document())
+            self.assertEqual((missing.exception.status_name, missing.exception.diagnostic["stage"]),
+                             ("not_found", "binding"))
+
+    def test_local_frames_transport_and_partial_reads(self):
+        with self.reader() as reader:
+            self.assertIsNone(reader.metadata)
+            first = reader.push(self.document())
+            meta = reader.metadata
+            head = reader.read(memoryview(self.pcm)[:14])
+            self.assertEqual((head.epoch, head.start_sample, head.sample_count, reader.remaining), (7, 0, 7, 41))
+            update = self.document(1, "intermediate").encode()
+            with self.assertRaises(ooa.Error) as early:
+                reader.push(update)
+            self.assertEqual((early.exception.status_name, early.exception.diagnostic["stage"], reader.remaining),
+                             ("invalid_argument", "reader", 41))
+            tail = reader.read(memoryview(self.pcm)[14:].toreadonly())
+            self.assertEqual((tail.start_sample, tail.sample_count, reader.remaining), (7, 41, 0))
+            self.assertIsNone(reader.read(self.pcm))
+            second = reader.push(update)
+            self.assertEqual(reader.metadata.readable_frames, 96)
+            native = reader.read_native(self.pcm)
+        with native:
+            frame = native.copy()
+        self.assertEqual((frame.epoch, frame.start_sample, frame.sample_count), (7, 48, 48))
+        self.assertEqual((head.updates[0].last.position, frame.updates[-1].last.position), ((30, 0, 1), (20, 0, 1)))
+        binding, = meta.bindings
+        self.assertEqual((meta.selected_programme, meta.sample_format, meta.readable_frames), ("APR_1001", "float", 48))
+        self.assertEqual((binding.track_uid, binding.physical_track), ("ATU_00000001", 2))
+        self.assertEqual(head.plane(binding.signal_id) + tail.plane(binding.signal_id), self.pcm[1::2])
+        self.assertEqual(frame.plane(binding.signal_id), self.pcm[1::2])
+        h = first.header
+        self.assertEqual((first.status, first.epoch, h.type, h.counter, h.time_reference),
+                         ("presented", 7, "full", 1, "local"))
+        self.assertEqual((h.frame_format_id, h.flow_id, h.count_to_full, h.transport_tracks),
+                         ("FF_00000001", self.flow, 1, True))
+        self.assertEqual((h.start, h.duration, h.start_sample, h.sample_count),
+                         ("00:00:01.00000", "00:00:00.00100", 0, 48))
+        self.assertEqual((second.status, second.header.type, second.header.transport_tracks),
+                         ("presented", "intermediate", False))
+        change, = second.header.changes
+        self.assertEqual((change.id, change.status), ("AC_00031001", "extended"))
+
+    def test_native_render_after_missing_frame(self):
+        if not self.library.capabilities()["scene_render"]:
+            self.skipTest("requires a scene renderer")
+        with self.reader() as reader:
+            # The selected track starts at 30 degrees. Drop frame 2,
+            # then restore the scene with the object at the centre.
+            for index, kind, channel in ((0, "full", 0), (2, "intermediate", None), (3, "full", 2)):
+                header = reader.push(self.document(index, kind))
+                with reader.read_native(self.pcm) as frame:
+                    self.assertEqual(frame.info().scene_bound, channel is not None)
+                    with self.library.renderer("5.1", sample_rate=48000, epoch=header.epoch) as renderer:
+                        block = renderer.process(frame)
+                self.assertEqual(len(block.planes), 6)
+                for i, plane in enumerate(block.planes):
+                    self.assertEqual(len(plane), 48)
+                    for actual, sample in zip(plane, self.pcm[1::2]):
+                        self.assertAlmostEqual(actual, sample if i == channel else 0.0, delta=1e-6)
+
+    def test_pcm_buffer_alignment_and_interval_boundary(self):
+        next_pcm = self.pcm[::-1]
+        pcm = self.pcm + next_pcm
+        unaligned = memoryview(bytearray(b"x" + pcm.tobytes()))[1:].cast("f")
+        native = memoryview((ctypes.c_float * len(pcm)).from_buffer(pcm))
+        for samples in (memoryview(pcm), memoryview(pcm).toreadonly(), unaligned, native, native.toreadonly()):
+            with self.reader() as reader:
+                reader.push(self.document())
+                first = reader.read(samples)
+                self.assertEqual((first.sample_count, first.planes[0], reader.remaining), (48, self.pcm[1::2], 0))
+                self.assertIsNone(reader.read(samples))
+                reader.push(self.document(1, "intermediate"))
+                second = reader.read(samples[first.sample_count * 2:])
+                self.assertEqual((second.start_sample, second.planes[0]), (48, next_pcm[1::2]))
+
+    def test_programme_ends_inside_interval(self):
+        # A 24-sample programme followed by 24 samples outside its presentation.
+        document = self.document().replace('audioProgrammeName="Point"',
+                                           'audioProgrammeName="Point" end="00:00:01.00050"')
+        with self.reader() as reader:
+            reader.push(document)
+            frame = reader.read(self.pcm)
+            self.assertEqual((frame.sample_count, reader.remaining), (24, 24))
+            self.assertEqual(frame.planes[0], self.pcm[1:48:2])
+            gap = reader.read(self.pcm[frame.sample_count * 2:])
+            self.assertEqual((gap.start_sample, gap.sample_count, gap.planes, reader.remaining), (24, 24, (), 0))
+
+    def test_divided_chunks_reset_and_resynchronisation(self):
+        with self.reader() as reader:
+            static = reader.push(memoryview(self.document(chunk=1).encode()))
+            self.assertEqual((static.status, reader.remaining, reader.metadata), ("partial", 0, None))
+            full = reader.push(self.document(chunk=2))
+            self.assertEqual((full.status, full.header.chunk, full.header.sample_count), ("presented", 2, 48))
+            self.assertEqual(reader.read(self.pcm[:2]).plane(reader.metadata.bindings[0].signal_id)[0], 0.0)
+            reader.reset()
+            self.assertEqual((reader.remaining, reader.metadata), (0, None))
+            waiting = reader.push(self.document(1, chunk=2))
+            self.assertEqual((waiting.status, waiting.header.start_sample, reader.metadata), ("waiting", 48048, None))
+            gap = reader.read(self.pcm)
+            self.assertEqual((gap.epoch, gap.elements, gap.planes, gap.sample_count), (8, (), (), 48))
+            restored = reader.push(self.document(2))
+            self.assertEqual((restored.status, restored.epoch, restored.header.start_sample), ("resynchronised", 9, 96))
+            frame = reader.read(self.pcm)
+            self.assertEqual((frame.start_sample, frame.planes[0]), (96, self.pcm[1::2]))
+        h = static.header
+        self.assertEqual((h.type, h.chunk, h.chunk_count, h.count_to_same_chunk, h.count_to_full),
+                         ("divided", 1, 2, 3, None))
+        self.assertEqual(h.chunk_elements, ("audioProgramme", "audioObject"))
+
+    def test_bad_input_recovery_and_close(self):
+        with self.reader() as reader:
+            reader.push(self.document())
+            with self.assertRaises(TypeError):
+                reader.read(array.array("d", [1.0, 0.0]))
+            swapped = ctypes.c_float.__ctype_be__ if sys.byteorder == "little" else ctypes.c_float.__ctype_le__
+            with self.assertRaises(TypeError):
+                reader.read((swapped * 2)(0.25, -0.5))
+            with self.assertRaises(ValueError):
+                reader.read(self.pcm[:-1])
+            with self.assertRaises(ooa.Error) as empty:
+                reader.read(array.array("f"))
+            self.assertEqual((empty.exception.status_name, empty.exception.diagnostic["stage"]),
+                             ("invalid_argument", "reader"))
+            self.assertEqual(reader.remaining, 48)
+            reader.read(self.pcm)
+            with self.assertRaises(ooa.Error) as bad:
+                reader.push(b"<frame>")
+            self.assertEqual(bad.exception.diagnostic["stage"], "xml")
+            self.assertIsNone(reader.metadata)
+            self.assertEqual(reader.push(self.document(1, "intermediate")).status, "waiting")
+            reader.read(self.pcm)
+            self.assertEqual(reader.push(self.document(2)).status, "resynchronised")
+        reader.close()
+        self.assertTrue(reader.closed)
+        with self.assertRaises(ooa.ClosedError):
+            reader.read(self.pcm)
+        with self.assertRaises(ooa.ClosedError):
+            reader.reset()
 
 
 class AdmReaderTests(unittest.TestCase):

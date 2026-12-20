@@ -269,7 +269,16 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          dts_clone,
                          renderer_clone,
                          dts_preroll,
-                         dts_ace_frame_info};
+                         dts_ace_frame_info,
+                         adm_serial_create,
+                         adm_serial_destroy,
+                         adm_serial_push,
+                         adm_serial_read,
+                         adm_serial_remaining,
+                         adm_serial_reset,
+                         adm_serial_metadata,
+                         adm_serial_change,
+                         adm_serial_chunk_element};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -813,6 +813,44 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 
 复制 ADM polar 端点参数时，以库交付的参数结构长度为准。较早的 ABI 1.5 库可交付仅带 `channel_lock` 的参数，保留其锁定及距离设置。缺省 `divergence` 为 `(0.0, 0.0)`，`zone_exclusion` 为空元组，`screen_ref` 为 `None`，两个屏幕边缘锁定各为 `None`。启用 `screen_ref` 时，缺省参考屏幕为 BS.2076 的默认 `PolarScreen()`。
 
+## S-ADM 帧读取
+
+`library.adm_serial_reader(*, sample_rate, channels, programme=None, transport_id=None, epoch=0)` 创建 `ooa.adm.AdmSerialReader`。宿主按[帧序列的同步规则](formats/adm-bw64.md#s-adm-帧序列)提供 XML 文档和对应时段的交错 float32 PCM。每个读取器在同一工作线程上依次调用。容器解包和网络接收由宿主负责。
+
+`library.can_read_adm_serial()` 和 `library.capability_report()["adm_serial_read"]` 要求 ABI 至少为 1.50，并具备 `adm_read` 能力和完整的串行读取函数表。缺少任一条件时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"adm_serial_read"`。文件读取器仍按 `adm_read` 查询。
+
+`programme` 按 `audioProgrammeID` 选择节目，默认规则与文件读取器相同。`transport_id` 选择 `transportTrackFormat`，帧含多个传输映射时须指定。所选映射中的 `trackID` 从 1 起，依次对应 `channels` 条输入轨。
+
+```python
+# intervals 逐项提供一份 XML 和该时段的交错 array('f')。静态段附空数组。
+channels = 2
+with library.adm_serial_reader(sample_rate=48000, channels=channels, transport_id="TP_0002") as reader:
+    for xml, pcm in intervals:
+        event = reader.push(xml)
+        print(event.status, event.epoch, event.header.start_sample)
+        samples = memoryview(pcm)
+        offset = 0
+        while reader.remaining:
+            frame = reader.read(samples[offset:offset + 4096 * channels])
+            print(frame.start_sample, frame.sample_count, frame.signal_ids)
+            offset += frame.sample_count * channels
+```
+
+`push(xml)` 接收一个完整帧或分段的 XML 字符串（编码为 UTF-8）或字节缓冲区，返回 `AdmSerialFrame`。其 `epoch` 对应随后交付的场景帧。`header` 是 `AdmSerialFrameHeader`，保存帧 ID、计数、类型、流 ID、原始时间和时间基准 `time_reference`。节目时钟上的首样本与每轨样本数分别为 `start_sample` 和 `sample_count`。`transport_tracks` 表明本帧是否携带所选传输映射。帧头还提供 `count_to_full`、按原序排列的 `changes`、从 1 起的分段号 `chunk`、段数 `chunk_count`、`count_to_same_chunk` 和 `chunk_elements`。普通帧的 `chunk` 为 `None`。`AdmSerialChange.status` 的取值为 `added`（XML 中的 `new`）、`changed`、`extended`、`expired`。
+
+| `event.status` | 读取方式 |
+| --- | --- |
+| `presented` | 按当前元数据读取该时段 |
+| `resynchronised` | 已恢复完整元数据，按返回的 epoch 和首样本继续 |
+| `waiting` | 仍需读完该时段的 PCM，场景帧保留时长，元素和信号平面均为空 |
+| `partial` | 已保存静态段，`remaining` 为 0，保留原有元数据，直接提交下一段 |
+
+`read(interleaved)` 接收一维连续的本机 float32 缓冲区，例如 `array('f')`、`ctypes.c_float` 数组或两者的 `memoryview`，长度须为轨数的整数倍。返回的 `SceneFrame` 可能在场景边界或时段末尾提前结束，每轨只消耗 `frame.sample_count` 个样本。可写且对齐的缓冲区在读取期间由库借用，调用方应在返回后再修改内容。只读或未对齐的输入按当前时段的剩余长度和单次 PCM 预算取较小值复制。双轨输入每次最多复制 43,690 个采样时刻的交错数据。`remaining` 是当前时段每轨待读样本数，读完后再次读取返回 `None`。`read_native(interleaved)` 交付可用于渲染的 `NativeFrame`，用 `with` 或 `release()` 释放。
+
+`metadata` 每次访问时复制当前累积的 `AdmMetadata`，等待同步时为 `None`。局部时间块在累积 AXML 中已换算为 `rtime` 和 `duration`。已取得的帧头、元数据和场景副本在下次推帧、重置和关闭后仍然有效。
+
+提前推帧会抛出 `ooa.Error`（`invalid_argument`），可继续读取当前 PCM。文档解析或绑定失败时，异常的 `diagnostic` 包含阶段、消息与可用的错误位置，读取器清空连续状态。`reset()` 还会丢弃未读 PCM 和已保存的分段。随后用完整帧或齐全的分段恢复同步。`close()` 可重复调用，关闭后再次操作读取器会抛出 `ooa.ClosedError`。
+
 ## IAMF 与 OAR
 
 `library.iamf_reader(presentation=None, epoch=0, start_sample=0)` 创建 `ooa.iamf.IamfReader`（ABI 1.3，需要 `iamf_decode` 能力）。`presentation` 为 `mix_presentation_id`，缺省选码流中的第一个；`start_sample` 是首个推入时间单元的媒体样本，含预滚动。`push(data)` 返回接受的字节数，少于输入长度表示已有一帧待取：先 `receive()`，再推入其余字节；`receive()` 返回 `IamfFrame`、需要更多输入时返回 `None`、`finish()` 之后取尽时返回 `ooa.END`；`decode(chunks)` 按这一规则推入全部分块并逐帧产出。`reset(presentation=…, epoch=…, start_sample=…)` 开始新一代描述符，缺省 epoch 为当前加一，之后须重新推入描述符 OBU。失败抛出 `ooa.Error`，`diagnostic` 给出阶段（`iamf_obu` 等）、字节偏移、元素与消息。
@@ -977,8 +1015,8 @@ with library.decoder(intent="scene", native=True) as decoder:
 
 ### 复制与持有
 
-- 复制（缺省）：解码会话、`AdmReader.read()` 与 `IamfFrame.copy()` 交付的 `Frame`、`SceneFrame`、`IamfNative` 以及渲染得到的 `RenderedBlock` 都是 Python 对象，与库、会话、读取器和渲染器的寿命无关。`Renderer.process()` 接受 `SceneFrame` 时先经 `frame_create` 在库内重建原生帧（床、物理与 ADM polar／Cartesian 对象、ADM DirectSpeakers；原生 OAMD 元素不能重建，需要原生帧），渲染后即释放。
-- 持有：`native=True` 的解码会话、`AdmReader.read_native()`、`DtsReader` 与 `IamfReader` 交付 `ooa.scene.NativeFrame`，各持有一个库内帧引用，直到 `release()`、离开 `with` 或被回收。释放后再用会抛出 `ClosedError`，此前得到的副本仍然有效。
+- 复制（缺省）：解码会话、`AdmReader.read()`、`AdmSerialReader.read()` 与 `IamfFrame.copy()` 交付的 `Frame`、`SceneFrame`、`IamfNative` 以及渲染得到的 `RenderedBlock` 都是 Python 对象，与库、会话、读取器和渲染器的寿命无关。`Renderer.process()` 接受 `SceneFrame` 时先经 `frame_create` 在库内重建原生帧（床、物理与 ADM polar／Cartesian 对象、ADM DirectSpeakers；原生 OAMD 元素不能重建，需要原生帧），渲染后即释放。
+- 持有：`native=True` 的解码会话、`AdmReader.read_native()`、`AdmSerialReader.read_native()`、`DtsReader` 与 `IamfReader` 交付 `ooa.scene.NativeFrame`，各持有一个库内帧引用，直到 `release()`、离开 `with` 或被回收。释放后再用会抛出 `ClosedError`，此前得到的副本仍然有效。
 
 原生帧和渲染器须使用进程中同一份已加载的 libooa。多个 `Library` 实例可以共用同一份动态库。即使 ABI 版本相同，向另一份动态库的 `Renderer.process()`、`OarRenderer` 构造函数或 `OarRenderer.process()` 传入原生帧也会抛出 `ValueError`。要在另一份库中渲染可重建的通用场景，使用 `renderer.process(frame.copy())`。原生 OAMD 和 OAR 渲染需使用帧所属的库。
 

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ADM/BW64 reading through libooa's C reader (ABI 1.4).
+"""ADM/BW64 (ABI 1.4) and serial ADM (ABI 1.50) through libooa's C readers.
 
 AdmReader reads a seekable source: a path, a bytes-like object or a binary
 file with seek() and read(). Metadata and frames are copied into Python
 objects, so they stay valid after the reader closes. The reader keeps its
 source until close(); a file object passed in stays open and owned by the
-caller.
+caller. AdmSerialReader pairs a sequence of XML documents with separate
+interleaved float32 PCM.
 """
 from __future__ import annotations
 
@@ -13,13 +14,20 @@ import ctypes as C
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import sys
 from typing import Iterator, Optional, Tuple
 
-from . import (I32, OK, OUT_HEADER, P, U32, U64, ClosedError, Error, STATUS_NAMES, sized, unsigned)
-from .scene import NativeFrame, SceneFrame, copy_frame
+from . import (END, I32, I64, OK, OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, STATUS_NAMES,
+               sized, unsigned)
+from .scene import NativeFrame, SceneFrame
 
-END, IO_ERROR = 3, -13
+NOT_FOUND, IO_ERROR = -12, -13
 STAGES = ["container", "xml", "binding", "timeline", "reader"]
+SERIAL_TYPES = ("header", "full", "intermediate", "divided", "all")
+SERIAL_REFERENCES = ("total", "local")
+SERIAL_CHANGES = ("added", "changed", "extended", "expired")
+SERIAL_STATUSES = ("presented", "resynchronised", "waiting", "partial")
+NATIVE_FLOAT_FORMATS = ("f", "@f", "=f", "<f" if sys.byteorder == "little" else ">f")
 READ_AT = C.CFUNCTYPE(I32, P, U64, P, U64)
 
 
@@ -32,6 +40,21 @@ class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("programme_id", C.c_char_p), ("epoch", U64),
                 ("limits", P), ("complementary_objects", C.POINTER(C.c_char_p)),
                 ("complementary_object_count", U32), ("complementary_reserved", U32)]
+
+
+class SerialConfig(C.Structure):
+    _fields_ = [("struct_size", U32), ("required_flags", U32), ("sample_rate", U32), ("channels", U32),
+                ("programme_id", C.c_char_p), ("transport_id", C.c_char_p), ("epoch", U64), ("limits", P)]
+
+
+class SerialView(C.Structure):
+    _fields_ = OUT_HEADER + [
+        ("status", U32), ("type", U32), ("time_reference", U32), ("transport_tracks", U32),
+        ("epoch", U64), ("counter", U64), ("start_sample", I64), ("sample_count", U32),
+        ("chunk", U32), ("chunk_count", U32), ("count_to_full_known", U32), ("count_to_same_chunk_known", U32),
+        ("count_to_full", U64), ("count_to_same_chunk", U64), ("frame_format_id", C.c_char_p),
+        ("flow_id", C.c_char_p), ("start", C.c_char_p), ("duration", C.c_char_p),
+        ("change_count", U64), ("chunk_element_count", U64)]
 
 
 class DiagnosticStruct(C.Structure):
@@ -132,6 +155,40 @@ class AdmMetadata:
     complementary_groups: Tuple[AdmComplementaryGroup, ...] = ()
 
 
+@dataclass(frozen=True)
+class AdmSerialChange:
+    id: str
+    status: str  # added (authored as "new"), changed, extended or expired.
+
+
+@dataclass(frozen=True)
+class AdmSerialFrameHeader:
+    frame_format_id: str
+    counter: int
+    type: str
+    flow_id: Optional[str]
+    count_to_full: Optional[int]
+    time_reference: str
+    start: str
+    duration: str
+    start_sample: int
+    sample_count: int
+    changes: Tuple[AdmSerialChange, ...]
+    transport_tracks: bool
+    chunk: Optional[int]
+    chunk_count: int
+    count_to_same_chunk: Optional[int]
+    chunk_elements: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class AdmSerialFrame:
+    """One pushed document, including the epoch of the scene frames that follow."""
+    header: AdmSerialFrameHeader
+    status: str  # presented, resynchronised, waiting or partial.
+    epoch: int
+
+
 def _diagnostic(d: DiagnosticStruct) -> dict:
     known = lambda flag, value: value if flag else None  # noqa: E731
     return {"status": d.status, "status_name": STATUS_NAMES.get(d.status, str(d.status)),
@@ -225,7 +282,7 @@ class AdmReader:
         if status != OK:
             self._source.close()
             raise Error("adm_reader_open", status, _diagnostic(diagnostic)) from self._source.error
-        self.metadata = self._metadata()
+        self.metadata = _reader_metadata(library, self._handle, "adm_reader_metadata")
 
     def __enter__(self):
         return self
@@ -270,31 +327,25 @@ class AdmReader:
 
     def read(self, max_frames: int = 4096) -> Optional[SceneFrame]:
         """The next frame, at most max_frames long, or None at the end of the programme."""
-        max_frames = unsigned("max_frames", max_frames, 32)
-        out, diagnostic = P(), sized(DiagnosticStruct)
-        status = self.library.call("adm_reader_read", self._live(), max_frames, C.byref(out),
-                                   C.addressof(diagnostic))
-        if status == END:
+        frame = self.read_native(max_frames)
+        if frame is None:
             return None
-        if status != OK:
-            self._fail("adm_reader_read", status, diagnostic)
-        try:
-            return copy_frame(self.library, out)
-        finally:
-            self.library.call("frame_release", out)
+        with frame:
+            return frame.copy()
 
     def read_native(self, max_frames: int = 4096) -> Optional[NativeFrame]:
         """As read(), but hands out the native frame reference for a renderer;
         the caller releases it."""
         max_frames = unsigned("max_frames", max_frames, 32)
         out, diagnostic = P(), sized(DiagnosticStruct)
+        frame = NativeFrame(self.library, out)
         status = self.library.call("adm_reader_read", self._live(), max_frames, C.byref(out),
                                    C.addressof(diagnostic))
         if status == END:
             return None
         if status != OK:
             self._fail("adm_reader_read", status, diagnostic)
-        return NativeFrame(self.library, out)
+        return frame
 
     def seek(self, sample: int, epoch: Optional[int] = None) -> None:
         """Moves to a programme sample (the end is allowed) under a new epoch, by default
@@ -316,15 +367,18 @@ class AdmReader:
             raise Error("adm_reader_position", status)
         return value.value
 
-    def _metadata(self) -> AdmMetadata:
-        lib, handle = self.library, P()
-        status = lib.call("adm_reader_metadata", self._live(), C.byref(handle))
-        if status != OK:
-            raise Error("adm_reader_metadata", status)
-        try:
-            return _copy_metadata(lib, handle)
-        finally:
-            lib.call("adm_metadata_release", handle)
+
+def _reader_metadata(lib, reader, operation: str) -> Optional[AdmMetadata]:
+    handle = P()
+    status = lib.call(operation, reader, C.byref(handle))
+    if status == NOT_FOUND and operation == "adm_serial_metadata":
+        return None
+    if status != OK:
+        raise Error(operation, status)
+    try:
+        return _copy_metadata(lib, handle)
+    finally:
+        lib.call("adm_metadata_release", handle)
 
 
 def _copy_metadata(lib, handle) -> AdmMetadata:
@@ -370,3 +424,151 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
                        v.readable_frames, tuple(programmes), _text(v.selected_programme), tuple(bindings), axml,
                        "float" if v.sample_format == 1 else "integer", v.valid_bits_per_sample or v.bits_per_sample,
                        bool(v.diffuse), tuple(groups))
+
+
+def _identifier(name: str, value: Optional[str]) -> Optional[bytes]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    if "\0" in value:
+        raise ValueError(f"{name} contains a null character")
+    return value.encode("utf-8")
+
+
+class AdmSerialReader:
+    """Push one S-ADM frame or chunk, then read the corresponding interleaved PCM.
+
+    Calls on a reader must be serial. Advance by the scene's sample_count
+    per channel. A static chunk consumes no PCM. A waiting frame consumes
+    the whole interval and yields scenes without elements.
+    """
+
+    def __init__(self, library, *, sample_rate: int, channels: int, programme: Optional[str] = None,
+                 transport_id: Optional[str] = None, epoch: int = 0):
+        self.library, self._handle = library, P()
+        if not library.can_read_adm_serial():
+            raise CapabilityError("adm_serial_read")
+        config = sized(SerialConfig)
+        config.sample_rate = unsigned("sample_rate", sample_rate, 32)
+        config.channels = unsigned("channels", channels, 32)
+        config.programme_id = _identifier("programme", programme)
+        config.transport_id = _identifier("transport_id", transport_id)
+        config.epoch = unsigned("epoch", epoch, 64)
+        diagnostic = sized(DiagnosticStruct)
+        status = library.call("adm_serial_create", C.byref(config), C.byref(self._handle), C.byref(diagnostic))
+        if status != OK:
+            raise Error("adm_serial_create", status, _diagnostic(diagnostic))
+        self._channels = config.channels
+        # Match frame_capacity() for the default AdmReaderLimits::max_pcm_bytes_per_read.
+        self._copy_capacity = (1024 * 1024) // (2 * (self._channels + 1) * C.sizeof(C.c_float))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
+    def closed(self) -> bool:
+        return not self._handle
+
+    def close(self) -> None:
+        if self._handle:
+            handle, self._handle = self._handle, P()
+            self.library.call("adm_serial_destroy", handle)
+
+    def _live(self):
+        if not self._handle:
+            raise ClosedError("S-ADM reader is closed")
+        return self._handle
+
+    def _call(self, operation, *args):
+        status = self.library.call(operation, self._live(), *args)
+        if status != OK:
+            raise Error(operation, status)
+
+    def push(self, xml) -> AdmSerialFrame:
+        """Apply a complete frame or chunk as text or bytes and copy the borrowed header."""
+        handle = self._live()
+        if isinstance(xml, str):
+            xml = xml.encode("utf-8")
+        elif not isinstance(xml, bytes):
+            xml = memoryview(xml).tobytes()
+        view, diagnostic = sized(SerialView), sized(DiagnosticStruct)
+        status = self.library.call("adm_serial_push", handle, xml, len(xml), C.byref(view), C.byref(diagnostic))
+        if status != OK:
+            raise Error("adm_serial_push", status, _diagnostic(diagnostic))
+
+        changes, elements = [], []
+        for i in range(view.change_count):
+            identifier, change = C.c_char_p(), U32()
+            self._call("adm_serial_change", i, C.byref(identifier), C.byref(change))
+            changes.append(AdmSerialChange(_text(identifier.value), SERIAL_CHANGES[change.value]))
+        for i in range(view.chunk_element_count):
+            name = C.c_char_p()
+            self._call("adm_serial_chunk_element", i, C.byref(name))
+            elements.append(_text(name.value))
+        header = AdmSerialFrameHeader(
+            _text(view.frame_format_id), view.counter, SERIAL_TYPES[view.type],
+            _text(view.flow_id), view.count_to_full if view.count_to_full_known else None,
+            SERIAL_REFERENCES[view.time_reference], _text(view.start), _text(view.duration), view.start_sample,
+            view.sample_count, tuple(changes), bool(view.transport_tracks), view.chunk or None, view.chunk_count,
+            view.count_to_same_chunk if view.count_to_same_chunk_known else None, tuple(elements))
+        return AdmSerialFrame(header, SERIAL_STATUSES[view.status], view.epoch)
+
+    def read(self, interleaved) -> Optional[SceneFrame]:
+        """Copy the next scene from a float32 buffer, or return None at the end of the interval."""
+        frame = self.read_native(interleaved)
+        if frame is None:
+            return None
+        with frame:
+            return frame.copy()
+
+    def read_native(self, interleaved) -> Optional[NativeFrame]:
+        """As read(), retaining a native scene frame for the caller to release."""
+        handle = self._live()
+        pcm = memoryview(interleaved)
+        if (pcm.ndim != 1 or not pcm.c_contiguous or pcm.format not in NATIVE_FLOAT_FORMATS
+                or pcm.itemsize != C.sizeof(C.c_float)):
+            raise TypeError("interleaved must be a contiguous one-dimensional float32 buffer")
+        frames, extra = divmod(len(pcm), self._channels)
+        if extra:
+            raise ValueError("interleaved must contain whole sample frames")
+        frames = unsigned("max_frames", frames, 32)
+        # The memoryview pins a writable buffer for the call. For read-only
+        # or unaligned input copy at most one read of the current interval.
+        samples = C.addressof(C.c_char.from_buffer(pcm)) if frames and not pcm.readonly else None
+        if frames and (samples is None or samples % C.alignment(C.c_float)):
+            frames = min(frames, self.remaining, self._copy_capacity)
+            samples = (C.c_float * (frames * self._channels)).from_buffer_copy(pcm)
+        out, diagnostic = P(), sized(DiagnosticStruct)
+        frame = NativeFrame(self.library, out)
+        status = self.library.call("adm_serial_read", handle, samples, frames, C.byref(out), C.byref(diagnostic))
+        if status == END:
+            return None
+        if status != OK:
+            raise Error("adm_serial_read", status, _diagnostic(diagnostic))
+        return frame
+
+    @property
+    def remaining(self) -> int:
+        """Unread samples per track for this interval."""
+        value = U32()
+        self._call("adm_serial_remaining", C.byref(value))
+        return value.value
+
+    @property
+    def metadata(self) -> Optional[AdmMetadata]:
+        """A copy of the current accumulated ADM snapshot, or None until synchronised."""
+        return _reader_metadata(self.library, self._live(), "adm_serial_metadata")
+
+    def reset(self) -> None:
+        """Discard the current interval, accumulated metadata and kept chunks."""
+        self._call("adm_serial_reset")

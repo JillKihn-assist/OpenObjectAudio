@@ -164,6 +164,15 @@ ooa_status OOA_CALL adm_reader_read(ooa_adm_reader*, uint32_t max_frames, ooa_fr
 ooa_status OOA_CALL adm_reader_seek(ooa_adm_reader*, uint64_t sample, uint64_t new_epoch, ooa_adm_diagnostic*) noexcept;
 ooa_status OOA_CALL adm_reader_position(const ooa_adm_reader*, uint64_t* sample) noexcept;
 ooa_status OOA_CALL adm_reader_metadata(const ooa_adm_reader*, ooa_adm_metadata**) noexcept;
+ooa_status OOA_CALL adm_serial_create(const ooa_adm_serial_config*, ooa_adm_serial_reader**, ooa_adm_diagnostic*) noexcept;
+void OOA_CALL adm_serial_destroy(ooa_adm_serial_reader*) noexcept;
+ooa_status OOA_CALL adm_serial_push(ooa_adm_serial_reader*, const uint8_t* xml, uint64_t bytes, ooa_adm_serial_view*, ooa_adm_diagnostic*) noexcept;
+ooa_status OOA_CALL adm_serial_read(ooa_adm_serial_reader*, const float* pcm, uint32_t max_frames, ooa_frame**, ooa_adm_diagnostic*) noexcept;
+ooa_status OOA_CALL adm_serial_remaining(const ooa_adm_serial_reader*, uint32_t*) noexcept;
+ooa_status OOA_CALL adm_serial_reset(ooa_adm_serial_reader*) noexcept;
+ooa_status OOA_CALL adm_serial_metadata(const ooa_adm_serial_reader*, ooa_adm_metadata**) noexcept;
+ooa_status OOA_CALL adm_serial_change(const ooa_adm_serial_reader*, uint64_t index, const char** id, uint32_t* status) noexcept;
+ooa_status OOA_CALL adm_serial_chunk_element(const ooa_adm_serial_reader*, uint64_t index, const char** name) noexcept;
 void OOA_CALL adm_metadata_release(ooa_adm_metadata*) noexcept;
 ooa_status OOA_CALL adm_metadata_info(const ooa_adm_metadata*, ooa_adm_metadata_view*) noexcept;
 ooa_status OOA_CALL adm_programme(const ooa_adm_metadata*, uint64_t index, ooa_adm_programme_view*) noexcept;

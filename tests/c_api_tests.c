@@ -56,6 +56,17 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 23
                            offsetof(ooa_api_v1, dts_ace_frame_info) + sizeof(api.dts_ace_frame_info),
 #endif
+#if OOA_ABI_MINOR >= 50
+                           offsetof(ooa_api_v1, adm_serial_create) + sizeof(api.adm_serial_create),
+                           offsetof(ooa_api_v1, adm_serial_destroy) + sizeof(api.adm_serial_destroy),
+                           offsetof(ooa_api_v1, adm_serial_push) + sizeof(api.adm_serial_push),
+                           offsetof(ooa_api_v1, adm_serial_read) + sizeof(api.adm_serial_read),
+                           offsetof(ooa_api_v1, adm_serial_remaining) + sizeof(api.adm_serial_remaining),
+                           offsetof(ooa_api_v1, adm_serial_reset) + sizeof(api.adm_serial_reset),
+                           offsetof(ooa_api_v1, adm_serial_metadata) + sizeof(api.adm_serial_metadata),
+                           offsetof(ooa_api_v1, adm_serial_change) + sizeof(api.adm_serial_change),
+                           offsetof(ooa_api_v1, adm_serial_chunk_element) + sizeof(api.adm_serial_chunk_element),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {

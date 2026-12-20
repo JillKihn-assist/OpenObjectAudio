@@ -2,6 +2,7 @@
 #include "ooa/adm_serial.hpp"
 
 #include "reader_detail.hpp"
+#include "serial_delivery.hpp"
 #include "xml_arena.hpp"
 #include "xml_tree.hpp"
 
@@ -1400,6 +1401,10 @@ AdmSerialFrame AdmSerialReader::push(std::string_view frame) {
 
 std::shared_ptr<const SceneFrame> AdmSerialReader::read(const float* interleaved, std::uint32_t max_frames) {
     return impl_->read(interleaved, max_frames);
+}
+
+void adm_detail::SerialDelivery::undo(AdmSerialReader& reader, const SceneFrame& frame) noexcept {
+    reader.impl_->consumed -= frame.data().info.sample_count;
 }
 
 std::uint32_t AdmSerialReader::remaining() const noexcept { return impl_->sample_count - impl_->consumed; }

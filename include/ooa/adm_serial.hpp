@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace ooa {
+namespace adm_detail { struct SerialDelivery; }
 
 // ITU-R BS.2125 frame types. Each document of a divided frame carries one of
 // its metadata chunks (BS.2125-1 A1.3.3).
@@ -129,6 +130,7 @@ public:
     [[nodiscard]] OOA_CPP_PUBLIC std::shared_ptr<const AdmMetadata> metadata() const noexcept;
 
 private:
+    friend struct adm_detail::SerialDelivery;
     struct Impl;
     explicit AdmSerialReader(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;

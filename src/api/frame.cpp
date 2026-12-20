@@ -635,7 +635,7 @@ void build_views(ooa_frame& frame) {
         }
         e.view.layout_mixes = array(e.layout_mixes);
     }
-    if (!frame.bound)
+    if (!frame.bound && frame.updates.size() > 1)
         std::stable_sort(frame.updates.begin(), frame.updates.end(), [](const auto& lhs, const auto& rhs) {
             // Known absolute times precede unrepresentable inspect times.
             if (lhs.view.absolute_time_known != rhs.view.absolute_time_known)

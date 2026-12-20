@@ -229,7 +229,12 @@ TABLE = [
     ("dts_reset", (I32, P, U64, I64, U64), 8), ("dts_diagnostic", (I32, P, P), 8),
     ("dts_frame_info", (I32, P, P), 8),
     ("dts_clone", (I32, P, U64, P), 10), ("renderer_clone", (I32, P, U64, P), 10),
-    ("dts_preroll", (I32, P, P, U32), 12), ("dts_ace_frame_info", (I32, P, P), 23)]
+    ("dts_preroll", (I32, P, P, U32), 12), ("dts_ace_frame_info", (I32, P, P), 23),
+    ("adm_serial_create", (I32, P, P, P), 50), ("adm_serial_destroy", (None, P), 50),
+    ("adm_serial_push", (I32, P, P, U64, P, P), 50), ("adm_serial_read", (I32, P, P, U32, P, P), 50),
+    ("adm_serial_remaining", (I32, P, P), 50), ("adm_serial_reset", (I32, P), 50),
+    ("adm_serial_metadata", (I32, P, P), 50), ("adm_serial_change", (I32, P, U64, P, P), 50),
+    ("adm_serial_chunk_element", (I32, P, U64, P), 50)]
 
 
 class Table(C.Structure):
@@ -658,6 +663,12 @@ class Library:
         return self.abi >= (1, 22) and bool(self._capability(
             FEATURES.index("scene_render"), required_flags=SCENE_ADAPT_BED).supported)
 
+    def can_read_adm_serial(self) -> bool:
+        """Whether the ADM reader accepts S-ADM documents and interleaved PCM."""
+        # The final serial entry marks a complete prefix of the negotiated table.
+        return self.abi >= (1, 50) and "adm_serial_chunk_element" in self._calls and bool(
+            self._capability(FEATURES.index("adm_read")).supported)
+
     def can_clone(self, feature: str) -> bool:
         """Whether this library supports snapshots of the given reader or scene renderer."""
         if feature not in ("dts_uhd_objects", "scene_render", "scene_binaural"):
@@ -687,6 +698,7 @@ class Library:
         truehd, truehd_profiles = profiles(TRUEHD_RENDER)
         uhd = self.can_clone("dts_uhd_objects")
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
+                "adm_serial_read": self.can_read_adm_serial(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
@@ -811,6 +823,13 @@ class Library:
         file) with the library's ADM reader. See ooa.adm.AdmReader."""
         from .adm import AdmReader
         return AdmReader(self, source, programme=programme, epoch=epoch, complementary_objects=complementary_objects)
+
+    def adm_serial_reader(self, *, sample_rate: int, channels: int, programme: str | None = None,
+                          transport_id: str | None = None, epoch: int = 0):
+        """Read S-ADM frames with separate interleaved float32 PCM (ABI 1.50). See ooa.adm.AdmSerialReader."""
+        from .adm import AdmSerialReader
+        return AdmSerialReader(self, sample_rate=sample_rate, channels=channels, programme=programme,
+                               transport_id=transport_id, epoch=epoch)
 
 
 def _decoder_diagnostic(library: Library, operation: str, handle) -> dict:

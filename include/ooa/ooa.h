@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 49u
+#define OOA_ABI_MINOR 50u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1164,6 +1164,34 @@ typedef struct {
     uint32_t max_chna_slots, max_ds64_entries;
     uint64_t max_pcm_bytes_per_read;
 } ooa_adm_limits;
+/* ABI 1.50. Serial ADM (S-ADM), one XML document per frame or divided
+   chunk. Requires OOA_CAP_ADM_READ and the serial entries in ooa_api_v1.
+   Strings and limits are borrowed for create only. Track IDs start at 1. */
+typedef struct ooa_adm_serial_reader ooa_adm_serial_reader;
+typedef struct {
+    uint32_t struct_size, required_flags, sample_rate, channels;
+    const char *programme_id, *transport_id;
+    uint64_t epoch;
+    const ooa_adm_limits* limits;
+} ooa_adm_serial_config;
+enum { OOA_ADM_SERIAL_HEADER, OOA_ADM_SERIAL_FULL, OOA_ADM_SERIAL_INTERMEDIATE,
+       OOA_ADM_SERIAL_DIVIDED, OOA_ADM_SERIAL_ALL };
+enum { OOA_ADM_SERIAL_TOTAL, OOA_ADM_SERIAL_LOCAL };
+enum { OOA_ADM_SERIAL_ADDED, OOA_ADM_SERIAL_CHANGED, OOA_ADM_SERIAL_EXTENDED, OOA_ADM_SERIAL_EXPIRED };
+enum { OOA_ADM_SERIAL_PRESENTED, OOA_ADM_SERIAL_RESYNCHRONISED, OOA_ADM_SERIAL_WAITING, OOA_ADM_SERIAL_PARTIAL };
+/* Strings, changes and chunk elements are borrowed until the next push,
+   reset or destruction. chunk is 1-based, zero outside divided frames. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t status, type, time_reference, transport_tracks;
+    uint64_t epoch, counter;
+    int64_t start_sample;
+    uint32_t sample_count, chunk, chunk_count;
+    uint32_t count_to_full_known, count_to_same_chunk_known;
+    uint64_t count_to_full, count_to_same_chunk;
+    const char *frame_format_id, *flow_id, *start, *duration;
+    uint64_t change_count, chunk_element_count;
+} ooa_adm_serial_view;
 /* ABI 1.5 appends complementary_objects: at most one audioObject ID per
    complementary group (audioComplementaryObjectIDRef), the member presented
    instead of the group's default; borrowed during open. Before sending a
@@ -2073,6 +2101,27 @@ typedef struct {
        in both input modes. The first regular AU needs a successor or
        dts_finish. Lookahead never shifts timestamps or adds PCM samples. */
     ooa_status(OOA_CALL* dts_ace_frame_info)(const ooa_frame*, ooa_dts_ace_info*);
+    /* ABI 1.50. Worker-serial. Push a complete document, then read that
+       interval's interleaved float PCM before the next push. PARTIAL holds
+       a static chunk with no PCM. WAITING consumes PCM with no elements
+       and scene_bound=0, preserving the presentation clock.
+       After a failed document, resume at a full frame or a complete set of
+       chunks. A premature push leaves unread PCM intact. */
+    ooa_status(OOA_CALL* adm_serial_create)(const ooa_adm_serial_config*, ooa_adm_serial_reader**, ooa_adm_diagnostic*);
+    void(OOA_CALL* adm_serial_destroy)(ooa_adm_serial_reader*);
+    ooa_status(OOA_CALL* adm_serial_push)(ooa_adm_serial_reader*, const uint8_t* xml, uint64_t bytes,
+                                         ooa_adm_serial_view*, ooa_adm_diagnostic*);
+    /* Supply max_frames * channels floats. Advance by the returned frame's
+       sample_count. OOA_END means the current interval is drained. */
+    ooa_status(OOA_CALL* adm_serial_read)(ooa_adm_serial_reader*, const float* pcm, uint32_t max_frames,
+                                         ooa_frame**, ooa_adm_diagnostic*);
+    ooa_status(OOA_CALL* adm_serial_remaining)(const ooa_adm_serial_reader*, uint32_t*);
+    ooa_status(OOA_CALL* adm_serial_reset)(ooa_adm_serial_reader*);
+    /* Owned snapshots use adm_metadata_release. OOA_NOT_FOUND while absent. */
+    ooa_status(OOA_CALL* adm_serial_metadata)(const ooa_adm_serial_reader*, ooa_adm_metadata**);
+    /* Zero-based in authored order. Out-of-range indices return OOA_NOT_FOUND. */
+    ooa_status(OOA_CALL* adm_serial_change)(const ooa_adm_serial_reader*, uint64_t index, const char** id, uint32_t* status);
+    ooa_status(OOA_CALL* adm_serial_chunk_element)(const ooa_adm_serial_reader*, uint64_t index, const char** name);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

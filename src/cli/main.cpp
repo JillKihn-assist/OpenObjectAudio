@@ -922,6 +922,10 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
+                     {"adm_serial_read", api.abi_minor >= 50 && features.at("adm_read").as_bool() &&
+                                         api.written_size >= offsetof(ooa_api_v1, adm_serial_chunk_element) +
+                                                                 sizeof(api.adm_serial_chunk_element) &&
+                                         api.adm_serial_chunk_element},
                      {"dts_hd_expanded_sources", dts_hd_expanded_sources(api)},
                      {"dts_uhd_object_selection", dts_selection_supported(api)},
                      {"dts_uhd_presentation_selection", dts_uhd_presentation_supported(api)},

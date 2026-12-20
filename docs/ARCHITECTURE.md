@@ -324,6 +324,6 @@ IAMF v2.0.0 与 OAR v1.0.0 由固定的 libiamf 与 liboar 适配：[C ABI 1.3](
 | PCM 精度 | C ABI 首期 float32 planar | 解码误差预算、重构稳定性、renderer 数值参考 |
 | renderer 后端 | 优先复用可验证组件 | 实际支持语义、坐标适配、参考误差、实时审计 |
 | C ABI 1 | opaque handles、版本协商、不可变帧 | 两个独立宿主、C 编译、兼容性与生命周期测试 |
-| 新格式优先级 | ADM/BW64 与 IAMF/OAR 已有可选 C 接口，其后推进耳机、HOA 与 S-ADM | 按[格式生态](ECOSYSTEM.md)核对实际接口、源信号、时间、渲染与依赖资格 |
+| 新格式优先级 | ADM/BW64、S-ADM 帧序列与 IAMF/OAR 已有可选 C 接口。S-ADM 的传输与解包归宿主 | 按[格式生态](ECOSYSTEM.md)核对实际接口、源信号、时间、渲染与依赖资格 |
 
 以上决策通过各自证据门槛后收敛。1.0 发布承诺的边界以被冻结的 C ABI 和已验证 profile 为准。

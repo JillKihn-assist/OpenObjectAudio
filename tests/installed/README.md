@@ -40,7 +40,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 
 `OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;dts_uhd_objects"`，`read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects"`。
 
-[`tools/build_sdk.py`](../../docs/SDK_BUILD.md) 在迁移安装目录后自动运行本工程，并传入构建树中可用的测试素材生成器。手工配置可选用以下参数。
+[`tools/build_sdk.py`](../../docs/SDK_BUILD.md) 在迁移安装目录后自动运行本工程，并传入构建树中可用的测试素材生成器。配置 `OOA_EXPECTED_FEATURES` 后，同一 [S-ADM C11 宿主](../adm_serial_host_tests.c)按 `adm_read` 的启用状态测试逐帧交付或功能缺席时的返回值。手工配置可选用以下参数。
 
 - `-DOOA_TEST_FIXTURE=/path/to/build/ooa_cli_fixture` 生成多节目、多 dependent 与配置变化输入。
 - `-DOOA_DTS_TEST_FIXTURE=/path/to/build/ooa_dts_host_fixture` 生成 DTS 读取测试素材。启用 `dts_uhd_objects` 与 `scene_render` 时，`ooa.installed_dts_seek` 同时核验 C++20 随机访问宿主。

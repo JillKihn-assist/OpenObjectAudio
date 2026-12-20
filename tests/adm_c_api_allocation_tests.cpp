@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/ooa.h>
+#include "fixtures/adm_serial.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -92,6 +93,42 @@ void check_retry(const ooa_api_v1& api, ooa_adm_reader* reader) {
     }
     api.frame_release(frame);
 }
+
+void serial_retry(const ooa_api_v1& api) {
+    ooa_adm_serial_config config{sizeof(config), 0, 48000, 2, "APR_1001", "TP_0002"};
+    ooa_adm_serial_reader* reader{};
+    CHECK(api.adm_serial_create(&config, &reader, nullptr) == OOA_OK);
+    const auto push = [&] {
+        ooa_adm_serial_view view{sizeof(view)};
+        CHECK(api.adm_serial_push(reader, reinterpret_cast<const uint8_t*>(adm_serial_full),
+                                  sizeof(adm_serial_full) - 1, &view, nullptr) == OOA_OK);
+        CHECK(view.sample_count == 4);
+    };
+    ooa_frame* frame{};
+    const float pcm[] = {0, .25f, 0, -.5f, 0, .75f, 0, -1};
+    auto read = [&] { return api.adm_serial_read(reader, pcm, 4, &frame, nullptr); };
+    push();
+    CHECK(measure(0, read) == OOA_OK && frame);
+    const auto total = allocations;
+    api.frame_release(frame);
+    CHECK(total);
+    for (std::size_t n = 1; n <= total; ++n) {
+        CHECK(api.adm_serial_reset(reader) == OOA_OK);
+        push();
+        CHECK(measure(n, read) == OOA_OUT_OF_MEMORY && !frame);
+        uint32_t remaining{};
+        CHECK(api.adm_serial_remaining(reader, &remaining) == OOA_OK && remaining == 4);
+        // Retry with a shorter buffer. Neither the XML nor the PCM cursor
+        // should need replay after a failed allocation in a C frame view.
+        CHECK(api.adm_serial_read(reader, pcm, 1, &frame, nullptr) == OOA_OK);
+        ooa_signal_view signal{sizeof(signal)};
+        CHECK(api.frame_signal(frame, 0, &signal) == OOA_OK && signal.sample_count == 1 && signal.samples[0] == .25f);
+        CHECK(api.adm_serial_remaining(reader, &remaining) == OOA_OK && remaining == 3);
+        api.frame_release(frame);
+    }
+    api.adm_serial_destroy(reader);
+    std::printf("verified %zu serial read allocation failures\n", total);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -101,7 +138,8 @@ int main(int argc, char** argv) {
     Bytes bytes{std::istreambuf_iterator<char>(file), {}};
     CHECK(!file.bad() && !bytes.empty());
     ooa_api_v1 api{};
-    CHECK(ooa_get_api(1, 4, sizeof(api), &api) == OOA_OK);
+    CHECK(ooa_get_api(1, 50, sizeof(api), &api) == OOA_OK);
+    serial_retry(api);
     ooa_adm_input input{sizeof(input), 0, &bytes, read_at, bytes.size()};
     ooa_adm_reader* reader{};
     CHECK(api.adm_reader_open(&input, nullptr, &reader, nullptr) == OOA_OK);

@@ -295,7 +295,11 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(dts_create), OOA_FIELD_END(dts_destroy), OOA_FIELD_END(dts_push),
     OOA_FIELD_END(dts_finish), OOA_FIELD_END(dts_reset), OOA_FIELD_END(dts_diagnostic),
     OOA_FIELD_END(dts_frame_info), OOA_FIELD_END(dts_clone), OOA_FIELD_END(renderer_clone),
-    OOA_FIELD_END(dts_preroll), OOA_FIELD_END(dts_ace_frame_info))
+    OOA_FIELD_END(dts_preroll), OOA_FIELD_END(dts_ace_frame_info),
+    OOA_FIELD_END(adm_serial_create), OOA_FIELD_END(adm_serial_destroy),
+    OOA_FIELD_END(adm_serial_push), OOA_FIELD_END(adm_serial_read), OOA_FIELD_END(adm_serial_remaining),
+    OOA_FIELD_END(adm_serial_reset), OOA_FIELD_END(adm_serial_metadata),
+    OOA_FIELD_END(adm_serial_change), OOA_FIELD_END(adm_serial_chunk_element))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))
@@ -411,6 +415,18 @@ OOA_LAYOUT(ooa_adm_diagnostic,
     OOA_FIELD_END(xml_line_known), OOA_FIELD_END(xml_column_known), OOA_FIELD_END(chna_row_known),
     OOA_FIELD_END(byte_offset), OOA_FIELD_END(xml_line), OOA_FIELD_END(xml_column),
     OOA_FIELD_END(chna_row), OOA_FIELD_END(message_bytes), OOA_FIELD_END(message))
+OOA_LAYOUT(ooa_adm_serial_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(sample_rate),
+    OOA_FIELD_END(channels), OOA_FIELD_END(programme_id), OOA_FIELD_END(transport_id),
+    OOA_FIELD_END(epoch), OOA_FIELD_END(limits))
+OOA_LAYOUT(ooa_adm_serial_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(status), OOA_FIELD_END(type), OOA_FIELD_END(time_reference), OOA_FIELD_END(transport_tracks),
+    OOA_FIELD_END(epoch), OOA_FIELD_END(counter), OOA_FIELD_END(start_sample), OOA_FIELD_END(sample_count),
+    OOA_FIELD_END(chunk), OOA_FIELD_END(chunk_count), OOA_FIELD_END(count_to_full_known),
+    OOA_FIELD_END(count_to_same_chunk_known), OOA_FIELD_END(count_to_full), OOA_FIELD_END(count_to_same_chunk),
+    OOA_FIELD_END(frame_format_id), OOA_FIELD_END(flow_id), OOA_FIELD_END(start), OOA_FIELD_END(duration),
+    OOA_FIELD_END(change_count), OOA_FIELD_END(chunk_element_count))
 OOA_LAYOUT(ooa_adm_metadata_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(sample_rate), OOA_FIELD_END(channels), OOA_FIELD_END(bits_per_sample),
