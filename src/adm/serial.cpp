@@ -24,8 +24,6 @@ using Integer = boost::multiprecision::cpp_int;
 constexpr std::string_view adm_uri = "urn:metadata-schema:adm";
 constexpr std::string_view xml_uri = "http://www.w3.org/XML/1998/namespace";
 constexpr std::string_view default_version = "ITU-R_BS.2076-2";
-// BS.2125 allows the fractional S forms in frame times.
-constexpr unsigned frame_time_version = 2;
 
 [[noreturn]] void fail(AdmErrorKind kind, AdmStage stage, std::string message, XmlLocation where = {}) {
     AdmDiagnostic diagnostic{kind, stage, std::move(message), std::nullopt, {}, {}, {}, where.chna_row};
@@ -385,11 +383,8 @@ Frame read_frame(XmlTreeNode& root, const XmlLimits& limits) {
     }
     h.start = required(*format, "start");
     h.duration = required(*format, "duration");
-    frame.start = parse_source_time(trim(h.start), false, frame_time_version, limits, format->where).seconds;
-    const auto duration = trim(h.duration);
-    frame.duration = parse_source_time(duration, duration.find(':') == std::string_view::npos,
-                                       frame_time_version, limits, format->where)
-                         .seconds;
+    frame.start = parse_frame_time(trim(h.start), false, limits, format->where);
+    frame.duration = parse_frame_time(trim(h.duration), true, limits, format->where);
     if (frame.duration <= ExactSeconds{})
         invalid(*format, "frame duration must be positive");
 
@@ -534,9 +529,7 @@ ExactSeconds frame_offset(std::string_view text, bool signed_value, const XmlLim
     const bool negative = signed_value && text.starts_with('-');
     if (negative)
         text.remove_prefix(1);
-    const auto value = parse_source_time(text, text.find(':') == std::string_view::npos, frame_time_version,
-                                         limits, node.where)
-                           .seconds;
+    const auto value = parse_frame_time(text, true, limits, node.where);
     return negative ? -value : value;
 }
 

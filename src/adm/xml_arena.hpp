@@ -31,5 +31,8 @@ std::string canonical_adm_id(std::string_view kind, std::string_view value, XmlL
 void read_xml(XmlArena& arena, std::string_view input, const XmlLimits& limits);
 SourceTime parse_source_time(std::string_view text, bool short_form, unsigned version,
                              const XmlLimits& limits, XmlLocation where);
+// S-ADM frameFormat and local block times follow BS.2125 independently of the ADM version.
+ExactSeconds parse_frame_time(std::string_view text, bool allow_short_decimal, const XmlLimits& limits,
+                              XmlLocation where);
 
 } // namespace ooa::adm_detail

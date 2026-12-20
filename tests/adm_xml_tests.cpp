@@ -21,8 +21,9 @@ void require(bool result, const char* what) {
 auto parse(std::string input, std::span<const ChnaEntry> rows = {}, XmlLimits budget = limits) {
     return parse_document(std::move(input), rows, budget);
 }
-std::string afe(std::string body) {
-    return "<audioFormatExtended version=\"ITU-R_BS.2076-3\">" + body + "</audioFormatExtended>";
+std::string afe(std::string body, unsigned version = 3) {
+    return "<audioFormatExtended version=\"ITU-R_BS.2076-" + std::to_string(version) + "\">" + body +
+           "</audioFormatExtended>";
 }
 std::string object(std::string body, std::string id = "AO_1001", std::string attrs = {}) {
     return "<audioObject audioObjectName='Object' audioObjectID='" + id + "' " + attrs + ">" + body +
@@ -126,6 +127,57 @@ void versioned_controls() {
     require(legacy.definitions->lookup(adm::parseAudioChannelFormatId("AC_00031001"))
                 ->getElements<adm::AudioBlockFormatObjects>().front().get<adm::Gain>().asLinear() == .5,
             "original Objects linear gain");
+}
+void versioned_times() {
+    const auto xml = afe(object({}, "AO_1001", "start='00:00:00.0' duration='00:00:00.1'") +
+                         channel(block("", "rtime='00:00:00.0S48000' duration='00:00:00.4800S48000'") +
+                                 block("", "rtime='00:00:00.1' duration='01:02:03.1S44100'")), 2);
+    const auto d = parse(xml);
+    const auto& o = d.elements.at("AO_1001");
+    const auto& b = d.elements.at("AC_00031001").blocks;
+    require(o.start->seconds == ExactSeconds{} && b[0].rtime->seconds == o.start->seconds &&
+                o.duration->seconds == ExactSeconds(1, 10) && b[0].duration->seconds == o.duration->seconds &&
+                b[1].rtime->seconds == b[0].duration->seconds &&
+                b[1].duration->seconds == ExactSeconds(3723) + ExactSeconds(1, 44100),
+            "BS.2076-2 decimal and sample times retain exact seconds");
+    require(d.axml == xml && o.duration->text == "00:00:00.1" && b[0].duration->text == "00:00:00.4800S48000",
+            "BS.2076-2 preserves authored time spellings");
+
+    const auto start = [](std::string time) { return object({}, "AO_1001", "start='" + time + "'"); };
+    for (unsigned v : {0, 1, 3}) {
+        rejects(afe(start("00:00:00.1"), v));
+        rejects(afe(start("00:00:00.4800S48000"), v));
+    }
+    for (auto bad : {"00:00:00.", "00:00:00.S48000", "00:00:00.1S", "00:00:00.0S00000",
+                     "00:00:00.10S010", "00:00:00.2S1", "00:00:00.-1", "00:00:00.1x", "00:00:60.1", "0.1"})
+        rejects(afe(start(bad), 2));
+    rejects(afe(channel(block("<jumpPosition interpolationLength='0.1'>1</jumpPosition>")), 2));
+    auto small = limits;
+    small.max_time_digits = 5;
+    rejects(afe(start("00:00:00.1S192000"), 2), XmlErrorKind::resource_limit, {}, small);
+    rejects(afe(start("00:00:00.000001S48000"), 2), XmlErrorKind::resource_limit, {}, small);
+}
+void serial_times() {
+    const ExactSeconds tenth(1, 10);
+    require(parse_frame_time("00:00:00.04800S48000", false, limits, {}) == tenth &&
+                parse_frame_time("0S48000", false, limits, {}) == 0 &&
+                parse_frame_time("4800S48000", false, limits, {}) == tenth &&
+                parse_frame_time("500000S48000", true, limits, {}) == ExactSeconds(125, 12) &&
+                parse_frame_time("00.10000", true, limits, {}) == tenth,
+            "BS.2125 frame and local time forms");
+    const auto invalid = [](std::string text, bool allow_short) {
+        try {
+            parse_frame_time(text, allow_short, limits, {});
+        } catch (const XmlError& e) {
+            require(e.kind == XmlErrorKind::invalid, "invalid BS.2125 time");
+            return;
+        }
+        throw std::runtime_error("accepted invalid BS.2125 time " + text);
+    };
+    invalid("00:00:00.1", false);
+    invalid("00:00:00.4800S48000", true);
+    invalid("00.1", true);
+    invalid("00.10000", false);
 }
 void timing_and_fields() {
     auto d = parse(afe(
@@ -466,6 +518,8 @@ int main(int argc, char** argv) {
         }
         namespaces();
         versioned_controls();
+        versioned_times();
+        serial_times();
         timing_and_fields();
         block_projection();
         unreferenced_channel_scalars();

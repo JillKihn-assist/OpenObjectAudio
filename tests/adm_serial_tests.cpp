@@ -322,6 +322,24 @@ void full_flow() {
     CHECK(serial->metadata()->elements.size() == 2);
 }
 
+void sample_count_clock() {
+    auto serial = reader();
+    Render render(7);
+    for (unsigned k = 0; k < frames; ++k) {
+        auto text = frame(full(k));
+        // Alternate absolute sample counts and long decimals on the same 10 h clock.
+        if (k % 2 == 0) {
+            const auto stamp = time(10, k);
+            text.replace(text.find(stamp), stamp.size(),
+                         std::to_string(36000ULL * rate + k * frame_samples) + "S48000");
+        }
+        const auto header = serial->push(text);
+        CHECK(header.epoch == 7 && header.header.start_sample == k * frame_samples);
+        play(*serial, k, render);
+    }
+    same(reference(), render.out);
+}
+
 void intermediate_flow() {
     auto serial = reader();
     std::vector<FrameText> flow{full(0)};
@@ -1486,6 +1504,7 @@ void divided_failures() {
 int main() {
     try {
         full_flow();
+        sample_count_clock();
         intermediate_flow();
         namespaced_mixed_flow();
         joins_and_resynchronises();
