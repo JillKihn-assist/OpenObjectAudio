@@ -70,6 +70,10 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 52
                            offsetof(ooa_api_v1, adm_file_transports) + sizeof(api.adm_file_transports),
 #endif
+#if OOA_ABI_MINOR >= 53
+                           offsetof(ooa_api_v1, adm_reader_open_multi) + sizeof(api.adm_reader_open_multi),
+                           offsetof(ooa_api_v1, adm_serial_read_multi) + sizeof(api.adm_serial_read_multi),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -81,6 +85,12 @@ static void test_prefix(void) {
             if (i >= 2) CHECK(copied.renderer_clone == api.renderer_clone);
 #if OOA_ABI_MINOR >= 23
             if (i >= 3) CHECK(copied.dts_preroll == api.dts_preroll);
+#endif
+#if OOA_ABI_MINOR >= 53
+            if (ends[i] >= offsetof(ooa_api_v1, adm_reader_open_multi))
+                CHECK(copied.adm_file_transports == api.adm_file_transports);
+            if (ends[i] >= offsetof(ooa_api_v1, adm_serial_read_multi))
+                CHECK(copied.adm_reader_open_multi == api.adm_reader_open_multi);
 #endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }

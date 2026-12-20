@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -16,7 +17,18 @@ using Kind = BindingErrorKind;
 using Integer = boost::multiprecision::cpp_int;
 // Times below are exact samples relative to the owning channel's object origin.
 using Samples = ExactSeconds;
-using Target = std::variant<AdmPolarState, AdmCartesianState, AdmDirectSpeaker>;
+struct HoaTarget {
+    std::uint32_t order;
+    std::int32_t degree;
+    std::optional<std::string> normalization; // A shared channel may inherit different pack defaults.
+    double nfc_ref_dist;
+    bool screen_ref;
+    double gain;
+};
+using Target = std::variant<AdmPolarState, AdmCartesianState, AdmDirectSpeaker, HoaTarget>;
+
+template <class T>
+constexpr bool object_state = std::is_same_v<T, AdmPolarState> || std::is_same_v<T, AdmCartesianState>;
 
 struct Block {
     Samples begin, ramp_end;
@@ -34,9 +46,11 @@ struct Channel {
     Samples untimed_jump_length; // Compared with each owning object's explicit duration.
 };
 
-struct ItemTime {
+struct ElementTime {
+    std::size_t item; // First slot of the element.
     Samples origin;
     std::int64_t end; // Readable exclusive end of the object, clipped to PCM.
+    std::optional<HoaScene> hoa;
 };
 
 struct Context {
@@ -183,6 +197,24 @@ AdmDirectSpeaker read_target(const adm::AudioBlockFormatDirectSpeakers& block,
     return result;
 }
 
+HoaTarget read_target(const adm::AudioBlockFormatHoa& block, const adm::AudioChannelFormat&,
+                      const SourceBlock*, const Context& ctx, unsigned) {
+    const auto order = block.get<adm::Order>().get();
+    const auto degree = block.get<adm::Degree>().get();
+    if (order < 0 || degree < -order || degree > order)
+        ctx.fail(Kind::invalid, "order/degree", "HOA requires nonnegative order and |degree| <= order");
+    if (order > 31)
+        ctx.fail(Kind::unsupported, "order", "HOA order exceeds 31");
+    const auto distance = block.get<adm::NfcRefDist>().get();
+    if (distance < 0)
+        ctx.fail(Kind::invalid, "nfcRefDist", "negative HOA reference distance");
+    HoaTarget target{static_cast<std::uint32_t>(order), degree, {}, distance,
+                     block.get<adm::ScreenRef>().get(), block.get<adm::Gain>().asLinear()};
+    if (!block.isDefault<adm::Normalization>())
+        target.normalization = block.get<adm::Normalization>().get();
+    return target;
+}
+
 bool polar_block(const adm::AudioBlockFormatObjects& b) { return !b.has<adm::CartesianPosition>(); }
 
 bool edge_lock_attribute(const SourceProperty& p) {
@@ -257,6 +289,12 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers
     if (p.local_name == "jumpPosition")
         return true; // read_channel follows BS.2076-3 for a stated jumpPosition.
     return false;
+}
+
+bool consumed(const SourceProperty& p, const adm::AudioBlockFormatHoa&, const SourceBlock&) {
+    return !p.attribute && !p.parent_property && p.path == "audioBlockFormat" &&
+           (p.local_name == "order" || p.local_name == "degree" || p.local_name == "normalization" ||
+            p.local_name == "nfcRefDist" || p.local_name == "screenRef");
 }
 
 // The zoneExclusion element of a block that p is, or lies within.
@@ -406,6 +444,17 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
             Context{scope.path, p->where}.fail(Kind::unsupported, p->path + "/" + p->local_name,
                                                "unsupported selected ADM property");
     }
+    if constexpr (std::is_same_v<B, adm::AudioBlockFormatHoa>) {
+        if (typed.size() != 1)
+            ctx.fail(Kind::unsupported, "audioBlockFormat", "HOA requires one static block per channel");
+        // libadm constructs a zero-valued order and degree even for absent fields.
+        if (source) {
+            for (const auto* field : {"order", "degree"})
+                if (std::none_of(properties.begin(), properties.end(),
+                                 [&](const SourceProperty* p) { return p->local_name == field; }))
+                    block_context(ctx, source, 0).fail(Kind::invalid, field, "missing HOA harmonic index");
+        }
+    }
     Channel result;
     result.blocks.reserve(typed.size());
     const Samples rate(bound.source.sample_rate);
@@ -513,6 +562,56 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
     return result;
 }
 
+HoaNormalization hoa_normalization(const HoaPackParameters& pack, const HoaTarget& block,
+                                   const Context& ctx) {
+    if (block.nfc_ref_dist != 0 || pack.nfc_ref_dist.value_or(0) != 0)
+        ctx.fail(Kind::unsupported, "nfcRefDist", "HOA near-field compensation");
+    if (block.screen_ref || pack.screen_ref.value_or(false))
+        ctx.fail(Kind::unsupported, "screenRef", "screen-relative HOA");
+    if (pack.normalization && block.normalization && pack.normalization != block.normalization)
+        ctx.fail(Kind::unsupported, "normalization", "conflicting HOA pack and block normalizations");
+    const auto& name = block.normalization ? block.normalization : pack.normalization;
+    if (!name || *name == "SN3D") return HoaNormalization::sn3d;
+    if (*name == "N3D") return HoaNormalization::n3d;
+    if (*name == "FuMa") return HoaNormalization::fuma;
+    ctx.fail(Kind::unsupported, "normalization", "unknown HOA normalization");
+}
+
+// BS.2127-1 section 5.2.7.3 groups all channels of an allocated HOA pack.
+// Binding emits its slots consecutively with a common object origin and duration.
+HoaScene read_hoa_scene(const BoundPresentation& bound, const std::vector<Channel>& channels,
+                        std::size_t first) {
+    const auto& root = bound.items[first];
+    const auto& interval = channels[root.channel_index].blocks.front();
+    HoaScene scene;
+    std::bitset<32 * 32> harmonics;
+    for (auto i = first; i < bound.items.size() && bound.items[i].element == root.element; ++i) {
+        const auto& item = bound.items[i];
+        const auto* source = authored(*bound.document, bound.channels[item.channel_index].id);
+        const auto ctx = block_context({item_path(bound, item), {}}, source, 0);
+        const auto& block = channels[item.channel_index].blocks.front();
+        if (block.begin != interval.begin || block.end != interval.end)
+            ctx.fail(Kind::unsupported, "rtime/duration", "HOA components have different block intervals");
+        const auto& target = std::get<HoaTarget>(block.target);
+        if (target.gain * item.gain != 1.0)
+            ctx.fail(Kind::unsupported, "gain", "HOA requires unit effective gain per component");
+        const auto normalization = hoa_normalization(*item.hoa, target, ctx);
+        if (i == first)
+            scene.normalization = normalization;
+        else if (scene.normalization != normalization)
+            ctx.fail(Kind::unsupported, "normalization", "HOA components have different normalizations");
+        if (normalization == HoaNormalization::fuma && target.order > 3)
+            ctx.fail(Kind::unsupported, "order", "FuMa order exceeds 3");
+        const auto n = static_cast<int>(target.order);
+        const auto acn = n * (n + 1) + target.degree;
+        if (harmonics.test(acn))
+            ctx.fail(Kind::invalid, "order/degree", "duplicate harmonic in one HOA pack instance");
+        harmonics.set(acn);
+        scene.components.push_back({item.signal, target.order, target.degree});
+    }
+    return scene;
+}
+
 Integer ceiling(const Samples& samples) {
     return (samples.numerator() + samples.denominator() - 1) / samples.denominator();
 }
@@ -542,7 +641,7 @@ struct CompiledTimeline::Data {
     BoundPresentation bound;
     std::size_t frame_metadata_limit{};
     std::vector<Channel> channels;
-    std::vector<ItemTime> times;
+    std::vector<ElementTime> times;
 };
 
 const BoundPresentation& CompiledTimeline::presentation() const noexcept { return data_->bound; }
@@ -551,10 +650,9 @@ bool CompiledTimeline::diffuse() const noexcept {
     for (const auto& channel : data_->channels)
         for (const auto& block : channel.blocks)
             if (std::visit([](const auto& t) {
-                    if constexpr (std::is_same_v<std::decay_t<decltype(t)>, AdmDirectSpeaker>)
-                        return false;
-                    else
+                    if constexpr (object_state<std::decay_t<decltype(t)>>)
                         return t.diffuse > 0.0;
+                    return false;
                 }, block.target))
                 return true;
     return false;
@@ -599,9 +697,15 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
             data->channels.push_back(read_channel<adm::AudioBlockFormatDirectSpeakers>(
                 bound, channel, ctx, properties.at(channel.id), remaining,
                 limits.max_frame_metadata_bytes));
+        } else if (type == adm::TypeDefinition::HOA) {
+            if (channel.definition->has<adm::Frequency>())
+                ctx.fail(Kind::unsupported, "frequency", "HOA channel frequency");
+            data->channels.push_back(read_channel<adm::AudioBlockFormatHoa>(
+                bound, channel, ctx, properties.at(channel.id), remaining,
+                limits.max_frame_metadata_bytes));
         } else
             ctx.fail(Kind::unsupported, "typeDefinition",
-                     "channel type outside DirectSpeakers and Objects");
+                     "channel type outside DirectSpeakers, Objects and HOA");
     }
 
     const Samples rate(bound.source.sample_rate);
@@ -613,7 +717,8 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
         const BoundItem* example;
     };
     std::vector<std::map<Samples, Window>> windows(bound.channels.size());
-    for (const auto& item : bound.items) {
+    for (std::size_t i = 0; i < bound.items.size();) {
+        const auto& item = bound.items[i];
         const auto index = item.channel_index;
         const auto& channel = data->channels[index];
         const auto& blocks = channel.blocks;
@@ -634,11 +739,19 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
             block_context(ctx, source, 0)
                 .fail(Kind::invalid, "jumpPosition/interpolationLength",
                       "jump length exceeds the untimed block's object duration");
-        if (!std::isfinite(block_gain(blocks[channel.loudest].target) * item.gain))
+        std::optional<HoaScene> hoa;
+        if (item.hoa)
+            hoa = read_hoa_scene(bound, data->channels, i);
+        else if (!std::isfinite(block_gain(blocks[channel.loudest].target) * item.gain))
             block_context(ctx, source, channel.loudest)
                 .fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
         auto end = item.duration ? clipped_ceiling(origin + *item.duration * rate, eof) : eof;
-        data->times.push_back({origin, end});
+        data->times.push_back({i, origin, end, std::move(hoa)});
+        if (item.hoa) {
+            i += data->times.back().hoa->components.size();
+            continue;
+        }
+        ++i;
         if (!std::holds_alternative<AdmDirectSpeaker>(blocks.front().target) || channel.ramps) {
             auto [it, inserted] = windows[index].try_emplace(origin, Window{end, &item});
             if (!inserted && it->second.end < end)
@@ -683,7 +796,7 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
         throw std::invalid_argument("invalid ADM frame interval");
     PlannedFrame plan;
     struct ActiveBlock {
-        std::size_t item;
+        const ElementTime* time;
         const Block* block;
     };
     std::vector<ActiveBlock> active;
@@ -691,9 +804,8 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
     auto end = start + std::min<std::int64_t>(max_frames, eof - start);
     if (start == end)
         return plan;
-    for (std::size_t i = 0; i < bound.items.size(); ++i) {
-        const auto& item = bound.items[i];
-        const auto& time = data_->times[i];
+    for (const auto& time : data_->times) {
+        const auto& item = bound.items[time.item];
         if (start >= time.end)
             continue;
         const auto& blocks = data_->channels[item.channel_index].blocks;
@@ -710,30 +822,38 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
         end = std::min(end, time.end);
         if (current->end)
             end = clipped_ceiling(time.origin + *current->end, end);
-        if (std::holds_alternative<AdmDirectSpeaker>(current->target)) {
-            if (!current->label_bytes || !charge(remaining_metadata, *current->label_bytes) ||
-                (item.common_pack_id && (!charge(remaining_metadata, sizeof(item.common_pack_id)) ||
-                                         !charge(remaining_metadata, item.common_pack_id->size() + 1)))) {
-                const auto* source = authored(*bound.document, bound.channels[item.channel_index].id);
-                block_context({item_path(bound, item), source ? source->where : XmlLocation{}}, source,
-                              current - blocks.begin())
-                    .fail(Kind::resource_limit, {}, "frame metadata byte limit");
-            }
+        bool fits = true;
+        if (time.hoa) {
+            const auto& components = time.hoa->components;
+            fits = charge(remaining_metadata, sizeof(components)) &&
+                   charge(remaining_metadata, components.size() * sizeof(HoaComponent));
+        } else if (std::holds_alternative<AdmDirectSpeaker>(current->target)) {
+            fits = current->label_bytes && charge(remaining_metadata, *current->label_bytes) &&
+                   (!item.common_pack_id || (charge(remaining_metadata, sizeof(item.common_pack_id)) &&
+                                             charge(remaining_metadata, item.common_pack_id->size() + 1)));
         }
-        active.push_back({i, &*current});
+        if (!fits) {
+            const auto* source = authored(*bound.document, bound.channels[item.channel_index].id);
+            block_context({item_path(bound, item), source ? source->where : XmlLocation{}}, source,
+                          current - blocks.begin())
+                .fail(Kind::resource_limit, {}, "frame metadata byte limit");
+        }
+        active.push_back({&time, &*current});
     }
 
     // The entire active set fits before any variable-length metadata is copied.
     plan.elements.reserve(active.size());
-    for (const auto& [i, current] : active) {
-        const auto& item = bound.items[i];
-        const auto& time = data_->times[i];
-        if (!std::holds_alternative<AdmDirectSpeaker>(current->target)) {
+    for (const auto& [slot, current] : active) {
+        const auto& time = *slot;
+        const auto& item = bound.items[time.item];
+        if (time.hoa) {
+            plan.elements.push_back({item.element, *time.hoa});
+        } else if (!std::holds_alternative<AdmDirectSpeaker>(current->target)) {
             const auto begin = endpoint(time.origin + current->begin, {});
             const auto finish = endpoint(time.origin + current->ramp_end, {});
             std::visit([&](const auto& last) {
                 using State = std::decay_t<decltype(last)>;
-                if constexpr (!std::is_same_v<State, AdmDirectSpeaker>) {
+                if constexpr (object_state<State>) {
                     // A positive ramp may start from a predecessor with no integer samples.
                     auto first = current->from_previous ? std::get<State>(std::prev(current)->target) : last;
                     auto target = last;

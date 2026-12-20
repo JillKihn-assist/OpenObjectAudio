@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace bw64 { class Bw64Reader; }
@@ -60,6 +61,9 @@ public:
     std::optional<std::string> take_axml() noexcept;
     bool has_chna() const noexcept { return has_chna_; }
     std::span<const ChnaEntry> chna() const noexcept { return chna_; }
+    std::vector<ChnaEntry> take_chna() noexcept { return std::move(chna_); }
+    // Share the top-level container tables' limits across synchronised files.
+    Bw64Limits remaining_container_limits() const;
 
     // Alternative carriers are opened explicitly. Indexing skips the XML
     // payloads. Pass read_xml an entry from this source's index.
@@ -73,6 +77,8 @@ public:
     bool sxml_compressed() const noexcept { return sxml_format_ == 1; }
 
     std::uint64_t position() const noexcept;
+    bool needs_seek() const noexcept;
+    std::size_t read_capacity() const noexcept;
     // Seeking to frame_count is allowed. On I/O failure the cursor is unchanged
     // and the caller may recover with a subsequent successful seek.
     void seek(std::uint64_t frame);

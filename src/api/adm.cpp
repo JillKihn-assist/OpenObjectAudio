@@ -9,13 +9,14 @@
 namespace {
 // The stream owns only a cursor. All seeks, including recovery after a read
 // error, are local operations on the declared finite byte range.
-class ReadAtBuffer final : public std::streambuf {
+class ReadAtBuffer : public std::streambuf {
 public:
-    explicit ReadAtBuffer(const ooa_adm_input& input) : input_(input) {}
-    std::optional<uint64_t> failed_offset;
+    ReadAtBuffer(const ooa_adm_input& input, std::optional<uint64_t>& failed_offset)
+        : input_(input), failed_offset_(failed_offset) {}
 
 private:
     ooa_adm_input input_;
+    std::optional<uint64_t>& failed_offset_;
     off_type cursor_{};
 
     std::streamsize xsgetn(char* dst, std::streamsize count) override {
@@ -23,7 +24,7 @@ private:
         const auto size = std::min<std::streamsize>(count, remaining);
         if (size <= 0) return 0;
         if (input_.read_at(input_.context, cursor_, reinterpret_cast<uint8_t*>(dst), size) != OOA_OK) {
-            failed_offset = static_cast<uint64_t>(cursor_);
+            if (!failed_offset_) failed_offset_ = static_cast<uint64_t>(cursor_);
             return 0;
         }
         cursor_ += size;
@@ -45,11 +46,18 @@ private:
         return seekoff(static_cast<off_type>(position), std::ios_base::beg, mode);
     }
 };
+
+// The buffer base outlives the istream that borrows it. Each stream keeps
+// its own cursor and reports the first callback failure to its reader.
+class ReadAtStream final : private ReadAtBuffer, public std::istream {
+public:
+    ReadAtStream(const ooa_adm_input& input, std::optional<uint64_t>& failed_offset)
+        : ReadAtBuffer(input, failed_offset), std::istream(this) {}
+};
 } // namespace
 
 struct ooa_adm_reader {
-    explicit ooa_adm_reader(const ooa_adm_input& input) : buffer(input) {}
-    ReadAtBuffer buffer;
+    std::optional<uint64_t> failed_offset;
     std::unique_ptr<ooa::AdmReader> reader;
 };
 struct ooa_adm_serial_reader {
@@ -67,12 +75,13 @@ namespace host {
 namespace {
 #ifdef OOA_HAVE_ADM
 template<class Operation>
-ooa_status reader_call(ReadAtBuffer& buffer, ooa_adm_diagnostic& d, Operation operation) {
-    buffer.failed_offset.reset();
+ooa_status reader_call(std::optional<uint64_t>& failed_offset, ooa_adm_diagnostic& d, Operation operation) {
+    failed_offset.reset();
     try {
         return operation();
     } catch (const ooa::AdmReaderError& error) {
-        ooa::adm_detail::copy_diagnostic(d, error.diagnostic(), buffer.failed_offset);
+        // Callback-backed streams have a source name only for named transports.
+        ooa::adm_detail::copy_diagnostic(d, error.diagnostic(), failed_offset, true);
         return d.status;
     }
 }
@@ -155,6 +164,18 @@ ooa_frame* scene_handle(const std::shared_ptr<const ooa::SceneFrame>& scene, boo
     return frame.release();
 }
 
+ooa_status deliver_serial(ooa_adm_serial_reader& reader, const std::shared_ptr<const ooa::SceneFrame>& scene,
+                          ooa_frame** out) {
+    if (!scene) return OOA_END;
+    try {
+        *out = scene_handle(scene, reader.current.status != ooa::AdmSerialStatus::waiting);
+    } catch (...) {
+        ooa::adm_detail::SerialDelivery::undo(*reader.reader, *scene);
+        throw;
+    }
+    return OOA_OK;
+}
+
 const char* text(const std::optional<std::string>& value) noexcept {
     return value ? value->c_str() : nullptr;
 }
@@ -198,9 +219,43 @@ ooa_status OOA_CALL adm_reader_open(const ooa_adm_input* source, const ooa_adm_c
         ooa::AdmReaderOptions options;
         status = options_for(config, options);
         if (status != OOA_OK) return status;
-        auto handle = std::make_unique<ooa_adm_reader>(src);
-        status = reader_call(handle->buffer, d, [&] {
-            handle->reader = ooa::AdmReader::open(std::make_unique<std::istream>(&handle->buffer), std::move(options));
+        auto handle = std::make_unique<ooa_adm_reader>();
+        status = reader_call(handle->failed_offset, d, [&] {
+            auto stream = std::make_unique<ReadAtStream>(src, handle->failed_offset);
+            handle->reader = ooa::AdmReader::open(std::move(stream), std::move(options));
+            return OOA_OK;
+        });
+        if (status == OOA_OK) *out = handle.release();
+        return status;
+#else
+        return OOA_UNSUPPORTED;
+#endif
+    });
+}
+
+ooa_status OOA_CALL adm_reader_open_multi(const ooa_adm_file_transport* sources, uint32_t count,
+                                          const ooa_adm_config* config, ooa_adm_reader** out,
+                                          ooa_adm_diagnostic* diagnostic) noexcept {
+    if (out) *out = nullptr;
+    return diagnose(diagnostic, [&](ooa_adm_diagnostic& d) -> ooa_status {
+#ifdef OOA_HAVE_ADM
+        if (!out || !sources || count < 2) return OOA_INVALID_ARGUMENT;
+        if (count > UINT16_MAX) return OOA_LIMIT_EXCEEDED;
+        ooa::AdmReaderOptions options;
+        auto status = options_for(config, options);
+        if (status != OOA_OK) return status;
+        auto handle = std::make_unique<ooa_adm_reader>();
+        std::vector<ooa::AdmFileTransport> inputs;
+        inputs.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!sources[i].transport_id) return OOA_INVALID_ARGUMENT;
+            ooa_adm_input src{};
+            status = file_input(&sources[i].input, src);
+            if (status != OOA_OK) return status;
+            inputs.push_back({sources[i].transport_id, std::make_unique<ReadAtStream>(src, handle->failed_offset)});
+        }
+        status = reader_call(handle->failed_offset, d, [&] {
+            handle->reader = ooa::AdmReader::open_multi(std::move(inputs), std::move(options));
             return OOA_OK;
         });
         if (status == OOA_OK) *out = handle.release();
@@ -223,9 +278,9 @@ ooa_status OOA_CALL adm_file_transports(const ooa_adm_input* source, const ooa_a
         ooa::AdmReaderLimits budget;
         status = limits_for(limits, budget);
         if (status != OOA_OK) return status;
-        ReadAtBuffer buffer(src);
-        return reader_call(buffer, d, [&]() -> ooa_status {
-            const auto entries = ooa::AdmReader::read_transports(std::make_unique<std::istream>(&buffer), budget);
+        std::optional<uint64_t> failed_offset;
+        return reader_call(failed_offset, d, [&]() -> ooa_status {
+            const auto entries = ooa::AdmReader::read_transports(std::make_unique<ReadAtStream>(src, failed_offset), budget);
             for (const auto& entry : entries) {
                 const auto rc = visit(context, entry.id.c_str(), text(entry.name), entry.track_count, entry.uid_count);
                 if (rc != OOA_OK) return rc;
@@ -250,7 +305,7 @@ ooa_status OOA_CALL adm_reader_read(ooa_adm_reader* reader, uint32_t max_frames,
     return diagnose(diagnostic, [&](ooa_adm_diagnostic& d) -> ooa_status {
 #ifdef OOA_HAVE_ADM
         if (!reader || !out) return OOA_INVALID_ARGUMENT;
-        return reader_call(reader->buffer, d, [&]() -> ooa_status {
+        return reader_call(reader->failed_offset, d, [&]() -> ooa_status {
             const auto previous = reader->reader->metadata();
             auto scene = reader->reader->read(max_frames);
             if (!scene) return OOA_END;
@@ -273,7 +328,7 @@ ooa_status OOA_CALL adm_reader_seek(ooa_adm_reader* reader, uint64_t sample, uin
     return diagnose(diagnostic, [&](ooa_adm_diagnostic& d) -> ooa_status {
 #ifdef OOA_HAVE_ADM
         if (!reader) return OOA_INVALID_ARGUMENT;
-        return reader_call(reader->buffer, d, [&] {
+        return reader_call(reader->failed_offset, d, [&] {
             reader->reader->seek(sample, epoch);
             return OOA_OK;
         });
@@ -331,8 +386,21 @@ ooa_status OOA_CALL adm_serial_create(const ooa_adm_serial_config* config, ooa_a
         ooa_adm_serial_config c{};
         auto status = input(config, c, OOA_END_FIELD(ooa_adm_serial_config, channels));
         if (status != OOA_OK) return status;
-        if (c.required_flags) return OOA_UNSUPPORTED;
+        if (c.required_flags & ~OOA_ADM_MULTI_TRANSPORT) return OOA_UNSUPPORTED;
         ooa::AdmSerialOptions options;
+        if (c.required_flags & OOA_ADM_MULTI_TRANSPORT) {
+            if (c.struct_size < OOA_END_FIELD(ooa_adm_serial_config, transport_count)) return OOA_ABI_MISMATCH;
+            if (!c.transports || c.transport_count < 2) return OOA_INVALID_ARGUMENT;
+            if (c.transport_count > UINT16_MAX) return OOA_LIMIT_EXCEEDED;
+            options.transports.reserve(c.transport_count);
+            for (uint32_t i = 0; i < c.transport_count; ++i) {
+                const auto& t = c.transports[i];
+                if (!t.id) return OOA_INVALID_ARGUMENT;
+                options.transports.push_back({t.id, t.channels});
+            }
+        } else if (c.transports || c.transport_count) {
+            return OOA_INVALID_ARGUMENT;
+        }
         options.sample_rate = c.sample_rate;
         options.channels = c.channels;
         options.epoch = c.epoch;
@@ -402,15 +470,30 @@ ooa_status OOA_CALL adm_serial_read(ooa_adm_serial_reader* reader, const float* 
     return diagnose(diagnostic, [&](ooa_adm_diagnostic&) -> ooa_status {
 #ifdef OOA_HAVE_ADM
         if (!reader || !out) return OOA_INVALID_ARGUMENT;
-        auto scene = reader->reader->read(pcm, max_frames);
-        if (!scene) return OOA_END;
-        try {
-            *out = scene_handle(scene, reader->current.status != ooa::AdmSerialStatus::waiting);
-        } catch (...) {
-            ooa::adm_detail::SerialDelivery::undo(*reader->reader, *scene);
-            throw;
+        return deliver_serial(*reader, reader->reader->read(pcm, max_frames), out);
+#else
+        return OOA_UNSUPPORTED;
+#endif
+    });
+}
+
+ooa_status OOA_CALL adm_serial_read_multi(ooa_adm_serial_reader* reader, const ooa_adm_transport_pcm* inputs,
+                                          uint32_t count, uint32_t max_frames, ooa_frame** out,
+                                          ooa_adm_diagnostic* diagnostic) noexcept {
+    if (out) *out = nullptr;
+    return diagnose(diagnostic, [&](ooa_adm_diagnostic&) -> ooa_status {
+#ifdef OOA_HAVE_ADM
+        if (!reader || !out || (count && !inputs)) return OOA_INVALID_ARGUMENT;
+        if (count > UINT16_MAX) return OOA_LIMIT_EXCEEDED;
+        std::vector<ooa::AdmTransportPcm> blocks;
+        blocks.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& t = inputs[i];
+            if (!t.transport_id) return OOA_INVALID_ARGUMENT;
+            blocks.push_back({t.transport_id, t.interleaved, t.start_sample, t.epoch, t.sample_rate, t.channels,
+                              t.frame_count});
         }
-        return OOA_OK;
+        return deliver_serial(*reader, reader->reader->read_multi(blocks, max_frames), out);
 #else
         return OOA_UNSUPPORTED;
 #endif
@@ -553,6 +636,8 @@ ooa_status OOA_CALL adm_binding(const ooa_adm_metadata* metadata, uint64_t index
     v.physical_track = e.physical_track.value_or(0);
     v.chna_row_known = e.chna_row.has_value();
     v.chna_row = e.chna_row.value_or(0);
+    v.transport_id = text(e.transport_id);
+    v.transport_track = e.transport_track.value_or(0);
     return output(out, v);
 #else
     return OOA_UNSUPPORTED;

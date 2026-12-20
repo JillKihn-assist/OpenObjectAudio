@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string_view>
 
 namespace ooa::adm_detail {
 
@@ -38,7 +39,7 @@ inline std::uint32_t diagnostic_stage(AdmStage stage) noexcept {
 }
 
 inline void copy_diagnostic(ooa_adm_diagnostic& target, const AdmDiagnostic& detail,
-                            std::optional<std::uint64_t> failed_offset = {}) noexcept {
+                            std::optional<std::uint64_t> failed_offset = {}, bool include_transport = false) noexcept {
     const auto offset = failed_offset ? failed_offset : detail.byte_offset;
     target.status = failed_offset ? OOA_IO_ERROR : diagnostic_status(detail.kind);
     target.stage = diagnostic_stage(detail.stage);
@@ -50,10 +51,20 @@ inline void copy_diagnostic(ooa_adm_diagnostic& target, const AdmDiagnostic& det
     target.xml_column = detail.xml_column.value_or(0);
     target.chna_row_known = detail.chna_row.has_value();
     target.chna_row = detail.chna_row.value_or(0);
-    target.message_bytes = detail.message.size();
-    const auto bytes = std::min(detail.message.size(), sizeof(target.message) - 1);
-    if (bytes) std::memcpy(target.message, detail.message.data(), bytes);
-    target.message[bytes] = 0;
+    target.message_bytes = 0;
+    std::size_t written{};
+    const auto append = [&](std::string_view part) noexcept {
+        target.message_bytes += part.size();
+        const auto bytes = std::min(part.size(), sizeof(target.message) - 1 - written);
+        if (bytes) std::memcpy(target.message + written, part.data(), bytes);
+        written += bytes;
+    };
+    if (include_transport && detail.source && !detail.source->empty()) {
+        append(*detail.source);
+        append(": ");
+    }
+    append(detail.message);
+    target.message[written] = 0;
 }
 
 } // namespace ooa::adm_detail

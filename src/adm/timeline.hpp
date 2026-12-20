@@ -5,12 +5,13 @@
 
 namespace ooa::adm_detail {
 
-// Total shared block records, bound items scanned per plan, and block visits
+// Total shared block records, bound slots before grouping, and block visits
 // validating the absolute ramp endpoints for each distinct (channel, origin).
 struct TimelineLimits {
     std::size_t max_blocks, max_items, max_endpoint_checks;
     // Per plan: nonempty label vectors (container, string records and terminated
-    // text), plus each present common pack (optional<string> and terminated text).
+    // text), each present common pack (optional<string> and terminated text),
+    // and each active HOA component vector (container and component records).
     std::size_t max_frame_metadata_bytes;
 };
 

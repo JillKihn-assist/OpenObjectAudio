@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 52u
+#define OOA_ABI_MINOR 53u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1155,6 +1155,25 @@ typedef struct {
     ooa_adm_read_at read_at;
     uint64_t byte_count;  /* Fixed source extent, at most INT64_MAX. */
 } ooa_adm_input;
+/* ABI 1.53. Fixed-stride array elements. IDs and descriptors are borrowed
+   during the call. Each file's read_at and context remain borrowed until
+   reader destruction. File or layout order defines the combined 1-based
+   physical tracks, up to 65535 in total. */
+typedef struct {
+    const char* transport_id;
+    ooa_adm_input input;
+} ooa_adm_file_transport;
+typedef struct {
+    const char* id;
+    uint32_t channels;
+} ooa_adm_transport_layout;
+typedef struct {
+    const char* transport_id;
+    const float* interleaved; /* frame_count * channels floats, borrowed during read. */
+    int64_t start_sample;
+    uint64_t epoch;
+    uint32_t sample_rate, channels, frame_count;
+} ooa_adm_transport_pcm;
 typedef struct {
     uint32_t struct_size;
     uint64_t max_axml_bytes, max_xml_expanded_name_bytes, max_xml_nodes, max_xml_depth,
@@ -1168,11 +1187,17 @@ typedef struct {
    chunk. Requires OOA_CAP_ADM_READ and the serial entries in ooa_api_v1.
    Strings and limits are borrowed for create only. Track IDs start at 1. */
 typedef struct ooa_adm_serial_reader ooa_adm_serial_reader;
+#define OOA_ADM_MULTI_TRANSPORT UINT32_C(32)
 typedef struct {
     uint32_t struct_size, required_flags, sample_rate, channels;
     const char *programme_id, *transport_id;
     uint64_t epoch;
     const ooa_adm_limits* limits;
+    /* ABI 1.53. Set OOA_ADM_MULTI_TRANSPORT in required_flags for two or
+       more named inputs. Leave transport_id NULL. channels is the total,
+       or zero to derive it from the list. Read with adm_serial_read_multi. */
+    const ooa_adm_transport_layout* transports;
+    uint32_t transport_count;
 } ooa_adm_serial_config;
 enum { OOA_ADM_SERIAL_HEADER, OOA_ADM_SERIAL_FULL, OOA_ADM_SERIAL_INTERMEDIATE,
        OOA_ADM_SERIAL_DIVIDED, OOA_ADM_SERIAL_ALL };
@@ -1276,6 +1301,10 @@ typedef struct {
     const char *content_id, *channel_id, *uid;
     uint64_t content_occurrence, object_path_count, pack_path_count, pack_instance, slot;
     uint32_t physical_track_known, physical_track, chna_row_known, chna_row;
+    /* ABI 1.53. Source transport and 1-based local track, NULL and zero
+       when absent. The metadata snapshot owns the ID. */
+    const char* transport_id;
+    uint32_t transport_track;
 } ooa_adm_binding_view;
 enum { OOA_ADM_OBJECT_PATH, OOA_ADM_PACK_PATH };
 /* ABI 1.5 appends alternative_value_set: on an object path, the object's
@@ -2156,6 +2185,16 @@ typedef struct {
        caller's worker. A non-OK callback result is returned immediately. */
     ooa_status(OOA_CALL* adm_file_transports)(const ooa_adm_input*, const ooa_adm_limits*,
                                             ooa_adm_transport_callback, void* context, ooa_adm_diagnostic*);
+    /* ABI 1.53. Open at least two synchronised file transports. The first
+       supplies SXML. Use required_flags=0 or OOA_ADM_SELECT_SXML and
+       leave transport_id NULL. */
+    ooa_status(OOA_CALL* adm_reader_open_multi)(const ooa_adm_file_transport*, uint32_t count, const ooa_adm_config*,
+                                              ooa_adm_reader**, ooa_adm_diagnostic*);
+    /* Supply one block per configured transport in any order, all at the
+       next unread sample and epoch. Advance by the returned sample_count.
+       A drained interval returns OOA_END and accepts NULL with count=0. */
+    ooa_status(OOA_CALL* adm_serial_read_multi)(ooa_adm_serial_reader*, const ooa_adm_transport_pcm*, uint32_t count,
+                                              uint32_t max_frames, ooa_frame**, ooa_adm_diagnostic*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

@@ -815,6 +815,31 @@ void frame_label_budget() {
     auto too_small = compile_timeline(bind_source({}, common_mono), budget);
     rejects(Kind::resource_limit, [&] { too_small.plan_frame(0, 1); });
 }
+void shared_hoa_channel() {
+    const std::string ch = "AC_00041001", first = "AP_00041001", second = "AP_00041002";
+    const auto definitions =
+        defs(ch, first, "<audioBlockFormat><order>2</order><degree>-2</degree></audioBlockFormat>") +
+        "<audioPackFormat audioPackFormatID='" + second + "' audioPackFormatName='N3D'>" +
+        ref("audioChannelFormatIDRef", ch) + ref("normalization", "N3D") + "</audioPackFormat>";
+    auto bound = bind_source(
+        definitions + object("AO_1001", track_refs(first, uid)) +
+            object("AO_1002", track_refs(second, "ATU_00000002"), attr("start", timecode(1, 48000))),
+        {{1, uid, ch + "_00", first, 0}, {2, "ATU_00000002", ch + "_00", second, 1}});
+    constexpr auto one = sizeof(std::vector<HoaComponent>) + sizeof(HoaComponent);
+    TimelineLimits budget{1, 2, 0, 2 * one};
+    auto copy = bound;
+    const auto plan = compile_timeline(std::move(copy), budget).plan_frame(1, 7);
+    check(plan.elements.size() == 2 && plan.elements[0].id != plan.elements[1].id, "distinct HOA instances");
+    const auto& a = std::get<HoaScene>(plan.elements[0].content);
+    const auto& b = std::get<HoaScene>(plan.elements[1].content);
+    check(a.normalization == HoaNormalization::sn3d && a.components.at(0).signal == SignalId(1) &&
+              b.normalization == HoaNormalization::n3d && b.components.at(0).signal == SignalId(2),
+          "shared HOA channel inherits normalization per pack");
+    --budget.max_frame_metadata_bytes;
+    const auto limited = compile_timeline(std::move(bound), budget);
+    check(limited.plan_frame(0, 8).sample_count == 1, "only active HOA components consume frame metadata");
+    rejects(Kind::resource_limit, [&] { limited.plan_frame(1, 1); });
+}
 void gain_domain() {
     for (const auto* value : {"<gain>-1</gain>", "<gain gainUnit='dB'>6200</gain>"}) {
         auto e = rejects(Kind::unsupported, [&] { compile_timeline(source(block(value)), limits); });
@@ -897,6 +922,7 @@ int main() {
         direct_gain_ramp();
         coordinate_jumps();
         frame_label_budget();
+        shared_hoa_channel();
         gain_domain();
         frame_lifetime();
         wide_and_capacity();

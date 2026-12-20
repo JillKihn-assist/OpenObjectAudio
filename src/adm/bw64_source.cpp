@@ -257,6 +257,20 @@ std::optional<std::string> Bw64Source::take_axml() noexcept {
     return std::exchange(axml_, std::nullopt);
 }
 
+Bw64Limits Bw64Source::remaining_container_limits() const {
+    auto remaining = limits_;
+    const auto headers = reader_->chunks();
+    remaining.max_chunks -= headers.size();
+    // Count reserved rows too. The parser checked these table extents
+    // against the limits supplied when opening this file.
+    for (const auto& header : headers) {
+        if (header.id == bw64::utils::fourCC("chna"))
+            remaining.max_chna_slots -= static_cast<std::uint32_t>((header.size - 4) / 40);
+    }
+    if (const auto ds64 = reader_->ds64Chunk()) remaining.max_ds64_entries -= ds64->tableLength();
+    return remaining;
+}
+
 std::string Bw64Source::read_bxml() {
     const auto chunk = xml_chunk(*reader_, bw64::utils::fourCC("bxml"));
     if (chunk.size < 2) {
@@ -329,6 +343,14 @@ std::string Bw64Source::read_xml(const SxmlEntry& entry) {
 
 std::uint64_t Bw64Source::position() const noexcept {
     return reader_->tell();
+}
+
+bool Bw64Source::needs_seek() const noexcept {
+    return !stream_->good();
+}
+
+std::size_t Bw64Source::read_capacity() const noexcept {
+    return limits_.max_pcm_bytes / reader_->blockAlignment();
 }
 
 void Bw64Source::seek(std::uint64_t frame) {

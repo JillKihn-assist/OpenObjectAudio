@@ -16,12 +16,20 @@ namespace ooa::adm_detail {
 BindingError::BindingError(BindingErrorKind cause, std::string path, XmlLocation where, std::string detail)
     : std::runtime_error(path + ": " + detail), kind(cause), path(std::move(path)), where(where) {}
 
-std::optional<double> xml_number(std::string_view value) {
+namespace {
+std::string_view trimmed(std::string_view value) {
     constexpr std::string_view whitespace = " \t\r\n";
-    auto begin = value.find_first_not_of(whitespace);
+    const auto begin = value.find_first_not_of(whitespace);
     if (begin == value.npos)
         return {};
-    value = value.substr(begin, value.find_last_not_of(whitespace) - begin + 1);
+    return value.substr(begin, value.find_last_not_of(whitespace) - begin + 1);
+}
+} // namespace
+
+std::optional<double> xml_number(std::string_view value) {
+    value = trimmed(value);
+    if (value.empty())
+        return {};
     if (value.starts_with('+')) {
         value.remove_prefix(1);
         if (value.starts_with('-'))
@@ -82,6 +90,51 @@ bool is_position_axis(std::string_view value) {
            value == "elevation" || value == "distance";
 }
 
+// BS.2076-3 Table A1-25 uses sub-elements. libadm reads these
+// values as attributes, so read both spellings from the source projection.
+bool hoa_parameter(HoaPackParameters& pack, const SourceProperty& p, const std::string& path) {
+    const auto& name = p.local_name;
+    const auto set = [&](auto& parameter, const auto& value) {
+        if (parameter)
+            throw BindingError(Kind::invalid, path + "." + name, p.where, "duplicate HOA pack parameter");
+        parameter = value;
+    };
+    if (name == "normalization") {
+        const auto value = trimmed(p.value);
+        if (value != "SN3D" && value != "N3D" && value != "FuMa")
+            throw BindingError(Kind::unsupported, path + "." + name, p.where, "unsupported HOA normalization");
+        set(pack.normalization, value);
+    } else if (name == "nfcRefDist") {
+        const auto value = xml_number(p.value);
+        if (!value || *value < 0)
+            throw BindingError(Kind::invalid, path + "." + name, p.where, "invalid HOA reference distance");
+        set(pack.nfc_ref_dist, *value);
+    } else if (name == "screenRef") {
+        const auto value = trimmed(p.value);
+        if (value != "0" && value != "1")
+            throw BindingError(Kind::invalid, path + "." + name, p.where, "expected a 0/1 flag");
+        set(pack.screen_ref, value == "1");
+    } else
+        return false;
+    return true;
+}
+
+// BS.2127-1 section 5.2.7.3 requires matching declarations along the path.
+void inherit_hoa(HoaPackParameters& item, const HoaPackParameters& pack, const std::string& path,
+                 XmlLocation where) {
+    const auto inherit = [&](auto& target, const auto& value, const char* name) {
+        if (value) {
+            if (target && target != value)
+                throw BindingError(Kind::unsupported, path + "." + name, where,
+                                   "conflicting HOA pack parameters");
+            target = value;
+        }
+    };
+    inherit(item.normalization, pack.normalization, "normalization");
+    inherit(item.nfc_ref_dist, pack.nfc_ref_dist, "nfcRefDist");
+    inherit(item.screen_ref, pack.screen_ref, "screenRef");
+}
+
 class Compiler {
     BoundPresentation result;
     const ParsedDocument& doc;
@@ -138,7 +191,8 @@ class Compiler {
         return entry->second[field];
     }
 
-    void preflight(const std::string& id, const std::string& path, const Alternative& alternative = {}) {
+    void preflight(const std::string& id, const std::string& path, const Alternative& alternative = {},
+                   HoaPackParameters* hoa = nullptr) {
         const auto it = properties.find(id);
         if (it == properties.end())
             return;
@@ -179,6 +233,8 @@ class Compiler {
             }
             if (id.starts_with("AP_") && p.path == "audioPackFormat" && !parent &&
                 name == "absoluteDistance" && xml_number(p.value).value_or(0) < 0)
+                continue;
+            if (hoa && !parent && p.path == "audioPackFormat" && hoa_parameter(*hoa, p, path))
                 continue;
             if (object && p.path == "audioObject" && !root->attribute) {
                 if (root->local_name == "positionOffset") {
@@ -667,24 +723,33 @@ class Compiler {
                 counts.emplace(candidate, 0);
         std::vector<allocation::Root> roots;
         for (const auto& [root, count] : counts) {
-            if (!root.starts_with("AP_0001") && !root.starts_with("AP_0003"))
+            if (!root.starts_with("AP_0001") && !root.starts_with("AP_0003") && !root.starts_with("AP_0004"))
                 throw BindingError(Kind::unsupported, path + "/" + root, origin(root),
                                    "unsupported audio pack type");
             roots.push_back({root, &expand(root, path), fixed ? std::optional(count) : std::nullopt});
         }
         auto assignment = allocation::solve(roots, inputs, silence, budget, path, where);
         std::map<std::string, std::size_t> instance_numbers;
-        std::set<std::string> checked_packs;
+        std::map<std::string, HoaPackParameters> checked_packs;
         for (const auto& instance : assignment) {
             const auto& root = roots[instance.root];
             auto instance_number = instance_numbers[root.id]++;
+            const bool hoa = root.id.starts_with("AP_0004");
+            const auto first = ElementId(result.items.size() + 1);
             for (std::size_t s = 0; s < instance.labels.size(); ++s) {
                 const auto& slot = (*root.slots)[s];
+                BoundItem item;
+                item.element = hoa ? first : ElementId(result.items.size() + 1);
+                if (hoa)
+                    item.hoa.emplace();
                 auto pack_path = path;
                 for (const auto& p : slot.packs) {
                     pack_path += "/" + p;
-                    if (checked_packs.insert(p).second)
-                        preflight(p, pack_path);
+                    auto [pack, fresh] = checked_packs.try_emplace(p);
+                    if (fresh)
+                        preflight(p, pack_path, {}, hoa ? &pack->second : nullptr);
+                    if (hoa)
+                        inherit_hoa(*item.hoa, pack->second, pack_path, origin(p));
                 }
                 auto [channel, new_channel] = channels.emplace(slot.channel, result.channels.size());
                 if (new_channel)
@@ -692,8 +757,6 @@ class Compiler {
                         {slot.channel,
                          doc.definitions->lookup(adm::parseAudioChannelFormatId(slot.channel))});
                 charge(path, where, selected.objects.size() + selected.ancestors.size() + slot.packs.size());
-                BoundItem item;
-                item.element = ElementId(result.items.size() + 1);
                 item.content = selected.content;
                 item.objects = selected.objects;
                 item.ancestors = selected.ancestors;

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,6 +77,20 @@ struct AdmSerialFrame {
     std::uint64_t epoch{};
 };
 
+struct AdmTransportLayout {
+    std::string id;
+    std::uint32_t channels{};
+    bool has_chna{}; // Set by file readers for an interface with physical track assignments.
+};
+
+struct AdmTransportPcm {
+    std::string_view transport_id;
+    const float* interleaved{}; // frame_count * channels, borrowed for this read
+    std::int64_t start_sample{};
+    std::uint64_t epoch{};
+    std::uint32_t sample_rate{}, channels{}, frame_count{};
+};
+
 struct AdmSerialOptions {
     std::uint32_t sample_rate{};
     // Interleaved PCM tracks; transport trackID n is track n (one-based).
@@ -87,6 +102,9 @@ struct AdmSerialOptions {
     std::uint64_t epoch{};
     // AXML limits apply to each frame and to the accumulated document.
     AdmReaderLimits limits;
+    // Two or more named inputs on a shared sample clock. Their configured
+    // order defines global track numbers. channels may be zero to derive it.
+    std::vector<AdmTransportLayout> transports;
 };
 
 // Experimental serial ADM (ITU-R BS.2125) reader. Each S-ADM frame describes
@@ -97,7 +115,7 @@ struct AdmSerialOptions {
 // else, and any failed push(), drops the continuous state until the next
 // header, full or all frame, or the next complete divided frame. Supports
 // timeReference total and local (fixed for a flow), all five frame types and
-// a single transport. A divided frame is pushed as one document per chunk,
+// one or more transports. A divided frame is pushed as one document per chunk,
 // in index order; static chunks return partial, and the last chunk combines
 // the latest copy of every static chunk into a complete frame and takes the
 // frame's PCM. A local block keeps its frame start plus lstart, and its rtime
@@ -120,6 +138,10 @@ public:
     // or at the frame end; null once the frame's PCM is consumed.
     [[nodiscard]] OOA_CPP_PUBLIC std::shared_ptr<const SceneFrame> read(const float* interleaved,
                                                                        std::uint32_t max_frames);
+    // One block per configured interface in any order, all at the next
+    // unread sample and epoch. Advance each block by the returned length.
+    [[nodiscard]] OOA_CPP_PUBLIC std::shared_ptr<const SceneFrame> read_multi(
+        std::span<const AdmTransportPcm> inputs, std::uint32_t max_frames);
     // Samples of the current frame not yet read.
     [[nodiscard]] OOA_CPP_PUBLIC std::uint32_t remaining() const noexcept;
     // Drops the metadata state, any kept divided chunks and any unread PCM:

@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <iosfwd>
+#include <istream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -60,7 +60,7 @@ struct AdmReaderLimits {
     std::size_t max_compiled_blocks = 100'000;
     std::size_t max_compiled_items = 16'384;
     std::size_t max_endpoint_checks = 2'000'000;
-    // Variable-length DirectSpeakers metadata expanded for one frame plan.
+    // Variable-length DirectSpeakers metadata and HOA components in one frame plan.
     std::size_t max_frame_metadata_bytes = 8 * 1024 * 1024;
     std::size_t max_container_chunks = 65'536;
     std::uint32_t max_chna_slots = 65'536;
@@ -90,6 +90,12 @@ struct AdmTransportInfo {
     std::string id;
     std::optional<std::string> name;
     std::uint32_t track_count{}, uid_count{};
+};
+
+// The first source carries SXML. All sources start at the same sample.
+struct AdmFileTransport {
+    std::string transport_id;
+    std::unique_ptr<std::istream> stream;
 };
 
 struct AdmProgrammeInfo {
@@ -134,6 +140,10 @@ struct AdmElementSource {
     std::optional<std::string> uid; // Absent for an explicitly silent slot.
     std::optional<std::uint32_t> physical_track; // One-based.
     std::optional<std::uint32_t> chna_row;       // Zero-based.
+    // physical_track is one-based in the combined PCM input. This pair
+    // identifies the one-based interface-local track, when declared.
+    std::optional<std::string> transport_id;
+    std::optional<std::uint32_t> transport_track;
     bool operator==(const AdmElementSource&) const = default;
 };
 
@@ -175,6 +185,10 @@ public:
         const std::filesystem::path& path, const AdmReaderLimits& limits = {},
         AdmXmlCarrier xml_carrier = AdmXmlCarrier::none,
         std::optional<std::string> transport_id = {});
+    [[nodiscard]] static OOA_CPP_PUBLIC AdmCatalogue read_multi_catalogue(
+        std::vector<AdmFileTransport> inputs, const AdmReaderLimits& limits = {});
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open_multi(
+        std::vector<AdmFileTransport> inputs, AdmReaderOptions options = {});
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(
         const std::filesystem::path& path, AdmReaderOptions options = {});
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmReader> open(

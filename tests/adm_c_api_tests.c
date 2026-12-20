@@ -953,6 +953,19 @@ static void read_format(const char* directory, const char* name, uint32_t format
     check_signal(frame, 1, 2, right, 4);
     api.frame_release(frame);
     api.adm_reader_destroy(reader);
+    /* Encoded stereo, interleaved float, and two copies of the three
+       possible planes (two physical tracks and one shared silent plane). */
+    ooa_adm_limits limits = INIT(ooa_adm_limits);
+    limits.max_pcm_bytes_per_read = 2 * (bits / 8) + 8 * sizeof(float) - 1;
+    const ooa_adm_config config = {.struct_size = sizeof(config), .limits = &limits};
+    STATUS(api.adm_reader_open(&input, &config, &reader, NULL), OOA_LIMIT_EXCEEDED);
+    ++limits.max_pcm_bytes_per_read;
+    STATUS(api.adm_reader_open(&input, &config, &reader, NULL), OOA_OK);
+    STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+    check_signal(frame, 0, 1, left, 1);
+    check_signal(frame, 1, 2, right, 1);
+    api.frame_release(frame);
+    api.adm_reader_destroy(reader);
     free(data.bytes);
 }
 

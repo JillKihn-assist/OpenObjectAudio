@@ -64,21 +64,30 @@ struct BoundChannel {
     // (including its block-indexed properties) and its SourceElement.blocks.
 };
 
+// Explicit values on one root-to-channel path. The timeline combines
+// these with the block's declarations before applying the HOA defaults.
+struct HoaPackParameters {
+    std::optional<std::string> normalization;
+    std::optional<double> nfc_ref_dist;
+    std::optional<bool> screen_ref;
+};
+
 struct BoundItem {
-    ElementId element{};
+    ElementId element{}; // All slots of one allocated HOA stream share this ID.
     SignalId signal{};
     std::optional<PathOccurrence> content;
     std::vector<PathOccurrence> objects;
     std::vector<std::string> pack_path; // Root through immediate containing pack.
     std::size_t pack_instance{}, slot{}, channel_index{};
     std::optional<std::string> common_pack_id;
-    // Absence identifies an explicitly silent slot; its ElementId stays distinct.
+    // Absence identifies an explicitly silent slot.
     std::optional<std::string> uid;
     std::optional<ChnaEntry> track;
     ExactSeconds start;
     std::optional<ExactSeconds> duration;
     std::vector<ObjectBound> ancestors; // Only authored finite ancestors.
     double gain{1.0};
+    std::optional<HoaPackParameters> hoa;
 };
 
 struct BoundPresentation {

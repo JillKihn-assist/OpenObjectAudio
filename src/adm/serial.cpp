@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -111,9 +112,40 @@ struct Track {
 };
 
 struct Transport {
-    std::string id;
+    std::optional<std::string> id;
     std::vector<Track> tracks;
-    bool multiple_interfaces;
+    bool multiple_interfaces{};
+};
+
+// Flatten once at the binding boundary. Track numbers are one-based on
+// each interface, while the signal IDs of the combined scene are global.
+struct TransportLayout {
+    std::map<std::string, std::size_t> indices;
+    std::vector<std::uint32_t> offsets;
+
+    explicit TransportLayout(AdmSerialOptions& options) {
+        auto& layouts = options.transports;
+        if (layouts.empty()) return;
+        if (layouts.size() < 2 || options.transport_id)
+            fail(AdmErrorKind::invalid_argument, AdmStage::reader, "select either one transport or a group of interfaces");
+        std::uint32_t total{};
+        for (auto& layout : layouts) {
+            layout.id = key(layout.id);
+            if (layout.id.empty() || !layout.channels || !indices.emplace(layout.id, offsets.size()).second)
+                fail(AdmErrorKind::invalid_argument, AdmStage::reader, "each transport needs a unique ID and PCM tracks");
+            if (layout.channels > UINT16_MAX - total)
+                fail(AdmErrorKind::resource_limit, AdmStage::reader, "combined PCM exceeds the physical track range");
+            offsets.push_back(total);
+            total += layout.channels;
+        }
+        if (options.channels && options.channels != total)
+            fail(AdmErrorKind::invalid_argument, AdmStage::reader, "transport widths differ from the PCM channel count");
+        options.channels = total;
+    }
+
+    std::size_t owner(std::uint32_t track) const {
+        return static_cast<std::size_t>(std::lower_bound(offsets.begin(), offsets.end(), track) - offsets.begin() - 1);
+    }
 };
 
 struct Frame {
@@ -802,7 +834,8 @@ std::string child_text(const XmlTreeNode& node, std::string_view local) {
 
 using FileTracks = std::map<std::string, ChnaEntry>;
 
-std::vector<ChnaEntry> chna(const State& state, const XmlTreeNode& root, const FileTracks& file_tracks) {
+std::vector<ChnaEntry> chna(const State& state, const XmlTreeNode& root, const FileTracks& file_tracks,
+                            const TransportLayout& layout, std::span<const AdmTransportLayout> transports) {
     std::vector<ChnaEntry> rows;
     if (!state.transport) {
         // A file can carry assets for other intervals. Merging the complete
@@ -820,8 +853,9 @@ std::vector<ChnaEntry> chna(const State& state, const XmlTreeNode& root, const F
         if (found == state.elements.end())
             throw XmlError(XmlErrorKind::invalid, root.where,
                            "transport references " + uid + " without an audioTrackUID");
-        if (!file_tracks.empty()) {
-            const auto match = file_tracks.find(uid);
+        const auto match = file_tracks.find(uid);
+        const auto has_chna = transports.empty() ? !file_tracks.empty() : transports[layout.owner(track)].has_chna;
+        if (has_chna || match != file_tracks.end()) {
             if (match == file_tracks.end())
                 fail(AdmErrorKind::invalid_data, AdmStage::binding, "transport UID missing from CHNA: " + uid);
             if (match->second.track_index != track)
@@ -834,7 +868,8 @@ std::vector<ChnaEntry> chna(const State& state, const XmlTreeNode& root, const F
         ChnaEntry row;
         row.track_index = track;
         row.uid = uid;
-        row.row = static_cast<std::uint32_t>(rows.size());
+        // Keep synthetic entries distinct from an actual row of another file.
+        row.row = transports.empty() ? static_cast<std::uint32_t>(rows.size()) : UINT32_MAX;
         row.track_ref = child_text(found->second, "audioTrackFormatIDRef");
         if (row.track_ref.empty()) {
             row.track_ref = child_text(found->second, "audioChannelFormatIDRef");
@@ -924,6 +959,22 @@ bool prune(State& state, const Clocks& clocks, const ExactSeconds& position, con
         auto threshold = position;
         if (usage != clocks.end())
             threshold -= *usage->second.rbegin();
+        if (id.starts_with("AC_0004")) {
+            // Static HOA has no ramp. An extension may replace an expired
+            // basis once all users have passed it. Keep overlaps for validation.
+            auto first = blocks.begin();
+            while (std::next(first) != blocks.end()) {
+                const auto duration = node_time(first->node, "duration", state.version(), limits);
+                if (!duration || *first->rtime + *duration > std::min(threshold, *std::next(first)->rtime))
+                    break;
+                ++first;
+            }
+            if (first != blocks.begin()) {
+                blocks.erase(blocks.begin(), first);
+                changed = true;
+            }
+            continue;
+        }
         const auto next = std::upper_bound(blocks.begin(), blocks.end(), threshold,
                                            [](const ExactSeconds& t, const Block& b) { return t < *b.rtime; });
         if (next == blocks.begin())
@@ -983,6 +1034,10 @@ bool carry_predecessors(State& state, const State& previous, const Clocks& clock
         if (*before->rtime + *duration > *first.rtime)
             fail(AdmErrorKind::invalid_data, AdmStage::timeline, "authored block overlaps its predecessor",
                  first.node.where);
+        // Each HOA snapshot describes a static basis. Only objects and
+        // direct speakers can interpolate from a preceding endpoint.
+        if (id.starts_with("AC_0004"))
+            continue;
         // Carry the endpoint alone. Replaying the old interval would make
         // it audible on a second object using the same channel at a delay.
         channel.initial = before->node;
@@ -1012,16 +1067,11 @@ std::uint32_t frame_capacity(std::uint32_t channels, const AdmReaderLimits& limi
     return static_cast<std::uint32_t>(std::min<std::size_t>(capacity, std::numeric_limits<std::uint32_t>::max()));
 }
 
-SignalId adm_signal(const SceneElement& element) {
-    if (const auto* object = std::get_if<MonoObject>(&element.content))
-        return object->signal;
-    return std::get<AdmDirectSpeaker>(element.content).signal;
-}
-
 } // namespace
 
 struct AdmSerialReader::Impl {
     AdmSerialOptions options;
+    TransportLayout layout;
     XmlLimits xml_limits;
     // File readers plan PCM in AdmReader. A catalogue can use the same
     // metadata state machine without reserving even one sample of PCM.
@@ -1093,7 +1143,7 @@ struct AdmSerialReader::Impl {
     }
 
     explicit Impl(AdmSerialOptions o)
-        : options(std::move(o)),
+        : options(std::move(o)), layout(options),
           xml_limits{options.limits.max_axml_bytes, options.limits.max_xml_depth, options.limits.max_xml_nodes,
                      options.limits.max_graph_depth, options.limits.max_expanded_paths,
                      options.limits.max_time_digits, options.limits.max_xml_expanded_name_bytes},
@@ -1110,7 +1160,7 @@ struct AdmSerialReader::Impl {
     // Accumulated XML positions refer to the serialised snapshot. Only
     // actual CHNA indices identify locations in the source file.
     XmlLocation source_location(const XmlLocation& where) const {
-        return {.chna_row = file_tracks.empty() ? std::nullopt : where.chna_row};
+        return {.chna_row = file_tracks.empty() || where.chna_row == UINT32_MAX ? std::nullopt : where.chna_row};
     }
 
     ParsedDocument parse_snapshot(const State& snapshot, std::span<const ChnaEntry> rows,
@@ -1128,7 +1178,7 @@ struct AdmSerialReader::Impl {
                  std::uint32_t count, const XmlTreeNode& root) {
         const auto& limits = options.limits;
         const auto pcm = file_format.value_or(PcmFormat{options.sample_rate, options.channels, 32, start + count, true});
-        const auto rows = rebuild ? chna(*state, root, file_tracks) : std::vector<ChnaEntry>{};
+        const auto rows = rebuild ? chna(*state, root, file_tracks, layout, options.transports) : std::vector<ChnaEntry>{};
         const auto bind = [&](bool parse) {
             if (parse)
                 document = std::make_shared<const ParsedDocument>(parse_snapshot(*state, rows));
@@ -1136,10 +1186,10 @@ struct AdmSerialReader::Impl {
                 return compile_presentation(document, pcm, options.programme_id, {limits.max_binding_work},
                                             complementary);
             } catch (const BindingError& error) {
-                if (error.kind == BindingErrorKind::missing_track && file_format && state->transport &&
+                if (error.kind == BindingErrorKind::missing_track && (file_format || !options.transports.empty()) && state->transport &&
                     state->transport->multiple_interfaces)
                     fail(AdmErrorKind::unmapped_track, AdmStage::binding,
-                         error.path + ": UID has no physical track on transport " + state->transport->id);
+                         error.path + ": UID has no track on the selected transport inputs");
                 fail(public_kind(error.kind), AdmStage::binding, error.what(), source_location(error.where));
             }
         };
@@ -1187,9 +1237,19 @@ struct AdmSerialReader::Impl {
         // The timeline and its metadata now own this interval. Keep only
         // what a following update can still reach before merging its blocks.
         prune(*state, clocks, ExactSeconds(start + count, options.sample_rate), xml_limits);
-        auto snapshot = make_metadata(*timeline, !file_format || !file_tracks.empty());
+        auto snapshot = make_metadata(*timeline, !file_tracks.empty() || (!file_format && options.transports.empty()));
         snapshot->xml_carrier = AdmXmlCarrier::serial;
         if (state->transport) snapshot->transport_id = state->transport->id;
+        if (!options.transports.empty()) {
+            for (auto& element : snapshot->elements) {
+                if (!element.physical_track) continue;
+                const auto track = *element.physical_track;
+                const auto slot = layout.owner(track);
+                element.transport_id = options.transports[slot].id;
+                element.transport_track = track - layout.offsets[slot];
+                if (element.chna_row == UINT32_MAX) element.chna_row.reset();
+            }
+        }
         metadata = std::move(snapshot);
         tracks.clear();
         for (const auto& element : metadata->elements)
@@ -1213,6 +1273,33 @@ struct AdmSerialReader::Impl {
                 inventory->push_back(describe_transport(entry));
             return;
         }
+        if (!options.transports.empty()) {
+            Transport joined;
+            joined.multiple_interfaces = true;
+            std::vector<bool> declared(options.transports.size());
+            std::set<std::string> mapped;
+            for (const auto& entry : entries) {
+                const auto id = trim(required(entry, "transportID"));
+                const auto selected = layout.indices.find(key(id));
+                if (selected == layout.indices.end()) continue;
+                const auto slot = selected->second;
+                declared[slot] = true;
+                auto local = read_transport(entry, entry.uri, options.transports[slot].channels);
+                for (auto& track : local) {
+                    if (!mapped.insert(track.uid).second)
+                        fail(AdmErrorKind::ambiguous_binding, AdmStage::binding,
+                             "audioTrackUID mapped on multiple inputs: " + track.uid, entry.where);
+                    track.index += layout.offsets[slot];
+                    joined.tracks.push_back(std::move(track));
+                }
+            }
+            for (std::size_t slot = 0; slot < declared.size(); ++slot)
+                if (!declared[slot])
+                    fail(AdmErrorKind::missing_transport, AdmStage::binding,
+                         "missing transport " + options.transports[slot].id, entries.front().where);
+            frame.transport = std::move(joined);
+            return;
+        }
         auto selected = entries.begin();
         if (options.transport_id) {
             const auto id = key(*options.transport_id);
@@ -1230,13 +1317,15 @@ struct AdmSerialReader::Impl {
         }
         frame.transport = Transport{std::string(trim(required(*selected, "transportID"))),
                                     read_transport(*selected, selected->uri, options.channels), entries.size() > 1};
-        frame.header.transport_tracks = true;
     }
 
     AdmSerialFrame apply_frame(std::string_view text, AdmCatalogue* catalogue,
                                std::vector<AdmTransportInfo>* inventory) {
         auto root = read_xml_tree(text, xml_limits);
         auto frame = read_frame(root, xml_limits);
+        // A divided frame can inherit an earlier chunk's mapping. Report
+        // declarations on the chunk that actually carried them.
+        frame.header.transport_tracks = !frame.declarations.empty();
         const auto& header = frame.header;
         const bool same_flow = counter && flow == header.flow_id;
         const bool pending_flow = pending && pending->flow == header.flow_id;
@@ -1256,9 +1345,9 @@ struct AdmSerialReader::Impl {
             if (!same_frame && !frame.contiguous)
                 forget_chunks();
             begin_chunk(root, frame);
-            // In a file, the last declaration in a divided frame describes
-            // its PCM. Resolve that same declaration for discovery and open.
-            if (file_format && *header.chunk != header.chunk_count) {
+            // Files and grouped inputs resolve the last declaration set in
+            // the divided frame. Discovery and binding use the same set.
+            if ((file_format || !options.transports.empty()) && *header.chunk != header.chunk_count) {
                 if (!frame.declarations.empty()) {
                     pending->declarations = std::move(frame.declarations);
                     pending->declaration_origin = xml_origin;
@@ -1416,6 +1505,9 @@ struct AdmSerialReader::Impl {
         const auto& header = frame.header;
         const bool same_flow = counter && flow == header.flow_id;
         const bool continuous = state && frame.contiguous;
+        if (!options.transports.empty() && complete && !frame.transport)
+            fail(AdmErrorKind::missing_transport, AdmStage::binding,
+                 "multi-input frame lacks transport declarations", root.where);
         if (file_format && options.transport_id && complete && !frame.transport)
             fail(AdmErrorKind::missing_transport, AdmStage::binding,
                  "SXML frame lacks requested transport " + *options.transport_id, root.where);
@@ -1430,10 +1522,10 @@ struct AdmSerialReader::Impl {
             // The first frame supplies the origin, independent of which
             // programme a host might subsequently select.
             localise(initial, frame.start, {});
-            const auto parsed = parse_snapshot(initial, chna(initial, root, file_tracks), order);
+            const auto parsed = parse_snapshot(initial, chna(initial, root, file_tracks, layout, options.transports), order);
             *catalogue = {file_format->sample_rate, file_format->channels, file_format->bits_per_sample,
                           file_format->frame_count, programme_infos(parsed), default_programme_id(parsed),
-                          initial.transport ? std::optional(initial.transport->id) : std::nullopt};
+                          initial.transport ? initial.transport->id : std::nullopt};
             return {header, AdmSerialStatus::presented, epoch};
         }
         const bool rebuild = complete || frame.afe || frame.transport || !header.changes.empty();
@@ -1494,12 +1586,32 @@ struct AdmSerialReader::Impl {
         return result;
     }
 
-    std::shared_ptr<const SceneFrame> read(const float* interleaved, std::uint32_t frames) {
+    std::shared_ptr<const SceneFrame> read(const float* interleaved, std::uint32_t frames,
+                                           std::span<const AdmTransportPcm> inputs = {}) {
         if (consumed == sample_count)
             return {};
-        if (frames == 0 || !interleaved)
+        if (frames == 0 || (!interleaved && inputs.empty()))
             fail(AdmErrorKind::invalid_argument, AdmStage::reader, "S-ADM read requires PCM and positive capacity");
         const auto position = start_sample + consumed;
+        // Do not change any reader state until every interface covers the
+        // same next sample. A shorter block only shortens this delivery.
+        std::vector<const float*> sources;
+        if (!inputs.empty()) {
+            if (inputs.size() != options.transports.size())
+                fail(AdmErrorKind::invalid_argument, AdmStage::reader, "one PCM block is required per transport");
+            sources.resize(inputs.size());
+            for (const auto& block : inputs) {
+                const auto it = layout.indices.find(key(block.transport_id));
+                if (it == layout.indices.end() || sources[it->second])
+                    fail(AdmErrorKind::invalid_argument, AdmStage::reader, "unknown or repeated PCM transport");
+                if (!block.interleaved || !block.frame_count || block.channels != options.transports[it->second].channels)
+                    fail(AdmErrorKind::invalid_argument, AdmStage::reader, "PCM block has no samples or the wrong width");
+                if (block.start_sample != position || block.epoch != epoch || block.sample_rate != options.sample_rate)
+                    fail(AdmErrorKind::invalid_argument, AdmStage::reader, "PCM block is on a different sample clock");
+                sources[it->second] = block.interleaved;
+                frames = std::min(frames, block.frame_count);
+            }
+        }
         if (!max_frames) max_frames = frame_capacity(options.channels, options.limits);
         auto count = std::min({frames, sample_count - consumed, *max_frames});
         SceneFrameData data;
@@ -1519,16 +1631,20 @@ struct AdmSerialReader::Impl {
             }
         }
         data.info = {epoch, options.sample_rate, position, count, {}};
-        std::set<SignalId> signals;
-        for (const auto& element : data.elements)
-            signals.insert(adm_signal(element));
-        const std::size_t channels = options.channels;
-        for (const auto signal : signals) {
+        for (const auto signal : active_signals(data.elements)) {
             SignalPlane plane{signal, std::vector<float>(count)};
             if (const auto track = tracks.at(signal)) {
-                const std::size_t channel = *track - 1;
+                auto* pcm = interleaved;
+                std::size_t channel = *track - 1;
+                std::size_t stride = options.channels;
+                if (!sources.empty()) {
+                    const auto slot = layout.owner(*track);
+                    pcm = sources[slot];
+                    channel -= layout.offsets[slot];
+                    stride = options.transports[slot].channels;
+                }
                 for (std::size_t i = 0; i < count; ++i)
-                    plane.samples[i] = interleaved[i * channels + channel];
+                    plane.samples[i] = pcm[i * stride + channel];
             }
             data.planes.push_back(std::move(plane));
         }
@@ -1546,7 +1662,7 @@ AdmSerialReader::AdmSerialReader(std::unique_ptr<Impl> impl) noexcept : impl_(st
 AdmSerialReader::~AdmSerialReader() noexcept = default;
 
 std::unique_ptr<AdmSerialReader> AdmSerialReader::create(AdmSerialOptions options) {
-    if (options.sample_rate == 0 || options.channels == 0)
+    if (options.sample_rate == 0 || (options.channels == 0 && options.transports.empty()))
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, "S-ADM reader requires a sample rate and PCM tracks");
     const auto& l = options.limits;
     for (const auto value : {l.max_axml_bytes, l.max_xml_expanded_name_bytes, l.max_xml_nodes, l.max_xml_depth,
@@ -1570,7 +1686,9 @@ std::unique_ptr<AdmSerialReader> adm_detail::SerialDelivery::for_file(AdmSerialO
     impl->file_format = format;
     impl->complementary = std::move(complementary);
     for (const auto& row : chna)
-        impl->file_tracks.emplace(key(row.uid), row);
+        if (!impl->file_tracks.emplace(key(row.uid), row).second)
+            fail(AdmErrorKind::ambiguous_binding, AdmStage::binding,
+                 "duplicate audioTrackUID across CHNA inputs: " + row.uid, {.chna_row = row.row});
     return std::unique_ptr<AdmSerialReader>(new AdmSerialReader(std::move(impl)));
 }
 
@@ -1599,7 +1717,16 @@ AdmSerialFrame AdmSerialReader::push(std::string_view frame) {
 }
 
 std::shared_ptr<const SceneFrame> AdmSerialReader::read(const float* interleaved, std::uint32_t max_frames) {
+    if (!impl_->options.transports.empty())
+        fail(AdmErrorKind::invalid_argument, AdmStage::reader, "named PCM inputs require read_multi");
     return impl_->read(interleaved, max_frames);
+}
+
+std::shared_ptr<const SceneFrame> AdmSerialReader::read_multi(std::span<const AdmTransportPcm> inputs,
+                                                             std::uint32_t max_frames) {
+    if (impl_->options.transports.empty())
+        fail(AdmErrorKind::invalid_argument, AdmStage::reader, "read_multi requires named PCM inputs");
+    return impl_->read(nullptr, max_frames, inputs);
 }
 
 const adm_detail::CompiledTimeline& adm_detail::SerialDelivery::timeline(const AdmSerialReader& reader) noexcept {
