@@ -157,6 +157,21 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     }
     emit(*report, std::move(origin));
     std::unique_ptr<WaveFile> wave;
+    std::array<Plane, 16> zero_planes;
+    static constexpr float zero = 0;
+    zero_planes.fill({&zero, 0});
+    unsigned output_channels{};
+    std::int64_t leading_silence{}, edit_silence{};
+    const auto fill = [&](unsigned n) {
+        if (wave) {
+            // Until the first exported media sample, every written frame
+            // came from an empty edit. Media itself may also be silent.
+            if (wave->samples() == edit_silence) leading_silence += n;
+            wave->append(std::span(zero_planes).first(output_channels), 0, n);
+            edit_silence += n;
+        }
+        return true;
+    };
     uint64_t units = 0;
     uint32_t skip_delay = 0;
     // An empty chunk finishes the reader, unless a replay has already
@@ -191,7 +206,8 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
             auto order = channels(block, roles);
             const auto mask = ordered_mask(roles);
             skip_delay = block.delay_samples;
-            input.delay(block.delay_samples);
+            output_channels = block.channels;
+            input.output_format(block.channels * 4, block.delay_samples);
             if (!inspect) wave = std::make_unique<WaveFile>(stage(request.output), block.sample_rate, block.channels, mask);
             emit(*report, {{"type","segment"},{"channels",block.channels},{"channel_order",std::move(order)},
                            {"wave_mask",block.channels > 2 || block.sample_rate > 48000 ? mask : 0},
@@ -220,22 +236,18 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
                 wave->append(std::span(planes).first(block.channels), offset + skip, n);
             }
             return true;
-        }, [&](unsigned n) {
-            if (wave) {
-                static constexpr float zero = 0;
-                std::array<Plane, 16> planes;
-                planes.fill({&zero, 0});
-                wave->append(std::span(planes).first(block.channels), 0, n);
-            }
-            return true;
-        });
+        }, fill);
         if (!finishing) {
             bytes = bytes.subspan(used);
             if (bytes.empty()) refill();
         }
     }
-    if (wave) wave->close();
-    json::object end{{"type","end"},{"frames",units},{"exported_samples",inspect ? 0 : input.written()}};
+    if (wave) {
+        input.finish_silence(fill);
+        wave->close();
+    }
+    json::object end{{"type","end"},{"frames",units},{"exported_samples",inspect ? 0 : input.written()},
+                     {"exported_leading_silence",leading_silence},{"exported_edit_silence",edit_silence}};
     if (input.replays()) {
         // frames counts replayed AUs again.
         end["replay_states"] = input.replay_points();

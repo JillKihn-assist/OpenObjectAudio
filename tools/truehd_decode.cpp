@@ -52,12 +52,26 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
         std::cerr << "TrueHD AU at byte " << result.byte_offset << ": " << result.error << '\n';
         return false;
     };
+    const auto fill = [&](unsigned count) {
+        packed.fill(0);
+        const auto channels = slots.empty() ? speakers.size() : slots.size();
+        for (std::size_t left = count * channels * 3; left;) {
+            const auto size = std::min(left, packed.size());
+            if (std::fwrite(packed.data(), 1, size, output) != size) {
+                std::cerr << "PCM write error\n";
+                return false;
+            }
+            left -= size;
+        }
+        return true;
+    };
     const auto consume = [&](const ooa::TruehdPcmResult& result) {
         if (speakers.empty() && slots.empty()) {
             slots = result.fourth_slots;
             speakers = result.speakers;
             index = result.presentation;
             rate = result.sample_rate;
+            input.output_format(result.channels * 3);
             // Raw 7.1 consumers conventionally read BL/BR before SL/SR.
             if (speakers.size() == 8 && speakers[6] == ooa::SpeakerRole::rear_left)
                 order = {0, 1, 2, 3, 6, 7, 4, 5};
@@ -76,21 +90,11 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
                 return false;
             }
             return true;
-        }, [&](unsigned count) {
-            packed.fill(0);
-            for (std::size_t left = std::size_t{count} * result.channels * 3; left;) {
-                const auto size = std::min(left, packed.size());
-                if (std::fwrite(packed.data(), 1, size, output) != size) {
-                    std::cerr << "PCM write error\n";
-                    return false;
-                }
-                left -= size;
-            }
-            return true;
-        });
+        }, fill);
     };
     const auto copy = [](const ooa::TruehdDecoder& from) { return std::make_unique<ooa::TruehdDecoder>(from); };
     if (!truehd_blocks(input, decoder, copy, consume, failed, [](auto&) { return true; })) return false;
+    if (!input.finish_silence(fill)) return false;
     const auto frames = input.written();
     std::cout << rate << " Hz, " << (slots.empty() ? speakers.size() : slots.size()) << " channels, " << frames
               << " frames, presentation " << index << ',';

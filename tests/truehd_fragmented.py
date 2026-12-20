@@ -193,11 +193,24 @@ class FragmentedTruehd(unittest.TestCase):
                     excerpt = self.run_tool(command, init + payload, '--start-sample', '520', '--frames', '200')
                     self.assertEqual(excerpt, audible(raw, [14, (73, 259)], stride))
                     self.assertEqual(self.run_tool(command, init + payload, '--frames', '534'), bytes(534 * stride))
-        # Only the last edit after a leading empty edit can be open-ended.
+        # Only a final media edit following an empty edit can be open-ended.
         for bad in (edit_list((73, 0)), edit_list((-1, 1001), (73, 0), (200, 40)),
                     edit_list((-1, 1001), (-1, 0))):
             invalid = initialization(mp4((self.units, 48000, None, 1001), movie_clock=90000, elst=bad))
             self.run_tool(self.decode, invalid + payload, '--frames', '1', valid=False)
+
+    def test_interleaved_empty_edits(self):
+        # At 72 kHz, ticks 61, 62, 63 and 123 end at frames 41, 42, 42
+        # and 82. The open-ended replay runs to the actual 353-frame end.
+        payload = sidx(self.parts) + b''.join(self.parts)
+        for version in (0, 1):
+            for last, spans in [([(77, 0)], [(110, 151), 1, (77, 353)]),
+                                ([(311, 60), (-1, 9)], [(110, 151), 1, (311, 351), 6])]:
+                edits = edit_list((110, 61), (-1, 1), (-1, 1), *last, version=version)
+                init = initialization(mp4((self.units, 48000, None, 0), movie_clock=72000, elst=edits))
+                for command, stride in ((self.decode, 9), (self.render, FRAME_BYTES_51)):
+                    raw = self.slots if command == self.decode else self.run_tool(command, self.raw)
+                    self.assertEqual(self.run_tool(command, init + payload), audible(raw, spans, stride))
 
     def test_variable_index_numbers(self):
         for widths in [(2, 4, 3), (3, 1, 2), (4, 3, 1)]:

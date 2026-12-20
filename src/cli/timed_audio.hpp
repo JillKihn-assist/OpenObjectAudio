@@ -17,6 +17,8 @@ struct PacketCodec;
 struct AudioSlice {
     unsigned frames;
     bool keep;
+    // Empty edits play before this run, without consuming coded frames.
+    std::uint64_t silence_before{};
 };
 
 // TS 102 114 E.2. The first coded asset describes the sample entry
@@ -42,9 +44,6 @@ class TimedAudioInput {
     unsigned stream_index() const;
     unsigned sample_rate() const;
     unsigned container_sample_rate() const;
-    // Silent output frames that a leading MP4 empty edit places before the
-    // first media sample. Only TrueHD tracks accept such an edit.
-    std::int64_t leading_silence() const;
     bool matroska() const;
     std::pair<int, int> time_base() const;
 

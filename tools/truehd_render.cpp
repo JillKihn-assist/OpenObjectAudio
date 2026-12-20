@@ -119,6 +119,7 @@ std::unique_ptr<Worker> copy_worker(const Worker& from) {
 bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRenderer> renderer, const Options& options) {
     std::vector<std::uint8_t> packed;
     unsigned delay_remaining = 0;
+    auto channels = static_cast<unsigned>(options.config.target.size());
     auto worker = std::make_unique<Worker>();
     worker->renderer = std::move(renderer);
 #ifdef OOA_HAVE_SCENE_BINAURAL
@@ -136,17 +137,26 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
         }
         worker->ears = std::move(setup.renderer);
         delay_remaining = worker->ears->delay_samples();
-        input.delay(delay_remaining);
+        channels = 2;
     }
 #endif
+    input.output_format(channels * 4, delay_remaining);
     const auto failed = [](const TruehdRenderResult& result) {
         std::cerr << "TrueHD AU at byte " << result.byte_offset << ": " << result.error;
         std::cerr << '\n';
         return false;
     };
+    const auto fill = [&](unsigned count) {
+        packed.assign(static_cast<std::size_t>(count) * channels * 4, 0);
+        if (std::fwrite(packed.data(), 1, packed.size(), output) != packed.size()) {
+            std::cerr << "PCM write error\n";
+            return false;
+        }
+        return true;
+    };
     // Resolve the user range on the delay-compensated output clock. Even a
     // slice starting mid-stream needs the preceding samples in the filters.
-    const auto write = [&](const auto& planes, unsigned channels, unsigned frames) {
+    const auto write = [&](const auto& planes, unsigned frames) {
         const auto delay = std::min(frames, delay_remaining);
         delay_remaining -= delay;
         return input.select(frames - delay, [&](unsigned first, unsigned count) {
@@ -164,14 +174,7 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
                 return false;
             }
             return true;
-        }, [&](unsigned count) {
-            packed.assign(static_cast<std::size_t>(count) * channels * 4, 0);
-            if (std::fwrite(packed.data(), 1, packed.size(), output) != packed.size()) {
-                std::cerr << "PCM write error\n";
-                return false;
-            }
-            return true;
-        });
+        }, fill);
     };
     const auto consume = [&](const TruehdRenderResult& block) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
@@ -182,10 +185,10 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
                 std::cerr << "Binaural rendering failed at byte " << block.byte_offset << '\n';
                 return false;
             }
-            return write(result.audio->planes, 2, block.frames);
+            return write(result.audio->planes, block.frames);
         }
 #endif
-        return write(block.planes, block.channels, block.frames);
+        return write(block.planes, block.frames);
     };
     // Headphone filters trail their input. Each pass of an MP4 edit replay
     // ends with that tail.
@@ -198,12 +201,13 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
                 std::cerr << "Binaural flush failed\n";
                 return false;
             }
-            return write(tail.audio->planes, 2, delay);
+            return write(tail.audio->planes, delay);
         }
 #endif
         return true;
     };
     if (!truehd_blocks(input, worker, copy_worker, consume, failed, drain)) return false;
+    if (!input.finish_silence(fill)) return false;
     const auto written = input.written();
     std::cout << "48000 Hz, " << options.target << ", " << written << " frames, " << options.profile;
 #ifdef OOA_HAVE_SCENE_BINAURAL

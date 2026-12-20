@@ -97,20 +97,26 @@ Options parse(int argc, char** argv) {
 class Track {
     std::ifstream input_;
     Index index_;
+    // A silent run occupies output frames without a coded frame address.
+    static constexpr u64 silence = UINT64_MAX;
     struct Run { u64 first, coded; };
     std::vector<Run> runs_;
     std::vector<std::uint8_t> bytes_;
-    u64 frames_{}, silence_{};
+    u64 frames_{};
     unsigned au_frames_{}, delay_{};
     std::optional<std::int64_t> pts_;
     std::pair<int, int> time_base_{};
 #ifdef OOA_TRUEHD_CONTAINERS
     std::optional<cli::PacketSeekSource> packets_;
 
+    void add_silence(u64 frames) {
+        if (!frames) return;
+        runs_.push_back({frames_, silence});
+        frames_ += frames;
+    }
+
     void map_packets(TruehdContainer& demux) {
         packets_.emplace(input_, demux.matroska());
-        // A leading empty edit plays as silence. Media frames follow it.
-        silence_ = frames_ = static_cast<u64>(demux.leading_silence());
         const auto starts = demux.replay_starts();
         for (;;) {
             const auto packet = demux.next();
@@ -128,11 +134,15 @@ class Track {
         // MP4 edits that repeat media or go back to it map later output
         // frames to earlier coded frames. Reads restore the nearest index
         // checkpoint as for any other start.
-        const auto end = index_.decoded_frames();
+        const auto end = static_cast<std::int64_t>(index_.decoded_frames());
         for (const auto start : starts) {
-            demux.replay(start, static_cast<std::int64_t>(end), 0);
-            take(demux, static_cast<u64>(start), end);
+            // A replay wholly inside the final AU's encoder padding has
+            // no coded output. The following empty edits still count.
+            const auto first = std::min(start, end);
+            demux.replay(first, end, 0);
+            take(demux, static_cast<u64>(first), static_cast<u64>(end));
         }
+        add_silence(demux.remaining_silence());
     }
 
     void take(TruehdContainer& demux, u64 coded, u64 end) {
@@ -140,7 +150,9 @@ class Track {
             const auto n = std::min<u64>(UINT32_MAX, end - coded);
             const auto run = demux.take(static_cast<unsigned>(n));
             if (run.keep) {
-                if (runs_.empty() || coded - frames_ != runs_.back().coded - runs_.back().first)
+                add_silence(run.silence_before);
+                if (runs_.empty() || runs_.back().coded == silence ||
+                    coded != runs_.back().coded + (frames_ - runs_.back().first))
                     runs_.push_back({frames_, coded});
                 frames_ += run.frames;
             }
@@ -196,19 +208,7 @@ public:
         if (!count || start >= frames_ || count > frames_ - start)
             throw std::out_of_range("range_out_of_bounds");
         const auto stride = index_.channels() * 4;
-        if (count > UINT64_MAX / stride) throw std::overflow_error("PCM range exceeds byte clock");
-        if (start < silence_) {
-            const auto n = std::min(count, silence_ - start);
-            bytes_.assign(static_cast<std::size_t>(std::min<u64>(n, 1u << 16)) * stride, 0);
-            for (auto left = n * stride; left;) {
-                const auto size = static_cast<std::size_t>(std::min<u64>(left, bytes_.size()));
-                if (std::fwrite(bytes_.data(), 1, size, out) != size) throw std::runtime_error("PCM write failed");
-                left -= size;
-            }
-            start += n;
-            count -= n;
-            if (!count) return {};
-        }
+        if (count > static_cast<u64>(INT64_MAX) / stride) throw std::overflow_error("PCM range exceeds byte clock");
         const auto locate = [&](u64 at) {
             return std::prev(std::upper_bound(runs_.begin(), runs_.end(), at,
                 [](u64 frame, const Run& r) { return frame < r.first; }));
@@ -217,6 +217,19 @@ public:
         const auto final = locate(start + count - 1);
         Index::Cost total{};
         while (run <= final) {
+            if (run->coded == silence) {
+                const auto n = run == final ? count : std::next(run)->first - start;
+                bytes_.assign(static_cast<std::size_t>(std::min<u64>(n, 1u << 16)) * stride, 0);
+                for (auto left = n * stride; left;) {
+                    const auto size = static_cast<std::size_t>(std::min<u64>(left, bytes_.size()));
+                    if (std::fwrite(bytes_.data(), 1, size, out) != size) throw std::runtime_error("PCM write failed");
+                    left -= size;
+                }
+                start += n;
+                count -= n;
+                ++run;
+                continue;
+            }
             auto position = run->coded + (start - run->first);
             auto last = run;
             // The AU containing the last audible sample is already decoded.
@@ -225,7 +238,8 @@ public:
                 const auto next = std::next(last);
                 const auto past = last->coded + (next->first - last->first);
                 // A replayed MP4 edit goes back to earlier coded frames.
-                if (next->coded < past || index_.checkpoint_frame(next->coded) >= past + delay_ + au_frames_) break;
+                if (next->coded == silence || next->coded < past ||
+                    index_.checkpoint_frame(next->coded) >= past + delay_ + au_frames_) break;
                 last = next;
             }
             const auto until = last == final ? start + count : std::next(last)->first;

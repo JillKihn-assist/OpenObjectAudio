@@ -173,6 +173,36 @@ class ContainerSeekTests(SeekCase):
         self.assertEqual(stats['frames'], gap + 3)
         self.assertEqual(pcm, bytes(3 * 24) + self.references[1][0][80 * 24:81 * 24])
         self.invoke(data, f'0 {gap}', '--target', '5.1', reject=True)
+        wide = edit_list((80, 3), (-1, gap), (82, 2), (-1, gap), version=1)
+        data = mp4((self.units, 48000, None, 0), elst=wide)
+        pcm, stats = self.invoke(data, f'{2 * gap + 4} 1\n{gap + 2} 4\n2 2', '--target', '5.1')
+        self.assertEqual(stats['frames'], 2 * gap + 5)
+        self.assertEqual(pcm, audible(self.references[1][0], [2, (82, 84), 1, (82, 83), 1], 24))
+
+    def test_interleaved_empty_edits(self):
+        # A replay begins and ends with an AU whose last seven samples
+        # are encoder padding. Random reads span both media and silence.
+        edits = edit_list((-1, 2), (-1, 3), (300, 60), (-1, 5), (40, 60), (-1, 2),
+                          (300, 60), (-1, 7), version=1)
+        movie = mp4((self.units, 48000, None, 199), elst=edits)
+        parts = [fragment(i + 1, (1, 120 * i, self.units[3*i:3*i+3])) for i in range(3)]
+        spans = [5, (300, 353), 5, (40, 100), 2, (300, 353), 7]
+        for data in (movie, initialization(movie) + b''.join(parts)):
+            self.check(data, spans, [(184, 1), (56, 9), (3, 180), (123, 3), (0, 185), (56, 9)])
+            pcm, stats = self.invoke(data, '178 7\n58 5\n123 2', '--target', '5.1')
+            self.assertEqual((pcm, stats['frames'], stats['bytes_read']), (bytes(14 * 24), 185, 0))
+            self.invoke(data, '184 2', '--target', '5.1', reject=True)
+        clipped = edit_list((347, 13), (-1, 7), (356, 2), (-1, 3), (40, 6), (-1, 5))
+        movie = mp4((self.units, 48000, None, 36), elst=clipped)
+        self.check(movie, [(347, 353), 10, (40, 46), 5], [(25, 2), (0, 27), (4, 14)])
+
+    def test_fractional_media_end_with_silence(self):
+        valid = edit_list((657, 18), (-1, 15))
+        movie = mp4((self.units, 90000, None, 33), movie_clock=90000, elst=valid)
+        self.check(movie, [(351, 353), 8], [(9, 1), (1, 3), (0, 10)])
+        invalid = edit_list((-1, 2), (660, 17))
+        movie = mp4((self.units, 90000, None, 19), movie_clock=90000, elst=invalid)
+        self.invoke(movie, '0 1', '--target', '5.1', reject=True)
 
     def test_leading_empty_edit(self):
         # 100 ticks at 44.1 kHz place media sample 72 at output frame 109.

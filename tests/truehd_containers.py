@@ -11,6 +11,7 @@ import unittest
 from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, words
 from truehd_eight import pcm, surround
 from truehd_fourth import THREE, evolution, fourth, minor
+from truehd_matrix import rate_vector
 from truehd_pcm import AU_FRAMES
 from truehd_render import FRAME_BYTES_51, RAMP_64, RenderCase, points, timeline
 
@@ -362,13 +363,15 @@ class ContainerTests(RenderCase):
 
     def test_mp4_unsupported_edits(self):
         cases = {
-            'later empty edit': edit_list((0, 40), (-1, 40), version=1),
-            'second empty edit': edit_list((-1, 40), (-1, 40), (0, 40)),
             'empty edit alone': edit_list((-1, 40)),
+            'only empty edits': edit_list((-1, 40), (-1, 40)),
             'zero empty edit': edit_list((-1, 0), (0, 40), version=1),
+            'zero trailing empty edit': edit_list((0, 40), (-1, 0)),
+            'movie clock overflow': edit_list((0, 40), (-1, (1 << 63) - 41), (-1, 1), version=1),
             # Only a fragmented movie can leave its last edit open-ended.
             'open edit': edit_list((-1, 40), (0, 0)),
             'non-unit empty edit': full('elst', words(2, 40, 0xffffffff, 65537, 40, 0, 65536)),
+            'trailing dwell': full('elst', words(2, 40, 0, 65536, 40, 0xffffffff, 0)),
             'negative start': edit_list((0, 40), (-2, 40)),
             'zero duration': edit_list((0, 80), (150, 0)),
             'non-unit rate': full('elst', words(2, 40, 0, 65536, 40, 150, 65537)),
@@ -466,6 +469,70 @@ class ContainerTests(RenderCase):
         data = mp4((self.aus, 48000, None, 0), elst=edit_list((-1, gap), (80, 3), version=1))
         self.check(data, [2], '--frames', '2')
         self.check(data, [1, (80, 81)], '--start-sample', str(gap - 1), '--frames', '2')
+        edits = edit_list((80, 3), (-1, gap), (-1, 2), (82, 2), (-1, gap), version=1)
+        data = mp4((self.aus, 48000, None, 0), elst=edits)
+        self.check(data, [(82, 83), 3], '--start-sample', '2', '--frames', '4')
+        self.check(data, [2, (82, 84), 1], '--start-sample', str(gap + 3), '--frames', '5')
+        self.check(data, [1], '--start-sample', str(2 * gap + 6))
+        self.check(data, None, '--start-sample', str(2 * gap + 7))
+        self.check(data, [65537, (82, 84)], '--start-sample', str(gap + 5 - 65537), '--frames', '65539')
+
+    def test_mp4_empty_edits_at_fractional_media_end(self):
+        # The 90 kHz media interval [582, 600) starts at 310.4 and ends
+        # at sample 320. Its movie clock requests ten frames. The track
+        # can supply nine. [585, 602) is two ticks beyond that same end.
+        for units, start, first, end in [(self.aus[:8], 582, 311, 320), (self.aus, 657, 351, 353)]:
+            with self.subTest(start=start):
+                cuts = edit_list((start, 18), (-1, 15))
+                data = mp4((units, 90000, None, 33), movie_clock=90000, elst=cuts)
+                self.check(data, [(first, end), 8])
+                self.check(data, [(end - 1, end), 2], '--start-sample', str(end - first - 1), '--frames', '3')
+                cuts = edit_list((-1, 2), (start + 3, 17), version=1)
+                data = mp4((units, 90000, None, 19), movie_clock=90000, elst=cuts)
+                self.check(data, None, '--frames', '1')
+
+    def test_mp4_empty_edit_ranges_after_padding(self):
+        edits = edit_list((-1, 2), (355, 2), (-1, 3), (40, 6), (-1, 5))
+        data = mp4((self.aus, 48000, None, 18), elst=edits)
+        self.check(data, [3], '--start-sample', '2', '--frames', '3')
+        self.check(data, [1, (40, 46), 1], '--start-sample', '4', '--frames', '8')
+        self.check(data, [3], '--start-sample', '13')
+        self.check(data, None, '--start-sample', '16')
+
+    def test_mp4_interleaved_empty_edits(self):
+        # At 72 kHz the first media edit covers two output frames even
+        # though its track-clock interval contains only sample 39. The
+        # next two single-tick gaps occupy zero and one frame. The tail
+        # loses seven encoder padding samples before the replay starts.
+        edits = [(72, 2), (-1, 1), (-1, 1), (77, 7), (-1, 8), (645, 24),
+                 (-1, 7), (72, 9), (-1, 4), (-1, 1)]
+        spans = [(39, 41), 1, (42, 47), 5, (344, 353), 5, (39, 45), 3]
+        for version in (0, 1):
+            data = mp4((self.aus, 90000, None, 64), movie_clock=72000, elst=edit_list(*edits, version=version))
+            self.check(data, spans)
+            self.check(data, [(351, 353), 5, (39, 41)], '--start-sample', '20', '--frames', '9')
+            self.check(data, [(44, 45), 3], '--start-sample', '32')
+            self.check(data, None, '--start-sample', '32', '--frames', '5')
+
+        # Adjacent samples inside one AU must stay separated by the gap.
+        cuts = edit_list((80, 6), (-1, 4), (86, 5), (-1, 7))
+        self.check(mp4((self.aus, 48000, None, 22), elst=cuts), [(80, 86), 4, (86, 91), 7])
+
+        # A media edit entirely inside the codec padding contributes no
+        # samples. Both surrounding empty edits still play once.
+        cuts = edit_list((347, 13), (-1, 7), (356, 2), (-1, 3), (40, 6), (-1, 5))
+        self.check(mp4((self.aus, 48000, None, 36), elst=cuts), [(347, 353), 10, (40, 46), 5])
+
+    def test_mp4_192khz_empty_edits(self):
+        # Each source sample has a distinct predictor value. At 192 kHz,
+        # movie ticks 5, 6, 7, 11 and 12 end on frames 14, 16, 19, 30, 32.
+        # Only the first sample of the second AU survives the terminator.
+        raw, samples = rate_vector(2, 160)
+        edits = edit_list((151, 5), (-1, 1), (-1, 1), (20, 4), (-1, 1))
+        data = mp4((access_units(raw), 192000, None, 12), movie_clock=72000, elst=edits,
+                   rate=192000, channels=6)
+        expected = audible(pcm(samples), [(151, 161), 5, (20, 31), 2], 18)
+        self.check_tool(data, [self.decoder, '--presentation', '1'], expected)
 
     def test_mp4_leading_empty_edit_rounding(self):
         # Separately, 108 124/147 and 272 16/147 frames round up to 382.
@@ -524,6 +591,11 @@ class ContainerTests(RenderCase):
                         ears[90*8:100*8] + ears[200*8:250*8] + ears[40*8:60*8])
         back = mp4((self.aus, 48000, None, 113), elst=edit_list((300, 53), (40, 60)))
         self.check_tool(back, command, ears[300*8:] + ears[40*8:100*8])
+        edits = edit_list((300, 60), (-1, 5), (40, 60), (-1, 2), (300, 60), (-1, 7))
+        data = mp4((self.aus, 48000, None, 194), elst=edits)
+        expected = audible(ears, [(300, 353), 5, (40, 100), 2, (300, 353), 7], 8)
+        self.check_tool(data, command, expected)
+        self.check_tool(data, [*command, '--start-sample', '172', '--frames', '8'], expected[172*8:])
 
     def test_invalid_tail_does_not_publish_a_prefix(self):
         units = self.aus

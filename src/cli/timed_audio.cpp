@@ -139,15 +139,21 @@ struct FragmentRun {
 using cli::Window;
 using cli::edit_window;
 
+struct MediaEdit {
+    Window media;
+    // Cumulative across replay passes. A clipped media edit can yield
+    // fewer samples than its container duration, including none at all.
+    std::uint64_t silence_before{};
+};
+
 struct Timeline {
     // Media windows of the current pass, in output order and increasing.
-    std::deque<Window> windows{{0, INT64_MAX}};
+    std::deque<MediaEdit> windows{{{0, INT64_MAX}}};
     // Later passes. Each starts before the previous window ends, so its
     // first sample must be decoded again from an earlier worker state.
-    std::deque<std::vector<Window>> replays{};
+    std::deque<std::vector<MediaEdit>> replays{};
     std::int64_t minimum_frames{};
-    // Output frames of a leading empty edit, before the first media sample.
-    std::int64_t silence{};
+    std::uint64_t silence{};
     std::optional<std::deque<FragmentRun>> fragment_runs{};
 };
 
@@ -437,9 +443,8 @@ void check_dts_clock(Box track, const TrackClock& clock) {
 }
 
 // media_time uses the track timescale, segment_duration the movie timescale.
-// truehd_edits admits one leading media_time -1 edit, played as silence, and
-// media edits that repeat or precede earlier ones. Each such edit starts a
-// replay pass. Within an edit, samples always play forward at unit rate.
+// TrueHD admits empty edits and media edits that repeat or precede earlier
+// ones. Within an edit, samples always play forward at unit rate.
 Timeline movie_timeline(const std::filesystem::path& path, const AVStream& stream, const TrackClock& audio_clock,
                         bool truehd_edits) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -483,29 +488,31 @@ Timeline movie_timeline(const std::filesystem::path& path, const AVStream& strea
     const auto media = stream.time_base;
     const auto empty = ~std::uint64_t{} >> (64 - 8 * width); // media_time -1
     std::uint64_t earliest_start = 0;
-    // Movie ticks before the next edit, once a leading empty edit has
-    // anchored the output to the movie clock.
+    // Even media before the first empty edit contributes to the fractional
+    // movie clock. Media-only lists retain their original track-clock cuts.
     std::optional<std::uint64_t> elapsed;
+    if (truehd_edits) {
+        for (auto row = *list; row.begin < row.end; row.begin += stride) {
+            if (row.field(width, width) == empty) {
+                elapsed = 0;
+                break;
+            }
+        }
+    }
     for (std::uint64_t i = 0; i < count; ++i, list->begin += stride) {
         const auto duration = list->field(0, width);
         const auto start = list->field(width, width);
         const auto speed = list->field(2 * width, 4);
         // delay_moov writes a zero-length placeholder before the first moof.
         if (extensions && count == 1 && !duration && !start && speed == 65536) return timeline;
-        if (truehd_edits && i == 0 && count > 1 && start == empty && duration && duration <= INT64_MAX &&
-            speed == 65536) {
-            timeline.silence = av_rescale_rnd(static_cast<std::int64_t>(duration), audio_clock.pcm.den,
-                                              static_cast<std::int64_t>(clock), AV_ROUND_UP);
-            if (timeline.silence < 0) throw std::runtime_error("MP4 empty edit exceeds PCM sample clock");
-            timeline.windows.clear();
-            elapsed = duration;
-            continue;
-        }
+        if (i == 0) timeline.windows.clear();
+        const bool silent = elapsed && start == empty;
         // A fragmented movie cannot state the length of media that follows
         // in later fragments. Its last edit may then run to the track end.
-        const bool open = elapsed && extensions && i + 1 == count && !duration;
-        if ((!duration && !open) || duration > INT64_MAX || (start >> (width * 8 - 1)) || speed != 65536)
-            throw std::runtime_error("expected a positive-duration, unit-rate MP4 media edit");
+        const bool open = elapsed && !silent && extensions && i + 1 == count && !duration;
+        if ((!duration && !open) || duration > INT64_MAX || (!silent && (start >> (width * 8 - 1))) || speed != 65536)
+            throw std::runtime_error(silent ? "expected a positive-duration, unit-rate MP4 empty edit" :
+                                              "expected a positive-duration, unit-rate MP4 media edit");
         if (!truehd_edits && start < earliest_start)
             throw std::runtime_error("overlapping or out-of-order MP4 media edits");
         if (!truehd_edits && i + 1 < count) {
@@ -524,27 +531,37 @@ Timeline movie_timeline(const std::filesystem::path& path, const AVStream& strea
             if (first < 0 || first == INT64_MAX) throw std::runtime_error("MP4 edit exceeds PCM sample clock");
             window = {first, INT64_MAX};
             minimum = first + 1;
-        } else if (elapsed) {
-            const auto placed = cli::movie_window(start, *elapsed, duration, media, clock, audio_clock.pcm);
-            *elapsed += duration;
-            window = placed.media;
-            minimum = placed.minimum_frames;
         } else {
+            std::int64_t frames{};
+            if (elapsed) {
+                frames = cli::movie_frames(*elapsed, duration, clock, audio_clock.pcm);
+                *elapsed += duration;
+                if (silent) {
+                    timeline.silence += static_cast<std::uint64_t>(frames);
+                    continue;
+                }
+            }
+            // The movie clock determines how many frames to request.
+            // Validate the source interval independently of that rounding.
             window = edit_window(start, duration, media, clock, audio_clock.pcm, &minimum);
+            if (elapsed) {
+                if (frames > INT64_MAX - window.begin) throw std::runtime_error("MP4 edit exceeds PCM sample clock");
+                window.end = window.begin + frames;
+            }
         }
         timeline.minimum_frames = std::max(timeline.minimum_frames, minimum);
-        if (i == 0) timeline.windows.clear();
         if (window.begin < window.end) {
             // A window that starts before the previous one ends (a repeat,
             // an earlier edit, or movie rounding that gives an edit one more
             // frame than its media span) needs a second decode, not a cut.
-            if (timeline.replays.empty() && (timeline.windows.empty() || window.begin >= timeline.windows.back().end)) {
-                timeline.windows.push_back(window);
+            if (timeline.replays.empty() &&
+                (timeline.windows.empty() || window.begin >= timeline.windows.back().media.end)) {
+                timeline.windows.push_back({window, timeline.silence});
             } else {
                 if (!truehd_edits) throw std::runtime_error("overlapping or out-of-order MP4 media edits");
-                if (timeline.replays.empty() || window.begin < timeline.replays.back().back().end)
+                if (timeline.replays.empty() || window.begin < timeline.replays.back().back().media.end)
                     timeline.replays.emplace_back();
-                timeline.replays.back().push_back(window);
+                timeline.replays.back().push_back({window, timeline.silence});
             }
         }
     }
@@ -636,8 +653,10 @@ struct cli::TimedAudioInput::State {
     struct Run {
         std::int64_t frames;
         bool keep;
+        std::uint64_t silence_before;
     };
     std::deque<Run> pending;
+    std::uint64_t silence_taken{};
     // A plain MP4 track duration can end inside the last packet, which
     // then plays only up to this sample.
     std::int64_t audible_end{INT64_MAX};
@@ -674,14 +693,15 @@ struct cli::TimedAudioInput::State {
         } else {
             // Quantize the track delay once, on the selected presentation's
             // PCM clock. initial_padding is already rounded to the track rate.
-            timeline.windows.front().begin = av_rescale(input.codec_delay_ns(), audio_clock.pcm.den, 1'000'000'000);
+            timeline.windows.front().media.begin = av_rescale(input.codec_delay_ns(), audio_clock.pcm.den, 1'000'000'000);
         }
     }
 
-    void append(std::int64_t count, bool keep) {
+    void append(std::int64_t count, bool keep, std::uint64_t silence_before = 0) {
         if (!count) return;
-        if (!pending.empty() && pending.back().keep == keep) pending.back().frames += count;
-        else pending.push_back({count, keep});
+        if (!pending.empty() && pending.back().keep == keep && pending.back().silence_before == silence_before)
+            pending.back().frames += count;
+        else pending.push_back({count, keep, silence_before});
     }
 
     bool check_block_clock(const AVPacket& block) {
@@ -765,13 +785,13 @@ struct cli::TimedAudioInput::State {
     // [first, last) stay hidden. Returns the end of the last kept run.
     std::int64_t cover(std::int64_t cursor, std::int64_t first, std::int64_t last) {
         auto& windows = timeline.windows;
-        while (!windows.empty() && windows.front().begin < last) {
-            const auto window = windows.front();
+        while (!windows.empty() && windows.front().media.begin < last) {
+            const auto& [window, silence] = windows.front();
             const auto begin = std::max(first, window.begin);
             const auto end = std::min(last, window.end);
             if (begin < end) {
                 append(begin - cursor, false);
-                append(end - begin, true);
+                append(end - begin, true, silence);
                 cursor = end;
             }
             if (window.end > last) break;
@@ -838,6 +858,14 @@ std::optional<std::int64_t> TruehdContainer::segment_pts() const {
     return state_->segment ? state_->segment->pts : std::nullopt;
 }
 
+std::uint64_t TruehdContainer::leading_silence() const {
+    return state_->timeline.windows.front().silence_before;
+}
+
+std::uint64_t TruehdContainer::remaining_silence() const {
+    return state_->timeline.silence - state_->silence_taken;
+}
+
 namespace cli {
 TimedAudioInput::TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
                                  PacketCodec codec, const ResolveClock& resolve)
@@ -857,10 +885,6 @@ unsigned TimedAudioInput::sample_rate() const {
 
 unsigned TimedAudioInput::container_sample_rate() const {
     return static_cast<unsigned>(state_->input.stream().codecpar->sample_rate);
-}
-
-std::int64_t TimedAudioInput::leading_silence() const {
-    return state_->timeline.silence;
 }
 
 bool TimedAudioInput::matroska() const {
@@ -890,7 +914,7 @@ std::int64_t TimedAudioInput::media_position() const {
 
 std::vector<std::int64_t> TimedAudioInput::replay_starts() const {
     std::vector<std::int64_t> starts;
-    for (const auto& pass : state_->timeline.replays) starts.push_back(pass.front().begin);
+    for (const auto& pass : state_->timeline.replays) starts.push_back(pass.front().media.begin);
     return starts;
 }
 
@@ -920,8 +944,12 @@ AudioSlice TimedAudioInput::take(unsigned frames) {
     auto& run = pending.front();
     const auto count = static_cast<unsigned>(std::min<std::int64_t>(frames, run.frames));
     const auto keep = run.keep;
+    // Only a delivered sample consumes its preceding silence. Queued
+    // encoder padding may disappear when a worker finishes or replays.
+    const auto silence = keep ? run.silence_before - state_->silence_taken : 0;
+    state_->silence_taken += silence;
     run.frames -= count;
     if (!run.frames) pending.pop_front();
-    return {count, keep};
+    return {count, keep, silence};
 }
 } // namespace cli

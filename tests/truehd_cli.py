@@ -2,6 +2,7 @@
 """TrueHD file CLI: selected programme, inspect clock and paired WAVE/JSONL exports."""
 import json
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import sys
@@ -117,6 +118,66 @@ class TruehdCliTests(RenderCase):
         segment, = [row for row in rows if row['type'] == 'segment']
         self.assertEqual(segment['leading_silence'], 0)
 
+    def test_empty_edits_and_replay(self):
+        edits = edit_list((-1, 1), (-1, 2), (300, 60), (-1, 5), (40, 60), (-1, 7))
+        movie = self.source('gaps.mp4', mp4((self.units, 48000, None, 135), elst=edits))
+        spans = [3, (300, 353), 5, (40, 100), 7]
+        rows = self.invoke('render', movie, '--target', '5.1')
+        self.check_wave(rows, 6, audible(self.render(self.raw), spans, FRAME_BYTES_51))
+        segment, = [row for row in rows if row['type'] == 'segment']
+        self.assertEqual(segment['leading_silence'], 3)
+        self.assertEqual((rows[-1]['exported_leading_silence'], rows[-1]['exported_edit_silence']), (3, 15))
+        slots = b''.join(struct.pack('<3f', 64/512, -96/512, (32 + i//40)/512) for i in range(353))
+        rows = self.invoke('decode', movie, '--scene', '--overwrite')
+        self.check_wave(rows, 3, audible(slots, spans, 12))
+        self.assertEqual(self.invoke('inspect', movie)[-1]['frames'], len(self.units))
+
+    def test_exported_silence_after_codec_padding(self):
+        # The first media edit falls entirely in the encoder padding.
+        # In the speaker mix samples 40..45 are themselves zero, yet they
+        # are valid media and end the prefix of empty edits.
+        cases = [([(-1, 2), (355, 2), (-1, 3), (40, 6), (-1, 5)], [5, (40, 46), 5], 2, 5, 10),
+                 ([(355, 2), (-1, 5)], [5], 0, 5, 5),
+                 ([(-1, 65537), (40, 6)], [65537, (40, 46)], 65537, 65537, 65537)]
+        slots = b''.join(struct.pack('<3f', 64/512, -96/512, (32 + i//40)/512) for i in range(353))
+        speakers = self.render(self.raw)
+        for edits, spans, nominal, leading, total in cases:
+            duration = sum(n for _, n in edits)
+            movie = self.source('padding.mp4', mp4((self.units, 48000, None, duration), elst=edit_list(*edits)))
+            for command, args, pcm, channels in [('decode', ('--scene',), slots, 3),
+                                                 ('render', ('--target', '5.1'), speakers, 6)]:
+                with self.subTest(edits=edits, command=command):
+                    rows = self.invoke(command, movie, *args, '--overwrite')
+                    self.check_wave(rows, channels, audible(pcm, spans, 4 * channels))
+                    self.assertEqual(rows[1]['leading_silence'], nominal)
+                    self.assertEqual((rows[-1]['exported_leading_silence'], rows[-1]['exported_edit_silence']),
+                                     (leading, total))
+            report = self.invoke('inspect', movie)
+            self.assertEqual(report[1]['leading_silence'], nominal)
+            self.assertEqual((report[-1]['exported_leading_silence'], report[-1]['exported_edit_silence']), (0, 0))
+
+    @unittest.skipUnless(hasattr(signal, 'SIGXFSZ'), 'requires a child process file size limit')
+    def test_split_empty_edits_exceed_byte_clock(self):
+        import resource
+
+        def bounded_output():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+
+        # Each individual gap fits in a signed file offset at 12 bytes
+        # per frame. Their sum does not. Writing even the first gap would
+        # terminate the process with SIGXFSZ instead of a normal rejection.
+        edits = edit_list((0, 2), (-1, 1 << 59), (5, 6), (-1, 1 << 59), version=1)
+        movie = self.source('wide.mp4', mp4((self.units, 48000, None, 0), elst=edits))
+        self.assertEqual(self.invoke('inspect', movie)[-1]['frames'], len(self.units))
+        self.wav.write_bytes(b'previous output')
+        call = subprocess.run([self.cli, 'decode', movie, '--scene', '--output', self.wav, '--overwrite'],
+                              capture_output=True, text=True, preexec_fn=bounded_output, timeout=5)
+        self.assertEqual(call.returncode, 1, call.stderr)
+        self.assertEqual(self.wav.read_bytes(), b'previous output')
+        self.assertFalse(self.sidecar.exists())
+
     def test_verify_delayed_final_mix(self):
         # Exercise the single-output sidecar with an authored 13-frame delay.
         delayed = self.source('delay.mp4', mp4((self.units, 48000, None, 366),
@@ -224,12 +285,13 @@ class TruehdCliTests(RenderCase):
     def test_binaural_replays(self):
         # The first replay resumes from the first AU and drains the filter.
         # Later passes revisit both the same offset and the short final AU.
-        spans = [9, (55, 90), (0, 353), (85, 116), (85, 100), (344, 353)]
-        edits = [(-1, spans[0]), *((a, b - a) for a, b in spans[1:])]
+        spans = [9, (55, 90), 5, (0, 353), 7, (85, 116), (85, 100), (344, 353), 11]
+        edits = [(-1, s) if isinstance(s, int) else (s[0], s[1] - s[0]) for s in spans]
         duration = sum(n for _, n in edits)
         source = self.source('replays.mp4', mp4((self.units, 48000, None, duration), elst=edit_list(*edits)))
         rows = self.invoke('render', source, '--target', 'binaural')
         self.check_wave(rows, 2, audible(self.render(self.raw, 'binaural'), spans, 8))
+        self.assertEqual((rows[-1]['exported_leading_silence'], rows[-1]['exported_edit_silence']), (9, 32))
 
     @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
     def test_binaural_discard_padding(self):

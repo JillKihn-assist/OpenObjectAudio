@@ -46,12 +46,7 @@ public:
 #ifdef OOA_TRUEHD_CONTAINERS
         if (range.stream || range.segment || TruehdContainer::recognizes(input)) {
             container_.emplace(path, range.stream, range.segment);
-            // Intersect the 64-bit empty edit with the requested range
-            // before splitting the selected silence into output blocks.
-            leading_ = static_cast<std::uint64_t>(container_->leading_silence());
-            const auto skipped = std::min(leading_, skip_);
-            skip_ -= skipped;
-            silence_ = std::min(leading_ - skipped, limit_.value_or(leading_));
+            leading_ = container_->leading_silence();
             starts_ = container_->replay_starts();
             if (!starts_.empty()) {
                 targets_ = starts_;
@@ -79,7 +74,7 @@ public:
     const TruehdContainer& container() const { return container_.value(); }
 #endif
 
-    // Silent output frames before the first decoded frame, ahead of the user range.
+    // Nominal empty-edit prefix before codec padding or user-range cuts.
     std::uint64_t leading_silence() const { return leading_; }
 
     std::optional<unsigned> stream_index() const {
@@ -108,8 +103,19 @@ public:
 #endif
     }
 
-    // Output frames by which the worker trails its input, from its first block.
-    void delay(unsigned frames) { delay_ = frames; }
+    // The byte range must fit a file offset even for a 64-bit empty edit.
+    void output_format(unsigned frame_bytes, unsigned delay = 0) {
+        max_frames_ = INT64_MAX / frame_bytes;
+        delay_ = delay;
+#ifdef OOA_TRUEHD_CONTAINERS
+        if (container_) {
+            // Even if every media sample were clipped, the empty edits
+            // alone can exceed the byte clock. Check their sum before I/O.
+            const auto total = container_->remaining_silence();
+            require_capacity(std::min(total - std::min(total, skip_), limit_.value_or(total)));
+        }
+#endif
+    }
 
     // After an empty next(): whether the worker reached the end of the track
     // and must finish. Otherwise the output is complete without it.
@@ -150,17 +156,9 @@ public:
         return std::span(chunk_).first(static_cast<std::size_t>(input_.gcount()));
     }
 
-    // write(first, count) exports decoded frames. fill(count) exports
-    // silence: a leading MP4 empty edit plays before the first decoded
-    // frame, on the same file-relative range.
+    // Empty edits and delay-compensated media share the user's output clock.
     template<class Write, class Fill>
     bool select(unsigned frames, Write write, Fill fill) {
-        while (silence_) {
-            const auto count = static_cast<unsigned>(std::min<std::uint64_t>(silence_, 1u << 16));
-            if (!fill(count)) return false;
-            silence_ -= count;
-            written_ += count;
-        }
         for (unsigned offset = 0; offset < frames;) {
             unsigned count = frames - offset;
 #ifdef OOA_TRUEHD_CONTAINERS
@@ -171,12 +169,26 @@ public:
                     offset += count;
                     continue;
                 }
+                if (run.silence_before && !silence(run.silence_before, fill)) return false;
             }
+#else
+            (void)fill;
 #endif
             if (!emit(count, [&](unsigned skip, unsigned n) { return write(offset + skip, n); })) return false;
             offset += count;
         }
         return true;
+    }
+
+    // After the final filter drain, all valid media has been delivered.
+    template<class Fill>
+    bool finish_silence(Fill fill) {
+#ifdef OOA_TRUEHD_CONTAINERS
+        return !container_ || silence(container_->remaining_silence(), fill);
+#else
+        (void)fill;
+        return true;
+#endif
     }
 
     std::uint64_t written() const {
@@ -300,20 +312,39 @@ public:
     }
 
 private:
+    void require_capacity(std::uint64_t frames) const {
+        if (frames > max_frames_ - written_) throw std::overflow_error("PCM range exceeds byte clock");
+    }
+
     // Apply the user range to count consecutive output frames.
-    template<class Out>
-    bool emit(unsigned count, Out out) {
-        const auto skip = static_cast<unsigned>(std::min<std::uint64_t>(skip_, count));
+    template<class Count, class Out>
+    bool emit(Count count, Out out) {
+        const auto skip = static_cast<Count>(std::min<std::uint64_t>(skip_, count));
         skip_ -= skip;
         auto n = count - skip;
-        if (limit_) n = static_cast<unsigned>(std::min<std::uint64_t>(*limit_ - written_, n));
+        if (limit_) n = static_cast<Count>(std::min<std::uint64_t>(*limit_ - written_, n));
+        require_capacity(n);
         if (n && !out(skip, n)) return false;
         written_ += n;
         return true;
     }
 
+    // Intersect before splitting into output blocks. A skipped edit takes
+    // constant time even when its duration exceeds the 32-bit sample clock.
+    template<class Fill>
+    bool silence(std::uint64_t count, Fill& fill) {
+        return emit(count, [&](std::uint64_t, std::uint64_t left) {
+            while (left) {
+                const auto n = static_cast<unsigned>(std::min<std::uint64_t>(left, 1u << 16));
+                if (!fill(n)) return false;
+                left -= n;
+            }
+            return true;
+        });
+    }
+
     std::ifstream& input_;
-    std::uint64_t skip_{}, written_{}, silence_{}, leading_{};
+    std::uint64_t skip_{}, written_{}, leading_{}, max_frames_{UINT64_MAX};
     unsigned delay_{};
     bool at_end_{};
     std::optional<std::uint64_t> limit_;
