@@ -147,6 +147,23 @@ class ContainerSeekTests(SeekCase):
                 self.check(data, spans, [(92, 1), (40, 7), (45, 15), (0, 93), (40, 7), (86, 7)])
                 self.invoke(data, '0 1\n92 2', '--target', '5.1', reject=True)
 
+    def test_replayed_mp4_edits(self):
+        # Output frames 110 to 169 read AUs 1 and 2 again after B. Reads
+        # cross both pass boundaries, in both directions.
+        u = self.units
+        parts = [fragment(i + 1, (1, 120 * i, u[3*i:3*i+3])) for i in range(3)]
+        cases = (((40, 60), (200, 50), (40, 60)), [(40, 100), (200, 250), (40, 100)],
+                 [(169, 1), (50, 70), (0, 170), (105, 20), (55, 60), (50, 70)]), \
+                (((300, 53), (40, 60)), [(300, 353), (40, 100)], [(112, 1), (45, 20), (0, 113), (52, 2)])
+        for edits, spans, ranges in cases:
+            extent = sum(duration for _, duration in edits)
+            movie = mp4((u, 48000, None, extent), elst=edit_list(*edits))
+            for fragmented, data in ((False, movie), (True, initialization(movie) + b''.join(parts))):
+                with self.subTest(edits=edits, fragmented=fragmented):
+                    self.check(data, spans, ranges)
+                    total = sum(b - a for a, b in spans)
+                    self.invoke(data, f'0 1\n{total - 1} 2', '--target', '5.1', reject=True)
+
     def test_leading_empty_edit(self):
         # 100 ticks at 44.1 kHz place media sample 72 at output frame 109.
         # The movie sum ends the output at 381, one frame before the sum of
