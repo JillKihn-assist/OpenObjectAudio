@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 
 namespace ooa::wasapi {
 
@@ -14,6 +15,7 @@ namespace ooa::wasapi {
 // carrier alone cannot distinguish the decoded speaker layouts.
 struct Content {
     std::uint32_t rate{}, mask{}, average_bytes_per_sec{};
+    std::string_view mat_version{}; // Requested WASAPI subformat. The inspected payload remains TrueHD.
 };
 
 // WAVEFORMATEXTENSIBLE_IEC61937, serialized independently of host packing.
@@ -27,6 +29,8 @@ inline std::array<std::uint8_t, 52> describe(const iec::Inspection& stream, Cont
     const auto channels = static_cast<unsigned>(std::popcount(content.mask));
     if (stream.source_channels && channels != stream.source_channels)
         throw std::invalid_argument("speaker count disagrees with the coded stream");
+    if (!content.mat_version.empty() && stream.format != truehd_mat)
+        throw std::invalid_argument("MAT versions apply only to TrueHD inputs");
     std::uint32_t subtype{};
     switch (stream.format) {
     case ac3: subtype = 0x92; break;
@@ -42,7 +46,13 @@ inline std::array<std::uint8_t, 52> describe(const iec::Inspection& stream, Cont
         subtype = 0x0b;
         break;
     case dts_uhd: throw std::invalid_argument("no verified WASAPI mapping for DTS-UHD multi-burst");
-    case truehd_mat: subtype = 0x0c; break; // Dolby MLP (MAT 1.0).
+    case truehd_mat:
+        if (channels > 8) throw std::invalid_argument("WASAPI TrueHD accepts up to eight programme channels");
+        if (content.mat_version.empty() || content.mat_version == "1.0") subtype = 0x0c;
+        else if (content.mat_version == "2.0") subtype = 0x10c;
+        else if (content.mat_version == "2.1") subtype = 0x30c;
+        else throw std::invalid_argument("expected a MAT version of 1.0, 2.0 or 2.1");
+        break;
     }
     std::array<std::uint8_t, 52> data{};
     const auto put = [&](unsigned offset, std::uint32_t value, unsigned width = 4) {

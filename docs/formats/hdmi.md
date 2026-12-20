@@ -1,6 +1,6 @@
 # HDMI 与 DisplayPort 载波检查
 
-`ooa_hdmi` 校验单个封装句柄生成的 [IEC 61937 文件](../TRANSPORT_API.md)。`--inspect` 与 `--wasapi-format` 在各平台均可离线运行，跳过设备查询。`--check` 先验文件，再按平台查询输出格式。设备配置、启动和音频输出均由宿主负责。所有报告保留 `"passthrough":"untested"`。
+`ooa_hdmi` 校验单个封装句柄生成的 [IEC 61937 文件](../TRANSPORT_API.md)。`--inspect`、`--edid` 与 `--wasapi-format` 在各平台均可离线运行，跳过设备查询。`--check` 先验文件，再按平台查询输出格式。设备配置、启动和音频输出均由宿主负责。所有报告保留 `"passthrough":"untested"`。
 
 ## 离线校验
 
@@ -20,11 +20,41 @@ build/ooa_hdmi --wasapi-format room.iec 48000 0x37
 
 `source_rate_hz` 和 `source_channels` 描述压缩节目的采样率与声道数。AC-3、单一独立子流的 E-AC-3 及无扩展的常规 DTS Core 可核对两项。DTS Core 使用 [ETSI TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的 AMODE 和 LFF。TrueHD、含多个子流的 E-AC-3 及 XCH、XXCH 只核对采样率。需要选择资产、解析扩展或全流数值不一致的字段为 `null`。
 
+## 接收端 EDID
+
+```sh
+build/ooa_hdmi --edid display.bin
+build/ooa_hdmi --edid display.bin room.iec
+```
+
+`display.bin` 是事先保存的二进制 E-EDID，包含 1.x 基块及全部扩展。工具校验扩展数量、每个 128 字节块的校验和以及 [CTA-861](https://shop.cta.tech/products/cta-861) 数据块边界，识别首个扩展起始处的 HDMI Forum 扩展数量覆盖块。解析范围为顶层 CTA 第 3 版扩展。DisplayID 内嵌块、ARC 及 eARC 能力交换另验。
+
+`ooa.edid.v1` 的 `edid.descriptors` 按原顺序保留 LPCM、AC-3、DTS Core、E-AC-3、DTS-HD 与 MAT 短音频描述符（SAD）。每条记录给出所在扩展序号、最大声道数、节目采样率和第三字节原值。Dolby 字段按 [edid-decode 的 SAD 和厂商音频块解析](https://android.googlesource.com/platform/external/edid-decode/+/046bb92ce0ef1c797068d211dea38e1f92500068/parse-cta-block.cpp) 解释。
+
+| 字段 | 含义 |
+| --- | --- |
+| `joc`、`joc_acmod28` | E-AC-3 SAD 第三字节的位 0 和位 1，分别表示 JOC 与带 ACMOD28 的 JOC。 |
+| `object_and_channel_pcm` | MAT SAD 第三字节的位 0，表示接收对象和声道 PCM。 |
+| `pcm_hash_required` | 声明 MAT PCM 后，第三字节的位 1 为 0 时需要哈希计算，为 1 时可省略。仅声明 TrueHD 时为 `null`。 |
+| `edid.dolby_mat_pcm_48khz_only` | Dolby 厂商音频块（扩展标签 `0x11`，OUI `00-D0-46`）声明仅接收 48 kHz MAT PCM 时为 `true`，此时 MAT 的 `truehd` 为 `false`。缺少该块时限制字段为 `null`。 |
+
+例如 `67 54 03` 表示一条最多八声道、48/96/192 kHz 的 MAT SAD，声明对象和声道 PCM，哈希可选。第三字节的两个标志与 Windows 的格式版本分开报告。接收端的 MAT PCM 限制以厂商音频块为准。
+
+提供 `INPUT.iec` 时，`sad_match` 使用同一条 SAD 的节目采样率和声道上限。例如 48 kHz TrueHD 使用 192 kHz 八通道载波，检查的是 48 kHz。结果为 `format_rate_channels`、`format_rate` 或 `format_only`，依次表示可核对到声道、采样率或仅格式。其余结果包括 `not_declared`、`rate_mismatch`、`channels_mismatch`、`mat_pcm_only`。缺少可解析的 CTA 扩展或输入为实验性 DTS-UHD 时返回 `unknown`。比对范围限于上述三个字段，码率、对象扩展、驱动及 HDMI 链路需独立确认。
+
 ## Windows 描述符与端点查询
 
 按[微软的 IEC 61937 格式定义](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions)，`--wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC]` 在 `ooa.wasapi.v1` 的 `requested.wave_format_hex` 中给出 52 字节的小端 `WAVEFORMATEXTENSIBLE_IEC61937`。前三个数字参数依次表示节目采样率、[扬声器掩码](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/channel-mask)和可选的每秒平均字节数（默认 0）。示例的 5.0 节目使用 `0x37`，载波为 192 kHz、双通道。掩码的置位数须与已知节目声道数相符，具体扬声器身份由宿主确认。码流中未确认的项目按请求值填写。
 
-格式子类型覆盖 AC-3、DTS Core、E-AC-3、DTS-HD 和 TrueHD（Dolby MLP，MAT 1.0）。对象扩展随载波保留。32 kHz 的 E-AC-3 对应 128 kHz 载波，允许离线封装，生成 HDMI 描述符时拒绝。X96 可请求 Core 时钟或其两倍。DTS-HD 的 [HBR 描述符](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/subformat-guids-for-compressed-audio-formats)仅为八通道 176.4 或 192 kHz 载波生成。双通道 Type IV 和 128 kHz 载波限离线检查。节目采样率须使每个周期对应整数个样本，候选值限于 [ETSI TS 102 114 表 7-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)，实际呈现由宿主选择。
+格式子类型覆盖 AC-3、DTS Core、E-AC-3、DTS-HD 和 TrueHD。对象扩展随载波保留。32 kHz 的 E-AC-3 对应 128 kHz 载波，允许离线封装，生成 HDMI 描述符时拒绝。X96 可请求 Core 时钟或其两倍。DTS-HD 的 [HBR 描述符](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/subformat-guids-for-compressed-audio-formats)仅为八通道 176.4 或 192 kHz 载波生成。双通道 Type IV 和 128 kHz 载波限离线检查。节目采样率须使每个周期对应整数个样本，候选值限于 [ETSI TS 102 114 表 7-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)，实际呈现由宿主选择。
+
+TrueHD 输入的 `--wasapi-format` 和 Windows `--check` 接受末尾参数 `--mat-version 1.0|2.0|2.1`。默认 1.0，节目掩码最多八个声道。按[微软的 TrueHD 示例](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions#dolby-truehd-mat)，三个独立的 WASAPI 子类型 GUID 的首字段分别为 `0000000c`、`0000010c` 和 `0000030c`。每个版本需单独查询。示例为 96 kHz 7.1 节目生成候选描述符。
+
+```sh
+build/ooa_hdmi --wasapi-format truehd.iec 96000 0x63f --mat-version 2.0
+```
+
+`requested.mat_version` 只标记请求的驱动描述符。`input.format` 始终为 `truehd`，原始 IEC 文件保持原样。[IEC 61937-9](https://webstore.iec.ch/en/publication/31749) 覆盖 MAT 码流的传输。[Dolby 对 MAT 2.0 的介绍](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-home-theater.pdf#page=12) 还描述了基于 PCM 和对象元数据的实时编码。这条编码路径尚待实现，需另行核对帧内 PCM 排列、元数据绑定及时间、校验字段和独立接收端输出。
 
 Windows 的 `ooa_hdmi --check room.iec 48000 0x37` 使用同一描述符，逐个查询活动播放端点的 [WASAPI 独占格式支持](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported)。`endpoints` 记录端点 ID、名称、外形类别和 HRESULT。`is_format_supported` 为 `true` 或 `false` 时表示驱动给出确定答复。查询失败时该值为 `null`，`error_at` 标出步骤，进程返回 1。驱动接受描述符后，接收端对实际节目的解码能力仍须另验。
 

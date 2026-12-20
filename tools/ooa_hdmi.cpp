@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/platform/wasapi_format.hpp"
+#include "../src/hdmi_edid.hpp"
 #ifdef __APPLE__
 #include "../src/platform/hdmi_formats.hpp"
 #elif defined(_WIN32)
@@ -55,6 +56,44 @@ void write_input(const Inspection& input) {
     std::cout << '}';
 }
 
+void write_edid(const ooa::hdmi::EdidAudio& edid, const Inspection* input) {
+    using ooa::hdmi::sad_rates;
+    std::cout << std::boolalpha << R"(,"edid":{"extensions":)" << edid.extensions
+              << R"(,"cta_blocks":)" << edid.cta_blocks << R"(,"basic_audio":)" << edid.basic_audio
+              << R"(,"dolby_mat_pcm_48khz_only":)";
+    if (edid.dolby_mat_pcm_48_only) std::cout << *edid.dolby_mat_pcm_48_only;
+    else std::cout << "null";
+    std::cout << R"(,"descriptors":[)";
+    bool first = true;
+    for (const auto& sad : edid.descriptors) {
+        if (!first) std::cout << ',';
+        first = false;
+        std::cout << R"({"block":)" << sad.block << R"(,"format":)" << std::quoted(sad.name())
+                  << R"(,"max_channels":)" << sad.channels << R"(,"rates_hz":[)";
+        bool first_rate = true;
+        for (unsigned i = 0; i < sad_rates.size(); ++i) {
+            if (!(sad.rates & (1u << i))) continue;
+            if (!first_rate) std::cout << ',';
+            first_rate = false;
+            std::cout << sad_rates[i];
+        }
+        std::cout << R"(],"byte3":)" << sad.details;
+        if (sad.code == 12) {
+            const bool pcm = sad.details & 1;
+            std::cout << R"(,"truehd":)" << !edid.dolby_mat_pcm_48_only.value_or(false)
+                      << R"(,"object_and_channel_pcm":)" << pcm << R"(,"pcm_hash_required":)";
+            if (pcm) std::cout << !(sad.details & 2);
+            else std::cout << "null";
+        } else if (sad.code == 10) {
+            std::cout << R"(,"joc":)" << bool(sad.details & 1)
+                      << R"(,"joc_acmod28":)" << bool(sad.details & 2);
+        }
+        std::cout << '}';
+    }
+    std::cout << "]}";
+    if (input) std::cout << R"(,"sad_match":)" << std::quoted(edid.compare(*input));
+}
+
 std::uint32_t number(std::string_view text) {
     std::uint32_t value{};
     const bool hex = text.starts_with("0x") || text.starts_with("0X");
@@ -68,12 +107,14 @@ std::uint32_t number(std::string_view text) {
 
 constexpr const char* usage =
     "ooa_hdmi --inspect INPUT.iec\n"
-    "ooa_hdmi --wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC]\n"
+    "ooa_hdmi --edid DISPLAY.bin [INPUT.iec]\n"
+    "ooa_hdmi --wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--mat-version VERSION]\n"
     "These commands run offline. The speaker mask describes the requested decoded programme.\n"
+    "For TrueHD only, request WASAPI MAT 1.0 (default), 2.0 or 2.1. The payload stays TrueHD.\n"
 #ifdef __APPLE__
     "ooa_hdmi [--check INPUT.iec]   Query Core Audio formats on HDMI and DisplayPort streams.\n"
 #elif defined(_WIN32)
-    "ooa_hdmi --check INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC]\n"
+    "ooa_hdmi --check INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--mat-version VERSION]\n"
     "Query exclusive WASAPI format support on active render endpoints.\n"
 #endif
     ;
@@ -82,6 +123,7 @@ constexpr const char* usage =
 int main(int argc, char** argv) try {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     const bool inspect = mode == "--inspect" && argc == 3;
+    const bool edid = mode == "--edid" && (argc == 3 || argc == 4);
     const bool query = mode == "--check";
     bool wasapi = mode == "--wasapi-format";
     bool core_audio = false;
@@ -90,14 +132,27 @@ int main(int argc, char** argv) try {
 #elif defined(__APPLE__)
     core_audio = argc == 1 || (query && argc == 3);
 #endif
-    if (!(core_audio || inspect || (wasapi && (argc == 5 || argc == 6)))) {
+    std::string_view mat_version;
+    if (wasapi && argc >= 7 && std::string_view(argv[argc - 2]) == "--mat-version") {
+        mat_version = argv[argc - 1];
+        if (mat_version.empty()) throw std::invalid_argument("expected a MAT version");
+        argc -= 2;
+    }
+    if (!(core_audio || inspect || edid || (wasapi && (argc == 5 || argc == 6)))) {
         const bool help = mode == "--help" && argc == 2;
         (help ? std::cout : std::cerr) << usage;
         return help ? 0 : 2;
     }
-    Inspection input;
-    if (argc > 1) {
+    ooa::hdmi::EdidAudio audio;
+    if (edid) {
         std::ifstream file(argv[2], std::ios::binary);
+        if (!file) throw std::runtime_error("Cannot open EDID file");
+        audio = ooa::hdmi::read_edid(file);
+    }
+    Inspection input;
+    const bool have_input = edid ? argc == 4 : argc > 1;
+    if (have_input) {
+        std::ifstream file(argv[edid ? 3 : 2], std::ios::binary);
         if (!file) throw std::runtime_error("Cannot open IEC file");
         input = ooa::iec::inspect_bursts(file);
         if (!input.error.empty()) {
@@ -106,20 +161,23 @@ int main(int argc, char** argv) try {
         }
     }
     const ooa::wasapi::Content content = wasapi
-        ? ooa::wasapi::Content{number(argv[3]), number(argv[4]), argc == 6 ? number(argv[5]) : 0}
+        ? ooa::wasapi::Content{number(argv[3]), number(argv[4]), argc == 6 ? number(argv[5]) : 0, mat_version}
         : ooa::wasapi::Content{};
     const auto descriptor = wasapi ? ooa::wasapi::describe(input, content) : std::array<std::uint8_t, 52>{};
-    const char* schema = inspect ? "ooa.iec.v1" : wasapi ? "ooa.wasapi.v1" :
+    const char* schema = inspect ? "ooa.iec.v1" : edid ? "ooa.edid.v1" : wasapi ? "ooa.wasapi.v1" :
                          query ? "ooa.hdmi.v2" : "ooa.hdmi.v1";
     std::cout << R"({"schema":")" << schema << R"(","passthrough":"untested")";
-    if (argc > 1) write_input(input);
+    if (have_input) write_input(input);
+    if (edid) write_edid(audio, have_input ? &input : nullptr);
     int status{};
     if (wasapi) {
         std::cout << R"(,"requested":{"content_rate_hz":)" << content.rate
                   << R"(,"speaker_mask":)" << content.mask
                   << R"(,"content_channels":)" << std::popcount(content.mask)
-                  << R"(,"content_bytes_per_sec":)" << content.average_bytes_per_sec
-                  << R"(,"wave_format_hex":")";
+                  << R"(,"content_bytes_per_sec":)" << content.average_bytes_per_sec;
+        if (input.format == ooa::iec::Format::truehd_mat)
+            std::cout << R"(,"mat_version":)" << std::quoted(mat_version.empty() ? "1.0" : mat_version);
+        std::cout << R"(,"wave_format_hex":")";
         constexpr char digits[] = "0123456789abcdef";
         for (auto byte : descriptor) std::cout << digits[byte >> 4] << digits[byte & 15];
         std::cout << "\"}";
