@@ -267,6 +267,7 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["adm_matrix_timing"], caps["abi_minor"] >= 55 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_matrix_chain"], caps["abi_minor"] >= 56 and caps["adm_matrix_timing"])
         self.assertIs(caps["adm_matrix_dynamic"], caps["abi_minor"] >= 57 and caps["adm_matrix_chain"])
+        self.assertIs(caps["adm_matrix_controls"], caps["abi_minor"] >= 58 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_allocentric"], caps["abi_minor"] >= 56 and caps["features"]["scene_render"])
         self.assertIs(caps["adm_allocentric_binaural"], caps["abi_minor"] >= 56 and caps["features"]["scene_binaural"])
         self.assertIs(caps["adm_allocentric_direct"], caps["abi_minor"] >= 57 and caps["features"]["scene_render"])
@@ -2289,6 +2290,7 @@ class AdmFileTests(unittest.TestCase):
         cls.matrix_timing = caps["adm_matrix_timing"]
         cls.matrix_chain = caps["adm_matrix_chain"]
         cls.matrix_dynamic = caps["adm_matrix_dynamic"]
+        cls.matrix_controls = caps["adm_matrix_controls"]
         cls.allocentric = caps["adm_allocentric"]
         cls.allocentric_direct = caps["adm_allocentric_direct"]
         cls.cartesian_bounds = caps["abi_minor"] >= 57
@@ -2752,6 +2754,103 @@ class AdmFileTests(unittest.TestCase):
         for actual, reference in zip(zip(left, right), expected):
             for sample, target in zip(actual, reference):
                 self.assertAlmostEqual(sample, target, delta=1e-7)
+
+    @staticmethod
+    def matrix_with_centre(**controls):
+        from fixtures import adm_matrix as mix
+
+        scene = mix.document()
+        left = scene.find(f"audioChannelFormat[@audioChannelFormatID='{mix.MATRIX[0]}']")
+        left.find(f"audioBlockFormat/matrix/coefficient[.='{mix.INPUTS[2]}']").attrib = controls
+        return scene
+
+    def test_adm_matrix_controls_require_adm_and_a_capable_reader(self):
+        source = self.work / "common-stereo.wav"
+        plain = self.work / "plain.wav"
+        plain.write_bytes(pcm_wave(2, 4))
+        for malformed in ("gain", "=1", "gain=", " gain=1", "gain =1", "-gain=1", "+gain=1"):
+            self.run_cli("inspect", source, "--adm-matrix-var", malformed, code=2)
+        self.run_cli("tracks", source, "--adm-matrix-var", "c=1", "--adm-matrix-var", "c=2", code=2)
+        for options in (("--adm-matrix-controls",), ("--adm-matrix-var", "gain=1")):
+            self.run_cli("tracks", plain, *options, code=2)
+            self.run_cli("inspect", source, "--dts-uhd", *options, code=2)
+            self.run_cli("transports", source, *options, code=2)
+            if not self.matrix_controls:
+                # An older reader could otherwise silently accept the ordinary stereo source.
+                output = self.work / "legacy.wav"
+                for command in ("programmes", "tracks", "inspect", "render"):
+                    target = ("--target", "2.0", "-o", output) if command == "render" else ()
+                    refused = self.run_cli(command, source, *options, *target, code=1)
+                    self.assertIn(b"ABI 1.58", refused.stderr)
+                self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+
+    def test_adm_matrix_phase_requires_opt_in_and_inverts_the_centre(self):
+        if not self.matrix:
+            self.skipTest("requires ADM Direct Matrix")
+        from fixtures import adm_matrix as mix
+
+        source = self.work / "phase.wav"
+        source.write_bytes(mix.wave(self.matrix_with_centre(gain="0.5", phase="180")))
+        refusal = self.diagnostic(self.run_cli("inspect", source, code=1))
+        self.assertEqual((refusal["stage"], refusal["status_name"]), ("binding", "unsupported"))
+        if not self.matrix_controls:
+            return
+        args = (source, "--adm-matrix-controls", "--adm-xml", "axml")
+        rows = self.rows("inspect", *args)
+        left, right = [r for r in rows if r["type"] == "binding"]
+        self.assertEqual([row["matrix_terms"][1]["coefficient_gain"] for row in (left, right)], [-.5, -.25])
+        expected = [(lo - sample[2], ro) for (lo, ro), sample in zip(mix.expected(), mix.SAMPLES)]
+        self.check_matrix_render(args, expected, rows)
+
+    def test_adm_matrix_variables_follow_both_sxml_snapshots(self):
+        if not self.matrix_controls:
+            self.skipTest("requires ADM Matrix controls")
+        from fixtures import adm_matrix as mix
+
+        scenes = [self.matrix_with_centre(gainVar=name, phaseVar="phase", delayVar="tap")
+                  for name in ("mix=L centre", "-mix=L centre")]
+        for key, data in mix.split_scenes(*scenes).items():
+            (self.work / key).write_bytes(data)
+        # This delay is just above 1.5 samples. A round-trip through double gives exactly 1.5.
+        args = (self.work / "TP_0002", "--adm-transport", "TP_0002", "--adm-input", f"TP_0001={self.work / 'TP_0001'}",
+                "--adm-matrix-var", "mix=L centre=0.75", "--adm-matrix-var", "phase=-180",
+                "--adm-matrix-var", "tap=0.031250000000000001")
+        programme, = self.rows("programmes", *args)
+        self.assertTrue(programme["readable"])
+        track = self.rows("tracks", *args)[0]
+        tap, = [b for b in track["bindings"] if b["matrix_channel_id"] == mix.MATRIX[0]]
+        self.assertEqual((tap["track_uid"], tap["gain"], tap["delay_samples"]), (mix.UIDS[2], -.75, 2))
+        rows = self.rows("inspect", *args)
+        left = next(r for r in rows if r["type"] == "binding")
+        update, = [binding for r in rows for binding in r.get("matrix_bindings", [])]
+        for row, gain in ((left, -.75), (update, .75)):
+            term = row["matrix_terms"][1]
+            self.assertEqual((term["start_coefficient_gain"], term["coefficient_gain"], term["delay_samples"]),
+                             (gain, gain, 2))
+        samples = mix.SAMPLES * 2
+        expected = []
+        for i, (left, right, centre, _, ls, rs) in enumerate(samples):
+            gain = -.75 if i < len(mix.SAMPLES) else .75
+            delayed = samples[i - 2][2] if i >= 2 else 0
+            expected.append((left - ls / 4 + gain * delayed, right - centre / 4 + .75 * rs))
+        self.check_matrix_render(args, expected, rows)
+
+    def test_adm_matrix_variable_errors_leave_no_output(self):
+        if not self.matrix_controls:
+            self.skipTest("requires ADM Matrix controls")
+        from fixtures import adm_matrix as mix
+
+        source = self.work / "variable.wav"
+        source.write_bytes(mix.wave(self.matrix_with_centre(phaseVar="angle")))
+        output = self.work / "rejected.wav"
+        command = ("render", source, "--target", "2.0") if self.renders else ("inspect", source)
+        for binding, status in (("Angle=180", "unsupported"), ("angle=90", "unsupported"),
+                                ("angle=NaN", "invalid_argument")):
+            with self.subTest(binding=binding):
+                call = self.run_cli(*command, "--adm-matrix-controls", "--adm-matrix-var", binding,
+                                    "-o", output, code=1)
+                self.assertEqual(self.diagnostic(call)["status_name"], status)
+                self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
 
     def test_adm_matrix_chain_keeps_both_centre_paths_and_skips_pre_applied_stages(self):
         if not self.matrix_chain:

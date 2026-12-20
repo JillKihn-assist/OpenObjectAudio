@@ -3,6 +3,7 @@
 #pragma once
 #include "metadata.hpp"
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -16,6 +17,8 @@ struct AdmCartesian {
     const char *name;
     uint32_t render_flags, abi_minor;
 };
+// An engaged, empty map enables literal phase without variable bindings.
+using AdmMatrixControls = std::optional<std::map<std::string, std::string>>;
 struct AdmRequest {
     std::string command, output, target;
     std::vector<AdmInput> inputs; // Positional file first, then --adm-input files in command-line order.
@@ -27,6 +30,7 @@ struct AdmRequest {
     uint32_t xml_selection{}; // OOA_ADM_SELECT_* or zero for the reader's default.
     double hoa_playback_distance_m{}; // Zero leaves the playback radius unspecified.
     AdmCartesian cartesian;
+    AdmMatrixControls matrix_controls;
 };
 bool has_adm_matrix(const ooa_api_v1 &api);
 bool has_adm_matrix_timing(const ooa_api_v1 &api);

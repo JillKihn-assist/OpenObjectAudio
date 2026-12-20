@@ -164,6 +164,15 @@ class Reader {
         for (const auto &id : request.complementary) chosen.push_back(id.c_str());
         config.complementary_objects = chosen.data();
         config.complementary_object_count = static_cast<uint32_t>(chosen.size());
+        std::vector<ooa_adm_matrix_variable> variables;
+        if (request.matrix_controls) {
+            config.required_flags |= OOA_ADM_MATRIX_CONTROLS;
+            variables.reserve(request.matrix_controls->size());
+            for (const auto &[name, value] : *request.matrix_controls)
+                variables.push_back({name.c_str(), value.c_str()});
+            config.matrix_variables = variables.data();
+            config.matrix_variable_count = static_cast<uint32_t>(variables.size());
+        }
         diagnostic_ = sized<ooa_adm_diagnostic>();
         ooa_adm_reader *reader = nullptr;
         if (files_.size() == 1) {
