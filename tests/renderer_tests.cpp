@@ -2227,6 +2227,16 @@ void point_spread_segments() {
 void psr_motion() {
     auto setup = EarRenderer::create(seven_one_four_target(), 48000, 7, {.psr_auto = true});
     check(bool(setup.renderer), "PSR renderer");
+    // A later crossing through the listener must not mask the current
+    // sample's gain overflow when evaluating two cap centres together.
+    PhysicalRamp crossing{0, 2, {{0, 1, .1}, 1e100}, {{0, -1, -.1}, 1}};
+    for (const auto error : {RenderError::numeric_overflow, RenderError::undefined_physical_direction}) {
+        setup.renderer->reset(7);
+        auto scene = point(0, 3, crossing);
+        scene.elements[0].point_controls = PointControls{0, true, {}, {{0, 3, 15, 20}}};
+        rejects(*setup.renderer, scene, error);
+        crossing.first.gain = 1;
+    }
     auto sample = [&](PhysicalRamp ramp, bool arc, std::int64_t at, std::uint32_t count) {
         setup.renderer->reset(7);
         auto data = point(at, count, ramp);

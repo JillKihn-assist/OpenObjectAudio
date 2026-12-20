@@ -76,67 +76,98 @@ struct CapGrid {
         }
     }
 
-    RayHint* samples(double az, double el, double weight, RayHint* hint, auto visit) const noexcept {
+    // The local grid turns with longitude at the poles. The second
+    // grid rotates by -sign(el)*az towards a fixed orientation there.
+    template<class T>
+    struct Basis {
+        Ray<T> p, east, north, rotated, tangent;
+    };
+
+    static Basis<double> basis(double az, double el) noexcept {
         const Vector p = direction(az, el);
         const double angle = az * std::numbers::pi / 180;
         const double c = std::cos(angle), s = std::sin(angle);
         const Vector east{-s, c, 0};
         const Vector north = cross(p, east);
-        // Each grid advances its own cursor. Only publish the new position
-        // after the sweep so no ray has to reload a shared pointer.
-        const auto grid = [this, p, weight, visit](Vector u, double fraction, RayHint* cursor) {
-            if (fraction == 0) return cursor;
-            const Vector v = cross(p, u);
+        const double turn = el < 0 ? s : -s;
+        const Vector rotated{c * east.x + turn * north.x, c * east.y + turn * north.y, turn * north.z};
+        return {p, east, north, rotated, cross(p, rotated)};
+    }
+
+#ifdef OOA_PSR_PAIRED
+    static Basis<Pair> basis(Pair az, Pair el) noexcept {
+        const auto a = basis(az[0], el[0]), b = basis(az[1], el[1]);
+        const auto pack = [](Vector x, Vector y) -> Ray<Pair> {
+            return {{x.x, y.x}, {x.y, y.y}, {x.z, y.z}};
+        };
+        return {pack(a.p, b.p), pack(a.east, b.east), pack(a.north, b.north),
+                pack(a.rotated, b.rotated), pack(a.tangent, b.tangent)};
+    }
+#endif
+
+    static double coordinate(double x, double y, double z, double axis, double tangent, double normal) noexcept {
+#ifdef FP_FAST_FMA
+        return std::fma(y, normal, std::fma(z, axis, x * tangent));
+#else
+        return z * axis + x * tangent + y * normal;
+#endif
+    }
+
+#ifdef OOA_PSR_PAIRED
+    static Pair coordinate(double x, double y, double z, Pair axis, Pair tangent, Pair normal) noexcept {
+        return __builtin_elementwise_fma(Pair(y), normal, __builtin_elementwise_fma(Pair(z), axis, x * tangent));
+    }
+#endif
+
+    template<class T>
+    RayHint* samples(T az, T el, double weight, RayHint* hint, auto visit) const noexcept {
+        const auto [p, east, north, rotated, tangent] = basis(az, el);
+        const auto grid = [this, p, weight, visit](Ray<T> u, Ray<T> v, T fraction, RayHint* cursor) {
+            if constexpr (std::is_same_v<T, double>) {
+                if (fraction == 0) return cursor;
+            }
             for (unsigned i = 0; i < count; ++i) {
                 const auto& ring = rings[i];
-                const double share = weight * fraction * ring.share / bearings.size();
+                const T share = weight * fraction * ring.share / bearings.size();
                 const double z = ring.z;
                 for (const auto& [x, y] : ring.offsets) {
                     // Keep the same product rounded first if the compiler
                     // hoists ring coordinates out of the bearing loop.
-                    const auto coordinate = [&](double axis, double tangent, double normal) {
-#ifdef FP_FAST_FMA
-                        return std::fma(y, normal, std::fma(z, axis, x * tangent));
-#else
-                        return z * axis + x * tangent + y * normal;
-#endif
-                    };
-                    OOA_PSR_INLINE visit(Vector{coordinate(p.x, u.x, v.x), coordinate(p.y, u.y, v.y),
-                                                coordinate(p.z, u.z, v.z)}, share, cursor ? cursor++ : nullptr);
+                    const Ray<T> ray{coordinate(x, y, z, p.x, u.x, v.x),
+                                     coordinate(x, y, z, p.y, u.y, v.y),
+                                     coordinate(x, y, z, p.z, u.z, v.z)};
+                    OOA_PSR_INLINE visit(ray, share, cursor ? cursor++ : nullptr);
                 }
             }
             return cursor;
         };
-        // The local grid turns with longitude at the poles. A second grid
-        // rotates by -sign(el)*az towards a fixed orientation there. Its
-        // weight vanishes at the equator, where the turn changes sign.
-        const double polar = p.z * p.z;
-        hint = grid(east, 1 - polar, hint);
-        const double turn = el < 0 ? s : -s;
-        return grid({c * east.x + turn * north.x, c * east.y + turn * north.y, turn * north.z}, polar, hint);
+        const T polar = p.z * p.z;
+        hint = grid(east, north, 1 - polar, hint);
+        return grid(rotated, tangent, polar, hint);
     }
 };
 
-struct Accumulator {
-    std::array<double, 12> power{};
-    double total{};
+template<class T>
+struct PowerSum {
+    std::array<T, 12> power{};
+    T total{};
 
     // Integrate squared amplitudes directly. Unit-power normalization
     // becomes a single scale factor per ray.
-    OOA_PSR_INLINE void integrate(auto gains, double weight, auto vertex) noexcept {
-        double norm = 0;
+    OOA_PSR_INLINE void integrate(auto gains, T weight, auto vertex) noexcept {
+        T norm{};
         for (auto& g : gains) {
             g *= g;
             norm += g;
         }
-        const double scale = weight / norm;
+        const T scale = weight / norm;
         for (unsigned i = 0; i < gains.size(); ++i) power[pcm_plane(vertex(i))] += scale * gains[i];
         total += weight;
     }
 
     // Visit only the contributing speakers on a strict interior hit.
     // Preserve the ascending channel order of the dense normalization.
-    OOA_PSR_INLINE bool add_face(const auto& hull, Vector p, double weight, RayHint* hint) noexcept {
+    OOA_PSR_INLINE bool add_face(const auto& hull, Ray<T> p, T weight, RayHint* hint) noexcept {
         if (!hint || hint->first >= hull.triangles.size()) return false;
         const auto& a = hull.triangles[hint->first];
         const auto g = a.solve(p);
@@ -150,7 +181,7 @@ struct Accumulator {
                 const auto f = b.solve(p);
                 if (inside(f)) {
                     // Sum both diagonal splits on the same face before squaring.
-                    std::array<double, 4> gains{};
+                    std::array<T, 4> gains{};
                     for (unsigned i = 0; i < 3; ++i) gains[a.slots[i]] = g[i];
                     for (unsigned i = 0; i < 3; ++i) gains[b.slots[i]] += f[i];
                     integrate(gains, weight, [&](unsigned i) { return a.face[i]; });
@@ -162,7 +193,9 @@ struct Accumulator {
         hint->first = static_cast<std::uint8_t>(hull.triangles.size());
         return false;
     }
+};
 
+struct Accumulator : PowerSum<double> {
     OOA_PSR_INLINE void add(std::optional<PsrLayout> layout, Vector p, double weight, RayHint* hint = nullptr) noexcept {
         const auto accumulate = [&](auto gains) {
             integrate(gains, weight, [](unsigned i) { return i; });
@@ -175,6 +208,72 @@ struct Accumulator {
         else accumulate(psr_51_raw(p, hint));
     }
 };
+
+#ifdef OOA_PSR_PAIRED
+template<PsrLayout Layout>
+struct PairedSum : PowerSum<Pair> {
+    // Each lane may cross a different edge. Restore the ordinary
+    // search order for those rays and seed the next pair's index.
+    [[gnu::noinline]] void separate(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
+        const auto raw = [&](int i) {
+            std::array<double, 11> out{};
+            pan(Layout, {p.x[i], p.y[i], p.z[i]}, [&](const auto& gains) {
+                std::copy(gains.begin(), gains.end(), out.begin());
+            }, hint);
+            return out;
+        };
+        const auto first = raw(0), second = raw(1);
+        std::array<Pair, 11> gains;
+        for (unsigned k = 0; k < gains.size(); ++k) gains[k] = {first[k], second[k]};
+        integrate(gains, weight, [](unsigned k) { return k; });
+    }
+
+    OOA_PSR_INLINE bool lower(const auto& hull, const auto& folds, Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
+        if (hint->first >= hull.arcs.size()) return false;
+        const auto& arc = hull.arcs[hint->first];
+        const auto project = [&](Vector r) { return __builtin_elementwise_fma(Pair(r.x), p.x, r.y * p.y); };
+        const Pair l = project(arc.left), r = project(arc.right);
+        if (!both(minimum(l, r) > interior)) return false;
+        p.z = -p.z;
+        const auto side = p.z <= l + r + epsilon;
+        if (!both(side) && !both(~side)) return false;
+        const auto gains = both(side) ? hull.side(folds, arc, p.z, l, r) : hull.pole(p, folds);
+        hint->second = hint->first;
+        integrate(gains, weight, [](unsigned k) { return k; });
+        return true;
+    }
+
+    OOA_PSR_INLINE void add(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
+        constexpr bool seven = Layout == PsrLayout::surround_7_1_4;
+        if (both(p.z > 0.)) {
+            if constexpr (seven) {
+                if (add_face(upper74, p, weight, hint)) return;
+            } else if (add_face(upper54, p, weight, hint)) return;
+        } else if (both(p.z <= 0.)) {
+            if constexpr (seven) {
+                if (lower(virtual7, folds7, p, weight, hint)) return;
+            } else if (lower(virtual5, folds5, p, weight, hint)) return;
+        }
+        separate(p, weight, hint);
+    }
+
+    // A complete sphere uses the same rays in both lanes.
+    void add(std::optional<PsrLayout>, Vector p, double weight) noexcept {
+        pan(Layout, p, [&](auto gains) {
+            std::array<Pair, std::tuple_size_v<decltype(gains)>> packed;
+            for (unsigned k = 0; k < gains.size(); ++k) packed[k] = Pair(gains[k]);
+            integrate(packed, Pair(weight), [](unsigned k) { return k; });
+        });
+    }
+
+    Accumulator lane(int i) const noexcept {
+        Accumulator result;
+        for (unsigned k = 0; k < power.size(); ++k) result.power[k] = power[k][i];
+        result.total = total[i];
+        return result;
+    }
+};
+#endif
 
 struct ExtentScratch {
     // Above 330° the fixed longitude contribution depends on latitude and
@@ -202,7 +301,47 @@ struct ExtentScratch {
         std::array<RayHint, longitudes * std::max<std::size_t>(cap, rectangle)> hints{};
     };
     std::array<History, 2> histories{};
+
+    RayHint* resume(double az, double el) noexcept {
+        const auto centre = direction(az, el);
+        // Unit vectors maximize their dot product at the nearest
+        // direction. An unused history has zero score.
+        auto& [a, b] = histories;
+        auto& closest = dot(centre, a.centre) >= dot(centre, b.centre) ? a : b;
+        closest.centre = centre;
+        return closest.hints.data();
+    }
 };
+
+template<class Sum>
+inline void finish(std::optional<PsrLayout> layout, Sum& sum, const Sum& half, double full) noexcept {
+    if (full > 0)
+        CapGrid(360).samples(0., 90., full, nullptr, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });
+    for (unsigned i = 0; i < sum.power.size(); ++i) {
+        const unsigned partner = i == 2 || i == 3 ? i : (i ^ 1); // Keep centre and LFE.
+        sum.power[i] += half.power[i] + half.power[partner];
+    }
+    sum.total += 2 * half.total;
+}
+
+#ifdef OOA_PSR_PAIRED
+template<PsrLayout Layout>
+inline auto paired_power(Pair az, Pair el, PointSpread spread, ExtentScratch& scratch) noexcept {
+    PairedSum<Layout> sum, half;
+    const double full = std::max(0., (spread.second - 300) / 60);
+    const CapGrid grid(spread.second);
+    auto hint = scratch.resume(az[0], el[0]);
+    spread_axis(0, spread.first, true, [&](double offset, double weight, bool reflect) {
+        auto& dest = reflect ? half : sum;
+        const Pair longitude = reflect ? Pair(offset) : az + offset;
+        hint = grid.samples(longitude, el, (1 - full) * weight, hint, [&](Ray<Pair> p, Pair w, RayHint* cursor) {
+            dest.add(p, w, cursor);
+        });
+    });
+    finish(Layout, sum, half, full);
+    return std::array{sum.lane(0), sum.lane(1)};
+}
+#endif
 
 inline auto angular_power(std::optional<PsrLayout> layout, double az, double el, bool arc_cap,
                           PointSpread spread, ExtentScratch* scratch) noexcept {
@@ -218,16 +357,7 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
     if (full < 1) {
         const ExtentScratch::Key key{layout, el, spread.first, spread.second, arc_cap};
         const bool reuse = scratch && spread.first > 330 && scratch->key == key;
-        RayHint* hint = nullptr;
-        if (scratch) {
-            const auto centre = direction(az, el);
-            // Unit vectors maximize their dot product at the nearest
-            // direction. An unused history has zero score.
-            auto& [a, b] = scratch->histories;
-            auto& closest = dot(centre, a.centre) >= dot(centre, b.centre) ? a : b;
-            hint = closest.hints.data();
-            closest.centre = centre;
-        }
+        RayHint* hint = scratch ? scratch->resume(az, el) : nullptr;
         // A rectangle shares latitude rows across all longitudes. The
         // moving and fixed grids each span at most one complete turn.
         struct Latitude { double sine, cosine, weight; };
@@ -275,15 +405,7 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
             scratch->half = half;
         }
     }
-    if (full > 0)
-        CapGrid(360).samples(0, 90, full, nullptr, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });
-    if (half.total > 0) {
-        for (unsigned i = 0; i < sum.power.size(); ++i) {
-            const unsigned partner = i == 2 || i == 3 ? i : (i ^ 1); // Keep centre and LFE.
-            sum.power[i] += half.power[i] + half.power[partner];
-        }
-        sum.total += 2 * half.total;
-    }
+    finish(layout, sum, half, full);
     return sum;
 }
 
@@ -292,15 +414,18 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
 struct PsrExtentPower {
     std::array<double, 12> power{}; // PCM plane order, including a silent LFE.
     double scale_radius{};         // Divide source amplitude by this distance.
+
+    void integrate(const psr::Accumulator& sum, double directional) noexcept {
+        const double scale = directional / sum.total;
+        for (unsigned i = 0; i < power.size(); ++i) power[i] = sum.power[i] * scale;
+    }
 };
 
 // OOA near-field model: interpolate in power between equal full-band
 // contributions at the listener and the directional distribution at r=1.
 // Both radial endpoints use the same angular distribution. Factor out
 // the nearer attenuation to preserve a finite gain/radius for large radii.
-[[nodiscard]] inline PsrExtentPower psr_extent_power(std::optional<PsrLayout> layout, double az, double el,
-                                                     bool arc_cap, PointSpread spread, PointRadius radial,
-                                                     psr::ExtentScratch* scratch = nullptr) noexcept {
+inline PsrExtentPower radial_power(std::optional<PsrLayout> layout, PointRadius radial, auto pan) noexcept {
     PsrExtentPower out;
     out.scale_radius = std::max(1., std::min(radial.radius, radial.radius_aux));
     double directional = 0, uniform = 0;
@@ -314,19 +439,7 @@ struct PsrExtentPower {
     endpoint(radial.radius, interval ? .5 : 1.);
     if (interval) endpoint(radial.radius_aux, .5);
 
-    if (directional > 0) {
-        if (spread.first == 0 && spread.second == 0) {
-            const auto point = [&](const auto& gains) {
-                for (unsigned i = 0; i < gains.size(); ++i) out.power[i] = gains[i] * gains[i] * directional;
-            };
-            if (layout) point(psr_gains(*layout, az, el));
-            else point(psr_51_gains(az, el));
-        } else {
-            const auto sum = psr::angular_power(layout, az, el, arc_cap, spread, scratch);
-            const double scale = directional / sum.total;
-            for (unsigned i = 0; i < sum.power.size(); ++i) out.power[i] = sum.power[i] * scale;
-        }
-    }
+    if (directional > 0) pan(out, directional);
     if (uniform > 0) {
         using enum PsrLayout;
         const unsigned channels = !layout ? 6 : *layout == surround_7_1 ? 8 : *layout == surround_5_1_4 ? 10 : 12;
@@ -335,5 +448,35 @@ struct PsrExtentPower {
     }
     return out;
 }
+
+[[nodiscard]] inline PsrExtentPower psr_extent_power(std::optional<PsrLayout> layout, double az, double el,
+                                                     bool arc_cap, PointSpread spread, PointRadius radial,
+                                                     psr::ExtentScratch* scratch = nullptr) noexcept {
+    return radial_power(layout, radial, [&](auto& out, double directional) {
+        if (spread.first == 0 && spread.second == 0) {
+            const auto point = [&](const auto& gains) {
+                for (unsigned i = 0; i < gains.size(); ++i) out.power[i] = gains[i] * gains[i] * directional;
+            };
+            if (layout) point(psr_gains(*layout, az, el));
+            else point(psr_51_gains(az, el));
+        } else {
+            const auto sum = psr::angular_power(layout, az, el, arc_cap, spread, scratch);
+            out.integrate(sum, directional);
+        }
+    });
+}
+
+#ifdef OOA_PSR_PAIRED
+inline auto psr_cap_pair(PsrLayout layout, psr::Pair az, psr::Pair el, PointSpread spread, PointRadius radial,
+                         psr::ExtentScratch& scratch) noexcept {
+    using enum PsrLayout;
+    const auto sums = layout == surround_7_1_4 ? psr::paired_power<surround_7_1_4>(az, el, spread, scratch)
+                                               : psr::paired_power<surround_5_1_4>(az, el, spread, scratch);
+    const auto lane = [&](unsigned i) {
+        return radial_power(layout, radial, [&](auto& out, double directional) { out.integrate(sums[i], directional); });
+    };
+    return std::array{lane(0), lane(1)};
+}
+#endif
 
 } // namespace ooa::detail

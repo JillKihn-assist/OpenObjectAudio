@@ -685,14 +685,11 @@ struct ObjectCalculator {
         return true;
     }
 
-    void gains(const ObjectState& state, Gains& out, const PointPanning& controls, const PhysicalRamp& path) {
-        if (part == Part::diffuse) { // Physical objects have no diffuse part.
-            std::fill(out.begin(), out.end(), 0.0f);
-            return;
-        }
+    std::optional<std::pair<double, double>> point_angles(const ObjectState& state, const PointPanning& controls,
+                                                          const PhysicalRamp& path) const {
         const auto p = state.position;
         const auto scale = std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)});
-        if (scale == 0.0) throw RenderError::undefined_physical_direction;
+        if (scale == 0.0) return std::nullopt;
         const auto direction = *to_polar({p.x / scale, p.y / scale, p.z / scale});
         double az = direction.azimuth, el = direction.elevation;
         // A rectangular spread is oriented along the path's meridian. At
@@ -712,6 +709,37 @@ struct ObjectCalculator {
                 el = speaker->elevation;
             }
         }
+        return std::pair{az, el};
+    }
+
+    struct PhysicalSpan {
+        const MonoObject& object;
+        std::int64_t end; // Next angular, radial or matrix boundary, or frame end.
+    };
+
+    const detail::PsrExtentPower* cached(const PsrKey& key) const noexcept {
+        for (const auto& entry : std::span(psr_cache).first(psr_used))
+            if (entry.key == key) return &entry.value;
+        return nullptr;
+    }
+
+    const detail::PsrExtentPower& remember(const PsrKey& key, const detail::PsrExtentPower& value) noexcept {
+        auto& slot = psr_cache[psr_next];
+        slot = {key, value};
+        psr_next = (psr_next + 1) % psr_cache.size();
+        psr_used = std::min(psr_used + 1, psr_cache.size());
+        return slot.value;
+    }
+
+    void gains(const ObjectState& state, Gains& out, const PointPanning& controls, const PhysicalRamp& path,
+               [[maybe_unused]] PhysicalSpan span, [[maybe_unused]] std::int64_t sample) {
+        if (part == Part::diffuse) { // Physical objects have no diffuse part.
+            std::fill(out.begin(), out.end(), 0.0f);
+            return;
+        }
+        const auto angles = point_angles(state, controls, path);
+        if (!angles) throw RenderError::undefined_physical_direction;
+        const auto [az, el] = *angles;
         const auto& spread = controls.spread;
         const double arc = controls.arc_cap ? spread.first : 0;
         const AdmExtent extent{controls.arc_cap ? spread.second : spread.first, spread.second, 0};
@@ -727,13 +755,40 @@ struct ObjectCalculator {
                              uniform || sphere ? 0 : spread.first, uniform ? 0 : spread.second,
                              radial.radius, radial.radius_aux, controls.arc_cap};
             const auto& result = [&]() -> const detail::PsrExtentPower& {
-                for (const auto& entry : std::span(psr_cache).first(psr_used))
-                    if (entry.key == key) return entry.value;
-                auto& slot = psr_cache[psr_next];
-                slot = {key, detail::psr_extent_power(psr_auto, az, el, controls.arc_cap, spread, radial, psr_scratch.get())};
-                psr_next = (psr_next + 1) % psr_cache.size();
-                psr_used = std::min(psr_used + 1, psr_cache.size());
-                return slot.value;
+                if (const auto* hit = cached(key)) return *hit;
+#ifdef OOA_PSR_PAIRED
+                // Look ahead one sample per tracked direction, within the same
+                // controls. Only the power enters the cache. Feed gains and
+                // filter history still advance in the original sample order.
+                if (psr_auto && *psr_auto != detail::PsrLayout::surround_7_1 && controls.arc_cap &&
+                    !uniform && !sphere && spread.second > 0 && std::abs(el) < 90) {
+                    for (unsigned i = 0; i < psr_scratch->histories.size() && ++sample < span.end; ++i) {
+                        // Controlled objects have only physical ramps.
+                        const auto& next = std::get<PhysicalRamp>(motion_at(span.object, sample));
+                        const auto future = point_angles(sample_physical(next, sample), controls, next);
+                        if (!future) break; // Report errors only when their sample is due.
+                        const auto [a, e] = *future;
+                        // Equal latitudes can reuse the scalar fixed grid. At the
+                        // poles the longitude grid collapses to a single cap.
+                        if (e == el || std::abs(e) == 90) continue;
+                        PsrKey other = key;
+                        other.azimuth = spread.first == 360 ? 0 : a;
+                        other.elevation = e;
+                        // A small fraction of one cell keeps most bearings on
+                        // a common face. Every hit still validates both rays.
+                        const auto turn = std::remainder(other.azimuth - key.azimuth, 360.);
+                        if (std::abs(turn) + std::abs(el - e) > detail::psr::cell_degrees / 8. || cached(other))
+                            continue;
+                        using detail::psr::Pair;
+                        const auto pair = detail::psr_cap_pair(*psr_auto, Pair{az, a}, Pair{el, e},
+                                                               spread, radial, *psr_scratch);
+                        remember(other, pair[1]);
+                        return remember(key, pair[0]);
+                    }
+                }
+#endif
+                return remember(key, detail::psr_extent_power(psr_auto, az, el, controls.arc_cap, spread, radial,
+                                                             psr_scratch.get()));
             }();
             power.resize(targets.size());
             for (std::size_t c = 0; c < targets.size(); ++c) power[c] = result.power[targets[c]];
@@ -810,7 +865,8 @@ struct ObjectCalculator {
     }
 
     void render(const PhysicalRamp& ramp, const float* input, ObjectBuffer& out,
-                std::int64_t origin, std::int64_t sample, std::int64_t stop, const PointPanning& controls) {
+                std::int64_t origin, std::int64_t sample, std::int64_t stop, const PointPanning& controls,
+                PhysicalSpan span) {
         Gains values(targets.size());
         const auto& a = ramp.first.position;
         const auto& b = ramp.last.position;
@@ -825,12 +881,12 @@ struct ObjectCalculator {
                 const auto& radius = controls.radius;
                 power_gains(state.gain / std::max(1.0, std::min(radius.radius, radius.radius_aux)), values);
             } else {
-                gains(state, values, controls, ramp);
+                gains(state, values, controls, ramp, span, sample);
             }
             out.physical(input, sample - origin, 1, values);
         }
         if (sample < stop) {
-            gains(ramp.last, values, controls, ramp);
+            gains(ramp.last, values, controls, ramp, span, sample);
             out.physical(input, sample - origin, stop - sample, values);
         }
         // A subsequent frame may enable smoothing after an instantaneous step.
@@ -962,7 +1018,7 @@ struct ObjectCalculator {
             // Updates covered by a matrix still determine the position
             // and ramp phase when ordinary panning resumes.
             while (begin < stop) {
-                auto end = stop;
+                auto motion_end = stop;
                 if (update != object.updates.end()) {
                     const auto at = std::visit([](const auto& ramp) { return ramp.begin_sample; }, *update);
                     if (at <= begin) {
@@ -970,10 +1026,11 @@ struct ObjectCalculator {
                         ++update;
                         continue;
                     }
-                    end = std::min(end, at);
+                    motion_end = std::min(stop, at);
                 }
                 // Geometry and angular controls may change independently,
                 // including while a replacement matrix was active.
+                auto end = stop;
                 const auto at_sample = [&](auto& spans, auto& value) {
                     const auto offset = static_cast<std::uint32_t>(begin - origin);
                     while (!spans.empty() && spans.front().end <= offset) spans = spans.subspan(1);
@@ -989,9 +1046,11 @@ struct ObjectCalculator {
                 };
                 if (controls) at_sample(spreads, panning.spread);
                 if (geometry) at_sample(radii, panning.radius);
+                const PhysicalSpan span{object, end};
+                end = std::min(end, motion_end);
                 std::visit([&](const auto& ramp) {
                     if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, PhysicalRamp>)
-                        render(ramp, input, buffer, origin, begin, end, panning);
+                        render(ramp, input, buffer, origin, begin, end, panning, span);
                     else
                         render(ramp, input, buffer, origin, begin, end);
                 }, *active);

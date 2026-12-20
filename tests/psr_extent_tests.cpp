@@ -245,6 +245,34 @@ void ray_motion(Layout layout) {
     }
 }
 
+#ifdef OOA_PSR_PAIRED
+void paired_motion(PsrLayout layout) {
+    using namespace ooa::detail::psr;
+    ExtentScratch scratch;
+    // Two nearby centres can send individual bearings to opposite
+    // hemispheres or across different faces. The equator uses only
+    // one grid, and a near-pole latitude can round to unit sine.
+    const auto compare = [&](Pair az, Pair el, double width, double height) {
+        const ooa::PointSpread spread{0, 2, width, height};
+        const ooa::PointRadius radius{0, 2, .75, 2.};
+        const auto pair = ooa::detail::psr_cap_pair(layout, az, el, spread, radius, scratch);
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto scalar = ooa::detail::psr_extent_power(layout, az[i], el[i], true, spread, radius);
+            if (scalar.power != pair[i].power || scalar.scale_radius != pair[i].scale_radius)
+                throw std::runtime_error("paired PSR changed individual powers");
+        }
+    };
+    for (const auto width : {0., 137., 354., 360.}) {
+        for (const auto height : {3., 120., 151., 354.}) {
+            compare(Pair{179.75, -179.75}, Pair{0., -.25}, width, height);
+            compare(Pair{-179.8, 179.8}, Pair{.25, -.25}, width, height);
+            compare(Pair{30., 30.2}, Pair{89.9999999, 89.9}, width, height);
+            compare(Pair{-135., -135.1}, Pair{-45., -44.9}, width, height);
+        }
+    }
+}
+#endif
+
 // Each side has two real and two virtual speakers. At height 1/4 the
 // two diagonal splits put that height entirely on opposite endpoints.
 // Their mean leaves direct amplitudes 1/2 and 1/4 at the chosen bearing.
@@ -310,6 +338,10 @@ void upper_motion(PsrLayout layout, const auto& hull, const auto& speakers) {
 int main() {
     try {
         longitude_motion();
+#ifdef OOA_PSR_PAIRED
+        paired_motion(PsrLayout::surround_5_1_4);
+        paired_motion(PsrLayout::surround_7_1_4);
+#endif
         using namespace ooa::detail::psr;
         virtual_sides(PsrLayout::surround_5_1_4, equator5, virtual5, folds5);
         virtual_sides(PsrLayout::surround_7_1_4, equator7, virtual7, folds7);

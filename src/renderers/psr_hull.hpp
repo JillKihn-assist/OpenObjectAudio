@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <numbers>
+#include <type_traits>
 
 namespace ooa::detail::psr {
 
@@ -15,6 +17,10 @@ namespace ooa::detail::psr {
 #if defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && __has_cpp_attribute(clang::always_inline)
 #define OOA_PSR_INLINE [[clang::always_inline]]
 inline constexpr bool sparse_triangles = true;
+#if defined(__aarch64__) && defined(FP_FAST_FMA) && __has_builtin(__builtin_elementwise_fma) && \
+    __has_builtin(__builtin_elementwise_min) && __has_builtin(__builtin_elementwise_max) && __has_builtin(__builtin_reduce_and)
+#define OOA_PSR_PAIRED
+#endif
 #else
 #define OOA_PSR_INLINE
 inline constexpr bool sparse_triangles = false;
@@ -22,9 +28,24 @@ inline constexpr bool sparse_triangles = false;
 
 // Axes are front, left, up. Reflect the lower hemisphere into the upper
 // one before solving. The equator follows OOA channel order, omitting LFE.
-struct Vector {
-    double x, y, z;
+template<class T>
+struct Ray {
+    T x, y, z;
 };
+
+using Vector = Ray<double>;
+
+inline double positive(double value) noexcept { return std::max(0., value); }
+inline double minimum(double a, double b) noexcept { return std::min(a, b); }
+
+// Two nearby centres can share a face lookup when both rays stay in
+// its strict interior. Each lane keeps its own power sum.
+#ifdef OOA_PSR_PAIRED
+using Pair = double __attribute__((ext_vector_type(2)));
+inline Pair positive(Pair value) noexcept { return __builtin_elementwise_max(Pair{}, value); }
+inline Pair minimum(Pair a, Pair b) noexcept { return __builtin_elementwise_min(a, b); }
+inline bool both(auto mask) noexcept { return __builtin_reduce_and(mask) != 0; }
+#endif
 
 inline constexpr double h = std::numbers::sqrt2 / 2;
 inline constexpr Vector left{std::numbers::sqrt3 / 2, .5, 0}, right{left.x, -.5, 0}, centre{1, 0, 0};
@@ -42,7 +63,8 @@ constexpr Vector cross(Vector a, Vector b) noexcept {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
 
-constexpr double dot(Vector a, Vector b) noexcept {
+template<class T>
+constexpr T dot(Vector a, Ray<T> b) noexcept {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
@@ -63,7 +85,7 @@ struct Triangle {
     std::array<std::uint8_t, 4> face{};
     std::array<std::uint8_t, 3> slots{};
 
-    OOA_PSR_INLINE auto solve(Vector p) const noexcept {
+    OOA_PSR_INLINE auto solve(auto p) const noexcept {
         return std::array{dot(inverse[0], p), dot(inverse[1], p), dot(inverse[2], p)};
     }
 };
@@ -85,6 +107,12 @@ inline constexpr double interior = 128 * epsilon;
 inline bool inside(const std::array<double, 3>& g) noexcept {
     return g[0] > interior && g[1] > interior && g[2] > interior;
 }
+
+#ifdef OOA_PSR_PAIRED
+inline bool inside(const std::array<Pair, 3>& g) noexcept {
+    return both(minimum(minimum(g[0], g[1]), g[2]) > interior);
+}
+#endif
 
 template<std::size_t Vertices, std::size_t Faces>
 struct Hull {

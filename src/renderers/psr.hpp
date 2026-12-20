@@ -100,6 +100,37 @@ struct VirtualHull {
         }
     }
 
+    template<class T>
+    OOA_PSR_INLINE auto side(const Folds& folds, const Arc& arc, T z, T l, T r) const noexcept {
+        std::array<T, N> gains{};
+        const auto i = arc.i, j = arc.j;
+        // The horizontal contributions from both virtual speakers
+        // total z at 45°. The two diagonal splits give the smallest
+        // and largest possible left contribution. Average them before
+        // adding folded and direct amplitudes.
+        const T u = .5 * (positive(z - r) + minimum(l, z));
+        const T v = z - u;
+        const T left_direct = l - u > epsilon ? l - u : T{};
+        const T right_direct = r - v > epsilon ? r - v : T{};
+        const T first = u > h * epsilon ? u / h : T{};
+        const T second = v > h * epsilon ? v / h : T{};
+#ifdef OOA_PSR_PAIRED
+        // With the lanes occupied by different samples, address
+        // the two direct speakers by index.
+        if constexpr (std::is_same_v<T, Pair>) {
+            for (unsigned k = 0; k < N; ++k) gains[k] = first * folds[i][k] + second * folds[j][k];
+            gains[i] += left_direct;
+            gains[j] += right_direct;
+            return gains;
+        }
+#endif
+        for (unsigned k = 0; k < N; ++k) {
+            gains[k] = left_direct * direct[i][k] + right_direct * direct[j][k];
+            gains[k] += first * folds[i][k] + second * folds[j][k];
+        }
+        return gains;
+    }
+
     OOA_PSR_INLINE Gains pan(Vector p, const Folds& folds, RayHint* hint = nullptr) const noexcept {
         // Pin which product is rounded first. Loop unrolling can otherwise
         // contract opposite products on a hint hit and an ordered search.
@@ -110,25 +141,6 @@ struct VirtualHull {
             return row.x * p.x + row.y * p.y;
 #endif
         };
-        const auto side = [&](const Arc& arc, double l, double r) {
-            Gains gains{};
-            const auto i = arc.i, j = arc.j;
-            // The horizontal contributions from both virtual speakers
-            // total p.z at 45°. The two diagonal splits give the smallest
-            // and largest possible left contribution. Average them before
-            // adding folded and direct amplitudes.
-            const double u = .5 * (std::max(0., p.z - r) + std::min(l, p.z));
-            const double v = p.z - u;
-            const double left_direct = l - u > epsilon ? l - u : 0;
-            const double right_direct = r - v > epsilon ? r - v : 0;
-            const double first = u > h * epsilon ? u / h : 0;
-            const double second = v > h * epsilon ? v / h : 0;
-            for (unsigned k = 0; k < N; ++k) {
-                gains[k] = left_direct * direct[i][k] + right_direct * direct[j][k];
-                gains[k] += first * folds[i][k] + second * folds[j][k];
-            }
-            return gains;
-        };
         // A strict interior hit determines the horizontal arc. The ray can
         // still move from its side onto the polar face or back again.
         if (hint && hint->first < N) {
@@ -137,7 +149,7 @@ struct VirtualHull {
             if (a > interior && b > interior) {
                 hint->second = hint->first;
                 if (p.z > a + b + epsilon) return pole(p, folds);
-                return side(arc, a, b);
+                return side(folds, arc, p.z, a, b);
             }
         }
         for (std::uint8_t index = 0; index < N; ++index) {
@@ -146,21 +158,21 @@ struct VirtualHull {
             if (a < -epsilon || b < -epsilon) continue;
             if (hint) *hint = {index, index};
             const double l = std::max(0., a), r = std::max(0., b);
-            if (p.z <= l + r + epsilon) return side(arc, l, r);
+            if (p.z <= l + r + epsilon) return side(folds, arc, p.z, l, r);
         }
         return pole(p, folds);
     }
 
-    OOA_PSR_INLINE Gains pole(Vector p, const Folds& folds) const noexcept {
-        Gains gains{};
-        Gains cap{};
+    template<class T>
+    OOA_PSR_INLINE auto pole(Ray<T> p, const Folds& folds) const noexcept {
+        std::array<T, N> gains{}, cap{};
         for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
         for (const auto& edge : diagonals) {
-            const double distance = std::max(0., dot(edge.normal, p));
+            const T distance = positive(dot(edge.normal, p));
             for (unsigned i = 0; i < N; ++i) cap[i] += distance * edge.change[i];
         }
         for (unsigned i = 0; i < N; ++i) {
-            const double contribution = cap[i] > epsilon ? cap[i] : 0;
+            const T contribution = cap[i] > epsilon ? cap[i] : T{};
             for (unsigned k = 0; k < N; ++k) gains[k] += contribution * folds[i][k];
         }
         return gains;
