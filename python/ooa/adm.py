@@ -19,7 +19,7 @@ from pathlib import Path
 import sys
 from typing import Iterator, Optional, Tuple
 
-from . import (END, I32, I64, OK, OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, STATUS_NAMES,
+from . import (END, F64, I32, I64, OK, OUT_HEADER, P, U32, U64, CapabilityError, ClosedError, Error, STATUS_NAMES,
                signed, sized, unsigned)
 from .scene import NativeFrame, SceneFrame, _has_field
 
@@ -106,7 +106,15 @@ class BindingView(C.Structure):
         ("element_id", U64), ("signal_id", U64), ("content_id", C.c_char_p), ("channel_id", C.c_char_p),
         ("uid", C.c_char_p), ("content_occurrence", U64), ("object_path_count", U64), ("pack_path_count", U64),
         ("pack_instance", U64), ("slot", U64), ("physical_track_known", U32), ("physical_track", U32),
-        ("chna_row_known", U32), ("chna_row", U32), ("transport_id", C.c_char_p), ("transport_track", U32)]
+        ("chna_row_known", U32), ("chna_row", U32), ("transport_id", C.c_char_p), ("transport_track", U32),
+        ("matrix_channel_id", C.c_char_p), ("matrix_term_count", U64)]
+
+
+class MatrixTermView(C.Structure):
+    _fields_ = OUT_HEADER + [
+        ("channel_id", C.c_char_p), ("uid", C.c_char_p), ("transport_id", C.c_char_p),
+        ("physical_track_known", U32), ("physical_track", U32), ("chna_row_known", U32), ("chna_row", U32),
+        ("transport_track", U32), ("gain", F64)]
 
 
 class PathView(C.Structure):
@@ -142,14 +150,26 @@ class AdmTransport:
 
 
 @dataclass(frozen=True)
+class AdmMatrixTerm:
+    """A Direct Matrix input channel, its source track and its signed linear gain."""
+    channel_id: str
+    track_uid: Optional[str]
+    physical_track: Optional[int]
+    chna_row: Optional[int]
+    gain: float
+    transport_id: Optional[str] = None
+    transport_track: Optional[int] = None
+
+
+@dataclass(frozen=True)
 class AdmBinding:
-    """The source identity of one element: its TrackUID, CHNA row and physical track."""
+    """One signal's pack slot and source identity. Matrix inputs are listed in matrix_terms."""
     element_id: int
     signal_id: int
     content_id: Optional[str]
     content_occurrence: int
     channel_id: Optional[str]
-    track_uid: Optional[str]  # None for a silent slot.
+    track_uid: Optional[str]  # None for a silent slot or an output mixed from source tracks.
     object_path: Tuple[Tuple[str, int], ...]  # (audioObjectID, occurrence of that reference).
     pack_path: Tuple[str, ...]
     pack_instance: int
@@ -160,6 +180,8 @@ class AdmBinding:
     alternative_value_sets: Tuple[Optional[str], ...] = ()
     transport_id: Optional[str] = None
     transport_track: Optional[int] = None  # One-based within this transport.
+    matrix_channel_id: Optional[str] = None
+    matrix_terms: Tuple[AdmMatrixTerm, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -558,12 +580,23 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
             path = sized(PathView)
             check("adm_binding_path", lib.call("adm_binding_path", handle, i, PACK_PATH, j, C.addressof(path)))
             packs.append(_text(path.id))
+        terms = []
+        if _has_field(b, "matrix_term_count"):
+            for j in range(b.matrix_term_count):
+                term = sized(MatrixTermView)
+                check("adm_matrix_term", lib.call("adm_matrix_term", handle, i, j, C.addressof(term)))
+                terms.append(AdmMatrixTerm(_text(term.channel_id), _text(term.uid),
+                                           term.physical_track if term.physical_track_known else None,
+                                           term.chna_row if term.chna_row_known else None,
+                                           term.gain, _text(term.transport_id), term.transport_track or None))
         bindings.append(AdmBinding(b.element_id, b.signal_id, _text(b.content_id), b.content_occurrence,
                                    _text(b.channel_id), _text(b.uid), tuple(objects), tuple(packs), b.pack_instance,
                                    b.slot, b.physical_track if b.physical_track_known else None,
                                    b.chna_row if b.chna_row_known else None, tuple(alternatives),
                                    _text(b.transport_id) if _has_field(b, "transport_id") else None,
-                                   (b.transport_track or None) if _has_field(b, "transport_track") else None))
+                                   (b.transport_track or None) if _has_field(b, "transport_track") else None,
+                                   _text(b.matrix_channel_id) if _has_field(b, "matrix_channel_id") else None,
+                                   tuple(terms)))
     groups = []
     for i in range(v.complementary_group_count):
         g = sized(GroupView)

@@ -269,7 +269,7 @@ FrameError validate_mixes(const SceneElement& element, const std::unordered_set<
     const auto* bed = std::get_if<DirectSpeakers>(&element.content);
     const auto* hoa = std::get_if<HoaScene>(&element.content);
     const auto* point = std::get_if<MonoObject>(&element.content);
-    if ((!bed || !bed->iamf_gains.empty()) && (!hoa || !hoa->iamf_gains.empty()) &&
+    if ((!bed || !bed->iamf_gains.empty()) && (!hoa || !hoa->iamf_gains.empty() || hoa->nfc_ref_dist != 0) &&
         (!point || !point->iamf_gains.empty()))
         return FrameError::invalid_layout_mix;
     std::uint32_t begin = 0, end = 0;
@@ -349,7 +349,9 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
             for (auto id : bed->signals)
                 if (!signals.contains(id)) return FrameError::unknown_signal;
         } else if (const auto* hoa = std::get_if<HoaScene>(&element.content)) {
-            if (hoa->components.empty() || hoa->normalization > HoaNormalization::fuma) return FrameError::invalid_hoa;
+            if (hoa->components.empty() || hoa->normalization > HoaNormalization::fuma ||
+                !std::isfinite(hoa->nfc_ref_dist) || hoa->nfc_ref_dist < 0)
+                return FrameError::invalid_hoa;
             std::set<std::pair<std::uint32_t, std::int32_t>> harmonics;
             for (const auto& c : hoa->components) {
                 const auto magnitude = static_cast<std::uint32_t>(c.degree < 0 ? -std::int64_t{c.degree} : c.degree);

@@ -124,10 +124,10 @@ class PointGeometryStruct(C.Structure):
 
 # Match both C element structures. 32-bit ABIs reserve a word after
 # point_controls so geometry always starts beyond the ABI 1.34 tail padding.
-ELEMENT_POINT_FIELDS = [("point_controls", C.POINTER(PointControlsStruct))]
+ELEMENT_TAIL_FIELDS = [("point_controls", C.POINTER(PointControlsStruct))]
 if C.sizeof(P) == 4:
-    ELEMENT_POINT_FIELDS.append(("reserved_after_controls", U32))
-ELEMENT_POINT_FIELDS.append(("point_geometry", C.POINTER(PointGeometryStruct)))
+    ELEMENT_TAIL_FIELDS.append(("reserved_after_controls", U32))
+ELEMENT_TAIL_FIELDS.extend([("point_geometry", C.POINTER(PointGeometryStruct)), ("hoa_nfc_ref_dist", F64)])
 
 
 class ElementView(C.Structure):
@@ -136,7 +136,7 @@ class ElementView(C.Structure):
         ("signal_count", U32), ("speakers", Array), ("bed_instance", U32), ("bed_role", U32), ("isf_format", U32),
         ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32),
         ("iamf_gains", Array), ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-        ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)] + ELEMENT_POINT_FIELDS
+        ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)] + ELEMENT_TAIL_FIELDS
 
 
 class UpdateView(C.Structure):
@@ -359,6 +359,7 @@ class Element:
     layout_mixes: Tuple[LayoutMix, ...] = ()
     point_controls: Optional[PointControls] = None
     point_geometry: Optional[PointGeometry] = None
+    hoa_nfc_ref_dist: float = 0.0  # HOA near-field compensation reference distance in metres. Zero disables it.
 
 
 @dataclass(frozen=True)
@@ -663,7 +664,8 @@ def copy_frame(library, frame) -> SceneFrame:
                                 components, normalization, e.gain_smoothing if _has_field(e, "gain_smoothing") else 0.0,
                                 _has_field(e, "reset_gain_history") and bool(e.reset_gain_history),
                                 _layout_mixes(e.layout_mixes) if _has_field(e, "layout_mixes") else (),
-                                _point_controls(e), _point_geometry(e)))
+                                _point_controls(e), _point_geometry(e),
+                                e.hoa_nfc_ref_dist if _has_field(e, "hoa_nfc_ref_dist") else 0.0))
     updates = []
     for i in range(info.update_count):
         u = sized(UpdateView)

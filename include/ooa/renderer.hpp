@@ -40,6 +40,12 @@ struct EarRendererOptions {
     // Preserve identity matches and route missing bed channels by direction
     // on qualified loudspeaker layouts. LFE needs a dedicated output.
     bool adapt_bed = false;
+    // Common physical or virtual loudspeaker radius in metres, 0.1 to 100.
+    // Zero leaves it unspecified. HOA with nonzero nfc_ref_dist then
+    // returns unsupported_hoa, even on a layout with unit directions.
+    double hoa_playback_distance_m{};
+    // Physical point panning on the nominal 5.1 bus (TS 103 584).
+    bool psr_5_1{};
 };
 
 struct RendererSetup {
@@ -51,13 +57,14 @@ struct RendererSetup {
 // consists of the frame's bound elements. Native sidecar blobs remain opaque.
 class EarRenderer final {
 public:
-    // An options screen whose edges are undefined returns invalid_screen.
+    // Undefined screen edges return invalid_screen. A nonzero playback
+    // radius outside the supported range returns unsupported_hoa.
     [[nodiscard]] static OOA_CPP_PUBLIC RendererSetup create(SpeakerLayout target, std::uint32_t sample_rate,
         std::uint64_t epoch, EarRendererOptions options = {});
     OOA_CPP_PUBLIC ~EarRenderer();
 
     // Resume a live stream independently in a new epoch, at the same next
-    // sample and with its object gains, delay and FIR history. Returns null
+    // sample and with its object gains, delay and filter history. Returns null
     // after drain or a successful flush, until reset.
     [[nodiscard]] OOA_CPP_PUBLIC std::unique_ptr<EarRenderer> clone(std::uint64_t new_epoch) const;
 
@@ -68,7 +75,10 @@ public:
     [[nodiscard]] OOA_CPP_PUBLIC bool supports_objects() const noexcept;
     // Higher-order Ambisonics elements decode on the targets that admit
     // objects (BS.2127 AllRAD design over the same point source panner);
-    // other targets return unsupported_hoa.
+    // other targets return unsupported_hoa. Near-field compensation also
+    // requires a playback radius. Conversion between unequal radii covers
+    // orders 1 to 7 at 8 to 384 kHz. Its IIR state ends with each component
+    // and adds no delay or flush samples.
     [[nodiscard]] OOA_CPP_PUBLIC bool supports_hoa() const noexcept;
     // Qualified target for ADM DirectSpeakers. Source metadata and fallback
     // direction are checked when processing each element.

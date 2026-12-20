@@ -619,6 +619,8 @@ ooa_status OOA_CALL adm_binding(const ooa_adm_metadata* metadata, uint64_t index
 #ifdef OOA_HAVE_ADM
     if (!metadata || index >= metadata->data->elements.size()) return OOA_INVALID_ARGUMENT;
     const auto& e = metadata->data->elements[static_cast<size_t>(index)];
+    if (e.matrix_channel_id && out && out->struct_size < OOA_END_FIELD(ooa_adm_binding_view, matrix_term_count))
+        return OOA_ABI_MISMATCH;
     ooa_adm_binding_view v{};
     v.element_id = static_cast<uint64_t>(e.element);
     v.signal_id = static_cast<uint64_t>(e.signal);
@@ -638,6 +640,31 @@ ooa_status OOA_CALL adm_binding(const ooa_adm_metadata* metadata, uint64_t index
     v.chna_row = e.chna_row.value_or(0);
     v.transport_id = text(e.transport_id);
     v.transport_track = e.transport_track.value_or(0);
+    v.matrix_channel_id = text(e.matrix_channel_id);
+    v.matrix_term_count = e.matrix_terms.size();
+    return output(out, v);
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL adm_matrix_term(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t index,
+                                    ooa_adm_matrix_term_view* out) noexcept {
+#ifdef OOA_HAVE_ADM
+    if (!metadata || binding >= metadata->data->elements.size()) return OOA_INVALID_ARGUMENT;
+    const auto& terms = metadata->data->elements[static_cast<size_t>(binding)].matrix_terms;
+    if (index >= terms.size()) return OOA_INVALID_ARGUMENT;
+    const auto& t = terms[static_cast<size_t>(index)];
+    ooa_adm_matrix_term_view v{};
+    v.channel_id = t.channel_id.c_str();
+    v.uid = text(t.uid);
+    v.physical_track_known = t.physical_track.has_value();
+    v.physical_track = t.physical_track.value_or(0);
+    v.chna_row_known = t.chna_row.has_value();
+    v.chna_row = t.chna_row.value_or(0);
+    v.transport_id = text(t.transport_id);
+    v.transport_track = t.transport_track.value_or(0);
+    v.gain = t.gain;
     return output(out, v);
 #else
     return OOA_UNSUPPORTED;

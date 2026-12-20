@@ -1,4 +1,4 @@
-add_library(ooa_adm_binding STATIC src/adm/binding.cpp src/adm/pack_allocation.cpp)
+add_library(ooa_adm_binding STATIC src/adm/binding.cpp src/adm/matrix.cpp src/adm/pack_allocation.cpp)
 target_link_libraries(ooa_adm_binding PUBLIC ooa_adm_document)
 target_include_directories(ooa_adm_binding PUBLIC "${PROJECT_SOURCE_DIR}/include")
 set_target_properties(ooa_adm_binding PROPERTIES CXX_EXTENSIONS OFF)

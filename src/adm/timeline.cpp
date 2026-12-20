@@ -21,7 +21,7 @@ struct HoaTarget {
     std::uint32_t order;
     std::int32_t degree;
     std::optional<std::string> normalization; // A shared channel may inherit different pack defaults.
-    double nfc_ref_dist;
+    std::optional<double> nfc_ref_dist;
     bool screen_ref;
     double gain;
 };
@@ -205,11 +205,10 @@ HoaTarget read_target(const adm::AudioBlockFormatHoa& block, const adm::AudioCha
         ctx.fail(Kind::invalid, "order/degree", "HOA requires nonnegative order and |degree| <= order");
     if (order > 31)
         ctx.fail(Kind::unsupported, "order", "HOA order exceeds 31");
-    const auto distance = block.get<adm::NfcRefDist>().get();
-    if (distance < 0)
-        ctx.fail(Kind::invalid, "nfcRefDist", "negative HOA reference distance");
-    HoaTarget target{static_cast<std::uint32_t>(order), degree, {}, distance,
+    HoaTarget target{static_cast<std::uint32_t>(order), degree, {}, {},
                      block.get<adm::ScreenRef>().get(), block.get<adm::Gain>().asLinear()};
+    if (!block.isDefault<adm::NfcRefDist>())
+        target.nfc_ref_dist = block.get<adm::NfcRefDist>().get();
     if (!block.isDefault<adm::Normalization>())
         target.normalization = block.get<adm::Normalization>().get();
     return target;
@@ -468,6 +467,17 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
         Block block;
         block.target = read_target(value, *channel.definition, raw, block_ctx,
                                    bound.document->explicit_version.value_or(0));
+        if constexpr (std::is_same_v<B, adm::AudioBlockFormatHoa>) {
+            // Compare the authored decimal with pack declarations before
+            // libadm's float conversion can round distinct radii together.
+            for (const auto* p : properties) {
+                if (p->local_name != "nfcRefDist") continue;
+                const auto radius = xml_number(p->value);
+                if (!radius || *radius < 0)
+                    block_ctx.fail(Kind::invalid, "nfcRefDist", "invalid HOA reference distance");
+                std::get<HoaTarget>(block.target).nfc_ref_dist = radius;
+            }
+        }
         if (auto* state = std::get_if<AdmPolarState>(&block.target)) {
             state->zone_exclusion = read_zones(*bound.document, properties, index, block_ctx);
             if constexpr (std::is_same_v<B, adm::AudioBlockFormatObjects>) {
@@ -564,8 +574,6 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
 
 HoaNormalization hoa_normalization(const HoaPackParameters& pack, const HoaTarget& block,
                                    const Context& ctx) {
-    if (block.nfc_ref_dist != 0 || pack.nfc_ref_dist.value_or(0) != 0)
-        ctx.fail(Kind::unsupported, "nfcRefDist", "HOA near-field compensation");
     if (block.screen_ref || pack.screen_ref.value_or(false))
         ctx.fail(Kind::unsupported, "screenRef", "screen-relative HOA");
     if (pack.normalization && block.normalization && pack.normalization != block.normalization)
@@ -596,6 +604,14 @@ HoaScene read_hoa_scene(const BoundPresentation& bound, const std::vector<Channe
         if (target.gain * item.gain != 1.0)
             ctx.fail(Kind::unsupported, "gain", "HOA requires unit effective gain per component");
         const auto normalization = hoa_normalization(*item.hoa, target, ctx);
+        const auto& pack_radius = item.hoa->nfc_ref_dist;
+        if (pack_radius && target.nfc_ref_dist && pack_radius != target.nfc_ref_dist)
+            ctx.fail(Kind::unsupported, "nfcRefDist", "conflicting HOA pack and block radii");
+        const auto radius = target.nfc_ref_dist.value_or(pack_radius.value_or(0));
+        if (i == first)
+            scene.nfc_ref_dist = radius;
+        else if (scene.nfc_ref_dist != radius)
+            ctx.fail(Kind::unsupported, "nfcRefDist", "HOA components have different reference radii");
         if (i == first)
             scene.normalization = normalization;
         else if (scene.normalization != normalization)
@@ -658,7 +674,7 @@ bool CompiledTimeline::diffuse() const noexcept {
     return false;
 }
 
-CompiledTimeline compile_timeline(BoundPresentation&& presentation, const TimelineLimits& limits) {
+CompiledTimeline compile_timeline(BoundPresentation&& presentation, const TimelineLimits& limits, LiveHoaIds* live) {
     auto data = std::make_shared<CompiledTimeline::Data>();
     data->bound = std::move(presentation);
     data->frame_metadata_limit = limits.max_frame_metadata_bytes;
@@ -785,6 +801,36 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
                 endpoint(origin + block.ramp_end, details);
             }
         }
+    }
+    if (live) {
+        // A live full frame can renumber objects or move an unchanged UID
+        // to another physical track. Key IIR history by the authored path
+        // and UID. Keep these IDs outside the physical and matrix ranges.
+        std::map<std::string, ElementId> current;
+        for (auto& time : data->times) {
+            if (!time.hoa || time.hoa->nfc_ref_dist == 0) continue;
+            const auto& first = bound.items[time.item];
+            auto path = bound.programme.value_or("");
+            const auto append = [&](const PathOccurrence& ref) {
+                path += "/" + ref.id + ":" + std::to_string(ref.occurrence);
+            };
+            if (first.content) append(*first.content);
+            for (const auto& object : first.objects) append(object);
+            path += "/" + first.pack_path.front() + ":" + std::to_string(first.pack_instance);
+            const auto prior = live->packs.find(path);
+            const auto id = prior == live->packs.end() ? ElementId(live->next++) : prior->second;
+            current.emplace(std::move(path), id);
+            for (std::size_t n = 0; n < time.hoa->components.size(); ++n) {
+                auto& item = data->bound.items[time.item + n];
+                item.element = id;
+                if (item.uid) {
+                    const auto uid = adm::parseAudioTrackUidId(*item.uid).get<adm::AudioTrackUidIdValue>().get();
+                    item.signal = SignalId((std::uint64_t{1} << 32) | uid);
+                    time.hoa->components[n].signal = item.signal;
+                }
+            }
+        }
+        live->packs = std::move(current);
     }
     return CompiledTimeline(std::move(data));
 }

@@ -106,7 +106,7 @@ OOA_LAYOUT(ooa_element_view,
     OOA_FIELD_END(lfe_bypass), OOA_FIELD_END(joc_row), OOA_FIELD_END(iamf_gains), OOA_FIELD_END(hoa_components),
     OOA_FIELD_END(hoa_normalization), OOA_FIELD_END(reserved_hoa), OOA_FIELD_END(gain_smoothing),
     OOA_FIELD_END(reset_gain_history), offsetof(T, layout_mixes), OOA_FIELD_END(layout_mixes),
-    OOA_FIELD_END(point_controls), offsetof(T, point_geometry), OOA_FIELD_END(point_geometry))
+    OOA_FIELD_END(point_controls), offsetof(T, point_geometry), OOA_FIELD_END(point_geometry), OOA_FIELD_END(hoa_nfc_ref_dist))
 OOA_LAYOUT(ooa_motion,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
     OOA_FIELD_END(first), OOA_FIELD_END(last), OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction),
@@ -192,7 +192,7 @@ OOA_LAYOUT(ooa_element_desc,
     OOA_FIELD_END(adm_direct_speaker), OOA_FIELD_END(iamf_gains), OOA_FIELD_END(hoa_components),
     OOA_FIELD_END(hoa_normalization), OOA_FIELD_END(reserved_hoa), OOA_FIELD_END(gain_smoothing),
     OOA_FIELD_END(reset_gain_history), OOA_FIELD_END(layout_mixes), OOA_FIELD_END(point_controls),
-    offsetof(T, point_geometry), OOA_FIELD_END(point_geometry))
+    offsetof(T, point_geometry), OOA_FIELD_END(point_geometry), OOA_FIELD_END(hoa_nfc_ref_dist))
 OOA_LAYOUT(ooa_adm_direct_speaker_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(reserved), OOA_FIELD_END(azimuth), OOA_FIELD_END(elevation),
     OOA_FIELD_END(distance), OOA_FIELD_END(gain), OOA_FIELD_END(azimuth_min), OOA_FIELD_END(azimuth_max),
@@ -217,7 +217,7 @@ OOA_LAYOUT(ooa_render_config,
     OOA_FIELD_END(adm_screen_mode), OOA_FIELD_END(adm_screen_reserved), OOA_FIELD_END(adm_screen),
     OOA_FIELD_END(decorrelation), OOA_FIELD_END(decorrelation_reserved),
     OOA_FIELD_END(binaural_block_samples), OOA_FIELD_END(binaural_reserved), OOA_FIELD_END(binaural_filters),
-    OOA_FIELD_END(dts_playback))
+    OOA_FIELD_END(dts_playback), OOA_FIELD_END(hoa_playback_distance_m))
 OOA_LAYOUT(ooa_audio_buffer,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_count), OOA_FIELD_END(frame_capacity), OOA_FIELD_END(planes),
     OOA_FIELD_END(sample_strides))
@@ -300,7 +300,7 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(adm_serial_push), OOA_FIELD_END(adm_serial_read), OOA_FIELD_END(adm_serial_remaining),
     OOA_FIELD_END(adm_serial_reset), OOA_FIELD_END(adm_serial_metadata),
     OOA_FIELD_END(adm_serial_change), OOA_FIELD_END(adm_serial_chunk_element), OOA_FIELD_END(adm_file_transports),
-    OOA_FIELD_END(adm_reader_open_multi), OOA_FIELD_END(adm_serial_read_multi))
+    OOA_FIELD_END(adm_reader_open_multi), OOA_FIELD_END(adm_serial_read_multi), OOA_FIELD_END(adm_matrix_term))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))
@@ -448,7 +448,13 @@ OOA_LAYOUT(ooa_adm_binding_view,
     OOA_FIELD_END(channel_id), OOA_FIELD_END(uid), OOA_FIELD_END(content_occurrence),
     OOA_FIELD_END(object_path_count), OOA_FIELD_END(pack_path_count), OOA_FIELD_END(pack_instance),
     OOA_FIELD_END(slot), OOA_FIELD_END(physical_track_known), OOA_FIELD_END(physical_track),
-    OOA_FIELD_END(chna_row_known), OOA_FIELD_END(chna_row), OOA_FIELD_END(transport_id), OOA_FIELD_END(transport_track))
+    OOA_FIELD_END(chna_row_known), OOA_FIELD_END(chna_row), OOA_FIELD_END(transport_id), OOA_FIELD_END(transport_track),
+    OOA_FIELD_END(matrix_channel_id), OOA_FIELD_END(matrix_term_count))
+OOA_LAYOUT(ooa_adm_matrix_term_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(channel_id), OOA_FIELD_END(uid), OOA_FIELD_END(transport_id),
+    OOA_FIELD_END(physical_track_known), OOA_FIELD_END(physical_track), OOA_FIELD_END(chna_row_known),
+    OOA_FIELD_END(chna_row), OOA_FIELD_END(transport_track), OOA_FIELD_END(gain))
 OOA_LAYOUT(ooa_adm_path_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(id), OOA_FIELD_END(occurrence), OOA_FIELD_END(alternative_value_set))

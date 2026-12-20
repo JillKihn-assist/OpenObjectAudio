@@ -183,6 +183,7 @@ void OOA_CALL adm_metadata_release(ooa_adm_metadata*) noexcept;
 ooa_status OOA_CALL adm_metadata_info(const ooa_adm_metadata*, ooa_adm_metadata_view*) noexcept;
 ooa_status OOA_CALL adm_programme(const ooa_adm_metadata*, uint64_t index, ooa_adm_programme_view*) noexcept;
 ooa_status OOA_CALL adm_binding(const ooa_adm_metadata*, uint64_t index, ooa_adm_binding_view*) noexcept;
+ooa_status OOA_CALL adm_matrix_term(const ooa_adm_metadata*, uint64_t, uint64_t, ooa_adm_matrix_term_view*) noexcept;
 ooa_status OOA_CALL adm_binding_path(const ooa_adm_metadata*, uint64_t binding_index, uint32_t kind, uint64_t index, ooa_adm_path_view*) noexcept;
 ooa_status OOA_CALL adm_direct_speaker(const ooa_frame*, uint32_t element_index, ooa_adm_direct_speaker_view*) noexcept;
 ooa_status OOA_CALL iamf_catalogue_create(const ooa_probe_input*, ooa_iamf_catalogue**, ooa_diagnostic*) noexcept;

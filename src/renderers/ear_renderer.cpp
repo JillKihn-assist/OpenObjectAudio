@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/renderer.hpp"
+#include "hoa_nfc.hpp"
 #include "layout_mix.hpp"
 #include "mix_levels.hpp"
+#include "psr_51.hpp"
 #include "../adm_screen.hpp"
 #include "../nominal_speaker.hpp"
 #include "../sample_interpolation.hpp"
@@ -67,6 +69,7 @@ struct PannerLayout {
     ear::Layout layout;
     std::vector<std::size_t> target_indices;
     std::optional<detail::AdmScreenEdges> screen{};
+    bool psr_5_1{};
 };
 
 // A target is matched to a BS.2051 layout, or to a base layout extended with
@@ -290,7 +293,7 @@ struct ObjectCalculator {
 
     explicit ObjectCalculator(const PannerLayout& profile)
         : calculator(profile.layout), targets(profile.target_indices),
-          direct(targets.size()), diffuse(targets.size()), screen(profile.screen) {
+          direct(targets.size()), diffuse(targets.size()), screen(profile.screen), psr_5_1(profile.psr_5_1) {
         const auto& layout = profile.layout;
         for (std::size_t c = 0; c < layout.channels().size(); ++c) {
             const auto& channel = layout.channels()[c];
@@ -315,6 +318,7 @@ struct ObjectCalculator {
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
     std::optional<detail::AdmScreenEdges> screen; // Of the reproduction screen.
+    bool psr_5_1{};
     // BS.2127 splits an object's gains into a direct part, scaled by
     // sqrt(1 - diffuse), and a diffuse part, scaled by sqrt(diffuse).
     enum class Part { direct, diffuse } part = Part::direct;
@@ -643,6 +647,21 @@ struct ObjectCalculator {
         const AdmExtent extent{controls.arc_cap ? spread.second : spread.first, spread.second, 0};
         const auto& radial = controls.radius;
         const bool interval = radial.radius != radial.radius_aux;
+        if (psr_5_1) {
+            // The PSR point model supplies directional gains. Snap, screen
+            // remapping, exclusions and subsequent smoothing stay in OOA.
+            if (spread.first || spread.second || interval || radial.radius < 1.0)
+                throw RenderError::unsupported_object_layout;
+            const auto gains = detail::psr_51_gains(az, el);
+            power.resize(targets.size());
+            for (std::size_t c = 0; c < targets.size(); ++c) {
+                const auto g = gains[targets[c]];
+                power[c] = g * g;
+            }
+            if (!controls.excluded.empty()) redistribute(controls.excluded);
+            power_gains(state.gain / radial.radius, out);
+            return;
+        }
         // OOA radial rule: EAR distance-dependent width inside the unit
         // sphere, inverse-distance pressure outside. Average endpoint
         // powers for radial spread, including at the listener.
@@ -966,6 +985,9 @@ struct HoaCalculator {
     using Harmonic = std::pair<std::uint32_t, std::int32_t>;
     std::map<Harmonic, std::vector<double>> columns;
     std::vector<float> gain;
+    using FilterId = std::tuple<ElementId, SignalId, std::uint32_t, std::int32_t, HoaNormalization, double>;
+    using History = std::map<FilterId, detail::HoaNfcFilter>;
+    std::vector<float> filtered;
 
     static double factorial_ratio(std::uint32_t n, std::uint32_t m) { // (n - m)! / (n + m)!
         double ratio = 1;
@@ -1054,7 +1076,23 @@ struct HoaCalculator {
         }
     }
 
-    void render(const HoaScene& hoa, const SceneFrame& frame, RenderedAudio& out) {
+    void render(ElementId id, const HoaScene& hoa, const SceneFrame& frame, RenderedAudio& out,
+                double playback_m, const History& prior, History& next) {
+        // Resolve the filters even for components with zero projection on
+        // this layout. A new signal or encoding starts with silent history.
+        std::vector<detail::HoaNfcFilter*> filters;
+        if (hoa.nfc_ref_dist != 0 && hoa.nfc_ref_dist != playback_m) {
+            filters.reserve(hoa.components.size());
+            for (const auto& c : hoa.components) {
+                const FilterId key{id, c.signal, c.order, c.degree, hoa.normalization, hoa.nfc_ref_dist};
+                const auto previous = prior.find(key);
+                auto filter = previous == prior.end()
+                    ? detail::HoaNfcFilter::create(c.order, out.info.sample_rate, hoa.nfc_ref_dist, playback_m)
+                    : std::optional{previous->second};
+                if (!filter) throw RenderError::unsupported_hoa;
+                filters.push_back(c.order ? &next.emplace(key, *filter).first->second : nullptr);
+            }
+        }
         prepare(hoa);
         // N3D components are orthonormal under the sphere average. The
         // quadrature integrates their products exactly (degree <= 62).
@@ -1073,8 +1111,28 @@ struct HoaCalculator {
                 gain[n] = static_cast<float>(std::pow(10.0, db / 20.0));
             }
         }
-        for (const auto& c : hoa.components) {
+        for (std::size_t k = 0; k < hoa.components.size(); ++k) {
+            const auto& c = hoa.components[k];
             const auto& signal = frame.plane(c.signal)->samples;
+            auto* filter = filters.empty() ? nullptr : filters[k];
+            if (filter) {
+                // Each IIR runs once per component before the AllRAD mix.
+                // Advance through codec padding with silence so only the
+                // response of earlier valid samples can reach the next block.
+                const auto begin = info.codec_valid.begin.value_or(0);
+                const auto end = info.codec_valid.end.value_or(info.sample_count);
+                filtered.resize(signal.size());
+                for (std::size_t n = 0; n < signal.size(); ++n) {
+                    double x = 0;
+                    if (n >= begin && n < end) {
+                        x = signal[n];
+                        if (!gain.empty()) x *= gain[n];
+                    }
+                    const double y = filter->process(x);
+                    if (!(std::abs(y) <= std::numeric_limits<float>::max())) throw RenderError::numeric_overflow;
+                    filtered[n] = static_cast<float>(y);
+                }
+            }
             const auto& column = columns.at({c.order, c.degree});
             const auto m = static_cast<std::uint32_t>(std::abs(c.degree));
             const double conversion = norm(HoaNormalization::n3d, c.order, m) / norm(hoa.normalization, c.order, m);
@@ -1082,8 +1140,8 @@ struct HoaCalculator {
                 const auto coefficient = static_cast<float>(column[ch] * scale * conversion);
                 if (coefficient == 0) continue;
                 auto& plane = out.planes[targets[ch]];
-                if (gain.empty()) {
-                    for (std::size_t n = 0; n < signal.size(); ++n) plane[n] += coefficient * signal[n];
+                if (filter || gain.empty()) {
+                    mix(filter ? filtered : signal, plane, coefficient);
                 } else {
                     for (std::size_t n = 0; n < signal.size(); ++n) plane[n] += coefficient * (gain[n] * signal[n]);
                 }
@@ -1315,20 +1373,24 @@ struct EarRenderer::AdmDirectPanner : Panner<AdmDirectCalculator> {
     using Panner::Panner;
 };
 struct EarRenderer::HoaDecoder : Panner<HoaCalculator> {
-    using Panner::Panner;
+    HoaDecoder(std::shared_ptr<const PannerLayout> profile, double radius)
+        : Panner(std::move(profile)), playback_m(radius) {}
+    double playback_m;
+    HoaCalculator::History history;
 };
 
 EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
                          const EarRendererOptions& options)
     : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch), adapt_bed_(options.adapt_bed) {
     if (auto layout = panner_layout(target_)) {
+        layout->psr_5_1 = options.psr_5_1;
         if (options.screen) layout->screen = detail::adm_screen_edges(*options.screen);
         auto profile = std::make_shared<const PannerLayout>(std::move(*layout));
         try {
             auto panner = std::make_unique<ObjectPanner>(profile);
             if (panner->get().reproduces_speaker_directions(profile->layout)) {
                 objects_ = std::move(panner);
-                hoa_ = std::make_unique<HoaDecoder>(profile);
+                hoa_ = std::make_unique<HoaDecoder>(profile, options.hoa_playback_distance_m);
             }
         } catch (const ear::invalid_argument&) {
             // The backend found an uncovered direction during setup. Native
@@ -1361,7 +1423,18 @@ RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rat
     if (!validate_layout(target)) return {RenderError::invalid_layout, {}};
     if (sample_rate == 0) return {RenderError::invalid_sample_rate, {}};
     if (options.screen && !is_valid(*options.screen)) return {RenderError::invalid_screen, {}};
+    if (options.hoa_playback_distance_m != 0 && !detail::HoaNfcFilter::valid_radius(options.hoa_playback_distance_m))
+        return {RenderError::unsupported_hoa, {}};
     try {
+        if (options.psr_5_1) {
+            const auto standard = make_layout(LayoutPreset::surround_5_1);
+            const auto same_direction = [](const Speaker& a, const Speaker& b) {
+                return a.role == b.role && (a.role == SpeakerRole::lfe ||
+                    (a.position->azimuth == b.position->azimuth && a.position->elevation == b.position->elevation));
+            };
+            if (!std::ranges::equal(target, standard, same_direction))
+                return {RenderError::unsupported_object_layout, {}};
+        }
         auto renderer =
             std::unique_ptr<EarRenderer>(new EarRenderer(std::move(target), sample_rate, epoch, options));
         if ((options.decorrelate || options.adapt_bed) && !renderer->supports_adm_direct_speakers())
@@ -1412,6 +1485,7 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
     // Commit only after all elements and the decorrelator have succeeded.
     // Objects absent from this frame release their history at the same point.
     ObjectCalculator::History next_gains;
+    HoaCalculator::History next_filters;
     for (const auto& element : data.elements) {
         try {
             if (const auto* object = std::get_if<MonoObject>(&element.content)) {
@@ -1423,7 +1497,8 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
                 render_bed(*bed, frame, out, adapt_bed_ ? &adm_direct_->get() : nullptr);
             } else if (const auto* hoa = std::get_if<HoaScene>(&element.content)) {
                 if (!hoa_) return {RenderError::unsupported_hoa, {}, element.id};
-                hoa_->get().render(*hoa, frame, out);
+                hoa_->get().render(element.id, *hoa, frame, out, hoa_->playback_m,
+                                   previous.hoa_->history, next_filters);
             } else {
                 if (!adm_direct_) return {RenderError::unsupported_adm_direct_speaker, {}, element.id};
                 adm_direct_->get().render(std::get<AdmDirectSpeaker>(element.content), frame, out);
@@ -1452,6 +1527,7 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
         decorrelator_->history = std::move(*history);
     }
     if (objects_) objects_->history.swap(next_gains);
+    if (hoa_) hoa_->history.swap(next_filters);
     next_sample_ = info.start_sample + info.sample_count;
     return {RenderError::none, std::move(out)};
 }
@@ -1490,6 +1566,7 @@ void EarRenderer::reset(std::uint64_t epoch) noexcept {
     drained_ = false;
     mix_history_.reset();
     if (objects_) objects_->history.clear();
+    if (hoa_) hoa_->history.clear();
     if (decorrelator_) decorrelator_->clear();
 }
 

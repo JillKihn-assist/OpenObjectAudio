@@ -2,7 +2,7 @@
 #pragma once
 
 #include "document.hpp"
-#include "ooa/scene_frame.hpp"
+#include "ooa/adm_reader.hpp"
 
 namespace adm {
 class AudioChannelFormat;
@@ -12,6 +12,10 @@ namespace ooa::adm_detail {
 
 // A finite xs:double-like value with optional surrounding whitespace, or nothing.
 std::optional<double> xml_number(std::string_view value);
+
+// Finite linear result. Matrix terms allow polarity inversion; object gains
+// and their interaction bounds also require a nonnegative value.
+std::optional<double> linear_gain(std::string_view value, std::string_view unit);
 
 enum class BindingErrorKind {
     missing_programme,
@@ -80,7 +84,7 @@ struct BoundItem {
     std::vector<std::string> pack_path; // Root through immediate containing pack.
     std::size_t pack_instance{}, slot{}, channel_index{};
     std::optional<std::string> common_pack_id;
-    // Absence identifies an explicitly silent slot.
+    // Physical source of a direct slot. A mixed signal carries its sources in matrix_terms.
     std::optional<std::string> uid;
     std::optional<ChnaEntry> track;
     ExactSeconds start;
@@ -88,6 +92,8 @@ struct BoundItem {
     std::vector<ObjectBound> ancestors; // Only authored finite ancestors.
     double gain{1.0};
     std::optional<HoaPackParameters> hoa;
+    std::optional<std::string> matrix_channel_id;
+    std::vector<AdmMatrixTerm> matrix_terms; // Empty for a matrix already applied to the PCM.
 };
 
 struct BoundPresentation {

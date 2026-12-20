@@ -3,7 +3,15 @@
 
 #include "binding.hpp"
 
+#include <map>
+
 namespace ooa::adm_detail {
+
+// Only the preceding snapshot can contribute live near-field filter state.
+struct LiveHoaIds {
+    std::map<std::string, ElementId> packs;
+    std::uint64_t next = std::uint64_t{1} << 32;
+};
 
 // Total shared block records, bound slots before grouping, and block visits
 // validating the absolute ramp endpoints for each distinct (channel, origin).
@@ -33,9 +41,10 @@ private:
     struct Data;
     std::shared_ptr<const Data> data_;
     explicit CompiledTimeline(std::shared_ptr<const Data> data) : data_(std::move(data)) {}
-    friend CompiledTimeline compile_timeline(BoundPresentation&&, const TimelineLimits&);
+    friend CompiledTimeline compile_timeline(BoundPresentation&&, const TimelineLimits&, LiveHoaIds*);
 };
 
-CompiledTimeline compile_timeline(BoundPresentation&& presentation, const TimelineLimits& limits);
+CompiledTimeline compile_timeline(BoundPresentation&& presentation, const TimelineLimits& limits,
+                                  LiveHoaIds* live = nullptr);
 
 } // namespace ooa::adm_detail

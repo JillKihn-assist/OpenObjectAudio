@@ -1059,8 +1059,8 @@ std::int64_t whole_samples(const ExactSeconds& seconds, std::uint32_t rate, cons
     return samples.numerator().convert_to<std::int64_t>();
 }
 
-std::uint32_t frame_capacity(std::uint32_t channels, const AdmReaderLimits& limits) {
-    const std::size_t per_frame = 2 * (std::size_t{channels} + 1) * sizeof(float);
+std::uint32_t frame_capacity(std::uint32_t channels, const AdmReaderLimits& limits, std::size_t signals = 0) {
+    const std::size_t per_frame = 2 * std::max(std::size_t{channels} + 1, signals) * sizeof(float);
     const auto capacity = limits.max_pcm_bytes_per_read / per_frame;
     if (capacity == 0)
         fail(AdmErrorKind::resource_limit, AdmStage::reader, "ADM PCM payload limit cannot hold one frame");
@@ -1088,7 +1088,8 @@ struct AdmSerialReader::Impl {
     std::shared_ptr<const ParsedDocument> document;
     std::optional<CompiledTimeline> timeline;
     std::shared_ptr<const AdmMetadata> metadata;
-    std::map<SignalId, std::optional<std::uint32_t>> tracks;
+    SignalBindings bindings;
+    LiveHoaIds live_hoa;
 
     // The previous frame, for continuity.
     std::optional<std::uint64_t> counter;
@@ -1154,7 +1155,8 @@ struct AdmSerialReader::Impl {
         document.reset();
         timeline.reset();
         metadata.reset();
-        tracks.clear();
+        bindings.clear();
+        live_hoa.packs.clear();
     }
 
     // Accumulated XML positions refer to the serialised snapshot. Only
@@ -1230,7 +1232,8 @@ struct AdmSerialReader::Impl {
         try {
             timeline = compile_timeline(std::move(presentation),
                                         {limits.max_compiled_blocks, limits.max_compiled_items,
-                                         limits.max_endpoint_checks, limits.max_frame_metadata_bytes});
+                                         limits.max_endpoint_checks, limits.max_frame_metadata_bytes},
+                                        file_format ? nullptr : &live_hoa);
         } catch (const BindingError& error) {
             fail(public_kind(error.kind), AdmStage::timeline, error.what(), source_location(error.where));
         }
@@ -1241,19 +1244,22 @@ struct AdmSerialReader::Impl {
         snapshot->xml_carrier = AdmXmlCarrier::serial;
         if (state->transport) snapshot->transport_id = state->transport->id;
         if (!options.transports.empty()) {
-            for (auto& element : snapshot->elements) {
-                if (!element.physical_track) continue;
-                const auto track = *element.physical_track;
+            const auto locate = [&](auto& source) {
+                if (!source.physical_track) return;
+                const auto track = *source.physical_track;
                 const auto slot = layout.owner(track);
-                element.transport_id = options.transports[slot].id;
-                element.transport_track = track - layout.offsets[slot];
-                if (element.chna_row == UINT32_MAX) element.chna_row.reset();
+                source.transport_id = options.transports[slot].id;
+                source.transport_track = track - layout.offsets[slot];
+                if (source.chna_row == UINT32_MAX) source.chna_row.reset();
+            };
+            for (auto& element : snapshot->elements) {
+                locate(element);
+                for (auto& term : element.matrix_terms) locate(term);
             }
         }
         metadata = std::move(snapshot);
-        tracks.clear();
-        for (const auto& element : metadata->elements)
-            tracks.try_emplace(element.signal, element.physical_track);
+        bindings = index_bindings(*metadata);
+        if (!file_format) max_frames = frame_capacity(options.channels, options.limits, bindings.size());
     }
 
     AdmSerialFrame push(std::string_view text, AdmCatalogue* catalogue = nullptr,
@@ -1595,20 +1601,20 @@ struct AdmSerialReader::Impl {
         const auto position = start_sample + consumed;
         // Do not change any reader state until every interface covers the
         // same next sample. A shorter block only shortens this delivery.
-        std::vector<const float*> sources;
+        std::vector<PcmBlock> sources;
         if (!inputs.empty()) {
             if (inputs.size() != options.transports.size())
                 fail(AdmErrorKind::invalid_argument, AdmStage::reader, "one PCM block is required per transport");
             sources.resize(inputs.size());
             for (const auto& block : inputs) {
                 const auto it = layout.indices.find(key(block.transport_id));
-                if (it == layout.indices.end() || sources[it->second])
+                if (it == layout.indices.end() || sources[it->second].samples)
                     fail(AdmErrorKind::invalid_argument, AdmStage::reader, "unknown or repeated PCM transport");
                 if (!block.interleaved || !block.frame_count || block.channels != options.transports[it->second].channels)
                     fail(AdmErrorKind::invalid_argument, AdmStage::reader, "PCM block has no samples or the wrong width");
                 if (block.start_sample != position || block.epoch != epoch || block.sample_rate != options.sample_rate)
                     fail(AdmErrorKind::invalid_argument, AdmStage::reader, "PCM block is on a different sample clock");
-                sources[it->second] = block.interleaved;
+                sources[it->second] = {block.interleaved, block.channels, layout.offsets[it->second]};
                 frames = std::min(frames, block.frame_count);
             }
         }
@@ -1631,22 +1637,12 @@ struct AdmSerialReader::Impl {
             }
         }
         data.info = {epoch, options.sample_rate, position, count, {}};
-        for (const auto signal : active_signals(data.elements)) {
-            SignalPlane plane{signal, std::vector<float>(count)};
-            if (const auto track = tracks.at(signal)) {
-                auto* pcm = interleaved;
-                std::size_t channel = *track - 1;
-                std::size_t stride = options.channels;
-                if (!sources.empty()) {
-                    const auto slot = layout.owner(*track);
-                    pcm = sources[slot];
-                    channel -= layout.offsets[slot];
-                    stride = options.transports[slot].channels;
-                }
-                for (std::size_t i = 0; i < count; ++i)
-                    plane.samples[i] = pcm[i * stride + channel];
-            }
-            data.planes.push_back(std::move(plane));
+        if (!data.elements.empty()) {
+            const PcmBlock single{interleaved, options.channels, 0};
+            if (sources.empty())
+                read_planes(data, bindings, *metadata, std::span(&single, 1));
+            else
+                read_planes(data, bindings, *metadata, sources);
         }
         auto result = SceneFrame::create(data);
         if (!result)

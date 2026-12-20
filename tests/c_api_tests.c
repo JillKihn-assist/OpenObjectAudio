@@ -74,6 +74,9 @@ static void test_prefix(void) {
                            offsetof(ooa_api_v1, adm_reader_open_multi) + sizeof(api.adm_reader_open_multi),
                            offsetof(ooa_api_v1, adm_serial_read_multi) + sizeof(api.adm_serial_read_multi),
 #endif
+#if OOA_ABI_MINOR >= 54
+                           offsetof(ooa_api_v1, adm_matrix_term) + sizeof(api.adm_matrix_term),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {

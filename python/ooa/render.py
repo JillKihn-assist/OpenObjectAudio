@@ -3,7 +3,7 @@
 
 Renderer.process() takes a NativeFrame, whose reference the caller keeps,
 or a Python-owned SceneFrame, which is first recreated in libooa with
-frame_create (beds, physical and ADM polar objects, ADM DirectSpeakers).
+frame_create (beds, physical and ADM objects, ADM DirectSpeakers and HOA).
 Every RenderedBlock it returns belongs to Python.
 """
 from __future__ import annotations
@@ -11,13 +11,14 @@ from __future__ import annotations
 import array
 import ctypes as C
 from dataclasses import dataclass
+import sys
 from typing import Optional, Sequence, Tuple, Union
 
 from . import (END, F64, FRAME_LAYOUT_MIXES, FRAME_OUTPUT_GAINS, I32, I64, OK, OUT_HEADER, P,
                SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
                Array, CapabilityError, ClosedError, DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed,
                sized, speaker, unsigned)
-from .scene import (EDGES, ELEMENT_KINDS, ELEMENT_POINT_FIELDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
+from .scene import (EDGES, ELEMENT_KINDS, ELEMENT_TAIL_FIELDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
                     LayoutMix, LayoutMixStruct, MixTermStruct, ObjectParamsStruct, OptionalDouble, OutputGainStruct,
@@ -28,8 +29,11 @@ from .scene import (EDGES, ELEMENT_KINDS, ELEMENT_POINT_FIELDS, HOA_NORMALIZATIO
 BUFFER_TOO_SMALL = -1
 FRAME_GAIN_SMOOTHING = 1
 FRAME_POINT_GEOMETRY = 4
+FRAME_HOA_NFC = 8
 FRAME_RESET_GAIN_HISTORY = 16777216
 FRAME_POINT_CONTROLS = 2147483648
+RENDER_HOA_NFC = 8
+RENDER_PSR_5_1 = 16
 RENDER_DTS_UHD_V1 = 0x80000000  # RenderConfig only.
 DTS_DRC_MODES = ("off", "low", "medium", "high")
 DTS_DRC_STATUSES = ("disabled", "missing", "pending", "default", "none", "preset", "applied")
@@ -71,7 +75,7 @@ class RenderConfig(C.Structure):
                 ("native_profile", U32), ("adm_screen_mode", U32), ("adm_screen_reserved", U32),
                 ("adm_screen", C.POINTER(ScreenStruct)), ("decorrelation", U32), ("decorrelation_reserved", U32),
                 ("binaural_block_samples", U32), ("binaural_reserved", U32), ("binaural_filters", C.c_char_p),
-                ("dts_playback", DtsPlaybackConfig)]
+                ("dts_playback", DtsPlaybackConfig), ("hoa_playback_distance_m", F64)]
 
 
 class BinauralFiltersView(C.Structure):
@@ -128,7 +132,7 @@ class ElementDesc(C.Structure):
                 ("signal_count", U32), ("speakers", Array), ("motions", Array), ("surround_side_pair", U32),
                 ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc)), ("iamf_gains", Array),
                 ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32),
-                ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)] + ELEMENT_POINT_FIELDS
+                ("gain_smoothing", F64), ("reset_gain_history", U32), ("layout_mixes", Array)] + ELEMENT_TAIL_FIELDS
 
 
 class FrameDesc(C.Structure):
@@ -343,6 +347,14 @@ def _point_geometry(geometry: PointGeometry, keep: list) -> PointGeometryStruct:
     return result
 
 
+def _hoa_distance(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number")
+    if not 0 <= value <= sys.float_info.max:
+        raise ValueError(f"{name} must be finite and nonnegative")
+    return float(value)
+
+
 def create_native(library, frame: SceneFrame) -> NativeFrame:
     """Recreates a Python-owned SceneFrame in libooa (frame_create copies everything)."""
     if frame.binding_unresolved:
@@ -374,6 +386,13 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                            unsigned("element_id", element.id, 64),
                            C.cast(ids, C.POINTER(U64)), len(element.signal_ids))
         desc.surround_side_pair = int(element.surround_side_pair)
+        desc.hoa_nfc_ref_dist = _hoa_distance("hoa_nfc_ref_dist", element.hoa_nfc_ref_dist)
+        if desc.hoa_nfc_ref_dist:
+            if element.kind != "hoa":
+                raise ValueError("hoa_nfc_ref_dist requires an HOA element")
+            if library.abi < (1, 54):
+                raise CapabilityError("hoa_nfc")
+            required_flags |= FRAME_HOA_NFC
         desc.gain_smoothing = element.gain_smoothing
         if element.reset_gain_history:
             desc.reset_gain_history = 1
@@ -574,6 +593,14 @@ class Renderer:
     channels by direction and omits LFE when the target has no LFE. By
     default all bed speakers must match the output by identity.
 
+    Physical points use point_panner="ear" by default. For a 5.1 scene,
+    point_panner="psr-5.1" selects PSR directional gains (ABI 1.54) for
+    points with zero spread and a single radius of at least one.
+
+    For scene HOA with a positive hoa_nfc_ref_dist, set hoa_playback_distance_m
+    to the playback radius in metres (0.1 to 100, ABI 1.54). Zero leaves the
+    playback distance unspecified.
+
     For a full DTS-UHD presentation (ABI 1.38), dts_target_loudness sets a
     target in [-40, 0] dB and dts_drc selects "low", "medium" or "high".
     Either option enables ooa_dts_uhd_v1. Pass the original DtsFrame to
@@ -595,7 +622,8 @@ class Renderer:
                  screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False,
                  binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None,
                  cloneable: bool = False, adapt_bed: bool = False,
-                 dts_target_loudness: Optional[float] = None, dts_drc: Optional[str] = None):
+                 dts_target_loudness: Optional[float] = None, dts_drc: Optional[str] = None,
+                 hoa_playback_distance_m: float = 0.0, point_panner: str = "ear"):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
         if profile not in PROFILES:
@@ -635,10 +663,27 @@ class Renderer:
             if not library.can_render_dts_uhd_playback("scene_binaural" if binaural else "scene_render"):
                 raise CapabilityError("dts_uhd_playback_binaural" if binaural else "dts_uhd_playback")
             config.required_flags = RENDER_DTS_UHD_V1
+        config.hoa_playback_distance_m = _hoa_distance("hoa_playback_distance_m", hoa_playback_distance_m)
+        if config.hoa_playback_distance_m:
+            if profile != "scene":
+                raise ValueError("hoa_playback_distance_m requires profile scene")
+            if not 0.1 <= config.hoa_playback_distance_m <= 100:
+                raise ValueError("hoa_playback_distance_m must be zero or in 0.1..100")
+            if not library.can_render_hoa_nfc("scene_binaural" if binaural else "scene_render"):
+                raise CapabilityError("hoa_nfc_binaural" if binaural else "hoa_nfc")
+            config.required_flags |= RENDER_HOA_NFC
+        if point_panner == "psr-5.1":
+            if profile != "scene" or layout != "5.1":
+                raise ValueError("point_panner psr-5.1 requires profile scene and layout 5.1")
+            if not library.can_render_psr_5_1():
+                raise CapabilityError("psr_5_1")
+            config.required_flags |= RENDER_PSR_5_1
+        elif point_panner != "ear":
+            raise ValueError("point_panner must be ear or psr-5.1")
         if adapt_bed:
             if not library.can_adapt_scene_bed():
                 raise CapabilityError("scene_adapt_bed")
-        elif not playback:
+        elif not config.required_flags:
             library.require(f"{profile}_binaural" if binaural else f"{profile}_render")
         self.library = library
         self.layout = layout

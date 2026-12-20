@@ -223,8 +223,100 @@ class HoaTests(unittest.TestCase):
             block.find("order").text = str(limit + 1)
             self.reject(root)
 
+    def test_near_field_distance(self):
+        root = hoa.document(nested=True)
+        ET.SubElement(root.find("audioPackFormat"), "nfcRefDist").text = "1.1"
+        local = ET.SubElement(root.find(".//audioBlockFormat"), "nfcRefDist")
+        local.text = "1.10"
+        with library.adm_reader(hoa.wave(root)) as reader:
+            self.assertEqual(reader.read().elements[0].hoa_nfc_ref_dist, 1.1)
+        for value in ("0", "1.10000001"):
+            local.text = value
+            self.reject(root)
+        local.text = "-1"
+        self.reject(root, "corrupt")
+        root = hoa.document(nested=True)
+        ET.SubElement(root.findall("audioPackFormat")[1], "nfcRefDist").text = "1"
+        self.reject(root)
+
+    def test_near_field_render(self):
+        if not library.can_render_hoa_nfc():
+            self.skipTest("requires the scene renderer")
+        root = hoa.document()
+        ET.SubElement(root.find("audioPackFormat"), "nfcRefDist").text = "1.5"
+        source = hoa.wave(root)
+        with library.adm_reader(source) as reader, library.renderer("5.1.4", sample_rate=48000) as renderer:
+            with self.assertRaises(ooa.Error) as error:
+                renderer.process(reader.read())
+            self.assertEqual(error.exception.status_name, "unsupported")
+
+        def render(layout, data, distance, chunk):
+            with library.adm_reader(data) as reader, library.renderer(
+                    layout, sample_rate=48000, hoa_playback_distance_m=distance) as renderer:
+                result = []
+                while reader.position < len(hoa.SAMPLES):
+                    if chunk:
+                        audio = renderer.process(reader.read(chunk))
+                    else:
+                        with reader.read_native() as frame:
+                            audio = renderer.process(frame)
+                    if not result:
+                        result = [[] for _ in audio.planes]
+                    for plane, values in zip(result, audio.planes):
+                        plane.extend(values)
+                while (audio := renderer.drain()) is not None:
+                    for plane, values in zip(result, audio.planes):
+                        plane.extend(values)
+                return result
+
+        layouts = ["5.1.4"]
+        if library.can_render_hoa_nfc("scene_binaural"):
+            layouts.append("binaural")
+        for layout in layouts:
+            with self.subTest(layout=layout):
+                neutral = render(layout, hoa.wave(hoa.document()), 0, 0)
+                self.assertEqual(render(layout, source, 1.5, 0), neutral)
+                changed = render(layout, source, 2.5, 0)
+                self.assertEqual(render(layout, source, 2.5, 3), changed)
+                self.assertGreater(max(abs(x - y) for a, b in zip(changed, neutral) for x, y in zip(a, b)), 1e-6)
+
+    def test_live_filter_history_follows_content(self):
+        if not library.can_render_hoa_nfc():
+            self.skipTest("requires the scene renderer")
+
+        def after_impulse(change):
+            with library.adm_serial_reader(sample_rate=48000, channels=4) as reader, \
+                    library.renderer("5.1.4", sample_rate=48000, hoa_playback_distance_m=2) as renderer:
+                for index in (0, 1):
+                    xml = hoa.timed_frame(index, "total")
+                    ET.SubElement(xml.find(".//audioPackFormat"), "nfcRefDist").text = "0.5"
+                    if index and change == "object":
+                        xml.find(".//audioObjectIDRef").text = "AO_1002"
+                        xml.find(".//audioObject").set("audioObjectID", "AO_1002")
+                    if index and change == "uid":
+                        for ref in xml.iter("audioTrackUIDRef"):
+                            if ref.text == hoa.UIDS[1]:
+                                ref.text = "ATU_0000BEEF"
+                        xml.find(f".//audioTrackUID[@UID='{hoa.UIDS[1]}']").set("UID", "ATU_0000BEEF")
+                    if index and change == "track":
+                        tracks = xml.findall(".//audioTrack")
+                        tracks[2].set("trackID", "4")
+                        tracks[3].set("trackID", "3")
+                    reader.push(ET.tostring(xml))
+                    pcm = array("f", [0.] * (len(hoa.SAMPLES) * 4))
+                    if not index:
+                        pcm[-1] = 0.25  # Y impulse immediately before the next snapshot.
+                    block = renderer.process(reader.read(pcm))
+                return max(abs(v) for plane in block.planes for v in plane)
+
+        tail = after_impulse("same")
+        self.assertGreater(tail, 1e-4)
+        self.assertEqual(after_impulse("track"), tail)
+        self.assertEqual(after_impulse("object"), 0)
+        self.assertEqual(after_impulse("uid"), 0)
+
     def test_parameters(self):
-        for path, name, value in (("audioPackFormat", "nfcRefDist", "2"), (".//audioBlockFormat", "screenRef", "1"),
+        for path, name, value in ((".//audioBlockFormat", "screenRef", "1"),
                                   (".//audioBlockFormat", "normalization", "N3D"), ("audioObject", "gain", "0.5")):
             root = hoa.document()
             ET.SubElement(root.find(path), name).text = value

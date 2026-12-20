@@ -99,6 +99,11 @@ static void test_scene_capabilities(void) {
         /* ABI 1.34 uses this bit only in frame_create. */
         query.required_flags = UINT32_C(0x80000000);
         CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+#if OOA_ABI_MINOR >= 54
+        /* The NFC bit is scoped to frame and renderer creation. */
+        query.required_flags = OOA_RENDER_HOA_NFC;
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+#endif
     }
     ooa_renderer* copy = (ooa_renderer*)1;
     CHECK(api.renderer_clone(NULL, 1, &copy) == OOA_INVALID_ARGUMENT && !copy);
@@ -2327,6 +2332,136 @@ static void test_hoa(void) {
     CHECK(api.frame_create(&object.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
 }
 
+#if OOA_ABI_MINOR >= 54
+/* Compare a first-order impulse corrected by the renderer with an ordinary
+   HOA input carrying the bilinear impulse response of (s + c/Rref)/(s + c/Rplay). */
+static void test_hoa_nfc_audio(uint32_t layout, double play) {
+    enum { count = 1024 };
+    const float impulse[count] = {1};
+    const double ref = 0.5;
+    const double a = 343.0 / (2 * 48000 * ref), b = 343.0 / (2 * 48000 * play);
+    float filtered[count] = {(float)((1 + a) / (1 + b))};
+    double tap = 2 * (a - b) / ((1 + b) * (1 + b));
+    for (int i = 1; i < count; ++i) {
+        filtered[i] = (float)tap;
+        tap *= (1 - b) / (1 + b);
+    }
+
+    hoa_scene s;
+    build_hoa(&s);
+    s.frame.sample_count = count;
+    s.frame.planes.count = s.element.signal_count = s.element.hoa_components.count = 1;
+    s.element.iamf_gains = (ooa_array){0};
+    s.components[0] = s.components[1]; /* Y. */
+    s.planes[0].samples = impulse;
+    s.element.hoa_nfc_ref_dist = ref;
+    s.frame.required_flags = OOA_FRAME_HOA_NFC;
+    ooa_frame *source = NULL, *reference = NULL;
+    CHECK(api.frame_create(&s.frame, &source) == OOA_OK);
+    s.planes[0].samples = filtered;
+    s.element.hoa_nfc_ref_dist = 0;
+    CHECK(api.frame_create(&s.frame, &reference) == OOA_OK);
+
+    ooa_render_config config = {.struct_size = offsetof(ooa_render_config, hoa_playback_distance_m),
+                                .profile = OOA_SCENE_PROFILE, .sample_rate = 48000, .epoch = 3,
+                                .layout = layout, .hoa_playback_distance_m = play};
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    float out[2][count] = {{0}}, expected[2][count];
+    float* planes[] = {out[0], out[1]};
+    const ooa_audio_buffer buffer = {sizeof(buffer), 2, count, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    CHECK(api.renderer_process(renderer, source, &buffer, &result) == OOA_UNSUPPORTED && !result.committed_frames);
+    ooa_diagnostic diagnostic = INIT(ooa_diagnostic);
+    CHECK(api.renderer_diagnostic(renderer, &diagnostic) == OOA_OK && diagnostic.status == OOA_UNSUPPORTED &&
+          diagnostic.stage == OOA_STAGE_SCENE_RENDER && diagnostic.sample_known &&
+          diagnostic.sample == s.frame.start_sample);
+    CHECK(api.renderer_process(renderer, reference, &buffer, &result) == OOA_OK && result.output_frames == count);
+    memcpy(expected, out, sizeof(out));
+    memset(out, 0, sizeof(out));
+    api.renderer_destroy(renderer);
+
+    config.struct_size = sizeof(config);
+    config.required_flags = OOA_RENDER_HOA_NFC | OOA_SCENE_CLONEABLE;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    CHECK(api.renderer_process(renderer, source, &buffer, &result) == OOA_OK && result.output_frames == count);
+    double peak = 0;
+    for (int c = 0; c < 2; ++c)
+        for (int i = 0; i < count; ++i) {
+            CHECK(fabs(out[c][i] - expected[c][i]) < 1e-6);
+            peak = fmax(peak, fabs(out[c][i]));
+        }
+    CHECK(peak > 0.001);
+    api.renderer_destroy(renderer);
+    api.frame_release(source);
+    api.frame_release(reference);
+}
+
+static void test_hoa_nfc(void) {
+    hoa_scene s;
+    build_hoa(&s);
+    s.frame.required_flags = OOA_FRAME_HOA_NFC;
+    s.element.hoa_nfc_ref_dist = 1.25;
+    ooa_frame* frame = NULL;
+    ooa_renderer* renderer = NULL;
+    ooa_render_config config = {.struct_size = sizeof(config), .required_flags = OOA_RENDER_HOA_NFC,
+                                .profile = OOA_SCENE_PROFILE, .sample_rate = 48000, .epoch = 3,
+                                .layout = OOA_STEREO, .hoa_playback_distance_m = 2};
+    if (api.abi_minor < 54) {
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_UNSUPPORTED && !frame);
+        CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+        return;
+    }
+
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK);
+    ooa_element_view view = {.struct_size = offsetof(ooa_element_view, hoa_nfc_ref_dist), .hoa_nfc_ref_dist = -1};
+    for (; view.struct_size < offsetof(ooa_element_view, hoa_nfc_ref_dist) + sizeof(double); ++view.struct_size)
+        CHECK(api.frame_element(frame, 0, &view) == OOA_ABI_MISMATCH && view.hoa_nfc_ref_dist == -1);
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.hoa_nfc_ref_dist == 1.25);
+    api.frame_release(frame);
+
+    s.element.struct_size = offsetof(ooa_element_desc, hoa_nfc_ref_dist);
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_ABI_MISMATCH && !frame);
+    s.frame.required_flags = 0;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK);
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.hoa_nfc_ref_dist == 0);
+    view.struct_size = offsetof(ooa_element_view, hoa_nfc_ref_dist);
+    view.hoa_nfc_ref_dist = -1;
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK && view.hoa_nfc_ref_dist == -1);
+    api.frame_release(frame);
+    s.element.struct_size = sizeof(s.element);
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    s.frame.required_flags = OOA_FRAME_HOA_NFC;
+    const double invalid[] = {-1, INFINITY, NAN};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        s.element.hoa_nfc_ref_dist = invalid[i];
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    }
+    iamf_scene object;
+    build_iamf(&object);
+    object.frame.required_flags = OOA_FRAME_HOA_NFC;
+    object.element.hoa_nfc_ref_dist = 1;
+    CHECK(api.frame_create(&object.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+
+    config.profile = OOA_OAMD_PROFILE;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+    config.profile = OOA_SCENE_PROFILE;
+    config.struct_size = offsetof(ooa_render_config, hoa_playback_distance_m);
+    CHECK(api.renderer_create(&config, &renderer) == OOA_ABI_MISMATCH && !renderer);
+    config.struct_size = sizeof(config);
+    config.required_flags = 0;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    config.required_flags = OOA_RENDER_HOA_NFC;
+    const double bad_playback[] = {0, 0.099, 100.01, INFINITY, NAN};
+    for (size_t i = 0; i < sizeof(bad_playback) / sizeof(bad_playback[0]); ++i) {
+        config.hoa_playback_distance_m = bad_playback[i];
+        CHECK(api.renderer_create(&config, &renderer) == OOA_INVALID_ARGUMENT && !renderer);
+    }
+    if (supported(OOA_CAP_SCENE_RENDER)) test_hoa_nfc_audio(OOA_STEREO, 0.1);
+    if (supported(OOA_CAP_SCENE_BINAURAL)) test_hoa_nfc_audio(OOA_BINAURAL, 100);
+}
+#endif
+
 /* The scene profile renders to two ears where liboar is built in: an object to
    the left is louder in the left ear, frames of any length pass, and the delay
    and the tail are reported and delivered like the decorrelating renderer's. */
@@ -2554,6 +2689,9 @@ int main(int argc, char** argv) {
     test_iamf_motion();
     test_iamf_motion_on_sample_clock_limits();
     test_hoa();
+#if OOA_ABI_MINOR >= 54
+    test_hoa_nfc();
+#endif
 #if OOA_ABI_MINOR >= 31
     test_layout_mixes();
 #endif

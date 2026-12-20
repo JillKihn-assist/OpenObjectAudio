@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <deque>
 #include <istream>
 #include <iterator>
@@ -104,6 +105,10 @@ std::shared_ptr<AdmMetadata> make_metadata(const CompiledTimeline& timeline, boo
         element.slot = item.slot;
         element.channel_id = bound.channels.at(item.channel_index).id;
         element.uid = item.uid;
+        element.matrix_channel_id = item.matrix_channel_id;
+        element.matrix_terms = item.matrix_terms;
+        if (!report_chna_rows)
+            for (auto& term : element.matrix_terms) term.chna_row.reset();
         if (item.track) {
             element.physical_track = item.track->track_index;
             if (report_chna_rows) element.chna_row = item.track->row;
@@ -113,9 +118,17 @@ std::shared_ptr<AdmMetadata> make_metadata(const CompiledTimeline& timeline, boo
     return metadata;
 }
 
-std::set<SignalId> active_signals(std::span<const SceneElement> elements) {
+SignalBindings index_bindings(const AdmMetadata& metadata) {
+    SignalBindings bindings;
+    for (std::size_t i = 0; i < metadata.elements.size(); ++i)
+        bindings.try_emplace(metadata.elements[i].signal, i);
+    return bindings;
+}
+
+void read_planes(SceneFrameData& data, const SignalBindings& bindings, const AdmMetadata& metadata,
+                 std::span<const PcmBlock> inputs) {
     std::set<SignalId> signals;
-    for (const auto& element : elements) {
+    for (const auto& element : data.elements) {
         if (const auto* object = std::get_if<MonoObject>(&element.content))
             signals.insert(object->signal);
         else if (const auto* hoa = std::get_if<HoaScene>(&element.content))
@@ -124,7 +137,41 @@ std::set<SignalId> active_signals(std::span<const SceneElement> elements) {
         else
             signals.insert(std::get<AdmDirectSpeaker>(element.content).signal);
     }
-    return signals;
+    struct Input {
+        const float* samples;
+        std::size_t stride;
+        double gain;
+    };
+    const auto input = [&](std::uint32_t track, double gain) {
+        const auto it = std::ranges::lower_bound(inputs, track, {}, [](const PcmBlock& pcm) {
+            return pcm.offset + pcm.channels;
+        });
+        return Input{it->samples + (track - it->offset - 1), it->channels, gain};
+    };
+    std::vector<Input> row;
+    data.planes.reserve(signals.size());
+    for (const auto signal : signals) {
+        const auto& source = metadata.elements[bindings.at(signal)];
+        auto& samples = data.planes.emplace_back(signal, std::vector<float>(data.info.sample_count)).samples;
+        if (source.physical_track) {
+            // Direct and pre-applied tracks already contain their output PCM.
+            const auto channel = input(*source.physical_track, 1.0);
+            for (std::size_t i = 0; i < samples.size(); ++i)
+                samples[i] = channel.samples[i * channel.stride];
+        } else if (!source.matrix_terms.empty()) {
+            row.clear();
+            for (const auto& term : source.matrix_terms)
+                if (term.physical_track) row.push_back(input(*term.physical_track, term.gain));
+            for (std::size_t i = 0; i < samples.size(); ++i) {
+                double sum = 0;
+                for (const auto& term : row) sum += term.gain * term.samples[i * term.stride];
+                if (!std::isfinite(sum) || std::abs(sum) > std::numeric_limits<float>::max())
+                    throw AdmReaderError({AdmErrorKind::invalid_data, AdmStage::reader,
+                                          "matrix output exceeds the PCM range", {}, {}, {}, {}, {}});
+                samples[i] = static_cast<float>(sum);
+            }
+        }
+    }
 }
 
 } // namespace adm_detail
@@ -196,12 +243,12 @@ Bw64Limits container_limits(const AdmReaderLimits& limits, const SourceName& sou
     return {limits.max_axml_bytes, limits.max_chna_slots, limits.max_ds64_entries, limits.max_container_chunks};
 }
 
-std::uint32_t frame_capacity(const PcmFormat& format, const AdmReaderLimits& limits,
+std::uint32_t frame_capacity(const PcmFormat& format, std::size_t signals, const AdmReaderLimits& limits,
                              const SourceName& source) {
     const std::size_t channels = format.channels;
     const std::size_t encoded = channels * (format.bits_per_sample / 8);
     const std::size_t interleaved = channels * sizeof(float);
-    const std::size_t planar = 2 * (channels + 1) * sizeof(float);
+    const std::size_t planar = 2 * std::max(channels + 1, signals) * sizeof(float);
     const auto capacity = limits.max_pcm_bytes_per_read / (encoded + interleaved + planar);
     if (capacity == 0) {
         fail(AdmErrorKind::resource_limit, AdmStage::reader, source,
@@ -379,10 +426,10 @@ public:
         return SerialDelivery::for_file(std::move(options), format_, rows, std::move(complementary));
     }
 
-    std::uint32_t capacity(const AdmReaderLimits& limits) const {
+    std::uint32_t capacity(const AdmReaderLimits& limits, std::size_t signals) const {
         // The widest file can hit the encoded scratch limit first. Plan the
         // common window before advancing any file, including inactive tracks.
-        auto count = frame_capacity(format_, limits, source());
+        auto count = frame_capacity(format_, signals, limits, source());
         for (const auto& file : files_)
             count = static_cast<std::uint32_t>(std::min<std::size_t>(count, file.pcm.read_capacity()));
         return count;
@@ -393,38 +440,27 @@ public:
             with_container(name, [&] { pcm.seek(sample); });
     }
 
-    void read(SceneFrameData& data, const std::map<SignalId, std::optional<std::uint32_t>>& tracks,
-              const std::set<SignalId>& signals) {
+    void read(SceneFrameData& data, const SignalBindings& bindings, const AdmMetadata& metadata) {
         const auto position = static_cast<std::uint64_t>(data.info.start_sample);
         const auto count = data.info.sample_count;
-        data.planes.reserve(signals.size());
-        auto next = signals.begin();
+        // One matrix row may span several files. Keep the interleaved slices
+        // side by side until all sources have delivered the same interval.
+        interleaved_.resize(std::size_t{count} * format_.channels);
+        blocks_.clear();
         std::uint32_t offset{};
         for (auto& [name, pcm] : files_) {
             const auto channels = pcm.format().channels;
-            interleaved_.resize(std::size_t{count} * channels);
+            const auto slice = std::span(interleaved_).subspan(std::size_t{count} * offset, std::size_t{count} * channels);
             with_container(name, [&] {
-                // A failed delivery or seek can leave individual physical
-                // cursors ahead of the committed scene or in a failed I/O state.
                 if (pcm.position() != position || (files_.size() > 1 && pcm.needs_seek()))
                     pcm.seek(position);
-                if (pcm.read(interleaved_) != count)
+                if (pcm.read(slice) != count)
                     fail(AdmErrorKind::io, AdmStage::container, name, "short ADM PCM read");
             });
-            // ADM assigns signal IDs in physical track order, followed by
-            // the shared signal for explicitly silent slots.
-            while (next != signals.end()) {
-                const auto track = tracks.at(*next);
-                if (track && *track > offset + channels) break;
-                auto& plane = data.planes.emplace_back(*next++, std::vector<float>(count));
-                if (track) {
-                    const auto channel = *track - offset - 1;
-                    for (std::size_t frame = 0; frame < count; ++frame)
-                        plane.samples[frame] = interleaved_[frame * channels + channel];
-                }
-            }
+            blocks_.push_back({slice.data(), channels, offset});
             offset += channels;
         }
+        read_planes(data, bindings, metadata, blocks_);
     }
 
 private:
@@ -433,6 +469,7 @@ private:
     std::vector<AdmTransportLayout> layouts_;
     std::vector<ChnaEntry> combined_chna_;
     std::vector<float> interleaved_;
+    std::vector<PcmBlock> blocks_;
 };
 
 AdmCatalogue serial_catalogue(FileInputs& files, const AdmReaderLimits& limits,
@@ -612,7 +649,7 @@ private:
 
 struct AdmReader::Impl {
     Impl(FileInputs&& inputs, AdmReaderOptions options)
-        : files(std::move(inputs)), max_frames(files.capacity(options.limits)), epoch(options.epoch) {
+        : files(std::move(inputs)), epoch(options.epoch) {
         auto& input = files.primary();
         options.xml_carrier = files.select(options.xml_carrier, options.transport_id);
         if (options.xml_carrier == AdmXmlCarrier::sxml) {
@@ -625,9 +662,8 @@ struct AdmReader::Impl {
             info->xml_compressed = input.bxml_compressed();
             metadata = std::move(info);
         }
-        for (const auto& element : metadata->elements) {
-            tracks.try_emplace(element.signal, element.physical_track);
-        }
+        bindings = index_bindings(*metadata);
+        max_frames = files.capacity(options.limits, bindings.size());
     }
 
     FileInputs files;
@@ -637,7 +673,7 @@ struct AdmReader::Impl {
     std::shared_ptr<const AdmMetadata> metadata;
     std::uint64_t epoch;
     std::uint64_t position{};
-    std::map<SignalId, std::optional<std::uint32_t>> tracks;
+    SignalBindings bindings;
 
     PlannedFrame plan(std::uint32_t frames) const {
         return with_binding(AdmStage::timeline, files.source(), [&] {
@@ -751,7 +787,7 @@ std::shared_ptr<const SceneFrame> AdmReader::read(std::uint32_t max_frames) {
     data.info = {state.epoch, state.metadata->sample_rate, static_cast<std::int64_t>(state.position),
                  plan.sample_count, {}};
     data.elements = std::move(plan.elements);
-    state.files.read(data, state.tracks, active_signals(data.elements));
+    state.files.read(data, state.bindings, *state.metadata);
     auto result = SceneFrame::create(data);
     if (!result) {
         throw std::logic_error("compiled ADM timeline produced an invalid scene frame (FrameError " +

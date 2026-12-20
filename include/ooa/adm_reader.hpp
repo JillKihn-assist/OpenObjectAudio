@@ -129,6 +129,17 @@ struct AdmComplementaryGroup {
     bool operator==(const AdmComplementaryGroup&) const = default;
 };
 
+// One contribution to a Direct Matrix output, in coefficient order.
+struct AdmMatrixTerm {
+    std::string channel_id;
+    std::optional<std::string> uid;
+    std::optional<std::uint32_t> physical_track, chna_row;
+    double gain{};
+    std::optional<std::string> transport_id;
+    std::optional<std::uint32_t> transport_track;
+    bool operator==(const AdmMatrixTerm&) const = default;
+};
+
 struct AdmElementSource {
     ElementId element{};
     SignalId signal{};
@@ -137,13 +148,15 @@ struct AdmElementSource {
     std::vector<std::string> pack_path;
     std::size_t pack_instance{}, slot{};
     std::string channel_id;
-    std::optional<std::string> uid; // Absent for an explicitly silent slot.
+    std::optional<std::string> uid; // Absent for silent slots and calculated matrix outputs.
     std::optional<std::uint32_t> physical_track; // One-based.
     std::optional<std::uint32_t> chna_row;       // Zero-based.
     // physical_track is one-based in the combined PCM input. This pair
     // identifies the one-based interface-local track, when declared.
     std::optional<std::string> transport_id;
     std::optional<std::uint32_t> transport_track;
+    std::optional<std::string> matrix_channel_id;
+    std::vector<AdmMatrixTerm> matrix_terms;
     bool operator==(const AdmElementSource&) const = default;
 };
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
+#include "../renderers/hoa_nfc.hpp"
 #include <ooa/oamd_renderer.hpp>
 #ifdef OOA_HAVE_RENDERER
 #include "dts_playback.hpp"
@@ -469,7 +470,7 @@ ooa_status OOA_CALL renderer_drain_audio(ooa_renderer* r, const ooa_audio_buffer
 
 #ifdef OOA_HAVE_RENDERER
 namespace {
-// The scene profile's reproduction screen and decorrelation.
+// Shared by physical and virtual scene loudspeakers.
 ooa_status scene_options(const ooa_render_config& c, EarRendererOptions& options) {
     if (c.adm_screen_mode > OOA_ADM_SCREEN_NONE || c.adm_screen_reserved ||
         (c.adm_screen != nullptr) != (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN))
@@ -479,6 +480,7 @@ ooa_status scene_options(const ooa_render_config& c, EarRendererOptions& options
     if (c.decorrelation > 1 || c.decorrelation_reserved)
         return OOA_INVALID_ARGUMENT;
     options.decorrelate = c.decorrelation == 1;
+    options.hoa_playback_distance_m = c.hoa_playback_distance_m;
     if (c.adm_screen_mode == OOA_ADM_SCREEN_GIVEN) {
         AdmScreen screen;
         if (auto st = adm_screen(c.adm_screen, screen); st != OOA_OK)
@@ -501,7 +503,8 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
         const bool binaural = c.layout == OOA_BINAURAL;
         uint32_t allowed_flags = 0;
         if (c.profile == OOA_SCENE_PROFILE) {
-            allowed_flags = OOA_SCENE_CLONEABLE;
+            allowed_flags = OOA_SCENE_CLONEABLE | OOA_RENDER_HOA_NFC;
+            if (c.layout == OOA_5_1) allowed_flags |= OOA_RENDER_PSR_5_1;
 #if defined(OOA_HAVE_RENDERER) && defined(OOA_HAVE_DTS_STREAMS)
             allowed_flags |= OOA_RENDER_DTS_UHD_V1;
 #endif
@@ -516,6 +519,14 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
             return OOA_INVALID_ARGUMENT;
         if (c.screen_known && c.struct_size < OOA_END_FIELD(ooa_render_config, screen_height))
             return OOA_ABI_MISMATCH;
+        if (c.required_flags & OOA_RENDER_HOA_NFC) {
+            if (c.struct_size < OOA_END_FIELD(ooa_render_config, hoa_playback_distance_m))
+                return OOA_ABI_MISMATCH;
+            if (!detail::HoaNfcFilter::valid_radius(c.hoa_playback_distance_m))
+                return OOA_INVALID_ARGUMENT;
+        } else if (c.hoa_playback_distance_m != 0) {
+            return OOA_INVALID_ARGUMENT;
+        }
         auto r = std::make_unique<ooa_renderer>();
         r->epoch = c.epoch;
         r->profile = c.profile;
@@ -578,6 +589,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
                 return OOA_UNSUPPORTED;
             EarRendererOptions options;
             options.adapt_bed = (c.required_flags & OOA_SCENE_ADAPT_BED) != 0;
+            options.psr_5_1 = (c.required_flags & OOA_RENDER_PSR_5_1) != 0;
             if (auto st = scene_options(c, options); st != OOA_OK)
                 return st;
             auto setup = EarRenderer::create(r->layout, c.sample_rate, c.epoch, options);

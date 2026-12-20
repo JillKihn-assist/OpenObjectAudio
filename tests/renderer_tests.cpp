@@ -2508,6 +2508,155 @@ RenderedAudio render_again(EarRenderer& renderer, const SceneFrameData& data) {
     return render(renderer, data);
 }
 
+void hoa_nfc_response() {
+    constexpr double reference = .5, playback = 2;
+    constexpr std::uint32_t rate = 44100;
+    // First-order H(s) = (s + c/Rref) / (s + c/Rplay). The bilinear
+    // transform gives a direct term followed by a geometric sequence.
+    const auto impulse = [](int n) {
+        constexpr double a = 343. / (2 * rate * reference), b = 343. / (2 * rate * playback);
+        if (n < 0) return 0.;
+        if (!n) return (1 + a) / (1 + b);
+        return 2 * (a - b) / ((1 + b) * (1 + b)) * std::pow((1 - b) / (1 + b), n - 1);
+    };
+    constexpr int length = 128;
+    std::vector<std::vector<float>> signals(ear_hoa::components, std::vector<float>(length));
+    signals[1][0] = 1;
+    signals[3][7] = -.5f;
+    signals[0][29] = .25f;
+    auto input = hoa_scene(signals, HoaNormalization::sn3d,
+                           {{{0, 1, {IamfCurveShape::step, -6}}, {1, length, {IamfCurveShape::step, 0}}}});
+    input.info.sample_rate = rate;
+    auto& hoa = std::get<HoaScene>(input.elements.front().content);
+    for (const auto& target : hoa_targets()) {
+        auto setup = EarRenderer::create(target.layout, rate, 7, {.hoa_playback_distance_m = playback});
+        check(bool(setup.renderer), "HOA playback radius");
+        auto& session = *setup.renderer;
+        hoa.nfc_ref_dist = 0;
+        const auto plain = render_again(session, input);
+        hoa.nfc_ref_dist = playback;
+        check(render_again(session, input).planes == plain.planes, "matching HOA radii preserve the ordinary decode");
+        hoa.nfc_ref_dist = reference;
+        const auto out = render_again(session, input);
+        for (std::size_t c = 0; c < target.layout.size(); ++c) {
+            const auto* d = target.weighted[c];
+            for (int n = 0; n < length; ++n) {
+                const double expected = d[1] * std::pow(10., -.3) * impulse(n) - d[3] * .5 * impulse(n - 7)
+                                        + (n == 29 ? d[0] * .25 : 0.);
+                close(out.planes[c][static_cast<std::size_t>(n)], expected, 1e-7,
+                      "IAMF gain, NFC impulse and EAR AllRAD column");
+            }
+        }
+        check(session.delay_samples() == 0 && session.pending_tail_samples() == 0 && !session.flush().audio,
+              "NFC is causal and stops at the element boundary");
+    }
+}
+
+void hoa_nfc_history() {
+    const auto layout = make_layout(LayoutPreset::stereo);
+    auto setup = EarRenderer::create(layout, 48000, 7, {.hoa_playback_distance_m = 2.});
+    check(bool(setup.renderer), "HOA near-field renderer");
+    auto& session = *setup.renderer;
+    const auto dipole = [](std::int64_t start, std::uint32_t length, float sample) {
+        auto data = hoa_scene({std::vector<float>(length)});
+        data.info.start_sample = start;
+        data.planes.front().samples.front() = sample;
+        auto& scene = std::get<HoaScene>(data.elements.front().content);
+        scene.nfc_ref_dist = .5;
+        scene.components.front() = hoa_acn_component(data.planes.front().id, 1);
+        return data;
+    };
+    const auto first = dipole(0, 3, 1);
+    const auto rest = dipole(3, 15, 0);
+    const auto whole = render(session, dipole(0, 18, 1));
+    const auto prefix = render_again(session, first);
+    auto copy = session.clone(8);
+    check(bool(copy), "NFC checkpoint");
+    auto bad = rest;
+    bad.elements.push_back({kit, DirectSpeakers{{{SpeakerRole::centre, {}, 0}}, {bad.planes.front().id},
+                                                SurroundReference::as_labelled, {}}});
+    rejects(session, bad, RenderError::missing_speaker);
+    rejects(session, dipole(3, 1, std::numeric_limits<float>::max()), RenderError::numeric_overflow);
+    const auto suffix = render(session, rest);
+    auto resumed = rest;
+    resumed.info.epoch = 8;
+    check(render(*copy, resumed).planes == suffix.planes, "checkpoint and retry preserve independent IIR state");
+    for (std::size_t c = 0; c < layout.size(); ++c) {
+        check(suffix.planes[c].front() != 0 &&
+              std::ranges::equal(prefix.planes[c], std::span(whole.planes[c]).first(3)) &&
+              std::ranges::equal(suffix.planes[c], std::span(whole.planes[c]).subspan(3)),
+              "NFC split matches the complete nonzero response");
+    }
+    // Only the impulse at sample 0 is codec-valid. Across the intervening
+    // padding its response must decay at the rate of the complete stream.
+    auto trimmed = dipole(-1, 4, .5f);
+    trimmed.planes.front().samples = {.5f, 1, 0, -.25f};
+    trimmed.info.codec_valid = {1, 3};
+    const auto head = render_again(session, trimmed);
+    auto gap = dipole(3, 3, .25f);
+    gap.info.codec_valid = {0, 0};
+    render(session, gap);
+    auto following = dipole(6, 12, .75f);
+    following.info.codec_valid.begin = 1;
+    const auto end = render(session, following);
+    check(head.info.start_sample == -1 && head.info.sample_count == 4 &&
+          head.info.codec_valid.begin == 1 && head.info.codec_valid.end == 3 &&
+          end.info.start_sample == 6 && end.info.sample_count == 12 &&
+          end.info.codec_valid.begin == 1 && !end.info.codec_valid.end, "NFC preserves the source clock and trim");
+    for (std::size_t c = 0; c < layout.size(); ++c) {
+        check(std::ranges::equal(std::span(head.planes[c]).subspan(1, 2), std::span(whole.planes[c]).first(2)) &&
+              std::ranges::equal(std::span(end.planes[c]).subspan(1), std::span(whole.planes[c]).subspan(7)),
+              "codec padding advances the NFC filter with silence");
+    }
+    const auto silent = render_again(session, rest).planes;
+    check(silent == std::vector<std::vector<float>>(2, std::vector<float>(15)), "reset clears the NFC response");
+    const auto new_component = [&](auto change) {
+        render_again(session, first);
+        auto next = rest;
+        auto& element = next.elements.front();
+        auto& hoa = std::get<HoaScene>(element.content);
+        change(element.id, next.planes.front().id, hoa);
+        check(render(session, next).planes == silent, "only a continuing HOA component inherits NFC history");
+    };
+    new_component([](auto& id, auto&, auto&) { id = kit; });
+    new_component([](auto&, auto& signal, auto& hoa) { signal = hoa.components.front().signal = drum; });
+    new_component([](auto&, auto&, auto& hoa) { hoa.components.front().degree = 1; });
+    new_component([](auto&, auto&, auto& hoa) { hoa.components.front().order = 3; });
+    new_component([](auto&, auto&, auto& hoa) { hoa.normalization = HoaNormalization::n3d; });
+    new_component([](auto&, auto&, auto& hoa) { hoa.nfc_ref_dist = 1; });
+    render_again(session, first);
+    render(session, {{7, 48000, 3, 1, {}}, {}, {}, {}});
+    check(render(session, dipole(4, 15, 0)).planes == silent, "an absent HOA element releases its filters");
+}
+
+void hoa_nfc_admission() {
+    const auto layout = make_layout(LayoutPreset::stereo);
+    for (double radius : {.099, 100.1, std::numeric_limits<double>::quiet_NaN()})
+        check(EarRenderer::create(layout, 48000, 7, {.hoa_playback_distance_m = radius}).error ==
+                  RenderError::unsupported_hoa, "invalid HOA playback radius");
+    auto setup = EarRenderer::create(layout, 48000, 7, {.hoa_playback_distance_m = .1});
+    check(bool(setup.renderer), "minimum playback radius");
+    auto& session = *setup.renderer;
+    auto input = hoa_scene({{1, -.2f, .5f}});
+    auto& hoa = std::get<HoaScene>(input.elements.front().content);
+    const auto plain = render(session, input);
+    hoa.nfc_ref_dist = 100;
+    rejects(*renderer(layout), input, RenderError::unsupported_hoa);
+    check(render_again(session, input).planes == plain.planes, "zeroth order is independent of the radii");
+    session.reset(7);
+    hoa.nfc_ref_dist = .01;
+    rejects(session, input, RenderError::unsupported_hoa);
+    hoa.nfc_ref_dist = 1;
+    hoa.components.front() = hoa_acn_component(input.planes.front().id, 73); // Order 8, null on stereo.
+    rejects(session, input, RenderError::unsupported_hoa);
+    hoa.components.front() = hoa_acn_component(input.planes.front().id, 80); // Order 8, degree 8.
+    hoa.nfc_ref_dist = .1;
+    const auto high = render(session, input);
+    hoa.nfc_ref_dist = 0;
+    check(high.planes[0][0] != 0 && render_again(session, input).planes == high.planes,
+          "matching radii preserve higher-order support");
+}
+
 void hoa_vertical_projection() {
     auto vertical = hoa_scene({{1.0f}});
     auto& components = std::get<HoaScene>(vertical.elements.front().content).components;
@@ -2617,6 +2766,9 @@ int main() {
         layout_mix_heights();
         layout_mix_delay();
         hoa_ear_reference();
+        hoa_nfc_response();
+        hoa_nfc_history();
+        hoa_nfc_admission();
         hoa_vertical_projection();
         hoa_directions_and_polarity();
         identities();

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 53u
+#define OOA_ABI_MINOR 54u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -481,6 +481,9 @@ typedef struct {
     /* ABI 1.35. Optional, valid while the frame lives. A shorter view
        returns OOA_ABI_MISMATCH when geometry is present. */
     const ooa_point_geometry* point_geometry;
+    /* ABI 1.54. HOA production reference radius (metres), zero when absent.
+       Nonzero requires a view that includes this field. */
+    double hoa_nfc_ref_dist;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -773,6 +776,9 @@ typedef struct {
     /* ABI 1.35. Borrowed during frame_create. A non-null pointer
        requires OOA_FRAME_POINT_GEOMETRY in ooa_frame_desc.required_flags. */
     const ooa_point_geometry* point_geometry;
+    /* ABI 1.54. Finite nonnegative radius in metres. A positive radius
+       requires OOA_FRAME_HOA_NFC in ooa_frame_desc.required_flags. */
+    double hoa_nfc_ref_dist;
 } ooa_element_desc;
 /* Capability queries for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
    and OOA_CAP_SCENE_BINAURAL accept OOA_FRAME_GAIN_SMOOTHING,
@@ -889,6 +895,14 @@ enum {
    check abi_minor >= 35 alongside the required decoder or renderer feature.
    In DTS queries this bit continues to mean OOA_DTS_SELECT_OBJECTS. */
 #define OOA_FRAME_POINT_GEOMETRY 4u
+/* ABI 1.54. Scoped to the respective frame and renderer creation calls.
+   Check abi_minor and the relevant scene capability before requesting NFC. */
+#define OOA_FRAME_HOA_NFC 8u
+#define OOA_RENDER_HOA_NFC 8u
+/* ABI 1.54. Opt in at renderer_create for OOA_SCENE_PROFILE, OOA_5_1.
+   Use PSR directional gains for physical points on the standard 5.1 bus.
+   Other scene element types retain their normal rendering rules. */
+#define OOA_RENDER_PSR_5_1 16u
 typedef struct {
     uint32_t struct_size, required_flags;
     uint64_t epoch;
@@ -986,6 +1000,10 @@ typedef struct {
     /* ABI 1.38. With OOA_RENDER_DTS_UHD_V1, specify a target or a DRC
        mode, or both. Otherwise leave the entire group zero. */
     ooa_dts_playback dts_playback;
+    /* ABI 1.54. With OOA_RENDER_HOA_NFC in required_flags, supply the
+       equidistant loudspeaker radius in metres [0.1,100], including for a
+       virtual speaker stage. Leave zero without that flag. */
+    double hoa_playback_distance_m;
 } ooa_render_config;
 enum { OOA_ADM_SCREEN_DEFAULT, OOA_ADM_SCREEN_GIVEN, OOA_ADM_SCREEN_NONE };
 /* Each channel needs (frame_capacity-1)*sample_stride+1 writable floats when
@@ -1305,7 +1323,17 @@ typedef struct {
        when absent. The metadata snapshot owns the ID. */
     const char* transport_id;
     uint32_t transport_track;
+    /* ABI 1.54. Matrix output channel, or NULL for an ordinary binding.
+       A pre-applied row identifies its source track and has no terms. */
+    const char* matrix_channel_id;
+    uint64_t matrix_term_count;
 } ooa_adm_binding_view;
+typedef struct {
+    OOA_OUT_HEADER;
+    const char *channel_id, *uid, *transport_id;
+    uint32_t physical_track_known, physical_track, chna_row_known, chna_row, transport_track;
+    double gain; /* Signed linear coefficient, including the matrix block gain. */
+} ooa_adm_matrix_term_view;
 enum { OOA_ADM_OBJECT_PATH, OOA_ADM_PACK_PATH };
 /* ABI 1.5 appends alternative_value_set: on an object path, the object's
    alternativeValueSet that the programme or content activates on this path,
@@ -2195,6 +2223,10 @@ typedef struct {
        A drained interval returns OOA_END and accepts NULL with count=0. */
     ooa_status(OOA_CALL* adm_serial_read_multi)(ooa_adm_serial_reader*, const ooa_adm_transport_pcm*, uint32_t count,
                                               uint32_t max_frames, ooa_frame**, ooa_adm_diagnostic*);
+    /* ABI 1.54. One term of a Direct Matrix output in authored order.
+       Indices start at zero. The metadata snapshot owns all strings. */
+    ooa_status(OOA_CALL* adm_matrix_term)(const ooa_adm_metadata*, uint64_t binding_index, uint64_t term_index,
+                                         ooa_adm_matrix_term_view*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "binding.hpp"
 #include "../adm_screen.hpp"
-#include "pack_allocation.hpp"
+#include "matrix.hpp"
 
 #include <adm/document.hpp>
 #include <adm/elements.hpp>
@@ -40,6 +40,23 @@ std::optional<double> xml_number(std::string_view value) {
     if (error != std::errc{} || end != value.data() + value.size() || !std::isfinite(result))
         return {};
     return result;
+}
+
+std::optional<double> linear_gain(std::string_view value, std::string_view unit) {
+    if (unit == "linear")
+        return xml_number(value);
+    if (unit != "dB")
+        return {};
+    // BS.2076-3 §12 defines negative infinity in dB as silence.
+    value = trimmed(value);
+    if (value == "-inf" || value == "-INF")
+        return 0.;
+    if (const auto number = xml_number(value)) {
+        const auto gain = std::pow(10., *number / 20.);
+        if (std::isfinite(gain))
+            return gain;
+    }
+    return {};
 }
 
 namespace {
@@ -145,6 +162,8 @@ class Compiler {
     // contradictions that synchronization can otherwise replace.
     std::map<std::string, std::vector<std::pair<std::string, XmlLocation>>> stream_claims;
     std::map<std::string, allocation::Pack> expanded;
+    std::map<std::string, matrix::DirectPack> matrices;
+    std::uint64_t mixed_signals{};
     std::map<std::string, std::size_t> channels;
     using Edges = std::vector<PathOccurrence>;
     std::map<std::string, std::map<std::string_view, Edges>> selected_edges;
@@ -192,7 +211,7 @@ class Compiler {
     }
 
     void preflight(const std::string& id, const std::string& path, const Alternative& alternative = {},
-                   HoaPackParameters* hoa = nullptr) {
+                   HoaPackParameters* hoa = nullptr, matrix::Packs* links = nullptr) {
         const auto it = properties.find(id);
         if (it == properties.end())
             return;
@@ -235,6 +254,9 @@ class Compiler {
                 name == "absoluteDistance" && xml_number(p.value).value_or(0) < 0)
                 continue;
             if (hoa && !parent && p.path == "audioPackFormat" && hoa_parameter(*hoa, p, path))
+                continue;
+            if (links && !parent && !p.attribute && p.path == "audioPackFormat" &&
+                matrix::pack_reference(*links, doc, p, path))
                 continue;
             if (object && p.path == "audioObject" && !root->attribute) {
                 if (root->local_name == "positionOffset") {
@@ -334,12 +356,6 @@ class Compiler {
         }
     }
 
-    static std::optional<double> linear_gain(const std::string& value, const std::string& unit) {
-        const auto number = xml_number(value);
-        if (!number || (unit != "linear" && unit != "dB"))
-            return std::nullopt;
-        return unit == "dB" ? std::pow(10.0, *number / 20.0) : *number;
-    }
     Alternative alternative_values(const std::string& object, const std::string& avs, const std::string& path) {
         std::vector<const SourceProperty*> props;
         for (const auto& p : doc.properties)
@@ -421,7 +437,7 @@ class Compiler {
                         continue;
                     const auto bound = attribute(range, "bound");
                     const auto value = linear_gain(range->value, attribute(range, "gainUnit").value_or("linear"));
-                    if (!value || (bound != "min" && bound != "max"))
+                    if (!value || *value < 0 || (bound != "min" && bound != "max"))
                         fail(Kind::invalid, *range, "invalid gain interaction bound");
                     (bound == "min" ? out.gain_min : out.gain_max) = *value;
                 }
@@ -702,18 +718,69 @@ class Compiler {
         return candidates;
     }
 
+    const matrix::DirectPack& direct_matrix(const std::string& root, const std::string& context) {
+        if (const auto found = matrices.find(root); found != matrices.end())
+            return found->second;
+        const auto path = context + "/" + root;
+        matrix::Packs links;
+        preflight(root, path, {}, nullptr, &links);
+        if (links.input.empty() && links.output.empty())
+            throw BindingError(Kind::invalid, path, origin(root), "Matrix pack lacks input and output links");
+        if (links.input.empty() || links.output.empty() || !edges(root, "audioPackFormatIDRef").empty())
+            throw BindingError(Kind::unsupported, path, origin(root), "expected a flat Direct Matrix pack");
+        const auto& matrix_channels = expand(root, context);
+        const auto& inputs = expand(links.input, path);
+        const auto& outputs = expand(links.output, path);
+        auto compiled = matrix::compile(doc, properties, root, matrix_channels, inputs, outputs, budget, path);
+        return matrices.emplace(root, std::move(compiled)).first->second;
+    }
+
+    void bind_mix(BoundItem& item, const matrix::Row& row, const allocation::Pack& slots,
+                  const allocation::Instance& instance, const std::vector<allocation::Input>& inputs,
+                  const std::string& path) {
+        if (row.positive_delay)
+            throw BindingError(Kind::unsupported,
+                               path + "/" + item.pack_path.front() + "/" + *item.matrix_channel_id + "/delay",
+                               *row.positive_delay, "nonzero coefficient delay on raw Matrix inputs");
+        charge(path, origin(*item.matrix_channel_id), row.coefficients.size());
+        item.signal = SignalId(result.source.channels + ++mixed_signals);
+        item.matrix_terms.reserve(row.coefficients.size());
+        for (const auto& coefficient : row.coefficients) {
+            auto& term = item.matrix_terms.emplace_back();
+            term.channel_id = slots[coefficient.input_slot].channel;
+            term.gain = coefficient.gain;
+            if (auto label = instance.labels[coefficient.input_slot]) {
+                term.uid = inputs[label - 1].uid;
+                const auto& track = *rows.at(*term.uid);
+                term.physical_track = track.track_index;
+                term.chna_row = track.row;
+            }
+        }
+    }
+
     void allocate(const Selection& selected, const std::vector<PathOccurrence>& packs,
                   const std::vector<PathOccurrence>& uids, bool fixed) {
         auto where = selected.objects.empty() ? XmlLocation{} : origin(selected.objects.back().id);
         const auto& path = selected.path;
         charge(path, where, packs.size() + uids.size());
         std::vector<allocation::Input> inputs;
+        std::map<std::string, bool> applied;
         std::size_t silence = 0;
         for (const auto& uid : uids) {
-            if (uid.id == silence_uid)
+            if (uid.id == silence_uid) {
                 ++silence;
-            else
-                inputs.push_back(resolve(uid, path));
+                continue;
+            }
+            const auto& input = inputs.emplace_back(resolve(uid, path));
+            if (input.pack.starts_with("AP_0002")) {
+                // BS.2127-1 §5.2.6.1.1: Matrix channel UIDs carry the result;
+                // DirectSpeakers channel UIDs carry the operands.
+                const bool processed = input.channel.starts_with("AC_0002");
+                auto [mode, fresh] = applied.emplace(input.pack, processed);
+                if (!fresh && mode->second != processed)
+                    throw BindingError(Kind::unsupported, path + "/" + input.pack, uid.where,
+                                       "mixed input and pre-applied UIDs for one Matrix pack");
+            }
         }
         std::map<std::string, std::size_t> counts;
         for (const auto& pack : packs)
@@ -723,10 +790,20 @@ class Compiler {
                 counts.emplace(candidate, 0);
         std::vector<allocation::Root> roots;
         for (const auto& [root, count] : counts) {
-            if (!root.starts_with("AP_0001") && !root.starts_with("AP_0003") && !root.starts_with("AP_0004"))
+            const allocation::Pack* slots;
+            if (root.starts_with("AP_0002")) {
+                const auto& direct = direct_matrix(root, path);
+                if (!applied.contains(root))
+                    throw BindingError(silence ? Kind::unsupported : Kind::contradictory, path + "/" + root,
+                                       origin(root), "Matrix pack needs a UID identifying its input form");
+                slots = applied.at(root) ? &expanded.at(root) : &direct.inputs;
+            } else if (root.starts_with("AP_0001") || root.starts_with("AP_0003") ||
+                       root.starts_with("AP_0004"))
+                slots = &expand(root, path);
+            else
                 throw BindingError(Kind::unsupported, path + "/" + root, origin(root),
                                    "unsupported audio pack type");
-            roots.push_back({root, &expand(root, path), fixed ? std::optional(count) : std::nullopt});
+            roots.push_back({root, slots, fixed ? std::optional(count) : std::nullopt});
         }
         auto assignment = allocation::solve(roots, inputs, silence, budget, path, where);
         std::map<std::string, std::size_t> instance_numbers;
@@ -736,8 +813,17 @@ class Compiler {
             auto instance_number = instance_numbers[root.id]++;
             const bool hoa = root.id.starts_with("AP_0004");
             const auto first = ElementId(result.items.size() + 1);
-            for (std::size_t s = 0; s < instance.labels.size(); ++s) {
-                const auto& slot = (*root.slots)[s];
+            const auto matrix = matrices.find(root.id);
+            const auto* direct = matrix == matrices.end() ? nullptr : &matrix->second;
+            const auto& outputs = direct ? direct->outputs : *root.slots;
+            const bool needs_mix = direct && !applied.at(root.id);
+            // A repeated root can leave one entire instance silent even when
+            // the other instances have identifiable physical inputs.
+            if (direct && std::ranges::all_of(instance.labels, [](auto label) { return !label; }))
+                throw BindingError(Kind::unsupported, path + "/" + root.id, origin(root.id),
+                                   "Matrix instance needs a UID identifying its input form");
+            for (std::size_t s = 0; s < outputs.size(); ++s) {
+                const auto& slot = outputs[s];
                 BoundItem item;
                 item.element = hoa ? first : ElementId(result.items.size() + 1);
                 if (hoa)
@@ -745,6 +831,8 @@ class Compiler {
                 auto pack_path = path;
                 for (const auto& p : slot.packs) {
                     pack_path += "/" + p;
+                    if (direct && p == root.id)
+                        continue; // The Matrix pack and its I/O links were checked before allocation.
                     auto [pack, fresh] = checked_packs.try_emplace(p);
                     if (fresh)
                         preflight(p, pack_path, {}, hoa ? &pack->second : nullptr);
@@ -769,7 +857,12 @@ class Compiler {
                 item.slot = s;
                 if (slot.channel.starts_with("AC_0001") && !doc.elements.contains(slot.packs.back()))
                     item.common_pack_id = slot.packs.back();
-                if (auto label = instance.labels[s]) {
+                const auto source_slot = direct ? direct->rows[s].matrix_slot : s;
+                if (direct)
+                    item.matrix_channel_id = expanded.at(root.id)[source_slot].channel;
+                if (needs_mix)
+                    bind_mix(item, direct->rows[s], direct->inputs, instance, inputs, path);
+                else if (auto label = instance.labels[source_slot]) {
                     item.uid = inputs[label - 1].uid;
                     item.track = *rows.at(*item.uid);
                     item.signal = SignalId(item.track->track_index);
@@ -973,8 +1066,8 @@ class Compiler {
         for (const auto& row : doc.chna)
             rows.emplace(adm::formatId(adm::parseAudioTrackUidId(row.uid)), &row);
         for (const auto& p : doc.properties)
-            if (p.kind == PropertyKind::processing && p.alternative_id.empty() && !p.block_index &&
-                !p.owner_id.starts_with("AC_"))
+            if (p.kind == PropertyKind::processing && p.alternative_id.empty() &&
+                (p.owner_id.starts_with("AC_0002") || !p.owner_id.starts_with("AC_")))
                 properties[p.owner_id].push_back(&p);
     }
 

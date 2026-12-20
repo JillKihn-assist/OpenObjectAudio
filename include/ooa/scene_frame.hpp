@@ -281,6 +281,7 @@ struct HoaScene {
     HoaNormalization normalization{HoaNormalization::sn3d};
     // IAMF gains, as for MonoObject: their sum in dB scales every component.
     std::vector<IamfGainTrack> iamf_gains;
+    double nfc_ref_dist{}; // Production reference radius in metres. Zero disables NFC.
 };
 
 // The order and degree of an Ambisonics Channel Number.
