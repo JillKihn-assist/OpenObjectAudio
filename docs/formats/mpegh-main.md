@@ -1,10 +1,10 @@
-# MPEG-H LC 立体声主节目
+# MPEG-H LC 主节目
 
-libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-立体声主节目)从裸 MHAS 包或外置配置加原始帧输出左右交错的浮点 PCM。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
+libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-主节目)从裸 MHAS 包或外置配置加原始帧按扬声器顺序输出交错的浮点 PCM。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
 
 ## 原生读取器
 
-在[启用 MPEG-H FD 的构建](../SDK_BUILD.md#mpeg-h-fd)中查询 `OOA_CAP_MPEGH_FD`。输出为 48 kHz、小端 32 位浮点左右交错数据。新文件路径须为空闲文件名。轨道编号从 0 起，按容器内全部轨道的顺序计数。
+在[启用 MPEG-H FD 的构建](../SDK_BUILD.md#mpeg-h-fd)中查询 `OOA_CAP_MPEGH_FD`。输出为 48 kHz、小端 32 位浮点交错数据。新文件路径须为空闲文件名。轨道编号从 0 起，按容器内全部轨道的顺序计数。
 
 ```sh
 ooa_streams decode mpegh-fd stereo.mhas stereo.f32le
@@ -12,10 +12,31 @@ ooa_streams decode mpegh-fd movie.mp4 original.f32le --coded-stream 1
 ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline movie
 ```
 
-- [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4，参考布局为 CICP 2，唯一声道组可继承布局或显式指定 CICP 2。配置包含一个声道对，可在其前声明 AudioPreRoll。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
-- [频域声道对](../../src/mpegh/cpe.cpp)可共用窗序列与窗形，也可[逐声道独立选窗](#左右声道独立选窗)。支持左右独立频带数，共窗时可应用全带和逐带 M/S。基础能力覆盖独立长正弦窗帧。[相依帧](#相依帧与随机进入)、[长短窗切换](#长短窗切换)、[KBD 窗与 TNS](#kbd-窗与-tns)分别查询对应能力。当前解码范围限频域立体声，要求关闭预测立体声、LTPF、FDP、混叠对称、FAC 和接收端延迟补偿。场景交互、对象与 HOA 渲染另行处理。
+- [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4，仅含一个声道组。该组继承参考布局或指定完全相同的扬声器序列。首个音频元素前可声明 AudioPreRoll。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
+- [频域声道对](../../src/mpegh/cpe.cpp)可共用窗序列与窗形，也可[逐声道独立选窗](#左右声道独立选窗)。支持左右独立频带数，共窗时可应用全带和逐带 M/S。基础能力覆盖独立长正弦窗帧。[相依帧](#相依帧与随机进入)、[长短窗切换](#长短窗切换)、[KBD 窗与 TNS](#kbd-窗与-tns)分别查询对应能力。当前频域解码要求关闭预测立体声、LTPF、FDP、混叠对称、FAC 和接收端延迟补偿。场景交互、对象与 HOA 渲染另行处理。
 - 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍叠加其合成尾部。随机进入时从带预卷的独立帧或更早的独立帧开始。`--preroll N` 在编码时间轴丢弃前 N 个主访问单元（AU）的输出。内嵌预卷只计入 `embedded_preroll_units`。
 - 默认 `coded` 按编码顺序输出。`--timeline movie` 校验每帧的累计时刻，按照编辑表播放，替代手动预卷。报告 `frames` 为每路输出长度，`access_units` 为贡献样本的主 AU 数。同一段重复使用只解码一次。
+
+## 声道组和扬声器顺序
+
+ABI 1.70 的 `OOA_CAP_MPEGH_FD_BED` 对应单个声道组。C 宿主以 `OOA_MPEGH_FD_BED` 创建，Python 使用 `bed=True`，文件工具按配置选择。默认 C 和 Python 读取器沿用 CICP 2 单个立体声对。声道组可由多个单声道元素（SCE）、声道对（CPE）和专用低频元素（LFE）构成。
+
+| 布局 | 交付顺序 |
+| --- | --- |
+| CICP 1、2、3、4 | 依次为 C、L R、L R C、L R C BC |
+| CICP 5、6、7 | L R C Ls Rs。6 在 C 后插入 LFE。7 在 6 的末尾附加 Lw Rw |
+| CICP 9、10 | L R BC 或 L R Ls Rs |
+| CICP 11、12 | 在 6 后分别附加 BC 或 Lb Rb |
+| CICP 14、16 | 在 6 后附加 Tfl Tfr。16 另附加 Tbl Tbr |
+| CICP 17、18 | 在 6 后附加 Tfl Tfr Tfc Tbl Tbr TC。18 在 Ls Rs 后插入 Lb Rb |
+| CICP 19 | L R C LFE Lb Rb Lss Rss Tfl Tfr Tbl Tbr |
+| 显式列表（类型 1） | 逐路保留扬声器索引，`cicp_layout=0`。例如[自写 9.1.6](../../tests/fixtures/mpegh_explicit.py)的索引依次为 0、1、2、3、8、9、13、14、15、16、17、18、20、21、23、24 |
+
+布局顺序和方向依据 [CICP 布局与扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts)。显式列表支持索引 0–5、8–10、13–25、30、31、41、42，要求各路的 OOA 角色互异。例如 20 和 30 均表示左后上方，方位角分别为 135° 和 110°。使用 `cicp_speakers` 区分确切位置。LC Level 1–4 的参考布局上限按[表 1](https://www.set.org.br/ijbe/ed7/artigo3.pdf#page=3)分别取 5、9、16、24 路。
+
+[配置解析](../../src/mpegh/stream.cpp)保留每个元素的类型和移位。按编码顺序从未占用位置中分配信号。声道对的第二路可跳过 `shiftChannel1 + 1` 个空位。每路独立维护频谱和重叠历史，直至最后一个元素和末尾填充通过检查再一起合成。专用 LFE 仅用长窗，直接从全局增益开始，省略核心类型和 TNS 存在位。低频扬声器还可由 SCE 提供，见 [ISO/IEC 23008-9:2023](https://www.iso.org/standard/86274.html) 表 16、17 的 C6、C100 和[参考语法](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/FDK_tools_rom.cpp#L1118-L1137)。当前要求专用 LFE 落在低频位置、CPE 的两路均为全频。元素长度字段、其他编码工具和额外配置扩展需关闭。
+
+文件工具保留 CICP 2 的 `mpegh_stereo_fd` 名称，其余声道组报告 `mpegh_bed_fd`。`speakers` 与 `cicp_speakers` 的顺序均与 PCM 一致。[Python 场景接口](../PYTHON.md#mpeg-h-lc-主节目)可按扬声器角色重排到输出布局。
 
 ## 长短窗切换
 
@@ -82,6 +103,17 @@ python3 -B tests/mpegh_windows.py build/ooa_streams
 上表比较从序列起点开始的连续输出。单独从第二组的第 6、10、13 号 AU（从 0 起算）冷启动时，OOA 按当前 KBD 窗形生成首个前沿，FFmpeg 9.1 的 USAC 投影使用正弦前沿。三个起点的首帧最大绝对差分别约为 0.004145、0.000641、0.006096。存在后续帧时，后续最大差小于 7.46×10⁻⁹。要求与连续播放一致的跳转应先恢复前序窗形和重叠历史。初始窗形的处理可对照 [MPEG-H 参考实现的窗状态初始化](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/mdct.cpp#L375-L386)。
 
 原生解码器读取完整自写 MHAS 流。[投影脚本](../../tools/verify_mpegh_history.py)按已知字段位置剔除 MPEG-H 专有标志，保留窗形、TNS 和频谱数据。脚本以右路 FAC 标志的位置为算术段末端上界，仅为 FFmpeg 的 USAC 对照包补足[算术预读空间](#pcm-证据)。两条路径使用同源概率表。完整 MPEG-H 原流的第三方解码仍待验证。
+
+### 声道组逐路验证
+
+```sh
+python3 -B tests/mpegh_bed.py build/ooa_streams
+python3 -B tools/verify_mpegh_bed.py --streams build/ooa_streams
+```
+
+[多声道测试](../../tests/mpegh_bed.py)用不同谱线和增益区分声道，核对 5.1 的两种低频编码、两对交错移位、末路错误，以及 5.1 和 7.1.4 的普通与分片 MP4 编辑、预卷和首尾裁剪。[频谱对照](../../tools/verify_mpegh_bed.py)另用 16 种预设和显式 9.1.6 的连续两帧核对 251,904 个浮点值。与直接余弦求和的最大绝对差小于 3.73×10⁻⁹。
+
+FFmpeg 9.1 接收重新封装的 USAC 元素，使用 `-channel_order coded` 保持次序。投影保留频谱和符号，移除 MPEG-H 专用位，并为 USAC 的单声道低频路径显式补入频域及关闭 TNS 的标志。CICP 18 的 41、42 超出 USAC 五位扬声器字段，故仅做直接公式对照。其余 16 种布局共 223,232 个值，原生与 USAC 最大绝对差小于 2.24×10⁻⁸。该对照限于共享的频域编码，完整 MPEG-H 码流的互通仍待实测。
 
 ## 独立验证器
 
