@@ -53,6 +53,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.72 | `ac4_ajoc_adaptive` |
 | 1.73 | `ac4_ajoc_adaptive_core` |
 | 1.74 | `mpegh_fd_spread` |
+| 1.75 | `ac4_direct_qmf` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -87,7 +88,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## AC-4 ASF 解码
 
-`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
+`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, direct_qmf=False)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
 
 | 选项 | 最低 ABI | 能力键 | 接收的信号 |
 | --- | --- | --- | --- |
@@ -95,6 +96,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `multichannel=True` | 1.62 | `ac4_asf_multichannel` | 默认布局及 5.0、5.1 |
 | `seven_channels=True` | 1.63 | `ac4_asf_seven_channels` | 上述布局及 7.0、7.1 |
 | `direct_objects=True` | 1.64 | `ac4_direct_objects` | 1、2、3 或 5 路直接动态对象 |
+| `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
 | `ajoc="core"` | 1.65 | `ac4_ajoc_core` | A-JOC 的 5.0 或 5.1 静态下混 |
 | `ajoc="objects"` | 1.65 | `ac4_ajoc_objects` | 静态 5.0 下混的干声对象重构及内嵌 OAMD 更新 |
@@ -102,7 +104,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `ajoc="adaptive"` | 1.72 | `ac4_ajoc_adaptive` | 1–16 路全频自适应下混、可选独立 LFE、干湿声重构与内嵌 OAMD |
 | `ajoc="adaptive_core"` | 1.73 | `ac4_ajoc_adaptive_core` | 下混对象与第一段 OAMD。全频输入超过三路时需设 `qin_order=True` |
 
-单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与两个声道选项互斥，`bind_oamd=True` 要求同时启用 `direct_objects=True`。选择任一 A-JOC 模式时，声道和直接对象选项均须为 `False`。`qin_order=True` 只适用于自适应 Core。选项冲突或 `ajoc` 字符串取值无效会抛出 `ValueError`，类型错误会抛出 `TypeError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
+单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与两个声道选项互斥，`bind_oamd=True` 和 `direct_qmf=True` 都要求同时启用 `direct_objects=True`。选择任一 A-JOC 模式时，声道和直接对象选项均须为 `False`。`qin_order=True` 只适用于自适应 Core。选项冲突或 `ajoc` 字符串取值无效会抛出 `ValueError`，类型错误会抛出 `TypeError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
 
 ```python
 with library.ac4_reader(multichannel=True) as reader:
@@ -187,7 +189,7 @@ with library.ac4_reader(ajoc="wet") as reader:
 | `source_byte_offset`、`source_bytes` | 该 AU 在输入字节序列里的起点和长度。同步帧计入帧头与 CRC，MP4 模式只累计传入的样本字节 |
 | `sample_rate`、`frames`、`channels` | 输出采样率、每路采样点数和信号路数 |
 | `frame_rate_index`、`sequence_counter`、`independent` | 码流帧率索引、传输序号和独立帧标志 |
-| `lookahead_access_units` | A-JOC 对象重构在索引 0–4 和 13 时为 1，5–10 时为 2，11–12 时为 3。其余模式在索引 13 时为 0，索引 0–12 重采样需前瞻一个 AU。交付延后，采样时钟保持原位 |
+| `lookahead_access_units` | 直接对象 QMF、自适应 Core 和 A-JOC Full 在索引 0–4 和 13 时为 1，5–10 时为 2，11–12 时为 3。其余模式在索引 13 时为 0，索引 0–12 重采样需前瞻一个 AU。交付延后，采样时钟保持原位 |
 | `input_dialnorm_dbfs`、`drc_present`、`dialogue_present`、`emdf_payloads` | 此输出 AU 的对白参考电平、动态范围与对白增强数据标志、内嵌 EMDF 载荷数。直接对象和 A-JOC 模式下，前两项来自呈现，后两项来自音频子流 |
 
 手动输入时，`push(data)` 返回 `(consumed, block)`。按 `consumed` 前移并重投剩余字节。同步帧尚未收齐或解码器等待下一帧时，`block` 为 `None`。暂停 `decode()` 后改用手动输入，读取器会先处理当前分块的剩余字节。此时若 `push()` 交付缓冲中的块，`consumed` 为 0，再次提交同一份新输入即可。输入结束后反复调用 `finish()`，取出剩余块，直到返回 `ooa.END`。

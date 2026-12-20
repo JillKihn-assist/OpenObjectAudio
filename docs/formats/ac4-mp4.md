@@ -45,7 +45,7 @@ ooa_streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timel
 
 `frames` 是每声道输出点数，含静音和重复段。`access_units` 统计有 PCM 入选的源 AU 数，每个 AU 只计一次。`movie` 另报告 `decoded_access_units` 总解码数和 `empty_edit_frames` 空编辑点数。[测试](../../tests/ac4_movie_cli.py)逐字节核对单声道、立体声、5.1 与 7.1 的电影输出。
 
-自适应 Core 和 Full 都在 QMF 处理和重采样后执行电影时间轴编辑。[Core 验证](../../tests/ac4_adaptive_core.py)按下混信号宽度检查跨帧片段、重复片段和静音。
+[直接对象 QMF](ac4.md#直接对象的-qmf-时钟)、自适应 Core 和 Full 都在 QMF 处理和重采样后执行电影时间轴编辑。[Core 验证](../../tests/ac4_adaptive_core.py)按下混信号宽度检查跨帧片段、重复片段和静音。
 
 [自适应 A-JOC 测试](../../tests/ac4_adaptive.py)按 [Part 2 附录 E.10–11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236) 写入下混和上混全频计数，单独编码的 LFE 另计。逐帧绑定依据音频帧的 TOC。测试在普通和分片 MP4 上对照索引 3、11、13，检查大于 32 位的分片起点、跨帧重复剪辑和空编辑。DSI 只检查声明边界，逐个呈现与 TOC 的对象数匹配仍待验证。
 

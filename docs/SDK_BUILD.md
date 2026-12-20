@@ -125,6 +125,7 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 | `--with-ac4-ajoc` | `ac4_ajoc_objects`（1.65） | `OOA_AC4_AJOC_OBJECTS` | 从静态 5.0 下混按干声矩阵重构的对象信号与 OAMD 更新 |
 | `--with-ac4-ajoc` | `ac4_ajoc_wet`（1.66） | `OOA_AC4_AJOC_WET` | 从静态 5.0 或 5.1 下混按干湿声矩阵重构的对象信号与 OAMD 更新 |
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive`（1.72） | `OOA_AC4_AJOC_ADAPTIVE` | 从自适应下混按干湿声矩阵重构的对象信号与 OAMD 更新 |
+| `--with-ac4-ajoc` | `ac4_direct_qmf`（1.75） | `OOA_CAP_AC4_DIRECT_QMF` | [直接对象 QMF 时钟](formats/ac4.md#直接对象的-qmf-时钟) |
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive_core`（1.73） | `OOA_AC4_AJOC_ADAPTIVE_CORE` | [下混对象](formats/ac4-ajoc.md#自适应-core)与第一段 OAMD 更新 |
 
 自适应模式接收 1–16 路全频下混，最多重构 17 个全频动态对象，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa_streams decode ac4-ajoc-adaptive`。
@@ -143,7 +144,7 @@ python3 -B tools/build_sdk.py build --config core --with-ac4-ajoc \
 
 直接配置 CMake 时在 ASF 的参数之外增加 `OOA_AC4_AJOC_TABLES_DIR`。逐表对照使用 `OOA_AC4_ASF_ARCHIVE`、`OOA_ETSI_ISF_ARCHIVE` 和 `OOA_AC4_AJOC_PDF`，分别指向 Part 1 ZIP、Part 2 ZIP 和 Part 1 PDF。安装测试启用 `OOA_EXPECT_AC4_ASF` 和 `OOA_EXPECT_AC4_AJOC`。只选 ASF 时将后者设为 `OFF`。
 
-安装清单的 `ac4-ajoc` 项来自 `ooa-ac4-ajoc.json`。打包与验包核对对象重构能力、两个 ZIP 的摘要和共享来源。ABI 1.66 起，湿声能力还要求 `part1_pdf.archive_sha256` 与构建材料记录一致。启用对象重构的 SDK 从 ABI 1.68 起须列出 `ac4_ajoc_rates`，从 1.72 起须列出 `ac4_ajoc_adaptive`，从 1.73 起须列出 `ac4_ajoc_adaptive_core`。这些选项沿用湿声模式的材料记录。原始附件、PDF、包内 C 文件和生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。只启用 ASF 时，`ac4_ajoc_core` 使用 `ac4-asf` 的来源记录。
+安装清单的 `ac4-ajoc` 项来自 `ooa-ac4-ajoc.json`。打包与验包核对对象重构能力、两个 ZIP 的摘要和共享来源。ABI 1.66 起，湿声能力还要求 `part1_pdf.archive_sha256` 与构建材料记录一致。启用对象重构的 SDK 从 ABI 1.68 起须列出 `ac4_ajoc_rates`，从 1.72 起须列出 `ac4_ajoc_adaptive`，从 1.73 起须列出 `ac4_ajoc_adaptive_core`，从 1.75 起须列出 `ac4_direct_qmf`。这些选项沿用湿声模式的材料记录。原始附件、PDF、包内 C 文件和生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。只启用 ASF 时，`ac4_ajoc_core` 使用 `ac4-asf` 的来源记录。
 
 ### 原生 DTS 可选配置的回归
 

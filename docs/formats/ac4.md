@@ -108,9 +108,17 @@ ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 
 按 [§4.8.5.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=51) 和 [§6.2.2.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=123)，`input_dialnorm_dbfs` 和 DRC 来自呈现子流。对白增强与内嵌 EMDF 计数来自音频子流。这两处工具配置分别按 `b_pres_ndot` 和 `b_audio_ndot` 延续。DRC 支持压缩曲线和单增益，按声道分组的增益和指定扬声器的对白增强超出对象解码范围。
 
+### 直接对象的 QMF 时钟
+
+`ooa_streams decode ac4-objects-qmf objects.ac4 objects.f32le` 选择 `ac4_direct_objects_qmf`。该选项需要 `--with-ac4-ajoc`，沿用直接对象的轨序与输入范围。索引 13 的 `stage` 为 `direct_qmf`，其余索引为 `resampled_direct_qmf`。默认 `ac4-objects` 保持原有 IMDCT 输出。
+
+依据 [Part 2 §4.8.3.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=45) 和 [§4.8.7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=53)，每路信号单独分析和合成，旁通上混矩阵。libooa 与[自适应 Core](ac4-ajoc.md#自适应-core)共用滤波历史规则、重采样相位和交付起点。内部 IMDCT 序列从半帧处开始取样，滤波器预读 1–3 个 AU。输出仍从采样点 0 计时。[属性偏移](ac4-oamd.md)随所属 AU 交付，宿主按原始时间戳裁剪。
+
+半帧起点是 libooa 的提取约定。第三方裸流的绝对起点和满刻度仍需对照。导出保留浮点幅值，容器的延迟补偿由[编辑列表](ac4-mp4.md#按电影时间轴导出)单独处理。
+
 ### 对象与 OAMD 绑定
 
-[C 接口](../HOST_API.md#ac-4-的-c-接口)通过 `OOA_AC4_DIRECT_OBJECTS` 选择对象信号，此时 `channel_mode=OOA_AC4_OBJECT_SIGNALS`。叠加 `OOA_AC4_BIND_OAMD` 时，读取器要求独立的 OAMD 子流。[Python](../PYTHON.md#ac-4-asf-解码) 使用 `ac4_reader(direct_objects=True, bind_oamd=True)`。文件命令 `ac4-objects` 仅提取信号。
+[C 接口](../HOST_API.md#ac-4-的-c-接口)通过 `OOA_AC4_DIRECT_OBJECTS` 选择对象信号，此时 `channel_mode=OOA_AC4_OBJECT_SIGNALS`。叠加 `OOA_AC4_BIND_OAMD` 时，读取器要求独立的 OAMD 子流。[Python](../PYTHON.md#ac-4-asf-解码) 使用 `ac4_reader(direct_objects=True, bind_oamd=True)`。可另加 `OOA_AC4_DIRECT_QMF` 或 `direct_qmf=True`。两个文件命令均仅提取信号。
 
 [OAMD 读取器](ac4-oamd.md)按 [§6.3.9.5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188) 将 `oamd_dyndata_multi` 逐对象对应到信号序号。宿主收到的 `object_updates` 按采样时刻、信号序号依次排列。`signal_index` 索引本块交错 PCM。`sample_offset` 从本块首个输出采样点算起，`ramp_samples` 以输出采样点计。重采样的前瞻同时延后交付 PCM 与对应的属性。某帧没有更新时，沿用最近的属性。
 

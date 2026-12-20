@@ -5,6 +5,7 @@
 | 输入 | 最低 ABI | 能力查询 | 创建读取器时的 `required_flags` |
 | --- | --- | --- | --- |
 | [直接编码动态对象](ac4.md#直接编码的动态对象) | 1.64 | `OOA_CAP_AC4_OAMD` | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_BIND_OAMD` |
+| [直接对象 QMF](ac4.md#直接对象的-qmf-时钟) | 1.75 | `OOA_CAP_AC4_DIRECT_QMF` | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_DIRECT_QMF \| OOA_AC4_BIND_OAMD` |
 | [静态 5.0 下混的 A-JOC 干声重构](ac4-ajoc.md) | 1.65 | `OOA_CAP_AC4_AJOC_OBJECTS` | `OOA_AC4_AJOC_OBJECTS` |
 | [静态 5.0 或 5.1 的 A-JOC 干湿声重构](ac4-ajoc.md) | 1.66 | `OOA_CAP_AC4_AJOC_WET` | `OOA_AC4_AJOC_WET` |
 | [自适应下混重构](ac4-ajoc.md#自适应下混) | 1.72 | `OOA_CAP_AC4_AJOC_ADAPTIVE` | `OOA_AC4_AJOC_ADAPTIVE` |
