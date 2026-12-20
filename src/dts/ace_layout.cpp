@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <utility>
 
 namespace ooa::dts::ace {
@@ -23,15 +24,24 @@ struct Header {
     SpeakerLayout layout;
     std::shared_ptr<const DtsUhdStaticMetadata> parameters;
     unsigned representation{}, gain{60};
-    bool rem{};
+    std::shared_ptr<const DtsUhdRem> rem;
+    std::optional<unsigned> smoothing_code;
 
     SpeakerLayout commit(Format& fmt) {
         if (representation) throw "unsupported_ace_presentation"sv;
-        if (rem) throw "unsupported_ace_rendering_exception"sv;
         // Front/rear pairs at 45 and 60 degrees share OOA speaker roles.
         if (!validate_layout(layout, LayoutPurpose::source_description))
             throw "unsupported_ace_speaker"sv;
+        if (rem) {
+            // §7.8.11.23 names a default lambda without specifying a value.
+            if (!smoothing_code) throw "unsupported_ace_rendering_exception"sv;
+            for (const auto& matrix : rem->matrices)
+                if (!validate_layout(matrix.layout, LayoutPurpose::source_description))
+                    throw "unsupported_ace_speaker"sv;
+        }
         fmt.object_gain = uhd_gain(gain, "invalid_ace_object_gain"sv);
+        fmt.rem = std::move(rem);
+        fmt.smoothing_code = smoothing_code.value_or(0);
         fmt.static_metadata = std::move(parameters);
         return std::move(layout);
     }
@@ -41,8 +51,8 @@ Header mask_layout(Bits bits, unsigned index, const Format& fmt, bool strict_end
     const auto mask = index < std::size(uhd_presets) ? uhd_presets[index] : bits.read(index == 14 ? 16 : 32);
     if (!uhd_layout_detail::valid_mask(mask)) throw "invalid_ace_channel_mask"sv;
     const bool rem = index >= 2 && bits.flag();
-    if (rem && !strict_end) throw "unsupported_ace_rendering_exception"sv;
-    const auto gain = bits.flag() && bits.flag() ? bits.read(6) : 60u;
+    Header header;
+    if (bits.flag() && bits.flag()) header.gain = bits.read(6);
     auto channels = uhd_layout_detail::expand(mask);
     // F.2.2 limits the complete mix to nine full-band channels and one LFE.
     if (channels.mono + 2 * channels.stereo > 9 || channels.low > 1) throw "invalid_ace_profile2_layout"sv;
@@ -54,12 +64,15 @@ Header mask_layout(Bits bits, unsigned index, const Format& fmt, bool strict_end
     // A complete REM and its smoothing parameter can make this header
     // as long as an alternative header with inline loudness.
     if (rem) {
-        read_rem(bits.cursor(), fmt.channels() - fmt.lfe, true, nullptr);
-        if (bits.flag() && bits.flag()) bits.skip(5);
+        auto matrix = std::make_shared<DtsUhdRem>();
+        read_rem(bits.cursor(), fmt.channels() - fmt.lfe, true, *matrix, true);
+        header.rem = std::move(matrix);
+        if (bits.flag() && bits.flag()) header.smoothing_code = bits.read(5);
     }
-    if (strict_end && (bits.left() >= 8 || bits.read(bits.left())))
+    if ((strict_end || rem) && (bits.left() >= 8 || bits.read(bits.left())))
         throw "unsupported_ace_metadata_suffix"sv;
-    return {.layout = std::move(channels.layout), .parameters = {}, .gain = gain, .rem = rem};
+    header.layout = std::move(channels.layout);
+    return header;
 }
 
 Header with_loudness(Bits bits, const Format& fmt, bool compatibility) {

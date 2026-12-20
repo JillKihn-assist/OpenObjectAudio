@@ -4,6 +4,7 @@
 
 #include "uhd_fields.hpp"
 #include "uhd_layout.hpp"
+#include "uhd_rem_mix.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,12 +28,6 @@ PointScreen reference_screen(const DtsUhdObjectFrame& frame, unsigned presentati
     const auto studio = it == frame.studios.end() ? DtsUhdStudio{} : *it;
     constexpr double aspects[]{1.85, 2.39, 1.78, 1.90}; // Table 7-17, reserved codes rejected by the parser.
     return {double(studio.horizontal_angle_deg), aspects[studio.aspect_ratio]};
-}
-
-// Independent fit to the four-decimal grid in TS 103 491 §5.2.2.7.
-// Rounding after the fit reproduces all 32 transmitted coefficients.
-double smoothing_factor(unsigned index) {
-    return std::round(9999.88 * std::tanh(0.154755 * index)) / 10000.0;
 }
 
 // TS 103 491 §7.5.1. A missing entry inherits the next larger one.
@@ -211,17 +206,6 @@ SharedRem shared_matrices(std::span<const DtsUhdBed> beds) {
     return result;
 }
 
-LayoutMix& add_mix(SceneElement& element, const DtsUhdRem::Matrix& matrix, unsigned tick,
-                   unsigned period, bool fallback = false) {
-    auto& mix = element.layout_mixes.emplace_back();
-    mix.begin = tick * period;
-    mix.end = mix.begin + period;
-    mix.extend = matrix.extend;
-    mix.fallback = fallback;
-    mix.layout = matrix.layout;
-    return mix;
-}
-
 // Table 7-36 indexes the inputs by waveform. For type 6 each point
 // takes its own row. Type 7 has only row zero, so all other positions
 // carry the matching bus with no sends. This also holds when position
@@ -230,7 +214,7 @@ void bind_point_mixes(SceneElement& element, const DtsUhdSource& source, SignalI
                       unsigned period, double gain) {
     for (unsigned t = 0; t < source.points.size(); ++t) {
         for (const auto& matrix : source.rem->periods[t]->matrices) {
-            auto& mix = add_mix(element, matrix, t, period);
+            auto& mix = dts::add_mix(element, matrix, t, period);
             for (const auto& term : matrix.terms) {
                 if (term.input == source.source_index)
                     mix.terms.push_back({signal, term.output, term.coefficient * source.points[t].gain * gain});
@@ -254,16 +238,8 @@ void bind_mixes(SceneElement& element, const DtsUhdRemTrack& track, std::span<co
                 else other = it->second;
             }
         }
-        const auto append = [&](const DtsUhdRem& rem, bool fallback) {
-            for (const auto& matrix : rem.matrices) {
-                auto& mix = add_mix(element, matrix, t, period, fallback);
-                mix.terms.reserve(matrix.terms.size());
-                for (const auto& term : matrix.terms)
-                    mix.terms.push_back({full_band[term.input], term.output, term.coefficient * gains[t]});
-            }
-        };
-        if (own) append(*own, false);
-        if (other) append(*other, true);
+        if (own) dts::append_rem(element, *own, full_band, t, period, gains[t]);
+        if (other) dts::append_rem(element, *other, full_band, t, period, gains[t], true);
     }
 }
 } // namespace
@@ -515,7 +491,7 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     const auto bind_history = [&](ElementId id, const MixBinding& binding, unsigned code, bool newly_registered) {
         bindings.emplace(id, binding);
         if (!code) return;
-        smoothing.emplace(id, smoothing_factor(code));
+        smoothing.emplace(id, dts::smoothing_factor(code));
         const auto prior = mix_bindings_.find(id);
         if (newly_registered || (prior != mix_bindings_.end() && prior->second != binding))
             resets.insert(id);

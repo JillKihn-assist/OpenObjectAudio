@@ -79,6 +79,51 @@ void rem_headers() {
     CHECK(ordinary[0].role == centre && ordinary[1].role == front_left && fmt.object_gain == 16423. / 32768);
 }
 
+void rem_coefficients() {
+    using enum SpeakerRole;
+    // Tables 7-33 and 7-36. A 5.1 bed supplies five full-band rows.
+    // Its first row goes to both stereo outputs with opposite signs.
+    dts_fixture::Bits bits;
+    bits.put(8, 1); bits.put(5, 0); bits.put(4, 3);
+    bits.put(2, 2); // REM, default object gain.
+    bits.put(3, 5); // Shared, two matrices.
+    bits.put(2, 2); bits.put(12, 2); bits.put(1, 0); // Signed, 12-bit LR mask, exact.
+    bits.put(2, 3); bits.put(7, 54); bits.put(7, 64 + 30);
+    bits.put(8, 0); // No other sends.
+    bits.put(4, 6); bits.put(20, 0x20000); bits.put(1, 1); // Unsigned, lower front pair, extend.
+    bits.put(8, 0); bits.put(2, 2); bits.put(6, 60); // Final row to lower front right.
+    auto missing = bits;
+    missing.put(2, 2); // Parameter present, predefined lambda.
+    CHECK(failure(missing.data, 1, 2, 1) == "unsupported_ace_rendering_exception");
+    bits.put(2, 3); bits.put(5, 22);
+    dts::ace::Format fmt;
+    fmt.mono = fmt.lfe = 1;
+    fmt.stereo = 2;
+    const auto layout = dts::ace::read_layout(bits.data, fmt);
+    CHECK(layout[5].role == lfe && fmt.smoothing_code == 22);
+    CHECK(fmt.rem && fmt.rem->share && fmt.rem->matrices.size() == 2);
+    const auto& lr = fmt.rem->matrices[0];
+    CHECK(!lr.extend && lr.layout[0].role == front_left && lr.layout[1].role == front_right);
+    CHECK(lr.terms.size() == 2 && lr.terms[0].input == 0 && lr.terms[1].input == 0);
+    CHECK(lr.terms[0].output == 0 && lr.terms[0].coefficient == 23170. / 32768);
+    CHECK(lr.terms[1].output == 1 && lr.terms[1].coefficient == -5827. / 32768);
+    const auto& lower = fmt.rem->matrices[1];
+    CHECK(lower.extend && lower.layout[1].role == bottom_front_right && lower.terms.size() == 1);
+    CHECK(lower.terms[0].input == 4 && lower.terms[0].output == 1 && lower.terms[0].coefficient == 1);
+    for (auto end = bits.data.begin(); end != bits.data.end(); ++end)
+        CHECK(!failure(Bytes(bits.data.begin(), end), 1, 2, 1).empty());
+    CHECK(dts::ace::read_layout(metadata(3), fmt).size() == 6 && !fmt.rem && !fmt.smoothing_code);
+
+    // The input bed is supported. The destination combines 45 and 60
+    // degree height tiers with the same front-left and front-right roles.
+    dts_fixture::Bits alias;
+    alias.put(8, 1); alias.put(5, 0); alias.put(4, 3);
+    alias.put(2, 2); alias.put(4, 0); // REM, default gain, one unsigned matrix.
+    alias.put(3, 6); alias.put(20, 0x40020); alias.put(1, 1);
+    alias.put(20, 0); alias.put(7, 127); // Five rows of four bits and lambda 31.
+    CHECK(failure(alias.data, 1, 2, 1) == "unsupported_ace_speaker");
+}
+
 void beds() {
     using enum SpeakerRole;
     constexpr SpeakerRole expected[]{centre, front_left, front_right, surround_left, surround_right,
@@ -210,7 +255,7 @@ void invalid() {
     CHECK(failure(metadata(14, 0), 0, 0, 0) == "invalid_ace_channel_mask");
     CHECK(failure(metadata(15, 0x80000003), 1, 1, 0) == "invalid_ace_channel_mask");
     CHECK(failure(metadata(15, 0x40020), 0, 2, 0) == "unsupported_ace_speaker");
-    CHECK(failure({1, 0, 0x3c}, 1, 4, 1) == "unsupported_ace_rendering_exception");
+    CHECK(failure({1, 0, 0x3c}, 1, 4, 1) == "short_dts_uhd_object_metadata");
     // Four zero scale flags, representation type 1, layout 1. Treating it
     // as an ordinary short stereo record would lose the matrix semantics.
     CHECK(failure({1, 0, 0x88}, 0, 1, 0) == "unsupported_ace_metadata_suffix");
@@ -226,6 +271,7 @@ int main() try {
     object_gain();
     inline_loudness();
     rem_headers();
+    rem_coefficients();
     routing();
     invalid();
 } catch (std::string_view error) {

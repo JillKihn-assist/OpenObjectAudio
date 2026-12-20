@@ -85,7 +85,8 @@ class AceMovies(unittest.TestCase):
         # The leading PCM track occupies index 0. A partial edit on the
         # second track must leave the coded samples and their timing intact.
         tracks = [pcm_track(), replace(track(pair(False) * 2, 1, 96000), edits=((1024, 2880),)),
-                  track(pair() * 2, 6), track(ace.static_frames(), 6)]
+                  track(pair() * 2, 6), track(ace.static_frames(), 6),
+                  track(ace.rem_frames(compat=True, loudness=True), 0x3f)]
         for pairs, mask in ((2, 0x3f), (3, 0x7a7), (4, 0x0180a03f)):
             tracks.append(track((ace.surround(pairs, False), ace.surround(pairs, True)) * 2, mask))
         for pairs, mask in ((0, 6), (1, 0x3f), (3, 0x0180a03f)):

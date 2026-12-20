@@ -1628,6 +1628,9 @@ void inspect_ace(Input& input) try {
         std::cout << R"(],"uhd_static_metadata":[)";
         if (previous.static_metadata) print_uhd_static_metadata(*previous.static_metadata);
         std::cout << ']';
+        if (previous.rem)
+            std::cout << R"(,"rem_matrix_count":)" << previous.rem->matrices.size()
+                      << R"(,"smoothing_code":)" << previous.smoothing_code;
         if (frame.sync_frame) print_ace_layout(std::cout, previous, packet.layout, dts::ace::channel_order(packet));
         std::cout << "}\n";
         input.advance(frame.frame_bytes);

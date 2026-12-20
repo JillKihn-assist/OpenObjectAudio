@@ -2,12 +2,17 @@
 #include "internal.hpp"
 #include "dts_ace.hpp"
 #include "../dts/ace_layout.hpp"
+#include "../dts/uhd_rem_mix.hpp"
 
 namespace host {
 using namespace ooa;
 
-AceStream::AceStream(const ooa_dts_ace_options& config)
-    : options(config), decoder(config.prediction == OOA_DTS_ACE_UNARY21
+namespace {
+SignalId bed_signal(SpeakerRole role) { return SignalId{uint64_t(role) + 1}; }
+} // namespace
+
+AceStream::AceStream(const ooa_dts_ace_options& config, bool mask_order)
+    : options(config), rem_mask_order(mask_order), decoder(config.prediction == OOA_DTS_ACE_UNARY21
         ? dts::ace::Prediction::unary21 : dts::ace::Prediction::uniform11) {
     for (unsigned i = 0; i < options.source_count; ++i)
         roles[i] = static_cast<SpeakerRole>(options.source_roles[i]);
@@ -35,11 +40,20 @@ void AceStream::bind(const dts::ace::Packet& packet) {
         for (auto role : order.coded_roles)
             output_layout.push_back(*std::ranges::find(layout, *role, &Speaker::role));
     }
+    // The host confirms the row order separately from the coded plane
+    // order. Use speaker identities even when LFE precedes all other PCM.
+    if (rem_mask_order && !output_layout.empty()) {
+        for (const auto& speaker : layout)
+            if (speaker.role != SpeakerRole::lfe && speaker.role != SpeakerRole::lfe2)
+                rem_inputs.push_back(bed_signal(speaker.role));
+    }
 }
 
 void AceStream::remember(const DtsUhdFrame& header) {
     pending_bytes = static_cast<uint32_t>(header.frame_bytes);
     pending_gain = decoder.format().object_gain;
+    pending_rem = decoder.format().rem;
+    pending_smoothing = decoder.format().smoothing_code;
     pending_static = decoder.format().static_metadata;
     info.sync_frame = header.sync_frame;
     const auto& stats = decoder.allocation_stats();
@@ -60,14 +74,23 @@ SceneFrameResult AceStream::scene(std::span<const dts::ace::Plane> pcm, uint64_t
     bed.layout = output_layout;
     for (std::size_t c = 0; c < pcm.size(); ++c) {
         const auto& plane = pcm[source_for_output.empty() ? c : source_for_output[c]];
-        const auto id = SignalId{bed.layout.empty() ? c + 1 : uint64_t(bed.layout[c].role) + 1};
+        const auto id = bed.layout.empty() ? SignalId{c + 1} : bed_signal(bed.layout[c].role);
         data.planes.push_back({id, {plane.begin(), plane.end()}});
         if (!bed.layout.empty()) bed.signals.push_back(id);
     }
-    if (!bed.layout.empty()) data.elements.push_back({ElementId{1}, std::move(bed)});
-    // The sole full-mix object feeds every output. Keep its source
-    // planes unscaled and apply its gain before playback processing.
-    if (pending_gain != 1.0) return SceneFrame::create(data, {}, {{UINT32_MAX, pending_gain}});
-    return SceneFrame::create(data);
+    ObjectSmoothing smoothing;
+    if (!bed.layout.empty()) {
+        auto& element = data.elements.emplace_back(SceneElement{ElementId{1}, std::move(bed)});
+        if (pending_rem) {
+            // §7.8.11.22.2: object 256 has one target for the entire AU.
+            dts::append_rem(element, *pending_rem, rem_inputs, 0, data.info.sample_count, 1.0);
+            if (pending_smoothing) smoothing.emplace(element.id, dts::smoothing_factor(pending_smoothing));
+        }
+    }
+    // Smooth the matrix coefficients, then apply the complete mix's
+    // playback gain once to the entire bus, including its separate LFE.
+    std::vector<OutputGain> levels;
+    if (pending_gain != 1.0) levels.push_back({UINT32_MAX, pending_gain});
+    return SceneFrame::create(data, std::move(smoothing), std::move(levels));
 }
 } // namespace host

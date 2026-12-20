@@ -703,6 +703,10 @@ class Library:
         """Whether native_ace_v1 can deliver DTS-UHD ACE PCM and its channel binding."""
         return "dts_ace_frame_info" in self._calls and self._dts_capability(23, DTS_NATIVE_ACE)
 
+    def can_decode_dts_native_ace_rem(self) -> bool:
+        """Whether ACE can bind rendering exception rows in declared mask order."""
+        return "dts_ace_frame_info" in self._calls and self._dts_capability(67, DTS_NATIVE_ACE | DTS_UHD_REM)
+
     def can_clone_dts_native_ace(self) -> bool:
         """Whether the ACE reader can snapshot its history and pending access unit."""
         return "dts_ace_frame_info" in self._calls and self._dts_capability(23, DTS_NATIVE_ACE | SCENE_CLONEABLE)
@@ -844,6 +848,7 @@ class Library:
                 "dts_exss_core_spatial": self.can_decode_dts_exss_core_spatial(),
                 "dts_exss_mix_resample": self.can_decode_dts_exss_mix_resample(),
                 "dts_native_ace": self.can_decode_dts_native_ace(),
+                "dts_native_ace_rem": self.can_decode_dts_native_ace_rem(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
                 "dts_uhd_presentation_selection": self.can_select_dts_uhd_presentation(),

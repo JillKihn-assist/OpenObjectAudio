@@ -9,7 +9,7 @@ import dts_ace as ace
 
 
 def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, plain=None, split=False,
-          static_ld=False, gain=False):
+          static_ld=False, gain=False, rem=False):
     stream = b''.join(units)
     info, pcm = ace.decode(tool, stream if plain is None else b''.join(plain), prediction=prediction)
     if (info['channels'] != channels or info['sample_rate'] != rate
@@ -23,6 +23,8 @@ def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, pl
         flags = ['--static-ld'] if static_ld else ['--split-pair'] if split else []
         if gain:
             flags.append('--object-gain')
+        if rem:
+            flags.append('--rem')
         subprocess.run([host, source, reference, str(channels), str(rate), prediction, *flags,
                         *(str(len(unit)) for unit in units)], check=True)
 
@@ -118,6 +120,8 @@ def main():
     for pairs, count in ((0, 2), (1, 6), (3, 10)):
         units = (ace.split_pair(pairs, False), ace.split_pair(pairs, True)) * 2
         check(args.host, args.tool, units, count, split=True)
+    baseline = tuple(ace.surround(2, bool(i % 2)) for i in range(5))
+    check(args.host, args.tool, ace.rem_frames(), 6, rem=True, plain=baseline)
     check(args.host, args.tool, tuple(ace.mixed_groups()), 9)
     if args.androidx:
         data = ace.read_androidx(args.androidx)

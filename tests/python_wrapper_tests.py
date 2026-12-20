@@ -1200,6 +1200,10 @@ class WrapperTests(unittest.TestCase):
         report = self.library.capability_report()
         self.assertEqual(report["dts_native_ace"], self.library.can_decode_dts_native_ace())
         self.assertEqual(report["dts_native_ace_clone"], self.library.can_clone_dts_native_ace())
+        if hasattr(self.library, "can_decode_dts_native_ace_rem"):
+            self.assertEqual(report["dts_native_ace_rem"], report["dts_native_ace"] and self.library.abi >= (1, 67))
+            with patch.object(self.library, "abi", (1, 66)), self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(presentation="native_ace_v1", uhd_bed_order="mask")
         if not report["dts_native_ace"]:
             self.assertFalse(report["dts_native_ace_clone"])
             with self.assertRaises(ooa.CapabilityError) as missing:
@@ -1478,6 +1482,126 @@ class DtsAceTests(unittest.TestCase):
 
     def reader(self, **options):
         return self.library.dts_reader(presentation="native_ace_v1", **options)
+
+    def require_rem(self):
+        if self.library.abi < (1, 67) or not hasattr(self.library, "can_decode_dts_native_ace_rem"):
+            self.skipTest("ACE rendering exceptions require ABI 1.67 and matching Python support")
+        self.assertTrue(self.library.can_decode_dts_native_ace_rem())
+
+    def test_ace_rem_row_order_and_source_binding_are_independent(self):
+        from fixtures import dts_ace_rem as rem
+        self.require_rem()
+        unit = rem.sync(gain=54)
+        order = tuple(map(ooa.ROLES.index, rem.FRONTS_SPLIT))
+        # Source evidence alone does not authorize a matrix row convention.
+        with self.reader(ace_source_order=order) as strict:
+            with self.assertRaises(ooa.Error) as unsupported:
+                strict.push(unit)
+            self.assertEqual((unsupported.exception.status_name, unsupported.exception.diagnostic["stage"]),
+                             ("unsupported", "binding"))
+        with self.reader(uhd_bed_order="mask", ace_source_order=order) as reader:
+            with self.assertRaises(ooa.Error) as missing:
+                reader.push(rem.sync(smoothing=None))
+            self.assertEqual((missing.exception.status_name, missing.exception.diagnostic["stage"]),
+                             ("unsupported", "carrier"))
+        # Conversely, selecting mask rows cannot assign the three mono streams.
+        with self.reader(uhd_bed_order="mask") as reader:
+            frame, = reader.decode([unit])
+            with frame:
+                self.assertEqual(frame.ace_info().binding, "partial")
+                self.assertTrue(frame.copy().binding_unresolved)
+                if self.library.can_render_layout_mixes():
+                    with self.library.renderer("2.0", sample_rate=48000) as renderer:
+                        with self.assertRaises(ooa.Error) as unbound:
+                            renderer.process(frame)
+                        self.assertEqual(unbound.exception.status_name, "binding_unresolved")
+
+    def test_ace_rem_prediction_and_reordered_signals(self):
+        from fixtures import dts_ace_rem as rem
+        self.require_rem()
+        sync, prediction = rem.sync(gain=54), ace.split_pair(1, True)
+        q = 23170 / 32768
+        declared = ("centre", "front_left", "front_right", "surround_left", "surround_right", "lfe")
+        with self.reader() as plain:
+            coded = []
+            for frame in plain.decode([ace.split_pair(1, False), prediction]):
+                with frame:
+                    coded.append(frame.copy().planes)
+        # Both assignments have the same three mono streams and one stereo
+        # stream. Only the producer's source record identifies the split pair.
+        for names in (rem.FRONTS_SPLIT, rem.SURROUNDS_SPLIT):
+            roles = tuple(map(ooa.ROLES.index, names))
+            with self.subTest(order=names), self.reader(uhd_bed_order="mask", ace_source_order=roles) as reader:
+                first, last = reader.decode([sync[:7], sync[7:] + prediction])
+                with first, last:
+                    copies = [first.copy(), last.copy()]
+                for n, scene in enumerate(copies):
+                    self.assertEqual(scene.planes, tuple(coded[n][names.index(name)] for name in declared))
+                    self.assertEqual(scene.output_gains, ((0xFFFFFFFF, q),))
+                    bed, = scene.elements
+                    mix, = bed.layout_mixes
+                    self.assertEqual((mix.begin, mix.end, mix.extend), (0, ace.N, False))
+                    self.assertEqual(tuple(s.name for s in mix.speakers), ("front_left", "front_right"))
+                    centre, left, right, ls, rs, _ = scene.signal_ids
+                    self.assertCountEqual([(t.signal_id, t.output, t.gain) for t in mix.terms],
+                                          [(centre, 0, q), (centre, 1, q), (left, 0, 1), (right, 1, 1),
+                                           (ls, 0, -q), (rs, 1, q)])
+                reader.reset(epoch=4)
+                reader.preroll(sync)
+                target, = reader.decode([prediction])
+                with target:
+                    self.assertEqual(target.copy(), replace(copies[1], epoch=4, start_sample=0))
+                if self.library.can_render_layout_mixes():
+                    with self.library.renderer("2.0", sample_rate=48000) as stereo:
+                        for scene in copies:
+                            left, right = stereo.process(scene).planes
+                            for n, (fc, fl, fr, sl, sr) in enumerate(zip(*scene.planes[:5])):
+                                self.assertAlmostEqual(left[n], q * (fl + q * (fc - sl)), delta=1e-7)
+                                self.assertAlmostEqual(right[n], q * (fr + q * (fc + sr)), delta=1e-7)
+                    # An exact stereo bus leaves the original 5.1 bed and LFE intact.
+                    with self.library.renderer("5.1", sample_rate=48000) as surround:
+                        for n, scene in enumerate(copies):
+                            expected = tuple(array.array("f", (q * x for x in coded[n][names.index(s.name)]))
+                                             for s in surround.speakers)
+                            self.assertEqual(surround.process(scene).planes, expected)
+
+    def test_ace_rem_smoothing_precedes_object_gain_across_sync(self):
+        from fixtures import dts_ace_rem as rem
+        self.require_rem()
+        if not self.library.can_render_layout_mix_smoothing():
+            self.skipTest("requires layout mix smoothing")
+        prediction = ace.split_pair(1, True)
+        # Transition A -> B while muted. Smoothing continues during the
+        # silent AU, then the next sync restores a nonzero global gain.
+        units = (rem.sync(extend=True), prediction, rem.sync(rem.SECOND, smoothing=31, gain=0, extend=True),
+                 rem.sync(rem.SECOND, smoothing=31, gain=54, extend=True), prediction)
+        roles = tuple(map(ooa.ROLES.index, rem.FRONTS_SPLIT))
+        q = 23170 / 32768
+        copies, blocks = [], []
+        with self.reader(uhd_bed_order="mask", ace_source_order=roles, input_mode="access_unit") as reader, \
+                self.library.renderer("5.1", sample_rate=48000) as renderer:
+            for frame in reader.decode(units):
+                with frame:
+                    copies.append(frame.copy())
+                    blocks.append(renderer.process(frame))
+            self.assertEqual(len(blocks), len(units))
+            self.assertIs(reader.finish(), ooa.END)
+            renderer.reset(0)
+            self.assertEqual([renderer.process(scene) for scene in copies], blocks)
+        for au, (scene, block, level) in enumerate(zip(copies, blocks, (1, 1, 0, q, q))):
+            self.assertEqual(block.start_sample, au * ace.N)
+            self.assertEqual(scene.elements[0].gain_smoothing, 0 if au < 2 else .9999)
+            left, right, centre, lfe, ls, rs = block.planes
+            self.assertFalse(any(centre) or any(ls) or any(rs))
+            self.assertEqual(lfe, array.array("f", (x * level for x in scene.planes[5])))
+            # Closed form of the transition. Each input uses its current
+            # sample even when only the previous matrix sent it to the bus.
+            for n, (fc, fl, fr, sl, sr) in enumerate(zip(*scene.planes[:5])):
+                prior = 1 if au < 2 else .9999 ** ((au - 2) * ace.N + n + 1)
+                a = (fl + q * (fc - sl), fr + q * (fc + sr))
+                b = (fr - sr - q * fc, q * fc - fl)
+                for old, new, out in zip(a, b, (left, right)):
+                    self.assertAlmostEqual(out[n], level * (new + prior * (old - new)), delta=1e-7)
 
     def test_inline_static_metadata_follows_delivered_au(self):
         if self.library.abi < (1, 37):

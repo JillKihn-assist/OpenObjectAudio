@@ -354,7 +354,7 @@ struct Object {
                 // every updated tick, even the second one in the first AU.
                 if (rem_inputs && (start || f.read(1))) {
                     auto matrix = std::make_shared<DtsUhdRem>();
-                    dts::read_rem(f.bits, rem_inputs, bool(bed), matrix.get());
+                    dts::read_rem(f.bits, rem_inputs, bool(bed), *matrix);
                     rem = std::move(matrix);
                 }
             }

@@ -48,7 +48,9 @@ struct ooa_dts_reader {
         switch (c.presentation) {
         case OOA_DTS_NATIVE_XLL_V1: xll.emplace(programme); break;
 #ifdef OOA_HAVE_DTS_ACE
-        case OOA_DTS_NATIVE_ACE_V1: ace = std::make_unique<host::AceStream>(c.ace); break;
+        case OOA_DTS_NATIVE_ACE_V1:
+            ace = std::make_unique<host::AceStream>(c.ace, c.required_flags == OOA_DTS_UHD_BED_MASK_ORDER);
+            break;
 #endif
         case OOA_DTS_UHD_OBJECTS: {
             using Width = ooa::DtsUhdIndexWidth;
@@ -592,6 +594,8 @@ ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32
         try {
             const auto packet = ooa::dts::ace::parse_packet(header, chunk.unit, ace.decoder.format(),
                                                              {.source = ace.source()});
+            if (packet.format.rem && !ace.rem_mask_order)
+                return fail(r, OOA_UNSUPPORTED, OOA_STAGE_BINDING, "unsupported_ace_rem_row_order", offset, ahead);
             if (!ace.info.channel_count) {
                 stage = OOA_STAGE_BINDING;
                 ace.bind(packet);
@@ -680,12 +684,13 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
             if (c.struct_size < OOA_END_FIELD(ooa_dts_config, uhd_presentation)) return OOA_ABI_MISMATCH;
             if (c.uhd_presentation >= 32) return OOA_INVALID_ARGUMENT;
         }
+    } else if (c.presentation == OOA_DTS_NATIVE_ACE_V1) {
+        if (c.required_flags && c.required_flags != OOA_DTS_UHD_BED_MASK_ORDER) return OOA_UNSUPPORTED;
     } else if (c.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION ||
                (c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 &&
                 (c.required_flags & ~(OOA_DTS_EXSS_MIX_DRC_PERCENT | OOA_DTS_EXSS_MIX_RESAMPLE)) ==
                     OOA_DTS_SELECT_EXSS_PRESENTATION)) {
-        if (c.presentation < OOA_DTS_NATIVE_CORE_V1 || c.presentation == OOA_DTS_NATIVE_ACE_V1)
-            return OOA_UNSUPPORTED;
+        if (c.presentation < OOA_DTS_NATIVE_CORE_V1) return OOA_UNSUPPORTED;
         if (c.struct_size < OOA_END_FIELD(ooa_dts_config, exss_presentation)) return OOA_ABI_MISMATCH;
         if (c.exss_presentation >= 8) return OOA_INVALID_ARGUMENT;
         if (c.required_flags & OOA_DTS_EXSS_MIX_DRC_PERCENT) {
@@ -850,7 +855,7 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
     if (reader->express) reader->express->reset();
 #endif
 #ifdef OOA_HAVE_DTS_ACE
-    if (reader->ace) *reader->ace = AceStream(reader->ace->options);
+    if (reader->ace) *reader->ace = AceStream(reader->ace->options, reader->ace->rem_mask_order);
 #endif
     if (reader->uhd) {
         reader->uhd->directory.reset();

@@ -570,6 +570,8 @@ class DtsReader:
     native_ace_v1 (ABI 1.23) decodes experimental DTS-UHD ACE with one AU
     of lookahead. ace_prediction selects uniform11 (default) or unary21.
     ace_source_order supplies verified speaker role codes in coded order.
+    For ACE, uhd_bed_order='mask' confirms that REM input rows follow
+    the declared speaker mask with LFE excluded, independently of PCM order.
     Without it, partial bindings deliver PCM without scene elements.
     native_xll_v1 (ABI 1.25) decodes a single independent XLL asset without
     Core, up to eight channels. Check dts_info().xll_muted during startup
@@ -651,8 +653,8 @@ class DtsReader:
                 raise ValueError("uhd_new_points must be strict, object_defaults or point_start")
             config.required_flags |= DTS_UHD_NEW_POINTS[uhd_new_points]
         if uhd_bed_order != "strict":
-            if presentation != "uhd_objects":
-                raise ValueError("uhd_bed_order requires presentation='uhd_objects'")
+            if presentation not in ("uhd_objects", "native_ace_v1"):
+                raise ValueError("uhd_bed_order requires uhd_objects or native_ace_v1")
             if uhd_bed_order != "mask":
                 raise ValueError("uhd_bed_order must be strict or mask")
             config.required_flags |= DTS_UHD_BED_MASK_ORDER
@@ -711,6 +713,8 @@ class DtsReader:
                 config.ace.source_roles[:len(roles)] = roles
             if not library.can_decode_dts_native_ace():
                 raise CapabilityError(presentation)
+            if uhd_bed_order == "mask" and not library.can_decode_dts_native_ace_rem():
+                raise CapabilityError("dts_native_ace_rem")
         elif presentation == "native_exss_mix_v1":
             if exss_mix_resample:
                 if not library.can_decode_dts_exss_mix_resample():

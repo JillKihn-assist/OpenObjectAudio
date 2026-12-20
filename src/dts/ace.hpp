@@ -20,6 +20,8 @@ struct Format {
     std::array<unsigned, 9> bands{};
     std::shared_ptr<const DtsUhdStaticMetadata> static_metadata;
     double object_gain{1.0}; // Linear playback gain for the complete mix, including LFE.
+    std::shared_ptr<const DtsUhdRem> rem;
+    unsigned smoothing_code{}; // Explicit five-bit value when rem is present.
     unsigned streams() const { return mono + stereo; }
     unsigned channels() const { return lfe + mono + 2 * stereo; }
 };

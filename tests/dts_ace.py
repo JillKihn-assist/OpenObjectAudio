@@ -120,7 +120,7 @@ def static_frames(*, compat=False, gains=(None, None)):
     return sync(first, gains[0]), following, sync(second, gains[1]), following, frame(payload, True)
 
 
-def surround(pairs, predicted, *, gain=None):
+def surround(pairs, predicted, *, gain=None, metadata=None):
     # Configurations 5.1, 7.1 and 5.1.4. The LFE is a constant 1 at
     # the native rate (8-bit resolution, 0 dB, Rice parameter 7).
     lfe = pack('0' * 9 + '111' + '00000010' * 16)
@@ -130,8 +130,30 @@ def surround(pairs, predicted, *, gain=None):
     header = '0000' if predicted else '11011000' + code + '00000'
     header += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
     audio = pack(header) + lfe + b''.join(streams)
-    layout = bytes([1, 0]) + pack(f'0{preset:04b}0' + gain_bits(gain))
-    return wrap(audio, b'' if predicted else layout)
+    if metadata is None:
+        metadata = bytes([1, 0]) + pack(f'0{preset:04b}0' + gain_bits(gain))
+    return wrap(audio, b'' if predicted else metadata)
+
+
+def rem_metadata(smoothing, *, compat=False, loudness=False, second=False):
+    # Ordinary 5.1, object gain 54. The five full-band rows feed
+    # L/R with a negative centre send on the right. No LFE row.
+    prefix = '0' + ('0000' if compat else '')
+    prefix += ('1' + f'{28:06b}11' + '000000') if loudness else '0'
+    bits = prefix + '00000111' + gain_bits(54) + '0' + ('01' if second else '00')
+    bits += '10' + f'{2:012b}' + '0' + '11' + f'0{54:06b}1{54:06b}'
+    bits += f'010{60:06b}100{60:06b}' + '0000'
+    if second:
+        # Extend an unsigned centre-only bus to larger layouts.
+        bits += '010' + f'{1:016b}' + '11' + f'{60:06b}' + '0000'
+    return b'\x01' + pack(bits + '11' + f'{smoothing:05b}')
+
+
+def rem_frames(**options):
+    start = surround(2, False, metadata=rem_metadata(22, second=True, **options))
+    updated = surround(2, False, metadata=rem_metadata(0, **options))
+    following = surround(2, True)
+    return start, following, updated, following, surround(2, False)
 
 
 def split_pair(pairs, predicted, *, metadata=None):
@@ -507,6 +529,27 @@ def check_surround(tool):
         decode(tool, surround(2, False), source_order=roles, reject=True)
 
 
+def check_rem(tool):
+    plain = (surround(2, False) + surround(2, True)) * 2 + surround(2, False)
+    expected = decode(tool, plain)[1].tobytes()
+    for compat in (False, True):
+        for loudness in (False, True):
+            data = b''.join(rem_frames(compat=compat, loudness=loudness))
+            rows = inspect(tool, data)
+            actual = [(r.get('rem_matrix_count'), r.get('smoothing_code')) for r in rows]
+            if actual != [(2, 22), (2, 22), (1, 0), (1, 0), (None, None)]:
+                raise AssertionError(actual)
+            if [bool(r['uhd_static_metadata']) for r in rows] != [loudness] * 4 + [False]:
+                raise AssertionError(rows)
+            if decode(tool, data)[1].tobytes() != expected:
+                raise AssertionError('REM changed coded PCM')
+            # With one matrix each variant has at least one alignment bit.
+            metadata = rem_metadata(22, compat=compat, loudness=loudness)
+            bad_padding = metadata[:-1] + bytes([metadata[-1] | 1])
+            for malformed in (metadata[:-1], bad_padding, metadata + b'\0'):
+                inspect(tool, surround(2, False, metadata=malformed), reject=True)
+
+
 def check_split_pair(tool):
     first = 2 ** (8.85546875 + 9)
     second = 2 ** (8.85546875 + 614 * 9 / 1024)
@@ -672,6 +715,7 @@ if __name__ == '__main__':
     check_prediction(args.tool)
     check_masking(args.tool)
     check_surround(args.tool)
+    check_rem(args.tool)
     check_split_pair(args.tool)
     check_mixed_groups(args.tool)
     check_boundaries(args.tool)

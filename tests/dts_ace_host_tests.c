@@ -13,7 +13,7 @@
 enum { samples = 1024, max_units = 256 };
 static ooa_api_v1 api;
 static uint32_t channels, rate, units, offsets[max_units + 1];
-static int static_ld, split_pair, object_gain;
+static int static_ld, split_pair, object_gain, rem;
 static uint8_t bytes[2048 * max_units];
 static float* reference;
 
@@ -56,6 +56,7 @@ static uint32_t length(unsigned i) {
 /* Q15 codes 0 and 54, each followed by one prediction, then a
    final sync with the gain absent. The source planes stay unscaled. */
 static double playback_gain(unsigned i) {
+    if (rem && i < 4) return 23170.0 / 32768;
     if (!object_gain || i >= 4) return 1;
     return i < 2 ? 0 : 23170.0 / 32768;
 }
@@ -193,6 +194,17 @@ static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i
         CHECK(api.frame_element(frame, 0, &bed) == OOA_OK && bed.kind == OOA_DIRECT_SPEAKERS);
         CHECK(bed.signal_count == channels && bed.signal_ids && bed.speakers.count == channels);
         CHECK(bed.speakers.data && bed.speakers.stride >= sizeof(ooa_speaker));
+#if OOA_ABI_MINOR >= 67
+        if (rem && i < 4) {
+            CHECK(bed.layout_mixes.count == (i < 2 ? 2u : 1u));
+            CHECK(bed.gain_smoothing == (i < 2 ? .9978 : 0));
+            const ooa_layout_mix* mix = bed.layout_mixes.data;
+            CHECK(mix && mix->begin == 0 && mix->end == samples && mix->speakers.count == 2);
+            CHECK(!mix->extend && !mix->fallback && mix->terms.count == 4);
+            const ooa_mix_term* right = (const void*)((const uint8_t*)mix->terms.data + mix->terms.stride);
+            CHECK(right->signal_id == bed.signal_ids[0] && right->output == 1 && right->gain == -23170.0 / 32768);
+        } else CHECK(!bed.layout_mixes.count && !bed.gain_smoothing);
+#endif
     } else CHECK(api.frame_element(frame, 0, &bed) == OOA_INVALID_ARGUMENT);
 
     for (unsigned c = 0; c < channels; ++c) {
@@ -265,7 +277,7 @@ static void render_surround(const ooa_frame* frame, const ooa_dts_config* source
             while (slot < 6 && layouts[6][slot] != dst.speaker.role) ++slot;
             ooa_signal_view signal = INIT(ooa_signal_view);
             CHECK(api.frame_signal(frame, slot, &signal) == OOA_OK);
-            if (!object_gain) CHECK(!memcmp(pcm[c], signal.samples, sizeof(pcm[c])));
+            if (playback_gain(au) == 1) CHECK(!memcmp(pcm[c], signal.samples, sizeof(pcm[c])));
             else for (unsigned n = 0; n < samples; ++n)
                 CHECK(pcm[c][n] == (float)(signal.samples[n] * playback_gain(au)));
         }
@@ -420,6 +432,15 @@ static void contract(ooa_dts_config cfg, unsigned enabled) {
     q.required_flags |= OOA_SCENE_CLONEABLE;
     CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
     ooa_dts_reader* reader = (void*)&api;
+#if OOA_ABI_MINOR >= 67
+    if (api.abi_minor >= 67) {
+        q.required_flags |= OOA_DTS_UHD_REM;
+        CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+        cfg.required_flags = OOA_DTS_UHD_REM;
+        CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+        cfg.required_flags = OOA_DTS_UHD_BED_MASK_ORDER;
+    }
+#endif
     if (!enabled) {
         CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
         return;
@@ -454,6 +475,13 @@ int main(int argc, char** argv) {
     unsigned first_length = 6 + (unsigned)(static_ld || split_pair);
     object_gain = !strcmp(argv[first_length], "--object-gain");
     if (object_gain) ++first_length;
+#if OOA_ABI_MINOR >= 67
+    rem = !strcmp(argv[first_length], "--rem");
+    if (rem) {
+        ++first_length;
+        cfg.required_flags = OOA_DTS_UHD_BED_MASK_ORDER;
+    }
+#endif
     units = (unsigned)argc - first_length;
     CHECK(units >= 4 && units <= max_units);
     channels = (unsigned)strtoul(argv[3], NULL, 10);
@@ -484,7 +512,7 @@ int main(int argc, char** argv) {
         cfg.ace.source_count = channels;
         const uint32_t* order = channels == 2 ? dual : channels == 6 ? mix : height;
         memcpy(cfg.ace.source_roles, order, channels * sizeof(uint32_t));
-    } else if (channels > 2 && units == 4) {
+    } else if (channels > 2 && (units == 4 || rem)) {
         cfg.ace.source_count = channels;
         cfg.ace.source_roles[0] = OOA_LFE;
         if (channels == 9) cfg.ace.source_roles[1] = OOA_BACK_CENTRE;

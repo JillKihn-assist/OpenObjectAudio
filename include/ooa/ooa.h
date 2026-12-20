@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 66u
+#define OOA_ABI_MINOR 67u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -877,10 +877,14 @@ enum {
        OOA_HOA. The reader follows the bitstream automatically. */
     OOA_DTS_UHD_HOA = 33554432u,
     /* ABI 1.31. Explicit XLL input convention for a channel-mask object.
-       Waveforms follow Table 7-28 in increasing bit order, left before right. */
+       Waveforms follow Table 7-28 in increasing bit order, left before right.
+       ABI 1.67: for native ACE only, confirm that REM input rows follow
+       this order excluding LFE. Coded PCM order is still specified by ace. */
     OOA_DTS_UHD_BED_MASK_ORDER = 67108864u,
-    /* Query only. Type 0/4 rendering exceptions with explicit zero smoothing.
-       Include OOA_LAYOUT_MIX_SMOOTHING to require nonzero smoothing. */
+    /* Query only. For UHD objects: type 0/4 rendering exceptions with explicit
+       zero smoothing. Include OOA_LAYOUT_MIX_SMOOTHING for nonzero smoothing.
+       ABI 1.67: query DTS_DECODE with NATIVE_ACE | UHD_REM for ACE full-mix
+       exceptions with explicit smoothing codes 0..31. */
     OOA_DTS_UHD_REM = 134217728u,
     /* Query scene rendering or require in ooa_frame_desc for nonempty
        layout_mixes. Do not set in ooa_render_config. */
@@ -1943,7 +1947,8 @@ typedef struct {
        OOA_DTS_HD_EXPANDED_SOURCES, both with zero object_count. */
     uint32_t object_count;
     uint8_t object_ids[OOA_DTS_MAX_OBJECT_IDS];
-    /* ABI 1.23. OOA_DTS_NATIVE_ACE_V1 only. Keep object_count and flags zero. */
+    /* ABI 1.23. OOA_DTS_NATIVE_ACE_V1 only. Keep object_count zero.
+       required_flags is zero or OOA_DTS_UHD_BED_MASK_ORDER (1.67). */
     ooa_dts_ace_options ace;
     /* ABI 1.24. Zero-based ExSS 0 presentation, 0..7, read only with
        OOA_DTS_SELECT_EXPRESS_PRESENTATION. The selected presentation

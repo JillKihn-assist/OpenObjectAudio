@@ -17,7 +17,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     constexpr uint32_t render_flags = scene_flags | OOA_FRAME_OUTPUT_GAINS | OOA_FRAME_LAYOUT_MIXES;
     const bool native_core = q.required_flags == OOA_DTS_NATIVE_CORE || q.required_flags == OOA_DTS_NATIVE_XCH ||
                              q.required_flags == (OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE);
-    const bool ace = (q.required_flags & ~OOA_SCENE_CLONEABLE) == OOA_DTS_NATIVE_ACE;
+    const auto ace_flags = q.required_flags & ~OOA_SCENE_CLONEABLE;
+    const bool ace = ace_flags == OOA_DTS_NATIVE_ACE || ace_flags == (OOA_DTS_NATIVE_ACE | OOA_DTS_UHD_REM);
     const bool xll = (q.required_flags & ~OOA_SCENE_CLONEABLE) == OOA_DTS_NATIVE_XLL;
     const bool express = q.required_flags == OOA_DTS_NATIVE_EXPRESS ||
                          q.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION;
