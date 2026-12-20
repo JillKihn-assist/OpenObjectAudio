@@ -16,7 +16,7 @@ struct ObjectUpdate {
     double x{}, y{}, z{}; // Left to right, front to back, floor to ceiling.
 };
 
-// One non-alternative group of dynamic objects, without LFE. The clock
+// One non-alternative group of dynamic objects. The clock
 // is the output PCM clock for this AU. Updates are ordered by sample,
 // then signal index. A global I-frame needs an update per object.
 class OamdState {
@@ -26,11 +26,12 @@ public:
     // Start at b_umx_timing in the full decode portion of audio_data_ajoc().
     [[nodiscard]] std::vector<ObjectUpdate> decode_upmix(BitReader& bits, unsigned objects,
                                                         bool independent, unsigned frame_samples,
-                                                        bool iframe_global);
+                                                        bool iframe_global, bool lfe_first);
 
 private:
+    enum class Source { separate, upmix, upmix_lfe_first };
     std::vector<ObjectUpdate> decode_timed(BitReader& bits, unsigned objects, bool independent,
-                                          unsigned frame_samples, bool iframe_global, bool separate);
+                                          unsigned frame_samples, bool iframe_global, Source source);
     std::vector<ObjectUpdate> previous_;
 };
 

@@ -132,7 +132,7 @@ struct Metadata {
             throw "unsupported AC-4 OAMD additional rendering properties"sv;
     }
 
-    void update(ObjectUpdate& u, bool no_delta, const ObjectUpdate* neighbor) {
+    void update(ObjectUpdate& u, bool no_delta, const ObjectUpdate* neighbor, bool dynamic) {
         if (read()) {
             u.active = false;
             u.gain = u.priority = 0;
@@ -140,7 +140,7 @@ struct Metadata {
             u.z = 0;
         } else {
             if (no_delta || !read()) basic(u, neighbor);
-            render(u, no_delta);
+            if (dynamic) render(u, no_delta);
             u.active = true;
         }
         if (read()) {
@@ -155,16 +155,18 @@ struct Metadata {
 std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, unsigned objects,
                                             bool independent, unsigned frame_samples, bool iframe_global) {
     BitReader bits(data);
-    return decode_timed(bits, objects, independent, frame_samples, iframe_global, true);
+    return decode_timed(bits, objects, independent, frame_samples, iframe_global, Source::separate);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned objects, bool independent,
-                                                  unsigned frame_samples, bool iframe_global) {
-    return decode_timed(bits, objects, independent, frame_samples, iframe_global, false);
+                                                  unsigned frame_samples, bool iframe_global, bool lfe_first) {
+    return decode_timed(bits, objects, independent, frame_samples, iframe_global,
+                        lfe_first ? Source::upmix_lfe_first : Source::upmix);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_timed(BitReader& bits, unsigned objects, bool independent,
-                                                  unsigned frame_samples, bool iframe_global, bool separate) {
+                                                  unsigned frame_samples, bool iframe_global, Source source) {
+    const bool separate = source == Source::separate;
     Metadata md{bits};
     if (separate && md.read()) md.common_data();
     if (!md.read()) throw "unsupported AC-4 OAMD without explicit timing"sv;
@@ -182,7 +184,10 @@ std::vector<ObjectUpdate> OamdState::decode_timed(BitReader& bits, unsigned obje
         state.signal_index = i;
         for (unsigned b = 0; b < blocks; ++b) {
             const auto index = b * objects + i;
-            md.update(state, independent && !b, i ? &result[index - 1] : nullptr);
+            // Part 2 §§6.2.8.3, 6.2.8.5. LFE carries basic properties
+            // and may supply a gain predictor, but has no render fields.
+            md.update(state, independent && !b, i ? &result[index - 1] : nullptr,
+                      i != 0 || source != Source::upmix_lfe_first);
             state.sample_offset = times[b].sample;
             state.ramp_samples = times[b].ramp;
             result[index] = state;

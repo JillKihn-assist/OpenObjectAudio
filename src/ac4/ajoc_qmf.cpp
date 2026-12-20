@@ -12,7 +12,17 @@ namespace {
 constexpr unsigned hop = 64;
 constexpr unsigned samples = internal_samples(13);
 constexpr unsigned slots = samples / hop;
-constexpr unsigned channels = 5;
+constexpr unsigned channels = ajoc_channels;
+using Bands = std::array<std::complex<double>, hop>;
+using Downmix = std::array<Bands, channels + 1>; // Optional LFE follows the five fullband inputs.
+
+Bands apply_row(const AjocRow& row, const Downmix& downmix) {
+    Bands result{};
+    for (unsigned ch = 0; ch < channels; ++ch)
+        for (unsigned sb = 0; sb < hop; ++sb)
+            result[sb] += row[ch][sb] * downmix[ch][sb];
+    return result;
+}
 
 // Part 1 Table 188 and §5.7.1. In SIMPLE mode the six QMF history slots
 // commute with analysis. One frame of control delay puts the first input
@@ -25,12 +35,12 @@ constexpr unsigned history = delay - preview * hop;
 constexpr unsigned carry = preview * hop - trim;
 } // namespace
 
-AjocQmf::AjocQmf(unsigned upmix) {
-    for (unsigned ch = 0; ch < channels; ++ch) analysis_.emplace_back(ajoc::qwin);
-    for (unsigned o = 0; o < upmix; ++o) synthesis_.emplace_back(ajoc::qwin);
-    current_.resize(upmix);
-    samples_.resize((history + samples) * channels);
-    carry_.resize(carry * upmix);
+AjocQmf::AjocQmf(unsigned fullband_upmix, bool lfe) {
+    for (unsigned ch = 0; ch < channels + lfe; ++ch) analysis_.emplace_back(ajoc::qwin);
+    for (unsigned o = 0; o < fullband_upmix + lfe; ++o) synthesis_.emplace_back(ajoc::qwin);
+    current_.dry.resize(fullband_upmix);
+    samples_.resize((history + samples) * analysis_.size());
+    carry_.resize(carry * synthesis_.size());
 }
 
 void AjocQmf::advance(const AjocFrame& frame, unsigned slot) {
@@ -38,19 +48,24 @@ void AjocQmf::advance(const AjocFrame& frame, unsigned slot) {
     // Retarget from the last applied value even during an unfinished ramp.
     for (const auto& point : frame.points) {
         if (point.start != slot) continue;
-        target_ = point.rows;
+        target_ = point.matrix;
         remaining_ = point.length;
     }
     if (!remaining_) return;
     if (remaining_ == 1) {
         current_ = target_;
     } else {
-        for (unsigned o = 0; o < current_.size(); ++o)
-            for (unsigned ch = 0; ch < channels; ++ch)
-                for (unsigned sb = 0; sb < hop; ++sb) {
-                    auto& value = current_[o][ch][sb];
-                    value += (target_[o][ch][sb] - value) / remaining_;
-                }
+        const auto ramp = [&](AjocGains& gains, const AjocGains& target) {
+            for (unsigned sb = 0; sb < hop; ++sb)
+                gains[sb] += (target[sb] - gains[sb]) / remaining_;
+        };
+        for (unsigned ch = 0; ch < channels; ++ch) {
+            for (unsigned o = 0; o < current_.dry.size(); ++o)
+                ramp(current_.dry[o][ch], target_.dry[o][ch]);
+            for (unsigned d = 0; d < current_.pre.size(); ++d)
+                ramp(current_.pre[d][ch], target_.pre[d][ch]);
+        }
+        for (unsigned i = 0; i < current_.wet.size(); ++i) ramp(current_.wet[i], target_.wet[i]);
     }
     --remaining_;
 }
@@ -58,18 +73,19 @@ void AjocQmf::advance(const AjocFrame& frame, unsigned slot) {
 std::vector<float> AjocQmf::emit(std::span<const float> input, const AjocFrame& next) {
     // A whole number of hops covers the synthesis trim. Preserve the
     // surplus samples for the following AU, including on the first push.
+    const auto inputs = analysis_.size();
+    const bool lfe = inputs > channels;
     const auto objects = synthesis_.size();
     std::vector<float> output(pending_ ? samples * objects : 0);
     if (pending_)
         std::transform(carry_.begin(), carry_.end(), output.begin(),
                        [](double x) { return pcm_sample(x, PcmOverflow::filter); });
-    std::copy(input.begin(), input.end(), samples_.begin() + history * channels);
-    using Bands = std::array<std::complex<double>, hop>;
-    std::array<Bands, channels> downmix;
+    std::ranges::copy(input, samples_.data() + history * inputs);
+    Downmix downmix;
     std::array<double, hop> pcm;
     for (unsigned i = 0; i < slots; ++i) {
-        for (unsigned ch = 0; ch < channels; ++ch) {
-            for (unsigned n = 0; n < hop; ++n) pcm[n] = samples_[(i * hop + n) * channels + ch];
+        for (unsigned ch = 0; ch < inputs; ++ch) {
+            for (unsigned n = 0; n < hop; ++n) pcm[n] = samples_[(i * hop + n) * inputs + ch];
             analysis_[ch].process(pcm, downmix[ch]);
         }
         const auto slot = i + preview;
@@ -77,13 +93,8 @@ std::vector<float> AjocQmf::emit(std::span<const float> input, const AjocFrame& 
         else if (pending_) advance(*pending_, slot);
         else continue; // Prime analysis before the first control slot.
 
-        // Part 2 §5.7.3.6, dry submatrix. Each output has its own history.
-        for (unsigned o = 0; o < objects; ++o) {
-            Bands mixed{};
-            for (unsigned ch = 0; ch < channels; ++ch)
-                for (unsigned sb = 0; sb < hop; ++sb)
-                    mixed[sb] += current_[o][ch][sb] * downmix[ch][sb];
-            synthesis_[o].process(mixed, pcm);
+        const auto synthesize = [&](unsigned o, const Bands& bands) {
+            synthesis_[o].process(bands, pcm);
             for (unsigned n = 0; n < hop; ++n) {
                 const auto position = carry + i * hop + n;
                 if (position >= samples)
@@ -91,13 +102,41 @@ std::vector<float> AjocQmf::emit(std::span<const float> input, const AjocFrame& 
                 else if (pending_)
                     output[position * objects + o] = pcm_sample(pcm[n], PcmOverflow::filter);
             }
+        };
+        // Part 2 §§5.7.2.1–3, 6.2.3.4. Static audio_data_chan places
+        // LFE last in SIMPLE order. With only dynamic upmix objects there
+        // are no L/R/C bed slots before its unmodified QMF signal.
+        if (lfe) synthesize(0, downmix[channels]);
+
+        // Part 2 §5.7.3.6. Each enabled decorrelator filters one shared
+        // input per slot, including slots with a zero target gain.
+        for (auto& signal : wet_) {
+            signal.bands = apply_row(current_.pre[signal.index], downmix);
+            signal.filter.process(signal.index, signal.bands);
+        }
+        for (unsigned o = 0; o < current_.dry.size(); ++o) {
+            auto mixed = apply_row(current_.dry[o], downmix);
+            for (const auto& signal : wet_) {
+                const auto& gains = current_.wet[o * current_.pre.size() + signal.index];
+                for (unsigned sb = 0; sb < hop; ++sb)
+                    mixed[sb] += gains[sb] * signal.bands[sb];
+            }
+            synthesize(o + lfe, mixed);
         }
     }
-    std::copy_n(input.end() - history * channels, history * channels, samples_.begin());
+    std::ranges::copy(input.last(history * inputs), samples_.begin());
     return output;
 }
 
 std::vector<float> AjocQmf::push(std::span<const float> input, AjocFrame frame) {
+    if (!pending_) {
+        const auto count = frame.layout.count;
+        current_.wet.resize(current_.dry.size() * count);
+        current_.pre.resize(count);
+        wet_.reserve(count);
+        for (unsigned d = 0; d < count; ++d)
+            if (frame.layout.enabled[d]) wet_.emplace_back().index = d;
+    }
     auto output = emit(input, frame);
     pending_ = std::move(frame);
     return output;

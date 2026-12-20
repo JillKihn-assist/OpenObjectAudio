@@ -27,6 +27,7 @@ public:
         InputMetadata input{}; // From the input AU, before any frame buffering.
         std::vector<ObjectUpdate> updates{}; // Same AU as input, when OAMD binding is enabled.
         bool oamd_error{};
+        unsigned decorrelators{}; // Declared in this input AU before QMF lookahead.
     };
 
     [[nodiscard]] Result decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
@@ -37,10 +38,12 @@ public:
                                         bool bind_oamd = false);
     // Part 2 static downmix only. The 5.X output is channel-based.
     [[nodiscard]] Result decode_ajoc_core(const Ac4Inspection& info, std::span<const std::uint8_t> bytes);
-    static constexpr unsigned max_ajoc_objects = 17;
+    static constexpr unsigned max_ajoc_objects = 17; // Full-band objects only.
+    static constexpr unsigned object_lfe_first = UINT32_MAX - 1;
 #ifdef OOA_HAVE_AC4_AJOC
-    // Fullband dry upmix, with in-band dynamic object updates.
-    [[nodiscard]] Result decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes);
+    // Fullband upmix with in-band dynamic object updates. Wet is opt-in.
+    [[nodiscard]] Result decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
+                                             bool allow_wet = false);
 #endif
     [[nodiscard]] std::vector<float> finish();
     [[nodiscard]] unsigned sample_rate() const noexcept { return rate_; }
@@ -51,7 +54,10 @@ public:
     [[nodiscard]] unsigned channel_mode() const noexcept { return mode_; }
 
 private:
-    enum class Output { channels, signals, bound, ajoc_core, ajoc_objects };
+    enum class Output { channels, signals, bound, ajoc_core, ajoc_objects, ajoc_wet };
+    static bool reconstructs(Output output) {
+        return output == Output::ajoc_objects || output == Output::ajoc_wet;
+    }
     Result decode_part2(const Ac4Inspection& info, std::span<const std::uint8_t> bytes, Output output);
     Result decode_audio(const Ac4Inspection& info, const Ac4Group& group,
                         std::span<const std::uint8_t> bytes, Output output);

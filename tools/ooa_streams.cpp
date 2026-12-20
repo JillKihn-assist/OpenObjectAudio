@@ -1302,9 +1302,10 @@ struct PcmExport {
 void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output, std::string_view format,
                 std::uint64_t preroll, bool movie_time, std::ostream& summary) {
     ac4::AsfDecoder decoder;
-    const bool core = format == "ac4-ajoc-core", dry = format == "ac4-ajoc-objects";
+    const bool core = format == "ac4-ajoc-core", wet = format == "ac4-ajoc-wet";
+    const bool reconstruct = wet || format == "ac4-ajoc-objects";
     const bool direct = format == "ac4-objects";
-    unsigned downmix_count{};
+    unsigned downmix_count{}, max_decorrelators{};
     PcmExport sink{output, preroll};
     std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{}, previous_offset{};
     double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
@@ -1313,7 +1314,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         try {
             if (core) result = decoder.decode_ajoc_core(info, data);
 #ifdef OOA_HAVE_AC4_AJOC
-            else if (dry) result = decoder.decode_ajoc_objects(info, data);
+            else if (reconstruct) result = decoder.decode_ajoc_objects(info, data, wet);
 #endif
             else if (direct) result = decoder.decode_objects(info, data);
             else result = decoder.decode(info, data);
@@ -1321,8 +1322,9 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
             fail(error.origin == ac4::PcmOverflow::filter ? previous_offset : offset, error.message);
         }
         if (!result.error.empty()) fail(offset, result.error);
-        if (core || dry)
+        if (core || reconstruct)
             downmix_count = info.groups[info.programs.front().groups.front()].audio.front().ajoc_downmix_count;
+        if (wet) max_decorrelators = std::max(max_decorrelators, result.decorrelators);
         previous_offset = offset;
         min_level = std::min(min_level, result.input.dialnorm_dbfs);
         max_level = std::max(max_level, result.input.dialnorm_dbfs);
@@ -1359,11 +1361,12 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     } catch (const ac4::PcmOverflow& error) {
         fail(previous_offset, error.message);
     }
-    if (direct || dry)
-        summary << R"({"profile":)" << (dry ? R"("ac4_ajoc_dry_objects")" : R"("ac4_direct_objects_asf")")
+    if (direct || reconstruct) {
+        const auto profile = direct ? "ac4_direct_objects_asf" : wet ? "ac4_ajoc_wet_objects" : "ac4_ajoc_dry_objects";
+        summary << R"({"profile":")" << profile << '"'
                 << R"(,"channels":)" << decoder.channels()
                 << R"(,"objects":)" << decoder.channels();
-    else if (decoder.channels() == 1)
+    } else if (decoder.channels() == 1)
         summary << R"({"profile":"ac4_mono_asf","channels":1,"speaker":"C")";
     else if (decoder.channels() == 2)
         summary << R"({"profile":"ac4_stereo_asf","channels":2,"speakers":["L","R"])";
@@ -1378,9 +1381,15 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         if (decoder.channels() % 2 == 0) summary << R"(,"LFE")";
         summary << ']';
     }
-    if (core || dry)
+    if (core || reconstruct)
         summary << R"(,"ajoc_downmix_count":)" << downmix_count << R"(,"object_count":)" << decoder.object_count();
-    const auto stage = dry ? "ajoc_dry_qmf" : decoder.frame_rate_index() == 13 ? "imdct" : "resampled_imdct";
+    if (wet) {
+        summary << R"(,"max_decorrelators":)" << max_decorrelators;
+        if (decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first)
+            summary << R"(,"lfe_signal_index":0)";
+    }
+    const auto stage = reconstruct ? (wet ? "ajoc_wet_qmf" : "ajoc_dry_qmf")
+                                   : (decoder.frame_rate_index() == 13 ? "imdct" : "resampled_imdct");
     summary << R"(,"stage":")" << stage << '"'
             << R"(,"frame_rate_index":)" << decoder.frame_rate_index()
             << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
@@ -1844,7 +1853,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_AC4_ASF
     "ooa_streams decode ac4-asf|ac4-objects|ac4-ajoc-core"
 #ifdef OOA_HAVE_AC4_AJOC
-    "|ac4-ajoc-objects"
+    "|ac4-ajoc-objects|ac4-ajoc-wet"
 #endif
     " INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    Pre-gain PCM. A-JOC core is the static 5.0/5.1 downmix.\n"
@@ -1968,7 +1977,7 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_AC4_ASF
     const bool asf = action == "decode" && (format == "ac4-asf" || format == "ac4-objects" || format == "ac4-ajoc-core"
 #ifdef OOA_HAVE_AC4_AJOC
-        || format == "ac4-ajoc-objects"
+        || format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet"
 #endif
     );
 #else

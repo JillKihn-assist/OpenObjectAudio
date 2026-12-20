@@ -16,6 +16,7 @@ set(OOA_DTS_CORE_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_d
 set(OOA_DTS_ACE_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_dts_ace.py")
 set(OOA_AC4_ASF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_ac4_asf.py")
 set(OOA_AC4_AJOC_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_ac4_ajoc.py")
+set(OOA_AC4_AJOC_PDF "" CACHE FILEPATH "TS 103 190-1 PDF for independent decorrelator table verification")
 set(OOA_AC4_ASF_ARCHIVE "" CACHE FILEPATH "Local TS 103 190-1 archive for independent ASF codebook tests")
 set(OOA_ETSI_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_tables.py")
 set(OOA_ETSI_ISF_TABLES_DIR "" CACHE PATH "Directory produced by tools/extract_etsi_isf_tables.py")

@@ -8,14 +8,21 @@
     "member_sha256": "5832889afb5828b567447f59c219c820baea5cf864c698833de0f9cc6249d483",
     "notice": "Copyright (c) ETSI 2025 and European Broadcasting Union 2025. All rights reserved."
   },
+  "part1_pdf": {
+    "standard": "ETSI TS 103 190-1 V1.4.1 (2025-07)",
+    "reference": "Tables 199 to 201, decorrelator IIR coefficients",
+    "source_url": "https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf",
+    "archive_sha256": "25c868dae73bec515dd6be2522c87312e051cec62613948a3e32ce851e16297f",
+    "notice": "Copyright (c) ETSI 2025 and European Broadcasting Union 2025. All rights reserved."
+  },
   "part2": {
     "standard": "ETSI TS 103 190-2 V1.3.1 (2025-07)",
-    "reference": "Tables A.1 to A.6, A-JOC dry matrix Huffman codebooks",
+    "reference": "Tables A.1 to A.12, A-JOC dry and wet matrix Huffman codebooks",
     "source_url": "https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p0.zip",
     "archive_sha256": "44105a06e9b3f075e8900476a135996bc8211c88bf5df52108fb10e8c7eef9c6",
     "member": "ts_103190_tables_part2.c",
     "member_sha256": "2ee628a25e61eeed1ead1fa94cf21eac314e3c2f312e5aac6130763b9926cb7e",
     "notice": "Copyright (c) ETSI 2025 and European Broadcasting Union 2025. All rights reserved."
   },
-  "header_sha256": "6648575eb80169f0f355d3e6156ff7af18adebbdf818b31347d8d1de5405c935"
+  "header_sha256": "02fddf423725e3fd96a51c302fa79b46b26d22b348737539a4e5a900aa0497ed"
 }

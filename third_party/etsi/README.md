@@ -105,25 +105,32 @@ ctest --test-dir build/asf --output-on-failure -R '^ooa\.ac4_'
 
 ## TS 103 190 的 AC-4 A-JOC 码表与 QMF 窗
 
-[`extract_ac4_ajoc.py`](../../tools/extract_ac4_ajoc.py) 读取两份本地附件，生成 `ooa_ac4_ajoc.hpp` 和来源记录 `ooa-ac4-ajoc.json`。[固定摘要](ac4-ajoc-pinned.json)涵盖两个 ZIP、包内 C 文件和生成头。
+[`extract_ac4_ajoc.py`](../../tools/extract_ac4_ajoc.py) 从两份本地电子附件和 Part 1 PDF 生成 `ooa_ac4_ajoc.hpp` 和来源记录 `ooa-ac4-ajoc.json`。[固定摘要](ac4-ajoc-pinned.json)涵盖两个 ZIP、包内 C 文件、PDF 和生成头。
 
 - [Part 1 V1.4.1 表 D.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=302) 的 `QWIN` 来自上节 ASF 所用的同一附件。生成头中的 `qwin` 按原始顺序保留 640 个单精度系数。
-- [Part 2 V1.3.1 表 A.1 至 A.6](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=209) 提供 dry 矩阵的六本 Huffman 码书。[V1.3.1 电子附件](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p0.zip) 与 ISF 使用的 [V1.2.1 电子附件](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.02.01_60/ts_10319002v010201p0.zip)逐字节相同，可复用同一 ZIP。
+- [Part 1 表 199 至 201](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=235) 给出三个频区的去相关滤波器系数。提取器用 Poppler 的 `pdftotext -layout` 读取 PDF 第 235、236 页。生成头中的 `decorr_k0`、`decorr_k1` 和 `decorr_k2` 以 D0、D1、D2 为行，依次存放 8、5、3 个双精度系数，均从 `a[0]` 开始。
+- [Part 2 V1.3.1 表 A.1 至 A.12](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=209) 提供干声与湿声矩阵的十二本 Huffman 码书。[V1.3.1 电子附件](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p0.zip) 与 ISF 使用的 [V1.2.1 电子附件](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.02.01_60/ts_10319002v010201p0.zip)逐字节相同，可复用同一 ZIP。
 
 | 表号 | `roots` 下标 | 参数 | 码字数（粗、细） | `cb_off`（粗、细） |
 | --- | --- | --- | --- | --- |
-| A.1、A.2 | 0、1 | 首个频带 F0 | 51、101 | 0、0 |
-| A.3、A.4 | 2、3 | 频率差分 DF | 51、101 | 0、0 |
-| A.5、A.6 | 4、5 | 时间差分 DT | 101、201 | 50、100 |
+| A.1、A.2 | 0、1 | 干声首个频带 F0 | 51、101 | 0、0 |
+| A.3、A.4 | 2、3 | 干声频率差分 DF | 51、101 | 0、0 |
+| A.5、A.6 | 4、5 | 干声时间差分 DT | 101、201 | 50、100 |
+| A.7、A.8 | 6、7 | 湿声首个频带 F0 | 21、41 | 0、0 |
+| A.9、A.10 | 8、9 | 湿声频率差分 DF | 21、41 | 0、0 |
+| A.11、A.12 | 10、11 | 湿声时间差分 DT | 41、81 | 20、40 |
 
-`ooa::ac4::ajoc::tree` 的叶节点按 `-1 - index` 保存原始索引，解码时再扣除 `cb_off`。[`ac4_ajoc_tables.py`](../../tests/ac4_ajoc_tables.py) 编译附件中的原始数组，逐一核对 606 个码字的索引、耗位数以及 640 个系数的 binary32 位模式。
+`ooa::ac4::ajoc::tree` 的叶节点按 `-1 - index` 保存原始索引，解码时再扣除 `cb_off`。[`ac4_ajoc_tables.py`](../../tests/ac4_ajoc_tables.py) 编译附件中的原始数组，逐一核对 852 个码字的索引、耗位数和 640 个窗系数的 binary32 位模式。测试另用 `pdftotext -raw` 按印刷顺序提取 48 个去相关系数，转为十六进制浮点数，逐项比对生成头中的双精度值。
+
+从 ABI 1.65 的干声表升级时，可复用原有两个 ZIP。准备 Part 1 PDF 和 Poppler 后，将完整码表生成到新目录。
 
 ```sh
 part1=/path/to/ts_10319001v010401p0.zip
 part2=/path/to/ts_10319002v010301p0.zip
-ajoc="$PWD/build/ac4-ajoc"
-python3 -B tools/extract_ac4_ajoc.py "$part1" "$part2" "$ajoc"
-python3 -B tests/ac4_ajoc_tables.py "$part1" "$part2" "$ajoc"
+pdf=/path/to/ts_10319001v010401p.pdf
+ajoc="$PWD/build/ac4-ajoc-12"
+python3 -B tools/extract_ac4_ajoc.py "$part1" "$part2" "$ajoc" --part1-pdf "$pdf"
+python3 -B tests/ac4_ajoc_tables.py "$part1" "$part2" "$ajoc" --part1-pdf "$pdf"
 ```
 
-在上节 ASF 构建配置中加入 `-DOOA_AC4_AJOC_TABLES_DIR="$ajoc"`。逐表对照测试使用 `OOA_AC4_ASF_ARCHIVE` 和 `OOA_ETSI_ISF_ARCHIVE`，分别指向 `$part1` 和 `$part2`。
+在上节 ASF 构建配置中加入 `-DOOA_AC4_AJOC_TABLES_DIR="$ajoc"`。逐表对照测试使用 `OOA_AC4_ASF_ARCHIVE`、`OOA_ETSI_ISF_ARCHIVE` 和 `OOA_AC4_AJOC_PDF`，分别指向 `$part1`、`$part2` 和 `$pdf`。

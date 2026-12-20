@@ -18,20 +18,20 @@ void check(bool ok, const char* expression, int line) {
 }
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-AjocFrame parse(std::string_view data, unsigned objects, AjocState& state) {
+AjocFrame parse(std::string_view data, unsigned objects, AjocState& state, bool wet = false) {
     std::vector<std::uint8_t> bytes((data.size() + 7) / 8);
     for (std::size_t i = 0; i < data.size(); ++i)
         if (data[i] == '1') bytes[i/8] |= 0x80 >> (i % 8);
     BitReader bits(bytes);
     CHECK(bits.limit(data.size()));
-    auto frame = read_ajoc_matrix(bits, objects, state);
+    auto frame = read_ajoc_matrix(bits, objects, state, wet);
     CHECK(bits.remaining_bits() == 0);
     return frame;
 }
 
-void reject(std::string_view data, unsigned objects, AjocState& state) {
+void reject(std::string_view data, unsigned objects, AjocState& state, bool wet = false) {
     try {
-        (void)parse(data, objects, state);
+        (void)parse(data, objects, state, wet);
     } catch (std::string_view) {
         return;
     }
@@ -57,22 +57,22 @@ void matrices() {
     constexpr double step = 205. / 2048;
     for (unsigned sb = 0; sb < 64; ++sb) {
         const bool mid = sb >= 3 && sb < 14;
-        CHECK(a.rows[0][0][sb] == (mid ? -50 : 50) * step);
-        CHECK(b.rows[0][0][sb] == (mid ? -48 : 48) * step);
-        CHECK(a.rows[0][4][sb] == 10 * step);
-        CHECK(b.rows[0][4][sb] == (sb < 3 ? 0 : 2) * step);
-        CHECK(a.rows[1][1][sb] == (mid ? 9 : 10) * step);
-        CHECK(b.rows[1][1][sb] == (sb < 14 ? 9 : 11) * step);
-        CHECK(b.rows[1][0][sb] == 0);
+        CHECK(a.matrix.dry[0][0][sb] == (mid ? -50 : 50) * step);
+        CHECK(b.matrix.dry[0][0][sb] == (mid ? -48 : 48) * step);
+        CHECK(a.matrix.dry[0][4][sb] == 10 * step);
+        CHECK(b.matrix.dry[0][4][sb] == (sb < 3 ? 0 : 2) * step);
+        CHECK(a.matrix.dry[1][1][sb] == (mid ? 9 : 10) * step);
+        CHECK(b.matrix.dry[1][1][sb] == (sb < 14 ? 9 : 11) * step);
+        CHECK(b.matrix.dry[1][0][sb] == 0);
     }
-    CHECK(a.rows[2] == AjocRow{} && b.rows[2] == AjocRow{});
+    CHECK(a.matrix.dry[2] == AjocRow{} && b.matrix.dry[2] == AjocRow{});
 
     // A sparse omission predicts zero gain, so a +10 fine DT on input 2
     // reaches the same level as F0 index 60 on an explicitly coded input.
     const auto next = parse("000" "010" "01" "00000" "000000"
                             "110" "0" "1" "00100" "0" "1" "111100101" "0" "0", 3, state);
-    CHECK(next.points[0].rows[1][2][0] == 10 * step);
-    CHECK(next.points[0].rows[1][2][3] == 0);
+    CHECK(next.points[0].matrix.dry[1][2][0] == 10 * step);
+    CHECK(next.points[0].matrix.dry[1][2][3] == 0);
 
     AjocState fresh;
     reject("001", 1, fresh); // Decorrelators.
@@ -84,6 +84,135 @@ void matrices() {
     (void)parse(header + "1" "1010110110110011", 1, fresh);
     reject(header + "0" "1" "11", 1, fresh); // q = 50 + 1.
     reject("000" "1" "01" "00000" "000000" "111" "0" "1" "10000" "0" "1" "0", 1, fresh);
+}
+
+void wet_matrices() {
+    // All six wet books. The coarse and fine F0/DF words wrap in opposite
+    // directions at both band boundaries; the second point uses DT.
+    constexpr std::string_view bits =
+        "011" "101" "110" "10" "00000" "000000" "11101" "111111"
+        "110" "1" "1" "10000" "10" "110" "0" "1" "10000" "11" "1"
+        "1111" "00" "11010101100" "101" "100"   // d0: 20,0,20
+        "1000" "1" "100" "11" "100"            // d0: 19,1,19
+        "100100" "00" "10001011110" "111" "1000" "111" "00" // d0: 0,40,0; d2: 19,19,19
+        "1000" "1" "101" "100" "101" "1" "101" "0" "100";  // d0: 1,39,1; d2: 20,19,18
+    AjocState state;
+    reject(bits, 3, state);
+    for (std::size_t i = 0; i < bits.size(); ++i) reject(bits.substr(0, i), 3, state, true);
+    const auto frame = parse(bits, 3, state, true);
+    const auto& a = frame.points[0].matrix;
+    const auto& b = frame.points[1].matrix;
+    constexpr double step = 205. / 2048;
+    for (unsigned sb = 0; sb < 64; ++sb) {
+        const int sign = sb >= 3 && sb < 14 ? -1 : 1;
+        const int band = sb < 3 ? 0 : sb < 14 ? 1 : 2;
+        CHECK(a.wet[0][sb] == sign * 20 * step);
+        CHECK(b.wet[0][sb] == sign * 18 * step);
+        CHECK(a.wet[3][sb] == -sign * 20 * step);
+        CHECK(b.wet[3][sb] == -sign * 19 * step);
+        CHECK(a.wet[5][sb] == -step && b.wet[5][sb] == -band * step);
+        // Equal dry gains, opposite wet signs. The contributions add in D.
+        CHECK(a.pre[0][0][sb] == 400 * step * step);
+        CHECK(b.pre[0][0][sb] == 370 * step * step);
+        CHECK(b.pre[2][0][sb] == band * 10 * step * step);
+    }
+    CHECK(a.pre[1] == AjocRow{} && b.pre[1] == AjocRow{});
+    CHECK(a.wet[2] == AjocGains{} && b.wet[8] == AjocGains{});
+    (void)parse("011" "101" "110" "00" "0", 3, state, true);
+    // Continue d2 from its omitted (zero) target after a zero-point AU.
+    constexpr std::string_view dt = "011" "101" "100" "01" "00000" "000000"
+                                    "110" "1" "1" "00000" "01" "0" "1" "11" "100" "0";
+    const auto next = parse(dt, 3, state, true);
+    const auto& wet = next.points.front().matrix.wet[2];
+    CHECK(wet[0] == 2 * step && wet[3] == -2 * step && wet[14] == 0);
+    state.reset_prediction();
+    reject(dt, 3, state, true);
+    reject("011" "111" "000" "01" "00000" "000000" "1", 3, state, true);
+    reject("000" "000" "01" "00000" "000000" "1", 3, state, true);
+
+    // Dense rows code even the disabled column. Invalid DT must leave
+    // the preceding target intact for subsequent prediction.
+    state = {};
+    const std::string dense = "010" "01" "1" "01" "00000" "000000" "111" "1" "0" "1" "00000";
+    reject(dense + "100" "0", 1, state, true);
+    const auto both = parse(dense + "0" "11010101100", 1, state, true);
+    CHECK(both.points.front().matrix.wet[1][0] == 20 * step);
+    const std::string delta = "010" "01" "1" "01" "00000" "000000" "111" "1" "1" "00000" "1" "0" "1";
+    reject(delta + "11", 1, state, true);
+    const auto lower = parse(delta + "100", 1, state, true);
+    CHECK(lower.points.front().matrix.wet[1][0] == 18 * step);
+}
+
+void wet_signals() {
+    // Three equal dry rows. The first two add opposite wet gains; the
+    // last omits wet entirely. Use one enabled column at different indices.
+    std::vector<float> input(2048 * 5);
+    for (unsigned i = 0; i < 2048; i += 61) input[i * 5] = .25f;
+    const auto decode = [&](const std::string& mask, bool lfe = false) {
+        AjocState state;
+        const std::string header = "111" + mask + "111";
+        const auto first = parse(header + "01" "00000" "111111"
+                                 "11111" "10000" "1" "11111" "10000" "1" "11111" "10000" "0"
+                                 "1" "1111" "100" "1111" "101" "1111", 3, state, true);
+        const auto hold = parse(header + "00" "0", 3, state, true);
+        std::vector<float> block(2048 * (5 + lfe));
+        for (unsigned i = 0; i < 2048; ++i) {
+            block[i * (5 + lfe)] = input[i * 5];
+            if (lfe) block[i * 6 + 5] = i % 23 ? .125f : -.375f;
+        }
+        AjocQmf qmf(3, lfe);
+        CHECK(qmf.push(block, first).empty());
+        auto out = qmf.push(block, hold);
+        const auto tail = qmf.finish(block);
+        out.insert(out.end(), tail.begin(), tail.end());
+        return out;
+    };
+    const auto wet = decode("0000100"); // d4 = D2, even with the first four disabled.
+    CHECK(wet == decode("0100000"));
+    CHECK(wet != decode("1000000"));
+    const auto with_lfe = decode("0000100", true);
+    AjocState state;
+    AjocQmf dry(1);
+    CHECK(dry.push(input, parse("000" "1" "01" "00000" "111111" "11111" "10000" "1" "1111",
+                                1, state)).empty());
+    const std::array blocks{dry.push(input, parse("000" "1" "00" "0", 1, state)), dry.finish(input)};
+    CHECK(wet.size() == 3 * 4096 && with_lfe.size() == 4 * 4096);
+    for (unsigned i = 0; i < 4096; ++i) {
+        const auto reference = blocks[i / 2048][i % 2048];
+        CHECK(wet[3 * i + 2] == reference);
+        CHECK(std::abs((wet[3 * i] + wet[3 * i + 1]) * .5 - reference) < 3e-8);
+        for (unsigned o = 0; o < 3; ++o) CHECK(with_lfe[4 * i + o + 1] == wet[3 * i + o]);
+    }
+}
+
+void lfe_clock() {
+    // Five separate fullband targets, each taking one SIMPLE input.
+    // Compare the LFE bypass and every fullband route at all hop phases.
+    AjocState state;
+    const auto first = parse("000" "11111" "01" "00000" "000000"
+                             "11111" "10000" "11111" "01000" "11111" "00100"
+                             "11111" "00010" "11111" "00001" "1"
+                             "1111" "1111" "1111" "1111" "1111", 5, state, true);
+    const auto hold = parse("000" "11111" "00" "0", 5, state, true);
+    AjocQmf qmf(5, true);
+    std::vector<float> input(2048 * 6);
+    CHECK(qmf.push(input, first).empty());
+    for (unsigned phase = 0; phase < 64; ++phase) {
+        std::fill(input.begin(), input.end(), 0);
+        for (unsigned ch = 0; ch < 6; ++ch)
+            input[(phase + 64 * ch) * 6 + ch] = ch == 5 ? -.5f : 1.f;
+        const auto out = phase == 63 ? qmf.finish(input) : qmf.push(input, hold);
+        CHECK(out.size() == 2048 * 6);
+        for (unsigned ch = 0; ch < 6; ++ch) {
+            const auto peak = 1024 + phase + 64 * ch;
+            const auto o = (ch + 1) % 6;
+            CHECK(std::abs(out[peak * 6 + o] - (ch == 5 ? -.5 : 1.0009765625)) < 1e-6);
+        }
+        // Same polyphase position five hops later. LFE must retain the
+        // filter pair's sidelobes even though it bypasses the matrix.
+        for (unsigned i = 0; i < 2048 - 320; ++i)
+            CHECK(std::abs(1.0009765625 * out[(i + 320) * 6] + .5 * out[i * 6 + 1]) < 1e-7);
+    }
 }
 
 void impulse_clock() {
@@ -183,7 +312,10 @@ void direct_sum() {
 
 int main() try {
     matrices();
+    wet_matrices();
+    wet_signals();
     impulse_clock();
+    lfe_clock();
     direct_sum();
 } catch (std::string_view error) {
     std::cerr << error << '\n';

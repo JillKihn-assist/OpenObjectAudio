@@ -88,8 +88,9 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_core(const Ac4Inspection& info, std::
 }
 
 #ifdef OOA_HAVE_AC4_AJOC
-AsfDecoder::Result AsfDecoder::decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes) {
-    return decode_part2(info, bytes, Output::ajoc_objects);
+AsfDecoder::Result AsfDecoder::decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
+                                                   bool allow_wet) {
+    return decode_part2(info, bytes, allow_wet ? Output::ajoc_wet : Output::ajoc_objects);
 }
 #endif
 
@@ -105,7 +106,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span
     if (group.audio.size() != 1 || !group.audio.front().substream_index)
         return {"unsupported AC-4 object coding (requires one local audio substream)"};
     const auto& audio = group.audio.front();
-    const bool ajoc = output == Output::ajoc_core || output == Output::ajoc_objects;
+    const bool ajoc = output == Output::ajoc_core || reconstructs(output);
     if (ajoc && !audio.ajoc_static_downmix)
         return {"unsupported AC-4 coding (requires static A-JOC downmix)"};
     if (!ajoc && !audio.dynamic_objects)
@@ -115,8 +116,9 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span
         return {"invalid AC-4 object presentation compatibility level"};
     if (ajoc && program.md_compat != 7 && audio.object_count - audio.lfe > (program.md_compat == 3 ? 17u : 15u))
         return {"AC-4 A-JOC reconstructed objects exceed md_compat level"};
-    if (output == Output::ajoc_objects) {
-        if (audio.lfe || !audio.ajoc_dynamic_only || audio.object_count > max_ajoc_objects ||
+    if (reconstructs(output)) {
+        if ((audio.lfe && output != Output::ajoc_wet) || !audio.ajoc_dynamic_only ||
+            audio.object_count > max_ajoc_objects + audio.lfe ||
             info.frame.frame_rate_index != 13)
             return {"unsupported AC-4 A-JOC reconstruction profile"};
         if (group.oamd_substream || audio.ajoc_oamd_extension)
@@ -139,7 +141,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     const auto& audio = group.audio.front();
     const auto count = audio.ajoc ? audio.ajoc_downmix_count :
                        audio.channel_mode ? audio.channel_count : audio.object_count;
-    const auto mode = output == Output::ajoc_core ? (audio.lfe ? 4u : 3u) : audio.channel_mode.value_or(UINT32_MAX);
+    const auto mode = output == Output::ajoc_core ? (audio.lfe ? 4u : 3u) :
+                      reconstructs(output) && audio.lfe ? object_lfe_first : audio.channel_mode.value_or(UINT32_MAX);
     if (rate_ && (rate_ != frame.sample_rate || index_ != frame.frame_rate_index))
         return {"unsupported AC-4 sample rate or frame rate change"};
     if (rate_ && (mode != mode_ || count != transforms_.size() || audio.object_count != objects_))
@@ -168,9 +171,14 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
 #ifdef OOA_HAVE_AC4_AJOC
             else {
                 const bool independent = audio.independent_mask != 0;
-                if (independent) matrix_ = {};
-                control = read_ajoc_matrix(tail, audio.object_count, matrix_);
-                dialogue_objects_ = dialogue_data(tail, independent, audio.object_count, dialogue_objects_);
+                if (start) matrix_ = {};
+                else if (independent) matrix_.reset_prediction();
+                // Part 2 §6.2.3.4 excludes the LFE from both matrices and
+                // dialogue flags, then restores it as the first OAMD signal.
+                const auto fullband = audio.object_count - audio.lfe;
+                control = read_ajoc_matrix(tail, fullband, matrix_, output == Output::ajoc_wet);
+                result.decorrelators = control->layout.count;
+                dialogue_objects_ = dialogue_data(tail, independent, fullband, dialogue_objects_);
             }
 #endif
         }
@@ -200,13 +208,13 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     if (control) {
         try {
             result.updates = oamd_.decode_upmix(tail, audio.object_count, audio.independent_mask != 0,
-                                                interval.samples, frame.iframe_global);
+                                                interval.samples, frame.iframe_global, audio.lfe);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }
         if (start) {
             if (qmf_) result.pcm = finish();
-            qmf_.emplace(audio.object_count);
+            qmf_.emplace(audio.object_count - audio.lfe, audio.lfe);
         }
     }
 #endif
@@ -215,8 +223,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
         index_ = frame.frame_rate_index;
         mode_ = mode;
         objects_ = audio.object_count;
-        channels_ = output == Output::ajoc_objects ? objects_ : count;
-        lookahead_ = index_ != 13 || output == Output::ajoc_objects;
+        channels_ = reconstructs(output) ? objects_ : count;
+        lookahead_ = index_ != 13 || reconstructs(output);
         transforms_.reserve(count);
         for (unsigned ch = 0; ch < count; ++ch) transforms_.emplace_back(n);
         if (index_ != 13) resampler_.emplace(index_, count);
