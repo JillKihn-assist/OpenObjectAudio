@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+set(prefix "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+set(hashes "{}")
+foreach(path IN ITEMS "lib/@CMAKE_STATIC_LIBRARY_PREFIX@zlib@CMAKE_STATIC_LIBRARY_SUFFIX@"
+        include/zlib.h include/zconf.h share/licenses/zlib/LICENSE)
+    file(SHA256 "${prefix}/${path}" digest)
+    string(JSON hashes SET "${hashes}" "${path}" "\"${digest}\"")
+endforeach()
+string(JSON receipt SET [==[@pin@]==] sha256 "${hashes}")
+file(WRITE "${prefix}/ooa-zlib.json" "${receipt}\n")

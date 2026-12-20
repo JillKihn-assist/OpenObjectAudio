@@ -9,13 +9,19 @@
 | 配置 | 内容 |
 | --- | --- |
 | `--config core` | 默认核心提供 TrueHD 裸流与 DTS-UHD 多呈现 XLL 点对象解码，使用 C++ 标准库 |
-| `--config read` | 只含读取器：带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm 与 Expat、libbw64。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 TrueHD、DTS-UHD 点对象、DTS Core/HD、E-AC-3/JOC 和读取 ADM/BW64 而不含任何渲染器的 `libooa` 与 `ooa` CLI |
-| `--config adm-read` | 在核心上加入 ADM/BW64 读取。libadm 与 Expat、libbw64。libear 同样只为 libadm 配方提供 Boost 头文件。安装产物为能读取 ADM/BW64、TrueHD 和 DTS-UHD XLL 点对象的 `libooa`，不含 FFmpeg、KISS FFT 与 CLI，验证最小的读取组合 |
-| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm 与 Expat、libbw64、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、ADM 和 IAMF/OAR C 接口的 `libooa`、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
+| `--config read` | 读取器使用带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64 与 zlib 1.4。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 TrueHD、DTS-UHD 点对象、DTS Core/HD、E-AC-3/JOC 和读取 ADM/BW64 而不含任何渲染器的 `libooa` 与 `ooa` CLI |
+| `--config adm-read` | 核心通过 libadm、Expat、libbw64 与 zlib 1.4 读取 ADM/BW64。libear 同样只为 libadm 配方提供 Boost 头文件。安装产物为能读取 ADM/BW64、TrueHD 和 DTS-UHD XLL 点对象的 `libooa`，不含 FFmpeg、KISS FFT 与 CLI，验证最小的读取组合 |
+| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64、zlib 1.4、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、ADM 和 IAMF/OAR C 接口的 `libooa`、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
 
-`--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa；FFmpeg、KISS FFT、libear 与 libadm/Expat 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
+`--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa。FFmpeg、KISS FFT、libear、libadm/Expat 与 zlib 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
 
 构建、安装和 CTest 都显式传递配置名（`--config Release|Debug`、`ctest -C`），程序按单配置或多配置生成器的目录布局查找，因此 `CMAKE_GENERATOR` 可以是 Unix Makefiles、Ninja 或 Ninja Multi-Config 等。Windows 上未设置时使用 CMake 默认的 Visual Studio 生成器。
+
+### BW64 压缩 XML
+
+`read`、`adm-read` 和 `full` 使用[固定的 zlib 静态库](../third_party/zlib/README.md)解压 BXML 与 SXML 子块中的 gzip 数据。构建脚本按变体分别缓存 zlib，libbw64 的头文件仍可跨变体复用。直接配置 CMake 时，在 `OOA_BW64_PREFIX` 之外传入 `OOA_ZLIB_PREFIX` 启用 gzip。省略该前缀时，读取器支持未压缩 XML，收到 gzip 时报告格式不支持。系统安装的 zlib 不参与选择。
+
+`share/OpenObjectAudio/licenses/manifest.json` 的 `zlib` 项记录版本、来源归档及实际静态库和头文件的 SHA-256。独立安装 `OpenObjectAudioAdm` 时，相同记录和上游许可位于 `share/OpenObjectAudioAdm/licenses/zlib/`。
 
 ### 原生 DTS Core
 
@@ -149,6 +155,7 @@ python3 tools/build_sdk.py materials --check /path/to/materials
 | libear、Eigen、xsimd、Boost 1.92.0 | [libear/pinned.json](../third_party/libear/pinned.json) |
 | libadm 0.14.0、Expat 2.11.0 | [adm/pinned.json](../third_party/adm/pinned.json) |
 | libbw64 0.10.0 | [bw64/pinned.json](../third_party/bw64/pinned.json) |
+| zlib 1.4 | [zlib/pinned.json](../third_party/zlib/pinned.json) |
 | ETSI TS 103 420 V1.2.1 与 TS 103 190-2 V1.2.1 电子附件 | [third_party/etsi](../third_party/etsi/README.md)；使用与分发条件见该说明 |
 | liboar（a7a5cc8）、Abseil 20250512.1、GoogleTest 1.17.0、PFFFT（0aec032） | [oar/pinned.json](../third_party/oar/pinned.json)；Eigen 沿用 libear 的固定归档 |
 | libiamf 2.0.1 的 `code/` 目录、libopus 1.5.2、libFLAC 1.5.0 | [iamf/pinned.json](../third_party/iamf/pinned.json) |

@@ -19,14 +19,20 @@ namespace bw64 { class Bw64Reader; }
 namespace ooa::adm_detail {
 
 struct Bw64Limits {
-    // Metadata limits apply to encoded AXML bytes, CHNA capacity (including
-    // unused rows), ds64 size-table entries, and the top-level chunk index.
+    // Per document, both encoded and decoded, including BXML and SXML.
     std::size_t max_axml_bytes = 16 * 1024 * 1024;
-    std::uint32_t max_chna_slots = 65536;
+    std::uint32_t max_chna_slots = 65536; // Includes unused rows.
     std::uint32_t max_ds64_entries = 4096;
+    // Each of the top-level, SXML sub-chunk and alignment point tables.
     std::size_t max_chunks = 65536;
     // Encoded PCM scratch in one operation. Larger requests may return partial reads.
     std::size_t max_pcm_bytes = 256 * 1024;
+};
+
+struct SxmlEntry {
+    std::uint64_t offset; // Absolute position of the first encoded XML byte.
+    std::uint32_t bytes;
+    std::uint32_t samples; // Per channel.
 };
 
 enum class Bw64ErrorKind { corrupt, unsupported, resource_limit, io, invalid_argument };
@@ -55,9 +61,16 @@ public:
     bool has_chna() const noexcept { return has_chna_; }
     std::span<const ChnaEntry> chna() const noexcept { return chna_; }
 
-    // Presence alone says nothing about the contents of these XML chunks.
+    // Alternative carriers are opened explicitly. Indexing skips the XML
+    // payloads. Pass read_xml an entry from this source's index.
     bool has_bxml() const noexcept { return has_bxml_; }
     bool has_sxml() const noexcept { return has_sxml_; }
+    std::string read_bxml();
+    std::vector<SxmlEntry> index_sxml();
+    std::string read_xml(const SxmlEntry& entry);
+    // Available after a successful read_bxml() or index_sxml(), respectively.
+    bool bxml_compressed() const noexcept { return bxml_format_ == 1; }
+    bool sxml_compressed() const noexcept { return sxml_format_ == 1; }
 
     std::uint64_t position() const noexcept;
     // Seeking to frame_count is allowed. On I/O failure the cursor is unchanged
@@ -70,12 +83,15 @@ public:
 private:
     std::unique_ptr<std::istream> stream_;
     std::unique_ptr<bw64::Bw64Reader> reader_;
+    Bw64Limits limits_;
     PcmFormat format_;
     std::optional<std::string> axml_;
     std::vector<ChnaEntry> chna_;
     bool has_chna_{};
     bool has_bxml_{};
     bool has_sxml_{};
+    std::uint16_t bxml_format_{};
+    std::uint16_t sxml_format_{};
 };
 
 } // namespace ooa::adm_detail

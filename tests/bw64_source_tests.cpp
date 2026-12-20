@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <new>
@@ -124,6 +125,21 @@ std::string ds64_entry(std::string_view id, std::uint64_t size) {
     std::string bytes(id);
     put(bytes, size, 8);
     return bytes;
+}
+
+std::string sxml(std::initializer_list<std::pair<std::string_view, std::uint32_t>> chunks,
+                 std::uint16_t compression = 0) {
+    std::string table;
+    put(table, chunks.size(), 4);
+    for (const auto& [xml, frames] : chunks) {
+        put(table, xml.size(), 4);
+        put(table, frames, 4);
+        table.append(xml);
+    }
+    std::string bytes;
+    put(bytes, compression, 2);
+    put(bytes, table.size(), 8);
+    return bytes.append(table);
 }
 
 Bw64Source open(std::string bytes, const Bw64Limits& limits = {}) {
@@ -407,6 +423,7 @@ public:
 
     bool short_read{};
     bool unseekable{};
+    std::streamsize bytes_read{};
     std::optional<std::streamoff> rejected_seek;
     StreamException read_exception{};
     std::optional<SeekException> seek_exception;
@@ -414,7 +431,9 @@ public:
 private:
     std::streamsize xsgetn(char* out, std::streamsize requested) override {
         throw_stream_exception(read_exception);
-        return std::stringbuf::xsgetn(out, requested - (short_read && requested > 0 ? 1 : 0));
+        const auto bytes = std::stringbuf::xsgetn(out, requested - (short_read && requested > 0 ? 1 : 0));
+        bytes_read += bytes;
+        return bytes;
     }
 
     pos_type seekoff(off_type offset, std::ios::seekdir direction, std::ios::openmode mode) override {
@@ -437,6 +456,121 @@ public:
 
     ControlledBuffer buffer;
 };
+
+void xml_carriers_and_pcm_position() {
+    const auto first = "<aa/>"sv; // The next header follows the odd-length payload immediately.
+    const auto second = "<b>" + std::string(4096, 'x') + "</b>";
+    auto serial = sxml({{first, 1}, {second, 2}});
+    put(serial, 2, 4);
+    put(serial, 27, 8);
+    put(serial, 1, 8);
+    put(serial, 14, 8);
+    put(serial, 0, 8);
+    const auto binary = std::string("\0\0<c/>"sv);
+    const auto sizes = ds64_entry("sxml", serial.size()) + ds64_entry("bxml", binary.size());
+    const auto pcm = "\x00\x40\x00\xc0\x00\x20\x00\xe0\x00\x80\x00\x00"sv;
+    const auto body = chunk("ds64", ds64(0, pcm.size(), sizes)) + chunk("fmt ", format(16)) +
+        chunk("sxml", serial, sentinel) + chunk("data", pcm, sentinel) + chunk("bxml", binary, sentinel);
+    const auto file = riff("BW64", body);
+    auto stream = std::make_unique<ControlledStream>(file);
+    auto& control = stream->buffer;
+    Bw64Source source(std::move(stream));
+    std::array<float, 2> samples{};
+    CHECK(source.read(samples) == 1 && samples == std::array{.5f, -.5f});
+    const auto before = control.bytes_read;
+    const auto entries = source.index_sxml();
+    CHECK(!source.sxml_compressed() && entries.size() == 2);
+    CHECK(entries[0].offset == file.find(first) && entries[0].bytes == first.size() && entries[0].samples == 1);
+    CHECK(entries[1].offset == file.find(second) && entries[1].bytes == second.size() && entries[1].samples == 2);
+    CHECK(before < 4096);
+    CHECK(control.bytes_read - before == 14 + 2 * 8 + 4 + 2 * 16); // Headers and alignment points only.
+    CHECK(source.read_xml(entries[1]) == second && source.read_xml(entries[0]) == first);
+    CHECK(source.read_bxml() == "<c/>" && !source.bxml_compressed());
+    CHECK(source.position() == 1 && source.read(samples) == 1 && samples == std::array{.25f, -.25f});
+
+    control.short_read = true;
+    expect_error(Bw64ErrorKind::io, [&] { source.read_xml(entries[0]); }, entries[0].offset);
+    control.short_read = false;
+    CHECK(source.position() == 2 && source.read(samples) == 1 && samples == std::array{-1.f, 0.f});
+    CHECK(source.read_bxml() == "<c/>" && source.read(samples) == 0);
+    source.seek(0);
+    control.rejected_seek = static_cast<std::streamoff>(entries[1].offset);
+    expect_error(Bw64ErrorKind::io, [&] { source.read_xml(entries[1]); }, entries[1].offset);
+    control.rejected_seek.reset();
+    CHECK(source.read(samples) == 1 && samples == std::array{.5f, -.5f});
+}
+
+void xml_extents_and_limits() {
+    auto payload = sxml({{"<a/>", 1}});
+    CHECK(open(basic(chunk("sxml", payload))).index_sxml().front().samples == 1);
+    put(payload, 0, 4);
+    CHECK(open(basic(chunk("sxml", payload))).index_sxml().size() == 1);
+    auto divided = open(basic(chunk("sxml", sxml({{"<a/>", 0}, {"<b/>", 1}}))));
+    const auto entries = divided.index_sxml();
+    CHECK(entries.size() == 2 && entries.front().samples == 0 && entries.back().samples == 1);
+
+    const auto reject = [](std::string bytes, Bw64ErrorKind kind = Bw64ErrorKind::corrupt,
+                           const Bw64Limits& limits = {}) {
+        auto source = open(basic(chunk("sxml", bytes)), limits);
+        expect_error(kind, [&] { source.index_sxml(); });
+        std::array<float, 2> samples{};
+        CHECK(source.read(samples) == 1 && samples == std::array{.5f, -.5f});
+    };
+    reject(payload.substr(0, 13));
+    reject(sxml({{"<a/>", 1}}, 2), Bw64ErrorKind::unsupported);
+    reject(sxml({{"<a/>", 2}}));
+    reject(sxml({}));
+    const auto changed = [&](std::size_t at, std::uint64_t value, unsigned width = 4) {
+        auto bytes = payload;
+        patch(bytes, at, value, width);
+        reject(bytes);
+    };
+    changed(6, 1);  // High word of the table size.
+    changed(10, 2); // Count exceeds the possible number of sub-chunks.
+    changed(14, 5); // XML extends into nAlignmentPoints.
+    changed(14, 3); // Unaccounted byte in the sub-chunk table.
+    changed(26, 1); // Missing point.
+    reject(payload.substr(0, payload.size() - 1));
+    patch(payload, 26, 1, 4);
+    put(payload, 14, 8);
+    put(payload, 0, 8);
+    changed(30, 22, 8); // Offset points inside the XML body.
+    changed(30, std::numeric_limits<std::uint64_t>::max(), 8);
+    changed(38, std::uint64_t{1} << 32, 8);
+    reject(payload + "x");
+
+    Bw64Limits limits;
+    limits.max_chunks = 3;
+    reject(sxml({{"<a/>", 0}, {"<b/>", 0}, {"<c/>", 0}, {"<d/>", 1}}),
+           Bw64ErrorKind::resource_limit, limits);
+    patch(payload, 26, 4, 4);
+    payload.append(48, '\0');
+    reject(payload, Bw64ErrorKind::resource_limit, limits);
+    limits.max_axml_bytes = 4;
+    reject(sxml({{"<ab/>", 1}}), Bw64ErrorKind::resource_limit, limits);
+    CHECK(open(basic(chunk("bxml", "\0\0<a/>"sv)), limits).read_bxml() == "<a/>");
+    expect_error(Bw64ErrorKind::resource_limit,
+                 [&] { open(basic(chunk("bxml", "\0\0<ab/>"sv)), limits).read_bxml(); });
+    expect_error(Bw64ErrorKind::corrupt, [] { open(basic(chunk("bxml", "x"))).read_bxml(); });
+    expect_error(Bw64ErrorKind::unsupported, [] { open(basic(chunk("bxml", "\2\0<a/>"sv))).read_bxml(); });
+}
+
+void gzip_carriers() {
+    // RFC 1952 member for <a/>.
+    const auto gzip = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xb3\x49\xd4"
+                      "\xb7\x03\x00\xd4\x1c\xd1\x01\x04\x00\x00\x00"sv;
+    auto source = open(basic(chunk("sxml", sxml({{gzip, 1}}, 1)) +
+                             chunk("bxml", std::string("\1\0"sv).append(gzip))));
+    const auto entry = source.index_sxml().front();
+    CHECK(source.sxml_compressed());
+#ifdef OOA_HAVE_ZLIB
+    CHECK(source.read_xml(entry) == "<a/>");
+    CHECK(source.read_bxml() == "<a/>" && source.bxml_compressed());
+#else
+    expect_error(Bw64ErrorKind::unsupported, [&] { source.read_xml(entry); });
+    expect_error(Bw64ErrorKind::unsupported, [&] { source.read_bxml(); });
+#endif
+}
 
 void stream_failure_and_recovery() {
     auto installed = std::make_unique<ControlledStream>(basic());
@@ -654,17 +788,70 @@ void sparse_64_bit_file() {
     expect_error(Bw64ErrorKind::invalid_argument, [&] { source.seek(frame_count + 1); });
 }
 
+void sparse_sxml_table() {
+    // The final XML header and its PCM timestamp both need a high word.
+    constexpr std::uint64_t rows = 256;
+    constexpr std::uint64_t step = 1 << 24;
+    constexpr auto last_header = 14 + rows * (8 + step);
+    constexpr auto frames = rows * step + 2;
+    constexpr auto serial_size = last_header + 8 + 4 + 4 + 16;
+    auto prefix = riff("BW64", chunk("ds64", ds64(0, frames, ds64_entry("sxml", serial_size))) +
+                       chunk("fmt ", format(8, 1)) + chunk("sxml", "", sentinel), sentinel);
+    const auto start = prefix.size();
+    patch(prefix, 20, start + serial_size + frames, 8);
+    put(prefix, 0, 2);
+    put(prefix, serial_size - 10 - 20, 8);
+    put(prefix, rows + 1, 4);
+    std::string header, tail;
+    put(header, step, 4);
+    put(header, step, 4);
+    put(tail, 4, 4);
+    put(tail, 2, 4);
+    tail += "<z/>";
+    put(tail, 1, 4);
+    put(tail, last_header, 8);
+    put(tail, rows * step, 8);
+    tail += chunk("data", "", sentinel);
+
+    TempDirectory directory;
+    const auto path = directory.path / "serial.wav";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file << prefix;
+        for (unsigned i = 0; i < rows; ++i) {
+            file << header;
+            file.seekp(step, std::ios::cur);
+        }
+        file << tail;
+        file.seekp(frames - 2, std::ios::cur);
+        file.write("\x40\xc0", 2);
+        file.close();
+    }
+    Bw64Source source(path);
+    source.seek(frames - 2);
+    const auto entries = source.index_sxml();
+    CHECK(entries.size() == rows + 1 && entries.back().offset == start + last_header + 8);
+    CHECK(source.read_xml(entries.back()) == "<z/>");
+    std::array<float, 2> pcm{};
+    CHECK(source.read(pcm) == 2 && pcm == std::array{-.5f, .5f});
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "sparse") {
             sparse_64_bit_file();
+            sparse_sxml_table();
         } else {
             sample_and_metadata_reads();
             sentinel_and_riff_bounds();
             extensible_pcm_extensions();
             malformed_format_chna_and_budgets();
+            xml_carriers_and_pcm_position();
+            xml_extents_and_limits();
+            gzip_carriers();
             stream_failure_and_recovery();
             stream_exception_types_and_recovery();
             allocation_failure_keeps_pcm_position();

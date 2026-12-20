@@ -74,6 +74,10 @@ install(DIRECTORY "${OOA_BW64_PREFIX}/share/licenses/ooa/libbw64/"
     DESTINATION "${ooa_adm_notice_dir}/libbw64" COMPONENT OpenObjectAudioAdm)
 install(FILES "${ooa_bw64_receipt}" "${ooa_bw64_patch}"
     DESTINATION "${ooa_adm_notice_dir}/libbw64" COMPONENT OpenObjectAudioAdm)
+if(TARGET ooa_zlib)
+    install(FILES "${OOA_ZLIB_PREFIX}/share/licenses/zlib/LICENSE" "${ooa_zlib_receipt}"
+        DESTINATION "${ooa_adm_notice_dir}/zlib" COMPONENT OpenObjectAudioAdm)
+endif()
 install(DIRECTORY "${OOA_LIBEAR_PREFIX}/share/licenses/"
     DESTINATION "${ooa_adm_notice_dir}/libear" COMPONENT OpenObjectAudioAdm)
 set(ooa_adm_ear_root "${PROJECT_SOURCE_DIR}/third_party/libear")

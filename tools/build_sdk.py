@@ -68,7 +68,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/ooa-toolchain.txt" "${selected}")
 CMAKE_PROGRAMS = ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_LINKER", "CMAKE_AR")
 PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
                     "OOA_DTS_CORE_TABLES_DIR", "OOA_DTS_ACE_TABLES_DIR", "OOA_ETSI_ISF_TABLES_DIR",
-                    "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX",
+                    "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX", "OOA_ZLIB_PREFIX",
                     "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX", "OOA_OPUS_REFERENCE_PREFIX")
 
 
@@ -87,8 +87,8 @@ MATERIAL_FILES = {"dts-vq": "core-vq.bin"}
 # headers the ADM recipe uses. The read configuration also adds E-AC-3/JOC and DTS.
 CONFIG_COMPONENTS = {
     "core": (),
-    "read": ("kissfft", "ffmpeg-file-io", "cli-boost", "adm", "bw64", "etsi-joc-tables"),
-    "adm-read": ("adm", "bw64"),
+    "read": ("kissfft", "ffmpeg-file-io", "cli-boost", "adm", "bw64", "zlib", "etsi-joc-tables"),
+    "adm-read": ("adm", "bw64", "zlib"),
     "full": None,
 }
 CONFIG_FEATURES = {
@@ -149,6 +149,7 @@ def material_pins() -> dict[str, dict]:
         "expat": {"project": "Expat", "version": adm["expat"]["version"], "archive_url": adm["expat"]["url"],
                   "archive_sha256": adm["expat"]["archive_sha256"], "license": "MIT"},
         "libbw64": load_json("third_party/bw64/pinned.json"),
+        "zlib": load_json("third_party/zlib/pinned.json"),
         "etsi-joc": {"project": etsi["standard"], "archive_url": etsi["source_url"],
                      "archive_sha256": etsi["archive_sha256"], "license": etsi_terms},
         "etsi-isf": {"project": isf["standard"], "archive_url": isf["source_url"],
@@ -240,6 +241,10 @@ def components() -> list[Component]:
                     "-DCMAKE_INSTALL_PREFIX={prefix}"],
                    ["cmake", "--install", "{work}/build", "--config", "Release"]],
                   variant_sensitive=False, cmake="OOA_BW64_PREFIX"),
+        Component("zlib", ["zlib"],
+                  [release_paths, "third_party/zlib/CMakeLists.txt", "third_party/zlib/pinned.json",
+                   "third_party/zlib/receipt.cmake.in"],
+                  cmake_recipe("third_party/zlib", "-DOOA_ZLIB_ARCHIVE={zlib}"), cmake="OOA_ZLIB_PREFIX"),
         Component("etsi-joc-tables", ["etsi-joc"], ["tools/extract_etsi_tables.py", "third_party/etsi/pinned.json"],
                   [[py, "tools/extract_etsi_tables.py", "{etsi-joc}", "{prefix}"]],
                   variant_sensitive=False, cmake="OOA_ETSI_TABLES_DIR"),
@@ -889,6 +894,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
             run([str(adm_c_writer), str(fixtures)], log, env=env)
         features = f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config])}"
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
+                f"-DOOA_EXPECT_ADM_GZIP={'ON' if 'adm_read' in CONFIG_FEATURES[args.config] else 'OFF'}",
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",
                 f"-DOOA_EXPECT_DTS_ACE={'ON' if args.with_dts_ace else 'OFF'}",
                 f"-DOOA_EXPECT_DTS_NATIVE={'ON' if args.with_dts_core else 'OFF'}",

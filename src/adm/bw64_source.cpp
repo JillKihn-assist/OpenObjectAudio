@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "bw64_source.hpp"
+#include "xml_payload.hpp"
 
 #include <bw64/reader.hpp>
 
@@ -8,6 +9,7 @@
 #include <charconv>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <utility>
 
@@ -47,6 +49,111 @@ std::unique_ptr<std::istream> open_file(const std::filesystem::path& path) {
         throw Bw64Error(Bw64ErrorKind::io, std::nullopt, "could not open BW64 input file");
     }
     return file;
+}
+
+// libbw64 has already resolved ds64 sizes and checked every chunk against
+// the RIFF and physical extents. Only copy its header list on carrier selection.
+bw64::ChunkHeader xml_chunk(const bw64::Bw64Reader& reader, std::uint32_t id) {
+    for (const auto& header : reader.chunks()) {
+        if (header.id == id) return header;
+    }
+    throw Bw64Error(Bw64ErrorKind::invalid_argument, std::nullopt, "missing BW64 XML chunk");
+}
+
+struct XmlInput {
+    std::istream& stream;
+    std::uint64_t offset{};
+
+    void seek(std::uint64_t position) {
+        offset = position;
+        stream.clear();
+        stream.seekg(static_cast<std::streamoff>(position), std::ios::beg);
+        if (!stream) throw Bw64Error(Bw64ErrorKind::io, position, "could not seek to BW64 XML");
+    }
+
+    template <class T>
+    T field() {
+        T value;
+        bw64::utils::readValue(stream, value);
+        offset += sizeof(T);
+        return value;
+    }
+
+    std::uint16_t format() {
+        const auto type = field<std::uint16_t>();
+        if (type > 1) {
+            throw Bw64Error(Bw64ErrorKind::unsupported, offset - 2, "unknown BW64 XML compression method");
+        }
+        return type;
+    }
+
+    void check_size(std::uint64_t bytes, std::size_t limit) const {
+        if (bytes > limit || bytes > std::numeric_limits<std::streamsize>::max()) {
+            throw Bw64Error(Bw64ErrorKind::resource_limit, offset, "encoded BW64 XML exceeds byte limit");
+        }
+    }
+
+    std::string document(std::size_t bytes, std::uint16_t type, std::size_t limit) {
+        std::string encoded(bytes, '\0');
+        bw64::utils::readChunk(stream, encoded.data(), encoded.size());
+        return decode_xml_payload(std::move(encoded), type, limit, offset);
+    }
+};
+
+// Metadata seeks move the shared stream but leave libbw64's logical cursor
+// intact. Reposition even after a failed read or a rejected document.
+template <class Operation>
+auto with_xml(bw64::Bw64Reader& reader, std::istream& stream, Operation operation) {
+    return with_bw64([&] {
+        XmlInput input{stream};
+        decltype(operation(input)) result;
+        try {
+            result = operation(input);
+        } catch (const std::runtime_error& error) {
+            const bool io = !stream;
+            reader.seekFrame(reader.tell());
+            if (io) throw Bw64Error(Bw64ErrorKind::io, input.offset, error.what());
+            throw;
+        } catch (...) {
+            reader.seekFrame(reader.tell());
+            throw;
+        }
+        reader.seekFrame(reader.tell());
+        return result;
+    });
+}
+
+void check_alignment_points(XmlInput& input, std::uint64_t start, std::uint64_t remaining,
+                            std::span<const SxmlEntry> entries, std::size_t limit) {
+    if (remaining == 0) return;
+    if (remaining < 4) {
+        throw Bw64Error(Bw64ErrorKind::corrupt, input.offset, "truncated SXML alignment count");
+    }
+    const auto points = input.field<std::uint32_t>();
+    if (remaining != 4 + 16ULL * points) {
+        throw Bw64Error(Bw64ErrorKind::corrupt, input.offset - 4, "invalid SXML alignment table extent");
+    }
+    if (points > limit) {
+        throw Bw64Error(Bw64ErrorKind::resource_limit, input.offset - 4, "SXML alignment point limit exceeded");
+    }
+    if (points == 0) return;
+
+    // Offsets start at fmtType and identify sub-chunk headers.
+    // Match each alignment point independently of table order.
+    const auto header = [start](const SxmlEntry& entry) { return entry.offset - start - 8; };
+    std::vector<std::uint64_t> starts(entries.size());
+    for (std::size_t i = 1; i < entries.size(); ++i) {
+        starts[i] = starts[i - 1] + entries[i - 1].samples;
+    }
+    for (std::uint32_t i = 0; i < points; ++i) {
+        const auto offset = input.field<std::uint64_t>();
+        const auto frame = input.field<std::uint64_t>();
+        const auto found = std::ranges::lower_bound(entries, offset, {}, header);
+        if (found == entries.end() || header(*found) != offset ||
+            starts[static_cast<std::size_t>(found - entries.begin())] != frame) {
+            throw Bw64Error(Bw64ErrorKind::corrupt, input.offset - 16, "invalid SXML alignment point");
+        }
+    }
 }
 
 bool parse_hex(std::string_view value, std::uint32_t& number) {
@@ -108,7 +215,7 @@ Bw64Error::Bw64Error(Bw64ErrorKind kind, std::optional<std::uint64_t> offset,
     : std::runtime_error(message), kind(kind), offset(offset) {}
 
 Bw64Source::Bw64Source(std::unique_ptr<std::istream> stream, const Bw64Limits& limits)
-    : stream_(std::move(stream)) {
+    : stream_(std::move(stream)), limits_(limits) {
     if (!stream_) {
         throw Bw64Error(Bw64ErrorKind::invalid_argument, std::nullopt, "missing BW64 input stream");
     }
@@ -148,6 +255,76 @@ std::optional<std::string_view> Bw64Source::axml() const noexcept {
 
 std::optional<std::string> Bw64Source::take_axml() noexcept {
     return std::exchange(axml_, std::nullopt);
+}
+
+std::string Bw64Source::read_bxml() {
+    const auto chunk = xml_chunk(*reader_, bw64::utils::fourCC("bxml"));
+    if (chunk.size < 2) {
+        throw Bw64Error(Bw64ErrorKind::corrupt, chunk.position, "missing BXML compression method");
+    }
+    return with_xml(*reader_, *stream_, [&](XmlInput& input) {
+        input.seek(chunk.position + 8);
+        const auto type = input.format();
+        input.check_size(chunk.size - 2, limits_.max_axml_bytes);
+        auto xml = input.document(static_cast<std::size_t>(chunk.size - 2), type, limits_.max_axml_bytes);
+        bxml_format_ = type;
+        return xml;
+    });
+}
+
+std::vector<SxmlEntry> Bw64Source::index_sxml() {
+    const auto chunk = xml_chunk(*reader_, bw64::utils::fourCC("sxml"));
+    const auto start = chunk.position + 8;
+    if (chunk.size < 14) {
+        throw Bw64Error(Bw64ErrorKind::corrupt, chunk.position, "truncated SXML header");
+    }
+    return with_xml(*reader_, *stream_, [&](XmlInput& input) {
+        input.seek(start);
+        const auto type = input.format();
+        // BS.2088-2 §7.2 includes nSubXMLChunks in the 64-bit table size.
+        const auto size = input.field<std::uint64_t>();
+        const auto count = input.field<std::uint32_t>();
+        if (size > chunk.size - 10 || count == 0 || size < 4 + 8ULL * count) {
+            throw Bw64Error(Bw64ErrorKind::corrupt, start + 2, "invalid SXML sub-chunk table extent");
+        }
+        if (count > limits_.max_chunks) {
+            throw Bw64Error(Bw64ErrorKind::resource_limit, start + 10, "SXML sub-chunk limit exceeded");
+        }
+        const auto end = start + 10 + size;
+        std::vector<SxmlEntry> entries;
+        entries.reserve(count);
+        std::uint64_t samples{};
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (end - input.offset < 8) {
+                throw Bw64Error(Bw64ErrorKind::corrupt, input.offset, "truncated SXML sub-chunk header");
+            }
+            const auto bytes = input.field<std::uint32_t>();
+            const auto frames = input.field<std::uint32_t>();
+            if (bytes > end - input.offset) {
+                throw Bw64Error(Bw64ErrorKind::corrupt, input.offset - 8, "SXML payload exceeds its table");
+            }
+            input.check_size(bytes, limits_.max_axml_bytes);
+            entries.push_back({input.offset, bytes, frames});
+            samples += frames;
+            input.seek(input.offset + bytes);
+        }
+        if (input.offset != end) {
+            throw Bw64Error(Bw64ErrorKind::corrupt, input.offset, "trailing bytes in SXML sub-chunk table");
+        }
+        if (samples != format_.frame_count) {
+            throw Bw64Error(Bw64ErrorKind::corrupt, start, "SXML sample total differs from PCM frame count");
+        }
+        check_alignment_points(input, start, chunk.size - 10 - size, entries, limits_.max_chunks);
+        sxml_format_ = type;
+        return entries;
+    });
+}
+
+std::string Bw64Source::read_xml(const SxmlEntry& entry) {
+    return with_xml(*reader_, *stream_, [&](XmlInput& input) {
+        input.seek(entry.offset);
+        return input.document(entry.bytes, sxml_format_, limits_.max_axml_bytes);
+    });
 }
 
 std::uint64_t Bw64Source::position() const noexcept {

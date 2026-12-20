@@ -558,17 +558,20 @@ directory.mkdir()
                                        [["{python}", "step.py", "{prefix}", "{alpha}", str(self.base / "runs")]],
                                        cmake=cmake, depends=depends)
         every = [component("kissfft", "OOA_KISSFFT_PREFIX"), component("libear", "OOA_LIBEAR_PREFIX"),
-                 component("adm", "OOA_ADM_PREFIX", ["libear"]), component("oar", "OOA_OAR_PREFIX")]
+                 component("adm", "OOA_ADM_PREFIX", ["libear"]), component("zlib", "OOA_ZLIB_PREFIX"),
+                 component("oar", "OOA_OAR_PREFIX")]
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
-                    "read": (["kissfft", "libear", "adm"],
+                    "read": (["kissfft", "libear", "adm", "zlib"],
                              "decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects"),
-                    "adm-read": (["libear", "adm"], "adm_read;truehd_decode;dts_uhd_objects"),
-                    "full": (["kissfft", "libear", "adm", "oar"],
+                    "adm-read": (["libear", "adm", "zlib"], "adm_read;truehd_decode;dts_uhd_objects"),
+                    "full": (["kissfft", "libear", "adm", "zlib", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural;"
                              "oamd_binaural;oamd_prepare;truehd_decode;truehd_render;truehd_isf;truehd_binaural;"
                              "dts_decode;dts_fixed_heights;dts_uhd_objects")}
-        passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"}, "adm-read": {"OOA_ADM_PREFIX"},
-                  "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX", "OOA_OAR_PREFIX"}}
+        passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
+                  "adm-read": {"OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
+                  "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
+                           "OOA_ZLIB_PREFIX", "OOA_OAR_PREFIX"}}
         with mock.patch.object(build_sdk, "components", lambda: every):
             for config, (names, features) in expected.items():
                 with self.subTest(config=config):
@@ -579,7 +582,7 @@ directory.mkdir()
                     configure = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo)])
                     values = dict(arg[2:].split("=", 1) for arg in configure if arg.startswith("-DOOA_"))
                     self.assertEqual({k for k in ("OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
-                                                  "OOA_OAR_PREFIX") if values[k]}, passed[config])
+                                                  "OOA_ZLIB_PREFIX", "OOA_OAR_PREFIX") if values[k]}, passed[config])
                     for source in ("tests/installed", "tests/abi/1.4/clients"):
                         consumer = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo / source)])
                         self.assertIn(f"-DOOA_EXPECTED_FEATURES={features}", consumer)
@@ -954,7 +957,7 @@ class PinTests(unittest.TestCase):
                 before = keys()
                 (repo / "third_party/OOAReleasePaths.cmake").write_text("# revised mapping\n")
                 after = keys()
-                for name in ("adm", "oar", "iamf"):
+                for name in ("adm", "zlib", "oar", "iamf"):
                     self.assertNotEqual(before[name], after[name], name)
                 self.assertEqual(before["ffmpeg-file-io"], after["ffmpeg-file-io"])
                 (repo / "tools/build_ffmpeg_backend.py").write_text("# revised configuration\n")

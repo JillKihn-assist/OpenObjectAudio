@@ -26,11 +26,12 @@ set(OOA_OPUS_REFERENCE_PREFIX "" CACHE PATH
 
 set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/adm")
 set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/bw64")
+set(OOA_ZLIB_PREFIX "" CACHE PATH "Private zlib prefix built by third_party/zlib for compressed BW64 XML")
 
 include(third_party/OOAReleasePaths.cmake)
 ooa_release_paths(${OOA_FFMPEG_PREFIX} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
     ${OOA_DTS_CORE_TABLES_DIR} ${OOA_DTS_ACE_TABLES_DIR} ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
-    ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX})
+    ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX} ${OOA_ZLIB_PREFIX})
 if(APPLE)
     # Mach-O debug maps record the linker's absolute object and archive paths.
     add_link_options("$<$<CONFIG:Release>:LINKER:-S>")

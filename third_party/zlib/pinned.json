@@ -1,0 +1,8 @@
+{
+  "project": "zlib",
+  "version": "1.4",
+  "archive_url": "https://zlib.net/zlib-1.4.tar.gz",
+  "archive_sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+  "build_variant": "static-z-prefix",
+  "license": "Zlib"
+}
