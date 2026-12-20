@@ -47,6 +47,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 - 提供 `OOA_DTS_TEST_FIXTURE` 且 `OOA_EXPECTED_FEATURES` 包含 `dts_uhd_objects` 时，`ooa.installed_dts_xll` 经安装的 C 接口读取独立 XLL。覆盖逐帧静音、淡入、跨包及预卷后的 PCM 和错误诊断。
 - `-DOOA_EXPECT_DTS_LBR=ON` 让 `ooa.installed_dts_express` 用安装的 C11 头文件和库验证 ABI 1.24 的节目选择。用自写立体声与 5.1 逐样本核对分块读取、快照和预卷。`OFF` 验证能力查询与创建结果。
 - `-DOOA_EXPECT_DTS_ACE=ON` 或 `OFF` 让 `ooa.installed_dts_ace` 用安装的 ABI 1.23 头文件与库校验原生 ACE 的能力查询和读取器配置。此项独立于 DTS Core、DCA 与测试素材生成器。
+- ABI 1.61 起，`-DOOA_EXPECT_AC4_ASF=ON` 让 [`ooa.installed_ac4`](../ac4_host.c) 和 [`ooa.installed_ac4_python`](../ac4_host.py) 对照单声道和立体声 PCM、前瞻排空、重置与损坏帧诊断。同步在 `OOA_EXPECTED_FEATURES` 中追加 `ac4_asf`。`OFF` 验证能力关闭与创建结果。使用旧版 SDK 时省略此开关。
 - `-DOOA_ADM_FIXTURE_DIR=/path/to/fixtures` 指定 `ooa_adm_c_api_fixture DIR` 写入的目录，验证 Python 的 ADM 读取。
 
 ADM 与 IAMF/OAR 的 C 接口分别由相应的纯 C 工程验收。[ADM/BW64](../installed_adm_c/README.md) · [IAMF/OAR](../installed_iamf_c/README.md)

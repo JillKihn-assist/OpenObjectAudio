@@ -74,16 +74,44 @@ def ace_enabled(metadata: dict) -> bool | None:
     pdf = materials.get("etsi-dts-ace")
     if not pdf or dependencies.get("dts-ace", {}).get("pdf_sha256") != pdf:
         raise BuildError("DTS ACE table receipt differs from the SDK materials")
+    check_kissfft(metadata)
+    return True
+
+
+def check_kissfft(metadata: dict) -> None:
+    dependencies, materials = metadata["dependencies"], metadata["materials"]
     fft = set(dependencies).intersection({"kissfft", "qmf-kissfft"})
     if len(fft) != 1:
-        raise BuildError("expected one KISS FFT receipt for DTS ACE")
+        raise BuildError("expected one KISS FFT receipt")
     key = fft.pop()
     if "kissfft" not in materials or dependencies[key].get("archive_sha256") != materials["kissfft"]:
         raise BuildError("KISS FFT receipt differs from the SDK materials")
     for name in ("COPYING", "BSD-3-Clause"):
         if f"share/OpenObjectAudio/licenses/{key}/{name}" not in metadata["licenses"]:
             raise BuildError(f"missing KISS FFT license file {name}")
-    return True
+
+
+def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
+    enabled = "ac4_asf" in metadata["features"]
+    abi = metadata["abi"]
+    if (abi["major"], abi["minor"]) < (1, 61):
+        if enabled:
+            raise BuildError("AC-4 ASF requires ABI 1.61 or later")
+        return
+    materials, dependencies = metadata["materials"], metadata["dependencies"]
+    if enabled != ("etsi-ac4-asf" in materials) or enabled != ("ac4-asf" in dependencies):
+        raise BuildError("AC-4 ASF capability, material and table receipt disagree")
+    if not enabled:
+        return
+    receipt = dependencies["ac4-asf"]
+    if receipt["archive_sha256"] != materials["etsi-ac4-asf"]:
+        raise BuildError("AC-4 ASF table receipt differs from the SDK materials")
+    # The ZIP, its C source and the generated table stay on the build machine.
+    local = {receipt["archive_sha256"], receipt["member_sha256"], receipt["output_sha256"]["ooa_ac4_asf.hpp"]}
+    for path, digest in files.items():
+        if digest in local:
+            raise BuildError(f"AC-4 ASF build material in SDK: {path}")
+    check_kissfft(metadata)
 
 
 def forbidden_roots(labelled: dict[str, list[str]]) -> list[tuple[str, bytes]]:
@@ -324,6 +352,7 @@ def package(args) -> int:
         # directory of the build machine; nothing reads them to find files.
         "build_paths_in_binaries": binary_leaks,
     }
+    check_ac4_asf(metadata, listing["files"])
     extras = {METADATA: (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()}
     archive_name = stem + FORMATS[args.format]
     extras[README] = readme(metadata, archive_name).encode()
@@ -550,6 +579,7 @@ def verify(args) -> int:
     manifest = json.loads((root / "share/OpenObjectAudio/licenses/manifest.json").read_text())
     if manifest != metadata["dependencies"]:
         raise BuildError(f"dependency manifest differs from {METADATA}")
+    check_ac4_asf(metadata, present["files"])
     ace = ace_enabled(metadata)
     library_sha = manifest["OpenObjectAudio"]["sha256"]
     if header_abi(root / "include/ooa/ooa.h") != metadata["abi"]:

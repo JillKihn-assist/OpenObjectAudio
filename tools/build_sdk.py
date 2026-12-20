@@ -695,19 +695,19 @@ def run(command: list[str], log, **kwargs) -> None:
         raise BuildError(f"command failed with exit {call.returncode}: {' '.join(map(str, command))}")
 
 
-def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False):
+def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=False):
     pins, parts = material_pins(), components()
 
-    def pdf_material(name, source):
-        dts = load_json(source)
+    def etsi_material(name, source, digest):
+        pin = load_json(source)
         pins[name] = material_row(name, {
-            "project": dts["standard"], "archive_url": dts["source_url"],
-            "archive_sha256": dts["pdf_sha256"], "license": dts["notice"]})
-        return dts
+            "project": pin["standard"], "archive_url": pin["source_url"],
+            "archive_sha256": pin[digest], "license": pin["notice"]})
+        return pin
 
     if with_dts_core:
         source = "third_party/etsi/dts-pinned.json"
-        dts = pdf_material("etsi-dts", source)
+        dts = etsi_material("etsi-dts", source, "pdf_sha256")
         inputs = ["etsi-dts"]
         step = ["{python}", "-B", "tools/extract_dts_tables.py", "{etsi-dts}", "{prefix}"]
         if with_dts_vq:
@@ -722,24 +722,36 @@ def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False):
                                variant_sensitive=False, cmake="OOA_DTS_CORE_TABLES_DIR"))
     if with_dts_ace:
         source = "third_party/etsi/dts-ace-pinned.json"
-        pdf_material("etsi-dts-ace", source)
+        etsi_material("etsi-dts-ace", source, "pdf_sha256")
         parts.append(Component("etsi-dts-ace-tables", ["etsi-dts-ace"],
                                [source, "tools/extract_dts_ace.py", "tools/extract_etsi_tables.py"],
                                [["{python}", "-B", "tools/extract_dts_ace.py", "{etsi-dts-ace}", "{prefix}"]],
                                variant_sensitive=False, cmake="OOA_DTS_ACE_TABLES_DIR"))
+    if with_ac4_asf:
+        source = "third_party/etsi/ac4-asf-pinned.json"
+        etsi_material("etsi-ac4-asf", source, "archive_sha256")
+        parts.append(Component("etsi-ac4-asf-tables", ["etsi-ac4-asf"],
+                               [source, "tools/extract_ac4_asf.py", "tools/extract_etsi_tables.py"],
+                               [["{python}", "-B", "tools/extract_ac4_asf.py", "{etsi-ac4-asf}", "{prefix}"]],
+                               variant_sensitive=False, cmake="OOA_AC4_ASF_TABLES_DIR"))
     return pins, parts
 
 
-def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, every: list[Component]):
+def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, every: list[Component],
+                      with_ac4_asf: bool = False):
     """The components whose prefixes a configuration passes to CMake (None: all), and
     those it builds, dependencies included."""
     passed = CONFIG_COMPONENTS[config]
-    if with_dts_core and passed is not None:
-        passed = (*passed, "etsi-dts-tables")
-    if with_dts_ace and passed is not None:
-        passed = (*passed, "kissfft", "etsi-dts-ace-tables")
     if passed is None:
         return None, every
+    if with_dts_core:
+        passed = (*passed, "etsi-dts-tables")
+    if (with_dts_ace or with_ac4_asf) and "kissfft" not in passed:
+        passed = (*passed, "kissfft")
+    if with_dts_ace:
+        passed = (*passed, "etsi-dts-ace-tables")
+    if with_ac4_asf:
+        passed = (*passed, "etsi-ac4-asf-tables")
     wanted = set(passed)
     wanted |= {d for c in every if c.name in wanted for d in c.depends}
     return passed, [c for c in every if c.name in wanted]
@@ -759,7 +771,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
 
 
 def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: dict) -> int:
-    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace)
+    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf)
     report.update({"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
                     "source": str(ROOT), "revision": source_revision(),
                     "paths": {"cache": str(cache_root), "build": str(build_dir), "install": str(final),
@@ -773,8 +785,11 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     name = f"{args.config}-{args.variant}"
     install_root = final.parent
     build_type = "Debug" if args.variant == "sanitize" else "Release"
-    joc_signal = "joc" in CONFIG_FEATURES[args.config]
-    passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every)
+    features = list(CONFIG_FEATURES[args.config])
+    if args.with_ac4_asf:
+        features.append("ac4_asf")
+    joc_signal = "joc" in features
+    passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every, args.with_ac4_asf)
     needed = sorted({material for component in selected for material in component.materials})
     archives = scan_materials([d.resolve() for d in args.materials], pins) if needed else {}
     missing = [pins[material] for material in needed if material not in archives]
@@ -831,6 +846,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
                  f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
     configure += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]
     configure.append(f"-DOOA_ETSI_ISF_ARCHIVE={archives.get('etsi-isf', '')}")
+    configure.append(f"-DOOA_AC4_ASF_ARCHIVE={archives.get('etsi-ac4-asf', '')}")
     report["cmake_configure"] = configure
     (build_dir / TREE_RECORD).unlink(missing_ok=True)
     run(configure, log, env=env)
@@ -893,9 +909,10 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
         if adm_c_writer:
             fixtures.mkdir(parents=True)
             run([str(adm_c_writer), str(fixtures)], log, env=env)
-        features = f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config])}"
-        consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", features,
-                f"-DOOA_EXPECT_ADM_GZIP={'ON' if 'adm_read' in CONFIG_FEATURES[args.config] else 'OFF'}",
+        expected = f"-DOOA_EXPECTED_FEATURES={';'.join(features)}"
+        consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", expected,
+                f"-DOOA_EXPECT_ADM_GZIP={'ON' if 'adm_read' in features else 'OFF'}",
+                f"-DOOA_EXPECT_AC4_ASF={'ON' if args.with_ac4_asf else 'OFF'}",
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",
                 f"-DOOA_EXPECT_DTS_ACE={'ON' if args.with_dts_ace else 'OFF'}",
                 f"-DOOA_EXPECT_DTS_NATIVE={'ON' if args.with_dts_core else 'OFF'}",
@@ -903,7 +920,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
                 f"-DOOA_EXPECT_DTS_HRA={'ON' if args.with_dts_vq else 'OFF'}",
                 f"-DOOA_ADM_FIXTURE_DIR={fixtures if adm_c_writer else ''}")
         # The C hosts shipped with ABI 1.4, with the inputs they were written for.
-        consume("tests/abi/1.4/clients", scratch[6], "OpenObjectAudio", features)
+        consume("tests/abi/1.4/clients", scratch[6], "OpenObjectAudio", expected)
         adm_writer = built_program(build_dir, "ooa_adm_reader_tests", build_type)
         if adm_writer and "OpenObjectAudioAdm" in package_dirs:
             run([str(adm_writer), "--write-fixtures", str(scratch[2])], log, env=env)
@@ -940,7 +957,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     report["install"] = str(final)
     # What the tests ran against, so a package can tell whether the SDK changed since.
     report["installed"] = tree_listing(final)
-    report["features"] = list(CONFIG_FEATURES[args.config])
+    report["features"] = features
     report["installed_consumers"] = consumers
     report["status"] = "ok"
     write_report(build_dir, report, log)
@@ -955,7 +972,7 @@ def write_report(build_dir: Path, report: dict, log) -> None:
 
 
 def materials(args) -> int:
-    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace)
+    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf)
     directories = [d.resolve() for d in args.check] if args.check else []
     present = scan_materials(directories, pins) if args.check else {}
     absent = [name for name in pins if name not in present]
@@ -1049,9 +1066,12 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--with-dts-ace", action="store_true",
                              help="enable experimental ACE in libooa and ooa_streams using KISS FFT "
                                   "and a local ETSI TS 103 491 V1.2.1 PDF")
+        command.add_argument("--with-ac4-asf", action="store_true",
+                             help="enable mono/stereo AC-4 ASF in libooa and ooa_streams using KISS FFT "
+                                  "and the local ETSI TS 103 190-1 V1.4.1 ZIP")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
-                     help="directory of local materials (repeatable), optional only for core with no --with-dts-* options")
+                     help="directory of local materials (repeatable), optional only for core with no --with-* options")
     sdk.add_argument("--cache", type=Path, required=True, help="reusable dependency prefixes")
     sdk.add_argument("--build", type=Path, required=True, help="OOA build trees, one per configuration")
     sdk.add_argument("--install", type=Path, required=True, help="installed SDKs, one per configuration")
@@ -1081,7 +1101,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    if (args.config != "core" or args.with_dts_core or args.with_dts_ace) and not args.materials:
+    if (args.config != "core" or args.with_dts_core or args.with_dts_ace or args.with_ac4_asf) and not args.materials:
         parser.error(f"--config {args.config} needs --materials")
     if args.config != "core" and args.variant == "sanitize" and os.name == "nt":
         # The sanitizer flags of the dependency recipes are GCC/Clang options.
