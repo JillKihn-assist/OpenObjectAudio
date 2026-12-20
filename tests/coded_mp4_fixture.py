@@ -25,14 +25,23 @@ MATRIX = words(65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30)
 
 
 def movie(frames, deltas, codec, boxes, *, scale, sync=None, start=None,
-          offset_delta=0, external=False, compact=False, channels=0):
+          offset_delta=0, external=False, compact=False, channels=0,
+          edits=None, movie_scale=None, edit_version=0):
     """An unrelated track precedes the selected track. start selects fragmented storage."""
     if sync is None:
         sync = [True] * len(frames)
     duration = sum(deltas)
-    mvhd = full(b'mvhd', words(0, 0, scale, duration, 65536, 1 << 24) + bytes(8)
+    # The default edit omits the first sample from playback, but inspection
+    # and coded-order export should still include it.
+    if edits is None:
+        edits = [] if len(frames) < 2 else [(duration - deltas[0], deltas[0])]
+    clock = scale if movie_scale is None else movie_scale
+    length = sum(d for d, _ in edits) if edits else duration * clock // scale
+    if length > 0xffffffff:
+        length = 0xffffffff  # Unknown movie duration.
+    mvhd = full(b'mvhd', words(0, 0, clock, length, 65536, 1 << 24) + bytes(8)
                 + MATRIX + bytes(24) + words(8))
-    tkhd = full(b'tkhd', words(0, 0, 7, 0, duration) + bytes(12) + words(1 << 24)
+    tkhd = full(b'tkhd', words(0, 0, 7, 0, length) + bytes(12) + words(1 << 24)
                 + MATRIX + bytes(8), 7)
     mdhd = full(b'mdhd', words(0, 0, scale, duration, 0x55c40000))
     hdlr = full(b'hdlr', words(0) + b'soun' + bytes(13))
@@ -62,9 +71,12 @@ def movie(frames, deltas, codec, boxes, *, scale, sync=None, start=None,
         table += empty
         mvex = box(b'mvex', full(b'trex', words(1, 1, 1, 4, 0)) + full(b'trex', words(7, 1, 0, 0, 0)))
     minf = box(b'minf', info + box(b'stbl', table))
-    # An edit omits the first sample from playback, while coded order includes it.
-    edits = b'' if len(frames) < 2 else box(b'edts', full(b'elst', words(1, duration - deltas[0], deltas[0], 65536)))
-    track = box(b'trak', tkhd + edits + box(b'mdia', mdhd + hdlr + minf))
+    mapping = b''
+    if edits:
+        fmt = '>QqI' if edit_version else '>IiI'
+        rows = b''.join(pack(fmt, d, t, 65536) for d, t in edits)
+        mapping = box(b'edts', full(b'elst', words(len(edits)) + rows, edit_version << 24))
+    track = box(b'trak', tkhd + mapping + box(b'mdia', mdhd + hdlr + minf))
     pcm = full(b'stsd', words(1) + box(b'ipcm', audio + full(b'pcmC', b'\x01\x10')))
     pcm_header = full(b'tkhd', words(0, 0, 1, 0, 0) + bytes(16) + MATRIX + bytes(8))
     pcm_media = full(b'mdhd', words(0, 0, 48000, 0, 0x55c40000)) + hdlr

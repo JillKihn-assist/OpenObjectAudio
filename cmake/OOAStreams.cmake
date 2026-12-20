@@ -332,6 +332,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/ac4_switch_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_rate_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_rate_cli.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.ac4_movie_cli COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_movie_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_metadata_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_metadata_cli.py" $<TARGET_FILE:ooa_streams>)
         if(OOA_AC4_ASF_ARCHIVE)

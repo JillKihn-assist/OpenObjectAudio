@@ -2,9 +2,14 @@
 #pragma once
 
 #include <ooa/ac4_probe.hpp>
+#include <ooa/bit_reader.hpp>
 #include <array>
 
 namespace ooa::ac4 {
+
+// The raw frame prefix through b_iframe_global fits in three bytes,
+// including the longest wait_frames branch.
+[[nodiscard]] std::string_view read_timing(BitReader& bits, Ac4Frame& frame) noexcept;
 
 // TS 103 190-1 Tables 83 and 84, base-rate transform before resampling.
 inline constexpr std::array<unsigned, 14> frame_lengths{

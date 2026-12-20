@@ -2,6 +2,7 @@
 #include <ooa/ac4_probe.hpp>
 
 #include "fields.hpp"
+#include "frame_clock.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,8 +33,10 @@ constexpr std::array<Rate, 14> rates_48k{{
     {50, 1}, {60000, 1001}, {60, 1}, {100, 1}, {120000, 1001}, {120, 1}, {375, 16}
 }};
 
+} // namespace
+
 // TS 103 190-1 §4.2.3.1 and TS 103 190-2 §6.2.1.1 share this prefix.
-std::string_view read_toc_prefix(BitReader& bits, Ac4Frame& frame) noexcept {
+std::string_view ac4::read_timing(BitReader& bits, Ac4Frame& frame) noexcept {
     std::uint64_t version{}, sequence{}, has_wait{}, wait{};
     if (!bits.read(2, version)) return "truncated AC-4 version";
     if (version == 3) return "unsupported AC-4 bitstream version";
@@ -44,8 +47,8 @@ std::string_view read_toc_prefix(BitReader& bits, Ac4Frame& frame) noexcept {
     if (sequence > 1020) return "invalid AC-4 sequence counter";
     frame.sequence_counter = static_cast<unsigned>(sequence);
 
-    std::uint64_t fs{}, index{}, iframe{}, single{};
-    if (!bits.read(1, fs) || !bits.read(4, index) || !bits.read(1, iframe) || !bits.read(1, single))
+    std::uint64_t fs{}, index{}, iframe{};
+    if (!bits.read(1, fs) || !bits.read(4, index) || !bits.read(1, iframe))
         return "truncated AC-4 frame information";
     if (index >= rates_48k.size() || (!fs && index != 13))
         return "reserved AC-4 frame rate";
@@ -56,6 +59,14 @@ std::string_view read_toc_prefix(BitReader& bits, Ac4Frame& frame) noexcept {
     frame.frame_rate_den = rate.den;
     frame.iframe_global = iframe != 0;
 
+    return {};
+}
+
+namespace {
+std::string_view read_toc_prefix(BitReader& bits, Ac4Frame& frame) noexcept {
+    if (const auto error = ac4::read_timing(bits, frame); !error.empty()) return error;
+    std::uint64_t single{};
+    if (!bits.read(1, single)) return "truncated AC-4 frame information";
     if (single) {
         frame.presentations = 1;
     } else {
@@ -75,7 +86,7 @@ std::string_view read_toc_prefix(BitReader& bits, Ac4Frame& frame) noexcept {
     // Even the short config-6 branch needs 5 config/version bits, 2 count
     // bits and a 10-bit emdf_info. The smallest substream index table is
     // 3 bits. Version 2 also carries b_program_id before the presentations.
-    const auto minimum = 17ULL * frame.presentations + 3 + (version == 2) + 8ULL * frame.payload_base;
+    const auto minimum = 17ULL * frame.presentations + 3 + (frame.bitstream_version == 2) + 8ULL * frame.payload_base;
     if (minimum > bits.remaining_bits()) return "AC-4 TOC declarations exceed frame size";
     return {};
 }

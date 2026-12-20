@@ -77,16 +77,25 @@ TOC 前缀止于 `payload_base`，语法见 [TS 103 190-1 §4.2.3.1](https://www
 
 [离线测试](../../tests/ac4_probe_tests.cpp)使用自写单声道同步帧和目录向量，CRC 期望值由多项式长除法独立计算。目录向量以标记字节核对子流位置，覆盖共享组、内联组、分片、倍帧率、扩展长度和截断边界。该模块仅使用 OOA 的 `BitReader` 和 C++20 标准库。
 
-## 单声道与立体声 ASF 解码
+## SIMPLE/ASF 解码
 
-`ooa_streams decode ac4-asf` 解码一个 Part 1 SIMPLE/ASF 音频子流。参见[本地码表构建说明](../../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。[C ABI 1.61](../HOST_API.md#ac-4-的-c-接口)、[Python](../PYTHON.md) 和码流工具共用同一解码器。
+`ooa_streams decode ac4-asf` 解码一个 Part 1 SIMPLE/ASF 音频子流。参见[本地码表构建说明](../../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。[C 接口](../HOST_API.md#ac-4-的-c-接口)、[Python](../PYTHON.md) 和码流工具共用同一解码器。
 
 ```sh
 ooa_streams decode ac4-asf track.ac4 output.f32le
-ooa_streams decode ac4-asf movie.mp4 output.f32le --coded-stream 1 --preroll 1
+ooa_streams decode ac4-asf movie.mp4 output.f32le --coded-stream 1 --timeline movie
 ```
 
-输出文件须为新路径，内容是无文件头的小端 float32。单声道为中置 C，双声道按 L、R 顺序逐采样交错。JSON 汇总给出 `profile`、`sample_rate`、`frame_rate_index`、`channels` 及声道身份。`frames` 按每声道的采样点数计，`access_units` 按写出的访问单元数计，两者均扣除预卷。
+输出文件须为新路径，内容是无文件头的小端 float32。每帧按下表顺序逐采样交错。JSON 汇总给出 `profile`、`sample_rate`、`frame_rate_index`、`channels` 及声道身份。`frames` 按每声道的采样点数计，`access_units` 按参与输出的源访问单元数计。按[电影时间轴](ac4-mp4.md#按电影时间轴导出)导出时，重复引用只计一次。
+
+| 布局 | PCM 顺序 | 文件工具的 `profile` |
+| --- | --- | --- |
+| 单声道 | C | `ac4_mono_asf` |
+| 立体声 | L、R | `ac4_stereo_asf` |
+| 5.0 | L、R、C、Ls、Rs | `ac4_surround_asf` |
+| 5.1 | L、R、C、Ls、Rs、LFE | `ac4_surround_asf` |
+
+文件工具按源布局导出。ABI 1.62 的 C 宿主通过 `OOA_AC4_ASF_MULTICHANNEL` 请求多声道，Python 使用 `ac4_reader(multichannel=True)`。默认读取器保持 ABI 1.61 的单声道和立体声范围。
 
 ### 声道与频谱
 
@@ -102,6 +111,21 @@ ooa_streams decode ac4-asf movie.mp4 output.f32le --coded-stream 1 --preroll 1
 | 3 | 每两个频带共享 SAP 系数。对启用的频带，记两路频谱为 M、D，增益为 g，左声道为 (1+g)M+D，右声道为 (1−g)M−D |
 
 稀疏 SAP 在跳过频带对后，将下一频带对的预测起点置零。[V1.2.1 §5.3.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.02.01_60/ts_10319001v010201p.pdf#page=167)明确给出此赋值。[V1.4.1 §5.3.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=174)的伪码省略了这一步。
+
+### 5.0 与 5.1
+
+[`5_X_channel_element`](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=38) 的 SIMPLE 模式按 [§5.3.3–5.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=175) 恢复实际声道。5.1 的 LFE 最先编码，独立采用整帧变换，在 PCM 中排列于最后一路。其余五路按下表处理。
+
+| 编码配置 | 频谱轨重构 |
+| --- | --- |
+| 0 | 前后各一对或左右各一对，另加中置。每对可独立分窗或共享频带 |
+| 1 | 三路前方联合矩阵和一对环绕 |
+| 2 | 四路前后联合矩阵和独立中置 |
+| 3 | 五路联合矩阵 |
+
+三路前方矩阵有 12 种选择。解码先恢复量化谱线，再按发送次序逐级应用 M/S 或 SAP。各声道独立保留重叠历史，按同一采样时钟交付。[表 86 和表 88](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=76)将 `md_compat=0` 限于两声道。3.0 频谱仅用于对白增强或音乐和效果配对白，独立主节目入口会拒绝 3.0。
+
+[频谱测试](../../tests/ac4_asf_tests.cpp)逐项核对矩阵和频带。[端到端测试](../../tests/ac4_surround_cli.py)给各声道不同谱线，验证独立窗切换、重叠、重采样和 LFE 顺序。[宿主测试](../../tests/ac4_surround_host.py)核对同步帧分块、逐 AU 输入与多声道选项。
 
 ### 频谱噪声填充
 
@@ -146,10 +170,12 @@ OOA 按表 42 和 §4.3.6.6.1 将存在位置 1 解释为启用。每条频谱�
 
 [元数据读取器](../../src/ac4/asf_metadata.cpp)按[表 66–79](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=61)分别限定工具区和每个增益集的长度。按表 74 的剩余位数公式，增益集长度包括两位版本号。读取器按模式和帧长核对增益码字，按声道配置和处理方式检查对白增强码字。独立帧建立新配置，后续依赖帧可沿用先前的配置。内嵌 EMDF 按[表 18](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=34)读取标识、配置、字节长度和终止标记。
 
+5.0 和 5.1 均读取下混参数、活动声道和对白配置，依赖帧沿用已声明的工具配置。[§5.7.9.3.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=257)按五声道元素定义三组增益。第一组为 L、R 和可选 LFE，其余两组为 C 与 Ls、Rs。读取器依此核对单频带、双频带和四频带增益集的长度，输出保持增益处理前的数值。
+
 ### 处理边界
 
-- 支持 AC40、带 CRC 的 AC41 同步帧及[普通和分片 MP4](ac4-mp4.md)。容器模式按编码顺序解码，保留编辑列表以外的样本，要求所选片段解码时间连续。单个输出文件保持采样率、帧率索引和声道布局固定。
+- 支持 AC40、带 CRC 的 AC41 同步帧及[普通和分片 MP4](ac4-mp4.md)。容器模式要求所选片段解码时间连续。默认导出全部编码样本，`--timeline movie` 应用编辑列表。单个输出文件保持采样率、帧率索引和声道布局固定。
 - 工具数据用于检查结构和统计输入。输出保持 IMDCT 级的数值尺度，播放前应核对电平。响度增益、动态范围处理、对白增强、控制延迟补偿及 EMDF 载荷语义另行验收。
-- SSF、A-SPX、高采样率扩展、QMF、多子流混音与对象渲染超出当前范围。
+- 7.X、SSF、A-SPX、A-CPL、高采样率扩展、QMF、多子流混音与对象渲染超出当前范围。
 
 [单声道](../../tests/ac4_mono_cli.py)和[立体声](../../tests/ac4_stereo_cli.py)以自写正负谱线和独立余弦和逐点核对合成结果。[时钟测试](../../tests/ac4_rate_cli.py)另用全流直接卷积在各区间边界和内部取样，覆盖普通和分片 MP4、回绕、拼接和预卷。[滤波器测试](../../tests/ac4_resampler_tests.cpp)核对通带、混叠、冲激位置与声道隔离。商业节目和独立成品解码器对照待补。
