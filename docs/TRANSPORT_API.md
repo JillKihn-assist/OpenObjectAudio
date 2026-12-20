@@ -190,3 +190,23 @@ build/ooa_streams pack dts-hd-2ch express.mp4 express.iec --coded-stream 1
 - TrueHD 使用 [FBA 的 input_timing](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=20)，按 16 位模时钟定位 AU，允许跨过中间标记和周期边界。时间重叠或空周期返回错误。`finish` 排出最后一个周期。[IEC 61937-9](https://preview.sist.si/sist-preview/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)
 
 [`ooa_hdmi`](formats/hdmi.md) 提供跨平台的载波校验与 Windows 描述符生成。显式运行 `--check` 时，macOS 比对 Core Audio 的物理和虚拟格式，Windows 查询 WASAPI 独占格式支持。报告的 `passthrough` 始终为 `untested`。时钟和接收端解码由宿主在已确认的压缩路径上另行验收。
+
+## 离线封装与解包互通
+
+[`verify_transport_interop.py`](../tools/verify_transport_interop.py) 使用仓库自写合成信号和单独安装的 FFmpeg 9.1。FFmpeg 需提供 `lavfi` 输入、`ac3`、`eac3`、`dca`、`truehd` 编码器及 `spdif` 复用和解复用功能。脚本为 `ooa_streams pack` 指定 `--chunk-frames 257`，从队列分块读取载波。以下命令适用于单配置构建。
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON -DOOA_BUILD_STREAMS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target ooa_streams ooa_dts_host_fixture
+python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_host_fixture --ffmpeg ffmpeg
+```
+
+| 路径 | 验证内容 | FFmpeg 9.1 对照结果 |
+| --- | --- | --- |
+| AC-3、E-AC-3、DTS Core I 至 III | 覆盖 32、44.1、48 kHz，E-AC-3 短帧与 JOC。OOA 接收 DTS 的 14/16 位大小端变体及跨子流、分片输入。FFmpeg 封装预先选定的原始 Core 帧，并独立解包 OOA 输出。 | 26 组共 2,136,064 个载波字节逐字节相同。解包得到的 647,340 个压缩字节与原帧相同。 |
+| 带独立 Core 的 DTS-HD Type IV | 同一条流内切换周期。八通道覆盖 512、1,024 刻度，双通道另覆盖 2,048、4,096 刻度。 | 两条流共 786,432 个载波字节相同。 |
+| TrueHD MAT 1.0 | 六种源采样率及一条含 OAMD 的四子流输入，均跨越 16 位时钟回绕。末周期分别覆盖 1、12、13、23、24 个 AU。 | 7 条流共 464 个周期、28,508,160 个载波字节相同。 |
+
+TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期，脚本仅在参考输入末尾追加下一周期的首个 AU，保留它在合成流中的原始 `input_timing`。比较范围止于该 AU 所属周期之前，包含 OOA 末周期的全部标记和填充。
+
+本次 FFmpeg 9.1 的 `spdif` 解复用器仅用于表中第一行。Type IV 和 MAT 的结果限于封装对照。独立 ExSS、DTS-UHD 多突发、接收机解码与硬件时序仍需各自的外部验证。
