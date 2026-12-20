@@ -109,7 +109,7 @@ class BindingView(C.Structure):
         ("pack_instance", U64), ("slot", U64), ("physical_track_known", U32), ("physical_track", U32),
         ("chna_row_known", U32), ("chna_row", U32), ("transport_id", C.c_char_p), ("transport_track", U32),
         ("matrix_channel_id", C.c_char_p), ("matrix_term_count", U64), ("matrix_block_count", U64),
-        ("matrix_encode_pack_id", C.c_char_p)]
+        ("matrix_encode_pack_id", C.c_char_p), ("matrix_bus_count", U64)]
 
 
 class MatrixEncoding(C.Structure):
@@ -124,7 +124,12 @@ class MatrixTermView(C.Structure):
         ("channel_id", C.c_char_p), ("uid", C.c_char_p), ("transport_id", C.c_char_p),
         ("physical_track_known", U32), ("physical_track", U32), ("chna_row_known", U32), ("chna_row", U32),
         ("transport_track", U32), ("gain", F64), ("delay_samples", U64),
-        ("coefficient_gain", F64), ("start_coefficient_gain", F64), ("encoding", MatrixEncoding)]
+        ("coefficient_gain", F64), ("start_coefficient_gain", F64), ("encoding", MatrixEncoding),
+        ("bus_index_known", U32), ("bus_index", U64)]
+
+
+class MatrixBusView(C.Structure):
+    _fields_ = OUT_HEADER + [("channel_id", C.c_char_p), ("matrix_term_count", U64), ("matrix_block_count", U64)]
 
 
 class MatrixBlockView(C.Structure):
@@ -190,8 +195,10 @@ class AdmMatrixTerm:
 
     gain includes the block gain at the end of interpolation. ABI 1.55 also
     reports the input delay and the coefficient endpoints before block gain.
-    These three fields are None with ABI 1.54. For a raw Encode/Decode path,
-    delay_samples sums both stages and encoding holds their separate values.
+    These three fields are None with ABI 1.54. For a flattened Encode/Decode
+    path, delay_samples sums both stages and encoding holds their separate
+    values. A timed encoder supplies a zero-based bus_index into the binding's
+    matrix_buses. The term then describes the Decode stage alone.
     """
     channel_id: str
     track_uid: Optional[str]
@@ -204,6 +211,7 @@ class AdmMatrixTerm:
     coefficient_gain: Optional[float] = None
     start_coefficient_gain: Optional[float] = None
     encoding: Optional[AdmMatrixEncoding] = None
+    bus_index: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -223,6 +231,14 @@ class AdmMatrixBlock:
     interpolation_end_fraction: Fraction
     start_gain: float
     gain: float
+
+
+@dataclass(frozen=True)
+class AdmMatrixBus:
+    """An intermediate Encode channel with its own term and block indices (ABI 1.57)."""
+    channel_id: str
+    matrix_terms: Tuple[AdmMatrixTerm, ...]
+    matrix_blocks: Tuple[AdmMatrixBlock, ...]
 
 
 @dataclass(frozen=True)
@@ -248,6 +264,7 @@ class AdmBinding:
     matrix_terms: Tuple[AdmMatrixTerm, ...] = ()
     matrix_blocks: Tuple[AdmMatrixBlock, ...] = ()
     matrix_encode_pack_id: Optional[str] = None
+    matrix_buses: Tuple[AdmMatrixBus, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -632,13 +649,37 @@ def _matrix_term(term: MatrixTermView) -> AdmMatrixTerm:
         term.chna_row if term.chna_row_known else None, term.gain, _text(term.transport_id), term.transport_track or None,
         term.delay_samples if _has_field(term, "delay_samples") else None,
         term.coefficient_gain if _has_field(term, "coefficient_gain") else None,
-        term.start_coefficient_gain if _has_field(term, "start_coefficient_gain") else None, encoding)
+        term.start_coefficient_gain if _has_field(term, "start_coefficient_gain") else None, encoding,
+        term.bus_index if _has_field(term, "bus_index") and term.bus_index_known else None)
 
 
 def _copy_metadata(lib, handle) -> AdmMetadata:
     def check(operation, status):
         if status != OK:
             raise Error(operation, status)
+
+    def matrix_row(row, binding_index, bus_index=None):
+        if bus_index is None:
+            term_op, block_op = "adm_matrix_term", "adm_matrix_block"
+            indices = (binding_index,)
+        else:
+            term_op, block_op = "adm_matrix_bus_term", "adm_matrix_bus_block"
+            indices = (binding_index, bus_index)
+        terms, blocks = [], []
+        if _has_field(row, "matrix_term_count"):
+            for j in range(row.matrix_term_count):
+                term = sized(MatrixTermView)
+                check(term_op, lib.call(term_op, handle, *indices, j, C.addressof(term)))
+                terms.append(_matrix_term(term))
+        if _has_field(row, "matrix_block_count"):
+            for j in range(row.matrix_block_count):
+                block = sized(MatrixBlockView)
+                check(block_op, lib.call(block_op, handle, *indices, j, C.addressof(block)))
+                blocks.append(AdmMatrixBlock(
+                    block.first_term, block.term_count, block.begin_sample, block.end_sample,
+                    block.interpolation_end_sample, _fraction(block.begin_fraction), _fraction(block.end_fraction),
+                    _fraction(block.interpolation_end_fraction), block.start_gain, block.gain))
+        return tuple(terms), tuple(blocks)
 
     v = sized(MetadataView)
     check("adm_metadata_info", lib.call("adm_metadata_info", handle, C.addressof(v)))
@@ -661,21 +702,13 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
             path = sized(PathView)
             check("adm_binding_path", lib.call("adm_binding_path", handle, i, PACK_PATH, j, C.addressof(path)))
             packs.append(_text(path.id))
-        terms = []
-        if _has_field(b, "matrix_term_count"):
-            for j in range(b.matrix_term_count):
-                term = sized(MatrixTermView)
-                check("adm_matrix_term", lib.call("adm_matrix_term", handle, i, j, C.addressof(term)))
-                terms.append(_matrix_term(term))
-        blocks = []
-        if _has_field(b, "matrix_block_count"):
-            for j in range(b.matrix_block_count):
-                block = sized(MatrixBlockView)
-                check("adm_matrix_block", lib.call("adm_matrix_block", handle, i, j, C.addressof(block)))
-                blocks.append(AdmMatrixBlock(
-                    block.first_term, block.term_count, block.begin_sample, block.end_sample,
-                    block.interpolation_end_sample, _fraction(block.begin_fraction), _fraction(block.end_fraction),
-                    _fraction(block.interpolation_end_fraction), block.start_gain, block.gain))
+        terms, blocks = matrix_row(b, i)
+        buses = []
+        if _has_field(b, "matrix_bus_count"):
+            for j in range(b.matrix_bus_count):
+                bus = sized(MatrixBusView)
+                check("adm_matrix_bus", lib.call("adm_matrix_bus", handle, i, j, C.addressof(bus)))
+                buses.append(AdmMatrixBus(_text(bus.channel_id), *matrix_row(bus, i, j)))
         bindings.append(AdmBinding(b.element_id, b.signal_id, _text(b.content_id), b.content_occurrence,
                                    _text(b.channel_id), _text(b.uid), tuple(objects), tuple(packs), b.pack_instance,
                                    b.slot, b.physical_track if b.physical_track_known else None,
@@ -683,8 +716,9 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
                                    _text(b.transport_id) if _has_field(b, "transport_id") else None,
                                    (b.transport_track or None) if _has_field(b, "transport_track") else None,
                                    _text(b.matrix_channel_id) if _has_field(b, "matrix_channel_id") else None,
-                                   tuple(terms), tuple(blocks),
-                                   _text(b.matrix_encode_pack_id) if _has_field(b, "matrix_encode_pack_id") else None))
+                                   terms, blocks,
+                                   _text(b.matrix_encode_pack_id) if _has_field(b, "matrix_encode_pack_id") else None,
+                                   tuple(buses)))
     groups = []
     for i in range(v.complementary_group_count):
         g = sized(GroupView)

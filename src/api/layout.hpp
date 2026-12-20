@@ -202,7 +202,9 @@ OOA_LAYOUT(ooa_adm_direct_speaker_desc,
     OOA_FIELD_END(cartesian), OOA_FIELD_END(cartesian_reserved), OOA_FIELD_END(cartesian_position), OOA_FIELD_END(gain_ramp),
     OOA_FIELD_END(gain_ramp_reserved), OOA_FIELD_END(ramp_begin_sample), OOA_FIELD_END(ramp_end_sample),
     OOA_FIELD_END(ramp_begin_fraction), OOA_FIELD_END(ramp_end_fraction), OOA_FIELD_END(ramp_first_gain),
-    OOA_FIELD_END(screen_edge_horizontal), OOA_FIELD_END(screen_edge_vertical))
+    OOA_FIELD_END(screen_edge_horizontal), OOA_FIELD_END(screen_edge_vertical),
+    OOA_FIELD_END(x_min), OOA_FIELD_END(x_max), OOA_FIELD_END(y_min), OOA_FIELD_END(y_max),
+    OOA_FIELD_END(z_min), OOA_FIELD_END(z_max))
 OOA_LAYOUT(ooa_output_gain,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(full_band_channels), OOA_FIELD_END(gain))
 OOA_LAYOUT(ooa_frame_desc,
@@ -301,7 +303,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(adm_serial_reset), OOA_FIELD_END(adm_serial_metadata),
     OOA_FIELD_END(adm_serial_change), OOA_FIELD_END(adm_serial_chunk_element), OOA_FIELD_END(adm_file_transports),
     OOA_FIELD_END(adm_reader_open_multi), OOA_FIELD_END(adm_serial_read_multi), OOA_FIELD_END(adm_matrix_term),
-    OOA_FIELD_END(adm_matrix_block))
+    OOA_FIELD_END(adm_matrix_block), OOA_FIELD_END(adm_matrix_bus), OOA_FIELD_END(adm_matrix_bus_term),
+    OOA_FIELD_END(adm_matrix_bus_block))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))
@@ -451,14 +454,17 @@ OOA_LAYOUT(ooa_adm_binding_view,
     OOA_FIELD_END(slot), OOA_FIELD_END(physical_track_known), OOA_FIELD_END(physical_track),
     OOA_FIELD_END(chna_row_known), OOA_FIELD_END(chna_row), OOA_FIELD_END(transport_id), OOA_FIELD_END(transport_track),
     OOA_FIELD_END(matrix_channel_id), OOA_FIELD_END(matrix_term_count), OOA_FIELD_END(matrix_block_count),
-    OOA_FIELD_END(matrix_encode_pack_id))
+    OOA_FIELD_END(matrix_encode_pack_id), OOA_FIELD_END(matrix_bus_count))
 OOA_LAYOUT(ooa_adm_matrix_term_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(channel_id), OOA_FIELD_END(uid), OOA_FIELD_END(transport_id),
     OOA_FIELD_END(physical_track_known), OOA_FIELD_END(physical_track), OOA_FIELD_END(chna_row_known),
     OOA_FIELD_END(chna_row), OOA_FIELD_END(transport_track), OOA_FIELD_END(gain),
     OOA_FIELD_END(delay_samples), OOA_FIELD_END(coefficient_gain), OOA_FIELD_END(start_coefficient_gain),
-    OOA_FIELD_END(encoding))
+    OOA_FIELD_END(encoding), OOA_FIELD_END(bus_index_known), OOA_FIELD_END(bus_index))
+OOA_LAYOUT(ooa_adm_matrix_bus_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(channel_id), OOA_FIELD_END(matrix_term_count), OOA_FIELD_END(matrix_block_count))
 OOA_LAYOUT(ooa_adm_matrix_block_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(first_term), OOA_FIELD_END(term_count), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
@@ -477,7 +483,9 @@ OOA_LAYOUT(ooa_adm_direct_speaker_view,
     OOA_FIELD_END(cartesian), OOA_FIELD_END(cartesian_reserved), OOA_FIELD_END(cartesian_position), OOA_FIELD_END(gain_ramp),
     OOA_FIELD_END(gain_ramp_reserved), OOA_FIELD_END(ramp_begin_sample), OOA_FIELD_END(ramp_end_sample),
     OOA_FIELD_END(ramp_begin_fraction), OOA_FIELD_END(ramp_end_fraction), OOA_FIELD_END(ramp_first_gain),
-    OOA_FIELD_END(screen_edge_horizontal), OOA_FIELD_END(screen_edge_vertical))
+    OOA_FIELD_END(screen_edge_horizontal), OOA_FIELD_END(screen_edge_vertical),
+    OOA_FIELD_END(x_min), OOA_FIELD_END(x_max), OOA_FIELD_END(y_min), OOA_FIELD_END(y_max),
+    OOA_FIELD_END(z_min), OOA_FIELD_END(z_max))
 OOA_LAYOUT(ooa_iamf_catalogue_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(primary_profile), OOA_FIELD_END(additional_profile), OOA_FIELD_END(codec_count),

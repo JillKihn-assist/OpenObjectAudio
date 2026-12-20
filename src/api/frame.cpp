@@ -74,11 +74,15 @@ ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeak
         return OOA_INVALID_ARGUMENT;
     out.signal = SignalId(*input.signal_ids);
     out.position = {d.azimuth, d.elevation, d.distance};
+    if (d.cartesian && d.struct_size < OOA_END_FIELD(ooa_adm_direct_speaker_desc, cartesian_position))
+        return OOA_ABI_MISMATCH;
     if (d.cartesian)
         out.cartesian = CartesianPosition{d.cartesian_position.x, d.cartesian_position.y,
                                           d.cartesian_position.z};
     if (d.gain_ramp > 1 || d.gain_ramp_reserved)
         return OOA_INVALID_ARGUMENT;
+    if (d.gain_ramp && d.struct_size < OOA_END_FIELD(ooa_adm_direct_speaker_desc, ramp_first_gain))
+        return OOA_ABI_MISMATCH;
     if (auto st = edge_lock(d.screen_edge_horizontal, d.screen_edge_vertical, out.screen_edge_lock); st != OOA_OK)
         return st;
     if (d.gain_ramp)
@@ -91,6 +95,12 @@ ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeak
     out.elevation_max = bound(d.elevation_max);
     out.distance_min = bound(d.distance_min);
     out.distance_max = bound(d.distance_max);
+    out.x_min = bound(d.x_min);
+    out.x_max = bound(d.x_max);
+    out.y_min = bound(d.y_min);
+    out.y_max = bound(d.y_max);
+    out.z_min = bound(d.z_min);
+    out.z_max = bound(d.z_max);
     out.low_pass = bound(d.low_pass);
     out.high_pass = bound(d.high_pass);
     if (d.common_pack_id)
@@ -299,7 +309,7 @@ ooa_status point_geometry(const ooa_point_geometry* input, PointGeometry& out) {
     });
 }
 
-ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
+ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data, uint32_t flags) {
     if (!input.signal_count || !input.signal_ids)
         return OOA_INVALID_ARGUMENT;
     SceneElement el{ElementId(input.element_id)};
@@ -397,6 +407,8 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
         auto status = make_adm_direct_speaker(input, speaker);
         if (status != OOA_OK)
             return status;
+        if (speaker.requires_cartesian_routing() && !(flags & OOA_FRAME_ADM_CARTESIAN_DIRECT))
+            return OOA_INVALID_ARGUMENT;
         el.content = std::move(speaker);
     } else if (input.kind == OOA_HOA) {
         if (input.struct_size < OOA_END_FIELD(ooa_element_desc, hoa_normalization))
@@ -672,7 +684,8 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
             return status;
         if (d.required_flags & ~uint32_t(OOA_FRAME_GAIN_SMOOTHING | OOA_FRAME_OUTPUT_GAINS |
                                          OOA_FRAME_RESET_GAIN_HISTORY | OOA_FRAME_LAYOUT_MIXES |
-                                         OOA_FRAME_POINT_CONTROLS | OOA_FRAME_POINT_GEOMETRY | OOA_FRAME_HOA_NFC))
+                                         OOA_FRAME_POINT_CONTROLS | OOA_FRAME_POINT_GEOMETRY | OOA_FRAME_HOA_NFC |
+                                         OOA_FRAME_ADM_CARTESIAN_DIRECT))
             return OOA_UNSUPPORTED;
         std::vector<OutputGain> levels;
         if (d.required_flags & OOA_FRAME_OUTPUT_GAINS) {
@@ -737,7 +750,7 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
                     return OOA_INVALID_ARGUMENT;
                 resets.emplace(ElementId(el.element_id));
             }
-            return make_element(el, data);
+            return make_element(el, data, d.required_flags);
         });
         if (status != OOA_OK)
             return status;

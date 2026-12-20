@@ -624,6 +624,8 @@ ooa_status OOA_CALL adm_binding(const ooa_adm_metadata* metadata, uint64_t index
         return OOA_ABI_MISMATCH;
     if (!e.matrix_blocks.empty() && out && out->struct_size < OOA_END_FIELD(ooa_adm_binding_view, matrix_block_count))
         return OOA_ABI_MISMATCH;
+    if (!e.matrix_buses.empty() && out && out->struct_size < OOA_END_FIELD(ooa_adm_binding_view, matrix_bus_count))
+        return OOA_ABI_MISMATCH;
     ooa_adm_binding_view v{};
     v.element_id = static_cast<uint64_t>(e.element);
     v.signal_id = static_cast<uint64_t>(e.signal);
@@ -647,22 +649,32 @@ ooa_status OOA_CALL adm_binding(const ooa_adm_metadata* metadata, uint64_t index
     v.matrix_term_count = e.matrix_terms.size();
     v.matrix_block_count = e.matrix_blocks.size();
     v.matrix_encode_pack_id = text(e.matrix_encode_pack_id);
+    v.matrix_bus_count = e.matrix_buses.size();
     return output(out, v);
 #else
     return OOA_UNSUPPORTED;
 #endif
 }
 
-ooa_status OOA_CALL adm_matrix_term(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t index,
-                                    ooa_adm_matrix_term_view* out) noexcept {
 #ifdef OOA_HAVE_ADM
-    if (!metadata || binding >= metadata->data->elements.size()) return OOA_INVALID_ARGUMENT;
-    const auto& terms = metadata->data->elements[static_cast<size_t>(binding)].matrix_terms;
+namespace {
+const ooa::AdmMatrixBus* bus_at(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t index) noexcept {
+    if (!metadata || binding >= metadata->data->elements.size()) return nullptr;
+    const auto& buses = metadata->data->elements[static_cast<size_t>(binding)].matrix_buses;
+    return index < buses.size() ? &buses[static_cast<size_t>(index)] : nullptr;
+}
+
+ooa_status write_matrix_term(const std::vector<ooa::AdmMatrixTerm>& terms, uint64_t index,
+                             ooa_adm_matrix_term_view* out) noexcept {
     if (index >= terms.size()) return OOA_INVALID_ARGUMENT;
     const auto& t = terms[static_cast<size_t>(index)];
     if (t.delay_samples && out && out->struct_size < OOA_END_FIELD(ooa_adm_matrix_term_view, delay_samples))
         return OOA_ABI_MISMATCH;
+    if (t.bus_index && out && out->struct_size < OOA_END_FIELD(ooa_adm_matrix_term_view, bus_index))
+        return OOA_ABI_MISMATCH;
     ooa_adm_matrix_term_view v{};
+    v.bus_index_known = t.bus_index.has_value();
+    v.bus_index = t.bus_index.value_or(0);
     v.channel_id = t.channel_id.c_str();
     v.uid = text(t.uid);
     v.physical_track_known = t.physical_track.has_value();
@@ -682,16 +694,10 @@ ooa_status OOA_CALL adm_matrix_term(const ooa_adm_metadata* metadata, uint64_t b
                       src.decode_delay_samples};
     }
     return output(out, v);
-#else
-    return OOA_UNSUPPORTED;
-#endif
 }
 
-ooa_status OOA_CALL adm_matrix_block(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t index,
-                                     ooa_adm_matrix_block_view* out) noexcept {
-#ifdef OOA_HAVE_ADM
-    if (!metadata || binding >= metadata->data->elements.size()) return OOA_INVALID_ARGUMENT;
-    const auto& blocks = metadata->data->elements[static_cast<size_t>(binding)].matrix_blocks;
+ooa_status write_matrix_block(const std::vector<ooa::AdmMatrixBlock>& blocks, uint64_t index,
+                             ooa_adm_matrix_block_view* out) noexcept {
     if (index >= blocks.size()) return OOA_INVALID_ARGUMENT;
     const auto& b = blocks[static_cast<size_t>(index)];
     ooa_adm_matrix_block_view v{};
@@ -706,6 +712,63 @@ ooa_status OOA_CALL adm_matrix_block(const ooa_adm_metadata* metadata, uint64_t 
     v.start_gain = b.gain.first;
     v.gain = b.gain.last;
     return output(out, v);
+}
+
+} // namespace
+#endif
+
+ooa_status OOA_CALL adm_matrix_bus(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t index,
+                                   ooa_adm_matrix_bus_view* out) noexcept {
+#ifdef OOA_HAVE_ADM
+    const auto* bus = bus_at(metadata, binding, index);
+    if (!bus) return OOA_INVALID_ARGUMENT;
+    ooa_adm_matrix_bus_view v{};
+    v.channel_id = bus->channel_id.c_str();
+    v.matrix_term_count = bus->matrix_terms.size();
+    v.matrix_block_count = bus->matrix_blocks.size();
+    return output(out, v);
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL adm_matrix_term(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t index,
+                                     ooa_adm_matrix_term_view* out) noexcept {
+#ifdef OOA_HAVE_ADM
+    if (!metadata || binding >= metadata->data->elements.size()) return OOA_INVALID_ARGUMENT;
+    return write_matrix_term(metadata->data->elements[static_cast<size_t>(binding)].matrix_terms, index, out);
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL adm_matrix_bus_term(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t bus_index,
+                                         uint64_t index, ooa_adm_matrix_term_view* out) noexcept {
+#ifdef OOA_HAVE_ADM
+    const auto* bus = bus_at(metadata, binding, bus_index);
+    if (!bus) return OOA_INVALID_ARGUMENT;
+    return write_matrix_term(bus->matrix_terms, index, out);
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL adm_matrix_block(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t index,
+                                     ooa_adm_matrix_block_view* out) noexcept {
+#ifdef OOA_HAVE_ADM
+    if (!metadata || binding >= metadata->data->elements.size()) return OOA_INVALID_ARGUMENT;
+    return write_matrix_block(metadata->data->elements[static_cast<size_t>(binding)].matrix_blocks, index, out);
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL adm_matrix_bus_block(const ooa_adm_metadata* metadata, uint64_t binding, uint64_t bus_index,
+                                         uint64_t index, ooa_adm_matrix_block_view* out) noexcept {
+#ifdef OOA_HAVE_ADM
+    const auto* bus = bus_at(metadata, binding, bus_index);
+    if (!bus) return OOA_INVALID_ARGUMENT;
+    return write_matrix_block(bus->matrix_blocks, index, out);
 #else
     return OOA_UNSUPPORTED;
 #endif
@@ -765,6 +828,9 @@ ooa_status OOA_CALL adm_direct_speaker(const ooa_frame* frame, uint32_t index, o
     const bool locked = lock.horizontal != ooa::AdmScreenEdge::none || lock.vertical != ooa::AdmScreenEdge::none;
     if (locked && out && out->struct_size < OOA_END_FIELD(ooa_adm_direct_speaker_view, screen_edge_vertical))
         return OOA_ABI_MISMATCH;
+    if (direct.requires_cartesian_routing() && out &&
+        out->struct_size < OOA_END_FIELD(ooa_adm_direct_speaker_view, z_max))
+        return OOA_ABI_MISMATCH;
     ooa_adm_direct_speaker_view v{};
     v.signal_id = static_cast<uint64_t>(direct.signal);
     v.azimuth = direct.position.azimuth;
@@ -777,6 +843,12 @@ ooa_status OOA_CALL adm_direct_speaker(const ooa_frame* frame, uint32_t index, o
     v.elevation_max = optional_value(direct.elevation_max);
     v.distance_min = optional_value(direct.distance_min);
     v.distance_max = optional_value(direct.distance_max);
+    v.x_min = optional_value(direct.x_min);
+    v.x_max = optional_value(direct.x_max);
+    v.y_min = optional_value(direct.y_min);
+    v.y_max = optional_value(direct.y_max);
+    v.z_min = optional_value(direct.z_min);
+    v.z_max = optional_value(direct.z_max);
     v.low_pass = optional_value(direct.low_pass);
     v.high_pass = optional_value(direct.high_pass);
     v.common_pack_id = text(direct.common_pack_id);

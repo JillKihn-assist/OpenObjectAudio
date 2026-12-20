@@ -174,17 +174,22 @@ class OptionalDouble(C.Structure):
     _fields_ = [("present", U32), ("value", F64)]
 
 
+CARTESIAN_BOUNDS = ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
+DIRECT_SPEAKER_FIELDS = [
+    ("azimuth", F64), ("elevation", F64), ("distance", F64), ("gain", F64),
+    ("azimuth_min", OptionalDouble), ("azimuth_max", OptionalDouble), ("elevation_min", OptionalDouble),
+    ("elevation_max", OptionalDouble), ("distance_min", OptionalDouble), ("distance_max", OptionalDouble),
+    ("low_pass", OptionalDouble), ("high_pass", OptionalDouble), ("common_pack_id", C.c_char_p),
+    ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64),
+    ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3),
+    ("gain_ramp", U32), ("gain_ramp_reserved", U32), ("ramp_begin_sample", I64), ("ramp_end_sample", I64),
+    ("ramp_begin_fraction", FractionStruct), ("ramp_end_fraction", FractionStruct), ("ramp_first_gain", F64),
+    ("screen_edge_horizontal", U32), ("screen_edge_vertical", U32)
+] + [(name, OptionalDouble) for name in CARTESIAN_BOUNDS]
+
+
 class AdmDirectSpeakerView(C.Structure):
-    _fields_ = OUT_HEADER + [
-        ("signal_id", U64), ("azimuth", F64), ("elevation", F64), ("distance", F64), ("gain", F64),
-        ("azimuth_min", OptionalDouble), ("azimuth_max", OptionalDouble), ("elevation_min", OptionalDouble),
-        ("elevation_max", OptionalDouble), ("distance_min", OptionalDouble), ("distance_max", OptionalDouble),
-        ("low_pass", OptionalDouble), ("high_pass", OptionalDouble), ("common_pack_id", C.c_char_p),
-        ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64),
-        ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3),
-        ("gain_ramp", U32), ("gain_ramp_reserved", U32), ("ramp_begin_sample", I64), ("ramp_end_sample", I64),
-        ("ramp_begin_fraction", FractionStruct), ("ramp_end_fraction", FractionStruct), ("ramp_first_gain", F64),
-        ("screen_edge_horizontal", U32), ("screen_edge_vertical", U32)]
+    _fields_ = OUT_HEADER + [("signal_id", U64)] + DIRECT_SPEAKER_FIELDS
 
 
 def _text(value: Optional[bytes]) -> Optional[str]:
@@ -208,8 +213,10 @@ class GainRamp:
 
 @dataclass(frozen=True)
 class AdmDirectSpeaker:
-    """The native fields of an ADM DirectSpeakers channel. A Cartesian block gives its
-    X/Y/Z as authored in cartesian; it has no ranges and the polar fields are unused."""
+    """An ADM DirectSpeakers channel. Cartesian blocks use the authored X/Y/Z.
+    ABI 1.57 adds optional limits on each axis and screen edge locks on X/Z.
+    An absent limit uses the nominal coordinate.
+    """
     signal_id: int
     azimuth: float  # Degrees, left positive.
     elevation: float  # Degrees, up positive.
@@ -226,6 +233,12 @@ class AdmDirectSpeaker:
     gain_ramp: Optional[GainRamp] = None
     # screenEdgeLock: (None, "left" or "right"), (None, "top" or "bottom").
     screen_edge_lock: Tuple[Optional[str], Optional[str]] = (None, None)
+    x_min: Optional[float] = None
+    x_max: Optional[float] = None
+    y_min: Optional[float] = None
+    y_max: Optional[float] = None
+    z_min: Optional[float] = None
+    z_max: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -535,7 +548,8 @@ def _direct_speaker(library, frame, index: int) -> AdmDirectSpeaker:
                             GainRamp(v.ramp_begin_sample, v.ramp_end_sample,
                                      v.ramp_begin_sample - _fraction(v.ramp_begin_fraction),
                                      v.ramp_end_sample - _fraction(v.ramp_end_fraction), v.ramp_first_gain)
-                            if v.gain_ramp else None, _edges(v.screen_edge_horizontal, v.screen_edge_vertical))
+                            if v.gain_ramp else None, _edges(v.screen_edge_horizontal, v.screen_edge_vertical),
+                            *(_optional(getattr(v, name)) if _has_field(v, name) else None for name in CARTESIAN_BOUNDS))
 
 
 def _fraction(f: FractionStruct) -> Fraction:

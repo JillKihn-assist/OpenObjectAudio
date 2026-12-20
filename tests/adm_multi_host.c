@@ -496,6 +496,47 @@ static void check_matrix_timing(const char* directory, int timed) {
     api.adm_metadata_release(metadata);
 }
 
+#if OOA_ABI_MINOR >= 57
+static void check_matrix_bus(const char* directory) {
+    source data = load(directory, "matrix-dynamic.wav");
+    const ooa_adm_input input = {.struct_size = sizeof(input), .context = &data,
+                                 .read_at = read_at, .byte_count = data.size};
+    ooa_adm_reader* reader = NULL;
+    STATUS(api.adm_reader_open(&input, NULL, &reader, NULL), OOA_OK);
+    ooa_adm_metadata* metadata = NULL;
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+
+    ooa_adm_binding_view binding = {.struct_size = offsetof(ooa_adm_binding_view, matrix_bus_count)};
+    STATUS(api.adm_binding(metadata, 0, &binding), OOA_ABI_MISMATCH);
+    binding.struct_size = sizeof(binding);
+    STATUS(api.adm_binding(metadata, 0, &binding), OOA_OK);
+    CHECK(binding.matrix_bus_count == 2 && binding.matrix_term_count == 6);
+    ooa_adm_matrix_term_view term = {.struct_size = offsetof(ooa_adm_matrix_term_view, bus_index_known)};
+    STATUS(api.adm_matrix_term(metadata, 0, 1, &term), OOA_ABI_MISMATCH);
+    term.struct_size = sizeof(term);
+    STATUS(api.adm_matrix_term(metadata, 0, 1, &term), OOA_OK);
+    CHECK(term.bus_index_known && term.bus_index == 1 && !term.uid && term.delay_samples == 1);
+
+    ooa_adm_matrix_bus_view bus = INIT(ooa_adm_matrix_bus_view);
+    STATUS(api.adm_matrix_bus(metadata, 0, binding.matrix_bus_count, &bus), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_matrix_bus(metadata, 0, term.bus_index, &bus), OOA_OK);
+    CHECK(bus.channel_id && !strcmp(bus.channel_id, term.channel_id));
+    CHECK(bus.matrix_term_count == 10 && bus.matrix_block_count == 4);
+    ooa_adm_matrix_block_view block = INIT(ooa_adm_matrix_block_view);
+    STATUS(api.adm_matrix_bus_block(metadata, 0, 1, bus.matrix_block_count, &block), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_matrix_bus_block(metadata, 0, 1, 1, &block), OOA_OK);
+    CHECK(block.first_term == 3 && block.term_count == 3 && block.begin_sample == 9 &&
+          block.begin_fraction.numerator == 1 && block.begin_fraction.denominator == 2);
+    STATUS(api.adm_matrix_bus_term(metadata, 0, 1, bus.matrix_term_count, &term), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_matrix_bus_term(metadata, 0, 1, block.first_term + 2, &term), OOA_OK);
+    CHECK(!term.bus_index_known && term.physical_track_known && term.uid &&
+          term.delay_samples == 6 && term.start_coefficient_gain == .5 && term.coefficient_gain == -.5);
+    api.adm_metadata_release(metadata);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 53, sizeof(api), &api), OOA_OK);
@@ -522,6 +563,12 @@ int main(int argc, char** argv) {
         return 0;
     }
     CHECK(capability.supported);
+#if OOA_ABI_MINOR >= 57
+    if (api.abi_minor >= 57) {
+        CHECK(api.adm_matrix_bus && api.adm_matrix_bus_term && api.adm_matrix_bus_block);
+        check_matrix_bus(argv[1]);
+    }
+#endif
     check_files(argv[1]);
     check_live(argv[1]);
     if (api.abi_minor >= 54) {

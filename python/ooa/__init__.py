@@ -240,7 +240,10 @@ TABLE = [
     ("adm_reader_open_multi", (I32, P, U32, P, P, P), 53),
     ("adm_serial_read_multi", (I32, P, P, U32, U32, P, P), 53),
     ("adm_matrix_term", (I32, P, U64, U64, P), 54),
-    ("adm_matrix_block", (I32, P, U64, U64, P), 55)]
+    ("adm_matrix_block", (I32, P, U64, U64, P), 55),
+    ("adm_matrix_bus", (I32, P, U64, U64, P), 57),
+    ("adm_matrix_bus_term", (I32, P, U64, U64, U64, P), 57),
+    ("adm_matrix_bus_block", (I32, P, U64, U64, U64, P), 57)]
 
 
 class Table(C.Structure):
@@ -656,6 +659,10 @@ class Library:
         """Whether the scene renderer offers allocentric panning of Cartesian ADM objects."""
         return self._scene_capability(feature, 56, 0)
 
+    def can_render_adm_allocentric_direct(self, feature: str = "scene_render") -> bool:
+        """Whether the scene renderer offers Cartesian routing of ADM DirectSpeakers."""
+        return self._scene_capability(feature, 57, 0)
+
     def can_render_psr_5_1(self) -> bool:
         """Whether the standard 5.1 scene layout offers PSR panning for physical points."""
         return self._scene_capability("scene_render", 54, 0)
@@ -715,6 +722,10 @@ class Library:
         """Whether the ADM reader supports linked Encode and Decode Matrix packs."""
         return self.abi >= (1, 56) and self.can_read_adm_matrix_timing()
 
+    def can_read_adm_matrix_dynamic(self) -> bool:
+        """Whether the ADM reader supports timed Encode buses feeding a Decode Matrix."""
+        return self.abi >= (1, 57) and "adm_matrix_bus_block" in self._calls and self.can_read_adm_matrix_chain()
+
     def can_read_adm_xml_gzip(self) -> bool:
         """Whether compressed BXML and SXML payloads can be read."""
         return self.abi >= (1, 51) and bool(
@@ -762,12 +773,15 @@ class Library:
                 "adm_matrix": self.can_read_adm_matrix(),
                 "adm_matrix_timing": self.can_read_adm_matrix_timing(),
                 "adm_matrix_chain": self.can_read_adm_matrix_chain(),
+                "adm_matrix_dynamic": self.can_read_adm_matrix_dynamic(),
                 "adm_xml_gzip": self.can_read_adm_xml_gzip(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
                 "hoa_nfc": self.can_render_hoa_nfc(),
                 "hoa_nfc_binaural": self.can_render_hoa_nfc("scene_binaural"),
                 "adm_allocentric": self.can_render_adm_allocentric(),
                 "adm_allocentric_binaural": self.can_render_adm_allocentric("scene_binaural"),
+                "adm_allocentric_direct": self.can_render_adm_allocentric_direct(),
+                "adm_allocentric_direct_binaural": self.can_render_adm_allocentric_direct("scene_binaural"),
                 "psr_5_1": self.can_render_psr_5_1(),
                 "psr_auto": self.can_render_psr_auto(),
                 "psr_extent": self.can_render_psr_extent(),

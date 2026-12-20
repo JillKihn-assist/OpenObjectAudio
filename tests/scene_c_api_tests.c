@@ -655,6 +655,31 @@ static void test_cartesian(void) {
     }
 
     build_cartesian(&s, labels);
+#if OOA_ABI_MINOR >= 57
+    s.right.x_min = (ooa_adm_optional_double){1, 0};
+    s.right.z_max = (ooa_adm_optional_double){1, .5};
+    s.frame.required_flags = OOA_FRAME_ADM_CARTESIAN_DIRECT;
+    if (api.abi_minor >= 57) {
+        CHECK(create(&s, &frame) == OOA_OK && frame);
+        old.struct_size = (uint32_t)offsetof(ooa_adm_direct_speaker_view, x_min);
+        CHECK(api.adm_direct_speaker(frame, 1, &old) == OOA_ABI_MISMATCH);
+        CHECK(api.adm_direct_speaker(frame, 1, &direct) == OOA_OK);
+        CHECK(direct.x_min.present && direct.x_min.value == 0 && !direct.x_max.present &&
+              !direct.z_min.present && direct.z_max.present && direct.z_max.value == .5);
+        api.frame_release(frame);
+        s.frame.required_flags = 0;
+        CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT && !frame);
+        build_cartesian(&s, labels);
+        s.right.struct_size = offsetof(ooa_adm_direct_speaker_desc, cartesian_position);
+        CHECK(create(&s, &frame) == OOA_ABI_MISMATCH && !frame);
+        s.right.struct_size = offsetof(ooa_adm_direct_speaker_desc, ramp_first_gain);
+        s.right.gain_ramp = 1;
+        CHECK(create(&s, &frame) == OOA_ABI_MISMATCH && !frame);
+    } else {
+        CHECK(create(&s, &frame) == OOA_UNSUPPORTED && !frame);
+    }
+    build_cartesian(&s, labels);
+#endif
     s.right.cartesian = 2;
     CHECK(create(&s, &frame) == OOA_INVALID_ARGUMENT);
     build_cartesian(&s, labels);

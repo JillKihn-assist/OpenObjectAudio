@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 56u
+#define OOA_ABI_MINOR 57u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -909,6 +909,12 @@ enum {
 /* ABI 1.56. Use allocentric gains for ADM Cartesian objects in a
    loudspeaker or binaural scene. Other coordinates retain their panner. */
 #define OOA_RENDER_ADM_ALLOCENTRIC 64u
+/* ABI 1.57. Use native Cartesian routes for ADM DirectSpeakers.
+   Independent of the Cartesian Objects flag above. */
+#define OOA_RENDER_ADM_ALLOCENTRIC_DIRECT 128u
+/* Set in frame_create when a Cartesian DirectSpeakers descriptor carries
+   axis bounds or a screenEdgeLock. Older libraries reject this flag. */
+#define OOA_FRAME_ADM_CARTESIAN_DIRECT 128u
 typedef struct {
     uint32_t struct_size, required_flags;
     uint64_t epoch;
@@ -1337,6 +1343,8 @@ typedef struct {
     uint64_t matrix_block_count; /* ABI 1.55. Zero for static rows and pre-applied PCM. */
     /* ABI 1.56. Linked encode pack for a decode matrix, otherwise NULL. */
     const char* matrix_encode_pack_id;
+    /* ABI 1.57. Timed encoding rows referenced by decoder terms. */
+    uint64_t matrix_bus_count;
 } ooa_adm_binding_view;
 /* ABI 1.56. Provenance of a raw input expanded through an encode matrix.
    The grouping index refers to the unexpanded term within the decode block. */
@@ -1359,7 +1367,15 @@ typedef struct {
     double coefficient_gain, start_coefficient_gain;
     /* ABI 1.56. Fields above describe the effective gain and summed delay. */
     ooa_adm_matrix_encoding encoding;
+    /* ABI 1.57. When set, the input is a bus in the same binding. */
+    uint32_t bus_index_known;
+    uint64_t bus_index;
 } ooa_adm_matrix_term_view;
+typedef struct {
+    OOA_OUT_HEADER;
+    const char* channel_id;
+    uint64_t matrix_term_count, matrix_block_count;
+} ooa_adm_matrix_bus_view;
 typedef struct {
     OOA_OUT_HEADER;
     uint64_t first_term, term_count;
@@ -1392,7 +1408,7 @@ typedef struct { uint32_t present; double value; } ooa_adm_optional_double;
    linear amplitude gain, optional bounds and frequencies (Hz), an optional
    common pack ID and the speaker labels in authored order. Strings are copied
    during frame_create. A Cartesian block sets cartesian to 1 and gives the ADM
-   X/Y/Z as authored in cartesian_position; it has no bounds, and the polar
+   X/Y/Z as authored in cartesian_position. In this case the polar
    position is not used (a reader leaves it at 0, 0, 1). */
 struct ooa_adm_direct_speaker_desc {
     uint32_t struct_size, reserved;
@@ -1412,8 +1428,10 @@ struct ooa_adm_direct_speaker_desc {
     int64_t ramp_begin_sample, ramp_end_sample;
     ooa_sample_fraction ramp_begin_fraction, ramp_end_fraction;
     double ramp_first_gain;
-    /* ABI 1.5: screenEdgeLock of a polar position, as OOA_ADM_EDGE values. */
+    /* ABI 1.5: polar screenEdgeLock. ABI 1.57: also Cartesian X/Z. */
     uint32_t screen_edge_horizontal, screen_edge_vertical;
+    /* ABI 1.57. Missing Cartesian bounds use the nominal coordinate. */
+    ooa_adm_optional_double x_min, x_max, y_min, y_max, z_min, z_max;
 };
 typedef struct {
     OOA_OUT_HEADER;
@@ -1434,6 +1452,8 @@ typedef struct {
     ooa_sample_fraction ramp_begin_fraction, ramp_end_fraction;
     double ramp_first_gain;
     uint32_t screen_edge_horizontal, screen_edge_vertical;
+    /* ABI 1.57. Missing Cartesian bounds use the nominal coordinate. */
+    ooa_adm_optional_double x_min, x_max, y_min, y_max, z_min, z_max;
 } ooa_adm_direct_speaker_view;
 
 /* ABI 1.5. The descriptor OBUs at the start of an IA sequence, whatever their
@@ -2264,6 +2284,14 @@ typedef struct {
        is [begin,end) in absolute samples, subtracting the fractions. */
     ooa_status(OOA_CALL* adm_matrix_block)(const ooa_adm_metadata*, uint64_t binding_index, uint64_t block_index,
                                           ooa_adm_matrix_block_view*);
+    /* ABI 1.57. Bus indices are local to a binding, and term and block
+       indices are local to a bus. The snapshot owns all returned strings. */
+    ooa_status(OOA_CALL* adm_matrix_bus)(const ooa_adm_metadata*, uint64_t binding_index, uint64_t bus_index,
+                                        ooa_adm_matrix_bus_view*);
+    ooa_status(OOA_CALL* adm_matrix_bus_term)(const ooa_adm_metadata*, uint64_t binding_index, uint64_t bus_index,
+                                             uint64_t term_index, ooa_adm_matrix_term_view*);
+    ooa_status(OOA_CALL* adm_matrix_bus_block)(const ooa_adm_metadata*, uint64_t binding_index, uint64_t bus_index,
+                                              uint64_t block_index, ooa_adm_matrix_block_view*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

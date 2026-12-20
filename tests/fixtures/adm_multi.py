@@ -89,6 +89,7 @@ if __name__ == "__main__":
     import argparse
     from pathlib import Path
     import adm_matrix as mx
+    import adm_matrix_dynamic as dynamic
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -101,4 +102,5 @@ if __name__ == "__main__":
     for name, data in mx.split_waves().items():
         (directory / f"{name}.wav").write_bytes(data)
     (directory / "matrix-timed.wav").write_bytes(mx.wave(mx.timed()))
+    (directory / "matrix-dynamic.wav").write_bytes(dynamic.wave())
     (directory / "matrix-delay.wav").write_bytes(mx.wave(mx.document(delayed=True)))

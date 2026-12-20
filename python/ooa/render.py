@@ -18,7 +18,8 @@ from . import (END, F64, FRAME_LAYOUT_MIXES, FRAME_OUTPUT_GAINS, I32, I64, OK, O
                SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
                Array, CapabilityError, ClosedError, DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed,
                sized, speaker, unsigned)
-from .scene import (EDGES, ELEMENT_KINDS, ELEMENT_TAIL_FIELDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
+from .scene import (CARTESIAN_BOUNDS, DIRECT_SPEAKER_FIELDS, EDGES, ELEMENT_KINDS, ELEMENT_TAIL_FIELDS,
+                    HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
                     CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
                     IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
                     LayoutMix, LayoutMixStruct, MixTermStruct, ObjectParamsStruct, OptionalDouble, OutputGainStruct,
@@ -30,12 +31,14 @@ BUFFER_TOO_SMALL = -1
 FRAME_GAIN_SMOOTHING = 1
 FRAME_POINT_GEOMETRY = 4
 FRAME_HOA_NFC = 8
+FRAME_ADM_CARTESIAN_DIRECT = 128
 FRAME_RESET_GAIN_HISTORY = 16777216
 FRAME_POINT_CONTROLS = 2147483648
 RENDER_HOA_NFC = 8
 RENDER_PSR_5_1 = 16
 RENDER_PSR_AUTO = 32
 RENDER_ADM_ALLOCENTRIC = 64
+RENDER_ADM_ALLOCENTRIC_DIRECT = 128
 RENDER_DTS_UHD_V1 = 0x80000000  # RenderConfig only.
 DTS_DRC_MODES = ("off", "low", "medium", "high")
 DTS_DRC_STATUSES = ("disabled", "missing", "pending", "default", "none", "preset", "applied")
@@ -117,16 +120,7 @@ class Motion(C.Structure):
 
 
 class DirectSpeakerDesc(C.Structure):
-    _fields_ = [("struct_size", U32), ("reserved", U32), ("azimuth", F64), ("elevation", F64), ("distance", F64),
-                ("gain", F64), ("azimuth_min", OptionalDouble), ("azimuth_max", OptionalDouble),
-                ("elevation_min", OptionalDouble), ("elevation_max", OptionalDouble),
-                ("distance_min", OptionalDouble), ("distance_max", OptionalDouble), ("low_pass", OptionalDouble),
-                ("high_pass", OptionalDouble), ("common_pack_id", C.c_char_p),
-                ("speaker_labels", C.POINTER(C.c_char_p)), ("speaker_label_count", U64),
-                ("cartesian", U32), ("cartesian_reserved", U32), ("cartesian_position", Vec3),
-                ("gain_ramp", U32), ("gain_ramp_reserved", U32), ("ramp_begin_sample", I64),
-                ("ramp_end_sample", I64), ("ramp_begin_fraction", FractionStruct), ("ramp_end_fraction", FractionStruct),
-                ("ramp_first_gain", F64), ("screen_edge_horizontal", U32), ("screen_edge_vertical", U32)]
+    _fields_ = [("struct_size", U32), ("reserved", U32)] + DIRECT_SPEAKER_FIELDS
 
 
 class ElementDesc(C.Structure):
@@ -485,6 +479,16 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                 spec.ramp_begin_fraction = _fraction(r.begin_sample - r.begin_time)
                 spec.ramp_end_fraction = _fraction(r.end_sample - r.end_time)
             spec.screen_edge_horizontal, spec.screen_edge_vertical = (EDGES.index(e) for e in d.screen_edge_lock)
+            cartesian_controls = d.cartesian is not None and any(d.screen_edge_lock)
+            for name in CARTESIAN_BOUNDS:
+                value = getattr(d, name)
+                if value is not None:
+                    setattr(spec, name, OptionalDouble(1, value))
+                    cartesian_controls = True
+            if cartesian_controls:
+                if library.abi < (1, 57):
+                    raise CapabilityError("adm_allocentric_direct")
+                required_flags |= FRAME_ADM_CARTESIAN_DIRECT
             keep.extend((labels, spec))
             desc.adm_direct_speaker = C.pointer(spec)
         if element.iamf_gains:  # Objects, beds and HOA elements.
@@ -595,9 +599,11 @@ class Renderer:
     channels by direction and omits LFE when the target has no LFE. By
     default all bed speakers must match the output by identity.
 
-    Cartesian ADM objects use adm_cartesian="polar" by default. Select
-    "allocentric" for Cartesian panning on scene speakers or binaural
-    output (ABI 1.56).
+    adm_cartesian="polar" converts Cartesian positions to polar by default.
+    Select "allocentric" for Cartesian Objects (ABI 1.56), "direct" for
+    Cartesian DirectSpeakers or "all" for both (ABI 1.57). These modes
+    apply to scene loudspeakers and binaural output. Cartesian speaker
+    bounds and screen edge locks require "direct" or "all".
 
     Physical points use point_panner="ear" by default. Choose "psr-5.1"
     for 5.1 (ABI 1.54) or "psr-auto" for 7.1, 5.1.4 and 7.1.4 (ABI 1.55).
@@ -644,6 +650,7 @@ class Renderer:
         if cloneable and profile != "scene":
             raise ValueError("cloneable needs profile scene")
         binaural = layout == "binaural"
+        scene_feature = "scene_binaural" if binaural else "scene_render"
         if adapt_bed and (profile != "scene" or binaural):
             raise ValueError("adapt_bed needs profile scene and a loudspeaker layout")
         if (binaural_block_samples is not None or binaural_filters is not None) and not binaural:
@@ -667,7 +674,7 @@ class Renderer:
                 if dts_drc not in DTS_DRC_MODES[1:]:
                     raise ValueError("dts_drc must be low, medium or high")
                 config.dts_playback.drc = DTS_DRC_MODES.index(dts_drc)
-            if not library.can_render_dts_uhd_playback("scene_binaural" if binaural else "scene_render"):
+            if not library.can_render_dts_uhd_playback(scene_feature):
                 raise CapabilityError("dts_uhd_playback_binaural" if binaural else "dts_uhd_playback")
             config.required_flags = RENDER_DTS_UHD_V1
         config.hoa_playback_distance_m = _hoa_distance("hoa_playback_distance_m", hoa_playback_distance_m)
@@ -676,7 +683,7 @@ class Renderer:
                 raise ValueError("hoa_playback_distance_m requires profile scene")
             if not 0.1 <= config.hoa_playback_distance_m <= 100:
                 raise ValueError("hoa_playback_distance_m must be zero or in 0.1..100")
-            if not library.can_render_hoa_nfc("scene_binaural" if binaural else "scene_render"):
+            if not library.can_render_hoa_nfc(scene_feature):
                 raise CapabilityError("hoa_nfc_binaural" if binaural else "hoa_nfc")
             config.required_flags |= RENDER_HOA_NFC
         if point_panner == "psr-5.1":
@@ -693,14 +700,18 @@ class Renderer:
             config.required_flags |= RENDER_PSR_AUTO
         elif point_panner != "ear":
             raise ValueError("point_panner must be ear, psr-5.1 or psr-auto")
-        if adm_cartesian == "allocentric":
-            if profile != "scene":
-                raise ValueError("adm_cartesian allocentric requires profile scene")
-            if not library.can_render_adm_allocentric("scene_binaural" if binaural else "scene_render"):
+        if adm_cartesian not in ("polar", "allocentric", "direct", "all"):
+            raise ValueError("adm_cartesian must be polar, allocentric, direct or all")
+        if adm_cartesian != "polar" and profile != "scene":
+            raise ValueError(f"adm_cartesian {adm_cartesian} requires profile scene")
+        if adm_cartesian in ("allocentric", "all"):
+            if not library.can_render_adm_allocentric(scene_feature):
                 raise CapabilityError("adm_allocentric_binaural" if binaural else "adm_allocentric")
             config.required_flags |= RENDER_ADM_ALLOCENTRIC
-        elif adm_cartesian != "polar":
-            raise ValueError("adm_cartesian must be polar or allocentric")
+        if adm_cartesian in ("direct", "all"):
+            if not library.can_render_adm_allocentric_direct(scene_feature):
+                raise CapabilityError("adm_allocentric_direct_binaural" if binaural else "adm_allocentric_direct")
+            config.required_flags |= RENDER_ADM_ALLOCENTRIC_DIRECT
         if adapt_bed:
             if not library.can_adapt_scene_bed():
                 raise CapabilityError("scene_adapt_bed")
