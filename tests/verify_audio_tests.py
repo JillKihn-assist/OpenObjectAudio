@@ -260,6 +260,7 @@ class VerifierTests(unittest.TestCase):
                {"type": "configuration", "index": 2, "path": "sample_rate", "equals": 48000}]
         report = self.verify(self.case(scenario, metadata=bad, extra_segments=[extra]))
         self.assertEqual(self.failures(report), {"metadata"})
+        self.assertEqual(sum(report["summary"]["passed_by_reference_kind"].values()), 0)
         found = [m["found"] for m in report["cases"][0]["metadata"]]
         self.assertEqual(found, [True, False])
         report = self.verify(self.case(scenario))
@@ -352,18 +353,18 @@ class VerifierTests(unittest.TestCase):
     def test_final_mix_references_name_a_target_and_count_apart(self):
         scenario = self.scenario()
         mix = self.case(scenario, kind="final_mix")
-        mix["segments"][0]["reference"]["target"] = "vendor 7.1.4 render"
+        mix["segments"][0]["reference"]["target"] = "vendor 5.1 render"
         report = self.verify(mix)
         self.assertTrue(report["ok"], report)
-        self.assertEqual(report["cases"][0]["segments"][0]["reference"]["target"], "vendor 7.1.4 render")
+        self.assertEqual(report["cases"][0]["segments"][0]["reference"]["target"], "vendor 5.1 render")
         self.assertEqual(report["summary"]["by_reference_kind"], {"regression": 0, "independent": 0, "final_mix": 1})
         self.assertEqual(report["summary"]["passed_by_reference_kind"],
                          {"regression": 0, "independent": 0, "final_mix": 1})
-        self.assertEqual(report["summary"]["final_mix_targets"], ["vendor 7.1.4 render"])
+        self.assertEqual(report["summary"]["final_mix_targets"], ["vendor 5.1 render"])
         # A failing final-mix segment is counted but not passed.
         louder = [float32([v * 1.001 for v in p]) for p in self.planes]
         failing = self.case(self.scenario(louder), kind="final_mix")
-        failing["segments"][0]["reference"]["target"] = "vendor 7.1.4 render"
+        failing["segments"][0]["reference"]["target"] = "vendor 5.1 render"
         report = self.verify(failing)
         self.assertEqual(report["summary"]["by_reference_kind"]["final_mix"], 1)
         self.assertEqual(report["summary"]["passed_by_reference_kind"]["final_mix"], 0)
@@ -371,11 +372,40 @@ class VerifierTests(unittest.TestCase):
         blank = self.case(scenario, kind="final_mix")
         blank["segments"][0]["reference"]["target"] = "  "
         stray = self.case(scenario, kind="independent")
-        stray["segments"][0]["reference"]["target"] = "vendor 7.1.4 render"
-        for case in (untargeted, blank, stray):
+        stray["segments"][0]["reference"]["target"] = "vendor 5.1 render"
+        null_target = self.case(scenario)
+        null_target["segments"][0]["reference"]["target"] = None
+        for case in (untargeted, blank, stray, null_target):
             with self.subTest(reference=case["segments"][0]["reference"]), \
                     self.assertRaises(verify_audio.ManifestError):
                 self.verify(case)
+
+    def test_early_failures_keep_declared_targets_and_segment_counts(self):
+        case = self.case(self.scenario(exit=3), kind="final_mix")
+        reference = case["segments"][0]["reference"]
+        reference["target"] = "player 5.1"
+        for failure in ("process_failed", "missing_reference"):
+            if failure == "missing_reference":
+                reference["wav"] = str(self.root / "absent.wav")
+            with self.subTest(failure=failure):
+                report = self.verify(case)
+                self.assertEqual(self.failures(report), {failure})
+                self.assertEqual(report["summary"]["by_reference_kind"]["final_mix"], 1)
+                self.assertEqual(report["summary"]["passed_by_reference_kind"]["final_mix"], 0)
+                self.assertEqual(report["summary"]["final_mix_targets"], ["player 5.1"])
+
+    def test_count_segment_passes_separately_when_another_comparison_fails(self):
+        signals = {"rate": 48000, "speakers": self.speakers, "pcm": self.planes}
+        quieter = [[v * 0.5 for v in p] for p in self.planes]
+        scenario = self.scenario(segments=[signals, {**signals, "pcm": quieter}])
+        extra = self.case(scenario, kind="independent")["segments"][0]
+        case = self.case(scenario, kind="final_mix", extra_segments=[extra])
+        case["segments"][0]["reference"]["target"] = "player 5.1"
+        report = self.verify(case)
+        self.assertEqual(self.failures(report), {"pcm_not_exact"})
+        self.assertEqual(report["summary"]["passed"], 0)
+        self.assertEqual(report["summary"]["passed_by_reference_kind"],
+                         {"regression": 0, "independent": 0, "final_mix": 1})
 
     def test_reference_offset_drops_declared_leading_frames(self):
         delayed = self.root / "delayed.wav"
@@ -395,11 +425,35 @@ class VerifierTests(unittest.TestCase):
             with self.subTest(offset=offset), self.assertRaises(verify_audio.ManifestError):
                 self.verify(case)
 
+    def test_offset_must_fit_reference_and_preserve_nonfinite_counts(self):
+        case = self.case(self.scenario([[] for _ in self.speakers]), samples=0)
+        case["segments"][0]["reference"]["offset_frames"] = self.frames
+        self.assertTrue(self.verify(case)["ok"])
+        case["segments"][0]["reference"]["offset_frames"] += 1
+        self.assertEqual(self.failures(self.verify(case)), {"reference_offset_out_of_range"})
+
+        prefix = [0.0] * verify_audio.CHUNK_FRAMES
+        planes = [prefix + [0.0] + p for p in self.planes]
+        planes[2][0], planes[2][len(prefix)] = float("nan"), float("inf")
+        write_wave(self.reference, 48000, planes)
+        case = self.case(self.scenario())
+        case["segments"][0]["reference"]["offset_frames"] = len(prefix) + 1
+        report = self.verify(case)
+        self.assertEqual(self.failures(report), {"nonfinite_reference"})
+        pcm = report["cases"][0]["segments"][0]["pcm"]
+        self.assertEqual(pcm["compared_frames"], self.frames)
+        self.assertEqual([c["nonfinite_reference"] for c in pcm["per_channel"]], [0, 0, 2, 0, 0, 0])
+
     def test_manifest_requires_explicit_limits_and_reference_kind(self):
         scenario = self.scenario()
+        ambiguous = self.case(scenario)
+        ambiguous["segments"][0]["reference"]["asset"] = []
         bad = [
             self.case(scenario, mode="tolerance", max_abs_error=1e-6),
+            self.case(scenario, mode="tolerance", max_abs_error=10**310, rms_error=1e-6),
             self.case(scenario, kind="unknown"),
+            ambiguous,
+            {**self.case(scenario), "input": {"asset": []}},
             {**self.case(scenario), "command": ["decode", "{input}", "--base"]},
         ]
         for case in bad:
@@ -515,9 +569,42 @@ class VerifierTests(unittest.TestCase):
         with self.assertRaises(verify_audio.ManifestError):
             verify(corpus, {**case, "segments": [{**case["segments"][0], "reference": {
                 "kind": "independent", "asset": "tones", "wav": str(reference)}}]})
-        # A reference whose bytes no longer match the corpus manifest fails the corpus check.
-        reference.write_bytes(reference.read_bytes()[:-4] + b"\0\0\0\0")
-        self.assertFalse(verify(corpus, case)["ok"])
+        # The first CLI invocation changes a reference after the corpus check.
+        earlier = {**self.case(self.scenario(clobber=[str(reference)])), "id": "earlier"}
+        report = verify(corpus, earlier, case)
+        self.assertTrue(report["corpus"]["ok"])
+        self.assertEqual(report["cases"][0]["status"], "pass")
+        self.assertEqual(report["cases"][1]["failures"], ["reference_asset_mismatch"])
+        self.assertNotIn("returncode", report["cases"][1])
+        # The same PCM with a different WAVE header is no longer the registered asset.
+        write_wave(reference, 48000, self.planes, extensible=True)
+        report = verify(corpus, case)
+        self.assertFalse(report["corpus"]["ok"])
+        self.assertEqual(self.failures(report), {"reference_asset_mismatch"})
+        self.assertEqual(report["summary"]["passed_by_reference_kind"]["independent"], 0)
+
+    def test_corpus_input_must_match_the_registered_bytes(self):
+        source = self.scenario()
+        case = self.case(source, kind="final_mix")
+        case["input"] = {"asset": "source"}
+        case["segments"][0]["reference"]["target"] = "player 5.1"
+        size, digest = verify_audio.corpus_manifest.fingerprint(source)
+        (self.root / "corpus.json").write_text(json.dumps({"schema_version": 1, "assets": [{
+            "id": "source", "path": source.name, "source": "authored", "license": "CC0-1.0", "terms": "test",
+            "redistribution": "permitted", "size_bytes": size, "sha256": digest, "purposes": ["input"],
+            "capture": {"tool": "synthetic 1.0"}}]}))
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "corpus": {"manifest": "corpus.json", "root": "."},
+                                        "cases": [case]}))
+        prefix = [sys.executable, str(self.fake)]
+        report = verify_audio.run(manifest, prefix, self.root / "original")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["cases"][0]["input"]["capture"], {"tool": "synthetic 1.0"})
+        # A trailing newline leaves the scripted CLI's output unchanged.
+        source.write_bytes(source.read_bytes() + b"\n")
+        report = verify_audio.run(manifest, prefix, self.root / "changed")
+        self.assertEqual(self.failures(report), {"input_asset_mismatch"})
+        self.assertEqual(report["summary"]["passed_by_reference_kind"]["final_mix"], 0)
 
 
 class RealCliTests(unittest.TestCase):

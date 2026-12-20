@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 from pathlib import Path
 import sys
 
@@ -33,7 +32,7 @@ def validate_capture(capture: object) -> None:
     if 'delay_frames' in capture and type(capture['delay_frames']) is not int:
         raise ManifestError('capture delay_frames must be an integer')
     gain = capture.get('gain_db', 0.0)
-    if isinstance(gain, bool) or not isinstance(gain, (int, float)) or not math.isfinite(gain):
+    if type(gain) not in (int, float) or not -sys.float_info.max <= gain <= sys.float_info.max:
         raise ManifestError('capture gain_db must be a finite number')
 
 

@@ -42,6 +42,7 @@ class CorpusManifestTests(unittest.TestCase):
                           '--redistribution', 'permitted', '--purpose', 'integrity-tool-test')
         self.assertEqual(result.returncode, 0, result.stderr)
         document = json.loads(result.stdout)
+        self.assertNotIn('capture', document['assets'][0])
         self.assertEqual(document['assets'][0]['sha256'], hashlib.sha256(self.payload).hexdigest())
         self.assertTrue(manifest.verify(document, self.root)['ok'])
         self.assertEqual(document['assets'][0]['path'], self.file.name)
@@ -91,10 +92,8 @@ class CorpusManifestTests(unittest.TestCase):
         self.assertEqual(asset['capture'], {'tool': 'synthetic 1.0', 'track': 1, 'layout': '7.1.4',
                                             'delay_frames': 512, 'gain_db': -3.5})
         self.assertTrue(manifest.verify({'schema_version': 1, 'assets': [asset]}, self.root)['ok'])
-        # Without capture flags no capture object is written.
-        self.assertNotIn('capture', self.document['assets'][0])
         bad = [{}, [], {'tool': ''}, {'track': -1}, {'track': 1.0}, {'track': True}, {'delay_frames': '0'},
-               {'gain_db': float('nan')}, {'gain_db': False}, {'layout': 3}, {'encoder': 'x'}]
+               {'gain_db': float('nan')}, {'gain_db': 10**310}, {'gain_db': False}, {'layout': 3}, {'encoder': 'x'}]
         for capture in bad:
             self.document['assets'][0]['capture'] = capture
             with self.subTest(capture=capture), self.assertRaises(manifest.ManifestError):

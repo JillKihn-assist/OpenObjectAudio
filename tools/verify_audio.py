@@ -130,15 +130,6 @@ class FloatWave:
         self.frames = self.data_bytes // block_align
         self.remaining = self.data_bytes
 
-    def skip(self, frames: int) -> None:
-        """Drops the first frames frames, so later reads and frames start after them."""
-        while frames > 0:
-            data = self.read(min(frames, CHUNK_FRAMES))
-            if not data:
-                break
-            frames -= len(data) // (4 * self.channels)
-        self.frames = self.remaining // (self.sample_bytes * self.channels)
-
     def read(self, frames: int) -> bytes:
         """Up to frames frames as little-endian float32 bytes."""
         count = min(self.remaining, frames * self.sample_bytes * self.channels)
@@ -206,7 +197,7 @@ class ChannelStats:
 
 
 def compare_pcm(actual: FloatWave, reference: FloatWave, mode: str,
-                saturate: tuple[float, float] | None = None) -> dict:
+                saturate: tuple[float, float] | None = None, reference_offset: int = 0) -> dict:
     """Compares the overlapping frames sample by sample in the original channel order.
     With saturate, output samples beyond that range are first limited to it, as
     writing them to the reference's integer format would; they are counted."""
@@ -215,17 +206,26 @@ def compare_pcm(actual: FloatWave, reference: FloatWave, mode: str,
     frame = 0
     exact_bytes = True
 
+    def scan_extra(wave: FloatWave, values, attribute: str) -> None:
+        """Count non-finite samples outside the comparison interval."""
+        for index, value in enumerate(values):
+            channel = index % wave.channels
+            if channel < channels and not math.isfinite(value):
+                setattr(stats[channel], attribute, getattr(stats[channel], attribute) + 1)
+
     def scan_rest(wave: FloatWave, tail, attribute: str) -> None:
-        """Past the shorter file, still counts non-finite samples in the longer one."""
         while True:
-            for index, value in enumerate(tail):
-                channel = index % wave.channels
-                if channel < channels and not math.isfinite(value):
-                    setattr(stats[channel], attribute, getattr(stats[channel], attribute) + 1)
+            scan_extra(wave, tail, attribute)
             data = wave.read(CHUNK_FRAMES)
             if not data:
                 return
             tail = floats(data)
+
+    remaining = reference_offset
+    while remaining:
+        count = min(remaining, CHUNK_FRAMES)
+        scan_extra(reference, floats(reference.read(count)), "nonfinite_reference")
+        remaining -= count
 
     while True:
         a_bytes, r_bytes = actual.read(CHUNK_FRAMES), reference.read(CHUNK_FRAMES)
@@ -280,7 +280,8 @@ def compare_pcm(actual: FloatWave, reference: FloatWave, mode: str,
         if saturate is not None:
             per_channel[-1]["saturated_actual"] = stat.saturated
     # Identical means the same shape and the same bytes; two empty segments of one shape are identical.
-    identical = exact_bytes and actual.channels == reference.channels and actual.frames == reference.frames
+    identical = (exact_bytes and actual.channels == reference.channels
+                 and actual.frames == reference.frames - reference_offset)
     result = {"mode": mode, "compared_frames": frame, "bit_exact": identical,
               "max_abs_error": max((c["max_abs_error"] for c in per_channel), default=0.0),
               "rms_error": max((c["rms_error"] for c in per_channel), default=0.0),
@@ -363,6 +364,13 @@ def require(condition: bool, message: str) -> None:
         raise ManifestError(message)
 
 
+def valid_file_source(source: object, path_key: str) -> bool:
+    if not isinstance(source, dict) or (path_key in source) == ("asset" in source):
+        return False
+    value = source.get("asset", source.get(path_key))
+    return isinstance(value, str) and bool(value.strip())
+
+
 def validate(document: object) -> list[dict]:
     require(isinstance(document, dict) and document.get("schema_version") == SCHEMA_VERSION,
             f"schema_version must be {SCHEMA_VERSION}")
@@ -382,7 +390,7 @@ def validate(document: object) -> list[dict]:
         require(command.count("{output}") == 1, f"{name}: command must contain exactly one {{output}} argument")
         require(command.count("{input}") == 1, f"{name}: command must contain exactly one {{input}} argument")
         source = case.get("input")
-        require(isinstance(source, dict) and (("path" in source) != ("asset" in source)),
+        require(valid_file_source(source, "path"),
                 f"{name}: input must name exactly one of path or asset")
         segments = case.get("segments")
         require(isinstance(segments, list) and segments, f"{name}: segments must be a nonempty array")
@@ -399,8 +407,7 @@ def validate(document: object) -> list[dict]:
                                            and all(type(v) is kind for v in values)),
                         f"{name}: segment {label} must be a nonempty array")
             reference = segment.get("reference")
-            require(isinstance(reference, dict) and
-                    (isinstance(reference.get("wav"), str) != isinstance(reference.get("asset"), str)),
+            require(valid_file_source(reference, "wav"),
                     f"{name}: segment reference must name exactly one of wav (a path) or asset (a corpus id)")
             require(reference.get("kind") in REFERENCE_KINDS,
                     f"{name}: reference kind must be one of {', '.join(REFERENCE_KINDS)}")
@@ -409,7 +416,7 @@ def validate(document: object) -> list[dict]:
                 require(isinstance(target, str) and target.strip(),
                         f"{name}: a final_mix reference must name its target output")
             else:
-                require(target is None, f"{name}: only a final_mix reference names a target output")
+                require("target" not in reference, f"{name}: only a final_mix reference names a target output")
             require(type(reference.get("offset_frames", 0)) is int and reference.get("offset_frames", 0) >= 0,
                     f"{name}: reference offset_frames must be a nonnegative integer")
             pcm = segment.get("pcm")
@@ -417,8 +424,7 @@ def validate(document: object) -> list[dict]:
                     f"{name}: pcm mode must be exact or tolerance")
             if pcm["mode"] == "tolerance":
                 limits = [pcm.get(key) for key in ("max_abs_error", "rms_error")]
-                require(all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
-                            for v in limits),
+                require(all(type(v) in (int, float) and 0 <= v <= sys.float_info.max for v in limits),
                         f"{name}: tolerance comparison needs explicit finite max_abs_error and rms_error")
             saturates = pcm.get("reference_saturates", False)
             require(type(saturates) is bool, f"{name}: reference_saturates must be true or false")
@@ -438,25 +444,29 @@ def local_file(base: Path, relative: str) -> Path:
     return path if path.is_absolute() else base / path
 
 
-def pin_reference(segment: dict, base: Path, work: Path, assets: dict, captures: dict | None = None) -> dict:
-    """Fixes a reference's identity before the CLI runs. It must already exist and
-    must lie outside the work directory, where this run writes its outputs. A
-    reference named by corpus asset was checked against the corpus manifest."""
-    reference = segment["reference"]
-    captures = captures or {}
-    capture = None
-    if "asset" in reference:
-        if reference["asset"] not in assets:
-            raise ManifestError(f"unknown corpus asset {reference['asset']}")
-        path = assets[reference["asset"]].resolve()
-        capture = captures.get(reference["asset"])
+def pin_file(source: dict, role: str, base: Path, work: Path, assets: dict) -> dict:
+    """Pin each input and reference to its current bytes before running the case."""
+    asset = None
+    if "asset" in source:
+        asset = assets.get(source["asset"])
+        if asset is None:
+            raise ManifestError(f"unknown corpus asset {source['asset']}")
+        path = asset["path"]
     else:
-        path = local_file(base, reference["wav"]).resolve()
-    if path.is_relative_to(work.resolve()):
+        path = local_file(base, source["wav"]).resolve() if role == "reference" else local_file(base, source["path"])
+    if role == "reference" and path.is_relative_to(work.resolve()):
         return {"path": path, "failure": "reference_inside_work"}
     if not path.is_file():
-        return {"path": path, "failure": "missing_reference"}
-    return {"path": path, "sha256": sha256(path), "capture": capture}
+        return {"path": path, "failure": f"missing_{role}"}
+    pinned = {"path": path, "sha256": sha256(path)}
+    if asset is not None:
+        pinned["asset"] = source["asset"]
+        # An earlier case may have changed a file since the corpus check.
+        if asset["status"] != "matched" or pinned["sha256"] != asset["sha256"]:
+            pinned["failure"] = f"{role}_asset_mismatch"
+        elif "capture" in asset:
+            pinned["capture"] = asset["capture"]
+    return pinned
 
 
 def check_segment(expected: dict, produced: dict | None, directory: Path, pinned: dict) -> dict:
@@ -502,21 +512,25 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
         with FloatWave(output) as actual, FloatWave(reference_path) as reference:
             # A declared offset drops the reference's leading frames, e.g. a decoder's
             # start delay recorded with the asset; it is reported, never inferred.
-            reference.skip(expected["reference"].get("offset_frames", 0))
+            offset = result["reference"]["offset_frames"]
+            if offset > reference.frames:
+                failures.append("reference_offset_out_of_range")
+                return result
+            aligned_frames = reference.frames - offset
             declared = len(expected.get("speakers") or expected.get("signal_ids"))
             result["sample_rate"] = {"expected": expected["sample_rate"], "actual": actual.sample_rate,
                                      "reference": reference.sample_rate, "sidecar": produced.get("rate")}
             result["channels"] = {"expected": declared, "actual": actual.channels, "reference": reference.channels}
             result["sample_format"] = {"actual": actual.sample_format, "reference": reference.sample_format}
             result["samples"] = {"expected": expected["samples"], "actual": actual.frames,
-                                 "reference": reference.frames, "sidecar": produced.get("end_samples")}
+                                 "reference": aligned_frames, "sidecar": produced.get("end_samples")}
             if actual.sample_rate != expected["sample_rate"] or reference.sample_rate != expected["sample_rate"]:
                 failures.append("sample_rate")
             if produced.get("rate") != actual.sample_rate:
                 failures.append("sidecar_sample_rate")
             if not actual.channels == reference.channels == declared == produced.get("channels"):
                 failures.append("channel_count")
-            if not actual.frames == reference.frames == expected["samples"]:
+            if not actual.frames == aligned_frames == expected["samples"]:
                 failures.append("sample_count")
             if produced.get("ended") and produced["end_samples"] != actual.frames:
                 failures.append("sidecar_sample_count")
@@ -537,7 +551,7 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
                 saturate = reference.full_scale
                 if saturate is None:
                     failures.append("saturation_needs_integer_reference")
-            pcm = compare_pcm(actual, reference, expected["pcm"]["mode"], saturate)
+            pcm = compare_pcm(actual, reference, expected["pcm"]["mode"], saturate, offset)
     except WaveError as error:
         failures.append("invalid_wave")
         result["detail"] = str(error)
@@ -563,27 +577,19 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
     return result
 
 
-def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, assets: dict,
-             captures: dict | None = None) -> dict:
+def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, assets: dict) -> dict:
     directory = work / case["id"]
     directory.mkdir(parents=True)
     output = directory / "output.wav"
-    source = case["input"]
-    if "asset" in source:
-        if source["asset"] not in assets:
-            raise ManifestError(f"{case['id']}: unknown corpus asset {source['asset']}")
-        input_path = assets[source["asset"]]
-    else:
-        input_path = local_file(base, source["path"])
-    arguments = [str(input_path) if a == "{input}" else str(output) if a == "{output}" else a
+    source = pin_file(case["input"], "input", base, work, assets)
+    source["path"] = str(source["path"])
+    arguments = [source["path"] if a == "{input}" else str(output) if a == "{output}" else a
                  for a in case["command"]]
-    result = {"id": case["id"], "command": arguments, "input": {"path": str(input_path)}, "failures": []}
-    if input_path.is_file():
-        result["input"]["sha256"] = sha256(input_path)
-    else:
-        result["failures"].append("missing_input")
+    result = {"id": case["id"], "command": arguments, "input": source, "failures": []}
+    if "failure" in source:
+        result["failures"].append(source.pop("failure"))
     # References are pinned before the run, so this run's outputs can never serve as one.
-    pinned = [pin_reference(segment, base, work, assets, captures) for segment in case["segments"]]
+    pinned = [pin_file(s["reference"], "reference", base, work, assets) for s in case["segments"]]
     problems = [{"segment": index, "reference": str(p["path"]), "failure": p["failure"]}
                 for index, p in enumerate(pinned) if "failure" in p]
     if problems:
@@ -634,10 +640,10 @@ def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, asse
     return result
 
 
-def corpus_assets(document: dict, base: Path, root_override: Path | None = None) -> tuple[dict, dict, dict | None]:
+def corpus_assets(document: dict, base: Path, root_override: Path | None = None) -> tuple[dict, dict | None]:
     corpus = document.get("corpus")
     if corpus is None:
-        return {}, {}, None
+        return {}, None
     require(isinstance(corpus, dict) and isinstance(corpus.get("manifest"), str) and isinstance(corpus.get("root"), str),
             "corpus must name manifest and root paths")
     manifest_path = local_file(base, corpus["manifest"])
@@ -647,9 +653,9 @@ def corpus_assets(document: dict, base: Path, root_override: Path | None = None)
         report = corpus_manifest.verify(provenance, root)
     except corpus_manifest.ManifestError as error:
         raise ManifestError(f"corpus manifest: {error}") from error
-    assets = {asset["id"]: corpus_manifest.local_path(root, asset["path"]) for asset in provenance["assets"]}
-    captures = {asset["id"]: asset["capture"] for asset in provenance["assets"] if "capture" in asset}
-    return assets, captures, {"manifest": str(manifest_path), "sha256": sha256(manifest_path), **report}
+    assets = {asset["id"]: {**asset, "path": corpus_manifest.local_path(root, asset["path"]), "status": check["status"]}
+              for asset, check in zip(provenance["assets"], report["assets"])}
+    return assets, {"manifest": str(manifest_path), "sha256": sha256(manifest_path), **report}
 
 
 def build_identity(command_prefix: list[str]) -> dict:
@@ -682,26 +688,25 @@ def run(manifest_path: Path, command_prefix: list[str], work: Path, cases: list[
     if work.exists() and any(work.iterdir()):
         raise ManifestError(f"work directory must be empty or absent: {work}")
     work.mkdir(parents=True, exist_ok=True)
-    assets, captures, corpus = corpus_assets(document, base, corpus_root)
+    assets, corpus = corpus_assets(document, base, corpus_root)
     report = {"tool": "verify_audio", "tool_version": TOOL_VERSION, "schema_version": SCHEMA_VERSION,
               "manifest": {"path": str(manifest_path), "sha256": sha256(manifest_path)},
               "build": build_identity(command_prefix), "corpus": corpus,
               "configuration": {"chunk_frames": CHUNK_FRAMES, "work": str(work), "cases": [c["id"] for c in selected]}}
-    results = [run_case(case, command_prefix, base, work, assets, captures) for case in selected]
+    results = [run_case(case, command_prefix, base, work, assets) for case in selected]
     report["cases"] = results
     corpus_ok = corpus is None or corpus["ok"]
     report["ok"] = corpus_ok and all(result["status"] == "pass" for result in results)
+    declared = [s["reference"] for case in selected for s in case["segments"]]
+    passed = [s["reference"] for case in results if not case["failures"]
+              for s in case["segments"] if not s["failures"]]
     report["summary"] = {
         "passed": sum(r["status"] == "pass" for r in results),
         "failed": sum(r["status"] != "pass" for r in results),
-        "by_reference_kind": {kind: sum(1 for r in results for s in r.get("segments", [])
-                                        if s["reference"]["kind"] == kind) for kind in REFERENCE_KINDS},
-        "passed_by_reference_kind": {kind: sum(1 for r in results for s in r.get("segments", [])
-                                               if s["reference"]["kind"] == kind and not s["failures"]
-                                               and r["status"] == "pass") for kind in REFERENCE_KINDS},
+        "by_reference_kind": {kind: sum(ref["kind"] == kind for ref in declared) for kind in REFERENCE_KINDS},
+        "passed_by_reference_kind": {kind: sum(ref["kind"] == kind for ref in passed) for kind in REFERENCE_KINDS},
         # Agreement with a final mix says nothing beyond the outputs listed here.
-        "final_mix_targets": sorted({s["reference"]["target"] for r in results for s in r.get("segments", [])
-                                     if s["reference"]["kind"] == "final_mix"}),
+        "final_mix_targets": sorted({ref["target"] for ref in declared if ref["kind"] == "final_mix"}),
     }
     return report
 

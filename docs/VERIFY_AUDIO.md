@@ -37,11 +37,12 @@ python3 tools/verify_audio.py cases.json --cli /path/to/sdk/bin/ooa \
 }
 ```
 
-- `input` 二选一：`path`（相对清单目录或绝对路径）或 `asset`（`corpus` 清单中的 id）。给出 `corpus` 时先执行语料校验，其结果写入报告；语料不符时整体失败。
+- `input` 二选一：`path`（相对清单目录或绝对路径）或 `asset`（`corpus` 清单中的 id）。给出 `corpus` 时先执行语料校验，其结果写入报告；语料不符时整体失败。每个用例启动前再次核对按语料 ID 引用的文件与登记哈希。文件身份不符时跳过该用例，按文件角色记为 `input_asset_mismatch` 或 `reference_asset_mismatch`。
 - `command` 是 CLI 参数数组，各含一个完整的 `{input}` 与 `{output}` 参数。工具以参数数组启动子进程，不经过 shell。
 - `segments` 按 sidecar 中 `segment` 行的顺序对应每个输出 WAVE；配置变化产生的后续文件同样逐个声明。每段必须声明 `speakers`（扬声器身份名称，按输出顺序）或 `signal_ids`，以及采样率、样本数和参考文件。
-- `reference.kind` 为 `regression`（同一实现先前输出的回归对照）、`independent`（独立参考，例如分别编码的源信号或独立计算）或 `final_mix`（其他产品对某一目标输出的最终混音，例如厂商播放器渲染到 7.1.4 的结果）。`final_mix` 必须用非空的 `reference.target` 写明该目标输出，其他两类不得给出 `target`。与最终混音相符只说明该目标输出一致，不说明源信号、对象或其他布局。报告的 `summary` 按三类分别给出段数（`by_reference_kind`）与通过的段数（`passed_by_reference_kind`），并列出用到的全部 `final_mix_targets`。
-- `reference.offset_frames`（可选，非负整数，默认 0）在比较前丢弃参考开头的若干样本帧，用于参考自带的、已登记的起始延迟（例如语料 `capture.delay_frames` 记录的播放器延迟）。偏移只按声明执行并写入报告，工具不推断偏移。
+- `reference.kind` 为 `regression`（同一实现先前输出的回归对照）、`independent`（独立参考，例如分别编码的源信号或独立计算）或 `final_mix`（其他产品对某一目标输出的最终混音，例如厂商播放器渲染到 7.1.4 的结果）。`final_mix` 必须用非空的 `reference.target` 写明该目标输出，其他两类不得给出 `target`。与最终混音相符只说明该目标输出一致，不说明源信号、对象或其他布局。
+- `summary.by_reference_kind` 统计所选用例声明的各类参考段数，`final_mix_targets` 列出所选用例声明的全部最终混音目标。参考缺失或 CLI 提前退出的用例也计入这两项。`passed_by_reference_kind` 统计通过比较的段数。用例级检查（例如元数据或分段总数）失败时，该用例各段的通过数均记为零。单段比较失败只影响本段通过数和整个用例的状态。
+- `reference.offset_frames`（可选，非负整数，默认 0）声明比较前跳过的参考帧数，例如语料 `capture.delay_frames` 记录的播放器延迟。报告记录声明值和对齐后的参考帧数。偏移超过参考长度时，该段记为 `reference_offset_out_of_range`。跳过的样本仍计入 NaN/Inf 检查。
 - 参考二选一：`wav`（相对清单目录或绝对路径）或 `asset`（`corpus` 清单中的 id，按语料清单核对过的文件）。`--corpus-root DIR` 在运行时代替清单中的 `corpus.root`，语料可放在仓库之外。
 - 参考须在运行前已经存在，且不得位于 `--work` 之内。工具在启动 CLI 前固定每个参考的路径与 SHA-256；比较时参考若与输出是同一文件，或内容已改变，该段即失败。参考缺失或位于工作目录时，该用例不运行 CLI，直接记为失败。
 - `pcm.mode` 为 `exact` 时要求声道数、样本数与全部字节相同；两个声道数相同的零样本段视为相同。`tolerance` 必须同时给出有限的 `max_abs_error` 与 `rms_error`，任一超出即失败。
