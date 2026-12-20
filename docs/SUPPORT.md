@@ -1,6 +1,6 @@
 # OpenObjectAudio 支持范围
 
-库版本 0.2.0，C ABI 1.51，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收，候选范围与逐项证据见[首个稳定 profile](PROFILE.md)。
+库版本 0.2.0，C ABI 1.52，开发预览。范围按输入解码、对象绑定、渲染算法与构建能力分别说明；首个稳定版依照[路线图 M6](ROADMAP.md)验收，候选范围与逐项证据见[首个稳定 profile](PROFILE.md)。
 
 ## 载体与节目
 
@@ -80,7 +80,7 @@ C++ 宿主也可链接实验性 `OpenObjectAudioAdm::adm`，使用匹配的编�
 
 [S-ADM 帧序列](formats/adm-bw64.md#s-adm-帧序列)可通过 [C ABI 1.50](HOST_API.md#s-adm-的-c-接口)、Python 和 C++ 读取。`adm_read` 构建支持全帧、增量、分段文档和配套的交错 float32 PCM。等待同步时按原时钟交付空场景，恢复后按新的 epoch 处理不连续区间。网络传输由宿主负责。
 
-ABI 1.51 的[文件读取器](formats/adm-bw64.md#bxml-与-sxml)直接读取 BXML 和连续 SXML，支持原文及可选 gzip。SXML 使用文件的真实 PCM 格式，节目内保持信号和轨道身份，允许位置与增益更新。文件预检要求各段与 PCM 时钟一致。
+ABI 1.51 的[文件读取器](formats/adm-bw64.md#bxml-与-sxml)直接读取 BXML 和连续 SXML，支持原文及可选 gzip。SXML 使用文件的真实 PCM 格式，节目内保持信号和轨道身份，允许位置与增益更新。文件预检要求各段与 PCM 时钟一致。ABI 1.52 可列出首帧的接口，按 [`transportID`](formats/adm-bw64.md#选择传输映射) 选择一套轨道映射。每次打开使用一个 PCM 来源，跨接口拼接仍待实现。
 
 Cartesian 的 allocentric 面板器、Matrix、ADM HOA 等仍需独立实现。源字段保留、选中处理和最终 PCM 各自构成验收范围。
 
@@ -110,7 +110,7 @@ JOC 的 [48 kHz 双耳输出](HOST_API.md#原生双耳输出)由原生 7.1.4 渲
 | 默认核心 `core` | 提供帧创建、持有和查询，以及 TrueHD 裸流与 DTS-UHD XLL 声道床、点对象与声场解码。能力为 `truehd_decode`、`dts_uhd_objects`。直接配置 CMake 时可用 `OOA_BUILD_STREAMS=OFF` 关闭 DTS 模块 |
 | 仅读取构建 | `adm-read` 在核心上增加 `adm_read`。`read` 进一步增加 `decode`、`joc`、`dts_decode` 和 `dts_fixed_heights`。两者的渲染入口都返回 `OOA_UNSUPPORTED` |
 | 完整构建 | 使用固定的解码、渲染、ADM、IAMF/OAR 和 CLI 依赖，具体组件见 [SDK 构建入口](SDK_BUILD.md) |
-| C ABI | C11 头文件、版本化函数表、旧结构前缀及不可变帧。ABI 1.2 新增 `access_unit_probe`，ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM 读取及视图，ABI 1.5 追加 IAMF 描述符目录与 MP4 中 IAMF 轨的样本表。ABI 1.6 增加原生双耳与扬声器渲染计划，ABI 1.7 增加 TrueHD 读取器，ABI 1.8 增加 DTS 读取器，ABI 1.9 为物理对象增加增益平滑，ABI 1.10 加入读取器和场景渲染器的状态复制。ABI 1.11 为 DTS 增加对象与组选择、可选与生效 ID 位集。ABI 1.12 增加 DTS 声道预卷。ABI 1.13 增加 DTS-HD Mode 1 呈现和查询，1.14 增加 HD Objects v1 和逐帧折叠方式，1.15 增加扩展源及逐点折叠信息，1.16 增加 HD 对象预卷标志，1.17 增加原生 Core 系列查询和呈现，1.18 增加 VQ 查询和原生 DTS 快照，1.19 至 1.21 依次增加 ES 与 96/24、HRA、Express。ABI 1.22 新增场景扬声器的声道床适配标志。ABI 1.23 增加 ACE 配置组与帧视图。ABI 1.24 增加 Express 节目选择，ABI 1.25 增加独立 XLL 呈现与帧标志，ABI 1.26 增加点索引位宽标志，ABI 1.27 增加 DTS-UHD 呈现增益与通用场景输出增益，ABI 1.28 增加 DTS-UHD 节目选择、参与掩码及波形总数，ABI 1.29 增加新点登记、录音棚参考信息和逐元素的平滑重置，ABI 1.30 增加 DTS-UHD Ambisonics 和默认节目的帧类型，ABI 1.31 增加声道床顺序、默认扬声器掩码与布局混音，ABI 1.32 增加矩阵平滑能力查询，ABI 1.33 支持物理点矩阵，ABI 1.34 增加空间控制与四个扬声器角色，ABI 1.35 增加物理点几何。1.36 增加对象属性与调节。1.37 增加 DTS-UHD 呈现响度与动态范围参数。1.38 支持播放电平。1.39 提供 DTS-UHD XLL 峰值码率缓冲状态。1.40 增加 Express 内嵌立体声呈现。1.41 提供 Core 双单声道选择与终止帧对齐样本数。1.42 增加 ExSS 节目选择和资产编号。1.43 增加 ExSS 多资产混音和活动资产掩码。1.44 增加 ExSS 混音前压缩比例和逐帧来源报告。1.45 增加混音节目各资产的 XLL 交付状态。1.46 增加内嵌 Core 跨 AU 交付和物理 AU 计数。1.47 对齐 XLL 残差、XXCH 和混音。1.48 扩展空间呈现、多子流和替换组。1.49 增加 ExSS 异频混音选项和滤波前瞻。1.50 增加 S-ADM 读取与 44.1/88.2 kHz 混音。1.51 增加 XML 载体、压缩与文档序号。按 ABI 1.1 至 1.50 头文件编译的宿主沿用原表前缀。ABI 1.4 发布时的 C 宿主保存在 [`tests/abi/1.4/clients`](../tests/abi/1.4/clients/README.md)，源码与已编译二进制都在当前库上验证；当前为预发布兼容验证阶段 |
+| C ABI | C11 头文件、版本化函数表、旧结构前缀及不可变帧。ABI 1.2 新增 `access_unit_probe`，ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM 读取及视图，ABI 1.5 追加 IAMF 描述符目录与 MP4 中 IAMF 轨的样本表。ABI 1.6 增加原生双耳与扬声器渲染计划，ABI 1.7 增加 TrueHD 读取器，ABI 1.8 增加 DTS 读取器，ABI 1.9 为物理对象增加增益平滑，ABI 1.10 加入读取器和场景渲染器的状态复制。ABI 1.11 为 DTS 增加对象与组选择、可选与生效 ID 位集。ABI 1.12 增加 DTS 声道预卷。ABI 1.13 增加 DTS-HD Mode 1 呈现和查询，1.14 增加 HD Objects v1 和逐帧折叠方式，1.15 增加扩展源及逐点折叠信息，1.16 增加 HD 对象预卷标志，1.17 增加原生 Core 系列查询和呈现，1.18 增加 VQ 查询和原生 DTS 快照，1.19 至 1.21 依次增加 ES 与 96/24、HRA、Express。ABI 1.22 新增场景扬声器的声道床适配标志。ABI 1.23 增加 ACE 配置组与帧视图。ABI 1.24 增加 Express 节目选择，ABI 1.25 增加独立 XLL 呈现与帧标志，ABI 1.26 增加点索引位宽标志，ABI 1.27 增加 DTS-UHD 呈现增益与通用场景输出增益，ABI 1.28 增加 DTS-UHD 节目选择、参与掩码及波形总数，ABI 1.29 增加新点登记、录音棚参考信息和逐元素的平滑重置，ABI 1.30 增加 DTS-UHD Ambisonics 和默认节目的帧类型，ABI 1.31 增加声道床顺序、默认扬声器掩码与布局混音，ABI 1.32 增加矩阵平滑能力查询，ABI 1.33 支持物理点矩阵，ABI 1.34 增加空间控制与四个扬声器角色，ABI 1.35 增加物理点几何。1.36 增加对象属性与调节。1.37 增加 DTS-UHD 呈现响度与动态范围参数。1.38 支持播放电平。1.39 提供 DTS-UHD XLL 峰值码率缓冲状态。1.40 增加 Express 内嵌立体声呈现。1.41 提供 Core 双单声道选择与终止帧对齐样本数。1.42 增加 ExSS 节目选择和资产编号。1.43 增加 ExSS 多资产混音和活动资产掩码。1.44 增加 ExSS 混音前压缩比例和逐帧来源报告。1.45 增加混音节目各资产的 XLL 交付状态。1.46 增加内嵌 Core 跨 AU 交付和物理 AU 计数。1.47 对齐 XLL 残差、XXCH 和混音。1.48 扩展空间呈现、多子流和替换组。1.49 增加 ExSS 异频混音选项和滤波前瞻。1.50 增加 S-ADM 读取与 44.1/88.2 kHz 混音。1.51 增加 XML 载体、压缩与文档序号。1.52 增加文件传输映射。按 ABI 1.1 至 1.51 头文件编译的宿主沿用原表前缀。ABI 1.4 发布时的 C 宿主保存在 [`tests/abi/1.4/clients`](../tests/abi/1.4/clients/README.md)，源码与已编译二进制都在当前库上验证；当前为预发布兼容验证阶段 |
 | Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供 E-AC-3 基础与完整场景解码、DTS 具名声道与 DTS-UHD 点对象及声场、ADM/BW64 读取（节目、TrackUID 与 CHNA 等元数据、场景帧、seek）、IAMF 解码（描述符目录、presentation 选择、原生参数）、场景检查（对象、床、运动与 OAMD 来源），以及通用场景（扬声器与双耳）、原生 OAMD 与 OAR 扬声器／双耳渲染、reset 与排空；数据缺省复制为 Python 对象，渲染所需的库内帧以显式持有的引用交付，并报告所加载库的 ABI、版本、全部能力（含 ADM、IAMF、OAR）与原生渲染算法；播放与设备输出不在范围内，见 [PYTHON.md](PYTHON.md) |
 | 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建核心、仅读取、核心加 ADM 读取或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | 解码会话、读取器与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。回调消费准备好的 PCM 或执行 `OOA_CAP_OAMD_PREPARE` 的[扬声器计划](HOST_API.md#工作线程准备与回调执行) |

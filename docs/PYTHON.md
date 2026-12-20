@@ -794,7 +794,7 @@ with library.dts_reader(presentation="uhd_objects") as reader, library.renderer(
 
 ## ADM/BW64 读取
 
-`library.adm_reader(source, *, programme=None, epoch=0, complementary_objects=(), xml_carrier=None)` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；成员选择需要 SDK 的函数表包含 `adm_complementary_group`。缺少此入口时，显式选择抛出 `ooa.Error`（`abi_mismatch`），默认选择仍可使用。成员不属于所选呈现的互补组时抛出 `ooa.Error`（`invalid_argument`）。
+`library.adm_reader(source, *, programme=None, epoch=0, complementary_objects=(), xml_carrier=None, transport_id=None)` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；成员选择需要 SDK 的函数表包含 `adm_complementary_group`。缺少此入口时，显式选择抛出 `ooa.Error`（`abi_mismatch`），默认选择仍可使用。成员不属于所选呈现的互补组时抛出 `ooa.Error`（`invalid_argument`）。
 
 ```python
 with library.adm_reader("input.wav", programme="APR_1001") as reader:
@@ -825,6 +825,24 @@ with library.adm_reader("programme.wav", xml_carrier="sxml") as reader:
         meta = reader.current_metadata
         print(frame.start_sample, meta.xml_carrier, meta.serial_document)
 ```
+
+### 传输映射
+
+对大型文件可以直接传路径或可定位的二进制流。不可变的 `bytes` 在读取期间由 Python 封装持有，`bytearray` 和 `memoryview` 在打开时复制为快照。关闭读取器会释放它持有的输入缓冲区。
+
+`library.can_read_adm_transports()` 查询 ABI 1.52 文件映射能力，对应 `capability_report()["adm_transports"]`。`library.adm_transports(source)` 返回首个 SXML 帧声明的 `AdmTransport` 元组。每项提供 `id`、可选的 `name`、`track_count` 和 `uid_count`。如果同一文件也包含静态场景，传入 `transport_id` 会选用 SXML。
+
+```python
+for interface in library.adm_transports("recording.wav"):
+    print(interface.id, interface.name, interface.track_count, interface.uid_count)
+
+with library.adm_reader("recording.wav", transport_id="TP_0002", programme="APR_1001") as reader:
+    print(reader.metadata.transport_id)
+    for binding in reader.metadata.bindings:
+        print(binding.track_uid, binding.physical_track)
+```
+
+`current_metadata.transport_id` 跟随实际读取或跳转后的快照。旧版库、静态 ADM 及仅由 CHNA 指定轨道的快照返回 `None`。在缺少该能力的库上尝试枚举或显式选择会抛出 `CapabilityError`。
 
 ## S-ADM 帧读取
 
