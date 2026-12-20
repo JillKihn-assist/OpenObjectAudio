@@ -819,6 +819,14 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 
 `library.can_read_adm_matrix_chain()` 查询 ABI 1.56 的[矩阵链](formats/adm-bw64.md#编码与解码矩阵链)。`binding.matrix_encode_pack_id` 给出编码 pack。原始输入通过静态编码级时，`term.encoding` 提供中间声道、解码项下标、两级增益和各自延迟。`term.delay_samples` 已合计两级延迟。单级输入的 `term.encoding` 为 `None`。
 
+`library.can_read_adm_matrix_controls()` 查询 ABI 1.58 的[矩阵变量和极性](formats/adm-bw64.md#矩阵变量和极性)。`adm_reader`、`adm_multi_reader` 和 `adm_serial_reader` 都接受 `matrix_variables`。默认 `None` 保持参考渲染范围。传 `{}` 允许显式的整数半周相移，传名称到实数或十进制字符串的映射可绑定系数。精确的毫秒延迟建议传十进制字符串。
+
+```python
+values = {"g": 0.5, "ph": 180, "lag": "0.03125"}
+with library.adm_reader("input.wav", matrix_variables=values) as reader:
+    frame = reader.read(1024)
+```
+
 `library.can_read_adm_matrix_dynamic()` 查询 ABI 1.57 的双级时序。若 `term.bus_index is not None`，用 `bus = binding.matrix_buses[term.bus_index]` 查找编码声道。`bus.channel_id` 给出身份，`bus.matrix_terms` 和 `bus.matrix_blocks` 给出编码输入与块时序。此时外层的 `term.delay_samples` 仅表示解码延迟。每份快照独立编号。
 
 `library.can_render_adm_allocentric()` 和 `library.can_render_adm_allocentric("scene_binaural")` 分别查询扬声器和双耳可用性。创建时传 `library.renderer("7.1.4", sample_rate=48000, adm_cartesian="allocentric")` 为 Cartesian 对象选用扬声器立方体。默认 `adm_cartesian="polar"` 保持原有转换。ABI 1.57 可用 `library.can_render_adm_allocentric_direct()` 或 `library.can_render_adm_allocentric_direct("scene_binaural")` 查询原生 DirectSpeakers。`adm_cartesian="direct"` 仅对 DirectSpeakers 生效，`"all"` 同时启用两项。`x_min` 到 `z_max` 六个可选边界以 `None` 表示省略。

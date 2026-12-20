@@ -2,6 +2,20 @@
 
 本文定义格式能力的证明条件。验收记录应标明库版本、依赖版本、语料哈希、配置、参考实现、比较方法和未覆盖范围。表中的门槛是验收要求；实现状态由对应测试记录确认。
 
+## ABI 1.58 的外部写入与控制验证
+
+[互通脚本](../tools/verify_adm_interop.py)使用 [EBU EAR 5bb17b4](https://github.com/ebu/ebu_adm_renderer/tree/5bb17b4278e8e67f24f90efb7a81a8aea7aed4f3) 制作 8 份 48 kHz、24 位的 BS.2076-2 BW64 文件。三份 Cartesian DirectSpeakers 使用不同时间表示，五份静态 Matrix 覆盖直接矩阵和两级链的原始、中间及预混输入。脚本用 EAR 和 `ooa` 独立渲染至 2.0、5.1、7.1、5.1.2 顶前、5.1.4、7.1.4，核对帧数、采样率、扬声器身份及各声道 PCM。首次运行由 uv 获取脚本指定的测试依赖。
+
+```sh
+uv run --python 3.12 tools/verify_adm_interop.py --ooa /path/to/sdk/bin/ooa
+```
+
+macOS arm64 Release 下，按 PCM24 的解码幅度约定将 EAR 结果乘以 `(2²³ − 1) / 2²³` 后，48 组共 4,747,200 个采样值的最大绝对差小于 1.25×10⁻⁸。1.57 能读的 36 组与原结果逐样本一致，另外 12 组覆盖短小数与不等宽采样计数。EAR 的静态矩阵验收范围与 OOA 扩展分开。
+
+[Matrix 控制测试](../tests/adm_matrix_controls.py)按每个采样点的线性增益、块极性和精确延迟独立计算期望值。覆盖直接矩阵、静态级联、两级独立时钟、换轨与 SXML 跳转，比较 PCM 和宿主取得的有效系数。[逐帧测试](../tests/adm_serial_tests.cpp)在同一条时间线上交替使用长式时间和绝对采样计数，核对起点、同步状态与整段输出。
+
+[PSR 基准](../tools/benchmark_psr.py)以 1.57 为基线，在四种布局中共比较 76 组、10,395,648 个 PCM 值，逐位一致。7.1.4 的 354° × 354° 矩形扩散由 49.19 降至 26.64 µs/采样点。同宽度的弧形与球冠叠加时，水平移动由 42.24 降至 26.50 µs，自由移动由 82.69 降至 76.57 µs。每条合成轨迹为 8 个 256 帧块，计时含 Python 输出复制。这三组仍超过 48 kHz 的 20.83 µs 单采样时间。
+
 ## ABI 1.57 的扬声器路由、矩阵时序与 PSR
 
 [Cartesian DirectSpeakers](../tests/adm_cartesian_direct.py)使用[自写 BW64](../tests/fixtures/adm_cartesian_direct.py)。在下节的 9 种布局上与 [Python EAR 5bb17b4](https://github.com/ebu/ebu_adm_renderer/tree/5bb17b4278e8e67f24f90efb7a81a8aea7aed4f3) 比较。90 组输出共 127,920 个 PCM 值，最大绝对差 2.47×10⁻⁸。12 个 common pack 的 1,017 组映射，最大增益差 2.98×10⁻⁸。仅低通的 LFE 判定按 [BS.2127-1 §6.3](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en) 单独验证，原生路径使用 120 Hz，参考版本使用 200 Hz。保留默认路由时，81 组 PCM 与 27 组原点输入的拒绝状态和位置均与 1.56 一致。

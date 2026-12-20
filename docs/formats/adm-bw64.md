@@ -81,7 +81,7 @@ ABI 1.54 按 [BS.2127-1 §5.2.6、§6.6](https://www.itu.int/dms_pubrec/itu-r/re
 | Matrix pack 与输入 AC | 各行按系数顺序用双精度累加，乘入矩阵块增益，输出 float 平面 | `matrix_channel_id` 标记矩阵 AC，`matrix_terms` 保留每项的源轨与增益 |
 | Matrix pack 与矩阵 AC | 已混合的 PCM 直接交给对应输出声道 | 绑定自身标记轨号与 UID，系数列表为空 |
 
-每个实例须有实体 UID 可以判断处理方式。支持显式静音输入、负线性系数和 dB 增益。按 [BS.2076-3 §12](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=71)，`-inf` dB 对应静音。预混轨已包含声明的延迟，可直接读取。需要相位或变量控制时返回 `unsupported`。输入和输出的轨数可以不同。预算按实际样本字宽、交错输入和可能交付的平面数计算。
+每个实例须有实体 UID 可以判断处理方式。支持显式静音输入、负线性系数和 dB 增益。按 [BS.2076-3 §12](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=71)，`-inf` dB 对应静音。预混轨已包含声明的延迟，可直接读取。默认配置遇到显式相位或变量引用时返回 `unsupported`。输入和输出的轨数可以不同。预算按实际样本字宽、交错输入和可能交付的平面数计算。
 
 ABI 1.55 支持原始输入的非负延迟和分段矩阵。以采样点 `n` 为例，一行输出为 `g(n) × Σ cᵢ(n) xᵢ(n − dᵢ)`。每项的延迟在块内保持恒定。按 [BS.2127-1 §6.6.4](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2127-1-202311-I%21%21PDF-E.pdf#page=35) 以十进制毫秒计算 `dᵢ = ceil(采样率 × delay / 1000 − 0.5)`。恰好半个采样点时向零取整。延迟只改变该路输入，输出时钟和节目长度保持原值。
 
@@ -91,6 +91,27 @@ OOA 依据 [BS.2076-3 §9.3](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-B
 - 连续逐帧输入按 UID 和输入声道 ID 保留历史。同一输入可以移至另一物理轨。首次同步或重同步前的波形按静音处理。新快照实际需要已经丢弃的输入时，`push` 返回 `unsupported`。若所需输入都来自新帧，可直接启用延迟。
 
 `ooa tracks` 列出物理输入参与的输出，`ooa inspect` 和 `ooa render` 的 `binding` 记录按输出列出输入项。见 [C 宿主接口](../HOST_API.md#矩阵来源与近场参数)与[自写素材](../../tests/fixtures/adm_matrix.py)。
+
+## 矩阵变量和极性
+
+[BS.2076-3 表 A1-16](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=22) 描述了系数属性及其单位。[BS.2127-1 §6.6.4](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2127-1-202311-I%21%21PDF-E.pdf#page=35) 的参考渲染范围排除显式 `phase` 和变量。ABI 1.58 提供显式开启的 OOA 扩展。直接矩阵、编码行与解码行共用下列规则。
+
+| 常量 | 变量 | 处理 |
+| --- | --- | --- |
+| `gain` | `gainVar` | 变量给出有符号线性增益，负值翻转极性。`gainUnit` 仅用于常量 |
+| `phase` | `phaseVar` | 单位为度。180° 的偶数倍保持极性，奇数倍翻转极性。其他角度返回 `unsupported` |
+| `delay` | `delayVar` | 非负毫秒数，沿用[逐级延迟取整](#direct-matrix) |
+
+每个参数的常量和变量只能选其一。宿主在创建读取器时提供一组名称与十进制值，同一组绑定适用于所有快照和跳转。名称区分大小写，首尾不能有空白，首字符不能是正负号。XML 引用 `-g` 表示取变量 `g` 的相反数。缺少绑定返回 `unsupported`。读取器检查选中矩阵链的所有系数，按轨道形态仅执行需要的处理级。
+
+[块插值](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=63)先对解析后的系数增益和行增益分别插值。新块的相位与延迟从块首生效。若系数从 1 渐变到 0.5，且相位从 0° 切到 180°，四个采样点的有效系数为 −1、−0.875、−0.75、−0.625。元数据中的系数两端均已计入该块极性。
+
+`programmes`、`tracks`、`inspect` 和 `render` 支持 `--adm-matrix-controls`。`--adm-matrix-var` 每次绑定一个变量，并自动开启扩展。最后一个等号分隔名称与值。
+
+```sh
+ooa inspect input.wav --adm-matrix-controls
+ooa render input.wav --target 7.1.4 --adm-matrix-var g=0.5 --adm-matrix-var ph=180 --adm-matrix-var lag=0.03125 -o mix.wav
+```
 
 ## 编码与解码矩阵链
 
@@ -141,6 +162,8 @@ programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativ
 多个元素可引用同一信号，每帧按信号 ID 交付一份 PCM 平面。逐帧输入中的非零参考半径声场按节目、内容、对象路径与 pack 实例保留元素身份，按 UID 标记信号，换轨时沿用该信号的滤波历史。物理轨号由绑定提供。静音槽可以共用零平面，各自保留槽位身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
 
 ## 时间与增益
+
+[BS.2076-2 §5.11](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-2-201910-S%21%21PDF-E.pdf#page=49) 的长式时间允许可变位数。`00:00:00.1` 与 `00:00:00.4800S48000` 都是 1/10 秒，读取器保留原文。[BS.2076-3 §5.13](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=55) 的十进制秒至少五位小数，长式采样时间的分子、分母等宽。短式 `interpolationLength` 单独按文档版本解析。
 
 文件样本 0 对应所选节目的起点。`audioProgramme.start` 是对外时间码。存在 `end` 时，声明时长为 `end − start`，声明帧数向上取整，实际可读帧数为声明帧数与源 PCM 帧数的较小值。缺少 `end` 时读取到源末尾。元数据分别交付源长度、声明长度与实际长度。
 
@@ -250,6 +273,8 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 ### 同步合同
 
+[BS.2125-1 表 9](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2125-1-202205-I%21%21PDF-E.pdf#page=18) 允许帧起点和时长使用短式采样计数，如 `0S48000` 或 `500000S48000`。省略时、分的十进制秒只适用于帧时长。帧头及局部时间的十进制秒须至少五位小数，长式采样计数须等宽。
+
 | 项目 | 规则 |
 | --- | --- |
 | 时钟 | 样本 0 为所选 `audioProgramme` 的 `start`（未选择时取 ID 最小的 programme，尚无 programme 时为时间 0）。帧 `start` 与 `audioProgramme.start` 使用同一时间基准，帧的首样本为 `(start − programme start) × fs`。帧起点相对节目起点的偏移与 `duration` 须落在整样本上，帧起点早于节目起点返回 `invalid` |
@@ -332,4 +357,4 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-矩阵相位和变量控制、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
+非整半周相移、其他 S-ADM 运输方式及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
