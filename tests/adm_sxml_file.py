@@ -258,12 +258,13 @@ class AdmFileTests(unittest.TestCase):
     def test_render_native_frames_after_reader_close(self):
         if not self.library.capabilities()["scene_render"]:
             self.skipTest("requires the scene renderer")
-        with self.library.adm_reader(wave(), epoch=3) as reader:
+        with self.library.adm_reader(wave(divided=True, compressed=self.gzip), epoch=3) as reader:
             frames = list(iter(lambda: reader.read_native(13), None))
         for frame in frames:
             self.addCleanup(frame.release)
         front = ["front_left", "front_right", "centre"]
-        for layout, width in (("2.0", 2), ("5.1", 6), ("7.1", 8), ("7.1.2", 10), ("7.1.4", 12)):
+        for layout, width in (("2.0", 2), ("5.1", 6), ("7.1", 8), ("5.1.4", 10),
+                              ("7.1.2", 10), ("7.1.4", 12), ("9.1.6", 16)):
             with self.subTest(layout=layout), self.library.renderer(layout, sample_rate=48000, epoch=3) as renderer:
                 self.assertEqual([s.name for s in renderer.speakers[:3]], front[:width])
                 start = 0

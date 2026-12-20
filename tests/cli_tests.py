@@ -2616,6 +2616,29 @@ class AdmFileTests(unittest.TestCase):
         self.assertGreater(right_channel[0], 0.1)
         self.assertAlmostEqual(left[0], right_channel[0], places=6)
 
+    def test_late_serial_diffuse_preserves_earlier_direct_sound_delay(self):
+        self.require_renderer()
+        if not self.sxml:
+            self.skipTest("requires SXML file input")
+        from fixtures.adm_sxml import sample, wave
+
+        def diffuse_centre(xml):
+            if b"FF_00000003" in xml:
+                return xml.replace(b"<jumpPosition>", b"<diffuse>0.5</diffuse><jumpPosition>", 1)
+            return xml
+
+        path, output = self.work / "late.wav", self.work / "late-51.wav"
+        path.write_bytes(wave(edit_xml=diffuse_centre, compressed=self.gzip))
+        self.run_cli("render", path, "--target", "5.1", "-o", output)
+        left, right, centre, *rest = wave_planes(output)
+        self.assertEqual(len(left), 144 + 511)
+        # The last interval requires decorrelation. The two preceding point
+        # sources already have the matching direct-path delay at sample 0.
+        self.assertEqual(left[255:303], [sample(2, i) for i in range(48)])
+        self.assertEqual(right[303:351], [sample(2, i) for i in range(48, 96)])
+        self.assertTrue(any(centre[255 + 144:]))
+        self.assertFalse(any(any(plane) for plane in rest))
+
     def test_diffuse_programmes_render_with_decorrelation(self):
         rows = self.rows("inspect", self.work / "diffuse.wav")
         self.assertEqual((rows[0]["diffuse"], rows[0]["export_extent"]), (True, "readable_frames_then_renderer_tail"))
