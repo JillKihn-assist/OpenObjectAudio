@@ -68,8 +68,9 @@ inline constexpr auto virtual7 = virtual_hull(equator7, {6, 4, 1, 2, 0, 3, 5});
 // §6.3.3.6. Project each virtual speaker to three equatorial rays at
 // azimuth offsets -45, 0, +45. The centre hits the same-index speaker.
 // Sum their powers, with each outer ray attenuated by 3 dB.
-template<std::size_t N, std::size_t Faces>
-auto virtual_folds(const std::array<Vector, N>& equator, const Hull<2 * N, Faces>& hull) noexcept {
+template<std::size_t N, std::size_t Vertices, std::size_t Faces>
+auto virtual_folds(const std::array<Vector, N>& equator, const Hull<Vertices, Faces>& hull) noexcept {
+    static_assert(Vertices == 2 * N);
     constexpr double side_power = 0.5011872336272722;
     std::array<std::array<double, N>, N> folds{};
     for (unsigned i = 0; i < N; ++i) {
@@ -92,8 +93,9 @@ auto output(const std::array<double, N>& gains) noexcept {
     return normalized(out);
 }
 
-template<std::size_t N>
-auto folded(const std::array<double, 2 * N>& gains, const std::array<std::array<double, N>, N>& folds) noexcept {
+template<std::size_t Vertices, std::size_t N>
+auto folded(const std::array<double, Vertices>& gains, const std::array<std::array<double, N>, N>& folds) noexcept {
+    static_assert(Vertices == 2 * N);
     std::array<double, N> mixed{};
     for (unsigned i = 0; i < N; ++i) {
         mixed[i] = gains[i];
