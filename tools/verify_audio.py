@@ -325,7 +325,9 @@ class Sidecar:
     """Reads the CLI JSONL report one row at a time and keeps only what checks need.
 
     A segment_end closes the open segment only when it names the same file; an end that
-    names another file, or arrives with no segment open, is kept as an orphan."""
+    names another file, or arrives with no segment open, is kept as an orphan.
+    Single-output exports such as TrueHD and DTS ranges instead name no file
+    and report exported_samples in the final end record."""
 
     def __init__(self, path: Path, checks: list[dict]):
         self.segments = []
@@ -346,6 +348,11 @@ class Sidecar:
                     else:
                         self.orphan_ends.append({"file": row.get("file"), "samples": row.get("samples"),
                                                  "open_segment": open_segment.get("file") if open_segment else None})
+                elif (kind == "end" and open_segment is not None and len(self.segments) == 1
+                      and "file" not in open_segment and type(row.get("exported_samples")) is int):
+                    open_segment.update(file=path.name.removesuffix(".jsonl"), ended=True,
+                                        end_samples=row["exported_samples"])
+                    open_segment = None
                 for entry in self.metadata:
                     check = entry["check"]
                     if kind != check["type"]:
@@ -483,9 +490,13 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
     if produced is None:
         failures.append("missing_segment")
         return result
+    if not isinstance(produced.get("file"), str) or not produced["file"]:
+        failures.append("sidecar_missing_file")
+        return result
     output = directory / produced["file"]
     reference_path = pinned["path"]
-    actual_speakers = [speaker.get("name") for speaker in produced.get("speakers") or []]
+    order = produced.get("speakers", produced.get("channel_order"))
+    actual_speakers = [speaker.get("name") for speaker in order or []]
     result["speakers"] = {"expected": expected.get("speakers"), "actual": actual_speakers}
     if expected.get("speakers") is not None and actual_speakers != expected["speakers"]:
         failures.append("speaker_identity")

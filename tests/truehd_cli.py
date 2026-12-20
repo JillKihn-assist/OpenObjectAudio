@@ -117,6 +117,33 @@ class TruehdCliTests(RenderCase):
         segment, = [row for row in rows if row['type'] == 'segment']
         self.assertEqual(segment['leading_silence'], 0)
 
+    def test_verify_delayed_final_mix(self):
+        # Exercise the single-output sidecar with an authored 13-frame delay.
+        delayed = self.source('delay.mp4', mp4((self.units, 48000, None, 366),
+                                               elst=edit_list((-1, 13), (0, 353))))
+        self.invoke('render', delayed, '--target', '5.1')
+        raw = self.source('source.thd', self.raw)
+        speakers = ['front_left', 'front_right', 'centre', 'lfe', 'surround_left', 'surround_right']
+        reference = {'kind': 'final_mix', 'target': '5.1', 'wav': self.wav.name, 'offset_frames': 13}
+        case = {'id': 'delayed', 'input': {'path': raw.name},
+                'command': ['render', '{input}', '--target', '5.1', '-o', '{output}'],
+                'segments': [{'sample_rate': 48000, 'samples': 353, 'speakers': speakers,
+                              'reference': reference, 'pcm': {'mode': 'exact'}}]}
+        tool = Path(__file__).resolve().parents[1] / 'tools' / 'verify_audio.py'
+        for label, expected in [('aligned', 0), ('swapped', 1)]:
+            if label == 'swapped':
+                speakers[0], speakers[1] = speakers[1], speakers[0]
+            manifest = self.root / 'cases.json'
+            manifest.write_text(json.dumps({'schema_version': 1, 'cases': [case]}))
+            call = subprocess.run([sys.executable, '-B', tool, manifest, '--cli', self.cli,
+                                   '--work', self.root / label], capture_output=True, text=True)
+            self.assertEqual(call.returncode, expected, call.stderr or call.stdout)
+            report = json.loads(call.stdout)
+            self.assertEqual(report['summary']['passed_by_reference_kind']['final_mix'], int(not expected))
+            segment = report['cases'][0]['segments'][0]
+            self.assertEqual(segment['samples']['sidecar'], 353)
+            self.assertEqual(segment['failures'], ['speaker_identity'] if expected else [])
+
     def test_replay_checkpoint_budget(self):
         # Reverse 160 AU excerpts, then alternate repeated starts with
         # forward jumps past the original frontier and back to the head.

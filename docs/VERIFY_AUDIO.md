@@ -53,7 +53,7 @@ python3 tools/verify_audio.py cases.json --cli /path/to/sdk/bin/ooa \
 
 - 输出与参考可以是 IEEE float32，或 16、24、32 位整数 PCM 的 RIFF/RF64 WAVE（含 `WAVE_FORMAT_EXTENSIBLE`）。整数样本按 `值 ÷ 2^(位数−1)` 换成 float32 再比较，等于该值的 float 输出逐位相同；报告记录两边的 `sample_format`。两者按固定块大小流式读取，sidecar 逐行读取，长音频不整体载入内存。
 - 声道保持原始顺序，样本保持原始时间对齐，不交换声道、不归一化增益；除声明的 `reference.offset_frames` 外不平移。采样率、声道数、样本数分别核对。
-- sidecar 的每个 `segment` 须由同一文件名的 `segment_end` 结束；缺少结束记录的段记为 `sidecar_missing_end`，文件名与当前段不符或没有对应段的结束记录记为 `sidecar_orphan_end` 并列出其文件名。`segment` 记录的 `rate` 与 WAVE 实际采样率不符记为 `sidecar_sample_rate`，结束记录的样本数与 WAVE 帧数不符记为 `sidecar_sample_count`。
+- 多段输出的每个 `segment` 须由同一文件名的 `segment_end` 结束。TrueHD 渲染与 DTS 区间导出只写一个文件，使用输出文件名、`channel_order` 或 `speakers` 中的扬声器身份和 `end.exported_samples` 进行核对。缺少结束记录的段记为 `sidecar_missing_end`，文件名与当前段不符或没有对应段的结束记录记为 `sidecar_orphan_end` 并列出其文件名。`segment` 记录的 `rate` 与 WAVE 实际采样率不符记为 `sidecar_sample_rate`，结束记录的样本数与 WAVE 帧数不符记为 `sidecar_sample_count`。
 - 输出或参考的 `WAVE_FORMAT_EXTENSIBLE` 声道掩码非零且可解释（每个置位都有对应的扬声器名、置位数不多于声道数）时，按置位从低到高得到前若干声道的扬声器名，与清单声明的 `speakers` 逐路比较，不符分别记为 `output_speaker_identity` 或 `reference_speaker_identity`。普通 float WAVE、零掩码、含无名置位或置位多于声道的掩码不提供可核对的身份，只声明 `signal_ids` 的对象信号也不看掩码；这些情况仍按 sidecar 的扬声器与信号身份核对。
 - 逐声道报告最大绝对误差、RMS 误差、首个不同样本位置，以及输出和参考中的 NaN/Inf 个数。任何非有限样本都使校验失败；与 NaN 的差值按无穷大计。样本数不同时，重叠部分照常比较并同时报告样本数失败。
 - 报告记录工具版本、清单摘要、CLI 路径与摘要、`ooa capabilities` 给出的库版本与 ABI、每个输入/输出/参考的 SHA-256、执行参数、子进程退出码与 stderr 末尾，以及每项失败原因。
