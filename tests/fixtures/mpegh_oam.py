@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MPEG-H LC point objects with an optional channel bed."""
+from .mpegh_bed import ELEMENTS, LAYOUTS, audio_bits, reference as bed_reference
+from .mpegh_fd import N, align, bits, reference as cosine
+
+
+# Each row is (signed azimuth, signed elevation, radius, signed gain).
+# Units are 1.5°, 3°, 2^(q/3)/2 and (q-32)/2 dB. Spread is fixed at 0.
+START = ((20, 10, 3, 32), (-20, -10, 3, 20))
+MIDDLE = ((10, 0, 3, 20), (-10, 0, 3, 32))
+MOVED = ((5, 3, 3, 16), (-10, 0, 3, 32))
+END = ((5, 3, 3, 16), (-40, 15, 3, -8))
+WIDTHS = (8, 6, 4, 7)
+ELEMENT = {'S': '000000', 'P': '0100000000', 'F': '10'}
+
+
+def word(value, width):
+    return f'{value % (1 << width):0{width}b}'
+
+
+def intra(objects, *, fixed_radius=False, spread=0):
+    # ISO/IEC 23008-9:2023 §5.14.7–8. Intra fields are grouped by
+    # property. Common values (01) can diverge later, fixed ones (1) cannot.
+    if len(objects) == 1:
+        return '1' + ''.join(word(v, w) for v, w in zip(objects[0], WIDTHS)) + word(spread, 7)
+    data = '1'
+    for field, (values, width) in enumerate(zip(zip(*objects), WIDTHS)):
+        if field == 2 and fixed_radius:
+            data += '1' + word(values[0], width)
+        elif len(set(values)) == 1:
+            data += '01' + word(values[0], width)
+        else:
+            data += '00' + ''.join(word(v, width) for v in values)
+    return data + '1' + word(spread, 7)
+
+
+# Dynamic updates are object-major. With nbits=4 the first object moves
+# by (-5, +3, 0, -4) codes. Only the second gets a new absolute value.
+DELTA = '00' '1' '010' '1' '1011' '1' '0011' '0' '1' '1100' '0'
+ABSOLUTE = '01' '0' '1' + ''.join(word(v, w) for v, w in zip(END[1], WIDTHS))
+
+
+def metadata(step=512):
+    """Unframed extension payload bytes of the independent and dependent AUs."""
+    first, second = intra(START), intra(MIDDLE)
+    if step == 1024:
+        return align(second), align(DELTA)
+    if step == 512:
+        return align('1' + first + '1' + second), align('1' + DELTA + '1' + ABSOLUTE)
+    # Four slots, with absent interior and trailing updates.
+    return align('1' + first + '0' + '1' + second + '0'), align('1' + DELTA + '00' + '1' + ABSOLUTE)
+
+
+def bed_elements(cicp):
+    return 'P' if cicp == 2 else ELEMENTS[cicp]
+
+
+def config(bed=False, *, preroll=False, step=512, last=False, oam=None, sequence='SS',
+           default=0, reference=None, delay=False, bed_cicp=0):
+    # LC Level 2 or 3, 48 kHz, 1024 samples. A bed may have its own
+    # CICP layout independently of the programme reference layout.
+    cicp = bed_cicp or (2 if bed else 0)
+    reference = reference or cicp or 2
+    channels = len(LAYOUTS[cicp]) if cicp else 0
+    count = len(sequence) + sequence.count('P')
+    level = 12 if channels + count <= 9 else 13
+    header = word(level, 8) + '00011' '001' '0' + str(int(delay)) + '00' + word(reference, 6)
+    groups = '00000'
+    bed_ids = ''
+    if cicp:
+        groups = '00001' '000' + word(channels - 1, 5)
+        groups += '0' if cicp == reference else '1' '00' + word(cicp, 6)
+        bed_ids = bed_elements(cicp)
+    groups += '001' + word(count - 1, 5)
+    if oam is None:
+        length = '1' if step == N else '0' + word(step // 64 - 1, 6)
+        oam = align('1' + length + '001')  # Low delay, room coordinates, uniform spread.
+    size = '1' + word(default - 1, 8) if default else '0'
+    ext = '11' '0101' + word(len(oam), 4) + size + '0' + bits(oam)
+    elements = '11' '0011' '0000' '00' if preroll else ''
+    elements += ''.join(ELEMENT[k] for k in bed_ids)
+    objects = ''.join(ELEMENT[k] for k in sequence)
+    elements += objects + ext if last else ext + objects
+    return align(header + groups + word(len(sequence) + len(bed_ids) + preroll, 4) + '0' + elements + '0')
+
+
+def au(index, payload, bed=False, *, roll='', last=False, sequence='SS', use_default=False, bed_cicp=0):
+    data = str(1 - index) + roll
+    cicp = bed_cicp or (2 if bed else 0)
+    if cicp:
+        data += audio_bits(cicp, index, sequence=bed_elements(cicp))
+    ext = '0'
+    if payload is not None:
+        ext = ('11' if use_default else '10' + word(len(payload), 8)) + bits(payload)
+    if cicp > 2:
+        # The multichannel bed already uses bin 6 for C. Give the two
+        # object SCEs distinct global gains after their FD and TNS bits.
+        objects = ''
+        for i, kind in enumerate(sequence):
+            sce = audio_bits(2, index, sequence=kind, frequencies=(6 + i,))
+            gain = int(sce[2:10], 2) + (3 if i == 0 else -3)
+            objects += sce[:2] + word(gain, 8) + sce[10:]
+    else:
+        objects = audio_bits(2, index, sequence=sequence, frequencies=(6, 7))
+    return align(data + (objects + ext if last else ext + objects))
+
+
+def roll(prior):
+    # Same configuration, no crossfade, one hidden independent AU.
+    body = '0000' '00' '01' + word(len(prior), 16) + bits(prior)
+    return '10' + word(len(body) // 8, 8) + body
+
+
+def frames(bed=False, *, preroll=False, step=512, last=False):
+    first, second = metadata(step)
+    extension = ''
+    if preroll:
+        # The hidden AU ends at START, the first main AU at MIDDLE.
+        prior_md = align(intra(START) if step == N else ('1' + intra(START)) * (N // step))
+        prior = au(0, prior_md, bed, roll='0', last=last)
+        extension = roll(prior)
+    return (au(0, first, bed, roll=extension, last=last),
+            au(1, second, bed, roll='0' if preroll else '', last=last))
+
+
+def reference(bed=False, *, preroll=False, bed_cicp=0):
+    """Dry PCM from the authored spectral coefficients in signal order."""
+    cicp = bed_cicp or (2 if bed else 0)
+    planes = []
+    for k, scale in ((6, 183), (7, 177)) if cicp > 2 else ((6, 180), (7, 180)):
+        first = ([(k, -2 if k % 2 else 1, scale)],)
+        second = ([(k ^ 1, 1 if k % 2 else -1, scale + 4)],)
+        planes.append([x for x, in cosine([first] * (1 + preroll) + [second])][-2*N:])
+    objects = list(zip(*planes))
+    if not cicp:
+        return objects
+    return [direct + pair for direct, pair in zip(bed_reference(cicp, preroll=preroll), objects)]

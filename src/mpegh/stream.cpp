@@ -204,7 +204,7 @@ Error read_elements(BitReader& bits, MpeghConfig& config, unsigned signals) {
         unsigned type;
         if (!read(bits, 2, type)) return "truncated MPEG-H element type";
         if (type == 3) {
-            std::uint64_t id, bytes, default_length;
+            std::uint64_t id, bytes, default_length{};
             bool has_default, fragmented;
             if (!escaped_value(bits, {4, 8, 16}, id) || !escaped_value(bits, {4, 8, 16}, bytes) ||
                 !flag(bits, has_default) || (has_default && !escaped_value(bits, {8, 16, 0}, default_length)) ||
@@ -214,6 +214,12 @@ Error read_elements(BitReader& bits, MpeghConfig& config, unsigned signals) {
             // be first, unfragmented and explicitly sized in each frame.
             if (id == 3 && (i || bytes || has_default || fragmented))
                 return "invalid MPEG-H AudioPreRoll declaration";
+            if (id == 5) {
+                const auto length = static_cast<std::size_t>(bytes);
+                config.object_metadata.push_back({bits.position() - 8 * length, length,
+                    config.channel_elements.size(), has_default ? static_cast<unsigned>(default_length + 1) : 0,
+                    fragmented});
+            }
             config.element_extensions.push_back(static_cast<unsigned>(id));
         } else {
             const unsigned width = type == 1 ? 2 : 1; // CPE, or single channel / LFE.

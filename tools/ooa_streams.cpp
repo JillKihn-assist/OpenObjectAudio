@@ -1462,8 +1462,8 @@ const char* mpegh_speaker(SpeakerRole role) {
 }
 
 void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* output,
-                  std::uint64_t preroll, bool movie_time, std::ostream& summary) {
-    mpegh::FdDecoder decoder(true);
+                  mpegh::FdDecoder::Mode mode, std::uint64_t preroll, bool movie_time, std::ostream& summary) {
+    mpegh::FdDecoder decoder(mode);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
     const auto consume = [&](mpegh::FdResult result, std::uint64_t offset) {
@@ -1533,13 +1533,17 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
             }
         });
     }
-    const auto profile = decoder.cicp_layout() == 2 ? "mpegh_stereo_fd" : "mpegh_bed_fd";
-    summary << R"({"profile":")" << profile << R"(","sample_rate":48000,"channels":)" << decoder.channels()
-            << R"(,"cicp_layout":)" << decoder.cicp_layout() << R"(,"cicp_speakers":[)";
-    for (unsigned i = 0; i < decoder.channels(); ++i)
+    const auto profile = decoder.object_count() ? "mpegh_oam_fd"
+                       : decoder.cicp_layout() == 2 ? "mpegh_stereo_fd" : "mpegh_bed_fd";
+    summary << R"({"profile":")" << profile << R"(","sample_rate":48000,"channels":)" << decoder.channels();
+    if (decoder.object_count())
+        summary << R"(,"bed_channels":)" << decoder.speakers().size()
+                << R"(,"object_count":)" << decoder.object_count();
+    summary << R"(,"cicp_layout":)" << decoder.cicp_layout() << R"(,"cicp_speakers":[)";
+    for (unsigned i = 0; i < decoder.cicp_speakers().size(); ++i)
         summary << (i ? "," : "") << decoder.cicp_speakers()[i];
     summary << R"(],"speakers":[)";
-    for (unsigned i = 0; i < decoder.channels(); ++i)
+    for (unsigned i = 0; i < decoder.speakers().size(); ++i)
         summary << (i ? ",\"" : "\"") << mpegh_speaker(decoder.speakers()[i]) << '"';
     summary << R"(],"embedded_preroll_units":)" << preframes
             << R"(,"dependent_access_units":)" << dependent;
@@ -1897,7 +1901,7 @@ constexpr const char* usage =
     "    Pre-gain PCM. A-JOC core is the static 5.0/5.1 downmix.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa_streams decode mpegh-fd INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa_streams decode mpegh-fd|mpegh-oam INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC stereo FD, long and grouped short windows. MHAS or single-stream mhm1/mha1.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
@@ -2022,7 +2026,7 @@ int main(int argc, char** argv) {
     constexpr bool asf = false;
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    const bool fd = action == "decode" && format == "mpegh-fd";
+    const bool fd = action == "decode" && (format == "mpegh-fd" || format == "mpegh-oam");
 #else
     constexpr bool fd = false;
 #endif
@@ -2215,7 +2219,9 @@ int main(int argc, char** argv) {
                         inspect_mpegh_track);
 #ifdef OOA_HAVE_MPEGH_FD
         } else if (fd) {
-            decode_mpegh(argv[3], stream, output, preroll.value_or(0), movie_time.value_or(false), summary);
+            using Mode = mpegh::FdDecoder::Mode;
+            decode_mpegh(argv[3], stream, output, format == "mpegh-oam" ? Mode::objects : Mode::bed,
+                         preroll.value_or(0), movie_time.value_or(false), summary);
 #endif
 #ifdef OOA_HAVE_AC4_ASF
         } else if (asf) {

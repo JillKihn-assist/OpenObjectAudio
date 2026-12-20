@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "oam.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace ooa::mpegh {
+namespace {
+using namespace std::string_view_literals;
+
+unsigned read(BitReader& bits, unsigned n) {
+    std::uint64_t value;
+    if (!bits.read(n, value)) throw "truncated MPEG-H object metadata"sv;
+    return static_cast<unsigned>(value);
+}
+
+void padding(BitReader& bits) {
+    if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
+        throw "invalid MPEG-H object metadata padding"sv;
+}
+
+// Low-delay fields are transmitted in this order. Only the radius and
+// spread have unsigned absolute values. All changes are signed.
+enum Field : unsigned { azimuth, elevation, radius, gain, spread };
+constexpr unsigned widths[]{8, 6, 4, 7, 7};
+
+int signed_code(BitReader& bits, unsigned n) {
+    const int raw = static_cast<int>(read(bits, n));
+    const int sign = 1 << (n - 1);
+    return (raw ^ sign) - sign;
+}
+
+int absolute_value(BitReader& bits, unsigned field) {
+    return field == radius || field == spread ? static_cast<int>(read(bits, widths[field]))
+                                              : signed_code(bits, widths[field]);
+}
+
+ObjectPoint point(const std::array<int, 5>& q) {
+    if (q[spread]) throw "unsupported MPEG-H object spread"sv;
+    if (std::abs(q[azimuth]) > 120 || std::abs(q[elevation]) > 30 ||
+        q[radius] < 0 || q[radius] > 15 || q[gain] < -64 || q[gain] > 63)
+        throw "unsupported MPEG-H object coordinate or gain range"sv;
+    return {q[azimuth] * 1.5, q[elevation] * 3., std::exp2(q[radius] / 3.) * .5,
+            std::clamp(std::pow(10., (q[gain] - 32) / 40.), .004, 5.957)};
+}
+} // namespace
+
+std::string_view ObjectMetadata::configure(std::span<const std::uint8_t> bytes,
+    const MpeghObjectMetadata& config, unsigned bed_channels, unsigned object_count) try {
+    if (config.fragmented) return "unsupported fragmented MPEG-H object metadata";
+    auto bits = *BitReader::from_range({bytes, config.bit_offset, config.bytes * 8});
+    if (!read(bits, 1)) return "unsupported MPEG-H efficient object metadata";
+    step_ = read(bits, 1) ? 1024 : 64 * (read(bits, 6) + 1);
+    if (step_ != 256 && step_ != 512 && step_ != 1024) return "invalid MPEG-H object frame length";
+    if (read(bits, 1) && read(bits, object_count)) return "unsupported MPEG-H screen-relative objects";
+    if (read(bits, 1)) return "unsupported MPEG-H dynamic object priority";
+    if (!read(bits, 1)) return "unsupported MPEG-H nonuniform spread";
+    padding(bits);
+    count_ = object_count;
+    first_signal_ = bed_channels;
+    preceding_ = config.preceding_elements;
+    default_bytes_ = config.default_bytes;
+    ramps_.reserve(count_ * (1024 / step_));
+    return {};
+} catch (std::string_view message) {
+    return message;
+}
+
+BitReader ObjectMetadata::payload(BitReader& frame) const {
+    if (!read(frame, 1)) throw "unsupported missing MPEG-H object metadata"sv;
+    unsigned length = default_bytes_;
+    if (!read(frame, 1)) {
+        length = read(frame, 8);
+        if (length == 255) length = 253 + read(frame, 16);
+    }
+    if (!length) throw "invalid MPEG-H object metadata length"sv;
+    auto bits = frame;
+    if (!frame.skip(length * 8)) throw "truncated MPEG-H object payload"sv;
+    (void)bits.limit(length * 8);
+    return bits;
+}
+
+void ObjectMetadata::decode(BitReader bits, bool independent) {
+    // ISO/IEC 23008-3, object_metadata_low_delay. Intra frames group
+    // values by field. Dynamic frames update selected objects one by one.
+    auto next = history_;
+    const auto update = [&] {
+        if (read(bits, 1)) {
+            for (unsigned f = 0; f < next.fixed.size(); ++f) {
+                next.fixed[f] = count_ > 1 && read(bits, 1);
+                const bool common = next.fixed[f] || (count_ > 1 && read(bits, 1));
+                for (unsigned i = 0; i < count_; ++i)
+                    next.values[i][f] = common && i ? next.values[0][f] : absolute_value(bits, f);
+            }
+            return;
+        }
+        if (independent || !next.initialized) throw "invalid differential MPEG-H object entry"sv;
+        const bool absolute = read(bits, 1);
+        for (unsigned i = 0; i < count_; ++i) {
+            if (!read(bits, 1)) continue;
+            auto& q = next.values[i];
+            const auto width = absolute ? 0 : read(bits, 3) + 2;
+            for (unsigned f = 0; f < q.size(); ++f) {
+                if (next.fixed[f]) {
+                    // Fixed nonzero values have differing interpretations
+                    // on absolute refresh. Preserve the known subset.
+                    if (absolute && q[f]) throw "unsupported MPEG-H fixed field refresh"sv;
+                } else if (absolute) {
+                    q[f] = absolute_value(bits, f);
+                } else if (read(bits, 1)) {
+                    q[f] += signed_code(bits, std::min(width, widths[f] + 1));
+                }
+            }
+        }
+    };
+
+    // A present subframe supplies its final target. Interpolate over
+    // skipped interior slots and hold the last target through the tail.
+    ramps_.clear();
+    unsigned begin = 0;
+    for (unsigned end = step_; end <= 1024; end += step_) {
+        const bool present = step_ == 1024 || read(bits, 1);
+        if (!present && end != 1024) continue;
+        if (!present && !begin) throw "empty MPEG-H object frame"sv;
+        if (present) update();
+        for (unsigned i = 0; i < count_; ++i) {
+            const auto last = point(next.values[i]);
+            const auto first = begin ? ramps_[ramps_.size() - count_].last
+                : history_.initialized ? point(history_.values[i]) : last;
+            ramps_.push_back({first_signal_ + i, begin, end, first, last});
+        }
+        next.initialized = true;
+        begin = end;
+    }
+    padding(bits);
+    history_ = next;
+}
+
+void ObjectMetadata::reset() noexcept {
+    history_ = {};
+    ramps_.clear();
+}
+
+} // namespace ooa::mpegh

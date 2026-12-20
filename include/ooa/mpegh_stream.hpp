@@ -36,6 +36,14 @@ struct MpeghChannelElement {
     bool plain{}; // No extra core, SBR or LPD tools.
 };
 
+// Location of ObjectMetadataConfig within the configuration payload.
+// A frame carries its extension after the same number of core elements.
+struct MpeghObjectMetadata {
+    std::size_t bit_offset{}, bytes{}, preceding_elements{};
+    unsigned default_bytes{};
+    bool fragmented{};
+};
+
 struct MpeghConfig {
     unsigned profile_level{}, sample_rate{}, frame_length_index{}, elements{};
     bool receiver_delay_compensation{};
@@ -45,6 +53,7 @@ struct MpeghConfig {
     bool element_lengths{}, plain_channel_pair{}; // One CPE without additional core, SBR or LPD tools.
     std::size_t syntax_bits{}; // Before byte padding.
     std::vector<MpeghChannelElement> channel_elements{}; // Coded order, excluding extensions.
+    std::vector<MpeghObjectMetadata> object_metadata{};
 };
 
 struct MpeghGroup {

@@ -123,7 +123,7 @@ if(TARGET ooa_ffmpeg_dependencies)
     # Reuse the spectral tables in the same static AAC backend as IAMF.
     string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
     if(TARGET kissfft::kissfft-double AND ooa_codecs MATCHES "\"--enable-decoder=aac\"")
-        ooa_stream_module(mpegh_fd src/mpegh/fd.cpp src/mpegh/cpe.cpp)
+        ooa_stream_module(mpegh_fd src/mpegh/fd.cpp src/mpegh/cpe.cpp src/mpegh/oam.cpp)
         target_link_libraries(ooa_mpegh_fd PUBLIC ooa_mhas PRIVATE ooa_ffmpeg_dependencies kissfft::kissfft-double)
         target_link_libraries(ooa_streams PRIVATE ooa_mpegh_fd)
         target_compile_definitions(ooa_streams PRIVATE OOA_HAVE_MPEGH_FD)
@@ -453,6 +453,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/mpegh_windows.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_bed COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_bed.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.mpegh_oam COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_oam.py" $<TARGET_FILE:ooa_streams>)
     endif()
     ooa_stream_test(mpegh_earcon ooa_mhas)
     foreach(suite IN ITEMS iec61937 truehd_mat dts_hd_burst)

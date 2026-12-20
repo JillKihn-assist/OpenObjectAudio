@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpe.hpp"
+#include "oam.hpp"
 
 #include <kiss_fft.h>
 
@@ -539,10 +540,14 @@ void FdChannels::reset() noexcept {
     }
 }
 
-std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved, bool independent) try {
+std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved,
+                                    bool independent, ObjectMetadata* oam) try {
     auto& signals = state_->signals;
     if (interleaved.size() != n * signals.size()) return "invalid MPEG-H PCM extent";
-    for (const auto& e : state_->elements) {
+    std::optional<BitReader> metadata;
+    for (std::size_t i = 0; i < state_->elements.size(); ++i) {
+        if (oam && i == oam->preceding_elements()) metadata = oam->payload(bits);
+        const auto& e = state_->elements[i];
         if (e.type == MpeghChannelElement::Type::pair)
             pair(bits, independent, signals[e.first], signals[e.second]);
         else
@@ -550,6 +555,7 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
     }
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
         return "invalid MPEG-H frame padding";
+    if (metadata) oam->decode(*metadata, independent);
     for (std::size_t ch = 0; ch < signals.size(); ++ch)
         state_->synthesize(ch, interleaved);
     return {};
