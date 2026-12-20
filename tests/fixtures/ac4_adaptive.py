@@ -10,8 +10,8 @@ def signals(m, lfe, seq, n, triple, silence, spx):
     width = 3 if n <= 512 else 5
 
     def pulse(track):
-        if silence and track == 1:
-            return [(0, 4), (1, width), (100, 8), (0, 1)]
+        if silence == "all" or (silence and track == 1):
+            return [(0, 4), (int(track != 0), width), (100, 8), (0, 1)]
         shift = (track-1)//7 if track else 0
         k = track - 7*shift
         scale = (120, 112, 108, 116, 104, 100, 92, 88)[k] - 4*(shift+seq)
@@ -21,7 +21,8 @@ def signals(m, lfe, seq, n, triple, silence, spx):
 
     transform = (1, 1) if n >= 1536 else (3 if n >= 768 else 2, 2)
     info = [transform, (2, 6)]
-    fields = ([(1, 1), (1, m)] if silence else [(0, 1)]) + [(int(spx), 1)]
+    active = 0 if silence == "all" else (1 << (m-1))-1
+    fields = ([(1, 1), (active, m)] if silence else [(0, 1)]) + [(int(spx), 1)]
     if lfe:
         fields += [(1, 3 if n >= 1536 else 2)] + pulse(0)
     for i in range(1, m, 2):
