@@ -123,6 +123,7 @@ def main():
     baseline = tuple(ace.surround(2, bool(i % 2)) for i in range(5))
     check(args.host, args.tool, ace.rem_frames(), 6, rem=True, plain=baseline)
     check(args.host, args.tool, tuple(ace.mixed_groups()), 9)
+    check(args.host, args.tool, tuple(ace.pair_switches()), 10)
     if args.androidx:
         data = ace.read_androidx(args.androidx)
         rows = ace.inspect(args.tool, data)

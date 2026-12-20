@@ -4,6 +4,7 @@ import argparse
 from array import array
 from binascii import crc_hqx
 import hashlib
+from itertools import permutations
 import json
 import math
 from pathlib import Path
@@ -121,11 +122,16 @@ def static_frames(*, compat=False, gains=(None, None)):
 
 
 def surround(pairs, predicted, *, gain=None, metadata=None):
-    # Configurations 5.1, 7.1 and 5.1.4. The LFE is a constant 1 at
-    # the native rate (8-bit resolution, 0 dB, Rice parameter 7).
-    lfe = pack('0' * 9 + '111' + '00000010' * 16)
     streams = [spectral(False, predicted)]
     streams.extend(spectral(True, predicted, i) for i in range(pairs))
+    return surround_frame(streams, predicted, gain=gain, metadata=metadata)
+
+
+def surround_frame(streams, predicted, *, gain=None, metadata=None):
+    # Configurations 5.1, 7.1 and 5.1.4. The LFE is a constant 1 at
+    # the native rate (8-bit resolution, 0 dB, Rice parameter 7).
+    pairs = len(streams) - 1
+    lfe = pack('0' * 9 + '111' + '00000010' * 16)
     code, preset = {2: ('1100', 3), 3: ('1101', 5), 4: ('111110', 7)}[pairs]
     header = '0000' if predicted else '11011000' + code + '00000'
     header += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
@@ -628,6 +634,99 @@ def check_mixed_groups(tool):
             raise AssertionError(f'incorrect mixed stream assignment for {role}')
 
 
+def pair_switches(order=range(4)):
+    """5.1.4. Two coded bands per stereo pair, with independent allocation histories."""
+    # First lognorm residuals: (+3,+1), (+4,+1), (+9,+1), (+4,+1).
+    # Models 1, 0, 2, 3 with slopes 2, 7, 0, 4. OOA's masking rule
+    # gives the first band 6, 12-6, 6 extra bits in the last three.
+    # Model 3's two zero steps and k=0 cost the estimated three bits.
+    # Enumerating the Q10 intercepts gives 929, 959, 913 and 945.
+    sync = (('0101', '01 001 0000'), ('1101', '00 00000001 1'),
+            ('0100001', '100 1 0000'), ('1101', '101 00001 1 11'))
+    # Model 4, k=2. The first quota changes by +/-6 bits or holds,
+    # and the second stays at 12. Model 5 starts over from zero.
+    up = '110 001 011 001'
+    down = '110 001 101 001'
+    hold = '110 001 001 001'
+    reset14 = '1110 01 000010 1101 1001'  # (7,6) << 1
+    reset20 = '1110 001 00011 1011 0111'  # (5,3) << 2
+    changes = ((up, hold, down, down), (down, reset14, up, reset20), (hold, up, hold, down))
+    # Two bands of eight bins, L/R with equal budgets. At 14 bits
+    # both sides carry three pulses at bin 0. At 20 bits, four pulses
+    # collide at bins 2..7 (long codes in the 330-symbol alphabet).
+    first_bits = ((14, 20, 20, 20), (20, 20, 14, 14), (14, 14, 20, 20), (14, 20, 20, 14))
+    for i, quotas in enumerate(first_bits):
+        streams = [spectral(False, i != 0) if i < 2 else b'\x40']
+        for pair in order:
+            large = quotas[pair] == 20
+            bits = '10001'
+            if not i:
+                residual, model = sync[pair]
+                bits += residual + '011' + '0101' + '1' * 30 + '000 11101 0000 101'
+            else:
+                # Left residual +4 or +2, right residual 0. No change
+                # in the number of coded or MS-mono bands.
+                model = changes[i - 1][pair]
+                bits += ('10001' if large else '101') + '01' + '1' * 32 + '000 1 1 101'
+            bits += model
+            for side, line in enumerate((2 + pair, 7 - pair)):
+                rank = 330 - math.comb(11 - line, 4)
+                bits += (f'{rank + 182:09b}' if large else '000000') + str((i + side) % 2)
+            # The last band uses six bits on the left and four on the
+            # right. Two late bits refine the first band's lognorms.
+            j = (i + pair) % 4
+            left = 36 - math.comb(9 - j, 2)
+            bits += f'{left:05b}1{7 - j:03b}0{j:02b}'
+            streams.append(pack(bits.replace(' ', '')))
+        yield surround_frame(streams, i != 0)
+
+
+def check_pair_switches(tool):
+    data = b''.join(pair_switches())
+    info, pcm = decode(tool, data)
+    if (info['binding'] != 'partial' or info['speakers'] is not None
+            or info['allocation_models'] != [1, 3, 1, 1, 10, 2] or info['estimated_masking_streams'] != 3
+            or info['over_budget_streams'] or info['max_spare_bits']
+            or info['coded_speakers'] != ['LFE', 'FC'] + [None] * 8):
+        raise AssertionError(info)
+
+    # Tables 9-46, 9-74, 10-4 and 10-9..10. Work in Q10 before
+    # exponentiation. Only band 0 has primary residuals or refinements.
+    residuals = ((3, 4, 2, 2), (4, 4, 2, 4), (9, 2, 4, 4), (4, 2, 4, 2))
+    for pair, left in enumerate(residuals):
+        for side in (0, 1):
+            low, high = [], []
+            a = b = 0
+            for i, delta in enumerate((1, 0, 0, 0) if side else left):
+                j = (i + pair) % 4
+                correction = 256 if j & (2 >> side) else -256
+                a = a * 614 // 1024 + delta * 1024 + correction
+                b = b * 594 // 1024 + delta * (1024 if i else 947)
+                # This encoder uses line zero for the smaller left residuals.
+                line = (7 - pair if side else 2 + pair) if left[i] >= 4 else 0
+                low.append((line, (-1)**(i + side) * 2**(8.85546875 + a / 1024)))
+                high.append((15 - j if side else 8 + j, (1 if side else -1) * 2**(8.7666015625 + b / 1024)))
+            signal = [x + y for x, y in zip(reference(low), reference(high))]
+            channel = 2 + 2 * pair + side
+            for start in range(0, 4 * N, N):
+                compare(pcm[10 * start + channel:10 * (start + N):10], signal[start:start + N],
+                        f'pair {pair} side {side} AU {start // N}')
+
+    check_preroll(tool, data, pcm, 10, [1, 2, 3])
+    # Reorder whole encoded streams and their production records together.
+    # The same speaker must receive the same samples in every permutation.
+    coded = 'LFE FC TBL TBR TFL TFR Ls Rs FL FR'.split()
+    declared = 'FC FL FR Ls Rs LFE TFL TFR TBL TBR'.split()
+    for order in permutations(range(4)):
+        source = coded[:2] + [coded[2 + 2 * p + c] for p in order for c in range(2)]
+        info, mapped = decode(tool, b''.join(pair_switches(order)), source_order=','.join(source))
+        if info['binding'] != 'external' or info['speakers'] != declared or info['coded_speakers'] != source:
+            raise AssertionError(info)
+        for i, role in enumerate(declared):
+            if mapped[i::10] != pcm[coded.index(role)::10]:
+                raise AssertionError(f'incorrect assignment for {role} in {source}')
+
+
 def check_boundaries(tool):
     start = frame(spectral(True, False), True)
     more = frame(spectral(True, True), True, sync=False)
@@ -718,6 +817,7 @@ if __name__ == '__main__':
     check_rem(args.tool)
     check_split_pair(args.tool)
     check_mixed_groups(args.tool)
+    check_pair_switches(args.tool)
     check_boundaries(args.tool)
     if args.androidx:
         check_androidx(args.tool, args.androidx)
