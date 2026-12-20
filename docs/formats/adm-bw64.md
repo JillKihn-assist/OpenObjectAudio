@@ -151,13 +151,13 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 | 选轨 | 同一帧的 `transportID` 须唯一。携带 transport 的帧按 `transport_id` 选择后，按所选映射检查 PCM 格式和轨号。等待帧执行相同的选择规则。所选映射以外的轨数可超过宿主输入宽度 |
 | 连续 | 同一 `flowID`、`frameFormatID` 的计数加 1，且 `start` 等于上一帧的终点 |
 | 节目末尾 | 超出 programme `end` 的 PCM 仍须读完，得到不含元素的场景帧 |
-| 局部时间 | `frameFormat` 的 `timeReference` 缺省为 `total`，块使用 `rtime` 与 `duration`；为 `local` 时块改用 `lstart` 与 `lduration`，从帧 `start` 起计（BS.2125-1 表 9、A1.4.9），四种类型的帧均可使用。`timeReference` 在一个 flow 内固定，新 flow 或 `reset()` 之后可以改变 |
+| 局部时间 | `frameFormat` 的 `timeReference` 缺省为 `total`，块使用 `rtime` 与 `duration`。为 `local` 时块改用 `lstart` 与 `lduration`，从帧 `start` 起计（BS.2125-1 表 9、A1.4.9），五种类型的帧均可使用。`timeReference` 在一个 flow 内固定，新 flow 或 `reset()` 之后可以改变 |
 
 帧头字段按原样交付：ID、计数、类型、flowID、countToFull、`timeReference`、时间字符串、changedIDs、该帧是否携带所选 transport，以及分段帧的段号、`numMetadataChunks`、`countToSameChunk` 与 `chunkAdmElement`。每帧的元数据（`metadata()`）是累积状态写回的 AXML 与 CHNA 行，经与文件读取相同的解析、绑定和时间线编译；元数据随帧更新，宿主以当前帧的 `metadata()` 对照场景元素的来源。
 
 ### 局部时间的换算
 
-局部帧中的块记录帧 `start + lstart`，即节目时钟上的绝对时间。每次编译时，读取器从该时间减去节目起点和绑定到该通道的对象 `start`，得到写回的 `rtime`；`lduration` 写回为 `duration`。块的绝对时间在随后的 `intermediate` 帧、继承前驱和裁剪历史中保持不变，`rtime` 每次从它重算，因此偏移只施加一次。`metadata()` 的 AXML 中只出现 `rtime` 与 `duration`，与同一场景的 `total` 流逐字相同，属性顺序沿用帧中书写的顺序。
+局部帧中的块记录帧 `start + lstart`，即节目时钟上的绝对时间。每次编译时，读取器从该时间减去节目起点和当前帧绑定到该通道的对象 `start`，得到写回的 `rtime`。`lduration` 写回为 `duration`。块的绝对时间在随后的 `intermediate` 帧、继承前驱和裁剪历史中保持不变，`rtime` 每次从它重算，因此偏移只施加一次。`metadata()` 的 AXML 中只出现 `rtime` 与 `duration`，属性顺序沿用帧中书写的顺序。换算保留精确时间，等值的十进制和分数写法可能不同。
 
 `lstart` 与 `lduration` 接受 `hh:mm:ss.zzzzz`、`ss.zzzzz`、`zzzzzSfffff` 和 `hh:mm:ss.zzzzzSfffff`。BS.2125-1 允许 `lstart` 为负（块早于帧开始），但未规定负号写法；读取器接受前导 `-`。块可延伸到帧终点之后。`initializeBlock="1"` 的块不得带 `lduration`，其 `lstart` 被忽略。局部帧中出现 `rtime` 或 `duration`、`total` 帧中出现 `lstart` 或 `lduration` 均返回 `invalid`。换算后早于对象 `start` 的块返回 `invalid`（timeline）。对象的 `start` 仍以节目时钟计。
 
@@ -180,11 +180,11 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 读取器为每个静态段号保留最近收到的内容，新到的同号段整体替换旧段，所以段中删去的元素随之消失；`transportTrackFormat` 可以出现在任一段中，保留最近一次。末段到达时，读取器把各静态段与末段的元素合成一份完整快照，按 `full` 帧处理：同步合同、连续性、块的继承与裁剪、局部时间和 epoch 规则都与内容相同的 `full` 帧一致，帧头仍报告 `divided` 与末段的段号。静态段的更新从携带它的那一帧起生效（A1.2.5）。
 
-随机接入时，读取器从中途加入、间隙、新 flow、`reset()` 或失败之后开始收集，直到 1 至 `numMetadataChunks − 1` 号段各收到一次。此前的末段返回 `waiting`，与等待中的 `intermediate` 帧相同。紧接在连续的 `full`、`header`、`all` 或 `intermediate` 帧之后，尚未收到的静态段由上一帧的连续元数据补足；全部静态段到齐后只用分段内容。补足时不沿用上一帧的 `audioChannelFormat`，通道格式只来自分段。
+随机接入时，读取器从中途加入、间隙、新 flow、`reset()` 或失败之后开始收集，直到 1 至 `numMetadataChunks − 1` 号段各收到一次。此前的末段返回 `waiting`，与等待中的 `intermediate` 帧相同。紧接在连续的 `full`、`header`、`all` 或 `intermediate` 帧之后，尚未收到的静态段由进入分段序列前的元数据补足。元素一经分段提供，此后只使用分段中的定义，同号段撤回元素时立即生效。通道格式始终只来自分段。全部静态段到齐后只用分段内容。
 
 | 条件 | 结果 |
 | --- | --- |
-| 同一帧的各段 | 计数、flowID、`start`、`duration`、`timeReference` 与 `numMetadataChunks` 须相同，段号严格递增；重复、乱序、在末段之后再出现同帧的段返回 `invalid` |
+| 同一帧的各段 | 计数、flowID、`start`、`duration`、`timeReference` 与 `numMetadataChunks` 须相同，段号严格递增。重复、乱序、在末段之后再出现同帧的段、在同一帧内改用其他帧类型都返回 `invalid` |
 | `frameFormatID` | `divided` 帧缺少段号、段号为 00 或大于 `numMetadataChunks`、其他类型的帧带段号均返回 `invalid` |
 | `numMetadataChunks` | `divided` 帧必需，取值 2–255；连续的两帧之间改变返回 `invalid`（规范写作 should），不连续时重新收集 |
 | 帧属性 | `countToFull` 出现在 `divided` 帧上、`numMetadataChunks` 或 `countToSameChunk` 出现在其他类型的帧上、`countToSameChunk="0"` 均返回 `invalid`；`chunkAdmElement` 须为 ADM 元素类型名，只在 `divided` 帧上接受 |

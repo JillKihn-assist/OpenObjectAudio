@@ -856,6 +856,33 @@ void local_time_reference() {
     CHECK(reader()->push(frame({1, "full", elements + channel(1, {1})})).status == AdmSerialStatus::presented);
 }
 
+void local_rebinding() {
+    auto delayed = full(0);
+    delayed.afe.insert(delayed.afe.find("audioObjectName=\"o2\""), "start=\"00:00:00.04000\" ");
+    for (bool new_flow : {false, true}) {
+        auto serial = reader();
+        serial->push(frame(local(delayed, 2)));
+        consume(*serial);
+        auto next = frame(local(full(1)));
+        if (new_flow) next.replace(next.find("0f3c2a7e"), 8, "1f3c2a7e");
+        const auto header = serial->push(next);
+        CHECK(header.status == (new_flow ? AdmSerialStatus::resynchronised : AdmSerialStatus::presented));
+        const auto scene = serial->read(pcm().data(), frame_samples);
+        CHECK(scene && scene->data().elements.size() == 2 && scene->data().info.start_sample == frame_samples);
+        const auto* o2 = scene->plane(serial->metadata()->elements.at(1).signal);
+        CHECK(o2 && o2->samples[0] == pcm()[0]);
+    }
+
+    auto initial = full(1);
+    initial.afe = static_elements() + channel(1, {1}, initial_block(1, 0)) + channel(2, {1});
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] {
+        reader()->push(edit(local(initial), "initializeBlock=\"1\"", "initializeBlock=\"1\" rtime=\"00:00:00.00000\""));
+    });
+    REJECTS(AdmErrorKind::invalid_data, AdmStage::xml, [&] {
+        reader()->push(edit(initial, "initializeBlock=\"1\"", "initializeBlock=\"1\" lstart=\"0S48000\""));
+    });
+}
+
 void rejects_frames() {
     auto serial = reader();
     Render render(7);
@@ -1155,6 +1182,10 @@ void divided_frames() {
         f.afe.replace(f.afe.find(content()), content().size(), content(false));
         return f;
     };
+    // While chunks 2 and 3 still come from the whole frame, chunk 1 can
+    // replace its own previous content, including withdrawing object 2.
+    twin_divided({{0, frame(full(0)), {frame(full(0))}}, pair(full(1), {1}),
+                  pair(without(2), {1}), pair(without(3), {2}), pair(without(4), {3})});
     steps.clear();
     for (unsigned k = 0; k < frames; ++k) steps.push_back(pair(k < 4 ? full(k) : without(k), rotation(k)));
     auto whole = reader(), chunked = reader();
@@ -1194,6 +1225,25 @@ void divided_frames() {
     CHECK(last.status == AdmSerialStatus::resynchronised && last.epoch == 9);
 }
 
+void interrupted_divided_frame() {
+    auto serial = reader();
+    serial->push(frame(full(0)));
+    consume(*serial);
+    auto docs = divided(full(1), {1}, 2);
+    docs[0].replace(docs[0].find("0f3c2a7e"), 8, "1f3c2a7e");
+    CHECK(serial->push(docs[0]).status == AdmSerialStatus::partial);
+    // The last chunk matches the old flow's next frame but must never use
+    // the intervening flow's static objects or track assignment.
+    const auto gap = serial->push(docs[1]);
+    CHECK(gap.status == AdmSerialStatus::waiting && gap.epoch == 8 && !serial->metadata());
+    const auto scene = serial->read(pcm().data(), frame_samples);
+    CHECK(scene && scene->data().elements.empty() && scene->data().planes.empty());
+    docs = divided(full(2), {1}, 2);
+    CHECK(serial->push(docs[0]).status == AdmSerialStatus::partial);
+    CHECK(serial->push(docs[1]).status == AdmSerialStatus::resynchronised);
+    CHECK(serial->read(pcm().data(), frame_samples)->data().elements.size() == 2);
+}
+
 void divided_failures() {
     // Each failure drops the kept chunks: the next divided frame waits, and a
     // frame with every chunk resynchronises.
@@ -1224,6 +1274,7 @@ void divided_failures() {
     };
     // Repeated, out of order, after the last chunk, beyond numMetadataChunks.
     failing(x, {one[0], one[0]}, __LINE__);
+    failing(x, {one[0], frame(full(1))}, __LINE__);
     failing(x, {one[1], one[0]}, __LINE__);
     failing(x, {one[0], one[3], one[1]}, __LINE__);
     failing(x, {change(one[3], "FF_00000002_04", "FF_00000002_05")}, __LINE__);
@@ -1298,7 +1349,9 @@ int main() {
         validate_ids();
         rejects_frames();
         local_time_reference();
+        local_rebinding();
         divided_frames();
+        interrupted_divided_frame();
         divided_failures();
         options_and_limits();
     } catch (const std::exception& error) {
