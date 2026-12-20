@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.50。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.51。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -631,7 +631,7 @@ ABI 1.4 将 `adm_direct_polar_v1` 读取器接入 `libooa`。构建时提供 `OO
 
 1. **打开输入**。清零 `ooa_adm_input` 并设置 `struct_size`，填写固定的 `byte_count`、`context` 和带 `OOA_CALL` 的 `read_at` 回调。长度至多为 `INT64_MAX`。回调同步读取库请求的非空、界内字节范围，填满 `dst` 后返回 `OOA_OK`。短读或读取错误应返回错误，库以 `OOA_IO_ERROR` 报告失败范围的起始偏移。回调目标缓冲区的借用限于当次回调。输入描述符和配置只在 `adm_reader_open` 期间借用。打开成功后，宿主保持数据源、上下文及回调有效，直至 `adm_reader_destroy` 返回。打开失败即结束借用。
 2. **选择节目**。向 `adm_reader_open` 传入 NULL 配置可采用默认节目选择、epoch 0 和默认资源预算。使用 `ooa_adm_config` 时，`programme_id` 为可选的 NUL 结尾字符串，借用期为打开调用；`epoch` 标识首段时间轴。可用 `ooa_adm_limits` 逐项覆盖预算，NULL、零值与超出结构体长度的字段都采用原默认值。ABI 1.5 的 `complementary_objects`／`complementary_object_count` 为每个互补对象组至多选择一个 audioObject ID，代替组的默认成员，借用期为打开调用。发送非空选择前，宿主须确认函数表的 `written_size` 覆盖 `adm_complementary_group` 且该入口非空。旧 SDK 会忽略配置尾部的选择并使用默认成员。支持选择的 SDK 在 ID 不在组内、同一组选择两次或所选对象不在呈现之内时返回 `OOA_INVALID_ARGUMENT`。C 接口在成功打开呈现后提供节目清单。CLI 与实验性 C++ SDK 提供独立的文件目录读取，即使默认呈现超出读取 profile 也可以列出节目。
-3. **获取元数据**。`adm_reader_metadata` 每次交付一个独立持有的句柄，使用 `adm_metadata_release` 释放。`adm_metadata_info` 提供源 PCM 格式（ABI 1.5 起含 `sample_format` 与有效位，`bits_per_sample` 为容器字宽）、所选节目是否含 diffuse（ABI 1.5 的 `diffuse`，为真时以去相关创建渲染器）、源长度、实际可读长度、可选的节目声明长度、profile、所选节目和原始 AXML 字节。`adm_programme` 按索引返回 programme 的 ID、名称和原始时间字符串。`adm_binding` 交付元素与信号 ID，以及 content、channel、TrackUID、物理轨号与 CHNA 行；使用 `adm_binding_path` 查询对象路径及 pack 路径；ABI 1.5 起对象路径的 `alternative_value_set` 给出该对象在这条路径上生效的 alternativeValueSet，没有时为 NULL。元数据视图的 `complementary_group_count` 与 `adm_complementary_group` 列出呈现到达的互补对象组：成员（默认在前）与实际呈现的成员，指针在元数据句柄释放前有效。物理轨号从 1 开始，查询索引、CHNA 行、pack 实例和槽及路径出现序号从 0 开始。可选字段以标志或 NULL 表示，缺少 AXML 时为 NULL 和零长度。
+3. **获取元数据**。`adm_reader_metadata` 每次交付一个独立持有的句柄，使用 `adm_metadata_release` 释放。`adm_metadata_info` 提供源 PCM 格式（ABI 1.5 起含 `sample_format` 与有效位，`bits_per_sample` 为容器字宽）、所选节目是否含 diffuse（ABI 1.5 的 `diffuse`，为真时以去相关创建渲染器）、源长度、实际可读长度、可选的节目声明长度、profile、所选节目和下文定义的 XML 字节。`adm_programme` 按索引返回 programme 的 ID、名称和原始时间字符串。`adm_binding` 交付元素与信号 ID，以及 content、channel、TrackUID、物理轨号与 CHNA 行；使用 `adm_binding_path` 查询对象路径及 pack 路径；ABI 1.5 起对象路径的 `alternative_value_set` 给出该对象在这条路径上生效的 alternativeValueSet，没有时为 NULL。元数据视图的 `complementary_group_count` 与 `adm_complementary_group` 列出呈现到达的互补对象组：成员（默认在前）与实际呈现的成员，指针在元数据句柄释放前有效。物理轨号从 1 开始，查询索引、CHNA 行、pack 实例和槽及路径出现序号从 0 开始。可选字段以标志或 NULL 表示，仅有 CHNA 时 XML 为 NULL 和零长度。
 4. **读取帧**。`adm_reader_read(reader, max_frames, &frame, diagnostic)` 要求正帧数。返回 `OOA_OK` 时交付一个 `ooa_frame` 引用，可在场景或资源边界处少于请求帧数。读到实际可读长度后返回 `OOA_END`，帧指针为 NULL。失败时帧指针为 NULL，逻辑位置和 epoch 保持原值。`adm_reader_position` 给出下一未交付样本的位置。`frame_info` 报告 `OOA_SCENE_PROFILE`。`frame_signal` 提供渲染前 PCM，`frame_element` 提供与绑定视图一致的元素和信号身份。
 5. **读取原生场景视图**。`frame_update` 的 `OOA_ADM_POLAR` 与 ABI 1.5 的 `OOA_ADM_CARTESIAN` 更新以整数采样时刻减去相应的 `begin_fraction` 或 `end_fraction` 表达每个绝对端点，分数为 `numerator / denominator`，分母至少为 1。其他更新类型的这两个字段为零。ADM 扬声器的 `kind` 为 `OOA_ADM_DIRECT_SPEAKER`，关联一个信号，输出路由由其原生元数据决定。`adm_direct_speaker` 按帧内元素索引提供位置、线性幅度增益、可选位置范围、频率字段、common pack ID 和原序扬声器标签。ADM 更新另以 `first_extent`／`last_extent` 给出端点尺寸，视图止于这两个字段之前而尺寸非零时返回 `OOA_ABI_MISMATCH`；`first_params`／`last_params` 同理给出处理参数，在帧释放前有效，没有时为 NULL。Cartesian 更新的端点 `position` 为 ADM 的 X/Y/Z；Cartesian 扬声器的 `cartesian` 为 1，`cartesian_position` 给出 X/Y/Z，polar 字段不使用，视图结构止于这些字段之前时返回 `OOA_ABI_MISMATCH`。带 BS.2076-3 增益渐变的扬声器 `gain_ramp` 为 1，`ramp_begin_sample`／`ramp_end_sample`（减去各自分数）与 `ramp_first_gain` 给出渐变，视图止于这些字段之前时同样返回 `OOA_ABI_MISMATCH`；`frame_create` 的描述可以给出同样的字段。坐标与渲染语义见 [ADM/BW64 合同](formats/adm-bw64.md#cartesian-坐标)。
 6. **渲染与跳转**。按元数据采样率和当前 epoch 以 `OOA_SCENE_PROFILE` 调用 `renderer_create`，用 `renderer_speaker` 查询目标顺序，再用 `renderer_process` 写入宿主提供的浮点 PCM 平面。跳转调用 `adm_reader_seek(reader, sample, new_epoch, diagnostic)`，成功后以目标 epoch 重置或重建 renderer。跳转可到达精确 EOF，超出可读长度时保持位置与 epoch。遇到 I/O 错误时，下一次成功 seek 可恢复读取。跨越目标样本的 polar 运动保留原始端点。
@@ -639,6 +639,16 @@ ABI 1.4 将 `adm_direct_polar_v1` 读取器接入 `libooa`。构建时提供 `OO
 同一读取器的操作和回调在宿主工作线程串行执行。已交付帧与元数据句柄在读取器销毁后保持有效。使用 `frame_retain` 和 `frame_release` 管理帧引用。帧内借用指针（含扬声器标签）有效至最后一个帧引用释放，元数据内字符串与 AXML 有效至对应元数据句柄释放。卸载共享库前释放其创建的所有句柄。[独立 C11 宿主示例](../examples/c_adm_player.c)
 
 打开、读取和跳转可接收由宿主初始化并设置 `struct_size` 的 `ooa_adm_diagnostic`，也可传 NULL。诊断报告状态、容器/XML/绑定/时间线/读取阶段和已知位置。字节偏移相对于出错的容器或 AXML，XML 行号从 1 开始，列与 CHNA 行从 0 开始。`message` 提供最多 255 字节的消息前缀，以 NUL 结尾。`message_bytes` 报告完整 UTF-8 消息的字节数（不含 NUL）。`OOA_OK` 与 `OOA_END` 清空位置和消息。诊断结构至少容纳输出头，过小时返回 `OOA_ABI_MISMATCH` 并保持读取状态。节目缺席、绑定歧义、损坏数据与资源超限分别报告 `OOA_NOT_FOUND`、`OOA_BINDING_UNRESOLVED`、`OOA_CORRUPT` 和 `OOA_LIMIT_EXCEEDED`。
+
+### 文件 XML 载体与快照
+
+ABI 1.51 的 `OOA_CAP_ADM_READ` 包含未压缩的 [BXML 与 SXML](formats/adm-bw64.md#bxml-与-sxml)。读取 gzip 前，再用同一 feature 和 `required_flags=OOA_ADM_XML_GZIP` 查询。该标志只用于能力查询。旧库按其原有输入范围调用。
+
+`ooa_adm_config.required_flags` 为 0 时依次选择 AXML、BXML、SXML，最后尝试仅 CHNA。指定 `OOA_ADM_SELECT_AXML`、`OOA_ADM_SELECT_BXML` 或 `OOA_ADM_SELECT_SXML` 可在同一 PCM 文件中选择独立的场景描述。一次只能选一种。载体缺席时返回 `OOA_UNSUPPORTED`，同一请求选择多种时返回 `OOA_INVALID_ARGUMENT`。
+
+读取 `ooa_adm_metadata_view` 尾部前检查 `written_size`。字段 `xml_carrier` 取 `OOA_ADM_XML_NONE`、`OOA_ADM_XML_AXML`、`OOA_ADM_XML_BXML`、`OOA_ADM_XML_SXML` 或 `OOA_ADM_XML_SERIAL`，依次表示仅 CHNA、原始静态 XML、带格式标志的静态 XML、文件内串行 XML 和逐帧输入。后三种情形的 `axml` 分别保存解码的静态 XML、当前累积快照和逐帧接口的累积快照。`xml_compressed` 表示文件采用 gzip。
+
+SXML 的 `serial_documents` 为子文档总数，`serial_document` 从 1 开始，包含分段帧的静态段。打开后返回首个完整帧的快照。成功读取后返回刚交付的帧，成功跳转后返回目标帧，在可读 EOF 返回最后可读帧。失败保留原位置及快照。其他载体的两个计数为 0。
 
 ## S-ADM 的 C 接口
 
@@ -731,7 +741,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.24 在 `ace` 之后增加由标志启用的 `express_presentation`，沿用 1.23 的函数表。ABI 1.25 在原有呈现、查询和帧标志中增加独立 XLL，沿用函数表和结构布局。ABI 1.26 增加多点对象索引标志，沿用 1.25 的布局。ABI 1.27 在 `ooa_frame_info`、`ooa_frame_desc` 和 `ooa_dts_info` 尾部追加输出增益与 DTS-UHD 原码字段，函数表保持不变。ABI 1.28 追加 DTS-UHD 节目序号和帧目录，沿用原函数表。ABI 1.29 添加新点登记选项、录音棚参考信息和逐元素的平滑重置字段，函数表保持不变。ABI 1.30 追加声场能力查询与 `ooa_dts_info.uhd_default_representation`，复用已有 HOA 元素。ABI 1.31 在 DTS 帧信息中增加默认声道掩码，在元素描述和视图中追加布局混音。ABI 1.32 增加矩阵平滑能力查询，ABI 1.33 支持物理点对象矩阵，两版沿用 1.31 的结构和函数表。ABI 1.34 在元素描述和视图末尾追加空间控制，ABI 1.35 继续追加物理点几何，ABI 1.36 在 DTS 配置及信息末尾追加数组，ABI 1.37 在 DTS 帧信息中增加静态响度和动态范围参数，ABI 1.38 在渲染配置与结果末尾追加电平策略和报告，ABI 1.39 扩展 DTS 帧信息中的 XLL 缓冲状态。ABI 1.40 增加 Express 内嵌立体声呈现值。ABI 1.41 为 Core 增加两种呈现值，并在 DTS 帧信息末尾追加对齐样本数。ABI 1.42 追加 ExSS 节目选择和逐帧资产编号。ABI 1.43 引入 ExSS 多资产呈现和参与混音的资产掩码。ABI 1.44 增加 ExSS 混音前压缩配置和系数来源。ABI 1.45 追加 ExSS 混音的逐资产 XLL 状态。ABI 1.46 增加内嵌 Core 分片计数。ABI 1.47 支持跨 AU 的 XLL 残差、XXCH 和混音。ABI 1.48 支持分片空间呈现和跨子流节目。ABI 1.49 增加异频混音配置标志及滤波前瞻字段。ABI 1.50 在 `dts_ace_frame_info` 后追加九个 S-ADM 入口。ABI 1.1 至 1.49 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.24 在 `ace` 之后增加由标志启用的 `express_presentation`，沿用 1.23 的函数表。ABI 1.25 在原有呈现、查询和帧标志中增加独立 XLL，沿用函数表和结构布局。ABI 1.26 增加多点对象索引标志，沿用 1.25 的布局。ABI 1.27 在 `ooa_frame_info`、`ooa_frame_desc` 和 `ooa_dts_info` 尾部追加输出增益与 DTS-UHD 原码字段，函数表保持不变。ABI 1.28 追加 DTS-UHD 节目序号和帧目录，沿用原函数表。ABI 1.29 添加新点登记选项、录音棚参考信息和逐元素的平滑重置字段，函数表保持不变。ABI 1.30 追加声场能力查询与 `ooa_dts_info.uhd_default_representation`，复用已有 HOA 元素。ABI 1.31 在 DTS 帧信息中增加默认声道掩码，在元素描述和视图中追加布局混音。ABI 1.32 增加矩阵平滑能力查询，ABI 1.33 支持物理点对象矩阵，两版沿用 1.31 的结构和函数表。ABI 1.34 在元素描述和视图末尾追加空间控制，ABI 1.35 继续追加物理点几何，ABI 1.36 在 DTS 配置及信息末尾追加数组，ABI 1.37 在 DTS 帧信息中增加静态响度和动态范围参数，ABI 1.38 在渲染配置与结果末尾追加电平策略和报告，ABI 1.39 扩展 DTS 帧信息中的 XLL 缓冲状态。ABI 1.40 增加 Express 内嵌立体声呈现值。ABI 1.41 为 Core 增加两种呈现值，并在 DTS 帧信息末尾追加对齐样本数。ABI 1.42 追加 ExSS 节目选择和逐帧资产编号。ABI 1.43 引入 ExSS 多资产呈现和参与混音的资产掩码。ABI 1.44 增加 ExSS 混音前压缩配置和系数来源。ABI 1.45 追加 ExSS 混音的逐资产 XLL 状态。ABI 1.46 增加内嵌 Core 分片计数。ABI 1.47 支持跨 AU 的 XLL 残差、XXCH 和混音。ABI 1.48 支持分片空间呈现和跨子流节目。ABI 1.49 增加异频混音配置标志及滤波前瞻字段。ABI 1.50 在 `dts_ace_frame_info` 后追加九个 S-ADM 入口。ABI 1.51 扩展 ADM 文件元数据视图。ABI 1.1 至 1.50 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 
@@ -855,11 +865,14 @@ ooa render input.iamf --presentation 43 --target binaural --output ears.wav
 
 ### ADM/BW64 文件
 
+`ooa capabilities` 以 `adm_sxml` 和 `adm_xml_gzip` 分别报告文件内串行 XML 和 gzip 支持。`inspect` 与 `render` 的 input 记录包含 `xml_carrier`、`xml_compressed` 和 `serial_documents`。SXML 的 `axml_bytes` 对应打开时的首个完整快照。四条命令均接受 `--adm-xml axml|bxml|sxml`。
+
 带 ADM 元数据的 WAVE、RF64 与 BW64 文件（含 `axml`、`bxml`、`sxml` 或 `chna` 区块，识别只沿区块头走一遍，按 `ds64` 取 64 位长度）由 ADM 模块读取目录，再通过 [ADM C 接口](#admbw64-的-c-接口)打开具体呈现。普通 WAVE 仍走 FFmpeg 容器路径（`tracks` 列出其 PCM 流，`programmes` 等按 E-AC-3 处理并报告没有可解码的音频）。ADM 输入需要 `OOA_CAP_ADM_READ`，`render` 另需 `OOA_CAP_SCENE_RENDER`，目标为 `binaural` 时另需 `OOA_CAP_SCENE_BINAURAL`。
 
 ```sh
 ooa programmes input.wav
 ooa tracks input.wav
+ooa inspect dual.wav --adm-xml sxml
 ooa inspect input.wav --programme APR_1001 --output report.jsonl
 ooa render input.wav --programme APR_1001 --target 5.1 --output rendered.wav
 ```

@@ -2,6 +2,12 @@
 
 本文定义格式能力的证明条件。验收记录应标明库版本、依赖版本、语料哈希、配置、参考实现、比较方法和未覆盖范围。表中的门槛是验收要求；实现状态由对应测试记录确认。
 
+## ABI 1.51 的 BXML 与 SXML 文件读取
+
+[合成文件](../tests/fixtures/adm_sxml.py)使用可区分的双轨 PCM。第二条轨每 48 个样本从左前方切换至右前方，再切换至中置。第一条轨保持左前方。两个节目交换 TrackUID 与物理轨顺序。[文件测试](../tests/adm_sxml_file.py)覆盖 RIFF、BW64、RF64、整数与浮点 PCM、分段、gzip、缺失映射、子块长度、对齐点和回调错误。原生帧在读取器销毁后分别送入 2、6、8、10、12 路渲染器，与独立生成的各路样本逐一比较。
+
+[CLI 测试](../tests/cli_tests.py)用同一份 PCM 和运动轨迹构造 AXML、BXML、SXML，比较 5.1 和双耳输出。双耳结果检验文件路径与分段的一致性。独立的静态和动态描述还可通过 [C 配置](HOST_API.md#文件-xml-载体与快照)分别读取。外部制作工具的文件互通与双耳算法参考值单独验收。
+
 ## ADM/BW64 场景读取与独立 SDK
 
 2026-11-29 的 `adm_direct_polar_v1` 验收覆盖原创 BW64 → 元数据来源 → 轨道绑定 → 精确时间线 → 逐源 PCM → 扬声器输出。库接口和输入范围见 [ADM/BW64](formats/adm-bw64.md)，安装消费见 [ADM C++ SDK](../tests/installed_adm/README.md)。
@@ -698,7 +704,7 @@ Linux 与 Windows 完整配置继续运行安装后的 IAMF 参考音频、MP4 �
 
 上述记录对应当时的八项测试。当前套件另按能力运行 ABI 1.4 的 `c_decode.c` 与 `c_render.c`，完整配置共八个 C 宿主与两个素材写入程序。Linux 的二进制测试先核对每个宿主从旧 SDK 加载库，再切换到待测 SDK 核对同一批可执行文件。
 
-仅 ADM 读取配置（`--config adm-read`）只链接 libadm、Expat 与 libbw64，不含 FFmpeg、KISS FFT、渲染器与 CLI，能力查询只报告 `adm_read`；它复用完整配置 Release 任务的依赖缓存。
+该次验收的仅 ADM 读取配置（`--config adm-read`）只链接 libadm、Expat 与 libbw64，不含 FFmpeg、KISS FFT、渲染器与 CLI，能力查询只报告 `adm_read`；它复用完整配置 Release 任务的依赖缓存。
 
 ## 离线manifest工具
 

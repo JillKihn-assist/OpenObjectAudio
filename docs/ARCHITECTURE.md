@@ -88,7 +88,7 @@ flowchart TD
 | IEC 61937 封装 | 完整 AU 到载波周期 | 帧解析器、TrueHD 时钟 | 载波格式、ExSS 时长、待排空 MAT 周期和可选交付队列 |
 | `codecs/joc` | QMF、重构参数和对象信号合成 | `core`、基础 PCM 与定界后的 JOC 数据 | 滤波、插值和重构历史 |
 | `adapters/joc_scene` | OAMD 到场景的身份绑定、时序、presentation 与语义记录 | `scene`、原生元数据 | 活跃对象、更新状态、绑定证据 |
-| `adm`、可选 BW64 I/O | 源文档、节目选择、pack 分配、轨道身份与精确时间；按块交付 PCM | `scene`、libadm、libbw64、Expat | 可定位输入、共享定义与谱系、不可变时间线、逻辑读取位置 |
+| `adm`、可选 BW64 I/O | 源文档、节目选择、pack 分配、轨道身份与精确时间，按块交付 PCM | `scene`、libadm、libbw64、Expat、可选 zlib | 可定位输入、共享定义与谱系、不可变时间线、串行重放索引、逻辑读取位置 |
 | `render` | 场景到目标扬声器 PCM，已支持语义的空间处理和增益 | `scene`、`geometry`、选定 renderer 后端 | panner、ramp、滤波和延迟历史 |
 | `api` | C ABI、错误转换、能力查询与所有权 | 以上库内模块 | opaque handle |
 | `tools/ooa`、可选 `io` | 文件/容器读写、报告、CLI 策略 | 公共 C API、核心同步帧读取器、选定 I/O 库 | 文件句柄、seek 索引、输出事务 |
@@ -324,6 +324,6 @@ IAMF v2.0.0 与 OAR v1.0.0 由固定的 libiamf 与 liboar 适配：[C ABI 1.3](
 | PCM 精度 | C ABI 首期 float32 planar | 解码误差预算、重构稳定性、renderer 数值参考 |
 | renderer 后端 | 优先复用可验证组件 | 实际支持语义、坐标适配、参考误差、实时审计 |
 | C ABI 1 | opaque handles、版本协商、不可变帧 | 两个独立宿主、C 编译、兼容性与生命周期测试 |
-| 新格式优先级 | ADM/BW64、S-ADM 帧序列与 IAMF/OAR 已有可选 C 接口。S-ADM 的传输与解包归宿主 | 按[格式生态](ECOSYSTEM.md)核对实际接口、源信号、时间、渲染与依赖资格 |
+| 新格式优先级 | ADM/BW64、S-ADM 帧序列与 IAMF/OAR 已有可选 C 接口。BW64 文件读取器负责 SXML 索引与 PCM 同步，网络接收和解包归宿主 | 按[格式生态](ECOSYSTEM.md)核对实际接口、源信号、时间、渲染与依赖资格 |
 
 以上决策通过各自证据门槛后收敛。1.0 发布承诺的边界以被冻结的 C ABI 和已验证 profile 为准。

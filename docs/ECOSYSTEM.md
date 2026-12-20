@@ -58,7 +58,7 @@ ADM/S-ADM 的范围由 [BS.2076](https://www.itu.int/rec/R-REC-BS.2076/en) 和 [
 | P1.1 | IAMF v2 与 OAR 的宿主消费 | C ABI 1.3 可读取原始码流、选择 mix presentation 并渲染，Linux、macOS 与 Windows 已验证独立安装消费。ABI 1.5 加入描述符目录与 MP4 轨道的样本表，C++ SDK 与 CLI 同样支持 MP4 |
 | P1.2 | 耳机输出 profile | IAMF 经 OAR、通用场景经 libear 虚拟扬声器接到同一双耳渲染器，滤波器按名称选择，头部姿态由宿主给出；后续验证外部 HRTF/BRIR 数据 |
 | P1.3 | 通用 HOA 场景绑定 | 从一阶 ACN/SN3D 开始，验证系数身份、极性、归一化、旋转及扬声器和耳机输出 |
-| P1 | S-ADM 帧序列 | 元数据帧和 PCM 同步、状态保持、重同步；运输方式逐个验收 |
+| P1 | S-ADM 帧序列 | 元数据帧和 PCM 同步、状态保持、重同步及 [BW64 文件读取](formats/adm-bw64.md#bxml-与-sxml)。网络传输单独验收 |
 | P1 | TrueHD 对象适配 | 扩展第四呈现的编码工具覆盖与分片形式，验证商业参考节目 |
 | P1 | DTS-UHD、MPEG-H、AC-4 | 从分帧扩展到呈现选择、ACE、音频帧与子流解码，分别核对源信号、元数据和目标 PCM |
 | P2 | 实时 MAT 与空间处理 | 建立对象元数据、PCM、链路时钟和接收端对照。上混、虚拟化、耳机输出分别定义算法和测量条件 |

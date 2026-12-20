@@ -794,7 +794,7 @@ with library.dts_reader(presentation="uhd_objects") as reader, library.renderer(
 
 ## ADM/BW64 读取
 
-`library.adm_reader(source, programme=None, epoch=0, complementary_objects=())` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；成员选择需要 SDK 的函数表包含 `adm_complementary_group`。缺少此入口时，显式选择抛出 `ooa.Error`（`abi_mismatch`），默认选择仍可使用。成员不属于所选呈现的互补组时抛出 `ooa.Error`（`invalid_argument`）。
+`library.adm_reader(source, *, programme=None, epoch=0, complementary_objects=(), xml_carrier=None)` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；成员选择需要 SDK 的函数表包含 `adm_complementary_group`。缺少此入口时，显式选择抛出 `ooa.Error`（`abi_mismatch`），默认选择仍可使用。成员不属于所选呈现的互补组时抛出 `ooa.Error`（`invalid_argument`）。
 
 ```python
 with library.adm_reader("input.wav", programme="APR_1001") as reader:
@@ -805,13 +805,26 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
     reader.seek(48000, epoch=2)                  # 新 epoch 下从该样本继续读取
 ```
 
-`metadata` 在打开时复制：profile、采样率、声道数、位深（容器字宽）、`sample_format`（`integer` 或 `float`）与 `valid_bits_per_sample`、AXML 声明的版本、源帧数、节目声明的帧数、实际可读帧数、全部 `AdmProgramme`（ID、名称、原始起止时间）、所选节目、原始 AXML 字节，以及所选节目每个元素的 `AdmBinding`：元素与信号 ID、content、channel、TrackUID、对象路径（ID 与同一引用的出现序号）及各对象在该路径生效的 alternativeValueSet（`alternative_value_sets`，没有时为 None）、pack 路径、pack 实例与槽、物理轨号（与 CHNA 相同，从 1 开始）和 CHNA 行（从 0 开始），静音槽的 TrackUID、轨号与 CHNA 行为 `None`；`complementary_groups` 列出呈现到达的互补对象组（`AdmComplementaryGroup`：成员，默认在前，与实际呈现的成员）。
+`metadata` 在打开时复制：profile、采样率、声道数、位深（容器字宽）、`sample_format`（`integer` 或 `float`）与 `valid_bits_per_sample`、AXML 声明的版本、源帧数、节目声明的帧数、实际可读帧数、全部 `AdmProgramme`（ID、名称、原始起止时间）、所选节目、XML 字节，以及所选节目每个元素的 `AdmBinding`：元素与信号 ID、content、channel、TrackUID、对象路径（ID 与同一引用的出现序号）及各对象在该路径生效的 alternativeValueSet（`alternative_value_sets`，没有时为 None）、pack 路径、pack 实例与槽、物理轨号（与 CHNA 相同，从 1 开始）和 CHNA 行（从 0 开始），静音槽的 TrackUID、轨号与 CHNA 行为 `None`；`complementary_groups` 列出呈现到达的互补对象组（`AdmComplementaryGroup`：成员，默认在前，与实际呈现的成员）。
 
 `read(max_frames=4096)` 返回下一个 `SceneFrame`，读到可读长度后返回 `None`；读取器也可直接迭代。帧在 Python 中拥有全部数据：`planes`（每个信号一个 `array('f')`，`plane(signal_id)` 按 ID 取用）、`signal_ids`、`start_sample`、`sample_count`（对象之间的间隙帧没有信号平面，仍有样本数）、`epoch` 与 `codec_valid`；`elements` 给出元素 ID、类型（`object`、`adm_direct_speaker` 等）、信号与扬声器，ADM DirectSpeakers 另有 `adm_direct_speaker`：位置、线性增益、位置范围、频率、common pack ID 与原序标签，Cartesian 块的 `cartesian` 为 (X, Y, Z)，增益渐变的 `gain_ramp` 为 `GainRamp`（起止样本、精确时刻与起始增益），`screen_edge_lock` 为（None、`"left"` 或 `"right"`，None、`"top"` 或 `"bottom"`），IAMF 对象与声道床另有 `iamf_gains`：每条增益轨一个 `IamfGainSubblock`（起止样本与 dB 曲线 `IamfCurve`）元组；`updates` 给出运动的类型（`adm_polar`、`adm_cartesian`、`iamf_motion` 等，`adm_cartesian` 端点为 X/Y/Z，`iamf_motion` 的 `iamf_position` 为 `IamfPosition`：坐标系与三条 `IamfCurve`，首末端点为其起止值）、激活方式、整数样本端点、首末端点（ADM 端点另有 `extent`：width、height、depth，polar 端点的 `channel_lock`：`ChannelLock(max_distance)` 或 None，`divergence`：值与 azimuth range，`zone_exclusion`：`PolarZone`／`CartesianZone` 元组，`screen_ref`：屏幕相关位置的参考屏幕 `PolarScreen`／`CartesianScreen` 或 None，与 DirectSpeakers 相同形式的 `screen_edge_lock`，以及 ADM 端点的 `diffuse`），以及 `begin_time`／`end_time`：整数端点减去 ADM 运动的分数后的精确时刻（`fractions.Fraction`）。`seek(sample, epoch=None)` 移到节目内的样本（可到可读终点），缺省 epoch 为当前加一；失败时位置与 epoch 不变。`position` 为下一个待交付的样本。
 
 打开、读取与跳转失败抛出 `ooa.Error`，其 `diagnostic` 给出 `stage`（`container`、`xml`、`binding`、`timeline`、`reader`）、状态名、字节偏移、XML 行列、CHNA 行与消息；文件对象读取时抛出的异常作为 `__cause__` 保留，读取器报告 `io_error`。帧与元数据在读取器关闭、被回收或库对象释放后仍然有效；关闭后再读取抛出 `ClosedError`。
 
 复制 ADM polar 端点参数时，以库交付的参数结构长度为准。较早的 ABI 1.5 库可交付仅带 `channel_lock` 的参数，保留其锁定及距离设置。缺省 `divergence` 为 `(0.0, 0.0)`，`zone_exclusion` 为空元组，`screen_ref` 为 `None`，两个屏幕边缘锁定各为 `None`。启用 `screen_ref` 时，缺省参考屏幕为 BS.2076 的默认 `PolarScreen()`。
+
+### BXML 与 SXML 文件
+
+`library.can_read_adm_sxml()` 查询 ABI 1.51 的文件读取能力，`library.can_read_adm_xml_gzip()` 查询 gzip。两者对应 `capability_report()` 的 `adm_sxml`、`adm_xml_gzip`。两类文件都使用 `library.adm_reader()`。默认按 AXML、BXML、SXML、单独 CHNA 的顺序选择。参数 `xml_carrier` 可以指定 `"axml"`、`"bxml"` 或 `"sxml"`，适用于同一文件携带多份独立描述的情况。
+
+`reader.metadata` 保留打开时的快照。`reader.current_metadata` 取得最近一次成功读取或定位后的快照。SXML 的 `axml` 是累积场景，`serial_document` 是完成该帧的子文档序号，`serial_documents` 是文件内的子文档总数。BXML 的 `axml` 为解压后的 XML 字节。`xml_carrier` 可为 `"axml"`、`"bxml"`、`"sxml"` 或逐帧输入的 `"serial"`，只有 CHNA 或加载旧版库时为 `None`。`xml_compressed` 标记 gzip。
+
+```python
+with library.adm_reader("programme.wav", xml_carrier="sxml") as reader:
+    for frame in reader:
+        meta = reader.current_metadata
+        print(frame.start_sample, meta.xml_carrier, meta.serial_document)
+```
 
 ## S-ADM 帧读取
 
