@@ -62,7 +62,8 @@ SpeakerRole speaker_role(unsigned index) {
 }
 } // namespace
 
-std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
+std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
+    const auto& c = *event.config;
     if (!config_.empty())
         return std::ranges::equal(bytes, config_) ? "" : "unsupported MPEG-H configuration change";
 
@@ -102,7 +103,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
     }
     const bool preroll = !c.element_extensions.empty() && c.element_extensions.front() == 3;
     if ((mode_ == Mode::stereo && (c.reference_layout.cicp != 2 || !c.plain_channel_pair)) ||
-        !c.config_extensions.empty() || c.object_metadata.size() != unsigned(objects) ||
+        (!c.config_extensions.empty() && !(mae_ && event.scene && c.config_extensions.size() == 1)) ||
+        c.object_metadata.size() != unsigned(objects) ||
         c.hoa_metadata.size() != unsigned(hoa) ||
         c.element_extensions.size() != unsigned(preroll) + unsigned(objects) + unsigned(hoa))
         return "unsupported MPEG-H elements or coding tools";
@@ -152,6 +154,11 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
     speakers_ = std::move(roles);
     const auto& layout = objects ? source : c.reference_layout;
     layout_ = has_bed ? layout.cicp.value_or(0) : 0;
+    profile_level_ = c.profile_level;
+    if (mae_ && event.scene) {
+        if (auto error = interaction_.emplace().configure(profile_level_, channels(), *event.scene); !error.empty())
+            return error;
+    }
     samples_.resize(1024 * channels());
     config_.assign(bytes.begin(), bytes.end());
     return {};
@@ -160,7 +167,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghConfig& c) {
 std::string_view FdDecoder::configure(Bytes bytes) {
     auto event = inspect_mpegh_config(bytes);
     if (!event.error.empty()) return event.error;
-    if (const auto err = set_config(bytes, *event.config); !err.empty()) return err;
+    if (const auto err = set_config(bytes, event); !err.empty()) return err;
+    if (mae_ && !interaction_) return "unsupported MPEG-H raw configuration without interaction scene";
     raw_ = std::move(event.config);
     return {};
 }
@@ -185,7 +193,22 @@ FdResult FdDecoder::accept(const MhasPacket& packet, const MpeghEvent& event) {
     case 1:
         if (label_ && label_ != packet.label) return {"unsupported MPEG-H main stream change"};
         label_ = packet.label;
-        return {set_config(packet.payload, *event.config)};
+        // A configuration starts a fresh ASI lifetime, even if the same
+        // core config recurs. Keep the choice private until reannounced.
+        awaiting_scene_ = mae_ && !event.scene;
+        return {set_config(packet.payload, event)};
+    case 3:
+        if (!mae_) return {"unsupported MHAS packet in MPEG-H FD stream"};
+        if (interaction_) {
+            if (!std::ranges::equal(packet.payload, scene_bytes_))
+                return {"unsupported MPEG-H interaction scene change"};
+        } else {
+            if (const auto error = interaction_.emplace().configure(profile_level_, channels(), *event.scene);
+                !error.empty()) return {error};
+            scene_bytes_.assign(packet.payload.begin(), packet.payload.end());
+        }
+        awaiting_scene_ = false;
+        return {};
     case 2:
         return frame(packet.payload, event);
     default:
@@ -195,6 +218,7 @@ FdResult FdDecoder::accept(const MhasPacket& packet, const MpeghEvent& event) {
 
 FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     if (!event.error.empty()) return {event.error};
+    if (mae_ && !interaction()) return {"unsupported MPEG-H audio before interaction scene"};
     // Independent entry initializes every spectral context. A repeated
     // configuration alone neither primes the decoder nor clears its overlap.
     if (!event.independent && (!started_ || event.preroll))
@@ -230,6 +254,9 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     BitReader current(bytes);
     (void)current.skip(event.audio_bit_offset);
     if (auto err = core_->decode(current, samples_, event.independent, metadata, hoa); !err.empty()) return {err};
+    // User gains affect the next complete outer AU, never the spectral
+    // overlap or object history carried into subsequent selections.
+    if (interaction_) interaction_->apply(samples_);
     started_ = true;
     const auto& t = *event.timing;
     return {{}, true, event.independent, std::span(samples_).subspan(t.first_sample * channels(), t.samples * channels()),
@@ -248,6 +275,9 @@ void FdDecoder::reset() noexcept {
         if (hoa_) hoa_->reset();
     } else {
         config_.clear();
+        interaction_.reset();
+        awaiting_scene_ = false;
+        scene_bytes_.clear();
         core_.reset();
         oam_.reset();
         hoa_.reset();

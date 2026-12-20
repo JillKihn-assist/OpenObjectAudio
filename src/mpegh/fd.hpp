@@ -3,6 +3,7 @@
 
 #include "cpe.hpp"
 #include "hoa.hpp"
+#include "interaction.hpp"
 #include "oam.hpp"
 #include <ooa/speaker_layout.hpp>
 
@@ -22,7 +23,9 @@ struct FdResult {
 class FdDecoder {
 public:
     enum class Mode { stereo, bed, objects, spread, hoa };
-    explicit FdDecoder(Mode mode) : mode_(mode) {}
+    explicit FdDecoder(Mode mode, bool mae = false) : mode_(mode), mae_(mae) {}
+    [[nodiscard]] bool interactive() const noexcept { return mae_; }
+    [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
     [[nodiscard]] unsigned object_count() const noexcept { return oam_ ? oam_->count() : 0; }
     [[nodiscard]] bool uniform_spread() const noexcept { return oam_ && oam_->uniform_spread(); }
@@ -45,10 +48,14 @@ public:
     void reset() noexcept;
 
 private:
-    std::string_view set_config(Bytes bytes, const MpeghConfig&);
+    std::string_view set_config(Bytes bytes, const MpeghEvent&);
     FdResult frame(Bytes bytes, const MpeghEvent&);
     MpeghStream stream_;
     Mode mode_;
+    bool mae_, awaiting_scene_{};
+    unsigned profile_level_{};
+    std::optional<Interaction> interaction_;
+    std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.
     std::optional<ObjectMetadata> oam_;
     std::optional<HoaAmbience> hoa_;
     unsigned layout_{};

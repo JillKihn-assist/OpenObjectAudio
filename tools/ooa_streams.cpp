@@ -1471,8 +1471,8 @@ const char* mpegh_speaker(SpeakerRole role) {
 }
 
 void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* output,
-                  mpegh::FdDecoder::Mode mode, std::uint64_t preroll, bool movie_time, std::ostream& summary) {
-    mpegh::FdDecoder decoder(mode);
+                  mpegh::FdDecoder::Mode mode, bool mae, std::uint64_t preroll, bool movie_time, std::ostream& summary) {
+    mpegh::FdDecoder decoder(mode, mae);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
     const auto consume = [&](mpegh::FdResult result, std::uint64_t offset) {
@@ -1549,6 +1549,11 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     if (decoder.object_count())
         summary << R"(,"bed_channels":)" << decoder.speakers().size()
                 << R"(,"object_count":)" << decoder.object_count();
+    if (mae) {
+        if (!decoder.interaction()) throw std::runtime_error("missing MPEG-H interaction scene");
+        const auto preset = decoder.interaction()->preset_id();
+        summary << R"(,"mae_preset_id":)" << (preset ? std::to_string(*preset) : "null");
+    }
     if (mode == mpegh::FdDecoder::Mode::hoa)
         summary << R"(,"hoa_order":1,"hoa_normalization":"n3d")";
     if (mode == mpegh::FdDecoder::Mode::spread)
@@ -1918,9 +1923,10 @@ constexpr const char* usage =
 #endif
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D.\n"
+    "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
@@ -2046,7 +2052,8 @@ int main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     const bool fd = action == "decode" && (format == "mpegh-fd" || format == "mpegh-oam" ||
-                                               format == "mpegh-oam-spread" || format == "mpegh-hoa");
+                                               format == "mpegh-oam-spread" || format == "mpegh-hoa" ||
+                                               format == "mpegh-mae" || format == "mpegh-oam-mae");
 #else
     constexpr bool fd = false;
 #endif
@@ -2240,10 +2247,11 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_MPEGH_FD
         } else if (fd) {
             using Mode = mpegh::FdDecoder::Mode;
+            const bool mae = format == "mpegh-mae" || format == "mpegh-oam-mae";
             const auto mode = format == "mpegh-hoa" ? Mode::hoa
                             : format == "mpegh-oam-spread" ? Mode::spread
-                            : format == "mpegh-oam" ? Mode::objects : Mode::bed;
-            decode_mpegh(argv[3], stream, output, mode, preroll.value_or(0), movie_time.value_or(false), summary);
+                            : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;
+            decode_mpegh(argv[3], stream, output, mode, mae, preroll.value_or(0), movie_time.value_or(false), summary);
 #endif
 #ifdef OOA_HAVE_AC4_ASF
         } else if (asf) {
