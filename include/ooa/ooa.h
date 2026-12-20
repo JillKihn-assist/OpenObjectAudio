@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 68u
+#define OOA_ABI_MINOR 69u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -240,7 +240,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_ASF_SEVEN_CHANNELS, OOA_CAP_MPEGH_FD_DEPENDENT, OOA_CAP_AC4_DIRECT_OBJECTS,
        OOA_CAP_AC4_OAMD, OOA_CAP_MPEGH_FD_SHORT, OOA_CAP_AC4_AJOC_CORE,
        OOA_CAP_AC4_AJOC_OBJECTS, OOA_CAP_AC4_AJOC_WET, OOA_CAP_MPEGH_FD_KBD, OOA_CAP_MPEGH_FD_TNS,
-       OOA_CAP_AC4_AJOC_RATES };
+       OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1769,6 +1769,8 @@ typedef struct {
    windows within the same 1024-sample AU clock.
    OOA_CAP_MPEGH_FD_KBD and OOA_CAP_MPEGH_FD_TNS (1.66) cover Kaiser-Bessel
    derived windows and temporal noise shaping, selected by the bitstream.
+   OOA_CAP_MPEGH_FD_SEPARATE (1.69) permits separate channel windows and
+   transitions back to common windows with distinct previous slopes.
    Set required_flags to zero for both creation and capability queries. */
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {

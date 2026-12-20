@@ -316,6 +316,12 @@ int main(int argc, char** argv) {
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     query.feature = OOA_CAP_MPEGH_FD_KBD;
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+#if OOA_ABI_MINOR >= 69
+    if (api.abi_minor >= 69) {
+        query.feature = OOA_CAP_MPEGH_FD_SEPARATE;
+        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    }
+#endif
     query.feature = OOA_CAP_MPEGH_FD_TNS;
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     query.required_flags = 1;

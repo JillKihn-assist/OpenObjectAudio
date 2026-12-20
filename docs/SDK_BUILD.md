@@ -77,7 +77,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 `read` 与 `full` 复用同一套 [FFmpeg 9.0.2](../third_party/ffmpeg/README.md) 和双精度 KISS FFT。直接配置 CMake 时，启用码流组件并提供含 AAC 的 `OOA_FFMPEG_PREFIX` 与 `OOA_KISSFFT_PREFIX` 即可。安装测试通过 `OOA_EXPECT_MPEGH_FD` 分别核对 C 和 Python 宿主。SDK 打包时检查两份输入归档的来源记录及许可文件。
 
-[立体声主节目](formats/mpegh-main.md)每个访问单元为 1,024 个样本。当前 `read` 和 `full` 同时启用下列五项能力。`core` 和 `adm-read` 保留函数表和分包检查，五项均为假。打包和验包按所装 SDK 的 ABI 核对能力。
+[立体声主节目](formats/mpegh-main.md)每个访问单元为 1,024 个样本。`read` 和 `full` 同时启用下表中的能力。`core` 和 `adm-read` 保留函数表和分包检查，下表各项均为假。打包和验包按所装 SDK 的 ABI 核对能力。
 
 | 起始 ABI | 包内能力名 | 宿主查询 | 适用范围 |
 | --- | --- | --- | --- |
@@ -86,8 +86,9 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 | 1.65 | `mpegh_fd_short` | `OOA_CAP_MPEGH_FD_SHORT` | 过渡窗和分组八短窗 |
 | 1.66 | `mpegh_fd_kbd` | `OOA_CAP_MPEGH_FD_KBD` | Kaiser-Bessel 派生窗 |
 | 1.66 | `mpegh_fd_tns` | `OOA_CAP_MPEGH_FD_TNS` | 时域噪声整形 |
+| 1.69 | `mpegh_fd_separate` | `OOA_CAP_MPEGH_FD_SEPARATE` | 两个声道可分别使用一次长变换或八次短变换 |
 
-宿主查询和创建时均将 `required_flags` 设为零。读取器按码流选择窗形和时域噪声整形。
+宿主查询和创建时均将 `required_flags` 设为零。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 
 ### AC-4 ASF
 

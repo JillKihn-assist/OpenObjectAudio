@@ -42,7 +42,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "ac4_asf", "ac4_asf_multichannel",
             "mpegh_fd", "ac4_asf_seven_channels", "mpegh_fd_dependent", "ac4_direct_objects", "ac4_oamd",
             "mpegh_fd_short", "ac4_ajoc_core", "ac4_ajoc_objects",
-            "ac4_ajoc_wet", "mpegh_fd_kbd", "mpegh_fd_tns", "ac4_ajoc_rates"]
+            "ac4_ajoc_wet", "mpegh_fd_kbd", "mpegh_fd_tns", "ac4_ajoc_rates", "mpegh_fd_separate"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -51,7 +51,8 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd": 63, "ac4_asf_seven_channels": 63,
                  "mpegh_fd_dependent": 64, "ac4_direct_objects": 64, "ac4_oamd": 64,
                  "mpegh_fd_short": 65, "ac4_ajoc_core": 65, "ac4_ajoc_objects": 65,
-                 "ac4_ajoc_wet": 66, "mpegh_fd_kbd": 66, "mpegh_fd_tns": 66, "ac4_ajoc_rates": 68}
+                 "ac4_ajoc_wet": 66, "mpegh_fd_kbd": 66, "mpegh_fd_tns": 66, "ac4_ajoc_rates": 68,
+                 "mpegh_fd_separate": 69}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -893,7 +894,7 @@ class Library:
 
     def mpegh_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                      raw_config: bytes | bytearray | memoryview | None = None) -> MpeghReader:
-        """Read MPEG-H LC stereo FD from MHAS or raw AUs. ABI 1.66 adds KBD windows and TNS."""
+        """Read MPEG-H LC stereo FD from MHAS or raw AUs. ABI 1.69 adds separate windows."""
         from .mpegh import MpeghReader
         return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config)
 

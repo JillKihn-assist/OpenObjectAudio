@@ -699,16 +699,15 @@ directory.mkdir()
         every = [component("kissfft", "OOA_KISSFFT_PREFIX"), component("libear", "OOA_LIBEAR_PREFIX"),
                  component("adm", "OOA_ADM_PREFIX", ["libear"]), component("zlib", "OOA_ZLIB_PREFIX"),
                  component("oar", "OOA_OAR_PREFIX")]
+        mpegh = "mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate"
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
-                             "decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;"
-                             "mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns"),
+                             f"decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;{mpegh}"),
                     "adm-read": (["libear", "adm", "zlib"], "adm_read;truehd_decode;dts_uhd_objects"),
                     "full": (["kissfft", "libear", "adm", "zlib", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural;"
                              "oamd_binaural;oamd_prepare;truehd_decode;truehd_render;truehd_isf;truehd_binaural;"
-                             "dts_decode;dts_fixed_heights;dts_uhd_objects;"
-                             "mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns")}
+                             f"dts_decode;dts_fixed_heights;dts_uhd_objects;{mpegh}")}
         passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "adm-read": {"OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
@@ -1295,14 +1294,22 @@ class PackageTests(unittest.TestCase):
         short = [*history, "mpegh_fd_short"]
         sdk_package.check_mpegh_fd({**metadata, "abi": abi65, "features": short})
         abi66 = {"major": 1, "minor": 66}
-        current = [*short, "mpegh_fd_kbd", "mpegh_fd_tns"]
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi66, "features": current})
+        tns = [*short, "mpegh_fd_kbd", "mpegh_fd_tns"]
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi66, "features": tns})
+        abi68 = {"major": 1, "minor": 68}
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi68, "features": tns})
+        abi69 = {"major": 1, "minor": 69}
+        separate = [*tns, "mpegh_fd_separate"]
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi69, "features": separate})
+        sdk_package.check_mpegh_fd({"abi": abi69, "features": []})
         for changes in ({"abi": abi64}, {"features": history}, {"features": history[1:], "abi": abi64},
                         {"abi": abi65, "features": history}, {"abi": abi64, "features": short},
                         {"abi": abi65, "features": ["mpegh_fd_short"]},
-                        {"abi": abi65, "features": current}, {"abi": abi66, "features": current[-2:]},
+                        {"abi": abi65, "features": tns}, {"abi": abi66, "features": tns[-2:]},
                         {"abi": abi66, "features": [*short, "mpegh_fd_tns"]},
                         {"abi": abi66, "features": [*short, "mpegh_fd_kbd"]},
+                        {"abi": abi68, "features": separate}, {"abi": abi69, "features": tns},
+                        {"abi": abi69, "features": ["mpegh_fd_separate"]},
                         {"abi": {"major": 1, "minor": 62}},
                         {"materials": {**metadata["materials"], "ffmpeg": "c" * 64}},
                         {"licenses": metadata["licenses"][:-1]}, {"licenses": metadata["licenses"][1:]}):

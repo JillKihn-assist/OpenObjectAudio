@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import unittest
 
-from fixtures import mpegh_tns, mpegh_windows
+from fixtures import mpegh_separate, mpegh_tns, mpegh_windows
 from fixtures.mpegh_fd import reference
 from fixtures.mpegh_history import HISTORY
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
@@ -22,10 +22,13 @@ class Availability(unittest.TestCase):
         capabilities = library.capabilities()
         report = library.capability_report()['features']
         for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64), ('mpegh_fd_short', 65),
-                               ('mpegh_fd_kbd', 66), ('mpegh_fd_tns', 66)):
+                               ('mpegh_fd_kbd', 66), ('mpegh_fd_tns', 66),
+                               ('mpegh_fd_separate', 69)):
             enabled = not args.disabled and library.abi >= (1, minor)
-            self.assertEqual(capabilities[feature], enabled)
-            self.assertEqual(report[feature], enabled)
+            if library.abi >= (1, minor):
+                self.assertIn(feature, capabilities)
+            self.assertEqual(capabilities.get(feature, False), enabled)
+            self.assertEqual(report.get(feature, False), enabled)
         if args.disabled:
             with self.assertRaises(ooa.CapabilityError) as missing:
                 library.mpegh_reader()
@@ -221,6 +224,25 @@ class MpeghHost(unittest.TestCase):
             self.assertEqual([b.pcm for b in seek], [b.pcm for b in full[7:]])
         # Keep the first short AU's filtered overlap even when it has no output.
         self.check_sequence(raw, full, mpegh_tns.reference(), discard=2)
+
+    def test_separate_window_history(self):
+        raw = mpegh_separate.FRAMES
+        with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
+            if library.abi < (1, 69):
+                with self.assertRaises(ooa.Error) as failed:
+                    reader.push(raw[7])
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+                return
+            full = list(reader.decode(raw))
+            # Independent entry has a different trailing slope on each side.
+            # After one AU both overlaps and both arithmetic histories match.
+            reader.reset()
+            resumed = list(reader.decode(raw[7:], preroll=1))
+            self.assertEqual([b.pcm for b in resumed], [b.pcm for b in full[8:]])
+            self.assertEqual((resumed[0].epoch, resumed[0].access_unit, resumed[0].start_sample), (1, 1, N))
+        # The common code immediately after this hidden AU needs two
+        # different leading slopes and two different arithmetic lengths.
+        self.check_sequence(raw, full, mpegh_separate.reference(), discard=3)
 
     def test_partial_packets_and_pending_input(self):
         first, second, third = (packet(2, frame(g)) for g in GAINS[:3])

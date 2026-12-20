@@ -96,7 +96,7 @@ def check_mpegh_fd(metadata: dict) -> None:
     abi = metadata["abi"]
     version = abi["major"], abi["minor"]
     for feature, minor in (("mpegh_fd_dependent", 64), ("mpegh_fd_short", 65),
-                           ("mpegh_fd_kbd", 66), ("mpegh_fd_tns", 66)):
+                           ("mpegh_fd_kbd", 66), ("mpegh_fd_tns", 66), ("mpegh_fd_separate", 69)):
         if (feature in metadata["features"]) != (enabled and version >= (1, minor)):
             raise BuildError(f"{feature} capability disagrees with MPEG-H FD reader or ABI")
     if not enabled:

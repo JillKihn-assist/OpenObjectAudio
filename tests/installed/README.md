@@ -38,7 +38,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 
 `ooa.installed_python` 从 `OpenObjectAudio_PYTHON_DIR` 导入安装的 [Python 封装](../../docs/PYTHON.md)，加载安装的共享库。SDK 带 `bin/ooa` 时以它的输出作为 PCM 与身份参考。核心 SDK 中验证缺少解码后端时的能力错误。库报告的 ABI 与安装头文件一致，能力项与头文件的 `OOA_CAP_*` 顺序一致，带 CLI 时与 `ooa capabilities` 逐字段相同。
 
-`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;dts_uhd_objects"`，`read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns"`。
+`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;dts_uhd_objects"`，`read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate"`。
 
 [`tools/build_sdk.py`](../../docs/SDK_BUILD.md) 在迁移安装目录后自动运行本工程，并传入构建树中可用的测试素材生成器。配置 `OOA_EXPECTED_FEATURES` 后，同一 [S-ADM C11 宿主](../adm_serial_host_tests.c)按 `adm_read` 的启用状态测试逐帧交付或功能缺席时的返回值。手工配置可选用以下参数。
 
@@ -47,7 +47,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 - 提供 `OOA_DTS_TEST_FIXTURE` 且 `OOA_EXPECTED_FEATURES` 包含 `dts_uhd_objects` 时，`ooa.installed_dts_xll` 经安装的 C 接口读取独立 XLL。覆盖逐帧静音、淡入、跨包及预卷后的 PCM 和错误诊断。
 - `-DOOA_EXPECT_DTS_LBR=ON` 让 `ooa.installed_dts_express` 用安装的 C11 头文件和库验证 ABI 1.24 的节目选择。用自写立体声与 5.1 逐样本核对分块读取、快照和预卷。`OFF` 验证能力查询与创建结果。
 - `-DOOA_EXPECT_DTS_ACE=ON` 或 `OFF` 让 `ooa.installed_dts_ace` 用安装的 ABI 1.23 头文件与库校验原生 ACE 的能力查询和读取器配置。此项独立于 DTS Core、DCA 与测试素材生成器。
-- ABI 1.66 的 `-DOOA_EXPECT_MPEGH_FD=ON` 验证 [C11](../mpegh_host.c) 和 [Python](../mpegh_host.py) 从 MHAS 与原始帧输出立体声。将 `mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns` 加入 `OOA_EXPECTED_FEATURES`，或在缺少后端时设置 `OFF` 检查能力协商。
+- `-DOOA_EXPECT_MPEGH_FD=ON` 验证 [C11](../mpegh_host.c) 和 [Python](../mpegh_host.py) 从 MHAS 与原始帧输出立体声。按 [SDK 的 ABI](../../docs/SDK_BUILD.md#mpeg-h-fd) 将各项 MPEG-H FD 能力加入 `OOA_EXPECTED_FEATURES`。ABI 1.69 起包含左右声道独立选窗的 `mpegh_fd_separate`。缺少后端时设置 `OFF` 检查能力协商。
 - `-DOOA_EXPECT_AC4_ASF=ON` 让 [`ooa.installed_ac4`](../ac4_host.c) 和 [`ooa.installed_ac4_python`](../ac4_host.py) 对照默认与多声道读取器、前瞻排空、重置与损坏帧诊断。[多声道测试](../ac4_surround_host.py)另核对 5.0、5.1、7.0 和 7.1 的 PCM。同步在 `OOA_EXPECTED_FEATURES` 中追加 `ac4_asf;ac4_asf_multichannel;ac4_asf_seven_channels;ac4_direct_objects;ac4_oamd;ac4_ajoc_core`。[对象宿主](../ac4_objects_host.py)核对独立 OAMD。启用场景渲染后还会验证[多布局扬声器输出](../ac4_scene.py)。`OFF` 验证能力关闭与创建结果。使用旧版 SDK 时省略此开关。
 - ABI 1.68 启用 A-JOC 对象重构时，在 ASF 的参数上增加 `-DOOA_EXPECT_AC4_AJOC=ON`，并在 `OOA_EXPECTED_FEATURES` 中追加 `ac4_ajoc_objects;ac4_ajoc_wet;ac4_ajoc_rates`。[`ooa.installed_ac4_ajoc`](../ac4_ajoc_host.py) 核对干声与干湿声模式在帧率索引 0–12 下的输出时钟、OAMD 更新和排空。只启用 ASF 时将 `OOA_EXPECT_AC4_AJOC` 设为 `OFF`。
 - `-DOOA_ADM_FIXTURE_DIR=/path/to/fixtures` 指定 `ooa_adm_c_api_fixture DIR` 写入的目录，验证 Python 的 ADM 读取。

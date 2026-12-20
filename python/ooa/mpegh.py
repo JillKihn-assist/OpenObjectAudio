@@ -54,9 +54,10 @@ class MpeghReader(_PcmReader[MpeghBlock]):
 
     Start each epoch with an independent AU. Libraries with mpegh_fd_dependent
     retain decoding history across AUs, including those fully trimmed in MHAS.
-    Window switching (mpegh_fd_short), KBD windows (mpegh_fd_kbd) and temporal
-    noise shaping (mpegh_fd_tns) follow the bitstream automatically. Eight
-    short windows still produce a single block of 1,024 frames before trimming.
+    Window switching (mpegh_fd_short), KBD windows (mpegh_fd_kbd), temporal
+    noise shaping (mpegh_fd_tns) and separate channel windows (mpegh_fd_separate)
+    follow the bitstream automatically. Both channels deliver 1,024 samples
+    per AU before trimming, even when only one uses eight short transforms.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,

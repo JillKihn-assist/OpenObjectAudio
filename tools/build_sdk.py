@@ -92,7 +92,8 @@ CONFIG_COMPONENTS = {
     "adm-read": ("adm", "bw64", "zlib"),
     "full": None,
 }
-MPEGH_FD_FEATURES = ("mpegh_fd", "mpegh_fd_dependent", "mpegh_fd_short", "mpegh_fd_kbd", "mpegh_fd_tns")
+MPEGH_FD_FEATURES = ("mpegh_fd", "mpegh_fd_dependent", "mpegh_fd_short", "mpegh_fd_kbd", "mpegh_fd_tns",
+                     "mpegh_fd_separate")
 CONFIG_FEATURES = {
     "core": ("truehd_decode", "dts_uhd_objects"),
     "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects",
