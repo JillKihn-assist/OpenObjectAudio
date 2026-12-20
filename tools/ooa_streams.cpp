@@ -422,6 +422,8 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
         }
         const auto& xll = asset.xll;
         if (xll.navi_bytes) {
+            std::cout << R"(,"xll_segments":)" << xll.segments
+                      << R"(,"xll_scalable_lsb":)" << xll.scalable_lsb;
             if (xll.inactive_sets)
                 std::cout << R"(,"xll_channel_sets":)" << xll.channel_sets
                           << R"(,"xll_inactive_sets":)" << xll.inactive_sets;

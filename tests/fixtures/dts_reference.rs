@@ -93,6 +93,17 @@ fn main() {
         let pcm = master(24, layout.channels(), bits, signal);
         encode(&dir, name, Config::reference(layout, bits), &pcm);
         save(dir.join(format!("{name}.s32le")), &pcm);
+        // Force the simultaneous signals into earlier, quieter AUs.
+        // The decoded frames keep the same timestamps and PCM.
+        if bits == 24 && matches!(layout, Layout::SevenPointOne | Layout::SevenPointOneFour) {
+            let mut config = Config::reference(layout, bits);
+            config.peak.ceiling = if layout == Layout::SevenPointOne {
+                5_000_000
+            } else {
+                7_000_000
+            };
+            encode(&dir, &format!("{name}_smooth"), config, &pcm);
+        }
         if layout == Layout::SevenPointOneFour {
             let mut bed = Vec::new();
             for row in pcm.chunks_exact(12) {

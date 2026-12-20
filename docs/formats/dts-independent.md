@@ -1,0 +1,59 @@
+# DTS-HD 原生与 DCA 解码的独立母带对照
+
+[验证工具](../../tools/verify_dts_pcm.py)将原生 `dts-xll-core` 和 `dts-fixed-heights` 的 PCM 直接与[制样程序](../../tests/fixtures/dts_reference.rs)保留的整数母带比较。码流由 [harlettizer 8315155](https://github.com/harletty/harlettizer/tree/831515549097b155e852a07a6b0d5645781f0484) 编码。该工程的 GPL-3.0-or-later 代码只链接离线制样程序。
+
+## 覆盖范围
+
+15 条码流共 232 个访问单元（AU），均为 48 kHz，每 AU 512 帧。两条 7.1.4 码流各验两种呈现，共 17 组。顺序解码、预卷和跳转分别统计，重复读取的样本计入对应操作。
+
+| 操作 | 对照范围 | 逐位一致的 float32 声道样本 |
+| --- | --- | ---: |
+| 完整解码 | 17 组，兼容回退 0 AU | 1,327,104 |
+| 预卷 | 每组预卷前一半 AU，交付后一半 | 663,552 |
+| 裸流跳转 | 17 组各 4 个区间 | 538,704 |
+| 分片 MP4 跳转 | 两条预取流的 3 种呈现各 4 个区间 | 87,696 |
+
+- 5.1 和 7.1 各用 16、24 位母带。24 位固定 7.1.4 逐路激励后再同时激励。7.1 兼容床的参考按 Q15 系数 23170 将四路高度折叠至前左、前右、后左、后右。比较前按扬声器身份交换母带的后环绕和侧环绕两对声道。
+- 另有 8 组固定高度信号，分段数从 2 到 256 逐次翻倍，交替开启和关闭最低有效位拆分。输入含单个最低有效位、极值、反相、脉冲及静音段。工具逐 AU 核对实际分段数和低位拆分标志，防止具有相同母带的编码变体相互替代。
+- 7.1 与 7.1.4 另各编码一次，峰值上限分别为 5 和 7 Mb/s。组件内同步字给出的最大初始解码延迟分别为 4 和 6 AU，无同步字的续包分别为 5 和 6 个。流首已同步，后续预取维持母带的样本时钟。
+- 文件工具以 512 帧间隔建立检查点，依次读结尾、中间、开头，再重复中间区间。分片 MP4 将两段编辑拼在一起，媒体时钟 90 kHz、影片时钟 48 kHz。中间区间跨过拼接点，期望值直接取自母带两段的相应位置。
+
+[FFmpeg 9.0.2 的 MOV 解复用器](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavformat/mov.c#L1207-L1218)对大于 `0xff` 的 `ddts` 声道掩码发出警告。分片样例中 7.1 兼容床的掩码为 `0x084b`。原生解码按码流中的声道身份输出，测试另核对扬声器顺序、WAVE 声道数及采样率。此对照限于上述编码器和呈现。商业发行流、动态对象和设备输出须分别验证。
+
+## DCA 自动高度与预卷
+
+[DCA 对照](../../tests/dts_reference.py)使用同一批 15 条码流、17 种呈现。全量 1,327,104 个声道样本与参考逐位一致。其中 `x_714_24_smooth.dts` 的 `dts` 自动高度输出 147,456 个样本，`dts-bed` 兼容床输出 98,304 个。普通 7.1 的 `ma_71_24_smooth.dts` 预卷 12 AU 后交付 49,152 个样本，与母带后半段逐位一致。
+
+C 读取器经 Python 包装逐一选择预卷起点。从首个 XLL 同步位置加上声明延迟确定首个可检查的 AU。中途起读时还需至少一个 AU 建立 Core 历史。从该位置到流尾的每个 AU 都用作跳转目标，按逆序定位，每次从目标读到流尾。重复读取的样本按每次交付计数。
+
+| 母带 | 跳转次数 | 交付 AU | 逐位一致的声道样本 |
+| --- | ---: | ---: | ---: |
+| 7.1 | 249 | 2,050 | 8,396,800 |
+| 固定 7.1.4 | 230 | 1,809 | 11,114,496 |
+
+逐 AU 核对采样点起止、源字节偏移、兼容回退与高度标志。普通 7.1 确认主床后释放用于识别扩展的临时缓冲，后续续包沿用 DCA 的声道路径。
+
+[DCA 适配器](../../src/dts/decoder.cpp)将原始 AU 交给 [FFmpeg 9.0.2](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/dca_xll.c#L1111-L1204) 解码声道床。[XLL 缓冲器](../../src/dts/xll_buffer.cpp)按同一物理 AU 时钟提取到期帧的扩展。预卷时可先接收上一帧的尾部，在下一个声明的同步位置开始缓冲。初始等待期间的 Core 只建立滤波历史。冷启动多集合差分编码须按[预卷规则](dts.md#声道流预卷)覆盖恢复帧。
+
+首次同步时，若组件开头与非零声明偏移处同时出现 XLL 同步字，或 DCA 已交付无损床而声明的起始延迟仍在计时，空间呈现返回不支持。已绑定高度或对象的呈现已绑定高度或对象的呈现切换 XLL 流 ID 时需重置空间读取器并重新预卷。[分包测试](../../tests/dts_decoder_tests.cpp)另以自写码流核对续包中的显式对象、Mode 1、位置历史、损坏的高度层及同步冲突。
+
+## 解码规则
+
+[XLL 分段](../../src/dts/xll.cpp)遵循 [TS 102 114 V1.6.1 §8.5.2.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=140) 的参数更新伪码。第 0 段以自适应预测阶数确定第一个熵编码分区的长度，共用参数时取组内最高阶数。后续段复用整套编码参数时保留此长度，重新传参时将长度置零。预测器只在帧首初始化。[双声道测试](../../tests/dts_xll_bed_tests.cpp)分别覆盖独立和共用参数、刷新后的复用及跨段预测。开启 DCA 后，同一输入另与外部实现对照。
+
+[ExSS 资产描述符](../../src/dts/hd.cpp)在 [V1.3.1 §7.4.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.03.01_60/ts_102114v010301p.pdf#page=96) 中可紧随次解码器标志结束。[V1.6.1 表 7-7](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=104) 在此后增加 Rev2 动态范围控制标志。读取器在描述符剩余位数为零时保留已有的帧级控制。已声明 Rev2 时继续校验版本和对应系数。[边界测试](../../tests/dts_hd_tests.cpp)覆盖两种次解码器标志、缺失该标志、已声明 Rev2 却缺失版本。
+
+[dcadec 公开测试集](https://github.com/foo86/dcadec-samples/blob/8665d5718888f2b9192516f86014cc3642ed653a/README)的 X96 + XXCH、XBR + XCh 和 XLL + XCh 三条流均在次解码器标志后结束描述符。19 条流的[复验](dts.md#其他参考信号)覆盖 18 条 Core、8 条有损扩展和 9 条 XLL，后者共 227,328 个有效声道样本与独立 WAV 一致。
+
+另一条 5.1 试验流使用同一编码器、24 位母带和 4 Mb/s 上限。AU 10（从 0 计）的 80 位描述符以 `nuDTSHDStreamID` 结束，缺少两个版本都要求的次解码器标志。读取器返回 `short_dts_hd_header`，该变体单列在成功对照范围之外。
+
+## 复验
+
+按 [DTS 独立制样命令](dts.md#复验)使用指定版本的编码器重新生成 `$work/vectors`。原生对照需要启用 [DTS Core 与 VQ](../../third_party/etsi/README.md#dts-core-响应测量)。文件跳转还需带文件输入和扬声器渲染的 `ooa`。DCA 对照需要启用 FFmpeg 解码，`--library` 指向对应平台的共享库。以下命令从仓库根目录运行，以 macOS 为例。
+
+```sh
+python3 -B tools/verify_dts_pcm.py build-core/ooa_streams "$work/vectors"
+python3 -B tools/verify_dts_pcm.py build-full/ooa_streams "$work/vectors" --cli build-full/ooa
+python3 -B tests/dts_reference.py build-full/ooa_streams "$work/vectors" --library build-full/libooa.dylib
+python3 -B tests/dts_corpus.py build-core/ooa_streams /path/to/dcadec-samples --native --ffmpeg ffmpeg
+```
