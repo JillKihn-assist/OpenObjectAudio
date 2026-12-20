@@ -304,7 +304,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(adm_serial_change), OOA_FIELD_END(adm_serial_chunk_element), OOA_FIELD_END(adm_file_transports),
     OOA_FIELD_END(adm_reader_open_multi), OOA_FIELD_END(adm_serial_read_multi), OOA_FIELD_END(adm_matrix_term),
     OOA_FIELD_END(adm_matrix_block), OOA_FIELD_END(adm_matrix_bus), OOA_FIELD_END(adm_matrix_bus_term),
-    OOA_FIELD_END(adm_matrix_bus_block))
+    OOA_FIELD_END(adm_matrix_bus_block), OOA_FIELD_END(adm_serial_write),
+    OOA_FIELD_END(adm_serial_write_multi), OOA_FIELD_END(adm_serial_pull), OOA_FIELD_END(adm_serial_finish))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))
@@ -427,7 +428,7 @@ OOA_LAYOUT(ooa_adm_serial_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(channels), OOA_FIELD_END(programme_id), OOA_FIELD_END(transport_id),
     OOA_FIELD_END(epoch), OOA_FIELD_END(limits), OOA_FIELD_END(transports), OOA_FIELD_END(transport_count),
-    OOA_FIELD_END(matrix_variable_count))
+    OOA_FIELD_END(matrix_variable_count), OOA_FIELD_END(matrix_max_delay_samples))
 OOA_LAYOUT(ooa_adm_serial_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(status), OOA_FIELD_END(type), OOA_FIELD_END(time_reference), OOA_FIELD_END(transport_tracks),

@@ -85,6 +85,12 @@ static void test_prefix(void) {
                            offsetof(ooa_api_v1, adm_matrix_bus_term) + sizeof(api.adm_matrix_bus_term),
                            offsetof(ooa_api_v1, adm_matrix_bus_block) + sizeof(api.adm_matrix_bus_block),
 #endif
+#if OOA_ABI_MINOR >= 60
+                           offsetof(ooa_api_v1, adm_serial_write) + sizeof(api.adm_serial_write),
+                           offsetof(ooa_api_v1, adm_serial_write_multi) + sizeof(api.adm_serial_write_multi),
+                           offsetof(ooa_api_v1, adm_serial_pull) + sizeof(api.adm_serial_pull),
+                           offsetof(ooa_api_v1, adm_serial_finish) + sizeof(api.adm_serial_finish),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {

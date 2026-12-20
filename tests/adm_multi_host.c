@@ -333,6 +333,13 @@ static void check_live(const char* directory) {
     ooa_adm_serial_config config = {.struct_size = sizeof(config), .required_flags = OOA_ADM_MULTI_TRANSPORT,
         .programme_id = "APR_1001", .sample_rate = 48000, .epoch = epoch, .transports = layout, .transport_count = 2};
     check_serial_config(config);
+#if OOA_ABI_MINOR >= 58
+    /* LP64 gives 1.59 callers four padding bytes after the count. Their
+       contents cannot opt a synchronous reader into buffered delivery. */
+    const size_t end = offsetof(ooa_adm_serial_config, matrix_variable_count) + sizeof(config.matrix_variable_count);
+    if (sizeof(config) == end + sizeof(uint32_t))
+        memset((unsigned char*)&config + end, 0xff, sizeof(uint32_t));
+#endif
     ooa_adm_serial_reader* reader = NULL;
     STATUS(api.adm_serial_create(&config, &reader, NULL), OOA_OK);
     id[0] = '\0';
@@ -582,6 +589,11 @@ static void check_control_impulses(ooa_frame* frame, ooa_adm_metadata* metadata)
     check_impulses(frame, metadata, lo, 0.f);
 }
 
+static void excite_transports(float* a, float* b) {
+    a[2 * 2] = a[5 * 2 + 1] = .25f; /* C, Rs */
+    b[1 * 4] = b[3 * 4 + 1] = b[2] = b[4 * 4 + 3] = .25f; /* R, LFE, L, Ls */
+}
+
 static void check_matrix_controls(const char* directory) {
     /* Supply a supported file to old libraries to isolate unknown flag handling. */
     source data = load(directory, "matrix-delay.wav");
@@ -671,8 +683,8 @@ static void check_matrix_controls(const char* directory) {
     ooa_adm_serial_view view = INIT(ooa_adm_serial_view);
     STATUS(api.adm_serial_push(serial, xml.bytes, xml.size, &view, NULL), OOA_OK);
     free(xml.bytes);
-    const float a[12] = {[2 * 2] = .25f, [5 * 2 + 1] = .25f}; /* C, Rs */
-    const float b[24] = {[1 * 4] = .25f, [3 * 4 + 1] = .25f, [2] = .25f, [4 * 4 + 3] = .25f}; /* R, LFE, L, Ls */
+    float a[12] = {0}, b[24] = {0};
+    excite_transports(a, b);
     const ooa_adm_transport_pcm blocks[] = {{"TP_0002", a, 0, epoch, 48000, 2, 6}, {"TP_0001", b, 0, epoch, 48000, 4, 6}};
     STATUS(api.adm_serial_metadata(serial, &metadata), OOA_OK);
     STATUS(api.adm_serial_read_multi(serial, blocks, 2, 6, &frame, NULL), OOA_OK);
@@ -682,13 +694,7 @@ static void check_matrix_controls(const char* directory) {
 #endif
 
 #if OOA_ABI_MINOR >= 59
-static void check_fir_impulses(ooa_adm_reader* reader, int multi) {
-    ooa_frame* frame = NULL;
-    ooa_adm_metadata* metadata = NULL;
-    STATUS(api.adm_reader_read(reader, 6, &frame, NULL), OOA_OK);
-    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
-    api.adm_reader_destroy(reader);
-
+static void check_fir_frame(ooa_frame* frame, ooa_adm_metadata* metadata, int multi) {
     /* A 1.58 view can still read the surround term, but cannot represent the centre. */
     const uint32_t old_size = offsetof(ooa_adm_matrix_term_view, phase_degrees);
     ooa_adm_matrix_term_view term = {.struct_size = old_size, .phase_degrees = 999.};
@@ -708,6 +714,15 @@ static void check_fir_impulses(ooa_adm_reader* reader, int multi) {
        the contribution is -sin(135°) * 2 * Blackman(k)/(8πk), radius 3600. */
     const float lo[] = {.25f, .056269752f, -.088388348f, -.056269752f, -.0625f, -.018756537f};
     check_impulses(frame, metadata, lo, 1e-7f);
+}
+
+static void check_fir_impulses(ooa_adm_reader* reader, int multi) {
+    ooa_frame* frame = NULL;
+    ooa_adm_metadata* metadata = NULL;
+    STATUS(api.adm_reader_read(reader, 6, &frame, NULL), OOA_OK);
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    api.adm_reader_destroy(reader);
+    check_fir_frame(frame, metadata, multi);
 }
 
 static void check_matrix_fir(const char* directory) {
@@ -775,11 +790,248 @@ static void check_matrix_fir(const char* directory) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 60
+static void check_serial_fir_multi(const char* directory) {
+    const ooa_adm_transport_layout layout[] = {{"TP_0001", 4}, {"TP_0002", 2}};
+    char turn[] = "-135";
+    ooa_adm_matrix_variable vars[] = {{"fold", "0.5"}, {"lag", "0.125"}, {"turn", turn}, {"rear", "0.25"}};
+    ooa_adm_serial_config live = {.struct_size = sizeof(live), .sample_rate = 48000, .epoch = epoch,
+        .required_flags = OOA_ADM_MULTI_TRANSPORT | OOA_ADM_SERIAL_FIR, .transports = layout, .transport_count = 2,
+        .matrix_variables = vars, .matrix_variable_count = 4, .matrix_max_delay_samples = 5};
+    ooa_adm_serial_reader* reader = NULL;
+    ooa_adm_serial_view view = INIT(ooa_adm_serial_view);
+    ooa_adm_diagnostic diagnostic = INIT(ooa_adm_diagnostic);
+    source xml = load(directory, "matrix-controls.xml");
+    /* 0.125 ms is six samples. A limit of five rejects the document. */
+    STATUS(api.adm_serial_create(&live, &reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_push(reader, xml.bytes, xml.size, &view, &diagnostic), OOA_LIMIT_EXCEEDED);
+    CHECK(diagnostic.status == OOA_LIMIT_EXCEEDED && !remaining(reader));
+    api.adm_serial_destroy(reader);
+
+    /* Match the file FIR's 135 degree centre tap using only the serial flag. */
+    vars[1].value = "0";
+    live.matrix_max_delay_samples = 0;
+    STATUS(api.adm_serial_create(&live, &reader, NULL), OOA_OK);
+    turn[0] = '\0';
+    STATUS(api.adm_serial_push(reader, xml.bytes, xml.size, &view, NULL), OOA_OK);
+    free(xml.bytes);
+    enum { count = 31 };
+    CHECK(view.sample_count == count && view.start_sample == 0 && view.epoch == epoch);
+    float a[2 * count] = {0}, b[4 * count] = {0};
+    excite_transports(a, b);
+    ooa_adm_transport_pcm blocks[] = {
+        {"TP_0002", a, 0, epoch, 48000, 2, 2}, {"TP_0001", b, 0, epoch, 48000, 4, count},
+    };
+    ooa_frame* frame = NULL;
+    ooa_adm_metadata* metadata = NULL;
+    uint32_t used = UINT32_MAX;
+    STATUS(api.adm_serial_read_multi(reader, blocks, 2, 2, &frame, NULL), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_serial_write(reader, b, 1, &used, NULL), OOA_INVALID_ARGUMENT);
+    CHECK(!frame && !used && remaining(reader) == count);
+    STATUS(api.adm_serial_write_multi(reader, blocks, 2, count, &used, NULL), OOA_OK);
+    CHECK(used == 2 && remaining(reader) == count - 2);
+    blocks[0] = (ooa_adm_transport_pcm){"TP_0001", b + 8, 2, epoch, 48000, 4, count - 2};
+    blocks[1] = (ooa_adm_transport_pcm){"TP_0002", a + 4, 2, epoch - (UINT64_C(1) << 32), 48000, 2, count - 2};
+    STATUS(api.adm_serial_write_multi(reader, blocks, 2, count, &used, &diagnostic), OOA_INVALID_ARGUMENT);
+    CHECK(!used && diagnostic.status == OOA_INVALID_ARGUMENT && remaining(reader) == count - 2);
+    blocks[1].epoch = epoch;
+    a[2 * (count - 1)] = NAN;
+    STATUS(api.adm_serial_write_multi(reader, blocks, 2, count, &used, &diagnostic), OOA_CORRUPT);
+    CHECK(!used && diagnostic.status == OOA_CORRUPT && remaining(reader) == count - 2);
+    a[2 * (count - 1)] = 0;
+    STATUS(api.adm_serial_write_multi(reader, blocks, 2, count, &used, NULL), OOA_OK);
+    CHECK(used == count - 2 && !remaining(reader));
+    memset(a, 0, sizeof(a));
+    memset(b, 0, sizeof(b));
+    STATUS(api.adm_serial_write_multi(reader, NULL, 0, 1, &used, NULL), OOA_END);
+    CHECK(!used);
+    STATUS(api.adm_serial_pull(reader, 6, &frame, &metadata, NULL), OOA_NEED_INPUT);
+    CHECK(!frame && !metadata);
+    STATUS(api.adm_serial_finish(reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_finish(reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_pull(reader, 6, &frame, &metadata, NULL), OOA_OK);
+    ooa_frame_info info = INIT(ooa_frame_info);
+    STATUS(api.frame_info(frame, &info), OOA_OK);
+    CHECK(info.start_sample == 0 && info.epoch == epoch && info.scene_bound);
+    ooa_frame* tail = NULL;
+    STATUS(api.adm_serial_pull(reader, count, &tail, NULL, NULL), OOA_OK);
+    STATUS(api.frame_info(tail, &info), OOA_OK);
+    CHECK(info.start_sample == 6 && info.sample_count == count - 6 && info.epoch == epoch);
+    api.frame_release(tail);
+    tail = frame;
+    ooa_adm_metadata* extra = metadata;
+    STATUS(api.adm_serial_pull(reader, 1, &tail, &extra, NULL), OOA_END);
+    CHECK(!tail && !extra);
+    api.adm_serial_destroy(reader);
+    check_fir_frame(frame, metadata, 1);
+}
+
+static void check_serial_fir_flow(void) {
+    static const char update[] =
+        SADM_FRAME("2", "00004", "intermediate") "timeReference='local'><changedIDs>"
+        "<audioProgrammeIDRef status='changed'>APR_1001</audioProgrammeIDRef>"
+        "<audioChannelFormatIDRef status='extended'>AC_00031001</audioChannelFormatIDRef>"
+        "</changedIDs></frameFormat>" SADM_METADATA SADM_PROGRAMME("second") SADM_CHANNEL("2", "-30") SADM_END_FRAME;
+    static const char gap[] =
+        SADM_FRAME("4", "00012", "intermediate") "timeReference='local'/></frameHeader></frame>";
+    const float pcm[] = {0, .25f, 0, -.5f, 0, .75f, 0, -1, 0, .125f, 0, -.375f, 0, .625f, 0, -.875f};
+    ooa_adm_serial_config live = {.struct_size = sizeof(live), .sample_rate = 48000, .epoch = epoch,
+                                   .channels = 2, .transport_id = "TP_0002"};
+    ooa_adm_serial_reader* reader = NULL;
+    ooa_adm_serial_view view = INIT(ooa_adm_serial_view);
+    ooa_frame* frame = NULL;
+    ooa_adm_metadata* metadata = NULL;
+    uint32_t used = UINT32_MAX;
+    STATUS(api.adm_serial_create(&live, &reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)adm_serial_full, sizeof(adm_serial_full) - 1, &view, NULL), OOA_OK);
+    STATUS(api.adm_serial_write(reader, pcm, 4, &used, NULL), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_serial_pull(reader, 4, &frame, &metadata, NULL), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_serial_finish(reader, NULL), OOA_INVALID_ARGUMENT);
+    CHECK(!frame && !metadata && !used && remaining(reader) == 4);
+    STATUS(api.adm_serial_read(reader, pcm, 4, &frame, NULL), OOA_OK);
+    api.frame_release(frame);
+    api.adm_serial_destroy(reader);
+
+    live.required_flags = OOA_ADM_SERIAL_FIR | OOA_ADM_MATRIX_CONTROLS;
+    live.struct_size = offsetof(ooa_adm_serial_config, matrix_max_delay_samples) + sizeof(uint32_t) - 1;
+    STATUS(api.adm_serial_create(&live, &reader, NULL), OOA_ABI_MISMATCH);
+    CHECK(!reader);
+    ++live.struct_size;
+    STATUS(api.adm_serial_create(&live, &reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)adm_serial_full, sizeof(adm_serial_full) - 1, &view, NULL), OOA_OK);
+    STATUS(api.adm_serial_read(reader, pcm, 4, &frame, NULL), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_serial_write(reader, pcm, 4, NULL, NULL), OOA_INVALID_ARGUMENT);
+    CHECK(!frame && remaining(reader) == 4);
+    STATUS(api.adm_serial_write(reader, pcm, 2, &used, NULL), OOA_OK);
+    CHECK(used == 2);
+    STATUS(api.adm_serial_finish(reader, NULL), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)update, sizeof(update) - 1, &view, NULL), OOA_INVALID_ARGUMENT);
+    CHECK(remaining(reader) == 2);
+    STATUS(api.adm_serial_write(reader, pcm + 4, 4, &used, NULL), OOA_OK);
+    CHECK(used == 2 && !remaining(reader));
+    STATUS(api.adm_serial_write(reader, pcm, 1, &used, NULL), OOA_END);
+    CHECK(!used);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)update, sizeof(update) - 1, &view, NULL), OOA_OK);
+    STATUS(api.adm_serial_write(reader, pcm + 8, 4, &used, NULL), OOA_OK);
+    CHECK(used == 4);
+
+    /* Losing frame 3 seals the two queued intervals. The input snapshot
+       is now absent while each output still owns its original programme. */
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)gap, sizeof(gap) - 1, &view, NULL), OOA_OK);
+    CHECK(view.status == OOA_ADM_SERIAL_WAITING && view.epoch == epoch + 1 && view.start_sample == 12);
+    STATUS(api.adm_serial_metadata(reader, &metadata), OOA_NOT_FOUND);
+    STATUS(api.adm_serial_pull(reader, 4, NULL, &metadata, NULL), OOA_INVALID_ARGUMENT);
+    ooa_frame_info info = INIT(ooa_frame_info);
+    for (unsigned n = 0; n < 2; ++n) {
+        STATUS(api.adm_serial_write(reader, pcm, 4, &used, NULL), OOA_NEED_OUTPUT);
+        CHECK(!used && remaining(reader) == 4);
+        STATUS(api.adm_serial_pull(reader, 8, &frame, &metadata, NULL), OOA_OK);
+        STATUS(api.frame_info(frame, &info), OOA_OK);
+        CHECK(info.scene_bound && info.epoch == epoch && info.start_sample == n * 4 && info.sample_count == 4);
+        ooa_adm_programme_view programme = INIT(ooa_adm_programme_view);
+        STATUS(api.adm_programme(metadata, 0, &programme), OOA_OK);
+        CHECK(programme.name && !strcmp(programme.name, n ? "second" : "first"));
+        ooa_signal_view signal = INIT(ooa_signal_view);
+        STATUS(api.frame_signal(frame, 0, &signal), OOA_OK);
+        CHECK(signal.sample_count == 4 && signal.sample_stride);
+        for (unsigned i = 0; i < 4; ++i)
+            CHECK(signal.samples[i * signal.sample_stride] == pcm[8 * n + 2 * i + 1]);
+        api.frame_release(frame);
+        api.adm_metadata_release(metadata);
+    }
+    STATUS(api.adm_serial_write(reader, pcm, 4, &used, NULL), OOA_OK);
+    CHECK(used == 4);
+    STATUS(api.adm_serial_finish(reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)adm_serial_full, sizeof(adm_serial_full) - 1,
+                               &view, NULL), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_serial_pull(reader, 4, &frame, &metadata, NULL), OOA_OK);
+    STATUS(api.frame_info(frame, &info), OOA_OK);
+    CHECK(!metadata && !info.scene_bound && !info.signal_count && !info.element_count);
+    CHECK(info.epoch == epoch + 1 && info.start_sample == 12 && info.sample_count == 4);
+    api.frame_release(frame);
+    STATUS(api.adm_serial_pull(reader, 1, &frame, NULL, NULL), OOA_END);
+    STATUS(api.adm_serial_reset(reader), OOA_OK);
+    STATUS(api.adm_serial_pull(reader, 1, &frame, NULL, NULL), OOA_NEED_INPUT);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)adm_serial_full, sizeof(adm_serial_full) - 1, &view, NULL), OOA_OK);
+    CHECK(view.epoch == epoch + 2 && remaining(reader) == 4);
+    STATUS(api.adm_serial_write(reader, pcm, 4, &used, NULL), OOA_OK);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)update, sizeof(update) - 1, &view, NULL), OOA_OK);
+    STATUS(api.adm_serial_write(reader, pcm + 8, 4, &used, NULL), OOA_OK);
+    STATUS(api.adm_serial_finish(reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)gap, sizeof(gap) - 1, &view, NULL), OOA_INVALID_ARGUMENT);
+    const char* id = NULL;
+    uint32_t change = 0;
+    STATUS(api.adm_serial_change(reader, 0, &id, &change), OOA_OK);
+    CHECK(!strcmp(id, "APR_1001") && change == OOA_ADM_SERIAL_CHANGED);
+    api.adm_serial_destroy(reader);
+
+    /* One mapped UID, delay bound 1, two wings of 3599, one output
+       sample, and the 1800 nonzero positive kernel coefficients. */
+    ooa_adm_limits limits = INIT(ooa_adm_limits);
+    limits.max_matrix_delay_bytes = 7200 * sizeof(float) + 1800 * sizeof(double) - 1;
+    live.matrix_max_delay_samples = 1;
+    live.limits = &limits;
+    STATUS(api.adm_serial_create(&live, &reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)adm_serial_full, sizeof(adm_serial_full) - 1, &view, NULL),
+           OOA_LIMIT_EXCEEDED);
+    api.adm_serial_destroy(reader);
+    ++limits.max_matrix_delay_bytes;
+    limits.max_compiled_items = 1;
+    STATUS(api.adm_serial_create(&live, &reader, NULL), OOA_OK);
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)adm_serial_full, sizeof(adm_serial_full) - 1, &view, NULL), OOA_OK);
+    STATUS(api.adm_serial_write(reader, pcm, 4, &used, NULL), OOA_OK);
+    CHECK(used == 4);
+    /* A second queued item exceeds the metadata budget. The previous
+       segment still drains at the negotiated one-sample output capacity. */
+    STATUS(api.adm_serial_push(reader, (const uint8_t*)update, sizeof(update) - 1, &view, NULL), OOA_LIMIT_EXCEEDED);
+    STATUS(api.adm_serial_finish(reader, NULL), OOA_OK);
+    for (unsigned i = 0; i < 4; ++i) {
+        STATUS(api.adm_serial_pull(reader, 4, &frame, NULL, NULL), OOA_OK);
+        ooa_signal_view signal = INIT(ooa_signal_view);
+        STATUS(api.frame_signal(frame, 0, &signal), OOA_OK);
+        CHECK(signal.sample_count == 1 && signal.samples[0] == pcm[2 * i + 1]);
+        api.frame_release(frame);
+    }
+    STATUS(api.adm_serial_pull(reader, 4, &frame, NULL, NULL), OOA_END);
+    api.adm_serial_destroy(reader);
+}
+
+static void check_serial_fir(const char* directory) {
+    source data = load(directory, "matrix-delay.wav");
+    const ooa_adm_input input = {.struct_size = sizeof(input), .context = &data,
+                                 .read_at = read_at, .byte_count = data.size};
+    const ooa_adm_config file = {.struct_size = sizeof(file), .required_flags = OOA_ADM_SERIAL_FIR};
+    ooa_adm_reader* reader = NULL;
+    STATUS(api.adm_reader_open(&input, &file, &reader, NULL), OOA_UNSUPPORTED);
+    CHECK(!reader);
+    free(data.bytes);
+    if (api.abi_minor < 60) {
+        ooa_adm_serial_reader* serial = NULL;
+        const ooa_adm_serial_config live = {.struct_size = sizeof(live), .sample_rate = 48000,
+                                            .channels = 2, .required_flags = OOA_ADM_SERIAL_FIR};
+        STATUS(api.adm_serial_create(&live, &serial, NULL), OOA_UNSUPPORTED);
+        CHECK(!serial);
+        return;
+    }
+    check_serial_fir_flow();
+    check_serial_fir_multi(directory);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     STATUS(ooa_get_api(OOA_ABI_MAJOR, 53, sizeof(api), &api), OOA_OK);
     CHECK(api.abi_minor >= 53 && api.written_size >= offsetof(ooa_api_v1, adm_serial_read_multi) +
           sizeof(api.adm_serial_read_multi) && api.adm_reader_open_multi && api.adm_serial_read_multi);
+#if OOA_ABI_MINOR >= 60
+    if (api.abi_minor >= 60) {
+        CHECK(api.written_size >= offsetof(ooa_api_v1, adm_serial_finish) + sizeof(api.adm_serial_finish));
+        CHECK(api.adm_serial_write && api.adm_serial_write_multi && api.adm_serial_pull && api.adm_serial_finish);
+    } else {
+        CHECK(api.written_size <= offsetof(ooa_api_v1, adm_serial_write));
+        CHECK(!api.adm_serial_write && !api.adm_serial_write_multi && !api.adm_serial_pull && !api.adm_serial_finish);
+    }
+#endif
     const ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_ADM_READ};
     ooa_capability_info capability = INIT(ooa_capability_info);
     STATUS(api.query_capability(&query, &capability), OOA_OK);
@@ -792,6 +1044,21 @@ int main(int argc, char** argv) {
         ooa_frame* frame = NULL;
         STATUS(api.adm_serial_read_multi(NULL, NULL, 0, 1, &frame, &diagnostic), OOA_UNSUPPORTED);
         CHECK(!frame && diagnostic.status == OOA_UNSUPPORTED);
+#if OOA_ABI_MINOR >= 60
+        if (api.abi_minor >= 60) {
+            uint32_t used = UINT32_MAX;
+            STATUS(api.adm_serial_write(NULL, NULL, 1, &used, &diagnostic), OOA_UNSUPPORTED);
+            CHECK(!used && diagnostic.status == OOA_UNSUPPORTED);
+            used = UINT32_MAX;
+            STATUS(api.adm_serial_write_multi(NULL, NULL, 0, 1, &used, &diagnostic), OOA_UNSUPPORTED);
+            CHECK(!used && diagnostic.status == OOA_UNSUPPORTED);
+            ooa_adm_metadata* metadata = NULL;
+            STATUS(api.adm_serial_pull(NULL, 1, &frame, &metadata, &diagnostic), OOA_UNSUPPORTED);
+            CHECK(!frame && !metadata && diagnostic.status == OOA_UNSUPPORTED);
+            STATUS(api.adm_serial_finish(NULL, &diagnostic), OOA_UNSUPPORTED);
+            CHECK(diagnostic.status == OOA_UNSUPPORTED);
+        }
+#endif
         if (api.adm_matrix_term)
             STATUS(api.adm_matrix_term(NULL, 0, 0, NULL), OOA_UNSUPPORTED);
 #if OOA_ABI_MINOR >= 55
@@ -801,6 +1068,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     CHECK(capability.supported);
+#if OOA_ABI_MINOR >= 60
+    check_serial_fir(argv[1]);
+#endif
 #if OOA_ABI_MINOR >= 59
     check_matrix_fir(argv[1]);
 #endif

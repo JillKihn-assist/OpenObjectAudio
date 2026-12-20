@@ -179,6 +179,13 @@ ooa_status OOA_CALL adm_reader_open_multi(const ooa_adm_file_transport*, uint32_
                                           ooa_adm_reader**, ooa_adm_diagnostic*) noexcept;
 ooa_status OOA_CALL adm_serial_read_multi(ooa_adm_serial_reader*, const ooa_adm_transport_pcm*, uint32_t count,
                                           uint32_t max_frames, ooa_frame**, ooa_adm_diagnostic*) noexcept;
+ooa_status OOA_CALL adm_serial_write(ooa_adm_serial_reader*, const float*, uint32_t max_frames,
+                                     uint32_t* consumed, ooa_adm_diagnostic*) noexcept;
+ooa_status OOA_CALL adm_serial_write_multi(ooa_adm_serial_reader*, const ooa_adm_transport_pcm*, uint32_t count,
+                                           uint32_t max_frames, uint32_t* consumed, ooa_adm_diagnostic*) noexcept;
+ooa_status OOA_CALL adm_serial_pull(ooa_adm_serial_reader*, uint32_t max_frames, ooa_frame**,
+                                    ooa_adm_metadata**, ooa_adm_diagnostic*) noexcept;
+ooa_status OOA_CALL adm_serial_finish(ooa_adm_serial_reader*, ooa_adm_diagnostic*) noexcept;
 void OOA_CALL adm_metadata_release(ooa_adm_metadata*) noexcept;
 ooa_status OOA_CALL adm_metadata_info(const ooa_adm_metadata*, ooa_adm_metadata_view*) noexcept;
 ooa_status OOA_CALL adm_programme(const ooa_adm_metadata*, uint64_t index, ooa_adm_programme_view*) noexcept;

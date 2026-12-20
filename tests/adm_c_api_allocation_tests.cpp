@@ -2,6 +2,7 @@
 #include <ooa/ooa.h>
 #include "fixtures/adm_serial.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -103,11 +104,12 @@ void check_retry(const ooa_api_v1& api, ooa_adm_reader* reader) {
     api.frame_release(frame);
 }
 
-enum class History { none, input, cascade };
+enum class History { none, input, cascade, quadrature };
 
 // The centre on track 2 travels either through a two-sample delay or
 // through a timed encoder and a decoder with one sample of delay each.
-std::string matrix_frame(bool cascade, bool second) {
+std::string matrix_frame(History history, bool second) {
+    const bool cascade = history == History::cascade;
     if (second && !cascade) return SADM_FRAME("2", "00004", "intermediate") "/></frameHeader></frame>";
     std::string xml = second ? SADM_FRAME("2", "00004", "full") : SADM_FRAME("1", "00000", "full");
     xml += "/>"
@@ -130,9 +132,12 @@ std::string matrix_frame(bool cascade, bool second) {
         "<audioChannelFormat audioChannelFormatID='AC_00021001' audioChannelFormatName='c' typeLabel='0002'>"
         "<audioBlockFormat audioBlockFormatID='AB_00021001_00000001'>"
         "<outputChannelFormatIDRef>AC_00010003</outputChannelFormatIDRef>";
-    if (!cascade)
-        return xml + "<matrix><coefficient delay='0.05'>AC_00010003</coefficient></matrix>"
+    if (!cascade) {
+        xml += "<matrix><coefficient delay='0.05'";
+        if (history == History::quadrature) xml += " phase='90'";
+        return xml + ">AC_00010003</coefficient></matrix>"
                      "</audioBlockFormat></audioChannelFormat>" SADM_END_FRAME;
+    }
     xml += "<matrix><coefficient delay='0.025'>AC_00021002</coefficient></matrix>"
         "</audioBlockFormat></audioChannelFormat>"
         "<audioPackFormat audioPackFormatID='AP_00021002' audioPackFormatName='encoder' typeLabel='0002'>"
@@ -153,8 +158,8 @@ void serial_retry(const ooa_api_v1& api, bool multi, History history) {
         SADM_TRANSPORT("TP_0002", "2") SADM_METADATA SADM_STATIC_ELEMENTS SADM_CHANNEL("1", "30") SADM_END_FRAME;
     const bool delayed = history != History::none;
     const bool cascade = history == History::cascade;
-    const std::string first = delayed ? matrix_frame(cascade, false) : (multi ? multi_frame : adm_serial_full);
-    const std::string second = delayed ? matrix_frame(cascade, true) : "";
+    const std::string first = delayed ? matrix_frame(history, false) : (multi ? multi_frame : adm_serial_full);
+    const std::string second = delayed ? matrix_frame(history, true) : "";
     const ooa_adm_transport_layout layout[] = {{"TP_0001", 1}, {"TP_0002", 2}};
     ooa_adm_serial_config config{sizeof(config), 0, 48000, 2, "APR_1001", "TP_0002"};
     if (multi) {
@@ -236,6 +241,65 @@ void serial_retry(const ooa_api_v1& api, bool multi, History history) {
                 cascade ? " with input and bus history" : delayed ? " with matrix history" : "");
 }
 
+void buffered_retry(const ooa_api_v1& api) {
+    const std::string xml[] = {matrix_frame(History::quadrature, false), matrix_frame(History::quadrature, true)};
+    const float pcm[16] = {0, 0, 0, 0, 0, 0, 0, .25f};
+    ooa_adm_serial_config config{sizeof(config), OOA_ADM_SERIAL_FIR, 48000, 2, "APR_1001", "TP_0002"};
+    ooa_adm_serial_reader* reader{};
+    CHECK(api.adm_serial_create(&config, &reader, nullptr) == OOA_OK);
+    ooa_adm_serial_view view{sizeof(view)};
+    ooa_adm_diagnostic diagnostic{sizeof(diagnostic)};
+    ooa_frame* frame{};
+    ooa_adm_metadata* metadata{};
+    const auto prepare = [&] {
+        for (int i = 0; i < 2; ++i) {
+            CHECK(api.adm_serial_push(reader, reinterpret_cast<const uint8_t*>(xml[i].data()), xml[i].size(),
+                                      &view, nullptr) == OOA_OK);
+            uint32_t used{};
+            CHECK(api.adm_serial_write(reader, pcm + 8 * i, 4, &used, nullptr) == OOA_OK && used == 4);
+        }
+        CHECK(api.adm_serial_finish(reader, nullptr) == OOA_OK);
+        CHECK(api.adm_serial_pull(reader, 4, &frame, nullptr, nullptr) == OOA_OK);
+        api.frame_release(frame);
+    };
+    const auto pull = [&] { return api.adm_serial_pull(reader, 4, &frame, &metadata, &diagnostic); };
+    prepare();
+    CHECK(measure(0, pull) == OOA_OK && frame && metadata);
+    const auto total = allocations;
+    CHECK(total);
+    api.frame_release(frame);
+    api.adm_metadata_release(metadata);
+
+    // Input 3 arrives two samples late. At output 4 and 6 the signed
+    // quarter-turn impulse is ±0.25 * 2 * Blackman(1) / pi (radius 3600).
+    const float expected[] = {.15915489f, 0, -.15915489f, 0};
+    for (std::size_t n = 1; n <= total; ++n) {
+        CHECK(api.adm_serial_reset(reader) == OOA_OK);
+        prepare();
+        CHECK(measure(n, pull) == OOA_OUT_OF_MEMORY && !frame && !metadata);
+        CHECK(diagnostic.status == OOA_OUT_OF_MEMORY);
+        // Failure even in the final snapshot allocation must leave the
+        // output cursor and the preceding interval's filter history intact.
+        for (int i = 0; i < 4; ++i) {
+            CHECK(api.adm_serial_pull(reader, 1, &frame, &metadata, &diagnostic) == OOA_OK && frame && metadata);
+            ooa_frame_info info{sizeof(info)};
+            CHECK(api.frame_info(frame, &info) == OOA_OK && info.epoch == view.epoch &&
+                  info.start_sample == 4 + i && info.sample_count == 1);
+            ooa_adm_matrix_term_view term{sizeof(term)};
+            CHECK(api.adm_matrix_term(metadata, 0, 0, &term) == OOA_OK &&
+                  term.phase_degrees == 90. && term.delay_samples == 2);
+            ooa_signal_view signal{sizeof(signal)};
+            CHECK(api.frame_signal(frame, 0, &signal) == OOA_OK && signal.sample_count == 1 &&
+                  std::abs(signal.samples[0] - expected[i]) < 1e-7f);
+            api.frame_release(frame);
+            api.adm_metadata_release(metadata);
+        }
+        CHECK(pull() == OOA_END && !frame && !metadata);
+    }
+    api.adm_serial_destroy(reader);
+    std::printf("verified %zu buffered serial pull allocation failures with FIR history\n", total);
+}
+
 void sxml_retry(const ooa_api_v1& api, Bytes bytes) {
     ooa_adm_input input{sizeof(input), 0, &bytes, read_at, bytes.size()};
     ooa_adm_reader* reader{};
@@ -290,10 +354,11 @@ void sxml_retry(const ooa_api_v1& api, Bytes bytes) {
 int main(int argc, char** argv) {
     CHECK(argc == 3);
     ooa_api_v1 api{};
-    CHECK(ooa_get_api(1, 53, sizeof(api), &api) == OOA_OK);
+    CHECK(ooa_get_api(1, 60, sizeof(api), &api) == OOA_OK);
     for (bool multi : {false, true})
         for (auto history : {History::none, History::input, History::cascade})
             serial_retry(api, multi, history);
+    buffered_retry(api);
     sxml_retry(api, load(argv[2]));
     auto bytes = load(argv[1]);
     ooa_adm_input input{sizeof(input), 0, &bytes, read_at, bytes.size()};

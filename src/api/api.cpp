@@ -290,7 +290,11 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          adm_matrix_block,
                          adm_matrix_bus,
                          adm_matrix_bus_term,
-                         adm_matrix_bus_block};
+                         adm_matrix_bus_block,
+                         adm_serial_write,
+                         adm_serial_write_multi,
+                         adm_serial_pull,
+                         adm_serial_finish};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

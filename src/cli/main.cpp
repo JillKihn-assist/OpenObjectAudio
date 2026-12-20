@@ -1069,6 +1069,11 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"adm_matrix_dynamic", has_adm_matrix_dynamic(api) && features.at("adm_read").as_bool()},
                      {"adm_matrix_controls", api.abi_minor >= 58 && features.at("adm_read").as_bool()},
                      {"adm_matrix_fir", api.abi_minor >= 59 && features.at("adm_read").as_bool()},
+                     {"adm_serial_fir", api.abi_minor >= 60 && features.at("adm_read").as_bool() &&
+                                        api.written_size >= offsetof(ooa_api_v1, adm_serial_finish) +
+                                                                sizeof(api.adm_serial_finish) &&
+                                        api.adm_serial_write && api.adm_serial_write_multi &&
+                                        api.adm_serial_pull && api.adm_serial_finish},
                      {"adm_sxml", api.abi_minor >= 51 && features.at("adm_read").as_bool()},
                      {"adm_transports", has_adm_transports(api) && features.at("adm_read").as_bool()},
                      {"adm_multi_transport", has_adm_multi_transport(api) && features.at("adm_read").as_bool()},

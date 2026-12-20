@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 59u
+#define OOA_ABI_MINOR 60u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1199,7 +1199,7 @@ typedef struct {
 } ooa_adm_transport_layout;
 typedef struct {
     const char* transport_id;
-    const float* interleaved; /* frame_count * channels floats, borrowed during read. */
+    const float* interleaved; /* frame_count * channels floats, borrowed during read or write. */
     int64_t start_sample;
     uint64_t epoch;
     uint32_t sample_rate, channels, frame_count;
@@ -1217,13 +1217,17 @@ typedef struct {
 /* ABI 1.58. Opt in to OOA's Matrix controls at file open or serial create.
    Values are decimal strings (linear gain, degrees, milliseconds). Names
    are case-sensitive. A leading '-' in an XML reference negates the value.
-   Phase must be an integral multiple of 180 degrees. An empty table enables
-   constant phase. The array and strings are borrowed only during the call. */
+   Without FIR, phase must be an integral multiple of 180 degrees. An empty
+   table enables constant phase. The array and strings are borrowed for the call. */
 #define OOA_ADM_MATRIX_CONTROLS UINT32_C(64)
 /* ABI 1.59. Seekable ADM files only. Enables Matrix controls and the
    centred OOA Hilbert FIR, with lookahead on each applied matrix stage.
    Positive phase advances a cosine. Output length and timestamps stay fixed. */
 #define OOA_ADM_MATRIX_FIR UINT32_C(128)
+/* ABI 1.60. Live S-ADM only. Enables Matrix controls and the centred
+   Hilbert FIR. Use adm_serial_write[_multi], adm_serial_pull and
+   adm_serial_finish to supply lookahead across continuous intervals. */
+#define OOA_ADM_SERIAL_FIR UINT32_C(256)
 typedef struct {
     const char *name, *value;
 } ooa_adm_matrix_variable;
@@ -1239,11 +1243,14 @@ typedef struct {
     const ooa_adm_limits* limits;
     /* ABI 1.53. Set OOA_ADM_MULTI_TRANSPORT in required_flags for two or
        more named inputs. Leave transport_id NULL. channels is the total,
-       or zero to derive it from the list. Read with adm_serial_read_multi. */
+       or zero to derive it from the list. Use the matching _multi entry. */
     const ooa_adm_transport_layout* transports;
     uint32_t transport_count;
     const ooa_adm_matrix_variable* matrix_variables;
     uint32_t matrix_variable_count;
+    /* ABI 1.60. Required with OOA_ADM_SERIAL_FIR, ignored otherwise.
+       Per-stage Matrix delay limit in samples. Zero selects sample_rate / 4. */
+    uint32_t matrix_max_delay_samples;
 } ooa_adm_serial_config;
 enum { OOA_ADM_SERIAL_HEADER, OOA_ADM_SERIAL_FULL, OOA_ADM_SERIAL_INTERMEDIATE,
        OOA_ADM_SERIAL_DIVIDED, OOA_ADM_SERIAL_ALL };
@@ -2260,7 +2267,7 @@ typedef struct {
        in both input modes. The first regular AU needs a successor or
        dts_finish. Lookahead never shifts timestamps or adds PCM samples. */
     ooa_status(OOA_CALL* dts_ace_frame_info)(const ooa_frame*, ooa_dts_ace_info*);
-    /* ABI 1.50. Worker-serial. Push a complete document, then read that
+    /* ABI 1.50. Worker-serial. Push a complete document, then supply that
        interval's interleaved float PCM before the next push. PARTIAL holds
        a static chunk with no PCM. WAITING consumes PCM with no elements
        and scene_bound=0, preserving the presentation clock.
@@ -2270,13 +2277,15 @@ typedef struct {
     void(OOA_CALL* adm_serial_destroy)(ooa_adm_serial_reader*);
     ooa_status(OOA_CALL* adm_serial_push)(ooa_adm_serial_reader*, const uint8_t* xml, uint64_t bytes,
                                          ooa_adm_serial_view*, ooa_adm_diagnostic*);
-    /* Supply max_frames * channels floats. Advance by the returned frame's
-       sample_count. OOA_END means the current interval is drained. */
+    /* Synchronous mode. Supply max_frames * channels floats. Advance by
+       the returned frame's sample_count. OOA_END marks a drained interval. */
     ooa_status(OOA_CALL* adm_serial_read)(ooa_adm_serial_reader*, const float* pcm, uint32_t max_frames,
                                          ooa_frame**, ooa_adm_diagnostic*);
+    /* Samples still required for the current input interval in either mode. */
     ooa_status(OOA_CALL* adm_serial_remaining)(const ooa_adm_serial_reader*, uint32_t*);
     ooa_status(OOA_CALL* adm_serial_reset)(ooa_adm_serial_reader*);
-    /* Owned snapshots use adm_metadata_release. OOA_NOT_FOUND while absent. */
+    /* Current input snapshot. Release with adm_metadata_release.
+       OOA_NOT_FOUND while absent. */
     ooa_status(OOA_CALL* adm_serial_metadata)(const ooa_adm_serial_reader*, ooa_adm_metadata**);
     /* Zero-based in authored order. Out-of-range indices return OOA_NOT_FOUND. */
     ooa_status(OOA_CALL* adm_serial_change)(const ooa_adm_serial_reader*, uint64_t index, const char** id, uint32_t* status);
@@ -2312,6 +2321,23 @@ typedef struct {
                                              uint64_t term_index, ooa_adm_matrix_term_view*);
     ooa_status(OOA_CALL* adm_matrix_bus_block)(const ooa_adm_metadata*, uint64_t binding_index, uint64_t bus_index,
                                               uint64_t block_index, ooa_adm_matrix_block_view*);
+    /* ABI 1.60. OOA_ADM_SERIAL_FIR mode only. Supply PCM as for read or
+       read_multi. Advance all inputs by *consumed on OOA_OK. OOA_END means
+       the current interval was already supplied. On OOA_NEED_OUTPUT, pull
+       before retrying the same input. A new clock seals the preceding segment. */
+    ooa_status(OOA_CALL* adm_serial_write)(ooa_adm_serial_reader*, const float* pcm, uint32_t max_frames,
+                                          uint32_t* consumed, ooa_adm_diagnostic*);
+    ooa_status(OOA_CALL* adm_serial_write_multi)(ooa_adm_serial_reader*, const ooa_adm_transport_pcm*, uint32_t count,
+                                                uint32_t max_frames, uint32_t* consumed, ooa_adm_diagnostic*);
+    /* On OOA_OK, release *out with frame_release. Optional *metadata belongs
+       to this output interval and uses adm_metadata_release. WAITING frames
+       have NULL metadata and scene_bound=0. OOA_NEED_INPUT requests more PCM,
+       a new document or finish. OOA_END means all finished output was delivered. */
+    ooa_status(OOA_CALL* adm_serial_pull)(ooa_adm_serial_reader*, uint32_t max_frames, ooa_frame** out,
+                                         ooa_adm_metadata** metadata, ooa_adm_diagnostic*);
+    /* After supplying all PCM, finish once or repeatedly and pull until
+       OOA_END. Call adm_serial_reset before starting a new stream. */
+    ooa_status(OOA_CALL* adm_serial_finish)(ooa_adm_serial_reader*, ooa_adm_diagnostic*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);
