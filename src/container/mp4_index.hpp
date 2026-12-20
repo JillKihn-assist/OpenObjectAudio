@@ -10,6 +10,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -141,6 +142,52 @@ inline FullBox full_box(Cursor& c) {
 inline std::vector<Box> rest(Cursor& c) {
     const auto offset = c.offset();
     return children(c.take(c.remaining()), offset);
+}
+
+inline void local_media(const std::vector<Box>& info, unsigned index, std::uint64_t where, std::string_view format) {
+    const auto* dinf = find(info, code("dinf"));
+    if (!dinf) invalid(where, "missing " + std::string(format) + " data information");
+    const auto data = children(dinf->body, dinf->body_offset);
+    const auto* dref = find(data, code("dref"));
+    if (!dref) invalid(dinf->offset, "missing " + std::string(format) + " data reference");
+    auto c = dref->cursor();
+    full_box(c);
+    const auto count = c.u32();
+    const auto refs = rest(c);
+    if (refs.size() != count || !index || index > count) invalid(dref->offset, "invalid " + std::string(format) + " data reference");
+    const auto& ref = refs[index - 1];
+    auto body = ref.cursor();
+    if (ref.type != code("url ") || full_box(body).flags != 1 || body.remaining())
+        fail(Issue::unsupported, ref.offset, "external " + std::string(format) + " media");
+}
+
+inline void apply_sync_samples(auto& track, const std::vector<Box>& table) {
+    if (const auto* stss = find(table, code("stss"))) {
+        auto c = stss->cursor();
+        full_box(c);
+        const auto count = c.u32();
+        if (c.remaining() != 4ULL * count) invalid(stss->offset, "invalid stss size");
+        for (auto& sample : track.samples) sample.sync = false;
+        std::uint32_t last{};
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto n = c.u32();
+            if (n <= last || n > track.samples.size()) invalid(stss->offset, "invalid stss sample number");
+            track.samples[n - 1].sync = true;
+            last = n;
+        }
+    }
+}
+
+struct MediaExtent { std::uint64_t begin, end; };
+
+// The index has checked the file bounds. Each sample must additionally
+// fit inside a single mdat payload, excluding its header.
+inline const MediaExtent* media_extent(const std::vector<MediaExtent>& media, const auto& sample,
+                                       std::string_view format) {
+    const auto it = std::ranges::upper_bound(media, sample.offset, {}, &MediaExtent::begin);
+    if (it == media.begin() || sample.offset + sample.size > (it - 1)->end)
+        invalid(sample.offset, std::string(format) + " sample outside mdat");
+    return &*(it - 1);
 }
 
 struct Defaults {

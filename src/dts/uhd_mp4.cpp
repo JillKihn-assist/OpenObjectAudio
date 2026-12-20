@@ -6,23 +6,6 @@ namespace ooa::dts {
 namespace {
 using namespace mp4;
 
-void local_media(const std::vector<Box>& info, unsigned index, std::uint64_t where) {
-    const auto* dinf = find(info, code("dinf"));
-    if (!dinf) invalid(where, "missing DTS-UHD data information");
-    const auto data = children(dinf->body, dinf->body_offset);
-    const auto* dref = find(data, code("dref"));
-    if (!dref) invalid(dinf->offset, "missing DTS-UHD data reference");
-    auto c = dref->cursor();
-    full_box(c);
-    const auto count = c.u32();
-    const auto refs = rest(c);
-    if (refs.size() != count || !index || index > count) invalid(dref->offset, "invalid DTS-UHD data reference");
-    const auto& ref = refs[index - 1];
-    auto body = ref.cursor();
-    if (ref.type != code("url ") || full_box(body).flags != 1 || body.remaining())
-        fail(Issue::unsupported, ref.offset, "external DTS-UHD media");
-}
-
 // ETSI TS 103 491 Annex B. A fragment may interleave tracks across
 // multiple runs. Only its first sample in each mdat must start a sync frame.
 struct UhdFormat {
@@ -34,7 +17,7 @@ struct UhdFormat {
         static constexpr std::uint64_t max_box_bytes = 64u << 20;
         static constexpr std::uint64_t max_samples = 1u << 24;
     };
-    struct Extent { std::uint64_t begin, end; };
+    using Extent = MediaExtent;
     UhdTrackType type;
     std::vector<Extent> media{};
     static constexpr auto composition_error = "composition offsets in a DTS-UHD track";
@@ -65,7 +48,7 @@ struct UhdFormat {
         summary.presentations = config.presentations;
         summary.representation = config.representation;
         summary.channel_mask = config.channel_mask;
-        local_media(info, config.data_reference_index, entry.offset);
+        local_media(info, config.data_reference_index, entry.offset, "DTS-UHD");
         if (track.timescale % config.clock_rate)
             invalid(entry.offset, "DTS-UHD timescale must be a multiple of the base clock");
         if (type == UhdTrackType::ace || (type == UhdTrackType::transport && config.profile == 2)) {
@@ -86,31 +69,9 @@ struct UhdFormat {
     }
 
     static void initial(Track& track, const std::vector<Box>& table, std::uint64_t) {
-        if (const auto* stss = find(table, code("stss"))) {
-            auto c = stss->cursor();
-            full_box(c);
-            const auto count = c.u32();
-            if (c.remaining() != 4ULL * count) invalid(stss->offset, "invalid stss size");
-            for (auto& sample : track.samples) sample.sync = false;
-            std::uint32_t last{};
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const auto n = c.u32();
-                if (n <= last || n > track.samples.size()) invalid(stss->offset, "invalid stss sample number");
-                track.samples[n - 1].sync = true;
-                last = n;
-            }
-        }
+        apply_sync_samples(track, table);
         if (!track.samples.empty() && !track.samples.front().sync)
             invalid(track.samples.front().offset, "DTS-UHD track must start with a sync sample");
-    }
-
-    // Each sample must fit one complete mdat payload, even if its file
-    // offset is otherwise valid (e.g. it points into a box header).
-    const Extent* extent(const Sample& sample) const {
-        const auto it = std::ranges::upper_bound(media, sample.offset, {}, &Extent::begin);
-        if (it == media.begin() || sample.offset + sample.size > (it - 1)->end)
-            invalid(sample.offset, "DTS-UHD sample outside mdat");
-        return &*(it - 1);
     }
 
     void validate(const Track& track, const Sample& sample) const {
@@ -121,7 +82,7 @@ struct UhdFormat {
             fail(Issue::unsupported, sample.offset, "DTS-UHD requires a continuous timeline from zero");
         if (sample.size < 4 || sample.size > config.max_payload)
             invalid(sample.offset, "DTS-UHD sample outside its payload budget");
-        if (!track.fragmented) extent(sample);
+        if (!track.fragmented) media_extent(media, sample, "DTS-UHD");
     }
 
     void fragment(const Track& track, const std::vector<Box>&, std::size_t first,
@@ -129,7 +90,7 @@ struct UhdFormat {
         std::set<const Extent*> seen;
         for (std::size_t i = first; i < track.samples.size(); ++i) {
             const auto& sample = track.samples[i];
-            if (seen.insert(extent(sample)).second && !sample.sync)
+            if (seen.insert(media_extent(media, sample, "DTS-UHD")).second && !sample.sync)
                 invalid(sample.offset, "DTS-UHD fragment must start each mdat with a sync sample");
         }
     }
