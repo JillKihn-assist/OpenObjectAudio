@@ -157,28 +157,15 @@ struct ooa_dts_reader {
         return xll->standalone(packet, preroll);
     }
 
-    bool selects_exss() const noexcept {
+    const ooa::dts::ExssSelection* programme() const noexcept {
 #ifdef OOA_HAVE_DTS_CORE
-        if (mix || (native && native->selection().presentation)) return true;
+        if (native) return &native->selection();
+        if (mix) return &mix->selection();
 #endif
 #ifdef OOA_HAVE_DTS_LBR
-        if (express && express->selection().presentation) return true;
+        if (express) return &express->selection();
 #endif
-        return xll && xll->selection().presentation;
-    }
-
-    ooa_dts_exss_selection exss_selection() const noexcept {
-        const auto describe = [](const ooa::dts::ExssSelection& s) -> ooa_dts_exss_selection {
-            return s.asset_id ? ooa_dts_exss_selection{1, *s.presentation, *s.asset_id} : ooa_dts_exss_selection{};
-        };
-#ifdef OOA_HAVE_DTS_CORE
-        if (native) return describe(native->selection());
-        if (mix) return describe(mix->selection());
-#endif
-#ifdef OOA_HAVE_DTS_LBR
-        if (express) return describe(express->selection());
-#endif
-        return xll ? describe(xll->selection()) : ooa_dts_exss_selection{};
+        return xll ? &xll->selection() : nullptr;
     }
 
     bool missing_xll() const noexcept {
@@ -463,7 +450,8 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
 
     metadata.profile = static_cast<uint32_t>(pcm.profile);
     metadata.core_padding_samples = pcm.core_padding_samples;
-    metadata.exss = r.exss_selection();
+    if (const auto* selection = r.programme(); selection && selection->asset_id)
+        metadata.exss = {1, *selection->presentation, *selection->asset_id};
 #ifdef OOA_HAVE_DTS_CORE
     if (r.mix) {
         metadata.exss_asset_mask = r.mix->asset_mask();
@@ -593,10 +581,11 @@ ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* 
             *consumed = static_cast<uint32_t>(input.size());
             return decode_unit(r, input, directory, out);
         }
+        const auto* programme = r.programme();
         for (;;) {
             const auto chunk = r.packets ? uhd_packet(input, r.bytes, r.uhd->directory, directory)
                                : r.uhd ? r.framer.read_uhd(input, r.uhd->directory, directory)
-                                       : r.selects_exss() ? r.framer.read_exss_chain(input)
+                                       : programme ? r.framer.read_exss_chain(input, programme)
                                        : finish ? r.framer.finish() : r.framer.push(input);
             if (consumed) *consumed += static_cast<uint32_t>(chunk.consumed_bytes);
             switch (chunk.status) {

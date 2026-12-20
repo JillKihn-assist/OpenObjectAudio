@@ -33,7 +33,7 @@ struct ExssStatics {
 // multi-asset AU validate the chosen payload after resolving the mask.
 // With inherited, an omitted static block is restored from that record.
 // With declared, a present static block is copied for later AUs.
-DtsHdResult parse_exss_directory(std::span<const std::uint8_t> bytes, const ExssStatics::Layer* inherited = nullptr,
+DtsHdResult parse_exss_directory(const DtsFrame& frame, const ExssStatics::Layer* inherited = nullptr,
                                  ExssStatics::Layer* declared = nullptr) noexcept;
 DtsAccessUnitResult inspect_programmes(std::span<const std::uint8_t> bytes, bool at_end) noexcept;
 // The highest ExSS directory defines the available presentations. In the
@@ -81,6 +81,12 @@ bool xll_requires_preroll(const DtsAccessUnitResult& part) noexcept;
 // A clone retains the binding, a reset retains only the requested programme.
 struct ExssSelection {
     std::optional<unsigned> presentation{}, asset_id{};
+    ExssStatics statics{};
+
+    // Byte-stream lookahead uses the decoder's last complete AU, including
+    // packet preroll. Only read() advances the directory history.
+    DtsAccessUnitResult probe(std::span<const std::uint8_t> bytes, bool at_end) const noexcept;
+    DtsAccessUnitResult read(std::span<const std::uint8_t> packet) noexcept;
 
     std::string_view apply(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au) noexcept;
     static std::string_view select_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au,

@@ -408,6 +408,7 @@ void read_mix_tail(Fields& descriptor, const DtsHdFrame& frame, DtsHdAsset& asse
 // the implied counts. A later declaration of several assets replaces the
 // record, so an older single-asset layout is never revived.
 void restore_static(const dts::ExssStatics::Layer& layer, DtsHdFrame& frame) {
+    if (!layer.declared) throw Failure{"dts_exss_chain_missing_static_fields"};
     if (!layer.inheritable) throw Failure{"unsupported_dts_exss_inherited_layout"};
     frame.static_fields = frame.inherited_static = true;
     frame.reference_clock = layer.reference_clock;
@@ -524,18 +525,13 @@ std::string_view dts::inspect_components(DtsHdAsset& asset, Bytes exss) noexcept
     return failure.reason;
 }
 
-DtsHdResult dts::parse_exss_directory(Bytes bytes, const ExssStatics::Layer* inherited,
+DtsHdResult dts::parse_exss_directory(const DtsFrame& frame, const ExssStatics::Layer* inherited,
                                       ExssStatics::Layer* declared) noexcept {
-    const auto probe = probe_dts_frame(bytes);
-    if (probe.status == DtsProbeStatus::need_more)
-        return {DtsHdStatus::need_input, probe.required_bytes};
-    if (probe.status != DtsProbeStatus::frame_ready)
-        return {DtsHdStatus::error, 0, probe.error};
-    if (probe.frame.kind != DtsFrameKind::exss)
+    if (frame.kind != DtsFrameKind::exss)
         return {DtsHdStatus::error, 0, "expected_exss"};
     DtsHdResult result;
     try {
-        inspect(probe.frame, result.frame, inherited, declared);
+        inspect(frame, result.frame, inherited, declared);
         result.status = DtsHdStatus::frame_ready;
         return result;
     } catch (const Failure& failure) {
@@ -544,7 +540,12 @@ DtsHdResult dts::parse_exss_directory(Bytes bytes, const ExssStatics::Layer* inh
 }
 
 DtsHdResult parse_dts_hd(Bytes bytes) noexcept {
-    auto result = dts::parse_exss_directory(bytes);
+    const auto probe = probe_dts_frame(bytes);
+    if (probe.status == DtsProbeStatus::need_more)
+        return {DtsHdStatus::need_input, probe.required_bytes};
+    if (probe.status != DtsProbeStatus::frame_ready)
+        return {DtsHdStatus::error, 0, probe.error};
+    auto result = dts::parse_exss_directory(probe.frame);
     if (result.status == DtsHdStatus::frame_ready)
         for (auto& asset : std::span(result.frame.assets).first(result.frame.asset_count))
             if (auto error = dts::inspect_components(asset, bytes); !error.empty())

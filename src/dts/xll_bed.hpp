@@ -49,7 +49,6 @@ public:
 
 private:
     ExssSelection selection_;
-    ExssStatics statics_;
     DtsPcmResult consume(std::span<const std::uint8_t> access_unit, bool preroll, bool standalone_only);
     HdLayout layout_;
     bool waiting_{}, fade_pending_{}, fade_in_{}, delivered_{};

@@ -22,7 +22,6 @@ public:
 private:
     struct State;
     ExssSelection selection_;
-    ExssStatics statics_;
     lbr::Mix mix_;
     std::unique_ptr<State> state_;
     bool failed_{};

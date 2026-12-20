@@ -77,18 +77,11 @@ std::string_view append_directory(DtsAccessUnitResult& unit, const DtsHdFrame& n
     }
     all.header_bytes = base + next.header_bytes;
     all.byte_count = base + next.byte_count;
-    unit.consumed_bytes = unit.exss_offset + all.byte_count;
     return {};
 }
 
 enum class Scope { all_components, programme, chain };
 
-// Table 7-2. bStaticFieldsPresent follows the header and frame sizes, at
-// bit 67 of a short header and bit 75 of a long one.
-bool omits_static(Bytes exss) noexcept {
-    const std::size_t at = exss.size() > 5 && (exss[5] & 0x20) ? 9 : 8;
-    return exss.size() > at && !(exss[at] & 0x10);
-}
 using Declarations = std::array<dts::ExssStatics::Layer, 4>;
 
 // Only a chain read with state restores omitted static fields. An ExSS 0
@@ -126,71 +119,48 @@ DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, Scope scope,
         unit.exss_offset = first.consumed_bytes + padding;
     }
 
-    const auto record = [&](unsigned index) { return declared ? &(*declared)[index] : nullptr; };
-    const auto prior = [&](unsigned index) -> const dts::ExssStatics::Layer* {
-        return statics && statics->layers[index].declared ? &statics->layers[index] : nullptr;
-    };
-    const auto base = bytes.subspan(unit.exss_offset);
-    auto extension = dts::parse_exss_directory(base, nullptr, record(0));
-    if (extension.status == DtsHdStatus::need_input) {
-        if (at_end) return invalid(unit.exss_offset, "truncated_dts_exss");
-        return {DtsProbeStatus::need_more, 0, unit.exss_offset + extension.required_bytes};
-    }
-    // Without its inherited layout, an omitted ExSS 0 of a chain may not
-    // parse at all. Its own error stands if no higher substream follows.
-    std::string_view alone;
-    if (extension.status == DtsHdStatus::error && prior(0) && omits_static(base)) {
-        if (auto again = dts::parse_exss_directory(base, prior(0)); again.status == DtsHdStatus::frame_ready) {
-            alone = extension.error;
-            extension = again;
+    // The outer sizes and the next sync identify the chain before any
+    // descriptor is read. Omitted layouts affect even the bit position
+    // of the first component, so a speculative standalone parse is unsafe.
+    auto offset = unit.exss_offset;
+    for (unsigned index = 0; ; ++index) {
+        const auto layer = probe_dts_frame(bytes.subspan(offset));
+        if (layer.status == DtsProbeStatus::need_more) {
+            if (at_end) return invalid(offset, "truncated_dts_exss");
+            return {DtsProbeStatus::need_more, 0, offset + layer.required_bytes};
         }
-    }
-    if (extension.status == DtsHdStatus::error) return invalid(unit.exss_offset, extension.error);
-    unit.hd = extension.frame;
-    if (unit.hd.index) return invalid(unit.exss_offset, "expected_dts_exss_zero");
-    unit.consumed_bytes = unit.exss_offset + unit.hd.byte_count;
+        if (layer.status != DtsProbeStatus::frame_ready) return invalid(offset, layer.error);
+        if (layer.frame.exss_index != index)
+            return invalid(offset, index ? "invalid_dts_exss_order" : "expected_dts_exss_zero");
 
-    // ExSS 1..3 extend the same AU. Do not deliver only its first asset.
-    for (unsigned index = 1; ; ++index) {
-        auto tail = bytes.subspan(unit.consumed_bytes);
+        const auto end = offset + layer.consumed_bytes;
+        auto tail = bytes.subspan(end);
         // §7.5.1 allows the transport to supply DWORD alignment bytes.
         // Packed files can also store the substreams back-to-back.
         const auto gap = scope == Scope::chain && !tail.empty() && tail.front() == 0
-            ? (4 - unit.consumed_bytes % 4) % 4 : 0;
-        const auto offset = unit.consumed_bytes + gap;
+            ? (4 - end % 4) % 4 : 0;
         if (gap) {
             if (tail.size() < gap)
-                return at_end ? invalid(unit.consumed_bytes, "truncated_dts_alignment")
-                              : DtsAccessUnitResult{DtsProbeStatus::need_more, 0, offset};
+                return at_end ? invalid(end, "truncated_dts_alignment")
+                              : DtsAccessUnitResult{DtsProbeStatus::need_more, 0, end + gap};
             if (!std::ranges::all_of(tail.first(gap), [](auto b) { return b == 0; }))
-                return invalid(unit.consumed_bytes, "invalid_dts_alignment");
+                return invalid(end, "invalid_dts_alignment");
             tail = tail.subspan(gap);
         }
-        if (!possible_exss(tail)) break;
-        if (tail.size() < 6 && !at_end) return {DtsProbeStatus::need_more, 0, offset + 6};
-        if (tail.size() < 6 || !(tail[5] >> 6)) break;
-        if (scope != Scope::chain) return invalid(offset, "unsupported_multiple_dts_exss");
-        if ((tail[5] >> 6) != index) return invalid(offset, "invalid_dts_exss_order");
-        if (statics && index == 1 && !unit.hd.static_fields) {
-            // ExSS 0 belongs to a chain. Read its descriptor again with
-            // the inherited layout, since the dynamic fields depend on it.
-            if (!prior(0)) return invalid(unit.exss_offset, "dts_exss_chain_missing_static_fields");
-            const auto again = dts::parse_exss_directory(bytes.subspan(unit.exss_offset), prior(0));
-            if (again.status != DtsHdStatus::frame_ready) return invalid(unit.exss_offset, again.error);
-            unit.hd = again.frame;
-        }
-        const auto next = dts::parse_exss_directory(tail, prior(index), record(index));
-        if (next.status == DtsHdStatus::need_input) {
-            if (at_end) return invalid(offset, "truncated_dts_exss");
-            return {DtsProbeStatus::need_more, 0, offset + next.required_bytes};
-        }
-        if (next.status == DtsHdStatus::error) return invalid(offset, next.error);
-        if (statics && !next.frame.static_fields) return invalid(offset, "dts_exss_chain_missing_static_fields");
-        if (const auto error = append_directory(unit, next.frame, gap); !error.empty())
+        const bool prefix = possible_exss(tail);
+        if (prefix && tail.size() < 6 && !at_end) return {DtsProbeStatus::need_more, 0, end + gap + 6};
+        const bool more = prefix && tail.size() >= 6 && (tail[5] >> 6);
+        const auto* prior = statics && (index || more) ? &statics->layers[index] : nullptr;
+        const auto directory = dts::parse_exss_directory(layer.frame, prior, declared ? &(*declared)[index] : nullptr);
+        if (directory.status == DtsHdStatus::error) return invalid(offset, directory.error);
+        if (!index) unit.hd = directory.frame;
+        else if (const auto error = append_directory(unit, directory.frame, offset - unit.consumed_bytes); !error.empty())
             return invalid(offset, error);
-        alone = {};
+        unit.consumed_bytes = end;
+        if (!more) break;
+        offset = end + gap;
+        if (scope != Scope::chain) return invalid(offset, "unsupported_multiple_dts_exss");
     }
-    if (!alone.empty()) return invalid(unit.exss_offset, alone);
 
     // A one-asset substream can be inactive in a higher directory.
     // Wait for the complete AU before inspecting selected payloads.
@@ -243,6 +213,14 @@ DtsAccessUnitResult inspect_exss_chain(Bytes bytes, bool at_end, ExssStatics& st
         for (unsigned i = 0; i < declared.size(); ++i)
             if (declared[i].declared) statics.layers[i] = declared[i];
     return unit;
+}
+
+DtsAccessUnitResult ExssSelection::probe(Bytes bytes, bool at_end) const noexcept {
+    return presentation ? inspect_au(bytes, at_end, Scope::chain, &statics) : inspect_programmes(bytes, at_end);
+}
+
+DtsAccessUnitResult ExssSelection::read(Bytes packet) noexcept {
+    return presentation ? inspect_exss_chain(packet, true, statics) : inspect_programmes(packet, true);
 }
 
 std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexcept {

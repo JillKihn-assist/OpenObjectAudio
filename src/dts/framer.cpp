@@ -59,9 +59,9 @@ Framer::Result Framer::finish() noexcept {
     return advance({}, true, inspect_programmes);
 }
 
-Framer::Result Framer::read_exss_chain(std::span<const std::uint8_t> bytes) {
-    return advance(bytes, bytes.empty(), [this](std::span<const std::uint8_t> prefix, bool end) {
-        return inspect_exss_chain(prefix, end, statics_);
+Framer::Result Framer::read_exss_chain(std::span<const std::uint8_t> bytes, const ExssSelection* programme) {
+    return advance(bytes, bytes.empty(), [&](std::span<const std::uint8_t> prefix, bool end) {
+        return programme ? programme->probe(prefix, end) : inspect_exss_chain(prefix, end, statics_);
     });
 }
 

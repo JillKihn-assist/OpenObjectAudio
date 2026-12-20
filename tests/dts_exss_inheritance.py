@@ -20,7 +20,7 @@ import unittest
 from dts_exss_chain import substream
 from dts_hd_mp4_cli import hd
 from fixtures.dts_embedded import omit_static
-from fixtures.dts_mix import Direct
+from fixtures.dts_mix import Direct, Matrix, mix_au
 
 
 def units(path):
@@ -155,6 +155,20 @@ class Inheritance(unittest.TestCase):
         at, message = self.decode(self.chains(self.switch)[1][4:], '--presentation', '0', reject=True)
         self.assertEqual((at, message), (len(self.switch[4]), 'dts_exss_chain_missing_static_fields'))
 
+    def test_omitted_matrix_requires_history(self):
+        # A matrix changes the bit position of component navigation. A
+        # missing declaration must be diagnosed before reading those bits.
+        matrix = Matrix(61, ((0, 61), (49, 0)))
+        base = mix_au((self.cores[0],), (matrix,), masks=(1,), links=(0,))
+        upper = substream((self.cores[1],), (matrix,), (1, 1), links=(8,))
+        full = base + upper
+        for unit, offset in ((omit_static(base) + upper, 0), (base + omit_static(upper), len(base))):
+            self.assertEqual(self.inspect([unit], reject=True), (offset, 'dts_exss_chain_missing_static_fields'))
+            self.assertTrue(self.inspect([full, unit])[1]['exss_inherited_static'])
+        moved = omit_static(base, asset_index=1) + upper
+        self.assertEqual(self.inspect([full, moved], reject=True),
+                         (len(full), 'dts_exss_inherited_asset_mismatch'))
+
     def test_unsupported_and_mismatched(self):
         base = self.delay
         _, omitted = self.chains(base)
@@ -207,6 +221,19 @@ class Inheritance(unittest.TestCase):
             pcm, offsets = collect(reader.decode([stream]))
         self.assertTrue(pcm == reference)
         self.assertEqual(offsets, list(enumerate(starts)))
+
+        # Preroll accepts complete AUs even for a byte stream. The first
+        # regular AU inherits the upper directory from preroll, without
+        # advancing the declared source offset or AU number.
+        _, tail_reference = self.decode(self.switch, '--preroll', '1')
+        with library.dts_reader(**opts) as reader:
+            reader.preroll(omitted[0])
+            with reader.clone(8) as clone:
+                for current in (reader, clone):
+                    tail, offsets = collect(current.decode(stream[i:i + 97]
+                                                          for i in range(len(omitted[0]), len(stream), 97)))
+                    self.assertTrue(tail == tail_reference)
+                    self.assertEqual(offsets, list(enumerate(start - len(omitted[0]) for start in starts[1:])))
 
         # Snapshot after AU 1 and inside AU 2. The copy keeps the declared
         # directory that AU 2 and AU 3 inherit.

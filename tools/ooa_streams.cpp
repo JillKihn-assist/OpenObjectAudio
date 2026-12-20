@@ -1225,12 +1225,10 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         if constexpr (requires { decoder.exss_core_aus(); }) units += std::max(1u, decoder.exss_core_aus());
         else ++units;
     };
-    dts::ExssStatics statics;
     while (input.next()) {
-        bool chain{};
-        if constexpr (requires { decoder.selection(); }) chain = decoder.selection().presentation.has_value();
         const auto size = input.parse([&](Bytes b, bool end) {
-            return chain ? dts::inspect_exss_chain(b, end, statics) : dts::inspect_programmes(b, end);
+            if constexpr (requires { decoder.selection(); }) return decoder.selection().probe(b, end);
+            else return dts::inspect_programmes(b, end);
         }).consumed_bytes;
         const auto au = input.view().first(size);
         if constexpr (requires { decoder.pending_core_aus(); })
