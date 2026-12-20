@@ -261,8 +261,8 @@ void paired_folds(const auto& equator, const auto& hull) {
     };
     for (const auto& arc : hull.arcs) {
         const auto a = equator[arc.i], b = equator[arc.j];
-        const auto ray = [&](double z) -> Vector {
-            return {.625 * a.x + .375 * b.x, .625 * a.y + .375 * b.y, z};
+        const auto ray = [&](double z, double t = .375) -> Vector {
+            return {(1 - t) * a.x + t * b.x, (1 - t) * a.y + t * b.y, z};
         };
         // Warm each arc, then move both lanes onto the polar face at
         // different times. The last pair straddles the equator.
@@ -271,6 +271,12 @@ void paired_folds(const auto& equator, const auto& hull) {
         compare(ray(-1.), ray(-1. - 2 * epsilon));
         compare(ray(-1.02), ray(-1.04));
         compare(ray(-2.5), ray(-2.51));
+        // Sweep opposite sides of each polar sector, from the rim to
+        // the pole. Both rays stay strictly inside the same arc.
+        for (double t : {2 * interior, .1, .3}) {
+            for (double z : {-1. - 2 * epsilon, -1.25, -4., -32.})
+                compare(ray(z, t), ray(z, 1 - t));
+        }
         compare(ray(-.001), ray(.001));
     }
 }

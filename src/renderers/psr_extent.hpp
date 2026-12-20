@@ -163,14 +163,16 @@ struct PowerSum {
 
     // Integrate squared amplitudes directly. Unit-power normalization
     // becomes a single scale factor per ray.
-    OOA_PSR_INLINE void integrate(auto gains, T weight, auto vertex) noexcept {
+    template<class Active = decltype([](unsigned) { return true; })>
+    OOA_PSR_INLINE void integrate(auto gains, T weight, auto vertex, Active active = {}) noexcept {
         T norm{};
         for (auto& g : gains) {
             g *= g;
             norm += g;
         }
         const T scale = weight / norm;
-        for (unsigned i = 0; i < gains.size(); ++i) power[pcm_plane(vertex(i))] += scale * gains[i];
+        for (unsigned i = 0; i < gains.size(); ++i)
+            if (active(i)) power[pcm_plane(vertex(i))] += scale * gains[i];
         total += weight;
     }
 
@@ -255,11 +257,15 @@ struct PairedSum : PowerSum<Pair> {
             // folded channels are known when the side solve is inlined.
             const auto per_arc = [&]<std::size_t... I>(std::index_sequence<I...>) {
                 const auto index = hint->first;
-                ((index == I ? add(hull.side(folds, hull.arcs[I], p.z, l, r)) : void()), ...);
+                const auto add_side = [&](const auto& side_arc) {
+                    integrate(hull.side(folds, side_arc, p.z, l, r), weight, [](unsigned k) { return k; },
+                              [&](unsigned k) { return hull.contributes(side_arc, k); });
+                };
+                OOA_PSR_INLINE ((index == I ? add_side(hull.arcs[I]) : void()), ...);
             };
             OOA_PSR_INLINE per_arc(std::make_index_sequence<N>{});
         } else {
-            add(hull.pole(p, folds));
+            add(hull.pole(p, folds, hull.sectors[hint->first]));
         }
         return true;
     }

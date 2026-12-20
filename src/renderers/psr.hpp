@@ -52,10 +52,20 @@ struct VirtualHull {
 
     std::array<Arc, N> arcs{};
     std::array<Vector, N> base{};
-    std::array<Diagonal, N * (N - 3) / 2> diagonals{};
+    static constexpr auto diagonal_count = N * (N - 3) / 2;
+    std::array<Diagonal, diagonal_count> diagonals{};
 
 #ifdef OOA_PSR_PAIRED
+    struct Sector {
+        std::array<std::uint8_t, diagonal_count> indices{};
+        unsigned count{};
+    };
+    std::array<Sector, N> sectors{};
     std::array<std::array<bool, N>, N> active{};
+
+    constexpr bool contributes(const Arc& arc, unsigned k) const noexcept {
+        return active[arc.i][k] || active[arc.j][k];
+    }
 #endif
 
     consteval VirtualHull(std::array<Vector, N> equator, std::array<unsigned, N> order) {
@@ -104,7 +114,20 @@ struct VirtualHull {
                     add(j, cross(ring[i], ring[k]));
                     add(k, n);
                 }
-                if (!root) diagonals[d++] = edge;
+                if (root) continue;
+#ifdef OOA_PSR_PAIRED
+                // Above the rim, a ray in arc s is a positive combination
+                // of its two ring vertices and the pole. The diagonal is
+                // positive on the open arc (a,b) and at the pole if n.z > 0.
+                // Keep possible contributions in their original order.
+                for (unsigned s = 0; s < N; ++s) {
+                    if (n.z > 0 || (a <= s && s < b)) {
+                        auto& sector = sectors[s];
+                        sector.indices[sector.count++] = static_cast<std::uint8_t>(d);
+                    }
+                }
+#endif
+                diagonals[d++] = edge;
             }
         }
 #ifdef OOA_PSR_PAIRED
@@ -143,7 +166,7 @@ struct VirtualHull {
         // the two direct speakers by index.
         if constexpr (std::is_same_v<T, Pair>) {
             for (unsigned k = 0; k < N; ++k)
-                if (active[i][k] || active[j][k]) gains[k] = first * folds[i][k] + second * folds[j][k];
+                if (contributes(arc, k)) gains[k] = first * folds[i][k] + second * folds[j][k];
             gains[i] += left_direct;
             gains[j] += right_direct;
             return gains;
@@ -173,7 +196,7 @@ struct VirtualHull {
             const double a = project(arc.left), b = project(arc.right);
             if (a > interior && b > interior) {
                 hint->second = hint->first;
-                if (p.z > a + b + epsilon) return pole(p, folds);
+                if (p.z > a + b + epsilon) return pole(p, folds, diagonals);
                 return side(folds, arc, p.z, a, b);
             }
         }
@@ -185,22 +208,24 @@ struct VirtualHull {
             const double l = std::max(0., a), r = std::max(0., b);
             if (p.z <= l + r + epsilon) return side(folds, arc, p.z, l, r);
         }
-        return pole(p, folds);
+        return pole(p, folds, diagonals);
     }
 
     template<class T>
-    OOA_PSR_INLINE auto pole(Ray<T> p, const Folds& folds) const noexcept {
+    OOA_PSR_INLINE auto pole(Ray<T> p, const Folds& folds, const auto& edges) const noexcept {
         std::array<T, N> gains{}, cap{};
         for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
-        for (const auto& edge : diagonals) {
+        const auto apply = [&](const auto& edge) {
             const T distance = positive(dot(edge.normal, p));
-#ifdef OOA_PSR_PAIRED
-            // Both distances are nonnegative after clipping to the half-space.
-            if constexpr (std::is_same_v<T, Pair>) {
-                if (distance[0] + distance[1] == 0.) continue;
-            }
-#endif
             for (unsigned i = 0; i < N; ++i) cap[i] += distance * edge.change[i];
+        };
+#ifdef OOA_PSR_PAIRED
+        if constexpr (std::is_same_v<T, Pair>) {
+            for (unsigned k = 0; k < edges.count; ++k) apply(diagonals[edges.indices[k]]);
+        } else
+#endif
+        {
+            for (const auto& edge : edges) apply(edge);
         }
         for (unsigned i = 0; i < N; ++i) {
             const T contribution = cap[i] > epsilon ? cap[i] : T{};
