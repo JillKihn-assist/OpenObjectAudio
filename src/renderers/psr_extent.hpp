@@ -89,9 +89,29 @@ struct Accumulator {
     std::array<double, 12> power{};
     double total{};
 
+    // A single upper triangle has three direct contributions. make_hull
+    // lists vertices in descending order, so sum their squares in reverse
+    // to preserve the channel order of the full normalization loop.
+    OOA_PSR_INLINE bool add_single(const auto& hull, Vector p, double weight, RayHint* hint) noexcept {
+        if (!hint || hint->first >= hull.triangles.size()) return false;
+        const auto& triangle = hull.triangles[hint->first];
+        if (!triangle.sole_triangle) return false;
+        const auto g = triangle.solve(p);
+        if (!inside(g)) {
+            // Resume the ordered search without retrying this face.
+            hint->first = static_cast<std::uint8_t>(hull.triangles.size());
+            return false;
+        }
+        const std::array square{g[0] * g[0], g[1] * g[1], g[2] * g[2]};
+        const double scale = weight / (square[2] + square[1] + square[0]);
+        for (unsigned i = 0; i < 3; ++i) power[pcm_plane(triangle.vertices[i])] += scale * square[i];
+        total += weight;
+        return true;
+    }
+
     // Integrate squared amplitudes directly. Unit-power normalization
     // becomes a single scale factor per ray.
-    void add(std::optional<PsrLayout> layout, Vector p, double weight, RayHint* hint = nullptr) noexcept {
+    OOA_PSR_INLINE void add(std::optional<PsrLayout> layout, Vector p, double weight, RayHint* hint = nullptr) noexcept {
         const auto accumulate = [&](auto gains) {
             double norm = 0;
             for (auto& g : gains) {
@@ -101,6 +121,10 @@ struct Accumulator {
             const double scale = weight / norm;
             for (unsigned i = 0; i < gains.size(); ++i) power[pcm_plane(i)] += scale * gains[i];
         };
+        if (sparse_triangles && layout && p.z > 0) {
+            if (*layout == PsrLayout::surround_7_1_4 && add_single(upper74, p, weight, hint)) return;
+            if (*layout == PsrLayout::surround_5_1_4 && add_single(upper54, p, weight, hint)) return;
+        }
         if (layout) pan(*layout, p, accumulate, hint);
         else accumulate(psr_51_raw(p, hint));
         total += weight;

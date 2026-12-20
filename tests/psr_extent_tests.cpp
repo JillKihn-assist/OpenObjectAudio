@@ -245,11 +245,38 @@ void ray_motion(Layout layout) {
     }
 }
 
+// Enter each upper face, move within it and leave across a shared edge.
+// Keep the accumulated channel powers between rays so a change in either
+// channel order or multiply-add rounding is observable.
+void upper_motion(PsrLayout layout, const auto& hull, const auto& speakers) {
+    using namespace ooa::detail::psr;
+    RayHint hint{};
+    Accumulator full, moving;
+    for (const auto& triangle : hull.triangles) {
+        const auto [i, j, k] = triangle.vertices;
+        const auto a = speakers[i], b = speakers[j], c = speakers[k];
+        for (const double t : {.39, .38, .37, .17, 1e-9, 1e-13, 0., -1e-13, -1e-9}) {
+            // The highest index may be the only height speaker. Vary
+            // the lowest index so both sides of the edge stay above zero.
+            const Vector p{.31 * a.x + .47 * b.x + t * c.x, .31 * a.y + .47 * b.y + t * c.y,
+                           .31 * a.z + .47 * b.z + t * c.z};
+            const double weight = .011 + .02 * t;
+            full.add(layout, p, weight);
+            moving.add(layout, p, weight, &hint);
+            if (full.power != moving.power || full.total != moving.total)
+                throw std::runtime_error("upper face transition changed integrated power");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         longitude_motion();
+        using namespace ooa::detail::psr;
+        upper_motion(PsrLayout::surround_5_1_4, upper54, hemisphere(equator5, heights));
+        upper_motion(PsrLayout::surround_7_1_4, upper74, hemisphere(equator7, heights));
         struct Target { Layout layout; unsigned full_band; };
         for (const auto& [layout, n] : {Target{std::nullopt, 5}, Target{PsrLayout::surround_7_1, 7},
                                         Target{PsrLayout::surround_5_1_4, 9}, Target{PsrLayout::surround_7_1_4, 11}}) {

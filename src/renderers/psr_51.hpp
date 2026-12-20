@@ -6,7 +6,7 @@
 namespace ooa::detail {
 
 // Point amplitudes before normalization, output L R C Ls Rs.
-[[nodiscard]] inline std::array<double, 5> psr_51_raw(psr::Vector p, psr::RayHint* hint = nullptr) noexcept {
+OOA_PSR_INLINE [[nodiscard]] inline std::array<double, 5> psr_51_raw(psr::Vector p, psr::RayHint* hint = nullptr) noexcept {
     using namespace psr;
     // ETSI TS 103 584, Table 3 and §6.3.2.1. Tables 34 and 60 have
     // identical folds, so the two hemispheres share the same 15 triangles.

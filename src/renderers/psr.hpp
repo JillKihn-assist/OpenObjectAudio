@@ -177,7 +177,7 @@ inline const auto folds7 = virtual_folds(equator7, virtual7);
 // Lower-hemisphere virtual speakers fold into the equator only. Let
 // point and extent consumers work on exactly the contributing channels.
 template<class Visit>
-inline auto pan(PsrLayout layout, Vector p, Visit visit, RayHint* hint = nullptr) noexcept {
+OOA_PSR_INLINE inline auto pan(PsrLayout layout, Vector p, Visit visit, RayHint* hint = nullptr) noexcept {
     const bool upper = p.z > 0;
     p.z = std::abs(p.z);
     if (layout == PsrLayout::surround_5_1_4)

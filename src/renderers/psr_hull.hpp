@@ -7,15 +7,18 @@
 #include <cstdint>
 #include <numbers>
 
-// Let Clang keep the intermediate gains in the ray consumer. Other
-// compilers make their own inlining and contraction decisions.
+namespace ooa::detail::psr {
+
+// Clang can keep the intermediate gains in the ray consumer and contract
+// both dense and indexed accumulation alike. GCC on arm64 contracts only
+// the dense loop at -O3, so keep that loop for every ray there.
 #if defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && __has_cpp_attribute(clang::always_inline)
 #define OOA_PSR_INLINE [[clang::always_inline]]
+inline constexpr bool sparse_triangles = true;
 #else
 #define OOA_PSR_INLINE
+inline constexpr bool sparse_triangles = false;
 #endif
-
-namespace ooa::detail::psr {
 
 // Axes are front, left, up. Reflect the lower hemisphere into the upper
 // one before solving. The equator follows OOA channel order, omitting LFE.
@@ -75,6 +78,10 @@ struct RayHint {
 // sides of a quad diagonal have inverse gain ratios below 2.
 inline constexpr double interior = 128 * epsilon;
 
+inline bool inside(const std::array<double, 3>& g) noexcept {
+    return g[0] > interior && g[1] > interior && g[2] > interior;
+}
+
 template<std::size_t Vertices, std::size_t Faces>
 struct Hull {
     std::array<Triangle, Faces> triangles{};
@@ -84,9 +91,6 @@ struct Hull {
     // one solution, even when their third gains straddle the tolerance.
     OOA_PSR_INLINE std::array<double, Vertices> pan(Vector p, RayHint* hint = nullptr) const noexcept {
         std::array<double, Vertices> gains{};
-        const auto inside = [](const auto& g) {
-            return g[0] > interior && g[1] > interior && g[2] > interior;
-        };
         if (hint && hint->first < Faces && hint->second < Faces) {
             const auto& a = triangles[hint->first];
             const auto g = a.solve(p);
