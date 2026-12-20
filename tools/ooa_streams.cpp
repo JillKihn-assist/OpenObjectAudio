@@ -202,14 +202,26 @@ public:
         return uhd_track_ ? &uhd_track_->samples[uhd_next_ - 1] : nullptr;
     }
 
+    static bool matches_uhd_mix(const dts::UhdConfig& config, bool full_channel) {
+        // TS 103 491 F.2.2 requires a full mix. F.3 allows both FTOC forms.
+        if (config.profile == 2) return full_channel;
+        if (!full_channel) return true;
+        // §6.4.6.1 and Table 7-26. Of the indexed Profile 3 representations
+        // only type 0 has a nonzero mask, one speaker per output waveform.
+        return config.presentations == 1 && std::popcount(config.channel_mask) == static_cast<int>(config.waveforms);
+    }
+
     std::size_t uhd_size(dts::UhdFramer& framer) {
         const auto* sample = uhd_sample();
         const auto unit = parse([&](Bytes b, bool end) { return framer.probe(b, end || sample != nullptr); });
         if (sample) {
             const auto& config = uhd_track_->entries.front();
+            // The track has one sample entry and the framer keeps the initial mix.
+            if (!offset && !matches_uhd_mix(config, unit.full_channel))
+                fail(sample->offset, "DTS-UHD mix disagrees with MP4 sample entry");
             if (unit.consumed_bytes != sample->size || unit.sync != sample->sync ||
-                unit.full_channel != (config.profile == 2) || unit.clock != config.clock_rate ||
-                unit.ticks != config.frame_ticks || unit.sample_rate != config.sample_rate)
+                unit.clock != config.clock_rate || unit.ticks != config.frame_ticks ||
+                unit.sample_rate != config.sample_rate)
                 fail(sample->offset, "DTS-UHD access unit disagrees with MP4 sample or udts");
         }
         return unit.consumed_bytes;

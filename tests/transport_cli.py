@@ -14,7 +14,7 @@ from dts_ace_mp4 import pair, track as ace_track
 from dts_exss_chain import substream
 from dts_express_container import express
 from dts_hd_mp4_cli import hd as core_track
-from dts_mp4_fixture import mp4, pcm_track, track
+from dts_mp4_fixture import Track, mp4, pcm_track, track
 from fixtures.dts_embedded import asset, core_parts, embedded, multiplex, omit_static, packet, split, split_core
 from fixtures.dts_mix import Direct, Matrix, mix_au
 from truehd_eight import surround
@@ -248,18 +248,37 @@ class Delivery(unittest.TestCase):
     def test_multi_mp4(self):
         samples = pair()
         tracks = [pcm_track(), ace_track(samples * 2, 6), track(self.root / 'objects-192000-pbr.dtsuhd')]
+        for rate in (44100, 48000):
+            # TS 103 491 Table B-2. Profile 3, 1024 ticks, one full stereo mix.
+            full = tuple(frame(spectral(True, p), True, sync=not p, rate=rate) for p in (False, True))
+            udts = struct.pack('>BBIBB', 5, 0, 6, 0x80 if rate == 48000 else 0, 0)
+            tracks.append(Track(full, 1024, rate, udts, clock=rate))
         opts = ('--delay-factor', '4')
         for index, t in enumerate(tracks[1:], 1):
             path, _ = self.carrier('dts-uhd', b''.join(t.samples), *opts)
             reference = path.read_bytes()
             for fragmented in (False, True):
-                movie, _ = mp4(*tracks, fragmented=fragmented, fragment_size=2)
-                path, _ = self.carrier('dts-uhd', movie, *opts, '--coded-stream', str(index))
-                self.assertTrue(reference == path.read_bytes())
+                with self.subTest(index=index, fragmented=fragmented):
+                    movie, _ = mp4(*tracks, fragmented=fragmented, fragment_size=2)
+                    path, info = self.carrier('dts-uhd', movie, *opts, '--coded-stream', str(index))
+                    self.assertEqual(info['source_rate_hz'], t.rate)
+                    self.assertTrue(reference == path.read_bytes())
         # Same concatenated elementary stream, wrong MP4 sample boundary.
         short = ace_track((samples[0][:-1], samples[0][-1:] + samples[1]), 6)
         for movie in (mp4(short)[0], mp4(tracks[1], sync=False)[0], mp4(tracks[0])[0]):
             self.reject_pack('dts-uhd', movie, *opts, '--coded-stream', '0')
+
+    def test_multi_mp4_mix_mismatch(self):
+        opts = ('--delay-factor', '2', '--coded-stream', '0')
+        for presentations, mask, representation in ((2, 6, 0), (1, 7, 0), (1, 0, 6)):
+            udts = struct.pack('>BBIBB', 5, presentations - 1, mask, 0x80 | representation << 2, 0)
+            movie, _ = mp4(Track(pair(), 1024, 48000, udts))
+            self.reject_pack('dts-uhd', movie, *opts)
+        # General FTOC with a NULL audio chunk, 48 kHz and 1024 ticks.
+        # The timing fits Profile 2, but F.2.2 requires a full mix.
+        general = bytes.fromhex('40411bf2 2d0030104000 9ab4')
+        movie, _ = mp4(ace_track((general,), 6))
+        self.reject_pack('dts-uhd', movie, *opts)
 
     def test_multi_reject(self):
         opts = ('--delay-factor', '2')
