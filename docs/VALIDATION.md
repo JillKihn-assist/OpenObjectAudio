@@ -2,6 +2,16 @@
 
 本文定义格式能力的证明条件。验收记录应标明库版本、依赖版本、语料哈希、配置、参考实现、比较方法和未覆盖范围。表中的门槛是验收要求；实现状态由对应测试记录确认。
 
+## ABI 1.57 的扬声器路由、矩阵时序与 PSR
+
+[Cartesian DirectSpeakers](../tests/adm_cartesian_direct.py)使用[自写 BW64](../tests/fixtures/adm_cartesian_direct.py)。在下节的 9 种布局上与 [Python EAR 5bb17b4](https://github.com/ebu/ebu_adm_renderer/tree/5bb17b4278e8e67f24f90efb7a81a8aea7aed4f3) 比较。90 组输出共 127,920 个 PCM 值，最大绝对差 2.47×10⁻⁸。12 个 common pack 的 1,017 组映射，最大增益差 2.98×10⁻⁸。仅低通的 LFE 判定按 [BS.2127-1 §6.3](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en) 单独验证，原生路径使用 120 Hz，参考版本使用 200 Hz。保留默认路由时，81 组 PCM 与 27 组原点输入的拒绝状态和位置均与 1.56 一致。
+
+[时变编码矩阵](../tests/adm_matrix_dynamic.py)使用 48 kHz、6 路[合成输入](../tests/fixtures/adm_matrix_dynamic.py)。分别求出两条中间声道，再按各解码项的延迟取样。中间 1,488 个采样值与 1.56 的独立单级矩阵输出逐 float32 一致，最终 1,488 个值与独立公式一致。四帧 SXML 的每帧为 31 个采样点，解码延迟为 1、6 和 48 点。四种压缩 SXML 配置的 496 个跳转后缀和双接口直播换轨的 6 种分块均匹配。[分配失败测试](../tests/adm_c_api_allocation_tests.cpp)用不同的 PCM 重试同一位置，核对前后两级历史。外部制作工具的双级时序互通仍待验证。
+
+[PSR](formats/dts-uhd-objects.md#近场与扩散)在 macOS arm64 Release 下以 1.56 为基线，覆盖 5.1、7.1、5.1.4、7.1.4。80 组 C11 输出共 10,469,376 个 PCM 值，另有 76 组 Python 输出及 16 组分块、克隆和重放对照，均逐位一致。4,800 个方向与扩散组合的最大功率差为 2.13×10⁻¹⁴。虚拟环顶点和对角线附近按 10⁻¹¹° 步进比较，部分零增益在容差内变成微小正值或反向变化，最大增益差 1.66×10⁻¹²。
+
+7.1.4、48 kHz 的 C 宿主在预热后连续处理 8 个 256 帧块。354° 弧与 354° 球冠叠加，声源持续移动时，单块中位数从 94.82 ms 降至 23.42 ms，仍超过 5.33 ms 的实时预算。相同块长下两个固定声源交替，单块中位数从 734 µs 降至 2.77 µs。测量限于渲染调用，解码和设备输出另计。可用[Python 工具](../tools/benchmark_psr.py)复核 PCM 和包含宿主复制的端到端处理时间。
+
 ## ABI 1.56 的对象声像和矩阵链
 
 [Cartesian 声像](rendering.md#adm-cartesian-坐标)采用 6 个标准布局和 3 个 OOA 组合布局。与 Python EAR 5bb17b4 的底层声像计算对比，11,583 个点位置的最大增益差为 2.23 × 10⁻¹⁶ 以内，43,092 个非零尺寸组合的最大差为 7.23 × 10⁻¹⁶ 以内。另用 [ITU 所附 IAR](https://www.itu.int/dms_pub/itu-r/oth/0a/07/R0A0700003E0001ZIPE.zip) 核对 63 个非零尺寸组合，最大差小于 3.34 × 10⁻¹⁶。

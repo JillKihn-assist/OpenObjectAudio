@@ -817,9 +817,11 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 
 `library.can_read_adm_matrix()` 查询 ABI 1.54 的矩阵绑定能力。`binding.channel_id` 标识输出扬声器声道，`binding.matrix_channel_id` 标识矩阵行。计算输出可从 `binding.matrix_terms` 逐项读取 `channel_id`、`track_uid`、`physical_track`、`chna_row`、`transport_id`、`transport_track` 和 `gain`。已预混的输入直接保留源轨，系数元组为空。
 
-`library.can_read_adm_matrix_chain()` 查询 ABI 1.56 的[矩阵链](formats/adm-bw64.md#编码与解码矩阵链)。`binding.matrix_encode_pack_id` 给出编码 pack。原始输入通过两级矩阵时，`term.encoding` 提供中间声道、解码项下标、两级增益和各自延迟。`term.delay_samples` 已合计两级延迟。单级输入的 `term.encoding` 为 `None`。
+`library.can_read_adm_matrix_chain()` 查询 ABI 1.56 的[矩阵链](formats/adm-bw64.md#编码与解码矩阵链)。`binding.matrix_encode_pack_id` 给出编码 pack。原始输入通过静态编码级时，`term.encoding` 提供中间声道、解码项下标、两级增益和各自延迟。`term.delay_samples` 已合计两级延迟。单级输入的 `term.encoding` 为 `None`。
 
-`library.can_render_adm_allocentric()` 和 `library.can_render_adm_allocentric("scene_binaural")` 分别查询扬声器和双耳可用性。创建时传 `library.renderer("7.1.4", sample_rate=48000, adm_cartesian="allocentric")` 为 Cartesian 对象选用扬声器立方体。默认 `adm_cartesian="polar"` 保持原有转换。
+`library.can_read_adm_matrix_dynamic()` 查询 ABI 1.57 的双级时序。若 `term.bus_index is not None`，用 `bus = binding.matrix_buses[term.bus_index]` 查找编码声道。`bus.channel_id` 给出身份，`bus.matrix_terms` 和 `bus.matrix_blocks` 给出编码输入与块时序。此时外层的 `term.delay_samples` 仅表示解码延迟。每份快照独立编号。
+
+`library.can_render_adm_allocentric()` 和 `library.can_render_adm_allocentric("scene_binaural")` 分别查询扬声器和双耳可用性。创建时传 `library.renderer("7.1.4", sample_rate=48000, adm_cartesian="allocentric")` 为 Cartesian 对象选用扬声器立方体。默认 `adm_cartesian="polar"` 保持原有转换。ABI 1.57 可用 `library.can_render_adm_allocentric_direct()` 或 `library.can_render_adm_allocentric_direct("scene_binaural")` 查询原生 DirectSpeakers。`adm_cartesian="direct"` 仅对 DirectSpeakers 生效，`"all"` 同时启用两项。`x_min` 到 `z_max` 六个可选边界以 `None` 表示省略。
 
 `library.can_read_adm_matrix_timing()` 查询 ABI 1.55 的矩阵时序。`binding.matrix_blocks` 为空时使用静态绑定。每个定时块的 `begin_sample - begin_fraction` 给出精确起点，插值终点与块结束采用同一表示。`binding.matrix_terms[block.first_term:block.first_term + block.term_count]` 选择块内输入。`delay_samples`、`start_coefficient_gain` 和 `coefficient_gain` 分别给出输入延迟及两端的系数，旧库未提供这些值时为 `None`。读取器已将[两级增益与延迟](formats/adm-bw64.md#direct-matrix)应用于 PCM。
 

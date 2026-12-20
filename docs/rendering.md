@@ -96,9 +96,11 @@ z =  distance × sin(elevation)
 
 ### ADM Cartesian 坐标
 
-ADM Cartesian 位置为 X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1，场景帧按原样保留。通用场景渲染器的默认模式用 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换（libear `pointCartToPolar`，对应 Python EAR `point_cart_to_polar`）求出方位、仰角和距离，交给 polar 点源面板器或 DirectSpeakers 面板器。转换后的距离等于 max(|X|, |Y|, |Z|)，渲染器直接按此计算以免舍入，立方体表面即单位距离，其他点按[距离规则](#adm-距离)处理。运动在两个端点的扬声器增益之间插值，分数端点的处理与 polar 相同。DirectSpeakers 先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置；不接受 Cartesian bounds。
+ADM Cartesian 位置为 X 向右、Y 向前、Z 向上，扬声器立方体在三轴上各占 −1…1，场景帧按原样保留。通用场景渲染器的默认模式用 [BS.2127 §10](https://www.itu.int/rec/R-REC-BS.2127/en) 的点转换（libear `pointCartToPolar`，对应 Python EAR `point_cart_to_polar`）求出方位、仰角和距离，交给 polar 点源面板器或 DirectSpeakers 面板器。转换后的距离等于 max(|X|, |Y|, |Z|)，渲染器直接按此计算以免舍入，立方体表面即单位距离，其他点按[距离规则](#adm-距离)处理。运动在两个端点的扬声器增益之间插值，分数端点的处理与 polar 相同。DirectSpeakers 先按标签与 common pack 路由，标签对应不到目标扬声器时才使用转换后的位置。Cartesian 范围和屏幕锁需要下面的原生选项。
 
 默认的转换路径与 Python EAR 先 `to_polar` 再渲染的结果相同。对照参考为 Python EAR 5bb17b4：对象经 `to_polar` 后由 GainCalc 计算，7.1.4 与 5.1.4 各 14 个表面点（四个侧面、顶面、底面、棱与角）的增益与渲染器相差不超过 6e−8；7.1.4 床的 12 个标签带 Cartesian 位置时各自保留扬声器，与 Python EAR 的 Cartesian DirectSpeakers 结果相同；5.1.4 缺少的标签及无标签通道按转换后的位置分配，与 Python EAR 在该位置的结果一致。同一批点用 allocentric 计算时，落在扬声器方向上的位置两者相同，其他位置差异可达 0.78，例如 7.1.4 的后左角 (−1, −1, 0)：转换路径分配到侧环绕与后环绕，allocentric 只给后环绕。测试见 [`renderer_tests.cpp`](../tests/renderer_tests.cpp)。
+
+`EarRendererOptions.adm_allocentric_direct` 启用 [Cartesian DirectSpeakers 路由](../src/renderers/allocentric_direct.hpp)。按 [BS.2127-1 §§6.3、8、11.3](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en) 先查 common pack 映射，再按 LFE 身份和标签匹配。仅指定低通频率时，LFE 判定上限为 120 Hz。目标没有 LFE 时该路静音。其余信号按 X、Y、Z 范围匹配唯一最近的扬声器，匹配为空或距离并列时使用立方体点声像器。X 上的左右锁和 Z 上的上下锁作用于标称点，显式范围保持原值。位置及范围见 [BS.2076-3 表 A1-14](https://www.itu.int/rec/R-REC-BS.2076-3-202502-I/en)。
 
 `EarRendererOptions.adm_allocentric` 为真时，[原生声像器](../src/renderers/allocentric.hpp)按 [BS.2127-1 §§7.3、11.2](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en) 计算 Cartesian Objects。点位置在 X 和 Y 轴上限制到 [−1,1]。现有布局的最低一层是水平面，Z 限制到 [0,1]。先在层之间、再在同层的行之间和行内扬声器之间分配增益。每轴用相邻位置间的正弦和余弦权重。LFE 独立于全频分配。
 
@@ -238,7 +240,7 @@ BS.2051 表 5 的 2+5+0 使用 U±030；表 10 的 U±090 表示侧上方。`5.1
 
 `sample_object` 在经过验证且保持只读的轨道上执行 O(log N) 查找，使用物理 Cartesian 位置线性插值与线性幅度增益。增益 0 为静音、1 为单位增益；距离仅描述位置。时间差通过整数计算保留大时间戳下的单帧精度。该函数无分配、无锁、无 I/O；构造、修改和验证场景在工作线程进行。
 
-`EarRenderer` 对物理轨迹与运动中的 IAMF 位置逐采样求位置，再计算相应点源增益。ADM polar 与 Cartesian ramp 在两个端点的扬声器增益向量间插值，端点的距离与尺寸按上文的规则计算，Cartesian 位置先转换。两条路径保留各自的时间语义。跨帧沿用原始 ramp 起止时间，不规则切分保持相同 PCM。相同 epoch 内的处理连续推进，reset 建立新的时间基准。
+`EarRenderer` 对物理轨迹与运动中的 IAMF 位置逐采样求位置，再计算相应点源增益。ADM polar 与 Cartesian ramp 在两个端点的扬声器增益向量间插值，端点的距离与尺寸按上文的规则计算，默认模式先转换 Cartesian 位置。两条路径保留各自的时间语义。跨帧沿用原始 ramp 起止时间，不规则切分保持相同 PCM。相同 epoch 内的处理连续推进，reset 建立新的时间基准。
 
 ## 原生床与播放参考
 
@@ -277,7 +279,7 @@ E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-dire
 | 极坐标对象位置、gain | `GainCalculatorObjects` 根据元数据计算增益 | 动态元数据逐段计算并按照格式时序形成增益轨迹 |
 | width / height / depth | `PolarExtentPanner` 参与对象增益计算 | 已接入：ADM 单位与范围原样保留，点源、扩展源与尺寸变化的对照见[上文](#adm-对象尺寸)，距离修正见[上文](#adm-距离) |
 | diffuse | 返回 direct / diffuse 两组增益；提供 decorrelator 设计与补偿延迟 | 已接入：可选的去相关路径带 255 样本延迟与 511 样本尾部，对照见[上文](#adm-diffuse) |
-| ADM Cartesian | `conversion` 可转换位置和 extent；对象与 DirectSpeakers 增益器对原生 Cartesian 返回 `not_implemented` | 点位置经 `pointCartToPolar` 转换后交给 polar 增益器，对照见[上文](#adm-cartesian-坐标)。OOA 另为 Cartesian Objects 提供原生 allocentric 选项 |
+| ADM Cartesian | `conversion` 可转换位置和 extent；对象与 DirectSpeakers 增益器对原生 Cartesian 返回 `not_implemented` | 点位置经 `pointCartToPolar` 转换后交给 polar 增益器，对照见[上文](#adm-cartesian-坐标)。OOA 为 Cartesian Objects 和 DirectSpeakers 分别提供原生选项 |
 | screenRef / screenEdgeLock | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 对象的屏幕缩放与边缘锁定及 DirectSpeakers 的边缘锁定，对照见[上文](#adm-屏幕) |
 | zoneExclusion | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的区域排除，对照见[上文](#adm-zoneexclusion) |
 | objectDivergence | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的发散，对照见[上文](#adm-objectdivergence) |
