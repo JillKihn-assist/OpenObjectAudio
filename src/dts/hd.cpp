@@ -383,11 +383,11 @@ void read_dynamic(Fields& fields, const DtsHdFrame& frame, DtsHdAsset& asset, bo
     }
 }
 
-// Table 7-7. Navigation is complete and the enclosing reader has already
-// advanced to the next descriptor. Only consumers of this asset need its tail.
-void read_mix_tail(Fields& descriptor, const DtsHdFrame& frame, DtsHdAsset& asset) try {
+// Table 7-7. Only the one-to-one control needs a local mix layout.
+// An upper ExSS can mix this asset using its own layout and this asset's DRC.
+void read_asset_tail(Fields& descriptor, const DtsHdFrame& frame, DtsHdAsset& asset) try {
     auto& mix = asset.mix;
-    if (asset.one_to_one && !mix.matrix && descriptor.read(1)) {
+    if (frame.mix_count && asset.one_to_one && !mix.matrix && descriptor.read(1)) {
         mix.direct = true;
         read_scales(descriptor, frame, mix);
     }
@@ -484,7 +484,7 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame, const dts::ExssStatics::
         // the dynamic fields that follow, also when they were inherited.
         read_dynamic(descriptor, frame, asset, stereo, six);
         read_navigation(descriptor, size_bits, asset);
-        if (frame.mix_count) read_mix_tail(descriptor, frame, asset);
+        if (frame.static_fields) read_asset_tail(descriptor, frame, asset);
     }
     // §§7.5.2–7.5.3.2. ExSS 0 can mix a supplemental asset with primary
     // audio carried outside ExSS. A continuation omits the mixing flag.

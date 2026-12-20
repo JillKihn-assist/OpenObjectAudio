@@ -12,6 +12,7 @@ import unittest
 from cli_tests import matroska_tracks, wav_payload
 from dts_express import tonal, wrap
 from dts_express_container import mkv_entry, movie
+from dts_exss_chain import substream
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
@@ -332,6 +333,21 @@ class MixedAudio(unittest.TestCase):
         self.decode([invalid], '--presentation', '0', reject=True)
         no_custom_flag = mix_au(self.cores[:2], (None, Matrix(61, IDENTITY, mode=3, custom=135)))
         self.decode([no_custom_flag], '--presentation', '0', reject=True)
+
+    def test_drc_rev2_without_local_mix_layout(self):
+        # Table 7-7. Only ExSS 1 carries the mix layout. ExSS 0 sends
+        # fresh Rev2 coefficients even when it inherits its static fields.
+        codes = ((103, 151), (139, 115), (127, 103))
+        units = []
+        for i, (a, b) in enumerate(zip(self.cores, self.alt)):
+            desc, payload = asset(a, static=not i)
+            desc += bits((1, 0), (1, 1), (4, 1), (8, codes[i][0]), (8, codes[i][1]))
+            base = multiplex([(desc, payload)], order=(0,), masks=(1,), links=(0,), static=not i)
+            units.append(base + substream((b,), (Direct(61),), (1, 1)))
+        levels = (-6, 6, 3, -3, 0, -6)
+        expected = [tuple(x * drc_gain(levels[i // 256]) + y for x, y in zip(u, v))
+                    for i, (u, v) in enumerate(zip(self.source(self.cores), self.source(self.alt)))]
+        self.check_drc(self.compare(units, expected, mask=0x101), 1, rev2=1)
 
     def test_drc_selected_assets(self):
         # Both programmes use asset 2. Only the second programme also needs
