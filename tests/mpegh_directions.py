@@ -10,8 +10,9 @@ import unittest
 
 from coded_mp4_fixture import box
 from fixtures.mpegh_bed import compare
-from fixtures.mpegh_directions import Field
+from fixtures.mpegh_directions import Field, n3d
 from fixtures.mpegh_fd import N, align, bits
+from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, VariableField, ambient, direction
 from fixtures.mpegh_oam import roll
 from mpegh_bed import mhas
 from mpegh_fd_cli import MOVIE
@@ -40,6 +41,22 @@ def preroll():
     frames = field.au(*first, prefix=roll(hidden)), field.au(*second, prefix='0')
     pcm = field.reference(nodes, (prior, first, second))[N:]
     return field.config(preroll=True), frames, pcm
+
+
+def reassigned():
+    # Two-bit additional indices are relative to the fixed W. The same
+    # transition bit releases an active ACN or introduces a new index.
+    field = VariableField(2, 0, 4)
+    slots = [(ambient('10', 1), ambient('00', 0), EMPTY),
+             (HOLD, RELEASE, ambient('01')),
+             (RELEASE, EMPTY, HOLD),
+             (ambient('00'), direction(900), RELEASE),
+             (HOLD, EMPTY, ambient('10')),
+             (HOLD, direction(1), HOLD)]
+    routes = [(3, 1, None), (3, 1, 2), (3, None, 2),
+              (1, n3d(*nodes[899]), 2), (1, None, 3), (1, n3d(*nodes[0]), 3)]
+    frames = [field.frame(i == 0, row) for i, row in enumerate(slots)]
+    return field.config(level=11, diff=1), frames, field.expected(routes)
 
 
 class Directions(unittest.TestCase):
@@ -113,6 +130,96 @@ class Directions(unittest.TestCase):
         self.check(a, 3, expected[:N])
         self.check(b, 3, expected[N:])
 
+    def test_ambient_reassignment(self):
+        config, frames, expected = reassigned()
+        with raw(config) as reader:
+            blocks = list(reader.decode(frames))
+            self.assertEqual(len(blocks), len(frames))
+            for i, block in enumerate(blocks):
+                self.assertEqual((block.access_unit, block.start_sample, block.independent), (i, i*N, not i))
+                self.check(block, 2, expected[i*N:(i+1)*N])
+            reader.reset(epoch=0)
+            self.assertEqual(list(reader.decode(frames, preroll=2)), blocks[2:])
+        data = trimmed(N, 79, config, frames[:2])
+        with library.mpegh_reader(hoa=True) as reader:
+            hidden, active = reader.decode(data[i:i+1] for i in range(len(data)))
+            self.assertEqual((hidden.frames, active.start_sample, active.trim_end), (0, 0, 79))
+            self.check(active, 2, expected[N:2*N-79])
+
+    def test_ambient_limits_and_preroll(self):
+        # Highest legal ACN at each third-order configuration. The second
+        # slot changes from a direction to an ACN, then to a different
+        # direction. Re-entering a direction uses its entire new column.
+        for minimum, diff, last, encoded in ((0, 1, 3, '10'), (0, 2, 8, '111'), (1, 1, 8, '100')):
+            first = (minimum+1)**2
+            field = VariableField(3, minimum, first+2)
+            zero = '0' * len(encoded)
+            prior = field.frame(True, (direction(900), direction(27)), prefix='0')
+            a = field.frame(True, (ambient(encoded, 2), ambient(zero, 1)), prefix=roll(prior))
+            b = field.frame(False, (ambient(zero), direction(1)), prefix='0')
+            c = field.frame(False, (ambient(encoded, 0), EMPTY), prefix='0', refresh=True)
+            routes = [(n3d(*nodes[899]), n3d(*nodes[26])), (last, first),
+                      (first, n3d(*nodes[0])), (last, None)]
+            expected = field.expected(routes)
+            cfg = field.config(diff=diff, preroll=True)
+            with self.subTest(minimum=minimum, diff=diff), raw(cfg) as reader:
+                blocks = list(reader.decode([a, b, c]))
+                self.assertEqual([x.preroll_count for x in blocks], [1, 0, 0])
+                for i, block in enumerate(blocks, 1):
+                    self.check(block, 3, expected[i*N:(i+1)*N])
+
+    def test_ambient_transition_bits(self):
+        # On AU 1 the first slot copies the last transmitted ACN and the
+        # second receives a new one. These 16 bits end with a gain flag.
+        field = VariableField(3, 0, 3)
+        slots = [(ambient('111', 2), ambient('001', 2)), (HOLD, ambient('000')),
+                 (RELEASE, HOLD), (direction(900), RELEASE), (ambient('001'), ambient('111'))]
+        expected = field.expected([(8, 2), (8, 1), (8, 1), (n3d(*nodes[899]), 1), (2, 8)])
+        with raw(field.config(diff=2)) as reader:
+            blocks = list(reader.decode(field.frame(i == 0, row) for i, row in enumerate(slots)))
+        self.assertEqual(len(blocks), len(slots))
+        for i, block in enumerate(blocks):
+            self.check(block, 3, expected[i*N:(i+1)*N])
+
+    def test_empty_and_zero_direction(self):
+        # Zero retains the preceding direction, an empty slot discards
+        # it. Both transports keep their spectral and gain histories.
+        field = VariableField(2, 0, 3)
+        slots = [(direction(1), direction(900)), (EMPTY, direction(0)), (direction(27), EMPTY)]
+        expected = field.expected([(n3d(*nodes[0]), n3d(*nodes[899])),
+                                   (None, n3d(*nodes[899])), (n3d(*nodes[26]), None)])
+        with raw(field.config()) as reader:
+            blocks = list(reader.decode(field.frame(i == 0, row) for i, row in enumerate(slots)))
+        self.assertEqual(len(blocks), 3)
+        for i, block in enumerate(blocks):
+            self.check(block, 2, expected[i*N:(i+1)*N])
+
+    def test_invalid_ambient_state(self):
+        field = VariableField(3, 1, 6)
+        initial = field.frame(True, (ambient('000', 2), EMPTY))
+        pair = (ambient('100'), ambient('001'))
+        valid = field.frame(False, pair)
+        expected = field.expected([(4, None), (8, 5)])[N:]
+        for status, bad in (
+                ('corrupt', field.frame(True, (ambient('000', 0), ambient('001', 3)))),
+                ('corrupt', field.frame(True, (ambient('000', 0), ambient('101', 1)))),
+                ('corrupt', field.frame(False, (ambient('101'), EMPTY))),
+                ('corrupt', field.frame(False, (ambient('100'), HOLD))),  # No previous ACN.
+                ('corrupt', field.frame(False, pair, suffix=b'\0')),
+                ('unsupported', field.frame(False, (ambient('100'), ambient('100'))))):
+            with self.subTest(frame=bad.hex()), raw(field.config(diff=1)) as reader:
+                with self.assertRaises(ooa.Error) as failed:
+                    list(reader.decode([initial, bad]))
+                self.assertEqual(failed.exception.status_name, status)
+                d = failed.exception.diagnostic
+                self.assertEqual((d['access_unit'], d['sample'], d['byte']), (1, N, len(initial)))
+                reader.reset()
+                _, active = reader.decode([initial, valid])
+                self.check(active, 3, expected)
+        with self.assertRaises(ooa.Error) as failed:
+            raw(field.config(diff=3))
+        self.assertEqual(failed.exception.status_name, 'corrupt')
+
     def test_hidden_au_and_speakers(self):
         field = Field(3, 1, 8)
         frames = (0, (900, 1, 19, 0)), (1, (1, 89, 0, 237))
@@ -155,7 +262,7 @@ class Directions(unittest.TestCase):
     def test_profile_limits(self):
         for field, options in ((Field(1, -1, 2), {}), (Field(1, 2, 4), {}),
                                (Field(2, 1, 3), {}), (Field(2, 1, 4), {}), (Field(2, 1, 10), {}),
-                               (Field(2, 1, 5), dict(phase=True)), (Field(3, 0, 5), dict(diff=1)),
+                               (Field(2, 1, 5), dict(phase=True)), (Field(3, 0, 5), dict(diff=3)),
                                (Field(3, 0, 2), dict(level=11)), (Field(2, 0, 6), dict(level=11)),
                                (Field(3, 2, 10), dict(level=12)), (Field(3, 0, 17), dict(level=14))):
             with self.subTest(field=field, options=options), self.assertRaises(ooa.Error) as failed:
@@ -180,7 +287,8 @@ class Directions(unittest.TestCase):
         absolute = bits(field.payload(0, ids))
         underflow = align(absolute[:13] + '0000' + absolute[17:])
         unsupported = [underflow, field.payload(1, ids, predict=True), field.payload(1, (0,)*4, predict=True)]
-        unsupported.extend(bytes([delta[0] | kind << 5]) + delta[1:] for kind in (1, 2, 3))
+        unsupported.append(bytes([delta[0] | 1 << 5]) + delta[1:])  # Vector slot.
+        corrupt.append(bytes([delta[0] | 2 << 5]) + delta[1:])  # No additional coefficients.
         for status, payloads in (('corrupt', corrupt), ('unsupported', unsupported)):
             for payload in payloads:
                 with self.subTest(payload=payload.hex()), raw(field.config()) as reader:
@@ -195,6 +303,12 @@ class Directions(unittest.TestCase):
 
 
 class DirectionFiles(ObjectFile):
+    def test_reassigned_mhas(self):
+        config, frames, expected = reassigned()
+        report, pcm = self.decode(mhas(config, *frames), profile=PROFILE)
+        self.assertEqual((report['channels'], report['frames'], report['dependent_access_units']), (9, 6*N, 5))
+        compare('HOA', pcm, expected, speakers=range(9))
+
     def test_movie_with_embedded_direction_history(self):
         config, frames, expected = preroll()
         mhac = box(b'mhaC', bytes([1, config[0], 2, 0, len(config)]) + config)

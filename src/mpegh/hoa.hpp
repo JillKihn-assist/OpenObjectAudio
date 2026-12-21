@@ -15,7 +15,7 @@
 
 namespace ooa::mpegh {
 
-// Single-layer HOA. Directional transports precede the fixed virtual
+// Single-layer HOA. Reassignable transports precede the fixed virtual
 // loudspeakers. The reconstructed components are ACN/N3D.
 class HoaAmbience {
 public:
@@ -38,15 +38,22 @@ public:
             return "unsupported MPEG-H HOA ambient order or layers";
         const auto minimum = coded_minimum - 1;
         const auto ambient = coded_minimum * coded_minimum;
-        if (minimum < order && grid.empty()) return "unsupported MPEG-H HOA directional transports";
         if (transports > count || transports < ambient || (minimum < order && transports == ambient))
             return "unsupported MPEG-H HOA transport channel count";
         read(bits, 4); // Spatial interpolation time and method select the vector window.
         if (read(bits, 2) == 3) return "invalid MPEG-H HOA vector length";
         const auto maximum = read(bits, 3);
         if (read(bits, 2) == 3) return "invalid MPEG-H HOA frame length";
-        if (minimum < order && read(bits, ceil_log2(order - minimum + 1)))
-            return "unsupported MPEG-H HOA additional ambient coefficients";
+        unsigned diff = 0;
+        if (minimum < order) {
+            diff = read(bits, ceil_log2(order - minimum + 1));
+            if (diff > order - minimum) return "invalid MPEG-H HOA additional ambient order";
+            // ISO/IEC 23008-9:2023 §5.18.9 specifies a strict upper bound.
+            if (diff == order - minimum) return "unsupported MPEG-H HOA full ambient order extension";
+        }
+        // An extension with extra ACNs may carry only ambient residuals
+        // and empty slots. Those use no external direction coordinates.
+        if (minimum < order && !diff && grid.empty()) return "unsupported MPEG-H HOA directional transports";
         read(bits, ceil_log2(ceil_log2(count + 1))); // NumVVecVqElementsBits
         if (minimum == 1 && read(bits, 1)) return "unsupported MPEG-H HOA phase decorrelation";
         // ISO/IEC 23008-9:2023 §5.34.2.16. No directions use scale factors here.
@@ -60,7 +67,9 @@ public:
         channels_ = count;
         transports_ = transports;
         grid_ = grid;
-        directions_.resize(transports - ambient);
+        slots_.resize(transports - ambient);
+        fixed_ = ambient;
+        additional_ = (coded_minimum + diff) * (coded_minimum + diff) - ambient;
         matrix_ = projection(minimum);
         default_bytes_ = default_bytes;
         max_exp_ = static_cast<int>(maximum);
@@ -81,12 +90,18 @@ public:
         const bool absolute = read(bits, 1);
         if (independent && !absolute) throw "invalid differential MPEG-H HOA entry"sv;
         auto next = gains_;
-        std::array<unsigned, max_channels> ids;
+        std::array<Assignment, max_channels> assignments;
+        std::array<bool, max_channels> assigned{};
+        bool has_direction = false;
         for (unsigned ch = 0; ch < transports_; ++ch) {
-            if (ch < directions_.size()) {
-                if (read(bits, 2)) throw "unsupported MPEG-H HOA transport type"sv;
-                ids[ch] = read(bits, 10);
-                if (ids[ch] > grid_.size()) throw "invalid MPEG-H HOA direction index"sv;
+            if (ch < slots_.size()) {
+                const auto a = assignment(bits, absolute, slots_[ch].current);
+                if (a.kind == Kind::ambient) {
+                    if (assigned[a.index]) throw "unsupported duplicate MPEG-H HOA ambient assignment"sv;
+                    assigned[a.index] = true;
+                }
+                has_direction |= a.kind == Kind::direction;
+                assignments[ch] = a;
             }
             auto& gain = next[ch];
             const int previous = absolute ? static_cast<int>(read(bits, exp_bits_)) - bias_ : gain.last;
@@ -102,12 +117,11 @@ public:
             const bool immediate = read(bits, 1);
             gain = {immediate ? last : previous, last};
         }
-        if (!directions_.empty() && read(bits, 1)) throw "unsupported MPEG-H HOA spatial prediction"sv;
+        if (has_direction && read(bits, 1)) throw "unsupported MPEG-H HOA spatial prediction"sv;
         padding(bits);
         gains_ = next;
         // Absolute gain history is independent of the direction transition.
-        for (std::size_t ch = 0; ch < directions_.size(); ++ch)
-            update_direction(directions_[ch], ids[ch]);
+        for (std::size_t ch = 0; ch < slots_.size(); ++ch) update(slots_[ch], assignments[ch]);
     }
 
     // In-place on one complete 1024-sample interleaved AU, before truncation.
@@ -127,7 +141,7 @@ public:
                 input[ch] = value;
             }
             Row mixed{};
-            const auto ambient = std::span(input).first(transports_).subspan(directions_.size());
+            const auto ambient = std::span(input).subspan(slots_.size(), fixed_);
             if (ambient.size() == 1) {
                 mixed[0] = ambient[0];
             } else if (ambient.size() == 4) {
@@ -143,12 +157,18 @@ public:
                 for (unsigned acn = 0; acn < ambient.size(); ++acn)
                     mixed[acn] = std::inner_product(ambient.begin(), ambient.end(), matrix_[acn].begin(), 0.);
             }
-            if (!directions_.empty()) {
+            if (!slots_.empty()) {
                 const double fade = 0.5 - 0.5 * std::cos(std::numbers::pi * i / 1024.);
-                for (std::size_t ch = 0; ch < directions_.size(); ++ch) {
-                    const auto& d = directions_[ch];
-                    for (unsigned acn = 0; acn < channels_; ++acn)
-                        mixed[acn] += input[ch] * (d.from[acn] + fade * (d.to[acn] - d.from[acn]));
+                for (std::size_t ch = 0; ch < slots_.size(); ++ch) {
+                    const auto& slot = slots_[ch];
+                    if (slot.current.kind == Kind::ambient) {
+                        // Even in transition frames the transport is the ACN
+                        // residual itself. Only the directional terms interpolate.
+                        mixed[slot.current.index] += input[ch];
+                    } else if (slot.current.kind == Kind::direction) {
+                        for (unsigned acn = 0; acn < channels_; ++acn)
+                            mixed[acn] += input[ch] * (slot.from[acn] + fade * (slot.to[acn] - slot.from[acn]));
+                    }
                 }
             }
             auto* out = interleaved.data() + channels_ * i;
@@ -158,19 +178,21 @@ public:
 
     void reset() noexcept {
         gains_ = {};
-        for (auto& d : directions_) d = {};
+        for (auto& slot : slots_) slot = {};
     }
 
 private:
     static constexpr unsigned max_channels = 16;
     using Row = std::array<double, max_channels>;
     struct Gain { int first, last; };
-    struct DirectionSignal { unsigned id{}; Row from{}, to{}; };
+    enum class Kind { empty, direction, ambient };
+    struct Assignment { Kind kind{}; unsigned index{}; bool releasing{}; };
+    struct Slot { Assignment current; Row from{}, to{}; };
     std::array<Gain, max_channels> gains_{};
     Grid grid_;
-    std::vector<DirectionSignal> directions_;
+    std::vector<Slot> slots_;
     std::span<const Row> matrix_;
-    unsigned order_{}, channels_{}, transports_{}, default_bytes_{}, exp_bits_{};
+    unsigned order_{}, channels_{}, transports_{}, fixed_{}, additional_{}, default_bytes_{}, exp_bits_{};
     int max_exp_{}, bias_{};
 
     struct Direction { double azimuth, elevation; };
@@ -184,19 +206,56 @@ private:
         return values;
     }
 
-    // Direction indices are one-based. If only one of the two adjacent
-    // indices is active its column applies to the entire current AU.
-    void update_direction(DirectionSignal& d, unsigned id) const noexcept {
+    Assignment assignment(BitReader& bits, bool absolute, Assignment prior) const {
+        using namespace std::string_view_literals;
+        const auto type = read(bits, 2);
+        if (type == 0) {
+            const auto id = read(bits, 10);
+            // The 900-point index space is part of the bitstream even when
+            // the build omits the direction coordinates.
+            const auto limit = grid_.empty() ? 900u : grid_.size();
+            if (id > limit) throw "invalid MPEG-H HOA direction index"sv;
+            if (grid_.empty()) throw "unsupported MPEG-H HOA directional transport without nodes"sv;
+            return {Kind::direction, id};
+        }
+        if (type == 1) throw "unsupported MPEG-H HOA vector transport"sv;
+        if (type == 3) return {};
+        if (!additional_) throw "invalid MPEG-H HOA ambient assignment without coefficients"sv;
+
+        // AddAmbHoaInfoChannel. A zero bit copies the preceding ACN.
+        // A one signals release or, after a release, carries a new ACN.
+        bool releasing = false;
+        if (absolute) {
+            const auto state = read(bits, 2);
+            if (state == 3) throw "invalid MPEG-H HOA ambient transition state"sv;
+            releasing = state == 2;
+        } else {
+            const bool transition = read(bits, 1);
+            if (!transition && prior.kind != Kind::ambient) throw "invalid MPEG-H HOA ambient continuation"sv;
+            if (prior.kind == Kind::ambient && (!transition || !prior.releasing))
+                return {Kind::ambient, prior.index, transition};
+        }
+        const auto index = read(bits, ceil_log2(additional_));
+        if (index >= additional_) throw "invalid MPEG-H HOA ambient index"sv;
+        return {Kind::ambient, fixed_ + index, releasing};
+    }
+
+    // An explicit zero direction can retain the last column for one
+    // frame. An empty or reallocated slot drops the direction immediately.
+    void update(Slot& d, Assignment next) const noexcept {
+        const auto previous = d.current.kind == Kind::direction ? d.current.index : 0u;
+        d.current = next;
+        if (next.kind != Kind::direction) return;
+        const auto id = next.index;
         d.from = d.to;
-        if (id && id != d.id) {
+        if (id && id != previous) {
             const auto& [x, y, z] = grid_[id - 1];
             constexpr double degrees = 180 / std::numbers::pi;
             d.to = column(order_, {std::atan2(y, x) * degrees, std::atan2(z, std::hypot(x, y)) * degrees});
-        } else if (!d.id) {
+        } else if (!previous) {
             d.to = {};
         }
-        if (!d.id) d.from = d.to;
-        d.id = id;
+        if (!previous) d.from = d.to;
     }
 
     // Evaluate each transport direction once, then mix the slots in ACN order.
