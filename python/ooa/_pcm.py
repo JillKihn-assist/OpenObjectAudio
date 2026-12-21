@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Worker-serial readers whose C APIs deliver borrowed interleaved PCM per AU."""
+"""Worker-serial readers whose C APIs deliver borrowed blocks of interleaved PCM."""
 from __future__ import annotations
 
 from array import array
@@ -42,14 +42,13 @@ _T = TypeVar("_T")
 
 
 class _PcmReader(Generic[_T]):
-    def __init__(self, library, codec: str, feature: str, config, block_type, copy_block):
+    def __init__(self, library, codec: str, create_arg, epoch: int, block_type, copy_block):
         self.library, self._handle = library, P()
         self._codec, self._block_type, self._copy = codec, block_type, copy_block
-        library.require(feature)
-        status = library.call(f"{codec}_create", C.byref(config), C.byref(self._handle))
+        status = library.call(f"{codec}_create", create_arg, C.byref(self._handle))
         if status != OK:
             raise Error(f"{codec}_create", status)
-        self.epoch = config.epoch
+        self.epoch = epoch
         self._pending = self._iterator = None
 
     def __enter__(self):
@@ -143,10 +142,9 @@ class _PcmReader(Generic[_T]):
         self.epoch = epoch
         self._pending = self._iterator = None
 
-    def decode(self, chunks: Iterable[bytes], *, preroll: int = 0) -> Iterator[_T]:
-        """Decode through EOF. Keep output AU numbers >= preroll on the original sample clock."""
+    def decode(self, chunks: Iterable[bytes]) -> Iterator[_T]:
+        """Decode and drain all remaining output through EOF."""
         self._live()
-        preroll = unsigned("preroll", preroll, 64)
         if self._iterator is not None:
             raise RuntimeError(f"a decode iterator is already active on this {self._codec} reader")
         token = self._iterator = object()
@@ -160,14 +158,13 @@ class _PcmReader(Generic[_T]):
                         break
                     self._pending = buffer_for(chunk), 0
                 block = self._pending_block()
-                if block is not None and block.access_unit >= preroll:
+                if block is not None:
                     yield block
             while self._iterator is token:
                 block = self.finish()
                 if block is END:
                     return
-                if block.access_unit >= preroll:
-                    yield block
+                yield block
         finally:
             if self._iterator is token:
                 self._iterator = None

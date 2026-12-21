@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 85u
+#define OOA_ABI_MINOR 86u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -248,7 +248,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_OAMD_PRECISION, OOA_CAP_AC4_OAMD_ZONES,
        OOA_CAP_MPEGH_FD_HOA_HIGHER, OOA_CAP_AC4_OAMD_DIVERGENCE,
        OOA_CAP_MPEGH_FD_PREDICTION, OOA_CAP_AC4_AJOC_GROUP_TIMING, OOA_CAP_MPEGH_FD_HOA_DIRECTIONS,
-       OOA_CAP_AC4_HFR, OOA_CAP_AC4_PRESENTATION };
+       OOA_CAP_AC4_HFR, OOA_CAP_AC4_PRESENTATION, OOA_CAP_AC4_PLAYBACK, OOA_CAP_MPEGH_FD_HOA_VARIABLE };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1846,6 +1846,26 @@ typedef struct {
     uint32_t presentation_index, presentation_count, presentation_id, presentation_id_present;
 } ooa_ac4_block;
 
+/* ABI 1.86. A group of independently decoded presentations on a common
+   transport clock. blocks borrows ooa_ac4_block entries in configuration
+   order, then time order. Each ID covers the entire half-open interval
+   [start_sample, start_sample + frames). All block data, including PCM and
+   object updates, remains valid until push, finish, reset or destroy.
+   Block lookahead excludes waiting for other programs. From the first AU,
+   the steady-state input horizon ends at the maximum of access_unit +
+   lookahead_access_units across all blocks. For errors localized to one
+   program the diagnostic element_index refers to its configuration slot.
+   Maintain a separate rendering history for each ID before routing the
+   selected bus. The decoder leaves the choice of fade to the host. */
+typedef struct ooa_ac4_playback ooa_ac4_playback;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t selected_id;
+    int64_t start_sample;
+    uint32_t sample_rate, frames;
+    ooa_array blocks;
+} ooa_ac4_interval;
+
 /* ABI 1.63. Optional MPEG-H LC frequency-domain stereo reader.
    OOA_BYTE_STREAM takes MHAS chunks with in-band configuration.
    OOA_ACCESS_UNIT takes one bare mha1 frame per push. Supply the raw
@@ -1885,7 +1905,10 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           also requires OBJECTS. DOWNMIX selects preset conditions only. */
        OOA_MPEGH_FD_MAE_POSITION = 64u, OOA_MPEGH_FD_MAE_DOWNMIX = 128u,
        /* ABI 1.82. Query OOA_CAP_MPEGH_FD_HOA_HIGHER with zero flags.
-          Combine with HOA to allow fixed ambient orders 1, 2 and 3. */
+          Combine with HOA to allow fixed ambient orders 1, 2 and 3.
+          With ABI 1.86 query OOA_CAP_MPEGH_FD_HOA_VARIABLE to also
+          accept additional ambient ACNs with these same flags.
+          Directional slots still require HOA_DIRECTIONS. */
        OOA_MPEGH_FD_HOA_HIGHER = 256u,
        /* ABI 1.83. Query OOA_CAP_MPEGH_FD_HOA_DIRECTIONS with zero flags.
           Combine with HOA and HOA_HIGHER for directional synthesis.
@@ -2737,6 +2760,21 @@ typedef struct {
     ooa_status(OOA_CALL* ac4_divergence_gains)(uint32_t layout, const ooa_ac4_object_update* point,
                                                const ooa_ac4_zone* zone, double divergence,
                                                double* gains, uint32_t channels);
+    /* ABI 1.86. Worker thread only. Query OOA_CAP_AC4_PLAYBACK.
+       Supply one or more ooa_ac4_config entries with unique explicit IDs,
+       identical input_mode and epoch. All requested streams must decode.
+       The first ID starts selected. Select changes the next undelivered
+       interval, including during drain. Unknown IDs return OOA_NOT_FOUND.
+       Reset preserves selection. Supply output through blocks. Push consumes
+       at most one transmission AU. Finish repeatedly until OOA_END. */
+    ooa_status(OOA_CALL* ac4_playback_create)(ooa_array configs, ooa_ac4_playback**);
+    void(OOA_CALL* ac4_playback_destroy)(ooa_ac4_playback*);
+    ooa_status(OOA_CALL* ac4_playback_push)(ooa_ac4_playback*, const uint8_t*, uint32_t count,
+                                            uint32_t* consumed, ooa_ac4_interval*);
+    ooa_status(OOA_CALL* ac4_playback_finish)(ooa_ac4_playback*, ooa_ac4_interval*);
+    ooa_status(OOA_CALL* ac4_playback_reset)(ooa_ac4_playback*, uint64_t epoch);
+    ooa_status(OOA_CALL* ac4_playback_diagnostic)(const ooa_ac4_playback*, ooa_diagnostic*);
+    ooa_status(OOA_CALL* ac4_playback_select)(ooa_ac4_playback*, uint32_t presentation_id);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

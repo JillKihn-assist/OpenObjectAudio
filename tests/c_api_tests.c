@@ -117,6 +117,15 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 82
                            offsetof(ooa_api_v1, ac4_divergence_gains) + sizeof(api.ac4_divergence_gains),
 #endif
+#if OOA_ABI_MINOR >= 86
+                           offsetof(ooa_api_v1, ac4_playback_create) + sizeof(api.ac4_playback_create),
+                           offsetof(ooa_api_v1, ac4_playback_destroy) + sizeof(api.ac4_playback_destroy),
+                           offsetof(ooa_api_v1, ac4_playback_push) + sizeof(api.ac4_playback_push),
+                           offsetof(ooa_api_v1, ac4_playback_finish) + sizeof(api.ac4_playback_finish),
+                           offsetof(ooa_api_v1, ac4_playback_reset) + sizeof(api.ac4_playback_reset),
+                           offsetof(ooa_api_v1, ac4_playback_diagnostic) + sizeof(api.ac4_playback_diagnostic),
+                           offsetof(ooa_api_v1, ac4_playback_select) + sizeof(api.ac4_playback_select),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -195,7 +204,9 @@ static void test_prefix(void) {
     query.struct_size = offsetof(ooa_capability_query, required_flags);
     memset(&info, 0xbf, sizeof(info));
     info.struct_size = offsetof(ooa_capability_info, supported) + sizeof(info.supported);
-#if OOA_ABI_MINOR >= 85
+#if OOA_ABI_MINOR >= 86
+    const uint32_t last_feature = OOA_CAP_MPEGH_FD_HOA_VARIABLE;
+#elif OOA_ABI_MINOR >= 85
     const uint32_t last_feature = OOA_CAP_AC4_PRESENTATION;
 #elif OOA_ABI_MINOR >= 84
     const uint32_t last_feature = OOA_CAP_AC4_HFR;

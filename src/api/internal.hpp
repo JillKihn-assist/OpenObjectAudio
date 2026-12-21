@@ -115,6 +115,13 @@ ooa_status OOA_CALL ac4_push(ooa_ac4_reader*, const uint8_t*, uint32_t, uint32_t
 ooa_status OOA_CALL ac4_finish(ooa_ac4_reader*, ooa_ac4_block*) noexcept;
 ooa_status OOA_CALL ac4_reset(ooa_ac4_reader*, uint64_t) noexcept;
 ooa_status OOA_CALL ac4_diagnostic(const ooa_ac4_reader*, ooa_diagnostic*) noexcept;
+ooa_status OOA_CALL ac4_playback_create(ooa_array, ooa_ac4_playback**) noexcept;
+void OOA_CALL ac4_playback_destroy(ooa_ac4_playback*) noexcept;
+ooa_status OOA_CALL ac4_playback_push(ooa_ac4_playback*, const uint8_t*, uint32_t, uint32_t*, ooa_ac4_interval*) noexcept;
+ooa_status OOA_CALL ac4_playback_finish(ooa_ac4_playback*, ooa_ac4_interval*) noexcept;
+ooa_status OOA_CALL ac4_playback_reset(ooa_ac4_playback*, uint64_t) noexcept;
+ooa_status OOA_CALL ac4_playback_diagnostic(const ooa_ac4_playback*, ooa_diagnostic*) noexcept;
+ooa_status OOA_CALL ac4_playback_select(ooa_ac4_playback*, uint32_t) noexcept;
 ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config*, ooa_mpegh_reader**) noexcept;
 void OOA_CALL mpegh_destroy(ooa_mpegh_reader*) noexcept;
 ooa_status OOA_CALL mpegh_push(ooa_mpegh_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_mpegh_block*) noexcept;

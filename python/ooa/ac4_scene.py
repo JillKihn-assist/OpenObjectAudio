@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from array import array
-from contextlib import nullcontext
+from collections import deque
+from contextlib import ExitStack, closing, nullcontext
 import ctypes as C
 from dataclasses import dataclass
 from itertools import chain, groupby
 from typing import Iterable, Iterator
 
 from . import CapabilityError, Error, FEATURES, OK
-from .ac4 import Ac4Block, ObjectUpdate, Zone
+from .ac4 import Ac4Block, Ac4Interval, ObjectUpdate, Zone
 from .render import LAYOUTS, RenderedBlock, Renderer
 from .scene import AdmDirectSpeaker, Element, Endpoint, GainRamp, SceneFrame, Update
 
@@ -118,6 +119,7 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
     Enable bind_divergence on the reader for horizontal divergence and
     speaker zones. Snap takes priority over divergence. A dedicated LFE
     feeds only the LFE speaker and is omitted on stereo.
+    Give each presentation its own iterator, including unselected intervals.
     Start a new iterator after a seek. To retain history, pass preroll AUs through
     this iterator and discard their rendered output. Each yielded block owns its
     planes in the selected loudspeaker layout's order.
@@ -130,6 +132,7 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
         return
     ramps: dict[int, _Ramp] = {}
     expected = first.start_sample
+    current_id = first.presentation_id
     origin = 0
     zones = library._capability(FEATURES.index("ac4_oamd_zones")).supported
     divergence = library._capability(FEATURES.index("ac4_oamd_divergence")).supported
@@ -147,6 +150,9 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
                 raise ValueError("expected contiguous AC-4 blocks of one epoch, rate and object layout")
             if block.sequence_counter == 0:
                 ramps.clear()
+                current_id = block.presentation_id
+            elif block.presentation_id != current_id:
+                raise ValueError("render each AC-4 presentation in a separate iterator")
             planes = tuple(array("f") for _ in renderer.speakers)
             if panner is None:
                 points = _zone_targets(library, layout, block)
@@ -179,3 +185,41 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
             expected += block.frames
             yield RenderedBlock(block.start_sample, (0, block.frames), planes)
         renderer.drain()
+
+
+def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str) -> Iterator[RenderedBlock]:
+    """Render every bound object program and yield the selected loudspeaker blocks.
+
+    Pass consecutive intervals from one Ac4Playback epoch. Each presentation
+    keeps its own ramps through switches. Output follows the selected program's
+    audio frame boundaries. Start a fresh iterator after reset.
+    """
+    stream = iter(intervals)
+    first = next(stream, None)
+    if first is None:
+        return
+    with ExitStack() as stack:
+        buses = {}
+        for identifier in first.programs:
+            queue = deque()
+            renderer = render_objects(library, iter(queue.popleft, None), layout=layout)
+            buses[identifier] = queue, stack.enter_context(closing(renderer))
+
+        for interval in chain((first,), stream):
+            if interval.programs.keys() != buses.keys():
+                raise ValueError("expected the same registered AC-4 presentations throughout playback")
+            # render_objects yields exactly one block per audio frame. Advance
+            # every bus over this interval before requesting more input.
+            for identifier, (queue, renderer) in buses.items():
+                blocks = interval.programs[identifier]
+                queue.extend(blocks)
+                if identifier != interval.selected_id:
+                    for _ in blocks:
+                        next(renderer)
+            selected = buses[interval.selected_id][1]
+            for _ in interval.selected:
+                yield next(selected)
+
+        for queue, renderer in buses.values():
+            queue.append(None)
+            next(renderer, None)

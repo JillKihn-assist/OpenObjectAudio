@@ -111,6 +111,7 @@ MPEGH_FD_MIN_MINOR = {
     "mpegh_fd_mae_downmix": 78,
     "mpegh_fd_hoa_higher": 82,
     "mpegh_fd_prediction": 83,
+    "mpegh_fd_hoa_variable": 86,
 }
 MPEGH_FD_FEATURES = tuple(MPEGH_FD_MIN_MINOR)
 AC4_ASF_EXTENSIONS = {
@@ -124,6 +125,7 @@ AC4_ASF_EXTENSIONS = {
     "ac4_oamd_divergence": 82,
     "ac4_hfr": 84,
     "ac4_presentation": 85,
+    "ac4_playback": 86,
 }
 AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_wet": 66,

@@ -311,7 +311,9 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(mpegh_create), OOA_FIELD_END(mpegh_destroy), OOA_FIELD_END(mpegh_push),
     OOA_FIELD_END(mpegh_finish), OOA_FIELD_END(mpegh_reset), OOA_FIELD_END(mpegh_diagnostic),
     OOA_FIELD_END(mpegh_interaction), OOA_FIELD_END(mpegh_select), OOA_FIELD_END(ac4_point_gains),
-    OOA_FIELD_END(ac4_divergence_gains))
+    OOA_FIELD_END(ac4_divergence_gains), OOA_FIELD_END(ac4_playback_create), OOA_FIELD_END(ac4_playback_destroy),
+    OOA_FIELD_END(ac4_playback_push), OOA_FIELD_END(ac4_playback_finish), OOA_FIELD_END(ac4_playback_reset),
+    OOA_FIELD_END(ac4_playback_diagnostic), OOA_FIELD_END(ac4_playback_select))
 OOA_LAYOUT(ooa_mpegh_selection,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(preset_id),
     OOA_FIELD_END(control_count), OOA_FIELD_END(controls), OOA_FIELD_END(positions))
@@ -337,6 +339,10 @@ OOA_LAYOUT(ooa_mpegh_block,
 OOA_LAYOUT(ooa_ac4_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(epoch),
     OOA_FIELD_END(presentation))
+OOA_LAYOUT(ooa_ac4_interval,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(selected_id), OOA_FIELD_END(start_sample), OOA_FIELD_END(sample_rate),
+    OOA_FIELD_END(frames), OOA_FIELD_END(blocks))
 OOA_LAYOUT(ooa_ac4_block,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(epoch), OOA_FIELD_END(access_unit), OOA_FIELD_END(source_byte_offset),

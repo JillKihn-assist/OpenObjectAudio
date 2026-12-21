@@ -6,9 +6,9 @@ from array import array
 import ctypes as C
 from dataclasses import dataclass
 from functools import partial
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, Mapping
 
-from . import F64, FEATURES, U32, unsigned
+from . import Array, F64, FEATURES, I64, OK, OUT_HEADER, P, U32, unsigned
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
 
 _AC4_ASF_MULTICHANNEL = 2
@@ -37,10 +37,6 @@ _SPEAKERS = {_OBJECT_MODE: (), _OBJECT_MODE_LFE_FIRST: (), 0: ("C",), 1: ("L", "
              9: _SURROUND + ("Tfl", "Tfr"), 10: _SURROUND + ("Tfl", "Tfr", "LFE")}
 
 
-class Config(C.Structure):
-    _fields_ = CONFIG_FIELDS + [("presentation", U32)]
-
-
 class ObjectUpdate(C.Structure):
     _fields_ = [("signal_index", U32), ("sample_offset", U32), ("ramp_samples", U32), ("active", U32),
                 ("gain", F64), ("priority", F64), ("x", F64), ("y", F64), ("z", F64)]
@@ -60,6 +56,11 @@ class Block(C.Structure):
         ("object_divergence", C.POINTER(F64)), ("rate_fraction", U32), ("audio_frame_rate_index", U32),
         ("presentation_index", U32), ("presentation_count", U32), ("presentation_id", U32),
         ("presentation_id_present", U32)]
+
+
+class Interval(C.Structure):
+    _fields_ = OUT_HEADER + [("selected_id", U32), ("start_sample", I64), ("sample_rate", U32),
+                            ("frames", U32), ("blocks", Array)]
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,33 @@ class Ac4Block:
         return self.channel_mode == _OBJECT_MODE_LFE_FIRST
 
 
+@dataclass(frozen=True)
+class Ac4Interval:
+    """A common sample range, with complete audio frames in time order for each ID.
+
+    Each block owns its PCM and updates. Update offsets refer to that block's
+    start_sample, which may be later than the start of the interval.
+    """
+
+    selected_id: int
+    start_sample: int
+    sample_rate: int
+    frames: int
+    programs: Mapping[int, tuple[Ac4Block, ...]]
+
+    @property
+    def selected(self) -> tuple[Ac4Block, ...]:
+        """Audio frames for the presentation selected when this interval was delivered."""
+        return self.programs[self.selected_id]
+
+    @property
+    def lookahead_access_units(self) -> int:
+        """Steady-state read-ahead in transmission AUs after the interval's first AU."""
+        last = max(block.access_unit + block.lookahead_access_units
+                   for blocks in self.programs.values() for block in blocks)
+        return last - self.selected[0].access_unit
+
+
 def _updates(block: Block):
     zones = (block.written_size >= Block.object_zones.offset + Block.object_zones.size and block.object_zones)
     divergence = (block.written_size >= Block.object_divergence.offset + Block.object_divergence.size
@@ -174,45 +202,28 @@ def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
                     block.presentation_id if has_presentation and block.presentation_id_present else None)
 
 
-class Ac4Reader(_PcmReader[Ac4Block]):
-    """Supply AC40/AC41 sync frame chunks or one raw_ac4_frame per MP4 sample.
+def _copy_interval(interval: Interval, *, bound: Mapping[int, bool]) -> Ac4Interval:
+    programs = {identifier: [] for identifier in bound}
+    blocks = interval.blocks
+    for index in range(blocks.count):
+        block = Block.from_address(blocks.data + index * blocks.stride)
+        identifier = block.presentation_id
+        programs[identifier].append(_copy(block, oamd_bound=bound[identifier]))
+    return Ac4Interval(interval.selected_id, interval.start_sample, interval.sample_rate, interval.frames,
+                       {identifier: tuple(frames) for identifier, frames in programs.items()})
 
-    For A-JOC, choose the 5.0/5.1 downmix ('core') or reconstructed objects
-    with bound OAMD. 'objects' accepts dry matrices on a 5.0 downmix. 'wet'
-    also accepts decorrelated contributions and 5.1 downmixes with LFE.
-    'adaptive' requires an adaptive downmix and supports both dry and wet
-    reconstruction (ABI 1.72). Leave the other signal options disabled.
-    Object reconstruction modes automatically enable frame
-    rate indices 0–12 when the library reports "ac4_ajoc_rates" (ABI 1.68).
-    'adaptive_core' delivers the downmix with its own OAMD on the same
-    clock at all rates. Set qin_order=True to bind four or more full-band
-    signals in matrix input order (ABI 1.73).
-    With direct_objects=True, add direct_qmf=True for the same QMF clock
-    as A-JOC, with or without separate OAMD (ABI 1.75).
-    With ac4_oamd_precision (ABI 1.79), fine positions are applied
-    automatically to bound OAMD coordinates, in the same room units.
-    With bound objects, set bind_zones=True (ABI 1.80) to receive
-    zone_mask, elevation and snap for each update. Without it, active
-    points must use the unrestricted speaker set and no snap.
-    Set bind_divergence=True (ABI 1.82) to receive divergence in [0, 1]
-    for each update. This also enables bind_zones.
-    Set hfr=True (ABI 1.84) with direct_objects or any A-JOC mode to
-    accept audio frames spanning 2 or 4 transmission AUs. Each push
-    still consumes at most one AU. Ordinary frames use rate_fraction=1.
-    Set presentation_index to a zero-based TOC position or presentation_id
-    to a unique signalled ID for channels, direct objects or A-JOC (ABI 1.85).
-    The default requires a single presentation. Reset preserves the selector.
-    QMF processing can delay up to three audio frames. Call finish() until
-    ooa.END or use decode() to drain all remaining blocks.
-    """
 
-    def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
-                 multichannel: bool = False, seven_channels: bool = False,
-                 direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
-                 qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False,
-                 bind_divergence: bool = False, hfr: bool = False,
-                 presentation_index: int | None = None, presentation_id: int | None = None):
-        config = config_for(Config, input_mode, epoch)
+class Config(C.Structure):
+    _fields_ = CONFIG_FIELDS + [("presentation", U32)]
+
+    @classmethod
+    def make(cls, library, *, input_mode: str = "byte_stream", epoch: int = 0,
+             multichannel: bool = False, seven_channels: bool = False,
+             direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
+             qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False,
+             bind_divergence: bool = False, hfr: bool = False,
+             presentation_index: int | None = None, presentation_id: int | None = None):
+        config = config_for(cls, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
                             ("qin_order", qin_order), ("direct_qmf", direct_qmf), ("bind_zones", bind_zones),
@@ -279,12 +290,97 @@ class Ac4Reader(_PcmReader[Ac4Block]):
                 config.required_flags |= _AC4_BIND_DIVERGENCE
             library.require("ac4_oamd_zones")
             config.required_flags |= _AC4_BIND_ZONES
-        super().__init__(library, "ac4", feature, config, Block, partial(_copy, oamd_bound=bound))
+        library.require(feature)
+        return config, bound
+
+
+class Ac4Reader(_PcmReader[Ac4Block]):
+    """Supply AC40/AC41 sync frame chunks or one raw_ac4_frame per MP4 sample.
+
+    For A-JOC, choose the 5.0/5.1 downmix ('core') or reconstructed objects
+    with bound OAMD. 'objects' accepts dry matrices on a 5.0 downmix. 'wet'
+    also accepts decorrelated contributions and 5.1 downmixes with LFE.
+    'adaptive' requires an adaptive downmix and supports both dry and wet
+    reconstruction (ABI 1.72). Leave the other signal options disabled.
+    Object reconstruction modes automatically enable frame
+    rate indices 0–12 when the library reports "ac4_ajoc_rates" (ABI 1.68).
+    'adaptive_core' delivers the downmix with its own OAMD on the same
+    clock at all rates. Set qin_order=True to bind four or more full-band
+    signals in matrix input order (ABI 1.73).
+    With direct_objects=True, add direct_qmf=True for the same QMF clock
+    as A-JOC, with or without separate OAMD (ABI 1.75).
+    With ac4_oamd_precision (ABI 1.79), fine positions are applied
+    automatically to bound OAMD coordinates, in the same room units.
+    With bound objects, set bind_zones=True (ABI 1.80) to receive
+    zone_mask, elevation and snap for each update. Without it, active
+    points must use the unrestricted speaker set and no snap.
+    Set bind_divergence=True (ABI 1.82) to receive divergence in [0, 1]
+    for each update. This also enables bind_zones.
+    Set hfr=True (ABI 1.84) with direct_objects or any A-JOC mode to
+    accept audio frames spanning 2 or 4 transmission AUs. Each push
+    still consumes at most one AU. Ordinary frames use rate_fraction=1.
+    Set presentation_index to a zero-based TOC position or presentation_id
+    to a unique signalled ID for channels, direct objects or A-JOC (ABI 1.85).
+    The default requires a single presentation. Reset preserves the selector.
+    QMF processing can delay up to three audio frames. Call finish() until
+    ooa.END or use decode() to drain all remaining blocks.
+    """
+
+    def __init__(self, library, **options):
+        config, bound = Config.make(library, **options)
+        super().__init__(library, "ac4", C.byref(config), config.epoch, Block, partial(_copy, oamd_bound=bound))
 
     def decode(self, chunks: Iterable[bytes], *, preroll: int = 0) -> Iterator[Ac4Block]:
         """Skip the first preroll audio frames since create/reset, preserving all clocks."""
-        # The base reader validates preroll and skips early transmission AUs.
+        preroll = unsigned("preroll", preroll, 64)
         # The fraction is constant within an epoch, including across splices.
-        for block in super().decode(chunks, preroll=preroll):
+        for block in super().decode(chunks):
             if block.access_unit // block.rate_fraction >= preroll:
                 yield block
+
+
+class Ac4Playback(_PcmReader[Ac4Interval]):
+    """Decode registered AC-4 presentations on one input clock (ABI 1.86).
+
+    The first ID starts selected. select() applies at the next undelivered
+    interval, including during drain. reset() keeps the choice and clears
+    every program's history. Advance a separate object renderer per ID.
+    """
+
+    def __init__(self, library, configs: Mapping[int, Mapping[str, object]], *,
+                 input_mode: str = "byte_stream", epoch: int = 0):
+        library.require("ac4_playback")
+        if not isinstance(configs, Mapping):
+            raise TypeError("configs must map presentation IDs to AC-4 reader options")
+        if not configs:
+            raise ValueError("at least one presentation ID is required")
+        entries = []
+        bound = {}
+        for identifier, options in configs.items():
+            if identifier is None:
+                raise TypeError("presentation_id must be an integer")
+            if not isinstance(options, Mapping):
+                raise TypeError("each presentation requires a mapping of AC-4 reader options")
+            if options.keys() & {"presentation_id", "presentation_index", "input_mode", "epoch"}:
+                raise ValueError("set presentation IDs as keys and input_mode and epoch on the playback session")
+            config, bound[identifier] = Config.make(library, input_mode=input_mode, epoch=epoch,
+                                                    presentation_id=identifier, **options)
+            entries.append(config)
+        self._ids = tuple(bound)
+        native = (Config * len(entries))(*entries)
+        array_view = Array(C.cast(native, P), len(native), C.sizeof(Config))
+        super().__init__(library, "ac4_playback", array_view, epoch, Interval, partial(_copy_interval, bound=bound))
+
+    def select(self, presentation_id: int) -> None:
+        """Choose a registered ID for the next interval. Earlier intervals retain their selection."""
+        status = self.library.call("ac4_playback_select", self._live(),
+                                   unsigned("presentation_id", presentation_id, 32))
+        if status != OK:
+            self._fail("ac4_playback_select", status)
+
+    def diagnostic(self) -> dict:
+        """Include the failing presentation ID for errors local to one program."""
+        report = super().diagnostic()
+        if "element" in report:
+            report["presentation_id"] = self._ids[report["element"]]
+        return report

@@ -94,6 +94,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_AJOC_CORE:
     case OOA_CAP_AC4_HFR:
     case OOA_CAP_AC4_PRESENTATION:
+    case OOA_CAP_AC4_PLAYBACK:
 #endif
 #ifdef OOA_HAVE_AC4_AJOC
     case OOA_CAP_AC4_AJOC_OBJECTS:
@@ -116,6 +117,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_MPEGH_FD_SPREAD:
     case OOA_CAP_MPEGH_FD_HOA:
     case OOA_CAP_MPEGH_FD_HOA_HIGHER:
+    case OOA_CAP_MPEGH_FD_HOA_VARIABLE:
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
     case OOA_CAP_MPEGH_FD_HOA_DIRECTIONS:
 #endif
@@ -196,7 +198,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_PRESENTATION)
+        if (q.feature > OOA_CAP_MPEGH_FD_HOA_VARIABLE)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -354,7 +356,14 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          mpegh_interaction,
                          mpegh_select,
                          ac4_point_gains,
-                         ac4_divergence_gains};
+                         ac4_divergence_gains,
+                         ac4_playback_create,
+                         ac4_playback_destroy,
+                         ac4_playback_push,
+                         ac4_playback_finish,
+                         ac4_playback_reset,
+                         ac4_playback_diagnostic,
+                         ac4_playback_select};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

@@ -6,7 +6,7 @@ from array import array
 import ctypes as C
 from dataclasses import dataclass
 from numbers import Real
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from . import F64, FEATURES, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
@@ -438,7 +438,15 @@ class MpeghReader(_PcmReader[MpeghBlock]):
         if raw_config is not None:
             data = buffer_for(raw_config)
             config.raw_config, config.raw_config_bytes = data, len(data)
-        super().__init__(library, "mpegh", feature, config, Block, _copy)
+        library.require(feature)
+        super().__init__(library, "mpegh", C.byref(config), config.epoch, Block, _copy)
+
+    def decode(self, chunks: Iterable[bytes], *, preroll: int = 0) -> Iterator[MpeghBlock]:
+        """Decode through EOF. Keep output AU numbers >= preroll on the original sample clock."""
+        preroll = unsigned("preroll", preroll, 64)
+        for block in super().decode(chunks):
+            if block.access_unit >= preroll:
+                yield block
 
     def interaction(self) -> MpeghInteraction | None:
         """Copy the MAE scene and selection, or return None while awaiting scene input."""

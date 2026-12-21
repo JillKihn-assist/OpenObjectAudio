@@ -16,7 +16,7 @@ import sys
 from typing import TYPE_CHECKING, Iterable, Iterator, Mapping
 
 if TYPE_CHECKING:
-    from .ac4 import Ac4Reader
+    from .ac4 import Ac4Playback, Ac4Reader
     from .adm import AdmTransport
     from .dts import UhdAdjustment
     from .mpegh import MpeghReader
@@ -48,7 +48,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "mpegh_fd_mae", "mpegh_fd_mae_position", "mpegh_fd_mae_downmix", "ac4_oamd_precision",
             "ac4_oamd_zones", "mpegh_fd_hoa_higher", "ac4_oamd_divergence",
             "mpegh_fd_prediction", "ac4_ajoc_group_timing", "mpegh_fd_hoa_directions", "ac4_hfr",
-            "ac4_presentation"]
+            "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -65,7 +65,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "ac4_oamd_precision": 79, "ac4_oamd_zones": 80,
                  "mpegh_fd_hoa_higher": 82, "ac4_oamd_divergence": 82,
                  "mpegh_fd_prediction": 83, "ac4_ajoc_group_timing": 83, "mpegh_fd_hoa_directions": 83,
-                 "ac4_hfr": 84, "ac4_presentation": 85}
+                 "ac4_hfr": 84, "ac4_presentation": 85, "ac4_playback": 86, "mpegh_fd_hoa_variable": 86}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -281,7 +281,11 @@ TABLE = [
     ("mpegh_reset", (I32, P, U64), 63), ("mpegh_diagnostic", (I32, P, P), 63),
     ("mpegh_interaction", (I32, P, P), 77), ("mpegh_select", (I32, P, P), 77),
     ("ac4_point_gains", (I32, U32, P, P, P, U32), 80),
-    ("ac4_divergence_gains", (I32, U32, P, P, F64, P, U32), 82)]
+    ("ac4_divergence_gains", (I32, U32, P, P, F64, P, U32), 82),
+    ("ac4_playback_create", (I32, Array, P), 86), ("ac4_playback_destroy", (None, P), 86),
+    ("ac4_playback_push", (I32, P, P, U32, P, P), 86), ("ac4_playback_finish", (I32, P, P), 86),
+    ("ac4_playback_reset", (I32, P, U64), 86), ("ac4_playback_diagnostic", (I32, P, P), 86),
+    ("ac4_playback_select", (I32, P, U32), 86)]
 
 
 class Table(C.Structure):
@@ -922,6 +926,14 @@ class Library:
                          bind_divergence=bind_divergence, hfr=hfr, presentation_index=presentation_index,
                          presentation_id=presentation_id)
 
+    def ac4_playback(self, configs: Mapping[int, Mapping[str, object]], *,
+                     input_mode: str = "byte_stream", epoch: int = 0) -> Ac4Playback:
+        """Decode AC-4 presentations together and select by ID at interval boundaries (ABI 1.86).
+        Map each explicit ID to its ac4_reader signal options. The first ID starts selected.
+        """
+        from .ac4 import Ac4Playback
+        return Ac4Playback(self, configs, input_mode=input_mode, epoch=epoch)
+
     def mpegh_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                      raw_config: bytes | bytearray | memoryview | None = None,
                      bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
@@ -1069,6 +1081,8 @@ def _decoder_diagnostic(library: Library, operation: str, handle) -> dict:
               "bit": known(d.bit_known, d.source_bit_offset), "access_unit": known(d.au_known, d.access_unit),
               "sample": known(d.sample_known, d.sample),
               "message": d.message.decode(errors="replace") if d.message else None}
+    if d.element_known:
+        result["element"] = d.element_index
     if d.backend_known:
         result["backend"] = {"stage": d.backend_stage, "status": d.backend_status, "detail": d.backend_detail}
     return result

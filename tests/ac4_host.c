@@ -1276,6 +1276,55 @@ static void high_rate(ooa_ac4_config config, unsigned asf) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 86
+static void switching(ooa_ac4_config base, const uint8_t* bytes, uint32_t size) {
+    CHECK(api.written_size >= END_FIELD(ooa_api_v1, ac4_playback_select) && api.ac4_playback_select);
+    base.required_flags = OOA_AC4_PRESENTATION_ID;
+    base.presentation = 0;
+    /* The two configs use different prefix lengths with the same extended stride. */
+    struct Entry { ooa_ac4_config cfg; uint64_t future; } entries[] = {{base, 0}, {base, 0}};
+    entries[0].cfg.struct_size = sizeof(struct Entry);
+    ooa_array input = {entries, 2, sizeof(struct Entry)};
+    ooa_ac4_playback* player = (ooa_ac4_playback*)(uintptr_t)1;
+    CHECK(api.ac4_playback_create(input, &player) == OOA_INVALID_ARGUMENT && !player);
+    entries[1].cfg.presentation = 7;
+    entries[1].cfg.epoch++;
+    CHECK(api.ac4_playback_create(input, &player) == OOA_INVALID_ARGUMENT && !player);
+    entries[1].cfg.epoch--;
+    entries[1].cfg.input_mode = OOA_ACCESS_UNIT;
+    CHECK(api.ac4_playback_create(input, &player) == OOA_INVALID_ARGUMENT && !player);
+    entries[1].cfg.input_mode = OOA_BYTE_STREAM;
+    entries[1].cfg.struct_size--;
+    CHECK(api.ac4_playback_create(input, &player) == OOA_ABI_MISMATCH && !player);
+    entries[1].cfg.struct_size++;
+    CHECK(api.ac4_playback_create(input, &player) == OOA_OK && player);
+
+    uint32_t used = 99;
+    ooa_ac4_interval interval = {.struct_size = END_FIELD(ooa_ac4_interval, blocks) - 1};
+    CHECK(api.ac4_playback_push(player, bytes, size, &used, &interval) == OOA_ABI_MISMATCH && !used);
+    CHECK(api.ac4_playback_finish(player, &interval) == OOA_ABI_MISMATCH);
+    interval.struct_size++;
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(api.ac4_playback_push(player, bytes, 1, &used, &interval) == OOA_NEED_INPUT && used == 1);
+        CHECK(api.ac4_playback_push(player, bytes + 1, size - 1, &used, &interval) == OOA_OK && used == size - 1);
+        CHECK(interval.written_size == interval.struct_size && interval.blocks.count == 2);
+        CHECK(interval.selected_id == (i ? 7u : 0u) && interval.frames == 2048 &&
+              !interval.start_sample && interval.sample_rate == 44100);
+        CHECK(api.ac4_playback_select(player, 5) == OOA_NOT_FOUND);
+        CHECK(api.ac4_playback_select(player, 7) == OOA_OK);
+        const ooa_ac4_block* a = interval.blocks.data;
+        const ooa_ac4_block* b = (const ooa_ac4_block*)((const uint8_t*)a + interval.blocks.stride);
+        CHECK(a->epoch == epoch + i && b->epoch == a->epoch && a->frames == b->frames);
+        CHECK(a->presentation_id == 0 && b->presentation_id == 7 && a->pcm != b->pcm);
+        CHECK(fabs(a->pcm[2047] - 0.093990475926) < 2e-8 && b->pcm[2047] == -a->pcm[2047]);
+        CHECK(api.ac4_playback_finish(player, &interval) == OOA_END);
+        CHECK(api.ac4_playback_select(player, 0) == OOA_INVALID_STATE);
+        if (!i) CHECK(api.ac4_playback_reset(player, epoch + 1) == OOA_OK);
+    }
+    api.ac4_playback_destroy(player);
+}
+#endif
+
 #if OOA_ABI_MINOR >= 85
 _Static_assert(OOA_CAP_AC4_PRESENTATION == 53 && OOA_AC4_PRESENTATION_INDEX == 65536u &&
                OOA_AC4_PRESENTATION_ID == 131072u, "ABI 1.85 presentation identifiers");
@@ -1312,6 +1361,9 @@ static void presentations(ooa_ac4_config config, unsigned asf) {
         0xc2, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x0c, 0x28, 0x83, 0xc4, 0x09, 0xc2,
         0x00, 0xc0, 0x01, 0x00
     };
+#if OOA_ABI_MINOR >= 86
+    if (api.abi_minor >= 86) switching(config, pair, sizeof(pair));
+#endif
     const uint32_t minimum = END_FIELD(ooa_ac4_block, presentation_id_present);
     ooa_ac4_block b;
     for (unsigned i = 0; i < 2; ++i) {

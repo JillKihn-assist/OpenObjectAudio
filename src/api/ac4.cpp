@@ -3,6 +3,7 @@
 
 #include <bit>
 #include <cmath>
+#include <deque>
 
 #ifdef OOA_HAVE_AC4_ASF
 #include "../ac4/asf_decoder.hpp"
@@ -43,6 +44,36 @@ struct ooa_ac4_reader {
         decoder.set_bind_divergence((c.required_flags & OOA_AC4_BIND_DIVERGENCE) != 0);
 #endif
     }
+};
+
+struct ooa_ac4_playback {
+#ifdef OOA_HAVE_AC4_ASF
+    // Moving the reader's vectors keeps the addresses in the block valid.
+    // A program may run ahead while another is assembling fragments or
+    // priming its filter bank. Only the previous interval stays borrowed.
+    struct Ready {
+        ooa_ac4_block block;
+        std::vector<float> pcm;
+        std::vector<ooa_ac4_object_update> updates;
+        std::vector<ooa_ac4_zone> zones;
+        std::vector<double> divergence;
+    };
+    struct Program {
+        std::unique_ptr<ooa_ac4_reader> reader;
+        std::deque<Ready> ready;
+        unsigned borrowed{};
+
+        void save(ooa_ac4_block block) {
+            ready.push_back({block, std::move(reader->samples), std::move(reader->updates),
+                             std::move(reader->zones), std::move(reader->divergence)});
+        }
+    };
+    std::vector<Program> programs;
+    std::vector<ooa_ac4_block> views;
+    uint32_t selected{};
+    bool draining{}, ended{};
+#endif
+    ooa_diagnostic diagnostic{};
 };
 
 namespace host {
@@ -179,7 +210,8 @@ ooa_status deliver_pending(ooa_ac4_reader& r, ooa_ac4_block* out) {
     return status;
 }
 
-ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& used, ooa_ac4_block* out) {
+template<class Consume>
+ooa_status transmission(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& used, Consume consume) {
     if (r.config.input_mode == OOA_ACCESS_UNIT && bytes.size() > 0xffffff)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "AC-4 sample exceeds 24-bit frame length");
     const auto info = inspect(r, bytes, used);
@@ -191,6 +223,13 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     if (info.consumed_bytes > UINT64_MAX - r.offset)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "AC-4 byte clock overflow");
     const auto au = r.partial.empty() ? bytes.first(info.consumed_bytes) : std::span<const uint8_t>(r.partial);
+    const auto status = consume(info, au);
+    r.partial.clear();
+    return status;
+}
+
+ooa_status decode_frame(ooa_ac4_reader& r, const Ac4Inspection& info, std::span<const uint8_t> au,
+                        ooa_ac4_block* out) {
     const auto flags = r.config.required_flags;
     const auto selector = [&](unsigned flag) -> std::optional<unsigned> {
         if (flags & flag) return r.config.presentation;
@@ -224,7 +263,6 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
 
     ++r.units;
     r.offset += info.consumed_bytes;
-    r.partial.clear();
     block.source_bytes += static_cast<uint32_t>(info.consumed_bytes);
     if (r.decoder.assembling()) return OOA_NEED_INPUT;
     block.rate_fraction = r.decoder.rate_fraction();
@@ -242,6 +280,11 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     // audible block, including during a splice or a multi-block drain.
     r.pending.push_back({block, std::move(result.updates)});
     return r.samples.empty() ? OOA_NEED_INPUT : deliver_pending(r, out);
+}
+
+ooa_status overflow(ooa_ac4_reader& r, const ac4::PcmOverflow& error) {
+    return fail(r, OOA_CORRUPT, OOA_STAGE_BASE, error.message,
+                error.origin == ac4::PcmOverflow::filter ? &r.pending[error.preceding].block : &r.source);
 }
 #endif
 
@@ -270,7 +313,9 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     uint32_t used = 0;
     const auto status = guarded([&]() -> ooa_status {
         try {
-            if (consumed) return next(r, bytes, used, out);
+            if (consumed) return transmission(r, bytes, used, [&](const auto& info, auto au) {
+                return decode_frame(r, info, au, out);
+            });
             if (!r.partial.empty()) return fail(r, OOA_TRUNCATED, OOA_STAGE_FRAMING, "truncated AC-4 sync frame");
             if (r.decoder.assembling())
                 return fail(r, OOA_TRUNCATED, OOA_STAGE_FRAMING, "truncated AC-4 audio fragment sequence", &r.source);
@@ -279,8 +324,7 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
             r.samples = r.decoder.finish();
             return deliver_pending(r, out);
         } catch (const ac4::PcmOverflow& error) {
-            return fail(r, OOA_CORRUPT, OOA_STAGE_BASE, error.message,
-                        error.origin == ac4::PcmOverflow::filter ? &r.pending[error.preceding].block : &r.source);
+            return overflow(r, error);
         }
     });
     if (status < OOA_OK && r.diagnostic.status == OOA_OK)
@@ -438,5 +482,218 @@ ooa_status OOA_CALL ac4_reset(ooa_ac4_reader* reader, uint64_t epoch) noexcept {
 ooa_status OOA_CALL ac4_diagnostic(const ooa_ac4_reader* reader, ooa_diagnostic* out) noexcept {
     if (!reader) return OOA_INVALID_ARGUMENT;
     return output(out, reader->diagnostic);
+}
+#ifdef OOA_HAVE_AC4_ASF
+namespace {
+using Playback = ooa_ac4_playback;
+
+ooa_status program_error(Playback& p, const Playback::Program& program) {
+    p.diagnostic = program.reader->diagnostic;
+    p.diagnostic.element_known = 1;
+    p.diagnostic.element_index = &program - p.programs.data();
+    return p.diagnostic.status;
+}
+
+// Rate fractions are powers of two and fixed for the lifetime of each
+// decoder. The slowest frame defines the next common cut, regardless of
+// how many input frames each QMF or resampler needs to produce it.
+ooa_status interval(Playback& p, ooa_ac4_interval* out) {
+    unsigned span = 1;
+    for (const auto& program : p.programs) {
+        if (program.ready.empty()) return OOA_NEED_INPUT;
+        span = std::max(span, program.ready.front().block.rate_fraction);
+    }
+    const auto& first = p.programs.front().ready.front().block;
+    ooa_ac4_interval result{};
+    result.selected_id = p.selected;
+    result.start_sample = first.start_sample;
+    result.sample_rate = first.sample_rate;
+    for (const auto& program : p.programs) {
+        const auto& frames = program.ready;
+        const auto count = span / frames.front().block.rate_fraction;
+        if (frames.size() < count) return OOA_NEED_INPUT;
+        const auto& last = frames[count - 1].block;
+        const auto samples = last.start_sample + last.frames - frames.front().block.start_sample;
+        if (frames.front().block.start_sample != result.start_sample ||
+            (result.frames && result.frames != samples)) {
+            fail(*program.reader, OOA_CORRUPT, OOA_STAGE_TIMELINE,
+                 "AC-4 presentations disagree on sample interval", &last);
+            return program_error(p, program);
+        }
+        result.frames = static_cast<uint32_t>(samples);
+    }
+    p.views.clear();
+    for (auto& program : p.programs) {
+        program.borrowed = span / program.ready.front().block.rate_fraction;
+        for (unsigned i = 0; i < program.borrowed; ++i)
+            p.views.push_back(program.ready[i].block);
+    }
+    result.blocks = array(p.views);
+    return output(out, result);
+}
+
+ooa_status advance_playback(Playback* p, std::span<const uint8_t> bytes, uint32_t* consumed,
+                            ooa_ac4_interval* out) noexcept {
+    if (!p || !out) return OOA_INVALID_ARGUMENT;
+    if (out->struct_size < OOA_END_FIELD(ooa_ac4_interval, blocks)) return OOA_ABI_MISMATCH;
+    if (p->diagnostic.status != OOA_OK) return p->diagnostic.status;
+    if (consumed && p->draining) return OOA_INVALID_STATE;
+    if (p->ended) return OOA_END;
+    auto& first = *p->programs.front().reader;
+    uint32_t used{};
+    const auto status = guarded([&]() -> ooa_status {
+        for (auto& program : p->programs) {
+            for (unsigned i = 0; i < program.borrowed; ++i) program.ready.pop_front();
+            program.borrowed = 0;
+        }
+        if (consumed) {
+            // One framing buffer and one TOC parse for every transmission.
+            return transmission(first, bytes, used, [&](const Ac4Inspection& info, auto au) -> ooa_status {
+                for (auto& program : p->programs) {
+                    auto& r = *program.reader;
+                    ooa_ac4_block block{};
+                    block.struct_size = sizeof(block);
+                    try {
+                        const auto s = decode_frame(r, info, au, &block);
+                        if (s < OOA_OK) return program_error(*p, program);
+                        if (s == OOA_OK) program.save(block);
+                    } catch (const ac4::PcmOverflow& e) {
+                        overflow(r, e);
+                        return program_error(*p, program);
+                    }
+                }
+                return interval(*p, out);
+            });
+        }
+        if (!p->draining) {
+            p->draining = true;
+            for (auto& program : p->programs) {
+                for (;;) {
+                    ooa_ac4_block block{};
+                    block.struct_size = sizeof(block);
+                    const auto s = ac4_finish(program.reader.get(), &block);
+                    if (s == OOA_END) break;
+                    if (s != OOA_OK) {
+                        // The partial transmission belongs to every presentation.
+                        if (!first.partial.empty()) return s;
+                        return program_error(*p, program);
+                    }
+                    program.save(block);
+                }
+            }
+        }
+        const auto s = interval(*p, out);
+        if (s != OOA_NEED_INPUT) return s;
+        // Each decoder has accepted the same AU count and checked its
+        // own final fragment. All complete intervals have been returned.
+        p->ended = true;
+        return OOA_END;
+    });
+    if (status < OOA_OK && p->diagnostic.status == OOA_OK) {
+        if (first.diagnostic.status == OOA_OK)
+            fail(first, status, OOA_STAGE_HOST_DELIVERY, "AC-4 playback worker failure");
+        p->diagnostic = first.diagnostic;
+    }
+    if (consumed && status >= OOA_OK) *consumed = used;
+    return status;
+}
+} // namespace
+#endif
+
+ooa_status OOA_CALL ac4_playback_create(ooa_array configs, ooa_ac4_playback** out) noexcept {
+    if (!out) return OOA_INVALID_ARGUMENT;
+    *out = nullptr;
+#ifdef OOA_HAVE_AC4_ASF
+    if (!configs.count) return OOA_INVALID_ARGUMENT;
+    return guarded([&]() -> ooa_status {
+        auto p = std::make_unique<Playback>();
+        const auto status = each<ooa_ac4_config>(configs, OOA_END_FIELD(ooa_ac4_config, presentation),
+                                                [&](const ooa_ac4_config& c) -> ooa_status {
+            if (!(c.required_flags & OOA_AC4_PRESENTATION_ID)) return OOA_INVALID_ARGUMENT;
+            if (!p->programs.empty()) {
+                const auto& first = p->programs.front().reader->config;
+                if (c.epoch != first.epoch || c.input_mode != first.input_mode) return OOA_INVALID_ARGUMENT;
+                for (const auto& program : p->programs)
+                    if (program.reader->config.presentation == c.presentation) return OOA_INVALID_ARGUMENT;
+            }
+            ooa_ac4_reader* reader{};
+            const auto s = ac4_create(&c, &reader);
+            if (s != OOA_OK) return s;
+            p->programs.push_back({std::unique_ptr<ooa_ac4_reader>(reader), {}});
+            return OOA_OK;
+        });
+        if (status != OOA_OK) return status;
+        p->selected = p->programs.front().reader->config.presentation;
+        *out = p.release();
+        return OOA_OK;
+    });
+#else
+    (void)configs;
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+void OOA_CALL ac4_playback_destroy(ooa_ac4_playback* p) noexcept { delete p; }
+
+ooa_status OOA_CALL ac4_playback_push(ooa_ac4_playback* p, const uint8_t* bytes, uint32_t count,
+                                     uint32_t* consumed, ooa_ac4_interval* out) noexcept {
+    if (!consumed) return OOA_INVALID_ARGUMENT;
+    *consumed = 0;
+    if (!p || (count && !bytes)) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_AC4_ASF
+    if (!count && p->programs.front().reader->config.input_mode == OOA_ACCESS_UNIT) return OOA_INVALID_ARGUMENT;
+    return advance_playback(p, {bytes, count}, consumed, out);
+#else
+    (void)out;
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL ac4_playback_finish(ooa_ac4_playback* p, ooa_ac4_interval* out) noexcept {
+#ifdef OOA_HAVE_AC4_ASF
+    return advance_playback(p, {}, nullptr, out);
+#else
+    (void)out;
+    return p ? OOA_UNSUPPORTED : OOA_INVALID_ARGUMENT;
+#endif
+}
+
+ooa_status OOA_CALL ac4_playback_reset(ooa_ac4_playback* p, uint64_t epoch) noexcept {
+    if (!p) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_AC4_ASF
+    for (auto& program : p->programs) {
+        ac4_reset(program.reader.get(), epoch);
+        program.ready.clear();
+        program.borrowed = 0;
+    }
+    p->views.clear();
+    p->diagnostic = {};
+    p->draining = p->ended = false;
+    return OOA_OK;
+#else
+    (void)epoch;
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL ac4_playback_diagnostic(const ooa_ac4_playback* p, ooa_diagnostic* out) noexcept {
+    if (!p) return OOA_INVALID_ARGUMENT;
+    return output(out, p->diagnostic);
+}
+
+ooa_status OOA_CALL ac4_playback_select(ooa_ac4_playback* p, uint32_t id) noexcept {
+    if (!p) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_AC4_ASF
+    if (p->ended || p->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
+    for (const auto& program : p->programs)
+        if (program.reader->config.presentation == id) {
+            p->selected = id;
+            return OOA_OK;
+        }
+    return OOA_NOT_FOUND;
+#else
+    (void)id;
+    return OOA_UNSUPPORTED;
+#endif
 }
 } // namespace host
