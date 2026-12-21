@@ -503,7 +503,7 @@ with zipfile.ZipFile(source) as data:
                     self.assertIn("-DOOA_EXPECT_MPEGH_FD=" + ("ON" if "mpegh_fd" in features else "OFF"), consumer)
                     self.assertEqual(report["features"], [*features, "ac4_asf", "ac4_asf_multichannel",
                                                           "ac4_asf_seven_channels", "ac4_direct_objects", "ac4_oamd",
-                                                          "ac4_ajoc_core"])
+                                                          "ac4_ajoc_core", "ac4_oamd_precision"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -1394,9 +1394,13 @@ class PackageTests(unittest.TestCase):
         sdk_package.check_ac4_asf({**metadata, "features": core, "abi": abi68}, {})
         abi72 = {"major": 1, "minor": 72}
         sdk_package.check_ac4_asf({**metadata, "features": core, "abi": abi72}, {})
+        abi79 = {"major": 1, "minor": 79}
+        precise = [*core, "ac4_oamd_precision"]
+        sdk_package.check_ac4_asf({**metadata, "features": precise, "abi": abi79}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
                         {"abi": abi62}, {"features": surround},
                         {"abi": abi64, "features": objects[:-1]}, {"abi": abi63, "features": objects},
+                        {"abi": abi72, "features": precise}, {"abi": abi79, "features": core},
                         {"abi": abi64, "features": [*seven, "ac4_oamd"]},
                         {"abi": abi65, "features": objects}, {"abi": abi64, "features": core},
                         {"abi": abi65, "features": [*core, "ac4_ajoc_objects"]},
@@ -1761,6 +1765,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["ac4_ajoc_adaptive"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive_core"])
         self.assertFalse(local["features"]["ac4_direct_qmf"])
+        self.assertFalse(local["features"]["ac4_oamd_precision"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])

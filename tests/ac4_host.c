@@ -835,6 +835,39 @@ static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     }
 }
 
+#if OOA_ABI_MINOR >= 79
+static void refined_position(ooa_ac4_config config, unsigned enabled) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_OAMD_PRECISION};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 79) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags = OOA_AC4_BIND_OAMD;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) return;
+
+    /* tests/ac4_precision.py: the standard point (10,14,6) has signed
+       refinements (+2,-1,+1) in fifths of its horizontal/vertical grids. */
+    static const uint8_t frame[] = {
+        0xac, 0x40, 0x00, 0x22, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x56, 0x8c, 0x66,
+        0x00, 0xc0, 0x48, 0x09, 0x64, 0x04, 0x00, 0xce, 0x72, 0x02, 0x94, 0x75, 0xb8,
+        0xbd, 0x80, 0x00, 0x00, 0x0a, 0x21, 0x08, 0x5d, 0x70, 0x00, 0x00, 0x20
+    };
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    ooa_ac4_block b = {.struct_size = END_FIELD(ooa_ac4_block, object_updates)};
+    push(reader, frame, sizeof(frame), &b, OOA_OK, sizeof(frame));
+    CHECK(b.frames == 2048 && b.channels == 1 && b.object_update_count == 1 && b.object_updates);
+    const ooa_ac4_object_update* u = b.object_updates;
+    CHECK(u->signal_index == 0 && u->sample_offset == 7 && u->ramp_samples == 512);
+    CHECK(fabs(u->x - 52./310) < 1e-14 && fabs(u->y - 69./310) < 1e-14 && fabs(u->z - 31./75) < 1e-14);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -863,6 +896,9 @@ int main(int argc, char** argv) {
             create(config, OOA_UNSUPPORTED);
         }
     }
+#if OOA_ABI_MINOR >= 79
+    refined_position(config, enabled);
+#endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;
     multichannel(config);

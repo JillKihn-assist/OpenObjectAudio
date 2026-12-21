@@ -111,6 +111,14 @@ MPEGH_FD_MIN_MINOR = {
     "mpegh_fd_mae_downmix": 78,
 }
 MPEGH_FD_FEATURES = tuple(MPEGH_FD_MIN_MINOR)
+AC4_ASF_EXTENSIONS = {
+    "ac4_asf_multichannel": 62,
+    "ac4_asf_seven_channels": 63,
+    "ac4_direct_objects": 64,
+    "ac4_oamd": 64,
+    "ac4_ajoc_core": 65,
+    "ac4_oamd_precision": 79,
+}
 AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_wet": 66,
     "ac4_ajoc_rates": 68,
@@ -823,8 +831,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     build_type = "Debug" if args.variant == "sanitize" else "Release"
     features = list(CONFIG_FEATURES[args.config])
     if args.with_ac4_asf or args.with_ac4_ajoc:
-        features.extend(("ac4_asf", "ac4_asf_multichannel", "ac4_asf_seven_channels",
-                         "ac4_direct_objects", "ac4_oamd", "ac4_ajoc_core"))
+        features.extend(("ac4_asf", *AC4_ASF_EXTENSIONS))
     if args.with_ac4_ajoc:
         features.extend(("ac4_ajoc_objects", *AC4_AJOC_EXTENSIONS))
     joc_signal = "joc" in features

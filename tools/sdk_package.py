@@ -112,8 +112,7 @@ def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
     enabled = "ac4_asf" in metadata["features"]
     abi = metadata["abi"]
     version = abi["major"], abi["minor"]
-    for feature, minor in (("ac4_asf_multichannel", 62), ("ac4_asf_seven_channels", 63),
-                           ("ac4_direct_objects", 64), ("ac4_oamd", 64), ("ac4_ajoc_core", 65)):
+    for feature, minor in build_sdk.AC4_ASF_EXTENSIONS.items():
         if (feature in metadata["features"]) != (enabled and version >= (1, minor)):
             raise BuildError(f"{feature} capability disagrees with ASF reader or ABI")
     ajoc = "ac4_ajoc_objects" in metadata["features"]

@@ -88,6 +88,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_ASF_SEVEN_CHANNELS:
     case OOA_CAP_AC4_DIRECT_OBJECTS:
     case OOA_CAP_AC4_OAMD:
+    case OOA_CAP_AC4_OAMD_PRECISION:
     case OOA_CAP_AC4_AJOC_CORE:
 #endif
 #ifdef OOA_HAVE_AC4_AJOC
@@ -185,7 +186,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_MPEGH_FD_MAE_DOWNMIX)
+        if (q.feature > OOA_CAP_AC4_OAMD_PRECISION)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

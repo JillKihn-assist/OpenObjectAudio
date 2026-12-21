@@ -30,7 +30,8 @@ class Availability(unittest.TestCase):
                                         ('ac4_ajoc_rates', None, 68),
                                         ('ac4_ajoc_adaptive', dict(ajoc='adaptive'), 72),
                                         ('ac4_ajoc_adaptive_core', dict(ajoc='adaptive_core'), 73),
-                                        ('ac4_direct_qmf', dict(direct_objects=True, direct_qmf=True), 75)):
+                                        ('ac4_direct_qmf', dict(direct_objects=True, direct_qmf=True), 75),
+                                        ('ac4_oamd_precision', None, 79)):
             if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
                 continue
             backend = args.objects if feature in object_features else not args.disabled
@@ -39,7 +40,7 @@ class Availability(unittest.TestCase):
             self.assertEqual(report[feature], enabled)
             if not enabled:
                 with self.assertRaises(ooa.CapabilityError) as missing:
-                    if options is None:  # Optional extension of both object modes.
+                    if options is None:  # Bitstream-driven extensions.
                         library.require(feature)
                     else:
                         library.ac4_reader(**options)

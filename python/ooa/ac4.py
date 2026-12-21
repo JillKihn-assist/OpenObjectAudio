@@ -136,6 +136,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     signals in matrix input order (ABI 1.73).
     With direct_objects=True, add direct_qmf=True for the same QMF clock
     as A-JOC, with or without separate OAMD (ABI 1.75).
+    With ac4_oamd_precision (ABI 1.79), fine positions are applied
+    automatically to bound OAMD coordinates, in the same room units.
     QMF processing can delay up to three AUs. Call finish() until
     ooa.END or use decode() to drain all remaining blocks.
     """

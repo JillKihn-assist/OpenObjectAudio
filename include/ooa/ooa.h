@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 78u
+#define OOA_ABI_MINOR 79u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -244,7 +244,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_MPEGH_FD_OBJECTS, OOA_CAP_AC4_AJOC_ADAPTIVE, OOA_CAP_AC4_AJOC_ADAPTIVE_CORE,
        OOA_CAP_MPEGH_FD_SPREAD, OOA_CAP_AC4_DIRECT_QMF,
        OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS, OOA_CAP_MPEGH_FD_MAE,
-       OOA_CAP_MPEGH_FD_MAE_POSITION, OOA_CAP_MPEGH_FD_MAE_DOWNMIX };
+       OOA_CAP_MPEGH_FD_MAE_POSITION, OOA_CAP_MPEGH_FD_MAE_DOWNMIX,
+       OOA_CAP_AC4_OAMD_PRECISION };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1695,7 +1696,10 @@ enum {
        a block through channel_mode. Object signals are not a speaker bed. */
     OOA_AC4_DIRECT_OBJECTS = 8u,
     /* Query OOA_CAP_AC4_OAMD. Combine only with DIRECT_OBJECTS and
-       supply a block through object_updates. */
+       supply a block through object_updates. ABI 1.79: query
+       OOA_CAP_AC4_OAMD_PRECISION with zero flags for per-object
+       fifth-step position refinement. All supported OAMD paths use it
+       automatically and retain the existing normalized coordinates. */
     OOA_AC4_BIND_OAMD = 16u,
     /* ABI 1.65. The A-JOC output modes are mutually exclusive. Query the
        corresponding OOA_CAP_AC4_AJOC_* feature with zero flags.
