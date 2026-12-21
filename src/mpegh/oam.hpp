@@ -17,6 +17,9 @@ struct ObjectPoint {
     double azimuth, elevation, radius, gain;
     ObjectSpread spread{};
 };
+struct PositionOffset {
+    float azimuth{}, elevation{}, distance_factor{1};
+};
 struct ObjectRamp {
     unsigned signal, begin, end;
     ObjectPoint first, last;
@@ -38,6 +41,9 @@ public:
     // updates until all audio elements and AU padding have been read.
     [[nodiscard]] unsigned default_bytes() const noexcept { return default_bytes_; }
     void decode(BitReader, bool independent);
+    // Apply offsets after decoding. Predictors remain in the authored
+    // coordinate system and interpolation begins at the last adjusted target.
+    void position(std::span<const PositionOffset> offsets);
     void reset() noexcept;
 
 private:
@@ -52,6 +58,7 @@ private:
     bool uniform_spread_{}, allow_spread_{};
     Predictor history_;
     std::vector<ObjectRamp> ramps_;
+    std::vector<ObjectPoint> targets_;
 };
 
 } // namespace ooa::mpegh

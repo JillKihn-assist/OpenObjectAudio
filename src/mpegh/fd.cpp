@@ -156,7 +156,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     layout_ = has_bed ? layout.cicp.value_or(0) : 0;
     profile_level_ = c.profile_level;
     if (mae_ && event.scene) {
-        if (auto error = interaction_.emplace().configure(profile_level_, channels(), *event.scene); !error.empty())
+        if (auto error = interaction_.emplace().configure(profile_level_, channels(),
+                static_cast<unsigned>(speakers_.size()), *event.scene, *mae_); !error.empty())
             return error;
     }
     samples_.resize(1024 * channels());
@@ -203,8 +204,8 @@ FdResult FdDecoder::accept(const MhasPacket& packet, const MpeghEvent& event) {
             if (!std::ranges::equal(packet.payload, scene_bytes_))
                 return {"unsupported MPEG-H interaction scene change"};
         } else {
-            if (const auto error = interaction_.emplace().configure(profile_level_, channels(), *event.scene);
-                !error.empty()) return {error};
+            if (const auto error = interaction_.emplace().configure(profile_level_, channels(),
+                    static_cast<unsigned>(speakers_.size()), *event.scene, *mae_); !error.empty()) return {error};
             scene_bytes_.assign(packet.payload.begin(), packet.payload.end());
         }
         awaiting_scene_ = false;
@@ -225,6 +226,12 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
         return {"unsupported dependent MPEG-H entry point"};
     auto* metadata = oam_ ? &*oam_ : nullptr;
     auto* hoa = hoa_ ? &*hoa_ : nullptr;
+    const auto decode_au = [&](BitReader bits, bool independent) {
+        const auto error = core_->decode(bits, samples_, independent, metadata, hoa);
+        if (error.empty() && interaction_ && !interaction_->offsets().empty())
+            metadata->position(interaction_->offsets());
+        return error;
+    };
     if (event.preroll) {
         const auto& pre = *event.preroll;
         if (pre.apply_crossfade || pre.frames.size() != 1)
@@ -248,12 +255,12 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
             const auto& au = pre.frames.front();
             auto prior = *BitReader::from_range({bytes, au.bit_offset, au.bytes * 8});
             (void)prior.skip(2); // independent, without nested preroll
-            if (auto err = core_->decode(prior, samples_, true, metadata, hoa); !err.empty()) return {err};
+            if (auto err = decode_au(prior, true); !err.empty()) return {err};
         }
     }
     BitReader current(bytes);
     (void)current.skip(event.audio_bit_offset);
-    if (auto err = core_->decode(current, samples_, event.independent, metadata, hoa); !err.empty()) return {err};
+    if (auto err = decode_au(current, event.independent); !err.empty()) return {err};
     // User gains affect the next complete outer AU, never the spectral
     // overlap or object history carried into subsequent selections.
     if (interaction_) interaction_->apply(samples_);

@@ -1471,7 +1471,8 @@ const char* mpegh_speaker(SpeakerRole role) {
 }
 
 void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* output,
-                  mpegh::FdDecoder::Mode mode, bool mae, std::uint64_t preroll, bool movie_time, std::ostream& summary) {
+                  mpegh::FdDecoder::Mode mode, std::optional<mpegh::InteractionOptions> mae,
+                  std::uint64_t preroll, bool movie_time, std::ostream& summary) {
     mpegh::FdDecoder decoder(mode, mae);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
@@ -1552,6 +1553,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     if (mae) {
         if (!decoder.interaction()) throw std::runtime_error("missing MPEG-H interaction scene");
         const auto preset = decoder.interaction()->preset_id();
+        if (mae->downmix_id) summary << R"(,"mae_downmix_id":)" << *mae->downmix_id;
         summary << R"(,"mae_preset_id":)" << (preset ? std::to_string(*preset) : "null");
     }
     if (mode == mpegh::FdDecoder::Mode::hoa)
@@ -1923,10 +1925,11 @@ constexpr const char* usage =
 #endif
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D.\n"
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
+    "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
 #endif
     "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
@@ -2059,6 +2062,7 @@ int main(int argc, char** argv) {
 #endif
     const bool decoding = fd || asf || (action == "decode" && (dca || native_core || express || ace || format == "dts-xll"));
     std::optional<std::uint64_t> preroll;
+    std::optional<unsigned> downmix_id;
     std::optional<bool> movie_time;
     const bool pack_uhd = packing && format == "dts-uhd";
     const bool pack_core = packing && format == "dts-compatible";
@@ -2071,7 +2075,7 @@ int main(int argc, char** argv) {
     std::optional<DtsUhdBedOrder> bed_order;
     const int first_option = inspecting ? 4 : 5;
     const auto is_option = [](std::string_view arg) {
-        return arg == "--timeline" || arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--mix-drc" ||
+        return arg == "--timeline" || arg == "--downmix-id" || arg == "--preroll" || arg == "--coded-stream" || arg == "--presentation" || arg == "--mix-drc" ||
                arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
@@ -2207,6 +2211,12 @@ int main(int argc, char** argv) {
             std::cerr << "expected a zero-based stream index\n";
             return 2;
         }
+        if (fd && (format == "mpegh-mae" || format == "mpegh-oam-mae") && !downmix_id &&
+            std::string_view(argv[i]) == "--downmix-id") {
+            if (parse_count(argv[i + 1], downmix_id) && *downmix_id < 128) continue;
+            std::cerr << "expected an MPEG-H downmix ID in 0..127\n";
+            return 2;
+        }
         if (decoding && !preroll && std::string_view(argv[i]) == "--preroll") {
             if (parse_count(argv[i + 1], preroll)) continue;
             std::cerr << "expected a non-negative preroll access unit count\n";
@@ -2247,7 +2257,8 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_MPEGH_FD
         } else if (fd) {
             using Mode = mpegh::FdDecoder::Mode;
-            const bool mae = format == "mpegh-mae" || format == "mpegh-oam-mae";
+            std::optional<mpegh::InteractionOptions> mae;
+            if (format == "mpegh-mae" || format == "mpegh-oam-mae") mae.emplace().downmix_id = downmix_id;
             const auto mode = format == "mpegh-hoa" ? Mode::hoa
                             : format == "mpegh-oam-spread" ? Mode::spread
                             : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;

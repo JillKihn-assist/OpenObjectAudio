@@ -23,8 +23,8 @@ struct FdResult {
 class FdDecoder {
 public:
     enum class Mode { stereo, bed, objects, spread, hoa };
-    explicit FdDecoder(Mode mode, bool mae = false) : mode_(mode), mae_(mae) {}
-    [[nodiscard]] bool interactive() const noexcept { return mae_; }
+    explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {}) : mode_(mode), mae_(mae) {}
+    [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
     [[nodiscard]] unsigned object_count() const noexcept { return oam_ ? oam_->count() : 0; }
@@ -52,7 +52,8 @@ private:
     FdResult frame(Bytes bytes, const MpeghEvent&);
     MpeghStream stream_;
     Mode mode_;
-    bool mae_, awaiting_scene_{};
+    std::optional<InteractionOptions> mae_;
+    bool awaiting_scene_{};
     unsigned profile_level_{};
     std::optional<Interaction> interaction_;
     std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.

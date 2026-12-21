@@ -52,9 +52,21 @@ Error check_scene(unsigned profile_level, unsigned signals, const MpeghScene& sc
     return {};
 }
 
+float distance_factor(unsigned code) {
+    return std::max(0.00025f, std::ldexp(1.f, static_cast<int>(code) - 12));
+}
+
+PositionOffset preset_offset(unsigned code) {
+    // The OOA playback profile follows the MPEG-H decoder's 128/32
+    // neutral offsets. Inspection keeps all 18 bits unchanged.
+    return {std::clamp((static_cast<int>(code >> 10) - 128) * 1.5f, -180.f, 180.f),
+            std::clamp((static_cast<int>((code >> 4) & 63) - 32) * 3.f, -90.f, 90.f),
+            distance_factor(code & 15)};
+}
+
 Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
               std::span<const MpeghCondition> conditions, std::span<const InteractionControl> controls,
-              std::size_t& matched, InteractionState& state) {
+              unsigned first_object, std::size_t& matched, InteractionState& state) {
     unsigned selected = sw ? sw->default_group : group.id;
     bool enabled = sw ? sw->default_on : group.default_on;
     state.allow_on_off = sw ? sw->allow_on_off : group.allow_on_off;
@@ -67,6 +79,19 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
         state.max_gain_db = static_cast<float>(group.gain_limits & 31u);
     }
 
+    const bool movable = group.allow_position &&
+        std::ranges::all_of(group.members, [=](unsigned id) { return id >= first_object; });
+    if (movable) {
+        const unsigned q = group.position_limits;
+        state.allow_position = true;
+        state.minimum = {std::max(-180.f, -1.5f * (q >> 25)), std::max(-90.f, -3.f * ((q >> 13) & 31)),
+                         distance_factor((q >> 4) & 15)};
+        state.maximum = {std::min(180.f, 1.5f * ((q >> 18) & 127)), std::min(90.f, 3.f * ((q >> 8) & 31)),
+                         distance_factor(q & 15)};
+        if (state.minimum.distance_factor > state.maximum.distance_factor)
+            return "invalid MPEG-H interaction distance limits";
+    }
+    std::optional<unsigned> authored;
     // A switch condition leaves the choice of member open. A condition
     // naming a member selects that member exclusively and fixes the choice.
     for (const auto& c : conditions) {
@@ -80,7 +105,8 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
         } else if (group.id != c.reference_id) {
             continue;
         }
-        if (c.position) return "unsupported MPEG-H preset position";
+        authored = c.position;
+        state.allow_position = c.on && !c.disable_position && movable;
         enabled = c.on;
         state.allow_on_off = false;
         state.allow_gain = c.on && !c.disable_gain && group.allow_gain;
@@ -93,7 +119,8 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
     });
     if (control != controls.end()) {
         if (!sw || group.id == sw->default_group) ++matched;
-        if (!control->on && !control->member && !control->gain_db) return "empty MPEG-H interaction control";
+        if (!control->on && !control->member && !control->gain_db && !control->position)
+            return "empty MPEG-H interaction control";
         if (control->on) {
             if (!state.allow_on_off) return "MPEG-H group on/off locked";
             enabled = *control->on;
@@ -110,17 +137,37 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
             state.gain_db = gain;
         }
     }
+    // Resolve the member first. An offset targets the selected member,
+    // never a speaker bed sharing the same switch.
     state.selected = selected == group.id;
+    if (state.selected && authored) {
+        if (!movable) return "unsupported MPEG-H preset position";
+        state.position = preset_offset(*authored);
+    }
+    if (state.selected && control != controls.end() && control->position) {
+        if (!state.allow_position) return "MPEG-H group position locked";
+        const auto& p = *control->position;
+        const auto& lo = state.minimum;
+        const auto& hi = state.maximum;
+        if (!(p.azimuth >= lo.azimuth && p.azimuth <= hi.azimuth &&
+              p.elevation >= lo.elevation && p.elevation <= hi.elevation &&
+              p.distance_factor >= lo.distance_factor && p.distance_factor <= hi.distance_factor))
+            return "MPEG-H position outside interaction range";
+        state.position = p;
+    }
     state.on = enabled && state.selected;
     return {};
 }
 } // namespace
 
-std::string_view Interaction::configure(unsigned profile_level, unsigned signals, const MpeghScene& scene) {
+std::string_view Interaction::configure(unsigned profile_level, unsigned signals, unsigned bed_channels,
+                                        const MpeghScene& scene, InteractionOptions options) {
     if (auto error = check_scene(profile_level, signals, scene); !error.empty()) return error;
     Interaction next;
     next.scene_ = scene;
     next.gains_.resize(signals);
+    next.downmix_id_ = options.downmix_id;
+    if (options.positions) next.offsets_.resize(signals - bed_channels);
     std::optional<unsigned> initial;
     if (!scene.presets.empty()) initial = std::ranges::min_element(scene.presets, {}, &MpeghPreset::id)->id;
     if (auto error = next.select(initial, {}); !error.empty()) return error;
@@ -134,16 +181,26 @@ std::string_view Interaction::select(std::optional<unsigned> preset_id,
     if (preset_id) {
         const auto preset = std::ranges::find(scene_.presets, *preset_id, &MpeghPreset::id);
         if (preset == scene_.presets.end()) return "unknown MPEG-H preset ID";
-        if (!preset->downmixes.empty()) return "unsupported MPEG-H downmix-specific preset";
         conditions = preset->conditions;
+        if (!preset->downmixes.empty()) {
+            if (!downmix_id_) return "unsupported MPEG-H downmix-specific preset";
+            bool matched = false;
+            for (const auto& mix : preset->downmixes) {
+                if (mix.id != *downmix_id_) continue;
+                if (matched) return "unsupported ambiguous MPEG-H downmix ID";
+                conditions = mix.conditions;
+                matched = true;
+            }
+        }
     }
     std::vector<InteractionState> states;
     states.reserve(scene_.groups.size());
+    const auto first_object = static_cast<unsigned>(gains_.size() - offsets_.size());
     std::size_t matched{};
     for (const auto& group : scene_.groups) {
         const auto sw = std::ranges::find_if(scene_.switch_groups, [&](const auto& s) { return contains(s, group.id); });
         const auto* owner = sw == scene_.switch_groups.end() ? nullptr : &*sw;
-        auto error = resolve(group, owner, conditions, overrides, matched, states.emplace_back());
+        auto error = resolve(group, owner, conditions, overrides, first_object, matched, states.emplace_back());
         if (!error.empty()) return error;
     }
     if (matched != overrides.size()) return "unknown or repeated MPEG-H interaction target";
@@ -152,7 +209,10 @@ std::string_view Interaction::select(std::optional<unsigned> preset_id,
     // channel order, including shifted pairs and the optional object group.
     for (std::size_t i = 0; i < states.size(); ++i) {
         const float gain = states[i].on ? std::pow(10.f, states[i].gain_db / 20.f) : 0.f;
-        for (const auto id : scene_.groups[i].members) gains_[id] = gain;
+        for (const auto id : scene_.groups[i].members) {
+            gains_[id] = gain;
+            if (id >= first_object) offsets_[id - first_object] = states[i].position;
+        }
     }
     states_ = std::move(states);
     preset_id_ = preset_id;

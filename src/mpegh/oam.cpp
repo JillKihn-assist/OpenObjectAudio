@@ -133,9 +133,34 @@ void ObjectMetadata::decode(BitReader bits, bool independent) {
     history_ = next;
 }
 
+void ObjectMetadata::position(std::span<const PositionOffset> offsets) {
+    // Each ramp ends at an OAM target. Carry its adjusted endpoint across
+    // AU boundaries, including pre-roll and samples hidden by truncation.
+    const bool cold = targets_.empty();
+    if (cold) targets_.resize(count_);
+    for (auto& ramp : ramps_) {
+        const auto i = ramp.signal - first_signal_;
+        auto& target = ramp.last;
+        const auto offset = offsets[i];
+        target.azimuth += offset.azimuth;
+        target.elevation += offset.elevation;
+        target.radius *= offset.distance_factor;
+        // Reflect through a pole before reducing to the principal azimuth.
+        if (std::abs(target.elevation) > 90.) {
+            target.elevation = std::copysign(180., target.elevation) - target.elevation;
+            target.azimuth += 180.;
+        }
+        if (target.azimuth > 180.) target.azimuth -= 360.;
+        if (target.azimuth < -180.) target.azimuth += 360.;
+        ramp.first = cold && ramp.begin == 0 ? target : targets_[i];
+        targets_[i] = target;
+    }
+}
+
 void ObjectMetadata::reset() noexcept {
     history_ = {};
     ramps_.clear();
+    targets_.clear();
 }
 
 } // namespace ooa::mpegh

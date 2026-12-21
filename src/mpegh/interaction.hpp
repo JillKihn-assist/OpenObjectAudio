@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <ooa/mpegh_stream.hpp>
+#include "oam.hpp"
 
 #include <optional>
 #include <span>
@@ -10,11 +10,17 @@
 
 namespace ooa::mpegh {
 
+struct InteractionOptions {
+    bool positions{};
+    std::optional<unsigned> downmix_id{};
+};
+
 struct InteractionControl {
     unsigned id{};
     bool switch_group{};
     std::optional<bool> on{};
     std::optional<unsigned> member{}; // Group ID within the switch.
+    std::optional<PositionOffset> position{};
     std::optional<float> gain_db{}; // Absolute adjustment to the decoded signal.
 };
 
@@ -23,6 +29,8 @@ struct InteractionState {
     bool allow_on_off{}, allow_member{}, allow_gain{};
     float gain_db{}, min_gain_db{}, max_gain_db{};
     std::optional<unsigned> switch_id{};
+    bool allow_position{};
+    PositionOffset position{}, minimum{}, maximum{};
 };
 
 // Worker-thread selection on the logical signals restored by FdChannels.
@@ -30,16 +38,20 @@ struct InteractionState {
 // select replaces all overrides. A missing preset restores directory defaults.
 class Interaction {
 public:
-    [[nodiscard]] std::string_view configure(unsigned profile_level, unsigned signals, const MpeghScene&);
+    [[nodiscard]] std::string_view configure(unsigned profile_level, unsigned signals, unsigned bed_channels,
+                                              const MpeghScene&, InteractionOptions);
     [[nodiscard]] std::string_view select(std::optional<unsigned> preset_id,
                                           std::span<const InteractionControl> overrides);
     [[nodiscard]] const MpeghScene& scene() const noexcept { return scene_; }
     [[nodiscard]] std::optional<unsigned> preset_id() const noexcept { return preset_id_; }
     [[nodiscard]] std::span<const InteractionState> states() const noexcept { return states_; }
+    [[nodiscard]] std::span<const PositionOffset> offsets() const noexcept { return offsets_; }
     void apply(std::span<float> interleaved) const noexcept;
 
 private:
     MpeghScene scene_;
+    std::optional<unsigned> downmix_id_;
+    std::vector<PositionOffset> offsets_; // Full-band objects, excluding the preceding bed.
     std::optional<unsigned> preset_id_;
     std::vector<InteractionState> states_; // Directory group order.
     std::vector<float> gains_; // Logical PCM channel order.
