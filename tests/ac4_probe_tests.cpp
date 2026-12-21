@@ -203,15 +203,20 @@ void shared_groups() {
 
 void embedded_and_fragmented() {
     // Bitstream v1, config 7. The nested group starts off the byte boundary.
-    const std::string wrapper = "01 0000000001 0 1 1101 1 1 0 0 111 000 10 011 0 0000000000 0 ";
-    const std::string stereo = "1 0 0000000000 0 1 0 1 1 1 10 0 0 1 01 0 0 0 11 00 "
-                               "0 0 10 00000000010 00000001000";
+    const std::string wrapper = "01 0000000001 0 1 1101 1 1 0 0 111 000 10 011 1 100 0000000000 0 ";
+    const std::string stereo = "0000000000 0 1 0 1 1 1 10 0 0 1 01 0 0 0 11 00 ";
+    const std::string table = "0 0 10 00000000010 00000001000";
     const Data data{0, 0, 0, 6, 1, 2, 3, 4, 5, 6};
-    const auto v1 = inspect(packet(wrapper + "00100 0 " + stereo, data));
+    // The wrapper declares ID 2. The embedded presentation can omit
+    // its own ID or explicitly signal zero.
+    const auto v1 = inspect(packet(wrapper + "00100 0 1 0 " + stereo + table, data));
     CHECK(v1.programs.at(0).version == 1 && v1.programs[0].alternative && v1.programs[0].md_compat == 3);
+    CHECK(!v1.programs[0].id);
+    const auto identified = inspect(packet(wrapper + "00101 0 1 1 000 " + stereo + "00000 " + table, data));
+    CHECK(identified.programs.at(0).id == 0);
     CHECK(v1.groups.at(0).audio.at(0).substream_version == 1 && v1.groups[0].audio[0].channel_count == 2);
     CHECK(v1.substreams.at(1).audio_offset == 22 && v1.substreams[1].audio_bytes == 3);
-    reject_toc(packet(wrapper + "00011 0 " + stereo, data));
+    reject_toc(packet(wrapper + "00011 0 1 0 " + stereo + table, data));
     // A length-delimited extension in version 0 may resemble a nested
     // presentation, but configuration 7 is defined only in version 1.
     reject_toc(packet("00 0000000001 0 1 1101 1 1 0 0 111 000 0 011 0 0000000000 0 00101 0 "
@@ -315,6 +320,72 @@ void presentation_ids() {
     const std::string header = "10 0000000000 0 1 1000 1 01 000 0 0 ";
     const std::string tail = "1 0 1 1 0 0 0 1 01 0 10 00000000001 00000000001";
     reject_toc(packet(header + grouped + grouped + tail, {1, 2}));
+}
+
+void shared_payloads() {
+    // Two Part 1 presentations share a mono payload. Only one labels it
+    // with a content classifier. Channel mode and I-frame state select
+    // the syntax of the same physical audio bytes.
+    const std::string pair = "00 0000000010 0 1 0011 0 01 000 0 "
+                             "1 0 010 1 010 0 0000000000 0 0 0 0 0 00 0 0 "
+                             "1 0 010 1 100 0 0000000000 ";
+    const Data mono{0, 6, 0x20, 0, 0, 0xb8, 1, 0};
+    const auto shared = inspect(packet(pair + "0 0 0 1 000 0 0 00 0 0 01 0", mono));
+    CHECK(!shared.groups.at(0).content_classifier && shared.groups.at(1).content_classifier == 0);
+    reject_toc(packet(pair + "10 0 0 0 0 00 0 0 01 0", mono));
+    reject_toc(packet(pair + "0 0 0 0 1 00 0 0 01 0", mono));
+    reject_toc(packet(pair + "0 0 0 1 100 0 0 00 0 0 01 0", mono)); // Dialogue metadata.
+    reject_toc(packet(pair + "0 0 0 1 010 0 0 00 0 0 01 0", mono)); // Associated audio.
+
+    // The dialogue role of config 0 and an explicit dialogue classifier
+    // both select the same metadata syntax for substream 1.
+    const std::string dialogue = "00 0000000010 0 1 0011 0 01 000 0 "
+                                 "0 000 0 010 0 0 0000000000 0 0 0 0 0 0 00 0 0 0 0 0 01 0 0 "
+                                 "1 0 010 0 0 0000000000 0 0 0 1 100 0 0 01 0 0 "
+                                 "10 00000001000 00000001000";
+    Data repeated = mono;
+    repeated.insert(repeated.end(), mono.begin(), mono.end());
+    CHECK(inspect(packet(dialogue, repeated)).groups.at(2).audio.at(0).substream_index == 1);
+
+    // With a multiplier, check the dependency bit for the shared
+    // physical index (second of 0..1, first of 1..2).
+    const std::string twice = "00 0000000010 0 1 0011 0 01 000 0 "
+                              "1 0 000 1 010 10 0000000000 0 0 0 0 10 00 0 0 "
+                              "1 0 000 1 100 10 0000000000 0 0 0 0 ";
+    const std::string table = "01 0 0 11 00000001000 00000001000 00000001000";
+    repeated.insert(repeated.end(), mono.begin(), mono.end());
+    const auto overlap = inspect(packet(twice + "01 " + table, repeated));
+    CHECK(overlap.groups.at(0).audio.at(0).independent_mask == 1);
+    CHECK(overlap.groups.at(1).audio.at(0).independent_mask == 2);
+    reject_toc(packet(twice + "11 " + table, repeated));
+
+    // Two distinct Part 2 groups share all three physical entries.
+    // Each test changes one dependency flag or one coding parameter.
+    const std::string first = "10 0000000100 0 1 1100 0 01 000 0 0 "
+                              "1 10 111 1 010 10 0000000000 0 000 0 0 00 00 "
+                              "1 10 111 1 100 ";
+    const std::string group = "1 0 1 0 1 0 01 0 001 1 0 0 0 1 10 0 ";
+    const auto frame = [&](const std::string& flags, const std::string& other) {
+        return packet(first + "10 0000000000 0 001 0 0 " + flags + " 00 " + group + other +
+                      "11 00000000001 00000000001 00000000000", {0xaa, 0xbb});
+    };
+    // Version 1 carries the dialogue flag in the audio payload.
+    const auto shared_objects = inspect(frame("00", "1 0 1 0 1 0 01 0 001 1 0 0 0 1 10 1 100 0 "));
+    CHECK(shared_objects.groups.at(1).content_classifier == 4);
+    CHECK(shared_objects.substreams.at(2).fragment_source.value().rate_fraction == 2);
+    reject_toc(frame("01", group)); // Presentation.
+    reject_toc(frame("10", group)); // Alternative presentation header.
+    reject_toc(frame("00", "1 0 1 0 1 1 01 0 001 1 0 0 0 1 10 0 ")); // OAMD.
+    reject_toc(frame("00", "1 0 1 0 1 0 01 0 001 1 0 0 0 0 10 0 ")); // Audio.
+    reject_toc(frame("00", "1 0 1 0 1 0 01 0 010 1 0 0 0 1 10 0 ")); // Object count.
+
+    // Distinct /2 and /4 audio fragments can coexist, but reusing the
+    // same OAMD fragment would give it two assembly intervals.
+    const auto mixed = first + "11 0000000000 0 001 0 0 00 00 " + group;
+    const std::string tail = "0 001 1 0 0 0 1 11 000 0 00 000 00000000001 00000000001 00000000000 00000000000";
+    const auto split = inspect(packet(mixed + "1 0 1 0 0 " + tail, {0xaa, 0xbb}));
+    CHECK(split.substreams.at(3).fragment_source.value().rate_fraction == 4);
+    reject_toc(packet(mixed + "1 0 1 0 1 0 01 " + tail, {0xaa, 0xbb}));
 }
 
 // At 120 fps two presentations share the /2 payload (index 2), a third
@@ -469,6 +540,7 @@ int main() try {
     legacy_components();
     size_extensions();
     presentation_ids();
+    shared_payloads();
     assembly();
     boundaries();
     return 0;

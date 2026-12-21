@@ -124,6 +124,11 @@ class Ac4Assembler {
 public:
     [[nodiscard]] Ac4Assembly push(const Ac4Inspection& inspection,
                                    std::span<const std::uint8_t> bytes, std::uint64_t frame_offset);
+    // Limit assembly to a single physical fragmented audio substream.
+    // Other presentations can be at different points in their own units.
+    [[nodiscard]] Ac4Assembly push(const Ac4Inspection& inspection,
+                                   std::span<const std::uint8_t> bytes, std::uint64_t frame_offset,
+                                   std::optional<unsigned> substream);
     [[nodiscard]] std::string_view finish() noexcept;
     void reset() noexcept;
 

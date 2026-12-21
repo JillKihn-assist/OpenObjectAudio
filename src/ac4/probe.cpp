@@ -8,6 +8,7 @@
 #include <array>
 #include <bit>
 #include <limits>
+#include <tuple>
 #include <utility>
 
 namespace ooa {
@@ -147,9 +148,10 @@ Ac4Audio audio_coding(Ac4Audio a) {
 
 // Part 1 §4.2.3 and Part 2 §6.2.1. Presentations can share a group, so the
 // group's frame clock is resolved before reading its variable number of flags.
-struct Clock {
+struct GroupFormat {
     unsigned factor{}, fraction{};
-    bool operator==(const Clock&) const = default;
+    bool associated{}, dialogue{}; // Extended metadata branches for substream version 0.
+    bool operator==(const GroupFormat&) const = default;
 };
 
 class Directory {
@@ -430,6 +432,9 @@ class Directory {
             skip_bytes(length);
             std::swap(nested, bits);
             (void)bits.limit(static_cast<std::size_t>(length) * 8);
+            // §6.2.1.3 inherits md_compat from the wrapper, but has its
+            // own optional ID, independent of the outer membership.
+            p.id.reset();
             configuration(p);
             presentation_body(p, true);
             bits = nested;
@@ -469,27 +474,36 @@ class Directory {
             throw "duplicate AC-4 presentation ID"sv;
     }
 
-    std::vector<Clock> resolve_groups() {
-        std::vector<Clock> clocks;
+    std::vector<GroupFormat> resolve_groups() {
+        std::vector<GroupFormat> formats;
         for (const auto& p : out.programs) {
-            const Clock c{p.rate_factor, p.rate_fraction};
-            for (const auto i : p.groups) {
-                if (i >= clocks.size()) {
-                    const auto start = static_cast<unsigned>(clocks.size());
+            for (std::size_t role = 0; role < p.groups.size(); ++role) {
+                const auto i = p.groups[role];
+                if (i >= formats.size()) {
+                    const auto start = static_cast<unsigned>(formats.size());
                     if (frame.bitstream_version == 2) account(std::uint64_t{i} - start + 1);
-                    clocks.resize(std::size_t{i} + 1);
+                    formats.resize(std::size_t{i} + 1);
                 }
-                if (clocks[i].factor && clocks[i] != c) throw "conflicting AC-4 group clocks"sv;
-                clocks[i] = c;
+                GroupFormat format{p.rate_factor, p.rate_fraction};
+                if (frame.bitstream_version < 2) {
+                    // Part 1 tables 85 and 158a, §4.3.12.4. Inline groups
+                    // can signal the same metadata by role or classifier.
+                    const auto type = out.groups[i].content_classifier;
+                    format.associated = type == 2 || type == 3 || type == 5 ||
+                        (p.config >= 2 && p.config <= 4 && role + 1 == p.groups.size());
+                    format.dialogue = type == 4 || (role == 1 && (p.config == 0 || p.config == 3));
+                }
+                if (formats[i].factor && formats[i] != format) throw "conflicting AC-4 group clocks"sv;
+                formats[i] = format;
             }
         }
         if (frame.bitstream_version == 2) {
-            for (const auto c : clocks) {
-                if (!c.factor) throw "unsupported unreferenced AC-4 substream group"sv;
-                group(c.factor);
+            for (const auto format : formats) {
+                if (!format.factor) throw "unsupported unreferenced AC-4 substream group"sv;
+                group(format.factor);
             }
         }
-        return clocks;
+        return formats;
     }
 
     void table() {
@@ -520,19 +534,36 @@ class Directory {
         }
     }
 
-    void references(std::span<const std::uint8_t> input, const std::vector<Clock>& clocks) {
-        // Table 50 maps each reference type to one payload syntax. A shared
-        // index must not be interpreted as both audio and metadata.
-        enum class Kind { unused, audio, fragment, hsf, presentation, emdf, oamd };
-        std::vector<Kind> kinds(out.substreams.size());
-        const auto bind = [&](std::optional<unsigned> i, Kind kind) {
+    void references(std::span<const std::uint8_t> input, const std::vector<GroupFormat>& formats) {
+        // Part 1 table 16 and Part 2 §6.2.2. A physical entry can be
+        // shared across presentations and groups. Compare its payload
+        // syntax independently of labels and auxiliary references.
+        enum class Kind { unused, audio, hsf, presentation, emdf, oamd };
+        struct Reference {
+            Kind kind{};
+            GroupFormat format{};
+            bool independent{}, alternative{};
+            const Ac4Audio* audio{};
+        };
+        const auto syntax = [](const Ac4Audio& a) {
+            return std::tie(a.sample_rate, a.substream_version, a.channel_mode, a.object_count, a.lfe,
+                            a.dynamic_objects, a.ajoc, a.ajoc_downmix_count, a.ajoc_static_downmix,
+                            a.ajoc_dynamic_only, a.ajoc_downmix_dynamic_only);
+        };
+        std::vector<Reference> refs(out.substreams.size());
+        const auto bind = [&](std::optional<unsigned> i, Reference ref) {
             if (!i) return;
-            if (*i >= kinds.size()) throw "invalid AC-4 substream index"sv;
-            auto& current = kinds[*i];
-            if (current == kind) return;
-            if (current != Kind::unused) throw "conflicting AC-4 substream references"sv;
-            current = kind;
-            if (kind == Kind::audio) {
+            if (*i >= refs.size()) throw "invalid AC-4 substream index"sv;
+            auto& current = refs[*i];
+            if (current.kind != Kind::unused) {
+                if (current.kind != ref.kind || current.format != ref.format ||
+                    current.independent != ref.independent || current.alternative != ref.alternative ||
+                    (ref.audio && syntax(*current.audio) != syntax(*ref.audio)))
+                    throw "conflicting AC-4 substream references"sv;
+                return;
+            }
+            current = ref;
+            if (ref.audio && ref.format.fraction == 1) {
                 auto& s = out.substreams[*i];
                 const auto [offset, size] = audio_range(input.subspan(s.byte_offset, s.byte_count));
                 s.audio_offset = s.byte_offset + offset;
@@ -540,29 +571,28 @@ class Directory {
             }
         };
         for (const auto& p : out.programs) {
-            bind(p.presentation_substream, Kind::presentation);
-            for (const auto i : p.emdf_substreams) bind(i, Kind::emdf);
+            // §5.1.3 keeps the presentation intact in the first transmission.
+            bind(p.presentation_substream, {Kind::presentation, {}, p.independent, p.alternative});
+            for (const auto i : p.emdf_substreams) bind(i, {Kind::emdf});
         }
         for (unsigned i = 0; i < out.groups.size(); ++i) {
             const auto& g = out.groups[i];
-            bind(g.oamd_substream, Kind::oamd);
+            const auto format = formats[i];
+            bind(g.oamd_substream, {Kind::oamd, {.fraction = format.fraction}, g.oamd_independent});
             for (unsigned k = 0; k < g.audio.size(); ++k) {
                 const auto& a = g.audio[k];
-                bind(a.hsf_substream, Kind::hsf);
+                bind(a.hsf_substream, {Kind::hsf});
                 if (!a.substream_index) continue;
-                if (clocks[i].fraction == 1) {
-                    for (unsigned j = 0; j < clocks[i].factor; ++j) bind(*a.substream_index + j, Kind::audio);
-                    continue;
+                // Part 2 §6.2.7.4 carries b_dialog in version 1 itself.
+                const auto coding = a.substream_version ? GroupFormat{format.factor, format.fraction} : format;
+                for (unsigned j = 0; j < format.factor; ++j) {
+                    const bool independent = (a.independent_mask >> j) & 1U;
+                    bind(*a.substream_index + j, {Kind::audio, coding, independent, false, &a});
                 }
                 // Part 2 §6.2.1.4: a fraction > 1 implies factor = 1.
-                bind(a.substream_index, Kind::fragment);
-                auto& source = out.substreams[*a.substream_index].fragment_source;
-                if (source) {
-                    const auto& other = out.groups[source->group_index].audio[source->audio_index];
-                    if (source->rate_fraction != clocks[i].fraction || audio_coding(a) != audio_coding(other))
-                        throw "conflicting AC-4 fragment descriptors"sv;
-                } else {
-                    source = Ac4Substream::Source{clocks[i].fraction, i, k};
+                if (format.fraction > 1) {
+                    auto& source = out.substreams[*a.substream_index].fragment_source;
+                    if (!source) source = Ac4Substream::Source{format.fraction, i, k};
                 }
             }
         }
@@ -573,9 +603,9 @@ public:
 
     void parse(std::span<const std::uint8_t> input) {
         presentations();
-        const auto clocks = resolve_groups();
+        const auto formats = resolve_groups();
         table();
-        references(input, clocks);
+        references(input, formats);
     }
 };
 } // namespace
@@ -610,10 +640,17 @@ Ac4Inspection inspect_ac4_sample(std::span<const std::uint8_t> bytes) try {
 }
 
 Ac4Assembly Ac4Assembler::push(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                               std::uint64_t frame_offset) try {
+                               std::uint64_t frame_offset) {
+    return push(info, bytes, frame_offset, std::nullopt);
+}
+
+Ac4Assembly Ac4Assembler::push(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
+                               std::uint64_t frame_offset, std::optional<unsigned> substream) try {
     const auto& frame = info.frame;
     if (info.status != Ac4Status::frame_ready || bytes.size() < frame.byte_count)
         throw "incomplete AC-4 frame for assembly"sv;
+    if (substream && (*substream >= info.substreams.size() || !info.substreams[*substream].fragment_source))
+        throw "expected a fragmented AC-4 audio substream"sv;
     const auto sequence = frame.sequence_counter;
     if (!pending_.empty()) {
         // A splice (0) starts a new unit. Its successor may have any nonzero
@@ -630,7 +667,8 @@ Ac4Assembly Ac4Assembler::push(const Ac4Inspection& info, std::span<const std::u
     Ac4Assembly result;
     std::vector<Partial> next;
     auto previous = pending_.begin();
-    for (unsigned i = 0; i < info.substreams.size(); ++i) {
+    const auto end = substream ? *substream + 1 : info.substreams.size();
+    for (unsigned i = substream.value_or(0); i < end; ++i) {
         const auto& s = info.substreams[i];
         if (!s.fragment_source) continue;
         const auto [fraction, group, audio] = *s.fragment_source;
