@@ -630,14 +630,31 @@ void scene_diagnostics(const ooa_api_v1& a) {
     auto unknown = stereo;
     eac3_fixture::write(unknown, 31, 4, 3); // first element ID after the L/R programme
     reject(scene_unit(unknown, 1), OOA_UNSUPPORTED, OOA_STAGE_OAMD, OOA_ISSUE_UNKNOWN_ELEMENT);
-    // The reserved field itself is a binding error. A reserved warp code
-    // instead carries an OAMD issue at the offending bit.
+    // Reserved fields remain binding errors, independent of the warp code.
     reject(scene_unit(metadata(2, lr, 19, {0}, true), 1),
            OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, int(Binding::unresolved_program));
     reject(scene_unit(metadata(2, lr, 19, {0x08}), 1),
            OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, int(Binding::unresolved_program));
-    reject(scene_unit(metadata(2, lr, 19, {0x40}), 1),
-           OOA_BINDING_UNRESOLVED, OOA_STAGE_OAMD, OOA_ISSUE_RESERVED_WARP);
+    // Reserved warp and reserved global trim in the same element.
+    reject(scene_unit(metadata(2, lr, 19, {0x66}), 1),
+           OOA_BINDING_UNRESOLVED, OOA_STAGE_OAMD, OOA_ISSUE_RESERVED_TRIM);
+
+    for (unsigned warp : {2u, 3u}) {
+        ooa_decoder* decoder{};
+        CHECK(a.decoder_create(&cfg, &decoder) == OOA_OK);
+        ooa_stream_config config{sizeof(config)};
+        const auto native = metadata(2, lr, 19, {static_cast<uint8_t>(warp << 5)});
+        auto* frame = first_scene(a, decoder, scene_unit(native, 1, 3), config);
+        ooa_frame_info info{sizeof(info)};
+        CHECK(a.frame_info(frame, &info) == OOA_OK && info.signals_reconstructed && info.scene_bound);
+        ooa_control_view trim{sizeof(trim)};
+        CHECK(a.frame_control(frame, 1, &trim) == OOA_OK && trim.trim_present && trim.warp_mode == warp);
+        ooa_issue_view issue{sizeof(issue)};
+        CHECK(a.frame_issue(frame, trim.source_index, 0, &issue) == OOA_OK &&
+              issue.issue == OOA_ISSUE_RESERVED_WARP && issue.payload_bit == trim.body_bit_offset);
+        a.frame_release(frame);
+        a.decoder_destroy(decoder);
+    }
 
     auto shifted_carrier = eac3_fixture::mono_frame(6, false, false).bytes;
     eac3_fixture::put_auxiliary_data(shifted_carrier, container(11, stereo, 1, {}, two_row_joc));

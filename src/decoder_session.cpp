@@ -255,6 +255,8 @@ struct DecoderSession::State {
                             blob.source_bit_offset + pair.oamd().data.start_bit + e.body.offset);
         }
         for (const auto& issue : m.frame.issues) {
+            // Warp affects target positioning only. Keep its diagnostic on the bound source.
+            if (issue.issue == OamdIssue::reserved_warp) continue;
             // Inherited properties acquire their effective values when bound in media order.
             if (issue.issue == OamdIssue::missing_predecessor || issue.issue == OamdIssue::unknown_element ||
                 issue.issue == OamdIssue::reserved_alternate) continue;

@@ -85,20 +85,22 @@ void compare_planes(const JocBoundFrame& frame, SpeakerLayout canonical,
 }
 
 void target_warp() {
-    // The sole point is on the left wall at Y=15/62. Only the warp bit differs within each pair.
-    constexpr std::array points{"0108540004403e01004002", "0108540004403e01004022"};
-    constexpr std::array stereo_trim{"0108540004403e010046040a3fc0", "0108540004403e010046240a3fc0"};
+    // Left wall at Y=15/62. The four payloads differ only in the two warp bits.
+    constexpr std::array points{"0108540004403e01004002", "0108540004403e01004022",
+                                "0108540004403e01004042", "0108540004403e01004062"};
+    constexpr std::array stereo_trim{"0108540004403e010046040a3fc0", "0108540004403e010046240a3fc0",
+                                     "0108540004403e010046440a3fc0", "0108540004403e010046640a3fc0"};
     constexpr auto five_one_family = [](Layout layout) {
         return layout == Layout::surround_5_1 || layout == Layout::surround_5_1_2_top_side ||
                layout == Layout::surround_5_1_4;
     };
-    for (unsigned warp : {0u, 1u}) {
+    for (unsigned warp = 0; warp < points.size(); ++warp) {
         Stream stream;
         stream.submit(decode(points[warp]));
         const auto frame = stream.take(1536);
         for (auto preset : presets) {
             const auto layout = make_oamd_layout(preset);
-            const double y = warp && five_one_family(preset) ? 30. / 62 : 15. / 62;
+            const double y = warp == 1 && five_one_family(preset) ? 30. / 62 : 15. / 62;
             const double angle = std::numbers::pi * y; // Side speaker at Y=0.5.
             std::vector<double> gains;
             for (const auto& speaker : layout) {
@@ -108,7 +110,8 @@ void target_warp() {
                     gain = std::sin(angle);
                 gains.push_back(gain);
             }
-            compare_planes(*frame, layout, gains, 0);
+            for (auto profile : {OamdRenderer::profile, room_v1})
+                compare_planes(*frame, layout, gains, 0, profile);
         }
         CHECK(std::get<OamdTrim>(frame->updates.at(0).source->native.elements.at(1).data).warp_mode == warp);
 
@@ -636,7 +639,7 @@ void tool_diagnostics() {
     CHECK(check(native, Error::unsupported_element).element_index == 3);
     native = decode(point);
     auto& trim = std::get<OamdTrim>(native.elements[1].data);
-    trim.warp_mode = 2;
+    trim.mode = OamdTrimMode::reserved;
     check(native, Error::reserved_metadata);
     native = decode(point);
     std::erase_if(native.elements, [](const auto& el) { return el.id == 1; });

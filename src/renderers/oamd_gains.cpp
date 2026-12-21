@@ -515,7 +515,7 @@ Error check_source(const OamdFrame& native, OamdRenderDiagnostic& diagnostic) {
                 (!trim->disable_for_object.empty() &&
                  trim->disable_for_object.size() != native.program.slots.size()))
                 return Error::invalid_bound_frame;
-            if (trim->reserved || trim->mode == OamdTrimMode::reserved || trim->warp_mode > 1)
+            if (trim->reserved || trim->mode == OamdTrimMode::reserved || trim->warp_mode > 3)
                 return Error::reserved_metadata;
         } else if (!std::holds_alternative<OamdExtension>(el.data)) {
             return Error::unsupported_element;
@@ -529,6 +529,8 @@ Error check_source(const OamdFrame& native, OamdRenderDiagnostic& diagnostic) {
             issue.issue == OamdIssue::reserved_zone || issue.issue == OamdIssue::reserved_size ||
             issue.issue == OamdIssue::reserved_alternate)
             continue;
+        // TS 103 420 Table 32 reserves 1X. Preserve the code and use the unwarped position.
+        if (issue.issue == OamdIssue::reserved_warp) continue;
         // The element scan already distinguished default from alternate elements.
         if (issue.issue == OamdIssue::unknown_element) continue;
         diagnostic.native_issue = issue;
