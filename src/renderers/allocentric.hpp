@@ -72,7 +72,7 @@ private:
 
     std::array<Speaker, std::size(positions)> speakers_{};
     std::size_t count_{};
-    unsigned dimensions_{1};
+    bool has_depth_{}, has_height_{};
 
     static double scale(double size) noexcept {
         if (size <= 0.2) return 0.3 * (size / 0.2);
@@ -82,9 +82,9 @@ private:
     }
 
     double effective_size(double x, double y, double z) const noexcept {
-        if (dimensions_ == 1) return x;
+        if (!has_depth_ && !has_height_) return x;
         if (x < y) std::swap(x, y);
-        if (dimensions_ == 2) return (3 * x + y) / 4;
+        if (!has_height_) return (3 * x + y) / 4;
         if (y < z) std::swap(y, z);
         if (x < y) std::swap(x, y);
         return (6 * x + 2 * y + z) / 9;
@@ -93,16 +93,20 @@ private:
     // §7.3.11.5. As in the ITU reference renderer, the transition is
     // at max(2s, 0.4). Combine the cubes of h before taking the mean.
     double inside_weight(double x, double y, double z, double sx, double sy, double sz) const noexcept {
+        // After zone exclusion the speakers can share a vertical plane.
+        // IAR counts varying axes for the boundary fade, while the presence
+        // of heights still determines the effective size above.
+        const unsigned dimensions = 1u + has_depth_ + has_height_;
         double distance = 1 - std::abs(x);
-        if (dimensions_ >= 2) distance = std::min(distance, 1 - std::abs(y));
-        if (dimensions_ == 3) distance = std::min(distance, 1 - z);
+        if (dimensions >= 2) distance = std::min(distance, 1 - std::abs(y));
+        if (dimensions == 3) distance = std::min(distance, 1 - z);
         const auto cube = [distance](double s) {
             const double edge = std::max(2 * s, 0.4);
             return distance >= edge ? edge * edge * edge / (0.32 * s)
                                     : distance * distance * distance / 0.32;
         };
-        if (dimensions_ == 1) return cube(sx);
-        if (dimensions_ == 2) return std::sqrt(cube(sx) * cube(sy));
+        if (dimensions == 1) return cube(sx);
+        if (dimensions == 2) return std::sqrt(cube(sx) * cube(sy));
         return std::cbrt(cube(sx) * cube(sy) * cube(sz));
     }
 
@@ -167,12 +171,14 @@ public:
         const auto it = std::ranges::find(positions, name, &Position::name);
         if (it == std::end(positions)) throw std::invalid_argument("Unknown allocentric loudspeaker");
         Speaker next{channel, {it->x}, {it->y}, {it->z}};
+        if (count_) {
+            has_depth_ |= it->y != speakers_[0].y.centre;
+            has_height_ |= it->z != speakers_[0].z.centre;
+        }
         for (auto& other : std::span(speakers_).first(count_)) {
             if (next.z.centre != other.z.centre) {
-                dimensions_ = 3;
                 next.z.connect(other.z);
             } else if (next.y.centre != other.y.centre) {
-                dimensions_ = std::max(dimensions_, 2u);
                 next.y.connect(other.y);
             } else {
                 next.x.connect(other.x);

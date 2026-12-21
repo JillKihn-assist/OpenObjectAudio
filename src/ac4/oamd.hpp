@@ -19,6 +19,7 @@ struct ObjectUpdate {
     unsigned zone_mask{}; // Table 104 zone constraint code.
     bool elevation{true}, snap{};
     double divergence{}; // Tables 109–111, before snap or room-boundary limiting.
+    std::array<double, 3> width{}; // Normalized X, Y, Z. Radial width sets all three.
 };
 
 // Timing is local to one AU. A present schedule can have zero updates.
@@ -38,10 +39,11 @@ struct OamdSchedule {
 // then signal index. A global I-frame needs an update per object.
 class OamdState {
 public:
-    // Opt in only for consumers that receive the zone and snap properties.
+    // Reset prediction without changing the host's requested properties.
     void reset_history() noexcept { previous_.clear(); }
     void set_bind_zones(bool enabled) noexcept { bind_zones_ = enabled; }
     void set_bind_divergence(bool enabled) noexcept { bind_divergence_ = enabled; }
+    void set_bind_width(bool enabled) noexcept { bind_width_ = enabled; }
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
                                                    bool independent, unsigned frame_samples, bool iframe_global);
     // Consume the core portion, preserving its own predictors. Only the
@@ -64,6 +66,7 @@ private:
     std::vector<ObjectUpdate> previous_;
     bool bind_zones_{};
     bool bind_divergence_{};
+    bool bind_width_{};
 };
 
 } // namespace ooa::ac4

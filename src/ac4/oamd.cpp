@@ -18,6 +18,7 @@ struct Metadata {
     BitReader& bits;
     bool bind_zones{};
     bool bind_divergence{};
+    bool bind_width{};
 
     unsigned read(unsigned width = 1) {
         std::uint64_t value;
@@ -160,11 +161,21 @@ struct Metadata {
             throw "unsupported AC-4 OAMD zone constraints or snap"sv;
         }
         if (mask & 4) {
-            // Table 105. A fresh group resets any omitted properties.
-            const auto other = read() ? 0 : read(4);
-            if (other && (other != 8 || !bind_divergence))
+            // Tables 105–106. A fresh group resets any omitted properties.
+            const auto other = read() ? 0u : read(4);
+            const auto supported = (bind_width ? 1u : 0u) | (bind_divergence ? 8u : 0u);
+            if (other & ~supported)
                 throw "unsupported AC-4 OAMD additional rendering properties"sv;
-            u.divergence = other ? divergence(u.divergence, no_delta) : 0;
+            if (other & 1) {
+                if (read()) {
+                    for (auto& axis : u.width) axis = read(5) / 31.0;
+                } else {
+                    u.width.fill(read(5) / 31.0);
+                }
+            } else {
+                u.width = {};
+            }
+            u.divergence = (other & 8) ? divergence(u.divergence, no_delta) : 0;
         }
         return position;
     }
@@ -220,6 +231,7 @@ struct Metadata {
             u.zone_mask = 0;
             u.elevation = u.snap = false;
             u.divergence = 0;
+            u.width = {};
         }
         std::array<int, 3> fifths{};
         if (read()) fifths = precision(dynamic && u.active, position.has_value());
@@ -281,7 +293,7 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
 
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                                    const OamdSchedule& schedule, Source source, bool lfe_first) {
-    Metadata md{bits, bind_zones_, bind_divergence_};
+    Metadata md{bits, bind_zones_, bind_divergence_, bind_width_};
     const auto& times = schedule.times;
     const auto blocks = schedule.count;
     if ((!blocks || !independent) && previous_.size() != objects)

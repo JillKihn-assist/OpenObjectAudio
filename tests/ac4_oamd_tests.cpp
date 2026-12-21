@@ -207,17 +207,65 @@ void zone_controls() {
     CHECK(reset[2].zone_mask == 0 && reset[2].elevation && !reset[2].snap);
 }
 
-void ajoc_zones() {
+void width_controls() {
+    using Width = std::array<double, 3>;
+    constexpr Width xyz{0, 6.0 / 31, 1}, radial{17.0 / 31, 17.0 / 31, 17.0 / 31};
+    OamdState state;
+    state.set_bind_zones(true);
+    state.set_bind_divergence(true);
+    const auto initial = pack(
+        "0 1 0 001 000000 00 "
+        "0 1 011111 000000 1 0000 1 0 1001 1 00000 00110 11111 00 11 0");
+    reject(state, initial, 1, true, 2048, true); // Width requires its own opt-in.
+    state.set_bind_width(true);
+    const auto first = state.decode(initial, 1, true, 2048, true);
+    CHECK(first.size() == 1 && first[0].width == xyz && first[0].divergence == 1);
+
+    // A failed group must leave both predictors intact, even if the error
+    // occurs after the width, in the following divergence field.
+    const auto invalid = pack("0 1 0 001 000000 00 0 1 0 1 100 0 1001 0 10001 10 000000 0");
+    reject(state, invalid, 1, false, 2048, true);
+    for (std::size_t end = 0; end < initial.size(); ++end)
+        reject(state, std::span(initial).first(end), 1, true);
+    CHECK(state.decode(pack("0 1 0 000"), 1, false, 2048, false).empty());
+
+    const auto u = state.decode(pack(
+        "0 1 0 111 000000 00 000001 00 000010 00 000011 00 000100 00 000101 00 000110 00 "
+        "0 1 1 0 "                             // Full reuse across AUs.
+        "0 1 0 1 010 0 100 0 "                 // Change snap only.
+        "0 1 0 1 100 0 1001 0 10001 01 0 "     // Radial width, reuse divergence.
+        "0 1 0 1 100 0 1000 00 11 0 "         // Divergence without width.
+        "0 1 0 1 100 0 0001 0 10001 0 "       // Width without divergence.
+        "0 1 0 1 100 1 0 "                     // Other group defaults.
+        "0 1 0 1 100 0 0001 0 11111 0"), 1, false, 2048, false);
+    CHECK(u.size() == 7);
+    CHECK(u[0].width == xyz && !u[0].snap && u[0].divergence == 1);
+    CHECK(u[1].width == xyz && u[1].snap && u[1].divergence == 1);
+    CHECK(u[2].width == radial && u[2].snap && u[2].divergence == 1);
+    CHECK(u[3].width == Width{} && u[3].divergence == 1);
+    CHECK(u[4].width == radial && !u[4].divergence);
+    CHECK(u[5].width == Width{} && !u[5].divergence);
+    CHECK((u[6].width == Width{1, 1, 1}));
+
+    const auto restart = state.decode(pack(
+        "0 1 0 010 000000 00 000001 00 1 0 0 0 1 1 0"), 1, false, 2048, false);
+    CHECK(restart.size() == 2 && !restart[0].active && restart[1].active);
+    CHECK(restart[0].width == Width{} && restart[1].width == Width{});
+}
+
+void ajoc_controls() {
     // Downmix and upmix share timing only. LFE receives table 99 DEFAULT
-    // without consuming the following dynamic object's zone bits.
+    // without consuming the following dynamic object's zone or width bits.
     const auto packet = pack(
-        "1 0 001 000001 01 0 1 0 0 1 011111 000000 1 0000 0 001 101 1 0 0 "
-        "0 1 0 1 0 0 1 011111 000000 1 0000 0 100 1 0 10101");
+        "1 0 001 000001 01 0 1 0 0 1 011111 000000 1 0000 0 001 101 0 0001 0 11111 0 0 "
+        "0 1 0 1 0 0 1 011111 000000 1 0000 0 100 0 0001 1 00101 11111 00000 0 10101");
     ooa::BitReader bits(packet);
     ooa::ac4::OamdSchedule schedule;
     OamdState downmix, upmix;
     downmix.set_bind_zones(true);
     upmix.set_bind_zones(true);
+    downmix.set_bind_width(true);
+    upmix.set_bind_width(true);
     const auto d = downmix.decode_downmix(bits, 2, true, 2048, true, true, schedule);
     const auto u = upmix.decode_upmix(bits, 2, true, 2048, true, true, &schedule);
     std::uint64_t tail;
@@ -227,7 +275,18 @@ void ajoc_zones() {
     CHECK(u[0].active && !u[0].elevation && !u[0].snap && u[0].zone_mask == 0);
     CHECK(d[1].zone_mask == 5 && d[1].elevation && !d[1].snap);
     CHECK(u[1].zone_mask == 0 && u[1].elevation && u[1].snap);
+    using Width = std::array<double, 3>;
+    CHECK(d[0].width == Width{} && u[0].width == Width{});
+    CHECK((d[1].width == Width{1, 1, 1}));
+    CHECK((u[1].width == Width{5.0 / 31, 1, 0}));
     CHECK(u[1].sample_offset == 32 && u[1].ramp_samples == 512);
+
+    const auto reused = pack("1 0 001 000000 00 0 1 0 0 1 1 0 0 0 1 0 1 0 0 1 1 0");
+    ooa::BitReader next(reused);
+    const auto dd = downmix.decode_downmix(next, 2, false, 2048, false, true, schedule);
+    const auto uu = upmix.decode_upmix(next, 2, false, 2048, false, true, &schedule);
+    CHECK(dd.size() == 2 && dd[1].width == d[1].width);
+    CHECK(uu.size() == 2 && uu[1].width == u[1].width);
 }
 
 void levels_and_clock() {
@@ -279,7 +338,8 @@ int main() try {
     precision();
     precision_boundaries();
     zone_controls();
-    ajoc_zones();
+    width_controls();
+    ajoc_controls();
     levels_and_clock();
     boundaries();
 } catch (std::string_view error) {
