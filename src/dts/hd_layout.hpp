@@ -15,16 +15,7 @@ namespace ooa::dts {
 // of the last declaration with the same ExSS index. Readers keep one record
 // per index for a continuous read and clear it on reset.
 struct ExssStatics {
-    struct Layer {
-        bool declared{}, inheritable{}; // Inheritable: one presentation and one asset.
-        unsigned reference_clock{}, duration_samples{};
-        unsigned substream_mask{};
-        std::array<unsigned, 4> asset_masks{};
-        unsigned mix_count{};
-        std::array<unsigned, 4> mix_groups{};
-        unsigned asset_index{}, sample_rate{}, channels{}, pcm_bits{}, channel_mask{}, representation_type{};
-        bool one_to_one{}, embedded_stereo{}, embedded_six{};
-    };
+    using Layer = DtsHdDeclaration;
     std::array<Layer, 4> layers{};
     void clear() noexcept { layers = {}; }
 };
@@ -35,6 +26,10 @@ struct ExssStatics {
 // With declared, a present static block is copied for later AUs.
 DtsHdResult parse_exss_directory(const DtsFrame& frame, const ExssStatics::Layer* inherited = nullptr,
                                  ExssStatics::Layer* declared = nullptr) noexcept;
+// Type IV carries ExSS 0 only. Validate every component, including
+// secondary assets, and retain its declaration on a complete access unit.
+DtsAccessUnitResult inspect_hd_transport(std::span<const std::uint8_t> bytes, bool at_end,
+                                          DtsHdDeclaration& declaration) noexcept;
 DtsAccessUnitResult inspect_programmes(std::span<const std::uint8_t> bytes, bool at_end) noexcept;
 // The highest ExSS directory defines the available presentations. In the
 // combined directory, bit 8 * substream + asset identifies one voice.

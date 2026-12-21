@@ -104,10 +104,24 @@ struct DtsHdPresentation {
     unsigned core_substream{}, core_asset{};
 };
 
+// TS 102 114 Tables 7-2 and 7-5. The last explicit static fields of
+// one ExSS index determine how to read the next dynamic descriptor.
+struct DtsHdDeclaration {
+    bool declared{}, inheritable{}; // Inheritable: one presentation and one asset.
+    bool has_upper_layer{}; // A higher directory owns the programme selection.
+    unsigned reference_clock{}, duration_samples{};
+    unsigned substream_mask{};
+    std::array<unsigned, 4> asset_masks{};
+    unsigned mix_count{};
+    std::array<unsigned, 4> mix_groups{};
+    unsigned asset_index{}, sample_rate{}, channels{}, pcm_bits{}, channel_mask{}, representation_type{};
+    bool one_to_one{}, embedded_stereo{}, embedded_six{};
+};
+
 struct DtsHdFrame {
     std::size_t byte_count{}, header_bytes{};
     unsigned index{};
-    // Directory values are known. In an ExSS chain read with a reader's
+    // Directory values are known. On a continuous read with a reader's
     // inheritance state, inherited_static marks values that a substream
     // omitted and took from its last declaration in the same read.
     bool static_fields{}, inherited_static{};

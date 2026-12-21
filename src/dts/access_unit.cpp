@@ -82,13 +82,11 @@ std::string_view append_directory(DtsAccessUnitResult& unit, const DtsHdFrame& n
 
 enum class Scope { all_components, programme, chain };
 
-using Declarations = std::array<dts::ExssStatics::Layer, 4>;
-
-// Only a chain read with state restores omitted static fields. An ExSS 0
-// alone keeps the single-substream behaviour, where readers resolve the
-// omitted layout from their own configured asset.
+// Type IV supplies one directory slot. Programme selection keeps up
+// to four layers. Stateless callers leave both spans empty.
 DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, Scope scope,
-                               const dts::ExssStatics* statics = nullptr, Declarations* declared = nullptr) noexcept {
+                               std::span<const DtsHdDeclaration> statics = {},
+                               std::span<DtsHdDeclaration> declared = {}) noexcept {
     DtsAccessUnitResult unit;
     unit.status = DtsProbeStatus::frame_ready;
     if (bytes.size() < 4 || !possible_exss(bytes)) {
@@ -150,9 +148,19 @@ DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, Scope scope,
         const bool prefix = possible_exss(tail);
         if (prefix && tail.size() < 6 && !at_end) return {DtsProbeStatus::need_more, 0, end + gap + 6};
         const bool more = prefix && tail.size() >= 6 && (tail[5] >> 6);
-        const auto* prior = statics && (index || more) ? &statics->layers[index] : nullptr;
-        const auto directory = dts::parse_exss_directory(layer.frame, prior, declared ? &(*declared)[index] : nullptr);
+        const bool inherit = !statics.empty() && (index || more || statics[index].declared);
+        const auto directory = dts::parse_exss_directory(layer.frame, inherit ? &statics[index] : nullptr,
+                                                         declared.empty() ? nullptr : &declared[index]);
         if (directory.status == DtsHdStatus::error) return invalid(offset, directory.error);
+        // When the top layer disappears, the newly authoritative
+        // directory must declare its programme. Track this role on each
+        // completed AU, including when the static fields did not change.
+        if (!more && directory.frame.inherited_static && statics[index].has_upper_layer)
+            return invalid(offset, "unsupported_dts_exss_inherited_layout");
+        if (!declared.empty()) {
+            if (directory.frame.inherited_static) declared[index] = statics[index];
+            declared[index].has_upper_layer = more;
+        }
         if (!index) unit.hd = directory.frame;
         else if (const auto error = append_directory(unit, directory.frame, offset - unit.consumed_bytes); !error.empty())
             return invalid(offset, error);
@@ -198,6 +206,13 @@ DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
 }
 
 namespace dts {
+DtsAccessUnitResult inspect_hd_transport(Bytes bytes, bool at_end, DtsHdDeclaration& declaration) noexcept {
+    DtsHdDeclaration next{};
+    auto unit = inspect_au(bytes, at_end, Scope::all_components, {&declaration, 1}, {&next, 1});
+    if (unit.status == DtsProbeStatus::frame_ready && next.declared) declaration = next;
+    return unit;
+}
+
 DtsAccessUnitResult inspect_programmes(Bytes bytes, bool at_end) noexcept {
     return inspect_au(bytes, at_end, Scope::programme);
 }
@@ -207,8 +222,8 @@ DtsAccessUnitResult inspect_exss_chain(Bytes bytes, bool at_end) noexcept {
 }
 
 DtsAccessUnitResult inspect_exss_chain(Bytes bytes, bool at_end, ExssStatics& statics) noexcept {
-    Declarations declared{};
-    auto unit = inspect_au(bytes, at_end, Scope::chain, &statics, &declared);
+    std::array<DtsHdDeclaration, 4> declared{};
+    auto unit = inspect_au(bytes, at_end, Scope::chain, statics.layers, declared);
     if (unit.status == DtsProbeStatus::frame_ready)
         for (unsigned i = 0; i < declared.size(); ++i)
             if (declared[i].declared) statics.layers[i] = declared[i];
@@ -216,7 +231,7 @@ DtsAccessUnitResult inspect_exss_chain(Bytes bytes, bool at_end, ExssStatics& st
 }
 
 DtsAccessUnitResult ExssSelection::probe(Bytes bytes, bool at_end) const noexcept {
-    return presentation ? inspect_au(bytes, at_end, Scope::chain, &statics) : inspect_programmes(bytes, at_end);
+    return presentation ? inspect_au(bytes, at_end, Scope::chain, statics.layers) : inspect_programmes(bytes, at_end);
 }
 
 DtsAccessUnitResult ExssSelection::read(Bytes packet) noexcept {

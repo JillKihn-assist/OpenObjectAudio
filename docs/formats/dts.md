@@ -59,7 +59,8 @@ ABI 1.48 的原生读取器按最高编号子流的节目目录选择音频。�
 - 被继承的声明须只有一个节目和一个资产，否则报 `unsupported_dts_exss_inherited_layout`。多资产换序的层因此每个 AU 都须声明。
 - 省略层的资产 ID 须与声明相同，否则报 `dts_exss_inherited_asset_mismatch`。
 - 声明只在整个 AU 通过检查后生效。读取器快照和副本保留已读的声明，reset 清除。
-- 只含 ExSS 0 的 AU 维持原有处理。不读前序的单 AU 检查，包括无状态的 `inspect_exss_chain` 和 `ooa` 命令行对 DTS-HD 容器的逐包探测，仍要求多子流 AU 的各层携带静态目录。
+- 单层 ExSS 0 的连续检查、节目选择和 [Type IV 封装](../TRANSPORT_API.md#dts-hd-type-iv)按同一规则恢复目录。外部主音频的附加资产编号大于零，须先声明混音布局。当上层退出，OOA 要求接管节目选择的那一层重新声明目录。
+- 无状态的单 AU 检查仍要求多子流的各层携带静态目录。对单层的普通资产 0，封装器可直接从前置 Core 取得周期。
 
 `ooa_streams inspect dts` 对使用了继承值的 AU 输出 `"exss_inherited_static":true`，C++ 的 `DtsHdFrame::inherited_static` 含义相同。原生解码、`pack dts-compatible`、IEC 61937 的 `create_dts_compatible` 和 C 读取器都按上述规则读取。
 

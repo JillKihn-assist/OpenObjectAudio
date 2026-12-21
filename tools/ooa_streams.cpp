@@ -1155,7 +1155,8 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
             // Compatible Core extraction selects a programme across the
             // whole ExSS chain. Type IV still carries a single ExSS 0.
             size = static_cast<std::uint32_t>(input.parse([&](Bytes b, bool end) {
-                return presentation ? dts::inspect_exss_chain(b, end, statics) : inspect_dts_access_unit(b, end);
+                return presentation ? dts::inspect_exss_chain(b, end, statics)
+                                    : dts::inspect_hd_transport(b, end, statics.layers[0]);
             }).consumed_bytes);
         }
         if (uhd) emit([&] { return api.push_sequence(handle, input.view().data(), size, &sequence); }, sequence);

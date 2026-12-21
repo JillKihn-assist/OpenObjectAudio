@@ -86,7 +86,9 @@ ooa_hdmi --inspect core.iec
 
 带独立 Core 子流的 AU 从正常的大端 16 位 Core 帧开始，按需填零到 32 位边界，随后是一个 ExSS 0。封装器按 Core 的基础采样率和样本数计算周期，并核对 ExSS 时长。Type IV 的[内嵌 Core](formats/dts.md#exss-内嵌-core)要求每个 AU 携带完整 Core 帧，整个 ExSS 作为载荷传输，保留原同步字。无 Core 的独立 ExSS 0 需要首包声明参考时钟和时长，各资产限独立 XLL 或 LBR。省略静态字段的包沿用最近一次有效声明。相关字段见 [ETSI TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=98)。
 
-独立 LBR 按逻辑资产编号核对时长。每份资产首次出现时须带[解码初始化头](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=156)。按[表 9-11](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=163)计算标称样本数，1/3 或 2/3 带宽再按[附录 E.2.2.3.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=283)增加 50%。仅带同步字或省略同步字的续帧沿用上一 AU 中同一资产的时长。资产中断或 `reset` 后需重新初始化。各资产可用不同采样率，每份时长都须等于 ExSS 周期。任一冲突使整个 AU 返回 `OOA_TRANSPORT_REJECTED`，`error_offset` 指向相关组件起点。
+连续封装按[表 7-2 和表 7-5](formats/dts.md#省略静态字段)恢复上一份有效的混音布局、扬声器映射和嵌入下混标志，再读取当前的增益、矩阵和载荷位置。Core 提供主音频时，ExSS 0 中编号大于零的附加资产须先声明混音布局。重置会清除声明。
+
+独立 LBR 按逻辑资产编号核对时长，包括与独立 Core 同时传送的 Express 资产。每份资产首次出现时须带[解码初始化头](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=156)。按[表 9-11](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=163)计算标称样本数，1/3 或 2/3 带宽再按[附录 E.2.2.3.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=283)增加 50%。仅带同步字或省略同步字的续帧沿用上一 AU 中同一资产的时长。资产中断或 `reset` 后需重新初始化。各资产可用不同采样率，每份时长都须等于 ExSS 周期。任一冲突使整个 AU 返回 `OOA_TRANSPORT_REJECTED`，`error_offset` 指向相关组件起点。
 
 例如 48 kHz 的 Express 扩展帧用 32 kHz 参考时钟计时。4,096 个刻度对应 6,144 个节目样本，双通道载波以 128 kHz 交付 16,384 帧，三者都是 128 ms。超出所选载波容量时，整个 AU 返回 `OOA_TRANSPORT_REJECTED`。变更载波通道数需另建句柄。两种封装均保留跨包 XLL 的原始发送顺序。
 

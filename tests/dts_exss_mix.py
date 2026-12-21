@@ -16,7 +16,7 @@ from dts_exss_chain import substream
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
-from fixtures.dts_embedded import alignment_parts, asset, bits, joined_core, multiplex, split
+from fixtures.dts_embedded import alignment_parts, asset, bits, joined_core, multiplex, omit_static, split
 from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
                               mix_au, stereo_mix, xll_parts)
 from fixtures.mix_resample import resample
@@ -132,6 +132,11 @@ class MixedAudio(unittest.TestCase):
                 self.compare(units, expected)
                 if external:
                     self.decode([units[0][len(self.cores[0]):]], '--presentation', '0', reject=True)
+                    # Asset 1 changes the Core gain even though the later
+                    # descriptors omit their mapping and mixing layout.
+                    continued = [units[0]] + [a + omit_static(u[len(a):])
+                                              for a, u in zip(self.cores[1:], units[1:])]
+                    self.compare(continued, expected)
         # Secondary flag false applies the same control to the contributor.
         units = [mix_au((x, y), (None, Direct((49, 0), secondary=False)))
                  for x, y in zip(self.cores, self.alt)]

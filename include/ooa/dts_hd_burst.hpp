@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/dts_hd.hpp>
 #include <ooa/iec61937.hpp>
 
 namespace ooa {
@@ -11,17 +12,18 @@ namespace ooa {
 [[nodiscard]] Iec61937Result pack_iec61937_dts_hd(std::span<const std::uint8_t> access_unit);
 
 // In a stream, ExSS headers that omit static fields inherit the last
-// declared clock and duration. A standalone ExSS needs an initial declaration.
+// accepted directory and mixing layout. Standalone ExSS needs initial timing.
 class DtsHdBurstPacker {
   public:
     enum class Carrier { eight_channel, two_channel };
     explicit DtsHdBurstPacker(Carrier carrier = Carrier::eight_channel) : carrier_(carrier) {}
     [[nodiscard]] Iec61937Result push(std::span<const std::uint8_t> access_unit);
-    void reset() noexcept { declared_clock_ = declared_ticks_ = lbr_assets_ = 0; }
+    void reset() noexcept { *this = DtsHdBurstPacker(carrier_); }
 
   private:
     Carrier carrier_;
-    unsigned declared_clock_{}, declared_ticks_{};
+    DtsHdDeclaration declaration_{};
+    unsigned lbr_clock_{}, lbr_ticks_{};
     unsigned lbr_assets_{}; // Logical IDs whose decoder duration matched the previous ExSS.
     bool declared_core_{};
 };

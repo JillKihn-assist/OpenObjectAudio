@@ -476,6 +476,9 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame, const dts::ExssStatics::
     for (auto& asset : assets) {
         auto descriptor = fields.descriptor();
         asset.index = descriptor.read(3);
+        // §7.5.3.2. With one implicit asset, a nonzero ID identifies a
+        // supplemental mix. Without its layout even navigation is ambiguous.
+        if (!frame.static_fields && asset.index) throw Failure{"dts_exss_missing_mix_layout"};
         if (used & (1U << asset.index)) throw Failure{"exss_duplicate_asset"};
         used |= 1U << asset.index;
         bool stereo{}, six{};
@@ -490,8 +493,7 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame, const dts::ExssStatics::
     }
     // §§7.5.2–7.5.3.2. ExSS 0 can mix a supplemental asset with primary
     // audio carried outside ExSS. A continuation omits the mixing flag.
-    const bool external_primary = frame.index == 0 && !(used & 1U) &&
-                                  (frame.mix_count || !frame.static_fields);
+    const bool external_primary = frame.index == 0 && !(used & 1U) && frame.mix_count;
     if (!external_primary && (used >> frame.asset_count)) throw Failure{"exss_asset_index"};
     const auto available = used | (external_primary ? 1U : 0U);
     auto presentations = std::span(frame.presentations).first(frame.presentation_count);

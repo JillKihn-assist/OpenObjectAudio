@@ -169,6 +169,23 @@ class Inheritance(unittest.TestCase):
         self.assertEqual(self.inspect([full, moved], reject=True),
                          (len(full), 'dts_exss_inherited_asset_mismatch'))
 
+    def test_programme_directory_change(self):
+        # Each lower layer can omit its static fields while the upper
+        # directory owns the programme. Dropping the upper layer requires
+        # a new top-level declaration, regardless of the previous encoding.
+        a, b, c = self.cores[:3]
+        first = mix_au((a,), (None,), masks=(1,), links=(0,))
+        second = substream((b,), (Direct(61),), (1, 0), links=(0,))
+        third = substream((c,), (Direct(61),), (1, 0, 0), links=(0,))
+        for lower, top, extra in ((b'', first, second), (first, second, third)):
+            omitted = omit_static(top)
+            for middle in (top, omitted):
+                prefix = [lower + top, lower + middle + extra]
+                self.assertEqual(self.inspect([*prefix, lower + omitted], reject=True),
+                                 (sum(map(len, prefix)) + len(lower), 'unsupported_dts_exss_inherited_layout'))
+                restarted = self.inspect([*prefix, lower + top, lower + omitted])
+                self.assertTrue(restarted[-1]['exss_inherited_static'])
+
     def test_unsupported_and_mismatched(self):
         base = self.delay
         _, omitted = self.chains(base)

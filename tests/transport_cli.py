@@ -18,7 +18,8 @@ from dts_express_container import express
 from dts_express_presentations import multiplex as lbr_programmes
 from dts_hd_mp4_cli import hd as core_track
 from dts_mp4_fixture import Track, mp4, pcm_track, track
-from fixtures.dts_embedded import asset, core_parts, embedded, multiplex, omit_static, packet, split, split_core
+from fixtures.dts_embedded import (asset, bits, core_parts, embedded, joined_core, multiplex, omit_static,
+                                   packet, split, split_core)
 from fixtures.dts_mix import Direct, Matrix, mix_au
 from truehd_eight import surround
 from truehd_probe import stereo
@@ -410,6 +411,62 @@ class Delivery(unittest.TestCase):
         xll = (self.root / 'xll-stereo.dts').read_bytes()
         self.reject_pack('dts-hd-2ch', short + xll + sync)
 
+    def test_lbr_with_external_core(self):
+        # Asset 0 is the separate 4096-sample Core. Only the secondary
+        # Express asset has a descriptor and payload in ExSS 0.
+        core = joined_core([core_track(self.root / 'core.dts').samples[0]] * 8)
+
+        def mixed(flags=0x14, init=2, control=Direct(61)):
+            payload = wrap(tonal(2), groups=2, flags=flags, init=init)[36:]
+            nav = bits((2, 0), (2, 2), (14, len(payload) - 1), (1, 1), (2, 0))
+            return core + mix_au((core, (nav, payload)), (None, control), order=(1,), masks=(3,), ticks=4096)
+
+        first, sync = mixed(), mixed(init=1)
+        path, info = self.carrier('dts-hd-2ch', first + sync)
+        self.assertEqual((info['carrier_rate_hz'], info['carrier_frames']), (192000, 32768))
+        self.check_type_iv(path, first + sync, 5, 2)
+        # A 2/3 bandwidth header requires 6144 samples at the same rate.
+        # The Core and ExSS still agree on 4096, but the asset no longer fits.
+        extended = mixed(flags=4)
+        self.reject_pack('dts-hd-2ch', extended)
+        wire = path.read_bytes()
+        offset = len(first) - len(split(first)[1])
+        self.host(None, (wire, [first, sync]), (b'', [sync], 0, offset),
+                  (wire[:65536], [first, extended], 1, len(first) + offset))
+        damaged = bytearray(wire)
+        damaged[20 + ((offset + 10) ^ 1)] = extended[offset + 10]  # LBR flags in little-endian carrier words
+        path.write_bytes(damaged)
+        self.run_tool(hdmi, '--inspect', path, reject=True)
+
+        # The declared mixing configuration changes the position of
+        # navigation fields even when the next AU omits the static block.
+        def continued(au, **changes):
+            return core + omit_static(au[len(core):], **changes)
+
+        inherited = continued(sync)
+        # With no declaration this matrix happens to look like a valid
+        # component header when parsed at the wrong bit position.
+        matrix = continued(mixed(control=Matrix(61, ((61, 0), (0, 61)), post=12, secondary=True)))
+        units = [first, inherited, matrix, sync]
+        path, info = self.carrier('dts-hd-2ch', b''.join(units))
+        self.assertEqual((info['carrier_rate_hz'], info['carrier_frames']), (192000, 65536))
+        self.check_type_iv(path, b''.join(units), 5, 4)
+        raw = self.root / 'raw.bin'
+        rows = subprocess.check_output([streams, 'inspect', 'dts', raw]).splitlines()
+        self.assertEqual([json.loads(r).get('exss_inherited_static', False) for r in rows], [False, True, True, False])
+        self.reject_pack('dts-hd-2ch', matrix)
+        moved = continued(sync, asset_index=2)
+        longer = continued(extended)
+        self.reject_pack('dts-hd-2ch', first + moved)
+        self.reject_pack('dts-hd-2ch', first + longer)
+        self.host(None, (path.read_bytes(), units), (b'', [inherited], 0, len(core)),
+                  (b'', [matrix], 0, len(core)),
+                  (wire[:65536], [first, moved], 1, len(first) + len(core)),
+                  (wire[:65536], [first, longer], 1, len(first) + len(longer) - len(split(extended)[1])))
+
+        path.write_bytes(path.read_bytes()[2 * 65536:])  # Start on the matrix AU.
+        self.run_tool(hdmi, '--inspect', path, reject=True)
+
     def test_compatible_core(self):
         opts = ('--presentation', '0')
         for name, kind, channels in [('ma-stereo', 19, 2), ('xxch-5', 20, 8), ('d4-history', 21, 8)]:
@@ -705,7 +762,7 @@ class Delivery(unittest.TestCase):
                   (b'', omitted[2:3], 0, len(lower(low[2]))),
                   (self.core_carrier(high[2:4]), [full[2], omitted[3]]))
         # A matrix-mixed ExSS 0 only parses with its inherited mixing layout.
-        # Alone, an omitted ExSS 0 keeps the single-substream reading.
+        # As the sole directory it must declare its own programme again.
         matrix = Matrix(61, ((0, 61), (49, 0)))
 
         def mixed(i, omit=()):
