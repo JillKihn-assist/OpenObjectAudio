@@ -69,7 +69,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 
     // The object path exposes synchronous dry stems and OAM on the
     // core clock. It has no STFT format-converter delay to compensate.
-    const bool hoa = mode_ == Mode::hoa;
+    const bool hoa = accepts_hoa();
     const bool spread = mode_ == Mode::spread;
     const bool objects = mode_ == Mode::objects || spread;
     if (c.profile_level < 11 || c.profile_level > 14 || c.sample_rate != 48000 ||
@@ -82,11 +82,11 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if (c.reference_layout.speaker_count > reference_limit[level] ||
         c.groups.size() != unsigned(has_bed) + unsigned(objects) + unsigned(hoa) ||
         (objects && c.groups.back().type != 1) ||
-        (hoa && (has_bed || c.groups.front().type != 3 || c.groups.front().signals != HoaAmbience::channels)))
+        (hoa && c.groups.front().type != 3))
         return "unsupported MPEG-H signal groups";
     const auto bed_count = has_bed ? c.groups.front().signals : 0u;
     const auto object_count = objects ? c.groups.back().signals : 0u;
-    const auto signal_count = hoa ? HoaAmbience::channels : bed_count + object_count;
+    const auto signal_count = hoa ? c.groups.front().signals : bed_count + object_count;
     if (signal_count > signal_limit[level]) return "unsupported MPEG-H signal count";
 
     const auto& group_layout = c.groups.front().layout;
@@ -148,6 +148,10 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         const auto config = *BitReader::from_range({bytes, metadata.bit_offset, metadata.bytes * 8});
         if (auto error = hoa_.emplace().configure(config, c.profile_level, metadata.default_bytes); !error.empty())
             return error;
+        if (mode_ == Mode::hoa_first_order && hoa_->order() != 1)
+            return "unsupported MPEG-H HOA order for first-order reader";
+        if (signal_count != hoa_->channels())
+            return "unsupported MPEG-H HOA transport channel count";
     }
     core_.emplace(std::move(plan), c.element_lengths);
     indices_ = std::move(indices);

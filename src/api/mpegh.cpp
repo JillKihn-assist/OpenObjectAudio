@@ -93,7 +93,7 @@ ooa_status next(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& u
         block.channels = r.decoder.channels();
         block.cicp_layout = r.decoder.cicp_layout();
         block.object_count = r.decoder.object_count();
-        if (r.decoder.mode() == mpegh::FdDecoder::Mode::hoa) {
+        if (r.decoder.mode() == mpegh::FdDecoder::Mode::hoa_first_order) {
             block.hoa_order = 1;
             block.hoa_normalization = OOA_HOA_N3D;
         }
@@ -156,7 +156,7 @@ ooa_status validate(ooa_mpegh_reader* reader, ooa_mpegh_block* out) noexcept {
     if ((mode == Mode::bed && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, speaker_roles)) ||
         (mode == Mode::objects && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, object_updates)) ||
         (mode == Mode::spread && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, object_spreads)) ||
-        (mode == Mode::hoa && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, hoa_normalization)))
+        (mode == Mode::hoa_first_order && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, hoa_normalization)))
         return OOA_ABI_MISMATCH;
 #endif
     return reader->diagnostic.status;
@@ -193,7 +193,7 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
 #ifdef OOA_HAVE_MPEGH_FD
     return guarded([&]() -> ooa_status {
         using Mode = ooa::mpegh::FdDecoder::Mode;
-        const auto mode = flags == OOA_MPEGH_FD_HOA ? Mode::hoa
+        const auto mode = flags == OOA_MPEGH_FD_HOA ? Mode::hoa_first_order
                         : flags == spread_flags ? Mode::spread
                         : flags == OOA_MPEGH_FD_OBJECTS ? Mode::objects
                         : flags == OOA_MPEGH_FD_BED ? Mode::bed : Mode::stereo;

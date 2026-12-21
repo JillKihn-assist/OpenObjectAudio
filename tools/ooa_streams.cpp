@@ -1558,7 +1558,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
         summary << R"(,"mae_preset_id":)" << (preset ? std::to_string(*preset) : "null");
     }
     if (mode == mpegh::FdDecoder::Mode::hoa)
-        summary << R"(,"hoa_order":1,"hoa_normalization":"n3d")";
+        summary << R"(,"hoa_order":)" << decoder.hoa_order() << R"(,"hoa_normalization":"n3d")";
     if (mode == mpegh::FdDecoder::Mode::spread)
         summary << R"(,"uniform_spread":)" << (decoder.uniform_spread() ? "true" : "false");
     summary << R"(,"cicp_layout":)" << decoder.cicp_layout() << R"(,"cicp_speakers":[)";
@@ -1928,7 +1928,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_MPEGH_FD
     "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
-    "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D.\n"
+    "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports fixed ambient ACN/N3D (orders 1-3).\n"
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
     "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
 #endif

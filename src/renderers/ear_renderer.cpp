@@ -8,6 +8,7 @@
 #include "allocentric_direct.hpp"
 #include "psr_extent.hpp"
 #include "../adm_screen.hpp"
+#include "../hoa_basis.hpp"
 #include "../nominal_speaker.hpp"
 #include "../sample_interpolation.hpp"
 
@@ -1103,13 +1104,8 @@ struct HoaCalculator {
     using History = std::map<FilterId, detail::HoaNfcFilter>;
     std::vector<float> filtered;
 
-    static double factorial_ratio(std::uint32_t n, std::uint32_t m) { // (n - m)! / (n + m)!
-        double ratio = 1;
-        for (std::uint32_t k = n - m + 1; k <= n + m; ++k) ratio /= k;
-        return ratio;
-    }
     static double norm(HoaNormalization normalization, std::uint32_t n, std::uint32_t m) {
-        const double sn3d = std::sqrt(factorial_ratio(n, m));
+        const double sn3d = detail::sn3d_factor(n, m);
         if (normalization == HoaNormalization::n3d) return std::sqrt(2.0 * n + 1) * sn3d;
         if (normalization == HoaNormalization::sn3d) return sn3d;
         // FuMa (BS.2076-2 section 9.2), relative to SN3D, orders up to 3.
@@ -1147,32 +1143,10 @@ struct HoaCalculator {
         }
         const std::size_t count = missing.size();
         std::vector<double> d(channels * count), y(count), legendre((top + 1) * (top + 1));
-        // The N3D harmonics of the components at node p, into y.
-        const auto harmonics = [&](const Node& node) {
-            // P_n^m(sin elevation) without the Condon-Shortley phase, by the
-            // usual recurrences in n for each m.
-            const double x = std::sin(node.elevation * std::numbers::pi / 180), s = std::sqrt((1 - x) * (1 + x));
-            double diagonal = 1;
-            for (std::uint32_t m = 0; m <= top; ++m) {
-                if (m > 0) diagonal *= (2.0 * m - 1) * s;
-                legendre[m * (top + 1) + m] = diagonal;
-                if (m + 1 <= top) legendre[(m + 1) * (top + 1) + m] = x * (2.0 * m + 1) * diagonal;
-                for (std::uint32_t n = m + 2; n <= top; ++n)
-                    legendre[n * (top + 1) + m] = ((2.0 * n - 1) * x * legendre[(n - 1) * (top + 1) + m] -
-                                                   (n + m - 1.0) * legendre[(n - 2) * (top + 1) + m]) / (n - m);
-            }
-            const double azimuth = node.azimuth * std::numbers::pi / 180;
-            for (std::size_t k = 0; k < count; ++k) {
-                const auto& c = missing[k];
-                const auto m = static_cast<std::uint32_t>(std::abs(c.degree));
-                const double angle = c.degree > 0   ? std::numbers::sqrt2 * std::cos(m * azimuth)
-                                     : c.degree < 0 ? std::numbers::sqrt2 * std::sin(m * azimuth)
-                                                    : 1.0;
-                y[k] = norm(HoaNormalization::n3d, c.order, m) * legendre[c.order * (top + 1) + m] * angle;
-            }
-        };
         for (std::size_t p = 0; p < quadrature.size(); ++p) {
-            harmonics(quadrature[p]);
+            const auto& node = quadrature[p];
+            const detail::N3dBasis basis(top, node.azimuth, node.elevation, legendre);
+            for (std::size_t k = 0; k < count; ++k) y[k] = basis(missing[k].order, missing[k].degree);
             const double* g = &virtual_gains[p * channels];
             for (std::size_t ch = 0; ch < channels; ++ch)
                 for (std::size_t k = 0; k < count; ++k) d[ch * count + k] += quadrature[p].weight * g[ch] * y[k];

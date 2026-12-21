@@ -22,11 +22,13 @@ struct FdResult {
 // out-of-band configuration. MHAS carries its configuration in packets.
 class FdDecoder {
 public:
-    enum class Mode { stereo, bed, objects, spread, hoa };
+    enum class Mode { stereo, bed, objects, spread, hoa, hoa_first_order };
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {}) : mode_(mode), mae_(mae) {}
     [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
+    [[nodiscard]] bool accepts_hoa() const noexcept { return mode_ == Mode::hoa || mode_ == Mode::hoa_first_order; }
+    [[nodiscard]] unsigned hoa_order() const noexcept { return hoa_ ? hoa_->order() : 0; }
     [[nodiscard]] unsigned object_count() const noexcept { return oam_ ? oam_->count() : 0; }
     [[nodiscard]] bool uniform_spread() const noexcept { return oam_ && oam_->uniform_spread(); }
     [[nodiscard]] std::span<const ObjectRamp> object_updates() const noexcept {
@@ -36,7 +38,7 @@ public:
     [[nodiscard]] std::span<const std::uint32_t> cicp_speakers() const noexcept { return indices_; }
     [[nodiscard]] std::span<const SpeakerRole> speakers() const noexcept { return speakers_; }
     [[nodiscard]] unsigned channels() const noexcept {
-        return hoa_ ? HoaAmbience::channels : static_cast<unsigned>(speakers_.size()) + object_count();
+        return hoa_ ? hoa_->channels() : static_cast<unsigned>(speakers_.size()) + object_count();
     }
     using Bytes = std::span<const std::uint8_t>;
     [[nodiscard]] std::string_view configure(Bytes raw_config);

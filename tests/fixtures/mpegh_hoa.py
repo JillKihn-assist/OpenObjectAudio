@@ -32,7 +32,10 @@ def config(*, hoa=None, sequence='PSS', preroll=False, default=0, level=12, refe
     elements = '11' '0011' '0000' '00' if preroll else ''
     core = ''.join(ELEMENT[k] for k in sequence)
     elements += core + ext if last else ext + core
-    return align(header + group + f'{len(sequence) + preroll:04b}' + '0' + elements + '0')
+    # numElements - 1 includes the HOA extension and optional AudioPreRoll.
+    extra = len(sequence) + preroll
+    size = f'{extra:04b}' if extra < 15 else '1111' + f'{extra-15:08b}'
+    return align(header + group + size + '0' + elements + '0')
 
 
 def metadata(start, changes, exceptions, *, maximum=4):
