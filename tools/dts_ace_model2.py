@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check OOA's local-peak masking rule against the AndroidX model-2 streams.
+"""Check OOA's local-peak rule against AndroidX model-0 and model-2 streams.
 
-Assume unary21, per-bin-tail, nonnegative initial balances at AU 184
-and 186, and matching left/right first indices in band zero at AU 185
-and 186. Only the packet boundaries come from ooa_streams.
+Under unary21 and per-bin-tail, bound initial deficits even if negative
+balances and unequal first indices are allowed. Only the packet boundaries
+come from ooa_streams. The separate symmetry comparison adds assumptions.
 """
 import argparse
+from itertools import product
 from pathlib import Path
 import subprocess
 
 from dts_ace_budget import (Bits, MAXIMUM, WIDTH, base_curve, differential, inspect,
                             intervals, read_androidx, step, stream_headers, trajectories)
-from dts_ace_refinement import control, width
+from dts_ace_refinement import control, curve, width
 from extract_dts_ace import PIN, checked, rows
 
 
@@ -31,10 +32,40 @@ def coefficients(pdf):
     return offset, temporal, spectral, list(map(int, bands[5]))
 
 
-def suffix(headers):
+def model_zero(headers, capacity, options):
+    """Bands 4..7 must lie on the same unadjusted curve if RMS keeps rising."""
+    root = headers[164]
+    target = len(root.data) - root.start - 2 * (21 - root.coded)
+    # As in dts_ace_budget.curve_bounds, subtract a conservative 1/4
+    # log unit for each neighbouring band's offset and width change.
+    rises = [high[0] - low[1] - 256 for levels in root.primary for low, high in zip(levels, levels[1:])]
+    if min(rises) <= 0 or any(root.adjustments):
+        raise ValueError('expected rising RMS and zero explicit adjustments')
+    floor = curve(root, target - (len(root.data) - 60) // 2)
+    ceiling = curve(root, target)
+    # Each band's base quota is monotone in the Q10 intercept.
+    vectors = set()
+    for t in range(8192):
+        base = base_curve(t, root.parameter, 8)
+        if all(floor[b] <= q <= ceiling[b] for b, q in enumerate(base)):
+            vectors.add(tuple(base[4:]))
+    other = [list(map(min, zip(*(v for q, v in choices.items() if q >= low))))
+             for b, (choices, low) in enumerate(zip(options, floor + [0])) if not 4 <= b <= 7]
+    gaps = []
+    for j, available in enumerate(capacity):
+        joint = min(sum(options[b][q][j] for b, q in enumerate(v, 4)) for v in vectors)
+        tail = 2 * (21 - headers[165 + j].coded)
+        gaps.append(joint + sum(v[j] for v in other) + tail - available)
+    print(f'  AU 164 bands 4..7: {len(vectors)} joint quotas, minimum RMS rise {min(rises)} Q10')
+    band5 = sorted({v[1] for v in vectors})
+    later = sorted({options[5][q][182 - 165] for q in band5})
+    print(f'  Band 5 quotas at AU 164: {intervals(band5)}, AU 182: {intervals(later)}')
+    print(f'  AU 165..184 lower bounds on allocated minus available bits: {gaps}')
+
+
+def suffix(headers, capacity, options):
     # AU 165 drops the suffix, so its later quotas are independent of
     # AU 164. The preceding coded band's width also follows from the budget.
-    capacity, options = trajectories(headers, 164, 184)
     start = headers[165].coded
     tail = []
     for choices in options[start:headers[184].coded]:
@@ -53,16 +84,42 @@ def suffix(headers):
     positions = sorted({len(headers[184].data) - capacity[-1] + 2 * n for _, n in states})
     print(f'  AU 184 bands {start}..{headers[184].coded - 1}: {tail}, prefix budget {room}, '
           f'band {start - 1} starts {positions}')
-    return widths, positions
+    return [{184: (widths, pos)} for pos in positions]
 
 
-def adjustment_bound(headers, tables, widths, pos):
-    # Table 9-46. Bound all sync contributions, then propagate the
-    # time predictor with the entire +/- 1/2 refinement interval.
+def refinement_paths(headers, capacity, options):
+    """Joint refinement starts at AU 182..184, independent of the balance."""
+    frames = range(182, 185)
+    # An initial quota fixes a triple of widths for one band. Sum those
+    # triples over the prefix without mixing different histories across AUs.
+    prefix = headers[165].coded - 1
+    starts = {tuple(len(headers[au].data) - cap for au, cap in zip(frames, capacity[-3:]))}
+    suffixes = []
+    for b, choices in enumerate(options):
+        triples = {tuple(width(b, q) if b < headers[au].coded else 1
+                         for au, q in zip(frames, v[-3:])) for v in choices.values()}
+        if b < prefix:
+            starts = {tuple(p + 2 * n for p, n in zip(start, triple))
+                      for start in starts for triple in triples}
+        else:
+            suffixes.append(triples)
+    # Only the last band before the dropped region still has more than
+    # one width triple. All higher bands are rebuilt from zero reference.
+    for suffix_widths in product(*suffixes):
+        for start in starts:
+            yield {au: ([0] * prefix + list(widths), pos)
+                   for au, widths, pos in zip(frames, zip(*suffix_widths), start)}
+
+
+def propagate_levels(headers, tables, frames, history, refinements):
+    # Table 9-46. Propagate the time predictor with +/- 1/2 refinement
+    # uncertainty except where known first indices narrow the interval.
     offset, temporal, spectral, _ = tables
-    low, high = [[x] * 42 for x in (-21 * 32 * 1024, 21 * 32 * 1024)]
-    bits = Bits(headers[184].data, pos)
-    for au in range(94, 186):
+    low, high = (row.copy() for row in history)
+    for au in frames:
+        if au in refinements:
+            widths, pos = refinements[au]
+            bits = Bits(headers[au].data, pos)
         frequency = [0, 0]
         previous = [0, 0]
         for i, symbol in enumerate(headers[au].symbols):
@@ -76,13 +133,17 @@ def adjustment_bound(headers, tables, widths, pos):
                 low[i] += offset[b]
                 high[i] += offset[b]
             else:
-                # Table 9-74. At AU 184 the known first index confines
+                # Table 9-74. Each known first index confines
                 # all possible late corrections to its subinterval.
-                n = widths[b] if au == 184 else 0
-                index = bits.read(n)
+                n = widths[b] if au in refinements else 0
+                index = bits.read(n) if n else 0
                 low[i] += (index << (10 - n)) - 512
                 high[i] += ((index + 1) << (10 - n)) - 512
+    return low, high
 
+
+def adjustment_bound(headers, tables, history, refinements):
+    low, high = propagate_levels(headers, tables, range(182, 186), history, refinements)
     result = []
     for b in range(headers[185].coded):
         neighbours = [j for j in (b - 1, b + 1) if 0 <= j < 21]
@@ -100,15 +161,7 @@ def first_codes(data, quota):
     return data[:n], data[n:2*n]
 
 
-def check_pair(headers, tables):
-    h, successor = headers[185], headers[186]
-    if (h.model, successor.model) != (2, 4) or not (h.equal_residuals and successor.equal_residuals):
-        raise ValueError('unexpected model-2 control fields')
-    widths, positions = suffix(headers)
-    bounds = [adjustment_bound(headers, tables, widths, pos) for pos in positions]
-    upper = list(map(max, zip(*bounds)))
-    target = len(h.data) - h.start - 2 * (21 - h.coded)
-
+def successor_map(successor):
     # Check that every reference gives the same end for every code.
     pos = successor.start
     predicted = []
@@ -120,7 +173,60 @@ def check_pair(headers, tables):
             ends.add(bits.position)
         pos, = ends
         predicted.append(choices)
+    return predicted, pos
 
+
+def deficit_bounds(base, target, predicted, room, minimum, bounds):
+    upper = list(map(max, zip(*bounds)))
+    # The trial t=2048 fits and every band already exceeds its VQ floor.
+    trial = base(2048)
+    if sum(trial) + sum(upper) > target or any(q < m for q, m in zip(trial, minimum)):
+        raise ValueError('lower trial needs a different budget or VQ floor')
+    split = len(predicted)
+    high_cap = max(sum(row[split:]) for row in bounds)
+    # Two independent bounds on AU 186 spending for each AU 185 intercept.
+    # One sums the smallest possible predicted quotas. The other uses
+    # the fact that the next intercept must overshoot the AU 185 target.
+    deficits = {}
+    for t in range(2048, 8192):
+        current = base(t)
+        if sum(map(min, current, MAXIMUM)) > target:
+            break
+        least = reduction = 0
+        for choices, lo, extra in zip(predicted, current, upper):
+            domain = range(lo, min(lo + extra, max(choices)) + 1)
+            least += min(choices[q] for q in domain)
+            reduction += max(q - choices[q] for q in domain)
+        following = base(t + 1)
+        jump = sum(following[:split]) - sum(current[:split])
+        low_needed = target + 1 - jump - sum(following[split:]) - high_cap
+        deficits[t] = max(least, low_needed - reduction) - room
+    print(f'  AU 182..184: {len(bounds)} refinement paths, high-band adjustment <= {high_cap}')
+    print(f'  AU 186 allocated minus available >= {min(deficits.values())} bits')
+    return deficits
+
+
+def check_pair(headers, tables, capacity, options):
+    h, successor = headers[185], headers[186]
+    if (h.model, successor.model) != (2, 4):
+        raise ValueError('unexpected model-2 control fields')
+    target = len(h.data) - h.start - 2 * (21 - h.coded)
+    predicted, pos = successor_map(successor)
+    split = successor.coded
+    room = len(successor.data) - pos - 2 * (21 - split)
+
+    def base(t):
+        return [x + a for x, a in zip(base_curve(t, h.parameter, h.coded), h.adjustments)]
+
+    # Every sync residual has magnitude <= 32 and all frequency weights
+    # are at most one. AU 93..181 is common to all refinement paths.
+    initial = [[x] * 42 for x in (-21 * 32 * 1024, 21 * 32 * 1024)]
+    history = propagate_levels(headers, tables, range(94, 182), initial, {})
+    bounds = [adjustment_bound(headers, tables, history, path)
+              for path in refinement_paths(headers, capacity, options)]
+    deficits = deficit_bounds(base, target, predicted, room, tables[3], bounds)
+
+    print('  Additional assumption: equal first L/R codes at band 0 in AU 185/186')
     valid = []
     for q, after in predicted[0].items():
         left, right = first_codes(h.data[h.start:], q)
@@ -130,16 +236,11 @@ def check_pair(headers, tables):
     # Band zero has no slope term. Invert the rounded-down base quota.
     last = ((max(valid) - h.adjustments[0] + 1) * 1024 - 1) // (2 * WIDTH[0])
     print(f'  AU 186 first refinement at {pos}, AU 185 band 0 quotas {intervals(valid)}, intercept <= {last}')
+    print(f'  AU 186 allocated minus available >= {min(d for t, d in deficits.items() if t <= last)} bits')
 
-    def base(t):
-        return [x + a for x, a in zip(base_curve(t, h.parameter, h.coded), h.adjustments)]
-
-    # The trial t=2048 fits and every band already exceeds its VQ floor.
-    trial = base(2048)
-    if sum(trial) + sum(upper) > target or any(q < m for q, m in zip(trial, tables[3])):
-        raise ValueError('lower trial needs a different budget or VQ floor')
-    split = successor.coded
-    room = len(successor.data) - pos - 2 * (21 - split)
+    print('  Further assumption: nonnegative AU 184/186 balances')
+    bounds = [adjustment_bound(headers, tables, history, path) for path in suffix(headers, capacity, options)]
+    upper = list(map(max, zip(*bounds)))
     # Bound the low bands by reversing the actual AU 186 deltas.
     limits = [x + y for x, y in zip(base(last), upper)]
     for b, choices in enumerate(predicted):
@@ -163,15 +264,17 @@ if __name__ == '__main__':
     data = read_androidx(args.androidx)
     packets = inspect(args.tool, data)
     tables = coefficients(args.pdf)
-    print('Assumptions: unary21, per-bin-tail, nonnegative AU 184/186 balances, '
-          'equal L/R first indices in band 0 at AU 185/186')
+    pairs = {i: stream_headers(packets, data, i) for i in range(1, 5)}
+    print('Assumptions: unary21, per-bin-tail, local-peak adjustment estimates')
     # The other two pairs start at model 1. Their actual first codes
     # can be read directly, without any assumption on masking or symmetry.
     for index in (1, 3):
-        headers = stream_headers(packets, data, index)
-        for au, (body, quotas, _) in enumerate(control(headers, 185, 186, 1), 185):
+        for au, (body, quotas, _) in enumerate(control(pairs[index], 185, 186, 1), 185):
             left, right = first_codes(body, quotas[0])
             print(f'Control pair {index} AU {au} band 0 quota {quotas[0]}, L/R {left}/{right}')
-    for index in (2, 4):
+    for index, headers in pairs.items():
         print(f'Stereo pair {index} (one-based)')
-        check_pair(stream_headers(packets, data, index), tables)
+        capacity, options = trajectories(headers, 164, 184)
+        model_zero(headers, capacity, options)
+        if headers[185].model == 2:
+            check_pair(headers, tables, capacity, options)
