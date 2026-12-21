@@ -65,7 +65,9 @@ TrueHD 输入可用 [`--mat-version`](hdmi.md#windows-描述符与端点查询) 
 
 `submitted_frames` 仅计成功释放的完整缓冲，包含启动前预装，可能领先于硬件进度。`clock_position / (double)clock_frequency` 是 [IAudioClock 报告的流内秒数](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)，`qpc_100ns` 是该次测量对应的性能计数器时间。设备位置可暂时保持不变。`GetPosition` 返回 `S_FALSE` 时，位置和计数器时间仍有效，精度有所降低。适配器重试一次，若仍为 `S_FALSE`，使用第二次读数并照常检查时钟和超时。重试失败时保留上次已确认的读数并报告失败码。位置或性能计数器倒退、继续提交时播放时钟已超过已提交区间、队列首帧跳变均报告 `discontinuity`。整包交付至 `END` 后，最后一次 `pump` 等待设备时钟追上已提交时长才返回 `drained`。该时刻只描述 Windows 端点，接收端缓存、解码延迟和扬声器实际发声时刻仍需独立测量。
 
-`pump(timeout_ms)` 接受 1 至 4,294,967,294 毫秒，默认 2,000 毫秒。一次调用的事件等待与末包排空共用同一截止时间。设备时钟的停滞时间从启动或上次观测到位置前进时算起，跨 `pump` 调用累计。事件唤醒和排空轮询时若位置持续不变达到该时长，也会返回 `timeout`。线程调度和驱动调用可能延迟实际返回。主线程可通过工作线程的取消标志在两次调用之间停止交付。系统错误保留在 `hresult`。设备或资源失效、音频服务停止返回 `interrupted`，事件停止到达可能先触发 `timeout`。按[微软指定端点的恢复流程](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error)，宿主停下生产线程，重置队列，从可独立起播的 AU 重新预装，再用相同或新选定的端点调用 `start`。恢复时重新协商格式和设备时钟。跨设备续播需要宿主重新定位。
+`pump(timeout_ms)` 接受 1 至 4,294,967,294 毫秒，默认 2,000 毫秒。一次调用的事件等待与末包排空共用同一截止时间。设备时钟的停滞时间从启动或上次观测到位置前进时算起，包含两次调用之间的间隔。适配器按本次 `timeout_ms` 扣除已停滞时间，余量用尽时立即返回 `timeout`。[WaitForSingleObject](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) 接收向上取整的剩余毫秒数。事件唤醒和排空轮询均在取得位置后按原始精度核对两个期限。仅在两者到期前观测到位置前进，才重新计算停滞期限。线程调度和驱动调用可能延迟实际返回。
+
+主线程可通过工作线程的取消标志在两次调用之间停止交付。系统错误保留在 `hresult`。设备或资源失效、音频服务停止返回 `interrupted`，事件停止到达可能先触发 `timeout`。按[微软指定端点的恢复流程](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error)，宿主停下生产线程，重置队列，从可独立起播的 AU 重新预装，再用相同或新选定的端点调用 `start`。恢复时重新协商格式和设备时钟。跨设备续播需要宿主重新定位。
 
 ## 验证范围
 
@@ -74,4 +76,8 @@ cmake --build build --config Release --target ooa_wasapi_tests
 ctest --test-dir build -C Release -R '^ooa\.wasapi$' --output-on-failure
 ```
 
-[模拟端点测试](../../tests/wasapi_tests.cpp)把自写 AU 送入真实传输队列，以离线检查器核对描述符，逐字节比较五类载波。测试覆盖节目参数冲突、协商失败后复用队列、驱动对齐、预装、跨周期、短读、时钟回退、设备失效和重开。可控时钟核对事件等待与排空共用的 100 毫秒预算，并验证跨两次调用的 80 毫秒停滞上限和第 79 毫秒恢复的情形。连续低精度读数测试用五个 2,304 帧的设备缓冲交付三个 MAT 1.0 周期，逐字节核对全部 11,520 帧，另测重试时设备失效和位置回退。Windows x64 设备层与宿主示例通过交叉编译和链接。测试进程只使用内存端点，实际驱动协商、设备时钟、硬件切换与接收端解码待实测。
+[模拟端点测试](../../tests/wasapi_tests.cpp)把自写 AU 送入真实传输队列，以离线检查器核对描述符，逐字节比较五类载波。测试覆盖节目参数冲突、协商失败后复用队列、驱动对齐、预装、跨周期、短读、时钟回退、设备失效和重开。可控时钟核对事件等待与排空共用的 100 毫秒预算，并验证跨两次调用的 80 毫秒停滞上限。
+
+MAT 1.0 使用五个 2,304 帧的设备缓冲交付三个周期。首次唤醒已停滞 79.5 毫秒，第二次等待只剩 0.5 毫秒。位置在 79.999 毫秒前进时，全部 11,520 帧逐字节吻合。位置在 80 毫秒才前进、等待超时或调用间隔耗尽余量时，已提交帧数和队列读指针均停在 4,608。另测连续低精度读数、重试时设备失效和位置回退。
+
+Windows x64 设备层与宿主示例通过交叉编译和链接。测试进程只使用内存端点，实际驱动协商、设备时钟、硬件切换与接收端解码待实测。

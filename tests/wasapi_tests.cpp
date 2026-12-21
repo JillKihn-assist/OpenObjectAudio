@@ -395,6 +395,58 @@ void stalled_drain() {
     }
 }
 
+void stalled_event_wait() {
+    using namespace std::chrono_literals;
+    struct DelayedEvent : Endpoint {
+        std::chrono::microseconds second_delay{};
+        int wait(unsigned timeout) {
+            const auto delay = waits == 0 ? 79500us : waits == 1 ? second_delay : 1000us;
+            if (delay > std::chrono::milliseconds(timeout)) {
+                ++waits;
+                ManualClock::time += std::chrono::milliseconds(timeout);
+                return timed_out;
+            }
+            ManualClock::time += delay;
+            return Endpoint::wait(timeout);
+        }
+    };
+    struct Timing {
+        std::chrono::microseconds worker_gap, event_delay;
+    };
+    for (const auto [gap, delay] : {Timing{0us, 499us}, Timing{0us, 500us},
+                                    Timing{0us, 200ms}, Timing{500us, 0us}}) {
+        Source source(OOA_TRANSPORT_TRUEHD_MAT);
+        for (const auto& unit : hdmi_fixture::mat_units()) source.push(unit);
+        source.finish();
+        DelayedEvent device;
+        device.frames = 2304;
+        device.second_delay = delay;
+        Session<DelayedEvent, ManualClock> session(device);
+        CHECK(session.start(L"id", source.queue, stereo).state == State::running);
+        const auto start = ManualClock::now();
+        auto status = session.pump(80);
+        CHECK(status.state == State::running && status.clock_position == 0);
+        ManualClock::time += gap;
+        status = session.pump(80);
+        if (gap + delay < 500us) {
+            CHECK(status.state == State::running && status.clock_position == 3 * device.frames);
+            while (status.state == State::running) status = session.pump(80);
+            CHECK(status.state == State::drained && device.received == source.wire);
+        } else {
+            // A late clock advance and a missing event both end the run.
+            // WaitForSingleObject can only express the last 500 us as 1 ms.
+            CHECK(status.state == State::timeout && status.submitted_frames == 2 * device.frames);
+            CHECK(ManualClock::now() - start == (delay == 200ms ? 80500us : 80ms));
+            CHECK(status.hresult == (delay == 200ms ? Endpoint::timed_out : 0));
+            CHECK(device.waits == (gap == 500us ? 1u : 2u));
+            CHECK(device.releases == 2 && device.stops == 1 && !device.active);
+            ooa_transport_period next{};
+            CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK);
+            CHECK(next.first_carrier_frame == status.submitted_frames);
+        }
+    }
+}
+
 void imprecise_clock() {
     // Three MAT periods span five device packets. Both readings on every
     // event and on the final drain poll report reduced precision.
@@ -480,6 +532,7 @@ int main() {
     buffer_retry();
     drain_deadline();
     stalled_drain();
+    stalled_event_wait();
     imprecise_clock();
     failures();
     return 0;

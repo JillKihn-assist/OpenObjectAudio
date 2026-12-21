@@ -94,7 +94,9 @@ class Session {
             return false;
         }
         const auto now = Clock::now();
-        if (now - pump_start >= timeout) {
+        // A position first observed at or after the stall deadline cannot
+        // renew it. A fresh reading only extends the stall limit, not pump().
+        if (now - pump_start >= timeout || now - last_progress_ >= timeout) {
             close(State::timeout);
             return false;
         }
@@ -105,11 +107,6 @@ class Session {
         if (position > status_.clock_position) last_progress_ = now;
         status_.clock_position = position;
         status_.qpc_100ns = qpc;
-        // A stall can span several events and continue into the drain loop.
-        if (now - last_progress_ >= timeout) {
-            close(State::timeout);
-            return false;
-        }
         return true;
     }
 
@@ -185,7 +182,12 @@ public:
         if (!timeout_ms || timeout_ms == UINT32_MAX) return close(State::timeout);
         const auto timeout = std::chrono::milliseconds(timeout_ms);
         const auto pump_start = Clock::now();
-        if (auto hr = device_.wait(timeout_ms)) return failed(hr);
+        const auto stalled = pump_start - last_progress_;
+        if (stalled >= timeout) return close(State::timeout);
+        // Windows waits in whole milliseconds. sample_clock checks the
+        // exact deadline after wakeup, including a fractional remainder.
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(timeout - stalled);
+        if (auto hr = device_.wait(static_cast<std::uint32_t>(remaining.count()))) return failed(hr);
         if (!sample_clock(pump_start, timeout)) return status_;
         const auto end = static_cast<double>(status_.submitted_frames) / status_.carrier_rate_hz;
         const auto state = retry_ ? State::running : prepare();
