@@ -91,6 +91,74 @@ void motion() {
     CHECK(next[1].active && next[1].gain == 1 && next[1].priority == 1);
 }
 
+void precision() {
+    OamdState state;
+    // One-byte tables with each flag in isolation. The Z increment is
+    // added to the signed base, even for a negative zero sign code.
+    const auto axes = state.decode(pack(
+        "0 1 0 001 000000 00 "
+        "0 1 011111 011111 0 0000 1 1 1 0000 0 1 001 10 0 "
+        "0 1 011111 011111 0 0000 1 1 1 0000 0 1 010 00 0 "
+        "0 1 011111 011111 0 0000 1 1 1 0000 0 1 100 01 0"), 3, true, 2048, true);
+    CHECK(axes.size() == 3);
+    CHECK(axes[0].x == 154.0 / 310 && axes[0].y == .5 && axes[0].z == 0);
+    CHECK(axes[1].x == .5 && axes[1].y == 156.0 / 310 && axes[1].z == 0);
+    CHECK(axes[2].x == .5 && axes[2].y == .5 && axes[2].z == 2.0 / 75);
+
+    // Absolute (11,42,-4), full reuse, zone-only update, then a delta
+    // of (-4,+3,+2) from the standard grid with new fifths (-1,+1,+2).
+    const auto motion = state.decode(pack(
+        "0 1 0 100 000000 00 000001 00 000010 00 000011 00 "
+        "0 1 001011 101010 0 0100 1 1 1 0001 0 1 111 01 11 00 0 0000 "
+        "0 1 1 0 "
+        "0 1 0 1 010 1 0 "
+        "0 1 0 1 001 1 100 011 010 1 0001 0 1 111 10 00 01 0 0000"), 1, true, 2048, true);
+    CHECK(motion.size() == 4);
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(motion[i].x == 57.0 / 310 && motion[i].y == 208.0 / 310);
+        CHECK(motion[i].z == -19.0 / 75);
+    }
+    CHECK(motion[3].x == 34.0 / 310 && motion[3].y == 226.0 / 310 && motion[3].z == -8.0 / 75);
+    CHECK(state.decode(pack("0 1 0 000"), 1, false, 2048, false).empty());
+    const auto next = state.decode(pack("0 1 0 001 000000 00 0 1 0 1 001 1 001 111 111 0"),
+                                   1, false, 2048, false);
+    CHECK(next.size() == 1);
+    CHECK(next[0].x == 8.0 / 62 && next[0].y == 44.0 / 62 && next[0].z == -3.0 / 15);
+}
+
+void precision_boundaries() {
+    OamdState state;
+    // An absolute code of 63 saturates to 62 before the refinement.
+    // The next delta overshoots all three walls by one step, so the
+    // inward two-fifths corrections still leave the result on the walls.
+    const auto edges = state.decode(pack(
+        "0 1 0 010 000000 00 000001 00 "
+        "0 1 111111 000000 0 1111 1 1 1 0001 0 1 111 11 01 01 0 0000 "
+        "0 1 0 1 001 1 001 111 111 1 0001 0 1 111 11 01 01 0 0000"), 1, true, 2048, true);
+    CHECK(edges.size() == 2);
+    CHECK(edges[0].x == 308.0 / 310 && edges[0].y == 2.0 / 310 && edges[0].z == -73.0 / 75);
+    CHECK(edges[1].x == 1 && edges[1].y == 0 && edges[1].z == -1);
+
+    const std::string update = "0 1 0 001 000000 00 0 1 0 1 001 0 011111 011111 1 0000 1 ";
+    reject(state, pack(update + "0001 0 1 111 00"), 1, false); // Two bytes declared.
+    reject(state, pack(update + "0000 0 1 111 00 10 01 0 0000"), 1, false); // Values exceed table.
+    reject(state, pack(update + "0000 0 1 001 00 1 011"), 1, false); // Headphone bits outside table.
+    for (const auto fields : {"0000 0 0 0 00000",                  // No precision.
+                              "0000 1 1 001 00 0",                 // Trim disable.
+                              "0001 0 1 111 00 10 01 1 101 0",    // Headphone metadata.
+                              "0001 0 1 111 00 10 01 0 0001",     // Reserved bit.
+                              "0001 0 1 001 00 0 00000000"})      // Reserved byte.
+        reject(state, pack(update + fields), 1, false, 2048, true);
+    reject(state, pack("0 1 0 001 000000 00 0 1 1 1 0000 0 1 001 01 0"), 1, false, 2048, true);
+
+    // Rejected updates leave the clipped predictors intact. An empty
+    // presence mask has zero residuals and two bits of alignment.
+    const auto back = state.decode(pack("0 1 0 001 000000 00 0 1 0 1 001 1 111 001 001 1 0000 0 1 000 0 00"),
+                                   1, false, 2048, false);
+    CHECK(back.size() == 1);
+    CHECK(back[0].x == 61.0 / 62 && back[0].y == 1.0 / 62 && back[0].z == -14.0 / 15);
+}
+
 void levels_and_clock() {
     OamdState state;
     const auto updates = state.decode(pack(
@@ -137,6 +205,8 @@ void boundaries() {
 
 int main() try {
     motion();
+    precision();
+    precision_boundaries();
     levels_and_clock();
     boundaries();
 } catch (std::string_view error) {

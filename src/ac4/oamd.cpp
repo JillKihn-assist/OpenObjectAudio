@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 
 namespace ooa::ac4 {
 namespace {
@@ -89,31 +90,36 @@ struct Metadata {
         if (code) u.priority = read(5) / 31.0;
     }
 
-    // §6.3.9.8.4 uses standard-precision grid points as predictors.
-    double delta(double previous, int scale, int minimum) {
+    // §6.3.9.8.4. Refinements are at most 2/5 of a step, so the nearest
+    // grid point is always the standard predictor, even at a clipped wall.
+    int delta(double previous, int scale) {
         const auto code = static_cast<int>(read(3));
         const auto change = code < 4 ? code : code - 8;
         const auto base = static_cast<int>(std::round(previous * scale));
-        return std::clamp(base + change, minimum, scale) / static_cast<double>(scale);
+        return base + change;
     }
 
-    void render(ObjectUpdate& u, bool no_delta) {
+    struct Grid { double x, y, z; };
+
+    std::optional<Grid> render(const ObjectUpdate& u, bool no_delta) {
         // PART_REUSE sends other, zone, position in that order.
         unsigned mask = 7;
         if (!no_delta) {
             if (read()) mask = 0;
             else if (read()) mask = read(3);
         }
+        std::optional<Grid> position;
         if (mask & 1) {
+            auto& grid = position.emplace();
             if (!no_delta && read()) {
-                u.x = delta(u.x, 62, 0);
-                u.y = delta(u.y, 62, 0);
-                u.z = delta(u.z, 15, -15);
+                grid.x = delta(u.x, 62);
+                grid.y = delta(u.y, 62);
+                grid.z = delta(u.z, 15);
             } else {
-                u.x = std::min(62U, read(6)) / 62.0;
-                u.y = std::min(62U, read(6)) / 62.0;
+                grid.x = std::min(62U, read(6));
+                grid.y = std::min(62U, read(6));
                 const auto sign = read() ? 1.0 : -1.0;
-                u.z = sign * read(4) / 15.0;
+                grid.z = sign * read(4);
             }
         }
         if (mask & 2) {
@@ -131,9 +137,45 @@ struct Metadata {
         }
         if ((mask & 4) && !read() && read(4))
             throw "unsupported AC-4 OAMD additional rendering properties"sv;
+        return position;
+    }
+
+    // §§6.2.8.5, 6.2.8.10–11. The table can start between bytes and
+    // must contain its own flags, including the trailing b_headphone.
+    std::array<int, 3> precision(bool active_dynamic, bool position_updated) {
+        const auto length = 8 * (1 + read(4));
+        auto table = bits;
+        if (!table.limit(length)) throw "truncated AC-4 OAMD object extension"sv;
+        Metadata field{table};
+        const bool trim_disabled = field.read();
+        const bool extended = active_dynamic && field.read();
+        const auto mask = extended ? field.read(3) : 0;
+        // §3.4 and tables 122–125. Flags arrive Z, Y, X (index 0
+        // first), followed by the selected values in X, Y, Z order.
+        constexpr int values[]{1, 2, -1, -2};
+        std::array<int, 3> fifths{};
+        for (unsigned axis = 0; axis < 3; ++axis)
+            if (mask & (1U << axis)) fifths[axis] = values[field.read(2)];
+        const bool headphone = field.read();
+        if (headphone) (void)field.read(3);
+        if (trim_disabled) throw "unsupported AC-4 OAMD object trim"sv;
+        if (headphone) throw "unsupported AC-4 OAMD object headphone metadata"sv;
+        if (!extended) throw "unsupported AC-4 OAMD object extension"sv;
+        if (mask && !position_updated) throw "unsupported AC-4 OAMD precision on reused position"sv;
+        if (table.remaining_bits() >= 8 || field.read(static_cast<unsigned>(table.remaining_bits())))
+            throw "unsupported AC-4 OAMD reserved object data"sv;
+        (void)bits.skip(length);
+        return fifths;
+    }
+
+    // Clamp after adding the signed refinement to the signed base.
+    static double coordinate(double base, int fifths, double minimum, double scale) {
+        if (!fifths) return std::clamp(base, minimum, scale) / scale;
+        return std::clamp(base * 5 + fifths, minimum * 5, scale * 5) / (scale * 5);
     }
 
     void update(ObjectUpdate& u, bool no_delta, const ObjectUpdate* neighbor, bool dynamic) {
+        std::optional<Grid> position;
         if (read()) {
             u.active = false;
             u.gain = u.priority = 0;
@@ -141,13 +183,15 @@ struct Metadata {
             u.z = 0;
         } else {
             if (no_delta || !read()) basic(u, neighbor);
-            if (dynamic) render(u, no_delta);
+            if (dynamic) position = render(u, no_delta);
             u.active = true;
         }
-        if (read()) {
-            const auto size = 1 + read(4);
-            if (size > bits.remaining_bits() / 8) throw "truncated AC-4 OAMD object extension"sv;
-            throw "unsupported AC-4 OAMD object extension"sv;
+        std::array<int, 3> fifths{};
+        if (read()) fifths = precision(dynamic && u.active, position.has_value());
+        if (position) {
+            u.x = coordinate(position->x, fifths[0], 0, 62);
+            u.y = coordinate(position->y, fifths[1], 0, 62);
+            u.z = coordinate(position->z, fifths[2], -15, 15);
         }
     }
 };
