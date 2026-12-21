@@ -396,6 +396,8 @@ if(BUILD_TESTING)
     endif()
     ooa_stream_test(ac4_probe ooa_ac4)
     if(TARGET ooa_ac4_asf)
+        add_test(NAME ooa.ac4_mp4_selection COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_mp4.py" $<TARGET_FILE:ooa_streams> Ac4Selection)
         ooa_stream_test(ac4_asf ooa_ac4_asf)
         ooa_stream_test(ac4_oamd ooa_ac4_asf)
         ooa_stream_test(ac4_synthesis ooa_ac4_asf)

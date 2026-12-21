@@ -173,6 +173,13 @@ class HighRateMovie(AjocFile):
         self.assertEqual(self.run_file(data, *CODED)[0]['frames'], 1600)
         self.run_file(data, *MOVIE, reject=True)
 
+    def test_dsi_matches_coding_and_object_widths(self):
+        parts = split(adaptive_program(5, True, index=3, triple=True), 11, 4)
+        for objects, downmix in ((0, 0), (6, 0), (5, 5), (6, 4)):
+            with self.subTest(objects=objects, downmix=downmix):
+                dsi = config(11, 4, objects=objects, downmix=downmix)
+                self.run_file(track(parts, 11, 4, dsi=dsi), *CODED, kind='ac4-ajoc-adaptive', reject=True)
+
     def test_dsi_toc_and_sample_timing(self):
         for index, fraction, divisor, multiplier in ((8, 2, 1, 1), (8, 2, 1, 2), (11, 4, 2, 1)):
             with self.subTest(index=index, divisor=divisor, multiplier=multiplier):

@@ -41,6 +41,21 @@ def mono_record(identifier=None, *, multiply=0, fraction=0):
     return bytes([1, len(body)]) + body
 
 
+def object_record(identifier=None, *, enabled=None, compat=1):
+    # Part 2 E.10–11. One group with two dynamic objects. The optional
+    # filter includes one reserved byte before the group descriptor.
+    fields = [(31, 5), (compat, 3), (identifier is not None, 1)]
+    if identifier is not None:
+        fields += [(identifier & 31, 5)]
+    fields += [(0, 21), (enabled is not None, 1)]
+    if enabled is not None:
+        fields += [(enabled, 1), (1, 8), (0, 8)]
+    body = bits(fields + [(4, 3), (1, 8), (0, 4), (4, 4), (0, 5)])
+    if identifier is not None and identifier >= 32:
+        body += bits([(0, 6), (1, 1), (identifier, 9)])
+    return bytes([1, len(body)]) + body
+
+
 def two_clocks(identified=True):
     # 59.94 fps, two mono groups. Presentation 1 references substream 2,
     # presentation 33 carries twice the rate in substreams 3 and 4.
@@ -179,6 +194,18 @@ class Ac4Movies(MovieTest):
         self.check([directory(8)], [4004], dsi=cfg)
         self.inspect(movie([directory(8)], [4004], dsi=cfg[:-1])[0], reject=True)
 
+    def test_catalogue_preserves_dsi_order(self):
+        from fixtures.ac4_presentations import objects
+
+        records = [object_record(33), b'\x09\x01\x00', object_record(1, enabled=False), object_record(6)]
+        data, _ = movie([objects(i, ids=(1, 33))[4:] for i in range(2)], [2048]*2, scale=48000,
+                        dsi=dsi_v1(13, presentations=records))
+        first, second = self.inspect(data)
+        self.assertEqual((first['dsi_version'], first['dsi_presentations']), (1, 4))
+        self.assertEqual([(r['index'], r['id'], r['enabled'], r.get('toc_index'))
+                          for r in first['dsi_programs']], [(0, 33, 1, 1), (2, 1, 0, None), (3, 6, 1, None)])
+        self.assertNotIn('dsi_programs', second)
+
     def test_dsi_presentation_boundaries(self):
         # One mono substream in the two presentation syntaxes. Version 1
         # also carries an alternative name, a target and an extended ID.
@@ -244,6 +271,120 @@ class Ac4Movies(MovieTest):
             self.assertIn(f'byte {pos + len(mono(0))}:', error)
 
 
+class Ac4Selection(unittest.TestCase):
+    kind = 'ac4-objects'
+
+    def run_file(self, data, *args, **options):
+        from ac4_ajoc_cli import AjocFile
+        return AjocFile.run_file(self, data, *args, **options)
+
+    def decode(self, packets, records, *selector, start=None, **options):
+        data, _ = movie([p[4:] for p in packets], [2048]*len(packets), scale=48000,
+                        dsi=dsi_v1(13, presentations=records), start=start)
+        return self.run_file(data, '--coded-stream', '1', *selector, **options)
+
+    def test_dsi_ordinal_and_extended_id(self):
+        from ac4_objects_cli import frame
+        from ac4_stereo_cli import X, Y, pair
+        from fixtures.ac4_presentations import objects
+
+        # Both programs signal short ID 1. Program 33 carries the second
+        # spectrum, moving from TOC slot 1 to 0 while its DSI slot is fixed.
+        packets = [objects(i, ids=(1, 33), enabled=(None, True), order=order)
+                   for i, order in enumerate(((0, 1), (1, 0)))]
+        expected = self.run_file(b''.join(frame(2, i, audio=pair(x=X[:1], y=Y[:1])) for i in range(2)))[1]
+        a, b = object_record(1), object_record(33, enabled=True)
+        future = b'\x09\x01\x00'
+        for start in (None, 2**34):
+            for records, index in (([b, a], 0), ([b], 0), ([future, a, b], 2)):
+                for selector in (('--presentation', str(index)), ('--presentation-id', '33')):
+                    with self.subTest(start=start, index=index, selector=selector):
+                        report, pcm = self.decode(packets, records, *selector, start=start)
+                        self.assertEqual(pcm, expected)
+                        self.assertEqual((report['presentation_index'], report['presentation_id']), (1, 33))
+
+    def test_dsi_and_toc_must_agree(self):
+        from fixtures.ac4_presentations import objects
+
+        first = objects(0, ids=(1, 33))
+        a, b = object_record(1), object_record(33)
+        disabled = object_record(33, enabled=False)
+        extension_only = object_record()[2:] + bits([(0, 6), (1, 1), (33, 9)])
+        for records, selector in [
+            ([a], ('--presentation-id', '33')),  # TOC only
+            ([b], ('--presentation-id', '1')),   # overridden short ID
+            ([b], ('--presentation', '1')),      # TOC index outside DSI
+            ([object_record(7)], ('--presentation', '0')),
+            ([b, b], ('--presentation-id', '33')),
+            ([b, disabled], ('--presentation', '0')),
+            ([disabled], ('--presentation-id', '33')),
+            ([bytes([1, len(extension_only)]) + extension_only], ('--presentation-id', '33')),
+            ([b'\x09\x01\x00', b], ('--presentation', '0')),
+        ]:
+            with self.subTest(records=records, selector=selector):
+                self.decode([first], records, *selector, reject=True)
+        # Re-resolve each sample. A later missing or disabled TOC entry
+        # aborts the export and discards the partial PCM file.
+        for last in (objects(1, ids=(1, 7)), objects(1, ids=(1, 33), enabled=(None, False))):
+            self.decode([first, last], [b], '--presentation', '0', reject=True)
+
+    def test_default_selection_respects_descriptors(self):
+        from ac4_objects_cli import frame
+        from fixtures.ac4_presentations import objects
+
+        one = frame(2, 0)
+        two = objects(0, ids=(1, 33))
+        for start in (None, 2**35):
+            for bad in (object_record(enabled=False), object_record(7), b'\x09\x00',
+                        object_record(compat=0), object_record(compat=5), mono_record()):
+                with self.subTest(start=start, record=bad):
+                    self.decode([one], [bad], start=start, reject=True)
+            for bad in (object_record(33, compat=0), object_record(33, compat=5),
+                        mono_record(33)):
+                for option in (('--presentation', '0'), ('--presentation-id', '33')):
+                    self.decode([two], [bad], *option, start=start, reject=True)
+
+    def test_anonymous_requires_singletons(self):
+        from ac4_objects_cli import frame
+        from fixtures.ac4_presentations import objects
+
+        packet = frame(2, 0)
+        record = object_record()
+        expected = self.run_file(packet)[1]
+        self.assertEqual(self.decode([packet], [])[1], expected)
+        self.assertEqual(self.decode([packet], [record], '--presentation', '0')[1], expected)
+        for records in ([], [record, record], [object_record(0)]):
+            self.decode([packet], records, '--presentation', '0', reject=True)
+        self.decode([objects(0, ids=(None, 7))], [record], '--presentation', '0', reject=True)
+
+    def test_part1_dsi_versions(self):
+        from ac4_mono_cli import frame
+        from fixtures.ac4_presentations import channels
+
+        def record(identifier, envelope):
+            # Part 1 E.4a. The DSI v1 envelope carries version 0 and
+            # config 31 instead of the single-substream flag.
+            fields = [(31, 5)] if envelope else [(1, 1), (0, 10)]
+            fields += [(0, 3), (1, 1), (identifier, 5), (0, 17)]
+            if envelope:
+                fields += [(1, 24)]
+            body = bits(fields + [(0, 11)])
+            return bytes([0, len(body)]) + body if envelope else body
+
+        v0 = bits([(0, 11), (13, 4), (2, 9)]) + record(0, False) + record(7, False)
+        v1 = dsi_v1(13, 0, version=0, presentations=[record(7, True), record(0, True)])
+        expected = [self.run_file(frame(0, sign, 44100), kind='ac4-asf')[1] for sign in (1, -1)]
+        for config, index in ((v0, 1), (v1, 0)):
+            data, _ = movie([channels(0)[4:]], [2048], scale=44100, dsi=config)
+            for flag, value, source in (('--presentation', index, 1), ('--presentation-id', 0, 0)):
+                _, pcm = self.run_file(data, '--coded-stream', '1', flag, str(value), kind='ac4-asf')
+                self.assertEqual(pcm, expected[source])
+        # An ordinal in DSI v1 still needs a unique TOC match, even for
+        # Part 1 membership IDs that may legally occur more than once.
+        data, _ = movie([channels(0, ids=(7, 7))[4:]], [2048], scale=44100, dsi=v1)
+        self.run_file(data, '--coded-stream', '1', '--presentation', '0', kind='ac4-asf', reject=True)
+
+
 if __name__ == '__main__':
-    Ac4Movies.tool = sys.argv.pop(1)
-    unittest.main()
+    Ac4Movies.tool = Ac4Selection.tool = sys.argv.pop(1)
+    unittest.main(defaultTest='Ac4Movies')

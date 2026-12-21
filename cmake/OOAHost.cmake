@@ -145,9 +145,13 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/ac4_zones.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
             add_test(NAME ooa.ac4_precision_python COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_precision.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
+            add_test(NAME ooa.ac4_presentations COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_presentations.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
             add_test(NAME ooa.ac4_hfr COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_hfr.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
             if(OOA_AC4_AJOC_TABLES_DIR)
+                add_test(NAME ooa.ac4_presentation_hfr COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/ac4_presentation_hfr.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
                 add_test(NAME ooa.ac4_hfr_ajoc COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/ac4_hfr_ajoc.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>
                     --ajoc-header "${OOA_AC4_AJOC_TABLES_DIR}/ooa_ac4_ajoc.hpp")
