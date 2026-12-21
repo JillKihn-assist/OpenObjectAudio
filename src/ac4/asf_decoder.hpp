@@ -21,6 +21,15 @@ namespace ooa::ac4 {
 // sync frame or MP4 sample. Conversion needs the following frame's leading samples.
 class AsfDecoder {
 public:
+    // The selected TOC index is resolved afresh on each transmission.
+    struct Input {
+        const Ac4Inspection& info;
+        std::span<const std::uint8_t> bytes;
+        unsigned index;
+        bool selected;
+        const Ac4Presentation& program() const { return info.programs[index]; }
+    };
+
     struct Result {
         std::string_view error{};
         std::vector<float> pcm{}; // Interleaved. Empty during resampler or QMF priming.
@@ -46,26 +55,22 @@ public:
         downmix_oamd_.set_bind_divergence(enabled);
 #endif
     }
-    [[nodiscard]] Result decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                bool multichannel = true, bool seven_channel = true);
+    [[nodiscard]] Result decode(const Input& input, bool multichannel = true, bool seven_channel = true);
     // Part 2, one direct dynamic object substream. channels() counts
     // object signals in element output order. channel_mode() is UINT32_MAX.
     // Select the IMDCT or shared object QMF clock for the whole stream.
-    [[nodiscard]] Result decode_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                        bool bind_oamd = false, bool direct_qmf = false);
+    [[nodiscard]] Result decode_objects(const Input& input, bool bind_oamd = false, bool direct_qmf = false);
     // Part 2 static downmix only. The 5.X output is channel-based.
-    [[nodiscard]] Result decode_ajoc_core(const Ac4Inspection& info, std::span<const std::uint8_t> bytes);
+    [[nodiscard]] Result decode_ajoc_core(const Input& input);
     static constexpr unsigned max_ajoc_objects = 17; // Full-band objects only.
     static constexpr unsigned object_lfe_first = UINT32_MAX - 1;
 #ifdef OOA_HAVE_AC4_AJOC
     // Core binds the first OAMD portion. More than three full-band
     // signals require the caller to select the matrix input order (Qin).
-    [[nodiscard]] Result decode_ajoc_adaptive_core(const Ac4Inspection& info,
-                                                   std::span<const std::uint8_t> bytes, bool qin_order = false);
+    [[nodiscard]] Result decode_ajoc_adaptive_core(const Input& input, bool qin_order = false);
     // Reconstructed signals with in-band updates. Select either static
     // or adaptive downmix for the stream. Wet processing is independent.
-    [[nodiscard]] Result decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                             bool allow_wet = false, bool adaptive = false);
+    [[nodiscard]] Result decode_ajoc_objects(const Input& input, bool allow_wet = false, bool adaptive = false);
 #endif
     [[nodiscard]] std::vector<float> finish();
     [[nodiscard]] unsigned sample_rate() const noexcept { return rate_; }
@@ -83,7 +88,7 @@ private:
     static bool reconstructs(Output output) {
         return output == Output::ajoc_objects || output == Output::ajoc_wet;
     }
-    Result decode_part2(const Ac4Inspection& info, std::span<const std::uint8_t> bytes, Output output,
+    Result decode_part2(const Input& input, Output output,
                         bool adaptive = false, bool qin_order = false);
     struct Payload {
         std::span<const std::uint8_t> audio, metadata, presentation, oamd;
@@ -97,11 +102,14 @@ private:
         std::vector<std::uint8_t> presentation, oamd;
         Ac4Assembler audio;
     };
-    Result submit(const Ac4Inspection& info, const Ac4Group& group,
-                  std::span<const std::uint8_t> bytes, Output output);
+    Result submit(const Input& input, const Ac4Group& group, Output output);
     Result decode_audio(const Ac4Frame& transport, const Ac4Presentation& program,
                         const Ac4Group& group, Output output, Payload data);
     std::optional<Fragments> fragments_;
+    struct Source {
+        std::optional<unsigned> id, audio, presentation, oamd;
+    };
+    Source source_;
     unsigned fraction_{1}, transmission_index_{};
     bool allow_hfr_{};
     std::vector<Synthesis> transforms_;

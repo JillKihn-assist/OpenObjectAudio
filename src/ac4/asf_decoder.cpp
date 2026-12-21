@@ -50,12 +50,11 @@ unsigned dialogue_data(BitReader& bits, bool independent, unsigned objects, unsi
 #endif
 } // namespace
 
-AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                      bool multichannel, bool seven_channel) {
+AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, bool seven_channel) {
+    const auto& info = input.info;
     const auto& frame = info.frame;
-    if (frame.bitstream_version > 1 || info.programs.size() != 1)
-        return {"unsupported AC-4 presentation layout (requires one Part 1 presentation)"};
-    const auto& program = info.programs.front();
+    if (frame.bitstream_version > 1) return {"unsupported AC-4 Part 1 presentation layout"};
+    const auto& program = input.program();
     if (program.version || program.groups.size() != 1 || program.rate_factor != 1)
         return {"unsupported AC-4 substream layout (requires one full-rate Part 1 substream)"};
     if (program.md_compat == 5 || program.md_compat == 6)
@@ -72,46 +71,43 @@ AsfDecoder::Result AsfDecoder::decode(const Ac4Inspection& info, std::span<const
     if (count > 6 && program.md_compat < 4) return {"AC-4 main configuration exceeds md_compat level"};
     if (count > 2 && !multichannel) return {"unsupported AC-4 multichannel output without opt-in"};
     if (count > 6 && !seven_channel) return {"unsupported AC-4 7.X output without opt-in"};
-    // For one full-rate Part 1 audio substream the global flag describes
-    // exactly this I-frame flag (§4.3.3.2.7).
-    if (frame.iframe_global != (audio.independent_mask != 0)) return {"conflicting AC-4 I-frame flags"};
-    return submit(info, group, bytes, Output::channels);
+    // Part 1 §4.3.3.2.7: another presentation can clear the global flag.
+    if (frame.iframe_global ? !audio.independent_mask : info.programs.size() == 1 && audio.independent_mask)
+        return {"conflicting AC-4 I-frame flags"};
+    return submit(input, group, Output::channels);
 }
 
-AsfDecoder::Result AsfDecoder::decode_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                             bool bind_oamd, bool direct_qmf) {
+AsfDecoder::Result AsfDecoder::decode_objects(const Input& input, bool bind_oamd, bool direct_qmf) {
     if (direct_qmf) {
 #ifdef OOA_HAVE_AC4_AJOC
-        return decode_part2(info, bytes, bind_oamd ? Output::bound_qmf : Output::signals_qmf);
+        return decode_part2(input, bind_oamd ? Output::bound_qmf : Output::signals_qmf);
 #else
         return {"unsupported AC-4 direct object QMF output"};
 #endif
     }
-    return decode_part2(info, bytes, bind_oamd ? Output::bound : Output::signals);
+    return decode_part2(input, bind_oamd ? Output::bound : Output::signals);
 }
 
-AsfDecoder::Result AsfDecoder::decode_ajoc_core(const Ac4Inspection& info, std::span<const std::uint8_t> bytes) {
-    return decode_part2(info, bytes, Output::ajoc_core);
+AsfDecoder::Result AsfDecoder::decode_ajoc_core(const Input& input) {
+    return decode_part2(input, Output::ajoc_core);
 }
 
 #ifdef OOA_HAVE_AC4_AJOC
-AsfDecoder::Result AsfDecoder::decode_ajoc_adaptive_core(const Ac4Inspection& info,
-                                                         std::span<const std::uint8_t> bytes, bool qin_order) {
-    return decode_part2(info, bytes, Output::ajoc_core, true, qin_order);
+AsfDecoder::Result AsfDecoder::decode_ajoc_adaptive_core(const Input& input, bool qin_order) {
+    return decode_part2(input, Output::ajoc_core, true, qin_order);
 }
 
-AsfDecoder::Result AsfDecoder::decode_ajoc_objects(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                                   bool allow_wet, bool adaptive) {
-    return decode_part2(info, bytes, allow_wet ? Output::ajoc_wet : Output::ajoc_objects, adaptive);
+AsfDecoder::Result AsfDecoder::decode_ajoc_objects(const Input& input, bool allow_wet, bool adaptive) {
+    return decode_part2(input, allow_wet ? Output::ajoc_wet : Output::ajoc_objects, adaptive);
 }
 #endif
 
-AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
-                                           Output output, bool adaptive, bool qin_order) {
-    if (info.frame.bitstream_version != 2 || info.programs.size() != 1)
+AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, bool adaptive, bool qin_order) {
+    const auto& info = input.info;
+    if (info.frame.bitstream_version != 2)
         return {"unsupported AC-4 object presentation layout"};
-    const auto& program = info.programs.front();
-    if (program.version != 1 || !program.enabled || program.alternative || program.groups.size() != 1 ||
+    const auto& program = input.program();
+    if (program.version != 1 || program.alternative || program.groups.size() != 1 ||
         program.rate_factor != 1)
         return {"unsupported AC-4 object presentation (requires a single group at rate_factor 1)"};
     if (program.rate_fraction > 1 && !allow_hfr_)
@@ -162,13 +158,43 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span
     if ((binds_direct(output) || binds_ajoc) && group.oamd_substream &&
         info.frame.iframe_global && !group.oamd_independent)
         return {.error = "conflicting AC-4 OAMD I-frame flags", .oamd_error = true};
-    return submit(info, group, bytes, output);
+    return submit(input, group, output);
 }
 
-AsfDecoder::Result AsfDecoder::submit(const Ac4Inspection& info, const Ac4Group& group,
-                                      std::span<const std::uint8_t> bytes, Output output) {
-    const auto& program = info.programs.front();
+AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group, Output output) {
+    const auto& info = input.info;
+    const auto bytes = input.bytes;
+    const auto& program = input.program();
     const auto& audio = group.audio.front();
+    const bool binds = binds_direct(output) || reconstructs(output) || (audio.ajoc && !audio.ajoc_static_downmix);
+    if (input.selected) {
+        if ((rate_ || fragments_) && source_.id != program.id)
+            return {"unsupported AC-4 presentation identity change"};
+        if (!fragments_) {
+            // Only TOC ordering can change freely. A dependent payload
+            // cannot use prediction state saved for another substream.
+            if (rate_ && info.frame.sequence_counter) {
+                if ((!audio.independent_mask && source_.audio != audio.substream_index) ||
+                    (!program.independent && source_.presentation != program.presentation_substream))
+                    return {"unsupported AC-4 dependent substream change"};
+                if (binds && group.oamd_substream != source_.oamd) {
+                    if (group.oamd_substream && !group.oamd_independent)
+                        return {.error = "unsupported AC-4 dependent OAMD change", .oamd_error = true};
+                    if (binds_direct(output)) oamd_.reset_history();
+                }
+            }
+            source_ = {program.id, audio.substream_index, program.presentation_substream, group.oamd_substream};
+        }
+    }
+
+    // Global random access covers all presentations. For an explicit
+    // selection only the payloads consumed by this path must restart.
+    if (!fragments_ && (!rate_ || !info.frame.sequence_counter) && !info.frame.iframe_global) {
+        if (!input.selected || !audio.independent_mask || (program.presentation_substream && !program.independent))
+            return {"expected an independent AC-4 start frame"};
+        if (binds && group.oamd_substream && !group.oamd_independent)
+            return {.error = "expected independent AC-4 OAMD start", .oamd_error = true};
+    }
     const auto& sub = info.substreams[*audio.substream_index];
     const auto data = [&](std::optional<unsigned> index) {
         if (!index) return std::span<const std::uint8_t>{};
@@ -209,7 +235,7 @@ AsfDecoder::Result AsfDecoder::submit(const Ac4Inspection& info, const Ac4Group&
             return {"AC-4 presentation changed during assembly"};
     }
     auto& first = *fragments_;
-    auto assembled = first.audio.push(info, bytes, 0);
+    auto assembled = first.audio.push(info, bytes, 0, audio.substream_index);
     if (!assembled.error.empty()) return {assembled.error};
     if (info.frame.sequence_counter % fraction_ && !presentation.empty())
         return {"unsupported AC-4 presentation data in continuation"};
@@ -248,7 +274,6 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
         return {"unsupported AC-4 output layout change"};
     const auto sequence = frame.sequence_counter;
     const bool start = !rate_ || !sequence;
-    if (start && !frame.iframe_global) return {"expected an independent AC-4 start frame"};
     if (!start && sequence_ && sequence != sequence_ % 1020 + 1) return {"missing AC-4 transmission frame"};
     const auto payload = data.audio;
     const auto spectrum = decode_asf(frame, audio, payload);
@@ -258,6 +283,12 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     const auto n = spectrum.lines[0].size();
     Result result;
     const auto interval = clock_.advance(transport, fraction_, data.second_sequence);
+    if (!sequence) {
+        oamd_.reset_history();
+#ifdef OOA_HAVE_AC4_AJOC
+        downmix_oamd_.reset_history();
+#endif
+    }
     BitReader tail(payload);
     if (audio.ajoc) (void)tail.skip(spectrum.consumed_bits);
 #ifdef OOA_HAVE_AC4_AJOC

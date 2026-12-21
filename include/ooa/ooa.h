@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 84u
+#define OOA_ABI_MINOR 85u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -248,7 +248,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_OAMD_PRECISION, OOA_CAP_AC4_OAMD_ZONES,
        OOA_CAP_MPEGH_FD_HOA_HIGHER, OOA_CAP_AC4_OAMD_DIVERGENCE,
        OOA_CAP_MPEGH_FD_PREDICTION, OOA_CAP_AC4_AJOC_GROUP_TIMING, OOA_CAP_MPEGH_FD_HOA_DIRECTIONS,
-       OOA_CAP_AC4_HFR };
+       OOA_CAP_AC4_HFR, OOA_CAP_AC4_PRESENTATION };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1755,13 +1755,25 @@ enum {
        across 2 or 4 transmission AUs as well as ordinary frames. For
        fragmented OBJECTS, WET or ADAPTIVE also set OOA_AC4_AJOC_RATES.
        Supply a block through audio_frame_rate_index on push and finish. */
-    OOA_AC4_HFR = 32768u
+    OOA_AC4_HFR = 32768u,
+    /* ABI 1.85. Query OOA_CAP_AC4_PRESENTATION with zero flags. Select
+       one presentation for Part 1 channels or for direct objects and
+       A-JOC in bitstream version 2. The selectors are mutually exclusive
+       and can be combined with HFR. Supply config through
+       presentation and blocks through presentation_id_present on push
+       and finish. With neither selector, the TOC must have a single
+       presentation. Missing or ambiguous selections return OOA_UNSUPPORTED. */
+    OOA_AC4_PRESENTATION_INDEX = 65536u,
+    OOA_AC4_PRESENTATION_ID = 131072u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
     uint64_t epoch;
+    /* ABI 1.85. Zero-based index in the full TOC or unique signalled
+       presentation ID, according to required_flags. Zero is valid for both. */
+    uint32_t presentation;
 } ooa_ac4_config;
 /* ABI 1.64. Each update addresses one zero-based interleaved signal.
    PCM offsets are relative to this block. Positions are room coordinates
@@ -1787,6 +1799,8 @@ typedef struct {
    Each block carries one complete audio frame and its metadata. For
    split frames, access_unit, source_byte_offset, frame_rate_index,
    sequence_counter and independent refer to the first transmission AU.
+   independent reports the global I-frame flag. A selected presentation
+   can start independently while another requires earlier AUs.
    source_bytes sums the input bytes across all AUs of the audio frame.
    lookahead_access_units is the steady-state bound in transmission AUs
    following the first, (F - 1) + F * L for rate_fraction F and codec
@@ -1826,6 +1840,10 @@ typedef struct {
        and its audio frame rate index. Ordinary frames report 1 and
        frame_rate_index, including when HFR is enabled. */
     uint32_t rate_fraction, audio_frame_rate_index;
+    /* ABI 1.85. Selected zero-based index and total presentation count
+       in the first transmission AU's TOC. Read presentation_id only
+       when presentation_id_present is set. */
+    uint32_t presentation_index, presentation_count, presentation_id, presentation_id_present;
 } ooa_ac4_block;
 
 /* ABI 1.63. Optional MPEG-H LC frequency-domain stereo reader.

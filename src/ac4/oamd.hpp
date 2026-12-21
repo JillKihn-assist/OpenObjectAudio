@@ -39,6 +39,7 @@ struct OamdSchedule {
 class OamdState {
 public:
     // Opt in only for consumers that receive the zone and snap properties.
+    void reset_history() noexcept { previous_.clear(); }
     void set_bind_zones(bool enabled) noexcept { bind_zones_ = enabled; }
     void set_bind_divergence(bool enabled) noexcept { bind_divergence_ = enabled; }
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,

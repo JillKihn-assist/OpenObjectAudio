@@ -46,15 +46,18 @@ class Dsi {
 
     // TS 103 190-1, E.4a. DSI v1 moves the presentation version to
     // the envelope and uses configuration 31 for the single-stream case.
-    void presentation_v0(bool envelope) {
+    Mp4Config::Presentation presentation_v0(bool envelope) {
+        Mp4Config::Presentation p;
         bool single = !envelope && get(1);
         const auto config = get(5);
+        p.config = config;
         if (envelope) single = config == 31;
         else skip(5);
         if (config != 6) {
-            skip(3);
-            if (get(1)) skip(5); // presentation_id
-            skip(2 + 5 + 10); // frame rate multiplier and EMDF
+            p.md_compat = get(3);
+            if (get(1)) p.id = get(5);
+            p.factor = 1u << get(2);
+            skip(5 + 10); // EMDF
             if (envelope) skip(24); // channel groups
             if (single) {
                 substream();
@@ -71,46 +74,52 @@ class Dsi {
         }
         if (config == 6 || get(1)) skip(15 * get(7)); // additional EMDF substreams
         (void)bits.align_to_byte();
+        return p;
     }
 
     // TS 103 190-2, E.11.1.
-    void group() {
-        skip(2);
-        const auto channels = get(1);
-        const auto count = get(8);
-        for (unsigned i = 0; i < count; ++i) {
+    Mp4Config::Group group() {
+        Mp4Config::Group g;
+        g.present = get(1);
+        g.hsf = get(1);
+        g.channels = get(1);
+        g.count = get(8);
+        for (unsigned i = 0; i < g.count; ++i) {
             skip(2);
             if (get(1)) skip(5); // bitrate indicator
-            if (channels) {
+            if (g.channels) {
                 skip(24);
             } else {
-                if (get(1)) { // A-JOC
-                    if (!get(1)) skip(4);
-                    skip(6);
+                g.ajoc = get(1);
+                if (g.ajoc) {
+                    g.static_downmix = get(1);
+                    if (!g.static_downmix) g.downmix = 1 + get(4);
+                    g.upmix = 1 + get(6);
                 }
                 skip(4); // object composition
             }
         }
         content();
+        return g;
     }
 
     // TS 103 190-2, E.10.1 and E.12.1.
-    void presentation_v1(Mp4Config& dsi) {
-        Mp4Config::Clock clock;
+    Mp4Config::Presentation presentation_v1(unsigned rate) {
+        Mp4Config::Presentation p;
         const auto config = get(5);
+        p.config = config;
         if (config != 6) {
-            skip(3);
-            if (get(1)) clock.id = get(5);
+            p.md_compat = get(3);
+            if (get(1)) p.id = get(5);
             // Tables E.12–13 encode powers of two. §6.2.1.4 only
             // signals fractions for presentations with factor 1.
-            const auto rate = dsi.frame_rate_index;
             const auto max_factor = (rate >= 2 && rate <= 4) ? 4u :
                                     (rate <= 1 || (rate >= 7 && rate <= 9)) ? 2u : 1u;
             const auto clock_offset = offset();
-            clock.factor = 1u << get(2);
-            clock.fraction = 1u << get(2);
-            if (clock.factor > max_factor || (clock.factor > 1 && clock.fraction > 1) ||
-                FrameClock::audio_rate_index(rate, clock.fraction) == UINT32_MAX)
+            p.factor = 1u << get(2);
+            p.fraction = 1u << get(2);
+            if (p.factor > max_factor || (p.factor > 1 && p.fraction > 1) ||
+                FrameClock::audio_rate_index(rate, p.fraction) == UINT32_MAX)
                 invalid(clock_offset, "invalid AC-4 DSI presentation clock");
             skip(5 + 10); // EMDF
             if (get(1)) {
@@ -120,11 +129,11 @@ class Dsi {
             }
             if (get(1) && get(1)) skip(2); // different channel-coded core
             if (get(1)) {
-                skip(1);
+                p.enabled = get(1);
                 skip(8 * get(8)); // presentation filter
             }
             if (config == 31) {
-                group();
+                p.group = group();
             } else {
                 skip(1); // b_multi_pid
                 if (config > 5) {
@@ -146,12 +155,14 @@ class Dsi {
         (void)bits.align_to_byte();
         if (bits.remaining_bits()) {
             skip(6);
-            if (get(1)) clock.id = get(9); // E.11: overrides the short ID.
-            else skip(1);
+            if (get(1)) {
+                // Table E.11: the extension overrides the short ID.
+                // b_presentation_id must still agree with the TOC.
+                p.valid_id = p.id.has_value();
+                p.id = get(9);
+            } else skip(1);
         }
-        // Bitstream v1 wrappers can also carry a legacy outer ID (§4.6).
-        if (config != 6 && dsi.bitstream_version == 2 && (clock.id || dsi.presentations == 1))
-            dsi.v1_clocks.push_back(clock);
+        return p;
     }
 
 public:
@@ -184,11 +195,15 @@ public:
                 // A short record must never consume the following one.
                 auto entry = *this;
                 if (!entry.bits.limit(8 * length)) invalid(offset(), "truncated AC-4 DSI presentation");
-                if (version == 0) entry.presentation_v0(true);
-                if (version == 1) entry.presentation_v1(config);
+                if (version <= 1) {
+                    auto p = version ? entry.presentation_v1(config.frame_rate_index) : entry.presentation_v0(true);
+                    p.index = i;
+                    p.version = version;
+                    config.v1_programs.push_back(p);
+                }
                 skip(8 * length);
             }
-            std::ranges::sort(config.v1_clocks, {}, &Mp4Config::Clock::id);
+            std::ranges::sort(config.v1_programs, {}, &Mp4Config::Presentation::id);
         }
         if (bits.remaining_bits()) invalid(offset(), "data after AC-4 DSI");
         return config;
@@ -251,6 +266,63 @@ Mp4File read_mp4(std::uint64_t size, const ReadAt& read) {
     return mp4::read_index<Ac4Format>(size, read, {});
 }
 
+PresentationSelection select_presentation(const Mp4Config& config, const Ac4Inspection& info,
+                                          std::optional<unsigned> index, std::optional<unsigned> id) noexcept {
+    // Part 1 E.4 uses the TOC directly. Part 2 E.6.1 requires selection
+    // from DSI v1 even when the TOC offers additional presentations.
+    if (config.dsi_version == 0) return select_presentation(info, index, id);
+    if (!index && !id) {
+        // Legacy tracks may omit the DSI directory entirely. A populated
+        // directory also constrains playback of a single presentation.
+        const auto only = select_presentation(info, index, id);
+        if (!only.error.empty() || !config.presentations) return only;
+        id = info.programs[only.index].id;
+        if (!id) index = 0;
+    }
+    const auto& programs = config.v1_programs;
+    if (index) {
+        const auto it = std::ranges::find(programs, *index, &Mp4Config::Presentation::index);
+        if (it == programs.end()) return {.error = "unsupported AC-4 DSI presentation index"};
+        id = it->id;
+        if (!id && config.presentations != 1)
+            return {.error = "unsupported ambiguous AC-4 DSI presentation without ID"};
+    }
+    const auto matches = std::ranges::equal_range(programs, id, {}, &Mp4Config::Presentation::id);
+    if (matches.empty()) return {.error = "unsupported missing AC-4 presentation ID in dac4"};
+    if (matches.size() != 1) return {.error = "unsupported ambiguous AC-4 presentation ID in dac4"};
+    const auto& selected = matches.front();
+    if (!selected.valid_id) return {.error = "unsupported AC-4 DSI extended ID without presentation ID"};
+    if (!selected.enabled) return {.error = "unsupported disabled AC-4 DSI presentation"};
+    if (selected.config == 6) return {.error = "unsupported AC-4 DSI presentation containing only EMDF"};
+
+    // An anonymous DSI singleton requires an anonymous TOC singleton.
+    const auto toc = select_presentation(info, std::nullopt, id);
+    if (!toc.error.empty()) return toc;
+    const auto& p = info.programs[toc.index];
+    if (!id && p.id) return {.error = "unsupported AC-4 DSI presentation without matching TOC ID"};
+    if (selected.version != p.version || selected.config != p.config.value_or(31) ||
+        selected.md_compat != p.md_compat ||
+        (config.bitstream_version < 2 && (selected.factor != p.rate_factor || selected.fraction != p.rate_fraction)))
+        return {.error = "AC-4 presentation disagrees with dac4"};
+    if (selected.group) {
+        // Annex E, Table E.15. The full-band downmix and upmix counts
+        // exclude the separate low-frequency signal.
+        const auto& g = *selected.group;
+        const auto& group = info.groups[p.groups.front()];
+        if (g.count != group.audio.size()) return {.error = "AC-4 group width disagrees with dac4"};
+        if (g.count == 1) {
+            const auto& audio = group.audio.front();
+            if (g.present != audio.substream_index.has_value() || g.hsf != audio.hsf_substream.has_value() ||
+                g.channels != audio.channel_mode.has_value() || g.ajoc != audio.ajoc ||
+                (g.ajoc && (g.static_downmix != audio.ajoc_static_downmix ||
+                            g.upmix != audio.object_count - audio.lfe ||
+                            (!g.static_downmix && g.downmix != audio.ajoc_downmix_count - audio.lfe))))
+                return {.error = "AC-4 substream coding disagrees with dac4"};
+        }
+    }
+    return toc;
+}
+
 Mp4Result read_sample(const Mp4Track& track, const Mp4Sample& sample,
                       const ReadAt& read, std::vector<std::uint8_t>& framed,
                       Ac4Inspection& info, bool detailed) {
@@ -282,9 +354,11 @@ Mp4Result read_sample(const Mp4Track& track, const Mp4Sample& sample,
     // E.6.1 also allows different orders. Match by ID, or by uniqueness
     // when both directories contain only one anonymous presentation.
     for (const auto& p : info.programs) {
-        if (p.version != 1 || p.config == 6 || (!p.id && frame.presentations != 1)) continue;
-        for (const auto& clock : std::ranges::equal_range(config.v1_clocks, p.id, {}, &Mp4Config::Clock::id))
-            if (clock.factor != p.rate_factor || clock.fraction != p.rate_fraction)
+        if (frame.bitstream_version != 2 || p.version != 1 || p.config == 6 ||
+            (!p.id && (frame.presentations != 1 || config.presentations != 1))) continue;
+        for (const auto& dsi : std::ranges::equal_range(config.v1_programs, p.id, {}, &Mp4Config::Presentation::id))
+            if (dsi.version == 1 && dsi.config != 6 &&
+                (dsi.factor != p.rate_factor || dsi.fraction != p.rate_fraction))
                 return {Mp4Result::Status::invalid_data, sample.offset, "AC-4 presentation clock disagrees with dac4"};
     }
     if (sample.sync != frame.iframe_global)

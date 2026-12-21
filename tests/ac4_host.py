@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read AC-4 through the Python package and the versioned host ABI."""
 import argparse
+from dataclasses import replace
 import sys
 import unittest
 
@@ -38,7 +39,8 @@ class Availability(unittest.TestCase):
                                         ('ac4_oamd_divergence', dict(direct_objects=True, bind_oamd=True,
                                                                     bind_divergence=True), 82),
                                         ('ac4_ajoc_group_timing', None, 83),
-                                        ('ac4_hfr', dict(direct_objects=True, hfr=True), 84)):
+                                        ('ac4_hfr', dict(direct_objects=True, hfr=True), 84),
+                                        ('ac4_presentation', dict(presentation_index=0), 85)):
             if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
                 continue
             backend = args.objects if feature in object_features else not args.disabled
@@ -78,6 +80,20 @@ class Availability(unittest.TestCase):
                 with self.subTest(ajoc=mode, option=other), self.assertRaises(ValueError):
                     library.ac4_reader(ajoc=mode, **{other: True})
 
+    def test_presentation_options(self):
+        if 'ac4_presentation' not in ooa.FEATURES:
+            self.skipTest('requires the ABI 1.85 Python package')
+        with self.assertRaises(ValueError):
+            library.ac4_reader(presentation_index=0, presentation_id=0)
+        for name in ('presentation_index', 'presentation_id'):
+            for value, error in ((False, TypeError), ('0', TypeError), (-1, ValueError), (2**32, ValueError)):
+                with self.subTest(option=name, value=value), self.assertRaises(error):
+                    library.ac4_reader(**{name: value})
+            if not library.capabilities()['ac4_presentation']:
+                with self.assertRaises(ooa.CapabilityError) as missing:
+                    library.ac4_reader(**{name: 0})
+                self.assertEqual(missing.exception.feature, 'ac4_presentation')
+
 
 class Ac4Host(unittest.TestCase):
     def test_ordinary_object_clock(self):
@@ -95,9 +111,43 @@ class Ac4Host(unittest.TestCase):
                           False, False, 0, 0xffffffff, block.object_updates, True)
         self.assertEqual((block.rate_fraction, block.audio_frame_rate_index), (1, 3))
         self.assertEqual(block, legacy)
+        if 'ac4_presentation' in ooa.FEATURES:
+            self.assertEqual((block.presentation_index, block.presentation_count, block.presentation_id), (0, 1, None))
         if library.abi >= (1, 84):
             with library.ac4_reader(hfr=True, **options) as reader:
                 self.assertEqual(list(reader.decode([packet])), [legacy])
+
+    def test_presentation_lookahead(self):
+        if 'ac4_presentation' not in ooa.FEATURES or library.abi < (1, 85):
+            self.skipTest('requires AC-4 presentation selection')
+        from ac4_ajoc_cli import frame as ajoc
+        from ac4_objects_cli import frame as direct
+        from fixtures.ac4_hfr import _source
+        from fixtures.ac4_presentations import multiplex
+
+        # The TOC alternates while each physical source stays put. At
+        # this frame rate each push can return the previous AU's audio.
+        units = [(direct(2, i, index=3, independent=i == 0, dialnorm=90+i),
+                  ajoc(3, i, index=3, independent=i == 0, dialnorm=100+i)) for i in range(3)]
+        orders = [(0, 1), (1, 0), (0, 1)]
+        packets = [multiplex(i, 3, tuple(_source(p, 3) for p in pair), order=orders[i])
+                   for i, pair in enumerate(units)]
+        modes = [(0, dict(direct_objects=True, bind_oamd=True)), (1, dict(ajoc='core'))]
+        if args.objects:
+            modes.append((1, dict(ajoc='objects')))
+        for source, mode in modes:
+            with self.subTest(**mode), library.ac4_reader(**mode) as single:
+                reference = list(single.decode(pair[source] for pair in units))
+                self.assertEqual(len(reference), len(units))
+                identifier = (0, 7)[source]
+                expected = [replace(block, presentation_index=orders[i].index(source), presentation_count=2,
+                                    presentation_id=identifier, source_byte_offset=sum(map(len, packets[:i])),
+                                    source_bytes=len(packets[i])) for i, block in enumerate(reference)]
+                with library.ac4_reader(**mode, presentation_id=identifier) as selected:
+                    stream = b''.join(packets)
+                    self.assertEqual(list(selected.decode([stream])), expected)
+                    selected.reset(epoch=0)
+                    self.assertEqual(list(selected.decode(packets, preroll=1)), expected[1:])
 
     def test_fragmented_preroll(self):
         if 'ac4_hfr' not in ooa.FEATURES or library.abi < (1, 84):

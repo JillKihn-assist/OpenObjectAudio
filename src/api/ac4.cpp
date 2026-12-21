@@ -7,6 +7,7 @@
 #ifdef OOA_HAVE_AC4_ASF
 #include "../ac4/asf_decoder.hpp"
 #include "../ac4/pcm.hpp"
+#include "../ac4/presentation.hpp"
 #include "../renderers/allocentric.hpp"
 #include "../renderers/speaker_label.hpp"
 #include <array>
@@ -46,6 +47,7 @@ struct ooa_ac4_reader {
 
 namespace host {
 namespace {
+constexpr uint32_t selector_flags = OOA_AC4_PRESENTATION_INDEX | OOA_AC4_PRESENTATION_ID;
 constexpr uint32_t channel_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
 constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF;
 constexpr uint32_t spatial_options = OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE;
@@ -150,24 +152,24 @@ ooa_status deliver(ooa_ac4_reader& r, ooa_ac4_block block,
     return output(out, block);
 }
 
-ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const Ac4Inspection& info, std::span<const uint8_t> au) {
+ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const ac4::AsfDecoder::Input& input) {
     const auto flags = r.config.required_flags;
-    if (flags & OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(info, au);
+    if (flags & OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(input);
 #ifdef OOA_HAVE_AC4_AJOC
     if (flags & OOA_AC4_AJOC_ADAPTIVE_CORE)
-        return r.decoder.decode_ajoc_adaptive_core(info, au, (flags & OOA_AC4_AJOC_QIN_ORDER) != 0);
+        return r.decoder.decode_ajoc_adaptive_core(input, (flags & OOA_AC4_AJOC_QIN_ORDER) != 0);
     if (flags & ajoc_full) {
         // Readers predating the rates option expect a single final block.
-        if (info.frame.frame_rate_index != 13 && !(flags & OOA_AC4_AJOC_RATES))
+        if (input.info.frame.frame_rate_index != 13 && !(flags & OOA_AC4_AJOC_RATES))
             return {"unsupported AC-4 A-JOC frame rate without opt-in"};
         const bool adaptive = (flags & OOA_AC4_AJOC_ADAPTIVE) != 0;
-        return r.decoder.decode_ajoc_objects(info, au, adaptive || (flags & OOA_AC4_AJOC_WET), adaptive);
+        return r.decoder.decode_ajoc_objects(input, adaptive || (flags & OOA_AC4_AJOC_WET), adaptive);
     }
 #endif
     if (flags & OOA_AC4_DIRECT_OBJECTS)
-        return r.decoder.decode_objects(info, au, (flags & OOA_AC4_BIND_OAMD) != 0,
+        return r.decoder.decode_objects(input, (flags & OOA_AC4_BIND_OAMD) != 0,
                                         (flags & OOA_AC4_DIRECT_QMF) != 0);
-    return r.decoder.decode(info, au, (flags & channel_flags) != 0, (flags & OOA_AC4_ASF_SEVEN_CHANNELS) != 0);
+    return r.decoder.decode(input, (flags & channel_flags) != 0, (flags & OOA_AC4_ASF_SEVEN_CHANNELS) != 0);
 }
 
 ooa_status deliver_pending(ooa_ac4_reader& r, ooa_ac4_block* out) {
@@ -189,6 +191,16 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     if (info.consumed_bytes > UINT64_MAX - r.offset)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "AC-4 byte clock overflow");
     const auto au = r.partial.empty() ? bytes.first(info.consumed_bytes) : std::span<const uint8_t>(r.partial);
+    const auto flags = r.config.required_flags;
+    const auto selector = [&](unsigned flag) -> std::optional<unsigned> {
+        if (flags & flag) return r.config.presentation;
+        return {};
+    };
+    const auto selected = ac4::select_presentation(info, selector(OOA_AC4_PRESENTATION_INDEX),
+                                                   selector(OOA_AC4_PRESENTATION_ID));
+    if (!selected.error.empty())
+        return fail(r, OOA_UNSUPPORTED, OOA_STAGE_BASE, selected.error.data());
+    const ac4::AsfDecoder::Input input{info, au, selected.index, (flags & selector_flags) != 0};
     auto& block = r.source;
     if (!r.decoder.assembling()) {
         block = {};
@@ -199,8 +211,12 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
         block.frame_rate_index = info.frame.frame_rate_index;
         block.sequence_counter = info.frame.sequence_counter;
         block.independent = info.frame.iframe_global;
+        block.presentation_index = selected.index;
+        block.presentation_count = info.frame.presentations;
+        block.presentation_id = input.program().id.value_or(0);
+        block.presentation_id_present = input.program().id.has_value();
     }
-    auto result = decode_au(r, info, au);
+    auto result = decode_au(r, input);
     if (!result.error.empty()) {
         const auto status = result.error.starts_with("unsupported ") ? OOA_UNSUPPORTED : OOA_CORRUPT;
         return fail(r, status, result.oamd_error ? OOA_STAGE_OAMD : OOA_STAGE_BASE, result.error.data(), &block);
@@ -234,7 +250,9 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     const auto flags = reader->config.required_flags;
     auto minimum = OOA_END_FIELD(ooa_ac4_block, pcm);
-    if (flags & OOA_AC4_HFR)
+    if (flags & selector_flags)
+        minimum = OOA_END_FIELD(ooa_ac4_block, presentation_id_present);
+    else if (flags & OOA_AC4_HFR)
         minimum = OOA_END_FIELD(ooa_ac4_block, audio_frame_rate_index);
     else if (flags & OOA_AC4_BIND_DIVERGENCE)
         minimum = OOA_END_FIELD(ooa_ac4_block, object_divergence);
@@ -361,7 +379,10 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     *out = nullptr;
     ooa_ac4_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_ac4_config, input_mode)); s != OOA_OK) return s;
-    const auto flags = c.required_flags;
+    const auto selection = c.required_flags & selector_flags;
+    if (selection == selector_flags) return OOA_INVALID_ARGUMENT;
+    if (selection && c.struct_size < OOA_END_FIELD(ooa_ac4_config, presentation)) return OOA_ABI_MISMATCH;
+    const auto flags = c.required_flags & ~selector_flags;
     if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options | spatial_options | OOA_AC4_HFR))
         return OOA_UNSUPPORTED;
     if ((flags & OOA_AC4_HFR) && !(flags & (OOA_AC4_DIRECT_OBJECTS | ajoc_flags))) return OOA_INVALID_ARGUMENT;

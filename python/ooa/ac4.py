@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Iterable, Iterator
 
-from . import F64, FEATURES, U32
+from . import F64, FEATURES, U32, unsigned
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
 
 _AC4_ASF_MULTICHANNEL = 2
@@ -19,6 +19,8 @@ _AC4_DIRECT_QMF = 4096
 _AC4_BIND_ZONES = 8192
 _AC4_BIND_DIVERGENCE = 16384
 _AC4_HFR = 32768
+_AC4_PRESENTATION_INDEX = 65536
+_AC4_PRESENTATION_ID = 131072
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
@@ -36,7 +38,7 @@ _SPEAKERS = {_OBJECT_MODE: (), _OBJECT_MODE_LFE_FIRST: (), 0: ("C",), 1: ("L", "
 
 
 class Config(C.Structure):
-    _fields_ = CONFIG_FIELDS
+    _fields_ = CONFIG_FIELDS + [("presentation", U32)]
 
 
 class ObjectUpdate(C.Structure):
@@ -55,7 +57,9 @@ class Block(C.Structure):
         ("dialogue_present", U32), ("emdf_payloads", U32), ("reserved_after_emdf", U32),
         ("channel_mode", U32), ("reserved_after_channel_mode", U32), ("object_update_count", U32),
         ("object_updates", C.POINTER(ObjectUpdate)), ("object_zones", C.POINTER(Zone)),
-        ("object_divergence", C.POINTER(F64)), ("rate_fraction", U32), ("audio_frame_rate_index", U32)]
+        ("object_divergence", C.POINTER(F64)), ("rate_fraction", U32), ("audio_frame_rate_index", U32),
+        ("presentation_index", U32), ("presentation_count", U32), ("presentation_id", U32),
+        ("presentation_id_present", U32)]
 
 
 @dataclass(frozen=True)
@@ -83,10 +87,14 @@ class Ac4Block:
 
     rate_fraction counts transmission AUs in this block. access_unit,
     source_byte_offset, sequence_counter, frame_rate_index and independent
-    describe the first AU. source_bytes covers all of them. The audio clock
+    describe the first AU. independent reports its global I-frame flag.
+    A selected presentation can start independently even if another
+    needs earlier AUs. source_bytes covers all of them. The audio clock
     uses audio_frame_rate_index. lookahead_access_units bounds steady-state
     read-ahead in transmission AUs after the first. Splices and finish
-    can deliver earlier.
+    can deliver earlier. presentation_index and presentation_count refer
+    to the first AU's TOC. presentation_id is None for an anonymous entry
+    or a library older than ABI 1.85.
     """
 
     epoch: int
@@ -111,6 +119,9 @@ class Ac4Block:
     oamd_bound: bool = False
     rate_fraction: int = 1
     audio_frame_rate_index: int | None = None
+    presentation_index: int = 0
+    presentation_count: int = 1
+    presentation_id: int | None = None
 
     def __post_init__(self):
         # Blocks constructed with the original positional arguments use one clock.
@@ -151,12 +162,16 @@ def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
             else _LEGACY_MODES[block.channels])
     updates = tuple(_updates(block)) if oamd_bound else ()
     has_clocks = block.written_size >= Block.audio_frame_rate_index.offset + Block.audio_frame_rate_index.size
+    has_presentation = block.written_size >= Block.presentation_id_present.offset + Block.presentation_id_present.size
     return Ac4Block(block.epoch, block.access_unit, block.source_byte_offset, block.start_sample,
                     block.sample_rate, block.frames, block.channels, copy_pcm(block), block.source_bytes,
                     block.frame_rate_index, block.sequence_counter, bool(block.independent),
                     block.lookahead_access_units, block.input_dialnorm_dbfs, bool(block.drc_present),
                     bool(block.dialogue_present), block.emdf_payloads, mode, updates, oamd_bound,
-                    block.rate_fraction if has_clocks else 1, block.audio_frame_rate_index if has_clocks else None)
+                    block.rate_fraction if has_clocks else 1, block.audio_frame_rate_index if has_clocks else None,
+                    block.presentation_index if has_presentation else 0,
+                    block.presentation_count if has_presentation else 1,
+                    block.presentation_id if has_presentation and block.presentation_id_present else None)
 
 
 class Ac4Reader(_PcmReader[Ac4Block]):
@@ -184,6 +199,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     Set hfr=True (ABI 1.84) with direct_objects or any A-JOC mode to
     accept audio frames spanning 2 or 4 transmission AUs. Each push
     still consumes at most one AU. Ordinary frames use rate_fraction=1.
+    Set presentation_index to a zero-based TOC position or presentation_id
+    to a unique signalled ID for channels, direct objects or A-JOC (ABI 1.85).
+    The default requires a single presentation. Reset preserves the selector.
     QMF processing can delay up to three audio frames. Call finish() until
     ooa.END or use decode() to drain all remaining blocks.
     """
@@ -192,7 +210,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
                  multichannel: bool = False, seven_channels: bool = False,
                  direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
                  qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False,
-                 bind_divergence: bool = False, hfr: bool = False):
+                 bind_divergence: bool = False, hfr: bool = False,
+                 presentation_index: int | None = None, presentation_id: int | None = None):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
@@ -236,6 +255,16 @@ class Ac4Reader(_PcmReader[Ac4Block]):
         elif multichannel:
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
+        if presentation_index is not None and presentation_id is not None:
+            raise ValueError("presentation_index and presentation_id are mutually exclusive")
+        if presentation_index is not None or presentation_id is not None:
+            if presentation_index is not None:
+                config.presentation = unsigned("presentation_index", presentation_index, 32)
+                config.required_flags |= _AC4_PRESENTATION_INDEX
+            else:
+                config.presentation = unsigned("presentation_id", presentation_id, 32)
+                config.required_flags |= _AC4_PRESENTATION_ID
+            library.require("ac4_presentation")
         if hfr:
             if not direct_objects and ajoc is None:
                 raise ValueError("hfr requires direct_objects or ajoc")

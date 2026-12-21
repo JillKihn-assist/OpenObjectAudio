@@ -187,7 +187,7 @@ static void test_prefix(void) {
     query.required_flags = 1;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
 #if OOA_ABI_MINOR >= 83
-    /* ABI 1.83 and 1.84 add capabilities that fit the 1.82 table and the
+    /* ABI 1.83 through 1.85 add capabilities that fit the 1.82 table and the
        original query and result prefixes through feature and supported. */
     const uint32_t end82 = offsetof(ooa_api_v1, ac4_divergence_gains) + sizeof(api.ac4_divergence_gains);
     CHECK(ooa_get_api(1, 82, end82, &copied) == OOA_OK && copied.written_size == end82);
@@ -195,7 +195,9 @@ static void test_prefix(void) {
     query.struct_size = offsetof(ooa_capability_query, required_flags);
     memset(&info, 0xbf, sizeof(info));
     info.struct_size = offsetof(ooa_capability_info, supported) + sizeof(info.supported);
-#if OOA_ABI_MINOR >= 84
+#if OOA_ABI_MINOR >= 85
+    const uint32_t last_feature = OOA_CAP_AC4_PRESENTATION;
+#elif OOA_ABI_MINOR >= 84
     const uint32_t last_feature = OOA_CAP_AC4_HFR;
 #else
     const uint32_t last_feature = OOA_CAP_MPEGH_FD_HOA_DIRECTIONS;

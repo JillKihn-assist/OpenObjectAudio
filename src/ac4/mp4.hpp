@@ -2,8 +2,7 @@
 #pragma once
 
 #include "../container/coded_audio_track.hpp"
-
-#include <ooa/ac4_probe.hpp>
+#include "presentation.hpp"
 
 #include <optional>
 #include <vector>
@@ -16,13 +15,29 @@ using Mp4Sample = mp4::AudioSample;
 using Mp4Edit = mp4::AudioEdit;
 
 struct Mp4Config {
-    struct Clock {
+    // Single-group presentations are the current PCM decode profile.
+    struct Group {
+        bool present{}, hsf{}, channels{}, ajoc{}, static_downmix{};
+        unsigned count{}, downmix{}, upmix{};
+    };
+    struct Presentation {
+        unsigned index{}, version{}, config{}, md_compat{};
+        std::optional<Group> group;
         std::optional<unsigned> id;
-        unsigned factor{}, fraction{};
+        unsigned factor{}, fraction{1};
+        bool enabled{true}, valid_id{true};
     };
     unsigned dsi_version{}, bitstream_version{}, sample_rate{}, frame_rate_index{}, presentations{};
-    std::vector<Clock> v1_clocks; // Sorted by effective presentation ID.
+    // Known DSI v1 records sorted by effective ID. index retains the
+    // original ordinal including records skipped through pres_bytes.
+    std::vector<Presentation> v1_programs;
 };
+
+// After detailed read_sample, resolve an explicit zero-based index in
+// DSI v1 or in the TOC for a version-0 DSI.
+[[nodiscard]] PresentationSelection select_presentation(const Mp4Config& config, const Ac4Inspection& info,
+                                                         std::optional<unsigned> index,
+                                                         std::optional<unsigned> id) noexcept;
 
 using Mp4Track = mp4::AudioTrack<Mp4Config>;
 

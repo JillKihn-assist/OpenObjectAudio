@@ -37,6 +37,9 @@ enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_s
 enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
 
 static size_t block_minimum(void) {
+#if OOA_ABI_MINOR >= 85
+    if (api.abi_minor >= 85) return END_FIELD(ooa_ac4_block, presentation_id_present);
+#endif
 #if OOA_ABI_MINOR >= 84
     if (api.abi_minor >= 84) return END_FIELD(ooa_ac4_block, audio_frame_rate_index);
 #endif
@@ -83,6 +86,10 @@ static void check_stereo(const ooa_ac4_block* b, unsigned au, int raw, float* sa
 #if OOA_ABI_MINOR >= 84
     if (api.abi_minor >= 84)
         CHECK(b->written_size >= block_minimum() && b->rate_fraction == 1 && b->audio_frame_rate_index == 3);
+#endif
+#if OOA_ABI_MINOR >= 85
+    if (api.abi_minor >= 85)
+        CHECK(b->presentation_index == 0 && b->presentation_count == 1 && !b->presentation_id_present);
 #endif
     CHECK(b->lookahead_access_units == 1 && b->input_dialnorm_dbfs == (au ? -24.25 : -23));
     CHECK(b->drc_present == !au && b->dialogue_present == !au && b->emdf_payloads == au);
@@ -1171,28 +1178,7 @@ static void ajoc_group_timing(ooa_ac4_config config, unsigned objects) {
 #if OOA_ABI_MINOR >= 84
 _Static_assert(OOA_CAP_AC4_HFR == 52 && OOA_AC4_HFR == 32768u, "ABI 1.84 HFR identifiers");
 
-static void high_rate(ooa_ac4_config config, unsigned asf) {
-    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_HFR};
-    ooa_capability_info info = {.struct_size = sizeof(info)};
-    const uint32_t direct = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
-    config.required_flags = direct | OOA_AC4_HFR;
-    if (api.abi_minor < 84) {
-        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
-        create(config, OOA_UNSUPPORTED);
-        return;
-    }
-    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == asf);
-    query.required_flags = OOA_AC4_HFR;
-    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
-    if (!asf) {
-        create(config, OOA_UNSUPPORTED);
-        return;
-    }
-    config.required_flags = OOA_AC4_HFR;
-    create(config, OOA_INVALID_ARGUMENT);
-    config.required_flags = OOA_AC4_HFR | OOA_AC4_ASF_MULTICHANNEL;
-    create(config, OOA_INVALID_ARGUMENT);
-
+static void high_rate_packets(ooa_ac4_config config, uint32_t minimum) {
     /* fixtures.ac4_hfr.fragment(frame(3, i, index=3, dialnorm=95+i,
        independent=i==0), 8, 2, 2*i). Each pair splits the OAMD data
        and the two-byte audio size across transmission frames. */
@@ -1215,7 +1201,6 @@ static void high_rate(ooa_ac4_config config, unsigned asf) {
         {-0.014431801628, -0.004104818521, -0.007041956346},
         {-0.015210730972, -0.004311202614, -0.007417155960}
     };
-    config.required_flags = direct;
     ooa_ac4_reader* reader = create(config, OOA_OK);
     ooa_ac4_block b = {.struct_size = sizeof(b)};
     push(reader, packets, sizeof(packets), &b, OOA_UNSUPPORTED, 0);
@@ -1224,7 +1209,6 @@ static void high_rate(ooa_ac4_config config, unsigned asf) {
     config.required_flags |= OOA_AC4_HFR;
     reader = create(config, OOA_OK);
     memset(&b, 0xa5, sizeof(b));
-    const uint32_t minimum = END_FIELD(ooa_ac4_block, audio_frame_rate_index);
     const uint32_t sizes[] = {23, 43, 23, 36};
     uint32_t offset = 0;
     for (unsigned i = 0; i < 4; ++i) {
@@ -1246,6 +1230,10 @@ static void high_rate(ooa_ac4_config config, unsigned asf) {
             CHECK(api.ac4_finish(reader, &b) == OOA_OK);
         }
         CHECK(b.written_size == minimum && b.rate_fraction == 2 && b.audio_frame_rate_index == 3);
+#if OOA_ABI_MINOR >= 85
+        if (config.required_flags & OOA_AC4_PRESENTATION_INDEX)
+            CHECK(b.presentation_index == 0 && b.presentation_count == 1 && !b.presentation_id_present);
+#endif
         CHECK(b.epoch == epoch && b.access_unit == 2 * i && b.sequence_counter == 2 * i && b.independent == !i);
         CHECK(b.frame_rate_index == 8 && b.lookahead_access_units == 3 && b.sample_rate == 48000);
         CHECK(b.source_byte_offset == 66 * i && b.source_bytes == (i ? 59u : 66u));
@@ -1259,6 +1247,118 @@ static void high_rate(ooa_ac4_config config, unsigned asf) {
     }
     CHECK(api.ac4_finish(reader, &b) == OOA_END);
     api.ac4_destroy(reader);
+}
+
+static void high_rate(ooa_ac4_config config, unsigned asf) {
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_HFR};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const uint32_t direct = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    config.required_flags = direct | OOA_AC4_HFR;
+    if (api.abi_minor < 84) {
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == asf);
+    query.required_flags = OOA_AC4_HFR;
+    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    if (!asf) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    config.required_flags = OOA_AC4_HFR;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags = OOA_AC4_HFR | OOA_AC4_ASF_MULTICHANNEL;
+    create(config, OOA_INVALID_ARGUMENT);
+
+    config.required_flags = direct;
+    high_rate_packets(config, END_FIELD(ooa_ac4_block, audio_frame_rate_index));
+}
+#endif
+
+#if OOA_ABI_MINOR >= 85
+_Static_assert(OOA_CAP_AC4_PRESENTATION == 53 && OOA_AC4_PRESENTATION_INDEX == 65536u &&
+               OOA_AC4_PRESENTATION_ID == 131072u, "ABI 1.85 presentation identifiers");
+
+static void presentations(ooa_ac4_config config, unsigned asf) {
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_PRESENTATION};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 85) {
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    } else {
+        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == asf);
+    }
+    const uint32_t selectors[] = {OOA_AC4_PRESENTATION_INDEX, OOA_AC4_PRESENTATION_ID};
+    for (unsigned i = 0; i < 2; ++i) {
+        query.required_flags = config.required_flags = selectors[i];
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+        if (!asf || api.abi_minor < 85) {
+            create(config, OOA_UNSUPPORTED);
+        } else {
+            config.struct_size = END_FIELD(ooa_ac4_config, presentation) - 1;
+            create(config, OOA_ABI_MISMATCH);
+        }
+    }
+    if (!asf || api.abi_minor < 85) return;
+    config.struct_size = END_FIELD(ooa_ac4_config, presentation);
+    config.required_flags = OOA_AC4_PRESENTATION_INDEX | OOA_AC4_PRESENTATION_ID;
+    create(config, OOA_INVALID_ARGUMENT);
+
+    /* fixtures.ac4_presentations.channels(17). X[85] = +256 for ID 0
+       and -256 for ID 7. Both substreams use the same 44.1 kHz clock. */
+    static const uint8_t pair[] = {
+        0xac, 0x40, 0x00, 0x24, 0x01, 0x13, 0x68, 0x42, 0x00, 0x01, 0x08, 0x4e,
+        0x00, 0x05, 0x20, 0x16, 0x02, 0xc0, 0x00, 0x0c, 0x28, 0x83, 0xc4, 0x0e,
+        0xc2, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x0c, 0x28, 0x83, 0xc4, 0x09, 0xc2,
+        0x00, 0xc0, 0x01, 0x00
+    };
+    const uint32_t minimum = END_FIELD(ooa_ac4_block, presentation_id_present);
+    ooa_ac4_block b;
+    for (unsigned i = 0; i < 2; ++i) {
+        config.required_flags = selectors[i];
+        for (unsigned index = 0; index < 2; ++index) {
+            const unsigned id = index ? 7u : 0u;
+            config.presentation = selectors[i] == OOA_AC4_PRESENTATION_ID ? id : index;
+            ooa_ac4_reader* reader = create(config, OOA_OK);
+            memset(&b, 0xa5, sizeof(b));
+            b.struct_size = minimum - 1;
+            push(reader, pair, sizeof(pair), &b, OOA_ABI_MISMATCH, 0);
+            guard(&b, minimum - 1);
+            b.struct_size = minimum;
+            push(reader, pair, sizeof(pair), &b, OOA_OK, sizeof(pair));
+            CHECK(b.written_size == minimum && b.epoch == epoch && b.source_bytes == sizeof(pair));
+            CHECK(b.presentation_index == index && b.presentation_count == 2);
+            CHECK(b.presentation_id_present == 1 && b.presentation_id == id);
+            CHECK(b.sample_rate == 44100 && b.frames == 2048 && b.channels == 1 && b.pcm);
+            CHECK(b.input_dialnorm_dbfs == (index ? -24 : -23));
+            CHECK(fabs(b.pcm[2047] - (index ? -0.093990475926 : 0.093990475926)) < 2e-8);
+            api.ac4_destroy(reader);
+        }
+        config.presentation = 2; /* The TOC has indices 0/1 and IDs 0/7. */
+        ooa_ac4_reader* missing = create(config, OOA_OK);
+        push(missing, pair, sizeof(pair), &b, OOA_UNSUPPORTED, 0);
+        api.ac4_destroy(missing);
+    }
+
+    /* ABI 1.84 config and partial output prefixes retain whole fields only. */
+    config.required_flags = 0;
+    config.struct_size = END_FIELD(ooa_ac4_config, epoch);
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    push(reader, pair, sizeof(pair), &b, OOA_UNSUPPORTED, 0);
+    for (uint32_t end = END_FIELD(ooa_ac4_block, audio_frame_rate_index); end < minimum; end += sizeof(uint32_t)) {
+        CHECK(api.ac4_reset(reader, epoch) == OOA_OK);
+        memset(&b, 0xa5, sizeof(b));
+        b.struct_size = end + 1;
+        push(reader, mono[0], sizeof(mono[0]), &b, OOA_OK, sizeof(mono[0]));
+        CHECK(b.written_size == end && b.required_size >= minimum && ((const unsigned char*)&b)[end] == 0xa5);
+        guard(&b, end + 1);
+    }
+    api.ac4_destroy(reader);
+
+    config.struct_size = sizeof(config);
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | OOA_AC4_PRESENTATION_INDEX;
+    config.presentation = 0;
+    high_rate_packets(config, minimum);
 }
 #endif
 
@@ -1388,6 +1488,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 84
     high_rate(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 85
+    presentations(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;
