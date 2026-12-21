@@ -465,6 +465,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_decode_dts_native_express()` | `dts_native_express` | ABI 1.21。单独查询 `OOA_DTS_NATIVE_EXPRESS`，对应独立的 LBR 声道解码能力 |
 | `library.can_decode_dts_native_express_stereo()` | `dts_native_express_stereo` | ABI 1.40。查询 `OOA_DTS_NATIVE_EXPRESS` 并核对库版本 |
 | `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
+| `library.can_decode_dts_native_ace_channel_mask()` | `dts_native_ace_channel_mask` | ABI 1.81 和原生 ACE。读取时可传入 MP4 的声道掩码 |
 | `library.can_decode_dts_native_ace_rem()` | `dts_native_ace_rem` | ABI 1.67。查询 ACE 的显式平滑矩阵绑定能力 |
 | `library.can_clone_dts_native_ace()` | `dts_native_ace_clone` | ABI 1.23。`OOA_DTS_NATIVE_ACE` 与 `OOA_SCENE_CLONEABLE` 按位或 |
 | `library.can_select_dts_express_presentation()` | `dts_express_presentation_selection` | ABI 1.24。单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`，用于选择 ExSS 0 中的独立节目 |
@@ -653,6 +654,8 @@ with library.dts_reader(presentation="hd_objects_v1") as reader:
 ### DTS-UHD ACE 声道混音
 
 `presentation="native_ace_v1"` 读取以同步帧开始的 [DTS-UHD ACE 全混音](formats/dts-uhd.md)。ABI 1.23 起，解码和克隆分别查询 `can_decode_dts_native_ace()` 与 `can_clone_dts_native_ace()`。两项能力独立于 DCA 和原生 Core。旧库对两项均返回 `False`，创建 ACE 读取器会抛出 `ooa.CapabilityError`。
+
+ABI 1.81 起，`library.can_decode_dts_native_ace_channel_mask()` 为真时，可把解封装器读出的 `udts` 位图作为 `ace_channel_mask` 传给 `dts_reader`。例如前置左右两路为 `0x06`。位图参与每个同步帧的声明选择和校验。编码顺序由 `ace_source_order` 单独指定，矩阵行序由 `uhd_bed_order` 指定。省略位图时沿用裸流的解释规则。
 
 每个 AU 对应每声道 1,024 个样本。合成需要前瞻一个 AU。首个 `push()` 可接收完整 AU 并返回 `(len(unit), None)`。下一个 AU 使前一帧可用，`finish()` 交付最后一帧，`decode()` 自动排空。输出的 AU 序号、字节偏移、起始样本和统计量均指向实际交付的帧。前瞻保持源时钟和总样本数。
 

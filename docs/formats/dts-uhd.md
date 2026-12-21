@@ -34,6 +34,30 @@ ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 | `streams_with_spare_bytes`、`max_spare_bits` | 末轮精化后剩余至少一整字节的流数和最大剩余位数。其中尾部含非零位的流数另记为 `nonzero_spare_streams` |
 | `over_budget_streams`、`max_deficit_bits` | 首轮精化后，频带配额之和超出可用位数的流数与最大差额。后续逐带结算会重新分摊差额 |
 
+## 文件检查和渲染
+
+启用 ACE 解码的完整 CLI 按裸流首个同步 FTOC 或 MP4 中选定音轨的配置区分 ACE 与 XLL。裸流支持 44.1、48 kHz。普通和分片 MP4 的 `dtsx` 轨限上文的单呈现 48 kHz 组合，要求 ABI 1.81。用 `ooa capabilities` 核对 `dts_native_ace` 和 `dts_native_ace_channel_mask`。渲染还需 `scene_render`。
+
+```sh
+ooa tracks movie.mp4
+ooa inspect movie.mp4 --stream 1 --dts-native-ace
+ooa render movie.mp4 --stream 1 --target 2.0 --output stereo.wav
+ooa render mix.dtsx --target 2.0 --ranges cuts.tsv --output cuts.wav
+```
+
+`--stream` 按文件中的轨道次序从零计数，包含其他类型的轨道。混合文件可用 `--dts-native-ace` 指定 ACE，或用 `--dts-uhd` 指定 XLL。目标响度和动态范围选项由两条路径共用。`tracks` 只试解首个 AU，`codec_supported` 报告解码结果，`scene_bound` 报告声道绑定。用 `inspect` 核对后续 AU 的采样率、角色、增益和偏移。
+
+每帧的 `ace_binding`、`ace_coded_roles` 与 `ace_declared_speakers` 分别表示绑定状态、编码顺序和掩码声明。状态为 `partial` 时只能检查。若已知编码顺序，可用 `--dts-ace-order` 提交完整角色列表。例如下列 5.1 输入先编码低频与中置，再编码环绕对和前置对。
+
+```sh
+ooa render mix.dtsx --target 5.1 --output surround.wav \
+  --dts-ace-order lfe,centre,surround_left,surround_right,front_left,front_right
+```
+
+`--dts-bed-order mask` 只在已知 [REM 行序](#渲染例外矩阵)时使用。`--dts-ace-prediction` 可选 `uniform11`（默认）或 `unary21`，见[位分配预测](#位分配预测)。
+
+`--ranges` 每行填写起始样本和样本数，以制表符分隔。时间轴按编辑后顺序计，允许重复和乱序，详见[区间读取](#按区间读取)。`ace_lookahead_samples` 报告合成所需的 1,024 点前瞻。包括最后一次排空在内，`source_byte` 与 `start_sample` 始终指向实际交付的 AU。渲染器延迟由输出段单独报告。
+
 ## 内联响度与动态范围参数
 
 [ETSI TS 103 491 表 7-7 至 7-9](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=74) 规定完整声道混合直接在同步帧中传输一组完整节目的响度测量和三档 DRC 参数。读取到最后一档参数后紧接对象表示和声道掩码，按位衔接。字段换算与 [XLL 呈现参数](dts-uhd-objects.md#呈现响度与动态范围参数)共用。预测帧继承当前设置，下一同步帧可更新或清空。默认 PCM 保留原始电平。声道绑定完整时，[宿主渲染器](../HOST_API.md#dts-uhd-播放电平)可按[播放电平策略](dts-uhd-objects.md#播放电平)应用目标响度和显式压缩曲线。`ooa_streams decode dts-ace` 仍交付解码电平。
