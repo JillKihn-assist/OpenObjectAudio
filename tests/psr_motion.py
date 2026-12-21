@@ -44,15 +44,15 @@ def verify(lib):
             checks += 1
 
     for layout in psr.CHANNELS:
-        for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "polar-cap"):
+        for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "paired-high", "polar-cap"):
             compare(layout, case, 2048, 256, ((64, 0), (32, 992), (128, 1664)))
     # One-sample frames force scalar integration. Odd blocks change which
     # consecutive centres can share a face lookup, including after a seek.
     for layout in ("5.1.4", "7.1.4"):
-        for case in ("wide-rectangle", "wide-arc-cap", "horizontal", "meridian"):
+        for case in ("wide-rectangle", "wide-arc-cap", "horizontal", "paired-high", "meridian"):
             compare(layout, case, 255, 255, ((1, 0), (15, 45)))
     # Running for longer must not slow down the path or reset its clock.
-    for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired"):
+    for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "paired-high"):
         once = capture(lib, "7.1.4", case, 32, 0, 96)
         repeated = capture(lib, "7.1.4", case, 32, 0, 96, cycles=3)
         for index, (plane, expected) in enumerate(zip(repeated, once)):

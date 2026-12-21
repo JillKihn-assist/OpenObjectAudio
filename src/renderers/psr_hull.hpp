@@ -132,6 +132,29 @@ inline bool inside(const std::array<Pair, 3>& g) noexcept {
 template<std::size_t Vertices, std::size_t Faces>
 struct Hull {
     std::array<Triangle, Faces> triangles{};
+#ifdef OOA_PSR_PAIRED
+    // Across an edge the new face has one triangle or two diagonal splits.
+    // A single split on a quad replaces one triangle of the current pair.
+    std::array<std::array<RayHint, 3>, Faces> across{};
+
+    RayHint adjacent(RayHint prior, Ray<Pair> p, std::array<Pair, 3> gains) const noexcept {
+        auto index = prior.first, other = prior.second;
+        if (inside(gains)) {
+            if (other == index || other >= Faces) return {Faces, Faces};
+            std::swap(index, other);
+            gains = triangles[index].solve(p);
+        }
+        // Start with the edge opposite the most negative coordinate.
+        unsigned edge = gains[0][1] < gains[1][1] ? 0 : 1;
+        if (gains[2][1] < gains[edge][1]) edge = 2;
+        auto next = across[index][edge];
+        if (next.second == Faces && next.first != Faces) {
+            next.second = other;
+            if (next.second < next.first) std::swap(next.first, next.second);
+        }
+        return next;
+    }
+#endif
 
     // ETSI TS 103 584 §6.5.3. On a quadrilateral the ray can meet both
     // diagonal splits. An edge and any triangle containing it represent
@@ -233,6 +256,28 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
         }
     }
     if (count != Faces) throw "unexpected PSR hull topology";
+#ifdef OOA_PSR_PAIRED
+    for (unsigned i = 0; i < Faces; ++i) {
+        const auto& a = result.triangles[i];
+        for (unsigned k = 0; k < 3; ++k) {
+            auto& next = result.across[i][k];
+            next = {Faces, Faces};
+            const auto u = a.vertices[(k + 1) % 3], v = a.vertices[(k + 2) % 3];
+            for (std::uint8_t j = 0; j < Faces; ++j) {
+                const auto& b = result.triangles[j];
+                unsigned shared = 0, tip = 0;
+                for (unsigned vertex : b.vertices) {
+                    if (vertex == u || vertex == v) ++shared;
+                    else tip = vertex;
+                }
+                // The third vertex must lie across the shared edge.
+                if (shared != 2 || dot(a.inverse[k], speakers[tip]) >= -epsilon) continue;
+                if (next.first == Faces) next.first = j;
+                if (b.sole_triangle || next.first != j) next.second = j;
+            }
+        }
+    }
+#endif
     return result;
 }
 

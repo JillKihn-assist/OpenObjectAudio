@@ -36,6 +36,7 @@ CASES = {
     "wide-arc-cap": (True, 354, 354),
     "alternating": (True, 354, 354),
     "paired": (True, 354, 354),
+    "paired-high": (True, 150, 90),
     "horizontal": (True, 354, 354),
     "sphere": (True, 354, 360),
     "hold": (True, 354, 354),
@@ -101,7 +102,7 @@ def synthetic_cycle(lib, case, args, origin):
             t = math.tau * (start // n) / args.blocks
             point = s.Endpoint((math.cos(t), math.sin(t), math.sin(3 * t)), 1.)
             motions = (s.Update(7, "physical_linear", "initial", clock, clock, point, point),)
-        if case in ("alternating", "paired"):
+        if case in ("alternating", "paired", "paired-high"):
             # Two moving paths separated by 120 degrees. Advance both
             # continuously to avoid hitting the cache of held positions.
             stride = 1 if case == "alternating" else 2
@@ -109,7 +110,11 @@ def synthetic_cycle(lib, case, args, origin):
             for i in range(start, start + n):
                 t = math.tau * i / duration
                 az = t + ((i // stride) % 2) * math.tau / 3
-                point = s.Endpoint((math.cos(az), math.sin(az), .125 * math.sin(t)), 1.)
+                if case == "paired-high":
+                    position = (.6 * math.cos(az), .6 * math.sin(az), 1. + .2 * math.sin(t))
+                else:
+                    position = (math.cos(az), math.sin(az), .125 * math.sin(t))
+                point = s.Endpoint(position, 1.)
                 updates.append(s.Update(7, "physical_linear", "initial" if i == start else "update",
                                         origin + i, origin + i, point, point))
             motions = tuple(updates)

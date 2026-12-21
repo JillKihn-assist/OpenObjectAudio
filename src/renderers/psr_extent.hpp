@@ -189,6 +189,7 @@ struct PowerSum {
 
     // Visit only the contributing speakers on a strict interior hit.
     // Preserve the ascending channel order of the dense normalization.
+    template<bool Retry = true>
     OOA_PSR_INLINE bool add_face(const auto& hull, Ray<T> p, T weight, RayHint* hint) noexcept {
         if (!hint || hint->first >= hull.triangles.size()) return false;
         const auto& a = hull.triangles[hint->first];
@@ -211,6 +212,17 @@ struct PowerSum {
                 }
             }
         }
+#ifdef OOA_PSR_PAIRED
+        if constexpr (Retry && std::is_same_v<T, Pair>) {
+            // An adjacent face can cover both rays. Accept only a strict
+            // interior hit in both lanes, leaving scalar retries in order.
+            auto next = hull.adjacent(*hint, p, g);
+            if (add_face<false>(hull, p, weight, &next)) {
+                *hint = next;
+                return true;
+            }
+        }
+#endif
         // A paired miss can leave one ray on the previous face.
         // Let the scalar retry validate that face for the first ray.
         if constexpr (std::is_same_v<T, double>)
@@ -252,8 +264,15 @@ struct PairedSum : PowerSum<Pair> {
         if (hint->first >= hull.arcs.size()) return false;
         const auto& arc = hull.arcs[hint->first];
         const auto project = [&](Vector r) { return __builtin_elementwise_fma(Pair(r.x), p.x, r.y * p.y); };
-        const Pair l = project(arc.left), r = project(arc.right);
-        if (__builtin_reduce_min(minimum(l, r)) <= interior) return false;
+        Pair l = project(arc.left), r = project(arc.right);
+        if (__builtin_reduce_min(minimum(l, r)) <= interior) {
+            // A negative left coefficient places the ray past the right edge.
+            const auto next = static_cast<std::uint8_t>((hint->first + (l[1] < 0 ? 1 : N - 1)) % N);
+            l = project(hull.arcs[next].left);
+            r = project(hull.arcs[next].right);
+            if (__builtin_reduce_min(minimum(l, r)) <= interior) return false;
+            hint->first = next;
+        }
         p.z = -p.z;
         const auto side = p.z <= l + r + epsilon;
         if (side[0] != side[1]) return false;
@@ -368,10 +387,17 @@ struct ExtentScratch {
 
     RayHint* resume(double az, double el) noexcept {
         const auto centre = direction(az, el);
-        // Unit vectors maximize their dot product at the nearest
-        // direction. An unused history has zero score.
         auto& [a, b] = histories;
-        auto& closest = dot(centre, a.centre) >= dot(centre, b.centre) ? a : b;
+        // Seed the unused history when a new direction lies more than
+        // one grid cell away. A zero score would force tracks less than
+        // 90 degrees apart to overwrite the same hints indefinitely.
+        const auto score = [&](const History& history) {
+            const auto& old = history.centre;
+            if (old.x == 0 && old.y == 0 && old.z == 0)
+                return std::cos(cell_degrees * std::numbers::pi / 180);
+            return dot(centre, old);
+        };
+        auto& closest = score(a) >= score(b) ? a : b;
         closest.centre = centre;
         return closest.hints.data();
     }
