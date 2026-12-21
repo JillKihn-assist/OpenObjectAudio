@@ -129,11 +129,26 @@ ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。创建读取�
 
 模式 1 的绝对帧在 `NbitsQ` 前用一位 `NewChannelTypeOne` 指示新向量。相依帧依据前一帧同槽类型判断。[环境接管分量](https://patentimages.storage.googleapis.com/1d/07/d1/04331044a65f89/US9959880.pdf#page=24)时，第 i 点将该分量的向量贡献乘以 cos²(πi/2048)，下帧从零开始。退出环境时乘以 sin²(πi/2048)。该窗只作用于对应分量的向量贡献，额外环境槽仍按原增益直接相加。见[参考合成](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_vector_based_predom_sound_syn.c#L175-L231)。
 
-**向量插值。** 同槽连续两帧均为向量时，旧、新权重各乘以 1−w 和 w。配置的三位时长码依次对应 0、64、128、256、384、512、768、1,024 点。时长为 H，i 从 0 起。i≥H 时 w=1，i<H 时方法 0 取 i/(H−1)，方法 1 取 sin²(πi/(2H))。首次进入、由环境或空槽切入时直接使用新向量。绝对头刷新保留前一向量，预卷和整帧裁剪仍更新插值起点。参见[时长表](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L47-L51)和[插值公式](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_common_functions.c#L86-L125)。码本量化、Huffman 量化、同一传输槽在相邻两帧直接互换方向与向量均返回 `OOA_UNSUPPORTED`。
+**向量插值。** 同槽连续两帧均为向量时，旧、新权重各乘以 1−w 和 w。配置的三位时长码依次对应 0、64、128、256、384、512、768、1,024 点。时长为 H，i 从 0 起。i≥H 时 w=1，i<H 时方法 0 取 i/(H−1)，方法 1 取 sin²(πi/(2H))。首次进入、由环境或空槽切入时直接使用新向量。绝对头刷新保留前一向量，预卷和整帧裁剪仍更新插值起点。参见[时长表](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L47-L51)和[插值公式](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_common_functions.c#L86-L125)。码本和 Huffman 量化返回 `OOA_UNSUPPORTED`。
 
 **验证范围。** [自写码流](../../tests/fixtures/mpegh_hoa_vectors.py)覆盖三种向量长度、八种时长、两种曲线、绝对与复用帧头。[逐分量测试](../../tests/mpegh_vectors.py)另覆盖全部 256 个码值、16 路等步长写回、重置、裁剪、预卷和错误诊断。[混合测试](../../tests/mpegh_directions.py)将方向与向量放在不同槽。以直接余弦合成的传输 PCM、HOA 配置和逐帧元数据输入固定版本的 libmpegh 空间层，23 段共 89 个 AU、857,088 个值，OOA 与参考层最大绝对差小于 5.97×10⁻⁸。该比较限于空间层。
 
 另测向量、环境、向量三个相邻槽同时进入的情况。OOA 按各槽的[新向量标志](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L219-L263)省略权重。[参考层](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L582-L598)按向量序号读取以槽号保存的标志，原次序下报告位数不足。同步交换参考输入的第二、三槽及其增益与 PCM 后，18,432 个 ACN 值的最大绝对差小于 5.59×10⁻⁹。原次序的独立公式误差小于 3.72×10⁻⁹。
+
+### 同槽方向与向量切换
+
+ABI 1.88 起，同时启用 `OOA_MPEGH_FD_HOA_DIRECTIONS` 和 `OOA_MPEGH_FD_HOA_VECTORS` 时，相邻 AU 可在同一传输槽切换类型 0 和 1。两个端点都乘以当前帧该槽还原增益后的信号。旧列取上一 AU 的目标列，插值沿当前 AU 原始的 1,024 点时钟推进。
+
+| 上帧 → 本帧 | 旧列系数 | 新列系数 |
+| --- | --- | --- |
+| 方向 → 向量 | 1−w | [向量插值权重](#标量量化向量) w |
+| 向量 → 方向 | cos²(πi/2048) | sin²(πi/2048) |
+
+例如向量窗为 256 点线性时，第 127 点从方向切入向量的新列系数约 0.49804，反向切换约 0.03748。方向索引 0 在跨类型切换中对应零列。向量长度码 1 的环境接管窗只乘向量部分，方向仍投影到全部 ACN。方向切入向量时须传完整量化头。切换前后的空槽、重置、内嵌预卷和整帧裁剪沿用各自的历史规则。
+
+**合成依据。** [一致性规则 §5.19](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=36)给出槽类型和向量头约束。OOA 的跨类型窗依据固定编码器的[同槽判定](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_decomposition.c#L97-L121)、[方向合成](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_dir_based_pre_dom_sound_syn.c#L188-L280)和[向量合成](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_vector_based_predom_sound_syn.c#L89-L150)。[自写序列](../../tests/mpegh_directions.py)将方向 900、向量、方向 1、另一向量依次放入同一槽。八种时长和两种曲线共 64 个 AU，589,824 个 ACN 值与逐项公式最大绝对差小于 7.52×10⁻⁹。给编码端的两个合成函数提供同槽索引、独立方向列和直接余弦合成的干声，最大绝对差小于 9.84×10⁻⁹。
+
+**参考差异。** 固定版 libmpegh 在方向数或向量数降到零后，仍可能命中[旧方向编号](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L179-L209)或[旧向量槽号](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_vector_based_predom_sound_syn.c#L97-L121)。上述序列中，参考空间层对旧列沿用旧类型的窗，最大绝对差约 0.078375。按两种窗的差值分解该项后，余差小于 2.24×10⁻⁸。两种窗同为 1,024 点余弦时，该序列直接对照也在此范围内。首帧为向量再转方向时，参考层还可能直接使用满幅新方向。跨类型切换的依据限于所列合成函数和可复算公式。
 
 ## 声道组和扬声器顺序
 

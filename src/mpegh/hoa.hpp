@@ -139,12 +139,8 @@ public:
         padding(bits);
         gains_ = next;
         // An absolute header refreshes the gain, not the interpolation history.
-        for (std::size_t ch = 0; ch < slots_.size(); ++ch) {
-            if (assignments[ch].kind == Kind::vector)
-                update_vector(slots_[ch], assignments[ch], columns[ch]);
-            else
-                update_direction(slots_[ch], assignments[ch]);
-        }
+        for (std::size_t ch = 0; ch < slots_.size(); ++ch)
+            update(slots_[ch], assignments[ch], columns[ch]);
         ambient_state_ = assigned;
         has_vector_ = has_vector;
     }
@@ -191,17 +187,23 @@ public:
                         // Even in transition frames the transport is the ACN
                         // residual itself, with no extra window.
                         mixed[slot.current.index] += input[ch];
+                    } else if (slot.switched) {
+                        // Both columns act on this frame's transport. The
+                        // incoming type determines the complementary windows.
+                        const bool to_vector = slot.current.kind == Kind::vector;
+                        const auto& direction = to_vector ? slot.from : slot.to;
+                        const auto& vector = to_vector ? slot.to : slot.from;
+                        const double v = to_vector ? vector_fade : 1. - fade;
+                        for (unsigned k = 0; k < channels_; ++k)
+                            mixed[k] += input[ch] * ((1. - v) * direction[k] +
+                                                     v * vector_gain(k, fade) * vector[k]);
                     } else if (slot.current.kind == Kind::direction) {
                         for (unsigned acn = 0; acn < channels_; ++acn)
                             mixed[acn] += input[ch] * (slot.from[acn] + fade * (slot.to[acn] - slot.from[acn]));
                     } else if (slot.current.kind == Kind::vector) {
                         for (unsigned k = vector_start(); k < channels_; ++k) {
-                            double value = slot.from[k] + vector_fade * (slot.to[k] - slot.from[k]);
-                            if (vector_mode_ == 1) {
-                                if (ambient_state_[k] == Transition::entering) value *= 1. - fade;
-                                if (ambient_state_[k] == Transition::leaving) value *= fade;
-                            }
-                            mixed[k] += input[ch] * value;
+                            const double value = slot.from[k] + vector_fade * (slot.to[k] - slot.from[k]);
+                            mixed[k] += input[ch] * (vector_gain(k, fade) * value);
                         }
                     }
                 }
@@ -226,7 +228,7 @@ private:
     enum class Transition { none, continuing, entering, leaving };
     using AmbientState = std::array<Transition, max_channels>;
     struct Assignment { Kind kind{}; unsigned index{}; Transition transition{}; };
-    struct Slot { Assignment current; Row from{}, to{}; };
+    struct Slot { Assignment current; bool switched{}; Row from{}, to{}; };
     std::array<Gain, max_channels> gains_{};
     AmbientState ambient_state_{};
     Grid grid_;
@@ -260,17 +262,12 @@ private:
         return values;
     }
 
-    void update_vector(Slot& slot, Assignment next, const Row& values) const noexcept {
-        const bool continuing = slot.current.kind == Kind::vector;
-        slot.from = continuing ? slot.to : values;
-        if (vector_mode_ == 1 && continuing) {
-            // The previous frame faded these terms to zero as their
-            // ACNs entered the ambient group, regardless of VecVal.
-            for (unsigned k = fixed_; k < channels_; ++k)
-                if (ambient_state_[k] == Transition::entering) slot.from[k] = 0.;
+    double vector_gain(unsigned acn, double fade) const noexcept {
+        if (vector_mode_ == 1) {
+            if (ambient_state_[acn] == Transition::entering) return 1. - fade;
+            if (ambient_state_[acn] == Transition::leaving) return fade;
         }
-        slot.to = values;
-        slot.current = next;
+        return 1.;
     }
 
     double vector_weight(unsigned sample) const noexcept {
@@ -289,12 +286,10 @@ private:
             const auto limit = grid_.empty() ? 900u : grid_.size();
             if (id > limit) throw "invalid MPEG-H HOA direction index"sv;
             if (grid_.empty()) throw "unsupported MPEG-H HOA directional transport without nodes"sv;
-            if (prior.kind == Kind::vector) throw "unsupported MPEG-H HOA vector to direction switch"sv;
             return {Kind::direction, id};
         }
         if (type == 1) {
             if (!vectors_) throw "unsupported MPEG-H HOA vector transport"sv;
-            if (prior.kind == Kind::direction) throw "unsupported MPEG-H HOA direction to vector switch"sv;
             const bool entering = vector_mode_ == 1 && (absolute ? read(bits, 1) : prior.kind != Kind::vector);
             const auto prefix = read(bits, 2);
             if (!prefix) {
@@ -326,22 +321,35 @@ private:
         return {Kind::ambient, fixed_ + index, transition};
     }
 
-    // An explicit zero direction can retain the last column for one
-    // frame. An empty or reallocated slot drops the direction immediately.
-    void update_direction(Slot& d, Assignment next) const noexcept {
-        const auto previous = d.current.kind == Kind::direction ? d.current.index : 0u;
-        d.current = next;
-        if (next.kind != Kind::direction) return;
-        const auto id = next.index;
-        d.from = d.to;
-        if (id && id != previous) {
-            const auto& [x, y, z] = grid_[id - 1];
-            constexpr double degrees = 180 / std::numbers::pi;
-            d.to = column(order_, {std::atan2(y, x) * degrees, std::atan2(z, std::hypot(x, y)) * degrees});
-        } else if (!previous) {
-            d.to = {};
+    void update(Slot& slot, Assignment next, const Row& vector) const noexcept {
+        const auto prior = slot.current;
+        slot.current = next;
+        slot.switched = (prior.kind == Kind::direction && next.kind == Kind::vector) ||
+                        (prior.kind == Kind::vector && next.kind == Kind::direction);
+        if (next.kind != Kind::direction && next.kind != Kind::vector) return;
+        slot.from = slot.to;
+        if (prior.kind == Kind::vector && vector_mode_ == 1) {
+            // The previous frame faded these vector terms out completely.
+            for (unsigned k = fixed_; k < channels_; ++k)
+                if (ambient_state_[k] == Transition::entering) slot.from[k] = 0.;
         }
-        if (!previous) d.from = d.to;
+        if (next.kind == Kind::vector) {
+            slot.to = vector;
+            if (prior.kind == Kind::direction && !prior.index) slot.from = {};
+            if (!slot.switched && prior.kind != Kind::vector) slot.from = slot.to;
+            return;
+        }
+        // Direction zero can extend the previous direction for this AU
+        // only. A vector transition always uses the actual direction ID.
+        const auto previous = prior.kind == Kind::direction ? prior.index : 0u;
+        if (next.index && next.index != previous) {
+            const auto& [x, y, z] = grid_[next.index - 1];
+            constexpr double degrees = 180 / std::numbers::pi;
+            slot.to = column(order_, {std::atan2(y, x) * degrees, std::atan2(z, std::hypot(x, y)) * degrees});
+        } else if (!previous) {
+            slot.to = {};
+        }
+        if (!previous && !slot.switched) slot.from = slot.to;
     }
 
     // Evaluate each transport direction once, then mix the slots in ACN order.

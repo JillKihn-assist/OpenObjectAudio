@@ -6,7 +6,8 @@ from math import pi, sin
 from .mpegh_fd import N, align
 from .mpegh_hoa import config
 from .mpegh_oam import roll
-from .mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, VariableField, ambient
+from .mpegh_directions import n3d
+from .mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, VariableField, ambient, direction
 
 
 SCALAR = '01' '0101'  # ChannelType, NbitsQ
@@ -78,6 +79,40 @@ def moving(field, *, preroll=False):
         targets.append(tuple(field.column(v) for v in vectors))
         frames.append(field.frame(i == 0, [header]*slots, prefix=prefix, refresh=i == 3, vectors=b''.join(vectors)))
     return frames, field.interpolated(targets)[N if preroll else 0:]
+
+
+def alternating(field, nodes, targets, *, preroll=False):
+    """Each variable slot alternates between a direction ID and scalar words."""
+    size = (field.order+1)**2
+    frames, columns = [], []
+    for i, row in enumerate(targets):
+        independent = i == 0 or (preroll and i == 1)
+        refresh = i == 2
+        header = NEW if field.length == 1 and (independent or refresh) else SCALAR
+        slots = [header if isinstance(t, bytes) else direction(t) for t in row]
+        values = b''.join(t for t in row if isinstance(t, bytes))
+        prefix = roll(frames[0]) if preroll and i == 1 else '0' if preroll else ''
+        frames.append(field.frame(independent, slots, prefix=prefix, refresh=refresh, vectors=values))
+        columns.append([field.column(t) if isinstance(t, bytes) else
+                        n3d(*nodes[t-1])[:size] if t else (0.,)*size for t in row])
+
+    # Start with just the fixed ambient field. Add the two independently
+    # windowed endpoint signals for each foreground slot on the AU clock.
+    rows = [(None,)*len(row) for row in targets]
+    expected = [list(row) for row in field.expected(rows)]
+    vector_window = list(field.weights())
+    direction_window = [sin(pi*i/(2*N))**2 for i in range(N)]
+    for ch in range(len(targets[0])):
+        signal = field.dry(ch, [(0, ())]*len(targets))
+        for au, row in enumerate(targets):
+            left, right = columns[max(0, au-1)][ch], columns[au][ch]
+            window = vector_window if isinstance(row[ch], bytes) else direction_window
+            for i, w in enumerate(window):
+                sample = au*N+i
+                value = signal[sample] * .5**(ch % 3)
+                for k in range(size):
+                    expected[sample][k] += (value*(1-w))*left[k] + (value*w)*right[k]
+    return frames[int(preroll):], expected[N if preroll else 0:]
 
 
 def handoff():

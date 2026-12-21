@@ -4,6 +4,7 @@ from array import array
 from dataclasses import replace
 from hashlib import sha256
 import json
+from math import pi, sin
 from pathlib import Path
 import sys
 import unittest
@@ -13,12 +14,12 @@ from fixtures.mpegh_bed import compare
 from fixtures.mpegh_directions import Field, n3d
 from fixtures.mpegh_fd import N, align, bits
 from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, VariableField, ambient, direction
-from fixtures.mpegh_hoa_vectors import REUSE, SCALAR, VectorField
+from fixtures.mpegh_hoa_vectors import NEW, REUSE, SCALAR, VectorField, alternating
 from fixtures.mpegh_oam import roll
 from mpegh_bed import mhas
 from mpegh_fd_cli import MOVIE
 from mpegh_hoa import PROFILE, ear_projection, trimmed
-from mpegh_mp4 import wrap
+from mpegh_mp4 import packet, wrap
 from mpegh_oam import ObjectFile
 
 
@@ -272,11 +273,80 @@ class Directions(unittest.TestCase):
         self.assertEqual(len(blocks), 2)
         for i, block in enumerate(blocks):
             self.check(block, 2, expected[i*N:(i+1)*N])
-        for slots in ((direction(27), EMPTY), (EMPTY, SCALAR)):
-            with raw(field.config()) as reader, self.assertRaises(ooa.Error) as error:
-                reader.push(first)
-                reader.push(field.frame(False, slots, vectors=b if SCALAR in slots else b''))
-            self.assertEqual(error.exception.status_name, 'unsupported')
+        # A direction does not establish a scalar header on the same slot.
+        with raw(field.config()) as reader, self.assertRaises(ooa.Error) as error:
+            reader.push(first)
+            reader.push(field.frame(False, (EMPTY, REUSE), vectors=b))
+        self.assertEqual(error.exception.status_name, 'corrupt')
+
+    def test_same_slot_direction_and_vector(self):
+        for t in range(8):
+            for cosine in (False, True):
+                field = VectorField(2, 0, 2, length=t % 3, time=t, cosine=cosine)
+                words = bytes(range(20, 29 if not field.length else 28))
+                targets = [(900,), (words,), (1,), (words[::-1],)]
+                frames, expected = alternating(field, nodes, targets)
+                with self.subTest(field=field), raw(field.config()) as reader:
+                    blocks = list(reader.decode(frames))
+                    self.assertEqual(len(blocks), 4)
+                    for i, block in enumerate(blocks):
+                        self.check(block, 2, expected[i*N:(i+1)*N])
+
+    def test_opposite_switches_and_preroll(self):
+        field = VectorField(3, 1, 6, length=1, time=2)
+        a, b = bytes(range(12)), bytes(range(244, 256))
+        targets = [(a, 13), (900, b), (b, 0), (0, a)]
+        frames, expected = alternating(field, nodes, targets, preroll=True)
+        with raw(field.config(preroll=True)) as reader:
+            blocks = list(reader.decode(frames))
+            self.assertEqual([b.preroll_count for b in blocks], [1, 0, 0])
+            for i, block in enumerate(blocks):
+                self.assertEqual(block.start_sample, i*N)
+                self.check(block, 3, expected[i*N:(i+1)*N])
+            reader.reset(epoch=0)
+            self.assertEqual(list(reader.decode(frames, preroll=1)), blocks[1:])
+
+    def test_zero_direction_before_vector(self):
+        # The nonzero column is audible on the zero-ID frame, but the
+        # subsequent incoming vector starts from zero on this same slot.
+        field = VectorField(1, -1, 1, time=3)
+        words = bytes((128, 192, 128, 128))
+        frames = [field.frame(True, (direction(1),)), field.frame(False, (direction(0),)),
+                  field.frame(False, (SCALAR,), vectors=words)]
+        expected = field.expected([(n3d(*nodes[0]),)]*2 + [(field.column(words),)])
+        for i, w in enumerate(field.weights()):
+            expected[2*N+i] = tuple(w*x for x in expected[2*N+i])
+        with raw(field.config()) as reader:
+            blocks = list(reader.decode(frames))
+        self.assertEqual(len(blocks), len(frames))
+        for i, block in enumerate(blocks):
+            self.check(block, 1, expected[i*N:(i+1)*N])
+
+    def test_switch_with_ambient_handoff(self):
+        # ACN 3 enters ambience on the vector-to-direction transition,
+        # then leaves it while the same slot returns to a scalar vector.
+        field = VectorField(2, 0, 3, length=1, diff=1)
+        words = bytes(range(120, 128))
+        first = field.frame(True, (NEW, EMPTY), vectors=words)
+        second = field.frame(False, (direction(900), ambient('10', 1)), refresh=True)
+        third = field.frame(False, (SCALAR, RELEASE), vectors=words)
+        data = trimmed(N, 29, field.config(), (first, second)) + packet(2, third)
+        expected = field.expected([(None, None), (None, 3), (None, 3)])
+        vector, grid = field.column(words), n3d(*nodes[899])
+        signal = field.dry(0, [(0, ())]*3)
+        for i, v in enumerate(field.weights()):
+            d = sin(pi*i/(2*N))**2
+            for j, weight, mask in ((N+i, 1-d, 1-d), (2*N+i, v, d)):
+                row = list(expected[j])
+                for k, x in enumerate(vector):
+                    term = x * weight * (mask if k == 3 else 1.)
+                    row[k] += signal[j] * (term + grid[k]*(1-weight))
+                expected[j] = row
+        with library.mpegh_reader(hoa=True) as reader:
+            hidden, x, y = reader.decode(data[i:i+1] for i in range(len(data)))
+            self.assertEqual((hidden.frames, x.trim_end, y.start_sample), (0, 29, N-29))
+            self.check(x, 2, expected[N:2*N-29])
+            self.check(y, 2, expected[2*N:])
 
     def test_profile_limits(self):
         for field, options in ((Field(1, 2, 4), {}),
@@ -306,7 +376,6 @@ class Directions(unittest.TestCase):
         absolute = bits(field.payload(0, ids))
         underflow = align(absolute[:13] + '0000' + absolute[17:])
         unsupported = [underflow, field.payload(1, ids, predict=True), field.payload(1, (0,)*4, predict=True)]
-        unsupported.append(bytes([delta[0] | 1 << 5]) + delta[1:])  # Same-slot direction to vector.
         corrupt.append(bytes([delta[0] | 2 << 5]) + delta[1:])  # No additional coefficients.
         for status, payloads in (('corrupt', corrupt), ('unsupported', unsupported)):
             for payload in payloads:
