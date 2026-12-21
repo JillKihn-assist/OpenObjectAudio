@@ -255,6 +255,68 @@ void negotiation_and_restart() {
     CHECK(session.stop().state == State::stopped && device.stops == 2);
 }
 
+void programme_switch() {
+    // The first two stereo periods change type (I to II). A 5.1 period
+    // starts at frame 1536 on the same two-word 48 kHz carrier.
+    const auto surround = dts_fixture::core(384, true);
+    for (unsigned frames : {768u, 1024u, 2048u}) {
+        Source source(OOA_TRANSPORT_DTS_CORE);
+        source.push(dts_fixture::core());
+        source.push(dts_fixture::core(384, false, 16, 13, false, {32, 0}));
+        source.push(surround);
+        source.finish();
+        Endpoint device;
+        device.frames = frames;
+        Session session(device);
+        auto status = session.start(L"stereo", source.queue, stereo);
+        while (status.state == State::running) status = session.pump(1000);
+        CHECK(status.state == State::discontinuity && !status.hresult);
+        CHECK(status.submitted_frames == 1536 / frames * frames);
+        CHECK(status.trailing_frames == 1536 % frames);
+        CHECK(status.clock_position == status.submitted_frames * 3);
+        CHECK(device.received.size() == status.submitted_frames * 4);
+        CHECK(std::equal(device.received.begin(), device.received.end(), source.wire.begin()));
+        CHECK(device.starts == (frames <= 1536) && device.stops == device.starts);
+        ooa_transport_period next{};
+        CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK);
+        CHECK(next.first_carrier_frame == 1536 && next.source_channels == 6);
+
+        CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+        source.wire.clear();
+        source.push(surround);
+        source.finish();
+        device.frames = 512;
+        status = session.start(L"surround", source.queue, {48000, 0x60f});
+        CHECK(status.state == State::running && ooa::iec::word(device.descriptor, 44) == 6);
+        CHECK(session.pump(1000).state == State::drained && device.received == source.wire);
+    }
+}
+
+void extension_rate() {
+    auto extension = dts_fixture::core();
+    extension[10] |= 0x50; // Header advertises X96. The packer leaves its presentation rate unknown.
+    for (unsigned rate : {48000u, 96000u}) {
+        Source source(OOA_TRANSPORT_DTS_CORE);
+        source.push(extension);
+        Endpoint device;
+        Session session(device);
+        CHECK(session.start(L"id", source.queue, {rate, 3}).state == State::running);
+        source.push(extension);
+        source.push(dts_fixture::core());
+        source.finish();
+        CHECK(session.pump(1000).state == State::running);
+        if (rate == 48000) {
+            CHECK(session.pump(1000).state == State::running);
+            CHECK(session.pump(1000).state == State::drained && device.received == source.wire);
+        } else {
+            CHECK(session.pump(1000).state == State::discontinuity && device.releases == 2);
+            ooa_transport_period next{};
+            CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK);
+            CHECK(next.first_carrier_frame == 1024 && next.source_rate_hz == 48000);
+        }
+    }
+}
+
 void short_packet() {
     for (unsigned length : {1536u, 0u}) {
         Source source;
@@ -288,6 +350,19 @@ void short_packet() {
     CHECK(session.start(L"id", source.queue, mono).state == State::running);
     CHECK(session.pump(1000).state == State::underrun);
     CHECK(device.gets == 1 && device.stops == 1 && !device.polls);
+
+    // A shorter declared length ends inside the first period. Reject the
+    // surplus without pulling another packet from that period.
+    CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+    source.push(eac3_fixture::ac3_mono());
+    source.finish();
+    device.frames = 512;
+    CHECK(session.start(L"id", source.queue, {48000, 4, 0, 0, 1024}).state == State::running);
+    CHECK(session.pump(1000).submitted_frames == 1024);
+    CHECK(session.pump(1000).state == State::invalid_source);
+    ooa_transport_period next{};
+    CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK);
+    CHECK(next.first_carrier_frame == 1024);
 }
 
 void buffer_retry() {
@@ -528,6 +603,8 @@ void failures() {
 int main() {
     carriers();
     negotiation_and_restart();
+    programme_switch();
+    extension_rate();
     short_packet();
     buffer_retry();
     drain_deadline();

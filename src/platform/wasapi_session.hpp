@@ -6,6 +6,8 @@
 
 #include <ooa/wasapi.hpp>
 
+#include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <new>
@@ -21,9 +23,11 @@ class Session {
     Endpoint& device_;
     Status status_{};
     ooa_transport* queue_{};
+    decltype(ooa_transport_api_v1::peek_output) peek_{};
     decltype(ooa_transport_api_v1::read_output) read_{};
     std::unique_ptr<std::uint8_t[]> packet_;
-    std::uint32_t stride_{}, bytes_{};
+    std::uint32_t stride_{}, bytes_{}, period_bytes_left_{};
+    std::uint32_t content_rate_{}, content_channels_{};
     std::uint64_t total_{};
     bool retry_{};
     typename Clock::time_point last_progress_{};
@@ -52,19 +56,35 @@ class Session {
         const auto sent = status_.submitted_frames;
         std::uint32_t filled{};
         while (filled < bytes_) {
-            ooa_transport_delivery next{};
-            const auto rc = read_(queue_, packet_.get() + filled, bytes_ - filled, &next);
-            if (rc == OOA_TRANSPORT_END) {
-                status_.trailing_frames = filled / stride_;
-                if (total_ && sent + status_.trailing_frames != total_) return State::invalid_source;
-                return filled ? State::incomplete_packet : State::drained;
+            // Device packets can straddle IEC periods. Inspect each new
+            // period before consuming any of it under the active descriptor.
+            if (!period_bytes_left_) {
+                ooa_transport_period period{};
+                const auto rc = peek_(queue_, &period);
+                if (rc == OOA_TRANSPORT_END) {
+                    status_.trailing_frames = filled / stride_;
+                    if (total_ && sent + status_.trailing_frames != total_) return State::invalid_source;
+                    return filled ? State::incomplete_packet : State::drained;
+                }
+                if (rc == OOA_TRANSPORT_NEED_INPUT) return State::underrun;
+                if (rc != OOA_TRANSPORT_OK) return State::invalid_source;
+                if ((period.source_rate_hz && period.source_rate_hz != content_rate_) ||
+                    (period.source_channels && period.source_channels != content_channels_)) {
+                    status_.trailing_frames = filled / stride_;
+                    return State::discontinuity;
+                }
+                period_bytes_left_ = stride_ * period.carrier_frames;
             }
-            if (rc == OOA_TRANSPORT_NEED_INPUT) return State::underrun;
+            if (total_ && sent >= total_) return State::invalid_source;
+            ooa_transport_delivery next{};
+            const auto count = std::min(bytes_ - filled, period_bytes_left_);
+            const auto rc = read_(queue_, packet_.get() + filled, count, &next);
             if (rc != OOA_TRANSPORT_OK) return State::invalid_source;
             if (next.first_carrier_frame != sent + filled / stride_) return State::discontinuity;
             filled += next.byte_count;
+            period_bytes_left_ -= next.byte_count;
         }
-        return total_ && sent >= total_ ? State::invalid_source : State::running;
+        return State::running;
     }
 
     std::int32_t submit() noexcept {
@@ -163,9 +183,13 @@ public:
 
         stride_ = 2u * stream.channels;
         bytes_ = stride_ * status_.buffer_frames;
+        period_bytes_left_ = stride_ * first.carrier_frames;
+        content_rate_ = settings.content_rate_hz;
+        content_channels_ = static_cast<unsigned>(std::popcount(settings.speaker_mask));
         packet_.reset(new (std::nothrow) std::uint8_t[bytes_]);
         if (!packet_) return close(State::unavailable);
         queue_ = queue;
+        peek_ = api.peek_output;
         read_ = api.read_output;
         if (auto error = device_.connect(status_.clock_frequency)) return failed(error);
         if (!status_.clock_frequency) return close(State::unavailable);
@@ -191,7 +215,7 @@ public:
         if (!sample_clock(pump_start, timeout)) return status_;
         const auto end = static_cast<double>(status_.submitted_frames) / status_.carrier_rate_hz;
         const auto state = retry_ ? State::running : prepare();
-        if (state == State::drained || state == State::incomplete_packet) {
+        if (state == State::drained || state == State::incomplete_packet || state == State::discontinuity) {
             // The wakeup means a packet is writable, not that the previous
             // one has played. Stop only once the device clock catches up.
             while (played_seconds() < end) {

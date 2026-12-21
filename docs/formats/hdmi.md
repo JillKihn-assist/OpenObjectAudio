@@ -77,9 +77,17 @@ Windows 的 `ooa_hdmi --check room.iec 48000 0x37` 使用同一描述符，逐�
 
 ## MAT 2.0 实时编码
 
-[Dolby 的技术说明](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-sound-bar-applications.pdf#page=11)描述了源设备实时编码对象 PCM 和元数据、接收端解出对象并渲染的流程。[IEC 61937-9 的公开摘要](https://webstore.iec.ch/en/publication/31749)说明传输方式。OOA 目前封装已有的 TrueHD 访问单元。独立实现实时编码还需要可核对的 PCM 排列、对象标识与元数据时间、帧边界及校验规则，另需独立参考向量和接收端验收。可用固定位置与移动对象的独立脉冲核对声源身份、轨迹、延迟和连续播放时钟。
+[Dolby 的技术说明](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-sound-bar-applications.pdf#page=11)描述了源设备实时编码对象 PCM 和元数据、接收端解出对象并渲染的流程。OOA 目前封装已有的 TrueHD 访问单元。
 
-Windows 宿主也可评估 [Microsoft Spatial Sound](https://learn.microsoft.com/en-us/windows/win32/coreaudio/spatial-sound)。在启用 Dolby Atmos 家庭影院输出的兼容端点上，宿主可通过 `ISpatialAudioClient` 查询对象容量、提交静态声道与动态对象的 PCM 并更新位置。系统负责编码和输出。实际链路使用的 MAT 版本仍需另验。经电视回传到音响时，[Dolby 的端点测试指南](https://professionalsupport.dolby.com/s/article/Endpoint-Device-Testing-for-Streaming-Services)要求电视支持转码或经 eARC 直通 MAT。OOA 的离线检查仅覆盖文件和描述符。
+[IEC 61937-9:2017](https://webstore.iec.ch/en/publication/31749) [§5.3.1、表 4 和表 5](https://preview.sist.si/sist-preview/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)规定每个 MAT 突发携带一个完整 MAT 帧。以 `Pc=0x0016`、48 kHz 节目为例，15,360 个 IEC 60958 帧在 768 kHz 下占 20 ms，共 61,440 字节。TrueHD 封装与下述对象 PCM 记录具有相同的前导类型和周期，区分载荷还需检查帧内结构。[微软 SysVAD 示例](https://github.com/microsoft/Windows-driver-samples/blob/2ee527bfeb0aeb6be11f0a8b6dce4011b358ce89/audio/sysvad/TabletAudioSample/hdmiwavtable.h#L376-L425)分别声明 MAT 2.0 和 2.1 的八路 192 kHz 格式，覆盖驱动端格式协商。
+
+Windows 宿主可通过 [Microsoft Spatial Sound](https://learn.microsoft.com/en-us/windows/win32/coreaudio/spatial-sound) 的 `ISpatialAudioClient` 查询对象容量、提交静态声道与动态对象的 PCM 并更新位置。Dolby Atmos 家庭影院模式支持 7.1.4 的 12 个静态声道和 20 个动态对象。系统负责编码和输出。实际链路使用的 MAT 版本仍需另验。经电视回传到音响时，[Dolby 的端点测试指南](https://professionalsupport.dolby.com/s/article/Endpoint-Device-Testing-for-Streaming-Services)要求电视支持转码或经 eARC 直通 MAT。
+
+### MAT 2.1 的独立观测
+
+[Spatial Audio Lab 的虚拟端点记录](https://github.com/barralutz/spatial-audio-lab/blob/5c689815680f3ea5b09fb35ea4dbe63a3dc5bfb7/docs/TECHNICAL_NOTES.md#L352-L390)将一组 Windows 输出标为 MAT 2.1 Profile 3。该记录报告每个 20 ms 周期分成两个 10 ms 块，每块有 31 路 48 kHz PCM16 和一路 12 kHz LFE。按此计算，每周期音频占 `2 × (31 × 480 + 120) × 2 = 60,000` 字节。动态对象使用槽位 11 至 30，每块有 20 条 36 位记录。三项位置字段的顺序为 X、Z、Y，其余三项含义待确认。
+
+这些观测仅适用于该虚拟端点配置。独立编码仍需核准帧头与块边界、槽位分配、位置量化、元数据更新时间和完整性字段。EDID 允许省略 PCM 哈希时，其他校验规则仍需逐项确认。验证需要同时提供已知对象输入和对应的原始载波，再由独立接收端核对声源身份、轨迹、延迟和连续播放时钟。OOA 当前的 MAT 2.x 离线验证范围限于描述符。
 
 ## macOS 输出流
 
