@@ -16,7 +16,7 @@
 
 40 种配置共 80 轮。连续接收时全部保持原时钟。停送时报告 80 次 `Late`、40 次 `Overdue` 和 80 次 `Data`，事件位置与 `take_pause_frames()` 累计的停送帧数均吻合。测试按实测停送帧数校正每个 Pa 的时间，以 FFprobe 9.1 读取的 MP4 包长划分压缩字节，逐包核对起止时间和 SHA-256。
 
-| 输入 | 配置 | 两轮突发合计 | 两轮按 MP4 核对的 AU | 独立裸流分帧与时钟吻合的 AU |
+| 输入 | 配置 | 两轮突发合计 | 两轮按 MP4 核对的 AU | FFprobe 裸流分帧与时钟吻合的 AU |
 | --- | ---: | ---: | ---: | ---: |
 | Profile 2 完整声道混音 | 8 | 16,896 | 3,072 | 1,536 |
 | Profile 3 通用混合，常规 XLL | 14 | 960 | 224 | 112 |
@@ -31,19 +31,65 @@
 
 **预取帧的边界仍有差异。** [合成输入](../../tests/fixtures/dts_uhd_pbr.hpp)在首个 AU 即将丢弃的 XLL 尾部放入两种 FTOC 同步字。八组共 64 个物理 AU，裸流解析器只报告 24 个块。该版本[累加逻辑块长度并跳过 PBR 字段](https://github.com/wingedonezero/FFmpeg/blob/2e8002aedeaea6de83487deecce2a689a8291654/libavcodec/dtsuhd_common.c#L961-L975)。例如 192 kHz 首块长 6,670 字节，物理 AU 只有 56 字节。测试在 `unmatched_pbr_runs` 单列这些结果，独立分帧计数仅包含全流匹配的配置。[按预取字段还原物理 AU](../TRANSPORT_API.md#预取流连续分帧与冷启动)另有项目自写的对照程序。
 
-这些结果覆盖软件接收器的突发间隔、停送恢复和常规裸流时间戳。原生多突发封装、接收端解析 MBControl 后的名义延迟、设备锁定和实际播放时延仍需独立验证。
+## 预取流的物理边界
+
+48 和 192 kHz 两条合成流各含 8 个 AU，每条分别跑四种载波配置。停送恢复后，MediaInfoLib 26.12 的同步步骤累计识别出 **64 个物理 AU**，含 32 个预测帧。同一库的完整裸流解析器报告 24 个块。两项结果来自同一批压缩字节，分别记为 `sync_aus` 和 `mediainfo_blocks`。
+
+| 采样率 | 载波通道 | 每 AU 突发数 | raw 与 FEFE 配置合计 | 同步步骤划出的 AU | 完整解析器报告的块 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 48 kHz | 2 | 2、4 | 4 | 32 | 12 |
+| 192 kHz | 8 | 4、8 | 4 | 32 | 12 |
+
+[C++ 适配器](../../tools/dts_transport/mediainfo_sync.cpp)只接收去掉传输头的连续字节，直接调用发行库的两个内部方法。两条读取路径均将输入重复一次用于前瞻，只统计第一遍。末帧长 28 字节，前瞻提供下一帧的同步字，也满足目录解析器对逻辑音频长度的缓冲要求。
+
+1. [`FrameSynchPoint_Test`](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1574-L1612)寻找下一处通过[目录 CRC 检查](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1368-L1395)的帧头。适配器记录该方法返回的帧长，按这个长度前进。两种插入的同步图案都被跳过。校验规则见 [TS 103 491 §6.4.18](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=67)。
+2. [`FTOC`](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1012-L1068)读取同步标志、采样率、帧时长、参考时钟和预取标志。测试程序从零累加每帧的 512 个 48 kHz 时钟刻度，逐帧核对 MP4 的 PTS、时长和载波校正后的起止时间。按同步步骤返回的边界提取的字节长度、SHA-256 和同步标志均与 MP4 包吻合。
+
+完整解析器在 [`Header_Parse`](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1511-L1539) 中将帧长更新为目录、元数据和逻辑音频块的长度之和。24 个 MediaTrace 块的大小都等于对应起点的 `FTOC` 结果。48 和 192 kHz 的首块分别为 2,121 和 6,670 字节，物理长度均为 56 字节。
+
+同步步骤的证据限于这些能凭相邻目录 CRC 定位的测试流。节目时间由测试程序根据目录时钟换算。按 PBR 平滑载荷字段直接分帧、独立解析 MBControl 后的名义延迟、原生多突发封装、设备锁定和实际播放时延仍需第三方验证。
 
 ## 复现
 
-准备 `ooa_streams`、`ooa_dts_host_fixture`、Rust 1.89 或更新版本、C 编译器和读取 MP4 的 FFprobe 9.1。以下命令从仓库根目录执行。Rust 模块采用 LGPL-3.0-or-later，脚本在编译前核对 SHA-256。裸流 FFprobe 使用 FFmpeg 9.1 与[固定提交](https://github.com/wingedonezero/FFmpeg/commit/2e8002aedeaea6de83487deecce2a689a8291654)中的解析器和解复用器，均采用 LGPL-2.1-or-later。补丁只取裸流相关文件，保留原版 MOV 实现。参考程序在临时目录独立运行。
+准备 `ooa_streams`、`ooa_dts_host_fixture`、Python 3.10 或更新版本、Rust 1.89 或更新版本和读取 MP4 的 FFprobe 9.1。以下命令从仓库根目录执行。Rust 模块采用 LGPL-3.0-or-later，脚本在编译前核对 SHA-256。
 
 ```sh
 rx=$(mktemp -d)
+rev=3c562ba23def223131a43e10cbcb7c4a4f504b22
+curl -fsSL "https://raw.githubusercontent.com/allolive/bitstream-decoders/$rev/src/iec.rs" -o "$rx/iec.rs"
+```
+
+### 预取流同步步骤
+
+使用 C++20 编译器、[MediaArea 官方 macOS 通用动态库](https://mediaarea.net/en/MediaInfo/Download/Mac_OS)、MediaInfoLib 26.12（BSD-2-Clause）和 ZenLib 0.4.42（zlib）头文件。适配器使用内部 C++ 类型，绑定该版本的头文件和二进制。脚本另行核对动态库的 SHA-256。参考库只在测试期间加载。
+
+```sh
 (
   set -e
   cd "$rx"
-  rev=3c562ba23def223131a43e10cbcb7c4a4f504b22
-  curl -fsSL "https://raw.githubusercontent.com/allolive/bitstream-decoders/$rev/src/iec.rs" -o iec.rs
+  base=https://mediaarea.net/download
+  curl -fsSL "$base/source/libmediainfo/26.12/libmediainfo_26.12.tar.xz" -o libmi.tar.xz
+  curl -fsSL "$base/source/libzen/0.4.42/libzen_0.4.42.tar.bz2" -o libzen.tar.bz2
+  curl -fsSL "$base/binary/libmediainfo0/26.12/MediaInfo_DLL_26.12_Mac_x86_64+arm64.tar.bz2" -o mi-26.12.tar.bz2
+  echo '9d240c8b55fa5581eab8ef7422dfa60d380c55f2503c793fb453bb6b2a88413a  libmi.tar.xz' | shasum -a 256 -c -
+  echo 'caff4795598ee84004909ffbb4cf8870c9d0858ce8d94400917447ae865442d1  libzen.tar.bz2' | shasum -a 256 -c -
+  echo '9fc43b0d9faa2556ecd67d2ec75fca67c29e884da82ea2a697974a9f17b078b1  mi-26.12.tar.bz2' | shasum -a 256 -c -
+  tar -xf libmi.tar.xz MediaInfoLib/Source
+  tar -xf libzen.tar.bz2 ZenLib/Source
+  tar -xf mi-26.12.tar.bz2 MediaInfoLib/libmediainfo.0.dylib
+)
+python3 -B tools/dts_transport/receiver_clock.py build/ooa_streams build/ooa_dts_host_fixture \
+  --iec "$rx/iec.rs" --pbr-sync "$rx" --ffprobe ffprobe
+```
+
+### FFprobe 裸流分帧
+
+另备 C 编译器。裸流 FFprobe 使用 FFmpeg 9.1 与[固定提交](https://github.com/wingedonezero/FFmpeg/commit/2e8002aedeaea6de83487deecce2a689a8291654)中的解析器和解复用器，均采用 LGPL-2.1-or-later。补丁只取裸流相关文件，保留原版 MOV 实现。
+
+```sh
+(
+  set -e
+  cd "$rx"
   curl -fsSL https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz -o ffmpeg-9.1.tar.xz
   echo '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  ffmpeg-9.1.tar.xz' | shasum -a 256 -c -
   rev=2e8002aedeaea6de83487deecce2a689a8291654

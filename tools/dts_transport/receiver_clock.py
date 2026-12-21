@@ -8,6 +8,7 @@ from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -16,6 +17,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests'))
 from transport_uhd_receiver import PINS, cases, mp4, packets, pcm_track
+from transport_mediainfo import MediaInfoReader
 from dts_express_container import movie
 from dts_mp4_fixture import PREDICTIVE, SYNC, track
 
@@ -28,6 +30,18 @@ def build(args, root):
     (root / 'clock.rs').write_bytes(Path(__file__).with_suffix('.rs').read_bytes())
     subprocess.run(['rustc', '--edition=2024', 'clock.rs'], cwd=root, check=True)
     return root / 'clock'
+
+
+def build_sync(refs, root):
+    # This probe calls protected C++ methods. Use the matching headers and binary.
+    lib = refs / 'MediaInfoLib/libmediainfo.0.dylib'
+    if sha256(lib.read_bytes()).hexdigest() != '45b56602ba8e4bd58341d8cfe36e22411fe78834cbca748080b3fb378a5c3081':
+        raise ValueError('expected the MediaArea 26.12 universal macOS library')
+    src = refs / 'MediaInfoLib/Source'
+    subprocess.run(['c++', '-std=c++20', '-DUNICODE', '-D_UNICODE', '-I', src,
+                    '-I', src / 'ThirdParty/aes-gladman', '-I', refs / 'ZenLib/Source',
+                    Path(__file__).with_name('mediainfo_sync.cpp'), lib, '-o', root / 'sync'], check=True)
+    return MediaInfoReader(lib)
 
 
 def signals(root):
@@ -116,7 +130,38 @@ def raw_timeline(probe, path, es, rate):
     return timestamps(Fraction(stream['time_base']), report['packets'])
 
 
-def check(args, root, receiver, label, mapping, audio, modes, clock, totals):
+def check_sync(reader, root, refs, es, starts, rate, expected, totals):
+    # Compare the unmodified synchronization stage and the complete reader
+    # on the same bytes. Only the former supplies physical offsets here.
+    data = bytes(es)
+    output = subprocess.check_output([root / 'sync'], input=data,
+                                     env=dict(os.environ, DYLD_LIBRARY_PATH=str(refs / 'MediaInfoLib')))
+    logical = {}
+    pts = Fraction(0)
+    for line, packet in zip(output.splitlines(), expected, strict=True):
+        at, size, extent, sync, ticks, clock, hz = map(int, line.split())
+        duration = Fraction(ticks, clock)
+        digest = 'SHA256:' + sha256(data[at:at + size]).hexdigest()
+        if (pts, duration, size, bool(sync), digest) != packet or hz != rate:
+            raise AssertionError(f'MediaInfo synchronization differs from MP4 at {at}')
+        if (starts[at], starts[at + size]) != (pts, pts + duration):
+            raise AssertionError(f'MediaInfo FTOC clock differs from carrier at {at}')
+        logical[at] = extent
+        totals.update(sync_aus=1, sync_predictive=1 - sync)
+        pts += duration
+
+    # Use the same repeat for lookahead on both paths. Count only the original stream.
+    frames = [f for f in reader.frames([(0, data)], data) if int(f.get('offset')) < len(data)]
+    if not frames:
+        raise AssertionError('no MediaTrace blocks in the original stream')
+    for frame in frames:
+        at, size = int(frame.get('offset')), int(frame.get('size'))
+        if logical[at] != size:
+            raise AssertionError(f'MediaTrace size differs from the FTOC result at {at}')
+    totals.update(mediainfo_blocks=len(frames))
+
+
+def check(args, root, receiver, reader, label, mapping, audio, modes, clock, totals):
     lbr = mapping == 'lbr'
     container = root / 'source.mp4'
     container.write_bytes((movie if lbr else mp4)(pcm_track(), audio, fragmented=audio.rate > 48000,
@@ -158,6 +203,9 @@ def check(args, root, receiver, label, mapping, audio, modes, clock, totals):
         totals.update(configs=1)
         if lbr:
             continue
+        if reader:
+            check_sync(reader, root, args.pbr_sync, es, starts, audio.rate, expected, totals)
+            continue
 
         # Only the continuous bytes extracted from the interrupted run go to this process.
         found = raw_timeline(args.raw_probe, root / 'received.dtsx', es, audio.rate)
@@ -174,12 +222,15 @@ def check(args, root, receiver, label, mapping, audio, modes, clock, totals):
 
 def verify(args, root):
     receiver = build(args, root)
+    reader = build_sync(args.pbr_sync, root) if args.pbr_sync else None
     subprocess.run([args.fixture, root], check=True)
     stats = {}
     for label, audio, clock, modes in signals(root):
+        if reader and not label.endswith('-pbr'):
+            continue
         for mapping in (('lbr',) if audio.fourcc == b'dtse' else ('raw', 'fefe')):
             group = 'pbr' if label.endswith('-pbr') else audio.fourcc.decode()
-            check(args, root, receiver, label, mapping, audio, modes, clock,
+            check(args, root, receiver, reader, label, mapping, audio, modes, clock,
                   stats.setdefault(f'{group}-{mapping}', Counter()))
     print(json.dumps(stats, indent=2))
 
@@ -189,7 +240,9 @@ if __name__ == '__main__':
     parser.add_argument('tool', type=Path, help='ooa_streams')
     parser.add_argument('fixture', type=Path, help='ooa_dts_host_fixture')
     parser.add_argument('--iec', type=Path, required=True, help='bitstream-decoders iec.rs')
-    parser.add_argument('--raw-probe', type=Path, required=True, help='FFprobe with DTS-UHD demuxer')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--raw-probe', type=Path, help='FFprobe with DTS-UHD demuxer')
+    mode.add_argument('--pbr-sync', type=Path, help='MediaInfoLib and ZenLib directory for PBR checks on macOS')
     parser.add_argument('--ffprobe', default='ffprobe', help='standard FFprobe for MP4')
     with tempfile.TemporaryDirectory() as work:
         verify(parser.parse_args(), Path(work))
