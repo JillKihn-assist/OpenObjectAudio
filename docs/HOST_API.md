@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.86。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.87。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -179,6 +179,8 @@ ABI 1.82 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_HIGHER`。成功后用 `
 ABI 1.83 新增两个零标志查询。支持 `OOA_CAP_MPEGH_FD_PREDICTION` 时，声道对根据码流自动选择[预测立体声](formats/mpegh-main.md#预测立体声)。支持 `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` 时，可在上述两位上追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`，读取[方向与环境混合声场](formats/mpegh-main.md#方向与环境混合声场)。`channels` 始终为输出分量数。例如二阶声场即使只用两个传输槽，也应按九路分配输出。常规 SDK 关闭方向表，原有固定环境模式仍可用。
 
 ABI 1.86 的 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 表示在 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER` 下支持[额外环境分量的逐帧分配](formats/mpegh-main.md#可变环境分配)。仅含环境和空槽时可直接使用常规 SDK。方向型槽还需指定 `OOA_MPEGH_FD_HOA_DIRECTIONS` 和包含方向节点的构建。
+
+ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER | OOA_MPEGH_FD_HOA_VECTORS` 接收 [8 位标量向量](formats/mpegh-main.md#标量量化向量)。最低环境阶 M=−1 的配置也需要这组选项，包括当前各帧均为方向或额外环境槽的情况。含方向槽时再追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`。向量头和插值历史在预卷及裁剪前按传输槽推进，重置时清空。输出的 `channels` 仍由声场阶次决定。参见 [C11 样例及单块重试](../tests/mpegh_host.c)。
 
 ABI 1.74 的[对象扩散](formats/mpegh-main.md#对象扩散)以零标志查询 `OOA_CAP_MPEGH_FD_SPREAD`，再以 `OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD` 创建。单独指定扩散返回 `OOA_INVALID_ARGUMENT`。原有点对象模式仍要求均匀、零扩散。
 

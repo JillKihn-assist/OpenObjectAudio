@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.86 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.87 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -17,6 +17,12 @@
 | 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
 | 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | [C 表回放](../tests/c_api_metadata_tests.cpp)验证 OAMD 缺少屏幕时零提交、保留缓冲、重置诊断，拒绝实装方位偏差。补齐屏幕后以反序 5.1.2 重放原帧，逐样本核对八路增益与首段斜坡。覆盖所列离线上下文。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## ABI 1.87 的 MPEG-H 向量
+
+函数表与结构体沿用 1.86 布局，增加零标志能力查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS` 和创建标志 `OOA_MPEGH_FD_HOA_VECTORS`。[C11 宿主](../tests/mpegh_host.c)测试未选新模式的拒绝行为、两个传输槽还原九路 ACN、短输出结构重试、相依帧头复用及线性插值中点。无固定槽输入和方向槽的组合见[宿主接口](HOST_API.md#mpeg-h-的-c-接口)。
+
+macOS arm64 交叉加载 1.60–1.87 的 28 份头文件和 28 份动态库，共 784 组。以 1.87 为一端，AC-4 和 MPEG-H 各验证 43 组 C11 读取器，Python 分别验证 25 组和 33 组。测试使用本地构建和本机进程。
 
 ## ABI 1.86 的多节目回放
 

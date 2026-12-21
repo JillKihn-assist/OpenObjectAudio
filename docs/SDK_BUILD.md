@@ -99,6 +99,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 | 1.83 | `mpegh_fd_prediction` | `OOA_CAP_MPEGH_FD_PREDICTION` | [实数和复数立体声预测](formats/mpegh-main.md#预测立体声)，按声道对选择 |
 | 1.83 | `mpegh_fd_hoa_directions` | `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` | [方向信号与固定环境](formats/mpegh-main.md#方向与环境混合声场)，需本地节点表 |
 | 1.86 | `mpegh_fd_hoa_variable` | `OOA_CAP_MPEGH_FD_HOA_VARIABLE` | [逐帧分配额外环境分量](formats/mpegh-main.md#可变环境分配)，使用 HOA 与 HOA_HIGHER |
+| 1.87 | `mpegh_fd_hoa_vectors` | `OOA_CAP_MPEGH_FD_HOA_VECTORS` | [直传标量向量](formats/mpegh-main.md#标量量化向量)和无固定槽配置，使用 HOA、HOA_HIGHER 与 HOA_VECTORS |
 
 宿主查询上表各项时将 `ooa_capability_query.required_flags` 设为零。创建时，`ooa_mpegh_config.required_flags = 0` 保持立体声行为。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 
