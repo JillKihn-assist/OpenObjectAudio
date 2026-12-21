@@ -9,6 +9,10 @@ namespace ooa::ac4 {
 namespace {
 using namespace std::string_view_literals;
 
+bool channel_lfe(const Ac4Audio& audio) {
+    return audio.channel_count == 6 || audio.channel_count == 8;
+}
+
 struct Metadata : AsfBits {
     void optional(unsigned width) {
         if (read()) (void)read(width);
@@ -62,17 +66,19 @@ struct Metadata : AsfBits {
         }
     }
 
-    // Table 67. Downmix coefficients describe a later
-    // rendering step. The decoded planes retain their input levels.
-    void surround_mix(unsigned mode, bool lfe) {
-        if (read()) {
-            skip(6); // LoRo centre and surround gains.
-            optional(5); // LoRo loudness correction.
-            optional(6); // LtRt centre and surround gains.
-            optional(5); // LtRt loudness correction.
-            if (lfe) optional(5);
-            skip(2); // Preferred downmix method.
-        }
+    // Part 1 table 67 carries corrections beside the coefficients.
+    // Part 2 §6.2.9 signals them separately in loud_corr.
+    void stereo_mix(bool lfe, bool inline_correction) {
+        if (!read()) return;
+        skip(6); // LoRo centre and surround gains.
+        if (inline_correction) optional(5);
+        optional(6); // LtRt centre and surround gains.
+        if (inline_correction) optional(5);
+        if (lfe) optional(5);
+        skip(2); // Preferred downmix method.
+    }
+
+    void surround_history(unsigned mode) {
         if (mode <= 4) {
             optional(3); // Previous downmix.
             optional(4); // Previous upmix.
@@ -83,28 +89,42 @@ struct Metadata : AsfBits {
         skip(4); // Phase and attenuation flags.
     }
 
-    double input_level(const Ac4Audio& audio, std::optional<unsigned> classifier) {
-        const auto channels = audio.channel_count;
-        const bool lfe = channels == 6 || channels == 8;
-        const auto dialnorm = read(7);
+    // Part 1 tables 67–69 and Part 2 §6.2.7. The grouped syntax puts
+    // dialnorm and downmix coefficients in the presentation substream.
+    void basic_metadata(InputMetadata& input, const Ac4Audio& audio) {
+        if (!audio.substream_version) input.dialnorm_dbfs = -0.25 * read(7);
+        if (!read()) return;
         if (read()) {
-            if (read()) loudness(Loudness::part1);
-            if (channels == 2) optional(5); // Previous downmix.
-            if (channels >= 5) surround_mix(*audio.channel_mode, lfe);
-            optional(1); // DC blocking.
+            if (audio.substream_version) {
+                skip(8); // Substream loudness.
+                if (read()) loudness(Loudness::substream);
+            } else {
+                loudness(Loudness::part1);
+            }
         }
-        // The single-substream profile has no multi-group configuration.
-        // Only the content classifier can signal associated audio or dialogue.
+        const auto channels = audio.channel_count;
+        if (channels == 2) optional(5); // Previous downmix.
+        if (channels >= 5) {
+            if (!audio.substream_version) stereo_mix(channel_lfe(audio), true);
+            surround_history(*audio.channel_mode);
+        }
+        optional(1); // DC blocking.
+    }
+
+    void extended_metadata(const Ac4Audio& audio, std::optional<unsigned> classifier) {
+        const auto channels = audio.channel_count;
+        // Only Part 1 uses a content classifier to infer associated audio
+        // and dialogue. Part 2 signals b_dialog in the audio substream.
         if (classifier == 2 || classifier == 3 || classifier == 5) {
             for (unsigned i = 0; i < 3; ++i) optional(8);
             if (channels == 1) (void)read(8); // pan_associated
         }
-        if (classifier == 4) {
+        if (audio.substream_version ? read() != 0 : classifier == 4) {
             optional(2);
             optional(channels == 1 ? 8 : 18);
         }
-        if (read()) {
-            // Table 69. Only active front channels carry a dialogue flag.
+        if (read() && audio.channel_mode) {
+            // Part 2 §6.3.8.4. Only active front channels carry a dialogue flag.
             if (channels != 2) optional(1); // C
             if (channels >= 2) {
                 optional(1); // L
@@ -112,10 +132,9 @@ struct Metadata : AsfBits {
             }
             if (channels >= 5) skip(2); // Ls, Rs
             if (channels >= 7) skip(2); // Lb/Rb, Lw/Rw or Tfl/Tfr
-            if (lfe) skip(1);
+            if (channel_lfe(audio)) skip(1);
         }
         optional(4); // Event probability.
-        return -0.25 * dialnorm;
     }
 
     // A declared inner length cannot borrow bits from the next field.
@@ -201,6 +220,20 @@ struct Metadata : AsfBits {
         if (curve) skip(3); // Reset flag and reserved bits.
     }
 
+    // Part 2 §6.3.3.1.21 uses Part 1 table 168 for these layouts.
+    // Object signals allow curves and a single gain without channel groups.
+    void drc_frame(InputMetadata& input, bool independent, const Ac4Audio& audio,
+                   unsigned frame_length, ToolConfig& config) {
+        if (independent) config.modes = 0;
+        input.drc = read();
+        if (!input.drc) return;
+        if (independent) {
+            const unsigned groups = !audio.channel_mode ? 0 : audio.channel_count >= 5 ? 3 : 1;
+            modes(groups, frame_length, config);
+        }
+        drc_data(config);
+    }
+
     // Tables 76–78 and 171. Bound the parameter words without applying
     // the enhancement or carrying its signal-processing state.
     void dialogue(unsigned channels, bool independent, ToolConfig& config) {
@@ -250,15 +283,19 @@ struct Metadata : AsfBits {
         return count;
     }
 
-    // Part 2 §§6.2.2.3, 6.2.9. A static A-JOC downmix sets
-    // pres_ch_mode_core to 3 or 4 even though pres_ch_mode stays -1.
-    void object_presentation(InputMetadata& input, bool independent, const Ac4Audio& audio, ToolConfig& config) {
+    // Part 2 §§6.2.2.3, 6.2.9 and 6.3.3.1.27–31. The sole audio
+    // substream supplies the presentation mode. Only a static A-JOC
+    // downmix has a separate core (5.X) among the supported layouts.
+    void presentation(InputMetadata& input, bool independent, const Ac4Audio& audio,
+                      unsigned frame_length, ToolConfig& config) {
+        const int mode = audio.channel_mode ? static_cast<int>(*audio.channel_mode) : -1;
         if (read()) {
             std::uint64_t bytes = read(4) + 1;
             if (bytes == 16) bytes += variable(2);
             (void)bits.align_to_byte();
             auto extra = region(bytes * 8);
-            extra.skip(2); // Immersive indicator and common OAMD timing.
+            extra.skip(1); // Immersive indicator.
+            if (mode == -1) extra.skip(1); // Common OAMD timing.
             if (extra.read()) {
                 extra.optional(16);
                 extra.skip(11); // Advanced DE threshold and gain.
@@ -267,61 +304,54 @@ struct Metadata : AsfBits {
         input.dialnorm_dbfs = -0.25 * read(7);
         if (read()) loudness(Loudness::presentation);
         auto drc = sized_region(5);
-        input.drc = drc.read();
-        if (independent) config.modes = 0;
-        if (input.drc) {
-            // Table 69 only defines multiband groupings for channel
-            // layouts. Curves and a single wideband gain need none.
-            if (independent) drc.modes(0, 0, config);
-            drc.drc_data(config);
-        }
+        drc.drc_frame(input, independent, audio, frame_length, config);
         if (drc.bits.remaining_bits()) throw "AC-4 DRC metadata length mismatch"sv;
         if (read()) { // Associated audio scaling and pan.
             for (unsigned i = 0; i < 4; ++i) optional(8);
         }
-        if (audio.ajoc_static_downmix && read()) {
-            skip(6); // LoRo centre and surround.
-            optional(6); // LtRt
-            if (audio.lfe) optional(5);
-            skip(2); // Preferred stereo downmix.
+        if (mode >= 3 || audio.ajoc_static_downmix)
+            stereo_mix(channel_lfe(audio) || audio.lfe, false);
+        const bool objects = mode == -1 && read(); // b_obj_loud_corr
+        const bool surround = mode > 4 || objects;
+        const bool immersive = surround && read();
+        if (mode > 1 || objects) {
+            optional(5); // LoRo
+            optional(5); // LtRt
         }
-        const bool correction = read();
-        if (correction) {
-            const bool immersive = read();
-            // LoRo, LtRt, 5.X and five optional immersive layouts.
-            for (unsigned i = 0; i < (immersive ? 8u : 3u); ++i) optional(5);
+        if (surround) optional(5); // 5.X
+        if (immersive) {
+            optional(5); // 5.X.2
+            optional(5); // 7.X
+            if (objects) {
+                optional(5); // 7.X.4
+                optional(5); // 7.X.2
+                optional(5); // 5.X.4
+            }
         }
         if (audio.ajoc_static_downmix) {
             optional(5); // Core 5.X.
             optional(10); // Core LoRo and LtRt.
         }
-        if (correction) optional(5); // 9.X.4
+        if (objects) optional(5); // 9.X.4
         end_of_substream();
     }
 
-    // Part 2 §§6.2.2.2, 6.2.7. The descriptor has no channel_mode.
-    // The channel element selected for ASF does not supply one here.
-    void object_audio(InputMetadata& input, bool independent, ToolConfig& config) {
-        if (read()) {
-            if (read()) {
-                skip(8); // Substream loudness.
-                if (read()) loudness(Loudness::substream);
-            }
-            optional(1); // DC blocking.
-        }
-        if (read()) {
-            optional(2); // Dialog max gain.
-            optional(18); // Two pan values and selector.
-        }
-        (void)read(); // b_channels_classifier: no speaker flags.
-        optional(4); // Event probability.
+    // Part 1 table 66 and Part 2 §6.2.7.1. Only substream version 0
+    // includes drc_frame in the audio tool region.
+    void audio_metadata(InputMetadata& input, const Ac4Audio& audio, std::optional<unsigned> classifier,
+                        unsigned frame_length, bool size_present, ToolConfig& config) {
+        basic_metadata(input, audio);
+        extended_metadata(audio, classifier);
+        const bool independent = audio.independent_mask != 0;
         auto tools = sized_region(7);
+        if (!audio.substream_version) tools.drc_frame(input, independent, audio, frame_length, config);
         if (independent) config.dialogue.reset();
         input.dialogue = tools.read();
-        if (input.dialogue) tools.dialogue(0, independent, config);
-        if (tools.bits.remaining_bits()) throw "AC-4 object tool metadata length mismatch"sv;
+        if (input.dialogue) tools.dialogue(audio.channel_count, independent, config);
+        if (tools.bits.remaining_bits()) throw "AC-4 tool metadata length mismatch"sv;
         if (read()) input.emdf_payloads = emdf();
-        end_of_substream();
+        // A single implicitly sized substream shares its span with fill_area.
+        if (size_present) end_of_substream();
     }
 };
 } // namespace
@@ -329,34 +359,21 @@ struct Metadata : AsfBits {
 InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& audio,
                             std::optional<unsigned> classifier, unsigned frame_length,
                             bool size_present, ToolConfig& config) {
-    Metadata frame{{BitReader(data)}};
+    auto next = config;
     InputMetadata input;
-    input.dialnorm_dbfs = frame.input_level(audio, classifier);
-    auto tools = frame.sized_region(7);
-    const bool independent = audio.independent_mask != 0;
-    auto next = independent ? ToolConfig{} : config;
-    input.drc = tools.read();
-    if (input.drc) {
-        if (independent) tools.modes(audio.channel_count >= 5 ? 3 : 1, frame_length, next);
-        tools.drc_data(next);
-    }
-    input.dialogue = tools.read();
-    if (input.dialogue) tools.dialogue(audio.channel_count, independent, next);
-    if (tools.bits.remaining_bits()) throw std::string_view{"AC-4 tool metadata length mismatch"};
-    if (frame.read()) input.emdf_payloads = frame.emdf();
-    // A single implicitly sized substream shares its span with fill_area.
-    if (size_present) frame.end_of_substream();
+    Metadata{{BitReader(data)}}.audio_metadata(input, audio, classifier, frame_length, size_present, next);
     config = next;
     return input;
 }
 
-InputMetadata read_object_metadata(std::span<const std::uint8_t> presentation,
-                                   std::span<const std::uint8_t> metadata,
-                                   bool pres_independent, const Ac4Audio& audio, ToolConfig& config) {
+InputMetadata read_grouped_metadata(std::span<const std::uint8_t> presentation,
+                                    std::span<const std::uint8_t> metadata,
+                                    bool pres_independent, const Ac4Audio& audio,
+                                    unsigned frame_length, ToolConfig& config) {
     auto next = config;
     InputMetadata input;
-    Metadata{{BitReader(presentation)}}.object_presentation(input, pres_independent, audio, next);
-    Metadata{{BitReader(metadata)}}.object_audio(input, audio.independent_mask != 0, next);
+    Metadata{{BitReader(presentation)}}.presentation(input, pres_independent, audio, frame_length, next);
+    Metadata{{BitReader(metadata)}}.audio_metadata(input, audio, {}, frame_length, true, next);
     config = next;
     return input;
 }

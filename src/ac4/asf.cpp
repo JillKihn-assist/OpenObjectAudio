@@ -568,7 +568,7 @@ AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
         case 5: element = 3; break;
         default: return {.error = "unsupported AC-4 direct object count"};
         }
-    } else if (!element || audio.substream_version != 0) {
+    } else if (!element || audio.substream_version != unsigned(frame.bitstream_version == 2)) {
         return {.error = "unsupported AC-4 ASF coding configuration"};
     }
     return payload.decode(*element);

@@ -9,6 +9,39 @@ namespace ooa::ac4 {
 namespace {
 using namespace std::string_view_literals;
 
+// In Part 2 a channel bed, direct objects and A-JOC use the same
+// presentation directory, fragmentation and pair of independence flags.
+AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr) {
+    const auto& program = input.program();
+    if (program.version != 1 || program.alternative || program.groups.size() != 1 || program.rate_factor != 1)
+        return {"unsupported AC-4 presentation (requires one full-rate group)"};
+    if (program.rate_fraction > 1 && !allow_hfr)
+        return {"unsupported AC-4 fragmented audio without HFR opt-in"};
+    const auto& group = input.info.groups[program.groups.front()];
+    if (group.audio.size() != 1 || !group.audio.front().substream_index)
+        return {"unsupported AC-4 group (requires one local audio substream)"};
+    // Part 2 §§4.5.2 and 6.3.2.1.3. The reverse implication holds
+    // when these flags account for every substream at a group start.
+    const auto& frame = input.info.frame;
+    if (frame.iframe_global) {
+        for (const auto& p : input.info.programs)
+            if (p.presentation_substream && !p.independent) return {"conflicting AC-4 I-frame flags"};
+        for (const auto& g : input.info.groups) {
+            // Only the first audio frame in a multiplied group starts here.
+            for (const auto& a : g.audio)
+                if (a.substream_index && !(a.independent_mask & 1)) return {"conflicting AC-4 I-frame flags"};
+            if (g.oamd_substream && !g.oamd_independent)
+                return {.error = "conflicting AC-4 OAMD I-frame flags", .oamd_error = true};
+        }
+    } else if (frame.sequence_counter % program.rate_fraction == 0 && input.info.programs.size() == 1 &&
+               input.info.substreams.size() == 2u + group.oamd_substream.has_value() &&
+               group.audio.front().independent_mask && program.independent &&
+               (!group.oamd_substream || group.oamd_independent)) {
+        return {"conflicting AC-4 I-frame flags"};
+    }
+    return {};
+}
+
 // A core-only decode skips the upmix using audio_size. Check that the
 // mandatory control header and shortest remaining fields fit before
 // the audio metadata. The Huffman data belongs to full decoding.
@@ -53,26 +86,32 @@ unsigned dialogue_data(BitReader& bits, bool independent, unsigned objects, unsi
 AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, bool seven_channel) {
     const auto& info = input.info;
     const auto& frame = info.frame;
-    if (frame.bitstream_version > 1) return {"unsupported AC-4 Part 1 presentation layout"};
     const auto& program = input.program();
-    if (program.version || program.groups.size() != 1 || program.rate_factor != 1)
+    const bool grouped = frame.bitstream_version == 2;
+    if (grouped) {
+        if (auto result = check_grouped(input, allow_hfr_); !result.error.empty()) return result;
+    } else if (program.version || program.groups.size() != 1 || program.rate_factor != 1) {
         return {"unsupported AC-4 substream layout (requires one full-rate Part 1 substream)"};
-    if (program.md_compat == 5 || program.md_compat == 6)
-        return {"reserved AC-4 Part 1 compatibility level"};
+    }
+    if (program.md_compat == 5 || program.md_compat == 6 || (grouped && program.md_compat == 4))
+        return {"reserved AC-4 channel compatibility level"};
     // Part 1 presentations create one inline audio descriptor per group.
     const auto& group = info.groups[program.groups.front()];
     const auto& audio = group.audio.front();
+    if (!audio.channel_mode) return {"unsupported AC-4 object substream for channel output"};
+    if (*audio.channel_mode > 10) return {"unsupported AC-4 immersive channel element"};
     const unsigned count = audio.channel_count;
-    const unsigned mode = *audio.channel_mode;
-    // Tables 86 and 88. Levels 2 and 3 allow more than six signals only
-    // across substreams. The main substream is still limited to 5.1.
-    if (mode == 2) return {"unsupported standalone AC-4 3.0 presentation"};
+    if (*audio.channel_mode == 2) return {"unsupported standalone AC-4 3.0 presentation"};
     if (count > 2 && program.md_compat == 0) return {"AC-4 channel count exceeds md_compat level 0"};
-    if (count > 6 && program.md_compat < 4) return {"AC-4 main configuration exceeds md_compat level"};
+    // Part 1 Table 86 limits a single main substream to 5.1 at levels
+    // 2 and 3. Part 2 Table 55 allows 9 and 11 tracks without objects.
+    if (count > 6 && program.md_compat < (grouped ? 2u : 4u))
+        return {"AC-4 main configuration exceeds md_compat level"};
     if (count > 2 && !multichannel) return {"unsupported AC-4 multichannel output without opt-in"};
     if (count > 6 && !seven_channel) return {"unsupported AC-4 7.X output without opt-in"};
     // Part 1 §4.3.3.2.7: another presentation can clear the global flag.
-    if (frame.iframe_global ? !audio.independent_mask : info.programs.size() == 1 && audio.independent_mask)
+    if (!grouped && (frame.iframe_global ? !audio.independent_mask :
+                     info.programs.size() == 1 && audio.independent_mask))
         return {"conflicting AC-4 I-frame flags"};
     return submit(input, group, Output::channels);
 }
@@ -107,14 +146,8 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     if (info.frame.bitstream_version != 2)
         return {"unsupported AC-4 object presentation layout"};
     const auto& program = input.program();
-    if (program.version != 1 || program.alternative || program.groups.size() != 1 ||
-        program.rate_factor != 1)
-        return {"unsupported AC-4 object presentation (requires a single group at rate_factor 1)"};
-    if (program.rate_fraction > 1 && !allow_hfr_)
-        return {"unsupported AC-4 fragmented audio without HFR opt-in"};
+    if (auto result = check_grouped(input, allow_hfr_); !result.error.empty()) return result;
     const auto& group = info.groups[program.groups.front()];
-    if (group.audio.size() != 1 || !group.audio.front().substream_index)
-        return {"unsupported AC-4 object coding (requires one local audio substream)"};
     const auto& audio = group.audio.front();
     const bool ajoc = output == Output::ajoc_core || reconstructs(output);
     if (adaptive) {
@@ -149,15 +182,9 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     const bool binds_ajoc = adaptive || reconstructs(output);
     if (binds_ajoc && audio.ajoc_oamd_extension)
         return {.error = "unsupported AC-4 A-JOC common OAMD extension", .oamd_error = true};
-    // Part 2 §4.5.2. The presentation, object audio and OAMD each
-    // carry their own dependency flag.
-    if (info.frame.iframe_global && (!audio.independent_mask || !program.independent))
-        return {"conflicting AC-4 I-frame flags"};
+    // OAMD signals its own random-access points.
     if (binds_direct(output) && !group.oamd_substream)
         return {.error = "unsupported AC-4 object binding without an OAMD substream", .oamd_error = true};
-    if ((binds_direct(output) || binds_ajoc) && group.oamd_substream &&
-        info.frame.iframe_global && !group.oamd_independent)
-        return {.error = "conflicting AC-4 OAMD I-frame flags", .oamd_error = true};
     return submit(input, group, output);
 }
 
@@ -167,24 +194,26 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
     const auto& program = input.program();
     const auto& audio = group.audio.front();
     const bool binds = binds_direct(output) || reconstructs(output) || (audio.ajoc && !audio.ajoc_static_downmix);
-    if (input.selected) {
-        if ((rate_ || fragments_) && source_.id != program.id)
-            return {"unsupported AC-4 presentation identity change"};
-        if (!fragments_) {
-            // Only TOC ordering can change freely. A dependent payload
-            // cannot use prediction state saved for another substream.
-            if (rate_ && info.frame.sequence_counter) {
-                if ((!audio.independent_mask && source_.audio != audio.substream_index) ||
-                    (!program.independent && source_.presentation != program.presentation_substream))
-                    return {"unsupported AC-4 dependent substream change"};
-                if (binds && group.oamd_substream != source_.oamd) {
-                    if (group.oamd_substream && !group.oamd_independent)
-                        return {.error = "unsupported AC-4 dependent OAMD change", .oamd_error = true};
-                    if (binds_direct(output)) oamd_.reset_history();
-                }
+    const bool changed_id = source_.id != program.id;
+    if (input.selected && (rate_ || fragments_) && changed_id)
+        return {"unsupported AC-4 presentation identity change"};
+    if (!fragments_) {
+        // A sole presentation needs the same predictor identity as an
+        // explicitly selected one. Its ID can change at an independent
+        // restart, but no dependent payload can borrow the old state.
+        if (rate_ && info.frame.sequence_counter) {
+            const bool changed_syntax = source_.presentation.has_value() != program.presentation_substream.has_value();
+            if ((!audio.independent_mask && (changed_id || changed_syntax || source_.audio != audio.substream_index)) ||
+                (program.presentation_substream && !program.independent &&
+                 (changed_id || source_.presentation != program.presentation_substream)))
+                return {"unsupported AC-4 dependent substream change"};
+            if (binds && (changed_id || group.oamd_substream != source_.oamd)) {
+                if (group.oamd_substream && !group.oamd_independent)
+                    return {.error = "unsupported AC-4 dependent OAMD change", .oamd_error = true};
+                if (binds_direct(output)) oamd_.reset_history();
             }
-            source_ = {program.id, audio.substream_index, program.presentation_substream, group.oamd_substream};
         }
+        source_ = {program.id, audio.substream_index, program.presentation_substream, group.oamd_substream};
     }
 
     // Global random access covers all presentations. For an explicit
@@ -324,12 +353,12 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             dialogue_objects_ = dialogue_data(tail, independent, fullband, inputs, dialogue_objects_);
         }
 #endif
-        if (audio.channel_mode) {
+        if (frame.bitstream_version < 2) {
             result.input = read_metadata(metadata, audio, group.content_classifier, static_cast<unsigned>(n),
                                          data.size_present, config_);
         } else {
-            result.input = read_object_metadata(data.presentation, metadata,
-                                                program.independent, audio, config_);
+            result.input = read_grouped_metadata(data.presentation, metadata, program.independent,
+                                                 audio, static_cast<unsigned>(n), config_);
         }
     } catch (std::string_view error) {
         return {error};

@@ -31,8 +31,10 @@ InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& 
 
 // Version 1 uses separate presentation (dialnorm and DRC) and audio
 // (dialogue and EMDF) payloads with independent history boundaries.
-InputMetadata read_object_metadata(std::span<const std::uint8_t> presentation,
-                                   std::span<const std::uint8_t> metadata,
-                                   bool pres_independent, const Ac4Audio& audio, ToolConfig& config);
+// frame_length counts ASF samples in the complete coded audio frame.
+InputMetadata read_grouped_metadata(std::span<const std::uint8_t> presentation,
+                                    std::span<const std::uint8_t> metadata,
+                                    bool pres_independent, const Ac4Audio& audio,
+                                    unsigned frame_length, ToolConfig& config);
 
 } // namespace ooa::ac4

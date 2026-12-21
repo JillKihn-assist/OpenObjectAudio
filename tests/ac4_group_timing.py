@@ -186,16 +186,22 @@ class GroupTiming(AjocFile):
         reuse = UMX_GROUP + [(6, 4)]*3
         valid = packet(1, reuse, oamd=group(timing(15, (12, 0))), index=11)
         with library.ac4_reader(ajoc='objects', input_mode='access_unit') as reader:
-            for oamd, status in ((None, 'unsupported'), (group([(0, 1)]), 'unsupported'),
-                                 (group(timing(16, (12, 0))), 'corrupt')):
+            # Removing the group also moves the dependent audio from slot
+            # 2 to 1. Start in slot 1 to test missing timing in isolation.
+            inline = packet(0, FULL + properties(UP), index=11)
+            for initial, oamd, status, stage in (
+                    (inline, None, 'unsupported', 'oamd'),
+                    (first, None, 'unsupported', 'base'),
+                    (first, group([(0, 1)]), 'unsupported', 'oamd'),
+                    (first, group(timing(16, (12, 0))), 'corrupt', 'oamd')):
                 reader.reset()
-                self.assertEqual(reader.push(first[4:]), (len(first)-4, None))
+                self.assertEqual(reader.push(initial[4:]), (len(initial)-4, None))
                 invalid = packet(1, reuse, oamd=oamd, index=11)
                 with self.assertRaises(ooa.Error) as error:
                     reader.push(invalid[4:])
                 diag = error.exception.diagnostic
                 self.assertEqual((error.exception.status_name, diag['stage'], diag['access_unit'], diag['byte']),
-                                 (status, 'oamd', 1, len(first)-4))
+                                 (status, stage, 1, len(initial)-4))
                 with self.assertRaises(ooa.Error) as retry:
                     reader.finish()
                 self.assertEqual(retry.exception.diagnostic, diag)
