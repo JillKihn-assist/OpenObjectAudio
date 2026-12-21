@@ -93,8 +93,8 @@ ooa_status next(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& u
         block.channels = r.decoder.channels();
         block.cicp_layout = r.decoder.cicp_layout();
         block.object_count = r.decoder.object_count();
-        if (r.decoder.mode() == mpegh::FdDecoder::Mode::hoa_first_order) {
-            block.hoa_order = 1;
+        if (r.decoder.accepts_hoa()) {
+            block.hoa_order = r.decoder.hoa_order();
             block.hoa_normalization = OOA_HOA_N3D;
         }
         r.roles.resize(r.decoder.speakers().size());
@@ -156,7 +156,7 @@ ooa_status validate(ooa_mpegh_reader* reader, ooa_mpegh_block* out) noexcept {
     if ((mode == Mode::bed && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, speaker_roles)) ||
         (mode == Mode::objects && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, object_updates)) ||
         (mode == Mode::spread && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, object_spreads)) ||
-        (mode == Mode::hoa_first_order && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, hoa_normalization)))
+        (reader->decoder.accepts_hoa() && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, hoa_normalization)))
         return OOA_ABI_MISMATCH;
 #endif
     return reader->diagnostic.status;
@@ -169,14 +169,16 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     ooa_mpegh_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_mpegh_config, input_mode)); s != OOA_OK) return s;
     constexpr uint32_t spread_flags = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD;
-    if (c.required_flags == OOA_MPEGH_FD_SPREAD) return OOA_INVALID_ARGUMENT;
+    constexpr uint32_t hoa_flags = OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER;
+    if (c.required_flags == OOA_MPEGH_FD_SPREAD || c.required_flags == OOA_MPEGH_FD_HOA_HIGHER)
+        return OOA_INVALID_ARGUMENT;
     const bool mae = c.required_flags & OOA_MPEGH_FD_MAE;
     const bool positions = c.required_flags & OOA_MPEGH_FD_MAE_POSITION;
     const bool downmix = c.required_flags & OOA_MPEGH_FD_MAE_DOWNMIX;
     const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_MAE_POSITION |
                                                     OOA_MPEGH_FD_MAE_DOWNMIX};
     if (flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS && flags != spread_flags &&
-        (mae || (flags && flags != OOA_MPEGH_FD_HOA))) return OOA_UNSUPPORTED;
+        (mae || (flags && flags != OOA_MPEGH_FD_HOA && flags != hoa_flags))) return OOA_UNSUPPORTED;
     if ((positions || downmix) && !mae) return OOA_UNSUPPORTED;
     if (positions && !(flags & OOA_MPEGH_FD_OBJECTS)) return OOA_UNSUPPORTED;
     if (downmix) {
@@ -193,7 +195,8 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
 #ifdef OOA_HAVE_MPEGH_FD
     return guarded([&]() -> ooa_status {
         using Mode = ooa::mpegh::FdDecoder::Mode;
-        const auto mode = flags == OOA_MPEGH_FD_HOA ? Mode::hoa_first_order
+        const auto mode = flags == hoa_flags ? Mode::hoa
+                        : flags == OOA_MPEGH_FD_HOA ? Mode::hoa_first_order
                         : flags == spread_flags ? Mode::spread
                         : flags == OOA_MPEGH_FD_OBJECTS ? Mode::objects
                         : flags == OOA_MPEGH_FD_BED ? Mode::bed : Mode::stereo;

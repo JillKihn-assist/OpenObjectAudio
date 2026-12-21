@@ -139,6 +139,8 @@ if(BUILD_TESTING)
         if(NOT TARGET ${backend})
             list(APPEND python_args --disabled)
         elseif(format STREQUAL "ac4")
+            add_test(NAME ooa.ac4_divergence_python COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_divergence.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
             add_test(NAME ooa.ac4_zones_python COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_zones.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
             add_test(NAME ooa.ac4_precision_python COMMAND "${Python3_EXECUTABLE}" -B

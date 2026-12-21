@@ -503,7 +503,8 @@ with zipfile.ZipFile(source) as data:
                     self.assertIn("-DOOA_EXPECT_MPEGH_FD=" + ("ON" if "mpegh_fd" in features else "OFF"), consumer)
                     self.assertEqual(report["features"], [*features, "ac4_asf", "ac4_asf_multichannel",
                                                           "ac4_asf_seven_channels", "ac4_direct_objects", "ac4_oamd",
-                                                          "ac4_ajoc_core", "ac4_oamd_precision", "ac4_oamd_zones"])
+                                                          "ac4_ajoc_core", "ac4_oamd_precision", "ac4_oamd_zones",
+                                                          "ac4_oamd_divergence"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -704,7 +705,7 @@ directory.mkdir()
         mpegh = ("mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;"
                  "mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects;mpegh_fd_spread;"
                  "mpegh_fd_hoa;mpegh_fd_element_lengths;mpegh_fd_mae;"
-                 "mpegh_fd_mae_position;mpegh_fd_mae_downmix")
+                 "mpegh_fd_mae_position;mpegh_fd_mae_downmix;mpegh_fd_hoa_higher")
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
                              f"decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;{mpegh}"),
@@ -1321,6 +1322,9 @@ class PackageTests(unittest.TestCase):
         interactive = [*fields, "mpegh_fd_mae"]
         abi78 = {"major": 1, "minor": 78}
         spatial = [*interactive, "mpegh_fd_mae_position", "mpegh_fd_mae_downmix"]
+        abi82 = {"major": 1, "minor": 82}
+        higher = [*spatial, "mpegh_fd_hoa_higher"]
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi82, "features": higher})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi78, "features": spatial})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi77, "features": interactive})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi76, "features": fields})
@@ -1340,6 +1344,7 @@ class PackageTests(unittest.TestCase):
                         {"abi": abi70, "features": objects}, {"abi": abi71, "features": bed},
                         {"abi": abi71, "features": ["mpegh_fd_objects"]},
                         {"abi": abi74, "features": objects}, {"abi": abi71, "features": spread},
+                        {"abi": abi78, "features": higher}, {"abi": abi82, "features": spatial},
                         {"abi": abi77, "features": spatial}, {"abi": abi78, "features": spatial[:-1]},
                         {"abi": abi78, "features": [*interactive, "mpegh_fd_mae_downmix"]},
                         {"abi": abi76, "features": interactive}, {"abi": abi77, "features": fields},
@@ -1400,10 +1405,14 @@ class PackageTests(unittest.TestCase):
         abi80 = {"major": 1, "minor": 80}
         zones = [*precise, "ac4_oamd_zones"]
         sdk_package.check_ac4_asf({**metadata, "features": zones, "abi": abi80}, {})
+        abi82 = {"major": 1, "minor": 82}
+        divergence = [*zones, "ac4_oamd_divergence"]
+        sdk_package.check_ac4_asf({**metadata, "features": divergence, "abi": abi82}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
                         {"abi": abi62}, {"features": surround},
                         {"abi": abi64, "features": objects[:-1]}, {"abi": abi63, "features": objects},
                         {"abi": abi72, "features": precise}, {"abi": abi79, "features": core},
+                        {"abi": abi80, "features": divergence}, {"abi": abi82, "features": zones},
                         {"abi": abi79, "features": zones}, {"abi": abi80, "features": precise},
                         {"abi": abi64, "features": [*seven, "ac4_oamd"]},
                         {"abi": abi65, "features": objects}, {"abi": abi64, "features": core},
@@ -1766,11 +1775,13 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["mpegh_fd_mae"])
         self.assertFalse(local["features"]["mpegh_fd_mae_position"])
         self.assertFalse(local["features"]["mpegh_fd_mae_downmix"])
+        self.assertFalse(local["features"]["mpegh_fd_hoa_higher"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive_core"])
         self.assertFalse(local["features"]["ac4_direct_qmf"])
         self.assertFalse(local["features"]["ac4_oamd_precision"])
         self.assertFalse(local["features"]["ac4_oamd_zones"])
+        self.assertFalse(local["features"]["ac4_oamd_divergence"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])

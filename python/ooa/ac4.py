@@ -16,6 +16,7 @@ _AC4_DIRECT_OBJECTS = 8
 _AC4_BIND_OAMD = 16
 _AC4_DIRECT_QMF = 4096
 _AC4_BIND_ZONES = 8192
+_AC4_BIND_DIVERGENCE = 16384
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
@@ -51,7 +52,8 @@ class Block(C.Structure):
         ("lookahead_access_units", U32), ("input_dialnorm_dbfs", F64), ("drc_present", U32),
         ("dialogue_present", U32), ("emdf_payloads", U32), ("reserved_after_emdf", U32),
         ("channel_mode", U32), ("reserved_after_channel_mode", U32), ("object_update_count", U32),
-        ("object_updates", C.POINTER(ObjectUpdate)), ("object_zones", C.POINTER(Zone))]
+        ("object_updates", C.POINTER(ObjectUpdate)), ("object_zones", C.POINTER(Zone)),
+        ("object_divergence", C.POINTER(F64))]
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,7 @@ class Ac4ObjectUpdate:
     zone_mask: int = 0
     elevation: bool = True
     snap: bool = False
+    divergence: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -115,11 +118,14 @@ class Ac4Block:
 
 def _updates(block: Block):
     zones = (block.written_size >= Block.object_zones.offset + Block.object_zones.size and block.object_zones)
+    divergence = (block.written_size >= Block.object_divergence.offset + Block.object_divergence.size
+                  and block.object_divergence)
     for i in range(block.object_update_count):
         u = block.object_updates[i]
         z = zones[i] if zones else Zone(0, 1, 0)
         yield Ac4ObjectUpdate(u.signal_index, u.sample_offset, u.ramp_samples, bool(u.active),
-                              u.gain, u.priority, u.x, u.y, u.z, z.zone_mask, bool(z.elevation), bool(z.snap))
+                              u.gain, u.priority, u.x, u.y, u.z, z.zone_mask, bool(z.elevation), bool(z.snap),
+                              divergence[i] if divergence else 0.0)
 
 
 def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
@@ -154,6 +160,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     With bound objects, set bind_zones=True (ABI 1.80) to receive
     zone_mask, elevation and snap for each update. Without it, active
     points must use the unrestricted speaker set and no snap.
+    Set bind_divergence=True (ABI 1.82) to receive divergence in [0, 1]
+    for each update. This also enables bind_zones.
     QMF processing can delay up to three AUs. Call finish() until
     ooa.END or use decode() to drain all remaining blocks.
     """
@@ -161,11 +169,13 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  multichannel: bool = False, seven_channels: bool = False,
                  direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
-                 qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False):
+                 qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False,
+                 bind_divergence: bool = False):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
-                            ("qin_order", qin_order), ("direct_qmf", direct_qmf), ("bind_zones", bind_zones)):
+                            ("qin_order", qin_order), ("direct_qmf", direct_qmf), ("bind_zones", bind_zones),
+                            ("bind_divergence", bind_divergence)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
         if direct_qmf and not direct_objects:
@@ -205,9 +215,12 @@ class Ac4Reader(_PcmReader[Ac4Block]):
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
         bound = bind_oamd or ajoc not in (None, "core")
-        if bind_zones:
+        if bind_zones or bind_divergence:
             if not bound:
-                raise ValueError("bind_zones requires bound direct or A-JOC objects")
+                raise ValueError("bind_zones and bind_divergence require bound direct or A-JOC objects")
+            if bind_divergence:
+                library.require("ac4_oamd_divergence")
+                config.required_flags |= _AC4_BIND_DIVERGENCE
             library.require("ac4_oamd_zones")
             config.required_flags |= _AC4_BIND_ZONES
         super().__init__(library, "ac4", feature, config, Block, partial(_copy, oamd_bound=bound))

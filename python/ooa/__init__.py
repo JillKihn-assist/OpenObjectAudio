@@ -46,7 +46,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "mpegh_fd_bed", "mpegh_fd_objects", "ac4_ajoc_adaptive", "ac4_ajoc_adaptive_core",
             "mpegh_fd_spread", "ac4_direct_qmf", "mpegh_fd_hoa", "mpegh_fd_element_lengths",
             "mpegh_fd_mae", "mpegh_fd_mae_position", "mpegh_fd_mae_downmix", "ac4_oamd_precision",
-            "ac4_oamd_zones"]
+            "ac4_oamd_zones", "mpegh_fd_hoa_higher", "ac4_oamd_divergence"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -60,7 +60,8 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "ac4_ajoc_adaptive": 72, "ac4_ajoc_adaptive_core": 73, "mpegh_fd_spread": 74,
                  "ac4_direct_qmf": 75, "mpegh_fd_hoa": 76, "mpegh_fd_element_lengths": 76,
                  "mpegh_fd_mae": 77, "mpegh_fd_mae_position": 78, "mpegh_fd_mae_downmix": 78,
-                 "ac4_oamd_precision": 79, "ac4_oamd_zones": 80}
+                 "ac4_oamd_precision": 79, "ac4_oamd_zones": 80,
+                 "mpegh_fd_hoa_higher": 82, "ac4_oamd_divergence": 82}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -275,7 +276,8 @@ TABLE = [
     ("mpegh_push", (I32, P, P, U32, P, P), 63), ("mpegh_finish", (I32, P, P), 63),
     ("mpegh_reset", (I32, P, U64), 63), ("mpegh_diagnostic", (I32, P, P), 63),
     ("mpegh_interaction", (I32, P, P), 77), ("mpegh_select", (I32, P, P), 77),
-    ("ac4_point_gains", (I32, U32, P, P, P, U32), 80)]
+    ("ac4_point_gains", (I32, U32, P, P, P, U32), 80),
+    ("ac4_divergence_gains", (I32, U32, P, P, F64, P, U32), 82)]
 
 
 class Table(C.Structure):
@@ -902,12 +904,13 @@ class Library:
                    multichannel: bool = False, seven_channels: bool = False,
                    direct_objects: bool = False, bind_oamd: bool = False,
                    ajoc: str | None = None, qin_order: bool = False, direct_qmf: bool = False,
-                   bind_zones: bool = False) -> Ac4Reader:
+                   bind_zones: bool = False, bind_divergence: bool = False) -> Ac4Reader:
         """Read AC-4 channels or objects. A-JOC modes include static or adaptive Core and Full outputs."""
         from .ac4 import Ac4Reader
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
                          seven_channels=seven_channels, direct_objects=direct_objects, bind_oamd=bind_oamd,
-                         ajoc=ajoc, qin_order=qin_order, direct_qmf=direct_qmf, bind_zones=bind_zones)
+                         ajoc=ajoc, qin_order=qin_order, direct_qmf=direct_qmf, bind_zones=bind_zones,
+                         bind_divergence=bind_divergence)
 
     def mpegh_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                      raw_config: bytes | bytearray | memoryview | None = None,
@@ -916,8 +919,9 @@ class Library:
         """Read MPEG-H LC FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
         with an optional preceding bed (objects=True, ABI 1.71). For object spread,
         use objects=True, spread=True (ABI 1.74). Use hoa=True alone for an ambient
-        first-order ACN/N3D sound field (ABI 1.76). Add mae=True to bed or objects
-        mode for interactive groups, switches and presets (ABI 1.77). With MAE,
+        ACN/N3D sound field (first order in ABI 1.76, up to third order in ABI 1.82).
+        Add mae=True to bed or objects mode for interactive groups, switches
+        and presets (ABI 1.77). With MAE,
         positions=True enables object offsets and downmix_id selects the preset
         conditions for an ID in 0..127 (ABI 1.78). PCM retains its signal order."""
         from .mpegh import MpeghReader

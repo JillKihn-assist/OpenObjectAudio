@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Iterable
 
-from . import F64, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned
+from . import F64, FEATURES, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
 from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update
 
@@ -19,6 +19,7 @@ _MPEGH_FD_MAE = 16
 _MPEGH_FD_HOA = 32
 _MPEGH_FD_MAE_POSITION = 64
 _MPEGH_FD_MAE_DOWNMIX = 128
+_MPEGH_FD_HOA_HIGHER = 256
 _NONE = 0xffffffff
 _SET_ON, _SET_MEMBER, _SET_GAIN, _SET_POSITION = 1, 2, 4, 8
 _FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
@@ -197,7 +198,7 @@ class MpeghBlock:
     cicp_layout is zero for an explicit speaker list or an object-only AU. Object
     signals follow the bed in the interleaved PCM. In MAE mode, PCM already
     includes group gains and mutes. HOA mode has no bed or objects.
-    Its four interleaved coefficients follow ACN order (W, Y, Z, X).
+    Its (hoa_order + 1)**2 interleaved coefficients follow ACN order, starting with W, Y, Z, X.
     """
 
     epoch: int
@@ -378,7 +379,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     for a coded speaker bed or objects=True for low-delay point objects with
     an optional preceding speaker bed. Add spread=True to decode OAM spread
     and project it onto the polar extents of the output scene. Use hoa=True
-    alone for one first-order ACN/N3D sound field. With mae=True, the bed
+    alone for a fixed ambient ACN/N3D sound field. Read hoa_order on each
+    block (1 in ABI 1.76, 1 to 3 in ABI 1.82). With mae=True, the bed
     or objects stream must carry a complete scene before the first AU.
     The initial selection uses the lowest preset ID, or the group defaults
     if the scene has no presets. Reset keeps the selection in raw access unit
@@ -410,6 +412,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
         feature = "mpegh_fd"
         if hoa:
             config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
+            if library._capability(FEATURES.index("mpegh_fd_hoa_higher")).supported:
+                config.required_flags |= _MPEGH_FD_HOA_HIGHER
         elif bed:
             config.required_flags, feature = _MPEGH_FD_BED, "mpegh_fd_bed"
         elif spread:

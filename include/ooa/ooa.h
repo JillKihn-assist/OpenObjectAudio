@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 81u
+#define OOA_ABI_MINOR 82u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -245,7 +245,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_MPEGH_FD_SPREAD, OOA_CAP_AC4_DIRECT_QMF,
        OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS, OOA_CAP_MPEGH_FD_MAE,
        OOA_CAP_MPEGH_FD_MAE_POSITION, OOA_CAP_MPEGH_FD_MAE_DOWNMIX,
-       OOA_CAP_AC4_OAMD_PRECISION, OOA_CAP_AC4_OAMD_ZONES };
+       OOA_CAP_AC4_OAMD_PRECISION, OOA_CAP_AC4_OAMD_ZONES,
+       OOA_CAP_MPEGH_FD_HOA_HIGHER, OOA_CAP_AC4_OAMD_DIVERGENCE };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1739,7 +1740,10 @@ enum {
     /* ABI 1.80. Query OOA_CAP_AC4_OAMD_ZONES with zero flags.
        Requires DIRECT_OBJECTS with BIND_OAMD, or an A-JOC object
        output including ADAPTIVE_CORE. Supply a block through object_zones. */
-    OOA_AC4_BIND_ZONES = 8192u
+    OOA_AC4_BIND_ZONES = 8192u,
+    /* ABI 1.82. Query OOA_CAP_AC4_OAMD_DIVERGENCE with zero flags.
+       Combine with BIND_ZONES. Supply a block through object_divergence. */
+    OOA_AC4_BIND_DIVERGENCE = 16384u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -1763,7 +1767,7 @@ enum { OOA_AC4_ZONE_PROSCENIUM_ONLY = 6 };
 typedef struct {
     uint32_t zone_mask, elevation, snap;
 } ooa_ac4_zone;
-/* The reader owns pcm, object_updates and object_zones until its next push, finish,
+/* The reader owns pcm and all object arrays until its next push, finish,
    reset or destroy. frames counts samples per channel. Interleaved channel order:
    1: C. 2: L,R. 5: L,R,C,Ls,Rs. 6: L,R,C,Ls,Rs,LFE.
    start_sample and access_unit count from zero after create/reset.
@@ -1796,6 +1800,10 @@ typedef struct {
     /* ABI 1.80. With BIND_ZONES one entry per update, in the same
        order. NULL without opt-in or updates. Ignore for dedicated LFE. */
     const ooa_ac4_zone* object_zones;
+    /* ABI 1.82. With BIND_DIVERGENCE one value in [0,1] per update,
+       before snap or room-edge limiting. NULL without opt-in or updates.
+       Ignore for dedicated LFE. */
+    const double* object_divergence;
 } ooa_ac4_block;
 
 /* ABI 1.63. Optional MPEG-H LC frequency-domain stereo reader.
@@ -1833,7 +1841,10 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        /* ABI 1.78. Both options require MAE. Query the corresponding
           OOA_CAP_MPEGH_FD_MAE_* feature with zero flags. POSITION
           also requires OBJECTS. DOWNMIX selects preset conditions only. */
-       OOA_MPEGH_FD_MAE_POSITION = 64u, OOA_MPEGH_FD_MAE_DOWNMIX = 128u };
+       OOA_MPEGH_FD_MAE_POSITION = 64u, OOA_MPEGH_FD_MAE_DOWNMIX = 128u,
+       /* ABI 1.82. Query OOA_CAP_MPEGH_FD_HOA_HIGHER with zero flags.
+          Combine with HOA to allow fixed ambient orders 1, 2 and 3. */
+       OOA_MPEGH_FD_HOA_HIGHER = 256u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -1889,7 +1900,9 @@ typedef struct {
     uint32_t uniform_spread, reserved_after_spread;
     const ooa_mpegh_object_spread* object_spreads;
     /* ABI 1.76. Order 1 returns four ACN channels (W,Y,Z,X), OOA_HOA_N3D,
-       no bed, no objects and NULL speaker arrays. Order 0 for other modes. */
+       no bed, no objects and NULL speaker arrays. With HOA_HIGHER,
+       orders 2 and 3 return 9 and 16 ACN/N3D channels respectively.
+       Order 0 for other modes. */
     uint32_t hoa_order, hoa_normalization;
 } ooa_mpegh_block;
 
@@ -2670,6 +2683,12 @@ typedef struct {
        activity and object gain, before ramps. For full-band signals only. */
     ooa_status(OOA_CALL* ac4_point_gains)(uint32_t layout, const ooa_ac4_object_update* point,
                                           const ooa_ac4_zone* zone, double* gains, uint32_t channels);
+    /* ABI 1.82. Worker-thread point target with horizontal divergence
+       in [0,1]. Requires AC4_OAMD_DIVERGENCE. Same output contract as
+       ac4_point_gains. Snap takes precedence over divergence. */
+    ooa_status(OOA_CALL* ac4_divergence_gains)(uint32_t layout, const ooa_ac4_object_update* point,
+                                               const ooa_ac4_zone* zone, double divergence,
+                                               double* gains, uint32_t channels);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

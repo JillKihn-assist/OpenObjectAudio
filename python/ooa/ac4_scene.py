@@ -24,9 +24,14 @@ def _zone_targets(library, layout: str, block: Ac4Block):
         point = ObjectUpdate(u.signal_index, u.sample_offset, u.ramp_samples, u.active,
                              u.gain, u.priority, u.x, u.y, u.z)
         zone = Zone(u.zone_mask, u.elevation, u.snap)
-        status = library.call("ac4_point_gains", index, C.byref(point), C.byref(zone), gains, channels)
+        if u.divergence:
+            operation = "ac4_divergence_gains"
+            status = library.call(operation, index, C.byref(point), C.byref(zone), u.divergence, gains, channels)
+        else:
+            operation = "ac4_point_gains"
+            status = library.call(operation, index, C.byref(point), C.byref(zone), gains, channels)
         if status != OK:
-            raise Error("ac4_point_gains", status)
+            raise Error(operation, status)
         # Match the float32 unit sample used by the earlier scene path.
         yield tuple(array("f", gains))
 
@@ -110,8 +115,9 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
 
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
     object mode with ajoc="objects", "wet", "adaptive" or "adaptive_core".
-    A dedicated LFE feeds
-    only the LFE speaker and is omitted on stereo.
+    Enable bind_divergence on the reader for horizontal divergence and
+    speaker zones. Snap takes priority over divergence. A dedicated LFE
+    feeds only the LFE speaker and is omitted on stereo.
     Start a new iterator after a seek. To retain history, pass preroll AUs through
     this iterator and discard their rendered output. Each yielded block owns its
     planes in the selected loudspeaker layout's order.
@@ -126,12 +132,15 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
     expected = first.start_sample
     origin = 0
     zones = library._capability(FEATURES.index("ac4_oamd_zones")).supported
+    divergence = library._capability(FEATURES.index("ac4_oamd_divergence")).supported
     legacy = nullcontext() if zones else library.renderer(
         layout, sample_rate=first.sample_rate, epoch=first.epoch, adm_cartesian="allocentric")
     with legacy as panner, library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch) as renderer:
         for block in chain((first,), stream):
             if not block.oamd_bound or not block.object_count:
                 raise ValueError("AC-4 rendering requires object signals with bound OAMD")
+            if not divergence and any(u.divergence for u in block.object_updates):
+                raise CapabilityError("ac4_oamd_divergence")
             if (block.start_sample != expected or block.epoch != first.epoch or
                     block.sample_rate != first.sample_rate or block.channels != first.channels or
                     block.channel_mode != first.channel_mode):

@@ -1064,8 +1064,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "ac4_ajoc_adaptive", "ac4_ajoc_adaptive_core", "mpegh_fd_spread",
                                   "ac4_direct_qmf", "mpegh_fd_hoa", "mpegh_fd_element_lengths", "mpegh_fd_mae",
                                   "mpegh_fd_mae_position", "mpegh_fd_mae_downmix", "ac4_oamd_precision",
-                                  "ac4_oamd_zones"};
-    static_assert(std::size(names) == OOA_CAP_AC4_OAMD_ZONES + 1);
+                                  "ac4_oamd_zones", "mpegh_fd_hoa_higher", "ac4_oamd_divergence"};
+    static_assert(std::size(names) == OOA_CAP_AC4_OAMD_DIVERGENCE + 1);
     object features;
     value native_profile, truehd_profile;
     object supported_native, supported_truehd;

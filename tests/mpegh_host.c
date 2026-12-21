@@ -702,10 +702,7 @@ static void spread(unsigned enabled) {
 #if OOA_ABI_MINOR >= 76
 /* fixtures/mpegh_hoa.py config(), frames() and reference(). The dependent
    AU uses both the spectral overlap and the previous HOA gain exponents. */
-static void hoa(unsigned enabled) {
-    static const uint8_t config[] = {
-        0x0c, 0x19, 0x01, 0x80, 0xc6, 0x6d, 0xd4, 0x22, 0xb3, 0x08, 0x98, 0x00, 0x40, 0x00, 0x00
-    };
+static void hoa_first_order(ooa_mpegh_config c) {
     static const uint8_t first[] = {
         0xc0, 0x96, 0x51, 0x2b, 0x0c, 0x02, 0x04, 0x8b, 0x40, 0x36, 0x75, 0xa0,
         0x17, 0x67, 0x05, 0xa0, 0x10, 0x0e, 0xb8, 0xb4, 0x02, 0x01, 0xb7, 0xf8
@@ -723,32 +720,6 @@ static void hoa(unsigned enabled) {
          {-0.017479522018, 0.016640396597, 0.111002744580, -0.017034074964},
          {-0.022619894829, 0.001305685519, -0.192858189992, -0.108137382985}}
     };
-    const uint32_t features[] = {OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS};
-    for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
-        ooa_capability_query query = {.struct_size = sizeof(query), .feature = features[i]};
-        ooa_capability_info info = {.struct_size = sizeof(info)};
-        if (api.abi_minor < 76) {
-            CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
-            continue;
-        }
-        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
-        query.required_flags = OOA_MPEGH_FD_HOA;
-        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
-    }
-    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT, .epoch = epoch,
-                          .raw_config = config, .raw_config_bytes = sizeof(config)};
-    create(c, OOA_UNSUPPORTED);
-    c.required_flags = OOA_MPEGH_FD_HOA;
-    if (api.abi_minor < 76 || !enabled) {
-        create(c, OOA_UNSUPPORTED);
-        return;
-    }
-    ooa_mpegh_config mixed = {.struct_size = sizeof(mixed), .input_mode = OOA_BYTE_STREAM};
-    const uint32_t modes[] = {OOA_MPEGH_FD_BED, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD};
-    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
-        mixed.required_flags = OOA_MPEGH_FD_HOA | modes[i];
-        create(mixed, OOA_UNSUPPORTED);
-    }
     ooa_mpegh_reader* reader = create(c, OOA_OK);
     ooa_mpegh_block b;
     const uint32_t minimum = END_FIELD(ooa_mpegh_block, hoa_normalization);
@@ -776,6 +747,145 @@ static void hoa(unsigned enabled) {
     }
     CHECK(api.mpegh_finish(reader, &b) == OOA_END);
     api.mpegh_destroy(reader);
+}
+
+static void hoa(unsigned enabled) {
+    static const uint8_t config[] = {
+        0x0c, 0x19, 0x01, 0x80, 0xc6, 0x6d, 0xd4, 0x22, 0xb3, 0x08, 0x98, 0x00, 0x40, 0x00, 0x00
+    };
+    const uint32_t features[] = {OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS};
+    for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
+        ooa_capability_query query = {.struct_size = sizeof(query), .feature = features[i]};
+        ooa_capability_info info = {.struct_size = sizeof(info)};
+        if (api.abi_minor < 76) {
+            CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+            continue;
+        }
+        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+        query.required_flags = OOA_MPEGH_FD_HOA;
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    }
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT, .epoch = epoch,
+                          .raw_config = config, .raw_config_bytes = sizeof(config)};
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_HOA;
+    if (api.abi_minor < 76 || !enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_config mixed = {.struct_size = sizeof(mixed), .input_mode = OOA_BYTE_STREAM};
+    const uint32_t modes[] = {OOA_MPEGH_FD_BED, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD};
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        mixed.required_flags = OOA_MPEGH_FD_HOA | modes[i];
+        create(mixed, OOA_UNSUPPORTED);
+    }
+    hoa_first_order(c);
+#if OOA_ABI_MINOR >= 82
+    if (api.abi_minor >= 82) {
+        c.required_flags |= OOA_MPEGH_FD_HOA_HIGHER;
+        hoa_first_order(c);
+    }
+#endif
+}
+#endif
+
+#if OOA_ABI_MINOR >= 82
+_Static_assert(OOA_CAP_MPEGH_FD_HOA_HIGHER == 47 && OOA_MPEGH_FD_HOA_HIGHER == 256u,
+               "ABI 1.82 MPEG-H higher order identifiers");
+
+static void higher_frame(unsigned order, const uint8_t* config, uint32_t length,
+                         const uint8_t* au, uint32_t size, const double* acn) {
+    ooa_mpegh_config c = {.struct_size = END_FIELD(ooa_mpegh_config, raw_config_bytes),
+                          .input_mode = OOA_ACCESS_UNIT, .epoch = epoch, .required_flags = OOA_MPEGH_FD_HOA,
+                          .raw_config = config, .raw_config_bytes = length};
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags |= OOA_MPEGH_FD_HOA_HIGHER;
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b;
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_mpegh_block, object_spreads);
+    push(reader, au, size, &b, OOA_ABI_MISMATCH, 0);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_ABI_MISMATCH);
+    b.struct_size = END_FIELD(ooa_mpegh_block, hoa_normalization);
+    push(reader, au, size, &b, OOA_OK, size);
+    check_view(&b, END_FIELD(ooa_mpegh_block, hoa_normalization));
+    CHECK(b.epoch == epoch && b.independent && !b.access_unit && !b.start_sample && b.source_bytes == size);
+    CHECK(b.frames == 1024 && b.sample_rate == 48000 && b.pcm && b.channels == (order + 1) * (order + 1));
+    CHECK(b.hoa_order == order && b.hoa_normalization == OOA_HOA_N3D);
+    CHECK(!b.cicp_layout && !b.cicp_speakers && !b.speaker_roles && !b.object_count && !b.object_updates);
+    const unsigned probes[] = {321, 1023};
+    for (unsigned i = 0; i < 2; ++i)
+        for (unsigned ch = 0; ch < b.channels; ++ch)
+            CHECK(fabs(b.pcm[probes[i] * b.channels + ch] - acn[i * b.channels + ch]) < 5e-7);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+
+/* fixtures/mpegh_hoa_higher.py config(), frames()[0] and reference().
+   The independent Legendre projection uses ideal symmetric nodes. */
+static void higher_hoa(unsigned enabled) {
+    static const uint8_t config2[] = {
+        0x0c, 0x19, 0x00, 0x80, 0xd0, 0xed, 0xd0, 0x43, 0xb2, 0xce, 0x30, 0x00, 0x00,
+        0x00, 0x40, 0x10, 0x00, 0x00
+    };
+    static const uint8_t au2[] = {
+        0xc1, 0x30, 0xf0, 0x0a, 0x09, 0x9e, 0x2a, 0xa7, 0x4b, 0x08, 0x05, 0x00, 0x04,
+        0x3a, 0x8a, 0x00, 0x08, 0x62, 0x28, 0x00, 0x22, 0xb1, 0x40, 0x01, 0x13, 0x08,
+        0x12, 0x2d, 0x00, 0xd9, 0xd6, 0x80, 0x5d, 0x9c, 0x08, 0x12, 0x2d, 0x00, 0xeb,
+        0xad, 0x00, 0xdb, 0xfc, 0x2d, 0x00, 0x80, 0x78, 0x30
+    };
+    static const double acn2[] = {
+        -0.0327844839, -0.0314833527, 0.0002018687, -0.0261521007, -0.0181639358,
+        0.0082189110, 0.0215293967, -0.0213567259, -0.0056176387,
+        0.0369058795, 0.1099846548, -0.0230545571, 0.0779316715, 0.1265909971,
+        -0.0199247186, -0.0137839134, 0.0113176704, -0.0109251662
+    };
+    static const uint8_t config3[] = {
+        0x0d, 0x19, 0x00, 0x80, 0xdf, 0x4d, 0xd4, 0x64, 0xb2, 0xc9, 0x18, 0x00, 0x00,
+        0x00, 0x00, 0x40, 0x10, 0x04, 0x01, 0x00, 0x40, 0x10, 0x00
+    };
+    static const uint8_t au3[] = {
+        0xc2, 0x10, 0x6e, 0x02, 0x51, 0x21, 0xb9, 0x32, 0x5d, 0x89, 0xc4, 0xad, 0xe6,
+        0x99, 0xb9, 0x2c, 0xf8, 0x05, 0x00, 0x04, 0x3a, 0x8a, 0x00, 0x08, 0x62, 0x28,
+        0x00, 0x22, 0xb1, 0x40, 0x01, 0x13, 0x08, 0x12, 0x2d, 0x00, 0xd9, 0xd6, 0x80,
+        0x5d, 0x9c, 0x08, 0x12, 0x2d, 0x00, 0xeb, 0xad, 0x00, 0xdb, 0xfc, 0x10, 0x24,
+        0x5a, 0x01, 0xe0, 0xd6, 0x80, 0x76, 0x3d, 0x80, 0x81, 0x22, 0xd0, 0x0f, 0x3a,
+        0xb4, 0x03, 0xc2, 0xc0, 0x08, 0x12, 0x2d, 0x00, 0xf6, 0x6b, 0x40, 0x3c, 0xff,
+        0x20, 0x81, 0x22, 0xd0, 0x0f, 0x85, 0x68, 0x07, 0xb4, 0x90
+    };
+    static const double acn3[] = {
+        -0.0077822823, -0.0252848446, 0.0066285860, -0.0181055307,
+        -0.0291621806, -0.0480471434, 0.0188220968, 0.0509022311,
+        -0.0118577780, -0.0485963045, 0.0186777071, -0.0062764381,
+        -0.0163982480, 0.0161688257, -0.0302678046, -0.0721773295,
+        0.0389234674, -0.0490275917, -0.0652456579, 0.0657413685,
+        0.0968819813, -0.0498103654, -0.0453536389, 0.0403498343,
+        0.1278403676, 0.2045131674, -0.0100773792, -0.1361800745,
+        0.0586507694, -0.0206941426, -0.0272009697, -0.0588163583
+    };
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_HOA_HIGHER};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const uint32_t flags = OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER;
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM, .required_flags = flags};
+    if (api.abi_minor < 82) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags = flags;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) create(c, OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_HOA_HIGHER;
+    create(c, OOA_INVALID_ARGUMENT);
+    const uint32_t modes[] = {OOA_MPEGH_FD_BED, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_MAE};
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
+        c.required_flags = flags | modes[i];
+        create(c, OOA_UNSUPPORTED);
+    }
+    if (!enabled) return;
+    higher_frame(2, config2, sizeof(config2), au2, sizeof(au2), acn2);
+    higher_frame(3, config3, sizeof(config3), au3, sizeof(au3), acn3);
 }
 #endif
 
@@ -1021,6 +1131,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 76
     hoa(enabled);
+#endif
+#if OOA_ABI_MINOR >= 82
+    higher_hoa(enabled);
 #endif
 #if OOA_ABI_MINOR >= 77
     mae(enabled);

@@ -9,6 +9,7 @@
 #include "../ac4/pcm.hpp"
 #include "../renderers/allocentric.hpp"
 #include "../renderers/speaker_label.hpp"
+#include <array>
 #include <utility>
 #endif
 
@@ -21,6 +22,7 @@ struct ooa_ac4_reader {
     std::vector<float> samples;
     std::vector<ooa_ac4_object_update> updates;
     std::vector<ooa_ac4_zone> zones;
+    std::vector<double> divergence;
     struct Pending {
         ooa_ac4_block block;
         std::vector<ooa::ac4::ObjectUpdate> updates;
@@ -35,6 +37,7 @@ struct ooa_ac4_reader {
         config = c;
 #ifdef OOA_HAVE_AC4_ASF
         decoder.set_bind_zones((c.required_flags & OOA_AC4_BIND_ZONES) != 0);
+        decoder.set_bind_divergence((c.required_flags & OOA_AC4_BIND_DIVERGENCE) != 0);
 #endif
     }
 };
@@ -43,6 +46,7 @@ namespace host {
 namespace {
 constexpr uint32_t channel_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
 constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF;
+constexpr uint32_t spatial_options = OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE;
 constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
 constexpr uint32_t ajoc_objects = ajoc_full | OOA_AC4_AJOC_ADAPTIVE_CORE;
 constexpr uint32_t ajoc_options = OOA_AC4_AJOC_RATES | OOA_AC4_AJOC_QIN_ORDER;
@@ -134,6 +138,12 @@ ooa_status deliver(ooa_ac4_reader& r, ooa_ac4_block block,
             r.zones.push_back({u.zone_mask, u.elevation, u.snap});
         block.object_zones = r.zones.empty() ? nullptr : r.zones.data();
     }
+    if (r.config.required_flags & OOA_AC4_BIND_DIVERGENCE) {
+        r.divergence.clear();
+        r.divergence.reserve(updates.size());
+        for (const auto& u : updates) r.divergence.push_back(u.divergence);
+        block.object_divergence = r.divergence.empty() ? nullptr : r.divergence.data();
+    }
     r.position += block.frames;
     return output(out, block);
 }
@@ -215,7 +225,9 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     const auto flags = reader->config.required_flags;
     auto minimum = OOA_END_FIELD(ooa_ac4_block, pcm);
-    if (flags & OOA_AC4_BIND_ZONES)
+    if (flags & OOA_AC4_BIND_DIVERGENCE)
+        minimum = OOA_END_FIELD(ooa_ac4_block, object_divergence);
+    else if (flags & OOA_AC4_BIND_ZONES)
         minimum = OOA_END_FIELD(ooa_ac4_block, object_zones);
     else if (flags & (OOA_AC4_BIND_OAMD | ajoc_objects))
         minimum = OOA_END_FIELD(ooa_ac4_block, object_updates);
@@ -252,12 +264,13 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
 }
 } // namespace
 
-ooa_status OOA_CALL ac4_point_gains(uint32_t layout, const ooa_ac4_object_update* p,
-                                     const ooa_ac4_zone* zone, double* gains, uint32_t channels) noexcept {
+ooa_status OOA_CALL ac4_divergence_gains(uint32_t layout, const ooa_ac4_object_update* p,
+                                         const ooa_ac4_zone* zone, double divergence,
+                                         double* gains, uint32_t channels) noexcept {
     if (!p || !zone || !gains || layout == OOA_LAYOUT_CUSTOM || p->active > 1 ||
         zone->zone_mask > OOA_AC4_ZONE_PROSCENIUM_ONLY || zone->elevation > 1 || zone->snap > 1 ||
         !(p->x >= 0 && p->x <= 1 && p->y >= 0 && p->y <= 1 && p->z >= -1 && p->z <= 1) ||
-        !std::isfinite(p->gain) || p->gain < 0)
+        !std::isfinite(p->gain) || p->gain < 0 || !(divergence >= 0 && divergence <= 1))
         return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_AC4_ASF
     return guarded([&]() -> ooa_status {
@@ -295,6 +308,24 @@ ooa_status OOA_CALL ac4_point_gains(uint32_t layout, const ooa_ac4_object_update
         if (!p->active || zone->snap) {
             std::ranges::fill(output, 0.0);
             if (p->active) output[selected] = p->gain;
+            return OOA_OK;
+        }
+        // TS 103 448 §5.2.4, pseudocode 15. In the [-1,1] cube the
+        // half-separation equals the signalled divergence, capped by
+        // the nearer wall. Both points share the same filtered grid.
+        const double dx = std::min(divergence, 1 - std::abs(point.x));
+        if (dx > 0) {
+            std::array<double, 16> right; // Up to 9.1.6.
+            if (channels > right.size()) return OOA_UNSUPPORTED;
+            panner.gains({point.x - dx, point.y, point.z}, output);
+            panner.gains({point.x + dx, point.y, point.z}, std::span(right).first(channels));
+            double power = 0;
+            for (std::size_t i = 0; i < output.size(); ++i) {
+                output[i] += right[i];
+                power += output[i] * output[i];
+            }
+            const double norm = std::sqrt(power);
+            for (auto& g : output) g = (g / norm) * p->gain;
         } else {
             panner.gains(point, output);
             for (auto& g : output) g *= p->gain;
@@ -307,19 +338,25 @@ ooa_status OOA_CALL ac4_point_gains(uint32_t layout, const ooa_ac4_object_update
 #endif
 }
 
+ooa_status OOA_CALL ac4_point_gains(uint32_t layout, const ooa_ac4_object_update* p,
+                                     const ooa_ac4_zone* zone, double* gains, uint32_t channels) noexcept {
+    return ac4_divergence_gains(layout, p, zone, 0, gains, channels);
+}
+
 ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** out) noexcept {
     if (!out) return OOA_INVALID_ARGUMENT;
     *out = nullptr;
     ooa_ac4_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_ac4_config, input_mode)); s != OOA_OK) return s;
     const auto flags = c.required_flags;
-    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options | OOA_AC4_BIND_ZONES))
+    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options | spatial_options))
         return OOA_UNSUPPORTED;
     if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_full)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_QIN_ORDER) && !(flags & OOA_AC4_AJOC_ADAPTIVE_CORE)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_BIND_DIVERGENCE) && !(flags & OOA_AC4_BIND_ZONES)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_ZONES) && !(flags & (OOA_AC4_BIND_OAMD | ajoc_objects)))
         return OOA_INVALID_ARGUMENT;
-    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~(ajoc_options | OOA_AC4_BIND_ZONES)))
+    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~(ajoc_options | spatial_options)))
         return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags)) return OOA_INVALID_ARGUMENT;
     if ((flags & direct_options) && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;

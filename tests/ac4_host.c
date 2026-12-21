@@ -37,6 +37,9 @@ enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_s
 enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
 
 static size_t block_minimum(void) {
+#if OOA_ABI_MINOR >= 82
+    if (api.abi_minor >= 82) return END_FIELD(ooa_ac4_block, object_divergence);
+#endif
 #if OOA_ABI_MINOR >= 80
     if (api.abi_minor >= 80) return END_FIELD(ooa_ac4_block, object_zones);
 #endif
@@ -814,6 +817,19 @@ static void zone_point(const ooa_ac4_block* b, unsigned signal, unsigned offset,
     for (unsigned i = 0; i < 6; ++i) CHECK(gains[i] == (i == (surround ? 4u : 2u)));
 }
 
+/* Dependent AU 1 with two signals and no metadata updates. */
+static const uint8_t no_updates[] = {
+    0xac, 0x40, 0x00, 0x1f, 0x80, 0x14, 0xd3, 0x10, 0x00, 0x00, 0x2a, 0x4a, 0x13,
+    0x00, 0x60, 0x08, 0x06, 0x00, 0x60, 0x04, 0x00, 0x73, 0x80, 0x00, 0x10, 0x30,
+    0x61, 0x03, 0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20
+};
+
+static void direct_pair(const ooa_ac4_block* b) {
+    CHECK(b->channels == 2 && b->frames == 1601 && b->pcm && b->object_update_count == 4);
+    /* Direct IMDCT and FIR at sample 1500, using X[1]=8 and X[2]=-/+4. */
+    CHECK(fabs(b->pcm[3000] - 0.003855030371) < 5e-9 && fabs(b->pcm[3001] - 0.005342461343) < 5e-9);
+}
+
 static void direct_zones(ooa_ac4_config config) {
     /* ac4_objects_cli.frame(2, seq, index=3). AU 0 has two points at 7,
        then a zone reset and a reuse at 39. AU 1 has zero updates. */
@@ -822,11 +838,6 @@ static void direct_zones(ooa_ac4_config config) {
         0x00, 0x60, 0x34, 0x06, 0x00, 0x60, 0x04, 0x00, 0x73, 0xa0, 0x10, 0x44, 0x00,
         0x3e, 0xf6, 0x55, 0x2f, 0xfd, 0xf1, 0x93, 0x00, 0x00, 0x10, 0x30, 0x61, 0x03,
         0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20
-    };
-    static const uint8_t tail[] = {
-        0xac, 0x40, 0x00, 0x1f, 0x80, 0x14, 0xd3, 0x10, 0x00, 0x00, 0x2a, 0x4a, 0x13,
-        0x00, 0x60, 0x08, 0x06, 0x00, 0x60, 0x04, 0x00, 0x73, 0x80, 0x00, 0x10, 0x30,
-        0x61, 0x03, 0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20
     };
     ooa_ac4_block b = {.struct_size = sizeof(b)};
     ooa_diagnostic d = {.struct_size = sizeof(d)};
@@ -858,12 +869,13 @@ static void direct_zones(ooa_ac4_config config) {
     b.struct_size = minimum;
     push(reader, head, sizeof(head), &b, OOA_NEED_INPUT, sizeof(head));
     b.struct_size = minimum - 1;
-    push(reader, tail, sizeof(tail), &b, OOA_ABI_MISMATCH, 0);
+    push(reader, no_updates, sizeof(no_updates), &b, OOA_ABI_MISMATCH, 0);
     guard(&b, minimum - 1);
     b.struct_size = minimum;
-    push(reader, tail, sizeof(tail), &b, OOA_OK, sizeof(tail));
+    push(reader, no_updates, sizeof(no_updates), &b, OOA_OK, sizeof(no_updates));
+    guard(&b, minimum);
     CHECK(b.written_size == minimum && b.epoch == epoch + 1 && !b.access_unit && !b.start_sample);
-    CHECK(b.channels == 2 && b.frames == 1601 && b.pcm && b.object_update_count == 4);
+    direct_pair(&b);
     zone_point(&b, 0, 7, OOA_ZONE_SURROUND_ONLY);
     zone_point(&b, 1, 7, OOA_ZONE_SCREEN_ONLY);
     CHECK(b.object_updates[2].signal_index == 0 && b.object_updates[2].sample_offset == 39);
@@ -877,11 +889,10 @@ static void direct_zones(ooa_ac4_config config) {
     reset.elevation = 0;
     CHECK(api.ac4_point_gains(OOA_5_1_2_TOP_FRONT, b.object_updates + 2, &reset, gains, 8) == OOA_OK);
     CHECK(gains[6] == 0 && gains[0] == 1);
-    /* Direct IMDCT and FIR at sample 1500, using X[1]=8 and X[2]=-/+4. */
-    CHECK(fabs(b.pcm[3000] - 0.003855030371) < 5e-9 && fabs(b.pcm[3001] - 0.005342461343) < 5e-9);
     CHECK(api.ac4_finish(reader, &b) == OOA_OK);
     CHECK(b.access_unit == 1 && b.start_sample == 1601 && b.source_byte_offset == sizeof(head));
     CHECK(b.frames == 1602 && !b.object_update_count && !b.object_updates && !b.object_zones);
+    guard(&b, minimum);
     CHECK(api.ac4_finish(reader, &b) == OOA_END);
     api.ac4_destroy(reader);
 }
@@ -921,6 +932,9 @@ static void ajoc_zones(ooa_ac4_config config, unsigned enabled) {
         CHECK(api.ac4_finish(reader, &b) == OOA_OK);
         CHECK(b.channel_mode == (lfe ? OOA_AC4_OBJECT_SIGNALS_LFE_FIRST : OOA_AC4_OBJECT_SIGNALS));
         CHECK(b.object_update_count == b.channels);
+#if OOA_ABI_MINOR >= 82
+        if (api.abi_minor >= 82) CHECK(!b.object_divergence);
+#endif
         if (core) {
             CHECK(b.channels == 2);
             zone_point(&b, 1, 7, OOA_ZONE_SCREEN_ONLY);
@@ -988,6 +1002,109 @@ static void zone_modes(ooa_ac4_config config, unsigned asf, unsigned objects) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 82
+_Static_assert(OOA_CAP_AC4_OAMD_DIVERGENCE == 48 && OOA_AC4_BIND_DIVERGENCE == 16384u,
+               "ABI 1.82 OAMD divergence identifiers");
+
+static void direct_divergence(ooa_ac4_config config) {
+    /* Same spectra as direct_zones. At sample 7 the centre and screen-only
+       points carry table index 3 and long code 37. At 39 they respectively
+       reuse divergence (mode 01) and reset the other properties. */
+    static const uint8_t head[] = {
+        0xac, 0x40, 0x00, 0x2d, 0x80, 0x04, 0xf3, 0x10, 0x00, 0x01, 0x2b, 0x4a, 0x33,
+        0x00, 0x60, 0x40, 0x06, 0x00, 0x60, 0x04, 0x00, 0x73, 0xa0, 0x00, 0x45, 0xf0,
+        0x20, 0x21, 0x06, 0x58, 0x84, 0xbf, 0xf7, 0xc6, 0x22, 0x94, 0xb2, 0x00, 0x10,
+        0x30, 0x61, 0x03, 0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20
+    };
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    push(reader, head, sizeof(head), &b, OOA_UNSUPPORTED, 0);
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == OOA_UNSUPPORTED && d.stage == OOA_STAGE_OAMD);
+    api.ac4_destroy(reader);
+
+    config.required_flags |= OOA_AC4_BIND_DIVERGENCE;
+    reader = create(config, OOA_OK);
+    const uint32_t old = END_FIELD(ooa_ac4_block, object_zones);
+    const uint32_t minimum = END_FIELD(ooa_ac4_block, object_divergence);
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = old;
+    push(reader, head, sizeof(head), &b, OOA_ABI_MISMATCH, 0);
+    guard(&b, old);
+    b.struct_size = minimum;
+    push(reader, head, sizeof(head), &b, OOA_NEED_INPUT, sizeof(head));
+    b.struct_size = minimum - 1;
+    push(reader, no_updates, sizeof(no_updates), &b, OOA_ABI_MISMATCH, 0);
+    b.struct_size = minimum;
+    push(reader, no_updates, sizeof(no_updates), &b, OOA_OK, sizeof(no_updates));
+    CHECK(b.written_size == minimum && b.epoch == epoch && !b.access_unit && !b.start_sample);
+    direct_pair(&b);
+    CHECK(b.object_updates && b.object_zones && b.object_divergence);
+    const double values[] = {1, .825506, 1, 0};
+    for (unsigned i = 0; i < 4; ++i) {
+        const ooa_ac4_object_update* u = b.object_updates + i;
+        const ooa_ac4_zone* z = b.object_zones + i;
+        CHECK(u->sample_offset == (i < 2 ? 7u : 39u) && u->signal_index == i % 2);
+        CHECK(z->zone_mask == (i % 2 ? OOA_ZONE_SCREEN_ONLY : OOA_ZONE_ALL));
+        CHECK(b.object_divergence[i] == values[i]);
+        double gains[6];
+        CHECK(api.ac4_divergence_gains(OOA_5_1, u, z, b.object_divergence[i], gains, 6) == OOA_OK);
+        /* Equal-power L/C and C/R pairs overlap at C before normalization. */
+        const double angle = values[i] * acos(-1.) / 2;
+        const double side = sin(angle), centre = 2 * cos(angle);
+        const double norm = sqrt(2 * side * side + centre * centre);
+        for (unsigned ch = 0; ch < 6; ++ch)
+            CHECK(fabs(gains[ch] - (ch < 2 ? side : ch == 2 ? centre : 0) / norm) < 1e-14);
+    }
+    b.struct_size = old;
+    CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+    b.struct_size = minimum;
+    CHECK(api.ac4_finish(reader, &b) == OOA_OK && b.access_unit == 1 && b.start_sample == 1601);
+    CHECK(!b.object_update_count && !b.object_divergence);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+}
+
+static void divergence_modes(ooa_ac4_config config, unsigned asf) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_OAMD_DIVERGENCE};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const uint32_t direct = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    config.required_flags = direct | OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE;
+    if (api.abi_minor < 82) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.written_size >= END_FIELD(ooa_api_v1, ac4_divergence_gains) && api.ac4_divergence_gains);
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == asf);
+    q.required_flags = OOA_AC4_BIND_DIVERGENCE;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!asf) create(config, OOA_UNSUPPORTED);
+    config.required_flags = direct | OOA_AC4_BIND_DIVERGENCE;
+    create(config, OOA_INVALID_ARGUMENT);
+    ooa_ac4_object_update u = {.active = 1, .gain = .25, .x = .375};
+    ooa_ac4_zone z = {.zone_mask = OOA_ZONE_ALL, .elevation = 1};
+    double gains[6];
+    CHECK(api.ac4_divergence_gains(OOA_5_1, &u, &z, 1, gains, 6) == (asf ? OOA_OK : OOA_UNSUPPORTED));
+    if (!asf) return;
+    /* At x=3/8 the wall limits separation to 3/4. One point sits on
+       L, the other halfway between C and R. */
+    const double wall[6] = {.25 / sqrt(2.), .125, .125};
+    for (unsigned i = 0; i < 6; ++i) CHECK(fabs(gains[i] - wall[i]) < 1e-14);
+    u.x = .5;
+    z.snap = 1;
+    CHECK(api.ac4_divergence_gains(OOA_5_1, &u, &z, 1, gains, 6) == OOA_OK);
+    for (unsigned i = 0; i < 6; ++i) CHECK(gains[i] == (i == 2 ? .25 : 0));
+    const double invalid[] = {-.01, 1.01, NAN};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
+        CHECK(api.ac4_divergence_gains(OOA_5_1, &u, &z, invalid[i], gains, 6) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_divergence_gains(OOA_5_1, &u, &z, 1, gains, 5) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_divergence_gains(OOA_5_1, &u, NULL, 1, gains, 6) == OOA_INVALID_ARGUMENT);
+    config.required_flags = direct | OOA_AC4_BIND_ZONES;
+    direct_divergence(config);
+}
+#endif
+
 static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_OBJECTS};
     ooa_capability_info info = {.struct_size = sizeof(info)};
@@ -995,6 +1112,9 @@ static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     const unsigned objects = info.supported;
 #if OOA_ABI_MINOR >= 80
     zone_modes(config, enabled, objects);
+#endif
+#if OOA_ABI_MINOR >= 82
+    divergence_modes(config, enabled);
 #endif
 #if OOA_ABI_MINOR >= 75
     direct_qmf(config, enabled, objects);

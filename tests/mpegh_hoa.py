@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""First-order MPEG-H ambient HOA from FD spectra to ACN/N3D and speaker PCM."""
+"""MPEG-H fixed ambience from FD spectra to ACN/N3D and speaker PCM."""
+from array import array
+from dataclasses import replace
 import math
+from pathlib import Path
 import sys
 import unittest
 
 from adm_hoa import DECODE
 from coded_mp4_fixture import box, movie
 from fixtures import mpegh_bed as bed, mpegh_hoa as hoa, mpegh_oam as oam
+from fixtures import mpegh_hoa_higher as higher
 from fixtures.mpegh_fd import N, align, bits
 from mpegh_bed import mhas
 from mpegh_fd_cli import MOVIE, TRACK
@@ -24,22 +28,39 @@ def raw(config):
     return library.mpegh_reader(hoa=True, input_mode='access_unit', raw_config=config)
 
 
-def trimmed(head, tail):
-    first, second = hoa.frames()
-    return (SYNC + packet(1, hoa.config()) + packet(17, (0xa000 + head).to_bytes(2, 'big'))
+def trimmed(head, tail, config=hoa.config(), frames=hoa.frames()):
+    first, second = frames
+    return (SYNC + packet(1, config) + packet(17, (0xa000 + head).to_bytes(2, 'big'))
             + packet(2, first) + packet(17, (0x8000 + tail).to_bytes(2, 'big')) + packet(2, second))
 
 
+def require_higher():
+    if not library.capabilities().get('mpegh_fd_hoa_higher'):
+        raise unittest.SkipTest('requires higher-order MPEG-H FD')
+
+
+def ear_projection(name, order):
+    # Reuse the Python EAR AllRAD fixture from the renderer tests. Limit
+    # the SN3D columns to the input order, convert to N3D and restore power.
+    data = (Path(__file__).parent / 'fixtures/ear_hoa_reference.hpp').read_text(encoding='utf-8')
+    table = data.split(f' {name}_weighted[', 1)[1].split('};', 1)[0]
+    rows = [line.strip(' {},').split(',')[:(order+1)**2] for line in table.splitlines()[1:]]
+    n3d = [[float(x)/math.sqrt(2*math.isqrt(i)+1) for i, x in enumerate(row)] for row in rows]
+    power = sum(x*x for row in n3d for x in row)
+    return [[x/math.sqrt(power) for x in row] for row in n3d]
+
+
 class HoaHost(unittest.TestCase):
-    def check_block(self, block, expected):
-        self.assertEqual((block.hoa_order, block.hoa_normalization), (1, 'n3d'))
+    def check_block(self, block, expected, order=1):
+        count = (order+1)**2
+        self.assertEqual((block.hoa_order, block.hoa_normalization), (order, 'n3d'))
         self.assertEqual((block.bed_channels, block.speakers, block.cicp_layout, block.cicp_speakers), (0, (), 0, ()))
         self.assertEqual((block.object_count, block.object_updates, block.uniform_spread), (0, (), None))
-        self.assertEqual((block.sample_rate, block.channels, block.frames), (48000, 4, len(expected)))
-        self.assertEqual(len(block.pcm), 4 * block.frames)
+        self.assertEqual((block.sample_rate, block.channels, block.frames), (48000, count, len(expected)))
+        self.assertEqual(len(block.pcm), count * block.frames)
         for n, row in enumerate(expected):
             for acn, value in enumerate(row):
-                self.assertAlmostEqual(block.pcm[4*n + acn], value, delta=1e-7,
+                self.assertAlmostEqual(block.pcm[count*n + acn], value, delta=1e-7 if order == 1 else 1e-6,
                                        msg=f'AU {block.access_unit}, ACN {acn}, sample {n}')
 
     def test_opt_in(self):
@@ -97,6 +118,72 @@ class HoaHost(unittest.TestCase):
         expected = hoa.reference()
         self.check_block(a, expected[:N])
         self.check_block(b, expected[N:])
+
+    def test_higher_order_gain_history(self):
+        require_higher()
+        for order in (2, 3):
+            # E=3 uses three bits for order 2 and four bits for order 3.
+            # Cross the width boundary in the opposite direction on pre-roll.
+            for preroll, maximum in ((False, 3), (True, 4 if order == 2 else 2)):
+                cfg = higher.config(order, maximum=maximum, preroll=preroll)
+                frames = higher.frames(order, maximum=maximum, preroll=preroll)
+                expected = higher.reference(order, preroll=preroll)
+                with self.subTest(order=order, preroll=preroll), raw(cfg) as reader:
+                    a, b = reader.decode(frames)
+                    self.assertEqual((a.preroll_count, b.preroll_count, b.start_sample), (int(preroll), 0, N))
+                    self.check_block(a, expected[:N], order)
+                    self.check_block(b, expected[N:], order)
+                    reader.reset(epoch=0)
+                    self.assertEqual(list(reader.decode(frames, preroll=1)), [b])
+
+    def test_escaped_element_count(self):
+        require_higher()
+        expected = higher.reference(3)
+        # With the HOA extension these have 16 and 17 elements respectively.
+        for sequence in ('S'*14 + 'P', 'S'*16):
+            with self.subTest(sequence=sequence), raw(higher.config(3, sequence=sequence)) as reader:
+                a, b = reader.decode(higher.frames(3, sequence=sequence))
+                self.check_block(a, expected[:N], 3)
+                self.check_block(b, expected[N:], 3)
+
+    def test_higher_order_limits(self):
+        require_higher()
+        for order in (2, 3):
+            sequence = higher.SEQUENCE[order]
+            # Level 4 has room for both the short and long groups. This
+            # isolates the mismatch with (order+1)^2 transport slots.
+            short = sequence[1:]
+            for options in (dict(level=9+order, prediction=1), dict(level=14, sequence=short),
+                            dict(level=14, sequence=sequence+'S'), dict(minimum=order-1),
+                            dict(pred=1), dict(param=1), dict(vector=3), dict(length=3)):
+                with self.subTest(order=order, options=options), self.assertRaises(ooa.Error):
+                    raw(higher.config(order, **options))
+        with self.assertRaises(ooa.Error) as error:
+            raw(higher.config(2, prediction=3))
+        self.assertEqual(error.exception.status_name, 'corrupt')
+        with self.assertRaises(ooa.Error) as error:
+            raw(higher.config(4, level=14, sequence='P'*12 + 'S'))
+        self.assertEqual(error.exception.status_name, 'unsupported')
+
+    def test_higher_order_last_slot(self):
+        require_higher()
+        for order in (2, 3):
+            start, first, second = higher.gains(order)
+            # Exceed each endpoint on the last slot, or truncate the
+            # dependent payload after a valid independent access unit.
+            for exponent, delta in ((-order-2, 1), (3, -1)):
+                bad = higher.metadata(order, (*start[:-1], exponent), (*first[:-1], delta))
+                with self.subTest(order=order, exponent=exponent), raw(higher.config(order)) as reader, \
+                        self.assertRaises(ooa.Error) as error:
+                    reader.push(higher.au(order, 0, bad))
+                self.assertEqual(error.exception.status_name, 'unsupported')
+            a, _ = higher.frames(order)
+            bad = higher.metadata(order, None, second)[:-1]
+            with raw(higher.config(order)) as reader, self.assertRaises(ooa.Error) as error:
+                list(reader.decode((a, higher.au(order, 1, bad))))
+            self.assertEqual(error.exception.status_name, 'corrupt')
+            d = error.exception.diagnostic
+            self.assertEqual((d['access_unit'], d['byte'], d['sample']), (1, len(a), N))
 
     def test_pre_roll_and_truncation(self):
         with raw(hoa.config(preroll=True)) as reader:
@@ -157,13 +244,69 @@ class HoaHost(unittest.TestCase):
         with library.mpegh_reader(hoa=True, epoch=7) as reader:
             frames = [b.scene() for b in reader.decode([trimmed(319, 79)])]
         expected = hoa.reference()[319:-79]
+        self.check_render(frames, expected, 1)
+
+    def test_higher_order_hidden_au(self):
+        require_higher()
+        for order in (2, 3):
+            data = trimmed(N, 79, higher.config(order), higher.frames(order))
+            with self.subTest(order=order), library.mpegh_reader(hoa=True, epoch=7) as reader:
+                a, b = reader.decode(data[i:i+1] for i in range(len(data)))
+                self.assertEqual((a.trim_start, b.trim_end, b.start_sample), (N, 79, 0))
+                self.assertIsNone(a.scene())
+                expected = higher.reference(order)[N:-79]
+                self.check_block(b, expected, order)
+                if library.capabilities()['scene_render']:
+                    self.check_render([b.scene()], expected, order)
+
+    def test_higher_order_binaural(self):
+        require_higher()
+        if not library.capabilities()['scene_binaural']:
+            self.skipTest('requires the scene binaural renderer')
+        from ooa.scene import Element, HoaComponent, SceneFrame
+        for order in (2, 3):
+            # Exercise the actual MPEG-H channel map across an unaligned AU
+            # boundary. Render the analytic coefficients as one SN3D scene.
+            data = trimmed(317, 79, higher.config(order), higher.frames(order))
+            with library.mpegh_reader(hoa=True, epoch=7) as reader:
+                a, b = (block.scene() for block in reader.decode([data]))
+            rows = higher.reference(order)[317:-79]
+            ids = tuple(range(1, (order + 1)**2 + 1))
+            components = tuple(HoaComponent(n, m) for n in range(order + 1) for m in range(-n, n + 1))
+            field = Element(1, 'hoa', ids, (), hoa_components=components, hoa_normalization='sn3d')
+            planes = tuple(array('f', (v / math.sqrt(2*math.isqrt(k) + 1) for v in column))
+                           for k, column in enumerate(zip(*rows)))
+            reference = SceneFrame(7, 48000, 0, len(rows), (0, len(rows)), ids, planes, (field,))
+            for name, size, length in (('oar-direct', 64, 256), ('oar-ambient', 256, 8192)):
+                settings = dict(sample_rate=48000, epoch=7, binaural_filters=name, binaural_block_samples=size)
+                with self.subTest(order=order, filters=name):
+                    with library.renderer('binaural', **settings) as renderer:
+                        expected = renderer.process(reference), renderer.drain()
+                    with library.renderer('binaural', **settings, cloneable=True) as renderer:
+                        head = renderer.process(a)
+                        with renderer.clone(8) as copy:
+                            rest, tail = renderer.process(b), renderer.drain()
+                            self.assertEqual(copy.process(replace(b, epoch=8)).planes, rest.planes)
+                            self.assertEqual(copy.drain().planes, tail.planes)
+                    self.assertEqual((head.delay_samples, tail.start_sample, tail.sample_count),
+                                     (size - 1, len(rows), size + length - 2))
+                    for ear in range(2):
+                        values = head.planes[ear] + rest.planes[ear] + tail.planes[ear]
+                        control = expected[0].planes[ear] + expected[1].planes[ear]
+                        self.assertEqual(len(values), len(control))
+                        self.assertGreater(max(map(abs, values)), 1e-4)
+                        self.assertLess(max(abs(x - y) for x, y in zip(values, control)), 5e-6)
+
+    def check_render(self, frames, expected, order):
         for frame in frames:
             field, = frame.elements
             self.assertEqual((frame.epoch, field.kind, field.hoa_normalization), (7, 'hoa', 'n3d'))
             self.assertEqual(field.signal_ids, frame.signal_ids)
-            self.assertEqual([c.acn for c in field.hoa_components], [0, 1, 2, 3])
-        for layout, count in (('2.0', 2), ('5.1', 6), ('7.1', 8), ('5.1.4', 10), ('7.1.4', 12)):
-            with self.subTest(layout=layout), library.renderer(layout, sample_rate=48000, epoch=7) as renderer:
+            self.assertEqual([c.acn for c in field.hoa_components], list(range((order+1)**2)))
+        for layout, count, name in (('2.0', 2, 'stereo'), ('5.1', 6, 'five_one'), ('7.1', 8, None),
+                                    ('5.1.4', 10, 'five_one_four'), ('7.1.4', 12, 'seven_one_four')):
+            matrix = ear_projection(name, order) if name and order > 1 else None
+            with self.subTest(layout=layout, order=order), library.renderer(layout, sample_rate=48000, epoch=7) as renderer:
                 start = 0
                 for frame in frames:
                     output = renderer.process(frame)
@@ -174,7 +317,11 @@ class HoaHost(unittest.TestCase):
                             self.assertFalse(any(plane))
                         else:
                             self.assertGreater(max(map(abs, plane)), 1e-4)
-                        if count == 10:
+                        if matrix:
+                            for i, sample in enumerate(plane, start):
+                                value = sum(g*x for g, x in zip(matrix[ch], expected[i]))
+                                self.assertAlmostEqual(sample, value, delta=1e-6)
+                        elif count == 10:
                             # The independent 5.1.4 AllRAD matrix takes SN3D coefficients.
                             w, y, z, x = DECODE[ch]
                             for i, sample in enumerate(plane, start):
@@ -187,14 +334,22 @@ class HoaHost(unittest.TestCase):
 
 
 class HoaCli(ObjectFile):
-    def check(self, data, expected, *options, embedded=0):
+    def check(self, data, expected, *options, embedded=0, order=1):
         report, pcm = self.decode(data, *options, profile=PROFILE)
-        fields = dict(profile='mpegh_hoa_fd', hoa_order=1, hoa_normalization='n3d', speakers=[],
-                      channels=4, sample_rate=48000, frames=len(expected), embedded_preroll_units=embedded,
+        count = (order+1)**2
+        fields = dict(profile='mpegh_hoa_fd', hoa_order=order, hoa_normalization='n3d', speakers=[],
+                      channels=count, sample_rate=48000, frames=len(expected), embedded_preroll_units=embedded,
                       dependent_access_units=1)
         self.assertEqual({k: report[k] for k in fields}, fields)
-        bed.compare('HOA', pcm, expected, speakers='WYZX')
+        bed.compare('HOA', pcm, expected, speakers=[f'ACN {i}' for i in range(count)])
         return report
+
+    def test_higher_order_export(self):
+        require_higher()
+        for order in (2, 3):
+            with self.subTest(order=order):
+                data = trimmed(227, 79, higher.config(order), higher.frames(order))
+                self.check(data, higher.reference(order)[227:-79], order=order)
 
     def test_mhas_and_late_error(self):
         cfg = hoa.config()
