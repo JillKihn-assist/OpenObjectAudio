@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <numbers>
 #include <type_traits>
 #include <utility>
@@ -60,6 +61,19 @@ struct ChannelHistory {
 struct Signal {
     ChannelHistory history, pending;
     Spectrum spectrum, overlap{};
+};
+
+struct Prediction {
+    double real{}, imag{};
+};
+
+// Two adjacent scale-factor bands share one coefficient. Only the final
+// group carries over. Either prediction direction may follow, so keep both
+// reconstructed spectra, including when the current frame uses plain L/R.
+struct StereoHistory {
+    using Coefficients = std::array<Prediction, (long_bands + 1) / 2>;
+    Coefficients previous{}, pending{};
+    Spectrum left{}, right{};
 };
 
 struct Windows {
@@ -343,22 +357,192 @@ void single(BitReader& bits, bool independent, Signal& s, bool lfe) {
     if (filter) tns.apply(w, s.spectrum);
 }
 
-void pair(BitReader& bits, bool independent, Signal& a, Signal& b) {
+// ISO/IEC 23003-3 §7.9.3.2. The kernel's common I0(pi * alpha) divisor
+// cancels. Its final endpoint I0(0) = 1 belongs only in the denominator.
+template<unsigned length, unsigned alpha = length == short_n ? 6 : 4>
+const auto& kbd_rise() {
+    static const auto weights = [] {
+        std::array<double, length> rise;
+        constexpr double beta = std::numbers::pi * alpha;
+        double sum = 0;
+        for (unsigned i = 0; i < length; ++i) {
+            const double x = 2. * i / length - 1;
+            sum += av_bessel_i0(beta * std::sqrt(1 - x * x));
+            rise[i] = sum;
+        }
+        for (auto& value : rise) value = std::sqrt(value / (sum + 1));
+        return rise;
+    }();
+    return weights;
+}
+
+// ISO/IEC 23003-3:2020 §7.7.2.3.1, Tables 129–130. Project the window
+// products onto sine and cosine modes to obtain the two seven-tap MDST
+// kernels. Antisymmetry (current) and symmetry (previous) leave four lags.
+struct MdstFilter {
+    std::array<double, 4> current{}, previous{};
+
+    // The filter prototype uses N=1024 and KBD alpha=4 even for a
+    // shortened transition slope. EIGHT_SHORT shares ONLY_LONG's filters.
+    template<unsigned slope>
+    static MdstFilter project(bool kbd) {
+        constexpr unsigned pad = (n - slope) / 2;
+        const auto& rise = kbd_rise<slope, 4>();
+        Spectrum edge;
+        for (unsigned t = 0; t < n; ++t) {
+            if (t < pad) edge[t] = 0;
+            else if (t >= pad + slope) edge[t] = 1;
+            else edge[t] = kbd ? rise[t - pad]
+                               : std::sin(std::numbers::pi * .5 * (t - pad + .5) / slope);
+        }
+        MdstFilter sums;
+        for (unsigned t = 0; t < n; ++t) {
+            const double phase = std::numbers::pi * (t + .5 - n * .5) / n;
+            for (unsigned d = 0; d <= 3; ++d) {
+                sums.current[d] += edge[t] * edge[t] * std::sin(d * phase);
+                sums.previous[d] += edge[t] * edge[n - 1 - t] * std::cos(d * phase);
+            }
+        }
+        return sums;
+    }
+
+    static MdstFilter make(Sequence sequence, bool head, bool tail) {
+        static const std::array full{project<n>(false), project<n>(true)};
+        static const std::array compact{project<short_n>(false), project<short_n>(true)};
+        const auto& a = (sequence == Sequence::long_stop || sequence == Sequence::stop_start
+                         ? compact : full)[head];
+        const auto& b = (sequence == Sequence::long_start || sequence == Sequence::stop_start
+                         ? compact : full)[tail];
+        // The MDCT half-block phase changes the sign of even lags on
+        // the rising edge. Round only the combined taps to six decimals.
+        const auto tap = [](double sum) { return std::round(sum * (1e6 / n)) / 1e6; };
+        MdstFilter filter;
+        for (unsigned d = 0; d <= 3; ++d) {
+            filter.current[d] = tap(b.current[d] + (d % 2 ? a.current[d] : -a.current[d]));
+            filter.previous[d] = tap(a.previous[d]);
+        }
+        return filter;
+    }
+
+    double estimate(unsigned k, std::span<const double> now, std::span<const double> prior) const {
+        double odd = 0, even = prior.empty() ? 0 : previous[0] * prior[k];
+        for (unsigned d = 1; d <= 3; ++d) {
+            // Reflect around the half-sample boundaries of this transform.
+            const auto lo = k >= d ? k - d : d - 1 - k;
+            const auto hi = k + d < now.size() ? k + d : 2 * now.size() - 1 - k - d;
+            odd += current[d] * (now[hi] - now[lo]);
+            if (!prior.empty()) even += previous[d] * (prior[hi] + prior[lo]);
+        }
+        return odd + (k % 2 ? even : -even);
+    }
+};
+
+// ISO/IEC 23003-3 §7.7.2. M/S is the same sum and difference with no
+// prediction term, but signals its mask once per SFB instead of per pair.
+struct Stereo {
+    struct Band {
+        bool used{};
+        Prediction alpha;
+    };
+    std::array<Band, max_group_bands> data{};
+    unsigned bands{}, stride{1}, count{};
+    double sign{1};
+    bool complex{}, use_previous{};
+
+    void parse(BitReader& bits, bool independent, const Windows& w, unsigned right_bands,
+               const Signal& a, const Signal& b, StereoHistory& history) {
+        const auto mode = read(bits, 2);
+        if (!mode) return;
+        bands = std::max(w.bands, right_bands);
+        stride = mode == 3 ? 2 : 1;
+        count = (bands + stride - 1) / stride;
+        const bool all = mode == 2 || (mode == 3 && read(bits, 1));
+        for (auto& band : std::span(data).first(w.groups * count))
+            band.used = all || read(bits, 1);
+        if (mode != 3) return;
+        sign = read(bits, 1) ? -1 : 1;
+        complex = read(bits, 1);
+        use_previous = complex && !independent && read(bits, 1);
+        const bool time = !independent && read(bits, 1);
+        const auto matches = [&](const Signal& s) {
+            return (s.history.sequence == Sequence::eight_short) == (w.code == Sequence::eight_short);
+        };
+        const bool same_length = matches(a) && matches(b);
+        if (use_previous && !same_length) throw "invalid MPEG-H prediction transform length"sv;
+        if (time && same_length)
+            std::copy_n(history.previous.begin(), count, history.pending.begin());
+        for (unsigned g = 0; g < w.groups; ++g) {
+            Prediction prior;
+            for (unsigned i = 0; i < count; ++i) {
+                auto& band = data[g * count + i];
+                // Prediction uses the opposite sign to a scale-factor
+                // delta. Keep integer steps until inverse quantization.
+                const auto base = time ? history.pending[i] : prior;
+                prior.real = band.used ? base.real - scale_delta(bits) : 0;
+                prior.imag = band.used && complex ? base.imag - scale_delta(bits) : 0;
+                history.pending[i] = prior;
+                band.alpha = {prior.real * .1, prior.imag * .1};
+            }
+        }
+    }
+
+    void apply(const Windows& win, Signal& a, Signal& b, const StereoHistory& history) const {
+        auto& left = a.spectrum;
+        auto& right = b.spectrum;
+        Spectrum downmix, preceding;
+        std::span<const double> prior;
+        if (use_previous) {
+            for (unsigned k = n - win.length; k < n; ++k)
+                preceding[k] = .5 * (history.left[k] + sign * history.right[k]);
+            prior = std::span(preceding).last(win.length);
+        }
+        bool head = a.history.sequence == Sequence::initial ? win.kbd : a.history.kbd;
+        for (unsigned w = 0; w < n / win.length; ++w) {
+            const unsigned base = w * win.length;
+            const auto group = std::span(data).subspan(win.group[w] * count, count);
+            auto now = std::span(downmix).subspan(base, win.length);
+            MdstFilter filter;
+            if (complex) {
+                // Unselected neighbours still contribute to the MDST.
+                std::copy_n(left.begin() + base, win.length, now.begin());
+                for (unsigned sfb = 0; sfb < bands; ++sfb) {
+                    if (group[sfb / stride].used) continue;
+                    for (unsigned k = win.offsets[sfb]; k < win.offsets[sfb + 1]; ++k)
+                        now[k] = .5 * (left[base + k] + sign * right[base + k]);
+                }
+                filter = MdstFilter::make(a.pending.sequence, head, win.kbd);
+            }
+            for (unsigned i = 0; i < count; ++i) {
+                const auto& band = group[i];
+                if (!band.used) continue;
+                const auto end = base + win.offsets[std::min(bands, (i + 1) * stride)];
+                for (unsigned k = base + win.offsets[i * stride]; k < end; ++k) {
+                    const double x = left[k];
+                    double predicted = right[k] - band.alpha.real * x;
+                    if (complex) predicted -= band.alpha.imag * filter.estimate(k - base, now, prior);
+                    left[k] = x + predicted;
+                    right[k] = sign * (x - predicted);
+                }
+            }
+            // Every subsequent short transform uses its direct predecessor.
+            prior = now;
+            head = win.kbd;
+        }
+    }
+};
+
+void pair(BitReader& bits, bool independent, Signal& a, Signal& b, StereoHistory& history) {
     if (read(bits, 2)) throw "unsupported MPEG-H time-domain core"sv;
     const bool tns_active = read(bits, 1);
     const bool common_window = read(bits, 1);
     std::array<Windows, 2> windows{};
-    std::array<bool, max_group_bands> ms{};
-    unsigned bands = 0;
+    Stereo stereo;
+    history.pending = {};
     if (common_window) {
         windows[0] = read_windows(bits);
         windows[1] = windows[0];
         if (!read(bits, 1)) windows[1].bands = read_bands(bits, windows[0].length == short_n);
-        const auto mode = read(bits, 2);
-        if (mode == 3) throw "unsupported MPEG-H complex stereo prediction"sv;
-        if (mode) bands = std::max(windows[0].bands, windows[1].bands);
-        for (unsigned i = 0; i < windows[0].groups * bands; ++i)
-            ms[i] = mode == 2 || (mode == 1 && read(bits, 1));
+        stereo.parse(bits, independent, windows[0], windows[1].bands, a, b, history);
     }
     if (read(bits, 1)) throw "unsupported MPEG-H common LTPF"sv;
     std::array<Tns, 2> tns;
@@ -384,50 +568,28 @@ void pair(BitReader& bits, bool independent, Signal& a, Signal& b) {
         tns[0].apply(windows[0], left);
         tns[1].apply(windows[1], right);
     };
-    // tns_on_lr orders filtering relative to M/S. With separate windows
+    // tns_on_lr orders filtering relative to stereo. With separate windows
     // there is no stereo transform, so both orders apply each filter once.
-    if (!bands) {
+    if (!stereo.bands) {
         if (tns_active) filter();
         return;
     }
     if (tns_active && !tns_on_lr) filter();
-    const auto& win = windows[0];
-    for (unsigned w = 0; w < n / win.length; ++w) {
-        const unsigned base = w * win.length;
-        for (unsigned band = 0; band < bands; ++band) {
-            if (!ms[win.group[w] * bands + band]) continue;
-            for (unsigned k = base + win.offsets[band]; k < base + win.offsets[band + 1]; ++k) {
-                const double mid = left[k], side = right[k];
-                left[k] = mid + side;
-                right[k] = mid - side;
-            }
-        }
-    }
+    stereo.apply(windows[0], a, b, history);
     if (tns_on_lr) filter();
+    // Alternating pred_dir can feed an amplified residual back through
+    // the MDST across many AUs. Limit that recursive spectrum before
+    // committing either channel's history or converting the PCM to float.
+    if (stereo.use_previous) {
+        const auto in_range = [](double x) { return std::abs(x) <= std::numeric_limits<float>::max(); };
+        if (!std::ranges::all_of(left, in_range) || !std::ranges::all_of(right, in_range))
+            throw "unsupported MPEG-H stereo prediction range"sv;
+    }
 }
 
 struct FreePlan {
     void operator()(kiss_fft_cfg plan) const noexcept { kiss_fft_free(plan); }
 };
-
-// ISO/IEC 23003-3 §7.9.3.2. The kernel's common I0(pi * alpha) divisor
-// cancels. Its final endpoint I0(0) = 1 belongs only in the denominator.
-template<unsigned length>
-const auto& kbd_rise() {
-    static const auto weights = [] {
-        std::array<double, length> rise;
-        constexpr double beta = std::numbers::pi * (length == short_n ? 6 : 4);
-        double sum = 0;
-        for (unsigned i = 0; i < length; ++i) {
-            const double x = 2. * i / length - 1;
-            sum += av_bessel_i0(beta * std::sqrt(1 - x * x));
-            rise[i] = sum;
-        }
-        for (auto& value : rise) value = std::sqrt(value / (sum + 1));
-        return rise;
-    }();
-    return weights;
-}
 
 template<unsigned length>
 struct Imdct {
@@ -510,11 +672,13 @@ struct FdChannels::State {
         std::size_t count = elements.size();
         for (const auto& e : elements) count += e.type == MpeghChannelElement::Type::pair;
         signals.resize(count);
+        pairs.resize(count - elements.size());
     }
 
     std::vector<FdElement> elements;
     bool element_lengths;
     std::vector<Signal> signals; // Indexed by output slot, even for shifted pairs.
+    std::vector<StereoHistory> pairs; // In CPE transmission order.
     Imdct<n> long_fft;
     Imdct<short_n> short_fft;
     void synthesize(std::size_t ch, std::span<float> pcm) noexcept {
@@ -554,6 +718,7 @@ FdChannels::FdChannels(FdChannels&&) noexcept = default;
 FdChannels& FdChannels::operator=(FdChannels&&) noexcept = default;
 
 void FdChannels::reset() noexcept {
+    for (auto& p : state_->pairs) p = {};
     for (auto& s : state_->signals) {
         s.overlap = {};
         s.history = {};
@@ -563,9 +728,10 @@ void FdChannels::reset() noexcept {
 std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved,
                                     bool independent, ObjectMetadata* oam, HoaAmbience* hoa) try {
     auto& signals = state_->signals;
-    if (interleaved.size() != n * signals.size()) return "invalid MPEG-H PCM extent";
+    if (interleaved.size() != n * (hoa ? hoa->channels() : signals.size())) return "invalid MPEG-H PCM extent";
     std::optional<BitReader> metadata;
     if (hoa) metadata = extension(bits, hoa->default_bytes());
+    auto stereo = state_->pairs.begin();
     for (std::size_t i = 0; i < state_->elements.size(); ++i) {
         if (oam && i == oam->preceding_elements()) metadata = extension(bits, oam->default_bytes());
         // mpegh3daFrame: only SCE, CPE and LFE carry a 16-bit bit count.
@@ -580,7 +746,7 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
         auto& payload = bounded ? *bounded : bits;
         const auto& e = state_->elements[i];
         if (e.type == MpeghChannelElement::Type::pair)
-            pair(payload, independent, signals[e.first], signals[e.second]);
+            pair(payload, independent, signals[e.first], signals[e.second], *stereo++);
         else
             single(payload, independent, signals[e.first], e.type == MpeghChannelElement::Type::lfe);
         if (bounded && bounded->remaining_bits()) return "invalid MPEG-H channel element length";
@@ -589,6 +755,14 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
         return "invalid MPEG-H frame padding";
     if (hoa) hoa->decode(*metadata, independent);
     else if (metadata) oam->decode(*metadata, independent);
+    stereo = state_->pairs.begin();
+    for (const auto& e : state_->elements) {
+        if (e.type != MpeghChannelElement::Type::pair) continue;
+        auto& p = *stereo++;
+        p.previous = p.pending;
+        p.left = signals[e.first].spectrum;
+        p.right = signals[e.second].spectrum;
+    }
     for (std::size_t ch = 0; ch < signals.size(); ++ch)
         state_->synthesize(ch, interleaved);
     if (hoa) hoa->synthesize(interleaved);
