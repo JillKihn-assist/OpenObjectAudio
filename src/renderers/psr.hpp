@@ -245,8 +245,10 @@ struct VirtualHull {
     }
 };
 
-inline constexpr VirtualHull<5> virtual5(equator5, {4, 1, 2, 0, 3});
-inline constexpr VirtualHull<7> virtual7(equator7, {6, 4, 1, 2, 0, 3, 5});
+// Polar solves load adjacent coefficients at odd double offsets. Align
+// each complete table so a 16-byte load cannot straddle a page boundary.
+alignas(std::bit_ceil(sizeof(VirtualHull<5>))) inline constexpr VirtualHull<5> virtual5(equator5, {4, 1, 2, 0, 3});
+alignas(std::bit_ceil(sizeof(VirtualHull<7>))) inline constexpr VirtualHull<7> virtual7(equator7, {6, 4, 1, 2, 0, 3, 5});
 
 // §6.3.3.6. Project each virtual speaker to three equatorial rays at
 // azimuth offsets -45, 0, +45. The centre hits the same-index speaker.
