@@ -135,6 +135,15 @@ void mid_side() {
     CHECK(std::abs(tilted.spectra[0][7] + side * ratio) < 1e-6);
     CHECK(tilted.spectra[1][0] == -tilted.spectra[0][0]);
     CHECK(tilted.spectra[1][7] == tilted.spectra[0][7]);
+
+    // The same Q=6 code for two 8-bin components uses seven dimensions
+    // per normalized vector. A six-bit difference leaves 8 and 13 bits.
+    // Side has five positive pulses in bin 0, mid three negative in bin 7.
+    auto component = stereo(3);
+    component.partition = Partition::component;
+    component.alloc[0] = 24;
+    CHECK(decode(component, "011" "0000000000" "11111111" "000") == 3);
+    CHECK(component.spectra == tilted.spectra);
 }
 
 void budget_carry() {

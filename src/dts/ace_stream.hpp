@@ -10,11 +10,13 @@ using Plane = std::array<float, 1024>;
 template<class T> using Bands = std::array<T,22>;
 enum class Prediction { uniform11, unary21 };
 enum class Refinement { per_band, per_bin, per_bin_tail };
+enum class Partition { joint, component };
 struct Stream {
     unsigned rate{48000}, channels{1}, effective_bands{22};
     bool predictive{}, deemphasis{};
     Prediction prediction{Prediction::uniform11};
     Refinement first_refinement{Refinement::per_band};
+    Partition partition{Partition::joint};
     unsigned coding_mode{}, first{}, active{1}, coded_bands{};
     bool short_frame{}, highres{}, shf{}, thf{};
     unsigned lag{}, conditioning{};
@@ -46,7 +48,7 @@ struct Split {
     float norm1, norm2;
     bool final;
 };
-Split partition(Bits&, unsigned budget, unsigned n, double log_size);
+Split partition(Bits&, unsigned budget, unsigned n, double log_size, Partition);
 void read_vector(Bits&, Stream&, unsigned band, unsigned budget, unsigned remaining,
                  unsigned blocks, float gain, std::span<float> out);
 void reshape(std::span<float> vector, unsigned band_start, unsigned old_blocks, unsigned new_blocks);

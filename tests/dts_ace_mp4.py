@@ -283,6 +283,20 @@ class AceMovies(unittest.TestCase):
             self.movie.write_bytes(movie)
             self.check_track(source, 1, positions[1], 93)
 
+        # Rebuild the final sync group on its own. The model-4 allocation
+        # starts from zero, independently of the preceding masking estimates.
+        final = track(samples[187:], 0x0180a03f)
+        _, expected = ace.decode(tool, b''.join(final.samples), prediction='unary21',
+                                 refinement='per-bin-tail', partition='component')
+        if sys.byteorder == 'big':
+            expected.byteswap()
+        for fragmented in (False, True):
+            self.movie.write_bytes(mp4(final, fragmented=fragmented, fragment_size=47)[0])
+            self.invoke('decode', 0, '--ace-prediction', 'unary21', '--ace-refinement', 'per-bin-tail',
+                        '--ace-partition', 'component', '--preroll', '3')
+            self.assertTrue(self.audio.read_bytes() == expected[3*10*ace.N:].tobytes())
+            self.audio.unlink()
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

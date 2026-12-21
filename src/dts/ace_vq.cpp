@@ -35,13 +35,22 @@ struct Codebook {
     unsigned pulses, size;
 };
 
+// The component model uses the normal-resolution codebook's own
+// bit limits (Table 9-107) for the split decision in Table 9-93.
+constexpr unsigned low_bits[]{10, 17, 23, 29, 35};
+
+unsigned split_limit(const Stream& stream, unsigned n) {
+    if (!stream.highres && n <= 6 && stream.partition == Partition::component)
+        return low_bits[n - 2];
+    return tables::max_bits[n - 2];
+}
+
 // Table 9-107 estimates K in Q9. The longest index together with
 // min(K, N) signs gives the hard bound on the bit cost.
 Codebook codebook(unsigned n, unsigned budget, unsigned remaining, bool highres) {
     if (budget < 2) return {0, 1};
     auto limit = tables::max_k[n - 1];
     if (!highres) limit = std::min(limit, 128u);
-    constexpr unsigned low_bits[]{10, 17, 23, 29, 35};
     const auto cap = !highres && n <= 6 ? low_bits[n - 2]
                    : n <= 5 ? tables::max_bits[n - 2] : 32u + std::min(n, limit);
     const auto exponent = (std::min(cap, budget) << 9) / (n - 1);
@@ -122,9 +131,9 @@ void decode(Bits& bits, Stream& stream, unsigned budget, unsigned remaining, uns
             float gain, std::span<float> out, unsigned depth, double log_size) {
     const auto n = static_cast<unsigned>(out.size());
     budget = std::min(budget, remaining);
-    if (n >= 4 && depth <= 3u + stream.highres && budget > tables::max_bits[n - 2]) {
+    if (n >= 4 && depth <= 3u + stream.highres && budget > split_limit(stream, n)) {
         const auto start = bits.used();
-        auto [first, second, left, right, final] = partition(bits, budget, n, log_size);
+        auto [first, second, left, right, final] = partition(bits, budget, n, log_size, stream.partition);
         remaining -= bits.used() - start;
         auto a = out.first((n + 1) / 2);
         auto b = out.subspan(a.size());
@@ -163,7 +172,7 @@ void normalize(std::span<float> values, float gain) {
     for (auto& value : values) value = static_cast<float>(value * factor);
 }
 
-Split partition(Bits& bits, unsigned budget, unsigned n, double log_size) {
+Split partition(Bits& bits, unsigned budget, unsigned n, double log_size, Partition mode) {
     if (!budget) return {0, 0, 1, 0, true};
     const auto q = levels(budget, n, log_size);
     const auto start = bits.used();
@@ -176,7 +185,11 @@ Split partition(Bits& bits, unsigned budget, unsigned n, double log_size) {
     // The second half exchanges the two branches, including gain and sign.
     const auto entry = tables::beta[q / 2 - 1][std::min(index, q - index)];
     const auto beta = index > q / 2 ? -entry : entry;
-    const auto delta = (-(int(n) - 1) * beta + 1023) >> 11;
+    // Table 9-89 supplies the two component lengths and their joint log size.
+    // For the component model only the budget difference uses the shared
+    // degrees of freedom of the two normalized vectors. Keep Q at full size.
+    const auto dimension = mode == Partition::component ? n / 2 : n;
+    const auto delta = (-(int(dimension) - 1) * beta + 1023) >> 11;
     const auto first = static_cast<unsigned>(std::clamp((int(available) - delta + 1) / 2, 0, int(available)));
     const auto ratio = std::exp2(beta / 1024.);
     const auto right = 1. / std::sqrt(1. + ratio);

@@ -19,9 +19,9 @@ unsigned left_quota(const Stream& stream, unsigned band, unsigned budget) {
 }
 
 Split stereo_partition(Bits& bits, const tables::Bands& config, unsigned band,
-                       unsigned budget, bool single) {
+                       unsigned budget, bool single, Partition mode) {
     if (!single || !budget)
-        return partition(bits, budget, 2 * config.size[band], config.log_size[band] + 1);
+        return partition(bits, budget, 2 * config.size[band], config.log_size[band] + 1, mode);
     // §9.9.13.7 restricts MS-mono to one component. Use the two endpoints
     // of the one-bit partition: side alone (0) or mid alone (1).
     if (bits.flag()) return {budget - 1, 0, 1, 0, true};
@@ -67,7 +67,7 @@ void read_band(Bits& bits, Stream& stream, unsigned band, unsigned budget, unsig
     }
 
     const auto begin = bits.used();
-    const auto split = stereo_partition(bits, config, band, budget, mode == 1);
+    const auto split = stereo_partition(bits, config, band, budget, mode == 1, stream.partition);
     const unsigned first = split.bits2 > split.bits1;
     const auto larger = first ? split.bits2 : split.bits1;
     auto smaller = first ? split.bits1 : split.bits2;

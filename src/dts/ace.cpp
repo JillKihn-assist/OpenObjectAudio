@@ -143,6 +143,7 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync) {
         s.predictive = !sync;
         s.prediction = prediction_;
         s.first_refinement = refinement_;
+        s.partition = partition_;
         if (sync) s.seed ^= 0x9e3779b9u * (i + 1);
         else s.seed = lane.previous.seed;
         Bits bits(p.payloads[i]);

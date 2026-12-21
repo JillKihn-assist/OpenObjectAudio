@@ -22,14 +22,40 @@ from extract_dts_ace import PIN
 
 class ShapeReader:
     """Count the bits occupied by mono vectors without synthesizing PCM."""
-    def __init__(self, table):
+    low_bits = (10, 17, 23, 29, 35)
+
+    def __init__(self, table, *, component=False):
         def integers(n, sizes):
             return [list(map(int, row)) for row in table(n, sizes)]
 
+        self.component = component
         self.max_bits, = integers(16, [207])
+        if component:
+            self.max_bits[:len(self.low_bits)] = self.low_bits
         self.max_k, = integers(17, [208])
         self.coefficients = integers(18, [2] * 207)
         self.beta = integers(19, range(2, 130))
+
+    def split(self, bits, size, log_q4, budget, single=False):
+        # Table 9-95 uses the complete vector width to quantize the angle.
+        e = min(16 * budget // (size - 1) + log_q4 // 2 - 16, 16 * (budget - 2))
+        level = 1
+        if not single and e >= 8:
+            whole, frac = divmod(min(e, 128), 16)
+            level = ((round(512 * 2**(frac / 16)) >> (9 - whole)) + 1) & ~1
+        start = bits.position
+        index = bits.uniform(level + 1)
+        available = budget - (bits.position - start)
+        if index in (0, level):
+            return (available, 0, index, level) if index else (0, available, index, level)
+        # OOA treats Table 10-19 as symmetric signed Q11 log ratios.
+        beta = self.beta[level // 2 - 1][min(index, level - index)]
+        if 2 * index > level:
+            beta = -beta
+        dimension = size // 2 if self.component else size
+        delta = (1023 - (dimension - 1) * beta) // 2048
+        left = max(0, min(available, (available + 1 - delta) // 2))
+        return left, available - left, index, level
 
     def vector(self, bits, size, log_q4, budget, depth=0):
         remaining = len(bits.data) - bits.position
@@ -39,25 +65,12 @@ class ShapeReader:
         if depth <= 3 and size >= 4 and budget > self.max_bits[size - 2]:
             # Tables 9-92..95. Split the larger budget first, keeping
             # the longer half first in case of equal budgets.
-            e = min(16 * budget // (size - 1) + log_q4 // 2 - 16, 16 * (budget - 2))
-            level = 1
-            if e >= 8:
-                whole, frac = divmod(min(e, 128), 16)
-                level = ((round(512 * 2**(frac / 16)) >> (9 - whole)) + 1) & ~1
-            start = bits.position
-            index = bits.uniform(level + 1)
-            available = budget - (bits.position - start)
+            left, right, index, level = self.split(bits, size, log_q4, budget)
             half = size // 2
             if index in (0, level):
-                self.vector(bits, size - half if index else half, log_q4 - 16, available, depth + 1)
+                self.vector(bits, size - half if index else half, log_q4 - 16, left + right, depth + 1)
                 return
-            # OOA treats Table 10-19 as symmetric signed Q11 log ratios.
-            beta = self.beta[level // 2 - 1][min(index, level - index)]
-            if 2 * index > level:
-                beta = -beta
-            delta = (1023 - (size - 1) * beta) // 2048
-            left = max(0, min(available, (available + 1 - delta) // 2))
-            large, small = sorted(((left, size - half), (available - left, half)), reverse=True)
+            large, small = sorted(((left, size - half), (right, half)), reverse=True)
             start = bits.position
             self.vector(bits, large[1], log_q4 - 16, large[0], depth + 1)
             share = max(0, large[0] - (bits.position - start) - 3)
@@ -66,7 +79,7 @@ class ShapeReader:
 
         # Table 9-107. Keep the pulse estimate in Q9 until rounding.
         limit = min(128, self.max_k[size - 1])
-        cap = (10, 17, 23, 29, 35)[size - 2] if size <= 6 else 32 + min(size, limit)
+        cap = self.low_bits[size - 2] if size <= 6 else 32 + min(size, limit)
         whole, frac = divmod(min(budget, cap) * 512 // (size - 1), 512)
         a, b = self.coefficients[size - 2]
         scale = round(512 * 2**((frac // 4) / 128))

@@ -59,11 +59,13 @@ class Decoder {
     std::vector<Plane> output_;
     Prediction prediction_;
     Refinement refinement_;
+    Partition partition_;
     AllocationStats stats_;
     std::span<const Plane> pcm();
 public:
-    explicit Decoder(Prediction prediction = Prediction::uniform11, Refinement refinement = Refinement::per_band)
-        : prediction_(prediction), refinement_(refinement) {}
+    explicit Decoder(Prediction prediction = Prediction::uniform11, Refinement refinement = Refinement::per_band,
+                     Partition partition = Partition::joint)
+        : prediction_(prediction), refinement_(refinement), partition_(partition) {}
     // One lookahead AU. Output borrows decoder storage until the next
     // operation. A failed decode terminates this stream.
     std::span<const Plane> decode(const Packet&, bool sync);

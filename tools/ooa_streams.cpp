@@ -1663,6 +1663,7 @@ void earcons(Input& input, std::FILE* output, std::ostream& summary) {
 
 #ifdef OOA_HAVE_DTS_ACE
 constexpr std::string_view ace_refinements[]{"per-band", "per-bin", "per-bin-tail"};
+constexpr std::string_view ace_partitions[]{"joint", "component"};
 
 std::vector<SpeakerRole> ace_source_order(std::string_view names) {
     std::vector<SpeakerRole> source;
@@ -1753,9 +1754,9 @@ void inspect_ace(Input& input) try {
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll,
                 dts::ace::Prediction prediction, dts::ace::Refinement refinement,
-                std::optional<std::string_view> source, std::ostream& summary) try {
+                dts::ace::Partition partition, std::optional<std::string_view> source, std::ostream& summary) try {
     DtsUhdProbe probe;
-    dts::ace::Decoder decoder(prediction, refinement);
+    dts::ace::Decoder decoder(prediction, refinement, partition);
     const auto roles = source ? ace_source_order(*source) : std::vector<SpeakerRole>{};
     dts::ace::AllocationStats stats;
     dts::ace::Format format;
@@ -1796,6 +1797,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     summary << R"(,"allocation_prediction":")"
             << (prediction == dts::ace::Prediction::unary21 ? "unary21" : "uniform11")
             << R"(","first_refinement":")" << ace_refinements[static_cast<unsigned>(refinement)]
+            << R"(","vector_partition":")" << ace_partitions[static_cast<unsigned>(partition)]
             << R"(","allocation_models":[)";
     for (std::size_t i = 0; i < models.size(); ++i)
         summary << (i ? "," : "") << models[i];
@@ -1982,6 +1984,9 @@ constexpr const char* usage =
     "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
+#ifdef OOA_HAVE_MPEGH_HOA_CODEBOOK
+    "    HOA vector codebooks enabled (NbitsQ=4).\n"
+#endif
 #ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
     "    Huffman HOA vector tables enabled (6-15 bits).\n"
 #endif
@@ -2043,6 +2048,7 @@ constexpr const char* usage =
     "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
+    "Use --ace-partition joint (default) or component (experimental) for vector split budgets.\n"
     "Supply --ace-source-order NAME,NAME,... with known coded roles to export in declared order.\n"
 #endif
 #ifdef OOA_HAVE_CODED_TRACK
@@ -2103,6 +2109,7 @@ int main(int argc, char** argv) {
     const bool ace = format == "dts-ace";
     std::optional<dts::ace::Prediction> prediction;
     std::optional<dts::ace::Refinement> refinement;
+    std::optional<dts::ace::Partition> partition;
     std::optional<std::string_view> ace_source;
 #else
     constexpr bool ace = false;
@@ -2141,7 +2148,7 @@ int main(int argc, char** argv) {
     const auto is_option = [](std::string_view arg) {
         return arg == "--timeline" || arg == "--downmix-id" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
-               arg == "--ace-prediction" || arg == "--ace-refinement" ||
+               arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
                arg == "--ace-source-order" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
@@ -2270,6 +2277,15 @@ int main(int argc, char** argv) {
             refinement = static_cast<dts::ace::Refinement>(mode - ace_refinements);
             continue;
         }
+        if (decoding && ace && !partition && std::string_view(argv[i]) == "--ace-partition") {
+            const auto mode = std::ranges::find(ace_partitions, std::string_view(argv[i + 1]));
+            if (mode == std::end(ace_partitions)) {
+                std::cerr << "expected joint or component for ACE partition\n";
+                return 2;
+            }
+            partition = static_cast<dts::ace::Partition>(mode - ace_partitions);
+            continue;
+        }
 #endif
         if (asf && !presentation && !ac4_id &&
             (std::string_view(argv[i]) == "--presentation" || std::string_view(argv[i]) == "--presentation-id")) {
@@ -2372,7 +2388,8 @@ int main(int argc, char** argv) {
             else if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd, presentation);
 #ifdef OOA_HAVE_DTS_ACE
             else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
-                                     refinement.value_or(dts::ace::Refinement::per_band), ace_source, summary);
+                                     refinement.value_or(dts::ace::Refinement::per_band),
+                                     partition.value_or(dts::ace::Partition::joint), ace_source, summary);
 #endif
 #ifdef OOA_HAVE_DCA
             else if (dca) {

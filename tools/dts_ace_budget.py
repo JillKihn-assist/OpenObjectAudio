@@ -122,6 +122,7 @@ class Header:
     symbols: list        # Primary Rice symbols in band/channel order.
     equal_residuals: bool
     first_mid_side: bool
+    all_mid_side: bool
 
 
 def primary_ranges(symbols, prev, channels):
@@ -217,7 +218,7 @@ def read_header(payload, prev, channels):
     return Header(bits.data, lts, highres, coded, ms_mono, model, parameter, k, bits.position,
                   adjustments, primary_ranges(symbols, prev, channels), symbols,
                   channels == 2 and symbols[::2] == symbols[1::2],
-                  bool(modes and modes[0]))
+                  bool(modes and modes[0]), channels == 2 and all(modes))
 
 
 def stream_headers(rows, data, index):

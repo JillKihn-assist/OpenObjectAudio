@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check OOA's local-peak rule against AndroidX model-0 and model-2 streams.
+"""Check neighbouring-band estimates against AndroidX model-0 and model-2 streams.
 
 Under unary21 and per-bin-tail, bound initial deficits even if negative
 balances and unequal first indices are allowed. Only the packet boundaries
@@ -16,7 +16,7 @@ from dts_ace_refinement import control, curve, width
 from extract_dts_ace import PIN
 
 
-def model_zero(headers, capacity, options):
+def model_zero(headers, tables, capacity, options):
     """Bands 4..7 must lie on the same unadjusted curve if RMS keeps rising."""
     root = headers[164]
     target = len(root.data) - root.start - 2 * (21 - root.coded)
@@ -45,6 +45,7 @@ def model_zero(headers, capacity, options):
     later = sorted({options[5][q][182 - 165] for q in band5})
     print(f'  Band 5 quotas at AU 164: {intervals(band5)}, AU 182: {intervals(later)}')
     print(f'  AU 165..184 lower bounds on allocated minus available bits: {gaps}')
+    adjacent_bounds(headers, tables, capacity, options, floor, ceiling)
 
 
 def suffix(headers, capacity, options):
@@ -95,7 +96,7 @@ def refinement_paths(headers, capacity, options):
                    for au, widths, pos in zip(frames, zip(*suffix_widths), start)}
 
 
-def propagate_levels(headers, tables, frames, history, refinements):
+def propagate_levels(headers, tables, frames, history, refinements, *, final_rms=True):
     # Table 9-46. Propagate the time predictor with +/- 1/2 refinement
     # uncertainty except where known first indices narrow the interval.
     offset, temporal, spectral, _ = tables
@@ -113,7 +114,7 @@ def propagate_levels(headers, tables, frames, history, refinements):
             value = frequency[ch] + 1024 * previous[ch]
             for bound in (low, high):
                 bound[i] = value + max(-16384, bound[i]) * temporal[b] // 1024
-            if au == 185:
+            if final_rms and au == frames[-1]:
                 low[i] += offset[b]
                 high[i] += offset[b]
             else:
@@ -124,6 +125,62 @@ def propagate_levels(headers, tables, frames, history, refinements):
                 low[i] += (index << (10 - n)) - 512
                 high[i] += ((index + 1) << (10 - n)) - 512
     return low, high
+
+
+def equal_prefix(headers, capacity, options, band):
+    """Project the equal-index hypothesis onto one AU 164 quota, allowing negative balances."""
+    chain = [headers[au] for au in range(165, 170)]
+    if not all(h.equal_residuals for h in chain):
+        raise ValueError('expected matching primary symbols')
+    bodies = [h.data[-cap:] for h, cap in zip(chain, capacity)]
+    # A dropped band has zero reference and one refinement bit per channel.
+    # Prefixes with the same five end positions have identical continuations.
+    paths = {(0,) * len(chain): set()}
+    for b, choices in enumerate(options):
+        widths = {}
+        for q, values in choices.items():
+            key = tuple(width(b, v) if v else 1 for v in values[:len(chain)])
+            widths.setdefault(key, set()).add(q)
+        extended = {}
+        for positions, prior in paths.items():
+            for sizes, candidates in widths.items():
+                if any(i + 2*n > len(data) or data[i:i+n] != data[i+n:i+2*n]
+                       for data, i, n in zip(bodies, positions, sizes)):
+                    continue
+                ends = tuple(i + 2*n for i, n in zip(positions, sizes))
+                extended.setdefault(ends, set()).update(candidates if b == band else prior)
+        paths = extended
+    return sorted(set().union(*paths.values()))
+
+
+def adjacent_bounds(headers, tables, capacity, options, floor, ceiling):
+    """Bound unit-gain excess above any reference between the two neighbours."""
+    # The model-1 headers fix the first indices. Enclose all late bits
+    # and all AU 163 refinement choices before predicting AU 164.
+    refinements = {}
+    for au, (_, quotas, _) in enumerate(control(headers, 161, 162, 1), 161):
+        widths = [width(b, q) for b, q in enumerate(quotas)] + [1] * (21 - len(quotas))
+        refinements[au] = widths, headers[au].start
+    initial = [[x] * 42 for x in (-21 * 32 * 1024, 21 * 32 * 1024)]
+    low, high = propagate_levels(headers, tables, range(94, 165), initial, refinements)
+
+    # Pool across channels, taking even the loudest possible centre
+    # against the quietest possible adjacent band. Capping only lowers it.
+    b = 7
+    peak = max(high[2*b:2*b+2])
+    neighbour = min(*low[2*b-2:2*b], *low[2*b+2:2*b+4])
+    extra = max(0, peak - neighbour) * 2 * WIDTH[b] // 1024
+    j = 182 - 165
+    room = capacity[j] - 2 * (21 - headers[182].coded)
+    other = sum(min(v[j] for q, v in choices.items() if q >= bound)
+                for k, (choices, bound) in enumerate(zip(options, floor + [0])) if k != b)
+    valid = min(q for q, v in options[b].items() if q >= floor[b] and v[j] + other <= room)
+    best = min(v[j] for q, v in options[b].items() if floor[b] <= q <= ceiling[b] + extra)
+    print(f'  AU 164 band {b}: cross-channel adjacent RMS gap <= {peak-neighbour} Q10, '
+          f'quota <= {ceiling[b]} + {extra}, AU 182 deficit >= {other + best - room}')
+    print(f'  Nonnegative AU 182 balance requires AU 164 band {b} quota >= {valid}')
+    print(f'  Equal L/R first indices in AU 165..169 alone allow AU 164 band {b} quotas '
+          f'{intervals(equal_prefix(headers, capacity, options, b))}')
 
 
 def adjustment_bound(headers, tables, history, refinements):
@@ -205,7 +262,7 @@ def check_pair(headers, tables, capacity, options):
     # Every sync residual has magnitude <= 32 and all frequency weights
     # are at most one. AU 93..181 is common to all refinement paths.
     initial = [[x] * 42 for x in (-21 * 32 * 1024, 21 * 32 * 1024)]
-    history = propagate_levels(headers, tables, range(94, 182), initial, {})
+    history = propagate_levels(headers, tables, range(94, 182), initial, {}, final_rms=False)
     bounds = [adjustment_bound(headers, tables, history, path)
               for path in refinement_paths(headers, capacity, options)]
     deficits = deficit_bounds(base, target, predicted, room, tables[3], bounds)
@@ -259,6 +316,6 @@ if __name__ == '__main__':
     for index, headers in pairs.items():
         print(f'Stereo pair {index} (one-based)')
         capacity, options = trajectories(headers, 164, 184)
-        model_zero(headers, capacity, options)
+        model_zero(headers, tables, capacity, options)
         if headers[185].model == 2:
             check_pair(headers, tables, capacity, options)

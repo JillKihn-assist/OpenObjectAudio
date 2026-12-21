@@ -68,10 +68,10 @@ void splits() {
     // Q=4. The uniform code has three 2-bit words and two 3-bit words.
     const std::uint8_t bytes[]{0b01101101, 0xc0}; // 01, 10, 110, 1|11
     Bits bits(bytes);
-    const auto lower = partition(bits, 13, 8, 3);
-    const auto centre = partition(bits, 13, 8, 3);
-    const auto upper = partition(bits, 13, 8, 3);
-    const auto end = partition(bits, 13, 8, 3);
+    const auto lower = partition(bits, 13, 8, 3, Partition::joint);
+    const auto centre = partition(bits, 13, 8, 3, Partition::joint);
+    const auto upper = partition(bits, 13, 8, 3, Partition::joint);
+    const auto end = partition(bits, 13, 8, 3, Partition::joint);
     CHECK(bits.used() == 10);
     CHECK(!lower.final && lower.bits1 == 1 && lower.bits2 == 10);
     CHECK(!centre.final && centre.bits1 == 6 && centre.bits2 == 5);
@@ -81,6 +81,18 @@ void splits() {
     near(lower.norm1, upper.norm2);
     near(lower.norm2, upper.norm1);
     near(lower.norm1 / lower.norm2, std::exp2(-2611. / 2048.));
+
+    // Same Q=4 codes and gains. In component mode the two 4-bin
+    // vectors have three free dimensions each, so delta rounds to ±4.
+    Bits component(bytes);
+    const auto low = partition(component, 13, 8, 3, Partition::component);
+    const auto middle = partition(component, 13, 8, 3, Partition::component);
+    const auto high = partition(component, 13, 8, 3, Partition::component);
+    CHECK(component.used() == 7 && low.bits1 == 4 && low.bits2 == 7);
+    CHECK(middle.bits1 == 6 && middle.bits2 == 5);
+    CHECK(high.bits1 == 7 && high.bits2 == 3);
+    CHECK(low.norm1 == lower.norm1 && low.norm2 == lower.norm2);
+    CHECK(high.norm1 == upper.norm1 && high.norm2 == upper.norm2);
 
     // A full split, Q=90 and midpoint index 45. The two 4-bin branches
     // receive 18 and 17 bits. Rank zero places all pulses on the first
@@ -140,10 +152,11 @@ void sparse_bands() {
     CHECK(x != y);
 }
 
-void budgets() {
+void budgets(Partition mode) {
     // Exercise the hard bit limit at every split depth, on both band maps.
     Stream stream;
     stream.shf = true;
+    stream.partition = mode;
     std::array<float, 208> out;
     std::array<std::uint8_t, 128> bytes;
     for (auto rate : {44100u, 48000u}) {
@@ -173,5 +186,6 @@ int main() {
     large_index();
     splits();
     sparse_bands();
-    budgets();
+    budgets(Partition::joint);
+    budgets(Partition::component);
 }

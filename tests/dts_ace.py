@@ -263,7 +263,7 @@ def inspect(tool, data, *, reject=False):
     return reports
 
 
-def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=None, source_order=None):
+def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=None, partition=None, source_order=None):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         target = Path(folder) / 'out.f32le'
@@ -273,6 +273,8 @@ def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=N
             command.extend(['--ace-prediction', prediction])
         if refinement:
             command.extend(['--ace-refinement', refinement])
+        if partition:
+            command.extend(['--ace-partition', partition])
         if source_order is not None:
             command.extend(['--ace-source-order', source_order])
         if preroll:
@@ -298,9 +300,9 @@ def compare(actual, values, channel):
         raise AssertionError(f'channel {channel} peak absolute error {error}')
 
 
-def check_preroll(tool, data, pcm, channels, cuts, prediction=None, refinement=None):
+def check_preroll(tool, data, pcm, channels, cuts, prediction=None, refinement=None, partition=None):
     for cut in cuts:
-        info, tail = decode(tool, data, preroll=cut, prediction=prediction, refinement=refinement)
+        info, tail = decode(tool, data, preroll=cut, prediction=prediction, refinement=refinement, partition=partition)
         if (info['preroll_units'] != cut or info['frames'] * channels != len(tail) or
                 tail.tobytes() != pcm[cut * N * channels:].tobytes()):
             raise AssertionError(f'preroll lost synthesis state at AU {cut}')
@@ -496,6 +498,31 @@ def check_refinement(tool):
     default, pcm = decode(tool, short)
     if default['first_refinement'] != 'per-band' or decode(tool, short, refinement='per-band') != (default, pcm):
         raise AssertionError('explicit per-band differs from the default')
+
+
+def check_partition(tool):
+    # One 8-bin mono band. A 64-bit budget saturates its basic curve at
+    # 63. Seven refinement bits leave 57 including the running balance.
+    prefix = spectral_prefix(False, False) + '01' + '00001' + '0000'
+    # Q=256 and index 128 for all three splits. The root gives 25 and
+    # 24 bits to its halves. Both exceed the low-resolution maximum 23.
+    # Leaf quotas 9,8,8,8 give 127,63,63,63 pulses. Each rank is zero.
+    centre = '10000000'
+    shape = centre + centre + '00000000' + '0000001' + centre + '0000001' + '0000000'
+    # Initial refinement 64 of 128, late refinement 1 of 2. The rest
+    # refines inactive bands. The four leaves each have gain 1/2.
+    bits = prefix + '1000000' + shape + '1000'
+    amplitude = 2**(8.85546875 + 9 + 3/512) / 2
+    lines = [reference([(index, sign * amplitude)]) for index, sign in ((0, 1), (2, -1), (4, -1), (6, 1))]
+    expected = [sum(samples) for samples in zip(*lines)]
+    for rate in (44100, 48000):
+        data = frame(pack(bits), False, rate=rate)
+        info, pcm = decode(tool, data, partition='component')
+        compare(pcm, expected, 0)
+        default, other = decode(tool, data)
+        if (info['vector_partition'] != 'component' or default['vector_partition'] != 'joint'
+                or pcm == other or decode(tool, data, partition='joint') != (default, other)):
+            raise AssertionError('unexpected ACE partition selection')
 
 
 def check_masking(tool):
@@ -847,8 +874,10 @@ def check_androidx_refinement(tool, data, reports):
     # without assigning speaker identities or assuming reference PCM.
     for start, end in ((93, 138), (187, 234)):
         segment = data[reports[start]['offset']:reports[end]['offset'] if end < len(reports) else None]
-        for mode in ('per-band', 'per-bin', 'per-bin-tail'):
-            info, pcm = decode(tool, segment, prediction='unary21', refinement=mode)
+        for mode, partition in (('per-band', 'joint'), ('per-bin', 'joint'), ('per-bin-tail', 'joint'),
+                                ('per-bin-tail', 'component')):
+            config = dict(prediction='unary21', refinement=mode, partition=partition)
+            info, pcm = decode(tool, segment, **config)
             if info['frames'] != (end - start) * N or len(pcm) != info['frames'] * 10:
                 raise AssertionError(info)
             ratios = []
@@ -856,9 +885,12 @@ def check_androidx_refinement(tool, data, reports):
                 left, right = pcm[ch::10], pcm[ch + 1::10]
                 error = sum((a - b)**2 for a, b in zip(left, right))
                 ratios.append(math.sqrt(error / sum(a * a for a in left)))
-            if mode == 'per-bin-tail' and not (max(ratios) < .01 if start == 187 else min(ratios) > .5):
+            limit = .00002 if partition == 'component' else .01
+            if mode == 'per-bin-tail' and not (max(ratios) < limit if start == 187 else min(ratios) > .5):
                 raise AssertionError(f'AU {start}..{end - 1} unexpected stereo difference {ratios}')
-            print(f'AU {start}..{end - 1} {mode} ||L-R||/||L|| {min(ratios):.6f}..{max(ratios):.6f}')
+            if partition == 'component':
+                check_preroll(tool, segment, pcm, 10, [1, end-start-1], **config)
+            print(f'AU {start}..{end - 1} {mode} {partition} ||L-R||/||L|| {min(ratios):.6g}..{max(ratios):.6g}')
 
 
 def check_androidx(tool, path):
@@ -906,6 +938,7 @@ if __name__ == '__main__':
     check_ambiguous_layouts(args.tool)
     check_prediction(args.tool)
     check_refinement(args.tool)
+    check_partition(args.tool)
     check_masking(args.tool)
     check_surround(args.tool)
     check_rem(args.tool)
