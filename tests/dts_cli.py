@@ -1331,7 +1331,8 @@ class DtsCliTests(unittest.TestCase):
 
     def test_uhd_point_panner_scope_and_abi(self):
         self.invoke("render", self.objects, "--target", "5.1", "-o", self.wav, "--dts-panner", "unknown", code=2)
-        layouts = ("2.0", "5.1", "5.1.2", "5.1.2-top-front", "5.1.4", "7.1", "7.1.2", "7.1.4", "9.1.6", "binaural")
+        layouts = ("2.0", "5.1", "5.1.2", "5.1.2-top-front", "5.1.4", "7.1", "7.1.2",
+                   "7.1.4", "7.1.6", "9.1.4", "9.1.6", "binaural")
         uhd_render = self.features["dts_uhd_objects"] and self.features["scene_render"]
         for name, minor, targets in (("psr-5.1", 54, ("5.1",)), ("psr-auto", 55, ("7.1", "5.1.4", "7.1.4"))):
             option = ("--dts-panner", name)
@@ -2001,6 +2002,8 @@ class DtsCliTests(unittest.TestCase):
         layouts = {"2.0": 0, "5.1": 1, "5.1.2": 2, "7.1.2": 3}
         if self.features["oamd_render"] or self.features["truehd_render"]:
             layouts.update({"7.1": 2, "5.1.4": 3, "7.1.4": 3, "9.1.6": 3})
+        if self.caps["abi_minor"] >= 92:
+            layouts.update({"7.1.6": 3, "9.1.4": 3})
         source = self.work / "scales-smooth.dtsuhd"
         for mode, reference in (("table-25", 25), ("text-19", 19)):
             for target, band in layouts.items():
@@ -2040,6 +2043,8 @@ class DtsCliTests(unittest.TestCase):
         layouts = {"2.0": 2, "5.1": 6, "5.1.2": 8, "5.1.2-top-front": 8, "7.1.2": 10}
         if self.features["oamd_render"] or self.features["truehd_render"]:
             layouts.update({"5.1.4": 10, "7.1": 8, "7.1.4": 12, "9.1.6": 16})
+        if self.caps["abi_minor"] >= 92:
+            layouts.update({"7.1.6": 14, "9.1.4": 14})
         for target, channels in layouts.items():
             with self.subTest(target=target):
                 report, segment, pcm = self.render(self.objects, target, "--dts-uhd")

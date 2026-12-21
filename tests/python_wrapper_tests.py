@@ -4795,6 +4795,8 @@ class DtsReaderTests(unittest.TestCase):
                 targets = [("2.0", (6, 6, 0)), ("5.1", (0,) * 3), ("5.1.2", (-25,) * 3)]
                 if self.features["oamd_render"] or self.features["truehd_render"]:
                     targets.extend((("7.1.4", (-6,) * 3), ("9.1.6", (-6,) * 3)))
+                if self.library.abi >= (1, 92):
+                    targets.extend((("7.1.6", (-6,) * 3), ("9.1.4", (-6,) * 3)))
                 if self.library.can_render_output_gains("scene_binaural"):
                     targets.append(("binaural", (6, 6, 0)))
                 for layout, levels in targets:
@@ -6485,15 +6487,18 @@ class SceneTests(unittest.TestCase):
         self.require("decode", "joc", "oamd_render")
         if cli is None:
             self.skipTest("the SDK has no ooa CLI")
-        for native_profile in (None, "ooa-room-v1"):
-            with self.subTest(native_profile=native_profile):
+        targets = [("5.1.4", None), ("5.1.4", "ooa-room-v1")]
+        if self.library.abi >= (1, 92):
+            targets.extend((("7.1.6", "ooa-room-v1"), ("9.1.4", "ooa-room-v1")))
+        for layout, native_profile in targets:
+            with self.subTest(layout=layout, native_profile=native_profile):
                 planes, renderer = None, None
                 with self.library.decoder(intent="scene", native=True) as decoder:
                     for event in decoder.decode(ooa.read_chunks(self.room)):
                         if isinstance(event, ooa.StreamConfig):
                             self.assertEqual(event.profile, 1)
                             self.assertIsNone(renderer)  # One configuration in this stream.
-                            renderer = self.library.renderer("5.1.4", sample_rate=event.sample_rate,
+                            renderer = self.library.renderer(layout, sample_rate=event.sample_rate,
                                                              epoch=event.epoch, profile="oamd",
                                                              native_profile=native_profile)
                             continue
@@ -6506,9 +6511,9 @@ class SceneTests(unittest.TestCase):
                 self.assertIsNone(renderer.drain())
                 speakers = [s.name for s in renderer.speakers]
                 renderer.close()
-                out = self.work / f"room-{native_profile}.wav"
+                out = self.work / f"room-{layout}-{native_profile}.wav"
                 args = ["--native-profile", native_profile] if native_profile else []
-                subprocess.run([cli, "render", self.room, "--target", "5.1.4", *args, "-o", out], check=True,
+                subprocess.run([cli, "render", self.room, "--target", layout, *args, "-o", out], check=True,
                                capture_output=True)
                 rows = [json.loads(line) for line in Path(str(out) + ".jsonl").read_text().splitlines()]
                 segment, = [r for r in rows if r["type"] == "segment"]

@@ -134,7 +134,7 @@ OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> t
     OamdRenderError error;
     if (standard)
         error = read_matrices(tables, actual, target.layout.size(), target.isf);
-    else if (target.profile == OamdRenderProfile::ooa_isf_916_approx_v1)
+    else if (target.profile == OamdRenderProfile::ooa_isf_916_approx_v1 && target.mid == 6 && target.top == 6)
         error = prepare_virtual_7_1_4(target, tables);
     else
         return Error::none; // Other profiles render such a target's ISF slots as missing_isf_matrix.

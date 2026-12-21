@@ -104,6 +104,8 @@ std::optional<OamdLayout> preset(const std::string& name) {
     if (name == "2.0") return OamdLayout::stereo;
     if (name == "5.1") return OamdLayout::surround_5_1;
     if (name == "7.1.4") return OamdLayout::surround_7_1_4;
+    if (name == "7.1.6") return OamdLayout::surround_7_1_6;
+    if (name == "9.1.4") return OamdLayout::surround_9_1_4;
     if (name == "9.1.6") return OamdLayout::surround_9_1_6;
     return {};
 }
@@ -321,7 +323,7 @@ int main(int argc, char** argv) {
     const auto options = parse(argc, argv);
     if (!options) {
         std::fprintf(stderr, "usage: %s [--period samples] [--seconds n] [--queue periods] "
-                             "[--layout 2.0|5.1|7.1.4|9.1.6]\n", argv[0]);
+                             "[--layout 2.0|5.1|7.1.4|7.1.6|9.1.4|9.1.6]\n", argv[0]);
         return 2;
     }
     try {

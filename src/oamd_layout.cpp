@@ -26,22 +26,23 @@ SpeakerLayout make_oamd_layout(OamdLayout preset) {
         layout.push_back(detail::nominal_speaker(Role::top_rear_right));
         return layout;
     }
-    case OamdLayout::surround_7_1_4: {
-        auto layout = make_oamd_layout(OamdLayout::surround_7_1);
-        const auto height_layout = make_oamd_layout(OamdLayout::surround_5_1_4);
-        const auto first_top = std::ranges::find(height_layout, Role::top_front_left, &Speaker::role);
-        layout.insert(layout.end(), first_top, height_layout.end());
-        return layout;
-    }
+    case OamdLayout::surround_7_1_4:
+    case OamdLayout::surround_7_1_6:
+    case OamdLayout::surround_9_1_4:
     case OamdLayout::surround_9_1_6: {
-        // S448 Table A.9 gives these speakers BS.2051 positions M+60, U+030, U+90 and U+135.
+        // The extended rooms add M±060 before the upper layer and U±090
+        // between the two existing height pairs (S448 Table A.9).
         auto layout = make_oamd_layout(OamdLayout::surround_7_1);
-        layout.push_back(detail::nominal_speaker(Role::wide_left));
-        layout.push_back(detail::nominal_speaker(Role::wide_right));
+        if (preset == OamdLayout::surround_9_1_4 || preset == OamdLayout::surround_9_1_6) {
+            layout.push_back(detail::nominal_speaker(Role::wide_left));
+            layout.push_back(detail::nominal_speaker(Role::wide_right));
+        }
         layout.push_back(detail::nominal_speaker(Role::top_front_left));
         layout.push_back(detail::nominal_speaker(Role::top_front_right));
-        layout.push_back(detail::nominal_speaker(Role::top_side_left));
-        layout.push_back(detail::nominal_speaker(Role::top_side_right));
+        if (preset == OamdLayout::surround_7_1_6 || preset == OamdLayout::surround_9_1_6) {
+            layout.push_back(detail::nominal_speaker(Role::top_side_left));
+            layout.push_back(detail::nominal_speaker(Role::top_side_right));
+        }
         layout.push_back(detail::nominal_speaker(Role::top_rear_left));
         layout.push_back(detail::nominal_speaker(Role::top_rear_right));
         return layout;

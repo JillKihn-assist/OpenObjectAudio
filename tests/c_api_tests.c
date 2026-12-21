@@ -22,6 +22,13 @@
 #else
 #define ISF_916_APPROX 4u
 #endif
+#if OOA_ABI_MINOR >= 92
+#define LAYOUT_716 OOA_7_1_6
+#define LAYOUT_914 OOA_9_1_4
+#else
+#define LAYOUT_716 11u
+#define LAYOUT_914 12u
+#endif
 #define ARRAY(data)                                                                                            \
     (ooa_array) { data, (uint32_t)(sizeof(data) / sizeof((data)[0])), sizeof((data)[0]) }
 static ooa_api_v1 api;
@@ -1074,6 +1081,10 @@ int main(int argc, char** argv) {
         layout_case(OOA_7_1_2_TOP_SIDE, 10);
         if (supports(OOA_CAP_OAMD_RENDER)) {
             layout_case(OOA_7_1_4, 12);
+            if (api.abi_minor >= 92) {
+                layout_case(LAYOUT_716, 14);
+                layout_case(LAYOUT_914, 14);
+            }
             layout_case(OOA_9_1_6, 16);
         }
     }

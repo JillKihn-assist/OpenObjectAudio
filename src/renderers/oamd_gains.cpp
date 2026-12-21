@@ -30,8 +30,9 @@ std::optional<Target> qualify(SpeakerLayout layout) {
         {Layout::surround_5_1_4, 2, 4},
         {Layout::surround_7_1_2_top_side, 4, 2},
         {Layout::surround_7_1_4, 4, 4},
-        // Not an S448 Table A.1 configuration: the subset of its 22.2 speakers
-        // (Lss, Rss, Lb, Rb, Lw, Rw at mid level; six upper) in a 9.1.6 room.
+        // Room subsets of the 22.2 speakers with optional wides and top sides.
+        {Layout::surround_7_1_6, 4, 6},
+        {Layout::surround_9_1_4, 6, 4},
         {Layout::surround_9_1_6, 6, 6},
     };
     for (auto [preset, mid, top] : presets) {

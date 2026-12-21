@@ -44,7 +44,8 @@ DTS_DRC_MODES = ("off", "low", "medium", "high")
 DTS_DRC_STATUSES = ("disabled", "missing", "pending", "default", "none", "preset", "applied")
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
 LAYOUTS = {"2.0": (1, 2), "5.1": (2, 6), "5.1.2-top-front": (3, 8), "5.1.2": (4, 8), "7.1.2": (5, 10),
-           "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2)}
+           "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2),
+           "7.1.6": (11, 14), "9.1.4": (12, 14)}
 PROFILES = {"scene": 0, "oamd": 1}
 NATIVE_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
                    "ooa-isf-916-approx-v1": 4}
@@ -595,6 +596,9 @@ class Renderer:
     delay_samples of latency and drain() returns the remaining tail_samples.
     A diffuse object with decorrelation disabled raises ooa.Error.
 
+    ABI 1.92 adds 7.1.6 (top sides) and 9.1.4 (front wides). Both deliver
+    14 planes. Use speakers to identify each plane in the selected layout.
+
     For scene loudspeakers, adapt_bed=True (ABI 1.22) routes unmatched bed
     channels by direction and omits LFE when the target has no LFE. By
     default all bed speakers must match the output by identity.
@@ -639,6 +643,8 @@ class Renderer:
                  adm_cartesian: str = "polar"):
         if layout not in LAYOUTS:
             raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
+        if layout in ("7.1.6", "9.1.4") and library.abi < (1, 92):
+            raise CapabilityError("layout_" + layout.replace(".", "_"))
         if profile not in PROFILES:
             raise ValueError("profile must be scene or oamd")
         if native_profile is not None and (profile != "oamd" or native_profile not in NATIVE_PROFILES):

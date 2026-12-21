@@ -22,6 +22,8 @@ LAYOUTS = {
     '5.1.4': 'L R C LFE Ls Rs Tfl Tfr Tbl Tbr',
     '7.1.2': 'L R C LFE Ls Rs Lb Rb Tsl Tsr',
     '7.1.4': 'L R C LFE Ls Rs Lb Rb Tfl Tfr Tbl Tbr',
+    '7.1.6': 'L R C LFE Ls Rs Lb Rb Tfl Tfr Tsl Tsr Tbl Tbr',
+    '9.1.4': 'L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tbl Tbr',
     '9.1.6': 'L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tsl Tsr Tbl Tbr',
 }
 
@@ -153,7 +155,7 @@ class RenderTests(RenderCase):
                 row = [int.from_bytes(source[j:j+3], 'little', signed=True) / 2**23
                        for j in range(pos, pos + stride, 3)]
                 signals.append(dict(zip(first if pos < 657 * stride else second, row)))
-            for target in ('7.1.4', '9.1.6'):
+            for target in ('7.1.4', '7.1.6', '9.1.4', '9.1.6'):
                 with self.subTest(channels=channels, target=target):
                     names = LAYOUTS[target].split()
                     expected = [[row.get(name, 0) for name in names] for row in signals]

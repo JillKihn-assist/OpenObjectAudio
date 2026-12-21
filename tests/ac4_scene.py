@@ -64,6 +64,8 @@ class Ac4Scene(unittest.TestCase):
                 ("7.1", 8, 7, 0, {4: 1}),
                 ("7.1.2", 10, 7, 8, {4: 1}),
                 ("7.1.4", 12, 7, 8, {4: 1}),
+                ("7.1.6", 14, 7, 8, {4: 1}),
+                ("9.1.4", 14, 7, 10, {4: 1}),
                 ("9.1.6", 16, 7, 10, {4: 1})):
             with self.subTest(layout=layout):
                 rendered, = render_objects(library, [block], layout=layout)

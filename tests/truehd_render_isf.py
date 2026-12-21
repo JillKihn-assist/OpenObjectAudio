@@ -110,6 +110,11 @@ class TruehdRenderIsfTests(RenderCase):
                 self.render(data, '9.1.6', error='missing_isf_matrix')
                 raw = self.render(data, '9.1.6', '--profile', 'ooa-isf-916-approx-v1')
                 self.compare(raw, reference(amplitudes, isf_rows(code, '9.1.6')))
+            # The explicit 9.1.6 approximation is specific to that room.
+            for target in ('7.1.6', '9.1.4'):
+                with self.subTest(code=code, target=target):
+                    self.render(data, target, error='missing_isf_matrix')
+                    self.render(data, target, '--profile', 'ooa-isf-916-approx-v1', error='missing_isf_matrix')
 
     def test_bed_rings_and_points(self):
         # C and LFE, SR7300, two dynamic points. C folds to both stereo
@@ -134,11 +139,15 @@ class TruehdRenderIsfTests(RenderCase):
         data, amplitudes = stimulus(BED, '0001' + '0001' + f'{0x1ff:010b}', 16)
         sources = 'L R C LFE Ls Rs Lb Rb Tfl Tfr Tsl Tsr Tbl Tbr Lw Rw'.split()
         folds = {'Lw': ['L'], 'Rw': ['R'], 'Tsl': ['Tfl', 'Tbl'], 'Tsr': ['Tfr', 'Tbr']}
-        matrix = []
-        for src in sources:
-            gain = math.sqrt(.5) if src in folds else 1
-            matrix.append([gain if dst in folds.get(src, [src]) else 0 for dst in LAYOUTS['7.1.4'].split()])
-        self.compare(self.render(data, '7.1.4'), reference(amplitudes, matrix))
+        for target in ('7.1.4', '7.1.6', '9.1.4'):
+            with self.subTest(target=target):
+                speakers = LAYOUTS[target].split()
+                matrix = []
+                for src in sources:
+                    destinations = [src] if src in speakers else folds[src]
+                    gain = 1 if src in speakers else math.sqrt(.5)
+                    matrix.append([gain if dst in destinations else 0 for dst in speakers])
+                self.compare(self.render(data, target), reference(amplitudes, matrix))
 
     def test_dual_lfe(self):
         # Table 18 bits 2 and 9. LFE and LFE2 have independent signed

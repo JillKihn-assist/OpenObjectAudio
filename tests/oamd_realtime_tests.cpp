@@ -208,11 +208,11 @@ void ramps() {
             equivalent(Layout::surround_7_1_4, cold, frames);
         }
     }
-    // Sixteen inputs to sixteen outputs, two ramps per packet.
+    // The same 16 input slots drive each room, with two ramps per packet.
     const auto bed_first = timed(bed_9_1_6, {{0, 767, -6}, {768, 767, 0}});
     const auto bed_second = timed(bed_9_1_6, {{0, 767, -9}, {768, 767, -3}});
-    equivalent(Layout::surround_9_1_6, OamdColdStart::silence_until_first_update,
-               slices(bed_first, bed_second, 3));
+    for (const auto room : {Layout::surround_7_1_6, Layout::surround_9_1_4, Layout::surround_9_1_6})
+        equivalent(room, OamdColdStart::silence_until_first_update, slices(bed_first, bed_second, 3));
     // An LFE plane beside two JOC rows.
     const auto lfe_first = timed(lfe_rows, {{0, 255, 0}});
     const auto lfe_second = timed(lfe_rows, {{100, 511, -6}});

@@ -182,7 +182,7 @@ void usage() {
                  "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... --target LAYOUT --output FILE.wav "
                  "[--adm-cartesian polar|allocentric|direct|all] [--hoa-playback-distance METRES] [--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
-                 "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,9.1.6,binaural} "
+                 "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,7.1.6,9.1.4,9.1.6,binaural} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1,ooa-isf-916-approx-v1}] "
                  "[--binaural-filters NAME] --output FILE.wav [--overwrite]\n"
                  "--stream N selects the container stream by index.\n"
@@ -2011,6 +2011,8 @@ int main(int argc, char **argv) {
     try {
         auto options = parse(argc, argv);
         const auto api = load_api();
+        if (api.abi_minor < 92 && (options.target == "7.1.6" || options.target == "9.1.4"))
+            throw std::runtime_error("--target " + options.target + " requires libooa ABI 1.92");
         if (options.command == "transports") return run_adm(api, options);
         const bool adm_requested = options.adm_xml || options.hoa_playback_distance_m || options.adm_cartesian ||
                                    options.adm_matrix_controls.flags;

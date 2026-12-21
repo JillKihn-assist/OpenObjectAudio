@@ -209,13 +209,15 @@ void wide_and_height_targets_ear_reference() {
         {"M-090", {0, 0.367322643855, 0, 0, 0, 0.930093584169, 0, 0, 0, 0}},
         {"LFE1", {0, 0, 0, 1.0, 0, 0, 0, 0, 0, 0}},
     };
-    const std::pair<SpeakerLayout, const std::vector<std::pair<PolarPosition, std::vector<double>>>*> objects[]{
-        {seven_one_four_target(), &seven_one_four_objects}, {nine_one_six_target(), &nine_one_six_objects}};
-    for (const auto& [layout, table] : objects) {
+    auto seven_one_six = nine_one_six_target(), nine_one_four = nine_one_six_target();
+    seven_one_six.erase(seven_one_six.begin() + 8, seven_one_six.begin() + 10); // omit M±060
+    nine_one_four.erase(nine_one_four.begin() + 12, nine_one_four.begin() + 14); // omit U±090
+    const auto check_points = [](const SpeakerLayout& layout,
+                                 std::span<const std::pair<PolarPosition, std::vector<double>>> table = {}) {
         auto target = layout;
         std::reverse(target.begin(), target.end()); // Any channel order of the same speakers.
         auto session = renderer(target);
-        check(session->supports_objects() && session->supports_adm_direct_speakers(), "7.1.4 and 9.1.6 panners");
+        check(session->supports_objects() && session->supports_adm_direct_speakers(), "extended room panners");
         // Each speaker direction plays on its own channel alone.
         for (std::size_t s = 0; s < target.size(); ++s) {
             if (!target[s].position) continue;
@@ -225,14 +227,18 @@ void wide_and_height_targets_ear_reference() {
             for (std::size_t c = 0; c < target.size(); ++c)
                 close(out.planes[c][0], c == s ? 1 : 0, 1e-6, "point object at a speaker plays there alone");
         }
-        for (const auto& [position, gains] : *table) {
+        for (const auto& [position, gains] : table) {
             session->reset(7);
             const auto out = render(*session, point(0, 1, AdmPolarRamp{0, 0, {},
                                                                        {position.azimuth, position.elevation, 1, 1}}));
             for (std::size_t c = 0; c < target.size(); ++c)
                 close(out.planes[c][0], gains[target.size() - 1 - c], 1e-6, "Python EAR point object gains");
         }
-    }
+    };
+    check_points(seven_one_four_target(), seven_one_four_objects);
+    check_points(nine_one_six_target(), nine_one_six_objects);
+    check_points(seven_one_six);
+    check_points(nine_one_four);
     // A 9.1.6 bed: on 9.1.6 every labelled channel keeps its speaker; on 7.1.4
     // and 5.1.4 the channels those targets lack are panned as Python EAR pans them.
     const std::tuple<const char*, double, double> bed[]{
@@ -249,11 +255,15 @@ void wide_and_height_targets_ear_reference() {
         if (std::string_view(label) == "LFE1") speaker.low_pass = 120;
         return speaker;
     };
-    auto nine = renderer(nine_one_six_target());
-    for (std::size_t s = 0; s < std::size(bed); ++s) {
-        std::vector<double> expected(16);
-        expected[s] = 1;
-        check_direct_pcm(*nine, bed_speaker(std::get<0>(bed[s])), expected, "9.1.6 bed keeps its speakers");
+    for (const auto& layout : {nine_one_six_target(), seven_one_six, nine_one_four}) {
+        auto session = renderer(layout);
+        const auto source = nine_one_six_target();
+        for (std::size_t s = 0; s < layout.size(); ++s) {
+            const auto slot = std::ranges::find(source, layout[s].role, &Speaker::role) - source.begin();
+            std::vector<double> expected(layout.size());
+            expected[s] = 1;
+            check_direct_pcm(*session, bed_speaker(std::get<0>(bed[slot])), expected, "bed keeps its speakers");
+        }
     }
     for (const auto& [layout, table] : {std::pair{seven_one_four_target(), &to_seven_one_four},
                                         std::pair{five_one_four_target(), &to_five_one_four}}) {

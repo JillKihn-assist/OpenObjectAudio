@@ -415,7 +415,8 @@ void render_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
         std::array<float*, 16> planes{};
         std::vector<float> pcm(planes.size() * 1536);
         for (size_t i = 0; i < planes.size(); ++i) planes[i] = pcm.data() + i * 1536;
-        const ooa_audio_buffer buffer{sizeof(buffer), layout == OOA_9_1_6 ? 16u : 6u, 1536, planes.data(), nullptr};
+        const auto channels = layout == OOA_5_1 ? 6u : layout == OOA_9_1_6 ? 16u : 14u;
+        const ooa_audio_buffer buffer{sizeof(buffer), channels, 1536, planes.data(), nullptr};
         ooa_render_result result{sizeof(result)};
         CHECK(a.renderer_process(renderer, frame, &buffer, &result) == OOA_UNSUPPORTED && !result.committed_frames);
         CHECK(result.native_profile_known && result.native_profile == OOA_NATIVE_RENDER_S420_S448_V2);
@@ -428,7 +429,8 @@ void render_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
         a.renderer_destroy(renderer);
     };
 
-    reject(OOA_9_1_6, {0}, Error::missing_isf_matrix);
+    for (const auto layout : {OOA_7_1_6, OOA_9_1_4, OOA_9_1_6})
+        reject(layout, {0}, Error::missing_isf_matrix);
     reject(OOA_5_1, {0x20}, Error::unsupported_warp);
     Bits trim;
     trim.put(2, 7); // custom trim, warp off

@@ -981,6 +981,15 @@ class FileConsumerTests(unittest.TestCase):
         self.check_bed_pairs("7.1.4", names, ((3, (4, 5), (4, 5)), (4, (6, 7), (6, 7)),
                                               (5, (8, 9), (8, 9)), (7, (12, 13), (10, 11))))
 
+    def test_render_fourteen_channel_rooms_by_speaker_role(self):
+        base = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left", "rear_right"]
+        fronts = ["top_front_left", "top_front_right"]
+        rears = ["top_rear_left", "top_rear_right"]
+        self.check_bed_pairs("7.1.6", base + fronts + ["top_side_left", "top_side_right"] + rears,
+                             ((5, (8, 9), (8, 9)), (6, (10, 11), (10, 11)), (7, (12, 13), (12, 13))))
+        self.check_bed_pairs("9.1.4", base + ["wide_left", "wide_right"] + fronts + rears,
+                             ((5, (8, 9), (10, 11)), (7, (12, 13), (12, 13)), (8, (14, 15), (8, 9))))
+
     def test_render_9_1_6_feeds_every_bed_pair_its_own_speakers(self):
         names = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left",
                  "rear_right", "wide_left", "wide_right", "top_front_left", "top_front_right", "top_side_left",
@@ -996,6 +1005,11 @@ class FileConsumerTests(unittest.TestCase):
         if not caps["features"]["oamd_render"] or not caps["features"]["joc"]:
             self.skipTest("native JOC rendering unavailable")
         room = Path(__file__).with_name("c_api_room.ec3")
+        if caps["abi_minor"] < 92 and target in ("7.1.6", "9.1.4"):
+            output = self.work / "unsupported.wav"
+            self.run_cli("render", room, "--target", target, "-o", output, ok=False)
+            self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+            return
         original = bytearray(room.read_bytes())
         self.assertEqual(eac3_crc(original), int.from_bytes(original[-2:], "big"))
         frame, = (r for r in self.inspect(room) if r["type"] == "frame")
@@ -1012,13 +1026,13 @@ class FileConsumerTests(unittest.TestCase):
             return gain, rest / sum(a * a for a in channel)
 
         for bit, bed_roles, speakers in cases:
-            with self.subTest(bed_roles=bed_roles):
+            with self.subTest(target=target, bed_roles=bed_roles):
                 data = bytearray(original)
                 put_bits(data, mask_bit, 10, 1 << bit)
                 data[-2:] = eac3_crc(data).to_bytes(2, "big")
-                source = self.work / f"bed-{bit}.ec3"
+                source = self.work / f"bed-{bit}-{target}.ec3"
                 source.write_bytes(data)
-                scene = self.work / f"bed-{bit}-scene.wav"
+                scene = self.work / f"bed-{bit}-{target}-scene.wav"
                 self.run_cli("decode", source, "--scene", "-o", scene)
                 elements = [e for r in self.rows(scene) if r["type"] == "frame" for e in r["elements"]]
                 self.assertEqual({(e["bed_role"], e["joc_row"]) for e in elements},

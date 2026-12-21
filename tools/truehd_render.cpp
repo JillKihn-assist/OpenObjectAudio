@@ -27,7 +27,7 @@ constexpr auto usage =
 #ifdef OOA_TRUEHD_CONTAINERS
     "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
 #endif
-    "Layouts: 2.0, 5.1, 7.1, 5.1.2, 5.1.4, 7.1.2, 7.1.4, 9.1.6.\n"
+    "Layouts: 2.0, 5.1, 7.1, 5.1.2, 5.1.4, 7.1.2, 7.1.4, 7.1.6, 9.1.4, 9.1.6.\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
     "Headphones: --target binaural [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
 #endif
@@ -38,6 +38,7 @@ constexpr std::pair<std::string_view, OamdLayout> layouts[]{
     {"2.0", OamdLayout::stereo}, {"5.1", OamdLayout::surround_5_1}, {"7.1", OamdLayout::surround_7_1},
     {"5.1.2", OamdLayout::surround_5_1_2_top_side}, {"5.1.4", OamdLayout::surround_5_1_4},
     {"7.1.2", OamdLayout::surround_7_1_2_top_side}, {"7.1.4", OamdLayout::surround_7_1_4},
+    {"7.1.6", OamdLayout::surround_7_1_6}, {"9.1.4", OamdLayout::surround_9_1_4},
     {"9.1.6", OamdLayout::surround_9_1_6}};
 constexpr std::pair<std::string_view, OamdRenderProfile> profiles[]{
     {"native-room-s420-s448-v2", OamdRenderProfile::native_room_s420_s448_v2},

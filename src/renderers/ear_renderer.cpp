@@ -82,7 +82,7 @@ std::optional<detail::PsrLayout> auto_layout(const SpeakerLayout& target) {
 // channels of 9+10+3, by speaker identity. The labels of top front and top
 // rear speakers depend on the layout: System D names them U±030 and U±110,
 // System J (4+7+0, the 7.1.4 geometry) U±045 and U±135, whose ranges include
-// the ±30 and ±135 degree positions of the 7.1.4 and 9.1.6 targets.
+// the ±30 and ±135 degree positions of 7.1.4 and its extended rooms.
 struct PannerProfile {
     const char* name;
     const char* base;
@@ -100,7 +100,9 @@ std::optional<PannerLayout> panner_layout(const SpeakerLayout& target) {
         {"ooa-512-side", "0+5+0", {"U+090", "U-090"}, false},
         {"ooa-712-side", "0+7+0", {"U+090", "U-090"}, false},
         {"4+7+0", "4+7+0", {}, true},
-        // 9.1.6: 7.1.4 with front wide and top side pairs at M±060 and U±090.
+        // Extend 7.1.4 by speaker identity, even when the channel counts match.
+        {"ooa-716", "4+7+0", {"U+090", "U-090"}, true},
+        {"ooa-914", "4+7+0", {"M+060", "M-060"}, true},
         {"ooa-916", "4+7+0", {"M+060", "M-060", "U+090", "U-090"}, true},
     };
     for (const auto& profile : profiles) {

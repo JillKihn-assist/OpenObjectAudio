@@ -115,6 +115,21 @@ class TruehdCliTests(RenderCase):
                 rows = self.invoke('decode', src, '--base', '--overwrite')
                 self.check_wave(rows, 8, pcm, expected_mask=mask)
 
+    def test_fourteen_channel_wave_roles(self):
+        # Two rooms share the same PCM stride but have different intermediate pairs.
+        for target, left, pair, offset in [('7.1.6', 'Tsl', 'top_side', 10), ('9.1.4', 'Lw', 'wide', 8)]:
+            with self.subTest(target=target):
+                metadata = evolution(points(left, 'Tbr', snap=True), 0)
+                data = fourth(THREE, 0, values=(64, 96, -32), steps=(14, 14, 14), extra=metadata)
+                rows = self.invoke('render', self.source('points.thd', data), '--target', target, '--overwrite')
+                pcm = [0.] * 14
+                pcm[offset], pcm[-1] = 96 / 512, -32 / 512
+                self.check_wave(rows, 14, struct.pack('<14f', *pcm) * 40, expected_mask=0)
+                segment, = [row for row in rows if row['type'] == 'segment']
+                order = [entry['name'] for entry in segment['channel_order']]
+                self.assertEqual(order[offset:offset+2], [pair + '_left', pair + '_right'])
+                self.assertEqual(order[-1], 'top_rear_right')
+
     def test_native_rate_wave(self):
         for code, rate in ((0, 48000), (8, 44100), (1, 96000), (9, 88200), (2, 192000), (10, 176400)):
             size = 40 << (code & 7)

@@ -6,7 +6,7 @@
 
 namespace ooa::detail {
 
-// System J and the extended 9.1.6 layout use U±045 and U±135.
+// System J and its 7.1.6, 9.1.4 and 9.1.6 extensions use U±045 and U±135.
 constexpr std::string_view speaker_label(SpeakerRole role, bool system_j_tops) noexcept {
     using enum SpeakerRole;
     switch (role) {

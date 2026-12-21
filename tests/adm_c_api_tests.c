@@ -152,14 +152,19 @@ static void render_direct(const ooa_frame* frame) {
         api.renderer_destroy(render);
     }
 
-    // 7.1.4 and 9.1.6 route the common stereo pack to their front pair alone.
-    const struct { uint32_t layout, channels; } wide[] = {{OOA_7_1_4, 12}, {OOA_9_1_6, 16}};
+    // The immersive layouts route the stereo pack to their front pair alone.
+    const struct { uint32_t layout, channels; } wide[] = {
+        {OOA_7_1_4, 12}, {OOA_9_1_6, 16},
+#if OOA_ABI_MINOR >= 92
+        {OOA_7_1_6, 14}, {OOA_9_1_4, 14},
+#endif
+    };
     for (size_t i = 0; i < sizeof(wide) / sizeof(wide[0]); ++i) {
         const ooa_render_config config = {.struct_size = sizeof(config), .profile = OOA_SCENE_PROFILE,
             .sample_rate = 48000, .epoch = 11, .layout = wide[i].layout};
         ooa_renderer* render = NULL;
         const ooa_status status = api.renderer_create(&config, &render);
-        if (status == OOA_UNSUPPORTED) continue; // The named layout needs the native renderer's geometry.
+        if (status == OOA_UNSUPPORTED && api.abi_minor < 92) continue;
         CHECK(status == OOA_OK && render);
         float pcm[16][4];
         float* planes[16];

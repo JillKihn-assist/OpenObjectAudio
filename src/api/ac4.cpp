@@ -95,8 +95,13 @@ constexpr uint32_t ajoc_flags = OOA_AC4_AJOC_CORE | ajoc_objects;
 #ifdef OOA_HAVE_AC4_ASF
 using namespace ooa;
 
+// U±045 and U±135 are shared by system J and the extended rooms.
+bool system_j_heights(uint32_t layout) {
+    return layout == OOA_7_1_4 || layout == OOA_7_1_6 || layout == OOA_9_1_4 || layout == OOA_9_1_6;
+}
+
 // TS 103 190-2 tables 104 and A.29. In stereo all seven codes
-// retain L/R. The OOA 9.1.6 extension uses system H's wide pair.
+// retain L/R. The OOA 9.1.X extensions use system H's wide pair.
 bool eligible(uint32_t layout, SpeakerRole role, const ooa_ac4_zone& zone) {
     using enum SpeakerRole;
     if (role == lfe) return false;
@@ -116,7 +121,7 @@ bool eligible(uint32_t layout, SpeakerRole role, const ooa_ac4_zone& zone) {
     case OOA_ZONE_SURROUND_ONLY: return side || back;
     case OOA_AC4_ZONE_PROSCENIUM_ONLY:
         return screen || role == wide_left || role == wide_right ||
-               (front_top && (layout == OOA_7_1_4 || layout == OOA_9_1_6));
+               (front_top && system_j_heights(layout));
     default: return true;
     }
 }
@@ -404,7 +409,7 @@ ooa_status OOA_CALL ac4_anchor_gains(uint32_t layout, const ooa_ac4_object_updat
         const bool snap = zone->snap && !anchored;
         // AC-4 transmits X, Y, Z. ADM names the axes width, depth, height.
         AdmCartesianState point{2 * x - 1, 1 - 2 * p->y, z, 1, {width->x, width->z, width->y}};
-        const bool system_j = layout == OOA_7_1_4 || layout == OOA_9_1_6;
+        const bool system_j = system_j_heights(layout);
         double nearest = std::numeric_limits<double>::infinity();
         std::size_t selected = 0;
         for (std::size_t i = 0; i < target.size(); ++i) {

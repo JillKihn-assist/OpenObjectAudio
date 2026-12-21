@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 91u
+#define OOA_ABI_MINOR 92u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -157,7 +157,11 @@ enum {
     OOA_5_1_4,
     OOA_7_1_4,
     OOA_9_1_6,
-    OOA_BINAURAL
+    OOA_BINAURAL,
+    /* ABI 1.92. Fourteen channels with either top sides or front wides.
+       Supported by scene and native OAMD renderers. OAR targets are separate. */
+    OOA_7_1_6,
+    OOA_9_1_4
 };
 enum {
     OOA_FRONT_LEFT,
