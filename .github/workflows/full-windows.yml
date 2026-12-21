@@ -49,12 +49,14 @@ jobs:
             else
               tree="$RUNNER_TEMP/git-$sha"
               git init -q "$tree"
-              git -C "$tree" fetch -q --depth 1 --filter=blob:none "$repo" "$commit"
+              git -C "$tree" remote add origin "$repo"
+              git -C "$tree" fetch -q --depth 1 --filter=blob:none origin "$commit"
               if [ -n "${paths:-}" ]; then
-                git -C "$tree" sparse-checkout set --no-cone $paths
+                git -C "$tree" sparse-checkout set --no-cone '/.gitattributes' $paths
               fi
               git -C "$tree" -c core.autocrlf=false checkout -q "$commit"
-              git -C "$tree" -c core.autocrlf=false -c core.eol=lf archive --format=tar \
+              GIT_NO_LAZY_FETCH=1 git -C "$tree" -c core.autocrlf=false -c core.eol=lf archive \
+                --worktree-attributes --format=tar \
                 --prefix="$prefix" "$commit" ${paths:-} > "$materials/$sha"
               rm -rf "$tree"
             fi

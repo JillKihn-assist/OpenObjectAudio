@@ -39,7 +39,7 @@ jobs:
           mkdir -p "$materials"
           python tools/build_sdk.py materials > "$RUNNER_TEMP/materials.json"
           python - "$RUNNER_TEMP/materials.json" "$materials" <<'EOF'
-          import hashlib, json, subprocess, sys, tempfile, time, urllib.request
+          import hashlib, json, os, subprocess, sys, tempfile, time, urllib.request
           from pathlib import Path
           rows, out = json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2])
           def fetch(url):
@@ -56,15 +56,18 @@ jobs:
               git = row.get("git")
               if git:
                   with tempfile.TemporaryDirectory() as tree:
-                      run = lambda *a: subprocess.run(["git", "-C", tree, "-c", "core.autocrlf=false", *a], check=True,
-                                                      capture_output=True).stdout
+                      def run(*args, **options):
+                          return subprocess.run(["git", "-C", tree, "-c", "core.autocrlf=false", *args],
+                                                check=True, stdout=subprocess.PIPE, **options).stdout
                       run("init", "-q")
-                      run("fetch", "-q", "--depth", "1", "--filter=blob:none", git["url"], git["commit"])
+                      run("remote", "add", "origin", git["url"])
+                      run("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", git["commit"])
                       if git["paths"]:
-                          run("sparse-checkout", "set", "--no-cone", *git["paths"])
+                          run("sparse-checkout", "set", "--no-cone", "/.gitattributes", *git["paths"])
                       run("checkout", "-q", git["commit"])
-                      data = run("-c", "core.eol=lf", "archive", "--format=tar", f"--prefix={git['prefix']}",
-                                 git["commit"], *git["paths"])
+                      data = run("-c", "core.eol=lf", "archive", "--worktree-attributes", "--format=tar",
+                                 f"--prefix={git['prefix']}", git["commit"], *git["paths"],
+                                 env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
               else:
                   data = fetch(row["url"])
               if hashlib.sha256(data).hexdigest() != row["sha256"]:

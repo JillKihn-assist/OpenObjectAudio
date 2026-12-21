@@ -4,12 +4,16 @@
 
 ```sh
 git init libiamf && cd libiamf
-git fetch --depth 1 --filter=blob:none https://github.com/AOMediaCodec/libiamf.git 63cafdd9b2d7bdba08cfeec2f008718198d7362e
-git sparse-checkout set --no-cone code
+git remote add origin https://github.com/AOMediaCodec/libiamf.git
+git fetch --depth 1 --filter=blob:none origin 63cafdd9b2d7bdba08cfeec2f008718198d7362e
+git sparse-checkout set --no-cone '/.gitattributes' /code/
 git -c core.autocrlf=false checkout 63cafdd9b2d7bdba08cfeec2f008718198d7362e
-git -c core.autocrlf=false -c core.eol=lf archive --format=tar --prefix=libiamf-2.0.1/ \
+GIT_NO_LAZY_FETCH=1 git -c core.autocrlf=false -c core.eol=lf archive \
+  --worktree-attributes --format=tar --prefix=libiamf-2.0.1/ \
   63cafdd9b2d7bdba08cfeec2f008718198d7362e code > libiamf-2.0.1-code.tar
 ```
+
+`--worktree-attributes` 从稀疏工作区读取属性，归档阶段无需拉取测试向量。生成的 tar 应与 [pinned.json](pinned.json) 的 `archive_sha256` 一致。
 
 配方需要 CMake 3.28+ 与 C11 编译器，以及 [OAR 配方](../oar/README.md)安装的前缀。libiamf 自身的 CMake 会下载编码库并构建其 OAR 子模块；本配方不使用它，而是应用固定补丁 [observer.patch](observer.patch)（为所选 mix presentation 增加渲染前观察回调，见[适配器](../../docs/formats/iamf-oar.md#适配器)）、[flac-bounds.patch](flac-bounds.patch)（FLAC 封装的读取与帧不越出其缓冲，见 [FLAC](../../docs/formats/iamf-oar.md#flac)）、[pending-frames.patch](pending-frames.patch)（时间单元尚未收齐时，销毁元素重构器会释放已接收的子流帧）、[scalable-layers.patch](scalable-layers.patch)（按布局分量选择可伸缩声道层，按所选层应用 output gain 与 recon gain，见[可伸缩声道元素](../../docs/formats/iamf-oar.md#可伸缩声道元素)）与 [aac-ffmpeg.patch](aac-ffmpeg.patch)（AAC-LC 由 FFmpeg 解码，输出采样率补齐 7350 与 12000 Hz，见 [AAC](../../docs/formats/iamf-oar.md#aac)），SHA-256 记在 `pinned.json` 的 `patches_sha256`，再把 `code/src` 与 wav 写出器编译为静态库 `iamf`，链接时与 OAR 前缀中的同一份 liboar 配合。配置时核对 OAR 前缀的提交与 libiamf 2.0.1 的子模块提交一致。
 
