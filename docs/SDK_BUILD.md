@@ -101,6 +101,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 | 1.86 | `mpegh_fd_hoa_variable` | `OOA_CAP_MPEGH_FD_HOA_VARIABLE` | [逐帧分配额外环境分量](formats/mpegh-main.md#可变环境分配)，使用 HOA 与 HOA_HIGHER |
 | 1.87 | `mpegh_fd_hoa_vectors` | `OOA_CAP_MPEGH_FD_HOA_VECTORS` | [直传标量向量](formats/mpegh-main.md#标量量化向量)和无固定槽配置，使用 HOA、HOA_HIGHER 与 HOA_VECTORS |
 | 1.89 | `mpegh_fd_hoa_huffman` | `OOA_CAP_MPEGH_FD_HOA_HUFFMAN` | [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)，沿用向量模式，需本地码表 |
+| 1.90 | `mpegh_fd_hoa_codebook` | `OOA_CAP_MPEGH_FD_HOA_CODEBOOK` | [码本量化向量](formats/mpegh-main.md#码本量化向量)，沿用向量模式，需本地 ROM，码本 0 另需方向表 |
 
 宿主查询上表各项时将 `ooa_capability_query.required_flags` 设为零。创建时，`ooa_mpegh_config.required_flags = 0` 保持立体声行为。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 
@@ -110,7 +111,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 对象模式下，`ooa_mpegh_block` 的容量须覆盖 ABI 1.71 的 `object_updates`。交错 PCM 的前 `channels - object_count` 路为声床，随后是各对象的干声。OAM 更新中的 `signal_index` 从零开始索引这组 PCM。要得到目标扬声器的混音，需另行渲染。详见 [MPEG-H 的 C 接口](HOST_API.md#mpeg-h-的-c-接口)。
 
-需要验证方向型 HOA 时，按[节点表说明](../third_party/mpegh-hoa/README.md)将原始文件放在源码树外，直接配置 CMake 并指定 `-DOOA_MPEGH_HOA_NODES=/path/to/900.txt`。验证 Huffman 标量向量时按[码表说明](../third_party/mpegh-hoa/README.md#标量向量-huffman-码表)指定 `-DOOA_MPEGH_HOA_HUFFMAN=/path/to/impeghd_hoa_rom.c`。两项独立配置，构建时校验来源摘要和表内容，运行时读取编译进库的表。常规 `build_sdk.py` 清空两个选项。打包工具拒绝含任一本地表的候选库。
+需要验证方向型 HOA 时，按[节点表说明](../third_party/mpegh-hoa/README.md)将原始文件放在源码树外，直接配置 CMake 并指定 `-DOOA_MPEGH_HOA_NODES=/path/to/900.txt`。验证 Huffman 标量向量时按[码表说明](../third_party/mpegh-hoa/README.md#标量向量-huffman-码表)指定 `-DOOA_MPEGH_HOA_HUFFMAN=/path/to/impeghd_hoa_rom.c`。验证[向量码本](../third_party/mpegh-hoa/README.md#向量码本)时指定 `-DOOA_MPEGH_HOA_CODEBOOK=/path/to/impeghd_hoa_rom.c`。三项独立配置，构建时校验来源摘要和表内容，运行时读取编译进库的表。常规 `build_sdk.py` 清空三个选项。打包工具拒绝含任一本地表的候选库。
 
 ### AC-4 ASF
 
@@ -148,6 +149,8 @@ ABI 1.86 起，`--with-ac4-asf` 提供 [`ac4_playback`](HOST_API.md#ac-4-多节�
 ABI 1.88 起，`--with-ac4-asf` 增加 `ac4_grouped_channels`。C 宿主查询 `OOA_CAP_AC4_GROUPED_CHANNELS`，在声道输出模式上追加 `OOA_AC4_GROUPED_CHANNELS`，即可接收[版本 2 单组声道节目](formats/ac4.md#part-2-声道组)。分片输入另需 `OOA_AC4_HFR`。
 
 ABI 1.89 起，`--with-ac4-asf` 提供 `ac4_embedded`。使用[内嵌呈现](formats/ac4.md#内嵌呈现)时同时查询相应输出模式。A-JOC 对象重构仍需 A-JOC 构建。
+
+ABI 1.90 起，`--with-ac4-asf` 提供 `ac4_oamd_width` 和 [AC-4 对象增益计算](formats/ac4-scene.md#对象宽度)。Python 的 `render_objects` 还需要可用的场景渲染器。
 
 ABI 1.85 起，`--with-ac4-asf` 同时提供 `ac4_presentation`。可用 [C 读取器](HOST_API.md#ac-4-呈现选择)、[Python](PYTHON.md#ac-4-呈现选择)或码流工具按 ID 或序号提取一条本地节目。选择 A-JOC 自适应下混或重构对象仍需 `--with-ac4-ajoc`。
 

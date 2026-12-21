@@ -47,6 +47,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 - 提供 `OOA_DTS_TEST_FIXTURE` 且 `OOA_EXPECTED_FEATURES` 包含 `dts_uhd_objects` 时，`ooa.installed_dts_xll` 经安装的 C 接口读取独立 XLL。覆盖逐帧静音、淡入、跨包及预卷后的 PCM 和错误诊断。
 - `-DOOA_EXPECT_DTS_LBR=ON` 让 `ooa.installed_dts_express` 用安装的 C11 头文件和库验证 ABI 1.24 的节目选择。用自写立体声与 5.1 逐样本核对分块读取、快照和预卷。`OFF` 验证能力查询与创建结果。
 - `-DOOA_EXPECT_DTS_ACE=ON` 或 `OFF` 让 `ooa.installed_dts_ace` 用安装的 ABI 1.23 头文件与库校验原生 ACE 的能力查询和读取器配置。此项独立于 DTS Core、DCA 与测试素材生成器。
+- ABI 1.90 起，`ac4_oamd_width` 验证[对象宽度、分区、切换和重置](../ac4_width.py)。常规 SDK 使用[码本测试](../mpegh_codebook.py)核对缺表诊断与恢复。
 - ABI 1.89 起，`ac4_embedded` 验证[内嵌节目](../ac4_embedded.py)的 PCM、对象绑定、分片、配置与随机进入。常规 SDK 的 `mpegh_fd_hoa_huffman` 关闭。
 - ABI 1.88 起，ASF 构建增加 `ac4_grouped_channels`，运行 [Part 2 声道组](../ac4_grouped_channels.py)的 PCM、分片、呈现选择和混合切换测试。
 - ABI 1.86 起，ASF 构建增加 `ac4_playback`，运行[独立节目时钟、预读和切换](../ac4_playback.py)。MPEG-H FD 构建增加 `mpegh_fd_hoa_variable`，运行[不依赖方向表的额外 ACN 分配](../mpegh_hoa.py)。
