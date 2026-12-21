@@ -140,9 +140,18 @@ protected:
         : input_(input), interval_(interval), limit_(max_checkpoints), rate_(config.sample_rate) {
         if (!interval || !max_checkpoints || config.profile != OOA_SCENE_PROFILE)
             throw std::invalid_argument("expected a scene target and positive checkpoint settings");
+        if (input.struct_size < offsetof(ooa_dts_config, source_byte_offset) + sizeof(input.source_byte_offset) ||
+            input.input_mode != OOA_ACCESS_UNIT)
+            throw std::invalid_argument("expected DTS access units and reader origins");
         unsigned minor = 10;
         if constexpr (!Hd) {
-            if (input.required_flags & OOA_DTS_UHD_ADJUSTMENTS) minor = 36;
+            if (input.presentation == OOA_DTS_NATIVE_ACE_V1) {
+                minor = input.required_flags & OOA_DTS_UHD_BED_MASK_ORDER ? 67 : 23;
+                if (rate_ != 48000 && (rate_ != 44100 || config.layout == OOA_BINAURAL))
+                    throw std::invalid_argument("expected 44.1 or 48 kHz ACE, 48 kHz for binaural");
+            } else if (input.presentation != OOA_DTS_UHD_OBJECTS) {
+                throw std::invalid_argument("expected DTS-UHD objects or native ACE");
+            } else if (input.required_flags & OOA_DTS_UHD_ADJUSTMENTS) minor = 36;
             else if (input.required_flags & OOA_DTS_UHD_BED_MASK_ORDER) minor = 31;
             else if (input.required_flags & (OOA_DTS_UHD_NEW_POINT_DEFAULTS | OOA_DTS_UHD_NEW_POINT_START)) minor = 29;
             else if (input.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) minor = 28;
@@ -165,9 +174,6 @@ protected:
         const bool channel_bed = core || es || x96 || hra || express || xll || ma || heights || mix;
         const bool native_objects = Hd && input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1;
         if constexpr (Hd) {
-            if (input.struct_size < offsetof(ooa_dts_config, source_byte_offset) + sizeof(input.source_byte_offset) ||
-                input.input_mode != OOA_ACCESS_UNIT)
-                throw std::invalid_argument("expected DTS-HD access units and reader origins");
             if (channel_bed) {
                 if (core || es) {
                     minor = dual ? 41 : es ? 19 : 18;
@@ -217,10 +223,12 @@ protected:
                 throw std::invalid_argument("standalone XLL seek requires decoder snapshots");
             if (!channel_bed && (!native_objects || !native_clone_supported(OOA_DTS_NATIVE_CORE)))
                 history_.emplace();
+        } else if (input.presentation == OOA_DTS_NATIVE_ACE_V1 && !native_clone_supported(OOA_DTS_NATIVE_ACE)) {
+            throw std::invalid_argument("ACE seek requires decoder snapshots");
         }
         input_.epoch = config.epoch;
         live_.reader = create(input_);
-        if constexpr (!Hd) input_ = {}; // UHD restores by cloning, so no borrowed span survives creation.
+        if constexpr (!Hd) input_.uhd_adjustments = {}; // No borrowed span survives creation.
         config.required_flags |= OOA_SCENE_CLONEABLE;
         ooa_renderer* renderer{};
         check(api_.renderer_create(&config, &renderer));
@@ -241,12 +249,12 @@ protected:
 
 public:
     using Cost = std::conditional_t<Hd, DtsHdSeekCost, DtsUhdSeekCost>;
-    // Metadata including object and presentation rows lives until the next successful
-    // append or destruction of the index. Range reads leave it intact.
+    // Owned rows describe the last delivered AU, including delivery by finish().
+    // Range reads and lookahead without output leave them intact.
     [[nodiscard]] const ooa_dts_info& last_uhd_info() const noexcept requires (!Hd) { return last_uhd_; }
 
     // Counts describe delivered PCM. A physical AU enters the index
-    // immediately, even while a Core group or mix lookahead is pending.
+    // immediately, even while a Core group, mix or ACE lookahead is pending.
     struct PacketInfo { std::uint32_t sample_count, signal_count; };
 
     // Prime a cloneable reader before its first indexed AU. As with
@@ -257,7 +265,8 @@ public:
         if (!packets_.empty()) throw std::logic_error("DTS preroll must precede append");
         if (history_) throw std::logic_error("DTS preroll requires a cloneable reader");
         if constexpr (!Hd) {
-            if (api_.abi_minor < 39) throw std::logic_error("DTS-UHD preroll requires ABI 1.39");
+            if (input_.presentation == OOA_DTS_UHD_OBJECTS && api_.abi_minor < 39)
+                throw std::logic_error("DTS-UHD object preroll requires ABI 1.39");
         }
         if (packet.empty() || packet.size() > UINT32_MAX)
             throw std::invalid_argument("invalid DTS preroll access unit");
@@ -283,8 +292,8 @@ public:
         if (points_.empty() || (limit_ > 1 && frames_ - points_.back().frame >= interval_)) save();
         ooa_frame_info decoded{};
         ooa_render_result result{};
+        ooa_dts_info info{};
         try {
-            ooa_dts_info info{};
             const bool inspect = !Hd || history_ || !std::is_same_v<std::remove_cvref_t<Check>, std::nullptr_t>;
             result = process(live_, offset, packet, scratch_, decoded, inspect ? &info : nullptr, validate);
             Packet entry{offset, static_cast<std::uint32_t>(packet.size())};
@@ -295,15 +304,11 @@ public:
                 entry.residual = (info.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL) != 0;
             }
             packets_.push_back(entry);
-            if constexpr (!Hd) {
-                std::swap(last_rows_, scratch_.rows);
-                last_uhd_ = info;
-            }
         } catch (...) {
             live_ = {};
             throw;
         }
-        return record(decoded, result, visit);
+        return record(decoded, result, info, visit);
     }
 
     PacketInfo append(std::uint64_t offset, std::span<const std::uint8_t> packet) {
@@ -313,8 +318,8 @@ public:
     template<class Visit, class Check = std::nullptr_t> void finish(Visit&& visit, Check&& validate = nullptr) {
         require_live();
         auto worker = std::move(live_);
-        finish_decoder(worker, scratch_, [&](const auto& decoded, const auto& result) {
-            record(decoded, result, visit);
+        finish_decoder(worker, scratch_, [&](const auto& decoded, const auto& result, const auto& info) {
+            record(decoded, result, info, visit);
         }, validate);
         auto result = drain_renderer(worker, scratch_);
         finished_ = true;
@@ -368,7 +373,7 @@ public:
             ooa_frame_info decoded{};
             deliver(process(worker, packets_[i].offset, load(i), scratch, decoded));
         }
-        if (count) finish_decoder(worker, scratch, [&](const auto&, const auto& result) { deliver(result); });
+        if (count) finish_decoder(worker, scratch, [&](const auto&, const auto& result, const auto&) { deliver(result); });
         if (count) deliver(drain_renderer(worker, scratch));
         if (count) throw std::runtime_error(Hd ? "short DTS-HD replay" : "short DTS-UHD replay");
         return cost;
@@ -501,8 +506,13 @@ private:
     }
 
     template<class Visit>
-    PacketInfo record(const ooa_frame_info& decoded, const ooa_render_result& result, Visit& visit) {
+    PacketInfo record(const ooa_frame_info& decoded, const ooa_render_result& result, const ooa_dts_info& info,
+                      Visit& visit) {
         if (!decoded.sample_count) return {};
+        if constexpr (!Hd) {
+            std::swap(last_rows_, scratch_.rows);
+            last_uhd_ = info;
+        }
         frames_ += decoded.sample_count;
         delay_ = result.delay_samples;
         visit(result, std::span<const float>(scratch_.pcm), 0u, result.output_frames);
@@ -517,9 +527,10 @@ private:
         std::uint32_t used{};
         const auto status = api_.dts_push(worker.reader.get(), packet.data(),
                                            static_cast<std::uint32_t>(packet.size()), &used, &raw);
-        if constexpr (Hd) {
-            if (status == OOA_NEED_INPUT && used == packet.size() && !history_) return {};
-        }
+        // An ACE checkpoint after AU i holds i's samples pending the next AU.
+        // Its packet cursor can be one AU ahead of the rendered clock.
+        if (status == OOA_NEED_INPUT && used == packet.size() && !history_ &&
+            (Hd || input_.presentation == OOA_DTS_NATIVE_ACE_V1)) return {};
         check_packet(status, worker.reader, offset);
         return render(worker, raw, scratch, decoded, info, validate);
     }
@@ -547,7 +558,7 @@ private:
         return result;
     }
 
-    // A delayed mix still owns PCM at EOF. Feed it through the same
+    // A delayed mix or ACE reader still owns PCM at EOF. Feed it through the same
     // renderer before draining any binaural filter tail.
     template<class Visit, class Check = std::nullptr_t>
     void finish_decoder(Worker& worker, Scratch& scratch, Visit&& deliver, Check&& validate = nullptr) const {
@@ -558,9 +569,9 @@ private:
             check_packet(status, worker.reader);
             ooa_frame_info decoded{};
             ooa_dts_info info{};
-            constexpr bool inspect = !std::is_same_v<std::remove_cvref_t<Check>, std::nullptr_t>;
+            constexpr bool inspect = !Hd || !std::is_same_v<std::remove_cvref_t<Check>, std::nullptr_t>;
             const auto result = render(worker, raw, scratch, decoded, inspect ? &info : nullptr, validate);
-            deliver(decoded, result);
+            deliver(decoded, result, info);
         }
     }
 
@@ -583,6 +594,12 @@ private:
 // 1.39, preroll can retain XLL and object history before frame zero.
 class DtsUhdSeekIndex : public detail::DtsSeekIndex<false> {
 public:
+    // For an ACE mix, select OOA_DTS_NATIVE_ACE_V1 with OOA_ACCESS_UNIT.
+    // The reader supplies the origins and binding. The renderer sets the epoch.
+    DtsUhdSeekIndex(ooa_render_config config, const ooa_dts_config& reader,
+                    std::uint64_t interval = 24000, std::size_t max_checkpoints = 128)
+        : DtsSeekIndex(config, reader, interval, max_checkpoints) {}
+
     explicit DtsUhdSeekIndex(ooa_render_config config, std::uint64_t interval = 24000,
                              std::size_t max_checkpoints = 128, std::span<const std::uint8_t> object_ids = {},
                              std::uint32_t source_index = 0, std::uint32_t scale = 0,

@@ -143,6 +143,25 @@ ooa_streams decode dts-ace surround.dtsx mapped.f32le --ace-source-order LFE,FC,
 - `frame_ready` 交付一帧，按 `consumed_bytes` 前移。只有这个状态消费输入。
 - 最终输入设置 `at_end=true`。空输入返回 `end`，残缺帧返回 `error`。流结束、解析错误或主动 `reset()` 后需从同步帧开始。
 
+## 按区间读取
+
+启用 ACE 解码和场景渲染后，C++20 宿主可为完整绑定的混音建立[随机访问索引](../HOST_API.md#dts-uhd-随机访问)。1.80 的索引头文件使用 ABI 1.23 起的读取器快照和可复制的渲染器，按[声道顺序](#声道顺序)设置来源。完整混音对象增益要求 ABI 1.66，带 REM 时还需 ABI 1.67 及已知的[矩阵行序](#渲染例外矩阵)。
+
+```cpp
+ooa_dts_config reader{};
+reader.struct_size = sizeof(reader);
+reader.presentation = OOA_DTS_NATIVE_ACE_V1;
+reader.input_mode = OOA_ACCESS_UNIT;
+ooa::DtsUhdSeekIndex index(render_config, reader, 24000, 128);
+for (const auto& au : track) index.append(au.file_offset, au.bytes);
+index.finish();
+index.read(start, count, epoch, read_at, visit);
+```
+
+[窗重叠](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=205)与[低频插值](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=219)需要下一帧。首个正式 AU 的 `append` 返回零计数，后续每次交付前一个 AU 的 1,024 个样本。可读前缀按实际交付量计算。最后一个 AU 在 `finish` 交付。容器校验回调应同时传给 `append` 和 `finish`，按 `frame.access_unit` 查找对应包。`last_uhd_info()` 保留最近交付的元数据。
+
+检查点记录输出位置。除原点外，快照已包含该位置待交付的 AU，`read_at` 从后继包复读。宿主按回调收到的文件偏移提供完整包。`preroll` 只预热解码器，正式区间从第一包的 PCM 起点计数。[C++ 宿主测试](../../tests/dts_uhd_seek_host.cpp)核对跨同步帧的静音与恢复、末帧响度更新、单包排空和校验失败后的可读前缀。
+
 ## 离线验证
 
 [`ooa.dts_uhd`](../../tests/dts_uhd_tests.cpp) 使用自写 FTOC 和占位载荷，覆盖四档变长码、时间码、逐字节截断、CRC 损坏、嵌入同步字、跨帧继承与重置。

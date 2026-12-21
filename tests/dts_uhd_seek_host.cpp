@@ -311,6 +311,134 @@ void check_pbr_seek(const std::filesystem::path& dir, ooa_render_config config, 
 }
 #endif
 
+#if OOA_ABI_MINOR >= 80
+void check_ace_seek(ooa_render_config config, unsigned origin) {
+    // Stereo pulses from dts_ace.static_frames(gains=(0,54)). Two sync
+    // headers carry different loudness, gain and size, with the same audio.
+    static constexpr std::uint8_t muted[]{
+        0x40, 0x41, 0x1b, 0xf2, 0x2a, 0x18, 0x06, 0x20, 0x68, 0x19, 0x96, 0x01,
+        0x5c, 0xca, 0x80, 0x38, 0x00, 0xd8, 0x84, 0x30, 0x8a, 0xb5, 0xff, 0xff,
+        0xff, 0xfc, 0x78, 0x2b, 0x0a, 0xa5};
+    static constexpr std::uint8_t prediction[]{
+        0x71, 0xc4, 0x42, 0xe8, 0x14, 0x0b, 0x04, 0x28, 0x89, 0x3f, 0xff, 0xff,
+        0xff, 0xe3, 0xa8, 0x00, 0x79};
+    static constexpr std::uint8_t audible[]{
+        0x40, 0x41, 0x1b, 0xf2, 0x2a, 0x18, 0x0d, 0x20, 0x68, 0xe9, 0x67, 0x01,
+        0x69, 0x7e, 0xb3, 0x6a, 0x2d, 0x8a, 0x7f, 0x0e, 0xb0, 0x00, 0x7d, 0x80,
+        0xd8, 0x84, 0x30, 0x8a, 0xb5, 0xff, 0xff, 0xff, 0xfc, 0x78, 0x2b, 0x0a, 0xa5};
+    const std::array<Bytes, 6> packets{muted, prediction, audible, prediction, muted, audible};
+    constexpr std::array loudness{-24., -24., -20.5, -20.5, -24., -20.5};
+    constexpr unsigned samples = 1024;
+    if (config.layout != OOA_BINAURAL) config.layout = OOA_STEREO;
+    config.decorrelation = 0;
+    ooa_dts_config input{};
+    input.struct_size = sizeof(input);
+    input.presentation = OOA_DTS_NATIVE_ACE_V1;
+    input.input_mode = OOA_ACCESS_UNIT;
+    input.start_sample = -31;
+    input.source_byte_offset = UINT64_C(0x300000033);
+    ooa::DtsUhdSeekIndex index(config, input, samples, 3);
+
+    std::vector<float> sequential;
+    auto byte = input.source_byte_offset;
+    unsigned next = origin;
+    const auto verify = [&](const ooa_frame_info& frame, const ooa_dts_info& info) {
+        require(frame.epoch == config.epoch && frame.scene_bound && frame.access_unit == next - origin);
+        require(frame.source_byte_offset == byte && frame.start_sample == input.start_sample + (next - origin) * samples);
+        require(info.profile == OOA_DTS_UHD_ACE && info.access_unit_bytes == packets.at(next).size());
+        byte += info.access_unit_bytes;
+        ++next;
+    };
+    const auto collect = [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned count) {
+        require(r.epoch == config.epoch && first == 0 && count == r.output_frames && pcm.size() == 2 * count);
+        require(r.start_sample == input.start_sample + static_cast<std::int64_t>(sequential.size() / 2));
+        if (!r.filter_tail) {
+            const auto& rows = index.last_uhd_info().uhd_static_metadata;
+            require(rows.count == 1 && rows.stride == sizeof(ooa_dts_uhd_static_metadata));
+            const auto& row = *static_cast<const ooa_dts_uhd_static_metadata*>(rows.data);
+            require(row.measurements[0].integrated_loudness == loudness.at(next - 1));
+            if (config.layout == OOA_STEREO)
+                require(std::ranges::any_of(pcm, [](float v) { return v != 0; }) == (loudness[next - 1] > -24));
+        }
+        sequential.insert(sequential.end(), pcm.begin(), pcm.end());
+    };
+    auto epoch = config.epoch;
+    const auto replay = [&](unsigned start, unsigned count) {
+        const auto point = index.checkpoint_frame(start);
+        // Non-origin checkpoints own the unfinished AU. Resume at its successor.
+        auto packet = origin + point / samples + (point != 0);
+        auto cursor = start + index.delay_samples();
+        const auto* before = index.last_uhd_info().uhd_static_metadata.data;
+        std::uint64_t bytes = 0;
+        ++epoch;
+        const auto cost = index.read(start, count, epoch, [&](std::uint64_t at, std::span<std::uint8_t> dst) {
+            require(at == offset(packet) && dst.size() == packets.at(packet).size());
+            std::ranges::copy(packets.at(packet++), dst.begin());
+            bytes += dst.size();
+        }, [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned take) {
+            require(r.epoch == epoch && r.start_sample + first == input.start_sample + cursor);
+            const auto slice = pcm.subspan(2 * first, 2 * take);
+            require(std::ranges::equal(slice, Audio(sequential).subspan(2 * cursor, 2 * take)));
+            cursor += take;
+        });
+        require(cursor == start + count + index.delay_samples());
+        require(cost.bytes_read == bytes && cost.preroll_frames == start - point);
+        require(before == index.last_uhd_info().uhd_static_metadata.data);
+    };
+
+    for (unsigned i = 0; i < origin; ++i) index.preroll(offset(i), packets[i]);
+    for (unsigned i = origin; i < packets.size(); ++i) {
+        const auto out = index.append(offset(i), packets[i], collect, verify);
+        require(next == i && index.decoded_frames() == (i - origin) * samples && index.checkpoints() <= 3);
+        if (i == origin) {
+            require(!out.sample_count && !out.signal_count && !index.last_uhd_info().access_unit_bytes);
+        } else {
+            require(out.sample_count == samples && out.signal_count == 2);
+        }
+        if (i == origin + 3) {
+            require(index.checkpoint_frame(samples) == samples);
+            replay(2 * samples - 3, 9); // Cross a sync boundary while indexing.
+        }
+    }
+    index.finish(collect, verify);
+    require(next == packets.size() && index.frames() == (packets.size() - origin) * samples);
+    require(index.last_uhd_info().access_unit_bytes == sizeof(audible));
+    replay(static_cast<unsigned>(index.frames()) - 1, 1);
+    replay(0, static_cast<unsigned>(index.frames()));
+
+    if (origin || config.layout != OOA_STEREO) return;
+    ooa::DtsUhdSeekIndex single(config, input);
+    single.append(offset(0), audible);
+    single.finish(); // No visitor or container validation.
+    const auto& tail = single.last_uhd_info();
+    require(single.frames() == samples && tail.access_unit_bytes == sizeof(audible));
+    const auto* row = static_cast<const ooa_dts_uhd_static_metadata*>(tail.uhd_static_metadata.data);
+    require(tail.uhd_static_metadata.count == 1 && row && row->measurements[0].integrated_loudness == -20.5);
+
+    // Rejecting a container mismatch on the final AU preserves the committed prefix.
+    ooa::DtsUhdSeekIndex prefix(config, input);
+    prefix.append(offset(0), audible);
+    prefix.append(offset(1), muted);
+    const auto* before = prefix.last_uhd_info().uhd_static_metadata.data;
+    try {
+        prefix.finish([](const auto&...) {}, [](const auto&, const auto&) { throw std::invalid_argument("rejected"); });
+        require(false);
+    } catch (const std::invalid_argument&) {}
+    require(prefix.frames() == samples && prefix.last_uhd_info().uhd_static_metadata.data == before);
+    const std::array<Bytes, 2> pair{audible, muted};
+    unsigned delivered = 0;
+    prefix.read(0, samples, ++epoch, [&](std::uint64_t at, std::span<std::uint8_t> dst) {
+        const auto src = pair[at == offset(0) ? 0 : 1];
+        require(dst.size() == src.size());
+        std::ranges::copy(src, dst.begin());
+    }, [&](const auto&, Audio pcm, unsigned, unsigned take) {
+        require(std::ranges::any_of(pcm, [](float v) { return v != 0; }));
+        delivered += take;
+    });
+    require(delivered == samples);
+}
+#endif
+
 // A D4 fixture with inherited ExSS fields in AU 1 and a Core residual in AU 2.
 // Physical offsets are sparse, the reader clock and elementary byte origin are not.
 void exercise_hd(const std::filesystem::path& dir, ooa_render_config config) {
@@ -420,6 +548,12 @@ int main(int argc, char** argv) try {
         require(api.query_capability(&query, &info) == OOA_OK);
         return info.supported;
     };
+#if OOA_ABI_MINOR >= 80
+    const bool ace = api.abi_minor >= 66 && supports(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE | OOA_SCENE_CLONEABLE);
+    if (ace) {
+        for (unsigned origin : {0u, 1u, 5u}) check_ace_seek(config, origin);
+    }
+#endif
     const bool hd = supports(OOA_CAP_DTS_DECODE, OOA_DTS_HD_EXPANDED_SOURCES);
     if (hd && (supports(OOA_CAP_TRUEHD_RENDER) || supports(OOA_CAP_OAMD_RENDER))) {
         config.layout = OOA_7_1_4;
@@ -432,6 +566,9 @@ int main(int argc, char** argv) try {
         config.binaural_block_samples = 192; // A checkpoint splits a filter block.
         config.binaural_filters = "oar-direct";
         exercise(pair, config);
+#if OOA_ABI_MINOR >= 80
+        if (ace) check_ace_seek(config, 0);
+#endif
         if (hd) exercise_hd(argv[1], config);
     }
     return 0;
