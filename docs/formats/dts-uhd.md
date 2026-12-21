@@ -4,7 +4,7 @@
 
 ## 码流工具
 
-`ooa_streams inspect dts-uhd INPUT` 检查帧目录（FTOC）和时钟，按声明长度跳过元数据及音频。此命令可在默认构建中使用。实验性 [IEC 61937 多突发封装](../TRANSPORT_API.md#dts-uhd-多突发)也可直接读取完整混音及 MP4 的 `dtsx` 轨。
+`ooa_streams inspect dts-uhd INPUT` 检查帧目录（FTOC）和时钟，按声明长度跳过元数据及音频。此命令可在默认构建中使用。实验性 [IEC 61937 多突发封装](../TRANSPORT_API.md#dts-uhd-多突发)也可直接读取完整混音及 MP4 的 `dtsx`、`dtsy` 轨。
 
 [SDK 配方](../SDK_BUILD.md#dts-uhd-ace)的 `--config core --with-dts-ace` 启用实验性 ACE 解码。也可通过 CMake 单独构建，提供[第 10 章数值表](../../third_party/etsi/README.md#ts-103-491-的-ace-解码表)和双精度 KISS FFT。独立解码只依赖这两项和 OOA 自身模块。[C ABI 1.23](../HOST_API.md#dts-uhd-ace-声道混合) 和 [Python](../PYTHON.md#dts-uhd-ace-声道混音) 使用相同的原生解码器，容器选轨由宿主负责。
 
@@ -18,7 +18,7 @@ ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 
 `inspect dts-ace` 在 FTOC 之后继续核对元数据、流组成、带宽、各段长度和填充。同步帧列出布局。预测帧继承最近的配置。频谱、低频和时域信号由 `decode` 检查和恢复。输入须从同步帧开始。解码错误会报告当前 AU 的字节偏移，撤销本次创建的文件。
 
-普通 MP4 和分片 MP4 用 `--coded-stream N` 选择从零开始的文件轨道序号，计入视频及其他音轨。[原生索引](../../src/dts/uhd_mp4.cpp)核对 `dtsx`、`udts`、本地媒体范围与连续解码时间。接受单呈现、表示类型 0、48 kHz 和每样本 1,024 个采样点。呈现数按附录 B 的编码值加一解释。每个 MP4 样本应恰好包含一个 AU，样本表或分片标志应与同步字一致。每个同步帧的声道掩码按角色和仰角核对。检查结果中 `offset` 按选定轨道的裸流字节计，`source_byte` 为文件内的样本起点。输出保留全部编码样本，含编辑列表以外的预卷。
+普通 MP4 和分片 MP4 用 `--coded-stream N` 选择从零开始的文件轨道序号，计入视频及其他音轨。[原生索引](../../src/dts/uhd_mp4.cpp)核对样本条目、`udts`、本地媒体范围与连续解码时间。接受单呈现主流、表示类型 0、一个类型 1 的 ACE 音频块和每样本 1,024 个采样点。Profile 2 的 `dtsx` 限 48 kHz，Profile 3 的 `dtsy` 支持 44.1 和 48 kHz。呈现数按附录 B 的编码值加一解释。每个 MP4 样本应恰好包含一个 AU，样本表或分片标志应与同步字一致。每个同步帧的声道掩码按角色和仰角核对。检查结果中 `offset` 按选定轨道的裸流字节计，`source_byte` 为文件内的样本起点。输出保留全部编码样本，含编辑列表以外的预卷。
 
 `decode` 生成小端交织 float32 PCM，摘要标记为 `native_ace_experimental`。每 AU 交付每声道 1,024 个样本。下一帧为前一帧提供窗重叠与低频插值所需的样本，首帧只建立历史，末帧按相同窗长零延拓后交付一次。`--preroll N` 解码并丢弃前 N 个 AU 的输出，保留滤波和预测历史。时间按编码流计，容器裁剪与编辑另行处理。全频输出按 2⁻¹⁵ 换算，低频按其量化步长还原。样本保留浮点峰值，绝对电平仍待独立参考验证。
 
@@ -36,7 +36,7 @@ ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 
 ## 文件检查和渲染
 
-启用 ACE 解码的完整 CLI 按裸流首个同步 FTOC 或 MP4 中选定音轨的配置区分 ACE 与 XLL。裸流支持 44.1、48 kHz。普通和分片 MP4 的 `dtsx` 轨限上文的单呈现 48 kHz 组合，要求 ABI 1.81。用 `ooa capabilities` 核对 `dts_native_ace` 和 `dts_native_ace_channel_mask`。渲染还需 `scene_render`。
+启用 ACE 的完整 CLI 支持 44.1、48 kHz 裸流。普通和分片 MP4 的完整混音解码要求 ABI 1.81。按 [TS 103 491 §6.4.6.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=54)，`dtsy` 的声道声明相同时，索引读取首个同步 FTOC 并核对 CRC，用混音标志区分完整混音和 XLL 通用混合。后续解码继续验证音频块类型。用 `ooa capabilities` 核对 `dts_native_ace` 和 `dts_native_ace_channel_mask`。渲染还需 `scene_render`。
 
 ```sh
 ooa tracks movie.mp4
@@ -45,7 +45,7 @@ ooa render movie.mp4 --stream 1 --target 2.0 --output stereo.wav
 ooa render mix.dtsx --target 2.0 --ranges cuts.tsv --output cuts.wav
 ```
 
-`--stream` 按文件中的轨道次序从零计数，包含其他类型的轨道。混合文件可用 `--dts-native-ace` 指定 ACE，或用 `--dts-uhd` 指定 XLL。目标响度和动态范围选项由两条路径共用。`tracks` 只试解首个 AU，`codec_supported` 报告解码结果，`scene_bound` 报告声道绑定。用 `inspect` 核对后续 AU 的采样率、角色、增益和偏移。
+`--stream` 按文件中的轨道次序从零计数，包含其他类型的轨道。混合文件可用 `--dts-native-ace` 指定 ACE，或用 `--dts-uhd` 指定 XLL。目标响度和动态范围选项由两条路径共用。`tracks` 只试解首个 AU，`codec_supported` 报告解码结果，`scene_bound` 报告声道绑定。用 `inspect` 核对后续 AU 的采样率、角色、增益和偏移。空轨保留在目录中，选轨时跳过。若多个候选轨的目录和 FTOC 均有效，须指定 `--stream`，即使某一轨的音频载荷随后试解失败。
 
 每帧的 `ace_binding`、`ace_coded_roles` 与 `ace_declared_speakers` 分别表示绑定状态、编码顺序和掩码声明。状态为 `partial` 时只能检查。若已知编码顺序，可用 `--dts-ace-order` 提交完整角色列表。例如下列 5.1 输入先编码低频与中置，再编码环绕对和前置对。
 
@@ -116,7 +116,7 @@ OOA 核对低频数与全频波形总数，每条立体声流须能分配到一�
 
 [C 接口](../HOST_API.md#dts-uhd-ace-声道混合)使用 `ace.source_roles` 提交同一顺序。缺少完整绑定时，`OOA_DTS_ACE_PARTIAL` 只交付编码平面，`coded_known_mask` 标识已知角色，`scene_bound` 为零。同步帧改变流分组时应分段解码。`dts_reset` 保留现有外部顺序，更新顺序需新建读取器。
 
-后中置高度 `TBC` 位于方位 180°、仰角 45°。下层前方 `BFC`、`BFL`、`BFR` 的方位依次为 0°、+45°、−45°，仰角均为 −30°。这四个角色按[表 B-5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=253)映射到 MP4 中各自的扬声器位。声明层可识别 10.1 和 22.2 预设。Profile 2 的 ACE 波形解码仍限于最多 9 条全频和 1 条低频。
+后中置高度 `TBC` 位于方位 180°、仰角 45°。下层前方 `BFC`、`BFL`、`BFR` 的方位依次为 0°、+45°、−45°，仰角均为 −30°。这四个角色按[表 B-5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=253)映射到 MP4 中各自的扬声器位。声明层可识别 10.1 和 22.2 预设。上述两种样本条目的 ACE 波形解码均限于最多 9 条全频和 1 条低频。
 
 下例的 5.1 测试流先编码环绕对，后编码前置对。输出顺序为 `FC,FL,FR,Ls,Rs,LFE`。
 

@@ -9,6 +9,9 @@
 
 namespace ooa::dts {
 
+// §6.4.4. The FTOC length code adds the capacities of all lower tiers.
+inline constexpr std::size_t max_uhd_ftoc_bytes = 32 + 256 + 1024 + 4096;
+
 struct Mp4Sample {
     std::uint64_t offset;
     std::uint32_t size, duration;
@@ -28,6 +31,7 @@ struct Mp4Track {
     std::vector<Mp4Sample> samples;
     std::vector<Mp4Edit> edits;
     bool fragmented{};
+    bool full_channel{}; // Decoder selection only. Transport frames its own payloads.
 };
 
 struct Mp4Result {
@@ -54,10 +58,10 @@ struct Mp4File : Mp4Result {
     bool uhd_entry_seen{};
 };
 
-enum class UhdTrackType { objects, ace, transport };
+enum class UhdTrackType { objects, ace, automatic, transport };
 
-// Index only. Keep other profiles visible in all_tracks but only index
-// samples for the requested decoder. The caller verifies each access unit.
+// Keep other tracks visible in all_tracks. Decoder selection may inspect
+// the first sync FTOC. The caller verifies each complete access unit.
 Mp4File read_uhd_mp4(std::uint64_t size,
                      const std::function<bool(std::uint64_t, std::span<std::uint8_t>)>& read,
                      UhdTrackType type = UhdTrackType::objects);

@@ -37,7 +37,7 @@ struct DtsPanner {
 
 struct DtsOptions {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
-    std::optional<ooa_dts_ace_options> ace; // Profile 2 full-channel mix.
+    std::optional<ooa_dts_ace_options> ace; // Full-channel mix.
     bool start_at_xll{};
     DtsXllStart xll_start;
     std::optional<unsigned> exss_presentation;

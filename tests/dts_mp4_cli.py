@@ -536,6 +536,44 @@ class DtsMp4Tests(unittest.TestCase):
         self.assertEqual(ace, self.render(self.source, "--dts-native-ace", "--dts-drc", "low", target="2.0"))
         self.assertEqual(self.render(self.source, "--dts-uhd"), self.render(self.smooth))
 
+    def test_identical_dtsy_entries_select_by_sync_ftoc(self):
+        from dts_ace_mp4 import pair
+        caps, = self.invoke("capabilities")
+        raw = self.work / "bed-10.dtsuhd"
+        bed = track(raw, representation=0, waveforms=1, channel_mask=1)
+        # Both tracks signal a single centre speaker and 1,024 samples.
+        # Only the FTOC distinguishes the ACE mix from the XLL bed.
+        full = replace(bed, samples=pair(False))
+        raw_ace = self.work / "centre.dtsuhd"
+        raw_ace.write_bytes(b"".join(full.samples))
+        reference = self.render(raw)
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                data, offsets = mp4(pcm_track(), full, bed, fragmented=fragmented)
+                self.source.write_bytes(data)
+                _, ace, xll = self.invoke("tracks", self.source)
+                self.assertTrue(xll["codec_supported"])
+                self.assertEqual(self.render(self.source, "--dts-uhd"), reference)
+                for opts in ((), ("--stream", "1", "--dts-uhd"), ("--stream", "2", "--dts-native-ace")):
+                    self.invoke("inspect", self.source, *opts, reject=True)
+                if caps.get("dts_native_ace_channel_mask"):
+                    self.assertTrue(ace["codec_supported"] and ace["scene_bound"])
+                    self.assertEqual((ace["stream"], ace["decoder_profile"], ace["decoder"]), (1, 3, "native_ace_v1"))
+                    pcm = self.render(self.source, "--stream", "1")
+                    self.assertEqual(pcm, self.render(raw_ace))
+                    self.assertEqual(self.render(self.source, "--dts-native-ace"), pcm)
+                else:
+                    self.assertFalse(ace["codec_supported"])
+                    self.assertEqual(ace["diagnostic"]["status"], "unsupported")
+                    self.invoke("inspect", self.source, "--stream", "1", reject=True)
+                data[offsets[1][0] + 4] ^= 2  # Bad CRC on the mix flag.
+                self.source.write_bytes(data)
+                _, bad, good = self.invoke("tracks", self.source)
+                self.assertFalse(bad["codec_supported"])
+                self.assertEqual(bad["diagnostic"]["byte"], offsets[1][0])
+                self.assertTrue(good["codec_supported"])
+                self.assertEqual(self.render(self.source), reference)
+
     def test_catalogue_probes_first_payload(self):
         data, offsets = mp4(track(self.smooth))
         self.source.write_bytes(data)

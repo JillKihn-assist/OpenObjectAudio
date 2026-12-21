@@ -61,7 +61,7 @@ class AceFileTests(unittest.TestCase):
     def render(self, source, *options, rate=48000, target="2.0"):
         report = self.invoke("render", source, *options, target=target)
         segment, = (r for r in report if r["type"] == "segment")
-        channels = sum(map(int, target.split(".")))
+        channels = 2 if target == "binaural" else sum(map(int, target.split(".")))
         wave = self.wav.read_bytes()
         self.assertEqual(struct.unpack_from("<HI", wave, wave.index(b"fmt ") + 10), (channels, rate))
         self.assertEqual((segment["channels"], segment["rate"]), (channels, rate))
@@ -73,7 +73,7 @@ class AceFileTests(unittest.TestCase):
         self.schedule.write_text("".join(f"{start}\t{count}\n" for start, count in cuts), encoding="ascii")
         actual, report = self.render(source, *options, "--ranges", self.schedule, "--interval", str(ace.N),
                                      rate=rate, target=target)
-        channels = sum(map(int, target.split(".")))
+        channels = 2 if target == "binaural" else sum(map(int, target.split(".")))
         self.assertEqual(report[0]["edited_samples"], len(pcm) // (4 * channels))
         requests = [r for r in report if r["type"] == "range"]
         self.assertEqual([(r["start"], r["count"]) for r in requests], cuts)
@@ -128,13 +128,33 @@ class AceFileTests(unittest.TestCase):
                 self.check_ranges(self.movie, pcm, [(ace.N - 1, 1), (0, 1)])
 
     def test_edited_movies(self):
-        # The 96 kHz media and 90 kHz movie clocks select PCM windows
+        # The doubled media clock and 90 kHz movie clock select PCM
         # [1011, 1068) and [2028, 4096), including the last drain sample.
-        units = pair() + (ace.frame(ace.spectral(True, False, 1), True),
-                          ace.frame(ace.spectral(True, True, 1), True, sync=False))
-        source = replace(track(units, 6, 96000), edits=((2021, 107), (4055, 3877)))
+        for profile, rate in ((2, 48000), (3, 48000), (3, 44100)):
+            with self.subTest(profile=profile, rate=rate):
+                self.check_edited_movies(profile, rate)
+
+    def test_edited_binaural_lookahead(self):
+        caps = json.loads(subprocess.check_output([cli, "capabilities"]))
+        if not caps["features"]["scene_binaural"]:
+            self.skipTest("requires the scene binaural renderer")
+        # The filter tail supplies the final edited samples after delay
+        # compensation. ACE itself contributes one AU of lookahead only.
+        for profile in (2, 3):
+            with self.subTest(profile=profile):
+                self.check_edited_movies(profile, 48000, target="binaural")
+
+    def check_edited_movies(self, profile, rate, target="2.0"):
+        units = pair(rate=rate) + (ace.frame(ace.spectral(True, False, 1), True, rate=rate),
+                                   ace.frame(ace.spectral(True, True, 1), True, sync=False))
+        edits = ((2021, 107), (4055, 3877)) if rate == 48000 else ((2021, 116), (4055, 4221))
+        source = replace(track(units, 6, 2 * rate, profile=profile, rate=rate), edits=edits)
         self.raw.write_bytes(b"".join(units))
-        full, _ = self.render(self.raw)
+        full, sequence = self.render(self.raw, rate=rate, target=target)
+        if target == "binaural":
+            segment, = (r for r in sequence if r["type"] == "segment")
+            self.assertEqual((segment["delay_samples"], segment["delay_compensated"]), (255, True))
+            self.assertTrue(all(any(p[-255:]) for p in wave_planes(self.wav)))
         self.assertEqual(len(full), 4 * ace.N * 8)
         edited = clip(full, 1011, 1068, 2) + clip(full, 2028, 4096, 2)
         for fragmented in (False, True):
@@ -143,16 +163,16 @@ class AceFileTests(unittest.TestCase):
                                     fragmented=fragmented, fragment_size=2)
                 self.movie.write_bytes(data)
                 opts = "--stream", "1"
-                header, frames = self.inspect(self.movie, units, offsets[1], *opts)
+                header, frames = self.inspect(self.movie, units, offsets[1], *opts, rate=rate)
                 self.assertEqual((header["stream"], header["decoder_profile"], header["fragmented"]),
-                                 (1, 2, fragmented))
+                                 (1, profile, fragmented))
                 self.assertEqual(header["time_base"], [1, source.clock])
                 self.assertEqual([r["decode_time"] for r in frames], [i * source.ticks for i in range(len(units))])
-                pcm, _ = self.render(self.movie, *opts)
+                pcm, _ = self.render(self.movie, *opts, rate=rate, target=target)
                 self.assertTrue(pcm == edited, "edited ACE PCM differs from raw PCM")
                 # Reverse, straddle a splice, rewind and replay the last prediction.
                 cuts = [(2124, 1), (56, 2), (0, 1), (76, 2), (56, 2), (1101, 1024)]
-                requests = self.check_ranges(self.movie, pcm, cuts, *opts)
+                requests = self.check_ranges(self.movie, pcm, cuts, *opts, rate=rate, target=target)
                 self.assertGreater(requests[-1]["checkpoint_frame"], 0)
 
     def test_partial_and_external_binding(self):
@@ -196,6 +216,23 @@ class AceFileTests(unittest.TestCase):
         self.invoke("inspect", self.movie, reject=True)
         self.reject_render(self.movie)
 
+    def test_profile_three_layout_limits_and_empty_track(self):
+        # The same stream is declared with two LFE positions or ten
+        # full-band positions, both beyond the native ACE decoder.
+        good = track(pair(), 6, profile=3)
+        entries = [replace(good, samples=()), track(pair(), 0x10020, profile=3),
+                   track(pair(), 0x7df, profile=3), good]
+        for fragmented in (False, True):
+            with self.subTest(fragmented=fragmented):
+                self.movie.write_bytes(mp4(*entries, fragmented=fragmented)[0])
+                *unavailable, valid = rows(subprocess.check_output([cli, "tracks", self.movie]))
+                self.assertEqual([r["diagnostic"]["status"] for r in unavailable], ["unsupported"] * 3)
+                self.assertTrue(valid["codec_supported"])
+                header, *_ = self.invoke("inspect", self.movie)
+                self.assertEqual(header["stream"], 3)
+                for index in range(3):
+                    self.invoke("inspect", self.movie, "--stream", str(index), reject=True)
+
     def test_catalogue_probes_only_the_first_sample(self):
         sync, pred = pair()
         damaged = track((sync, pred[:-1]), 6)
@@ -213,9 +250,12 @@ class AceFileTests(unittest.TestCase):
     def test_auto_detection_and_shared_level_options(self):
         units = ace.static_frames(gains=(0, 54))
         self.raw.write_bytes(b"".join(units))
-        self.movie.write_bytes(mp4(track(units, 6))[0])
         reference, _ = self.render(self.raw, "--dts-drc", "low")
-        for source in (self.raw, self.movie):
+        for profile in (None, 2, 3):
+            source = self.raw
+            if profile:
+                self.movie.write_bytes(mp4(track(units, 6, profile=profile))[0])
+                source = self.movie
             subprocess.run([cli, "render", source, "--dts-drc", "low", "--target", "2.0",
                             "-o", self.wav, "--overwrite"], check=True)
             self.assertEqual(wav_payload(self.wav), reference)
@@ -242,26 +282,29 @@ class AceFileTests(unittest.TestCase):
         unit, planes, candidates = next(ace.ambiguous_layouts())
         self.raw.write_bytes(unit)
         self.invoke("inspect", self.raw, reject=True)
-        data, offsets = mp4(*(track((unit,), mask) for mask, *_ in candidates))
-        self.movie.write_bytes(data)
-        for stream, role in enumerate(("top_rear_centre", "centre")):
-            self.inspect(self.movie, (unit,), offsets[stream], "--stream", str(stream), roles=[role])
-        pcm, _ = self.render(self.movie, "--stream", "1", target="5.1")
-        ace.compare(wave_planes(self.wav)[2], planes[0], "centre")
-        self.check_ranges(self.movie, pcm, [(0, ace.N)], "--stream", "1", target="5.1")
+        for profile in (2, 3):
+            data, offsets = mp4(*(track((unit,), mask, profile=profile) for mask, *_ in candidates))
+            self.movie.write_bytes(data)
+            for stream, role in enumerate(("top_rear_centre", "centre")):
+                self.inspect(self.movie, (unit,), offsets[stream], "--stream", str(stream), roles=[role])
+            pcm, _ = self.render(self.movie, "--stream", "1", target="5.1")
+            ace.compare(wave_planes(self.wav)[2], planes[0], "centre")
+            self.check_ranges(self.movie, pcm, [(0, ace.N)], "--stream", "1", target="5.1")
 
     def test_truncated_last_prediction(self):
         sync, pred = pair()
         units = sync, pred, sync, pred[:-1]
         self.raw.write_bytes(b"".join(units))
-        for mode in ("raw", "ordinary", "fragmented"):
-            with self.subTest(mode=mode):
+        for profile, fragmented in ((None, False), (2, False), (2, True), (3, False), (3, True)):
+            with self.subTest(profile=profile, fragmented=fragmented):
                 path = self.raw
                 byte = sum(map(len, units[:-1]))
-                if mode != "raw":
-                    data, offsets = mp4(track(units, 6), fragmented=mode == "fragmented", fragment_size=2)
+                if profile:
+                    data, offsets = mp4(track(units, 6, profile=profile), fragmented=fragmented, fragment_size=2)
                     self.movie.write_bytes(data)
                     path, byte = self.movie, offsets[0][-1]
+                    entry, = rows(subprocess.check_output([cli, "tracks", path]))
+                    self.assertTrue(entry["codec_supported"])
                 error = self.invoke("inspect", path, reject=True)
                 diagnostic = json.loads(error.splitlines()[0])
                 self.assertEqual((diagnostic["byte"], diagnostic["au"], diagnostic["sample"]), (byte, 3, 3 * ace.N))

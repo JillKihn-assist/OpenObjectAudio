@@ -90,7 +90,7 @@ struct Options {
     std::optional<uint32_t> presentation; // IAMF mix presentation.
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_scene{};
-    ooa::dts::UhdTrackType uhd_type{ooa::dts::UhdTrackType::transport};
+    ooa::dts::UhdTrackType uhd_type{ooa::dts::UhdTrackType::automatic};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     uint32_t adm_xml{};
     std::vector<AdmInput> adm_inputs; // Explicit SXML mappings, starting with --adm-transport.
@@ -136,7 +136,7 @@ void usage() {
                  "Mix 48/96 kHz assets (ABI 1.49) or 44.1/88.2 kHz (1.50) at the lowest active ID's rate.\n"
                  "--dts-mix-drc 0..100 requests pre-mix compression (default 100, limited by the programme).\n"
                  "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
-                 "For DTS-UHD Profile 2 use --dts-native-ace on inspect or render. MP4 identifies dtsx tracks.\n"
+                 "Use --dts-native-ace for DTS-UHD full-channel ACE mixes (raw, dtsx or dtsy in MP4).\n"
                  "--dts-ace-order ROLE,ROLE,... gives the known encoded order using the speaker names from inspect.\n"
                  "--dts-ace-prediction uniform11|unary21 selects the allocation syntax (default uniform11).\n"
                  "Use --dts-bed-order mask with ACE only for a known REM matrix row order.\n"
@@ -156,7 +156,7 @@ void usage() {
                  "requires all type 7 indices at object start. For known encoder conventions, object-defaults\n"
                  "starts new indices at unit radius and zero angles without position fields. point-start reads\n"
                  "initial position fields for each new index. Returning indices retain their own state.\n"
-                 "--dts-bed-order strict|mask implies --dts-uhd. The default, strict, accepts single-channel beds.\n"
+                 "--dts-bed-order strict|mask selects the bed order. The default, strict, accepts single-channel XLL beds.\n"
                  "For known multichannel encoders, mask uses Table 7-28 low bit first and left before right.\n"
                  "Matching rendering exceptions replace the full-band mix before bed adaptation. LFE routes separately.\n"
                  "--dts-scale strict|table-25|text-19 implies --dts-uhd. The default, strict, rejects explicit\n"
@@ -170,7 +170,7 @@ void usage() {
                  "Earlier versions require zero spread and a radius of at least 1. EAR remains the default.\n"
                  "Beds and HOA keep their usual rendering.\n"
                  "DTS-UHD render: --dts-target-loudness DB (-40 to 0) and --dts-drc low|medium|high opt into\n"
-                 "ooa_dts_uhd_v1 independently. Both imply --dts-uhd and require a complete presentation\n"
+                 "ooa_dts_uhd_v1 independently. Both accept ACE or XLL and require a complete presentation\n"
                  "(omit --dts-object). DRC applies explicit curves only. The default leaves levels unchanged.\n"
                  "DTS scene render: --ranges FILE [--interval FRAMES] [--max-checkpoints N] exports ordered slices.\n"
                  "Each range line gives a zero-based start frame and positive count after movie edits.\n"
@@ -326,7 +326,7 @@ Options parse(int argc, char **argv) {
             "dts-start-at-xll", po::bool_switch(&o.dts.start_at_xll), "preroll until all active XLL assets are ready")(
             "dts-mix-drc", po::value<int>(), "DTS-HD pre-mix DRC percentage")(
             "dts-uhd", "read DTS-UHD XLL scenes")(
-            "dts-native-ace", "read a DTS-UHD Profile 2 channel mix")(
+            "dts-native-ace", "read a DTS-UHD full-channel ACE mix")(
             "dts-ace-order", po::value<std::string>(), "speaker roles in encoded order")(
             "dts-ace-prediction", po::value<std::string>(), "ACE allocation prediction")(
             "dts-uhd-presentation", po::value<int>(), "zero-based ordinal among selectable DTS-UHD presentations")(
@@ -1759,7 +1759,7 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     if (options.base || options.native_profile || options.assume_au_offset)
         throw po::error("DTS scenes use the scene renderer without native OAMD options");
     const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
-    if (track && track->entries.front().profile == 2 && !options.dts.ace) options.dts.ace.emplace();
+    if (track && track->full_channel && !options.dts.ace) options.dts.ace.emplace();
     if (const auto *hd = options.dts.hd) {
         if (!dts_hd_supported(api, *hd))
             throw std::runtime_error(std::string("--") + hd->option + " requires libooa ABI 1." +
@@ -1854,7 +1854,7 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
 std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
     if (options.dts.hd) return run_dts_scene(api, options);
     if (const auto type = raw_dts_uhd(options.input)) {
-        if (options.uhd_type == ooa::dts::UhdTrackType::transport && *type == ooa::dts::UhdTrackType::ace)
+        if (options.uhd_type == ooa::dts::UhdTrackType::automatic && *type == ooa::dts::UhdTrackType::ace)
             options.dts.ace.emplace();
         return run_dts_scene(api, options);
     }

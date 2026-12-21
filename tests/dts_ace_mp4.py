@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Profile 2 MP4 sample boundaries, track selection and coded-order PCM."""
+"""Full-channel MP4 sample boundaries, track selection and coded-order PCM."""
 import argparse
 from array import array
+from binascii import crc_hqx
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -21,13 +22,17 @@ def description(mask):
     return pack('>BBIBB', 1, 0, mask, 0x80, 0)
 
 
-def track(samples, mask, clock=48000):
-    return Track(samples, ace.N * clock // 48000, 48000, description(mask),
-                 clock, fourcc=b'dtsx', waveforms=bin(mask).count('1'))
+def track(samples, mask, clock=None, *, profile=2, rate=48000):
+    if clock is None:
+        clock = rate
+    # F.3.3 permits the other base clock and a larger payload budget.
+    udts = description(mask) if profile == 2 else pack('>BBIBB', 5, 0x40, mask, (rate == 48000) << 7, 0)
+    return Track(samples, ace.N * clock // rate, rate, udts,
+                 clock, fourcc=b'dtsx' if profile == 2 else b'dtsy', waveforms=bin(mask).count('1'))
 
 
-def pair(stereo=True):
-    return (ace.frame(ace.spectral(stereo, False), stereo),
+def pair(stereo=True, *, rate=48000):
+    return (ace.frame(ace.spectral(stereo, False), stereo, rate=rate),
             ace.frame(ace.spectral(stereo, True), stereo, sync=False))
 
 
@@ -111,6 +116,42 @@ class AceMovies(unittest.TestCase):
                 self.reject(movie, 0)
                 self.check_track(valid, 1, positions[1], 1)
                 self.invoke('decode', 1, '--preroll', '2', reject=True)
+
+    def test_profile_three_coded_order(self):
+        # Keep the leading sync AU even when an edit starts in the prediction.
+        tracks = [replace(track(pair(rate=rate) * 2, 6, 2 * rate, profile=3, rate=rate),
+                          edits=((2100, 2800),)) for rate in (44100, 48000)]
+        for fragmented in (False, True):
+            movie, offsets = mp4(pcm_track(), *tracks, fragmented=fragmented, fragment_size=2)
+            self.movie.write_bytes(movie)
+            for stream, source in enumerate(tracks, 1):
+                with self.subTest(rate=source.rate, fragmented=fragmented):
+                    self.check_track(source, stream, offsets[stream], 1)
+
+    def test_profile_three_full_mix_conflicts(self):
+        first, second = pair()
+        good = track((first, second), 6, profile=3)
+        bad_crc = bytearray(first)
+        bad_crc[4] ^= 2  # Flip the mix flag without updating its CRC.
+        packed = bytearray(first)
+        packed[7] ^= 0x40  # Table 4-2 type 0x03 carries two ACE frames.
+        pack_into('>H', packed, 9, crc_hqx(packed[:9], 0xffff))
+        # Keep sample durations consistent with each mutated udts. A
+        # general mix may use other durations and share its waveforms.
+        cases = {
+            'bad directory': replace(good, samples=(bytes(bad_crc), second)),
+            'different chunk type': replace(good, samples=(bytes(packed), second)),
+            'two presentations': replace(good, udts=b'\x05\x41' + good.udts[2:]),
+            'non-main stream': replace(good, udts=good.udts[:-1] + b'\x80'),
+            'waveform count': replace(good, waveforms=1),
+            'duration': replace(good, ticks=512, udts=b'\x04' + good.udts[1:]),
+            'multiplier': replace(good, udts=good.udts[:6] + b'\xa0\0'),
+            'clock': track((first, second), 6, profile=3, rate=44100),
+            'changed roles': replace(good, samples=(first, second, ace.frame(ace.spectral(True, False), True, mask=4))),
+        }
+        for name, broken in cases.items():
+            with self.subTest(case=name):
+                self.reject(mp4(broken, fragmented=True)[0])
 
     def test_mapped_fragment_after_preroll(self):
         source = track((ace.surround(2, False), ace.surround(2, True)) * 2, 0x3f)

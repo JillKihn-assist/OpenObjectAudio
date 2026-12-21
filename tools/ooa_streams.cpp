@@ -107,7 +107,7 @@ class Input {
         if (track == movie.tracks.end()) {
             for (const auto& entry : movie.all_tracks)
                 if (entry.index == stream && entry.uhd) fail(entry.error_offset, entry.message);
-            throw std::runtime_error(type == dts::UhdTrackType::ace ? "expected a DTS-UHD Profile 2 track"
+            throw std::runtime_error(type == dts::UhdTrackType::ace ? "expected a DTS-UHD full-channel ACE track"
                                                                      : "expected a DTS-UHD track");
         }
         uhd_track_ = std::move(*track);
