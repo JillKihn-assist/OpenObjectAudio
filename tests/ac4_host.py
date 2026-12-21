@@ -41,7 +41,8 @@ class Availability(unittest.TestCase):
                                         ('ac4_ajoc_group_timing', None, 83),
                                         ('ac4_hfr', dict(direct_objects=True, hfr=True), 84),
                                         ('ac4_presentation', dict(presentation_index=0), 85),
-                                        ('ac4_grouped_channels', dict(grouped_channels=True), 88)):
+                                        ('ac4_grouped_channels', dict(grouped_channels=True), 88),
+                                        ('ac4_embedded', None, 89)):
             if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
                 continue
             backend = args.objects if feature in object_features else not args.disabled

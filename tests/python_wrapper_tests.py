@@ -155,8 +155,9 @@ class WrapperTests(unittest.TestCase):
         abi = tuple(int(re.search(rf"#define OOA_ABI_{part} (\d+)u", header).group(1)) for part in ("MAJOR", "MINOR"))
         self.assertEqual(self.library.abi, abi)
         self.assertEqual(self.library._table.required_size, ctypes.sizeof(ooa.Table))
-        names = re.search(r"enum \{ (OOA_CAP_DECODE[^}]*)\}", header).group(1)
-        self.assertEqual(ooa.FEATURES, [n.strip()[len("OOA_CAP_"):].lower() for n in names.split(",")])
+        declarations = re.sub(r"/\*.*?\*/|//[^\n]*", "", header, flags=re.S)
+        names = re.search(r"enum\s*\{\s*(OOA_CAP_DECODE[^}]*)\}", declarations).group(1)
+        self.assertEqual(ooa.FEATURES, [n.lower() for n in re.findall(r"\bOOA_CAP_(\w+)", names)])
         with self.assertRaises(ooa.Error) as raised:
             self.library._query(len(ooa.FEATURES))  # No feature follows the last one the wrapper reports.
         self.assertEqual(raised.exception.status_name, "unsupported")

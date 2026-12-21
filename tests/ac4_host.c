@@ -1549,6 +1549,42 @@ static void grouped_channels(ooa_ac4_config config, unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 89
+static void embedded_presentations(ooa_ac4_config config, unsigned enabled) {
+    /* fixtures.ac4_embedded.shared(0, sus_ver=0, legacy=True). One mono
+       spectrum is signalled by a legacy and a version-1 presentation. */
+    static const uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x1f, 0x40, 0x07, 0x68, 0x38, 0x86, 0x00, 0x02, 0xb3,
+        0xd0, 0x00, 0xb0, 0xa1, 0x08, 0x50, 0x00, 0x14, 0x80, 0x18, 0x09, 0x58,
+        0x04, 0x00, 0x00, 0x08, 0x20, 0x88, 0x1c, 0xe0, 0xb8, 0x01, 0x00
+    };
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_EMBEDDED};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 89) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    if (!enabled) return;
+    float reference[2048];
+    for (unsigned grouped = 0; grouped < 2; ++grouped) {
+        config.required_flags = OOA_AC4_PRESENTATION_ID | (grouped ? OOA_AC4_GROUPED_CHANNELS : 0);
+        config.presentation = grouped ? 33 : 1;
+        ooa_ac4_reader* reader = create(config, OOA_OK);
+        ooa_ac4_block b = {.struct_size = sizeof(b)};
+        push(reader, packet, sizeof(packet), &b, OOA_OK, sizeof(packet));
+        CHECK(b.presentation_id_present && b.presentation_id == config.presentation);
+        CHECK(b.presentation_count == 2 && b.presentation_index == 1 - grouped);
+        CHECK(b.input_dialnorm_dbfs == (grouped ? -22 : -23));
+        CHECK(b.pcm && b.channels == 1 && b.frames == 2048 && fabs(b.pcm[1000]) > 1e-4);
+        if (grouped) CHECK(memcmp(reference, b.pcm, sizeof(reference)) == 0);
+        else memcpy(reference, b.pcm, sizeof(reference));
+        CHECK(api.ac4_finish(reader, &b) == OOA_END);
+        api.ac4_destroy(reader);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -1588,6 +1624,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 88
     grouped_channels(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 89
+    embedded_presentations(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;

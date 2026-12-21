@@ -145,6 +145,8 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/ac4_zones.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
             add_test(NAME ooa.ac4_precision_python COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_precision.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
+            add_test(NAME ooa.ac4_embedded COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_embedded.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
             add_test(NAME ooa.ac4_grouped_channels COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_grouped_channels.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
             add_test(NAME ooa.ac4_presentations COMMAND "${Python3_EXECUTABLE}" -B
@@ -191,8 +193,13 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/mpegh_directions.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
                 "${OOA_MPEGH_HOA_NODES}" $<TARGET_FILE:ooa_streams>)
         endif()
+        set(vector_options "")
+        if(OOA_MPEGH_HOA_HUFFMAN)
+            list(APPEND vector_options --huffman "${OOA_MPEGH_HOA_HUFFMAN}")
+        endif()
         add_test(NAME ooa.mpegh_vectors_python COMMAND "${Python3_EXECUTABLE}" -B
-            "${PROJECT_SOURCE_DIR}/tests/mpegh_vectors.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_vectors.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
+            $<TARGET_FILE:ooa_streams> ${vector_options})
         add_test(NAME ooa.mpegh_hoa_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_hoa.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_lengths_python COMMAND "${Python3_EXECUTABLE}" -B

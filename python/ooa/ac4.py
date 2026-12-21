@@ -324,6 +324,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     for each update. This also enables bind_zones.
     Set grouped_channels=True (ABI 1.88) to accept a channel-coded group
     in bitstream version 2. Channel width limits also apply to these groups.
+    With ac4_embedded (ABI 1.89), groups, direct objects and A-JOC may also
+    use the version-1 presentation inside bitstream version 1 configuration 7.
     Set hfr=True with grouped_channels, direct_objects or any A-JOC mode to
     accept audio frames spanning 2 or 4 transmission AUs. Each push
     still consumes at most one AU. Ordinary frames use rate_fraction=1.

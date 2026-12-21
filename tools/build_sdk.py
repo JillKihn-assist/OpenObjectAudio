@@ -128,6 +128,7 @@ AC4_ASF_EXTENSIONS = {
     "ac4_presentation": 85,
     "ac4_playback": 86,
     "ac4_grouped_channels": 88,
+    "ac4_embedded": 89,
 }
 AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_wet": 66,
@@ -902,8 +903,8 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     report["build_tree"] = prepare_tree(build_dir, tree_identity, log)
     configure = ["cmake", "-S", str(ROOT), "-B", str(build_dir), f"-DCMAKE_BUILD_TYPE={build_type}",
                  "-DOOA_BUILD_STREAMS=ON",
-                 # A reused tree may still point to a local-only HOA direction table.
-                 "-DOOA_MPEGH_HOA_NODES=",
+                 # A reused tree may still point to local-only HOA tables.
+                 "-DOOA_MPEGH_HOA_NODES=", "-DOOA_MPEGH_HOA_HUFFMAN=",
                  f"-DOOA_BUILD_JOC_SIGNAL={'ON' if joc_signal else 'OFF'}",
                  f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
     configure += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]

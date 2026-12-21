@@ -49,7 +49,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "ac4_oamd_zones", "mpegh_fd_hoa_higher", "ac4_oamd_divergence",
             "mpegh_fd_prediction", "ac4_ajoc_group_timing", "mpegh_fd_hoa_directions", "ac4_hfr",
             "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors",
-            "ac4_grouped_channels"]
+            "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -67,7 +67,8 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd_hoa_higher": 82, "ac4_oamd_divergence": 82,
                  "mpegh_fd_prediction": 83, "ac4_ajoc_group_timing": 83, "mpegh_fd_hoa_directions": 83,
                  "ac4_hfr": 84, "ac4_presentation": 85, "ac4_playback": 86, "mpegh_fd_hoa_variable": 86,
-                 "mpegh_fd_hoa_vectors": 87, "ac4_grouped_channels": 88}
+                 "mpegh_fd_hoa_vectors": 87, "ac4_grouped_channels": 88, "ac4_embedded": 89,
+                 "mpegh_fd_hoa_huffman": 89}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -920,7 +921,8 @@ class Library:
         With ac4_ajoc_group_timing (ABI 1.83), object updates follow the group OAMD
         schedule when selected by the stream. Set hfr=True (ABI 1.84) to accept
         fragmented direct object or A-JOC frames. grouped_channels=True (ABI 1.88)
-        accepts channel beds in bitstream version 2 and can also use hfr=True. For a multi-presentation TOC,
+        accepts grouped channel beds and can also use hfr=True. With ac4_embedded
+        (ABI 1.89), version-1 presentations can also occur in bitstream version 1. For a multi-presentation TOC,
         supply a zero-based presentation_index or a unique presentation_id (ABI 1.85)."""
         from .ac4 import Ac4Reader
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
@@ -949,6 +951,7 @@ class Library:
         This also enables directional synthesis when mpegh_fd_hoa_directions
         is available (ABI 1.83), and direct scalar vectors and layouts
         without fixed slots with mpegh_fd_hoa_vectors (ABI 1.87).
+        With mpegh_fd_hoa_huffman (ABI 1.89) it also accepts NbitsQ=6..15.
         Add mae=True to bed or objects mode for interactive groups, switches
         and presets (ABI 1.77). With MAE,
         positions=True enables object offsets and downmix_id selects the preset
