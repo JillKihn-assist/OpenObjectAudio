@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 ASF 声道、直接对象与 A-JOC 解码、MPEG-H LC 声道床、对象与一阶环境声场解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 ASF 声道、直接对象与 A-JOC 解码、MPEG-H LC 声道床、对象与一至三阶环境声场解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -59,6 +59,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.78 | `mpegh_fd_mae_position`、`mpegh_fd_mae_downmix` |
 | 1.79 | `ac4_oamd_precision` |
 | 1.80 | `ac4_oamd_zones` |
+| 1.82 | `mpegh_fd_hoa_higher`、`ac4_oamd_divergence` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -161,7 +162,7 @@ def decode_samples(library, samples):
 | `0xffffffff` | `False` | 从 0 开始依次为动态点对象 |
 | `0xfffffffe` | `True` | 0 为 LFE，1 起为动态点对象。`object_count` 包含 LFE，最多 18 路 |
 
-`direct_objects=True, bind_oamd=True` 从单独的 OAMD 子流提取更新。`ajoc="objects"`、`ajoc="wet"`、`ajoc="adaptive"` 和 `ajoc="adaptive_core"` 自动绑定音频子流内嵌的 OAMD。绑定支持显式时序的动态点对象。`library.capabilities()["ac4_oamd_precision"]` 为真时，坐标自动包含[五分格修正](formats/ac4-oamd.md#扩展精度位置)。启用 `bind_zones=True` 需要 `ac4_oamd_zones`。此时每次更新包含 `zone_mask`（0–6）、`elevation`（允许高度输出）和 `snap`（吸附）。[扬声器渲染](formats/ac4-scene.md#扬声器分区与吸附)自动应用这些值。默认读取器仅接受全区域、允许高度且关闭吸附的活动点。`block.object_updates` 是由 `ooa.ac4.Ac4ObjectUpdate` 构成的不可变元组，按采样点、信号序号排序，关闭读取器后仍有效。已绑定的块即使本帧没有更新也保留 `block.oamd_bound == True`。只读 PCM 时该标志为 `False`，更新元组为空。
+`direct_objects=True, bind_oamd=True` 从单独的 OAMD 子流提取更新。`ajoc="objects"`、`ajoc="wet"`、`ajoc="adaptive"` 和 `ajoc="adaptive_core"` 自动绑定音频子流内嵌的 OAMD。绑定支持显式时序的动态点对象。`library.capabilities()["ac4_oamd_precision"]` 为真时，坐标自动包含[五分格修正](formats/ac4-oamd.md#扩展精度位置)。启用 `bind_zones=True` 需要 `ac4_oamd_zones`。此时每次更新包含 `zone_mask`（0–6）、`elevation`（允许高度输出）和 `snap`（吸附）。[扬声器渲染](formats/ac4-scene.md#扬声器分区与吸附)自动应用这些值。指定 `bind_divergence=True` 需要 `ac4_oamd_divergence`，会同时启用分区。更新中的 `divergence` 为 0 至 1，表示左右间距占房间宽度的比例。[渲染器](formats/ac4-scene.md#水平发散)先限制墙边间距，再将两点合并并归一。开启吸附时按单点处理。默认读取器仅接受全区域、允许高度且关闭吸附的活动点。`block.object_updates` 是由 `ooa.ac4.Ac4ObjectUpdate` 构成的不可变元组，按采样点、信号序号排序，关闭读取器后仍有效。已绑定的块即使本帧没有更新也保留 `block.oamd_bound == True`。只读 PCM 时该标志为 `False`，更新元组为空。
 
 ```python
 with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:
@@ -203,7 +204,7 @@ with library.ac4_reader(ajoc="wet") as reader:
 
 ## MPEG-H LC 主节目
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。按模式输出主节目的声床、对象或一阶环境声场。提示音混合另行处理。
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。按模式输出主节目的声床、对象或一至三阶环境声场。提示音混合另行处理。
 
 | 创建选项 | 所需能力 | 接收范围 |
 | --- | --- | --- |
@@ -212,7 +213,7 @@ with library.ac4_reader(ajoc="wet") as reader:
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
 | `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
-| `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [一阶环境声场](formats/mpegh-main.md#一阶环境声场)，四个固定环境分量 |
+| `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶 |
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1），例如 9.1.6 的 16 路信号。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
@@ -246,7 +247,7 @@ def decode_mha1(library, raw_config, samples, skip_aus=0, *, bed=False, objects=
 
 `ooa.mpegh.MpeghBlock` 对应一个外层 AU。`pcm` 是 Python 自有的 float32 `array('f')`，长度为 `frames * channels`。在声床和对象模式下，前 `bed_channels` 路声床的 `pcm[i::channels]` 对应 `cicp_speakers[i]` 和 `speakers[i]`。其余 `object_count` 路为对象干声。PCM、索引和名称在重置或关闭后仍可读取。ABI 1.63–1.69 的输出固定为 `cicp_layout=2`、`cicp_speakers=(0, 1)`、`speakers=("L", "R")`。
 
-一阶声场返回 `hoa_order=1`、`hoa_normalization="n3d"`，`bed_channels` 与 `object_count` 均为零。`pcm[i::4]` 对应 W、Y、Z、X 中编号为 i 的分量，i 从零开始。`block.scene()` 创建一个含四个 ACN 分量的 HOA 元素。下方渲染示例将 `bed=True` 改为 `hoa=True` 即可用于声场节目。
+固定环境声场返回 `hoa_order` 为 1、2 或 3，`hoa_normalization="n3d"`，`bed_channels` 与 `object_count` 均为零。`pcm[i::channels]` 对应从零开始的第 i 个 ACN 分量，前三阶分别含 4、9、16 路。`block.scene()` 将全部分量绑定为一个 HOA 元素。下方渲染示例将 `bed=True` 改为 `hoa=True` 即可用于声场节目。
 
 按 `speakers` 区分声道数相同的布局。例如 CICP 12 和 14 都有八路，前者末两路是后方的 `Lb/Rb`，后者为前上方的 `Tfl/Tfr`。CICP 19 的顺序为 `L, R, C, LFE, Lb, Rb, Lss, Rss, Tfl, Tfr, Tbl, Tbr`。其中 `Lb/Rb` 的方位角为 ±135°，`Lss/Rss` 为 ±90°，其他布局中的 `Ls/Rs` 为 ±110°。
 

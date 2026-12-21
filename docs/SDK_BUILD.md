@@ -57,7 +57,7 @@ VQ 构建通过 ABI 1.18 的 `OOA_DTS_NATIVE_VQ` 查询识别。仅使用 PDF �
 
 四种配置均可追加 `--with-dts-ace`，为 `libooa` 和 `ooa_streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)。`core` 和 `adm-read` 增加双精度 KISS FFT 和 ACE 表，`read` 和 `full` 复用 JOC 已有的 KISS FFT。该选项独立于 FFmpeg、原生 DTS Core 与 VQ。
 
-从 ABI 1.23 起，宿主以 `OOA_CAP_DTS_DECODE` 和 `required_flags = OOA_DTS_NATIVE_ACE` 查询支持状态，未启用时查询成功且 `supported = 0`。支持时可用 `OOA_DTS_NATIVE_ACE_V1` 读取访问单元或连续字节流。ABI 1.67 起，`dts_native_ace_rem` 报告[已知输入行序的矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。扬声器渲染另查场景能力。无标志的 `dts_decode` 仍指 DCA。`ooa_streams` 可从普通或分片 MP4 中选择 `dtsx` 音轨。构建完整 CLI 时，`ooa capabilities` 的 `dts_native_ace_channel_mask` 表示当前库支持 ABI 1.81 的轨道位图，供 [`ooa inspect` 和 `ooa render`](formats/dts-uhd.md#文件检查和渲染)读取 `dtsx` 轨。
+从 ABI 1.23 起，宿主以 `OOA_CAP_DTS_DECODE` 和 `required_flags = OOA_DTS_NATIVE_ACE` 查询支持状态，未启用时查询成功且 `supported = 0`。支持时可用 `OOA_DTS_NATIVE_ACE_V1` 读取访问单元或连续字节流。ABI 1.67 起，`dts_native_ace_rem` 报告[已知输入行序的矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。扬声器渲染另查场景能力。无标志的 `dts_decode` 仍指 DCA。`ooa_streams` 可从普通或分片 MP4 中选择 `dtsx` 或 `dtsy` 的 ACE 音轨。构建完整 CLI 时，`ooa capabilities` 的 `dts_native_ace_channel_mask` 表示当前库支持 ABI 1.81 的轨道位图，供 [`ooa inspect` 和 `ooa render`](formats/dts-uhd.md#文件检查和渲染)读取 `dtsx` 和 `dtsy` 完整混音轨。
 
 下例只需 [KISS FFT 固定版本的源码包](../third_party/kissfft/pinned.json)、[ETSI TS 103 491 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf) 的本地 PDF 和 Poppler 的 `pdftotext`。
 
@@ -90,11 +90,12 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 | 1.70 | `mpegh_fd_bed` | `OOA_CAP_MPEGH_FD_BED` | 单个 CICP 扬声器组的单声道与多声道声床 |
 | 1.71 | `mpegh_fd_objects` | `OOA_CAP_MPEGH_FD_OBJECTS` | 一组带低延迟对象音频元数据（OAM）的动态点对象，组前可带一个声床 |
 | 1.74 | `mpegh_fd_spread` | `OOA_CAP_MPEGH_FD_SPREAD` | [均匀和非均匀对象扩散](formats/mpegh-main.md#对象扩散)及端点时序 |
-| 1.76 | `mpegh_fd_hoa` | `OOA_CAP_MPEGH_FD_HOA` | [一阶固定环境声场](formats/mpegh-main.md#一阶环境声场)，以 `OOA_MPEGH_FD_HOA` 创建 |
+| 1.76 | `mpegh_fd_hoa` | `OOA_CAP_MPEGH_FD_HOA` | [一阶固定环境声场](formats/mpegh-main.md#固定环境声场)，以 `OOA_MPEGH_FD_HOA` 创建 |
 | 1.76 | `mpegh_fd_element_lengths` | `OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS` | [声道元素位数](formats/mpegh-main.md#声道元素位数)，按配置读取 |
 | 1.77 | `mpegh_fd_mae` | `OOA_CAP_MPEGH_FD_MAE` | [预设、组增益和成员选择](formats/mpegh-main.md#场景交互)，在声床或对象模式上加 `OOA_MPEGH_FD_MAE` |
 | 1.78 | `mpegh_fd_mae_position` | `OOA_CAP_MPEGH_FD_MAE_POSITION` | [对象位置交互](formats/mpegh-main.md#对象位置和下混条件) |
 | 1.78 | `mpegh_fd_mae_downmix` | `OOA_CAP_MPEGH_FD_MAE_DOWNMIX` | 按下混 ID 选择预设条件 |
+| 1.82 | `mpegh_fd_hoa_higher` | `OOA_CAP_MPEGH_FD_HOA_HIGHER` | [二、三阶固定声场](formats/mpegh-main.md#固定环境声场)，与 `OOA_MPEGH_FD_HOA` 一起启用 |
 
 宿主查询上表各项时将 `ooa_capability_query.required_flags` 设为零。创建时，`ooa_mpegh_config.required_flags = 0` 保持立体声行为。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 
@@ -106,7 +107,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 ### AC-4 ASF
 
-四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。ABI 1.64 起，该选项同时编译 [Part 2 直接对象和 OAMD](formats/ac4-oamd.md)，对应 `ac4_direct_objects`、`ac4_oamd`。从 1.79 起，ASF 还需报告 `ac4_oamd_precision`，支持[扩展精度位置](formats/ac4-oamd.md#扩展精度位置)。从 1.80 起还需报告 `ac4_oamd_zones`，提供[分区属性](formats/ac4-oamd.md#扬声器分区)和独立的点增益计算。读取器交付增益处理前的 PCM 和所选更新。[扬声器渲染](formats/ac4-scene.md)还需启用 libear 的场景渲染路径。ABI 1.65 起，ASF 另提供 [A-JOC 静态下混](#ac-4-a-joc)。
+四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。ABI 1.64 起，该选项同时编译 [Part 2 直接对象和 OAMD](formats/ac4-oamd.md)，对应 `ac4_direct_objects`、`ac4_oamd`。从 1.79 起，ASF 还需报告 `ac4_oamd_precision`，支持[扩展精度位置](formats/ac4-oamd.md#扩展精度位置)。从 1.80 起还需报告 `ac4_oamd_zones`，提供[分区属性](formats/ac4-oamd.md#扬声器分区)和独立的点增益计算。1.82 起 ASF 另提供 `ac4_oamd_divergence` 和[水平发散目标增益](formats/ac4-scene.md#水平发散)。读取器交付增益处理前的 PCM 和所选更新。[扬声器渲染](formats/ac4-scene.md)还需启用 libear 的场景渲染路径。ABI 1.65 起，ASF 另提供 [A-JOC 静态下混](#ac-4-a-joc)。
 
 本地构建 `core` 只需 [KISS FFT 131.2.0 源码包](../third_party/kissfft/pinned.json)和 [ETSI TS 103 190-1 V1.4.1 电子附件 ZIP](../third_party/etsi/ac4-asf-pinned.json)。将两份材料保留在本机，使用前核对[附件声明](../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。已启用 ACE 或 JOC 时，ASF 复用同一个双精度 KISS FFT 前缀。
 

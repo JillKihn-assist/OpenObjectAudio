@@ -1,6 +1,6 @@
 # MPEG-H LC 主节目
 
-libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-主节目)从裸 MHAS 包或外置配置加原始帧输出交错的浮点 PCM，支持声道床、对象及二者的组合，也可单独解码[一阶环境声场](#一阶环境声场)。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
+libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-主节目)从裸 MHAS 包或外置配置加原始帧输出交错的浮点 PCM，支持声道床、对象及二者的组合，也可单独解码[一至三阶固定环境声场](#固定环境声场)。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
 
 ## 原生读取器
 
@@ -49,17 +49,26 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 
 各 FD 模式自动按配置选择。C 宿主可查询 `OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS`。参见 [ISO/IEC 23008-9 §5.4](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=19)、[公开的帧语法表 7](https://patents.google.com/patent/US20180027278A1/en)及[边界测试](../../tests/mpegh_lengths.py)。
 
-## 一阶环境声场
+## 固定环境声场
 
-`mpegh-hoa` 接收一个类型 3 的信号组。四个传输槽由单路或成对的频域元素提供，接在未分片的扩展 7 之后。可在最前面带一个 AudioPreRoll。输出 `profile=mpegh_hoa_fd`，`hoa_order=1`，`hoa_normalization=n3d`。每个采样点按 ACN 顺序交错存储 W、Y、Z、X，扬声器列表为空。
+`mpegh-hoa` 接收一个类型 3 的信号组。传输槽由单路或成对的频域元素提供，接在未分片的扩展 7 之后。可在最前面带一个 AudioPreRoll。输出 `profile=mpegh_hoa_fd`，`hoa_order` 为实际阶次，`hoa_normalization=n3d`。第 n 阶含 (n+1)² 个 ACN 分量，按采样点交错存储，前四路为 W、Y、Z、X，扬声器列表为空。
 
-[解码器](../../src/mpegh/hoa.hpp)限定单层、`HoaOrder=MinAmbHoaOrder=1`，所有传输槽固定分配给环境分量。屏幕相对位置、近场补偿、相位去相关、子带预测和参数子带均关闭。独立 AU 传送绝对增益历史。相依 AU 可沿用历史或重新发送。配置见 [ISO/IEC 23008-3 修订表 188](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=9)，级别限制见 [ISO/IEC 23008-9 §5.34.2.14–16](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=52)。
+| 阶次 | 固定传输槽与输出分量 | 最低 LC 级别 | 绝对增益指数下限 |
+| --- | ---: | ---: | ---: |
+| 1 | 4 | 1 | −3 |
+| 2 | 9 | 2 | −4 |
+| 3 | 16 | 3 | −5 |
 
-1. 还原各槽增益。最大指数取 E，绝对历史用 ⌈log₂(E+4)⌉ 位传送，减 3 得 p。一元码前导零数为 0、1、z≥2 时，变化量 d 分别为 0、−1、z−1。末态 p′=p−d。实现接收 p 和 p′ 在 [−3,E] 内、d 在 [−1,6] 内的组合。平滑帧的第 i 点乘以 2⁻ᵖ × (0.75+0.25 cos(πi/1023))⁻ᵈ。例外位为 1 时整帧乘以 2 的 −p′ 次方。参见[增益编码](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_spatial_encoder.c#L66-L105)和[逆增益](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_inverse_dyn_correction.c#L104-L132)。
-2. 将四个槽依次投影到正四面体的顶点。第一路在正上方，后三路的仰角正弦为 −1/3，方位为 0°、+120°、−120°，向左为正。每路单位方向 (x,y,z) 对应列向量 (1,√3y,√3z,√3x)，各路乘以对应列后相加。归一化见 [ETSI TS 103 589 表 4](https://www.etsi.org/deliver/etsi_ts/103500_103599/103589/01.01.01_60/ts_103589v010101p.pdf#page=11)，可与[编码端逆矩阵](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L1163-L1169)核对。
-3. 在完整 1,024 点上处理增益和声场，再按原 AU 时钟裁剪。声场变换自身增加 0 个采样点延迟。Python 的 `block.scene()` 用四个分量创建一个 HOA 元素。扬声器渲染消费重构后的系数。整帧裁去时保留频谱和增益历史。
+级别同时限制[核心解码的信号数](https://cdn.standards.iteh.ai/samples/69561/ec70834608554951a3f0a93c53e419bb/ISO-IEC-23008-3-2015-Amd-3-2017.pdf#page=10)和参考布局。上表适用于固定环境分配。
 
-[自写信号测试](../../tests/mpegh_hoa.py)覆盖三种元素排列、逐元素长度、预卷、重置、整帧裁剪、两种 MP4 轨道的编辑和扬声器输出。可变环境分配、主导方向或向量、高阶编码及厂商解码器互通仍待验证。
+[解码器](../../src/mpegh/hoa.hpp)限定单层、`HoaOrder=MinAmbHoaOrder`，所有传输槽固定分配给环境分量。屏幕相对位置、近场补偿、相位去相关、子带预测和参数子带均关闭。独立 AU 传送绝对增益历史。相依 AU 可沿用历史或重新发送。配置见 [ISO/IEC 23008-3 修订表 188](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=9)，级别限制见 [ISO/IEC 23008-9 §5.34.2.14–16](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=52)。
+
+1. 还原各槽增益。传输槽数为 N，偏置 B = ⌈log₂(1.5 N)⌉。最大指数取 E，绝对历史用 ⌈log₂(E+B+1)⌉ 位传送，减 B 得 p。一元码前导零数为 0、1、z≥2 时，变化量 d 分别为 0、−1、z−1。末态 p′=p−d。实现接收 p 和 p′ 在 [−B,E] 内、d 在 [−1,6] 内的组合。平滑帧的第 i 点乘以 2⁻ᵖ × (0.75+0.25 cos(πi/1023))⁻ᵈ。例外位为 1 时整帧乘以 2 的 −p′ 次方。参见[增益编码](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_spatial_encoder.c#L66-L105)和[逆增益](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_inverse_dyn_correction.c#L104-L132)。
+2. 一阶将四个槽依次投影到正四面体的顶点。第一路在正上方，后三路的仰角正弦为 −1/3，方位为 0°、+120°、−120°，向左为正。每路单位方向 (x,y,z) 对应列向量 (1,√3y,√3z,√3x)，各路乘以对应列后相加。归一化见 [ETSI TS 103 589 表 4](https://www.etsi.org/deliver/etsi_ts/103500_103599/103589/01.01.01_60/ts_103589v010101p.pdf#page=11)，可与[编码端逆矩阵](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L1163-L1169)核对。
+3. 二、三阶按传输顺序使用 9 或 16 个 [Fliege–Maier 球面节点](https://www.personal.soton.ac.uk/jf1w07/nodes/nodes.html)。方向从[参考编码变换](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L1170-L1284)的逆矩阵第一阶行求得，再与原始节点核对。每个方向计算 N3D 实球谐，按 ACN = ℓ(ℓ+1)+m 排列，负 m 取正弦，正 m 取余弦，省去 Condon–Shortley 相位。每个输出分量是该行与各槽信号的内积。[实球谐递推](../../src/hoa_basis.hpp)与 AllRAD 共用，球面积分权重只用于后续扬声器解码。
+4. 在完整 1,024 点上处理增益和声场，再按原 AU 时钟裁剪。声场变换自身增加 0 个采样点延迟。Python 的 `block.scene()` 用全部分量创建一个 HOA 元素。扬声器渲染消费重构后的系数。整帧裁去时保留频谱和增益历史。
+
+[自写信号测试](../../tests/mpegh_hoa.py)以各槽不同的频谱逐样本对照[独立递推](../../tests/fixtures/mpegh_hoa_higher.py)，覆盖单路和成对元素、元素数转义、逐元素长度、增益变化、预卷、整帧裁剪、电影编辑、扬声器及双耳输出。可变环境分配、主导方向或向量、四阶及以上编码及完整第三方解码器互通仍待验证。
 
 ## 声道组和扬声器顺序
 
