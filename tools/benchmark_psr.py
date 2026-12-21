@@ -4,12 +4,15 @@
 
 python3 -B tools/benchmark_psr.py --library build/libooa.so --reference old-sdk
 python3 -B tools/benchmark_psr.py --library sdk --native --case alternating paired
+python3 -B tools/benchmark_psr.py --library sdk --native --case two-shared two-crossing four-interleaved four-different
 
 Each case runs in a fresh process. A separate renderer warms up the first block.
 Timings exclude setup, warm-up, frame creation and DTS decoding. Peak RSS includes
 the Python host and retained output PCM. --native times the renderer_process
 ctypes call, excluding output allocation and copying. It retains the ctypes
 round trip and clock overhead. Neither mode measures a device callback.
+In the concurrent trajectories each object has its own signal and gain.
+The block budget applies to the complete mix.
 """
 import argparse
 from array import array
@@ -26,6 +29,13 @@ from time import perf_counter_ns, process_time_ns, thread_time_ns
 
 RATE = 48000
 CHANNELS = {"5.1": 6, "7.1": 8, "5.1.4": 10, "7.1.4": 12}
+# A follows the wide-arc-cap path. B traverses it in reverse.
+SWEEP = ((-.73, .52, -.31), (.39, .68, .62))
+PATHS = {"A": SWEEP, "B": SWEEP[::-1],
+         "C": ((.13, -.73, .69), (.66, -.82, -.39)),
+         "D": ((-.61, -.33, -.17), (-.89, .39, .78)),
+         "E": ((.65, .14, -.07), (.57, .58, .73))}
+MULTI = {"two-shared": "AA", "two-crossing": "AB", "four-interleaved": "ABAB", "four-different": "ACDE"}
 # Arc/cap mode, horizontal width, vertical height or aperture (degrees).
 CASES = {
     "point": (False, 0, 0),
@@ -34,6 +44,7 @@ CASES = {
     "arc": (True, 354, 0),
     "cap": (True, 0, 354),
     "wide-arc-cap": (True, 354, 354),
+    **{case: (True, 354, 354) for case in MULTI},
     "alternating": (True, 354, 354),
     "paired": (True, 354, 354),
     "paired-high": (True, 150, 90),
@@ -56,17 +67,18 @@ def frames(lib, case, args):
             yield from reader.decode([(args.dts_dir / case).read_bytes()])
         return
 
-    for cycle in range(args.cycles):
-        yield from synthetic_cycle(lib, case, args, cycle * args.frames * args.blocks)
-
-
-def synthetic_cycle(lib, case, args, origin):
-    from ooa import scene as s
     from ooa.render import create_native
+    for cycle in range(args.cycles):
+        for scene in synthetic_cycle(case, args, cycle * args.frames * args.blocks):
+            yield create_native(lib, scene)
+
+
+def synthetic_cycle(case, args, origin):
+    from ooa import scene as s
 
     n = args.frames
     duration = n * args.blocks
-    a, b = (-.73, .52, -.31), (.39, .68, .62)
+    a, b = SWEEP
     if case == "horizontal":
         a, b = (-.73, .52, 0.), (.39, .68, 0.)
     if case in ("meridian", "polar-cap"):
@@ -94,6 +106,14 @@ def synthetic_cycle(lib, case, args, origin):
         elements += (s.Element(11, "object", (2,), (), point_controls=controls),)
         ids += (2,)
         motions += (s.Update(11, "physical_linear", "initial", origin, origin, other, other),)
+    if case in MULTI:
+        for i, path in enumerate(MULTI[case][1:], 1):
+            key = 7 + i * 4
+            x, y = PATHS[path]
+            elements += (s.Element(key, "object", (i + 1,), (), point_controls=controls),)
+            ids += (i + 1,)
+            motions += (s.Update(key, "physical_linear", "initial", origin, end,
+                                 s.Endpoint(x, i / 4), s.Endpoint(y, 1 - i / 8)),)
     for start in range(0, duration, n):
         # Local indices repeat the input waveform and path at the same
         # speed. The renderer's frame and update times keep advancing.
@@ -118,11 +138,9 @@ def synthetic_cycle(lib, case, args, origin):
                 updates.append(s.Update(7, "physical_linear", "initial" if i == start else "update",
                                         origin + i, origin + i, point, point))
             motions = tuple(updates)
-        signals = (array("f", ((i % 251 - 125.5) / 256 for i in range(start, start + n))),)
-        if case == "two-holds":
-            signals += (array("f", ((i % 61 - 30.5) / 128 for i in range(start, start + n))),)
-        frame = s.SceneFrame(0, RATE, clock, n, (0, n), ids, signals, elements, motions)
-        yield create_native(lib, frame)
+        signals = tuple(array("f", ((i % period - period / 2) / divisor for i in range(start, start + n)))
+                        for period, divisor in ((251, 256), (61, 128), (109, 256), (43, 128))[:len(ids)])
+        yield s.SceneFrame(0, RATE, clock, n, (0, n), ids, signals, elements, motions)
 
 
 def peak_mib():

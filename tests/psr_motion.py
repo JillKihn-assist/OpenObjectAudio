@@ -2,6 +2,9 @@
 """Check large PSR motion across block boundaries and random entry points."""
 from argparse import ArgumentParser
 from array import array
+from contextlib import ExitStack
+from dataclasses import replace
+import math
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -28,6 +31,105 @@ def capture(lib, layout, case, size, start, duration, cycles=1):
     return planes
 
 
+def controlled(scene):
+    """Four objects with distinct controls and a mid-block fork into two paths."""
+    from ooa import Speaker, scene as s
+
+    a, b, c, d = scene.elements
+    control = replace(b.point_controls, excluded=(Speaker(2, "centre", 0, (0, 0, 1)),))
+    b = replace(b, point_controls=control, gain_smoothing=.94)
+    if scene.start_sample == scene.sample_count:
+        # Change the radius and spread on B only. B and D then turn together.
+        n = scene.sample_count
+        b = replace(b, point_geometry=s.PointGeometry(radii=(s.PointRadius(n // 4, n // 3, .5, 2.),)),
+                    point_controls=replace(control, spreads=(s.PointSpread(0, n // 2, 354, 354),
+                                                             s.PointSpread(n // 2, n, 120, 66))))
+        turn = s.Update(b.id, "physical_linear", "update", n + 3 * n // 4, 2 * n,
+                        s.Endpoint((1., 0., 0.), .4), s.Endpoint((0., 1., 0.), .7))
+        path = scene.updates[0]
+        shared = tuple(replace(u, end_sample=turn.begin_sample,
+                               first=replace(u.first, position=path.first.position),
+                               last=replace(u.last, position=path.last.position)) for u in scene.updates)
+        scene = replace(scene, updates=shared + (turn, replace(turn, element_id=d.id)))
+    return replace(scene, elements=(a, b, c, d))
+
+
+def check_mix(lib, layout, case):
+    # Compare every sample to a sum of independently rendered stems. Keep
+    # a separate renderer for each stem so their gain histories stay live.
+    panner = "psr-5.1" if layout == "5.1" else "psr-auto"
+    cfg = SimpleNamespace(frames=129, blocks=3)
+    base = "four-interleaved" if case == "controlled" else case
+    with ExitStack() as stack:
+        def renderer():
+            return stack.enter_context(lib.renderer(layout, sample_rate=psr.RATE, point_panner=panner))
+
+        mix = renderer()
+        stems = [renderer() for _ in psr.MULTI[base]]
+        peak_error = 0.
+        for scene in psr.synthetic_cycle(base, cfg, 0):
+            if case == "controlled":
+                scene = controlled(scene)
+            actual = mix.process(scene)
+            outputs = []
+            for stem, element in zip(stems, scene.elements):
+                single = replace(scene, elements=(element,), signal_ids=element.signal_ids,
+                                 planes=(scene.plane(element.signal_ids[0]),),
+                                 updates=tuple(u for u in scene.updates if u.element_id == element.id))
+                block = stem.process(single)
+                if not any(map(any, block.planes)):
+                    raise ValueError((layout, case, scene.start_sample, element.id, "silent stem"))
+                outputs.append(block.planes)
+            for ch, plane in enumerate(actual.planes):
+                for i, parts in enumerate(zip(*(planes[ch] for planes in outputs))):
+                    error = abs(plane[i] - math.fsum(parts))
+                    # One binary32 rounding allowance per addend, including cancellation.
+                    if not error <= len(parts) * 2**-24 * sum(map(abs, parts)):
+                        raise ValueError((layout, case, scene.start_sample + i, ch, plane[i], parts))
+                    peak_error = max(peak_error, error)
+    return peak_error
+
+
+def check_retry(lib):
+    import ctypes as C
+    import ooa
+    from ooa import scene as s
+
+    cfg = SimpleNamespace(frames=257, blocks=3)
+    options = dict(sample_rate=psr.RATE, point_panner="psr-auto")
+    with lib.renderer("7.1.4", **options) as renderer, lib.renderer("7.1.4", **options) as clean:
+        for scene in psr.synthetic_cycle("four-interleaved", cfg, 0):
+            scene = replace(scene, elements=tuple(replace(e, gain_smoothing=.95) for e in scene.elements))
+            n = scene.sample_count
+            if scene.start_sample == n:
+                # Object order takes precedence: the first hits the listener at
+                # the block's final sample, the second at the very first one.
+                a, b, c, d = scene.updates
+                left, right = s.Endpoint((-1., 0., 0.), 1.), s.Endpoint((1., 0., 0.), 1.)
+                late = replace(a, first=left, last=right, begin_sample=n, end_sample=3 * n - 2)
+                early = replace(b, first=left, last=right, begin_sample=0, end_sample=2 * n)
+                for first, failed in ((late, a), (a, b)):
+                    updates = (first, early, replace(first, element_id=c.element_id),
+                               replace(early, element_id=d.element_id))
+                    try:
+                        renderer.process(replace(scene, updates=updates))
+                    except ooa.Error as exc:
+                        info = exc.diagnostic
+                        if (exc.status_name != "unsupported" or info["stage"] != "scene_render" or info["sample"] != n
+                                or (lib.abi >= (1, 90) and info["element"] != failed.element_id)):
+                            raise ValueError(("error precedence", info)) from exc
+                    else:
+                        raise ValueError("accepted an undefined direction")
+            actual = renderer.process(scene)
+            expected = clean.process(scene)
+            if actual.planes != expected.planes or actual.start_sample != scene.start_sample:
+                raise ValueError(("history after retry", scene.start_sample))
+            diagnostic = ooa.sized(ooa.DiagnosticStruct)
+            status = ooa.render._call(lib, "renderer_diagnostic", renderer._live(), C.addressof(diagnostic))
+            if status or diagnostic.status or diagnostic.element_known:
+                raise ValueError(("stale element diagnostic", scene.start_sample))
+
+
 def verify(lib):
     checks = samples = 0
 
@@ -46,13 +148,15 @@ def verify(lib):
     for layout in psr.CHANNELS:
         for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "paired-high", "polar-cap"):
             compare(layout, case, 2048, 256, ((64, 0), (32, 992), (128, 1664)))
+        for case in psr.MULTI:
+            compare(layout, case, 512, 256, ((64, 0), (32, 224)))
     # One-sample frames force scalar integration. Odd blocks change which
     # consecutive centres can share a face lookup, including after a seek.
     for layout in ("5.1.4", "7.1.4"):
-        for case in ("wide-rectangle", "wide-arc-cap", "horizontal", "paired-high", "meridian"):
+        for case in ("wide-rectangle", "wide-arc-cap", "horizontal", "paired-high", "meridian", *psr.MULTI):
             compare(layout, case, 255, 255, ((1, 0), (15, 45)))
     # Running for longer must not slow down the path or reset its clock.
-    for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "paired-high"):
+    for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "paired-high", *psr.MULTI):
         once = capture(lib, "7.1.4", case, 32, 0, 96)
         repeated = capture(lib, "7.1.4", case, 32, 0, 96, cycles=3)
         for index, (plane, expected) in enumerate(zip(repeated, once)):
@@ -61,6 +165,9 @@ def verify(lib):
             samples += len(plane)
         checks += 1
     print(f"{checks} PSR motion comparisons, {samples} identical channel samples")
+    errors = [check_mix(lib, layout, case) for layout in psr.CHANNELS for case in (*psr.MULTI, "controlled")]
+    print(f"{len(errors)} independent stem comparisons, maximum absolute mix error {max(errors):.9g}")
+    check_retry(lib)
 
 
 if __name__ == "__main__":

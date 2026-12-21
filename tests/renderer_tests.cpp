@@ -2237,6 +2237,30 @@ void psr_motion() {
         rejects(*setup.renderer, scene, error);
         crossing.first.gain = 1;
     }
+    // Element order wins even if the second object fails at sample 0 and
+    // the first reaches the listener much later on their shared path.
+    auto pair = [&](double height, double gain) {
+        PhysicalRamp ramp{0, 32, {{0, 1, 0}, 1}, {{0, -1, height}, 1}};
+        auto data = point(0, 33, ramp);
+        ramp.first.gain = gain;
+        data.elements.push_back({kit, MonoObject{voice, ramp, {}}});
+        for (auto& element : data.elements)
+            element.point_controls = PointControls{0, true, {}, {{0, 33, 60, 90}}};
+        auto result = SceneFrame::create(data, {{singer, .9}, {kit, .8}});
+        check(bool(result), "shared PSR motion with independent smoothing");
+        return result.frame;
+    };
+    const auto first = setup.renderer->process(*pair(0, 1e100));
+    check(!first.audio && first.error == RenderError::undefined_physical_direction && first.element == singer,
+          "first PSR object reports the later crossing");
+    const auto second = setup.renderer->process(*pair(.25, 1e100));
+    check(!second.audio && second.error == RenderError::numeric_overflow && second.element == kit,
+          "second PSR object reports its own overflow");
+    const auto retry = setup.renderer->process(*pair(.25, .5));
+    setup.renderer->reset(7);
+    const auto fresh = setup.renderer->process(*pair(.25, .5));
+    check(retry.audio && fresh.audio && retry.audio->planes == fresh.audio->planes,
+          "failed PSR objects leave the clock and smoothing histories intact");
     auto sample = [&](PhysicalRamp ramp, bool arc, std::int64_t at, std::uint32_t count) {
         setup.renderer->reset(7);
         auto data = point(at, count, ramp);

@@ -723,6 +723,10 @@ ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const 
 #endif
             diagnostic.detail = int32_t(v.error);
             if (!v.audio) {
+                if (v.element) {
+                    diagnostic.element_known = 1;
+                    diagnostic.element_index = static_cast<uint64_t>(*v.element);
+                }
                 scene_status = map(v.error);
                 return;
             }

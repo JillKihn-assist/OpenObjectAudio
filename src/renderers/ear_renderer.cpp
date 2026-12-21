@@ -330,6 +330,8 @@ struct ObjectCalculator {
         PsrKey key;
         detail::PsrExtentPower value;
     };
+    static constexpr unsigned tracks = 4;
+    static constexpr unsigned tile = 4;
     std::array<PsrEntry, 8> psr_cache{};
     std::size_t psr_used{}, psr_next{};
     std::unique_ptr<detail::psr::ExtentScratch> psr_scratch;
@@ -341,6 +343,7 @@ struct ObjectCalculator {
     }
     std::vector<Loudspeaker> loudspeakers; // In channel lock priority order.
     std::vector<double> power, moved;
+    Gains physical_values;
     std::vector<float> scaled; // An object's signal with its IAMF gains.
     // Directional loudspeakers at their nominal positions, in channel order, and
     // for each the groups of others to take its power when it is excluded.
@@ -828,16 +831,19 @@ struct ObjectCalculator {
         out.apply(input, sample - origin, stop - sample, last, last);
     }
 
+    static bool same_position(CartesianPosition a, CartesianPosition b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z;
+    }
+
     void render(const PhysicalRamp& ramp, const float* input, ObjectBuffer& out,
                 std::int64_t origin, std::int64_t sample, std::int64_t stop, const PointPanning& controls,
                 PhysicalSpan span) {
-        Gains values(targets.size());
-        const auto& a = ramp.first.position;
-        const auto& b = ramp.last.position;
+        physical_values.resize(targets.size());
+        auto& values = physical_values;
         // A gain-only fade reuses the same directional powers for this
         // control interval. Keep gain interpolation and smoothing sample-exact.
         const bool fixed_psr = (psr_5_1 || psr_auto) && part == Part::direct &&
-                               a.x == b.x && a.y == b.y && a.z == b.z;
+                               same_position(ramp.first.position, ramp.last.position);
         const auto first = sample;
         for (; sample < std::min(stop, ramp.end_sample); ++sample) {
             const auto state = sample_physical(ramp, sample);
@@ -912,11 +918,17 @@ struct ObjectCalculator {
         return scaled.data();
     }
 
-    void render(const SceneElement& element, const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
-                RenderedAudio& out, Planes* diffuse_bus, const History& prior, History& next) {
+    struct Cursor {
+        PointPanning panning;
+        std::span<const PointSpread> spreads;
+        std::span<const PointRadius> radii;
+        const ObjectMotion* active{};
+        std::span<const ObjectMotion> updates;
+    };
+
+    void prepare(Cursor& cursor, const SceneElement& element, const MonoObject& object,
+                 const SceneFrame& frame, ObjectBuffer& buffer, const RenderedAudio& out, const History& prior) {
         const auto id = element.id;
-        part = Part::direct;
-        const auto* input = input_of(object, frame, out.info);
         buffer.lambda = frame.gain_smoothing(id);
         if (buffer.lambda != 0.0) {
             const auto it = prior.find(id);
@@ -925,28 +937,11 @@ struct ObjectCalculator {
             else
                 buffer.previous.assign(targets.size(), 0.0);
         }
-        render_part(object, input, buffer, out, detail::select_mixes(element, out.layout),
-                    element.point_controls ? &*element.point_controls : nullptr,
-                    element.point_geometry ? &*element.point_geometry : nullptr);
-        if (std::holds_alternative<PhysicalRamp>(object.updates.empty() ? object.initial : object.updates.back()))
-            next.emplace(id, std::move(buffer.previous));
-        for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
-        if (!diffuse_motion(object.initial) &&
-            std::none_of(object.updates.begin(), object.updates.end(), diffuse_motion))
-            return;
-        if (!diffuse_bus) throw RenderError::diffuse_without_decorrelation;
-        part = Part::diffuse;
-        render_part(object, input, buffer, out);
-        part = Part::direct;
-        for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], (*diffuse_bus)[targets[c]]);
-    }
-
-    void render_part(const MonoObject& object, const float* input, ObjectBuffer& buffer, const RenderedAudio& out,
-                     std::span<const LayoutMix* const> mixes = {}, const PointControls* controls = nullptr,
-                     const PointGeometry* geometry = nullptr) {
-        PointPanning panning;
-        std::span<const PointSpread> spreads;
-        std::span<const PointRadius> radii;
+        auto& [panning, spreads, radii, active, updates] = cursor;
+        active = &object.initial;
+        updates = object.updates;
+        const auto& controls = element.point_controls;
+        const auto& geometry = element.point_geometry;
         if (geometry) {
             radii = geometry->radii;
             if (geometry->screen && screen) {
@@ -974,20 +969,46 @@ struct ObjectCalculator {
                 if (buffer.lambda) buffer.previous[feed] = 0;
             }
         }
+    }
+
+    void render(const SceneElement& element, const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
+                RenderedAudio& out, Planes* diffuse_bus, const History& prior, History& next) {
+        part = Part::direct;
+        const auto* input = input_of(object, frame, out.info);
+        Cursor cursor;
+        prepare(cursor, element, object, frame, buffer, out, prior);
+        render_part(cursor, object, input, buffer, out, 0, out.info.sample_count,
+                    detail::select_mixes(element, out.layout));
+        if (std::holds_alternative<PhysicalRamp>(object.updates.empty() ? object.initial : object.updates.back()))
+            next.emplace(element.id, std::move(buffer.previous));
+        for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
+        if (!diffuse_motion(object.initial) &&
+            std::none_of(object.updates.begin(), object.updates.end(), diffuse_motion))
+            return;
+        if (!diffuse_bus) throw RenderError::diffuse_without_decorrelation;
+        part = Part::diffuse;
+        cursor = Cursor{{}, {}, {}, &object.initial, object.updates};
+        render_part(cursor, object, input, buffer, out, 0, out.info.sample_count);
+        part = Part::direct;
+        for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], (*diffuse_bus)[targets[c]]);
+    }
+
+    void render_part(Cursor& cursor, const MonoObject& object, const float* input, ObjectBuffer& buffer,
+                     const RenderedAudio& out, unsigned first, unsigned limit,
+                     std::span<const LayoutMix* const> mixes = {}) {
+        auto& [panning, spreads, radii, active, updates] = cursor;
         const auto origin = out.info.start_sample;
-        auto begin = origin;
-        const ObjectMotion* active = &object.initial;
-        auto update = object.updates.begin();
+        auto begin = origin + first;
         const auto render_until = [&](std::int64_t stop) {
             // Updates covered by a matrix still determine the position
             // and ramp phase when ordinary panning resumes.
             while (begin < stop) {
                 auto motion_end = stop;
-                if (update != object.updates.end()) {
-                    const auto at = std::visit([](const auto& ramp) { return ramp.begin_sample; }, *update);
+                if (!updates.empty()) {
+                    const auto at = std::visit([](const auto& ramp) { return ramp.begin_sample; }, updates.front());
                     if (at <= begin) {
-                        active = &*update;
-                        ++update;
+                        active = &updates.front();
+                        updates = updates.subspan(1);
                         continue;
                     }
                     motion_end = std::min(stop, at);
@@ -1008,8 +1029,8 @@ struct ObjectCalculator {
                         end = std::min(end, origin + current.begin);
                     }
                 };
-                if (controls) at_sample(spreads, panning.spread);
-                if (geometry) at_sample(radii, panning.radius);
+                at_sample(spreads, panning.spread);
+                at_sample(radii, panning.radius);
                 const PhysicalSpan span{object, end};
                 end = std::min(end, motion_end);
                 std::visit([&](const auto& ramp) {
@@ -1039,7 +1060,111 @@ struct ObjectCalculator {
             buffer.filter(input, mix->begin, mix->end - mix->begin, row);
             begin = origin + mix->end;
         }
-        render_until(origin + out.info.sample_count);
+        render_until(origin + limit);
+    }
+
+    static bool same_grid(const SceneElement& a, const SceneElement& b) {
+        const auto& x = *a.point_controls;
+        const auto& y = *b.point_controls;
+        if (x.arc_cap != y.arc_cap || !std::ranges::equal(x.spreads, y.spreads,
+            [](const PointSpread& l, const PointSpread& r) {
+                return l.begin == r.begin && l.end == r.end && l.first == r.first && l.second == r.second;
+            })) return false;
+        const auto& g = a.point_geometry;
+        const auto& h = b.point_geometry;
+        if (!g || !h) return !g && !h;
+        if (g->screen.has_value() != h->screen.has_value()) return false;
+        if (g->screen && (g->screen->width_azimuth != h->screen->width_azimuth ||
+                          g->screen->aspect_ratio != h->screen->aspect_ratio)) return false;
+        return std::ranges::equal(g->radii, h->radii, [](const PointRadius& l, const PointRadius& r) {
+            return l.begin == r.begin && l.end == r.end && l.radius == r.radius && l.radius_aux == r.radius_aux;
+        });
+    }
+
+    // Interleaving unrelated paths evicts the two sets of ray hints. Only
+    // schedule a slice when a path recurs, using metadata as a hint. Each
+    // power hit still compares the actual projected direction and controls.
+    unsigned shared_tracks(std::span<const SceneElement> elements, std::int64_t start) const {
+        if (!psr_scratch || elements.size() < 2) return 0;
+        const auto same_path = [](const ObjectMotion& a, const ObjectMotion& b) {
+            const auto& x = std::get<PhysicalRamp>(a);
+            const auto& y = std::get<PhysicalRamp>(b);
+            return x.begin_sample == y.begin_sample && x.end_sample == y.end_sample &&
+                   same_position(x.first.position, y.first.position) && same_position(x.last.position, y.last.position);
+        };
+        std::array<const MonoObject*, 2> paths{};
+        unsigned distinct = 0, count = 0;
+        for (unsigned i = 0; i < elements.size() && i < tracks; ++i) {
+            const auto& element = elements[i];
+            // Held positions and snapped sources already reuse the short
+            // direction ring without breaking up their constant-gain spans.
+            if (!element.point_controls || element.point_controls->spreads.empty() ||
+                element.point_controls->snap_angle || !element.layout_mixes.empty()) break;
+            const auto& object = std::get<MonoObject>(element.content);
+            const auto& ramp = std::get<PhysicalRamp>(object.initial);
+            if (object.updates.empty() && (ramp.end_sample <= start ||
+                same_position(ramp.first.position, ramp.last.position))) break;
+            if (i && !same_grid(elements.front(), element)) break;
+            if (std::ranges::any_of(std::span(paths).first(distinct), [&](const MonoObject* other) {
+                return same_path(object.initial, other->initial) &&
+                       std::ranges::equal(object.updates, other->updates, same_path);
+            })) count = i + 1;
+            else if (distinct < paths.size()) paths[distinct++] = &object;
+            else break;
+        }
+        return count;
+    }
+
+    // Visit neighbouring spread objects in short time slices. Their powers
+    // can share the direction ring, while input, exclusions, gain smoothing
+    // and the order of floating-point additions stay local to each object.
+    RenderResult render_tracks(std::span<const SceneElement> elements, const SceneFrame& frame,
+                               ObjectBuffer& buffer, RenderedAudio& out, const History& prior, History& next) {
+        part = Part::direct;
+        struct Track {
+            Cursor cursor;
+            const float* input{};
+            double lambda{};
+            std::vector<double> previous;
+        };
+        std::array<Track, tracks> batch;
+        for (unsigned i = 0; i < elements.size(); ++i) {
+            const auto& element = elements[i];
+            const auto& object = std::get<MonoObject>(element.content);
+            auto& track = batch[i];
+            // Point controls require physical ramps without IAMF gain tracks.
+            track.input = frame.plane(object.signal)->samples.data();
+            prepare(track.cursor, element, object, frame, buffer, out, prior);
+            track.lambda = buffer.lambda;
+            track.previous = std::move(buffer.previous);
+        }
+        RenderResult failure{};
+        for (unsigned offset = 0; offset < out.info.sample_count && !elements.empty();) {
+            const auto end = offset + std::min(tile, out.info.sample_count - offset);
+            for (unsigned i = 0; i < elements.size(); ++i) {
+                auto& track = batch[i];
+                buffer.lambda = track.lambda;
+                buffer.previous = std::move(track.previous);
+                try {
+                    render_part(track.cursor, std::get<MonoObject>(elements[i].content), track.input, buffer,
+                                out, offset, end);
+                } catch (RenderError error) {
+                    // Earlier elements still take precedence at later samples.
+                    failure = {error, {}, elements[i].id};
+                    elements = elements.first(i);
+                    break;
+                }
+                track.previous = std::move(buffer.previous);
+                for (std::size_t c = 0; c < targets.size(); ++c)
+                    for (unsigned j = offset; j < end; ++j)
+                        out.planes[targets[c]][j] += buffer.planes[c][j];
+            }
+            offset = end;
+        }
+        if (failure.error == RenderError::none)
+            for (unsigned i = 0; i < elements.size(); ++i)
+                next.emplace(elements[i].id, std::move(batch[i].previous));
+        return failure;
     }
 };
 
@@ -1592,13 +1717,23 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
     // Objects absent from this frame release their history at the same point.
     ObjectCalculator::History next_gains;
     HoaCalculator::History next_filters;
-    for (const auto& element : data.elements) {
+    auto pending = std::span(data.elements);
+    while (!pending.empty()) {
+        const auto& element = pending.front();
         try {
             if (const auto* object = std::get_if<MonoObject>(&element.content)) {
                 if (!objects_) return {RenderError::unsupported_object_layout, {}, element.id};
                 if (!buffer) buffer.emplace(target_.size(), info.sample_count);
-                objects_->get().render(element, *object, frame, *buffer, out, diffuse ? &*diffuse : nullptr,
-                                       previous.objects_->history, next_gains);
+                auto& calculator = objects_->get();
+                if (const auto count = calculator.shared_tracks(pending, info.start_sample)) {
+                    auto result = calculator.render_tracks(pending.first(count), frame, *buffer, out,
+                                                           previous.objects_->history, next_gains);
+                    if (result.error != RenderError::none) return result;
+                    pending = pending.subspan(count);
+                    continue;
+                }
+                calculator.render(element, *object, frame, *buffer, out, diffuse ? &*diffuse : nullptr,
+                                  previous.objects_->history, next_gains);
             } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
                 render_bed(*bed, frame, out, adapt_bed_ ? &adm_direct_->get() : nullptr);
             } else if (const auto* hoa = std::get_if<HoaScene>(&element.content)) {
@@ -1618,6 +1753,7 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
         } catch (const std::exception&) {
             return {RenderError::backend_failure, {}, element.id};
         }
+        pending = pending.subspan(1);
     }
     // Commit the current presentation level before delay and FIR history.
     // A later gain change must leave samples already in the filters intact.
