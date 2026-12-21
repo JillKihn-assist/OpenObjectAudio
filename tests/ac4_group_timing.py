@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: Apache-2.0
+"""AC-4 A-JOC group timing, ETSI TS 103 190-2 §§4.8.3.4.2, 5.9.2 and 6.3.4."""
+import sys
+import unittest
+
+from ac4_ajoc_cli import AjocFile
+from ac4_mp4 import bits
+from ac4_precision import move, point
+from ac4_surround_cli import SPEAKERS
+from fixtures.ac4_adaptive import position, timing
+from fixtures.ac4_group_timing import group, packet
+
+
+# Explicit timings include the presence bit. With no individual Full
+# timing, the next bit selects either the group or the Core schedule.
+DMX_GROUP = [(0, 1)]
+UMX_GROUP = [(0, 2)]
+UMX_DMX = [(1, 2)]
+GROUP = timing(9, (0, 0), (3, 1))
+CORE = timing(17, (1, 2))
+FULL = timing(5, (8, 0))
+GROUP_TIMES = [(9, 0), (105, 512)]
+CORE_TIMES = [(49, 1536)]
+FULL_TIMES = [(261, 0)]
+DOWN = (11, 27)
+UP = (49, 34, 22)
+
+
+def properties(xs, lfe=False, *, twice=False):
+    # Object-major. The second update moves every point one grid step.
+    fields = [(2, 3)] * lfe * (1 + twice)
+    for x in xs:
+        fields += position(x)
+        if twice:
+            fields += move(1, 0, 0)
+    return fields
+
+
+def decode(mode, *units):
+    raw = b''.join(units)
+    with library.ac4_reader(ajoc=mode) as reader:
+        return list(reader.decode(raw[i:i+7] for i in range(0, len(raw), 7)))
+
+
+class GroupTiming(AjocFile):
+    def check_updates(self, block, xs, times, lfe=False):
+        width = len(xs) + lfe
+        self.assertTrue(block.oamd_bound)
+        self.assertEqual((block.channels, block.object_count, block.lfe_first), (width, width, lfe))
+        self.assertEqual([(u.signal_index, u.sample_offset, u.ramp_samples) for u in block.object_updates],
+                         [(j, t, r) for t, r in times for j in range(width)])
+        self.assertTrue(all(u.active and u.gain == 1 for u in block.object_updates))
+        self.assertEqual([(u.x, u.y, u.z) for u in block.object_updates if u.signal_index >= lfe],
+                         [((x+i)/62, 34/62, .2) for i in range(len(times)) for x in xs])
+
+    def check_pcm(self, mode, external, inline, *, cli=False):
+        block, = decode(mode, external)
+        reference, = decode(mode, inline)
+        self.assertEqual((block.start_sample, block.frames, block.sample_rate), (0, 2048, 48000))
+        self.assertEqual(block.pcm, reference.pcm)
+        self.assertEqual(block.object_updates, reference.object_updates)
+        self.assertTrue(all(any(block.pcm[ch::block.channels]) for ch in range(block.channels)))
+        if cli and self.tool:
+            kind = 'ac4-ajoc-' + mode.replace('_', '-')
+            self.assertEqual(self.run_file(external, kind=kind), self.run_file(inline, kind=kind))
+        return block
+
+    def test_static_bed_and_reconstructed_signals(self):
+        for lfe in (False, True):
+            props = properties(UP, lfe, twice=True)
+            external = packet(0, UMX_GROUP + props, lfe=lfe, oamd=group(GROUP, common=True))
+            inline = packet(0, GROUP + props, lfe=lfe)
+            bed = self.check_pcm('core', external, inline)
+            self.assertEqual((bed.speakers, bed.oamd_bound, bed.object_updates), (SPEAKERS[3+lfe], False, ()))
+            for mode in (('wet',) if lfe else ('objects', 'wet')):
+                with self.subTest(mode=mode, lfe=lfe):
+                    block = self.check_pcm(mode, external, inline, cli=True)
+                    self.check_updates(block, UP, GROUP_TIMES, lfe)
+        self.assertTrue(library.capabilities()['ac4_ajoc_group_timing'])
+
+    def test_adaptive_timing_sources(self):
+        # The DMX and UMX object counts and positions stay distinct even
+        # when one schedule supplies both sides.
+        shared, core, full = (GROUP, GROUP_TIMES), (CORE, CORE_TIMES), (FULL, FULL_TIMES)
+        for down, up, (dref, dt), (uref, ut) in (
+                (DMX_GROUP, UMX_GROUP, shared, shared),
+                (DMX_GROUP, UMX_DMX, shared, shared),
+                (DMX_GROUP, FULL, shared, full),
+                (CORE, UMX_GROUP, core, shared),
+                (CORE, UMX_DMX, core, core),
+                (CORE, FULL, core, full)):
+            for lfe in (False, True):
+                d = properties(DOWN, lfe, twice=len(dt) == 2)
+                u = properties(UP, lfe, twice=len(ut) == 2)
+                external = packet(0, up + u, dmx=down + d, lfe=lfe, oamd=group(GROUP))
+                inline = packet(0, uref + u, dmx=dref + d, lfe=lfe)
+                for mode, xs, times in (('adaptive_core', DOWN, dt), ('adaptive', UP, ut)):
+                    with self.subTest(mode=mode, down=down, up=up, lfe=lfe):
+                        block = self.check_pcm(mode, external, inline, cli=up == UMX_GROUP and down == DMX_GROUP)
+                        self.check_updates(block, xs, times, lfe)
+
+    def test_dependency_bits_and_zero_updates(self):
+        # At 120000/1001 fps only the third AU includes sample 400.
+        # Its independent OAMD accompanies audio carrying position deltas.
+        # In the fourth AU only audio is independent and sends absolute positions.
+        units = [
+            packet(0, UMX_DMX + properties(UP, twice=True), dmx=DMX_GROUP + properties(DOWN, twice=True),
+                   oamd=group(GROUP), index=11),
+            packet(1, UMX_DMX, dmx=DMX_GROUP, oamd=group(timing(0)), index=11),
+            packet(2, UMX_GROUP + move(-2, 0, 0)*3, dmx=DMX_GROUP + move(2, 0, 0)*2,
+                   oamd=group(timing(16, (12, 1))), index=11),
+            packet(3, UMX_GROUP + properties(UP), dmx=DMX_GROUP + properties(DOWN),
+                   oamd=group(CORE), index=11, audio_independent=True, oamd_independent=False),
+        ]
+        for mode, xs, shift in (('adaptive_core', DOWN, 3), ('adaptive', UP, -1)):
+            with self.subTest(mode=mode):
+                blocks = decode(mode, *units)
+                self.assertEqual([(b.start_sample, b.frames) for b in blocks],
+                                 [(0, 400), (400, 400), (800, 401), (1201, 400)])
+                self.check_updates(blocks[0], xs, GROUP_TIMES)
+                self.check_updates(blocks[1], xs, [])
+                self.check_updates(blocks[2], [x+shift for x in xs], [(400, 512)])
+                self.check_updates(blocks[3], xs, CORE_TIMES)
+
+    def test_speaker_envelope(self):
+        if not library.can_render_adm_allocentric():
+            self.skipTest('Requires the allocentric renderer')
+        from ooa.ac4_scene import render_objects
+
+        # Tables 93–95. Offset code 11 adds 24 samples. Rise from sample
+        # 56 over 73 samples, fall from 344 using ramp table entry 7.
+        clock = [(1, 1), (0b1011, 4), (2, 3), (1, 6), (6, 3), (73, 11), (10, 6), (7, 3), (7, 4)]
+        off = [(2, 2)]
+        lfe = [(2, 3)] + off
+        down = DMX_GROUP + lfe + point(0, 0, 0) + off + point(62, 0, 0) + off
+        up = UMX_DMX + lfe + point(62, 0, 0) + off*3 + point(0, 62, 15) + off
+        unit = packet(0, up, dmx=down, lfe=True, oamd=group(clock))
+        for mode, routes in (('adaptive_core', {3: 0, 0: 1, 1: 2}), ('adaptive', {3: 0, 1: 1, 8: 3})):
+            block, = decode(mode, unit)
+            output, = render_objects(library, [block], layout='5.1.4')
+            self.assertEqual((output.sample_count, len(output.planes)), (2048, 10))
+            for ch, plane in enumerate(output.planes):
+                if ch not in routes:
+                    self.assertFalse(any(plane))
+                    continue
+                self.assertTrue(any(plane))
+                for i, sample in enumerate(plane):
+                    gain = max(0, min(1, (i-55)/74, (1345-i)/1002))
+                    self.assertAlmostEqual(sample, gain*block.pcm[i*block.channels+routes[ch]], delta=2e-8)
+
+    def reject(self, mode, unit, status):
+        with self.assertRaises(ooa.Error) as error:
+            decode(mode, unit)
+        self.assertEqual((error.exception.status_name, error.exception.diagnostic['stage']), (status, 'oamd'))
+
+    def test_group_boundaries_even_with_explicit_timings(self):
+        d, u = CORE + properties(DOWN), FULL + properties(UP)
+        common_only = group([(0, 1)], common=True)
+        good = packet(0, u, dmx=d, oamd=common_only)
+        # Additional data bytes are bounded inside the OAMD substream.
+        extra = bits([(1, 1), (1, 1), (0, 1), (1, 1), (0, 1), (0, 8), (0, 1)])
+        for mode in ('adaptive_core', 'adaptive'):
+            self.check_pcm(mode, good, packet(0, u, dmx=d))
+            for invalid in (group(GROUP)[:-1], group(GROUP) + b'\0', group(timing(0)),
+                            group(timing(0, (3, 0), (3, 1))), extra[:-1]):
+                with self.subTest(mode=mode, oamd=invalid):
+                    self.reject(mode, packet(0, u, dmx=d, oamd=invalid), 'corrupt')
+            self.reject(mode, packet(0, u, dmx=d, oamd=group(GROUP), oamd_independent=False), 'corrupt')
+            self.reject(mode, packet(0, u, dmx=d, oamd=extra), 'unsupported')
+            self.reject(mode, packet(0, u, dmx=DMX_GROUP + properties(DOWN), oamd=common_only), 'unsupported')
+
+    def test_full_without_source(self):
+        # Static Core has no DMX schedule. Adaptive Core can finish
+        # without decoding the Full metadata after the matrix.
+        fields = properties(UP, twice=True)
+        unit = packet(0, UMX_DMX + fields, oamd=group(GROUP))
+        self.reject('objects', unit, 'corrupt')
+        self.assertEqual(decode('core', unit)[0].pcm, decode('core', packet(0, GROUP + fields))[0].pcm)
+        d = CORE + properties(DOWN)
+        missing = packet(0, UMX_GROUP + properties(UP), dmx=d, oamd=group([(0, 1)]))
+        self.reject('adaptive', missing, 'unsupported')
+        self.check_pcm('adaptive_core', missing, packet(0, FULL + properties(UP), dmx=d))
+
+    def test_pending_error_and_reset(self):
+        first = packet(0, UMX_GROUP + properties(UP), oamd=group(FULL), index=11)
+        reuse = UMX_GROUP + [(6, 4)]*3
+        valid = packet(1, reuse, oamd=group(timing(15, (12, 0))), index=11)
+        with library.ac4_reader(ajoc='objects', input_mode='access_unit') as reader:
+            for oamd, status in ((None, 'unsupported'), (group([(0, 1)]), 'unsupported'),
+                                 (group(timing(16, (12, 0))), 'corrupt')):
+                reader.reset()
+                self.assertEqual(reader.push(first[4:]), (len(first)-4, None))
+                invalid = packet(1, reuse, oamd=oamd, index=11)
+                with self.assertRaises(ooa.Error) as error:
+                    reader.push(invalid[4:])
+                diag = error.exception.diagnostic
+                self.assertEqual((error.exception.status_name, diag['stage'], diag['access_unit'], diag['byte']),
+                                 (status, 'oamd', 1, len(first)-4))
+                with self.assertRaises(ooa.Error) as retry:
+                    reader.finish()
+                self.assertEqual(retry.exception.diagnostic, diag)
+            reader.reset()
+            head, tail = reader.decode([first[4:], valid[4:]])
+        self.check_updates(head, UP, FULL_TIMES)
+        self.check_updates(tail, UP, [(399, 0)])
+
+
+if __name__ == '__main__':
+    from python_wrapper_tests import preload_sanitizer
+    preload_sanitizer(sys.argv[1])
+    sys.path.insert(0, sys.argv[2])
+    import ooa
+    library = ooa.Library(sys.argv[1])
+    GroupTiming.tool = sys.argv[3] if len(sys.argv) > 3 else None
+    unittest.main(argv=sys.argv[:1])

@@ -4,6 +4,7 @@
 #include <ooa/bit_reader.hpp>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -20,12 +21,17 @@ struct ObjectUpdate {
     double divergence{}; // Tables 109–111, before snap or room-boundary limiting.
 };
 
-// A-JOC may reference the current AU's downmix timing in the upmix.
+// Timing is local to one AU. A present schedule can have zero updates.
 struct OamdSchedule {
     struct Time { unsigned sample, ramp; };
     std::array<Time, 7> times{};
     unsigned count{};
 };
+
+// In a group containing only A-JOC, the separate substream carries
+// common data and optional group timing. Both sets of properties are in-band.
+[[nodiscard]] std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t> data,
+                                                                unsigned frame_samples, bool iframe_global);
 
 // One non-alternative group of dynamic objects. The clock
 // is the output PCM clock for this AU. Updates are ordered by sample,
@@ -41,18 +47,19 @@ public:
     // timing of this AU can be shared with the full reconstruction.
     [[nodiscard]] std::vector<ObjectUpdate> decode_downmix(BitReader& bits, unsigned objects, bool independent,
                                                           unsigned frame_samples, bool iframe_global, bool lfe_first,
-                                                          OamdSchedule& schedule);
+                                                          OamdSchedule& schedule,
+                                                          const std::optional<OamdSchedule>& group = std::nullopt);
     // Start at b_umx_timing in the full decode portion of audio_data_ajoc().
     [[nodiscard]] std::vector<ObjectUpdate> decode_upmix(BitReader& bits, unsigned objects,
                                                         bool independent, unsigned frame_samples,
                                                         bool iframe_global, bool lfe_first,
-                                                        const OamdSchedule* inherit = nullptr);
+                                                        const OamdSchedule* downmix = nullptr,
+                                                        const std::optional<OamdSchedule>& group = std::nullopt);
 
 private:
     enum class Source { separate, downmix, upmix };
     std::vector<ObjectUpdate> decode_blocks(BitReader& bits, unsigned objects, bool independent,
-                                           const OamdSchedule& schedule, bool iframe_global,
-                                           Source source, bool lfe_first);
+                                           const OamdSchedule& schedule, Source source, bool lfe_first);
     std::vector<ObjectUpdate> previous_;
     bool bind_zones_{};
     bool bind_divergence_{};

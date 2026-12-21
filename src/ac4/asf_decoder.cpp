@@ -148,15 +148,17 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Ac4Inspection& info, std::span
             audio.object_count > max_ajoc_objects + audio.lfe)
             return {"unsupported AC-4 A-JOC reconstruction profile"};
     }
-    if ((adaptive || reconstructs(output)) && (group.oamd_substream || audio.ajoc_oamd_extension))
-        return {.error = "unsupported AC-4 A-JOC external or extended OAMD", .oamd_error = true};
+    const bool binds_ajoc = adaptive || reconstructs(output);
+    if (binds_ajoc && audio.ajoc_oamd_extension)
+        return {.error = "unsupported AC-4 A-JOC common OAMD extension", .oamd_error = true};
     // Part 2 §4.5.2. The presentation, object audio and OAMD each
     // carry their own dependency flag.
     if (info.frame.iframe_global && (!audio.independent_mask || !program.independent))
         return {"conflicting AC-4 I-frame flags"};
     if (binds_direct(output) && !group.oamd_substream)
         return {.error = "unsupported AC-4 object binding without an OAMD substream", .oamd_error = true};
-    if (binds_direct(output) && info.frame.iframe_global && !group.oamd_independent)
+    if ((binds_direct(output) || binds_ajoc) && group.oamd_substream &&
+        info.frame.iframe_global && !group.oamd_independent)
         return {.error = "conflicting AC-4 OAMD I-frame flags", .oamd_error = true};
     return decode_audio(info, group, bytes, output);
 }
@@ -190,6 +192,10 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     const auto n = spectrum.lines[0].size();
     Result result;
     const auto interval = clock_.advance(frame);
+    const auto oamd_payload = [&] {
+        const auto& oamd = info.substreams[*group.oamd_substream];
+        return bytes.subspan(oamd.byte_offset, oamd.byte_count);
+    };
     BitReader tail(payload);
     if (audio.ajoc) (void)tail.skip(spectrum.consumed_bits);
 #ifdef OOA_HAVE_AC4_AJOC
@@ -197,14 +203,17 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     const bool independent = audio.independent_mask != 0;
     AjocFrame control{};
     OamdSchedule downmix;
-    if (adaptive) {
-        try {
+    std::optional<OamdSchedule> group_timing;
+    try {
+        if ((adaptive || reconstructs(output)) && group.oamd_substream)
+            group_timing = read_ajoc_group_timing(oamd_payload(), interval.samples, frame.iframe_global);
+        if (adaptive) {
             auto updates = downmix_oamd_.decode_downmix(tail, count, independent, interval.samples,
-                                                        frame.iframe_global, audio.lfe, downmix);
+                                                        frame.iframe_global, audio.lfe, downmix, group_timing);
             if (output == Output::ajoc_core) result.updates = std::move(updates);
-        } catch (std::string_view error) {
-            return {.error = error, .oamd_error = true};
         }
+    } catch (std::string_view error) {
+        return {.error = error, .oamd_error = true};
     }
 #endif
     try {
@@ -235,10 +244,9 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
         return {error};
     }
     if (binds_direct(output)) {
-        const auto& oamd = info.substreams[*group.oamd_substream];
         try {
-            result.updates = oamd_.decode(bytes.subspan(oamd.byte_offset, oamd.byte_count), count,
-                                          group.oamd_independent, interval.samples, frame.iframe_global);
+            result.updates = oamd_.decode(oamd_payload(), count, group.oamd_independent,
+                                          interval.samples, frame.iframe_global);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }
@@ -247,7 +255,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Inspection& info, const Ac4
     if (reconstructs(output)) {
         try {
             result.updates = oamd_.decode_upmix(tail, audio.object_count, independent, interval.samples,
-                                                frame.iframe_global, audio.lfe, adaptive ? &downmix : nullptr);
+                                                frame.iframe_global, audio.lfe, adaptive ? &downmix : nullptr,
+                                                group_timing);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }
