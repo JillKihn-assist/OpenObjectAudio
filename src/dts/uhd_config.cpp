@@ -146,8 +146,7 @@ UhdConfigResult parse_uhd_config(std::string_view fourcc, Bytes entry) noexcept 
         // B.2.2.3.2 maps to two. Preserve the signalled count in either case.
         if (duration != 1) return fail("invalid_dts_uhd_profile2_duration", base);
         if (payload || count > 1) return fail("invalid_dts_uhd_profile2_header", base + 1);
-        constexpr std::uint64_t lfe = 0x00010020;
-        if (!mask || std::popcount(mask & lfe) > 1 || std::popcount(mask & ~lfe) > 9)
+        if (!valid_ace_channel_mask(config.channel_mask))
             return fail("invalid_dts_uhd_profile2_layout", base + 2);
         if (!clock || shift || stream) return fail("invalid_dts_uhd_profile2_stream", base + 6);
         if (tags) return fail("invalid_dts_uhd_profile2_tags", base + 7);

@@ -1224,6 +1224,30 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(order=order), self.assertRaises(error):
                 self.library.dts_reader(presentation="native_ace_v1", ace_source_order=order)
 
+    def test_dts_native_ace_channel_mask_options(self):
+        if not hasattr(self.library, "can_decode_dts_native_ace_channel_mask"):
+            self.skipTest("Python package predates the ACE channel mask")
+        feature, mode = "dts_native_ace_channel_mask", "native_ace_v1"
+        enabled = self.library.abi >= (1, 81) and self.library.can_decode_dts_native_ace()
+        self.assertEqual(self.library.can_decode_dts_native_ace_channel_mask(), enabled)
+        self.assertEqual(self.library.capability_report()[feature], enabled)
+        for mask, error in ((-1, ValueError), (0, ValueError), (1 << 32, ValueError),
+                            (True, TypeError), (6.0, TypeError), ("6", TypeError)):
+            with self.subTest(mask=mask), self.assertRaises(error):
+                self.library.dts_reader(presentation=mode, ace_channel_mask=mask)
+        for other in ("auto", "native_core_v1", "uhd_objects"):
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                self.library.dts_reader(presentation=other, ace_channel_mask=6)
+        with patch.object(self.library, "abi", (1, 80) if enabled else self.library.abi):
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation=mode, ace_channel_mask=6)
+            self.assertEqual(missing.exception.feature, feature)
+            if self.library.can_decode_dts_native_ace():
+                with self.library.dts_reader(presentation=mode, ace_channel_mask=None) as reader:
+                    frame, = reader.decode([ace.frame(ace.spectral(True, False), True)])
+                    with frame:
+                        self.assertEqual(frame.ace_info().coded_roles, (0, 1))
+
     def test_clone_and_preroll_require_negotiated_entries(self):
         features = self.library.capabilities()
         for feature in ("dts_uhd_objects", "scene_render", "scene_binaural"):
@@ -1488,6 +1512,10 @@ class DtsAceTests(unittest.TestCase):
             self.skipTest("ACE rendering exceptions require ABI 1.67 and matching Python support")
         self.assertTrue(self.library.can_decode_dts_native_ace_rem())
 
+    def require_channel_mask(self):
+        if self.library.abi < (1, 81) or not hasattr(self.library, "can_decode_dts_native_ace_channel_mask"):
+            self.skipTest("ACE channel masks require ABI 1.81 and matching Python support")
+
     def test_ace_rem_row_order_and_source_binding_are_independent(self):
         from fixtures import dts_ace_rem as rem
         self.require_rem()
@@ -1714,6 +1742,63 @@ class DtsAceTests(unittest.TestCase):
                         self.assertEqual(frame.ace_info().coded_roles, roles)
                         self.assertEqual(bool(frame.dts_info().uhd_static_metadata), has_loudness)
                         ace.compare(frame.copy().planes[0], planes[0], name)
+
+    def test_channel_mask_selects_metadata_independently_of_coded_order(self):
+        self.require_channel_mask()
+        for unit, planes, candidates in ace.ambiguous_layouts():
+            for mask, declared, order, loudness, q15 in candidates:
+                with self.subTest(mask=hex(mask)), self.reader(ace_channel_mask=mask) as reader:
+                    frame, = reader.decode([unit[:5], unit[5:]])
+                    with frame:
+                        info, scene = frame.ace_info(), frame.copy()
+                        codes = [m.measurements[0].loudness_code for m in frame.dts_info().uhd_static_metadata]
+                    self.assertEqual(codes, [] if loudness is None else [loudness])
+                    self.assertEqual(scene.output_gains, () if q15 == 32768 else ((0xFFFFFFFF, q15 / 32768),))
+                    self.assertEqual(info.binding, "unique" if len(planes) == 1 else "partial")
+                    self.assertEqual(scene.binding_unresolved, len(planes) > 1)
+                    self.assertEqual(len(scene.planes), len(planes))
+                    for role, actual, expected in zip(order, scene.planes, planes):
+                        ace.compare(actual, expected, role)
+                    roles = tuple(info.declared[declared.index(role)].role for role in order)
+                    with self.reader(ace_channel_mask=mask, ace_source_order=roles) as mapped:
+                        bound, = mapped.decode([unit])
+                        with bound:
+                            self.assertEqual(bound.ace_info().binding, "external")
+                            self.assertEqual(bound.copy().planes, tuple(scene.planes[order.index(r)] for r in declared))
+
+    def test_channel_mask_rechecks_elevation_at_each_sync(self):
+        self.require_channel_mask()
+        # Table B-5 bits 30 and 31 identify the 60-degree rear pair. Both
+        # elevations use the same two OOA speaker roles.
+        high, low = (ace.frame(ace.spectral(True, False), True, mask=m) for m in (0x80000, 0x8000))
+        with self.reader(ace_channel_mask=0xC0000000, input_mode="access_unit") as reader:
+            self.assertEqual(reader.push(high), (len(high), None))
+            with self.assertRaises(ooa.Error) as conflict:
+                reader.push(low)
+            diag = conflict.exception.diagnostic
+            self.assertEqual((conflict.exception.status_name, diag["stage"], diag["byte"]),
+                             ("corrupt", "carrier", len(high)))
+
+    def test_channel_mask_and_rem_row_order_are_separate(self):
+        from fixtures import dts_ace_rem as rem
+        self.require_channel_mask()
+        unit = rem.sync()
+        with self.reader(ace_channel_mask=0x3F) as strict:
+            with self.assertRaises(ooa.Error) as missing:
+                strict.push(unit)
+            self.assertEqual((missing.exception.status_name, missing.exception.diagnostic["stage"]),
+                             ("unsupported", "binding"))
+        with self.reader(ace_channel_mask=0x1A7, uhd_bed_order="mask") as wrong:
+            with self.assertRaises(ooa.Error) as conflict:
+                wrong.push(unit)
+            self.assertEqual((conflict.exception.status_name, conflict.exception.diagnostic["stage"]),
+                             ("corrupt", "carrier"))
+        roles = tuple(map(ooa.ROLES.index, rem.FRONTS_SPLIT))
+        with self.reader(ace_channel_mask=0x3F, uhd_bed_order="mask", ace_source_order=roles) as reader:
+            frame, = reader.decode([unit])
+            with frame:
+                bed, = frame.copy().elements
+                self.assertEqual(len(bed.layout_mixes), 1)
 
     def test_partial_pcm_and_verified_source_permutation(self):
         units = (ace.surround(4, False), ace.surround(4, True))

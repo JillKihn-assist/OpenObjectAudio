@@ -424,6 +424,131 @@ static void packet_errors(ooa_dts_config cfg) {
     api.dts_destroy(reader);
 }
 
+#if OOA_ABI_MINOR >= 81
+_Static_assert(OOA_DTS_ACE_CHANNEL_MASK == 0x01000000u, "ABI 1.81 ACE channel mask flag");
+
+static void mask_contract(ooa_dts_config cfg, unsigned enabled) {
+    const ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_DECODE,
+        .required_flags = OOA_DTS_NATIVE_ACE | OOA_DTS_ACE_CHANNEL_MASK};
+    ooa_capability_info info = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    ooa_dts_reader* reader = (void*)&api;
+    cfg.required_flags = OOA_DTS_ACE_CHANNEL_MASK;
+    cfg.ace_channel_mask = 0x0180a03f; // 5.1.4, nine full-band speakers and one LFE.
+    if (!enabled) {
+        CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+        return;
+    }
+    cfg.struct_size = offsetof(ooa_dts_config, ace_channel_mask);
+    CHECK(api.dts_create(&cfg, &reader) == OOA_ABI_MISMATCH && !reader);
+    cfg.struct_size += sizeof(cfg.ace_channel_mask) - 1;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_ABI_MISMATCH && !reader);
+    ++cfg.struct_size;
+    api.dts_destroy(create(&cfg));
+    cfg.presentation = OOA_DTS_UHD_OBJECTS;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    cfg.presentation = OOA_DTS_NATIVE_ACE_V1;
+    // Empty, two LFEs, ten full-band, eleven total.
+    const uint32_t invalid[] = {0, 0x00010020, 0x0180a05f, 0x0180a07f};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        cfg.ace_channel_mask = invalid[i];
+        CHECK(api.dts_create(&cfg, &reader) == OOA_INVALID_ARGUMENT && !reader);
+    }
+}
+
+static void unresolved_prefix(ooa_dts_config cfg, const uint8_t* unit, uint32_t size) {
+    ooa_dts_reader* reader = create(&cfg);
+    ooa_frame* frame = NULL;
+    uint32_t used;
+    CHECK(api.dts_push(reader, unit, size, &used, &frame) == OOA_UNSUPPORTED && !frame && used == size);
+    ooa_diagnostic diag = INIT(ooa_diagnostic);
+    CHECK(api.dts_diagnostic(reader, &diag) == OOA_OK && diag.stage == OOA_STAGE_CARRIER);
+    CHECK(diag.message && !strcmp(diag.message, "unsupported_ace_metadata_prefix"));
+    api.dts_destroy(reader);
+}
+
+static void changed_mask(ooa_dts_reader* reader, const ooa_dts_config* cfg, uint32_t pending_bytes) {
+    // A later sync names FL/FR. Its error belongs to AU 1 even
+    // though the copied reader still holds the first block.
+    ooa_dts_reader* copy = clone_reader(reader, cfg->epoch + 1);
+    ooa_frame* frame = NULL;
+    uint32_t used;
+    CHECK(api.dts_push(copy, bytes, length(0), &used, &frame) == OOA_CORRUPT && !frame && used == length(0));
+    ooa_diagnostic diag = INIT(ooa_diagnostic);
+    CHECK(api.dts_diagnostic(copy, &diag) == OOA_OK && diag.status == OOA_CORRUPT);
+    CHECK(diag.stage == OOA_STAGE_CARRIER && diag.message && !strcmp(diag.message, "invalid_ace_channel_mask_mismatch"));
+    CHECK(diag.epoch == cfg->epoch + 1 && diag.au_known && diag.access_unit == 1);
+    CHECK(diag.sample_known && diag.sample == cfg->start_sample + samples);
+    CHECK(diag.byte_known && diag.source_byte_offset == cfg->source_byte_offset + pending_bytes);
+    CHECK(api.dts_reset(copy, cfg->epoch, cfg->start_sample, cfg->source_byte_offset) == OOA_OK);
+    CHECK(api.dts_preroll(copy, bytes, length(0)) == OOA_CORRUPT);
+    CHECK(api.dts_diagnostic(copy, &diag) == OOA_OK && !diag.au_known && !diag.sample_known && !diag.byte_known);
+    api.dts_destroy(copy);
+}
+
+static void mask_packets(ooa_dts_config cfg) {
+    // dts_ace.ambiguous_layouts(): the split-pair fixture's two mono pulses
+    // with either a rear height pair or front stereo and inline loudness.
+    static const uint8_t pair[] = {
+        0x40,0x41,0x1b,0xf2,0x2a,0x18,0x06,0x20,0x90,0x77,0x81, 0x01,0x07,0x40,0x00,0x3f,0x00,
+        0xd8,0xfe,0x60,0x08,0x24,0x10, 0x8a,0x17,0xff,0xf8,0xf3,0x0f, 0x8a,0x17,0xff,0xf8,0xf3,0x02};
+    // dts_ace_layout_tests.cpp rem_headers(): preset 11 with a signed
+    // REM and the longer form with gain 48 both describe C, L, R.
+    static const uint8_t same[] = {
+        0x40,0x41,0x1b,0xf2,0x2a,0x18,0x06,0x20,0xb0,0x53,0xe3, 0x01,0x05,0xc2,0x00,0x16,0xf0,
+        0xd8,0xfe,0x50,0x10,0x48,0x60, 0x8a,0x17,0xff,0xf8,0xf3,0x07,
+        0x8a,0xb5,0xff,0xff,0xff,0xfc,0x78,0x2b,0x0a,0xa5};
+    cfg.ace_channel_mask = 6;
+    unresolved_prefix(cfg, pair, sizeof(pair)); // The field alone is ignored.
+    cfg.required_flags = OOA_DTS_ACE_CHANNEL_MASK;
+    cfg.ace_channel_mask = 7;
+    unresolved_prefix(cfg, same, sizeof(same)); // Both match.
+    cfg.ace_channel_mask = 0x18;
+    unresolved_prefix(cfg, pair, sizeof(pair)); // Neither matches.
+    ooa_dts_config conflict = cfg;
+    conflict.ace_channel_mask = 0x01800000;
+    conflict.ace.source_count = 2;
+    conflict.ace.source_roles[0] = OOA_FRONT_RIGHT;
+    conflict.ace.source_roles[1] = OOA_FRONT_LEFT;
+    unresolved_prefix(conflict, pair, sizeof(pair)); // The two hints disagree.
+    for (unsigned front = 0; front < 2; ++front) {
+        cfg.ace_channel_mask = front ? 6 : 0x01800000;
+        ooa_dts_reader* reader = create(&cfg);
+        ooa_frame* frame = NULL;
+        uint32_t used;
+        CHECK(api.dts_push(reader, pair, sizeof(pair), &used, &frame) == OOA_NEED_INPUT);
+        CHECK(!frame && used == sizeof(pair));
+        if (!front) changed_mask(reader, &cfg, sizeof(pair));
+        CHECK(api.dts_push(reader, bytes + offsets[1], length(1), &used, &frame) == OOA_OK);
+        CHECK(frame && used == length(1));
+        ooa_dts_ace_info ace = INIT(ooa_dts_ace_info);
+        CHECK(api.dts_ace_frame_info(frame, &ace) == OOA_OK && ace.channel_count == 2);
+        CHECK(ace.binding == OOA_DTS_ACE_PARTIAL && !ace.coded_known_mask);
+        CHECK(ace.declared[0].role == (front ? OOA_FRONT_LEFT : OOA_TOP_REAR_LEFT));
+        CHECK(ace.declared[1].role == (front ? OOA_FRONT_RIGHT : OOA_TOP_REAR_RIGHT));
+        ooa_frame_info info = INIT(ooa_frame_info);
+        CHECK(api.frame_info(frame, &info) == OOA_OK && !info.scene_bound && !info.element_count);
+        CHECK(info.output_gains.count == front);
+        ooa_dts_info dts = INIT(ooa_dts_info);
+        CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.uhd_static_metadata.count == front);
+        if (front) {
+            const ooa_output_gain* gain = info.output_gains.data;
+            const ooa_dts_uhd_static_metadata* md = dts.uhd_static_metadata.data;
+            CHECK(gain && gain->gain == 26029.0 / 32768);
+            CHECK(md && md->available_measurements == 1 && md->measurements[0].loudness_code == 52);
+        }
+        for (unsigned c = 0; c < 2; ++c) {
+            ooa_signal_view signal = INIT(ooa_signal_view);
+            CHECK(api.frame_signal(frame, c, &signal) == OOA_OK && signal.samples && signal.sample_count == samples);
+            for (unsigned n = 0; n < samples; ++n)
+                CHECK(signal.samples[n * signal.sample_stride] == reference[2 * n + c]);
+        }
+        api.frame_release(frame);
+        api.dts_destroy(reader);
+    }
+}
+#endif
+
 static void contract(ooa_dts_config cfg, unsigned enabled) {
     ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
                               .required_flags = OOA_DTS_NATIVE_ACE};
@@ -432,6 +557,9 @@ static void contract(ooa_dts_config cfg, unsigned enabled) {
     q.required_flags |= OOA_SCENE_CLONEABLE;
     CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
     ooa_dts_reader* reader = (void*)&api;
+#if OOA_ABI_MINOR >= 81
+    if (api.abi_minor >= 81) mask_contract(cfg, enabled);
+#endif
 #if OOA_ABI_MINOR >= 67
     if (api.abi_minor >= 67) {
         q.required_flags |= OOA_DTS_UHD_REM;
@@ -501,6 +629,9 @@ int main(int argc, char** argv) {
     packets(cfg);
     split_stream(cfg);
     if (channels == 6) packet_errors(cfg);
+#if OOA_ABI_MINOR >= 81
+    if (api.abi_minor >= 81 && split_pair && channels == 2) mask_packets(cfg);
+#endif
     if (split_pair) {
         const uint32_t dual[] = {OOA_FRONT_RIGHT, OOA_FRONT_LEFT};
         const uint32_t mix[] = {OOA_LFE, OOA_SURROUND_RIGHT, OOA_CENTRE, OOA_SURROUND_LEFT,
@@ -530,6 +661,13 @@ int main(int argc, char** argv) {
         packets(cfg);
         split_stream(cfg);
     }
+#if OOA_ABI_MINOR >= 81
+    if (api.abi_minor >= 81 && (channels == 1 || rem)) {
+        cfg.required_flags |= OOA_DTS_ACE_CHANNEL_MASK;
+        cfg.ace_channel_mask = rem ? 0x3f : 1;
+        split_stream(cfg);
+    }
+#endif
     free(reference);
     return 0;
 }

@@ -4,6 +4,7 @@
 #include <ooa/speaker_layout.hpp>
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -11,6 +12,13 @@
 #include <string_view>
 
 namespace ooa::dts {
+
+// Table B-5 counts each loudspeaker separately. F.2.2 limits a
+// complete mix to nine full-band channels and one low-frequency channel.
+constexpr bool valid_ace_channel_mask(std::uint32_t mask) noexcept {
+    constexpr std::uint32_t lfe = 0x00010020;
+    return mask && std::popcount(mask & lfe) <= 1 && std::popcount(mask & ~lfe) <= 9;
+}
 
 // ETSI TS 103 491 Annex B signalling. Frame duration uses the base clock.
 struct UhdConfig {

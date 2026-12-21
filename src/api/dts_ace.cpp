@@ -11,8 +11,8 @@ namespace {
 SignalId bed_signal(SpeakerRole role) { return SignalId{uint64_t(role) + 1}; }
 } // namespace
 
-AceStream::AceStream(const ooa_dts_ace_options& config, bool mask_order)
-    : options(config), rem_mask_order(mask_order), decoder(config.prediction == OOA_DTS_ACE_UNARY21
+AceStream::AceStream(const ooa_dts_ace_options& config, bool mask_order, uint32_t mask)
+    : options(config), rem_mask_order(mask_order), channel_mask(mask), decoder(config.prediction == OOA_DTS_ACE_UNARY21
         ? dts::ace::Prediction::unary21 : dts::ace::Prediction::uniform11) {
     for (unsigned i = 0; i < options.source_count; ++i)
         roles[i] = static_cast<SpeakerRole>(options.source_roles[i]);

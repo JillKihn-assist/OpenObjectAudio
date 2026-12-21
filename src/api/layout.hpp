@@ -353,7 +353,7 @@ OOA_LAYOUT(ooa_dts_config,
     OOA_FIELD_END(presentation), OOA_FIELD_END(epoch), OOA_FIELD_END(start_sample), OOA_FIELD_END(source_byte_offset),
     OOA_FIELD_END(object_count), OOA_FIELD_END(object_ids), OOA_FIELD_END(ace),
     OOA_FIELD_END(express_presentation), OOA_FIELD_END(uhd_presentation), OOA_FIELD_END(uhd_adjustments),
-    OOA_FIELD_END(exss_presentation), OOA_FIELD_END(exss_mix_drc_percent))
+    OOA_FIELD_END(exss_presentation), OOA_FIELD_END(exss_mix_drc_percent), OOA_FIELD_END(ace_channel_mask))
 OOA_LAYOUT(ooa_dts_ace_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(prediction), OOA_FIELD_END(binding), OOA_FIELD_END(lookahead_samples),

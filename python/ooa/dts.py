@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Iterator
 
-from . import (ACCESS_UNIT, BYTE_STREAM, DTS_EXSS_MIX_DRC_PERCENT, DTS_EXSS_MIX_RESAMPLE, DTS_HD_EXPANDED_SOURCES,
-               DTS_SELECT_EXPRESS_PRESENTATION, DTS_SELECT_EXSS_PRESENTATION, DTS_SELECT_UHD_PRESENTATION,
-               DTS_UHD_BED_MASK_ORDER, DTS_UHD_NEW_POINTS, DTS_UHD_SCALES, DTS_UHD_SOURCE_INDICES,
-               END, F64, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
+from . import (ACCESS_UNIT, BYTE_STREAM, DTS_ACE_CHANNEL_MASK, DTS_EXSS_MIX_DRC_PERCENT, DTS_EXSS_MIX_RESAMPLE,
+               DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION, DTS_SELECT_EXSS_PRESENTATION,
+               DTS_SELECT_UHD_PRESENTATION, DTS_UHD_BED_MASK_ORDER, DTS_UHD_NEW_POINTS, DTS_UHD_SCALES,
+               DTS_UHD_SOURCE_INDICES, END, F64, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
                Array, CapabilityError, ClosedError, Error, Speaker, SpeakerStruct, _decoder_diagnostic,
                signed, sized, speaker, unsigned)
 from .scene import NativeFrame, _has_field
@@ -54,7 +54,7 @@ class Config(C.Structure):
                 ("epoch", U64), ("start_sample", I64), ("source_byte_offset", U64),
                 ("object_count", U32), ("object_ids", C.c_uint8 * MAX_OBJECT_IDS), ("ace", AceOptions),
                 ("express_presentation", U32), ("uhd_presentation", U32), ("uhd_adjustments", Array),
-                ("exss_presentation", U32), ("exss_mix_drc_percent", U32)]
+                ("exss_presentation", U32), ("exss_mix_drc_percent", U32), ("ace_channel_mask", U32)]
 
 
 class UhdStudio(C.Structure):
@@ -569,6 +569,9 @@ class DtsReader:
     FL/FR mix. An asset without the stereo downmix flag returns unsupported.
     native_ace_v1 (ABI 1.23) decodes experimental DTS-UHD ACE with one AU
     of lookahead. ace_prediction selects uniform11 (default) or unary21.
+    With ABI 1.81, ace_channel_mask supplies the nonzero 32-bit udts
+    Table B-5 mask. Each sync AU must match it. This can select between
+    overlapping metadata headers. Coded order remains independent.
     ace_source_order supplies verified speaker role codes in coded order.
     For ACE, uhd_bed_order='mask' confirms that REM input rows follow
     the declared speaker mask with LFE excluded, independently of PCM order.
@@ -581,7 +584,8 @@ class DtsReader:
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
-                 ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
+                 ace_source_order: Iterable[int] | None = None, ace_channel_mask: int | None = None,
+                 express_presentation: int | None = None,
                  exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
                  exss_mix_resample: bool = False,
                  uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
@@ -592,8 +596,9 @@ class DtsReader:
             raise ValueError("input_mode must be byte_stream or access_unit")
         if presentation not in PRESENTATIONS:
             raise ValueError(f"presentation must be one of {', '.join(PRESENTATIONS)}")
-        if presentation != "native_ace_v1" and (ace_prediction is not None or ace_source_order is not None):
-            raise ValueError("ace_prediction and ace_source_order require presentation='native_ace_v1'")
+        if presentation != "native_ace_v1" and (
+                ace_prediction is not None or ace_source_order is not None or ace_channel_mask is not None):
+            raise ValueError("ace_prediction, ace_source_order and ace_channel_mask require native_ace_v1")
         config = sized(Config)
         if exss_presentation is not None:
             if presentation not in NATIVE_PRESENTATIONS or presentation == "native_ace_v1":
@@ -711,7 +716,14 @@ class DtsReader:
                     raise ValueError(f"ace_source_order must contain 1 to {ACE_MAX_CHANNELS} speaker roles")
                 config.ace.source_count = len(roles)
                 config.ace.source_roles[:len(roles)] = roles
-            if not library.can_decode_dts_native_ace():
+            if ace_channel_mask is not None:
+                config.ace_channel_mask = unsigned("ace_channel_mask", ace_channel_mask, 32)
+                if not config.ace_channel_mask:
+                    raise ValueError("ace_channel_mask must be nonzero")
+                if not library.can_decode_dts_native_ace_channel_mask():
+                    raise CapabilityError("dts_native_ace_channel_mask")
+                config.required_flags |= DTS_ACE_CHANNEL_MASK
+            elif not library.can_decode_dts_native_ace():
                 raise CapabilityError(presentation)
             if uhd_bed_order == "mask" and not library.can_decode_dts_native_ace_rem():
                 raise CapabilityError("dts_native_ace_rem")

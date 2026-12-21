@@ -90,6 +90,7 @@ DTS_SELECT_EXPRESS_PRESENTATION = 16384
 DTS_SELECT_EXSS_PRESENTATION = 0x40000000  # ooa_dts_config only.
 DTS_EXSS_MIX_DRC_PERCENT = 0x20000000  # ooa_dts_config only.
 DTS_EXSS_MIX_RESAMPLE = 0x10000000  # ooa_dts_config only.
+DTS_ACE_CHANNEL_MASK = 0x01000000  # ooa_dts_config only.
 DTS_NATIVE_XLL = 32768
 DTS_UHD_INDEX_LAST = 65536
 DTS_UHD_INDEX_COUNT = 131072
@@ -714,6 +715,10 @@ class Library:
         """Whether native_ace_v1 can deliver DTS-UHD ACE PCM and its channel binding."""
         return "dts_ace_frame_info" in self._calls and self._dts_capability(23, DTS_NATIVE_ACE)
 
+    def can_decode_dts_native_ace_channel_mask(self) -> bool:
+        """Whether native_ace_v1 can check a udts Table B-5 mask at every sync AU."""
+        return self.abi >= (1, 81) and self.can_decode_dts_native_ace()
+
     def can_decode_dts_native_ace_rem(self) -> bool:
         """Whether ACE can bind rendering exception rows in declared mask order."""
         return "dts_ace_frame_info" in self._calls and self._dts_capability(67, DTS_NATIVE_ACE | DTS_UHD_REM)
@@ -859,6 +864,7 @@ class Library:
                 "dts_exss_core_spatial": self.can_decode_dts_exss_core_spatial(),
                 "dts_exss_mix_resample": self.can_decode_dts_exss_mix_resample(),
                 "dts_native_ace": self.can_decode_dts_native_ace(),
+                "dts_native_ace_channel_mask": self.can_decode_dts_native_ace_channel_mask(),
                 "dts_native_ace_rem": self.can_decode_dts_native_ace_rem(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
@@ -950,7 +956,8 @@ class Library:
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
-                   ace_source_order: Iterable[int] | None = None, express_presentation: int | None = None,
+                   ace_source_order: Iterable[int] | None = None, ace_channel_mask: int | None = None,
+                   express_presentation: int | None = None,
                    exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
                    exss_mix_resample: bool = False,
                    uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
@@ -975,12 +982,14 @@ class Library:
         substreams, per-asset compression and active XLL replacement sets.
         ABI 1.49 adds opt-in 48/96 kHz ExSS mixing with exss_mix_resample.
         ABI 1.50 also accepts 44.1/88.2 kHz with the same option.
+        ABI 1.81 accepts a udts Table B-5 ace_channel_mask for native_ace_v1.
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset,
                          ace_prediction=ace_prediction, ace_source_order=ace_source_order,
-                         express_presentation=express_presentation, exss_presentation=exss_presentation,
+                         ace_channel_mask=ace_channel_mask, express_presentation=express_presentation,
+                         exss_presentation=exss_presentation,
                          exss_mix_drc_percent=exss_mix_drc_percent, exss_mix_resample=exss_mix_resample,
                          uhd_source_index=uhd_source_index,
                          uhd_scale=uhd_scale, uhd_presentation=uhd_presentation, uhd_new_points=uhd_new_points,

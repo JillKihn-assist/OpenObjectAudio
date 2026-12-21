@@ -146,7 +146,8 @@ protected:
         unsigned minor = 10;
         if constexpr (!Hd) {
             if (input.presentation == OOA_DTS_NATIVE_ACE_V1) {
-                minor = input.required_flags & OOA_DTS_UHD_BED_MASK_ORDER ? 67 : 23;
+                minor = input.required_flags & OOA_DTS_ACE_CHANNEL_MASK ? 81 :
+                        input.required_flags & OOA_DTS_UHD_BED_MASK_ORDER ? 67 : 23;
                 if (rate_ != 48000 && (rate_ != 44100 || config.layout == OOA_BINAURAL))
                     throw std::invalid_argument("expected 44.1 or 48 kHz ACE, 48 kHz for binaural");
             } else if (input.presentation != OOA_DTS_UHD_OBJECTS) {

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 80u
+#define OOA_ABI_MINOR 81u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2059,6 +2059,10 @@ typedef struct {
     uint32_t prediction, source_count;
     uint32_t source_roles[OOA_DTS_ACE_MAX_CHANNELS];
 } ooa_dts_ace_options;
+/* ABI 1.81. Reader flag for OOA_DTS_NATIVE_ACE_V1. Requires the
+   ace_channel_mask field below. Query OOA_DTS_NATIVE_ACE and check
+   abi_minor >= 81. This bit in frame_create has a separate meaning. */
+#define OOA_DTS_ACE_CHANNEL_MASK UINT32_C(0x01000000)
 /* ABI 1.36. Use this bit only in ooa_dts_config.required_flags for
    OOA_DTS_UHD_OBJECTS. Check abi_minor >= 36 and OOA_CAP_DTS_UHD_OBJECTS
    for availability. */
@@ -2105,7 +2109,8 @@ typedef struct {
     uint32_t object_count;
     uint8_t object_ids[OOA_DTS_MAX_OBJECT_IDS];
     /* ABI 1.23. OOA_DTS_NATIVE_ACE_V1 only. Keep object_count zero.
-       required_flags is zero or OOA_DTS_UHD_BED_MASK_ORDER (1.67). */
+       Options: OOA_DTS_UHD_BED_MASK_ORDER (1.67) for REM rows and
+       OOA_DTS_ACE_CHANNEL_MASK (1.81) for the declared speakers. */
     ooa_dts_ace_options ace;
     /* ABI 1.24. Zero-based ExSS 0 presentation, 0..7, read only with
        OOA_DTS_SELECT_EXPRESS_PRESENTATION. The selected presentation
@@ -2134,6 +2139,11 @@ typedef struct {
        Without OOA_DTS_EXSS_MIX_DRC_PERCENT the default is 100 and
        this field is ignored, including padding in older clients. */
     uint32_t exss_mix_drc_percent;
+    /* ABI 1.81. With OOA_DTS_ACE_CHANNEL_MASK, supply the nonzero
+       udts Table B-5 mask, one bit per speaker. Constrains every sync
+       AU, including preroll. The coded order still comes from the
+       stream or ace.source_roles. Ignored without the flag. */
+    uint32_t ace_channel_mask;
 } ooa_dts_config;
 /* Explicit programme selection, including the 1.24 Express selector.
    asset is the logical asset index, independent of descriptor order.

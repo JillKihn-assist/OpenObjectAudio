@@ -13,6 +13,7 @@
 #include <utility>
 #ifdef OOA_HAVE_DTS_ACE
 #include "dts_ace.hpp"
+#include "../dts/uhd_config.hpp"
 #endif
 #ifdef OOA_HAVE_DTS_CORE
 #include "../dts/core.hpp"
@@ -49,7 +50,8 @@ struct ooa_dts_reader {
         case OOA_DTS_NATIVE_XLL_V1: xll.emplace(programme); break;
 #ifdef OOA_HAVE_DTS_ACE
         case OOA_DTS_NATIVE_ACE_V1:
-            ace = std::make_unique<host::AceStream>(c.ace, c.required_flags == OOA_DTS_UHD_BED_MASK_ORDER);
+            ace = std::make_unique<host::AceStream>(c.ace, (c.required_flags & OOA_DTS_UHD_BED_MASK_ORDER) != 0,
+                                                    c.required_flags & OOA_DTS_ACE_CHANNEL_MASK ? c.ace_channel_mask : 0u);
             break;
 #endif
         case OOA_DTS_UHD_OBJECTS: {
@@ -593,7 +595,11 @@ ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32
         std::span<const ooa::dts::ace::Plane> block;
         try {
             const auto packet = ooa::dts::ace::parse_packet(header, chunk.unit, ace.decoder.format(),
-                                                             {.source = ace.source()});
+                                                             {ace.channel_mask, ace.source()});
+            // The hint disambiguates overlapping prefixes. An unambiguous
+            // header must also agree with the track, before the AU is queued.
+            if (header.sync_frame && ace.channel_mask && ooa::dts::uhd_channel_mask(packet.layout) != ace.channel_mask)
+                return fail(r, OOA_CORRUPT, OOA_STAGE_CARRIER, "invalid_ace_channel_mask_mismatch", offset, ahead);
             if (packet.format.rem && !ace.rem_mask_order)
                 return fail(r, OOA_UNSUPPORTED, OOA_STAGE_BINDING, "unsupported_ace_rem_row_order", offset, ahead);
             if (!ace.info.channel_count) {
@@ -685,7 +691,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
             if (c.uhd_presentation >= 32) return OOA_INVALID_ARGUMENT;
         }
     } else if (c.presentation == OOA_DTS_NATIVE_ACE_V1) {
-        if (c.required_flags && c.required_flags != OOA_DTS_UHD_BED_MASK_ORDER) return OOA_UNSUPPORTED;
+        if (c.required_flags & ~(OOA_DTS_UHD_BED_MASK_ORDER | OOA_DTS_ACE_CHANNEL_MASK)) return OOA_UNSUPPORTED;
     } else if (c.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION ||
                (c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 &&
                 (c.required_flags & ~(OOA_DTS_EXSS_MIX_DRC_PERCENT | OOA_DTS_EXSS_MIX_RESAMPLE)) ==
@@ -713,6 +719,10 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #ifndef OOA_HAVE_DTS_ACE
         return OOA_UNSUPPORTED;
 #else
+        if (c.required_flags & OOA_DTS_ACE_CHANNEL_MASK) {
+            if (c.struct_size < OOA_END_FIELD(ooa_dts_config, ace_channel_mask)) return OOA_ABI_MISMATCH;
+            if (!ooa::dts::valid_ace_channel_mask(c.ace_channel_mask)) return OOA_INVALID_ARGUMENT;
+        }
         if (c.ace.prediction > OOA_DTS_ACE_UNARY21 || c.ace.source_count > OOA_DTS_ACE_MAX_CHANNELS)
             return OOA_INVALID_ARGUMENT;
         std::bitset<OOA_BOTTOM_FRONT_RIGHT + 1> roles;
@@ -855,7 +865,7 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
     if (reader->express) reader->express->reset();
 #endif
 #ifdef OOA_HAVE_DTS_ACE
-    if (reader->ace) *reader->ace = AceStream(reader->ace->options, reader->ace->rem_mask_order);
+    if (auto& ace = reader->ace) *ace = AceStream(ace->options, ace->rem_mask_order, ace->channel_mask);
 #endif
     if (reader->uhd) {
         reader->uhd->directory.reset();

@@ -13,9 +13,10 @@ namespace host {
 // ACE needs one AU of lookahead. Keep the metadata of the pending PCM
 // separate from the decoder's most recently consumed input.
 struct AceStream {
-    AceStream(const ooa_dts_ace_options& options, bool mask_order);
+    AceStream(const ooa_dts_ace_options& options, bool mask_order, uint32_t mask);
     ooa_dts_ace_options options;
     bool rem_mask_order;
+    uint32_t channel_mask;
     std::array<ooa::SpeakerRole, OOA_DTS_ACE_MAX_CHANNELS> roles{};
     std::span<const ooa::SpeakerRole> source() const noexcept { return {roles.data(), options.source_count}; }
     ooa::DtsUhdProbe probe;
