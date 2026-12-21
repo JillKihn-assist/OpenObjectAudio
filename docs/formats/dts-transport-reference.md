@@ -47,7 +47,25 @@
 
 完整解析器在 [`Header_Parse`](https://github.com/MediaArea/MediaInfoLib/blob/v26.12/Source/MediaInfo/Audio/File_DtsUhd.cpp#L1511-L1539) 中将帧长更新为目录、元数据和逻辑音频块的长度之和。24 个 MediaTrace 块的大小都等于对应起点的 `FTOC` 结果。48 和 192 kHz 的首块分别为 2,121 和 6,670 字节，物理长度均为 56 字节。
 
-同步步骤的证据限于这些能凭相邻目录 CRC 定位的测试流。节目时间由测试程序根据目录时钟换算。按 PBR 平滑载荷字段直接分帧、独立解析 MBControl 后的名义延迟、原生多突发封装、设备锁定和实际播放时延仍需第三方验证。
+同步步骤的证据限于这些能凭相邻目录 CRC 定位的测试流。节目时间由测试程序根据目录时钟换算。按 PBR 平滑载荷字段直接分帧仍需第三方验证。
+
+## 暂停突发与 MBControl 名义延迟
+
+[离线探针](../../tools/dts_transport/mbcontrol_clock.py)在首个 AU 后插入由 [Kodi 21.3 PackPause](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp#L209-L234) 生成的暂停突发。[适配器](../../tools/dts_transport/kodi_pause.cpp)按 Kodi 的 [DTS 调用方式](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp#L90-L98)指定每三帧载波重复一次，请求暂停 23 ms。Kodi 按整周期取整，单次最多输出 61,440 字节。八通道 192 kHz 只能写入 3,840 帧，即 20 ms。八通道的三个载波帧对应十二个 IEC 60958 帧，此处验证 Kodi 的实际输出。
+
+[bitstream-decoders 接收器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L334-L378)共报告 170 次 `Pause` 和 170 次 `Data`。两种事件的位置、累计停送帧数与实际写入量吻合。双通道 128、176.4、192 kHz 分别停送 2,943、4,056、4,416 帧，八通道 176.4 与 192 kHz 均为 3,840 帧。扣除接收器实测间隔后，1,372 个 AU 的起止时间、长度及压缩字节摘要与 FFprobe 的 MP4 包全部吻合。表中载波字节数只计节目段。
+
+| 输入 | 配置 | AU | 突发 | 载波字节 |
+| --- | ---: | ---: | ---: | ---: |
+| Profile 2，raw 和 FEFE 合计 | 64 | 1,024 | 3,840 | 41,943,040 |
+| Profile 3，raw 和 FEFE 合计，含预取和长帧 | 96 | 288 | 1,728 | 15,728,640 |
+| 独立 ExSS LBR，Type IV profile 0 | 10 | 60 | 60 | 3,932,160 |
+
+独立 LBR 在插入暂停前另比对 [FFmpeg 提案 24424 的固定载波摘要](../TRANSPORT_API.md#独立-exss-与-dts-uhd-的外部对照)。DTS-UHD 两种映射各覆盖全部 60 种有效 MBControl。对同一输入、映射、载波通道数和突发数，切换四种延迟因子时，除 MBControl 外的载波字节全部相同。
+
+探针从 IEC 61937-5:2006/AMD1:2019 [表 6](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=6)和[表 7](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8)直接提取周期、字段位置与码值。设校正后当前 Pa 的时间为 `t`，突发周期为 `P` 秒，MBControl 给出的突发数、序号、延迟因子分别为 `N`、`i`、`F`。按 [§5.3.5.2](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=9)，该 AU 的名义输出时刻为 `t + (N − i) × P + N × P / F`。5,568 个突发逐一换算的结果都等于 MP4 包终点加上包时长除以指定延迟因子。例如 Profile 2 的帧长为 1,024 个 48 kHz 采样，延迟因子 1 与 8 对应的名义总延迟分别为 42⅔ ms 和 24 ms。
+
+Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl 查表、AU 核对与名义延迟计算由项目探针完成。第三方原生多突发封装、接收端直接解释 MBControl、设备锁定与实际播放时延仍待验证。
 
 ## 复现
 
@@ -57,6 +75,22 @@
 rx=$(mktemp -d)
 rev=3c562ba23def223131a43e10cbcb7c4a4f504b22
 curl -fsSL "https://raw.githubusercontent.com/allolive/bitstream-decoders/$rev/src/iec.rs" -o "$rx/iec.rs"
+```
+
+### 暂停突发与控制字
+
+另备小端平台、C++20 编译器、[Poppler](https://poppler.freedesktop.org/) 的 `pdftotext`（实测 26.12.0）与下列参考文件。探针校验公开预览 PDF 和 Kodi 21.3（GPL-2.0-or-later）源码的 SHA-256。测试在临时目录编译和运行参考程序。
+
+```sh
+base=https://raw.githubusercontent.com/xbmc/xbmc/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils
+for f in AEPackIEC61937.cpp AEPackIEC61937.h
+do
+  curl -fsSL "$base/$f" -o "$rx/$f"
+done
+base=https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14
+curl -fsSL "$base/IEC-61937-5-2006-AMD1-2019.pdf" -o "$rx/spec.pdf"
+python3 -B tools/dts_transport/mbcontrol_clock.py build/ooa_streams build/ooa_dts_host_fixture \
+  --iec "$rx/iec.rs" --kodi "$rx" --pdf "$rx/spec.pdf" --ffprobe ffprobe
 ```
 
 ### 预取流同步步骤
