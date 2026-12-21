@@ -15,7 +15,8 @@ foreach(path IN ITEMS
         include/expat.h include/rapidxml/rapidxml.hpp include/adm/private/xml_parser.hpp
         include/adm/private/rapidxml_utils.hpp include/adm/private/rapidxml_formatter.hpp
         include/boost/version.hpp include/boost/locale/utf.hpp
-        include/boost/rational.hpp include/boost/multiprecision/cpp_int.hpp)
+        include/boost/rational.hpp include/boost/multiprecision/cpp_int.hpp
+        include/boost/charconv/detail/fast_float/fast_float.hpp)
     file(SHA256 "${OOA_ADM_PREFIX}/${path}" digest)
     string(JSON recorded GET "${ooa_adm_hashes}" "${path}")
     if(NOT recorded STREQUAL digest)

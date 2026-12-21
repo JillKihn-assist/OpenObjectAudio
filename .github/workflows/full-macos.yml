@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 60
     env:
       CMAKE_GENERATOR: Unix Makefiles
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,8 +78,8 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/ooa-cache
-          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
-          restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-
+          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
+          restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-${{ env.MACOSX_DEPLOYMENT_TARGET }}-
 
       - name: Toolchain
         run: |
@@ -95,6 +96,12 @@ jobs:
           python3 tools/build_sdk.py build --config full --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 3
+          sdk="$RUNNER_TEMP/install/full-release"
+          for binary in "$sdk/bin/ooa" "$sdk/lib/libooa.dylib" "$sdk/lib/libooa_adm.dylib" "$sdk/lib/libooa_iamf.dylib"; do
+            minos=$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" {print $2}')
+            echo "$binary targets macOS $minos"
+            test "$minos" = "$MACOSX_DEPLOYMENT_TARGET"
+          done
 
       # The SDK the step above built, tested, consumed and published, packed
       # twice (the archives must be byte for byte the same), then unpacked into

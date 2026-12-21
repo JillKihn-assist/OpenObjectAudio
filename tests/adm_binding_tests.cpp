@@ -140,6 +140,14 @@ void allocation_vectors() {
     auto infer = compile_xml(defs, {row(u1, left, mono, 1, 0), row(u2, right, nested, 2, 1)});
     check(infer.items[1].pack_path.front() == nested && infer.items[1].uid == u1, "inferred ancestor root");
 }
+
+void numeric_attributes() {
+    check(xml_number(" \t+1.25e-2\r\n") == .0125, "signed XML decimal with whitespace");
+    check(xml_number("-.5") == -.5, "decimal without integer digits");
+    for (auto invalid : {"", "+", "+-2", "1,5", "12dB", "1e", "NaN", "-INF", "1e999", "1e-999"})
+        check(!xml_number(invalid), std::string("invalid XML number: ") + invalid);
+}
+
 void selection() {
     const auto a = ref("audioObjectIDRef", "AO_1001"), b = ref("audioObjectIDRef", "AO_1002");
     auto base =
@@ -740,6 +748,7 @@ void time_bounds() {
 int main() {
     try {
         allocation_vectors();
+        numeric_attributes();
         selection();
         processing();
         alternative_values();

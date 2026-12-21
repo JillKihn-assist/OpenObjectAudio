@@ -5,7 +5,8 @@ set(files
     "include/expat.h" "include/rapidxml/rapidxml.hpp" "include/adm/private/xml_parser.hpp"
     "include/adm/private/rapidxml_utils.hpp" "include/adm/private/rapidxml_formatter.hpp"
     "include/boost/version.hpp" "include/boost/locale/utf.hpp"
-    "include/boost/rational.hpp" "include/boost/multiprecision/cpp_int.hpp")
+    "include/boost/rational.hpp" "include/boost/multiprecision/cpp_int.hpp"
+    "include/boost/charconv/detail/fast_float/fast_float.hpp")
 set(receipt "{}")
 foreach(path IN LISTS files)
     file(SHA256 "${prefix}/${path}" sha)

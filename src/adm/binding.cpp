@@ -7,7 +7,7 @@
 #include <adm/elements.hpp>
 
 #include <algorithm>
-#include <charconv>
+#include <boost/charconv/detail/fast_float/fast_float.hpp>
 #include <cmath>
 #include <set>
 
@@ -36,7 +36,9 @@ std::optional<double> xml_number(std::string_view value) {
             return {};
     }
     double result{};
-    auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+    // Boost 1.92 ships the header-only parser. Floating std::from_chars needs macOS 26.
+    const auto [end, error] = boost::charconv::detail::fast_float::from_chars(
+        value.data(), value.data() + value.size(), result);
     if (error != std::errc{} || end != value.data() + value.size() || !std::isfinite(result))
         return {};
     return result;
