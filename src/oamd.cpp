@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/oamd.hpp>
+#include "oamd_anchors.hpp"
 #include "oamd_divergence.hpp"
 #include "oamd_slots.hpp"
 #include "oamd_references.hpp"
@@ -247,8 +248,6 @@ void refine(OamdPosition& p, const std::array<int, 3>& fifths) {
 }
 
 void position(Syntax& s, OamdObjectState& state, bool first_block) {
-    constexpr double distances[]{1.1, 1.3, 1.6, 2.0,  2.5,  3.2, 4.0,  5.0,
-                                 6.3, 7.9, 10,  12.6, 15.8, 20,  25.1, 50.1};
     OamdPosition p;
     p.differential = !first_block && s.read(1);
     if (p.differential) {
@@ -263,7 +262,7 @@ void position(Syntax& s, OamdObjectState& state, bool first_block) {
         const int sign = s.read(1) ? 1 : -1;
         p.coarse[2] = sign * static_cast<int>(s.read(4));
     }
-    if (s.read(1)) p.distance_factor = s.read(1) ? inf : distances[s.read(4)];
+    if (s.read(1)) p.distance_factor = s.read(1) ? inf : detail::oamd_distance_factors[s.read(4)];
     if (state.position_delta) {
         state.position_delta->distance_factor = p.distance_factor;
     } else {
@@ -315,9 +314,8 @@ void render_info(Syntax& s, OamdFrame& f, OamdObjectState& state, bool first_blo
         OamdScreen screen;
         screen.referenced = s.read(1);
         if (screen.referenced) {
-            constexpr double depths[]{.25, .5, 1, 2};
             screen.screen_factor = (s.read(3) + 1) / 8.0;
-            screen.depth_factor = depths[s.read(2)];
+            screen.depth_factor = detail::oamd_depth_exponents[s.read(2)];
         }
         state.screen = {coded, screen};
     }

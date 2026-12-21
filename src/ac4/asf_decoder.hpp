@@ -61,6 +61,12 @@ public:
         downmix_oamd_.set_bind_width(enabled);
 #endif
     }
+    void set_bind_anchors(bool enabled) noexcept {
+        oamd_.set_bind_anchors(enabled);
+#ifdef OOA_HAVE_AC4_AJOC
+        downmix_oamd_.set_bind_anchors(enabled);
+#endif
+    }
     [[nodiscard]] Result decode(const Input& input, bool multichannel = true, bool seven_channel = true);
     // Part 2, one direct dynamic object substream. channels() counts
     // object signals in element output order. channel_mode() is UINT32_MAX.

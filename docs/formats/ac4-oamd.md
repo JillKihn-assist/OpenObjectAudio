@@ -99,8 +99,24 @@ ABI 1.90 提供 `OOA_CAP_AC4_OAMD_WIDTH`。宿主在分区和发散绑定上追�
 
 复用整个渲染块或只更新位置、分区时保留上次宽度。新传的其他属性组省略宽度、恢复组默认值或对象停用时，三轴均清零。自适应 A-JOC 下混与上混各自保留宽度，独立 LFE 的三轴始终为零。[位流测试](../../tests/ac4_oamd_tests.cpp)核对跨帧复用、两段属性、失活后重启，以及截断和发散码错误后的状态。
 
+## 屏幕锚定与距离
+
+ABI 1.91 提供 `OOA_CAP_AC4_OAMD_ANCHORS`。在分区、发散和宽度绑定上追加 `OOA_AC4_BIND_ANCHORS`，输出块须覆盖 `ooa_ac4_block.object_anchors`。Python 读取器的 `bind_anchors=True` 同时启用这四项。每条 `object_anchors[i]` 对应同下标的 `object_updates[i]`。映射前的位置仍由 `object_updates[i]` 交付。
+
+按 [§6.2.8.7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=145) 和[表 105–108](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=194)，其他属性组的掩码 `1111` 依次传送宽度、屏幕参数、距离和发散。屏幕与距离可以分别传送。
+
+| 掩码位 | 输出字段 | 换算 |
+| --- | --- | --- |
+| `0010` | `screen_factor` | 三位码值加 1 后除以 8，最小值为 1/8。该位为 0 时，屏幕系数和深度指数均为 0。 |
+| `0010` | `depth_exponent` | [附录 F.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=242) 的 Y 轴指数。两位码 00、01、10、11 依次对应 0.25、0.5、1、2。 |
+| `0100` | `distance_factor` | 该位为 0 时取 0，表示未指定距离。该位为 1 时先读 `b_obj_at_infinity`，为 1 时返回正无穷，为 0 时按四位码查表 108，范围为 1.1 至 50.1。 |
+
+例如掩码 `0110` 后的 `010 10 0 1011` 给出屏幕系数 3/8、深度指数 1 和距离系数 12.6。复用整个渲染块或只更新位置、分区时保留这三项。下一次传送其他属性组时按新掩码取值，组默认值、对象停用和独立 LFE 均对应三个零。自适应 A-JOC 下混与上混各自保存历史。
+
+[渲染端](ac4-scene.md)依据播放环境的屏幕位置与尺寸调整 X 和 Z。按 [TS 103 448 §5.1.5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=19) 忽略母带的 `master_screen_size_ratio`。距离系数仅作为元数据交付，原始增益、延时和声像保持原值。
+
 ## 支持边界与验证
 
-公共附加表、位置精化以外的逐对象附加数据、屏幕锚定和距离控制超出当前范围。绑定时返回 `OOA_UNSUPPORTED`。属性截断、时刻冲突和缺少预测值由 `OOA_STAGE_OAMD` 报告损坏。独立 OAMD 子流末尾仅允许字节对齐，内嵌 OAMD 之后允许音频元素填充。单独选择 `OOA_AC4_DIRECT_OBJECTS` 只读取直接编码对象信号。
+公共附加表和位置精化以外的逐对象附加数据超出当前范围，绑定时返回 `OOA_UNSUPPORTED`。绑定读取器遇到屏幕或距离字段且未启用 `OOA_AC4_BIND_ANCHORS` 时也返回 `OOA_UNSUPPORTED`。属性截断、时刻冲突和缺少预测值由 `OOA_STAGE_OAMD` 报告损坏。独立 OAMD 子流末尾仅允许字节对齐，内嵌 OAMD 之后允许音频元素填充。单独选择 `OOA_AC4_DIRECT_OBJECTS` 只读取直接编码对象信号。
 
 [位流向量](../../tests/ac4_oamd_tests.cpp)覆盖跨对象增益、时间复用、三轴差分、边界时刻和截断。[直接对象](../../tests/ac4_objects_host.py)与 [A-JOC 宿主测试](../../tests/ac4_ajoc_host.py)用自写 AC-4 帧核对 PCM、更新次序、预读和排空。[组时序测试](../../tests/ac4_group_timing.py)比较内嵌与独立时序的对象 PCM 和属性，并核对 5.1.4 的逐样本增益。[点对象渲染](ac4-scene.md)由独立的工作线程入口处理。商业编码器参考另行验证。

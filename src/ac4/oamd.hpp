@@ -20,6 +20,7 @@ struct ObjectUpdate {
     bool elevation{true}, snap{};
     double divergence{}; // Tables 109–111, before snap or room-boundary limiting.
     std::array<double, 3> width{}; // Normalized X, Y, Z. Radial width sets all three.
+    double screen_factor{}, depth_exponent{}, distance_factor{}; // Zero when absent, +inf for infinite distance.
 };
 
 // Timing is local to one AU. A present schedule can have zero updates.
@@ -44,6 +45,7 @@ public:
     void set_bind_zones(bool enabled) noexcept { bind_zones_ = enabled; }
     void set_bind_divergence(bool enabled) noexcept { bind_divergence_ = enabled; }
     void set_bind_width(bool enabled) noexcept { bind_width_ = enabled; }
+    void set_bind_anchors(bool enabled) noexcept { bind_anchors_ = enabled; }
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
                                                    bool independent, unsigned frame_samples, bool iframe_global);
     // Consume the core portion, preserving its own predictors. Only the
@@ -67,6 +69,7 @@ private:
     bool bind_zones_{};
     bool bind_divergence_{};
     bool bind_width_{};
+    bool bind_anchors_{};
 };
 
 } // namespace ooa::ac4

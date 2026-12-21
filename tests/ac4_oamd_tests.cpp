@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/ac4/oamd.hpp"
 
+#include <bitset>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -253,19 +255,90 @@ void width_controls() {
     CHECK(restart[0].width == Width{} && restart[1].width == Width{});
 }
 
+constexpr double infinity = std::numeric_limits<double>::infinity();
+
+bool anchors(const ooa::ac4::ObjectUpdate& u, double screen, double exponent, double distance) {
+    return u.screen_factor == screen && u.depth_exponent == exponent && u.distance_factor == distance;
+}
+
+void anchor_controls() {
+    OamdState state;
+    state.set_bind_zones(true);
+    state.set_bind_divergence(true);
+    state.set_bind_width(true);
+    const std::string start = "0 1 0 001 000000 00 0 1 001011 101010 0 0100 1 0 ";
+    reject(state, pack(start + "0010 000 00 0"), 1, true, 2048, true);
+    reject(state, pack(start + "0100 1 0"), 1, true, 2048, true);
+    state.set_bind_anchors(true);
+
+    // Table 108 gives the finite entries explicitly, including the jump
+    // from 25.1 to 50.1 at the end of the code range.
+    constexpr unsigned tenths[]{11, 13, 16, 20, 25, 32, 40, 50, 63, 79, 100, 126, 158, 200, 251, 501};
+    for (unsigned code = 0; code < 16; ++code) {
+        const auto packet = pack(start + "0100 0 " + std::bitset<4>(code).to_string() + " 0");
+        const auto d = state.decode(packet, 1, true, 2048, true);
+        CHECK(d.size() == 1 && anchors(d[0], 0, 0, tenths[code] / 10.0));
+    }
+
+    // Non-default master screen size, radial width, smallest screen and
+    // depth codes, largest finite distance, then short-form divergence.
+    const auto initial = pack(
+        "1 0 00101 0 0 1 0 001 000000 00 "
+        "0 1 001011 101010 0 0100 1 0 1111 0 11111 000 00 0 1111 00 11 0");
+    const auto first = state.decode(initial, 1, true, 2048, true);
+    CHECK(first.size() == 1 && anchors(first[0], .125, .25, 50.1));
+    CHECK(first[0].width[0] == 1 && first[0].divergence == 1);
+    CHECK(first[0].x == 11.0 / 62 && first[0].y == 42.0 / 62 && first[0].z == -4.0 / 15);
+
+    // A short independent packet and a new screen with a missing finite
+    // distance code must both leave the last complete update available.
+    for (std::size_t end = 0; end < initial.size(); ++end)
+        reject(state, std::span(initial).first(end), 1, true);
+    reject(state, pack("0 1 0 001 000000 00 0 1 0 1 100 0 0110 101 10 0"), 1, false);
+    CHECK(state.decode(pack("0 1 0 000"), 1, false, 2048, false).empty());
+    const auto u = state.decode(pack(
+        "0 1 0 111 000000 00 000001 00 000010 00 000011 00 000100 00 000101 00 000110 00 "
+        "0 1 1 0 "                             // Reuse across AUs.
+        "0 1 0 1 001 1 001 010 111 0 "         // Position only.
+        "0 1 0 1 100 0 1100 1 01 0 "           // Infinity, reuse divergence.
+        "0 1 0 1 100 0 0010 111 01 0 "         // Screen only.
+        "0 1 0 1 100 1 0 "                     // Group defaults.
+        "0 1 0 1 100 0 0110 010 10 0 1011 0 "
+        "0 1 0 1 010 0 100 0"), 1, false, 2048, false); // Snap only.
+    CHECK(u.size() == 7);
+    CHECK(anchors(u[0], .125, .25, 50.1) && anchors(u[1], .125, .25, 50.1));
+    CHECK(u[1].x == 12.0 / 62 && u[1].y == 44.0 / 62 && u[1].z == -5.0 / 15);
+    CHECK(anchors(u[2], 0, 0, infinity) && u[2].divergence == 1 && !u[2].width[0]);
+    CHECK(anchors(u[3], 1, .5, 0) && !u[3].divergence);
+    CHECK(anchors(u[4], 0, 0, 0));
+    CHECK(anchors(u[5], .375, 1, 12.6) && !u[5].snap);
+    CHECK(anchors(u[6], .375, 1, 12.6) && u[6].snap);
+
+    const auto restart = state.decode(pack(
+        "0 1 0 011 000000 00 000001 00 000010 00 "
+        "1 0 0 0 1 1 0 0 1 0 1 100 0 0110 011 11 0 0000 0"), 1, false, 2048, false);
+    CHECK(restart.size() == 3 && !restart[0].active && restart[1].active);
+    CHECK(anchors(restart[0], 0, 0, 0) && anchors(restart[1], 0, 0, 0));
+    CHECK(anchors(restart[2], .5, 2, 1.1));
+    const auto independent = state.decode(pack(start + "0001 0 01010 0"), 1, true, 2048, true);
+    CHECK(independent.size() == 1 && anchors(independent[0], 0, 0, 0));
+}
+
 void ajoc_controls() {
     // Downmix and upmix share timing only. LFE receives table 99 DEFAULT
-    // without consuming the following dynamic object's zone or width bits.
+    // without consuming the following dynamic object's rendering fields.
     const auto packet = pack(
-        "1 0 001 000001 01 0 1 0 0 1 011111 000000 1 0000 0 001 101 0 0001 0 11111 0 0 "
-        "0 1 0 1 0 0 1 011111 000000 1 0000 0 100 0 0001 1 00101 11111 00000 0 10101");
+        "1 0 001 000001 01 0 1 0 0 1 011111 000000 1 0000 0 001 101 0 0111 0 11111 000 01 0 0101 0 0 "
+        "0 1 0 1 0 0 1 011111 000000 1 0000 0 100 0 0111 1 00101 11111 00000 111 10 1 0 10101");
     ooa::BitReader bits(packet);
     ooa::ac4::OamdSchedule schedule;
     OamdState downmix, upmix;
-    downmix.set_bind_zones(true);
-    upmix.set_bind_zones(true);
-    downmix.set_bind_width(true);
-    upmix.set_bind_width(true);
+    for (auto* state : {&downmix, &upmix}) {
+        state->set_bind_zones(true);
+        state->set_bind_divergence(true);
+        state->set_bind_width(true);
+        state->set_bind_anchors(true);
+    }
     const auto d = downmix.decode_downmix(bits, 2, true, 2048, true, true, schedule);
     const auto u = upmix.decode_upmix(bits, 2, true, 2048, true, true, &schedule);
     std::uint64_t tail;
@@ -279,6 +352,8 @@ void ajoc_controls() {
     CHECK(d[0].width == Width{} && u[0].width == Width{});
     CHECK((d[1].width == Width{1, 1, 1}));
     CHECK((u[1].width == Width{5.0 / 31, 1, 0}));
+    CHECK(anchors(d[0], 0, 0, 0) && anchors(u[0], 0, 0, 0));
+    CHECK(anchors(d[1], .125, .5, 3.2) && anchors(u[1], 1, 1, infinity));
     CHECK(u[1].sample_offset == 32 && u[1].ramp_samples == 512);
 
     const auto reused = pack("1 0 001 000000 00 0 1 0 0 1 1 0 0 0 1 0 1 0 0 1 1 0");
@@ -287,6 +362,7 @@ void ajoc_controls() {
     const auto uu = upmix.decode_upmix(next, 2, false, 2048, false, true, &schedule);
     CHECK(dd.size() == 2 && dd[1].width == d[1].width);
     CHECK(uu.size() == 2 && uu[1].width == u[1].width);
+    CHECK(anchors(dd[1], .125, .5, 3.2) && anchors(uu[1], 1, 1, infinity));
 }
 
 void levels_and_clock() {
@@ -339,6 +415,7 @@ int main() try {
     precision_boundaries();
     zone_controls();
     width_controls();
+    anchor_controls();
     ajoc_controls();
     levels_and_clock();
     boundaries();

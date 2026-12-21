@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "oamd.hpp"
 #include "fields.hpp"
+#include "../oamd_anchors.hpp"
 #include "../oamd_divergence.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <optional>
 
 namespace ooa::ac4 {
@@ -19,6 +21,7 @@ struct Metadata {
     bool bind_zones{};
     bool bind_divergence{};
     bool bind_width{};
+    bool bind_anchors{};
 
     unsigned read(unsigned width = 1) {
         std::uint64_t value;
@@ -29,7 +32,7 @@ struct Metadata {
     unsigned prefix() { return read() ? 2 + read() : 0; } // 0, 10, 11
 
     void common_data() {
-        if (!read()) (void)read(5); // Master screen size applies to screen anchors.
+        if (!read()) (void)read(5); // TS 103 448 §5.1.5 ignores master_screen_size_ratio.
         (void)read(); // Bed distribution.
         if (read()) {
             unsigned size = 1;
@@ -126,6 +129,35 @@ struct Metadata {
         return detail::oamd_divergence_values[code - 1];
     }
 
+    // Tables 105–108. A fresh group resets any omitted properties.
+    void other_properties(ObjectUpdate& u, bool no_delta) {
+        const auto mask = read() ? 0u : read(4);
+        const auto supported = (bind_width ? 1u : 0u) | (bind_anchors ? 6u : 0u) | (bind_divergence ? 8u : 0u);
+        if (mask & ~supported) throw "unsupported AC-4 OAMD additional rendering properties"sv;
+        if (mask & 1) {
+            if (read()) {
+                for (auto& axis : u.width) axis = read(5) / 31.0;
+            } else {
+                u.width.fill(read(5) / 31.0);
+            }
+        } else {
+            u.width = {};
+        }
+        if (mask & 2) {
+            u.screen_factor = (read(3) + 1) / 8.0;
+            u.depth_exponent = detail::oamd_depth_exponents[read(2)];
+        } else {
+            u.screen_factor = u.depth_exponent = 0;
+        }
+        if (mask & 4) {
+            u.distance_factor = read() ? std::numeric_limits<double>::infinity()
+                                       : detail::oamd_distance_factors[read(4)];
+        } else {
+            u.distance_factor = 0;
+        }
+        u.divergence = (mask & 8) ? divergence(u.divergence, no_delta) : 0;
+    }
+
     std::optional<Grid> render(ObjectUpdate& u, bool no_delta) {
         // PART_REUSE sends other, zone, position in that order.
         unsigned mask = 7;
@@ -160,23 +192,7 @@ struct Metadata {
             if (!(mask & 2) && !u.active) throw "unsupported AC-4 OAMD reuse of inactive zone defaults"sv;
             throw "unsupported AC-4 OAMD zone constraints or snap"sv;
         }
-        if (mask & 4) {
-            // Tables 105–106. A fresh group resets any omitted properties.
-            const auto other = read() ? 0u : read(4);
-            const auto supported = (bind_width ? 1u : 0u) | (bind_divergence ? 8u : 0u);
-            if (other & ~supported)
-                throw "unsupported AC-4 OAMD additional rendering properties"sv;
-            if (other & 1) {
-                if (read()) {
-                    for (auto& axis : u.width) axis = read(5) / 31.0;
-                } else {
-                    u.width.fill(read(5) / 31.0);
-                }
-            } else {
-                u.width = {};
-            }
-            u.divergence = (other & 8) ? divergence(u.divergence, no_delta) : 0;
-        }
+        if (mask & 4) other_properties(u, no_delta);
         return position;
     }
 
@@ -232,6 +248,7 @@ struct Metadata {
             u.elevation = u.snap = false;
             u.divergence = 0;
             u.width = {};
+            u.screen_factor = u.depth_exponent = u.distance_factor = 0;
         }
         std::array<int, 3> fifths{};
         if (read()) fifths = precision(dynamic && u.active, position.has_value());
@@ -293,7 +310,7 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
 
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                                    const OamdSchedule& schedule, Source source, bool lfe_first) {
-    Metadata md{bits, bind_zones_, bind_divergence_, bind_width_};
+    Metadata md{bits, bind_zones_, bind_divergence_, bind_width_, bind_anchors_};
     const auto& times = schedule.times;
     const auto blocks = schedule.count;
     if ((!blocks || !independent) && previous_.size() != objects)
