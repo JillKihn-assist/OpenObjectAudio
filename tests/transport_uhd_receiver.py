@@ -138,13 +138,24 @@ def scanner_records(command, data):
         yield start, result.read(size)
 
 
-def stream_chunks(scanner, wire, first):
-    return scanner_records([scanner, 'stream-fefe', str(first)], wire)
+def stream_chunks(scanner, wire, first, *, defer=False):
+    mode = 'stream-fefe-deferred' if defer else 'stream-fefe'
+    return scanner_records([scanner, mode, str(first)], wire)
 
 
-def stream(scanner, wire, origin=0):
+def stream(scanner, wire, origin=0, *, first=2, defer=False):
     # 8 bytes of preamble plus 12 bytes of FEFE header before each chunk.
-    return [(origin + start - 20, data) for start, data in stream_chunks(scanner, wire, 2)]
+    reads = stream_chunks(scanner, wire, first, defer=defer)
+    return [(origin + start - 20, data) for start, data in reads]
+
+
+def reads_pd(wire, pa, start, data):
+    # A partial wrapper can make this HAL read Pd bytes starting at the
+    # length word itself. Check the actual cursor and bytes.
+    length = int.from_bytes(wire[pa + 6:pa + 8], 'little')
+    words = array('H', wire[pa + 6:pa + 6 + length + length % 2])
+    words.byteswap()
+    return start == pa + 6 and data == words.tobytes()[:length]
 
 
 def check_frame_split(scanner, wire, lanes, bursts, totals):
@@ -157,14 +168,12 @@ def check_frame_split(scanner, wire, lanes, bursts, totals):
         if (start, data) == (pa + 20, expected):
             totals.update(amlogic_frame_split_chunks=1)
             continue
-        # With a partial wrapper the pinned HAL can read Pd bytes starting at
-        # the length word itself. Identify this case by both cursor and bytes.
-        length = int.from_bytes(wire[pa + 6:pa + 8], 'little')
-        words = array('H', wire[pa + 6:pa + 6 + length + length % 2])
-        words.byteswap()
-        if lanes != 8 or start != pa + 6 or data != words.tobytes()[:length]:
+        if lanes != 8 or not reads_pd(wire, pa, start, data):
             raise AssertionError(f'unexpected HAL read at {start} after a {lanes}-lane frame')
         totals.update(amlogic_frame_split_pd_reads=1)
+    if stream(scanner, wire, first=2 * lanes, defer=True) != bursts:
+        raise AssertionError(f'wrong deferred read after a {lanes}-lane frame')
+    totals.update(amlogic_deferred_chunks=len(bursts))
 
 
 def check_packets(bursts, byte_rate, wire_bytes, count, timeline):
@@ -290,6 +299,21 @@ def reference(samples, period, count, delay, fefe):
     return words.tobytes(), fragments
 
 
+def check_deferred_eof(scanner):
+    # A full FEFE period leaves eight bytes of stuffing. Pa/Pb twelve
+    # bytes from the end of the audio places four audio bytes on hold.
+    chunk = bytes(4056) + b'\xf8\x72\x4e\x1f' + bytes(8)
+    wire, _ = reference([chunk], 4096, 1, 2, True)
+    # An actual header without its two-byte chunk must not release a
+    # spurious Pd-sized read, even if Pa/Pb arrived in separate calls.
+    short, _ = reference([bytes(2)], 4096, 1, 2, True)
+    for first in (2, 4, 256, 512):
+        if stream(scanner, wire, first=first, defer=True) != [(0, chunk)]:
+            raise AssertionError(f'lost final FEFE payload after first read of {first}')
+        if stream(scanner, short[:20], first=first, defer=True):
+            raise AssertionError(f'incomplete FEFE header emitted data after first read of {first}')
+
+
 def verify_uhd(scanner, result, wire, track, byte_rate, mode, totals, label):
     lanes, count, delay, fefe = mode
     duration = Fraction(track.ticks, track.clock)
@@ -338,6 +362,7 @@ def modes_for(name, modes):
 
 def verify(args, root):
     receiver, scanner = build(args.refs, root, args.cc)
+    check_deferred_eof(scanner)
     media3 = build_media3(args.refs, root, args.android_jar) if args.android_jar else None
     mediainfo = None
     if args.mediainfo_lib:

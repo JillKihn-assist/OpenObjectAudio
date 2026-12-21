@@ -13,7 +13,7 @@ import tempfile
 from cli_tests import wave_planes
 from dts_cli import source_pair
 from dts_mp4_fixture import SYNC, mp4, pcm_track, track
-from transport_uhd_receiver import build_scanner, scanner_records, stream
+from transport_uhd_receiver import build_scanner, reads_pd, scanner_records, stream, stream_chunks
 from verify_dts_transport import packets
 
 
@@ -54,19 +54,37 @@ def render(cli, root, units, rate, first, audible, totals):
     totals.update(pcm_frames=len(planes[0]), muted_frames=(audible - first) * width)
 
 
-def check(args, root, scanner, wire, info, rate, timeline, totals):
-    base, records = timeline
-    byte_rate = 2 * info['carrier_channels'] * info['carrier_rate_hz']
-    count = info['bursts_per_au']
-    bursts = stream(scanner, wire)
-    # Even for eight bursts the first two chunks together cover the
-    # eight bytes of lookahead required by the HAL sync scanner.
-    lookahead = bursts[:2]
-    totals.update(configs=1, chunks=len(bursts))
-    for first, audible in ((0, 3), (2, 4), (4, 5), (6, 6)):
-        chunks = bursts
-        packets_left = records[first:]
-        if first:
+def check_phases(scanner, wire, lanes, expected, totals):
+    # Every carrier-frame position modulo the 512-byte read size, all
+    # within the first burst. The initial two-byte read shifts the split.
+    for cut in range(2 * lanes, 513, 2 * lanes):
+        direct = list(stream_chunks(scanner, wire[cut:], 2))
+        if len(direct) != len(expected):
+            raise AssertionError(f'X88 fragment count changed at byte {cut}')
+        for (start, data), (pa, chunk) in zip(direct, expected):
+            if 8 < (cut + 2) % 512 <= 20:
+                if not reads_pd(wire, pa, cut + start, data):
+                    raise AssertionError(f'unexpected partial header read at {pa}')
+                totals.update(pd_reads=1)
+            elif (cut + start, data) != (pa + 20, chunk):
+                raise AssertionError(f'wrong direct fragment at {pa}')
+        if stream(scanner, wire[cut:], cut, defer=True) != expected:
+            raise AssertionError(f'wrong deferred fragments after byte {cut}')
+        totals.update(phases=1, deferred_chunks=len(expected))
+
+    # Transport-only probe. Start the second fragment with Pa/Pb bytes,
+    # leaving twelve bytes from that marker to the first read boundary.
+    # Withholding all twelve would cut the real wrapper at byte twenty.
+    pa, chunk = expected[0]
+    probe = wire[pa:pa + 20] + wire[:4] + wire[pa + 24:2 * pa]
+    if stream(scanner, probe, first=32, defer=True) != [(0, b'\xf8\x72\x4e\x1f' + chunk[4:])]:
+        raise AssertionError('payload marker displaced the FEFE header')
+
+
+def starts_at(scanner, wire, bursts, count, lookahead, records, totals):
+    yield 0, bursts
+    for first in range(1, len(records)):
+        if 'K' in records[first]['flags']:
             # Start a fresh IEC scan just before the final chunk of the
             # preceding predictive frame. Keep its absolute Pa position.
             orphan = first * count - 1
@@ -77,6 +95,7 @@ def check(args, root, scanner, wire, info, rate, timeline, totals):
             # The ES scanner measures sync-to-sync distances, but the first
             # marker and the next arrive in different calls. The first
             # marker position is local to a call, so the read cursor lags.
+            packets_left = records[first:]
             shifted = frames(scanner, chunks, lookahead, len(packets_left))
             data = b''.join(chunk for _, chunk in chunks)
             cursor = 0
@@ -87,10 +106,30 @@ def check(args, root, scanner, wire, info, rate, timeline, totals):
                     raise AssertionError('unexpected orphan handling in the pinned HAL')
                 cursor += n
             totals.update(orphan_shifted_aus=len(shifted), restarts=1)
-            # Only the test host reads BurstIndex. These restart points
-            # place a sync FTOC in the next complete sequence.
-            index = next(i for i, (pa, _) in enumerate(chunks) if (wire[pa + 9] & 0x1c) == 0)
-            chunks = chunks[index:]
+        else:
+            # Cut inside the first FEFE wrapper of a sync AU. The next
+            # complete sequence has a predictive FTOC, even at index zero.
+            start = bursts[(first - 1) * count][0] + 16
+            chunks = stream(scanner, wire[start:], start, defer=True)
+            totals.update(predictive_restarts=1)
+        # Only the test host reads BurstIndex. Give the ES scanner every
+        # chunk from the first complete sequence, including predictions.
+        index = next(i for i, (pa, _) in enumerate(chunks) if (wire[pa + 9] & 0x1c) == 0)
+        yield first, chunks[index:]
+
+
+def check(args, root, scanner, wire, info, rate, timeline, totals):
+    base, records = timeline
+    byte_rate = 2 * info['carrier_channels'] * info['carrier_rate_hz']
+    count = info['bursts_per_au']
+    bursts = stream(scanner, wire)
+    # Even for eight bursts the first two chunks together cover the
+    # eight bytes of lookahead required by the HAL sync scanner.
+    lookahead = bursts[:2]
+    totals.update(configs=1, chunks=len(bursts))
+    check_phases(scanner, wire, info['carrier_channels'], bursts[1:], totals)
+    for first, chunks in starts_at(scanner, wire, bursts, count, lookahead, records, totals):
+        packets_left = records[first:]
 
         # Map the ES scanner's compressed-byte offsets back to the IEC
         # scanner's Pa positions, independently of the configured count.
@@ -109,8 +148,20 @@ def check(args, root, scanner, wire, info, rate, timeline, totals):
                         'K' in record['flags'], record['data_hash'])
             if actual != expected:
                 raise AssertionError(f'physical AU differs at Pa {pa}: {actual} != {expected}')
-        totals['resumed_aus' if first else 'continuous_aus'] += len(units)
-        render(args.cli, root, units, rate, first, audible, totals)
+        # A complete sequence alone cannot establish the decoder history.
+        # Locate the sync signature on frames returned by the ES scanner,
+        # independently of fragment sizes or the MP4 sample table.
+        skip = next((i for i, (_, data) in enumerate(units) if data.startswith(SYNC)), len(units))
+        if skip:
+            totals.update(skipped_predictions=skip, after_prediction_aus=len(units) - skip)
+        else:
+            totals['resumed_aus' if first else 'continuous_aus'] += len(units)
+        if skip == len(units):
+            totals.update(no_sync_tails=1)
+            continue
+        acquired = first + skip
+        audible = {0: 3, 2: 4, 4: 5, 6: 6}[acquired]
+        render(args.cli, root, units[skip:], rate, acquired, audible, totals)
 
 
 def verify(args, root):

@@ -60,17 +60,37 @@ static int emit(unsigned start, const unsigned short *words, int size) {
     return fwrite(words, 1, size, stdout) != (size_t)size;
 }
 
+// The HAL recognises Pa/Pb once more than eight bytes are available, but
+// only processes FEFE with more than twenty. For word-aligned carriers
+// expose at most eight bytes of a candidate until the next write. This
+// leaves a preceding FEFE header complete even when the audio starts with
+// the same four bytes as Pa/Pb.
+static int pending_header(const unsigned char *buf, int n) {
+    for (int tail = 10; tail <= 20 && tail <= n; tail += 2)
+        if (!memcmp(buf + n - tail, "\x72\xf8\x1f\x4e", 4)) return tail - 8;
+    return 0;
+}
+
 // No period or fragment count is supplied. After the initial split, feed
-// 512-byte writes to a single scanner.
-static int stream_fefe(unsigned char *data, unsigned short *words, int first) {
+// up to 512 bytes per write to a single scanner.
+static int stream_fefe(unsigned char *data, unsigned short *words, int first, bool defer) {
     if (first < 2 || first > 512 || first % 2) return 2;
     dtsx_dec_t dec = {.is_iec61937 = true, .inbuf = (unsigned char *)words,
                       .input_ring_buf = {data, data, data, 2 * MAX_DTS_FRAME_LENGTH}};
     struct ring_buffer *b = &dec.input_ring_buf;
     unsigned base = 0;
+    int pending = 0;
     for (int step = first; ; step = 512) {
-        int n = (int)fread(b->wr, 1, step, stdin);
-        if (!n) return ferror(stdin) || fflush(stdout);
+        int n = (int)fread(b->wr + pending, 1, step - pending, stdin);
+        // At EOF a candidate inside an unfinished audio chunk is still
+        // payload. Only a scanner already waiting for that chunk may use
+        // the withheld bytes: a partial FEFE header must stay unexposed.
+        if (!n && (!pending || !dec.frame_info.syncword)) return ferror(stdin) || fflush(stdout);
+        const int available = n + pending;
+        // A short final read can complete a marker split across calls.
+        const int prior = dec.remain_size < 8 ? dec.remain_size : 8;
+        pending = defer && n ? pending_header(b->wr - prior, prior + available) : 0;
+        n = available - pending;
         b->wr += n;
         dec.remain_size += n;
         int size;
@@ -90,7 +110,7 @@ static int stream_fefe(unsigned char *data, unsigned short *words, int first) {
             if (drop < 512 || drop > b->rd - data) return 2;
             b->rd -= drop;
             b->wr -= drop;
-            memmove(data, data + drop, b->wr - data);
+            memmove(data, data + drop, b->wr - data + pending);
             dec.frame_info.check_pos -= drop;
             base += drop;
         }
@@ -128,7 +148,9 @@ int main(int argc, char **argv) {
     unsigned char data[2 * MAX_DTS_FRAME_LENGTH];
     unsigned short words[MAX_DTS_FRAME_LENGTH / 2];
     if (argc == 3 && !strcmp(argv[1], "stream-fefe"))
-        return stream_fefe(data, words, atoi(argv[2]));
+        return stream_fefe(data, words, atoi(argv[2]), false);
+    if (argc == 3 && !strcmp(argv[1], "stream-fefe-deferred"))
+        return stream_fefe(data, words, atoi(argv[2]), true);
     if (argc == 2 && !strcmp(argv[1], "stream-es"))
         return stream_es(data, words);
     const int period = argc == 2 ? atoi(argv[1]) : 0;
