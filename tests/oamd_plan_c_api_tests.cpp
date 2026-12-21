@@ -121,7 +121,7 @@ struct Block {
         check_result(result, info, info.sample_count);
         CHECK(std::ranges::all_of(reference, [](float x) { return std::isfinite(x); }));
         CHECK(std::ranges::any_of(reference, [](float x) { return std::abs(x) > 1e-6f; }));
-        CHECK(api.render_plan_create(&plan) == OOA_OK && plan);
+        if (!plan) CHECK(api.render_plan_create(&plan) == OOA_OK && plan);
         CHECK(api.renderer_prepare(ahead, frame, plan, &result) == OOA_OK);
         check_result(result, info, 0);
     }
@@ -164,7 +164,8 @@ struct Block {
     }
 };
 
-void invalidation(ooa_renderer* renderer, ooa_render_plan* plan, const Frames& frames) {
+void invalidation(ooa_renderer* renderer, ooa_render_plan* plan, const Frames& frames,
+                  ooa_render_config config) {
     std::array<float, 2 * au_samples> pcm;
     float* planes[]{pcm.data(), pcm.data() + au_samples};
     ooa_audio_buffer buffer{sizeof(buffer), 2, au_samples, planes, nullptr};
@@ -188,6 +189,30 @@ void invalidation(ooa_renderer* renderer, ooa_render_plan* plan, const Frames& f
     CHECK(api.renderer_reset(renderer, epoch + 1) == OOA_OK);
     CHECK(api.render_plan_execute(plan, &buffer, &result) == OOA_OK && result.epoch == epoch &&
           result.filter_tail && result.output_frames == decoder_tail);
+    // Grow the occupied stereo slot for a different renderer. A failed
+    // replacement must not replay the previous producer's tail.
+    config.layout = OOA_9_1_6;
+    ooa_renderer *wide{}, *serial{};
+    CHECK(api.renderer_create(&config, &wide) == OOA_OK);
+    fail_next = true;
+    CHECK(api.renderer_prepare(wide, frames[0], plan, &result) == OOA_OUT_OF_MEMORY && !fail_next);
+    CHECK(!result.committed_frames && !result.output_frames);
+    auto diag = view<ooa_diagnostic>();
+    CHECK(api.renderer_diagnostic(wide, &diag) == OOA_OK && diag.status == OOA_OUT_OF_MEMORY &&
+          diag.stage == OOA_STAGE_OAMD_RENDER && diag.sample_known && diag.sample == first_sample &&
+          diag.epoch == epoch);
+    empty();
+    CHECK(api.renderer_prepare(wide, frames[0], plan, &result) == OOA_INVALID_STATE);
+    CHECK(api.renderer_reset(wide, epoch) == OOA_OK);
+    CHECK(api.renderer_create(&config, &serial) == OOA_OK);
+    Block recovered;
+    recovered.channels = 16;
+    recovered.plan = plan;
+    recovered.prepare(serial, wide, frames[0], false);
+    api.renderer_destroy(serial);
+    api.renderer_destroy(wide);
+    recovered.execute(true);
+
     CHECK(api.renderer_prepare(renderer, frames[0], plan, &result) == OOA_INVALID_ARGUMENT);
     empty();
     CHECK(api.renderer_reset(renderer, epoch) == OOA_OK);
@@ -245,6 +270,9 @@ int main(int argc, char** argv) {
         CHECK(api.render_plan_create(&plan) == OOA_UNSUPPORTED && !plan);
         return 0;
     }
+    fail_next = true;
+    plan = reinterpret_cast<ooa_render_plan*>(1);
+    CHECK(api.render_plan_create(&plan) == OOA_OUT_OF_MEMORY && !plan && !fail_next);
     CHECK(api.render_plan_create(&plan) == OOA_OK && plan);
     if (!supports(OOA_CAP_JOC)) {
         api.render_plan_destroy(plan);
@@ -267,7 +295,7 @@ int main(int argc, char** argv) {
         ooa_renderer *serial{}, *ahead{};
         CHECK(api.renderer_create(&config, &serial) == OOA_OK);
         CHECK(api.renderer_create(&config, &ahead) == OOA_OK);
-        if (layout == OOA_STEREO) invalidation(ahead, plan, frames);
+        if (layout == OOA_STEREO) invalidation(ahead, plan, frames, config);
         for (auto* frame : frames) {
             auto& block = blocks.emplace_back();
             block.channels = channels;

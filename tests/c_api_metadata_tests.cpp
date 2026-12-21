@@ -5,6 +5,7 @@
 #include "fixtures/ffmpeg/dependent_frame.hpp"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -298,11 +299,83 @@ void access_unit_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg)
     reject(three_blocks, OOA_BYTE_STREAM, OOA_TRUNCATED, OOA_STAGE_FRAMING, three_blocks.size());
 }
 
+void screen_recovery(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
+    // The single screen-relative slot from the OAMD spatial vectors.
+    const Bytes screen{0x01, 0x0c, 0x60, 0x00, 0x18, 0x03, 0xc1, 0x64, 0xa7,
+                       0x40, 0x9b, 0x00, 0x40, 0x02, 0x50, 0x00, 0x00};
+    ooa_decoder* decoder{};
+    CHECK(a.decoder_create(&cfg, &decoder) == OOA_OK);
+    ooa_stream_config config{sizeof(config)};
+    auto* frame = first_scene(a, decoder, scene_unit(screen, 1, 0, 1), config);
+    a.decoder_destroy(decoder);
+    ooa_signal_view signal{sizeof(signal)};
+    CHECK(a.frame_signal(frame, 0, &signal) == OOA_OK && signal.sample_count == 1536);
+
+    ooa_render_config target{sizeof(target)};
+    target.sample_rate = 48000;
+    target.profile = OOA_OAMD_PROFILE;
+    target.layout = OOA_5_1_2_TOP_SIDE;
+    ooa_renderer* renderer{};
+    CHECK(a.renderer_create(&target, &renderer) == OOA_OK);
+    std::array<float*, 8> planes{};
+    std::vector<float> pcm(planes.size() * signal.sample_count, 2.f);
+    std::array<ooa_speaker, 8> speakers{};
+    for (unsigned ch = 0; ch < planes.size(); ++ch) {
+        planes[ch] = pcm.data() + ch * signal.sample_count;
+        ooa_speaker_view view{sizeof(view)};
+        CHECK(a.renderer_speaker(renderer, ch, &view) == OOA_OK);
+        speakers[speakers.size() - ch - 1] = view.speaker;
+    }
+    const ooa_audio_buffer buffer{sizeof(buffer), 8, signal.sample_count, planes.data(), nullptr};
+    ooa_render_result result{sizeof(result)};
+    CHECK(a.renderer_process(renderer, frame, &buffer, &result) == OOA_UNSUPPORTED && !result.committed_frames);
+    CHECK(std::ranges::all_of(pcm, [](float x) { return x == 2.f; }));
+    ooa_diagnostic diag{sizeof(diag)};
+    CHECK(a.renderer_diagnostic(renderer, &diag) == OOA_OK && diag.status == OOA_UNSUPPORTED);
+    CHECK(diag.stage == OOA_STAGE_OAMD_RENDER && diag.detail == int(ooa::OamdRenderError::missing_screen));
+    CHECK(diag.element_known && !diag.element_index && diag.slot_known && !diag.slot_index);
+    CHECK(a.renderer_reset(renderer, 0) == OOA_OK);
+    CHECK(a.renderer_diagnostic(renderer, &diag) == OOA_OK && diag.status == OOA_OK);
+    a.renderer_destroy(renderer);
+
+    // Retry the retained frame on the same layout wired in reverse order.
+    target.layout = OOA_LAYOUT_CUSTOM;
+    target.speakers = {speakers.data(), 8, sizeof(ooa_speaker)};
+    target.screen_known = 1;
+    target.screen_bottom_left = {.20, 0., -.45};
+    target.screen_width = .50;
+    target.screen_height = 1.10;
+    const auto nominal = speakers.front().azimuth;
+    speakers.front().azimuth = -110;
+    CHECK(a.renderer_create(&target, &renderer) == OOA_UNSUPPORTED && !renderer);
+    speakers.front().azimuth = nominal;
+    CHECK(a.renderer_create(&target, &renderer) == OOA_OK);
+    CHECK(a.renderer_process(renderer, frame, &buffer, &result) == OOA_OK);
+    CHECK(result.committed_frames == signal.sample_count);
+    constexpr std::array gains{.380663136, 0., .364954248, 0., .703003122, .282555946, .384516216, 0.};
+    double peak{};
+    double error{};
+    for (unsigned i = 0; i < signal.sample_count; ++i) {
+        const auto x = signal.samples[i * signal.sample_stride] * std::clamp((int(i) - 576) / 8., 0., 1.);
+        peak = std::max(peak, std::abs(x));
+        for (unsigned ch = 0; ch < planes.size(); ++ch) {
+            const auto expected = x * gains[gains.size() - ch - 1];
+            CHECK(std::isfinite(planes[ch][i]));
+            error = std::max(error, std::abs(planes[ch][i] - expected));
+        }
+    }
+    CHECK(peak > 0 && error < peak * 2e-6);
+    a.renderer_destroy(renderer);
+    a.frame_release(frame);
+}
+
 void render_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
     ooa_capability_query query{sizeof(query), OOA_CAP_OAMD_RENDER};
     ooa_capability_info cap{sizeof(cap)};
     CHECK(a.query_capability(&query, &cap) == OOA_OK);
     if (!cap.supported) return;
+
+    screen_recovery(a, cfg);
 
     // Stereo in R/L order qualifies. Change geometry and identity separately.
     ooa_speaker speakers[]{{sizeof(ooa_speaker), OOA_FRONT_RIGHT, 0, 1, -30, 0, 1},
