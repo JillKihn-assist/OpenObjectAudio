@@ -93,6 +93,8 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 | 1.76 | `mpegh_fd_hoa` | `OOA_CAP_MPEGH_FD_HOA` | [一阶固定环境声场](formats/mpegh-main.md#一阶环境声场)，以 `OOA_MPEGH_FD_HOA` 创建 |
 | 1.76 | `mpegh_fd_element_lengths` | `OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS` | [声道元素位数](formats/mpegh-main.md#声道元素位数)，按配置读取 |
 | 1.77 | `mpegh_fd_mae` | `OOA_CAP_MPEGH_FD_MAE` | [预设、组增益和成员选择](formats/mpegh-main.md#场景交互)，在声床或对象模式上加 `OOA_MPEGH_FD_MAE` |
+| 1.78 | `mpegh_fd_mae_position` | `OOA_CAP_MPEGH_FD_MAE_POSITION` | [对象位置交互](formats/mpegh-main.md#对象位置和下混条件) |
+| 1.78 | `mpegh_fd_mae_downmix` | `OOA_CAP_MPEGH_FD_MAE_DOWNMIX` | 按下混 ID 选择预设条件 |
 
 宿主查询上表各项时将 `ooa_capability_query.required_flags` 设为零。创建时，`ooa_mpegh_config.required_flags = 0` 保持立体声行为。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 

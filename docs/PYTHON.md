@@ -56,6 +56,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.75 | `ac4_direct_qmf` |
 | 1.76 | `mpegh_fd_hoa`、`mpegh_fd_element_lengths` |
 | 1.77 | `mpegh_fd_mae` |
+| 1.78 | `mpegh_fd_mae_position`、`mpegh_fd_mae_downmix` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -200,7 +201,7 @@ with library.ac4_reader(ajoc="wet") as reader:
 
 ## MPEG-H LC 主节目
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。输出为主节目的声道或对象 PCM。HOA、交互控制与提示音混合另行处理。
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。按模式输出主节目的声床、对象或一阶环境声场。提示音混合另行处理。
 
 | 创建选项 | 所需能力 | 接收范围 |
 | --- | --- | --- |
@@ -316,6 +317,23 @@ with library.mpegh_reader(bed=True, mae=True) as reader:
 ```
 
 调用 `reader.select()` 恢复目录默认值。成员切换采用 `MpeghControl(switch_id, switch_group=True, member=group_id)`。增益为绝对 dB 值。选择失败可继续播放，原先的预设和所有覆盖项仍有效。解码后的 PCM 已含组开关和增益，`block.scene()` 仍会绑定 OAM 运动与增益。详见[选择规则](formats/mpegh-main.md#场景交互)和[读取器生命周期](HOST_API.md#mpeg-h-场景交互)。
+
+ABI 1.78 的 `positions=True` 适用于 `mae=True, objects=True`。组快照增加 `allow_position`、`position`、`min_position`、`max_position`。位置元组依次是方位偏移（度）、仰角偏移（度）与半径倍率。关闭位置选项时三个元组为 `None`。下面从声床与对象共存的示例流取出场景。假定组 77 允许编辑位置。
+
+```python
+from ooa.mpegh import MpeghControl
+
+with library.mpegh_reader(mae=True, objects=True, positions=True) as reader:
+    blocks = reader.decode(ooa.read_chunks("scene.mhas"))
+    first = next(blocks)
+    state = reader.interaction()
+    move = MpeghControl(77, position=(-15, 18, 0.5))
+    reader.select(preset_id=state.preset_id, controls=[move])
+    for block in blocks:
+        print(block.start_sample, block.object_updates)
+```
+
+用户元组替换预设偏移。改变后的目标与上一帧实际位置衔接。半径保留在 `object_updates` 中，`scene()` 继续采用单位距离投影。任一 MAE 模式都可传 `downmix_id`，命中时替换整套条件，未命中时使用基础条件。该 ID 可从 `reader.interaction().downmix_id` 读取。信号数量与顺序保持不变。详见[位置、时序与下混条件](formats/mpegh-main.md#对象位置和下混条件)。
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 

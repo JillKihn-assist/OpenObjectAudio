@@ -31,7 +31,17 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 - **预设与覆盖**。预设条件仅指定所引用的目标，并固定其开关。直接开启某个成员时还会锁定该选择。用户只能修改仍开放的属性。每次选择都从所给预设或目录默认值出发，整组验证通过才生效。未通过的请求保留上次选择。
 - **增益**。[初值原码](https://github.com/Fraunhofer-IIS/mmtmhasparserlib/blob/66fbb4019ceadf02ceaaf19ae18c135184ca8a21/include/mmtmhasparserlib/mhasasipacket.h#L117-L140) q 对应 (q−191)/2 dB。原码 0 对应 −95.5 dB。用户增益在组允许的范围内替换初值。开组按 10^(dB/20) 乘以各槽的合成值，关组交付静音。只对下一完整 AU 及后续 AU 生效。组增益保持到下一次选择。频谱重叠和对象更新持续推进，渲染时再施加 OAM 的独立增益。
 
-上述时序为 [OOA 逐帧控制](../../src/mpegh/interaction.cpp)。范围限单一 LC 主流，场景数据集接受类型 0、1、2、5、8。带位置初值、下混专用替代条件或直接关闭单个切换成员的预设返回不支持。响度补偿、位置交互、多流联动、切换淡变和厂商输出对照仍待验证。
+上述时序为 [OOA 逐帧控制](../../src/mpegh/interaction.cpp)。范围限单一 LC 主流，场景数据集接受类型 0、1、2、5、8。带位置初值或下混替代条件的预设需要对应选项。直接关闭单个切换成员、响度补偿、多流联动、切换淡变和厂商输出对照仍待验证。
+
+### 对象位置和下混条件
+
+**位置。** [C](../HOST_API.md#mpeg-h-场景交互) 与 [Python](../PYTHON.md#mpeg-h-场景交互) 可在对象模式下选择位置交互。组内信号须全部绑定到动态对象。切换组按最终选中的成员判断权限。用户三元组替换预设偏移，接收组范围内的浮点角度及距离倍率。方位向左为正，仰角向上为正。组范围原码见[场景目录](mpegh.md#场景与帧)。
+
+- 用户交互码的零点见 [ISO/IEC 23008-3 §17.7.5](https://www.normsplash.com/Samples/CSA/195772218/CSA-ISO-IEC-23008-3-20-en-3.pdf#page=6)。对作者预设，OOA 沿用 [Fraunhofer 播放解码器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/ui.cpp#L1288-L1386)的零点 128、32。方位为 1.5° × (A−128)，仰角为 3° × (E−32)，偏移分别限制在 ±180° 和 ±90°。[另一解析库](https://github.com/Fraunhofer-IIS/mmtmhasparserlib/blob/66fbb4019ceadf02ceaaf19ae18c135184ca8a21/src/mhasasipacket.cpp#L227-L243)采用 127、31，检查工具保留原码便于对照。距离倍率为 2^(D−12)，OOA 将预设和用户范围的下限统一为 0.00025。距离改变交付的半径，扬声器仍按单位距离投影。
+- 在原始 OAM 目标上加角度偏移。超过极点时将仰角折回，方位再加 180°，最后归入 [−180°,180°]。位置变化沿用[增益插值时序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L1596-L1665)。起播以首个调整后的目标为起点，随后从上一次实际解码的目标过渡。预卷与完全裁掉的 AU 也会更新该起点。改选和失败重试均保留上一个目标。原始差分预测与组偏移分开保存。
+- 例如第一帧的目标为 (15°, 0°, 1)，预设原码 (138, 30, 13) 使目标变为 (30°, −6°, 2)。切到 (−15°, +18°, 0.5) 后，下一目标 (7.5°, 9°, 1) 调整为 (−7.5°, 27°, 0.5)。上一端点保持 (30°, −6°, 2)。
+
+**下混条件。** `ooa_streams decode mpegh-oam-mae scene.mhas selected.f32le --downmix-id 2` 选择目标 ID 2 对应的条件。选项也适用于 `mpegh-mae`。ID 范围 0–127。命中时整套替换基础条件，未命中沿用基础条件。相同 ID 有多套条件时返回不支持。显式指定时摘要中给出 `mae_downmix_id`。这些条件只控制原有信号的选择与属性，输出槽位和数量保持原样。下混矩阵和目标布局转换需由其他阶段完成。
 
 ## 声道元素位数
 
