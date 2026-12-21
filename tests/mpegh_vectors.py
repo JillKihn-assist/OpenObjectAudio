@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H direct scalar vectors from encoded FD spectra to ACN/N3D."""
+"""MPEG-H scalar vectors from encoded FD spectra to ACN/N3D."""
+import argparse
 import sys
 import unittest
 
 from coded_mp4_fixture import box, movie
 from fixtures.mpegh_bed import compare
 from fixtures.mpegh_fd import N, align, bits
-from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, ambient
+from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, ambient
 from fixtures.mpegh_hoa_higher import core
-from fixtures.mpegh_hoa_vectors import NEW, REUSE, SCALAR, VectorField, handoff, moving
+from fixtures.mpegh_hoa_vectors import (NEW, REUSE, SCALAR, VectorField, handoff, huff_header,
+                                        huff_word, huffman_codes, huffman_sweep, moving, separated_vectors)
 from fixtures.mpegh_oam import roll
 from mpegh_bed import mhas
 from mpegh_fd_cli import MOVIE, TRACK
@@ -147,7 +149,8 @@ class Vectors(unittest.TestCase):
                 ('corrupt', field.frame(False, (REUSE, SCALAR), vectors=(words*2)[:-1])),
                 ('corrupt', field.frame(False, (REUSE, EMPTY), vectors=words, suffix=bytes([0]))),
                 ('unsupported', field.frame(True, ('010100', EMPTY))),
-                ('unsupported', field.frame(False, ('010110', EMPTY)))):
+                ('corrupt' if library.capabilities().get('mpegh_fd_hoa_huffman') else 'unsupported',
+                 field.frame(False, (huff_header(6, predict=False), EMPTY)))):
             with self.subTest(frame=bad.hex()), raw(field) as reader:
                 reader.push(valid)
                 with self.assertRaises(ooa.Error) as error:
@@ -158,6 +161,95 @@ class Vectors(unittest.TestCase):
                 reader.reset()
                 active, = reader.decode([valid])
                 self.check(field, active, field.expected([(field.column(words), None)]))
+
+
+class Huffman(unittest.TestCase):
+    def test_books_and_header_reuse(self):
+        self.assertTrue(library.capabilities()['mpegh_fd_hoa_huffman'])
+        for width in range(6, 16):
+            field, frames, expected = huffman_sweep(codes, width)
+            with self.subTest(width=width), raw(field) as reader:
+                blocks = list(reader.decode(frames))
+                self.assertEqual([b.start_sample for b in blocks], list(range(0, 6*N, N)))
+                for i, block in enumerate(blocks):
+                    compare('HOA', block.pcm.tobytes(), expected[i*N:(i+1)*N], speakers=range(16))
+
+    def test_shortened_vectors_and_separate_histories(self):
+        field, frames, expected = separated_vectors(codes)
+        with raw(field) as reader:
+            blocks = list(reader.decode(frames))
+            compare('HOA', b''.join(b.pcm.tobytes() for b in blocks), expected, speakers=range(16))
+            reader.reset(epoch=0)
+            self.assertEqual(list(reader.decode(frames, preroll=1)), blocks[1:])
+
+    def test_predictor_after_empty_slot(self):
+        field = VectorField(1, -1, 1)
+        direct = bytes((177, 112, 202, 55))
+        residuals = (5, 7, -11, 3)
+        payload = ''.join(huff_word(codes, 6, 4, v) for v in residuals)
+        frames = [field.frame(True, (SCALAR,), vectors=direct), field.frame(False, (EMPTY,)),
+                  field.frame(False, (huff_header(6, predict=True),), vectors=payload)]
+        expected = field.expected([(field.column(direct),), (None,), (tuple(x/16 for x in residuals),)])
+        with raw(field) as reader:
+            blocks = list(reader.decode(frames))
+        compare('HOA', b''.join(b.pcm.tobytes() for b in blocks), expected, speakers=range(4))
+
+    def test_direct_to_differential_with_hidden_au(self):
+        field = VectorField(1, -1, 1, time=5, cosine=True)
+        direct = bytes((141, 46, 255, 128))
+        a = field.column(direct)
+        residuals = (7, -9, -18, 1)
+        b = tuple(x + y/16 for x, y in zip(a, residuals))
+        payload = ''.join(huff_word(codes, 6, 4, v) for v in residuals)
+        frames = (field.frame(True, (SCALAR,), vectors=direct),
+                  field.frame(False, (huff_header(6, predict=True),), vectors=payload))
+        expected = field.interpolated([(a,), (b,)])[N:-17]
+        data = trimmed(N, 17, field.config(), frames)
+        with library.mpegh_reader(hoa=True) as reader:
+            hidden, active = reader.decode(data[i:i+1] for i in range(len(data)))
+        self.assertEqual((hidden.frames, active.start_sample, active.trim_end), (0, 0, 17))
+        compare('HOA', active.pcm.tobytes(), expected, speakers=range(4))
+
+    def test_ambient_mask_and_prediction(self):
+        # AU 2 omits ACN 3, so its newly supplied difference in AU 3
+        # starts at zero. All other ACNs continue from their old values.
+        direct = bytes((255, 91, 21, 127, 128, 13, 246, 202))
+        field, _, expected = handoff(direct)
+        full = ''.join(huff_word(codes, 8, 5, q-128) for q in direct)
+        skip = ''.join(huff_word(codes, 8, 4, 0) for _ in range(7))
+        back = ''.join(huff_word(codes, 8, 4, q-128 if k == 3 else 0)
+                       for k, q in enumerate(direct, 1))
+        frames = [field.frame(True, (NEW, EMPTY), vectors=direct),
+                  field.frame(False, (huff_header(8, new=False), ambient('10', 1)),
+                              refresh=True, vectors=full),
+                  field.frame(False, (huff_header(8, predict=True), HOLD), vectors=skip),
+                  field.frame(False, (REUSE, RELEASE), vectors=back),
+                  field.frame(False, (REUSE, EMPTY), vectors=skip + huff_word(codes, 8, 4, 0))]
+        with raw(field) as reader:
+            blocks = list(reader.decode(frames))
+        compare('HOA', b''.join(b.pcm.tobytes() for b in blocks), expected, speakers=range(9))
+
+    def test_late_truncation_and_reset(self):
+        field = VectorField(1, -1, 1)
+        head = huff_header(15, predict=True)
+        prefix = huff_word(codes, 15, 4, 1)*3
+        tail = huff_word(codes, 15, 4, -12345)
+        direct = bytes((142, 9, 114, 233))
+        initial = field.frame(True, (SCALAR,), vectors=direct)
+        a = field.column(direct)
+        b = tuple(x + d/8192 for x, d in zip(a, (1, 1, 1, -12345)))
+        expected = field.interpolated([(a,), (b,)])[N:]
+        for payload in (prefix, prefix+tail[:-9]):
+            with self.subTest(payload=payload), raw(field) as reader:
+                reader.push(initial)
+                with self.assertRaises(ooa.Error) as failed:
+                    reader.push(field.frame(False, (head,), vectors=payload))
+                self.assertEqual(failed.exception.status_name, 'corrupt')
+                d = failed.exception.diagnostic
+                self.assertEqual((d['access_unit'], d['sample'], d['byte']), (1, N, len(initial)))
+                reader.reset()
+                _, block = reader.decode([initial, field.frame(False, (head,), vectors=prefix+tail)])
+                compare('HOA', block.pcm.tobytes(), expected, speakers=range(4))
 
 
 class VectorFiles(ObjectFile):
@@ -195,18 +287,35 @@ class VectorFiles(ObjectFile):
         report, pcm = self.decode(mhas(field.config(), *frames), profile=PROFILE)
         self.assertEqual((report['channels'], report['dependent_access_units'], report['frames']), (9, 4, 5*N))
         compare('HOA', pcm, expected, speakers=range(9))
-        unsupported = field.frame(False, ('010110', EMPTY))
+        unsupported = field.frame(False, ('010100', EMPTY))
         self.decode(mhas(field.config(), *frames, unsupported), profile=PROFILE, reject=True)
+
+    def test_huffman_export(self):
+        if not codes:
+            self.skipTest('requires local Huffman books')
+        field, frames, expected = huffman_sweep(codes, 12)
+        report, pcm = self.decode(mhas(field.config(), *frames), profile=PROFILE)
+        self.assertEqual((report['channels'], report['frames']), (16, 6*N))
+        compare('HOA', pcm, expected, speakers=range(16))
 
 
 if __name__ == '__main__':
     from python_wrapper_tests import preload_sanitizer
-    preload_sanitizer(sys.argv[1])
-    sys.path.insert(0, sys.argv[2])
+    parser = argparse.ArgumentParser()
+    parser.add_argument('library')
+    parser.add_argument('python')
+    parser.add_argument('tool', nargs='?')
+    parser.add_argument('--huffman')
+    args = parser.parse_args()
+    preload_sanitizer(args.library)
+    sys.path.insert(0, args.python)
     import ooa
-    library = ooa.Library(sys.argv[1])
+    library = ooa.Library(args.library)
+    codes = huffman_codes(args.huffman) if args.huffman else None
     suites = ['Vectors']
-    if len(sys.argv) == 4:
-        ObjectFile.tool = sys.argv[3]
+    if codes:
+        suites.append('Huffman')
+    if args.tool:
+        ObjectFile.tool = args.tool
         suites.append('VectorFiles')
     unittest.main(argv=sys.argv[:1], defaultTest=suites)

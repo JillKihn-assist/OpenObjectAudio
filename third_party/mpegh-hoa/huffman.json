@@ -1,0 +1,11 @@
+{
+  "project": "Ittiam Systems libmpegh",
+  "commit": "f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8",
+  "source_url": "https://raw.githubusercontent.com/ittiam-systems/libmpegh/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_rom.c",
+  "source_sha256": "39747c92f3fb57cdbb38d694c38d8450eeb42ccbcd55ad63d8e94024428c708e",
+  "symbol": "ia_hoa_frame_huffman_table",
+  "notice": "Copyright (c) [2020]-[2021] Ittiam Systems Pvt. Ltd.",
+  "license": "BSD-3-Clause-Clear",
+  "additional_terms": "https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/LICENSE2",
+  "header_sha256": "1427558ccdb9027ff62443892f9239aae34e3de9b2b188c37920f182309740eb"
+}

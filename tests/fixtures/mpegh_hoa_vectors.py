@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Scalar-quantized MPEG-H HOA vectors with independently specified endpoints."""
 from dataclasses import dataclass
-from math import pi, sin
+from hashlib import sha256
+import json
+from math import isqrt, pi, sin
+from pathlib import Path
+import re
 
 from .mpegh_fd import N, align
 from .mpegh_hoa import config
@@ -81,6 +85,92 @@ def moving(field, *, preroll=False):
     return frames, field.interpolated(targets)[N if preroll else 0:]
 
 
+def huffman_codes(path):
+    """Read symbol-to-bitstring mappings directly, independently of the generated trees."""
+    pin = Path(__file__).resolve().parents[2] / 'third_party/mpegh-hoa/huffman.json'
+    data = Path(path).read_bytes()
+    if sha256(data).hexdigest() != json.loads(pin.read_text('utf-8'))['source_sha256']:
+        raise ValueError('expected the pinned MPEG-H HOA ROM')
+    source = data.decode('utf-8').split('ia_hoa_frame_huffman_table', 1)[1].split(';', 1)[0]
+    triples = iter(re.findall(r'\{\s*(\d+),\s*(\d+),\s*(\d+)\s*\}', source))
+    codes = {}
+    for width in range(6, 16):
+        for index in range(1, 6):
+            for _ in range(width):
+                symbol, size, word = map(int, next(triples))
+                codes[width, index, symbol] = f'{word:0{size}b}'
+    return codes
+
+
+def huff_word(codes, width, index, value):
+    """Magnitude class prefix, sign, then the bits below the implicit leading 1."""
+    magnitude = abs(value)
+    prefix = codes[width, index, magnitude.bit_length()]
+    if not magnitude:
+        return prefix
+    return prefix + ('1' if value > 0 else '0') + bin(magnitude)[3:]
+
+
+def huff_header(width, *, predict=None, by_order=False, new=None):
+    # Absolute frames omit PFlag. Only an absolute length-mode-1
+    # vector has a NewChannelTypeOne bit.
+    fresh = '' if new is None else str(int(new))
+    delta = '' if predict is None else str(int(predict))
+    return f'01{fresh}{width:04b}{delta}{int(by_order)}'
+
+
+def huffman_sweep(codes, width):
+    """All five books, including every class in each of the three ACN ranges."""
+    field = VectorField(3, -1, 4)
+    frames, targets = [], []
+    # Frame 2 reuses the predictive header. Frame 3 changes precision,
+    # frame 4 predicts at the original precision. Frame 5 refreshes all slots.
+    for au, (q, prediction, split) in enumerate(((width, None, True), (width, True, False),
+                                                  (width, True, False), (21-width, False, False),
+                                                  (width, True, True), (width, None, False))):
+        header = REUSE if au == 2 else huff_header(q, predict=prediction, by_order=split)
+        payload, columns = [], []
+        for slot in range(4):
+            column = []
+            for acn in range(16):
+                index = max(1, isqrt(acn)) if split else (4 if prediction else 5)
+                # The first four ACNs occupy the first book, five the
+                # second and seven the third. Walk each range in slot order.
+                group = (0, 4, 5, 7)[index] if split else 16
+                rank = slot*group + acn
+                size = rank % q
+                value = (1 << size) - 1
+                if (rank + au) % 2:
+                    value = -value
+                payload.append(huff_word(codes, q, index, value))
+                previous = targets[-1][slot][acn] if prediction else 0.
+                column.append(previous + value * 4 / (1 << (q-1)))
+            columns.append(column)
+        targets.append(columns)
+        frames.append(field.frame(au == 0, [header]*4, refresh=au == 5, vectors=''.join(payload)))
+    return field, frames, field.interpolated(targets)
+
+
+def separated_vectors(codes):
+    """Two distinct vector headers separated by an empty transport."""
+    field = VectorField(3, 1, 7, length=2)
+    # The first transmitted weight is ACN 4. The book switches at ACN 9.
+    high = tuple(range(1, 13))
+    low = tuple(-31*k for k in high)
+    delta = tuple(17*k for k in high)
+    first = ''.join(huff_word(codes, 6, book, x)
+                    for book, x in zip([2]*5 + [3]*7, high))
+    second = ''.join(huff_word(codes, 12, 5, x) for x in low)
+    residual = ''.join(huff_word(codes, 12, 4, x) for x in delta)
+    frames = [field.frame(True, (huff_header(6, by_order=True), EMPTY, huff_header(12)),
+                          vectors=first+second),
+              field.frame(False, (REUSE, EMPTY, huff_header(12, predict=True)), vectors=first+residual),
+              field.frame(False, (REUSE, EMPTY, REUSE), vectors=first+residual)]
+    a = (0.,)*4 + tuple(x/8 for x in high)
+    targets = [(a, None, (0.,)*4 + tuple((x+i*d)/512 for x, d in zip(low, delta))) for i in range(3)]
+    return field, frames, field.interpolated(targets)
+
+
 def alternating(field, nodes, targets, *, preroll=False):
     """Each variable slot alternates between a direction ID and scalar words."""
     size = (field.order+1)**2
@@ -115,11 +205,10 @@ def alternating(field, nodes, targets, *, preroll=False):
     return frames[int(preroll):], expected[N if preroll else 0:]
 
 
-def handoff():
+def handoff(full=bytes((255, 91, 0, 127, 128, 13, 246, 202))):
     # A vector already active at the start of AU 1 continues to carry
     # ACN 3 for that AU. Only AU 2 omits that byte from the payload.
     field = VectorField(2, 0, 3, length=1, diff=1)
-    full = bytes((255, 91, 0, 127, 128, 13, 246, 202))
     brief = full[:2] + full[3:]
     frames = [field.frame(True, (NEW, EMPTY), vectors=full),
               field.frame(False, (CONTINUE, ambient('10', 1)), refresh=True, vectors=full),

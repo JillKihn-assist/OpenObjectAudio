@@ -4,6 +4,10 @@
 #include "../hoa_basis.hpp"
 #include <ooa/bit_reader.hpp>
 
+#ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
+#include <ooa_mpegh_hoa_huffman.hpp>
+#endif
+
 #include <array>
 #include <bit>
 #include <cmath>
@@ -132,7 +136,7 @@ public:
         if (has_vector) {
             for (std::size_t ch = 0; ch < slots_.size(); ++ch) {
                 const auto& a = assignments[ch];
-                if (a.kind == Kind::vector) columns[ch] = read_vector(bits, a.transition, assigned);
+                if (a.kind == Kind::vector) columns[ch] = read_vector(bits, a, assigned, slots_[ch]);
             }
         }
         if (has_direction && read(bits, 1)) throw "unsupported MPEG-H HOA spatial prediction"sv;
@@ -227,7 +231,13 @@ private:
     enum class Kind { empty, direction, ambient, vector };
     enum class Transition { none, continuing, entering, leaving };
     using AmbientState = std::array<Transition, max_channels>;
-    struct Assignment { Kind kind{}; unsigned index{}; Transition transition{}; };
+    struct Quantizer { unsigned bits{5}; bool predict{}, by_order{}; };
+    struct Assignment {
+        Kind kind{};
+        unsigned index{};
+        Transition transition{};
+        Quantizer quantizer{};
+    };
     struct Slot { Assignment current; bool switched{}; Row from{}, to{}; };
     std::array<Gain, max_channels> gains_{};
     AmbientState ambient_state_{};
@@ -252,11 +262,38 @@ private:
 
     unsigned vector_start() const noexcept { return vector_mode_ ? fixed_ : 0; }
 
-    Row read_vector(BitReader& bits, Transition vector, const AmbientState& ambient) const {
+#ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
+    // ISO/IEC 23008-3 Tables F.15–F.24. Each leaf identifies a magnitude
+    // class. Nonzero classes carry a sign and the low bits of the magnitude.
+    static int read_residual(BitReader& bits, Quantizer q, unsigned acn) {
+        const auto book = q.by_order ? (acn < 4 ? 0 : acn < 9 ? 1 : 2) : (q.predict ? 3 : 4);
+        const auto& tree = hoa_huffman[q.bits - 6][book];
+        int edge = 0;
+        while (edge >= 0) edge = tree[edge][read(bits, 1)];
+        const auto width = static_cast<unsigned>(-edge - 1);
+        if (!width) return 0;
+        const bool positive = read(bits, 1);
+        const int magnitude = static_cast<int>((1u << (width - 1)) | read(bits, width - 1));
+        return positive ? magnitude : -magnitude;
+    }
+#endif
+
+    Row read_vector(BitReader& bits, const Assignment& vector, const AmbientState& ambient,
+                    [[maybe_unused]] const Slot& prior) const {
         Row values{};
         for (unsigned k = vector_start(); k < channels_; ++k) {
             if (vector_mode_ == 1 && (ambient[k] == Transition::continuing ||
-                (ambient[k] == Transition::entering && vector == Transition::entering))) continue;
+                (ambient[k] == Transition::entering && vector.transition == Transition::entering))) continue;
+#ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
+            const auto q = vector.quantizer;
+            if (q.bits >= 6) {
+                const double step = static_cast<double>(order_ + 1) / (1u << (q.bits - 1));
+                values[k] = step * read_residual(bits, q, k);
+                // Predict the transmitted endpoint, before any ambient fade.
+                if (q.predict && prior.current.kind == Kind::vector) values[k] += prior.to[k];
+                continue;
+            }
+#endif
             values[k] = (order_ + 1) * (static_cast<double>(read(bits, 8)) / 128. - 1.);
         }
         return values;
@@ -291,13 +328,24 @@ private:
         if (type == 1) {
             if (!vectors_) throw "unsupported MPEG-H HOA vector transport"sv;
             const bool entering = vector_mode_ == 1 && (absolute ? read(bits, 1) : prior.kind != Kind::vector);
+            Quantizer q;
             const auto prefix = read(bits, 2);
             if (!prefix) {
                 if (absolute || prior.kind != Kind::vector) throw "invalid MPEG-H HOA vector header reuse"sv;
-            } else if (((prefix << 2) | read(bits, 2)) != 5) {
-                throw "unsupported MPEG-H HOA vector quantizer"sv;
+                q = prior.quantizer;
+            } else {
+                q.bits = (prefix << 2) | read(bits, 2);
+                if (q.bits == 4) throw "unsupported MPEG-H HOA vector codebook"sv;
+                if (q.bits >= 6) {
+#ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
+                    q.predict = !absolute && read(bits, 1);
+                    q.by_order = read(bits, 1);
+#else
+                    throw "unsupported MPEG-H HOA Huffman vectors"sv;
+#endif
+                }
             }
-            return {Kind::vector, 0, entering ? Transition::entering : Transition::continuing};
+            return {Kind::vector, 0, entering ? Transition::entering : Transition::continuing, q};
         }
         if (type == 3) return {};
         if (!additional_) throw "invalid MPEG-H HOA ambient assignment without coefficients"sv;

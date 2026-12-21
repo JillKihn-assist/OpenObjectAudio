@@ -33,7 +33,7 @@ class VariableField(Field):
                 data += slots[ch]
             width = 3 if self.order == 1 else 4
             data += f'{self.order + 1 + ch % 3:0{width}b}011' if absolute else '10'
-        data += bits(vectors)
+        data += vectors if isinstance(vectors, str) else bits(vectors)
         if any(s.startswith('00') for s in slots):
             data += '0'  # PsPredictionActive
         return align(data)

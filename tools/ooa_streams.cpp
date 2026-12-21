@@ -1982,6 +1982,9 @@ constexpr const char* usage =
     "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
+#ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
+    "    Huffman HOA vector tables enabled (6-15 bits).\n"
+#endif
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
     "    HOA supports ambient, scalar vector and directional signals.\n"
 #else
