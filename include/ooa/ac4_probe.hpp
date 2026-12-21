@@ -48,6 +48,7 @@ struct Ac4Substream {
     // when several presentations or groups refer to this table entry.
     struct Source {
         unsigned rate_fraction{}, group_index{}, audio_index{};
+        bool associated{}, dialogue{}; // Version-0 audio metadata syntax.
     };
     std::optional<Source> fragment_source{};
 };
@@ -136,6 +137,7 @@ private:
     struct Partial {
         Ac4Assembled packet{};
         Ac4Audio coding{};
+        bool associated{}, dialogue{};
     };
     std::vector<Partial> pending_{};
     std::size_t substreams_{};

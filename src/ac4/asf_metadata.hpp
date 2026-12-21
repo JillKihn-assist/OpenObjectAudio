@@ -19,8 +19,11 @@ struct InputMetadata {
 // Only the mode shapes carry over to dependent frames. The output is
 // pre-gain PCM and does not require a history of gain or dialogue values.
 struct ToolConfig {
-    std::array<unsigned, 8> gain_counts{}; // Zero denotes a compression curve.
-    unsigned modes{};
+    struct Drc {
+        std::array<unsigned, 8> gain_counts{}; // Zero denotes a compression curve.
+        unsigned modes{};
+    };
+    Drc presentation_drc, audio_drc;
     struct Dialogue { unsigned method, channels; };
     std::optional<Dialogue> dialogue;
 };
@@ -29,12 +32,12 @@ InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& 
                             std::optional<unsigned> classifier, unsigned frame_length,
                             bool size_present, ToolConfig& config);
 
-// Version 1 uses separate presentation (dialnorm and DRC) and audio
-// (dialogue and EMDF) payloads with independent history boundaries.
+// A version-1 presentation supplies dialnorm and DRC even when the audio
+// carries its own version-0 fields. Dialogue and EMDF come from the audio.
 // frame_length counts ASF samples in the complete coded audio frame.
 InputMetadata read_grouped_metadata(std::span<const std::uint8_t> presentation,
                                     std::span<const std::uint8_t> metadata,
                                     bool pres_independent, const Ac4Audio& audio,
-                                    unsigned frame_length, ToolConfig& config);
+                                    std::optional<unsigned> classifier, unsigned frame_length, ToolConfig& config);
 
 } // namespace ooa::ac4

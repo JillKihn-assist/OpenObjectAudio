@@ -592,7 +592,8 @@ class Directory {
                 // Part 2 §6.2.1.4: a fraction > 1 implies factor = 1.
                 if (format.fraction > 1) {
                     auto& source = out.substreams[*a.substream_index].fragment_source;
-                    if (!source) source = Ac4Substream::Source{format.fraction, i, k};
+                    if (!source) source = Ac4Substream::Source{format.fraction, i, k, coding.associated,
+                                                               coding.dialogue};
                 }
             }
         }
@@ -671,7 +672,7 @@ Ac4Assembly Ac4Assembler::push(const Ac4Inspection& info, std::span<const std::u
     for (unsigned i = substream.value_or(0); i < end; ++i) {
         const auto& s = info.substreams[i];
         if (!s.fragment_source) continue;
-        const auto [fraction, group, audio] = *s.fragment_source;
+        const auto [fraction, group, audio, associated, dialogue] = *s.fragment_source;
         const auto coding = audio_coding(info.groups[group].audio[audio]);
         const auto phase = sequence % fraction;
         Partial part;
@@ -679,11 +680,14 @@ Ac4Assembly Ac4Assembler::push(const Ac4Inspection& info, std::span<const std::u
             part.packet.substream_index = i;
             part.packet.rate_fraction = fraction;
             part.coding = coding;
+            part.associated = associated;
+            part.dialogue = dialogue;
         } else {
             if (previous == pending_.end() || previous->packet.substream_index != i ||
                 previous->packet.rate_fraction != fraction || previous->packet.fragments.size() != phase)
                 throw "missing or misaligned AC-4 audio fragment"sv;
-            if (previous->coding != coding) throw "AC-4 audio coding changed during assembly"sv;
+            if (previous->coding != coding || previous->associated != associated || previous->dialogue != dialogue)
+                throw "AC-4 audio coding changed during assembly"sv;
             part = std::move(*previous++);
         }
 

@@ -20,8 +20,15 @@ AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr)
     const auto& group = input.info.groups[program.groups.front()];
     if (group.audio.size() != 1 || !group.audio.front().substream_index)
         return {"unsupported AC-4 group (requires one local audio substream)"};
+    return {};
+}
+
+// An embedded and a legacy presentation can share the same TOC.
+// A global restart applies to both, regardless of which one is selected.
+AsfDecoder::Result check_independence(const AsfDecoder::Input& input, const Ac4Group& group) {
     // Part 2 §§4.5.2 and 6.3.2.1.3. The reverse implication holds
     // when these flags account for every substream at a group start.
+    const auto& program = input.program();
     const auto& frame = input.info.frame;
     if (frame.iframe_global) {
         for (const auto& p : input.info.programs)
@@ -34,9 +41,9 @@ AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr)
                 return {.error = "conflicting AC-4 OAMD I-frame flags", .oamd_error = true};
         }
     } else if (frame.sequence_counter % program.rate_fraction == 0 && input.info.programs.size() == 1 &&
-               input.info.substreams.size() == 2u + group.oamd_substream.has_value() &&
-               group.audio.front().independent_mask && program.independent &&
-               (!group.oamd_substream || group.oamd_independent)) {
+               group.audio.front().independent_mask &&
+               (!program.version || (input.info.substreams.size() == 2u + group.oamd_substream.has_value() &&
+                                     program.independent && (!group.oamd_substream || group.oamd_independent)))) {
         return {"conflicting AC-4 I-frame flags"};
     }
     return {};
@@ -85,12 +92,12 @@ unsigned dialogue_data(BitReader& bits, bool independent, unsigned objects, unsi
 
 AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, bool seven_channel) {
     const auto& info = input.info;
-    const auto& frame = info.frame;
     const auto& program = input.program();
-    const bool grouped = frame.bitstream_version == 2;
+    // Table 5 also allows a v1 presentation embedded in a version-1 TOC.
+    const bool grouped = program.version != 0;
     if (grouped) {
         if (auto result = check_grouped(input, allow_hfr_); !result.error.empty()) return result;
-    } else if (program.version || program.groups.size() != 1 || program.rate_factor != 1) {
+    } else if (program.groups.size() != 1 || program.rate_factor != 1) {
         return {"unsupported AC-4 substream layout (requires one full-rate Part 1 substream)"};
     }
     if (program.md_compat == 5 || program.md_compat == 6 || (grouped && program.md_compat == 4))
@@ -109,10 +116,6 @@ AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, boo
         return {"AC-4 main configuration exceeds md_compat level"};
     if (count > 2 && !multichannel) return {"unsupported AC-4 multichannel output without opt-in"};
     if (count > 6 && !seven_channel) return {"unsupported AC-4 7.X output without opt-in"};
-    // Part 1 §4.3.3.2.7: another presentation can clear the global flag.
-    if (!grouped && (frame.iframe_global ? !audio.independent_mask :
-                     info.programs.size() == 1 && audio.independent_mask))
-        return {"conflicting AC-4 I-frame flags"};
     return submit(input, group, Output::channels);
 }
 
@@ -143,8 +146,6 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_objects(const Input& input, bool allo
 
 AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, bool adaptive, bool qin_order) {
     const auto& info = input.info;
-    if (info.frame.bitstream_version != 2)
-        return {"unsupported AC-4 object presentation layout"};
     const auto& program = input.program();
     if (auto result = check_grouped(input, allow_hfr_); !result.error.empty()) return result;
     const auto& group = info.groups[program.groups.front()];
@@ -190,6 +191,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
 
 AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group, Output output) {
     const auto& info = input.info;
+    if (auto result = check_independence(input, group); !result.error.empty()) return result;
     const auto bytes = input.bytes;
     const auto& program = input.program();
     const auto& audio = group.audio.front();
@@ -202,7 +204,7 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
         // explicitly selected one. Its ID can change at an independent
         // restart, but no dependent payload can borrow the old state.
         if (rate_ && info.frame.sequence_counter) {
-            const bool changed_syntax = source_.presentation.has_value() != program.presentation_substream.has_value();
+            const bool changed_syntax = source_.audio_version != audio.substream_version;
             if ((!audio.independent_mask && (changed_id || changed_syntax || source_.audio != audio.substream_index)) ||
                 (program.presentation_substream && !program.independent &&
                  (changed_id || source_.presentation != program.presentation_substream)))
@@ -213,7 +215,8 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
                 if (binds_direct(output)) oamd_.reset_history();
             }
         }
-        source_ = {program.id, audio.substream_index, program.presentation_substream, group.oamd_substream};
+        source_ = {program.id, audio.substream_index, program.presentation_substream, group.oamd_substream,
+                   audio.substream_version};
     }
 
     // Global random access covers all presentations. For an explicit
@@ -353,12 +356,12 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             dialogue_objects_ = dialogue_data(tail, independent, fullband, inputs, dialogue_objects_);
         }
 #endif
-        if (frame.bitstream_version < 2) {
+        if (program.version == 0) {
             result.input = read_metadata(metadata, audio, group.content_classifier, static_cast<unsigned>(n),
                                          data.size_present, config_);
         } else {
-            result.input = read_grouped_metadata(data.presentation, metadata, program.independent,
-                                                 audio, static_cast<unsigned>(n), config_);
+            result.input = read_grouped_metadata(data.presentation, metadata, program.independent, audio,
+                                                 group.content_classifier, static_cast<unsigned>(n), config_);
         }
     } catch (std::string_view error) {
         return {error};

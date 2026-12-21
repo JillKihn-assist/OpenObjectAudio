@@ -108,6 +108,7 @@ private:
     std::optional<Fragments> fragments_;
     struct Source {
         std::optional<unsigned> id, audio, presentation, oamd;
+        unsigned audio_version{};
     };
     Source source_;
     unsigned fraction_{1}, transmission_index_{};

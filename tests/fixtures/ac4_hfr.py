@@ -20,7 +20,7 @@ def _source(unit, index):
     assert int(stream[14:18], 2) == index
     # Skip the ordinary clock fields. Keep the original dependency flags
     # and audio descriptor, including the A-JOC object counts.
-    pos = 29 + 1 + (7 <= index <= 9)
+    pos = 29 + (index <= 4 or 7 <= index <= 9) + (5 <= index <= 12)
     pres = int(stream[pos+17])
     pos += 20
     external = int(stream[pos+4])

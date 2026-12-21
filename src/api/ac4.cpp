@@ -201,7 +201,7 @@ ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const ac4::AsfDecoder::Inpu
     if (flags & OOA_AC4_DIRECT_OBJECTS)
         return r.decoder.decode_objects(input, (flags & OOA_AC4_BIND_OAMD) != 0,
                                         (flags & OOA_AC4_DIRECT_QMF) != 0);
-    if (input.info.frame.bitstream_version == 2 && !(flags & OOA_AC4_GROUPED_CHANNELS))
+    if (input.program().version && !(flags & OOA_AC4_GROUPED_CHANNELS))
         return {"unsupported AC-4 grouped channels without opt-in"};
     return r.decoder.decode(input, (flags & width_flags) != 0, (flags & OOA_AC4_ASF_SEVEN_CHANNELS) != 0);
 }

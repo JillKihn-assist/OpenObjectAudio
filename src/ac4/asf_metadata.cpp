@@ -13,7 +13,11 @@ bool channel_lfe(const Ac4Audio& audio) {
     return audio.channel_count == 6 || audio.channel_count == 8;
 }
 
+enum class Syntax { part1, grouped_v0, grouped_v1, presentation };
+
 struct Metadata : AsfBits {
+    Syntax syntax;
+
     void optional(unsigned width) {
         if (read()) (void)read(width);
     }
@@ -35,10 +39,8 @@ struct Metadata : AsfBits {
         if (bits.remaining_bits() >= 8) throw "unexpected bytes after AC-4 metadata"sv;
     }
 
-    enum class Loudness { part1, presentation, substream };
-
-    void loudness(Loudness source) {
-        if (source == Loudness::substream) {
+    void loudness() {
+        if (syntax == Syntax::grouped_v1) {
             (void)read(); // b_loudcorr_dialgate
         } else {
             if (read(2) == 3) (void)read(4);
@@ -50,7 +52,7 @@ struct Metadata : AsfBits {
         optional(11); // Relative gate.
         optional(14); // Speech gate and type.
         for (unsigned i = 0; i < 4; ++i) optional(11); // Short-term and true peaks.
-        if (source != Loudness::substream && read()) {
+        if (syntax != Syntax::grouped_v1 && read()) {
             while (!read()) {} // Programme boundary distance.
             (void)read();
             optional(11);
@@ -58,11 +60,14 @@ struct Metadata : AsfBits {
         optional(13); // Loudness range and practice.
         optional(11);
         optional(11);
-        if (source != Loudness::part1) optional(8); // Real-time loudness compensation.
+        if (syntax == Syntax::presentation || syntax == Syntax::grouped_v1) optional(8);
         if (read()) {
             std::uint64_t length = read(5);
             if (length == 31) length += variable(4);
-            skip(length);
+            auto extension = region(length);
+            // Part 2 §6.2.7.3 embeds the real-time compensation flag
+            // and value inside the Part 1 table 68 extension for sus_ver 0.
+            if (syntax == Syntax::grouped_v0) extension.optional(8);
         }
     }
 
@@ -89,23 +94,24 @@ struct Metadata : AsfBits {
         skip(4); // Phase and attenuation flags.
     }
 
-    // Part 1 tables 67–69 and Part 2 §6.2.7. The grouped syntax puts
-    // dialnorm and downmix coefficients in the presentation substream.
+    // Part 1 tables 67–69 and Part 2 §6.2.7. Version 0 carries its
+    // own dialnorm and downmix coefficients even inside a group.
     void basic_metadata(InputMetadata& input, const Ac4Audio& audio) {
-        if (!audio.substream_version) input.dialnorm_dbfs = -0.25 * read(7);
+        const bool extended = syntax == Syntax::grouped_v1;
+        if (!extended) input.dialnorm_dbfs = -0.25 * read(7);
         if (!read()) return;
         if (read()) {
-            if (audio.substream_version) {
+            if (extended) {
                 skip(8); // Substream loudness.
-                if (read()) loudness(Loudness::substream);
+                if (read()) loudness();
             } else {
-                loudness(Loudness::part1);
+                loudness();
             }
         }
         const auto channels = audio.channel_count;
         if (channels == 2) optional(5); // Previous downmix.
         if (channels >= 5) {
-            if (!audio.substream_version) stereo_mix(channel_lfe(audio), true);
+            if (!extended) stereo_mix(channel_lfe(audio), true);
             surround_history(*audio.channel_mode);
         }
         optional(1); // DC blocking.
@@ -113,13 +119,13 @@ struct Metadata : AsfBits {
 
     void extended_metadata(const Ac4Audio& audio, std::optional<unsigned> classifier) {
         const auto channels = audio.channel_count;
-        // Only Part 1 uses a content classifier to infer associated audio
-        // and dialogue. Part 2 signals b_dialog in the audio substream.
-        if (classifier == 2 || classifier == 3 || classifier == 5) {
+        // Part 2 §6.2.7.4 refers sus_ver 0 to Part 1 §4.3.12.4.
+        // For one substream only the classifier implies a mixing role.
+        if (syntax != Syntax::grouped_v1 && (classifier == 2 || classifier == 3 || classifier == 5)) {
             for (unsigned i = 0; i < 3; ++i) optional(8);
             if (channels == 1) (void)read(8); // pan_associated
         }
-        if (audio.substream_version ? read() != 0 : classifier == 4) {
+        if (syntax == Syntax::grouped_v1 ? read() != 0 : classifier == 4) {
             optional(2);
             optional(channels == 1 ? 8 : 18);
         }
@@ -169,7 +175,7 @@ struct Metadata : AsfBits {
 
     // Tables 71–73, 163, 168–169 and §5.7.9.3.2. The extra pair of a
     // 7_X element shares an existing DRC group with L/R or Ls/Rs.
-    void modes(unsigned groups, unsigned length, ToolConfig& config) {
+    void modes(unsigned groups, unsigned length, ToolConfig::Drc& config) {
         const unsigned subframe = length == 384 ? 384 : (length == 960 || length == 1920 ? 320 : 256);
         const unsigned subframes = length / subframe;
         std::array<std::optional<unsigned>, 8> by_id{};
@@ -196,7 +202,7 @@ struct Metadata : AsfBits {
         skip(3); // drc_eac3_profile
     }
 
-    void drc_data(const ToolConfig& config) {
+    void drc_data(const ToolConfig::Drc& config) {
         if (!config.modes) throw "missing AC-4 DRC configuration"sv;
         bool curve = false;
         for (unsigned m = 0; m < config.modes; ++m) {
@@ -223,7 +229,7 @@ struct Metadata : AsfBits {
     // Part 2 §6.3.3.1.21 uses Part 1 table 168 for these layouts.
     // Object signals allow curves and a single gain without channel groups.
     void drc_frame(InputMetadata& input, bool independent, const Ac4Audio& audio,
-                   unsigned frame_length, ToolConfig& config) {
+                   unsigned frame_length, ToolConfig::Drc& config) {
         if (independent) config.modes = 0;
         input.drc = read();
         if (!input.drc) return;
@@ -302,9 +308,9 @@ struct Metadata : AsfBits {
             }
         }
         input.dialnorm_dbfs = -0.25 * read(7);
-        if (read()) loudness(Loudness::presentation);
+        if (read()) loudness();
         auto drc = sized_region(5);
-        drc.drc_frame(input, independent, audio, frame_length, config);
+        drc.drc_frame(input, independent, audio, frame_length, config.presentation_drc);
         if (drc.bits.remaining_bits()) throw "AC-4 DRC metadata length mismatch"sv;
         if (read()) { // Associated audio scaling and pan.
             for (unsigned i = 0; i < 4; ++i) optional(8);
@@ -344,7 +350,8 @@ struct Metadata : AsfBits {
         extended_metadata(audio, classifier);
         const bool independent = audio.independent_mask != 0;
         auto tools = sized_region(7);
-        if (!audio.substream_version) tools.drc_frame(input, independent, audio, frame_length, config);
+        if (syntax != Syntax::grouped_v1)
+            tools.drc_frame(input, independent, audio, frame_length, config.audio_drc);
         if (independent) config.dialogue.reset();
         input.dialogue = tools.read();
         if (input.dialogue) tools.dialogue(audio.channel_count, independent, config);
@@ -361,7 +368,8 @@ InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& 
                             bool size_present, ToolConfig& config) {
     auto next = config;
     InputMetadata input;
-    Metadata{{BitReader(data)}}.audio_metadata(input, audio, classifier, frame_length, size_present, next);
+    Metadata{{BitReader(data)}, Syntax::part1}.audio_metadata(
+        input, audio, classifier, frame_length, size_present, next);
     config = next;
     return input;
 }
@@ -369,11 +377,17 @@ InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& 
 InputMetadata read_grouped_metadata(std::span<const std::uint8_t> presentation,
                                     std::span<const std::uint8_t> metadata,
                                     bool pres_independent, const Ac4Audio& audio,
-                                    unsigned frame_length, ToolConfig& config) {
+                                    std::optional<unsigned> classifier, unsigned frame_length, ToolConfig& config) {
     auto next = config;
-    InputMetadata input;
-    Metadata{{BitReader(presentation)}}.presentation(input, pres_independent, audio, frame_length, next);
-    Metadata{{BitReader(metadata)}}.audio_metadata(input, audio, {}, frame_length, true, next);
+    InputMetadata input, substream;
+    // Part 2 §§4.8.5.2 and 4.8.6 select the presentation's dialnorm and
+    // drc_frame. Inline DRC has its own configuration clocked by b_audio_ndot.
+    Metadata{{BitReader(presentation)}, Syntax::presentation}.presentation(
+        input, pres_independent, audio, frame_length, next);
+    const auto syntax = audio.substream_version ? Syntax::grouped_v1 : Syntax::grouped_v0;
+    Metadata{{BitReader(metadata)}, syntax}.audio_metadata(substream, audio, classifier, frame_length, true, next);
+    input.dialogue = substream.dialogue;
+    input.emdf_payloads = substream.emdf_payloads;
     config = next;
     return input;
 }
