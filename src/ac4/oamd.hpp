@@ -17,6 +17,7 @@ struct ObjectUpdate {
     double x{}, y{}, z{}; // Left to right, front to back, floor to ceiling.
     unsigned zone_mask{}; // Table 104 zone constraint code.
     bool elevation{true}, snap{};
+    double divergence{}; // Tables 109–111, before snap or room-boundary limiting.
 };
 
 // A-JOC may reference the current AU's downmix timing in the upmix.
@@ -33,6 +34,7 @@ class OamdState {
 public:
     // Opt in only for consumers that receive the zone and snap properties.
     void set_bind_zones(bool enabled) noexcept { bind_zones_ = enabled; }
+    void set_bind_divergence(bool enabled) noexcept { bind_divergence_ = enabled; }
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
                                                    bool independent, unsigned frame_samples, bool iframe_global);
     // Consume the core portion, preserving its own predictors. Only the
@@ -53,6 +55,7 @@ private:
                                            Source source, bool lfe_first);
     std::vector<ObjectUpdate> previous_;
     bool bind_zones_{};
+    bool bind_divergence_{};
 };
 
 } // namespace ooa::ac4

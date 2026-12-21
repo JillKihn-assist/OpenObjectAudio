@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/oamd.hpp>
+#include "oamd_divergence.hpp"
 #include "oamd_slots.hpp"
 #include "oamd_references.hpp"
 
@@ -401,10 +402,7 @@ OamdValue<double> divergence(Syntax& s, OamdFrame& f, const OamdValue<double>* p
     if (!s.read(1)) return {defaults, 0};
     const auto mode_bit = s.position();
     const auto div_mode = s.read(2);
-    if (div_mode == 0) {
-        constexpr double table[]{.500755, .608529, .704833, 1};
-        return {coded, table[s.read(2)]};
-    }
+    if (div_mode == 0) return {coded, detail::oamd_divergence_table[s.read(2)]};
     if (div_mode == 1) {
         reused = true;
         if (previous && previous->value) return inherited(*previous, OamdOrigin::previous_update);
@@ -418,15 +416,7 @@ OamdValue<double> divergence(Syntax& s, OamdFrame& f, const OamdValue<double>* p
         issue(f, OamdIssue::reserved_divergence, div_mode == 3 ? mode_bit : code_bit);
         return {OamdOrigin::reserved, {}};
     }
-    // §5.6.6.3.4, Table 42. Code 1 denotes zero.
-    constexpr double values[]{
-        0,       .004026, .00716,  .012731, .020173, .028485, .04021,  .050582, .063601, .079914, .100299,
-        .125666, .140532, .157027, .175282, .195417, .217536, .241718, .268002, .296377, .326766, .359017,
-        .392895, .428081, .464184, .500755, .537316, .573389, .608529, .642346, .674524, .704833, .733123,
-        .75932,  .783416, .805451, .825506, .843686, .860112, .874914, .888222, .900168, .910875, .920461,
-        .929035, .936698, .943544, .949656, .955112, .95998,  .964322, .968195, .974729, .979923, .98405,
-        .98733,  .989935, .992874, .994955, .996817, .99821,  .998993, 1};
-    return {coded, values[code - 1]};
+    return {coded, detail::oamd_divergence_values[code - 1]};
 }
 
 OamdExtension read_extension(Syntax& s, OamdFrame& f, std::size_t owner,

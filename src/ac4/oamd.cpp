@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "oamd.hpp"
 #include "fields.hpp"
+#include "../oamd_divergence.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@ using namespace std::string_view_literals;
 struct Metadata {
     BitReader& bits;
     bool bind_zones{};
+    bool bind_divergence{};
 
     unsigned read(unsigned width = 1) {
         std::uint64_t value;
@@ -102,6 +104,20 @@ struct Metadata {
 
     struct Grid { double x, y, z; };
 
+    // Tables 109–111. Mode 01 uses this object's previous update,
+    // independently of position, zone and basic-info reuse.
+    double divergence(double previous, bool no_delta) {
+        const auto mode = read(2);
+        if (mode == 0) return detail::oamd_divergence_table[read(2)];
+        if (mode == 1) {
+            if (no_delta) throw "AC-4 OAMD divergence lacks preceding update"sv;
+            return previous;
+        }
+        const auto code = read(6); // §6.2.8.7 includes this field for mode 11.
+        if (mode == 3 || !code) throw "unsupported AC-4 OAMD reserved divergence"sv;
+        return detail::oamd_divergence_values[code - 1];
+    }
+
     std::optional<Grid> render(ObjectUpdate& u, bool no_delta) {
         // PART_REUSE sends other, zone, position in that order.
         unsigned mask = 7;
@@ -136,8 +152,13 @@ struct Metadata {
             if (!(mask & 2) && !u.active) throw "unsupported AC-4 OAMD reuse of inactive zone defaults"sv;
             throw "unsupported AC-4 OAMD zone constraints or snap"sv;
         }
-        if ((mask & 4) && !read() && read(4))
-            throw "unsupported AC-4 OAMD additional rendering properties"sv;
+        if (mask & 4) {
+            // Table 105. A fresh group resets any omitted properties.
+            const auto other = read() ? 0 : read(4);
+            if (other && (other != 8 || !bind_divergence))
+                throw "unsupported AC-4 OAMD additional rendering properties"sv;
+            u.divergence = other ? divergence(u.divergence, no_delta) : 0;
+        }
         return position;
     }
 
@@ -191,6 +212,7 @@ struct Metadata {
             // §6.2.8.5 and table 99 DEFAULT also apply to LFE.
             u.zone_mask = 0;
             u.elevation = u.snap = false;
+            u.divergence = 0;
         }
         std::array<int, 3> fifths{};
         if (read()) fifths = precision(dynamic && u.active, position.has_value());
@@ -228,7 +250,7 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                                    const OamdSchedule& schedule, bool iframe_global,
                                                    Source source, bool lfe_first) {
-    Metadata md{bits, bind_zones_};
+    Metadata md{bits, bind_zones_, bind_divergence_};
     const auto& times = schedule.times;
     const auto blocks = schedule.count;
     if (!blocks && iframe_global) throw "missing AC-4 OAMD I-frame update"sv;
