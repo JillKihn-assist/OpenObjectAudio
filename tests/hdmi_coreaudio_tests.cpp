@@ -5,6 +5,7 @@
 #include <ooa/coreaudio.hpp>
 #include "fixtures/ffmpeg/mono_frame.hpp"
 #include "fixtures/hdmi_mat.hpp"
+#include "../examples/coreaudio_ac3.cpp"
 
 #include <Block.h>
 #include <CoreAudio/CoreAudio.h>
@@ -233,6 +234,82 @@ OSStatus AudioDeviceDestroyIOProcID(AudioObjectID id, AudioDeviceIOProcID proc) 
 
 namespace {
 
+void worker_timeouts(unsigned type, const std::vector<Bytes>& units, AudioFormatID id, const Bytes& wire) {
+    using namespace std::chrono;
+    std::vector<std::span<const std::uint8_t>> views(units.begin(), units.end());
+    auto expected = wire;
+    if (id == kAudioFormat60958AC3) {
+        // More than eight periods forces the producer to retry after a callback.
+        for (unsigned i = 1; i < 11; ++i) {
+            views.push_back(units.front());
+            expected.insert(expected.end(), wire.begin(), wire.end());
+        }
+    }
+    constexpr double origin = 8128.5;
+    struct Step {
+        unsigned delay_ms;
+        UInt32 frames{};
+        bool cancel{};
+    };
+    struct Script {
+        std::span<const Step> steps;
+        const Bytes& wire;
+        std::atomic_bool& cancel;
+        steady_clock::time_point time{};
+        UInt32 scheduled{}, submitted{};
+
+        auto now() const { return time; }
+        void wait() {
+            CHECK(!steps.empty());
+            const auto step = steps.front();
+            steps = steps.subspan(1);
+            time += milliseconds(step.delay_ms);
+            cancel = step.cancel;
+            if (!step.frames) return;
+
+            AudioTimeStamp wake{}, out{};
+            wake.mFlags = out.mFlags = kAudioTimeStampSampleTimeValid;
+            out.mSampleTime = origin + scheduled;
+            wake.mSampleTime = out.mSampleTime - 256;
+            Bytes bytes(4 * step.frames, 0xa5);
+            AudioBufferList input{}, output{1, {{2, 4 * step.frames, bytes.data()}}};
+            hal.cycle(&wake, &input, &wake, &output, &out);
+            const auto count = std::min(bytes.size(), wire.size() - 4 * submitted);
+            CHECK(!std::memcmp(bytes.data(), wire.data() + 4 * submitted, count));
+            CHECK(std::all_of(bytes.begin() + count, bytes.end(), [](auto b) { return b == 0xa5; }));
+            scheduled += step.frames;
+            submitted += count / 4;
+        }
+    };
+
+    CoreAudioOutput sink;
+    const auto run = [&](std::initializer_list<Step> script, State state) {
+        std::atomic_bool cancel{};
+        Script clock{script, expected, cancel};
+        const auto status = send_units(sink, type, views, cancel, {200, 40, 100},
+            [&](ooa_transport* handle) { return sink.start(device, stream, handle, id); }, clock);
+        CHECK(clock.steps.empty() && status.state == state);
+        CHECK(status.submitted_frames == clock.submitted && status.carrier_rate_hz == hal.nominal);
+        CHECK(status.first_output_sample == (clock.submitted ? origin : 0.));
+        CHECK(status.os_status == hal.destroy_error && status.cleanup_pending == bool(hal.destroy_error));
+        if (status.cleanup_pending) {
+            hal.destroy_error = noErr;
+            CHECK(!sink.stop().cleanup_pending);
+        }
+        CHECK(!hal.cycle && hal.listeners.empty());
+    };
+    run({{199}, {1}}, State::interrupted);
+    hal.destroy_error = -21;
+    run({{199, 257}, {39}, {1}}, State::interrupted);
+    run({{199, 257}, {40, 0, true}}, State::stopped);
+    // Split a MAT frame, then end in the middle of the last HAL buffer.
+    // Two wakeups still precede the end of the submitted interval.
+    const auto half = static_cast<UInt32>(expected.size() / 8);
+    const Step last{39, half - 257 + 128};
+    run({{199, 257}, {39, half}, last, {60, 16}, {39, 128}, {1}}, State::interrupted);
+    run({{199, 257}, {39, half}, last, {60, 16}, {38, 128}, {1, 257}}, State::drained);
+}
+
 void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std::vector<Bytes>& units,
                        AudioStreamBasicDescription format, AudioFormatID alternate) {
     ooa_transport* handle{};
@@ -344,6 +421,7 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
     CHECK(sent == wire.size() && sink.stop().state == State::drained);
     CHECK(hal.listeners.empty() && !hal.cycle);
     api.destroy(handle);
+    worker_timeouts(type, units, id, wire);
 }
 
 } // namespace

@@ -14,8 +14,20 @@ using ooa::hdmi::CoreAudioAc3;
 using ooa::hdmi::CoreAudioOutput;
 using Units = std::span<const std::span<const std::uint8_t>>;
 
+// Worker policy, in milliseconds. Allow extra time for the first callback
+// and for the last scheduled frames to leave the device buffer.
+struct SendTimeouts {
+    std::uint32_t startup_ms{5000}, progress_ms{2000}, drain_ms{2000};
+};
+
+struct PollClock {
+    static auto now() { return std::chrono::steady_clock::now(); }
+    static void wait() { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+};
+
 static CoreAudioOutput::Status send_units(auto& output, std::uint32_t transport, Units units,
-                                         const std::atomic_bool& cancel, auto start) {
+                                         const std::atomic_bool& cancel, SendTimeouts limits,
+                                         auto start, auto&& clock) {
     using State = CoreAudioOutput::State;
     ooa_transport_api_v1 api{};
     ooa_transport* handle{};
@@ -26,34 +38,59 @@ static CoreAudioOutput::Status send_units(auto& output, std::uint32_t transport,
     if (api.prepare_output(handle, 8) != OOA_TRANSPORT_OK) return {State::invalid_source};
 
     bool finished = false;
+    std::uint64_t published{};
     const auto fill = [&] {
         ooa_transport_result result{};
-        while (!units.empty()) {
-            const auto au = units.front();
-            if (au.size() > std::numeric_limits<std::uint32_t>::max()) return false;
-            const auto status = api.push(handle, au.data(), static_cast<std::uint32_t>(au.size()), &result);
-            if (status == OOA_TRANSPORT_OUTPUT_FULL) return true; // Retry this AU on the next pass.
+        while (!finished) {
+            ooa_transport_status status;
+            if (units.empty()) {
+                status = api.finish(handle, &result);
+                finished = status == OOA_TRANSPORT_OK;
+            } else {
+                const auto au = units.front();
+                if (au.size() > std::numeric_limits<std::uint32_t>::max()) return false;
+                status = api.push(handle, au.data(), static_cast<std::uint32_t>(au.size()), &result);
+                if (status == OOA_TRANSPORT_OK) units = units.subspan(1);
+            }
+            if (status == OOA_TRANSPORT_OUTPUT_FULL) return true; // Retry the same AU or MAT tail.
             if (status != OOA_TRANSPORT_OK) return false;
-            units = units.subspan(1);
+            // HAL counts pairs of 16-bit words, even for eight-lane MAT.
+            for (unsigned i = 0; i < result.burst_count; ++i)
+                published += result.bursts[i].byte_count / 4;
         }
-        const auto status = api.finish(handle, &result);
-        if (status == OOA_TRANSPORT_OUTPUT_FULL) return true; // Retry a pending MAT tail.
-        finished = status == OOA_TRANSPORT_OK;
-        return finished;
+        return true;
     };
 
     if (!fill()) return {State::invalid_source};
     if (cancel.load()) return {};
     auto status = start(handle);
     if (status.state == State::busy || status.cleanup_pending) return status;
+    auto last_progress = clock.now();
     while (status.state == State::running && !cancel.load()) {
-        if (!finished && !fill()) {
+        if (!fill()) {
             status = output.stop();
             status.state = State::invalid_source;
             return status;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const auto submitted = status.submitted_frames;
+        clock.wait();
         status = output.status();
+        if (status.state != State::running || cancel.load()) break;
+        const auto now = clock.now();
+        if (status.submitted_frames != submitted) {
+            last_progress = now;
+            continue;
+        }
+        const bool draining = finished && submitted == published;
+        const auto limit = !submitted ? limits.startup_ms
+                                      : draining ? limits.drain_ms : limits.progress_ms;
+        if (now - last_progress >= std::chrono::milliseconds(limit)) {
+            // Stop quiesces the callback. Keep its final count and any
+            // terminal state published between the last poll and stop.
+            status = output.stop();
+            if (status.state == State::stopped) status.state = State::interrupted;
+            return status;
+        }
     }
     return output.stop();
 }
@@ -62,15 +99,26 @@ static CoreAudioOutput::Status send_units(auto& output, std::uint32_t transport,
 // for TrueHD. Pass the negotiated stream's exact mFormatID.
 CoreAudioOutput::Status send_iec(CoreAudioOutput& output, std::uint32_t device, std::uint32_t stream,
                                  std::uint32_t transport, std::uint32_t format_id, Units units,
-                                 const std::atomic_bool& cancel) {
-    return send_units(output, transport, units, cancel, [&](ooa_transport* handle) {
+                                 const std::atomic_bool& cancel, SendTimeouts limits) {
+    return send_units(output, transport, units, cancel, limits, [&](ooa_transport* handle) {
         return output.start(device, stream, handle, format_id);
-    });
+    }, PollClock{});
+}
+
+CoreAudioOutput::Status send_iec(CoreAudioOutput& output, std::uint32_t device, std::uint32_t stream,
+                                 std::uint32_t transport, std::uint32_t format_id, Units units,
+                                 const std::atomic_bool& cancel) {
+    return send_iec(output, device, stream, transport, format_id, units, cancel, {});
+}
+
+CoreAudioAc3::Status send_ac3(CoreAudioAc3& output, std::uint32_t device, std::uint32_t stream,
+                             Units units, const std::atomic_bool& cancel, SendTimeouts limits) {
+    return send_units(output, OOA_TRANSPORT_AC3, units, cancel, limits, [&](ooa_transport* handle) {
+        return output.start(device, stream, handle);
+    }, PollClock{});
 }
 
 CoreAudioAc3::Status send_ac3(CoreAudioAc3& output, std::uint32_t device, std::uint32_t stream,
                              Units units, const std::atomic_bool& cancel) {
-    return send_units(output, OOA_TRANSPORT_AC3, units, cancel, [&](ooa_transport* handle) {
-        return output.start(device, stream, handle);
-    });
+    return send_ac3(output, device, stream, units, cancel, {});
 }

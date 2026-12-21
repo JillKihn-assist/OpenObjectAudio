@@ -177,7 +177,7 @@ target_link_libraries(player PRIVATE OOA::coreaudio_ac3)
 
 `submitted_frames` 从零开始，排除预取余量。首帧交付后，`first_output_sample` 记录首个 `inOutputTime.mSampleTime`。已提交区间的末端为 `first_output_sample + submitted_frames`，载波时长为 `submitted_frames / carrier_rate_hz` 秒。回调在收到队尾后，等到 `inNow.mSampleTime` 到达该末端才报告 `drained`。此时钟描述 HAL 调度，外部功放的解码及可听延迟另测。
 
-Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotypes/audiotimestamp/msampletime) 定义为绝对样本帧时间。[回调的 `inNow`](https://developer.apple.com/documentation/coreaudio/audiodeviceioblock) 包含唤醒调度延迟，`inOutputTime` 给出本缓冲首帧交给硬件的时刻。适配器要求两个样本时间均有效，`inNow` 逐次前进且不晚于 `inOutputTime`，相邻唤醒间隔允许抖动。输出时刻按累计设备帧数核对。等待排空期间同样检查两个时钟。若系统停止提供回调与通知，宿主可按自己的超时策略主动停止。
+Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotypes/audiotimestamp/msampletime) 定义为绝对样本帧时间。[回调的 `inNow`](https://developer.apple.com/documentation/coreaudio/audiodeviceioblock) 包含唤醒调度延迟，`inOutputTime` 给出本缓冲首帧交给硬件的时刻。适配器要求两个样本时间均有效，`inNow` 逐次前进且不晚于 `inOutputTime`，相邻唤醒间隔允许抖动。输出时刻按累计设备帧数核对。等待排空期间同样检查两个时钟。
 
 设备启动和停机都可能触发 [`kAudioDevicePropertyDeviceIsRunning`](https://developer.apple.com/documentation/coreaudio/kaudiodevicepropertydeviceisrunning) 通知。[监听器可能在 I/O 线程执行](https://developer.apple.com/documentation/coreaudio/audioobjectaddpropertylistenerblock(_:_:_:_:))，因此只设置原子标志。控制线程在 `AudioDeviceStart` 成功后和每次 `status()` 时检查标志，收到变化才向 HAL 查询当前运行状态。设备仍在运行时继续交付。设备已停止或查询失败时报告 `interrupted`，即使此后再无 I/O 回调，轮询宿主也能进入清理流程。多次通知合并查询当前值，短暂停机后已恢复的流仍按样本时钟检查连续性。[`kAudioDevicePropertyIOStoppedAbnormally`](https://developer.apple.com/documentation/coreaudio/kaudiodevicepropertyiostoppedabnormally) 仍直接触发中断。
 
@@ -193,6 +193,18 @@ Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotyp
 
 启动检查保留队首位置，首次回调才消费队列。中断后停止交付新数据。恢复时停止两端，完成清理，重新确认设备、流 ID、格式 ID 及独占路线，重置队列，从完整 AU 重新预装并启动。TrueHD 从 major sync 重新建立时钟。宿主按媒体时钟选择恢复位置，已送入回调的帧数和接收端已播放的帧数须分别处理。
 
+### 工作线程超时
+
+HAL 回调和通知同时停顿时，[工作线程示例](../../examples/coreaudio_ac3.cpp)按 `std::chrono::steady_clock` 判断交付是否停滞。`send_iec` 与 `send_ac3` 的最后一个参数可传 `SendTimeouts`，省略时使用下表默认值。宿主可按设备的启动时延、最大回调间隔和输出提前量分别设置余量。
+
+| 阶段 | 默认值 | 等待目标 |
+| --- | ---: | --- |
+| `startup_ms` | 5,000 ms | 从 `start` 返回起等待首批提交 |
+| `progress_ms` | 2,000 ms | 后续 `submitted_frames` 增长 |
+| `drain_ms` | 2,000 ms | 生产端 `finish` 成功且已提交全部载波帧，等待 HAL 时钟到达末帧并报告 `drained` |
+
+工作线程每轮休眠 2 ms，轮询时优先处理终态、取消和已观察到的进度。生产端按每个已发布突发的字节数除以 4 累计 HAL 帧，包括 `finish` 生成的 MAT 尾部。只有交付计数推进才重新计时。等待达到上限时示例调用 `stop()`，将主动停止报告为 `interrupted`，并保留实际交付量、首帧时钟、HAL 错误和清理状态。停机前若回调已进入终态，则保留该终态。上限覆盖轮询等待，线程调度和 HAL 同步调用耗时另计。直接使用适配器的宿主自行管理超时。
+
 系统对象的 [`kAudioHardwarePropertyServiceRestarted`](https://developer.apple.com/documentation/coreaudio/kaudiohardwarepropertyservicerestarted) 通知标识 HAL 服务重置。按 macOS SDK 的 `AudioHardware.h` 约定，宿主需重建设备缓存、独占权、流配置和属性监听。适配器先注册服务监听，最后注销它。[通知](https://developer.apple.com/documentation/coreaudio/audioobjectaddpropertylistenerblock(_:_:_:_:))可能在新注册完成后才抵达。`stop()` 等待在途读取结束，逐个注销 I/O 回调和属性监听。服务监听自身收到重启通知，且注销时系统对象已失效，才可结束该项清理。通知延迟期间可能已在新服务建立设备和流回调，需单独核对。
 
 拔线、更换输出流或服务重启后，如果注销 I/O 回调或监听时 HAL 报告相应 ID 已失效，控制线程通过 [`AudioObjectGetPropertyData`](https://developer.apple.com/documentation/coreaudio/audioobjectgetpropertydata%28_%3A_%3A_%3A_%3A_%3A_%3A%29) 读取同一对象的 `kAudioObjectPropertyClass`。再次收到匹配的无效 ID 错误即可结束该对象的清理，首个错误仍保留在 `os_status`。同一个 ID 可能已被新设备或新流复用。属性可读或返回其他错误时保留 `cleanup_pending`，等待注销成功或确认对象已消失。若 ID 持续可读且注销持续失败，重启会一直返回 `busy`。
@@ -204,6 +216,8 @@ Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotyp
 [macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，并验证格式错配、注册失败后的回收、拔线、输出流替换、ID 复用、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。注册期间收到路由变化后，适配器停止添加后续监听。格式复核期间收到变化时，适配器在创建 I/O 回调前退出。两种情况下均核对已注册资源的回收和重启后的首块字节。该测试只链接传输库和系统运行库。
 
 两条 MAT 路线各测试单独收到 I/O 停止通知及状态查询失败的情况。首个回调交付 257 个双通道帧，队列已预取 384 个八通道帧。此后暂停回调，控制线程从 `status()` 取得中断状态和实际交付的 257 帧。清理后从主同步头重新预装，重开时从新的样本时间起算，三个完整周期的 46,080 个双通道帧逐字节吻合。另测启动时的首次状态查询失败和注销失败同时发生，首个错误保留，清理可重试。
+
+工作线程另用可控时钟测试六个格式 ID。启动、连续交付和排空上限分别设为 200、40 和 100 ms。覆盖首次回调缺失、交付 257 帧后停止回调和通知、注销失败后重试、到期时取消，以及最末回调只写部分缓冲。末帧等待在 99 ms 收到排空确认时正常结束，100 ms 仍无进度时中断。重开后逐字节核对载波，包括长于队列容量的 11 周期 AC-3 和含尾部的 3 周期 MAT。
 
 ```sh
 cmake --build build --target ooa_hdmi_ac3_tests ooa_hdmi_coreaudio_tests
