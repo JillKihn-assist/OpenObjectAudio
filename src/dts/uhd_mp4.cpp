@@ -116,8 +116,8 @@ struct UhdFormat {
         const auto& config = track.entries.front();
         const auto duration = config.frame_ticks * (track.timescale / config.clock_rate);
         if (sample.duration != duration) invalid(sample.offset, "DTS-UHD sample duration disagrees with udts");
-        if (sample.decode_time != duration * std::uint64_t(track.samples.size()))
-            fail(Issue::unsupported, sample.offset, "DTS-UHD requires a continuous timeline from zero");
+        if (!track.samples.empty() && sample.decode_time != track.samples.back().decode_time + duration)
+            fail(Issue::unsupported, sample.offset, "DTS-UHD requires a continuous timeline");
         if (sample.size < 4 || sample.size > config.max_payload)
             invalid(sample.offset, "DTS-UHD sample outside its payload budget");
         if (!track.fragmented) media_extent(media, sample, "DTS-UHD");

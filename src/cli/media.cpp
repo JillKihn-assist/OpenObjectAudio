@@ -328,6 +328,7 @@ WaveFile::WaveFile(const fs::path &path, int rate, int channels, uint64_t mask)
         av_check(av_opt_set(context_->priv_data, "rf64", "auto", 0), "set RF64");
         av_check(avio_open(&context_->pb, path.string().c_str(), AVIO_FLAG_WRITE), "open WAVE");
         av_check(avformat_write_header(context_, nullptr), "write WAVE header");
+        data_start_ = avio_tell(context_->pb);
     } catch (...) {
         av_frame_free(&frame_);
         avcodec_free_context(&encoder_);
@@ -343,6 +344,31 @@ WaveFile::~WaveFile() {
         avio_closep(&context_->pb);
         avformat_free_context(context_);
     }
+}
+void WaveFile::position(int64_t sample) {
+    // Float WAVE stores each PCM packet verbatim. Keep the encoder PTS
+    // monotonic in submission order and seek only in the output file.
+    const int stride = channels_ * sizeof(float);
+    if (sample < 0 || sample > (INT64_MAX - data_start_) / stride)
+        throw std::runtime_error("WAVE edit exceeds file size");
+    const auto destination = data_start_ + stride * sample;
+    if (avio_seek(context_->pb, destination, SEEK_SET) != destination)
+        throw std::runtime_error("cannot position WAVE edit");
+}
+void WaveFile::silence(int64_t count) {
+    // The output is a new regular file. Leave long empty edits sparse,
+    // keeping the first and last timestamps for WAVE and RF64 duration.
+    static constexpr float zero = 0;
+    const std::vector<Plane> planes(channels_, {&zero, 0});
+    append(planes, 0, 1);
+    if (count == 1) return;
+    const int stride = channels_ * sizeof(float);
+    const auto current = avio_tell(context_->pb);
+    if (count - 2 > (INT64_MAX - current) / stride ||
+        avio_skip(context_->pb, (count - 2) * stride) < 0)
+        throw std::runtime_error("WAVE silence exceeds file size");
+    written_ += count - 2;
+    append(planes, 0, 1);
 }
 void WaveFile::append(std::span<const Plane> planes, uint32_t offset, uint32_t count) {
     if (count == 0) return;

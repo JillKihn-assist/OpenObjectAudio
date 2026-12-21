@@ -216,7 +216,7 @@ void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &mov
                         row["diagnostic"] = json::object{{"byte", probe_offset}, {"message", error.what()}};
                     };
                     try {
-                        dts_windows(*it, movie.movie_timescale);
+                        row["edited_samples"] = dts_timeline(*it, movie.movie_timescale).frames;
                         DtsOptions options;
                         if (ace) options.ace.emplace();
                         const auto probe = read_dts_scene(api, path, 1, &*it, options, {}, nullptr, &probe_offset);
@@ -267,30 +267,10 @@ const DtsTrack &dts_track(const DtsMovie &movie, std::optional<unsigned> stream)
     throw std::runtime_error("no DTS-UHD track at the requested stream index");
 }
 
-std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock) {
+ooa::mp4::PcmTimeline dts_timeline(const DtsTrack &track, uint32_t movie_clock) {
     const auto &config = track.entries.front();
-    const auto ticks = config.frame_ticks * (track.timescale / config.clock_rate);
-    const auto total_ticks = uint64_t{ticks} * track.samples.size();
-    const auto sample_count = uint64_t{config.frame_ticks} * (config.sample_rate / config.clock_rate);
-    if (track.edits.empty()) return {{0, static_cast<int64_t>(track.samples.size() * sample_count)}};
-    if (track.timescale > INT_MAX) throw std::runtime_error("DTS-UHD media clock exceeds edit precision");
-    std::vector<Window> windows;
-    uint64_t earliest = 0;
-    for (const auto &edit : track.edits) {
-        if (edit.media_time < 0 || !edit.segment_duration || edit.segment_duration > INT64_MAX)
-            throw std::runtime_error("expected a positive-duration DTS-UHD media edit");
-        const auto start = static_cast<uint64_t>(edit.media_time);
-        const auto length = av_rescale_rnd(static_cast<int64_t>(edit.segment_duration), track.timescale,
-                                            movie_clock, AV_ROUND_UP);
-        if (length < 0 || start < earliest || start > total_ticks || uint64_t(length) > total_ticks - start)
-            throw std::runtime_error("DTS-UHD edits must be ordered, disjoint and within the track");
-        earliest = start + length;
-        const auto cut = edit_window(start, edit.segment_duration, {1, static_cast<int>(track.timescale)},
-                                     movie_clock, {1, static_cast<int>(config.sample_rate)});
-        if (cut.begin < cut.end) windows.push_back(cut);
-    }
-    if (windows.empty()) throw std::runtime_error("DTS-UHD edits select no PCM samples");
-    return windows;
+    const auto count = config.frame_ticks * (config.sample_rate / config.clock_rate);
+    return {track, movie_clock, config.sample_rate, static_cast<int64_t>(track.samples.size()) * count};
 }
 
 namespace {

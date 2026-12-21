@@ -56,6 +56,8 @@ ooa render mix.dtsx --target 5.1 --output surround.wav \
 
 `--dts-bed-order mask` 只在已知 [REM 行序](#渲染例外矩阵)时使用。`--dts-ace-prediction` 可选 `uniform11`（默认）或 `unary21`，见[位分配预测](#位分配预测)。
 
+[电影剪辑](dts-uhd-objects.md#电影剪辑与空段)支持重复、重排、交叠与空段。将 5.1.4 轨渲染到 2.0、5.1 或 7.1 等缺少原始扬声器的目标时需显式指定 `--adapt-bed`。
+
 `--ranges` 每行填写起始样本和样本数，以制表符分隔。时间轴按编辑后顺序计，允许重复和乱序，详见[区间读取](#按区间读取)。`ace_lookahead_samples` 报告合成所需的 1,024 点前瞻。包括最后一次排空在内，`source_byte` 与 `start_sample` 始终指向实际交付的 AU。渲染器延迟由输出段单独报告。
 
 ## 内联响度与动态范围参数
@@ -204,6 +206,7 @@ index.read(start, count, epoch, read_at, visit);
 ffmpeg -i sample_dts_uhd.ts -map 0:0 -c copy -f data input.dtsx
 python3 -B tests/dts_ace.py build/ooa_streams --androidx input.dtsx
 python3 -B tests/dts_ace_mp4.py build/ooa_streams --androidx input.dtsx
+python3 -B tests/dts_ace_file_cli.py build/ooa --androidx input.dtsx sample_dts_uhd.ts.0.dump build/ooa_streams
 python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx
 PYTHONPATH=python python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx --library build/libooa.dylib
 ```
@@ -213,6 +216,8 @@ PYTHONPATH=python python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests 
 [容器测试](../../tests/dts_ace_mp4.py)将自写信号和可选的 AndroidX 裸流分别封入普通与分片 MP4，比对完整解码及预卷后的 PCM 字节。覆盖多轨交织、错误同级轨、单字节样本边界偏移、错误同步标志、解码时间跳变与仰角冲突。
 
 AndroidX 裸流中 3 个同步帧均声明 5.1.4，与 TS 描述符中的掩码一致。解码交付 239,616 帧 48 kHz PCM，10 条信号均非静音。第 1、93、187、233 个 AU 起的预卷结果与顺序解码逐字节相同。0.2 至 1.7 秒内的 LFE 以 30 Hz 为主，投影峰值约 0.0993。
+
+[文件测试](../../tests/dts_ace_file_cli.py)按 Media3 的 234 条记录检查各 AU 的长度、内容摘要、同步标志和时刻。仅低频和中置可确定。测试注入固定的 5.1.4 排列以比较两种预测模式，分别渲染到 5.1.4、2.0、5.1、7.1 和双耳。普通 MP4 的 239,616 帧及分片 MP4 四段剪辑的 6,018 帧都与裸流相应区间逐字节相同。该排列用于验证路由、检查点和时间轴，四对立体声的实际制作顺序仍需外部记录。
 
 AndroidX 样本的 1,170 条全频流中，模型 0 至 5 分别出现 481、17、2、0、670、0 次，483 条直接使用掩蔽估算。
 

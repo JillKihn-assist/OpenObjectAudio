@@ -142,7 +142,13 @@ ooa render film.mp4 --stream 1 --target 7.1.4 --output room.wav
 - `tracks` 分开列出声明的采样率、呈现总数、波形总数和 MP4 样本数。`dts_uhd_presentations` 给出首帧可选序号 `presentation`、原始索引 `index` 及可选的 16 字节 `id_tag`（十六进制）。默认节目解码失败时，若首帧目录仍与多呈现配置相符，`probe=first_access_unit_directory` 保留可选列表及原诊断。此时 `codec_supported=false` 只说明默认试解未通过，其他节目可分别用 `inspect` 检查。候选轨经首个访问单元的解码和对象绑定后，报告 `codec_supported=true` 和 `probe=first_access_unit`。完整性检查需执行 `inspect`。Profile 2 的 `dtsx` 和 Profile 3 的 `dtsy` 完整声道混音另走 [ACE 路径](dts-uhd.md#文件检查和渲染)，`scene_bound` 单独报告声道绑定状态。
 - 每个 MP4 样本对应一个完整访问单元。`udts` 的呈现数和样本条目的波形数按整条流逐帧校验，计入未选节目。读取器检查样本在 `mdat` 内的范围、时长、同步标记和实际帧数据。每个轨道分片在各个 `mdat` 中使用的首帧都须同步。分片之间保留对象平滑历史。`source_byte` 和错误诊断中的 `byte` 使用文件字节位置。
 - `decode_time` 采用 `time_base` 的媒体刻度，`start_sample` 与对象更新采用 PCM 样本。媒体时钟须为 44.1 或 48 kHz 基准时钟的整数倍。[表 B-6、B-7](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=254)分别给出基准时钟和倍频。`dtsy` 轨支持同频、两倍与四倍，最高为 176.4 或 192 kHz。以 48 kHz 为基准，1,024 个周期在 192 kHz 下产生 4,096 帧 PCM。32 kHz 基准及其倍频仅适用于裸流。
-- 当前媒体时间轴从零开始且连续。支持按时间顺序排列、互不重叠的等速媒体编辑。渲染保留预测和平滑所需的前序帧，补偿双耳延迟后按半开区间导出。空白插入、倒序、重复片段、外部媒体引用、分离的网络分片和多流组合留待后续支持。
+- 媒体解码时间连续。首个分片允许非零 `tfdt`，`decode_time` 保留原始刻度，`start_sample` 从该轨第一帧的 0 点计数。分离的网络分片、外部媒体引用与多流组合仍超出当前范围。
+
+### 电影剪辑与空段
+
+XLL 和 ACE 共用[电影时间映射](../../src/container/pcm_edits.hpp)。`tracks` 中的 `edited_samples` 按输出采样率计。1 倍速媒体段可重排、交叠或重复。起点使用媒体时钟，时长使用电影时钟，保留左闭右开区间中的采样点。最后一段的时长可向上舍入至下一电影刻度。分片文件最后一个媒体段可用时长 0 表示延续到轨尾。唯一的零起点、零时长编辑保留整轨。
+
+有空编辑时，按累计电影时刻向上取整确定各段输出起点，空段和源末端舍入留下的空隙填静音。至少要保留一个媒体采样点。渲染器沿原始顺序解码一次，保留预测、平滑与双耳滤波历史。补偿延迟后按目标位置写入 WAVE。`written` 将每段实际音频的 `source_sample` 映射至 `output_sample`，同一源区间可出现多次。`segment_end.silence_samples` 统计时间表插入的静音帧。
 
 ## 按区间导出
 
@@ -156,7 +162,7 @@ ooa render input.dtsuhd --target binaural --ranges ranges.txt --interval 24000 -
 
 CLI 先顺序解码并渲染整条音轨，建立[稀疏检查点](../HOST_API.md#dts-uhd-随机访问)。每个请求从相应的源位置之前或恰在该位置的检查点恢复。检查点覆盖对象预测、平滑和静态双耳滤波历史。首次建表的时间随曲长增加，宿主可在顺序播放中同步建表。双耳目标限 48 kHz。用 `ooa capabilities` 的 `dts_uhd_seek` 与 `dts_uhd_binaural_seek` 查询。
 
-`--interval` 以编辑前的 PCM 帧指定检查点间隔，实际位置对齐到 AU 边界。`--max-checkpoints` 包含原点，设为 1 时每次从头开始。JSONL 中的 `range` 记录列出请求、输出位置和第一段的源检查点位置 `checkpoint_frame`。跨编辑段的 `preroll_frames` 与 `bytes_read` 累加各段重放量，均不含首次建表。越界、无效范围和码流错误保留原有输出文件。
+`--interval` 以编辑前的 PCM 帧指定检查点间隔，实际位置对齐到 AU 边界。`--max-checkpoints` 包含原点，设为 1 时每次从头开始。JSONL 中的 `range` 记录列出请求、输出位置和首个媒体片段的源检查点位置 `checkpoint_frame`。MP4 请求另报 `silence_samples`。纯间隙请求的检查点为 `null`，重读量为零。跨编辑段的 `preroll_frames` 与 `bytes_read` 累加各段重放量，均不含首次建表。越界、无效范围和码流错误保留原有输出文件。
 
 ## 从码流到场景
 

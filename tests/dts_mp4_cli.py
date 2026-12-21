@@ -627,7 +627,7 @@ class DtsMp4Tests(unittest.TestCase):
                     self.source.write_bytes(data)
                     self.assertEqual(self.render(self.source, rate=t.rate), clip(full, begin, end))
 
-    def test_fractional_disjoint_edits(self):
+    def test_fractional_media_edits(self):
         # On a 48 kHz sample clock, [1.5, 1.5 + 856/15) selects 2..58.
         # [515.5, 515.5 + 1928/15) selects 516..644. Only the first
         # window loses one sample compared to rounding its length up.
@@ -639,7 +639,10 @@ class DtsMp4Tests(unittest.TestCase):
         written = [w for r in report for w in r.get("written", ())]
         self.assertEqual([(w["source_sample"], w["output_sample"], w["samples"]) for w in written],
                          [(2, 0, 57), (516, 57, 129)])
-        self.reject(mp4(replace(t, edits=((3, 107), (117, 241))))[0])
+        # The media intervals overlap by less than one sample. Each
+        # segment selects its own half-open range of sample instants.
+        self.source.write_bytes(mp4(replace(t, edits=((3, 107), (117, 241))))[0])
+        self.assertEqual(self.render(self.source), clip(full, 2, 59) + clip(full, 59, 188))
 
     def test_edited_binaural_tail(self):
         caps, = self.invoke("capabilities")

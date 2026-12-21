@@ -2,7 +2,7 @@
 #pragma once
 #include "metadata.hpp"
 #include "dts_hd_input.hpp"
-#include "mp4_edits.hpp"
+#include "../container/pcm_edits.hpp"
 #include "../dts/uhd_mp4.hpp"
 #include <array>
 #include <functional>
@@ -20,7 +20,7 @@ DtsMovie dts_movie(const std::filesystem::path &path, ooa::dts::UhdTrackType typ
 void dts_tracks(const ooa_api_v1 &api, const std::filesystem::path &path, const DtsMovie &movie,
                 const std::vector<json::object> &other_tracks);
 const DtsTrack &dts_track(const DtsMovie &movie, std::optional<unsigned> stream);
-std::vector<Window> dts_windows(const DtsTrack &track, uint32_t movie_clock);
+ooa::mp4::PcmTimeline dts_timeline(const DtsTrack &track, uint32_t movie_clock);
 
 struct DtsHdProfile {
     const char *option, *codec, *name;

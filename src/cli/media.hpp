@@ -95,6 +95,10 @@ class WaveFile {
     ~WaveFile();
     WaveFile(const WaveFile &) = delete;
     void append(std::span<const Plane> planes, uint32_t offset, uint32_t count);
+    // Movie edits may place a later decoded range before an earlier one.
+    // Destinations must partition [0, samples()) when writing completes.
+    void position(int64_t sample);
+    void silence(int64_t count);
     void close();
     int64_t samples() const { return written_; }
 
@@ -104,7 +108,7 @@ class WaveFile {
     AVCodecContext *encoder_{};
     AVFrame *frame_{};
     int channels_;
-    int64_t written_{};
+    int64_t written_{}, data_start_{};
 };
 
 // Files remain private until the decoder, renderer and all trailers succeed.

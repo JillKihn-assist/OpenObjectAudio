@@ -66,7 +66,8 @@ ooa::DtsUhdSeekIndex build_uhd(const ooa_api_v1 &api, std::ifstream &file, const
 // The index follows continuous decoder time. Ranges, including repeated
 // requests, address the concatenated edits in the sequential WAVE export.
 struct Edit {
-    uint64_t output, source, length;
+    uint64_t output, length;
+    std::optional<uint64_t> source;
 };
 
 template<class Index>
@@ -74,15 +75,23 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
                    std::vector<Window> &windows, const DtsTrack *track, const DtsHdInput *hd,
                    const DtsOptions &options, const std::string &target, const std::string &filters,
                    const std::filesystem::path &wave, std::ostream &report,
-                   std::optional<unsigned> mix_lookahead = {}) {
+                   std::optional<unsigned> mix_lookahead = {}, const ooa::mp4::PcmTimeline *movie = nullptr) {
     source.clear();
     if (!track && !hd) windows.push_back({0, static_cast<int64_t>(index.frames())});
     std::vector<Edit> edits;
     uint64_t length = 0;
-    for (const auto &window : windows) {
-        const auto frames = static_cast<uint64_t>(window.end - window.begin);
-        edits.push_back({length, static_cast<uint64_t>(window.begin), frames});
-        length += frames;
+    const auto media = [&](uint64_t at, Window w) {
+        const auto frames = static_cast<uint64_t>(w.end - w.begin);
+        edits.push_back({at, frames, w.begin});
+        length = at + frames;
+    };
+    if (movie) {
+        movie->visit(media, [&](uint64_t at, uint64_t frames) {
+            edits.push_back({at, frames, {}});
+            length = at + frames;
+        });
+    } else {
+        for (const auto &window : windows) media(length, window);
     }
 
     std::vector<uint32_t> roles;
@@ -127,23 +136,33 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
         const auto begin = number(start), frames = number(count);
         if (!frames || begin >= length || frames > length - begin) throw std::out_of_range("range_out_of_bounds");
         auto edit = std::prev(std::ranges::upper_bound(edits, begin, {}, &Edit::output));
-        const auto first = edit->source + (begin - edit->output);
+        std::optional<uint64_t> first;
+        uint64_t silence = 0;
         const auto destination = output.samples();
         ++requests;
         typename Index::Cost total{};
         for (auto pos = begin; pos < begin + frames; ++edit) {
             const auto offset = pos - edit->output;
             const auto n = std::min(edit->length - offset, begin + frames - pos);
-            const auto cost = index.read(edit->source + offset, n, requests, read, write);
+            pos += n;
+            if (!edit->source) {
+                output.silence(static_cast<int64_t>(n));
+                silence += n;
+                continue;
+            }
+            const auto input = *edit->source + offset;
+            if (!first) first = input;
+            const auto cost = index.read(input, n, requests, read, write);
             total.preroll_frames += cost.preroll_frames;
             total.bytes_read += cost.bytes_read;
             if constexpr (requires { cost.decoder_preroll_frames; })
                 total.decoder_preroll_frames += cost.decoder_preroll_frames;
-            pos += n;
         }
         json::object result{{"type", "range"}, {"start", begin}, {"count", frames}, {"output_sample", destination},
-                         {"checkpoint_frame", index.checkpoint_frame(first)}, {"preroll_frames", total.preroll_frames},
+                         {"checkpoint_frame", first ? json::value(index.checkpoint_frame(*first)) : json::value(nullptr)},
+                         {"preroll_frames", total.preroll_frames},
                          {"bytes_read", total.bytes_read}};
+        if (movie) result["silence_samples"] = silence;
         if constexpr (requires { total.decoder_preroll_frames; })
             result["decoder_preroll_frames"] = total.decoder_preroll_frames;
         emit(report, std::move(result));
@@ -169,10 +188,11 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     options.configure_renderer(config);
     std::vector<Window> windows;
     if (!options.hd) {
-        if (track) windows = dts_windows(*track, movie_clock);
+        std::optional<ooa::mp4::PcmTimeline> movie;
+        if (track) movie.emplace(dts_timeline(*track, movie_clock));
         auto index = build_uhd(api, source, track, options, config);
         return export_ranges(index, source, schedule, nullptr, windows, track, nullptr, options, target, filters,
-                             wave, report);
+                             wave, report, {}, movie ? &*movie : nullptr);
     }
     const auto reader = dts_reader_config(api, options);
     std::optional<ooa::DtsHdSeekIndex> index;

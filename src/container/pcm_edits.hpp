@@ -1,28 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "coded_audio_track.hpp"
 #include "edit_window.hpp"
 
 #include <utility>
+#include <vector>
 
 namespace ooa::mp4 {
 
-// Map each decoded interval to all of its destinations. Even when edits
-// replay media the decoder visits each AU only once, in coding order.
-class PcmEdits {
+// Half-open source intervals in movie order. Gaps in the destination
+// include both empty edits and the residual of a rounded-up media run.
+struct PcmTimeline {
     struct Cut {
         Window media;
         std::int64_t destination;
     };
-    std::vector<Cut> cuts_;
-    std::size_t done_{};
-    std::int64_t source_{}, frames_{}, silence_{};
-    bool trailing_{};
+    std::vector<Cut> cuts;
+    std::int64_t frames{}, empty_frames{};
 
-public:
-    template<class Config>
-    PcmEdits(const AudioTrack<Config>& track, std::uint32_t clock, unsigned rate, std::int64_t available) {
+    PcmTimeline(const auto& track, std::uint32_t clock, unsigned rate, std::int64_t available) {
+        if (track.edits.empty()) {
+            cuts.push_back({{0, available}, 0});
+            frames = available;
+            return;
+        }
         const auto origin = track.samples.front().decode_time;
         const auto& last = track.samples.back();
         const auto end = last.decode_time + last.duration;
@@ -52,13 +53,12 @@ public:
             const auto next = gaps ? sample_time(elapsed, clock).ceiling : 0;
             // A rounded-up media run can finish short of its movie tick.
             // With gaps, preserve the scheduled start of the following run.
-            const auto destination = gaps ? previous : frames_;
+            const auto destination = gaps ? previous : frames;
             const auto span = next - previous;
             previous = next;
             if (edit.media_time == -1) {
-                trailing_ = trailing_ || next > frames_;
-                silence_ += span;
-                frames_ = next;
+                empty_frames += span;
+                frames = next;
                 continue;
             }
             // A single (0, 0) in a fragmented movie is an identity edit.
@@ -94,13 +94,41 @@ public:
             if (media.begin >= media.end) continue;
             const auto count = media.end - first;
             if (count > INT64_MAX - destination) throw std::runtime_error("MP4 edit exceeds PCM sample clock");
-            cuts_.push_back({media, destination});
-            trailing_ = false;
-            frames_ = destination + count;
+            cuts.push_back({media, destination});
+            frames = destination + count;
         }
-        if (cuts_.empty()) throw std::runtime_error("MP4 edits select no media");
-        std::ranges::sort(cuts_, {}, [](const Cut& cut) { return cut.media.begin; });
+        if (cuts.empty()) throw std::runtime_error("MP4 edits select no media");
     }
+
+    void visit(auto media, auto gap) const {
+        std::int64_t cursor = 0;
+        for (const auto& cut : cuts) {
+            if (cursor < cut.destination) gap(cursor, cut.destination - cursor);
+            media(cut.destination, cut.media);
+            cursor = cut.destination + (cut.media.end - cut.media.begin);
+        }
+        if (cursor < frames) gap(cursor, frames - cursor);
+    }
+};
+
+// Map each decoded interval to all of its destinations. Even when edits
+// replay media the decoder visits each AU only once, in coding order.
+class PcmEdits {
+    std::vector<PcmTimeline::Cut> cuts_;
+    std::size_t done_{};
+    std::int64_t source_{}, frames_, silence_;
+    bool trailing_;
+
+public:
+    explicit PcmEdits(PcmTimeline plan)
+        : cuts_(std::move(plan.cuts)), frames_(plan.frames), silence_(plan.empty_frames) {
+        const auto& last = cuts_.back();
+        trailing_ = last.destination + (last.media.end - last.media.begin) < frames_;
+        std::ranges::sort(cuts_, {}, [](const auto& cut) { return cut.media.begin; });
+    }
+
+    PcmEdits(const auto& track, std::uint32_t clock, unsigned rate, std::int64_t available)
+        : PcmEdits(PcmTimeline(track, clock, rate, available)) {}
 
     // The prefix before done_ contains only finished cuts. Swapping a
     // completed cut with one already visited keeps future starts ordered.

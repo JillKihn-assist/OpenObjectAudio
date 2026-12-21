@@ -1317,7 +1317,7 @@ class Consumer {
 #endif
         }
         if (track) {
-            cuts_.set(dts_windows(*track, movie_clock));
+            movie_.emplace(dts_timeline(*track, movie_clock));
             packets_ = track->samples.size();
         }
         read_dts_scene(api_, options_.input, epoch_, track, options_.dts,
@@ -1401,6 +1401,9 @@ class Consumer {
     std::ostream *report_{&std::cout};
     std::unique_ptr<WaveFile> wave_;
     ContainerCuts cuts_;
+    std::optional<ooa::mp4::PcmTimeline> movie_;
+    std::optional<ooa::mp4::PcmEdits> placements_;
+    int64_t edit_silence_{};
     uint64_t epoch_{1}, config_{}, packets_{}, frames_{}, segments_{}, exported_{}, elementary_{};
     fs::path segment_;
     bool inspect_{}, render_{};
@@ -1456,6 +1459,18 @@ class Consumer {
     // deliver them in a later frame or in the drain, whose extra decay is outside the edit.
     json::array write_pending(std::span<const Plane> planes, int64_t start, uint32_t count) {
         json::array slices;
+        if (placements_) {
+            // The renderer's first block can begin before media time zero.
+            // The final drain completes the source before the filter tail.
+            const auto skip = static_cast<uint32_t>(std::clamp<int64_t>(-start, 0, count));
+            placements_->write(count - skip, [&](int64_t destination, int64_t offset, int64_t length) {
+                slices.push_back(object{{"source_sample", start + skip + offset}, {"output_sample", destination},
+                                        {"samples", length}});
+                wave_->position(destination);
+                wave_->append(planes, static_cast<uint32_t>(skip + offset), static_cast<uint32_t>(length));
+            });
+            return slices;
+        }
         while (!pending_.empty() && pending_.front().begin < start + count) {
             auto &span = pending_.front();
             if (span.begin < start) throw std::runtime_error("renderer skipped requested source samples");
@@ -1488,10 +1503,16 @@ class Consumer {
             renderer_.reset();
         }
         if (wave_) {
+            if (placements_) {
+                const auto total = placements_->finish();
+                if (wave_->samples() != total) throw std::runtime_error("incomplete DTS-UHD movie timeline");
+                wave_->position(total);
+                exported_ += total;
+            }
             wave_->close();
-            emit(*report_, {{"type", "segment_end"},
-                            {"file", segment_.filename().string()},
-                            {"samples", wave_->samples()}});
+            object end{{"type", "segment_end"}, {"file", segment_.filename().string()}, {"samples", wave_->samples()}};
+            if (placements_) end["silence_samples"] = edit_silence_;
+            emit(*report_, std::move(end));
             wave_.reset();
         }
     }
@@ -1656,6 +1677,15 @@ class Consumer {
             const auto mask = ordered_mask(roles_);
             wave_ = std::make_unique<WaveFile>(stage(segment_), info.sample_rate,
                                                static_cast<int>(planes.size()), mask);
+            if (movie_) {
+                movie_->visit([](int64_t, Window) {}, [&](int64_t at, int64_t length) {
+                    wave_->position(at);
+                    wave_->silence(length);
+                    edit_silence_ += length;
+                });
+                placements_.emplace(std::move(*movie_));
+                movie_.reset();
+            }
             object segment{{"type", "segment"},
                            {"config", options_.dts_scene ? value(nullptr) : value(config_)},
                            {"file", segment_.filename().string()},
@@ -1681,7 +1711,7 @@ class Consumer {
         };
         if (raw_input)
             select(start, start + count);
-        else
+        else if (!placements_)
             cuts_.intersect(start + (valid.begin_known ? valid.begin : 0),
                             start + (valid.end_known ? valid.end : count), select);
         row["written"] = write_pending(planes, start - delay, count);
