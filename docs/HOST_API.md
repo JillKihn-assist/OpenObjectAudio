@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.79。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.80。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -49,11 +49,12 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.72 | `OOA_CAP_AC4_AJOC_ADAPTIVE` | `OOA_AC4_AJOC_ADAPTIVE` | 自适应下混重构的对象和内嵌 OAMD 更新，可选独立 LFE |
 | 1.73 | `OOA_CAP_AC4_AJOC_ADAPTIVE_CORE` | `OOA_AC4_AJOC_ADAPTIVE_CORE`，可加 `OOA_AC4_AJOC_QIN_ORDER` | 自适应下混对象、第一段 OAMD 及可选 LFE，帧率索引 0–13 |
 | 1.75 | `OOA_CAP_AC4_DIRECT_QMF` | `OOA_AC4_DIRECT_OBJECTS` 与 `OOA_AC4_DIRECT_QMF` 按位或，可加 `OOA_AC4_BIND_OAMD` | [直接对象 QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，帧率索引 0–13 |
+| 1.80 | `OOA_CAP_AC4_OAMD_ZONES` | 在绑定直接对象或 A-JOC 对象的选项上追加 `OOA_AC4_BIND_ZONES` | [分区、允许高度输出、吸附](formats/ac4-oamd.md#扬声器分区)和各路目标增益 |
 
 关闭 ASF 的构建报告 `supported=0`。旧库遇到新增的能力查询或创建标志时返回 `OOA_UNSUPPORTED`。读取器遇到选项范围外的有效布局时，`ac4_push` 也返回 `OOA_UNSUPPORTED`。`OOA_AC4_ASF_SEVEN_CHANNELS` 包含 `OOA_AC4_ASF_MULTICHANNEL` 的全部布局。同一 epoch 内布局固定，`ac4_reset` 保留输入模式和创建选项。直接对象与声道布局标志互斥。单独设置 `OOA_AC4_BIND_OAMD` 或 `OOA_AC4_DIRECT_QMF` 返回 `OOA_INVALID_ARGUMENT`。
 
 1. 清零 `ooa_ac4_config`，设定 `struct_size`、`epoch`、`input_mode` 和上表中的 `required_flags`。用 `ac4_create` 创建读取器。选择 `OOA_BYTE_STREAM` 时输入任意大小的 AC40/AC41 分块，选择 `OOA_ACCESS_UNIT` 时每次提交一个完整的 MP4 音频样本，从 TOC 首字节开始。
-2. 为 `ooa_ac4_block` 设置 `struct_size`，启用绑定时至少覆盖 `object_updates`。直接信号、静态 A-JOC 下混和七主声道模式至少覆盖 `channel_mode`，其余选项至少覆盖 `pcm`。每次 `ac4_push` 最多接收一个访问单元，按 `consumed` 前移。即使返回 `OOA_NEED_INPUT`，也要保留当前分块中尚未提交的后缀。只有 `OOA_OK` 交付 PCM。
+2. 为 `ooa_ac4_block` 设置 `struct_size`，启用分区时须覆盖 `object_zones`，其余绑定至少覆盖 `object_updates`。直接信号、静态 A-JOC 下混和七主声道模式至少覆盖 `channel_mode`，其余选项至少覆盖 `pcm`。每次 `ac4_push` 最多接收一个访问单元，按 `consumed` 前移。即使返回 `OOA_NEED_INPUT`，也要保留当前分块中尚未提交的后缀。只有 `OOA_OK` 交付 PCM。
 3. `pcm` 含 `frames * channels` 个交错的 float 样本。声道模式按下表中的 `channel_mode` 识别每路扬声器。输出保留响度和动态处理之前的电平。指针有效至下次推入、排空、重置或销毁。跨线程交付前复制数据。
 4. `access_unit`、`start_sample` 和 `source_byte_offset` 从零起算。裸流的字节数包括同步头、长度和可选 CRC，MP4 模式仅计入提交的音频样本。容器文件偏移、PTS 和编辑裁剪由宿主按访问单元索引关联。直接对象 QMF、自适应 Core 和 A-JOC Full 按帧长预读 1–3 个 AU。其他模式在重采样时预读 1 个 AU，索引 13 即时交付。序号、对话参考电平、工具标志和 EMDF 计数均归属所交付的 PCM。预卷时按输出的 `access_unit` 丢弃前缀。
 5. 流结束后反复调用 `ac4_finish`，每次 `OOA_OK` 交付一个完整区间，直至 `OOA_END`。开始排空后再提交输入返回 `OOA_INVALID_STATE`。截断的同步帧返回 `OOA_TRUNCATED`。流错误经 `ac4_diagnostic` 提供阶段、源字节和访问单元。调用 `ac4_reset` 设置新 epoch、清空历史，再从独立帧开始。最后用 `ac4_destroy` 释放读取器。
@@ -80,6 +81,10 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 - 空更新块延续上次状态。换流、跳转或序号 0 拼接时清除旧状态。新序列首条更新之前的位置未知，宿主可保持静音。解码器预读时仍将更新随所属 PCM 块一起交付，包括排空时的最后一块。
 
 从 ABI 1.79 起，零标志查询 `OOA_CAP_AC4_OAMD_PRECISION` 可确认[位置扩展](formats/ac4-oamd.md#扩展精度位置)支持。该能力随 ASF 提供。直接对象绑定和可用的 A-JOC 对象读取器自动返回已精化的 X、Y、Z，仍使用同一坐标范围与输出块。无需额外创建标志。
+
+ABI 1.80 起，`OOA_CAP_AC4_OAMD_ZONES` 随 ASF 提供。读取器启用分区后，`object_zones[i]` 与 `object_updates[i]` 共享下标和借用期。无更新或未启用分区时，指针为 NULL。输出块过短时，`ac4_push` 和 `ac4_finish` 返回 `OOA_ABI_MISMATCH`，可扩容后原样重试。
+
+工作线程可直接调用 `ac4_point_gains(layout, &update, &zone, gains, channels)`。传入九种[具名扬声器布局](formats/ac4-scene.md#使用)之一和对应的准确声道数。成功时按总线顺序写入 `channels` 个 double，已计入对象增益与活动标志。独立 LFE 由宿主单独处理。该函数仅计算[单个全频点的目标向量](formats/ac4-scene.md#扬声器分区与吸附)，无跨帧状态。扬声器插值与场景混音另需相应的渲染模块。
 
 [绑定规则](formats/ac4-oamd.md)和[宿主向量](../tests/ac4_objects_host.py)覆盖独立与相依子流、差分、复用、预读与重置。
 
@@ -460,7 +465,7 @@ ooa_dts_config cfg = {
 - `uhd_presentation` 的取值为 0 至 31，计数跳过仅提供依赖素材的 AP。单一 AP 的序号恒为 0。输入字段过短返回 `OOA_ABI_MISMATCH`，越界返回 `OOA_INVALID_ARGUMENT`，当前同步目录缺少所选节目时返回 `OOA_UNSUPPORTED`。重置和克隆均保留序号。
 - 多 AP 帧调用 `dts_frame_info` 需要覆盖到 `ooa_dts_info.uhd_waveform_count`。单 AP 沿用旧结构前缀。读取新字段前核对 `written_size`。`uhd_presentation_count` 和 `uhd_waveform_count` 对应全流，`ooa_frame_info.signal_count` 对应该帧交付的平面数。
 - `uhd_selectable_mask` 保留原始可选位。`uhd_presentation_index` 和 `uhd_presentation_mask` 按[码流原始索引](formats/dts-uhd-objects.md#选择节目)报告所选 AP 和含依赖项的集合。按 ID 选择时，索引为 `UINT32_MAX`，掩码仅标出含所选 ID 的 AP。
-- C++ 的 `dts_uhd_config` 第四个参数及 `DtsUhdSeekIndex` 第七个参数为可选序号。`last_uhd_info()` 返回最近一次成功追加的 AU 信息，区间读取保持该值。
+- C++ 的 `dts_uhd_config` 第四个参数及 `DtsUhdSeekIndex` 第七个参数为可选序号。`last_uhd_info()` 返回最近一次交付的 AU 信息，区间读取保持该值。
 
 ### DTS-UHD 声道床
 
@@ -538,7 +543,7 @@ ABI 1.37 在 `ooa_dts_info` 尾部追加 `uhd_static_metadata`。XLL 通用混�
 - `presentation_index` 是码流中的呈现索引。`packet_count`、`packet_bytes`、`packets_received` 分别表示总包数、每包字节数和已接收包数。[ACE 内联参数](formats/dts-uhd.md#内联响度与动态范围参数)的 `packet_bytes` 为零。
 - `measurement_count` 是声明的总数。只读取 `measurements` 的前 `available_measurements` 项。每项含响度原码、素材类型、测量类型和综合响度。`offline_present` 为真时 `offline` 指示离线测量。
 - `complete` 为真时，三条 `profiles` 按低、中、高档有效。`curve_present` 与 `smoothing_present` 独立生效。显式曲线参数只在索引 15 时有值。[分包和换算规则](formats/dts-uhd-objects.md#呈现响度与动态范围参数)说明 `reused`、曲线参数和阈值顺序。读取器只交付参数。
-- `DtsUhdSeekIndex::last_uhd_info()` 独立持有对象及呈现属性，直到下一次成功追加或销毁索引。ACE 的预读帧和待输出帧分别持有各自的参数。
+- `DtsUhdSeekIndex::last_uhd_info()` 独立持有最近交付帧的对象及呈现属性，直到下一帧交付或销毁索引。ACE 的末帧在 `finish()` 更新。
 
 ### DTS-UHD XLL 峰值码率缓冲
 
@@ -610,7 +615,7 @@ ooa_status status = api.dts_create(&input, &reader);
 
 `dts_create` 在返回前复制调节值。克隆和重置保留设置。读取器在对象实际参与时核对权限。禁止交互或超出范围会让 `dts_push` 返回 `OOA_INVALID_ARGUMENT`，`dts_diagnostic` 分别报告 `dts_uhd_adjustment_not_interactive` 和 `dts_uhd_adjustment_out_of_range`，并标出对应 AU。更改调节时用新配置创建读取器。
 
-C++ 的 `dts_uhd_config` 与 `DtsUhdSeekIndex` 在末尾接收可选的 `std::span<const ooa_dts_uhd_adjustment>`。配置借用数组至创建完成。索引独立保存最近一次成功追加的对象属性，`last_uhd_info()` 的数组可用至下一次成功追加或索引销毁。区间读取和追加失败均保留这份数据。
+C++ 的 `dts_uhd_config` 与 `DtsUhdSeekIndex` 在末尾接收可选的 `std::span<const ooa_dts_uhd_adjustment>`。配置借用数组至创建完成。索引独立保存最近交付的对象属性，`last_uhd_info()` 的数组可用至下一次交付或索引销毁。区间读取和追加失败均保留这份数据。
 
 ### DTS-UHD 点索引位宽
 
@@ -667,12 +672,13 @@ ABI 1.10 允许宿主在工作线程上为同一播放位置复制读取器和�
 | 入口 | 条件 | 副本保留的状态 |
 | --- | --- | --- |
 | `dts_clone(reader, epoch, &copy)` | `OOA_DTS_UHD_OBJECTS`，允许字节流和整包模式 | 未完成的帧前缀、逻辑块目录、对象预测、AU 序号、字节与样本时钟 |
+| `dts_clone(reader, epoch, &copy)` | ABI 1.23 的 `OOA_DTS_NATIVE_ACE_V1`，查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_ACE \| OOA_SCENE_CLONEABLE` | [ACE 前瞻和待交付音频](formats/dts-uhd.md#按区间读取)、对应的元数据、预测和合成历史 |
 | `renderer_clone(renderer, epoch, &copy)` | 扬声器 `OOA_SCENE_PROFILE` | 扬声器顺序、对象平滑、去相关滤波和延迟 |
 | 同上，目标为 `OOA_BINAURAL` | 创建时在 `ooa_render_config.required_flags` 指定 `OOA_SCENE_CLONEABLE`，自上次 reset 以来保持固定头位 | 虚拟扬声器历史、各滤波器的输入与待输出样本、未满的滤波块 |
 
 在一个 AU 解码并渲染完成后，用同一个新 epoch 复制两端。宿主记录尚未送入的首字节或下一包序号。两份副本可在原实例销毁后继续使用，分别由 `dts_destroy` 与 `renderer_destroy` 释放。仅复制活动状态。已排空或错误终止的实例返回 `OOA_INVALID_STATE`，其他读取模式或渲染类型返回 `OOA_UNSUPPORTED`。失败时输出句柄置空。
 
-安装的 [`ooa/dts_uhd_seek.hpp`](../include/ooa/dts_uhd_seek.hpp) 在宿主侧通过 C 函数表实现 `ooa::DtsUhdSeekIndex`。输入按解码顺序排列的完整访问单元，每个单元可来自文件中的独立位置。调用方保持源内容稳定。
+安装的 [`ooa/dts_uhd_seek.hpp`](../include/ooa/dts_uhd_seek.hpp) 在宿主侧通过 C 函数表实现 `ooa::DtsUhdSeekIndex`。输入按解码顺序排列的完整访问单元，每个单元可来自文件中的独立位置。调用方保持源内容稳定。默认选择 XLL 对象读取器。传入 `DtsUhdSeekIndex(config, reader, interval, max_checkpoints)` 可显式选择 `OOA_DTS_UHD_OBJECTS` 或 [`OOA_DTS_NATIVE_ACE_V1`](formats/dts-uhd.md#按区间读取)。`reader` 为整包模式的 `ooa_dts_config`，指定样本和字节起点。epoch 取自渲染配置。
 
 ```cpp
 ooa_render_config config{};
@@ -960,7 +966,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.24 在 `ace` 之后增加由标志启用的 `express_presentation`，沿用 1.23 的函数表。ABI 1.25 在原有呈现、查询和帧标志中增加独立 XLL，沿用函数表和结构布局。ABI 1.26 增加多点对象索引标志，沿用 1.25 的布局。ABI 1.27 在 `ooa_frame_info`、`ooa_frame_desc` 和 `ooa_dts_info` 尾部追加输出增益与 DTS-UHD 原码字段，函数表保持不变。ABI 1.28 追加 DTS-UHD 节目序号和帧目录，沿用原函数表。ABI 1.29 添加新点登记选项、录音棚参考信息和逐元素的平滑重置字段，函数表保持不变。ABI 1.30 追加声场能力查询与 `ooa_dts_info.uhd_default_representation`，复用已有 HOA 元素。ABI 1.31 在 DTS 帧信息中增加默认声道掩码，在元素描述和视图中追加布局混音。ABI 1.32 增加矩阵平滑能力查询，ABI 1.33 支持物理点对象矩阵，两版沿用 1.31 的结构和函数表。ABI 1.34 在元素描述和视图末尾追加空间控制，ABI 1.35 继续追加物理点几何，ABI 1.36 在 DTS 配置及信息末尾追加数组，ABI 1.37 在 DTS 帧信息中增加静态响度和动态范围参数，ABI 1.38 在渲染配置与结果末尾追加电平策略和报告，ABI 1.39 扩展 DTS 帧信息中的 XLL 缓冲状态。ABI 1.40 增加 Express 内嵌立体声呈现值。ABI 1.41 为 Core 增加两种呈现值，并在 DTS 帧信息末尾追加对齐样本数。ABI 1.42 追加 ExSS 节目选择和逐帧资产编号。ABI 1.43 引入 ExSS 多资产呈现和参与混音的资产掩码。ABI 1.44 增加 ExSS 混音前压缩配置和系数来源。ABI 1.45 追加 ExSS 混音的逐资产 XLL 状态。ABI 1.46 增加内嵌 Core 分片计数。ABI 1.47 支持跨 AU 的 XLL 残差、XXCH 和混音。ABI 1.48 支持分片空间呈现和跨子流节目。ABI 1.49 增加异频混音配置标志及滤波前瞻字段。ABI 1.50 在 `dts_ace_frame_info` 后追加九个 S-ADM 入口。ABI 1.51 扩展 ADM 文件元数据视图。ABI 1.52 追加文件传输映射枚举、选择和快照字段。ABI 1.53 追加多接口文件和逐帧读取，并在逐帧配置与绑定视图尾部增加接口字段。ABI 1.54 追加矩阵系数查询以及 HOA 帧和渲染器距离。ABI 1.55 追加矩阵块查询和时序、延迟字段。ABI 1.56 扩展矩阵来源视图和声像选项，沿用原函数表。ABI 1.57 在表尾追加编码总线、总线输入和总线块三个查询。ABI 1.58 扩展读取配置，沿用原表。ABI 1.59 在矩阵项视图尾部追加余角。ABI 1.60 在表尾追加四个直播缓冲入口。ABI 1.61 在表尾追加六个 AC-4 读取入口。ABI 1.62 增加 AC-4 多声道能力查询和创建标志，沿用 1.61 的结构与函数表。ABI 1.63 追加六个 MPEG-H 读取入口、AC-4 模式 5 至 10 的能力查询与创建标志，并在 AC-4 输出块尾部增加声道模式。ABI 1.64 在 AC-4 块尾部追加绑定更新，增加直接对象、OAMD 和 MPEG-H 相依帧能力查询。ABI 1.65 追加 MPEG-H 短窗、A-JOC 下混与对象能力查询及两个互斥的创建标志。ABI 1.66 增加 A-JOC 干湿声、MPEG-H KBD 与 TNS 查询、干湿声创建标志和 LFE 在前的模式值，沿用 1.65 的结构与函数表。ABI 1.67 为 ACE 增加矩阵查询与输入行序选项，结构布局保持不变。ABI 1.68 追加 A-JOC 多帧率查询和创建标志。ABI 1.69 增加 MPEG-H 独立选窗能力查询。ABI 1.70 在 `ooa_mpegh_block` 尾部追加布局、扬声器索引和角色。ABI 1.71 继续追加对象数、更新数和更新指针。ABI 1.72 增加自适应 A-JOC 能力查询和创建标志，沿用现有结构。ABI 1.73 增加自适应 Core 能力与轨序选项。ABI 1.74 追加对象扩散能力和块尾的扩散视图。ABI 1.75 增加直接对象 QMF 能力和创建标志。ABI 1.76 追加一阶声场与声道元素长度查询，在 MPEG-H 输出块尾部增加阶数和归一化。ABI 1.77 在函数表尾部追加交互查询与选择。ABI 1.78 扩展配置、交互视图和选择结构。ABI 1.79 增加 AC-4 扩展精度查询。ABI 1.1 至 1.78 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.24 在 `ace` 之后增加由标志启用的 `express_presentation`，沿用 1.23 的函数表。ABI 1.25 在原有呈现、查询和帧标志中增加独立 XLL，沿用函数表和结构布局。ABI 1.26 增加多点对象索引标志，沿用 1.25 的布局。ABI 1.27 在 `ooa_frame_info`、`ooa_frame_desc` 和 `ooa_dts_info` 尾部追加输出增益与 DTS-UHD 原码字段，函数表保持不变。ABI 1.28 追加 DTS-UHD 节目序号和帧目录，沿用原函数表。ABI 1.29 添加新点登记选项、录音棚参考信息和逐元素的平滑重置字段，函数表保持不变。ABI 1.30 追加声场能力查询与 `ooa_dts_info.uhd_default_representation`，复用已有 HOA 元素。ABI 1.31 在 DTS 帧信息中增加默认声道掩码，在元素描述和视图中追加布局混音。ABI 1.32 增加矩阵平滑能力查询，ABI 1.33 支持物理点对象矩阵，两版沿用 1.31 的结构和函数表。ABI 1.34 在元素描述和视图末尾追加空间控制，ABI 1.35 继续追加物理点几何，ABI 1.36 在 DTS 配置及信息末尾追加数组，ABI 1.37 在 DTS 帧信息中增加静态响度和动态范围参数，ABI 1.38 在渲染配置与结果末尾追加电平策略和报告，ABI 1.39 扩展 DTS 帧信息中的 XLL 缓冲状态。ABI 1.40 增加 Express 内嵌立体声呈现值。ABI 1.41 为 Core 增加两种呈现值，并在 DTS 帧信息末尾追加对齐样本数。ABI 1.42 追加 ExSS 节目选择和逐帧资产编号。ABI 1.43 引入 ExSS 多资产呈现和参与混音的资产掩码。ABI 1.44 增加 ExSS 混音前压缩配置和系数来源。ABI 1.45 追加 ExSS 混音的逐资产 XLL 状态。ABI 1.46 增加内嵌 Core 分片计数。ABI 1.47 支持跨 AU 的 XLL 残差、XXCH 和混音。ABI 1.48 支持分片空间呈现和跨子流节目。ABI 1.49 增加异频混音配置标志及滤波前瞻字段。ABI 1.50 在 `dts_ace_frame_info` 后追加九个 S-ADM 入口。ABI 1.51 扩展 ADM 文件元数据视图。ABI 1.52 追加文件传输映射枚举、选择和快照字段。ABI 1.53 追加多接口文件和逐帧读取，并在逐帧配置与绑定视图尾部增加接口字段。ABI 1.54 追加矩阵系数查询以及 HOA 帧和渲染器距离。ABI 1.55 追加矩阵块查询和时序、延迟字段。ABI 1.56 扩展矩阵来源视图和声像选项，沿用原函数表。ABI 1.57 在表尾追加编码总线、总线输入和总线块三个查询。ABI 1.58 扩展读取配置，沿用原表。ABI 1.59 在矩阵项视图尾部追加余角。ABI 1.60 在表尾追加四个直播缓冲入口。ABI 1.61 在表尾追加六个 AC-4 读取入口。ABI 1.62 增加 AC-4 多声道能力查询和创建标志，沿用 1.61 的结构与函数表。ABI 1.63 追加六个 MPEG-H 读取入口、AC-4 模式 5 至 10 的能力查询与创建标志，并在 AC-4 输出块尾部增加声道模式。ABI 1.64 在 AC-4 块尾部追加绑定更新，增加直接对象、OAMD 和 MPEG-H 相依帧能力查询。ABI 1.65 追加 MPEG-H 短窗、A-JOC 下混与对象能力查询及两个互斥的创建标志。ABI 1.66 增加 A-JOC 干湿声、MPEG-H KBD 与 TNS 查询、干湿声创建标志和 LFE 在前的模式值，沿用 1.65 的结构与函数表。ABI 1.67 为 ACE 增加矩阵查询与输入行序选项，结构布局保持不变。ABI 1.68 追加 A-JOC 多帧率查询和创建标志。ABI 1.69 增加 MPEG-H 独立选窗能力查询。ABI 1.70 在 `ooa_mpegh_block` 尾部追加布局、扬声器索引和角色。ABI 1.71 继续追加对象数、更新数和更新指针。ABI 1.72 增加自适应 A-JOC 能力查询和创建标志，沿用现有结构。ABI 1.73 增加自适应 Core 能力与轨序选项。ABI 1.74 追加对象扩散能力和块尾的扩散视图。ABI 1.75 增加直接对象 QMF 能力和创建标志。ABI 1.76 追加一阶声场与声道元素长度查询，在 MPEG-H 输出块尾部增加阶数和归一化。ABI 1.77 在函数表尾部追加交互查询与选择。ABI 1.78 扩展配置、交互视图和选择结构。ABI 1.79 增加 AC-4 扩展精度查询。ABI 1.80 追加分区数组与目标增益计算入口。ABI 1.1 至 1.79 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 
@@ -1026,7 +1032,7 @@ CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1
 
 `--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）、`ooa-isf-reference-v1`（ID 3）和 `ooa-isf-916-approx-v1`（ID 4）。`capabilities` 的 `native_render_profiles` 逐个查询这四个 ID，只列出 C 接口报告支持的项。
 
-`ooa capabilities` 输出一行 JSON。所加载库的版本由 `abi_major`、`abi_minor` 与 `library_version` 给出。`features` 按 `ooa_capability_query` 的顺序报告 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`、`scene_binaural`、`oamd_binaural`、`oamd_prepare`、`truehd_decode`、`truehd_render`、`truehd_isf`、`truehd_binaural`、`dts_decode`、`dts_fixed_heights`、`dts_uhd_objects`、`ac4_asf`、`ac4_asf_multichannel`、`mpegh_fd`、`ac4_asf_seven_channels`、`mpegh_fd_dependent`、`ac4_direct_objects`、`ac4_oamd`、`mpegh_fd_short`、`ac4_ajoc_core`、`ac4_ajoc_objects`、`ac4_ajoc_wet`、`mpegh_fd_kbd`、`mpegh_fd_tns`、`ac4_ajoc_rates`、`mpegh_fd_separate`、`mpegh_fd_bed`、`mpegh_fd_objects`、`ac4_ajoc_adaptive`、`ac4_ajoc_adaptive_core`、`mpegh_fd_spread`、`ac4_direct_qmf`、`mpegh_fd_hoa`、`mpegh_fd_element_lengths`、`mpegh_fd_mae`、`mpegh_fd_mae_position`、`mpegh_fd_mae_downmix` 和 `ac4_oamd_precision` 是否可用。CLI 请求的最低 ABI 为 1.5，旧库对未知特性返回 `OOA_UNSUPPORTED` 时该项记为 `false`。`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`），`binaural_filters` 列出各套命名双耳滤波器的来源、摘要、采样率、长度与阶（库中没有 liboar 时为 `null`）。
+`ooa capabilities` 输出一行 JSON。所加载库的版本由 `abi_major`、`abi_minor` 与 `library_version` 给出。`features` 按 `ooa_capability_query` 的顺序报告 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`、`scene_binaural`、`oamd_binaural`、`oamd_prepare`、`truehd_decode`、`truehd_render`、`truehd_isf`、`truehd_binaural`、`dts_decode`、`dts_fixed_heights`、`dts_uhd_objects`、`ac4_asf`、`ac4_asf_multichannel`、`mpegh_fd`、`ac4_asf_seven_channels`、`mpegh_fd_dependent`、`ac4_direct_objects`、`ac4_oamd`、`mpegh_fd_short`、`ac4_ajoc_core`、`ac4_ajoc_objects`、`ac4_ajoc_wet`、`mpegh_fd_kbd`、`mpegh_fd_tns`、`ac4_ajoc_rates`、`mpegh_fd_separate`、`mpegh_fd_bed`、`mpegh_fd_objects`、`ac4_ajoc_adaptive`、`ac4_ajoc_adaptive_core`、`mpegh_fd_spread`、`ac4_direct_qmf`、`mpegh_fd_hoa`、`mpegh_fd_element_lengths`、`mpegh_fd_mae`、`mpegh_fd_mae_position`、`mpegh_fd_mae_downmix`、`ac4_oamd_precision` 和 `ac4_oamd_zones` 是否可用。CLI 请求的最低 ABI 为 1.5，旧库对未知特性返回 `OOA_UNSUPPORTED` 时该项记为 `false`。`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`），`binaural_filters` 列出各套命名双耳滤波器的来源、摘要、采样率、长度与阶（库中没有 liboar 时为 `null`）。
 
 48 kHz E-AC-3/JOC 的 `--target binaural` 需要 `joc` 和 `oamd_binaural`。所选 `--native-profile` 先把完整场景渲染到 7.1.4，再按声道身份送入 liboar 双耳滤波器。`--binaural-filters NAME` 选择滤波器，缺省为 `oar-ambient`。`segment` 记录 `render_profile=oamd`、`virtual_layout=7.1.4`、`binaural_filters` 和 `wave_mask=0`。两路输出依次为 `left_ear`、`right_ear`，两者的 `role` 均为 `null`。
 

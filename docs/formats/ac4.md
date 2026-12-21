@@ -123,7 +123,7 @@ ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 [OAMD 读取器](ac4-oamd.md)按 [§6.3.9.5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188) 将 `oamd_dyndata_multi` 逐对象对应到信号序号。宿主收到的 `object_updates` 按采样时刻、信号序号依次排列。`signal_index` 索引本块交错 PCM。`sample_offset` 从本块首个输出采样点算起，`ramp_samples` 以输出采样点计。重采样的前瞻同时延后交付 PCM 与对应的属性。某帧没有更新时，沿用最近的属性。
 
 - 每个更新给出活动状态、线性增益、归一化优先级和房间坐标。X 从左到右、Y 从前到后，范围均为 0 到 1。Z 从下到上，范围为 −1 到 1，屏幕中心高度为 0。
-- 支持显式时序、标准及[扩展精度](ac4-oamd.md#扩展精度位置)的绝对和差分位置、属性复用及默认空间属性。首帧和拼接要求 `b_oamd_ndot=1`。[点对象渲染](ac4-scene.md)由 Python 调用库内扬声器渲染器完成。其他附加渲染参数和替代呈现另行处理。
+- 支持显式时序、标准及[扩展精度](ac4-oamd.md#扩展精度位置)的绝对和差分位置、属性复用及可选的[扬声器分区](ac4-oamd.md#扬声器分区)。首帧和拼接要求 `b_oamd_ndot=1`。[点对象渲染](ac4-scene.md)由 Python 调用库内扬声器渲染器完成。其他附加渲染参数和替代呈现另行处理。
 
 [文件测试](../../tests/ac4_objects_cli.py)用自写码流、手算频谱矩阵、余弦和与直接卷积核对各对象的 PCM，并验证普通及分片 MP4 的裁剪。[宿主测试](../../tests/ac4_objects_host.py)覆盖输出身份、分块、前瞻与重置。
 
