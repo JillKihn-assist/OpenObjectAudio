@@ -401,7 +401,11 @@ Profile 2 的 32 组还将 X88 取出的 1,920 个分片逐个交给 [Media3 Dts
 
 **解码时钟。** [OOA 原生解码与渲染](formats/dts-uhd-objects.md#峰值码率缓冲)从 AU 0、2、4、6 冷启动时，首个可播 AU 依次为 3、4、5、6。连续输入和同步帧起步共核对 102,400 帧 5.1 PCM，预测帧起步另核对 61,440 帧。合计 163,840 帧中有 46,080 帧等待静音。每次核对采样率、起始样本和等待状态，六路样本均与自写波形及前后方位的预期值相差不超过 `1e-6`。
 
-这些结果限于测试信号中同步字可唯一定位的帧。X88 裸流扫描依赖下一个同步字。按 PBR 字段独立推算物理帧长、第三方原生 MBControl 解析和多突发封装、厂商解码、设备直通与硬件时序仍待验证。
+X88 裸流扫描依赖下一个同步字。上述结果限于同步字可唯一定位的测试信号。
+
+**按字段确定帧长。** [另一组接收测试](../tests/transport_pbr_receiver.py)在首包将要丢弃的 XLL 残片中放入同步字和预测帧标记。测试读取器按 [TS 103 491 表 6-11、6-12、6-20、6-26](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf)读取 FTOC，把目录和元数据的合计长度对齐到四字节，再加本帧传输的平滑载荷字节数。分帧只使用去掉传输头的连续压缩数据。测试另行核对 MBControl、FEFE 头和各组起点，按 Pa 位置换算时钟，与 FFprobe 的 MP4 样本时间、长度和 SHA-256 比较。
+
+raw 和 FEFE 各四组，共 288 个分片、64 个物理 AU。32 次同步帧起步合计核对 204,800 帧 5.1 PCM，其中 61,440 帧为等待静音。这里的字段解析器由项目独立编写，覆盖上述单呈现 XLL 测试流。第三方原生 MBControl 解析和多突发封装、厂商解码、设备直通与硬件时序仍待验证。
 
 ##### 复现软件接收
 
@@ -422,6 +426,15 @@ python3 -B tests/transport_uhd_receiver.py build/ooa_streams build/ooa_dts_host_
 ```sh
 python3 -B tests/transport_pbr_receiver.py build/ooa_streams build/ooa_dts_host_fixture \
   --refs "$rx" --ffprobe ffprobe --cli build/ooa
+```
+
+按 FTOC 和 PBR 字段分帧时直接使用 FFprobe 与本地构建工具。
+
+```sh
+for mode in raw fefe; do
+  python3 -B tests/transport_pbr_receiver.py build/ooa_streams build/ooa_dts_host_fixture \
+    --ftoc "$mode" --ffprobe ffprobe --cli build/ooa
+done
 ```
 
 为 `transport_uhd_receiver.py` 增加 `--ffprobe ffprobe` 可逐包核对连续输入的时间和摘要。Profile 3 分帧与重新同步测试另需启用 MediaTrace 的 [MediaInfoLib 26.12](https://github.com/MediaArea/MediaInfoLib/tree/v26.12)。`--mediainfo-lib` 接收动态库路径，例如使用 macOS 上的 Homebrew 安装时可执行以下命令。

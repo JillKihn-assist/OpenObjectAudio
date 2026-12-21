@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline FEFE reception, physical framing and cold XLL acquisition. See docs/TRANSPORT_API.md."""
+"""Offline DTS-UHD reception, physical framing and cold XLL acquisition. See docs/TRANSPORT_API.md."""
 import argparse
 from collections import Counter
+from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
 import json
@@ -12,9 +13,74 @@ import tempfile
 
 from cli_tests import wave_planes
 from dts_cli import source_pair
-from dts_mp4_fixture import SYNC, mp4, pcm_track, track
+from dts_mp4_fixture import PREDICTIVE, SYNC, mp4, pcm_track, track
 from transport_uhd_receiver import build_scanner, reads_pd, scanner_records, stream, stream_chunks
-from verify_dts_transport import packets
+from verify_dts_transport import burst, packets
+
+
+def pbr_frames(data):
+    """TS 103 491 Tables 6-11, 6-12, 6-20 and 6-26 for the one-presentation XLL fixtures."""
+    def read(width):
+        nonlocal pos
+        value = 0
+        for _ in range(width):
+            value = value * 2 + ((data[pos // 8] >> (7 - pos % 8)) & 1)
+            pos += 1
+        return value
+
+    def variable(widths=(2, 4, 6, 8)):
+        base = 0
+        for width in widths[:-1]:
+            if not read(1):
+                return base + read(width)
+            base += 1 << width
+        return base + read(widths[-1])
+
+    at = 0
+    ids = {}
+    while at < len(data):
+        pos = (at + 4) * 8
+        sync = data.startswith(SYNC, at)
+        header = variable((5, 8, 10, 12)) + 1
+        if sync:
+            ids.clear()
+            if read(1):
+                raise AssertionError('expected a general mix')
+            read(6 if read(1) else 12)  # Stream version
+            ticks = (512, 480, 384)[read(2)] * (1 + read(3))
+            clock = (32000, 44100, 48000)[read(2)]
+            if read(1):
+                read(36)
+            rate = clock << read(2)
+            read(2)  # Reserved and interactive limits
+            if variable((0, 2, 4, 5)) or not read(1):
+                raise AssertionError('expected one selectable presentation')
+        elif not at or not data.startswith(PREDICTIVE, at):
+            raise AssertionError(f'unexpected FTOC at {at}')
+
+        for _ in range(variable()):
+            header += variable((6, 9, 12, 15))
+            read(1)  # CRC already counted in the metadata chunk size
+        for _ in range(variable()):
+            index = variable()
+            if sync or read(1):
+                ids[index] = variable()
+            if ids[index]:
+                variable((9, 11, 13, 16))  # Logical audio due, independent of bytes sent
+        if sync and not read(1):
+            raise AssertionError('expected PBR smoothing')
+        width = 9 + 3 * read(2)
+        physical = 1 + read(width)
+        delay = None
+        if read(1):
+            read(2)  # Buffer size
+            delay = read(8)
+        # §6.4.16.7 aligns the start of the transmitted audio to a DWORD.
+        end = at + ((header + 3) & ~3) + physical
+        if end > len(data):
+            raise AssertionError(f'incomplete PBR frame at {at}')
+        yield at, data[at:end], Fraction(ticks, clock), rate, delay
+        at = end
 
 
 def frames(scanner, chunks, lookahead, expected):
@@ -35,10 +101,12 @@ def render(cli, root, units, rate, first, audible, totals):
     planes = wave_planes(wav)
     rows = map(json.loads, wav.with_suffix('.wav.jsonl').read_text().splitlines())
     width = 512 * rate // 48000
-    intervals = [(row['sample_rate'], row['start_sample'], row['sample_count'], row['uhd_pbr']['muted'])
-                 for row in rows if row['type'] == 'frame']
-    if intervals != [(rate, i * width, width, first + i < audible) for i in range(len(units))]:
-        raise AssertionError('wrong acquisition time or sample clock')
+    intervals = [(row['source_byte'], row['access_unit_bytes'], row['sample_rate'], row['start_sample'],
+                  row['sample_count'], row['uhd_pbr']['muted']) for row in rows if row['type'] == 'frame']
+    origin = units[0][0]
+    if intervals != [(at - origin, len(data), rate, i * width, width, first + i < audible)
+                     for i, (at, data) in enumerate(units)]:
+        raise AssertionError('wrong physical frame, acquisition time or sample clock')
     if [len(p) for p in planes] != [width * len(units)] * 6:
         raise AssertionError('wrong length for the received timeline')
     # XLL markers and delays from fixtures/dts_uhd_pbr.hpp. Only audio
@@ -118,6 +186,61 @@ def starts_at(scanner, wire, bursts, count, lookahead, records, totals):
         yield first, chunks[index:]
 
 
+def compare(units, starts, byte_rate, base, records):
+    if len(units) != len(records):
+        raise AssertionError(f'recovered {len(units)} of {len(records)} AUs')
+    for (at, unit), record in zip(units, records):
+        pa, end = starts[at], starts[at + len(unit)]
+        actual = (Fraction(pa, byte_rate), Fraction(end - pa, byte_rate), len(unit),
+                  unit.startswith(SYNC), 'SHA256:' + sha256(unit).hexdigest())
+        expected = (base * record['pts'], base * record['duration'], int(record['size']),
+                    'K' in record['flags'], record['data_hash'])
+        if actual != expected:
+            raise AssertionError(f'physical AU differs at Pa {pa}: {actual} != {expected}')
+
+
+def check_ftoc(args, root, wire, info, rate, timeline, totals):
+    # Strip each wrapper independently. Keep Pa positions for the clock
+    # comparison, but give the field reader only the compressed bytes.
+    data = bytearray()
+    starts = {}
+    pa = 0
+    first_chunks = []
+    count = info['bursts_per_au']
+    while pa < len(wire):
+        index = len(starts) % count
+        starts[len(data)] = pa
+        if not index:
+            first_chunks.append(len(data))
+        pa, body = burst(wire, pa, 1)
+        ctrl = body[0]
+        if (ctrl >> 7, (1, 2, 4, 8)[ctrl >> 5 & 3], ctrl >> 2 & 7, (8, 4, 2, 1)[ctrl & 3]) != (0, count, index, 2):
+            raise AssertionError('unexpected PBR multi-burst control')
+        if args.ftoc == 'fefe':
+            if (len(body) <= 12 or body[1:10] != bytes.fromhex('01000000000000fefe')
+                    or int.from_bytes(body[10:12], 'big') != len(body) - 12):
+                raise AssertionError('invalid PBR FEFE header')
+            data.extend(body[12:])
+        else:
+            data.extend(body[1:])
+    starts[len(data)] = pa
+    parsed = list(pbr_frames(data))
+    if [frame[0] for frame in parsed] != first_chunks or (len(starts) - 1) % count:
+        raise AssertionError('physical frames do not align with complete burst sequences')
+    units = [(at, unit) for at, unit, *_ in parsed]
+    base, records = timeline
+    compare(units, starts, 2 * info['carrier_channels'] * info['carrier_rate_hz'], base, records)
+    for i, (_, unit, interval, hz, _) in enumerate(parsed):
+        if (interval, hz) != (base * records[i]['duration'], rate):
+            raise AssertionError(f'FTOC clock differs at AU {i}')
+        if unit.startswith(SYNC):
+            # §6.4.16.6. Only the first XLL marker after acquisition sets the delay.
+            audible = next(j + parsed[j][4] for j in range(i, len(parsed)) if parsed[j][4] is not None)
+            render(args.cli, root, units[i:], rate, i, audible, totals)
+            totals.update(acquisitions=1)
+    totals.update(configs=1, chunks=len(starts) - 1, physical_aus=len(units))
+
+
 def check(args, root, scanner, wire, info, rate, timeline, totals):
     base, records = timeline
     byte_rate = 2 * info['carrier_channels'] * info['carrier_rate_hz']
@@ -140,14 +263,7 @@ def check(args, root, scanner, wire, info, rate, timeline, totals):
             cursor += len(data)
         starts[cursor] = len(wire)
         units = frames(scanner, chunks, lookahead, len(packets_left))
-        for (at, unit), record in zip(units, packets_left):
-            pa, end = starts[at], starts[at + len(unit)]
-            actual = (Fraction(pa, byte_rate), Fraction(end - pa, byte_rate), len(unit),
-                      unit.startswith(SYNC), 'SHA256:' + sha256(unit).hexdigest())
-            expected = (base * record['pts'], base * record['duration'], int(record['size']),
-                        'K' in record['flags'], record['data_hash'])
-            if actual != expected:
-                raise AssertionError(f'physical AU differs at Pa {pa}: {actual} != {expected}')
+        compare(units, starts, byte_rate, base, packets_left)
         # A complete sequence alone cannot establish the decoder history.
         # Locate the sync signature on frames returned by the ES scanner,
         # independently of fragment sizes or the MP4 sample table.
@@ -165,11 +281,16 @@ def check(args, root, scanner, wire, info, rate, timeline, totals):
 
 
 def verify(args, root):
-    scanner = build_scanner(args.refs, root, args.cc)
+    scanner = build_scanner(args.refs, root, args.cc) if args.refs else None
     subprocess.run([args.fixture, root], check=True)
     stats = {}
     for name, lanes, counts in (('objects-pbr', 2, (2, 4)), ('objects-192000-pbr', 8, (4, 8))):
         audio = track(root / f'{name}.dtsuhd', clock=96000)
+        if args.ftoc:
+            # AU 0 carries the discarded end of an earlier XLL frame. Put
+            # both sync patterns inside it after fixing the sample boundaries.
+            first = audio.samples[0][:-8] + SYNC + PREDICTIVE
+            audio = replace(audio, samples=(first, *audio.samples[1:]))
         container = root / f'{name}.mp4'
         container.write_bytes(mp4(pcm_track(), audio, fragmented=lanes == 8, fragment_size=2)[0])
         timeline = packets(args.ffprobe, container)
@@ -179,10 +300,13 @@ def verify(args, root):
             info = json.loads(subprocess.check_output([
                 args.tool, 'pack', 'dts-uhd', container, dst, '--coded-stream', '1',
                 '--carrier-channels', str(lanes), '--bursts-per-au', str(count),
-                '--delay-factor', '2', '--uhd-payload', 'fefe', '--chunk-frames', '257']))
+                '--delay-factor', '2', '--uhd-payload', args.ftoc or 'fefe', '--chunk-frames', '257']))
             if (info['carrier_channels'], info['bursts_per_au']) != (lanes, count):
                 raise AssertionError('unexpected carrier configuration')
-            check(args, root, scanner, dst.read_bytes(), info, audio.rate, timeline, totals)
+            if args.ftoc:
+                check_ftoc(args, root, dst.read_bytes(), info, audio.rate, timeline, totals)
+            else:
+                check(args, root, scanner, dst.read_bytes(), info, audio.rate, timeline, totals)
         stats[name] = totals
     print(json.dumps(stats, indent=2))
 
@@ -192,7 +316,9 @@ if __name__ == '__main__':
     parser.add_argument('tool', type=Path, help='ooa_streams executable')
     parser.add_argument('fixture', type=Path, help='ooa_dts_host_fixture executable')
     parser.add_argument('--cli', type=Path, required=True, help='ooa with native DTS-UHD scene rendering')
-    parser.add_argument('--refs', type=Path, required=True, help='directory containing aml_dtsx_dec_api.c')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--refs', type=Path, help='directory containing aml_dtsx_dec_api.c')
+    mode.add_argument('--ftoc', choices=('raw', 'fefe'), help='frame by PBR fields with sync patterns in audio')
     parser.add_argument('--cc', default='cc', help='C11 compiler')
     parser.add_argument('--ffprobe', default='ffprobe')
     with tempfile.TemporaryDirectory() as directory:
