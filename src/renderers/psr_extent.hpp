@@ -172,9 +172,13 @@ struct PowerSum {
     std::array<T, 12> power{};
     T total{};
 
+    struct AllSpeakers {
+        constexpr bool operator()(unsigned) const noexcept { return true; }
+    };
+
     // Integrate squared amplitudes directly. Unit-power normalization
     // becomes a single scale factor per ray.
-    template<class Active = decltype([](unsigned) { return true; })>
+    template<class Active = AllSpeakers>
     OOA_PSR_INLINE void integrate(auto gains, T weight, auto plane, Active active = {}) noexcept {
         T norm{};
         for (auto& g : gains) {
