@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H fixed ambience from FD spectra to ACN/N3D and speaker PCM."""
+"""MPEG-H fixed and reassigned ambience from FD spectra to ACN/N3D and speaker PCM."""
 from array import array
 from dataclasses import replace
 import math
@@ -12,6 +12,7 @@ from coded_mp4_fixture import box, movie
 from fixtures import mpegh_bed as bed, mpegh_hoa as hoa, mpegh_oam as oam
 from fixtures import mpegh_hoa_higher as higher
 from fixtures.mpegh_fd import N, align, bits
+from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, VariableField, ambient, direction
 from mpegh_bed import mhas
 from mpegh_fd_cli import MOVIE, TRACK
 from mpegh_lengths import element
@@ -37,6 +38,19 @@ def trimmed(head, tail, config=hoa.config(), frames=hoa.frames()):
 def require_higher():
     if not library.capabilities().get('mpegh_fd_hoa_higher'):
         raise unittest.SkipTest('requires higher-order MPEG-H FD')
+
+
+def variable_ambience(order):
+    if not library.capabilities().get('mpegh_fd_hoa_variable'):
+        raise unittest.SkipTest('requires variable ambient transports')
+    field = VariableField(order, 0, 3)
+    last = '10' if order == 2 else '111'
+    zero = '0' * len(last)
+    frames = (field.frame(True, (ambient(last, 0), EMPTY)),
+              field.frame(False, (RELEASE, ambient(zero))),
+              field.frame(False, (ambient(zero[:-1] + '1'), HOLD)))
+    acn = order**2 - 1
+    return field, field.config(diff=order-1), frames, field.expected([(acn, None), (acn, 1), (2, 1)])
 
 
 def ear_projection(name, order):
@@ -145,6 +159,28 @@ class HoaHost(unittest.TestCase):
                 a, b = reader.decode(higher.frames(3, sequence=sequence))
                 self.check_block(a, expected[:N], 3)
                 self.check_block(b, expected[N:], 3)
+
+    def test_variable_ambient_without_direction_nodes(self):
+        for order in (2, 3):
+            field, cfg, frames, expected = variable_ambience(order)
+            with self.subTest(order=order), raw(cfg) as reader:
+                blocks = list(reader.decode(frames))
+                self.assertEqual(len(blocks), 3)
+                for i, block in enumerate(blocks):
+                    self.check_block(block, expected[i*N:(i+1)*N], order)
+                reader.reset()
+                reader.push(frames[0])
+                with self.assertRaises(ooa.Error) as error:
+                    reader.push(field.frame(False, (direction(901), EMPTY)))
+                self.assertEqual(error.exception.status_name, 'corrupt')
+                if not library.capabilities().get('mpegh_fd_hoa_directions'):
+                    reader.reset()
+                    reader.push(frames[0])
+                    with self.assertRaises(ooa.Error) as error:
+                        reader.push(field.frame(False, (direction(7), EMPTY)))
+                    self.assertEqual(error.exception.status_name, 'unsupported')
+                    reader.reset(epoch=0)
+                    self.assertEqual(list(reader.decode(frames, preroll=1)), blocks[1:])
 
     def test_higher_order_limits(self):
         require_higher()
@@ -346,6 +382,14 @@ class HoaCli(ObjectFile):
         self.assertEqual({k: report[k] for k in fields}, fields)
         bed.compare('HOA', pcm, expected, speakers=[f'ACN {i}' for i in range(count)])
         return report
+
+    def test_variable_ambient_export(self):
+        for order in (2, 3):
+            field, cfg, frames, expected = variable_ambience(order)
+            self.check(trimmed(212, 58, cfg, frames[:2]), expected[212:2*N-58], order=order)
+            if not library.capabilities().get('mpegh_fd_hoa_directions'):
+                late = field.frame(False, (direction(7), EMPTY))
+                self.decode(mhas(cfg, frames[0], late), profile=PROFILE, reject=True)
 
     def test_higher_order_export(self):
         require_higher()

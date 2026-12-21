@@ -44,7 +44,8 @@ def oamd_data(count, independent):
 
 def frame(count, seq, *, index=13, independent=True, dialnorm=96, rate=48000,
           audio=None, metadata=None, presentation=None, compat=1, assignment=((1, 1), (0, 1)),
-          alternative=False, oamd=None, oamd_independent=None, ajoc=False, pres_independent=None):
+          alternative=False, oamd=None, oamd_independent=None, ajoc=False, pres_independent=None,
+          presentation_id=None):
     # Three table entries. The presentation and OAMD occupy their own
     # byte ranges before the object audio and its tools metadata.
     if audio is None:
@@ -62,7 +63,9 @@ def frame(count, seq, *, index=13, independent=True, dialnorm=96, rate=48000,
     sync = (int(independent), 1)
     fs = int(rate == 48000)
     toc = [(2, 2), (seq, 10), (0, 1), (fs, 1), (index, 4), sync, (1, 1), (0, 2)]
-    toc += [(1, 1), (2, 2), (compat, 3), (0, 1)]
+    toc += [(1, 1), (2, 2), (compat, 3), (presentation_id is not None, 1)]
+    if presentation_id is not None:
+        toc += [(presentation_id, 2), (0, 1)]  # One group of variable_bits(2).
     if index <= 4 or 7 <= index <= 9:
         toc += [(0, 1)]
     if 5 <= index <= 12:

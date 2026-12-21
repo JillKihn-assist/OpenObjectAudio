@@ -163,6 +163,70 @@ class Ac4Scene(unittest.TestCase):
             self.assertFalse(any(output.planes[0][128:]))
             self.assertEqual(output.planes[1][128:], block.pcm[128:])
 
+    def test_single_program_id_after_splice(self):
+        before = [frame(1, seq, presentation_id=0, independent=seq == 100) for seq in (100, 101)]
+        after = [frame(1, seq, presentation_id=1, independent=seq == 0) for seq in (0, 1)]
+        original = list(render_objects(library, decode(*after), layout="2.0"))
+        spliced = list(render_objects(library, decode(*before, *after), layout="2.0"))
+        self.assertEqual([b.start_sample for b in spliced], [0, 2048, 4096, 6144])
+        self.assertEqual([b.planes for b in spliced[2:]], [b.planes for b in original])
+
+    def test_live_program_buses(self):
+        if not library.capabilities().get("ac4_playback"):
+            self.skipTest("requires ABI 1.86 playback")
+        from fixtures.ac4_presentations import objects
+        from ooa.ac4_scene import render_playback
+
+        direct = dict(direct_objects=True, bind_oamd=True)
+        packets = [objects(i, independent=i == 0, order=(i % 2, 1-i % 2)) for i in range(6)]
+        modes = {0: direct, 7: direct}
+        selections = [0, 7, 7, 0, 7, 0]
+        with library.ac4_playback(modes) as playback:
+            intervals = []
+            for packet, wanted in zip(packets, selections):
+                playback.select(wanted)
+                _, interval = playback.push(packet)
+                intervals.append(interval)
+        # Mixing before panning would carry the previous ID's gain ramps.
+        with self.assertRaises(ValueError):
+            list(render_objects(library, (i.selected[0] for i in intervals), layout="2.0"))
+        for layout in ("2.0", "5.1", "5.1.2", "5.1.4"):
+            decoded = {}
+            for program in modes:
+                with library.ac4_reader(presentation_id=program, **direct) as reader:
+                    decoded[program] = list(render_objects(library, reader.decode(packets), layout=layout))
+            self.assertNotEqual(decoded[0][1].planes, decoded[7][1].planes)
+            wanted = [decoded[program][i] for i, program in enumerate(selections)]
+            self.assertEqual(list(render_playback(library, intervals, layout=layout)), wanted)
+
+    def test_live_mixed_clocks(self):
+        caps = library.capabilities()
+        if not caps.get("ac4_playback") or not caps.get("ac4_ajoc_adaptive"):
+            self.skipTest("requires AC-4 playback with adaptive A-JOC")
+        from fixtures.ac4_presentation_hfr import IDS, packets, programs
+        from ooa.ac4_scene import render_playback
+        modes = {IDS[0]: dict(ajoc="adaptive", hfr=True),
+                 IDS[1]: dict(direct_objects=True, bind_oamd=True, hfr=True)}
+        fractions = (4, 1)
+        units = packets(programs(fractions), fractions)
+        layout = "5.1.4"
+        buses = {}
+        for program, mode in modes.items():
+            with library.ac4_reader(presentation_id=program, **mode) as reader:
+                buses[program] = list(render_objects(library, reader.decode(units), layout=layout))
+
+        with library.ac4_playback(modes) as playback:
+            streamed = render_playback(library, playback.decode([b"".join(units)]), layout=layout)
+            for i, expected in enumerate(buses[IDS[0]]):
+                # Select the other bus immediately after receiving the first
+                # block. The rest of this interval must stay on the same ID.
+                reference = [expected] if i % 2 == 0 else buses[IDS[1]][4*i:4*i+4]
+                self.assertEqual(next(streamed), reference[0])
+                playback.select(IDS[1-i%2])
+                for block in reference[1:]:
+                    self.assertEqual(next(streamed), block)
+            self.assertIsNone(next(streamed, None))
+
     def test_unbound_and_discontinuous_input(self):
         with library.ac4_reader(direct_objects=True) as reader:
             with self.assertRaises(ValueError):
