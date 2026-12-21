@@ -10,6 +10,7 @@ mod parser;
 use std::io::{self, Read, Write};
 
 fn main() -> io::Result<()> {
+    let wire_payload = std::env::args().nth(1).as_deref() == Some("--wire-payload");
     let mut receiver = parser::SpdifParser::new();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -25,11 +26,17 @@ fn main() -> io::Result<()> {
         receiver.push_bytes(&buffer[..n]);
         while let Some(packet) = receiver.get_next_packet() {
             assert_eq!(packet.data_type, dts_spdif::DTSHD_DATA_TYPE);
-            let payload = dts_spdif::normalise_payload(&packet.payload);
-            let au = dts_spdif::unwrap_hd_payload(&payload).expect("missing Type IV wrapper");
+            let payload;
+            let bytes = if wire_payload {
+                // Keep Omniphony's original bytes and Pa for the profile 1 timing probe.
+                packet.payload.as_slice()
+            } else {
+                payload = dts_spdif::normalise_payload(&packet.payload);
+                dts_spdif::unwrap_hd_payload(&payload).expect("missing Type IV wrapper")
+            };
             output.write_all(&packet.start_byte.to_le_bytes())?;
-            output.write_all(&(au.len() as u32).to_le_bytes())?;
-            output.write_all(au)?;
+            output.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            output.write_all(bytes)?;
         }
     }
 }

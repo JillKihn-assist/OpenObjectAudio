@@ -67,6 +67,25 @@
 
 Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl 查表、AU 核对与名义延迟计算由项目探针完成。第三方原生多突发封装、接收端直接解释 MBControl、设备锁定与实际播放时延仍待验证。
 
+## 切换发送端的突发周期
+
+[切换测试](../../tools/dts_transport/switch_clock.py)将同一节目按同步 AU 分为四段，每段用独立句柄封装，保持载波通道数、采样率、映射和延迟因子 2，只改变每个 AU 的突发数。接收端连续读取拼接的四段字节。每种组合跑两轮，一轮连续发送，另一轮在第二段的第二个 AU 后插入 37 个全零载波帧。单个发送句柄仍遵循[固定配置合同](../TRANSPORT_API.md#选择载荷)。
+
+输入包括 48 kHz 的 Profile 2、44.1 kHz 的常规 Profile 3 和 192 kHz 的预取 Profile 3。前两条各 16 个 AU，分别使用双通道和八通道载波。预取流共 32 个 AU，按完整的八帧预取组切换，使用八通道载波。三条流均测试 raw 和 FEFE。
+
+**连续记录的时钟会受先前最短周期影响。** bitstream-decoders 0.2.2 [取相邻 Pa 距离的最小值](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L363-L366)，用它[推算下一次到达时刻](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L313-L328)。例如 48 kHz 的 Profile 2 从八突发改为单突发后，每个周期从 512 帧增加到 4,096 帧。接收器继续按 512 帧计时，每个新周期多计 3,584 帧停送。下表每行累计 20 轮，误计量单列为每轮值，已扣除实际停送。
+
+| 每个 AU 的突发数 | 连续接收每轮误计的停送帧 | 周期变化次数 | 重建时钟后累计停送帧 | 核对的 AU |
+| --- | ---: | ---: | ---: | ---: |
+| 1 → 2 → 4 → 8 | 0 | 60 | 370 | 384 |
+| 8 → 1 → 4 → 2 | 34,816 | 60 | 370 | 384 |
+
+**按实收 Pc 重建时钟。** [Omniphony 0.1.1](https://github.com/mgth/Omniphony/blob/55af2c57d6092f72478c4a8f36350bb71703185e/omniphony-renderer/spdif/src/parser.rs#L85-L158)独立扫描整条载波，首块 3 字节，后续每块至多 1,021 字节。探针仅根据它给出的 Pa 位置和表 6 中的 Pc 周期划分接收区间，每次周期改变时启动新的 Sniffer，保留绝对位置和已测停送时长。120 个切换位置与 FFprobe 从整条分片 MP4 读取的分段首包时间吻合。重建后只收到 20 次 `Late` 和 20 次 `Data`，每次间隔 37 帧。全部 768 个 AU 的起止时间和压缩字节 SHA-256 都与 MP4 包吻合。
+
+**奇数载荷需要完整的末字。** 两个接收器对 2,880 个突发给出的 Pa 和 Pd 一致。Omniphony 按原始字序取出 Pd 个字节。按 [IEC 61937-1 §6.1.2](https://cdn.standards.iteh.ai/samples/101993/f9c9621694de4bdcbc934f16d281bf1d/IEC-61937-1-2021.pdf#page=12)，有效尾字节位于末字的高位。小端载波中低位填充先到，按 Pd 个字节截取会漏掉高位。1,440 个奇数载荷中有 1,276 个被遗漏的高位字节非零。探针用 Omniphony 定位，用 Sniffer 取得完整载波字，恢复字序后再按 Pd 截取。
+
+本测试验证离线切换与时钟恢复。重建接收区间由测试程序执行，每个区间均有足够的连续突发供接收器学习周期。硬件切换及锁定时间另测。
+
 ## 复现
 
 准备 `ooa_streams`、`ooa_dts_host_fixture`、Python 3.10 或更新版本、Rust 1.89 或更新版本和读取 MP4 的 FFprobe 9.1。以下命令从仓库根目录执行。Rust 模块采用 LGPL-3.0-or-later，脚本在编译前核对 SHA-256。
@@ -91,6 +110,23 @@ base=https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c
 curl -fsSL "$base/IEC-61937-5-2006-AMD1-2019.pdf" -o "$rx/spec.pdf"
 python3 -B tools/dts_transport/mbcontrol_clock.py build/ooa_streams build/ooa_dts_host_fixture \
   --iec "$rx/iec.rs" --kodi "$rx" --pdf "$rx/spec.pdf" --ffprobe ffprobe
+```
+
+### 周期切换
+
+沿用 `$rx/iec.rs`、`$rx/spec.pdf` 和 `pdftotext`。另取[独立 ExSS 接收测试](../TRANSPORT_API.md#独立-exss-软件接收)使用的 Omniphony、harletty-bridge 与 log 源文件。切换测试通过[接收适配器](../../tests/transport_receiver.rs)的 `--wire-payload` 选项读取 Omniphony 原始结果，跳过 ExSS 解包。编译前校验文件摘要。
+
+```sh
+base=https://raw.githubusercontent.com
+rev=55af2c57d6092f72478c4a8f36350bb71703185e
+for file in parser.rs burst.rs
+do
+  curl -fsSL "$base/mgth/Omniphony/$rev/omniphony-renderer/spdif/src/$file" -o "$rx/$file"
+done
+curl -fsSL "$base/harletty/harletty-bridge/v0.9.0/bridge-family-dts/src/dts_spdif.rs" -o "$rx/dts_spdif.rs"
+curl -fsSL https://static.crates.io/crates/log/log-0.4.34.crate -o "$rx/log.crate"
+python3 -B tools/dts_transport/switch_clock.py build/ooa_streams build/ooa_dts_host_fixture \
+  --refs "$rx" --pdf "$rx/spec.pdf" --ffprobe ffprobe
 ```
 
 ### 预取流同步步骤

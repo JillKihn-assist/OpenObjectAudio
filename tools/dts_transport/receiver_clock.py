@@ -78,10 +78,15 @@ def interrupt(wire, period, count, width):
     return wire[:a] + bytes(width) + wire[a:b] + bytes(pause * width) + wire[b:], events
 
 
-def receive(receiver, wire, lanes, rate, period, mapping, events, totals):
+def listen(receiver, wire, lanes, rate):
     result = subprocess.run([receiver, str(lanes), str(rate)], input=wire, capture_output=True, check=True)
     marks = [(kind, int(frame), int(held)) for kind, frame, held in
              (line.split() for line in result.stderr.decode().splitlines())]
+    return marks, BytesIO(result.stdout)
+
+
+def receive(receiver, wire, lanes, rate, period, mapping, events, totals):
+    marks, data = listen(receiver, wire, lanes, rate)
     width = 2 * lanes
     pause = events[-1][-1] if events else 0
     if marks != [*events, ('End', len(wire) // width, pause)]:
@@ -92,7 +97,6 @@ def receive(receiver, wire, lanes, rate, period, mapping, events, totals):
     # only the receiver's measured cumulative hold to resume programme time.
     header = (8 + width - 1) // width
     resumes = {(frame - header) * width: taken for kind, frame, taken in marks if kind == 'Data'}
-    data = BytesIO(result.stdout)
     es = bytearray()
     starts = {}
     held = 0
@@ -109,7 +113,7 @@ def receive(receiver, wire, lanes, rate, period, mapping, events, totals):
             es.extend(body[12:12 + int.from_bytes(body[10:12], 'big')])
         else:
             es.extend(body[1:] if mapping == 'raw' else body[12:])
-    starts[len(es)] = Fraction(len(wire) - pause * width, width * rate)
+    starts[len(es)] = Fraction(len(wire) - marks[-1][2] * width, width * rate)
     return es, starts
 
 

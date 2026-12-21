@@ -289,7 +289,7 @@ TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期�
 
 DTS-UHD 另用 FFmpeg 9.1 的 [Type IV 周期编码](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifenc.c#L179-L192)与[通用 IEC 写入函数](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifenc.c#L836-L907)逐字节对照。FFmpeg 直接读取 MP4 的基础采样率、时基、包时长、PTS 和压缩载荷。[测试适配器](../tools/dts_transport/ffmpeg_uhd.c)按指定载波通道数与突发数换算周期，在每个 AU 起点用已写出的 IEC 帧数核对 PTS。44 组配置覆盖六种周期。Profile 2 的 20,971,520 字节与 Profile 3 的 1,441,792 字节均吻合，包括前导、末尾奇字节和全部填充。
 
-适配器提供传输 profile 1 标志、原始帧均分、MBControl 和 Pd 的字节计数。上述规则仍待原生支持 DTS-UHD 的独立多突发封装器验证。所有路径的接收机解码与硬件时序另行验收。
+适配器提供传输 profile 1 标志、原始帧均分、MBControl 和 Pd 的字节计数。[跨发送端周期切换](formats/dts-transport-reference.md#切换发送端的突发周期)覆盖 120 个切换点。探针按实收 Pc 划分计时区间，分别核对 Pa 定位、完整载荷字与停送帧数。上述规则仍待原生支持 DTS-UHD 的独立多突发封装器验证。所有路径的接收机解码与硬件时序另行验收。
 
 #### 独立 ExSS 软件接收
 
