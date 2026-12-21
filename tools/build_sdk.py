@@ -127,6 +127,7 @@ AC4_ASF_EXTENSIONS = {
     "ac4_hfr": 84,
     "ac4_presentation": 85,
     "ac4_playback": 86,
+    "ac4_grouped_channels": 88,
 }
 AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_wet": 66,

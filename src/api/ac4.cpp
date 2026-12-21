@@ -79,7 +79,8 @@ struct ooa_ac4_playback {
 namespace host {
 namespace {
 constexpr uint32_t selector_flags = OOA_AC4_PRESENTATION_INDEX | OOA_AC4_PRESENTATION_ID;
-constexpr uint32_t channel_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
+constexpr uint32_t width_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
+constexpr uint32_t channel_flags = width_flags | OOA_AC4_GROUPED_CHANNELS;
 constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF;
 constexpr uint32_t spatial_options = OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE;
 constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
@@ -200,7 +201,9 @@ ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const ac4::AsfDecoder::Inpu
     if (flags & OOA_AC4_DIRECT_OBJECTS)
         return r.decoder.decode_objects(input, (flags & OOA_AC4_BIND_OAMD) != 0,
                                         (flags & OOA_AC4_DIRECT_QMF) != 0);
-    return r.decoder.decode(input, (flags & channel_flags) != 0, (flags & OOA_AC4_ASF_SEVEN_CHANNELS) != 0);
+    if (input.info.frame.bitstream_version == 2 && !(flags & OOA_AC4_GROUPED_CHANNELS))
+        return {"unsupported AC-4 grouped channels without opt-in"};
+    return r.decoder.decode(input, (flags & width_flags) != 0, (flags & OOA_AC4_ASF_SEVEN_CHANNELS) != 0);
 }
 
 ooa_status deliver_pending(ooa_ac4_reader& r, ooa_ac4_block* out) {
@@ -427,9 +430,11 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     if (selection == selector_flags) return OOA_INVALID_ARGUMENT;
     if (selection && c.struct_size < OOA_END_FIELD(ooa_ac4_config, presentation)) return OOA_ABI_MISMATCH;
     const auto flags = c.required_flags & ~selector_flags;
-    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options | spatial_options | OOA_AC4_HFR))
+    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options |
+                  spatial_options | OOA_AC4_HFR))
         return OOA_UNSUPPORTED;
-    if ((flags & OOA_AC4_HFR) && !(flags & (OOA_AC4_DIRECT_OBJECTS | ajoc_flags))) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_HFR) && !(flags & (OOA_AC4_DIRECT_OBJECTS | OOA_AC4_GROUPED_CHANNELS | ajoc_flags)))
+        return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_full)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_QIN_ORDER) && !(flags & OOA_AC4_AJOC_ADAPTIVE_CORE)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_DIVERGENCE) && !(flags & OOA_AC4_BIND_ZONES)) return OOA_INVALID_ARGUMENT;
@@ -437,7 +442,8 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
         return OOA_INVALID_ARGUMENT;
     if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~(ajoc_options | spatial_options | OOA_AC4_HFR)))
         return OOA_INVALID_ARGUMENT;
-    if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags))
+        return OOA_INVALID_ARGUMENT;
     if ((flags & direct_options) && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;
     if (c.input_mode > OOA_BYTE_STREAM) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_AC4_ASF

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 87u
+#define OOA_ABI_MINOR 88u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -249,7 +249,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_MPEGH_FD_HOA_HIGHER, OOA_CAP_AC4_OAMD_DIVERGENCE,
        OOA_CAP_MPEGH_FD_PREDICTION, OOA_CAP_AC4_AJOC_GROUP_TIMING, OOA_CAP_MPEGH_FD_HOA_DIRECTIONS,
        OOA_CAP_AC4_HFR, OOA_CAP_AC4_PRESENTATION, OOA_CAP_AC4_PLAYBACK, OOA_CAP_MPEGH_FD_HOA_VARIABLE,
-       OOA_CAP_MPEGH_FD_HOA_VECTORS };
+       OOA_CAP_MPEGH_FD_HOA_VECTORS, OOA_CAP_AC4_GROUPED_CHANNELS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1752,7 +1752,7 @@ enum {
        Combine with BIND_ZONES. Supply a block through object_divergence. */
     OOA_AC4_BIND_DIVERGENCE = 16384u,
     /* ABI 1.84. Query OOA_CAP_AC4_HFR with zero flags. Combine with
-       DIRECT_OBJECTS or one A-JOC mode to accept audio frames split
+       DIRECT_OBJECTS, GROUPED_CHANNELS or one A-JOC mode for frames split
        across 2 or 4 transmission AUs as well as ordinary frames. For
        fragmented OBJECTS, WET or ADAPTIVE also set OOA_AC4_AJOC_RATES.
        Supply a block through audio_frame_rate_index on push and finish. */
@@ -1765,7 +1765,12 @@ enum {
        and finish. With neither selector, the TOC must have a single
        presentation. Missing or ambiguous selections return OOA_UNSUPPORTED. */
     OOA_AC4_PRESENTATION_INDEX = 65536u,
-    OOA_AC4_PRESENTATION_ID = 131072u
+    OOA_AC4_PRESENTATION_ID = 131072u,
+    /* ABI 1.88. Query OOA_CAP_AC4_GROUPED_CHANNELS with zero flags.
+       Accept a version-1 presentation in bitstream version 2 with
+       one local channel-coded SIMPLE/ASF substream. Existing channel
+       width options still apply. Add HFR for two or four fragments. */
+    OOA_AC4_GROUPED_CHANNELS = 262144u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)

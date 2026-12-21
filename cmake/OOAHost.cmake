@@ -145,6 +145,8 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/ac4_zones.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
             add_test(NAME ooa.ac4_precision_python COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_precision.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
+            add_test(NAME ooa.ac4_grouped_channels COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_grouped_channels.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
             add_test(NAME ooa.ac4_presentations COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_presentations.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
             add_test(NAME ooa.ac4_hfr COMMAND "${Python3_EXECUTABLE}" -B

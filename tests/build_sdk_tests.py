@@ -504,7 +504,8 @@ with zipfile.ZipFile(source) as data:
                     self.assertEqual(report["features"], [*features, "ac4_asf", "ac4_asf_multichannel",
                                                           "ac4_asf_seven_channels", "ac4_direct_objects", "ac4_oamd",
                                                           "ac4_ajoc_core", "ac4_oamd_precision", "ac4_oamd_zones",
-                                                          "ac4_oamd_divergence", "ac4_hfr", "ac4_presentation", "ac4_playback"])
+                                                          "ac4_oamd_divergence", "ac4_hfr", "ac4_presentation", "ac4_playback",
+                                                          "ac4_grouped_channels"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -1457,7 +1458,11 @@ class PackageTests(unittest.TestCase):
         abi86 = {"major": 1, "minor": 86}
         playback = [*presentation, "ac4_playback"]
         sdk_package.check_ac4_asf({**metadata, "features": playback, "abi": abi86}, {})
+        abi88 = {"major": 1, "minor": 88}
+        grouped = [*playback, "ac4_grouped_channels"]
+        sdk_package.check_ac4_asf({**metadata, "features": grouped, "abi": abi88}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
+                        {"abi": abi86, "features": grouped}, {"abi": abi88, "features": playback},
                         {"abi": abi85, "features": playback}, {"abi": abi86, "features": presentation},
                         {"abi": abi84, "features": presentation}, {"abi": abi85, "features": hfr},
                         {"abi": abi83, "features": hfr}, {"abi": abi84, "features": divergence},
@@ -1850,6 +1855,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["ac4_hfr"])
         self.assertFalse(local["features"]["ac4_presentation"])
         self.assertFalse(local["features"]["ac4_playback"])
+        self.assertFalse(local["features"]["ac4_grouped_channels"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])

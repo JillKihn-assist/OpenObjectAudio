@@ -21,6 +21,7 @@ _AC4_BIND_DIVERGENCE = 16384
 _AC4_HFR = 32768
 _AC4_PRESENTATION_INDEX = 65536
 _AC4_PRESENTATION_ID = 131072
+_AC4_GROUPED_CHANNELS = 262144
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
@@ -218,14 +219,14 @@ class Config(C.Structure):
 
     @classmethod
     def make(cls, library, *, input_mode: str = "byte_stream", epoch: int = 0,
-             multichannel: bool = False, seven_channels: bool = False,
+             multichannel: bool = False, seven_channels: bool = False, grouped_channels: bool = False,
              direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
              qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False,
              bind_divergence: bool = False, hfr: bool = False,
              presentation_index: int | None = None, presentation_id: int | None = None):
         config = config_for(cls, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
-                            ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
+                            ("grouped_channels", grouped_channels), ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
                             ("qin_order", qin_order), ("direct_qmf", direct_qmf), ("bind_zones", bind_zones),
                             ("bind_divergence", bind_divergence), ("hfr", hfr)):
             if not isinstance(value, bool):
@@ -266,6 +267,11 @@ class Config(C.Structure):
         elif multichannel:
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
+        if grouped_channels:
+            if direct_objects or ajoc is not None:
+                raise ValueError("grouped_channels requires channel output")
+            library.require("ac4_grouped_channels")
+            config.required_flags |= _AC4_GROUPED_CHANNELS
         if presentation_index is not None and presentation_id is not None:
             raise ValueError("presentation_index and presentation_id are mutually exclusive")
         if presentation_index is not None or presentation_id is not None:
@@ -277,8 +283,8 @@ class Config(C.Structure):
                 config.required_flags |= _AC4_PRESENTATION_ID
             library.require("ac4_presentation")
         if hfr:
-            if not direct_objects and ajoc is None:
-                raise ValueError("hfr requires direct_objects or ajoc")
+            if not grouped_channels and not direct_objects and ajoc is None:
+                raise ValueError("hfr requires grouped_channels, direct_objects or ajoc")
             library.require("ac4_hfr")
             config.required_flags |= _AC4_HFR
         bound = bind_oamd or ajoc not in (None, "core")
@@ -316,7 +322,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     points must use the unrestricted speaker set and no snap.
     Set bind_divergence=True (ABI 1.82) to receive divergence in [0, 1]
     for each update. This also enables bind_zones.
-    Set hfr=True (ABI 1.84) with direct_objects or any A-JOC mode to
+    Set grouped_channels=True (ABI 1.88) to accept a channel-coded group
+    in bitstream version 2. Channel width limits also apply to these groups.
+    Set hfr=True with grouped_channels, direct_objects or any A-JOC mode to
     accept audio frames spanning 2 or 4 transmission AUs. Each push
     still consumes at most one AU. Ordinary frames use rate_fraction=1.
     Set presentation_index to a zero-based TOC position or presentation_id

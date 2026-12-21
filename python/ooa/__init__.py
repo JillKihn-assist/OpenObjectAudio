@@ -48,7 +48,8 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "mpegh_fd_mae", "mpegh_fd_mae_position", "mpegh_fd_mae_downmix", "ac4_oamd_precision",
             "ac4_oamd_zones", "mpegh_fd_hoa_higher", "ac4_oamd_divergence",
             "mpegh_fd_prediction", "ac4_ajoc_group_timing", "mpegh_fd_hoa_directions", "ac4_hfr",
-            "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors"]
+            "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors",
+            "ac4_grouped_channels"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -66,7 +67,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd_hoa_higher": 82, "ac4_oamd_divergence": 82,
                  "mpegh_fd_prediction": 83, "ac4_ajoc_group_timing": 83, "mpegh_fd_hoa_directions": 83,
                  "ac4_hfr": 84, "ac4_presentation": 85, "ac4_playback": 86, "mpegh_fd_hoa_variable": 86,
-                 "mpegh_fd_hoa_vectors": 87}
+                 "mpegh_fd_hoa_vectors": 87, "ac4_grouped_channels": 88}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -910,7 +911,7 @@ class Library:
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
 
     def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
-                   multichannel: bool = False, seven_channels: bool = False,
+                   multichannel: bool = False, seven_channels: bool = False, grouped_channels: bool = False,
                    direct_objects: bool = False, bind_oamd: bool = False,
                    ajoc: str | None = None, qin_order: bool = False, direct_qmf: bool = False,
                    bind_zones: bool = False, bind_divergence: bool = False, hfr: bool = False,
@@ -918,11 +919,13 @@ class Library:
         """Read AC-4 channels or objects. A-JOC modes include static or adaptive Core and Full outputs.
         With ac4_ajoc_group_timing (ABI 1.83), object updates follow the group OAMD
         schedule when selected by the stream. Set hfr=True (ABI 1.84) to accept
-        fragmented direct object or A-JOC frames. For a multi-presentation TOC,
+        fragmented direct object or A-JOC frames. grouped_channels=True (ABI 1.88)
+        accepts channel beds in bitstream version 2 and can also use hfr=True. For a multi-presentation TOC,
         supply a zero-based presentation_index or a unique presentation_id (ABI 1.85)."""
         from .ac4 import Ac4Reader
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
-                         seven_channels=seven_channels, direct_objects=direct_objects, bind_oamd=bind_oamd,
+                         seven_channels=seven_channels, grouped_channels=grouped_channels,
+                         direct_objects=direct_objects, bind_oamd=bind_oamd,
                          ajoc=ajoc, qin_order=qin_order, direct_qmf=direct_qmf, bind_zones=bind_zones,
                          bind_divergence=bind_divergence, hfr=hfr, presentation_index=presentation_index,
                          presentation_id=presentation_id)

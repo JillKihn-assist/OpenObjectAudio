@@ -204,7 +204,9 @@ static void test_prefix(void) {
     query.struct_size = offsetof(ooa_capability_query, required_flags);
     memset(&info, 0xbf, sizeof(info));
     info.struct_size = offsetof(ooa_capability_info, supported) + sizeof(info.supported);
-#if OOA_ABI_MINOR >= 87
+#if OOA_ABI_MINOR >= 88
+    const uint32_t last_feature = OOA_CAP_AC4_GROUPED_CHANNELS;
+#elif OOA_ABI_MINOR >= 87
     const uint32_t last_feature = OOA_CAP_MPEGH_FD_HOA_VECTORS;
 #elif OOA_ABI_MINOR >= 86
     const uint32_t last_feature = OOA_CAP_MPEGH_FD_HOA_VARIABLE;

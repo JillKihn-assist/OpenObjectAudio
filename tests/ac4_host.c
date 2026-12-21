@@ -1507,6 +1507,48 @@ static void refined_position(ooa_ac4_config config, unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 88
+static void grouped_channels(ooa_ac4_config config, unsigned enabled) {
+    /* fixtures.ac4_grouped_channels.frame(1). M/S inversion gives
+       X[1] = 8 in both channels, X[2] = -4 and +4 respectively. */
+    static const uint8_t frame[] = {
+        0xac, 0x40, 0x00, 0x1a, 0x80, 0x07, 0x73, 0x00, 0x00, 0x02,
+        0x5c, 0x54, 0x00, 0xc0, 0x60, 0x60, 0x04, 0x00, 0x00, 0x10,
+        0x30, 0x61, 0x03, 0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20
+    };
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_GROUPED_CHANNELS};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    config.required_flags = OOA_AC4_GROUPED_CHANNELS;
+    if (api.abi_minor < 88) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    if (!enabled) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    ooa_ac4_block b = {.struct_size = through_pcm - 1};
+    push(reader, frame, sizeof(frame), &b, OOA_ABI_MISMATCH, 0);
+    b.struct_size = sizeof(b);
+    push(reader, frame, 3, &b, OOA_NEED_INPUT, 3);
+    push(reader, frame + 3, sizeof(frame) - 3, &b, OOA_OK, sizeof(frame) - 3);
+    CHECK(b.frames == 2048 && b.channels == 2 && b.pcm && b.start_sample == 0);
+    CHECK(b.input_dialnorm_dbfs == -24 && b.source_bytes == sizeof(frame));
+    /* Direct windowed cosine sums for the two coefficients. */
+    CHECK(fabs(b.pcm[2000] + .00026567252747) < 2e-9 && fabs(b.pcm[2001] + .00002426621471) < 2e-9);
+    CHECK(fabs(b.pcm[4094] - .00138689408762) < 2e-9 && fabs(b.pcm[4095] - .00414372752408) < 2e-9);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+    config.required_flags = OOA_AC4_GROUPED_CHANNELS | OOA_AC4_DIRECT_OBJECTS;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags = OOA_AC4_GROUPED_CHANNELS | OOA_AC4_AJOC_CORE;
+    create(config, OOA_INVALID_ARGUMENT);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -1543,6 +1585,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 85
     presentations(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 88
+    grouped_channels(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;
