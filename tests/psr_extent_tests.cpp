@@ -344,10 +344,16 @@ void virtual_sides(PsrLayout layout, const auto& equator, const auto& hull, cons
 // the other split can still cover the ray.
 // Keep the accumulated channel powers between rays so a change in either
 // channel order or multiply-add rounding is observable.
-void upper_motion(PsrLayout layout, const auto& hull, const auto& speakers) {
+template<PsrLayout layout>
+void upper_motion(const auto& hull, const auto& speakers) {
     using namespace ooa::detail::psr;
     RayHint hint{};
     Accumulator full, moving;
+#ifdef OOA_PSR_PAIRED
+    PairedSum<layout> paired;
+    Accumulator second;
+    RayHint paired_hint{};
+#endif
     const auto cross_edge = [&](Vector a, Vector b, Vector c) {
         for (const double t : {.39, .38, .37, .17, 1e-9, 1e-13, 0., -1e-13, -1e-9}) {
             const Vector p{.31 * a.x + .47 * b.x + t * c.x, .31 * a.y + .47 * b.y + t * c.y,
@@ -357,6 +363,16 @@ void upper_motion(PsrLayout layout, const auto& hull, const auto& speakers) {
             moving.add(layout, p, weight, &hint);
             if (full.power != moving.power || full.total != moving.total)
                 throw std::runtime_error("upper face transition changed integrated power");
+#ifdef OOA_PSR_PAIRED
+            // The second ray leaves the face while the first can still
+            // use its previous hint. Accumulate through the crossing.
+            const Vector q{p.x - 1e-6 * c.x, p.y - 1e-6 * c.y, p.z - 1e-6 * c.z};
+            second.add(layout, q, .023);
+            paired.add({{p.x, q.x}, {p.y, q.y}, {p.z, q.z}}, Pair{weight, .023}, &paired_hint);
+            if (paired.lane(0).power != full.power || paired.lane(1).power != second.power ||
+                paired.total[0] != full.total || paired.total[1] != second.total)
+                throw std::runtime_error("paired upper edge transition changed integrated power");
+#endif
         }
     };
     for (const auto& triangle : hull.triangles) {
@@ -382,8 +398,8 @@ int main() {
 #endif
         virtual_sides(PsrLayout::surround_5_1_4, equator5, virtual5, folds5);
         virtual_sides(PsrLayout::surround_7_1_4, equator7, virtual7, folds7);
-        upper_motion(PsrLayout::surround_5_1_4, upper54, hemisphere(equator5, heights));
-        upper_motion(PsrLayout::surround_7_1_4, upper74, hemisphere(equator7, heights));
+        upper_motion<PsrLayout::surround_5_1_4>(upper54, hemisphere(equator5, heights));
+        upper_motion<PsrLayout::surround_7_1_4>(upper74, hemisphere(equator7, heights));
         struct Target { Layout layout; unsigned full_band; };
         for (const auto& [layout, n] : {Target{std::nullopt, 5}, Target{PsrLayout::surround_7_1, 7},
                                         Target{PsrLayout::surround_5_1_4, 9}, Target{PsrLayout::surround_7_1_4, 11}}) {

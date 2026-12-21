@@ -200,8 +200,10 @@ struct PowerSum {
                 }
             }
         }
-        // Resume the ordered search without retrying the same faces.
-        hint->first = static_cast<std::uint8_t>(hull.triangles.size());
+        // A paired miss can leave one ray on the previous face.
+        // Let the scalar retry validate that face for the first ray.
+        if constexpr (std::is_same_v<T, double>)
+            hint->first = static_cast<std::uint8_t>(hull.triangles.size());
         return false;
     }
 };
@@ -223,20 +225,14 @@ struct Accumulator : PowerSum<double> {
 #ifdef OOA_PSR_PAIRED
 template<PsrLayout Layout>
 struct PairedSum : PowerSum<Pair> {
-    // Each lane may cross a different edge. Restore the ordinary
-    // search order for those rays and seed the next pair's index.
+    // Accumulate each ray in order so the second inherits the first's
+    // hint and can use the scalar interior path on the newly reached face.
     [[gnu::noinline]] void separate(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
-        const auto raw = [&](int i) {
-            std::array<double, 11> out{};
-            pan(Layout, {p.x[i], p.y[i], p.z[i]}, [&](const auto& gains) {
-                std::copy(gains.begin(), gains.end(), out.begin());
-            }, hint);
-            return out;
-        };
-        const auto first = raw(0), second = raw(1);
-        std::array<Pair, 11> gains;
-        for (unsigned k = 0; k < gains.size(); ++k) gains[k] = {first[k], second[k]};
-        integrate(gains, weight, [](unsigned k) { return k; });
+        auto first = lane(0), second = lane(1);
+        first.add(Layout, {p.x[0], p.y[0], p.z[0]}, weight[0], hint);
+        second.add(Layout, {p.x[1], p.y[1], p.z[1]}, weight[1], hint);
+        for (unsigned k = 0; k < power.size(); ++k) power[k] = {first.power[k], second.power[k]};
+        total = {first.total, second.total};
     }
 
     template<std::size_t N>
