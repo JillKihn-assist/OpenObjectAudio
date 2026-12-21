@@ -2341,9 +2341,20 @@ class DtsCliTests(unittest.TestCase):
         # Full-channel ACE FTOC from dts_uhd_tests.cpp, with its own CRC.
         ace = self.work / "mix.bin"
         ace.write_bytes(bytes.fromhex("40411bf2 2a18032060 736e") + bytes([0xa5]) * 15)
-        refused = self.invoke("inspect", ace, code=1)
+        refused = self.invoke("inspect", ace, "--dts-uhd", code=1)
         self.assertFalse(refused.stdout)
-        self.assertEqual(json.loads(refused.stderr.splitlines()[0])["status"], -4)
+        failure = json.loads(refused.stderr.splitlines()[0])
+        self.assertEqual((failure["status"], failure["message"]), (-4, "unsupported_dts_uhd_mix"))
+        # The automatic path recognises the ACE header. The placeholder
+        # payload disagrees with its sampling rate and must fail at AU 0.
+        automatic = self.invoke("inspect", ace, code=1)
+        self.assertFalse(automatic.stdout)
+        if self.caps["dts_native_ace"]:
+            failure = json.loads(automatic.stderr.splitlines()[0])
+            self.assertEqual((failure["status"], failure["message"], failure["au"], failure["byte"]),
+                             (-6, "ace_sample_rate_mismatch", 0, 0))
+        else:
+            self.assertIn("requires the native ACE decoder", automatic.stderr)
         for src in (self.work / "fixed.dts", Path(__file__).with_name("c_api_room.ec3")):
             refused = self.invoke("inspect", src, "--dts-uhd", code=1)
             self.assertFalse(refused.stdout)

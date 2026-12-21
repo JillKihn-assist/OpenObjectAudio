@@ -25,36 +25,41 @@ uint64_t number(std::string_view text) {
 ooa::DtsUhdSeekIndex build_uhd(const ooa_api_v1 &api, std::ifstream &file, const DtsTrack *track,
                                const DtsOptions &options, ooa_render_config config) {
     std::optional<ooa::DtsUhdSeekIndex> index;
+    const auto reader = dts_reader_config(api, options, track);
     const auto create = [&](uint32_t rate) {
         config.sample_rate = rate;
-        index.emplace(config, options.interval, options.max_checkpoints, options.object_ids,
-                      options.source_index, options.scale, options.uhd_presentation, options.new_points,
-                      options.bed_order, options.adjustments);
+        index.emplace(config, reader, options.interval, options.max_checkpoints);
     };
+    const auto validate = [&](const ooa_frame_info &frame, const ooa_dts_info &dts) {
+        if (track) check_dts_sample(api, *track, frame, dts);
+    };
+    const auto discard = [](const auto&...) {};
     if (track) {
         const auto &entry = track->entries.front();
         create(entry.sample_rate);
         std::vector<uint8_t> buffer(entry.max_payload);
         for (size_t i = 0; i < track->samples.size(); ++i) {
             const auto packet = read_dts_sample(file, *track, i, buffer);
-            index->append(track->samples[i].offset, packet, [](const auto&...) {},
-                          [&](const ooa_frame_info &frame, const ooa_dts_info &dts) {
-                              check_dts_sample(api, *track, i, frame, dts);
-                          });
+            index->append(track->samples[i].offset, packet, discard, validate);
         }
     } else {
-        ooa::DtsUhdDirectoryProbe probe;
-        ooa::DtsUhdDirectory directory;
         DtsRawInput raw(file);
-        for (;;) {
-            const auto packet = raw.next([&](auto &framer, auto bytes) { return framer.read_uhd(bytes, probe, directory); });
-            if (packet.unit.empty()) break;
-            if (!index) create(directory.sample_rate);
-            index->append(packet.byte_offset, packet.unit);
-        }
+        const auto scan = [&](auto probe, auto directory) {
+            for (;;) {
+                const auto packet = raw.next([&](auto &framer, auto bytes) {
+                    return framer.read_uhd(bytes, probe, directory);
+                });
+                if (packet.unit.empty()) break;
+                if (!index) create(directory.sample_rate);
+                index->append(packet.byte_offset, packet.unit);
+            }
+        };
+        if (options.ace) scan(ooa::DtsUhdProbe{}, ooa::DtsUhdFrame{});
+        else scan(ooa::DtsUhdDirectoryProbe{}, ooa::DtsUhdDirectory{});
     }
+    // A one-sample ACE track delivers its only AU at finish.
+    if (index) index->finish(discard, validate);
     if (!index || !index->decoded_frames()) throw std::runtime_error("DTS-UHD input produced no frames");
-    index->finish();
     return std::move(*index);
 }
 

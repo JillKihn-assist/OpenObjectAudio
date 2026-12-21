@@ -604,6 +604,10 @@ if(OOA_CLI_BOOST_PREFIX)
             endif()
             add_test(NAME ooa.dts_seek_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_seek_cli.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture>)
+            if(TARGET ooa_dts_ace)
+                add_test(NAME ooa.dts_ace_file_cli COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/dts_ace_file_cli.py" $<TARGET_FILE:ooa_cli>)
+            endif()
             add_test(NAME ooa.dts_mp4_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_mp4_cli.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture>)
             add_test(NAME ooa.dts_uhd_psr COMMAND "${Python3_EXECUTABLE}" -B

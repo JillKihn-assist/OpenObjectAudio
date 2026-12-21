@@ -90,6 +90,7 @@ struct Options {
     std::optional<uint32_t> presentation; // IAMF mix presentation.
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_scene{};
+    ooa::dts::UhdTrackType uhd_type{ooa::dts::UhdTrackType::transport};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     uint32_t adm_xml{};
     std::vector<AdmInput> adm_inputs; // Explicit SXML mappings, starting with --adm-transport.
@@ -135,6 +136,10 @@ void usage() {
                  "Mix 48/96 kHz assets (ABI 1.49) or 44.1/88.2 kHz (1.50) at the lowest active ID's rate.\n"
                  "--dts-mix-drc 0..100 requests pre-mix compression (default 100, limited by the programme).\n"
                  "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
+                 "For DTS-UHD Profile 2 use --dts-native-ace on inspect or render. MP4 identifies dtsx tracks.\n"
+                 "--dts-ace-order ROLE,ROLE,... gives the known encoded order using the speaker names from inspect.\n"
+                 "--dts-ace-prediction uniform11|unary21 selects the allocation syntax (default uniform11).\n"
+                 "Use --dts-bed-order mask with ACE only for a known REM matrix row order.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa render INPUT.dtsuhd [--dts-uhd] --target LAYOUT [--adapt-bed | --binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
@@ -243,6 +248,30 @@ ooa_dts_uhd_adjustment parse_dts_adjustment(const std::string &text) {
     return adjustment;
 }
 
+ooa_dts_ace_options ace_options(const po::variables_map &vars) {
+    ooa_dts_ace_options options{};
+    if (vars.count("dts-ace-prediction")) {
+        const auto &value = vars["dts-ace-prediction"].as<std::string>();
+        if (value == "unary21") options.prediction = OOA_DTS_ACE_UNARY21;
+        else if (value != "uniform11") throw po::error("--dts-ace-prediction expects uniform11 or unary21");
+    }
+    if (vars.count("dts-ace-order")) {
+        std::string_view names = vars["dts-ace-order"].as<std::string>();
+        for (;;) {
+            const auto end = names.find(',');
+            const auto name = names.substr(0, end);
+            uint32_t role = 0;
+            while (role <= OOA_BOTTOM_FRONT_RIGHT && name != speaker_name(role)) ++role;
+            if (role > OOA_BOTTOM_FRONT_RIGHT || role == OOA_CUSTOM || options.source_count == OOA_DTS_ACE_MAX_CHANNELS)
+                throw po::error("--dts-ace-order expects up to ten named speaker roles in coded order");
+            options.source_roles[options.source_count++] = role;
+            if (end == names.npos) break;
+            names.remove_prefix(end + 1);
+        }
+    }
+    return options;
+}
+
 void parse_dts_screen(const std::string &text, DtsOptions &options) {
     if (text == "none") {
         options.screen_mode = OOA_ADM_SCREEN_NONE;
@@ -297,6 +326,9 @@ Options parse(int argc, char **argv) {
             "dts-start-at-xll", po::bool_switch(&o.dts.start_at_xll), "preroll until all active XLL assets are ready")(
             "dts-mix-drc", po::value<int>(), "DTS-HD pre-mix DRC percentage")(
             "dts-uhd", "read DTS-UHD XLL scenes")(
+            "dts-native-ace", "read a DTS-UHD Profile 2 channel mix")(
+            "dts-ace-order", po::value<std::string>(), "speaker roles in encoded order")(
+            "dts-ace-prediction", po::value<std::string>(), "ACE allocation prediction")(
             "dts-uhd-presentation", po::value<int>(), "zero-based ordinal among selectable DTS-UHD presentations")(
             "dts-source-index", po::value<std::string>(), "DTS-UHD type 7 source index width")(
             "dts-new-points", po::value<std::string>(), "DTS-UHD type 7 late point registration convention")(
@@ -430,10 +462,16 @@ Options parse(int argc, char **argv) {
             o.dts.panner = &psr_auto;
         } else throw po::error("--dts-panner expects psr-5.1 or psr-auto");
     }
-    o.dts_scene = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
-                  vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-bed-order") ||
-                  vars.count("dts-scale") || vars.count("dts-screen") || vars.count("dts-adjust") ||
-                  o.dts.panner || o.dts.playback_enabled();
+    const bool xll = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
+                     vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-scale") ||
+                     vars.count("dts-screen") || vars.count("dts-adjust") || o.dts.panner;
+    if (vars.count("dts-native-ace") || vars.count("dts-ace-order") || vars.count("dts-ace-prediction")) {
+        if (xll) throw po::error("ACE channel mixes are incompatible with DTS-UHD XLL options");
+        o.dts.ace = ace_options(vars);
+    }
+    if (xll) o.uhd_type = ooa::dts::UhdTrackType::objects;
+    if (o.dts.ace) o.uhd_type = ooa::dts::UhdTrackType::ace;
+    o.dts_scene = xll || o.dts.ace || vars.count("dts-bed-order") || o.dts.playback_enabled();
     if (vars.count("dts-screen"))
         parse_dts_screen(vars["dts-screen"].as<std::string>(), o.dts);
     for (const auto &profile : dts_hd_profiles) {
@@ -1377,19 +1415,24 @@ class Consumer {
             throw std::runtime_error("output aliases input");
         return outputs_->stage(path);
     }
-    void fail(ooa_status status, bool renderer, const char *name) {
+    void fail(ooa_status status, bool renderer, const char *name, const ooa_frame_info *source = nullptr) {
         if (status == OOA_OK) return;
         auto d = sized<ooa_diagnostic>();
         auto result = renderer ? api_.renderer_diagnostic(renderer_.get(), &d)
                                : api_.decoder_diagnostic(decoder_.get(), &d);
         if (result == OOA_OK) {
+            // The decoder frame retains elementary offsets. Use the
+            // selected file sample's coordinates when reporting its render.
+            if (source && options_.dts_scene && d.byte_known && source->source_known)
+                d.source_byte_offset = source->source_byte_offset;
             auto row = diagnostic(d);
             row["operation"] = name;
             emit(std::cerr, std::move(row));
         }
         require(status, name);
     }
-    ooa_render_result render(const ooa_frame *frame, uint32_t count, std::vector<Plane> &planes) {
+    ooa_render_result render(const ooa_frame *frame, uint32_t count, std::vector<Plane> &planes,
+                             const ooa_frame_info *source = nullptr) {
         rendered_.resize(speakers_.size());
         planes.clear();
         std::vector<float *> outputs;
@@ -1404,7 +1447,7 @@ class Consumer {
         b.frame_capacity = count;
         auto rr = sized<ooa_render_result>();
         if (frame)
-            fail(api_.renderer_process(renderer_.get(), frame, &b, &rr), true, "renderer_process");
+            fail(api_.renderer_process(renderer_.get(), frame, &b, &rr), true, "renderer_process", source);
         else
             fail(api_.renderer_drain_audio(renderer_.get(), &b, &rr), true, "renderer_drain_audio");
         return rr;
@@ -1592,7 +1635,7 @@ class Consumer {
         auto valid = info.codec_valid;
         uint32_t delay = 0;
         if (render_) {
-            const auto rr = render(frame, count, planes);
+            const auto rr = render(frame, count, planes, &info);
             start = rr.start_sample;
             count = rr.output_frames;
             valid = rr.codec_valid;
@@ -1715,6 +1758,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
         throw po::error("use --stream for DTS tracks (0 for raw input) and DTS-specific options for presentations");
     if (options.base || options.native_profile || options.assume_au_offset)
         throw po::error("DTS scenes use the scene renderer without native OAMD options");
+    const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
+    if (track && track->entries.front().profile == 2 && !options.dts.ace) options.dts.ace.emplace();
     if (const auto *hd = options.dts.hd) {
         if (!dts_hd_supported(api, *hd))
             throw std::runtime_error(std::string("--") + hd->option + " requires libooa ABI 1." +
@@ -1726,6 +1771,16 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
             } else if (api.abi_minor < 42)
                 throw std::runtime_error("native DTS-HD presentation selection requires libooa ABI 1.42");
         }
+    } else if (options.dts.ace) {
+        if (api.abi_minor < 23 || !supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE))
+            throw std::runtime_error("--dts-native-ace requires the native ACE decoder");
+        if (track && api.abi_minor < 81)
+            throw std::runtime_error("ACE MP4 channel masks require libooa ABI 1.81");
+        if (options.dts.bed_order && (api.abi_minor < 67 ||
+            !supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE | OOA_DTS_UHD_REM)))
+            throw std::runtime_error("ACE REM row order requires libooa ABI 1.67");
+        if (options.dts.playback_enabled() && api.abi_minor < 38)
+            throw std::runtime_error("DTS playback levels require libooa ABI 1.38");
     } else {
         if (api.written_size < offsetof(ooa_api_v1, dts_frame_info) + sizeof(api.dts_frame_info))
             throw std::runtime_error("DTS-UHD requires libooa ABI 1.8");
@@ -1767,11 +1822,14 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
         const bool ears = options.target == "binaural";
         if (options.dts.hd && !dts_hd_seek_supported(api, ears, *options.dts.hd))
             throw std::runtime_error("DTS-HD ranges require a seekable reader and cloneable scene rendering");
-        if (!options.dts.hd && !dts_seek_supported(api, ears))
+        if (options.dts.ace &&
+            (!supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE | OOA_SCENE_CLONEABLE) ||
+             !supports(api, ears ? OOA_CAP_SCENE_BINAURAL : OOA_CAP_SCENE_RENDER, OOA_SCENE_CLONEABLE)))
+            throw std::runtime_error("ACE ranges require cloneable decoding and scene rendering");
+        if (!options.dts.hd && !options.dts.ace && !dts_seek_supported(api, ears))
             throw std::runtime_error("DTS-UHD ranges require libooa ABI 1.10 with cloneable scene rendering");
     }
     options.dts_scene = true;
-    const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
     std::optional<DtsHdInput> hd;
     if (container) hd.emplace(options.input, options.stream, options.dts.exss_presentation, options.dts.hd->kind);
     const bool mix = options.dts.hd && options.dts.hd->kind == DtsHdKind::mix;
@@ -1794,9 +1852,14 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
 // Both native readers use the order of tracks in moov. Reuse the entry
 // directory for dispatch before asking any decoder to open the selected track.
 std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
-    if (options.dts.hd || is_dts_uhd(options.input)) return run_dts_scene(api, options);
+    if (options.dts.hd) return run_dts_scene(api, options);
+    if (const auto type = raw_dts_uhd(options.input)) {
+        if (options.uhd_type == ooa::dts::UhdTrackType::transport && *type == ooa::dts::UhdTrackType::ace)
+            options.dts.ace.emplace();
+        return run_dts_scene(api, options);
+    }
     if (!options.dts_scene && is_iamf(options.input)) return run_iamf(options);
-    const auto movie = dts_movie(options.input);
+    const auto movie = dts_movie(options.input, options.uhd_type);
     if (options.dts.panner && !movie.uhd_entry_seen)
         throw po::error("--dts-panner requires a DTS-UHD input");
     if (options.dts_scene) return run_dts_scene(api, options, movie.uhd_entry_seen ? &movie : nullptr);

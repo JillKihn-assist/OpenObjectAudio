@@ -17,6 +17,7 @@ bool supports(const ooa_api_v1& api, uint32_t feature, uint32_t required_flags =
 json::value timestamp(ooa_time);
 json::value valid_range(ooa_range);
 json::value slot(const ooa_slot &);
+const char *speaker_name(uint32_t role);
 json::value speaker(const ooa_speaker &);
 json::object ear(uint32_t channel);
 json::array speaker_list(ooa_array);

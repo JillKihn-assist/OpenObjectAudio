@@ -8,7 +8,7 @@
 #include <functional>
 
 namespace cli {
-bool is_dts_uhd(const std::filesystem::path &path);
+std::optional<ooa::dts::UhdTrackType> raw_dts_uhd(const std::filesystem::path &path);
 bool dts_hd_expanded_sources(const ooa_api_v1 &api);
 bool dts_exss_mix_resample(const ooa_api_v1 &api);
 unsigned dts_group_aus(const ooa_api_v1 &api, const ooa_dts_info &dts);
@@ -16,7 +16,7 @@ std::optional<unsigned> dts_mix_lookahead(const ooa_api_v1 &api, const ooa_dts_i
 
 using DtsMovie = ooa::dts::Mp4File;
 using DtsTrack = ooa::dts::Mp4Track;
-DtsMovie dts_movie(const std::filesystem::path &path);
+DtsMovie dts_movie(const std::filesystem::path &path, ooa::dts::UhdTrackType type);
 void dts_tracks(const ooa_api_v1 &api, const std::filesystem::path &path, const DtsMovie &movie,
                 const std::vector<json::object> &other_tracks);
 const DtsTrack &dts_track(const DtsMovie &movie, std::optional<unsigned> stream);
@@ -37,6 +37,7 @@ struct DtsPanner {
 
 struct DtsOptions {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
+    std::optional<ooa_dts_ace_options> ace; // Profile 2 full-channel mix.
     bool start_at_xll{};
     DtsXllStart xll_start;
     std::optional<unsigned> exss_presentation;
@@ -71,7 +72,7 @@ struct DtsOptions {
     }
 };
 
-ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options);
+ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options, const DtsTrack *track = nullptr);
 json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate,
                        const DtsHdInput *hd = nullptr);
 json::object dts_playback_report(const ooa_render_result &result);
@@ -81,12 +82,13 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
                        const std::filesystem::path &wave, std::ostream &report);
 
 std::span<const uint8_t> read_dts_sample(std::istream &, const DtsTrack &, size_t packet, std::span<uint8_t>);
-void check_dts_sample(const ooa_api_v1 &, const DtsTrack &, size_t packet, const ooa_frame_info &, const ooa_dts_info &);
+void check_dts_sample(const ooa_api_v1 &, const DtsTrack &, const ooa_frame_info &, const ooa_dts_info &);
 
 struct DtsTrackProbe {
     uint32_t sample_rate{}, channels{};
     bool delayed{};
     ooa_dts_info dts{};
+    bool bound{};
 };
 
 // The reader owns each frame for the duration of the callback.

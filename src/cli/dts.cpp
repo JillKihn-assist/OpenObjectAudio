@@ -3,6 +3,7 @@
 #include <ooa/dts_seek.hpp>
 #ifdef OOA_CLI_DTS
 #include "dts_raw.hpp"
+#include "../dts/uhd_fields.hpp"
 #include <ooa/dts_uhd_directory.hpp>
 #endif
 #include <algorithm>
@@ -36,16 +37,31 @@ std::optional<unsigned> dts_mix_lookahead(const ooa_api_v1 &api, const ooa_dts_i
     return {};
 }
 
-bool is_dts_uhd(const fs::path &path) {
-    if (path.extension() == ".dtsuhd") return true;
-    if (!fs::is_regular_file(path)) return false;
+std::optional<ooa::dts::UhdTrackType> raw_dts_uhd(const fs::path &path) {
+    using enum ooa::dts::UhdTrackType;
+    if (!fs::is_regular_file(path)) return {};
     std::ifstream file(path, std::ios::binary);
     std::array<uint8_t, 4> head;
-    return file.read(reinterpret_cast<char *>(head.data()), head.size()) &&
-           head == std::array<uint8_t, 4>{0x40, 0x41, 0x1b, 0xf2};
+    if (!file.read(reinterpret_cast<char *>(head.data()), head.size()) ||
+        head != std::array<uint8_t, 4>{0x40, 0x41, 0x1b, 0xf2}) {
+        if (path.extension() == ".dtsuhd") return objects;
+        return {};
+    }
+#ifdef OOA_CLI_DTS
+    // The first sync FTOC declares a full-channel or general mix. Use
+    // the same length and CRC checks as the reader before selecting ACE.
+    std::array<uint8_t, 32 + 256 + 1024 + 4096> prefix;
+    std::ranges::copy(head, prefix.begin());
+    file.read(reinterpret_cast<char *>(prefix.data() + head.size()), prefix.size() - head.size());
+    const auto bytes = std::span(prefix).first(head.size() + file.gcount());
+    ooa::BitReader bits(bytes);
+    const auto ftoc = ooa::dts::read_ftoc(bytes, bits, {}, false);
+    if (ftoc.error.empty() && !ftoc.required && ftoc.mix == ooa::dts::UhdMix::full_channel) return ace;
+#endif
+    return objects;
 }
 
-DtsMovie dts_movie(const fs::path &path) {
+DtsMovie dts_movie(const fs::path &path, ooa::dts::UhdTrackType type) {
 #ifdef OOA_CLI_DTS
     if (!fs::is_regular_file(path)) return {};
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -54,8 +70,9 @@ DtsMovie dts_movie(const fs::path &path) {
     return ooa::dts::read_uhd_mp4(size, [&](uint64_t offset, std::span<uint8_t> bytes) {
         file.seekg(static_cast<std::streamoff>(offset));
         return bool(file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())));
-    });
+    }, type);
 #else
+    (void)type;
     (void)path;
     return {};
 #endif
@@ -127,6 +144,11 @@ void describe_uhd_presentations(json::object &row, const ooa_api_v1 &api, const 
     }
 }
 
+struct ProbeFailure : std::runtime_error {
+    ProbeFailure(const char *message, ooa_status code) : std::runtime_error(message), status(code) {}
+    ooa_status status;
+};
+
 #ifdef OOA_CLI_DTS
 struct UhdDirectoryOnly : std::runtime_error {
     UhdDirectoryOnly(const char *message, uint32_t mask) : std::runtime_error(message), selectable(mask) {}
@@ -183,15 +205,25 @@ void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &mov
                 row["time_base"] = json::array{1, it->timescale};
                 row["samples"] = it->samples.size();
                 row["fragmented"] = it->fragmented;
-                if (supports(api, OOA_CAP_DTS_UHD_OBJECTS) && !it->samples.empty()) {
+                const bool ace = summary.profile == 2;
+                const bool available = ace ? api.abi_minor >= 81 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE)
+                                           : supports(api, OOA_CAP_DTS_UHD_OBJECTS);
+                if (ace && !available)
+                    row["diagnostic"] = json::object{{"status", "unsupported"}, {"message", "ACE MP4 requires ABI 1.81 and native ACE"}};
+                if (available && !it->samples.empty()) {
                     auto probe_offset = it->samples.front().offset;
                     const auto diagnostic = [&](const std::runtime_error &error) {
                         row["diagnostic"] = json::object{{"byte", probe_offset}, {"message", error.what()}};
                     };
                     try {
                         dts_windows(*it, movie.movie_timescale);
-                        const auto probe = read_dts_scene(api, path, 1, &*it, {}, {}, nullptr, &probe_offset);
-                        describe_uhd_presentations(row, api, probe.dts, &it->entries.front());
+                        DtsOptions options;
+                        if (ace) options.ace.emplace();
+                        const auto probe = read_dts_scene(api, path, 1, &*it, options, {}, nullptr, &probe_offset);
+                        if (ace) {
+                            row["channels"] = probe.channels;
+                            row["scene_bound"] = probe.bound;
+                        } else describe_uhd_presentations(row, api, probe.dts, &it->entries.front());
                         row["codec_supported"] = true;
                         row["probe"] = probe.delayed ? "first_lossless_access_unit" : "first_access_unit";
 #ifdef OOA_CLI_DTS
@@ -202,8 +234,13 @@ void dts_tracks(const ooa_api_v1 &api, const fs::path &path, const DtsMovie &mov
                         row["uhd_selectable_mask"] = error.selectable;
                         describe_uhd_choices(row, it->entries.front(), error.selectable);
 #endif
+                    } catch (const ProbeFailure &error) {
+                        diagnostic(error);
+                        if (ace) row["diagnostic"].as_object()["status"] =
+                            error.status == OOA_UNSUPPORTED ? "unsupported" : "invalid_data";
                     } catch (const std::runtime_error &error) {
                         diagnostic(error);
+                        if (ace) row["diagnostic"].as_object()["status"] = "invalid_data";
                     }
                 }
             } else {
@@ -281,6 +318,11 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
         row["time_base"] = json::array{num, den};
         row["export_extent"] = "container_packet_intersections";
         if (options.exss_presentation) row["container_sample_rate"] = media.container_sample_rate();
+    }
+    if (options.ace) {
+        row["decoder"] = "native_ace_v1";
+        row["ace_prediction"] = options.ace->prediction == OOA_DTS_ACE_UNARY21 ? "unary21" : "uniform11";
+        if (track) row["uhd_channel_mask"] = track->entries.front().channel_mask;
     }
     if (options.xll_start.units) {
         row["xll_preroll_aus"] = options.xll_start.units;
@@ -450,6 +492,28 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
                      {"signal_ids", std::move(scene.at("signal_ids"))},
                      {"elements", std::move(elements)},
                      {"updates", std::move(scene.at("updates"))}};
+    if (dts.profile == OOA_DTS_UHD_ACE) {
+        auto ace = sized<ooa_dts_ace_info>();
+        require(api.dts_ace_frame_info(frame, &ace), "dts_ace_frame_info");
+        constexpr std::array bindings{"unique", "partial", "external"};
+        row["ace_binding"] = bindings.at(ace.binding);
+        row["ace_lookahead_samples"] = ace.lookahead_samples;
+        row["sync"] = bool(ace.sync_frame);
+        json::array coded, declared;
+        for (uint32_t i = 0; i < ace.channel_count; ++i) {
+            declared.push_back(speaker(ace.declared[i]));
+            coded.push_back(ace.coded_known_mask & (1u << i) ? json::value(speaker_name(ace.coded_roles[i]))
+                                                            : json::value(nullptr));
+        }
+        row["ace_coded_roles"] = std::move(coded);
+        row["ace_declared_speakers"] = std::move(declared);
+        if (dts.written_size >= offsetof(ooa_dts_info, uhd_static_metadata) + sizeof(dts.uhd_static_metadata))
+            row["uhd_static_metadata"] = uhd_rows(dts.uhd_static_metadata, uhd_static_metadata);
+        if (api.abi_minor >= 66)
+            row["ace_object_gain"] = info.output_gains.count
+                ? static_cast<const ooa_output_gain *>(info.output_gains.data)->gain : 1.;
+        return row;
+    }
     if (dts.profile == OOA_DTS_UHD_XLL) {
         describe_uhd_presentations(row, api, dts);
         if (has_uhd_pbr(dts)) {
@@ -543,9 +607,8 @@ std::span<const uint8_t> read_dts_sample(std::istream &file, const DtsTrack &tra
     return buffer.first(sample.size);
 }
 
-void check_dts_sample(const ooa_api_v1 &api, const DtsTrack &track, size_t packet,
-                      const ooa_frame_info &frame, const ooa_dts_info &dts) {
-    const auto &entry = track.entries.front();
+static bool matches_xll(const ooa_api_v1 &api, const ooa::dts::UhdConfig &entry,
+                        const ooa_frame_info &frame, const ooa_dts_info &dts) {
     // Annex B.2.2 counts all XLL waveforms, including nonselectable
     // presentations. Derived bed and AmbiX planes belong only to the scene.
     // Before ABI 1.28 the single supported presentation exposed every waveform.
@@ -561,15 +624,24 @@ void check_dts_sample(const ooa_api_v1 &api, const DtsTrack &track, size_t packe
     // The physical sample and clock are known throughout PBR acquisition.
     // Only a decoded XLL frame can confirm the waveform count.
     const bool waiting = has_uhd_pbr(dts) && dts.uhd_pbr.muted;
-    const auto count = entry.frame_ticks * (entry.sample_rate / entry.clock_rate);
-    if (!matches || frame.sample_rate != entry.sample_rate || presentations != entry.presentations ||
-        (!waiting && waveforms != entry.waveforms) || dts.access_unit_bytes != track.samples[packet].size ||
-        frame.sample_count != count || frame.start_sample != static_cast<int64_t>(packet) * count)
-        throw std::runtime_error("DTS-UHD access unit disagrees with udts at byte " +
-                                 std::to_string(track.samples[packet].offset));
+    return matches && presentations == entry.presentations && (waiting || waveforms == entry.waveforms);
 }
 
-ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options) {
+void check_dts_sample(const ooa_api_v1 &api, const DtsTrack &track,
+                      const ooa_frame_info &frame, const ooa_dts_info &dts) {
+    const auto &entry = track.entries.front();
+    const auto &sample = track.samples.at(frame.access_unit);
+    const auto count = entry.frame_ticks * (entry.sample_rate / entry.clock_rate);
+    // ACE has one presentation. The reader verifies the exact Table B-5
+    // mask on every sync AU, including layouts with ambiguous headers.
+    const bool matches = entry.profile == 2 ? dts.profile == OOA_DTS_UHD_ACE && frame.signal_count == entry.waveforms
+                                            : matches_xll(api, entry, frame, dts);
+    if (!matches || frame.sample_rate != entry.sample_rate || dts.access_unit_bytes != sample.size ||
+        frame.sample_count != count || frame.start_sample != static_cast<int64_t>(frame.access_unit) * count)
+        throw std::runtime_error("DTS-UHD access unit disagrees with udts at byte " + std::to_string(sample.offset));
+}
+
+ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options, const DtsTrack *track) {
     auto config = sized<ooa_dts_config>();
     if (options.hd) {
         config.presentation = options.hd->presentation;
@@ -593,6 +665,14 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
                 }
             }
         }
+    } else if (options.ace) {
+        config.presentation = OOA_DTS_NATIVE_ACE_V1;
+        config.ace = *options.ace;
+        config.required_flags = options.bed_order;
+        if (track) {
+            config.required_flags |= OOA_DTS_ACE_CHANNEL_MASK;
+            config.ace_channel_mask = track->entries.front().channel_mask;
+        }
     } else {
         config = ooa::dts_uhd_config(options.object_ids, options.source_index, options.scale,
                                      options.uhd_presentation, options.new_points, options.bed_order, options.adjustments);
@@ -607,7 +687,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
     std::ifstream file;
     if (!hd) file.open(path, std::ios::binary);
     if (!hd && !file) throw std::runtime_error("cannot open DTS input: " + path.string());
-    auto config = dts_reader_config(api, options);
+    auto config = dts_reader_config(api, options, track);
     const bool standalone_xll = config.presentation == OOA_DTS_NATIVE_XLL_V1;
     config.epoch = epoch;
     const auto &start = options.xll_start;
@@ -626,8 +706,11 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
     std::optional<uint64_t> first_lossless;
     std::span<const uint8_t> remaining;
     for (;;) {
-        const auto *sample = track && packet < track->samples.size() ? &track->samples[packet] : nullptr;
-        if (probe_offset) *probe_offset = sample ? sample->offset : source_end;
+        // Probing ACE drains just the first AU, so a malformed second
+        // packet cannot change the result of first-sample discovery.
+        const bool probe_drain = options.ace && !consume && packet == 1;
+        const auto *sample = track && !probe_drain && packet < track->samples.size() ? &track->samples[packet] : nullptr;
+        if (probe_offset && !probe_drain) *probe_offset = sample ? sample->offset : source_end;
         if (hd) {
             // The catalogue already selected the first AU. Later AUs can
             // complete the delayed XLL frame, even within the same packet.
@@ -691,7 +774,8 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
                             throw UhdDirectoryOnly(d.message, *mask);
                     }
 #endif
-                    throw std::runtime_error(d.message);
+                    if (probe_offset && d.byte_known) *probe_offset = d.source_byte_offset;
+                    throw ProbeFailure(d.message, status);
                 }
                 auto row = diagnostic(d);
                 row["operation"] = finish ? "dts_finish" : "dts_push";
@@ -702,8 +786,11 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         remaining = remaining.subspan(used);
         elementary += used;
         if (!finish && (sample || hd)) source_end = (sample ? sample->offset : hd->source_offset()) + used;
+        // The input cursor advances on acceptance. ACE delivers AU i
+        // while accepting i+1, or during the final drain.
+        if (sample) ++packet;
         if (status == OOA_NEED_INPUT) {
-            if (!consume && !hd) throw std::runtime_error("DTS probe needs more than one access unit");
+            if (!consume && !hd && !options.ace) throw std::runtime_error("DTS probe needs more than one access unit");
             continue;
         }
         std::unique_ptr<ooa_frame, decltype(api.frame_release)> frame(raw, api.frame_release);
@@ -712,10 +799,10 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
         info.access_unit += primed;
         auto dts = sized<ooa_dts_info>();
         require(api.dts_frame_info(frame.get(), &dts), "dts_frame_info");
-        if (sample) {
-            check_dts_sample(api, *track, packet, info, dts);
+        if (track) {
+            check_dts_sample(api, *track, info, dts);
+            sample = &track->samples[info.access_unit];
             info.source_byte_offset = sample->offset;
-            ++packet;
         }
         const auto aus = dts_group_aus(api, dts);
         DtsHdInput::Origin first{};
@@ -743,7 +830,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             dts.uhd_objects = {};
             dts.uhd_static_metadata = {};
             if (!hd || options.hd->kind != DtsHdKind::objects)
-                return {info.sample_rate, info.signal_count, info.access_unit != 0, dts};
+                return {info.sample_rate, info.signal_count, info.access_unit != 0, dts, bool(info.scene_bound)};
             // A stream switch during warmup can replace the first ExSS layout.
             // HD object scenes bind the bed first, including four unfolded
             // heights when present. The catalogue counts the compatibility mix.

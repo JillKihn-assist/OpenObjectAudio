@@ -510,16 +510,31 @@ class DtsMp4Tests(unittest.TestCase):
                 self.source.write_bytes(data)
                 self.check_frames(t, offsets, 1)
 
-    def test_profile_two_reports_signalling_without_claiming_object_decode(self):
-        # A Profile 2 stereo sample entry. Payload decoding is out of scope.
+    def test_profile_two_signalling_rejects_inconsistent_samples(self):
+        # The Profile 2 sample entry declares 1024 ticks, the actual
+        # Profile 3 track has 512-tick samples.
         entry = replace(track(self.smooth), udts=bytes.fromhex("0100000000068000"))
         data, _ = mp4(entry)
         self.source.write_bytes(data.replace(b"dtsy", b"dtsx", 1))
         row, = self.invoke("tracks", self.source)
         self.assertEqual((row["decoder_profile"], row["sample_rate"], row["waveforms"]), (2, 48000, 2))
         self.assertFalse(row["codec_supported"])
-        self.assertEqual(row["diagnostic"]["status"], "unsupported")
+        self.assertEqual(row["diagnostic"]["status"], "invalid_data")
+        self.assertEqual(row["diagnostic"]["message"], "DTS-UHD sample duration disagrees with udts")
         self.invoke("inspect", self.source, reject=True)
+
+    def test_common_options_preserve_mixed_profile_selection(self):
+        caps, = self.invoke("capabilities")
+        if not caps.get("dts_native_ace_channel_mask"):
+            self.skipTest("requires Profile 2 file support")
+        from dts_ace_mp4 import pair, track as ace_track
+        self.source.write_bytes(mp4(ace_track(pair(), 6), track(self.smooth))[0])
+        # Shared playback options alone must never silently pick the XLL track.
+        self.invoke("render", self.source, "--target", "2.0", "--dts-drc", "low", "-o", self.wav, reject=True)
+        self.assertFalse(self.wav.exists())
+        ace = self.render(self.source, "--stream", "0", "--dts-drc", "low", target="2.0")
+        self.assertEqual(ace, self.render(self.source, "--dts-native-ace", "--dts-drc", "low", target="2.0"))
+        self.assertEqual(self.render(self.source, "--dts-uhd"), self.render(self.smooth))
 
     def test_catalogue_probes_first_payload(self):
         data, offsets = mp4(track(self.smooth))
