@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Iterable
 
-from . import F64, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, Speaker, sized, unsigned
+from . import F64, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
 from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update
 
@@ -17,8 +17,10 @@ _MPEGH_FD_OBJECTS = 4
 _MPEGH_FD_SPREAD = 8
 _MPEGH_FD_MAE = 16
 _MPEGH_FD_HOA = 32
+_MPEGH_FD_MAE_POSITION = 64
+_MPEGH_FD_MAE_DOWNMIX = 128
 _NONE = 0xffffffff
-_SET_ON, _SET_MEMBER, _SET_GAIN = 1, 2, 4
+_SET_ON, _SET_MEMBER, _SET_GAIN, _SET_POSITION = 1, 2, 4, 8
 _FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
 _OBJECT_ID_BASE = 0x100  # Bed signal IDs are CICP speaker indices plus one.
 _LABELS = {"front_left": "L", "front_right": "R", "centre": "C", "lfe": "LFE",
@@ -41,7 +43,16 @@ _ANGLES = {
 
 
 class Config(C.Structure):
-    _fields_ = CONFIG_FIELDS + [("raw_config", C.POINTER(C.c_ubyte)), ("raw_config_bytes", U32)]
+    _fields_ = CONFIG_FIELDS + [("raw_config", C.POINTER(C.c_ubyte)), ("raw_config_bytes", U32),
+                               ("reserved_after_config", U32), ("downmix_id", U32)]
+
+
+class Offset(C.Structure):
+    _fields_ = [("azimuth", C.c_float), ("elevation", C.c_float), ("distance_factor", C.c_float)]
+
+
+class PositionInfo(C.Structure):
+    _fields_ = [("allow_position", U32), ("current", Offset), ("minimum", Offset), ("maximum", Offset)]
 
 
 class Control(C.Structure):
@@ -51,7 +62,7 @@ class Control(C.Structure):
 
 class Selection(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("preset_id", U32),
-                ("control_count", U32), ("controls", C.POINTER(Control))]
+                ("control_count", U32), ("controls", C.POINTER(Control)), ("positions", C.POINTER(Offset))]
 
 
 class Group(C.Structure):
@@ -62,7 +73,8 @@ class Group(C.Structure):
 
 class Interaction(C.Structure):
     _fields_ = OUT_HEADER + [("scene_id", U32), ("preset_id", U32), ("group_count", U32), ("preset_count", U32),
-                            ("groups", C.POINTER(Group)), ("preset_ids", C.POINTER(U32))]
+                            ("groups", C.POINTER(Group)), ("preset_ids", C.POINTER(U32)),
+                            ("downmix_id", U32), ("positions", C.POINTER(PositionInfo))]
 
 
 class ObjectPoint(C.Structure):
@@ -91,7 +103,9 @@ class Block(C.Structure):
 class MpeghControl:
     """Override one group or switch by ID. Only switches accept a member group ID.
 
-    Each supplied gain is absolute in dB. Omitted fields retain the preset or group default.
+    Gain is absolute in dB. Position replaces the preset offset with (azimuth
+    degrees, elevation degrees, distance factor). Omitted fields retain the
+    preset or group default.
     """
 
     id: int
@@ -99,6 +113,7 @@ class MpeghControl:
     on: bool | None = None
     member: int | None = None
     gain_db: float | None = None
+    position: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -107,6 +122,8 @@ class MpeghGroup:
 
     A switch keeps its selected member while muted. Gain limits apply to user
     controls when allow_gain is true. The lower limit may be negative infinity.
+    With positions enabled, position and its limits use the same units as
+    MpeghControl.position. Otherwise all three tuples are None.
     """
 
     id: int
@@ -120,6 +137,10 @@ class MpeghGroup:
     gain_db: float
     min_gain_db: float
     max_gain_db: float
+    allow_position: bool = False
+    position: tuple[float, float, float] | None = None
+    min_position: tuple[float, float, float] | None = None
+    max_position: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +151,7 @@ class MpeghInteraction:
     preset_id: int | None
     groups: tuple[MpeghGroup, ...]
     preset_ids: tuple[int, ...]
+    downmix_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -169,7 +191,7 @@ class MpeghObjectUpdate:
 
 @dataclass(frozen=True)
 class MpeghBlock:
-    """One outer AU with trimmed PCM and the original object updates, even after a full trim.
+    """One outer AU with trimmed PCM and effective object updates, even after a full trim.
 
     cicp_speakers and speakers identify the leading bed channels by CICP index and name.
     cicp_layout is zero for an explicit speaker list or an object-only AU. Object
@@ -239,7 +261,7 @@ class MpeghBlock:
     def scene(self) -> SceneFrame | None:
         """Copy the retained bed, objects or sound field to an OOA scene. Fully trimmed AUs have no scene.
 
-        OOA interpolates speaker gains between unit-distance polar endpoints. The original
+        OOA interpolates speaker gains between unit-distance polar endpoints. The effective
         radius remains available in object_updates. OAM gain stays in the updates.
         """
         if not self.frames:
@@ -266,7 +288,15 @@ def _boolean(name: str, value: bool) -> bool:
     return value
 
 
-def _control(value: MpeghControl) -> Control:
+def _float32(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(f"{name} must be a real number")
+    if not -_FLOAT32_MAX <= value <= _FLOAT32_MAX:
+        raise ValueError(f"{name} must be a finite float32")
+    return float(value)
+
+
+def _control(value: MpeghControl) -> tuple[Control, Offset | None]:
     if not isinstance(value, MpeghControl):
         raise TypeError("controls requires ooa.mpegh.MpeghControl entries")
     row = Control(unsigned("id", value.id, 32), _boolean("switch_group", value.switch_group))
@@ -277,24 +307,34 @@ def _control(value: MpeghControl) -> Control:
         row.fields |= _SET_MEMBER
         row.member = unsigned("member", value.member, 32)
     if value.gain_db is not None:
-        if isinstance(value.gain_db, bool) or not isinstance(value.gain_db, Real):
-            raise TypeError("gain_db must be a real number")
-        if not -_FLOAT32_MAX <= value.gain_db <= _FLOAT32_MAX:
-            raise ValueError("gain_db must be a finite float32")
         row.fields |= _SET_GAIN
-        row.gain_db = value.gain_db
-    return row
+        row.gain_db = _float32("gain_db", value.gain_db)
+    if value.position is None:
+        return row, None
+    if not isinstance(value.position, tuple):
+        raise TypeError("position must be a tuple")
+    if len(value.position) != 3:
+        raise ValueError("position requires azimuth, elevation and distance factor")
+    row.fields |= _SET_POSITION
+    return row, Offset(*(_float32(f"position[{i}]", v) for i, v in enumerate(value.position)))
 
 
 def _optional_id(value: int) -> int | None:
     return None if value == _NONE else value
 
 
-def _group(g: Group) -> MpeghGroup:
+def _offset(p: Offset) -> tuple[float, float, float]:
+    return p.azimuth, p.elevation, p.distance_factor
+
+
+def _group(g: Group, p: PositionInfo | None) -> MpeghGroup:
     indices = tuple(i for i in range(g.signal_mask.bit_length()) if g.signal_mask & (1 << i))
-    return MpeghGroup(g.id, _optional_id(g.switch_id), indices, bool(g.on), bool(g.selected),
-                      bool(g.allow_on_off), bool(g.allow_member), bool(g.allow_gain),
-                      g.gain_db, g.min_gain_db, g.max_gain_db)
+    fields = (g.id, _optional_id(g.switch_id), indices, bool(g.on), bool(g.selected),
+              bool(g.allow_on_off), bool(g.allow_member), bool(g.allow_gain),
+              g.gain_db, g.min_gain_db, g.max_gain_db)
+    if p is None:
+        return MpeghGroup(*fields)
+    return MpeghGroup(*fields, bool(p.allow_position), _offset(p.current), _offset(p.minimum), _offset(p.maximum))
 
 
 def _point(p: ObjectPoint, extent: ExtentStruct | None) -> MpeghObjectPoint:
@@ -342,15 +382,18 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     or objects stream must carry a complete scene before the first AU.
     The initial selection uses the lowest preset ID, or the group defaults
     if the scene has no presets. Reset keeps the selection in raw access unit
-    mode and clears the scene in MHAS mode.
+    mode and clears the scene in MHAS mode. Add positions=True for MAE offsets
+    on objects. A downmix_id selects matching preset conditions or falls back
+    to the base conditions. The decoded signals keep their original layout.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  raw_config: bytes | bytearray | memoryview | None = None,
                  bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
-                 mae: bool = False):
+                 mae: bool = False, positions: bool = False, downmix_id: int | None = None):
         config = config_for(Config, input_mode, epoch)
-        for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa), ("mae", mae)):
+        for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa),
+                            ("mae", mae), ("positions", positions)):
             _boolean(name, value)
         if bed + objects + hoa > 1:
             raise ValueError("bed, objects and hoa are mutually exclusive")
@@ -358,6 +401,12 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             raise ValueError("spread requires objects=True")
         if mae and not (bed or objects):
             raise ValueError("mae requires bed=True or objects=True")
+        if positions and not (mae and objects):
+            raise ValueError("positions requires mae=True and objects=True")
+        if downmix_id is not None:
+            config.downmix_id = unsigned("downmix_id", downmix_id, 7)
+            if not mae:
+                raise ValueError("downmix_id requires mae=True")
         feature = "mpegh_fd"
         if hoa:
             config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
@@ -370,6 +419,12 @@ class MpeghReader(_PcmReader[MpeghBlock]):
         if mae:
             config.required_flags |= _MPEGH_FD_MAE
             feature = "mpegh_fd_mae"
+        if positions:
+            library.require("mpegh_fd_mae_position")
+            config.required_flags |= _MPEGH_FD_MAE_POSITION
+        if downmix_id is not None:
+            library.require("mpegh_fd_mae_downmix")
+            config.required_flags |= _MPEGH_FD_MAE_DOWNMIX
         if raw_config is not None:
             data = buffer_for(raw_config)
             config.raw_config, config.raw_config_bytes = data, len(data)
@@ -383,9 +438,15 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             return None
         if status != OK:
             self._fail("mpegh_interaction", status)
-        groups = tuple(_group(g) for g in info.groups[:info.group_count])
+        positions = downmix_id = None
+        if info.written_size >= Interaction.downmix_id.offset + Interaction.downmix_id.size:
+            downmix_id = _optional_id(info.downmix_id)
+        if info.written_size >= Interaction.positions.offset + Interaction.positions.size:
+            positions = info.positions
+        groups = tuple(_group(g, positions[i] if positions else None)
+                       for i, g in enumerate(info.groups[:info.group_count]))
         return MpeghInteraction(_optional_id(info.scene_id), _optional_id(info.preset_id),
-                                groups, tuple(info.preset_ids[:info.preset_count]))
+                                groups, tuple(info.preset_ids[:info.preset_count]), downmix_id)
 
     def select(self, *, preset_id: int | None = None, controls: Iterable[MpeghControl] = ()) -> None:
         """Atomically replace the selection for the next AU. Apply controls to the
@@ -399,7 +460,12 @@ class MpeghReader(_PcmReader[MpeghBlock]):
         rows = tuple(_control(item) for item in controls)
         if rows:
             selection.control_count = unsigned("control_count", len(rows), 32)
-            selection.controls = (Control * len(rows))(*rows)
+            entries, offsets = zip(*rows)
+            selection.controls = (Control * len(rows))(*entries)
+            if any(offset is not None for offset in offsets):
+                if self.library.abi < (1, 78):
+                    raise CapabilityError("mpegh_fd_mae_position")
+                selection.positions = (Offset * len(rows))(*(p or Offset() for p in offsets))
         status = self.library.call("mpegh_select", self._live(), C.byref(selection))
         if status != OK:
             self._fail("mpegh_select", status)

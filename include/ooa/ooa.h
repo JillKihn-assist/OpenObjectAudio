@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 77u
+#define OOA_ABI_MINOR 78u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -243,7 +243,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_AJOC_RATES, OOA_CAP_MPEGH_FD_SEPARATE, OOA_CAP_MPEGH_FD_BED,
        OOA_CAP_MPEGH_FD_OBJECTS, OOA_CAP_AC4_AJOC_ADAPTIVE, OOA_CAP_AC4_AJOC_ADAPTIVE_CORE,
        OOA_CAP_MPEGH_FD_SPREAD, OOA_CAP_AC4_DIRECT_QMF,
-       OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS, OOA_CAP_MPEGH_FD_MAE };
+       OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS, OOA_CAP_MPEGH_FD_MAE,
+       OOA_CAP_MPEGH_FD_MAE_POSITION, OOA_CAP_MPEGH_FD_MAE_DOWNMIX };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1810,13 +1811,19 @@ typedef struct {
    element lengths when signalled in the stream. Query this separately
    with OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS and zero flags. */
 enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8u,
-       OOA_MPEGH_FD_MAE = 16u, OOA_MPEGH_FD_HOA = 32u };
+       OOA_MPEGH_FD_MAE = 16u, OOA_MPEGH_FD_HOA = 32u,
+       /* ABI 1.78. Both options require MAE. Query the corresponding
+          OOA_CAP_MPEGH_FD_MAE_* feature with zero flags. POSITION
+          also requires OBJECTS. DOWNMIX selects preset conditions only. */
+       OOA_MPEGH_FD_MAE_POSITION = 64u, OOA_MPEGH_FD_MAE_DOWNMIX = 128u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
     uint64_t epoch;
     const uint8_t* raw_config;
     uint32_t raw_config_bytes;
+    /* ABI 1.78. Supply downmix_id (0..127) with MAE_DOWNMIX. */
+    uint32_t reserved_after_config, downmix_id;
 } ooa_mpegh_config;
 /* ABI 1.71. Angles in degrees, positive left/up. Radius and gain are
    linear. A zero-spread point uses the direction and gain for playback. */
@@ -1875,7 +1882,16 @@ typedef struct {
    PCM includes the selected group gains. Apply the independent OAM
    endpoint gains at rendering time. */
 #define OOA_MPEGH_NONE UINT32_MAX
-enum { OOA_MPEGH_SET_ON = 1u, OOA_MPEGH_SET_MEMBER = 2u, OOA_MPEGH_SET_GAIN = 4u };
+enum { OOA_MPEGH_SET_ON = 1u, OOA_MPEGH_SET_MEMBER = 2u, OOA_MPEGH_SET_GAIN = 4u,
+       OOA_MPEGH_SET_POSITION = 8u };
+/* ABI 1.78. Absolute offsets relative to each object's OAM coordinates.
+   Degrees positive left/up. The distance factor multiplies the radius.
+   The unit-distance loudspeaker projection consumes the angles. */
+typedef struct { float azimuth, elevation, distance_factor; } ooa_mpegh_offset;
+typedef struct {
+    uint32_t allow_position;
+    ooa_mpegh_offset current, minimum, maximum;
+} ooa_mpegh_position_info;
 /* Address a group or a switch by ID. Only switches accept SET_MEMBER.
    For a switch member use switch_group=1 and the switch ID. Supply at
    most one record per target. Gain is absolute, in dB. */
@@ -1886,6 +1902,9 @@ typedef struct {
 typedef struct {
     uint32_t struct_size, required_flags, preset_id, control_count;
     const ooa_mpegh_control* controls;
+    /* ABI 1.78. When any control has SET_POSITION, supply one entry
+       per control. Only entries with the flag are read. */
+    const ooa_mpegh_offset* positions;
 } ooa_mpegh_selection;
 /* signal_mask bit i selects PCM slot i. switch_id is OOA_MPEGH_NONE
    for independent groups. selected retains the member even when muted.
@@ -1901,6 +1920,11 @@ typedef struct {
     uint32_t scene_id, preset_id, group_count, preset_count;
     const ooa_mpegh_group* groups;
     const uint32_t* preset_ids;
+    /* ABI 1.78. Provide capacity through downmix_id with MAE_DOWNMIX,
+       through positions with MAE_POSITION. Otherwise OOA_MPEGH_NONE
+       and NULL respectively. positions[i] describes groups[i]. */
+    uint32_t downmix_id;
+    const ooa_mpegh_position_info* positions;
 } ooa_mpegh_interaction;
 
 /* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.

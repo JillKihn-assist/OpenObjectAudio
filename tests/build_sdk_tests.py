@@ -703,7 +703,8 @@ directory.mkdir()
                  component("oar", "OOA_OAR_PREFIX")]
         mpegh = ("mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;"
                  "mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects;mpegh_fd_spread;"
-                 "mpegh_fd_hoa;mpegh_fd_element_lengths;mpegh_fd_mae")
+                 "mpegh_fd_hoa;mpegh_fd_element_lengths;mpegh_fd_mae;"
+                 "mpegh_fd_mae_position;mpegh_fd_mae_downmix")
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
                              f"decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;{mpegh}"),
@@ -1318,6 +1319,9 @@ class PackageTests(unittest.TestCase):
         fields = [*spread, "mpegh_fd_hoa", "mpegh_fd_element_lengths"]
         abi77 = {"major": 1, "minor": 77}
         interactive = [*fields, "mpegh_fd_mae"]
+        abi78 = {"major": 1, "minor": 78}
+        spatial = [*interactive, "mpegh_fd_mae_position", "mpegh_fd_mae_downmix"]
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi78, "features": spatial})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi77, "features": interactive})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi76, "features": fields})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi74, "features": spread})
@@ -1336,6 +1340,8 @@ class PackageTests(unittest.TestCase):
                         {"abi": abi70, "features": objects}, {"abi": abi71, "features": bed},
                         {"abi": abi71, "features": ["mpegh_fd_objects"]},
                         {"abi": abi74, "features": objects}, {"abi": abi71, "features": spread},
+                        {"abi": abi77, "features": spatial}, {"abi": abi78, "features": spatial[:-1]},
+                        {"abi": abi78, "features": [*interactive, "mpegh_fd_mae_downmix"]},
                         {"abi": abi76, "features": interactive}, {"abi": abi77, "features": fields},
                         {"abi": abi74, "features": fields}, {"abi": abi76, "features": fields[:-1]},
                         {"abi": abi76, "features": [*spread, "mpegh_fd_element_lengths"]},
@@ -1750,6 +1756,8 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["mpegh_fd_hoa"])
         self.assertFalse(local["features"]["mpegh_fd_element_lengths"])
         self.assertFalse(local["features"]["mpegh_fd_mae"])
+        self.assertFalse(local["features"]["mpegh_fd_mae_position"])
+        self.assertFalse(local["features"]["mpegh_fd_mae_downmix"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive_core"])
         self.assertFalse(local["features"]["ac4_direct_qmf"])

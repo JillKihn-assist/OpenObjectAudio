@@ -157,6 +157,8 @@ if(BUILD_TESTING)
     ooa_pcm_host_test(ac4 ooa_ac4_asf)
     ooa_pcm_host_test(mpegh ooa_mpegh_fd)
     if(TARGET ooa_mpegh_fd)
+        add_test(NAME ooa.mpegh_mae_position_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_mae_position.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_mae_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_mae.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_hoa_python COMMAND "${Python3_EXECUTABLE}" -B

@@ -26,7 +26,7 @@ class Availability(unittest.TestCase):
                                ('mpegh_fd_kbd', 66), ('mpegh_fd_tns', 66),
                                ('mpegh_fd_separate', 69), ('mpegh_fd_bed', 70), ('mpegh_fd_objects', 71),
                                ('mpegh_fd_spread', 74), ('mpegh_fd_hoa', 76), ('mpegh_fd_element_lengths', 76),
-                               ('mpegh_fd_mae', 77)):
+                               ('mpegh_fd_mae', 77), ('mpegh_fd_mae_position', 78), ('mpegh_fd_mae_downmix', 78)):
             if minor >= 71 and feature not in ooa.FEATURES:  # Older installed Python package.
                 continue
             enabled = not args.disabled and library.abi >= (1, minor)

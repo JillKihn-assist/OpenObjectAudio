@@ -313,14 +313,16 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(mpegh_interaction), OOA_FIELD_END(mpegh_select))
 OOA_LAYOUT(ooa_mpegh_selection,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(preset_id),
-    OOA_FIELD_END(control_count), OOA_FIELD_END(controls))
+    OOA_FIELD_END(control_count), OOA_FIELD_END(controls), OOA_FIELD_END(positions))
 OOA_LAYOUT(ooa_mpegh_interaction,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(scene_id), OOA_FIELD_END(preset_id), OOA_FIELD_END(group_count),
-    OOA_FIELD_END(preset_count), OOA_FIELD_END(groups), OOA_FIELD_END(preset_ids))
+    OOA_FIELD_END(preset_count), OOA_FIELD_END(groups), OOA_FIELD_END(preset_ids),
+    OOA_FIELD_END(downmix_id), OOA_FIELD_END(positions))
 OOA_LAYOUT(ooa_mpegh_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(epoch),
-    OOA_FIELD_END(raw_config), OOA_FIELD_END(raw_config_bytes))
+    OOA_FIELD_END(raw_config), OOA_FIELD_END(raw_config_bytes), OOA_FIELD_END(reserved_after_config),
+    OOA_FIELD_END(downmix_id))
 OOA_LAYOUT(ooa_mpegh_block,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(epoch), OOA_FIELD_END(access_unit), OOA_FIELD_END(source_byte_offset),

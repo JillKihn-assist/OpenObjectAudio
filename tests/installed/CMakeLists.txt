@@ -136,6 +136,10 @@ function(ooa_installed_pcm_host format enabled)
 endfunction()
 if(DEFINED OOA_EXPECT_MPEGH_FD)
     ooa_installed_pcm_host(mpegh "${OOA_EXPECT_MPEGH_FD}")
+    if("mpegh_fd_mae_position" IN_LIST OOA_EXPECTED_FEATURES AND "mpegh_fd_mae_downmix" IN_LIST OOA_EXPECTED_FEATURES)
+        add_test(NAME ooa.installed_mpegh_mae_position COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_mae_position.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+    endif()
     if("mpegh_fd_mae" IN_LIST OOA_EXPECTED_FEATURES)
         add_test(NAME ooa.installed_mpegh_mae COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_mae.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")

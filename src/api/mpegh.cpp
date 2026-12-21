@@ -8,10 +8,12 @@
 struct ooa_mpegh_reader {
     ooa_diagnostic diagnostic{};
 #ifdef OOA_HAVE_MPEGH_FD
-    ooa_mpegh_reader(ooa::mpegh::FdDecoder::Mode mode, bool mae) : decoder(mode, mae) {}
+    ooa_mpegh_reader(ooa::mpegh::FdDecoder::Mode mode, std::optional<ooa::mpegh::InteractionOptions> mae)
+        : decoder(mode, mae) {}
     ooa::mpegh::FdDecoder decoder;
     std::vector<uint32_t> roles;
     std::vector<ooa_mpegh_group> groups;
+    std::vector<ooa_mpegh_position_info> positions;
     std::vector<uint32_t> preset_ids;
     std::vector<ooa_mpegh_object_update> updates;
     std::vector<ooa_mpegh_object_spread> spreads;
@@ -169,9 +171,18 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     constexpr uint32_t spread_flags = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD;
     if (c.required_flags == OOA_MPEGH_FD_SPREAD) return OOA_INVALID_ARGUMENT;
     const bool mae = c.required_flags & OOA_MPEGH_FD_MAE;
-    const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE};
+    const bool positions = c.required_flags & OOA_MPEGH_FD_MAE_POSITION;
+    const bool downmix = c.required_flags & OOA_MPEGH_FD_MAE_DOWNMIX;
+    const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_MAE_POSITION |
+                                                    OOA_MPEGH_FD_MAE_DOWNMIX};
     if (flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS && flags != spread_flags &&
         (mae || (flags && flags != OOA_MPEGH_FD_HOA))) return OOA_UNSUPPORTED;
+    if ((positions || downmix) && !mae) return OOA_UNSUPPORTED;
+    if (positions && !(flags & OOA_MPEGH_FD_OBJECTS)) return OOA_UNSUPPORTED;
+    if (downmix) {
+        if (c.struct_size < OOA_END_FIELD(ooa_mpegh_config, downmix_id)) return OOA_ABI_MISMATCH;
+        if (c.downmix_id > 127) return OOA_INVALID_ARGUMENT;
+    }
     if (c.input_mode == OOA_ACCESS_UNIT) {
         if (c.struct_size < OOA_END_FIELD(ooa_mpegh_config, raw_config_bytes)) return OOA_ABI_MISMATCH;
         if (!c.raw_config || !c.raw_config_bytes) return OOA_INVALID_ARGUMENT;
@@ -186,7 +197,12 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
                         : flags == spread_flags ? Mode::spread
                         : flags == OOA_MPEGH_FD_OBJECTS ? Mode::objects
                         : flags == OOA_MPEGH_FD_BED ? Mode::bed : Mode::stereo;
-        auto reader = std::make_unique<ooa_mpegh_reader>(mode, mae);
+        std::optional<mpegh::InteractionOptions> options;
+        if (mae) {
+            options.emplace().positions = positions;
+            if (downmix) options->downmix_id = c.downmix_id;
+        }
+        auto reader = std::make_unique<ooa_mpegh_reader>(mode, options);
         reader->epoch = c.epoch;
         reader->raw = c.input_mode == OOA_ACCESS_UNIT;
         if (reader->raw) {
@@ -261,7 +277,11 @@ ooa_status OOA_CALL mpegh_interaction(ooa_mpegh_reader* reader, ooa_mpegh_intera
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     if (out->struct_size < OOA_END_FIELD(ooa_mpegh_interaction, preset_ids)) return OOA_ABI_MISMATCH;
 #ifdef OOA_HAVE_MPEGH_FD
-    if (!reader->decoder.interactive()) return OOA_INVALID_STATE;
+    const auto& options = reader->decoder.interaction_options();
+    if (!options) return OOA_INVALID_STATE;
+    if ((options->positions && out->struct_size < OOA_END_FIELD(ooa_mpegh_interaction, positions)) ||
+        (options->downmix_id && out->struct_size < OOA_END_FIELD(ooa_mpegh_interaction, downmix_id)))
+        return OOA_ABI_MISMATCH;
     if (reader->diagnostic.status != OOA_OK) return reader->diagnostic.status;
     const auto* interaction = reader->decoder.interaction();
     if (!interaction) return OOA_NEED_INPUT;
@@ -269,6 +289,7 @@ ooa_status OOA_CALL mpegh_interaction(ooa_mpegh_reader* reader, ooa_mpegh_intera
         const auto& scene = interaction->scene();
         const auto states = interaction->states();
         reader->groups.resize(states.size());
+        if (options->positions) reader->positions.resize(states.size());
         for (std::size_t i = 0; i < states.size(); ++i) {
             const auto& group = scene.groups[i];
             const auto& state = states[i];
@@ -277,6 +298,13 @@ ooa_status OOA_CALL mpegh_interaction(ooa_mpegh_reader* reader, ooa_mpegh_intera
             reader->groups[i] = {group.id, state.switch_id.value_or(OOA_MPEGH_NONE), mask, state.on, state.selected,
                                  state.allow_on_off, state.allow_member, state.allow_gain,
                                  state.gain_db, state.min_gain_db, state.max_gain_db};
+            if (options->positions) {
+                const auto offset = [](const mpegh::PositionOffset& v) {
+                    return ooa_mpegh_offset{v.azimuth, v.elevation, v.distance_factor};
+                };
+                reader->positions[i] = {state.allow_position, offset(state.position),
+                                        offset(state.minimum), offset(state.maximum)};
+            }
         }
         reader->preset_ids.resize(scene.presets.size());
         std::ranges::transform(scene.presets, reader->preset_ids.begin(), &MpeghPreset::id);
@@ -287,6 +315,8 @@ ooa_status OOA_CALL mpegh_interaction(ooa_mpegh_reader* reader, ooa_mpegh_intera
         view.preset_count = static_cast<uint32_t>(scene.presets.size());
         view.groups = reader->groups.data();
         view.preset_ids = view.preset_count ? reader->preset_ids.data() : nullptr;
+        view.downmix_id = options->downmix_id.value_or(OOA_MPEGH_NONE);
+        if (options->positions) view.positions = reader->positions.data();
         return output(out, view);
     });
 #else
@@ -301,7 +331,8 @@ ooa_status OOA_CALL mpegh_select(ooa_mpegh_reader* reader, const ooa_mpegh_selec
     if (request.required_flags) return OOA_UNSUPPORTED;
     if (request.control_count && !request.controls) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_MPEGH_FD
-    if (!reader->decoder.interactive() || reader->ended) return OOA_INVALID_STATE;
+    const auto& options = reader->decoder.interaction_options();
+    if (!options || reader->ended) return OOA_INVALID_STATE;
     if (reader->diagnostic.status != OOA_OK) return reader->diagnostic.status;
     auto* interaction = reader->decoder.interaction();
     if (!interaction) return OOA_NEED_INPUT;
@@ -310,7 +341,8 @@ ooa_status OOA_CALL mpegh_select(ooa_mpegh_reader* reader, const ooa_mpegh_selec
         std::vector<mpegh::InteractionControl> controls(request.control_count);
         for (std::size_t i = 0; i < controls.size(); ++i) {
             const auto& c = request.controls[i];
-            if (c.fields & ~(OOA_MPEGH_SET_ON | OOA_MPEGH_SET_MEMBER | OOA_MPEGH_SET_GAIN)) return OOA_UNSUPPORTED;
+            if (c.fields & ~(OOA_MPEGH_SET_ON | OOA_MPEGH_SET_MEMBER | OOA_MPEGH_SET_GAIN | OOA_MPEGH_SET_POSITION))
+                return OOA_UNSUPPORTED;
             if (c.switch_group > 1 || ((c.fields & OOA_MPEGH_SET_ON) && c.on > 1)) return OOA_INVALID_ARGUMENT;
             auto& target = controls[i];
             target.id = c.id;
@@ -318,6 +350,13 @@ ooa_status OOA_CALL mpegh_select(ooa_mpegh_reader* reader, const ooa_mpegh_selec
             if (c.fields & OOA_MPEGH_SET_ON) target.on = c.on;
             if (c.fields & OOA_MPEGH_SET_MEMBER) target.member = c.member;
             if (c.fields & OOA_MPEGH_SET_GAIN) target.gain_db = c.gain_db;
+            if (c.fields & OOA_MPEGH_SET_POSITION) {
+                if (!options->positions) return OOA_UNSUPPORTED;
+                if (request.struct_size < OOA_END_FIELD(ooa_mpegh_selection, positions)) return OOA_ABI_MISMATCH;
+                if (!request.positions) return OOA_INVALID_ARGUMENT;
+                const auto& p = request.positions[i];
+                target.position = mpegh::PositionOffset{p.azimuth, p.elevation, p.distance_factor};
+            }
         }
         std::optional<unsigned> preset;
         if (request.preset_id != OOA_MPEGH_NONE) preset = request.preset_id;

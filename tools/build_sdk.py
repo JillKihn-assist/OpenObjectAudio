@@ -107,6 +107,8 @@ MPEGH_FD_MIN_MINOR = {
     "mpegh_fd_hoa": 76,
     "mpegh_fd_element_lengths": 76,
     "mpegh_fd_mae": 77,
+    "mpegh_fd_mae_position": 78,
+    "mpegh_fd_mae_downmix": 78,
 }
 MPEGH_FD_FEATURES = tuple(MPEGH_FD_MIN_MINOR)
 AC4_AJOC_EXTENSIONS = {

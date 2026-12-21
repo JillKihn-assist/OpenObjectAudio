@@ -111,6 +111,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_MPEGH_FD_HOA:
     case OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS:
     case OOA_CAP_MPEGH_FD_MAE:
+    case OOA_CAP_MPEGH_FD_MAE_POSITION:
+    case OOA_CAP_MPEGH_FD_MAE_DOWNMIX:
 #endif
     case OOA_CAP_TRUEHD_DECODE:
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
@@ -183,7 +185,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_MPEGH_FD_MAE)
+        if (q.feature > OOA_CAP_MPEGH_FD_MAE_DOWNMIX)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

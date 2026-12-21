@@ -455,6 +455,10 @@ static const uint8_t mixed_first[] = {
     0x62, 0x02, 0x90, 0x18, 0x15, 0xec, 0x80, 0x98, 0x51, 0x04, 0x00, 0x05, 0xa0, 0x10, 0x0e,
     0xb8, 0xb4, 0x02, 0x01, 0xb7, 0xf8
 };
+static const uint8_t mixed_next[] = {
+    0x08, 0x12, 0x2e, 0x00, 0x56, 0x5c, 0x00, 0xd2, 0x81, 0xe5, 0x6e, 0x6e, 0x2b, 0xb0, 0x79,
+    0xf8, 0x0b, 0x80, 0x20, 0x0b, 0xc2, 0xe0, 0x08, 0x03, 0x6c
+};
 
 static void object_packets(void) {
     /* MHAS label 5, config() and frames() with no loudspeaker group. */
@@ -500,10 +504,6 @@ static void object_packets(void) {
 static void objects(unsigned enabled) {
     uint8_t config[sizeof(mixed_config)];
     memcpy(config, mixed_config, sizeof(config));
-    static const uint8_t next[] = {
-        0x08, 0x12, 0x2e, 0x00, 0x56, 0x5c, 0x00, 0xd2, 0x81, 0xe5, 0x6e, 0x6e, 0x2b, 0xb0, 0x79,
-        0xf8, 0x0b, 0x80, 0x20, 0x0b, 0xc2, 0xe0, 0x08, 0x03, 0x6c
-    };
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_MPEGH_FD_OBJECTS};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT, .epoch = epoch,
@@ -539,14 +539,14 @@ static void objects(unsigned enabled) {
     push(reader, mixed_first, sizeof(mixed_first), &b, OOA_OK, sizeof(mixed_first));
     CHECK(b.epoch == epoch && !b.start_sample && !b.source_byte_offset);
     object_block(&b, 2, 0, 0);
-    push(reader, next, sizeof(next), &b, OOA_OK, sizeof(next));
+    push(reader, mixed_next, sizeof(mixed_next), &b, OOA_OK, sizeof(mixed_next));
     /* Another reader may decode and close while this block is borrowed. */
     object_packets();
-    CHECK(b.start_sample == 1024 && b.source_byte_offset == sizeof(mixed_first) && b.source_bytes == sizeof(next));
+    CHECK(b.start_sample == 1024 && b.source_byte_offset == sizeof(mixed_first) && b.source_bytes == sizeof(mixed_next));
     object_block(&b, 2, 1, 0);
     CHECK(api.mpegh_finish(reader, &b) == OOA_END);
     CHECK(api.mpegh_reset(reader, epoch + 1) == OOA_OK);
-    push(reader, next, sizeof(next), &b, OOA_UNSUPPORTED, 0);
+    push(reader, mixed_next, sizeof(mixed_next), &b, OOA_UNSUPPORTED, 0);
     CHECK(api.mpegh_reset(reader, epoch + 2) == OOA_OK);
     push(reader, mixed_first, sizeof(mixed_first), &b, OOA_OK, sizeof(mixed_first));
     CHECK(b.epoch == epoch + 2 && !b.start_sample && !b.source_byte_offset);
@@ -887,6 +887,103 @@ static void mae(unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 78
+/* fixtures/mpegh_oam.py config(True) with embedded MAE. Preset 7 enables
+   bed 48 except on downmix ID 2. Group 77 controls both object positions. */
+static void mae_offsets(unsigned enabled) {
+    static const uint8_t raw[] = {
+        0x0c, 0x19, 0x00, 0x82, 0x02, 0x21, 0x32, 0x01, 0xa9, 0x10, 0xe4, 0x00, 0x01, 0x0f, 0xc3,
+        0xb0, 0xd0, 0x4c, 0x37, 0x54, 0x01, 0x01, 0x01, 0x37, 0x8a, 0x18, 0x53, 0x5e, 0xf5, 0x40,
+        0x18, 0x20, 0x04, 0xe0, 0x06, 0x12, 0x18, 0x00, 0x04, 0x42, 0x08, 0x0c, 0x00, 0x06, 0x00
+    };
+    const uint32_t features[] = {OOA_CAP_MPEGH_FD_MAE_POSITION, OOA_CAP_MPEGH_FD_MAE_DOWNMIX};
+    for (unsigned i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
+        ooa_capability_query q = {.struct_size = sizeof(q), .feature = features[i]};
+        ooa_capability_info info = {.struct_size = sizeof(info)};
+        if (api.abi_minor < 78) CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        else CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    }
+    const uint32_t base = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_MAE;
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM,
+                          .required_flags = base | OOA_MPEGH_FD_MAE_DOWNMIX | OOA_MPEGH_FD_MAE_POSITION};
+    if (api.abi_minor < 78 || !enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    const uint32_t invalid[] = {OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_MAE_POSITION,
+                                OOA_MPEGH_FD_BED | OOA_MPEGH_FD_MAE_DOWNMIX,
+                                OOA_MPEGH_FD_BED | OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_MAE_POSITION};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        c.required_flags = invalid[i];
+        create(c, OOA_UNSUPPORTED);
+    }
+    c.input_mode = OOA_ACCESS_UNIT;
+    c.raw_config = raw;
+    c.raw_config_bytes = sizeof(raw);
+    c.required_flags = base;
+    create(c, OOA_UNSUPPORTED); /* Downmix-specific preset requires explicit selection. */
+    c.required_flags |= OOA_MPEGH_FD_MAE_DOWNMIX;
+    c.struct_size = END_FIELD(ooa_mpegh_config, downmix_id) - 1;
+    create(c, OOA_ABI_MISMATCH);
+    ++c.struct_size;
+    c.downmix_id = 128;
+    create(c, OOA_INVALID_ARGUMENT);
+    c.downmix_id = 127;
+    ooa_mpegh_reader* r = create(c, OOA_OK);
+    ooa_mpegh_interaction view = {.struct_size = END_FIELD(ooa_mpegh_interaction, downmix_id) - 1};
+    CHECK(api.mpegh_interaction(r, &view) == OOA_ABI_MISMATCH);
+    ++view.struct_size;
+    CHECK(api.mpegh_interaction(r, &view) == OOA_OK && view.written_size == view.struct_size);
+    CHECK(view.downmix_id == 127 && view.group_count == 2 && view.groups && view.groups[0].on);
+    ooa_mpegh_control controls[] = {{.id = 48, .fields = OOA_MPEGH_SET_ON, .on = 1},
+                                    {.id = 77, .fields = OOA_MPEGH_SET_POSITION}};
+    ooa_mpegh_offset positions[] = {{0, 0, 1}, {15, -6, 2}};
+    ooa_mpegh_selection s = {.struct_size = sizeof(s), .preset_id = OOA_MPEGH_NONE, .control_count = 2,
+                             .controls = controls, .positions = positions};
+    CHECK(api.mpegh_select(r, &s) == OOA_UNSUPPORTED);
+    api.mpegh_destroy(r);
+
+    c.downmix_id = 2;
+    c.required_flags |= OOA_MPEGH_FD_MAE_POSITION;
+    r = create(c, OOA_OK);
+    view.struct_size = END_FIELD(ooa_mpegh_interaction, positions) - 1;
+    CHECK(api.mpegh_interaction(r, &view) == OOA_ABI_MISMATCH);
+    ++view.struct_size;
+    CHECK(api.mpegh_interaction(r, &view) == OOA_OK && view.downmix_id == 2 && view.group_count == 2);
+    CHECK(view.groups && !view.groups[0].on && view.groups[1].id == 77);
+    CHECK(view.positions && !view.positions[0].allow_position && view.positions[1].allow_position);
+    CHECK(view.positions[1].minimum.azimuth == -15 && view.positions[1].maximum.distance_factor == 2);
+    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    push(r, mixed_first, sizeof(mixed_first), &b, OOA_OK, sizeof(mixed_first));
+    CHECK(b.frames == 1024 && b.channels == 4 && b.pcm);
+    for (unsigned i = 0; i < b.frames; ++i) CHECK(b.pcm[4 * i] == 0 && b.pcm[4 * i + 1] == 0);
+
+    s.struct_size = END_FIELD(ooa_mpegh_selection, positions) - 1;
+    CHECK(api.mpegh_select(r, &s) == OOA_ABI_MISMATCH);
+    ++s.struct_size;
+    s.positions = NULL;
+    CHECK(api.mpegh_select(r, &s) == OOA_INVALID_ARGUMENT);
+    s.positions = positions;
+    CHECK(api.mpegh_select(r, &s) == OOA_OK);
+    controls[0].on = 0;
+    positions[1].distance_factor = 3;
+    CHECK(api.mpegh_select(r, &s) == OOA_INVALID_ARGUMENT);
+    CHECK(api.mpegh_interaction(r, &view) == OOA_OK && view.groups[0].on);
+    CHECK(view.positions[1].current.azimuth == 15 && view.positions[1].current.distance_factor == 2);
+
+    /* The preceding endpoint stays fixed. The new offset applies from the next target. */
+    push(r, mixed_next, sizeof(mixed_next), &b, OOA_OK, sizeof(mixed_next));
+    CHECK(b.access_unit == 1 && b.frames == 1024 && b.channels == 4 && b.pcm);
+    CHECK(b.object_update_count == 4 && b.object_updates);
+    point(b.object_updates[1].first, (ooa_mpegh_object_point){-15, 0, 1, 1});
+    point(b.object_updates[1].last, (ooa_mpegh_object_point){0, -6, 2, 1});
+    point(b.object_updates[2].last, (ooa_mpegh_object_point){22.5, 3, 2, pow(10, -8.0 / 20)});
+    point(b.object_updates[3].last, (ooa_mpegh_object_point){-45, 39, 2, 0.1});
+    for (unsigned ch = 0; ch < b.channels; ++ch) cosine_signal(&b, ch, 4 + ch);
+    api.mpegh_destroy(r);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -927,6 +1024,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 77
     mae(enabled);
+#endif
+#if OOA_ABI_MINOR >= 78
+    mae_offsets(enabled);
 #endif
 
     ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM, .epoch = epoch};
