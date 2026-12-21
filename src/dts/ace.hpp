@@ -15,7 +15,7 @@ namespace ooa::dts::ace {
 // TS 103 491 Annex F.2: one full channel mix, up to nine full-range
 // channels plus a single LFE. Stream order and speaker order are separate.
 struct Format {
-    unsigned rate{}, lfe{}, mono{}, stereo{};
+    unsigned rate{}, lfe{}, mono{}, stereo{}, streamset_id{};
     bool deemphasis{}, compact{};
     std::array<unsigned, 9> bands{};
     std::shared_ptr<const DtsUhdStaticMetadata> static_metadata;

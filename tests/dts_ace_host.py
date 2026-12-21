@@ -115,6 +115,10 @@ def main():
         units = (ace.surround(pairs, False), ace.surround(pairs, True)) * 2
         check(args.host, args.tool, units, 2 + pairs * 2)
         if pairs == 2:
+            # Exercise both LFE and full-band history across a snapshot.
+            # Compare the 32-bit set ID against the ID-zero reference.
+            tagged = tuple(ace.surround(2, prediction, set_code='1' * 32) for prediction in (False, True))
+            check(args.host, args.tool, tagged * 2, 6, plain=units)
             scaled = (ace.surround(2, False, gain=0), units[1], ace.surround(2, False, gain=54), units[3])
             check(args.host, args.tool, scaled, 6, plain=units, gain=True)
     for pairs, count in ((0, 2), (1, 6), (3, 10)):

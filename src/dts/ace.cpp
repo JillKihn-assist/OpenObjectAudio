@@ -3,17 +3,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 
 namespace ooa::dts::ace {
 namespace {
 using namespace std::string_view_literals;
+constexpr std::initializer_list<unsigned> frame_widths{1,1,2,2,2,4,4,16}; // Table 8-16.
 
 void composition(Bits& bits, Format& fmt) {
     // Table 9-17. Each preset describes groups of streams, not speaker assignments.
     constexpr unsigned counts[][3]{
         {0,1,0}, {0,0,1}, {1,1,2}, {1,1,3}, {1,1,5},
         {0,1,2}, {0,0,4}, {1,1,4}, {1,2,3}, {1,2,4}};
-    const auto count = [&] { return bits.limits({1,1,2,2,2,4,4,16}); };
+    const auto count = [&] { return bits.limits(frame_widths); };
     const auto code = count();
     if (code < std::size(counts)) {
         fmt.lfe = counts[code][0];
@@ -59,13 +61,18 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
     } else {
         fmt = previous;
     }
-    // The compact full-mix syntax observed in TS carries one-bit set
-    // markers and a trailing padding record. Table 8-16 codes zero as 0.
+    // Tables 9-12 and 9-16. One set has count code 0 and a separate
+    // variable-length ID. Compact TS uses two one-bit markers instead.
     const auto compact = bits.flag();
     const auto padded = bits.flag();
-    if (bits.flag() != compact || (!frame.sync_frame && fmt.compact != compact))
+    if ((compact && !bits.flag()) || (!frame.sync_frame && fmt.compact != compact))
         throw "unsupported_ace_stream_sets"sv;
     fmt.compact = compact;
+    fmt.streamset_id = compact ? 0 : bits.limits(frame_widths);
+    // Tables 9-15 and 9-23 link history by ID. A replacement set has
+    // no established connection to the pending IMDCT or LFE samples.
+    if (previous.rate && previous.streamset_id != fmt.streamset_id)
+        throw "unsupported_ace_streamset_change"sv;
     if (frame.sync_frame) {
         composition(bits, fmt);
         p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt, hint);

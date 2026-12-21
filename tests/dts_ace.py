@@ -76,10 +76,11 @@ def payload_size(size):
 
 
 def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False, padding=0, mask=None,
-          metadata=None):
+          metadata=None, set_code='0'):
     # Tables 9-7 to 9-21. One stream set, de-emphasis disabled.
     marker = str(int(compact))
-    ace = ('1101' + str(int(rate == 48000)) if sync else '0') + marker + str(int(padding > 0)) + marker
+    ace = ('1101' + str(int(rate == 48000)) if sync else '0') + marker + str(int(padding > 0))
+    ace += '1' if compact else set_code
     if sync:
         ace += ('10' if stereo else '0') + '00'
     ace += payload_size(len(payload) + size_delta)
@@ -121,19 +122,19 @@ def static_frames(*, compat=False, gains=(None, None)):
     return sync(first, gains[0]), following, sync(second, gains[1]), following, frame(payload, True)
 
 
-def surround(pairs, predicted, *, gain=None, metadata=None):
+def surround(pairs, predicted, *, gain=None, metadata=None, set_code='0'):
     streams = [spectral(False, predicted)]
     streams.extend(spectral(True, predicted, i) for i in range(pairs))
-    return surround_frame(streams, predicted, gain=gain, metadata=metadata)
+    return surround_frame(streams, predicted, gain=gain, metadata=metadata, set_code=set_code)
 
 
-def surround_frame(streams, predicted, *, gain=None, metadata=None):
+def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0'):
     # Configurations 5.1, 7.1 and 5.1.4. The LFE is a constant 1 at
     # the native rate (8-bit resolution, 0 dB, Rice parameter 7).
     pairs = len(streams) - 1
     lfe = pack('0' * 9 + '111' + '00000010' * 16)
     code, preset = {2: ('1100', 3), 3: ('1101', 5), 4: ('111110', 7)}[pairs]
-    header = '0000' if predicted else '11011000' + code + '00000'
+    header = '000' + set_code if predicted else '1101100' + set_code + code + '00000'
     header += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
     audio = pack(header) + lfe + b''.join(streams)
     if metadata is None:
@@ -727,6 +728,39 @@ def check_pair_switches(tool):
                 raise AssertionError(f'incorrect assignment for {role} in {source}')
 
 
+def check_streamset_ids(tool):
+    first, next_au = spectral(True, False), spectral(True, True)
+
+    def pair(code):
+        return (frame(first, True, set_code=code, padding=3) +
+                frame(next_au, True, sync=False, set_code=code))
+
+    # Table 8-16. The final 16-bit field starts at 41. The two largest
+    # IDs differ only in the low bit. ID 65536 also tests against ID 0.
+    plain = decode(tool, pair('0') * 2)[1]
+    wide = '1' * 16 + f'{65536 - 41:016b}'
+    largest = '1' * 32
+    for code in ('10', '11111110', wide, largest):
+        data = pair(code) * 2
+        rows = inspect(tool, data)
+        if [r['sync'] for r in rows] != [1, 0, 1, 0]:
+            raise AssertionError(rows)
+        if decode(tool, data)[1].tobytes() != plain.tobytes():
+            raise AssertionError('stream set ID changed prediction or window overlap')
+        check_preroll(tool, data, plain, 2, [1, 2, 3])
+
+    # A replacement set sends its own composition even outside a sync AU.
+    # The relationship between its samples and the old tail is unspecified.
+    replacement = '1' * 31 + '0'
+    header = '000' + replacement + '1000' + payload_size(len(first))
+    changed = wrap(pack(header) + first)
+    truncated = wrap(pack('1101100' + '1' * 17), bytes([1, 0, 8]))
+    for stream in (pair(largest) + changed, pair(largest) + pair(replacement),
+                   pair('0') + pair(wide), truncated):
+        inspect(tool, stream, reject=True)
+        decode(tool, stream, reject=True)
+
+
 def check_boundaries(tool):
     start = frame(spectral(True, False), True)
     more = frame(spectral(True, True), True, sync=False)
@@ -818,6 +852,7 @@ if __name__ == '__main__':
     check_split_pair(args.tool)
     check_mixed_groups(args.tool)
     check_pair_switches(args.tool)
+    check_streamset_ids(args.tool)
     check_boundaries(args.tool)
     if args.androidx:
         check_androidx(args.tool, args.androidx)
