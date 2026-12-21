@@ -113,9 +113,9 @@ def resample(signal, index, phases):
     return output
 
 
-def expected_pcm(index, phases, wide=False):
+def synthesized_pcm(index, count, wide=False):
+    """LFE and three wet matrix outputs before SRC, optionally followed by a dry L/R pair."""
     n = transform_length(index)
-    count = len(phases)
     l_bins, r_bins = lines(index)
     left = list(analyze(n, l_bins, (16, 1/16, 1/16, 8, 1)[:count]))
     right = list(analyze(n, r_bins, (2, 8, 1/32, 2, 16)[:count]))
@@ -148,14 +148,21 @@ def expected_pcm(index, phases, wide=False):
         rows[1].append([g*(b*x - 3*fine*p + 5*fine*q) for x, p, q in zip(right_bands, y0, y2)])
         rows[2].append([g*4*coarse*p for p in y0])
     for row in (lfe, *rows):
-        yield resample(synthesize(row, n, count), index, phases)
+        yield synthesize(row, n, count)
+    if wide:
+        for source in (left, right):
+            row = ([g*coarse*x for x in bands] for g, bands in zip(ramp, source))
+            yield synthesize(row, n, count)
+
+
+def expected_pcm(index, phases, wide=False):
+    planes = (resample(row, index, phases) for row in synthesized_pcm(index, len(phases), wide))
+    for _ in range(4):
+        yield next(planes)
     if wide:
         # The last 14 rows are dry L/R pairs. Each successive pair
         # adds one positive coarse gain step.
-        pairs = []
-        for source in (left, right):
-            row = ([g*coarse*x for x in bands] for g, bands in zip(ramp, source))
-            pairs.append(resample(synthesize(row, n, count), index, phases))
+        pairs = tuple(planes)
         for gain in range(1, 8):
             for plane in pairs:
                 yield [gain*x for x in plane]

@@ -116,6 +116,14 @@ function(ooa_installed_pcm_host format enabled)
         if(OOA_EXPECT_AC4_AJOC)
             set(python_args --objects)
         endif()
+        if("ac4_hfr" IN_LIST OOA_EXPECTED_FEATURES)
+            add_test(NAME ooa.installed_ac4_hfr COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_hfr.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+            if(OOA_EXPECT_AC4_AJOC)
+                add_test(NAME ooa.installed_ac4_hfr_ajoc COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_hfr_ajoc.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+            endif()
+        endif()
         if("ac4_ajoc_group_timing" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_group_timing COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_group_timing.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
