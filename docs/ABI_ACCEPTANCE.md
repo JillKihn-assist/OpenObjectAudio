@@ -1,12 +1,12 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.84 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.85 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
 | 项目 | 证据 | 判定与缺口 |
 | --- | --- | --- |
-| C 与跨语言 | [C11 安装宿主](../tests/installed/README.md)、[C++20 调用 C 表](../tests/abi/1.5/stream.cpp)、[独立 ctypes](../tests/c_api_ffi.py) 和 [Python 封装](../tests/python_wrapper_tests.py)实际调用共享库。[C 边界](../tests/c_api_allocation_tests.cpp)与 [ADM 读取](../tests/adm_c_api_allocation_tests.cpp)通过静态链接注入真实的分配异常，核对状态、句柄、位置和恢复。 | 部分覆盖。分配失败的直接证据集中在帧、解码、通用场景渲染和 ADM 读取。新建及替换 OAMD 计划时的分配失败、后端其他异常跨 C 边界的映射仍需验证。 |
+| C 与跨语言 | [C11 安装宿主](../tests/installed/README.md)、[C++20 调用 C 表](../tests/abi/1.5/stream.cpp)、[独立 ctypes](../tests/c_api_ffi.py) 和 [Python 封装](../tests/python_wrapper_tests.py)实际调用共享库。[C 边界](../tests/c_api_allocation_tests.cpp)与 [ADM 读取](../tests/adm_c_api_allocation_tests.cpp)通过静态链接注入真实的分配异常，核对状态、句柄、位置和恢复。 | [OAMD 计划](../tests/oamd_plan_c_api_tests.cpp)在创建、首次准备和从立体声扩展到 9.1.6 时注入分配失败。替换失败后旧尾帧失效，重置并复用同一槽的 16 路 PCM 与串行渲染逐位相同。其他后端异常跨 C 边界的映射仍需验证。 |
 | 版本 | [C 前缀测试](../tests/c_api_tests.c)核对错误主次版本、未知必需标志及重复写入短输出。[ABI 1.5 宿主](../tests/abi/1.5/host.c)核对表尾前后一字节、两个不同大小的描述共用加宽步长和采样步长默认值。构建树和安装目录均运行 1.1 至 1.8 头文件编译的 C 宿主。 | 已覆盖这些前缀与协商规则。另有 [1.4 二进制](../tests/abi/1.4/clients/README.md#旧二进制)和下文的 1.5 双向换库。正式候选仍需逐平台换库记录。 |
 | 输入 | [旧表流测试](../tests/abi/1.5/stream.cpp)用同一码流分别输入完整 AU、整段字节、单字节和固定种子的随机分块。AU 整包接受，字节流按消费数推进，遇到 `OOA_NEED_OUTPUT` 确认零消费，先取输出再原样重试。两路重构 PCM 覆盖预滚动和滤波尾部，按样本比较。[播放宿主](../tests/player_host.c)另对照 1、7、4096 字节分块和连续播放。 | 已覆盖三 AU 合成流和播放宿主用例。 |
 | 帧所有权 | [持续流测试](../tests/stream_lifetime_tests.cpp)在 decoder reset 和销毁后重读保留帧的 PCM、元数据和来源。[跨线程测试](../tests/abi/1.5/frame_threads.cpp)让两个线程分别持有引用并读取同一场景帧，最后由工作线程释放，通过该线程的 `operator delete` 观察句柄回收。 | 已覆盖。线程测试使用静态链接的 C 接口，回收观测限于帧句柄。 |
@@ -15,8 +15,14 @@
 | 布局 | [C11 宿主](../tests/c_api_tests.c)核对 2、6、8、10 等实际缓冲、短容量零提交和原帧重试。[扬声器几何](../tests/renderer_tests.cpp)和 [CLI](../tests/cli_tests.py)区分侧、后、顶前、顶侧方向。[计划执行](../tests/oamd_plan_c_api_tests.cpp)对照 2、6、8、10、12、16 路平面及交错输出。 | 已覆盖离线 PCM。物理设备与接线由宿主验收。 |
 | 语义 | [元数据与诊断](../tests/c_api_metadata_tests.cpp)分别触发未知 OAMD 元素、未支持版本、损坏 AU、截断输入和绑定缺口。检查模式保留可解析的独立载荷及原始位位置，严格模式拒绝缺少必要语义的场景。[解码会话](../tests/decoder_session_tests.cpp)核对部分可解析的输入。 | 部分覆盖。未知元素以 `OOA_UNSUPPORTED` 和 `OOA_ISSUE_UNKNOWN_ELEMENT` 表示。设计中的三态能力查询仍需定型，当前能力结构只有 `supported`。表列[排除项](PROFILE.md#排除项与诊断)已用合成输入经 C 接口验证，其他编码链的组合输入与诊断优先级仍需外部语料。 |
 | 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
-| 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | 部分覆盖。OAMD 必要屏幕缺失与实装方向的证据主要来自 C++ 组件，还需通过公开 C 表核对拒绝结果和恢复。 |
+| 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | [C 表回放](../tests/c_api_metadata_tests.cpp)验证 OAMD 缺少屏幕时零提交、保留缓冲、重置诊断，拒绝实装方位偏差。补齐屏幕后以反序 5.1.2 重放原帧，逐样本核对八路增益与首段斜坡。覆盖所列离线上下文。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## ABI 1.85 的 AC-4 呈现选择
+
+函数表大小与 1.84 相同。[呈现选择](HOST_API.md#ac-4-呈现选择)在 `ooa_ac4_config` 末尾追加 `presentation`，在 `ooa_ac4_block` 末尾追加呈现序号、数量、ID 和 ID 有效标志。[C11 宿主](../tests/ac4_host.c)核对旧结构前缀、互斥选择器、容量不足时的消费数、原样重试和写入边界。选择器按读取器配置，重置后保留。
+
+macOS arm64 交叉加载 1.60–1.85 的 26 份头文件与 26 份动态库，共 676 组。逐组核对完整表、少一字节的容量、版本请求、写入边界与新能力查询。另以 1.85 为一端双向换库，AC-4 和 MPEG-H 各覆盖 39 组 C11 宿主（1.66 起），Python 分别覆盖 21 组（1.75 起）与 29 组（1.71 起）。跨平台换库和两个实际消费者的同版验收仍待完成。
 
 ## ABI 1.84 的 AC-4 分片
 

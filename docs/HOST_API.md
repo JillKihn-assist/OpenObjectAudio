@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.84。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.85。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -53,14 +53,32 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.82 | `OOA_CAP_AC4_OAMD_DIVERGENCE` | 在分区选项上追加 `OOA_AC4_BIND_DIVERGENCE` | [对象发散量](formats/ac4-oamd.md#发散属性)和双点增益计算 |
 | 1.83 | `OOA_CAP_AC4_AJOC_GROUP_TIMING` | 沿用 A-JOC 对象选项 | [组时序](formats/ac4-oamd.md#a-joc-组时序)与段内属性绑定 |
 | 1.84 | `OOA_CAP_AC4_HFR` | 在直接对象或 A-JOC 模式上追加 `OOA_AC4_HFR` | [两片或四片的编码帧](formats/ac4.md#分片对象解码)，兼容普通帧 |
+| 1.85 | `OOA_CAP_AC4_PRESENTATION` | 追加 `OOA_AC4_PRESENTATION_INDEX` 或 `OOA_AC4_PRESENTATION_ID` | 选择一个 Part 1 声道节目、直接对象或 A-JOC 呈现 |
 
 关闭 ASF 的构建报告 `supported=0`。旧库遇到新增的能力查询或创建标志时返回 `OOA_UNSUPPORTED`。读取器遇到选项范围外的有效布局时，`ac4_push` 也返回 `OOA_UNSUPPORTED`。`OOA_AC4_ASF_SEVEN_CHANNELS` 包含 `OOA_AC4_ASF_MULTICHANNEL` 的全部布局。同一 epoch 内布局固定，`ac4_reset` 保留输入模式和创建选项。直接对象与声道布局标志互斥。单独设置 `OOA_AC4_BIND_OAMD` 或 `OOA_AC4_DIRECT_QMF` 返回 `OOA_INVALID_ARGUMENT`。
 
 1. 清零 `ooa_ac4_config`，设定 `struct_size`、`epoch`、`input_mode` 和上表中的 `required_flags`。用 `ac4_create` 创建读取器。选择 `OOA_BYTE_STREAM` 时输入任意大小的 AC40/AC41 分块，选择 `OOA_ACCESS_UNIT` 时每次提交一个完整的 MP4 音频样本，从 TOC 首字节开始。
-2. 为 `ooa_ac4_block` 设置 `struct_size`，启用 HFR 时须覆盖 `audio_frame_rate_index`，启用发散时至少覆盖 `object_divergence`，启用分区时至少覆盖 `object_zones`，其余绑定至少覆盖 `object_updates`。直接信号、静态 A-JOC 下混和七主声道模式至少覆盖 `channel_mode`，其余选项至少覆盖 `pcm`。每次 `ac4_push` 最多接收一个访问单元，按 `consumed` 前移。即使返回 `OOA_NEED_INPUT`，也要保留当前分块中尚未提交的后缀。只有 `OOA_OK` 交付 PCM。
+2. 为 `ooa_ac4_block` 设置 `struct_size`，指定呈现时须覆盖 `presentation_id_present`，启用 HFR 时须覆盖 `audio_frame_rate_index`，启用发散时至少覆盖 `object_divergence`，启用分区时至少覆盖 `object_zones`，其余绑定至少覆盖 `object_updates`。直接信号、静态 A-JOC 下混和七主声道模式至少覆盖 `channel_mode`，其余选项至少覆盖 `pcm`。每次 `ac4_push` 最多接收一个访问单元，按 `consumed` 前移。即使返回 `OOA_NEED_INPUT`，也要保留当前分块中尚未提交的后缀。只有 `OOA_OK` 交付 PCM。
 3. `pcm` 含 `frames * channels` 个交错的 float 样本。声道模式按下表中的 `channel_mode` 识别每路扬声器。输出保留响度和动态处理之前的电平。指针有效至下次推入、排空、重置或销毁。跨线程交付前复制数据。
 4. `access_unit`、`start_sample` 和 `source_byte_offset` 从零起算。裸流的字节数包括同步头、长度和可选 CRC，MP4 模式仅计入提交的音频样本。容器文件偏移、PTS 和编辑裁剪由宿主按访问单元索引关联。直接对象 QMF、自适应 Core 和 A-JOC Full 按帧长预读 1–3 个编码帧。其他模式在重采样时预读 1 个编码帧，索引 13 即时交付。序号、对话参考电平、工具标志和 EMDF 计数均归属所交付的 PCM。预卷时按完整编码帧丢弃前缀。
 5. 流结束后反复调用 `ac4_finish`，每次 `OOA_OK` 交付一个完整区间，直至 `OOA_END`。开始排空后再提交输入返回 `OOA_INVALID_STATE`。截断的同步帧返回 `OOA_TRUNCATED`。流错误经 `ac4_diagnostic` 提供阶段、源字节和访问单元。调用 `ac4_reset` 设置新 epoch、清空历史，再从独立帧开始。最后用 `ac4_destroy` 释放读取器。
+
+### AC-4 呈现选择
+
+以零标志查询 `OOA_CAP_AC4_PRESENTATION`。选择器与输出模式可以组合。下例选择 ID 为 7 的直接对象及其 OAMD。
+
+```c
+ooa_ac4_config config = {
+    .struct_size = sizeof(config),
+    .input_mode = OOA_BYTE_STREAM,
+    .required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | OOA_AC4_PRESENTATION_ID,
+    .presentation = 7
+};
+```
+
+- `OOA_AC4_PRESENTATION_INDEX` 选择当前传输帧的 TOC 序号，`OOA_AC4_PRESENTATION_ID` 按 ID 逐帧跟踪。二者均接受 0，同时设置返回 `OOA_INVALID_ARGUMENT`。输入为拆出的 MP4 样本时，宿主负责从 DSI 解析有效 ID。直接读取 MP4 文件可用[码流工具](formats/ac4-mp4.md#从容器选择呈现)。
+- 指定选择器时配置须覆盖 `presentation`，输出须覆盖 `presentation_id_present`。容量不足返回 `OOA_ABI_MISMATCH`，可以补足后原样重试。输出块的 `presentation_index`、`presentation_count` 描述首片 TOC。仅当 `presentation_id_present` 非零时读取 `presentation_id`。
+- [呈现](formats/ac4.md#选择呈现)缺失、禁用、ID 歧义或所选槽位改变 ID 时返回 `OOA_UNSUPPORTED`。重置清空已绑定的历史并保留选择器。切换到另一种选择需要新建读取器。
 
 ### AC-4 的传输帧与编码帧
 

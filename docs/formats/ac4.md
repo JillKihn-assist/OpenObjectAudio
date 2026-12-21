@@ -60,6 +60,26 @@ TOC 前缀止于 `payload_base`，语法见 [TS 103 190-1 §4.2.3.1](https://www
 
 Part 1 的呈现标识表示归属关系。[Part 2 §6.3.2.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157) 要求 `ac4_presentation_v1_info` 中显式提供的标识在当前目录内唯一。
 
+## 选择呈现
+
+同一条 AC-4 音轨可以同时携带多个版本的节目，例如不同语言的对白。目录能列出这些呈现，解码器每次读取其中一个。命令行先检查目录，再按标识或序号提取音频。
+
+```sh
+ooa_streams inspect ac4-toc track.ac4
+ooa_streams decode ac4-asf track.ac4 main.f32le --presentation-id 7
+ooa_streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
+```
+
+`--presentation-id` 按显式 ID 逐帧查找同一呈现，允许目录换序。Part 1 的归属 ID 可能重复，按 ID 查询要求唯一匹配。`--presentation` 从 0 开始，裸流取 TOC 位置，[MP4](ac4-mp4.md#从容器选择呈现) 有 DSI v1 时取容器位置。单呈现输入可省略选择参数。解码摘要中的 `presentation_index`、`presentation_count` 和 `presentation_id` 描述首个编码帧的 TOC，预卷保留该起点。缺少标识时 ID 为 `null`。
+
+[Part 2 §4.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=40)允许目录顺序和数量变化。libooa 只解码选中的已启用呈现，所需音频范围和模式由相应的解码命令决定。每个呈现限单本地组内的一个音频子流。合并主音轨与附属音轨、跨 PID 组装和替代呈现仍待实现。
+
+- 显式选择时，其他呈现可以处于相依帧或分片中段。所选音频、呈现元数据和解码所需的 OAMD 必须能独立起播。输出块的 `independent` 保留全局标志。
+- 同一读取器锁定所选 ID。按位置选择后 ID 改变、匹配项缺失或禁用时停止解码。相依载荷移到别的物理子流时无法继承原预测状态。独立帧允许重排物理槽位。序号 0 开始新的拼接段，清空旧对象位置。
+- 先检查完整目录和未分片音频的长度。多个呈现可共享同一子流，引用它们的描述须有一致的编码语法、分片时钟和依赖标志。分片音频只重组目标子流，其他节目的分片完成时间独立。检查命令仍重组全目录并校验所有组的结束位置。
+
+见 [C11](../HOST_API.md#ac-4-呈现选择)、[Python](../PYTHON.md#ac-4-呈现选择)和[混合帧率回归](../../tests/ac4_presentation_hfr.py)。
+
 ## 高帧率音频分片
 
 [Part 2 §5.1.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=56) 允许一个编码帧分布在 `rate_fraction` 为 2 或 4 的连续传输帧中。传输帧序号对该值取余，余数为 0 时开始重组，最后一片的余数为 `rate_fraction - 1`。同一目录可以同时包含两种分频。按 [§6.3.2.1.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=156)，只要有呈现处在续片位置，全局 I 帧标志就必须为 0。
@@ -171,7 +191,7 @@ ABI 1.63 增加 `OOA_CAP_AC4_ASF_SEVEN_CHANNELS`。查询能力时将标志置�
 
 ### 声道与频谱
 
-每帧须有一个版本 0 的呈现，绑定一个全速本地音频子流。[频谱解码器](../../src/ac4/asf.cpp)按 [TS 103 190-1 §5.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=139) 读取区间、码书、符号、扩展幅值和差分比例因子。
+选中的版本 0 呈现须绑定一个全速本地音频子流。[频谱解码器](../../src/ac4/asf.cpp)按 [TS 103 190-1 §5.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=139) 读取区间、码书、符号、扩展幅值和差分比例因子。
 
 立体声可独立声明两个声道的窗长、分组和频带数，或采用共享分组和以下变换。频谱先分别反量化并缩放，再按各频带的矩阵合成左右声道。
 

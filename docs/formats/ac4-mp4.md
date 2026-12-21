@@ -26,6 +26,17 @@ ooa_streams inspect ac4-toc movie.mp4 --coded-stream 1
 
 媒体时间尺度和单帧时长采用 [ETSI TS 103 190-1 V1.4.1 表 E.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=304)。以 48 kHz、30000/1001 fps 为例，240,000 刻度时每帧 8,008 个刻度，48,000 刻度时每帧取 1,601 或 1,602。读取器核对每个样本的时长，保留容器给出的整数序列。索引 8 和 11 使用 240,000 刻度，44.1 kHz 只适用索引 13。
 
+## 从容器选择呈现
+
+```sh
+ooa_streams inspect ac4-toc movie.mp4 --coded-stream 1
+ooa_streams decode ac4-ajoc-adaptive movie.mp4 audio.f32le --coded-stream 1 --presentation-id 33 --timeline movie
+```
+
+`--coded-stream` 选择 MP4 轨，`--presentation-id` 或 `--presentation` 再选择轨内节目。详细检查的第一行报告 `dsi_version`。DSI v0 使用帧内 TOC 序号。DSI v1 的 `dsi_presentations` 为声明总数，`dsi_programs` 按容器顺序列出已识别条目，保留跳过未知版本后的原始 `index`。有唯一且相符的映射时，`toc_index` 指向首个样本的 `programs`。该映射只表示目录一致，实际解码能力取决于所选模式和载荷。
+
+[解码路径](../../src/ac4/mp4.cpp)依据 [Part 2 附录 E.6.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=226) 先在 DSI v1 中选择，再按有效 ID 逐帧匹配 TOC。9 位扩展 ID 覆盖 5 位短 ID。匿名项要求两边都只有一个匿名呈现。省略选择参数时仍检查非空的 DSI v1，空 DSI 目录沿用单呈现 TOC。单组解码检查兼容级别、时钟、音频子流数、声道或对象编码，以及 A-JOC 模式与全频上下混数量。位置重排不影响按 ID 跟踪。详见[目录回归](../../tests/ac4_mp4.py)和[时钟与裁剪回归](../../tests/ac4_hfr_movie.py)。
+
 ## 按电影时间轴导出
 
 ```sh
@@ -47,7 +58,7 @@ ooa_streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timel
 
 [直接对象 QMF](ac4.md#直接对象的-qmf-时钟)、自适应 Core 和 Full 都在 QMF 处理和重采样后执行电影时间轴编辑。[Core 验证](../../tests/ac4_adaptive_core.py)按下混信号宽度检查跨帧片段、重复片段和静音。
 
-[自适应 A-JOC 测试](../../tests/ac4_adaptive.py)按 [Part 2 附录 E.10–11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236) 写入下混和上混全频计数，单独编码的 LFE 另计。逐帧绑定依据音频帧的 TOC。测试在普通和分片 MP4 上对照索引 3、11、13，检查大于 32 位的分片起点、跨帧重复剪辑和空编辑。逐个呈现与 TOC 的对象数匹配仍待验证。
+[自适应 A-JOC 测试](../../tests/ac4_adaptive.py)按 [Part 2 附录 E.10–11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236) 写入下混和上混全频计数，单独编码的 LFE 另计。逐帧绑定依据音频帧的 TOC。测试在普通和分片 MP4 上对照索引 3、11、13，检查大于 32 位的分片起点、跨帧重复剪辑和空编辑。直接编码的多组对象计数仍待验证。
 
 [A-JOC](ac4-ajoc.md#qmf-时钟与边界)按原始输入顺序重构信号，在重采样后按电影时钟取样。一个编码帧对应一个交付块，包括末尾排空的所有区间。`--preroll` 按编码帧数量跳过输出，保留重叠、矩阵、去相关和滤波历史。[干湿声测试](../../tests/ac4_ajoc_wet_cli.py)覆盖索引 3、8、11 的非零分片起点、跨越末帧的区间、空编辑和重复选取。
 
@@ -56,7 +67,7 @@ ooa_streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timel
 - [分片对象](ac4.md#分片对象解码)的每个 MP4 样本对应一个传输帧。索引 8 和 11 的媒体时钟为 240,000 Hz，单样本时长分别为 4,004 和 2,002 刻度。编码帧收齐后一次解码，再按电影时间轴取样。[回归测试](../../tests/ac4_hfr_movie.py)覆盖 11 种映射、非零 `tfdt`、空编辑、重复段和拼接跳相。
 - 文件从 `ftyp` 开始，含 `moov` 和同一文件内的媒体数据。分片文件包含初始化信息和相应的 `moof`、`mdat`。每个样本完整落在一个 `mdat` 负载内，大小范围为 1 至 16,777,215 字节，实际内容还须通过帧检查。
 - 支持 `soun` 轨、单个 `ac-4` 样本项和一个 `dac4` 盒。基础采样率与呈现结构取自样本 TOC。读取器核对 DSI 与 TOC 的码流版本、基础采样率和帧率索引，并将 `stss` 或分片样本标志与 `b_iframe_global` 对照。每个分片的首样本必须为同步样本。
-- [Part 1 附录 E](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=303) 的 DSI v0 按字段定位各呈现，并核对呈现数。[Part 2 V1.3.1 §E.6.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=226) 允许 DSI v1 与 TOC 的呈现数量和顺序有别。读取器在各自的 `pres_bytes` 范围内检查版本 0、1 呈现字段的长度，按声明长度跳过未知呈现版本。版本 1 音频呈现按表 E.12–13 检查倍率和分片组合。码流版本 2 的详细目录与解码路径按有效呈现 ID 匹配两侧时钟，扩展 ID 优先。两侧都只有一个匿名呈现时直接比较。目录输出来自帧内 TOC。基于 DSI 的呈现选择、标签解析及完整一致性认证超出当前范围。
+- [Part 1 附录 E](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=303) 的 DSI v0 按字段定位各呈现，并核对呈现数。[Part 2 V1.3.1 §E.6.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=226) 允许 DSI v1 与 TOC 的呈现数量和顺序有别。读取器在各自的 `pres_bytes` 范围内检查版本 0、1 呈现字段的长度，按声明长度跳过未知呈现版本。版本 1 音频呈现按表 E.12–13 检查倍率和分片组合。码流版本 2 的详细目录与解码路径按有效呈现 ID 匹配两侧时钟，扩展 ID 优先。两侧都只有一个匿名呈现时直接比较。目录中的 `programs` 取自帧内 TOC。标签解析及完整一致性认证超出当前范围。
 - 外部媒体引用、加密样本项、独立媒体分片和非零合成时间偏移超出此入口的支持范围。
 
 `tests/ac4_mp4.py` 用自写样本表和分片构造文件，按帧对照同步流目录。另用 FFprobe 9.1 的 `-ignore_editlist 1 -show_packets -show_data_hash sha256` 核对了 8 份普通和分片文件的 24 个样本。两条路径报告的时基、解码点、时长、偏移、长度与同步标志一致。按检查器给出的文件位置截取样本，摘要与 FFprobe 逐项一致。

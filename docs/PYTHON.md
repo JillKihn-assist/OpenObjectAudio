@@ -62,6 +62,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.82 | `mpegh_fd_hoa_higher`、`ac4_oamd_divergence` |
 | 1.83 | `mpegh_fd_prediction`、`ac4_ajoc_group_timing`、`mpegh_fd_hoa_directions` |
 | 1.84 | `ac4_hfr` |
+| 1.85 | `ac4_presentation` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -96,7 +97,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## AC-4 ASF 解码
 
-`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, direct_qmf=False)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
+`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, direct_qmf=False, bind_zones=False, bind_divergence=False, hfr=False, presentation_index=None, presentation_id=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
 
 | 选项 | 最低 ABI | 能力键 | 接收的信号 |
 | --- | --- | --- | --- |
@@ -188,6 +189,18 @@ with library.ac4_reader(ajoc="wet") as reader:
     for output in render_objects(library, blocks, layout="5.1.4"):
         print(output.start_sample, output.sample_count, len(output.planes))
 ```
+
+### AC-4 呈现选择
+
+`presentation_id` 按唯一 ID 跟踪[节目](formats/ac4.md#选择呈现)，`presentation_index` 按每个 TOC 中从零开始的位置选择。两者互斥，省略时要求帧内只有一个呈现。声道、直接对象和 A-JOC 都可指定选择器。
+
+```python
+with library.ac4_reader(ajoc="adaptive", presentation_id=33, hfr=True) as reader:
+    for block in reader.decode(ooa.read_chunks("programmes.ac4")):
+        print(block.presentation_id, block.presentation_index, block.start_sample)
+```
+
+`block.presentation_count` 和 `block.presentation_index` 取自编码帧首片。匿名呈现和旧版库返回 `presentation_id=None`。`block.independent` 仍是全局标志。按 ID 选择后，序号可以随目录排序变化。用 `reset()` 保留选择并清空历史，改选节目需新建读取器。
 
 ### 高帧率分片
 
