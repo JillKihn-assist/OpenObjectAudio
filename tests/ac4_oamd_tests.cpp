@@ -159,6 +159,77 @@ void precision_boundaries() {
     CHECK(back[0].x == 61.0 / 62 && back[0].y == 1.0 / 62 && back[0].z == -14.0 / 15);
 }
 
+void zone_controls() {
+    OamdState state;
+    state.set_bind_zones(true);
+    // Table 103 transmits snap, elevation disable, mask presence. A new
+    // zone group replaces all three properties, even with PART_REUSE.
+    const auto u = state.decode(pack(
+        "0 1 0 111 000000 00 000001 00 000010 00 000011 00 000100 00 000101 00 000110 00 "
+        "0 1 001011 101010 0 0100 0 111 110 1 0 "   // Proscenium, no height, snap.
+        "0 1 0 1 001 1 001 010 111 0 "             // Position only.
+        "0 1 0 1 010 0 100 0 "                     // Snap only.
+        "0 1 0 1 010 0 010 0 "                     // Height disabled.
+        "0 1 0 1 010 0 001 100 0 "                 // Screen only.
+        "0 1 0 1 010 1 0 "                         // Group defaults.
+        "0 1 0 1 010 0 111 011 0"), 1, true, 2048, true);
+    CHECK(u.size() == 7);
+    CHECK(u[0].zone_mask == 6 && !u[0].elevation && u[0].snap);
+    CHECK(u[1].zone_mask == 6 && !u[1].elevation && u[1].snap);
+    CHECK(u[1].x == 12.0 / 62 && u[1].y == 44.0 / 62 && u[1].z == -5.0 / 15);
+    CHECK(u[2].zone_mask == 0 && u[2].elevation && u[2].snap);
+    CHECK(u[3].zone_mask == 0 && !u[3].elevation && !u[3].snap);
+    CHECK(u[4].zone_mask == 4 && u[4].elevation && !u[4].snap);
+    CHECK(u[5].zone_mask == 0 && u[5].elevation && !u[5].snap);
+    CHECK(u[6].x == u[1].x && u[6].y == u[1].y && u[6].z == u[1].z);
+
+    // Empty and rejected AUs leave the last complete group available.
+    CHECK(state.decode(pack("0 1 0 000"), 1, false, 2048, false).empty());
+    reject(state, pack("0 1 0 001 000000 00 0 1 0 1 010 0 001 111 0"), 1, false, 2048, true);
+    reject(state, pack("0 1 11 00001 001 000000 00 0 1 0 1 010 0 001 1"), 1, false); // One mask bit.
+    const auto reuse = pack("0 1 0 001 000000 00 0 1 1 0");
+    state.set_bind_zones(false);
+    reject(state, reuse, 1, false, 2048, true);
+    state.set_bind_zones(true);
+    const auto next = state.decode(reuse, 1, false, 2048, false);
+    CHECK(next.size() == 1 && next[0].zone_mask == 3 && !next[0].elevation && next[0].snap);
+
+    // Table 99 DEFAULT clears the zone and snap and disables elevation.
+    // Reusing render metadata on reactivation keeps that height setting.
+    const auto reset = state.decode(pack(
+        "0 1 0 011 000000 00 000001 00 000010 00 "
+        "1 0 "
+        "0 0 1 1 0 "
+        "0 1 0 1 010 0 000 0"), 1, false, 2048, false);
+    CHECK(reset.size() == 3 && !reset[0].active && reset[1].active && reset[1].gain == 1);
+    CHECK(reset[0].zone_mask == 0 && !reset[0].elevation && !reset[0].snap);
+    CHECK(reset[1].zone_mask == 0 && !reset[1].elevation && !reset[1].snap);
+    CHECK(reset[2].zone_mask == 0 && reset[2].elevation && !reset[2].snap);
+}
+
+void ajoc_zones() {
+    // Downmix and upmix share timing only. LFE receives table 99 DEFAULT
+    // without consuming the following dynamic object's zone bits.
+    const auto packet = pack(
+        "1 0 001 000001 01 0 1 0 0 1 011111 000000 1 0000 0 001 101 1 0 0 "
+        "0 1 0 1 0 0 1 011111 000000 1 0000 0 100 1 0 10101");
+    ooa::BitReader bits(packet);
+    ooa::ac4::OamdSchedule schedule;
+    OamdState downmix, upmix;
+    downmix.set_bind_zones(true);
+    upmix.set_bind_zones(true);
+    const auto d = downmix.decode_downmix(bits, 2, true, 2048, true, true, schedule);
+    const auto u = upmix.decode_upmix(bits, 2, true, 2048, true, true, &schedule);
+    std::uint64_t tail;
+    CHECK(bits.read(5, tail) && tail == 0b10101);
+    CHECK(d.size() == 2 && u.size() == 2);
+    CHECK(d[0].active && !d[0].elevation && !d[0].snap && d[0].zone_mask == 0);
+    CHECK(u[0].active && !u[0].elevation && !u[0].snap && u[0].zone_mask == 0);
+    CHECK(d[1].zone_mask == 5 && d[1].elevation && !d[1].snap);
+    CHECK(u[1].zone_mask == 0 && u[1].elevation && u[1].snap);
+    CHECK(u[1].sample_offset == 32 && u[1].ramp_samples == 512);
+}
+
 void levels_and_clock() {
     OamdState state;
     const auto updates = state.decode(pack(
@@ -207,6 +278,8 @@ int main() try {
     motion();
     precision();
     precision_boundaries();
+    zone_controls();
+    ajoc_zones();
     levels_and_clock();
     boundaries();
 } catch (std::string_view error) {

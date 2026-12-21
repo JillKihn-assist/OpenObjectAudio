@@ -30,6 +30,12 @@ public:
         unsigned decorrelators{}; // Declared in this input AU before QMF lookahead.
     };
 
+    void set_bind_zones(bool enabled) noexcept {
+        oamd_.set_bind_zones(enabled);
+#ifdef OOA_HAVE_AC4_AJOC
+        downmix_oamd_.set_bind_zones(enabled);
+#endif
+    }
     [[nodiscard]] Result decode(const Ac4Inspection& info, std::span<const std::uint8_t> bytes,
                                 bool multichannel = true, bool seven_channel = true);
     // Part 2, one direct dynamic object substream. channels() counts

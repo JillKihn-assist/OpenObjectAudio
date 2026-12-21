@@ -15,6 +15,8 @@ struct ObjectUpdate {
     bool active{};
     double gain{}, priority{}; // Linear amplitude and normalized priority.
     double x{}, y{}, z{}; // Left to right, front to back, floor to ceiling.
+    unsigned zone_mask{}; // Table 104 zone constraint code.
+    bool elevation{true}, snap{};
 };
 
 // A-JOC may reference the current AU's downmix timing in the upmix.
@@ -29,6 +31,8 @@ struct OamdSchedule {
 // then signal index. A global I-frame needs an update per object.
 class OamdState {
 public:
+    // Opt in only for consumers that receive the zone and snap properties.
+    void set_bind_zones(bool enabled) noexcept { bind_zones_ = enabled; }
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
                                                    bool independent, unsigned frame_samples, bool iframe_global);
     // Consume the core portion, preserving its own predictors. Only the
@@ -48,6 +52,7 @@ private:
                                            const OamdSchedule& schedule, bool iframe_global,
                                            Source source, bool lfe_first);
     std::vector<ObjectUpdate> previous_;
+    bool bind_zones_{};
 };
 
 } // namespace ooa::ac4

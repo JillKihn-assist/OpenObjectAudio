@@ -15,6 +15,7 @@ using namespace std::string_view_literals;
 // dynamic object properties inside either OAMD or audio substreams.
 struct Metadata {
     BitReader& bits;
+    bool bind_zones{};
 
     unsigned read(unsigned width = 1) {
         std::uint64_t value;
@@ -101,7 +102,7 @@ struct Metadata {
 
     struct Grid { double x, y, z; };
 
-    std::optional<Grid> render(const ObjectUpdate& u, bool no_delta) {
+    std::optional<Grid> render(ObjectUpdate& u, bool no_delta) {
         // PART_REUSE sends other, zone, position in that order.
         unsigned mask = 7;
         if (!no_delta) {
@@ -123,17 +124,17 @@ struct Metadata {
             }
         }
         if (mask & 2) {
-            if (!read()) {
-                // Table 103 indexes flags from the first transmitted bit.
-                // V1.2.1 table 137 gives the equivalent integer mask.
-                const auto flags = read(3);
-                if ((flags & 6) || ((flags & 1) && read(3)))
-                    throw "unsupported AC-4 OAMD zone constraints or snap"sv;
-            }
-        } else if (!u.active) {
-            // Table 99 disables elevation while inactive. Reactivation
-            // needs an explicit zone update for the point profile.
-            throw "unsupported AC-4 OAMD reuse of inactive zone defaults"sv;
+            // Tables 103–104. Flag [0] arrives first. A fresh group
+            // starts with all zones and elevation enabled, snap off.
+            const auto flags = read() ? 0 : read(3);
+            u.zone_mask = (flags & 1) ? read(3) : 0;
+            if (u.zone_mask == 7) throw "unsupported AC-4 OAMD reserved zone mask"sv;
+            u.elevation = !(flags & 2);
+            u.snap = (flags & 4) != 0;
+        }
+        if (!bind_zones && (u.zone_mask || !u.elevation || u.snap)) {
+            if (!(mask & 2) && !u.active) throw "unsupported AC-4 OAMD reuse of inactive zone defaults"sv;
+            throw "unsupported AC-4 OAMD zone constraints or snap"sv;
         }
         if ((mask & 4) && !read() && read(4))
             throw "unsupported AC-4 OAMD additional rendering properties"sv;
@@ -186,6 +187,11 @@ struct Metadata {
             if (dynamic) position = render(u, no_delta);
             u.active = true;
         }
+        if (!u.active || !dynamic) {
+            // §6.2.8.5 and table 99 DEFAULT also apply to LFE.
+            u.zone_mask = 0;
+            u.elevation = u.snap = false;
+        }
         std::array<int, 3> fifths{};
         if (read()) fifths = precision(dynamic && u.active, position.has_value());
         if (position) {
@@ -222,7 +228,7 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                                    const OamdSchedule& schedule, bool iframe_global,
                                                    Source source, bool lfe_first) {
-    Metadata md{bits};
+    Metadata md{bits, bind_zones_};
     const auto& times = schedule.times;
     const auto blocks = schedule.count;
     if (!blocks && iframe_global) throw "missing AC-4 OAMD I-frame update"sv;
