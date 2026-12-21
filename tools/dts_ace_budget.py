@@ -97,6 +97,7 @@ class Header:
     start: int           # First differential code or end of unsigned adjustments.
     adjustments: list    # Explicit adjustments per band in bits.
     primary: list        # Q10 intervals before refinement and band offsets.
+    symbols: list        # Primary Rice symbols in band/channel order.
     equal_residuals: bool
     first_mid_side: bool
 
@@ -193,7 +194,8 @@ def read_header(payload, prev, channels):
     else:
         raise ValueError(f'unexpected allocation model {model}')
     return Header(bits.data, lts, coded, ms_mono, model, parameter, k, bits.position,
-                  adjustments, primary_ranges(symbols, prev, channels), channels == 2 and symbols[::2] == symbols[1::2],
+                  adjustments, primary_ranges(symbols, prev, channels), symbols,
+                  channels == 2 and symbols[::2] == symbols[1::2],
                   bool(modes and modes[0]))
 
 
