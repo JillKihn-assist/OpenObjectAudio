@@ -3,6 +3,7 @@
 #include "../src/platform/wasapi_session.hpp"
 #include "fixtures/dts_audio.hpp"
 #include "fixtures/ffmpeg/mono_frame.hpp"
+#include "fixtures/hdmi_mat.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -70,7 +71,7 @@ struct Endpoint {
     std::vector<std::int64_t> periods;
     Bytes packet, received;
     unsigned opens{}, reactivations{}, starts{}, stops{}, gets{}, releases{}, waits{}, polls{}, reads{};
-    int open_error{}, wait_error{}, get_error{}, release_error{}, stop_error{}, imprecise{};
+    int open_error{}, wait_error{}, get_error{}, release_error{}, stop_error{}, position_error{}, imprecise{};
     bool active{}, acquired{};
     std::uint64_t ticks{}, qpc{};
     int open(const wchar_t* name, const std::array<std::uint8_t, 52>& format) {
@@ -126,10 +127,10 @@ struct Endpoint {
     }
     int position(std::uint64_t& value, std::uint64_t& timestamp) {
         ++reads;
-        if (imprecise > 0) { --imprecise; return 1; }
         value = ticks;
         timestamp = ++qpc;
-        return 0;
+        if (imprecise > 0) { --imprecise; return 1; } // S_FALSE still supplies both values.
+        return position_error;
     }
     void wait_for_clock() { ++polls; ticks = 3 * received.size() / stride; }
     int close(bool started) {
@@ -203,11 +204,7 @@ void carriers() {
     deliver(hd, stereo, 1024);
 
     Source mat(OOA_TRANSPORT_TRUEHD_MAT);
-    // Synthetic two-channel FBA major sync from truehd_probe.py.
-    mat.push({0x80,0x1b,0xff,0xd8,0xf8,0x72,0x6f,0xba,0x00,0x07,0x80,0x0f,0xb7,0x52,0x00,0x00,
-              0x00,0x00,0x8c,0x7f,0x10,0x14,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x4c,0xa0,
-              0x20,0x0a,0xf1,0xea,0x00,0x00,0x01,0x10,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-              0x00,0x02,0xd2,0x80,0xf3,0xd8});
+    mat.push(hdmi_fixture::major_sync());
     deliver(mat, stereo, 1280);
 
     Endpoint device;
@@ -398,6 +395,40 @@ void stalled_drain() {
     }
 }
 
+void imprecise_clock() {
+    // Three MAT periods span five device packets. Both readings on every
+    // event and on the final drain poll report reduced precision.
+    Source source(OOA_TRANSPORT_TRUEHD_MAT);
+    for (const auto& unit : hdmi_fixture::mat_units()) source.push(unit);
+    source.finish();
+    Endpoint device;
+    device.frames = 2304;
+    device.imprecise = 2 * (5 + 1);
+    Session session(device);
+    auto status = session.start(L"id", source.queue, stereo);
+    while (status.state == State::running) status = session.pump(1000);
+    CHECK(status.state == State::drained && !status.hresult && device.received == source.wire);
+    CHECK(device.waits == 5 && device.polls == 1 && device.reads == 12);
+    CHECK(status.submitted_frames == 11520 && status.clock_position == 3 * status.submitted_frames);
+    CHECK(status.qpc_100ns == device.reads && device.stops == 1);
+
+    Source next;
+    next.push(eac3_fixture::ac3_mono());
+    next.finish();
+    Endpoint lost;
+    Session interrupted(lost);
+    CHECK(interrupted.start(L"id", next.queue, mono).state == State::running);
+    CHECK(interrupted.pump(1000).state == State::running);
+    const auto previous = interrupted.pump(1000);
+    CHECK(previous.state == State::running && previous.clock_position > 0);
+    lost.imprecise = 1;
+    lost.position_error = Endpoint::disconnected;
+    const auto failure = interrupted.pump(1000);
+    CHECK(failure.state == State::interrupted && failure.hresult == Endpoint::disconnected);
+    CHECK(failure.clock_position == previous.clock_position && failure.qpc_100ns == previous.qpc_100ns);
+    CHECK(lost.reads == 4 && lost.releases == 3 && lost.stops == 1);
+}
+
 void failures() {
     Endpoint device;
     Session session(device);
@@ -410,13 +441,12 @@ void failures() {
     CHECK(session.start(L"alternate", unsupported.queue, mono).state == State::running);
     CHECK(session.stop().state == State::stopped);
 
-    for (int error : {Endpoint::timed_out, Endpoint::disconnected, 1}) {
+    for (int error : {Endpoint::timed_out, Endpoint::disconnected}) {
         Source source;
         source.push(eac3_fixture::ac3_mono());
         CHECK(session.start(L"id", source.queue, mono).state == State::running);
         if (error == Endpoint::timed_out) device.wait_error = error;
         if (error == Endpoint::disconnected) device.get_error = error;
-        if (error == 1) device.imprecise = 2;
         auto status = session.pump(1000);
         CHECK(status.state == Endpoint::failure(error) && status.hresult == error);
         CHECK(status.submitted_frames == 512 && !device.active);
@@ -426,7 +456,7 @@ void failures() {
     struct ClockJump : Endpoint {
         int position(std::uint64_t& value, std::uint64_t& timestamp) {
             const auto hr = Endpoint::position(value, timestamp);
-            if (reads == 3) value = 0;
+            if (reads == 4) value = 0;
             return hr;
         }
     } jump;
@@ -437,6 +467,7 @@ void failures() {
     CHECK(moving.start(L"id", source.queue, mono).state == State::running);
     CHECK(moving.pump(1000).state == State::running);
     CHECK(moving.pump(1000).state == State::running);
+    jump.imprecise = 2; // Reduced precision still requires a monotonic clock.
     CHECK(moving.pump(1000).state == State::discontinuity);
     CHECK(jump.stops == 1 && !jump.polls);
 }
@@ -449,6 +480,7 @@ int main() {
     buffer_retry();
     drain_deadline();
     stalled_drain();
+    imprecise_clock();
     failures();
     return 0;
 }

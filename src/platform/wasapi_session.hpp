@@ -86,9 +86,10 @@ class Session {
     bool sample_clock(typename Clock::time_point pump_start, std::chrono::milliseconds timeout) noexcept {
         std::uint64_t position{}, qpc{};
         auto hr = device_.position(position, qpc);
-        // S_FALSE indicates an imprecise reading. Bound the retry.
+        // S_FALSE still supplies a position/QPC pair. Retry once for
+        // better precision, then validate the latest successful reading.
         if (hr == 1) hr = device_.position(position, qpc);
-        if (hr) {
+        if (hr < 0) {
             failed(hr);
             return false;
         }
