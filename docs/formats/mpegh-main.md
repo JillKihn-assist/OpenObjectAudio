@@ -18,7 +18,7 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 ```
 
 - [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4。`mpegh-fd` 要求单个声道组继承参考布局或指定完全相同的扬声器序列。`mpegh-oam` 读取[含点对象的节目](#低延迟对象元数据)，`mpegh-oam-spread` 还接收[对象扩散](#对象扩散)。首个音频元素前可声明 AudioPreRoll。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
-- [频域声道对](../../src/mpegh/cpe.cpp)可共用窗序列与窗形，也可[逐声道独立选窗](#左右声道独立选窗)。支持左右独立频带数，共窗时可应用全带和逐带 M/S。基础能力覆盖独立长正弦窗帧。[相依帧](#相依帧与随机进入)、[长短窗切换](#长短窗切换)、[KBD 窗与 TNS](#kbd-窗与-tns)分别查询对应能力。当前频域解码要求关闭预测立体声、LTPF、FDP、混叠对称和 FAC。纯声道和声场模式还要求关闭接收端延迟补偿。
+- [频域声道对](../../src/mpegh/cpe.cpp)可共用窗序列与窗形，也可[逐声道独立选窗](#左右声道独立选窗)。支持左右独立频带数，共窗时可应用全带和逐带 M/S。基础能力覆盖独立长正弦窗帧。[相依帧](#相依帧与随机进入)、[长短窗切换](#长短窗切换)、[KBD 窗与 TNS](#kbd-窗与-tns)分别查询对应能力。ABI 1.83 起还支持[预测立体声](#预测立体声)。当前频域解码要求关闭 LTPF、FDP、混叠对称和 FAC。纯声道和声场模式还要求关闭接收端延迟补偿。
 - 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍叠加其合成尾部。随机进入时从带预卷的独立帧或更早的独立帧开始。`--preroll N` 在编码时间轴丢弃前 N 个主访问单元（AU）的输出。内嵌预卷只计入 `embedded_preroll_units`。
 - 默认 `coded` 按编码顺序输出。`--timeline movie` 校验每帧的累计时刻，按照编辑表播放，替代手动预卷。报告 `frames` 为每路输出长度，`access_units` 为贡献样本的主 AU 数。同一段重复使用只解码一次。
 
@@ -61,14 +61,22 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 
 级别同时限制[核心解码的信号数](https://cdn.standards.iteh.ai/samples/69561/ec70834608554951a3f0a93c53e419bb/ISO-IEC-23008-3-2015-Amd-3-2017.pdf#page=10)和参考布局。上表适用于固定环境分配。
 
-[解码器](../../src/mpegh/hoa.hpp)限定单层、`HoaOrder=MinAmbHoaOrder`，所有传输槽固定分配给环境分量。屏幕相对位置、近场补偿、相位去相关、子带预测和参数子带均关闭。独立 AU 传送绝对增益历史。相依 AU 可沿用历史或重新发送。配置见 [ISO/IEC 23008-3 修订表 188](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=9)，级别限制见 [ISO/IEC 23008-9 §5.34.2.14–16](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=52)。
+纯固定模式的[解码器](../../src/mpegh/hoa.hpp)限定单层、`HoaOrder=MinAmbHoaOrder`，所有传输槽固定分配给环境分量。屏幕相对位置、近场补偿、相位去相关、子带预测和参数子带均关闭。独立 AU 传送绝对增益历史。相依 AU 可沿用历史或重新发送。配置见 [ISO/IEC 23008-3 修订表 188](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=9)，级别限制见 [ISO/IEC 23008-9 §5.34.2.14–16](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=52)。
 
-1. 还原各槽增益。传输槽数为 N，偏置 B = ⌈log₂(1.5 N)⌉。最大指数取 E，绝对历史用 ⌈log₂(E+B+1)⌉ 位传送，减 B 得 p。一元码前导零数为 0、1、z≥2 时，变化量 d 分别为 0、−1、z−1。末态 p′=p−d。实现接收 p 和 p′ 在 [−B,E] 内、d 在 [−1,6] 内的组合。平滑帧的第 i 点乘以 2⁻ᵖ × (0.75+0.25 cos(πi/1023))⁻ᵈ。例外位为 1 时整帧乘以 2 的 −p′ 次方。参见[增益编码](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_spatial_encoder.c#L66-L105)和[逆增益](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_inverse_dyn_correction.c#L104-L132)。
+1. 还原各槽增益。输出分量数为 L，偏置 B = ⌈log₂(1.5 L)⌉。最大指数取 E，绝对历史用 ⌈log₂(E+B+1)⌉ 位传送，减 B 得 p。一元码前导零数为 0、1、z≥2 时，变化量 d 分别为 0、−1、z−1。末态 p′=p−d。实现接收 p 和 p′ 在 [−B,E] 内、d 在 [−1,6] 内的组合。平滑帧的第 i 点乘以 2⁻ᵖ × (0.75+0.25 cos(πi/1023))⁻ᵈ。例外位为 1 时整帧乘以 2 的 −p′ 次方。参见[增益编码](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_spatial_encoder.c#L66-L105)和[逆增益](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_inverse_dyn_correction.c#L104-L132)。
 2. 一阶将四个槽依次投影到正四面体的顶点。第一路在正上方，后三路的仰角正弦为 −1/3，方位为 0°、+120°、−120°，向左为正。每路单位方向 (x,y,z) 对应列向量 (1,√3y,√3z,√3x)，各路乘以对应列后相加。归一化见 [ETSI TS 103 589 表 4](https://www.etsi.org/deliver/etsi_ts/103500_103599/103589/01.01.01_60/ts_103589v010101p.pdf#page=11)，可与[编码端逆矩阵](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L1163-L1169)核对。
 3. 二、三阶按传输顺序使用 9 或 16 个 [Fliege–Maier 球面节点](https://www.personal.soton.ac.uk/jf1w07/nodes/nodes.html)。方向从[参考编码变换](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L1170-L1284)的逆矩阵第一阶行求得，再与原始节点核对。每个方向计算 N3D 实球谐，按 ACN = ℓ(ℓ+1)+m 排列，负 m 取正弦，正 m 取余弦，省去 Condon–Shortley 相位。每个输出分量是该行与各槽信号的内积。[实球谐递推](../../src/hoa_basis.hpp)与 AllRAD 共用，球面积分权重只用于后续扬声器解码。
 4. 在完整 1,024 点上处理增益和声场，再按原 AU 时钟裁剪。声场变换自身增加 0 个采样点延迟。Python 的 `block.scene()` 用全部分量创建一个 HOA 元素。扬声器渲染消费重构后的系数。整帧裁去时保留频谱和增益历史。
 
-[自写信号测试](../../tests/mpegh_hoa.py)以各槽不同的频谱逐样本对照[独立递推](../../tests/fixtures/mpegh_hoa_higher.py)，覆盖单路和成对元素、元素数转义、逐元素长度、增益变化、预卷、整帧裁剪、电影编辑、扬声器及双耳输出。可变环境分配、主导方向或向量、四阶及以上编码及完整第三方解码器互通仍待验证。
+[自写信号测试](../../tests/mpegh_hoa.py)以各槽不同的频谱逐样本对照[独立递推](../../tests/fixtures/mpegh_hoa_higher.py)，覆盖单路和成对元素、元素数转义、逐元素长度、增益变化、预卷、整帧裁剪、电影编辑、扬声器及双耳输出。可变环境分配、向量信号、四阶及以上编码及完整第三方解码器互通仍待验证。
+
+## 方向与环境混合声场
+
+ABI 1.83 可选用[本地 900 点方向表](../../third_party/mpegh-hoa/README.md)。开启后仍使用 `ooa_streams decode mpegh-hoa`。输入为单层，输出阶次 N 取 1–3，环境阶次 M 取 0 至 N−1。输出有 L=(N+1)² 个分量。LC 1 最高二阶，LC 2–4 最高三阶，另按等级核对实际传输信号数和参考布局。仅接收 `DiffOrder=0`、关闭空间预测和子带工具的组合。配置及方向索引见 [ISO/IEC 23008-9 §5.18.9、§5.19](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=34)。
+
+环境槽数 A=(M+1)²，传输槽数 T 满足 A<T≤L。前 T−A 槽逐帧给出类型 0 和 10 位方向索引，末 A 槽投影到最低 A 个 ACN 分量，M=0 时只加到 W。每个方向槽按上节的 L 还原增益，以该方向的 N3D 实球谐值投影到全部 L 个分量。以二阶、M=0、T=2 为例，第一路是方向信号，第二路叠加到 W，每个输出采样点仍有九个分量。
+
+索引 1–900 按文件顺序选择 XYZ 方向。相邻索引均有效时，第 i 个样本取新列权重 sin²(πi/2048)，其余为旧列权重，两列都作用于本帧同一槽。仅一端为 0 时整帧沿用有效列，连续两帧为 0 时该槽无贡献。冷启动与重置清空方向，预卷和全部裁去的 AU 仍推进历史。独立 AU 刷新增益，保留连续播放的方向过渡。[参考方向合成](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L166-L287)与[独立测试](../../tests/mpegh_directions.py)分别用于核对过渡和最终分量。
 
 ## 声道组和扬声器顺序
 
@@ -156,12 +164,20 @@ ABI 1.69 的 `OOA_CAP_MPEGH_FD_SEPARATE` 支持 `common_window=0`。每路在全
 
 独立窗没有 M/S 和共用 TNS 滤波器，允许单侧或双侧分别传输 TNS。`tns_on_lr` 指定滤波与 M/S 的先后，独立窗下两种取值均对传输滤波器的声道执行一次。可对照 [MPEG-H 字段顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/FDK_tools_rom.cpp#L1139-L1152)和[逐路 TNS 处理](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_ext_ch_ele.c#L1752-L1918)。
 
+## 预测立体声
+
+ABI 1.83 的 `OOA_CAP_MPEGH_FD_PREDICTION` 覆盖共窗声道对的 `ms_mask_present=3`。每两个比例因子带共用一个选择位和一组系数，奇数尾带单独生效。全选或按窗组发掩码，未选带保留左右谱并清零该带预测系数。频向差分取同组上一对，时向差分取上一窗组，跨 AU 时取上一帧末组。长短变换切换时重置历史。实数模式将虚部清零。字段见 [MPEG-H 一致性表 22](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=64)。
+
+按 [ISO/IEC 23003-3:2020 §7.7.2.3](https://www.iso.org/standard/76385.html)，下混实部 A、估算的虚部 I 和传输残差 B 还原为 S = B − 0.1 × (qᵣ A + qᵢ I)，输出 L = A + S、R = ±(A − S)，符号由预测方向决定。复数模式的七抽头 MDST 核由[窗函数积分](../../src/mpegh/cpe.cpp)生成。首窗可以使用前帧末窗，后续短窗使用本帧的前一短窗。各声道对独立保存系数与频谱。跨帧递推超出 float 频谱范围时返回不支持。
+
+独立 AU 关闭跨帧下混和时间差分，首窗核仍受前沿窗形影响。冷启动假定首窗左右形状相同，连续播放使用前一帧的尾沿。若内嵌的单个预卷 AU 恰逢换窗，首次可听输出可能与连续播放不同。要求逐样本一致时从更早、具有相同前沿历史的独立点开始解码，再丢弃前置输出。[换窗回归](../../tests/mpegh_prediction.py)分别对照冷启动、连续播放和提前进入。
+
 ## KBD 窗与 TNS
 
 ABI 1.66 起，`OOA_CAP_MPEGH_FD_KBD` 表示支持 Kaiser–Bessel 派生窗，`OOA_CAP_MPEGH_FD_TNS` 表示支持时域噪声整形。两项均由码流选择，输出块长度和采样率保持不变。窗形与频谱处理顺序见 [ISO/IEC 23003-3:2020 §7.8–7.9](https://www.iso.org/standard/76385.html)。
 
 - `window_shape` 为 0 时使用正弦窗，为 1 时使用 KBD 窗。KBD 参数 α 按上升沿或下降沿长度选择，1,024 点为 4，128 点为 6。冷启动首帧两端采用当前窗形。连续播放时，首个变换的前沿沿用上一帧窗形，当前帧其余各沿使用本帧窗形。内嵌预卷会建立首个主 AU 的前沿和重叠历史。
-- TNS 支持共用滤波器、各声道独立滤波器和单侧滤波器。`tns_on_lr=0` 时先滤波再执行 M/S，`tns_on_lr=1` 时先执行 M/S 再滤波。每个长变换最多 3 个滤波器、最高 15 阶，每个短变换最多 1 个滤波器、最高 7 阶。各短窗独立传输滤波器，即使属于同一比例因子组。每个滤波器独立初始化，支持双向扫描和 3 位、4 位系数分辨率，压缩时每个系数少传一位。
+- TNS 支持共用滤波器、各声道独立滤波器和单侧滤波器。`tns_on_lr=0` 时先滤波再执行 M/S 或立体声预测，`tns_on_lr=1` 时先还原左右声道再滤波。每个长变换最多 3 个滤波器、最高 15 阶，每个短变换最多 1 个滤波器、最高 7 阶。各短窗独立传输滤波器，即使属于同一比例因子组。每个滤波器独立初始化，支持双向扫描和 3 位、4 位系数分辨率，压缩时每个系数少传一位。
 - 滤波区间从最高频带向下划分，零阶滤波器保留对应频带的原频谱。48 kHz 长、短变换的频带总数分别为 49、14，滤波上限分别为 40、14，再按该声道的 `max_sfb` 截取。长变换索引 672 及以上的系数保持原值。
 
 ## 相依帧与随机进入

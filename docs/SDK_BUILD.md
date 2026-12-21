@@ -96,6 +96,8 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 | 1.78 | `mpegh_fd_mae_position` | `OOA_CAP_MPEGH_FD_MAE_POSITION` | [对象位置交互](formats/mpegh-main.md#对象位置和下混条件) |
 | 1.78 | `mpegh_fd_mae_downmix` | `OOA_CAP_MPEGH_FD_MAE_DOWNMIX` | 按下混 ID 选择预设条件 |
 | 1.82 | `mpegh_fd_hoa_higher` | `OOA_CAP_MPEGH_FD_HOA_HIGHER` | [二、三阶固定声场](formats/mpegh-main.md#固定环境声场)，与 `OOA_MPEGH_FD_HOA` 一起启用 |
+| 1.83 | `mpegh_fd_prediction` | `OOA_CAP_MPEGH_FD_PREDICTION` | [实数和复数立体声预测](formats/mpegh-main.md#预测立体声)，按声道对选择 |
+| 1.83 | `mpegh_fd_hoa_directions` | `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` | [方向信号与固定环境](formats/mpegh-main.md#方向与环境混合声场)，需本地节点表 |
 
 宿主查询上表各项时将 `ooa_capability_query.required_flags` 设为零。创建时，`ooa_mpegh_config.required_flags = 0` 保持立体声行为。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 
@@ -104,6 +106,8 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 读取对象时，以零标志查询 `OOA_CAP_MPEGH_FD_OBJECTS`。确认可用后，将 `ooa_mpegh_config.required_flags` 设为 `OOA_MPEGH_FD_OBJECTS`（值为 4）。读取点对象时单独使用这一标志。接收扩散前查询 `OOA_CAP_MPEGH_FD_SPREAD`，在创建时加上 `OOA_MPEGH_FD_SPREAD`，并提供覆盖 `object_spreads` 的输出容量。
 
 对象模式下，`ooa_mpegh_block` 的容量须覆盖 ABI 1.71 的 `object_updates`。交错 PCM 的前 `channels - object_count` 路为声床，随后是各对象的干声。OAM 更新中的 `signal_index` 从零开始索引这组 PCM。要得到目标扬声器的混音，需另行渲染。详见 [MPEG-H 的 C 接口](HOST_API.md#mpeg-h-的-c-接口)。
+
+需要验证方向型 HOA 时，按[节点表说明](../third_party/mpegh-hoa/README.md)将原始文件放在源码树外，直接配置 CMake 并指定 `-DOOA_MPEGH_HOA_NODES=/path/to/900.txt`。构建时校验摘要和坐标，运行时直接使用编译进库的表。常规 `build_sdk.py` 构建会清空此选项，分发包不包含方向表。
 
 ### AC-4 ASF
 
@@ -135,6 +139,8 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive_core`（1.73） | `OOA_AC4_AJOC_ADAPTIVE_CORE` | [下混对象](formats/ac4-ajoc.md#自适应-core)与第一段 OAMD 更新 |
 
 自适应模式接收 1–16 路全频下混，最多重构 17 个全频动态对象，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa_streams decode ac4-ajoc-adaptive`。
+
+ABI 1.83 起，`--with-ac4-ajoc` 同时提供 `ac4_ajoc_group_timing`，支持[独立 OAMD 子流的组时序](formats/ac4-oamd.md#a-joc-组时序)。
 
 自适应 Core 采用 QMF 分析与合成，直接支持全部帧率索引 0–13。选择 Full 并单独使用任一重构模式标志时，C 读取器接收帧率索引 13。ABI 1.68 起，`--with-ac4-ajoc` 同时提供 `ac4_ajoc_rates`。要接收索引 0–12 的 48 kHz 输出，C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_RATES`，创建时将 `OOA_AC4_AJOC_RATES` 与所选对象模式标志按位或。Python 封装和 `ooa_streams` 在能力可用时自动启用。静态下混沿用 `OOA_AC4_AJOC_CORE`。
 

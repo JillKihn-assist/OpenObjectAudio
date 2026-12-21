@@ -60,6 +60,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.79 | `ac4_oamd_precision` |
 | 1.80 | `ac4_oamd_zones` |
 | 1.82 | `mpegh_fd_hoa_higher`、`ac4_oamd_divergence` |
+| 1.83 | `mpegh_fd_prediction`、`ac4_ajoc_group_timing`、`mpegh_fd_hoa_directions` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -213,7 +214,7 @@ with library.ac4_reader(ajoc="wet") as reader:
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
 | `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
-| `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶 |
+| `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽 |
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1），例如 9.1.6 的 16 路信号。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
@@ -247,7 +248,9 @@ def decode_mha1(library, raw_config, samples, skip_aus=0, *, bed=False, objects=
 
 `ooa.mpegh.MpeghBlock` 对应一个外层 AU。`pcm` 是 Python 自有的 float32 `array('f')`，长度为 `frames * channels`。在声床和对象模式下，前 `bed_channels` 路声床的 `pcm[i::channels]` 对应 `cicp_speakers[i]` 和 `speakers[i]`。其余 `object_count` 路为对象干声。PCM、索引和名称在重置或关闭后仍可读取。ABI 1.63–1.69 的输出固定为 `cicp_layout=2`、`cicp_speakers=(0, 1)`、`speakers=("L", "R")`。
 
-固定环境声场返回 `hoa_order` 为 1、2 或 3，`hoa_normalization="n3d"`，`bed_channels` 与 `object_count` 均为零。`pcm[i::channels]` 对应从零开始的第 i 个 ACN 分量，前三阶分别含 4、9、16 路。`block.scene()` 将全部分量绑定为一个 HOA 元素。下方渲染示例将 `bed=True` 改为 `hoa=True` 即可用于声场节目。
+立体声预测和 [A-JOC 组时序](formats/ac4-oamd.md#a-joc-组时序)按码流启用，宿主可分别查询 `mpegh_fd_prediction` 和 `ac4_ajoc_group_timing`。
+
+固定环境和[方向型声场](formats/mpegh-main.md#方向与环境混合声场)均返回 `hoa_order` 为 1、2 或 3，`hoa_normalization="n3d"`，`bed_channels` 与 `object_count` 均为零。`pcm[i::channels]` 对应从零开始的第 i 个 ACN 分量，前三阶分别含 4、9、16 路。`block.scene()` 将全部分量绑定为一个 HOA 元素。下方渲染示例将 `bed=True` 改为 `hoa=True` 即可用于声场节目。
 
 按 `speakers` 区分声道数相同的布局。例如 CICP 12 和 14 都有八路，前者末两路是后方的 `Lb/Rb`，后者为前上方的 `Tfl/Tfr`。CICP 19 的顺序为 `L, R, C, LFE, Lb, Rb, Lss, Rss, Tfl, Tfr, Tbl, Tbr`。其中 `Lb/Rb` 的方位角为 ±135°，`Lss/Rss` 为 ±90°，其他布局中的 `Ls/Rs` 为 ±110°。
 
