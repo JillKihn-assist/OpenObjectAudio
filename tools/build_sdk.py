@@ -122,6 +122,7 @@ AC4_ASF_EXTENSIONS = {
     "ac4_oamd_precision": 79,
     "ac4_oamd_zones": 80,
     "ac4_oamd_divergence": 82,
+    "ac4_hfr": 84,
 }
 AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_wet": 66,

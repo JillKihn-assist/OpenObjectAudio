@@ -1304,6 +1304,8 @@ struct PcmExport {
 void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output, std::string_view format,
                 std::uint64_t preroll, bool movie_time, std::ostream& summary) {
     ac4::AsfDecoder decoder;
+    decoder.set_allow_hfr(true);
+    std::uint64_t group_offset{}, transmissions{};
     const bool core = format == "ac4-ajoc-core", adaptive = format == "ac4-ajoc-adaptive";
     const bool qin = format == "ac4-ajoc-adaptive-core-qin";
     const bool adaptive_core = qin || format == "ac4-ajoc-adaptive-core";
@@ -1317,6 +1319,8 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     std::deque<std::uint64_t> pending;
     double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset) {
+        if (!decoder.assembling()) group_offset = offset;
+        ++transmissions;
         ac4::AsfDecoder::Result result;
         try {
             if (core) result = decoder.decode_ajoc_core(info, data);
@@ -1327,13 +1331,14 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
             else if (direct) result = decoder.decode_objects(info, data, false, direct_qmf);
             else result = decoder.decode(info, data);
         } catch (const ac4::PcmOverflow& error) {
-            fail(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding] : offset, error.message);
+            fail(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding] : group_offset, error.message);
         }
-        if (!result.error.empty()) fail(offset, result.error);
+        if (!result.error.empty()) fail(group_offset, result.error);
+        if (decoder.assembling()) return;
         if (core || adaptive_core || reconstruct)
             downmix_count = info.groups[info.programs.front().groups.front()].audio.front().ajoc_downmix_count;
         if (wet) max_decorrelators = std::max(max_decorrelators, result.decorrelators);
-        pending.push_back(offset);
+        pending.push_back(group_offset);
         min_level = std::min(min_level, result.input.dialnorm_dbfs);
         max_level = std::max(max_level, result.input.dialnorm_dbfs);
         drc_frames += result.input.drc;
@@ -1366,6 +1371,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
             input.advance(info.consumed_bytes);
         }
     }
+    if (decoder.assembling()) fail(group_offset, "truncated AC-4 audio fragment sequence");
     try {
         for (auto tail = decoder.finish(); !tail.empty(); tail = decoder.finish()) {
             sink.emit(tail, decoder.channels());
@@ -1406,8 +1412,12 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         summary << R"(,"lfe_signal_index":0)";
     const auto stage = direct_qmf ? "direct_qmf" : adaptive_core ? "ajoc_core_qmf"
                      : wet ? "ajoc_wet_qmf" : reconstruct ? "ajoc_dry_qmf" : "imdct";
+    if (decoder.rate_fraction() > 1)
+        summary << R"(,"rate_fraction":)" << decoder.rate_fraction()
+                << R"(,"transmission_frames":)" << transmissions
+                << R"(,"audio_frame_rate_index":)" << decoder.frame_rate_index();
     summary << R"(,"stage":")" << (decoder.frame_rate_index() == 13 ? "" : "resampled_") << stage << '"'
-            << R"(,"frame_rate_index":)" << decoder.frame_rate_index()
+            << R"(,"frame_rate_index":)" << decoder.transmission_index()
             << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
             << R"(,"input_metadata":{"drc_frames":)" << drc_frames << R"(,"dialogue_frames":)" << dialogue_frames
             << R"(,"emdf_payloads":)" << emdf_payloads << '}'

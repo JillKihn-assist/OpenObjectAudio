@@ -26,7 +26,8 @@ struct AsfSpectrum {
 
 // One SIMPLE/ASF element (Part 1 channels, Part 2 A-JOC downmix
 // or direct dynamic objects without explicit LFE). Supply the audio_size byte
-// range at rate_factor = rate_fraction = 1. Overlap belongs to synthesis.
+// range of a complete codec frame with the codec rate index and the
+// first transmission counter. Overlap belongs to synthesis.
 [[nodiscard]] AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
                                     std::span<const std::uint8_t> audio_data);
 

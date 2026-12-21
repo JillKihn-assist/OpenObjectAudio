@@ -345,7 +345,8 @@ OOA_LAYOUT(ooa_ac4_block,
     OOA_FIELD_END(input_dialnorm_dbfs), OOA_FIELD_END(drc_present), OOA_FIELD_END(dialogue_present),
     OOA_FIELD_END(emdf_payloads), OOA_FIELD_END(reserved_after_emdf), OOA_FIELD_END(channel_mode),
     OOA_FIELD_END(reserved_after_channel_mode), OOA_FIELD_END(object_update_count), OOA_FIELD_END(object_updates),
-    OOA_FIELD_END(object_zones), OOA_FIELD_END(object_divergence))
+    OOA_FIELD_END(object_zones), OOA_FIELD_END(object_divergence), OOA_FIELD_END(rate_fraction),
+    OOA_FIELD_END(audio_frame_rate_index))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))

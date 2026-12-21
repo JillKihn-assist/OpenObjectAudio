@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 83u
+#define OOA_ABI_MINOR 84u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -247,7 +247,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_MPEGH_FD_MAE_POSITION, OOA_CAP_MPEGH_FD_MAE_DOWNMIX,
        OOA_CAP_AC4_OAMD_PRECISION, OOA_CAP_AC4_OAMD_ZONES,
        OOA_CAP_MPEGH_FD_HOA_HIGHER, OOA_CAP_AC4_OAMD_DIVERGENCE,
-       OOA_CAP_MPEGH_FD_PREDICTION, OOA_CAP_AC4_AJOC_GROUP_TIMING, OOA_CAP_MPEGH_FD_HOA_DIRECTIONS };
+       OOA_CAP_MPEGH_FD_PREDICTION, OOA_CAP_AC4_AJOC_GROUP_TIMING, OOA_CAP_MPEGH_FD_HOA_DIRECTIONS,
+       OOA_CAP_AC4_HFR };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1684,7 +1685,8 @@ typedef struct {
 /* ABI 1.61. Optional Part 1 SIMPLE / ASF reader, pre-gain PCM.
    OOA_ACCESS_UNIT accepts one raw_ac4_frame per push (one MP4 sample).
    OOA_BYTE_STREAM accepts arbitrary chunks of AC40/AC41 sync frames.
-   A reader has one sample rate, frame rate and channel layout per epoch.
+   A reader has one sample rate, transmission frame rate, rate fraction
+   and channel layout per epoch.
    ABI 1.83. Query OOA_CAP_AC4_AJOC_GROUP_TIMING with zero flags.
    A-JOC object outputs follow the signalled group OAMD schedule
    automatically when selected by the stream. */
@@ -1697,8 +1699,8 @@ enum {
     /* ABI 1.63. Query OOA_CAP_AC4_ASF_SEVEN_CHANNELS for modes 5-10.
        Implies MULTICHANNEL. Supply an output prefix through channel_mode. */
     OOA_AC4_ASF_SEVEN_CHANNELS = 4u,
-    /* ABI 1.64. Query OOA_CAP_AC4_DIRECT_OBJECTS. For raw signals use alone with
-       a block through channel_mode. Object signals are not a speaker bed. */
+    /* ABI 1.64. Query OOA_CAP_AC4_DIRECT_OBJECTS. For raw signals omit BIND_OAMD
+       and supply a block through channel_mode. Object signals are in coded order. */
     OOA_AC4_DIRECT_OBJECTS = 8u,
     /* Query OOA_CAP_AC4_OAMD. Combine only with DIRECT_OBJECTS and
        supply a block through object_updates. ABI 1.79: query
@@ -1719,8 +1721,8 @@ enum {
        downmix returns OOA_AC4_OBJECT_SIGNALS_LFE_FIRST. */
     OOA_AC4_AJOC_WET = 128u,
     /* ABI 1.68. Query OOA_CAP_AC4_AJOC_RATES with zero flags. Combine
-       with OBJECTS, WET or ADAPTIVE for frame rate indices 0..12. Here
-       up to three AUs may be pending. Call ac4_finish until OOA_END. */
+       with OBJECTS, WET or ADAPTIVE for audio frame rate indices 0..12.
+       Up to three audio frames may be pending. Call ac4_finish until OOA_END. */
     OOA_AC4_AJOC_RATES = 256u,
     /* ABI 1.72. Query OOA_CAP_AC4_AJOC_ADAPTIVE with zero flags.
        Reconstruct objects from an adaptive downmix with dry or wet
@@ -1739,7 +1741,7 @@ enum {
     /* ABI 1.75. Query OOA_CAP_AC4_DIRECT_QMF with zero flags.
        Use only with DIRECT_OBJECTS, optionally with BIND_OAMD.
        Align direct signals to the A-JOC QMF clock at all frame rates.
-       Allow 1 to 3 AUs of lookahead and drain until OOA_END. */
+       Allow 1 to 3 audio frames of lookahead and drain until OOA_END. */
     OOA_AC4_DIRECT_QMF = 4096u,
     /* ABI 1.80. Query OOA_CAP_AC4_OAMD_ZONES with zero flags.
        Requires DIRECT_OBJECTS with BIND_OAMD, or an A-JOC object
@@ -1747,7 +1749,13 @@ enum {
     OOA_AC4_BIND_ZONES = 8192u,
     /* ABI 1.82. Query OOA_CAP_AC4_OAMD_DIVERGENCE with zero flags.
        Combine with BIND_ZONES. Supply a block through object_divergence. */
-    OOA_AC4_BIND_DIVERGENCE = 16384u
+    OOA_AC4_BIND_DIVERGENCE = 16384u,
+    /* ABI 1.84. Query OOA_CAP_AC4_HFR with zero flags. Combine with
+       DIRECT_OBJECTS or one A-JOC mode to accept audio frames split
+       across 2 or 4 transmission AUs as well as ordinary frames. For
+       fragmented OBJECTS, WET or ADAPTIVE also set OOA_AC4_AJOC_RATES.
+       Supply a block through audio_frame_rate_index on push and finish. */
+    OOA_AC4_HFR = 32768u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -1776,8 +1784,14 @@ typedef struct {
    1: C. 2: L,R. 5: L,R,C,Ls,Rs. 6: L,R,C,Ls,Rs,LFE.
    start_sample and access_unit count from zero after create/reset.
    source_byte_offset counts input bytes, excluding any container headers.
-   Metadata belongs to this output AU, including after resampling. The
-   lookahead delays delivery and does not shift the output sample clock. */
+   Each block carries one complete audio frame and its metadata. For
+   split frames, access_unit, source_byte_offset, frame_rate_index,
+   sequence_counter and independent refer to the first transmission AU.
+   source_bytes sums the input bytes across all AUs of the audio frame.
+   lookahead_access_units is the steady-state bound in transmission AUs
+   following the first, (F - 1) + F * L for rate_fraction F and codec
+   lookahead L in audio frames. Splices and finish may deliver earlier.
+   The output sample clock is unchanged. */
 typedef struct {
     OOA_OUT_HEADER;
     uint64_t epoch, access_unit, source_byte_offset;
@@ -1808,6 +1822,10 @@ typedef struct {
        before snap or room-edge limiting. NULL without opt-in or updates.
        Ignore for dedicated LFE. */
     const double* object_divergence;
+    /* ABI 1.84. Number of transmission AUs per audio frame (1, 2, 4)
+       and its audio frame rate index. Ordinary frames report 1 and
+       frame_rate_index, including when HFR is enabled. */
+    uint32_t rate_fraction, audio_frame_rate_index;
 } ooa_ac4_block;
 
 /* ABI 1.63. Optional MPEG-H LC frequency-domain stereo reader.

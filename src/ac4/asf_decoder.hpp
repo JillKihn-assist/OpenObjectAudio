@@ -30,6 +30,10 @@ public:
         unsigned decorrelators{}; // Declared in this input AU before QMF lookahead.
     };
 
+    void set_allow_hfr(bool enabled) noexcept { allow_hfr_ = enabled; }
+    [[nodiscard]] bool assembling() const noexcept { return fragments_.has_value(); }
+    [[nodiscard]] unsigned rate_fraction() const noexcept { return fraction_; }
+    [[nodiscard]] unsigned transmission_index() const noexcept { return transmission_index_; }
     void set_bind_zones(bool enabled) noexcept {
         oamd_.set_bind_zones(enabled);
 #ifdef OOA_HAVE_AC4_AJOC
@@ -81,8 +85,25 @@ private:
     }
     Result decode_part2(const Ac4Inspection& info, std::span<const std::uint8_t> bytes, Output output,
                         bool adaptive = false, bool qin_order = false);
-    Result decode_audio(const Ac4Inspection& info, const Ac4Group& group,
-                        std::span<const std::uint8_t> bytes, Output output);
+    struct Payload {
+        std::span<const std::uint8_t> audio, metadata, presentation, oamd;
+        bool size_present;
+        unsigned second_sequence, last_sequence;
+    };
+    struct Fragments {
+        Ac4Frame frame;
+        Ac4Presentation program;
+        Ac4Group group;
+        std::vector<std::uint8_t> presentation, oamd;
+        Ac4Assembler audio;
+    };
+    Result submit(const Ac4Inspection& info, const Ac4Group& group,
+                  std::span<const std::uint8_t> bytes, Output output);
+    Result decode_audio(const Ac4Frame& transport, const Ac4Presentation& program,
+                        const Ac4Group& group, Output output, Payload data);
+    std::optional<Fragments> fragments_;
+    unsigned fraction_{1}, transmission_index_{};
+    bool allow_hfr_{};
     std::vector<Synthesis> transforms_;
     FrameClock clock_;
     ToolConfig config_;

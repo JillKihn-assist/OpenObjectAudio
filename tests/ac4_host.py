@@ -37,7 +37,8 @@ class Availability(unittest.TestCase):
                                                                bind_zones=True), 80),
                                         ('ac4_oamd_divergence', dict(direct_objects=True, bind_oamd=True,
                                                                     bind_divergence=True), 82),
-                                        ('ac4_ajoc_group_timing', None, 83)):
+                                        ('ac4_ajoc_group_timing', None, 83),
+                                        ('ac4_hfr', dict(direct_objects=True, hfr=True), 84)):
             if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
                 continue
             backend = args.objects if feature in object_features else not args.disabled
@@ -59,6 +60,12 @@ class Availability(unittest.TestCase):
             library.ac4_reader(multichannel='false')
         with self.assertRaises(TypeError):
             library.ac4_reader(seven_channels=1)
+        if 'ac4_hfr' in ooa.FEATURES:
+            with self.assertRaises(TypeError):
+                library.ac4_reader(direct_objects=True, hfr=1)
+            for options in ({}, dict(multichannel=True), dict(seven_channels=True)):
+                with self.assertRaises(ValueError):
+                    library.ac4_reader(hfr=True, **options)
 
     def test_ajoc_selection(self):
         with self.assertRaises(TypeError):
@@ -73,6 +80,49 @@ class Availability(unittest.TestCase):
 
 
 class Ac4Host(unittest.TestCase):
+    def test_ordinary_object_clock(self):
+        if 'ac4_hfr' not in ooa.FEATURES:
+            self.skipTest('requires the ABI 1.84 Python package')
+        from ooa.ac4 import Ac4Block
+        from ac4_objects_cli import frame
+
+        packet = frame(2, 0, index=3)
+        options = dict(direct_objects=True, bind_oamd=True, epoch=17)
+        with library.ac4_reader(**options) as reader:
+            block, = reader.decode([packet])
+        # Call the pre-1.84 constructor with its original positional arguments.
+        legacy = Ac4Block(17, 0, 0, 0, 48000, 1601, 2, block.pcm, len(packet), 3, 0, True, 1, -24.,
+                          False, False, 0, 0xffffffff, block.object_updates, True)
+        self.assertEqual((block.rate_fraction, block.audio_frame_rate_index), (1, 3))
+        self.assertEqual(block, legacy)
+        if library.abi >= (1, 84):
+            with library.ac4_reader(hfr=True, **options) as reader:
+                self.assertEqual(list(reader.decode([packet])), [legacy])
+
+    def test_fragmented_preroll(self):
+        if 'ac4_hfr' not in ooa.FEATURES or library.abi < (1, 84):
+            self.skipTest('requires AC-4 HFR')
+        from ac4_objects_cli import frame
+        from fixtures.ac4_hfr import fragment
+
+        # Both transmission rates yield 30000/1001 audio frames per second.
+        for index, fraction in ((8, 2), (11, 4)):
+            packets = [part for i in range(4)
+                       for part in fragment(frame(2, i, index=3, independent=i == 0), index, fraction, i*fraction)]
+            with self.subTest(fraction=fraction), library.ac4_reader(direct_objects=True, hfr=True) as reader:
+                blocks = list(reader.decode(packets))
+                self.assertEqual([b.access_unit for b in blocks], [i*fraction for i in range(4)])
+                self.assertEqual([b.start_sample for b in blocks], [0, 1601, 3203, 4804])
+                for count in (2, 3, 4):
+                    reader.reset(epoch=0)
+                    self.assertEqual(list(reader.decode([b''.join(packets)], preroll=count)), blocks[count:])
+                # Preroll is relative to reset, even after push() delivered a block.
+                reader.reset(epoch=0)
+                for part in packets[:2*fraction]:
+                    _, block = reader.push(part)
+                self.assertEqual(block, blocks[0])
+                self.assertEqual(list(reader.decode(packets[2*fraction:], preroll=2)), blocks[2:])
+
     def test_sync_frames(self):
         tools = md.metadata(((1, 1),) + md.DRC_CONFIG + md.GAINSET, md.INDEPENDENT)
         packets = [mono.frame(1019, 1, 44100, metadata=tools),

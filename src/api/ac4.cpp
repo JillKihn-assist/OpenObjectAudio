@@ -28,6 +28,7 @@ struct ooa_ac4_reader {
         std::vector<ooa::ac4::ObjectUpdate> updates;
     };
     std::vector<Pending> pending;
+    ooa_ac4_block source{}; // First transmission identity, before codec lookahead.
     uint64_t offset{}, units{};
     int64_t position{};
     bool ended{};
@@ -36,6 +37,7 @@ struct ooa_ac4_reader {
     void configure(ooa_ac4_config c) noexcept {
         config = c;
 #ifdef OOA_HAVE_AC4_ASF
+        decoder.set_allow_hfr((c.required_flags & OOA_AC4_HFR) != 0);
         decoder.set_bind_zones((c.required_flags & OOA_AC4_BIND_ZONES) != 0);
         decoder.set_bind_divergence((c.required_flags & OOA_AC4_BIND_DIVERGENCE) != 0);
 #endif
@@ -150,7 +152,7 @@ ooa_status deliver(ooa_ac4_reader& r, ooa_ac4_block block,
 
 ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const Ac4Inspection& info, std::span<const uint8_t> au) {
     const auto flags = r.config.required_flags;
-    if (flags == OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(info, au);
+    if (flags & OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(info, au);
 #ifdef OOA_HAVE_AC4_AJOC
     if (flags & OOA_AC4_AJOC_ADAPTIVE_CORE)
         return r.decoder.decode_ajoc_adaptive_core(info, au, (flags & OOA_AC4_AJOC_QIN_ORDER) != 0);
@@ -187,30 +189,37 @@ ooa_status next(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_t& use
     if (info.consumed_bytes > UINT64_MAX - r.offset)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "AC-4 byte clock overflow");
     const auto au = r.partial.empty() ? bytes.first(info.consumed_bytes) : std::span<const uint8_t>(r.partial);
+    auto& block = r.source;
+    if (!r.decoder.assembling()) {
+        block = {};
+        block.epoch = r.config.epoch;
+        block.access_unit = r.units;
+        block.source_byte_offset = r.offset;
+        block.sample_rate = info.frame.sample_rate;
+        block.frame_rate_index = info.frame.frame_rate_index;
+        block.sequence_counter = info.frame.sequence_counter;
+        block.independent = info.frame.iframe_global;
+    }
     auto result = decode_au(r, info, au);
     if (!result.error.empty()) {
         const auto status = result.error.starts_with("unsupported ") ? OOA_UNSUPPORTED : OOA_CORRUPT;
-        return fail(r, status, result.oamd_error ? OOA_STAGE_OAMD : OOA_STAGE_BASE, result.error.data());
+        return fail(r, status, result.oamd_error ? OOA_STAGE_OAMD : OOA_STAGE_BASE, result.error.data(), &block);
     }
 
-    ooa_ac4_block block{};
-    block.epoch = r.config.epoch;
-    block.access_unit = r.units++;
-    block.source_byte_offset = r.offset;
-    block.source_bytes = static_cast<uint32_t>(info.consumed_bytes);
-    block.sample_rate = info.frame.sample_rate;
+    ++r.units;
+    r.offset += info.consumed_bytes;
+    r.partial.clear();
+    block.source_bytes += static_cast<uint32_t>(info.consumed_bytes);
+    if (r.decoder.assembling()) return OOA_NEED_INPUT;
+    block.rate_fraction = r.decoder.rate_fraction();
+    block.audio_frame_rate_index = r.decoder.frame_rate_index();
     block.channels = r.decoder.channels();
     block.channel_mode = r.decoder.channel_mode();
-    block.frame_rate_index = info.frame.frame_rate_index;
-    block.sequence_counter = info.frame.sequence_counter;
-    block.independent = info.frame.iframe_global;
-    block.lookahead_access_units = r.decoder.lookahead();
+    block.lookahead_access_units = (1 + r.decoder.lookahead()) * block.rate_fraction - 1;
     block.input_dialnorm_dbfs = result.input.dialnorm_dbfs;
     block.drc_present = result.input.drc;
     block.dialogue_present = result.input.dialogue;
     block.emdf_payloads = result.input.emdf_payloads;
-    r.offset += block.source_bytes;
-    r.partial.clear();
     r.samples = std::move(result.pcm);
     if (!block.lookahead_access_units) return deliver(r, block, result.updates, out);
     // The source clock advances on input. Metadata follows the oldest
@@ -225,7 +234,9 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     const auto flags = reader->config.required_flags;
     auto minimum = OOA_END_FIELD(ooa_ac4_block, pcm);
-    if (flags & OOA_AC4_BIND_DIVERGENCE)
+    if (flags & OOA_AC4_HFR)
+        minimum = OOA_END_FIELD(ooa_ac4_block, audio_frame_rate_index);
+    else if (flags & OOA_AC4_BIND_DIVERGENCE)
         minimum = OOA_END_FIELD(ooa_ac4_block, object_divergence);
     else if (flags & OOA_AC4_BIND_ZONES)
         minimum = OOA_END_FIELD(ooa_ac4_block, object_zones);
@@ -243,13 +254,15 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
         try {
             if (consumed) return next(r, bytes, used, out);
             if (!r.partial.empty()) return fail(r, OOA_TRUNCATED, OOA_STAGE_FRAMING, "truncated AC-4 sync frame");
+            if (r.decoder.assembling())
+                return fail(r, OOA_TRUNCATED, OOA_STAGE_FRAMING, "truncated AC-4 audio fragment sequence", &r.source);
             r.ended = true;
             if (r.pending.empty()) return OOA_END;
             r.samples = r.decoder.finish();
             return deliver_pending(r, out);
         } catch (const ac4::PcmOverflow& error) {
             return fail(r, OOA_CORRUPT, OOA_STAGE_BASE, error.message,
-                        error.origin == ac4::PcmOverflow::filter ? &r.pending[error.preceding].block : nullptr);
+                        error.origin == ac4::PcmOverflow::filter ? &r.pending[error.preceding].block : &r.source);
         }
     });
     if (status < OOA_OK && r.diagnostic.status == OOA_OK)
@@ -349,14 +362,15 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     ooa_ac4_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_ac4_config, input_mode)); s != OOA_OK) return s;
     const auto flags = c.required_flags;
-    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options | spatial_options))
+    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options | spatial_options | OOA_AC4_HFR))
         return OOA_UNSUPPORTED;
+    if ((flags & OOA_AC4_HFR) && !(flags & (OOA_AC4_DIRECT_OBJECTS | ajoc_flags))) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_full)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_QIN_ORDER) && !(flags & OOA_AC4_AJOC_ADAPTIVE_CORE)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_DIVERGENCE) && !(flags & OOA_AC4_BIND_ZONES)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_ZONES) && !(flags & (OOA_AC4_BIND_OAMD | ajoc_objects)))
         return OOA_INVALID_ARGUMENT;
-    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~(ajoc_options | spatial_options)))
+    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~(ajoc_options | spatial_options | OOA_AC4_HFR)))
         return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags)) return OOA_INVALID_ARGUMENT;
     if ((flags & direct_options) && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;

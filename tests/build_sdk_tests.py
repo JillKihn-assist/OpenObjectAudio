@@ -504,7 +504,7 @@ with zipfile.ZipFile(source) as data:
                     self.assertEqual(report["features"], [*features, "ac4_asf", "ac4_asf_multichannel",
                                                           "ac4_asf_seven_channels", "ac4_direct_objects", "ac4_oamd",
                                                           "ac4_ajoc_core", "ac4_oamd_precision", "ac4_oamd_zones",
-                                                          "ac4_oamd_divergence"])
+                                                          "ac4_oamd_divergence", "ac4_hfr"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -1439,7 +1439,11 @@ class PackageTests(unittest.TestCase):
         sdk_package.check_ac4_asf({**metadata, "features": divergence, "abi": abi82}, {})
         abi83 = {"major": 1, "minor": 83}
         sdk_package.check_ac4_asf({**metadata, "features": divergence, "abi": abi83}, {})
+        abi84 = {"major": 1, "minor": 84}
+        hfr = [*divergence, "ac4_hfr"]
+        sdk_package.check_ac4_asf({**metadata, "features": hfr, "abi": abi84}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
+                        {"abi": abi83, "features": hfr}, {"abi": abi84, "features": divergence},
                         {"abi": abi83, "features": [*divergence, "ac4_ajoc_group_timing"]},
                         {"abi": abi62}, {"features": surround},
                         {"abi": abi64, "features": objects[:-1]}, {"abi": abi63, "features": objects},
@@ -1824,6 +1828,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["ac4_oamd_precision"])
         self.assertFalse(local["features"]["ac4_oamd_zones"])
         self.assertFalse(local["features"]["ac4_oamd_divergence"])
+        self.assertFalse(local["features"]["ac4_hfr"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])

@@ -6,6 +6,7 @@ from array import array
 import ctypes as C
 from dataclasses import dataclass
 from functools import partial
+from typing import Iterable, Iterator
 
 from . import F64, FEATURES, U32
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
@@ -17,6 +18,7 @@ _AC4_BIND_OAMD = 16
 _AC4_DIRECT_QMF = 4096
 _AC4_BIND_ZONES = 8192
 _AC4_BIND_DIVERGENCE = 16384
+_AC4_HFR = 32768
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
@@ -53,7 +55,7 @@ class Block(C.Structure):
         ("dialogue_present", U32), ("emdf_payloads", U32), ("reserved_after_emdf", U32),
         ("channel_mode", U32), ("reserved_after_channel_mode", U32), ("object_update_count", U32),
         ("object_updates", C.POINTER(ObjectUpdate)), ("object_zones", C.POINTER(Zone)),
-        ("object_divergence", C.POINTER(F64))]
+        ("object_divergence", C.POINTER(F64)), ("rate_fraction", U32), ("audio_frame_rate_index", U32)]
 
 
 @dataclass(frozen=True)
@@ -77,7 +79,15 @@ class Ac4ObjectUpdate:
 
 @dataclass(frozen=True)
 class Ac4Block:
-    """One output AU. pcm owns frames * channels floats in speaker or object order."""
+    """One audio frame. pcm owns frames * channels floats in speaker or object order.
+
+    rate_fraction counts transmission AUs in this block. access_unit,
+    source_byte_offset, sequence_counter, frame_rate_index and independent
+    describe the first AU. source_bytes covers all of them. The audio clock
+    uses audio_frame_rate_index. lookahead_access_units bounds steady-state
+    read-ahead in transmission AUs after the first. Splices and finish
+    can deliver earlier.
+    """
 
     epoch: int
     access_unit: int
@@ -99,6 +109,13 @@ class Ac4Block:
     channel_mode: int
     object_updates: tuple[Ac4ObjectUpdate, ...] = ()
     oamd_bound: bool = False
+    rate_fraction: int = 1
+    audio_frame_rate_index: int | None = None
+
+    def __post_init__(self):
+        # Blocks constructed with the original positional arguments use one clock.
+        if self.audio_frame_rate_index is None:
+            object.__setattr__(self, "audio_frame_rate_index", self.frame_rate_index)
 
     @property
     def speakers(self) -> tuple[str, ...]:
@@ -133,11 +150,13 @@ def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
     mode = (block.channel_mode if block.written_size >= Block.channel_mode.offset + Block.channel_mode.size
             else _LEGACY_MODES[block.channels])
     updates = tuple(_updates(block)) if oamd_bound else ()
+    has_clocks = block.written_size >= Block.audio_frame_rate_index.offset + Block.audio_frame_rate_index.size
     return Ac4Block(block.epoch, block.access_unit, block.source_byte_offset, block.start_sample,
                     block.sample_rate, block.frames, block.channels, copy_pcm(block), block.source_bytes,
                     block.frame_rate_index, block.sequence_counter, bool(block.independent),
                     block.lookahead_access_units, block.input_dialnorm_dbfs, bool(block.drc_present),
-                    bool(block.dialogue_present), block.emdf_payloads, mode, updates, oamd_bound)
+                    bool(block.dialogue_present), block.emdf_payloads, mode, updates, oamd_bound,
+                    block.rate_fraction if has_clocks else 1, block.audio_frame_rate_index if has_clocks else None)
 
 
 class Ac4Reader(_PcmReader[Ac4Block]):
@@ -162,7 +181,10 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     points must use the unrestricted speaker set and no snap.
     Set bind_divergence=True (ABI 1.82) to receive divergence in [0, 1]
     for each update. This also enables bind_zones.
-    QMF processing can delay up to three AUs. Call finish() until
+    Set hfr=True (ABI 1.84) with direct_objects or any A-JOC mode to
+    accept audio frames spanning 2 or 4 transmission AUs. Each push
+    still consumes at most one AU. Ordinary frames use rate_fraction=1.
+    QMF processing can delay up to three audio frames. Call finish() until
     ooa.END or use decode() to drain all remaining blocks.
     """
 
@@ -170,12 +192,12 @@ class Ac4Reader(_PcmReader[Ac4Block]):
                  multichannel: bool = False, seven_channels: bool = False,
                  direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
                  qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False,
-                 bind_divergence: bool = False):
+                 bind_divergence: bool = False, hfr: bool = False):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
                             ("qin_order", qin_order), ("direct_qmf", direct_qmf), ("bind_zones", bind_zones),
-                            ("bind_divergence", bind_divergence)):
+                            ("bind_divergence", bind_divergence), ("hfr", hfr)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
         if direct_qmf and not direct_objects:
@@ -214,6 +236,11 @@ class Ac4Reader(_PcmReader[Ac4Block]):
         elif multichannel:
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
+        if hfr:
+            if not direct_objects and ajoc is None:
+                raise ValueError("hfr requires direct_objects or ajoc")
+            library.require("ac4_hfr")
+            config.required_flags |= _AC4_HFR
         bound = bind_oamd or ajoc not in (None, "core")
         if bind_zones or bind_divergence:
             if not bound:
@@ -224,3 +251,11 @@ class Ac4Reader(_PcmReader[Ac4Block]):
             library.require("ac4_oamd_zones")
             config.required_flags |= _AC4_BIND_ZONES
         super().__init__(library, "ac4", feature, config, Block, partial(_copy, oamd_bound=bound))
+
+    def decode(self, chunks: Iterable[bytes], *, preroll: int = 0) -> Iterator[Ac4Block]:
+        """Skip the first preroll audio frames since create/reset, preserving all clocks."""
+        # The base reader validates preroll and skips early transmission AUs.
+        # The fraction is constant within an epoch, including across splices.
+        for block in super().decode(chunks, preroll=preroll):
+            if block.access_unit // block.rate_fraction >= preroll:
+                yield block

@@ -37,6 +37,9 @@ enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_s
 enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
 
 static size_t block_minimum(void) {
+#if OOA_ABI_MINOR >= 84
+    if (api.abi_minor >= 84) return END_FIELD(ooa_ac4_block, audio_frame_rate_index);
+#endif
 #if OOA_ABI_MINOR >= 82
     if (api.abi_minor >= 82) return END_FIELD(ooa_ac4_block, object_divergence);
 #endif
@@ -77,6 +80,10 @@ static void check_stereo(const ooa_ac4_block* b, unsigned au, int raw, float* sa
     CHECK(b->source_bytes == (raw ? (au ? raw_second : raw_first) : (au ? second : first)));
     CHECK(b->sample_rate == 48000 && b->channels == 2 && b->channel_mode == 1 && b->frames == (au ? 1601u : 1602u));
     CHECK(b->frame_rate_index == 3 && b->sequence_counter == 1019 + au && b->independent == !au);
+#if OOA_ABI_MINOR >= 84
+    if (api.abi_minor >= 84)
+        CHECK(b->written_size >= block_minimum() && b->rate_fraction == 1 && b->audio_frame_rate_index == 3);
+#endif
     CHECK(b->lookahead_access_units == 1 && b->input_dialnorm_dbfs == (au ? -24.25 : -23));
     CHECK(b->drc_present == !au && b->dialogue_present == !au && b->emdf_payloads == au);
 
@@ -208,7 +215,18 @@ static void immediate(ooa_ac4_reader* reader) {
     /* ac4_mono_cli.reference() samples across the overlap boundary. */
     CHECK(b.pcm && fabs(b.pcm[2047] - 0.093990475926) < 2e-8);
     b.struct_size = sizeof(b);
+#if OOA_ABI_MINOR >= 84
+    /* An ordinary reader may receive a prefix ending inside the last field. */
+    if (api.abi_minor >= 84) b.struct_size = END_FIELD(ooa_ac4_block, rate_fraction) + 1;
+#endif
     push(reader, mono[1], sizeof(mono[1]), &b, OOA_OK, sizeof(mono[1]));
+#if OOA_ABI_MINOR >= 84
+    if (api.abi_minor >= 84) {
+        CHECK(b.written_size == END_FIELD(ooa_ac4_block, rate_fraction) && b.rate_fraction == 1);
+        CHECK(((const unsigned char*)&b)[b.written_size] == 0xa5);
+        guard(&b, END_FIELD(ooa_ac4_block, rate_fraction) + 1);
+    }
+#endif
     CHECK(b.access_unit == 1 && b.source_byte_offset == sizeof(mono[0]) && b.start_sample == 2048);
     CHECK(b.sequence_counter == 18 && !b.independent && !b.lookahead_access_units && b.frame_rate_index == 13);
     CHECK(b.frames == 2048 && b.pcm && fabs(b.pcm[0] - 0.082487185697) < 2e-8);
@@ -1150,6 +1168,100 @@ static void ajoc_group_timing(ooa_ac4_config config, unsigned objects) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 84
+_Static_assert(OOA_CAP_AC4_HFR == 52 && OOA_AC4_HFR == 32768u, "ABI 1.84 HFR identifiers");
+
+static void high_rate(ooa_ac4_config config, unsigned asf) {
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_HFR};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const uint32_t direct = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    config.required_flags = direct | OOA_AC4_HFR;
+    if (api.abi_minor < 84) {
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == asf);
+    query.required_flags = OOA_AC4_HFR;
+    CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    if (!asf) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    config.required_flags = OOA_AC4_HFR;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags = OOA_AC4_HFR | OOA_AC4_ASF_MULTICHANNEL;
+    create(config, OOA_INVALID_ARGUMENT);
+
+    /* fixtures.ac4_hfr.fragment(frame(3, i, index=3, dialnorm=95+i,
+       independent=i==0), 8, 2, 2*i). Each pair splits the OAMD data
+       and the two-byte audio size across transmission frames. */
+    static const uint8_t packets[] = {
+        0xac, 0x40, 0x00, 0x13, 0x80, 0x06, 0x33, 0x12, 0x00, 0x00, 0x95, 0xa7,
+        0x19, 0x80, 0x30, 0x02, 0x00, 0x40, 0x5f, 0x04, 0x00, 0xc8, 0x00,
+        0xac, 0x40, 0x00, 0x27, 0x80, 0x16, 0x13, 0x12, 0x00, 0x00, 0x15, 0x27,
+        0x09, 0x80, 0x00, 0x14, 0x03, 0xc0, 0x80, 0x20, 0x3e, 0x0c, 0x8e, 0xf8,
+        0x32, 0x73, 0xe0, 0xc0, 0x18, 0x61, 0x4f, 0x58, 0x42, 0xeb, 0x80, 0x42,
+        0xab, 0x60, 0x42, 0xcb, 0xa0, 0x00, 0x20,
+        0xac, 0x40, 0x00, 0x13, 0x80, 0x26, 0x13, 0x12, 0x00, 0x00, 0x15, 0x27,
+        0x09, 0x80, 0x30, 0x02, 0x00, 0x40, 0x60, 0x04, 0x00, 0xc8, 0x00,
+        0xac, 0x40, 0x00, 0x20, 0x80, 0x36, 0x13, 0x12, 0x00, 0x00, 0x15, 0x27,
+        0x09, 0x80, 0x00, 0x06, 0x03, 0xc0, 0x80, 0x33, 0x30, 0x18, 0x61, 0x4f,
+        0x58, 0x42, 0xeb, 0x80, 0x42, 0xab, 0x60, 0x42, 0xcb, 0xa0, 0x00, 0x20
+    };
+    /* IMDCT and direct convolution at output samples 1600 and 3202,
+       using ac4_objects_cli.SPECTRA[3] and ac4_rate_cli.filtered_at. */
+    static const double last[][3] = {
+        {-0.014431801628, -0.004104818521, -0.007041956346},
+        {-0.015210730972, -0.004311202614, -0.007417155960}
+    };
+    config.required_flags = direct;
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    push(reader, packets, sizeof(packets), &b, OOA_UNSUPPORTED, 0);
+    api.ac4_destroy(reader);
+
+    config.required_flags |= OOA_AC4_HFR;
+    reader = create(config, OOA_OK);
+    memset(&b, 0xa5, sizeof(b));
+    const uint32_t minimum = END_FIELD(ooa_ac4_block, audio_frame_rate_index);
+    const uint32_t sizes[] = {23, 43, 23, 36};
+    uint32_t offset = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        // A rejected continuation must preserve both the buffered slices
+        // and any complete frame still in resampler lookahead.
+        const uint32_t short_size = i ? minimum - 1 : END_FIELD(ooa_ac4_block, object_divergence);
+        b.struct_size = short_size;
+        push(reader, packets + offset, sizeof(packets) - offset, &b, OOA_ABI_MISMATCH, 0);
+        guard(&b, short_size);
+        b.struct_size = minimum;
+        push(reader, packets + offset, sizeof(packets) - offset, &b, i == 3 ? OOA_OK : OOA_NEED_INPUT, sizes[i]);
+        offset += sizes[i];
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        if (i) {
+            b.struct_size = minimum - 1;
+            CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+            b.struct_size = minimum;
+            CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+        }
+        CHECK(b.written_size == minimum && b.rate_fraction == 2 && b.audio_frame_rate_index == 3);
+        CHECK(b.epoch == epoch && b.access_unit == 2 * i && b.sequence_counter == 2 * i && b.independent == !i);
+        CHECK(b.frame_rate_index == 8 && b.lookahead_access_units == 3 && b.sample_rate == 48000);
+        CHECK(b.source_byte_offset == 66 * i && b.source_bytes == (i ? 59u : 66u));
+        CHECK(b.start_sample == 1601 * i && b.frames == 1601 + i && b.input_dialnorm_dbfs == -23.75 - i / 4.);
+        CHECK(b.channel_mode == OOA_AC4_OBJECT_SIGNALS && b.channels == 3 && b.pcm);
+        CHECK(b.object_update_count == 3 && b.object_updates);
+        for (unsigned ch = 0; ch < b.channels; ++ch) {
+            CHECK(fabs(b.pcm[(b.frames - 1) * b.channels + ch] - last[i][ch]) < 5e-8);
+            CHECK(b.object_updates[ch].signal_index == ch && fabs(b.object_updates[ch].x - 7. * ch / 62) < 1e-12);
+        }
+    }
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+}
+#endif
+
 static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_OBJECTS};
     ooa_capability_info info = {.struct_size = sizeof(info)};
@@ -1273,6 +1385,9 @@ int main(int argc, char** argv) {
     }
 #if OOA_ABI_MINOR >= 79
     refined_position(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 84
+    high_rate(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;
