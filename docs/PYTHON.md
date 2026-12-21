@@ -57,6 +57,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.76 | `mpegh_fd_hoa`、`mpegh_fd_element_lengths` |
 | 1.77 | `mpegh_fd_mae` |
 | 1.78 | `mpegh_fd_mae_position`、`mpegh_fd_mae_downmix` |
+| 1.79 | `ac4_oamd_precision` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -159,7 +160,7 @@ def decode_samples(library, samples):
 | `0xffffffff` | `False` | 从 0 开始依次为动态点对象 |
 | `0xfffffffe` | `True` | 0 为 LFE，1 起为动态点对象。`object_count` 包含 LFE，最多 18 路 |
 
-`direct_objects=True, bind_oamd=True` 从单独的 OAMD 子流提取更新。`ajoc="objects"`、`ajoc="wet"`、`ajoc="adaptive"` 和 `ajoc="adaptive_core"` 自动绑定音频子流内嵌的 OAMD。绑定支持显式时序与默认空间属性的点对象，区域约束、吸附和扩展数据超出此范围。`block.object_updates` 是由 `ooa.ac4.Ac4ObjectUpdate` 构成的不可变元组，按采样点、信号序号排序，关闭读取器后仍有效。已绑定的块即使本帧没有更新也保留 `block.oamd_bound == True`。只读 PCM 时该标志为 `False`，更新元组为空。
+`direct_objects=True, bind_oamd=True` 从单独的 OAMD 子流提取更新。`ajoc="objects"`、`ajoc="wet"`、`ajoc="adaptive"` 和 `ajoc="adaptive_core"` 自动绑定音频子流内嵌的 OAMD。绑定支持显式时序与默认空间属性的点对象。`library.capabilities()["ac4_oamd_precision"]` 为真时，坐标自动包含[五分格修正](formats/ac4-oamd.md#扩展精度位置)。区域约束、吸附和其他附加数据超出此范围。`block.object_updates` 是由 `ooa.ac4.Ac4ObjectUpdate` 构成的不可变元组，按采样点、信号序号排序，关闭读取器后仍有效。已绑定的块即使本帧没有更新也保留 `block.oamd_bound == True`。只读 PCM 时该标志为 `False`，更新元组为空。
 
 ```python
 with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:

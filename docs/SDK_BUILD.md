@@ -106,7 +106,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 ### AC-4 ASF
 
-四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。ABI 1.64 起，该选项同时编译 [Part 2 直接对象和 OAMD](formats/ac4-oamd.md)，对应 `ac4_direct_objects`、`ac4_oamd`。读取器交付增益处理前的 PCM 和所选更新。[扬声器渲染](formats/ac4-scene.md)还需启用 libear 的场景渲染路径。ABI 1.65 起，ASF 另提供 [A-JOC 静态下混](#ac-4-a-joc)。
+四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。ABI 1.64 起，该选项同时编译 [Part 2 直接对象和 OAMD](formats/ac4-oamd.md)，对应 `ac4_direct_objects`、`ac4_oamd`。从 1.79 起，ASF 还需报告 `ac4_oamd_precision`，支持[扩展精度位置](formats/ac4-oamd.md#扩展精度位置)。读取器交付增益处理前的 PCM 和所选更新。[扬声器渲染](formats/ac4-scene.md)还需启用 libear 的场景渲染路径。ABI 1.65 起，ASF 另提供 [A-JOC 静态下混](#ac-4-a-joc)。
 
 本地构建 `core` 只需 [KISS FFT 131.2.0 源码包](../third_party/kissfft/pinned.json)和 [ETSI TS 103 190-1 V1.4.1 电子附件 ZIP](../third_party/etsi/ac4-asf-pinned.json)。将两份材料保留在本机，使用前核对[附件声明](../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。已启用 ACE 或 JOC 时，ASF 复用同一个双精度 KISS FFT 前缀。
 
@@ -130,7 +130,7 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 | `--with-ac4-ajoc` | `ac4_ajoc_objects`（1.65） | `OOA_AC4_AJOC_OBJECTS` | 从静态 5.0 下混按干声矩阵重构的对象信号与 OAMD 更新 |
 | `--with-ac4-ajoc` | `ac4_ajoc_wet`（1.66） | `OOA_AC4_AJOC_WET` | 从静态 5.0 或 5.1 下混按干湿声矩阵重构的对象信号与 OAMD 更新 |
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive`（1.72） | `OOA_AC4_AJOC_ADAPTIVE` | 从自适应下混按干湿声矩阵重构的对象信号与 OAMD 更新 |
-| `--with-ac4-ajoc` | `ac4_direct_qmf`（1.75） | `OOA_CAP_AC4_DIRECT_QMF` | [直接对象 QMF 时钟](formats/ac4.md#直接对象的-qmf-时钟) |
+| `--with-ac4-ajoc` | `ac4_direct_qmf`（1.75） | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_DIRECT_QMF` | [直接对象 QMF 时钟](formats/ac4.md#直接对象的-qmf-时钟) |
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive_core`（1.73） | `OOA_AC4_AJOC_ADAPTIVE_CORE` | [下混对象](formats/ac4-ajoc.md#自适应-core)与第一段 OAMD 更新 |
 
 自适应模式接收 1–16 路全频下混，最多重构 17 个全频动态对象，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa_streams decode ac4-ajoc-adaptive`。
