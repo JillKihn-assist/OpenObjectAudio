@@ -21,6 +21,7 @@ _MPEGH_FD_MAE_POSITION = 64
 _MPEGH_FD_MAE_DOWNMIX = 128
 _MPEGH_FD_HOA_HIGHER = 256
 _MPEGH_FD_HOA_DIRECTIONS = 512
+_MPEGH_FD_HOA_VECTORS = 1024
 _NONE = 0xffffffff
 _SET_ON, _SET_MEMBER, _SET_GAIN, _SET_POSITION = 1, 2, 4, 8
 _FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
@@ -384,7 +385,9 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     alone for an ACN/N3D sound field. Read hoa_order on each block (1 in
     ABI 1.76, 1 to 3 in ABI 1.82). With mpegh_fd_hoa_directions (ABI 1.83),
     the reader also synthesizes directional signals into the same interleaved
-    components. With mae=True, the bed or objects stream must carry
+    components. With mpegh_fd_hoa_vectors (ABI 1.87) it accepts NbitsQ=5
+    vectors and configurations without fixed ambient channels.
+    With mae=True, the bed or objects stream must carry
     a complete scene before the first AU.
     The initial selection uses the lowest preset ID, or the group defaults
     if the scene has no presets. Reset keeps the selection in raw access unit
@@ -420,6 +423,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 config.required_flags |= _MPEGH_FD_HOA_HIGHER
                 if library._capability(FEATURES.index("mpegh_fd_hoa_directions")).supported:
                     config.required_flags |= _MPEGH_FD_HOA_DIRECTIONS
+                if library._capability(FEATURES.index("mpegh_fd_hoa_vectors")).supported:
+                    config.required_flags |= _MPEGH_FD_HOA_VECTORS
         elif bed:
             config.required_flags, feature = _MPEGH_FD_BED, "mpegh_fd_bed"
         elif spread:

@@ -170,19 +170,19 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_mpegh_config, input_mode)); s != OOA_OK) return s;
     constexpr uint32_t spread_flags = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD;
     constexpr uint32_t hoa_flags = OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER;
-    constexpr uint32_t direction_flags = hoa_flags | OOA_MPEGH_FD_HOA_DIRECTIONS;
+    constexpr uint32_t hoa_options = hoa_flags | OOA_MPEGH_FD_HOA_DIRECTIONS | OOA_MPEGH_FD_HOA_VECTORS;
     if (c.required_flags == OOA_MPEGH_FD_SPREAD) return OOA_INVALID_ARGUMENT;
     const bool mae = c.required_flags & OOA_MPEGH_FD_MAE;
     const bool positions = c.required_flags & OOA_MPEGH_FD_MAE_POSITION;
     const bool downmix = c.required_flags & OOA_MPEGH_FD_MAE_DOWNMIX;
     const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_MAE_POSITION |
                                                     OOA_MPEGH_FD_MAE_DOWNMIX};
-    if (flags & direction_flags) {
-        if (c.required_flags & ~direction_flags) return OOA_UNSUPPORTED;
-        if (flags != OOA_MPEGH_FD_HOA && flags != hoa_flags && flags != direction_flags)
-            return OOA_INVALID_ARGUMENT;
+    const bool directions = flags & OOA_MPEGH_FD_HOA_DIRECTIONS;
+    if (flags & hoa_options) {
+        if (c.required_flags & ~hoa_options) return OOA_UNSUPPORTED;
+        if (flags != OOA_MPEGH_FD_HOA && (flags & hoa_flags) != hoa_flags) return OOA_INVALID_ARGUMENT;
 #ifndef OOA_HAVE_MPEGH_HOA_DIRECTIONS
-        if (flags == direction_flags) return OOA_UNSUPPORTED;
+        if (directions) return OOA_UNSUPPORTED;
 #endif
     } else if ((mae || flags) && flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS && flags != spread_flags)
         return OOA_UNSUPPORTED;
@@ -202,7 +202,10 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
 #ifdef OOA_HAVE_MPEGH_FD
     return guarded([&]() -> ooa_status {
         using Mode = ooa::mpegh::FdDecoder::Mode;
-        const auto mode = flags == direction_flags ? Mode::hoa_directions
+        const bool vectors = flags & OOA_MPEGH_FD_HOA_VECTORS;
+        const auto mode = directions && vectors ? Mode::hoa_directions_vectors
+                        : vectors ? Mode::hoa_vectors
+                        : directions ? Mode::hoa_directions
                         : flags == hoa_flags ? Mode::hoa
                         : flags == OOA_MPEGH_FD_HOA ? Mode::hoa_first_order
                         : flags == spread_flags ? Mode::spread

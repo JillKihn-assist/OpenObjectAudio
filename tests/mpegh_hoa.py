@@ -189,7 +189,8 @@ class HoaHost(unittest.TestCase):
             # Level 4 has room for both the short and long groups. This
             # isolates the mismatch with (order+1)^2 transport slots.
             short = sequence[1:]
-            if not library.capabilities().get('mpegh_fd_hoa_directions'):
+            caps = library.capabilities()
+            if not (caps.get('mpegh_fd_hoa_directions') or caps.get('mpegh_fd_hoa_vectors')):
                 with self.assertRaises(ooa.Error):
                     raw(higher.config(order, minimum=order-1))
             for options in (dict(level=9+order, prediction=1), dict(level=14, sequence=short),
@@ -284,6 +285,21 @@ class HoaHost(unittest.TestCase):
             frames = [b.scene() for b in reader.decode([trimmed(319, 79)])]
         expected = hoa.reference()[319:-79]
         self.check_render(frames, expected, 1)
+
+    def test_scalar_vector_speakers(self):
+        caps = library.capabilities()
+        if not (caps.get('mpegh_fd_hoa_vectors') and caps['scene_render']):
+            self.skipTest('requires vector decoding and a scene renderer')
+        from fixtures.mpegh_hoa_vectors import VectorField, moving
+        # The hidden vector determines the initial interpolation of the
+        # first audible frame. Deliver directly to the ACN scene adapter.
+        for field in (VectorField(2, -1, 2, diff=2), VectorField(3, 1, 6, length=2, time=7, cosine=True)):
+            frames, expected = moving(field)
+            data = trimmed(N, 79, field.config(), frames[:2])
+            with library.mpegh_reader(hoa=True, epoch=7) as reader:
+                a, b = reader.decode([data])
+            self.assertIsNone(a.scene())
+            self.check_render([b.scene()], expected[N:2*N-79], field.order)
 
     def test_higher_order_hidden_au(self):
         require_higher()

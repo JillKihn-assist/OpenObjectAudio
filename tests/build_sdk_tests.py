@@ -706,7 +706,7 @@ directory.mkdir()
                  "mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects;mpegh_fd_spread;"
                  "mpegh_fd_hoa;mpegh_fd_element_lengths;mpegh_fd_mae;"
                  "mpegh_fd_mae_position;mpegh_fd_mae_downmix;mpegh_fd_hoa_higher;mpegh_fd_prediction;"
-                 "mpegh_fd_hoa_variable")
+                 "mpegh_fd_hoa_variable;mpegh_fd_hoa_vectors")
         expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
                              f"decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;{mpegh}"),
@@ -1353,6 +1353,9 @@ class PackageTests(unittest.TestCase):
         prediction = [*higher, "mpegh_fd_prediction"]
         abi86 = {"major": 1, "minor": 86}
         variable = [*prediction, "mpegh_fd_hoa_variable"]
+        abi87 = {"major": 1, "minor": 87}
+        vector = [*variable, "mpegh_fd_hoa_vectors"]
+        sdk_package.check_mpegh_fd({**metadata, "abi": abi87, "features": vector})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi86, "features": variable})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi83, "features": prediction})
         sdk_package.check_mpegh_fd({**metadata, "abi": abi82, "features": higher})
@@ -1375,6 +1378,7 @@ class PackageTests(unittest.TestCase):
                         {"abi": abi70, "features": objects}, {"abi": abi71, "features": bed},
                         {"abi": abi71, "features": ["mpegh_fd_objects"]},
                         {"abi": abi74, "features": objects}, {"abi": abi71, "features": spread},
+                        {"abi": abi86, "features": vector}, {"abi": abi87, "features": variable},
                         {"abi": abi83, "features": variable}, {"abi": abi86, "features": prediction},
                         {"abi": abi82, "features": prediction}, {"abi": abi83, "features": higher},
                         {"abi": abi83, "features": [*prediction, "mpegh_fd_hoa_directions"]},
@@ -1833,6 +1837,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["mpegh_fd_mae_downmix"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_higher"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_variable"])
+        self.assertFalse(local["features"]["mpegh_fd_hoa_vectors"])
         self.assertFalse(local["features"]["mpegh_fd_prediction"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_directions"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive"])

@@ -13,6 +13,7 @@ from fixtures.mpegh_bed import compare
 from fixtures.mpegh_directions import Field, n3d
 from fixtures.mpegh_fd import N, align, bits
 from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, VariableField, ambient, direction
+from fixtures.mpegh_hoa_vectors import REUSE, SCALAR, VectorField
 from fixtures.mpegh_oam import roll
 from mpegh_bed import mhas
 from mpegh_fd_cli import MOVIE
@@ -259,8 +260,26 @@ class Directions(unittest.TestCase):
                         self.assertAlmostEqual(sample, value, delta=1e-6)
                 self.assertIsNone(renderer.drain())
 
+    def test_scalar_vector_and_direction(self):
+        field = VectorField(2, 0, 3, length=2, time=7, cosine=True)
+        a, b = bytes(range(0, 256, 32)), bytes(range(255, 0, -32))
+        first = field.frame(True, (SCALAR, direction(900)), vectors=a)
+        second = field.frame(False, (REUSE, direction(1)), vectors=b)
+        expected = field.interpolated([(field.column(a), n3d(*nodes[899])),
+                                       (field.column(b), n3d(*nodes[0]))])
+        with raw(field.config()) as reader:
+            blocks = list(reader.decode([first, second]))
+        self.assertEqual(len(blocks), 2)
+        for i, block in enumerate(blocks):
+            self.check(block, 2, expected[i*N:(i+1)*N])
+        for slots in ((direction(27), EMPTY), (EMPTY, SCALAR)):
+            with raw(field.config()) as reader, self.assertRaises(ooa.Error) as error:
+                reader.push(first)
+                reader.push(field.frame(False, slots, vectors=b if SCALAR in slots else b''))
+            self.assertEqual(error.exception.status_name, 'unsupported')
+
     def test_profile_limits(self):
-        for field, options in ((Field(1, -1, 2), {}), (Field(1, 2, 4), {}),
+        for field, options in ((Field(1, 2, 4), {}),
                                (Field(2, 1, 3), {}), (Field(2, 1, 4), {}), (Field(2, 1, 10), {}),
                                (Field(2, 1, 5), dict(phase=True)), (Field(3, 0, 5), dict(diff=3)),
                                (Field(3, 0, 2), dict(level=11)), (Field(2, 0, 6), dict(level=11)),
@@ -287,7 +306,7 @@ class Directions(unittest.TestCase):
         absolute = bits(field.payload(0, ids))
         underflow = align(absolute[:13] + '0000' + absolute[17:])
         unsupported = [underflow, field.payload(1, ids, predict=True), field.payload(1, (0,)*4, predict=True)]
-        unsupported.append(bytes([delta[0] | 1 << 5]) + delta[1:])  # Vector slot.
+        unsupported.append(bytes([delta[0] | 1 << 5]) + delta[1:])  # Same-slot direction to vector.
         corrupt.append(bytes([delta[0] | 2 << 5]) + delta[1:])  # No additional coefficients.
         for status, payloads in (('corrupt', corrupt), ('unsupported', unsupported)):
             for payload in payloads:

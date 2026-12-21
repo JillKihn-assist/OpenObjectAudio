@@ -150,7 +150,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         if (metadata.fragmented || metadata.preceding_elements)
             return "unsupported MPEG-H HOA extension layout";
         HoaAmbience::Grid grid;
-        if (mode_ == Mode::hoa_directions) {
+        if (mode_ == Mode::hoa_directions || mode_ == Mode::hoa_directions_vectors) {
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
             grid = hoa_nodes;
 #else
@@ -158,7 +158,9 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 #endif
         }
         const auto config = *BitReader::from_range({bytes, metadata.bit_offset, metadata.bytes * 8});
-        if (auto error = hoa_.emplace().configure(config, c.profile_level, metadata.default_bytes, signal_count, grid);
+        const bool vectors = mode_ == Mode::hoa_vectors || mode_ == Mode::hoa_directions_vectors;
+        if (auto error = hoa_.emplace().configure(config, c.profile_level, metadata.default_bytes,
+                                                  signal_count, grid, vectors);
             !error.empty())
             return error;
         if (mode_ == Mode::hoa_first_order && hoa_->order() != 1)

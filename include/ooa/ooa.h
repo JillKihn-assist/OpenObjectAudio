@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 86u
+#define OOA_ABI_MINOR 87u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -248,7 +248,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_OAMD_PRECISION, OOA_CAP_AC4_OAMD_ZONES,
        OOA_CAP_MPEGH_FD_HOA_HIGHER, OOA_CAP_AC4_OAMD_DIVERGENCE,
        OOA_CAP_MPEGH_FD_PREDICTION, OOA_CAP_AC4_AJOC_GROUP_TIMING, OOA_CAP_MPEGH_FD_HOA_DIRECTIONS,
-       OOA_CAP_AC4_HFR, OOA_CAP_AC4_PRESENTATION, OOA_CAP_AC4_PLAYBACK, OOA_CAP_MPEGH_FD_HOA_VARIABLE };
+       OOA_CAP_AC4_HFR, OOA_CAP_AC4_PRESENTATION, OOA_CAP_AC4_PLAYBACK, OOA_CAP_MPEGH_FD_HOA_VARIABLE,
+       OOA_CAP_MPEGH_FD_HOA_VECTORS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1913,7 +1914,13 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        /* ABI 1.83. Query OOA_CAP_MPEGH_FD_HOA_DIRECTIONS with zero flags.
           Combine with HOA and HOA_HIGHER for directional synthesis.
           Supply the same output prefix through hoa_normalization. */
-       OOA_MPEGH_FD_HOA_DIRECTIONS = 512u };
+       OOA_MPEGH_FD_HOA_DIRECTIONS = 512u,
+       /* ABI 1.87. Query OOA_CAP_MPEGH_FD_HOA_VECTORS with zero flags.
+          Combine with HOA and HOA_HIGHER for scalar-quantized vectors
+          (NbitsQ=5) or any stream with no fixed slots (MinAmbHoaOrder=-1).
+          Direction slots also need HOA_DIRECTIONS. Transport count may
+          be smaller than the number of reconstructed ACN components. */
+       OOA_MPEGH_FD_HOA_VECTORS = 1024u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;

@@ -26,7 +26,7 @@ public:
     // Both readers are bounded by the corresponding extension's byte count.
     [[nodiscard]] unsigned default_bytes() const noexcept { return default_bytes_; }
     [[nodiscard]] std::string_view configure(BitReader bits, unsigned profile_level, unsigned default_bytes,
-                                             unsigned transports, Grid grid) try {
+                                             unsigned transports, Grid grid, bool vectors = false) try {
         // ISO/IEC 23008-3:2019/Amd.1, Table 188. For orders 1–3 both
         // escapedValue fields end after their first three bits.
         const auto order = read(bits, 3);
@@ -34,28 +34,30 @@ public:
         const auto count = (order + 1) * (order + 1);
         if (read(bits, 1) || read(bits, 1)) return "unsupported MPEG-H screen-relative or near-field HOA";
         const auto coded_minimum = read(bits, 3);
-        if (!coded_minimum || coded_minimum > order + 1 || !read(bits, 1))
+        if ((!coded_minimum && !vectors) || coded_minimum > order + 1 || !read(bits, 1))
             return "unsupported MPEG-H HOA ambient order or layers";
-        const auto minimum = coded_minimum - 1;
+        // A coded minimum of zero means MinAmbHoaOrder = -1: no fixed slots.
+        const auto gap = order + 1 - coded_minimum;
         const auto ambient = coded_minimum * coded_minimum;
-        if (transports > count || transports < ambient || (minimum < order && transports == ambient))
+        if (transports > count || transports < ambient || (gap && transports == ambient))
             return "unsupported MPEG-H HOA transport channel count";
-        read(bits, 4); // Spatial interpolation time and method select the vector window.
-        if (read(bits, 2) == 3) return "invalid MPEG-H HOA vector length";
+        constexpr unsigned times[]{0, 64, 128, 256, 384, 512, 768, 1024};
+        const auto interpolation = times[read(bits, 3)];
+        const bool cosine = read(bits, 1);
+        const auto vector_mode = read(bits, 2);
+        if (vector_mode == 3) return "invalid MPEG-H HOA vector length";
         const auto maximum = read(bits, 3);
         if (read(bits, 2) == 3) return "invalid MPEG-H HOA frame length";
         unsigned diff = 0;
-        if (minimum < order) {
-            diff = read(bits, ceil_log2(order - minimum + 1));
-            if (diff > order - minimum) return "invalid MPEG-H HOA additional ambient order";
+        if (gap) {
+            diff = read(bits, ceil_log2(gap + 1));
+            if (diff > gap) return "invalid MPEG-H HOA additional ambient order";
             // ISO/IEC 23008-9:2023 §5.18.9 specifies a strict upper bound.
-            if (diff == order - minimum) return "unsupported MPEG-H HOA full ambient order extension";
+            if (diff == gap) return "unsupported MPEG-H HOA full ambient order extension";
+            if (!diff && grid.empty() && !vectors) return "unsupported MPEG-H HOA directional transports";
         }
-        // An extension with extra ACNs may carry only ambient residuals
-        // and empty slots. Those use no external direction coordinates.
-        if (minimum < order && !diff && grid.empty()) return "unsupported MPEG-H HOA directional transports";
         read(bits, ceil_log2(ceil_log2(count + 1))); // NumVVecVqElementsBits
-        if (minimum == 1 && read(bits, 1)) return "unsupported MPEG-H HOA phase decorrelation";
+        if (coded_minimum == 2 && read(bits, 1)) return "unsupported MPEG-H HOA phase decorrelation";
         // ISO/IEC 23008-9:2023 §5.34.2.16. No directions use scale factors here.
         const auto prediction = read(bits, 2);
         if ((profile_level == 11 && prediction > 1) || (profile_level == 12 && prediction > 2))
@@ -67,10 +69,14 @@ public:
         channels_ = count;
         transports_ = transports;
         grid_ = grid;
+        vectors_ = vectors;
         slots_.resize(transports - ambient);
         fixed_ = ambient;
         additional_ = (coded_minimum + diff) * (coded_minimum + diff) - ambient;
-        matrix_ = projection(minimum);
+        matrix_ = projection(coded_minimum ? coded_minimum - 1 : 0);
+        vector_mode_ = vector_mode;
+        interpolation_ = interpolation;
+        cosine_ = cosine;
         default_bytes_ = default_bytes;
         max_exp_ = static_cast<int>(maximum);
         // The minimum exponent is -ceil(log2(1.5 * count)).
@@ -91,16 +97,19 @@ public:
         if (independent && !absolute) throw "invalid differential MPEG-H HOA entry"sv;
         auto next = gains_;
         std::array<Assignment, max_channels> assignments;
-        std::array<bool, max_channels> assigned{};
+        AmbientState assigned{};
         bool has_direction = false;
+        bool has_vector = false;
         for (unsigned ch = 0; ch < transports_; ++ch) {
             if (ch < slots_.size()) {
                 const auto a = assignment(bits, absolute, slots_[ch].current);
                 if (a.kind == Kind::ambient) {
-                    if (assigned[a.index]) throw "unsupported duplicate MPEG-H HOA ambient assignment"sv;
-                    assigned[a.index] = true;
+                    if (assigned[a.index] != Transition::none)
+                        throw "unsupported duplicate MPEG-H HOA ambient assignment"sv;
+                    assigned[a.index] = a.transition;
                 }
                 has_direction |= a.kind == Kind::direction;
+                has_vector |= a.kind == Kind::vector;
                 assignments[ch] = a;
             }
             auto& gain = next[ch];
@@ -117,11 +126,27 @@ public:
             const bool immediate = read(bits, 1);
             gain = {immediate ? last : previous, last};
         }
+        // VVectorData follows all gain words, in vector transport order.
+        // The mask for a vector can depend on a later ambient slot.
+        std::array<Row, max_channels> columns;
+        if (has_vector) {
+            for (std::size_t ch = 0; ch < slots_.size(); ++ch) {
+                const auto& a = assignments[ch];
+                if (a.kind == Kind::vector) columns[ch] = read_vector(bits, a.transition, assigned);
+            }
+        }
         if (has_direction && read(bits, 1)) throw "unsupported MPEG-H HOA spatial prediction"sv;
         padding(bits);
         gains_ = next;
-        // Absolute gain history is independent of the direction transition.
-        for (std::size_t ch = 0; ch < slots_.size(); ++ch) update(slots_[ch], assignments[ch]);
+        // An absolute header refreshes the gain, not the interpolation history.
+        for (std::size_t ch = 0; ch < slots_.size(); ++ch) {
+            if (assignments[ch].kind == Kind::vector)
+                update_vector(slots_[ch], assignments[ch], columns[ch]);
+            else
+                update_direction(slots_[ch], assignments[ch]);
+        }
+        ambient_state_ = assigned;
+        has_vector_ = has_vector;
     }
 
     // In-place on one complete 1024-sample interleaved AU, before truncation.
@@ -159,15 +184,25 @@ public:
             }
             if (!slots_.empty()) {
                 const double fade = 0.5 - 0.5 * std::cos(std::numbers::pi * i / 1024.);
+                const double vector_fade = has_vector_ ? vector_weight(i) : 0.;
                 for (std::size_t ch = 0; ch < slots_.size(); ++ch) {
                     const auto& slot = slots_[ch];
                     if (slot.current.kind == Kind::ambient) {
                         // Even in transition frames the transport is the ACN
-                        // residual itself. Only the directional terms interpolate.
+                        // residual itself, with no extra window.
                         mixed[slot.current.index] += input[ch];
                     } else if (slot.current.kind == Kind::direction) {
                         for (unsigned acn = 0; acn < channels_; ++acn)
                             mixed[acn] += input[ch] * (slot.from[acn] + fade * (slot.to[acn] - slot.from[acn]));
+                    } else if (slot.current.kind == Kind::vector) {
+                        for (unsigned k = vector_start(); k < channels_; ++k) {
+                            double value = slot.from[k] + vector_fade * (slot.to[k] - slot.from[k]);
+                            if (vector_mode_ == 1) {
+                                if (ambient_state_[k] == Transition::entering) value *= 1. - fade;
+                                if (ambient_state_[k] == Transition::leaving) value *= fade;
+                            }
+                            mixed[k] += input[ch] * value;
+                        }
                     }
                 }
             }
@@ -178,6 +213,8 @@ public:
 
     void reset() noexcept {
         gains_ = {};
+        ambient_state_ = {};
+        has_vector_ = false;
         for (auto& slot : slots_) slot = {};
     }
 
@@ -185,14 +222,19 @@ private:
     static constexpr unsigned max_channels = 16;
     using Row = std::array<double, max_channels>;
     struct Gain { int first, last; };
-    enum class Kind { empty, direction, ambient };
-    struct Assignment { Kind kind{}; unsigned index{}; bool releasing{}; };
+    enum class Kind { empty, direction, ambient, vector };
+    enum class Transition { none, continuing, entering, leaving };
+    using AmbientState = std::array<Transition, max_channels>;
+    struct Assignment { Kind kind{}; unsigned index{}; Transition transition{}; };
     struct Slot { Assignment current; Row from{}, to{}; };
     std::array<Gain, max_channels> gains_{};
+    AmbientState ambient_state_{};
     Grid grid_;
     std::vector<Slot> slots_;
     std::span<const Row> matrix_;
     unsigned order_{}, channels_{}, transports_{}, fixed_{}, additional_{}, default_bytes_{}, exp_bits_{};
+    unsigned vector_mode_{}, interpolation_{};
+    bool vectors_{}, cosine_{}, has_vector_{};
     int max_exp_{}, bias_{};
 
     struct Direction { double azimuth, elevation; };
@@ -206,6 +248,37 @@ private:
         return values;
     }
 
+    unsigned vector_start() const noexcept { return vector_mode_ ? fixed_ : 0; }
+
+    Row read_vector(BitReader& bits, Transition vector, const AmbientState& ambient) const {
+        Row values{};
+        for (unsigned k = vector_start(); k < channels_; ++k) {
+            if (vector_mode_ == 1 && (ambient[k] == Transition::continuing ||
+                (ambient[k] == Transition::entering && vector == Transition::entering))) continue;
+            values[k] = (order_ + 1) * (static_cast<double>(read(bits, 8)) / 128. - 1.);
+        }
+        return values;
+    }
+
+    void update_vector(Slot& slot, Assignment next, const Row& values) const noexcept {
+        const bool continuing = slot.current.kind == Kind::vector;
+        slot.from = continuing ? slot.to : values;
+        if (vector_mode_ == 1 && continuing) {
+            // The previous frame faded these terms to zero as their
+            // ACNs entered the ambient group, regardless of VecVal.
+            for (unsigned k = fixed_; k < channels_; ++k)
+                if (ambient_state_[k] == Transition::entering) slot.from[k] = 0.;
+        }
+        slot.to = values;
+        slot.current = next;
+    }
+
+    double vector_weight(unsigned sample) const noexcept {
+        if (sample >= interpolation_) return 1.;
+        if (cosine_) return 0.5 - 0.5 * std::cos(std::numbers::pi * sample / interpolation_);
+        return static_cast<double>(sample) / (interpolation_ - 1);
+    }
+
     Assignment assignment(BitReader& bits, bool absolute, Assignment prior) const {
         using namespace std::string_view_literals;
         const auto type = read(bits, 2);
@@ -216,33 +289,46 @@ private:
             const auto limit = grid_.empty() ? 900u : grid_.size();
             if (id > limit) throw "invalid MPEG-H HOA direction index"sv;
             if (grid_.empty()) throw "unsupported MPEG-H HOA directional transport without nodes"sv;
+            if (prior.kind == Kind::vector) throw "unsupported MPEG-H HOA vector to direction switch"sv;
             return {Kind::direction, id};
         }
-        if (type == 1) throw "unsupported MPEG-H HOA vector transport"sv;
+        if (type == 1) {
+            if (!vectors_) throw "unsupported MPEG-H HOA vector transport"sv;
+            if (prior.kind == Kind::direction) throw "unsupported MPEG-H HOA direction to vector switch"sv;
+            const bool entering = vector_mode_ == 1 && (absolute ? read(bits, 1) : prior.kind != Kind::vector);
+            const auto prefix = read(bits, 2);
+            if (!prefix) {
+                if (absolute || prior.kind != Kind::vector) throw "invalid MPEG-H HOA vector header reuse"sv;
+            } else if (((prefix << 2) | read(bits, 2)) != 5) {
+                throw "unsupported MPEG-H HOA vector quantizer"sv;
+            }
+            return {Kind::vector, 0, entering ? Transition::entering : Transition::continuing};
+        }
         if (type == 3) return {};
         if (!additional_) throw "invalid MPEG-H HOA ambient assignment without coefficients"sv;
 
         // AddAmbHoaInfoChannel. A zero bit copies the preceding ACN.
         // A one signals release or, after a release, carries a new ACN.
-        bool releasing = false;
+        auto transition = Transition::entering;
         if (absolute) {
             const auto state = read(bits, 2);
             if (state == 3) throw "invalid MPEG-H HOA ambient transition state"sv;
-            releasing = state == 2;
+            if (state == 0) transition = Transition::continuing;
+            if (state == 2) transition = Transition::leaving;
         } else {
-            const bool transition = read(bits, 1);
-            if (!transition && prior.kind != Kind::ambient) throw "invalid MPEG-H HOA ambient continuation"sv;
-            if (prior.kind == Kind::ambient && (!transition || !prior.releasing))
-                return {Kind::ambient, prior.index, transition};
+            const bool change = read(bits, 1);
+            if (!change && prior.kind != Kind::ambient) throw "invalid MPEG-H HOA ambient continuation"sv;
+            if (prior.kind == Kind::ambient && (!change || prior.transition != Transition::leaving))
+                return {Kind::ambient, prior.index, change ? Transition::leaving : Transition::continuing};
         }
         const auto index = read(bits, ceil_log2(additional_));
         if (index >= additional_) throw "invalid MPEG-H HOA ambient index"sv;
-        return {Kind::ambient, fixed_ + index, releasing};
+        return {Kind::ambient, fixed_ + index, transition};
     }
 
     // An explicit zero direction can retain the last column for one
     // frame. An empty or reallocated slot drops the direction immediately.
-    void update(Slot& d, Assignment next) const noexcept {
+    void update_direction(Slot& d, Assignment next) const noexcept {
         const auto previous = d.current.kind == Kind::direction ? d.current.index : 0u;
         d.current = next;
         if (next.kind != Kind::direction) return;

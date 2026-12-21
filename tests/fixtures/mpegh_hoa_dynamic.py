@@ -24,20 +24,22 @@ class VariableField(Field):
     def sequence(self):
         return 'S' * self.transports
 
-    def metadata(self, absolute, slots):
+    def metadata(self, absolute, slots, vectors=b''):
         # Each slot has a different gain. Absolute updates use an immediate
         # -1 correction, then dependent frames keep that endpoint.
         data = str(int(absolute))
         for ch in range(self.transports):
             if ch < len(slots):
                 data += slots[ch]
-            data += f'{self.order + 1 + ch % 3:04b}011' if absolute else '10'
+            width = 3 if self.order == 1 else 4
+            data += f'{self.order + 1 + ch % 3:0{width}b}011' if absolute else '10'
+        data += bits(vectors)
         if any(s.startswith('00') for s in slots):
             data += '0'  # PsPredictionActive
         return align(data)
 
-    def frame(self, independent, slots, *, prefix='', refresh=False, suffix=b''):
-        metadata = self.metadata(independent or refresh, slots) + suffix
+    def frame(self, independent, slots, *, prefix='', refresh=False, suffix=b'', vectors=b''):
+        metadata = self.metadata(independent or refresh, slots, vectors) + suffix
         data = f'{int(independent)}{prefix}10{len(metadata):08b}' + bits(metadata)
         # Four long-window scale-factor bands, one nonzero coefficient.
         # Reset only the arithmetic context to repeat the same spectrum.
@@ -51,7 +53,7 @@ class VariableField(Field):
     def expected(self, routes):
         """Explicit per-AU columns. Integers select ACNs, None denotes an empty slot."""
         dry = [self.dry(slot, [(0, ())] * len(routes)) for slot in range(self.transports)]
-        fixed = ambient_columns(self.minimum)
+        fixed = ambient_columns(self.minimum) if self.minimum >= 0 else []
         size = (self.order + 1)**2
         pcm = []
         for au, row in enumerate(routes):

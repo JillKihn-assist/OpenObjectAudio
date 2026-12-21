@@ -1983,9 +1983,9 @@ constexpr const char* usage =
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
-    "    HOA supports fixed ambience with optional directional signals.\n"
+    "    HOA supports ambient, scalar vector and directional signals.\n"
 #else
-    "    HOA supports fixed ambience only.\n"
+    "    HOA supports ambient and scalar vector signals.\n"
 #endif
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
     "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
@@ -2338,9 +2338,9 @@ int main(int argc, char** argv) {
             std::optional<mpegh::InteractionOptions> mae;
             if (format == "mpegh-mae" || format == "mpegh-oam-mae") mae.emplace().downmix_id = downmix_id;
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
-            constexpr auto hoa = Mode::hoa_directions;
+            constexpr auto hoa = Mode::hoa_directions_vectors;
 #else
-            constexpr auto hoa = Mode::hoa;
+            constexpr auto hoa = Mode::hoa_vectors;
 #endif
             const auto mode = format == "mpegh-hoa" ? hoa
                             : format == "mpegh-oam-spread" ? Mode::spread

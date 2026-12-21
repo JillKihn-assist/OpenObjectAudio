@@ -993,6 +993,75 @@ static void hoa_directions(unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 87
+_Static_assert(OOA_CAP_MPEGH_FD_HOA_VECTORS == 56 && OOA_MPEGH_FD_HOA_VECTORS == 1024u,
+               "ABI 1.87 scalar vector identifiers");
+
+static void hoa_vectors(unsigned enabled) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_HOA_VECTORS};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const uint32_t ambient = OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER;
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM,
+                           .required_flags = ambient | OOA_MPEGH_FD_HOA_VECTORS};
+    if (api.abi_minor < 87) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags = OOA_MPEGH_FD_HOA_VECTORS;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    c.required_flags = OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_VECTORS;
+    create(c, OOA_INVALID_ARGUMENT);
+    /* fixtures/mpegh_hoa_vectors.py moving(VectorField(2, -1, 2, diff=2)).
+       Two transport slots, nine outputs, no direction table or fixed bed.
+       The second AU reuses the header and interpolates new weights. */
+    static const uint8_t config[] = {
+        0x0d, 0x19, 0x00, 0x80, 0xc2, 0x4d, 0xd4, 0x40, 0xb1, 0x0b, 0x4c, 0x00,
+        0x00, 0x00
+    };
+    static const uint8_t first[] = {
+        0xc2, 0xd5, 0x4d, 0xaa, 0x8c, 0x03, 0xfe, 0x00, 0x05, 0xfe, 0x05, 0x03,
+        0x03, 0xf8, 0x05, 0xfe, 0x05, 0x03, 0x03, 0xfa, 0x80, 0x81, 0x80, 0x05,
+        0xa0, 0x10, 0x0d, 0x9c, 0x5a, 0x01, 0x00, 0xbb, 0x38
+    };
+    static const uint8_t second[] = {
+        0x42, 0x84, 0x92, 0x81, 0x40, 0xc0, 0xfe, 0xa0, 0x20, 0x60, 0x11, 0xe4,
+        0xfe, 0xa0, 0x20, 0x60, 0x11, 0xe4, 0x5b, 0x55, 0x00, 0x05, 0xa0, 0x10,
+        0x0e, 0xce, 0x2d, 0x00, 0x80, 0x6e, 0xce, 0x00
+    };
+    c.input_mode = OOA_ACCESS_UNIT;
+    c.raw_config = config;
+    c.raw_config_bytes = sizeof(config);
+    c.required_flags = ambient;
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags |= OOA_MPEGH_FD_HOA_VECTORS;
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b;
+    memset(&b, 0xa5, sizeof(b));
+    const uint32_t minimum = END_FIELD(ooa_mpegh_block, hoa_normalization);
+    b.struct_size = minimum - 1;
+    push(reader, first, sizeof(first), &b, OOA_ABI_MISMATCH, 0);
+    b.struct_size = minimum;
+    push(reader, first, sizeof(first), &b, OOA_OK, sizeof(first));
+    check_view(&b, minimum);
+    CHECK(b.frames == 1024 && b.channels == 9 && b.hoa_order == 2 && b.hoa_normalization == OOA_HOA_N3D);
+    CHECK(fabs(b.pcm[1023 * 9] - 0.1493974807) < 5e-7);
+    push(reader, second, sizeof(second), &b, OOA_OK, sizeof(second));
+    CHECK(!b.independent && b.start_sample == 1024 && b.frames == 1024 && b.channels == 9);
+    static const double midpoint[] = {0.0323005136, -0.0023658136, -0.0602641448, -0.0438310965, -0.0294109484,
+                                     0.1289699668, 0.0228619393, -0.0521610307, -0.1325539823};
+    for (unsigned acn = 0; acn < 9; ++acn)
+        CHECK(fabs(b.pcm[127 * 9 + acn] - midpoint[acn]) < 5e-7);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+#endif
+
 #if OOA_ABI_MINOR >= 77
 /* fixtures/mpegh_mae.py STEREO as an MHAS packet (label 5) and embedded()
    as a raw configuration. Preset 9 mutes both slots, 7 locks them at +6 dB. */
@@ -1242,6 +1311,9 @@ int main(int argc, char** argv) {
 #if OOA_ABI_MINOR >= 83
     prediction(enabled);
     hoa_directions(enabled);
+#endif
+#if OOA_ABI_MINOR >= 87
+    hoa_vectors(enabled);
 #endif
 #if OOA_ABI_MINOR >= 77
     mae(enabled);
