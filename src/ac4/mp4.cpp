@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mp4.hpp"
+#include "frame_clock.hpp"
 
 #include <ooa/bit_reader.hpp>
 
+#include <algorithm>
 #include <array>
+#include <utility>
 
 namespace ooa::ac4 {
 namespace {
 using namespace mp4;
 
-// Validate presentation boundaries in the DSI. Its prefix provides the
-// timing contract; per-frame directories come from the TOC.
+// The DSI describes the track and presentation clocks. Per-frame
+// substream directories come from the TOC.
 class Dsi {
     BitReader bits;
     std::uint64_t base;
@@ -92,12 +95,24 @@ class Dsi {
     }
 
     // TS 103 190-2, E.10.1 and E.12.1.
-    void presentation_v1() {
+    void presentation_v1(Mp4Config& dsi) {
+        Mp4Config::Clock clock;
         const auto config = get(5);
         if (config != 6) {
             skip(3);
-            if (get(1)) skip(5); // presentation_id
-            skip(2 + 2 + 5 + 10); // frame rate and EMDF
+            if (get(1)) clock.id = get(5);
+            // Tables E.12–13 encode powers of two. §6.2.1.4 only
+            // signals fractions for presentations with factor 1.
+            const auto rate = dsi.frame_rate_index;
+            const auto max_factor = (rate >= 2 && rate <= 4) ? 4u :
+                                    (rate <= 1 || (rate >= 7 && rate <= 9)) ? 2u : 1u;
+            const auto clock_offset = offset();
+            clock.factor = 1u << get(2);
+            clock.fraction = 1u << get(2);
+            if (clock.factor > max_factor || (clock.factor > 1 && clock.fraction > 1) ||
+                FrameClock::audio_rate_index(rate, clock.fraction) == UINT32_MAX)
+                invalid(clock_offset, "invalid AC-4 DSI presentation clock");
+            skip(5 + 10); // EMDF
             if (get(1)) {
                 const auto mode = get(5);
                 if (mode >= 11 && mode <= 14) skip(3);
@@ -131,8 +146,12 @@ class Dsi {
         (void)bits.align_to_byte();
         if (bits.remaining_bits()) {
             skip(6);
-            skip(get(1) ? 9 : 1); // extended ID or reserved bit
+            if (get(1)) clock.id = get(9); // E.11: overrides the short ID.
+            else skip(1);
         }
+        // Bitstream v1 wrappers can also carry a legacy outer ID (§4.6).
+        if (config != 6 && dsi.bitstream_version == 2 && (clock.id || dsi.presentations == 1))
+            dsi.v1_clocks.push_back(clock);
     }
 
 public:
@@ -166,9 +185,10 @@ public:
                 auto entry = *this;
                 if (!entry.bits.limit(8 * length)) invalid(offset(), "truncated AC-4 DSI presentation");
                 if (version == 0) entry.presentation_v0(true);
-                if (version == 1) entry.presentation_v1();
+                if (version == 1) entry.presentation_v1(config);
                 skip(8 * length);
             }
+            std::ranges::sort(config.v1_clocks, {}, &Mp4Config::Clock::id);
         }
         if (bits.remaining_bits()) invalid(offset(), "data after AC-4 DSI");
         return config;
@@ -200,14 +220,14 @@ struct Ac4Format : CodedAudio {
         if (std::ranges::count(boxes, code("dac4"), &Box::type) != 1)
             invalid(entry.offset, "expected one dac4 box");
         const auto& dac4 = *find(boxes, code("dac4"));
-        const auto config = Dsi(dac4).parse();
+        auto config = Dsi(dac4).parse();
         const auto rate = config.frame_rate_index;
         if (rate >= ticks.size() || (config.sample_rate == 44100 && rate != 13))
             invalid(dac4.offset, "reserved AC-4 frame rate");
         const auto clock = rate == 8 || rate == 11 || (rate == 3 && track.timescale != 48000)
                                ? 240000 : config.sample_rate;
         if (track.timescale != clock) invalid(entry.offset, "AC-4 timescale disagrees with dac4");
-        track.entries.push_back(config);
+        track.entries.push_back(std::move(config));
     }
 
     void validate(const Track& track, const Sample& sample) const {
@@ -259,6 +279,14 @@ Mp4Result read_sample(const Mp4Track& track, const Mp4Sample& sample,
         frame.frame_rate_index != config.frame_rate_index ||
         (config.dsi_version == 0 && frame.presentations != config.presentations))
         return {Mp4Result::Status::invalid_data, sample.offset, "AC-4 TOC disagrees with dac4"};
+    // E.6.1 also allows different orders. Match by ID, or by uniqueness
+    // when both directories contain only one anonymous presentation.
+    for (const auto& p : info.programs) {
+        if (p.version != 1 || p.config == 6 || (!p.id && frame.presentations != 1)) continue;
+        for (const auto& clock : std::ranges::equal_range(config.v1_clocks, p.id, {}, &Mp4Config::Clock::id))
+            if (clock.factor != p.rate_factor || clock.fraction != p.rate_fraction)
+                return {Mp4Result::Status::invalid_data, sample.offset, "AC-4 presentation clock disagrees with dac4"};
+    }
     if (sample.sync != frame.iframe_global)
         return {Mp4Result::Status::invalid_data, sample.offset, "AC-4 sync flag disagrees with TOC"};
     return {};

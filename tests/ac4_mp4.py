@@ -29,6 +29,33 @@ def dsi_v1(rate, fs=1, *, version=2, presentations=()):
     return bits(fields + [(1, 2), (0, 64)]) + b''.join(presentations)
 
 
+def mono_record(identifier=None, *, multiply=0, fraction=0):
+    # Part 2 E.10.1. A single mono group and an optional 9-bit ID override.
+    fields = [(31, 5), (7, 3), (identifier is not None, 1)]
+    if identifier is not None:
+        fields += [(identifier & 31, 5)]
+    body = bits(fields + [(multiply, 2), (fraction, 2), (0, 15), (1, 1), (0, 5), (1, 24), (0, 2),
+                          (5, 3), (1, 8), (0, 3), (1, 24), (0, 5)])
+    if identifier is not None and identifier >= 32:
+        body += bits([(0, 6), (1, 1), (identifier, 9)])
+    return bytes([1, len(body)]) + body
+
+
+def two_clocks(identified=True):
+    # 59.94 fps, two mono groups. Presentation 1 references substream 2,
+    # presentation 33 carries twice the rate in substreams 3 and 4.
+    toc = [(2, 2), (0, 11), (1, 1), (8, 4), (1, 1), (1, 2), (0, 3), (0, 2)]
+    for i, identifier in enumerate(((0b010, 3), (0b001111010, 9))):  # variable_bits(2)
+        toc += [(1, 1), (2, 2), (7, 3), (identified, 1)]
+        if identified:
+            toc += [identifier]
+        toc += [(i, 1 if i else 2), (0, 11), (i, 3), (0, 3), (1, 1), (i, 2)]
+    toc += [(0b1011, 4), (0, 3), (1, 1), (2, 2), (0, 1)]
+    toc += [(0b1011, 4), (0, 3), (3, 2), (3, 2), (0, 3), (0, 1)]
+    payloads = [b'\xaa', b'\xbb'] + [mono(0)[-8:]] * 3
+    return bits(toc + [(2, 5)] + [(len(p), 11) for p in payloads]) + b''.join(payloads)
+
+
 # Version 0 with a single mono presentation. No bitrate or language fields.
 DSI = bits([(0, 10), (1, 1), (3, 4), (1, 9), (1, 1), (0, 10), (0, 21), (0, 9), (0, 2)])
 
@@ -167,6 +194,30 @@ class Ac4Movies(MovieTest):
                 short = bytes([version, n]) + body[:n]
                 cfg = dsi_v1(8, presentations=[short, record])
                 self.inspect(movie([directory(8)], [4004], dsi=cfg)[0], reject=True)
+
+    def test_dsi_presentation_clocks(self):
+        raw = two_clocks()
+        first, second = mono_record(1), mono_record(33, multiply=1)
+        for records in ([second, first], [second]):
+            row, = self.check([raw], [4004], dsi=dsi_v1(8, presentations=records))
+            self.assertEqual([(p['id'], p['rate_factor']) for p in row['programs']], [(1, 1), (33, 2)])
+        # With no IDs there is no ordering guarantee between the two lists.
+        records = [mono_record(multiply=1), mono_record()]
+        self.check([two_clocks(False)], [4004], dsi=dsi_v1(8, presentations=records))
+        for records in ([mono_record(33)], [second, mono_record(1, fraction=1)]):
+            data, pos = movie([raw], [4004], dsi=dsi_v1(8, presentations=records))
+            self.assertEqual(self.inspect(data, fmt='ac4')[0]['presentations'], 2)
+            self.assertIn(f'byte {pos}:', self.inspect(data, reject=True))
+
+    def test_dsi_invalid_clock_codes(self):
+        # Tables E.12-13 and 6.2.1.4: unused codes, out-of-range factors,
+        # and simultaneous multiplication and fragmentation.
+        for rate, delta, multiply, fraction in [(3, 8008, 3, 0), (3, 8008, 0, 1),
+                                                (8, 4004, 2, 0), (8, 4004, 0, 2), (8, 4004, 1, 1),
+                                                (11, 2002, 1, 0), (11, 2002, 0, 3)]:
+            record = mono_record(multiply=multiply, fraction=fraction)
+            data, _ = movie([directory(rate)], [delta], dsi=dsi_v1(rate, presentations=[record]))
+            self.inspect(data, fmt='ac4', reject=True)
 
     def test_invalid_index(self):
         for start in (None, 0):

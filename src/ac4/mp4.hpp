@@ -5,6 +5,9 @@
 
 #include <ooa/ac4_probe.hpp>
 
+#include <optional>
+#include <vector>
+
 namespace ooa::ac4 {
 
 using mp4::ReadAt;
@@ -13,7 +16,12 @@ using Mp4Sample = mp4::AudioSample;
 using Mp4Edit = mp4::AudioEdit;
 
 struct Mp4Config {
+    struct Clock {
+        std::optional<unsigned> id;
+        unsigned factor{}, fraction{};
+    };
     unsigned dsi_version{}, bitstream_version{}, sample_rate{}, frame_rate_index{}, presentations{};
+    std::vector<Clock> v1_clocks; // Sorted by effective presentation ID.
 };
 
 using Mp4Track = mp4::AudioTrack<Mp4Config>;
