@@ -68,7 +68,24 @@ Part 1 的呈现标识表示归属关系。[Part 2 §6.3.2.2.4](https://www.etsi
 
 `ac4-toc` 在完成重组的帧上输出 `assembled` 数组。每项包含 `substream_index`、`rate_fraction`、`byte_count` 和相对组装后子流起点的 `audio_offset`、`audio_bytes`。`fragments` 按顺序记录各片的 `sequence`、`frame_offset`、`byte_offset` 和 `byte_count`。裸流中片段起点为 `frame_offset + byte_offset`。MP4 中先用 `frame_offset` 匹配输出行的 `offset`，再按 `mp4_offset + byte_offset - (bytes - mp4_bytes)` 换算文件位置。
 
-序号 1020 的下一帧为 1。序号 0 开始新单元，随后任意非零序号仍须匹配片段顺序。当前单元内的漏片、错位、拼接中断、子流数量变化及音频配置冲突都会返回错误并清空缓存。主动跳转调用 `reset()`，流结束调用 `finish()` 检查未收齐的单元。重组范围限于本流中的 `ac4_substream`，跨 PID 合并、独立元数据与高频扩展负载的重组及呈现选择留给后续流程。
+序号 1020 的下一帧为 1。序号 0 开始新单元，随后任意非零序号仍须匹配片段顺序。当前单元内的漏片、错位、拼接中断、子流数量变化及音频配置冲突都会返回错误并清空缓存。主动跳转调用 `reset()`，流结束调用 `finish()` 检查未收齐的单元。目录检查的 `assembled` 只列出本流中的音频子流。解码器另行收集绑定所需的组元数据。
+
+### 分片对象解码
+
+版本 2 码流可将一个编码帧拆成 2 或 4 个传输帧。解码范围为单个已启用的版本 1 呈现、单个本地组、一个 SIMPLE/ASF 音频子流。`rate_factor` 固定为 1。支持[直接对象](#直接编码的动态对象)、[静态与自适应 A-JOC](ac4-ajoc.md) 及各自的对象更新。多 PID、独立 EMDF 子流和高频扩展仍待支持。
+
+| 每个编码帧的传输帧数 | 传输索引 `frame_rate_index` | 对应的编码索引 `audio_frame_rate_index` |
+| ---: | --- | --- |
+| 2 | 5、6、7、8、9、10、11、12 | 0、1、2、3、4、7、8、9 |
+| 4 | 10、11、12 | 2、3、4 |
+
+[解码器](../../src/ac4/asf_decoder.cpp)沿用目录的物理子流索引。音频和组 OAMD 按各自的分片位置拼接，允许空片。呈现子流须在首片完整给出，续片的呈现长度为零。首片的依赖标志决定本编码帧的解析方式。libooa 用首片传输序号初始化频谱噪声填充。对象更新偏移从整个编码帧的首个输出样本起算。
+
+变换及 QMF 采用编码索引。[重采样器](../../src/ac4/resampler.cpp)在片间保留左右滤波历史，按每个传输帧的五相时钟计算采样位置和输出长度。序号 0 继承前一片的时钟相位，下一片可以恢复到不同相位。例如传输索引 11 的两片序号为 0、7，从相位 0 起算得到 400 + 401 = 801 点。整组只初始化一次信号解码状态。
+
+`ooa_streams decode` 的对象与 A-JOC 命令按 TOC 自动选择。分片输入的摘要中，`transmission_frames` 为全部物理帧数，`rate_fraction` 为每组片数。`access_units` 和 `--preroll` 以完整编码帧计。详见[容器时钟](ac4-mp4.md#按电影时间轴导出)、[C 读取器](../HOST_API.md#ac-4-的-c-接口)及 [Python](../PYTHON.md#ac-4-asf-解码)。
+
+[直接对象](../../tests/ac4_hfr.py)与 [A-JOC](../../tests/ac4_hfr_ajoc.py)测试覆盖表中的 11 种组合、1020 回绕、序号 0 的拼接、跨片更新、缺片和末尾排空。测试采用自写码流。[ICL Forge 对照](../../tools/ac4_interop/README.md#高帧率分片)验证了连续流的帧长和对象属性。两组跳相拼接的输出长度相差一个样本。第三方分片编码器的信号电平、时间起点及噪声种子仍待对照。
 
 ## 声道与对象声明
 
@@ -82,7 +99,7 @@ Part 1 的呈现标识表示归属关系。[Part 2 §6.3.2.2.4](https://www.etsi
 
 ## A-JOC 下混与对象重构
 
-同一个静态 A-JOC 音频子流可分别导出下混声道或重构对象。自适应下混可交付[下混对象](ac4-ajoc.md#自适应-core)或[重构对象](ac4-ajoc.md#自适应下混)。各入口均要求一个已启用的版本 1 呈现、一个全速本地音频子流和 SIMPLE/ASF 编码。
+同一个静态 A-JOC 音频子流可分别导出下混声道或重构对象。自适应下混可交付[下混对象](ac4-ajoc.md#自适应-core)或[重构对象](ac4-ajoc.md#自适应下混)。各入口均要求一个已启用的版本 1 呈现、一个本地音频子流和 SIMPLE/ASF 编码，可选[分片传输](#分片对象解码)。
 
 | 命令 | 交付内容 |
 | --- | --- |
@@ -102,7 +119,7 @@ ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 
 文件工具的 `ac4_direct_objects_asf` 输出按采样点交错的 float32 小端对象信号。`channels` 和 `objects` 都表示每个采样点的信号数。第 `t` 个采样点的第 `i` 个对象位于 `pcm[t * objects + i]`，序号从 0 起算。文件只含增益和空间处理前的 PCM，时间轴、预卷和 `stage` 与下文的声道解码相同。
 
-[解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流中的一个已启用版本 1 呈现，要求一个本地组和一个全速音频子流，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`、`b_dynamic_objects=1`、`b_lfe=0`。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
+[解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流中的一个已启用版本 1 呈现，要求一个本地组和一个音频子流，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`、`b_dynamic_objects=1`、`b_lfe=0`。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
 
 按 [Part 2 §6.2.3.2–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=126)，1、2、3、5 个对象分别采用单路、双路、3.0、5.0 元素的编码语法。SIMPLE/ASF 频谱经矩阵还原后按元素输出顺序合成，每个对象独立保留重叠历史。序号表示当前流内的信号位置，无扬声器标签。表 60 的对象总数包含显式 LFE，§6.2.3.2 还在选择编码元素之前单独读取 LFE。两处计数的对应关系待独立向量确认。床、ISF 和多子流组装另行处理。
 
@@ -112,7 +129,7 @@ ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 
 `ooa_streams decode ac4-objects-qmf objects.ac4 objects.f32le` 选择 `ac4_direct_objects_qmf`。该选项需要 `--with-ac4-ajoc`，沿用直接对象的轨序与输入范围。索引 13 的 `stage` 为 `direct_qmf`，其余索引为 `resampled_direct_qmf`。默认 `ac4-objects` 保持原有 IMDCT 输出。
 
-依据 [Part 2 §4.8.3.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=45) 和 [§4.8.7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=53)，每路信号单独分析和合成，旁通上混矩阵。libooa 与[自适应 Core](ac4-ajoc.md#自适应-core)共用滤波历史规则、重采样相位和交付起点。内部 IMDCT 序列从半帧处开始取样，滤波器预读 1–3 个 AU。输出仍从采样点 0 计时。[属性偏移](ac4-oamd.md)随所属 AU 交付，宿主按原始时间戳裁剪。
+依据 [Part 2 §4.8.3.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=45) 和 [§4.8.7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=53)，每路信号单独分析和合成，旁通上混矩阵。libooa 与[自适应 Core](ac4-ajoc.md#自适应-core)共用滤波历史规则、重采样相位和交付起点。内部 IMDCT 序列从半帧处开始取样，滤波器预读 1–3 个编码帧。输出仍从采样点 0 计时。[属性偏移](ac4-oamd.md)随所属 AU 交付，宿主按原始时间戳裁剪。
 
 半帧起点是 libooa 的提取约定。第三方裸流的绝对起点和满刻度仍需对照。导出保留浮点幅值，容器的延迟补偿由[编辑列表](ac4-mp4.md#按电影时间轴导出)单独处理。
 

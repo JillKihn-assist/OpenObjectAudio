@@ -140,6 +140,8 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 
 自适应模式接收 1–16 路全频下混，最多重构 17 个全频动态对象，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa_streams decode ac4-ajoc-adaptive`。
 
+ABI 1.84 起，`--with-ac4-asf` 提供 `ac4_hfr`，覆盖直接对象与静态 A-JOC Core 的[分片解码](formats/ac4.md#分片对象解码)。`--with-ac4-ajoc` 另启用直接对象 QMF、自适应 Core 和 Full 的分片解码。C 宿主查询 `OOA_CAP_AC4_HFR`，创建时追加 `OOA_AC4_HFR`。
+
 ABI 1.83 起，`--with-ac4-ajoc` 同时提供 `ac4_ajoc_group_timing`，支持[独立 OAMD 子流的组时序](formats/ac4-oamd.md#a-joc-组时序)。
 
 自适应 Core 采用 QMF 分析与合成，直接支持全部帧率索引 0–13。选择 Full 并单独使用任一重构模式标志时，C 读取器接收帧率索引 13。ABI 1.68 起，`--with-ac4-ajoc` 同时提供 `ac4_ajoc_rates`。要接收索引 0–12 的 48 kHz 输出，C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_RATES`，创建时将 `OOA_AC4_AJOC_RATES` 与所选对象模式标志按位或。Python 封装和 `ooa_streams` 在能力可用时自动启用。静态下混沿用 `OOA_AC4_AJOC_CORE`。

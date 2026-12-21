@@ -61,6 +61,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.80 | `ac4_oamd_zones` |
 | 1.82 | `mpegh_fd_hoa_higher`、`ac4_oamd_divergence` |
 | 1.83 | `mpegh_fd_prediction`、`ac4_ajoc_group_timing`、`mpegh_fd_hoa_directions` |
+| 1.84 | `ac4_hfr` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -127,7 +128,7 @@ def decode_samples(library, samples):
         yield from reader.decode(samples, preroll=1)
 ```
 
-`decode(chunks, preroll=N)` 完成分块重投与末帧排空。前 N 个 AU 参加重叠相加和滤波，迭代器从 `access_unit >= N` 的输出块开始交付，默认 N 为 0。预卷保留原始时钟，例如 48 kHz、帧率索引 3、序号从 0 开始的流，预卷一个 AU 后首个块的 `start_sample` 为 1,601。容器编辑和目标区间裁剪由宿主处理。
+`decode(chunks, preroll=N)` 完成分块重投与末帧排空。前 N 个编码帧参加重叠相加和滤波，迭代器从第 N 个编码帧开始交付（从零计数），默认 N 为 0。预卷保留原始时钟，例如 48 kHz、帧率索引 3、序号从 0 开始的流，预卷一个 AU 后首个块的 `start_sample` 为 1,601。容器编辑和目标区间裁剪由宿主处理。
 
 `ooa.ac4.Ac4Block` 的 `pcm` 是 Python 自有的 float32 `array('f')`，重置或关闭读取器后仍可使用。数组长度为 `frames * channels`。PCM 保持增益处理前的合成电平。动态范围控制、对白增强和对象渲染另行处理。
 
@@ -144,7 +145,7 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
-直接对象模式接收 `bitstream_version=2`、`presentation_version=1` 的单个呈现，限一个动态对象组、一个全速本地音频子流，排除替代呈现与 LFE。
+直接对象模式接收 `bitstream_version=2`、`presentation_version=1` 的单个呈现，限一个动态对象组、一个本地音频子流，排除替代呈现与 LFE。
 
 [A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 
@@ -188,16 +189,29 @@ with library.ac4_reader(ajoc="wet") as reader:
         print(output.start_sample, output.sample_count, len(output.planes))
 ```
 
+### 高帧率分片
+
+ABI 1.84 的 `ac4_hfr` 能力允许在直接对象或任一 A-JOC 模式中设置 `hfr=True`。默认关闭。下面的读取器接收[两片、四片或普通编码帧](formats/ac4.md#分片对象解码)。同一 epoch 内分片数固定。
+
+```python
+with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader:
+    for block in reader.decode(ooa.read_chunks("objects.ac4"), preroll=1):
+        print(block.access_unit, block.rate_fraction, block.start_sample, block.frames)
+```
+
+预卷单位为完整编码帧。每帧四片时，上例的首个输出从第 4 个传输帧开始。输入模式为 `access_unit` 时，每次仍提交一个原始 MP4 样本。对象更新偏移相对输出块起点。
+
 以下字段适用于所有 AC-4 输出模式。
 
 | 字段 | 含义 |
 | --- | --- |
-| `epoch`、`access_unit`、`start_sample` | 当前时间线标识、从零开始的 AU 序号和每路起始采样点 |
-| `source_byte_offset`、`source_bytes` | 该 AU 在输入字节序列里的起点和长度。同步帧计入帧头与 CRC，MP4 模式只累计传入的样本字节 |
+| `epoch`、`access_unit`、`start_sample` | 当前时间线标识、从零开始的首片 AU 序号和每路起始采样点 |
+| `source_byte_offset`、`source_bytes` | 该编码帧在输入字节序列里的起点和总长度。同步帧计入帧头与 CRC，MP4 模式只累计传入的样本字节 |
 | `sample_rate`、`frames`、`channels` | 输出采样率、每路采样点数和信号路数 |
-| `frame_rate_index`、`sequence_counter`、`independent` | 码流帧率索引、传输序号和独立帧标志 |
-| `lookahead_access_units` | 直接对象 QMF、自适应 Core 和 A-JOC Full 在索引 0–4 和 13 时为 1，5–10 时为 2，11–12 时为 3。其余模式在索引 13 时为 0，索引 0–12 重采样需前瞻一个 AU。交付延后，采样时钟保持原位 |
-| `input_dialnorm_dbfs`、`drc_present`、`dialogue_present`、`emdf_payloads` | 此输出 AU 的对白参考电平、动态范围与对白增强数据标志、内嵌 EMDF 载荷数。直接对象和 A-JOC 模式下，前两项来自呈现，后两项来自音频子流 |
+| `frame_rate_index`、`sequence_counter`、`independent` | 首片的传输帧率索引、传输序号和独立帧标志 |
+| `rate_fraction`、`audio_frame_rate_index` | 传输帧数 F 和编码索引。旧库返回 1 和原传输索引 |
+| `lookahead_access_units` | 稳态预读上限 `F − 1 + F × L`，单位为传输帧。直接对象 QMF、自适应 Core 和 A-JOC Full 在编码索引 0–4 和 13 时 L 为 1，5–10 时为 2，11–12 时为 3。其他模式在索引 13 时 L 为 0，其余为 1 |
+| `input_dialnorm_dbfs`、`drc_present`、`dialogue_present`、`emdf_payloads` | 此编码帧的对白参考电平、动态范围与对白增强数据标志、内嵌 EMDF 载荷数。直接对象和 A-JOC 模式下，前两项来自呈现，后两项来自音频子流 |
 
 手动输入时，`push(data)` 返回 `(consumed, block)`。按 `consumed` 前移并重投剩余字节。同步帧尚未收齐或解码器等待下一帧时，`block` 为 `None`。暂停 `decode()` 后改用手动输入，读取器会先处理当前分块的剩余字节。此时若 `push()` 交付缓冲中的块，`consumed` 为 0，再次提交同一份新输入即可。输入结束后反复调用 `finish()`，取出剩余块，直到返回 `ooa.END`。
 
