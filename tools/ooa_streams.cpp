@@ -1662,6 +1662,8 @@ void earcons(Input& input, std::FILE* output, std::ostream& summary) {
 }
 
 #ifdef OOA_HAVE_DTS_ACE
+constexpr std::string_view ace_refinements[]{"per-band", "per-bin", "per-bin-tail"};
+
 std::vector<SpeakerRole> ace_source_order(std::string_view names) {
     std::vector<SpeakerRole> source;
     for (;;) {
@@ -1750,10 +1752,10 @@ void inspect_ace(Input& input) try {
 }
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll,
-                dts::ace::Prediction prediction, std::optional<std::string_view> source,
-                std::ostream& summary) try {
+                dts::ace::Prediction prediction, dts::ace::Refinement refinement,
+                std::optional<std::string_view> source, std::ostream& summary) try {
     DtsUhdProbe probe;
-    dts::ace::Decoder decoder(prediction);
+    dts::ace::Decoder decoder(prediction, refinement);
     const auto roles = source ? ace_source_order(*source) : std::vector<SpeakerRole>{};
     dts::ace::AllocationStats stats;
     dts::ace::Format format;
@@ -1793,6 +1795,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     const auto& models = stats.models;
     summary << R"(,"allocation_prediction":")"
             << (prediction == dts::ace::Prediction::unary21 ? "unary21" : "uniform11")
+            << R"(","first_refinement":")" << ace_refinements[static_cast<unsigned>(refinement)]
             << R"(","allocation_models":[)";
     for (std::size_t i = 0; i < models.size(); ++i)
         summary << (i ? "," : "") << models[i];
@@ -2036,6 +2039,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_DTS_ACE
     "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
+    "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
     "Supply --ace-source-order NAME,NAME,... with known coded roles to export in declared order.\n"
 #endif
 #ifdef OOA_HAVE_CODED_TRACK
@@ -2095,6 +2099,7 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_DTS_ACE
     const bool ace = format == "dts-ace";
     std::optional<dts::ace::Prediction> prediction;
+    std::optional<dts::ace::Refinement> refinement;
     std::optional<std::string_view> ace_source;
 #else
     constexpr bool ace = false;
@@ -2133,7 +2138,8 @@ int main(int argc, char** argv) {
     const auto is_option = [](std::string_view arg) {
         return arg == "--timeline" || arg == "--downmix-id" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
-               arg == "--ace-prediction" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
+               arg == "--ace-prediction" || arg == "--ace-refinement" ||
+               arg == "--ace-source-order" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
                arg == "--carrier-channels" || arg == "--uhd-payload";
@@ -2252,6 +2258,15 @@ int main(int argc, char** argv) {
             }
             continue;
         }
+        if (decoding && ace && !refinement && std::string_view(argv[i]) == "--ace-refinement") {
+            const auto mode = std::ranges::find(ace_refinements, std::string_view(argv[i + 1]));
+            if (mode == std::end(ace_refinements)) {
+                std::cerr << "expected per-band, per-bin or per-bin-tail for ACE refinement\n";
+                return 2;
+            }
+            refinement = static_cast<dts::ace::Refinement>(mode - ace_refinements);
+            continue;
+        }
 #endif
         if (asf && !presentation && !ac4_id &&
             (std::string_view(argv[i]) == "--presentation" || std::string_view(argv[i]) == "--presentation-id")) {
@@ -2354,7 +2369,7 @@ int main(int argc, char** argv) {
             else if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd, presentation);
 #ifdef OOA_HAVE_DTS_ACE
             else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
-                                     ace_source, summary);
+                                     refinement.value_or(dts::ace::Refinement::per_band), ace_source, summary);
 #endif
 #ifdef OOA_HAVE_DCA
             else if (dca) {

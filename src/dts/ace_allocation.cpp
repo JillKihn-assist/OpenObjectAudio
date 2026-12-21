@@ -94,6 +94,8 @@ Bands<int> curve(const Stream& s, int budget, const Bands<int>& extra) {
     const auto& config = tables::bands(s.rate);
     const int slope = 82 + 8 * static_cast<int>(s.parameter);
     const int guaranteed = static_cast<int>(s.active);
+    if (s.first_refinement == Refinement::per_bin_tail)
+        budget -= guaranteed * static_cast<int>(s.effective_bands - s.coded_bands);
     Bands<int> result{};
     const auto cost = [&](int intercept) {
         int bits = 0;
@@ -210,5 +212,10 @@ void read_allocation(Bits& input, Stream& s, const Stream* previous) {
             s.alloc = curve(s, static_cast<int>(input.left()), extra);
         }
     }
+    // Tables 9-62 and 9-68 assign only coded bands. This experiment
+    // extends the minimum to every effective band as described in Table 9-38.
+    // Table 9-70 spends the uncoded suffix entirely on refinement.
+    if (s.first_refinement == Refinement::per_bin_tail)
+        std::fill(s.alloc.begin() + s.coded_bands, s.alloc.begin() + s.effective_bands, static_cast<int>(s.active));
 }
 } // namespace ooa::dts::ace

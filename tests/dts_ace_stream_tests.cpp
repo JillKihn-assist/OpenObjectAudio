@@ -94,19 +94,26 @@ void prediction() {
     CHECK(next.with_offset[0][2] == (70. - 2.) / 1024);
 }
 
+Writer mono_curve(unsigned slope) {
+    Writer w;
+    w.put(5, 0b10001);
+    w.put(3, 1);
+    w.put(2, 1);
+    w.put(15, 0x7fff);
+    w.put(3, 0);
+    w.put(5, 30); // Sixteen uncoded bands.
+    w.put(2, 1);  // Basic model.
+    w.put(slope + 1, 1);
+    w.put(4, 0);  // No adjustments.
+    return w;
+}
+
 void coded_shape() {
     // One active eight-bin band, 16 payload bits. The basic curve
     // gives one coarse bit. Rank zero puts every pulse in bin
     // zero and leaves room for a second refinement bit.
     for (unsigned coarse : {0u, 1u}) {
-        Writer w;
-        w.put(5, 0b10001);
-        w.put(3, 1);
-        w.put(2, 1);
-        w.put(15, 0x7fff);
-        w.put(3, 0);
-        w.put(5, 30); // Sixteen uncoded bands.
-        w.put(7, 0b0110000); // Basic model, parameter 0, zero adjustments.
+        auto w = mono_curve(0);
         w.put(1, coarse);
         w.put(15, 0);
         Bits bits(w.data);
@@ -117,6 +124,23 @@ void coded_shape() {
         CHECK(stream.lognorm[0][0] == expected);
         CHECK(std::abs(stream.spectra[0][0] / std::exp2(expected) - 1) < 1e-6);
         CHECK(std::ranges::all_of(std::span(stream.spectra[0]).subspan(1), [](float x) { return !x; }));
+    }
+}
+
+void per_bin_boost() {
+    // Eight bins: the initial estimate is quota - 9. Add 6 below 16,
+    // 3 in [16,24), and zero above. At quota 25 the multiplier halves.
+    constexpr struct { unsigned quota; int width; } cases[]{{6,0}, {7,1}, {24,3}, {25,2}, {26,3}, {34,3}};
+    for (const auto c : cases) {
+        // Adjust the slope code length for byte alignment. With just
+        // band zero coded, the slope has no effect on the curve.
+        auto w = mono_curve((8 - c.quota % 8) % 8);
+        w.data.resize((w.count + c.quota) / 8);
+        Bits bits(w.data);
+        Stream stream{.effective_bands = 17, .first_refinement = Refinement::per_bin};
+        decode_stream(bits, stream, nullptr);
+        CHECK(stream.refinement[0] == c.width && stream.alloc[0] == static_cast<int>(c.quota) - c.width);
+        CHECK(stream.unallocated == 0);
     }
 }
 
@@ -135,6 +159,7 @@ void single_side() {
         w.put(5, 30); // One coded band.
         w.put(4, 0);  // No MS-mono bands.
         w.put(9, 0b010010000); // Basic curve, slope index 2.
+        auto extended = w;
         w.put(12, 0b000000100000);
         Stream s{.channels = 2, .effective_bands = 17};
         Bits bits(w.data);
@@ -144,6 +169,22 @@ void single_side() {
         CHECK(s.lognorm[side][0] == 8.85546875 + 9 - .25);
         CHECK(s.spectra[1 - side] == Plane{});
         CHECK(std::abs(s.spectra[side][0] / std::exp2(s.lognorm[side][0]) + 1) < 1e-6);
+
+        // Reserve one suffix bit per active channel. Alternating tail
+        // indices precede the shape. Its five unused bits refine bands
+        // zero through four, halving the correction on the suffix.
+        extended.put(16, 0xaaaa);
+        extended.put(12, 0b000000100000);
+        bits = Bits(extended.data);
+        Stream tail{.channels = 2, .effective_bands = 17, .first_refinement = Refinement::per_bin_tail};
+        decode_stream(bits, tail, nullptr);
+        CHECK(bits.used() == 80 && tail.spectra == s.spectra && tail.unallocated == 0);
+        for (unsigned b = 1; b < 17; ++b) {
+            CHECK(tail.refinement[b] == 1);
+            const double primary = 9 * 947. / 1024;
+            const double late = b <= 4 ? -.125 : 0;
+            CHECK(tail.with_offset[side][b] == primary + (b % 2 ? .25 : -.25) + late);
+        }
     }
 }
 
@@ -216,6 +257,7 @@ int main() try {
     lts_filter();
     prediction();
     coded_shape();
+    per_bin_boost();
     single_side();
     high_resolution();
     block_changes();

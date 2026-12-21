@@ -263,7 +263,7 @@ def inspect(tool, data, *, reject=False):
     return reports
 
 
-def decode(tool, data, *, preroll=0, reject=False, prediction=None, source_order=None):
+def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=None, source_order=None):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         target = Path(folder) / 'out.f32le'
@@ -271,6 +271,8 @@ def decode(tool, data, *, preroll=0, reject=False, prediction=None, source_order
         command = [tool, 'decode', 'dts-ace', source, target]
         if prediction:
             command.extend(['--ace-prediction', prediction])
+        if refinement:
+            command.extend(['--ace-refinement', refinement])
         if source_order is not None:
             command.extend(['--ace-source-order', source_order])
         if preroll:
@@ -296,9 +298,9 @@ def compare(actual, values, channel):
         raise AssertionError(f'channel {channel} peak absolute error {error}')
 
 
-def check_preroll(tool, data, pcm, channels, cuts, prediction=None):
+def check_preroll(tool, data, pcm, channels, cuts, prediction=None, refinement=None):
     for cut in cuts:
-        info, tail = decode(tool, data, preroll=cut, prediction=prediction)
+        info, tail = decode(tool, data, preroll=cut, prediction=prediction, refinement=refinement)
         if (info['preroll_units'] != cut or info['frames'] * channels != len(tail) or
                 tail.tobytes() != pcm[cut * N * channels:].tobytes()):
             raise AssertionError(f'preroll lost synthesis state at AU {cut}')
@@ -458,6 +460,42 @@ def check_prediction(tool):
         signals.append(pcm)
     if signals[0] != signals[1]:
         raise AssertionError('unused payload tail influenced synthesis')
+
+
+def check_refinement(tool):
+    # Equal primary residuals (+3,+3) and a 14-bit first band. The per-bin
+    # estimate (-4 + 12) / 16 rounds to one bit per side. Unequal indices
+    # in both passes give corrections of -3/8 and +3/8. The shape encodes
+    # a positive collision at left bin zero and a negative right bin 7.
+    start = '10001' + 2 * '0101' + 2 * '01' + '1' * 30 + '000' + '11110' + '0000' + '101'
+    start += '01' + '000001' + '0000'  # Basic model, slope 5.
+    follow = spectral_prefix(True, True) + '01' + '1' + '0000'  # unary21, zero slope change.
+    held = spectral_prefix(True, True) + '110' + '01' + '01'  # Model 4, k=1, zero delta.
+    for mode, suffix in (('per-bin', ''), ('per-bin-tail', '01' * 16)):
+        bits = '01' + suffix + '000000' + '1111' + '01'
+        for rate in (44100, 48000):
+            data = b''.join(frame(pack(header + bits), True, rate=rate, sync=i == 0)
+                            for i, header in enumerate((start, follow, held)))
+            info, pcm = decode(tool, data, prediction='unary21', refinement=mode)
+            if (info['first_refinement'] != mode or info['over_budget_streams'] or info['max_spare_bits']
+                    or info['allocation_models'] != [0, 2, 0, 0, 1, 0]):
+                raise AssertionError(info)
+            for ch, delta in enumerate((-.375, .375)):
+                levels = [3 + delta]
+                for _ in range(2):
+                    levels.append(math.floor(614 * levels[-1]) / 1024 - 1 + delta)
+                tones = [(7 * ch, (-1)**ch * 2**(8.85546875 + v)) for v in levels]
+                compare(pcm[ch::2], reference(tones), ch)
+            check_preroll(tool, data, pcm, 2, [1, 2], prediction='unary21', refinement=mode)
+
+    short = frame(pack(start + '0' * 14), True)
+    # The same AU cannot supply 32 suffix bits. A decoding error after
+    # valid audio must also remove the partially written output.
+    full = frame(pack(start + '0' * 46), True)
+    decode(tool, full + full + short, refinement='per-bin-tail', reject=True)
+    default, pcm = decode(tool, short)
+    if default['first_refinement'] != 'per-band' or decode(tool, short, refinement='per-band') != (default, pcm):
+        raise AssertionError('explicit per-band differs from the default')
 
 
 def check_masking(tool):
@@ -803,6 +841,26 @@ def read_androidx(path):
     return data
 
 
+def check_androidx_refinement(tool, data, reports):
+    # The final sync group has equal primary residuals within every stereo
+    # pair. AU 93..137 carries different residuals. Compare coded pairs
+    # without assigning speaker identities or assuming reference PCM.
+    for start, end in ((93, 138), (187, 234)):
+        segment = data[reports[start]['offset']:reports[end]['offset'] if end < len(reports) else None]
+        for mode in ('per-band', 'per-bin', 'per-bin-tail'):
+            info, pcm = decode(tool, segment, prediction='unary21', refinement=mode)
+            if info['frames'] != (end - start) * N or len(pcm) != info['frames'] * 10:
+                raise AssertionError(info)
+            ratios = []
+            for ch in (2, 4, 6, 8):
+                left, right = pcm[ch::10], pcm[ch + 1::10]
+                error = sum((a - b)**2 for a, b in zip(left, right))
+                ratios.append(math.sqrt(error / sum(a * a for a in left)))
+            if mode == 'per-bin-tail' and not (max(ratios) < .01 if start == 187 else min(ratios) > .5):
+                raise AssertionError(f'AU {start}..{end - 1} unexpected stereo difference {ratios}')
+            print(f'AU {start}..{end - 1} {mode} ||L-R||/||L|| {min(ratios):.6f}..{max(ratios):.6f}')
+
+
 def check_androidx(tool, path):
     # External regression for the documented sample. The 30 Hz observation
     # and repeated reads check continuity; this sample has no PCM oracle.
@@ -831,6 +889,7 @@ def check_androidx(tool, path):
             or not all(map(math.isfinite, trial)) or trial[::10] != pcm[::10] or trial == pcm):
         raise AssertionError('prediction must only affect the full-range signals')
     check_preroll(tool, data, trial, 10, [139, 165], prediction='unary21')
+    check_androidx_refinement(tool, data, reports)
     for report in (info, alt):
         print(report['allocation_prediction'], report['nonzero_spare_streams'], 'nonzero tails,',
               report['over_budget_streams'], 'negative initial balances')
@@ -846,6 +905,7 @@ if __name__ == '__main__':
     check_static_metadata(args.tool)
     check_ambiguous_layouts(args.tool)
     check_prediction(args.tool)
+    check_refinement(args.tool)
     check_masking(args.tool)
     check_surround(args.tool)
     check_rem(args.tool)

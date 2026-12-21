@@ -95,7 +95,10 @@ void first_budget(Stream& s) {
         double estimate = quota + bins * config.delta[band];
         if (estimate < 3 * bins) {
             const auto boost = std::round(tables::boost[band] * 1024.) / 1024.;
-            estimate += boost * (estimate < 2 * bins ? 4 : 1);
+            // Table 9-71 applies the multiplier twice. The experimental
+            // variants instead add the Table 10-11 value per spectral bin.
+            const int multiplier = estimate < 2 * bins ? 2 : 1;
+            estimate += boost * multiplier * (s.first_refinement == Refinement::per_band ? multiplier : bins);
         }
         const int rounded = static_cast<int>((estimate + bins / 2) / bins);
         s.refinement[band] = std::clamp(rounded, 0, std::min(refinement_limit, quota / channels));
