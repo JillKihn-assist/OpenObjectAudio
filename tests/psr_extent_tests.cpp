@@ -200,6 +200,11 @@ void longitude_motion() {
     move(std::nullopt, 43, false, 342, 72);
     move(surround_5_1_4, -90, false, 360, 354);
     move(surround_5_1_4, -90, true, 360, 354);
+    // Change the blend without rebuilding the target, then reuse the
+    // same scratch with a different number of active full-band channels.
+    for (Layout target : {Layout{surround_7_1_4}, Layout{}, Layout{surround_7_1}, Layout{surround_5_1_4}})
+        for (double height : {300., std::nextafter(300., 360.), 321., 359.9, 360.})
+            move(target, 25., true, 327., height);
 }
 
 void ray_motion(Layout layout) {

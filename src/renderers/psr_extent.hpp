@@ -150,6 +150,11 @@ struct CapGrid {
             }
             return cursor;
         };
+        // At the pole only one orientation contributes. This also
+        // fixes the size of the full-sphere grid independently of libm.
+        if constexpr (std::is_same_v<T, double>) {
+            if (std::abs(el) == 90.) return grid(rotated, tangent, 1., hint);
+        }
         const T polar = p.z * p.z;
         hint = grid(east, north, 1 - polar, hint);
         return grid(rotated, tangent, polar, hint);
@@ -280,15 +285,6 @@ struct PairedSum : PowerSum<Pair> {
         separate(p, weight, hint);
     }
 
-    // A complete sphere uses the same rays in both lanes.
-    void add(std::optional<PsrLayout>, Vector p, double weight) noexcept {
-        pan(Layout, p, [&](auto gains) {
-            std::array<Pair, std::tuple_size_v<decltype(gains)>> packed;
-            for (unsigned k = 0; k < gains.size(); ++k) packed[k] = Pair(gains[k]);
-            integrate(packed, Pair(weight), [](unsigned k) { return k; });
-        });
-    }
-
     Accumulator lane(int i) const noexcept {
         Accumulator result;
         for (unsigned k = 0; k < power.size(); ++k) result.power[k] = power[k][i];
@@ -298,7 +294,46 @@ struct PairedSum : PowerSum<Pair> {
 };
 #endif
 
+// Every cap wider than 300 degrees blends towards the same sphere.
+// Cache the unnormalized squared gains, preserving the original order
+// of both normalization and accumulation for each individual ray.
+struct Sphere {
+    struct Node {
+        std::array<double, 11> squared{};
+        double norm{};
+    };
+    std::optional<PsrLayout> layout;
+    std::array<Node, (360 / ring_degrees) * bearings.size()> nodes{};
+
+    explicit Sphere(std::optional<PsrLayout> target) noexcept : layout(target) {
+        unsigned i = 0;
+        CapGrid(360).samples(0., 90., 1., nullptr, [&](Vector p, double, RayHint*) {
+            auto& node = nodes[i++];
+            const auto store = [&](auto gains) {
+                for (unsigned k = 0; k < gains.size(); ++k) {
+                    node.squared[k] = gains[k] * gains[k];
+                    node.norm += node.squared[k];
+                }
+            };
+            if (target) pan(*target, p, store);
+            else store(psr_51_raw(p));
+        });
+    }
+
+    template<class T>
+    void add(PowerSum<T>& sum, double full) const noexcept {
+        const double weight = full * (ring_degrees / 360.) / bearings.size();
+        for (const auto& node : nodes) {
+            const double scale = weight / node.norm;
+            for (unsigned k = 0; k < node.squared.size(); ++k)
+                sum.power[pcm_plane(k)] += T(scale) * T(node.squared[k]);
+            sum.total += T(weight);
+        }
+    }
+};
+
 struct ExtentScratch {
+    std::optional<Sphere> sphere;
     // Above 330° the fixed longitude contribution depends on latitude and
     // spread, but not on the moving centre's longitude. Keep the weighted
     // half-grid intact so the summation order is unchanged on a cache hit.
@@ -337,9 +372,15 @@ struct ExtentScratch {
 };
 
 template<class Sum>
-inline void finish(std::optional<PsrLayout> layout, Sum& sum, const Sum& half, double full) noexcept {
-    if (full > 0)
-        CapGrid(360).samples(0., 90., full, nullptr, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });
+inline void finish(std::optional<PsrLayout> layout, Sum& sum, const Sum& half, double full,
+                   ExtentScratch* scratch) noexcept {
+    if (full > 0 && scratch) {
+        if (!scratch->sphere || scratch->sphere->layout != layout) scratch->sphere.emplace(layout);
+        scratch->sphere->add(sum, full);
+    } else if constexpr (std::is_same_v<Sum, Accumulator>) {
+        if (full > 0)
+            CapGrid(360).samples(0., 90., full, nullptr, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });
+    }
     for (unsigned i = 0; i < sum.power.size(); ++i) {
         const unsigned partner = i == 2 || i == 3 ? i : (i ^ 1); // Keep centre and LFE.
         sum.power[i] += half.power[i] + half.power[partner];
@@ -409,7 +450,7 @@ inline auto paired_power(Pair az, Pair el, bool arc_cap, PointSpread spread, Ext
                [](auto& dest) {
                    return [&dest](Ray<Pair> p, Pair w, RayHint* cursor) { dest.add(p, w, cursor); };
                });
-    finish(Layout, sum, half, full);
+    finish(Layout, sum, half, full, &scratch);
     return std::array{sum.lane(0), sum.lane(1)};
 }
 #endif
@@ -449,7 +490,7 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
             scratch->half = half;
         }
     }
-    finish(layout, sum, half, full);
+    finish(layout, sum, half, full, scratch);
     return sum;
 }
 

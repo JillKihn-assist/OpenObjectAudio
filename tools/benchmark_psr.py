@@ -18,7 +18,7 @@ import multiprocessing
 from pathlib import Path
 import statistics
 import sys
-from time import perf_counter_ns, process_time_ns
+from time import perf_counter_ns, process_time_ns, thread_time_ns
 
 
 RATE = 48000
@@ -137,6 +137,9 @@ def render(lib, layout, case, args):
     over_budget = 0
     largest_overrun = 0
     overrun_start = None
+    overrun_cpu = None
+    cpu_over_budget = 0
+    peak_cpu = 0
     cpu_ns = 0
     pcm = array("f")
     samples = 0
@@ -152,9 +155,12 @@ def render(lib, layout, case, args):
         for frame in frames(lib, case, args):
             with frame:
                 cpu_start = process_time_ns()
+                thread_start = thread_time_ns()
                 start = perf_counter_ns()
                 block = renderer.process(frame)
                 elapsed = perf_counter_ns() - start
+                thread_elapsed = thread_time_ns() - thread_start
+                peak_cpu = max(peak_cpu, thread_elapsed)
                 cpu_ns += process_time_ns() - cpu_start
                 timings.append(elapsed / 1000)
                 if (block.start_sample != samples or block.sample_count != frame.info().sample_count
@@ -162,11 +168,14 @@ def render(lib, layout, case, args):
                     raise RuntimeError(f"{layout} {case} at {samples}: unexpected clock, layout or LFE")
                 # Use each output block's actual duration, including short DTS AUs.
                 excess = elapsed * RATE - block.sample_count * 1_000_000_000
+                if thread_elapsed * RATE > block.sample_count * 1_000_000_000:
+                    cpu_over_budget += 1
                 if excess > 0:
                     over_budget += 1
                     if excess > largest_overrun:
                         largest_overrun = excess
                         overrun_start = block.start_sample
+                        overrun_cpu = thread_elapsed / 1000
                 samples += block.sample_count
                 for plane in block.planes:
                     pcm.extend(plane)
@@ -176,7 +185,8 @@ def render(lib, layout, case, args):
     return {"abi": lib.abi, "blocks": len(timings), "samples": samples, "warmup_block_us": cold_us,
             "median_block_us": statistics.median(timings), "max_block_us": max(timings),
             "over_budget_blocks": over_budget, "max_overrun_us": largest_overrun / (RATE * 1000),
-            "max_overrun_start_sample": overrun_start,
+            "max_overrun_start_sample": overrun_start, "max_overrun_thread_us": overrun_cpu,
+            "thread_over_budget_blocks": cpu_over_budget, "max_thread_us": peak_cpu / 1000,
             "us_per_sample": us / samples, "cpu_us_per_sample": cpu_ns / (samples * 1000),
             "render_seconds_per_audio_second": us * RATE / (samples * 1e6),
             "host_peak_mib": peak_mib(), "pcm_sha256": hashlib.sha256(pcm).hexdigest()}, pcm
