@@ -48,6 +48,31 @@ def peaks(library, path):
 
 目标向量为 `T = gain × P(X,Y,Z)`，其中 `gain` 是读取器给出的线性幅度，停用对象的目标向量为零。`P` 由 [libooa 的 allocentric 点声像算法](../rendering.md#adm-cartesian-坐标)计算，依据 [ITU-R BS.2127-1 §7.3.10、§11.2](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I)。现有布局的最低层为主平面，负高度落到该层。多个对象对同一扬声器的贡献按幅度相加，输出可超过满刻度。
 
+## 屏幕锚定
+
+ABI 1.91 用 `bind_anchors=True` 同时读取[屏幕与距离参数](ac4-oamd.md#屏幕锚定与距离)、宽度、发散和分区。播放屏幕用中心点和相对房间的宽高指定。默认值为 `Ac4Screen(0.5, 0, 1, 1)`。屏幕须完全位于前墙内，宽高均为正。`render_playback` 和 `render_objects` 使用同一组参数。
+
+```python
+from ooa.ac4_scene import Ac4Screen, render_objects
+
+screen = Ac4Screen(origin_x=0.5, origin_z=0.25, width_ratio=0.75, height_ratio=0.5)
+with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_anchors=True) as reader:
+    for audio in render_objects(library, reader.decode(chunks), layout="5.1.4", screen=screen):
+        consume(audio.planes)
+```
+
+令屏幕系数为 f、纵深指数为 a。f 为零时直接使用房间坐标和原吸附标志。f 为正时关闭吸附，按 [TS 103 448 §5.1.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=16) 在 AC-4 坐标中计算目标位置。
+
+```text
+t = f × (1 − yᵃ)
+x′ = (1 − t) × x + t × ((x − 0.5) × width_ratio + origin_x)
+z′ = (1 − t) × z + t × (z × height_ratio + origin_z)
+```
+
+纵深 y 保持原值。前墙处 t=f，后墙处 t=0。纯水平布局只映射 x。带高度声道的布局在屏幕映射后处理分区。若 `elevation=False`，按 [§5.1.3.2 及表 5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=18) 移除高度扬声器并将对象中心 Z 设为 0，再计算发散和宽度。该修正也适用于无屏幕锚定的旧宽度入口。1.90 仅移除扬声器，原高度仍能改变扩展源的水平权重。读取器始终交付原始坐标。距离系数保留在元数据中，增益和延时由宿主另行决定。
+
+[扬声器测试](../../tests/ac4_anchors.py)使用有声对象核对屏幕缩放、禁用高度、距离复用和分片节目切换。
+
 ## 扬声器分区与吸附
 
 用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_zones=True)` 或 `library.ac4_reader(ajoc="adaptive", bind_zones=True)` 保留[分区属性](ac4-oamd.md#扬声器分区)。C 宿主可用 `ac4_point_gains` 单独计算目标向量。该入口随 ASF 提供，支持上述九种具名布局。Python 的整段 PCM 渲染还需要场景渲染器。
@@ -103,7 +128,7 @@ G(n) = (1 − u(n)) A + u(n) T
 
 A-JOC Full 解码器已按[矩阵插值规则](ac4-ajoc.md#干声矩阵和内嵌-oamd)在 QMF 时隙内重构信号。此处的 `ramp_samples` 仅控制对象位置与增益在扬声器之间的过渡，单位是输出采样点。
 
-渲染分两步。支持分区的库使用 `ac4_point_gains` 计算单点目标向量，有发散时使用 `ac4_divergence_gains`，有宽度时用 `ac4_width_gains` 处理全部属性。旧库在独立时间线上以 `adm_cartesian="allocentric"` 渲染单位样本，取得无约束点的目标向量。随后，场景渲染器按扬声器标签路由，用 DirectSpeakers 增益渐变把 AC-4 对象 PCM 混入输出。每个对象的历史仅含两个增益向量及其起止时刻。连续打断保持同样的状态规模。
+渲染分两步。支持分区的库使用 `ac4_point_gains` 计算单点目标向量，有发散时使用 `ac4_divergence_gains`，有宽度时用 `ac4_width_gains`，有屏幕锚定时用 `ac4_anchor_gains`。旧库在独立时间线上以 `adm_cartesian="allocentric"` 渲染单位样本，取得无约束点的目标向量。随后，场景渲染器按扬声器标签路由，用 DirectSpeakers 增益渐变把 AC-4 对象 PCM 混入输出。每个对象的历史仅含两个增益向量及其起止时刻。连续打断保持同样的状态规模。
 
 一次迭代使用采样时刻连续、epoch、采样率和对象数固定的已绑定块。纯信号块或时间线中断触发 `ValueError`。每次开始迭代和序号 0 的拼接点都从静音起步，首条更新前保留静音时长。普通独立帧以及序号 1020 回绕到 1 时延续历史。
 
