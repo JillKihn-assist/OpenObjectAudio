@@ -305,7 +305,7 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
     if (!id && p.id) return {.error = "unsupported AC-4 DSI presentation without matching TOC ID"};
     if (selected.version != p.version || selected.config != p.config.value_or(31) ||
         selected.md_compat != p.md_compat ||
-        (config.bitstream_version < 2 && (selected.factor != p.rate_factor || selected.fraction != p.rate_fraction)))
+        (p.version == 0 && selected.factor != p.rate_factor))
         return {.error = "AC-4 presentation disagrees with dac4"};
     if (selected.group) {
         // Annex E, Table E.15. The full-band downmix and upmix counts
@@ -376,10 +376,11 @@ Mp4Result read_sample(const Mp4Track& track, const Mp4Sample& sample,
         frame.frame_rate_index != config.frame_rate_index ||
         (config.dsi_version == 0 && frame.presentations != config.presentations))
         return {Mp4Result::Status::invalid_data, sample.offset, "AC-4 TOC disagrees with dac4"};
-    // E.6.1 also allows different orders. Match by ID, or by uniqueness
-    // when both directories contain only one anonymous presentation.
+    // E.6.1 also allows different orders. Embedded v1 presentations
+    // use the inner ID and clock just like v1 entries in a v2 TOC.
+    // Anonymous matching needs a singleton in each directory.
     for (const auto& p : info.programs) {
-        if (frame.bitstream_version != 2 || p.version != 1 || p.config == 6 ||
+        if (p.version != 1 || p.config == 6 ||
             (!p.id && (frame.presentations != 1 || config.presentations != 1))) continue;
         for (const auto& dsi : std::ranges::equal_range(config.v1_programs, p.id, {}, &Mp4Config::Presentation::id))
             if (dsi.version == 1 && dsi.config != 6 &&

@@ -227,6 +227,22 @@ class Ac4Movies(MovieTest):
                 cfg = dsi_v1(8, presentations=[short, record])
                 self.inspect(movie([directory(8)], [4004], dsi=cfg)[0], reject=True)
 
+    def test_embedded_presentation_clock(self):
+        from fixtures.ac4_embedded import channel
+        from ac4_hfr_movie import track
+
+        for start in (None, 2**44 + 11):
+            packets = [channel(5, i, index=11, fraction=4, identifier=33) for i in range(4)]
+            for fraction in (1, 2, 4):
+                record = channel_record(33, mode=5, compat=2, fraction=fraction//2)
+                dsi = dsi_v1(11, version=1, presentations=[record])
+                data = track(packets, 11, 4, dsi=dsi, start=start)
+                with self.subTest(start=start, fraction=fraction):
+                    rows = self.inspect(data, reject=fraction != 4)
+                    if fraction == 4:
+                        self.assertEqual(len(rows), 4)
+                        self.assertEqual(rows[0]['dsi_programs'][0]['toc_index'], 0)
+
     def test_dsi_presentation_clocks(self):
         raw = two_clocks()
         first, second = channel_record(1), channel_record(33, multiply=1)
@@ -361,6 +377,36 @@ class Ac4Selection(unittest.TestCase):
         for records in ([], [record, record], [object_record(0)]):
             self.decode([packet], records, '--presentation', '0', reject=True)
         self.decode([objects(0, ids=(None, 7))], [record], '--presentation', '0', reject=True)
+
+    def test_embedded_programs_and_edits(self):
+        from ac4_hfr_movie import track
+        from ac4_movie_cli import MOVIE
+        from fixtures.ac4_embedded import channel, shared
+
+        for start in (None, 2**45 + 7):
+            # Both presentation IDs read the same audio. The DSI only
+            # lists the embedded one, whose TOC slot moves on each AU.
+            packets = [shared(i, order=(i%2, 1-i%2), independent=i == 0, sus_ver=0, legacy=True)
+                       for i in range(3)]
+            records = [channel_record(33, compat=0)]
+            data, _ = movie([p[4:] for p in packets], [2048]*3, scale=48000, start=start,
+                            sync=[True, False, False], dsi=dsi_v1(13, version=1, presentations=records))
+            result, pcm = self.run_file(data, '--coded-stream', '1', '--presentation', '0', kind='ac4-asf')
+            self.assertEqual(result['input_dialnorm_dbfs'], {'min': -22, 'max': -22})
+            self.assertEqual(pcm, self.run_file(b''.join(packets), '--presentation-id', '1', kind='ac4-asf')[1])
+            self.run_file(data, '--coded-stream', '1', '--presentation-id', '1', kind='ac4-asf', reject=True)
+
+            for version in (0, 1):
+                packets = [channel(5, i, index=11, fraction=4, independent=i < 4, identifier=33,
+                                   outer_id=2, sus_ver=version) for i in range(12)]
+                config = dsi_v1(11, version=1, presentations=[channel_record(33, mode=5, compat=2, fraction=2)])
+                cut = (35, (start or 0) + 5*1590)
+                data = track(packets, 11, 4, start=start, dsi=config, edits=[cut, (11, -1), cut])
+                _, raw = self.run_file(b''.join(packets), kind='ac4-asf')
+                report, output = self.run_file(data, *MOVIE, '--presentation-id', '33', kind='ac4-asf')
+                self.assertEqual((report['presentation_id'], report['rate_fraction'], report['frames']), (33, 4, 81))
+                excerpt = raw[1590*28:1625*28]
+                self.assertEqual(output, excerpt + bytes(11*28) + excerpt)
 
     def test_grouped_channel_masks(self):
         from fixtures.ac4_grouped_channels import frame
