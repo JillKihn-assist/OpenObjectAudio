@@ -41,6 +41,7 @@ struct {
     std::vector<Registration> listeners;
     AudioObjectPropertyListenerBlock changed{}, restart{}, deferred{};
     bool restart_during_create{}, delay_notification{};
+    bool change_during_add{}, change_during_read{};
     bool device_gone{}, stream_gone{};
     AudioObjectPropertySelector restart_during_add{}, fail_remove{};
     UInt32 inputs{}, outputs{1}, type{kAudioDeviceTransportTypeHDMI};
@@ -136,7 +137,9 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID id, const AudioObjectPropertyA
     case kAudioDevicePropertyDeviceIsAlive:
     case kAudioStreamPropertyIsActive: return put(UInt32{1});
     case kAudioStreamPropertyPhysicalFormat: return put(hal.physical);
-    case kAudioStreamPropertyVirtualFormat: return put(hal.io);
+    case kAudioStreamPropertyVirtualFormat:
+        if (hal.change_during_read) hal.changed(1, p);
+        return put(hal.io);
     default: std::abort();
     }
 }
@@ -151,6 +154,7 @@ OSStatus AudioObjectAddPropertyListenerBlock(AudioObjectID id, const AudioObject
         hal.restart = hal.listeners.back().listener;
     }
     if (p->mSelector == kAudioStreamPropertyVirtualFormat) hal.changed = hal.listeners.back().listener;
+    if (hal.change_during_add && p->mSelector == kAudioDevicePropertyHogMode) listener(1, p);
     return noErr;
 }
 
@@ -404,6 +408,27 @@ int main() {
     hal.remove_error = noErr;
     CHECK(!sink.stop().cleanup_pending && sink.status().os_status == noErr);
     CHECK(hal.listeners.empty() && !hal.changed && hal.destroys == 5);
+
+    // A route notification can arrive while registering the watches or
+    // reading the current format. A later registration that fails to unwind
+    // would needlessly block the replacement route.
+    for (const bool during_add : {true, false}) {
+        hal.change_during_add = during_add;
+        hal.change_during_read = !during_add;
+        hal.fail_remove = during_add ? kAudioStreamPropertyVirtualFormat : 0;
+        hal.remove_error = -22;
+        hal.destroy_error = during_add ? noErr : -21;
+        const auto interrupted = start();
+        CHECK(interrupted.state == State::interrupted && !interrupted.cleanup_pending);
+        CHECK(interrupted.os_status == noErr && !hal.cycle && hal.listeners.empty());
+        hal.change_during_add = hal.change_during_read = false;
+        hal.fail_remove = 0;
+        hal.remove_error = hal.destroy_error = noErr;
+        CHECK(start().state == State::running);
+        cycle(0, hal.cycle);
+        CHECK(!std::memcmp(expected.data(), block.data(), block.size()));
+        CHECK(!sink.stop().cleanup_pending);
+    }
 
     // Failed setup also needs a way to retry incomplete cleanup.
     hal.start_error = -2;

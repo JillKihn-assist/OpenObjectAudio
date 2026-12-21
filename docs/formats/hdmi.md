@@ -199,7 +199,7 @@ Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotyp
 
 [回调测试](../../tests/hdmi_ac3_tests.cpp)使用实际传输队列，逐字节核对四个 AC-3、两个 E-AC-3 和三个 MAT 1.0 周期，验证首帧、余量、排空、欠载、时钟跳变和中断。MAT 向量含跨分隔标记与周期边界的 AU，变长请求可停在一个八通道帧内部。
 
-[macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，并验证格式错配、注册失败后的回收、拔线、输出流替换、ID 复用、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。该测试只链接传输库和系统运行库。
+[macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，并验证格式错配、注册失败后的回收、拔线、输出流替换、ID 复用、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。注册期间收到路由变化后，适配器停止添加后续监听。格式复核期间收到变化时，适配器在创建 I/O 回调前退出。两种情况下均核对已注册资源的回收和重启后的首块字节。该测试只链接传输库和系统运行库。
 
 ```sh
 cmake --build build --target ooa_hdmi_ac3_tests ooa_hdmi_coreaudio_tests

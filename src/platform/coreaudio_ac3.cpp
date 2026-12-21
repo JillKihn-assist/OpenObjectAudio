@@ -108,14 +108,19 @@ struct CoreAudioAc3::Run {
         });
         watching_service = ok(AudioObjectAddPropertyListenerBlock(
             service.object, &service.address, nullptr, restart_listener));
-        if (!watching_service) return false;
+        // Once a route change is known, only unwind the registrations
+        // already acquired. Each new one could block recovery on removal.
+        const auto interrupted = [&] {
+            return delivery->service_restarted.test() || delivery->status().state != State::running;
+        };
+        if (!watching_service || interrupted()) return false;
         listener = Block_copy(^(UInt32, const AudioObjectPropertyAddress*) { delivery->interrupt(); });
         for (const auto& p : watch) {
-            if (delivery->service_restarted.test()) return false;
             if (!ok(AudioObjectAddPropertyListenerBlock(p.object, &p.address, nullptr, listener))) return false;
             ++registered;
+            if (interrupted()) return false;
         }
-        if (!matches() || delivery->service_restarted.test()) return false;
+        if (!matches() || interrupted()) return false;
         const AudioDeviceIOBlock io = ^(const AudioTimeStamp* now, const AudioBufferList*,
                                          const AudioTimeStamp*, AudioBufferList* buffers,
                                          const AudioTimeStamp* time) noexcept
@@ -131,7 +136,7 @@ struct CoreAudioAc3::Run {
             delivery->render(b.mData, b.mDataByteSize, now->mSampleTime, time->mSampleTime);
         };
         if (!ok(AudioDeviceCreateIOProcIDWithBlock(&proc, device, nullptr, io))) return false;
-        if (delivery->service_restarted.test() || delivery->status().state != State::running) return false;
+        if (interrupted()) return false;
         started = ok(AudioDeviceStart(device, proc));
         return started;
     }
@@ -207,7 +212,9 @@ CoreAudioAc3::Status CoreAudioAc3::start_route(std::uint32_t device_id, std::uin
     run_ = std::make_unique<Run>(device_id, stream_id);
     if (!run_->output->prime(queue, format_id)) run_->output->interrupt(State::invalid_source);
     else if (run_->begin()) return status();
-    else run_->output->interrupt(State::unavailable);
+    // A service callback publishes its flag before the terminal state.
+    // Preserve its reason even when begin() observes only the first write.
+    else run_->output->interrupt(run_->output->service_restarted.test() ? State::interrupted : State::unavailable);
     return stop();
 }
 
