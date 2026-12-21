@@ -184,6 +184,10 @@ if(DEFINED OOA_EXPECT_MPEGH_FD)
         add_test(NAME ooa.installed_mpegh_prediction COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_prediction.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
     endif()
+    if("mpegh_fd_hoa_vectors" IN_LIST OOA_EXPECTED_FEATURES)
+        add_test(NAME ooa.installed_mpegh_vectors COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_vectors.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+    endif()
     if("mpegh_fd_hoa" IN_LIST OOA_EXPECTED_FEATURES)
         add_test(NAME ooa.installed_mpegh_hoa COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_hoa.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")

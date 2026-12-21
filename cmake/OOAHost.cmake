@@ -189,6 +189,8 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/mpegh_directions.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
                 "${OOA_MPEGH_HOA_NODES}" $<TARGET_FILE:ooa_streams>)
         endif()
+        add_test(NAME ooa.mpegh_vectors_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_vectors.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_hoa_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_hoa.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_lengths_python COMMAND "${Python3_EXECUTABLE}" -B
