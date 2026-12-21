@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.85。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.86。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -80,6 +80,30 @@ ooa_ac4_config config = {
 - 指定选择器时配置须覆盖 `presentation`，输出须覆盖 `presentation_id_present`。容量不足返回 `OOA_ABI_MISMATCH`，可以补足后原样重试。输出块的 `presentation_index`、`presentation_count` 描述首片 TOC。仅当 `presentation_id_present` 非零时读取 `presentation_id`。
 - [呈现](formats/ac4.md#选择呈现)缺失、禁用、ID 歧义或所选槽位改变 ID 时返回 `OOA_UNSUPPORTED`。重置清空已绑定的历史并保留选择器。切换到另一种选择需要新建读取器。
 
+### AC-4 多节目切换
+
+ABI 1.86 的 `OOA_CAP_AC4_PLAYBACK` 以零标志查询。播放会话接受同一条裸流或同一音轨按顺序解出的 MP4 样本。每个节目有独立的解码、滤波和对象预测状态。所有登记节目均持续解码，CPU 和缓冲需求随节目数增加。只需一个节目时用 `ac4_create`。
+
+```c
+const ooa_ac4_config programs[] = {
+    {.struct_size = sizeof(ooa_ac4_config), .required_flags = OOA_AC4_PRESENTATION_ID,
+     .input_mode = OOA_BYTE_STREAM, .presentation = 0},
+    {.struct_size = sizeof(ooa_ac4_config), .required_flags = OOA_AC4_PRESENTATION_ID,
+     .input_mode = OOA_BYTE_STREAM, .presentation = 7}
+};
+ooa_ac4_playback* playback = NULL;
+ooa_array configs = {programs, 2, sizeof(programs[0])};
+ooa_status status = api.ac4_playback_create(configs, &playback);
+```
+
+- 每项配置须以 ID 选定一个节目。ID 唯一，输入模式和 epoch 一致。输出模式可以不同。首项为初始节目。`ac4_playback_select(playback, 7)` 改变下一个尚未交付区间的选择，包含尾部排空时的区间。未登记 ID 返回 `OOA_NOT_FOUND`，原选择保持有效。
+- 令 `ooa_ac4_interval.struct_size` 覆盖 `blocks`。按 `ac4_push` 的消费规则调用 `ac4_playback_push`。每次最多消费一个传输 AU。各节目分片数取 1、2 或 4，最大分片数决定一次交付覆盖的传输 AU 数。全部节目就绪时返回 `OOA_OK`，此前返回 `OOA_NEED_INPUT`。输入结束后反复调用 `ac4_playback_finish` 直至 `OOA_END`。
+- `interval.blocks` 是 `ooa_ac4_block` 数组，按配置顺序、节目内时间顺序排列。以 `stride` 字节步长遍历。每个节目的块从 `start_sample` 起连续覆盖 `frames` 个采样点，所有块的 `access_unit + lookahead_access_units` 最大值给出稳态所需的最后一个传输 AU。单块的预读量只描述自身解码器。
+- 保留每个节目的渲染历史，按各自更新推进对象，再路由 `presentation_id == interval.selected_id` 的输出。PCM 与元数据借用至下次推入、排空、重置或销毁。`select` 保留当前借用。重置保留选择，并清空全部节目的历史与缓冲。宿主负责淡化和输出布局切换。
+- 任一登记节目缺失或解码失败会中止该组。用 `ac4_playback_diagnostic` 取回源位置。能定位到某个节目时，`element_index` 为配置数组下标。共享帧头或 CRC 错误作用于整组。错误后可用 `ac4_playback_reset` 重新起播。结束时调用 `ac4_playback_destroy`。
+
+见 [C11 回放](../tests/ac4_host.c)、[混合分片率与切换时钟](../tests/ac4_playback.py)和 [Python 多路渲染](PYTHON.md#ac-4-多节目切换)。
+
 ### AC-4 的传输帧与编码帧
 
 `OOA_AC4_HFR` 适用于单个本地对象组。A-JOC Full 同时需要 `OOA_AC4_AJOC_RATES`。每次 `ac4_push` 仍至多接受一个传输帧，收齐一组后解码一次。一个 epoch 保持传输索引和分片数固定，切换时用 `ac4_reset`。主动跳转须从独立组的首片开始。
@@ -153,6 +177,8 @@ ABI 1.76 可用零标志查询 `OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS`。各模式按
 ABI 1.82 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_HIGHER`。成功后用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER` 创建，可读一至三阶固定环境声场，分别有 4、9、16 个分量。逐块取 `channels` 作为 PCM 步长，`pcm[i * channels + k]` 是采样点 i 的第 k 个 ACN 分量。两种模式都要求输出覆盖 `hoa_normalization`。单独传入 `OOA_MPEGH_FD_HOA_HIGHER` 返回 `OOA_INVALID_ARGUMENT`。
 
 ABI 1.83 新增两个零标志查询。支持 `OOA_CAP_MPEGH_FD_PREDICTION` 时，声道对根据码流自动选择[预测立体声](formats/mpegh-main.md#预测立体声)。支持 `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` 时，可在上述两位上追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`，读取[方向与环境混合声场](formats/mpegh-main.md#方向与环境混合声场)。`channels` 始终为输出分量数。例如二阶声场即使只用两个传输槽，也应按九路分配输出。常规 SDK 关闭方向表，原有固定环境模式仍可用。
+
+ABI 1.86 的 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 表示在 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER` 下支持[额外环境分量的逐帧分配](formats/mpegh-main.md#可变环境分配)。仅含环境和空槽时可直接使用常规 SDK。方向型槽还需指定 `OOA_MPEGH_FD_HOA_DIRECTIONS` 和包含方向节点的构建。
 
 ABI 1.74 的[对象扩散](formats/mpegh-main.md#对象扩散)以零标志查询 `OOA_CAP_MPEGH_FD_SPREAD`，再以 `OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD` 创建。单独指定扩散返回 `OOA_INVALID_ARGUMENT`。原有点对象模式仍要求均匀、零扩散。
 

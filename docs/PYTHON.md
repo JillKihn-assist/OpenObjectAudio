@@ -63,6 +63,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.83 | `mpegh_fd_prediction`、`ac4_ajoc_group_timing`、`mpegh_fd_hoa_directions` |
 | 1.84 | `ac4_hfr` |
 | 1.85 | `ac4_presentation` |
+| 1.86 | `ac4_playback`、`mpegh_fd_hoa_variable` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -146,7 +147,7 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
-直接对象模式接收 `bitstream_version=2`、`presentation_version=1` 的单个呈现，限一个动态对象组、一个本地音频子流，排除替代呈现与 LFE。
+直接对象模式接收 `bitstream_version=2`、`presentation_version=1` 的呈现。每个所选呈现限一个动态对象组、一个本地音频子流，排除替代呈现与 LFE。
 
 [A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 
@@ -200,7 +201,48 @@ with library.ac4_reader(ajoc="adaptive", presentation_id=33, hfr=True) as reader
         print(block.presentation_id, block.presentation_index, block.start_sample)
 ```
 
-`block.presentation_count` 和 `block.presentation_index` 取自编码帧首片。匿名呈现和旧版库返回 `presentation_id=None`。`block.independent` 仍是全局标志。按 ID 选择后，序号可以随目录排序变化。用 `reset()` 保留选择并清空历史，改选节目需新建读取器。
+`block.presentation_count` 和 `block.presentation_index` 取自编码帧首片。匿名呈现和旧版库返回 `presentation_id=None`。`block.independent` 仍是全局标志。按 ID 选择后，序号可以随目录排序变化。单节目读取器用 `reset()` 保留选择并清空历史。播放中需要切换节目时，使用下方的多节目会话。
+
+### AC-4 多节目切换
+
+ABI 1.86 的 `library.ac4_playback(configs, *, input_mode="byte_stream", epoch=0)` 创建 `ooa.ac4.Ac4Playback`。配置表至少登记一个节目，键是码流中的显式 ID（含 0），值是该节目的 `ac4_reader` 信号选项。输入模式与 epoch 由会话统一指定。所有登记节目都连续解码，首个键指定初始选择，TOC 排序变化时仍按 ID 跟踪。
+
+```python
+library.require("ac4_playback")
+configs = {
+    1: dict(direct_objects=True, bind_oamd=True, hfr=True),
+    33: dict(ajoc="adaptive", hfr=True),
+}
+with library.ac4_playback(configs) as playback:
+    for interval in playback.decode(ooa.read_chunks("programmes.ac4")):
+        print(interval.selected_id, interval.start_sample, interval.frames)
+        for block in interval.selected:
+            for update in block.object_updates:
+                print(block.start_sample + update.sample_offset, update.signal_index)
+        if interval.start_sample == 0:
+            playback.select(33)
+```
+
+`select(id)` 从下一个尚未交付的公共区间生效，排空期间也能切换。`reset()` 保留当前选择，清空所有节目的解码历史和缓冲。手动输入时，`push(data)` 返回已消费字节数和一个区间或 `None`，按已消费字节数重投剩余输入。结束时反复调用 `finish()`，每次取出一个区间直至 `ooa.END`。`decode(chunks)` 自动处理重投和排空。
+
+`ooa.ac4.Ac4Interval` 的 `sample_rate`、`start_sample` 和 `frames` 定义全部节目共同覆盖的采样区间。每个 ID 对应 `interval.programs[id]` 中按时间排列的 `Ac4Block` 元组，`interval.selected` 取其中选中的一组。各节目可使用不同分片数，因此一个区间内每个节目有 1、2 或 4 个完整编码帧。对象更新偏移按所属块的起点计算。PCM 和更新均由 Python 持有，切换、重置和关闭后仍然有效。
+
+`interval.lookahead_access_units` 是从公共区间首个传输 AU 起算的稳态预读量，取所有块的 `access_unit + lookahead_access_units` 最大值减去公共首 AU 序号。单个块的预读量只描述本节目的解码需求。拼接或排空时可能提前交付。
+
+`select()` 请求未登记的 ID 时抛出 `ooa.Error`（`not_found`），原选择保持有效。解码时任一登记节目缺失或禁用会使会话报 `unsupported`。可定位到单个节目的错误在 `diagnostic` 中附带配置顺序号 `element`（从零计）及 `presentation_id`。共享同步帧或 CRC 错误只报告整帧位置。
+
+全部登记节目都绑定 OAMD 时，可用 `ooa.ac4_scene.render_playback` 将每个节目分别渲染到同一扬声器布局。它逐帧推进各自的对象增益和位置历史，按所选节目的编码帧边界输出 `RenderedBlock`。每次切换以公共区间为界，淡入淡出由宿主处理。跳转或重置后重新创建渲染迭代器。`render_objects` 适用于单一呈现，在序号 0 的拼接点清空历史并重新识别 ID，同一连续片段中混入不同 ID 的块会抛出 `ValueError`。
+
+```python
+from ooa.ac4_scene import render_playback
+
+with library.ac4_playback(configs) as playback:
+    intervals = playback.decode(ooa.read_chunks("programmes.ac4"))
+    for output in render_playback(library, intervals, layout="5.1.4"):
+        print(output.start_sample, output.sample_count, len(output.planes))
+        if output.start_sample == 0:
+            playback.select(33)
+```
 
 ### 高帧率分片
 
@@ -241,7 +283,7 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
 | `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
-| `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽 |
+| `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_variable` 时支持[额外环境分量重分配](formats/mpegh-main.md#可变环境分配)。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽 |
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1），例如 9.1.6 的 16 路信号。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
@@ -1476,6 +1518,8 @@ with library.decoder(intent="scene", native=True) as decoder:
 ## 测试
 
 [AC-4 宿主测试](../tests/ac4_host.py)逐样本核对 44.1 kHz 单声道与直接余弦求和的结果，并用全流卷积抽查 48 kHz 立体声的重采样输出。测试覆盖 AC40/AC41 逐字节及整块输入、分片 MP4 样本、前瞻与预卷、末帧元数据、复制后的 PCM、CRC 和截断诊断、重置与关闭。使用 `--disabled` 检查旧库或关闭此项的构建。
+
+[AC-4 多节目测试](../tests/ac4_playback.py)将公共区间内各节目的 PCM、更新和预读位置与单独连续解码逐帧对照，覆盖目录换序、分片率差异、排空切换和未选节目失效。
 
 [AC-4 多声道测试](../tests/ac4_surround_host.py)核对各模式的声道顺序、PCM 和重采样尾帧，覆盖同为 8 声道时后方与宽声道布局的切换。
 

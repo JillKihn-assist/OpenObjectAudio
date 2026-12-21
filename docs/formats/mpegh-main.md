@@ -1,6 +1,6 @@
 # MPEG-H LC 主节目
 
-libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-主节目)从裸 MHAS 包或外置配置加原始帧输出交错的浮点 PCM，支持声道床、对象及二者的组合，也可单独解码[一至三阶固定环境声场](#固定环境声场)。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
+libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-主节目)从裸 MHAS 包或外置配置加原始帧输出交错的浮点 PCM，支持声道床、对象及二者的组合，也可单独解码[一至三阶固定环境声场](#固定环境声场)和[方向与环境混合声场](#方向与环境混合声场)。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
 
 ## 原生读取器
 
@@ -68,15 +68,46 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 3. 二、三阶按传输顺序使用 9 或 16 个 [Fliege–Maier 球面节点](https://www.personal.soton.ac.uk/jf1w07/nodes/nodes.html)。方向从[参考编码变换](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L1170-L1284)的逆矩阵第一阶行求得，再与原始节点核对。每个方向计算 N3D 实球谐，按 ACN = ℓ(ℓ+1)+m 排列，负 m 取正弦，正 m 取余弦，省去 Condon–Shortley 相位。每个输出分量是该行与各槽信号的内积。[实球谐递推](../../src/hoa_basis.hpp)与 AllRAD 共用，球面积分权重只用于后续扬声器解码。
 4. 在完整 1,024 点上处理增益和声场，再按原 AU 时钟裁剪。声场变换自身增加 0 个采样点延迟。Python 的 `block.scene()` 用全部分量创建一个 HOA 元素。扬声器渲染消费重构后的系数。整帧裁去时保留频谱和增益历史。
 
-[自写信号测试](../../tests/mpegh_hoa.py)以各槽不同的频谱逐样本对照[独立递推](../../tests/fixtures/mpegh_hoa_higher.py)，覆盖单路和成对元素、元素数转义、逐元素长度、增益变化、预卷、整帧裁剪、电影编辑、扬声器及双耳输出。可变环境分配、向量信号、四阶及以上编码及完整第三方解码器互通仍待验证。
+[自写信号测试](../../tests/mpegh_hoa.py)以各槽不同的频谱逐样本对照[独立递推](../../tests/fixtures/mpegh_hoa_higher.py)，覆盖单路和成对元素、元素数转义、逐元素长度、增益变化、预卷、整帧裁剪、电影编辑、扬声器及双耳输出。向量信号、四阶及以上编码及完整第三方解码器互通仍待验证。
 
 ## 方向与环境混合声场
 
-ABI 1.83 可选用[本地 900 点方向表](../../third_party/mpegh-hoa/README.md)。开启后仍使用 `ooa_streams decode mpegh-hoa`。输入为单层，输出阶次 N 取 1–3，环境阶次 M 取 0 至 N−1。输出有 L=(N+1)² 个分量。LC 1 最高二阶，LC 2–4 最高三阶，另按等级核对实际传输信号数和参考布局。仅接收 `DiffOrder=0`、关闭空间预测和子带工具的组合。配置及方向索引见 [ISO/IEC 23008-9 §5.18.9、§5.19](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=34)。
+ABI 1.83 起可选用[本地 900 点方向表](../../third_party/mpegh-hoa/README.md)。开启后仍使用 `ooa_streams decode mpegh-hoa`。输入为单层，输出阶次 N 取 1–3，最低环境阶次 M 取 0 至 N−1。输出有 L=(N+1)² 个分量。LC 1 最高二阶，LC 2–4 最高三阶，另按等级核对实际传输信号数和参考布局。空间预测和子带工具须关闭。
 
-环境槽数 A=(M+1)²，传输槽数 T 满足 A<T≤L。前 T−A 槽逐帧给出类型 0 和 10 位方向索引，末 A 槽投影到最低 A 个 ACN 分量，M=0 时只加到 W。每个方向槽按上节的 L 还原增益，以该方向的 N3D 实球谐值投影到全部 L 个分量。以二阶、M=0、T=2 为例，第一路是方向信号，第二路叠加到 W，每个输出采样点仍有九个分量。
+固定环境槽数 A=(M+1)²，传输槽数 T 满足 A<T≤L。末 A 槽投影到最低 A 个 ACN 分量，M=0 时只加到 W。前 T−A 槽逐帧指定[类型](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_common_values.h#L60-L63)，所有槽按上节的 L 还原增益。频谱重叠与增益历史始终跟随传输槽。
 
-索引 1–900 按文件顺序选择 XYZ 方向。相邻索引均有效时，第 i 个样本取新列权重 sin²(πi/2048)，其余为旧列权重，两列都作用于本帧同一槽。仅一端为 0 时整帧沿用有效列，连续两帧为 0 时该槽无贡献。冷启动与重置清空方向，预卷和全部裁去的 AU 仍推进历史。独立 AU 刷新增益，保留连续播放的方向过渡。[参考方向合成](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L166-L287)与[独立测试](../../tests/mpegh_directions.py)分别用于核对过渡和最终分量。
+| 类型 | 本帧对声场的贡献 |
+| --- | --- |
+| 0 方向 | 读取 10 位方向索引，以该方向的 N3D 实球谐值投影到全部 L 个分量。只要存在类型 0，就要读取 `PsPredictionActive`，要求为 0 |
+| 2 额外环境分量 | 将还原增益后的信号直接加到指定 ACN，详见[可变环境分配](#可变环境分配) |
+| 3 空槽 | 继续解码频谱和增益，清除该槽的方向及分量绑定，本帧贡献为零 |
+
+类型 1 向量返回不支持。例如二阶、M=0、T=2 时，第一路可传方向信号，第二路叠加到 W，每个输出采样点仍有九个分量。
+
+索引 1–900 按文件顺序选择 XYZ 方向。同槽相邻两帧均为方向且索引均有效时，第 i 个样本取新列权重 sin²(πi/2048)，其余为旧列权重，两列都作用于本帧同一槽。仅一端为 0 时整帧沿用有效列，连续两帧为 0 时该槽无贡献。由环境或空槽转为方向时，整帧使用新列。冷启动与重置清空历史，预卷和全部裁去的 AU 仍推进历史。独立 AU 刷新增益，保留连续播放的方向过渡。
+
+### 可变环境分配
+
+ABI 1.86 的 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 允许常规 SDK 在 D>0 时解码固定环境、额外环境分量和空槽。C 宿主使用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER`。遇到类型 0 方向槽时，需要提供本地节点表的构建和[方向模式的第三个标志](../HOST_API.md#mpeg-h-的-c-接口)，否则该 AU 返回 `OOA_UNSUPPORTED`。M<N 且 D=0 时仍在配置阶段要求方向模式。Python 的 `hoa=True` 和文件工具的 `mpegh-hoa` 按构建能力选择。
+
+令 D=`DiffOrder`。[ISO/IEC 23008-9:2023 §5.18.9](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=35) 给出 D<N−M。D=0 时额外槽只接收方向或空槽。D=N−M 超出当前支持范围，超过此值则为配置错误。[配置计算](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_config.c#L199-L220)得到可分配数 K=(M+D+1)²−A。类型 2 的索引 q 占 ⌈log₂ K⌉ 位，满足 0≤q<K，目标 ACN=A+q。
+
+| N | M | D | 额外 ACN | 索引位数 |
+| ---: | ---: | ---: | --- | ---: |
+| 2、3 | 0 | 1 | 1–3 | 2 |
+| 3 | 0 | 2 | 1–8 | 3 |
+| 3 | 1 | 1 | 4–8 | 3 |
+
+- `hoaIndependencyFlag=1` 时先传两位状态，再传 q。0 表示延续，1 表示进入，2 表示退出。状态 3 与越界索引返回 `OOA_CORRUPT`。同一帧内多个环境槽指向同一 ACN 时返回 `OOA_UNSUPPORTED`。参见 [§5.19.4](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=36)。
+- [相依分配](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L159-L206)传一位过渡标志。0 沿用上一帧同槽的 ACN，缺少该绑定时返回 `OOA_CORRUPT`。1 在前态为延续或进入时标记该 ACN 退出，在前态为退出、方向或空槽时读取新 q 并进入。绝对刷新可以和相依频谱同时出现。
+- [环境合成](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_amb_syn.c#L98-L122)在进入、延续和退出帧均按原增益路由完整 1,024 点。[方向合成前](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_spatial_decoder.c#L690-L716)先分离环境槽。该槽从方向改为环境时，旧方向的贡献随即结束。
+
+[自写素材](../../tests/fixtures/mpegh_hoa_dynamic.py)用独立谱线区分各传输槽。[逐分量验证](../../tests/mpegh_directions.py)用直接余弦合成和逐帧指定的投影列对照二、三阶原始 AU，23 个主 AU 共 312,320 个浮点值，最大绝对差小于 1.32×10⁻⁸。另覆盖预卷、整帧裁剪、MHAS 导出及错误后的重置。
+
+**独立参考的范围。** 将 HOA 配置、逐帧元数据和直接合成的传输 PCM 交给 [libmpegh 的空间解码层](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_spatial_decoder.c#L663-L721)。四组阶次组合的保持、退出、重新分配及方向切换序列共 22 个 AU，303,104 个浮点值的最大绝对差小于 2.99×10⁻⁸。以下两种序列另计。
+
+- 初始空槽首次以相依标志 1 接收环境分量时，OOA 依据[编码器的进入规则](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_amb_comp_mod.c#L224-L255)读取新索引。参考层以全零帧状态启动时将该标志读作退出，报告无效索引。
+- 同一槽隔一帧重新成为方向时，OOA 依[编码端的同槽匹配](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_dir_based_pre_dom_sound_syn.c#L245-L317)整帧使用新方向。[参考解码层](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L238-L297)在部分序列对新方向施加额外的 sin² 窗，最大绝对差约 0.10029。单独计入该窗后差值小于 4×10⁻⁸。完整码流互通仍待验证。
 
 ## 声道组和扬声器顺序
 

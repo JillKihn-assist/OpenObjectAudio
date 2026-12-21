@@ -47,6 +47,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 - 提供 `OOA_DTS_TEST_FIXTURE` 且 `OOA_EXPECTED_FEATURES` 包含 `dts_uhd_objects` 时，`ooa.installed_dts_xll` 经安装的 C 接口读取独立 XLL。覆盖逐帧静音、淡入、跨包及预卷后的 PCM 和错误诊断。
 - `-DOOA_EXPECT_DTS_LBR=ON` 让 `ooa.installed_dts_express` 用安装的 C11 头文件和库验证 ABI 1.24 的节目选择。用自写立体声与 5.1 逐样本核对分块读取、快照和预卷。`OFF` 验证能力查询与创建结果。
 - `-DOOA_EXPECT_DTS_ACE=ON` 或 `OFF` 让 `ooa.installed_dts_ace` 用安装的 ABI 1.23 头文件与库校验原生 ACE 的能力查询和读取器配置。此项独立于 DTS Core、DCA 与测试素材生成器。
+- ABI 1.86 起，ASF 构建增加 `ac4_playback`，运行[独立节目时钟、预读和切换](../ac4_playback.py)。MPEG-H FD 构建增加 `mpegh_fd_hoa_variable`，运行[不依赖方向表的额外 ACN 分配](../mpegh_hoa.py)。
 - ABI 1.85 起，ASF 构建的 `OOA_EXPECTED_FEATURES` 追加 `ac4_presentation`。安装测试按 ID 与序号核对[多呈现 PCM 和对象属性](../ac4_presentations.py)。启用 A-JOC 后另测[混合分片率](../ac4_presentation_hfr.py)。
 - ABI 1.84 起，启用 ASF 时将 `ac4_hfr` 加入 `OOA_EXPECTED_FEATURES`。[分片测试](../ac4_hfr.py)核对时钟、元数据和 PCM。`OOA_EXPECT_AC4_AJOC=ON` 另验证[分片重构及排空](../ac4_hfr_ajoc.py)。
 - ABI 1.83 起，`OOA_EXPECTED_FEATURES` 中的 `mpegh_fd_prediction` 和 `ac4_ajoc_group_timing` 分别启用[立体声预测](../mpegh_prediction.py)和[A-JOC 组时序](../ac4_group_timing.py)的安装消费测试。方向型 HOA 须以[本地节点配置](../../third_party/mpegh-hoa/README.md)单独验收。

@@ -98,6 +98,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 | 1.82 | `mpegh_fd_hoa_higher` | `OOA_CAP_MPEGH_FD_HOA_HIGHER` | [二、三阶固定声场](formats/mpegh-main.md#固定环境声场)，与 `OOA_MPEGH_FD_HOA` 一起启用 |
 | 1.83 | `mpegh_fd_prediction` | `OOA_CAP_MPEGH_FD_PREDICTION` | [实数和复数立体声预测](formats/mpegh-main.md#预测立体声)，按声道对选择 |
 | 1.83 | `mpegh_fd_hoa_directions` | `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` | [方向信号与固定环境](formats/mpegh-main.md#方向与环境混合声场)，需本地节点表 |
+| 1.86 | `mpegh_fd_hoa_variable` | `OOA_CAP_MPEGH_FD_HOA_VARIABLE` | [逐帧分配额外环境分量](formats/mpegh-main.md#可变环境分配)，使用 HOA 与 HOA_HIGHER |
 
 宿主查询上表各项时将 `ooa_capability_query.required_flags` 设为零。创建时，`ooa_mpegh_config.required_flags = 0` 保持立体声行为。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 
@@ -139,6 +140,8 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive_core`（1.73） | `OOA_AC4_AJOC_ADAPTIVE_CORE` | [下混对象](formats/ac4-ajoc.md#自适应-core)与第一段 OAMD 更新 |
 
 自适应模式接收 1–16 路全频下混，最多重构 17 个全频动态对象，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa_streams decode ac4-ajoc-adaptive`。
+
+ABI 1.86 起，`--with-ac4-asf` 提供 [`ac4_playback`](HOST_API.md#ac-4-多节目切换)，同一会话内不同节目的输出模式分别受构建能力约束。
 
 ABI 1.85 起，`--with-ac4-asf` 同时提供 `ac4_presentation`。可用 [C 读取器](HOST_API.md#ac-4-呈现选择)、[Python](PYTHON.md#ac-4-呈现选择)或码流工具按 ID 或序号提取一条本地节目。选择 A-JOC 自适应下混或重构对象仍需 `--with-ac4-ajoc`。
 
