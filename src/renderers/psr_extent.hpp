@@ -175,7 +175,7 @@ struct PowerSum {
     // Integrate squared amplitudes directly. Unit-power normalization
     // becomes a single scale factor per ray.
     template<class Active = decltype([](unsigned) { return true; })>
-    OOA_PSR_INLINE void integrate(auto gains, T weight, auto vertex, Active active = {}) noexcept {
+    OOA_PSR_INLINE void integrate(auto gains, T weight, auto plane, Active active = {}) noexcept {
         T norm{};
         for (auto& g : gains) {
             g *= g;
@@ -183,7 +183,7 @@ struct PowerSum {
         }
         const T scale = weight / norm;
         for (unsigned i = 0; i < gains.size(); ++i)
-            if (active(i)) power[pcm_plane(vertex(i))] += scale * gains[i];
+            if (active(i)) power[plane(i)] += scale * gains[i];
         total += weight;
     }
 
@@ -194,22 +194,22 @@ struct PowerSum {
         if (!hint || hint->first >= hull.triangles.size()) return false;
         const auto& a = hull.triangles[hint->first];
         const auto g = a.solve(p);
-        if (inside(g)) {
-            if (a.sole_triangle) {
-                integrate(std::array{g[2], g[1], g[0]}, weight, [&](unsigned i) { return a.vertices[2 - i]; });
+        if (a.sole_triangle) {
+            if (inside(g)) {
+                integrate(std::array{g[2], g[1], g[0]}, weight, [&](unsigned i) { return a.planes[i]; });
                 return true;
             }
-            if (hint->second < hull.triangles.size() && hint->first != hint->second) {
-                const auto& b = hull.triangles[hint->second];
-                const auto f = b.solve(p);
-                if (inside(f)) {
-                    // Sum both diagonal splits on the same face before squaring.
-                    auto gains = a.expand(g);
-                    const auto other = b.expand(f);
-                    for (unsigned i = 0; i < gains.size(); ++i) gains[i] += other[i];
-                    integrate(gains, weight, [&](unsigned i) { return a.face[i]; });
-                    return true;
-                }
+        } else if (hint->second < hull.triangles.size() && hint->first != hint->second) {
+            const auto& b = hull.triangles[hint->second];
+            const auto f = b.solve(p);
+            // Test both splits together. All six gains must be strictly
+            // interior before combining the amplitudes in speaker order.
+            if (inside(std::array{minimum(g[0], f[0]), minimum(g[1], f[1]), minimum(g[2], f[2])})) {
+                auto gains = a.expand(g);
+                const auto other = b.expand(f);
+                for (unsigned i = 0; i < gains.size(); ++i) gains[i] += other[i];
+                integrate(gains, weight, [&](unsigned i) { return a.planes[i]; });
+                return true;
             }
         }
 #ifdef OOA_PSR_PAIRED
@@ -233,9 +233,7 @@ struct PowerSum {
 
 struct Accumulator : PowerSum<double> {
     OOA_PSR_INLINE void add(std::optional<PsrLayout> layout, Vector p, double weight, RayHint* hint = nullptr) noexcept {
-        const auto accumulate = [&](auto gains) {
-            integrate(gains, weight, [](unsigned i) { return i; });
-        };
+        const auto accumulate = [&](auto gains) { integrate(gains, weight, pcm_plane); };
         if (sparse_triangles && layout && p.z > 0) {
             if (*layout == PsrLayout::surround_7_1_4 && add_face(upper74, p, weight, hint)) return;
             if (*layout == PsrLayout::surround_5_1_4 && add_face(upper54, p, weight, hint)) return;
@@ -276,23 +274,21 @@ struct PairedSum : PowerSum<Pair> {
         p.z = -p.z;
         const auto side = p.z <= l + r + epsilon;
         if (side[0] != side[1]) return false;
-        const auto add = [&](auto gains) { integrate(gains, weight, [](unsigned k) { return k; }); };
         hint->second = hint->first;
-        if (side[0]) {
-            // Dispatch by arc so the two direct speakers and the nonzero
-            // folded channels are known when the side solve is inlined.
-            const auto per_arc = [&]<std::size_t... I>(std::index_sequence<I...>) {
-                const auto index = hint->first;
-                const auto add_side = [&](const auto& side_arc) {
-                    integrate(hull.side(folds, side_arc, p.z, l, r), weight, [](unsigned k) { return k; },
+        // Each arc fixes both the contributing speakers on its side
+        // and the ordered list of diagonals on its polar sector.
+        const auto per_arc = [&]<std::size_t... I>(std::index_sequence<I...>) {
+            const auto index = hint->first;
+            const auto add = [&](const auto& side_arc, const auto& sector) {
+                if (side[0])
+                    integrate(hull.side(folds, side_arc, p.z, l, r), weight, pcm_plane,
                               [&](unsigned k) { return hull.contributes(side_arc, k); });
-                };
-                OOA_PSR_INLINE ((index == I ? add_side(hull.arcs[I]) : void()), ...);
+                else
+                    integrate(hull.pole(p, folds, sector), weight, pcm_plane);
             };
-            OOA_PSR_INLINE per_arc(std::make_index_sequence<N>{});
-        } else {
-            add(hull.pole(p, folds, hull.sectors[hint->first]));
-        }
+            OOA_PSR_INLINE ((index == I ? add(hull.arcs[I], hull.sectors[I]) : void()), ...);
+        };
+        OOA_PSR_INLINE per_arc(std::make_index_sequence<N>{});
         return true;
     }
 

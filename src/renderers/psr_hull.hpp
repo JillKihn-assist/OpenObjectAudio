@@ -82,22 +82,29 @@ constexpr auto hemisphere(const std::array<Vector, N>& equator, const std::array
     return points;
 }
 
+// The panners only carry full-band gains. Insert the LFE slot at the
+// PCM boundary, after any per-ray power calculations.
+constexpr unsigned pcm_plane(unsigned i) noexcept {
+    return i < 3 ? i : i + 1;
+}
+
 struct Triangle {
     std::array<unsigned, 3> vertices;
     bool sole_triangle; // Exactly three speakers on this supporting plane.
     std::array<Vector, 3> inverse;
-    // A diagonal split contributes to three of the four speakers on
-    // a quadrilateral. Record the omitted slot in ascending speaker order.
-    std::array<std::uint8_t, 4> face{};
+    // PCM destinations in ascending speaker order. Each diagonal split
+    // of a quadrilateral omits one slot.
+    std::array<std::uint8_t, 4> planes{};
     std::uint8_t missing{};
 
     template<class T>
     OOA_PSR_INLINE auto expand(std::array<T, 3> gains) const noexcept {
         // Triangle rows descend by speaker, while face slots ascend.
-        std::array<T, 4> out{};
-        for (unsigned i = 0; i < 4; ++i)
-            if (i != missing) out[i] = gains[i < missing ? 2 - i : 3 - i];
-        return out;
+        // Each interior slot selects between two neighbouring rows.
+        return std::array{missing == 0 ? T{} : gains[2],
+                          missing == 1 ? T{} : (missing == 0 ? gains[2] : gains[1]),
+                          missing == 2 ? T{} : (missing == 3 ? gains[0] : gains[1]),
+                          missing == 3 ? T{} : gains[0]};
     }
 
     OOA_PSR_INLINE auto solve(auto p) const noexcept {
@@ -246,10 +253,9 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
                 if (!face) continue;
                 auto& triangle = result.triangles[count++];
                 triangle = {{i, j, k}, coplanar == 3, rows};
-                if (triangle.sole_triangle) continue;
-                if (coplanar != 4) throw "unexpected PSR supporting plane";
-                for (std::uint8_t slot = 0; slot < 4; ++slot) {
-                    triangle.face[slot] = plane[slot];
+                if (coplanar != 3 && coplanar != 4) throw "unexpected PSR supporting plane";
+                for (std::uint8_t slot = 0; slot < coplanar; ++slot) {
+                    triangle.planes[slot] = static_cast<std::uint8_t>(pcm_plane(plane[slot]));
                     if (plane[slot] != i && plane[slot] != j && plane[slot] != k) triangle.missing = slot;
                 }
             }
@@ -279,12 +285,6 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
     }
 #endif
     return result;
-}
-
-// The panners only carry full-band gains. Insert the LFE slot at the
-// PCM boundary, after any per-ray power calculations.
-constexpr unsigned pcm_plane(unsigned i) noexcept {
-    return i < 3 ? i : i + 1;
 }
 
 template<std::size_t Channels, std::size_t N>

@@ -168,8 +168,11 @@ struct VirtualHull {
         // With the lanes occupied by different samples, address
         // the two direct speakers by index.
         if constexpr (std::is_same_v<T, Pair>) {
-            for (unsigned k = 0; k < N; ++k)
-                if (contributes(arc, k)) gains[k] = first * folds[i][k] + second * folds[j][k];
+            for (unsigned k = 0; k < N; ++k) {
+                if (active[i][k] && active[j][k]) gains[k] = first * folds[i][k] + second * folds[j][k];
+                else if (active[i][k]) gains[k] = first * folds[i][k];
+                else if (active[j][k]) gains[k] = second * folds[j][k];
+            }
             gains[i] += left_direct;
             gains[j] += right_direct;
             return gains;
