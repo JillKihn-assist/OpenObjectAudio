@@ -35,6 +35,21 @@ def trimmed(head, tail, config=hoa.config(), frames=hoa.frames()):
             + packet(2, first) + packet(17, (0x8000 + tail).to_bytes(2, 'big')) + packet(2, second))
 
 
+def check_repeated_edits(case, codec, data, boxes, expected):
+    bare = codec == b'mha1'
+    for start in (None, 2**45 + 7):
+        with case.subTest(codec=codec, start=start):
+            # Cross the third AU boundary, insert silence and repeat the same excerpt.
+            cut = (116, (start or 0) + (1 if bare else 2)*1920 - 60)
+            track, _ = movie(data, [1920]*len(data), codec, boxes, scale=90000, movie_scale=48000,
+                             sync=[True]+[False]*(len(data)-1), start=start, edit_version=1,
+                             edits=[cut, (7, -1), cut])
+            report, pcm = case.decode(track, *MOVIE, profile=PROFILE)
+            case.assertEqual((report['frames'], report['embedded_preroll_units']), (239, int(bare)))
+            part = expected[2*N-32:2*N+84]
+            bed.compare('HOA', pcm, part+[(0.,)*16]*7+part, speakers=range(16))
+
+
 def require_higher():
     if not library.capabilities().get('mpegh_fd_hoa_higher'):
         raise unittest.SkipTest('requires higher-order MPEG-H FD')

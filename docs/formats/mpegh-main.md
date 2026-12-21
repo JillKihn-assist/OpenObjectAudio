@@ -72,20 +72,40 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 
 ## 方向与环境混合声场
 
-ABI 1.83 起可选用[本地 900 点方向表](../../third_party/mpegh-hoa/README.md)。开启后仍使用 `ooa_streams decode mpegh-hoa`。输入为单层，输出阶次 N 取 1–3，最低环境阶次 M 取 0 至 N−1。[向量模式](#标量量化向量)还接受 M=−1，此时所有槽均可重新分配。输出有 L=(N+1)² 个分量。LC 1 最高二阶，LC 2–4 最高三阶，另按等级核对实际传输信号数和参考布局。空间预测和子带工具须关闭。
+ABI 1.83 起可选用[本地 900 点方向表](../../third_party/mpegh-hoa/README.md)。开启后仍使用 `ooa_streams decode mpegh-hoa`。输入为单层，输出阶次 N 取 1–3，最低环境阶次 M 取 0 至 N−1。[向量模式](#标量量化向量)还接受 M=−1，此时所有槽均可重新分配。输出有 L=(N+1)² 个分量。LC 1 最高二阶，LC 2–4 最高三阶，另按等级核对实际传输信号数和参考布局。支持下述[全带空间预测](#全带空间预测)，子带预测和参数子带须关闭。
 
 固定环境槽数 A=(M+1)²，传输槽数 T 满足 A<T≤L。末 A 槽投影到最低 A 个 ACN 分量，M=0 时只加到 W。前 T−A 槽逐帧指定[类型](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_common_values.h#L60-L63)，所有槽按上节的 L 还原增益。频谱重叠与增益历史始终跟随传输槽。
 
 | 类型 | 本帧对声场的贡献 |
 | --- | --- |
-| 0 方向 | 读取 10 位方向索引，以该方向的 N3D 实球谐值投影到全部 L 个分量。只要存在类型 0，就要读取 `PsPredictionActive`，要求为 0 |
+| 0 方向 | 读取 10 位方向索引，以该方向的 N3D 实球谐值投影到全部 L 个分量。该槽还可作为空间预测的信号源 |
 | 1 向量 | 按帧内插值后的[标量量化向量](#标量量化向量)加到各 ACN |
 | 2 额外环境分量 | 将还原增益后的信号直接加到指定 ACN，详见[可变环境分配](#可变环境分配) |
 | 3 空槽 | 继续解码频谱和增益，清除该槽的方向及分量绑定，本帧贡献为零 |
 
 例如二阶、M=0、T=2 时，第一路可传方向或向量信号，第二路叠加到 W，每个输出采样点仍有九个分量。
 
-索引 1–900 按文件顺序选择 XYZ 方向。同槽相邻两帧均为方向且索引均有效时，第 i 个样本取新列权重 sin²(πi/2048)，其余为旧列权重，两列都作用于本帧同一槽。仅一端为 0 时整帧沿用有效列，连续两帧为 0 时该槽无贡献。由环境或空槽转为方向时，整帧使用新列。冷启动与重置清空历史，预卷和全部裁去的 AU 仍推进历史。独立 AU 刷新增益，保留连续播放的方向过渡。
+索引 1–900 按文件顺序选择 XYZ 方向。同槽相邻两帧均为方向且索引均有效时，第 i 个样本取新列权重 sin²(πi/2048)，其余为旧列权重，两列都作用于本帧同一槽。仅一端为 0 时整帧沿用有效列，连续两帧为 0 时该槽的直接投影为零。由环境或空槽转为方向时，整帧使用新列。冷启动与重置清空历史，预卷和全部裁去的 AU 仍推进历史。独立 AU 刷新增益，保留连续播放的方向过渡。
+
+### 全带空间预测
+
+ABI 1.91 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION`。创建读取器时沿用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER | OOA_MPEGH_FD_HOA_DIRECTIONS`。存在向量槽或 M=−1 时另加 `OOA_MPEGH_FD_HOA_VECTORS`。方向槽同时提供直接投影和预测所用的干声。预测目标使用输出阶次 N 的[虚拟扬声器](#固定环境声场)，一至三阶依次为 4、9、16 个，与固定环境阶次 M 无关。
+
+**位流。** [配置](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_config.c#L244-L273)中，每个目标的源数 K 和增益位宽 b 分别取 2 位、4 位码值加一。K 在 LC 1、2、3–4 的上限分别为 2、3、4，见 [ISO/IEC 23008-9:2023 表 11](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=53)。帧内有 S 个方向槽时，S>0 才在所有向量数据之后读一位 `PSPredictionActive`。值为 1 时按 [§5.19.7](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=37)列出的字段及[单层语法](https://patents.google.com/patent/US11373661B2/en)读出预测数据。
+
+1. `KindOfCodedPredIds=0` 时按节点顺序读 L 位掩码。值为 1 时先读列表长度码，再逐个读从零起算的节点号，每个占 ⌈log₂ L⌉ 位。一至三阶长度码分别占 0、0、2 位，长度为码值加一。节点重复、越界或数据截断返回 `OOA_CORRUPT`。
+2. 按目标节点号升序，每个目标读 K 个 `PredDirSigIds`，各占 ⌈log₂(S+1)⌉ 位。1 至 S 依次选择本帧按传输顺序排列的第几个方向槽，包括方向索引为 0 的槽。0 为空项，大于 S 返回 `OOA_CORRUPT`。
+3. 所有源号读完后，按同序给每个非零源号读一个 b 位 `PredGains` 码 q。支持 1≤b≤16、0≤q<2^(b−1)，线性增益为 (q+½)×2^(1−b)。例如 b=4、q=0 时增益为 1/16。参见[方向槽映射](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L369-L430)及[反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L387-L420)。
+
+**证据边界。** [公开示例的式 22、23](https://patents.google.com/patent/US12277948B2/en)含负增益和夹在有效源之间的零项。固定版解码器按无符号码读取增益，它与[编码器](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L521-L542)都只在源号数组的前 G 项中处理非零项的增益，G 为整个数组的非零项数。OOA 在增益码最高位为 1，或所有目标的源号按传输顺序连起来后出现零项再接非零项时，返回 `OOA_UNSUPPORTED`。
+
+**合成。** [解码器](../../src/mpegh/hoa.hpp)按实际传输槽保存预测列。每列是该槽各目标的 N3D 列乘相应增益再求和。令 w=sin²(πi/2048)，0≤i<1024。第 i 点的预测贡献为本帧还原增益后的槽信号乘以 (1−w)×旧列+w×新列，再对槽求和。缺少预测的帧使用零目标列。方向转向量时旧预测仍在该槽淡出，转环境或空槽时立即结束。独立 AU 保留旧列，重置后旧列为零。冷启动预卷和整帧裁剪都推进历史。
+
+对[额外环境分量](#可变环境分配)，延续时该 ACN 的预测贡献为零。进入时若本帧有预测目标，预测贡献再乘 1−w。退出时若上帧有预测目标，预测贡献再乘 w。其余分量保持原值。最后把预测叠加到直接投影、环境和向量输出上。参见[槽重分配](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_ch_reassignment.c#L84-L104)和[预测合成](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L432-L600)。
+
+**逐分量对照。** [自写码流](../../tests/fixtures/mpegh_spatial_prediction.py)的多目标、环境交接、交接时暂停预测和 64 项满载四组共 17 个 AU、206,848 个浮点值。将配置、元数据和直接余弦合成的传输 PCM 分别输入 OOA 和固定版 libmpegh 空间层，最大绝对差小于 8.95×10⁻⁸。OOA 与独立公式的最大差小于 1.88×10⁻⁷。[原生 FD 测试](../../tests/mpegh_spatial_prediction.py)另覆盖方向索引 0、预卷、分块、首尾裁剪、重置和诊断。
+
+方向切到纯向量再切回的三帧中，第二帧省略预测字段。固定版 libmpegh 复用帧结构时[仅在方向槽存在时更新预测标志](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L370-L377)，与 OOA 最大差约 0.024212。对照驱动在每帧读取前仅将该标志置零，最大差降至 1.87×10⁻⁸ 以下。OOA 对独立公式的最大差小于 7.16×10⁻⁸。这些比较限于空间层。
 
 ### 可变环境分配
 

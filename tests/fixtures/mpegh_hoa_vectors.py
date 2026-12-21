@@ -27,6 +27,8 @@ class VectorField(VariableField):
     time: int = 3
     cosine: bool = False
     diff: int = 0
+    num_sources: int = 2
+    gain_bits: int = 4
 
     def descriptor(self):
         head = f'{self.order:03b}00{self.minimum + 1:03b}1'
@@ -34,7 +36,8 @@ class VectorField(VariableField):
         diff = f'{self.diff:0{(self.order - self.minimum).bit_length()}b}'
         vq = {1: '10', 2: '11', 3: '100'}[self.order]
         phase = '0' if self.minimum == 1 else ''
-        return align(head + spatial + diff + vq + phase + '01' '0011' '0000')
+        prediction = f'{self.num_sources-1:02b}{self.gain_bits-1:04b}'
+        return align(head + spatial + diff + vq + phase + prediction + '0000')
 
     def config(self, preroll=False):
         return config(hoa=self.descriptor(), sequence=self.sequence, preroll=preroll,

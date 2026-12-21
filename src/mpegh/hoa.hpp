@@ -68,11 +68,11 @@ public:
         }
         const auto count_bits = read(bits, ceil_log2(ceil_log2(count + 1))); // NumVVecVqElementsBits
         if (coded_minimum == 2 && read(bits, 1)) return "unsupported MPEG-H HOA phase decorrelation";
-        // ISO/IEC 23008-9:2023 §5.34.2.16. No directions use scale factors here.
+        // ISO/IEC 23008-9:2023 §5.34.2.16. Both fields encode value minus one.
         const auto prediction = read(bits, 2);
         if ((profile_level == 11 && prediction > 1) || (profile_level == 12 && prediction > 2))
             return "invalid MPEG-H HOA prediction count for level";
-        read(bits, 4);
+        const auto gain_bits = read(bits, 4) + 1;
         if (read(bits, 2) || read(bits, 2)) return "unsupported MPEG-H HOA subbands";
         padding(bits);
         order_ = order;
@@ -84,6 +84,8 @@ public:
         fixed_ = ambient;
         additional_ = (coded_minimum + diff) * (coded_minimum + diff) - ambient;
         matrix_ = projection(coded_minimum ? coded_minimum - 1 : 0);
+        prediction_sources_ = prediction + 1;
+        prediction_bits_ = gain_bits;
         vector_mode_ = vector_mode;
         count_bits_ = count_bits;
         interpolation_ = interpolation;
@@ -109,7 +111,8 @@ public:
         auto next = gains_;
         std::array<Assignment, max_channels> assignments;
         AmbientState assigned{};
-        bool has_direction = false;
+        std::array<unsigned, max_channels> directions;
+        unsigned direction_count = 0;
         bool has_vector = false;
         for (unsigned ch = 0; ch < transports_; ++ch) {
             if (ch < slots_.size()) {
@@ -119,7 +122,7 @@ public:
                         throw "unsupported duplicate MPEG-H HOA ambient assignment"sv;
                     assigned[a.index] = a.transition;
                 }
-                has_direction |= a.kind == Kind::direction;
+                if (a.kind == Kind::direction) directions[direction_count++] = ch;
                 has_vector |= a.kind == Kind::vector;
                 assignments[ch] = a;
             }
@@ -139,16 +142,20 @@ public:
         }
         // VVectorData follows all gain words, in vector transport order.
         // The mask for a vector can depend on a later ambient slot.
-        std::array<Row, max_channels> columns;
+        std::array<Row, max_channels> columns{};
         if (has_vector) {
             for (std::size_t ch = 0; ch < slots_.size(); ++ch) {
                 const auto& a = assignments[ch];
                 if (a.kind == Kind::vector) columns[ch] = read_vector(bits, a, assigned, slots_[ch]);
             }
         }
-        if (has_direction && read(bits, 1)) throw "unsupported MPEG-H HOA spatial prediction"sv;
+        // Vector and prediction columns occupy disjoint transport slots.
+        const bool prediction = direction_count && read(bits, 1) &&
+            read_prediction(bits, std::span(directions).first(direction_count), columns);
         padding(bits);
         gains_ = next;
+        had_prediction_ = has_prediction_;
+        has_prediction_ = prediction;
         // An absolute header refreshes the gain, not the interpolation history.
         for (std::size_t ch = 0; ch < slots_.size(); ++ch)
             update(slots_[ch], assignments[ch], columns[ch]);
@@ -218,6 +225,7 @@ public:
                         }
                     }
                 }
+                if (had_prediction_ || has_prediction_) add_prediction(mixed, input, fade);
             }
             auto* out = interleaved.data() + channels_ * i;
             for (unsigned acn = 0; acn < channels_; ++acn) out[acn] = static_cast<float>(mixed[acn]);
@@ -228,6 +236,7 @@ public:
         gains_ = {};
         ambient_state_ = {};
         has_vector_ = false;
+        had_prediction_ = has_prediction_ = false;
         for (auto& slot : slots_) slot = {};
     }
 
@@ -249,7 +258,12 @@ private:
         Transition transition{};
         Quantizer quantizer{};
     };
-    struct Slot { Assignment current; bool switched{}; Row from{}, to{}; };
+    struct Slot {
+        Assignment current;
+        bool switched{};
+        Row from{}, to{};
+        Row previous_prediction{}, prediction{};
+    };
     std::array<Gain, max_channels> gains_{};
     AmbientState ambient_state_{};
     Grid grid_;
@@ -257,7 +271,9 @@ private:
     std::span<const Row> matrix_;
     unsigned order_{}, channels_{}, transports_{}, fixed_{}, additional_{}, default_bytes_{}, exp_bits_{};
     unsigned vector_mode_{}, count_bits_{}, interpolation_{};
+    unsigned prediction_sources_{}, prediction_bits_{};
     bool vectors_{}, cosine_{}, has_vector_{};
+    bool had_prediction_{}, has_prediction_{};
     int max_exp_{}, bias_{};
 
     struct Direction { double azimuth, elevation; };
@@ -277,6 +293,79 @@ private:
         const auto& [x, y, z] = grid_[index];
         constexpr double degrees = 180 / std::numbers::pi;
         return column(order_, {std::atan2(y, x) * degrees, std::atan2(z, std::hypot(x, y)) * degrees});
+    }
+
+    // HOAPredictionInfo: the list and the bitmap select the same set of
+    // virtual loudspeakers. Source ordinals always follow ascending target ID.
+    bool read_prediction(BitReader& bits, std::span<const unsigned> directions,
+                         std::array<Row, max_channels>& columns) const {
+        using namespace std::string_view_literals;
+        std::array<bool, max_channels> active{};
+        if (read(bits, 1)) {
+            const auto width = ceil_log2(channels_);
+            // Largest m for which m IDs plus their count beat the bitmap.
+            unsigned m = 1;
+            while ((m + 1) * width + ceil_log2(m + 1) < channels_) ++m;
+            const unsigned count = read(bits, ceil_log2(m)) + 1;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto id = read(bits, width);
+                if (id >= channels_ || active[id]) throw "invalid MPEG-H HOA prediction target"sv;
+                active[id] = true;
+            }
+        } else {
+            for (unsigned id = 0; id < channels_; ++id) active[id] = read(bits, 1);
+        }
+
+        // Source IDs precede all gain words. A zero followed by a nonzero
+        // gives different gain counts in published descriptions.
+        struct Term { unsigned id, channel; };
+        std::array<Term, 4 * max_channels> terms;
+        unsigned count = 0;
+        const auto width = ceil_log2(static_cast<unsigned>(directions.size()) + 1);
+        bool trailing = false;
+        bool any = false;
+        for (unsigned id = 0; id < channels_; ++id) {
+            if (!active[id]) continue;
+            any = true;
+            for (unsigned i = 0; i < prediction_sources_; ++i) {
+                const auto source = read(bits, width);
+                if (source > directions.size()) throw "invalid MPEG-H HOA prediction source"sv;
+                if (!source) trailing = true;
+                else if (trailing) throw "unsupported MPEG-H HOA prediction source gap"sv;
+                else terms[count++] = {id, directions[source - 1]};
+            }
+        }
+
+        // Project once per AU. The prediction grid has order N even when
+        // the fixed ambient group uses a smaller projection.
+        const auto basis = projection(order_);
+        const auto scale = 1u << (prediction_bits_ - 1);
+        for (unsigned i = 0; i < count; ++i) {
+            const auto code = read(bits, prediction_bits_);
+            if (code >= scale) throw "unsupported MPEG-H HOA prediction gain sign"sv;
+            const auto gain = (code + .5) / scale;
+            const auto [id, channel] = terms[i];
+            for (unsigned k = 0; k < channels_; ++k) columns[channel][k] += gain * basis[k][id];
+        }
+        return any;
+    }
+
+    void add_prediction(Row& mixed, const Row& input, double fade) const noexcept {
+        for (unsigned k = 0; k < channels_; ++k) {
+            const auto state = ambient_state_[k];
+            if (state == Transition::continuing) continue;
+            double value = 0.;
+            for (std::size_t ch = 0; ch < slots_.size(); ++ch) {
+                const auto& slot = slots_[ch];
+                const auto old = slot.previous_prediction[k];
+                value += input[ch] * (old + fade * (slot.prediction[k] - old));
+            }
+            // An additional ambient ACN takes over from the predicted
+            // component, independently of the direct and vector columns.
+            if (state == Transition::entering && has_prediction_) value *= 1. - fade;
+            if (state == Transition::leaving && had_prediction_) value *= fade;
+            mixed[k] += value;
+        }
     }
 
 #ifdef OOA_HAVE_MPEGH_HOA_CODEBOOK
@@ -465,9 +554,16 @@ private:
         return {Kind::ambient, fixed_ + index, transition};
     }
 
-    void update(Slot& slot, Assignment next, const Row& vector) const noexcept {
+    void update(Slot& slot, Assignment next, const Row& weights) const noexcept {
         const auto prior = slot.current;
         slot.current = next;
+        if (had_prediction_ || has_prediction_) {
+            // A switch to a vector retains the old prediction on this
+            // transport. Reassignment to an ambient or empty slot ends it.
+            slot.previous_prediction = next.kind == Kind::direction || next.kind == Kind::vector
+                ? slot.prediction : Row{};
+            slot.prediction = next.kind == Kind::direction ? weights : Row{};
+        }
         slot.switched = (prior.kind == Kind::direction && next.kind == Kind::vector) ||
                         (prior.kind == Kind::vector && next.kind == Kind::direction);
         if (next.kind != Kind::direction && next.kind != Kind::vector) return;
@@ -478,7 +574,7 @@ private:
                 if (ambient_state_[k] == Transition::entering) slot.from[k] = 0.;
         }
         if (next.kind == Kind::vector) {
-            slot.to = vector;
+            slot.to = weights;
             if (prior.kind == Kind::direction && !prior.index) slot.from = {};
             if (!slot.switched && prior.kind != Kind::vector) slot.from = slot.to;
             return;
@@ -511,7 +607,15 @@ private:
     // 9- and 16-node cubatures (docs/formats/mpegh-main.md). The transform
     // uses the directions alone, without the integration weights.
     static std::span<const Row> projection(unsigned order) noexcept {
-        if (order <= 1) return {};
+        if (!order) return {};
+        if (order == 1) {
+            constexpr double a = std::numbers::sqrt2, b = std::numbers::sqrt3;
+            static constexpr Row first[] = {
+                {1., 1., 1., 1.}, {0., 0., a, -a}, {b, -1./b, -1./b, -1./b},
+                {0., 2.*a/b, -a/b, -a/b}
+            };
+            return first;
+        }
         if (order == 2) {
             static const auto second = make_matrix<2>({
                 {0., 90.}, {0., -45.279536071},

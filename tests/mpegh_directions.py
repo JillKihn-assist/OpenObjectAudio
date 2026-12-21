@@ -16,10 +16,11 @@ from fixtures.mpegh_fd import N, align, bits
 from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, VariableField, ambient, direction
 from fixtures.mpegh_hoa_vectors import NEW, REUSE, SCALAR, VectorField, alternating
 from fixtures.mpegh_oam import roll
+from fixtures.mpegh_spatial_prediction import multiple
 from mpegh_bed import mhas
 from mpegh_fd_cli import MOVIE
-from mpegh_hoa import PROFILE, ear_projection, trimmed
-from mpegh_mp4 import packet, wrap
+from mpegh_hoa import PROFILE, check_repeated_edits, ear_projection, trimmed
+from mpegh_mp4 import SYNC, packet, wrap
 from mpegh_oam import ObjectFile
 
 
@@ -375,9 +376,10 @@ class Directions(unittest.TestCase):
         # range. The four-bit exponent follows the absolute/type/ID fields.
         absolute = bits(field.payload(0, ids))
         underflow = align(absolute[:13] + '0000' + absolute[17:])
-        unsupported = [underflow, field.payload(1, ids, predict=True), field.payload(1, (0,)*4, predict=True)]
+        # Nine active-prediction mask bits cannot fit in the seven remaining bits.
+        corrupt.extend([field.payload(1, ids, predict=True), field.payload(1, (0,)*4, predict=True)])
         corrupt.append(bytes([delta[0] | 2 << 5]) + delta[1:])  # No additional coefficients.
-        for status, payloads in (('corrupt', corrupt), ('unsupported', unsupported)):
+        for status, payloads in (('corrupt', corrupt), ('unsupported', [underflow])):
             for payload in payloads:
                 with self.subTest(payload=payload.hex()), raw(field.config()) as reader:
                     with self.assertRaises(ooa.Error) as failed:
@@ -391,6 +393,19 @@ class Directions(unittest.TestCase):
 
 
 class DirectionFiles(ObjectFile):
+    def test_prediction_exit_across_repeated_edits(self):
+        field, units, expected = multiple(nodes)
+        cfg = field.config(preroll=True)
+        prior = field.frame(**units[0], prefix='0')
+        data = [field.frame(**dict(units[1], independent=True), prefix=roll(prior)),
+                field.frame(**units[2], prefix='0')]
+        boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg)
+        check_repeated_edits(self, b'mha1', data, boxes, expected)
+
+        data = [packet(2, field.frame(**u)) for u in units[:3]]
+        data[0] = SYNC + packet(1, field.config()) + data[0]
+        check_repeated_edits(self, b'mhm1', data, b'', expected)
+
     def test_reassigned_mhas(self):
         config, frames, expected = reassigned()
         report, pcm = self.decode(mhas(config, *frames), profile=PROFILE)

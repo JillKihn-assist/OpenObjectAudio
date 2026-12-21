@@ -5,7 +5,7 @@ from math import floor, isfinite
 import sys
 import unittest
 
-from coded_mp4_fixture import box, movie
+from coded_mp4_fixture import box
 from fixtures.mpegh_bed import compare
 from fixtures.mpegh_fd import N
 from fixtures.mpegh_hoa_codebook import Dictionaries, VqField
@@ -13,8 +13,7 @@ from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, ambient
 from fixtures.mpegh_hoa_vectors import REUSE, SCALAR, huff_header, huff_word, huffman_codes
 from fixtures.mpegh_oam import roll
 from mpegh_directions import read_nodes
-from mpegh_fd_cli import MOVIE
-from mpegh_hoa import PROFILE, trimmed
+from mpegh_hoa import check_repeated_edits, trimmed
 from mpegh_mp4 import SYNC, packet
 from mpegh_oam import ObjectFile
 
@@ -166,17 +165,7 @@ class Files(ObjectFile):
                         for i, w in enumerate(words)]
                 data[0] = SYNC + packet(1, cfg) + data[0]
                 boxes = b''
-            for start in (None, 2**45 + 7):
-                with self.subTest(codec=codec, start=start):
-                    # Cross the reused header, insert silence and repeat the same excerpt.
-                    cut = (116, (start or 0) + (1 if bare else 2)*1920 - 60)
-                    track, _ = movie(data, [1920]*len(data), codec, boxes, scale=90000, movie_scale=48000,
-                                     sync=[True]+[False]*(len(data)-1), start=start, edit_version=1,
-                                     edits=[cut, (7, -1), cut])
-                    report, pcm = self.decode(track, *MOVIE, profile=PROFILE)
-                    self.assertEqual((report['frames'], report['embedded_preroll_units']), (239, int(bare)))
-                    part = expected[2*N-32:2*N+84]
-                    compare('HOA', pcm, part+[(0.,)*16]*7+part, speakers=range(16))
+            check_repeated_edits(self, codec, data, boxes, expected)
 
 
 class Sweep(unittest.TestCase):
