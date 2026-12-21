@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Measure offline Renderer.process(NativeFrame) calls, including Python output copies.
+"""Measure offline PSR rendering, including Python output copies by default.
 
 python3 -B tools/benchmark_psr.py --library build/libooa.so --reference old-sdk
+python3 -B tools/benchmark_psr.py --library sdk --native --case alternating paired
 
 Each case runs in a fresh process. A separate renderer warms up the first block.
 Timings exclude setup, warm-up, frame creation and DTS decoding. Peak RSS includes
-the Python host and retained output PCM.
+the Python host and retained output PCM. --native times the renderer_process
+ctypes call, excluding output allocation and copying. It retains the ctypes
+round trip and clock overhead. Neither mode measures a device callback.
 """
 import argparse
 from array import array
@@ -131,16 +134,53 @@ def measure(path, layout, case, args):
         raise RuntimeError(f"{path} {layout} {case}: {exc}") from None
 
 
+def timed_process(renderer, frame, channels, native):
+    times = None
+
+    def timed(call, *args):
+        nonlocal times
+        cpu = process_time_ns()
+        thread = thread_time_ns()
+        start = perf_counter_ns()
+        value = call(*args)
+        times = perf_counter_ns() - start, thread_time_ns() - thread, process_time_ns() - cpu
+        return value
+
+    if native:
+        from ooa.render import render_call
+
+        # The warm-up bound the typed C entry. Reuse the wrapper's buffer
+        # preparation and result handling on either side of the timer.
+        lib = renderer.library
+        process = lib._entry("renderer_process")
+        block = render_call(lib, channels, frame.info().sample_count,
+                            lambda buffer, result: timed(process, renderer._live(), frame.handle(lib), buffer, result),
+                            lambda status: renderer._fail("renderer_process", status))
+    else:
+        block = timed(renderer.process, frame)
+    return block, *times
+
+
+def planar_digest(pcm, channels, blocks):
+    """Hash complete channels in order, independent of frame boundaries."""
+    data = memoryview(pcm)
+    digest = hashlib.sha256()
+    for channel in range(channels):
+        for block in blocks:
+            count = block["sample_count"]
+            offset = block["start_sample"] * channels + channel * count
+            digest.update(data[offset:offset + count])
+    return digest.hexdigest()
+
+
 def render(lib, layout, case, args):
     panner = "psr-5.1" if layout == "5.1" else "psr-auto"
-    timings = []
+    blocks = []
     over_budget = 0
     largest_overrun = 0
     overrun_start = None
     overrun_cpu = None
     cpu_over_budget = 0
-    peak_cpu = 0
-    cpu_ns = 0
     pcm = array("f")
     samples = 0
     # reset() preserves direction powers. On a short motion that can
@@ -154,22 +194,17 @@ def render(lib, layout, case, args):
     with lib.renderer(layout, sample_rate=RATE, point_panner=panner) as renderer:
         for frame in frames(lib, case, args):
             with frame:
-                cpu_start = process_time_ns()
-                thread_start = thread_time_ns()
-                start = perf_counter_ns()
-                block = renderer.process(frame)
-                elapsed = perf_counter_ns() - start
-                thread_elapsed = thread_time_ns() - thread_start
-                peak_cpu = max(peak_cpu, thread_elapsed)
-                cpu_ns += process_time_ns() - cpu_start
-                timings.append(elapsed / 1000)
+                block, elapsed, thread_elapsed, cpu = timed_process(renderer, frame, CHANNELS[layout], args.native)
                 if (block.start_sample != samples or block.sample_count != frame.info().sample_count
                         or len(block.planes) != CHANNELS[layout] or block.delay_samples or any(block.planes[3])):
                     raise RuntimeError(f"{layout} {case} at {samples}: unexpected clock, layout or LFE")
                 # Use each output block's actual duration, including short DTS AUs.
                 excess = elapsed * RATE - block.sample_count * 1_000_000_000
-                if thread_elapsed * RATE > block.sample_count * 1_000_000_000:
-                    cpu_over_budget += 1
+                thread_late = thread_elapsed * RATE > block.sample_count * 1_000_000_000
+                blocks.append({"start_sample": samples, "sample_count": block.sample_count,
+                               "wall_us": elapsed / 1000, "thread_us": thread_elapsed / 1000,
+                               "cpu_us": cpu / 1000, "over_budget": excess > 0, "thread_over_budget": thread_late})
+                cpu_over_budget += thread_late
                 if excess > 0:
                     over_budget += 1
                     if excess > largest_overrun:
@@ -181,21 +216,28 @@ def render(lib, layout, case, args):
                     pcm.extend(plane)
     if not any(pcm) or not all(map(math.isfinite, pcm)):
         raise RuntimeError(f"{layout} {case}: missing, silent or non-finite output")
+    timings = [b["wall_us"] for b in blocks]
+    thread = [b["thread_us"] for b in blocks]
     us = sum(timings)
-    return {"abi": lib.abi, "blocks": len(timings), "samples": samples, "warmup_block_us": cold_us,
+    return {"abi": lib.abi, "blocks": len(blocks), "samples": samples, "warmup_block_us": cold_us,
             "median_block_us": statistics.median(timings), "max_block_us": max(timings),
             "over_budget_blocks": over_budget, "max_overrun_us": largest_overrun / (RATE * 1000),
             "max_overrun_start_sample": overrun_start, "max_overrun_thread_us": overrun_cpu,
-            "thread_over_budget_blocks": cpu_over_budget, "max_thread_us": peak_cpu / 1000,
-            "us_per_sample": us / samples, "cpu_us_per_sample": cpu_ns / (samples * 1000),
+            "thread_over_budget_blocks": cpu_over_budget, "max_thread_us": max(thread),
+            "us_per_sample": us / samples, "cpu_us_per_sample": sum(b["cpu_us"] for b in blocks) / samples,
+            "thread_us_per_sample": sum(thread) / samples,
             "render_seconds_per_audio_second": us * RATE / (samples * 1e6),
-            "host_peak_mib": peak_mib(), "pcm_sha256": hashlib.sha256(pcm).hexdigest()}, pcm
+            "host_peak_mib": peak_mib(), "pcm_sha256": hashlib.sha256(pcm).hexdigest(),
+            "planar_pcm_sha256": planar_digest(pcm, CHANNELS[layout], blocks),
+            **({"block_times": blocks} if args.native else {})}, pcm
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--library", type=Path, required=True, help="libooa shared library or SDK prefix")
     parser.add_argument("--reference", type=Path, help="reference shared library or SDK prefix")
+    parser.add_argument("--native", action="store_true",
+                        help="time the renderer_process ctypes call and report individual block times")
     parser.add_argument("--python-dir", type=Path, default=Path(__file__).resolve().parents[1] / "python")
     parser.add_argument("--layout", choices=CHANNELS, nargs="+", default=["7.1.4"])
     parser.add_argument("--case", choices=CASES, nargs="+", default=list(CASES))
@@ -230,7 +272,8 @@ def main():
                 row["bit_identical"] = reference["pcm_sha256"] == actual["pcm_sha256"]
                 row["max_abs_delta"] = 0 if row["bit_identical"] else max(abs(a - b) for a, b in zip(pcm, expected))
             results.append(row)
-    print(json.dumps({"sample_rate": RATE, "library": args.library, "reference": args.reference,
+    print(json.dumps({"sample_rate": RATE, "timing": "ctypes.renderer_process" if args.native else "Renderer.process",
+                      "library": args.library, "reference": args.reference,
                       "results": results}, default=str, indent=2))
 
 

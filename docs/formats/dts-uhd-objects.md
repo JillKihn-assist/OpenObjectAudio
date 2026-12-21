@@ -497,13 +497,18 @@ Clang arm64 优化构建在 5.1.4 和 7.1.4 下可对矩形和弧冠[成对积�
 
 连续移动时，每条积分射线先尝试上次所在的三角形、两种对角线分割或虚拟弧段，并用当前方向重新计算增益。越界或靠近边缘时按原顺序搜索。每个计算器保存两组射线索引，优先选择与当前中心方向点积较大的一组。索引只影响搜索次序，实际增益由当前方向决定。macOS arm64 上每个计算器的积分工作区为 20,928 字节，其中两组索引占 20,736 字节。详见[运动性能对照](../VALIDATION.md#psr-交替运动)。
 
-[基准工具](../../tools/benchmark_psr.py)按相同场景比较两个安装目录，核对 PCM 并记录包含 Python 输出复制的处理时间。预热和计时各用独立的渲染器，计时从方向缓存为空的首块开始。`--blocks` 和 `--frames` 分别控制合成轨迹的块数和每块采样点数。
+### PSR 离线基准
 
-`over_budget_blocks` 统计渲染用时超过该块音频时长的次数。`max_overrun_us` 为最大的超出时间，`max_overrun_start_sample` 为对应块的起点。所有块均按时完成时，两项分别为 0 和 `null`。计时按实际交付的每块点数和 48 kHz 计算，包括 Python 输出复制，解码和设备传输另计。
+[基准工具](../../tools/benchmark_psr.py)默认测量 Python 的 `Renderer.process`，包括输出缓冲区分配和 PCM 复制。`--native` 将计时范围缩至公开 C 表的 `renderer_process` 调用，仍包含 ctypes 往返和取时开销。两种模式均先用独立渲染器预热一块，`warmup_block_us` 记录这次完整的 Python 调用。正式计时从方向缓存为空的新渲染器开始。构帧和解码在计时区间外。
 
 ```sh
 python3 tools/benchmark_psr.py --library sdk --reference previous-sdk --layout 7.1.4 --case wide-arc-cap two-holds --blocks 8 --frames 256
+python3 -B tools/benchmark_psr.py --library sdk --native --layout 7.1.4 --case wide-rectangle horizontal wide-arc-cap alternating paired --blocks 8 --frames 256
 ```
+
+`--native` 的 `block_times` 逐块记录起始采样点、点数、墙钟时间、调用线程和进程的 CPU 时间。预算为该块点数除以 48 kHz，256 点约 5.333 ms。`over_budget_blocks` 和 `thread_over_budget_blocks` 分别统计墙钟和调用线程 CPU 超出预算的块数。`max_overrun_us` 为墙钟最大超出时间，`max_overrun_start_sample` 为对应块的起点。所有块均按时完成时，两项分别为 0 和 `null`。离线数据仅适用于所测负载，设备回调和并发对象的时限需另验。
+
+`pcm_sha256` 按块顺序收集各声道，适合同一分块下的版本对照。`planar_pcm_sha256` 先拼接每个声道的完整波形，再按声道顺序计算摘要。将第二条命令改为 `--blocks 32 --frames 64`，五条轨迹仍各有 2,048 点，可用后一项核对分块一致性。`steps` 和 `controls` 的控制时间取决于分块，改变块长会改变输入。
 
 ### 复验与外部参考
 
