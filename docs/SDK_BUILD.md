@@ -144,6 +144,8 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 
 ABI 1.86 起，`--with-ac4-asf` 提供 [`ac4_playback`](HOST_API.md#ac-4-多节目切换)，同一会话内不同节目的输出模式分别受构建能力约束。
 
+ABI 1.88 起，`--with-ac4-asf` 增加 `ac4_grouped_channels`。C 宿主查询 `OOA_CAP_AC4_GROUPED_CHANNELS`，在声道输出模式上追加 `OOA_AC4_GROUPED_CHANNELS`，即可接收[版本 2 单组声道节目](formats/ac4.md#part-2-声道组)。分片输入另需 `OOA_AC4_HFR`。
+
 ABI 1.85 起，`--with-ac4-asf` 同时提供 `ac4_presentation`。可用 [C 读取器](HOST_API.md#ac-4-呈现选择)、[Python](PYTHON.md#ac-4-呈现选择)或码流工具按 ID 或序号提取一条本地节目。选择 A-JOC 自适应下混或重构对象仍需 `--with-ac4-ajoc`。
 
 ABI 1.84 起，`--with-ac4-asf` 提供 `ac4_hfr`，覆盖直接对象与静态 A-JOC Core 的[分片解码](formats/ac4.md#分片对象解码)。`--with-ac4-ajoc` 另启用直接对象 QMF、自适应 Core 和 Full 的分片解码。C 宿主查询 `OOA_CAP_AC4_HFR`，创建时追加 `OOA_AC4_HFR`。

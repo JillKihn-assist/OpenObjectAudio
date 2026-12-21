@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.87。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.88。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -31,7 +31,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 ## AC-4 的 C 接口
 
-读取器在宿主工作线程解码 [Part 1 SIMPLE/ASF](formats/ac4.md#simpleasf-解码)、[Part 2 直接动态对象](formats/ac4.md#直接编码的动态对象)或 [A-JOC](formats/ac4-ajoc.md)。[SDK 构建选项](SDK_BUILD.md#ac-4-asf)为 `--with-ac4-asf`。ABI 1.63 在 `ooa_ac4_block` 末尾追加 `channel_mode`，区分声道数相同、扬声器位置不同的布局。
+读取器在宿主工作线程解码 [Part 1 SIMPLE/ASF](formats/ac4.md#simpleasf-解码)、[Part 2 声道组](formats/ac4.md#part-2-声道组)、[Part 2 直接动态对象](formats/ac4.md#直接编码的动态对象)或 [A-JOC](formats/ac4-ajoc.md)。[SDK 构建选项](SDK_BUILD.md#ac-4-asf)为 `--with-ac4-asf`。ABI 1.63 在 `ooa_ac4_block` 末尾追加 `channel_mode`，区分声道数相同、扬声器位置不同的布局。
 
 表长须覆盖 `ac4_diagnostic`。查询时将 `ooa_capability_query.required_flags` 置零。创建读取器前按所需声道设置 `ooa_ac4_config.required_flags`。
 
@@ -53,7 +53,8 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.82 | `OOA_CAP_AC4_OAMD_DIVERGENCE` | 在分区选项上追加 `OOA_AC4_BIND_DIVERGENCE` | [对象发散量](formats/ac4-oamd.md#发散属性)和双点增益计算 |
 | 1.83 | `OOA_CAP_AC4_AJOC_GROUP_TIMING` | 沿用 A-JOC 对象选项 | [组时序](formats/ac4-oamd.md#a-joc-组时序)与段内属性绑定 |
 | 1.84 | `OOA_CAP_AC4_HFR` | 在直接对象或 A-JOC 模式上追加 `OOA_AC4_HFR` | [两片或四片的编码帧](formats/ac4.md#分片对象解码)，兼容普通帧 |
-| 1.85 | `OOA_CAP_AC4_PRESENTATION` | 追加 `OOA_AC4_PRESENTATION_INDEX` 或 `OOA_AC4_PRESENTATION_ID` | 选择一个 Part 1 声道节目、直接对象或 A-JOC 呈现 |
+| 1.85 | `OOA_CAP_AC4_PRESENTATION` | 追加 `OOA_AC4_PRESENTATION_INDEX` 或 `OOA_AC4_PRESENTATION_ID` | 选择一个声道节目、直接对象或 A-JOC 呈现 |
+| 1.88 | `OOA_CAP_AC4_GROUPED_CHANNELS` | 在声道模式上追加 `OOA_AC4_GROUPED_CHANNELS` | 同时接受版本 2 码流中的单组声道呈现。可与 `OOA_AC4_HFR` 和呈现选择器组合 |
 
 关闭 ASF 的构建报告 `supported=0`。旧库遇到新增的能力查询或创建标志时返回 `OOA_UNSUPPORTED`。读取器遇到选项范围外的有效布局时，`ac4_push` 也返回 `OOA_UNSUPPORTED`。`OOA_AC4_ASF_SEVEN_CHANNELS` 包含 `OOA_AC4_ASF_MULTICHANNEL` 的全部布局。同一 epoch 内布局固定，`ac4_reset` 保留输入模式和创建选项。直接对象与声道布局标志互斥。单独设置 `OOA_AC4_BIND_OAMD` 或 `OOA_AC4_DIRECT_QMF` 返回 `OOA_INVALID_ARGUMENT`。
 
@@ -106,7 +107,7 @@ ooa_status status = api.ac4_playback_create(configs, &playback);
 
 ### AC-4 的传输帧与编码帧
 
-`OOA_AC4_HFR` 适用于单个本地对象组。A-JOC Full 同时需要 `OOA_AC4_AJOC_RATES`。每次 `ac4_push` 仍至多接受一个传输帧，收齐一组后解码一次。一个 epoch 保持传输索引和分片数固定，切换时用 `ac4_reset`。主动跳转须从独立组的首片开始。
+`OOA_AC4_HFR` 适用于单个本地对象组，ABI 1.88 起也可与 `OOA_AC4_GROUPED_CHANNELS` 合用。A-JOC Full 同时需要 `OOA_AC4_AJOC_RATES`。每次 `ac4_push` 仍至多接受一个传输帧，收齐一组后解码一次。一个 epoch 保持传输索引和分片数固定，切换时用 `ac4_reset`。主动跳转须从独立组的首片开始。
 
 - `rate_fraction` 为每个编码帧的传输帧数 F，取 1、2 或 4。`frame_rate_index` 为传输索引，`audio_frame_rate_index` 决定变换与 QMF 帧长。
 - `access_unit`、`source_byte_offset`、`sequence_counter` 和 `independent` 指向组首，`source_bytes` 覆盖整组。若第一个输出块因预读而延后，仍按第 0 个传输帧定位。
@@ -180,7 +181,7 @@ ABI 1.83 新增两个零标志查询。支持 `OOA_CAP_MPEGH_FD_PREDICTION` 时�
 
 ABI 1.86 的 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 表示在 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER` 下支持[额外环境分量的逐帧分配](formats/mpegh-main.md#可变环境分配)。仅含环境和空槽时可直接使用常规 SDK。方向型槽还需指定 `OOA_MPEGH_FD_HOA_DIRECTIONS` 和包含方向节点的构建。
 
-ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER | OOA_MPEGH_FD_HOA_VECTORS` 接收 [8 位标量向量](formats/mpegh-main.md#标量量化向量)。最低环境阶 M=−1 的配置也需要这组选项，包括当前各帧均为方向或额外环境槽的情况。含方向槽时再追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`。向量头和插值历史在预卷及裁剪前按传输槽推进，重置时清空。输出的 `channels` 仍由声场阶次决定。参见 [C11 样例及单块重试](../tests/mpegh_host.c)。
+ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER | OOA_MPEGH_FD_HOA_VECTORS` 接收 [8 位标量向量](formats/mpegh-main.md#标量量化向量)。最低环境阶 M=−1 的配置也需要这组选项，包括当前各帧均为方向或额外环境槽的情况。含方向槽时再追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`。ABI 1.88 在同时启用这两个选项时支持[同槽换型](formats/mpegh-main.md#同槽方向与向量切换)。向量头和插值历史在预卷及裁剪前按传输槽推进，重置时清空。输出的 `channels` 仍由声场阶次决定。参见 [C11 样例及单块重试](../tests/mpegh_host.c)。
 
 ABI 1.74 的[对象扩散](formats/mpegh-main.md#对象扩散)以零标志查询 `OOA_CAP_MPEGH_FD_SPREAD`，再以 `OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD` 创建。单独指定扩散返回 `OOA_INVALID_ARGUMENT`。原有点对象模式仍要求均匀、零扩散。
 

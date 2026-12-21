@@ -65,6 +65,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.85 | `ac4_presentation` |
 | 1.86 | `ac4_playback`、`mpegh_fd_hoa_variable` |
 | 1.87 | `mpegh_fd_hoa_vectors` |
+| 1.88 | `ac4_grouped_channels` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -99,13 +100,14 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## AC-4 ASF 解码
 
-`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, direct_qmf=False, bind_zones=False, bind_divergence=False, hfr=False, presentation_index=None, presentation_id=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
+`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, grouped_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, direct_qmf=False, bind_zones=False, bind_divergence=False, hfr=False, presentation_index=None, presentation_id=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
 
 | 选项 | 最低 ABI | 能力键 | 接收的信号 |
 | --- | --- | --- | --- |
 | 默认 | 1.61 | `ac4_asf` | 单声道、立体声 |
 | `multichannel=True` | 1.62 | `ac4_asf_multichannel` | 默认布局及 5.0、5.1 |
 | `seven_channels=True` | 1.63 | `ac4_asf_seven_channels` | 上述布局及 7.0、7.1 |
+| `grouped_channels=True` | 1.88 | `ac4_grouped_channels` | [Part 2 单组声道](formats/ac4.md#part-2-声道组)，可与以上声道宽度、`hfr=True`、呈现选择器合用 |
 | `direct_objects=True` | 1.64 | `ac4_direct_objects` | 1、2、3 或 5 路直接动态对象 |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
@@ -247,7 +249,7 @@ with library.ac4_playback(configs) as playback:
 
 ### 高帧率分片
 
-ABI 1.84 的 `ac4_hfr` 能力允许在直接对象或任一 A-JOC 模式中设置 `hfr=True`。默认关闭。下面的读取器接收[两片、四片或普通编码帧](formats/ac4.md#分片对象解码)。同一 epoch 内分片数固定。
+ABI 1.84 的 `ac4_hfr` 能力允许在直接对象或任一 A-JOC 模式中设置 `hfr=True`。ABI 1.88 起也支持 `library.ac4_reader(grouped_channels=True, seven_channels=True, hfr=True)`。默认关闭。下面的读取器接收[两片、四片或普通编码帧](formats/ac4.md#分片对象解码)。同一 epoch 内分片数固定。
 
 ```python
 with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader:

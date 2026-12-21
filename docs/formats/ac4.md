@@ -75,7 +75,7 @@ ooa_streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 [Part 2 §4.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=40)允许目录顺序和数量变化。libooa 只解码选中的已启用呈现，所需音频范围和模式由相应的解码命令决定。每个呈现限单本地组内的一个音频子流。合并主音轨与附属音轨、跨 PID 组装和替代呈现仍待实现。
 
 - 显式选择时，其他呈现可以处于相依帧或分片中段。所选音频、呈现元数据和解码所需的 OAMD 必须能独立起播。输出块的 `independent` 保留全局标志。
-- 同一读取器锁定所选 ID。按位置选择后 ID 改变、匹配项缺失或禁用时停止解码。相依载荷移到别的物理子流时无法继承原预测状态。独立帧允许重排物理槽位。序号 0 开始新的拼接段，清空旧对象位置。
+- 显式选择时锁定所选 ID。按位置选择后 ID 改变、匹配项缺失或禁用时停止解码。省略选择器时，唯一呈现可在独立帧建立新身份。两种入口都按音频、呈现和 OAMD 的实际来源管理历史。相依载荷更换来源返回 `OOA_UNSUPPORTED`。独立帧允许重排物理槽位。序号 0 开始新的拼接段，清空旧对象位置。
 - 先检查完整目录和未分片音频的长度。多个呈现可共享同一子流，引用它们的描述须有一致的编码语法、分片时钟和依赖标志。分片音频只重组目标子流，其他节目的分片完成时间独立。检查命令仍重组全目录并校验所有组的结束位置。
 
 见 [C11](../HOST_API.md#ac-4-呈现选择)、[Python](../PYTHON.md#ac-4-呈现选择)和[混合帧率回归](../../tests/ac4_presentation_hfr.py)。
@@ -98,7 +98,7 @@ ooa_streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 
 ### 分片对象解码
 
-版本 2 码流可将一个编码帧拆成 2 或 4 个传输帧。解码范围为单个已启用的版本 1 呈现、单个本地组、一个 SIMPLE/ASF 音频子流。`rate_factor` 固定为 1。支持[直接对象](#直接编码的动态对象)、[静态与自适应 A-JOC](ac4-ajoc.md) 及各自的对象更新。多 PID、独立 EMDF 子流和高频扩展仍待支持。
+版本 2 码流可将一个编码帧拆成 2 或 4 个传输帧。解码范围为单个已启用的版本 1 呈现、单个本地组、一个 SIMPLE/ASF 音频子流。`rate_factor` 固定为 1。支持[声道组](#part-2-声道组)、[直接对象](#直接编码的动态对象)、[静态与自适应 A-JOC](ac4-ajoc.md) 及各自的对象更新。多 PID、独立 EMDF 子流和高频扩展仍待支持。
 
 | 每个编码帧的传输帧数 | 传输索引 `frame_rate_index` | 对应的编码索引 `audio_frame_rate_index` |
 | ---: | --- | --- |
@@ -172,7 +172,7 @@ ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 
 ## SIMPLE/ASF 解码
 
-`ooa_streams decode ac4-asf` 解码一个 Part 1 SIMPLE/ASF 音频子流。参见[本地码表构建说明](../../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。[C 接口](../HOST_API.md#ac-4-的-c-接口)、[Python](../PYTHON.md) 和码流工具共用同一解码器。
+`ooa_streams decode ac4-asf` 解码 Part 1 内联声道或 [Part 2 单组声道](#part-2-声道组)的一个 SIMPLE/ASF 音频子流。参见[本地码表构建说明](../../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。[C 接口](../HOST_API.md#ac-4-的-c-接口)、[Python](../PYTHON.md) 和码流工具共用同一解码器。
 
 ```sh
 ooa_streams decode ac4-asf track.ac4 output.f32le
@@ -194,6 +194,23 @@ ooa_streams decode ac4-asf movie.mp4 output.f32le --coded-stream 1 --timeline mo
 文件工具按源布局导出。默认读取器接受单声道和立体声。ABI 1.62 的 `OOA_AC4_ASF_MULTICHANNEL` 和 Python 的 `ac4_reader(multichannel=True)` 将范围扩展至 5.1。
 
 ABI 1.63 增加 `OOA_CAP_AC4_ASF_SEVEN_CHANNELS`。查询能力时将标志置零，创建时设置 `OOA_AC4_ASF_SEVEN_CHANNELS` 即可接受上表全部布局。传入的 `ooa_ac4_block` 须包含 `channel_mode` 字段。Python 使用 `ac4_reader(seven_channels=True)`，通过 `block.speakers` 读取声道顺序。切换布局时须重置读取器，即使前后声道数相同。
+
+### Part 2 声道组
+
+ABI 1.88 起，`OOA_CAP_AC4_GROUPED_CHANNELS` 表示读取器可以接收码流版本 2 中的版本 1 呈现。所选呈现须启用，含一个本地声道组和一个音频子流，`b_alternative=0`、`rate_factor=1`。声道元素沿用[表 56](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=159)的模式 0、1 和 3–10。按[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)，兼容级别 0 至多两轨，1 至多六轨，2、3 和 7 可接收上述全部模式。
+
+在声道宽度标志上加 `OOA_AC4_GROUPED_CHANNELS`，可选 `OOA_AC4_HFR` 接受两片或四片。Python 示例从带多个节目的流中读取 ID 33，`pcm` 按 `speakers` 顺序交错。
+
+```python
+with library.ac4_reader(grouped_channels=True, seven_channels=True,
+                        hfr=True, presentation_id=33) as reader:
+    for block in reader.decode(chunks):
+        consume(block.start_sample, block.speakers, block.pcm)
+```
+
+[呈现子流](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=124)提供对话参考电平和 DRC，音频子流提供对白增强与内嵌 EMDF。分别依据 `b_pres_ndot` 和 `b_audio_ndot` 更新工具历史。跨分片的 DRC 子帧按完整编码帧长度解析。输出 PCM 保留输入电平，元数据报告工具是否存在。增益、对白增强和下混处理留给后续阶段。
+
+[分组测试](../../tests/ac4_grouped_channels.py)用手算频谱和余弦和核对各声道，另与同系数 Part 1 输出比较。覆盖不同分片率的声道与对象节目切换、相依帧换源、物理槽位重排、拼接与重置。[电影测试](../../tests/ac4_mp4.py)核对扩展 ID、[扬声器身份](ac4-mp4.md#从容器选择呈现)、重复编辑和静音间隔。
 
 ### 声道与频谱
 
