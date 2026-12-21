@@ -4,6 +4,7 @@
 #include "layout_mix.hpp"
 #include "mix_levels.hpp"
 #include "allocentric.hpp"
+#include "speaker_label.hpp"
 #include "allocentric_direct.hpp"
 #include "psr_extent.hpp"
 #include "../adm_screen.hpp"
@@ -39,31 +40,6 @@ using SampleIndex = ear::dsp::SampleIndex;
 // All integer sample offsets in a window are exactly representable by the
 // float interpolator, and its signed long subtraction fits even on LLP64.
 constexpr std::uint32_t window_size = 1u << 24;
-
-std::string_view ear_label(SpeakerRole role) noexcept {
-    using enum SpeakerRole;
-    switch (role) {
-    case front_left: return "M+030";
-    case front_right: return "M-030";
-    case centre: return "M+000";
-    case lfe: return "LFE1";
-    case surround_left: return "M+110";
-    case surround_right: return "M-110";
-    case side_left: return "M+090";
-    case side_right: return "M-090";
-    case rear_left: return "M+135";
-    case rear_right: return "M-135";
-    case top_front_left: return "U+030";
-    case top_front_right: return "U-030";
-    case top_side_left: return "U+090";
-    case top_side_right: return "U-090";
-    case top_rear_left: return "U+110";
-    case top_rear_right: return "U-110";
-    case wide_left: return "M+060";
-    case wide_right: return "M-060";
-    default: return {};
-    }
-}
 
 // Keep libear's channel order: its BS.2051 triangulations use canonical
 // indices. Map to the host order only when accumulating the output.
@@ -113,19 +89,6 @@ struct PannerProfile {
     bool system_j_tops;
 };
 
-std::string_view profile_label(const PannerProfile& profile, SpeakerRole role) noexcept {
-    if (profile.system_j_tops) {
-        switch (role) {
-        case SpeakerRole::top_front_left: return "U+045";
-        case SpeakerRole::top_front_right: return "U-045";
-        case SpeakerRole::top_rear_left: return "U+135";
-        case SpeakerRole::top_rear_right: return "U-135";
-        default: break;
-        }
-    }
-    return ear_label(role);
-}
-
 std::optional<PannerLayout> panner_layout(const SpeakerLayout& target) {
     static const PannerProfile profiles[] = {
         {"0+2+0", "0+2+0", {}, false},
@@ -151,7 +114,7 @@ std::optional<PannerLayout> panner_layout(const SpeakerLayout& target) {
         std::vector<std::size_t> indices;
         for (auto& channel : layout.channels()) {
             auto found = std::find_if(target.begin(), target.end(), [&](const Speaker& speaker) {
-                return profile_label(profile, speaker.role) == channel.name();
+                return detail::speaker_label(speaker.role, profile.system_j_tops) == channel.name();
             });
             if (found == target.end()) break;
             indices.push_back(static_cast<std::size_t>(found - target.begin()));

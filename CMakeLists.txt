@@ -51,6 +51,7 @@ add_library(ooa STATIC
     src/joc_reconstruction.cpp
     src/oamd.cpp
     src/oamd_coordinates.cpp
+    src/oamd_layout.cpp
     src/scene.cpp
     src/scene_frame.cpp
     src/speaker_layout.cpp

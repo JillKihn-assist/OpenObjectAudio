@@ -70,7 +70,6 @@ ooa_status render_target(const ooa_render_config& c, SpeakerLayout& result) {
     case OOA_7_1_2_TOP_SIDE:
         result = make_layout(LayoutPreset::surround_7_1_2_top_side);
         break;
-#if defined(OOA_HAVE_OAMD_RENDERER) || defined(OOA_HAVE_TRUEHD_RENDERER)
     case OOA_7_1:
         result = make_oamd_layout(OamdLayout::surround_7_1);
         break;
@@ -83,7 +82,6 @@ ooa_status render_target(const ooa_render_config& c, SpeakerLayout& result) {
     case OOA_9_1_6:
         result = make_oamd_layout(OamdLayout::surround_9_1_6);
         break;
-#endif
     default:
         return OOA_UNSUPPORTED;
     }
