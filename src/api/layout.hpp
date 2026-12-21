@@ -310,7 +310,7 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(ac4_reset), OOA_FIELD_END(ac4_diagnostic),
     OOA_FIELD_END(mpegh_create), OOA_FIELD_END(mpegh_destroy), OOA_FIELD_END(mpegh_push),
     OOA_FIELD_END(mpegh_finish), OOA_FIELD_END(mpegh_reset), OOA_FIELD_END(mpegh_diagnostic),
-    OOA_FIELD_END(mpegh_interaction), OOA_FIELD_END(mpegh_select))
+    OOA_FIELD_END(mpegh_interaction), OOA_FIELD_END(mpegh_select), OOA_FIELD_END(ac4_point_gains))
 OOA_LAYOUT(ooa_mpegh_selection,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(preset_id),
     OOA_FIELD_END(control_count), OOA_FIELD_END(controls), OOA_FIELD_END(positions))
@@ -343,7 +343,8 @@ OOA_LAYOUT(ooa_ac4_block,
     OOA_FIELD_END(sequence_counter), OOA_FIELD_END(independent), OOA_FIELD_END(lookahead_access_units),
     OOA_FIELD_END(input_dialnorm_dbfs), OOA_FIELD_END(drc_present), OOA_FIELD_END(dialogue_present),
     OOA_FIELD_END(emdf_payloads), OOA_FIELD_END(reserved_after_emdf), OOA_FIELD_END(channel_mode),
-    OOA_FIELD_END(reserved_after_channel_mode), OOA_FIELD_END(object_update_count), OOA_FIELD_END(object_updates))
+    OOA_FIELD_END(reserved_after_channel_mode), OOA_FIELD_END(object_update_count), OOA_FIELD_END(object_updates),
+    OOA_FIELD_END(object_zones))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))

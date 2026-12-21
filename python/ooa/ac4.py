@@ -15,6 +15,7 @@ _AC4_ASF_SEVEN_CHANNELS = 4
 _AC4_DIRECT_OBJECTS = 8
 _AC4_BIND_OAMD = 16
 _AC4_DIRECT_QMF = 4096
+_AC4_BIND_ZONES = 8192
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
@@ -40,13 +41,17 @@ class ObjectUpdate(C.Structure):
                 ("gain", F64), ("priority", F64), ("x", F64), ("y", F64), ("z", F64)]
 
 
+class Zone(C.Structure):
+    _fields_ = [("zone_mask", U32), ("elevation", U32), ("snap", U32)]
+
+
 class Block(C.Structure):
     _fields_ = BLOCK_FIELDS + [
         ("frame_rate_index", U32), ("sequence_counter", U32), ("independent", U32),
         ("lookahead_access_units", U32), ("input_dialnorm_dbfs", F64), ("drc_present", U32),
         ("dialogue_present", U32), ("emdf_payloads", U32), ("reserved_after_emdf", U32),
         ("channel_mode", U32), ("reserved_after_channel_mode", U32), ("object_update_count", U32),
-        ("object_updates", C.POINTER(ObjectUpdate))]
+        ("object_updates", C.POINTER(ObjectUpdate)), ("object_zones", C.POINTER(Zone))]
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,9 @@ class Ac4ObjectUpdate:
     x: float
     y: float
     z: float
+    zone_mask: int = 0
+    elevation: bool = True
+    snap: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,15 +113,20 @@ class Ac4Block:
         return self.channel_mode == _OBJECT_MODE_LFE_FIRST
 
 
+def _updates(block: Block):
+    zones = (block.written_size >= Block.object_zones.offset + Block.object_zones.size and block.object_zones)
+    for i in range(block.object_update_count):
+        u = block.object_updates[i]
+        z = zones[i] if zones else Zone(0, 1, 0)
+        yield Ac4ObjectUpdate(u.signal_index, u.sample_offset, u.ramp_samples, bool(u.active),
+                              u.gain, u.priority, u.x, u.y, u.z, z.zone_mask, bool(z.elevation), bool(z.snap))
+
+
 def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
     # ABI 1.61/1.62 have exactly one layout for each supported output width.
     mode = (block.channel_mode if block.written_size >= Block.channel_mode.offset + Block.channel_mode.size
             else _LEGACY_MODES[block.channels])
-    updates = ()
-    if oamd_bound:
-        updates = tuple(Ac4ObjectUpdate(u.signal_index, u.sample_offset, u.ramp_samples, bool(u.active),
-                                        u.gain, u.priority, u.x, u.y, u.z)
-                        for u in block.object_updates[:block.object_update_count])
+    updates = tuple(_updates(block)) if oamd_bound else ()
     return Ac4Block(block.epoch, block.access_unit, block.source_byte_offset, block.start_sample,
                     block.sample_rate, block.frames, block.channels, copy_pcm(block), block.source_bytes,
                     block.frame_rate_index, block.sequence_counter, bool(block.independent),
@@ -138,6 +151,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     as A-JOC, with or without separate OAMD (ABI 1.75).
     With ac4_oamd_precision (ABI 1.79), fine positions are applied
     automatically to bound OAMD coordinates, in the same room units.
+    With bound objects, set bind_zones=True (ABI 1.80) to receive
+    zone_mask, elevation and snap for each update. Without it, active
+    points must use the unrestricted speaker set and no snap.
     QMF processing can delay up to three AUs. Call finish() until
     ooa.END or use decode() to drain all remaining blocks.
     """
@@ -145,11 +161,11 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  multichannel: bool = False, seven_channels: bool = False,
                  direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
-                 qin_order: bool = False, direct_qmf: bool = False):
+                 qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
-                            ("qin_order", qin_order), ("direct_qmf", direct_qmf)):
+                            ("qin_order", qin_order), ("direct_qmf", direct_qmf), ("bind_zones", bind_zones)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
         if direct_qmf and not direct_objects:
@@ -188,5 +204,10 @@ class Ac4Reader(_PcmReader[Ac4Block]):
         elif multichannel:
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
-        super().__init__(library, "ac4", feature, config, Block,
-                         partial(_copy, oamd_bound=bind_oamd or ajoc not in (None, "core")))
+        bound = bind_oamd or ajoc not in (None, "core")
+        if bind_zones:
+            if not bound:
+                raise ValueError("bind_zones requires bound direct or A-JOC objects")
+            library.require("ac4_oamd_zones")
+            config.required_flags |= _AC4_BIND_ZONES
+        super().__init__(library, "ac4", feature, config, Block, partial(_copy, oamd_bound=bound))

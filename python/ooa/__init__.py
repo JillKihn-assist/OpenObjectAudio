@@ -45,7 +45,8 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "ac4_ajoc_wet", "mpegh_fd_kbd", "mpegh_fd_tns", "ac4_ajoc_rates", "mpegh_fd_separate",
             "mpegh_fd_bed", "mpegh_fd_objects", "ac4_ajoc_adaptive", "ac4_ajoc_adaptive_core",
             "mpegh_fd_spread", "ac4_direct_qmf", "mpegh_fd_hoa", "mpegh_fd_element_lengths",
-            "mpegh_fd_mae", "mpegh_fd_mae_position", "mpegh_fd_mae_downmix", "ac4_oamd_precision"]
+            "mpegh_fd_mae", "mpegh_fd_mae_position", "mpegh_fd_mae_downmix", "ac4_oamd_precision",
+            "ac4_oamd_zones"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -59,7 +60,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "ac4_ajoc_adaptive": 72, "ac4_ajoc_adaptive_core": 73, "mpegh_fd_spread": 74,
                  "ac4_direct_qmf": 75, "mpegh_fd_hoa": 76, "mpegh_fd_element_lengths": 76,
                  "mpegh_fd_mae": 77, "mpegh_fd_mae_position": 78, "mpegh_fd_mae_downmix": 78,
-                 "ac4_oamd_precision": 79}
+                 "ac4_oamd_precision": 79, "ac4_oamd_zones": 80}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -272,7 +273,8 @@ TABLE = [
     ("mpegh_create", (I32, P, P), 63), ("mpegh_destroy", (None, P), 63),
     ("mpegh_push", (I32, P, P, U32, P, P), 63), ("mpegh_finish", (I32, P, P), 63),
     ("mpegh_reset", (I32, P, U64), 63), ("mpegh_diagnostic", (I32, P, P), 63),
-    ("mpegh_interaction", (I32, P, P), 77), ("mpegh_select", (I32, P, P), 77)]
+    ("mpegh_interaction", (I32, P, P), 77), ("mpegh_select", (I32, P, P), 77),
+    ("ac4_point_gains", (I32, U32, P, P, P, U32), 80)]
 
 
 class Table(C.Structure):
@@ -893,12 +895,13 @@ class Library:
     def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                    multichannel: bool = False, seven_channels: bool = False,
                    direct_objects: bool = False, bind_oamd: bool = False,
-                   ajoc: str | None = None, qin_order: bool = False, direct_qmf: bool = False) -> Ac4Reader:
+                   ajoc: str | None = None, qin_order: bool = False, direct_qmf: bool = False,
+                   bind_zones: bool = False) -> Ac4Reader:
         """Read AC-4 channels or objects. A-JOC modes include static or adaptive Core and Full outputs."""
         from .ac4 import Ac4Reader
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
                          seven_channels=seven_channels, direct_objects=direct_objects, bind_oamd=bind_oamd,
-                         ajoc=ajoc, qin_order=qin_order, direct_qmf=direct_qmf)
+                         ajoc=ajoc, qin_order=qin_order, direct_qmf=direct_qmf, bind_zones=bind_zones)
 
     def mpegh_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                      raw_config: bytes | bytearray | memoryview | None = None,

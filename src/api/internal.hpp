@@ -105,6 +105,8 @@ ooa_slot slot_identity(const ooa::OamdSlot&);
 void inspect_source(ooa_frame&, const std::shared_ptr<const ooa::OamdFrame>&, const ooa::JocBindingOrigin&);
 void fill_info(ooa_frame_info&, const ooa::FrameInfo&);
 ooa_status OOA_CALL query_capability(const ooa_capability_query*, ooa_capability_info*) noexcept;
+ooa_status OOA_CALL ac4_point_gains(uint32_t, const ooa_ac4_object_update*, const ooa_ac4_zone*,
+                                     double*, uint32_t) noexcept;
 ooa_status OOA_CALL ac4_create(const ooa_ac4_config*, ooa_ac4_reader**) noexcept;
 void OOA_CALL ac4_destroy(ooa_ac4_reader*) noexcept;
 ooa_status OOA_CALL ac4_push(ooa_ac4_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_ac4_block*) noexcept;

@@ -3,13 +3,32 @@
 from __future__ import annotations
 
 from array import array
+from contextlib import nullcontext
+import ctypes as C
 from dataclasses import dataclass
 from itertools import chain, groupby
 from typing import Iterable, Iterator
 
-from .ac4 import Ac4Block
-from .render import RenderedBlock, Renderer
+from . import CapabilityError, Error, FEATURES, OK
+from .ac4 import Ac4Block, ObjectUpdate, Zone
+from .render import LAYOUTS, RenderedBlock, Renderer
 from .scene import AdmDirectSpeaker, Element, Endpoint, GainRamp, SceneFrame, Update
+
+
+def _zone_targets(library, layout: str, block: Ac4Block):
+    index, channels = LAYOUTS[layout]
+    gains = (C.c_double * channels)()
+    for u in block.object_updates:
+        if block.lfe_first and u.signal_index == 0:
+            continue
+        point = ObjectUpdate(u.signal_index, u.sample_offset, u.ramp_samples, u.active,
+                             u.gain, u.priority, u.x, u.y, u.z)
+        zone = Zone(u.zone_mask, u.elevation, u.snap)
+        status = library.call("ac4_point_gains", index, C.byref(point), C.byref(zone), gains, channels)
+        if status != OK:
+            raise Error("ac4_point_gains", status)
+        # Match the float32 unit sample used by the earlier scene path.
+        yield tuple(array("f", gains))
 
 
 def _point_targets(panner: Renderer, block: Ac4Block, origin: int) -> tuple[tuple[float, ...], ...]:
@@ -19,6 +38,8 @@ def _point_targets(panner: Renderer, block: Ac4Block, origin: int) -> tuple[tupl
     for u in block.object_updates:
         if block.lfe_first and u.signal_index == 0:
             continue
+        if u.active and (u.zone_mask or not u.elevation or u.snap):
+            raise CapabilityError("ac4_oamd_zones")
         # TS 103 190-2 §6.3.9.8.4: left to right, front to back, signed height.
         point = Endpoint((2 * u.x - 1, 1 - 2 * u.y, u.z), u.gain if u.active else 0.0)
         t = origin + len(motions)
@@ -46,6 +67,15 @@ class _Ramp:
         return tuple((1 - phase) * a + phase * b for a, b in zip(self.start, self.target))
 
 
+# The target bus already identifies each route. Systems D and J use
+# different nominal labels for the same upper roles. Prefer the matching
+# label so a physical angle never undergoes a second spatial interpolation.
+_UPPER_LABELS = {
+    "top_front_left": ("U+030", "U+045"), "top_front_right": ("U-030", "U-045"),
+    "top_rear_left": ("U+110", "U+135"), "top_rear_right": ("U-110", "U-135"),
+}
+
+
 def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: int) -> SceneFrame:
     at = block.start_sample + begin
     ids, planes, elements = [], [], []
@@ -62,11 +92,14 @@ def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: 
                 continue
             envelope = (GainRamp(ramp.begin, ramp.end, ramp.begin, ramp.end, first)
                         if first != last else None)
-            # LFE1 routes by label. ADM still requires a nominal position.
-            lfe = speaker.name == "lfe"
-            position = (0, -30, 1) if lfe else speaker.position
+            if speaker.name == "lfe":
+                position, labels = (0, -30, 1), ("LFE1",)
+            else:
+                position = speaker.position
+                layer = "U" if position[1] else "M"
+                labels = _UPPER_LABELS.get(speaker.name, (f"{layer}{position[0]:+04.0f}",))
             route = AdmDirectSpeaker(signal, *position, last, (None, None), (None, None),
-                                     (None, None), None, None, None, ("LFE1",) if lfe else (), gain_ramp=envelope)
+                                     (None, None), None, None, None, labels, gain_ramp=envelope)
             elements.append(Element(signal + ch*n, "adm_direct_speaker", (signal,), (), route))
     return SceneFrame(block.epoch, block.sample_rate, at, end - begin, (0, end - begin),
                       tuple(ids), tuple(planes), tuple(elements))
@@ -92,9 +125,10 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
     ramps: dict[int, _Ramp] = {}
     expected = first.start_sample
     origin = 0
-    with library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch,
-                          adm_cartesian="allocentric") as panner, \
-            library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch) as renderer:
+    zones = library._capability(FEATURES.index("ac4_oamd_zones")).supported
+    legacy = nullcontext() if zones else library.renderer(
+        layout, sample_rate=first.sample_rate, epoch=first.epoch, adm_cartesian="allocentric")
+    with legacy as panner, library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch) as renderer:
         for block in chain((first,), stream):
             if not block.oamd_bound or not block.object_count:
                 raise ValueError("AC-4 rendering requires object signals with bound OAMD")
@@ -105,9 +139,12 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
             if block.sequence_counter == 0:
                 ramps.clear()
             planes = tuple(array("f") for _ in renderer.speakers)
-            targets = _point_targets(panner, block, origin)
-            origin += len(targets)
-            points = iter(targets)
+            if panner is None:
+                points = _zone_targets(library, layout, block)
+            else:
+                targets = _point_targets(panner, block, origin)
+                origin += len(targets)
+                points = iter(targets)
 
             def append(begin, end):
                 part = renderer.process(_scene(block, renderer.speakers, ramps, begin, end))

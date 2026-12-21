@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 79u
+#define OOA_ABI_MINOR 80u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -245,7 +245,7 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_MPEGH_FD_SPREAD, OOA_CAP_AC4_DIRECT_QMF,
        OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS, OOA_CAP_MPEGH_FD_MAE,
        OOA_CAP_MPEGH_FD_MAE_POSITION, OOA_CAP_MPEGH_FD_MAE_DOWNMIX,
-       OOA_CAP_AC4_OAMD_PRECISION };
+       OOA_CAP_AC4_OAMD_PRECISION, OOA_CAP_AC4_OAMD_ZONES };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1735,7 +1735,11 @@ enum {
        Use only with DIRECT_OBJECTS, optionally with BIND_OAMD.
        Align direct signals to the A-JOC QMF clock at all frame rates.
        Allow 1 to 3 AUs of lookahead and drain until OOA_END. */
-    OOA_AC4_DIRECT_QMF = 4096u
+    OOA_AC4_DIRECT_QMF = 4096u,
+    /* ABI 1.80. Query OOA_CAP_AC4_OAMD_ZONES with zero flags.
+       Requires DIRECT_OBJECTS with BIND_OAMD, or an A-JOC object
+       output including ADAPTIVE_CORE. Supply a block through object_zones. */
+    OOA_AC4_BIND_ZONES = 8192u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -1752,7 +1756,14 @@ typedef struct {
     uint32_t signal_index, sample_offset, ramp_samples, active;
     double gain, priority, x, y, z;
 } ooa_ac4_object_update;
-/* The reader owns pcm and object_updates until its next push, finish,
+/* TS 103 190-2 tables 103 and 104. zone_mask codes 0..5 have the
+   names OOA_ZONE_ALL through OOA_ZONE_SURROUND_ONLY. The AC-4 speaker
+   assignments follow table A.29. elevation and snap are Boolean. */
+enum { OOA_AC4_ZONE_PROSCENIUM_ONLY = 6 };
+typedef struct {
+    uint32_t zone_mask, elevation, snap;
+} ooa_ac4_zone;
+/* The reader owns pcm, object_updates and object_zones until its next push, finish,
    reset or destroy. frames counts samples per channel. Interleaved channel order:
    1: C. 2: L,R. 5: L,R,C,Ls,Rs. 6: L,R,C,Ls,Rs,LFE.
    start_sample and access_unit count from zero after create/reset.
@@ -1782,6 +1793,9 @@ typedef struct {
        the next update, including in a block without new updates. */
     uint32_t reserved_after_channel_mode, object_update_count;
     const ooa_ac4_object_update* object_updates;
+    /* ABI 1.80. With BIND_ZONES one entry per update, in the same
+       order. NULL without opt-in or updates. Ignore for dedicated LFE. */
+    const ooa_ac4_zone* object_zones;
 } ooa_ac4_block;
 
 /* ABI 1.63. Optional MPEG-H LC frequency-domain stereo reader.
@@ -2640,6 +2654,12 @@ typedef struct {
        starts from group defaults. Errors preserve the current selection.
        Raw reset retains the selection. MHAS reset discards the scene. */
     ooa_status(OOA_CALL* mpegh_select)(ooa_mpegh_reader*, const ooa_mpegh_selection*);
+    /* ABI 1.80. OOA allocentric point target on a worker thread.
+       Requires AC4_OAMD_ZONES. Pass a named loudspeaker layout and
+       its exact channel count. Writes linear amplitude gains including
+       activity and object gain, before ramps. For full-band signals only. */
+    ooa_status(OOA_CALL* ac4_point_gains)(uint32_t layout, const ooa_ac4_object_update* point,
+                                          const ooa_ac4_zone* zone, double* gains, uint32_t channels);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

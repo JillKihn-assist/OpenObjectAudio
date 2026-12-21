@@ -89,6 +89,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_DIRECT_OBJECTS:
     case OOA_CAP_AC4_OAMD:
     case OOA_CAP_AC4_OAMD_PRECISION:
+    case OOA_CAP_AC4_OAMD_ZONES:
     case OOA_CAP_AC4_AJOC_CORE:
 #endif
 #ifdef OOA_HAVE_AC4_AJOC
@@ -186,7 +187,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_OAMD_PRECISION)
+        if (q.feature > OOA_CAP_AC4_OAMD_ZONES)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -342,7 +343,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          mpegh_reset,
                          mpegh_diagnostic,
                          mpegh_interaction,
-                         mpegh_select};
+                         mpegh_select,
+                         ac4_point_gains};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

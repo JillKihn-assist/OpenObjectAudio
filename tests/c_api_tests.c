@@ -111,6 +111,9 @@ static void test_prefix(void) {
                            offsetof(ooa_api_v1, mpegh_interaction) + sizeof(api.mpegh_interaction),
                            offsetof(ooa_api_v1, mpegh_select) + sizeof(api.mpegh_select),
 #endif
+#if OOA_ABI_MINOR >= 80
+                           offsetof(ooa_api_v1, ac4_point_gains) + sizeof(api.ac4_point_gains),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -140,6 +143,10 @@ static void test_prefix(void) {
                 CHECK(copied.mpegh_diagnostic == api.mpegh_diagnostic);
             if (ends[i] >= offsetof(ooa_api_v1, mpegh_select))
                 CHECK(copied.mpegh_interaction == api.mpegh_interaction);
+#endif
+#if OOA_ABI_MINOR >= 80
+            if (ends[i] >= offsetof(ooa_api_v1, ac4_point_gains))
+                CHECK(copied.mpegh_select == api.mpegh_select);
 #endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }

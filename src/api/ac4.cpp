@@ -2,10 +2,13 @@
 #include "internal.hpp"
 
 #include <bit>
+#include <cmath>
 
 #ifdef OOA_HAVE_AC4_ASF
 #include "../ac4/asf_decoder.hpp"
 #include "../ac4/pcm.hpp"
+#include "../renderers/allocentric.hpp"
+#include "../renderers/speaker_label.hpp"
 #include <utility>
 #endif
 
@@ -17,6 +20,7 @@ struct ooa_ac4_reader {
     std::vector<uint8_t> partial;
     std::vector<float> samples;
     std::vector<ooa_ac4_object_update> updates;
+    std::vector<ooa_ac4_zone> zones;
     struct Pending {
         ooa_ac4_block block;
         std::vector<ooa::ac4::ObjectUpdate> updates;
@@ -26,6 +30,13 @@ struct ooa_ac4_reader {
     int64_t position{};
     bool ended{};
 #endif
+
+    void configure(ooa_ac4_config c) noexcept {
+        config = c;
+#ifdef OOA_HAVE_AC4_ASF
+        decoder.set_bind_zones((c.required_flags & OOA_AC4_BIND_ZONES) != 0);
+#endif
+    }
 };
 
 namespace host {
@@ -39,6 +50,32 @@ constexpr uint32_t ajoc_flags = OOA_AC4_AJOC_CORE | ajoc_objects;
 
 #ifdef OOA_HAVE_AC4_ASF
 using namespace ooa;
+
+// TS 103 190-2 tables 104 and A.29. In stereo all seven codes
+// retain L/R. The OOA 9.1.6 extension uses system H's wide pair.
+bool eligible(uint32_t layout, SpeakerRole role, const ooa_ac4_zone& zone) {
+    using enum SpeakerRole;
+    if (role == lfe) return false;
+    if (layout == OOA_STEREO) return true;
+    const bool front_top = role == top_front_left || role == top_front_right;
+    const bool height = front_top || role == top_side_left || role == top_side_right ||
+                        role == top_rear_left || role == top_rear_right;
+    if (height && !zone.elevation) return false;
+    const bool back = role == surround_left || role == surround_right || role == rear_left || role == rear_right;
+    const bool side = role == side_left || role == side_right;
+    const bool screen = role == centre || role == front_left || role == front_right;
+    switch (zone.zone_mask) {
+    case OOA_ZONE_EXCLUDE_BACK: return !back;
+    case OOA_ZONE_EXCLUDE_SIDE: return !side;
+    case OOA_ZONE_CENTRE_AND_BACK: return back || role == centre;
+    case OOA_ZONE_SCREEN_ONLY: return screen;
+    case OOA_ZONE_SURROUND_ONLY: return side || back;
+    case OOA_AC4_ZONE_PROSCENIUM_ONLY:
+        return screen || role == wide_left || role == wide_right ||
+               (front_top && (layout == OOA_7_1_4 || layout == OOA_9_1_6));
+    default: return true;
+    }
+}
 
 ooa_status fail(ooa_ac4_reader& r, ooa_status status, uint32_t stage, const char* message,
                 const ooa_ac4_block* source = nullptr) {
@@ -90,6 +127,13 @@ ooa_status deliver(ooa_ac4_reader& r, ooa_ac4_block block,
                              u.gain, u.priority, u.x, u.y, u.z});
     block.object_update_count = static_cast<uint32_t>(r.updates.size());
     block.object_updates = r.updates.empty() ? nullptr : r.updates.data();
+    if (r.config.required_flags & OOA_AC4_BIND_ZONES) {
+        r.zones.clear();
+        r.zones.reserve(updates.size());
+        for (const auto& u : updates)
+            r.zones.push_back({u.zone_mask, u.elevation, u.snap});
+        block.object_zones = r.zones.empty() ? nullptr : r.zones.data();
+    }
     r.position += block.frames;
     return output(out, block);
 }
@@ -171,7 +215,9 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     const auto flags = reader->config.required_flags;
     auto minimum = OOA_END_FIELD(ooa_ac4_block, pcm);
-    if (flags & (OOA_AC4_BIND_OAMD | ajoc_objects))
+    if (flags & OOA_AC4_BIND_ZONES)
+        minimum = OOA_END_FIELD(ooa_ac4_block, object_zones);
+    else if (flags & (OOA_AC4_BIND_OAMD | ajoc_objects))
         minimum = OOA_END_FIELD(ooa_ac4_block, object_updates);
     else if (flags & (OOA_AC4_ASF_SEVEN_CHANNELS | OOA_AC4_DIRECT_OBJECTS | OOA_AC4_AJOC_CORE))
         minimum = OOA_END_FIELD(ooa_ac4_block, channel_mode);
@@ -206,17 +252,74 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
 }
 } // namespace
 
+ooa_status OOA_CALL ac4_point_gains(uint32_t layout, const ooa_ac4_object_update* p,
+                                     const ooa_ac4_zone* zone, double* gains, uint32_t channels) noexcept {
+    if (!p || !zone || !gains || layout == OOA_LAYOUT_CUSTOM || p->active > 1 ||
+        zone->zone_mask > OOA_AC4_ZONE_PROSCENIUM_ONLY || zone->elevation > 1 || zone->snap > 1 ||
+        !(p->x >= 0 && p->x <= 1 && p->y >= 0 && p->y <= 1 && p->z >= -1 && p->z <= 1) ||
+        !std::isfinite(p->gain) || p->gain < 0)
+        return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_AC4_ASF
+    return guarded([&]() -> ooa_status {
+        ooa_render_config config{};
+        config.layout = layout;
+        SpeakerLayout target;
+        if (const auto s = render_target(config, target); s != OOA_OK) return s;
+        if (target.size() != channels) return OOA_INVALID_ARGUMENT;
+        // Build the interpolation grid from eligible speakers. Masking
+        // after panning would lose a source sitting on a disabled speaker.
+        detail::AllocentricPanner panner;
+        const AdmCartesianState point{2 * p->x - 1, 1 - 2 * p->y, p->z};
+        const bool system_j = layout == OOA_7_1_4 || layout == OOA_9_1_6;
+        double nearest = std::numeric_limits<double>::infinity();
+        std::size_t selected = 0;
+        for (std::size_t i = 0; i < target.size(); ++i) {
+            const auto role = target[i].role;
+            if (!eligible(layout, role, *zone)) continue;
+            const auto position = panner.add(i, detail::speaker_label(role, system_j));
+            if (zone->snap) {
+                // OOA snap uses the closest actual output in the same
+                // Cartesian grid. Equal distances follow bus order.
+                const double dx = position.x - point.x, dy = position.y - point.y, dz = position.z - point.z;
+                const double d = dx * dx + dy * dy + dz * dz;
+                // Each axis spans at most two units. Allow for rounding
+                // the grid coordinates and summing three squared distances.
+                constexpr double tie = 32 * std::numeric_limits<double>::epsilon();
+                if (d + tie < nearest) {
+                    nearest = d;
+                    selected = i;
+                }
+            }
+        }
+        const auto output = std::span(gains, channels);
+        if (!p->active || zone->snap) {
+            std::ranges::fill(output, 0.0);
+            if (p->active) output[selected] = p->gain;
+        } else {
+            panner.gains(point, output);
+            for (auto& g : output) g *= p->gain;
+        }
+        return OOA_OK;
+    });
+#else
+    (void)channels;
+    return OOA_UNSUPPORTED;
+#endif
+}
+
 ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** out) noexcept {
     if (!out) return OOA_INVALID_ARGUMENT;
     *out = nullptr;
     ooa_ac4_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_ac4_config, input_mode)); s != OOA_OK) return s;
     const auto flags = c.required_flags;
-    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options))
+    if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options | OOA_AC4_BIND_ZONES))
         return OOA_UNSUPPORTED;
     if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_full)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_QIN_ORDER) && !(flags & OOA_AC4_AJOC_ADAPTIVE_CORE)) return OOA_INVALID_ARGUMENT;
-    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~ajoc_options))
+    if ((flags & OOA_AC4_BIND_ZONES) && !(flags & (OOA_AC4_BIND_OAMD | ajoc_objects)))
+        return OOA_INVALID_ARGUMENT;
+    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~(ajoc_options | OOA_AC4_BIND_ZONES)))
         return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags)) return OOA_INVALID_ARGUMENT;
     if ((flags & direct_options) && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;
@@ -227,7 +330,7 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
 #endif
     return guarded([&]() -> ooa_status {
         auto reader = std::make_unique<ooa_ac4_reader>();
-        reader->config = c;
+        reader->configure(c);
         *out = reader.release();
         return OOA_OK;
     });
@@ -255,7 +358,7 @@ ooa_status OOA_CALL ac4_reset(ooa_ac4_reader* reader, uint64_t epoch) noexcept {
     if (!reader) return OOA_INVALID_ARGUMENT;
     const auto config = reader->config;
     *reader = {};
-    reader->config = config;
+    reader->configure(config);
     reader->config.epoch = epoch;
     return OOA_OK;
 }

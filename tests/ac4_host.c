@@ -36,6 +36,13 @@ static const uint8_t stereo[] = {
 enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_second = second - 7 - 2 };
 enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
 
+static size_t block_minimum(void) {
+#if OOA_ABI_MINOR >= 80
+    if (api.abi_minor >= 80) return END_FIELD(ooa_ac4_block, object_zones);
+#endif
+    return END_FIELD(ooa_ac4_block, object_updates);
+}
+
 static ooa_ac4_reader* create(ooa_ac4_config config, ooa_status expected) {
     ooa_ac4_reader* reader = (ooa_ac4_reader*)1;
     CHECK(api.ac4_create(&config, &reader) == expected);
@@ -61,7 +68,7 @@ static void guard(const ooa_ac4_block* b, size_t capacity) {
 
 static void check_stereo(const ooa_ac4_block* b, unsigned au, int raw, float* samples) {
     CHECK(b->struct_size == sizeof(*b) && b->written_size >= END_FIELD(ooa_ac4_block, emdf_payloads));
-    CHECK(b->required_size >= sizeof(*b) && b->epoch == (raw ? 0 : epoch));
+    CHECK(b->required_size >= block_minimum() && b->epoch == (raw ? 0 : epoch));
     CHECK(b->access_unit == au && b->start_sample == (au ? 1602 : 0));
     CHECK(b->source_byte_offset == (au ? (raw ? raw_first : first) : 0));
     CHECK(b->source_bytes == (raw ? (au ? raw_second : raw_first) : (au ? second : first)));
@@ -191,7 +198,7 @@ static void immediate(ooa_ac4_reader* reader) {
     memset(&b, 0xa5, sizeof(b));
     b.struct_size = through_pcm;
     push(reader, mono[0], sizeof(mono[0]), &b, OOA_OK, sizeof(mono[0]));
-    CHECK(b.written_size == through_pcm && b.required_size >= sizeof(b));
+    CHECK(b.written_size == through_pcm && b.required_size >= block_minimum());
     guard(&b, through_pcm);
     CHECK(b.epoch == epoch + 2 && !b.access_unit && !b.start_sample && !b.source_byte_offset);
     CHECK(b.sample_rate == 44100 && b.frames == 2048 && b.channels == 1);
@@ -414,6 +421,10 @@ static void direct_clock(ooa_ac4_config config) {
             CHECK(b.channel_mode == OOA_AC4_OBJECT_SIGNALS && b.channels == 2 && b.pcm);
             if (bind) CHECK(b.object_update_count == 2 && b.object_updates);
             else if (b.struct_size == sizeof(b)) CHECK(!b.object_update_count && !b.object_updates);
+#if OOA_ABI_MINOR >= 80
+            if (api.abi_minor >= 80 && b.struct_size == sizeof(b))
+                CHECK(b.written_size >= END_FIELD(ooa_ac4_block, object_zones) && !b.object_zones);
+#endif
             for (unsigned ch = 0; ch < 2; ++ch) {
                 CHECK(fabs(b.pcm[2 * offset + ch] - expected[au][ch]) < 5e-9);
                 if (!bind) continue;
@@ -784,11 +795,207 @@ static void ajoc_adaptive(ooa_ac4_config config, unsigned enabled, uint32_t feat
 }
 #endif
 
+#if OOA_ABI_MINOR >= 80
+_Static_assert(OOA_CAP_AC4_OAMD_ZONES == 46 && OOA_AC4_BIND_ZONES == 8192u,
+               "ABI 1.80 OAMD zone identifiers");
+
+/* Table 103 flags 111 with mask 5 place the front-left point on Ls.
+   Flags 001 with mask 4 restrict the rear-centre point to the screen. */
+static void zone_point(const ooa_ac4_block* b, unsigned signal, unsigned offset, unsigned mask) {
+    CHECK(b->object_updates && b->object_zones && signal < b->object_update_count);
+    const ooa_ac4_object_update* u = b->object_updates + signal;
+    const ooa_ac4_zone* z = b->object_zones + signal;
+    const unsigned surround = mask == OOA_ZONE_SURROUND_ONLY;
+    CHECK(u->signal_index == signal && u->active && u->gain == 1 && u->sample_offset == offset);
+    CHECK(u->x == (surround ? 0 : .5) && u->y == (surround ? 0 : 1) && u->z == 1);
+    CHECK(z->zone_mask == mask && z->elevation == !surround && z->snap == surround);
+    double gains[6] = {-1, -1, -1, -1, -1, -1};
+    CHECK(api.ac4_point_gains(OOA_5_1, u, z, gains, 6) == OOA_OK);
+    for (unsigned i = 0; i < 6; ++i) CHECK(gains[i] == (i == (surround ? 4u : 2u)));
+}
+
+static void direct_zones(ooa_ac4_config config) {
+    /* ac4_objects_cli.frame(2, seq, index=3). AU 0 has two points at 7,
+       then a zone reset and a reuse at 39. AU 1 has zero updates. */
+    static const uint8_t head[] = {
+        0xac, 0x40, 0x00, 0x2a, 0x80, 0x04, 0xf3, 0x10, 0x00, 0x01, 0x2b, 0x4a, 0x33,
+        0x00, 0x60, 0x34, 0x06, 0x00, 0x60, 0x04, 0x00, 0x73, 0xa0, 0x10, 0x44, 0x00,
+        0x3e, 0xf6, 0x55, 0x2f, 0xfd, 0xf1, 0x93, 0x00, 0x00, 0x10, 0x30, 0x61, 0x03,
+        0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20
+    };
+    static const uint8_t tail[] = {
+        0xac, 0x40, 0x00, 0x1f, 0x80, 0x14, 0xd3, 0x10, 0x00, 0x00, 0x2a, 0x4a, 0x13,
+        0x00, 0x60, 0x08, 0x06, 0x00, 0x60, 0x04, 0x00, 0x73, 0x80, 0x00, 0x10, 0x30,
+        0x61, 0x03, 0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20
+    };
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    push(reader, head, sizeof(head), &b, OOA_UNSUPPORTED, 0);
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == OOA_UNSUPPORTED && d.stage == OOA_STAGE_OAMD);
+    api.ac4_destroy(reader);
+
+    config.required_flags |= OOA_AC4_BIND_ZONES;
+    reader = create(config, OOA_OK);
+    uint8_t reserved[sizeof(head)];
+    memcpy(reserved, head, sizeof(head));
+    reserved[5] |= 0x10; /* Sequence 1. */
+    reserved[27] |= 8;   /* First mask 101 -> 111. */
+    push(reader, head, sizeof(head), &b, OOA_NEED_INPUT, sizeof(head));
+    push(reader, reserved, sizeof(reserved), &b, OOA_UNSUPPORTED, 0);
+    CHECK(api.ac4_finish(reader, &b) == OOA_UNSUPPORTED);
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == OOA_UNSUPPORTED && d.stage == OOA_STAGE_OAMD);
+    CHECK(d.epoch == epoch && d.au_known && d.access_unit == 1 && d.byte_known && d.source_byte_offset == sizeof(head));
+    CHECK(api.ac4_reset(reader, epoch + 1) == OOA_OK);
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == OOA_OK);
+
+    const uint32_t minimum = END_FIELD(ooa_ac4_block, object_zones);
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_ac4_block, object_updates);
+    push(reader, head, sizeof(head), &b, OOA_ABI_MISMATCH, 0);
+    guard(&b, END_FIELD(ooa_ac4_block, object_updates));
+    b.struct_size = minimum;
+    push(reader, head, sizeof(head), &b, OOA_NEED_INPUT, sizeof(head));
+    b.struct_size = minimum - 1;
+    push(reader, tail, sizeof(tail), &b, OOA_ABI_MISMATCH, 0);
+    guard(&b, minimum - 1);
+    b.struct_size = minimum;
+    push(reader, tail, sizeof(tail), &b, OOA_OK, sizeof(tail));
+    CHECK(b.written_size == minimum && b.epoch == epoch + 1 && !b.access_unit && !b.start_sample);
+    CHECK(b.channels == 2 && b.frames == 1601 && b.pcm && b.object_update_count == 4);
+    zone_point(&b, 0, 7, OOA_ZONE_SURROUND_ONLY);
+    zone_point(&b, 1, 7, OOA_ZONE_SCREEN_ONLY);
+    CHECK(b.object_updates[2].signal_index == 0 && b.object_updates[2].sample_offset == 39);
+    CHECK(b.object_updates[3].signal_index == 1 && b.object_updates[3].sample_offset == 39);
+    CHECK(b.object_zones[3].zone_mask == OOA_ZONE_SCREEN_ONLY && !b.object_zones[3].snap);
+    ooa_ac4_zone reset = b.object_zones[2];
+    CHECK(reset.zone_mask == OOA_ZONE_ALL && reset.elevation && !reset.snap);
+    double gains[8];
+    CHECK(api.ac4_point_gains(OOA_5_1_2_TOP_FRONT, b.object_updates + 2, &reset, gains, 8) == OOA_OK);
+    CHECK(gains[6] == 1 && gains[0] == 0);
+    reset.elevation = 0;
+    CHECK(api.ac4_point_gains(OOA_5_1_2_TOP_FRONT, b.object_updates + 2, &reset, gains, 8) == OOA_OK);
+    CHECK(gains[6] == 0 && gains[0] == 1);
+    /* Direct IMDCT and FIR at sample 1500, using X[1]=8 and X[2]=-/+4. */
+    CHECK(fabs(b.pcm[3000] - 0.003855030371) < 5e-9 && fabs(b.pcm[3001] - 0.005342461343) < 5e-9);
+    CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+    CHECK(b.access_unit == 1 && b.start_sample == 1601 && b.source_byte_offset == sizeof(head));
+    CHECK(b.frames == 1602 && !b.object_update_count && !b.object_updates && !b.object_zones);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+}
+
+static void ajoc_zones(ooa_ac4_config config, unsigned enabled) {
+    /* ac4_ajoc_cli.frame(3, 0, objects=1) and fixtures/ac4_adaptive.packet(1, True, 0).
+       With LFE, only the downmix uses the screen point at 7. The upmix
+       carries both points at 53. Each clock includes the LFE update. */
+    static const uint8_t fixed[] = {
+        0xac, 0x40, 0x00, 0x32, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x52, 0xe0, 0x4a,
+        0x80, 0x18, 0x23, 0x60, 0x04, 0x00, 0x00, 0x3e, 0x01, 0x06, 0x10, 0x81, 0xce,
+        0x01, 0x0a, 0xad, 0x8c, 0x26, 0x10, 0xb2, 0xe8, 0x10, 0xd0, 0xd0, 0x42, 0x10,
+        0xdc, 0xc8, 0x14, 0x00, 0x7e, 0x1f, 0x39, 0xc8, 0x0a, 0x00, 0x1f, 0x7b, 0x00,
+        0x00, 0x20
+    };
+    static const uint8_t adaptive[] = {
+        0xac, 0x40, 0x00, 0x32, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x53, 0x07, 0x06,
+        0x54, 0x00, 0xc1, 0x10, 0x64, 0x04, 0x00, 0x00, 0x3c, 0x08, 0x81, 0xef, 0x04,
+        0x21, 0x0b, 0xae, 0x0e, 0x72, 0x02, 0x97, 0xfe, 0xf8, 0xc8, 0x34, 0x00, 0x7f,
+        0xff, 0xeb, 0x31, 0x3d, 0x48, 0x32, 0x40, 0x03, 0xef, 0x65, 0xff, 0xbe, 0x32,
+        0x00, 0x20
+    };
+    const uint32_t modes[] = {OOA_AC4_AJOC_OBJECTS, OOA_AC4_AJOC_WET, OOA_AC4_AJOC_ADAPTIVE,
+                              OOA_AC4_AJOC_ADAPTIVE_CORE};
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
+        const int core = modes[i] == OOA_AC4_AJOC_ADAPTIVE_CORE;
+        const int lfe = core || modes[i] == OOA_AC4_AJOC_ADAPTIVE;
+        const unsigned size = lfe ? sizeof(adaptive) : sizeof(fixed);
+        config.required_flags = modes[i] | OOA_AC4_BIND_ZONES;
+        ooa_ac4_reader* reader = create(config, enabled ? OOA_OK : OOA_UNSUPPORTED);
+        if (!enabled) continue;
+        ooa_ac4_block b = {.struct_size = sizeof(b)};
+        push(reader, lfe ? adaptive : fixed, size, &b, OOA_NEED_INPUT, size);
+        b.struct_size = END_FIELD(ooa_ac4_block, object_zones) - 1;
+        CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+        b.struct_size = sizeof(b);
+        CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+        CHECK(b.channel_mode == (lfe ? OOA_AC4_OBJECT_SIGNALS_LFE_FIRST : OOA_AC4_OBJECT_SIGNALS));
+        CHECK(b.object_update_count == b.channels);
+        if (core) {
+            CHECK(b.channels == 2);
+            zone_point(&b, 1, 7, OOA_ZONE_SCREEN_ONLY);
+        } else if (lfe) {
+            CHECK(b.channels == 3);
+            zone_point(&b, 1, 53, OOA_ZONE_SURROUND_ONLY);
+            zone_point(&b, 2, 53, OOA_ZONE_SCREEN_ONLY);
+        } else {
+            CHECK(b.channels == 1);
+            zone_point(&b, 0, 7, OOA_ZONE_SURROUND_ONLY);
+        }
+        CHECK(api.ac4_finish(reader, &b) == OOA_END);
+        api.ac4_destroy(reader);
+    }
+}
+
+static void zone_modes(ooa_ac4_config config, unsigned asf, unsigned objects) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_OAMD_ZONES};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | OOA_AC4_BIND_ZONES;
+    if (api.abi_minor < 80) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.written_size >= END_FIELD(ooa_api_v1, ac4_point_gains) && api.ac4_point_gains);
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == asf);
+    q.required_flags = OOA_AC4_BIND_ZONES;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!asf) create(config, OOA_UNSUPPORTED);
+    const uint32_t invalid[] = {0, OOA_AC4_DIRECT_OBJECTS, OOA_AC4_BIND_OAMD, OOA_AC4_AJOC_CORE};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        config.required_flags = invalid[i] | OOA_AC4_BIND_ZONES;
+        create(config, OOA_INVALID_ARGUMENT);
+    }
+    ajoc_zones(config, objects);
+    ooa_ac4_object_update u = {.active = 1, .gain = .25, .x = .5};
+    ooa_ac4_zone z = {.zone_mask = OOA_ZONE_SURROUND_ONLY, .elevation = 1};
+    double gains[7];
+    CHECK(api.ac4_point_gains(OOA_5_1, &u, &z, gains, 6) == (asf ? OOA_OK : OOA_UNSUPPORTED));
+    if (!asf) return;
+    /* All nine named layouts are available even in an ASF-only SDK. */
+    const unsigned widths[] = {2, 6, 8, 8, 10, 8, 10, 12, 16};
+    for (unsigned i = 0; i < sizeof(widths) / sizeof(*widths); ++i) {
+        double bus[16], power = 0;
+        CHECK(api.ac4_point_gains(OOA_STEREO + i, &u, &z, bus, widths[i]) == OOA_OK);
+        for (unsigned c = 0; c < widths[i]; ++c) power += bus[c] * bus[c];
+        CHECK(fabs(power - .0625) < 1e-14);
+        if (widths[i] > 2) CHECK(bus[3] == 0);
+    }
+    /* Halfway between Ls and Rs, snap breaks the tie in output order. */
+    CHECK(fabs(gains[4] - .25 / sqrt(2.)) < 1e-14 && fabs(gains[5] - gains[4]) < 1e-14);
+    z.snap = 1;
+    CHECK(api.ac4_point_gains(OOA_5_1, &u, &z, gains, 6) == OOA_OK);
+    CHECK(gains[4] == .25 && gains[5] == 0);
+    u.active = 0;
+    CHECK(api.ac4_point_gains(OOA_5_1, &u, &z, gains, 6) == OOA_OK);
+    for (unsigned i = 0; i < 6; ++i) CHECK(gains[i] == 0);
+    CHECK(api.ac4_point_gains(OOA_5_1, &u, &z, gains, 5) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_point_gains(OOA_5_1, &u, &z, gains, 7) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_point_gains(OOA_5_1, &u, NULL, gains, 6) == OOA_INVALID_ARGUMENT);
+    z.zone_mask = 7;
+    CHECK(api.ac4_point_gains(OOA_5_1, &u, &z, gains, 6) == OOA_INVALID_ARGUMENT);
+    direct_zones(config);
+}
+#endif
+
 static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_OBJECTS};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported <= enabled);
     const unsigned objects = info.supported;
+#if OOA_ABI_MINOR >= 80
+    zone_modes(config, enabled, objects);
+#endif
 #if OOA_ABI_MINOR >= 75
     direct_qmf(config, enabled, objects);
 #endif
