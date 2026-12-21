@@ -18,7 +18,9 @@
 int main(int argc, char** argv) {
     namespace ac4 = iclforge::ac4;
     using namespace std::string_view_literals;
-    if (argc != 2 || (argv[1] != "core"sv && argv[1] != "full"sv)) return 1;
+    if ((argc != 2 && argc != 3) || (argv[1] != "core"sv && argv[1] != "full"sv)) return 1;
+    if (argc == 3 && argv[2] != "2"sv && argv[2] != "4"sv) return 1;
+    const unsigned fraction = argc == 2 ? 1 : argv[2][0] - '0';
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
 #endif
@@ -27,15 +29,20 @@ int main(int argc, char** argv) {
     ac4::Decoder decoder(config);
     std::cerr << std::setprecision(17);
     std::size_t start = 0;
+    unsigned phase = 0;
     for (;;) {
         unsigned char h[4];
         const auto n = std::fread(h, 1, sizeof(h), stdin);
-        if (!n) return std::ferror(stdin) || std::fflush(stdout) || !std::cerr;
+        if (!n) return phase || std::ferror(stdin) || std::fflush(stdout) || !std::cerr;
         if (n != 4 || h[0] != 0xac || h[1] != 0x40) return 1;
         std::vector<std::byte> raw(h[2] * 256u + h[3]);
         if (std::fread(raw.data(), 1, raw.size(), stdin) != raw.size()) return 1;
         const auto result = decoder.decode(raw);
-        if (!result || !*result || (**result).concealed) {
+        // Only the external decoder sees the raw input. Check its delivery
+        // cadence without passing any clock or fragment hints to decode().
+        phase = (phase + 1) % fraction;
+        if (phase && result && !*result) continue;
+        if (phase || !result || !*result || (**result).concealed) {
             std::cerr << decoder.refusal_reason() << '\n';
             return 1;
         }
