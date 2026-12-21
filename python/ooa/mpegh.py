@@ -388,6 +388,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     components. With mpegh_fd_hoa_vectors (ABI 1.87) it accepts NbitsQ=5
     vectors and configurations without fixed ambient channels.
     The optional mpegh_fd_hoa_huffman capability (ABI 1.89) adds NbitsQ=6..15.
+    With mpegh_fd_hoa_codebook (ABI 1.90) it accepts supported NbitsQ=4
+    dictionaries. Dictionary 0 also needs mpegh_fd_hoa_directions.
     With mae=True, the bed or objects stream must carry
     a complete scene before the first AU.
     The initial selection uses the lowest preset ID, or the group defaults

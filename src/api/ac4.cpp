@@ -25,6 +25,7 @@ struct ooa_ac4_reader {
     std::vector<ooa_ac4_object_update> updates;
     std::vector<ooa_ac4_zone> zones;
     std::vector<double> divergence;
+    std::vector<ooa_ac4_width> widths;
     struct Pending {
         ooa_ac4_block block;
         std::vector<ooa::ac4::ObjectUpdate> updates;
@@ -42,6 +43,7 @@ struct ooa_ac4_reader {
         decoder.set_allow_hfr((c.required_flags & OOA_AC4_HFR) != 0);
         decoder.set_bind_zones((c.required_flags & OOA_AC4_BIND_ZONES) != 0);
         decoder.set_bind_divergence((c.required_flags & OOA_AC4_BIND_DIVERGENCE) != 0);
+        decoder.set_bind_width((c.required_flags & OOA_AC4_BIND_WIDTH) != 0);
 #endif
     }
 };
@@ -57,6 +59,7 @@ struct ooa_ac4_playback {
         std::vector<ooa_ac4_object_update> updates;
         std::vector<ooa_ac4_zone> zones;
         std::vector<double> divergence;
+        std::vector<ooa_ac4_width> widths;
     };
     struct Program {
         std::unique_ptr<ooa_ac4_reader> reader;
@@ -65,7 +68,7 @@ struct ooa_ac4_playback {
 
         void save(ooa_ac4_block block) {
             ready.push_back({block, std::move(reader->samples), std::move(reader->updates),
-                             std::move(reader->zones), std::move(reader->divergence)});
+                             std::move(reader->zones), std::move(reader->divergence), std::move(reader->widths)});
         }
     };
     std::vector<Program> programs;
@@ -82,7 +85,7 @@ constexpr uint32_t selector_flags = OOA_AC4_PRESENTATION_INDEX | OOA_AC4_PRESENT
 constexpr uint32_t width_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
 constexpr uint32_t channel_flags = width_flags | OOA_AC4_GROUPED_CHANNELS;
 constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF;
-constexpr uint32_t spatial_options = OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE;
+constexpr uint32_t spatial_options = OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE | OOA_AC4_BIND_WIDTH;
 constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
 constexpr uint32_t ajoc_objects = ajoc_full | OOA_AC4_AJOC_ADAPTIVE_CORE;
 constexpr uint32_t ajoc_options = OOA_AC4_AJOC_RATES | OOA_AC4_AJOC_QIN_ORDER;
@@ -179,6 +182,12 @@ ooa_status deliver(ooa_ac4_reader& r, ooa_ac4_block block,
         r.divergence.reserve(updates.size());
         for (const auto& u : updates) r.divergence.push_back(u.divergence);
         block.object_divergence = r.divergence.empty() ? nullptr : r.divergence.data();
+    }
+    if (r.config.required_flags & OOA_AC4_BIND_WIDTH) {
+        r.widths.clear();
+        r.widths.reserve(updates.size());
+        for (const auto& u : updates) r.widths.push_back({u.width[0], u.width[1], u.width[2]});
+        block.object_widths = r.widths.empty() ? nullptr : r.widths.data();
     }
     r.position += block.frames;
     return output(out, block);
@@ -296,7 +305,9 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     const auto flags = reader->config.required_flags;
     auto minimum = OOA_END_FIELD(ooa_ac4_block, pcm);
-    if (flags & selector_flags)
+    if (flags & OOA_AC4_BIND_WIDTH)
+        minimum = OOA_END_FIELD(ooa_ac4_block, object_widths);
+    else if (flags & selector_flags)
         minimum = OOA_END_FIELD(ooa_ac4_block, presentation_id_present);
     else if (flags & OOA_AC4_HFR)
         minimum = OOA_END_FIELD(ooa_ac4_block, audio_frame_rate_index);
@@ -342,13 +353,15 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
 }
 } // namespace
 
-ooa_status OOA_CALL ac4_divergence_gains(uint32_t layout, const ooa_ac4_object_update* p,
-                                         const ooa_ac4_zone* zone, double divergence,
-                                         double* gains, uint32_t channels) noexcept {
-    if (!p || !zone || !gains || layout == OOA_LAYOUT_CUSTOM || p->active > 1 ||
+ooa_status OOA_CALL ac4_width_gains(uint32_t layout, const ooa_ac4_object_update* p,
+                                    const ooa_ac4_zone* zone, double divergence,
+                                    const ooa_ac4_width* width, double* gains, uint32_t channels) noexcept {
+    const auto unit = [](double x) { return x >= 0 && x <= 1; };
+    if (!width || !unit(width->x) || !unit(width->y) || !unit(width->z) ||
+        !p || !zone || !gains || layout == OOA_LAYOUT_CUSTOM || p->active > 1 ||
         zone->zone_mask > OOA_AC4_ZONE_PROSCENIUM_ONLY || zone->elevation > 1 || zone->snap > 1 ||
-        !(p->x >= 0 && p->x <= 1 && p->y >= 0 && p->y <= 1 && p->z >= -1 && p->z <= 1) ||
-        !std::isfinite(p->gain) || p->gain < 0 || !(divergence >= 0 && divergence <= 1))
+        !unit(p->x) || !unit(p->y) || !(p->z >= -1 && p->z <= 1) ||
+        !std::isfinite(p->gain) || p->gain < 0 || !unit(divergence))
         return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_AC4_ASF
     return guarded([&]() -> ooa_status {
@@ -360,7 +373,8 @@ ooa_status OOA_CALL ac4_divergence_gains(uint32_t layout, const ooa_ac4_object_u
         // Build the interpolation grid from eligible speakers. Masking
         // after panning would lose a source sitting on a disabled speaker.
         detail::AllocentricPanner panner;
-        const AdmCartesianState point{2 * p->x - 1, 1 - 2 * p->y, p->z};
+        // AC-4 transmits X, Y, Z. ADM names the axes width, depth, height.
+        AdmCartesianState point{2 * p->x - 1, 1 - 2 * p->y, p->z, 1, {width->x, width->z, width->y}};
         const bool system_j = layout == OOA_7_1_4 || layout == OOA_9_1_6;
         double nearest = std::numeric_limits<double>::infinity();
         std::size_t selected = 0;
@@ -395,8 +409,11 @@ ooa_status OOA_CALL ac4_divergence_gains(uint32_t layout, const ooa_ac4_object_u
         if (dx > 0) {
             std::array<double, 16> right; // Up to 9.1.6.
             if (channels > right.size()) return OOA_UNSUPPORTED;
-            panner.gains({point.x - dx, point.y, point.z}, output);
-            panner.gains({point.x + dx, point.y, point.z}, std::span(right).first(channels));
+            auto left = point;
+            left.x -= dx;
+            point.x += dx;
+            panner.gains(left, output);
+            panner.gains(point, std::span(right).first(channels));
             double power = 0;
             for (std::size_t i = 0; i < output.size(); ++i) {
                 output[i] += right[i];
@@ -414,6 +431,13 @@ ooa_status OOA_CALL ac4_divergence_gains(uint32_t layout, const ooa_ac4_object_u
     (void)channels;
     return OOA_UNSUPPORTED;
 #endif
+}
+
+ooa_status OOA_CALL ac4_divergence_gains(uint32_t layout, const ooa_ac4_object_update* p,
+                                         const ooa_ac4_zone* zone, double divergence,
+                                         double* gains, uint32_t channels) noexcept {
+    constexpr ooa_ac4_width point{};
+    return ac4_width_gains(layout, p, zone, divergence, &point, gains, channels);
 }
 
 ooa_status OOA_CALL ac4_point_gains(uint32_t layout, const ooa_ac4_object_update* p,
@@ -437,6 +461,7 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
         return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_full)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_QIN_ORDER) && !(flags & OOA_AC4_AJOC_ADAPTIVE_CORE)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_BIND_WIDTH) && !(flags & OOA_AC4_BIND_DIVERGENCE)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_DIVERGENCE) && !(flags & OOA_AC4_BIND_ZONES)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_ZONES) && !(flags & (OOA_AC4_BIND_OAMD | ajoc_objects)))
         return OOA_INVALID_ARGUMENT;

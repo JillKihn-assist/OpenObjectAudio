@@ -49,7 +49,8 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "ac4_oamd_zones", "mpegh_fd_hoa_higher", "ac4_oamd_divergence",
             "mpegh_fd_prediction", "ac4_ajoc_group_timing", "mpegh_fd_hoa_directions", "ac4_hfr",
             "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors",
-            "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman"]
+            "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman",
+            "ac4_oamd_width", "mpegh_fd_hoa_codebook"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -68,7 +69,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd_prediction": 83, "ac4_ajoc_group_timing": 83, "mpegh_fd_hoa_directions": 83,
                  "ac4_hfr": 84, "ac4_presentation": 85, "ac4_playback": 86, "mpegh_fd_hoa_variable": 86,
                  "mpegh_fd_hoa_vectors": 87, "ac4_grouped_channels": 88, "ac4_embedded": 89,
-                 "mpegh_fd_hoa_huffman": 89}
+                 "mpegh_fd_hoa_huffman": 89, "ac4_oamd_width": 90, "mpegh_fd_hoa_codebook": 90}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -288,7 +289,8 @@ TABLE = [
     ("ac4_playback_create", (I32, Array, P), 86), ("ac4_playback_destroy", (None, P), 86),
     ("ac4_playback_push", (I32, P, P, U32, P, P), 86), ("ac4_playback_finish", (I32, P, P), 86),
     ("ac4_playback_reset", (I32, P, U64), 86), ("ac4_playback_diagnostic", (I32, P, P), 86),
-    ("ac4_playback_select", (I32, P, U32), 86)]
+    ("ac4_playback_select", (I32, P, U32), 86),
+    ("ac4_width_gains", (I32, U32, P, P, F64, P, P, U32), 90)]
 
 
 class Table(C.Structure):
@@ -915,7 +917,8 @@ class Library:
                    multichannel: bool = False, seven_channels: bool = False, grouped_channels: bool = False,
                    direct_objects: bool = False, bind_oamd: bool = False,
                    ajoc: str | None = None, qin_order: bool = False, direct_qmf: bool = False,
-                   bind_zones: bool = False, bind_divergence: bool = False, hfr: bool = False,
+                   bind_zones: bool = False, bind_divergence: bool = False, bind_width: bool = False,
+                   hfr: bool = False,
                    presentation_index: int | None = None, presentation_id: int | None = None) -> Ac4Reader:
         """Read AC-4 channels or objects. A-JOC modes include static or adaptive Core and Full outputs.
         With ac4_ajoc_group_timing (ABI 1.83), object updates follow the group OAMD
@@ -929,7 +932,8 @@ class Library:
                          seven_channels=seven_channels, grouped_channels=grouped_channels,
                          direct_objects=direct_objects, bind_oamd=bind_oamd,
                          ajoc=ajoc, qin_order=qin_order, direct_qmf=direct_qmf, bind_zones=bind_zones,
-                         bind_divergence=bind_divergence, hfr=hfr, presentation_index=presentation_index,
+                         bind_divergence=bind_divergence, bind_width=bind_width, hfr=hfr,
+                         presentation_index=presentation_index,
                          presentation_id=presentation_id)
 
     def ac4_playback(self, configs: Mapping[int, Mapping[str, object]], *,
@@ -952,6 +956,7 @@ class Library:
         is available (ABI 1.83), and direct scalar vectors and layouts
         without fixed slots with mpegh_fd_hoa_vectors (ABI 1.87).
         With mpegh_fd_hoa_huffman (ABI 1.89) it also accepts NbitsQ=6..15.
+        With mpegh_fd_hoa_codebook (ABI 1.90) it accepts supported NbitsQ=4 codebooks.
         Add mae=True to bed or objects mode for interactive groups, switches
         and presets (ABI 1.77). With MAE,
         positions=True enables object offsets and downmix_id selects the preset

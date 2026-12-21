@@ -37,6 +37,9 @@ enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_s
 enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
 
 static size_t block_minimum(void) {
+#if OOA_ABI_MINOR >= 90
+    if (api.abi_minor >= 90) return END_FIELD(ooa_ac4_block, object_widths);
+#endif
 #if OOA_ABI_MINOR >= 85
     if (api.abi_minor >= 85) return END_FIELD(ooa_ac4_block, presentation_id_present);
 #endif
@@ -90,6 +93,9 @@ static void check_stereo(const ooa_ac4_block* b, unsigned au, int raw, float* sa
 #if OOA_ABI_MINOR >= 85
     if (api.abi_minor >= 85)
         CHECK(b->presentation_index == 0 && b->presentation_count == 1 && !b->presentation_id_present);
+#endif
+#if OOA_ABI_MINOR >= 90
+    if (api.abi_minor >= 90) CHECK(!b->object_widths);
 #endif
     CHECK(b->lookahead_access_units == 1 && b->input_dialnorm_dbfs == (au ? -24.25 : -23));
     CHECK(b->drc_present == !au && b->dialogue_present == !au && b->emdf_payloads == au);
@@ -1585,6 +1591,110 @@ static void embedded_presentations(ooa_ac4_config config, unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 90
+static void object_widths(ooa_ac4_config config, unsigned enabled) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_OAMD_WIDTH};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const uint32_t direct = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | OOA_AC4_BIND_ZONES;
+    config.required_flags = direct | OOA_AC4_BIND_DIVERGENCE | OOA_AC4_BIND_WIDTH;
+    if (api.abi_minor < 90) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.written_size >= END_FIELD(ooa_api_v1, ac4_width_gains) && api.ac4_width_gains);
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags = OOA_AC4_BIND_WIDTH;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    ooa_ac4_object_update point = {.active = 1, .gain = 1, .x = .5};
+    ooa_ac4_zone zone = {.elevation = 1, .snap = 1};
+    const ooa_ac4_width full = {1, 1, 1};
+    double gains[10];
+    CHECK(api.ac4_width_gains(OOA_5_1_4, &point, &zone, 1, &full, gains, 10) ==
+          (enabled ? OOA_OK : OOA_UNSUPPORTED));
+    if (!enabled) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    /* Snap on the centre speaker wins over both spatial controls. */
+    for (unsigned ch = 0; ch < 10; ++ch) CHECK(gains[ch] == (ch == 2));
+    const ooa_ac4_width invalid[] = {{-.01, 0, 0}, {0, 1.01, 0}, {0, 0, NAN}};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
+        CHECK(api.ac4_width_gains(OOA_5_1_4, &point, &zone, 0, &invalid[i], gains, 10) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_width_gains(OOA_5_1_4, &point, &zone, 0, NULL, gains, 10) == OOA_INVALID_ARGUMENT);
+    config.required_flags = direct | OOA_AC4_BIND_WIDTH;
+    create(config, OOA_INVALID_ARGUMENT);
+
+    /* ac4_objects_cli.frame(2, 0, index=3) with fixtures.ac4_width.
+       At sample 32 the first point resets only its width and the second
+       reuses both its radial width and its divergence. */
+    static const uint8_t frame[] = {
+        0xac, 0x40, 0x00, 0x2d, 0x80, 0x04, 0xf3, 0x10, 0x00, 0x01, 0x2b, 0x4a, 0x33,
+        0x00, 0x60, 0x40, 0x06, 0x00, 0x60, 0x04, 0x00, 0xce, 0x04, 0x00, 0x08, 0xa6,
+        0x65, 0xe1, 0x96, 0x3d, 0x2c, 0x97, 0xc0, 0x85, 0x26, 0x19, 0x80, 0x00, 0x10,
+        0x30, 0x61, 0x03, 0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20
+    };
+    config.required_flags = direct | OOA_AC4_BIND_DIVERGENCE;
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    push(reader, frame, sizeof(frame), &b, OOA_UNSUPPORTED, 0);
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.stage == OOA_STAGE_OAMD);
+    api.ac4_destroy(reader);
+
+    /* The width array is required even with a selector and HFR enabled. */
+    config.required_flags |= OOA_AC4_BIND_WIDTH | OOA_AC4_PRESENTATION_INDEX | OOA_AC4_HFR;
+    reader = create(config, OOA_OK);
+    const uint32_t minimum = END_FIELD(ooa_ac4_block, object_widths);
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_ac4_block, presentation_id_present);
+    push(reader, frame, sizeof(frame), &b, OOA_ABI_MISMATCH, 0);
+    guard(&b, END_FIELD(ooa_ac4_block, presentation_id_present));
+    b.struct_size = minimum;
+    push(reader, frame, 1, &b, OOA_NEED_INPUT, 1);
+    b.struct_size = minimum - 1;
+    push(reader, frame + 1, sizeof(frame) - 1, &b, OOA_ABI_MISMATCH, 0);
+    guard(&b, minimum - 1);
+    b.struct_size = minimum;
+    push(reader, frame + 1, sizeof(frame) - 1, &b, OOA_NEED_INPUT, sizeof(frame) - 1);
+    CHECK(api.ac4_reset(reader, epoch + 1) == OOA_OK);
+    push(reader, frame, sizeof(frame), &b, OOA_NEED_INPUT, sizeof(frame));
+    push(reader, no_updates, sizeof(no_updates), &b, OOA_OK, sizeof(no_updates));
+    CHECK(b.written_size == minimum && b.epoch == epoch + 1 && !b.access_unit && b.source_bytes == sizeof(frame));
+    direct_pair(&b);
+    CHECK(b.object_updates && b.object_zones && b.object_divergence && b.object_widths);
+    for (unsigned i = 0; i < 4; ++i) {
+        const ooa_ac4_object_update* u = b.object_updates + i;
+        const ooa_ac4_width* w = b.object_widths + i;
+        CHECK(u->active && u->sample_offset == 32 * (i / 2) && u->signal_index == i % 2);
+        CHECK(b.object_divergence[i] == i % 2);
+        if (i % 2) CHECK(w->x == 12./31 && w->y == w->x && w->z == w->x);
+        else if (!i) CHECK(w->x == 5./31 && w->y == 17./31 && w->z == 29./31);
+        else CHECK(!w->x && !w->y && !w->z);
+    }
+    /* Direct sum over the 40 x 40 x 20 allocentric grid. At this
+       position the front-right X integral falls below the 10^-6.5 floor. */
+    const double expected[10] = {
+        .473844717304, .000000223078, .647175491225, 0, .416141845949, .223975127009,
+        .307285793812, .165386815498, .094506816198, .050865291168
+    };
+    CHECK(api.ac4_width_gains(OOA_5_1_4, b.object_updates, b.object_zones, 0, b.object_widths, gains, 10) == OOA_OK);
+    for (unsigned ch = 0; ch < 10; ++ch) CHECK(fabs(gains[ch] - expected[ch]) < 1e-11);
+    double original[10];
+    CHECK(api.ac4_point_gains(OOA_5_1_4, b.object_updates, b.object_zones, original, 10) == OOA_OK);
+    CHECK(api.ac4_width_gains(OOA_5_1_4, b.object_updates + 2, b.object_zones + 2,
+                              0, b.object_widths + 2, gains, 10) == OOA_OK);
+    CHECK(memcmp(gains, original, sizeof(gains)) == 0);
+    b.struct_size = minimum - 1;
+    CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+    b.struct_size = minimum;
+    CHECK(api.ac4_finish(reader, &b) == OOA_OK && b.access_unit == 1 && b.start_sample == 1601);
+    CHECK(!b.object_update_count && !b.object_widths);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -1627,6 +1737,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 89
     embedded_presentations(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 90
+    object_widths(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;

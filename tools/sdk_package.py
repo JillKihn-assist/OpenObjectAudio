@@ -92,7 +92,7 @@ def check_kissfft(metadata: dict) -> None:
 
 
 def check_mpegh_fd(metadata: dict) -> None:
-    for feature in ("mpegh_fd_hoa_directions", "mpegh_fd_hoa_huffman"):
+    for feature in ("mpegh_fd_hoa_directions", "mpegh_fd_hoa_huffman", "mpegh_fd_hoa_codebook"):
         if feature in metadata["features"]:
             raise BuildError(f"{feature} uses local-only tables and cannot be packaged")
     enabled = "mpegh_fd" in metadata["features"]

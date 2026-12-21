@@ -505,7 +505,7 @@ with zipfile.ZipFile(source) as data:
                                                           "ac4_asf_seven_channels", "ac4_direct_objects", "ac4_oamd",
                                                           "ac4_ajoc_core", "ac4_oamd_precision", "ac4_oamd_zones",
                                                           "ac4_oamd_divergence", "ac4_hfr", "ac4_presentation", "ac4_playback",
-                                                          "ac4_grouped_channels", "ac4_embedded"])
+                                                          "ac4_grouped_channels", "ac4_embedded", "ac4_oamd_width"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -741,6 +741,7 @@ cmake_minimum_required(VERSION 3.20)
 project(local_nodes NONE)
 set(OOA_MPEGH_HOA_NODES "" CACHE FILEPATH "Local nodes")
 set(OOA_MPEGH_HOA_HUFFMAN "" CACHE FILEPATH "Local Huffman input")
+set(OOA_MPEGH_HOA_CODEBOOK "" CACHE FILEPATH "Local vector codebooks")
 """)
 
         def configure(command, log, **kwargs):
@@ -755,13 +756,16 @@ set(OOA_MPEGH_HOA_HUFFMAN "" CACHE FILEPATH "Local Huffman input")
             # A manual CMake configuration keeps the SDK's toolchain identity.
             subprocess.run(["cmake", "-S", self.repo, "-B", tree,
                             f"-DOOA_MPEGH_HOA_NODES={self.base / '900.txt'}",
-                            f"-DOOA_MPEGH_HOA_HUFFMAN={self.base / 'rom.c'}"], capture_output=True, check=True)
+                            f"-DOOA_MPEGH_HOA_HUFFMAN={self.base / 'rom.c'}",
+                            f"-DOOA_MPEGH_HOA_CODEBOOK={self.base / 'rom.c'}"], capture_output=True, check=True)
+            self.assertTrue(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_CODEBOOK"])
             self.assertTrue(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_HUFFMAN"])
             self.assertTrue(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_NODES"])
             self.assertEqual(self.build(), 0)
             self.assertEqual(self.report()["build_tree"], "reused")
             self.assertEqual(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_NODES"], "")
             self.assertEqual(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_HUFFMAN"], "")
+            self.assertEqual(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_CODEBOOK"], "")
 
     def assert_c_scratch_cleaned(self):
         self.assertEqual(self.c_ctest_runs, 1)
@@ -1388,6 +1392,7 @@ class PackageTests(unittest.TestCase):
                         {"abi": abi82, "features": prediction}, {"abi": abi83, "features": higher},
                         {"abi": abi83, "features": [*prediction, "mpegh_fd_hoa_directions"]},
                         {"abi": {"major": 1, "minor": 89}, "features": [*vector, "mpegh_fd_hoa_huffman"]},
+                        {"abi": {"major": 1, "minor": 90}, "features": [*vector, "mpegh_fd_hoa_codebook"]},
                         {"abi": abi78, "features": higher}, {"abi": abi82, "features": spatial},
                         {"abi": abi77, "features": spatial}, {"abi": abi78, "features": spatial[:-1]},
                         {"abi": abi78, "features": [*interactive, "mpegh_fd_mae_downmix"]},
@@ -1469,7 +1474,11 @@ class PackageTests(unittest.TestCase):
         abi89 = {"major": 1, "minor": 89}
         embedded = [*grouped, "ac4_embedded"]
         sdk_package.check_ac4_asf({**metadata, "features": embedded, "abi": abi89}, {})
+        abi90 = {"major": 1, "minor": 90}
+        width = [*embedded, "ac4_oamd_width"]
+        sdk_package.check_ac4_asf({**metadata, "features": width, "abi": abi90}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
+                        {"abi": abi89, "features": width}, {"abi": abi90, "features": embedded},
                         {"abi": abi88, "features": embedded}, {"abi": abi89, "features": grouped},
                         {"abi": abi86, "features": grouped}, {"abi": abi88, "features": playback},
                         {"abi": abi85, "features": playback}, {"abi": abi86, "features": presentation},
@@ -1866,7 +1875,9 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["ac4_playback"])
         self.assertFalse(local["features"]["ac4_grouped_channels"])
         self.assertFalse(local["features"]["ac4_embedded"])
+        self.assertFalse(local["features"]["ac4_oamd_width"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_huffman"])
+        self.assertFalse(local["features"]["mpegh_fd_hoa_codebook"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])

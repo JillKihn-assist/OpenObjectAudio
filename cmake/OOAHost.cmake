@@ -171,6 +171,8 @@ if(BUILD_TESTING)
                 add_test(NAME ooa.ac4_adaptive_python COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/ac4_adaptive.py" host $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
             endif()
+            add_test(NAME ooa.ac4_width_python COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_width.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${python_args})
             add_test(NAME ooa.ac4_playback COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_playback.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${python_args})
             add_test(NAME ooa.ac4_ajoc_python COMMAND "${Python3_EXECUTABLE}" -B
@@ -197,6 +199,16 @@ if(BUILD_TESTING)
         if(OOA_MPEGH_HOA_HUFFMAN)
             list(APPEND vector_options --huffman "${OOA_MPEGH_HOA_HUFFMAN}")
         endif()
+        set(codebook_options ${vector_options})
+        if(OOA_MPEGH_HOA_CODEBOOK)
+            list(APPEND codebook_options --rom "${OOA_MPEGH_HOA_CODEBOOK}")
+        endif()
+        if(OOA_MPEGH_HOA_NODES)
+            list(APPEND codebook_options --nodes "${OOA_MPEGH_HOA_NODES}")
+        endif()
+        add_test(NAME ooa.mpegh_codebook_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_codebook.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
+            $<TARGET_FILE:ooa_streams> ${codebook_options})
         add_test(NAME ooa.mpegh_vectors_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_vectors.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
             $<TARGET_FILE:ooa_streams> ${vector_options})

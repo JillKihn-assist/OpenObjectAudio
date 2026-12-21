@@ -22,6 +22,7 @@ _AC4_HFR = 32768
 _AC4_PRESENTATION_INDEX = 65536
 _AC4_PRESENTATION_ID = 131072
 _AC4_GROUPED_CHANNELS = 262144
+_AC4_BIND_WIDTH = 524288
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
@@ -47,6 +48,10 @@ class Zone(C.Structure):
     _fields_ = [("zone_mask", U32), ("elevation", U32), ("snap", U32)]
 
 
+class Width(C.Structure):
+    _fields_ = [("x", F64), ("y", F64), ("z", F64)]
+
+
 class Block(C.Structure):
     _fields_ = BLOCK_FIELDS + [
         ("frame_rate_index", U32), ("sequence_counter", U32), ("independent", U32),
@@ -56,7 +61,7 @@ class Block(C.Structure):
         ("object_updates", C.POINTER(ObjectUpdate)), ("object_zones", C.POINTER(Zone)),
         ("object_divergence", C.POINTER(F64)), ("rate_fraction", U32), ("audio_frame_rate_index", U32),
         ("presentation_index", U32), ("presentation_count", U32), ("presentation_id", U32),
-        ("presentation_id_present", U32)]
+        ("presentation_id_present", U32), ("object_widths", C.POINTER(Width))]
 
 
 class Interval(C.Structure):
@@ -81,6 +86,7 @@ class Ac4ObjectUpdate:
     elevation: bool = True
     snap: bool = False
     divergence: float = 0.0
+    width: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -177,12 +183,14 @@ def _updates(block: Block):
     zones = (block.written_size >= Block.object_zones.offset + Block.object_zones.size and block.object_zones)
     divergence = (block.written_size >= Block.object_divergence.offset + Block.object_divergence.size
                   and block.object_divergence)
+    widths = (block.written_size >= Block.object_widths.offset + Block.object_widths.size and block.object_widths)
     for i in range(block.object_update_count):
         u = block.object_updates[i]
         z = zones[i] if zones else Zone(0, 1, 0)
+        w = widths[i] if widths else Width()
         yield Ac4ObjectUpdate(u.signal_index, u.sample_offset, u.ramp_samples, bool(u.active),
                               u.gain, u.priority, u.x, u.y, u.z, z.zone_mask, bool(z.elevation), bool(z.snap),
-                              divergence[i] if divergence else 0.0)
+                              divergence[i] if divergence else 0.0, (w.x, w.y, w.z))
 
 
 def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
@@ -222,13 +230,13 @@ class Config(C.Structure):
              multichannel: bool = False, seven_channels: bool = False, grouped_channels: bool = False,
              direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
              qin_order: bool = False, direct_qmf: bool = False, bind_zones: bool = False,
-             bind_divergence: bool = False, hfr: bool = False,
+             bind_divergence: bool = False, bind_width: bool = False, hfr: bool = False,
              presentation_index: int | None = None, presentation_id: int | None = None):
         config = config_for(cls, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("grouped_channels", grouped_channels), ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
                             ("qin_order", qin_order), ("direct_qmf", direct_qmf), ("bind_zones", bind_zones),
-                            ("bind_divergence", bind_divergence), ("hfr", hfr)):
+                            ("bind_divergence", bind_divergence), ("bind_width", bind_width), ("hfr", hfr)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be a boolean")
         if direct_qmf and not direct_objects:
@@ -288,10 +296,13 @@ class Config(C.Structure):
             library.require("ac4_hfr")
             config.required_flags |= _AC4_HFR
         bound = bind_oamd or ajoc not in (None, "core")
-        if bind_zones or bind_divergence:
+        if bind_zones or bind_divergence or bind_width:
             if not bound:
-                raise ValueError("bind_zones and bind_divergence require bound direct or A-JOC objects")
-            if bind_divergence:
+                raise ValueError("bind_zones, bind_divergence and bind_width require bound direct or A-JOC objects")
+            if bind_width:
+                library.require("ac4_oamd_width")
+                config.required_flags |= _AC4_BIND_WIDTH
+            if bind_divergence or bind_width:
                 library.require("ac4_oamd_divergence")
                 config.required_flags |= _AC4_BIND_DIVERGENCE
             library.require("ac4_oamd_zones")
@@ -322,6 +333,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     points must use the unrestricted speaker set and no snap.
     Set bind_divergence=True (ABI 1.82) to receive divergence in [0, 1]
     for each update. This also enables bind_zones.
+    Set bind_width=True (ABI 1.90) to receive normalized X, Y, Z widths
+    in update.width. This also enables bind_divergence and bind_zones.
     Set grouped_channels=True (ABI 1.88) to accept a channel-coded group
     in bitstream version 2. Channel width limits also apply to these groups.
     With ac4_embedded (ABI 1.89), groups, direct objects and A-JOC may also

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 89u
+#define OOA_ABI_MINOR 90u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -254,7 +254,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
           selected channel, direct object or A-JOC profile as usual. */
        OOA_CAP_AC4_EMBEDDED,
        /* Optional local tables, used with OOA_MPEGH_FD_HOA_VECTORS. */
-       OOA_CAP_MPEGH_FD_HOA_HUFFMAN };
+       OOA_CAP_MPEGH_FD_HOA_HUFFMAN,
+       /* ABI 1.90. Independent opt-ins for AC-4 and MPEG-H. */
+       OOA_CAP_AC4_OAMD_WIDTH, OOA_CAP_MPEGH_FD_HOA_CODEBOOK };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1776,7 +1778,10 @@ enum {
        with OOA_CAP_AC4_EMBEDDED, version 1, with one local
        channel-coded SIMPLE/ASF substream. Existing channel
        width options still apply. Add HFR for two or four fragments. */
-    OOA_AC4_GROUPED_CHANNELS = 262144u
+    OOA_AC4_GROUPED_CHANNELS = 262144u,
+    /* ABI 1.90. Query OOA_CAP_AC4_OAMD_WIDTH with zero flags. Add to
+       BIND_DIVERGENCE and BIND_ZONES. Supply the block through object_widths. */
+    OOA_AC4_BIND_WIDTH = 524288u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -1803,6 +1808,11 @@ enum { OOA_AC4_ZONE_PROSCENIUM_ONLY = 6 };
 typedef struct {
     uint32_t zone_mask, elevation, snap;
 } ooa_ac4_zone;
+/* TS 103 190-2 tables 105 and 106. Normalized width on the left-right,
+   front-back and vertical axes. Uniform width has three equal components. */
+typedef struct {
+    double x, y, z;
+} ooa_ac4_width;
 /* The reader owns pcm and all object arrays until its next push, finish,
    reset or destroy. frames counts samples per channel. Interleaved channel order:
    1: C. 2: L,R. 5: L,R,C,Ls,Rs. 6: L,R,C,Ls,Rs,LFE.
@@ -1856,6 +1866,9 @@ typedef struct {
        in the first transmission AU's TOC. Read presentation_id only
        when presentation_id_present is set. */
     uint32_t presentation_index, presentation_count, presentation_id, presentation_id_present;
+    /* ABI 1.90. With BIND_WIDTH one entry per update, before snap.
+       NULL without opt-in or updates. Dedicated LFE has zero width. */
+    const ooa_ac4_width* object_widths;
 } ooa_ac4_block;
 
 /* ABI 1.86. A group of independently decoded presentations on a common
@@ -1930,7 +1943,9 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           Combine with HOA and HOA_HIGHER for scalar-quantized vectors
           (NbitsQ=5) or any stream with no fixed slots (MinAmbHoaOrder=-1).
           With OOA_CAP_MPEGH_FD_HOA_HUFFMAN this also accepts NbitsQ=6..15.
-          Direction slots also need HOA_DIRECTIONS. Transport count may
+          With OOA_CAP_MPEGH_FD_HOA_CODEBOOK this also accepts supported
+          NbitsQ=4 dictionaries. Direction slots and dictionary 0 also
+          need HOA_DIRECTIONS. Transport count may
           be smaller than the number of reconstructed ACN components. */
        OOA_MPEGH_FD_HOA_VECTORS = 1024u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
@@ -2794,6 +2809,12 @@ typedef struct {
     ooa_status(OOA_CALL* ac4_playback_reset)(ooa_ac4_playback*, uint64_t epoch);
     ooa_status(OOA_CALL* ac4_playback_diagnostic)(const ooa_ac4_playback*, ooa_diagnostic*);
     ooa_status(OOA_CALL* ac4_playback_select)(ooa_ac4_playback*, uint32_t presentation_id);
+    /* ABI 1.90. OOA allocentric extent on each divergence branch.
+       Width components are in [0,1]. Snap takes priority over both.
+       Zero width gives ac4_divergence_gains. Worker thread only. */
+    ooa_status(OOA_CALL* ac4_width_gains)(uint32_t layout, const ooa_ac4_object_update* point,
+                                         const ooa_ac4_zone* zone, double divergence,
+                                         const ooa_ac4_width* width, double* gains, uint32_t channels);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

@@ -116,6 +116,10 @@ function(ooa_installed_pcm_host format enabled)
         if(OOA_EXPECT_AC4_AJOC)
             set(python_args --objects)
         endif()
+        if("ac4_oamd_width" IN_LIST OOA_EXPECTED_FEATURES)
+            add_test(NAME ooa.installed_ac4_width COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_width.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}" ${python_args})
+        endif()
         if("ac4_embedded" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_embedded COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_embedded.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
@@ -193,6 +197,8 @@ if(DEFINED OOA_EXPECT_MPEGH_FD)
             "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_prediction.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
     endif()
     if("mpegh_fd_hoa_vectors" IN_LIST OOA_EXPECTED_FEATURES)
+        add_test(NAME ooa.installed_mpegh_codebook COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_codebook.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
         add_test(NAME ooa.installed_mpegh_vectors COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_vectors.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
     endif()
