@@ -212,15 +212,17 @@ Linux 上 `--offline auto` 使用 `unshare` 建立非特权用户命名空间和
 
 ### macOS 完整配置
 
-[macOS 完整 SDK 工作流](../.github/workflows/full-macos.yml)使用 `macos-26` arm64 runner、Apple Clang 与 Unix Makefiles 构建 Release。它从固定来源取得归档并核对 SHA-256，运行 CTest 与迁移后的独立 SDK 消费测试，另记录长流资源观测和重跑时的依赖缓存复用。
+[macOS 完整 SDK 工作流](../.github/workflows/full-macos.yml)使用 `macos-26` arm64 runner、Apple Clang 与 Unix Makefiles 构建 Release，设置 `MACOSX_DEPLOYMENT_TARGET=14.0`。工作流检查已安装 CLI 和三个动态库的 Mach-O 最低版本，构建缓存按部署目标隔离。ADM 数字解析使用固定 Boost 中的 fast_float 实现。部署目标检查与 macOS 14 实机运行分别验收。它从固定来源取得归档并核对 SHA-256，运行 CTest 与迁移后的独立 SDK 消费测试，另记录长流资源观测和重跑时的依赖缓存复用。
 
 本地需要 Xcode 或 Xcode Command Line Tools、CMake 3.28 以上、Python 3.11 以上。先准备并核对下文的固定材料，再运行：
 
 ```sh
-CMAKE_GENERATOR='Unix Makefiles' python3 tools/build_sdk.py build --config full --variant release \
+MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_GENERATOR='Unix Makefiles' python3 tools/build_sdk.py build --config full --variant release \
   --materials /path/to/materials --cache /tmp/ooa-sdk/cache \
   --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install --jobs 3
 ```
+
+macOS 默认使用静态 FFmpeg。单独构建可替换的动态库时，按[动态后端配方](../third_party/ffmpeg/README.md#macos-动态链接)生成前缀、重建源码包并验证迁移后的消费者。
 
 ### Windows 完整配置
 

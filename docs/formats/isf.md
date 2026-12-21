@@ -8,7 +8,7 @@ OAMD 的 ISF 槽位保留格式号、M/U/L/Z 环以及环内序号。六种源�
 
 `OamdIsfMatrixView` 提供输入 `OamdIsfSlot`、输出 `IsfOutputSpeaker` 和行优先系数三个只读 span。调用方需保持 `OamdRenderConfig::isf_matrices` 在 `create()` 调用期间有效。创建过程按扬声器身份筛选候选，验证输入槽身份、尺寸、重复匹配和数值，再复制所选数据。调用返回后即可释放或修改视图缓冲。`reset()` 保留已复制的矩阵。
 
-S420/S448 v2（ID 1）和 OOA room v1（ID 2）按实际目标布局选表。OOA ISF reference v1（ID 3）同时选取实际目标和固定 5.1.4 参考布局的矩阵，按输入格式配对。当实际目标为 5.1.4 时，同一张表同时用作目标矩阵和参考矩阵。参考矩阵的全频发送参与角向控制的残差计算。原生渲染器支持的八种目标中，七种有标准矩阵，ID 4 在这七种目标上沿用 ID 3。详见 [ISF reference v1](../rendering-isf-reference.md)。
+S420/S448 v2（ID 1）和 OOA room v1（ID 2）按实际目标布局选表。OOA ISF reference v1（ID 3）同时选取实际目标和固定 5.1.4 参考布局的矩阵，按输入格式配对。当实际目标为 5.1.4 时，同一张表同时用作目标矩阵和参考矩阵。参考矩阵的全频发送参与角向控制的残差计算。原生渲染器支持的十种目标中，七种有标准矩阵，ID 4 在这七种目标上沿用 ID 3。详见 [ISF reference v1](../rendering-isf-reference.md)。
 
 ISF 矩阵的输出身份独立于 S420 床标签。附件的两高度 Tl/Tr 对应此原生 profile 的顶侧 U±090。9.x 的 Lscr/Rscr 是屏幕对。附件的 9.0.2 列序为七个主层、屏幕对、顶部对；9.0.4 为七个主层、四顶部、屏幕对。提取器依据各表实际顺序标记身份，消费方再按目标扬声器顺序映射。
 

@@ -2,6 +2,21 @@
 
 本文定义格式能力的证明条件。验收记录应标明库版本、依赖版本、语料哈希、配置、参考实现、比较方法和未覆盖范围。表中的门槛是验收要求；实现状态由对应测试记录确认。
 
+## ABI 1.92 的扬声器身份与 macOS 后端
+
+[7.1.6 和 9.1.4](rendering-oamd.md#716-和-914-目标)分别保留顶侧和前宽。两组 14 路 WAV 的 JSONL 报告均为 `wave_mask=0`，使用 `speakers` 确认身份。测试只在内存或文件中处理音频。
+
+| 信号与入口 | 核对内容 |
+| --- | --- |
+| [原生床路由](../tests/oamd_renderer_tests.cpp)和 [TrueHD](../tests/truehd_render_isf.py) | 分别激励 16 个源，对照两种目标的 14 个输出。核对 LFE、缺失前宽或顶侧时的折叠系数、输出置换、分区和 trim。活动 ISF 对两种布局均报告缺少矩阵 |
+| [ADM](../tests/renderer_tests.cpp)与 [AC-4](../tests/ac4_zones.py) | 分别按身份核对点对象、直达和分区路由。另在两种 14 路目标上逐一激励 26 个全频位置，AC-4 输出与输入逐位一致 |
+| [JOC 元数据](../tests/c_api_metadata_tests.cpp) | warp 原码 2、3 保留问题类型与位偏移，原生输出按关闭 warp 处理。同时存在保留 trim 时仍报告该错误 |
+| [DTS-UHD](../tests/dts_cli.py) | 14 路普通声场的声道数、增益与声像，另测 PSR 对不支持目标的拒绝 |
+| [动态 FFmpeg](../tests/macos_shared_backend.py) | 安装目录迁移后用原库和重建的替换库运行同一组宿主。静态与动态后端的十种布局 JOC 双床 WAV 逐字节一致，14 种 MPEG-H LC 声道配置共 165,888 个值一致 |
+| [对应源码](../tests/ffmpeg_source_kit.py) | 同一收据两次生成的源码包逐字节一致。对含文件 I/O 的构建，从源码包重建的三份动态库及收据均与原件相同 |
+
+macOS arm64 构建设定部署目标 14.0。检查 CLI、libooa、ADM 和 IAMF 的 Mach-O 最低系统版本。实测运行环境为较新的 macOS，14.0 系统运行仍需独立验证。ABI 交叉加载见[宿主核对](ABI_ACCEPTANCE.md#abi-192-的-14-路扬声器目标)。
+
 ## ABI 1.91 的屏幕锚定与全带空间预测
 
 macOS arm64 上联合 Release 309 项、Clang ASan/UBSan 267 项、默认核心 100 项和仅 ASF 129 项通过。各组排除 fuzz。安装目录的 73 项 SDK、10 项 ABI 1.4 冻结宿主、8 项独立 ADM 和 IAMF 消费测试通过。[跨版本加载](ABI_ACCEPTANCE.md#abi-191-的屏幕锚定与全带空间预测)覆盖 ABI 1.60 至 1.91。常规联合 SDK 的 64 个能力中启用 59 个，实时资格和四个依赖本地 HOA 表的能力关闭。

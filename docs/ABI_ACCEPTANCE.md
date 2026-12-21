@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.91 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.92 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -17,6 +17,12 @@
 | 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
 | 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | [C 表回放](../tests/c_api_metadata_tests.cpp)验证 OAMD 缺少屏幕时零提交、保留缓冲、重置诊断，拒绝实装方位偏差。补齐屏幕后以反序 5.1.2 重放原帧，逐样本核对八路增益与首段斜坡。覆盖所列离线上下文。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## ABI 1.92 的 14 路扬声器目标
+
+`OOA_7_1_6` 和 `OOA_9_1_4` 在布局枚举末尾取值 11、12。`OOA_BINAURAL` 仍为 10。macOS arm64 的 1.91 和 1.92 函数表均为 1,192 字节。用两份头文件分别加载两份库，1.92 对旧库的精确版本请求返回 `OOA_ABI_MISMATCH`。请求兼容版本时可使用旧表，旧库创建新增布局会返回 `OOA_UNSUPPORTED`。
+
+[C 宿主](../tests/c_api_tests.c)按扬声器身份交付正负脉冲。[元数据测试](../tests/c_api_metadata_tests.cpp)核对活动 ISF 缺失目标矩阵的诊断及零提交。原生场景保留 warp 保留码 2 和 3 的位偏移，按[兼容规则](rendering-oamd.md#呈现规则)关闭该变换，其他保留字段继续独立检查。
 
 ## ABI 1.91 的屏幕锚定与全带空间预测
 

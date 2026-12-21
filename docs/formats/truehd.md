@@ -144,9 +144,11 @@ build/ooa_truehd_render --target 5.1 --start-sample 96000 --frames 48000 objects
 | `5.1.4` | L R C LFE Ls Rs Tfl Tfr Tbl Tbr |
 | `7.1.2` | L R C LFE Ls Rs Lb Rb Tsl Tsr |
 | `7.1.4` | L R C LFE Ls Rs Lb Rb Tfl Tfr Tbl Tbr |
+| `7.1.6` | L R C LFE Ls Rs Lb Rb Tfl Tfr Tsl Tsr Tbl Tbr |
+| `9.1.4` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tbl Tbr |
 | `9.1.6` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tsl Tsr Tbl Tbr |
 
-`--profile` 默认采用 [`native-room-s420-s448-v2`](../rendering-oamd.md)。可选 [`ooa-room-v1`](../rendering-ooa-room.md) 和 [`ooa-isf-reference-v1`](../rendering-isf-reference.md)。活动的 ISF 槽位需要相应矩阵。9.1.6 上只有显式选择 `ooa-isf-916-approx-v1` 才会从 7.1.4 近似计算 ISF，其余模式遇到该组合返回 `missing_isf_matrix`。床和动态对象可直接渲染至 9.1.6。TrueHD 明确提供 LFE 和 LFE2 两列时，各自按对象增益送入同一 LFE，立体声目标丢弃两者。JOC 的低频绑定条件单独定义。
+`--profile` 默认采用 [`native-room-s420-s448-v2`](../rendering-oamd.md)。可选 [`ooa-room-v1`](../rendering-ooa-room.md) 和 [`ooa-isf-reference-v1`](../rendering-isf-reference.md)。活动的 ISF 槽位需要相应矩阵。9.1.6 上只有显式选择 `ooa-isf-916-approx-v1` 才会从 7.1.4 近似计算 ISF，其余模式遇到该组合返回 `missing_isf_matrix`。床和动态对象可直接渲染至 7.1.6、9.1.4 和 9.1.6。两种 14 路布局都缺少活动 ISF 所需矩阵，显式选择 9.1.6 近似也会返回 `missing_isf_matrix`。TrueHD 明确提供 LFE 和 LFE2 两列时，各自按对象增益送入同一 LFE，立体声目标丢弃两者。JOC 的低频绑定条件单独定义。
 
 ### 耳机输出
 
@@ -293,7 +295,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 [容器测试](../../tests/truehd_containers.py)和[分片测试](../../tests/truehd_fragmented.py)覆盖轨道选择、时基量化、跨块裁剪、短编辑、连续与分散的空编辑、断片与损坏尾部。[索引测试](../../tests/truehd_seek_container.py)用连续渲染切片及自写信号核对跨静音、重放和编码器短尾的区间，另测时长为 2⁶¹ 帧的静音段两端。[主 CLI 测试](../../tests/truehd_cli.py)经 C 函数表导出 WAVE 和 JSONL，校验双耳时钟和失败时原文件的保留。
 
-[对象渲染](../../tests/truehd_render.py)逐个激励八种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
+[对象渲染](../../tests/truehd_render.py)逐个激励十种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
 
 [ISF 测试](../../tests/truehd_render_isf.py)按独立列序读取固定系数，验证三种环格式与七个标准目标、显式 9.1.6 近似、16 路床、双低频和混合节目。可选 `--ffmpeg` 对照使用 FFmpeg 编码部分信号块，自写第四呈现和 OAMD，按编码前整数与目标角色验证 7.1.4 和 9.1.6 的输出。这些向量检验 OOA 公开的增益与时序规则，商业编码器的活动 ISF 样本与逐扬声器渲染对照仍需配对素材。
 
