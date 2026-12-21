@@ -889,6 +889,110 @@ static void higher_hoa(unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 83
+_Static_assert(OOA_CAP_MPEGH_FD_PREDICTION == 49 && OOA_CAP_MPEGH_FD_HOA_DIRECTIONS == 51 &&
+               OOA_MPEGH_FD_HOA_DIRECTIONS == 512u, "ABI 1.83 MPEG-H identifiers");
+
+static void prediction(unsigned enabled) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_PREDICTION};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 83) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags = OOA_MPEGH_FD_BED;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) return;
+
+    /* fixtures/mpegh_prediction.py COMPLEX[0] and reference(). */
+    static const uint8_t au[] = {
+        0x88, 0x0f, 0xdb, 0xd7, 0x36, 0xa0, 0x00, 0x60, 0xb4, 0x65, 0x44, 0xb4,
+        0xa4, 0x02, 0xe4, 0xd4, 0x65, 0x40
+    };
+    const double probes[][2] = {
+        {0.000007355578, 0.000009937450}, {0.006494718351, -0.002134289133}, {-0.009590181100, -0.012956418408}
+    };
+    ooa_mpegh_config c = {.struct_size = END_FIELD(ooa_mpegh_config, raw_config_bytes),
+                          .input_mode = OOA_ACCESS_UNIT, .raw_config = stream + 3, .raw_config_bytes = 7};
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b;
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_mpegh_block, pcm);
+    push(reader, au, sizeof(au), &b, OOA_OK, sizeof(au));
+    check_view(&b, END_FIELD(ooa_mpegh_block, pcm));
+    CHECK(b.frames == 1024);
+    samples(&b, probes);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+
+static void hoa_directions(unsigned enabled) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_HOA_DIRECTIONS};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const uint32_t ambient = OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER;
+    const uint32_t flags = ambient | OOA_MPEGH_FD_HOA_DIRECTIONS;
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM, .required_flags = flags};
+    if (api.abi_minor < 83) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported <= enabled);
+    const unsigned directions = info.supported;
+    q.required_flags = flags;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!directions) create(c, OOA_UNSUPPORTED);
+    const uint32_t partial[] = {0, OOA_MPEGH_FD_HOA, OOA_MPEGH_FD_HOA_HIGHER};
+    for (unsigned i = 0; i < sizeof(partial) / sizeof(*partial); ++i) {
+        c.required_flags = partial[i] | OOA_MPEGH_FD_HOA_DIRECTIONS;
+        create(c, OOA_INVALID_ARGUMENT);
+    }
+    const uint32_t extra[] = {OOA_MPEGH_FD_BED, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_MAE, 1u << 31};
+    for (unsigned i = 0; i < sizeof(extra) / sizeof(*extra); ++i) {
+        c.required_flags = flags | extra[i];
+        create(c, OOA_UNSUPPORTED);
+    }
+    if (!enabled) return;
+
+    /* fixtures/mpegh_directions.py Field(2, 0, 2), level 11. Slot 0
+       points to the zenith, slot 1 carries zeroth-order ambience. */
+    static const uint8_t config[] = {
+        0x0b, 0x19, 0x00, 0x80, 0xc2, 0x2d, 0xd4, 0x41, 0xb3, 0x03, 0x4c, 0x00, 0x40, 0x00
+    };
+    static const uint8_t au[] = {
+        0xc0, 0x90, 0x01, 0x42, 0x54, 0x02, 0x04, 0x8b, 0x40, 0x36, 0x75, 0xa0, 0x17, 0x67, 0x00
+    };
+    c.input_mode = OOA_ACCESS_UNIT;
+    c.raw_config = config;
+    c.raw_config_bytes = sizeof(config);
+    c.required_flags = ambient;
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = flags;
+    if (!directions) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b;
+    memset(&b, 0xa5, sizeof(b));
+    const uint32_t minimum = END_FIELD(ooa_mpegh_block, hoa_normalization);
+    b.struct_size = minimum - 1;
+    push(reader, au, sizeof(au), &b, OOA_ABI_MISMATCH, 0);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_ABI_MISMATCH);
+    b.struct_size = minimum;
+    push(reader, au, sizeof(au), &b, OOA_OK, sizeof(au));
+    check_view(&b, minimum);
+    CHECK(b.hoa_order == 2 && b.hoa_normalization == OOA_HOA_N3D && !b.speaker_roles && !b.object_count);
+    CHECK(b.frames == 1024 && b.channels == 9 && b.pcm && !b.access_unit && !b.start_sample);
+    const double last[] = {-0.057925277407, 0, -0.076016318329, 0, 0, 0, -0.098136644976, 0, 0};
+    for (unsigned acn = 0; acn < 9; ++acn)
+        CHECK(fabs(b.pcm[1023 * b.channels + acn] - last[acn]) < 5e-7);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+#endif
+
 #if OOA_ABI_MINOR >= 77
 /* fixtures/mpegh_mae.py STEREO as an MHAS packet (label 5) and embedded()
    as a raw configuration. Preset 9 mutes both slots, 7 locks them at +6 dB. */
@@ -1134,6 +1238,10 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 82
     higher_hoa(enabled);
+#endif
+#if OOA_ABI_MINOR >= 83
+    prediction(enabled);
+    hoa_directions(enabled);
 #endif
 #if OOA_ABI_MINOR >= 77
     mae(enabled);

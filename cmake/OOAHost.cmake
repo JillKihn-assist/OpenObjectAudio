@@ -147,6 +147,8 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/ac4_precision.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
             if(OOA_AC4_AJOC_TABLES_DIR)
                 list(APPEND python_args --objects)
+                add_test(NAME ooa.ac4_group_timing_python COMMAND "${Python3_EXECUTABLE}" -B
+                    "${PROJECT_SOURCE_DIR}/tests/ac4_group_timing.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
                 add_test(NAME ooa.ac4_direct_qmf_python COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/ac4_direct_qmf.py" host $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
                 add_test(NAME ooa.ac4_adaptive_core_python COMMAND "${Python3_EXECUTABLE}" -B
@@ -167,6 +169,13 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/mpegh_mae_position.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_mae_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_mae.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.mpegh_prediction_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_prediction.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
+        if(OOA_MPEGH_HOA_NODES)
+            add_test(NAME ooa.mpegh_directions_python COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/mpegh_directions.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
+                "${OOA_MPEGH_HOA_NODES}" $<TARGET_FILE:ooa_streams>)
+        endif()
         add_test(NAME ooa.mpegh_hoa_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_hoa.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_lengths_python COMMAND "${Python3_EXECUTABLE}" -B

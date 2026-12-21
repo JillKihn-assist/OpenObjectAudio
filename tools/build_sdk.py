@@ -110,6 +110,7 @@ MPEGH_FD_MIN_MINOR = {
     "mpegh_fd_mae_position": 78,
     "mpegh_fd_mae_downmix": 78,
     "mpegh_fd_hoa_higher": 82,
+    "mpegh_fd_prediction": 83,
 }
 MPEGH_FD_FEATURES = tuple(MPEGH_FD_MIN_MINOR)
 AC4_ASF_EXTENSIONS = {
@@ -128,6 +129,7 @@ AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_adaptive": 72,
     "ac4_ajoc_adaptive_core": 73,
     "ac4_direct_qmf": 75,
+    "ac4_ajoc_group_timing": 83,
 }
 CONFIG_FEATURES = {
     "core": ("truehd_decode", "dts_uhd_objects"),
@@ -894,6 +896,8 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     report["build_tree"] = prepare_tree(build_dir, tree_identity, log)
     configure = ["cmake", "-S", str(ROOT), "-B", str(build_dir), f"-DCMAKE_BUILD_TYPE={build_type}",
                  "-DOOA_BUILD_STREAMS=ON",
+                 # A reused tree may still point to a local-only HOA direction table.
+                 "-DOOA_MPEGH_HOA_NODES=",
                  f"-DOOA_BUILD_JOC_SIGNAL={'ON' if joc_signal else 'OFF'}",
                  f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
     configure += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]

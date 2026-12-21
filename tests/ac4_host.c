@@ -1105,11 +1105,59 @@ static void divergence_modes(ooa_ac4_config config, unsigned asf) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 83
+_Static_assert(OOA_CAP_AC4_AJOC_GROUP_TIMING == 50, "ABI 1.83 A-JOC group timing identifier");
+
+static void ajoc_group_timing(ooa_ac4_config config, unsigned objects) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_AJOC_GROUP_TIMING};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 83) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == objects);
+    q.required_flags = OOA_AC4_AJOC_OBJECTS;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!objects) return;
+
+    /* ac4_group_timing.py, static downmix. The group supplies both
+       update times for the three reconstructed signals. */
+    static const uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x46, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x56, 0xd1,
+        0x4c, 0xc0, 0x18, 0x05, 0x06, 0x00, 0x60, 0x04, 0x00, 0xa2, 0x74, 0xa0,
+        0x00, 0xd0, 0x00, 0x58, 0x01, 0x06, 0x10, 0x81, 0xce, 0x01, 0x0a, 0xad,
+        0x8c, 0x26, 0x10, 0xb2, 0xe8, 0x10, 0xd0, 0xd0, 0x42, 0x10, 0xdc, 0xc8,
+        0x1d, 0x00, 0x1f, 0x87, 0xd1, 0xf2, 0x7f, 0xfc, 0x1c, 0x62, 0x9e, 0x53,
+        0x20, 0x18, 0xa2, 0x9e, 0x53, 0x20, 0x15, 0xa2, 0x9e, 0x53, 0x20, 0x00,
+        0x00, 0x20
+    };
+    config.required_flags = OOA_AC4_AJOC_OBJECTS;
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    ooa_ac4_block b;
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_ac4_block, object_updates);
+    push(reader, packet, sizeof(packet), &b, OOA_NEED_INPUT, sizeof(packet));
+    CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+    guard(&b, END_FIELD(ooa_ac4_block, object_updates));
+    CHECK(b.frames == 2048 && b.channels == 3 && b.pcm && b.object_update_count == 6 && b.object_updates);
+    for (unsigned i = 0; i < b.object_update_count; ++i) {
+        const ooa_ac4_object_update* u = &b.object_updates[i];
+        CHECK(u->signal_index == i % 3 && u->sample_offset == (i < 3 ? 9u : 105u));
+        CHECK(u->ramp_samples == (i < 3 ? 0u : 512u));
+    }
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+}
+#endif
+
 static void ajoc_modes(ooa_ac4_config config, unsigned enabled) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_OBJECTS};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported <= enabled);
     const unsigned objects = info.supported;
+#if OOA_ABI_MINOR >= 83
+    ajoc_group_timing(config, objects);
+#endif
 #if OOA_ABI_MINOR >= 80
     zone_modes(config, enabled, objects);
 #endif

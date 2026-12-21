@@ -153,8 +153,11 @@ class HoaHost(unittest.TestCase):
             # Level 4 has room for both the short and long groups. This
             # isolates the mismatch with (order+1)^2 transport slots.
             short = sequence[1:]
+            if not library.capabilities().get('mpegh_fd_hoa_directions'):
+                with self.assertRaises(ooa.Error):
+                    raw(higher.config(order, minimum=order-1))
             for options in (dict(level=9+order, prediction=1), dict(level=14, sequence=short),
-                            dict(level=14, sequence=sequence+'S'), dict(minimum=order-1),
+                            dict(level=14, sequence=sequence+'S'),
                             dict(pred=1), dict(param=1), dict(vector=3), dict(length=3)):
                 with self.subTest(order=order, options=options), self.assertRaises(ooa.Error):
                     raw(higher.config(order, **options))

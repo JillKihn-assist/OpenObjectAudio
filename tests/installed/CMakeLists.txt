@@ -116,6 +116,10 @@ function(ooa_installed_pcm_host format enabled)
         if(OOA_EXPECT_AC4_AJOC)
             set(python_args --objects)
         endif()
+        if("ac4_ajoc_group_timing" IN_LIST OOA_EXPECTED_FEATURES)
+            add_test(NAME ooa.installed_ac4_group_timing COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_group_timing.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+        endif()
         if("ac4_oamd_divergence" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_divergence COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_divergence.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
@@ -155,6 +159,10 @@ if(DEFINED OOA_EXPECT_MPEGH_FD)
     if("mpegh_fd_mae" IN_LIST OOA_EXPECTED_FEATURES)
         add_test(NAME ooa.installed_mpegh_mae COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_mae.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+    endif()
+    if("mpegh_fd_prediction" IN_LIST OOA_EXPECTED_FEATURES)
+        add_test(NAME ooa.installed_mpegh_prediction COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_prediction.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
     endif()
     if("mpegh_fd_hoa" IN_LIST OOA_EXPECTED_FEATURES)
         add_test(NAME ooa.installed_mpegh_hoa COMMAND "${Python3_EXECUTABLE}" -B

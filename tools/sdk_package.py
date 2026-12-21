@@ -92,6 +92,8 @@ def check_kissfft(metadata: dict) -> None:
 
 
 def check_mpegh_fd(metadata: dict) -> None:
+    if "mpegh_fd_hoa_directions" in metadata["features"]:
+        raise BuildError("mpegh_fd_hoa_directions uses local-only nodes and cannot be packaged")
     enabled = "mpegh_fd" in metadata["features"]
     abi = metadata["abi"]
     version = abi["major"], abi["minor"]

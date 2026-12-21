@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 82u
+#define OOA_ABI_MINOR 83u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -246,7 +246,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_MPEGH_FD_HOA, OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS, OOA_CAP_MPEGH_FD_MAE,
        OOA_CAP_MPEGH_FD_MAE_POSITION, OOA_CAP_MPEGH_FD_MAE_DOWNMIX,
        OOA_CAP_AC4_OAMD_PRECISION, OOA_CAP_AC4_OAMD_ZONES,
-       OOA_CAP_MPEGH_FD_HOA_HIGHER, OOA_CAP_AC4_OAMD_DIVERGENCE };
+       OOA_CAP_MPEGH_FD_HOA_HIGHER, OOA_CAP_AC4_OAMD_DIVERGENCE,
+       OOA_CAP_MPEGH_FD_PREDICTION, OOA_CAP_AC4_AJOC_GROUP_TIMING, OOA_CAP_MPEGH_FD_HOA_DIRECTIONS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1683,7 +1684,10 @@ typedef struct {
 /* ABI 1.61. Optional Part 1 SIMPLE / ASF reader, pre-gain PCM.
    OOA_ACCESS_UNIT accepts one raw_ac4_frame per push (one MP4 sample).
    OOA_BYTE_STREAM accepts arbitrary chunks of AC40/AC41 sync frames.
-   A reader has one sample rate, frame rate and channel layout per epoch. */
+   A reader has one sample rate, frame rate and channel layout per epoch.
+   ABI 1.83. Query OOA_CAP_AC4_AJOC_GROUP_TIMING with zero flags.
+   A-JOC object outputs follow the signalled group OAMD schedule
+   automatically when selected by the stream. */
 typedef struct ooa_ac4_reader ooa_ac4_reader;
 /* Set ooa_ac4_config.required_flags after querying with zero flags.
    Zero accepts only mono and stereo. Reset preserves the choice. */
@@ -1820,6 +1824,8 @@ typedef struct {
    derived windows and temporal noise shaping, selected by the bitstream.
    OOA_CAP_MPEGH_FD_SEPARATE (1.69) permits separate channel windows and
    transitions back to common windows with distinct previous slopes.
+   OOA_CAP_MPEGH_FD_PREDICTION (1.83) covers bitstream-selected stereo
+   prediction in channel pairs. Query with zero flags.
    ABI 1.70. Query OOA_CAP_MPEGH_FD_BED with zero flags. Set
    OOA_MPEGH_FD_BED on creation for one CICP loudspeaker group with
    SCE, CPE and LFE elements. The default remains a single stereo pair.
@@ -1844,7 +1850,11 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        OOA_MPEGH_FD_MAE_POSITION = 64u, OOA_MPEGH_FD_MAE_DOWNMIX = 128u,
        /* ABI 1.82. Query OOA_CAP_MPEGH_FD_HOA_HIGHER with zero flags.
           Combine with HOA to allow fixed ambient orders 1, 2 and 3. */
-       OOA_MPEGH_FD_HOA_HIGHER = 256u };
+       OOA_MPEGH_FD_HOA_HIGHER = 256u,
+       /* ABI 1.83. Query OOA_CAP_MPEGH_FD_HOA_DIRECTIONS with zero flags.
+          Combine with HOA and HOA_HIGHER for directional synthesis.
+          Supply the same output prefix through hoa_normalization. */
+       OOA_MPEGH_FD_HOA_DIRECTIONS = 512u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -1902,6 +1912,8 @@ typedef struct {
     /* ABI 1.76. Order 1 returns four ACN channels (W,Y,Z,X), OOA_HOA_N3D,
        no bed, no objects and NULL speaker arrays. With HOA_HIGHER,
        orders 2 and 3 return 9 and 16 ACN/N3D channels respectively.
+       The PCM stride is always (hoa_order + 1)^2 components, including
+       when HOA_DIRECTIONS reconstructs them from fewer transport slots.
        Order 0 for other modes. */
     uint32_t hoa_order, hoa_normalization;
 } ooa_mpegh_block;

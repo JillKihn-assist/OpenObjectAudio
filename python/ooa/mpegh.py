@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H LC frequency-domain speaker channels, objects and ambient HOA on a serial worker."""
+"""MPEG-H LC frequency-domain speaker channels, objects and HOA on a serial worker."""
 from __future__ import annotations
 
 from array import array
@@ -20,6 +20,7 @@ _MPEGH_FD_HOA = 32
 _MPEGH_FD_MAE_POSITION = 64
 _MPEGH_FD_MAE_DOWNMIX = 128
 _MPEGH_FD_HOA_HIGHER = 256
+_MPEGH_FD_HOA_DIRECTIONS = 512
 _NONE = 0xffffffff
 _SET_ON, _SET_MEMBER, _SET_GAIN, _SET_POSITION = 1, 2, 4, 8
 _FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
@@ -373,15 +374,18 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     Start each epoch with an independent AU. Libraries with mpegh_fd_dependent
     retain decoding history across AUs, including those fully trimmed in MHAS.
     Window switching (mpegh_fd_short), KBD windows (mpegh_fd_kbd), temporal
-    noise shaping (mpegh_fd_tns) and separate channel windows (mpegh_fd_separate)
-    follow the bitstream automatically. Each channel delivers 1,024 samples
-    per AU before trimming. The default accepts one stereo pair. Use bed=True
+    noise shaping (mpegh_fd_tns), separate channel windows (mpegh_fd_separate)
+    and stereo prediction (mpegh_fd_prediction) follow the bitstream.
+    Each channel delivers 1,024 samples per AU before trimming.
+    The default accepts one stereo pair. Use bed=True
     for a coded speaker bed or objects=True for low-delay point objects with
     an optional preceding speaker bed. Add spread=True to decode OAM spread
     and project it onto the polar extents of the output scene. Use hoa=True
-    alone for a fixed ambient ACN/N3D sound field. Read hoa_order on each
-    block (1 in ABI 1.76, 1 to 3 in ABI 1.82). With mae=True, the bed
-    or objects stream must carry a complete scene before the first AU.
+    alone for an ACN/N3D sound field. Read hoa_order on each block (1 in
+    ABI 1.76, 1 to 3 in ABI 1.82). With mpegh_fd_hoa_directions (ABI 1.83),
+    the reader also synthesizes directional signals into the same interleaved
+    components. With mae=True, the bed or objects stream must carry
+    a complete scene before the first AU.
     The initial selection uses the lowest preset ID, or the group defaults
     if the scene has no presets. Reset keeps the selection in raw access unit
     mode and clears the scene in MHAS mode. Add positions=True for MAE offsets
@@ -414,6 +418,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
             if library._capability(FEATURES.index("mpegh_fd_hoa_higher")).supported:
                 config.required_flags |= _MPEGH_FD_HOA_HIGHER
+                if library._capability(FEATURES.index("mpegh_fd_hoa_directions")).supported:
+                    config.required_flags |= _MPEGH_FD_HOA_DIRECTIONS
         elif bed:
             config.required_flags, feature = _MPEGH_FD_BED, "mpegh_fd_bed"
         elif spread:

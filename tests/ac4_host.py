@@ -18,7 +18,8 @@ class Availability(unittest.TestCase):
         capabilities = library.capabilities()
         report = library.capability_report()['features']
         object_features = ('ac4_ajoc_objects', 'ac4_ajoc_wet', 'ac4_ajoc_rates',
-                           'ac4_ajoc_adaptive', 'ac4_ajoc_adaptive_core', 'ac4_direct_qmf')
+                           'ac4_ajoc_adaptive', 'ac4_ajoc_adaptive_core', 'ac4_direct_qmf',
+                           'ac4_ajoc_group_timing')
         for feature, options, minor in (('ac4_asf', {}, 61),
                                         ('ac4_asf_multichannel', dict(multichannel=True), 62),
                                         ('ac4_asf_seven_channels', dict(seven_channels=True), 63),
@@ -35,7 +36,8 @@ class Availability(unittest.TestCase):
                                         ('ac4_oamd_zones', dict(direct_objects=True, bind_oamd=True,
                                                                bind_zones=True), 80),
                                         ('ac4_oamd_divergence', dict(direct_objects=True, bind_oamd=True,
-                                                                    bind_divergence=True), 82)):
+                                                                    bind_divergence=True), 82),
+                                        ('ac4_ajoc_group_timing', None, 83)):
             if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
                 continue
             backend = args.objects if feature in object_features else not args.disabled

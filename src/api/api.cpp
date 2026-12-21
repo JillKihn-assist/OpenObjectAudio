@@ -100,6 +100,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_AJOC_ADAPTIVE:
     case OOA_CAP_AC4_AJOC_ADAPTIVE_CORE:
     case OOA_CAP_AC4_DIRECT_QMF:
+    case OOA_CAP_AC4_AJOC_GROUP_TIMING:
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     case OOA_CAP_MPEGH_FD:
@@ -113,6 +114,10 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_MPEGH_FD_SPREAD:
     case OOA_CAP_MPEGH_FD_HOA:
     case OOA_CAP_MPEGH_FD_HOA_HIGHER:
+#ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
+    case OOA_CAP_MPEGH_FD_HOA_DIRECTIONS:
+#endif
+    case OOA_CAP_MPEGH_FD_PREDICTION:
     case OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS:
     case OOA_CAP_MPEGH_FD_MAE:
     case OOA_CAP_MPEGH_FD_MAE_POSITION:
@@ -189,7 +194,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_OAMD_DIVERGENCE)
+        if (q.feature > OOA_CAP_MPEGH_FD_HOA_DIRECTIONS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
