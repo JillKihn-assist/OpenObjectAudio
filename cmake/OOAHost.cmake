@@ -171,6 +171,8 @@ if(BUILD_TESTING)
                 add_test(NAME ooa.ac4_adaptive_python COMMAND "${Python3_EXECUTABLE}" -B
                     "${PROJECT_SOURCE_DIR}/tests/ac4_adaptive.py" host $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
             endif()
+            add_test(NAME ooa.ac4_anchors_python COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_anchors.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${python_args})
             add_test(NAME ooa.ac4_width_python COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_width.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" ${python_args})
             add_test(NAME ooa.ac4_playback COMMAND "${Python3_EXECUTABLE}" -B
@@ -191,6 +193,9 @@ if(BUILD_TESTING)
         add_test(NAME ooa.mpegh_prediction_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_prediction.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         if(OOA_MPEGH_HOA_NODES)
+            add_test(NAME ooa.mpegh_spatial_prediction COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/mpegh_spatial_prediction.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
+                "${OOA_MPEGH_HOA_NODES}")
             add_test(NAME ooa.mpegh_directions_python COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/mpegh_directions.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
                 "${OOA_MPEGH_HOA_NODES}" $<TARGET_FILE:ooa_streams>)

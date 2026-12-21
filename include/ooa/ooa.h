@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 90u
+#define OOA_ABI_MINOR 91u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -256,7 +256,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        /* Optional local tables, used with OOA_MPEGH_FD_HOA_VECTORS. */
        OOA_CAP_MPEGH_FD_HOA_HUFFMAN,
        /* ABI 1.90. Independent opt-ins for AC-4 and MPEG-H. */
-       OOA_CAP_AC4_OAMD_WIDTH, OOA_CAP_MPEGH_FD_HOA_CODEBOOK };
+       OOA_CAP_AC4_OAMD_WIDTH, OOA_CAP_MPEGH_FD_HOA_CODEBOOK,
+       /* ABI 1.91. Spatial prediction uses the HOA direction table. */
+       OOA_CAP_AC4_OAMD_ANCHORS, OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1781,7 +1783,10 @@ enum {
     OOA_AC4_GROUPED_CHANNELS = 262144u,
     /* ABI 1.90. Query OOA_CAP_AC4_OAMD_WIDTH with zero flags. Add to
        BIND_DIVERGENCE and BIND_ZONES. Supply the block through object_widths. */
-    OOA_AC4_BIND_WIDTH = 524288u
+    OOA_AC4_BIND_WIDTH = 524288u,
+    /* ABI 1.91. Query OOA_CAP_AC4_OAMD_ANCHORS with zero flags. Requires
+       BIND_WIDTH and its prerequisites. Supply the block through object_anchors. */
+    OOA_AC4_BIND_ANCHORS = 1048576u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -1813,6 +1818,19 @@ typedef struct {
 typedef struct {
     double x, y, z;
 } ooa_ac4_width;
+/* TS 103 190-2 tables 105, 107, 108. screen_factor in [0,1]. A zero
+   factor means room coordinates and depth_exponent = 0. Otherwise the
+   exponent is in (0,2]. distance_factor is zero when absent or greater
+   than 1, including +infinity for b_obj_at_infinity. Distance is metadata only. */
+typedef struct {
+    double screen_factor, depth_exponent, distance_factor;
+} ooa_ac4_anchor;
+/* Playback screen centre and scale in AC-4 room coordinates.
+   X spans [0,1] and Z spans [-1,1]. Each ratio is in (0,1].
+   A full screen has origin (0.5,0) and ratios (1,1). */
+typedef struct {
+    double origin_x, origin_z, width_ratio, height_ratio;
+} ooa_ac4_screen;
 /* The reader owns pcm and all object arrays until its next push, finish,
    reset or destroy. frames counts samples per channel. Interleaved channel order:
    1: C. 2: L,R. 5: L,R,C,Ls,Rs. 6: L,R,C,Ls,Rs,LFE.
@@ -1869,6 +1887,9 @@ typedef struct {
     /* ABI 1.90. With BIND_WIDTH one entry per update, before snap.
        NULL without opt-in or updates. Dedicated LFE has zero width. */
     const ooa_ac4_width* object_widths;
+    /* ABI 1.91. One anchor per update with BIND_ANCHORS, otherwise NULL.
+       Ignore for dedicated LFE. Same lifetime and order as object_updates. */
+    const ooa_ac4_anchor* object_anchors;
 } ooa_ac4_block;
 
 /* ABI 1.86. A group of independently decoded presentations on a common
@@ -1937,6 +1958,7 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        OOA_MPEGH_FD_HOA_HIGHER = 256u,
        /* ABI 1.83. Query OOA_CAP_MPEGH_FD_HOA_DIRECTIONS with zero flags.
           Combine with HOA and HOA_HIGHER for directional synthesis.
+          Query OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION for prediction.
           Supply the same output prefix through hoa_normalization. */
        OOA_MPEGH_FD_HOA_DIRECTIONS = 512u,
        /* ABI 1.87. Query OOA_CAP_MPEGH_FD_HOA_VECTORS with zero flags.
@@ -2815,6 +2837,13 @@ typedef struct {
     ooa_status(OOA_CALL* ac4_width_gains)(uint32_t layout, const ooa_ac4_object_update* point,
                                          const ooa_ac4_zone* zone, double divergence,
                                          const ooa_ac4_width* width, double* gains, uint32_t channels);
+    /* ABI 1.91. Apply TS 103 448 screen scaling before speaker gains.
+       A screen anchor disables snap. NULL screen selects full room size.
+       Worker thread only. */
+    ooa_status(OOA_CALL* ac4_anchor_gains)(uint32_t layout, const ooa_ac4_object_update* point,
+                                          const ooa_ac4_zone* zone, double divergence,
+                                          const ooa_ac4_width* width, const ooa_ac4_anchor* anchor,
+                                          const ooa_ac4_screen* screen, double* gains, uint32_t channels);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

@@ -505,7 +505,8 @@ with zipfile.ZipFile(source) as data:
                                                           "ac4_asf_seven_channels", "ac4_direct_objects", "ac4_oamd",
                                                           "ac4_ajoc_core", "ac4_oamd_precision", "ac4_oamd_zones",
                                                           "ac4_oamd_divergence", "ac4_hfr", "ac4_presentation", "ac4_playback",
-                                                          "ac4_grouped_channels", "ac4_embedded", "ac4_oamd_width"])
+                                                          "ac4_grouped_channels", "ac4_embedded", "ac4_oamd_width",
+                                                          "ac4_oamd_anchors"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -1393,6 +1394,7 @@ class PackageTests(unittest.TestCase):
                         {"abi": abi83, "features": [*prediction, "mpegh_fd_hoa_directions"]},
                         {"abi": {"major": 1, "minor": 89}, "features": [*vector, "mpegh_fd_hoa_huffman"]},
                         {"abi": {"major": 1, "minor": 90}, "features": [*vector, "mpegh_fd_hoa_codebook"]},
+                        {"abi": {"major": 1, "minor": 91}, "features": [*vector, "mpegh_fd_hoa_spatial_prediction"]},
                         {"abi": abi78, "features": higher}, {"abi": abi82, "features": spatial},
                         {"abi": abi77, "features": spatial}, {"abi": abi78, "features": spatial[:-1]},
                         {"abi": abi78, "features": [*interactive, "mpegh_fd_mae_downmix"]},
@@ -1477,7 +1479,11 @@ class PackageTests(unittest.TestCase):
         abi90 = {"major": 1, "minor": 90}
         width = [*embedded, "ac4_oamd_width"]
         sdk_package.check_ac4_asf({**metadata, "features": width, "abi": abi90}, {})
+        abi91 = {"major": 1, "minor": 91}
+        anchors = [*width, "ac4_oamd_anchors"]
+        sdk_package.check_ac4_asf({**metadata, "features": anchors, "abi": abi91}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
+                        {"abi": abi90, "features": anchors}, {"abi": abi91, "features": width},
                         {"abi": abi89, "features": width}, {"abi": abi90, "features": embedded},
                         {"abi": abi88, "features": embedded}, {"abi": abi89, "features": grouped},
                         {"abi": abi86, "features": grouped}, {"abi": abi88, "features": playback},
@@ -1876,6 +1882,8 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["ac4_grouped_channels"])
         self.assertFalse(local["features"]["ac4_embedded"])
         self.assertFalse(local["features"]["ac4_oamd_width"])
+        self.assertFalse(local["features"]["ac4_oamd_anchors"])
+        self.assertFalse(local["features"]["mpegh_fd_hoa_spatial_prediction"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_huffman"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_codebook"])
         self.assertEqual(local["features"], other["features"])

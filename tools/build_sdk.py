@@ -130,6 +130,7 @@ AC4_ASF_EXTENSIONS = {
     "ac4_grouped_channels": 88,
     "ac4_embedded": 89,
     "ac4_oamd_width": 90,
+    "ac4_oamd_anchors": 91,
 }
 AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_wet": 66,

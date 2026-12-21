@@ -390,6 +390,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     The optional mpegh_fd_hoa_huffman capability (ABI 1.89) adds NbitsQ=6..15.
     With mpegh_fd_hoa_codebook (ABI 1.90) it accepts supported NbitsQ=4
     dictionaries. Dictionary 0 also needs mpegh_fd_hoa_directions.
+    With mpegh_fd_hoa_spatial_prediction (ABI 1.91), direction slots also
+    support full-band spatial prediction.
     With mae=True, the bed or objects stream must carry
     a complete scene before the first AU.
     The initial selection uses the lowest preset ID, or the group defaults

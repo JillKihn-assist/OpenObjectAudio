@@ -11,12 +11,32 @@ from itertools import chain, groupby
 from typing import Iterable, Iterator
 
 from . import CapabilityError, Error, FEATURES, OK
-from .ac4 import Ac4Block, Ac4Interval, ObjectUpdate, Width, Zone
+from .ac4 import Ac4Block, Ac4Interval, Anchor, ObjectUpdate, Width, Zone
 from .render import LAYOUTS, RenderedBlock, Renderer
 from .scene import AdmDirectSpeaker, Element, Endpoint, GainRamp, SceneFrame, Update
 
 
-def _zone_targets(library, layout: str, block: Ac4Block):
+class _Screen(C.Structure):
+    _fields_ = [(name, C.c_double) for name in ("origin_x", "origin_z", "width_ratio", "height_ratio")]
+
+
+@dataclass(frozen=True)
+class Ac4Screen:
+    """Screen centre and size relative to the AC-4 room, TS 103 448 §5.1.2."""
+
+    origin_x: float = 0.5
+    origin_z: float = 0.0
+    width_ratio: float = 1.0
+    height_ratio: float = 1.0
+
+    def __post_init__(self):
+        if not (self.width_ratio > 0 and self.height_ratio > 0 and
+                self.width_ratio / 2 <= self.origin_x <= 1 - self.width_ratio / 2 and
+                abs(self.origin_z) + self.height_ratio <= 1):
+            raise ValueError("AC-4 screen must have positive dimensions and fit in the room")
+
+
+def _zone_targets(library, layout: str, block: Ac4Block, screen: _Screen | None):
     index, channels = LAYOUTS[layout]
     gains = (C.c_double * channels)()
     for u in block.object_updates:
@@ -25,7 +45,13 @@ def _zone_targets(library, layout: str, block: Ac4Block):
         point = ObjectUpdate(u.signal_index, u.sample_offset, u.ramp_samples, u.active,
                              u.gain, u.priority, u.x, u.y, u.z)
         zone = Zone(u.zone_mask, u.elevation, u.snap)
-        if any(u.width):
+        if u.screen_factor:
+            operation = "ac4_anchor_gains"
+            anchor = Anchor(u.screen_factor, u.depth_exponent, u.distance_factor)
+            status = library.call(operation, index, C.byref(point), C.byref(zone), u.divergence,
+                                  C.byref(Width(*u.width)), C.byref(anchor),
+                                  C.byref(screen) if screen is not None else None, gains, channels)
+        elif any(u.width):
             operation = "ac4_width_gains"
             status = library.call(operation, index, C.byref(point), C.byref(zone), u.divergence,
                                   C.byref(Width(*u.width)), gains, channels)
@@ -115,14 +141,17 @@ def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: 
                       tuple(ids), tuple(planes), tuple(elements))
 
 
-def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Iterator[RenderedBlock]:
+def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
+                   screen: Ac4Screen | None = None) -> Iterator[RenderedBlock]:
     """Render consecutive AC-4 AUs with bound OAMD.
 
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
     object mode with ajoc="objects", "wet", "adaptive" or "adaptive_core".
     Enable bind_divergence on the reader for horizontal divergence and
-    speaker zones, or bind_width for extent as well. Snap takes priority
-    over both divergence and width. A dedicated LFE
+    speaker zones, or bind_width for extent as well. With bind_anchors,
+    screen placement precedes panning and disables snap for screen-anchored
+    updates. The default screen spans the room. Distance is metadata only.
+    Other objects use snap before divergence and width. A dedicated LFE
     feeds only the LFE speaker and is omitted on stereo.
     Give each presentation its own iterator, including unselected intervals.
     Start a new iterator after a seek. To retain history, pass preroll AUs through
@@ -142,12 +171,17 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
     zones = library._capability(FEATURES.index("ac4_oamd_zones")).supported
     divergence = library._capability(FEATURES.index("ac4_oamd_divergence")).supported
     width = library._capability(FEATURES.index("ac4_oamd_width")).supported
+    anchors = library._capability(FEATURES.index("ac4_oamd_anchors")).supported
+    playback_screen = (_Screen(screen.origin_x, screen.origin_z, screen.width_ratio, screen.height_ratio)
+                       if screen is not None else None)
     legacy = nullcontext() if zones else library.renderer(
         layout, sample_rate=first.sample_rate, epoch=first.epoch, adm_cartesian="allocentric")
     with legacy as panner, library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch) as renderer:
         for block in chain((first,), stream):
             if not block.oamd_bound or not block.object_count:
                 raise ValueError("AC-4 rendering requires object signals with bound OAMD")
+            if not anchors and any(u.screen_factor for u in block.object_updates):
+                raise CapabilityError("ac4_oamd_anchors")
             if not width and any(any(u.width) for u in block.object_updates):
                 raise CapabilityError("ac4_oamd_width")
             if not divergence and any(u.divergence for u in block.object_updates):
@@ -163,7 +197,7 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
                 raise ValueError("render each AC-4 presentation in a separate iterator")
             planes = tuple(array("f") for _ in renderer.speakers)
             if panner is None:
-                points = _zone_targets(library, layout, block)
+                points = _zone_targets(library, layout, block, playback_screen)
             else:
                 targets = _point_targets(panner, block, origin)
                 origin += len(targets)
@@ -195,7 +229,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str) -> Itera
         renderer.drain()
 
 
-def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str) -> Iterator[RenderedBlock]:
+def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
+                    screen: Ac4Screen | None = None) -> Iterator[RenderedBlock]:
     """Render every bound object program and yield the selected loudspeaker blocks.
 
     Pass consecutive intervals from one Ac4Playback epoch. Each presentation
@@ -210,7 +245,7 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str) -
         buses = {}
         for identifier in first.programs:
             queue = deque()
-            renderer = render_objects(library, iter(queue.popleft, None), layout=layout)
+            renderer = render_objects(library, iter(queue.popleft, None), layout=layout, screen=screen)
             buses[identifier] = queue, stack.enter_context(closing(renderer))
 
         for interval in chain((first,), stream):

@@ -111,6 +111,9 @@ ooa_status OOA_CALL ac4_divergence_gains(uint32_t, const ooa_ac4_object_update*,
                                           double, double*, uint32_t) noexcept;
 ooa_status OOA_CALL ac4_width_gains(uint32_t, const ooa_ac4_object_update*, const ooa_ac4_zone*,
                                      double, const ooa_ac4_width*, double*, uint32_t) noexcept;
+ooa_status OOA_CALL ac4_anchor_gains(uint32_t, const ooa_ac4_object_update*, const ooa_ac4_zone*,
+                                      double, const ooa_ac4_width*, const ooa_ac4_anchor*,
+                                      const ooa_ac4_screen*, double*, uint32_t) noexcept;
 ooa_status OOA_CALL ac4_create(const ooa_ac4_config*, ooa_ac4_reader**) noexcept;
 void OOA_CALL ac4_destroy(ooa_ac4_reader*) noexcept;
 ooa_status OOA_CALL ac4_push(ooa_ac4_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_ac4_block*) noexcept;

@@ -313,7 +313,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(mpegh_interaction), OOA_FIELD_END(mpegh_select), OOA_FIELD_END(ac4_point_gains),
     OOA_FIELD_END(ac4_divergence_gains), OOA_FIELD_END(ac4_playback_create), OOA_FIELD_END(ac4_playback_destroy),
     OOA_FIELD_END(ac4_playback_push), OOA_FIELD_END(ac4_playback_finish), OOA_FIELD_END(ac4_playback_reset),
-    OOA_FIELD_END(ac4_playback_diagnostic), OOA_FIELD_END(ac4_playback_select), OOA_FIELD_END(ac4_width_gains))
+    OOA_FIELD_END(ac4_playback_diagnostic), OOA_FIELD_END(ac4_playback_select), OOA_FIELD_END(ac4_width_gains),
+    OOA_FIELD_END(ac4_anchor_gains))
 OOA_LAYOUT(ooa_mpegh_selection,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(preset_id),
     OOA_FIELD_END(control_count), OOA_FIELD_END(controls), OOA_FIELD_END(positions))
@@ -354,7 +355,8 @@ OOA_LAYOUT(ooa_ac4_block,
     OOA_FIELD_END(reserved_after_channel_mode), OOA_FIELD_END(object_update_count), OOA_FIELD_END(object_updates),
     OOA_FIELD_END(object_zones), OOA_FIELD_END(object_divergence), OOA_FIELD_END(rate_fraction),
     OOA_FIELD_END(audio_frame_rate_index), OOA_FIELD_END(presentation_index), OOA_FIELD_END(presentation_count),
-    OOA_FIELD_END(presentation_id), OOA_FIELD_END(presentation_id_present), OOA_FIELD_END(object_widths))
+    OOA_FIELD_END(presentation_id), OOA_FIELD_END(presentation_id_present), OOA_FIELD_END(object_widths),
+    OOA_FIELD_END(object_anchors))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))

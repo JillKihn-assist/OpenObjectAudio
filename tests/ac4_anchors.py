@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: Apache-2.0
+"""AC-4 screen coordinates, transmitted distance and loudspeaker PCM."""
+import argparse
+import math
+import sys
+import unittest
+
+from ac4_ajoc_cli import frame
+from ac4_direct_qmf import direct
+from ac4_divergence import point
+from ac4_objects_cli import check_pcm
+from ac4_precision import move
+from ac4_zones import point as zone_point
+from fixtures.ac4_adaptive import packet, timing
+from fixtures.ac4_anchors import anchor_frame, anchors
+from fixtures.ac4_hfr import RATES
+from fixtures.ac4_presentation_hfr import IDS, INDEX, packets
+from fixtures.ac4_width import OTHER_ONLY, XYZ
+
+
+DIRECT = dict(direct_objects=True, bind_oamd=True)
+DISTANCES = (1.1, 1.3, 1.6, 2, 2.5, 3.2, 4, 5, 6.3, 7.9, 10, 12.6, 15.8, 20, 25.1, 50.1)
+# EAR reference for the two virtual sources in ac4_width.py, screen zone only.
+FRONT = (.647769434076, .276528504401, .709877980029)
+
+
+def decode(*units, **options):
+    if 'ajoc' not in options:
+        options.update(DIRECT)
+    raw = b''.join(units)
+    with library.ac4_reader(bind_anchors=True, **options) as reader:
+        return list(reader.decode(raw[i:i+7] for i in range(0, len(raw), 7)))
+
+
+def values(u):
+    return u.screen_factor, u.depth_exponent, u.distance_factor
+
+
+def pair(x):
+    return math.cos(math.pi*x/2), math.sin(math.pi*x/2)
+
+
+def routes(x, y, z):
+    """Equal-power 5.1.4 splits. Only the lower front row has a centre."""
+    left, right = pair(x)
+    front, rear = pair(y)
+    low, high = pair(max(0, z))
+    centre, side = pair(abs(2*x-1))
+    return (low*front*side if x < .5 else 0, low*front*side if x > .5 else 0,
+            low*front*centre, 0, low*rear*left, low*rear*right,
+            high*front*left, high*front*right, high*rear*left, high*rear*right)
+
+
+class Anchors(unittest.TestCase):
+    def check_mix(self, block, output, *vectors, start=0, end=None):
+        self.assertEqual((output.start_sample, output.sample_count, len(output.planes)),
+                         (block.start_sample, block.frames, len(vectors[0])))
+        self.assertEqual(block.channels, len(vectors))
+        for j in range(block.channels):
+            self.assertTrue(any(block.pcm[j::block.channels]))
+        for ch, plane in enumerate(output.planes):
+            samples = plane[start:end]
+            sends = [(j, v[ch]) for j, v in enumerate(vectors) if v[ch]]
+            if not sends:
+                self.assertFalse(any(samples), ch)
+                continue
+            for i, sample in enumerate(samples, start):
+                terms = [gain*block.pcm[i*block.channels+j] for j, gain in sends]
+                self.assertAlmostEqual(sample, sum(terms), delta=3e-7*sum(map(abs, terms)) + 1e-12)
+
+    def render(self, block, *vectors, layout='5.1.4', screen=None):
+        if library.can_render_adm_allocentric():
+            output, = render_objects(library, [block], layout=layout, screen=screen)
+            self.check_mix(block, output, *vectors)
+
+    def test_opt_in(self):
+        for mode in ({}, dict(direct_objects=True), dict(ajoc='core')):
+            with self.assertRaises(ValueError):
+                library.ac4_reader(**mode, bind_anchors=True)
+        with self.assertRaises(TypeError):
+            library.ac4_reader(**DIRECT, bind_anchors=1)
+        for data in (anchors((0, 0)), anchors(distance=0)):
+            unit = direct(1, 0, 13, properties=timing(0, (0, 0)) + point(data))
+            with library.ac4_reader(**DIRECT, bind_width=True) as reader:
+                with self.assertRaises(ooa.Error) as error:
+                    reader.push(unit)
+            self.assertEqual((error.exception.status_name, error.exception.diagnostic['stage']),
+                             ('unsupported', 'oamd'))
+
+    def test_screen_geometry(self):
+        for params in ((.5, 0, 0, 1), (.5, 0, 1, 0), (.5, 0, -.1, 1), (.5, 0, 1, -.1),
+                       (.25, 0, .501, 1), (.75, 0, .501, 1), (.5, -.25, 1, .751), (.5, .25, 1, .751),
+                       (math.nan, 0, 1, 1), (.5, math.inf, 1, 1), (.5, 0, math.nan, 1), (.5, 0, 1, math.nan)):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                Ac4Screen(*params)
+
+    def test_screen_scale(self):
+        # The screen touches the right wall and the ceiling. Its bottom
+        # edge lies above the main plane, so signed heights matter before panning.
+        screen = Ac4Screen(.75, .625, .5, .375)
+        for code in range(8):
+            depth = code % 4
+            exponent = (.25, .5, 1, 2)[depth]
+            for y in (0, 17, 62):
+                with self.subTest(code=code, y=y):
+                    fields = timing(0, (0, 0)) + zone_point(13, y, -4, 0, snap=True)[:-1]
+                    block, = decode(direct(1, 0, 13, properties=fields + anchors((code, depth))))
+                    u, = block.object_updates
+                    x, d, z = 13/62, y/62, -4/15
+                    factor = (code+1)/8
+                    self.assertEqual((u.x, u.y, u.z, u.snap), (x, d, z, True))
+                    self.assertEqual(values(u), (factor, exponent, 0))
+                    # TS 103 448 §5.1.2.3. Project toward the screen by a
+                    # fraction of the remaining displacement on each axis.
+                    weight = factor*(1-d**exponent)
+                    sx = x + weight*.5*(1-x)
+                    sz = z + weight*.625*(1-z)
+                    self.render(block, routes(sx, d, sz), screen=screen)
+                    self.render(block, routes(sx, d, 0)[:6], layout='5.1', screen=screen)
+
+    def test_distance_and_snap(self):
+        # A distance by itself preserves snap even with custom geometry.
+        screen = Ac4Screen(.25, -.5, .5, .5)
+        reference, = decode(direct(1, 0, 13))
+        for code, distance in [*enumerate(DISTANCES), (math.inf, math.inf)]:
+            fields = timing(0, (0, 0)) + point(anchors(distance=code), x=19, mask=0, snap=True)
+            block, = decode(direct(1, 0, 13, properties=fields))
+            self.assertEqual(values(block.object_updates[0]), (0, 0, distance))
+            self.assertEqual(block.pcm, reference.pcm)
+            self.render(block, (0, 0, 1, 0, 0, 0), layout='5.1', screen=screen)
+        # Even an implicit room-sized screen cancels snap. Distance has
+        # no contribution to gain, including at infinity.
+        for distance in (None, 0, math.inf):
+            data = anchors((0, 0), distance)
+            fields = timing(0, (0, 0)) + point(data, x=19, mask=0, snap=True)
+            block, = decode(direct(1, 0, 13, properties=fields))
+            self.render(block, routes(19/62, 0, 0))
+
+    def test_screen_before_extent(self):
+        # With y=12/62 the factor is 50/62. A centred screen of width
+        # .256 maps x=1/62 to 19/62, the EAR reference in ac4_width.py.
+        data = anchors((7, 2), math.inf, width=XYZ, divergence=1)
+        fields = timing(0, (0, 0)) + point(data, x=1, y=12, z=7, mask=4, snap=True, gain=20)
+        block, = decode(direct(1, 0, 13, properties=fields))
+        u, = block.object_updates
+        self.assertEqual((u.width, u.divergence, u.zone_mask, u.snap),
+                         (tuple(v/31 for v in XYZ), .608529, 4, True))
+        self.assertEqual(values(u), (1, 1, math.inf))
+        vector = tuple(v*10**(-6/20) for v in FRONT) + (0,)*7
+        self.render(block, vector, screen=Ac4Screen(.5, 0, .256, 1))
+
+    def test_disabled_elevation_flattens_the_extent_after_screen_mapping(self):
+        if not library.can_render_adm_allocentric():
+            self.skipTest("requires speaker rendering")
+        # Filtered top channels alone do not remove the Z contribution to
+        # the panner's extent weights. Compare to the same source at Z=0.
+        def source(z, anchor):
+            group = zone_point(11, 12, z, 0, height=False)[:-1]
+            group += anchors(anchor, width=(11, 5, 5))
+            block, = decode(direct(1, 0, 13, properties=timing(0, (0, 0)) + group))
+            self.assertEqual(block.object_updates[0].z, z / 15)
+            return block
+
+        flat, elevated, screen_linked = source(0, None), source(12, None), source(0, (7, 2))
+        screen = Ac4Screen(.5, .5, 1, .5)
+        for layout in ('5.1.2-top-front', '5.1.2', '5.1.4', '7.1.2', '7.1.4', '9.1.6'):
+            with self.subTest(layout=layout):
+                ref, = render_objects(library, [flat], layout=layout)
+                self.assertTrue(any(ref.planes[0]))
+                for block in (elevated, screen_linked):
+                    out, = render_objects(library, [block], layout=layout, screen=screen)
+                    self.assertTrue(out.planes == ref.planes)
+
+    def test_two_signals_and_group_reset(self):
+        block, = decode(anchor_frame())
+        check_pcm(self, 2, 3, block.pcm)
+        self.assertEqual([(u.signal_index, u.sample_offset, values(u)) for u in block.object_updates],
+                         [(0, 0, (.625, .5, 10)), (1, 0, (.5, 2, math.inf)),
+                          (0, 32, (0, 0, 0)), (1, 32, (.5, 2, math.inf))])
+        if library.can_render_adm_allocentric():
+            # Only signal 0 restores snap. Signal 1 splits between L
+            # and Tfl at one third of the height throughout the block.
+            output, = render_objects(library, [block], layout='5.1.2-top-front')
+            steady = (math.sqrt(.75), 0, 0, 0, 0, 0, .5, 0)
+            self.check_mix(block, output, FRONT + (0,)*5, steady, end=32)
+            self.check_mix(block, output, (0, 0, 1, 0, 0, 0, 0, 0), steady, start=32)
+
+    def test_reuse_and_interrupted_ramp(self):
+        # A position-only update carries anchors. A later distance-only
+        # group clears screen and restores snap before the ramp ends.
+        start = timing(15, (0, 0), (12, 1))
+        start += point(anchors((7, 2), 0), x=0, mask=0, snap=True) + move(2, 0, 0, (0, None, None))
+        end = timing(0, (0, 0), (8, 0)) + OTHER_ONLY + anchors(distance=15) + [(2, 2)]  # Inactive.
+        units = [direct(1, n, INDEX, properties=p) for n, p in enumerate((start, timing(0), end))]
+        for qmf in ((False, True) if library.capabilities()['ac4_direct_qmf'] else (False,)):
+            blocks = decode(*units, direct_qmf=qmf)
+            self.assertEqual([(b.start_sample+u.sample_offset, u.ramp_samples, u.x, values(u))
+                              for b in blocks for u in b.object_updates],
+                             [(15, 0, 0, (1, 1, 1.1)), (399, 512, 11/310, (1, 1, 1.1)),
+                              (800, 0, 11/310, (0, 0, 50.1)), (1056, 0, .5, (0, 0, 0))])
+            if not library.can_render_adm_allocentric():
+                continue
+            screen = Ac4Screen(.5, 0, .5, 1)
+            outputs = list(render_objects(library, blocks, layout='2.0', screen=screen))
+            self.assertEqual([o.sample_count for o in outputs], [400, 400, 401])
+            for block, out in zip(blocks, outputs):
+                for ch, (a, b) in enumerate(zip(pair(.25), pair(.25+11/620))):
+                    for i, source in enumerate(block.pcm):
+                        t = block.start_sample+i
+                        gain = a + (b-a)*max(0, t-398)/513
+                        if t >= 800:
+                            gain = float(ch == 0)
+                        if t < 15 or t >= 1056:
+                            gain = 0
+                        self.assertAlmostEqual(out.planes[ch][i], source*gain, delta=2e-9)
+
+    def test_truncated_fields_and_recovery(self):
+        first = direct(1, 0, INDEX, properties=timing(0, (0, 0)) + point(anchors((0, 0), math.inf)))
+        with library.ac4_reader(**DIRECT, bind_anchors=True) as reader:
+            for mask in (2, 4):
+                # Zero-offset timing leaves three bits after the mask. The
+                # depth or finite distance would run into the audio payload.
+                fields = [(0b10, 2), (1, 3), (0, 8)] + OTHER_ONLY + [(0, 1), (mask, 4)]
+                self.assertEqual(reader.push(first), (len(first), None))
+                with self.assertRaises(ooa.Error) as failure:
+                    reader.push(direct(1, 1, INDEX, properties=fields))
+                diag = failure.exception.diagnostic
+                self.assertEqual((failure.exception.status_name, diag['stage'], diag['byte'], diag['access_unit']),
+                                 ('corrupt', 'oamd', len(first), 1))
+                reader.reset(epoch=9)
+            fresh = direct(1, 0, INDEX, properties=timing(0, (0, 0)) + point(anchors((7, 3))))
+            block, = reader.decode([fresh[:2], fresh[2:]])
+            self.assertIs(reader.finish(), ooa.END)
+        self.assertEqual((block.epoch, block.access_unit, block.start_sample, values(block.object_updates[0])),
+                         (9, 0, 0, (1, 2, 0)))
+
+    def test_fragmented_playback(self):
+        # ID 33 changes anchors on every AU. ID 1 assembles four fragments
+        # per AU and sets its sole target while that bus is unselected.
+        short, long = [], []
+        for i in range(12):
+            data = anchors((i % 7, 2), i)
+            fields = point(data, x=0) if i == 0 else OTHER_ONLY + data
+            short.append(direct(1, i, INDEX, properties=timing(0, (0, 0)) + fields))
+        for i in range(3):
+            fields = timing(0) if i else timing(0, (0, 0)) + point(anchors((7, 1), math.inf), x=62)
+            long.append(direct(1, i, RATES[INDEX, 4], properties=fields))
+        modes = {key: dict(**DIRECT, hfr=True, bind_anchors=True) for key in IDS}
+        with library.ac4_playback(modes) as playback:
+            stream = playback.decode(packets((short, long), (1, 4)))
+            intervals = []
+            for key in (IDS[0], IDS[1], IDS[0]):
+                playback.select(key)
+                intervals.append(next(stream))
+            self.assertEqual(list(stream), [])
+        self.assertEqual([len(i.selected) for i in intervals], [4, 1, 4])
+        queued = [block for i in intervals for block in i.programs[IDS[0]]]
+        self.assertEqual([values(b.object_updates[0]) for b in queued],
+                         [((i % 7 + 1)/8, 1, DISTANCES[i]) for i in range(12)])
+        delayed = [i.programs[IDS[1]][0] for i in intervals]
+        self.assertEqual([(b.access_unit, b.rate_fraction, len(b.object_updates)) for b in delayed],
+                         [(0, 4, 1), (4, 4, 0), (8, 4, 0)])
+        self.assertEqual(values(delayed[0].object_updates[0]), (1, .5, math.inf))
+        if library.can_render_adm_allocentric():
+            screen = Ac4Screen(.375, 0, .5, 1)
+            audio = list(render_playback(library, intervals, layout='2.0', screen=screen))
+            self.assertEqual(len(audio), 9)
+            selected = [b for i in intervals for b in i.selected]
+            for block, output in zip(selected, audio):
+                x = .625 if block.rate_fraction == 4 else (block.access_unit % 7 + 1)/64
+                self.check_mix(block, output, pair(x))
+
+    def test_ajoc(self):
+        if not args.objects:
+            self.skipTest('requires A-JOC tables')
+        # Two schedules share timing. Each schedule has its own first
+        # dynamic object, and both keep the LFE out of screen scaling.
+        lfe = [(2, 3)]
+        left = point(anchors((3, 2), 4), x=0)
+        down = timing(0, (0, 0)) + lfe + left
+        up = [(1, 2)] + lfe + point(anchors((7, 1)), x=62) + point(anchors(distance=math.inf), x=0)
+        unit = packet(1, True, 0, wet=True, dmx=down, umx=up)
+        hold = packet(1, True, 1, wet=True, dmx=timing(0, (0, 0)) + lfe + [(6, 4)],
+                      umx=[(1, 2)] + lfe + [(6, 4)]*2)
+        screen = Ac4Screen(.5, .5, .5, .5)
+        direct_lfe = (0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+        for mode, expected, vectors in (
+                ('adaptive_core', [(.5, 1, 2.5)], [routes(.125, 0, .25)]),
+                ('adaptive', [(1, .5, 0), (0, 0, math.inf)], [routes(.75, 0, .5), routes(0, 0, 0)])):
+            blocks = decode(unit, hold, ajoc=mode)
+            self.assertEqual(len(blocks), 2)
+            for block in blocks:
+                self.assertTrue(block.lfe_first)
+                self.assertEqual(list(map(values, block.object_updates)), [(0, 0, 0), *expected])
+            if library.can_render_adm_allocentric():
+                out = list(render_objects(library, blocks, layout='5.1.4', screen=screen))
+                self.assertEqual(len(out), 2)
+                for block, output in zip(blocks, out):
+                    self.check_mix(block, output, direct_lfe, *vectors)
+        static = frame(3, 0, objects=1, update_fields=timing(0, (0, 0)) + left)
+        for mode in ('objects', 'wet'):
+            block, = decode(static, ajoc=mode)
+            self.assertEqual(values(block.object_updates[0]), (.5, 1, 2.5))
+            self.render(block, routes(.125, 0, .25), screen=screen)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('library')
+    parser.add_argument('python_dir')
+    parser.add_argument('--objects', action='store_true')
+    args = parser.parse_args()
+    from python_wrapper_tests import preload_sanitizer
+    preload_sanitizer(args.library)
+    sys.path.insert(0, args.python_dir)
+    import ooa
+    from ooa.ac4_scene import Ac4Screen, render_objects, render_playback
+    library = ooa.Library(args.library)
+    unittest.main(argv=sys.argv[:1])

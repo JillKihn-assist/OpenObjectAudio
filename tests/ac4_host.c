@@ -37,6 +37,9 @@ enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_s
 enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
 
 static size_t block_minimum(void) {
+#if OOA_ABI_MINOR >= 91
+    if (api.abi_minor >= 91) return END_FIELD(ooa_ac4_block, object_anchors);
+#endif
 #if OOA_ABI_MINOR >= 90
     if (api.abi_minor >= 90) return END_FIELD(ooa_ac4_block, object_widths);
 #endif
@@ -96,6 +99,9 @@ static void check_stereo(const ooa_ac4_block* b, unsigned au, int raw, float* sa
 #endif
 #if OOA_ABI_MINOR >= 90
     if (api.abi_minor >= 90) CHECK(!b->object_widths);
+#endif
+#if OOA_ABI_MINOR >= 91
+    if (api.abi_minor >= 91) CHECK(!b->object_anchors);
 #endif
     CHECK(b->lookahead_access_units == 1 && b->input_dialnorm_dbfs == (au ? -24.25 : -23));
     CHECK(b->drc_present == !au && b->dialogue_present == !au && b->emdf_payloads == au);
@@ -1660,6 +1666,7 @@ static void object_widths(ooa_ac4_config config, unsigned enabled) {
     CHECK(api.ac4_reset(reader, epoch + 1) == OOA_OK);
     push(reader, frame, sizeof(frame), &b, OOA_NEED_INPUT, sizeof(frame));
     push(reader, no_updates, sizeof(no_updates), &b, OOA_OK, sizeof(no_updates));
+    guard(&b, minimum);
     CHECK(b.written_size == minimum && b.epoch == epoch + 1 && !b.access_unit && b.source_bytes == sizeof(frame));
     direct_pair(&b);
     CHECK(b.object_updates && b.object_zones && b.object_divergence && b.object_widths);
@@ -1691,6 +1698,151 @@ static void object_widths(ooa_ac4_config config, unsigned enabled) {
     CHECK(api.ac4_finish(reader, &b) == OOA_OK && b.access_unit == 1 && b.start_sample == 1601);
     CHECK(!b.object_update_count && !b.object_widths);
     CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+}
+#endif
+
+#if OOA_ABI_MINOR >= 91
+_Static_assert(OOA_CAP_AC4_OAMD_ANCHORS == 62 && OOA_AC4_BIND_ANCHORS == 1048576u,
+               "ABI 1.91 OAMD anchor identifiers");
+
+static void anchor_targets(const ooa_ac4_block* b) {
+    const ooa_ac4_screen screen = {.75, .5, .5, .5};
+    /* TS 103 448 pseudocode 1 on signal 1. The screen maps (0,1/3)
+       to (1/2,2/3). Weight (1 - (1/2)^2)/2 gives (3/16,11/24).
+       Excluding the back leaves L/C and Tfl/Tfr as the two pairs. */
+    const double pi = acos(-1.), height = 11 * pi / 48, x = 3 * pi / 16;
+    const double shifted[8] = {
+        cos(height) * cos(x), 0, cos(height) * sin(x), 0, 0, 0,
+        sin(height) * cos(x / 2), sin(height) * sin(x / 2)
+    };
+    /* Signal 0, full screen. Normalized sum of the two EAR extent
+       vectors at -12/31 +/- .608529, as in ac4_width.py. */
+    const double spread[8] = {.647769434076, .276528504401, .709877980029};
+    const double snapped[8] = {0, 0, 1};
+    const double* expected[] = {spread, shifted, snapped, shifted};
+    CHECK(b->object_updates && b->object_zones && b->object_divergence && b->object_widths && b->object_anchors);
+    for (unsigned i = 0; i < 4; ++i) {
+        const ooa_ac4_object_update* u = b->object_updates + i;
+        const ooa_ac4_zone* z = b->object_zones + i;
+        const ooa_ac4_width* w = b->object_widths + i;
+        const ooa_ac4_anchor* a = b->object_anchors + i;
+        CHECK(u->signal_index == i % 2 && u->active && u->sample_offset == 32 * (i / 2) && !u->ramp_samples);
+        CHECK(z->snap && z->elevation && z->zone_mask == (i % 2 ? OOA_ZONE_EXCLUDE_BACK : OOA_ZONE_SCREEN_ONLY));
+        if (i % 2) {
+            CHECK(u->x == 0 && u->y == .5 && u->z == 1. / 3);
+            CHECK(a->screen_factor == .5 && a->depth_exponent == 2 && a->distance_factor == INFINITY);
+        } else if (!i) {
+            CHECK(a->screen_factor == .625 && a->depth_exponent == .5 && a->distance_factor == 10);
+        } else {
+            CHECK(!a->screen_factor && !a->depth_exponent && !a->distance_factor);
+        }
+        double gains[8];
+        CHECK(api.ac4_anchor_gains(OOA_5_1_2_TOP_FRONT, u, z, b->object_divergence[i], w, a,
+                                   i ? &screen : NULL, gains, 8) == OOA_OK);
+        for (unsigned ch = 0; ch < 8; ++ch) CHECK(fabs(gains[ch] - expected[i][ch]) < 1e-11);
+    }
+}
+
+static void object_anchors(ooa_ac4_config config, unsigned enabled) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_OAMD_ANCHORS};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const uint32_t width = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | OOA_AC4_BIND_ZONES |
+                           OOA_AC4_BIND_DIVERGENCE | OOA_AC4_BIND_WIDTH;
+    config.required_flags = width | OOA_AC4_BIND_ANCHORS;
+    if (api.abi_minor < 91) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.written_size >= END_FIELD(ooa_api_v1, ac4_anchor_gains) && api.ac4_anchor_gains);
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags = OOA_AC4_BIND_ANCHORS;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    const ooa_ac4_object_update point = {.active = 1, .gain = .25, .x = .375};
+    const ooa_ac4_zone zone = {.elevation = 1, .snap = 1};
+    const ooa_ac4_width zero = {0};
+    const ooa_ac4_anchor distance_only = {0, 0, INFINITY};
+    double gains[6];
+    CHECK(api.ac4_anchor_gains(OOA_5_1, &point, &zone, 0, &zero, &distance_only, NULL, gains, 6) ==
+          (enabled ? OOA_OK : OOA_UNSUPPORTED));
+    if (!enabled) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    /* Distance alone preserves both snap and level. */
+    for (unsigned ch = 0; ch < 6; ++ch) CHECK(gains[ch] == (ch == 2 ? .25 : 0));
+    const ooa_ac4_anchor invalid[] = {
+        {1.1, 1, 0}, {0, 1, 0}, {.5, 0, 0}, {.5, 2.1, 0}, {.5, NAN, 0}, {0, 0, 1}, {0, 0, -INFINITY}
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
+        CHECK(api.ac4_anchor_gains(OOA_5_1, &point, &zone, 0, &zero, &invalid[i], NULL,
+                                   gains, 6) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_anchor_gains(OOA_5_1, &point, &zone, 0, &zero, NULL, NULL, gains, 6) == OOA_INVALID_ARGUMENT);
+    const ooa_ac4_anchor linked = {1, 1, 0};
+    const ooa_ac4_screen outside[] = {
+        {.5, 0, 0, 1}, {.5, 0, 1, 0}, {.24, 0, .5, 1}, {.5, -.51, 1, .5}, {NAN, 0, 1, 1}
+    };
+    for (unsigned i = 0; i < sizeof(outside) / sizeof(*outside); ++i)
+        CHECK(api.ac4_anchor_gains(OOA_5_1, &point, &zone, 0, &zero, &linked, &outside[i],
+                                   gains, 6) == OOA_INVALID_ARGUMENT);
+    config.required_flags &= ~OOA_AC4_BIND_WIDTH;
+    create(config, OOA_INVALID_ARGUMENT);
+
+    /* fixtures.ac4_anchors.anchor_frame(). At sample 32 signal 0 resets
+       its other properties and signal 1 reuses all rendering data. */
+    static const uint8_t frame[] = {
+        0xac, 0x40, 0x00, 0x2f, 0x80, 0x04, 0xf3, 0x10, 0x00, 0x01, 0x2b, 0x4a, 0x33,
+        0x00, 0x60, 0x48, 0x06, 0x00, 0x60, 0x04, 0x00, 0xce, 0x04, 0x00, 0x08, 0xa6,
+        0x65, 0xd6, 0x3e, 0x58, 0xf6, 0x2a, 0x12, 0xc9, 0x01, 0xfa, 0xa9, 0x33, 0xe6,
+        0x00, 0x10, 0x30, 0x61, 0x03, 0x9c, 0x02, 0x05, 0x36, 0x00, 0x00, 0x20
+    };
+    config.required_flags = width;
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    push(reader, frame, sizeof(frame), &b, OOA_UNSUPPORTED, 0);
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.stage == OOA_STAGE_OAMD);
+    api.ac4_destroy(reader);
+
+    /* Decode the same two AUs without binding to check the complete
+       object signals across the update and the resampler drain. */
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS;
+    ooa_ac4_reader* plain = create(config, OOA_OK);
+    ooa_ac4_block ref = {.struct_size = sizeof(ref)};
+    push(plain, frame, sizeof(frame), &ref, OOA_NEED_INPUT, sizeof(frame));
+    push(plain, no_updates, sizeof(no_updates), &ref, OOA_OK, sizeof(no_updates));
+    CHECK(ref.pcm && ref.channels == 2 && ref.frames == 1601 && !ref.object_anchors);
+
+    config.required_flags = width | OOA_AC4_BIND_ANCHORS | OOA_AC4_PRESENTATION_INDEX | OOA_AC4_HFR;
+    reader = create(config, OOA_OK);
+    const uint32_t old = END_FIELD(ooa_ac4_block, object_widths);
+    const uint32_t minimum = END_FIELD(ooa_ac4_block, object_anchors);
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = old;
+    push(reader, frame, sizeof(frame), &b, OOA_ABI_MISMATCH, 0);
+    guard(&b, old);
+    b.struct_size = minimum;
+    push(reader, frame, sizeof(frame), &b, OOA_NEED_INPUT, sizeof(frame));
+    b.struct_size = minimum - 1;
+    push(reader, no_updates, sizeof(no_updates), &b, OOA_ABI_MISMATCH, 0);
+    guard(&b, minimum - 1);
+    b.struct_size = minimum;
+    push(reader, no_updates, sizeof(no_updates), &b, OOA_OK, sizeof(no_updates));
+    CHECK(b.written_size == minimum && b.epoch == epoch && !b.access_unit && b.source_bytes == sizeof(frame));
+    direct_pair(&b);
+    CHECK(memcmp(b.pcm, ref.pcm, 2 * b.frames * sizeof(float)) == 0);
+    anchor_targets(&b);
+    b.struct_size = minimum - 1;
+    CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+    b.struct_size = minimum;
+    CHECK(api.ac4_finish(reader, &b) == OOA_OK && b.access_unit == 1 && b.start_sample == 1601);
+    CHECK(!b.object_update_count && !b.object_anchors);
+    CHECK(api.ac4_finish(plain, &ref) == OOA_OK && ref.pcm && ref.channels == 2 && ref.frames == 1602);
+    CHECK(b.pcm && b.channels == 2 && b.frames == ref.frames);
+    CHECK(memcmp(b.pcm, ref.pcm, 2 * b.frames * sizeof(float)) == 0);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(plain);
     api.ac4_destroy(reader);
 }
 #endif
@@ -1740,6 +1892,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 90
     object_widths(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 91
+    object_anchors(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;
