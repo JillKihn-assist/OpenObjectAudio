@@ -1140,7 +1140,7 @@ ooa render input.ec3 --target binaural --native-profile ooa-room-v1 --binaural-f
 
 `ooa capabilities --library-path` 额外输出 `library_path`，记录能力查询函数所在动态库的加载路径。默认报告保持原字段。
 
-CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1.4` 和 `9.1.6`。其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前。`9.1.6` 输出 16 路，顺序同 `OOA_9_1_6`。以上 12、14 和 16 路布局的 `wave_mask` 为 0，实际顺序以 sidecar 的 `speakers` 为准。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
+CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1.4` 和 `9.1.6`。其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前。`9.1.6` 输出 16 路，顺序同 `OOA_9_1_6`。以上 12、14 和 16 路布局的 `wave_mask` 为 0。查看 JSONL 的 `segment` 记录确认顺序。JOC、ADM 和 DTS 使用 `speakers`，TrueHD 使用 `channel_order`。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
 
 `--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）、`ooa-isf-reference-v1`（ID 3）和 `ooa-isf-916-approx-v1`（ID 4）。`capabilities` 的 `native_render_profiles` 逐个查询这四个 ID，只列出 C 接口报告支持的项。
 

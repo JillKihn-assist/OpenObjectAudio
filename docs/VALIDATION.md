@@ -4,7 +4,7 @@
 
 ## ABI 1.92 的扬声器身份与 macOS 后端
 
-[7.1.6 和 9.1.4](rendering-oamd.md#716-和-914-目标)分别保留顶侧和前宽。两组 14 路 WAV 的 JSONL 报告均为 `wave_mask=0`，使用 `speakers` 确认身份。测试只在内存或文件中处理音频。
+[7.1.6 和 9.1.4](rendering-oamd.md#716-和-914-目标)分别保留顶侧和前宽。两组 14 路 WAV 的 JSONL 报告均为 `wave_mask=0`。JOC、ADM 和 DTS 从 `segment` 记录的 `speakers` 读取声道身份，TrueHD 从 `channel_order` 读取。测试只在内存或文件中处理音频。
 
 | 信号与入口 | 核对内容 |
 | --- | --- |
@@ -15,7 +15,11 @@
 | [动态 FFmpeg](../tests/macos_shared_backend.py) | 安装目录迁移后用原库和重建的替换库运行同一组宿主。静态与动态后端的十种布局 JOC 双床 WAV 逐字节一致，14 种 MPEG-H LC 声道配置共 165,888 个值一致 |
 | [对应源码](../tests/ffmpeg_source_kit.py) | 同一收据两次生成的源码包逐字节一致。对含文件 I/O 的构建，从源码包重建的三份动态库及收据均与原件相同 |
 
-macOS arm64 构建设定部署目标 14.0。检查 CLI、libooa、ADM 和 IAMF 的 Mach-O 最低系统版本。实测运行环境为较新的 macOS，14.0 系统运行仍需独立验证。ABI 交叉加载见[宿主核对](ABI_ACCEPTANCE.md#abi-192-的-14-路扬声器目标)。
+用同一份 `tests/c_api_room.ec3` 比较 1.91 与 1.92，原有八种扬声器目标乘以四个原生算法的 32 份 WAV 逐字节一致。此输入只激励顶后双床。
+
+[回调测试](../tests/oamd_realtime_measure.cpp)在 macOS arm64 Release 上以 48 kHz、256 样本、16 路输入离屏运行。两种 14 路布局各测 1,875 个周期，均无回调分配、欠载或超时。7.1.6 和 9.1.4 的最大执行时间分别为 24.83 和 45.12 µs。另一次各 937 个周期的测试中，9.1.4 发生一次唤醒迟到导致的超时。测量只覆盖该输入和调度环境。
+
+macOS arm64 构建设定部署目标 14.0。检查 CLI、libooa、ADM 和 IAMF 的 Mach-O 最低系统版本。本地专项测试另验证动态 FFmpeg，常规 SDK 工作流使用静态后端。实测运行环境为较新的 macOS，14.0 系统运行仍需独立验证。ABI 交叉加载见[宿主核对](ABI_ACCEPTANCE.md#abi-192-的-14-路扬声器目标)。
 
 ## ABI 1.91 的屏幕锚定与全带空间预测
 
