@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native ACE delivery, binding and edited-timeline seeks through the file CLI."""
+import argparse
+from array import array
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -20,6 +24,8 @@ DTS_UHD_ACE = 10
 STEREO = ["front_left", "front_right"]
 SURROUND = ["lfe", "centre", "surround_left", "surround_right", *STEREO]
 ORDER = "--dts-ace-order", ",".join(SURROUND)
+TEST_ORDER_514 = ["lfe", "centre", "top_rear_left", "top_rear_right",
+                  "top_front_left", "top_front_right", *SURROUND[2:]]
 
 
 class AceFileTests(unittest.TestCase):
@@ -80,6 +86,18 @@ class AceFileTests(unittest.TestCase):
         expected = b"".join(clip(pcm, start, start + count, channels) for start, count in cuts)
         self.assertTrue(actual == expected, f"range PCM mismatch for {source.name}, cuts {cuts}")
         return requests
+
+    def check_snapshot_reads(self, units, requests):
+        # On an unedited speaker timeline a non-origin checkpoint already
+        # owns the AU at its PCM cursor. Replay starts with the next packet.
+        self.assertGreater(requests[0]["checkpoint_frame"], 0)
+        for row in requests:
+            point = row["checkpoint_frame"]
+            self.assertEqual(row["preroll_frames"], row["start"] - point)
+            first = point // ace.N + 1 if point else 0
+            last = (row["start"] + row["count"] - 1) // ace.N
+            # The final window uses drain instead of an extra input AU.
+            self.assertEqual(row["bytes_read"], sum(map(len, units[first:last + 2])))
 
     def check_stereo_tones(self, count):
         planes = wave_planes(self.wav)
@@ -191,6 +209,17 @@ class AceFileTests(unittest.TestCase):
             ace.compare(planes[name], values, name)
         self.assertAlmostEqual(sum(planes["lfe"][:ace.N]) / ace.N, 4.48 / 128, delta=1e-7)
         self.check_ranges(self.raw, pcm, [(2047, 1), (1023, 2), (0, 1)], *ORDER, target="5.1")
+
+    def test_prediction_history_after_checkpoint_compaction(self):
+        # Different spectral pulses in each group expose a stale snapshot.
+        units = tuple(unit for order in ((0, 1, 2, 3), (1, 3, 2, 0), (3, 0, 1, 2))
+                      for unit in ace.pair_switches(order))
+        self.raw.write_bytes(b"".join(units))
+        opts = "--dts-ace-order", ",".join(TEST_ORDER_514)
+        pcm, _ = self.render(self.raw, *opts, target="5.1.4")
+        cuts = [(11 * ace.N, ace.N), (4 * ace.N - 5, 17), (0, 1), (11 * ace.N, ace.N)]
+        requests = self.check_ranges(self.raw, pcm, cuts, *opts, "--max-checkpoints", "4", target="5.1.4")
+        self.check_snapshot_reads(units, requests)
 
     def test_rem_row_order_and_source_order(self):
         units = ace.rem_frames()[:2]
@@ -310,7 +339,108 @@ class AceFileTests(unittest.TestCase):
                 self.assertEqual((diagnostic["byte"], diagnostic["au"], diagnostic["sample"]), (byte, 3, 3 * ace.N))
                 self.reject_render(path)
 
+    def androidx_units(self, data, dump):
+        # Use the Media3 extractor's own boundaries when constructing both
+        # MP4s. Arrays.hashCode(byte[]) treats the payload as signed bytes.
+        records = re.findall(r"sample (\d+):\s+time = (\d+)\s+flags = (\d+)\s+"
+                             r"data = length (\d+), hash ([0-9A-F]+)", dump.read_text(encoding="utf-8"))
+        self.assertEqual(len(records), 234)
+        units, offsets = [], []
+        pos = 0
+        for i, (index, time, flags, size, digest) in enumerate(records):
+            unit = data[pos:pos + int(size)]
+            self.assertEqual((int(index), int(time), int(flags)),
+                             (i, i * ace.N * 1_000_000 // 48000, int(unit.startswith(SYNC))))
+            checksum = 1
+            for value in memoryview(unit).cast("b"):
+                checksum = (31 * checksum + value) & 0xffffffff
+            self.assertEqual(checksum, int(digest, 16), f"AndroidX AU {i}")
+            units.append(unit)
+            offsets.append(pos)
+            pos += int(size)
+        self.assertEqual(pos, len(data))
+        return tuple(units), offsets
+
+    def check_androidx_planes(self, full, report, coded):
+        segment, = (r for r in report if r["type"] == "segment")
+        speakers = [s["name"] for s in segment["speakers"]]
+        self.assertCountEqual(speakers, TEST_ORDER_514)
+        pcm = array("f", full)
+        if sys.byteorder == "big":
+            pcm.byteswap()
+        for i, name in enumerate(speakers):
+            plane = pcm[i::len(speakers)]
+            expected = coded[TEST_ORDER_514.index(name)::len(speakers)]
+            self.assertTrue(any(plane) and all(map(math.isfinite, plane)), name)
+            self.assertTrue(plane.tobytes() == expected.tobytes(), f"wrong coded plane for {name}")
+
+    def test_androidx(self):
+        if not androidx:
+            self.skipTest("optional AndroidX elementary stream and Media3 dump")
+        source, dump, streams = androidx
+        data = ace.read_androidx(source)
+        units, offsets = self.androidx_units(data, dump)
+        self.raw.write_bytes(data)
+        partial = ["lfe", "centre"] + [None] * 8
+        self.inspect(self.raw, units, offsets, binding="partial", roles=partial)
+        self.reject_render(self.raw, target="5.1.4")
+
+        # The sample identifies C and LFE only. Inject the synthetic fixture's
+        # order to test routing without assuming the original pair identities.
+        # Cuts span sync AUs 93/187, changed predictions 138/185 and EOF.
+        edits = ((93 * ace.N - 7, 1103), (138 * ace.N - 31, 1721),
+                 (185 * ace.N + 2, 2170), (233 * ace.N, ace.N))
+        movies = []
+        for fragmented in (False, True):
+            entry = replace(track(units, 0x0180a03f), edits=edits if fragmented else (),
+                            edit_version=int(fragmented))
+            movie, positions = mp4(pcm_track(), entry, movie_clock=48000, fragmented=fragmented, fragment_size=187)
+            path = self.movie.with_name("fragmented.mp4") if fragmented else self.movie
+            path.write_bytes(movie)
+            self.inspect(path, units, positions[1], "--stream", "1", binding="partial", roles=partial)
+            movies.append((path, entry.edits))
+
+        caps = json.loads(subprocess.check_output([cli, "capabilities"]))
+        targets = {"5.1.4": 10}
+        if caps["scene_adapt_bed"]:
+            targets.update({"2.0": 2, "5.1": 6, "7.1": 8})
+        if caps["features"]["scene_binaural"]:
+            targets["binaural"] = 2
+        for prediction in ("uniform11", "unary21"):
+            _, coded = ace.decode(streams, data, prediction=prediction)
+            for target, channels in targets.items():
+                with self.subTest(prediction=prediction, target=target):
+                    opts = ["--dts-ace-order", ",".join(TEST_ORDER_514), "--dts-ace-prediction", prediction]
+                    if target not in ("5.1.4", "binaural"):
+                        opts.append("--adapt-bed")
+                    full, report = self.render(self.raw, *opts, target=target)
+                    self.assertEqual(len(full), len(units) * ace.N * channels * 4)
+                    if target == "5.1.4":
+                        self.check_androidx_planes(full, report, coded)
+                    for path, windows in movies:
+                        options = [*opts, "--stream", "1"]
+                        pcm, _ = self.render(path, *options, target=target)
+                        expected = (b"".join(clip(full, s, s + n, channels) for s, n in windows)
+                                    if windows else full)
+                        self.assertTrue(pcm == expected, f"sequential PCM mismatch for {path.name}")
+                        count = len(pcm) // (4 * channels)
+                        # Cover every sample out of order, including one repeat
+                        # across a splice or sync frame, with a small snapshot cap.
+                        a = (windows[0][1] if windows else 93 * ace.N) - 7
+                        b = (sum(n for _, n in windows[:2]) if windows else 185 * ace.N) - 31
+                        end = count - ace.N - 1
+                        cuts = [(end, count - end), (a, b - a), (0, a), (b, end - b), (a, 61)]
+                        requests = self.check_ranges(path, pcm, cuts, *options, "--max-checkpoints", "8",
+                                                     target=target)
+                        if not windows and target == "5.1.4":
+                            self.check_snapshot_reads(units, requests)
+
 
 if __name__ == "__main__":
-    cli = sys.argv[1]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cli")
+    parser.add_argument("--androidx", nargs=3, type=Path, metavar=("INPUT", "DUMP", "OOA_STREAMS"),
+                        help="demuxed AndroidX DTS-UHD sample, Media3 extractor dump and ooa_streams")
+    args = parser.parse_args()
+    cli, androidx = args.cli, args.androidx
     unittest.main(argv=[sys.argv[0]])
