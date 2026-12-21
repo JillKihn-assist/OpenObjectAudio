@@ -96,6 +96,8 @@ ooa_hdmi --inspect core.iec
 
 ## DTS-UHD 多突发
 
+[软件接收时钟](formats/dts-transport-reference.md)覆盖独立 ExSS LBR 与 DTS-UHD 的突发间隔、停送与恢复，并用独立裸流解析器核对常规 DTS-UHD 帧的边界与时刻。
+
 [IEC 61937-5 修订版 §5.3.5.2](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=7) 规定 Type IV profile 1 的一个序列承载一个音频帧。即使序列只有一个突发，载荷也以 MBControl 开头。Pc 的位 11–12 表示传输模式，取值 2、3 [留作后续定义](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=9)。DTS-UHD 的 Profile 2、3 描述编码内容，二者都可使用这里的传输模式。
 
 ### 选择载荷
