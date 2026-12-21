@@ -35,7 +35,9 @@ ooa_streams decode ac4-ajoc-adaptive movie.mp4 audio.f32le --coded-stream 1 --pr
 
 `--coded-stream` 选择 MP4 轨，`--presentation-id` 或 `--presentation` 再选择轨内节目。详细检查的第一行报告 `dsi_version`。DSI v0 使用帧内 TOC 序号。DSI v1 的 `dsi_presentations` 为声明总数，`dsi_programs` 按容器顺序列出已识别条目，保留跳过未知版本后的原始 `index`。有唯一且相符的映射时，`toc_index` 指向首个样本的 `programs`。该映射只表示目录一致，实际解码能力取决于所选模式和载荷。
 
-[解码路径](../../src/ac4/mp4.cpp)依据 [Part 2 附录 E.6.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=226) 先在 DSI v1 中选择，再按有效 ID 逐帧匹配 TOC。9 位扩展 ID 覆盖 5 位短 ID。匿名项要求两边都只有一个匿名呈现。省略选择参数时仍检查非空的 DSI v1，空 DSI 目录沿用单呈现 TOC。单组解码检查兼容级别、时钟、音频子流数、声道或对象编码，以及 A-JOC 模式与全频上下混数量。位置重排不影响按 ID 跟踪。详见[目录回归](../../tests/ac4_mp4.py)和[时钟与裁剪回归](../../tests/ac4_hfr_movie.py)。
+[解码路径](../../src/ac4/mp4.cpp)依据 [Part 2 附录 E.6.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=226) 先在 DSI v1 中选择，再按有效 ID 逐帧匹配 TOC。9 位扩展 ID 覆盖 5 位短 ID。匿名项要求两边都只有一个匿名呈现。省略选择参数时仍检查非空的 DSI v1，空 DSI 目录沿用单呈现 TOC。单组解码检查兼容级别、时钟、音频子流数、声道或对象编码，以及 A-JOC 模式与全频上下混数量。位置重排不影响按 ID 跟踪。
+
+版本 1 单组单子流的解码还会校验 [DSI 采样率倍频与声道组](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236)。声道呈现的 `dsi_presentation_ch_mode` 须与 TOC 的声道模式一致。同为七个主声道的布局还要区分后方、前宽和顶部扬声器。模式 0–10 按表 A.27 和附录 E.10.3 对照呈现、子流的全频组掩码。E.10.3 的计算省略 LFE 组，含 LFE 的模式以声道模式确定低频通道。详见[目录回归](../../tests/ac4_mp4.py)和[时钟与裁剪回归](../../tests/ac4_hfr_movie.py)。
 
 ## 按电影时间轴导出
 

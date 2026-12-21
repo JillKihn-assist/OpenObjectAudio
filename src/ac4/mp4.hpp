@@ -18,13 +18,13 @@ struct Mp4Config {
     // Single-group presentations are the current PCM decode profile.
     struct Group {
         bool present{}, hsf{}, channels{}, ajoc{}, static_downmix{};
-        unsigned count{}, downmix{}, upmix{};
+        unsigned count{}, downmix{}, upmix{}, rate_shift{}, channel_groups{};
     };
     struct Presentation {
         unsigned index{}, version{}, config{}, md_compat{};
         std::optional<Group> group;
-        std::optional<unsigned> id;
-        unsigned factor{}, fraction{1};
+        std::optional<unsigned> id, channel_mode;
+        unsigned factor{}, fraction{1}, channel_groups{};
         bool enabled{true}, valid_id{true};
     };
     unsigned dsi_version{}, bitstream_version{}, sample_rate{}, frame_rate_index{}, presentations{};

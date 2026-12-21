@@ -29,13 +29,18 @@ def dsi_v1(rate, fs=1, *, version=2, presentations=()):
     return bits(fields + [(1, 2), (0, 64)]) + b''.join(presentations)
 
 
-def mono_record(identifier=None, *, multiply=0, fraction=0):
-    # Part 2 E.10.1. A single mono group and an optional 9-bit ID override.
-    fields = [(31, 5), (7, 3), (identifier is not None, 1)]
+def channel_record(identifier=None, *, mode=0, compat=7, multiply=0, fraction=0,
+                   presentation=None, group=None, multiplier=0):
+    # Part 2 E.10–11. One group, optional extended ID. The speaker
+    # masks specify the full-band pairs in Table A.27.
+    mask = {0: 2, 1: 1, 3: 7, 4: 7, 5: 15, 6: 15, 7: 0x20007, 8: 0x20007, 9: 23, 10: 23}[mode]
+    fields = [(31, 5), (compat, 3), (identifier is not None, 1)]
     if identifier is not None:
         fields += [(identifier & 31, 5)]
-    body = bits(fields + [(multiply, 2), (fraction, 2), (0, 15), (1, 1), (0, 5), (1, 24), (0, 2),
-                          (5, 3), (1, 8), (0, 3), (1, 24), (0, 5)])
+    body = bits(fields + [(multiply, 2), (fraction, 2), (0, 15), (1, 1), (mode, 5),
+                          (mask if presentation is None else presentation, 24),
+                          (0, 2), (5, 3), (1, 8), (multiplier, 2), (0, 1),
+                          (mask if group is None else group, 24), (0, 5)])
     if identifier is not None and identifier >= 32:
         body += bits([(0, 6), (1, 1), (identifier, 9)])
     return bytes([1, len(body)]) + body
@@ -224,14 +229,14 @@ class Ac4Movies(MovieTest):
 
     def test_dsi_presentation_clocks(self):
         raw = two_clocks()
-        first, second = mono_record(1), mono_record(33, multiply=1)
+        first, second = channel_record(1), channel_record(33, multiply=1)
         for records in ([second, first], [second]):
             row, = self.check([raw], [4004], dsi=dsi_v1(8, presentations=records))
             self.assertEqual([(p['id'], p['rate_factor']) for p in row['programs']], [(1, 1), (33, 2)])
         # With no IDs there is no ordering guarantee between the two lists.
-        records = [mono_record(multiply=1), mono_record()]
+        records = [channel_record(multiply=1), channel_record()]
         self.check([two_clocks(False)], [4004], dsi=dsi_v1(8, presentations=records))
-        for records in ([mono_record(33)], [second, mono_record(1, fraction=1)]):
+        for records in ([channel_record(33)], [second, channel_record(1, fraction=1)]):
             data, pos = movie([raw], [4004], dsi=dsi_v1(8, presentations=records))
             self.assertEqual(self.inspect(data, fmt='ac4')[0]['presentations'], 2)
             self.assertIn(f'byte {pos}:', self.inspect(data, reject=True))
@@ -242,7 +247,7 @@ class Ac4Movies(MovieTest):
         for rate, delta, multiply, fraction in [(3, 8008, 3, 0), (3, 8008, 0, 1),
                                                 (8, 4004, 2, 0), (8, 4004, 0, 2), (8, 4004, 1, 1),
                                                 (11, 2002, 1, 0), (11, 2002, 0, 3)]:
-            record = mono_record(multiply=multiply, fraction=fraction)
+            record = channel_record(multiply=multiply, fraction=fraction)
             data, _ = movie([directory(rate)], [delta], dsi=dsi_v1(rate, presentations=[record]))
             self.inspect(data, fmt='ac4', reject=True)
 
@@ -336,11 +341,11 @@ class Ac4Selection(unittest.TestCase):
         two = objects(0, ids=(1, 33))
         for start in (None, 2**35):
             for bad in (object_record(enabled=False), object_record(7), b'\x09\x00',
-                        object_record(compat=0), object_record(compat=5), mono_record()):
+                        object_record(compat=0), object_record(compat=5), channel_record()):
                 with self.subTest(start=start, record=bad):
                     self.decode([one], [bad], start=start, reject=True)
             for bad in (object_record(33, compat=0), object_record(33, compat=5),
-                        mono_record(33)):
+                        channel_record(33)):
                 for option in (('--presentation', '0'), ('--presentation-id', '33')):
                     self.decode([two], [bad], *option, start=start, reject=True)
 
@@ -356,6 +361,58 @@ class Ac4Selection(unittest.TestCase):
         for records in ([], [record, record], [object_record(0)]):
             self.decode([packet], records, '--presentation', '0', reject=True)
         self.decode([objects(0, ids=(None, 7))], [record], '--presentation', '0', reject=True)
+
+    def test_grouped_channel_masks(self):
+        from fixtures.ac4_grouped_channels import frame
+
+        # E.10.3 omits bit 6. A .1 mode still carries LFE if its
+        # original-channel mask also names LFE explicitly.
+        for mode, full_band in ((0, 2), (1, 1), (3, 7), (4, 7), (6, 15), (8, 0x20007), (10, 23)):
+            unit = frame(mode, compat=7)
+            _, pcm = self.run_file(unit, kind='ac4-asf')
+            for lfe in (False, True):
+                mask = full_band | (64 if lfe else 0)
+                record = channel_record(mode=mode, group=mask, presentation=mask)
+                with self.subTest(mode=mode, lfe=lfe):
+                    if lfe and mode < 4:
+                        self.decode([unit], [record], kind='ac4-asf', reject=True)
+                    else:
+                        self.assertEqual(self.decode([unit], [record], kind='ac4-asf')[1], pcm)
+
+    def test_grouped_speaker_identity_and_edits(self):
+        from ac4_hfr_movie import track
+        from ac4_movie_cli import CODED, MOVIE
+        from ac4_surround_cli import SPEAKERS
+        from fixtures.ac4_grouped_channels import mixed
+        from fixtures.ac4_presentation_hfr import INDEX
+
+        # Only the channels are listed in dac4. Resolve the extended ID
+        # against both TOC orders, including at continuation samples.
+        def descriptor(mode, fraction, **options):
+            record = channel_record(33, mode=mode, compat=2, fraction=fraction//2, **options)
+            return dsi_v1(INDEX, presentations=[record])
+
+        for mode, other in ((5, 7), (7, 9), (9, 5)):
+            for fraction in (1, 2, 4):
+                packets = mixed(mode, fractions=(fraction, 1))
+                _, pcm = self.run_file(b''.join(packets), '--presentation-id', '33', kind='ac4-asf')
+                for start in (None, 2**45 + 7):
+                    with self.subTest(mode=mode, fraction=fraction, start=start):
+                        # 2002 media ticks per packet, five per output sample.
+                        first = 2002*fraction//5 - 13
+                        cut = (51, (start or 0) + first*5)
+                        data = track(packets, INDEX, fraction, start=start, dsi=descriptor(mode, fraction),
+                                     edits=[cut, (7, -1), cut])
+                        report, direct = self.run_file(data, *CODED, '--presentation', '0', kind='ac4-asf')
+                        self.assertEqual((direct, report['presentation_id'], report['speakers']),
+                                         (pcm, 33, list(SPEAKERS[mode])))
+                        _, edited = self.run_file(data, *MOVIE, '--presentation-id', '33', kind='ac4-asf')
+                        excerpt = pcm[first*28:(first+51)*28]
+                        self.assertEqual(edited, excerpt + bytes(7*28) + excerpt)
+                        for bad in (descriptor(other, fraction), descriptor(mode, fraction, presentation=7),
+                                    descriptor(mode, fraction, group=7), descriptor(mode, fraction, multiplier=1)):
+                            wrong = track(packets, INDEX, fraction, start=start, dsi=bad)
+                            self.run_file(wrong, *CODED, '--presentation', '0', kind='ac4-asf', reject=True)
 
     def test_part1_dsi_versions(self):
         from ac4_mono_cli import frame

@@ -85,10 +85,11 @@ class Dsi {
         g.channels = get(1);
         g.count = get(8);
         for (unsigned i = 0; i < g.count; ++i) {
-            skip(2);
+            g.rate_shift = get(2);
             if (get(1)) skip(5); // bitrate indicator
             if (g.channels) {
-                skip(24);
+                skip(6);
+                g.channel_groups = get(18);
             } else {
                 g.ajoc = get(1);
                 if (g.ajoc) {
@@ -124,8 +125,10 @@ class Dsi {
             skip(5 + 10); // EMDF
             if (get(1)) {
                 const auto mode = get(5);
+                p.channel_mode = mode;
                 if (mode >= 11 && mode <= 14) skip(3);
-                skip(24);
+                skip(6);
+                p.channel_groups = get(18);
             }
             if (get(1) && get(1)) skip(2); // different channel-coded core
             if (get(1)) {
@@ -312,6 +315,28 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
         if (g.count != group.audio.size()) return {.error = "AC-4 group width disagrees with dac4"};
         if (g.count == 1) {
             const auto& audio = group.audio.front();
+            // Annex E.10 and §6.3.3.1.27. For a single channel bed
+            // the presentation mode is the substream mode. Equal widths
+            // can identify different pairs of speakers in modes 5–10.
+            if (selected.channel_mode != audio.channel_mode)
+                return {.error = "AC-4 presentation channel mode disagrees with dac4"};
+            if ((config.sample_rate << g.rate_shift) != audio.sample_rate)
+                return {.error = "AC-4 substream sampling rate disagrees with dac4"};
+            if (audio.channel_mode && *audio.channel_mode <= 10) {
+                // E.10.3 and Table A.27. Modes 0–10 carry no optional
+                // full-band pairs. E.10.3 omits the LFE bit, so use the
+                // exact channel mode to identify LFE in a .1 layout.
+                const auto mode = *audio.channel_mode;
+                unsigned mask = mode == 0 ? 2u : mode == 1 ? 1u : mode == 2 ? 3u : 7u;
+                if (mode >= 5) {
+                    constexpr unsigned pairs[]{3, 17, 4}; // Back, wide, top front.
+                    mask |= 1u << pairs[(mode - 5) / 2];
+                }
+                const auto optional_lfe = mode >= 4 && mode % 2 == 0 ? 1u << 6 : 0u;
+                if ((selected.channel_groups & ~optional_lfe) != mask ||
+                    (g.channel_groups & ~optional_lfe) != mask)
+                    return {.error = "AC-4 channel groups disagree with dac4"};
+            }
             if (g.present != audio.substream_index.has_value() || g.hsf != audio.hsf_substream.has_value() ||
                 g.channels != audio.channel_mode.has_value() || g.ajoc != audio.ajoc ||
                 (g.ajoc && (g.static_downmix != audio.ajoc_static_downmix ||
