@@ -16,7 +16,7 @@
 
 播放中的限值取最小输出布局的一块立体声 float32 PCM，块长分别为 1,536、4,096 和 960 个样本，给活动队列的分块存储留出空间。取消后在每轮句柄销毁时采样，以首轮暖机后的用量为基准，限值取一个解码平面，ADM 此时每次最多读 64 个样本。每项测试还在原会话及重放渲染器销毁后，分别释放两帧的最后一个宿主引用，要求每次活跃分配至少减少该帧全部信号的 PCM 字节数。
 
-这些限值衡量固定素材和分块方式下的增长，包含测试程序及依赖库经 ASan 计数的分配。采样间的瞬时峰值、预先分配的空间和其他输入的最大用量需另行测量。各平台 Release 构建通过下述输入消费量、回调读取量和输出提交量检查资源边界，进程内存快照用于观察趋势。
+这些限值衡量固定素材和分块方式下的增长，包含测试程序及依赖库经 ASan 计数的分配。采样间的活跃分配峰值、预先分配的空间和其他输入的最大用量仍需另行测量。各平台 Release 构建通过下述输入消费量、回调读取量和输出提交量检查资源边界，进程内存快照用于观察趋势。
 
 ## E-AC-3/JOC
 
@@ -37,17 +37,20 @@ ctest --test-dir /tmp/ooa-build --output-on-failure -R '^ooa\.stream_lifetime$'
 
 ## 进程内存快照
 
-显式指定每周期单位数时，各程序记录基线、整段播放的四分位点，以及会话销毁和持有帧释放后的进程内存快照。E-AC-3/JOC 另记录暖机点、排空后和解码器 reset 后的快照。表中的字段均以字节计。
+显式指定每周期单位数时，各程序记录基线、整段播放的四分位点，以及会话销毁、持有帧释放和末次取消后的进程内存。`cancelled` 行沿用最后一次完整播放的周期和位置。E-AC-3/JOC 另记录暖机点、排空后和解码器 reset 后的快照。表中的字段均以字节计。
 
 | 平台 | 字段 | 含义 |
 | --- | --- | --- |
 | macOS | `rss_bytes` | `TASK_VM_INFO.resident_size`，当前驻留集。 |
+| macOS | `peak_rss_bytes` | `TASK_VM_INFO.resident_size_peak`，进程驻留集峰值。 |
 | macOS | `footprint_bytes` | `TASK_VM_INFO.phys_footprint`，内核归计到进程的物理内存占用。 |
 | Linux | `rss_bytes` | `/proc/self/statm` 的 resident 页数乘系统页大小，近似当前驻留集。 |
+| Linux | `peak_rss_bytes` | [getrusage(RUSAGE_SELF)](https://man7.org/linux/man-pages/man2/getrusage.2.html) 的 `ru_maxrss`，从 KiB 换算为字节。 |
 | Windows | `working_set_bytes` | `PROCESS_MEMORY_COUNTERS_EX.WorkingSetSize`，当前工作集。 |
+| Windows | `peak_working_set_bytes` | [PROCESS_MEMORY_COUNTERS_EX.PeakWorkingSetSize](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex)，进程工作集峰值。 |
 | Windows | `private_commit_bytes` | `PROCESS_MEMORY_COUNTERS_EX.PrivateUsage`，进程的私有内存提交量，涵盖驻留与非驻留的私有提交内存。 |
 
-在这三个平台，显式采样失败时各项长测返回错误。其他平台运行相同功能验证，内存列标记为 `unavailable`。这些都是当前值，适合在同一平台与构建条件下观察趋势。进程快照涵盖库、宿主缓冲、动态链接库以及分配器缓存，分配器可在释放后保留已提交页面。
+在这三个平台，显式采样失败时各项长测返回错误。其他平台运行相同功能验证，内存列标记为 `unavailable`。峰值覆盖进程启动到该次读取之间的运行期，包含采样间隔内出现的驻留高点。重置解码器不会重置进程峰值。当前值适合在同一平台与构建条件下观察趋势。进程快照涵盖库、宿主缓冲、动态链接库以及分配器缓存，分配器可在释放后保留已提交页面。
 
 ## ADM/BW64
 

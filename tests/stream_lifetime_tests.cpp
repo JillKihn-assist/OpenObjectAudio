@@ -491,6 +491,7 @@ int main(int argc, char** argv) try {
     for (auto& output : outputs) output.renderer.reset();
     if (measure) checkpoint("fresh_sessions_destroyed", 4, count);
     cancel_stream(fixture, sequence_bit, held[0].digest);
+    if (measure) checkpoint("cancelled", 4, count);
     std::cout << "cycles=4 resets=2 aus_per_cycle=" << count
               << " scene_digest=" << std::hex << initial.scene.value;
     for (std::size_t i = 0; i < layouts.size(); ++i)

@@ -574,6 +574,7 @@ int main(int argc, char** argv) try {
     }
     checkpoint(measure, "fresh_sessions_destroyed", 7, count);
     cancel_queued(count, captures);
+    checkpoint(measure, "cancelled", 7, count);
     if (measure) {
         std::cout << "units_per_cycle=" << count;
         for (std::size_t i = 0; i < targets.size(); ++i)

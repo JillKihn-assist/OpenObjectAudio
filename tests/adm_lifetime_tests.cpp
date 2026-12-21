@@ -749,6 +749,7 @@ int main(int argc, char** argv) try {
     }
     checkpoint(measure, "fresh_sessions_destroyed", 6, frames);
     cancel_reader(source, captures[2]);
+    checkpoint(measure, "cancelled", 6, frames);
     if (measure) {
         std::cout << "samples_per_cycle=" << frames;
         for (std::size_t i = 0; i < layouts.size(); ++i)

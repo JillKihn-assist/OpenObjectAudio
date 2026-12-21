@@ -30,6 +30,7 @@ extern "C" std::size_t __sanitizer_get_current_allocated_bytes();
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #elif defined(__linux__)
+#include <sys/resource.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #ifndef NOMINMAX
@@ -124,9 +125,8 @@ void cancellation_cycles(std::size_t plane_samples, Round&& cancel) {
     live.check("cancelled", plane_samples);
 }
 
-// One line of current process memory, in bytes, for the platforms the long
-// runs record; other platforms mark the values unavailable. unit names the
-// position's unit, such as au or sample.
+// Report the process high-water mark as well as the current reading, so
+// temporary allocations between checkpoints can show up in the long runs.
 inline void checkpoint(std::string_view phase, std::uint32_t cycle, std::string_view unit, std::uint64_t position) {
     std::cout << phase << " cycle=" << cycle << ' ' << unit << '=' << position;
 #if defined(__APPLE__)
@@ -134,19 +134,24 @@ inline void checkpoint(std::string_view phase, std::uint32_t cycle, std::string_
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     CHECK(task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS &&
           count >= TASK_VM_INFO_REV1_COUNT);
-    std::cout << " rss_bytes=" << info.resident_size << " footprint_bytes=" << info.phys_footprint;
+    std::cout << " rss_bytes=" << info.resident_size << " footprint_bytes=" << info.phys_footprint
+              << " peak_rss_bytes=" << info.resident_size_peak;
 #elif defined(__linux__)
     std::ifstream statm{"/proc/self/statm"};
     std::uint64_t virtual_pages{}, resident_pages{};
     CHECK(statm >> virtual_pages >> resident_pages);
     const auto page_size = sysconf(_SC_PAGESIZE);
     CHECK(page_size > 0);
-    std::cout << " rss_bytes=" << resident_pages * static_cast<std::uint64_t>(page_size);
+    struct rusage usage{};
+    CHECK(getrusage(RUSAGE_SELF, &usage) == 0);
+    std::cout << " rss_bytes=" << resident_pages * static_cast<std::uint64_t>(page_size)
+              << " peak_rss_bytes=" << static_cast<std::uint64_t>(usage.ru_maxrss) * 1024;
 #elif defined(_WIN32)
     PROCESS_MEMORY_COUNTERS_EX info{};
     info.cb = static_cast<DWORD>(sizeof(info));
     CHECK(K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&info), info.cb));
-    std::cout << " working_set_bytes=" << info.WorkingSetSize << " private_commit_bytes=" << info.PrivateUsage;
+    std::cout << " working_set_bytes=" << info.WorkingSetSize << " private_commit_bytes=" << info.PrivateUsage
+              << " peak_working_set_bytes=" << info.PeakWorkingSetSize;
 #else
     std::cout << " memory=unavailable";
 #endif
