@@ -32,7 +32,7 @@ ooa_streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timel
 
 ## 码流选择与身份
 
-[目录](ac4.md#声道与对象声明)要求码流版本 2。[所选呈现](ac4.md#选择呈现)为已启用的版本 1，含一个本地组和一个[整帧或分片传输](ac4.md#分片对象解码)的音频子流，`b_alternative=0`、`b_ajoc=1`。静态下混的 `b_static_dmx=1`，自适应下混取 0。根据 [Part 2 §6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)，静态下混使用 `audio_data_chan`。自适应下混使用 `var_channel_element`，即使同样包含 5 路全频信号也属于另一种编码。§5.7.2.1 的输入轮换适用于后者。
+[目录](ac4.md#声道与对象声明)支持码流版本 2 和版本 1 的[内嵌呈现](ac4.md#内嵌呈现)。[所选呈现](ac4.md#选择呈现)为已启用的版本 1，含一个本地组和一个[整帧或分片传输](ac4.md#分片对象解码)的音频子流，`b_alternative=0`、`b_ajoc=1`。静态下混的 `b_static_dmx=1`，自适应下混取 0。根据 [Part 2 §6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)，静态下混使用 `audio_data_chan`。自适应下混使用 `var_channel_element`，即使同样包含 5 路全频信号也属于另一种编码。§5.7.2.1 的输入轮换适用于后者。
 
 文件摘要中的 `ajoc_downmix_count` 和 `object_count` 分别是目录声明的核心下混数和完整对象数，都计入显式 LFE。实际导出的信号数以 `channels` 为准。只有对象导出提供 `objects`。例如 5.1 下混重构出 3 路动态对象和 1 路 LFE，核心和对象命令均报告 `ajoc_downmix_count=6`、`object_count=4`，分别导出 6 路和 4 路。宿主端静态核心下混的 `channel_mode` 为 3 或 4，对象数为零。
 

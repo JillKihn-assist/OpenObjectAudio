@@ -66,6 +66,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.86 | `ac4_playback`、`mpegh_fd_hoa_variable` |
 | 1.87 | `mpegh_fd_hoa_vectors` |
 | 1.88 | `ac4_grouped_channels` |
+| 1.89 | `ac4_embedded`、`mpegh_fd_hoa_huffman` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -108,6 +109,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `multichannel=True` | 1.62 | `ac4_asf_multichannel` | 默认布局及 5.0、5.1 |
 | `seven_channels=True` | 1.63 | `ac4_asf_seven_channels` | 上述布局及 7.0、7.1 |
 | `grouped_channels=True` | 1.88 | `ac4_grouped_channels` | [Part 2 单组声道](formats/ac4.md#part-2-声道组)，可与以上声道宽度、`hfr=True`、呈现选择器合用 |
+| 沿用声道组或对象选项 | 1.89 | `ac4_embedded` | 接收码流版本 1 的[内嵌呈现](formats/ac4.md#内嵌呈现)，声道输入仍需 `grouped_channels=True` |
 | `direct_objects=True` | 1.64 | `ac4_direct_objects` | 1、2、3 或 5 路直接动态对象 |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
@@ -150,7 +152,7 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
-直接对象模式接收 `bitstream_version=2`、`presentation_version=1` 的呈现。每个所选呈现限一个动态对象组、一个本地音频子流，排除替代呈现与 LFE。
+直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现限一个动态对象组、一个本地音频子流，排除替代呈现与 LFE。
 
 [A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 
@@ -286,7 +288,7 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
 | `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
-| `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_variable` 时支持[额外环境分量重分配](formats/mpegh-main.md#可变环境分配)。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽。`mpegh_fd_hoa_vectors` 允许[直传标量向量](formats/mpegh-main.md#标量量化向量)及无固定槽输入 |
+| `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_variable` 时支持[额外环境分量重分配](formats/mpegh-main.md#可变环境分配)。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽。`mpegh_fd_hoa_vectors` 允许[直传标量向量](formats/mpegh-main.md#标量量化向量)及无固定槽输入。`mpegh_fd_hoa_huffman` 另允许 [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)，需本地码表 |
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1），例如 9.1.6 的 16 路信号。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 

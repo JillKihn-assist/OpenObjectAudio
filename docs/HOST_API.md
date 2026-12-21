@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.88。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.89。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -55,6 +55,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.84 | `OOA_CAP_AC4_HFR` | 在直接对象或 A-JOC 模式上追加 `OOA_AC4_HFR` | [两片或四片的编码帧](formats/ac4.md#分片对象解码)，兼容普通帧 |
 | 1.85 | `OOA_CAP_AC4_PRESENTATION` | 追加 `OOA_AC4_PRESENTATION_INDEX` 或 `OOA_AC4_PRESENTATION_ID` | 选择一个声道节目、直接对象或 A-JOC 呈现 |
 | 1.88 | `OOA_CAP_AC4_GROUPED_CHANNELS` | 在声道模式上追加 `OOA_AC4_GROUPED_CHANNELS` | 同时接受版本 2 码流中的单组声道呈现。可与 `OOA_AC4_HFR` 和呈现选择器组合 |
+| 1.89 | `OOA_CAP_AC4_EMBEDDED` | 沿用所选声道、直接对象或 A-JOC 模式 | 接受码流版本 1 配置 7 的[内嵌呈现](formats/ac4.md#内嵌呈现)。内嵌声道仍需 `OOA_AC4_GROUPED_CHANNELS` |
 
 关闭 ASF 的构建报告 `supported=0`。旧库遇到新增的能力查询或创建标志时返回 `OOA_UNSUPPORTED`。读取器遇到选项范围外的有效布局时，`ac4_push` 也返回 `OOA_UNSUPPORTED`。`OOA_AC4_ASF_SEVEN_CHANNELS` 包含 `OOA_AC4_ASF_MULTICHANNEL` 的全部布局。同一 epoch 内布局固定，`ac4_reset` 保留输入模式和创建选项。直接对象与声道布局标志互斥。单独设置 `OOA_AC4_BIND_OAMD` 或 `OOA_AC4_DIRECT_QMF` 返回 `OOA_INVALID_ARGUMENT`。
 
@@ -180,6 +181,8 @@ ABI 1.82 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_HIGHER`。成功后用 `
 ABI 1.83 新增两个零标志查询。支持 `OOA_CAP_MPEGH_FD_PREDICTION` 时，声道对根据码流自动选择[预测立体声](formats/mpegh-main.md#预测立体声)。支持 `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` 时，可在上述两位上追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`，读取[方向与环境混合声场](formats/mpegh-main.md#方向与环境混合声场)。`channels` 始终为输出分量数。例如二阶声场即使只用两个传输槽，也应按九路分配输出。常规 SDK 关闭方向表，原有固定环境模式仍可用。
 
 ABI 1.86 的 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 表示在 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER` 下支持[额外环境分量的逐帧分配](formats/mpegh-main.md#可变环境分配)。仅含环境和空槽时可直接使用常规 SDK。方向型槽还需指定 `OOA_MPEGH_FD_HOA_DIRECTIONS` 和包含方向节点的构建。
+
+ABI 1.89 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_HUFFMAN`。读取 [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)时沿用下列向量模式，启用本地码表后自动按传输槽选择量化方式。
 
 ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER | OOA_MPEGH_FD_HOA_VECTORS` 接收 [8 位标量向量](formats/mpegh-main.md#标量量化向量)。最低环境阶 M=−1 的配置也需要这组选项，包括当前各帧均为方向或额外环境槽的情况。含方向槽时再追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`。ABI 1.88 在同时启用这两个选项时支持[同槽换型](formats/mpegh-main.md#同槽方向与向量切换)。向量头和插值历史在预卷及裁剪前按传输槽推进，重置时清空。输出的 `channels` 仍由声场阶次决定。参见 [C11 样例及单块重试](../tests/mpegh_host.c)。
 

@@ -60,6 +60,15 @@ TOC 前缀止于 `payload_base`，语法见 [TS 103 190-1 §4.2.3.1](https://www
 
 Part 1 的呈现标识表示归属关系。[Part 2 §6.3.2.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157) 要求 `ac4_presentation_v1_info` 中显式提供的标识在当前目录内唯一。
 
+## 内嵌呈现
+
+ABI 1.89 的 `OOA_CAP_AC4_EMBEDDED` 覆盖[码流版本 1、配置 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=37)内的版本 1 呈现。选择器使用限长区里的有效 ID、组和时钟。一个 TOC 可同时引用版本 0 的传统声道节目和内嵌节目。每个所选节目限一个本地组、一个音频子流。
+
+- 声道读取器启用 `OOA_AC4_GROUPED_CHANNELS`。直接对象与 A-JOC 沿用各自的模式和构建依赖。两片、四片输入还需 `OOA_AC4_HFR`。
+- 音频子流的 `sus_ver` 决定音频元数据语法。版本 0 从内容分类推导关联音频和对白字段，版本 1 读显式对白标志。分片期间同一物理子流保持相同的字段布局。
+- 呈现与音频分别按 `b_pres_ndot` 和 `b_audio_ndot` 更新 DRC 配置。输出的对话参考电平和 DRC 标记取呈现值，对白增强与 EMDF 取音频值。输入电平只用于报告，解码保持原始增益。
+- [读取器测试](../../tests/ac4_embedded.py)覆盖节目切换、版本切换、两路配置独立更新、内层长度越界以及分片续接。容器中的 [DSI v1](ac4-mp4.md#输入范围) 按有效 ID 比较分片时钟。
+
 ## 选择呈现
 
 同一条 AC-4 音轨可以同时携带多个版本的节目，例如不同语言的对白。目录能列出这些呈现，解码器每次读取其中一个。命令行先检查目录，再按标识或序号提取音频。
@@ -98,7 +107,7 @@ ooa_streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 
 ### 分片对象解码
 
-版本 2 码流可将一个编码帧拆成 2 或 4 个传输帧。解码范围为单个已启用的版本 1 呈现、单个本地组、一个 SIMPLE/ASF 音频子流。`rate_factor` 固定为 1。支持[声道组](#part-2-声道组)、[直接对象](#直接编码的动态对象)、[静态与自适应 A-JOC](ac4-ajoc.md) 及各自的对象更新。多 PID、独立 EMDF 子流和高频扩展仍待支持。
+版本 2 码流和[内嵌呈现](#内嵌呈现)可将一个编码帧拆成 2 或 4 个传输帧。解码范围为单个已启用的版本 1 呈现、单个本地组、一个 SIMPLE/ASF 音频子流。`rate_factor` 固定为 1。支持[声道组](#part-2-声道组)、[直接对象](#直接编码的动态对象)、[静态与自适应 A-JOC](ac4-ajoc.md) 及各自的对象更新。多 PID、独立 EMDF 子流和高频扩展仍待支持。
 
 | 每个编码帧的传输帧数 | 传输索引 `frame_rate_index` | 对应的编码索引 `audio_frame_rate_index` |
 | ---: | --- | --- |
@@ -145,7 +154,7 @@ ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 
 文件工具的 `ac4_direct_objects_asf` 输出按采样点交错的 float32 小端对象信号。`channels` 和 `objects` 都表示每个采样点的信号数。第 `t` 个采样点的第 `i` 个对象位于 `pcm[t * objects + i]`，序号从 0 起算。文件只含增益和空间处理前的 PCM，时间轴、预卷和 `stage` 与下文的声道解码相同。
 
-[解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流中的一个已启用版本 1 呈现，要求一个本地组和一个音频子流，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`、`b_dynamic_objects=1`、`b_lfe=0`。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
+[解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流或[内嵌呈现](#内嵌呈现)中的一个已启用版本 1 呈现，要求一个本地组和一个音频子流，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`、`b_dynamic_objects=1`、`b_lfe=0`。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
 
 按 [Part 2 §6.2.3.2–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=126)，1、2、3、5 个对象分别采用单路、双路、3.0、5.0 元素的编码语法。SIMPLE/ASF 频谱经矩阵还原后按元素输出顺序合成，每个对象独立保留重叠历史。序号表示当前流内的信号位置，无扬声器标签。表 60 的对象总数包含显式 LFE，§6.2.3.2 还在选择编码元素之前单独读取 LFE。两处计数的对应关系待独立向量确认。床、ISF 和多子流组装另行处理。
 
@@ -197,7 +206,7 @@ ABI 1.63 增加 `OOA_CAP_AC4_ASF_SEVEN_CHANNELS`。查询能力时将标志置�
 
 ### Part 2 声道组
 
-ABI 1.88 起，`OOA_CAP_AC4_GROUPED_CHANNELS` 表示读取器可以接收码流版本 2 中的版本 1 呈现。所选呈现须启用，含一个本地声道组和一个音频子流，`b_alternative=0`、`rate_factor=1`。声道元素沿用[表 56](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=159)的模式 0、1 和 3–10。按[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)，兼容级别 0 至多两轨，1 至多六轨，2、3 和 7 可接收上述全部模式。
+ABI 1.88 起，`OOA_CAP_AC4_GROUPED_CHANNELS` 表示读取器可以接收码流版本 2 中的版本 1 呈现。ABI 1.89 增加码流版本 1 的[内嵌呈现](#内嵌呈现)。所选呈现须启用，含一个本地声道组和一个音频子流，`b_alternative=0`、`rate_factor=1`。声道元素沿用[表 56](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=159)的模式 0、1 和 3–10。按[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)，兼容级别 0 至多两轨，1 至多六轨，2、3 和 7 可接收上述全部模式。
 
 在声道宽度标志上加 `OOA_AC4_GROUPED_CHANNELS`，可选 `OOA_AC4_HFR` 接受两片或四片。Python 示例从带多个节目的流中读取 ID 33，`pcm` 按 `speakers` 顺序交错。
 
