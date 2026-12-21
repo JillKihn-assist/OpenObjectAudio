@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Measure mid/side endpoints after the first band in the AndroidX ACE stream.
 
-Only the substream boundaries come from ooa_streams. Both readers use
+Only the substream boundaries come from ooa_streams. All variants use
 unary21 and per-bin-tail. The selected model-1 and model-4 sequences need
 no masking estimate. Equal primary residuals do not imply equal waveforms.
 """
@@ -17,7 +17,7 @@ from dts_ace_refinement import control, width
 from extract_dts_ace import PIN
 
 
-def partitions(reader, h, data, quotas):
+def partitions(reader, h, data, quotas, *, all_windows=False):
     if h.highres or not h.all_mid_side:
         raise ValueError('expected normal-resolution mid/side bands')
     # All active channels are coded. Track the first refinement and the
@@ -26,6 +26,7 @@ def partitions(reader, h, data, quotas):
     sizes = [width(b, q) for b, q in enumerate(quotas)]
     bits.read(2 * (sum(sizes) + 21 - h.coded))
     balance = len(data) - sum(quotas) - 2 * (21 - h.coded)
+    reorder = reader.centered and (all_windows or not h.short)
     for b, q in enumerate(quotas):
         n = WIDTH[b]
         log_q4 = round(16 * log2(n))
@@ -39,22 +40,25 @@ def partitions(reader, h, data, quotas):
             # component when computing any transfer to the second.
             mid, side, index, level = reader.split(bits, 2*n, log_q4 + 16, budget, b >= 21 - h.ms_mono)
             large, small = max(mid, side), min(mid, side)
-            reader.vector(bits, n, log_q4, large)
+            reader.vector(bits, n, log_q4, large, reorder=reorder)
             if index not in (0, level):
                 small += max(0, large - (bits.position - start) - 3)
-                reader.vector(bits, n, log_q4, small)
+                reader.vector(bits, n, log_q4, small, reorder=reorder)
             yield b, start, index, level
         balance += shape - (bits.position - start)
 
 
-def compare(streams, reader, first, last):
-    total = endpoints = aligned = 0
+def compare(streams, reader, first, last, *, all_windows=False, mixed=False):
+    total = endpoints = aligned = different = long = 0
     failures = Counter()
     for headers in streams:
         for au, (data, quotas, equal) in enumerate(control(headers, first, last, tail=1), first):
-            if not equal:
+            h = headers[au]
+            if not equal and not mixed:
                 raise ValueError(f'unexpected primary residuals at AU {au}')
-            codes = list(partitions(reader, headers[au], data, quotas))
+            different += not equal
+            long += not h.short
+            codes = list(partitions(reader, h, data, quotas, all_windows=all_windows))
             total += len(codes)
             mismatch = [code for code in codes if code[2] != code[3]]
             endpoints += len(codes) - len(mismatch)
@@ -63,8 +67,9 @@ def compare(streams, reader, first, last):
             else:
                 aligned += 1
     print(f'AU {first}..{last}: mid-only {endpoints}/{total} indices, '
-          f'all mid-only {aligned}/{len(streams)*(last-first+1)} streams')
-    if reader.component:
+          f'all mid-only {aligned}/{len(streams)*(last-first+1)} streams, '
+          f'{long} long windows, {different} unequal primary residual sequences')
+    if reader.component and not reader.centered and not mixed:
         for (au, b, start, index, level), count in sorted(failures.items()):
             print(f'  {count} first mismatch at AU {au}, band {b}, bit {start}: {index}/{level}')
 
@@ -79,8 +84,13 @@ if __name__ == '__main__':
     rows = inspect(args.tool, data)
     table = ace_tables(args.pdf)
     streams = [stream_headers(rows, data, pair) for pair in range(1, 5)]
-    for profile in ('joint', 'component'):
-        print(profile)
-        reader = ShapeReader(table, component=profile == 'component')
-        compare(streams, reader, 187, 233)
-        compare(streams, reader, 161, 162)
+    # The final run applies the same index map in both windows as a control.
+    for profile, both in (('joint', False), ('component', False), ('centered', False), ('centered', True)):
+        print(profile + (' in both windows' if both else ''))
+        reader = ShapeReader(table, component=profile == 'component', centered=profile == 'centered')
+        for first, last in ((187, 233), (161, 162)):
+            compare(streams, reader, first, last, all_windows=both)
+        # Additional model-1 anchors: pairs 2/4 at AU 138, 1/3 at AU 185.
+        # Retain streams with unequal primary residuals in both comparisons.
+        compare(streams[1::2], reader, 138, 160, all_windows=both, mixed=True)
+        compare(streams[::2], reader, 185, 186, all_windows=both, mixed=True)

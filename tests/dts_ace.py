@@ -507,18 +507,23 @@ def check_partition(tool):
     # Q=256 and index 128 for all three splits. The root gives 25 and
     # 24 bits to its halves. Both exceed the low-resolution maximum 23.
     # Leaf quotas 9,8,8,8 give 127,63,63,63 pulses. Each rank is zero.
-    centre = '10000000'
-    shape = centre + centre + '00000000' + '0000001' + centre + '0000001' + '0000000'
     # Initial refinement 64 of 128, late refinement 1 of 2. The rest
     # refines inactive bands. The four leaves each have gain 1/2.
-    bits = prefix + '1000000' + shape + '1000'
+    def encoded(centre, rate):
+        shape = centre + centre + '00000000' + '0000001' + centre + '0000001' + '0000000'
+        return frame(pack(prefix + '1000000' + shape + '1000'), False, rate=rate)
+
     amplitude = 2**(8.85546875 + 9 + 3/512) / 2
     lines = [reference([(index, sign * amplitude)]) for index, sign in ((0, 1), (2, -1), (4, -1), (6, 1))]
     expected = [sum(samples) for samples in zip(*lines)]
     for rate in (44100, 48000):
-        data = frame(pack(bits), False, rate=rate)
+        data = encoded('10000000', rate)
         info, pcm = decode(tool, data, partition='component')
         compare(pcm, expected, 0)
+        # All three equal-energy splits use rank zero in centered order.
+        summary, reordered = decode(tool, encoded('00000000', rate), partition='centered')
+        if summary['vector_partition'] != 'centered' or reordered != pcm:
+            raise AssertionError('centered ranks changed the four spectral lines')
         default, other = decode(tool, data)
         if (info['vector_partition'] != 'component' or default['vector_partition'] != 'joint'
                 or pcm == other or decode(tool, data, partition='joint') != (default, other)):
@@ -869,28 +874,41 @@ def read_androidx(path):
 
 
 def check_androidx_refinement(tool, data, reports):
+    def difference(pcm, ch):
+        left, right = pcm[ch::10], pcm[ch + 1::10]
+        error = sum((a - b)**2 for a, b in zip(left, right))
+        return math.sqrt(error / sum(a * a for a in left))
+
     # The final sync group has equal primary residuals within every stereo
     # pair. AU 93..137 carries different residuals. Compare coded pairs
     # without assigning speaker identities or assuming reference PCM.
     for start, end in ((93, 138), (187, 234)):
         segment = data[reports[start]['offset']:reports[end]['offset'] if end < len(reports) else None]
         for mode, partition in (('per-band', 'joint'), ('per-bin', 'joint'), ('per-bin-tail', 'joint'),
-                                ('per-bin-tail', 'component')):
+                                ('per-bin-tail', 'component'), ('per-bin-tail', 'centered')):
             config = dict(prediction='unary21', refinement=mode, partition=partition)
             info, pcm = decode(tool, segment, **config)
             if info['frames'] != (end - start) * N or len(pcm) != info['frames'] * 10:
                 raise AssertionError(info)
-            ratios = []
-            for ch in (2, 4, 6, 8):
-                left, right = pcm[ch::10], pcm[ch + 1::10]
-                error = sum((a - b)**2 for a, b in zip(left, right))
-                ratios.append(math.sqrt(error / sum(a * a for a in left)))
-            limit = .00002 if partition == 'component' else .01
+            ratios = [difference(pcm, ch) for ch in (2, 4, 6, 8)]
+            limit = .01 if partition == 'joint' else .00002
             if mode == 'per-bin-tail' and not (max(ratios) < limit if start == 187 else min(ratios) > .5):
                 raise AssertionError(f'AU {start}..{end - 1} unexpected stereo difference {ratios}')
-            if partition == 'component':
+            if partition != 'joint':
                 check_preroll(tool, segment, pcm, 10, [1, end-start-1], **config)
             print(f'AU {start}..{end - 1} {mode} {partition} ||L-R||/||L|| {min(ratios):.6g}..{max(ratios):.6g}')
+
+    # The second and fourth pairs start at model 1 in AU 138. Compare
+    # their long windows through AU 160, including the AU 161 overlap.
+    segment = data[reports[93]['offset']:reports[162]['offset']]
+    for mode in ('component', 'centered'):
+        _, pcm = decode(tool, segment, preroll=139 - 93, prediction='unary21',
+                        refinement='per-bin-tail', partition=mode)
+        excerpt = pcm[:(161 - 139) * 10 * N]
+        ratios = [difference(excerpt, ch) for ch in (4, 8)]
+        if not (max(ratios) < .000002 if mode == 'centered' else min(ratios) > .5):
+            raise AssertionError(f'AU 139..160 unexpected stereo difference {ratios}')
+        print(f'AU 139..160 pairs 2,4 {mode} ||L-R||/||L|| {ratios[0]:.6g}, {ratios[1]:.6g}')
 
 
 def check_androidx(tool, path):

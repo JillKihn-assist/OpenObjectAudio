@@ -1663,7 +1663,7 @@ void earcons(Input& input, std::FILE* output, std::ostream& summary) {
 
 #ifdef OOA_HAVE_DTS_ACE
 constexpr std::string_view ace_refinements[]{"per-band", "per-bin", "per-bin-tail"};
-constexpr std::string_view ace_partitions[]{"joint", "component"};
+constexpr std::string_view ace_partitions[]{"joint", "component", "centered"};
 
 std::vector<SpeakerRole> ace_source_order(std::string_view names) {
     std::vector<SpeakerRole> source;
@@ -1991,7 +1991,7 @@ constexpr const char* usage =
     "    Huffman HOA vector tables enabled (6-15 bits).\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
-    "    HOA supports ambient, scalar vector and directional signals.\n"
+    "    HOA supports ambient, scalar vector and directional signals with full-band spatial prediction.\n"
 #else
     "    HOA supports ambient and scalar vector signals.\n"
 #endif
@@ -2048,7 +2048,7 @@ constexpr const char* usage =
     "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
-    "Use --ace-partition joint (default) or component (experimental) for vector split budgets.\n"
+    "Use --ace-partition joint (default), component or centered (experimental) for vector splits.\n"
     "Supply --ace-source-order NAME,NAME,... with known coded roles to export in declared order.\n"
 #endif
 #ifdef OOA_HAVE_CODED_TRACK
@@ -2280,7 +2280,7 @@ int main(int argc, char** argv) {
         if (decoding && ace && !partition && std::string_view(argv[i]) == "--ace-partition") {
             const auto mode = std::ranges::find(ace_partitions, std::string_view(argv[i + 1]));
             if (mode == std::end(ace_partitions)) {
-                std::cerr << "expected joint or component for ACE partition\n";
+                std::cerr << "expected joint, component or centered for ACE partition\n";
                 return 2;
             }
             partition = static_cast<dts::ace::Partition>(mode - ace_partitions);

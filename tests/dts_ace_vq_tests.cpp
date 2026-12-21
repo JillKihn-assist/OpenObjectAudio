@@ -119,6 +119,46 @@ void splits() {
     }
 }
 
+void centered_order() {
+    // Q=90. Ranks 17 and 18 sit nine steps either side of 45 in
+    // Table 8-22. Both fit six bits; Table 10-19 gives beta = ±951.
+    const std::uint8_t pair[]{0b01000101, 0b00100000};
+    Bits bits(pair);
+    const auto upper = partition(bits, 42, 8, 3, Partition::centered);
+    const auto lower = partition(bits, 42, 8, 3, Partition::centered);
+    CHECK(bits.used() == 12);
+    CHECK(upper.bits1 == 19 && upper.bits2 == 17);
+    CHECK(lower.bits1 == 18 && lower.bits2 == 18);
+    near(upper.norm1 / upper.norm2, std::exp2(951. / 2048));
+    near(lower.norm1, upper.norm2);
+
+    // The final two ranks land on opposite endpoints.
+    const std::uint8_t ends[]{0b11111101, 0b11111100};
+    Bits edge(ends);
+    const auto left = partition(edge, 42, 8, 3, Partition::centered);
+    const auto right = partition(edge, 42, 8, 3, Partition::centered);
+    CHECK(edge.used() == 14);
+    CHECK(left.final && left.bits1 == 35 && left.norm1 == 1 && left.norm2 == 0);
+    CHECK(right.final && right.bits2 == 35 && right.norm2 == 1 && right.norm1 == 0);
+
+    // Keep the same eight bins and one band block. The frame's MDCT
+    // mode and precision select the order before any time reshaping.
+    const std::uint8_t zero[6]{};
+    Stream s;
+    s.partition = Partition::centered;
+    for (bool high : {false, true}) {
+        for (bool short_frame : {false, true}) {
+            s.highres = high;
+            s.short_frame = short_frame;
+            Bits rank(zero);
+            std::array<float, 8> x;
+            read_vector(rank, s, 0, 42, 42, 1, 1, x);
+            near(energy(std::span(x).first(4)), high || short_frame ? 0 : .5);
+            near(energy(x), 1);
+        }
+    }
+}
+
 void sparse_bands() {
     Stream stream;
     std::array<float, 32> x;
@@ -185,7 +225,9 @@ int main() {
     pairs();
     large_index();
     splits();
+    centered_order();
     sparse_bands();
     budgets(Partition::joint);
     budgets(Partition::component);
+    budgets(Partition::centered);
 }

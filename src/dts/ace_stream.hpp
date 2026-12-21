@@ -10,7 +10,7 @@ using Plane = std::array<float, 1024>;
 template<class T> using Bands = std::array<T,22>;
 enum class Prediction { uniform11, unary21 };
 enum class Refinement { per_band, per_bin, per_bin_tail };
-enum class Partition { joint, component };
+enum class Partition { joint, component, centered };
 struct Stream {
     unsigned rate{48000}, channels{1}, effective_bands{22};
     bool predictive{}, deemphasis{};
@@ -28,6 +28,9 @@ struct Stream {
     std::array<Bands<double>,2> lognorm{}, with_offset{};
     std::array<Plane,2> spectra{};
     std::uint32_t seed{0x92D68CA2u};
+    Partition direct_partition() const noexcept {
+        return partition == Partition::centered ? Partition::component : partition;
+    }
     float random() noexcept {
         seed ^= seed << 13;
         seed ^= seed >> 17;

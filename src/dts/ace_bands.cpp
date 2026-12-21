@@ -67,7 +67,7 @@ void read_band(Bits& bits, Stream& stream, unsigned band, unsigned budget, unsig
     }
 
     const auto begin = bits.used();
-    const auto split = stereo_partition(bits, config, band, budget, mode == 1, stream.partition);
+    const auto split = stereo_partition(bits, config, band, budget, mode == 1, stream.direct_partition());
     const unsigned first = split.bits2 > split.bits1;
     const auto larger = first ? split.bits2 : split.bits1;
     auto smaller = first ? split.bits1 : split.bits2;

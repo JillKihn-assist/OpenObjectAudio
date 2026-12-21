@@ -14,7 +14,7 @@ from math import comb, log2
 from pathlib import Path
 
 from dts_ace_budget import (Bits, InvalidGolomb, MONO_MAXIMUM, WIDTH, ace_tables,
-                            base_curve, differential, inspect, intervals,
+                            base_curve, centered, differential, inspect, intervals,
                             prediction_tables, propagate, read_androidx, stream_headers)
 from dts_ace_refinement import width
 from extract_dts_ace import PIN
@@ -24,19 +24,20 @@ class ShapeReader:
     """Count the bits occupied by mono vectors without synthesizing PCM."""
     low_bits = (10, 17, 23, 29, 35)
 
-    def __init__(self, table, *, component=False):
+    def __init__(self, table, *, component=False, centered=False):
         def integers(n, sizes):
             return [list(map(int, row)) for row in table(n, sizes)]
 
-        self.component = component
+        self.component = component or centered
+        self.centered = centered
         self.max_bits, = integers(16, [207])
-        if component:
+        if self.component:
             self.max_bits[:len(self.low_bits)] = self.low_bits
         self.max_k, = integers(17, [208])
         self.coefficients = integers(18, [2] * 207)
         self.beta = integers(19, range(2, 130))
 
-    def split(self, bits, size, log_q4, budget, single=False):
+    def split(self, bits, size, log_q4, budget, single=False, *, reorder=False):
         # Table 9-95 uses the complete vector width to quantize the angle.
         e = min(16 * budget // (size - 1) + log_q4 // 2 - 16, 16 * (budget - 2))
         level = 1
@@ -45,6 +46,8 @@ class ShapeReader:
             level = ((round(512 * 2**(frac / 16)) >> (9 - whole)) + 1) & ~1
         start = bits.position
         index = bits.uniform(level + 1)
+        if reorder:
+            index = centered(level + 1, level // 2, index)
         available = budget - (bits.position - start)
         if index in (0, level):
             return (available, 0, index, level) if index else (0, available, index, level)
@@ -57,7 +60,7 @@ class ShapeReader:
         left = max(0, min(available, (available + 1 - delta) // 2))
         return left, available - left, index, level
 
-    def vector(self, bits, size, log_q4, budget, depth=0):
+    def vector(self, bits, size, log_q4, budget, depth=0, *, reorder=False):
         remaining = len(bits.data) - bits.position
         budget = min(budget, remaining)
         if budget < 2:
@@ -65,16 +68,17 @@ class ShapeReader:
         if depth <= 3 and size >= 4 and budget > self.max_bits[size - 2]:
             # Tables 9-92..95. Split the larger budget first, keeping
             # the longer half first in case of equal budgets.
-            left, right, index, level = self.split(bits, size, log_q4, budget)
+            left, right, index, level = self.split(bits, size, log_q4, budget, reorder=reorder)
             half = size // 2
             if index in (0, level):
-                self.vector(bits, size - half if index else half, log_q4 - 16, left + right, depth + 1)
+                self.vector(bits, size - half if index else half, log_q4 - 16, left + right,
+                            depth + 1, reorder=reorder)
                 return
             large, small = sorted(((left, size - half), (right, half)), reverse=True)
             start = bits.position
-            self.vector(bits, large[1], log_q4 - 16, large[0], depth + 1)
+            self.vector(bits, large[1], log_q4 - 16, large[0], depth + 1, reorder=reorder)
             share = max(0, large[0] - (bits.position - start) - 3)
-            self.vector(bits, small[1], log_q4 - 16, small[0] + share, depth + 1)
+            self.vector(bits, small[1], log_q4 - 16, small[0] + share, depth + 1, reorder=reorder)
             return
 
         # Table 9-107. Keep the pulse estimate in Q9 until rounding.
@@ -111,7 +115,8 @@ class ShapeReader:
             share = int(balance * 7 / 32) if distance > 4 else int(balance / distance)
             start = bits.position
             shape = quota - widths[b]
-            self.vector(bits, WIDTH[b], round(16 * log2(WIDTH[b])), shape + share)
+            self.vector(bits, WIDTH[b], round(16 * log2(WIDTH[b])), shape + share,
+                        reorder=self.centered and not h.short)
             balance += shape - (bits.position - start)
         # Table 9-77. These payloads end in the first late pass.
         late = len(h.data) - bits.position
