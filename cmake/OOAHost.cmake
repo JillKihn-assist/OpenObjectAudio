@@ -64,6 +64,9 @@ target_include_directories(ooa_c PUBLIC "${PROJECT_SOURCE_DIR}/include")
 
 add_library(ooa_shared SHARED)
 target_link_libraries(ooa_shared PRIVATE ooa_api_objects)
+if(ooa_macos_shared)
+    set_target_properties(ooa_shared PROPERTIES INSTALL_RPATH "@loader_path")
+endif()
 target_include_directories(ooa_shared PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")

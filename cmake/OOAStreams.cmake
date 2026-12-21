@@ -120,7 +120,7 @@ if(OOA_DTS_ACE_TABLES_DIR)
         COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
 if(TARGET ooa_ffmpeg_dependencies)
-    # Reuse the spectral tables in the same static AAC backend as IAMF.
+    # Reuse the spectral tables in the same AAC backend as IAMF.
     string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
     if(TARGET kissfft::kissfft-double AND ooa_codecs MATCHES "\"--enable-decoder=aac\"")
         ooa_stream_module(mpegh_fd src/mpegh/fd.cpp src/mpegh/cpe.cpp src/mpegh/oam.cpp src/mpegh/interaction.cpp)
@@ -325,6 +325,9 @@ install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-o
     docs/formats/dts-independent.md docs/formats/hdmi.md docs/formats/wasapi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 if(TARGET ooa_container_io OR TARGET ooa_dts_decoder OR TARGET ooa_mpegh_fd)
+    if(ooa_macos_shared)
+        ooa_install_ffmpeg_runtime("${ooa_ffmpeg_runtime}" COMPONENT stream-tools EXCLUDE_FROM_ALL)
+    endif()
     file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
         CONTENT "${ooa_ffmpeg_file_identity}\n")
     install(FILES "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json" "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1"

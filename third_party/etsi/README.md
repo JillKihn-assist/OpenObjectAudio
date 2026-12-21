@@ -12,7 +12,20 @@ python3 tools/extract_etsi_tables.py /path/to/ts_103420v010201p0.zip /tmp/ooa-et
 
 `ooa_etsi_tables.hpp` 保留六棵树的表名和 `prot64` 的原始 C float 字面量。树的正值指向子节点，负值编码符号 `-node-1`。根节点下标为零。`tables.json` 中的窗口值先舍入至 IEEE 754 binary32。`provenance.json` 记录版本、来源及两份输出的 SHA-256。CMake 将参与编译的头文件与生成记录和固定摘要核对，官方表测试通过其绝对路径包含该文件。已有输出可用同一条命令重新生成。提取和构建均可离线执行。
 
-规范及附件保留 ETSI 及其贡献者的权利。项目的 Apache-2.0 许可适用于提取工具及项目自有代码。ETSI Directives 第 53 版 Annex 6 §9.2 涵盖软件版权默认授权、贡献时声明的例外及专利权区分。使用或分发附件数据时应根据具体用途核对相应条款并保留来源。[ETSI Directives](https://portal.etsi.org/directives/53_ETSI_directives_sep_2026.pdf) · [ETSI IPR](https://www.etsi.org/resources/intellectual-property-rights/)
+## 安装记录与使用范围
+
+SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 按构建选项记录使用的表。启用任一标准表时，`licenses/etsi/` 随附[来源和权利说明](NOTICE.md)。单独安装 `stream-tools` 时，DTS 和 AC-4 表的记录及说明分别位于 `share/OOAStreams/<组件名>/` 和 `share/OOAStreams/etsi/`。规范原文、电子附件和生成头留在本机。
+
+| 构建选项 | 记录 | 数据来源与核对项 |
+| --- | --- | --- |
+| `OOA_ETSI_TABLES_DIR` | `etsi` | TS 103 420 的 JOC Huffman 码和 QWIN，包含 ETSI 与 EBU 权利声明 |
+| `OOA_ETSI_ISF_TABLES_DIR` | `isf` | TS 103 190-2 的 ISF 系数。用于 E-AC-3/OAMD 或 TrueHD 对象渲染时，需另行核对跨规范用途 |
+| `OOA_DTS_CORE_TABLES_DIR` | `dts-core` | TS 102 114 的 Core 和 Express 表，额外测量数据见可选的 `vq` 字段 |
+| `OOA_DTS_ACE_TABLES_DIR` | `dts-ace` | TS 103 491 的 ACE 表 |
+| `OOA_AC4_ASF_TABLES_DIR` | `ac4-asf` | TS 103 190-1 的 ASF Huffman 码与噪声表 |
+| `OOA_AC4_AJOC_TABLES_DIR` | `ac4-ajoc` | TS 103 190-1 的 QWIN、去相关系数与 TS 103 190-2 的 A-JOC Huffman 码 |
+
+项目的 Apache-2.0 许可适用于提取工具与项目自有代码。标准和附件的权利属于各自的权利人。使用或分发时，按具体输入和用途核对 [ETSI Directives 第 54 版 Annex 6](https://portal.etsi.org/directives/54_ETSI_directives_dec_2026.pdf#page=53) 的软件定义（§15(14)）、实施评估（§9.2.1(c)）、合规实现与贡献者例外（§9.2.2(i)–(ii)）。专利许可另见 §9.2.4 和 [ETSI IPR](https://www.etsi.org/resources/intellectual-property-rights/)。
 
 ## TS 102 114 的 DTS Core 解码表
 

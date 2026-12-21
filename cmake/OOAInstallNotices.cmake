@@ -29,20 +29,20 @@ if(TARGET ooa_joc_scene_binding OR TARGET ooa_dts_ace OR TARGET ooa_ac4_asf OR T
 endif()
 if(TARGET ooa_dts_decoder OR TARGET ooa_mpegh_fd OR TARGET ooa_decoder_session OR (TARGET ooa_iamf_adapter AND "mp4a" IN_LIST ooa_iamf_codecs))
     # DTS, MPEG-H tables, E-AC-3 and libiamf AAC-LC use the same FFmpeg build.
-    # Keep build paths out of installed receipts. avformat is linked by file consumers.
-    set(entry "${ooa_ffmpeg_identity}")
-    set(input_hashes "${ooa_ffmpeg_hashes}")
+    set(entry "${ooa_ffmpeg_file_identity}")
     if(TARGET ooa_cli)
         set(cli_ffmpeg_receipt "${PROJECT_BINARY_DIR}/ooa-cli-ffmpeg.json")
         file(GENERATE OUTPUT "${cli_ffmpeg_receipt}" CONTENT "${ooa_ffmpeg_file_identity}\n")
         install(FILES "${cli_ffmpeg_receipt}"
             DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/cli-licenses" RENAME ffmpeg.json)
     endif()
-    if(ooa_file_io)
-        string(JSON input_hashes REMOVE "${input_hashes}" "${ooa_ffmpeg_prefix}avformat${ooa_ffmpeg_suffix}")
-        string(JSON input_hashes REMOVE "${input_hashes}" matroska-padding.patch)
+    if(ooa_macos_shared)
+        ooa_install_ffmpeg_runtime("${ooa_ffmpeg_runtime}")
+    elseif(ooa_file_io)
+        # Static libooa excludes the file consumers' Matroska patch and avformat.
+        string(JSON entry REMOVE "${entry}" sha256 "${ooa_ffmpeg_prefix}avformat${ooa_ffmpeg_suffix}")
+        string(JSON entry REMOVE "${entry}" sha256 matroska-padding.patch)
     endif()
-    string(JSON entry SET "${entry}" sha256 "${input_hashes}")
     string(JSON ooa_manifest SET "${ooa_manifest}" FFmpeg "${entry}")
     install(FILES "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1" DESTINATION "${ooa_notice_dir}/ffmpeg")
 endif()
@@ -111,6 +111,14 @@ foreach(kind IN LISTS ooa_table_kinds)
     string(JSON entry SET "${ooa_${kind}_pin}" generated_header_sha256 "\"${ooa_${kind}_header_sha256}\"")
     string(JSON ooa_manifest SET "${ooa_manifest}" "${kind}" "${entry}")
 endforeach()
+if(TARGET ooa_dts_core OR TARGET ooa_dts_ace OR TARGET ooa_ac4_asf)
+    set(ooa_stream_tables TRUE)
+    install(FILES "${PROJECT_SOURCE_DIR}/third_party/etsi/NOTICE.md" DESTINATION "${ooa_stream_docs}/etsi"
+        COMPONENT stream-tools EXCLUDE_FROM_ALL)
+endif()
+if(ooa_table_kinds OR ooa_stream_tables)
+    install(FILES "${PROJECT_SOURCE_DIR}/third_party/etsi/NOTICE.md" DESTINATION "${ooa_notice_dir}/etsi")
+endif()
 
 # Hash the installed binary after CMake's platform-specific install fixups.
 if(WIN32)

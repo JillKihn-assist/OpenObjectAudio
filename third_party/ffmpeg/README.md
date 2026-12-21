@@ -28,7 +28,7 @@ ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 
 默认配置启用 E-AC-3、AAC、DCA 解码器和 AC-3 解析器，采用标量实现进行数值验证。DCA 输出 DTS 基础声道，OOA 在[独立的高度解码器](../../src/dts/height.cpp)中还原固定 7.1.4 呈现的四路附加信号。AAC decoder 供 libiamf 解 IAMF 的 AAC-LC 子流：[libiamf 配方](../iamf/README.md)得到本前缀时经固定补丁调用它，与 E-AC-3 后端共用同一份 libavcodec。可通过 `CFLAGS`、`LDFLAGS` 启用 sanitizer；主库和测试需使用相应构建配置。CMake 核对构建记录中的补丁与私有头版本。
 
-[MPEG-H 频域声道对](../../src/mpegh/cpe.cpp)链接上述静态库内 `libavcodec/aactab.c` 的只读频带、比例因子及算术概率表。FFmpeg 9.0.2 的该文件 SHA-256 为 `dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce`。这些表是内部符号，升级固定版本时需重新核对符号类型、维度和[频谱向量](../../docs/formats/mpegh-main.md)。KBD 窗的零阶修正贝塞尔函数使用同一前缀的 `libavutil` 公开函数 `av_bessel_i0`。外部 USAC 对照只在离线验证阶段使用。
+[MPEG-H 频域声道对](../../src/mpegh/cpe.cpp)使用同一前缀内 `libavcodec/aactab.c` 的只读频带、比例因子及算术概率表。FFmpeg 9.0.2 的该文件 SHA-256 为 `dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce`。这些表是内部符号，升级固定版本时需重新核对符号类型、维度和[频谱向量](../../docs/formats/mpegh-main.md)。KBD 窗的零阶修正贝塞尔函数使用同一前缀的 `libavutil` 公开函数 `av_bessel_i0`。外部 USAC 对照只在离线验证阶段使用。
 
 ## 耦合 AC-3 测试素材
 
@@ -42,11 +42,11 @@ ffmpeg -hide_banner -loglevel error -f lavfi \
 
 ## 本地文件配置
 
-为新的输出目录指定 `--with-file-io`，即可在同一版本的 FFmpeg 中构建 libavformat。此配置启用 file 协议，AC-3、E-AC-3、MOV/MP4、Matroska 和 WAVE demuxer，以及 float32 little-endian PCM encoder 和 WAVE muxer。网络协议、avdevice 和 FFmpeg 命令行程序均关闭。WAVE demuxer 供测试复读导出结果。
+为新的输出目录指定 `--with-file-io`，即可在同一版本的 FFmpeg 中构建 libavformat。此配置启用 file 协议，AC-3、E-AC-3、MOV/MP4、Matroska 和 WAVE demuxer、TrueHD 声道解码器，以及 float32 little-endian PCM encoder 和 WAVE muxer。网络协议、avdevice 和 FFmpeg 命令行程序均关闭。WAVE demuxer 供测试复读导出结果。宿主可直接通过 libavcodec 解码 TrueHD 声道 PCM。OOA 的 [TrueHD 对象路径](../../docs/formats/truehd.md)继续由原生模块处理。
 
 `matroska-padding.patch` 属于本地文件配置。Matroska demuxer 的私有选项 `ooa_export_block_padding` 默认关闭。CLI 启用它后，非零的 Block `DiscardPadding` 以原始带符号纳秒值写入各 lace 的 packet 字典字段 `ooa_discard_padding_ns`。同一 Block 的各 lace 具有相同裁剪值。每条音轨在读取标签后写入 `ooa_codec_delay_ns`，保存原始 `CodecDelay`，缺省值为零。DTS 和 TrueHD 文件时间轴按所选呈现的 PCM 采样率直接换算。通用 demuxer 仍通过 `AV_PKT_DATA_SKIP_SAMPLES` 提供按轨道时钟量化的 CodecDelay。
 
-`ooa-backend.json` 记录实际配置以及 `matroska-padding.patch`、`libavformat.a` 的 SHA-256。CMake 配置时核对两项散列。安装 CLI 时，`OpenObjectAudio/cli-licenses/ffmpeg.json` 记录其 FFmpeg 输入；核心库的依赖清单只记录实际链接的解码配置。
+`ooa-backend.json` 记录实际配置以及 `matroska-padding.patch`、libavformat 的 SHA-256。CMake 配置时核对两项散列。安装 CLI 时，`OpenObjectAudio/cli-licenses/ffmpeg.json` 记录其 FFmpeg 输入；静态后端的核心库清单只记录实际链接的解码配置。
 
 文件 CLI 使用 [Boost.Program_options](https://www.boost.org/library/1.92.0/program_options/) 解析参数，使用 [Boost.JSON](https://www.boost.org/library/1.92.0/json/) 写入逐行 JSON。两者复用 [libear 依赖记录](../libear/pinned.json) 中固定的 Boost 1.92.0 源码归档和 BSL-1.0 许可。Unix 构建入口调用该归档自带的 Boost.Build，保留实际静态库的哈希、构建参数和许可证。
 
@@ -58,6 +58,30 @@ python3 tools/build_cli_boost.py \
 ```
 
 在主库构建参数中指定 `OOA_FFMPEG_PREFIX` 和 `OOA_CLI_BOOST_PREFIX` 指向上述目录，目标 `ooa_cli` 生成可执行文件 `ooa`。AddressSanitizer/UndefinedBehaviorSanitizer 使用独立前缀，FFmpeg 通过 `CFLAGS` 和 `LDFLAGS` 配置，Boost 通过 `--sanitizers` 配置。
+
+## macOS 动态链接
+
+默认配方构建静态库。`--macos-shared` 适用于 macOS 解码后端，可与 `--with-file-io` 组合。以下示例使用本地归档构建动态库及对应源码包。用 `OOA_FFMPEG_PREFIX` 指向这个前缀，KISS FFT、ETSI 数据表和 CLI 依赖沿用 [SDK 构建配置](../../docs/SDK_BUILD.md)。同时构建 IAMF AAC-LC 时，将其 `FFMPEG_PREFIX` 指向同一前缀。
+
+```sh
+export MACOSX_DEPLOYMENT_TARGET=14.0
+python3 tools/build_ffmpeg_backend.py --macos-shared --with-file-io \
+    --archive "$archive" --output "$prefix"
+python3 tools/package_ffmpeg_source.py --archive "$archive" --prefix "$prefix" \
+    --output "$kit"
+python3 -B tests/ffmpeg_source_kit.py --archive "$archive" --prefix "$prefix"
+```
+
+[导出补丁](macos-exports.patch)在 libavcodec 中公开两个 OOA 观察器接口和 MPEG-H 使用的八个 AAC 表符号。构建收据 `ooa-backend.json` 记录了 `linkage`、各库的 ABI 安装名和构建脚本摘要。CMake 校验安装名与链接文件的摘要，以 `@rpath/libav*.N.dylib` 中的文件名安装运行库。libooa 通过 `@loader_path` 在同目录查找依赖。单独安装 `stream-tools` 或含 AAC 的 `OpenObjectAudioIamf` 组件时也会安装相应运行库。
+
+[源码包](../../tools/package_ffmpeg_source.py)包含原始 FFmpeg 归档、补丁、私有头、构建脚本、许可证和构建记录。解包到空目录后按 `BUILD.txt` 重建。分发前分别核对 [FFmpeg 的说明](https://ffmpeg.org/legal.html)与其他依赖的许可和来源记录。
+
+安装启用 JOC 的 SDK 后，可用临时目录中的 C11 宿主验证迁移和换库。有文件 CLI 时同时渲染 5.1，有 `ooa_streams` 时以 7.1.4 自写码流核对频域解码样本。测试从 dyld 读取实际加载路径，检查每个进程只使用一份本地后端。可选的 `--replacement` 指向修改后重建的 FFmpeg 前缀，要求 ABI 安装名保持一致且至少 avcodec 或 avutil 的内容有变化。
+
+```sh
+python3 -B tests/macos_shared_backend.py --sdk "$sdk"
+python3 -B tests/macos_shared_backend.py --sdk "$sdk" --replacement "$rebuilt"
+```
 
 ## 参考编解码器
 
