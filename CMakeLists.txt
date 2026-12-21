@@ -518,5 +518,7 @@ option(OOA_BUILD_STREAMS "Build elementary stream probes and the independent tra
 if(OOA_BUILD_STREAMS)
     include(cmake/OOAStreams.cmake)
 endif()
+include(cmake/MpegHHoa.cmake)
+ooa_mpegh_hoa_nodes(ooa_mpegh_fd)
 include(cmake/OOAHost.cmake)
 include(cmake/OOAFuzz.cmake)

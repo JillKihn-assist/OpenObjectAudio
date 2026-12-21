@@ -22,12 +22,14 @@ struct FdResult {
 // out-of-band configuration. MHAS carries its configuration in packets.
 class FdDecoder {
 public:
-    enum class Mode { stereo, bed, objects, spread, hoa, hoa_first_order };
+    enum class Mode { stereo, bed, objects, spread, hoa, hoa_first_order, hoa_directions };
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {}) : mode_(mode), mae_(mae) {}
     [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
-    [[nodiscard]] bool accepts_hoa() const noexcept { return mode_ == Mode::hoa || mode_ == Mode::hoa_first_order; }
+    [[nodiscard]] bool accepts_hoa() const noexcept {
+        return mode_ == Mode::hoa || mode_ == Mode::hoa_first_order || mode_ == Mode::hoa_directions;
+    }
     [[nodiscard]] unsigned hoa_order() const noexcept { return hoa_ ? hoa_->order() : 0; }
     [[nodiscard]] unsigned object_count() const noexcept { return oam_ ? oam_->count() : 0; }
     [[nodiscard]] bool uniform_spread() const noexcept { return oam_ && oam_->uniform_spread(); }

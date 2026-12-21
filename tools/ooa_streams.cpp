@@ -1544,7 +1544,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
             }
         });
     }
-    const auto profile = mode == mpegh::FdDecoder::Mode::hoa ? "mpegh_hoa_fd"
+    const auto profile = decoder.accepts_hoa() ? "mpegh_hoa_fd"
                        : decoder.object_count() ? "mpegh_oam_fd"
                        : decoder.cicp_layout() == 2 ? "mpegh_stereo_fd" : "mpegh_bed_fd";
     summary << R"({"profile":")" << profile << R"(","sample_rate":48000,"channels":)" << decoder.channels();
@@ -1557,7 +1557,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
         if (mae->downmix_id) summary << R"(,"mae_downmix_id":)" << *mae->downmix_id;
         summary << R"(,"mae_preset_id":)" << (preset ? std::to_string(*preset) : "null");
     }
-    if (mode == mpegh::FdDecoder::Mode::hoa)
+    if (decoder.accepts_hoa())
         summary << R"(,"hoa_order":)" << decoder.hoa_order() << R"(,"hoa_normalization":"n3d")";
     if (mode == mpegh::FdDecoder::Mode::spread)
         summary << R"(,"uniform_spread":)" << (decoder.uniform_spread() ? "true" : "false");
@@ -1928,7 +1928,12 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_MPEGH_FD
     "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
-    "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports fixed ambient ACN/N3D (orders 1-3).\n"
+    "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
+#ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
+    "    HOA supports fixed ambience with optional directional signals.\n"
+#else
+    "    HOA supports fixed ambience only.\n"
+#endif
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
     "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
 #endif
@@ -2260,7 +2265,12 @@ int main(int argc, char** argv) {
             using Mode = mpegh::FdDecoder::Mode;
             std::optional<mpegh::InteractionOptions> mae;
             if (format == "mpegh-mae" || format == "mpegh-oam-mae") mae.emplace().downmix_id = downmix_id;
-            const auto mode = format == "mpegh-hoa" ? Mode::hoa
+#ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
+            constexpr auto hoa = Mode::hoa_directions;
+#else
+            constexpr auto hoa = Mode::hoa;
+#endif
+            const auto mode = format == "mpegh-hoa" ? hoa
                             : format == "mpegh-oam-spread" ? Mode::spread
                             : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;
             decode_mpegh(argv[3], stream, output, mode, mae, preroll.value_or(0), movie_time.value_or(false), summary);

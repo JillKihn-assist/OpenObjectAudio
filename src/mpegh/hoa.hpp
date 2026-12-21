@@ -11,32 +11,44 @@
 #include <numeric>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace ooa::mpegh {
 
-// Single-layer ambient HOA. All (order+1)^2 transport slots carry fixed
-// virtual loudspeaker signals. The reconstructed components are ACN/N3D.
+// Single-layer HOA. Directional transports precede the fixed virtual
+// loudspeakers. The reconstructed components are ACN/N3D.
 class HoaAmbience {
 public:
+    using Grid = std::span<const std::array<double, 3>>;
     [[nodiscard]] unsigned order() const noexcept { return order_; }
     [[nodiscard]] unsigned channels() const noexcept { return channels_; }
 
     // Both readers are bounded by the corresponding extension's byte count.
     [[nodiscard]] unsigned default_bytes() const noexcept { return default_bytes_; }
-    [[nodiscard]] std::string_view configure(BitReader bits, unsigned profile_level, unsigned default_bytes) try {
+    [[nodiscard]] std::string_view configure(BitReader bits, unsigned profile_level, unsigned default_bytes,
+                                             unsigned transports, Grid grid) try {
         // ISO/IEC 23008-3:2019/Amd.1, Table 188. For orders 1–3 both
         // escapedValue fields end after their first three bits.
         const auto order = read(bits, 3);
-        if (order < 1 || order > 3) return "unsupported MPEG-H HOA order";
+        if (order < 1 || order > 3 || (profile_level == 11 && order > 2)) return "unsupported MPEG-H HOA order";
         const auto count = (order + 1) * (order + 1);
         if (read(bits, 1) || read(bits, 1)) return "unsupported MPEG-H screen-relative or near-field HOA";
-        if (read(bits, 3) != order + 1 || !read(bits, 1)) return "unsupported MPEG-H HOA ambient order or layers";
-        read(bits, 4); // Spatial interpolation time and method apply to predominant signals.
+        const auto coded_minimum = read(bits, 3);
+        if (!coded_minimum || coded_minimum > order + 1 || !read(bits, 1))
+            return "unsupported MPEG-H HOA ambient order or layers";
+        const auto minimum = coded_minimum - 1;
+        const auto ambient = coded_minimum * coded_minimum;
+        if (minimum < order && grid.empty()) return "unsupported MPEG-H HOA directional transports";
+        if (transports > count || transports < ambient || (minimum < order && transports == ambient))
+            return "unsupported MPEG-H HOA transport channel count";
+        read(bits, 4); // Spatial interpolation time and method select the vector window.
         if (read(bits, 2) == 3) return "invalid MPEG-H HOA vector length";
         const auto maximum = read(bits, 3);
         if (read(bits, 2) == 3) return "invalid MPEG-H HOA frame length";
+        if (minimum < order && read(bits, ceil_log2(order - minimum + 1)))
+            return "unsupported MPEG-H HOA additional ambient coefficients";
         read(bits, ceil_log2(ceil_log2(count + 1))); // NumVVecVqElementsBits
-        if (order == 1 && read(bits, 1)) return "unsupported MPEG-H HOA phase decorrelation";
+        if (minimum == 1 && read(bits, 1)) return "unsupported MPEG-H HOA phase decorrelation";
         // ISO/IEC 23008-9:2023 §5.34.2.16. No directions use scale factors here.
         const auto prediction = read(bits, 2);
         if ((profile_level == 11 && prediction > 1) || (profile_level == 12 && prediction > 2))
@@ -46,7 +58,10 @@ public:
         padding(bits);
         order_ = order;
         channels_ = count;
-        matrix_ = projection(order);
+        transports_ = transports;
+        grid_ = grid;
+        directions_.resize(transports - ambient);
+        matrix_ = projection(minimum);
         default_bytes_ = default_bytes;
         max_exp_ = static_cast<int>(maximum);
         // The minimum exponent is -ceil(log2(1.5 * count)).
@@ -66,7 +81,14 @@ public:
         const bool absolute = read(bits, 1);
         if (independent && !absolute) throw "invalid differential MPEG-H HOA entry"sv;
         auto next = gains_;
-        for (auto& gain : std::span(next).first(channels_)) {
+        std::array<unsigned, max_channels> ids;
+        for (unsigned ch = 0; ch < transports_; ++ch) {
+            if (ch < directions_.size()) {
+                if (read(bits, 2)) throw "unsupported MPEG-H HOA transport type"sv;
+                ids[ch] = read(bits, 10);
+                if (ids[ch] > grid_.size()) throw "invalid MPEG-H HOA direction index"sv;
+            }
+            auto& gain = next[ch];
             const int previous = absolute ? static_cast<int>(read(bits, exp_bits_)) - bias_ : gain.last;
             int zeros = 0;
             while (!read(bits, 1)) {
@@ -80,66 +102,111 @@ public:
             const bool immediate = read(bits, 1);
             gain = {immediate ? last : previous, last};
         }
+        if (!directions_.empty() && read(bits, 1)) throw "unsupported MPEG-H HOA spatial prediction"sv;
         padding(bits);
         gains_ = next;
+        // Absolute gain history is independent of the direction transition.
+        for (std::size_t ch = 0; ch < directions_.size(); ++ch)
+            update_direction(directions_[ch], ids[ch]);
     }
 
     // In-place on one complete 1024-sample interleaved AU, before truncation.
     void synthesize(std::span<float> interleaved) const noexcept {
         constexpr double a = std::numbers::sqrt2;
         constexpr double b = std::numbers::sqrt3;
-        for (unsigned i = 0; i < 1024; ++i) {
-            auto* out = interleaved.data() + channels_ * i;
+        // FD wrote densely packed transport frames. Expand backwards so the
+        // output stride can grow without overwriting any unread transport.
+        for (unsigned i = 1024; i-- > 0;) {
+            const auto* frame = interleaved.data() + transports_ * i;
             const double window = 0.75 + 0.25 * std::cos(std::numbers::pi * i / 1023.);
             Row input;
-            for (unsigned ch = 0; ch < channels_; ++ch) {
+            for (unsigned ch = 0; ch < transports_; ++ch) {
                 const auto& g = gains_[ch];
-                double value = std::ldexp(static_cast<double>(out[ch]), -g.first);
+                double value = std::ldexp(static_cast<double>(frame[ch]), -g.first);
                 if (g.last != g.first) value *= std::pow(window, g.last - g.first);
                 input[ch] = value;
             }
-            if (order_ > 1) {
-                for (unsigned acn = 0; acn < channels_; ++acn)
-                    out[acn] = static_cast<float>(std::inner_product(input.begin(), input.begin() + channels_,
-                                                                     matrix_[acn].begin(), 0.));
-                continue;
+            Row mixed{};
+            const auto ambient = std::span(input).first(transports_).subspan(directions_.size());
+            if (ambient.size() == 1) {
+                mixed[0] = ambient[0];
+            } else if (ambient.size() == 4) {
+                // Tetrahedron: zenith, then sin(elevation)=-1/3 at azimuths
+                // 0, +120, -120 degrees. N3D basis [1, sqrt(3) * (y,z,x)].
+                const double top = ambient[0], front = ambient[1], left = ambient[2], right = ambient[3];
+                const auto lower = front + left + right;
+                mixed[0] = top + lower;
+                mixed[1] = a * (left - right);
+                mixed[2] = b * top - lower / b;
+                mixed[3] = a / b * (2. * front - left - right);
+            } else {
+                for (unsigned acn = 0; acn < ambient.size(); ++acn)
+                    mixed[acn] = std::inner_product(ambient.begin(), ambient.end(), matrix_[acn].begin(), 0.);
             }
-            // Tetrahedron: zenith, then sin(elevation)=-1/3 at azimuths
-            // 0, +120, -120 degrees. N3D basis [1, sqrt(3) * (y,z,x)].
-            const double top = input[0], front = input[1], left = input[2], right = input[3];
-            const auto lower = front + left + right;
-            out[0] = static_cast<float>(top + lower);
-            out[1] = static_cast<float>(a * (left - right));
-            out[2] = static_cast<float>(b * top - lower / b);
-            out[3] = static_cast<float>(a / b * (2. * front - left - right));
+            if (!directions_.empty()) {
+                const double fade = 0.5 - 0.5 * std::cos(std::numbers::pi * i / 1024.);
+                for (std::size_t ch = 0; ch < directions_.size(); ++ch) {
+                    const auto& d = directions_[ch];
+                    for (unsigned acn = 0; acn < channels_; ++acn)
+                        mixed[acn] += input[ch] * (d.from[acn] + fade * (d.to[acn] - d.from[acn]));
+                }
+            }
+            auto* out = interleaved.data() + channels_ * i;
+            for (unsigned acn = 0; acn < channels_; ++acn) out[acn] = static_cast<float>(mixed[acn]);
         }
     }
 
-    void reset() noexcept { gains_ = {}; }
+    void reset() noexcept {
+        gains_ = {};
+        for (auto& d : directions_) d = {};
+    }
 
 private:
     static constexpr unsigned max_channels = 16;
     using Row = std::array<double, max_channels>;
     struct Gain { int first, last; };
+    struct DirectionSignal { unsigned id{}; Row from{}, to{}; };
     std::array<Gain, max_channels> gains_{};
+    Grid grid_;
+    std::vector<DirectionSignal> directions_;
     std::span<const Row> matrix_;
-    unsigned order_{}, channels_{}, default_bytes_{}, exp_bits_{};
+    unsigned order_{}, channels_{}, transports_{}, default_bytes_{}, exp_bits_{};
     int max_exp_{}, bias_{};
 
     struct Direction { double azimuth, elevation; };
+
+    static Row column(unsigned order, Direction direction) noexcept {
+        Row scratch, values{};
+        const detail::N3dBasis basis(order, direction.azimuth, direction.elevation, scratch);
+        unsigned acn = 0;
+        for (int n = 0; n <= static_cast<int>(order); ++n)
+            for (int m = -n; m <= n; ++m) values[acn++] = basis(static_cast<unsigned>(n), m);
+        return values;
+    }
+
+    // Direction indices are one-based. If only one of the two adjacent
+    // indices is active its column applies to the entire current AU.
+    void update_direction(DirectionSignal& d, unsigned id) const noexcept {
+        d.from = d.to;
+        if (id && id != d.id) {
+            const auto& [x, y, z] = grid_[id - 1];
+            constexpr double degrees = 180 / std::numbers::pi;
+            d.to = column(order_, {std::atan2(y, x) * degrees, std::atan2(z, std::hypot(x, y)) * degrees});
+        } else if (!d.id) {
+            d.to = {};
+        }
+        if (!d.id) d.from = d.to;
+        d.id = id;
+    }
 
     // Evaluate each transport direction once, then mix the slots in ACN order.
     template<unsigned order, std::size_t N>
     static std::array<Row, N> make_matrix(const Direction (&directions)[N]) noexcept {
         static_assert(N == (order + 1) * (order + 1));
         std::array<Row, N> matrix{};
-        std::array<double, N> scratch;
         for (unsigned ch = 0; ch < N; ++ch) {
-            const auto& direction = directions[ch];
-            const detail::N3dBasis basis(order, direction.azimuth, direction.elevation, scratch);
-            unsigned acn = 0;
-            for (int n = 0; n <= static_cast<int>(order); ++n)
-                for (int m = -n; m <= n; ++m) matrix[acn++][ch] = basis(static_cast<unsigned>(n), m);
+            const auto values = column(order, directions[ch]);
+            for (unsigned acn = 0; acn < N; ++acn) matrix[acn][ch] = values[acn];
         }
         return matrix;
     }
@@ -149,7 +216,7 @@ private:
     // 9- and 16-node cubatures (docs/formats/mpegh-main.md). The transform
     // uses the directions alone, without the integration weights.
     static std::span<const Row> projection(unsigned order) noexcept {
-        if (order == 1) return {};
+        if (order <= 1) return {};
         if (order == 2) {
             static const auto second = make_matrix<2>({
                 {0., 90.}, {0., -45.279536071},

@@ -1,0 +1,9 @@
+{
+  "project": "Integration nodes for the sphere",
+  "reference": "https://www.personal.soton.ac.uk/jf1w07/nodes/nodes.html",
+  "source_url": "https://www.personal.soton.ac.uk/jf1w07/nodes/900.txt",
+  "source_sha256": "9325405d0b67e7cc86b037e79d05f8e205d8f6ba88c25df0299d0d5a704676e5",
+  "notice": "Copyright (c) 2000-2007 by Jörg Fliege",
+  "license": "NOASSERTION",
+  "header_sha256": "287ff43bb4f893c6e2ea5b003bbb2b2d4c5aeae202c339493e9df62e3d6f926e"
+}

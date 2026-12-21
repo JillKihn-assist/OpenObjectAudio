@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fd.hpp"
 
+#ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
+#include <ooa_mpegh_hoa_nodes.hpp>
+#endif
+
 #include <algorithm>
 #include <numeric>
 
@@ -145,13 +149,20 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         const auto& metadata = c.hoa_metadata.front();
         if (metadata.fragmented || metadata.preceding_elements)
             return "unsupported MPEG-H HOA extension layout";
+        HoaAmbience::Grid grid;
+        if (mode_ == Mode::hoa_directions) {
+#ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
+            grid = hoa_nodes;
+#else
+            return "unsupported MPEG-H HOA directions in this build";
+#endif
+        }
         const auto config = *BitReader::from_range({bytes, metadata.bit_offset, metadata.bytes * 8});
-        if (auto error = hoa_.emplace().configure(config, c.profile_level, metadata.default_bytes); !error.empty())
+        if (auto error = hoa_.emplace().configure(config, c.profile_level, metadata.default_bytes, signal_count, grid);
+            !error.empty())
             return error;
         if (mode_ == Mode::hoa_first_order && hoa_->order() != 1)
             return "unsupported MPEG-H HOA order for first-order reader";
-        if (signal_count != hoa_->channels())
-            return "unsupported MPEG-H HOA transport channel count";
     }
     core_.emplace(std::move(plan), c.element_lengths);
     indices_ = std::move(indices);
