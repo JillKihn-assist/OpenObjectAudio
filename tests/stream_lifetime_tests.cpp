@@ -50,14 +50,14 @@ Decoder make_decoder(std::uint64_t epoch, std::uint32_t intent = OOA_COMPLETE_SC
     return {decoder, api.decoder_destroy};
 }
 
-void push(ooa_decoder* decoder, const Bytes& bytes, std::uint64_t epoch, std::uint32_t au) {
+void push(ooa_decoder* decoder, std::span<const std::uint8_t> bytes, std::uint64_t epoch, std::uint64_t offset) {
     auto input = view<ooa_input>();
     input.bytes = bytes.data();
     input.byte_count = bytes.size();
     input.epoch = epoch;
     input.offset_known = 1;
-    input.source_byte_offset = byte_origin + std::uint64_t(au) * bytes.size();
-    if (!au) input.pts = {pts_origin, {1, rate}, 1, 0};
+    input.source_byte_offset = byte_origin + offset;
+    if (!offset) input.pts = {pts_origin, {1, rate}, 1, 0};
     std::uint64_t consumed{};
     CHECK(api.decoder_push(decoder, &input, &consumed) == OOA_OK && consumed == bytes.size());
 }
@@ -179,7 +179,7 @@ struct HeldFrame {
 
 struct Layout {
     std::uint32_t preset, channels;
-    std::array<std::uint32_t, 10> roles;
+    std::array<std::uint32_t, 16> roles;
     unsigned left, right;
     float gain;
 };
@@ -195,11 +195,20 @@ constexpr std::array layouts{
     Layout{OOA_5_1_4, 10, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
                            OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
                            OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT}, 8, 9, 1.f},
+    Layout{OOA_7_1_4, 12, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                           OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT,
+                           OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT},
+           10, 11, 1.f},
+    Layout{OOA_9_1_6, 16, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                           OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT,
+                           OOA_WIDE_LEFT, OOA_WIDE_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
+                           OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT},
+           14, 15, 1.f},
 };
 
 struct Output {
     Renderer renderer{nullptr, api.renderer_destroy};
-    std::array<std::array<float, au_samples>, 10> pcm{};
+    std::vector<std::array<float, au_samples>> pcm;
     std::array<float, 2> peak{};
     Digest digest{};
 
@@ -210,6 +219,7 @@ struct Output {
             CHECK(api.renderer_reset(renderer.get(), epoch) == OOA_OK);
             return;
         }
+        pcm.resize(layout.channels);
         auto config = view<ooa_render_config>();
         config.profile = OOA_OAMD_PROFILE;
         config.layout = layout.preset;
@@ -228,7 +238,7 @@ struct Output {
 
     void render(const Layout& layout, const ooa_frame* frame, const ooa_frame_info& info,
                 const Signals& signals, bool retry = false) {
-        std::array<float*, 10> planes{};
+        std::array<float*, 16> planes{};
         for (std::uint32_t ch = 0; ch < layout.channels; ++ch) {
             planes[ch] = pcm[ch].data();
             std::fill_n(planes[ch], info.sample_count, std::numeric_limits<float>::quiet_NaN());
@@ -296,7 +306,7 @@ void cancel_stream(Bytes packet, int sequence_bit, Digest reference) {
 
         HeldFrame held;
         std::uint64_t cancelled_id{};
-        for (const auto& target : {layouts.front(), layouts.back()}) {
+        for (const auto& target : layouts) {
             CHECK(api.decoder_reset(d, ++input.epoch) == OOA_OK);
             if (cancelled_id) held.verify();
             // Split the sync word, then offer the rest in one call. One AU
@@ -354,7 +364,8 @@ using Outputs = std::array<Output, layouts.size()>;
 
 RunResult run(ooa_decoder* decoder, Outputs& outputs, Bytes packet, int sequence_bit, std::uint32_t count,
               std::uint64_t epoch, std::uint64_t& last_config_id, std::uint32_t cycle,
-              bool measure, HeldFrames* keep = nullptr) {
+              bool measure, HeldFrames* keep = nullptr, std::uint32_t mode = OOA_ACCESS_UNIT) {
+    const bool fragmented = mode == OOA_BYTE_STREAM;
     ooa_stream_config config{};
     RunResult result{};
     lifetime::LiveAllocations live;
@@ -391,11 +402,28 @@ RunResult run(ooa_decoder* decoder, Outputs& outputs, Bytes packet, int sequence
             outputs[i].render(layouts[i], frame, info, signals);
     };
 
-    for (std::uint32_t au = 0; au < count; ++au) {
+    const auto feed = [&](std::uint32_t au) {
         const unsigned seq = (first_joc_sequence - 1 + au % max_joc_sequence) % max_joc_sequence + 1;
         eac3_fixture::write(packet, sequence_bit, 10, seq);
         eac3_fixture::update_crc(packet);
-        push(decoder, packet, epoch, au);
+        auto bytes = std::span{packet};
+        const auto offset = std::uint64_t(au) * bytes.size();
+        if (!fragmented) return push(decoder, bytes, epoch, offset);
+
+        // Move the split through the sync word, metadata and final CRC.
+        const auto split = 1 + au % (bytes.size() - 1);
+        push(decoder, bytes.first(split), epoch, offset);
+        ooa_frame* pending{};
+        CHECK(api.decoder_receive(decoder, &pending) == OOA_NEED_INPUT && !pending);
+        push(decoder, bytes.subspan(split), epoch, offset + split);
+    };
+    // The byte stream needs one complete primary syncframe of lookahead.
+    if (fragmented) feed(0);
+    for (std::uint32_t au = 0; au < count; ++au) {
+        if (fragmented && au + 1 == count)
+            CHECK(api.decoder_finish(decoder) == OOA_OK);
+        else
+            feed(fragmented ? au + 1 : au);
         ooa_frame* raw{};
         auto status = api.decoder_receive(decoder, &raw);
         if (!au) {
@@ -415,17 +443,20 @@ RunResult run(ooa_decoder* decoder, Outputs& outputs, Bytes packet, int sequence
             const Frame frame{raw, api.frame_release};
             consume(frame.get(), au, false);
         }
-        CHECK(api.decoder_receive(decoder, &raw) == OOA_NEED_INPUT && !raw);
         const auto done = au + 1;
-        if (cycle == 2 && done >= count / 2) live.observe();
+        if (!fragmented || done < count) {
+            CHECK(api.decoder_receive(decoder, &raw) == OOA_NEED_INPUT && !raw);
+            if ((cycle == 2 || fragmented) && done >= count / 2) live.observe();
+        }
         const auto quarter = count / 4;
         if (measure && (done == std::min(count, 1000u) || done == quarter || done == 2 * quarter ||
                         done == 3 * quarter || done == count))
             checkpoint("steady", cycle, done);
     }
 
-    if (cycle == 2) live.check("streaming", layouts.front().channels * au_samples);
-    CHECK(api.decoder_finish(decoder) == OOA_OK);
+    if (cycle == 2 || fragmented)
+        live.check(fragmented ? "fragmented" : "streaming", layouts.front().channels * au_samples);
+    if (!fragmented) CHECK(api.decoder_finish(decoder) == OOA_OK);
     for (;;) {
         ooa_frame* raw{};
         const auto status = api.decoder_receive(decoder, &raw);
@@ -484,9 +515,10 @@ int main(int argc, char** argv) try {
     for (auto& frame : held) lifetime::release_held(api, frame.frame);
     if (measure) checkpoint("held_frames_released", 3, count);
 
-    auto fresh = make_decoder(20);
+    constexpr auto mode = OOA_BYTE_STREAM;
+    auto fresh = make_decoder(20, OOA_COMPLETE_SCENE, mode);
     config_id = 0;
-    CHECK(run(fresh.get(), outputs, fixture, sequence_bit, count, 20, config_id, 4, measure) == initial);
+    CHECK(run(fresh.get(), outputs, fixture, sequence_bit, count, 20, config_id, 4, measure, nullptr, mode) == initial);
     fresh.reset();
     for (auto& output : outputs) output.renderer.reset();
     if (measure) checkpoint("fresh_sessions_destroyed", 4, count);
