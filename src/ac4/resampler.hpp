@@ -3,6 +3,7 @@
 
 #include "frame_clock.hpp"
 
+#include <array>
 #include <span>
 #include <vector>
 
@@ -30,7 +31,9 @@ private:
     struct Bank;
     const Bank* bank_;
     unsigned block_, channels_;
-    unsigned pending_{}, remainder_{};
+    struct Slice { unsigned position, end; };
+    std::array<Slice, 4> slices_{}; // One FIR origin per transmission frame.
+    unsigned pending_{};
     std::vector<float> buffer_; // History, pending block, lookahead.
 
     void stage(std::span<const float> interleaved, FrameClock::Interval interval);

@@ -151,6 +151,66 @@ void splices(Rate r) {
     }
     check(joined.finish() == isolated.finish(), "splice tail", r.index);
 }
+
+// Part 2 Table 18. Across the 1020 -> 1 wrap and a complete phase cycle
+// every sample must agree with conversion at the unfragmented codec rate.
+void fragments(unsigned index, unsigned fraction, unsigned audio_index) {
+    check(FrameClock::audio_rate_index(index, fraction) == audio_index, "codec rate", index);
+    const auto& wire = rates[index];
+    const auto& codec = rates[audio_index];
+    Signal input(5 * codec.block);
+    for (unsigned k = 0; k < input.size(); ++k)
+        input[k] = static_cast<float>(std::cos(2 * pi * 9000 * k / wire.input_rate()));
+    const auto reference = convert(codec, 1, input, 1020);
+    FrameClock clock;
+    Resampler grouped(audio_index, 1);
+    unsigned offset = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        const unsigned first = i * fraction;
+        const auto slot = clock.advance(wire.frame(i ? first : 1020), fraction, first + 1);
+        check(slot.phase == first % 5 && slot.samples == codec.samples[i], "group length", index);
+        const auto tail = std::span(input).subspan(i * codec.block);
+        const auto pcm = grouped.convert(tail.first(codec.block), slot, tail.subspan(codec.block));
+        check(std::ranges::equal(pcm, std::span(reference).subspan(offset, slot.samples)),
+              "group timing", index);
+        offset += slot.samples;
+    }
+}
+
+// After the splice marker the next counter can resume at a new phase.
+// Compare the waveform through each internal boundary, including jumps
+// that leave the total length unchanged.
+void fragment_splice(unsigned index, unsigned fraction, unsigned previous, unsigned second, unsigned length) {
+    const auto& wire = rates[index];
+    FrameClock clock;
+    if (previous) (void)clock.advance(wire.frame(previous), fraction, previous + 1);
+    const auto slot = clock.advance(wire.frame(0), fraction, second);
+    const unsigned first = previous ? (previous + fraction) % 5 : 0;
+    check(slot.phase == first && slot.samples == length, "group splice clock", index);
+
+    Signal input(fraction * wire.block);
+    const double omega = 2 * pi * 9000;
+    for (unsigned k = 0; k < input.size(); ++k)
+        input[k] = static_cast<float>(std::cos(omega * k / wire.input_rate()));
+    Resampler src(FrameClock::audio_rate_index(index, fraction), 1);
+    check(src.push(input, slot, true).empty(), "group priming", index);
+    const auto pcm = src.finish();
+    check(pcm.size() == length, "group splice length", index);
+    unsigned base = 0;
+    for (unsigned i = 0; i < fraction; ++i) {
+        const auto phase = i ? (second + i - 1) % 5 : first;
+        unsigned offset = 0;
+        for (unsigned j = 0; j < phase; ++j) offset += wire.samples[j];
+        for (unsigned k = 0; k < wire.samples[phase]; ++k) {
+            if (base + k < 72 || base + k + 72 >= length) continue;
+            const double time = (offset + k) / 48000. + (double(i) - phase) * wire.block / wire.input_rate();
+            check(std::abs(pcm[base + k] - std::cos(omega * time)) < 1e-5, "group splice timing", index);
+        }
+        base += wire.samples[phase];
+    }
+    const auto next = clock.advance(wire.frame(0), fraction, 1);
+    check(next.phase == (second + fraction - 1) % 5, "phase after group", index);
+}
 } // namespace
 
 int main() {
@@ -159,4 +219,14 @@ int main() {
         impulse(r);
         splices(r);
     }
+    constexpr unsigned half[]{0, 1, 2, 3, 4, 7, 8, 9};
+    for (unsigned i = 5; i <= 12; ++i) fragments(i, 2, half[i - 5]);
+    fragments(10, 4, 2);
+    fragments(11, 4, 3);
+    fragments(12, 4, 4);
+    fragment_splice(8, 2, 0, 5, 1600);
+    fragment_splice(11, 2, 0, 3, 800);
+    fragment_splice(11, 2, 2, 7, 802);
+    fragment_splice(11, 4, 0, 17, 1602);
+    fragment_splice(11, 4, 8, 17, 1603);
 }

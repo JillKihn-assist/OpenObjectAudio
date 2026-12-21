@@ -76,16 +76,20 @@ std::vector<float> Resampler::convert(std::span<const float> input, FrameClock::
 }
 
 void Resampler::stage(std::span<const float> input, FrameClock::Interval interval) {
-    // TS 103 190-2 §5.11, Table 47. The previous integer output boundary
-    // falls remainder/up input samples before the start of this block.
-    const unsigned ticks = block_ * bank_->up;
-    const unsigned remainder = interval.phase * ticks % bank_->down;
-    if (input.size() != block_ * channels_ || interval.samples != (ticks + remainder) / bank_->down)
+    // TS 103 190-2 §5.11, Table 47. Each transmission interval starts
+    // remainder/up input samples before its boundary in the codec block.
+    const auto ticks = block_ / interval.fraction * bank_->up;
+    unsigned end = 0;
+    for (unsigned i = 0; i < interval.fraction; ++i) {
+        const auto remainder = interval.phase_at(i) * ticks % bank_->down;
+        end += (ticks + remainder) / bank_->down;
+        slices_[i] = {i * ticks + bank_->up - remainder, end};
+    }
+    if (input.size() != block_ * channels_ || interval.samples != end)
         throw std::invalid_argument("inconsistent AC-4 resampling interval");
 
     std::copy(input.begin(), input.end(), buffer_.begin() + radius * channels_);
-    pending_ = interval.samples;
-    remainder_ = remainder;
+    pending_ = interval.fraction;
 }
 
 std::vector<float> Resampler::finish() { return emit({}); }
@@ -98,19 +102,22 @@ std::vector<float> Resampler::emit(std::span<const float> next) {
     if (next.empty()) std::fill_n(buffer_.end() - side, side, 0.f);
     else std::copy_n(next.begin(), side, buffer_.end() - side);
 
-    std::vector<float> out(pending_ * channels_);
+    std::vector<float> out(slices_[pending_ - 1].end * channels_);
     const auto& [up, down, phases] = *bank_;
-    // Sample m is at t = (m*down - remainder)/up. The first tap reads
-    // floor(t) - radius + 1, which is floor(t + 1) in the padded buffer.
-    unsigned pos = up - remainder_;
-    for (unsigned m = 0; m < pending_; ++m, pos += down) {
-        const unsigned first = pos / up;
-        const auto& row = phases[pos % up];
-        for (unsigned c = 0; c < channels_; ++c) {
-            double sum = 0;
-            for (unsigned k = 0; k < row.size(); ++k)
-                sum += row[k] * buffer_[(first + k) * channels_ + c];
-            out[m * channels_ + c] = pcm_sample(sum, PcmOverflow::filter);
+    // The first tap reads floor(t + 1) in the padded buffer. Keep both
+    // wings of the FIR across slices even when the phase changes.
+    unsigned m = 0;
+    for (unsigned i = 0; i < pending_; ++i) {
+        auto [pos, end] = slices_[i];
+        for (; m < end; ++m, pos += down) {
+            const unsigned first = pos / up;
+            const auto& row = phases[pos % up];
+            for (unsigned c = 0; c < channels_; ++c) {
+                double sum = 0;
+                for (unsigned k = 0; k < row.size(); ++k)
+                    sum += row[k] * buffer_[(first + k) * channels_ + c];
+                out[m * channels_ + c] = pcm_sample(sum, PcmOverflow::filter);
+            }
         }
     }
     if (next.empty()) std::fill_n(buffer_.begin(), side, 0.f);
