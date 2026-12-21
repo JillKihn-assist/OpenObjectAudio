@@ -268,6 +268,32 @@ class StereoFD(unittest.TestCase):
         self.run_file(edited(21, 17), *MOVIE, error=1)
         self.run_file(edited(22, 1), *MOVIE, error=1)
 
+    def test_movie_endpoint_after_media_tick_rounding(self):
+        # A 90 kHz clock rounds 1021 PCM samples down to 1914 ticks and
+        # 1019 up to 1911. The movie can resolve the difference in µs.
+        pcm = reference([tones(GAINS[0])])
+        for trim, ticks, duration in ((3, 1914, 21271), (5, 1911, 21230)):
+            sample = CFG + packet(17, bytes([0xa0, trim])) + packet(2, frame(GAINS[0]))
+            for start in (None, 2**45 + 7):
+                with self.subTest(trim=trim, start=start):
+                    def edited(length):
+                        return movie([sample], [ticks], b'mhm1', b'', scale=90000, start=start,
+                                     movie_scale=1000000, edits=[(length, start or 0)],
+                                     edit_version=int(start is not None))[0]
+                    self.check(edited(duration), pcm[trim:], 1, *MOVIE)
+                    self.run_file(edited(duration + 1), *MOVIE, error=1)
+
+    def test_subsample_tail_after_media_tick_rounding(self):
+        # Tick 1913 lies between the final PCM point and the actual
+        # endpoint at 1914.375. A valid empty cut leaves replay intact.
+        sample = CFG + packet(17, bytes.fromhex('a003')) + packet(2, frame(GAINS[0]))
+
+        def edited(length):
+            return movie([sample], [1914], b'mhm1', b'', scale=90000, movie_scale=1000000,
+                         edits=[(21266, 0), (length, 1913), (21266, 0)])[0]
+        self.check(edited(16), reference([tones(GAINS[0])])[3:] * 2, 1, *MOVIE)
+        self.run_file(edited(17), *MOVIE, error=1)
+
     def test_fractional_media_start_and_movie_duration(self):
         # The media start is 944 + 8/15 samples. Add the movie duration of
         # 623 + 377/1001 before rounding the endpoint to get [945, 1568).

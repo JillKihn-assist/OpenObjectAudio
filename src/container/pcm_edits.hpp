@@ -4,6 +4,8 @@
 #include "coded_audio_track.hpp"
 #include "edit_window.hpp"
 
+#include <utility>
+
 namespace ooa::mp4 {
 
 // Map each decoded interval to all of its destinations. Even when edits
@@ -32,9 +34,10 @@ public:
             const auto frames = ticks / scale * rate + tail;
             return {static_cast<std::int64_t>(frames), fraction % scale, scale};
         };
-        // Coarse media ticks may round away a nonempty tail, even a
-        // whole trimmed fragment. Its exact PCM length is known here.
-        const bool coarse = track.timescale < rate;
+        // MPEG-H may round the final PCM endpoint in either direction
+        // even above the PCM rate. AC-4 uses an integral timescale ratio
+        // and its frame clock can extend past the last decoded point.
+        const bool rounded = track.timescale % rate != 0;
         const bool gaps = std::ranges::any_of(track.edits, [](auto& e) { return e.media_time == -1; });
         std::uint64_t elapsed = 0;
         std::int64_t previous = 0;
@@ -61,28 +64,30 @@ public:
             // A single (0, 0) in a fragmented movie is an identity edit.
             const bool identity = open && track.edits.size() == 1 && !edit.media_time;
             const auto absolute = identity ? origin : static_cast<std::uint64_t>(edit.media_time);
-            if (absolute < origin || (!coarse && absolute >= end))
+            if (absolute < origin || (!rounded && absolute >= end))
                 throw std::runtime_error("MP4 edit starts outside the track");
             const auto ticks = absolute - origin;
             const auto start = sample_time(ticks, track.timescale);
             const auto first = start.ceiling;
-            if (coarse && first >= available) throw std::runtime_error("MP4 edit starts outside the track");
+            // Remaining source duration as whole samples and a fraction
+            // over the media timescale. A fractional tail may hold no point.
+            const auto [whole, fraction] = [&]() -> std::pair<std::int64_t, std::uint64_t> {
+                if (rounded)
+                    return {available - first, start.remainder ? track.timescale - start.remainder : 0};
+                const auto remaining = sample_time(end - absolute, track.timescale);
+                return {remaining.ceiling - (remaining.remainder != 0), remaining.remainder};
+            }();
+            if (whole < 0 || (!whole && !fraction)) throw std::runtime_error("MP4 edit starts outside the track");
             Window media{first, available};
             if (!open) {
-                // Muxers can round the requested endpoint up to a movie
-                // tick. Compare against the more precise of the two clocks.
-                std::int64_t minimum{};
-                media = edit_interval(start, sample_time(length, clock), rate, coarse ? &minimum : nullptr);
-                if (coarse) {
-                    if (minimum > available) throw std::runtime_error("MP4 edit exceeds decoded duration");
-                } else {
-                    const auto remaining = end - absolute;
-                    const auto whole = (length - 1) / clock;
-                    if (whole > remaining / track.timescale ||
-                        (whole == remaining / track.timescale &&
-                         (length - 1) % clock * track.timescale >= remaining % track.timescale * clock))
-                        throw std::runtime_error("MP4 edit exceeds track duration");
-                }
+                // The source must extend strictly past the preceding movie
+                // tick. Each fractional cross product fits in 64 bits.
+                const auto lower = sample_time(length - 1, clock);
+                const auto requested = lower.ceiling - (lower.remainder != 0);
+                if (requested > whole ||
+                    (requested == whole && lower.remainder * track.timescale >= fraction * clock))
+                    throw std::runtime_error("MP4 edit exceeds track duration");
+                media = edit_interval(start, sample_time(length, clock), rate);
                 media.end = std::min(available, gaps ? first + span : media.end);
             }
             // A valid sub-sample interval can contain no decoded point.
