@@ -169,7 +169,7 @@ target_link_libraries(player PRIVATE OOA::coreaudio_ac3)
 4. `running` 期间保持单一生产线程，继续 `push` 并在末尾调用 `finish`。队列满时重试同一 AU 或末次 `finish`。回调独占读取端，每次从队列预取至多 6,144 字节，跨回调保存余量，按四字节的双通道帧复制。固定包长的回调缓冲保留 HAL 给出的 `mDataByteSize`，末次交付仅覆盖有效前缀。HAL 预清零的余区计入设备调度间隔，交付计数仅包含实际载波。
 5. 轮询到终态或需要取消时，调用 `stop()` 停止消费并注销回调和监听，检查返回的 `state`、`os_status` 和 `cleanup_pending`。生产端也停止后，可重置或销毁传输句柄。清理完成后，宿主可释放独占权和恢复原配置。
 
-`os_status` 保留本次建立或清理过程中首个 HAL 错误。即使启动失败，也需检查 `cleanup_pending`。该字段为真时，消费已停止，HAL 仍有待注销的回调或监听。保留适配器并在控制线程重试 `stop()`，每次只处理未完成的注册。完成前再次启动返回 `busy`。析构时会尝试停止，显式调用 `stop()` 可取得清理结果。若 HAL 持续拒绝注销，宿主须保持包含回调的模块加载，防止遗留回调调用已卸载的代码。
+`os_status` 保留建立、运行状态查询或首次清理中的首个 HAL 错误。重试清理时单独报告该次错误。即使启动失败，也需检查 `cleanup_pending`。该字段为真时，消费已停止，HAL 仍有待注销的回调或监听。保留适配器并在控制线程重试 `stop()`，每次只处理未完成的注册。完成前再次启动返回 `busy`。析构时会尝试停止，显式调用 `stop()` 可取得清理结果。若 HAL 持续拒绝注销，宿主须保持包含回调的模块加载，防止遗留回调调用已卸载的代码。
 
 ### 时钟与中断
 
@@ -179,13 +179,15 @@ target_link_libraries(player PRIVATE OOA::coreaudio_ac3)
 
 Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotypes/audiotimestamp/msampletime) 定义为绝对样本帧时间。[回调的 `inNow`](https://developer.apple.com/documentation/coreaudio/audiodeviceioblock) 包含唤醒调度延迟，`inOutputTime` 给出本缓冲首帧交给硬件的时刻。适配器要求两个样本时间均有效，`inNow` 逐次前进且不晚于 `inOutputTime`，相邻唤醒间隔允许抖动。输出时刻按累计设备帧数核对。等待排空期间同样检查两个时钟。若系统停止提供回调与通知，宿主可按自己的超时策略主动停止。
 
+设备启动和停机都可能触发 [`kAudioDevicePropertyDeviceIsRunning`](https://developer.apple.com/documentation/coreaudio/kaudiodevicepropertydeviceisrunning) 通知。[监听器可能在 I/O 线程执行](https://developer.apple.com/documentation/coreaudio/audioobjectaddpropertylistenerblock(_:_:_:_:))，因此只设置原子标志。控制线程在 `AudioDeviceStart` 成功后和每次 `status()` 时检查标志，收到变化才向 HAL 查询当前运行状态。设备仍在运行时继续交付。设备已停止或查询失败时报告 `interrupted`，即使此后再无 I/O 回调，轮询宿主也能进入清理流程。多次通知合并查询当前值，短暂停机后已恢复的流仍按样本时钟检查连续性。[`kAudioDevicePropertyIOStoppedAbnormally`](https://developer.apple.com/documentation/coreaudio/kaudiodevicepropertyiostoppedabnormally) 仍直接触发中断。
+
 | 状态 | 含义与处理 |
 | --- | --- |
 | `running`、`drained`、`stopped` | 正在交付或等待末帧、载波排空、主动停止。 |
 | `busy` | 已有一次启动尚未停止。保留原会话，先调用 `stop()`。 |
 | `invalid_source` | 队列缺少完整周期、首帧偏移非零、输入与请求格式不匹配或传输读取失败。检查 ABI 版本、队列、采样率和格式 ID。 |
 | `unavailable` | 路线不满足启动条件或 HAL 设置失败。检查所选 ID、当前格式和独占状态。 |
-| `interrupted` | 收到设备、流、独占权、格式、服务重启或过载通知，或回调缓冲已不适用。 |
+| `interrupted` | 设备 I/O 已停止或运行状态查询失败，收到路由、独占权、格式、服务重启或过载通知，或回调缓冲已不适用。 |
 | `discontinuity` | 样本时钟无效、回调开始时钟回退或停滞、错过调度时刻、输出时刻偏离预期至少半帧或队列位置跳变。 |
 | `underrun` | 已用完已发布周期，生产端尚未完成。检查预装深度和生产速度。 |
 
@@ -200,6 +202,8 @@ Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotyp
 [回调测试](../../tests/hdmi_ac3_tests.cpp)使用实际传输队列，逐字节核对四个 AC-3、两个 E-AC-3 和三个 MAT 1.0 周期，验证首帧、余量、排空、欠载、时钟跳变和中断。MAT 向量含跨分隔标记与周期边界的 AU，变长请求可停在一个八通道帧内部。
 
 [macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，并验证格式错配、注册失败后的回收、拔线、输出流替换、ID 复用、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。注册期间收到路由变化后，适配器停止添加后续监听。格式复核期间收到变化时，适配器在创建 I/O 回调前退出。两种情况下均核对已注册资源的回收和重启后的首块字节。该测试只链接传输库和系统运行库。
+
+两条 MAT 路线各测试单独收到 I/O 停止通知及状态查询失败的情况。首个回调交付 257 个双通道帧，队列已预取 384 个八通道帧。此后暂停回调，控制线程从 `status()` 取得中断状态和实际交付的 257 帧。清理后从主同步头重新预装，重开时从新的样本时间起算，三个完整周期的 46,080 个双通道帧逐字节吻合。另测启动时的首次状态查询失败和注销失败同时发生，首个错误保留，清理可重试。
 
 ```sh
 cmake --build build --target ooa_hdmi_ac3_tests ooa_hdmi_coreaudio_tests

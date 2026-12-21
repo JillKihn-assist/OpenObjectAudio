@@ -21,6 +21,7 @@ public:
                                ooa_transport* queue, std::uint32_t format_id) {
         return output_.start_route(device_id, stream_id, queue, format_id);
     }
+    // Poll on the control thread. A running-state notification triggers a HAL query.
     [[nodiscard]] Status status() const noexcept { return output_.status(); }
 
     // Retain the adapter and its code and retry while cleanup_pending.

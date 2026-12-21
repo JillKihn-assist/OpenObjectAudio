@@ -20,7 +20,7 @@ public:
 
     struct Status {
         State state{State::stopped};
-        std::int32_t os_status{}; // First HAL error in this setup or cleanup attempt.
+        std::int32_t os_status{}; // First HAL error for this run or the current cleanup retry.
         std::uint32_t carrier_rate_hz{}; // Two-word frames on the HAL clock.
         std::uint64_t submitted_frames{}; // Excludes prefetch and unused HAL buffer space.
         double first_output_sample{};     // Valid when submitted_frames > 0.
@@ -37,6 +37,7 @@ public:
     // queue is borrowed until stop. See <ooa/coreaudio.hpp> for other formats.
     [[nodiscard]] Status start(std::uint32_t device_id, std::uint32_t stream_id,
                                ooa_transport* queue);
+    // Poll on the control thread. A running-state notification triggers a HAL query.
     [[nodiscard]] Status status() const noexcept;
 
     // Quiesce the consumer before resetting/destroying the queue. While

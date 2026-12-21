@@ -51,8 +51,18 @@ struct {
     AudioStreamBasicDescription physical{48000.0, kAudioFormat60958AC3, 0x4c, 6144, 1536, 4, 2, 16, 0};
     AudioStreamBasicDescription io{physical};
     unsigned stops{}, starts{}, destroys{}, fail_listener{}, stale_removals{};
+    UInt32 running{}, running_reads{};
+    OSStatus running_error{};
     OSStatus start_error{}, stop_error{}, destroy_error{}, remove_error{};
 } hal;
+
+void running_changed(UInt32 value) {
+    hal.running = value;
+    for (const auto& entry : hal.listeners) {
+        if (entry.id == device && entry.address.mSelector == kAudioDevicePropertyDeviceIsRunning)
+            entry.listener(1, &entry.address);
+    }
+}
 
 void notify_restart(AudioObjectPropertyListenerBlock callback) {
     const AudioObjectPropertyAddress properties[]{
@@ -134,6 +144,10 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID id, const AudioObjectPropertyA
     case kAudioDevicePropertyHogMode: return put(hal.owner);
     case kAudioDevicePropertyStreams: return put(hal.selected);
     case kAudioDevicePropertyNominalSampleRate: return put(hal.nominal);
+    case kAudioDevicePropertyDeviceIsRunning:
+        ++hal.running_reads;
+        if (hal.running_error) return hal.running_error;
+        return put(hal.running);
     case kAudioDevicePropertyDeviceIsAlive:
     case kAudioStreamPropertyIsActive: return put(UInt32{1});
     case kAudioStreamPropertyPhysicalFormat: return put(hal.physical);
@@ -196,6 +210,7 @@ OSStatus AudioDeviceCreateIOProcIDWithBlock(AudioDeviceIOProcID* proc, AudioObje
 OSStatus AudioDeviceStart(AudioObjectID id, AudioDeviceIOProcID proc) {
     CHECK(id == device && proc);
     ++hal.starts;
+    if (!hal.start_error) running_changed(1);
     return hal.start_error;
 }
 
@@ -232,12 +247,16 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
             wire.insert(wire.end(), burst.bytes, burst.bytes + burst.byte_count);
         }
     };
-    for (const auto& unit : units) {
-        CHECK(api.push(handle, unit.data(), static_cast<UInt32>(unit.size()), &result) == OOA_TRANSPORT_OK);
+    const auto preload = [&] {
+        wire.clear();
+        for (const auto& unit : units) {
+            CHECK(api.push(handle, unit.data(), static_cast<UInt32>(unit.size()), &result) == OOA_TRANSPORT_OK);
+            append();
+        }
+        CHECK(api.finish(handle, &result) == OOA_TRANSPORT_OK);
         append();
-    }
-    CHECK(api.finish(handle, &result) == OOA_TRANSPORT_OK);
-    append();
+    };
+    preload();
     CHECK(!wire.empty());
 
     const auto id = format.mFormatID;
@@ -273,6 +292,33 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
     AudioTimeStamp now{}, out{};
     AudioBufferList input{};
     now.mFlags = out.mFlags = kAudioTimeStampSampleTimeValid;
+    if (type == OOA_TRANSPORT_TRUEHD_MAT) {
+        // The last IOProc ended inside a MAT carrier frame. Only the running
+        // property changes; no further callback or abnormal-stop notice.
+        for (const OSStatus error : {0, -52}) {
+            now.mSampleTime = 8000;
+            out.mSampleTime = 8128;
+            Bytes block(257 * 4);
+            AudioBufferList output{1, {{2, 257 * 4, block.data()}}};
+            hal.cycle(&now, &input, &now, &output, &out);
+            CHECK(!std::memcmp(block.data(), wire.data(), block.size()));
+            CHECK(api.peek_output(handle, &head) == OOA_TRANSPORT_OK && head.first_carrier_frame == 384);
+            const auto reads = hal.running_reads;
+            hal.running_error = error;
+            running_changed(0);
+            CHECK(hal.running_reads == reads);
+            const auto halted = sink.status();
+            CHECK(halted.state == State::interrupted && halted.os_status == error);
+            CHECK(halted.submitted_frames == 257 && halted.first_output_sample == 8128);
+            CHECK(hal.running_reads == reads + 1);
+            const auto stopped = sink.stop();
+            CHECK(stopped.os_status == error && !stopped.cleanup_pending && hal.listeners.empty());
+            hal.running_error = noErr;
+            CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+            preload();
+            CHECK(start().state == State::running);
+        }
+    }
     constexpr double origin = 1024.25;
     out.mSampleTime = origin;
     std::size_t sent{};
@@ -409,6 +455,17 @@ int main() {
     CHECK(!sink.stop().cleanup_pending && sink.status().os_status == noErr);
     CHECK(hal.listeners.empty() && !hal.changed && hal.destroys == 5);
 
+    // A running notification can already be pending when AudioDeviceStart
+    // succeeds. The first failed query owns the error, even if cleanup fails.
+    hal.running_error = -52;
+    hal.destroy_error = -21;
+    const auto lost_at_start = start();
+    CHECK(lost_at_start.state == State::interrupted && lost_at_start.os_status == hal.running_error);
+    CHECK(lost_at_start.cleanup_pending && hal.cycle && hal.restart);
+    CHECK(sink.start(device, stream, handle).state == State::busy);
+    hal.running_error = hal.destroy_error = noErr;
+    CHECK(!sink.stop().cleanup_pending && !hal.cycle && hal.listeners.empty());
+
     // A route notification can arrive while registering the watches or
     // reading the current format. A later registration that fails to unwind
     // would needlessly block the replacement route.
@@ -444,9 +501,10 @@ int main() {
     const auto stale_io = Block_copy(hal.cycle);
     const auto stale_restart = Block_copy(hal.restart);
     const auto stops = hal.stops;
+    const auto registered = hal.listeners.size();
     reset_service();
     CHECK(sink.status().state == State::interrupted);
-    CHECK(!sink.stop().cleanup_pending && hal.stops == stops + 1 && hal.stale_removals == 12);
+    CHECK(!sink.stop().cleanup_pending && hal.stops == stops + 1 && hal.stale_removals == registered);
     CHECK(start().state == State::running);
     const AudioObjectPropertyAddress restart{kAudioHardwarePropertyServiceRestarted,
                                              kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
@@ -461,7 +519,7 @@ int main() {
     hal.destroy_error = kAudioHardwareBadDeviceError;
     CHECK(sink.stop().cleanup_pending && hal.restart);
     reset_service();
-    CHECK(!sink.stop().cleanup_pending && hal.stale_removals == 13);
+    CHECK(!sink.stop().cleanup_pending && hal.stale_removals == registered + 1);
 
     // Retrying must release the new registrations. Stale removals still
     // report invalid IDs, but the new service has reused both numbers.

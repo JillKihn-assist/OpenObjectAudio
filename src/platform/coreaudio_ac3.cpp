@@ -11,7 +11,8 @@
 namespace ooa::hdmi {
 namespace {
 
-static_assert(std::atomic<std::uint64_t>::is_always_lock_free &&
+static_assert(std::atomic<bool>::is_always_lock_free &&
+              std::atomic<std::uint64_t>::is_always_lock_free &&
               std::atomic<CoreAudioAc3::State>::is_always_lock_free);
 static_assert(kAudioFormat60958AC3 == fourcc("cac3"));
 
@@ -34,24 +35,26 @@ StreamFormat current(const AudioStreamBasicDescription& f) {
 struct CoreAudioAc3::Run {
     struct Delivery : CoreAudioDelivery {
         std::atomic_flag service_restarted{};
+        std::atomic<bool> running_changed{};
     };
 
     AudioDeviceID device;
     AudioStreamID stream;
     std::shared_ptr<Delivery> output = std::make_shared<Delivery>();
     AudioDeviceIOProcID proc{};
-    AudioObjectPropertyListenerBlock listener{}, restart_listener{};
+    AudioObjectPropertyListenerBlock listener{}, restart_listener{}, running_listener{};
     bool watching_service{}, started{};
     OSStatus error{};
 
     const Property service{kAudioObjectSystemObject, kAudioHardwarePropertyServiceRestarted};
     const Property inputs{device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput};
     const Property outputs{device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput};
-    Property watch[11]{
+    Property watch[12]{
         inputs, outputs, {device, kAudioDevicePropertyDeviceIsAlive},
         {device, kAudioDevicePropertyHogMode}, {device, kAudioDevicePropertyNominalSampleRate},
         {device, kAudioDevicePropertyDeviceHasChanged}, {device, kAudioDevicePropertyIOStoppedAbnormally},
-        {device, kAudioDeviceProcessorOverload}, {stream, kAudioStreamPropertyIsActive},
+        {device, kAudioDevicePropertyDeviceIsRunning}, {device, kAudioDeviceProcessorOverload},
+        {stream, kAudioStreamPropertyIsActive},
         {stream, kAudioStreamPropertyPhysicalFormat}, {stream, kAudioStreamPropertyVirtualFormat}
     };
     std::size_t registered{};
@@ -60,6 +63,7 @@ struct CoreAudioAc3::Run {
     ~Run() {
         if (listener) Block_release(listener);
         if (restart_listener) Block_release(restart_listener);
+        if (running_listener) Block_release(running_listener);
     }
 
     bool ok(OSStatus status) noexcept {
@@ -96,6 +100,21 @@ struct CoreAudioAc3::Run {
                output->accepts(nominal, current(physical), current(io));
     }
 
+    AudioObjectPropertyListenerBlock listener_for(const Property& p) const noexcept {
+        return p.address.mSelector == kAudioDevicePropertyDeviceIsRunning ? running_listener : listener;
+    }
+
+    Status poll() noexcept {
+        if (output->running_changed.exchange(false) && output->status().state == State::running) {
+            UInt32 running{};
+            if (!get({device, kAudioDevicePropertyDeviceIsRunning}, running) || !running)
+                output->interrupt();
+        }
+        auto result = output->status();
+        result.os_status = error;
+        return result;
+    }
+
     bool begin() {
         // HAL copies the blocks. Each one retains only this run's delivery
         // state, so a late notification cannot cancel a replacement run.
@@ -115,8 +134,13 @@ struct CoreAudioAc3::Run {
         };
         if (!watching_service || interrupted()) return false;
         listener = Block_copy(^(UInt32, const AudioObjectPropertyAddress*) { delivery->interrupt(); });
+        // Both startup and shutdown can notify from the IO thread. Only the
+        // control thread queries the current value, even if callbacks cease.
+        running_listener = Block_copy(^(UInt32, const AudioObjectPropertyAddress*) {
+            delivery->running_changed.store(true);
+        });
         for (const auto& p : watch) {
-            if (!ok(AudioObjectAddPropertyListenerBlock(p.object, &p.address, nullptr, listener))) return false;
+            if (!ok(AudioObjectAddPropertyListenerBlock(p.object, &p.address, nullptr, listener_for(p)))) return false;
             ++registered;
             if (interrupted()) return false;
         }
@@ -178,8 +202,8 @@ struct CoreAudioAc3::Run {
         std::size_t pending{};
         for (std::size_t i = 0; i < registered; ++i) {
             const auto& p = watch[i];
-            if (!removed(p.object, AudioObjectRemovePropertyListenerBlock(p.object, &p.address, nullptr, listener)))
-                watch[pending++] = p;
+            const auto status = AudioObjectRemovePropertyListenerBlock(p.object, &p.address, nullptr, listener_for(p));
+            if (!removed(p.object, status)) watch[pending++] = p;
         }
         registered = pending;
         // Keep the service listener through failed cleanup attempts.
@@ -210,16 +234,20 @@ CoreAudioAc3::Status CoreAudioAc3::start_route(std::uint32_t device_id, std::uin
         return result;
     }
     run_ = std::make_unique<Run>(device_id, stream_id);
-    if (!run_->output->prime(queue, format_id)) run_->output->interrupt(State::invalid_source);
-    else if (run_->begin()) return status();
-    // A service callback publishes its flag before the terminal state.
-    // Preserve its reason even when begin() observes only the first write.
-    else run_->output->interrupt(run_->output->service_restarted.test() ? State::interrupted : State::unavailable);
+    if (!run_->output->prime(queue, format_id)) {
+        run_->output->interrupt(State::invalid_source);
+    } else if (run_->begin()) {
+        const auto initial = run_->poll();
+        return initial.state == State::running ? initial : stop();
+    } else {
+        // The service callback sets its flag before publishing the terminal state.
+        run_->output->interrupt(run_->output->service_restarted.test() ? State::interrupted : State::unavailable);
+    }
     return stop();
 }
 
 CoreAudioAc3::Status CoreAudioAc3::status() const noexcept {
-    return run_ && !last_.cleanup_pending ? run_->output->status() : last_;
+    return run_ && !last_.cleanup_pending ? run_->poll() : last_;
 }
 
 CoreAudioAc3::Status CoreAudioAc3::stop() noexcept {
