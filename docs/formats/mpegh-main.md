@@ -117,7 +117,7 @@ ABI 1.86 的 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 允许常规 SDK 在 D>0 时解码�
 
 ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。创建读取器时使用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER | OOA_MPEGH_FD_HOA_VECTORS`。常规 SDK 可直接解码向量。含方向槽的节目另加 `OOA_MPEGH_FD_HOA_DIRECTIONS`。两个标志可独立选择。Python 的 `hoa=True` 和 `ooa_streams decode mpegh-hoa` 自动启用可用模式。配置中最低阶码为 0 表示 [M=−1](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_encoder.c#L392-L410)，A=0，首个分量为 ACN 0。
 
-**帧语法。** 类型 1 槽中，`NbitsQ=5`（四位 `0101`）选择直传权重，6–15 选择 [Huffman 标量向量](#huffman-标量向量)。相依 HOA 帧可用 `00` 复用前一帧同槽的向量头，当前帧仍需传对应分量的数据。绝对帧的高两位须有一位为 1。全部传输槽的增益字段结束后，按向量槽出现次序读取权重，再读方向预测标志（如有）。参见 [ISO/IEC 23008-9:2023 §5.19](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=36)和[编码端字段顺序](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L267-L325)。
+**帧语法。** 类型 1 槽中，`NbitsQ=4` 选择[码本量化](#码本量化向量)，`NbitsQ=5`（四位 `0101`）选择直传权重，6–15 选择 [Huffman 标量向量](#huffman-标量向量)。相依 HOA 帧可用 `00` 复用前一帧同槽的向量头，当前帧仍需传对应分量的数据。绝对帧的高两位须有一位为 1。全部传输槽的增益字段结束后，按向量槽出现次序读取权重，再读方向预测标志（如有）。参见 [ISO/IEC 23008-9:2023 §5.19](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=36)和[编码端字段顺序](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L267-L325)。
 
 直传时每个有效分量读取 8 位无符号码 q。权重为 (N+1)×(q−128)/128，按 ACN 递增排列。例如二阶声场的 0、128、192 对应 −3、0、1.5。对每个采样点，用各槽还原增益后的信号乘以该槽的插值权重，再将各项与环境和方向信号相加。见[公开的标量语法](https://data.epo.org/publication-server/rest/v1.2/publication-dates/2024-05-22/patents/EP3926626NWB1/document.pdf#page=24)、[编码端缩放](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_decomposition.c#L445-L459)和[解码端逆量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_spatial_decoder.c#L503-L528)。
 
@@ -129,7 +129,7 @@ ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。创建读取�
 
 模式 1 的绝对帧在 `NbitsQ` 前用一位 `NewChannelTypeOne` 指示新向量。相依帧依据前一帧同槽类型判断。[环境接管分量](https://patentimages.storage.googleapis.com/1d/07/d1/04331044a65f89/US9959880.pdf#page=24)时，第 i 点将该分量的向量贡献乘以 cos²(πi/2048)，下帧从零开始。退出环境时乘以 sin²(πi/2048)。该窗只作用于对应分量的向量贡献，额外环境槽仍按原增益直接相加。见[参考合成](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_vector_based_predom_sound_syn.c#L175-L231)。
 
-**向量插值。** 同槽连续两帧均为向量时，旧、新权重各乘以 1−w 和 w。配置的三位时长码依次对应 0、64、128、256、384、512、768、1,024 点。时长为 H，i 从 0 起。i≥H 时 w=1，i<H 时方法 0 取 i/(H−1)，方法 1 取 sin²(πi/(2H))。首次进入、由环境或空槽切入时直接使用新向量。绝对头刷新保留前一向量，预卷和整帧裁剪仍更新插值起点。参见[时长表](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L47-L51)和[插值公式](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_common_functions.c#L86-L125)。码本量化（`NbitsQ=4`）返回 `OOA_UNSUPPORTED`。
+**向量插值。** 同槽连续两帧均为向量时，旧、新权重各乘以 1−w 和 w。配置的三位时长码依次对应 0、64、128、256、384、512、768、1,024 点。时长为 H，i 从 0 起。i≥H 时 w=1，i<H 时方法 0 取 i/(H−1)，方法 1 取 sin²(πi/(2H))。首次进入、由环境或空槽切入时直接使用新向量。绝对头刷新保留前一向量，预卷和整帧裁剪仍更新插值起点。参见[时长表](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_rom.c#L47-L51)和[插值公式](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_common_functions.c#L86-L125)。
 
 **验证范围。** [自写码流](../../tests/fixtures/mpegh_hoa_vectors.py)覆盖三种向量长度、八种时长、两种曲线、绝对与复用帧头。[逐分量测试](../../tests/mpegh_vectors.py)另覆盖全部 256 个码值、16 路等步长写回、重置、裁剪、预卷和错误诊断。[混合测试](../../tests/mpegh_directions.py)将方向与向量放在不同槽。以直接余弦合成的传输 PCM、HOA 配置和逐帧元数据输入固定版本的 libmpegh 空间层，23 段共 89 个 AU、857,088 个值，OOA 与参考层最大绝对差小于 5.97×10⁻⁸。该比较限于空间层。
 
@@ -152,6 +152,27 @@ ABI 1.89 起，带[本地 Huffman 码表](../../third_party/mpegh-hoa/README.md#
 [自写序列](../../tests/fixtures/mpegh_hoa_vectors.py)直接从原件读取符号与码字，覆盖 50 张表的 525 个码字。[测试](../../tests/mpegh_vectors.py)用四个向量槽改变位宽、切换绝对和差分编码并复用预测头。三阶声场共 60 个 AU、983,040 个值，逐 ACN 对照直接公式的最大绝对差小于 5.85×10⁻⁸，和固定版 libmpegh 空间层的差小于 1.20×10⁻⁷。两条路径使用相同码表。
 
 另测两个向量槽之间插入一个空槽。OOA 按实际槽号保存符号与预测历史。固定版参考的[符号写入](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L628-L646)按向量序号，[重构读取](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_spatial_decoder.c#L532-L560)按槽号。该序列 49,152 个值的最大差约 0.0036621。同步交换参考侧空槽与第二个向量的槽位、增益和干声后，最大差小于 2.99×10⁻⁸。原顺序对独立公式的最大差小于 1.22×10⁻⁸。
+
+### 码本量化向量
+
+ABI 1.90 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_CODEBOOK`。此能力依赖[本地向量码本](../../third_party/mpegh-hoa/README.md#向量码本)。创建读取器时沿用[标量向量](#标量量化向量)的三个标志。码本 0 另需方向节点和 `OOA_MPEGH_FD_HOA_DIRECTIONS`。缺少需要的表时返回 `OOA_UNSUPPORTED`。
+
+**向量头与载荷。** `NbitsQ=4` 后读 3 位 `CodebkIdx`，再以配置中 `NumVVecVqElementsBits` 指定的 0–7 位读取项数减一。位数为零时恰有一项。相依帧的 `00` 复用同槽的码本号和项数。各槽依次传输该帧的载荷。多项向量先读 8 位权重行号。每项依次读取从零起算的索引和 1 位符号，1 为正。见[一致性规则 §§5.18.9、5.19.3、5.19.6](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=36)、[编码端帧头](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L289-L326)及[载荷顺序](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L97-L156)。
+
+| 码本 | 位宽 | 索引 i | 从索引生成向量的方法 |
+| ---: | ---: | --- | --- |
+| 0 | 10 | 0–899 | 选取[方向节点](#方向与环境混合声场)第 i+1 项，计算其 N3D 系数 |
+| 1、2 | 6 | 0–33 | 取[扬声器方向](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dec_init.c#L309-L342)，计算 N3D 系数 |
+| 3 | 6 | 0–63 | [水平圆周](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dec_init.c#L354-L388)上仰角 0°、方位角 (i+0.745)×360°/64 的 N3D 系数 |
+| 7 | ceil(log₂ L) | 0–L−1 | 当前阶次的 L×L 虚拟扬声器矩阵第 i 行，L=(N+1)² |
+
+**[重构](../../src/mpegh/hoa.hpp)。** 单项幅度为 1。多项依次取同一权重行的 8 个幅度，从第 9 项起重复该行的最后一对。先对每项施加符号和幅度，再求各 ACN 的和。多项码本 2 保留原幅度，其他多项向量按完整 L 维欧氏范数归一至 N+1，最后按 `CodedVVecLength` 清零省略的分量。保留码本号 4–6、越界索引或需要归一化却抵消至数值零的向量返回 `OOA_CORRUPT`。后续[插值](#标量量化向量)使用完整精度。下一帧用 Huffman 差分时，从此向量取分量 x，预测基值为 `s × floor(x/s + 0.5)`，其中 s=(N+1)/16384。参见[参考解码端的幅度合成与预测量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_spatial_decoder.c#L371-L502)。
+
+**逐项对照。** [自写流测试](../../tests/mpegh_codebook.py)的 `--sweep` 遍历一至三阶五种码本的全部单项索引，另在三阶逐码本遍历 256 个权重行和 2–128 项向量。4,405 个 AU 共 51,979,264 个 ACN 值与[直接余弦和及笛卡尔谐波公式](../../tests/fixtures/mpegh_hoa_codebook.py)最大绝对差小于 3.14×10⁻⁸。
+
+**独立空间层。** 固定版 libmpegh 读取相同配置和元数据，输入逐槽直接余弦合成的干声。OOA 读取完整的原始 AU。遍历全部单项索引和码本 2 三阶的全部权重行，3,381 个 AU 共 35,202,048 个 ACN 值的最大绝对差小于 1.01×10⁻⁷。另测三种向量长度下的符号翻转、多项与向量头复用，450 个 AU 共 5,191,680 个值的最大差小于 5.97×10⁻⁸。两端使用同源权重表，比较限于空间层。
+
+**多槽差异。** 二阶双向量使用码本 3，两个索引依次为 0、32。OOA 分槽读取，9,216 个值与公式的最大差小于 7.88×10⁻⁹。参考端为各槽[写入同一索引数组](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L503-L518)，随后[按项读取](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_spatial_decoder.c#L381-L435)。其输出与 OOA 最大差约 0.10433。只把首槽索引改为 32 后，参考端输出逐样本完全相同，两端最大差降至 1.02×10⁻⁸。
 
 ### 同槽方向与向量切换
 

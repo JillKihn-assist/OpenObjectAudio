@@ -148,7 +148,8 @@ class Vectors(unittest.TestCase):
                 ('corrupt', field.frame(False, (EMPTY, REUSE), vectors=words)),
                 ('corrupt', field.frame(False, (REUSE, SCALAR), vectors=(words*2)[:-1])),
                 ('corrupt', field.frame(False, (REUSE, EMPTY), vectors=words, suffix=bytes([0]))),
-                ('unsupported', field.frame(True, ('010100', EMPTY))),
+                ('corrupt' if library.capabilities().get('mpegh_fd_hoa_codebook') else 'unsupported',
+                 field.frame(True, ('010100100', EMPTY))),  # Reserved dictionary 4.
                 ('corrupt' if library.capabilities().get('mpegh_fd_hoa_huffman') else 'unsupported',
                  field.frame(False, (huff_header(6, predict=False), EMPTY)))):
             with self.subTest(frame=bad.hex()), raw(field) as reader:

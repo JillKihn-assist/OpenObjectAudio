@@ -2,6 +2,8 @@
 set(OOA_MPEGH_HOA_NODES "" CACHE FILEPATH "Local Fliege 900.txt for MPEG-H HOA direction decoding")
 set(OOA_MPEGH_HOA_HUFFMAN "" CACHE FILEPATH "Local impeghd_hoa_rom.c for MPEG-H HOA Huffman vectors")
 
+set(OOA_MPEGH_HOA_CODEBOOK "" CACHE FILEPATH "Local impeghd_hoa_rom.c for MPEG-H HOA vector codebooks")
+
 function(ooa_mpegh_hoa_table target option table pin feature)
     if("${${option}}" STREQUAL "")
         return()

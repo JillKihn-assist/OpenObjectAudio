@@ -7,10 +7,16 @@
 #ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
 #include <ooa_mpegh_hoa_huffman.hpp>
 #endif
+#ifdef OOA_HAVE_MPEGH_HOA_CODEBOOK
+#include <ooa_mpegh_hoa_codebook.hpp>
+#endif
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <iterator>
+#include <limits>
 #include <numbers>
 #include <numeric>
 #include <span>
@@ -60,7 +66,7 @@ public:
             if (diff == gap) return "unsupported MPEG-H HOA full ambient order extension";
             if (!diff && grid.empty() && !vectors) return "unsupported MPEG-H HOA directional transports";
         }
-        read(bits, ceil_log2(ceil_log2(count + 1))); // NumVVecVqElementsBits
+        const auto count_bits = read(bits, ceil_log2(ceil_log2(count + 1))); // NumVVecVqElementsBits
         if (coded_minimum == 2 && read(bits, 1)) return "unsupported MPEG-H HOA phase decorrelation";
         // ISO/IEC 23008-9:2023 §5.34.2.16. No directions use scale factors here.
         const auto prediction = read(bits, 2);
@@ -79,6 +85,7 @@ public:
         additional_ = (coded_minimum + diff) * (coded_minimum + diff) - ambient;
         matrix_ = projection(coded_minimum ? coded_minimum - 1 : 0);
         vector_mode_ = vector_mode;
+        count_bits_ = count_bits;
         interpolation_ = interpolation;
         cosine_ = cosine;
         default_bytes_ = default_bytes;
@@ -231,7 +238,11 @@ private:
     enum class Kind { empty, direction, ambient, vector };
     enum class Transition { none, continuing, entering, leaving };
     using AmbientState = std::array<Transition, max_channels>;
-    struct Quantizer { unsigned bits{5}; bool predict{}, by_order{}; };
+    struct Quantizer {
+        unsigned bits{5};
+        unsigned book{}, count{}; // Quantized vectors (4).
+        bool predict{}, by_order{}; // Huffman scalars (6–15).
+    };
     struct Assignment {
         Kind kind{};
         unsigned index{};
@@ -245,7 +256,7 @@ private:
     std::vector<Slot> slots_;
     std::span<const Row> matrix_;
     unsigned order_{}, channels_{}, transports_{}, fixed_{}, additional_{}, default_bytes_{}, exp_bits_{};
-    unsigned vector_mode_{}, interpolation_{};
+    unsigned vector_mode_{}, count_bits_{}, interpolation_{};
     bool vectors_{}, cosine_{}, has_vector_{};
     int max_exp_{}, bias_{};
 
@@ -261,6 +272,62 @@ private:
     }
 
     unsigned vector_start() const noexcept { return vector_mode_ ? fixed_ : 0; }
+
+    Row grid_column(unsigned index) const noexcept {
+        const auto& [x, y, z] = grid_[index];
+        constexpr double degrees = 180 / std::numbers::pi;
+        return column(order_, {std::atan2(y, x) * degrees, std::atan2(z, std::hypot(x, y)) * degrees});
+    }
+
+#ifdef OOA_HAVE_MPEGH_HOA_CODEBOOK
+    // ISO/IEC 23008-9:2023 §5.19.6. Dictionary indices in the bitstream
+    // are zero-based, unlike a direction slot's ActiveDirsIds.
+    Row read_atom(BitReader& bits, unsigned book) const {
+        using namespace std::string_view_literals;
+        const auto index = read(bits, book == 0 ? 10 : book == 7 ? ceil_log2(channels_) : 6);
+        if (book == 0) {
+            if (index >= grid_.size()) throw "invalid MPEG-H HOA grid vector index"sv;
+            return grid_column(index);
+        }
+        if (book == 1 || book == 2) {
+            if (index >= std::size(hoa_speakers)) throw "invalid MPEG-H HOA speaker vector index"sv;
+            return column(order_, {hoa_speakers[index][0], hoa_speakers[index][1]});
+        }
+        if (book == 3) return column(order_, {(index + .745) * (360. / 64.), 0.});
+        if (index >= channels_) throw "invalid MPEG-H HOA virtual vector index"sv;
+        const auto* atom = order_ == 1 ? hoa_virtual_1[index] :
+                           order_ == 2 ? hoa_virtual_2[index] : hoa_virtual_3[index];
+        Row out{};
+        std::copy_n(atom, channels_, out.begin());
+        return out;
+    }
+
+    Row read_codebook(BitReader& bits, Quantizer q) const {
+        using namespace std::string_view_literals;
+        const auto* weights = q.count > 1 ? hoa_weights[read(bits, 8)] : nullptr;
+        Row sum{};
+        double mass = 0.;
+        for (unsigned i = 0; i < q.count; ++i) {
+            const auto atom = read_atom(bits, q.book);
+            // After eight entries the last pair of magnitudes repeats.
+            const double magnitude = weights ? weights[i < 8 ? i : 6 + i % 2] : 1.;
+            const double gain = read(bits, 1) ? magnitude : -magnitude;
+            mass += magnitude;
+            for (unsigned k = 0; k < channels_; ++k) sum[k] += gain * atom[k];
+        }
+        // Normalize over all ACNs before removing ambient components.
+        // Book 2 retains the absolute scale of the weighted speaker sum.
+        if (weights && q.book != 2) {
+            const double norm = std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.));
+            // Opposite entries can cancel, leaving only summation error.
+            const double target = order_ + 1;
+            if (norm <= std::numeric_limits<double>::epsilon() * q.count * mass * target)
+                throw "invalid MPEG-H HOA cancelling vector"sv;
+            for (unsigned k = 0; k < channels_; ++k) sum[k] *= target / norm;
+        }
+        return sum;
+    }
+#endif
 
 #ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
     // ISO/IEC 23008-3 Tables F.15–F.24. Each leaf identifies a magnitude
@@ -280,17 +347,37 @@ private:
 
     Row read_vector(BitReader& bits, const Assignment& vector, const AmbientState& ambient,
                     [[maybe_unused]] const Slot& prior) const {
+        const auto omitted = [&](unsigned k) {
+            return vector_mode_ == 1 && (ambient[k] == Transition::continuing ||
+                (ambient[k] == Transition::entering && vector.transition == Transition::entering));
+        };
+#ifdef OOA_HAVE_MPEGH_HOA_CODEBOOK
+        if (vector.quantizer.bits == 4) {
+            auto values = read_codebook(bits, vector.quantizer);
+            for (unsigned k = 0; k < channels_; ++k)
+                if (k < vector_start() || omitted(k)) values[k] = 0.;
+            return values;
+        }
+#endif
         Row values{};
         for (unsigned k = vector_start(); k < channels_; ++k) {
-            if (vector_mode_ == 1 && (ambient[k] == Transition::continuing ||
-                (ambient[k] == Transition::entering && vector.transition == Transition::entering))) continue;
+            if (omitted(k)) continue;
 #ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
             const auto q = vector.quantizer;
             if (q.bits >= 6) {
                 const double step = static_cast<double>(order_ + 1) / (1u << (q.bits - 1));
                 values[k] = step * read_residual(bits, q, k);
                 // Predict the transmitted endpoint, before any ambient fade.
-                if (q.predict && prior.current.kind == Kind::vector) values[k] += prior.to[k];
+                if (q.predict && prior.current.kind == Kind::vector) {
+                    double base = prior.to[k];
+                    // Codebook synthesis retains its full precision. Only
+                    // the predictor uses the even numerator on the Q15 grid.
+                    if (prior.current.quantizer.bits == 4) {
+                        const double unit = (order_ + 1) / 16384.;
+                        base = std::floor(base / unit + .5) * unit;
+                    }
+                    values[k] += base;
+                }
                 continue;
             }
 #endif
@@ -335,7 +422,16 @@ private:
                 q = prior.quantizer;
             } else {
                 q.bits = (prefix << 2) | read(bits, 2);
-                if (q.bits == 4) throw "unsupported MPEG-H HOA vector codebook"sv;
+                if (q.bits == 4) {
+#ifdef OOA_HAVE_MPEGH_HOA_CODEBOOK
+                    q.book = read(bits, 3);
+                    if (q.book >= 4 && q.book <= 6) throw "invalid MPEG-H HOA reserved codebook"sv;
+                    if (!q.book && grid_.empty()) throw "unsupported MPEG-H HOA grid vectors without nodes"sv;
+                    q.count = read(bits, count_bits_) + 1;
+#else
+                    throw "unsupported MPEG-H HOA vector codebook"sv;
+#endif
+                }
                 if (q.bits >= 6) {
 #ifdef OOA_HAVE_MPEGH_HOA_HUFFMAN
                     q.predict = !absolute && read(bits, 1);
@@ -391,9 +487,7 @@ private:
         // only. A vector transition always uses the actual direction ID.
         const auto previous = prior.kind == Kind::direction ? prior.index : 0u;
         if (next.index && next.index != previous) {
-            const auto& [x, y, z] = grid_[next.index - 1];
-            constexpr double degrees = 180 / std::numbers::pi;
-            slot.to = column(order_, {std::atan2(y, x) * degrees, std::atan2(z, std::hypot(x, y)) * degrees});
+            slot.to = grid_column(next.index - 1);
         } else if (!previous) {
             slot.to = {};
         }
