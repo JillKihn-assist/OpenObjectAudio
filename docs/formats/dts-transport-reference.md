@@ -86,6 +86,24 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 
 本测试验证离线切换与时钟恢复。重建接收区间由测试程序执行，每个区间均有足够的连续突发供接收器学习周期。硬件切换及锁定时间另测。
 
+## 整周期停送与单个突发丢失
+
+[丢失测试](../../tools/dts_transport/loss_clock.py)使用上文载波时钟的 40 种配置。设每个突发占 `P` 个载波帧。从零计数，在 AU 2 中分别插入 `P − 1`、`P` 和 `P + 1` 帧全零载波，后续突发整体顺延。另两轮保持总时长，将一个突发的整个周期清零，或只将 [IEC 61937-1 表 5](https://cdn.standards.iteh.ai/samples/101993/f9c9621694de4bdcbc934f16d281bf1d/IEC-61937-1-2021.pdf#page=14)规定的 Pc 位 7 置一。后两轮分别测试首段、中段和末段，重合位置只测一次。
+
+**恢复事件可能与超时同帧。** [bitstream-decoders 0.2.2](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L227-L298)每个载波帧只保留一个事件。超过预期到达时间一个周期时，它先记录 `Overdue`。若在这一帧读完 Pd，[恢复处理](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L346-L375)保留先到的事件。双通道停送 `P − 1` 帧、八通道停送 `P` 帧均触发这一情况，120 次停送中共 40 次。[计时探针](../../tools/dts_transport/receiver_clock.py)按前导所占帧数从事件位置回推 Pa，只有与接收器交付的实际突发起点吻合时才更新累计停送帧数。
+
+**多突发的分片序号可区分这两种间隔。** 对每 AU 含 2、4 或 8 个突发的固定配置，探针按[表 7](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8)读取 BurstIndex。序号连续时扣除实测停送时间。单个突发丢失会打断序号，此时保留原始时间，丢弃不完整的 AU。Pc 标为无效的突发也使其所属 AU 作废。表中分别统计与 FFprobe 分片 MP4 的起点、时长、长度和 SHA-256 相符的 AU。
+
+| 输入 | 配置 | 插入停送次数 / 核对 AU | 清零次数 | Pc 无效次数 | 后两轮核对的完整 AU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Profile 2 | 8 | 24 / 4,608 | 22 | 22 | 8,404 |
+| Profile 3，含预取 | 22 | 66 / 528 | 62 | 62 | 868 |
+| 独立 ExSS LBR | 10 | 30 / 180 | 10 | 10 | 100 |
+
+**独立 LBR 需要外部时钟信息。** 每个突发承载一个 AU，载荷中没有 BurstIndex。另取相同输入，删去 AU 2 后重新封装，在原位置插入一个周期的停送。10 组重封载波分别与原载波清零一个周期的结果逐字节相同。扣除停送时长后，接收时钟与五包 MP4 吻合。按实收 Pa 原始位置计时，则与六包 MP4 中其余五包吻合。两种解释相差一个 AU。完整多突发序列整体丢失时，单凭分片序号也无法判断。
+
+**预取解码恢复。** 两条预取流在 AU 2 缺失后，各次均跳过预测帧 AU 3，从同步帧 AU 4 重启 [OOA 原生解码](../../tests/transport_pbr_receiver.py)，AU 5 起恢复有效波形。48 和 192 kHz 共 44 次重启，核对 237,568 帧 5.1 PCM，其中 59,392 帧等待静音。六路样本与自写信号在原始时间位置的预期值相差不超过 `1e-6`。丢失判别、整帧取舍和解码器重启均由离线测试程序执行，范围限于每次单处中断。
+
 ## 复现
 
 准备 `ooa_streams`、`ooa_dts_host_fixture`、Python 3.10 或更新版本、Rust 1.89 或更新版本和读取 MP4 的 FFprobe 9.1。以下命令从仓库根目录执行。Rust 模块采用 LGPL-3.0-or-later，脚本在编译前核对 SHA-256。
@@ -110,6 +128,15 @@ base=https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c
 curl -fsSL "$base/IEC-61937-5-2006-AMD1-2019.pdf" -o "$rx/spec.pdf"
 python3 -B tools/dts_transport/mbcontrol_clock.py build/ooa_streams build/ooa_dts_host_fixture \
   --iec "$rx/iec.rs" --kodi "$rx" --pdf "$rx/spec.pdf" --ffprobe ffprobe
+```
+
+### 丢失与恢复测试
+
+沿用 `$rx/iec.rs`、`$rx/spec.pdf` 和 `pdftotext`。提供支持 DTS-UHD XLL 渲染的 `--cli` 可同时核对冷启动后的 5.1 PCM。
+
+```sh
+python3 -B tools/dts_transport/loss_clock.py build/ooa_streams build/ooa_dts_host_fixture \
+  --iec "$rx/iec.rs" --pdf "$rx/spec.pdf" --ffprobe ffprobe --cli build/ooa
 ```
 
 ### 周期切换

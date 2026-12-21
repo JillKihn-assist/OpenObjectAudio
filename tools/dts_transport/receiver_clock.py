@@ -85,7 +85,7 @@ def listen(receiver, wire, lanes, rate):
     return marks, BytesIO(result.stdout)
 
 
-def receive(receiver, wire, lanes, rate, period, mapping, events, totals):
+def timed_bursts(receiver, wire, lanes, rate, events, totals):
     marks, data = listen(receiver, wire, lanes, rate)
     width = 2 * lanes
     pause = events[-1][-1] if events else 0
@@ -93,27 +93,35 @@ def receive(receiver, wire, lanes, rate, period, mapping, events, totals):
         raise AssertionError(f'unexpected receiver timing {marks}')
     totals.update(kind.lower() for kind, _, _ in marks if kind != 'End')
 
-    # Data is delivered after the frame containing Pd. Recover Pa, then use
-    # only the receiver's measured cumulative hold to resume programme time.
+    # The sniffer emits one mark per frame. Overdue can mask Data when both
+    # fall in the frame containing Pd. Match either mark to an actual Pa.
     header = (8 + width - 1) // width
-    resumes = {(frame - header) * width: taken for kind, frame, taken in marks if kind == 'Data'}
-    es = bytearray()
-    starts = {}
+    resumes = {(frame - header) * width: taken for kind, frame, taken in marks if kind in ('Data', 'Overdue')}
     held = 0
     while record := data.read(10):
         at, n = struct.unpack('<QH', record)
-        i = len(starts)
         held = resumes.get(at, held)
+        yield at, held, data.read(n + n % 2)[:n]
+    if held != marks[-1][2]:
+        raise AssertionError('unaccounted pause at end of transmission')
+
+
+def receive(receiver, wire, lanes, rate, period, mapping, events, totals):
+    width = 2 * lanes
+    es = bytearray()
+    starts = {}
+    held = 0
+    for at, held, body in timed_bursts(receiver, wire, lanes, rate, events, totals):
+        i = len(starts)
         if at != width * (i * period + held):
             raise AssertionError(f'unexpected Pa at {at} for burst {i}')
         starts[len(es)] = Fraction(at - held * width, width * rate)
-        body = data.read(n + n % 2)[:n]
         # Strip the wrapper only. No MBControl inspection or AU reassembly.
         if mapping == 'lbr':
             es.extend(body[12:12 + int.from_bytes(body[10:12], 'big')])
         else:
             es.extend(body[1:] if mapping == 'raw' else body[12:])
-    starts[len(es)] = Fraction(len(wire) - marks[-1][2] * width, width * rate)
+    starts[len(es)] = Fraction(len(wire) - held * width, width * rate)
     return es, starts
 
 
