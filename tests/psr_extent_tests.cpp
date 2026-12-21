@@ -304,6 +304,26 @@ void paired_motion(PsrLayout layout) {
             }
         }
     };
+    // Alternate scalar tails and paired interior runs at the same latitude.
+    // Moving off the equator must repopulate both cap orientations.
+    for (const bool cap : {false, true}) {
+        for (const double elevation : {0., 23., -23., 0.}) {
+            const ooa::PointSpread spread{0, 4, 354, 354};
+            for (unsigned j = 0; j < 4; ++j) {
+                const Pair az{179.3 + j * .2, 179.4 + j * .2};
+                if (j == 1) {
+                    const auto scalar = ooa::detail::psr_extent_power(layout, az[0], elevation, cap, spread, {}, &scratch);
+                    if (scalar.power != ooa::detail::psr_extent_power(layout, az[0], elevation, cap, spread, {}).power)
+                        throw std::runtime_error("scalar tail after paired longitude grid");
+                    continue;
+                }
+                const auto pair = ooa::detail::psr_extent_pair(layout, az, Pair(elevation), cap, spread, {}, scratch);
+                for (unsigned i = 0; i < 2; ++i)
+                    if (pair[i].power != ooa::detail::psr_extent_power(layout, az[i], elevation, cap, spread, {}).power)
+                        throw std::runtime_error("paired longitude grid changed scalar powers");
+            }
+        }
+    }
     for (const auto width : {0., 137., 354., 360.}) {
         for (const auto height : {3., 120., 151., 354.}) {
             compare(Pair{179.75, -179.75}, Pair{0., -.25}, width, height);

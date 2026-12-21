@@ -10,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import benchmark_psr as psr
 
 
-def capture(lib, layout, case, size, start, duration):
-    config = SimpleNamespace(frames=size, blocks=duration // size)
+def capture(lib, layout, case, size, start, duration, cycles=1):
+    config = SimpleNamespace(frames=size, blocks=duration // size, cycles=cycles)
     planes = [array("f") for _ in range(psr.CHANNELS[layout])]
     panner = "psr-5.1" if layout == "5.1" else "psr-auto"
     with lib.renderer(layout, sample_rate=psr.RATE, point_panner=panner) as renderer:
@@ -49,8 +49,17 @@ def verify(lib):
     # One-sample frames force scalar integration. Odd blocks change which
     # consecutive centres can share a face lookup, including after a seek.
     for layout in ("5.1.4", "7.1.4"):
-        for case in ("wide-rectangle", "wide-arc-cap", "meridian"):
+        for case in ("wide-rectangle", "wide-arc-cap", "horizontal", "meridian"):
             compare(layout, case, 255, 255, ((1, 0), (15, 45)))
+    # Running for longer must not slow down the path or reset its clock.
+    for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired"):
+        once = capture(lib, "7.1.4", case, 32, 0, 96)
+        repeated = capture(lib, "7.1.4", case, 32, 0, 96, cycles=3)
+        for index, (plane, expected) in enumerate(zip(repeated, once)):
+            if plane.tobytes() != expected.tobytes() * 3:
+                raise ValueError((case, "cycle", index))
+            samples += len(plane)
+        checks += 1
     print(f"{checks} PSR motion comparisons, {samples} identical channel samples")
 
 

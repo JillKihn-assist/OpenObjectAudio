@@ -495,6 +495,8 @@ P(r) = (a × P + (1 − a) × U) / max(1, r)²
 
 Clang arm64 优化构建在 5.1.4 和 7.1.4 下可对矩形和弧冠[成对积分](../VALIDATION.md#psr-双路积分)。在同一帧和控制区间内，计算器最多向前查看两个采样点。相近方向共享面片查找，每路单独累计功率。两路分属不同半球、跨过边界或未命中时各自求解。增益、平滑历史和错误均按原采样次序交付。[矩形](../VALIDATION.md#psr-矩形成对积分)按两个中心分别生成纬度行，并按单点路径的次序累加。球冠先旋转单环的 12 条射线，按方位顺序累加。四边形分片按扬声器顺序展开，虚拟弧段复用布局的折叠掩码。详见[测时和分块对照](../VALIDATION.md#psr-大角度扩散)。
 
+两点仰角相同且经度不同时，宽度超过 330° 的固定经度部分只积分一次。固定部分与单点路径共用缓存，键包含布局、仰角、形状和两个扩散角。两个中心都在赤道上时，极区补偿权重均为零，可跳过旋转网格。只有一个中心在赤道上时，两路仍使用相同的射线顺序。见[等仰角测时与跨块结果](../VALIDATION.md#等仰角的-psr-成对积分)。
+
 连续移动时，每条积分射线先尝试上次所在的三角形、两种对角线分割或虚拟弧段，并用当前方向重新计算增益。越界或靠近边缘时按原顺序搜索。每个计算器保存两组射线索引，优先选择与当前中心方向点积较大的一组。索引只影响搜索次序，实际增益由当前方向决定。macOS arm64 上每个计算器的积分工作区为 20,928 字节，其中两组索引占 20,736 字节。详见[运动性能对照](../VALIDATION.md#psr-交替运动)。
 
 ### PSR 离线基准
@@ -505,6 +507,8 @@ Clang arm64 优化构建在 5.1.4 和 7.1.4 下可对矩形和弧冠[成对积�
 python3 tools/benchmark_psr.py --library sdk --reference previous-sdk --layout 7.1.4 --case wide-arc-cap two-holds --blocks 8 --frames 256
 python3 -B tools/benchmark_psr.py --library sdk --native --layout 7.1.4 --case wide-rectangle horizontal wide-arc-cap alternating paired --blocks 8 --frames 256
 ```
+
+要延长测试并保持同样的运动速度，可在第二条命令后追加 `--cycles 60`。每个合成周期重复同一段 PCM、轨迹和控制时间表，帧与更新的位置同步递增，渲染器持续工作。单独增加 `--blocks` 会把一段运动拉长，降低运动速度。`--dts-dir` 下的文件仍各解码一次。
 
 `--native` 的 `block_times` 逐块记录起始采样点、点数、墙钟时间、调用线程和进程的 CPU 时间。预算为该块点数除以 48 kHz，256 点约 5.333 ms。`over_budget_blocks` 和 `thread_over_budget_blocks` 分别统计墙钟和调用线程 CPU 超出预算的块数。`max_overrun_us` 为墙钟最大超出时间，`max_overrun_start_sample` 为对应块的起点。所有块均按时完成时，两项分别为 0 和 `null`。离线数据仅适用于所测负载，设备回调和并发对象的时限需另验。
 

@@ -732,12 +732,12 @@ struct ObjectCalculator {
                         const auto future = point_angles(sample_physical(next, sample), controls, next);
                         if (!future) break; // Report errors only when their sample is due.
                         const auto [a, e] = *future;
-                        // Equal latitudes can reuse the scalar fixed grid.
                         // At a pole, keep the authored meridian or single cap.
-                        if (e == el || std::abs(e) == 90) continue;
+                        if (std::abs(e) == 90) continue;
                         PsrKey other = key;
                         other.azimuth = spread.first == 360 ? 0 : a;
                         other.elevation = e;
+                        if (other == key) continue;
                         // A small fraction of one cell keeps most bearings on
                         // a common face. Every hit still validates both rays.
                         const auto turn = std::remainder(other.azimuth - key.azimuth, 360.);

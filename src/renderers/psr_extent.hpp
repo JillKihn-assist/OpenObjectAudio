@@ -157,6 +157,12 @@ struct CapGrid {
         }
         const T polar = p.z * p.z;
         hint = grid(east, north, 1 - polar, hint);
+#ifdef OOA_PSR_PAIRED
+        // At the equator neither centre needs the polar orientation.
+        // For a crossing, retain both lanes and their shared hint order.
+        if constexpr (std::is_same_v<T, Pair>)
+            if (__builtin_reduce_max(polar) == 0.) return hint;
+#endif
         return grid(rotated, tangent, polar, hint);
     }
 };
@@ -446,10 +452,22 @@ inline auto paired_power(Pair az, Pair el, bool arc_cap, PointSpread spread, Ext
     PairedSum<Layout> sum, half;
     const double aperture = arc_cap ? spread.second : 0.;
     const double full = std::max(0., (aperture - 300) / 60);
-    sweep_grid(az, el, spread, aperture, full, scratch.resume(az[0], el[0]), false, sum, half,
+    // Both lanes see the same fixed longitudes at constant latitude.
+    // Share that half-grid with the scalar path, including at block ends.
+    const bool shared = spread.first > 330 && el[0] == el[1];
+    const ExtentScratch::Key key{Layout, el[0], spread.first, spread.second, arc_cap};
+    const bool reuse = shared && scratch.key == key;
+    sweep_grid(az, el, spread, aperture, full, scratch.resume(az[0], el[0]), reuse, sum, half,
                [](auto& dest) {
                    return [&dest](Ray<Pair> p, Pair w, RayHint* cursor) { dest.add(p, w, cursor); };
                });
+    if (reuse) {
+        for (unsigned k = 0; k < half.power.size(); ++k) half.power[k] = Pair(scratch.half.power[k]);
+        half.total = Pair(scratch.half.total);
+    } else if (shared) {
+        scratch.key = key;
+        scratch.half = half.lane(0);
+    }
     finish(Layout, sum, half, full, &scratch);
     return std::array{sum.lane(0), sum.lane(1)};
 }

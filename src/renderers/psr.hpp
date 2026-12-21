@@ -4,6 +4,7 @@
 #include "psr_51.hpp"
 
 #include <algorithm>
+#include <bit>
 
 namespace ooa::detail {
 
@@ -264,8 +265,10 @@ auto virtual_folds(const std::array<Vector, N>& equator, const VirtualHull<N>& h
     return folds;
 }
 
-inline const auto folds5 = virtual_folds(equator5, virtual5);
-inline const auto folds7 = virtual_folds(equator7, virtual7);
+// Keep paired loads inside a single page regardless of the final image
+// offset. The two arrays have odd row lengths and are read in the ray loop.
+alignas(std::bit_ceil(sizeof(VirtualHull<5>::Folds))) inline const auto folds5 = virtual_folds(equator5, virtual5);
+alignas(std::bit_ceil(sizeof(VirtualHull<7>::Folds))) inline const auto folds7 = virtual_folds(equator7, virtual7);
 
 // Lower-hemisphere virtual speakers fold into the equator only. Let
 // point and extent consumers work on exactly the contributing channels.

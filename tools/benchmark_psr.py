@@ -50,13 +50,18 @@ CASES = {
 
 
 def frames(lib, case, args):
-    from ooa import scene as s
-    from ooa.render import create_native
-
     if case.endswith(".dtsuhd"):
         with lib.dts_reader(presentation="uhd_objects") as reader:
             yield from reader.decode([(args.dts_dir / case).read_bytes()])
         return
+
+    for cycle in range(args.cycles):
+        yield from synthetic_cycle(lib, case, args, cycle * args.frames * args.blocks)
+
+
+def synthetic_cycle(lib, case, args, origin):
+    from ooa import scene as s
+    from ooa.render import create_native
 
     n = args.frames
     duration = n * args.blocks
@@ -70,8 +75,8 @@ def frames(lib, case, args):
     first = s.Endpoint(a, .25 if case == "gain" else 1.)
     held = case in ("hold", "two-holds")
     last = s.Endpoint(a if held or case == "gain" else b, 1.)
-    end = 0 if held else duration
-    motion = s.Update(7, "physical_linear", "initial", 0, end, first, last)
+    end = origin if held else origin + duration
+    motion = s.Update(7, "physical_linear", "initial", origin, end, first, last)
     arc_cap, w, h = CASES[case]
     spreads = (s.PointSpread(0, n, w, h),)
     geometry = None
@@ -87,12 +92,15 @@ def frames(lib, case, args):
         other = s.Endpoint(b, 1.)
         elements += (s.Element(11, "object", (2,), (), point_controls=controls),)
         ids += (2,)
-        motions += (s.Update(11, "physical_linear", "initial", 0, 0, other, other),)
+        motions += (s.Update(11, "physical_linear", "initial", origin, origin, other, other),)
     for start in range(0, duration, n):
+        # Local indices repeat the input waveform and path at the same
+        # speed. The renderer's frame and update times keep advancing.
+        clock = origin + start
         if case == "steps":
             t = math.tau * (start // n) / args.blocks
             point = s.Endpoint((math.cos(t), math.sin(t), math.sin(3 * t)), 1.)
-            motions = (s.Update(7, "physical_linear", "initial", start, start, point, point),)
+            motions = (s.Update(7, "physical_linear", "initial", clock, clock, point, point),)
         if case in ("alternating", "paired"):
             # Two moving paths separated by 120 degrees. Advance both
             # continuously to avoid hitting the cache of held positions.
@@ -103,12 +111,12 @@ def frames(lib, case, args):
                 az = t + ((i // stride) % 2) * math.tau / 3
                 point = s.Endpoint((math.cos(az), math.sin(az), .125 * math.sin(t)), 1.)
                 updates.append(s.Update(7, "physical_linear", "initial" if i == start else "update",
-                                        i, i, point, point))
+                                        origin + i, origin + i, point, point))
             motions = tuple(updates)
         signals = (array("f", ((i % 251 - 125.5) / 256 for i in range(start, start + n))),)
         if case == "two-holds":
             signals += (array("f", ((i % 61 - 30.5) / 128 for i in range(start, start + n))),)
-        frame = s.SceneFrame(0, RATE, start, n, (0, n), ids, signals, elements, motions)
+        frame = s.SceneFrame(0, RATE, clock, n, (0, n), ids, signals, elements, motions)
         yield create_native(lib, frame)
 
 
@@ -243,10 +251,12 @@ def main():
     parser.add_argument("--case", choices=CASES, nargs="+", default=list(CASES))
     parser.add_argument("--frames", type=int, default=256, help="samples per synthetic block")
     parser.add_argument("--blocks", type=int, default=8, help="blocks per synthetic motion")
+    parser.add_argument("--cycles", type=int, default=1,
+                        help="repeat each synthetic motion at its original speed on one continuous timeline")
     parser.add_argument("--dts-dir", type=Path, help="also measure files from ooa_dts_host_fixture DIR --psr")
     args = parser.parse_args()
-    if args.frames < 1 or args.blocks < 1:
-        parser.error("--frames and --blocks must be positive")
+    if args.frames < 1 or args.blocks < 1 or args.cycles < 1:
+        parser.error("--frames, --blocks and --cycles must be positive")
     if args.frames < 4 and "controls" in args.case:
         parser.error("the controls case needs at least 4 samples per block")
     if args.dts_dir:
@@ -273,7 +283,7 @@ def main():
                 row["max_abs_delta"] = 0 if row["bit_identical"] else max(abs(a - b) for a, b in zip(pcm, expected))
             results.append(row)
     print(json.dumps({"sample_rate": RATE, "timing": "ctypes.renderer_process" if args.native else "Renderer.process",
-                      "library": args.library, "reference": args.reference,
+                      "synthetic_cycles": args.cycles, "library": args.library, "reference": args.reference,
                       "results": results}, default=str, indent=2))
 
 
