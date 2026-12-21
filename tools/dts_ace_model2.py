@@ -9,27 +9,11 @@ come from ooa_streams. The separate symmetry comparison adds assumptions.
 import argparse
 from itertools import product
 from pathlib import Path
-import subprocess
 
-from dts_ace_budget import (Bits, MAXIMUM, WIDTH, base_curve, differential, inspect,
-                            intervals, read_androidx, step, stream_headers, trajectories)
+from dts_ace_budget import (Bits, MAXIMUM, WIDTH, ace_tables, base_curve, differential, inspect,
+                            intervals, prediction_tables, read_androidx, step, stream_headers, trajectories)
 from dts_ace_refinement import control, curve, width
-from extract_dts_ace import PIN, checked, rows
-
-
-def coefficients(pdf):
-    source = checked(pdf.read_bytes(), PIN['pdf_sha256'], pdf)
-    text = subprocess.check_output(['pdftotext', '-layout', '-enc', 'UTF-8', '-', '-'], input=source)
-    text = text.decode('utf-8')
-
-    def table(number, sizes):
-        body = text.rsplit(f'Table 10-{number}:', 1)[1].split('Table 10-', 1)[0]
-        return rows(body, number, sizes)
-
-    bands = table(4, [23] + [22] * 6)
-    offset = [round(1024 * float(x) - 512 * float(y)) for x, y in zip(bands[3], bands[2])]
-    temporal, spectral = ([round(1024 * float(x)) for x in table(n, [22, 22])[0]] for n in (9, 10))
-    return offset, temporal, spectral, list(map(int, bands[5]))
+from extract_dts_ace import PIN
 
 
 def model_zero(headers, capacity, options):
@@ -263,7 +247,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     data = read_androidx(args.androidx)
     packets = inspect(args.tool, data)
-    tables = coefficients(args.pdf)
+    tables = prediction_tables(ace_tables(args.pdf))
     pairs = {i: stream_headers(packets, data, i) for i in range(1, 5)}
     print('Assumptions: unary21, per-bin-tail, local-peak adjustment estimates')
     # The other two pairs start at model 1. Their actual first codes

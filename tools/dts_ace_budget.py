@@ -10,10 +10,12 @@ import argparse
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
+import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from dts_ace import inspect, read_androidx
+from extract_dts_ace import PIN, checked, rows
 
 
 # TS 103 491 Tables 9-38, 9-58 and 10-4. Only the first 21 bands at
@@ -22,6 +24,25 @@ WIDTH = [8]*8 + [16]*3 + [32]*4 + [48]*2 + [80, 96, 160, 176]
 MONO_MAXIMUM = [68]*8 + [136]*3 + [272]*4 + [384]*2 + [592, 608, 608, 640]
 MAXIMUM = [2 * limit + width for limit, width in zip(MONO_MAXIMUM, WIDTH)]
 GUARANTEED = 2
+
+
+def ace_tables(pdf):
+    source = checked(pdf.read_bytes(), PIN['pdf_sha256'], pdf)
+    text = subprocess.check_output(['pdftotext', '-layout', '-enc', 'UTF-8', '-', '-'], input=source)
+    text = text.decode('utf-8')
+
+    def table(number, sizes):
+        body = text.rsplit(f'Table 10-{number}:', 1)[1].split('Table 10-', 1)[0]
+        return rows(body, number, sizes)
+
+    return table
+
+
+def prediction_tables(table):
+    bands = table(4, [23] + [22] * 6)
+    offset = [round(1024 * float(x) - 512 * float(y)) for x, y in zip(bands[3], bands[2])]
+    temporal, spectral = ([round(1024 * float(x)) for x in table(n, [22, 22])[0]] for n in (9, 10))
+    return offset, temporal, spectral, list(map(int, bands[5]))
 
 
 def centered(alpha, pivot, code):
@@ -89,6 +110,7 @@ class Bits:
 class Header:
     data: str
     lts: bool
+    highres: bool
     coded: int
     ms_mono: int
     model: int
@@ -144,8 +166,7 @@ def read_header(payload, prev, channels):
         else:
             bits.uniform(1020)
             bits.uniform(29)
-    if len(bits.data) >= 1360 * channels:
-        bits.read()
+    highres = len(bits.data) >= 1360 * channels and bool(bits.read())
     short = bits.read()
     bits.read(1 + short)
 
@@ -193,7 +214,7 @@ def read_header(payload, prev, channels):
             adjustments[band] = quantum * bits.unary(limit + 1)
     else:
         raise ValueError(f'unexpected allocation model {model}')
-    return Header(bits.data, lts, coded, ms_mono, model, parameter, k, bits.position,
+    return Header(bits.data, lts, highres, coded, ms_mono, model, parameter, k, bits.position,
                   adjustments, primary_ranges(symbols, prev, channels), symbols,
                   channels == 2 and symbols[::2] == symbols[1::2],
                   bool(modes and modes[0]))

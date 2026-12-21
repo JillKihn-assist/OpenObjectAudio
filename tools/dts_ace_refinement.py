@@ -61,15 +61,15 @@ def control(headers, first, last, tail):
         yield header.data[bits.position:], quotas, header.equal_residuals
 
 
-def width(b, q, per_bin=True, low=2, middle=1):
+def width(b, q, per_bin=True, low=2, middle=1, channels=2):
     # Tables 9-70..71. Keep the numerator scaled by 1024 * bins to avoid
     # any rounding before the final conversion to whole bits per channel.
-    bins = 2 * WIDTH[b]
+    bins = channels * WIDTH[b]
     v = 1024 * q + DELTA[b] * bins
     scale = 1024 * bins
     factor = low if v < 2 * scale else middle if v < 3 * scale else 0
     v += BOOST[b] * factor * (bins if per_bin else 1)
-    return max(0, min(8, q // 2, (v + scale // 2) // scale))
+    return max(0, min(8, q // channels, (v + scale // 2) // scale))
 
 
 def first_partition_bits(budget):
