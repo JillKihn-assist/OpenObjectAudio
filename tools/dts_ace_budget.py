@@ -17,10 +17,10 @@ from dts_ace import inspect, read_androidx
 
 
 # TS 103 491 Tables 9-38, 9-58 and 10-4. Only the first 21 bands at
-# 48 kHz occur here. Both stereo channels are active in every selected AU.
+# 48 kHz occur here. All channels are active in every selected AU.
 WIDTH = [8]*8 + [16]*3 + [32]*4 + [48]*2 + [80, 96, 160, 176]
-STEP = [max(6, width // 4) for width in WIDTH]
-MAXIMUM = [18 * width for width in WIDTH[:15]] + [816, 816, 1264, 1312, 1376, 1456]
+MONO_MAXIMUM = [68]*8 + [136]*3 + [272]*4 + [384]*2 + [592, 608, 608, 640]
+MAXIMUM = [2 * limit + width for limit, width in zip(MONO_MAXIMUM, WIDTH)]
 GUARANTEED = 2
 
 
@@ -30,6 +30,10 @@ def centered(alpha, pivot, code):
     if code > 2 * pivot:
         return code
     return pivot + (code + 1) // 2 if code & 1 else pivot - code // 2
+
+
+class InvalidGolomb(ValueError):
+    """The reference quota would put this symbol outside the alphabet."""
 
 
 class Bits:
@@ -65,7 +69,7 @@ class Bits:
             return self.uniform(alpha)
         code = self.read(k) + (self.unary(1 + ((alpha - 1) >> k)) << k)
         if code >= alpha:
-            raise ValueError('Golomb code exceeds the reference alphabet')
+            raise InvalidGolomb('Golomb code exceeds the reference alphabet')
         return code
 
     def limited(self, alpha, k, limit):
@@ -91,23 +95,25 @@ class Header:
     parameter: int
     k: int
     start: int           # First differential code or end of unsigned adjustments.
-    adjustments: int     # Total explicit adjustments in bits.
+    adjustments: list    # Explicit adjustments per band in bits.
     primary: list        # Q10 intervals before refinement and band offsets.
+    equal_residuals: bool
+    first_mid_side: bool
 
 
-def primary_ranges(symbols, prev):
-    """Enclose both channels' primary lognorms for bands 4..8."""
+def primary_ranges(symbols, prev, channels):
+    """Enclose each channel's primary lognorms for bands 4..8."""
     # At sync the time predictor is zero. The first nine signed residuals
     # have magnitudes <= 32 and every frequency weight is at most one.
     if not prev:
         extent = 9 * 32 * 1024
-        return [[(-extent, extent)] * 5 for _ in range(2)]
+        return [[(-extent, extent)] * 5 for _ in range(channels)]
     # Table 9-46 with accumulated frequency residuals. Table 10-10's
     # first eight predictive multipliers after band zero, expressed in Q10.
     weights = (1024, 768, 512, 512, 461, 410, 410, 358)
     result = []
-    for ch in range(2):
-        residual = [(x + 1) // 2 if x & 1 else -(x // 2) for x in symbols[ch::2]]
+    for ch in range(channels):
+        residual = [(x + 1) // 2 if x & 1 else -(x // 2) for x in symbols[ch::channels]]
         bounds = []
         for b, (low, high) in enumerate(prev.primary[ch], start=4):
             frequency = sum(x * w for x, w in zip(residual[:b], weights))
@@ -123,10 +129,11 @@ def primary_ranges(symbols, prev):
     return result
 
 
-def read_header(payload, prev):
+def read_header(payload, prev, channels):
+    maximum = MONO_MAXIMUM if channels == 1 else MAXIMUM
     bits = Bits(''.join(f'{byte:08b}' for byte in payload))
     if bits.unary(4) != 0:
-        raise ValueError('expected full stereo coding')
+        raise ValueError('expected full coding')
     lts = bits.read()
     if lts:
         if prev and prev.lts:
@@ -136,7 +143,7 @@ def read_header(payload, prev):
         else:
             bits.uniform(1020)
             bits.uniform(29)
-    if len(bits.data) >= 2720:
+    if len(bits.data) >= 1360 * channels:
         bits.read()
     short = bits.read()
     bits.read(1 + short)
@@ -148,7 +155,7 @@ def read_header(payload, prev):
         k = int(band == 0) if prev else max(0, 2 - band)
         if not prev and short:
             k = 3 if band == 0 else 0
-        for _ in range(2):
+        for _ in range(channels):
             symbols.append(bits.limited(64, k + boost, 31 if k else 15))
     if bits.read():
         read_change = bits.uniform if bits.unary(4) & 1 else bits.unary
@@ -157,8 +164,9 @@ def read_header(payload, prev):
     bits.read(2)
 
     coded = 21 - bits.count(21 - prev.coded if prev else None)
-    ms_mono = bits.count(prev.ms_mono if prev else None)
-    split = 21 - ms_mono
+    ms_mono = bits.count(prev.ms_mono if prev else None) if channels == 2 else 0
+    split = 21 - ms_mono if channels == 2 else 0
+    modes = []
     if split:
         modes = [bits.read()] * split if bits.read() else [bits.read() for _ in range(split)]
         if 0 in modes and not bits.read():
@@ -167,62 +175,74 @@ def read_header(payload, prev):
                     bits.read(2)
 
     model = bits.uniform(6)
-    parameter, k, adjustments = 10, 0, 0
+    parameter, k, adjustments = 10, 0, [0] * 21
     if model == 4:
         # The sum of the two rounded-up step counts can exceed the
         # rounded-up full range by at most one. Check k's alphabet first.
-        low = max(ceil_steps(MAXIMUM[b] - GUARANTEED, b) for b in range(coded))
+        low = max(ceil_steps(maximum[b] - channels, step(b, channels)) for b in range(coded))
         if low.bit_length() != (low + 1).bit_length():
             raise ValueError('reference-dependent Golomb parameter alphabet')
         k = bits.unary(low.bit_length())
-    elif model in (0, 1):
+    elif model in (0, 1, 2):
         parameter = centered(21, prev.parameter, bits.unary(21)) if prev else bits.unary(11)
         length = bits.uniform(22) if model else (0 if bits.read() else bits.uniform(21) + 1)
         for band in range(length):
-            limit = ceil_steps(MAXIMUM[band], band)
-            adjustments += STEP[band] * bits.unary(limit + 1)
+            quantum = step(band, channels)
+            limit = ceil_steps(maximum[band], quantum)
+            adjustments[band] = quantum * bits.unary(limit + 1)
     else:
         raise ValueError(f'unexpected allocation model {model}')
     return Header(bits.data, lts, coded, ms_mono, model, parameter, k, bits.position,
-                  adjustments, primary_ranges(symbols, prev))
+                  adjustments, primary_ranges(symbols, prev, channels), channels == 2 and symbols[::2] == symbols[1::2],
+                  bool(modes and modes[0]))
 
 
-def first_pair(tool, data):
-    rows = inspect(tool, data)
+def stream_headers(rows, data, index):
+    channels = 1 if index == 0 else 2
     sync = [i for i, row in enumerate(rows) if row['sync']]
     if sync != [0, 93, 187]:
         raise ValueError('unexpected AndroidX sync points')
     result = {}
-    for au in range(sync[1], sync[2]):
+    for au in range(sync[1], len(rows)):
         row = rows[au]
         streams = row['streams']
-        pair = streams[1]
-        if (row['sample_rate'], pair['channels'], pair['bands']) != (48000, 2, 21):
+        stream = streams[index]
+        if (row['sample_rate'], stream['channels'], stream['bands']) != (48000, channels, 21):
             raise ValueError(f'unexpected stream geometry at AU {au}')
         end = row['offset'] + row['bytes'] - row['padding_bytes']
-        start = end - sum(s['bytes'] for s in streams[1:])
-        result[au] = read_header(data[start:start + pair['bytes']], result.get(au - 1))
+        start = end - sum(s['bytes'] for s in streams[index:])
+        prev = None if row['sync'] else result[au - 1]
+        result[au] = read_header(data[start:start + stream['bytes']], prev, channels)
     return result
 
 
-def ceil_steps(amount, band):
-    return (amount + STEP[band] - 1) // STEP[band]
+def step(band, channels):
+    return max(6, WIDTH[band] * channels // 8)
 
 
-def propagate(chain, starts, band, quota):
+def ceil_steps(amount, quantum):
+    return (amount + quantum - 1) // quantum
+
+
+def differential(bits, band, quota, k, channels=2):
+    maximum = (MONO_MAXIMUM if channels == 1 else MAXIMUM)[band]
+    quantum = step(band, channels)
+    ref = max(0, quota - channels)
+    pivot = ceil_steps(ref, quantum)
+    alpha = pivot + 1 + ceil_steps(maximum - channels - ref, quantum)
+    delta = centered(alpha, pivot, bits.golomb(alpha, k)) - pivot
+    return min(maximum, channels + max(0, ref + quantum * delta))
+
+
+def propagate(chain, starts, band, quota, channels=2):
     # Tables 9-65..68. A dropped band loses its reference on re-entry.
     quotas, ends = [], []
     for row, pos in zip(chain, starts):
         if band >= row.coded:
             quota = 0
         else:
-            ref = max(0, quota - GUARANTEED)
-            pivot = ceil_steps(ref, band)
-            alpha = pivot + 1 + ceil_steps(MAXIMUM[band] - GUARANTEED - ref, band)
             bits = Bits(row.data, pos)
-            delta = centered(alpha, pivot, bits.golomb(alpha, row.k)) - pivot
-            quota = GUARANTEED + max(0, ref + STEP[band] * delta)
-            quota = min(quota, MAXIMUM[band])
+            quota = differential(bits, band, quota, row.k, channels)
             pos = bits.position
         quotas.append(quota)
         ends.append(pos)
@@ -248,7 +268,7 @@ def trajectories(headers, origin, last):
         offsets = ends.pop()
         options.append(vectors)
     count = sum(map(len, options[:root.coded]))
-    print(f'AU {origin}..{last}, parameter {root.parameter}, {root.adjustments} explicit adjustment bits, '
+    print(f'AU {origin}..{last}, parameter {root.parameter}, {sum(root.adjustments)} explicit adjustment bits, '
           f'{count} candidate quotas, all code boundaries invariant')
     capacity = [len(row.data) - end for row, end in zip(chain, offsets)]
     return capacity, options
@@ -278,14 +298,14 @@ def bounds(origin, capacity, options, first, last, bands, floor):
         print(f'  band {b}: at most {limit} bits over the window, AU {origin} quota {intervals(valid)}')
 
 
-def base_curve(intercept, parameter):
-    # Table 9-62. Neither starting frame codes bands above index 19.
-    return [2 * width * max(0, intercept - b * (82 + 8 * parameter)) // 1024
-            for b, width in enumerate(WIDTH[:20])]
+def base_curve(intercept, parameter, coded=20, channels=2):
+    # Table 9-62. The high-band correction starts at index 20.
+    return [channels * width * max(0, intercept - b * (82 + 8 * parameter) - 1024 * (b > 19)) // 1024
+            for b, width in enumerate(WIDTH[:coded])]
 
 
 def curve_bounds(root):
-    if root.adjustments:
+    if any(root.adjustments):
         raise ValueError('expected a curve with no explicit adjustments')
     budget = len(root.data) - root.start
     cap = (len(root.data) - 60) // 2
@@ -350,7 +370,8 @@ def main():
     parser.add_argument('tool', help='ooa_streams built with DTS-UHD ACE')
     parser.add_argument('--androidx', type=Path, required=True, help='demuxed AndroidX DTS-UHD sample')
     args = parser.parse_args()
-    headers = first_pair(args.tool, read_androidx(args.androidx))
+    data = read_androidx(args.androidx)
+    headers = stream_headers(inspect(args.tool, data), data, 1)
     capacity, options = trajectories(headers, 138, 160)
     bounds(138, capacity, options, 140, 155, [17], [GUARANTEED] * 20)
     capacity, options = trajectories(headers, 164, 184)
