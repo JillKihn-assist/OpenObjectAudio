@@ -18,8 +18,9 @@ namespace ooa::detail::psr {
 #define OOA_PSR_INLINE [[clang::always_inline]]
 inline constexpr bool sparse_triangles = true;
 #if defined(__aarch64__) && defined(FP_FAST_FMA) && __has_builtin(__builtin_elementwise_fma) && \
-    __has_builtin(__builtin_elementwise_min) && __has_builtin(__builtin_elementwise_max) && \
-    __has_builtin(__builtin_reduce_min) && __has_builtin(__builtin_reduce_max)
+    __has_builtin(__builtin_reduce_min) && __has_builtin(__builtin_reduce_max) && \
+    ((__has_builtin(__builtin_elementwise_minnum) && __has_builtin(__builtin_elementwise_maxnum)) || \
+     (__has_builtin(__builtin_elementwise_min) && __has_builtin(__builtin_elementwise_max)))
 #define OOA_PSR_PAIRED
 #endif
 #else
@@ -43,8 +44,13 @@ inline double minimum(double a, double b) noexcept { return std::min(a, b); }
 // its strict interior. Each lane keeps its own power sum.
 #ifdef OOA_PSR_PAIRED
 using Pair = double __attribute__((ext_vector_type(2)));
+#if __has_builtin(__builtin_elementwise_minnum) && __has_builtin(__builtin_elementwise_maxnum)
+inline Pair positive(Pair value) noexcept { return __builtin_elementwise_maxnum(Pair{}, value); }
+inline Pair minimum(Pair a, Pair b) noexcept { return __builtin_elementwise_minnum(a, b); }
+#else
 inline Pair positive(Pair value) noexcept { return __builtin_elementwise_max(Pair{}, value); }
 inline Pair minimum(Pair a, Pair b) noexcept { return __builtin_elementwise_min(a, b); }
+#endif
 #endif
 
 inline constexpr double h = std::numbers::sqrt2 / 2;

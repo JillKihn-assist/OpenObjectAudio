@@ -10,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import benchmark_psr as psr
 
 
-def capture(lib, layout, case, size, start):
-    config = SimpleNamespace(frames=size, blocks=2048 // size)
+def capture(lib, layout, case, size, start, duration):
+    config = SimpleNamespace(frames=size, blocks=duration // size)
     planes = [array("f") for _ in range(psr.CHANNELS[layout])]
     panner = "psr-5.1" if layout == "5.1" else "psr-auto"
     with lib.renderer(layout, sample_rate=psr.RATE, point_panner=panner) as renderer:
@@ -30,18 +30,27 @@ def capture(lib, layout, case, size, start):
 
 def verify(lib):
     checks = samples = 0
-    cases = ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "polar-cap")
+
+    def compare(layout, case, duration, block, ranges):
+        nonlocal checks, samples
+        reference = capture(lib, layout, case, block, 0, duration)
+        for size, start in ranges:
+            # A fresh renderer at a non-zero sample has no cached direction.
+            actual = capture(lib, layout, case, size, start, duration)
+            for index, (plane, expected) in enumerate(zip(actual, reference)):
+                if plane.tobytes() != expected[start:].tobytes():
+                    raise ValueError((layout, case, size, start, index))
+                samples += len(plane)
+            checks += 1
+
     for layout in psr.CHANNELS:
-        for case in cases:
-            reference = capture(lib, layout, case, 256, 0)
-            for size, start in ((64, 0), (32, 992), (128, 1664)):
-                # A fresh renderer at a non-zero sample has no cached direction.
-                actual = capture(lib, layout, case, size, start)
-                for index, (plane, expected) in enumerate(zip(actual, reference)):
-                    if plane.tobytes() != expected[start:].tobytes():
-                        raise ValueError((layout, case, size, start, index))
-                    samples += len(plane)
-                checks += 1
+        for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "polar-cap"):
+            compare(layout, case, 2048, 256, ((64, 0), (32, 992), (128, 1664)))
+    # One-sample frames force scalar integration. Odd blocks change which
+    # consecutive centres can share a face lookup, including after a seek.
+    for layout in ("5.1.4", "7.1.4"):
+        for case in ("wide-rectangle", "wide-arc-cap", "meridian"):
+            compare(layout, case, 255, 255, ((1, 0), (15, 45)))
     print(f"{checks} PSR motion comparisons, {samples} identical channel samples")
 
 

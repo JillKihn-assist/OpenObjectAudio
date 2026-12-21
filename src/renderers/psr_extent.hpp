@@ -17,8 +17,8 @@ namespace psr {
 inline constexpr unsigned cell_degrees = 15;
 inline constexpr unsigned ring_degrees = 60;
 
-template<class Visit>
-inline void spread_axis(double centre_deg, double width, bool reflect_full, Visit sample) noexcept {
+template<class T, class Visit>
+inline void spread_axis(T centre_deg, double width, bool reflect_full, Visit sample) noexcept {
     const double half = .5 * width;
     if (half == 0) {
         sample(centre_deg, 1., false);
@@ -26,7 +26,7 @@ inline void spread_axis(double centre_deg, double width, bool reflect_full, Visi
     }
     // Grow the interval outwards. Each new edge cell starts with zero
     // weight, leaving all completed 15° cells in place.
-    const auto span = [&](double centre, double radius, double weight, bool reflect) {
+    const auto span = [&](T centre, double radius, double weight, bool reflect) {
         for (double start = 0; start < radius; start += cell_degrees) {
             const double length = std::min<double>(cell_degrees, radius - start);
             const double offset = start + .5 * length;
@@ -38,7 +38,7 @@ inline void spread_axis(double centre_deg, double width, bool reflect_full, Visi
     // Fade to a fixed grid over the last pair of cells of a full turn.
     const double full = std::max(0., (width - 330) / 30);
     if (full < 1) span(centre_deg, half, 1 - full, false);
-    if (full > 0) span(0, 180, full, reflect_full);
+    if (full > 0) span(T{}, 180, full, reflect_full);
 }
 
 inline const auto bearings = [] {
@@ -347,20 +347,68 @@ inline void finish(std::optional<PsrLayout> layout, Sum& sum, const Sum& half, d
     sum.total += 2 * half.total;
 }
 
+// A rectangle shares latitude rows across all longitudes. The moving
+// and fixed grids each span at most one complete turn.
+template<class T>
+struct MeridianGrid {
+    struct Trig { T sine, cosine; };
+    struct Latitude { Trig angle; double weight; };
+    std::array<Latitude, ExtentScratch::rectangle> rows;
+    unsigned count{};
+
+    static Trig trig(T degrees) noexcept {
+        const T a = degrees * std::numbers::pi / 180;
+        if constexpr (std::is_same_v<T, double>) return {std::sin(a), std::cos(a)};
+        else return {{std::sin(a[0]), std::sin(a[1])}, {std::cos(a[0]), std::cos(a[1])}};
+    }
+
+    MeridianGrid(T el, double height) noexcept {
+        spread_axis(el, height, false, [&](T e, double weight, bool) {
+            rows[count++] = {trig(e), weight};
+        });
+    }
+
+    RayHint* samples(T az, double weight, RayHint* hint, auto visit) const noexcept {
+        // Extending the meridian through a pole rotates the azimuth by 180°.
+        const auto [s, c] = trig(az);
+        for (unsigned i = 0; i < count; ++i) {
+            const auto [z, radius] = rows[i].angle;
+            OOA_PSR_INLINE visit(Ray<T>{radius * c, radius * s, z}, weight * rows[i].weight,
+                                 hint ? hint++ : nullptr);
+        }
+        return hint;
+    }
+};
+
+// The fixed grid needs only one half turn. Reflection exchanges each
+// left/right pair and preserves the cap bearings, including at the poles.
+template<class T, class Sum>
+inline void sweep_grid(T az, T el, PointSpread spread, double aperture, double full, RayHint* hint,
+                       bool reuse, Sum& sum, Sum& half, auto accumulate) noexcept {
+    const auto sweep = [&]<class Grid>(const Grid& grid) {
+        spread_axis(az, spread.first, true, [&](T longitude, double weight, bool reflect) {
+            if (reflect && reuse) return;
+            const auto visit = accumulate(reflect ? half : sum);
+            if constexpr (std::is_same_v<Grid, CapGrid>)
+                hint = grid.samples(longitude, el, (1 - full) * weight, hint, visit);
+            else
+                hint = grid.samples(longitude, weight, hint, visit);
+        });
+    };
+    if (aperture > 0) sweep(CapGrid(aperture));
+    else sweep(MeridianGrid(el, spread.second));
+}
+
 #ifdef OOA_PSR_PAIRED
 template<PsrLayout Layout>
-inline auto paired_power(Pair az, Pair el, PointSpread spread, ExtentScratch& scratch) noexcept {
+inline auto paired_power(Pair az, Pair el, bool arc_cap, PointSpread spread, ExtentScratch& scratch) noexcept {
     PairedSum<Layout> sum, half;
-    const double full = std::max(0., (spread.second - 300) / 60);
-    const CapGrid grid(spread.second);
-    auto hint = scratch.resume(az[0], el[0]);
-    spread_axis(0, spread.first, true, [&](double offset, double weight, bool reflect) {
-        auto& dest = reflect ? half : sum;
-        const Pair longitude = reflect ? Pair(offset) : az + offset;
-        hint = grid.samples(longitude, el, (1 - full) * weight, hint, [&](Ray<Pair> p, Pair w, RayHint* cursor) {
-            dest.add(p, w, cursor);
-        });
-    });
+    const double aperture = arc_cap ? spread.second : 0.;
+    const double full = std::max(0., (aperture - 300) / 60);
+    sweep_grid(az, el, spread, aperture, full, scratch.resume(az[0], el[0]), false, sum, half,
+               [](auto& dest) {
+                   return [&dest](Ray<Pair> p, Pair w, RayHint* cursor) { dest.add(p, w, cursor); };
+               });
     finish(Layout, sum, half, full);
     return std::array{sum.lane(0), sum.lane(1)};
 }
@@ -381,40 +429,13 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         const ExtentScratch::Key key{layout, el, spread.first, spread.second, arc_cap};
         const bool reuse = scratch && spread.first > 330 && scratch->key == key;
         RayHint* hint = scratch ? scratch->resume(az, el) : nullptr;
-        // A rectangle shares latitude rows across all longitudes. The
-        // moving and fixed grids each span at most one complete turn.
-        struct Latitude { double sine, cosine, weight; };
-        std::array<Latitude, ExtentScratch::rectangle> latitudes;
-        unsigned count = 0;
-        if (aperture == 0) {
-            spread_axis(el, spread.second, false, [&](double e, double weight, bool) {
-                const double angle = e * std::numbers::pi / 180;
-                latitudes[count++] = {std::sin(angle), std::cos(angle), weight};
-            });
-        }
-        // On the fixed longitude grid, reflected arcs have the same
-        // weights and exchange each left/right pair. Reflection maps the
-        // ring bearings onto themselves, including after the polar turn.
-        const CapGrid grid(aperture);
         // A specialized sweep only selects the hemisphere inside the ray loop.
         // Keep the dense dispatch on GCC to preserve multiply-add rounding.
         const auto sweep = [&](auto target) {
-            spread_axis(az, spread.first, true, [&](double a, double weight, bool reflect) {
-                if (reflect && reuse) return;
-                auto& dest = reflect ? half : sum;
-                const auto add = [target, &dest](Vector p, double w, RayHint* cursor) { dest.add(target, p, w, cursor); };
-                if (aperture > 0) {
-                    hint = grid.samples(a, el, (1 - full) * weight, hint, add);
-                } else {
-                    // Extending the meridian through a pole rotates the azimuth by 180°.
-                    const double angle = a * std::numbers::pi / 180;
-                    const double c = std::cos(angle), s = std::sin(angle);
-                    for (unsigned i = 0; i < count; ++i) {
-                        const auto [z, radius, share] = latitudes[i];
-                        OOA_PSR_INLINE add({radius * c, radius * s, z}, weight * share, hint ? hint++ : nullptr);
-                    }
-                }
-            });
+            sweep_grid(az, el, spread, aperture, full, hint, reuse, sum, half,
+                       [target](auto& dest) {
+                           return [&dest, target](Vector p, double w, RayHint* cursor) { dest.add(target, p, w, cursor); };
+                       });
         };
         using enum PsrLayout;
         if (!layout) sweep(std::nullopt);
@@ -490,11 +511,11 @@ inline PsrExtentPower radial_power(std::optional<PsrLayout> layout, PointRadius 
 }
 
 #ifdef OOA_PSR_PAIRED
-inline auto psr_cap_pair(PsrLayout layout, psr::Pair az, psr::Pair el, PointSpread spread, PointRadius radial,
-                         psr::ExtentScratch& scratch) noexcept {
+inline auto psr_extent_pair(PsrLayout layout, psr::Pair az, psr::Pair el, bool arc_cap, PointSpread spread,
+                            PointRadius radial, psr::ExtentScratch& scratch) noexcept {
     using enum PsrLayout;
-    const auto sums = layout == surround_7_1_4 ? psr::paired_power<surround_7_1_4>(az, el, spread, scratch)
-                                               : psr::paired_power<surround_5_1_4>(az, el, spread, scratch);
+    const auto sums = layout == surround_7_1_4 ? psr::paired_power<surround_7_1_4>(az, el, arc_cap, spread, scratch)
+                                               : psr::paired_power<surround_5_1_4>(az, el, arc_cap, spread, scratch);
     const auto lane = [&](unsigned i) {
         return radial_power(layout, radial, [&](auto& out, double directional) { out.integrate(sums[i], directional); });
     };

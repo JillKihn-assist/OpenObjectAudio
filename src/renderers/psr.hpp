@@ -45,7 +45,9 @@ struct VirtualHull {
         Vector left, right; // Rows of the inverse horizontal basis.
         unsigned i, j;
     };
-    struct Diagonal {
+    // Keep each pair of doubles naturally aligned for the polar sum.
+    // A load spanning a page can stall every ray in the same sector.
+    struct alignas(16) Diagonal {
         Vector normal;
         Gains change;
     };

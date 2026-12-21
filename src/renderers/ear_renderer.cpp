@@ -723,16 +723,16 @@ struct ObjectCalculator {
                 // Look ahead one sample per tracked direction, within the same
                 // controls. Only the power enters the cache. Feed gains and
                 // filter history still advance in the original sample order.
-                if (psr_auto && *psr_auto != detail::PsrLayout::surround_7_1 && controls.arc_cap &&
-                    !uniform && !sphere && spread.second > 0 && std::abs(el) < 90) {
+                if (psr_auto && *psr_auto != detail::PsrLayout::surround_7_1 &&
+                    !uniform && spread.second > 0 && spread.second < 360 && std::abs(el) < 90) {
                     for (unsigned i = 0; i < psr_scratch->histories.size() && ++sample < span.end; ++i) {
                         // Controlled objects have only physical ramps.
                         const auto& next = std::get<PhysicalRamp>(motion_at(span.object, sample));
                         const auto future = point_angles(sample_physical(next, sample), controls, next);
                         if (!future) break; // Report errors only when their sample is due.
                         const auto [a, e] = *future;
-                        // Equal latitudes can reuse the scalar fixed grid. At the
-                        // poles the longitude grid collapses to a single cap.
+                        // Equal latitudes can reuse the scalar fixed grid.
+                        // At a pole, keep the authored meridian or single cap.
                         if (e == el || std::abs(e) == 90) continue;
                         PsrKey other = key;
                         other.azimuth = spread.first == 360 ? 0 : a;
@@ -743,8 +743,8 @@ struct ObjectCalculator {
                         if (std::abs(turn) + std::abs(el - e) > detail::psr::cell_degrees / 8. || cached(other))
                             continue;
                         using detail::psr::Pair;
-                        const auto pair = detail::psr_cap_pair(*psr_auto, Pair{az, a}, Pair{el, e},
-                                                               spread, radial, *psr_scratch);
+                        const auto pair = detail::psr_extent_pair(*psr_auto, Pair{az, a}, Pair{el, e},
+                                                                  controls.arc_cap, spread, radial, *psr_scratch);
                         remember(other, pair[1]);
                         return remember(key, pair[0]);
                     }

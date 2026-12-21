@@ -290,11 +290,13 @@ void paired_motion(PsrLayout layout) {
     const auto compare = [&](Pair az, Pair el, double width, double height) {
         const ooa::PointSpread spread{0, 2, width, height};
         const ooa::PointRadius radius{0, 2, .75, 2.};
-        const auto pair = ooa::detail::psr_cap_pair(layout, az, el, spread, radius, scratch);
-        for (unsigned i = 0; i < 2; ++i) {
-            const auto scalar = ooa::detail::psr_extent_power(layout, az[i], el[i], true, spread, radius);
-            if (scalar.power != pair[i].power || scalar.scale_radius != pair[i].scale_radius)
-                throw std::runtime_error("paired PSR changed individual powers");
+        for (const bool cap : {false, true}) {
+            const auto pair = ooa::detail::psr_extent_pair(layout, az, el, cap, spread, radius, scratch);
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto scalar = ooa::detail::psr_extent_power(layout, az[i], el[i], cap, spread, radius);
+                if (scalar.power != pair[i].power || scalar.scale_radius != pair[i].scale_radius)
+                    throw std::runtime_error("paired PSR changed individual powers");
+            }
         }
     };
     for (const auto width : {0., 137., 354., 360.}) {
@@ -302,6 +304,9 @@ void paired_motion(PsrLayout layout) {
             compare(Pair{179.75, -179.75}, Pair{0., -.25}, width, height);
             compare(Pair{-179.8, 179.8}, Pair{.25, -.25}, width, height);
             compare(Pair{30., 30.2}, Pair{89.9999999, 89.9}, width, height);
+            // For full cells the first offsets touch the equator or cross the pole.
+            compare(Pair{-90., -90.1}, Pair{7.5, 7.501}, width, height);
+            compare(Pair{0., .1}, Pair{82.4999, 82.5001}, width, height);
             compare(Pair{-135., -135.1}, Pair{-45., -44.9}, width, height);
         }
     }
