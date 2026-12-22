@@ -1022,6 +1022,48 @@ def check_trace(tool):
             raise AssertionError((decoded, failure))
 
 
+
+def check_trace_diff(tool):
+    """The offline comparison reads the rows that --ace-trace writes."""
+    script = Path(__file__).resolve().parents[1] / 'tools/dts_ace_trace_diff.py'
+
+    def compare(a, b, *options):
+        result = subprocess.run([sys.executable, '-B', script, a, b, '--json', *options],
+                                capture_output=True, text=True)
+        if result.returncode not in (0, 1):
+            raise AssertionError(result)
+        return result.returncode, json.loads(result.stdout)
+
+    with tempfile.TemporaryDirectory() as folder:
+        data = b''.join(refinement_units())
+        options = dict(prediction='unary21', refinement='per-bin-tail', partition='centered', lts='change')
+        traces = {}
+        for masking in ('peak', 'envelope'):
+            traces[masking] = Path(folder) / f'{masking}.jsonl'
+            decode(tool, data, trace=traces[masking], masking=masking, **options)
+        status, report = compare(traces['peak'], traces['peak'])
+        if status or not report['equal'] or report['rows_compared'] != 3:
+            raise AssertionError(report)
+        status, report = compare(traces['peak'], traces['envelope'])
+        if (status != 1 or report['settings'] != [dict(field='masking', a=['peak'], b=['envelope'])]
+                or report['missing'] or report['failure']):
+            raise AssertionError(report)
+
+        # A truncated second pair: the shorter decode ends before the failing AU.
+        start = surround(2, False) + surround(2, True)
+        bad = surround_frame([spectral(False, True), spectral(True, True), b'\x01'], True)
+        failed, short = Path(folder) / 'failed.jsonl', Path(folder) / 'short.jsonl'
+        decode(tool, start + bad, trace=failed, reject=True)
+        decode(tool, start, trace=short)
+        status, report = compare(failed, short)
+        fail = report['failure']['a']
+        if (status != 1 or report['first_difference'] or report['failure']['b'] is not None
+                or (fail['au'], fail['failed_stream'], fail['failed_bit'], fail['error'])
+                != (2, 2, 8, 'short_ace_payload')
+                or [(m['only_in'], m['reason'], m['stream'], m['aus']) for m in report['missing']]
+                != [('a', 'after end', 0, '2'), ('a', 'after end', 1, '2')]):
+            raise AssertionError(report)
+
 def check_boundaries(tool):
     start = frame(spectral(True, False), True)
     more = frame(spectral(True, True), True, sync=False)
@@ -1291,5 +1333,6 @@ if __name__ == '__main__':
     check_streamset_ids(args.tool)
     check_boundaries(args.tool)
     check_trace(args.tool)
+    check_trace_diff(args.tool)
     if args.androidx:
         check_androidx(args.tool, args.androidx)
