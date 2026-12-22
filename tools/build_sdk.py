@@ -899,6 +899,9 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
 
     env = variant_environment(args.variant)
     if args.variant == "sanitize":
+        # Keep Debug assertions and sanitizer coverage while inlining the
+        # per-ray operations in PSR integration. Explicit caller flags win.
+        env["CXXFLAGS"] = "-O1 " + env["CXXFLAGS"]
         env.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
     tree_identity = {"schema": SCHEMA, "variant": args.variant, "build_type": build_type,
                      "environment": selected_environment(env), "toolchain": machine}
