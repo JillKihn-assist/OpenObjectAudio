@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 7u
+#define OOA_TRANSPORT_ABI_MINOR 8u
 
 typedef int32_t ooa_transport_status;
 enum {
@@ -138,6 +138,14 @@ typedef struct {
     uint64_t segment_index, discarded_bytes;
 } ooa_transport_sync_unit;
 
+/* ABI 1.8. Absolute capture position of Pa. missing_carrier_frames
+   sums gaps in the supplied clock since the previous emitted AU.
+   byte_offset and discarded_bytes count only physically supplied bytes. */
+typedef struct {
+    ooa_transport_sync_unit sync;
+    uint64_t capture_first_carrier_frame, missing_carrier_frames;
+} ooa_transport_timed_unit;
+
 /* Serial worker-thread API. Packing can allocate. No devices are opened.
    push borrows exactly one complete AU for this call. OK consumes it even
    when burst_count is zero. finish flushes in one call and is idempotent
@@ -213,8 +221,8 @@ typedef struct {
     ooa_transport_status(OOA_TRANSPORT_CALL* reset_receiver)(ooa_transport_receiver*);
     void(OOA_TRANSPORT_CALL* destroy_receiver)(ooa_transport_receiver*);
 
-    /* ABI 1.7. Optional search and reacquisition. Select either receive
-       function until reset. OK can consume zero new bytes while draining
+    /* ABI 1.7. Optional search and reacquisition. Keep the same receive
+       mode until reset. OK can consume zero new bytes while draining
        buffered AUs. Reoffer the unconsumed suffix. With a non-NULL
        pointer and zero bytes, poll for buffered AUs until NEED_INPUT.
        NULL and zero bytes signal EOF. Repeat that call until END or
@@ -222,6 +230,21 @@ typedef struct {
        discarded_bytes. An input without a valid AU is REJECTED. */
     ooa_transport_status(OOA_TRANSPORT_CALL* receive_dts_sync)(ooa_transport_receiver*, const uint8_t* data,
         uint32_t byte_count, ooa_transport_sync_unit* out);
+
+    /* ABI 1.8. Worker-thread search with a capture clock. Use one
+       receiver mode until reset. Supply whole LE16 carrier frames
+       (2 or 8 lanes at 128000, 176400 or 192000 Hz), fixed geometry,
+       and ordered, non-overlapping blocks with byte_count equal to
+       2 * carrier_channels * carrier_frames. The first position is
+       arbitrary. Bad blocks consume nothing (INVALID_ARGUMENT).
+       A valid AU with different geometry returns REJECTED.
+       A forward gap drains complete buffered AUs before starting
+       cold acquisition. Reoffer any unconsumed suffix with its
+       adjusted first frame and counts, even when consumed_bytes is zero.
+       Non-NULL data with NULL block polls. NULL/NULL signals EOF. The
+       first END includes trailing discarded bytes and missing frames. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* receive_dts_timed)(ooa_transport_receiver*, const uint8_t* data,
+        const ooa_transport_delivery* block, ooa_transport_timed_unit* out);
 } ooa_transport_api_v1;
 
 /* Returns the largest complete table fitting table_size (at least the

@@ -133,7 +133,20 @@ struct ooa_transport {
 };
 
 struct ooa_transport_receiver {
-    enum class Mode { unbound, strict, search };
+    enum class Mode { unbound, strict, search, timed };
+    struct Capture {
+        std::uint64_t next{}, missing{};
+        unsigned rate{}, stride{1};
+
+        bool accepts(const ooa_transport_delivery& b) const {
+            const auto hz = b.carrier_rate_hz;
+            const auto lanes = b.carrier_channels;
+            return (hz == 128000 || hz == 176400 || hz == 192000) && (lanes == 2 || lanes == 8) &&
+                   b.carrier_frames && b.byte_count == std::uint64_t{b.carrier_frames} * lanes * 2 &&
+                   b.first_carrier_frame <= UINT64_MAX - b.carrier_frames &&
+                   (!rate || (hz == rate && lanes * 2 == stride && b.first_carrier_frame >= next));
+        }
+    } capture;
     Mode mode{};
     State state{State::open};
     bool draining{};
@@ -163,9 +176,16 @@ struct ooa_transport_receiver {
 
     void seek_pa(ooa::iec::Bytes& input) {
         // Keep a partial Pa/Pb across reads, including an odd byte cut.
-        auto skip = [](ooa::iec::Bytes bytes) {
+        auto skip = [this](ooa::iec::Bytes bytes) {
             constexpr std::array<std::uint8_t, 4> sync{0x72, 0xf8, 0x1f, 0x4e};
             std::size_t n = 0;
+            if (capture.rate) {
+                // Stamped buffers start on lane zero. A sync word in
+                // another lane or between samples cannot begin a period.
+                while (n < bytes.size() && !std::equal(sync.begin(), sync.end(), bytes.begin() + n))
+                    n += capture.stride;
+                return n;
+            }
             while (n < bytes.size()) {
                 const auto tail = bytes.subspan(n);
                 n += static_cast<std::size_t>(std::ranges::find(tail, sync.front()) - tail.begin());
@@ -197,7 +217,11 @@ struct ooa_transport_receiver {
         // A clean change of mapping or carrier can start at exactly this
         // Pa. Retry it once without history. A failed cold candidate must
         // instead advance, even when its period is incomplete at EOF.
-        if (!reader.carrier_rate) advance(1);
+        if (!reader.carrier_rate) advance(capture.stride);
+        clear_history();
+    }
+
+    void clear_history() {
         reader = ooa::iec::DtsIvReader(ooa::iec::DtsIvReader::Mode::receive);
         checked = 0;
         pause_frames = 0;
@@ -234,11 +258,13 @@ struct ooa_transport_receiver {
     }
 
     ooa_transport_status read(ooa::iec::Bytes& input, ooa_transport_access_unit& out,
-                              ooa_transport_sync_unit* sync);
+                              ooa_transport_sync_unit* sync, bool boundary = false);
+    ooa_transport_status read_timed(ooa::iec::Bytes& input, const ooa_transport_delivery* block,
+                                    ooa_transport_timed_unit& out);
 };
 
 ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_transport_access_unit& out,
-                                                  ooa_transport_sync_unit* sync) {
+                                                  ooa_transport_sync_unit* sync, bool boundary) {
     const auto reject = [&](std::string_view message, std::uint64_t at) {
         state = State::failed;
         error = message;
@@ -249,7 +275,8 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
     for (;;) {
         const bool acquiring = sync && !reader.carrier_rate;
         if (acquiring && !checked && !header.period_bytes) seek_pa(input);
-        if (draining && candidate().empty()) {
+        if ((draining || boundary) && candidate().empty()) {
+            if (boundary) return OOA_TRANSPORT_NEED_INPUT;
             if (sync) sync->segment_index = segment;
             if (acquiring && offset) {
                 if (!last_end) return reject("no synchronized DTS type IV access unit", offset);
@@ -263,7 +290,7 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
             state = State::finished;
             return OOA_TRANSPORT_END;
         }
-        if (!header.period_bytes && fill(input, 8)) {
+        if (!header.period_bytes && fill(input, std::max(8u, capture.stride))) {
             const auto lanes = reader.pending() ? 0u : reader.channels;
             if (const auto failure = header.parse(candidate().subspan(checked, 8), lanes); !failure.empty()) {
                 if (!sync) return reject(failure, offset + checked);
@@ -272,7 +299,7 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
             }
         }
         if (!header.period_bytes || !fill(input, header.period_bytes)) {
-            if (!draining) return OOA_TRANSPORT_NEED_INPUT;
+            if (!draining && !boundary) return OOA_TRANSPORT_NEED_INPUT;
             if (!sync) {
                 if (candidate().size() == checked) return reject("truncated DTS-UHD sequence", offset);
                 return reject(header.period_bytes ? "truncated IEC period" : "truncated IEC preamble", offset + checked);
@@ -302,6 +329,8 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
         checked += period.size();
         header = {};
         if (reader.pending()) continue;
+        if (capture.rate && (reader.carrier_rate != capture.rate || reader.channels * 2 != capture.stride))
+            return reject("DTS type IV carrier disagrees with capture format", offset);
         if (acquiring) {
             origin = offset;
             if (last_end) ++segment;
@@ -309,6 +338,35 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
         deliver(out, sync);
         return OOA_TRANSPORT_OK;
     }
+}
+
+ooa_transport_status ooa_transport_receiver::read_timed(ooa::iec::Bytes& input, const ooa_transport_delivery* block,
+                                                        ooa_transport_timed_unit& out) {
+    auto& unit = out.sync.unit;
+    const auto stamp = [&](ooa_transport_status status) {
+        // A false length can leave bytes beyond this AU in lookahead.
+        if (status == OOA_TRANSPORT_OK)
+            out.capture_first_carrier_frame = capture.next - candidate().size() / capture.stride - unit.carrier_frames;
+        if (status == OOA_TRANSPORT_OK || status == OOA_TRANSPORT_END)
+            out.missing_carrier_frames = std::exchange(capture.missing, 0);
+        return status;
+    };
+    if (block && !capture.rate) {
+        capture = {block->first_carrier_frame, 0, block->carrier_rate_hz, block->carrier_channels * 2};
+    } else if (block && block->first_carrier_frame > capture.next) {
+        // Drain complete older AUs without joining fragments across a
+        // clock jump. Until that replay ends the new offer is untouched.
+        ooa::iec::Bytes empty;
+        const auto status = read(empty, unit, &out.sync, true);
+        if (status != OOA_TRANSPORT_NEED_INPUT) return stamp(status);
+        clear_history();
+        capture.missing += block->first_carrier_frame - capture.next;
+        capture.next = block->first_carrier_frame;
+    }
+    const auto size = input.size();
+    const auto status = read(input, unit, &out.sync);
+    capture.next += (size - input.size()) / capture.stride;
+    return stamp(status);
 }
 
 namespace {
@@ -537,20 +595,23 @@ ooa_transport_status OOA_TRANSPORT_CALL reset_receiver(ooa_transport_receiver* h
 }
 
 ooa_transport_status receive(ooa_transport_receiver* handle, const std::uint8_t* data, std::uint32_t size,
-                             ooa_transport_access_unit& out, ooa_transport_sync_unit* sync) noexcept {
+                             ooa_transport_receiver::Mode mode, ooa_transport_timed_unit& result,
+                             const ooa_transport_delivery* block = nullptr) noexcept {
     if (!handle || (size && !data)) return OOA_TRANSPORT_INVALID_ARGUMENT;
     auto& h = *handle;
     using Mode = ooa_transport_receiver::Mode;
-    const auto mode = sync ? Mode::search : Mode::strict;
+    auto& out = result.sync.unit;
     if (h.mode != Mode::unbound && h.mode != mode) return OOA_TRANSPORT_INVALID_STATE;
-    const bool eof = !size && (!sync || !data);
+    if (block && !h.capture.accepts(*block)) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    const bool eof = !size && (mode == Mode::strict || !data);
     if (h.state == State::failed || (h.draining && !eof)) return OOA_TRANSPORT_INVALID_STATE;
     if (h.state == State::finished) return OOA_TRANSPORT_END;
     h.mode = mode;
     h.draining = eof;
     try {
         ooa::iec::Bytes input(data, size);
-        const auto status = h.read(input, out, sync);
+        const auto status = mode == Mode::timed ? h.read_timed(input, block, result)
+                                                : h.read(input, out, mode == Mode::search ? &result.sync : nullptr);
         out.consumed_bytes = size - static_cast<std::uint32_t>(input.size());
         return status;
     } catch (const std::bad_alloc&) {
@@ -565,15 +626,27 @@ ooa_transport_status receive(ooa_transport_receiver* handle, const std::uint8_t*
 ooa_transport_status OOA_TRANSPORT_CALL receive_dts(ooa_transport_receiver* handle, const std::uint8_t* data,
                                                    std::uint32_t size, ooa_transport_access_unit* out) noexcept {
     if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
-    *out = {};
-    return receive(handle, data, size, *out, nullptr);
+    ooa_transport_timed_unit result{};
+    const auto status = receive(handle, data, size, ooa_transport_receiver::Mode::strict, result);
+    *out = result.sync.unit;
+    return status;
 }
 
 ooa_transport_status OOA_TRANSPORT_CALL receive_dts_sync(ooa_transport_receiver* handle, const std::uint8_t* data,
                                                         std::uint32_t size, ooa_transport_sync_unit* out) noexcept {
     if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    ooa_transport_timed_unit result{};
+    const auto status = receive(handle, data, size, ooa_transport_receiver::Mode::search, result);
+    *out = result.sync;
+    return status;
+}
+
+ooa_transport_status OOA_TRANSPORT_CALL receive_dts_timed(ooa_transport_receiver* handle, const std::uint8_t* data,
+                                                         const ooa_transport_delivery* block,
+                                                         ooa_transport_timed_unit* out) noexcept {
+    if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
     *out = {};
-    return receive(handle, data, size, out->unit, out);
+    return receive(handle, data, block ? block->byte_count : 0, ooa_transport_receiver::Mode::timed, *out, block);
 }
 } // namespace
 
@@ -586,7 +659,8 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
     constexpr std::uint32_t v1_4 = offsetof(ooa_transport_api_v1, create_dts_uhd_fefe);
     constexpr std::uint32_t v1_5 = offsetof(ooa_transport_api_v1, create_dts_receiver);
     constexpr std::uint32_t v1_6 = offsetof(ooa_transport_api_v1, receive_dts_sync);
-    constexpr std::uint32_t sizes[]{v1_0, v1_2, v1_2, v1_3, v1_4, v1_5, v1_6, sizeof(ooa_transport_api_v1)};
+    constexpr std::uint32_t v1_7 = offsetof(ooa_transport_api_v1, receive_dts_timed);
+    constexpr std::uint32_t sizes[]{v1_0, v1_2, v1_2, v1_3, v1_4, v1_5, v1_6, v1_7, sizeof(ooa_transport_api_v1)};
     static_assert(std::size(sizes) == OOA_TRANSPORT_ABI_MINOR + 1);
     if (major != OOA_TRANSPORT_ABI_MAJOR || minor > OOA_TRANSPORT_ABI_MINOR || size < sizes[minor])
         return OOA_TRANSPORT_ABI_MISMATCH;
@@ -596,7 +670,8 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
                                    available, create, push, finish, reset, destroy,
                                    prepare_output, read_output, create_dts_uhd<false>, push_sequence,
                                    create_dts_compatible, create_dts_uhd<true>, peek_output,
-                                   create_dts_receiver, receive_dts, reset_receiver, destroy_receiver, receive_dts_sync};
+                                   create_dts_receiver, receive_dts, reset_receiver, destroy_receiver,
+                                   receive_dts_sync, receive_dts_timed};
     std::memcpy(out, &api, api.written_size);
     return OOA_TRANSPORT_OK;
 }

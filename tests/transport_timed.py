@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DTS Type IV captures with independently stamped LE16 carrier buffers."""
+import argparse
+import json
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+
+from dts_ace_mp4 import pair
+import dts_express
+from dts_hd_mp4_cli import hd
+from dts_standalone_xll_cli import standalone
+from transport_resync import pause, unit
+from transport_uhd_receiver import reference
+from transport_unpack import uneven
+
+
+START = (1 << 32) + 57
+N = 4096  # Carrier frames per 1024-tick full mix.
+SYNC, PRED = pair()
+A, B = (uneven(au, False) for au in (SYNC, PRED))
+
+
+def stamped(au, at, segment=0, *, missing=0, skipped=0, mapping='raw', **kwargs):
+    data, metadata = unit(au, mapping, segment, skipped, **kwargs)
+    metadata.update(capture_first_carrier_frame=START + at, missing_carrier_frames=missing)
+    return data, metadata
+
+
+class TimedCapture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix='ooa-timed-')
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        subprocess.run([args.fixture, cls.root], check=True)
+
+    def receive(self, wire, schedule, *options, pipe=False, status=0):
+        src, dst, clock = (self.root / name for name in ('capture.iec', 'out.dts', 'clock.txt'))
+        clock.write_text(schedule, encoding='ascii')
+        if not pipe:
+            src.write_bytes(wire)
+        command = [args.streams, 'unpack', 'dts-iv', '-' if pipe else src, dst, '--clock', clock, *options]
+        result = subprocess.run(command, input=wire if pipe else None, capture_output=True)
+        self.assertEqual(result.returncode, status, result.stderr)
+        if status:
+            self.assertFalse(dst.exists(), 'failed capture left partial compressed output')
+            return
+        data = dst.read_bytes()
+        dst.unlink()
+        return data, list(map(json.loads, result.stdout.splitlines()))
+
+    def check(self, chunks, *units, pipe=False, tail=None):
+        rate = units[0][1]['carrier_rate_hz']
+        lanes = units[0][1]['carrier_channels']
+        stride = 2 * lanes
+        schedule = ''.join(f'{START + at} {rate} {lanes} {len(data) // stride}\n' for at, data in chunks)
+        wire = b''.join(data for _, data in chunks)
+        data, rows = self.receive(wire, schedule, pipe=pipe)
+        self.assertTrue(data == b''.join(au for au, _ in units), 'wrong recovered AU bytes')
+        if tail:
+            self.assertEqual(rows.pop(), tail)
+        self.assertEqual(len(rows), len(units))
+        # The capture stamp jumps over missing hardware frames. Pa offsets
+        # count only bytes physically present in the concatenated buffers.
+        offset = 0
+        origin = {}
+        for i, (row, (_, expected)) in enumerate(zip(rows, units)):
+            offset += expected['discarded_bytes'] + stride * expected['pause_carrier_frames']
+            stamp = expected['capture_first_carrier_frame']
+            first = origin.setdefault(expected['segment_index'], stamp)
+            expected.update(au=i, byte_offset=offset, first_carrier_frame=stamp - first)
+            self.assertEqual({key: row[key] for key in expected}, expected)
+            offset += stride * expected['carrier_frames']
+        return data, rows
+
+    def test_whole_au_loss(self):
+        # Drop the sync at 2N. The following prediction at 3N is orphaned.
+        # Dropping only the prediction at 7N still restarts the frame clock.
+        self.check([(0, A + B), (3 * N, B + A + B + A), (8 * N, A + B)],
+                   stamped(SYNC, 0), stamped(PRED, N),
+                   stamped(SYNC, 4 * N, 1, missing=N, skipped=len(B)), stamped(PRED, 5 * N, 1),
+                   stamped(SYNC, 6 * N, 1), stamped(SYNC, 8 * N, 2, missing=N), stamped(PRED, 9 * N, 2))
+
+    def test_two_gaps_in_partial_aus(self):
+        # Lose 3 frames of a prediction and 11 of a sync. No usable AU
+        # separates those gaps. The next whole prediction also gets dropped.
+        a, b = (reference([au], 16384, 4, 2, True)[0] for au in (SYNC, PRED))
+        chunks = [(0, a[:16]), (1, a[16:] + b[:1026 * 16]),
+                  (N + 1029, b[1029 * 16:] + a[:3 * 16]), (2 * N + 14, a[14 * 16:] + b + a + b)]
+        self.check(chunks, stamped(SYNC, 0, mapping='fefe', lanes=8),
+                   stamped(SYNC, 4 * N, 1, missing=14, skipped=(3 * N - 14) * 16, mapping='fefe', lanes=8),
+                   stamped(PRED, 5 * N, 1, mapping='fefe', lanes=8), pipe=True)
+
+    def test_pause_and_gap(self):
+        # A real six-frame pause advances the segment. Six absent frames
+        # at the next boundary start a new segment without consuming bytes.
+        gap = pause(115) + pause(0)
+        self.check([(0, A + gap[:4]), (N + 1, gap[4:] + B), (2 * N + 12, A + pause(17))],
+                   stamped(SYNC, 0), stamped(PRED, N + 6, pauses=6, hint=115),
+                   stamped(SYNC, 2 * N + 12, 1, missing=6),
+                   tail=dict(type='trailing_pause', pause_carrier_frames=3, first_gap_samples=17))
+
+    def test_gap_drains_earlier_candidates(self):
+        # A false 65536-byte period conceals two valid sequences. Both
+        # must be delivered on the old clock before applying the gap.
+        prefix = reference([SYNC], 65536, 1, 4, False)[0][:20]
+        self.check([(0, prefix + A + B), (2 * N + 32, A)],
+                   stamped(SYNC, 5, skipped=20), stamped(PRED, 5 + N),
+                   stamped(SYNC, 2 * N + 32, 1, missing=27))
+
+    def test_preamble_must_start_on_a_carrier_frame(self):
+        # A valid sequence starting mid-frame cannot establish history
+        # for a subsequent prediction, even when Pa fits a 16-bit word.
+        for shift in (1, 2):
+            with self.subTest(shift=shift):
+                prefix = bytes(shift) + A + bytes(4 - shift) + B
+                self.check([(0, prefix + A)], stamped(SYNC, 2 * N + 1, skipped=len(prefix)))
+
+    def test_truncated_tail(self):
+        # All recorded frames are present. The capture ends before the AU.
+        for missing in (0, 29):
+            with self.subTest(missing=missing):
+                self.check([(0, A + B[:16]), (N + 4 + missing, B[16:100])], stamped(SYNC, 0),
+                           tail=dict(type='trailing_discard', discarded_bytes=100, missing_carrier_frames=missing))
+
+    def test_hd_clock(self):
+        original = self.root / 'ma-88200.dts'
+        samples = hd(original).samples
+        carrier = self.root / 'ma.iec'
+        subprocess.run([args.streams, 'pack', 'dts-hd-2ch', original, carrier], check=True, stdout=subprocess.DEVNULL)
+        wire = carrier.read_bytes()
+        # 88.2 kHz PCM uses a 176.4 kHz carrier. Contiguous buffers can
+        # split even the preamble without a discontinuity.
+        self.check([(0, wire[:4]), (1, wire[4:8196]), (2049, wire[8196:])],
+                   *(stamped(au, i * 2048, mapping='hd', clock=44100, frames=2048) for i, au in enumerate(samples)))
+
+    def restart_hd(self, samples, lanes, frames):
+        # Lose the initial declaration of the middle group. A receiver
+        # with stale history could consume the following continuations.
+        source, dst = self.root / 'groups.dts', self.root / 'groups.iec'
+        source.write_bytes(b''.join(samples))
+        fmt = 'dts-hd' if lanes == 8 else 'dts-hd-2ch'
+        subprocess.run([args.streams, 'pack', fmt, source, dst], check=True, stdout=subprocess.DEVNULL)
+        wire = dst.read_bytes()
+        dst.unlink()
+        period = frames * 2 * lanes
+        expected = [stamped(au, (2 * seg * len(samples) + i) * frames, seg,
+                            mapping='hd', frames=frames, lanes=lanes,
+                            skipped=len(wire) - period if seg and not i else 0,
+                            missing=frames if seg and not i else 0)
+                    for seg in range(2) for i, au in enumerate(samples)]
+        data, rows = self.check([(0, wire), ((len(samples) + 1) * frames, wire[period:] + wire)], *expected)
+        second = sum(r['byte_count'] for r in rows if r['segment_index'] == 0)
+        return data[second:]
+
+    def test_xll_restart_pcm(self):
+        for name, lanes, order, length, muted in (('delay', 8, (2, 3, 1, 6, 4, 5), 512, 1),
+                                                 ('96', 2, (1, 2), 1024, 0)):
+            with self.subTest(source=name):
+                samples = standalone(self.root / f'xll-{name}.dts', len(order), length * 48000 // 512).samples
+                recovered = self.restart_hd(samples, lanes, 2048)
+                meta, pcm = dts_express.run(args.streams, recovered, 'dts-xll')
+                self.assertEqual(meta['xll_muted_units'], muted)
+                self.assertEqual(meta['frames'], len(samples) * length)
+                self.assertEqual(meta['sample_rate'], length * 48000 // 512)
+                self.assertEqual(meta['channels'], len(order))
+                # Signed 24-bit ramps, in output speaker order.
+                expected = bytes(muted * length * len(order) * 4) + b''.join(
+                    struct.pack('<f', (1 if i % 2 == 0 else -1) * (1301 * ch + 10000 * au + i) / 2**23)
+                    for au in range(muted, len(samples)) for i in range(length) for ch in order)
+                self.assertTrue(pcm == expected, 'recovered XLL waveform differs from its input ramp')
+
+    def test_lbr_restart(self):
+        sync = dts_express.wrap(dts_express.content(), init=1)
+        inherited = dts_express.wrap(dts_express.content(), init=0, static=False)
+        samples = [dts_express.access_unit()] + [sync, inherited] * 3
+        recovered = self.restart_hd(samples, 2, 16384)
+        if args.express:
+            meta, pcm = dts_express.run(args.streams, recovered)
+            self.assertEqual(meta['speakers'], ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs'])
+            self.assertEqual(meta['frames'], len(samples) * 4096)
+            last = list(struct.iter_unpack('<6f', pcm[-4096 * 6 * 4:]))
+            dts_express.check_planes(last, (32, 64, 160, 4, 96, 128))
+
+    def test_invalid_captures(self):
+        full = '0 192000 2 4096\n'
+        for name, wire, clock in (
+                ('missing clock', A, ''), ('incomplete row', A, '0 192000 2\n'),
+                ('extra column', A, '0 192000 2 4096 0\n'), ('negative start', A, '-1 192000 2 4096\n'),
+                ('embedded NUL', A, '0 192000 2 4096\x00ignored\n'),
+                ('byte count overflow', A, f'0 192000 2 {2**30 + N}\n'),
+                ('end overflow', A, f'{2**64 - 1} 192000 2 4096\n'),
+                ('overlap', A + B, full + '4095 192000 2 4096\n'),
+                ('zero duration', A, full + '4096 192000 2 0\n'),
+                ('wrong rate', A, '0 176400 2 4096\n'), ('wrong lanes', A, '0 192000 8 1024\n'),
+                ('rate change', A + B, full + '4096 176400 2 4096\n'),
+                ('lane change', A + B, full + '4096 192000 8 1024\n'),
+                ('short input', A + B[:-1], full + '4096 192000 2 4096\n'),
+                ('unstamped suffix', A + b'x', full), ('no sync', B, full)):
+            with self.subTest(case=name):
+                self.receive(wire, clock, status=1)
+        self.receive(A, full, '--resync', status=2)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('streams', type=Path)
+    parser.add_argument('fixture', type=Path)
+    parser.add_argument('--express', type=int, choices=(0, 1), default=0)
+    args, tests = parser.parse_known_args()
+    unittest.main(argv=[__file__, *tests])
