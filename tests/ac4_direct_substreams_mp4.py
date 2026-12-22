@@ -226,7 +226,7 @@ class FragmentedLanes(Base):
         lanes = [(d.mono('a', 3), 1, True), (d.mono('b', 3), 1, True)]
         group = transmissions(0, lanes, 8, 2, independent=True, oamd=d.oamd_data(d.positions(0, 2)),
                               oamd_independent=True, lfe=(1,))
-        self.assertIn('LFE in a multi-substream object group', self.decode(b''.join(group), reject=True))
+        self.assertIn('LFE outside the first object substream', self.decode(b''.join(group), reject=True))
 
 
 class ContainerLanes(Base):

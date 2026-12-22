@@ -107,7 +107,7 @@ ooa_streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 
 ### 分片对象解码
 
-版本 2 码流和[内嵌呈现](#内嵌呈现)可将一个编码帧拆成 2 或 4 个传输帧。解码范围为单个已启用的版本 1 呈现、单个本地组、一个 SIMPLE/ASF 音频子流，或同组的多条[无 LFE 直接对象子流](#多子流直接对象)。`rate_factor` 固定为 1。支持[声道组](#part-2-声道组)、[直接对象](#直接编码的动态对象)、[静态与自适应 A-JOC](ac4-ajoc.md) 及各自的对象更新。多 PID、独立 EMDF 子流和高频扩展仍待支持。
+版本 2 码流和[内嵌呈现](#内嵌呈现)可将一个编码帧拆成 2 或 4 个传输帧。解码范围为单个已启用的版本 1 呈现、单个本地组、一个 SIMPLE/ASF 音频子流，或同组的多条[直接对象子流](#多子流直接对象)，首条子流可带[独立 LFE](#直接对象的独立-lfe)。`rate_factor` 固定为 1。支持[声道组](#part-2-声道组)、[直接对象](#直接编码的动态对象)、[静态与自适应 A-JOC](ac4-ajoc.md) 及各自的对象更新。多 PID、独立 EMDF 子流和高频扩展仍待支持。
 
 | 每个编码帧的传输帧数 | 传输索引 `frame_rate_index` | 对应的编码索引 `audio_frame_rate_index` |
 | ---: | --- | --- |
@@ -154,9 +154,9 @@ ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 
 文件工具的 `ac4_direct_objects_asf` 输出按采样点交错的 float32 小端对象信号。`channels` 和 `objects` 都表示每个采样点的信号数。第 `t` 个采样点的第 `i` 个对象位于 `pcm[t * objects + i]`，序号从 0 起算。文件只含增益和空间处理前的 PCM，时间轴、预卷和 `stage` 与下文的声道解码相同。
 
-[解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流或[内嵌呈现](#内嵌呈现)中的一个已启用版本 1 呈现，要求一个本地组，组内一条音频子流或多条[无 LFE 的直接对象子流](#多子流直接对象)，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`、`b_dynamic_objects=1`、`b_lfe=0`。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
+[解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流或[内嵌呈现](#内嵌呈现)中的一个已启用版本 1 呈现，要求一个本地组，组内一条音频子流或多条[直接对象子流](#多子流直接对象)，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`、`b_dynamic_objects=1`。`b_lfe=1` 的子流见[直接对象的独立 LFE](#直接对象的独立-lfe)。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
 
-按 [Part 2 §6.2.3.2–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=126)，1、2、3、5 个对象分别采用单路、双路、3.0、5.0 元素的编码语法。SIMPLE/ASF 频谱经矩阵还原后按元素输出顺序合成，每个对象独立保留重叠历史。序号表示当前流内的信号位置，无扬声器标签。表 60 的对象总数包含显式 LFE，§6.2.3.2 还在选择编码元素之前单独读取 LFE。两处计数的对应关系待独立向量确认。床和 ISF 另行处理。
+按 [Part 2 §6.2.3.2–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=126)，1、2、3、5 个对象分别采用单路、双路、3.0、5.0 元素的编码语法。SIMPLE/ASF 频谱经矩阵还原后按元素输出顺序合成，每个对象独立保留重叠历史。序号表示当前流内的信号位置，无扬声器标签。床和 ISF 另行处理。
 
 按 [§4.8.5.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=51) 和 [§6.2.2.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=123)，`input_dialnorm_dbfs` 和 DRC 来自呈现子流。对白增强与内嵌 EMDF 计数来自音频子流。这两处工具配置分别按 `b_pres_ndot` 和 `b_audio_ndot` 延续。DRC 支持压缩曲线和单增益，按声道分组的增益和指定扬声器的对白增强超出对象解码范围。
 
@@ -169,9 +169,29 @@ ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 - 起始帧要求所有子流独立。所有子流和呈现、OAMD 都独立时须设置全局 I 帧标志。
 - 每条流固定子流数和每条子流的对象数。总数按表 55 受兼容级别限制，1、2、3 分别至多 6、8、10 路。
 - 分片传输时每条子流按自己的物理位置单独重组，各子流的片边界可以不同，允许空片。同组子流共享呈现的分片数，同一传输帧内收齐后一次解码。单元内子流换槽、漏片或错位返回错误，诊断位置为该编码帧首片的起点。
-- 本次验证范围为无 LFE 的全频直接对象，`rate_fraction` 为 1、2、4。含 LFE 的子流、A-JOC 与声道组的多子流组合分别返回明确的 `unsupported` 诊断。
+- 验证范围为全频直接对象和首条子流的[独立 LFE](#直接对象的独立-lfe)，`rate_fraction` 为 1、2、4。后续子流的 LFE、A-JOC 与声道组的多子流组合分别返回明确的 `unsupported` 诊断。
 
 [测试](../../tests/ac4_direct_substreams.py)用自写的两条单对象子流核对组合输出。每路 PCM 和更新与同一对象单独编码的流逐值相同，与独立余弦和的误差小于 2×10⁻⁸。覆盖子流物理换位、1+2、2+1 和 1+1+1 的对象次序、29.97 fps 重采样、第二路损坏后的定位与恢复、重置、短缓冲重试和节目切换。A-JOC 构建另以 `ooa.ac4_direct_substreams_qmf` 核对[QMF 时钟](#直接对象的-qmf-时钟)下的逐路输出。[分片与容器测试](../../tests/ac4_direct_substreams_mp4.py)沿用同一组信号和位置，覆盖表 18 的 11 种分片组合、普通 MP4、单段和两段分片 MP4、电影时间轴裁剪、拼接、单元内重置与缺片恢复，两路输出与整帧及单对象流逐值相同。[ICL Forge](../../tools/ac4_interop/README.md) 对同一组输入输出的对象次序和属性与 libooa 一致，两路 PCM 与其单流解码逐值相同。
+
+### 直接对象的独立 LFE
+
+[Part 2 §6.2.1.11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=120)、[§6.2.3.2–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=126) 和[表 60](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=162) 对 `b_lfe=1` 的计数写法不一致。语法的循环按 `[0, 1, 2, 3, 5, 7][n_objects_code]` 列出对象，LFE 占第 0 项。表 60 记为 `[0, 1, 2, 3, 5][n_objects_code] + b_lfe`，码字 5–7 保留。`audio_data_objs()` 先以 `mono_data(1)` 读取 LFE，再按 `objs_to_channel_mode(n_objects)` 选择单路、双路、3.0 或 5.0 元素。
+
+| 读法 | 元素对象数 | 码字 2 加 LFE 的信号 | 码字 4 加 LFE |
+| --- | --- | --- | --- |
+| B：表 60（采用） | `[0, 1, 2, 3, 5][code]`，LFE 另计 | LFE、双路元素两路，OAMD 三个对象 | LFE 加 5.0 元素 |
+| A：语法循环计数 | 循环总数减去 LFE | LFE、单路元素一路，OAMD 两个对象 | 元素需四个对象，无对应元素 |
+| C：表 60 总数直接选元素 | 计入 LFE 的总数 | LFE、3.0 元素三路，OAMD 四个对象 | 六个对象，无对应元素 |
+
+libooa 采用 B。LFE 在元素前单独读取，固定整帧变换，不参与元素的矩阵。每条子流的信号依次为 LFE 和元素输出（L、R、C、Ls、Rs 顺序）。OAMD 的 `oamd_dyndata_multi` 同样把 LFE 列为该子流的第 0 个对象，按非动态对象读取活动状态、增益和优先级，不读位置。按表 55 的注，LFE 不计入轨道上限，例如 `md_compat=1` 可容纳六路全频对象加 LFE。
+
+- 首条子流带 LFE 时输出模式为 `OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE。后续子流的 LFE 无法用现有模式表示，返回 `unsupported AC-4 LFE outside the first object substream`。仅含 LFE 的组返回 `unsupported AC-4 direct object group without full-band objects`。
+- 文件工具 `ac4-objects` 与 `ac4-objects-qmf` 接受独立 LFE，摘要追加 `"lfe_signal_index":0`。QMF 输出中 LFE 与全频对象一样单独经过分析和合成滤波器组。
+- C 读取器和 Python 默认保持原有全频布局，遇到 `b_lfe=1` 返回 `unsupported AC-4 direct object LFE without opt-in`。宿主选项和能力编号待集成时分配。
+
+[测试](../../tests/ac4_direct_lfe.py)使用自写码流。LFE 与余弦和的最大误差为 4.7×10⁻¹⁰，与 Part 1 5.1 元素中同一组 `mono_data(1)` 位的 LFE 逐值相同。同一频谱分别作为 LFE 和全频对象编码时，IMDCT 与 QMF 输出逐值相同，增益和延迟一致。码字 1–4 的全频对象与不带 LFE 的同一元素逐值相同。按 A、C 读法写出的载荷在 B 下分别报告 `truncated AC-4 ASF field` 和 `unsupported AC-4 stereo A-SPX`。测试另覆盖第二路损坏、物理换位、A1 的两子流组合、2 片和 4 片分片及普通 MP4。
+
+[ICL Forge](https://github.com/iainchesworthlabs/iclforge/blob/ab43041f4aff21daaeb1b44b99961d639a3be79a/libs/ac4/ERRATA.md#L622-L641) 采用同一读法。其解码器对上述 A、C 载荷同样拒绝。其编码器输出的“3.0 加 LFE、单路”两子流流和“5.0 加 LFE”单子流流，在 libooa QMF 输出中与其解码 PCM 相差 2,337 点，起始 352 点之后的每路相对误差不超过 1.2×10⁻⁷，LFE 标记、增益、优先级和全频位置一致。ICL Forge 与 libooa 依据同一份规范文本，不能替代商业编码器或解码器的对照。
 
 ### 直接对象的 QMF 时钟
 

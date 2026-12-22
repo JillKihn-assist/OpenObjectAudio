@@ -1327,6 +1327,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
                 std::optional<unsigned> id, std::ostream& summary) {
     ac4::AsfDecoder decoder;
     decoder.set_allow_hfr(true);
+    decoder.set_allow_direct_lfe(true);
     std::uint64_t group_offset{}, transmissions{};
     const bool core = format == "ac4-ajoc-core", adaptive = format == "ac4-ajoc-adaptive";
     const bool qin = format == "ac4-ajoc-adaptive-core-qin";

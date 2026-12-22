@@ -277,10 +277,12 @@ std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t>
 }
 
 std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, unsigned objects,
-                                            bool independent, unsigned frame_samples, bool iframe_global) {
+                                            bool independent, unsigned frame_samples, bool iframe_global,
+                                            bool lfe_first) {
     BitReader bits(data);
     const auto schedule = Metadata{bits}.substream_timing(frame_samples, iframe_global);
-    return decode_blocks(bits, objects, independent, require_timing(schedule), Source::separate, false);
+    // §§6.2.1.11, 6.2.8.4. A direct LFE is listed first as a non-dynamic object.
+    return decode_blocks(bits, objects, independent, require_timing(schedule), Source::separate, lfe_first);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned objects, bool independent,

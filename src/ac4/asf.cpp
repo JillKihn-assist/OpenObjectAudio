@@ -513,6 +513,18 @@ public:
         return std::move(result);
     }
 
+    // Part 2 §6.2.3.2. A direct object substream codes its LFE with
+    // mono_data(1) before the element. Store it after the element's
+    // planes, as the 5.1 layouts do, so plane numbers keep their meaning.
+    AsfSpectrum objects(std::optional<unsigned> mode, bool lfe, unsigned fullband) {
+        if (lfe) lfe_track(fullband);
+        if (!mode) {
+            result.consumed_bits = bits.position();
+            return std::move(result);
+        }
+        return decode(*mode);
+    }
+
     AsfSpectrum decode(unsigned mode) {
         // Tables 20–25 and 33, §5.3.4.
         switch (mode) {
@@ -557,17 +569,21 @@ AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
         // Part 2 §6.2.3.4. The matrix follows the 5.X element directly,
         // without a byte alignment boundary.
         element = audio.lfe ? 4 : 3;
-    } else if (audio.dynamic_objects && !audio.lfe) {
-        // Part 2 §§6.2.3.2–3. The mode selects a coding element only.
-        // Table 60 includes the LFE in n_objects while audio_data_objs
-        // also reads it separately. Keep that combination out of scope.
-        switch (audio.object_count) {
-        case 1: element = 0; break;
-        case 2: element = 1; break;
-        case 3: element = 2; break;
-        case 5: element = 3; break;
+    } else if (audio.dynamic_objects) {
+        // Part 2 §§6.2.3.2–3 and table 60. n_objects_code selects the
+        // element's object count; an explicit LFE is coded in front of
+        // it and counted on top. The mode selects a coding element only.
+        std::optional<unsigned> mode;
+        switch (audio.object_count - audio.lfe) {
+        case 0: break;
+        case 1: mode = 0; break;
+        case 2: mode = 1; break;
+        case 3: mode = 2; break;
+        case 5: mode = 3; break;
         default: return {.error = "unsupported AC-4 direct object count"};
         }
+        if (!mode && !audio.lfe) return {.error = "unsupported AC-4 direct object count"};
+        return payload.objects(mode, audio.lfe, audio.object_count - audio.lfe);
     } else if (!element || (frame.bitstream_version != 1 &&
                             audio.substream_version != unsigned(frame.bitstream_version == 2))) {
         return {.error = "unsupported AC-4 ASF coding configuration"};

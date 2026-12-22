@@ -407,9 +407,35 @@ void boundaries() {
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 1 0 0001 0 11111 0"})
         reject(state, pack(fields), 1, true, 2048, true);
 }
+// Part 2 §§6.2.1.11, 6.2.8.4–5. A direct substream's explicit LFE is its
+// first object, a non-dynamic object_info_block: basic info only.
+void direct_lfe() {
+    const auto start = pack("1 1 00 1 0 001 00000000 "
+                            "0 0 0 0 010100 0 "                 // LFE, -6 dB, no render fields
+                            "0 1 000111 011111 00000 11 0");    // Object at x 7, y 31
+    OamdState state;
+    for (std::size_t end = 0; end < start.size(); ++end)
+        reject(state, std::span(start).first(end), 2, true);
+    const auto updates = state.decode(start, 2, true, 2048, true, true);
+    CHECK(updates.size() == 2 && updates[0].signal_index == 0 && updates[1].signal_index == 1);
+    CHECK(updates[0].active && std::abs(updates[0].gain - std::pow(10.0, -6.0 / 20)) < 1e-14);
+    CHECK(updates[0].priority == 1 && updates[0].x == 0 && updates[0].y == 0 && updates[0].z == 0);
+    CHECK(updates[1].gain == 1 && updates[1].x == 7.0 / 62 && updates[1].y == 0.5 && updates[1].z == 0);
+    // Read as two dynamic objects the same bits are a different layout.
+    OamdState dynamic;
+    try {
+        const auto other = dynamic.decode(start, 2, true, 2048, true);
+        CHECK(other[0].gain != updates[0].gain || other[1].x != updates[1].x);
+    } catch (std::string_view) {
+    }
+    // A dependent AU reuses both, each from its own history.
+    const auto next = state.decode(pack("1 1 00 1 0 001 00000000 0 1 0 0 1 1 0"), 2, false, 2048, false, true);
+    CHECK(next.size() == 2 && next[0].gain == updates[0].gain && next[1].x == updates[1].x);
+}
 } // namespace
 
 int main() try {
+    direct_lfe();
     motion();
     precision();
     precision_boundaries();

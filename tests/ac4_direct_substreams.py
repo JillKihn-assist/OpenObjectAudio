@@ -290,7 +290,7 @@ class DirectSubstreamsCli(unittest.TestCase):
     def test_out_of_scope_diagnostics(self):
         lanes = [(mono('a'), 1, True), (mono('b'), 1, True)]
         first = group_frame(0, lanes)
-        self.assertIn('LFE in a multi-substream object group',
+        self.assertIn('LFE outside the first object substream',
                       self.decode([group_frame(0, lanes, lfe=(1,))], reject=True))
         self.assertIn('output layout change',
                       self.decode([first, group_frame(1, lanes[:1] * 3, independent=False)], reject=True))
