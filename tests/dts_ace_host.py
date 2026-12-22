@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check C11 and Python hosts against known AU boundaries and the worker's coded PCM."""
+"""Check C, C++ and Python hosts against known AU boundaries, coded PCM and binaural ranges."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -137,7 +137,10 @@ def main():
     parser.add_argument('--androidx', type=Path, help='optional demuxed AndroidX DTS-UHD sample')
     parser.add_argument('--library', type=Path, help='libooa for Python host and AndroidX allocation checks')
     parser.add_argument('--python-dir', type=Path)
+    parser.add_argument('--seek-host', type=Path, help='C++ DTS seek host with scene binaural support')
     args = parser.parse_args()
+    if args.seek_host and not args.androidx:
+        parser.error('--seek-host requires --androidx')
     library = None
     if args.library:
         from python_wrapper_tests import preload_sanitizer
@@ -201,6 +204,9 @@ def main():
             raise ValueError('expected the demuxed AndroidX DTS-UHD sample')
         units = [data[r['offset']:r['offset'] + r['bytes']] for r in rows]
         check(args.host, args.tool, units, 10)
+        if args.seek_host:
+            lengths = ' '.join(str(len(unit)) for unit in units)
+            subprocess.run([args.seek_host, '--androidx', args.androidx], input=lengths, text=True, check=True)
         if library:
             trace_predictions(library, units, rows)
 

@@ -234,6 +234,7 @@ protected:
         input_.epoch = config.epoch;
         live_.reader = create(input_);
         if constexpr (!Hd) input_.uhd_adjustments = {}; // No borrowed span survives creation.
+        track_head_ = (config.required_flags & OOA_RENDER_CLONE_HEAD_POSES) != 0;
         config.required_flags |= OOA_SCENE_CLONEABLE;
         ooa_renderer* renderer{};
         check(api_.renderer_create(&config, &renderer));
@@ -261,6 +262,16 @@ public:
     // Counts describe delivered PCM. A physical AU enters the index
     // immediately, even while a Core group, mix or ACE lookahead is pending.
     struct PacketInfo { std::uint32_t sample_count, signal_count; };
+
+    // ABI 1.97. Set OOA_RENDER_CLONE_HEAD_POSES for binaural output and
+    // queue the trajectory on the decoded sample clock before the first AU.
+    // Every checkpoint must see the same interpolation endpoints.
+    void add_head_pose(const ooa_head_pose& pose) {
+        require_live();
+        if (!track_head_) throw std::logic_error("DTS head poses require OOA_RENDER_CLONE_HEAD_POSES");
+        if (!packets_.empty()) throw std::logic_error("DTS head poses must precede append");
+        check(api_.renderer_add_head_pose(live_.renderer.get(), &pose));
+    }
 
     // Prime a cloneable reader before its first indexed AU. As with
     // dts_preroll, the supplied byte and sample origins refer to the first
@@ -396,7 +407,7 @@ private:
     std::uint64_t interval_, frames_{};
     std::size_t limit_;
     std::uint32_t rate_, channels_{}, delay_{};
-    bool finished_{};
+    bool finished_{}, track_head_{};
     ooa_dts_info last_uhd_{};
     UhdRows last_rows_;
 

@@ -26,9 +26,25 @@ SURROUND = ["lfe", "centre", "surround_left", "surround_right", *STEREO]
 ORDER = "--dts-ace-order", ",".join(SURROUND)
 TEST_ORDER_514 = ["lfe", "centre", "top_rear_left", "top_rear_right",
                   "top_front_left", "top_front_right", *SURROUND[2:]]
+HINTS_514 = ",".join(role if i in (2, 5, 6) else "_" for i, role in enumerate(TEST_ORDER_514))
+BINAURAL_DELAY = 255
+
+
+def switching_pairs():
+    # Different spectral pulses in each group expose a stale snapshot.
+    return tuple(unit for order in ((0, 1, 2, 3), (1, 3, 2, 0), (3, 0, 1, 2))
+                 for unit in ace.pair_switches(order))
 
 
 class AceFileTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.caps = json.loads(subprocess.check_output([cli, "capabilities"]))
+
+    def require_binaural(self):
+        if not self.caps["features"]["scene_binaural"]:
+            self.skipTest("requires the scene binaural renderer")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -71,6 +87,11 @@ class AceFileTests(unittest.TestCase):
         wave = self.wav.read_bytes()
         self.assertEqual(struct.unpack_from("<HI", wave, wave.index(b"fmt ") + 10), (channels, rate))
         self.assertEqual((segment["channels"], segment["rate"]), (channels, rate))
+        if target == "binaural":
+            filters = (options[options.index("--binaural-filters") + 1]
+                       if "--binaural-filters" in options else "oar-ambient")
+            self.assertEqual((segment["binaural_filters"], segment["delay_samples"], segment["delay_compensated"]),
+                             (filters, BINAURAL_DELAY, True))
         pcm = wav_payload(self.wav)
         self.assertEqual(len(pcm), report[-1]["exported_samples"] * channels * 4)
         return pcm, report
@@ -87,15 +108,15 @@ class AceFileTests(unittest.TestCase):
         self.assertTrue(actual == expected, f"range PCM mismatch for {source.name}, cuts {cuts}")
         return requests
 
-    def check_snapshot_reads(self, units, requests):
-        # On an unedited speaker timeline a non-origin checkpoint already
+    def check_snapshot_reads(self, units, requests, delay=0):
+        # On an unedited timeline a non-origin checkpoint already
         # owns the AU at its PCM cursor. Replay starts with the next packet.
         self.assertGreater(requests[0]["checkpoint_frame"], 0)
         for row in requests:
             point = row["checkpoint_frame"]
             self.assertEqual(row["preroll_frames"], row["start"] - point)
             first = point // ace.N + 1 if point else 0
-            last = (row["start"] + row["count"] - 1) // ace.N
+            last = (row["start"] + row["count"] - 1 + delay) // ace.N
             # The final window uses drain instead of an extra input AU.
             self.assertEqual(row["bytes_read"], sum(map(len, units[first:last + 2])))
 
@@ -153,9 +174,7 @@ class AceFileTests(unittest.TestCase):
                 self.check_edited_movies(profile, rate)
 
     def test_edited_binaural_lookahead(self):
-        caps = json.loads(subprocess.check_output([cli, "capabilities"]))
-        if not caps["features"]["scene_binaural"]:
-            self.skipTest("requires the scene binaural renderer")
+        self.require_binaural()
         # The filter tail supplies the final edited samples after delay
         # compensation. ACE itself contributes one AU of lookahead only.
         for profile in (2, 3):
@@ -168,11 +187,9 @@ class AceFileTests(unittest.TestCase):
         edits = ((2021, 107), (4055, 3877)) if rate == 48000 else ((2021, 116), (4055, 4221))
         source = replace(track(units, 6, 2 * rate, profile=profile, rate=rate), edits=edits)
         self.raw.write_bytes(b"".join(units))
-        full, sequence = self.render(self.raw, rate=rate, target=target)
+        full, _ = self.render(self.raw, rate=rate, target=target)
         if target == "binaural":
-            segment, = (r for r in sequence if r["type"] == "segment")
-            self.assertEqual((segment["delay_samples"], segment["delay_compensated"]), (255, True))
-            self.assertTrue(all(any(p[-255:]) for p in wave_planes(self.wav)))
+            self.assertTrue(all(any(p[-BINAURAL_DELAY:]) for p in wave_planes(self.wav)))
         self.assertEqual(len(full), 4 * ace.N * 8)
         edited = clip(full, 1011, 1068, 2) + clip(full, 2028, 4096, 2)
         for fragmented in (False, True):
@@ -213,15 +230,67 @@ class AceFileTests(unittest.TestCase):
         self.check_ranges(self.raw, pcm, [(2047, 1), (1023, 2), (0, 1)], *hint, target="5.1")
 
     def test_prediction_history_after_checkpoint_compaction(self):
-        # Different spectral pulses in each group expose a stale snapshot.
-        units = tuple(unit for order in ((0, 1, 2, 3), (1, 3, 2, 0), (3, 0, 1, 2))
-                      for unit in ace.pair_switches(order))
+        units = switching_pairs()
         self.raw.write_bytes(b"".join(units))
         opts = "--dts-ace-order", ",".join(TEST_ORDER_514)
         pcm, _ = self.render(self.raw, *opts, target="5.1.4")
         cuts = [(11 * ace.N, ace.N), (4 * ace.N - 5, 17), (0, 1), (11 * ace.N, ace.N)]
         requests = self.check_ranges(self.raw, pcm, cuts, *opts, "--max-checkpoints", "4", target="5.1.4")
         self.check_snapshot_reads(units, requests)
+
+    def test_binaural_snapshot_reads_and_drain(self):
+        self.require_binaural()
+        units = switching_pairs()
+        self.raw.write_bytes(b"".join(units))
+        self.movie.write_bytes(mp4(track(units, 0x0180a03f, profile=3), fragmented=True, fragment_size=4)[0])
+        end = len(units) * ace.N
+        tail = end - BINAURAL_DELAY
+        # Adjacent samples need different numbers of packets from the AU 8
+        # checkpoint. The last two boundaries use decoder and renderer drain.
+        edge = 9 * ace.N - BINAURAL_DELAY
+        cuts = [(end - 1, 1), (edge - 1, 1), (edge, 1), (tail - ace.N - 1, 2),
+                (tail - 1, 2), (tail, BINAURAL_DELAY), (0, 1), (edge, 1)]
+        outputs = set()
+        for entry in self.caps["binaural_filters"]:
+            with self.subTest(filters=entry["name"]):
+                filters = "--binaural-filters", entry["name"]
+                pcm, report = self.render(self.raw, "--dts-ace-order", ",".join(TEST_ORDER_514),
+                                          *filters, target="binaural")
+                outputs.add(pcm)
+                self.assertEqual(len(pcm), end * 8)
+                drain, = (r for r in report if r["type"] == "tail")
+                self.assertEqual((drain["start_sample"], drain["samples"]), (end, BINAURAL_DELAY + entry["length"] - 1))
+                self.assertEqual(drain["written"], [dict(source_sample=tail, output_sample=tail, samples=BINAURAL_DELAY)])
+                requests = self.check_ranges(self.movie, pcm, cuts, "--dts-ace-order", HINTS_514,
+                                             "--max-checkpoints", "4", *filters, target="binaural")
+                self.check_snapshot_reads(units, requests, BINAURAL_DELAY)
+        self.assertEqual(len(outputs), len(self.caps["binaural_filters"]))
+
+    def test_single_au_binaural_edits(self):
+        self.require_binaural()
+        units = pair()[:1]
+        self.raw.write_bytes(units[0])
+        full, _ = self.render(self.raw, target="binaural")
+        # The first edit lies entirely in the filter drain. Then rewind
+        # one sample before it and repeat the last sample in isolation.
+        tail = ace.N - BINAURAL_DELAY
+        edits = ((tail, BINAURAL_DELAY), (tail - 1, 2), (ace.N - 1, 1))
+        expected = b"".join(clip(full, start, start + n, 2) for start, n in edits)
+        entry = replace(track(units, 6), edits=edits)
+        self.movie.write_bytes(mp4(entry, movie_clock=48000)[0])
+        pcm, _ = self.render(self.movie, target="binaural")
+        self.assertEqual(pcm, expected)
+        self.check_ranges(self.movie, pcm, [(BINAURAL_DELAY - 1, 4), (0, BINAURAL_DELAY)], target="binaural")
+
+    def test_binaural_rate_limit(self):
+        self.require_binaural()
+        units = pair(rate=44100)
+        self.raw.write_bytes(b"".join(units))
+        data, offsets = mp4(track(units, 6, profile=3, rate=44100), fragmented=True)
+        self.movie.write_bytes(data)
+        for path, positions in ((self.raw, [0, len(units[0])]), (self.movie, offsets[0])):
+            self.inspect(path, units, positions, rate=44100)
+            self.reject_render(path, target="binaural")
 
     def test_rem_row_order_and_source_order(self):
         units = ace.rem_frames()[:2]
@@ -402,11 +471,10 @@ class AceFileTests(unittest.TestCase):
             self.inspect(path, units, positions[1], "--stream", "1", binding="partial", roles=partial)
             movies.append((path, entry.edits))
 
-        caps = json.loads(subprocess.check_output([cli, "capabilities"]))
         targets = {"5.1.4": 10}
-        if caps["scene_adapt_bed"]:
+        if self.caps["scene_adapt_bed"]:
             targets.update({"2.0": 2, "5.1": 6, "7.1": 8})
-        if caps["features"]["scene_binaural"]:
+        if self.caps["features"]["scene_binaural"]:
             targets["binaural"] = 2
         for prediction in ("uniform11", "unary21"):
             _, coded = ace.decode(streams, data, prediction=prediction)
@@ -422,8 +490,7 @@ class AceFileTests(unittest.TestCase):
                     for path, windows in movies:
                         # Use just three singly identified pairs against
                         # the fully specified raw-stream reference.
-                        hints = ",".join(role if i in (2, 5, 6) else "_" for i, role in enumerate(TEST_ORDER_514))
-                        options = ["--dts-ace-order", hints, *opts[2:], "--stream", "1"]
+                        options = ["--dts-ace-order", HINTS_514, *opts[2:], "--stream", "1"]
                         pcm, _ = self.render(path, *options, target=target)
                         expected = (b"".join(clip(full, s, s + n, channels) for s, n in windows)
                                     if windows else full)
@@ -437,8 +504,8 @@ class AceFileTests(unittest.TestCase):
                         cuts = [(end, count - end), (a, b - a), (0, a), (b, end - b), (a, 61)]
                         requests = self.check_ranges(path, pcm, cuts, *options, "--max-checkpoints", "8",
                                                      target=target)
-                        if not windows and target == "5.1.4":
-                            self.check_snapshot_reads(units, requests)
+                        if not windows:
+                            self.check_snapshot_reads(units, requests, BINAURAL_DELAY if target == "binaural" else 0)
 
 
 if __name__ == "__main__":

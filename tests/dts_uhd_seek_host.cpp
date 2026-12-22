@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -14,6 +15,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -48,13 +50,112 @@ void check_direct_pcm(Audio pcm, Motion motion, unsigned packet) {
     }
 }
 
-void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config, Motion motion = Motion::smooth) {
+#if OOA_ABI_MINOR >= 97
+void queue_turns(auto& index, std::int64_t origin) {
+    for (int i = 0; i <= 32; ++i) {
+        const auto angle = std::sin(i * 0.23) * 0.7;
+        index.add_head_pose({sizeof(ooa_head_pose), 0, origin + 203 * i, std::cos(angle), 0., 0., std::sin(angle)});
+    }
+}
+
+// Optional AndroidX stream. The Python driver checks the sample digest and
+// supplies the AU lengths. The surround and height pairs use a test order.
+void androidx_ranges(const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
+    std::vector<std::size_t> lengths;
+    for (std::size_t n; std::cin >> n;) lengths.push_back(n);
+    require(lengths.size() == 234);
+    ooa_render_config config{};
+    config.struct_size = sizeof(config);
+    config.sample_rate = 48000;
+    config.profile = OOA_SCENE_PROFILE;
+    config.layout = OOA_BINAURAL;
+    config.required_flags = OOA_RENDER_CLONE_HEAD_POSES;
+    config.binaural_block_samples = 441;
+    ooa_dts_config input{};
+    input.struct_size = sizeof(input);
+    input.presentation = OOA_DTS_NATIVE_ACE_V1;
+    input.input_mode = OOA_ACCESS_UNIT;
+    input.start_sample = -997;
+    input.ace = {0, 10, {OOA_LFE, OOA_CENTRE, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT,
+                         OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT,
+                         OOA_FRONT_LEFT, OOA_FRONT_RIGHT}};
+    for (const auto* filter : {"oar-direct", "oar-ambient", "oar-reverberant"}) {
+        config.binaural_filters = filter;
+        for (auto mode : {OOA_DTS_ACE_UNIFORM11, OOA_DTS_ACE_UNARY21}) {
+            input.ace.prediction = mode;
+            ooa::DtsUhdSeekIndex index(config, input, 2048, 17);
+            // 120 Hz yaw and pitch, with an endpoint beyond the final AU.
+            for (int t = 0; t <= 240000; t += 400) {
+                const double z = 1.18 * std::sin(t * .00011), x = .36 * std::sin(t * .00021);
+                index.add_head_pose({sizeof(ooa_head_pose), 0, t + input.start_sample,
+                                     std::cos(z) * std::cos(x), std::cos(z) * std::sin(x),
+                                     std::sin(z) * std::sin(x), std::sin(z) * std::cos(x)});
+            }
+            std::vector<float> pcm;
+            const auto collect = [&](const ooa_render_result& r, Audio block, unsigned, unsigned) {
+                require(r.start_sample == input.start_sample + static_cast<std::int64_t>(pcm.size() / 2));
+                pcm.insert(pcm.end(), block.begin(), block.end());
+            };
+            std::size_t byte = 0;
+            for (const auto n : lengths) {
+                require(n <= data.size() - byte);
+                index.append(byte, Bytes(data).subspan(byte, n), collect);
+                byte += n;
+            }
+            index.finish(collect);
+            require(byte == data.size() && index.delay_samples() == 440 && index.frames() == lengths.size() * 1024);
+            require(index.checkpoints() > 1 && index.checkpoints() <= 17);
+            require(std::ranges::any_of(pcm, [](float v) { return std::abs(v) > .001f; }));
+            const auto load = [&](std::uint64_t at, std::span<std::uint8_t> dst) {
+                require(at <= data.size() && dst.size() <= data.size() - at);
+                std::copy_n(data.data() + at, dst.size(), dst.begin());
+            };
+            std::uint64_t epoch = 0;
+            const auto compare = [&](std::uint64_t start, std::uint64_t count) {
+                auto cursor = start + index.delay_samples();
+                ++epoch;
+                index.read(start, count, epoch, load, [&](const ooa_render_result& r, Audio block,
+                                                         unsigned first, unsigned take) {
+                    require(r.epoch == epoch && r.start_sample + first ==
+                            input.start_sample + static_cast<std::int64_t>(cursor));
+                    const auto part = block.subspan(2 * first, 2 * take);
+                    require(2 * cursor + part.size() <= pcm.size());
+                    require(std::memcmp(pcm.data() + 2 * cursor, part.data(), part.size_bytes()) == 0);
+                    cursor += take;
+                });
+                require(cursor == start + index.delay_samples() + count);
+            };
+            compare(index.frames() - 1, 1);
+            // Coprime stride visits every AU once in nonsequential order.
+            for (unsigned i = 0; i < lengths.size(); ++i) compare(i * 137 % lengths.size() * 1024, 1024);
+            compare(185 * 1024 - 32, 2516);
+            compare(0, index.frames());
+            std::cout << filter << " prediction=" << mode << " checkpoints=" << index.checkpoints()
+                      << " ranges=" << epoch << " bit-exact\n";
+        }
+    }
+}
+#endif
+
+std::vector<float> exercise(const std::array<Bytes, 2>& pair, ooa_render_config config, Motion motion = Motion::smooth) {
     const auto samples = motion == Motion::smooth ? tick : motion == Motion::surrounds ? 4 * tick : 32 * tick;
     const bool ears = config.layout == OOA_BINAURAL;
     const unsigned channels = ears ? 2 : 6;
     const unsigned delay = ears ? config.binaural_block_samples - 1 : config.decorrelation ? 255 : 0;
     constexpr std::size_t budget = 3;
     ooa::DtsUhdSeekIndex index(config, samples, budget);
+#if OOA_ABI_MINOR >= 97
+    const bool tracking = (config.required_flags & OOA_RENDER_CLONE_HEAD_POSES) != 0;
+    if (tracking) queue_turns(index, 0);
+    else if (ears) {
+        try {
+            queue_turns(index, 0);
+            require(false);
+        } catch (const std::logic_error&) {}
+    }
+#endif
     require(index.channels() == channels && index.sample_rate() == config.sample_rate);
     require(index.speakers().size() == (ears ? 0 : channels));
     if (!ears) require(index.speakers().front().role == OOA_FRONT_LEFT);
@@ -113,6 +214,15 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config, Motion
         require(index.checkpoints() <= budget && sequential.size() == supplied * samples * channels);
         if (supplied != 2) continue;
         require(index.checkpoint_frame(samples) == samples);
+#if OOA_ABI_MINOR >= 97
+        if (tracking) {
+            // Late edits would invalidate snapshots taken before this AU.
+            try {
+                queue_turns(index, 10000);
+                require(false);
+            } catch (const std::logic_error&) {}
+        }
+#endif
         if (motion == Motion::crossing) {
             replay(4 * tick - 1, 3); // Motion update inside the long AU.
             replay(samples / 2 - 1, 3); // Cross the 8,192-sample midpoint.
@@ -136,13 +246,13 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config, Motion
         replay(samples, 1);
         replay(samples - delay - 1, 3);
     }
-    const auto prefix = index.frames();
+    const auto before_finish = index.frames();
     index.finish(collect);
     require(index.frames() == supplied * samples && index.checkpoints() <= budget);
     require(std::ranges::any_of(sequential, [](float x) { return std::abs(x) > 1e-5f; }));
     if (delay) {
         require(sequential.size() > (index.frames() + delay) * channels);
-        replay(prefix - 1, delay + 1);
+        replay(before_finish - 1, delay + 1);
     }
     replay(index.frames() - 1, 1);
     replay(0, index.frames());
@@ -157,6 +267,7 @@ void exercise(const std::array<Bytes, 2>& pair, ooa_render_config config, Motion
         require(objects[0].object_id == (reversed ? 11u : 7u) && objects[1].object_id == (reversed ? 7u : 11u));
     }
 #endif
+    return sequential;
 }
 
 void quad_rates(const std::filesystem::path& dir, ooa_render_config config) {
@@ -331,6 +442,7 @@ void check_ace_seek(ooa_render_config config, unsigned origin) {
     constexpr unsigned samples = 1024;
     if (config.layout != OOA_BINAURAL) config.layout = OOA_STEREO;
     config.decorrelation = 0;
+    const unsigned delay = config.layout == OOA_BINAURAL ? config.binaural_block_samples - 1 : 0;
     ooa_dts_config input{};
     input.struct_size = sizeof(input);
     input.presentation = OOA_DTS_NATIVE_ACE_V1;
@@ -338,6 +450,9 @@ void check_ace_seek(ooa_render_config config, unsigned origin) {
     input.start_sample = -31;
     input.source_byte_offset = UINT64_C(0x300000033);
     ooa::DtsUhdSeekIndex index(config, input, samples, 3);
+#if OOA_ABI_MINOR >= 97
+    if (config.required_flags & OOA_RENDER_CLONE_HEAD_POSES) queue_turns(index, input.start_sample);
+#endif
 
     std::vector<float> sequential;
     auto byte = input.source_byte_offset;
@@ -351,6 +466,7 @@ void check_ace_seek(ooa_render_config config, unsigned origin) {
     };
     const auto collect = [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned count) {
         require(r.epoch == config.epoch && first == 0 && count == r.output_frames && pcm.size() == 2 * count);
+        require(r.delay_samples == delay);
         require(r.start_sample == input.start_sample + static_cast<std::int64_t>(sequential.size() / 2));
         if (!r.filter_tail) {
             const auto& rows = index.last_uhd_info().uhd_static_metadata;
@@ -377,6 +493,7 @@ void check_ace_seek(ooa_render_config config, unsigned origin) {
             bytes += dst.size();
         }, [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned take) {
             require(r.epoch == epoch && r.start_sample + first == input.start_sample + cursor);
+            require(r.delay_samples == delay && bool(r.filter_tail) == (cursor >= index.decoded_frames()));
             const auto slice = pcm.subspan(2 * first, 2 * take);
             require(std::ranges::equal(slice, Audio(sequential).subspan(2 * cursor, 2 * take)));
             cursor += take;
@@ -390,6 +507,7 @@ void check_ace_seek(ooa_render_config config, unsigned origin) {
     for (unsigned i = origin; i < packets.size(); ++i) {
         const auto out = index.append(offset(i), packets[i], collect, verify);
         require(next == i && index.decoded_frames() == (i - origin) * samples && index.checkpoints() <= 3);
+        require(index.frames() == index.decoded_frames() - std::min<std::uint64_t>(delay, index.decoded_frames()));
         if (i == origin) {
             require(!out.sample_count && !out.signal_count && !index.last_uhd_info().access_unit_bytes);
         } else {
@@ -400,9 +518,18 @@ void check_ace_seek(ooa_render_config config, unsigned origin) {
             replay(2 * samples - 3, 9); // Cross a sync boundary while indexing.
         }
     }
+    const auto before_finish = index.frames();
     index.finish(collect, verify);
     require(next == packets.size() && index.frames() == (packets.size() - origin) * samples);
     require(index.last_uhd_info().access_unit_bytes == sizeof(audible));
+    require(index.delay_samples() == delay);
+    if (delay) {
+        require(sequential.size() >= (index.frames() + delay) * 2);
+        const auto audible_pcm = Audio(sequential).subspan(2 * delay, 2 * index.frames());
+        require(std::ranges::any_of(audible_pcm, [](float v) { return v != 0; }));
+        if (before_finish) replay(static_cast<unsigned>(before_finish) - 1, 2);
+        if (index.frames() > delay) replay(static_cast<unsigned>(index.frames()) - delay - 1, 2);
+    }
     replay(static_cast<unsigned>(index.frames()) - 1, 1);
     replay(0, static_cast<unsigned>(index.frames()));
 
@@ -460,6 +587,9 @@ void exercise_hd(const std::filesystem::path& dir, ooa_render_config config) {
     input.start_sample = -731;
     input.source_byte_offset = UINT64_C(0x200000055);
     ooa::DtsHdSeekIndex index(config, input, tick, units.size());
+#if OOA_ABI_MINOR >= 97
+    if (config.required_flags & OOA_RENDER_CLONE_HEAD_POSES) queue_turns(index, input.start_sample);
+#endif
     const auto channels = index.channels();
     std::vector<float> reference;
     const auto collect = [&](const ooa_render_result& r, Audio pcm, unsigned first, unsigned count) {
@@ -504,6 +634,12 @@ void exercise_hd(const std::filesystem::path& dir, ooa_render_config config) {
 } // namespace
 
 int main(int argc, char** argv) try {
+#if OOA_ABI_MINOR >= 97
+    if (argc == 3 && std::string_view(argv[1]) == "--androidx") {
+        androidx_ranges(argv[2]);
+        return 0;
+    }
+#endif
     require(argc == 2);
     std::ifstream file(std::filesystem::path(argv[1]) / "smooth.dtsuhd", std::ios::binary);
     const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
@@ -565,9 +701,26 @@ int main(int argc, char** argv) try {
         config.decorrelation = 0;
         config.binaural_block_samples = 192; // A checkpoint splits a filter block.
         config.binaural_filters = "oar-direct";
-        exercise(pair, config);
+        [[maybe_unused]] const auto fixed = exercise(pair, config);
+#if OOA_ABI_MINOR >= 97
+        if (api.abi_minor >= 97 && supports(OOA_CAP_SCENE_BINAURAL, OOA_RENDER_CLONE_HEAD_POSES)) {
+            auto tracked = config;
+            tracked.required_flags = OOA_RENDER_CLONE_HEAD_POSES;
+            const auto moving = exercise(pair, tracked);
+            require(moving.size() == fixed.size() && moving != fixed);
+            if (ace) check_ace_seek(tracked, 1);
+            if (hd) exercise_hd(argv[1], tracked);
+        }
+#endif
 #if OOA_ABI_MINOR >= 80
-        if (ace) check_ace_seek(config, 0);
+        if (ace) {
+            for (unsigned origin : {0u, 1u, 5u}) check_ace_seek(config, origin);
+            // A single regular AU, shorter than the renderer delay, is
+            // delivered by decoder finish and heard only during filter drain.
+            auto long_block = config;
+            long_block.binaural_block_samples = 2048;
+            check_ace_seek(long_block, 5);
+        }
 #endif
         if (hd) exercise_hd(argv[1], config);
     }
