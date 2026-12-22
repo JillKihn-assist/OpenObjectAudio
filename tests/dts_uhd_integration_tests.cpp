@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_uhd_scene.hpp>
+#include <ooa/transport.h>
 #ifdef OOA_TEST_EAR_RENDERER
 #include <ooa/renderer.hpp>
 #endif
@@ -231,11 +232,80 @@ void waiting_contract() {
     reject("missing_dts_uhd_xll_header");
 }
 
+// A restart must discard both the partial carrier period and XLL audio
+// prefetched on the previous timeline. Decode at the receiver's clock,
+// retaining the original sync AU as the host's absolute sample origin.
+void receive_scene(const std::vector<fixture::Bytes>& packets, unsigned rate, unsigned multiplier, bool fefe) {
+    ooa_transport_api_v1 api{};
+    CHECK(ooa_transport_get_api(1, 6, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    ooa_transport* sender{};
+    ooa_transport_receiver* receiver{};
+    const auto create = fefe ? api.create_dts_uhd_fefe : api.create_dts_uhd;
+    CHECK(create(8, 4, 2, &sender) == OOA_TRANSPORT_OK);
+    CHECK(api.create_dts_receiver(&receiver) == OOA_TRANSPORT_OK);
+    std::vector<std::uint8_t> wire;
+    for (const auto& packet : packets) {
+        ooa_transport_sequence seq{};
+        CHECK(api.push_sequence(sender, packet.data(), static_cast<uint32_t>(packet.size()), &seq) == OOA_TRANSPORT_OK);
+        for (unsigned i = 0; i < seq.burst_count; ++i) {
+            const auto& b = seq.bursts[i];
+            wire.insert(wire.end(), b.bytes, b.bytes + b.byte_count);
+        }
+    }
+    api.destroy(sender);
+
+    const unsigned step = 512 * multiplier;
+    constexpr unsigned bytes = 4 * 512 * 8 * 2;
+    const unsigned audible[]{3, 4, 5, 6};
+    ooa_transport_access_unit au{};
+    for (unsigned first : {0u, 2u, 4u, 6u}) {
+        // Interrupt acquisition with a pending pause, one fragment
+        // of the next AU and part of the following preamble.
+        constexpr std::uint8_t pause[48]{0x72, 0xf8, 0x1f, 0x4e, 3, 0, 32, 0, 0x50, 4};
+        CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+        CHECK(api.receive_dts(receiver, wire.data(), bytes, &au) == OOA_TRANSPORT_OK);
+        CHECK(api.receive_dts(receiver, pause, sizeof(pause), &au) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts(receiver, wire.data() + bytes, bytes / 4 + 5, &au) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+
+        DtsUhdDirectoryProbe probe;
+        DtsUhdSceneDecoder decoder;
+        auto pos = first;
+        auto tail = std::span(wire).subspan(first * bytes);
+        while (!tail.empty()) {
+            const auto offer = std::min<std::size_t>(tail.size(), 1021);
+            const auto status = api.receive_dts(receiver, tail.data(), static_cast<uint32_t>(offer), &au);
+            CHECK(au.consumed_bytes && au.consumed_bytes <= offer);
+            tail = tail.subspan(au.consumed_bytes);
+            if (status == OOA_TRANSPORT_NEED_INPUT) continue;
+            CHECK(status == OOA_TRANSPORT_OK && pos < packets.size());
+            CHECK(!au.pause_carrier_frames && !au.first_gap_samples);
+            const auto offset = first * step + au.first_carrier_frame * rate / au.carrier_rate_hz;
+            CHECK(offset == pos * step && au.carrier_frames * rate == au.carrier_rate_hz * step);
+            const auto parsed = probe.probe_frame({au.bytes, au.byte_count}, true);
+            CHECK(parsed.status == DtsProbeStatus::frame_ready && parsed.consumed_bytes == au.byte_count);
+            const auto decoded = decoder.decode(parsed.frame, epoch, start + static_cast<std::int64_t>(offset));
+            CHECK(decoded && parsed.frame.pbr);
+            if (pos < audible[first / 2]) {
+                CHECK(parsed.frame.pbr->muted && decoded.frame->data().planes.empty());
+            } else {
+                CHECK(!parsed.frame.pbr->muted);
+                check_sources(*decoded.frame, pos * step, step, Route::surround, rate, multiplier);
+            }
+            ++pos;
+        }
+        CHECK(pos == packets.size());
+        CHECK(api.receive_dts(receiver, nullptr, 0, &au) == OOA_TRANSPORT_END);
+    }
+    api.destroy_receiver(receiver);
+}
+
 void buffered_scene(fixture::Rate codes, unsigned rate, unsigned multiplier) {
     // The marker arrives in AU 1 and delays playback for two AUs. The
     // current AU's metadata continues to predict through all three waits.
     const auto packets = fixture::pbr::units(codes);
     CHECK(packets.size() == 8);
+    for (bool fefe : {false, true}) receive_scene(packets, rate, multiplier, fefe);
     const unsigned step = 512 * multiplier;
     DtsUhdDirectoryProbe probe;
     DtsUhdSceneDecoder decoder;

@@ -115,6 +115,85 @@ def dtshd_packets(tool, ffprobe, path, title):
     return base, packets, directory
 
 
+def check_received(tool, root, wire, rate, lanes, base, packets, mapping='hd', bursts=1, factor=0,
+                   pause_frames=0, gap_hint=0):
+    """Compare the production receiver with demuxed packet clocks and hashes."""
+    dest = root / 'received.dts'
+    output = subprocess.check_output([tool, 'unpack', 'dts-iv', '-', dest], input=wire)
+    data = dest.read_bytes()
+    dest.unlink()
+    rows = [json.loads(line) for line in output.splitlines()]
+    # In single-AU captures the pause follows the last programme frame.
+    if pause_frames and len(packets) == 1:
+        if not rows or rows.pop() != dict(type='trailing_pause', pause_carrier_frames=pause_frames,
+                                          first_gap_samples=gap_hint):
+            raise AssertionError('missing or inaccurate trailing pause')
+    if len(rows) != len(packets):
+        raise AssertionError('receiver packet count mismatch')
+    pos = 0
+    for i, (row, packet) in enumerate(zip(rows, packets)):
+        size = int(packet['size'])
+        frames = base * packet['duration'] * rate
+        delay = frames + frames / factor if factor else 0
+        digest = 'SHA256:' + sha256(data[pos:pos + size]).hexdigest()
+        first = base * packet['pts'] * rate + (pause_frames if i else 0)
+        expected = dict(au=i, byte_offset=first * lanes * 2, byte_count=size, mapping=mapping,
+                        carrier_rate_hz=rate, carrier_channels=lanes, carrier_frames=frames,
+                        pause_carrier_frames=pause_frames if i == 1 else 0, first_gap_samples=gap_hint if i == 1 else 0,
+                        first_carrier_frame=first, bursts_per_au=bursts,
+                        delay_factor=factor, nominal_delay_frames=delay)
+        if any(row[k] != v for k, v in expected.items()) or digest != packet['data_hash']:
+            raise AssertionError(f'received AU {i} differs from FFprobe: {row}, {packet}')
+        pos += size
+    duration = sum(p['duration'] for p in packets) * base
+    if pos != len(data) or (duration * rate + pause_frames) * lanes * 2 != len(wire):
+        raise AssertionError('unaccounted carrier or payload bytes')
+    return len(data)
+
+
+def receiver_clocks(args, root):
+    # FFprobe reads the MP4 clock. The multi-burst sender is a local
+    # Python reference, independent of the C++ packetizer.
+    from transport_uhd_receiver import reference
+    from verify_dts_transport import LBR_CARRIERS, cases, movie, mp4, packets, pcm_track
+
+    pause = None
+    if args.kodi_refs:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / 'dts_transport'))
+        from mbcontrol_clock import build_pause, kodi_gaps
+        pause = build_pause(argparse.Namespace(kodi=args.kodi_refs, cxx=args.cxx), root)
+    totals = defaultdict(Counter)
+    for name, track, clock, modes in cases(root):
+        uhd = track.fourcc in (b'dtsx', b'dtsy')
+        fragmented = name in ('ace', '192000-pbr', 'xll-switch', 'lbr-6144', 'lbr-6144-51')
+        container = root / f'{name}.mp4'
+        container.write_bytes((mp4 if uhd else movie)(pcm_track(), track, fragmented=fragmented, fragment_size=2)[0])
+        base, records = packets(args.ffprobe, container)
+        for lanes, count, delay in modes:
+            for mapping in (('raw', 'fefe') if uhd else ('hd',)):
+                if uhd:
+                    period = int(base * records[0]['duration'] * clock * 4 * lanes * 2 / count)
+                    wire, _ = reference(track.samples, period, count, delay, mapping == 'fefe')
+                else:
+                    wire = worker(args.tool, 'dts-hd' if lanes == 8 else 'dts-hd-2ch', b''.join(track.samples))
+                    if name in LBR_CARRIERS and sha256(wire).hexdigest() != LBR_CARRIERS[name]:
+                        raise AssertionError(f'{name}: carrier differs from the pinned FFmpeg proposal')
+                size = check_received(args.tool, root, wire, clock * 4, lanes, base, records, mapping, count, delay)
+                totals[track.fourcc.decode() + '-' + mapping].update(
+                    cases=1, aus=len(records), bursts=count * len(records), carrier_bytes=len(wire), coded_bytes=size)
+                if pause:
+                    gap, paired, report = kodi_gaps(pause, lanes, clock * 4, track.rate)
+                    at = int(base * records[0]['duration'] * clock * 4 * lanes * 2)
+                    for train, key in ((gap, 'declared'), (paired, 'paired_declared')):
+                        if not train:
+                            continue
+                        capture = wire[:at] + train + wire[at:]
+                        check_received(args.tool, root, capture, clock * 4, lanes, base, records, mapping, count,
+                                       delay, len(train) // (lanes * 2), report[key])
+                        totals['kodi-' + key].update(cases=1, aus=len(records), pause_bytes=len(train))
+    print(json.dumps(totals, indent=2))
+
+
 def dtshd_corpus(args, ff, root):
     from dts_corpus import unpack
     from verify_dts_transport import kodi_reference, receive
@@ -188,6 +267,8 @@ def dtshd_corpus(args, ff, root):
                                                      '-c:a', 'copy', *options, '-f', 'spdif', 'pipe:1'])
                 exact(f'{path.name} {fmt}', wire, reference, expected['bytes'])
                 stats['ffmpeg_bytes' if core else 'ffmpeg_exss_bytes'] += len(wire)
+                if type_iv:
+                    stats['received_bytes'] += check_received(args.tool, root, reference, rate, lanes, base, packets)
     print(json.dumps(totals, indent=2))
 
 
@@ -224,13 +305,16 @@ if __name__ == '__main__':
     parser.add_argument('fixture', type=Path, help='ooa_dts_host_fixture executable')
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--dtshd-corpus', type=Path, help='optional directory of 19 wrapped dcadec samples')
-    parser.add_argument('--ffprobe', default='ffprobe', help='read packet clocks and hashes from .dtshd files')
+    parser.add_argument('--ffprobe', default='ffprobe', help='read packet clocks and hashes from DTS-HD or MP4 files')
+    parser.add_argument('--receiver-clocks', action='store_true', help='verify Type IV reception against MP4 clocks')
     parser.add_argument('--kodi-refs', type=Path, help='directory of five pinned Kodi 21.3 source files')
     parser.add_argument('--cxx', default='c++', help='C++20 compiler for the optional Kodi adapter')
     parser.add_argument('--exss-ffmpeg', type=Path, help='FFmpeg proposal 24424 with dtshd demuxing for standalone XLL')
     args = parser.parse_args()
-    if (args.kodi_refs or args.exss_ffmpeg) and not args.dtshd_corpus:
-        parser.error('--kodi-refs and --exss-ffmpeg require --dtshd-corpus')
+    if args.kodi_refs and not (args.dtshd_corpus or args.receiver_clocks):
+        parser.error('--kodi-refs requires --dtshd-corpus or --receiver-clocks')
+    if args.exss_ffmpeg and not args.dtshd_corpus:
+        parser.error('--exss-ffmpeg requires --dtshd-corpus')
     args.tool = args.tool.resolve()
     ffmpeg = [args.ffmpeg, '-nostdin', '-v', 'error', '-xerror']
     print(subprocess.check_output([args.ffmpeg, '-version'], text=True).splitlines()[0])
@@ -239,5 +323,7 @@ if __name__ == '__main__':
         round_trips(args.tool, ffmpeg, Path(tmp))
         variable_type_iv(args.tool, ffmpeg, Path(tmp))
         mat_tails(args.tool, ffmpeg)
+        if args.receiver_clocks:
+            receiver_clocks(args, Path(tmp))
         if args.dtshd_corpus:
             dtshd_corpus(args, ffmpeg, Path(tmp))
