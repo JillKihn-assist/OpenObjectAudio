@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 5u
+#define OOA_TRANSPORT_ABI_MINOR 6u
 
 typedef int32_t ooa_transport_status;
 enum {
@@ -103,6 +103,32 @@ typedef struct {
     uint16_t carrier_channels, carrier_frames, pc, pd;
 } ooa_transport_period;
 
+/* ABI 1.6. Serial worker-thread receiver for little-endian IEC 61937
+   DTS Type IV periods. Both multi-burst mappings are experimental. */
+typedef struct ooa_transport_receiver ooa_transport_receiver;
+enum {
+    OOA_TRANSPORT_DTS_IV_HD = 0,
+    OOA_TRANSPORT_DTS_IV_RAW = 1,
+    OOA_TRANSPORT_DTS_IV_FEFE = 2
+};
+
+/* One complete compressed AU. Pointers are borrowed until the next
+   receive, reset or destroy. byte_offset locates this AU's first Pa.
+   The carrier clock starts at zero. carrier_frames covers all bursts of
+   this AU. Only profile 1 reports delay_factor and nominal_delay_frames
+   (AU duration plus decoder latency). These are zero for profile 0.
+   pause_carrier_frames measures consecutive three-frame pause periods
+   before this AU. first_gap_samples is the first pause's PCM hint.
+   The first END also reports any trailing pause in these fields. */
+typedef struct {
+    const uint8_t* bytes;
+    const char* error;
+    uint64_t byte_offset, first_carrier_frame, pause_carrier_frames;
+    uint32_t first_gap_samples, consumed_bytes, byte_count;
+    uint32_t carrier_rate_hz, carrier_channels, carrier_frames;
+    uint32_t bursts_per_au, delay_factor, nominal_delay_frames, mapping;
+} ooa_transport_access_unit;
+
 /* Serial worker-thread API. Packing can allocate. No devices are opened.
    push borrows exactly one complete AU for this call. OK consumes it even
    when burst_count is zero. finish flushes in one call and is idempotent
@@ -162,6 +188,21 @@ typedef struct {
        consuming any bytes. No allocation or lock. Returns NEED_INPUT or
        END for an empty queue. Reset and destruction require quiescence. */
     ooa_transport_status(OOA_TRANSPORT_CALL* peek_output)(ooa_transport*, ooa_transport_period* out);
+
+    /* ABI 1.6. Start at a complete sequence with decoder synchronization.
+       Feed arbitrary byte chunks. OK returns one AU and consumes only the
+       prefix reported in consumed_bytes. Resubmit the suffix. NEED_INPUT
+       consumes the entire chunk. A zero byte count signals EOF and returns
+       END (repeatable) or REJECTED. On REJECTED, byte_offset locates the
+       bad period or sequence, or EOF for unfinished XLL acquisition.
+       error names the failure. Reset clears the clock and framing history
+       before reuse or after stream failure.
+       Receiver calls can allocate and belong on a worker thread. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* create_dts_receiver)(ooa_transport_receiver** out);
+    ooa_transport_status(OOA_TRANSPORT_CALL* receive_dts)(ooa_transport_receiver*, const uint8_t* data,
+        uint32_t byte_count, ooa_transport_access_unit* out);
+    ooa_transport_status(OOA_TRANSPORT_CALL* reset_receiver)(ooa_transport_receiver*);
+    void(OOA_TRANSPORT_CALL* destroy_receiver)(ooa_transport_receiver*);
 } ooa_transport_api_v1;
 
 /* Returns the largest complete table fitting table_size (at least the

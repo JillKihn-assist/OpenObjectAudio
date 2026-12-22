@@ -47,6 +47,8 @@
 #include <algorithm>
 #include <bit>
 #include <bitset>
+#include <cerrno>
+#include <csignal>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -61,6 +63,13 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 using namespace ooa;
@@ -1257,6 +1266,93 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
     summary << "}\n";
 }
 
+const char* dts_iv_mapping(std::uint32_t mapping) {
+    switch (mapping) {
+    case OOA_TRANSPORT_DTS_IV_HD: return "hd";
+    case OOA_TRANSPORT_DTS_IV_RAW: return "raw";
+    case OOA_TRANSPORT_DTS_IV_FEFE: return "fefe";
+    default: throw std::runtime_error("unknown DTS type IV mapping");
+    }
+}
+
+void unpack_dts_iv(const char* path, std::FILE* output) {
+#ifdef SIGPIPE
+    // A closed report pipe must unwind through the output-file cleanup.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    ooa_transport_api_v1 api{};
+    if (ooa_transport_get_api(1, 6, sizeof(api), &api) != OOA_TRANSPORT_OK)
+        throw std::runtime_error("DTS type IV input requires transport ABI 1.6");
+    ooa_transport_receiver* handle{};
+    if (api.create_dts_receiver(&handle) != OOA_TRANSPORT_OK)
+        throw std::runtime_error("could not open the DTS receiver");
+    const std::unique_ptr<ooa_transport_receiver, decltype(api.destroy_receiver)> owner(handle, api.destroy_receiver);
+
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(nullptr, std::fclose);
+    if (std::string_view(path) != "-") {
+        file.reset(std::fopen(path, "rb"));
+        if (!file) throw std::runtime_error("cannot open input");
+    }
+    // Read available pipe data without waiting for a full block or EOF.
+    std::uint8_t buffer[32768];
+#ifdef _WIN32
+    const int fd = _fileno(file ? file.get() : stdin);
+    if (!file && _setmode(fd, _O_BINARY) == -1) throw std::runtime_error("cannot set stdin to binary mode");
+    const auto read_chunk = [&] { return _read(fd, buffer, sizeof(buffer)); };
+#else
+    const int fd = fileno(file ? file.get() : stdin);
+    const auto read_chunk = [&] { return ::read(fd, buffer, sizeof(buffer)); };
+#endif
+    std::uint64_t index{}, offset{};
+    Bytes pending;
+    for (;;) {
+        if (pending.empty()) {
+            const auto got = read_chunk();
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                fail(offset, "read failed");
+            }
+            pending = Bytes(buffer, static_cast<std::size_t>(got));
+        }
+        ooa_transport_access_unit unit{};
+        const auto status = api.receive_dts(handle, pending.empty() ? nullptr : pending.data(),
+                                            static_cast<std::uint32_t>(pending.size()), &unit);
+        if (status == OOA_TRANSPORT_END) {
+            if (unit.pause_carrier_frames)
+                std::cout << R"({"type":"trailing_pause","pause_carrier_frames":)" << unit.pause_carrier_frames
+                          << R"(,"first_gap_samples":)" << unit.first_gap_samples << '}' << std::endl;
+            if (!std::cout) throw std::runtime_error("cannot write DTS end report");
+            return;
+        }
+        if (status == OOA_TRANSPORT_REJECTED) fail(unit.byte_offset, unit.error);
+        if (status == OOA_TRANSPORT_NEED_INPUT) {
+            offset += pending.size();
+            pending = {};
+            continue;
+        }
+        if (status != OOA_TRANSPORT_OK) fail(offset, "DTS receiver failed");
+        pending = pending.subspan(unit.consumed_bytes);
+        offset += unit.consumed_bytes;
+
+        write_bytes(output, unit.bytes, unit.byte_count);
+        // Readers may consume this AU as soon as the JSON line arrives.
+        if (std::fflush(output)) fail(unit.byte_offset, "cannot flush DTS output");
+        std::cout << R"({"type":"au","au":)" << index++
+                  << R"(,"mapping":")" << dts_iv_mapping(unit.mapping) << '"'
+                  << R"(,"byte_offset":)" << unit.byte_offset << R"(,"byte_count":)" << unit.byte_count
+                  << R"(,"first_carrier_frame":)" << unit.first_carrier_frame
+                  << R"(,"pause_carrier_frames":)" << unit.pause_carrier_frames
+                  << R"(,"first_gap_samples":)" << unit.first_gap_samples
+                  << R"(,"carrier_rate_hz":)" << unit.carrier_rate_hz
+                  << R"(,"carrier_channels":)" << unit.carrier_channels
+                  << R"(,"carrier_frames":)" << unit.carrier_frames
+                  << R"(,"bursts_per_au":)" << unit.bursts_per_au
+                  << R"(,"delay_factor":)" << unit.delay_factor
+                  << R"(,"nominal_delay_frames":)" << unit.nominal_delay_frames << '}' << std::endl;
+        if (!std::cout) throw std::runtime_error("cannot write DTS access unit report");
+    }
+}
+
 const char* role_name(SpeakerRole role) {
     using enum SpeakerRole;
     switch (role) {
@@ -2066,6 +2162,8 @@ constexpr const char* usage =
     "ooa_streams pack dts-uhd INPUT NEW.iec --delay-factor 1|2|4|8 [--bursts-per-au 1|2|4|8]\n"
     "    [--carrier-channels 2|8] [--uhd-payload raw|fefe] [--chunk-frames N] [--coded-stream MP4_TRACK]\n"
     "Experimental DTS-UHD mappings. Defaults to raw, 4 bursts and 8 carrier channels.\n"
+    "ooa_streams unpack dts-iv INPUT.iec NEW.dts\n"
+    "    Use - for binary stdin. Reports JSON per AU and any trailing three-frame pause train.\n"
     "ooa_streams decode "
 #ifdef OOA_HAVE_DTS_ACE
     "dts-ace|"
@@ -2128,6 +2226,7 @@ int main(int argc, char** argv) {
     const bool earcon = format == "mpegh-earcon";
     const bool extracting = action == "extract" && earcon;
     const bool packing = action == "pack";
+    const bool unpacking = action == "unpack" && format == "dts-iv";
     bool dca = false;
 #ifdef OOA_HAVE_DCA
     dca = format == "dts" || format == "dts-bed";
@@ -2211,8 +2310,8 @@ int main(int argc, char** argv) {
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
                arg == "--carrier-channels" || arg == "--uhd-payload";
     };
-    if (!(inspecting || packing || decoding || extracting) || argc < first_option || (argc - first_option) % 2 ||
-        (earcon && argc != first_option) ||
+    if (!(inspecting || packing || unpacking || decoding || extracting) || argc < first_option ||
+        (argc - first_option) % 2 || ((earcon || unpacking) && argc != first_option) ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
         std::cerr << usage;
         return 2;
@@ -2403,7 +2502,9 @@ int main(int argc, char** argv) {
             output = std::fopen(argv[4], "wbx");
             if (!output) throw std::runtime_error("expected a new writable output file");
         }
-        if (ac4_movie && stream) {
+        if (unpacking) {
+            unpack_dts_iv(argv[3], output);
+        } else if (ac4_movie && stream) {
             visit_movie(argv[3], *stream, format == "ac4-toc", ac4::read_mp4, &ac4::Mp4Summary::ac4, inspect_ac4_track);
         } else if (mpegh_movie && stream) {
             visit_movie(argv[3], *stream, format == "mpegh", mpegh::read_mp4, &mpegh::Mp4Summary::mpegh,

@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline IEC 61937 DTS Type IV reception, physical AU boundaries and clocks."""
+import argparse
+from array import array
+import json
+import os
+from pathlib import Path
+from struct import pack
+import subprocess
+import tempfile
+import unittest
+
+from dts_ace_mp4 import pair
+from dts_express_container import express
+from dts_hd_mp4_cli import hd
+from dts_mp4_fixture import track
+from dts_standalone_xll_cli import standalone
+from transport_uhd_receiver import reference
+
+
+def uneven(au, fefe, cuts=(1, 11, 13)):
+    # Four 4096-byte periods for a 1024-tick full mix on two lanes.
+    # Split the sync word itself and put most of the data in the last burst.
+    wire = bytearray()
+    for i, (first, end) in enumerate(zip((0, *cuts), (*cuts, len(au)))):
+        data = au[first:end]
+        header = pack('>B6xHH', 1, 0xfefe, len(data)) if fefe else b''
+        payload = bytes([0x42 + 4 * i]) + header + data  # DelayFactor = 2
+        wire.extend(pack('>4H', 0xf872, 0x4e1f, 0x911, len(payload)))
+        wire.extend(payload.ljust(4096 - 8, b'\0'))
+    words = array('H', wire)
+    words.byteswap()
+    return words.tobytes()
+
+
+class TypeIV(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix='ooa-type-iv-')
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        subprocess.run([args.fixture, cls.root], check=True)
+        cls.dest = cls.root / 'received'
+        cls.dest.mkdir()
+        cls.pbr = track(cls.root / 'objects-192000-pbr.dtsuhd').samples
+
+    def carrier(self, samples, mode, *options):
+        src, dst = self.root / 'source.dts', self.root / 'packed.iec'
+        src.write_bytes(b''.join(samples))
+        subprocess.run([args.streams, 'pack', mode, src, dst, *options], check=True, stdout=subprocess.DEVNULL)
+        wire = dst.read_bytes()
+        dst.unlink()
+        return wire
+
+    def receive(self, wire, *, reject=False, stdin=False):
+        src, dst = self.root / 'capture.iec', self.dest / 'out.dts'
+        if not stdin:
+            src.write_bytes(wire)
+        proc = subprocess.run([args.streams, 'unpack', 'dts-iv', '-' if stdin else src, dst],
+                              input=wire if stdin else None, capture_output=True)
+        self.assertEqual(proc.returncode, int(reject), proc.stderr)
+        records = list(map(json.loads, proc.stdout.splitlines()))
+        if reject:
+            self.assertEqual(list(self.dest.iterdir()), [], 'failed reception left partial output')
+            return records
+        data = dst.read_bytes()
+        dst.unlink()
+        return data, records
+
+    def check(self, wire, samples, mapping, clock, channels, schedule, *, stdin=False):
+        # byte_offset refers to Pa in the capture, byte_count to the AU.
+        data, records = self.receive(wire, stdin=stdin)
+        self.assertTrue(data == b''.join(samples), 'recovered physical AUs differ from the source')
+        self.assertEqual(len(records), len(samples))
+        self.assertEqual(len(schedule), len(samples))
+        first = 0
+        for i, (au, (ticks, bursts, factor), row) in enumerate(zip(samples, schedule, records)):
+            frames = ticks * 4
+            expected = dict(type='au', au=i, mapping=mapping, byte_offset=first * channels * 2,
+                            byte_count=len(au), first_carrier_frame=first, carrier_rate_hz=clock * 4,
+                            carrier_channels=channels, carrier_frames=frames, bursts_per_au=bursts,
+                            delay_factor=factor, nominal_delay_frames=frames + frames // factor if factor else 0)
+            self.assertEqual({k: row[k] for k in expected}, expected)
+            first += frames
+        self.assertEqual(first * channels * 2, len(wire))
+
+    def test_hd(self):
+        # Both inherited LBR clocks and partial XLL frames are carried as
+        # individual physical AUs, including the acquisition interval.
+        for name, samples, clock, lanes, ticks in (
+                ('LBR', express(48000, flags=4).samples, 32000, 2, 4096),
+                ('XLL', standalone(self.root / 'xll-delay.dts', 6).samples, 48000, 8, 512),
+                ('MA', hd(self.root / 'ma-88200.dts').samples, 44100, 2, 512)):
+            with self.subTest(codec=name):
+                wire = self.carrier(samples, 'dts-hd' if lanes == 8 else 'dts-hd-2ch')
+                self.check(wire, samples, 'hd', clock, lanes, [(ticks, 1, 0)] * len(samples))
+
+    def test_hd_period_changes(self):
+        # The lane count and base rate stay fixed while the AU durations
+        # grow and shrink. A 65536-byte period spans several stdin reads.
+        ticks = (512, 4096, 1024, 2048)
+        samples = [hd(self.root / f'ma-ticks-{n}.dts').samples[0] for n in ticks]
+        wire = self.carrier(samples, 'dts-hd-2ch')
+        self.check(wire, samples, 'hd', 48000, 2, [(n, 1, 0) for n in ticks], stdin=True)
+
+    def test_uhd_boundaries(self):
+        # Independent Profile 2 full mixes. Exercise all MBControl settings
+        # across both sync and prediction-only units, including all Pc periods.
+        samples = pair() * 8
+        schedule = [(1024, count, factor) for factor in (8, 4, 2, 1) for count in (1, 2, 4, 8)]
+        for mapping in ('raw', 'fefe'):
+            fefe = mapping == 'fefe'
+            for lanes in (2, 8):
+                with self.subTest(mapping=mapping, lanes=lanes):
+                    wire = b''.join(reference([au], ticks * 8 * lanes // n, n, factor, fefe)[0]
+                                    for au, (ticks, n, factor) in zip(samples, schedule))
+                    self.check(wire, samples, mapping, 48000, lanes, schedule)
+            # The third fragment starts with 01 even in raw mode. Infer
+            # the mapping from the first fragment of the AU only.
+            self.check(uneven(samples[0], fefe), samples[:1], mapping, 48000, 2, [(1024, 4, 2)])
+
+    def test_uhd_general_mix(self):
+        # Profile 3 XLL at four times the base clock. PBR prefetch can
+        # transmit several XLL frames in one physical AU and only a tail in another.
+        for samples, clock, ticks, lanes, count in (
+                (self.pbr, 48000, 512, 8, 8),
+                (track(self.root / 'objects-176400.dtsuhd').samples, 44100, 512, 8, 4),
+                (track(self.root / 'objects-192000-long.dtsuhd').samples, 48000, 4096, 2, 1)):
+            for mapping in ('raw', 'fefe'):
+                with self.subTest(clock=clock, ticks=ticks, mapping=mapping):
+                    wire = self.carrier(samples, 'dts-uhd', '--uhd-payload', mapping, '--delay-factor', '2',
+                                        '--carrier-channels', str(lanes), '--bursts-per-au', str(count))
+                    self.check(wire, samples, mapping, clock, lanes, [(ticks, count, 2)] * len(samples))
+
+    def test_pause_clock(self):
+        # Kodi packs a three-frame train. The first gap hint counts
+        # decoded PCM samples, never the physical frames delivered.
+        samples = pair()
+        for lanes in (2, 8):
+            period = 2048 * lanes
+            for fefe in (False, True):
+                with self.subTest(lanes=lanes, fefe=fefe):
+                    def pause(hint):
+                        return pack('<5H', 0xf872, 0x4e1f, 3, 32, hint).ljust(6 * lanes, b'\0')
+
+                    first, second = (reference([au], period, 4, 2, fefe)[0] for au in samples)
+                    gap = pause(1104) + pause(0) * 1279
+                    capture = first + gap + second + pause(7)
+                    coded, (a, b, tail) = self.receive(capture)
+                    self.assertEqual(coded, b''.join(samples))
+                    self.assertEqual((a['pause_carrier_frames'], a['first_gap_samples']), (0, 0))
+                    self.assertEqual((b['pause_carrier_frames'], b['first_gap_samples']), (3840, 1104))
+                    self.assertEqual((b['first_carrier_frame'], b['byte_offset']), (4096 + 3840, len(first + gap)))
+                    self.assertEqual(tail, dict(type='trailing_pause', pause_carrier_frames=3, first_gap_samples=7))
+                    self.receive(gap + first, reject=True)
+                    self.receive(first[:period] + gap + first[period:], reject=True)
+                    self.receive(first + gap[:-1], reject=True)
+                    self.receive(first + gap[:-1] + b'X' + second, reject=True)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX broken pipe')
+    def test_closed_report_pipe(self):
+        dst = self.dest / 'interrupted.dts'
+        wire = uneven(pair()[0], False)
+        read, write = os.pipe()
+        os.close(read)
+        with os.fdopen(write, 'wb') as report:
+            p = subprocess.run([args.streams, 'unpack', 'dts-iv', '-', dst],
+                               input=wire, stdout=report, stderr=subprocess.PIPE)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertFalse(dst.exists())
+
+    def test_hd_rejection(self):
+        # Validate the HD wrapper as well as its nested AU. A continuation
+        # lacks a usable LBR clock until the initial declaration is received.
+        samples = express(48000).samples[:2]
+        wire = self.carrier(samples, 'dts-hd-2ch')
+        period = 65536
+        for label, position in (('Pd', 6), ('wrapper', 9), ('size', 18), ('ExSS sync', 21),
+                                ('stuffing', period - 1)):
+            with self.subTest(case=label):
+                bad = bytearray(wire)
+                bad[period + position] ^= 1
+                self.receive(bad, reject=True)
+        self.receive(wire[period:], reject=True)
+
+    def test_inconsistent_bursts(self):
+        sync, predicted = pair()
+        period = 4096
+        raw = reference([sync], period, 4, 2, False)[0]
+        fefe = reference([sync], period, 4, 2, True)[0]
+        # Corrupt a later AU after a complete one has reached the receiver.
+        for label, source, position, bit in (
+                ('Pa', raw, 0, 1), ('reserved Pc', raw, 5, 6), ('oversized Pd', raw, 7, 16),
+                ('reserved control', raw, 9, 128), ('index', raw, period + 9, 4),
+                ('count', raw, period + 9, 32), ('factor', raw, period + 9, 1),
+                ('chunk marker', fefe, period + 16, 1), ('chunk size', fefe, period + 18, 1),
+                ('reserved chunk field', fefe, period + 12, 1), ('odd word pad', fefe, 26, 1),
+                ('stuffing', raw, 2 * period - 1, 1)):
+            with self.subTest(case=label):
+                bad = bytearray(source)
+                bad[position] ^= bit
+                accepted, = self.receive(source + bad, reject=True)
+                self.assertEqual((accepted['au'], accepted['byte_count']), (0, len(sync)))
+
+        hd_wire = self.carrier(standalone(self.root / 'xll-stereo.dts', 2).samples, 'dts-hd-2ch')
+        wide = reference([sync], 16384, 4, 2, False)[0]
+        for label, wire in (
+                ('empty', b''), ('short preamble', raw + raw[:7]), ('short period', raw[:-1]),
+                ('missing burst', raw + raw[:-period]), ('missing initial sync', uneven(predicted, False)),
+                ('empty fragment', uneven(sync, True, (1, 1, 13))),
+                ('empty raw fragment', uneven(sync, False, (1, 1, 13))),
+                ('wrong total duration', reference([sync], 2048, 4, 2, False)[0]),
+                ('two AUs in one sequence', uneven(sync + predicted, False)),
+                ('mapping change', raw + fefe), ('profile change', raw + hd_wire),
+                ('period change inside AU', raw[:period] + wide[16384:]), ('lane change', raw + wide),
+                ('clock change', raw + uneven(pair(rate=44100)[0], False)),
+                ('unfinished XLL acquisition', reference(self.pbr[:1], 8192, 4, 2, True)[0])):
+            with self.subTest(case=label):
+                self.receive(wire, reject=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('streams', type=Path)
+    parser.add_argument('fixture', type=Path)
+    args, tests = parser.parse_known_args()
+    unittest.main(argv=[__file__, *tests])

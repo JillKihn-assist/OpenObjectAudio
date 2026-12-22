@@ -17,7 +17,7 @@ target_link_libraries(ooa_dts_uhd_scene PUBLIC ooa_dts)
 ooa_stream_module(ac4 src/ac4/probe.cpp src/ac4/mp4.cpp)
 ooa_stream_module(mhas src/mpegh/mhas.cpp src/mpegh/stream.cpp src/mpegh/mp4.cpp src/mpegh/earcon.cpp)
 ooa_stream_module(transport src/transport/iec61937.cpp src/transport/truehd_mat.cpp
-    src/transport/dts_hd_burst.cpp src/transport/dts_uhd_burst.cpp)
+    src/transport/dts_hd_burst.cpp src/transport/dts_uhd_burst.cpp src/transport/dts_iv.cpp)
 target_link_libraries(ooa_transport PRIVATE ooa_dts)
 
 add_executable(ooa_streams tools/ooa_streams.cpp)
@@ -260,7 +260,7 @@ target_include_directories(ooa_transport_host PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 set_target_properties(ooa_transport_host PROPERTIES CXX_EXTENSIONS OFF
-    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.5.0)
+    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.6.0)
 
 # Device adapters are separate opt-in packages. The queue stays platform-neutral.
 function(ooa_device_adapter name package component)
@@ -347,6 +347,7 @@ if(BUILD_TESTING)
     foreach(suite IN ITEMS dts_uhd_directory dts_uhd_objects dts_uhd_static dts_uhd_static_scene dts_uhd_hoa dts_uhd_bed dts_uhd_point_rem dts_uhd_enhanced dts_uhd_xll dts_uhd_scene dts_uhd_integration dts_uhd_groups dts_uhd_point_activity)
         ooa_stream_test(${suite} ooa_dts_uhd_scene)
     endforeach()
+    target_link_libraries(ooa_dts_uhd_integration_tests PRIVATE ooa_transport_host)
     if(TARGET ooa_renderer)
         foreach(suite IN ITEMS dts_uhd_bed dts_uhd_point_rem dts_uhd_static_scene dts_uhd_scene dts_uhd_integration dts_uhd_groups dts_uhd_point_activity)
             target_link_libraries(ooa_${suite}_tests PRIVATE ooa_renderer)
@@ -546,6 +547,9 @@ if(BUILD_TESTING)
     add_test(NAME ooa.transport_cli COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/transport_cli.py" $<TARGET_FILE:ooa_streams>
         $<TARGET_FILE:ooa_hdmi> $<TARGET_FILE:ooa_dts_host_fixture> $<TARGET_FILE:ooa_transport_host_tests>)
+    add_test(NAME ooa.transport_unpack COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/transport_unpack.py" $<TARGET_FILE:ooa_streams>
+        $<TARGET_FILE:ooa_dts_host_fixture>)
     add_test(NAME ooa.streams_cli COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
         $<TARGET_FILE:ooa_dts_host_fixture> StreamFiles)

@@ -4,9 +4,11 @@
 #include <ooa/dts_hd_burst.hpp>
 #include <ooa/truehd_mat.hpp>
 #include "dts_compatible.hpp"
+#include "dts_iv.hpp"
 #include "dts_uhd_burst.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -128,6 +130,19 @@ struct ooa_transport {
         if (uhd) return uhd->sequence.count;
         return mat ? 2u : 1u;
     }
+};
+
+struct ooa_transport_receiver {
+    State state{State::open};
+    ooa::iec::DtsIvReader reader{ooa::iec::DtsIvReader::Mode::receive};
+    ooa::iec::DtsIvHeader header;
+    // Largest Type IV period (Table 6). No bytes of the following
+    // period are consumed when a completed AU is returned to the host.
+    std::array<std::uint8_t, 65536> wire;
+    unsigned used{};
+    std::uint64_t period_start{}, au_start{}, pause_frames{};
+    unsigned gap_hint{};
+    std::string error;
 };
 
 namespace {
@@ -340,6 +355,108 @@ ooa_transport_status OOA_TRANSPORT_CALL peek_output(ooa_transport* handle, ooa_t
     if (!handle->output || state == State::failed) return OOA_TRANSPORT_INVALID_STATE;
     return handle->output->peek(state == State::finished, *out);
 }
+
+ooa_transport_status OOA_TRANSPORT_CALL create_dts_receiver(ooa_transport_receiver** out) noexcept {
+    if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    *out = new (std::nothrow) ooa_transport_receiver;
+    return *out ? OOA_TRANSPORT_OK : OOA_TRANSPORT_OUT_OF_MEMORY;
+}
+
+void OOA_TRANSPORT_CALL destroy_receiver(ooa_transport_receiver* handle) noexcept { delete handle; }
+
+ooa_transport_status OOA_TRANSPORT_CALL reset_receiver(ooa_transport_receiver* handle) noexcept {
+    if (!handle) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    handle->state = State::open;
+    handle->reader = ooa::iec::DtsIvReader(ooa::iec::DtsIvReader::Mode::receive);
+    handle->used = 0;
+    handle->period_start = handle->au_start = handle->pause_frames = 0;
+    handle->gap_hint = 0;
+    return OOA_TRANSPORT_OK;
+}
+
+ooa_transport_status OOA_TRANSPORT_CALL receive_dts(ooa_transport_receiver* handle, const std::uint8_t* data,
+                                                   std::uint32_t size, ooa_transport_access_unit* out) noexcept {
+    if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    *out = {};
+    if (!handle || (size && !data)) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    auto& h = *handle;
+    if (h.state == State::failed) return OOA_TRANSPORT_INVALID_STATE;
+    if (h.state == State::finished) return size ? OOA_TRANSPORT_INVALID_STATE : OOA_TRANSPORT_END;
+    try {
+        const auto reject = [&](std::string_view error, std::uint64_t at) {
+            h.state = State::failed;
+            h.error = error;
+            out->error = h.error.c_str();
+            out->byte_offset = at;
+            return OOA_TRANSPORT_REJECTED;
+        };
+        if (!size) {
+            if (h.used) return reject(h.used < 8 ? "truncated IEC preamble" : "truncated IEC period", h.period_start);
+            if (const auto error = h.reader.finish(); !error.empty()) return reject(error, h.au_start);
+            out->pause_carrier_frames = h.pause_frames;
+            out->first_gap_samples = h.gap_hint;
+            h.state = State::finished;
+            return OOA_TRANSPORT_END;
+        }
+        while (out->consumed_bytes < size) {
+            const auto target = h.used < 8 ? 8u : h.header.period_bytes;
+            const auto n = std::min(target - h.used, size - out->consumed_bytes);
+            std::memcpy(h.wire.data() + h.used, data + out->consumed_bytes, n);
+            h.used += n;
+            out->consumed_bytes += n;
+            if (h.used < target) break;
+            if (h.used == 8) {
+                const auto lanes = h.reader.pending() ? 0u : h.reader.channels;
+                if (const auto error = h.header.parse(h.wire, lanes); !error.empty())
+                    return reject(error, h.period_start);
+                continue;
+            }
+            const ooa::iec::Bytes period(h.wire.data(), h.used);
+            if (h.header.pause) {
+                if (std::ranges::any_of(period.subspan(10), [](auto b) { return b != 0; }))
+                    return reject("nonzero DTS pause stuffing", h.period_start);
+                if (!h.pause_frames) h.gap_hint = ooa::iec::word(period, 8);
+                h.pause_frames += 3;
+                h.period_start += h.used;
+                h.au_start = h.period_start;
+                h.used = 0;
+                continue;
+            }
+            const auto result = h.reader.push(h.header, period);
+            if (!result.error.empty())
+                return reject(result.error, result.sequence_error ? h.au_start : h.period_start);
+            h.period_start += h.used;
+            h.used = 0;
+            if (h.reader.pending()) continue;
+
+            const auto& completed = h.reader;
+            out->bytes = completed.payload().data();
+            out->byte_count = static_cast<std::uint32_t>(completed.payload().size());
+            out->byte_offset = h.au_start;
+            out->first_carrier_frame = h.au_start / (2 * completed.channels);
+            out->pause_carrier_frames = std::exchange(h.pause_frames, 0);
+            out->first_gap_samples = std::exchange(h.gap_hint, 0);
+            out->carrier_rate_hz = completed.carrier_rate;
+            out->carrier_channels = completed.channels;
+            out->carrier_frames = completed.frames;
+            out->bursts_per_au = completed.bursts;
+            out->delay_factor = completed.delay_factor;
+            out->mapping = !completed.delay_factor ? OOA_TRANSPORT_DTS_IV_HD :
+                           completed.fefe ? OOA_TRANSPORT_DTS_IV_FEFE : OOA_TRANSPORT_DTS_IV_RAW;
+            if (completed.delay_factor)
+                out->nominal_delay_frames = completed.frames + completed.frames / completed.delay_factor;
+            h.au_start = h.period_start;
+            return OOA_TRANSPORT_OK;
+        }
+        return OOA_TRANSPORT_NEED_INPUT;
+    } catch (const std::bad_alloc&) {
+        h.state = State::failed;
+        return OOA_TRANSPORT_OUT_OF_MEMORY;
+    } catch (...) {
+        h.state = State::failed;
+        return OOA_TRANSPORT_INTERNAL_ERROR;
+    }
+}
 } // namespace
 
 extern "C" OOA_TRANSPORT_PUBLIC ooa_transport_status OOA_TRANSPORT_CALL
@@ -349,7 +466,8 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
     constexpr std::uint32_t v1_2 = offsetof(ooa_transport_api_v1, create_dts_uhd);
     constexpr std::uint32_t v1_3 = offsetof(ooa_transport_api_v1, create_dts_compatible);
     constexpr std::uint32_t v1_4 = offsetof(ooa_transport_api_v1, create_dts_uhd_fefe);
-    constexpr std::uint32_t sizes[]{v1_0, v1_2, v1_2, v1_3, v1_4, sizeof(ooa_transport_api_v1)};
+    constexpr std::uint32_t v1_5 = offsetof(ooa_transport_api_v1, create_dts_receiver);
+    constexpr std::uint32_t sizes[]{v1_0, v1_2, v1_2, v1_3, v1_4, v1_5, sizeof(ooa_transport_api_v1)};
     static_assert(std::size(sizes) == OOA_TRANSPORT_ABI_MINOR + 1);
     if (major != OOA_TRANSPORT_ABI_MAJOR || minor > OOA_TRANSPORT_ABI_MINOR || size < sizes[minor])
         return OOA_TRANSPORT_ABI_MISMATCH;
@@ -358,7 +476,8 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
     const ooa_transport_api_v1 api{sizes[available], OOA_TRANSPORT_ABI_MAJOR,
                                    available, create, push, finish, reset, destroy,
                                    prepare_output, read_output, create_dts_uhd<false>, push_sequence,
-                                   create_dts_compatible, create_dts_uhd<true>, peek_output};
+                                   create_dts_compatible, create_dts_uhd<true>, peek_output,
+                                   create_dts_receiver, receive_dts, reset_receiver, destroy_receiver};
     std::memcpy(out, &api, api.written_size);
     return OOA_TRANSPORT_OK;
 }
