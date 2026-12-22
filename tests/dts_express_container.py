@@ -194,22 +194,23 @@ class ExpressContainers(unittest.TestCase):
                     self.assertTrue(data == expected, src.name)
 
     def test_embedded_stereo_history(self):
-        # Seek in an extended 5.1 stream and compare with direct coding
+        # Seek in extended and shared-band 5.1 streams and compare with direct coding
         # of each original channel, including the predictor at each cut.
-        track = express(channels=6, flags=0x0c)
-        ecs, direct = stereo_pairs(15, 0x0c, wrap, subwoofer(96), joint=True)
-
         def units(data):
             return tuple(data[i:i + 4096] for i in range(0, len(data), 4096))
 
-        path = self.work / "embedded.mp4"
-        coded = replace(track, samples=units(ecs))
-        data, offsets = movie(coded, movie_clock=48000, fragmented=True, fragment_size=2)
-        path.write_bytes(data)
-        self.inspect(path, coded, 0, offsets[0])
-        if self.caps["features"]["scene_render"]:
-            reference = replace(track, samples=units(direct))
-            self.compare(path, reference, 0, [(0, 6144), (6144, 18432)])
+        for flags, profile, shared in ((0x0c, 0xc0, False), (0x10, 0xe0, True)):
+            track = express(channels=6, flags=flags)
+            ecs, direct = stereo_pairs(15, flags, wrap, subwoofer(track.ticks // 64),
+                                       profile=profile, joint=True, shared=shared)
+            path = self.work / "embedded.mp4"
+            coded = replace(track, samples=units(ecs))
+            data, offsets = movie(coded, movie_clock=48000, fragmented=True, fragment_size=2)
+            path.write_bytes(data)
+            self.inspect(path, coded, 0, offsets[0])
+            if self.caps["features"]["scene_render"]:
+                reference = replace(track, samples=units(direct))
+                self.compare(path, reference, 0, [(0, track.ticks), (track.ticks, 3 * track.ticks)])
 
     def test_authored_stereo_selection(self):
         self.assertTrue(self.caps["dts_native_express_stereo"])

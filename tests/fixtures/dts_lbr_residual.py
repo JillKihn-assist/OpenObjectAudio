@@ -19,7 +19,7 @@ def chunk(kind, bits):
 LONG_ZERO_STEP = '0' + '1110101000111' + '111' + '0' * 8
 
 
-def residual_chunks(left, right=None):
+def residual_chunks(left, right=None, *, order=None):
     """Each channel maps (subband 0..31, time 0..127) to signed impulses ±1."""
     channels = (left,) if right is None else (left, right)
     # Table 9-59. Initial scale 22, then unit-spaced deltas +18, +6 and five zeros.
@@ -63,12 +63,21 @@ def residual_chunks(left, right=None):
 
     # At 48 kHz the two passes split at subband 18 (14 kHz).
     ts2 = '0' * 16
-    for band in range(6, 32 if right is None else 18):
-        ts2 += le(band, 5) + grid3(band) + stereo_mask + samples(band, left)
+    if order is None:
+        order = range(32)
+    for slot in range(6, 32 if right is None else 18):
+        band = order[slot]
+        ts2 += le(band, 5) + grid3(slot) + stereo_mask + samples(band, left)
     if right is not None:
         ts2 += grid + '0' * 24
-        for band in range(2, 18):
-            ts2 += grid3(band) + stereo_mask + samples(band, right)
-        for band in range(18, 32):
-            ts2 += le(band, 5) + stereo_mask * 2 + samples(band, left) + samples(band, right)
+        for slot in range(2, 32):
+            band = order[slot]
+            if slot >= 18:
+                ts2 += le(band, 5)
+            # V1.3.1 §9.4.8.4. The second pass repeats MS for the
+            # upper destination bands, including those sent early.
+            ts2 += grid3(slot) + stereo_mask * (2 if band >= 18 else 1)
+            if slot >= 18:
+                ts2 += samples(band, left)
+            ts2 += samples(band, right)
     return chunk(48, grid) + chunk(64, high) + chunk(80, ts1) + chunk(96, ts2)

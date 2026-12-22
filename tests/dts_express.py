@@ -180,6 +180,8 @@ def residual(tool):
         assert max(range(4096), key=lambda i: abs(plane[i])) == centre
         assert 0.8 < abs(plane[centre]) < 0.9
     assert not any(signal({})[0])
+    plain, reordered = crossed_bands()
+    assert run(tool, plain * 2) == run(tool, reordered * 2)
 
     # The two layers share one synthesis bank. An impulse near the end
     # of the AU has a nonzero response in the next, otherwise quiet AU.
@@ -192,6 +194,14 @@ def residual(tool):
     wave, tone, both = mix(late), mix(tonal(1)), mix(late + tonal(1))
     assert max(abs(x) for x, in wave[4096:]) > 0.01
     assert max(abs(x + y - z) for (x,), (y,), (z,) in zip(wave, tone, both)) < 1e-6
+
+
+def crossed_bands():
+    left = {(i, 32 + 3 * i): (-1) ** i for i in range(32)}
+    right = {(31 - i, 32 + 3 * i): 1 for i in range(32)}
+    order = list(range(32))
+    order[6], order[18] = order[18], order[6]
+    return tuple(wrap(residual_chunks(left, right, order=slots), groups=2) for slots in (None, order))
 
 
 def clocks(tool):
@@ -233,9 +243,9 @@ def clocks(tool):
 
 
 def embedded(tool):
-    def compare(groups, flags, profile=0xc0, *, joint=False):
+    def compare(groups, flags, profile=0xc0, *, joint=False, shared=False):
         lfe = subwoofer(96 if flags in (4, 12) else 64)
-        stream, direct = stereo_pairs(groups, flags, wrap, lfe, profile=profile, joint=joint)
+        stream, direct = stereo_pairs(groups, flags, wrap, lfe, profile=profile, joint=joint, shared=shared)
         info, raw = run(tool, stream)
         assert any(raw) and (info, raw) == run(tool, direct)
         for n in (1, 2):
@@ -248,6 +258,8 @@ def embedded(tool):
 
     compare(15, 12, joint=True)  # 6,144 samples per channel with LFE.
     compare(7, 16, 0xe0, joint=True)  # M/S plus secondary swaps in reordered TS2 bands.
+
+    compare(15, 16, 0xe0, joint=True, shared=True)
 
     # Auxiliary tones at 32 and 64 must stay out of the original 5.1 bed.
     ecs = chunk(11, le(0, 7) + le(32, 7) + '0' * (5 * 32 * 4))
@@ -316,9 +328,9 @@ def reference(tool, ffmpeg):
     for mask in range(1, 8):
         count = (mask & 1) + (mask & 2) + ((mask & 4) >> 1)
         compare(f'full-band groups {mask}', wrap(tonal(count), groups=mask), 4, 42)
-    left = {(i, 32 + 3 * i): (-1) ** i for i in range(32)}
-    right = {(31 - i, 32 + 3 * i): 1 for i in range(32)}
-    compare('stereo residuals', wrap(residual_chunks(left, right), groups=2), 2, 43)
+    plain, reordered = crossed_bands()
+    compare('stereo residuals', plain, 2, 43)
+    compare('reordered stereo residuals', reordered, 2, 43)
 
     # FFmpeg selects the authored stereo mix in an ECS stream. For
     # the original channels give it the equivalent direct coding instead.
@@ -326,6 +338,9 @@ def reference(tool, ffmpeg):
         stream, direct = stereo_pairs(groups, flags, wrap, subwoofer(), profile=profile, joint=True)
         compare(f'ECS vs direct {profile:#x}', stream, 1, 42, reference_stream=direct)
         compare(f'ECS stereo {profile:#x}', stream, 1, 41, 'dts-express-stereo')
+
+    shared, direct = stereo_pairs(15, 0x10, wrap, subwoofer(), profile=0xe0, joint=True, shared=True)
+    compare('ECS shared vs direct', shared, 1, 42, reference_stream=direct)
 
 
 def androidx(tool, path):

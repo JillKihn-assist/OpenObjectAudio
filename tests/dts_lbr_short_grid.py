@@ -2,11 +2,11 @@
 """DTS Express four-band residuals and their equal-frequency eight-band projections."""
 import argparse
 from array import array
-from math import cos, pi, sin, sqrt
+from math import cos, isfinite, pi, sin, sqrt
 import subprocess
 import sys
 
-from dts_express import run, wrap
+from dts_express import run, subwoofer, wrap
 from fixtures.dts_lbr_residual import chunk, le
 
 
@@ -58,9 +58,12 @@ def layers(rate, channels, bands, avg='11', *, shared=False, ms=0, left=PULSES[0
     return grid, high, first, second
 
 
+def pair_chunks(parts, pair=0):
+    return b''.join(chunk(k + pair, bits) for k, bits in zip((48, 64, 80, 96), parts) if bits)
+
+
 def stream(rate, channels, bands, parts, *, repeats=2, bitrate=384000):
-    payload = b''.join(chunk(k, bits) for k, bits in zip((48, 64, 80, 96), parts) if bits)
-    return wrap(payload, groups=channels, sample_code=RATES[rate], flags=0x18 if bands == 4 else 0x10,
+    return wrap(pair_chunks(parts), groups=channels, sample_code=RATES[rate], flags=0x18 if bands == 4 else 0x10,
                 bitrate=bitrate) * repeats
 
 
@@ -105,6 +108,7 @@ def evaluate(tool, ffmpeg, rate, bands, data, expected):
         external = subprocess.check_output([ffmpeg, '-v', 'error', '-xerror', '-nostdin',
                                             '-f', 'dts', '-i', '-', '-f', 'f32le', '-'], input=data)
         compare(external, expected, 40)
+    return raw
 
 
 def projections(tool, ffmpeg):
@@ -116,6 +120,36 @@ def projections(tool, ffmpeg):
                 for avg in averages:
                     data = stream(rate, channels, bands, layers(rate, channels, bands, avg))
                     evaluate(tool, ffmpeg, rate, bands, data, planes[:channels])
+
+
+def surround_images(tool, rate, frames, stereo):
+    # Pair 0 carries independent L/R samples. Pair 1 has its own Grid1
+    # stereo image. Its ramp must start at pair 1's last gain in the prior AU.
+    front = layers(rate, 2, 4)
+    front_pcm = run(tool, stream(rate, 2, 4, front, repeats=len(frames), bitrate=64000))[1]
+    centre = pair_chunks(layers(rate, 1, 4, left=PULSES[1]), 2)
+    for groups, channels in ((6, 4), (15, 6)):
+        extra = subwoofer() + centre if groups == 15 else b''
+
+        def unit(rear):
+            payload = pair_chunks(front) + pair_chunks(rear, 1) + extra
+            return wrap(payload, groups=groups, sample_code=RATES[rate], flags=0x18, bitrate=64000)
+
+        data = b''.join(unit(frame) for frame in frames)
+        info, raw = run(tool, data)
+        assert info['channels'] == channels and info['speakers'][-2:] == ['Ls', 'Rs']
+        actual = array('f', raw)
+        for offset, reference_pcm in ((0, front_pcm), (channels - 2, stereo)):
+            reference_pair = array('f', reference_pcm)
+            for side in (0, 1):
+                expected = reference_pair[side::2]
+                assert any(expected) and actual[offset + side::channels].tobytes() == expected.tobytes(), (
+                    rate, groups, offset, side)
+        assert run(tool, data, preroll=1)[1] == raw[4096 * channels * 4:]
+
+        # At the second pair, zero fill can also encode eight balance codes.
+        grid, high, first, second = layers(rate, 2, 4, '', shared=True)
+        run(tool, unit((grid + '0' * 40, high, first, second)), reject=True)
 
 
 def spatial(tool, ffmpeg):
@@ -131,7 +165,7 @@ def spatial(tool, ffmpeg):
              (-(3 * b + 1) / 4, (3 * b + 5 * 2 ** -1.25) / 8))
     for rate in (44100, 48000):
         for bands in (4, 8):
-            data, expected = b'', [[], []]
+            frames, expected = [], [[], []]
             for avg, image, pulses, gains in (
                     ('11', fixed, PULSES[0], ((a, a), (b, b))),
                     ('', ramp, probe, swept),
@@ -141,11 +175,14 @@ def spatial(tool, ffmpeg):
                 grid, high, first, second = layers(rate, 2, bands, avg, shared=True, ms=1, left=pulses)
                 if image:
                     grid += image + ('01' * 8 if bands == 8 else '')
-                data += stream(rate, 2, bands, (grid, high, first, second), repeats=1, bitrate=64000)
+                frames.append((grid, high, first, second))
                 for plane, factors in zip(expected, gains):
                     scaled = [(t, sign * gain, scale) for (t, sign, scale), gain in zip(pulses, factors)]
                     plane.extend(reference(scaled, bands, repeats=1))
-            evaluate(tool, ffmpeg, rate, bands, data, expected)
+            data = b''.join(stream(rate, 2, bands, frame, repeats=1, bitrate=64000) for frame in frames)
+            stereo = evaluate(tool, ffmpeg, rate, bands, data, expected)
+            if bands == 4:
+                surround_images(tool, rate, frames, stereo)
 
     # A complete secondary band overrides the image locally. The next
     # band ends early in TS2 and uses the image on the primary instead.
@@ -160,6 +197,19 @@ def spatial(tool, ffmpeg):
     two_readings = '0' * 8 + '0001' * 4 + '1' * 4
     for suffix in ('10' + fixed, '11' + fixed[:-8], '11' + fixed + '1', two_readings, '0' * 40):
         run(tool, stream(48000, 2, 4, (grid + suffix, high, first, '')), reject=True)
+
+
+def prediction_limit(tool):
+    # A near-unit first reflection feeds a boosted band back into the next
+    # AU. The first overflow occurs in the balance stage, after the IIR.
+    _, high, _, second = layers(48000, 2, 8, shared=True)
+    grid = envelope(16) * 4 + '11' * 4 + le(14, 4) + le(0, 4) + '01' * 16
+    first = le(0, 4) + le(8, 4) * 15 + le(0, 8) + '1' + '11' * 128
+    first += le(0, 8) + SILENCE + GRID2 + ('1' * 8 + le(0, 8) + SILENCE) * 2
+    unit = stream(48000, 2, 8, (grid, high, first, second), repeats=1)
+    _, raw = run(tool, unit * 46)
+    assert all(map(isfinite, array('f', raw)))
+    run(tool, unit * 47, reject=True)
 
 
 def boundaries(tool):
@@ -192,3 +242,4 @@ if __name__ == '__main__':
     projections(args.ooa_streams, args.ffmpeg)
     spatial(args.ooa_streams, args.ffmpeg)
     boundaries(args.ooa_streams)
+    prediction_limit(args.ooa_streams)

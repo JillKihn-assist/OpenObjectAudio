@@ -26,7 +26,7 @@ def _samples(quarters, sources, base):
     return bits
 
 
-def _layers(signs, selectors, profile, *, embedded=False, joint=False):
+def _layers(signs, selectors, profile, *, embedded=False, joint=False, image=''):
     def samples(ch, band):
         # The method bit remains even when the whole band is borrowed.
         q = slice(4 * band, 4 * band + 4)
@@ -68,13 +68,17 @@ def _layers(signs, selectors, profile, *, embedded=False, joint=False):
         ts1 = lpc * count + times(first, 2, mask) + times(first, 3, mask)
         ts1 += grid2 + times(first, 4, mask) + times(first, 5, mask)
         ts2 = ''.join(le(b, 3) + times(first, b, mask) for b in (7, 6))
-        if count == 2:
+        if count == 2 and image and not auxiliary:
+            # Only the primary is transmitted above the low pair.
+            # Give bands 2..5 and the reordered 7,6 separate gains.
+            grid += image
+        elif count == 2:
             ts2 += grid + grid2 + ''.join(times(first + 1, b, swap) for b in (2, 3, 4, 5, 7, 6))
         data += chunk(48 + pair, grid) + chunk(80 + pair, ts1) + chunk(96 + pair, ts2)
     return data
 
 
-def stereo_pairs(groups, flags, wrap, lfe, *, profile=0xc0, joint=False):
+def stereo_pairs(groups, flags, wrap, lfe, *, profile=0xc0, joint=False, shared=False):
     """Three AUs with ECS, and the same full-band channels coded directly."""
     full = (groups & 1) + (groups & 2) + ((groups & 4) >> 1)
     bass = lfe if groups & 8 else b''
@@ -98,11 +102,19 @@ def stereo_pairs(groups, flags, wrap, lfe, *, profile=0xc0, joint=False):
     compressed = direct = b''
     for frame in range(3):
         select = [selection(frame + ch) for ch in range(full)]
+        image = ''
+        if shared:
+            assert profile == 0xe0
+            for secondary in select[1::2]:
+                secondary[8:] = [0] * (quarters - 8)
+            # Different endpoint gains across AUs exercise balance history.
+            image = le(2 + frame, 4) + le(5 - frame, 4) + '01' * 8 + '0001' * 8
         codes = ''.join(('0', '10', '11')[s] for row in select for s in row)
         ecs = chunk(11, le(0, 7) + le(bands, 7) + codes)
         expanded = [[signs[s - 1 if s else ch][i] for i, s in enumerate(row)]
                     for ch, row in enumerate(select, 2)]
-        compressed += wrap(ecs + bass + _layers(signs, local[:2] + select, profile, embedded=True, joint=joint),
-                           groups=groups, flags=flags | 0x20)
-        direct += wrap(bass + _layers(expanded, local[2:], profile, joint=joint), groups=groups, flags=flags)
+        layers = _layers(signs, local[:2] + select, profile, embedded=True, joint=joint, image=image)
+        compressed += wrap(ecs + bass + layers, groups=groups, flags=flags | 0x20)
+        plain = _layers(expanded, local[2:], profile, joint=joint, image=image)
+        direct += wrap(bass + plain, groups=groups, flags=flags)
     return compressed, direct

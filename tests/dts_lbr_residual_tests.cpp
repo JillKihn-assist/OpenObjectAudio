@@ -4,6 +4,7 @@
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
+#include <string>
 
 namespace {
 using namespace ooa::dts::lbr;
@@ -44,7 +45,7 @@ void reject(const Chunks& chunks, std::string_view reason, unsigned channels = 1
     try {
         Residual{}.decode(chunks, channels, 48000, 384000, out, clock);
     } catch (std::string_view error) {
-        CHECK(error == reason);
+        if (error != reason) throw std::runtime_error(std::string(error) + " instead of " + std::string(reason));
         return;
     }
     throw std::runtime_error("accepted malformed LBR residual");
@@ -112,9 +113,23 @@ void prediction() {
     constexpr int signs[]{1, 0, -1, -1, 1};
     for (unsigned i = 0; i < 5; ++i) near(out[128 + i], signs[i] * pulse);
 
+    // A missing layer is silent; a transmitted zero prediction error
+    // still continues the previous selector for the first 16 samples.
     auto copy = decoder;
-    decoder.decode({}, 1, 48000, 384000, tail);
     copy.decode({}, 1, 48000, 384000, replay);
+    CHECK(std::ranges::all_of(replay, [](float x) { return x == 0; }));
+    Payload zero;
+    zero.put(0x40, 8);
+    zero.repeat("0001", 32);
+    for (unsigned b = 0; b < 2; ++b) {
+        zero.put(1, 1);
+        zero.repeat("0", 128);
+    }
+    zero.repeat(flat, 2);
+    chunks[64] = zero.bytes;
+    auto snapshot = decoder;
+    decoder.decode(chunks, 1, 48000, 384000, tail);
+    snapshot.decode(chunks, 1, 48000, 384000, replay);
     CHECK(tail == replay);
     for (unsigned i = 0; i < 16; ++i)
         near(tail[i], -pulse * std::pow(std::sin(3 * std::numbers::pi / 17), i + 1));
@@ -269,6 +284,106 @@ void stereo() {
     low.repeat("01", 32);
     chunks[48] = low.bytes;
     reject(chunks, "unsupported_dts_lbr_spatial", 3);
+}
+
+// Band 2 carries a constant positive primary and, when present, a
+// negative secondary. Solve y[n] = x + a*y[n-1] for each constant run.
+void shared_prediction() {
+    const auto step = [](double x, double a, unsigned count, double prior) {
+        const double steady = x / (1 - a);
+        return steady + (prior - steady) * std::pow(a, count);
+    };
+    Payload high, grid, tail;
+    high.put(0xc0, 8);
+    high.repeat("0001", 64);
+    high.repeat("0", 2 * (8 + 2 * 129));
+    high.repeat(flat, 4);
+    grid.repeat(flat, 2);
+    tail.repeat(flat, 2);
+    tail.put(0, 8); // Grid 2.
+    tail.repeat("0", 2 * (8 + 129));
+    tail.put(0, 24); // Secondary lookahead.
+    const auto primary = [](unsigned left, unsigned right) {
+        Payload time;
+        for (auto code : {left, right}) {
+            time.put(code, 4);
+            time.repeat("0001", 7);
+        }
+        time.put(0x88, 8); // Invert the shared right at 48..63 and 112..127.
+        time.put(0, 1);
+        time.repeat("1", 128);
+        time.repeat("0", 8 + 129 + 8); // Band 3 and Grid 2.
+        return time;
+    };
+
+    // Table 9-60. Four balance knots per channel, starting at unity.
+    // The left codes are 0,2,4,6 and the right codes are 1,3,5,7.
+    // Two escaped scale-16 envelopes leave one padding bit, keeping
+    // the image distinct from a grid with a leading Grid 3 average.
+    Payload image;
+    for (unsigned b = 2; b < 4; ++b) {
+        image.code("0011111011");
+        image.put(5, 3);
+        image.put(16, 6);
+        image.repeat("0001", 7);
+    }
+    image.put(0, 8);
+    image.code("01" "0001" "0011011" "001100010");
+    image.code("0011010111" "0000" "1" "0010");
+    const auto balance = [](unsigned i, double sign) {
+        constexpr double powers[]{0, 0, 0.25, 0.75, 1.25};
+        const unsigned knot = i / 32, t = i % 32;
+        return ((32 - t) * std::exp2(sign * powers[knot]) + t * std::exp2(sign * powers[knot + 1])) / 32;
+    };
+    const auto clock = ooa::dts::lbr_clock(48000, 0x18);
+    const auto independent = primary(10, 7), neutral = primary(8, 8);
+    const double peak = 0.47 * gain;
+    const double old_left = -std::sin(2 * std::numbers::pi / 15);
+    const double new_left = std::sin(3 * std::numbers::pi / 17);
+    const double previous = step(peak, old_left, 112, peak);
+    const double at15 = step(peak, old_left, 16, previous);
+    const double last_l = step(peak, new_left, 112, at15) * balance(127, 1);
+    const double last_r = -peak * balance(127, -1);
+
+    for (unsigned right : {8u, 12u}) {
+        Residual decoder;
+        Chunks chunks{};
+        chunks[48] = grid.bytes;
+        chunks[64] = high.bytes;
+        chunks[80] = independent.bytes;
+        chunks[96] = tail.bytes;
+        std::array<float, 1024> out{};
+        decoder.decode(chunks, 2, 48000, 384000, out, clock);
+        near(out[256 + 127], previous);
+        near(out[768 + 127], step(-peak, std::sin(std::numbers::pi / 17), 112, -peak));
+
+        // Only the primary is predicted. The right uses the original
+        // residual, with its own balance and polarity.
+        const auto shared = primary(5, right);
+        chunks[48] = image.bytes;
+        chunks[80] = shared.bytes;
+        chunks[96] = {};
+        decoder.decode(chunks, 2, 48000, 384000, out, clock);
+        for (unsigned i = 0; i < 128; ++i) {
+            const auto predicted = i < 16 ? step(peak, old_left, i + 1, previous)
+                                          : step(peak, new_left, i - 15, at15);
+            const bool invert = (i >= 48 && i < 64) || i >= 112;
+            near(out[256 + i], predicted * balance(i, 1));
+            near(out[768 + i], (invert ? -peak : peak) * balance(i, -1));
+        }
+
+        // The shared frame's taps and final balanced samples feed the
+        // first 16 independent samples. Neutral taps take over at 16.
+        const double new_right = right == 8 ? 0 : -std::sin(4 * std::numbers::pi / 15);
+        chunks[48] = grid.bytes;
+        chunks[80] = neutral.bytes;
+        chunks[96] = tail.bytes;
+        decoder.decode(chunks, 2, 48000, 384000, out, clock);
+        for (unsigned i = 0; i <= 16; ++i) {
+            near(out[256 + i], i < 16 ? step(peak, new_left, i + 1, last_l) : peak);
+            near(out[768 + i], i < 16 ? step(-peak, new_right, i + 1, last_r) : -peak);
+        }
+    }
 }
 
 void low_rate_pair() {
@@ -576,6 +691,87 @@ void replacements() {
     }
 }
 
+void reordered_replacements() {
+    // At 48 kHz slot 6 may carry only the primary, slot 18 must
+    // carry both. Exchange their destination bands across 14 kHz.
+    Payload high, grid, time;
+    high.put(0xc0, 8);
+    high.repeat("0001", 64);
+    high.repeat("0", 2 * (8 + 2 * 129));
+    high.repeat(flat, 4);
+    grid.repeat(flat, 9);
+    grid.repeat("11", 28);
+    time.repeat("0001", 16);
+    time.repeat("0", 2 * (8 + 129) + 8);
+    for (int b = 4; b < 6; ++b) {
+        time.put(255, 8);
+        time.repeat("0", 8 + 129);
+    }
+
+    for (const auto dest : {18u, 6u}) {
+        Payload ecs, mix, target;
+        ecs.put(dest, 7);
+        ecs.put(dest + 1, 7);
+        ecs.repeat("10", 4); // The full primary borrows the mix left.
+        ecs.put(0, 4);
+        mix.put(0, 16);
+        mix.put(dest, 5);
+        mix.put(255, 8);
+        mix.put(0, 9);
+        mix.repeat("1", 128);
+
+        target.put(0, 16);
+        if (dest == 6) {
+            // Complete the two shared passes before entering slot 18.
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                if (pass) {
+                    target.repeat(flat, 9);
+                    target.repeat("11", 28);
+                    target.put(0, 24);
+                }
+                for (unsigned slot = pass ? 2 : 6; slot < 18; ++slot) {
+                    if (!pass) target.put(slot == 6 ? 18 : slot, 5);
+                    if (slot == 12) target.repeat("1", 8 * 20);
+                    else if (slot >= 4 && slot < 12) target.put(255, 8);
+                    if (pass && slot == 6) target.put(0x33, 8); // Destination 18 repeats MS.
+                    target.put(pass && slot == 6 ? 0x3c : 0, 8);
+                    target.repeat("0", 129);
+                }
+            }
+        }
+        target.put(dest, 5);
+        if (dest == 18) target.put(255, 8); // Grid 3 at slot 6.
+        target.put(dest == 18 ? 0 : 0x03, 8); // MS at 18 or LR at 6.
+        target.put(0, 1); // Fully borrowed primary.
+        if (dest == 6) target.repeat("0", 33); // Only 32 secondary samples.
+        Chunks chunks{};
+        chunks[11] = ecs.bytes;
+        chunks[48] = chunks[49] = grid.bytes;
+        chunks[64] = chunks[65] = high.bytes;
+        chunks[80] = chunks[81] = time.bytes;
+        chunks[96] = mix.bytes;
+        chunks[97] = target.bytes;
+        if (dest == 6) {
+            reject(chunks, "unsupported_dts_lbr_stereo_replacement", 4);
+            target.repeat("0", 96);
+            chunks[97] = target.bytes;
+            std::array<float, 4 * 4096> out{};
+            Residual{}.decode(chunks, 4, 48000, 384000, out);
+            for (unsigned i = 0; i < 128; ++i) {
+                const auto sign = i < 32 ? -1 : 1;
+                near(out[2 * 4096 + 6 * 128 + i], sign * 0.47 * gain);
+                near(out[3 * 4096 + 6 * 128 + i], -sign * 0.47 * gain);
+                near(out[3 * 4096 + 18 * 128 + i], (i >= 64 && i < 96 ? 0.47 : -0.47) * gain);
+            }
+        } else {
+            std::array<float, 4 * 4096> out{};
+            Residual{}.decode(chunks, 4, 48000, 384000, out);
+            for (unsigned c : {2u, 3u})
+                for (unsigned i = 0; i < 128; ++i) near(out[c * 4096 + dest * 128 + i], 0.47 * gain);
+        }
+    }
+}
+
 void swapped_replacements() {
     // Four subbands. In band 2 the target left borrows the mix right
     // at 32..63, and the target right borrows the mix left at 64..95.
@@ -606,6 +802,7 @@ void swapped_replacements() {
         second->put(0, 8); // Grid 2.
     }
     // Independent source channels with sign changes within both halves.
+    const auto mix_ms = mix_left.bytes.size(), mix_lr = mix_right.bytes.size();
     mix_left.put(0, 8);
     mix_right.put(0, 8);
     mix_left.put(1, 1);
@@ -614,6 +811,7 @@ void swapped_replacements() {
         mix_left.code(i == 69 || i == 91 ? "10" : "11");
         mix_right.code(i == 34 || i == 54 ? "11" : "10");
     }
+    const auto target_lr = right.bytes.size();
     left.put(0x18, 8);  // Polarity flag at 48..79.
     right.put(0x2c, 8); // Swap at 32..63 and 80..95.
     left.put(0, 1);
@@ -638,11 +836,16 @@ void swapped_replacements() {
     chunks[81] = left.bytes;
     chunks[96] = mix_right.bytes;
     chunks[97] = right.bytes;
+    const auto clock = ooa::dts::lbr_clock(48000, 0x18);
+    const auto primary = [](unsigned i) {
+        const double borrowed = i == 34 || i == 54 ? 0.645 : -0.645;
+        return 2 * gain * (i >= 32 && i < 64 ? borrowed : 0.47);
+    };
     std::array<float, 4 * 512> out{};
-    Residual{}.decode(chunks, 4, 48000, 384000, out, ooa::dts::lbr_clock(48000, 0x18));
+    Residual{}.decode(chunks, 4, 48000, 384000, out, clock);
     for (unsigned i = 0; i < 128; ++i) {
         const bool from_right = i >= 32 && i < 64, from_left = i >= 64 && i < 96;
-        const double l = 2 * gain * (from_right ? (i == 34 || i == 54 ? 0.645 : -0.645) : 0.47);
+        const double l = primary(i);
         const double r = gain * (from_left ? (i == 69 || i == 91 ? -0.645 : 0.645) : -0.47);
         const bool swap = from_right || (i >= 80 && i < 96);
         const bool invert = i >= 48 && i < 64;
@@ -651,14 +854,44 @@ void swapped_replacements() {
         near(out[2 * 512 + 384 + i], -0.47 * gain);
         near(out[3 * 512 + 384 + i], 0.47 * gain);
     }
-    // A missing secondary cannot be swapped with a borrowed primary.
+
+    // With both mix channels coded, MS alone preserves both borrowed
+    // quarters. An LR swap at 32..47 changes the first source channel.
+    mix_left.bytes[mix_ms] = 0x18;
+    std::array<float, 4 * 512> unchanged{};
+    Residual{}.decode(chunks, 4, 48000, 384000, unchanged, clock);
+    CHECK(std::equal(out.begin() + 2 * 512, out.end(), unchanged.begin() + 2 * 512));
+    mix_left.bytes[mix_ms] = 0;
+    mix_right.bytes[mix_lr] = 1u << 2;
+    reject(chunks, "unsupported_dts_lbr_replacement_source", 4, 0x18);
+    mix_right.bytes[mix_lr] = 0;
+
+    // Band 2 of TS2 has eight flags, one method bit and 96 local
+    // samples. Cut the last local sample after the borrowed third quarter.
+    const auto partial = chunks[97].first(target_lr + (8 + 1 + 95) / 8);
+    chunks[97] = partial;
+    reject(chunks, "unsupported_dts_lbr_replacement_target", 4, 0x18);
+    chunks[97] = {};
+    reject(chunks, "unsupported_dts_lbr_replacement_target", 4, 0x18);
+
+    // Only the primary borrows. Without a balance grid or a complete
+    // secondary, both channels reproduce the scaled primary in full.
     Payload left_only;
     left_only.put(2, 7);
     left_only.put(3, 7);
     left_only.code("0" "11" "0" "0" "0000");
     chunks[11] = left_only.bytes;
-    chunks[97] = {};
-    reject(chunks, "unsupported_dts_lbr_stereo_replacement", 4, 0x18);
+    for (const auto tail : {Bytes{}, partial}) {
+        chunks[97] = tail;
+        std::array<float, 4 * 512> shared{};
+        Residual{}.decode(chunks, 4, 48000, 384000, shared, clock);
+        for (unsigned c : {2u, 3u}) {
+            for (unsigned i = 0; i < 128; ++i) {
+                near(shared[c * 512 + 256 + i], primary(i));
+                near(shared[c * 512 + 384 + i], -0.47 * gain);
+            }
+        }
+    }
 }
 } // namespace
 
@@ -668,6 +901,7 @@ int main() {
     entropy();
     grids();
     stereo();
+    shared_prediction();
     low_rate_pair();
     reduced_grid(0x04, 32000, 32, 4, 7);
     reduced_grid(0x08, 24000, 16, 2, 5);
@@ -676,4 +910,5 @@ int main() {
     four_band_high();
     replacements();
     swapped_replacements();
+    reordered_replacements();
 }

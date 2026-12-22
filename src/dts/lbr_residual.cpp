@@ -348,9 +348,9 @@ struct Pair {
         data[0].grid.grid1(bits, first, p.bands);
         if (p.bands == 4) {
             // Two four-bit minima and eight variable codes need at least
-            // 16 bits. A standalone or selected stereo pair needs only its own image.
+            // 16 bits. Only pair zero can also carry an image for other pairs.
             std::optional<ShortImage> direct, prefixed;
-            if (bits.remaining() >= 16 && first < p.bands && channels == 2 && !channel_start &&
+            if (bits.remaining() >= 16 && first < p.bands && channels == 2 &&
                 (!additional_channels || mix == Mix::embedded_stereo)) {
                 direct = short_image(bits, false);
                 prefixed = short_image(bits, true);
@@ -411,7 +411,9 @@ struct Pair {
         } else if (slot < 12 && b >= 4) {
             grid.grid3(bits, b);
         }
-        if (channels == 2 && !first) ms[b] = bits.read(8);
+        // V1.3.1 §9.4.8.4. The slot determines how many channels
+        // follow; the reordered band determines which flags precede them.
+        if (channels == 2 && (!second || b >= p.max_mono)) ms[b] = bits.read(8);
         if (second) lr[b] = bits.read(8);
         for (unsigned c = first; c < end; ++c) {
             const auto count = read_samples(bits, p.levels[slot], band(c, b), downmix.sources(channel_start + c, b));
@@ -485,7 +487,11 @@ struct Pair {
                 for (unsigned q = 0; q < sources.size(); ++q) {
                     if (!sources[q]) continue;
                     const auto c = sources[q] - 1;
-                    if (data[c].coded[b] < 32 * (q + 1) || ((ms[b] | lr[b]) & (3u << (2 * q))))
+                    // For complete upper pairs MS only changes polarity
+                    // during an LR swap (§9.6.3.6). Exclude any interval
+                    // where coded samples and channel identities can differ.
+                    const auto joint = b >= p.min_mono && data[1].coded[b] == 128 ? lr[b] : (ms[b] | lr[b]);
+                    if (data[c].coded[b] < 32 * (q + 1) || (joint & (3u << (2 * q))))
                         throw "unsupported_dts_lbr_replacement_source"sv;
                     const auto dest = 128 * (ch * p.bands + b) + 32 * q;
                     std::copy_n(band(c, b).begin() + 32 * q, 32, planes.begin() + dest);
@@ -495,14 +501,15 @@ struct Pair {
     }
 
     void check_replacements() const {
-        // V1.3.1 §9.4.8.4 substitutes coded time samples. A complete
-        // target pair still applies its own grid and 16-sample stereo
-        // flags. A partial-mono band can lack the secondary altogether.
+        // Tables 9-28 and 9-32. A shared slot can carry only the primary.
+        // Reordering can move its destination past the 14 kHz split.
+        const auto slots = std::span(order).subspan(p.min_mono, p.max_mono - p.min_mono);
         for (unsigned b = 0; b < p.bands; ++b) {
             for (unsigned c = 0; c < channels; ++c) {
                 if (downmix.sources(channel_start + c, b) == StereoDownmix::Sources{}) continue;
                 if (data[c].coded[b] < 128) throw "unsupported_dts_lbr_replacement_target"sv;
-                if (channels == 2 && b >= p.min_mono && data[1 - c].coded[b] < 128)
+                if (channels == 2 && b >= p.min_mono && data[1 - c].coded[b] < 128 &&
+                    (c != 0 || std::ranges::find(slots, b) == slots.end()))
                     throw "unsupported_dts_lbr_stereo_replacement"sv;
             }
         }
@@ -526,7 +533,11 @@ struct Pair {
         }
     }
 
-    void stereo(unsigned b, float left, float right) {
+    bool shared(unsigned b) const {
+        return channels == 2 && b >= p.min_mono && data[1].coded[b] != 128;
+    }
+
+    void stereo(unsigned b) {
         auto l = band(0, b), r = band(1, b);
         for (unsigned i = 0; i < 128; ++i) {
             const auto flag = 1u << (i / 16);
@@ -541,20 +552,33 @@ struct Pair {
                     std::swap(l[i], r[i]);
                     if (ms[b] & flag) r[i] = -r[i];
                 }
-            } else if (spatial) {
-                const auto group = (b - 2) / 4;
-                const auto next_l = data[0].balance[group][i / 32];
-                const auto next_r = data[1].balance[group][i / 32];
-                const auto fraction = static_cast<float>(i % 32) / 32;
-                r[i] = l[i] * std::lerp(right, next_r, fraction) * (ms[b] & flag ? -1 : 1);
-                l[i] *= std::lerp(left, next_l, fraction);
-                if (i % 32 == 31) {
-                    left = next_l;
-                    right = next_r;
-                }
             } else {
-                r[i] = l[i];
+                r[i] = spatial && (ms[b] & flag) ? -l[i] : l[i];
             }
+        }
+    }
+
+    // The preceding frame's last selector applies to samples 0..15.
+    void predict(unsigned c, unsigned b, Coefficients& taps, Coefficients& delay) {
+        const auto& filters = data[c].filters[b];
+        auto out = band(c, b);
+        for (unsigned i = 0; i < out.size(); ++i) {
+            if (i == 16 || i == 80) taps = filters[i / 64];
+            double value = out[i];
+            for (unsigned j = 0; j < 8; ++j) value -= taps[j] * delay[j];
+            std::move_backward(delay.begin(), delay.end() - 1, delay.end());
+            delay.front() = value;
+            out[i] = static_cast<float>(value);
+        }
+    }
+
+    void apply_balance(unsigned c, unsigned b, float previous) {
+        auto out = band(c, b);
+        const auto& knots = data[c].balance[(b - 2) / 4];
+        for (unsigned q = 0; q < knots.size(); ++q) {
+            for (unsigned i = 0; i < 32; ++i)
+                out[32 * q + i] *= std::lerp(previous, knots[q], static_cast<float>(i) / 32);
+            previous = knots[q];
         }
     }
 };
@@ -595,34 +619,39 @@ void Residual::decode(const Chunks& chunks, unsigned channels, unsigned rate, un
                 if (b >= 2 && g.empty()) continue;
                 pair.reconstruct(0, b, noise_);
                 if (count == 2) {
-                    if (b < profile.min_mono || pair.data[1].coded[b] == 128) pair.reconstruct(1, b, noise_);
-                    const auto group = b < 2 ? 0 : (b - 2) / 4;
-                    pair.stereo(b, history_[ch].balance[group], history_[ch + 1].balance[group]);
+                    if (!pair.shared(b)) pair.reconstruct(1, b, noise_);
+                    pair.stereo(b);
                 }
             }
         }
 
-        // Predictor updates lag the coded residual by 16 subband samples.
-        // The preceding frame's last selector still applies to samples 0..15.
         for (unsigned c = 0; c < count; ++c) {
-            // Each four-band group shares one continuous gain ramp,
-            // including intervals whose secondary channel was complete.
-            for (unsigned i = 0; i < profile.bands / 4; ++i)
-                history_[ch + c].balance[i] = pair.spatial ? pair.data[c].balance[i].back() : 1.0f;
-            for (unsigned b = 0; b < 3; ++b) {
-                auto& [taps, delay] = history_[ch + c].lpc[b];
-                const auto& filters = pair.data[c].filters[b];
-                auto out = pair.band(c, b);
-                for (unsigned i = 0; i < out.size(); ++i) {
-                    if (i == 16 || i == 80) taps = filters[i / 64];
-                    double value = out[i];
-                    for (unsigned j = 0; j < 8; ++j) value -= taps[j] * delay[j];
-                    std::move_backward(delay.begin(), delay.end() - 1, delay.end());
-                    delay.front() = value;
-                    out[i] = static_cast<float>(value);
-                    if (!std::isfinite(out[i])) throw "invalid_dts_lbr_prediction"sv;
+            auto& state = history_[ch + c];
+            for (unsigned b = 0; b < profile.bands; ++b) {
+                const bool image = pair.spatial && pair.shared(b);
+                const bool coded = pair.data[c].coded[b] == 128;
+                if (b < state.lpc.size()) {
+                    // A missing layer or shared secondary only advances
+                    // its selectors. It has no prediction error of its own.
+                    auto& [taps, delay] = state.lpc[b];
+                    if (coded) pair.predict(c, b, taps, delay);
+                    else taps = pair.data[c].filters[b].back();
+                }
+
+                // Balance follows prediction. Retain the final samples for
+                // a return to independent coding on the next frame.
+                if (image) pair.apply_balance(c, b, state.balance[(b - 2) / 4]);
+                if (b >= state.lpc.size()) continue;
+                const auto out = pair.band(c, b);
+                for (float sample : out)
+                    if (!std::isfinite(sample)) throw "invalid_dts_lbr_prediction"sv;
+                if (!coded || image) {
+                    auto& delay = state.lpc[b].delay;
+                    std::ranges::reverse_copy(out.last(delay.size()), delay.begin());
                 }
             }
+            for (unsigned i = 0; i < profile.bands / 4; ++i)
+                state.balance[i] = pair.spatial ? pair.data[c].balance[i].back() : 1.0f;
         }
     }
 }
