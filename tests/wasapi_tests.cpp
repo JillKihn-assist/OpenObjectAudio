@@ -396,6 +396,62 @@ void buffer_retry() {
     }
 }
 
+void clock_overrun() {
+    struct AtEnd : Endpoint {
+        bool late{};
+        int wait(unsigned timeout) {
+            const auto hr = Endpoint::wait(timeout);
+            ticks += 3 * frames + late; // At the submitted boundary or one device tick past it.
+            return hr;
+        }
+    };
+    for (unsigned frames : {512u, 1536u}) {
+        Source source;
+        const auto preload = [&] {
+            source.wire.clear();
+            source.push(eac3_fixture::ac3_mono());
+            source.push(eac3_fixture::ac3_mono());
+            source.finish();
+        };
+        preload();
+        AtEnd device;
+        device.frames = frames;
+        Session session(device);
+        CHECK(session.start(L"id", source.queue, mono).state == State::running);
+        device.late = true;
+        const auto lost = session.pump(1000);
+        CHECK(lost.state == State::discontinuity && lost.clock_position == 3 * frames + 1);
+        CHECK(lost.submitted_frames == frames && device.gets == 1 && device.stops == 1);
+        // Leave both a partly read IEC period and a fresh one at the first unsent frame.
+        ooa_transport_period next{};
+        CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK);
+        CHECK(next.first_carrier_frame == frames);
+
+        CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+        preload();
+        auto status = session.start(L"reopened", source.queue, mono);
+        while (status.state == State::running) {
+            device.late = status.submitted_frames == 3072; // A late EOF wakeup is normal.
+            status = session.pump(1000);
+        }
+        CHECK(status.state == State::drained && device.received == source.wire && device.stops == 2);
+
+        // The prepared packet still needs to play even if the queue now reports END.
+        CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+        preload();
+        CHECK(session.start(L"id", source.queue, mono).state == State::running);
+        device.late = false;
+        device.get_error = Endpoint::buffer_error;
+        CHECK(session.pump(1000).state == State::running);
+        const auto gets = device.gets;
+        device.get_error = 0;
+        device.late = true;
+        const auto retry = session.pump(1000);
+        CHECK(retry.state == State::discontinuity && retry.submitted_frames == frames);
+        CHECK(device.gets == gets && device.stops == 3);
+    }
+}
+
 struct ManualClock {
     using time_point = std::chrono::steady_clock::time_point;
     static inline time_point time{};
@@ -607,6 +663,7 @@ int main() {
     extension_rate();
     short_packet();
     buffer_retry();
+    clock_overrun();
     drain_deadline();
     stalled_drain();
     stalled_event_wait();

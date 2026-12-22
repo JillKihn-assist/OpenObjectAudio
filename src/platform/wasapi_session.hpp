@@ -52,7 +52,8 @@ class Session {
         return (10000000LL * frames + rate / 2) / rate;
     }
 
-    State prepare() noexcept {
+    State prepare(bool late = false) noexcept {
+        if (retry_) return late ? State::discontinuity : State::running;
         const auto sent = status_.submitted_frames;
         std::uint32_t filled{};
         while (filled < bytes_) {
@@ -76,6 +77,8 @@ class Session {
                 period_bytes_left_ = stride_ * period.carrier_frames;
             }
             if (total_ && sent >= total_) return State::invalid_source;
+            // A late wakeup can confirm EOF, but must never consume a new packet.
+            if (late) return State::discontinuity;
             ooa_transport_delivery next{};
             const auto count = std::min(bytes_ - filled, period_bytes_left_);
             const auto rc = read_(queue_, packet_.get() + filled, count, &next);
@@ -214,7 +217,7 @@ public:
         if (auto hr = device_.wait(static_cast<std::uint32_t>(remaining.count()))) return failed(hr);
         if (!sample_clock(pump_start, timeout)) return status_;
         const auto end = static_cast<double>(status_.submitted_frames) / status_.carrier_rate_hz;
-        const auto state = retry_ ? State::running : prepare();
+        const auto state = prepare(played_seconds() > end);
         if (state == State::drained || state == State::incomplete_packet || state == State::discontinuity) {
             // The wakeup means a packet is writable, not that the previous
             // one has played. Stop only once the device clock catches up.
@@ -225,7 +228,6 @@ public:
             return close(state);
         }
         if (state != State::running) return close(state);
-        if (played_seconds() > end) return close(State::discontinuity);
         if (auto hr = submit()) return failed(hr);
         return status_;
     }
