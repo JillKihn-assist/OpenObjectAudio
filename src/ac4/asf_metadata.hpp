@@ -40,4 +40,9 @@ InputMetadata read_grouped_metadata(std::span<const std::uint8_t> presentation,
                                     bool pres_independent, const Ac4Audio& audio,
                                     std::optional<unsigned> classifier, unsigned frame_length, ToolConfig& config);
 
+// The audio part of read_grouped_metadata for a further substream of the
+// same group. Only dialogue and EMDF are reported.
+InputMetadata read_audio_metadata(std::span<const std::uint8_t> metadata, const Ac4Audio& audio,
+                                  std::optional<unsigned> classifier, unsigned frame_length, ToolConfig& config);
+
 } // namespace ooa::ac4

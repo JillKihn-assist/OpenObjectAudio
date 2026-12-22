@@ -68,8 +68,9 @@ public:
 #endif
     }
     [[nodiscard]] Result decode(const Input& input, bool multichannel = true, bool seven_channel = true);
-    // Part 2, one direct dynamic object substream. channels() counts
-    // object signals in element output order. channel_mode() is UINT32_MAX.
+    // Part 2 direct dynamic objects. One group can carry several audio
+    // substreams without LFE. channels() counts object signals in element
+    // output order, substreams in declaration order. channel_mode() is UINT32_MAX.
     // Select the IMDCT or shared object QMF clock for the whole stream.
     [[nodiscard]] Result decode_objects(const Input& input, bool bind_oamd = false, bool direct_qmf = false);
     // Part 2 static downmix only. The 5.X output is channel-based.
@@ -102,8 +103,14 @@ private:
     }
     Result decode_part2(const Input& input, Output output,
                         bool adaptive = false, bool qin_order = false);
+    // One coded element and its trailing metadata per audio substream,
+    // in the group's declaration order (Part 2 §6.3.9.5).
+    struct Coded {
+        std::span<const std::uint8_t> audio, metadata;
+    };
     struct Payload {
-        std::span<const std::uint8_t> audio, metadata, presentation, oamd;
+        std::vector<Coded> lanes;
+        std::span<const std::uint8_t> presentation, oamd;
         bool size_present;
         unsigned second_sequence, last_sequence;
     };
@@ -118,9 +125,14 @@ private:
     Result decode_audio(const Ac4Frame& transport, const Ac4Presentation& program,
                         const Ac4Group& group, Output output, Payload data);
     std::optional<Fragments> fragments_;
+    struct Lane {
+        std::optional<unsigned> substream;
+        unsigned version{};
+        bool operator==(const Lane&) const = default;
+    };
     struct Source {
-        std::optional<unsigned> id, audio, presentation, oamd;
-        unsigned audio_version{};
+        std::optional<unsigned> id, presentation, oamd;
+        std::vector<Lane> audio; // Declaration order.
     };
     Source source_;
     unsigned fraction_{1}, transmission_index_{};
@@ -128,6 +140,10 @@ private:
     std::vector<Synthesis> transforms_;
     FrameClock clock_;
     ToolConfig config_;
+    // Audio tools of the second and later substreams. The presentation
+    // DRC and the first substream stay in config_.
+    std::vector<ToolConfig> lane_configs_;
+    std::vector<unsigned> widths_; // Objects per substream, fixed per stream.
     OamdState oamd_;
     std::optional<Resampler> resampler_;
 #ifdef OOA_HAVE_AC4_AJOC
