@@ -13,10 +13,11 @@ import java.io.DataInputStream;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 
-/** Feed individual HAL chunks to Media3 without an AU table or burst count. */
+/** Feed elementary stream chunks to Media3 without an AU table or burst count. */
 public final class Media3Receiver implements ExtractorOutput, TrackOutput {
     private final MessageDigest hash;
     private int segment, chunk, pending;
+    private Format format;
 
     private Media3Receiver(MessageDigest hash) {
         this.hash = hash;
@@ -25,10 +26,7 @@ public final class Media3Receiver implements ExtractorOutput, TrackOutput {
     public TrackOutput track(int id, int type) { return this; }
     public void endTracks() {}
     public void seekMap(SeekMap map) { throw new AssertionError(); }
-    public void format(Format format) {
-        if (!MimeTypes.AUDIO_DTS_UHD_P2.equals(format.sampleMimeType) || format.sampleRate != 48000)
-            throw new AssertionError("unexpected DTS-UHD format");
-    }
+    public void format(Format format) { this.format = format; }
 
     public int sampleData(DataReader data, int length, boolean end, int part) {
         throw new AssertionError();
@@ -42,8 +40,11 @@ public final class Media3Receiver implements ExtractorOutput, TrackOutput {
 
     public void sampleMetadata(long timeUs, int flags, int size, int offset, CryptoData crypto) {
         if (offset != 0 || size != pending) throw new AssertionError("incomplete sample");
+        String description = format == null ? "unset 0 0"
+                : format.sampleMimeType + " " + format.sampleRate + " " + format.channelCount;
         System.out.println(segment + " " + chunk + " " + timeUs + " " + (flags & C.BUFFER_FLAG_KEY_FRAME)
-                           + " " + size + " " + HexFormat.of().formatHex(hash.digest()));
+                           + " " + size + " " + HexFormat.of().formatHex(hash.digest())
+                           + " " + description);
         pending = 0;
     }
 

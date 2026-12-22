@@ -246,7 +246,7 @@ build/ooa_streams pack dts-hd-2ch express.mp4 express.iec --coded-stream 1
 
 - AC-3 和 DTS Core 的 Pd 为有效位数，奇数长度末字节放在最后一个载波字的高位。E-AC-3 以字节计，保留主子流 bsmod 和原有 JOC 数据。短帧从 convsync 或 blkid 边界开始。非零 bsmod 与奇数 DTS 长度可能和 FFmpeg 9.1 的 spdif 封装不同。
 - DTS Core 需要留出前导与四个零子帧。512 样本对应 2048 字节载波周期，已占满周期的原始 DTS 帧无法再放入前导。DTS-HD 的容量取决于[载波通道数和帧长](#dts-hd-type-iv)。[IEC 61937-5 修订说明](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=5)
-- TrueHD 使用 [FBA 的 input_timing](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=20)，按 16 位模时钟定位 AU，允许跨过中间标记和周期边界。时间重叠或空周期返回错误。`finish` 排出最后一个周期。[IEC 61937-9](https://preview.sist.si/sist-preview/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)
+- `pack truehd` 读取裸文件时先分离可选的 [16 字节 SMPTE 时间戳](formats/truehd.md#文件工具与容器)。裸文件错误偏移从文件起点计数，容器音轨和传输 API 从首个 AU 计数。TrueHD 使用 [FBA 的 input_timing](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=20)，按 16 位模时钟定位 AU，允许跨过中间标记和周期边界。时间重叠或空周期返回错误。`finish` 排出最后一个周期。[IEC 61937-9](https://preview.sist.si/sist-preview/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)
 
 [`ooa_hdmi`](formats/hdmi.md) 提供跨平台的载波校验与 Windows 描述符生成。显式运行 `--check` 时，macOS 比对 Core Audio 的物理和虚拟格式，Windows 查询 WASAPI 独占格式支持。报告的 `passthrough` 始终为 `untested`。时钟和接收端解码由宿主在已确认的压缩路径上另行验收。
 
@@ -264,7 +264,7 @@ python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_hos
 | --- | --- | --- |
 | AC-3、E-AC-3、DTS Core I 至 III | 覆盖 32、44.1、48 kHz，E-AC-3 短帧与 JOC。OOA 接收 DTS 的 14/16 位大小端变体及跨子流、分片输入。FFmpeg 封装预先选定的原始 Core 帧，并独立解包 OOA 输出。 | 26 组共 2,136,064 个载波字节逐字节相同。解包得到的 647,340 个压缩字节与原帧相同。 |
 | 带独立 Core 的 DTS-HD Type IV | 同一条流内切换周期。八通道覆盖 512、1,024 刻度，双通道另覆盖 2,048、4,096 刻度。 | 两条流共 786,432 个载波字节相同。 |
-| TrueHD MAT 1.0 | 六种源采样率及一条含 OAMD 的四子流输入，均跨越 16 位时钟回绕。末周期分别覆盖 1、12、13、23、24 个 AU。 | 7 条流共 464 个周期、28,508,160 个载波字节相同。 |
+| TrueHD MAT 1.0 | 六种源采样率及一条含 OAMD 的四子流输入，均跨越 16 位时钟回绕。末周期分别覆盖 1、12、13、23、24 个 AU。 | 分别对裸 AU 和带 SMPTE 头的文件运行。每组 7 条流共 464 个周期、28,508,160 个载波字节均与 FFmpeg 一致。 |
 
 TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期，脚本仅在参考输入末尾追加下一周期的首个 AU，保留它在合成流中的原始 `input_timing`。比较范围止于该 AU 所属周期之前，包含 OOA 末周期的全部标记和填充。
 
@@ -313,6 +313,8 @@ OOA 另用[自写波形](../tests/fixtures/dts_xll_standalone.hpp)核对全部 1
 在 48 kHz 立体声裸流上，FFmpeg 9.1 直接读取省略同步字的续帧时报告 `Invalid LBR sync word`，读取逐帧带同步字的 6,144 样本延长帧时报告 `LBR decoder not initialized`。这两类输入仍需其他解码器直接对照。
 
 36 个延长 AU 均为 128 ms，分别在 12、24、48 kHz 下输出 1,536、3,072、6,144 个样本。测试另编同频率音调的常规帧，交给 FFmpeg 按 8、16、32 kHz 解码。每帧从样本 0 开始取两侧时间相同的点，即 OOA 每 3 个样本与参考每 2 个样本比较一次。90 组主声道信噪比为 22.82 至 39.12 dB。5.1 的 LFE 单独检查每帧六个周期的已知音调。
+
+[Media3 续帧测试](formats/dts-transport-reference.md#独立-exss-lbr-续帧时钟)另用 60 个 AU 核对分帧、逐包授时及跳转。已初始化的读取器可正确沿用前一帧时长。新实例从同一组续帧开始时缺少格式信息。该对照验证 ExSS 的组帧与计时，独立 PCM 参考仍限于上文所列输入。
 
 **文件跳转。** 可选 `--cli` 让 OOA 原生读取器消费接收进程还原的 AU，逐包核对字节位置、长度、采样率和样本区间。由实测 Pa 时间选取末尾、逆序跨 AU、开头和重复读取区间。254 次读取共 9,564 个 PCM 帧，与顺序渲染的对应字节一致。此项验证文件读取器，设备锁定及实际输出时延另测。
 

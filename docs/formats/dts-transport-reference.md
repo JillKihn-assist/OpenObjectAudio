@@ -31,6 +31,25 @@
 
 **预取帧的边界仍有差异。** [合成输入](../../tests/fixtures/dts_uhd_pbr.hpp)在首个 AU 即将丢弃的 XLL 尾部放入两种 FTOC 同步字。八组共 64 个物理 AU，裸流解析器只报告 24 个块。该版本[累加逻辑块长度并跳过 PBR 字段](https://github.com/wingedonezero/FFmpeg/blob/2e8002aedeaea6de83487deecce2a689a8291654/libavcodec/dtsuhd_common.c#L961-L975)。例如 192 kHz 首块长 6,670 字节，物理 AU 只有 56 字节。测试在 `unmatched_pbr_runs` 单列这些结果，独立分帧计数仅包含全流匹配的配置。[按预取字段还原物理 AU](../TRANSPORT_API.md#预取流连续分帧与冷启动)另有项目自写的对照程序。
 
+### 独立 ExSS LBR 续帧时钟
+
+[接收测试](../../tests/transport_uhd_receiver.py)使用 bitstream-decoders 的 [DTS 解包器和 IEC 扫描器](../../tests/transport_uhd_receiver.rs)分别取得原始 AU 和 Pa 位置。10 条 [LBR 流](../../tests/dts_express_container.py)每条有 6 个 AU，只有首个 AU 带 ExSS 静态字段与 LBR 初始化头。其余 5 个 AU 保留 ExSS 同步字，LBR 组件交替带有或省略同步字。60 个 AU 的载波起止时间和 SHA-256 均与 FFprobe 9.1 读取的分片 MP4 包一致。
+
+**仅在开头授时。** [Media3 适配器](../../tools/dts_transport/Media3Receiver.java)先送入 3 字节，再按每次最多 1,024 字节连续读取，跨过 AU 边界并拆开 ExSS 同步字。末尾重送首个 AU，用其时间戳核对最后一个续帧的结束时刻。AndroidX Media3 1.11.1 的 [DtsReader](https://github.com/androidx/media/blob/1.11.1/libraries/extractor/src/main/java/androidx/media3/extractor/ts/DtsReader.java#L404-L416)在当前帧省略时钟时保留上次的帧长，按[整数微秒逐帧累加](https://github.com/androidx/media/blob/1.11.1/libraries/extractor/src/main/java/androidx/media3/extractor/ts/DtsReader.java#L241-L259)。60 个 AU 的提交位置、长度、摘要、MIME 类型、采样率和声道数均吻合。50 个续帧的实测间隔均等于 MP4 包时长向下取整后的微秒数。
+
+| 节目采样率及帧长 | AU | 每帧微秒数 | 相对 MP4 绝对起点提前的 AU | 最大提前量 |
+| --- | ---: | ---: | ---: | ---: |
+| 8、16、32 kHz 常规帧 | 18 | 128,000 | 0 | 0 |
+| 22.05、44.1 kHz 常规帧 | 12 | 92,879 | 8 | 4 µs |
+| 12、24、48 kHz 常规帧 | 18 | 85,333 | 9 | 1 µs |
+| 48 kHz 延长帧，立体声及 5.1，每帧 6,144 个样本 | 12 | 128,000 | 0 | 0 |
+
+**逐包授时。** 用各 Pa 的绝对字节位置除以载波字节率，将结果转换成整数微秒后传给 `packetStarted`。60 个回调起点均等于对应 MP4 包的绝对 PTS 向下取整值。上表只统计开头授时的原始 AU，排除末尾重复帧。
+
+**从续帧恢复。** 每条流另取后 5 个 AU 连续送入，只给出零时刻。已读过初始化头的实例在 [`seek()`](https://github.com/androidx/media/blob/1.11.1/libraries/extractor/src/main/java/androidx/media3/extractor/ts/DtsReader.java#L125-L140) 后仍沿用原格式与帧长，50 个续帧均按原间隔推进。新实例也交付了全部 50 个续帧，均标为关键帧，但没有发出格式回调，所有 PTS 均为零。选择可解码起点仍需核对静态字段和初始化头。这里验证 ExSS 分帧与计时，LBR 的 PCM 对照范围见[独立 ExSS 软件接收](../TRANSPORT_API.md#独立-exss-软件接收)。
+
+复现时按[软件接收测试](../TRANSPORT_API.md#复现软件接收)准备三个接收器源文件、Media3 1.11.1、Guava 和 Android SDK Platform 36，运行带 `--android-jar` 与 `--ffprobe` 的命令。报告中 `dtse` 下的 `media3_inherited_intervals`、`media3_resumed_aus` 和 `media3_cold_unconfigured_aus` 分别对应续帧间隔、跳转恢复和冷启动时缺少格式的 AU。
+
 ## 预取流的物理边界
 
 48 和 192 kHz 两条合成流各含 8 个 AU，每条分别跑四种载波配置。停送恢复后，MediaInfoLib 26.12 的同步步骤累计识别出 **64 个物理 AU**，含 32 个预测帧。同一库的完整裸流解析器报告 24 个块。两项结果来自同一批压缩字节，分别记为 `sync_aus` 和 `mediainfo_blocks`。
@@ -66,6 +85,20 @@
 探针从 IEC 61937-5:2006/AMD1:2019 [表 6](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=6)和[表 7](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8)直接提取周期、字段位置与码值。设校正后当前 Pa 的时间为 `t`，突发周期为 `P` 秒，MBControl 给出的突发数、序号、延迟因子分别为 `N`、`i`、`F`。按 [§5.3.5.2](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=9)，该 AU 的名义输出时刻为 `t + (N − i) × P + N × P / F`。5,568 个突发逐一换算的结果都等于 MP4 包终点加上包时长除以指定延迟因子。例如 Profile 2 的帧长为 1,024 个 48 kHz 采样，延迟因子 1 与 8 对应的名义总延迟分别为 42⅔ ms 和 24 ms。
 
 Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl 查表、AU 核对与名义延迟计算由项目探针完成。第三方原生多突发封装、接收端直接解释 MBControl、设备锁定与实际播放时延仍待验证。
+
+### 暂停声明与实收间隔
+
+[IEC 61937-5 §5.3.4 注](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=5)将 `gap-length` 定义为缺失的解码 PCM 样本数提示。[Kodi 21.3](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp#L211-L234)按请求毫秒数与节目采样率算出整数样本数，写入第一个暂停突发的首个载荷字。实际发送的暂停周期数受缓冲容量和整周期取整影响。探针按首个暂停 Pa 到后续首个数据 Pa 的载波帧数换算节目样本数，保留分数。报告的 `gap_samples` 按载波通道数、载波频率和节目采样率分组。
+
+| 八通道载波 / 节目采样率 | 23 ms 请求的声明样本数 | 实收间隔折合样本数 | 声明多出的样本数 | 等长对照请求 / 声明样本数 |
+| --- | ---: | ---: | ---: | ---: |
+| 192 / 48 kHz | 1,104 | 960 | 144 | 20 ms / 960 |
+| 192 / 192 kHz | 4,416 | 3,840 | 576 | 20 ms / 3,840 |
+| 176.4 / 176.4 kHz | 4,057 | 3,840 | 217 | 22 ms / 3,880 |
+
+每组八通道对照由 Kodi 生成两段各 61,440 字节的暂停序列，只有首个 `gap-length` 字不同。96 组对照中，[接收器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L330-L378)均按实际到达的 3,840 个载波帧计时。`Pause` 和 `Data` 的位置、扣除停送后的各突发起点及压缩字节均与 23 ms 组一致。报告将对照事件单列在 `paired_events`，1,372 个 AU 只统计 23 ms 组。
+
+双通道 128 kHz 载波按三个载波帧取整后比 23 ms 短一帧。8、16、32、48 kHz 的 LBR 节目声明值分别多出 1/16、1/8、1/4、3/8 个样本。双通道 176.4 和 192 kHz 的受测节目声明值均与换算值一致。
 
 ## 切换发送端的突发周期
 

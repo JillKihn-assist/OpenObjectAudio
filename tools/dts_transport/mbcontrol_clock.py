@@ -7,8 +7,10 @@ from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
 import json
+from math import ceil
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 
@@ -50,6 +52,36 @@ def build_pause(args, root):
     subprocess.run([args.cxx, '-std=c++20', '-I', root, Path(__file__).with_name('kodi_pause.cpp'),
                     root / 'AEPackIEC61937.cpp', '-o', root / 'pause'], check=True)
     return root / 'pause'
+
+
+def kodi_gaps(pause, lanes, rate, audio_rate):
+    width = lanes * 2
+
+    def request(ms):
+        gap = subprocess.check_output([pause, str(lanes), str(rate), str(audio_rate), str(ms)])
+        frames = min(rate * ms // 1000, 61440 // width) // 3 * 3
+        if len(gap) != frames * width:
+            raise AssertionError(f'unexpected Kodi pause length {len(gap)}')
+        # Kodi writes gap-length in the first pause payload only.
+        *header, declared = struct.unpack_from('<5H', gap)
+        if header != [0xf872, 0x4e1f, 3, 32] or declared != audio_rate * ms // 1000:
+            raise AssertionError(f'unexpected Kodi pause header or gap-length for {ms} ms')
+        return gap, declared
+
+    gap, declared = request(23)
+    duration = Fraction(len(gap), width * rate)
+    actual = duration * audio_rate
+    report = dict(declared=declared, elapsed=str(actual), difference=str(declared - actual))
+    # When the packet buffer fills, a shorter request can produce exactly
+    # the same pause train with a different claim about missing audio.
+    shorter = ceil(duration * 1000)
+    paired = None
+    if shorter < 23:
+        paired, other = request(shorter)
+        if declared == other or gap[10:] != paired[10:]:
+            raise AssertionError('expected only the first gap-length to change')
+        report.update(paired_ms=shorter, paired_declared=other)
+    return gap, paired, report
 
 
 def with_pause(wire, gap, width, at):
@@ -126,6 +158,7 @@ def verify(args, root):
     receiver, pause = build(args, root), build_pause(args, root)
     subprocess.run([args.fixture, root], check=True)
     stats, seen, pauses = {}, {'raw': set(), 'fefe': set()}, {}
+    gap_samples, paired_events = {}, Counter()
     for name, audio, clock, modes in cases(root):
         if audio.fourcc == b'dtsl':
             continue
@@ -142,18 +175,23 @@ def verify(args, root):
         rate = clock * 4
         for lanes, count in sorted({(lanes, count) for lanes, count, _ in modes}):
             width = 2 * lanes
-            gap = subprocess.check_output([pause, str(lanes), str(rate), str(audio.rate)])
-            if len(gap) != min(rate * 23 // 1000, 61440 // width) // 3 * 3 * width:
-                raise AssertionError(f'unexpected Kodi pause length {len(gap)}')
+            gap, paired, report = kodi_gaps(pause, lanes, rate, audio.rate)
+            gap_samples[f'{lanes}ch-{rate}-{audio.rate}'] = report
             pauses[f'{lanes}ch-{rate}'] = len(gap) // width
+            at = int(expected[1][0] * rate)
+            period = expected[0][1] * rate / count
             for mapping in (('lbr',) if lbr else ('raw', 'fefe')):
                 totals = stats.setdefault(f'{audio.fourcc.decode()}-{mapping}', Counter())
                 baseline = None
                 for delay in ((0,) if lbr else (1, 2, 4, 8)):
                     wire = pack(args.tool, source, name, mapping, rate, lanes, count, delay)
-                    interrupted, events = with_pause(wire, gap, width, int(expected[1][0] * rate))
-                    received = receive(receiver, interrupted, lanes, rate, expected[0][1] * rate / count,
-                                       mapping, events, totals)
+                    interrupted, events = with_pause(wire, gap, width, at)
+                    received = receive(receiver, interrupted, lanes, rate, period, mapping, events, totals)
+                    if paired is not None:
+                        control, _ = with_pause(wire, paired, width, at)
+                        alternate = receive(receiver, control, lanes, rate, period, mapping, events, paired_events)
+                        if alternate != received:
+                            raise AssertionError(f'{name}: changing gap-length affected received audio or timing')
                     normalized = compare(wire, received, expected, rate, lanes, count, delay,
                                          periods, controls, totals, seen.get(mapping))
                     if baseline is not None and normalized != baseline:
@@ -161,7 +199,8 @@ def verify(args, root):
                     baseline = normalized
     if any(values != controls.keys() for values in seen.values()):
         raise AssertionError('incomplete MBControl coverage')
-    print(json.dumps(dict(control_bytes_per_mapping=len(controls), pause_frames=pauses, results=stats), indent=2))
+    print(json.dumps(dict(control_bytes_per_mapping=len(controls), pause_frames=pauses,
+                          gap_samples=gap_samples, paired_events=paired_events, results=stats), indent=2))
 
 
 if __name__ == '__main__':

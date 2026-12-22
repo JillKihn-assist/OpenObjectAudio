@@ -13,16 +13,18 @@
 
 int main(int argc, char** argv) {
     static_assert(std::endian::native == std::endian::little);
-    if (argc != 4) return 1;
+    if (argc != 5) return 1;
 #ifdef _WIN32
     if (_setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
 #endif
     const auto lanes = std::stoul(argv[1]);
     const auto carrier = std::stoul(argv[2]);
     const auto audio = std::stoul(argv[3]);
+    const auto millis = std::stoul(argv[4]);
     if ((lanes != 2 && lanes != 8) || carrier < 128000 || carrier > 192000 || audio > 192000) return 1;
     alignas(uint16_t) std::array<uint8_t, MAX_IEC61937_PACKET> bytes;
-    const auto size = CAEPackIEC61937::PackPause(bytes.data(), 23, static_cast<unsigned>(lanes * 2),
+    const auto size = CAEPackIEC61937::PackPause(bytes.data(), static_cast<unsigned>(millis),
+                                                 static_cast<unsigned>(lanes * 2),
                                                  static_cast<unsigned>(carrier), 3, static_cast<unsigned>(audio));
     if (size <= 0) return 1;
     const auto length = static_cast<std::size_t>(size);

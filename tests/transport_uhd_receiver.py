@@ -6,7 +6,7 @@ from collections import Counter
 from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
-from itertools import zip_longest
+from itertools import accumulate, zip_longest
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from verify_dts_transport import ADAPTERS, PINS as REFERENCE_PINS, cases, mp4, packets, pcm_track
+from verify_dts_transport import ADAPTERS, PINS as REFERENCE_PINS, cases, movie, mp4, packets, pcm_track
 
 
 PINS = {
@@ -188,7 +188,7 @@ def check_packets(bursts, byte_rate, wire_bytes, count, timeline):
             digest.update(data)
         if (starts[i], starts[i + 1] - starts[i], 'SHA256:' + digest.hexdigest()) != (
                 base * record['pts'], base * record['duration'], record['data_hash']):
-            raise AssertionError(f'FEFE sequence {i} differs from FFprobe')
+            raise AssertionError(f'Type IV sequence {i} differs from FFprobe')
 
 
 def check_mediainfo(reader, scanner, wire, bursts, byte_rate, timeline, rate, totals):
@@ -213,6 +213,61 @@ def check_mediainfo(reader, scanner, wire, bursts, byte_rate, timeline, rate, to
     totals.update(mediainfo_restarts=1, mediainfo_resumed_aus=len(frames))
 
 
+def media3_samples(media3, segments, mime, rate, channels=None):
+    source = bytearray(struct.pack('>I', len(segments)))
+    for chunks in segments:
+        source.extend(struct.pack('>I', len(chunks)))
+        for time_us, data in chunks:
+            source.extend(struct.pack('>qH', time_us, len(data)) + data)
+    for row in subprocess.check_output(media3, input=source).decode().splitlines():
+        group, last, timestamp, flag, length, digest, codec, hz, count = row.split()
+        if codec != mime or int(hz) != rate or (channels is not None and int(count) != channels):
+            raise AssertionError(f'unexpected Media3 format: {codec} {hz} Hz {count} channels')
+        yield int(group), int(last), int(timestamp), int(flag), length, 'SHA256:' + digest
+
+
+def check_media3_lbr(media3, result, native, wire_bytes, byte_rate, timeline, track, totals):
+    # Match the Rust sniffer's Pa positions with the dedicated unwrapper's AUs.
+    starts = []
+    while header := result.read(12):
+        pa, _, pd = struct.unpack('<QHH', header)
+        result.seek(pd + pd % 2, 1)
+        starts.append(pa)
+    bursts = list(zip(starts, native, strict=True))
+    check_packets(bursts, byte_rate, wire_bytes, 1, timeline)
+
+    # Split the first ExSS sync after three bytes, then cross AU boundaries.
+    # Repeat the first AU for a timestamp after the final continuation.
+    raw = b''.join(native) + native[0]
+    first, step = 3, 1024
+    origin = [(0, raw[:first])] + [(-1, raw[i:i + step]) for i in range(first, len(raw), step)]
+    anchored = [(pa * 1000000 // byte_rate, data) for pa, data in bursts]
+    tail = [(0, b''.join(native[1:]))]
+    rows = list(media3_samples(media3, [origin, anchored, tail], 'audio/vnd.dts.hd;profile=lbr',
+                               track.rate, track.waveforms))
+    base, records = timeline
+    pts = [int(base * p['pts'] * 1000000) for p in records]
+    elapsed = list(accumulate((int(base * p['duration'] * 1000000) for p in records), initial=0))
+    expected = []
+    end = 0
+    for packet, time_us in zip(records + records[:1], elapsed, strict=True):
+        end += int(packet['size'])
+        expected.append((0, (end - first + step - 1) // step, time_us, packet))
+    expected.extend((1, i, pts[i], packet) for i, packet in enumerate(records))
+    # After seek the same reader retains the format and duration. A fresh
+    # reader emits the same bytes as key frames but supplies neither.
+    expected.extend((2, 0, elapsed[i] - elapsed[1], records[i]) for i in range(1, len(records)))
+    cold = media3_samples(media3, [tail], 'unset', 0, 0)
+    for actual, reference in ((rows, expected), (cold, [(0, 0, 0, p) for p in records[1:]])):
+        for row, (group, chunk, timestamp, packet) in zip(actual, reference, strict=True):
+            if row != (group, chunk, timestamp, 1, packet['size'], packet['data_hash']):
+                raise AssertionError(f'Media3 LBR sample differs at group {group} chunk {chunk}: {row}')
+    totals.update(ffprobe_aus=len(records), media3_origin_only_aus=len(records), media3_timed_aus=len(records),
+                  media3_pts_differences=sum(rows[i][2] != t for i, t in enumerate(pts)),
+                  media3_inherited_intervals=len(records) - 1, media3_resumed_aus=len(records) - 1,
+                  media3_cold_unconfigured_aus=len(records) - 1)
+
+
 def check_media3(media3, scanner, wire, bursts, byte_rate, count, timeline, totals):
     base, records = timeline
     # First run with a single time origin, then timestamp only first bursts
@@ -230,14 +285,13 @@ def check_media3(media3, scanner, wire, bursts, byte_rate, count, timeline, tota
             raise AssertionError('HAL emitted a partial chunk or missed a burst on restart')
         segments += [(prefix, 0, 6), (suffix, 10, len(records))]
 
-    source = bytearray(struct.pack('>I', len(segments)))
-    expected = []
+    source, expected = [], []
     for segment, (chunks, first, stop) in enumerate(segments):
-        source.extend(struct.pack('>I', len(chunks)))
+        source.append([])
         for pa, data in chunks:
             anchor = pa == 0 if segment == 0 else (wire[pa + 9] & 0x1c) == 0
             time_us = pa * 1000000 // byte_rate if anchor else -1
-            source.extend(struct.pack('>qH', time_us, len(data)) + data)
+            source[-1].append((time_us, data))
         for i in range(first, stop):
             packet = records[i]
             # The callback must follow consumption of the AU's last chunk.
@@ -245,15 +299,14 @@ def check_media3(media3, scanner, wire, bursts, byte_rate, count, timeline, tota
             expected.append((segment, last, int(base * packet['pts'] * 1000000),
                              int('K' in packet['flags']), packet['size'], packet['data_hash']))
 
-    rows = subprocess.check_output(media3, input=source).decode().splitlines()
+    rows = list(media3_samples(media3, source, 'audio/vnd.dts.uhd;profile=p2', 48000))
     if len(rows) != len(expected):
         raise AssertionError(f'Media3 emitted {len(rows)} of {len(expected)} samples')
     previous = None
     for i, (row, (segment, chunk, time_us, key, size, digest)) in enumerate(zip(rows, expected)):
-        group, last, timestamp, flag, length, value = row.split()
-        if (int(group), int(last), int(flag), length, 'SHA256:' + value) != (segment, chunk, key, size, digest):
+        group, last, timestamp, flag, length, value = row
+        if (group, last, flag, length, value) != (segment, chunk, key, size, digest):
             raise AssertionError(f'Media3 sample differs at segment {segment} chunk {chunk}')
-        timestamp = int(timestamp)
         if segment == 0:
             # Without further timestamps, only sync headers provide a duration.
             if previous is not None and 'K' in records[i - 1]['flags']:
@@ -374,10 +427,12 @@ def verify(args, root):
         src = root / f'{name}.es'
         src.write_bytes(b''.join(track.samples))
         timeline = None
-        if (args.ffprobe or media3 or mediainfo) and track.fourcc in (b'dtsx', b'dtsy'):
+        lbr = track.fourcc == b'dtse'
+        if (lbr and media3) or ((args.ffprobe or media3 or mediainfo) and track.fourcc in (b'dtsx', b'dtsy')):
             container = root / f'{name}.mp4'
-            container.write_bytes(mp4(pcm_track(), track, fragmented=name in ('ace', '192000-pbr'),
-                                      fragment_size=2)[0])
+            fragmented = lbr or name in ('ace', '192000-pbr')
+            container.write_bytes((movie if lbr else mp4)(pcm_track(), track, fragmented=fragmented,
+                                                          fragment_size=2)[0])
             timeline = packets(args.ffprobe or 'ffprobe', container)
         for lanes, count, delay, fefe in modes_for(name, modes):
             suffix = '-fefe' if fefe else ''
@@ -419,6 +474,8 @@ def verify(args, root):
                 if native != track.samples or direct != track.samples:
                     raise AssertionError(f'{dst.name}: native ExSS unpacking differs')
                 totals.update(amlogic_payloads=len(direct))
+                if media3 and lbr:
+                    check_media3_lbr(media3, result, native, len(wire), 2 * lanes * rate, timeline, track, totals)
             stats.setdefault(track.fourcc.decode() + suffix, Counter()).update(totals)
     print(json.dumps(stats, indent=2))
 
