@@ -427,6 +427,7 @@ static void split_stream(ooa_dts_config cfg) {
     ooa_diagnostic diag = INIT(ooa_diagnostic);
     CHECK(api.dts_diagnostic(cut, &diag) == OOA_OK && diag.status == OOA_TRUNCATED);
     CHECK(diag.epoch == cfg.epoch + 2 && diag.au_known && diag.access_unit == 1);
+    CHECK(diag.byte_known && diag.source_byte_offset == cfg.source_byte_offset + length(0));
     CHECK(diag.sample_known && diag.sample == cfg.start_sample + samples);
     CHECK(api.dts_push(cut, bytes, split, &used, &out) == OOA_INVALID_STATE && !out && !used);
     CHECK(api.dts_reset(cut, cfg.epoch, cfg.start_sample, cfg.source_byte_offset) == OOA_OK);

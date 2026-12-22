@@ -2149,6 +2149,49 @@ class DtsAceTests(unittest.TestCase):
             self.assertEqual((mismatch.exception.status_name, mismatch.exception.diagnostic["stage"]),
                              ("binding_unresolved", "binding"))
 
+    def test_ace_sync_loss_with_pending_lookahead(self):
+        require_uhd_boundary(self.library)
+        first = ace.frame(ace.spectral(True, False), True)
+        pending = ace.frame(ace.spectral(True, False, pair=1), True, padding=3)
+        sync = ace.frame(ace.spectral(True, False), True, rate=44100)
+        prediction = ace.frame(ace.spectral(True, True), True, sync=False)
+        # The pending 48 kHz AU counts the first three bytes of the 44.1 kHz
+        # sync as its own padding. The next probe detects the loss.
+        wire = first + pending[:-3] + sync + prediction
+        origin, start = (1 << 36) + 7, -100
+        with self.reader(epoch=5, source_byte_offset=origin, start_sample=start) as reader:
+            used, emitted = reader.push(wire)
+            self.assertEqual(used, len(first) + len(pending))
+            with emitted:
+                base = emitted.info().source_byte_offset + emitted.dts_info().access_unit_bytes
+            with reader.clone(7) as branch:
+                with self.assertRaises(ooa.Error) as failure:
+                    branch.push(wire[used:])
+                diag = failure.exception.diagnostic
+                self.assertEqual((diag["stage"], diag["epoch"], diag["access_unit"], diag["sample"], diag["byte"]),
+                                 ("framing", 7, 2, start + 2 * ace.N, origin + used))
+                # The error in the clone leaves the original lookahead intact.
+                with reader.finish() as last:
+                    self.assertEqual((last.info().sample_rate, last.info().source_byte_offset), (48000, base))
+                self.assertIs(reader.finish(), ooa.END)
+
+                window = wire[base - origin:]
+                self.assertEqual(self.library.dts_uhd_find_sync(window).offset, 0)
+                found = self.library.dts_uhd_find_sync(window, expected_offset=diag["byte"] - base, at_end=True)
+                self.assertEqual((found.status, found.offset, found.sample_rate), (ooa.OK, len(pending) - 3, 44100))
+                branch.reset(epoch=8, start_sample=-123, source_byte_offset=base + found.offset)
+                split = found.offset + found.frame_bytes
+                self.assertEqual(branch.push(window[found.offset:split]), (len(sync), None))
+                a, b = branch.decode([window[split:]])
+                with a, b:
+                    one, two = a.info(), b.info()
+                    self.assertEqual((one.source_byte_offset, one.access_unit), (origin + used - 3, 0))
+                    self.assertEqual((one.sample_rate, two.sample_rate), (44100, 44100))
+                    self.assertEqual((one.start_sample, two.start_sample, two.epoch), (-123, -123 + ace.N, 8))
+                    pcm = concatenate((a.copy(), b.copy()))
+                for channel, values in enumerate(ace.expected(True, 2)):
+                    ace.compare(pcm[channel], values, channel)
+
     def test_clone_pending_au_and_preroll_at_new_origin(self):
         if not self.library.can_clone_dts_native_ace():
             self.skipTest("this ACE reader cannot be cloned")

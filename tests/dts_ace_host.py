@@ -196,6 +196,86 @@ def check_sync(library, tool, path, data, dump):
                 raise AssertionError((start, result))
         elif result.status != ooa.OK or (start + result.offset, result.frame_bytes) != next_key:
             raise AssertionError((start, result, next_key))
+    return offsets
+
+
+def recover_ace_tail(reader, library, data, offsets, target, lost, origin):
+    """Find the new stream using the last delivered AU and the actual error."""
+    import ooa
+    pos = offsets[target] - lost
+    damaged = data[:pos] + data[offsets[target]:]
+    reader.reset(epoch=1, source_byte_offset=origin)
+    base = origin
+    try:
+        for frame in reader.decode([damaged]):
+            with frame:
+                base = frame.info().source_byte_offset + frame.dts_info().access_unit_bytes
+    except ooa.Error as error:
+        diag = error.diagnostic
+        # One missing padding byte reaches the next probe. Three missing
+        # bytes break the ACE payload before the pending block is delivered.
+        stage, failed = ("framing", target) if lost == 1 else ("carrier", target - 1)
+        if (error.status_name != "corrupt" or diag["stage"] != stage or
+                (diag["access_unit"], diag["sample"], diag["byte"]) !=
+                (failed, failed * ace.N, origin + offsets[failed])):
+            raise AssertionError((target, lost, diag)) from error
+    else:
+        raise AssertionError(f'accepted damaged AU before {target}')
+
+    # Keep the AU still waiting for lookahead. The diagnostic may be
+    # either before or after the true beginning of the next sync.
+    window = memoryview(damaged)[base - origin:]
+    found = library.dts_uhd_find_sync(window, expected_offset=diag["byte"] - base, at_end=True)
+    if found.status != ooa.OK or base + found.offset != origin + pos:
+        raise AssertionError((target, lost, found))
+    return window[found.offset:], base + found.offset
+
+
+def check_ace_recovery(library, tool, data, offsets, pcm, prediction, profile):
+    """Compare reset with a fresh cold decoder and preroll with continuous PCM."""
+    origin = (1 << 35) + 19
+    stride = ace.N * 10
+    with library.dts_reader(presentation="native_ace_v1", ace_prediction=prediction,
+                            ace_spectral_profile=profile) as reader:
+        # Bounds measured on this pinned stream only.
+        for target, warmup in ((93, 1), (187, 3)):
+            _, cold = ace.decode(tool, data[offsets[target]:], prediction=prediction,
+                                 **(ENVELOPE if profile == "envelope_v1" else {}))
+            full = pcm[target * stride:]
+            if (cold[::10].tobytes() != full[::10].tobytes() or
+                    cold[warmup * stride:].tobytes() != full[warmup * stride:].tobytes()):
+                raise AssertionError((target, prediction, profile, "LFE or warmed PCM"))
+            words = (memoryview(x)[:warmup * stride].cast("B").cast("I") for x in (cold, full))
+            last = max((n // 10 for n, (x, y) in enumerate(zip(*words)) if x != y), default=-1)
+            print("ACE recovery", prediction, profile, target, "last difference", last)
+
+            for lost, skip in ((1, 0), (3, 0), (1, warmup), (3, warmup)):
+                tail, base = recover_ace_tail(reader, library, data, offsets, target, lost, origin)
+                first = target + skip
+                # Media3 supplies the clock and the lengths of the preroll AUs.
+                start = offsets[first] - offsets[target]
+                reader.reset(epoch=2, start_sample=first * ace.N, source_byte_offset=base + start)
+                for i in range(target, first):
+                    reader.preroll(tail[offsets[i] - offsets[target]:offsets[i + 1] - offsets[target]])
+
+                reference = full if skip else cold
+                count = 0
+                chunks = (tail[i:i + 73] for i in range(start, len(tail), 73))
+                for au, frame in enumerate(reader.decode(chunks), first):
+                    with frame:
+                        info, meta, scene = frame.info(), frame.ace_info(), frame.copy()
+                    if ((info.epoch, info.access_unit, info.source_byte_offset, info.start_sample) !=
+                            (2, au - first, origin + offsets[au] - lost, au * ace.N) or
+                            (info.sample_rate, info.sample_count, info.delay_samples) != (48000, ace.N, 0) or
+                            (meta.binding, meta.lookahead_samples, len(scene.planes)) != ("partial", ace.N, 10)):
+                        raise AssertionError((au, info, meta))
+                    offset = (au - target) * stride
+                    for ch, plane in enumerate(scene.planes):
+                        if plane.tobytes() != reference[offset + ch:offset + stride:10].tobytes():
+                            raise AssertionError((prediction, profile, target, lost, skip, au, ch))
+                    count += 1
+                if count != len(offsets) - first:
+                    raise AssertionError((target, skip, count))
 
 
 def main():
@@ -276,16 +356,18 @@ def main():
     check(args.host, args.tool, tuple(ace.pair_switches()), 10)
     if args.androidx:
         data = ace.read_androidx(args.androidx)
+        offsets = None
         if args.androidx_dump:
-            check_sync(library, args.tool, args.androidx, data, args.androidx_dump)
+            offsets = check_sync(library, args.tool, args.androidx, data, args.androidx_dump)
         rows = ace.inspect(args.tool, data)
         if len(rows) != 234 or [i for i, row in enumerate(rows) if row['sync']] != [0, 93, 187]:
             raise ValueError('expected the demuxed AndroidX DTS-UHD sample')
         units = [data[r['offset']:r['offset'] + r['bytes']] for r in rows]
-        check(args.host, args.tool, units, 10)
-        if envelope:
-            for prediction in ('uniform11', 'unary21'):
-                check(args.host, args.tool, units, 10, prediction=prediction, envelope=True)
+        for profile in (("default", "envelope_v1") if envelope else ("default",)):
+            for prediction in ("uniform11", "unary21"):
+                pcm = check(args.host, args.tool, units, 10, prediction=prediction, envelope=profile == "envelope_v1")
+                if offsets is not None and library.abi >= (1, 100):
+                    check_ace_recovery(library, args.tool, data, offsets, pcm, prediction, profile)
         if args.seek_host:
             lengths = ' '.join(str(len(unit)) for unit in units)
             subprocess.run([args.seek_host, '--androidx', args.androidx], input=lengths, text=True, check=True)

@@ -424,6 +424,8 @@ ABI 1.99 起，检查 `abi_minor`、`written_size` 覆盖 `dts_uhd_find_sync`，
 
 `dts_preroll` 只建立历史。首个正式 AU 仍从配置指定的起点开始。`dts_clone` 保留解码历史、半包、待交付的 PCM 及对应元数据。`dts_reset` 清除这些状态，保留预测选择及外部映射。两种输入模式均须从同步 AU 开始。
 
+失步回查时，应保留最后一次交付的 AU 之后已读的全部字节，其中可能包含仍在等待前瞻的完整包。`diagnostic.source_byte_offset` 已计入待交付包的长度。重启后，前瞻决定何时交付 PCM，预卷决定能恢复多少重叠窗与预测历史。[实测结果](VALIDATION.md#ace-失步后的-pcm)随接入点和频谱配置变化。精确跳转可从已验证的更早位置预卷，或恢复解码器快照。
+
 `ooa_dts_config.ace` 按完整字段组读取，旧结构的尾部填充保持忽略。默认的 `OOA_DTS_ACE_UNIFORM11` 采用表 9-56 的预测码。`OOA_DTS_ACE_UNARY21` 选择[实验规则](formats/dts-uhd.md#位分配预测)。若制作记录给出全部声道的编码顺序，填写 `source_count` 和 `source_roles`，按低频、单声道、立体声对排列。双声道流按左、右排列，分别编码的单声道按实际信号顺序排列。ABI 1.65 起，完整角色集合还能区分两种可能的[呈现头](formats/dts-uhd.md#声道顺序)。若两种解释同时成立且无法选出唯一声明，载体阶段返回 `OOA_UNSUPPORTED`。声明已确定、编码顺序与掩码或流分组冲突时，绑定阶段返回 `OOA_BINDING_UNRESOLVED`。
 
 **频谱配置。** ABI 1.98 加入实验配置 [`envelope_v1`](formats/dts-uhd.md#宿主频谱配置)。查询 `OOA_CAP_DTS_DECODE` 时组合 `OOA_DTS_NATIVE_ACE | OOA_DTS_ACE_ENVELOPE_V1`，按需再加 `OOA_SCENE_CLONEABLE` 或 `OOA_DTS_UHD_REM`。确认支持后，在读取器的 `required_flags` 中仅加入配置位。`ace.prediction` 独立选择。
