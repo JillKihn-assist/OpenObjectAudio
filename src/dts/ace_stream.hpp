@@ -48,9 +48,17 @@ struct Stream {
     }
 };
 
+// Captured only while tracing. Prediction history stores the refined levels.
+struct StreamTrace {
+    std::array<Bands<double>, 2> initial_lognorm{};
+    Bands<int> estimated{};
+    int intercept{-1}; // Q10, or -1 when no curve was searched.
+    std::array<unsigned, 5> marks{};
+};
+
 // Stream header, band allocation, shape reconstruction and level refinement.
-void decode_stream(Bits&, Stream&, const Stream* previous);
-void read_allocation(Bits&, Stream&, const Stream* previous);
+void decode_stream(Bits&, Stream&, const Stream* previous, StreamTrace* trace = nullptr);
+void read_allocation(Bits&, Stream&, const Stream* previous, StreamTrace* trace = nullptr);
 void read_bands(Bits&, Stream&);
 void normalize(std::span<float> values, float gain);
 unsigned region(unsigned band);

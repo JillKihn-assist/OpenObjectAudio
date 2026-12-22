@@ -160,7 +160,7 @@ void scale(Stream& s) {
 }
 } // namespace
 
-void decode_stream(Bits& bits, Stream& s, const Stream* previous) {
+void decode_stream(Bits& bits, Stream& s, const Stream* previous, StreamTrace* trace) {
     const unsigned payload = bits.left();
     s.coding_mode = bits.unary(4);
     s.first = s.channels == 2 && s.coding_mode == 3 ? 1 : 0;
@@ -185,12 +185,20 @@ void decode_stream(Bits& bits, Stream& s, const Stream* previous) {
         s.alloc_max[band] = static_cast<int>(s.active * config.alloc_max[band] +
                                             (s.channels == 2 ? config.size[band] : 0));
     }
-    read_allocation(bits, s, previous);
+    if (trace) {
+        trace->initial_lognorm = s.lognorm;
+        trace->marks[0] = bits.used();
+    }
+    read_allocation(bits, s, previous, trace);
+    if (trace) trace->marks[1] = bits.used();
     first_budget(s);
     refine(bits, s, s.refinement, false);
+    if (trace) trace->marks[2] = bits.used();
     s.unallocated = static_cast<int>(bits.left()) - std::accumulate(s.alloc.begin(), s.alloc.end(), 0);
     read_bands(bits, s);
+    if (trace) trace->marks[3] = bits.used();
     refine(bits, s, late_budget(s, bits.left()), true);
+    if (trace) trace->marks[4] = bits.used();
     scale(s);
 }
 

@@ -16,7 +16,7 @@ ooa_streams inspect dts-ace input.mp4 --coded-stream 1
 ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 ```
 
-`inspect dts-ace` 在 FTOC 之后继续核对元数据、流组成、带宽、各段长度和填充。同步帧列出布局。预测帧继承最近的配置。频谱、低频和时域信号由 `decode` 检查和恢复。输入须从同步帧开始。解码错误会报告当前 AU 的字节偏移，撤销本次创建的文件。
+`inspect dts-ace` 在 FTOC 之后继续核对元数据、流组成、带宽、各段长度和填充。同步帧列出布局。预测帧继承最近的配置。频谱、低频和时域信号由 `decode` 检查和恢复。输入须从同步帧开始。解码错误会报告当前 AU 的字节偏移，撤销本次创建的 PCM 文件，保留已写入的[逐流诊断](#向量分区与顶端频带)。
 
 普通 MP4 和分片 MP4 用 `--coded-stream N` 选择从零开始的文件轨道序号，计入视频及其他音轨。[原生索引](../../src/dts/uhd_mp4.cpp)核对样本条目、`udts`、本地媒体范围与连续解码时间。接受单呈现主流、表示类型 0、一个类型 1 的 ACE 音频块和每样本 1,024 个采样点。Profile 2 的 `dtsx` 限 48 kHz，Profile 3 的 `dtsy` 支持 44.1 和 48 kHz。呈现数按附录 B 的编码值加一解释。每个 MP4 样本应恰好包含一个 AU，样本表或分片标志应与同步字一致。每个同步帧的声道掩码按角色和仰角核对。检查结果中 `offset` 按选定轨道的裸流字节计，`source_byte` 为文件内的样本起点。输出保留全部编码样本，含编辑列表以外的预卷。
 
@@ -213,7 +213,7 @@ ooa_streams decode dts-ace input.dtsx audio.f32le --ace-refinement per-bin-tail
 
 ## 掩蔽估算
 
-[表 9-63](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=175)给出了从突出量到预算增量的换算与限幅，原文中 `compute_unmasked_levels` 的具体算法待确认。`ooa_streams decode dts-ace` 用 `--ace-masking` 比较两种 OOA 估算。选项对整条流固定，直接作用于模型 0、2 和 3，后续差分预测沿用相应配额。C、Python 和 `ooa` 文件渲染继续使用 `peak`。
+[表 9-63](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=175)给出了从突出量到预算增量的换算与限幅，原文中 `compute_unmasked_levels` 的具体算法待确认。`ooa_streams decode dts-ace` 用 `--ace-masking` 比较两种 OOA 估算。选项对整条流固定，直接作用于模型 0、2 和 3，后续差分预测沿用相应配额。C、Python 和 `ooa` 文件渲染默认使用 `peak`，也可选择[实验配置 `envelope_v1`](#宿主频谱配置)。
 
 ```sh
 ooa_streams decode dts-ace input.dtsx audio.f32le --ace-masking envelope \
@@ -443,6 +443,35 @@ AU 161 使用模型 1，配额可直接算出。频谱后余 8 位用于末轮�
 AU 164 第 9、10 带都没有局部峰值调整，共用 Q10 截距。区间传播给出的截距范围为 5,143–5,324，两带配额只可能是 `(53,50)`、`(54,50)`、`(54,51)`、`(55,51)`、`(55,52)`。逐组重读 AU 165、166 的差分码，只有最后一组满足两带的字母表约束。第 10 带从 5,268 起达到 52 位。5,268 和 5,269 的全部基础配额相同，搜索取可支付的最大截距。排除这些平台上的非末点后，留下 30 个候选截距，最小 5,269，最大 5,324。给其他各带保留各自的最低开销后，第 20 带最多可增加 50 位。这些是上述规则下的必要条件，区间内的各带极值可能来自不同历史。
 
 实际重放时，AU 164 第 19、20 带的对数均方根分别为 −8,649 和 −8,276 个 Q10 单位。第 20 带有 176 个频点，局部峰值增量为 `floor(373 × 176 / 1024) = 64` 位。第 0、3、8 带另增加 26、2、38 位。得到的截距为 5,235，第 9、10 带分到 54、51 位，最终在 AU 166 第 157 位遇到越界码。若固定其余带的实际调整，在截距 5,269 处只余 34 位可用于第 20 带的增量。该差额衡量末带对整条分配曲线的影响。真实掩蔽函数和各带正确配额仍需独立参考。
+
+### 向量分区与顶端频带
+
+给 `ooa_streams decode dts-ace` 加上 `--ace-trace FILE`，工具会新建 JSON Lines 文件，每条全频流写一行，包括预卷。路径已存在时命令报错。以下位置均从零计。
+
+| 字段 | 含义 |
+|---|---|
+| `au`、`offset`、`sync` | 当前输入 AU、裸流字节偏移、同步标志。合成前瞻和丢弃预卷都保留原始计数 |
+| `stream`、`channels`、`coding_mode` | 全频流序号、声道数和编码模式。模式 1 的记录到此结束 |
+| `active`、`coded_bands`、`model` | 有效声道数、编码频带数和位分配模型。仅有编码带时提供模型 |
+| `intercept`、`parameter` | 选定曲线的 Q10 截距和斜率索引。跳过曲线搜索时截距为 −1，省略斜率 |
+| `masking`、`peak` | 当前掩蔽规则及其给各编码带估算的增量，单位为位。在模型 2 扣减步长及显式调整前记录 |
+| `lognorm_0`、`lognorm_1` | 各有效声道在首轮精化前的编码带对数范数 |
+| `alloc`、`refinement`、`unallocated` | 编码带的首轮精化后配额、每个有效声道的首轮码宽和全流余额。精化前逐带配额为 `alloc + refinement × active` |
+| `marks` | 流内位偏移，依次为分配字段起点、分配字段结束、首轮精化结束、频谱结束和末轮精化结束 |
+
+全频载荷读码出错时，最后一行附上 `failed_stream`、`failed_bit` 和 `error`。位偏移指向报错时的读指针，标准错误输出也会报告流号和读指针。帧目录和低频载荷错误沿用 AU 级报告。
+
+```sh
+ooa_streams decode dts-ace input.dtsx out.f32le --ace-prediction unary21 \
+  --ace-refinement per-bin-tail --ace-partition centered --ace-trace trace.jsonl
+python3 -B tools/dts_ace_mono.py build/ooa_streams --androidx input.dtsx --pdf ts_103491v010201p.pdf --partition centered
+```
+
+在 AndroidX 样本上，使用 `peak`、`unary21` 和 `per-bin-tail` 时，`joint`、`component` 和 `centered` 都在 AU 166 字节 128,005 停止。单声道流第 10 带从第 157 位起读到 `111000`，报错时读指针在第 163 位。从同步 AU 93 起读，错误在片段 AU 73，换算回整文件仍是字节 128,005。
+
+三种分区下，AU 162 和 164 的单声道逐带配额相同。AU 163 有两带相差 1 位，截距在 `joint` 下为 5,457，另两种为 5,459。AU 164 第 9、10 带的精化前配额均为 `(54,51)`，截距为 5,235，第 20 带掩蔽估算为 64 位。
+
+`dts_ace_mono.py --partition` 选择局部峰值重放的分区，默认 `joint`。独立的包络对照固定使用 `centered`。在 `centered` 下重放局部峰值时，AU 161 末轮余 6 位，AU 163 剩 132 组配额。AU 164 的截距区间、第 9、10 带候选、必要条件 `(55,52)` 和第 20 带至多 50 位的上界与 `joint` 相同。三种分区下第 20 带的实际估算均超过该上界。这个矛盾约束了局部峰值估算，正确掩蔽公式仍需独立参考。
 
 ### 逐带包络复算
 

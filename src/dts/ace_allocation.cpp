@@ -101,7 +101,7 @@ void read_adjustments(Bits& input, const Stream& s, Bands<int>& extra) {
 
 // Tables 9-61..62. Search the Q10 intercept. Keep the suffix at the
 // guaranteed budget and raise interior gaps to the smallest VQ budget.
-Bands<int> curve(const Stream& s, int budget, const Bands<int>& extra) {
+Bands<int> curve(const Stream& s, int budget, const Bands<int>& extra, StreamTrace* trace) {
     const auto& config = tables::bands(s.rate);
     const int slope = 82 + 8 * static_cast<int>(s.parameter);
     const int guaranteed = static_cast<int>(s.active);
@@ -128,6 +128,7 @@ Bands<int> curve(const Stream& s, int budget, const Bands<int>& extra) {
         else hi = mid;
     }
     cost(lo);
+    if (trace) trace->intercept = lo;
     return result;
 }
 
@@ -155,9 +156,9 @@ void differential(Bits& input, Stream& s, const Bands<int>& reference, unsigned 
     }
 }
 
-void foundation(Bits& input, Stream& s, bool basic) {
+void foundation(Bits& input, Stream& s, bool basic, StreamTrace* trace) {
     Bands<int> base{};
-    if (basic) base = curve(s, static_cast<int>(input.left()) - (s.active == 1 ? 60 : 72), {});
+    if (basic) base = curve(s, static_cast<int>(input.left()) - (s.active == 1 ? 60 : 72), {}, trace);
     const auto shift = input.unary(7);
     const auto largest = *std::max_element(s.alloc_max.begin(), s.alloc_max.begin() + s.coded_bands);
     const auto k = input.uniform(static_cast<unsigned>(largest >> shift) + 1);
@@ -171,7 +172,7 @@ void foundation(Bits& input, Stream& s, bool basic) {
 }
 } // namespace
 
-void read_allocation(Bits& input, Stream& s, const Stream* previous) {
+void read_allocation(Bits& input, Stream& s, const Stream* previous, StreamTrace* trace) {
     const auto inactive = count(input, s.effective_bands + 1, s.predictive,
                                 previous ? s.effective_bands - previous->coded_bands : 0);
     s.coded_bands = s.effective_bands - inactive;
@@ -206,21 +207,22 @@ void read_allocation(Bits& input, Stream& s, const Stream* previous) {
             differential(input, s, {}, 0, 0);
         }
     } else if (s.model == 5) {
-        foundation(input, s, basic);
+        foundation(input, s, basic, trace);
     } else {
         Bands<int> extra{};
         if (s.model != 1) extra = estimated_adjustments(s, static_cast<int>(input.left() + input.used()));
+        if (trace) trace->estimated = extra;
         if (s.model == 3) {
             int estimate = static_cast<int>(s.coded_bands);
             for (unsigned b = 0; b < s.coded_bands; ++b) {
                 const int quantum = step(s, b);
                 estimate += (extra[b] + quantum / 2) / quantum;
             }
-            const auto base = curve(s, static_cast<int>(input.left()) - estimate, extra);
+            const auto base = curve(s, static_cast<int>(input.left()) - estimate, extra, trace);
             differential(input, s, base, s.coded_bands, static_cast<int>(s.active));
         } else {
             read_adjustments(input, s, extra);
-            s.alloc = curve(s, static_cast<int>(input.left()), extra);
+            s.alloc = curve(s, static_cast<int>(input.left()), extra, trace);
         }
     }
     // Tables 9-62 and 9-68 assign only coded bands. This experiment

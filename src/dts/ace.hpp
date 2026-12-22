@@ -6,7 +6,9 @@
 #include "ace_stream.hpp"
 #include <ooa/dts_uhd_probe.hpp>
 #include <ooa/dts_uhd_objects.hpp>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <ooa/speaker_layout.hpp>
 #include <vector>
 
@@ -47,7 +49,16 @@ struct AllocationStats {
     AllocationStats& operator+=(const AllocationStats& other);
 };
 
+// Where the most recent decode stopped inside a full-range stream payload.
+struct StreamFailure {
+    unsigned stream{}, bit{};
+};
+
 class Decoder {
+public:
+    // Called once per full-range stream after it decoded, for diagnostics.
+    using Observer = std::function<void(unsigned stream, const Stream&, const StreamTrace&)>;
+private:
     struct Lane {
         Stream previous;
         Synthesis synthesis;
@@ -59,16 +70,19 @@ class Decoder {
     std::vector<Plane> output_;
     DecodeOptions options_;
     AllocationStats stats_;
+    std::optional<StreamFailure> failure_;
     std::span<const Plane> pcm();
 public:
     explicit Decoder(DecodeOptions options = {}) : options_(options) {}
     // One lookahead AU. Output borrows decoder storage until the next
     // operation. A failed decode terminates this stream.
-    std::span<const Plane> decode(const Packet&, bool sync);
+    std::span<const Plane> decode(const Packet&, bool sync, const Observer& observe = {});
     std::span<const Plane> finish();
     const Format& format() const noexcept { return format_; }
     // Statistics belong to the most recent input, one AU ahead of its PCM.
     const AllocationStats& allocation_stats() const noexcept { return stats_; }
+    // Set when a full-range stream payload failed to decode.
+    const std::optional<StreamFailure>& failure() const noexcept { return failure_; }
 };
 
 } // namespace ooa::dts::ace
