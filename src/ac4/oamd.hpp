@@ -46,8 +46,10 @@ public:
     void set_bind_divergence(bool enabled) noexcept { bind_divergence_ = enabled; }
     void set_bind_width(bool enabled) noexcept { bind_width_ = enabled; }
     void set_bind_anchors(bool enabled) noexcept { bind_anchors_ = enabled; }
+    // lfe_first marks signal 0 as an explicit LFE (b_lfe, no render fields).
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
-                                                   bool independent, unsigned frame_samples, bool iframe_global);
+                                                   bool independent, unsigned frame_samples, bool iframe_global,
+                                                   bool lfe_first = false);
     // Consume the core portion, preserving its own predictors. Only the
     // timing of this AU can be shared with the full reconstruction.
     [[nodiscard]] std::vector<ObjectUpdate> decode_downmix(BitReader& bits, unsigned objects, bool independent,
