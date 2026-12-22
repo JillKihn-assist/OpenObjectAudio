@@ -18,4 +18,4 @@ cmake --build build-fdp --target ooa_shared ooa_streams ooa_mpegh_cpe_tests
 ctest --test-dir build-fdp -R 'mpegh_(cpe|fdp)' --output-on-failure
 ```
 
-`ooa.mpegh_fdp_python` 在启用选项时获得 `--rom` 并运行完整对照，未启用时只确认需要预测的 AU 返回 `unsupported MPEG-H FDP`。默认 SDK 请使用独立的构建目录，已有目录可通过 `-DOOA_MPEGH_FDP=` 关闭此选项并重新编译。
+`ooa.mpegh_fdp_python` 在启用选项时获得 `--rom` 并运行完整对照，未启用时验证普通声道的 FDP 标志置位即返回 `unsupported MPEG-H FDP`，覆盖完整 AU、截断间距和窄带帧。默认 SDK 请使用独立的构建目录，已有目录可通过 `-DOOA_MPEGH_FDP=` 关闭此选项并重新编译。

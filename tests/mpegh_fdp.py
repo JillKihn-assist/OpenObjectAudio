@@ -36,7 +36,8 @@ class Availability(unittest.TestCase):
         # The disabled decoder stops at fdp_data_present even when the
         # following spacing index is incomplete or the band limit is low.
         first, second = payloads(VOICED)[:2]
-        for au in (second, second[:4], payloads(NARROW)[1]):
+        # Common long window, max_sfb=0 on both sides, indices 200/120.
+        for au in (second, second[:4], bytes.fromhex('0802191c84c8bc20')):
             with self.subTest(size=len(au)), \
                     library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
                 self.assertEqual(reader.push(first)[1].frames, N)
