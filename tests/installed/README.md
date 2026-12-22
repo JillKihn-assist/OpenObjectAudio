@@ -38,7 +38,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 
 `ooa.installed_python` 从 `OpenObjectAudio_PYTHON_DIR` 导入安装的 [Python 封装](../../docs/PYTHON.md)，加载安装的共享库。SDK 带 `bin/ooa` 时以它的输出作为 PCM 与身份参考。核心 SDK 中验证缺少解码后端时的能力错误。库报告的 ABI 与安装头文件一致，能力项与头文件的 `OOA_CAP_*` 顺序一致，带 CLI 时与 `ooa capabilities` 逐字段相同。
 
-`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。ABI 1.99 核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;dts_uhd_objects;dts_uhd_sync"`，ABI 1.71 的 `read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects"`。验证 ABI 1.70 的 `read` SDK 时，列表保留到 `mpegh_fd_bed`。
+`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。ABI 1.99 和 1.100 核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;dts_uhd_objects;dts_uhd_sync"`，ABI 1.71 的 `read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects"`。验证 ABI 1.70 的 `read` SDK 时，列表保留到 `mpegh_fd_bed`。
 
 [`tools/build_sdk.py`](../../docs/SDK_BUILD.md) 在迁移安装目录后自动运行本工程，并传入构建树中可用的测试素材生成器。配置 `OOA_EXPECTED_FEATURES` 后，同一 [S-ADM C11 宿主](../adm_serial_host_tests.c)按 `adm_read` 的启用状态测试逐帧交付或功能缺席时的返回值。手工配置可选用以下参数。
 

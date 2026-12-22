@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（OOA）为播放器、音频工具和研究应用提供对象音频处理库 `libooa`。宿主可以读取每条源信号的 PCM、声道或对象身份、空间位置和增益变化，也可以将场景渲染到扬声器或耳机。音频设备、播放队列和用户界面由宿主管理。
 
-**0.2.0 开发预览 · C ABI 1.99 · C++20**
+**0.2.0 开发预览 · C ABI 1.100 · C++20**
 
 [支持矩阵](docs/SUPPORT.md) · [构建 SDK](docs/SDK_BUILD.md) · [C 接口与 CLI](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [宿主示例](examples/README.md)
 

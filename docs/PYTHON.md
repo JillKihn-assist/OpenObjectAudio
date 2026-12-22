@@ -747,7 +747,7 @@ with library.dts_reader(presentation="hd_objects_v1") as reader:
 
 `library.dts_uhd_find_sync(data, *, at_end=False, expected_offset=0)` 接受 `bytes`、`bytearray` 或连续的 `memoryview`。返回的 `DtsUhdSync` 沿用 [C 接口](HOST_API.md#dts-uhd-裸流同步定位)的字段及状态。偏移和长度均按字节计。一次调用直接借用 `bytes`，对其他输入制作一份快照。
 
-从裸流中途接入时默认查找第一个完整同步 AU。失步后，窗口可以从上一包开始。把预计的后继帧起点相对窗口首字节的偏移传给 `expected_offset`，取值范围为 0 到窗口字节数，含两端。Python 封装使用 ABI 1.99 的原生探针，依次选择正好从预计位置开始的同步帧、跨过该位置的同步帧、后续同步帧。完全位于预计位置之前的帧会跳过。
+从裸流中途接入时默认查找第一个完整同步 AU。失步后，窗口可以从上一包开始。把预计的后继帧起点相对窗口首字节的偏移传给 `expected_offset`，取值范围为 0 到窗口字节数，含两端。封装依次选择正好从预计位置开始的同步帧、跨过该位置的同步帧、后续同步帧。非零偏移优先调用 ABI 1.100 的 `dts_uhd_recover_sync`。加载 1.99 库或较短函数表时，封装通过 `dts_uhd_find_sync` 执行同一选择规则。完全位于预计位置之前的帧会跳过。
 
 下面的函数从当前文件位置开始，返回绝对偏移及帧信息。可选的 `boundary` 为错误诊断中的绝对字节位置，与文件位置使用同一原点。
 
