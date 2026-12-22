@@ -253,8 +253,15 @@ class EightChannelTests(unittest.TestCase):
         seed = predictor([256], state=[3])
         data = surround(filters={(0, 6): ('0', seed)})
         self.compare(data, pcm((10, 20, 30, 40, 73 if i == 0 else 140, 80, 50, 60) for i in range(40)))
+        # As a FIR state, 3 is the preceding sample: 3 + 70 * (i + 1).
         fir = surround(filters={(0, 6): (seed, '0')})
-        self.compare(fir, None, error='unsupported_filter_state')
+        expected = pcm((10, 20, 30, 40, 3 + 70 * (i + 1), 80, 50, 60) for i in range(40))
+        # An explicit selection skips the FFmpeg comparison, which rejects
+        # the field and writes nothing.
+        self.compare(fir, expected, 2)
+        # -256 << 15 is the most negative sample and stays valid.
+        low = surround(filters={(0, 6): (predictor([256], state=[-256], state_bits=10, state_scale=15), '0')})
+        self.compare(low, pcm((10, 20, 30, 40, 70 * (i + 1) - 8388608, 80, 50, 60) for i in range(40)), 2)
         if EXTERNAL:
             with self.assertRaises(subprocess.CalledProcessError) as failed:
                 reference(fir)

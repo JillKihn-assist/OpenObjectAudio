@@ -10,8 +10,8 @@ import unittest
 
 from truehd_fourth import THREE, evolution, fourth, matrix, minor
 from truehd_render import LAYOUTS, RAMP_64, RenderCase, points, timeline
-from truehd_matrix import rate_vector, six_channel, segment
-from truehd_probe import SMPTE_TIMESTAMP, unit
+from truehd_matrix import predictor, rate_vector, six_channel, segment
+from truehd_probe import SMPTE_TIMESTAMP, major, unit, word
 from truehd_render_clock import FRAMES, WRAP, levels, stream
 
 
@@ -114,6 +114,57 @@ class SeekTests(SeekCase):
                 stats = self.check_ranges(data, pcm, 6, [(size, 1), (0, size+1), (size-3, 4)],
                                           '--presentation', '1', '--interval', '27')
                 self.assertEqual(stats['sample_rate'], rate)
+
+    def test_explicit_fir_state(self):
+        # Column 0 runs x[n] = 2x[n-1] - x[n-2] + 1. A seed (newest, older)
+        # gives x[k] = newest + (k+1)(newest-older) + (k+1)(k+2)/2.
+        def series(newest, older, count):
+            return [newest + (k+1) * (newest-older) + (k+1) * (k+2) // 2 for k in range(count)]
+
+        def fir(*state):
+            return predictor([256, -128], scale=1, state=state or None)
+
+        def fold(rows):
+            check = 0
+            for row in rows:
+                for column, sample in enumerate(row):
+                    for byte in ((sample & 0xffffff) << column).to_bytes(4, 'little'):
+                        check ^= byte
+            return check
+
+        def stream(restart_filter, after):
+            header = major('', 0x3c, 0, 2)
+            rest = (-5, 6, 7, -8)
+            # AU 1 depends on AU 0, then its second block replaces the history.
+            left = series(-3, 9, 48) + series(50, -20, 32)
+            rows = [(x, -4, *rest) for x in left]
+            units = [unit(header, [segment(0, (1, -4), filters={(0, 0): (fir(-3, 9), '0')}),
+                                   segment(2, rest)], input_timing=65496)]
+            units += [unit(b'', [segment(0, (1, -4), time=None, lengths=(8, 32),
+                                         filters={(1, 0): (fir(50, -20), '0')}),
+                                 segment(2, rest, time=None)], input_timing=0)]
+            # The restart clears the carried history. The minor AU ends 13
+            # samples early, so 67 of the 80 restarted samples remain.
+            units += [unit(header, [segment(0, (1, -4), time=80, filters={(0, 0): (restart_filter, '0')}),
+                                    segment(2, rest, time=80, check=fold(rows))], input_timing=40)]
+            trim = word(0xd234) + word(0xe000 + 13)
+            units += [unit(b'', [segment(0, (1, -4), time=None) + trim, segment(2, rest, time=None) + trim],
+                           input_timing=80)]
+            rows += [(x, -4, *rest) for x in after[:67]]
+            return units, b''.join(struct.pack('<6f', *(v / 2**23 for v in row)) for row in rows)
+
+        units, pcm = stream(fir(-11, 4), series(-11, 4, 67))
+        data = b''.join(units)
+        cuts = [(0, 147), (100, 30), (47, 3), (81, 66), (120, 27), (5, 1), (146, 1)]
+        for limit in (8, 1):
+            with self.subTest(limit=limit):
+                self.check_ranges(data, pcm, 6, cuts, '--presentation', '1', '--interval', '40',
+                                  '--max-checkpoints', str(limit))
+        # A file that starts at the second restart needs only its seed.
+        self.check_ranges(b''.join(units[2:]), pcm[80*24:], 6, [(0, 67), (41, 26)], '--presentation', '1')
+        # Without a seed the restarted filter starts from zero history.
+        units, pcm = stream(fir(), series(0, 0, 67))
+        self.check_ranges(b''.join(units), pcm, 6, [(0, 147), (90, 57)], '--presentation', '1')
 
     def test_presentations(self):
         data = fourth(assignment=[*range(1, 12), 0])
