@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Project the AndroidX mono history onto the AU 165/166 Golomb alphabets.
 
-Use OOA's local peaks, unary21, per-bin-tail and low-resolution VQ
-interpretation. The stream tool supplies byte boundaries only. No
-assumption is made on the balance after model-4 prediction.
+Compare OOA's peak and envelope estimates with unary21, per-bin-tail
+and low-resolution VQ. Only byte boundaries come from the stream tool.
+The sign of the balance after model-4 prediction is unconstrained.
 """
 import argparse
 from collections import Counter
 from dataclasses import replace
+from fractions import Fraction
 from itertools import product
 from math import comb, log2
 from pathlib import Path
@@ -154,6 +155,21 @@ def peak_bounds(h, levels, tables):
     return limits[:h.coded]
 
 
+def envelope_adjustments(h, levels, offsets):
+    """Apply the closed-form decay to Q10 RMS levels using exact fractions."""
+    extra = []
+    envelope = max(0, levels[0][0] + offsets[0])
+    for (level, _), offset, n, limit in zip(levels, offsets, WIDTH, MONO_MAXIMUM):
+        x = max(0, level + offset)
+        envelope = x + (envelope - x) * Fraction(5, 8)**(n // 8)
+        extra.append(min(limit, max(0, (x - envelope) * n // 1024)))
+    total = sum(extra)
+    cap = (len(h.data) - 60) // 2
+    if total > cap:
+        extra = [v * cap // total for v in extra]
+    return extra[:h.coded]
+
+
 def quotas(h, minimum, adjustments, t):
     values = [min(limit, x + y + z) for x, y, z, limit in
               zip(base_curve(t, h.parameter, h.coded, channels=1), h.adjustments, adjustments, MONO_MAXIMUM)]
@@ -200,13 +216,14 @@ def enclose_refinements(h, levels, tables):
     return result
 
 
-def replay(headers, table, tables, reader, minimum_trial):
+def replay(headers, table, tables, reader, *, envelope=False, minimum_trial=None):
     """Follow the actual OOA rules separately from the interval projection."""
     sync_weights = [round(1024 * float(x)) for x in table(10, [22, 22])[1]]
     sync = (None, [0] * 21, sync_weights, None)
     history = [(0, 0)] * 21
     previous = ()
-    for au in range(93, 167):
+    balances = []
+    for au in range(93, 185):
         h = headers[au]
         levels = predict(h, history, sync if au == 93 else tables)
         if h.model == 4:
@@ -218,25 +235,36 @@ def replay(headers, table, tables, reader, minimum_trial):
                 try:
                     current.append(differential(bits, b, ref, h.k, channels=1))
                 except InvalidGolomb:
+                    if envelope:
+                        raise
                     print(f'Replay stopped at AU {au} band {b} bit {start}, reference {ref}, '
                           f'invalid Golomb code {h.data[start:bits.position]}')
                     return
             h = replace(h, start=bits.position)
         else:
-            extra = [0] * h.coded if h.model == 1 else [a for a, _ in peak_bounds(h, levels, tables)]
+            if h.model == 1:
+                extra = [0] * h.coded
+            elif envelope:
+                extra = envelope_adjustments(h, levels, tables[0])
+            else:
+                extra = [a for a, _ in peak_bounds(h, levels, tables)]
             t = intercept(h, tables[3], extra)
             current = quotas(h, tables[3], extra, t)
             if au == 164:
                 rms = [a + x for (a, _), x in zip(levels, tables[0])]
                 print(f'Replay AU {au}: Q10 log RMS bands 19/20 {rms[19:]}, '
                       f'adjustments {extra}, intercept {t}, quotas 9/10 {current[9:11]}')
+            if au == 164 and minimum_trial is not None:
                 # A sensitivity check only. Decode with the original quotas.
                 cost = sum(quotas(h, tables[3], extra[:-1] + [0], minimum_trial))
                 print(f'With bands 0..19 adjustments fixed, band 20 headroom at '
                       f'{minimum_trial}: {len(h.data) - h.start - cost} bits')
+        if au >= 165:
+            balances.append(len(h.data) - h.start - sum(current) - (21 - h.coded))
         corrections, _ = reader.corrections(h, current)
         history = refine(levels, corrections)
         previous = current
+    print(f'Replay AU 165..184 initial balances {balances}')
 
 
 def project(headers, tables, reader):
@@ -321,4 +349,6 @@ if __name__ == '__main__':
     reader = ShapeReader(table)
     print('Assumptions: unary21, per-bin-tail, OOA local peaks and low-resolution VQ')
     minimum_trial = project(headers, tables, reader)
-    replay(headers, table, tables, reader, minimum_trial)
+    replay(headers, table, tables, reader, minimum_trial=minimum_trial)
+    print('Envelope estimate with centered partitions')
+    replay(headers, table, tables, ShapeReader(table, centered=True), envelope=True)

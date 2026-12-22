@@ -220,30 +220,14 @@ def mask_constraints(headers):
     print('  identical AU 164..184 first refinement widths and balances:', [b for _, b in first])
 
 
-def mono_constraints(headers):
-    """Bound AU 164 mono quotas assuming a nonnegative AU 168 balance."""
-    root = headers[164]
-    chain = [headers[i] for i in range(165, 169)]
-    if root.model != 0 or root.coded != 21 or any(root.adjustments) or any(h.model != 4 for h in chain):
-        raise ValueError('unexpected mono prediction chain')
-    # The first trial intercept (4 bits/bin) fits even with the whole
-    # adjustment cap and every Table 10-4 VQ minimum charged.
-    target = len(root.data) - root.start
-    floor = base_curve(4096, root.parameter, root.coded, channels=1)
-    minimum = [2]*8 + [3]*3 + [6]*4 + [8]*2 + [14, 17, 28, 30]
-    cost = sum(map(max, floor, minimum))
-    cap = (len(root.data) - 60) // 2
-    if cost + cap > target:
-        raise ValueError('first curve trial may exceed the mono budget')
-    print(f'Mono AU 164 slope {root.parameter}, first trial <= {cost} + {cap} of {target} bits')
+def mono_paths(chain, floor):
     # Unlike stereo, changing a quota can change the next code's start.
     # Keep separate branches for each tuple of bit positions across the AUs.
     paths = [(tuple(h.start for h in chain), [])]
+    prefixes = []
     for b in range(max(h.coded for h in chain)):
         if b == 10:
-            for p, q in sorted({starts[:2] for starts, _ in paths}):
-                print(f'  band 10 prefixes at AU 165 bit {p}: {chain[0].data[p:p+6]}, '
-                      f'AU 166 bit {q}: {chain[1].data[q:q+6]}')
+            prefixes = sorted({starts[:2] for starts, _ in paths})
         expanded = []
         for starts, bands in paths:
             groups = {}
@@ -257,12 +241,117 @@ def mono_constraints(headers):
                 groups.setdefault(ends, {})[q] = quotas[-1]
             expanded.extend((ends, bands + [costs]) for ends, costs in groups.items())
         paths = expanded
+    return paths, prefixes
+
+
+def mono_head(base, bands, exclusive):
+    """Minimize the final cost for a fixed intercept and differential code path."""
+    # For each prefix retain the cheapest (cost, quotas) ending in a
+    # boosted or unboosted band. Only the latter can precede a strict peak.
+    states = {False: (0, ())}
+    for x, costs in zip(base, bands):
+        best = min(states.values())
+        prior = states.get(False) if exclusive else best
+        states = {}
+        if x in costs:
+            states[False] = best[0] + costs[x], best[1] + (x,)
+        higher = min(((c, q) for q, c in costs.items() if q > x), default=None)
+        if prior and higher:
+            cost, quota = higher
+            states[True] = prior[0] + cost, prior[1] + (quota,)
+        if not states:
+            return None
+    return min(states.values())
+
+
+def mono_neighbours(root, chain, floor, cap):
+    """Bound AU 172 without imposing a sign on any initial balance."""
+    target = len(root.data) - root.start
+    n = chain[0].coded  # AU 165 drops all later bands.
+    window = chain[:172 - 164]
+    paths, _ = mono_paths(window, floor)
+    last = window[-1]
+    tail = 21 - last.coded
+    # The first n base quotas already exceed their VQ floors at 4096.
+    # Each distinct prefix gives one lower bound. Keep its largest
+    # intercept as a candidate when constructing an attainable example.
+    prefixes = {}
+    for t in range(4096, 8192):
+        base = base_curve(t, root.parameter, root.coded, channels=1)
+        if sum(base) > target:
+            break
+        prefixes[tuple(base[:n])] = (t, base)
+    print(f'Mono AU 172: AU 164 Q10 intercept 4096..{t-1}, {len(prefixes)} distinct {n}-band prefixes, '
+          f'{len(paths)} paths, {tail} uncoded bands at one bit each')
+    for exclusive in (True, False):
+        candidates = []
+        for ends, bands in paths:
+            available = len(last.data) - ends[-1] - tail
+            fixed = sum(costs[0] for costs in bands[n:])
+            for head, (t, base) in prefixes.items():
+                best = mono_head(head, bands, exclusive)
+                if best:
+                    cost, quotas = best
+                    candidates.append((cost + fixed - available, -t, quotas, base, available))
+
+        # The bound relaxed the root's total cost. Certify it with a
+        # payable allocation, putting spare bits in the dropped final band.
+        candidates.sort()
+        lower = candidates[0][0]
+        for excess, neg_t, quotas, base, available in candidates:
+            remaining = target - sum(quotas) - sum(base[n:])
+            if excess != lower or remaining < 0:
+                continue
+            initial = list(quotas) + base[n:]
+            initial[-1] += remaining
+            extra = [x - y for x, y in zip(initial, base)]
+            if sum(extra) > cap or initial[-1] > MONO_MAXIMUM[-1]:
+                continue
+            if curve(root, target - sum(extra), channels=1) == base:
+                break
+        else:
+            raise ValueError('no witness for the mono lower bound')
+        previous, balances = initial, []
+        for h in chain:
+            bits = Bits(h.data, h.start)
+            previous = [differential(bits, b, previous[b] if b < len(previous) else 0, h.k, 1)
+                        for b in range(h.coded)]
+            balances.append(len(h.data) - bits.position - sum(previous) - (21 - h.coded))
+        if balances[len(window) - 1] != -lower:
+            raise ValueError('mono witness differs from the differential projection')
+        label = 'exclusive' if exclusive else 'allowed'
+        print(f'  adjacent boosts {label}, minimum {available + lower} coded bits, {available} available, '
+              f'best initial balance {-lower:+d}')
+        print(f'  AU 164 intercept {-neg_t}, adjustments {[(b, x) for b, x in enumerate(extra) if x]}')
+        print(f'  AU 165..184 balances {balances}')
+
+
+def mono_constraints(headers):
+    """Check AU 164 against a nonnegative AU 168 balance and independently bound AU 172."""
+    root = headers[164]
+    chain = [headers[i] for i in range(165, 185)]
+    if root.model != 0 or root.coded != 21 or any(root.adjustments) or any(h.model != 4 for h in chain):
+        raise ValueError('unexpected mono prediction chain')
+    # The first trial intercept (4 bits/bin) fits even with the whole
+    # adjustment cap and every Table 10-4 VQ minimum charged.
+    target = len(root.data) - root.start
+    floor = base_curve(4096, root.parameter, root.coded, channels=1)
+    minimum = [2]*8 + [3]*3 + [6]*4 + [8]*2 + [14, 17, 28, 30]
+    cost = sum(map(max, floor, minimum))
+    cap = (len(root.data) - 60) // 2
+    if cost + cap > target:
+        raise ValueError('first curve trial may exceed the mono budget')
+    print(f'Mono AU 164 slope {root.parameter}, first trial <= {cost} + {cap} of {target} bits')
+    paths, prefixes = mono_paths(chain[:4], floor)
+    for p, q in prefixes:
+        print(f'  band 10 prefixes at AU 165 bit {p}: {chain[0].data[p:p+6]}, '
+              f'AU 166 bit {q}: {chain[1].data[q:q+6]}')
 
     # Ignore the cost of uncoded bands. Reserving tail bits only tightens
     # this necessary condition. The per-band minima may be incompatible.
     valid = {7: set(), 10: set()}
     for ends, bands in paths:
-        budget = len(chain[-1].data) - ends[-1]
+        budget = len(headers[168].data) - ends[-1]
         minima = [min(costs.values()) for costs in bands]
         slack = budget - sum(minima)
         print(f'Mono AU 165..168 ends {ends}, AU 168 budget {budget}, minimum {sum(minima)} {minima}')
@@ -275,6 +364,7 @@ def mono_constraints(headers):
     gap = root.primary[0][4][0] - root.primary[0][3][1] - 16
     print(f'  band 7 base <= {ceiling[7]}, adjustment >= {min(valid[7]) - ceiling[7]}, '
           f'log RMS rise to band 8 >= {gap} Q10 units')
+    mono_neighbours(root, chain, floor, cap)
 
 
 def main():

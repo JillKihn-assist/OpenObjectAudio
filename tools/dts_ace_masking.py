@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Test two log-RMS masking hypotheses on independent AndroidX ACE streams.
+"""Test log-RMS masking hypotheses on independent AndroidX ACE streams.
 
 Use unary21, per-bin-tail and the first nine bands (through the first
 16-bin band). Equal first indices are a test hypothesis, not a syntax rule.
@@ -83,7 +83,7 @@ def spread(headers, tables):
         ratios.append(max(1, Fraction(high[7] - low[6], low[8] - high[7])))
 
     paths = prefixes(headers, 164, *trajectories(headers, 164, 166))
-    q7, q8 = (sorted(set.union(*(p[b][1] for p in paths))) for b in (7, 8))
+    q0, q7, q8 = (sorted(set.union(*(p[b][1] for p in paths))) for b in (0, 7, 8))
     if any(root.adjustments) or max(q7) >= MAXIMUM[7] or max(q8) >= MAXIMUM[8]:
         raise ValueError('unadjusted base plus masking must be below the quota ceiling')
     target = len(root.data) - root.start - 2 * (21 - root.coded)
@@ -98,6 +98,11 @@ def spread(headers, tables):
             bounds.append(Fraction(2 * (min(q7) - x), max(q8) - y + 2))
     print(f'  AU 163: {len(ratios)} width prefixes, AU 164..166: {len(paths)} joint prefixes')
     print(f'  AU 164 quotas: band 7 {intervals(q7)}, band 8 {intervals(q8)}')
+    # An envelope seeded with the first band's own level gives zero
+    # initial boost for every decay constant. Raising other bands can
+    # only lower the intercept from the unadjusted ceiling.
+    print(f'  Band 0 quotas {intervals(q0)}, unboosted ceiling {ceiling[0]}, '
+          f'minimum boost {min(q0) - ceiling[0]}')
     print(f'  Spread ratio <= {max(ratios)}, required > {min(bounds)}')
 
 

@@ -4,20 +4,23 @@
 
 Only the substream boundaries come from ooa_streams. All variants use
 unary21 and per-bin-tail. The selected model-1 and model-4 sequences need
-no masking estimate. Equal primary residuals do not imply equal waveforms.
+no masking estimate. Use their neighbouring explicit controls to choose
+two bands to vary in model 0 and 2. Mid-only is a hypothesis, not syntax.
 """
 import argparse
+from bisect import bisect_right
 from collections import Counter
 from math import log2
 from pathlib import Path
 
-from dts_ace_budget import Bits, WIDTH, ace_tables, inspect, read_androidx, stream_headers
+from dts_ace_budget import (Bits, MAXIMUM, WIDTH, ace_tables, base_curve, differential,
+                            inspect, read_androidx, step, stream_headers)
 from dts_ace_mono import ShapeReader
 from dts_ace_refinement import control, width
 from extract_dts_ace import PIN
 
 
-def partitions(reader, h, data, quotas, *, all_windows=False):
+def partitions(reader, h, data, quotas, *, all_windows=False, stop=None):
     if h.highres or not h.all_mid_side:
         raise ValueError('expected normal-resolution mid/side bands')
     # All active channels are coded. Track the first refinement and the
@@ -27,7 +30,7 @@ def partitions(reader, h, data, quotas, *, all_windows=False):
     bits.read(2 * (sum(sizes) + 21 - h.coded))
     balance = len(data) - sum(quotas) - 2 * (21 - h.coded)
     reorder = reader.centered and (all_windows or not h.short)
-    for b, q in enumerate(quotas):
+    for b, q in enumerate(quotas[:stop]):
         n = WIDTH[b]
         log_q4 = round(16 * log2(n))
         distance = h.coded - b
@@ -74,6 +77,97 @@ def compare(streams, reader, first, last, *, all_windows=False, mixed=False):
             print(f'  {count} first mismatch at AU {au}, band {b}, bit {start}: {index}/{level}')
 
 
+def mid_count(reader, h, start, quotas, stop=None):
+    """Count signalled indices, stopping at the first partition with a side component."""
+    count = 0
+    for _, _, index, level in partitions(reader, h, h.data[start:], quotas, stop=stop):
+        if index != level:
+            return None
+        count += 1
+    return count
+
+
+def two_band_root(reader, h, minimum):
+    """Retain all explicit steps and vary the net boosts on bands 16 and 17."""
+    target = len(h.data) - h.start - 2 * (21 - h.coded)
+    cap = (len(h.data) - 60) // 2
+
+    def base(t):
+        return [q + step for q, step in zip(base_curve(t, h.parameter, h.coded), h.adjustments)]
+
+    # Every attainable intercept is between the bare curves with the
+    # largest and smallest total boost. Check the VQ floors and ceilings
+    # on that interval before treating the other bands as fixed.
+    costs = [sum(base(t)) for t in range(8192)]
+    low, high = (bisect_right(costs, budget) - 1 for budget in (target - cap, target))
+    if (h.model not in (0, 2) or any(q < m for q, m in zip(base(low), minimum))
+            or any(q > m for q, m in zip(base(high + 1), MAXIMUM))):
+        raise ValueError('unexpected two-band allocation range')
+    # Model 2 subtracts one quantum if the initial estimate exceeds it.
+    # Charge the smallest pre-discount cost giving each effective boost.
+    sx, sy = (step(b, 2) if h.model == 2 else 0 for b in (16, 17))
+    w16, w17 = ([width(b, q) for q in range(MAXIMUM[b] + 1)] for b in (16, 17))
+    candidates = []
+    tested = groups = saturated = 0
+    for total in range(cap + 1):
+        # At the selected t, removing any excess above a ceiling leaves
+        # the same quotas at t and t+1. Check that t+1 is still too costly.
+        t = bisect_right(costs, target - total) - 1
+        quotas = base(t)
+        x, y = quotas[16:18]
+        amax, bmax = MAXIMUM[16] - x, MAXIMUM[17] - y
+        nx, ny = base(t + 1)[16:18]
+        prefix = {}
+        for a in range(max(0, total - bmax), min(amax, total) + 1):
+            b = total - a
+            if total + (sx if a > sx else 0) + (sy if b > sy else 0) > cap:
+                continue
+            if a == amax or b == bmax:
+                lost = max(0, nx + a - MAXIMUM[16]) + max(0, ny + b - MAXIMUM[17])
+                if costs[t + 1] + total - lost <= target:
+                    continue
+                saturated += 1
+            tested += 1
+            quotas[16], quotas[17] = x + a, y + b
+            # At fixed total the initial balance and all quotas before 16
+            # agree. Only the combined width can shift the spectral start.
+            key = w16[x + a] + w17[y + b]
+            if key not in prefix:
+                prefix[key] = mid_count(reader, h, h.start, quotas, 16) is not None
+            if prefix[key]:
+                count = mid_count(reader, h, h.start, quotas)
+                if count is not None:
+                    candidates.append((a, b, t, quotas.copy(), count))
+        groups += len(prefix)
+    clipped = sum(q[16] == MAXIMUM[16] or q[17] == MAXIMUM[17] for _, _, _, q, _ in candidates)
+    print(f'  target {target}, cap {cap}, intercept {low}..{high}, '
+          f'{tested} effective pairs ({saturated} at ceiling), {groups} prefixes, '
+          f'{len(candidates)} all-mid candidates ({clipped} at ceiling)')
+    return candidates
+
+
+def two_band_chain(reader, headers, minimum, first, last):
+    candidates = two_band_root(reader, headers[first], minimum)
+    rejected = {}
+    for au in range(first + 1, last + 1):
+        h = headers[au]
+        if h.model != 4:
+            raise ValueError(f'expected differential prediction at AU {au}')
+        survivors = []
+        for a, b, t, previous, count in candidates:
+            bits = Bits(h.data, h.start)
+            quotas = [differential(bits, i, previous[i] if i < len(previous) else 0, h.k)
+                      for i in range(h.coded)]
+            n = mid_count(reader, h, bits.position, quotas)
+            if n is not None:
+                survivors.append((a, b, t, quotas, count + n))
+        if len(survivors) != len(candidates):
+            rejected[au] = len(candidates) - len(survivors)
+        candidates = survivors
+    print(f'  first non-mid AU and counts {rejected}, remaining {len(candidates)}')
+    return {(a, b): (t, count) for a, b, t, _, count in candidates}
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tool', help='ooa_streams built with DTS-UHD ACE')
@@ -94,3 +188,19 @@ if __name__ == '__main__':
         # Retain streams with unequal primary residuals in both comparisons.
         compare(streams[1::2], reader, 138, 160, all_windows=both, mixed=True)
         compare(streams[::2], reader, 185, 186, all_windows=both, mixed=True)
+
+    minimum = list(map(int, table(4, [23] + [22]*6)[5]))
+    reader = ShapeReader(table, centered=True)
+    print('Two-band hypothesis: estimates on bands 16/17 only, unary21/per-bin-tail/centered')
+    for first, last, pairs in ((138, 160, (1, 3)), (185, 186, (2, 4))):
+        results = []
+        for pair in pairs:
+            headers = streams[pair - 1]
+            print(f'Pair {pair}, AU {first}..{last}, model {headers[first].model}')
+            results.append(two_band_chain(reader, headers, minimum, first, last))
+        for boosts in sorted(results[0].keys() & results[1].keys()):
+            print(f'  Common effective boosts {boosts}')
+            for pair, result in zip(pairs, results):
+                t, count = result[boosts]
+                bands = sum(streams[pair - 1][i].coded for i in range(first, last + 1))
+                print(f'    pair {pair} intercept {t}, {count} indices, {bands - count} bands without an index')
