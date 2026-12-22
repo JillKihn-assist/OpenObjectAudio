@@ -417,6 +417,8 @@ if(BUILD_TESTING)
                 "${PROJECT_SOURCE_DIR}/tests/ac4_direct_qmf.py" cli $<TARGET_FILE:ooa_streams> "${ajoc_header}")
             add_test(NAME ooa.ac4_direct_substreams_qmf COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_direct_substreams.py" qmf $<TARGET_FILE:ooa_streams>)
+            add_test(NAME ooa.ac4_direct_substreams_mp4_qmf COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/ac4_direct_substreams_mp4.py" qmf $<TARGET_FILE:ooa_streams>)
             add_test(NAME ooa.ac4_adaptive_core_cli COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/ac4_adaptive_core.py" cli $<TARGET_FILE:ooa_streams> "${ajoc_header}")
             add_test(NAME ooa.ac4_adaptive_cli COMMAND "${Python3_EXECUTABLE}" -B
@@ -432,6 +434,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/ac4_objects_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_direct_substreams_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_direct_substreams.py" cli $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.ac4_direct_substreams_mp4_cli COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_direct_substreams_mp4.py" cli $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_surround_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_surround_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.ac4_switch_cli COMMAND "${Python3_EXECUTABLE}" -B

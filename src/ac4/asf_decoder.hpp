@@ -119,7 +119,9 @@ private:
         Ac4Presentation program;
         Ac4Group group;
         std::vector<std::uint8_t> presentation, oamd;
-        Ac4Assembler audio;
+        // One assembler per declared audio substream. Each follows its
+        // physical slot, so a slot change inside a unit is refused.
+        std::vector<Ac4Assembler> audio;
     };
     Result submit(const Input& input, const Ac4Group& group, Output output);
     Result decode_audio(const Ac4Frame& transport, const Ac4Presentation& program,

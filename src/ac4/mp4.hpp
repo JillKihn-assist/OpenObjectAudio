@@ -16,9 +16,16 @@ using Mp4Edit = mp4::AudioEdit;
 
 struct Mp4Config {
     // Single-group presentations are the current PCM decode profile.
+    // TS 103 190-2 E.11.1. One entry per substream, in the order of the
+    // TOC's ac4_substream_group_info.
+    struct Substream {
+        bool ajoc{}, static_downmix{}, bed{}, dynamic{}, isf{};
+        unsigned downmix{}, upmix{}, rate_shift{}, channel_groups{};
+    };
     struct Group {
-        bool present{}, hsf{}, channels{}, ajoc{}, static_downmix{};
-        unsigned count{}, downmix{}, upmix{}, rate_shift{}, channel_groups{};
+        bool present{}, hsf{}, channels{};
+        unsigned count{};
+        std::vector<Substream> substreams;
     };
     struct Presentation {
         unsigned index{}, version{}, config{}, md_compat{};
