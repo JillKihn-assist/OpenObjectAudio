@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 101u
+#define OOA_ABI_MINOR 102u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -267,7 +267,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_OAMD_WIDTH, OOA_CAP_MPEGH_FD_HOA_CODEBOOK,
        /* ABI 1.91. Spatial prediction uses the HOA direction table. */
        OOA_CAP_AC4_OAMD_ANCHORS, OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION,
-       OOA_CAP_DTS_UHD_SYNC };
+       OOA_CAP_DTS_UHD_SYNC,
+       /* ABI 1.102. Direct objects with a coded LFE, see OOA_AC4_DIRECT_LFE. */
+       OOA_CAP_AC4_DIRECT_LFE };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1811,7 +1813,14 @@ enum {
     OOA_AC4_BIND_WIDTH = 524288u,
     /* ABI 1.91. Query OOA_CAP_AC4_OAMD_ANCHORS with zero flags. Requires
        BIND_WIDTH and its prerequisites. Supply the block through object_anchors. */
-    OOA_AC4_BIND_ANCHORS = 1048576u
+    OOA_AC4_BIND_ANCHORS = 1048576u,
+    /* ABI 1.102. Query OOA_CAP_AC4_DIRECT_LFE with zero flags. Requires
+       DIRECT_OBJECTS and combines with its options, HFR and the selectors.
+       Accept an LFE coded in the first direct object substream of the group
+       (TS 103 190-2 table 60). Such blocks use OOA_AC4_OBJECT_SIGNALS_LFE_FIRST
+       with the LFE as signal 0. Groups without an LFE keep OBJECT_SIGNALS.
+       Without this flag a direct LFE returns OOA_UNSUPPORTED. */
+    OOA_AC4_DIRECT_LFE = 2097152u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -1887,7 +1896,8 @@ typedef struct {
        OOA_AC4_OBJECT_SIGNALS (1.64): channels counts interleaved
        direct or reconstructed object signals, without a speaker map.
        OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (1.66): channels includes
-       one LFE signal followed by 1 to 17 full-band object signals. */
+       one LFE signal followed by 1 to 17 full-band object signals.
+       ABI 1.102: also direct objects with OOA_AC4_DIRECT_LFE. */
     uint32_t reserved_after_emdf, channel_mode;
     /* ABI 1.64. Preserve 1.63 tail padding. Updates are in time order
        then signal order. With bound or reconstructed objects, retain values until

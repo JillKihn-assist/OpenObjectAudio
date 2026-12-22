@@ -1847,6 +1847,208 @@ static void object_anchors(ooa_ac4_config config, unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 102
+_Static_assert(OOA_CAP_AC4_DIRECT_LFE == 65 && OOA_AC4_DIRECT_LFE == 2097152u,
+               "ABI 1.102 direct object LFE identifiers");
+
+/* ac4_direct_lfe.frame(0, 1, lfe='z', word='a') and the dependent
+   frame(1, 1, lfe=None, word='b'): X_LFE[0]=32, then X[1]=8, X[2]=-4.
+   The p frames code the same objects without the LFE. */
+static const uint8_t lfe_frames[2][39] = {
+    {0xac, 0x40, 0x00, 0x23, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x56, 0x8e,
+     0x66, 0x00, 0xc0, 0x38, 0x0c, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x02, 0x84,
+     0x07, 0xc1, 0x80, 0x00, 0x10, 0x22, 0x07, 0xbc, 0x08, 0x22, 0x07, 0x38,
+     0x00, 0x00, 0x20},
+    {0xac, 0x40, 0x00, 0x1d, 0x80, 0x17, 0x53, 0x10, 0x00, 0x00, 0x54, 0x8e,
+     0x26, 0x00, 0xc0, 0x18, 0x0a, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x26, 0x00,
+     0x0c, 0x0c, 0x82, 0x08, 0x81, 0x4d, 0x80, 0x00, 0x20}
+};
+static const uint8_t plain_frames[2][33] = {
+    {0xac, 0x40, 0x00, 0x1d, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x56, 0x8c,
+     0x66, 0x00, 0xc0, 0x28, 0x08, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x20, 0x3e,
+     0x0c, 0x00, 0x08, 0x20, 0x88, 0x1c, 0xe0, 0x00, 0x20},
+    {0xac, 0x40, 0x00, 0x1b, 0x80, 0x17, 0x53, 0x10, 0x00, 0x00, 0x54, 0x8c,
+     0x26, 0x00, 0xc0, 0x18, 0x08, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x30, 0x00,
+     0x08, 0x20, 0x88, 0x14, 0xd8, 0x00, 0x20}
+};
+
+static uint32_t lfe_bytes(unsigned au) { return 4u + lfe_frames[au][3]; }
+
+/* Decode both frames, collecting each interleaved block into pcm. */
+static unsigned decode_pair(ooa_ac4_config config, const uint8_t (*frames)[39], const uint8_t (*plain)[33],
+                            float* pcm, size_t capacity, ooa_ac4_block* blocks) {
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    unsigned count = 0;
+    size_t used = 0;
+    for (unsigned n = 0; n < 3; ++n) {
+        ooa_ac4_block b = {.struct_size = sizeof(b)};
+        ooa_status status;
+        if (n < 2) {
+            const uint8_t* data = frames ? frames[n] : plain[n];
+            const uint32_t size = 4u + data[3];
+            uint32_t used_bytes = 0;
+            status = api.ac4_push(reader, data, size, &used_bytes, &b);
+            CHECK(used_bytes == size && (status == OOA_OK || status == OOA_NEED_INPUT));
+        } else {
+            status = api.ac4_finish(reader, &b);
+        }
+        while (status == OOA_OK) {
+            CHECK(used + (size_t)b.frames * b.channels <= capacity);
+            memcpy(pcm + used, b.pcm, (size_t)b.frames * b.channels * sizeof(float));
+            used += (size_t)b.frames * b.channels;
+            blocks[count++] = b;
+            if (n < 2) break;
+            status = api.ac4_finish(reader, &b);
+        }
+        if (n == 2) CHECK(status == OOA_END);
+    }
+    api.ac4_destroy(reader);
+    return count;
+}
+
+static void lfe_updates(const ooa_ac4_block* b) {
+    /* Signal 0 is the non-dynamic LFE object at -6 dB; signal 1 the
+       object at grid (0, 31), reused by the dependent frame. */
+    CHECK(b->object_updates && b->object_update_count == 2);
+    const ooa_ac4_object_update* u = b->object_updates;
+    CHECK(u[0].signal_index == 0 && u[0].active && !u[0].sample_offset && u[0].priority == 1);
+    CHECK(fabs(u[0].gain - pow(10, -6. / 20)) < 1e-12 && !u[0].x && !u[0].y && !u[0].z);
+    CHECK(u[1].signal_index == 1 && u[1].active && !u[1].sample_offset && u[1].gain == 1);
+    CHECK(u[1].x == 0 && u[1].y == .5 && u[1].z == 0);
+}
+
+static void direct_lfe(ooa_ac4_config config, unsigned asf) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_DIRECT_LFE};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_DIRECT_LFE;
+    if (api.abi_minor < 102) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == asf);
+    q.required_flags = OOA_AC4_DIRECT_LFE;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!asf) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    /* The flag only refines direct objects. */
+    const uint32_t invalid[] = {
+        0, OOA_AC4_BIND_OAMD, OOA_AC4_ASF_MULTICHANNEL, OOA_AC4_GROUPED_CHANNELS, OOA_AC4_AJOC_CORE,
+        OOA_AC4_AJOC_ADAPTIVE_CORE, OOA_AC4_DIRECT_OBJECTS | OOA_AC4_ASF_MULTICHANNEL
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        config.required_flags = invalid[i] | OOA_AC4_DIRECT_LFE;
+        create(config, OOA_INVALID_ARGUMENT);
+    }
+
+    /* Existing configurations keep refusing the LFE, also after reset. */
+    for (unsigned bind = 0; bind <= 1; ++bind) {
+        config.required_flags = OOA_AC4_DIRECT_OBJECTS | (bind ? OOA_AC4_BIND_OAMD : 0);
+        ooa_ac4_reader* reader = create(config, OOA_OK);
+        ooa_ac4_block b = {.struct_size = sizeof(b)};
+        for (unsigned round = 0; round < 2; ++round) {
+            push(reader, lfe_frames[0], lfe_bytes(0), &b, OOA_UNSUPPORTED, 0);
+            ooa_diagnostic d = {.struct_size = sizeof(d)};
+            CHECK(api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == OOA_UNSUPPORTED);
+            CHECK(d.stage == OOA_STAGE_BASE && !d.access_unit && !d.source_byte_offset);
+            CHECK(api.ac4_reset(reader, epoch + 1) == OOA_OK);
+        }
+        api.ac4_destroy(reader);
+    }
+
+    /* Plain direct objects without the LFE, for comparison. */
+    enum { capacity = 2 * 2 * 2048 + 4096 };
+    static float plain[capacity], lfe[capacity];
+    ooa_ac4_block plain_blocks[4], lfe_blocks[4];
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    const unsigned plain_count = decode_pair(config, NULL, plain_frames, plain, capacity, plain_blocks);
+    CHECK(plain_count == 2 && plain_blocks[0].channel_mode == OOA_AC4_OBJECT_SIGNALS);
+    CHECK(plain_blocks[0].channels == 1 && plain_blocks[1].channels == 1);
+
+    /* A group without an LFE keeps OBJECT_SIGNALS under the new flag. */
+    static float same[capacity];
+    ooa_ac4_block same_blocks[4];
+    config.required_flags |= OOA_AC4_DIRECT_LFE;
+    CHECK(decode_pair(config, NULL, plain_frames, same, capacity, same_blocks) == 2);
+    CHECK(same_blocks[0].channel_mode == OOA_AC4_OBJECT_SIGNALS && same_blocks[0].channels == 1);
+    CHECK(memcmp(same, plain, 2 * 2048 * sizeof(float)) == 0);
+
+    /* Raw signals, with an undersized output on push and retry. */
+    for (unsigned bind = 0; bind <= 1; ++bind) {
+        config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_DIRECT_LFE | (bind ? OOA_AC4_BIND_OAMD : 0);
+        ooa_ac4_reader* reader = create(config, OOA_OK);
+        const uint32_t minimum = bind ? END_FIELD(ooa_ac4_block, object_updates)
+                                      : END_FIELD(ooa_ac4_block, channel_mode);
+        for (unsigned round = 0; round < 2; ++round) {
+            /* Round 1 restarts after reset in a new epoch. */
+            if (round) CHECK(api.ac4_reset(reader, epoch + 7) == OOA_OK);
+            for (unsigned au = 0; au < 2; ++au) {
+                ooa_ac4_block b;
+                memset(&b, 0xa5, sizeof(b));
+                b.struct_size = minimum - 1;
+                push(reader, lfe_frames[au], lfe_bytes(au), &b, OOA_ABI_MISMATCH, 0);
+                guard(&b, minimum - 1);
+                b.struct_size = minimum;
+                push(reader, lfe_frames[au], lfe_bytes(au), &b, OOA_OK, lfe_bytes(au));
+                guard(&b, minimum);
+                CHECK(b.epoch == (round ? epoch + 7 : epoch) && b.access_unit == au);
+                CHECK(b.source_byte_offset == (au ? lfe_bytes(0) : 0) && b.source_bytes == lfe_bytes(au));
+                CHECK(b.channel_mode == OOA_AC4_OBJECT_SIGNALS_LFE_FIRST && b.channels == 2 && b.pcm);
+                CHECK(b.frames == plain_blocks[au].frames && b.sample_rate == plain_blocks[au].sample_rate);
+                CHECK(b.start_sample == plain_blocks[au].start_sample && b.independent == !au);
+                const float* ref = plain + (size_t)plain_blocks[0].frames * au;
+                for (uint32_t n = 0; n < b.frames; ++n) CHECK(b.pcm[2 * n + 1] == ref[n]);
+                /* Direct IMDCT sums of X_LFE[0]=32 (ac4_direct_lfe.reference). */
+                if (!au) {
+                    CHECK(fabs(b.pcm[2 * 100] - 0.000200548189) < 5e-9);
+                    CHECK(fabs(b.pcm[2 * 700] - 0.001531887673) < 5e-9);
+                    CHECK(fabs(b.pcm[2 * 1500] + 0.005392347663) < 5e-9);
+                } else {
+                    CHECK(fabs(b.pcm[2 * 300] + 0.013224480545) < 5e-9);
+                    CHECK(fabs(b.pcm[2 * 1500] + 0.003792343446) < 5e-9);
+                }
+                if (!round) memcpy(lfe + 2 * (size_t)plain_blocks[0].frames * au, b.pcm,
+                                   2 * (size_t)b.frames * sizeof(float));
+                else CHECK(memcmp(lfe + 2 * (size_t)plain_blocks[0].frames * au, b.pcm,
+                                  2 * (size_t)b.frames * sizeof(float)) == 0);
+                if (bind) lfe_updates(&b);
+            }
+            ooa_ac4_block b = {.struct_size = sizeof(b)};
+            CHECK(api.ac4_finish(reader, &b) == OOA_END);
+        }
+        api.ac4_destroy(reader);
+    }
+
+#if OOA_ABI_MINOR >= 75
+    /* QMF: each signal passes its own bank, so the object equals the
+       stream without the LFE and the updates are unchanged. */
+    ooa_capability_query qmf_query = {.struct_size = sizeof(qmf_query), .feature = OOA_CAP_AC4_DIRECT_QMF};
+    CHECK(api.query_capability(&qmf_query, &info) == OOA_OK);
+    if (!info.supported) return;
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF;
+    const unsigned qmf_plain = decode_pair(config, NULL, plain_frames, plain, capacity, plain_blocks);
+    config.required_flags |= OOA_AC4_DIRECT_LFE;
+    const unsigned qmf_lfe = decode_pair(config, lfe_frames, NULL, lfe, capacity, lfe_blocks);
+    CHECK(qmf_plain == 2 && qmf_lfe == 2);
+    for (unsigned au = 0; au < 2; ++au) {
+        const ooa_ac4_block* b = lfe_blocks + au;
+        CHECK(b->channel_mode == OOA_AC4_OBJECT_SIGNALS_LFE_FIRST && b->channels == 2);
+        CHECK(b->frames == plain_blocks[au].frames && b->start_sample == plain_blocks[au].start_sample);
+        CHECK(b->lookahead_access_units == plain_blocks[au].lookahead_access_units);
+    }
+    const size_t frames = (size_t)plain_blocks[0].frames + plain_blocks[1].frames;
+    double energy = 0;
+    for (size_t n = 0; n < frames; ++n) {
+        CHECK(lfe[2 * n + 1] == plain[n]);
+        energy += (double)lfe[2 * n] * lfe[2 * n];
+    }
+    CHECK(energy > 1e-6);
+#endif
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -1895,6 +2097,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 91
     object_anchors(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 102
+    direct_lfe(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;

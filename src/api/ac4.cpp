@@ -49,6 +49,7 @@ struct ooa_ac4_reader {
         decoder.set_bind_divergence((c.required_flags & OOA_AC4_BIND_DIVERGENCE) != 0);
         decoder.set_bind_width((c.required_flags & OOA_AC4_BIND_WIDTH) != 0);
         decoder.set_bind_anchors((c.required_flags & OOA_AC4_BIND_ANCHORS) != 0);
+        decoder.set_allow_direct_lfe((c.required_flags & OOA_AC4_DIRECT_LFE) != 0);
 #endif
     }
 };
@@ -84,7 +85,7 @@ namespace {
 constexpr uint32_t selector_flags = OOA_AC4_PRESENTATION_INDEX | OOA_AC4_PRESENTATION_ID;
 constexpr uint32_t width_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
 constexpr uint32_t channel_flags = width_flags | OOA_AC4_GROUPED_CHANNELS;
-constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF;
+constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF | OOA_AC4_DIRECT_LFE;
 constexpr uint32_t spatial_options = OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE |
                                      OOA_AC4_BIND_WIDTH | OOA_AC4_BIND_ANCHORS;
 constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;

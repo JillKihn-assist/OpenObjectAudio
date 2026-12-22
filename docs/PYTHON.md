@@ -76,6 +76,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.90 | `ac4_oamd_width`、`mpegh_fd_hoa_codebook` |
 | 1.91 | `ac4_oamd_anchors`、`mpegh_fd_hoa_spatial_prediction` |
 | 1.99 | `dts_uhd_sync` |
+| 1.102 | `ac4_direct_lfe` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -120,6 +121,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `grouped_channels=True` | 1.88 | `ac4_grouped_channels` | [Part 2 单组声道](formats/ac4.md#part-2-声道组)，可与以上声道宽度、`hfr=True`、呈现选择器合用 |
 | 沿用声道组或对象选项 | 1.89 | `ac4_embedded` | 接收码流版本 1 的[内嵌呈现](formats/ac4.md#内嵌呈现)，声道输入仍需 `grouped_channels=True` |
 | `direct_objects=True` | 1.64 | `ac4_direct_objects` | 同组[直接动态对象](formats/ac4.md#多子流直接对象)，每条子流 1、2、3 或 5 路 |
+| `direct_objects=True, direct_lfe=True` | 1.102 | `ac4_direct_lfe` | 首条子流的[独立 LFE](formats/ac4.md#直接对象的独立-lfe)，可叠加 `bind_oamd=True`、`direct_qmf=True` |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
 | `bind_width=True` 配合绑定对象 | 1.90 | `ac4_oamd_width` | [对象宽度](formats/ac4-scene.md#对象宽度)，同时开启发散和分区 |
@@ -163,7 +165,7 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
-直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地动态对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频对象，实际数量还受 `md_compat` 限制。替代呈现和独立 LFE 超出当前读取器的范围。
+直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地动态对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频对象，实际数量还受 `md_compat` 限制。替代呈现超出当前读取器的范围。首条子流的独立 LFE 需要 `direct_lfe=True`，此时 `lfe_first` 为真，第 0 路是 LFE，未选择时返回 `unsupported`。
 
 [A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 
