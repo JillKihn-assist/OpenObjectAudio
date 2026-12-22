@@ -14,7 +14,7 @@ function(ooa_mpegh_hoa_table target option table pin feature)
     if(NOT Python3_Interpreter_FOUND)
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
     endif()
-    set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
+    set(root "${PROJECT_SOURCE_DIR}")
     set(generator "${root}/tools/extract_mpegh_hoa_${table}.py")
     set(output "${CMAKE_CURRENT_BINARY_DIR}/generated/mpegh-hoa")
     execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${generator}" "${${option}}" "${output}"
