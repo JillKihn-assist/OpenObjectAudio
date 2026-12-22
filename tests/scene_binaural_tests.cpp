@@ -982,6 +982,120 @@ void moving_head() {
     }
 }
 
+// A rotating bed outlives the longest filter. Resume both a ringing
+// instance and a newly selected one in the middle of a 441-sample block.
+void moving_bed_snapshots() {
+    constexpr std::int64_t origin = -577;
+    constexpr std::uint32_t block = 441, cut = 25 * block + 37, total = 31 * block + 113;
+    const auto upper = noise(total, 29), bass = low_pass(noise(total, 91), 200);
+    const SpeakerLayout layout{{SpeakerRole::top_front_left, {}, 0}, {SpeakerRole::lfe, {}, 0}};
+    const auto run = [&](bool resume) {
+        auto r = SceneBinauralRenderer::create({.block_samples = block, .epoch = epoch, .rendered_bed = true,
+                                               .retain_head_poses = resume}).renderer;
+        CHECK(r);
+        Ears ears;
+        auto current = epoch;
+        std::uint32_t start = 0;
+        const auto send = [&](std::uint32_t end) {
+            const auto count = end - start;
+            const FrameInfo info{current, rate, origin + start, count, {}};
+            const auto result = r->process_bed({info, layout, {slice(upper, start, count), slice(bass, start, count)}});
+            append(ears, result);
+            CHECK(result.audio->info.epoch == current && result.audio->info.start_sample == origin + start);
+            start = end;
+        };
+        const auto checkpoint = [&] {
+            if (!resume) return;
+            auto next = r->clone(++current);
+            CHECK(next && next->filters().name == r->filters().name);
+            CHECK(next->pending_tail_samples() == r->pending_tail_samples());
+            r = std::move(next);
+        };
+        send(2 * block + 7);
+        CHECK(r->add_head_pose(origin + 2 * block, pose(-55)) == RenderError::none);
+        CHECK(r->add_head_pose(origin + 4 * block, pose(70, 15)) == RenderError::none);
+        CHECK(r->add_head_pose(origin + 16 * block, pose(-30, -20, 25)) == RenderError::none);
+        send(3 * block + 17);
+        checkpoint(); // Two untracked blocks followed by the first tracked block.
+        send(24 * block - 71);
+
+        // Earlier blocks held the last pose. Queue the rest of the path
+        // only now, so replaying the earlier blocks needs their actual turns.
+        CHECK(r->add_head_pose(origin + 29 * block, pose(95, 30)) == RenderError::none);
+        CHECK(r->add_head_pose(origin + 32 * block, pose(-45, 0, -15)) == RenderError::none);
+        CHECK(r->select_filters("oar-direct") == RenderError::none);
+        send(cut);
+        CHECK(r->pending_tail_samples() > r->tail_samples());
+        checkpoint();
+        send(cut + 73);
+        checkpoint(); // Copy a dormant snapshot after extending the partial block.
+        send(27 * block + 71);
+        CHECK(r->select_filters("oar-ambient") == RenderError::none);
+        send(29 * block + 23);
+        checkpoint(); // Copy the restored history after advancing it.
+        send(total);
+        checkpoint(); // Rebuild on flush alone.
+        const auto tail = r->flush();
+        append(ears, tail);
+        CHECK(tail.audio->info.epoch == current && tail.audio->info.start_sample == origin + total);
+        CHECK(tail.audio->info.sample_count == filter_tail + block - 1 && !r->pending_tail_samples());
+        return ears;
+    };
+    const auto continuous = run(false);
+    for (const auto& ear : continuous) {
+        CHECK(peak(std::span(ear).subspan(cut, total - cut)) > 0);
+        CHECK(peak(std::span(ear).subspan(total)) > 0);
+    }
+    CHECK(run(true) == continuous);
+}
+
+// The head enters the one-degree identity threshold from 30 degrees
+// during silence. The direct filter's entire retained PCM history is zero
+// when the first audible block is partially filled.
+void silent_turn_snapshot() {
+    constexpr std::uint32_t block = 256, onset = 4 * block, cut = onset + 17, total = 8 * block;
+    auto signal = noise(total, 63);
+    std::fill_n(signal.begin(), onset, 0.f);
+    const auto source = bed(std::move(signal), SpeakerRole::centre);
+    const auto run = [&](bool turn, bool resume) {
+        auto r = SceneBinauralRenderer::create({.block_samples = block, .epoch = epoch, .filters = "oar-direct",
+                                               .retain_bed_history = !resume, .retain_head_poses = resume}).renderer;
+        CHECK(r);
+        if (turn) {
+            CHECK(r->add_head_pose(0, pose(30)) == RenderError::none);
+            CHECK(r->add_head_pose(block, pose(.75)) == RenderError::none);
+            CHECK(r->add_head_pose(2 * block, pose(-.75)) == RenderError::none);
+        }
+        CHECK(r->add_head_pose(onset, pose(.75)) == RenderError::none);
+        // From .75 degrees the first increment is deferred, the second
+        // clears the turn threshold. From rest the first already clears it.
+        CHECK(r->add_head_pose(5 * block, pose(1.7500005)) == RenderError::none);
+        CHECK(r->add_head_pose(6 * block, pose(1.751)) == RenderError::none);
+        CHECK(r->add_head_pose(7 * block, pose(-40, 25)) == RenderError::none);
+        const auto before = r->process(*frame(source(0, cut)));
+        CHECK(before.audio && peak(before.audio->planes[0]) == 0 && peak(before.audio->planes[1]) == 0);
+        if (resume) {
+            r = r->clone(epoch + 1);
+            CHECK(r);
+        } else {
+            CHECK(!r->clone(epoch + 1)); // Bed-only history retains its stationary-listener contract.
+        }
+        auto data = source(cut, total - cut);
+        if (resume) data.info.epoch = epoch + 1;
+        Ears ears;
+        append(ears, r->process(*frame(data)));
+        append(ears, r->flush());
+        return ears;
+    };
+    const auto continuous = run(true, false);
+    const auto from_rest = run(false, false);
+    for (unsigned ear = 0; ear < 2; ++ear) {
+        CHECK(peak(continuous[ear]) > 0);
+        CHECK(largest_difference(continuous[ear], from_rest[ear]) > 1e-6);
+    }
+    CHECK(run(true, true) == continuous);
+}
+
 // The strongest component above 3 kHz of 4096 samples, Hann-windowed, in dB
 // below a full tone of the given amplitude.
 double spurious(std::span<const float> x, double amplitude) {
@@ -1296,6 +1410,8 @@ int main() {
         rendered_beds();
         still_head();
         moving_head();
+        moving_bed_snapshots();
+        silent_turn_snapshot();
         turning_is_smooth();
         codec_trim();
         virtual_layout_mixes();

@@ -12,6 +12,7 @@ extern "C" {
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <numbers>
@@ -120,6 +121,13 @@ Adapted adapt(const SceneFrame& frame, const SpeakerLayout& layout) {
 
 namespace {
 
+// Effective rotation at a block boundary. Inside liboar's identity dead
+// zone the preceding turn determines which rotation a new filter adopts.
+struct Orientation {
+    HeadPose reached;
+    std::optional<HeadPose> approach;
+};
+
 // One instance of liboar's binaural renderer, with one filter set: the
 // virtual loudspeakers and the LFE in, two ears out.
 struct Instance {
@@ -219,10 +227,18 @@ struct Instance {
                oar_render(oar, &out_block) == ck_oar_ok;
     }
 
+    // liboar snaps its first block to the target. Establish the starting
+    // orientation on silence, both for new filters and for history replay.
+    bool prime(const Orientation& start) {
+        std::vector<float> silence(stride);
+        if (start.approach && (!turn(*start.approach) || !filter(silence.data()))) return false;
+        return turn(start.reached) && filter(silence.data());
+    }
+
     // One input block per FIR partition reconstructs liboar's last inverse
     // FFT, including the overlap starting at sample `block`.
     // The already mixed samples waiting for delivery live in Backend::ready.
-    bool render(bool retain = false) {
+    bool render(bool retain) {
         if (!filter(blocks.data() + current)) return false;
         started = true;
         if (retain) {
@@ -264,7 +280,7 @@ struct Instance {
         saved = std::move(history);
     }
 
-    bool restore() {
+    bool restore(const std::deque<Orientation>& motion) {
         if (!build()) return false;
         if (saved) {
             // Until the ring is full the current slot is always last.
@@ -278,8 +294,17 @@ struct Instance {
             saved.reset();
         }
         // The slot after the current one holds the oldest complete block.
-        for (auto offset = stride; offset < blocks.size(); offset += stride)
+        for (auto offset = stride; offset < blocks.size(); offset += stride) {
+            // Filters share a clock but keep different lengths of PCM.
+            // A leading run may predate the first submitted pose.
+            const auto age = (blocks.size() - offset) / stride;
+            if (age < motion.size()) {
+                const auto start = motion.size() - age - 1;
+                if (offset == stride && !prime(motion[start])) return false;
+                if (!turn(motion[start + 1].reached)) return false;
+            }
             if (!filter(blocks.data() + (current + offset) % blocks.size())) return false;
+        }
         return true;
     }
 };
@@ -305,8 +330,10 @@ struct SceneBinauralRenderer::Backend {
     detail::HeadTrajectory head;
     std::int64_t origin{};     // First input frame's sample, before delay compensation.
     std::uint32_t delay{};
-    HeadPose reached;          // The head's pose at the end of the last block.
-    std::optional<HeadPose> approach; // Last turn into the identity dead zone.
+    Orientation orientation;
+    bool retain_head_poses{};
+    // One starting boundary and the end of each retained tracked block.
+    std::deque<Orientation> motion;
 
     Backend(const BinauralFilterSet& set, std::uint32_t block_samples) : block(block_samples), selected(&set) {
         ready.resize(2);
@@ -318,8 +345,8 @@ struct SceneBinauralRenderer::Backend {
         instances.clear();
         position = 0;
         filled = 0;
-        reached = {};
-        approach.reset();
+        orientation = {};
+        motion.clear();
     }
     Instance* find(const BinauralFilterSet& set) noexcept {
         for (auto& instance : instances)
@@ -352,6 +379,7 @@ struct SceneBinauralRenderer::Backend {
     // liboar defers sub-degree turns. A newly activated filter must start
     // at the same effective rotation as the running instances.
     void advance_pose(std::uint64_t offset) {
+        auto& [reached, approach] = orientation;
         const auto pose = head.advance(media_sample(offset));
         const auto dot = pose.w * reached.w + pose.x * reached.x + pose.y * reached.y + pose.z * reached.z;
         // liboar evaluates its one-degree threshold on float quaternions.
@@ -370,28 +398,26 @@ struct SceneBinauralRenderer::Backend {
     // Renders the collected block through every set and queues the sum.
     RenderError render_block() {
         for (auto& instance : instances)
-            if (!instance->oar && !instance->restore()) return RenderError::backend_failure;
+            if (!instance->oar && !instance->restore(motion)) return RenderError::backend_failure;
         if (!head.empty()) {
             // At the start of the stream the head is already in its pose.
             if (position == block) advance_pose(0);
-            const auto previous = reached;
-            const auto from = approach;
+            const auto start = orientation;
             advance_pose(position);
             for (auto& instance : instances) {
-                // A first block takes the pose at its end throughout: a silent
-                // block before it leaves the head where this block starts.
-                if (!instance->started) {
-                    auto saved = instance->blocks;
-                    std::fill(instance->blocks.begin(), instance->blocks.end(), 0.0f);
-                    if (from && (!instance->turn(*from) || !instance->render())) return RenderError::backend_failure;
-                    if (!instance->turn(previous) || !instance->render()) return RenderError::backend_failure;
-                    instance->blocks = std::move(saved);
-                }
-                if (!instance->turn(reached)) return RenderError::backend_failure;
+                if (!instance->started && !instance->prime(start)) return RenderError::backend_failure;
+                if (!instance->turn(orientation.reached)) return RenderError::backend_failure;
+            }
+            if (retain_head_poses) {
+                if (motion.empty()) motion.push_back(start);
+                motion.push_back(orientation);
             }
         }
+        const bool retain = retain_bed_history && (head.empty() || retain_head_poses);
+        std::size_t boundaries = 0;
         for (std::size_t i = 0; i < instances.size(); ++i) {
-            if (!instances[i]->render(retain_bed_history && head.empty())) return RenderError::backend_failure;
+            if (!instances[i]->render(retain)) return RenderError::backend_failure;
+            if (!motion.empty()) boundaries = std::max(boundaries, instances[i]->blocks.size() / instances[i]->stride);
             for (std::size_t ear = 0; ear < 2; ++ear) {
                 const auto* samples = instances[i]->out.data() + ear * block;
                 if (i == 0)
@@ -401,6 +427,7 @@ struct SceneBinauralRenderer::Backend {
                                    [](float x, float sum) { return sum + x; });
             }
         }
+        while (motion.size() > boundaries) motion.pop_front();
         for (const auto& ear : ready)
             if (!std::all_of(ear.end() - block, ear.end(), [](float x) { return std::isfinite(x); }))
                 return RenderError::numeric_overflow;
@@ -444,17 +471,20 @@ SceneBinauralRenderer::SceneBinauralRenderer(const SceneBinauralConfig& config)
     : layout_(virtual_layout()), options_(config.rendered_bed ? std::nullopt : std::optional{config.options}),
       backend_(std::make_unique<Backend>(*find_binaural_filter_set(config.filters), config.block_samples)),
       epoch_(config.epoch) {
-    backend_->retain_bed_history = config.retain_bed_history;
+    backend_->retain_bed_history = config.retain_bed_history || config.retain_head_poses;
+    backend_->retain_head_poses = config.retain_head_poses;
 }
 
 SceneBinauralRenderer::~SceneBinauralRenderer() = default;
 
 std::unique_ptr<SceneBinauralRenderer> SceneBinauralRenderer::clone(std::uint64_t new_epoch) const {
     const auto& source = *backend_;
-    if (!source.retain_bed_history || !source.head.empty() || drained_ || broken_) return {};
+    if (!source.retain_bed_history || drained_ || broken_) return {};
+    if (!source.head.empty() && !source.retain_head_poses) return {};
     SceneBinauralConfig config{.block_samples = source.block, .epoch = new_epoch,
                                .options = options_.value_or(EarRendererOptions{}), .filters = std::string(filters().name),
-                               .rendered_bed = !options_, .retain_bed_history = true};
+                               .rendered_bed = !options_, .retain_bed_history = true,
+                               .retain_head_poses = source.retain_head_poses};
     auto copy = std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config));
     copy->scene_delay_ = scene_delay_;
     copy->scene_tail_ = scene_tail_;
@@ -465,6 +495,9 @@ std::unique_ptr<SceneBinauralRenderer> SceneBinauralRenderer::clone(std::uint64_
     target.position = source.position;
     target.filled = source.filled;
     target.ready = source.ready;
+    target.head = backend_->head.snapshot();
+    target.orientation = source.orientation;
+    target.motion = source.motion;
     target.origin = source.origin;
     target.delay = source.delay;
     for (const auto& active : source.instances) {

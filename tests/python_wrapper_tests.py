@@ -1274,6 +1274,25 @@ class WrapperTests(unittest.TestCase):
                     with frame:
                         self.assertEqual(frame.ace_info().coded_roles, (0, 1))
 
+    def test_binaural_pose_clone_capability(self):
+        if not hasattr(self.library, "can_clone_head_poses"):
+            self.skipTest("installed Python package predates head-pose snapshots")
+        key = "scene_binaural_pose_clone"
+        available = self.library.abi >= (1, 97) and self.library.capabilities()["scene_binaural"]
+        self.assertEqual(self.library.can_clone_head_poses(), available)
+        self.assertEqual(self.library.capability_report()[key], available)
+        for layout, profile in (("5.1", "scene"), ("binaural", "oamd")):
+            with self.subTest(layout=layout, profile=profile), self.assertRaises(ValueError):
+                self.library.renderer(layout, sample_rate=48000, profile=profile, clone_head_poses=True)
+        with patch.object(self.library, "abi", (1, 96) if available else self.library.abi):
+            self.assertFalse(self.library.can_clone_head_poses())
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.renderer("binaural", sample_rate=48000, clone_head_poses=True)
+            self.assertEqual(missing.exception.feature, key)
+        with patch.dict(self.library._calls):
+            self.library._calls.pop("renderer_clone", None)
+            self.assertFalse(self.library.can_clone_head_poses())
+
     def test_clone_and_preroll_require_negotiated_entries(self):
         features = self.library.capabilities()
         for feature in ("dts_uhd_objects", "scene_render", "scene_binaural"):
@@ -1656,6 +1675,58 @@ class DtsAceTests(unittest.TestCase):
                 b = (fr - sr - q * fc, q * fc - fl)
                 for old, new, out in zip(a, b, (left, right)):
                     self.assertAlmostEqual(out[n], level * (new + prior * (old - new)), delta=1e-7)
+
+    def test_ace_rem_stereo_and_virtual_speakers(self):
+        self.require_rem()
+        if not all(self.library.can_render_layout_mix_smoothing(feature)
+                   for feature in ("scene_render", "scene_binaural")):
+            self.skipTest("requires layout mix smoothing on speakers and headphones")
+
+        # The exact L/R matrix and the extensible centre-only matrix compete
+        # on stereo. Only the latter fits the 9.1.6 virtual loudspeakers.
+        names = ("lfe", "centre", "surround_left", "surround_right", "front_left", "front_right")
+        roles = tuple(map(ooa.ROLES.index, names))
+        stereo, ears = [], []
+        with self.reader(uhd_bed_order="mask", ace_source_order=roles) as reader, \
+                self.library.renderer("2.0", sample_rate=48000) as speakers, \
+                self.library.renderer("binaural", sample_rate=48000) as headphones:
+            for frame in reader.decode(ace.rem_frames()[:2]):
+                with frame:
+                    stereo.append(speakers.process(frame))
+                    ears.append(headphones.process(frame))
+            self.assertIsNone(speakers.drain())
+            self.assertEqual([(b.start_sample, b.sample_count, b.delay_samples) for b in ears],
+                             [(0, ace.N, 255), (ace.N, ace.N, 255)])
+            tail = headphones.drain()
+            self.assertEqual((tail.start_sample, tail.sample_count, tail.filter_tail), (2 * ace.N, 8191 + 255, True))
+            self.assertIsNone(headphones.drain())
+
+        q = 23170 / 32768
+        centre, = ace.expected(False, 2)
+        gain = [q * (1 - .9978 ** (n + 1)) for n in range(2 * ace.N)]
+        for sign, front, plane in zip((1, -1), ace.expected(True, 2, 1), concatenate(stereo)):
+            expected = [g * (f + sign * q * c) for g, f, c in zip(gain, front, centre)]
+            ace.compare(plane, expected, sign)
+
+        # Same coded LFE in an independent 5.1.4 stream without REM, binding
+        # or gain. Keep its interpolation at EOF and check the steady level.
+        bass = array.array("f")
+        with self.reader() as plain:
+            for frame in plain.decode([ace.surround(4, False), ace.surround(4, True)]):
+                with frame:
+                    bass.extend(frame.copy().planes[0])
+        self.assertAlmostEqual(sum(bass[:ace.N]) / ace.N, 4.48 / 128, delta=1e-7)
+        # The matrix smooths C. The global gain alone applies to the LFE.
+        feeds = (array.array("f", (g * c for g, c in zip(gain, centre))), array.array("f", (q * x for x in bass)))
+        layout = tuple(ooa.Speaker(ooa.ROLES.index(name), name, 0, None) for name in ("centre", "lfe"))
+        bed = ooa.scene.Element(1, "direct_speakers", (1, 2), layout)
+        scene = ooa.scene.SceneFrame(0, 48000, 0, 2 * ace.N, (None, None), (1, 2), feeds, (bed,))
+        with self.library.renderer("binaural", sample_rate=48000) as reference:
+            expected = concatenate([reference.process(scene), reference.drain()])
+        for out, target in zip(concatenate([*ears, tail]), expected):
+            self.assertFalse(any(out[:255]))
+            self.assertGreater(max(map(abs, out[2 * ace.N:])), 1e-5)
+            ace.compare(out, target, "binaural")
 
     def test_inline_static_metadata_follows_delivered_au(self):
         if self.library.abi < (1, 37):
@@ -6282,6 +6353,46 @@ class SceneTests(unittest.TestCase):
             with self.assertRaises(ooa.Error) as refused:
                 branch.clone(8)
             self.assertEqual(refused.exception.status_name, "unsupported")
+
+    def test_binaural_clone_keeps_motion_and_future_poses(self):
+        if not hasattr(self.library, "can_clone_head_poses") or not self.library.can_clone_head_poses():
+            self.skipTest("requires ABI 1.97 binaural head-pose snapshots")
+        left = ooa.Speaker(0, "front_left", 0, None)
+        bed = ooa.scene.Element(3, "direct_speakers", (11,), (left,))
+        signal = array.array("f", [((n * 7919 + 13) % 1009) / 1009 - 0.5 for n in range(1203)])
+
+        def frame(epoch, begin, end):
+            return ooa.scene.SceneFrame(epoch, 48000, begin - 117, end - begin, (None, None), (11,),
+                                        (signal[begin:end],), (bed,))
+
+        def pose(yaw):
+            half = math.radians(yaw) / 2
+            return math.cos(half), 0, 0, math.sin(half)
+
+        def prefix(renderer):
+            for sample, yaw in ((-117, 0), (101, 65), (590, -60), (975, 10)):
+                renderer.add_head_pose(sample, pose(yaw))
+            # Three complete blocks and 61 pending samples, partway through a turn.
+            return renderer.process(frame(5, 0, 445))
+
+        options = dict(sample_rate=48000, epoch=5, binaural_block_samples=128, binaural_filters="oar-direct")
+        with self.library.renderer("binaural", **options) as ordinary:
+            head = prefix(ordinary)
+            expected = ordinary.process(frame(5, 445, len(signal)))
+            tail = ordinary.drain()
+            self.assertTrue(any(tail.planes[0]))
+        for cloneable in (False, True):
+            with self.subTest(cloneable=cloneable), self.library.renderer(
+                    "binaural", clone_head_poses=True, cloneable=cloneable, **options) as source:
+                self.assertEqual(prefix(source), head)
+                with source.clone(6) as branch:
+                    # Change the queued trajectory on the original only.
+                    source.add_head_pose(975, pose(100))
+                    self.assertNotEqual(source.process(frame(5, 445, len(signal))).planes, expected.planes)
+                    source.close()
+                    self.assertEqual(branch.process(frame(6, 445, len(signal))), expected)
+                    self.assertEqual(branch.drain(), tail)
+                    self.assertIsNone(branch.drain())
 
     def test_binaural_scene_rendering(self):
         if not self.library.capabilities()["scene_binaural"]:

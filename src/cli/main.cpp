@@ -1130,6 +1130,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"adm_allocentric_binaural", api.abi_minor >= adm_allocentric.abi_minor && scene_binaural},
                      {"adm_allocentric_direct", api.abi_minor >= adm_direct.abi_minor && scene},
                      {"adm_allocentric_direct_binaural", api.abi_minor >= adm_direct.abi_minor && scene_binaural},
+                     {"scene_binaural_pose_clone", api.abi_minor >= 97 && api.renderer_clone &&
+                          supports(api, OOA_CAP_SCENE_BINAURAL, OOA_RENDER_CLONE_HEAD_POSES)},
                      {"adm_matrix", has_adm_matrix(api) && features.at("adm_read").as_bool()},
                      {"adm_matrix_timing", matrix_timing},
                      {"adm_matrix_chain", api.abi_minor >= 56 && matrix_timing},

@@ -33,6 +33,8 @@ struct SceneBinauralConfig {
     // Keep the virtual loudspeaker history for stationary-listener seek
     // points, whether the input comes from a scene or a rendered bed.
     bool retain_bed_history{};
+    // Include bed history, effective block rotations and pending head poses.
+    bool retain_head_poses{};
 };
 
 class SceneBinauralRenderer;
@@ -51,8 +53,8 @@ public:
     SceneBinauralRenderer(const SceneBinauralRenderer&) = delete;
     SceneBinauralRenderer& operator=(const SceneBinauralRenderer&) = delete;
 
-    // A live stream with retained history and no head poses can be
-    // resumed in a new epoch. Other states return null. The copy rebuilds
+    // A live stream with retained history can resume in a new epoch.
+    // With any submitted poses this requires retain_head_poses. The copy rebuilds
     // liboar on its first complete block, including a block during flush().
     [[nodiscard]] std::unique_ptr<SceneBinauralRenderer> clone(std::uint64_t new_epoch) const;
 

@@ -25,7 +25,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     if (q.required_flags &&
         !(q.feature == OOA_CAP_ADM_READ && q.required_flags == OOA_ADM_XML_GZIP) &&
         !(q.feature == OOA_CAP_SCENE_RENDER && (q.required_flags & ~(render_flags | OOA_SCENE_ADAPT_BED)) == 0) &&
-        !(q.feature == OOA_CAP_SCENE_BINAURAL && (q.required_flags & ~render_flags) == 0) &&
+        !(q.feature == OOA_CAP_SCENE_BINAURAL &&
+          (q.required_flags & ~(render_flags | OOA_RENDER_CLONE_HEAD_POSES)) == 0) &&
         !(q.feature == OOA_CAP_DTS_DECODE &&
           (q.required_flags == OOA_DTS_MODE1_SCENE || q.required_flags == OOA_DTS_HD_OBJECT_SCENE ||
            q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || native_core || q.required_flags == OOA_DTS_NATIVE_VQ ||

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 96u
+#define OOA_ABI_MINOR 97u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -956,6 +956,10 @@ enum {
 /* ABI 1.57. Use native Cartesian routes for ADM DirectSpeakers.
    Independent of the Cartesian Objects flag above. */
 #define OOA_RENDER_ADM_ALLOCENTRIC_DIRECT 128u
+/* ABI 1.97. Query OOA_CAP_SCENE_BINAURAL and set in ooa_render_config
+   for OOA_SCENE_PROFILE, OOA_BINAURAL. Retain filter history, head turns
+   and pending poses for renderer_clone. Implies OOA_SCENE_CLONEABLE. */
+#define OOA_RENDER_CLONE_HEAD_POSES 256u
 /* Set in frame_create when a Cartesian DirectSpeakers descriptor carries
    axis bounds or a screenEdgeLock. Older libraries reject this flag. */
 #define OOA_FRAME_ADM_CARTESIAN_DIRECT 128u
@@ -2711,7 +2715,8 @@ typedef struct {
        phase and partial input. These readers return OOA_INVALID_STATE once
        draining or after a stream error. DCA readers return OOA_UNSUPPORTED.
        renderer_clone accepts scene speakers and stationary scene binaural
-       with OOA_SCENE_CLONEABLE. */
+       with OOA_SCENE_CLONEABLE. A scene binaural renderer with poses
+       since reset requires OOA_RENDER_CLONE_HEAD_POSES (ABI 1.97). */
     ooa_status(OOA_CALL* dts_clone)(const ooa_dts_reader*, uint64_t new_epoch, ooa_dts_reader**);
     ooa_status(OOA_CALL* renderer_clone)(const ooa_renderer*, uint64_t new_epoch, ooa_renderer**);
     /* ABI 1.12. With the selected Core/HD capability, submit preceding AUs in

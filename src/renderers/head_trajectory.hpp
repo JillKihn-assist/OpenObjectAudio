@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <memory>
 
 namespace ooa::detail {
 
@@ -24,24 +25,44 @@ public:
     bool add(std::int64_t sample, HeadPose pose) {
         const double norm = std::hypot(std::hypot(pose.w, pose.x), std::hypot(pose.y, pose.z));
         if (!std::isfinite(norm) || std::abs(norm - 1) > 1e-3) return false;
-        if (!points_.empty() && sample < points_.back().sample) return false;
+        if (!empty() && sample < points().back().sample) return false;
         pose = {pose.w / norm, pose.x / norm, pose.y / norm, pose.z / norm};
-        if (!points_.empty() && sample == points_.back().sample)
-            points_.back().pose = pose;
+        if (schedule_) {
+            // An edit branches at the current interpolation anchor.
+            live_ = std::make_unique<Points>(schedule_->begin() + first_, schedule_->end());
+            schedule_.reset();
+            first_ = 0;
+        }
+        if (!live_) live_ = std::make_unique<Points>();
+        if (!live_->empty() && sample == live_->back().sample)
+            live_->back().pose = pose;
         else
-            points_.push_back({sample, pose});
+            live_->push_back({sample, pose});
         return true;
     }
-    [[nodiscard]] bool empty() const noexcept { return points_.empty(); }
-    void clear() noexcept { points_.clear(); }
+    [[nodiscard]] bool empty() const noexcept { return (!live_ && !schedule_) || points().empty(); }
+    void clear() noexcept { *this = {}; }
 
-    // The pose at a sample. Poses before the one in effect there are dropped:
-    // later calls ask for no earlier sample.
+    // Freeze the queued path once. Each seek point then needs only a
+    // read-only reference and its own cursor, even for a long recording.
+    HeadTrajectory snapshot() {
+        if (live_) schedule_ = std::move(live_);
+        HeadTrajectory copy;
+        copy.schedule_ = schedule_;
+        copy.first_ = first_;
+        return copy;
+    }
+
     HeadPose advance(std::int64_t sample) {
-        while (points_.size() > 1 && points_[1].sample <= sample) points_.pop_front();
-        const auto& from = points_.front();
-        if (points_.size() == 1 || sample <= from.sample) return from.pose;
-        const auto& to = points_[1];
+        const auto& path = points();
+        while (first_ + 1 < path.size() && path[first_ + 1].sample <= sample) ++first_;
+        if (first_ && live_) {
+            live_->erase(live_->begin(), live_->begin() + first_);
+            first_ = 0;
+        }
+        const auto& from = path[first_];
+        if (first_ + 1 == path.size() || sample <= from.sample) return from.pose;
+        const auto& to = path[first_ + 1];
         // Differences of 64-bit samples may exceed the signed range.
         const auto span = static_cast<std::uint64_t>(to.sample) - static_cast<std::uint64_t>(from.sample);
         const auto part = static_cast<std::uint64_t>(sample) - static_cast<std::uint64_t>(from.sample);
@@ -67,7 +88,11 @@ private:
         }
         return {u * a.w + v * b.w, u * a.x + v * b.x, u * a.y + v * b.y, u * a.z + v * b.z};
     }
-    std::deque<Point> points_;
+    using Points = std::deque<Point>;
+    std::unique_ptr<Points> live_;
+    std::shared_ptr<const Points> schedule_;
+    const Points& points() const noexcept { return live_ ? *live_ : *schedule_; }
+    std::size_t first_{};
 };
 
 } // namespace ooa::detail

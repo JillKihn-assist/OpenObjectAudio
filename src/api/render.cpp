@@ -517,7 +517,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
 #if defined(OOA_HAVE_RENDERER) && defined(OOA_HAVE_DTS_STREAMS)
             allowed_flags |= OOA_RENDER_DTS_UHD_V1;
 #endif
-            if (!binaural) allowed_flags |= OOA_SCENE_ADAPT_BED;
+            allowed_flags |= binaural ? OOA_RENDER_CLONE_HEAD_POSES : OOA_SCENE_ADAPT_BED;
         }
         if (c.profile > OOA_OAMD_PROFILE || (c.required_flags & ~allowed_flags))
             return OOA_UNSUPPORTED;
@@ -562,6 +562,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config* cfg, ooa_renderer**
             SceneBinauralConfig config;
             config.rendered_bed = c.profile == OOA_OAMD_PROFILE;
             config.retain_bed_history = (c.required_flags & OOA_SCENE_CLONEABLE) != 0;
+            config.retain_head_poses = (c.required_flags & OOA_RENDER_CLONE_HEAD_POSES) != 0;
             if (config.rendered_bed) {
                 if (c.adm_screen_mode || c.adm_screen || c.decorrelation || c.adm_screen_reserved ||
                     c.decorrelation_reserved)

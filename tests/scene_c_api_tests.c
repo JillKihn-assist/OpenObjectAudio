@@ -57,6 +57,10 @@ static void test_scene_capabilities(void) {
         OOA_POINT_LAYOUT_MIXES | OOA_LAYOUT_MIX_SMOOTHING | OOA_SCENE_CLONEABLE,
         OOA_POINT_LAYOUT_MIXES | OOA_FRAME_LAYOUT_MIXES,
 #endif
+#if OOA_ABI_MINOR >= 97
+        OOA_RENDER_CLONE_HEAD_POSES,
+        OOA_RENDER_CLONE_HEAD_POSES | OOA_SCENE_CLONEABLE,
+#endif
     };
     for (size_t i = 0; i < sizeof(features) / sizeof(features[0]); ++i) {
         const uint32_t available = (uint32_t)supported(features[i]);
@@ -64,6 +68,13 @@ static void test_scene_capabilities(void) {
         ooa_capability_info info = INIT(ooa_capability_info);
         for (size_t j = 0; j < sizeof(flags) / sizeof(flags[0]); ++j) {
             query.required_flags = flags[j];
+#if OOA_ABI_MINOR >= 97
+            if ((flags[j] & OOA_RENDER_CLONE_HEAD_POSES) &&
+                (api.abi_minor < 97 || features[i] != OOA_CAP_SCENE_BINAURAL)) {
+                CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+                continue;
+            }
+#endif
 #if OOA_ABI_MINOR >= 33
             if (api.abi_minor < 33 && (flags[j] & OOA_POINT_LAYOUT_MIXES)) {
                 CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
@@ -123,8 +134,22 @@ static void test_scene_capabilities(void) {
         CHECK(api.renderer_clone(renderer, 1, &copy) == OOA_UNSUPPORTED && !copy);
         api.renderer_destroy(renderer);
     }
-    config.profile = OOA_SCENE_PROFILE;
     config.layout = OOA_BINAURAL;
+#if OOA_ABI_MINOR >= 97
+    const ooa_capability_query native = {sizeof(native), OOA_CAP_OAMD_BINAURAL, OOA_RENDER_CLONE_HEAD_POSES};
+    ooa_capability_info info = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&native, &info) == OOA_UNSUPPORTED);
+    config.required_flags = OOA_RENDER_CLONE_HEAD_POSES;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+#endif
+    config.profile = OOA_SCENE_PROFILE;
+#if OOA_ABI_MINOR >= 97
+    if (api.abi_minor < 97 || !supported(OOA_CAP_SCENE_BINAURAL))
+        CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+    config.layout = OOA_STEREO;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
+    config.layout = OOA_BINAURAL;
+#endif
     config.required_flags = OOA_SCENE_ADAPT_BED | OOA_SCENE_CLONEABLE;
     CHECK(api.renderer_create(&config, &renderer) == OOA_UNSUPPORTED && !renderer);
     config.layout = OOA_STEREO;
@@ -2487,6 +2512,45 @@ static void test_hoa_nfc(void) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 97
+static void test_head_pose_clone(ooa_render_config config, const ooa_frame* frame, const ooa_audio_buffer* buffer) {
+    const uint64_t epoch = UINT64_C(0x100000005);
+    config.required_flags = OOA_RENDER_CLONE_HEAD_POSES;
+    /* The new flag alone retains history. An explicit request for both
+       kinds of history has the same timeline and ownership semantics. */
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) config.required_flags |= OOA_SCENE_CLONEABLE;
+        ooa_renderer* source = NULL;
+        CHECK(api.renderer_create(&config, &source) == OOA_OK && source);
+        ooa_head_pose pose = {sizeof(pose), 0, 0, sqrt(0.5), 0, 0, sqrt(0.5)};
+        CHECK(api.renderer_add_head_pose(source, &pose) == OOA_OK);
+        pose = (ooa_head_pose){sizeof(pose), 0, 1024, 1, 0, 0, 0};
+        CHECK(api.renderer_add_head_pose(source, &pose) == OOA_OK);
+        ooa_render_result result = INIT(ooa_render_result);
+        CHECK(api.renderer_process(source, frame, buffer, &result) == OOA_OK && result.epoch == config.epoch);
+        ooa_renderer* copy = NULL;
+        CHECK(api.renderer_clone(source, epoch, &copy) == OOA_OK && copy && copy != source);
+        pose.sample = 2048;
+        CHECK(api.renderer_add_head_pose(source, &pose) == OOA_OK);
+        api.renderer_destroy(source);
+
+        /* The copy inherited sample 1024 and owns its future queue. */
+        pose.sample = 1023;
+        CHECK(api.renderer_add_head_pose(copy, &pose) == OOA_INVALID_ARGUMENT);
+        pose.sample = 1536;
+        CHECK(api.renderer_add_head_pose(copy, &pose) == OOA_OK);
+        CHECK(api.renderer_drain(copy, &result) == OOA_NEED_OUTPUT && result.required_frames && result.epoch == epoch);
+        CHECK(api.renderer_reset(copy, 6) == OOA_OK);
+        pose.sample = 0;
+        CHECK(api.renderer_add_head_pose(copy, &pose) == OOA_OK);
+        CHECK(api.renderer_drain(copy, &result) == OOA_END && result.epoch == 6);
+        ooa_renderer* ended = copy;
+        CHECK(api.renderer_clone(copy, 7, &ended) == OOA_INVALID_STATE && !ended);
+        api.renderer_destroy(copy);
+    }
+}
+#endif
+
 /* The scene profile renders to two ears where liboar is built in: an object to
    the left is louder in the left ear, frames of any length pass, and the delay
    and the tail are reported and delivered like the decorrelating renderer's. */
@@ -2591,6 +2655,9 @@ static void test_binaural(void) {
             const ooa_audio_buffer one = {sizeof(one), 1, count, planes, NULL};
             CHECK(api.renderer_process(renderer, frame, &one, &result) == OOA_INVALID_ARGUMENT);
             const ooa_audio_buffer buffer = {sizeof(buffer), 2, count, planes, NULL};
+#if OOA_ABI_MINOR >= 97
+            if (api.abi_minor >= 97 && !pass && !at) test_head_pose_clone(config, frame, &buffer);
+#endif
             CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.output_frames == count &&
                   result.start_sample == at && result.delay_samples == 255);
             api.frame_release(frame);

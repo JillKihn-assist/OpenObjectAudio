@@ -85,6 +85,7 @@ ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surroun
          "bottom_front_centre", "bottom_front_left", "bottom_front_right"]
 ACCESS_UNIT, BYTE_STREAM = 0, 1
 SCENE_CLONEABLE = 2
+RENDER_CLONE_HEAD_POSES = 256
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -841,6 +842,11 @@ class Library:
         return entry in self._calls and bool(self._capability(FEATURES.index(feature),
                                                              required_flags=SCENE_CLONEABLE).supported)
 
+    def can_clone_head_poses(self) -> bool:
+        """Whether binaural scene snapshots can retain head motion and queued poses."""
+        return "renderer_clone" in self._calls and self._scene_capability(
+            "scene_binaural", 97, RENDER_CLONE_HEAD_POSES)
+
     def capability_report(self) -> dict:
         """The library's ABI, version, modules and native rendering algorithms:
         the same fields as `ooa capabilities` prints for this library."""
@@ -877,6 +883,7 @@ class Library:
                 "adm_serial_fir": self.can_read_adm_serial_fir(),
                 "adm_xml_gzip": self.can_read_adm_xml_gzip(),
                 "scene_adapt_bed": self.can_adapt_scene_bed(),
+                "scene_binaural_pose_clone": self.can_clone_head_poses(),
                 "hoa_nfc": self.can_render_hoa_nfc(),
                 "hoa_nfc_binaural": self.can_render_hoa_nfc("scene_binaural"),
                 "adm_allocentric": self.can_render_adm_allocentric(),
@@ -1007,7 +1014,8 @@ class Library:
     def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",
                  decorrelate: bool = False, binaural_block_samples: int | None = None,
-                 binaural_filters: str | None = None, cloneable: bool = False, adapt_bed: bool = False,
+                 binaural_filters: str | None = None, cloneable: bool = False,
+                 clone_head_poses: bool = False, adapt_bed: bool = False,
                  dts_target_loudness: float | None = None, dts_drc: str | None = None,
                  hoa_playback_distance_m: float = 0.0, point_panner: str = "ear",
                  adm_cartesian: str = "polar"):
@@ -1016,7 +1024,8 @@ class Library:
         return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
                         native_profile=native_profile, cold_start_first_target=cold_start_first_target,
                         screen=screen, decorrelate=decorrelate, binaural_block_samples=binaural_block_samples,
-                        binaural_filters=binaural_filters, cloneable=cloneable, adapt_bed=adapt_bed,
+                        binaural_filters=binaural_filters, cloneable=cloneable,
+                        clone_head_poses=clone_head_poses, adapt_bed=adapt_bed,
                         dts_target_loudness=dts_target_loudness, dts_drc=dts_drc,
                         hoa_playback_distance_m=hoa_playback_distance_m, point_panner=point_panner,
                         adm_cartesian=adm_cartesian)

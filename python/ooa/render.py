@@ -16,7 +16,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 from . import (END, F64, FRAME_LAYOUT_MIXES, FRAME_OUTPUT_GAINS, I32, I64, OK, OUT_HEADER, P,
                NATIVE_RENDER_PROFILES as NATIVE_PROFILES,
-               SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
+               RENDER_CLONE_HEAD_POSES, SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
                Array, CapabilityError, ClosedError, DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed,
                sized, speaker, unsigned)
 from .scene import (CARTESIAN_BOUNDS, DIRECT_SPEAKER_FIELDS, EDGES, ELEMENT_KINDS, ELEMENT_TAIL_FIELDS,
@@ -632,13 +632,15 @@ class Renderer:
     (Library.binaural_filters(), default "oar-ambient"); select_filters()
     takes another for the frames that follow. Set cloneable=True to retain
     filter history for snapshots of a stationary binaural scene.
+    clone_head_poses=True (ABI 1.97) also preserves listener motion and
+    scheduled poses. This option includes filter history on its own.
     """
 
     def __init__(self, library, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: Optional[str] = None, cold_start_first_target: bool = False,
                  screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False,
                  binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None,
-                 cloneable: bool = False, adapt_bed: bool = False,
+                 cloneable: bool = False, clone_head_poses: bool = False, adapt_bed: bool = False,
                  dts_target_loudness: Optional[float] = None, dts_drc: Optional[str] = None,
                  hoa_playback_distance_m: float = 0.0, point_panner: str = "ear",
                  adm_cartesian: str = "polar"):
@@ -658,6 +660,8 @@ class Renderer:
             raise ValueError("cloneable needs profile scene")
         binaural = layout == "binaural"
         scene_feature = "scene_binaural" if binaural else "scene_render"
+        if clone_head_poses and (profile != "scene" or not binaural):
+            raise ValueError("clone_head_poses requires profile scene and layout binaural")
         if adapt_bed and (profile != "scene" or binaural):
             raise ValueError("adapt_bed needs profile scene and a loudspeaker layout")
         if (binaural_block_samples is not None or binaural_filters is not None) and not binaural:
@@ -719,6 +723,10 @@ class Renderer:
             if not library.can_render_adm_allocentric_direct(scene_feature):
                 raise CapabilityError("adm_allocentric_direct_binaural" if binaural else "adm_allocentric_direct")
             config.required_flags |= RENDER_ADM_ALLOCENTRIC_DIRECT
+        if clone_head_poses:
+            if not library.can_clone_head_poses():
+                raise CapabilityError("scene_binaural_pose_clone")
+            config.required_flags |= RENDER_CLONE_HEAD_POSES
         if adapt_bed:
             if not library.can_adapt_scene_bed():
                 raise CapabilityError("scene_adapt_bed")
@@ -795,7 +803,8 @@ class Renderer:
 
     def clone(self, epoch: int) -> Renderer:
         """Continue a live scene at the same sample in another epoch (ABI 1.10).
-        Binaural snapshots require cloneable=True and no head poses since reset.
+        For binaural scenes use clone_head_poses=True to preserve the trajectory.
+        cloneable=True alone requires a stationary scene with no poses since reset.
         """
         copy = Renderer.__new__(Renderer)
         copy.library, copy._handle = self.library, P()
