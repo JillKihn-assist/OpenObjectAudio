@@ -368,7 +368,7 @@ python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_hos
   --kodi-refs "$refs/kodi" --exss-ffmpeg "$refs/ref-build/ffmpeg"
 ```
 
-`--receiver-clocks` 另用 FFprobe 的 MP4 包时间和 SHA-256 校验[分块接收](#接收-dts-type-iv)，可单独运行。互通脚本还用 FFmpeg 将载波字按 256 帧分块写入 NUT，保留模拟丢失的时间间隔，使用 FFprobe 读回的 PTS 和时长生成 `--clock` 输入。`--kodi-refs` 增加暂停序列对照。`--kodi-refs` 和 `--exss-ffmpeg` 为可选参数。按下文配方准备对照版本，提案版需包含 `dtshd` 解复用器、DCA 解析器与解码器。
+`--androidx-ts TS DUMP` 使用 Media3 提取记录和 TS 包时间，验证 234 个 AU 的[外部时间戳与重同步](formats/dts-transport-reference.md#外部时间戳与重同步)。`--receiver-clocks` 另用 FFprobe 的 MP4 包时间和 SHA-256 校验[分块接收](#接收-dts-type-iv)，可单独运行。互通脚本还用 FFmpeg 将载波字按 256 帧分块写入 NUT，保留模拟丢失的时间间隔，使用 FFprobe 读回的 PTS 和时长生成 `--clock` 输入。`--kodi-refs` 增加暂停序列对照。`--kodi-refs` 和 `--exss-ffmpeg` 为可选参数。按下文配方准备对照版本，提案版需包含 `dtshd` 解复用器、DCA 解析器与解码器。
 
 ### 独立 ExSS 与 DTS-UHD 的外部对照
 

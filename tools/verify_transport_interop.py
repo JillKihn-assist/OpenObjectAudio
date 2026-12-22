@@ -5,6 +5,7 @@ import argparse
 from collections import Counter, defaultdict
 from fractions import Fraction
 from hashlib import sha256
+from itertools import product
 import json
 from pathlib import Path
 import subprocess
@@ -142,11 +143,9 @@ def clocked_capture(args, root, wire, rate, lanes, start, frames):
     return recorded, clock
 
 
-def check_received(args, root, wire, rate, lanes, base, packets, mapping='hd', bursts=1, factor=0,
-                   pause_frames=0, gap_hint=0):
+def received_aus(tool, dest, wire, rate, lanes, base, packets, mapping, bursts, factor,
+                 pause_frames=0, gap_hint=0):
     """Compare the production receiver with demuxed packet clocks and hashes."""
-    tool = args.tool
-    dest = root / 'received.dts'
     output = subprocess.check_output([tool, 'unpack', 'dts-iv', '-', dest], input=wire)
     data = dest.read_bytes()
     dest.unlink()
@@ -176,6 +175,15 @@ def check_received(args, root, wire, rate, lanes, base, packets, mapping='hd', b
     duration = sum(p['duration'] for p in packets) * base
     if pos != len(data) or (duration * rate + pause_frames) * lanes * 2 != len(wire):
         raise AssertionError('unaccounted carrier or payload bytes')
+    return data, rows
+
+
+def check_received(args, root, wire, rate, lanes, base, packets, mapping='hd', bursts=1, factor=0,
+                   pause_frames=0, gap_hint=0):
+    tool = args.tool
+    dest = root / 'received.dts'
+    data, rows = received_aus(tool, dest, wire, rate, lanes, base, packets, mapping, bursts, factor,
+                              pause_frames, gap_hint)
     if not pause_frames:
         # Lose Pa's first byte on entry, then delete the last seven
         # stuffing bytes before a fresh copy of the reference stream.
@@ -202,7 +210,7 @@ def check_received(args, root, wire, rate, lanes, base, packets, mapping='hd', b
             start += len(wire)
         # Omit one whole programme between identical copies. All Pa/Pb
         # boundaries survive. Only the capture frame numbers reveal loss.
-        frames = int(duration * rate)
+        frames = len(wire) // (lanes * 2)
         capture_start = (1 << 32) + 117
         recorded, clock = clocked_capture(args, root, wire, rate, lanes, capture_start, frames)
         stamps = [capture_start, capture_start + 2 * frames]
@@ -220,6 +228,99 @@ def check_received(args, root, wire, rate, lanes, base, packets, mapping='hd', b
             if row != expected:
                 raise AssertionError(f'capture AU {index}: {row} != {expected}')
     return len(data)
+
+
+def uhd_wire(tool, source, samples, duration, lanes, count, factor, mapping, *options):
+    from transport_uhd_receiver import reference
+
+    # These streams use the 48 kHz base clock, regardless of the source time base.
+    period = int(duration * 192000 * lanes * 2 / count)
+    expected, _ = reference(samples, period, count, factor, mapping == 'fefe')
+    wire = worker(tool, 'dts-uhd', source, options=(
+        '--carrier-channels', str(lanes), '--bursts-per-au', str(count), '--delay-factor', str(factor),
+        '--uhd-payload', mapping, '--chunk-frames', '257', *options))
+    if wire != expected:
+        raise AssertionError(f'{mapping} carrier differs at {lanes} lanes, {count} bursts, factor {factor}')
+    return wire
+
+
+def androidx_clocks(args, root):
+    from dts_ace import N, androidx_units, read_androidx
+    from dts_mp4_fixture import SYNC
+
+    ts, dump = args.androidx_ts
+    raw = root / 'androidx.dtsx'
+    subprocess.run([args.ffmpeg, '-v', 'error', '-nostdin', '-f', 'mpegts', '-i', ts,
+                    '-map', '0:0', '-c', 'copy', '-f', 'data', raw], check=True)
+    data = read_androidx(raw)
+    # The Media3 extractor dump supplies byte boundaries, Java hashes, sync flags and times.
+    samples, offsets = androidx_units(data, dump)
+    probe = json.loads(subprocess.check_output([
+        args.ffprobe, '-v', 'error', '-f', 'mpegts', '-show_entries', 'packet=pts,size,data_hash:stream=time_base',
+        '-show_data_hash', 'sha256', '-of', 'json', ts]))
+    stream, = probe['streams']
+    base, packets = Fraction(stream['time_base']), probe['packets']
+    origin = packets[0]['pts']
+    duration = Fraction(N, 48000)
+    for i, (packet, sample) in enumerate(zip(packets, samples, strict=True)):
+        packet['pts'] -= origin
+        if (packet['pts'] * base != i * duration or int(packet['size']) != len(sample)
+                or packet['data_hash'] != 'SHA256:' + sha256(sample).hexdigest()):
+            raise AssertionError(f'AndroidX dump and MPEG-TS packet {i} differ')
+    # FFprobe identifies the private PES stream as data. Use adjacent PTS
+    # for measured intervals, and the nominal duration only for the last AU.
+    for packet, following in zip(packets, packets[1:]):
+        packet['duration'] = following['pts'] - packet['pts']
+    packets[-1]['duration'] = duration / base
+
+    # Start one byte late. After the second sync, mark the next burst invalid
+    # and recover again at the third sync, past a long run of predictive AUs.
+    _, middle, last = (i for i, au in enumerate(samples) if au.startswith(SYNC))
+    dest = root / 'androidx-received.dtsx'
+    totals = defaultdict(Counter)
+    for lanes, count, factor, mapping in product((2, 8), (1, 2, 4, 8), (1, 2, 4, 8), ('raw', 'fefe')):
+        wire = uhd_wire(args.tool, data, samples, duration, lanes, count, factor, mapping)
+        _, rows = received_aus(args.tool, dest, wire, 192000, lanes, base, packets, mapping, count, factor)
+        capture = bytearray(wire)
+        capture[rows[middle + 1]['byte_offset'] + 4] |= 0x80
+        report = subprocess.check_output([args.tool, 'unpack', 'dts-iv', '-', dest, '--resync'], input=capture[1:])
+        if dest.read_bytes() != samples[middle] + data[offsets[last]:]:
+            raise AssertionError('unexpected AndroidX AUs after reacquisition')
+        dest.unlink()
+        expected = []
+        start = 1
+        for segment, (first, stop) in enumerate(((middle, middle + 1), (last, len(samples)))):
+            segment_frame = rows[first]['first_carrier_frame']
+            for row in rows[first:stop]:
+                expected.append(dict(row, au=len(expected), segment_index=segment,
+                                     byte_offset=row['byte_offset'] - 1, discarded_bytes=row['byte_offset'] - start,
+                                     first_carrier_frame=row['first_carrier_frame'] - segment_frame))
+                start = row['byte_offset'] + row['carrier_frames'] * lanes * 2
+        if list(map(json.loads, report.splitlines())) != expected:
+            raise AssertionError('unexpected AndroidX recovery clock or discarded bytes')
+        totals[mapping].update(cases=1, aus=len(rows), bursts=count * len(rows), carrier_bytes=len(wire),
+                               coded_bytes=len(data), resynced_aus=len(expected))
+    print(json.dumps(dict(androidx_ts=totals, first_pts=origin, time_base=str(base), sync=[0, middle, last]), indent=2))
+
+
+def profile3_clocks(args, root, totals):
+    from verify_dts_transport import mp4, packets, pcm_track, track
+
+    # Two independently seekable fragments with whole prediction groups.
+    for name, presentations, waves, repeats in (('presentations', 3, 2, 2), ('playback-aps', 2, 1, 1),
+                                                ('point-activity', 1, 2, 2)):
+        audio = track(root / f'{name}.dtsuhd', presentations=presentations, waveforms=waves,
+                      repeat=repeats, clock=96000)
+        source = mp4(pcm_track(), audio, fragmented=True, fragment_size=len(audio.samples) // 2)[0]
+        path = root / f'{name}.mp4'
+        path.write_bytes(source)
+        base, records = packets(args.ffprobe, path)
+        for (lanes, count, factor), mapping in product(((2, 4, 2), (8, 8, 4)), ('raw', 'fefe')):
+            wire = uhd_wire(args.tool, source, audio.samples, base * records[0]['duration'], lanes, count, factor,
+                            mapping, '--coded-stream', '1')
+            size = check_received(args, root, wire, 192000, lanes, base, records, mapping, count, factor)
+            totals[name].update(cases=1, aus=len(records), bursts=count * len(records), carrier_bytes=len(wire),
+                                coded_bytes=size, resynced_aus=2 * len(records), timed_aus=2 * len(records))
 
 
 def receiver_clocks(args, root):
@@ -263,6 +364,7 @@ def receiver_clocks(args, root):
                         check_received(args, root, capture, clock * 4, lanes, base, records, mapping, count,
                                        delay, len(train) // (lanes * 2), report[key])
                         totals['kodi-' + key].update(cases=1, aus=len(records), pause_bytes=len(train))
+    profile3_clocks(args, root, totals)
     print(json.dumps(totals, indent=2))
 
 
@@ -379,7 +481,9 @@ if __name__ == '__main__':
     parser.add_argument('fixture', type=Path, help='ooa_dts_host_fixture executable')
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--dtshd-corpus', type=Path, help='optional directory of 19 wrapped dcadec samples')
-    parser.add_argument('--ffprobe', default='ffprobe', help='read packet clocks and hashes from DTS-HD or MP4 files')
+    parser.add_argument('--ffprobe', default='ffprobe', help='read packet clocks and hashes from DTS-HD, MP4 or TS')
+    parser.add_argument('--androidx-ts', nargs=2, type=Path, metavar=('TS', 'DUMP'),
+                        help='AndroidX sample_dts_uhd.ts and Media3 sample_dts_uhd.ts.0.dump')
     parser.add_argument('--receiver-clocks', action='store_true', help='verify Type IV reception against MP4 clocks')
     parser.add_argument('--kodi-refs', type=Path, help='directory of five pinned Kodi 21.3 source files')
     parser.add_argument('--cxx', default='c++', help='C++20 compiler for the optional Kodi adapter')
@@ -399,5 +503,7 @@ if __name__ == '__main__':
         mat_tails(args.tool, ffmpeg)
         if args.receiver_clocks:
             receiver_clocks(args, Path(tmp))
+        if args.androidx_ts:
+            androidx_clocks(args, Path(tmp))
         if args.dtshd_corpus:
             dtshd_corpus(args, ffmpeg, Path(tmp))

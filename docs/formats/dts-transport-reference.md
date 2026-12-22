@@ -137,6 +137,27 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 
 **预取解码恢复。** 两条预取流在 AU 2 缺失后，各次均跳过预测帧 AU 3，从同步帧 AU 4 重启 [OOA 原生解码](../../tests/transport_pbr_receiver.py)，AU 5 起恢复有效波形。48 和 192 kHz 共 44 次重启，核对 237,568 帧 5.1 PCM，其中 59,392 帧等待静音。六路样本与自写信号在原始时间位置的预期值相差不超过 `1e-6`。丢失判别、整帧取舍和解码器重启均由离线测试程序执行，范围限于每次单处中断。
 
+## 外部时间戳与重同步
+
+[互通工具](../../tools/verify_transport_interop.py)读取 [AndroidX 的 TS 样本](https://github.com/androidx/media/blob/8c6678b657ede1e7883fc164ef73ed483c7796c3/libraries/test_data/src/test/assets/media/ts/sample_dts_uhd.ts)与 [Media3 记录](https://github.com/androidx/media/blob/8c6678b657ede1e7883fc164ef73ed483c7796c3/libraries/test_data/src/test/assets/extractordumps/ts/sample_dts_uhd.ts.0.dump)。FFprobe 9.1 将私有 PES 识别为数据。以 90 kHz 时基减去首包 PTS 2,711,440，逐包核对时间、大小和 SHA-256。Media3 另提供微秒起点、同步标记和 Java 字节数组校验值。前 233 个间隔来自相邻 PTS，末包时长采用标称的 1,024/48,000 秒。
+
+双通道和八通道分别交叉使用 1、2、4、8 个突发与四档延迟因子。丢弃首个 Pa 的第一个字节后开始接收，并把 AU 94 第一个突发的 Pc 错误位设为 1。接收器在 AU 93 锁定，丢失后于 AU 187 重新锁定并交付至 AU 233。逐段核对载荷、丢弃字节数、起始位置和相对载波时钟。
+
+| 映射 | 配置 | 完整接收 AU | 突发 | 载波字节 | 恢复后交付 AU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| raw | 32 | 7,488 | 28,080 | 306,708,480 | 1,536 |
+| FEFE | 32 | 7,488 | 28,080 | 306,708,480 | 1,536 |
+
+Profile 3 的双分片 MP4 使用 96 kHz 容器时基，覆盖三呈现的 512 刻度、双呈现的 1,024 刻度和单呈现的 2,048 刻度。12 种配置共 88 个 AU、528 个突发、3,932,160 个载波字节。错位重锁和保留丢失间隔的 NUT 时间戳测试各核对 176 个 AU。
+
+载波逐字节参考来自项目的 [Python 封装器](../../tests/transport_uhd_receiver.py)。第三方证据覆盖原节目分帧与时钟。原生多突发封装、独立解析 MBControl 和 HDMI 接收机时延仍需分别实测。恢复压缩 AU 后，解码波形还取决于此前的重叠窗和预测历史。
+
+```sh
+python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_host_fixture \
+  --ffmpeg ffmpeg --ffprobe ffprobe --receiver-clocks \
+  --androidx-ts sample_dts_uhd.ts sample_dts_uhd.ts.0.dump
+```
+
 ## 复现
 
 准备 `ooa_streams`、`ooa_dts_host_fixture`、Python 3.10 或更新版本、Rust 1.89 或更新版本和读取 MP4 的 FFprobe 9.1。以下命令从仓库根目录执行。Rust 模块采用 LGPL-3.0-or-later，脚本在编译前核对 SHA-256。
