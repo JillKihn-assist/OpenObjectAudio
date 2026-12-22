@@ -462,17 +462,25 @@ Bytes hex_bytes(std::string_view text) {
     return bytes;
 }
 
-Bytes mono_with_one_payload(unsigned id, const Bytes& payload) {
-    // TS 102 366 H.2.1: one payload without a group, primary 8-bit protection.
-    Bytes container(payload.size() + 16);
+Bytes mono_with_payloads(const Bytes& oamd, const Bytes& joc = {}, unsigned joc_group = 2) {
+    // TS 102 366 H.2.1: group the payloads only when both are present.
+    Bytes container(oamd.size() + joc.size() + 16);
     int bit = 0;
     const auto put = [&](int width, unsigned v) {
         eac3_fixture::write(container, bit, width, v);
         bit += width;
     };
     put(16, 0x5838); put(16, 0); put(5, 0);
-    put(5, id); put(5, 1); put(9, 2 * payload.size());
-    for (auto byte : payload) put(8, byte);
+    const bool grouped = !oamd.empty() && !joc.empty();
+    const auto emit = [&](unsigned id, const Bytes& payload, unsigned group) {
+        if (payload.empty()) return;
+        put(5, id); put(2, 0); put(1, grouped);
+        if (grouped) put(3, group << 1);
+        put(2, 1); put(9, 2 * payload.size());
+        for (auto byte : payload) put(8, byte);
+    };
+    emit(11, oamd, 2);
+    emit(14, joc, joc_group);
     put(5, 0); put(4, 4); put(8, 0);
     container.resize((bit + 7) / 8);
     eac3_fixture::write(container, 16, 16, container.size() - 4);
@@ -568,10 +576,10 @@ void independent_inspection() {
     CHECK(native->inspect_oamd_source && native->inspect_origin->source_bit_offset == oamd_start);
     CHECK(native->inspect_native->program.slots.size() == 2);
 
-    const auto seed = mono_with_one_payload(11, hex_bytes("01085ca6032889b6cc2000a274a0"));
-    const auto reuse = mono_with_one_payload(11, hex_bytes("01085ca6032889b6cc2000a068"));
-    CHECK(inspect(seed)->inspect_native);
-    auto inherited = inspect(reuse);
+    const auto seed = hex_bytes("01085ca6032889b6cc2000a274a0");
+    const auto reuse = hex_bytes("01085ca6032889b6cc2000a068");
+    CHECK(inspect(mono_with_payloads(seed))->inspect_native);
+    auto inherited = inspect(mono_with_payloads(reuse));
     const auto divergence = [](const OamdFrame& f) {
         return std::get<OamdObjects>(f.elements.front().data).updates.front().objects.front().divergence;
     };
@@ -581,7 +589,7 @@ void independent_inspection() {
     auto joc = hex_bytes("008800020202b80a80");
     auto next_joc = [&](unsigned sequence) {
         eac3_fixture::write(joc, 20, 10, sequence);
-        return inspect(mono_with_one_payload(14, joc));
+        return inspect(mono_with_payloads({}, joc));
     };
     auto first = next_joc(2);
     CHECK(first->carrier == JocCarrierStatus::missing_oamd && first->inspect_parameters && !first->inspect_origin);
@@ -590,15 +598,60 @@ void independent_inspection() {
     CHECK(first->inspect_parameters->sequence_count == 2 && first->inspect_parameters->reset_history);
     auto second = next_joc(3);
     CHECK(second->inspect_parameters && second->inspect_parameters->sequence_count == 3 && !second->inspect_parameters->reset_history);
-    auto gap = inspect(reuse);
+    auto gap = inspect(mono_with_payloads(reuse));
     CHECK(gap->inspect_native && !divergence(*gap->inspect_native).value);
     CHECK(next_joc(4)->inspect_parameters->reset_history);
 
-    auto broken = mono_with_one_payload(11, {0xff, 0xff});
+    auto broken = mono_with_payloads({0xff, 0xff});
     auto partial = inspect(broken);
     CHECK(partial->inspect_oamd_error && partial->inspect_oamd_error_bit && partial->inspect_oamd_source);
     CHECK(partial->inspect_origin && !partial->inspect_native && !partial->inspect_joc_source);
     CHECK(*partial->inspect_oamd_error_bit == partial->inspect_origin->source_bit_offset);
+
+    // One dense row and one dynamic slot. Only the JOC sequence distinguishes
+    // a fresh programme from a valid reuse of the preceding divergence.
+    auto paired = [&](const Bytes& payload, unsigned sequence, unsigned group = 2) {
+        auto row = hex_bytes("000800020300");
+        eac3_fixture::write(row, 20, 10, sequence);
+        return inspect(mono_with_payloads(payload, row, group));
+    };
+    const auto transition = [&](unsigned from, unsigned to, bool reset) {
+        const auto before = paired(seed, from);
+        const auto after = paired(reuse, to);
+        CHECK(before->carrier == JocCarrierStatus::ok && before->inspect_native && before->inspect_parameters);
+        CHECK(after->carrier == JocCarrierStatus::ok && after->inspect_native && after->inspect_parameters);
+        CHECK(before->inspect_native->program.slots == after->inspect_native->program.slots);
+        CHECK(after->inspect_parameters->reset_history == reset);
+        const auto d = divergence(*after->inspect_native);
+        if (reset) CHECK(d.origin == OamdOrigin::missing_predecessor && !d.value);
+        else CHECK(d.origin == OamdOrigin::previous_update && d.value == .825506);
+    };
+    transition(2, 3, false);
+    transition(2, 4, true);
+    transition(2, 0, true);
+    transition(0, 1, false);
+    transition(1023, 1, false);
+
+    CHECK(paired(seed, 2)->inspect_native);
+    const auto invalid = inspect(mono_with_payloads(reuse, {0xe0}));
+    CHECK(invalid->carrier == JocCarrierStatus::ok && invalid->inspect_joc_error == JocDecodeError::reserved_downmix);
+    CHECK(invalid->inspect_native && divergence(*invalid->inspect_native).value == .825506);
+    const auto resumed = paired(reuse, 3);
+    CHECK(resumed->inspect_parameters && resumed->inspect_parameters->reset_history);
+    CHECK(resumed->inspect_native && !divergence(*resumed->inspect_native).value);
+
+    // A different group's counter cannot establish continuity for the
+    // next pair, even when it happens to precede that pair's sequence.
+    for (unsigned other : {0u, 8u}) {
+        CHECK(paired(seed, 2)->inspect_native);
+        const auto unrelated = paired(reuse, other, 1);
+        CHECK(unrelated->carrier == JocCarrierStatus::different_groups && unrelated->inspect_parameters);
+        CHECK(unrelated->inspect_parameters->reset_history && unrelated->inspect_native);
+        CHECK(divergence(*unrelated->inspect_native).value == .825506);
+        const auto restored = paired(reuse, 1);
+        CHECK(restored->inspect_native);
+        CHECK(divergence(*restored->inspect_native).origin == OamdOrigin::missing_predecessor);
+    }
 }
 
 void inspect_source_epoch_and_storage() {

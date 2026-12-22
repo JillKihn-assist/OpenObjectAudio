@@ -116,6 +116,7 @@ struct DecoderSession::State {
     FfmpegEac3Decoder backend;
     std::optional<JocDecoder> parameters;
     OamdDecoder metadata;
+    bool inspected_pair{};
     std::unique_ptr<JocSignalDecoder> signal;
     JocSceneBinding binding;
     session_detail::StreamAssembly stream;
@@ -403,6 +404,10 @@ struct DecoderSession::State {
                 const auto& source = *p.carrier.joc;
                 auto parsed = parameters->decode(source.payload.data);
                 if (parsed.error == JocDecodeError::none) {
+                    // A standalone JOC counter cannot establish continuity
+                    // for the next associated OAMD, even if it is consecutive.
+                    if (p.carrier.pair && (!inspected_pair || parsed.frame.reset_history))
+                        metadata.reset();
                     out->downmix_config = parsed.frame.downmix_config;
                     out->clip_gain_x = parsed.frame.clip_gain_x;
                     out->clip_gain_y = parsed.frame.clip_gain_y;
@@ -415,6 +420,7 @@ struct DecoderSession::State {
             } else if (parameters) {
                 parameters->reset();
             }
+            inspected_pair = p.carrier.pair.has_value();
             if (p.carrier.oamd) {
                 const auto& source = *p.carrier.oamd;
                 out->inspect_origin = oamd_origin(b, source);
@@ -604,6 +610,7 @@ DecoderStatus DecoderSession::reset(std::uint64_t epoch) {
     if (s.signal) s.signal->reset();
     if (s.parameters) s.parameters->reset();
     s.metadata.reset();
+    s.inspected_pair = false;
     s.binding.reset();
     s.stream = {};
     s.input.reset();
