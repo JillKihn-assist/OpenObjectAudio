@@ -29,6 +29,20 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 安装后可通过[独立 SDK 消费测试](../tests/installed/README.md)验证导出的 CMake 包、C11 接口、ctypes 加载及已启用的解码/渲染行为。测试工程直接链接指定安装前缀，也适用于无后端的最小构建。[`tools/build_sdk.py`](SDK_BUILD.md) 把依赖构建、库构建、测试、安装和迁移后的消费测试串成一条可重跑的流程。安装目录另含 [Python 基础解码封装](PYTHON.md)，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出其位置。
 
+## 构建能力查询
+
+查询单项构建能力时，把 `ooa_capability_query` 清零后设置 `struct_size` 和 `feature`，将 `ooa_capability_info.struct_size` 设为实际容量。先检查返回状态，再读取 `supported`。
+
+| C 调用结果 | 含义 | Python `feature_support(name)` |
+| --- | --- | --- |
+| `OOA_OK`，`supported=1` | 当前构建可用 | `True` |
+| `OOA_OK`，`supported=0` | 库认识该能力，当前构建未启用 | `False` |
+| `OOA_UNSUPPORTED` | 库无法识别该能力编号 | `None` |
+
+该表针对无标志、未指定算法的构建查询。加入 `required_flags` 后，`OOA_UNSUPPORTED` 也可表示标志组合超出范围。结构容量、版本和参数错误按原状态处理。具体码流、对象属性和目标布局由解码与渲染入口按实际输入判断。
+
+`ooa capabilities` 和 Python 的 `capability_report()` 保留 `features` 布尔表，另以 `unrecognized_features` 按编号顺序列出运行库无法识别的查询。这些项在布尔表中仍为 `false`。例如旧库尚未定义某项编码工具时，宿主可提示升级库。已识别但关闭的工具可提示检查构建选项。
+
 ## AC-4 的 C 接口
 
 读取器在宿主工作线程解码 [Part 1 SIMPLE/ASF](formats/ac4.md#simpleasf-解码)、[Part 2 声道组](formats/ac4.md#part-2-声道组)、[Part 2 直接动态对象](formats/ac4.md#直接编码的动态对象)或 [A-JOC](formats/ac4-ajoc.md)。[SDK 构建选项](SDK_BUILD.md#ac-4-asf)为 `--with-ac4-asf`。ABI 1.63 在 `ooa_ac4_block` 末尾追加 `channel_mode`，区分声道数相同、扬声器位置不同的布局。

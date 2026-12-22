@@ -170,6 +170,9 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual({name for name, supported in features.items() if supported}, expected_features)
         report = self.library.capability_report()
         self.assertEqual(report["features"], features)
+        self.assertEqual(report["unrecognized_features"], [])
+        for name, enabled in features.items():
+            self.assertIs(self.library.feature_support(name), enabled)
         self.assertEqual((report["abi_major"], report["abi_minor"]), abi)
         if features["oamd_render"]:
             self.assertEqual(features["truehd_isf"], features["isf"])
@@ -194,6 +197,22 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError) as raised:
                 self.library.decoder()
             self.assertEqual(raised.exception.feature, "decode")
+
+    def test_unrecognized_feature(self):
+        # Model a newer binding querying the next feature ID in the loaded C table.
+        with patch.object(ooa, "FEATURES", [*ooa.FEATURES, "future_feature"]):
+            report = self.library.capability_report()
+            self.assertFalse(report["features"]["realtime"])
+            self.assertFalse(report["features"]["future_feature"])
+            self.assertEqual(report["unrecognized_features"], ["future_feature"])
+            self.assertIs(self.library.feature_support("realtime"), False)
+            self.assertIsNone(self.library.feature_support("future_feature"))
+            self.assertEqual(self.library.capabilities(), report["features"])
+            for name, recognized in (("realtime", True), ("future_feature", False)):
+                with self.assertRaises(ooa.CapabilityError) as failure:
+                    self.library.require(name)
+                self.assertEqual(failure.exception.feature, name)
+                self.assertIs(failure.exception.recognized, recognized)
 
     def test_serial_adm_capability_and_abi(self):
         enabled = self.library.abi >= (1, 50) and self.library.capabilities()["adm_read"]

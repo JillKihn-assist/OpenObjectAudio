@@ -349,8 +349,11 @@ class Error(RuntimeError):
 class CapabilityError(Error):
     """The loaded library lacks a module that the operation requires."""
 
-    def __init__(self, feature: str):
-        RuntimeError.__init__(self, f"libooa was built without the {feature} module")
+    def __init__(self, feature: str, *, recognized: bool = True):
+        self.recognized = recognized
+        message = (f"libooa was built without the {feature} module" if recognized else
+                   f"the loaded libooa does not recognize the {feature} query")
+        RuntimeError.__init__(self, message)
         self.operation, self.status, self.diagnostic, self.feature = "query_capability", -4, None, feature
 
 
@@ -489,16 +492,25 @@ class Library:
             raise Error("query_capability", status)
         return info
 
-    def _capability(self, feature: int, *, required_flags: int = 0) -> CapabilityInfo:
+    def _probe(self, feature: int, *, required_flags: int = 0) -> CapabilityInfo | None:
         minor = FEATURE_MINOR.get(FEATURES[feature], 0)
         if self.abi[1] < minor:
-            return CapabilityInfo()  # A library older than the feature cannot have it.
+            return None
         try:
             return self._query(feature, required_flags=required_flags)
         except Error as error:
-            if error.status == -4:  # Unknown feature in an earlier build of this ABI minor.
-                return CapabilityInfo()
+            if error.status == -4:  # Unknown feature or flag combination.
+                return None
             raise
+
+    def _capability(self, feature: int, *, required_flags: int = 0) -> CapabilityInfo:
+        # Boolean gates for optional entry points require a positive answer.
+        return self._probe(feature, required_flags=required_flags) or CapabilityInfo()
+
+    def feature_support(self, name: str) -> bool | None:
+        """True for available, False for disabled, None for a query unknown to the loaded library."""
+        info = self._probe(FEATURES.index(name))
+        return bool(info.supported) if info is not None else None
 
     def capabilities(self) -> dict[str, bool]:
         """Modules compiled into this binary, one entry per feature of its query."""
@@ -817,12 +829,13 @@ class Library:
     def capability_report(self) -> dict:
         """The library's ABI, version, modules and native rendering algorithms:
         the same fields as `ooa capabilities` prints for this library."""
-        entries = [self._capability(index) for index in range(len(FEATURES))]
-        features = {name: bool(info.supported) for name, info in zip(FEATURES, entries)}
+        entries = [self._probe(index) for index in range(len(FEATURES))]
+        features = {name: info is not None and bool(info.supported) for name, info in zip(FEATURES, entries)}
+        unrecognized = [name for name, info in zip(FEATURES, entries) if info is None]
 
         def profiles(index: int):
             default = entries[index]
-            if not default.supported:
+            if default is None or not default.supported:
                 return None, {}
             supported = {}
             for name, profile in NATIVE_RENDER_PROFILES.items():
@@ -835,6 +848,7 @@ class Library:
         truehd, truehd_profiles = profiles(TRUEHD_RENDER)
         uhd = self.can_clone("dts_uhd_objects")
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
+                "unrecognized_features": unrecognized,
                 "adm_serial_read": self.can_read_adm_serial(),
                 "adm_sxml": self.can_read_adm_sxml(),
                 "adm_transports": self.can_read_adm_transports(),
@@ -908,8 +922,9 @@ class Library:
                 "truehd_render_profile": truehd, "truehd_render_profiles": truehd_profiles, "features": features}
 
     def require(self, feature: str) -> None:
-        if not self._capability(FEATURES.index(feature)).supported:
-            raise CapabilityError(feature)
+        supported = self.feature_support(feature)
+        if not supported:
+            raise CapabilityError(feature, recognized=supported is not None)
 
     def decoder(self, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1,
                 intent: str = "base", native: bool = False) -> "Decoder":

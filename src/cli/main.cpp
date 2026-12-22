@@ -1072,6 +1072,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction"};
     static_assert(std::size(names) == OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION + 1);
     object features;
+    json::array unrecognized;
     value native_profile, truehd_profile;
     object supported_native, supported_truehd;
     std::string version;
@@ -1081,7 +1082,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
         auto info = sized<ooa_capability_info>();
         const auto status = api.query_capability(&query, &info);
         if (status == OOA_UNSUPPORTED) {
-            features[names[i]] = false; // An earlier library may not recognise this feature.
+            features[names[i]] = false;
+            unrecognized.emplace_back(names[i]);
             continue;
         }
         require(status, "query_capability");
@@ -1219,6 +1221,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_render_profile", std::move(truehd_profile)},
                      {"truehd_render_profiles", std::move(supported_truehd)},
                      {"features", features},
+                     {"unrecognized_features", std::move(unrecognized)},
                      {"binaural_filters", binaural_filters(api)},
 #ifdef OOA_CLI_IAMF
                      {"iamf", iamf_capabilities()}};

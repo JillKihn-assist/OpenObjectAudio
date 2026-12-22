@@ -268,7 +268,11 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
 /* ABI 1.5 adds OOA_CAP_SCENE_BINAURAL: OOA_SCENE_PROFILE renders to
    OOA_BINAURAL through liboar's binaural renderer. */
-/* For OOA_CAP_OAMD_RENDER and OOA_CAP_TRUEHD_RENDER, a known profile selects one algorithm. The query
+/* A build query with zero flags and no profile returns OOA_OK with
+   supported=1 (available) or 0 (disabled). OOA_UNSUPPORTED means the
+   library does not recognise the feature ID. With required flags it can
+   also mean an unsupported combination. Read info only on OOA_OK.
+   For OOA_CAP_OAMD_RENDER and OOA_CAP_TRUEHD_RENDER, a known profile selects one algorithm. The query
    returns OOA_OK and supported=0 for unavailable IDs. Omitting the selection
    queries the default. Other features reject an explicit selection. */
 typedef struct {

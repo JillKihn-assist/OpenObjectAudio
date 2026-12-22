@@ -98,12 +98,12 @@
 | 状态转换 | 配置确认、EOF 与重复 `finish`、reset；两次 JOC 序列重启（三个配置，后两个以新 epoch 确认）；seek（0–4 单元预滚动）与目标切换（0–4 个保留帧，配置边界后只用新配置的帧）逐样本对照连续播放，差异与斜坡规则的预测相符；200 次 seek 与 reset 循环逐样本相同；沿用属性在 reset 后缺少前驱、重新编码后恢复（OAMD 解析测试） | 满足（自写与 DEE 素材） | 斜坡规则只在 DEE 一种编码链的素材上测量；其他编码器的更新间隔与斜坡长度，以及跨 seek 点沿用属性的素材（恢复点更远）需要相应素材 |
 | 所有权 | 帧引用计数、reset 与会话销毁后仍可读的帧（持续流测试）；ASan/UBSan | 满足 | — |
 | 旧宿主 | [构建树](../cmake/OOAHost.cmake)与[安装目录](../tests/installed/CMakeLists.txt)都运行以 ABI 1.1 至 1.8 头文件编译的 C 宿主。1.5 与 1.6 的双向换库见 [ABI 验收](ABI_ACCEPTANCE.md)。另有 1.0 结构前缀测试。ABI 1.4 发布时的全部 C 宿主（含 ADM、IAMF 宿主与示例）冻结保存，每次安装以所建配置的能力运行。Linux 上另把它们链接到从发布提交构建的 ABI 1.4 库，再换成当前库运行已编译的二进制，见 [ABI 1.4 宿主](../tests/abi/1.4/clients/README.md)与[验证记录](VALIDATION.md#abi-14-宿主与最小依赖组合)。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) | 满足 | — |
-| 长流内存 | ABI 1.4 联合 CI 的 Linux、macOS、Windows Release 任务各完成 8,192 AU × 4 周期、两次 reset 与 30 个进程内存检查点，运行内场景与 PCM 摘要一致。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。[1.89 长测](VALIDATION.md#六种布局的连续播放与重置)在 macOS arm64 对照完整 AU、分块字节流和六种布局。[1.91 换库测试](VALIDATION.md#abi-191-的屏幕锚定与全带空间预测)复查了这条路径 | 部分 | 更多输入和状态序列下的资源上限 |
+| 长流内存 | ABI 1.4 联合 CI 的 Linux、macOS、Windows Release 任务各完成 8,192 AU × 4 周期、两次 reset 与 30 个进程内存检查点，运行内场景与 PCM 摘要一致。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。[1.89 长测](VALIDATION.md#六种布局的连续播放与重置)在 macOS arm64 对照完整 AU、分块字节流和六种布局。[1.92 长测](VALIDATION.md#十种布局的播放与取消)扩展至十种布局、半帧取消与配置接受后排空前重置 | 部分 | 更多输入和状态序列下的资源上限 |
 | 独立数值对照 | 五份真实素材的跨平台输出一致；DEE 床的声道身份由编码器输入次序独立给出 | 部分 | 与商业参考渲染（如 Dolby Reference Player）在同一信号上的逐声道对照及误差预算 |
 | 错误诊断 | C 接口验证合成输入的状态、阶段和故障位置，见[排除项与诊断](#排除项与诊断)。访问单元、EMDF、OAMD 与 JOC 四个解析入口在 Linux x64 上以 libFuzzer 与 ASan/UBSan 各运行 300 秒，无失败。各平台 CTest 重放种子与保存的回归输入，见[解析 fuzz](VALIDATION.md#解析-fuzz) | 满足 | fuzz 为手动触发的限时运行。组合错误的诊断顺序仍需更多编码链的语料 |
 | 可复现安装包 | `tools/build_sdk.py` 从固定材料在 Linux、macOS 与 Windows 的完整 SDK 工作流中构建、测试并验证迁移后的安装消费，重跑时复用全部依赖；`package` 把发布的 SDK 打成带源码提交、ABI、依赖许可与逐文件摘要的归档，两次打包字节相同，`verify-package` 在新目录中消费通过。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) 与[SDK 候选包](VALIDATION.md#sdk-候选包) | 满足 | 包未发布；第三方组件与 ETSI 表的再分发条款尚未核对；Release 工作流要求[构建路径检查](SDK_BUILD.md#构建路径)通过 |
 | 支持平台清单 | Linux x64、macOS arm64 与 Windows x64 的完整 SDK 工作流，Linux 另有 ASan/UBSan；清单与各平台的编译器见[支持平台](#支持平台) | 满足 | Linux arm64 只在默认核心中持续验证 |
-| 稳定 C ABI | ABI 1.92 处于开发预览。旧宿主、输入边界、生命周期等 11 项已[逐项核对](ABI_ACCEPTANCE.md) | 未满足 | 语义查询定型、其他后端异常映射、同一候选版本的跨平台换库和实际宿主验证、正式冻结与稳定承诺 |
+| 稳定 C ABI | ABI 1.92 处于开发预览。旧宿主、输入边界、生命周期等 11 项已[逐项核对](ABI_ACCEPTANCE.md) | 未满足 | 流与渲染组合的语义查询定型、其他后端异常映射、同一候选版本的跨平台换库和实际宿主验证、正式冻结与稳定承诺 |
 
 ## 支持平台
 

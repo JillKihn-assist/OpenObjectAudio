@@ -29,7 +29,9 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 `Library(path)` 只加载指定的共享库，以 ABI 1.1 为最低版本请求函数表。主版本、次版本、已写入长度或所需函数指针不满足要求时，抛出 `ooa.Error`（`abi_mismatch`）。`library.abi` 为库实际实现的 ABI（主、次版本），`library.version` 为库版本。
 
-`library.capabilities()` 按 C 接口的顺序返回能力名与布尔值。早于下表所列版本的库对相应项返回 `False`。`library.require(name)` 在缺少能力时抛出 `ooa.CapabilityError`，其 `feature` 字段给出能力名。
+`library.capabilities()` 按 C 接口的顺序返回能力名与布尔值。早于下表所列版本的库对相应项返回 `False`。`library.require(name)` 在缺少能力时抛出 `ooa.CapabilityError`，其 `feature` 字段给出能力名，`recognized` 表示所加载的库能否识别该查询。
+
+`library.feature_support(name)` 对已启用、已关闭、运行库无法识别的能力分别返回 `True`、`False`、`None`。名称需取自 `ooa.FEATURES`，拼写错误会引发 `ValueError`。`library.capability_report()["unrecognized_features"]` 列出运行库无法识别的全部能力名。详见[构建能力查询](HOST_API.md#构建能力查询)。
 
 | ABI | 能力 |
 | --- | --- |
