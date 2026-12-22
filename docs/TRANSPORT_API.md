@@ -1,8 +1,8 @@
 # IEC 61937 封装与分帧交付
 
-`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.5 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
+`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.6 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
 
-宿主负责解封装、划分 AU 和选择输出路径。封装器在工作线程上运行，允许分配内存。它只生成字节流，不打开音频设备。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
+发送时，宿主从媒体容器提取完整 AU 并选择输出路径。接收时，[DTS Type IV 接口](#接收-dts-type-iv)从载波中还原完整 AU。两端的压缩数据处理都在工作线程上运行，允许分配内存。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
 
 ## 安装与链接
 
@@ -28,7 +28,7 @@ cmake --build build --config Release --target ooa_streams ooa_hdmi
 cmake --install build --config Release --component stream-tools --prefix /path/to/tools
 ```
 
-需要向设备交付载波的 C++20 宿主可另装 [Windows WASAPI 独占输出](formats/wasapi.md)或 [macOS IEC 输出](formats/hdmi.md#macos-iec-输出适配器)组件。两者都从传输队列读取数据，各自限定可用的格式。DTS-UHD 两种映射目前只提供封装和离线检查。
+需要向设备交付载波的 C++20 宿主可另装 [Windows WASAPI 独占输出](formats/wasapi.md)或 [macOS IEC 输出](formats/hdmi.md#macos-iec-输出适配器)组件。两者都从传输队列读取数据，各自限定可用的格式。DTS-UHD 两种映射均提供软件封装、接收与离线检查。
 
 ## 输入和载波
 
@@ -150,9 +150,35 @@ build/ooa_streams pack dts-uhd movie.mp4 track.iec --coded-stream 1 --delay-fact
 build/ooa_hdmi --inspect track.iec
 ```
 
+## 接收 DTS Type IV
+
+`ooa_streams unpack dts-iv` 读取小端 16 位交织载波。输出文件保存按编码顺序排列的物理 AU，含 XLL 预取片段。标准输出逐行报告 JSON，`byte_offset` 为该 AU 第一个 Pa 相对输入起点的字节位置，`byte_count` 为还原出的压缩字节数。每条 AU 记录发出前写出相应压缩字节。输出须用新文件名。
+
+```sh
+build/ooa_streams unpack dts-iv track.iec restored.dtsuhd > clock.jsonl
+build/ooa_streams unpack dts-iv - restored.dts < album.iec
+```
+
+- `hd` 对应 profile 0。每个周期交付一个 AU，读取器核对包装头、长度、ExSS 目录和时钟。独立 LBR 续帧沿用初始化时声明的时长。
+- `raw` 与 `fefe` 对应实验性 profile 1。按 [MBControl](#块头与周期容量) 的序号拼接非空分片，按 FTOC 核对物理 AU 长度及持续时间。同一 AU 内的周期、突发数和延迟因子须一致。下一个 AU 可改变突发数或延迟因子。分片可以不等长。`ooa_hdmi --inspect` 另核对单个 OOA 封装器的固定配置及均分规则。
+- 首个 AU 需有完整同步信息。一次连续接收使用固定的映射、载波频率及通道数。断流后由宿主定位到可独立起播的序列首个 Pa，再重置接收器与解码器。当前接口按已知边界解析，任意字节切入时的前导搜索由宿主负责。
+
+### 载波与暂停时钟
+
+`first_carrier_frame / carrier_rate_hz` 为起点秒数，`carrier_frames` 覆盖当前 AU 的全部突发。profile 1 的 `nominal_delay_frames` 为帧时长加上时长除以 `delay_factor` 的结果，单位为载波帧。profile 0 的两个延迟字段置零，表示该计算不适用。设备和扬声器的实际延迟另测。
+
+完整 AU 之间支持 [Kodi DTS 暂停序列](formats/dts-transport-reference.md#暂停声明与实收间隔)，Pc 为 3，Pd 为 32，每个周期占三个载波帧。`pause_carrier_frames` 记录当前 AU 前实收的暂停帧数，已经计入 AU 起点。`first_gap_samples` 是首个暂停负载字的节目样本数提示。以八通道、192 kHz 载波和 48 kHz 节目为例，提示 1,104 个样本对应 23 ms，实际写入 3,840 帧时仅经过 20 ms。结尾的暂停由命令行单列为 `trailing_pause`，压缩文件只写音频 AU。
+
+### C11 接收流程
+
+1. 用 `ooa_transport_get_api(1, 6, sizeof(api), &api)` 协商函数表，调用 `api.create_dts_receiver(&receiver)`。每个接收器只由一个工作线程使用。
+2. 将任意非空输入块交给 `api.receive_dts(receiver, data, size, &unit)`。`OOA_TRANSPORT_OK` 交付一帧，使用 `unit.bytes` 和 `unit.byte_count` 后继续提交 `unit.consumed_bytes` 之后的余量。`OOA_TRANSPORT_NEED_INPUT` 表示整块已消费。跨调用保留数据或诊断需复制。
+3. 用 `api.receive_dts(receiver, NULL, 0, &unit)` 表示 EOF。完整输入返回 `OOA_TRANSPORT_END`，第一次返回时附带尾部暂停信息。空输入、截断的周期或序列、尚在等待初始 XLL 的流返回 `OOA_TRANSPORT_REJECTED`。`unit.byte_offset` 定位到出错的载波周期、序列首部或 EOF。
+4. 出错或切流后调用 `api.reset_receiver(receiver)` 清除时钟、半包和解码前的目录状态。使用完毕调用 `api.destroy_receiver(receiver)`。
+
 ## 调用和生命周期
 
-1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列读取时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`，1.4 追加 `create_dts_compatible`，1.5 依次追加 `create_dts_uhd_fefe` 和 `peek_output`。协商失败时输出表保持原值。
+1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列读取时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`，1.4 追加 `create_dts_compatible`，1.5 依次追加 `create_dts_uhd_fefe` 和 `peek_output`，1.6 追加四个接收函数。协商失败时输出表保持原值。
 2. 用对应的构造函数创建句柄。一个工作线程依次调用 `push` 和 `finish`。成功的 `push` 消费整个 AU。AC-3、E-AC-3、独立 DTS Core 和 DTS-HD Type IV 每次返回一个周期。提取兼容 Core 时每次返回零或一个周期，TrueHD MAT 每次返回零到两个周期。返回零个周期时继续提交下一个 AU。DTS-UHD 通过 `push_sequence` 提交，其他格式也可使用此函数。
 3. 按顺序消费 `bursts[0 .. burst_count)`。宿主持有结果结构，`bytes` 和 `error` 指向库内存，借用至同一句柄下一次 `push`、`push_sequence`、`finish`、`reset` 或 `destroy`。跨调用保存或异步交付前复制所需内容。
 4. 流结束时调用一次 `finish`。TrueHD MAT 会填充并返回尚未发出的最后一个周期，空的 TrueHD 流会被拒绝。成功后重复调用返回零个周期。此时继续 `push` 需要先 `reset`。
@@ -290,11 +316,11 @@ TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期�
 
 ```sh
 python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_host_fixture \
-  --dtshd-corpus /path/to/dcadec-samples --ffmpeg ffmpeg --ffprobe ffprobe \
+  --dtshd-corpus /path/to/dcadec-samples --receiver-clocks --ffmpeg ffmpeg --ffprobe ffprobe \
   --kodi-refs "$refs/kodi" --exss-ffmpeg "$refs/ref-build/ffmpeg"
 ```
 
-`--kodi-refs` 和 `--exss-ffmpeg` 为可选参数。按下文配方准备对照版本，提案版需包含 `dtshd` 解复用器、DCA 解析器与解码器。
+`--receiver-clocks` 另用 FFprobe 的 MP4 包时间和 SHA-256 校验[分块接收](#接收-dts-type-iv)，可单独运行。`--kodi-refs` 增加暂停序列对照。`--kodi-refs` 和 `--exss-ffmpeg` 为可选参数。按下文配方准备对照版本，提案版需包含 `dtshd` 解复用器、DCA 解析器与解码器。
 
 ### 独立 ExSS 与 DTS-UHD 的外部对照
 
