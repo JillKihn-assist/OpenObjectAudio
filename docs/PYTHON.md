@@ -202,6 +202,8 @@ with library.ac4_reader(ajoc="wet") as reader:
         print(output.start_sample, output.sample_count, len(output.planes))
 ```
 
+可用 `render_objects(..., oamd_advance_samples=1024)` 将对象更新相对 PCM 提前 1,024 个输出采样点。适用于已测得这项时差的节目，默认提前量为零。正值额外预读一个音频块，具体时序见[对象更新对齐](formats/ac4-scene.md#对象更新对齐)。
+
 ### AC-4 呈现选择
 
 `presentation_id` 按唯一 ID 跟踪[节目](formats/ac4.md#选择呈现)，`presentation_index` 按每个 TOC 中从零开始的位置选择。两者互斥，省略时要求帧内只有一个呈现。声道、直接对象和 A-JOC 都可指定选择器。
@@ -545,6 +547,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_decode_dts_native_core_termination()` | `dts_native_core_termination` | ABI 1.41。原生 Core 终止帧与最后一个部分子组 |
 | `library.can_decode_dts_native_vq()` | `dts_native_vq` | ABI 1.18。`OOA_DTS_NATIVE_VQ`。支持 ADPCM 预测、高频矢量量化（VQ）和 XLL 低频定点参考 |
 | `library.can_clone_dts_native_core()` | `dts_native_clone` | ABI 1.18。`OOA_DTS_NATIVE_CORE` 与 `OOA_SCENE_CLONEABLE` 按位或。适用于原生 Core、带 Core 的 XLL、HRA 与 Express 呈现，封装同时检查 `dts_clone` 入口 |
+| `library.can_decode_dts_native_xll_core_double_rate()` | `dts_native_xll_core_double_rate` | ABI 1.96，XLL 差分解码可使用 [D.9 倍频 Core 参考](formats/dts.md#倍频参考能力)。旧库缺少这项查询，方法返回 `False` |
 | `library.can_decode_dts_native_x96()` | `dts_native_x96` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_X96`。需要 D.9 合成表与 VQ 表 |
 | `library.can_decode_dts_native_xch()` | `dts_native_xch` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_XCH`。基础原生 Core 构建即可解码 XCh，流中使用 ADPCM 或高频 VQ 时另需 VQ 表 |
 | `library.can_decode_dts_native_hra()` | `dts_native_hra` | ABI 1.20。单独查询 `OOA_DTS_NATIVE_HRA`。与 DCA 的 `dts_decode` 分别报告 |
