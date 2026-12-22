@@ -15,7 +15,7 @@
 //   mode 2  render: config as above, per AU f32 [coefficients][1024] (no frame bytes)
 // stdout: per AU f32 [coefficients or speakers][1024]
 // stderr: one JSON line per AU with the prediction state that synthesis used.
-#include <math.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +63,8 @@ static UWORD32 word(void) {
 
 static UWORD8 *bytes(UWORD32 *size) {
     *size = word();
+    // The authored fixtures encode the metadata length in a single byte.
+    if (!*size || *size > 255) fail("invalid metadata size", *size);
     // libmpegh's reader may look a few bytes ahead of the last whole word.
     UWORD8 *data = calloc(*size + 16, 1);
     if (!data) fail("out of memory", 0);
@@ -108,6 +110,7 @@ static void render(ia_hoa_config_struct *config, UWORD32 frames, void *scratch) 
     if (err) fail("renderer input init", err);
     UWORD32 L = config->num_coeffs, S = (UWORD32)renderer.num_out_channels;
     FLOAT32 *in = malloc(sizeof *in * L * FRAME), *out = malloc(sizeof *out * S * FRAME);
+    if (!in || !out) fail("out of memory", 0);
     fprintf(stderr, "{\"speakers\":%u,\"layout\":%d}\n", S, RENDER_LAYOUT);
     for (UWORD32 au = 0; au < frames; ++au) {
         take(in, sizeof *in * L * FRAME);
@@ -115,6 +118,8 @@ static void render(ia_hoa_config_struct *config, UWORD32 frames, void *scratch) 
         if (err) fail("render", err);
         put(out, (size_t)S * FRAME);
     }
+    free(in);
+    free(out);
 }
 
 int main(void) {
@@ -131,6 +136,9 @@ int main(void) {
     void *scratch = calloc(SCRATCH, 1);
     if (!scratch) fail("out of memory", 0);
 
+    jmp_buf underflow;
+    if (setjmp(underflow)) fail("truncated HOA bits", bits.cnt_bits);
+    bits.xmpeghd_jmp_buf = &underflow;
     UWORD8 *data = bytes(&size);
     config.num_transport_ch = transports;
     config.core_coder_frame_length = FRAME;
@@ -140,6 +148,7 @@ int main(void) {
     free(data);
     if (mode == 2) {
         render(&config, frames, scratch);
+        free(scratch);
         return 0;
     }
     frame.ptr_config_data = &config;
@@ -148,6 +157,7 @@ int main(void) {
 
     UWORD32 L = config.num_coeffs;
     FLOAT32 *pcm = malloc(sizeof *pcm * transports * FRAME), *out = calloc((size_t)L * FRAME, sizeof *out);
+    if (!pcm || !out) fail("out of memory", 0);
     for (UWORD32 au = 0; au < frames; ++au) {
         data = bytes(&size);
         take(pcm, sizeof *pcm * transports * FRAME);
@@ -161,5 +171,8 @@ int main(void) {
         put(out, (size_t)L * FRAME);
         free(data);
     }
+    free(pcm);
+    free(out);
+    free(scratch);
     return 0;
 }

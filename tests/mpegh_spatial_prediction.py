@@ -19,6 +19,14 @@ def raw(field, *, preroll=False):
     return library.mpegh_reader(hoa=True, input_mode='access_unit', raw_config=field.config(preroll))
 
 
+def resumed(nodes):
+    """Use a new target after the vector-only AU has faded out the old one."""
+    field, units, expected = switched(nodes)
+    units[2]['prediction'] = '11' '0011' '10' '0101'
+    new = [(0, 3, 11/16)]
+    return field, units, predicted(field, expected, [((), ()), ((), ()), ((), new)])
+
+
 class SpatialPrediction(unittest.TestCase):
     def check(self, block, order, expected):
         count = (order+1)**2
@@ -81,15 +89,7 @@ class SpatialPrediction(unittest.TestCase):
         self.check(second, 2, expected[N:])
 
     def test_prediction_after_vector_only_au_starts_from_zero(self):
-        # AU 1 has no direction slot and thus no HOAPredictionInfo. Its
-        # prediction is absent: the AU 0 target fades out over AU 1, and the
-        # AU 2 target fades in from zero rather than from the AU 0 target.
-        field, units, _ = switched(nodes)
-        units[2] = dict(units[2], prediction='11' '0011' '10' '0101')
-        words = units[1]['vectors']
-        base = field.interpolated([(n3d(*nodes[0]),), (field.column(words),), (n3d(*nodes[899]),)])
-        a, b = [(0, 7, 7/16)], [(0, 3, 11/16)]
-        expected = predicted(field, base, [((), a), (a, ()), ((), b)])
+        field, units, expected = resumed(nodes)
         with raw(field) as reader:
             blocks = list(reader.decode(field.frame(**u) for u in units))
         self.assertEqual(len(blocks), 3)

@@ -103,27 +103,30 @@ ABI 1.91 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION`。�
 
 对[额外环境分量](#可变环境分配)，延续时该 ACN 的预测贡献为零。进入时若本帧有预测目标，预测贡献再乘 1−w。退出时若上帧有预测目标，预测贡献再乘 w。其余分量保持原值。最后把预测叠加到直接投影、环境和向量输出上。参见[槽重分配](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_ch_reassignment.c#L84-L104)和[预测合成](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L432-L600)。
 
-**逐分量对照。** [自写码流](../../tests/fixtures/mpegh_spatial_prediction.py)的多目标、环境交接、交接时暂停预测和 64 项满载四组共 17 个 AU、206,848 个浮点值。将配置、元数据和直接余弦合成的传输 PCM 分别输入 OOA 和固定版 libmpegh 空间层，最大绝对差小于 8.95×10⁻⁸。OOA 与独立公式的最大差小于 1.88×10⁻⁷。[原生 FD 测试](../../tests/mpegh_spatial_prediction.py)另覆盖方向索引 0、预卷、分块、首尾裁剪、重置和诊断。
+**逐分量对照。** macOS arm64 Release 上，[对照脚本](../../tools/verify_mpegh_hoa_prediction.py)使用六组[自写素材](../../tests/fixtures/mpegh_spatial_prediction.py)。OOA 从 FD 码流解码，固定版 libmpegh 空间层读取同一组 HOAConfig、HOAFrame 位和由直接余弦合成的传输 PCM。独立公式按预先指定的槽、节点及增益合成各分量。23 个 AU 的 262,144 个 ACN/N3D 值中，OOA 与公式最大绝对差小于 1.88×10⁻⁷。多目标、环境交接、交接时暂停预测和 64 项满载四组合计 17 个 AU、206,848 个值，OOA 与原版参考最大差小于 8.95×10⁻⁸。
 
-方向切到纯向量再切回的三帧中，第二帧没有方向槽，因而不含预测字段。[对照脚本](../../tools/verify_mpegh_hoa_prediction.py)把同一组 HOAConfig、HOAFrame 位和传输 PCM 交给 OOA、固定版 libmpegh 空间层和独立公式，再用 libmpegh 的 HOA 渲染器把各组 ACN/N3D 分量渲染到 CICP 19 的 12 路扬声器。三帧共 27,648 个分量值和 36,864 个扬声器采样点。
+**方向转纯向量。** 余下两组各有三个 AU。AU 0 发送方向 1 和预测，AU 1 仅有向量和固定环境声，省略预测字段。AU 2 恢复方向 900，分别关闭预测（`switched`）或启用新目标（`resumed`）。OOA 按无方向槽即无新预测处理，旧目标在 AU 1 淡出，AU 2 的新目标从零淡入，见[原生 FD 测试](../../tests/mpegh_spatial_prediction.py)。
 
-| 对照 | ACN/N3D 最大差 | 扬声器 PCM 最大差 |
+固定版 libmpegh [复用帧结构](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_decoder.c#L158-L192)，[仅在有方向槽时读取预测标志](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L370-L377)。AU 1 沿用 AU 0 的标志、节点 7、传输槽 1 和增益码 3。旧目标的淡出与同一目标的淡入叠加，向量信号在整帧保持 7/16 的预测增益。该目标在 AU 2 的方向信号上淡出。两组中，OOA 与原版参考最大差均约 0.024212。驱动仅在每帧读取前清零 `ps_prediction_active` 后，两组最大差分别为 1.86×10⁻⁸ 和 1.68×10⁻⁸。
+
+下表列出 `switched` 的实测最大绝对差。每组 27,648 个 ACN/N3D 值均由同一 libmpegh HOA 渲染器输出到 CICP 19，共 36,864 个扬声器采样值。这项比较测量预测历史对下游 PCM 的影响，范围限于上述空间层输入。
+
+| 对照 | ACN/N3D | 12 路扬声器 PCM |
 | --- | ---: | ---: |
 | OOA 与独立公式 | 7.16×10⁻⁸ | 1.77×10⁻⁸ |
 | OOA 与原版参考 | 0.024212 | 0.008692 |
-| OOA 与每帧读取前仅将预测标志置零的参考 | 1.86×10⁻⁸ | 7.45×10⁻⁹ |
-| 原版参考与沿用旧预测的独立公式 | 8.06×10⁻⁸ | 2.24×10⁻⁸ |
+| OOA 与清零标志的参考 | 1.86×10⁻⁸ | 1.12×10⁻⁸ |
+| 原版参考与沿用旧预测的公式 | 8.06×10⁻⁸ | 2.24×10⁻⁸ |
 
-固定版 libmpegh 复用帧结构，[仅在方向槽存在时读取预测标志](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L370-L377)。第二帧因此沿用第一帧的标志、目标节点 7、传输槽 1 和增益码 3，以 sin²(πi/2048) 淡入同一预测，与上一帧的淡出合成后在整帧保持 7/16 的增益。此时该槽传送的是向量信号。第三帧读到 0，参考再让这一旧预测在方向 900 的信号上淡出。首个偏离位于第二帧第 1 个采样点的 ACN 4，权重约 2.35×10⁻⁶，差值 3.9×10⁻⁸，超过历史一致时的 1.86×10⁻⁸。最大差位于第三帧第 62 点的 ACN 4。按“旧预测沿用一帧”计算的独立公式与原版参考一致，说明全部差异来自参考实现保留的预测状态，频谱、增益和方向合成不受影响。
+AU、帧内采样点和 ACN 均从零计。以 OOA 与清零标志参考之间最大差的两倍（3.73×10⁻⁸）为阈值，OOA 与原版参考首次超出阈值的位置是 AU 1 的采样点 1、ACN 4，绝对差 3.91×10⁻⁸。以测试容差 10⁻⁶ 计，首次超出在同一分量的采样点 5，最大差出现在 AU 2 的采样点 62。将两次参考输出之差与公式给出的旧目标额外贡献逐点比较，最大残差为 7.35×10⁻⁸。该结果解释了这组输入的差异。省略字段的标准语义仍需独立依据确认。
 
-OOA 把没有方向槽的帧视为无预测，旧预测只在该帧淡出，下一帧的新预测从零淡入，见[回归测试](../../tests/mpegh_spatial_prediction.py)。这是 OOA 依据语法对省略字段作出的解释。固定版编码器每帧按本帧的预测类型重新设置该标志，但从不启用预测，不能作为独立依据。这些比较限于空间层。
+**复验。** 使用 Python 3.9 以上版本及 NumPy、CMake、Git、C/C++ 编译器和启用[方向节点](../../third_party/mpegh-hoa/README.md#方向节点)的 libooa。准备 [libmpegh 固定提交](https://github.com/ittiam-systems/libmpegh/tree/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8)的干净检出。脚本校验节点表和参考源码，在独立目录构建静态库及[对照驱动](../../tools/mpegh_hoa_spatial_reference.c)，比较超出预期时以非零状态退出。macOS 上将库路径替换为 `build/libooa.dylib`。
 
 ```sh
 python3 -B tools/verify_mpegh_hoa_prediction.py --library build/libooa.so \
-  --nodes /path/to/900.txt --libmpegh /path/to/libmpegh --build /tmp/ooa-hoa-reference
+  --nodes /path/to/900.txt --libmpegh /path/to/libmpegh --build /tmp/ooa-hoa-reference \
+  --json /tmp/ooa-hoa-reference/report.json
 ```
-
-脚本要求 libmpegh 检出 `f7ff0ac`，在 `--build` 中编译该检出的静态库和[对照驱动](../../tools/mpegh_hoa_spatial_reference.c)。参考源码、方向表和中间结果都留在源码树外。
 
 ### 可变环境分配
 
@@ -325,7 +328,7 @@ ABI 1.83 的 `OOA_CAP_MPEGH_FD_PREDICTION` 覆盖共窗声道对的 `ms_mask_pre
 
 频域预测（FDP）按谐波栅格，用同一声道前两帧的整数重构预测相依长窗的低频谱线。它是逐声道工具，作用在传输域，与[预测立体声](#预测立体声)和 HOA 的[全带空间预测](#全带空间预测)互不相关。
 
-**构建。** 预测抽头 `fdp_s1`、`fdp_s2` 各 129 项，是标准数据表，保存在源码树外。确认使用条件后，按[系数表说明](../../third_party/mpegh-fdp/README.md)保存固定版 libmpegh 的 `ia_core_coder_rom.c`，直接配置 CMake 时指定 `-DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c`。默认构建沿用原有行为，普通声道读到 `fdp_data_present=1` 即返回 `unsupported MPEG-H FDP`，包括窄带帧。常规 `build_sdk.py` 清空此选项。当前未分配能力编号。
+**构建。** 预测抽头 `fdp_s1`、`fdp_s2` 各 129 项，是标准数据表，保存在源码树外。确认使用条件后，按[系数表说明](../../third_party/mpegh-fdp/README.md)保存固定版 libmpegh 的 `ia_core_coder_rom.c`，直接配置 CMake 时指定 `-DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c`。默认构建中，普通声道读到 `fdp_data_present=1` 即返回 `unsupported MPEG-H FDP`，包括窄带帧。常规 `build_sdk.py` 清空此选项。当前未分配能力编号。
 
 **位流。** 相依 AU 中，非八短窗的每个 FD 声道在 LTPF 位后读 `fdp_data_present`，为 1 时再读 8 位 `fdp_spacing_index`，随后才是混叠对称位。独立 AU 和八短窗不含这两个字段。专用 LFE 置位时返回 `OOA_CORRUPT`，与 [Fraunhofer 解码器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/channel.cpp#L679-L691)一致。
 
@@ -337,9 +340,9 @@ ABI 1.83 的 `OOA_CAP_MPEGH_FD_PREDICTION` 覆盖共窗声道对的 `ms_mask_pre
 
 E、G 与间距由公式计算。[提取工具](../../tools/extract_mpegh_fdp.py)核对 ROM 中的三张对应表与公式逐项相同。[Fraunhofer](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/fdp.cpp#L155-L310) 与 [Ittiam](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_arith_dec.c#L811-L925) 的四张表（E、G、s₁、s₂）逐项一致。Fraunhofer 使用间距公式，Ittiam 的 256 项间距表与该公式逐项一致。[公开专利](https://patents.google.com/patent/US10600428)描述了 8 位间距与 1.5 线范围。每个 AU 在裁剪前更新历史，包括整帧裁去的 AU。随机进入时先解码内嵌预卷，随后主独立 AU 重建预测历史。`mpegh_reset` 清空历史。解码失败的 AU 不提交历史。
 
-**验证与门槛。** [自写向量](../../tests/fixtures/mpegh_fdp_vectors.py)由[编码工具](../../tools/author_mpegh_fdp.py)按 FFmpeg 9.0.2 的算术表写出。谐波音用参考预测器闭环量化，覆盖左右独立开关、间距码 0 与 255、正负谱线、上界恰为 132 线和更窄的频谱、`max_sfb=0`、长、起始、八短、终止窗的切换，以及 M/S、实数预测立体声与 TNS 的处理顺序、零增益、q>181 和 ±31775 饱和。[回归](../../tests/mpegh_fdp.py)用[整数参考](../../tests/fixtures/mpegh_fdp.py)按每个谐波的 1.5 线半径直接求覆盖区间，再以直接余弦合成逐样本对照，门槛为 3×10⁻⁸ + 1.2×10⁻⁷|x|，即绝对误差加一个 binary32 输出步长。六组 34 个 AU 共 69,632 个值，最大绝对差 3.0×10⁻⁸。测试还保持后续 AU 码流不变、只改前一帧，确认变化只出现在预测谱线。另覆盖整帧裁剪、分块输入、预卷、独立 AU 重入、重置、截断与填充错误，以及命令行与读取器逐位一致。
+**验证与门槛。** [自写向量](../../tests/fixtures/mpegh_fdp_vectors.py)由[编码工具](../../tools/author_mpegh_fdp.py)按 FFmpeg 9.0.2 的算术表写出。谐波音用参考预测器闭环量化，覆盖左右独立开关、间距码 0 与 255、正负谱线、上界恰为 132 线和更窄的频谱、`max_sfb=0`、长、起始、八短、终止窗的切换，以及 M/S、实数预测立体声与 TNS 的处理顺序、零增益、q>181 和 ±31775 饱和。[回归](../../tests/mpegh_fdp.py)用[整数参考](../../tests/fixtures/mpegh_fdp.py)按每个谐波的 1.5 线半径直接求覆盖区间，再以直接余弦合成逐样本对照，门槛为 3×10⁻⁸ + 1.2×10⁻⁷|x|，即绝对误差加一个 binary32 输出步长。六组 34 个 AU 共 69,632 个值，最大绝对差 3.0×10⁻⁸。另用四个 AU 验证 ±65,536 的预测值和下一帧的饱和历史。该组 8,192 个值仅与浮点参考对照，最大绝对差 3.0×10⁻⁸。测试还保持后续 AU 码流不变、只改前一帧，确认变化只出现在预测谱线。另覆盖整帧裁剪、分块输入、预卷、独立 AU 重入、重置、截断与填充错误，以及命令行与读取器逐位一致。
 
-将同一码流交给两个完整的第三方解码器输出 CICP 2，[对照工具](../../tools/verify_mpegh_fdp.py)离线运行。libmpegh 输出 32 位整数，末个 AU 只给出前 528 个样本，其余样本上六组最大差 8.9×10⁻⁷。mpeghdec 输出 24 位整数，FDP AU 最大差 2.7×10⁻⁵，不含 FDP 的首个独立 AU 也有 7.9×10⁻⁵，饱和组为 1.2×10⁻⁴。mpeghdec 在含 TNS 的 AU 与 OOA、libmpegh 都相差约 0.5，去掉 FDP 后差异不变，属于 TNS 解释差异，未单独定位。libmpegh 拒绝下界为带 0 的 TNS 滤波器，向量中的滤波器从带 1 开始。谐波音组中预测贡献的 PCM 幅度约 0.13–0.19，预测出错时差异远超上述门槛。闭环编码的谐波音在 FDP 生效后每 AU 约 60 字节，不用 FDP 时约 116 字节。
+将前六组码流交给两个完整的第三方解码器输出 CICP 2，[对照工具](../../tools/verify_mpegh_fdp.py)离线运行。libmpegh 输出 32 位整数，末个 AU 只给出前 528 个样本，其余样本上六组最大差 8.9×10⁻⁷。mpeghdec 输出 24 位整数，FDP AU 最大差 2.7×10⁻⁵，不含 FDP 的首个独立 AU 也有 7.9×10⁻⁵，饱和组为 1.2×10⁻⁴。mpeghdec 在含 TNS 的 AU 与 OOA、libmpegh 都相差约 0.5，去掉 FDP 后差异不变，属于 TNS 解释差异，未单独定位。libmpegh 拒绝下界为带 0 的 TNS 滤波器，向量中的滤波器从带 1 开始。谐波音组中预测贡献的 PCM 幅度约 0.13–0.19，预测出错时差异远超上述门槛。闭环编码的谐波音在 FDP 生效后每 AU 约 60 字节，不用 FDP 时约 116 字节。
 
 ## KBD 窗与 TNS
 

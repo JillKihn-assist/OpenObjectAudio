@@ -3,7 +3,8 @@
 """Locate where MPEG-H HOA spatial-prediction history differs between OOA,
 the fixed libmpegh spatial layer and an independent formula.
 
-The authored AUs come from tests/fixtures/mpegh_spatial_prediction.py. AU 0
+Six authored sequences exercise the prediction endpoints. In the detailed
+comparison (switched in tests/fixtures/mpegh_spatial_prediction.py), AU 0
 holds direction 1 with a prediction, AU 1 holds only a scalar vector and
 therefore no HOAPredictionInfo, and AU 2 returns to direction 900 with
 PSPredictionActive = 0. The same HOAConfig, HOAFrame bits and transport PCM
@@ -11,7 +12,7 @@ drive libmpegh twice. "original" reuses the parsed frame structure as the
 libmpegh decoder does. "reset" only clears ps_prediction_active before each
 HOAFrame is read. The independent formula is evaluated twice as well, once
 with the history that OOA documents and once with the endpoint that the
-reused flag implies. All four ACN/N3D fields are rendered to CICP 19 with
+reused flag implies. All five ACN/N3D fields are rendered to CICP 19 with
 the libmpegh HOA renderer for the speaker comparison.
 
 The script needs a libmpegh f7ff0ac checkout, which stays outside the
@@ -30,7 +31,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 from fixtures.mpegh_fd import N  # noqa: E402
-from fixtures.mpegh_spatial_prediction import predicted, switched  # noqa: E402
+from fixtures.mpegh_spatial_prediction import handoff, maximum, multiple, predicted, switched  # noqa: E402
+from mpegh_directions import read_nodes  # noqa: E402
+from mpegh_spatial_prediction import resumed  # noqa: E402
 
 LIBMPEGH = 'f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8'
 DRIVER = ROOT / 'tools/mpegh_hoa_spatial_reference.c'
@@ -44,24 +47,35 @@ def build_driver(checkout, build):
                           capture_output=True, text=True).stdout.strip()
     if head != LIBMPEGH:
         raise SystemExit(f'expected libmpegh {LIBMPEGH}, found {head}')
-    library = build / 'libmpegh' / 'libia_mpeghd_lib.a'
-    if not library.is_file():
-        subprocess.run(['cmake', '-S', str(checkout), '-B', str(build / 'libmpegh'),
-                        '-DCMAKE_BUILD_TYPE=Release'], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(['cmake', '--build', str(build / 'libmpegh'), '--target', 'ia_mpeghd_lib',
-                        '--config', 'Release', '-j4'], check=True, stdout=subprocess.DEVNULL)
-        if not library.is_file():
-            library = next((build / 'libmpegh').rglob('libia_mpeghd_lib.a'))
-    driver = build / 'mpegh_hoa_spatial_reference'
-    subprocess.run(['cc', '-O2', '-std=gnu11', '-I', str(checkout / 'decoder'), '-o', str(driver),
-                    str(DRIVER), str(library), '-lm'], check=True)
-    return driver
+    changes = subprocess.check_output(['git', '-C', str(checkout), 'status', '--porcelain',
+                                       '--', 'CMakeLists.txt', 'decoder'])
+    if changes:
+        raise SystemExit('libmpegh build files or decoder differ from the pinned checkout')
+    # Use one CMake target graph so the driver inherits the decoder's platform
+    # headers. The pinned project recognises aarch64 but macOS reports arm64.
+    project = build / 'driver-src'
+    project.mkdir(exist_ok=True)
+    (project / 'CMakeLists.txt').write_text("""cmake_minimum_required(VERSION 3.16)
+project(HoaReference C)
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+    set(PLAT_PATH "${LIBMPEGH}/decoder/armv8")
+endif()
+add_subdirectory("${LIBMPEGH}" libmpegh EXCLUDE_FROM_ALL)
+add_executable(hoa_reference "${DRIVER}")
+target_link_libraries(hoa_reference PRIVATE ia_mpeghd_lib m)
+""")
+    binary = build / 'driver-build'
+    subprocess.run(['cmake', '-S', str(project), '-B', str(binary), '-DCMAKE_BUILD_TYPE=Release',
+                    f'-DLIBMPEGH={checkout}', f'-DDRIVER={DRIVER}',
+                    f'-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE={build}'], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(['cmake', '--build', str(binary), '--target', 'hoa_reference', '--config', 'Release',
+                    '-j4'], check=True, stdout=subprocess.DEVNULL)
+    return build / 'hoa_reference'
 
 
 def run(driver, mode, config, transports, payloads):
-    data = b'OOAH' + struct.pack('<4I', mode, transports, len(payloads), len(config)) + config
-    for payload in payloads:
-        data += payload
+    header = b'OOAH' + struct.pack('<4I', mode, transports, len(payloads), len(config))
+    data = header + config + b''.join(payloads)
     done = subprocess.run([str(driver)], input=data, capture_output=True, check=False)
     if done.returncode:
         raise SystemExit(done.stderr.decode())
@@ -69,33 +83,35 @@ def run(driver, mode, config, transports, payloads):
     return np.frombuffer(done.stdout, '<f4').astype(np.float64), states
 
 
-def coefficients(driver, field, units, transports, dry, mode):
+def coefficients(driver, field, units, dry, mode):
     payloads = []
     for au, unit in enumerate(units):
-        frame = bytes(field.metadata(unit['independent'] or unit.get('refresh', False), unit['slots'],
-                                        unit.get('vectors', b''), unit.get('prediction', '0')))
-        pcm = np.array([dry[ch][au*N:(au+1)*N] for ch in range(transports)], '<f4')
+        absolute = unit['independent'] or unit.get('refresh', False)
+        frame = bytes(field.metadata(absolute, unit['slots'], unit.get('vectors', b''), unit.get('prediction', '0')))
+        pcm = np.array([ch[au*N:(au+1)*N] for ch in dry], '<f4')
         payloads.append(struct.pack('<I', len(frame)) + frame + pcm.tobytes())
-    flat, states = run(driver, mode, bytes(field.descriptor()), transports, payloads)
+    flat, states = run(driver, mode, bytes(field.descriptor()), field.transports, payloads)
     size = (field.order + 1)**2
     # Coefficient-major per AU, returned as [sample][ACN].
     return flat.reshape(len(units), size, N).transpose(0, 2, 1).reshape(-1, size), states
 
 
-def render(driver, field, transports, signal):
+def render(driver, field, signal):
     size = signal.shape[1]
     frames = signal.reshape(-1, N, size).transpose(0, 2, 1)
     payloads = [np.ascontiguousarray(f, '<f4').tobytes() for f in frames]
-    flat, states = run(driver, 2, bytes(field.descriptor()), transports, payloads)
-    speakers = states[0]['speakers']
-    return flat.reshape(len(payloads), speakers, N).transpose(0, 2, 1).reshape(-1, speakers), states[0]
+    flat, states = run(driver, 2, bytes(field.descriptor()), field.transports, payloads)
+    if states != [{'layout': 19, 'speakers': 12}]:
+        raise SystemExit(f'unexpected rendered layout: {states}')
+    return flat.reshape(len(payloads), 12, N).transpose(0, 2, 1).reshape(-1, 12)
 
 
 def ooa_decode(library, field, units):
     with library.mpegh_reader(hoa=True, input_mode='access_unit', raw_config=field.config()) as reader:
         blocks = list(reader.decode(field.frame(**u) for u in units))
     size = (field.order + 1)**2
-    return np.concatenate([np.frombuffer(b.pcm.tobytes(), '<f4').reshape(-1, size) for b in blocks]).astype(np.float64)
+    pcm = np.stack([np.frombuffer(b.pcm.tobytes(), '<f4') for b in blocks])
+    return pcm.reshape(len(units)*N, size).astype(np.float64)
 
 
 def compare(a, b, labels):
@@ -125,6 +141,25 @@ def first_divergence(a, b, noise):
             'threshold': 2*noise}
 
 
+def history_report(driver, field, fields, states):
+    # The stale history adds one fade-in on the vector slot in AU 1
+    # and one fade-out on the direction-900 slot in AU 2.
+    a = [(0, 7, 7/16)]
+    stale = np.array(predicted(field, fields['formula'], [((), ()), ((), a), (a, ())]))
+    fields = dict(fields, formula_stale=stale)
+    original, reset = fields['libmpegh_original'], fields['libmpegh_reset']
+    noise = float(np.abs(reset - fields['ooa']).max())
+    pairs = [('ooa', 'formula'), ('ooa', 'libmpegh_original'), ('ooa', 'libmpegh_reset'),
+             ('libmpegh_original', 'formula_stale'), ('libmpegh_original', 'libmpegh_reset')]
+    speaker = {name: render(driver, field, signal) for name, signal in fields.items()}
+    return {'frames': len(states['original']), 'acn': (field.order+1)**2,
+            'state': states, 'speaker_layout': {'layout': 19, 'speakers': 12},
+            'acn_n3d': {f'{x}-{y}': compare(fields[x], fields[y], 'acn') for x, y in pairs},
+            'speaker_pcm': {f'{x}-{y}': compare(speaker[x], speaker[y], 'speaker') for x, y in pairs},
+            'first_divergence': first_divergence(original, fields['ooa'], noise),
+            'prediction_residual': compare(original - reset, stale - fields['formula'], 'acn')}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--library', required=True, type=Path, help='libooa built with OOA_MPEGH_HOA_NODES')
@@ -138,58 +173,52 @@ def main():
     sys.path.insert(0, str(args.python))
     import ooa
     library = ooa.Library(str(args.library))
-    # The library pins its own table. Read the same file without the pin check.
-    nodes = [tuple(map(float, line.split()[:3])) for line in args.nodes.read_text('ascii').splitlines()]
+    nodes = read_nodes(args.nodes)
     args.build.mkdir(parents=True, exist_ok=True)
     driver = build_driver(args.libmpegh.resolve(), args.build.resolve())
 
-    field, units, documented = switched(nodes)
-    transports = field.transports
-    dry = [field.dry(slot, [(0, ())] * len(units)) for slot in range(transports)]
-    decoded = ooa_decode(library, field, units)
-    original, original_state = coefficients(driver, field, units, transports, dry, 0)
-    reset, reset_state = coefficients(driver, field, units, transports, dry, 1)
+    report = {'libmpegh': LIBMPEGH, 'floor': FLOOR, 'cases': {}}
+    for name, fixture in [('multiple', multiple), ('handoff', handoff),
+                          ('interrupted', lambda n: handoff(n, interrupted=True)),
+                          ('maximum', maximum), ('switched', switched), ('resumed', resumed)]:
+        field, units, expected = fixture(nodes)
+        dry = [field.dry(slot, [(0, ())] * len(units)) for slot in range(field.transports)]
+        decoded = ooa_decode(library, field, units)
+        original, original_state = coefficients(driver, field, units, dry, 0)
+        reset, reset_state = coefficients(driver, field, units, dry, 1)
+        report['cases'][name] = {'frames': len(units), 'values': int(decoded.size),
+                                 'ooa-formula': float(np.abs(decoded - expected).max()),
+                                 'ooa-original': float(np.abs(decoded - original).max()),
+                                 'ooa-reset': float(np.abs(decoded - reset).max())}
+        if fixture is switched:
+            fields = {'ooa': decoded, 'formula': np.array(expected),
+                      'libmpegh_original': original, 'libmpegh_reset': reset}
+            report.update(history_report(driver, field, fields, {'original': original_state, 'reset': reset_state}))
 
-    # Independent formula, both histories. Endpoints are (slot, coarse node, gain).
-    a = [(0, 7, 7/16)]
-    base = field.interpolated(_base_targets(field, nodes))
-    formula = np.array(documented)
-    stale = np.array(predicted(field, base, [((), a), (a, a), (a, ())]))
-    # The contribution that only the stale history adds: AU 1 fades a in on
-    # the vector slot, AU 2 fades it out on the direction-900 slot.
-    added = stale - formula
-
-    fields = {'ooa': decoded, 'formula': formula, 'libmpegh_original': original,
-              'libmpegh_reset': reset, 'formula_stale': stale}
-    pairs = [('ooa', 'formula'), ('ooa', 'libmpegh_original'), ('ooa', 'libmpegh_reset'),
-             ('libmpegh_reset', 'formula'), ('libmpegh_original', 'formula_stale'),
-             ('libmpegh_original', 'formula')]
-    report = {'libmpegh': LIBMPEGH, 'floor': FLOOR, 'frames': len(units), 'acn': (field.order+1)**2,
-              'state': {'original': original_state, 'reset': reset_state},
-              'acn_n3d': {f'{x}-{y}': compare(fields[x], fields[y], 'acn') for x, y in pairs},
-              # Matching histories leave only float32 noise between OOA and the reset reference.
-              'first_divergence': first_divergence(original, decoded, float(np.abs(reset - decoded).max())),
-              'stale_contribution': compare(added, np.zeros_like(added), 'acn')}
-
-    speaker = {}
-    for name, signal in fields.items():
-        speaker[name], layout = render(driver, field, transports, signal)
-    report['speaker_layout'] = layout
-    report['speaker_pcm'] = {f'{x}-{y}': compare(speaker[x], speaker[y], 'speaker') for x, y in pairs}
-
-    text = json.dumps(report, indent=1)
+    text = json.dumps(report, indent=1, allow_nan=False)
     if args.json:
         args.json.write_text(text + '\n')
-    summary = {k: {p: round(v['max'], 9) for p, v in report[k].items()} for k in ('acn_n3d', 'speaker_pcm')}
+    summary = {k: {p: v['max'] for p, v in report[k].items()} for k in ('acn_n3d', 'speaker_pcm')}
+    summary['cases'] = report['cases']
+    summary['first_above_floor'] = report['acn_n3d']['ooa-libmpegh_original']['first_above_floor']
+    summary['first_divergence'] = report['first_divergence']
+    summary['prediction_residual'] = report['prediction_residual']['max']
     print(json.dumps(summary, indent=1))
-    print(json.dumps({'first_above_floor': report['acn_n3d']['ooa-libmpegh_original']['first_above_floor'],
-                      'first_divergence': report['first_divergence']}))
 
-
-def _base_targets(field, nodes):
-    from fixtures.mpegh_directions import n3d
-    words = bytes(range(0, 225, 28))
-    return [(n3d(*nodes[0]),), (field.column(words),), (n3d(*nodes[899]),)]
+    for name, case in report['cases'].items():
+        if max(case['ooa-formula'], case['ooa-reset']) > FLOOR:
+            raise SystemExit(f'{name}: disagreement with formula or reset reference')
+        if (case['ooa-original'] > FLOOR) != (name in ('switched', 'resumed')):
+            raise SystemExit(f'{name}: unexpected agreement pattern with original reference')
+    if report['prediction_residual']['max'] > FLOOR:
+        raise SystemExit('reference difference disagrees with the predicted contribution')
+    for domain in ('acn_n3d', 'speaker_pcm'):
+        for pair in ('ooa-formula', 'ooa-libmpegh_reset', 'libmpegh_original-formula_stale'):
+            if report[domain][pair]['max'] > FLOOR:
+                raise SystemExit(f'{domain} {pair}: error above {FLOOR}')
+        first, middle, last = report[domain]['libmpegh_original-libmpegh_reset']['per_au']
+        if first != 0 or min(middle, last) <= FLOOR:
+            raise SystemExit(f'{domain}: expected prediction-history differences in AUs 1 and 2')
 
 
 if __name__ == '__main__':
