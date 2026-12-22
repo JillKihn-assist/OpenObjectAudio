@@ -2,21 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test log-RMS masking hypotheses on independent AndroidX ACE streams.
 
-Use unary21, per-bin-tail and the first nine bands (through the first
-16-bin band). Equal first indices are a test hypothesis, not a syntax rule.
-No spectral partition or sign of the model-4 balance is assumed.
+Use unary21 and per-bin-tail. The prefix tests compare first indices
+without reading spectral partitions. The two-band tests use centered
+vectors and require pure-mid indices. Both allow negative balances.
 """
 import argparse
 from bisect import bisect_right
 from collections import defaultdict
 from fractions import Fraction
+from itertools import product
 from pathlib import Path
 
 from dts_ace_budget import (Bits, InvalidGolomb, MAXIMUM, WIDTH, ace_tables, base_curve,
                             differential, inspect, intervals, prediction_tables, read_androidx,
                             step, stream_headers, trajectories)
 from dts_ace_model2 import propagate_levels, refinement_paths, successor_map
-from dts_ace_mono import intercept, predict, quotas
+from dts_ace_mono import ShapeReader, intercept, predict, quotas
+from dts_ace_partition import two_band_chain
 from dts_ace_refinement import control, curve, width
 from extract_dts_ace import PIN
 
@@ -204,6 +206,84 @@ def model_two_check(headers, tables, thresholds):
             matching.append(total)
     print(f'  AU 184: 1 of {len(paths)} suffix paths, AU 185 adjustments at {active}: '
           f'{sum(lower)}..{sum(upper)}, matching AU 185/186 totals up to {sum(upper)}: {intervals(matching)}')
+    return paths
+
+
+def common_estimates(reader, streams, minimum, pairs, first, last):
+    """Invert the model-2 discount only after checking the two quota ceilings."""
+    controls = []
+    for pair in pairs:
+        print(f'Pair {pair}, AU {first}..{last}')
+        headers = streams[pair]
+        controls.append(two_band_chain(reader, headers, minimum, first, last))
+    roots = [streams[i][first] for i in pairs]
+    cap = min((len(h.data) - 60) // 2 for h in roots)
+    estimates = []
+    for net in sorted(controls[0].keys() & controls[1].keys()):
+        for h, solutions in zip(roots, controls):
+            t, _ = solutions[net]
+            base = base_curve(t, h.parameter, h.coded)
+            if any(base[b] + h.adjustments[b] + x >= MAXIMUM[b] for b, x in enumerate(net, 16)):
+                raise ValueError('a saturated quota conceals additional estimates')
+        possible = []
+        for b, x in enumerate(net, 16):
+            s = step(b, 2) if roots[0].model == 2 else 0
+            # At or below one quantum the undiscounted value may also fit.
+            possible.append([a for a in sorted({x, x + s})
+                             if a <= MAXIMUM[b] and a - (s if a > s else 0) == x])
+        raw = list(product(*possible))
+        # Table 9-63: scaling two nonzero estimates to the cap and
+        # flooring both leaves at least cap-1 bits before any discount.
+        if any(sum(v) >= cap - 1 for v in raw):
+            raise ValueError('cannot exclude proportional scaling')
+        print(f'  AU {first} common net {net}, before discount {raw}, scaled total would be >= {cap - 1}')
+        estimates.extend(raw)
+    return estimates
+
+
+def channels(values):
+    left, right = values[::2], values[1::2]
+    return left, right, list(map(max, left, right))
+
+
+def rise_margin(early_low, early_high, late_low, late_high):
+    rise = late_low[16] - early_high[16]
+    other = max(y - x for b, (x, y) in enumerate(zip(early_low, late_high)) if b != 16)
+    return rise - max(0, other)
+
+
+def two_band_bounds(streams, tables, reader, paths):
+    print('Two-band estimates at 16/17 only, shared within each pair group, centered, pure mid')
+    early = common_estimates(reader, streams, tables[3], (1, 3), 138, 160)
+    late = common_estimates(reader, streams, tables[3], (2, 4), 185, 186)
+    start = [[x] * 42 for x in (-21 * 32 * 1024, 21 * 32 * 1024)]
+    bounds = [propagate_levels(h, tables, range(94, 139), start, dict(controls(h, 93, 137)))
+              for h in (streams[1], streams[3])]
+    low = channels(list(map(min, *(l for l, _ in bounds))))
+    high = channels(list(map(max, *(r for _, r in bounds))))
+
+    # M_i = a M_{i-1} + (1-a) R_i on rises, seeded below the prefix
+    # maximum. The two 48-bin bands share a and gain g. For y_i=g(R_i-M_i),
+    # y16 <= y15 * (1 + rise16/rise15), with y15 < 1 before flooring.
+    rises = [(l[15] - max(r[:15]), r[16] - l[15]) for l, r in zip(low, high)]
+    limits = [(b + a - 1) // a for a, b in rises]
+    print('  AU 138 L/R/pooled: Q10 rises (15 lower, 16 upper)', rises,
+          'same-width causal IIR band 16 upper bounds', limits)
+
+    # If band 16 has the largest nonnegative rise d then R' <= R+d.
+    # Any fixed monotone masker with M(R+d) <= M(R)+d preserves or
+    # increases the excess at 16. Keep correlated suffix widths together.
+    for pair, choices in paths.items():
+        h = streams[pair]
+        prior = propagate_levels(h, tables, range(94, 182), start, {}, final_rms=False)
+        margins = []
+        for p in choices:
+            lo, hi = propagate_levels(h, tables, range(182, 186), prior, p)
+            margins.append([rise_margin(*levels) for levels in zip(low, high, channels(lo), channels(hi))])
+        print(f'  AU 185 pair {pair}: {len(choices)} paths, minimum band 16 lead over other rises '
+              f'(L/R/pooled Q10) {list(map(min, zip(*margins)))}')
+    print('  Band 16 before discount: AU 138 minimum', min(x for x, _ in early),
+          'AU 185 maximum', max(x for x, _ in late))
 
 
 if __name__ == '__main__':
@@ -214,7 +294,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     data = read_androidx(args.androidx)
     packets = inspect(args.tool, data)
-    tables = prediction_tables(ace_tables(args.pdf))
+    table = ace_tables(args.pdf)
+    tables = prediction_tables(table)
     streams = [stream_headers(packets, data, i) for i in range(5)]
     print('Assumptions: unary21, per-bin-tail and equal first L/R indices in the indicated bands')
     for i in range(1, 5):
@@ -231,6 +312,8 @@ if __name__ == '__main__':
     common = set.intersection(*candidates)
     print('Shared thresholds:', intervals(sorted(common)))
     mono_check(streams[0], tables, common)
+    paths = {}
     for i in (2, 4):
         print(f'Stereo pair {i}')
-        model_two_check(streams[i], tables, common)
+        paths[i] = model_two_check(streams[i], tables, common)
+    two_band_bounds(streams, tables, ShapeReader(table, centered=True), paths)
