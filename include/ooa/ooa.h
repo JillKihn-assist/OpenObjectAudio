@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 97u
+#define OOA_ABI_MINOR 98u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2228,6 +2228,12 @@ typedef struct {
    ace_channel_mask field below. Query OOA_DTS_NATIVE_ACE and check
    abi_minor >= 81. This bit in frame_create has a separate meaning. */
 #define OOA_DTS_ACE_CHANNEL_MASK UINT32_C(0x01000000)
+/* ABI 1.98. Experimental ACE spectral profile: envelope masking,
+   per-bin first refinement including the uncoded tail, and centered
+   long-window partitions. The prediction code remains an independent
+   choice. Query OOA_CAP_DTS_DECODE with OOA_DTS_NATIVE_ACE | this flag.
+   Set this flag in ooa_dts_config.required_flags for native ACE. */
+#define OOA_DTS_ACE_ENVELOPE_V1 UINT32_C(0x00001000)
 /* ABI 1.36. Use this bit only in ooa_dts_config.required_flags for
    OOA_DTS_UHD_OBJECTS. Check abi_minor >= 36 and OOA_CAP_DTS_UHD_OBJECTS
    for availability. */
@@ -2278,8 +2284,9 @@ typedef struct {
     uint32_t object_count;
     uint8_t object_ids[OOA_DTS_MAX_OBJECT_IDS];
     /* ABI 1.23. OOA_DTS_NATIVE_ACE_V1 only. Keep object_count zero.
-       Options: OOA_DTS_UHD_BED_MASK_ORDER (1.67) for REM rows and
-       OOA_DTS_ACE_CHANNEL_MASK (1.81) for the declared speakers. */
+       Options: OOA_DTS_UHD_BED_MASK_ORDER (1.67) for REM rows,
+       OOA_DTS_ACE_CHANNEL_MASK (1.81) for the declared speakers,
+       OOA_DTS_ACE_ENVELOPE_V1 (1.98) for the spectral profile. */
     ooa_dts_ace_options ace;
     /* ABI 1.24. Zero-based ExSS 0 presentation, 0..7, read only with
        OOA_DTS_SELECT_EXPRESS_PRESENTATION. The selected presentation
@@ -2498,6 +2505,9 @@ typedef struct {
     uint32_t sync_frame, allocation_models[6];
     uint32_t streams_with_spare_bytes, nonzero_spare_streams, max_spare_bits;
     uint32_t over_budget_streams, max_deficit_bits;
+    /* ABI 1.98. Zero for the original profile or OOA_DTS_ACE_ENVELOPE_V1.
+       Check abi_minor and written_size before reading. */
+    uint32_t spectral_profile;
 } ooa_dts_ace_info;
 
 /* create/receive clear the output handle before validation. Frame getters,

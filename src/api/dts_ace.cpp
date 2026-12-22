@@ -9,12 +9,22 @@ using namespace ooa;
 
 namespace {
 SignalId bed_signal(SpeakerRole role) { return SignalId{uint64_t(role) + 1}; }
+
+dts::ace::DecodeOptions decode_options(uint32_t prediction, uint32_t flags) {
+    dts::ace::DecodeOptions options;
+    if (prediction == OOA_DTS_ACE_UNARY21) options.prediction = dts::ace::Prediction::unary21;
+    if (flags & OOA_DTS_ACE_ENVELOPE_V1) {
+        options.refinement = dts::ace::Refinement::per_bin_tail;
+        options.partition = dts::ace::Partition::centered;
+        options.masking = dts::ace::Masking::envelope;
+    }
+    return options;
+}
 } // namespace
 
-AceStream::AceStream(const ooa_dts_ace_options& config, bool mask_order, uint32_t mask)
-    : options(config), rem_mask_order(mask_order), channel_mask(mask),
-      decoder(dts::ace::DecodeOptions{.prediction = config.prediction == OOA_DTS_ACE_UNARY21
-          ? dts::ace::Prediction::unary21 : dts::ace::Prediction::uniform11}) {
+AceStream::AceStream(const ooa_dts_ace_options& config, uint32_t required, uint32_t mask)
+    : options(config), flags(required), channel_mask(mask), decoder(decode_options(config.prediction, required)) {
+    info.spectral_profile = flags & OOA_DTS_ACE_ENVELOPE_V1;
     for (unsigned i = 0; i < options.source_count; ++i)
         roles[i] = options.source_roles[i] == OOA_DTS_ACE_UNKNOWN_ROLE ? SpeakerRole::custom
                                                                        : static_cast<SpeakerRole>(options.source_roles[i]);
@@ -44,7 +54,7 @@ void AceStream::bind(const dts::ace::Packet& packet) {
     }
     // The host confirms the row order separately from the coded plane
     // order. Use speaker identities even when LFE precedes all other PCM.
-    if (rem_mask_order && !output_layout.empty()) {
+    if ((flags & OOA_DTS_UHD_BED_MASK_ORDER) && !output_layout.empty()) {
         for (const auto& speaker : layout)
             if (speaker.role != SpeakerRole::lfe && speaker.role != SpeakerRole::lfe2)
                 rem_inputs.push_back(bed_signal(speaker.role));

@@ -6,7 +6,6 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
-import re
 import struct
 import subprocess
 import sys
@@ -28,6 +27,7 @@ TEST_ORDER_514 = ["lfe", "centre", "top_rear_left", "top_rear_right",
                   "top_front_left", "top_front_right", *SURROUND[2:]]
 HINTS_514 = ",".join(role if i in (2, 5, 6) else "_" for i, role in enumerate(TEST_ORDER_514))
 BINAURAL_DELAY = 255
+SPECTRAL = "--dts-ace-spectral-profile"
 
 
 def switching_pairs():
@@ -56,7 +56,11 @@ class AceFileTests(unittest.TestCase):
         self.schedule = work / "ranges.tsv"
 
     def invoke(self, action, source, *options, target="2.0", reject=False):
-        args = [cli, action, source, "--dts-native-ace", *options]
+        # A spectral profile selects native ACE on its own.
+        args = [cli, action, source]
+        if SPECTRAL not in options:
+            args.append("--dts-native-ace")
+        args.extend(options)
         if action == "render":
             args.extend(["--target", target, "--overwrite", "-o", self.wav])
         result = subprocess.run(args, capture_output=True, text=True)
@@ -64,7 +68,13 @@ class AceFileTests(unittest.TestCase):
         if reject:
             self.assertFalse(self.wav.exists() or self.report.exists())
             return result.stderr
-        return rows(result.stdout if action == "inspect" else self.report.read_text(encoding="utf-8"))
+        report = rows(result.stdout if action == "inspect" else self.report.read_text(encoding="utf-8"))
+        if "dts_native_ace_envelope_v1" in self.caps:
+            for flag, key, default in ((SPECTRAL, "ace_spectral_profile", "default"),
+                                       ("--dts-ace-prediction", "ace_prediction", "uniform11")):
+                value = options[options.index(flag) + 1] if flag in options else default
+                self.assertEqual(report[0][key], value)
+        return report
 
     def inspect(self, source, units, offsets, *options, rate=48000, binding="unique", roles=STEREO):
         header, *rest = self.invoke("inspect", source, *options)
@@ -153,6 +163,67 @@ class AceFileTests(unittest.TestCase):
         # as unary21 leaves insufficient space for the spectral pulses.
         self.raw.write_bytes(b"".join(pair()))
         self.reject_render(self.raw, "--dts-ace-prediction", "unary21")
+
+    def test_spectral_profile(self):
+        feature = "dts_native_ace_envelope_v1"
+        if feature not in self.caps:
+            self.skipTest("legacy CLI without spectral profile selection")
+        self.assertIs(self.caps[feature], self.caps["abi_minor"] >= 98 and self.caps["dts_native_ace"])
+
+        # Equal +3 residuals, one active band. Of 46 bits, 32 refine the
+        # uncoded suffix in envelope_v1. The pulses land in bins 0 and 7.
+        units = ace.refinement_units()
+        first = units[0]
+        self.raw.write_bytes(first)
+        for options in (("unary21",), ("envelope_v1", "--dts-uhd"), ("default", SPECTRAL, "default")):
+            result = subprocess.run([cli, "render", self.raw, SPECTRAL, *options, "--target", "2.0", "-o", self.wav],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 2, (options, result.stderr))
+            self.assertFalse(self.wav.exists() or self.report.exists())
+        if self.caps[feature]:
+            # The final sync lacks its 32 suffix bits. Reject even a
+            # request for an earlier sample after valid PCM was available.
+            self.raw.write_bytes(first + first + ace.refinement_units(mode="per-bin")[0])
+        # An older runtime must reject even the complete single AU.
+        self.reject_render(self.raw, SPECTRAL, "envelope_v1")
+        self.raw.write_bytes(first)
+        baseline, _ = self.render(self.raw)
+        explicit, _ = self.render(self.raw, SPECTRAL, "default")
+        self.assertEqual(explicit, baseline)
+        if not self.caps[feature]:
+            return
+
+        trial, _ = self.render(self.raw, SPECTRAL, "envelope_v1")
+        self.assertTrue(trial != baseline, "the spectral profile left the decoded PCM unchanged")
+        # Unary slope prediction followed by a held allocation (model 4).
+        self.raw.write_bytes(b"".join(units))
+        opts = SPECTRAL, "envelope_v1", "--dts-ace-prediction", "unary21"
+        self.inspect(self.raw, units, [0, len(first), len(first) + len(units[1])], *opts)
+        pcm, _ = self.render(self.raw, *opts)
+        for ch, plane in enumerate(wave_planes(self.wav)):
+            ace.compare(plane, ace.refinement_reference(ch), ch)
+        cuts = [(3 * ace.N - 1, 1), (ace.N - 1, 2), (0, ace.N), (2 * ace.N - 1, 2)]
+        self.check_snapshot_reads(units, self.check_ranges(self.raw, pcm, cuts, *opts))
+
+    def test_envelope_reuses_lts_filter(self):
+        if not self.caps.get("dts_native_ace_envelope_v1"):
+            self.skipTest("requires the envelope_v1 spectral profile")
+        # No new spectrum after the sync tone. Set lag 1022 and filter 28,
+        # then compare the reuse bit to an explicit repeat of that filter.
+        def prediction(bits):
+            return ace.frame(ace.pack("011" + bits), True, sync=False)
+
+        prefix = ace.refinement_units()[0] + prediction("1" * 15)
+
+        def render(update):
+            self.raw.write_bytes(prefix + prediction("00001" + update))
+            self.render(self.raw, SPECTRAL, "envelope_v1")
+            return [p[2 * ace.N + 102:] for p in wave_planes(self.wav)]  # After the predictor transition.
+
+        held = render("1")
+        self.assertTrue(all(map(any, held)))
+        self.assertEqual(held, render("0" + "11111"))
+        self.assertFalse(any(map(any, render("0" + "0000"))))
 
     def test_single_sample_movies(self):
         # Both the sequential reader and the range index deliver this AU at EOF.
@@ -410,28 +481,6 @@ class AceFileTests(unittest.TestCase):
                 self.assertEqual((diagnostic["byte"], diagnostic["au"], diagnostic["sample"]), (byte, 3, 3 * ace.N))
                 self.reject_render(path)
 
-    def androidx_units(self, data, dump):
-        # Use the Media3 extractor's own boundaries when constructing both
-        # MP4s. Arrays.hashCode(byte[]) treats the payload as signed bytes.
-        records = re.findall(r"sample (\d+):\s+time = (\d+)\s+flags = (\d+)\s+"
-                             r"data = length (\d+), hash ([0-9A-F]+)", dump.read_text(encoding="utf-8"))
-        self.assertEqual(len(records), 234)
-        units, offsets = [], []
-        pos = 0
-        for i, (index, time, flags, size, digest) in enumerate(records):
-            unit = data[pos:pos + int(size)]
-            self.assertEqual((int(index), int(time), int(flags)),
-                             (i, i * ace.N * 1_000_000 // 48000, int(unit.startswith(SYNC))))
-            checksum = 1
-            for value in memoryview(unit).cast("b"):
-                checksum = (31 * checksum + value) & 0xffffffff
-            self.assertEqual(checksum, int(digest, 16), f"AndroidX AU {i}")
-            units.append(unit)
-            offsets.append(pos)
-            pos += int(size)
-        self.assertEqual(pos, len(data))
-        return tuple(units), offsets
-
     def check_androidx_planes(self, full, report, coded):
         segment, = (r for r in report if r["type"] == "segment")
         speakers = [s["name"] for s in segment["speakers"]]
@@ -445,12 +494,29 @@ class AceFileTests(unittest.TestCase):
             self.assertTrue(any(plane) and all(map(math.isfinite, plane)), name)
             self.assertTrue(plane.tobytes() == expected.tobytes(), f"wrong coded plane for {name}")
 
+    def androidx_references(self, streams, data):
+        targets = {"5.1.4": 10}
+        if self.caps["scene_adapt_bed"]:
+            targets.update({"2.0": 2, "5.1": 6, "7.1": 8})
+        if self.caps["features"]["scene_binaural"]:
+            targets["binaural"] = 2
+        for prediction in ("uniform11", "unary21"):
+            _, baseline = ace.decode(streams, data, prediction=prediction)
+            yield prediction, "default", targets, baseline
+            if self.caps.get("dts_native_ace_envelope_v1"):
+                # The 5.1.4 output exposes all ten coded planes without a downmix.
+                _, trial = ace.decode(streams, data, prediction=prediction, masking="envelope",
+                                      refinement="per-bin-tail", partition="centered", lts="reuse")
+                self.assertTrue(trial != baseline, f"unchanged AndroidX PCM with {prediction}")
+                self.assertEqual(trial[::10].tobytes(), baseline[::10].tobytes(), "LFE changed with spectral profile")
+                yield prediction, "envelope_v1", {"5.1.4": 10}, trial
+
     def test_androidx(self):
         if not androidx:
             self.skipTest("optional AndroidX elementary stream and Media3 dump")
         source, dump, streams = androidx
         data = ace.read_androidx(source)
-        units, offsets = self.androidx_units(data, dump)
+        units, offsets = ace.androidx_units(data, dump)
         self.raw.write_bytes(data)
         partial = ["lfe", "centre"] + [None] * 8
         self.inspect(self.raw, units, offsets, binding="partial", roles=partial)
@@ -471,16 +537,12 @@ class AceFileTests(unittest.TestCase):
             self.inspect(path, units, positions[1], "--stream", "1", binding="partial", roles=partial)
             movies.append((path, entry.edits))
 
-        targets = {"5.1.4": 10}
-        if self.caps["scene_adapt_bed"]:
-            targets.update({"2.0": 2, "5.1": 6, "7.1": 8})
-        if self.caps["features"]["scene_binaural"]:
-            targets["binaural"] = 2
-        for prediction in ("uniform11", "unary21"):
-            _, coded = ace.decode(streams, data, prediction=prediction)
+        for prediction, profile, targets, coded in self.androidx_references(streams, data):
             for target, channels in targets.items():
-                with self.subTest(prediction=prediction, target=target):
+                with self.subTest(prediction=prediction, profile=profile, target=target):
                     opts = ["--dts-ace-order", ",".join(TEST_ORDER_514), "--dts-ace-prediction", prediction]
+                    if profile != "default":
+                        opts.extend([SPECTRAL, profile])
                     if target not in ("5.1.4", "binaural"):
                         opts.append("--adapt-bed")
                     full, report = self.render(self.raw, *opts, target=target)

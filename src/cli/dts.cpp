@@ -328,6 +328,7 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
     }
     if (options.ace) {
         row["decoder"] = "native_ace_v1";
+        row["ace_spectral_profile"] = options.ace_spectral_profile ? "envelope_v1" : "default";
         row["ace_prediction"] = options.ace->prediction == OOA_DTS_ACE_UNARY21 ? "unary21" : "uniform11";
         if (track) row["uhd_channel_mask"] = track->entries.front().channel_mask;
     }
@@ -677,7 +678,7 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
     } else if (options.ace) {
         config.presentation = OOA_DTS_NATIVE_ACE_V1;
         config.ace = *options.ace;
-        config.required_flags = options.bed_order;
+        config.required_flags = options.bed_order | options.ace_spectral_profile;
         if (track) {
             config.required_flags |= OOA_DTS_ACE_CHANNEL_MASK;
             config.ace_channel_mask = track->entries.front().channel_mask;

@@ -40,6 +40,7 @@ struct DtsOptions {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
     std::optional<ooa::dts::HdFile> hd_file;
     std::optional<ooa_dts_ace_options> ace; // Full-channel mix.
+    uint32_t ace_spectral_profile{};
     bool start_at_xll{};
     DtsXllStart xll_start;
     std::optional<unsigned> exss_presentation;

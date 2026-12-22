@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Iterator
 
-from . import (ACCESS_UNIT, BYTE_STREAM, DTS_ACE_CHANNEL_MASK, DTS_EXSS_MIX_DRC_PERCENT, DTS_EXSS_MIX_RESAMPLE,
+from . import (ACCESS_UNIT, BYTE_STREAM, DTS_ACE_CHANNEL_MASK, DTS_ACE_ENVELOPE_V1,
+               DTS_EXSS_MIX_DRC_PERCENT, DTS_EXSS_MIX_RESAMPLE,
                DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION, DTS_SELECT_EXSS_PRESENTATION,
                DTS_SELECT_UHD_PRESENTATION, DTS_UHD_BED_MASK_ORDER, DTS_UHD_NEW_POINTS, DTS_UHD_SCALES,
                DTS_UHD_SOURCE_INDICES, END, F64, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
@@ -38,6 +39,7 @@ UHD_OBJECT_COUNT = 224  # 224..255 are group IDs.
 ACE_MAX_CHANNELS = 10
 ACE_UNKNOWN_ROLE = 0xFFFFFFFF  # OOA_DTS_ACE_UNKNOWN_ROLE
 ACE_PREDICTIONS = ("uniform11", "unary21")
+ACE_SPECTRAL_PROFILES = {0: "default", DTS_ACE_ENVELOPE_V1: "envelope_v1"}
 ACE_BINDINGS = ("unique", "partial", "external")
 
 
@@ -128,7 +130,7 @@ class AceInfo(C.Structure):
         ("coded_known_mask", U32), ("coded_roles", U32 * ACE_MAX_CHANNELS),
         ("declared", SpeakerStruct * ACE_MAX_CHANNELS), ("sync_frame", U32), ("allocation_models", U32 * 6),
         ("streams_with_spare_bytes", U32), ("nonzero_spare_streams", U32), ("max_spare_bits", U32),
-        ("over_budget_streams", U32), ("max_deficit_bits", U32)]
+        ("over_budget_streams", U32), ("max_deficit_bits", U32), ("spectral_profile", U32)]
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,7 @@ class DtsAceInfo:
     """ACE metadata for the delivered AU. coded_roles gives speaker role codes
     in encoded order, with None for unknown roles. declared follows the channel
     mask. Only external binding reorders the PCM into declaration order.
+    spectral_profile is "default" for libraries earlier than ABI 1.98.
     """
     prediction: str
     binding: str
@@ -150,6 +153,7 @@ class DtsAceInfo:
     max_spare_bits: int
     over_budget_streams: int
     max_deficit_bits: int
+    spectral_profile: str = "default"
 
     @property
     def channel_count(self) -> int:
@@ -446,11 +450,13 @@ class DtsFrame(NativeFrame):
             raise Error("dts_ace_frame_info", -12)
         roles = tuple(info.coded_roles[i] if info.coded_known_mask & (1 << i) else None
                       for i in range(info.channel_count))
+        profile = (info.spectral_profile if self.library.abi >= (1, 98) and _has_field(info, "spectral_profile")
+                   else 0)
         return DtsAceInfo(ACE_PREDICTIONS[info.prediction], ACE_BINDINGS[info.binding], info.lookahead_samples,
                           info.coded_known_mask, roles, tuple(speaker(s) for s in info.declared[:info.channel_count]),
                           bool(info.sync_frame), tuple(info.allocation_models), info.streams_with_spare_bytes,
                           info.nonzero_spare_streams, info.max_spare_bits, info.over_budget_streams,
-                          info.max_deficit_bits)
+                          info.max_deficit_bits, ACE_SPECTRAL_PROFILES[profile])
 
 
 def _timeline(epoch: int, start_sample: int, source_byte_offset: int):
@@ -573,6 +579,9 @@ class DtsReader:
     FL/FR mix. An asset without the stereo downmix flag returns unsupported.
     native_ace_v1 (ABI 1.23) decodes experimental DTS-UHD ACE with one AU
     of lookahead. ace_prediction selects uniform11 (default) or unary21.
+    Independently, ace_spectral_profile="envelope_v1" (ABI 1.98) selects
+    per-bin-tail refinement, centered partitioning, envelope masking and LTS
+    reuse. None and "default" keep the original spectral settings.
     With ABI 1.81, ace_channel_mask supplies the nonzero 32-bit udts
     Table B-5 mask. Each sync AU must match it. This can select between
     overlapping metadata headers. Coded order remains independent.
@@ -591,6 +600,7 @@ class DtsReader:
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
+                 ace_spectral_profile: str | None = None,
                  ace_source_order: Iterable[int | None] | None = None, ace_channel_mask: int | None = None,
                  express_presentation: int | None = None,
                  exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
@@ -604,8 +614,9 @@ class DtsReader:
         if presentation not in PRESENTATIONS:
             raise ValueError(f"presentation must be one of {', '.join(PRESENTATIONS)}")
         if presentation != "native_ace_v1" and (
-                ace_prediction is not None or ace_source_order is not None or ace_channel_mask is not None):
-            raise ValueError("ace_prediction, ace_source_order and ace_channel_mask require native_ace_v1")
+                ace_prediction is not None or ace_spectral_profile is not None or
+                ace_source_order is not None or ace_channel_mask is not None):
+            raise ValueError("ACE options require native_ace_v1")
         config = sized(Config)
         if exss_presentation is not None:
             if presentation not in NATIVE_PRESENTATIONS or presentation == "native_ace_v1":
@@ -716,6 +727,12 @@ class DtsReader:
                 if ace_prediction not in ACE_PREDICTIONS:
                     raise ValueError(f"ace_prediction must be one of {', '.join(ACE_PREDICTIONS)}")
                 config.ace.prediction = ACE_PREDICTIONS.index(ace_prediction)
+            if ace_spectral_profile is not None and ace_spectral_profile not in ACE_SPECTRAL_PROFILES.values():
+                raise ValueError("ace_spectral_profile must be default or envelope_v1")
+            if ace_spectral_profile == "envelope_v1":
+                if not library.can_decode_dts_native_ace_envelope_v1():
+                    raise CapabilityError("dts_native_ace_envelope_v1")
+                config.required_flags |= DTS_ACE_ENVELOPE_V1
             if ace_source_order is not None:
                 roles = [ACE_UNKNOWN_ROLE if role is None else unsigned("ACE source role", role, 32)
                          for role in islice(ace_source_order, ACE_MAX_CHANNELS + 1)]
@@ -732,7 +749,7 @@ class DtsReader:
                 if not library.can_decode_dts_native_ace_channel_mask():
                     raise CapabilityError("dts_native_ace_channel_mask")
                 config.required_flags |= DTS_ACE_CHANNEL_MASK
-            elif not library.can_decode_dts_native_ace():
+            elif ace_spectral_profile != "envelope_v1" and not library.can_decode_dts_native_ace():
                 raise CapabilityError(presentation)
             if uhd_bed_order == "mask" and not library.can_decode_dts_native_ace_rem():
                 raise CapabilityError("dts_native_ace_rem")

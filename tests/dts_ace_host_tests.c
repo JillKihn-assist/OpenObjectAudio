@@ -11,6 +11,11 @@
 #define INIT(type) {.struct_size = sizeof(type)}
 
 enum { samples = 1024, max_units = 256 };
+enum { ace_legacy_size = offsetof(ooa_dts_ace_info, max_deficit_bits) + sizeof(uint32_t) };
+#if OOA_ABI_MINOR >= 98
+_Static_assert(OOA_DTS_ACE_ENVELOPE_V1 == 4096u, "ABI 1.98 ACE envelope flag");
+_Static_assert(offsetof(ooa_dts_ace_info, spectral_profile) == ace_legacy_size, "ABI 1.97 ACE prefix");
+#endif
 static ooa_api_v1 api;
 static uint32_t channels, rate, units, offsets[max_units + 1];
 static int static_ld, split_pair, object_gain, rem;
@@ -68,8 +73,17 @@ static void short_view(const ooa_frame* frame) {
     view.struct_size = offsetof(ooa_dts_ace_info, coded_roles) + sizeof(uint32_t);
     view.coded_roles[0] = UINT32_MAX;
     CHECK(api.dts_ace_frame_info(frame, &view) == OOA_OK);
-    CHECK(view.written_size == offsetof(ooa_dts_ace_info, coded_roles) && view.required_size >= sizeof(view));
+    CHECK(view.written_size == offsetof(ooa_dts_ace_info, coded_roles) && view.required_size >= ace_legacy_size);
     CHECK(view.channel_count == channels && view.coded_roles[0] == UINT32_MAX);
+#if OOA_ABI_MINOR >= 98
+    // A 1.97 client receives all statistics. A partial extension is untouched.
+    for (unsigned extra = 0; extra < sizeof(uint32_t); ++extra) {
+        view.struct_size = ace_legacy_size + extra;
+        view.max_deficit_bits = view.spectral_profile = UINT32_MAX;
+        CHECK(api.dts_ace_frame_info(frame, &view) == OOA_OK && view.written_size == ace_legacy_size);
+        CHECK(view.max_deficit_bits != UINT32_MAX && view.spectral_profile == UINT32_MAX);
+    }
+#endif
 }
 
 #if OOA_ABI_MINOR >= 37
@@ -186,7 +200,21 @@ static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i
     if (static_ld && api.abi_minor >= 38) verify_levels(frame, cfg->epoch, i);
 #endif
     ooa_dts_ace_info ace = INIT(ooa_dts_ace_info);
-    CHECK(api.dts_ace_frame_info(frame, &ace) == OOA_OK && ace.written_size == sizeof(ace));
+#if OOA_ABI_MINOR >= 98
+    ace.spectral_profile = UINT32_MAX;
+#endif
+    CHECK(api.dts_ace_frame_info(frame, &ace) == OOA_OK);
+#if OOA_ABI_MINOR >= 98
+    if (api.abi_minor < 98) {
+        CHECK(ace.written_size == ace_legacy_size && ace.required_size == ace_legacy_size);
+        CHECK(ace.spectral_profile == UINT32_MAX);
+    } else {
+        CHECK(ace.written_size == sizeof(ace) && ace.required_size >= sizeof(ace));
+        CHECK(ace.spectral_profile == (cfg->required_flags & OOA_DTS_ACE_ENVELOPE_V1));
+    }
+#else
+    CHECK(ace.written_size == sizeof(ace));
+#endif
     CHECK(ace.lookahead_samples == samples && ace.channel_count == channels && ace.prediction == cfg->ace.prediction);
     CHECK(ace.sync_frame == (bytes[offsets[i]] == 0x40));
     CHECK(ace.binding == (external ? OOA_DTS_ACE_EXTERNAL : bound ? OOA_DTS_ACE_UNIQUE : OOA_DTS_ACE_PARTIAL));
@@ -614,6 +642,30 @@ static void mask_packets(ooa_dts_config cfg) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 98
+static void envelope_contract(ooa_dts_config cfg, unsigned enabled) {
+    const uint32_t flag = OOA_DTS_ACE_ENVELOPE_V1;
+    const uint32_t options[] = {0, OOA_SCENE_CLONEABLE, OOA_DTS_UHD_REM, OOA_DTS_UHD_REM | OOA_SCENE_CLONEABLE};
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE, .required_flags = flag};
+    ooa_capability_info info = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    for (unsigned i = 0; i < sizeof(options) / sizeof(*options); ++i) {
+        q.required_flags = OOA_DTS_NATIVE_ACE | flag | options[i];
+        if (api.abi_minor < 98) CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        else CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    }
+    ooa_dts_reader* reader = (void*)&api;
+    cfg.required_flags = flag;
+    if (api.abi_minor >= 98 && enabled) api.dts_destroy(create(&cfg));
+    else CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    cfg.presentation = OOA_DTS_NATIVE_CORE_V1;
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+    cfg.presentation = OOA_DTS_NATIVE_ACE_V1;
+    cfg.required_flags |= OOA_DTS_NATIVE_ACE; // Query flags do not configure the reader.
+    CHECK(api.dts_create(&cfg, &reader) == OOA_UNSUPPORTED && !reader);
+}
+#endif
+
 static void contract(ooa_dts_config cfg, unsigned enabled) {
     ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
                               .required_flags = OOA_DTS_NATIVE_ACE};
@@ -622,6 +674,9 @@ static void contract(ooa_dts_config cfg, unsigned enabled) {
     q.required_flags |= OOA_SCENE_CLONEABLE;
     CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
     ooa_dts_reader* reader = (void*)&api;
+#if OOA_ABI_MINOR >= 98
+    envelope_contract(cfg, enabled);
+#endif
 #if OOA_ABI_MINOR >= 81
     if (api.abi_minor >= 81) mask_contract(cfg, enabled);
 #endif
@@ -660,7 +715,13 @@ int main(int argc, char** argv) {
                           .epoch = UINT64_C(0x100000001), .source_byte_offset = UINT64_C(0x200000005),
                           .start_sample = -samples};
     contract(cfg, argc > 1);
-    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--enabled"))) return 0;
+    if (argc == 1) return 0;
+    if (argc == 2 && !strcmp(argv[1], "--enabled")) {
+#if OOA_ABI_MINOR >= 98
+        if (api.abi_minor >= 98) puts("envelope-v1");
+#endif
+        return 0;
+    }
     CHECK(argc >= 10);
     static_ld = !strcmp(argv[6], "--static-ld");
     split_pair = !strcmp(argv[6], "--split-pair");
@@ -673,6 +734,12 @@ int main(int argc, char** argv) {
     if (rem) {
         ++first_length;
         cfg.required_flags = OOA_DTS_UHD_BED_MASK_ORDER;
+    }
+#endif
+#if OOA_ABI_MINOR >= 98
+    if (!strcmp(argv[first_length], "--envelope-v1")) {
+        ++first_length;
+        cfg.required_flags |= OOA_DTS_ACE_ENVELOPE_V1;
     }
 #endif
     units = (unsigned)argc - first_length;

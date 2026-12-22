@@ -58,14 +58,7 @@ void queue_turns(auto& index, std::int64_t origin) {
     }
 }
 
-// Optional AndroidX stream. The Python driver checks the sample digest and
-// supplies the AU lengths. The surround and height pairs use a test order.
-void androidx_ranges(const char* path) {
-    std::ifstream file(path, std::ios::binary);
-    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
-    std::vector<std::size_t> lengths;
-    for (std::size_t n; std::cin >> n;) lengths.push_back(n);
-    require(lengths.size() == 234);
+void check_androidx_ranges(Bytes data, std::span<const std::size_t> lengths, std::uint32_t profile) {
     ooa_render_config config{};
     config.struct_size = sizeof(config);
     config.sample_rate = 48000;
@@ -78,6 +71,7 @@ void androidx_ranges(const char* path) {
     input.presentation = OOA_DTS_NATIVE_ACE_V1;
     input.input_mode = OOA_ACCESS_UNIT;
     input.start_sample = -997;
+    input.required_flags = profile;
     input.ace = {0, 10, {OOA_LFE, OOA_CENTRE, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT,
                          OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT,
                          OOA_FRONT_LEFT, OOA_FRONT_RIGHT}};
@@ -132,10 +126,27 @@ void androidx_ranges(const char* path) {
             for (unsigned i = 0; i < lengths.size(); ++i) compare(i * 137 % lengths.size() * 1024, 1024);
             compare(185 * 1024 - 32, 2516);
             compare(0, index.frames());
-            std::cout << filter << " prediction=" << mode << " checkpoints=" << index.checkpoints()
+            std::cout << filter << " prediction=" << mode << " profile=" << profile
+                      << " checkpoints=" << index.checkpoints()
                       << " ranges=" << epoch << " bit-exact\n";
         }
     }
+}
+
+// Optional AndroidX stream. The Python driver checks the sample digest and
+// supplies the AU lengths. The surround and height pairs use a test order.
+void androidx_ranges(const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
+    std::vector<std::size_t> lengths;
+    for (std::size_t n; std::cin >> n;) lengths.push_back(n);
+    require(lengths.size() == 234);
+    check_androidx_ranges(data, lengths, 0);
+#if OOA_ABI_MINOR >= 98
+    ooa_api_v1 api{};
+    if (ooa_get_api(1, 98, sizeof(api), &api) == OOA_OK)
+        check_androidx_ranges(data, lengths, OOA_DTS_ACE_ENVELOPE_V1);
+#endif
 }
 #endif
 

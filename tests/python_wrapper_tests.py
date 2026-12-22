@@ -1250,6 +1250,31 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(order=order), self.assertRaises(error):
                 self.library.dts_reader(presentation="native_ace_v1", ace_source_order=order)
 
+    def test_dts_native_ace_spectral_profile_options(self):
+        if not hasattr(self.library, "can_decode_dts_native_ace_envelope_v1"):
+            self.skipTest("Python package predates ACE spectral profiles")
+        key, mode = "dts_native_ace_envelope_v1", "native_ace_v1"
+        enabled = self.library.abi >= (1, 98) and self.library.can_decode_dts_native_ace()
+        self.assertEqual(self.library.can_decode_dts_native_ace_envelope_v1(), enabled)
+        self.assertEqual(self.library.capability_report()[key], enabled)
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation=mode, ace_spectral_profile="unknown")
+        with self.assertRaises(ValueError):
+            self.library.dts_reader(presentation="native_core_v1", ace_spectral_profile="default")
+        with patch.object(self.library, "abi", (1, 97) if enabled else self.library.abi):
+            self.assertFalse(self.library.can_decode_dts_native_ace_envelope_v1())
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation=mode, ace_spectral_profile="envelope_v1")
+            self.assertEqual(missing.exception.feature, key)
+            if self.library.can_decode_dts_native_ace():
+                original = ace.frame(ace.spectral(False, False), False)
+                for profile in (None, "default"):
+                    with self.library.dts_reader(presentation=mode, ace_spectral_profile=profile) as reader:
+                        frame, = reader.decode([original])
+                        with frame:
+                            self.assertEqual(frame.ace_info().spectral_profile, "default")
+                            ace.compare(frame.copy().planes[0], ace.expected(False, 1)[0], 0)
+
     def test_dts_native_ace_channel_mask_options(self):
         if not hasattr(self.library, "can_decode_dts_native_ace_channel_mask"):
             self.skipTest("Python package predates the ACE channel mask")
@@ -1820,6 +1845,53 @@ class DtsAceTests(unittest.TestCase):
             pcm = concatenate(scenes)
             for channel, values in enumerate(ace.expected(True, len(units))):
                 ace.compare(pcm[channel], values, channel)
+
+    def test_envelope_profile_pcm_and_checkpoint(self):
+        if self.library.abi < (1, 98) or not hasattr(self.library, "can_decode_dts_native_ace_envelope_v1"):
+            self.skipTest("requires ABI 1.98 ACE spectral profiles")
+        flags = ooa.DTS_NATIVE_ACE | ooa.DTS_ACE_ENVELOPE_V1 | ooa.DTS_UHD_REM | ooa.SCENE_CLONEABLE
+        self.assertTrue(self.library._dts_capability(98, flags))
+
+        def collect(reader, chunks):
+            outputs = []
+            for frame in reader.decode(chunks):
+                with frame:
+                    metadata = frame.ace_info()
+                    self.assertEqual((metadata.prediction, metadata.spectral_profile), ("unary21", "envelope_v1"))
+                    outputs.append(frame.copy())
+            return outputs
+
+        expected = [ace.refinement_reference(ch) for ch in range(2)]
+        for rate in (44100, 48000):
+            start, follow, held = ace.refinement_units(rate=rate)
+            with self.subTest(rate=rate), self.reader(ace_prediction="unary21", ace_spectral_profile="envelope_v1",
+                                                       ace_channel_mask=6, uhd_bed_order="mask") as reader:
+                # Snapshot the pending sync frame and an incomplete predictive frame.
+                self.assertEqual(reader.push(start + follow[:3]), (len(start) + 3, None))
+                with reader.clone(7) as branch:
+                    reader.reset(epoch=7)
+                    scenes = collect(reader, [start, follow, held])
+                    self.assertEqual(collect(branch, [follow[3:] + held]), scenes)
+                pcm = concatenate(scenes)
+                for ch, values in enumerate(expected):
+                    ace.compare(pcm[ch], values, ch)
+
+        # Sync syntax is common to both predictors. The first half of its
+        # inverse transform needs no samples from the following frame.
+        with self.reader(ace_spectral_profile="envelope_v1") as reader:
+            frame, = reader.decode([start])
+            with frame:
+                meta = frame.ace_info()
+                self.assertEqual((meta.prediction, meta.spectral_profile), ("uniform11", "envelope_v1"))
+                for ch, plane in enumerate(frame.copy().planes):
+                    ace.compare(plane[:ace.N // 2], expected[ch][:ace.N // 2], ch)
+                # Ignore a nonzero tail value outside either negotiated boundary.
+                raw = ooa.dts._ace_frame_info(self.library, frame.handle())
+                raw.written_size = ooa.dts.AceInfo.spectral_profile.offset + 3
+                with patch.object(ooa.dts, "_ace_frame_info", return_value=raw):
+                    self.assertEqual(frame.ace_info(), replace(meta, spectral_profile="default"))
+                with patch.object(self.library, "abi", (1, 97)):
+                    self.assertEqual(frame.ace_info(), replace(meta, spectral_profile="default"))
 
     def test_verified_roles_resolve_ace_header_before_binding(self):
         if self.library.abi < (1, 65):

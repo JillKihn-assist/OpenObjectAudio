@@ -372,7 +372,8 @@ OOA_LAYOUT(ooa_dts_ace_info,
     OOA_FIELD_END(channel_count), OOA_FIELD_END(coded_known_mask), OOA_FIELD_END(coded_roles),
     OOA_FIELD_END(declared), OOA_FIELD_END(sync_frame), OOA_FIELD_END(allocation_models),
     OOA_FIELD_END(streams_with_spare_bytes), OOA_FIELD_END(nonzero_spare_streams),
-    OOA_FIELD_END(max_spare_bits), OOA_FIELD_END(over_budget_streams), OOA_FIELD_END(max_deficit_bits))
+    OOA_FIELD_END(max_spare_bits), OOA_FIELD_END(over_budget_streams), OOA_FIELD_END(max_deficit_bits),
+    OOA_FIELD_END(spectral_profile))
 OOA_LAYOUT(ooa_dts_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(profile),
     OOA_FIELD_END(compatibility_fallback), OOA_FIELD_END(standard_heights), OOA_FIELD_END(access_unit_bytes),

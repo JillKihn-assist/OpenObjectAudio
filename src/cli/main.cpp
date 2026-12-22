@@ -142,6 +142,7 @@ void usage() {
                  "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
                  "Use --dts-native-ace for DTS-UHD full-channel ACE mixes (raw, dtsx or dtsy in MP4).\n"
                  "--dts-ace-order ROLE,ROLE,... uses speaker names from inspect and _ for unknown slots.\n"
+                 "--dts-ace-spectral-profile default|envelope_v1 selects the ACE spectral rules (envelope_v1 is experimental).\n"
                  "--dts-ace-prediction uniform11|unary21 selects the allocation syntax (default uniform11).\n"
                  "Use --dts-bed-order mask with ACE only for a known REM matrix row order.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
@@ -338,6 +339,7 @@ Options parse(int argc, char **argv) {
             "dts-native-ace", "read a DTS-UHD full-channel ACE mix")(
             "dts-ace-order", po::value<std::string>(), "speaker roles in encoded order")(
             "dts-ace-prediction", po::value<std::string>(), "ACE allocation prediction")(
+            "dts-ace-spectral-profile", po::value<std::string>(), "ACE spectral profile")(
             "dts-uhd-presentation", po::value<int>(), "zero-based ordinal among selectable DTS-UHD presentations")(
             "dts-source-index", po::value<std::string>(), "DTS-UHD type 7 source index width")(
             "dts-new-points", po::value<std::string>(), "DTS-UHD type 7 late point registration convention")(
@@ -474,9 +476,16 @@ Options parse(int argc, char **argv) {
     const bool xll = vars.count("dts-uhd") || vars.count("dts-object") || vars.count("dts-uhd-presentation") ||
                      vars.count("dts-source-index") || vars.count("dts-new-points") || vars.count("dts-scale") ||
                      vars.count("dts-screen") || vars.count("dts-adjust") || o.dts.panner;
-    if (vars.count("dts-native-ace") || vars.count("dts-ace-order") || vars.count("dts-ace-prediction")) {
+    if (vars.count("dts-native-ace") || vars.count("dts-ace-order") || vars.count("dts-ace-prediction") ||
+        vars.count("dts-ace-spectral-profile")) {
         if (xll) throw po::error("ACE channel mixes are incompatible with DTS-UHD XLL options");
         o.dts.ace = ace_options(vars);
+        if (vars.count("dts-ace-spectral-profile")) {
+            const auto &value = vars["dts-ace-spectral-profile"].as<std::string>();
+            if (value == "envelope_v1") o.dts.ace_spectral_profile = OOA_DTS_ACE_ENVELOPE_V1;
+            else if (value != "default")
+                throw po::error("--dts-ace-spectral-profile expects default or envelope_v1");
+        }
     }
     if (xll) o.uhd_type = ooa::dts::UhdTrackType::objects;
     if (o.dts.ace) o.uhd_type = ooa::dts::UhdTrackType::ace;
@@ -1203,6 +1212,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_xll", dts_hd_supported(api, native_xll)},
                      {"dts_native_xll_clone", dts_hd_supported(api, native_xll, OOA_SCENE_CLONEABLE)},
                      {"dts_native_ace", api.abi_minor >= 23 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE)},
+                     {"dts_native_ace_envelope_v1", api.abi_minor >= 98 &&
+                         supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE | OOA_DTS_ACE_ENVELOPE_V1)},
                      {"dts_native_ace_partial_order", api.abi_minor >= 95 &&
                          supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE)},
                      {"dts_native_ace_channel_mask", api.abi_minor >= 81 &&
@@ -1850,6 +1861,9 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
         if (api.abi_minor < 23 || !supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE))
             throw std::runtime_error("--dts-native-ace requires the native ACE decoder");
         const auto& ace = *options.dts.ace;
+        if (options.dts.ace_spectral_profile && (api.abi_minor < 98 ||
+            !supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE | options.dts.ace_spectral_profile)))
+            throw std::runtime_error("ACE envelope_v1 requires libooa ABI 1.98");
         if (api.abi_minor < 95 && std::ranges::count(ace.source_roles, OOA_DTS_ACE_UNKNOWN_ROLE))
             throw std::runtime_error("partial --dts-ace-order requires libooa ABI 1.95");
         if (track && api.abi_minor < 81)

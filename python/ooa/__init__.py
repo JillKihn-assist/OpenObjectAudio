@@ -96,6 +96,7 @@ DTS_NATIVE_XCH = 512
 DTS_NATIVE_HRA = 1024
 DTS_NATIVE_EXPRESS = 2048
 SCENE_ADAPT_BED = 4096
+DTS_ACE_ENVELOPE_V1 = 4096  # ACE decoding and its capability query.
 DTS_NATIVE_ACE = 8192
 DTS_SELECT_EXPRESS_PRESENTATION = 16384
 DTS_SELECT_EXSS_PRESENTATION = 0x40000000  # ooa_dts_config only.
@@ -764,6 +765,10 @@ class Library:
         """Whether native_ace_v1 accepts unknown slots in ace_source_order."""
         return self.abi >= (1, 95) and self.can_decode_dts_native_ace()
 
+    def can_decode_dts_native_ace_envelope_v1(self) -> bool:
+        """Whether the ACE reader can select the envelope_v1 spectral profile."""
+        return "dts_ace_frame_info" in self._calls and self._dts_capability(98, DTS_NATIVE_ACE | DTS_ACE_ENVELOPE_V1)
+
     def can_decode_dts_native_ace_rem(self) -> bool:
         """Whether ACE can bind rendering exception rows in declared mask order."""
         return "dts_ace_frame_info" in self._calls and self._dts_capability(67, DTS_NATIVE_ACE | DTS_UHD_REM)
@@ -920,6 +925,7 @@ class Library:
                 "dts_native_ace": self.can_decode_dts_native_ace(),
                 "dts_native_ace_channel_mask": self.can_decode_dts_native_ace_channel_mask(),
                 "dts_native_ace_partial_order": self.can_decode_dts_native_ace_partial_order(),
+                "dts_native_ace_envelope_v1": self.can_decode_dts_native_ace_envelope_v1(),
                 "dts_native_ace_rem": self.can_decode_dts_native_ace_rem(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
@@ -1044,6 +1050,7 @@ class Library:
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
+                   ace_spectral_profile: str | None = None,
                    ace_source_order: Iterable[int | None] | None = None, ace_channel_mask: int | None = None,
                    express_presentation: int | None = None,
                    exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
@@ -1074,11 +1081,13 @@ class Library:
         See can_decode_dts_exss_mix_resample() for the supported rates.
         ABI 1.81 accepts a udts Table B-5 ace_channel_mask for native_ace_v1.
         ABI 1.95 accepts None for unknown roles in a full-length ace_source_order.
+        ABI 1.98 adds ace_spectral_profile="envelope_v1" independently of ace_prediction.
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
                          start_sample=start_sample, source_byte_offset=source_byte_offset,
-                         ace_prediction=ace_prediction, ace_source_order=ace_source_order,
+                         ace_prediction=ace_prediction, ace_spectral_profile=ace_spectral_profile,
+                         ace_source_order=ace_source_order,
                          ace_channel_mask=ace_channel_mask, express_presentation=express_presentation,
                          exss_presentation=exss_presentation,
                          exss_mix_drc_percent=exss_mix_drc_percent, exss_mix_resample=exss_mix_resample,

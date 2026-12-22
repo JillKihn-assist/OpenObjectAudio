@@ -50,7 +50,7 @@ struct ooa_dts_reader {
         case OOA_DTS_NATIVE_XLL_V1: xll.emplace(programme); break;
 #ifdef OOA_HAVE_DTS_ACE
         case OOA_DTS_NATIVE_ACE_V1:
-            ace = std::make_unique<host::AceStream>(c.ace, (c.required_flags & OOA_DTS_UHD_BED_MASK_ORDER) != 0,
+            ace = std::make_unique<host::AceStream>(c.ace, c.required_flags,
                                                     c.required_flags & OOA_DTS_ACE_CHANNEL_MASK ? c.ace_channel_mask : 0u);
             break;
 #endif
@@ -600,7 +600,7 @@ ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32
             // header must also agree with the track, before the AU is queued.
             if (header.sync_frame && ace.channel_mask && ooa::dts::uhd_channel_mask(packet.layout) != ace.channel_mask)
                 return fail(r, OOA_CORRUPT, OOA_STAGE_CARRIER, "invalid_ace_channel_mask_mismatch", offset, ahead);
-            if (packet.format.rem && !ace.rem_mask_order)
+            if (packet.format.rem && !(ace.flags & OOA_DTS_UHD_BED_MASK_ORDER))
                 return fail(r, OOA_UNSUPPORTED, OOA_STAGE_BINDING, "unsupported_ace_rem_row_order", offset, ahead);
             if (!ace.info.channel_count) {
                 stage = OOA_STAGE_BINDING;
@@ -691,7 +691,8 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
             if (c.uhd_presentation >= 32) return OOA_INVALID_ARGUMENT;
         }
     } else if (c.presentation == OOA_DTS_NATIVE_ACE_V1) {
-        if (c.required_flags & ~(OOA_DTS_UHD_BED_MASK_ORDER | OOA_DTS_ACE_CHANNEL_MASK)) return OOA_UNSUPPORTED;
+        if (c.required_flags & ~(OOA_DTS_UHD_BED_MASK_ORDER | OOA_DTS_ACE_CHANNEL_MASK | OOA_DTS_ACE_ENVELOPE_V1))
+            return OOA_UNSUPPORTED;
     } else if (c.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION ||
                (c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 &&
                 (c.required_flags & ~(OOA_DTS_EXSS_MIX_DRC_PERCENT | OOA_DTS_EXSS_MIX_RESAMPLE)) ==
@@ -866,7 +867,7 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
     if (reader->express) reader->express->reset();
 #endif
 #ifdef OOA_HAVE_DTS_ACE
-    if (auto& ace = reader->ace) *ace = AceStream(ace->options, ace->rem_mask_order, ace->channel_mask);
+    if (auto& ace = reader->ace) *ace = AceStream(ace->options, ace->flags, ace->channel_mask);
 #endif
     if (reader->uhd) {
         reader->uhd->directory.reset();

@@ -10,10 +10,14 @@ from unittest.mock import patch
 import dts_ace as ace
 
 
+ENVELOPE = dict(refinement='per-bin-tail', partition='centered', masking='envelope')
+
+
 def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, plain=None, split=False,
-          static_ld=False, gain=False, rem=False):
+          static_ld=False, gain=False, rem=False, envelope=False):
     stream = b''.join(units)
-    info, pcm = ace.decode(tool, stream if plain is None else b''.join(plain), prediction=prediction)
+    info, pcm = ace.decode(tool, stream if plain is None else b''.join(plain), prediction=prediction,
+                           **(ENVELOPE if envelope else {}))
     if (info['channels'] != channels or info['sample_rate'] != rate
             or len(pcm) != channels * ace.N * len(units)):
         raise AssertionError(info)
@@ -27,9 +31,40 @@ def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, pl
             flags.append('--object-gain')
         if rem:
             flags.append('--rem')
+        if envelope:
+            flags.append('--envelope-v1')
         subprocess.run([host, source, reference, str(channels), str(rate), prediction, *flags,
                         *(str(len(unit)) for unit in units)], check=True)
     return pcm
+
+
+def check_envelope(host, tool):
+    # End the prediction chain with coding off, preserving the analytic
+    # reference for the first three AUs through the lookahead.
+    units = ace.refinement_units(44100) + (ace.frame(b'\x40', True, sync=False),)
+    default = check(host, tool, units, 2, 44100, 'unary21')
+    uniform = check(host, tool, units, 2, 44100, 'uniform11', envelope=True)
+    unary = check(host, tool, units, 2, 44100, 'unary21', envelope=True)
+    if unary == default or unary == uniform:
+        raise AssertionError('ACE fixture must distinguish spectral profile and prediction')
+    for ch in range(2):
+        ace.compare(unary[ch:6 * ace.N:2], ace.refinement_reference(ch), ch)
+
+    # The rising mono envelope exercises masking. Of the two stereo
+    # streams, the first has 128 additional bits to force vector splits.
+    # Reserve two additional bytes per channel for tail refinement.
+    def mix(predicted, metadata=None):
+        mono = ace.spectral(False, True, delta='100') if predicted else ace.envelope_payload()
+        streams = [mono + b'\x55' * 2]
+        streams.extend(ace.spectral(True, predicted, i, delta='100') + b'\x55' * size
+                       for i, size in enumerate((20, 4)))
+        return ace.surround_frame(streams, predicted, metadata=metadata)
+
+    sync, following = mix(False), mix(True)
+    plain = (sync, following, sync, following, sync)
+    mapped = (mix(False, ace.rem_metadata(22, second=True)), following,
+              mix(False, ace.rem_metadata(0)), following, sync)
+    check(host, tool, mapped, 6, rem=True, plain=plain, envelope=True)
 
 
 def check_source_order(library, units, pcm, hints, coded, declared):
@@ -91,12 +126,13 @@ def check_hints(library, units, pcm):
             raise AssertionError('conflicting stereo assignment accepted')
 
 
-def trace_predictions(decoder, units, rows):
+def trace_predictions(decoder, units, rows, **options):
     """Attribute each AndroidX model-4 budget to the start of its prediction chain."""
     lanes = ace.androidx_lanes(units, rows)
 
     def read(stream, mode):
-        with decoder.dts_reader(presentation='native_ace_v1', input_mode='access_unit', ace_prediction=mode) as reader:
+        with decoder.dts_reader(presentation='native_ace_v1', input_mode='access_unit', ace_prediction=mode,
+                                **options) as reader:
             result = []
             for frame in reader.decode(stream):
                 with frame:
@@ -127,7 +163,7 @@ def trace_predictions(decoder, units, rows):
                 bucket['streams'] += 1
                 bucket['over'] += part.over_budget_streams
                 bucket['deficit_bits'] += part.max_deficit_bits
-        print(mode, 'model 4 by reference', chains)
+        print(options.get('ace_spectral_profile', 'default'), mode, 'model 4 by reference', chains)
 
 
 def main():
@@ -149,6 +185,12 @@ def main():
             sys.path.insert(0, str(args.python_dir))
         import ooa
         library = ooa.Library(args.library)
+
+    # A host compiled with the old view or linked against the old library
+    # continues to consume default-profile frames only.
+    envelope = 'envelope-v1' in subprocess.check_output([args.host, '--enabled'], text=True).split()
+    if envelope:
+        check_envelope(args.host, args.tool)
 
     # Only the first mono AU has spare bytes. The last AU has coding off.
     # Both distinguish the delivered frame's statistics from its lookahead.
@@ -204,11 +246,17 @@ def main():
             raise ValueError('expected the demuxed AndroidX DTS-UHD sample')
         units = [data[r['offset']:r['offset'] + r['bytes']] for r in rows]
         check(args.host, args.tool, units, 10)
+        if envelope:
+            for prediction in ('uniform11', 'unary21'):
+                check(args.host, args.tool, units, 10, prediction=prediction, envelope=True)
         if args.seek_host:
             lengths = ' '.join(str(len(unit)) for unit in units)
             subprocess.run([args.seek_host, '--androidx', args.androidx], input=lengths, text=True, check=True)
         if library:
             trace_predictions(library, units, rows)
+            if (hasattr(library, 'can_decode_dts_native_ace_envelope_v1') and
+                    library.can_decode_dts_native_ace_envelope_v1()):
+                trace_predictions(library, units, rows, ace_spectral_profile='envelope_v1')
 
 
 if __name__ == '__main__':
