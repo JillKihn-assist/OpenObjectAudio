@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（OOA）为播放器、音频工具和研究应用提供对象音频处理库 `libooa`。宿主可以读取每条源信号的 PCM、声道或对象身份、空间位置和增益变化，也可以将场景渲染到扬声器或耳机。音频设备、播放队列和用户界面由宿主管理。
 
-**0.2.0 开发预览 · C ABI 1.96 · C++20**
+**0.2.0 开发预览 · C ABI 1.97 · C++20**
 
 [支持矩阵](docs/SUPPORT.md) · [构建 SDK](docs/SDK_BUILD.md) · [C 接口与 CLI](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [宿主示例](examples/README.md)
 
@@ -76,6 +76,7 @@ ooa render input.dtsuhd --target 5.1 --dts-target-loudness -27 --dts-drc low --o
 | 解码或渲染 | [C11 解码](examples/c_decode.c) · [场景渲染](examples/c_render.c) · [Python](docs/PYTHON.md) |
 | 读取 TrueHD 或 DTS | [TrueHD](examples/c_truehd.c) · [DTS](examples/c_dts.c) · [DTS-UHD 随机读取](docs/HOST_API.md#dts-uhd-随机访问) |
 | 播放 ADM 或 IAMF | [ADM C11](examples/c_adm_player.c) · [IAMF C11](examples/c_iamf_player.c) · [ADM C++](tests/installed_adm/README.md) · [IAMF C++](tests/installed_iamf/README.md) |
+| 保留头部运动并从中途恢复双耳渲染 | [场景快照与 DTS 索引](docs/HOST_API.md#双耳头姿快照) · [Python](docs/PYTHON.md#双耳快照) |
 | 验证安装与兼容性 | [独立 C11 和 ctypes 工程](tests/installed/README.md) · [ABI 验收](docs/ABI_ACCEPTANCE.md) |
 
 Moonwake 是首个集成客户端。OOA 独立维护源码、接口、测试与发布节奏。

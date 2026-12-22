@@ -160,7 +160,7 @@ ooa render input.dtsuhd --target binaural --ranges ranges.txt --interval 24000 -
 
 每行依次填写起始帧和正整数帧数。起点从零算起，采用正常导出 WAVE 的采样率和编辑后时间轴。输出按文件顺序拼接，可重复、倒序或跨越多个编辑段。上例在 48 kHz 下依次取第 1 秒起的 250 ms、开头 100 ms，再重复第一段。
 
-CLI 先顺序解码并渲染整条音轨，建立[稀疏检查点](../HOST_API.md#dts-uhd-随机访问)。每个请求从相应的源位置之前或恰在该位置的检查点恢复。检查点覆盖对象预测、平滑和静态双耳滤波历史。首次建表的时间随曲长增加，宿主可在顺序播放中同步建表。双耳目标限 48 kHz。用 `ooa capabilities` 的 `dts_uhd_seek` 与 `dts_uhd_binaural_seek` 查询。
+CLI 先顺序解码并渲染整条音轨，建立[稀疏检查点](../HOST_API.md#dts-uhd-随机访问)。每个请求从相应的源位置之前或恰在该位置的检查点恢复。检查点覆盖对象预测、平滑和静态双耳滤波历史。首次建表的时间随曲长增加，宿主可在顺序播放中同步建表。双耳目标限 48 kHz。用 `ooa capabilities` 的 `dts_uhd_seek` 与 `dts_uhd_binaural_seek` 查询。C++20 索引另支持[预排头部轨迹](../HOST_API.md#双耳头姿快照)，首个访问单元前提交。
 
 `--interval` 以编辑前的 PCM 帧指定检查点间隔，实际位置对齐到 AU 边界。`--max-checkpoints` 包含原点，设为 1 时每次从头开始。JSONL 中的 `range` 记录列出请求、输出位置和首个媒体片段的源检查点位置 `checkpoint_frame`。MP4 请求另报 `silence_samples`。纯间隙请求的检查点为 `null`，重读量为零。跨编辑段的 `preroll_frames` 与 `bytes_read` 累加各段重放量，均不含首次建表。越界、无效范围和码流错误保留原有输出文件。
 

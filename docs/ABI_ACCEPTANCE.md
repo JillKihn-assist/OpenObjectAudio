@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.96 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.97 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -17,6 +17,14 @@
 | 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
 | 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | [C 表回放](../tests/c_api_metadata_tests.cpp)验证 OAMD 缺少屏幕时零提交、保留缓冲、重置诊断，拒绝实装方位偏差。补齐屏幕后以反序 5.1.2 重放原帧，逐样本核对八路增益与首段斜坡。覆盖所列离线上下文。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## ABI 1.97 的场景双耳头姿快照
+
+`OOA_RENDER_CLONE_HEAD_POSES` 在 `OOA_CAP_SCENE_BINAURAL` 和场景双耳 `renderer_create` 中生效。函数表、结构大小、`renderer_clone` 签名及固定头位标志的含义保持不变。传入旧库时，能力查询和创建均返回 `OOA_UNSUPPORTED`。1.97 库未编入双耳后端时，查询返回 `OOA_OK` 且 `supported=0`。
+
+macOS arm64 上，以 `61afe50` 的 1.96 和 1.97 分别构建 [C11 场景宿主](../tests/scene_c_api_tests.c)、[C++20 DTS 索引宿主](../tests/dts_uhd_seek_host.cpp)和 CLI。两套客户端分别加载两套动态库，四种组合均通过。1.97 CLI 对旧库报告 `scene_binaural_pose_clone=false`，对启用该后端的 1.97 库报告 `true`。另用关闭双耳后端的库验证 C 和 Python 的能力查询及拒绝路径。
+
+[Python 宿主](../tests/python_wrapper_tests.py)在未满滤波块时复制渲染器，再修改和销毁原实例。副本保留原有轨迹，后续音频和尾音与连续渲染逐样本相同。长轨迹与真实访问单元的对照见[双耳动态快照](VALIDATION.md#双耳动态快照)。
 
 ## ABI 1.96 的 DTS 倍频参考查询
 

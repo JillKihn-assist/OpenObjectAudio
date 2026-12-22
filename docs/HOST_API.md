@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.96。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.2.0，开发函数表 ABI 1.97。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 ## 构建和安装
 
@@ -798,6 +798,24 @@ ABI 1.9 为 `ooa_element_view` 和 `ooa_element_desc` 追加 `double gain_smooth
 - ABI 1.29 的 `reset_gain_history` 为 1 时，渲染器只清空该元素的平滑历史。重建时复制此字段，保留正系数，并在 `ooa_frame_desc.required_flags` 同时设置 `OOA_FRAME_GAIN_SMOOTHING` 与 `OOA_FRAME_RESET_GAIN_HISTORY`。两位均可用于上述三项能力查询。重置为 1 且视图过短时，`frame_element` 返回 `OOA_ABI_MISMATCH`。
 - 连续帧交给同一个渲染器。重置、停用后再引入或重建渲染器时，相关历史从零开始。切换双耳滤波器保留虚拟扬声器级历史。详细算法见[场景增益平滑](rendering.md#物理点对象增益平滑)。
 
+### 双耳头姿快照
+
+ABI 1.97 起，在 `OOA_CAP_SCENE_BINAURAL` 查询中指定 `OOA_RENDER_CLONE_HEAD_POSES`。确认 `OOA_OK`、`supported == 1` 和 `renderer_clone` 入口后，将同一标志写入 `ooa_render_config.required_flags`，选用 `OOA_SCENE_PROFILE`、`OOA_BINAURAL` 和 48 kHz。`ooa capabilities` 的 `scene_binaural_pose_clone` 报告该能力。
+
+- 该标志包含 `OOA_SCENE_CLONEABLE` 的滤波历史。仅指定旧标志时，从首次提交姿态到下一次重置，`renderer_clone` 返回 `OOA_UNSUPPORTED`。
+- 在宿主工作线程串行操作同一个渲染器，包括复制。副本使用新 epoch，从原样本时钟继续，保留[当前插值区间、待生效姿态和滤波器历史](rendering.md#头姿与滤波历史)。副本和原实例可以独立追加姿态、替换最后一个时间点、切换滤波器、重置和销毁。
+- `ooa::DtsUhdSeekIndex` 与 `ooa::DtsHdSeekIndex` 接受同一渲染标志。在首次 `append` 前按解码帧的 `start_sample` 时钟调用 `index.add_head_pose(pose)`，提交完整轨迹。首个 AU 即使只触发前瞻，也会固定轨迹。索引开始后再提交会抛出 `std::logic_error`，已建立的区间保持可读。命令行区间导出使用固定头位。
+
+```cpp
+config.layout = OOA_BINAURAL;
+config.required_flags |= OOA_RENDER_CLONE_HEAD_POSES;
+ooa::DtsUhdSeekIndex index(config, reader);
+for (const ooa_head_pose& pose : trajectory) index.add_head_pose(pose);
+for (const auto& au : track) index.append(au.file_offset, au.bytes);
+index.finish();
+index.read(start, count, epoch, read_at, visit);
+```
+
 ### DTS-UHD 随机访问
 
 ABI 1.10 允许宿主在工作线程上为同一播放位置复制读取器和渲染器。用 `OOA_SCENE_CLONEABLE` 查询 `OOA_CAP_DTS_UHD_OBJECTS` 以及目标的 `OOA_CAP_SCENE_RENDER` 或 `OOA_CAP_SCENE_BINAURAL`。查询时可同时指定 `OOA_FRAME_GAIN_SMOOTHING`。
@@ -807,7 +825,8 @@ ABI 1.10 允许宿主在工作线程上为同一播放位置复制读取器和�
 | `dts_clone(reader, epoch, &copy)` | `OOA_DTS_UHD_OBJECTS`，允许字节流和整包模式 | 未完成的帧前缀、逻辑块目录、对象预测、AU 序号、字节与样本时钟 |
 | `dts_clone(reader, epoch, &copy)` | ABI 1.23 的 `OOA_DTS_NATIVE_ACE_V1`，查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_ACE \| OOA_SCENE_CLONEABLE` | [ACE 前瞻和待交付音频](formats/dts-uhd.md#按区间读取)、对应的元数据、预测和合成历史 |
 | `renderer_clone(renderer, epoch, &copy)` | 扬声器 `OOA_SCENE_PROFILE` | 扬声器顺序、对象平滑、去相关滤波和延迟 |
-| 同上，目标为 `OOA_BINAURAL` | 创建时在 `ooa_render_config.required_flags` 指定 `OOA_SCENE_CLONEABLE`，自上次 reset 以来保持固定头位 | 虚拟扬声器历史、各滤波器的输入与待输出样本、未满的滤波块 |
+| 同上，目标为 `OOA_BINAURAL` | 创建时在 `ooa_render_config.required_flags` 指定 `OOA_SCENE_CLONEABLE`，自上次 reset 以来未提交姿态 | 虚拟扬声器历史、各滤波器的输入与待输出样本、未满的滤波块 |
+| 同上，带[头姿快照](#双耳头姿快照) | ABI 1.97，创建双耳场景时指定 `OOA_RENDER_CLONE_HEAD_POSES` | 上述状态、各块的有效转动以及后续姿态 |
 
 在一个 AU 解码并渲染完成后，用同一个新 epoch 复制两端。宿主记录尚未送入的首字节或下一包序号。两份副本可在原实例销毁后继续使用，分别由 `dts_destroy` 与 `renderer_destroy` 释放。仅复制活动状态。已排空或错误终止的实例返回 `OOA_INVALID_STATE`，其他读取模式或渲染类型返回 `OOA_UNSUPPORTED`。失败时输出句柄置空。
 
@@ -1105,7 +1124,7 @@ seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与
 
 配置边界（例如 JOC 序列重启）同样清空滤波与元数据历史。旧配置的滤波尾部先以旧 epoch 交付，宿主照常渲染；随后以新 epoch 确认新配置（重复当前 epoch 返回 `OOA_INVALID_ARGUMENT`，配置保持待确认），新配置的帧带新 epoch，渲染器须以新 epoch `renderer_reset` 或新建，否则按 epoch 不符拒绝。保留帧属于旧配置，不能送入新渲染器，边界之后切换目标时只能送入新配置的帧。宿主只导出每帧的 codec 有效区间：旧配置尾部的有效部分止于边界，新配置的有效样本从边界开始，二者不重叠。测量与最小宿主见[验证记录](VALIDATION.md#播放宿主)。
 
-ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.24 在 `ace` 之后增加由标志启用的 `express_presentation`，沿用 1.23 的函数表。ABI 1.25 在原有呈现、查询和帧标志中增加独立 XLL，沿用函数表和结构布局。ABI 1.26 增加多点对象索引标志，沿用 1.25 的布局。ABI 1.27 在 `ooa_frame_info`、`ooa_frame_desc` 和 `ooa_dts_info` 尾部追加输出增益与 DTS-UHD 原码字段，函数表保持不变。ABI 1.28 追加 DTS-UHD 节目序号和帧目录，沿用原函数表。ABI 1.29 添加新点登记选项、录音棚参考信息和逐元素的平滑重置字段，函数表保持不变。ABI 1.30 追加声场能力查询与 `ooa_dts_info.uhd_default_representation`，复用已有 HOA 元素。ABI 1.31 在 DTS 帧信息中增加默认声道掩码，在元素描述和视图中追加布局混音。ABI 1.32 增加矩阵平滑能力查询，ABI 1.33 支持物理点对象矩阵，两版沿用 1.31 的结构和函数表。ABI 1.34 在元素描述和视图末尾追加空间控制，ABI 1.35 继续追加物理点几何，ABI 1.36 在 DTS 配置及信息末尾追加数组，ABI 1.37 在 DTS 帧信息中增加静态响度和动态范围参数，ABI 1.38 在渲染配置与结果末尾追加电平策略和报告，ABI 1.39 扩展 DTS 帧信息中的 XLL 缓冲状态。ABI 1.40 增加 Express 内嵌立体声呈现值。ABI 1.41 为 Core 增加两种呈现值，并在 DTS 帧信息末尾追加对齐样本数。ABI 1.42 追加 ExSS 节目选择和逐帧资产编号。ABI 1.43 引入 ExSS 多资产呈现和参与混音的资产掩码。ABI 1.44 增加 ExSS 混音前压缩配置和系数来源。ABI 1.45 追加 ExSS 混音的逐资产 XLL 状态。ABI 1.46 增加内嵌 Core 分片计数。ABI 1.47 支持跨 AU 的 XLL 残差、XXCH 和混音。ABI 1.48 支持分片空间呈现和跨子流节目。ABI 1.49 增加异频混音配置标志及滤波前瞻字段。ABI 1.50 在 `dts_ace_frame_info` 后追加九个 S-ADM 入口。ABI 1.51 扩展 ADM 文件元数据视图。ABI 1.52 追加文件传输映射枚举、选择和快照字段。ABI 1.53 追加多接口文件和逐帧读取，并在逐帧配置与绑定视图尾部增加接口字段。ABI 1.54 追加矩阵系数查询以及 HOA 帧和渲染器距离。ABI 1.55 追加矩阵块查询和时序、延迟字段。ABI 1.56 扩展矩阵来源视图和声像选项，沿用原函数表。ABI 1.57 在表尾追加编码总线、总线输入和总线块三个查询。ABI 1.58 扩展读取配置，沿用原表。ABI 1.59 在矩阵项视图尾部追加余角。ABI 1.60 在表尾追加四个直播缓冲入口。ABI 1.61 在表尾追加六个 AC-4 读取入口。ABI 1.62 增加 AC-4 多声道能力查询和创建标志，沿用 1.61 的结构与函数表。ABI 1.63 追加六个 MPEG-H 读取入口、AC-4 模式 5 至 10 的能力查询与创建标志，并在 AC-4 输出块尾部增加声道模式。ABI 1.64 在 AC-4 块尾部追加绑定更新，增加直接对象、OAMD 和 MPEG-H 相依帧能力查询。ABI 1.65 追加 MPEG-H 短窗、A-JOC 下混与对象能力查询及两个互斥的创建标志。ABI 1.66 增加 A-JOC 干湿声、MPEG-H KBD 与 TNS 查询、干湿声创建标志和 LFE 在前的模式值，沿用 1.65 的结构与函数表。ABI 1.67 为 ACE 增加矩阵查询与输入行序选项，结构布局保持不变。ABI 1.68 追加 A-JOC 多帧率查询和创建标志。ABI 1.69 增加 MPEG-H 独立选窗能力查询。ABI 1.70 在 `ooa_mpegh_block` 尾部追加布局、扬声器索引和角色。ABI 1.71 继续追加对象数、更新数和更新指针。ABI 1.72 增加自适应 A-JOC 能力查询和创建标志，沿用现有结构。ABI 1.73 增加自适应 Core 能力与轨序选项。ABI 1.74 追加对象扩散能力和块尾的扩散视图。ABI 1.75 增加直接对象 QMF 能力和创建标志。ABI 1.76 追加一阶声场与声道元素长度查询，在 MPEG-H 输出块尾部增加阶数和归一化。ABI 1.77 在函数表尾部追加交互查询与选择。ABI 1.78 扩展配置、交互视图和选择结构。ABI 1.79 增加 AC-4 扩展精度查询。ABI 1.80 追加分区数组与目标增益计算入口。ABI 1.81 在 DTS 配置末尾追加 ACE 声道掩码。ABI 1.82 增加 MPEG-H 高阶声场选项、AC-4 发散数组和增益入口。ABI 1.83 增加三项码流工具能力，沿用 1.82 的函数表及结构体。ABI 1.84 至 1.86 增加 AC-4 分片时钟、节目选择和多节目回放。ABI 1.87 至 1.89 沿用回放函数表，1.90 追加 `ac4_width_gains` 与 AC-4 输出块的 `object_widths`，1.91 追加 `ac4_anchor_gains` 和 `object_anchors`。1.92 追加具名目标，1.93 追加原生 ISF 算法 ID 5，1.94 扩展 ExSS 异频混音，1.95 允许部分 ACE 声道提示，1.96 增加 XLL 的倍频参考查询。函数表长度不变。ABI 1.1 至 1.95 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
+ABI 1.3 在原函数表末尾追加 IAMF/OAR 入口，ABI 1.4 继续追加 ADM 入口，并在 `ooa_update_view` 末尾追加分数采样端点，ABI 1.5 追加 IAMF 描述符目录与 MP4 入口，ABI 1.6 在 `renderer_add_head_pose` 后追加四个渲染计划函数，ABI 1.7 追加 TrueHD 工作线程入口，ABI 1.8 在 `truehd_diagnostic` 之后追加 DTS 读取器，ABI 1.9 在元素描述和视图尾部追加增益平滑系数。ABI 1.10 在 `dts_frame_info` 后追加 `dts_clone` 和 `renderer_clone`。ABI 1.11 在 `ooa_dts_config` 与 `ooa_dts_info` 末尾追加选择和活动信息，沿用 1.10 函数表。ABI 1.12 在 `renderer_clone` 后追加 `dts_preroll`。ABI 1.13 增加 DTS-HD Mode 1 呈现值和查询标志，沿用 1.12 的函数表与结构布局。ABI 1.14 增加 DTS-HD Objects v1 呈现值和查询标志，在 `ooa_dts_info` 尾部追加 `hd_fold`，继续沿用 1.12 函数表。ABI 1.15 增加 DTS-HD 扩展对象源的查询与配置标志，在 `ooa_dts_info` 尾部追加 `hd_declarations` 和 `hd_position_mask`。ABI 1.16 在 `ooa_dts_info` 尾部追加 `hd_au_flags`，沿用 1.12 函数表。ABI 1.17 增加原生 DTS Core 系列的独立查询标志和四个呈现值，沿用 1.16 的结构布局。ABI 1.18 增加原生 DTS 矢量表查询和读取器快照。ABI 1.19 增加 XCh、X96 独立查询和呈现值，沿用 1.18 的布局。ABI 1.20 增加 HRA 查询和呈现，沿用 1.19 的布局。ABI 1.21 增加原生 Express 查询和呈现值，沿用 1.20 的布局。ABI 1.22 增加声道床适配标志，结构和函数表布局保持不变。ABI 1.23 在 `dts_preroll` 后追加 `dts_ace_frame_info`，在 `ooa_dts_config` 末尾追加 `ace`。ABI 1.24 在 `ace` 之后增加由标志启用的 `express_presentation`，沿用 1.23 的函数表。ABI 1.25 在原有呈现、查询和帧标志中增加独立 XLL，沿用函数表和结构布局。ABI 1.26 增加多点对象索引标志，沿用 1.25 的布局。ABI 1.27 在 `ooa_frame_info`、`ooa_frame_desc` 和 `ooa_dts_info` 尾部追加输出增益与 DTS-UHD 原码字段，函数表保持不变。ABI 1.28 追加 DTS-UHD 节目序号和帧目录，沿用原函数表。ABI 1.29 添加新点登记选项、录音棚参考信息和逐元素的平滑重置字段，函数表保持不变。ABI 1.30 追加声场能力查询与 `ooa_dts_info.uhd_default_representation`，复用已有 HOA 元素。ABI 1.31 在 DTS 帧信息中增加默认声道掩码，在元素描述和视图中追加布局混音。ABI 1.32 增加矩阵平滑能力查询，ABI 1.33 支持物理点对象矩阵，两版沿用 1.31 的结构和函数表。ABI 1.34 在元素描述和视图末尾追加空间控制，ABI 1.35 继续追加物理点几何，ABI 1.36 在 DTS 配置及信息末尾追加数组，ABI 1.37 在 DTS 帧信息中增加静态响度和动态范围参数，ABI 1.38 在渲染配置与结果末尾追加电平策略和报告，ABI 1.39 扩展 DTS 帧信息中的 XLL 缓冲状态。ABI 1.40 增加 Express 内嵌立体声呈现值。ABI 1.41 为 Core 增加两种呈现值，并在 DTS 帧信息末尾追加对齐样本数。ABI 1.42 追加 ExSS 节目选择和逐帧资产编号。ABI 1.43 引入 ExSS 多资产呈现和参与混音的资产掩码。ABI 1.44 增加 ExSS 混音前压缩配置和系数来源。ABI 1.45 追加 ExSS 混音的逐资产 XLL 状态。ABI 1.46 增加内嵌 Core 分片计数。ABI 1.47 支持跨 AU 的 XLL 残差、XXCH 和混音。ABI 1.48 支持分片空间呈现和跨子流节目。ABI 1.49 增加异频混音配置标志及滤波前瞻字段。ABI 1.50 在 `dts_ace_frame_info` 后追加九个 S-ADM 入口。ABI 1.51 扩展 ADM 文件元数据视图。ABI 1.52 追加文件传输映射枚举、选择和快照字段。ABI 1.53 追加多接口文件和逐帧读取，并在逐帧配置与绑定视图尾部增加接口字段。ABI 1.54 追加矩阵系数查询以及 HOA 帧和渲染器距离。ABI 1.55 追加矩阵块查询和时序、延迟字段。ABI 1.56 扩展矩阵来源视图和声像选项，沿用原函数表。ABI 1.57 在表尾追加编码总线、总线输入和总线块三个查询。ABI 1.58 扩展读取配置，沿用原表。ABI 1.59 在矩阵项视图尾部追加余角。ABI 1.60 在表尾追加四个直播缓冲入口。ABI 1.61 在表尾追加六个 AC-4 读取入口。ABI 1.62 增加 AC-4 多声道能力查询和创建标志，沿用 1.61 的结构与函数表。ABI 1.63 追加六个 MPEG-H 读取入口、AC-4 模式 5 至 10 的能力查询与创建标志，并在 AC-4 输出块尾部增加声道模式。ABI 1.64 在 AC-4 块尾部追加绑定更新，增加直接对象、OAMD 和 MPEG-H 相依帧能力查询。ABI 1.65 追加 MPEG-H 短窗、A-JOC 下混与对象能力查询及两个互斥的创建标志。ABI 1.66 增加 A-JOC 干湿声、MPEG-H KBD 与 TNS 查询、干湿声创建标志和 LFE 在前的模式值，沿用 1.65 的结构与函数表。ABI 1.67 为 ACE 增加矩阵查询与输入行序选项，结构布局保持不变。ABI 1.68 追加 A-JOC 多帧率查询和创建标志。ABI 1.69 增加 MPEG-H 独立选窗能力查询。ABI 1.70 在 `ooa_mpegh_block` 尾部追加布局、扬声器索引和角色。ABI 1.71 继续追加对象数、更新数和更新指针。ABI 1.72 增加自适应 A-JOC 能力查询和创建标志，沿用现有结构。ABI 1.73 增加自适应 Core 能力与轨序选项。ABI 1.74 追加对象扩散能力和块尾的扩散视图。ABI 1.75 增加直接对象 QMF 能力和创建标志。ABI 1.76 追加一阶声场与声道元素长度查询，在 MPEG-H 输出块尾部增加阶数和归一化。ABI 1.77 在函数表尾部追加交互查询与选择。ABI 1.78 扩展配置、交互视图和选择结构。ABI 1.79 增加 AC-4 扩展精度查询。ABI 1.80 追加分区数组与目标增益计算入口。ABI 1.81 在 DTS 配置末尾追加 ACE 声道掩码。ABI 1.82 增加 MPEG-H 高阶声场选项、AC-4 发散数组和增益入口。ABI 1.83 增加三项码流工具能力，沿用 1.82 的函数表及结构体。ABI 1.84 至 1.86 增加 AC-4 分片时钟、节目选择和多节目回放。ABI 1.87 至 1.89 沿用回放函数表，1.90 追加 `ac4_width_gains` 与 AC-4 输出块的 `object_widths`，1.91 追加 `ac4_anchor_gains` 和 `object_anchors`。1.92 追加具名目标，1.93 追加原生 ISF 算法 ID 5，1.94 扩展 ExSS 异频混音，1.95 允许部分 ACE 声道提示，1.96 增加 XLL 的倍频参考查询，1.97 增加场景双耳头姿快照。函数表长度不变。ABI 1.1 至 1.96 的宿主继续以自身表和视图容量协商，库只写入完整字段，并报告当前次版本与完整结构大小。
 
 ## 原生信息和能力
 

@@ -1483,7 +1483,24 @@ playback_screen = PolarScreen(width_azimuth=120, aspect_ratio=2)
 
 `process(frame)` 返回 Python 自有的 `RenderedBlock`。`native_profile` 为实际执行的原生算法 ID，通用场景为 `None`。`delay_samples` 给出渲染器延迟，解码器延迟见 `StreamConfig.delay_samples`。`filter_tail` 沿用输入帧的滤波尾帧标记，渲染器 `drain()` 排出的尾音也带此标记。`drain()` 结束输入，交付剩余尾音，排空后返回 `None`。`reset(epoch)` 清空历史并接受该 epoch 的帧。
 
-`renderer.clone(epoch)` 适用于 `profile="scene"`。副本从下一样本继续，保留布局、声道床适配设置、增益平滑和滤波历史。扬声器渲染器默认可克隆。双耳场景需在创建时设置 `cloneable=True`，为静止听者保留滤波器输入历史和待交付音频。调用 `add_head_pose()` 后，克隆会返回 `unsupported`，直到 `reset(epoch)` 清空姿态与历史。
+`renderer.clone(epoch)` 适用于 `profile="scene"`。副本从下一样本继续，保留布局、声道床适配设置、增益平滑和滤波历史。扬声器渲染器默认可克隆。
+
+### 双耳快照
+
+`library.can_clone_head_poses()` 与 `library.capability_report()["scene_binaural_pose_clone"]` 查询 ABI 1.97 的动态头姿快照。创建时设置 `clone_head_poses=True` 即可保留滤波历史和姿态，要求通用场景、双耳布局和 48 kHz。旧库或缺少双耳后端时抛出 `ooa.CapabilityError`。
+
+```python
+if library.can_clone_head_poses():
+    with library.renderer("binaural", sample_rate=48000, clone_head_poses=True) as ears:
+        ears.add_head_pose(0, (1, 0, 0, 0))
+        ears.add_head_pose(48000, (0.8, 0, 0, 0.6))
+        ears.process(frame)
+        with ears.clone(epoch=2) as branch:
+            branch.add_head_pose(96000, (1, 0, 0, 0))
+            audio = branch.process(next_frame)
+```
+
+`next_frame` 从上一帧末尾继续，epoch 为 2。原实例仍保持原来的轨迹。仅设置 `cloneable=True` 时，双耳渲染器保留固定头位的滤波历史。调用 `add_head_pose()` 后，克隆会返回 `unsupported`，直到 `reset(epoch)` 清空姿态与历史。
 
 ### 声道床适配
 
