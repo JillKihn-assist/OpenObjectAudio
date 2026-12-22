@@ -10,7 +10,7 @@ from cli_tests import ebml, matroska_tracks, mkv_audio
 from truehd_containers import access_units, audible, edit_list, matroska, mp4, segmented_track
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth, minor
-from truehd_fragmented import fragment, initialization
+from truehd_fragmented import fragment, initialization, retimed
 from truehd_pcm import encode
 from truehd_render import LAYOUTS, RAMP_64, points, timeline
 from truehd_render_clock import stream
@@ -63,6 +63,13 @@ class ContainerSeekTests(SeekCase):
                                  (1, 171, [1, 1000]))
         self.invoke(data, '0 1\n415 2', '--target', '5.1', '--segment', '1', reject=True)
         self.invoke(data, '0 1', '--target', '5.1', '--segment', '2', reject=True)
+
+    def test_fragment_media_timebase(self):
+        # Media ticks run at 10 kHz. The two output splices revisit the
+        # restart and interrupt the earlier object gain transition.
+        data = retimed(self.units, 10000, edits=edit_list((63, 40), (-1, 5), (12, 66), (66, 26)))
+        self.check(data, [(303, 343), 5, (58, 124), (317, 343)],
+                   [(109, 24), (0, 60), (41, 4), (17, 65), (109, 24)])
 
     def test_distinct_fourteen_channel_routes(self):
         # A splice replays a location update. Both targets have stride 56,

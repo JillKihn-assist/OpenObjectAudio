@@ -13,6 +13,7 @@ from truehd_containers import access_units, audible, edit_list, mp4
 from truehd_eight import pcm, surround
 from truehd_pcm import AU_FRAMES, FFMPEG, encode
 from truehd_render import FRAME_BYTES_51, timeline
+from truehd_render_clock import stream
 
 
 def initialization(data, tracks=1):
@@ -37,7 +38,7 @@ def initialization(data, tracks=1):
     return bytes(out)
 
 
-def fragment(number, *runs, durations=None):
+def fragment(number, *runs, durations=None, default_duration=40):
     """Runs in mdat order. Each track supplies its decode time on the first run."""
     head = full('mfhd', words(number))
 
@@ -46,7 +47,7 @@ def fragment(number, *runs, durations=None):
         ticks = iter(durations) if durations is not None else None
         for track_id, start, units in runs:
             if start is not None:
-                track = box('tfhd', words(0x020038, track_id, 40, len(units[0]), 0x01010000))
+                track = box('tfhd', words(0x020038, track_id, default_duration, len(units[0]), 0x01010000))
                 tracks[track_id] = track + box('tfdt', words(1 << 24, 0, start))
             if ticks is None:
                 run = box('trun', words(0x201, len(units), offset, *map(len, units)))
@@ -61,10 +62,10 @@ def fragment(number, *runs, durations=None):
     return moof(len(moof(0)) + 8) + box('mdat', media)
 
 
-def sidx(parts, start=0, *, track=1, offset=0, duration=120, version=1):
+def sidx(parts, start=0, *, track=1, offset=0, duration=120, version=1, scale=48000):
     rows = b''.join(words(len(part), duration, 0) for part in parts)
     clock = struct.pack('>QQ' if version else '>II', start, offset)
-    return box('sidx', words(version << 24, track, 48000) + clock + words(len(parts)) + rows)
+    return box('sidx', words(version << 24, track, scale) + clock + words(len(parts)) + rows)
 
 
 def index(entries, *, version=1, flags=0, widths=(1, 1, 1), sample=1):
@@ -74,6 +75,27 @@ def index(entries, *, version=1, flags=0, widths=(1, 1, 1), sample=1):
     rows = b''.join(struct.pack(fmt, start, offset) + numbers for start, offset in entries)
     table = box('tfra', words(version << 24 | flags, 1, sizes, len(entries)) + rows)
     return box('mfra', table + full('mfro', words(8 + len(table) + 16)))
+
+
+def retimed(units, scale, *, rate=48000, channels=8, edits=None, movie_clock=48000):
+    """Absolute AU boundaries in media ticks, with an independent movie clock."""
+    init = initialization(mp4((units, scale, None, 0), rate=rate, channels=channels,
+                              elst=edits, movie_clock=movie_clock))
+    ticks = [i * AU_FRAMES[rate] * scale // rate for i in range(len(units) + 1)]
+    durations = [b - a for a, b in zip(ticks, ticks[1:])]
+    entries, output = [], bytearray(init)
+    # Split at non-integral boundaries. Use tfhd defaults for the first
+    # sample, then explicit trun durations including a second run.
+    for n, (a, b) in enumerate(zip((0, 1, 5), (1, 5, len(units))), 1):
+        runs = [(1, ticks[a], units[a:b])]
+        if n == 2:
+            runs = [(1, ticks[a], units[a:a+2]), (1, None, units[a+2:b])]
+        part = fragment(n, *runs, durations=None if n == 1 else durations[a:b],
+                        default_duration=durations[a])
+        output += sidx([part], ticks[a], duration=ticks[b] - ticks[a], scale=scale)
+        entries.append((ticks[a], len(output)))
+        output += part
+    return bytes(output) + index(entries)
 
 
 class FragmentedTruehd(unittest.TestCase):
@@ -96,6 +118,34 @@ class FragmentedTruehd(unittest.TestCase):
             if valid:
                 return output.read_bytes()
             self.assertFalse(output.exists())
+
+    def test_segment_headers(self):
+        # Local concatenation of init + (styp, sidx, moof, mdat) segments.
+        brand = box("styp", b"msdh" + words(0) + b"msdhmsix")
+        pieces = [brand + sidx([part], 120 * i) + part for i, part in enumerate(self.parts)]
+        data = self.init + b"".join(pieces)
+        self.assertEqual(self.run_tool(self.decode, data), self.slots)
+        self.assertEqual(self.run_tool(self.render, data), self.run_tool(self.render, self.raw))
+        for damaged in (data + brand, self.init + pieces[0] + pieces[-1],
+                        self.init + box("styp", b"msdh" + words(0) + b"bad") + self.parts[0]):
+            self.run_tool(self.decode, damaged, valid=False)
+
+    def test_media_timebase(self):
+        for tool in (self.decode, self.render):
+            raw = self.run_tool(tool, self.raw)
+            for scale in (90000, 10000, 44100):
+                with self.subTest(scale=scale, tool=tool[0]):
+                    self.assertEqual(self.run_tool(tool, retimed(self.units, scale)), raw)
+
+    def test_inconsistent_fragment_ticks(self):
+        init = initialization(mp4((self.units, 10000, None, 0)))
+        # Every 40 samples occupy 8 1/3 ticks. Boundary 3 must land at
+        # tick 25 even if all the individual durations look plausible.
+        for ticks in ([8, 8, 8, 9, 9, 8, 8, 8, 9], [9, 7, 9, 8, 8, 9, 8, 8, 9],
+                      [8, 8, 9, 8, 8, 9, 8, 8, 8]):
+            part = fragment(1, (1, 0, self.units), durations=ticks)
+            self.run_tool(self.decode, init + part, '--frames', '1', valid=False)
+        self.run_tool(self.decode, init + fragment(1, (1, 0, self.units), default_duration=8), valid=False)
 
     def test_continuous_fragments(self):
         global_index = sidx(self.parts, version=0)
@@ -339,6 +389,13 @@ class FragmentedTruehd(unittest.TestCase):
                 source = Path(tmp) / 'audio.thd'
                 expected = encode(source, channels, 'tones', 22 * AU_FRAMES[rate] - 7, 8, rate)
                 presentations = (0,) if channels == 2 else (1, 2)
+                units = access_units(source.read_bytes())
+                for scale in (90000, 10000):
+                    fragments = retimed(units, scale, rate=rate, channels=channels)
+                    for index in presentations:
+                        with self.subTest(container="retimed", scale=scale, presentation=index):
+                            command = [self.decoder, '--presentation', str(index)]
+                            self.assertEqual(self.run_tool(command, fragments), expected)
                 for name, flags in variants:
                     with self.subTest(container=name):
                         path = Path(tmp) / f'audio.{name}'
@@ -350,6 +407,27 @@ class FragmentedTruehd(unittest.TestCase):
                                 command = [self.decoder, '--presentation', str(index)]
                                 self.assertEqual(self.run_tool(command, data), expected)
 
+    @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional local DASH media segments')
+    def test_ffmpeg_dash_segments(self):
+        for objects in (False, True):
+            with self.subTest(objects=objects), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source = root / 'input.thd'
+                if objects:
+                    source.write_bytes(stream(240 * 40))
+                    tool = self.render
+                    expected = self.run_tool(tool, source.read_bytes())
+                else:
+                    tool = [self.decoder, '--presentation', '0']
+                    expected = encode(source, 2, 'tones', 240 * 40 - 7, 8)
+                subprocess.run([*FFMPEG, '-f', 'truehd', '-i', source, '-c:a', 'copy', '-strict', '-2',
+                                '-f', 'dash', '-format_options', 'strict=-2', '-seg_duration', '0.050',
+                                root / 'audio.mpd'], check=True)
+                parts = sorted(root.glob('chunk*.m4s'))
+                self.assertGreater(len(parts), 1)
+                data = (root / 'init-stream0.m4s').read_bytes() + b''.join(p.read_bytes() for p in parts)
+                self.assertEqual(self.run_tool(tool, data), expected)
+
     @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg prediction history')
     def test_44100_fractional_edits(self):
         # The second and third edits start inside restart intervals. Exact
@@ -357,12 +435,21 @@ class FragmentedTruehd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'stereo.thd'
             expected = encode(source, 2, 'tones', 873, 8, 44100)
-            edits = edit_list((7, 55), (413, 127), (1087, 131), (1750, 40), version=1)
-            movie = mp4((access_units(source.read_bytes()), 90000, None, 353),
-                        rate=44100, channels=2, movie_clock=72000, elst=edits)
+            units = access_units(source.read_bytes())
             spans = [(4, 38), (203, 281), (533, 613), (858, 873)]
             audible = b''.join(expected[a*6:b*6] for a, b in spans)
-            self.assertEqual(self.run_tool([self.decoder], movie), audible)
+            # The track has 880 coded frames, 873 audible. The last edit
+            # begins at 857.5. An extra movie tick is 0.6125 frames.
+            for length in (36, 37, 38, 40):
+                edits = edit_list((7, 55), (413, 127), (1087, 131), (1750, length), version=1)
+                movie = mp4((units, 90000, None, 313 + length),
+                            rate=44100, channels=2, movie_clock=72000, elst=edits)
+                fragments = retimed(units, 90000, rate=44100, channels=2, edits=edits, movie_clock=72000)
+                for data in (movie, fragments):
+                    if length <= 37:  # Ends at 879.55 or 880.1625.
+                        self.assertEqual(self.run_tool([self.decoder], data), audible)
+                    else:
+                        self.run_tool([self.decoder], data, valid=False)
 
     @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg fragmented MP4 interop')
     def test_ffmpeg_remux(self):

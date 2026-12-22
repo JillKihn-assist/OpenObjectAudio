@@ -12,6 +12,7 @@ import unittest
 from cli_tests import box, wav_payload
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, mp4, pcm_track
+from truehd_fragmented import fragment
 
 
 OBJECTS = "--dts-hd-objects"
@@ -235,6 +236,37 @@ class DtsHdMp4Tests(unittest.TestCase):
                                     "-o", self.wav, reject=True)
                         self.assertEqual(self.wav.read_bytes(), b"previous audio")
                         self.assertEqual(self.report.read_bytes(), b"previous report")
+
+    def test_fractional_fragment_clock(self):
+        if not self.caps["features"]["scene_render"]:
+            self.skipTest("scene renderer unavailable")
+        # 512 frames at 48 kHz span 106 2/3 ticks. A run of two samples
+        # straddles the period where the three-AU phase repeats.
+        t = hd(self.small, channels=6, repeat=4, clock=10000, edits=((103, 2600),))
+        header, _ = movie(t, movie_clock=48000, fragmented=True)
+        init = header[:header.index(b"moof") - 4]
+        ticks = [i * 320 // 3 for i in range(len(t.samples) + 1)]
+        body = bytes(init)
+        for start in range(0, len(t.samples), 2):
+            durations = [ticks[i+1] - ticks[i] for i in (start, start+1)]
+            body += fragment(start // 2 + 1, (1, ticks[start], t.samples[start:start+2]), durations=durations)
+        self.source.write_bytes(body)
+        raw = self.work / "clock.dts"
+        raw.write_bytes(b"".join(t.samples))
+        full, _ = self.render(raw, "5.1")
+        expected = clip(full, 495, 3095, 6)
+        actual, report = self.render(self.source, "5.1")
+        self.assertEqual(report[0]["time_base"], [1, 10000])
+        self.assertEqual(actual, expected)
+        if self.caps["dts_hd_seek"]:
+            cuts = [(2511, 89), (14, 540), (0, 495), (2511, 89)]
+            self.schedule.write_text("".join(f"{s} {n}\n" for s, n in cuts), encoding="ascii")
+            actual, _ = self.render(self.source, "5.1", "--ranges", self.schedule, "--interval", "512")
+            self.assertEqual(actual, b"".join(clip(expected, a, a+n, 6) for a, n in cuts))
+
+        # Rounding each duration down independently loses a full tick in AU 2.
+        self.source.write_bytes(movie(t, movie_clock=48000, fragmented=True)[0])
+        self.invoke("inspect", self.source, OBJECTS, reject=True)
 
     def test_invalid_clocks(self):
         t = hd(self.small, channels=6)

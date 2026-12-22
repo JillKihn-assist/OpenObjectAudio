@@ -30,19 +30,13 @@ struct TrackClock {
     AVRational pcm;
     unsigned frames_per_au;
     std::string codec;
-    // mlpa fragments use the PCM clock. Other tracks may express the same
-    // AU in a different integral number of media ticks.
-    unsigned fragment_ticks{frames_per_au};
     std::optional<cli::DtsSampleEntry> dts{};
 };
 
 TrackClock packet_clock(const AVStream& stream, cli::TimedAudioInput::AuClock clock, const char* codec) {
     const AVRational pcm{1, static_cast<int>(clock.rate)};
     if (stream.codecpar->sample_rate <= 0) throw std::runtime_error("invalid " + std::string(codec) + " track sample rate");
-    // trun durations are uint32_t. fragment_index checks exact agreement
-    // with the coded AU before using the duration for any fragment.
-    const auto ticks = av_rescale_q(clock.frames, pcm, stream.time_base);
-    return {pcm, clock.frames, codec, static_cast<unsigned>(ticks), clock.dts};
+    return {pcm, clock.frames, codec, clock.dts};
 }
 
 struct TruehdRate {
@@ -134,6 +128,29 @@ struct Box {
 struct FragmentRun {
     std::int64_t next_byte, end;
     std::uint64_t remaining;
+    std::int64_t end_tick; // Selected track's cumulative decode time.
+};
+
+// A trun duration is an integer number of media ticks. Keep the fractional
+// phase across runs and fragments: at 48 kHz, three 40-frame AUs at 10 kHz
+// need exactly 25 ticks, even when each individual AU lasts 8 or 9.
+struct FragmentClock {
+    const TrackClock& audio;
+    const std::int64_t scale;
+    std::int64_t phase{}, ticks{};
+
+    void advance(std::uint64_t duration, std::uint64_t count = 1) {
+        const auto rate = audio.pcm.den;
+        const auto step = static_cast<std::int64_t>(duration) * rate - scale * audio.frames_per_au;
+        if (!duration || step <= -rate || step >= rate)
+            throw std::runtime_error("invalid fragmented " + audio.codec + " sample duration");
+        // Both duration and count are 32-bit fields. The phase error is
+        // monotonic within a constant-duration run, so check its end once.
+        phase += step * static_cast<std::int64_t>(count);
+        if (phase <= -rate || phase >= rate || duration * count > static_cast<std::uint64_t>(INT64_MAX - ticks))
+            throw std::runtime_error("inconsistent fragmented " + audio.codec + " clock");
+        ticks += static_cast<std::int64_t>(duration * count);
+    }
 };
 
 using cli::Window;
@@ -203,7 +220,7 @@ RunDefaults run_defaults(Box header, const FragmentTrack& track, std::int64_t mo
 // FFmpeg expands the sample table into packets for the selected track.
 // Discarded tracks still occupy ranges of the shared mdat.
 FragmentRun media_run(Box run, const RunDefaults& defaults, const Box& media,
-                      std::int64_t previous_end, const TrackClock& audio) {
+                      std::int64_t previous_end, FragmentClock& clock) {
     const auto fields = run.field(0, 4);
     const auto count = run.field(4, 4);
     const auto offset = fields & 1 ? static_cast<std::int32_t>(run.field(8, 4)) : 0;
@@ -214,8 +231,7 @@ FragmentRun media_run(Box run, const RunDefaults& defaults, const Box& media,
         static_cast<std::uint64_t>(run.end - run.begin) != prefix + count * bytes)
         throw std::runtime_error("invalid MP4 fragment run");
     const auto begin = defaults.base + offset;
-    if (defaults.selected && !(fields & 0x100) && defaults.duration != audio.fragment_ticks)
-        throw std::runtime_error("invalid fragmented " + audio.codec + " sample duration");
+    if (defaults.selected && !(fields & 0x100)) clock.advance(defaults.duration, count);
 
     std::uint64_t length = count * defaults.size;
     const bool durations = fields & 0x100, sizes = fields & 0x200;
@@ -228,8 +244,7 @@ FragmentRun media_run(Box run, const RunDefaults& defaults, const Box& media,
         for (std::uint64_t i = 0; i < count; ++i) {
             if (!run.input.read(reinterpret_cast<char*>(row), bytes))
                 throw std::runtime_error("truncated MP4 fragment run");
-            if (defaults.selected && durations && AV_RB32(row) != audio.fragment_ticks)
-                throw std::runtime_error("invalid fragmented " + audio.codec + " sample duration");
+            if (defaults.selected && durations) clock.advance(AV_RB32(row));
             if (sizes) {
                 const auto size = AV_RB32(row + (durations ? 4 : 0));
                 if (!size) throw std::runtime_error("empty MP4 fragment sample");
@@ -239,7 +254,7 @@ FragmentRun media_run(Box run, const RunDefaults& defaults, const Box& media,
     }
     if (!length || length > static_cast<std::uint64_t>(media.end - begin))
         throw std::runtime_error("MP4 run outside fragment payload");
-    return {begin, begin + static_cast<std::int64_t>(length), count};
+    return {begin, begin + static_cast<std::int64_t>(length), count, clock.ticks};
 }
 
 // A local sidx or a file-wide sidx can both describe successive moof/mdat
@@ -315,10 +330,10 @@ void random_access_index(Box data, FragmentTracks& tracks, const FragmentTrack& 
 
 std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream& stream,
                                        const std::set<std::uint64_t>& track_ids, const TrackClock& audio_clock) {
-    const auto ticks = audio_clock.fragment_ticks;
     if (stream.time_base.num != 1 ||
-        av_compare_ts(ticks, stream.time_base, audio_clock.frames_per_au, audio_clock.pcm) != 0)
-        throw std::runtime_error("fragmented " + audio_clock.codec + " media clock cannot represent the AU duration exactly");
+        av_compare_ts(1, stream.time_base, audio_clock.frames_per_au, audio_clock.pcm) > 0)
+        throw std::runtime_error("fragmented " + audio_clock.codec + " media clock is too coarse for one AU");
+    FragmentClock media_clock{audio_clock, stream.time_base.den};
     FragmentTracks tracks;
     const auto selected = static_cast<unsigned>(stream.id);
     while (auto defaults = extensions.next("trex")) {
@@ -334,10 +349,17 @@ std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream&
     const auto& audio = found->second;
     std::deque<FragmentRun> audio_runs;
     std::vector<FragmentRun> ranges;
-    std::uint64_t time = 0, sequence = 1;
+    std::uint64_t sequence = 1;
     while (data.begin != data.end && !data.starts_with("mfra")) {
+        // A media segment may identify its brands before its local index.
+        // The index and tfra offsets still refer to the actual moof.
+        if (data.starts_with("styp")) {
+            const auto brands = data.take("styp");
+            const auto size = brands.end - brands.begin;
+            if (size < 8 || size % 4) throw std::runtime_error("invalid MP4 segment type");
+        }
         while (data.starts_with("sidx"))
-            segment_index(data.take("sidx"), tracks, time, static_cast<unsigned>(stream.time_base.den));
+            segment_index(data.take("sidx"), tracks, media_clock.ticks, static_cast<unsigned>(stream.time_base.den));
         const auto start = data.begin;
         auto moof = data.take("moof");
         auto media = data.take("mdat");
@@ -360,22 +382,17 @@ std::deque<FragmentRun> fragment_index(Box data, Box extensions, const AVStream&
             if (!track.entries.empty() && track.entries.back().moof == offset)
                 throw std::runtime_error("duplicate track in MP4 fragment");
             track.entries.push_back({offset, ++number, timestamp});
-            std::uint64_t count = 0;
+            if (track.selected && timestamp != static_cast<std::uint64_t>(media_clock.ticks))
+                throw std::runtime_error("invalid MP4 fragment decode time");
+            std::int64_t previous_end = 0;
             do {
-                const auto run = media_run(part.take("trun"), defaults, media,
-                                           count ? implicit : 0, audio_clock);
-                implicit = run.end;
-                count += run.remaining;
+                const auto run = media_run(part.take("trun"), defaults, media, previous_end, media_clock);
+                implicit = previous_end = run.end;
                 ranges.push_back(run);
                 if (track.selected) audio_runs.push_back(run);
             } while (part.begin != part.end);
-            if (track.selected) {
-                if (timestamp != time || count > (INT64_MAX - time) / ticks)
-                    throw std::runtime_error("invalid MP4 fragment decode time or sample count");
-                const auto duration = count * ticks;
-                check_segment(track, start, media.end, duration);
-                time += duration;
-            }
+            if (track.selected)
+                check_segment(track, start, media.end, static_cast<std::uint64_t>(media_clock.ticks) - timestamp);
         }
         // trun order follows each track's timeline. File order can interleave
         // several tracks, but each mdat byte must belong to exactly one run.
@@ -648,7 +665,7 @@ struct cli::TimedAudioInput::State {
     Timeline timeline;
     std::optional<TruehdSegment> segment;
     bool ended{};
-    std::int64_t position{}, packet_frames{};
+    std::int64_t position{}, packet_frames{}, next_dts{};
     std::int64_t anchor_pts{AV_NOPTS_VALUE}, anchor_sample{};
     struct Run {
         std::int64_t frames;
@@ -738,15 +755,18 @@ struct cli::TimedAudioInput::State {
 
     void check_fragment(std::int64_t count) {
         auto& runs = *timeline.fragment_runs;
-        if (runs.empty() || count != audio_clock.frames_per_au || packet->duration != audio_clock.fragment_ticks ||
-            (packet->flags & AV_PKT_FLAG_DISCARD))
+        if (runs.empty() || count != audio_clock.frames_per_au || (packet->flags & AV_PKT_FLAG_DISCARD))
             throw std::runtime_error("expected one full " + audio_clock.codec + " AU per fragmented MP4 sample");
         auto& part = runs.front();
         if (packet->pos != part.next_byte || packet->size > part.end - part.next_byte)
             throw std::runtime_error("MP4 packet outside its fragment");
+        if (packet->dts != next_dts || packet->duration <= 0 || packet->duration > part.end_tick - next_dts)
+            throw std::runtime_error("MP4 packet outside its fragment clock");
+        next_dts += packet->duration;
         part.next_byte += packet->size;
         if (!--part.remaining) {
-            if (part.next_byte != part.end) throw std::runtime_error("incomplete MP4 fragment payload");
+            if (part.next_byte != part.end || next_dts != part.end_tick)
+                throw std::runtime_error("incomplete MP4 fragment run");
             runs.pop_front();
         }
     }

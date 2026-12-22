@@ -19,6 +19,10 @@ build/ooa_truehd_probe --oamd program.bin --anchor-au 1 --sample-offset 7 object
 
 ## 文件工具与容器
 
+`ooa`、`ooa_truehd_probe`、`ooa_truehd_decode`、`ooa_truehd_render`、`ooa_truehd_seek` 和 `ooa_streams pack truehd` 接受带 [SMPTE 时间戳的 TrueHD 文件](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=35)。先检查字节 4 的 FBA major sync，避免把长度字为 `0x0110` 的 272 字 AU 误认作前缀。确认有前缀时，从文件字节 16 开始处理音频。SMPTE 字段保留给检查器，播放位置仍按音频时钟计算。
+
+裸文件的独立检查、解码、渲染与 MAT 封装工具使用文件绝对字节位置。`ooa` 的 `byte_coordinates=elementary`、[跳转索引](../../include/ooa/truehd_seek.hpp)和宿主 API 从首个 AU 计数。随机读取原文件时由工具加回前缀长度。MKV 和 MP4 轨道以及 C 接口只接收编码音频。
+
 带文件 I/O 的 [FFmpeg 前缀](../../third_party/ffmpeg/README.md)启用本地容器输入。FFmpeg 负责解封装，PCM 和对象信号由 OOA 还原。安装的 `ooa` 通过 [C ABI 1.7](../HOST_API.md#truehd-的-c-接口) 读取同一音轨。解码可用 `read` 或 `full` SDK，渲染需要相应后端。
 
 ```sh
@@ -40,11 +44,15 @@ ooa inspect joined.mkv --stream 1 --segment 1
 | --- | --- |
 | MKV | `A_TRUEHD`，支持单包多 AU，以及 Xiph、固定长度和 EBML lacing。每个 Block 的正负 `DiscardPadding` 按整个块分配一次。`CodecDelay` 与块首裁剪重叠时取交集。检查有时间戳的块首相对编码时钟的偏差，允许一个刻度的量化误差。 |
 | MP4 | `mlpa`，按轨道 ID 关联样本。支持无编辑或 v0/v1 编辑列表。各段时长为正，速率 1×。媒体段起点非负，可以重复同一区间，也可以早于前一段。空编辑（`media_time = -1`）可在开头、中间或末尾，也可连续出现。列表须至少选中一个媒体采样位置。媒体起点使用轨道时基，段时长使用电影时基。 |
-| 本地分片 MP4 | 初始化段含 `moov/mvex`，后接连续的 `moof/mdat`。支持多轨、交错 `trun`、片前或全局 `sidx`、可选 `mfra`。编辑可省略、沿用普通 MP4 的多段编辑条件或采用零起点、零时长、1× 占位项。含空编辑时，列表末项还可以是零时长媒体段，表示从该媒体起点播放到轨道末尾。 |
+| 本地分片 MP4 | 初始化段含 `moov/mvex`，后接连续的 `moof/mdat`。可将初始化段与按顺序排列的本地 DASH 媒体段拼成一个文件，每段允许在 `sidx` 和 `moof` 前带 `styp`。支持多轨、交错 `trun`、片前或全局 `sidx`、可选 `mfra`。编辑可省略、沿用普通 MP4 的多段编辑条件或采用零起点、零时长、1× 占位项。含空编辑时，列表末项还可以是零时长媒体段，表示从该媒体起点播放到轨道末尾。 |
 
-每个分片的 `mfhd` 序号从 1 连续递增。每轨在片内最多一个 `traf`。同轨的多个 `trun` 按物理位置递增，后续 run 提供显式 `data_offset`。所有轨的区间精确覆盖该片的 `mdat`，允许音频和视频交错。选中轨时基为源采样率的倒数，`tfdt` 从 0 连续递增，每个样本为一个标称 40、80 或 160 帧的 AU，PTS 等于 DTS。解码器按最后一个 AU 的有效帧数裁剪。
+工具只读取完整本地文件。DASH 用例覆盖 [ISO BMFF 媒体段](https://www.w3.org/TR/mse-byte-stream-format-isobmff/#media-segments)的分段头、片内索引和数据位置。播放清单解析、联网获取和码率切换由宿主负责。
 
-选中轨的 `sidx` v0/v1 每项直接引用一个 `moof/mdat`，核对字节范围、标称时间与时长。伴随轨的导航偏移只描述自身序列，读取音轨时由共享数据区的实际边界确定分片位置。尾部若有 `mfra`，要求 `mfro` 完整，选中轨每片有一项 v0/v1 `tfra`，校验时钟和 `moof` 位置。三个序号各可占 1–4 字节，定位片内首 run 首样本。`traf` 号接受实际序号和 FFmpeg 在共享片中写入的 1。
+每个分片的 `mfhd` 序号从 1 连续递增。每轨在片内最多一个 `traf`。同轨的多个 `trun` 按物理位置递增，后续 run 提供显式 `data_offset`。所有轨的区间精确覆盖该片的 `mdat`，允许音频和视频交错。选中轨的 `tfdt` 从 0 连续递增，每个样本为一个标称 40、80 或 160 帧的 AU，PTS 等于 DTS。解码器按最后一个 AU 的有效帧数裁剪。
+
+[Dolby 的封装规则 §2.1](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolby-truehd-mlp-bitstreams-within-the-iso-base-media-file-format.pdf#page=6)要求纯音频文件的媒体时钟等于编码采样率。读取器还兼容使用其他轨道时钟的分片。每个 AU 至少占一个刻度，单个时长和从轨首累计的时间与精确值之差均须小于一个刻度。按轨道时钟核对 `tfdt`、`trun`、`sidx` 和 `tfra`，解码和编辑按原始 PCM 帧计数。例如 48 kHz 的 40 帧在 90 kHz 时钟下占 75 个刻度，在 10 kHz 时钟下可按 8、8、9 个刻度循环。余量跨 run 和分片连续累计。
+
+选中轨的 `sidx` v0/v1 使用轨道时基，每项直接引用一个 `moof/mdat`，核对字节范围、标称时间与时长。伴随轨的导航偏移只描述自身序列，读取音轨时由共享数据区的实际边界确定分片位置。尾部若有 `mfra`，要求 `mfro` 完整，选中轨每片有一项 v0/v1 `tfra`，校验时钟和 `moof` 位置。三个序号各可占 1–4 字节，定位片内首 run 首样本。`traf` 号接受实际序号和 FFmpeg 在共享片中写入的 1。
 
 只有媒体段的 MP4 编辑列表按媒体时钟裁剪。每段保留区间为 `[ceil(t × R), ceil((t + d) × R))`，`t`、`d` 是按各自时基换算后的精确秒数，`R` 是音轨采样率。两段在同一 AU 内也能分别截取。编码时钟和滤波器历史贯穿被剪掉的样本，导出和定位使用拼接后的可听帧序号。TrueHD 按取整后的采样序号判断两段是否共用采样，只共用轨道时基上的刻度而没有共同采样时连续播放。DTS 的重叠检查仍使用原始有理时间，早于采样取整。读取到轨道末尾时校验编辑范围，允许时长向上取整产生的小于一个电影刻度的误差。
 
@@ -296,6 +304,8 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 [容器测试](../../tests/truehd_containers.py)和[分片测试](../../tests/truehd_fragmented.py)覆盖轨道选择、时基量化、跨块裁剪、短编辑、连续与分散的空编辑、断片与损坏尾部。[索引测试](../../tests/truehd_seek_container.py)用连续渲染切片及自写信号核对跨静音、重放和编码器短尾的区间，另测时长为 2⁶¹ 帧的静音段两端。[主 CLI 测试](../../tests/truehd_cli.py)经 C 函数表导出 WAVE 和 JSONL，校验双耳时钟和失败时原文件的保留。
 
 [对象渲染](../../tests/truehd_render.py)逐个激励十种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
+
+[分片 MP4 测试](../../tests/truehd_fragmented.py)用 90 kHz、44.1 kHz 和 10 kHz 媒体时钟核对同一组 48 kHz 编码列与扬声器输出，并在区间重放时检查[随机读取](../../tests/truehd_seek_container.py)。可选 `--ffmpeg` 覆盖六档采样率、立体声及 5.1 声道。两条由 FFmpeg 9.1 生成的 DASH 文件各含一个初始化段和四个媒体段。带尾部填充的 9,593 帧立体声解码与编码前整数一致。9,600 帧对象输入的 7.1.4 输出与裸流相同。两条流各取六个乱序区间，合计 3,768 帧与对应连续输出逐字节一致。
 
 [ISF 测试](../../tests/truehd_render_isf.py)按独立列序读取固定系数，验证三种环格式与七个标准目标、ID 4 的 9.1.6 投影、ID 5 的三种扩展布局、16 路床、双低频和混合节目。可选 `--ffmpeg` 对照使用 FFmpeg 编码部分信号块，自写第四呈现和 OAMD，按编码前整数与目标角色验证 7.1.4 和 9.1.6 的输出。这些向量检验 OOA 公开的增益与时序规则，商业编码器的活动 ISF 样本与逐扬声器渲染对照仍需配对素材。
 
