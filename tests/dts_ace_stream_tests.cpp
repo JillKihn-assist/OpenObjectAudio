@@ -137,7 +137,7 @@ void per_bin_boost() {
         auto w = mono_curve((8 - c.quota % 8) % 8);
         w.data.resize((w.count + c.quota) / 8);
         Bits bits(w.data);
-        Stream stream{.effective_bands = 17, .first_refinement = Refinement::per_bin};
+        Stream stream{.effective_bands = 17, .options = {.refinement = Refinement::per_bin}};
         decode_stream(bits, stream, nullptr);
         CHECK(stream.refinement[0] == c.width && stream.alloc[0] == static_cast<int>(c.quota) - c.width);
         CHECK(stream.unallocated == 0);
@@ -176,7 +176,7 @@ void single_side() {
         extended.put(16, 0xaaaa);
         extended.put(12, 0b000000100000);
         bits = Bits(extended.data);
-        Stream tail{.channels = 2, .effective_bands = 17, .first_refinement = Refinement::per_bin_tail};
+        Stream tail{.channels = 2, .effective_bands = 17, .options = {.refinement = Refinement::per_bin_tail}};
         decode_stream(bits, tail, nullptr);
         CHECK(bits.used() == 80 && tail.spectra == s.spectra && tail.unallocated == 0);
         for (unsigned b = 1; b < 17; ++b) {

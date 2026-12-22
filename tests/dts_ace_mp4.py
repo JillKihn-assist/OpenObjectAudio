@@ -278,10 +278,27 @@ class AceMovies(unittest.TestCase):
         self.assertEqual([i for i, row in enumerate(rows) if row['sync']], [0, 93, 187])
         samples = tuple(data[r['offset']:r['offset'] + r['bytes']] for r in rows)
         source = track(samples, 0x0180a03f)
+        _, decoded = ace.decode(tool, data, prediction='unary21', refinement='per-bin-tail',
+                                partition='centered', masking='envelope')
+        if sys.byteorder == 'big':
+            decoded.byteswap()
         for fragmented in (False, True):
             movie, positions = mp4(pcm_track(), source, fragmented=fragmented, fragment_size=187)
             self.movie.write_bytes(movie)
             self.check_track(source, 1, positions[1], 93)
+            options = ('--ace-masking', 'envelope', '--ace-prediction', 'unary21',
+                       '--ace-refinement', 'per-bin-tail', '--ace-partition', 'centered')
+            self.invoke('decode', 1, *options)
+            self.assertTrue(self.audio.read_bytes() == decoded.tobytes())
+            self.audio.unlink()
+
+            # Rebuild the history from the preceding sync AU. AU 166
+            # requires the unsplit quotas established in AU 164.
+            suffix = track(samples[93:], 0x0180a03f)
+            self.movie.write_bytes(mp4(suffix, fragmented=fragmented, fragment_size=187-93)[0])
+            self.invoke('decode', 0, *options, '--preroll', str(166-93))
+            self.assertTrue(self.audio.read_bytes() == decoded[166 * 10 * ace.N:].tobytes())
+            self.audio.unlink()
 
         # Rebuild the final sync group on its own. The model-4 allocation
         # starts from zero, independently of the preceding masking estimates.

@@ -191,7 +191,7 @@ void centered_order() {
     // mode and precision select the order before any time reshaping.
     const std::uint8_t zero[6]{};
     Stream s;
-    s.partition = Partition::centered;
+    s.options.partition = Partition::centered;
     for (bool high : {false, true}) {
         for (bool short_frame : {false, true}) {
             s.highres = high;
@@ -242,7 +242,7 @@ void budgets(Partition mode) {
     // Exercise the hard bit limit at every split depth, on both band maps.
     Stream stream;
     stream.shf = true;
-    stream.partition = mode;
+    stream.options.partition = mode;
     std::array<float, 208> out;
     std::array<std::uint8_t, 128> bytes;
     for (auto rate : {44100u, 48000u}) {

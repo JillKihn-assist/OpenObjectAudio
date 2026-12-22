@@ -142,7 +142,7 @@ void mid_side() {
     // Both experiments keep the outer M/S index in direct order.
     for (const auto mode : {Partition::component, Partition::centered}) {
         auto component = stereo(3);
-        component.partition = mode;
+        component.options.partition = mode;
         component.alloc[0] = 24;
         CHECK(decode(component, "011" "0000000000" "11111111" "000") == 3);
         CHECK(component.spectra == tilted.spectra);

@@ -31,7 +31,8 @@ void read_quotas(Stream& s, std::string_view code, const Stream* prev, unsigned 
 
 Stream decode(std::string_view code, unsigned channels = 1, const Stream* prev = nullptr,
               unsigned bytes = 10, Prediction prediction = Prediction::uniform11) {
-    Stream s{.channels = channels, .effective_bands = 17, .prediction = prediction, .active = channels};
+    Stream s{.channels = channels, .effective_bands = 17, .options = {.prediction = prediction},
+             .active = channels};
     for (unsigned b = 0; b < s.effective_bands; ++b)
         s.lognorm[0][b] = tables::bands(s.rate).log_size[b] / 2;
     ++s.lognorm[0][1]; // The second band has twice its neighbours' RMS.
@@ -92,6 +93,42 @@ void masking() {
     // Model 3: 11 zero residuals, k=0. The peak raises the estimated
     // description cost from 11 to 14 bits, giving the curve 218 bits.
     CHECK((quotas("0110 101 1 1 11111111111", 10) == Bands<int>{16,16,15,14,14,13,25,24,23,22,36}));
+}
+
+void envelope_masking() {
+    // The first 17 bands at 44.1 kHz span 8, 16, 32 or 48 bins. The
+    // exact rational weights give 2.5 and 8.4375 extra bits on
+    // the first two rises. Bands 3 and 4 both fall below unit RMS.
+    // The floored increments total 99 bits. Of the 1,032 payload bits,
+    // the remaining 933 give a maximum Q10 intercept of 3,529.
+    Stream mono{.rate = 44100, .effective_bands = 17};
+    mono.options.masking = Masking::envelope;
+    mono.lognorm[0] = {3.25, 3.75, 5.125, 0.25, 1, 4, 6, 7.25, 1.5, 5.25, 7, 4, 6.75, 8, 4, 7.5, 9};
+    read_quotas(mono, "0000 00 1 1", nullptr, 130);
+    CHECK((mono.alloc == Bands<int>{27,28,34,25,25,31,62,59,44,52,56,82,90,83,111,116,107}));
+
+    // Model 3 estimates 34 description bits for the same envelope.
+    // Seventeen zero deltas retain the reference curve (intercept 3,433).
+    read_quotas(mono, "0000 101 1 1 11111111111111111", nullptr, 130);
+    CHECK((mono.alloc == Bands<int>{26,28,33,24,24,30,60,57,43,51,54,79,87,80,107,112,103}));
+
+    // On bands 2 and 3 the quieter right channel exceeds its envelope by more.
+    // Per-channel envelopes give maxima 0,22,27,29,27. Scaling by 66/105
+    // and removing the model-2 step leaves 0,7,10,12,10 (intercept 1,927).
+    Stream pair{.channels = 2, .effective_bands = 17, .active = 2};
+    pair.options.masking = Masking::envelope;
+    pair.lognorm[0] = {5.5, 7.75, 6, 8.25, 9.75};
+    pair.lognorm[1] = {1, 1, 4.25, 5.5, 4.5};
+    read_quotas(pair, "1100 0000 11 100 1 0000", nullptr, 24);
+    CHECK((pair.alloc == Bands<int>{30,35,37,38,34}));
+
+    // A right-only signal still has 16 stream bins per band. The 87.5-bit
+    // rise is capped at 76 before scaling 0,76,47,0,45 to the 70-bit limit.
+    Stream right{.channels = 2, .effective_bands = 17, .coding_mode = 3, .first = 1, .active = 1};
+    right.options.masking = Masking::envelope;
+    right.lognorm[1] = {1, 10.25, 9.5, 3, 9.75};
+    read_quotas(right, "1100 0000 00 1 1", nullptr, 25);
+    CHECK((right.alloc == Bands<int>{27,56,43,23,39}));
 }
 
 void differential() {
@@ -158,6 +195,7 @@ void stereo() {
 int main() {
     curves();
     masking();
+    envelope_masking();
     prediction();
     differential();
     model_switches();

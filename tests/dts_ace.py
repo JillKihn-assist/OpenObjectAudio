@@ -265,12 +265,14 @@ def inspect(tool, data, *, reject=False, source_order=None):
 
 
 def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=None, partition=None,
-           source_order=None, lts=None):
+           source_order=None, lts=None, masking=None):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         target = Path(folder) / 'out.f32le'
         source.write_bytes(data)
         command = [tool, 'decode', 'dts-ace', source, target]
+        if masking:
+            command.extend(['--ace-masking', masking])
         if prediction:
             command.extend(['--ace-prediction', prediction])
         if lts:
@@ -304,9 +306,9 @@ def compare(actual, values, channel):
         raise AssertionError(f'channel {channel} peak absolute error {error}')
 
 
-def check_preroll(tool, data, pcm, channels, cuts, prediction=None, refinement=None, partition=None):
+def check_preroll(tool, data, pcm, channels, cuts, **options):
     for cut in cuts:
-        info, tail = decode(tool, data, preroll=cut, prediction=prediction, refinement=refinement, partition=partition)
+        info, tail = decode(tool, data, preroll=cut, **options)
         if (info['preroll_units'] != cut or info['frames'] * channels != len(tail) or
                 tail.tobytes() != pcm[cut * N * channels:].tobytes()):
             raise AssertionError(f'preroll lost synthesis state at AU {cut}')
@@ -600,6 +602,26 @@ def check_masking(tool):
               7.8046875, 7.5625, 7.423828125, 7.396484375)
     parts = [reference([(line, (1 if line else -1) * 2**level)]) for line, level in zip(lines, levels)]
     compare(pcm, list(map(sum, zip(*parts))), '44.1 kHz model 3')
+
+
+def check_envelope(tool):
+    # Model 0. Primary residuals 0,+2,+2 followed by zeros. The rising
+    # bands both receive extra bits. Thirty-nine bits remain for three
+    # bands, including two first refinements and one sign per rank-zero
+    # shape. The last spectral pulse is negative.
+    prefix = '10001' + '001' + '101' + '0001' + '1' * 14 + '000' + '11100' + '0011'
+    levels = (8.85546875 - .25, 10.7666015625 - .375, 12.298828125 - .375)
+    lines = [reference([(i, sign * 2**level)]) for i, sign, level in zip((0, 8, 16), (1, 1, -1), levels)]
+    expected = list(map(sum, zip(*lines)))
+    # 48 kHz quotas 11,13,15 use 9+10+11 shape bits. At 44.1 kHz
+    # quotas 11,14,14 use 9+11+11. Late refinements all have index 0.
+    for rate, sign_bit in ((48000, 31), (44100, 32)):
+        data = frame(pack(prefix + '0' * sign_bit + '1' + '0' * (38 - sign_bit)), False, rate=rate)
+        report, pcm = decode(tool, data, masking='envelope')
+        compare(pcm, expected, f'{rate} Hz rising envelope')
+        default = decode(tool, data)
+        if default != decode(tool, data, masking='peak') or default[1] == pcm or report['masking'] != 'envelope':
+            raise AssertionError('unexpected ACE masking selection')
 
 
 def check_surround(tool):
@@ -947,6 +969,47 @@ def read_androidx(path):
     return data
 
 
+def androidx_lanes(units, rows):
+    lanes = [[] for _ in rows[0]['streams']]
+    for unit, row in zip(units, rows):
+        # Keep each entire full-band payload, including its spare bits.
+        # Replace the outer framing only. This sample uses 21 effective
+        # bands, 48 kHz and de-emphasis on all five full-band streams.
+        offset = len(unit) - row['padding_bytes'] - sum(s['bytes'] for s in row['streams'])
+        for lane, stream in zip(lanes, row['streams']):
+            size = stream['bytes']
+            stereo = stream['channels'] == 2
+            header = '1011000' + ('10' if stereo else '0') + '10' if row['sync'] else '0000'
+            layout = bytes([1, 0, 8 if stereo else 0]) if row['sync'] else b''
+            audio = pack(header + payload_size(size)) + unit[offset:offset + size]
+            lane.append(wrap(audio, layout))
+            offset += size
+    return lanes
+
+
+def check_envelope_history(tool, data, reports, options):
+    # Start all lanes at the same sync point. Subtract prefix counts to
+    # isolate the 20 model-4 updates rooted in AU 164.
+    rows = reports[93:185]
+    units = [data[r['offset']:r['offset'] + r['bytes']] for r in rows]
+    lanes = androidx_lanes(units, rows)
+    counts = []
+    for end in (165 - 93, len(rows)):
+        full, pcm = decode(tool, b''.join(units[:end]), **options)
+        parts = [decode(tool, b''.join(lane[:end]), **options) for lane in lanes]
+        # Lane zero keeps the same noise seed. Other lanes change index.
+        if pcm[1::10] != parts[0][1]:
+            raise AssertionError('isolated ACE mono history differs from the mix')
+        counts.append([info['over_budget_streams'] for info, _ in parts])
+        if (sum(counts[-1]) != full['over_budget_streams'] or
+                max(info['max_deficit_bits'] for info, _ in parts) != full['max_deficit_bits']):
+            raise AssertionError('isolated ACE budget diagnostics differ from the mix')
+    deficits = [after - before for before, after in zip(*counts)]
+    if deficits[0]:
+        raise AssertionError(f'unexpected mono deficit after AU 164: {deficits}')
+    print('AU 165..184 negative initial balances by coded stream:', deficits)
+
+
 def check_androidx_refinement(tool, data, reports):
     def difference(pcm, ch):
         left, right = pcm[ch::10], pcm[ch + 1::10]
@@ -1014,6 +1077,23 @@ def check_androidx(tool, path):
         raise AssertionError('prediction must only affect the full-range signals')
     check_preroll(tool, data, trial, 10, [139, 165], prediction='unary21')
     check_androidx_refinement(tool, data, reports)
+
+    # Cover the former differential failure and both sync boundaries.
+    # LFE uses its own bitstream and must remain bit-exact.
+    for refinement in ('per-bin', 'per-bin-tail'):
+        for partition in ('joint', 'component', 'centered'):
+            options = dict(prediction='unary21', refinement=refinement, partition=partition, masking='envelope')
+            result, whole = decode(tool, data, **options)
+            if (result['access_units'] != len(reports) or result['allocation_models'] != alt['allocation_models']
+                    or result['nonzero_spare_streams'] or len(whole) != len(pcm) or whole[::10] != pcm[::10]
+                    or not all(map(math.isfinite, whole)) or not all(any(whole[i::10]) for i in range(10))):
+                raise AssertionError(result)
+            if partition == 'centered':
+                check_preroll(tool, data, whole, 10, [93, 164, 166, 187, 233], **options)
+                if refinement == 'per-bin-tail':
+                    check_envelope_history(tool, data, reports, options)
+            print(f"envelope {refinement} {partition}: {result['over_budget_streams']} negative balances, "
+                  f"maximum deficit {result['max_deficit_bits']} bits")
     for report in (info, alt):
         print(report['allocation_prediction'], report['nonzero_spare_streams'], 'nonzero tails,',
               report['over_budget_streams'], 'negative initial balances')
@@ -1034,6 +1114,7 @@ if __name__ == '__main__':
     check_partition(args.tool)
     check_empty_partition(args.tool)
     check_masking(args.tool)
+    check_envelope(args.tool)
     check_surround(args.tool)
     check_rem(args.tool)
     check_split_pair(args.tool)

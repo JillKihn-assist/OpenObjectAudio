@@ -19,7 +19,7 @@ void read_lts(Bits& bits, Stream& s, const Stream* previous) {
     if (s.predictive && previous->lag) {
         const auto delta = negative_rice(bits.limited(1020, 4, 127));
         s.lag = static_cast<unsigned>(modular(static_cast<int>(previous->lag) + delta, 3, 1022));
-        const bool reuse = bits.flag() == (s.lts_flag == LtsFlag::reuse);
+        const bool reuse = bits.flag() == (s.options.lts_flag == LtsFlag::reuse);
         if (reuse) {
             s.coefficients = previous->coefficients;
             return;
@@ -98,7 +98,7 @@ void first_budget(Stream& s) {
             // Table 9-71 applies the multiplier twice. The experimental
             // variants instead add the Table 10-11 value per spectral bin.
             const int multiplier = estimate < 2 * bins ? 2 : 1;
-            estimate += boost * multiplier * (s.first_refinement == Refinement::per_band ? multiplier : bins);
+            estimate += boost * multiplier * (s.options.refinement == Refinement::per_band ? multiplier : bins);
         }
         const int rounded = static_cast<int>((estimate + bins / 2) / bins);
         s.refinement[band] = std::clamp(rounded, 0, std::min(refinement_limit, quota / channels));

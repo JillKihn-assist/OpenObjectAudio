@@ -10,15 +10,22 @@ using Plane = std::array<float, 1024>;
 template<class T> using Bands = std::array<T,22>;
 enum class Prediction { uniform11, unary21 };
 enum class LtsFlag { reuse, change };
+enum class Masking { peak, envelope };
 enum class Refinement { per_band, per_bin, per_bin_tail };
 enum class Partition { joint, component, centered };
+
+struct DecodeOptions {
+    Prediction prediction{Prediction::uniform11};
+    Refinement refinement{Refinement::per_band};
+    Partition partition{Partition::joint};
+    LtsFlag lts_flag{LtsFlag::reuse};
+    Masking masking{Masking::peak};
+};
+
 struct Stream {
     unsigned rate{48000}, channels{1}, effective_bands{22};
     bool predictive{}, deemphasis{};
-    Prediction prediction{Prediction::uniform11};
-    Refinement first_refinement{Refinement::per_band};
-    Partition partition{Partition::joint};
-    LtsFlag lts_flag{LtsFlag::reuse};
+    DecodeOptions options{};
     unsigned coding_mode{}, first{}, active{1}, coded_bands{};
     bool short_frame{}, highres{}, shf{}, thf{};
     unsigned lag{}, conditioning{};
@@ -31,7 +38,7 @@ struct Stream {
     std::array<Plane,2> spectra{};
     std::uint32_t seed{0x92D68CA2u};
     Partition direct_partition() const noexcept {
-        return partition == Partition::centered ? Partition::component : partition;
+        return options.partition == Partition::centered ? Partition::component : options.partition;
     }
     float random() noexcept {
         seed ^= seed << 13;

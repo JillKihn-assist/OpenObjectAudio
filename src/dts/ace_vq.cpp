@@ -40,7 +40,7 @@ struct Codebook {
 constexpr unsigned low_bits[]{10, 17, 23, 29, 35};
 
 unsigned split_limit(const Stream& stream, unsigned n) {
-    if (!stream.highres && n <= 6 && stream.partition != Partition::joint)
+    if (!stream.highres && n <= 6 && stream.options.partition != Partition::joint)
         return low_bits[n - 2];
     return tables::max_bits[n - 2];
 }
@@ -134,7 +134,7 @@ bool decode(Bits& bits, Stream& stream, unsigned budget, unsigned remaining, uns
     budget = std::min(budget, remaining);
     if (n >= 4 && depth <= 3u + stream.highres && budget > split_limit(stream, n)) {
         const auto start = bits.used();
-        const auto mode = stream.short_frame || stream.highres ? stream.direct_partition() : stream.partition;
+        const auto mode = stream.short_frame || stream.highres ? stream.direct_partition() : stream.options.partition;
         auto [first, second, left, right, final] = partition(bits, budget, n, log_size, mode);
         remaining -= bits.used() - start;
         auto a = out.first((n + 1) / 2);

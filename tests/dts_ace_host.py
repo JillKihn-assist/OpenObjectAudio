@@ -93,20 +93,7 @@ def check_hints(library, units, pcm):
 
 def trace_predictions(decoder, units, rows):
     """Attribute each AndroidX model-4 budget to the start of its prediction chain."""
-    lanes = [[] for _ in rows[0]['streams']]
-    for unit, row in zip(units, rows):
-        # Keep each entire full-band payload, including its spare bits.
-        # Replace the outer framing only. This sample uses 21 effective
-        # bands, 48 kHz and de-emphasis on all five full-band streams.
-        offset = len(unit) - row['padding_bytes'] - sum(s['bytes'] for s in row['streams'])
-        for lane, stream in zip(lanes, row['streams']):
-            size = stream['bytes']
-            stereo = stream['channels'] == 2
-            header = '1011000' + ('10' if stereo else '0') + '10' if row['sync'] else '0000'
-            layout = bytes([1, 0, 8 if stereo else 0]) if row['sync'] else b''
-            audio = ace.pack(header + ace.payload_size(size)) + unit[offset:offset + size]
-            lane.append(ace.wrap(audio, layout))
-            offset += size
+    lanes = ace.androidx_lanes(units, rows)
 
     def read(stream, mode):
         with decoder.dts_reader(presentation='native_ace_v1', input_mode='access_unit', ace_prediction=mode) as reader:

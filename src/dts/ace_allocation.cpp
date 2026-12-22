@@ -45,10 +45,9 @@ int ceil_steps(int amount, int quantum) {
     return (amount + quantum - 1) / quantum;
 }
 
-// Table 9-63 leaves the masking estimator undefined. OOA's experimental
-// rule measures local peaks of log RMS per spectral line relative to
-// the stronger adjacent band. A flat spectrum gives no extra allocation.
-Bands<int> peak_adjustments(const Stream& s, int capacity) {
+// Table 9-63 specifies the conversion and cap. The unmasked level
+// estimator is an OOA choice made once for the entire stream.
+Bands<int> estimated_adjustments(const Stream& s, int capacity) {
     const auto& config = tables::bands(s.rate);
     // Use the actual MDCT width at the Q4 precision of log_band_size.
     // Table 10-5 lists inconsistent logarithms for 16-bin bands.
@@ -58,10 +57,22 @@ Bands<int> peak_adjustments(const Stream& s, int capacity) {
     Bands<int> extra{};
     for (unsigned c = s.first; c < s.first + s.active; ++c) {
         const auto rms = [&](unsigned b) { return s.lognorm[c][b] - half_log_size[b]; };
+        double envelope = std::max(0., rms(0));
         for (unsigned b = 0; b < s.effective_bands; ++b) {
-            const double neighbour = b == 0 ? rms(1) : b + 1 == s.effective_bands ? rms(b - 1)
-                                                          : std::max(rms(b - 1), rms(b + 1));
-            const double excess = std::max(0., rms(b) - neighbour);
+            double reference;
+            if (s.options.masking == Masking::envelope) {
+                // Trace the rising flank from low to high frequencies.
+                // One update per eight MDCT lines keeps the smoothing
+                // distance constant across changes of band width.
+                const auto level = std::max(0., rms(b));
+                for (unsigned i = 0; i < config.size[b]; i += 8)
+                    envelope = std::fma(.625, envelope, .375 * level);
+                reference = envelope;
+            } else {
+                reference = b == 0 ? rms(1) : b + 1 == s.effective_bands ? rms(b - 1)
+                                                                         : std::max(rms(b - 1), rms(b + 1));
+            }
+            const double excess = std::max(0., rms(b) - reference);
             const double boost = excess * s.channels * config.size[b];
             extra[b] = std::max(extra[b], static_cast<int>(std::min<double>(s.alloc_max[b], boost)));
         }
@@ -94,7 +105,7 @@ Bands<int> curve(const Stream& s, int budget, const Bands<int>& extra) {
     const auto& config = tables::bands(s.rate);
     const int slope = 82 + 8 * static_cast<int>(s.parameter);
     const int guaranteed = static_cast<int>(s.active);
-    if (s.first_refinement == Refinement::per_bin_tail)
+    if (s.options.refinement == Refinement::per_bin_tail)
         budget -= guaranteed * static_cast<int>(s.effective_bands - s.coded_bands);
     Bands<int> result{};
     const auto cost = [&](int intercept) {
@@ -177,7 +188,7 @@ void read_allocation(Bits& input, Stream& s, const Stream* previous) {
         // prediction uses the full slope range of Table 9-62 and a
         // truncated unary delta. Both share the same sync syntax.
         if (!s.predictive) s.parameter = input.unary(11);
-        else if (s.prediction == Prediction::unary21)
+        else if (s.options.prediction == Prediction::unary21)
             s.parameter = center_map(21, previous->parameter, input.unary(21));
         else s.parameter = center_map(11, previous->parameter, input.uniform(11));
     }
@@ -198,7 +209,7 @@ void read_allocation(Bits& input, Stream& s, const Stream* previous) {
         foundation(input, s, basic);
     } else {
         Bands<int> extra{};
-        if (s.model != 1) extra = peak_adjustments(s, static_cast<int>(input.left() + input.used()));
+        if (s.model != 1) extra = estimated_adjustments(s, static_cast<int>(input.left() + input.used()));
         if (s.model == 3) {
             int estimate = static_cast<int>(s.coded_bands);
             for (unsigned b = 0; b < s.coded_bands; ++b) {
@@ -215,7 +226,7 @@ void read_allocation(Bits& input, Stream& s, const Stream* previous) {
     // Tables 9-62 and 9-68 assign only coded bands. This experiment
     // extends the minimum to every effective band as described in Table 9-38.
     // Table 9-70 spends the uncoded suffix entirely on refinement.
-    if (s.first_refinement == Refinement::per_bin_tail)
+    if (s.options.refinement == Refinement::per_bin_tail)
         std::fill(s.alloc.begin() + s.coded_bands, s.alloc.begin() + s.effective_bands, static_cast<int>(s.active));
 }
 } // namespace ooa::dts::ace

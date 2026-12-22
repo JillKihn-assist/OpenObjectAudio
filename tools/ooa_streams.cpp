@@ -1991,10 +1991,9 @@ void inspect_ace(Input& input, std::optional<std::string_view> source) try {
 }
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll,
-                dts::ace::Prediction prediction, dts::ace::LtsFlag lts, dts::ace::Refinement refinement,
-                dts::ace::Partition partition, std::optional<std::string_view> source, std::ostream& summary) try {
+                dts::ace::DecodeOptions options, std::optional<std::string_view> source, std::ostream& summary) try {
     DtsUhdProbe probe;
-    dts::ace::Decoder decoder(prediction, refinement, partition, lts);
+    dts::ace::Decoder decoder(options);
     const auto roles = source ? ace_source_order(*source) : std::vector<SpeakerRole>{};
     dts::ace::AllocationStats stats;
     dts::ace::Format format;
@@ -2033,10 +2032,11 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     const auto& models = stats.models;
     summary << R"(,"allocation_prediction":")"
-            << (prediction == dts::ace::Prediction::unary21 ? "unary21" : "uniform11")
-            << R"(","lts_flag":")" << (lts == dts::ace::LtsFlag::change ? "change" : "reuse")
-            << R"(","first_refinement":")" << ace_refinements[static_cast<unsigned>(refinement)]
-            << R"(","vector_partition":")" << ace_partitions[static_cast<unsigned>(partition)]
+            << (options.prediction == dts::ace::Prediction::unary21 ? "unary21" : "uniform11")
+            << R"(","lts_flag":")" << (options.lts_flag == dts::ace::LtsFlag::change ? "change" : "reuse")
+            << R"(","first_refinement":")" << ace_refinements[static_cast<unsigned>(options.refinement)]
+            << R"(","vector_partition":")" << ace_partitions[static_cast<unsigned>(options.partition)]
+            << R"(","masking":")" << (options.masking == dts::ace::Masking::envelope ? "envelope" : "peak")
             << R"(","allocation_models":[)";
     for (std::size_t i = 0; i < models.size(); ++i)
         summary << (i ? "," : "") << models[i];
@@ -2295,6 +2295,7 @@ constexpr const char* usage =
     "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
+    "Use --ace-masking peak (default) or envelope (experimental) for allocation models 0, 2 and 3.\n"
     "Use --ace-lts-flag reuse (default) or change (Table 9-41) for long-term prediction.\n"
     "Use --ace-partition joint (default), component or centered (experimental) for vector splits.\n"
     "Use --ace-source-order NAME,NAME,... with inspect or decode. Use _ for unknown slots.\n"
@@ -2361,6 +2362,7 @@ int main(int argc, char** argv) {
     const bool ace = format == "dts-ace";
     std::optional<dts::ace::Prediction> prediction;
     std::optional<dts::ace::LtsFlag> lts;
+    std::optional<dts::ace::Masking> masking;
     std::optional<dts::ace::Refinement> refinement;
     std::optional<dts::ace::Partition> partition;
     std::optional<std::string_view> ace_source;
@@ -2404,7 +2406,7 @@ int main(int argc, char** argv) {
         return arg == "--timeline" || arg == "--downmix-id" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
-               arg == "--ace-lts-flag" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
+               arg == "--ace-lts-flag" || arg == "--ace-masking" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
                arg == "--carrier-channels" || arg == "--uhd-payload" || arg == "--resync" || arg == "--clock";
@@ -2525,6 +2527,16 @@ int main(int argc, char** argv) {
             else if (value == "unary21") prediction = dts::ace::Prediction::unary21;
             else {
                 std::cerr << "expected uniform11 or unary21 for ACE prediction\n";
+                return 2;
+            }
+            continue;
+        }
+        if (decoding && ace && !masking && std::string_view(argv[i]) == "--ace-masking") {
+            const std::string_view value = argv[i + 1];
+            if (value == "peak") masking = dts::ace::Masking::peak;
+            else if (value == "envelope") masking = dts::ace::Masking::envelope;
+            else {
+                std::cerr << "expected peak or envelope for ACE masking\n";
                 return 2;
             }
             continue;
@@ -2660,10 +2672,15 @@ int main(int argc, char** argv) {
             if (extracting) earcons(input, output, summary);
             else if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd, presentation);
 #ifdef OOA_HAVE_DTS_ACE
-            else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
-                                     lts.value_or(dts::ace::LtsFlag::reuse),
-                                     refinement.value_or(dts::ace::Refinement::per_band),
-                                     partition.value_or(dts::ace::Partition::joint), ace_source, summary);
+            else if (ace) {
+                dts::ace::DecodeOptions options;
+                if (prediction) options.prediction = *prediction;
+                if (lts) options.lts_flag = *lts;
+                if (refinement) options.refinement = *refinement;
+                if (partition) options.partition = *partition;
+                if (masking) options.masking = *masking;
+                decode_ace(input, output, preroll, options, ace_source, summary);
+            }
 #endif
 #ifdef OOA_HAVE_DCA
             else if (dca) {
