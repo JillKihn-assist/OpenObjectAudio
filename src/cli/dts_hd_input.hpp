@@ -13,6 +13,8 @@ namespace cli {
 enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma, fixed_heights, mix, pending_xll,
                        pending_core, directory };
 
+struct DtsXllStart;
+
 // Timing comes from the coded AU, independently of the requested reader.
 // A multi-asset directory uses ExSS ticks until a presentation is selected.
 // Zero rate and frames indicate inherited ExSS static fields.
@@ -34,6 +36,9 @@ struct DtsHdUnit {
                (selected == DtsHdKind::core || selected == DtsHdKind::dual_mono);
     }
     bool needs_mix_preroll(const std::filesystem::path &path, std::optional<unsigned> stream) const;
+    void resolve_core(const std::filesystem::path &path, std::optional<unsigned> stream,
+                      std::optional<unsigned> presentation, DtsHdKind selected);
+    bool needs_xll_preroll(DtsHdKind selected, const DtsXllStart *start = nullptr) const;
     unsigned samples_at(unsigned rate, unsigned nominal) const;
     unsigned output_rate(DtsHdKind selected) const {
         if (selected == DtsHdKind::x96 && construction == 16) return 2 * core_rate;
@@ -70,14 +75,7 @@ class DtsHdInput {
                std::optional<unsigned> presentation = {}, std::optional<DtsHdKind> selected = {});
     unsigned sample_rate() const { return input_.sample_rate(); }
     bool needs_xll_preroll(DtsHdKind selected, const DtsXllStart *start = nullptr) const {
-        if (selected == DtsHdKind::mix) return mix_preroll_;
-        if (!pending_xll_) return false;
-        // A Core period can change before the XLL is due. A change of
-        // element set or layout is possible only at a delivery boundary.
-        const bool grouped = start ? start->inside_core : embedded_core_;
-        if (selected == DtsHdKind::objects) return grouped;
-        if (selected == DtsHdKind::ma) return rate_change_ || (grouped && incompatible_core_);
-        return selected == DtsHdKind::fixed_heights;
+        return initial_.needs_xll_preroll(selected, start);
     }
     std::span<const uint8_t> next();
     const TimedAudioInput &container() const { return input_; }
@@ -109,7 +107,7 @@ class DtsHdInput {
         unsigned frames;
         std::vector<Window> windows;
     };
-    bool pending_xll_{}, embedded_core_{}, rate_change_{}, incompatible_core_{}, mix_preroll_{};
+    DtsHdUnit initial_{};
     unsigned frames_{};
     std::deque<Interval> intervals_;
     std::deque<Pending> pending_;

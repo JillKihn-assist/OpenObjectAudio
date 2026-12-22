@@ -2,6 +2,7 @@
 #include "framer.hpp"
 
 #include "hd_layout.hpp"
+#include "hd_file.hpp"
 
 #include <algorithm>
 
@@ -59,9 +60,25 @@ Framer::Result Framer::finish() noexcept {
     return advance({}, true, inspect_programmes);
 }
 
-Framer::Result Framer::read_exss_chain(std::span<const std::uint8_t> bytes, const ExssSelection* programme) {
+Framer::Result Framer::read_exss_chain(std::span<const std::uint8_t> bytes, const ExssSelection* programme,
+                                       const HdFile* file) {
     return advance(bytes, bytes.empty(), [&](std::span<const std::uint8_t> prefix, bool end) {
-        return programme ? programme->probe(prefix, end) : inspect_exss_chain(prefix, end, statics_);
+        // Lookahead may already hold the alignment bytes before EOF.
+        if (file && offset_ + prefix.size() + 3 >= file->size) {
+            // A Core may be aligned relative to its own start but leave
+            // 1–3 bytes at the end of STRMDATA after earlier packed AUs.
+            if (offset_ + prefix.size() < file->size && !end)
+                return DtsAccessUnitResult{DtsProbeStatus::need_more, 0,
+                                           static_cast<std::size_t>(file->size - offset_)};
+            prefix = hd_file_payload(prefix);
+            buffer_.resize(prefix.size());
+            end = true;
+        }
+        auto unit = programme ? programme->probe(prefix, end) : inspect_exss_chain(prefix, end, statics_);
+        if (file && unit.status == DtsProbeStatus::frame_ready)
+            if (const auto error = hd_file_unit_error(*file, unit); !error.empty())
+                return DtsAccessUnitResult{DtsProbeStatus::error, 0, 0, 0, error};
+        return unit;
     });
 }
 

@@ -77,7 +77,11 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
                    const std::filesystem::path &wave, std::ostream &report,
                    std::optional<unsigned> mix_lookahead = {}, const ooa::mp4::PcmTimeline *movie = nullptr) {
     source.clear();
-    if (!track && !hd) windows.push_back({0, static_cast<int64_t>(index.frames())});
+    if (options.hd_file) {
+        auto cut = hd_file_window(*options.hd_file, index.sample_rate());
+        const auto start = options.xll_start.samples;
+        windows.push_back({std::max(cut.begin, start) - start, cut.end - start});
+    } else if (!track && !hd) windows.push_back({0, static_cast<int64_t>(index.frames())});
     std::vector<Edit> edits;
     uint64_t length = 0;
     const auto media = [&](uint64_t at, Window w) {
@@ -206,6 +210,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     std::optional<unsigned> mix_lookahead;
     const auto delivered = [&](const ooa_frame_info &frame, const ooa_dts_info &dts) {
         if (!mix_lookahead) mix_lookahead = dts_mix_lookahead(api, dts);
+        if (options.hd_file) check_hd_file_frame(*options.hd_file, frame, dts_group_aus(api, dts));
         if (!hd) return;
         hd->deliver(frame, dts_group_aus(api, dts));
         for (auto slice : hd->windows()) {
@@ -235,7 +240,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
             index->append(hd->source_offset(), unit, discard_pcm, delivered);
         }
     } else {
-        DtsRawInput raw(source);
+        DtsRawInput raw(source, options.hd_file);
         for (;;) {
             const auto packet = raw.next();
             if (packet.unit.empty()) break;
@@ -248,7 +253,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
             if (leading) {
                 index->preroll(packet.byte_offset, packet.unit);
                 --leading;
-            } else if (options.hd->kind == DtsHdKind::mix && !mix_lookahead)
+            } else if (options.hd_file || (options.hd->kind == DtsHdKind::mix && !mix_lookahead))
                 index->append(packet.byte_offset, packet.unit, discard_pcm, delivered);
             else index->append(packet.byte_offset, packet.unit);
         }

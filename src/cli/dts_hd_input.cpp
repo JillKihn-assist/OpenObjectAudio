@@ -268,12 +268,12 @@ DtsCoreFormat first_core_format(const std::filesystem::path &path, std::optional
     std::optional<InputFile> probe;
     Packet packet;
     std::ifstream file;
-    DtsRawInput raw(file);
     if (!stream) file.open(path, std::ios::binary);
     if (stream || TimedAudioInput::recognizes(file)) {
         probe.emplace(path, stream, PacketCodec{"DTS-HD", dts, nullptr, true});
         packet = make_packet();
     }
+    DtsRawInput raw(file, probe ? std::nullopt : ooa::dts::read_hd_file(file));
     std::span<const uint8_t> bytes;
     ooa::dts::CoreSpan span;
     ooa::dts::ExssSelection selection{presentation};
@@ -316,14 +316,34 @@ bool DtsHdUnit::needs_mix_preroll(const std::filesystem::path &path, std::option
     return false;
 }
 
+void DtsHdUnit::resolve_core(const std::filesystem::path &path, std::optional<unsigned> stream,
+                             std::optional<unsigned> presentation, DtsHdKind selected) {
+    mix_preroll = needs_mix_preroll(path, stream);
+    if (needs_core_clock(selected) || (kind == DtsHdKind::pending_xll && split_core)) {
+        const auto core = first_core_format(path, stream, presentation);
+        core_rate = core.rate;
+        incompatible_core = core.xll_preroll;
+    }
+}
+
+bool DtsHdUnit::needs_xll_preroll(DtsHdKind selected, const DtsXllStart *start) const {
+    if (selected == DtsHdKind::mix) return mix_preroll;
+    if (kind != DtsHdKind::pending_xll) return false;
+    // A change of element set or layout must occur at a delivery boundary.
+    const bool grouped = start ? start->inside_core : construction == 21;
+    if (selected == DtsHdKind::objects) return grouped;
+    if (selected == DtsHdKind::ma) return rate != core_rate || (grouped && incompatible_core);
+    return selected == DtsHdKind::fixed_heights;
+}
+
 DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream,
                                    std::optional<unsigned> presentation, DtsHdKind kind) {
 #ifdef OOA_CLI_DTS
     std::optional<DtsHdInput> probe;
     std::ifstream file;
-    DtsRawInput raw(file);
     if (stream) probe.emplace(path, stream, presentation);
     else file.open(path, std::ios::binary);
+    DtsRawInput raw(file, probe ? std::nullopt : ooa::dts::read_hd_file(file));
     DtsXllStart start;
     // The XLL queue runs on physical AU boundaries. Core references are
     // reconstructed later by the reader, after the last fragment arrives.
@@ -408,19 +428,10 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
                  if (!unit.requires_presentation() && unit.rate != track_rate &&
                      !(unit.core_clock && unit.core_rate == track_rate))
                      throw std::runtime_error("DTS-HD access unit disagrees with the track sample rate");
-                 pending_xll_ = unit.kind == DtsHdKind::pending_xll;
-                 embedded_core_ = unit.construction == 21;
-                 mix_preroll_ = unit.needs_mix_preroll(path, stream);
-                 auto hz = unit.output_rate(selected.value_or(unit.kind));
-                 if ((selected && unit.needs_core_clock(*selected)) || (pending_xll_ && unit.split_core)) {
-                     const auto core = first_core_format(path, stream, presentation);
-                     rate_change_ = unit.rate != core.rate;
-                     incompatible_core_ = core.xll_preroll;
-                     if (selected && unit.needs_core_clock(*selected)) hz = core.rate;
-                 } else {
-                     rate_change_ = unit.rate != unit.core_rate;
-                     incompatible_core_ = unit.incompatible_core;
-                 }
+                 const auto kind = selected.value_or(unit.kind);
+                 initial_ = unit;
+                 initial_.resolve_core(path, stream, presentation, kind);
+                 const auto hz = initial_.output_rate(kind);
                  const auto ticks = uint64_t{unit.frames} * hz;
                  if (ticks % unit.rate) throw std::runtime_error("DTS-HD duration is not an integral number of samples");
                  const auto count = static_cast<unsigned>(ticks / unit.rate);

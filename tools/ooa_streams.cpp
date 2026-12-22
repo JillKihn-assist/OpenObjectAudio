@@ -15,6 +15,7 @@
 #endif
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
+#include "../src/dts/hd_file.hpp"
 #include "../src/dts/hd_objects.hpp"
 #include "../src/dts/lbr_clock.hpp"
 #include "../src/dts/lbr_frame.hpp"
@@ -69,10 +70,14 @@ using Bytes = std::span<const std::uint8_t>;
     throw std::runtime_error("byte " + std::to_string(offset) + ": " + std::string(reason));
 }
 
+bool dts_input(std::string_view name) {
+    return name == "dts" || name == "dts-compatible" || name == "dts-hd" || name == "dts-hd-2ch";
+}
+
 #ifdef OOA_HAVE_CODED_TRACK
 cli::PacketCodec track_codec(std::string_view name) {
     using Params = const AVCodecParameters&;
-    if (name == "dts" || name == "dts-compatible" || name == "dts-hd" || name == "dts-hd-2ch" || name == "dts-ace")
+    if (dts_input(name) || name == "dts-ace")
         return {"DTS", [](Params p) { return p.codec_id == AV_CODEC_ID_DTS; }, nullptr, true};
     if (name == "truehd")
         return {"TrueHD", [](Params p) { return p.codec_id == AV_CODEC_ID_TRUEHD; }, nullptr, true};
@@ -89,6 +94,8 @@ cli::PacketCodec track_codec(std::string_view name) {
 // the selected elementary stream's byte offsets.
 class Input {
     std::ifstream file_;
+    std::optional<dts::HdFile> hd_file_;
+    unsigned hd_units_left_{};
     std::optional<dts::Mp4Track> uhd_track_;
     std::size_t uhd_next_{};
 
@@ -154,6 +161,14 @@ public:
             first_ = cli::TruehdRawInput::prefix_size(buffer_);
             if (first_ > buffer_.size()) fail(0, "short_timestamp");
             offset = first_;
+        } else if (dts_input(format)) {
+            // The chunk directory needs seeks. Pipes carry raw AUs.
+            if (file_.tellg() < 0) file_.clear();
+            else if (const auto hd = dts::read_hd_file(file_)) {
+                offset = hd->offset;
+                hd_file_ = hd;
+                hd_units_left_ = hd->units;
+            }
         }
     }
     bool eof() const { return end_; }
@@ -161,6 +176,7 @@ public:
     void advance(std::size_t count) {
         offset += count;
         first_ += count;
+        if (hd_file_) --hd_units_left_;
     }
     void read() {
         buffer_.erase(buffer_.begin(), buffer_.begin() + first_);
@@ -183,34 +199,51 @@ public:
         }
 #endif
         const auto n = buffer_.size();
-        constexpr std::size_t chunk = 32768;
+        const auto start = offset + n;
+        std::size_t chunk = 32768;
+        if (hd_file_) chunk = std::min<std::uint64_t>(chunk, hd_file_->offset + hd_file_->size - start);
         buffer_.resize(n + chunk);
         file_.read(reinterpret_cast<char*>(buffer_.data() + n), chunk);
-        end_ = file_.eof();
-        if (file_.bad() || (file_.fail() && !eof())) fail(offset + n, "read failed");
-        buffer_.resize(n + static_cast<std::size_t>(file_.gcount()));
+        const auto got = static_cast<std::size_t>(file_.gcount());
+        if (file_.bad() || (file_.fail() && !file_.eof())) fail(start, "read failed");
+        if (hd_file_ && got != chunk) fail(start + got, "truncated DTS-HD STRMDATA");
+        end_ = file_.eof() || (hd_file_ && hd_file_->offset + hd_file_->size == start + got);
+        buffer_.resize(n + got);
     }
     Bytes peek(std::size_t count) {
         while (view().size() < count && !eof()) read();
         return view();
     }
     bool next() {
-        if (!peek(1).empty()) return true;
-        if (!offset) fail(0, "empty input");
-        return false;
+        const bool available = !peek(1).empty();
+        // Count coded AUs including preroll, independently of PCM grouping.
+        if (hd_file_ && available != (hd_units_left_ != 0))
+            fail(offset, "DTS-HD access unit count disagrees with AUPR-HDR");
+        if (!available && !offset) fail(0, "empty input");
+        return available;
     }
 
     // Called at a nonempty unit boundary. Incomplete units at EOF fail in the probe.
     template<class Probe>
     auto parse(Probe probe) {
         for (;;) {
+            if (hd_units_left_ == 1 && eof())
+                buffer_.resize(first_ + dts::hd_file_payload(view()).size());
             auto result = probe(view(), eof());
             if (!result.error.empty()) {
                 std::size_t position = 0;
                 if constexpr (requires { result.byte_offset; }) position = result.byte_offset;
                 fail(offset + position, result.error);
             }
-            if (result.consumed_bytes) return result;
+            if (result.consumed_bytes) {
+                if constexpr (std::is_same_v<decltype(result), DtsAccessUnitResult>) {
+                    if (hd_file_) {
+                        const auto error = dts::hd_file_unit_error(*hd_file_, result);
+                        if (!error.empty()) fail(offset, error);
+                    }
+                }
+                return result;
+            }
             read();
         }
     }
@@ -2064,6 +2097,7 @@ constexpr const char* usage =
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
     "Uses coded order, including samples outside presentation edits.\n"
 #endif
+    "DTS Core, HD and Express accept raw streams or .dtshd files in coded order, including priming.\n"
     "For native DTS Core, XLL and Express, --presentation 0..7 selects one independent ExSS 0 programme.\n"
     "IEC bursts contain compressed data, never play them as PCM.\n";
 } // namespace

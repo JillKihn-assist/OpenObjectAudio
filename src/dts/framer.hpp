@@ -11,6 +11,8 @@
 
 namespace ooa::dts {
 
+struct HdFile;
+
 // One raw stream starting at a sync boundary. Resubmit the unconsumed suffix
 // after each AU. At EOF call finish until end or error. Reset before reuse.
 class Framer {
@@ -28,8 +30,10 @@ public:
     [[nodiscard]] Result finish() noexcept;
     // Read a programme from an ordered chain of ExSS 0..3. Empty input drains.
     // Layers may omit static fields that an earlier AU since reset declared.
+    // A file supplies the presentation clock and the padded STRMDATA boundary.
     [[nodiscard]] Result read_exss_chain(std::span<const std::uint8_t> bytes,
-                                         const ExssSelection* programme = nullptr);
+                                         const ExssSelection* programme = nullptr,
+                                         const HdFile* file = nullptr);
     // The UHD directory owns the index history. On success its chunk spans
     // borrow this framer's buffer just like Result::unit. Empty input drains.
     template<class Probe, class Frame>

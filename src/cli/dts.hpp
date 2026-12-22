@@ -2,6 +2,7 @@
 #pragma once
 #include "metadata.hpp"
 #include "dts_hd_input.hpp"
+#include "../dts/hd_file.hpp"
 #include "../container/pcm_edits.hpp"
 #include "../dts/uhd_mp4.hpp"
 #include <array>
@@ -37,6 +38,7 @@ struct DtsPanner {
 
 struct DtsOptions {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
+    std::optional<ooa::dts::HdFile> hd_file;
     std::optional<ooa_dts_ace_options> ace; // Full-channel mix.
     bool start_at_xll{};
     DtsXllStart xll_start;
@@ -72,6 +74,8 @@ struct DtsOptions {
     }
 };
 
+Window hd_file_window(const ooa::dts::HdFile &file, unsigned rate);
+void check_hd_file_frame(const ooa::dts::HdFile &file, const ooa_frame_info &frame, unsigned aus);
 ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options, const DtsTrack *track = nullptr);
 json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate,
                        const DtsHdInput *hd = nullptr);
