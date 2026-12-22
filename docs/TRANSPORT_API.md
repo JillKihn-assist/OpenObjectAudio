@@ -1,6 +1,6 @@
 # IEC 61937 封装与分帧交付
 
-`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.6 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
+`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.7 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
 
 发送时，宿主从媒体容器提取完整 AU 并选择输出路径。接收时，[DTS Type IV 接口](#接收-dts-type-iv)从载波中还原完整 AU。两端的压缩数据处理都在工作线程上运行，允许分配内存。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
 
@@ -161,7 +161,22 @@ build/ooa_streams unpack dts-iv - restored.dts < album.iec
 
 - `hd` 对应 profile 0。每个周期交付一个 AU，读取器核对包装头、长度、ExSS 目录和时钟。独立 LBR 续帧沿用初始化时声明的时长。
 - `raw` 与 `fefe` 对应实验性 profile 1。按 [MBControl](#块头与周期容量) 的序号拼接非空分片，按 FTOC 核对物理 AU 长度及持续时间。同一 AU 内的周期、突发数和延迟因子须一致。下一个 AU 可改变突发数或延迟因子。分片可以不等长。`ooa_hdmi --inspect` 另核对单个 OOA 封装器的固定配置及均分规则。
-- 首个 AU 需有完整同步信息。一次连续接收使用固定的映射、载波频率及通道数。断流后由宿主定位到可独立起播的序列首个 Pa，再重置接收器与解码器。当前接口按已知边界解析，任意字节切入时的前导搜索由宿主负责。
+- 首个 AU 需有完整同步信息。一次连续接收使用固定的映射、载波频率及通道数。默认严格接收从已知边界开始，传输错误会终止读取。
+
+### 从任意字节恢复
+
+```sh
+build/ooa_streams unpack dts-iv capture.iec recovered.dts --resync > segments.jsonl
+```
+
+传输 ABI 1.7 提供 `receive_dts_sync`。搜索模式逐字节定位 Pa、Pb，核对 Pc、Pd 和整个序列。长度声明错误时，接收器保留候选序列内的字节，继续检查其中可能存在的下一处前导。每个候选最多八个周期，每周期最多 65,536 字节。有效序列中的压缩数据按声明长度交付。
+
+- DTS-HD 起点须带 ExSS 静态目录。LBR 需要初始化头，XLL 需要声明同步位置。DTS-UHD 从突发序号零开始重组，首个物理 AU 必须具备同步帧目录。残片和缺少历史的预测帧会被跳过。预取流从同步帧开始仍可能需要等待音频。
+- `segment_index` 从 0 开始。失去同步后，接收器清除前一段的解析历史。下次锁定时编号加一，`first_carrier_frame` 从零计时。映射、通道数或载波频率切换时，如果当前 Pa 本身就是新的同步起点，可以从该位置直接恢复。
+- `unit.byte_offset` 始终相对输入起点。`discarded_bytes` 记录本次恢复前跳过的字节，包括首段之前的残片。连续有效的暂停计入载波时钟。暂停后发生失锁时，尚未交付的暂停与坏数据一起计入丢弃长度。
+- 命令行将各段的压缩 AU 依次写入同一文件。宿主按逐条 `byte_count` 划分输出，在段号变化时重置解码器。原始文件偏移、分段时钟与压缩文件偏移各自独立。若一个完整序列消失且剩余结构仍然连续，判断缺失时长需要外部时间戳。
+
+对于已交付有效 AU 的输入，首个 `END` 在 `discarded_bytes` 报告尾部无法恢复的字节，命令行单列 `trailing_discard`。整个输入缺少同步 AU 或 DTS-UHD 最后仍在等待初始 XLL 数据时返回 `REJECTED`。
 
 ### 载波与暂停时钟
 
@@ -176,9 +191,17 @@ build/ooa_streams unpack dts-iv - restored.dts < album.iec
 3. 用 `api.receive_dts(receiver, NULL, 0, &unit)` 表示 EOF。完整输入返回 `OOA_TRANSPORT_END`，第一次返回时附带尾部暂停信息。空输入、截断的周期或序列、尚在等待初始 XLL 的流返回 `OOA_TRANSPORT_REJECTED`。`unit.byte_offset` 定位到出错的载波周期、序列首部或 EOF。
 4. 出错或切流后调用 `api.reset_receiver(receiver)` 清除时钟、半包和解码前的目录状态。使用完毕调用 `api.destroy_receiver(receiver)`。
 
+使用搜索模式时，将最低次版本设为 7，以 `ooa_transport_sync_unit` 接收结果。`result.unit` 沿用严格模式的 AU 字段，同一接收器切换模式前需重置。
+
+| `receive_dts_sync` 的输入 | 宿主处理 |
+| --- | --- |
+| 非空数据块 | 每次 `OK` 先消费 AU，再按 `result.unit.consumed_bytes` 推进输入。回读缓存时该值可能为零，余量原样重交 |
+| 非空指针、长度 0 | 仅提取缓存中的 AU。在等待下一批管道数据前重复取帧，直到 `NEED_INPUT` |
+| `NULL`、长度 0 | 标记 EOF。尚可从未完成的候选周期中找回完整 AU。每次 `OK` 后继续排空，直到 `END` 或 `REJECTED` |
+
 ## 调用和生命周期
 
-1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列读取时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`，1.4 追加 `create_dts_compatible`，1.5 依次追加 `create_dts_uhd_fefe` 和 `peek_output`，1.6 追加四个接收函数。协商失败时输出表保持原值。
+1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列读取时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`，1.4 追加 `create_dts_compatible`，1.5 依次追加 `create_dts_uhd_fefe` 和 `peek_output`，1.6 追加四个接收函数，1.7 追加 `receive_dts_sync`。协商失败时输出表保持原值。
 2. 用对应的构造函数创建句柄。一个工作线程依次调用 `push` 和 `finish`。成功的 `push` 消费整个 AU。AC-3、E-AC-3、独立 DTS Core 和 DTS-HD Type IV 每次返回一个周期。提取兼容 Core 时每次返回零或一个周期，TrueHD MAT 每次返回零到两个周期。返回零个周期时继续提交下一个 AU。DTS-UHD 通过 `push_sequence` 提交，其他格式也可使用此函数。
 3. 按顺序消费 `bursts[0 .. burst_count)`。宿主持有结果结构，`bytes` 和 `error` 指向库内存，借用至同一句柄下一次 `push`、`push_sequence`、`finish`、`reset` 或 `destroy`。跨调用保存或异步交付前复制所需内容。
 4. 流结束时调用一次 `finish`。TrueHD MAT 会填充并返回尚未发出的最后一个周期，空的 TrueHD 流会被拒绝。成功后重复调用返回零个周期。此时继续 `push` 需要先 `reset`。
