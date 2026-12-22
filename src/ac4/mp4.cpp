@@ -85,19 +85,23 @@ class Dsi {
         g.channels = get(1);
         g.count = get(8);
         for (unsigned i = 0; i < g.count; ++i) {
-            g.rate_shift = get(2);
+            auto& s = g.substreams.emplace_back();
+            s.rate_shift = get(2);
             if (get(1)) skip(5); // bitrate indicator
             if (g.channels) {
                 skip(6);
-                g.channel_groups = get(18);
+                s.channel_groups = get(18);
             } else {
-                g.ajoc = get(1);
-                if (g.ajoc) {
-                    g.static_downmix = get(1);
-                    if (!g.static_downmix) g.downmix = 1 + get(4);
-                    g.upmix = 1 + get(6);
+                s.ajoc = get(1);
+                if (s.ajoc) {
+                    s.static_downmix = get(1);
+                    if (!s.static_downmix) s.downmix = 1 + get(4);
+                    s.upmix = 1 + get(6);
                 }
-                skip(4); // object composition
+                s.bed = get(1);
+                s.dynamic = get(1);
+                s.isf = get(1);
+                skip(1); // reserved
             }
         }
         content();
@@ -315,13 +319,12 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
         if (g.count != group.audio.size()) return {.error = "AC-4 group width disagrees with dac4"};
         if (g.count == 1) {
             const auto& audio = group.audio.front();
+            const auto& s = g.substreams.front();
             // Annex E.10 and §6.3.3.1.27. For a single channel bed
             // the presentation mode is the substream mode. Equal widths
             // can identify different pairs of speakers in modes 5–10.
             if (selected.channel_mode != audio.channel_mode)
                 return {.error = "AC-4 presentation channel mode disagrees with dac4"};
-            if ((config.sample_rate << g.rate_shift) != audio.sample_rate)
-                return {.error = "AC-4 substream sampling rate disagrees with dac4"};
             if (audio.channel_mode && *audio.channel_mode <= 10) {
                 // E.10.3 and Table A.27. Modes 0–10 carry no optional
                 // full-band pairs. E.10.3 omits the LFE bit, so use the
@@ -334,14 +337,26 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
                 }
                 const auto optional_lfe = mode >= 4 && mode % 2 == 0 ? 1u << 6 : 0u;
                 if ((selected.channel_groups & ~optional_lfe) != mask ||
-                    (g.channel_groups & ~optional_lfe) != mask)
+                    (s.channel_groups & ~optional_lfe) != mask)
                     return {.error = "AC-4 channel groups disagree with dac4"};
             }
+        }
+        // Every entry describes the substream at the same declaration
+        // position, including the second and later object substreams.
+        for (std::size_t k = 0; k < g.count; ++k) {
+            const auto& audio = group.audio[k];
+            const auto& s = g.substreams[k];
+            if ((config.sample_rate << s.rate_shift) != audio.sample_rate)
+                return {.error = "AC-4 substream sampling rate disagrees with dac4"};
+            // ac4_substream_info_obj with b_dynamic_objects=1 carries only
+            // dynamic objects, so E.11.1 must not add beds or ISF.
+            const bool direct = !audio.channel_mode && !audio.ajoc;
             if (g.present != audio.substream_index.has_value() || g.hsf != audio.hsf_substream.has_value() ||
-                g.channels != audio.channel_mode.has_value() || g.ajoc != audio.ajoc ||
-                (g.ajoc && (g.static_downmix != audio.ajoc_static_downmix ||
-                            g.upmix != audio.object_count - audio.lfe ||
-                            (!g.static_downmix && g.downmix != audio.ajoc_downmix_count - audio.lfe))))
+                g.channels != audio.channel_mode.has_value() || s.ajoc != audio.ajoc ||
+                (s.ajoc && (s.static_downmix != audio.ajoc_static_downmix ||
+                            s.upmix != audio.object_count - audio.lfe ||
+                            (!s.static_downmix && s.downmix != audio.ajoc_downmix_count - audio.lfe))) ||
+                (direct && (s.dynamic != audio.dynamic_objects || (s.dynamic && (s.bed || s.isf)))))
                 return {.error = "AC-4 substream coding disagrees with dac4"};
         }
     }

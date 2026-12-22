@@ -28,8 +28,8 @@ AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr,
 
 // Part 2 §6.2.1 (ac4_substream_group_info) lets a group of direct dynamic
 // objects span several audio substreams. Their objects follow the
-// declaration order (§6.3.9.5). Only the full-band case without HFR has
-// independent vectors.
+// declaration order (§6.3.9.5). Only the full-band case has independent
+// vectors. Fragmented transmission (§5.1.3) cuts each substream separately.
 AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& group) {
     if (group.audio.size() == 1) return {};
     const auto& first = group.audio.front();
@@ -40,7 +40,6 @@ AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& g
         if (a.hsf_substream || a.sample_rate != first.sample_rate)
             return {"unsupported AC-4 sampling frequency difference between object substreams"};
     }
-    if (input.program().rate_fraction > 1) return {"unsupported AC-4 fragmented multi-substream object group"};
     return {};
 }
 
@@ -295,7 +294,8 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
 
     // Part 2 §5.1.3 and Table 50. The presentation belongs to the
     // first transmission. Audio and group OAMD have separate cuts.
-    if (audio.hsf_substream || program.multi_pid || !program.emdf_substreams.empty())
+    if (std::any_of(group.audio.begin(), group.audio.end(), [](const auto& a) { return a.hsf_substream.has_value(); }) ||
+        program.multi_pid || !program.emdf_substreams.empty())
         return {"unsupported AC-4 fragmented auxiliary substreams"};
     if (!fragments_) {
         auto& first = fragments_.emplace();
@@ -303,29 +303,45 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
         first.program = program;
         first.group = group;
         first.presentation.assign(presentation.begin(), presentation.end());
+        first.audio.resize(group.audio.size());
     } else {
         const auto& first = fragments_->program;
         if (first.id != program.id || first.md_compat != program.md_compat ||
             first.presentation_substream != program.presentation_substream ||
             first.pre_virtualized != program.pre_virtualized ||
-            fragments_->group.oamd_substream != group.oamd_substream)
+            fragments_->group.oamd_substream != group.oamd_substream ||
+            fragments_->audio.size() != group.audio.size())
             return {"AC-4 presentation changed during assembly"};
     }
     auto& first = *fragments_;
-    auto assembled = first.audio.push(info, bytes, 0, audio.substream_index);
-    if (!assembled.error.empty()) return {assembled.error};
+    // All substreams of the group share the presentation's fraction, so
+    // their units start and complete in the same transmission frames.
+    std::vector<Ac4Assembled> packets;
+    for (std::size_t k = 0; k < group.audio.size(); ++k) {
+        auto assembled = first.audio[k].push(info, bytes, 0, group.audio[k].substream_index);
+        if (!assembled.error.empty()) {
+            for (auto& lane : first.audio) lane.reset();
+            return {assembled.error};
+        }
+        if (!assembled.completed.empty()) packets.push_back(std::move(assembled.completed.front()));
+    }
+    if (!packets.empty() && packets.size() != group.audio.size()) {
+        for (auto& lane : first.audio) lane.reset();
+        return {"missing AC-4 audio fragment"};
+    }
     if (info.frame.sequence_counter % fraction_ && !presentation.empty())
         return {"unsupported AC-4 presentation data in continuation"};
     first.oamd.insert(first.oamd.end(), oamd.begin(), oamd.end());
-    if (assembled.completed.empty()) return {};
+    if (packets.empty()) return {};
 
-    const auto& packet = assembled.completed.front();
-    const std::span<const std::uint8_t> body(packet.bytes);
-    auto result = decode_audio(first.frame, first.program, first.group, output,
-                               {{{body.subspan(packet.audio_offset, packet.audio_bytes),
-                                  body.subspan(packet.audio_offset + packet.audio_bytes)}},
-                                first.presentation, first.oamd, true,
-                                packet.fragments[1].sequence, info.frame.sequence_counter});
+    Payload payload{{}, first.presentation, first.oamd, true,
+                    packets.front().fragments[1].sequence, info.frame.sequence_counter};
+    for (const auto& packet : packets) {
+        const std::span<const std::uint8_t> body(packet.bytes);
+        payload.lanes.push_back({body.subspan(packet.audio_offset, packet.audio_bytes),
+                                 body.subspan(packet.audio_offset + packet.audio_bytes)});
+    }
+    auto result = decode_audio(first.frame, first.program, first.group, output, std::move(payload));
     fragments_.reset();
     return result;
 }

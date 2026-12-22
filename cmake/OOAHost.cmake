@@ -232,6 +232,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/ac4_objects_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
         add_test(NAME ooa.ac4_direct_substreams_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_direct_substreams.py" host $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
+        add_test(NAME ooa.ac4_direct_substreams_mp4_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/ac4_direct_substreams_mp4.py" host $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
         add_test(NAME ooa.ac4_surround_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_surround_host.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
     endif()
