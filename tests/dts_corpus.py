@@ -21,7 +21,8 @@ from typing import NamedTuple
 
 from cli_tests import wav_payload
 from dts_mp4_cli import clip, rows
-from fixtures.dts_embedded import bits, multiplex, split
+from fixtures.dts_embedded import asset, bits, multiplex, split
+from fixtures.dts_hd_file import aupr, programmes
 from streams_oracle import worker
 
 
@@ -148,12 +149,12 @@ def check_wrapped(tool, cli, path, title, mode, raw, meta):
             return check_cli(cli, path, title, mode, root, spans, raw, meta)
 
 
-def check_cli(cli, path, title, mode, root, spans, raw, meta):
-    flag = '--dts-native-' + mode[4:]
+def check_cli(cli, path, title, mode, root, spans, raw, meta, presentation=None):
+    selection = ['--dts-native-' + mode[4:]] if presentation is None else ['--presentation', str(presentation)]
     stream, _, rate, units, block, delay, length, start = title
     channels = meta['channels']
     order = [SPEAKERS[role] for role in meta['speakers']]
-    header, *frames, end = rows(subprocess.check_output([cli, 'inspect', path, flag], text=True))
+    header, *frames, end = rows(subprocess.check_output([cli, 'inspect', path, *selection], text=True))
     if ((header['format'], header['byte_coordinates'], header['data_offset'], header['container_sample_rate'],
          header['sample_rate'], header['encoder_delay'], header['original_samples'], len(frames), end['frames']) !=
             ('dtshd', 'file', start, rate, rate, delay, length, units, units)):
@@ -172,7 +173,7 @@ def check_cli(cli, path, title, mode, root, spans, raw, meta):
     wav = root / 'export.wav'
 
     def render(source, *options):
-        subprocess.run([cli, 'render', source, flag, '--target', target, *adapt, *options, '--overwrite', '-o', wav],
+        subprocess.run([cli, 'render', source, *selection, '--target', target, *adapt, *options, '--overwrite', '-o', wav],
                        check=True, stdout=subprocess.DEVNULL)
         data = wav.read_bytes()
         report = rows(wav.with_suffix('.wav.jsonl').read_text(encoding='utf-8'))
@@ -204,6 +205,64 @@ def check_cli(cli, path, title, mode, root, spans, raw, meta):
         raise AssertionError(f'{path}: range reads differ from the rendered programme')
     if not adapt:
         return pcm
+
+
+def check_multiprogramme(tool, cli, directory, ffmpeg):
+    # All eight sources have six AUs of equal duration. Preserve their
+    # original coded components, changing only the embedded Core sync.
+    names = ('core_51_24_48_768_0', 'core_51_24_48_768_1', 'xxch_71_24_48_2046',
+             'xll_51_24_48_768', 'xll_51_16_192_768_0', 'xll_51_16_192_768_1',
+             'xll_71_24_48_768_0', 'xll_71_24_96_768')
+    sources = [unpack(directory / (name + '.dtshd')) for name in names]
+    profiles = {'core': (19, 'dts-core'), 'hd_hra': (20, 'dts-hra'), 'hd_ma': (21, 'dts-xll-core')}
+    layers, headers, cores = [], [], []
+    for i, title in enumerate(sources):
+        kind, _ = profiles[title.profile]
+        channels = 8 if '_71_' in names[i] else 6
+        headers.append(aupr(i, title.units, title.rate, title.block, title.delay, title.length,
+                            0x84b if channels == 8 else 15, 4 if kind == 21 else 0))
+        sync = title.stream[:4]
+        parts = [split(sync + tail) for tail in title.stream.split(sync)[1:]]
+        cores.append(b''.join(core for core, _ in parts))
+        layers.append([asset(core, kind=kind, channels=channels, rate=title.rate, extra=extra)
+                       for core, extra in parts])
+
+    ids = tuple(range(len(layers)))
+    masks = [1 << i for i in ids]
+    units = [multiplex(row, order=ids[k:] + ids[:k], masks=masks, links=ids)
+             for k, row in enumerate(zip(*layers))]
+    data, start = programmes(b''.join(units), headers[::-1], before=3)
+    spans = list(zip(accumulate(map(len, units), initial=start), map(len, units)))
+    coded = rendered = bursts = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / 'collection.dtshd'
+        path.write_bytes(data)
+        for i, title in enumerate(sources):
+            _, mode = profiles[title.profile]
+            select = ('--presentation', str(i))
+            raw, meta = worker(tool, mode, title.stream, 'decode')
+            pcm, actual = worker(tool, mode, data, 'decode', options=select)
+            if pcm != raw or actual != dict(meta, presentation=i, asset_index=i):
+                raise AssertionError(f'{names[i]}: selected PCM or format differs from the original')
+            coded += len(pcm) // 4
+            carrier = worker(tool, 'dts-compatible', data, options=select)
+            if carrier != worker(tool, 'dts', cores[i]):
+                raise AssertionError(f'{names[i]}: compatible IEC bursts differ from the original Core')
+            if ffmpeg:
+                reference = subprocess.check_output([
+                    ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-f', 'dts', '-i', '-', '-c:a', 'copy',
+                    '-bsf:a', 'dca_core', '-f', 'spdif', '-'], input=title.stream)
+                if carrier != reference:
+                    raise AssertionError(f'{names[i]}: compatible IEC bursts differ from FFmpeg')
+            bursts += len(carrier)
+            if cli:
+                check_cli(cli, path, title._replace(offset=start), mode, root, spans, raw, meta, i)
+                rendered += meta['channels'] * title.length
+    comparison = ' including FFmpeg' if ffmpeg else ''
+    print(f'{len(sources)} repackaged programmes: {coded} coded samples and {bursts} compatible IEC bytes exact{comparison}')
+    if cli:
+        print(f'{rendered} edited channel samples and {4 * len(sources)} range reads matched')
 
 
 def protected(text, skip=0):
@@ -407,6 +466,7 @@ if __name__ == '__main__':
         print(f'{len(paths)} wrapped streams matched coded PCM and file offsets')
         if args.cli:
             print(f'{len(paths)} CLI inspections, trimmed WAVE exports and range reads matched')
+        check_multiprogramme(args.tool.resolve(), args.cli, args.directory, args.ffmpeg)
         if args.ffmpeg:
             for path in paths:
                 if 'xxch' in path.stem:
