@@ -20,7 +20,7 @@ from dts_ace_refinement import control, width
 from extract_dts_ace import PIN
 
 
-def partitions(reader, h, data, quotas, *, all_windows=False, stop=None):
+def partitions(reader, h, data, quotas, *, all_windows=False, stop=None, directions=None):
     if h.highres or not h.all_mid_side:
         raise ValueError('expected normal-resolution mid/side bands')
     # All active channels are coded. Track the first refinement and the
@@ -43,7 +43,12 @@ def partitions(reader, h, data, quotas, *, all_windows=False, stop=None):
             # component when computing any transfer to the second.
             mid, side, index, level = reader.split(bits, 2*n, log_q4 + 16, budget, b >= 21 - h.ms_mono)
             large, small = max(mid, side), min(mid, side)
-            reader.vector(bits, n, log_q4, large, reorder=reorder)
+            capture = directions is not None and b in directions
+            vector = reader.vector(bits, n, log_q4, large, reorder=reorder, direction=capture)
+            if capture:
+                if index != level or not any(vector):
+                    raise ValueError(f'expected nonzero mid-only shape in band {b}')
+                directions[b] = vector
             if index not in (0, level):
                 small += max(0, large - (bits.position - start) - 3)
                 reader.vector(bits, n, log_q4, small, reorder=reorder)
@@ -168,6 +173,51 @@ def two_band_chain(reader, headers, minimum, first, last):
     return {(a, b): (t, count) for a, b, t, _, count in candidates}
 
 
+def mid_directions(reader, h, quotas):
+    vectors = {16: None, 17: None}
+    list(partitions(reader, h, h.data[h.start:], quotas, stop=18, directions=vectors))
+    if None in vectors.values():
+        raise ValueError('missing two-band partition')
+    return vectors
+
+
+def direction_check(reader, streams, first, pairs, results):
+    """Compare surviving quotas with both same-AU model-1 controls, before synthesis."""
+    controls = {}
+    for i, headers in enumerate(streams, 1):
+        if headers[first].model == 1:
+            _, quotas, _ = next(control(headers, first, first, tail=1))
+            controls[i] = mid_directions(reader, headers[first], quotas)
+    left, right = controls.values()
+
+    def cosine(a, b):
+        return sum(x*y for x, y in zip(a, b))
+
+    print(f'AU {first} model-1 controls {tuple(controls)}, '
+          f'band 16/17 cosines {[round(cosine(left[b], right[b]), 6) for b in left]}')
+    common = results[0].keys() & results[1].keys()
+    for pair, survivors in zip(pairs, results):
+        h = streams[pair - 1][first]
+        scores = {16: {}, 17: {}}
+        for boosts, (t, _) in survivors.items():
+            quotas = [q + x for q, x in zip(base_curve(t, h.parameter, h.coded), h.adjustments)]
+            for b, extra in enumerate(boosts, 16):
+                quotas[b] += extra
+            for b, v in mid_directions(reader, h, quotas).items():
+                scores[b][boosts] = cosine(v, left[b]), cosine(v, right[b])
+        for b, row in scores.items():
+            for boosts in sorted(common):
+                print(f'  pair {pair} band {b} boosts {boosts}, cosines {row[boosts][0]:.6f}, {row[boosts][1]:.6f}')
+            if len(row) <= 1:
+                continue
+            # Score each band separately; the winning boosts can differ.
+            weaker = {key: min(value) for key, value in row.items()}
+            best = max(weaker.values())
+            print(f'  pair {pair} band {b} among {len(row)} candidates, lower cosine '
+                  f'{min(weaker.values()):.6f}..{best:.6f}, best at '
+                  f'{sorted(key for key, score in weaker.items() if score == best)}')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tool', help='ooa_streams built with DTS-UHD ACE')
@@ -192,15 +242,20 @@ if __name__ == '__main__':
     minimum = list(map(int, table(4, [23] + [22]*6)[5]))
     reader = ShapeReader(table, centered=True)
     print('Two-band hypothesis: estimates on bands 16/17 only, unary21/per-bin-tail/centered')
+    comparisons = []
     for first, last, pairs in ((138, 160, (1, 3)), (185, 186, (2, 4))):
         results = []
         for pair in pairs:
             headers = streams[pair - 1]
             print(f'Pair {pair}, AU {first}..{last}, model {headers[first].model}')
             results.append(two_band_chain(reader, headers, minimum, first, last))
+        comparisons.append((first, pairs, results))
         for boosts in sorted(results[0].keys() & results[1].keys()):
             print(f'  Common effective boosts {boosts}')
             for pair, result in zip(pairs, results):
                 t, count = result[boosts]
                 bands = sum(streams[pair - 1][i].coded for i in range(first, last + 1))
                 print(f'    pair {pair} intercept {t}, {count} indices, {bands - count} bands without an index')
+    print('Normalized mid VQ directions before reconditioning, hole filling and reshaping')
+    for first, pairs, results in comparisons:
+        direction_check(reader, streams, first, pairs, results)

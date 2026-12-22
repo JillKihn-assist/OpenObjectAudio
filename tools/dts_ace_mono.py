@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import replace
 from fractions import Fraction
 from itertools import product
-from math import comb, log2
+from math import comb, hypot, log2
 from pathlib import Path
 
 from dts_ace_budget import (Bits, InvalidGolomb, MONO_MAXIMUM, WIDTH, ace_tables,
@@ -22,7 +22,7 @@ from extract_dts_ace import PIN
 
 
 class ShapeReader:
-    """Count the bits occupied by mono vectors without synthesizing PCM."""
+    """Count vector bits and optionally recover normalized pulse directions."""
     low_bits = (10, 17, 23, 29, 35)
 
     def __init__(self, table, *, component=False, centered=False):
@@ -38,6 +38,16 @@ class ShapeReader:
         self.coefficients = integers(18, [2] * 207)
         self.beta = integers(19, range(2, 130))
 
+    def log_ratio(self, level, index):
+        # Table 10-19: signed Q11 log ratio, mirrored at equal energies.
+        beta = self.beta[level // 2 - 1][min(index, level - index)]
+        return -beta if 2 * index > level else beta
+
+    @staticmethod
+    def unit(values):
+        length = hypot(*values)
+        return [x / length for x in values] if length else values
+
     def split(self, bits, size, log_q4, budget, single=False, *, reorder=False):
         # Table 9-95 uses the complete vector width to quantize the angle.
         e = min(16 * budget // (size - 1) + log_q4 // 2 - 16, 16 * (budget - 2))
@@ -52,34 +62,43 @@ class ShapeReader:
         available = budget - (bits.position - start)
         if index in (0, level):
             return (available, 0, index, level) if index else (0, available, index, level)
-        # OOA treats Table 10-19 as symmetric signed Q11 log ratios.
-        beta = self.beta[level // 2 - 1][min(index, level - index)]
-        if 2 * index > level:
-            beta = -beta
+        beta = self.log_ratio(level, index)
         dimension = size // 2 if self.component else size
         delta = (1023 - (dimension - 1) * beta) // 2048
         left = max(0, min(available, (available + 1 - delta) // 2))
         return left, available - left, index, level
 
-    def vector(self, bits, size, log_q4, budget, depth=0, *, reorder=False):
+    def vector(self, bits, size, log_q4, budget, depth=0, *, reorder=False, direction=False):
+        """Optional signed VQ direction before reconditioning, hole fill and reshaping."""
         remaining = len(bits.data) - bits.position
         budget = min(budget, remaining)
         if budget < 2:
-            return
+            return [0.] * size if direction else None
         if depth <= 3 and size >= 4 and budget > self.max_bits[size - 2]:
             # Tables 9-92..95. Split the larger budget first, keeping
             # the longer half first in case of equal budgets.
             left, right, index, level = self.split(bits, size, log_q4, budget, reorder=reorder)
             half = size // 2
             if index in (0, level):
-                self.vector(bits, size - half if index else half, log_q4 - 16, left + right,
-                            depth + 1, reorder=reorder)
+                active = self.vector(bits, size - half if index else half, log_q4 - 16, left + right,
+                                     depth + 1, reorder=reorder, direction=direction)
+                if direction:
+                    empty = [0.] * (size - len(active))
+                    return active + empty if index else empty + active
                 return
             large, small = sorted(((left, size - half), (right, half)), reverse=True)
             start = bits.position
-            self.vector(bits, large[1], log_q4 - 16, large[0], depth + 1, reorder=reorder)
+            a = self.vector(bits, large[1], log_q4 - 16, large[0], depth + 1,
+                            reorder=reorder, direction=direction)
             share = max(0, large[0] - (bits.position - start) - 3)
-            self.vector(bits, small[1], log_q4 - 16, small[0] + share, depth + 1, reorder=reorder)
+            b = self.vector(bits, small[1], log_q4 - 16, small[0] + share, depth + 1,
+                            reorder=reorder, direction=direction)
+            if direction:
+                if right > left:
+                    a, b = b, a
+                ratio = 2 ** (self.log_ratio(level, index) / 2048)
+                # Restore the parent gain locally when one child has no pulses.
+                return self.unit([ratio * v for v in a] + b)
             return
 
         # Table 9-107. Keep the pulse estimate in Q9 until rounding.
@@ -93,6 +112,8 @@ class ShapeReader:
             pulses -= 1
         # Count nonempty coordinates by unranking weak compositions.
         rank = bits.uniform(comb(pulses + size - 1, pulses))
+        if direction:
+            values = [0.] * size
         for n in range(size, 0, -1):
             if not pulses:
                 break
@@ -102,7 +123,11 @@ class ShapeReader:
             if pulses:
                 rank -= comb(pulses + n - 2, pulses - 1)
             if pulses != before:
-                bits.read()  # One sign per occupied coordinate.
+                negative = bits.read()
+                if direction:
+                    values[size - n] = pulses - before if negative else before - pulses
+        if direction:
+            return self.unit(values)
 
     def corrections(self, h, quotas):
         if h.highres:
