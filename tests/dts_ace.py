@@ -264,7 +264,8 @@ def inspect(tool, data, *, reject=False, source_order=None):
     return reports
 
 
-def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=None, partition=None, source_order=None):
+def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=None, partition=None,
+           source_order=None, lts=None):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         target = Path(folder) / 'out.f32le'
@@ -272,6 +273,8 @@ def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=N
         command = [tool, 'decode', 'dts-ace', source, target]
         if prediction:
             command.extend(['--ace-prediction', prediction])
+        if lts:
+            command.extend(['--ace-lts-flag', lts])
         if refinement:
             command.extend(['--ace-refinement', refinement])
         if partition:
@@ -463,6 +466,34 @@ def check_prediction(tool):
         signals.append(pcm)
     if signals[0] != signals[1]:
         raise AssertionError('unused payload tail influenced synthesis')
+
+
+def check_lts_flag(tool):
+    # A tone seeds the predictor, followed by two frames with no new
+    # spectrum. The first sets lag 1022 and filter 28. The next frame
+    # repeats the lag, then either keeps or replaces the coefficients.
+    def predict(bits):
+        return frame(pack('011' + bits), False, sync=False)
+
+    prefix = frame(spectral(False, False), False) + predict('1' * 10 + '11111')
+    for command, repeat, change in ((None, '1', '0'), ('reuse', '1', '0'), ('change', '0', '1')):
+        def signal(command_bits):
+            data = prefix + predict('00001' + command_bits)
+            info, pcm = decode(tool, data, lts=command)
+            if info['lts_flag'] != (command or 'reuse') or info['frames'] != 3 * N:
+                raise AssertionError(info)
+            _, warm = decode(tool, data, lts=command, preroll=2)
+            if warm != pcm[2*N:]:
+                raise AssertionError('preroll lost filter memory')
+            return warm
+
+        held = signal(repeat)
+        if held != signal(change + '11111') or max(map(abs, held[102:])) < .1:
+            raise AssertionError('LTS reuse differs from explicitly repeating filter 28')
+        # After the 102-sample transition, filter zero must be silent.
+        cleared = signal(change + '0000')
+        if any(cleared[102:]) or not any(cleared[:102]):
+            raise AssertionError('LTS change did not select filter zero')
 
 
 def check_refinement(tool):
@@ -998,6 +1029,7 @@ if __name__ == '__main__':
     check_static_metadata(args.tool)
     check_ambiguous_layouts(args.tool)
     check_prediction(args.tool)
+    check_lts_flag(args.tool)
     check_refinement(args.tool)
     check_partition(args.tool)
     check_empty_partition(args.tool)

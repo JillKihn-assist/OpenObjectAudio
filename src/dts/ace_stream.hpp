@@ -9,6 +9,7 @@ namespace ooa::dts::ace {
 using Plane = std::array<float, 1024>;
 template<class T> using Bands = std::array<T,22>;
 enum class Prediction { uniform11, unary21 };
+enum class LtsFlag { reuse, change };
 enum class Refinement { per_band, per_bin, per_bin_tail };
 enum class Partition { joint, component, centered };
 struct Stream {
@@ -17,6 +18,7 @@ struct Stream {
     Prediction prediction{Prediction::uniform11};
     Refinement first_refinement{Refinement::per_band};
     Partition partition{Partition::joint};
+    LtsFlag lts_flag{LtsFlag::reuse};
     unsigned coding_mode{}, first{}, active{1}, coded_bands{};
     bool short_frame{}, highres{}, shf{}, thf{};
     unsigned lag{}, conditioning{};

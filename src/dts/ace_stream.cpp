@@ -12,15 +12,15 @@ using namespace std::string_view_literals;
 constexpr double silence = -32.;
 constexpr int refinement_limit = 8;
 
-// The direct lag alphabet spans 3..1022. In predictive streams a set
-// coefficient flag repeats the previous filter in the measured stream.
-// Table 9-41 writes the flag as "changed" with the opposite polarity.
+// The direct lag alphabet spans 3..1022. The measured stream uses
+// a repeat flag where Table 9-41 signals a coefficient change.
 void read_lts(Bits& bits, Stream& s, const Stream* previous) {
     if (!bits.flag()) return;
     if (s.predictive && previous->lag) {
         const auto delta = negative_rice(bits.limited(1020, 4, 127));
         s.lag = static_cast<unsigned>(modular(static_cast<int>(previous->lag) + delta, 3, 1022));
-        if (bits.flag()) {
+        const bool reuse = bits.flag() == (s.lts_flag == LtsFlag::reuse);
+        if (reuse) {
             s.coefficients = previous->coefficients;
             return;
         }

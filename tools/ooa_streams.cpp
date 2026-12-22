@@ -1991,10 +1991,10 @@ void inspect_ace(Input& input, std::optional<std::string_view> source) try {
 }
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll,
-                dts::ace::Prediction prediction, dts::ace::Refinement refinement,
+                dts::ace::Prediction prediction, dts::ace::LtsFlag lts, dts::ace::Refinement refinement,
                 dts::ace::Partition partition, std::optional<std::string_view> source, std::ostream& summary) try {
     DtsUhdProbe probe;
-    dts::ace::Decoder decoder(prediction, refinement, partition);
+    dts::ace::Decoder decoder(prediction, refinement, partition, lts);
     const auto roles = source ? ace_source_order(*source) : std::vector<SpeakerRole>{};
     dts::ace::AllocationStats stats;
     dts::ace::Format format;
@@ -2034,6 +2034,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     const auto& models = stats.models;
     summary << R"(,"allocation_prediction":")"
             << (prediction == dts::ace::Prediction::unary21 ? "unary21" : "uniform11")
+            << R"(","lts_flag":")" << (lts == dts::ace::LtsFlag::change ? "change" : "reuse")
             << R"(","first_refinement":")" << ace_refinements[static_cast<unsigned>(refinement)]
             << R"(","vector_partition":")" << ace_partitions[static_cast<unsigned>(partition)]
             << R"(","allocation_models":[)";
@@ -2294,6 +2295,7 @@ constexpr const char* usage =
     "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
+    "Use --ace-lts-flag reuse (default) or change (Table 9-41) for long-term prediction.\n"
     "Use --ace-partition joint (default), component or centered (experimental) for vector splits.\n"
     "Use --ace-source-order NAME,NAME,... with inspect or decode. Use _ for unknown slots.\n"
     "Complete bindings export in declared order. Partial bindings keep coded order.\n"
@@ -2358,6 +2360,7 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_DTS_ACE
     const bool ace = format == "dts-ace";
     std::optional<dts::ace::Prediction> prediction;
+    std::optional<dts::ace::LtsFlag> lts;
     std::optional<dts::ace::Refinement> refinement;
     std::optional<dts::ace::Partition> partition;
     std::optional<std::string_view> ace_source;
@@ -2401,7 +2404,7 @@ int main(int argc, char** argv) {
         return arg == "--timeline" || arg == "--downmix-id" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
-               arg == "--ace-source-order" || arg == "--chunk-frames" ||
+               arg == "--ace-lts-flag" || arg == "--ace-source-order" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
                arg == "--carrier-channels" || arg == "--uhd-payload" || arg == "--resync" || arg == "--clock";
@@ -2522,6 +2525,16 @@ int main(int argc, char** argv) {
             else if (value == "unary21") prediction = dts::ace::Prediction::unary21;
             else {
                 std::cerr << "expected uniform11 or unary21 for ACE prediction\n";
+                return 2;
+            }
+            continue;
+        }
+        if (decoding && ace && !lts && std::string_view(argv[i]) == "--ace-lts-flag") {
+            const std::string_view value = argv[i + 1];
+            if (value == "reuse") lts = dts::ace::LtsFlag::reuse;
+            else if (value == "change") lts = dts::ace::LtsFlag::change;
+            else {
+                std::cerr << "expected reuse or change for the ACE LTS flag\n";
                 return 2;
             }
             continue;
@@ -2648,6 +2661,7 @@ int main(int argc, char** argv) {
             else if (packing) pack(input, output, format, summary, chunk_frames.value_or(0), uhd, presentation);
 #ifdef OOA_HAVE_DTS_ACE
             else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
+                                     lts.value_or(dts::ace::LtsFlag::reuse),
                                      refinement.value_or(dts::ace::Refinement::per_band),
                                      partition.value_or(dts::ace::Partition::joint), ace_source, summary);
 #endif
