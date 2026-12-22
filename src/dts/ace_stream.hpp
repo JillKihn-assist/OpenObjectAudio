@@ -25,6 +25,13 @@ struct Stream {
     unsigned ms_mono{}, model{}, parameter{10};
     Bands<int> alloc{}, alloc_min{}, alloc_max{}, refinement{}, saved{};
     int unallocated{};
+    // Diagnostics only: estimated masking adjustments, the Q10 intercept
+    // chosen by Tables 9-61..62 (-1 when no curve was searched) and the
+    // stream-relative bit positions after the allocation fields, the first
+    // refinement, the spectra and the late refinement.
+    Bands<int> peak{};
+    int intercept{-1};
+    std::array<unsigned, 5> marks{};
     std::array<Bands<double>,2> lognorm{}, with_offset{};
     std::array<Plane,2> spectra{};
     std::uint32_t seed{0x92D68CA2u};

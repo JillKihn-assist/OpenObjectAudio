@@ -90,7 +90,7 @@ void read_adjustments(Bits& input, const Stream& s, Bands<int>& extra) {
 
 // Tables 9-61..62. Search the Q10 intercept. Keep the suffix at the
 // guaranteed budget and raise interior gaps to the smallest VQ budget.
-Bands<int> curve(const Stream& s, int budget, const Bands<int>& extra) {
+Bands<int> curve(const Stream& s, int budget, const Bands<int>& extra, int* found = nullptr) {
     const auto& config = tables::bands(s.rate);
     const int slope = 82 + 8 * static_cast<int>(s.parameter);
     const int guaranteed = static_cast<int>(s.active);
@@ -117,6 +117,7 @@ Bands<int> curve(const Stream& s, int budget, const Bands<int>& extra) {
         else hi = mid;
     }
     cost(lo);
+    if (found) *found = lo;
     return result;
 }
 
@@ -199,17 +200,18 @@ void read_allocation(Bits& input, Stream& s, const Stream* previous) {
     } else {
         Bands<int> extra{};
         if (s.model != 1) extra = peak_adjustments(s, static_cast<int>(input.left() + input.used()));
+        s.peak = extra;
         if (s.model == 3) {
             int estimate = static_cast<int>(s.coded_bands);
             for (unsigned b = 0; b < s.coded_bands; ++b) {
                 const int quantum = step(s, b);
                 estimate += (extra[b] + quantum / 2) / quantum;
             }
-            const auto base = curve(s, static_cast<int>(input.left()) - estimate, extra);
+            const auto base = curve(s, static_cast<int>(input.left()) - estimate, extra, &s.intercept);
             differential(input, s, base, s.coded_bands, static_cast<int>(s.active));
         } else {
             read_adjustments(input, s, extra);
-            s.alloc = curve(s, static_cast<int>(input.left()), extra);
+            s.alloc = curve(s, static_cast<int>(input.left()), extra, &s.intercept);
         }
     }
     // Tables 9-62 and 9-68 assign only coded bands. This experiment

@@ -6,7 +6,9 @@
 #include "ace_stream.hpp"
 #include <ooa/dts_uhd_probe.hpp>
 #include <ooa/dts_uhd_objects.hpp>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <ooa/speaker_layout.hpp>
 #include <vector>
 
@@ -47,7 +49,16 @@ struct AllocationStats {
     AllocationStats& operator+=(const AllocationStats& other);
 };
 
+// Where the most recent decode stopped inside a full-range stream payload.
+struct StreamFailure {
+    unsigned stream{}, bit{};
+};
+
 class Decoder {
+public:
+    // Called once per full-range stream after it decoded, for diagnostics.
+    using Observer = std::function<void(unsigned stream, const Stream&)>;
+private:
     struct Lane {
         Stream previous;
         Synthesis synthesis;
@@ -61,6 +72,8 @@ class Decoder {
     Refinement refinement_;
     Partition partition_;
     AllocationStats stats_;
+    Observer observer_;
+    std::optional<StreamFailure> failure_;
     std::span<const Plane> pcm();
 public:
     explicit Decoder(Prediction prediction = Prediction::uniform11, Refinement refinement = Refinement::per_band,
@@ -73,6 +86,9 @@ public:
     const Format& format() const noexcept { return format_; }
     // Statistics belong to the most recent input, one AU ahead of its PCM.
     const AllocationStats& allocation_stats() const noexcept { return stats_; }
+    void observe(Observer observer) { observer_ = std::move(observer); }
+    // Set when a full-range stream payload failed to decode.
+    const std::optional<StreamFailure>& failure() const noexcept { return failure_; }
 };
 
 } // namespace ooa::dts::ace

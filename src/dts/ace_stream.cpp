@@ -185,12 +185,17 @@ void decode_stream(Bits& bits, Stream& s, const Stream* previous) {
         s.alloc_max[band] = static_cast<int>(s.active * config.alloc_max[band] +
                                             (s.channels == 2 ? config.size[band] : 0));
     }
+    s.marks[0] = bits.used();
     read_allocation(bits, s, previous);
+    s.marks[1] = bits.used();
     first_budget(s);
     refine(bits, s, s.refinement, false);
+    s.marks[2] = bits.used();
     s.unallocated = static_cast<int>(bits.left()) - std::accumulate(s.alloc.begin(), s.alloc.end(), 0);
     read_bands(bits, s);
+    s.marks[3] = bits.used();
     refine(bits, s, late_budget(s, bits.left()), true);
+    s.marks[4] = bits.used();
     scale(s);
 }
 

@@ -115,6 +115,7 @@ AllocationStats& AllocationStats::operator+=(const AllocationStats& other) {
 
 std::span<const Plane> Decoder::decode(const Packet& p, bool sync) {
     stats_ = {};
+    failure_.reset();
     const auto& fmt = p.format;
     const bool ready = !lanes_.empty();
     if (!ready) {
@@ -147,7 +148,13 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync) {
         if (sync) s.seed ^= 0x9e3779b9u * (i + 1);
         else s.seed = lane.previous.seed;
         Bits bits(p.payloads[i]);
-        decode_stream(bits, s, sync ? nullptr : &lane.previous);
+        try {
+            decode_stream(bits, s, sync ? nullptr : &lane.previous);
+        } catch (std::string_view) {
+            failure_ = StreamFailure{i, bits.used()};
+            throw;
+        }
+        if (observer_) observer_(i, s);
         if (s.coding_mode != 1 && s.coded_bands) {
             ++stats_.models[s.model];
             if (s.unallocated < 0) {

@@ -1754,9 +1754,40 @@ void inspect_ace(Input& input) try {
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll,
                 dts::ace::Prediction prediction, dts::ace::Refinement refinement,
-                dts::ace::Partition partition, std::optional<std::string_view> source, std::ostream& summary) try {
+                dts::ace::Partition partition, std::optional<std::string_view> source,
+                std::optional<std::string_view> trace_path, std::ostream& summary) try {
     DtsUhdProbe probe;
     dts::ace::Decoder decoder(prediction, refinement, partition);
+    // Diagnostics: one JSON line per decoded full-range stream, then a
+    // failure line naming the stream and its stream-relative bit position.
+    std::ofstream trace;
+    std::uint64_t access_unit = 0;
+    bool trace_sync = false;
+    if (trace_path) {
+        trace.open(std::string(*trace_path));
+        if (!trace) throw std::runtime_error("cannot open ACE trace file");
+        trace << std::setprecision(17) << std::boolalpha;
+        decoder.observe([&](unsigned stream, const dts::ace::Stream& s) {
+            const auto list = [&](const char* name, const auto& values, unsigned count) {
+                trace << ",\"" << name << "\":[";
+                for (unsigned b = 0; b < count; ++b) trace << (b ? "," : "") << values[b];
+                trace << ']';
+            };
+            trace << R"({"au":)" << access_unit << R"(,"offset":)" << input.offset << R"(,"sync":)" << trace_sync
+                  << R"(,"stream":)" << stream << R"(,"channels":)" << s.channels
+                  << R"(,"coding_mode":)" << s.coding_mode << R"(,"model":)" << s.model
+                  << R"(,"parameter":)" << s.parameter << R"(,"active":)" << s.active
+                  << R"(,"coded_bands":)" << s.coded_bands << R"(,"intercept":)" << s.intercept
+                  << R"(,"unallocated":)" << s.unallocated;
+            list("alloc", s.alloc, s.coded_bands);
+            list("refinement", s.refinement, s.coded_bands);
+            list("peak", s.peak, s.coded_bands);
+            list("marks", s.marks, static_cast<unsigned>(s.marks.size()));
+            for (unsigned c = 0; c < s.channels && c < 2; ++c)
+                list(c ? "lognorm_1" : "lognorm_0", s.lognorm[c], s.coded_bands);
+            trace << "}\n";
+        });
+    }
     const auto roles = source ? ace_source_order(*source) : std::vector<SpeakerRole>{};
     dts::ace::AllocationStats stats;
     dts::ace::Format format;
@@ -1782,9 +1813,23 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
             layout = packet.layout;
             order = dts::ace::channel_order(packet, roles);
         }
-        emit(decoder.decode(packet, frame.sync_frame));
+        trace_sync = frame.sync_frame;
+        try {
+            emit(decoder.decode(packet, frame.sync_frame));
+        } catch (std::string_view error) {
+            if (const auto& where = decoder.failure()) {
+                std::cerr << "ACE stream " << where->stream << " failed at stream bit " << where->bit
+                          << " of access unit " << access_unit << '\n';
+                if (trace)
+                    trace << R"({"au":)" << access_unit << R"(,"offset":)" << input.offset
+                          << R"(,"failed_stream":)" << where->stream << R"(,"failed_bit":)" << where->bit
+                          << R"(,"error":")" << error << "\"}\n";
+            }
+            throw;
+        }
         stats += decoder.allocation_stats();
         input.advance(frame.frame_bytes);
+        ++access_unit;
     }
     emit(decoder.finish());
     if (!units) fail(input.offset, "preroll leaves no audio to decode");
@@ -2050,6 +2095,7 @@ constexpr const char* usage =
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
     "Use --ace-partition joint (default), component or centered (experimental) for vector splits.\n"
     "Supply --ace-source-order NAME,NAME,... with known coded roles to export in declared order.\n"
+    "Use --ace-trace FILE to write per-stream allocation diagnostics as JSON lines.\n"
 #endif
 #ifdef OOA_HAVE_CODED_TRACK
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
@@ -2111,6 +2157,7 @@ int main(int argc, char** argv) {
     std::optional<dts::ace::Refinement> refinement;
     std::optional<dts::ace::Partition> partition;
     std::optional<std::string_view> ace_source;
+    std::optional<std::string_view> ace_trace;
 #else
     constexpr bool ace = false;
 #endif
@@ -2149,7 +2196,7 @@ int main(int argc, char** argv) {
         return arg == "--timeline" || arg == "--downmix-id" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
-               arg == "--ace-source-order" || arg == "--chunk-frames" ||
+               arg == "--ace-source-order" || arg == "--ace-trace" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
                arg == "--carrier-channels" || arg == "--uhd-payload";
@@ -2256,6 +2303,10 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_DTS_ACE
         if (decoding && ace && !ace_source && std::string_view(argv[i]) == "--ace-source-order") {
             ace_source = argv[i + 1];
+            continue;
+        }
+        if (decoding && ace && !ace_trace && std::string_view(argv[i]) == "--ace-trace") {
+            ace_trace = argv[i + 1];
             continue;
         }
         if (decoding && ace && !prediction && std::string_view(argv[i]) == "--ace-prediction") {
@@ -2389,7 +2440,7 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_DTS_ACE
             else if (ace) decode_ace(input, output, preroll, prediction.value_or(dts::ace::Prediction::uniform11),
                                      refinement.value_or(dts::ace::Refinement::per_band),
-                                     partition.value_or(dts::ace::Partition::joint), ace_source, summary);
+                                     partition.value_or(dts::ace::Partition::joint), ace_source, ace_trace, summary);
 #endif
 #ifdef OOA_HAVE_DCA
             else if (dca) {
