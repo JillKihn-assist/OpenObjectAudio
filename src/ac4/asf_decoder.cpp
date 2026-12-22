@@ -35,11 +35,18 @@ AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr,
 AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& group) {
     if (group.audio.size() == 1) return {};
     const auto& first = group.audio.front();
+    // Sharing across presentations is valid. Within this group each
+    // declaration needs its own signal source and fragment assembler.
+    std::vector<bool> seen(input.info.substreams.size());
     for (std::size_t k = 0; k < group.audio.size(); ++k) {
         const auto& a = group.audio[k];
         if (a.ajoc || !a.dynamic_objects)
             return {"unsupported AC-4 group (requires direct dynamic objects in every substream)"};
         if (a.lfe && k) return {"unsupported AC-4 LFE outside the first object substream"};
+        if (!a.object_count) return {"unsupported AC-4 direct object count"};
+        const auto slot = *a.substream_index;
+        if (seen[slot]) return {"unsupported repeated AC-4 audio substream in object group"};
+        seen[slot] = true;
         if (a.hsf_substream || a.sample_rate != first.sample_rate)
             return {"unsupported AC-4 sampling frequency difference between object substreams"};
     }
@@ -50,13 +57,6 @@ AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& g
 unsigned total_objects(const Ac4Group& group) {
     unsigned total = 0;
     for (const auto& a : group.audio) total += a.object_count;
-    return total;
-}
-
-// Table 55 counts tracks without an LFE coded by mono_data(1).
-unsigned fullband_objects(const Ac4Group& group) {
-    unsigned total = 0;
-    for (const auto& a : group.audio) total += a.object_count - a.lfe;
     return total;
 }
 
@@ -207,18 +207,19 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
         return {"unsupported AC-4 object coding (requires direct dynamic objects)"};
     if (!ajoc && audio.lfe && !allow_direct_lfe_)
         return {"unsupported AC-4 direct object LFE without opt-in"};
-    // OOA_AC4_OBJECT_SIGNALS_LFE_FIRST describes an LFE followed by
-    // full-band objects. A group of only an LFE has no such layout.
-    if (!ajoc && !fullband_objects(group))
-        return {"unsupported AC-4 direct object group without full-band objects"};
     // Part 2 table 55 excludes the separately coded LFE from both limits.
     if (program.md_compat == 0 || (program.md_compat >= 4 && program.md_compat < 7))
         return {"invalid AC-4 object presentation compatibility level"};
     constexpr unsigned tracks[]{0, 6, 8, 10};
-    // Direct objects of all substreams in the group share the track limit.
-    if (!ajoc && program.md_compat != 7 && fullband_objects(group) > tracks[*program.md_compat])
-        return {"AC-4 object substreams exceed md_compat level"};
-    if (ajoc && program.md_compat != 7) {
+    if (!ajoc) {
+        const auto fullband = total_objects(group) - audio.lfe;
+        if (!fullband) return {"unsupported AC-4 direct object group without full-band objects"};
+        if (program.md_compat != 7 && fullband > tracks[*program.md_compat])
+            return {"AC-4 object substreams exceed md_compat level"};
+        // Level 7 has no syntax limit. Bound the output profile before
+        // retaining fragments or allocating per-signal transform banks.
+        if (fullband > max_fullband_objects) return {"unsupported AC-4 direct object count"};
+    } else if (program.md_compat != 7) {
         if (adaptive && audio.ajoc_downmix_count - audio.lfe > tracks[*program.md_compat])
             return {"AC-4 A-JOC downmix exceeds md_compat level"};
         if (audio.object_count - audio.lfe > (program.md_compat == 3 ? 17u : 15u))
@@ -226,7 +227,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     }
     if (reconstructs(output)) {
         if ((!adaptive && audio.lfe && output != Output::ajoc_wet) || !audio.ajoc_dynamic_only ||
-            audio.object_count > max_ajoc_objects + audio.lfe)
+            audio.object_count > max_fullband_objects + audio.lfe)
             return {"unsupported AC-4 A-JOC reconstruction profile"};
     }
     const bool binds_ajoc = adaptive || reconstructs(output);

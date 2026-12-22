@@ -100,13 +100,16 @@ def flat(groups):
     return [p for g in groups for p in g]
 
 
-def group_dsi(index, fraction, entries=((0, None, 0b0100),) * 2, count=None):
+def group_dsi(index, fraction, entries=((0, None, 0b0100),) * 2, count=None, stereo=False):
     """Part 2 E.10.1/E.11.1 for one object-coded group.
 
     entries: (dsi_sf_multiplier, upmix objects for A-JOC or None, object
     composition bits bed/dynamic/ISF/reserved) per substream.
     """
-    fields = [(31, 5), (1, 3), (0, 1), (0, 2), (fraction // 2, 2), (0, 16), (0, 1), (0, 1)]
+    fields = [(31, 5), (1, 3), (0, 1), (0, 2), (fraction // 2, 2), (0, 15), (int(stereo), 1)]
+    if stereo:
+        fields += [(1, 5), (1, 24)]  # L/R presentation with two object-coded substreams.
+    fields += [(0, 2)]  # b_presentation_core_differs, b_presentation_filter
     fields += [(4, 3), (len(entries) if count is None else count, 8)]
     for shift, upmix, composition in entries:
         fields += [(shift, 2), (0, 1)]
@@ -272,6 +275,7 @@ class ContainerLanes(Base):
     def test_dsi_describes_every_lane(self):
         good = ((0, None, 0b0100),) * 2
         wrong = {
+            'stereo presentation': (dict(stereo=True), 'AC-4 presentation channel mode disagrees with dac4'),
             'width': (dict(count=1), 'AC-4 group width disagrees with dac4'),
             'second rate': (dict(entries=(good[0], (1, None, 0b0100))),
                             'AC-4 substream sampling rate disagrees with dac4'),

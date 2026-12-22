@@ -81,7 +81,7 @@ public:
     [[nodiscard]] Result decode_objects(const Input& input, bool bind_oamd = false, bool direct_qmf = false);
     // Part 2 static downmix only. The 5.X output is channel-based.
     [[nodiscard]] Result decode_ajoc_core(const Input& input);
-    static constexpr unsigned max_ajoc_objects = 17; // Full-band objects only.
+    static constexpr unsigned max_fullband_objects = 17; // Direct or reconstructed, plus optional LFE.
     static constexpr unsigned object_lfe_first = UINT32_MAX - 1;
 #ifdef OOA_HAVE_AC4_AJOC
     // Core binds the first OAMD portion. More than three full-band

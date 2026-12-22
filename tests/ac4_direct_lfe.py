@@ -109,7 +109,7 @@ def frame(seq, count, *, lfe='z', word='a', independent=True, oamd_independent=N
                          compat=compat, index=index)
 
 
-def lane_frame(seq, lanes, *, independent=True, lfe_lanes=(0,), gains=(20,)):
+def lane_frame(seq, lanes, *, independent=True, lfe_lanes=(0,), gains=(20,), compat=1):
     """lanes: (payload, full-band count) per substream; LFE in lfe_lanes."""
     fields = list(HEADER)
     total = 0
@@ -120,7 +120,7 @@ def lane_frame(seq, lanes, *, independent=True, lfe_lanes=(0,), gains=(20,)):
             fields += ([(0, 1), (1, 1), (x, 6), (y, 6), (0, 5), (3, 2), (0, 1)] if independent else [(0b0110, 4)])
         total += count
     return d.group_frame(seq, [(p, n, independent) for p, n in lanes], independent=independent,
-                         oamd=bits(fields), oamd_independent=independent, lfe=lfe_lanes)
+                         oamd=bits(fields), oamd_independent=independent, lfe=lfe_lanes, compat=compat)
 
 
 def reference(words, n=N):
@@ -176,7 +176,8 @@ class DirectLfeCli(unittest.TestCase):
         self.assertEqual(obj, alone)
         self.assertEqual((first_sample(lfe), first_sample(obj)), (first_sample(reference(LFE_WORDS)),
                                                                   first_sample(reference(OBJ_WORDS))))
-        self.assertLess(first_sample(lfe), N <= first_sample(obj))
+        self.assertLess(first_sample(lfe), N)
+        self.assertGreaterEqual(first_sample(obj), N)
 
     def test_lfe_gain_and_delay_match_full_band(self):
         # The same spectrum as the LFE and as the object: identical PCM, so
@@ -215,6 +216,21 @@ class DirectLfeCli(unittest.TestCase):
         self.assertEqual(self.decode([lane_frame(0, six)])[0]['channels'], 7)
         seven = [(audio(5, explicit=False), 5), (audio(2, explicit=False), 2)]
         self.assertIn('md_compat', self.decode([lane_frame(0, seven, lfe_lanes=())], reject=True))
+
+    def test_unrestricted_level_keeps_decoder_output_limit(self):
+        # At level 7 the limit comes from the output profile, not Table 55.
+        for explicit in (False, True):
+            with self.subTest(lfe=explicit):
+                def packet(last):
+                    lanes = [(audio(n, explicit=explicit and i == 0), n) for i, n in enumerate((5, 5, 5, last))]
+                    return lane_frame(0, lanes, lfe_lanes=(0,) if explicit else (), compat=7)
+
+                report, pcm = self.decode([packet(2)])
+                self.assertEqual(report['channels'], 17 + explicit)
+                self.assertEqual(report.get('lfe_signal_index'), 0 if explicit else None)
+                _, pair = self.decode([frame(0, 2, explicit=False)])
+                self.assertEqual(pcm[16 + explicit::17 + explicit], pair[1::2])
+                self.assertIn('unsupported AC-4 direct object count', self.decode([packet(3)], reject=True))
 
     def test_candidate_readings(self):
         # n_objects_code 2 with b_lfe. Reading B (table 60): LFE + stereo

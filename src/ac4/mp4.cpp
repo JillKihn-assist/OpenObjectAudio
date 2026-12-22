@@ -317,29 +317,26 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
         const auto& g = *selected.group;
         const auto& group = info.groups[p.groups.front()];
         if (g.count != group.audio.size()) return {.error = "AC-4 group width disagrees with dac4"};
-        if (g.count == 1) {
-            const auto& audio = group.audio.front();
+        // E.10 and §6.3.3.1.27. An object-coded group has no presentation
+        // channel mode, regardless of its width. A single bed sets it exactly.
+        const auto first_mode = group.audio.front().channel_mode;
+        if ((!first_mode || g.count == 1) && selected.channel_mode != first_mode)
+            return {.error = "AC-4 presentation channel mode disagrees with dac4"};
+        if (g.count == 1 && first_mode && *first_mode <= 10) {
             const auto& s = g.substreams.front();
-            // Annex E.10 and §6.3.3.1.27. For a single channel bed
-            // the presentation mode is the substream mode. Equal widths
-            // can identify different pairs of speakers in modes 5–10.
-            if (selected.channel_mode != audio.channel_mode)
-                return {.error = "AC-4 presentation channel mode disagrees with dac4"};
-            if (audio.channel_mode && *audio.channel_mode <= 10) {
-                // E.10.3 and Table A.27. Modes 0–10 carry no optional
-                // full-band pairs. E.10.3 omits the LFE bit, so use the
-                // exact channel mode to identify LFE in a .1 layout.
-                const auto mode = *audio.channel_mode;
-                unsigned mask = mode == 0 ? 2u : mode == 1 ? 1u : mode == 2 ? 3u : 7u;
-                if (mode >= 5) {
-                    constexpr unsigned pairs[]{3, 17, 4}; // Back, wide, top front.
-                    mask |= 1u << pairs[(mode - 5) / 2];
-                }
-                const auto optional_lfe = mode >= 4 && mode % 2 == 0 ? 1u << 6 : 0u;
-                if ((selected.channel_groups & ~optional_lfe) != mask ||
-                    (s.channel_groups & ~optional_lfe) != mask)
-                    return {.error = "AC-4 channel groups disagree with dac4"};
+            // E.10.3 and Table A.27. Modes 0–10 carry no optional
+            // full-band pairs. E.10.3 omits the LFE bit, so use the
+            // exact channel mode to identify LFE in a .1 layout.
+            const auto mode = *first_mode;
+            unsigned mask = mode == 0 ? 2u : mode == 1 ? 1u : mode == 2 ? 3u : 7u;
+            if (mode >= 5) {
+                constexpr unsigned pairs[]{3, 17, 4}; // Back, wide, top front.
+                mask |= 1u << pairs[(mode - 5) / 2];
             }
+            const auto optional_lfe = mode >= 4 && mode % 2 == 0 ? 1u << 6 : 0u;
+            if ((selected.channel_groups & ~optional_lfe) != mask ||
+                (s.channel_groups & ~optional_lfe) != mask)
+                return {.error = "AC-4 channel groups disagree with dac4"};
         }
         // Every entry describes the substream at the same declaration
         // position, including the second and later object substreams.

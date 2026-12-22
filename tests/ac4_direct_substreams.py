@@ -91,7 +91,7 @@ def group_frame(seq, lanes, *, independent=True, oamd=None, oamd_independent=Non
         presentation = bits([(0, 1), (dialnorm, 7), (0, 1), (1, 5), (0, 4)])
     if metadata is None:
         metadata = [bits([(0, 4), (1, 7), (0, 3)])] * len(lanes)
-    payloads = [None] * (2 + len(lanes))
+    payloads = [None] * (1 + max(slots))
     payloads[0], payloads[1] = presentation, oamd
     for (audio, _, _), slot, md in zip(lanes, slots, metadata):
         payloads[slot] = struct.pack('>H', len(audio) << 1) + audio + md
@@ -230,7 +230,8 @@ class DirectSubstreamsCli(unittest.TestCase):
         # until the overlap of AU 1 reaches the output.
         self.assertEqual((first_sample(pcm[0::2]), first_sample(pcm[1::2])),
                          (first_sample(reference(WORDS[0])), first_sample(reference(WORDS[1]))))
-        self.assertLess(first_sample(pcm[0::2]), N <= first_sample(pcm[1::2]))
+        self.assertLess(first_sample(pcm[0::2]), N)
+        self.assertGreaterEqual(first_sample(pcm[1::2]), N)
 
     def test_physical_order_follows_declaration(self):
         _, plain = self.decode(scenario())
@@ -290,6 +291,10 @@ class DirectSubstreamsCli(unittest.TestCase):
     def test_out_of_scope_diagnostics(self):
         lanes = [(mono('a'), 1, True), (mono('b'), 1, True)]
         first = group_frame(0, lanes)
+        # Two declarations referring to one physical payload would duplicate
+        # that signal and bind the copy to a second object's metadata.
+        self.assertIn('repeated AC-4 audio substream',
+                      self.decode([group_frame(0, lanes, slots=[2, 2])], reject=True))
         self.assertIn('LFE outside the first object substream',
                       self.decode([group_frame(0, lanes, lfe=(1,))], reject=True))
         self.assertIn('output layout change',
