@@ -83,7 +83,8 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
     for (unsigned i = 0; i < fmt.streams(); ++i)
         sizes[i] = bits.vlc({2, 7, 9, 13}, {24, 32});
     if (padded && !compact) p.padding = bits.vlc({7, 31});
-    if (bits.read((8 - bits.used() % 8) % 8)) throw "invalid_ace_header_alignment"sv;
+    // TS 103 491 §3.4 leaves alignment bit values unspecified.
+    bits.skip((8 - bits.used() % 8) % 8);
     p.header_bytes = bits.used() / 8;
     auto rest = audio.subspan(p.header_bytes);
     const auto take = [&](unsigned n) {

@@ -47,8 +47,13 @@ struct Header {
     }
 };
 
-Header mask_layout(Bits bits, unsigned index, const Format& fmt, bool strict_end) {
-    const auto mask = index < std::size(uhd_presets) ? uhd_presets[index] : bits.read(index == 14 ? 16 : 32);
+constexpr unsigned explicit_mask_bits(unsigned index) {
+    return index == 14 ? 16u : index == 15 ? 32u : 0u;
+}
+
+Header mask_layout(Bits bits, unsigned index, const Format& fmt) {
+    const auto width = explicit_mask_bits(index);
+    const auto mask = width ? bits.read(width) : uhd_presets[index];
     if (!uhd_layout_detail::valid_mask(mask)) throw "invalid_ace_channel_mask"sv;
     const bool rem = index >= 2 && bits.flag();
     Header header;
@@ -69,22 +74,23 @@ Header mask_layout(Bits bits, unsigned index, const Format& fmt, bool strict_end
         header.rem = std::move(matrix);
         if (bits.flag() && bits.flag()) header.smoothing_code = bits.read(5);
     }
-    if ((strict_end || rem) && (bits.left() >= 8 || bits.read(bits.left())))
-        throw "unsupported_ace_metadata_suffix"sv;
+    // §§4.3.3.2 and 6.3.7: the FTOC bounds this chunk. Unread bits
+    // may carry reserved extensions as well as byte alignment.
     header.layout = std::move(channels.layout);
     return header;
 }
 
-Header with_loudness(Bits bits, const Format& fmt, bool compatibility) {
-    auto parameters = read_full_mix_parameters(bits.cursor());
+Header presentation(Bits bits, const Format& fmt, bool loudness) {
+    std::shared_ptr<const DtsUhdStaticMetadata> parameters;
+    if (loudness) parameters = std::make_shared<const DtsUhdStaticMetadata>(read_full_mix_parameters(bits.cursor()));
     const auto representation = bits.read(3);
     // Table 7-23. Matrix and binaural forms also have a channel mask.
     // Parse it for disambiguation, without offering ordinary bed decoding.
     if (representation > 3) throw "unsupported_ace_presentation"sv;
     // Table 7-26: the binaural representation implies stereo.
     const auto index = representation == 3 ? 1u : bits.read(4);
-    auto header = mask_layout(bits, index, fmt, compatibility);
-    header.parameters = std::make_shared<const DtsUhdStaticMetadata>(std::move(parameters));
+    auto header = mask_layout(bits, index, fmt);
+    header.parameters = std::move(parameters);
     header.representation = representation;
     return header;
 }
@@ -176,33 +182,40 @@ SpeakerLayout read_layout(std::span<const std::uint8_t> metadata, Format& fmt, L
     if (bits.flag()) throw "invalid_ace_presentation_index"sv;
     // §7.5.2.1 omits the four scale flags. Table 7-5 also occurs on
     // the wire with four zero flags before the static metadata flag.
-    if (bits.flag()) return with_loudness(bits, fmt, false).commit(fmt);
+    if (bits.flag()) return presentation(bits, fmt, true).commit(fmt);
     if (bits.read(3)) throw "unsupported_ace_presentation"sv;
     auto longer = bits;
     const auto index = bits.read(4);
     if (!index) {
-        // Mono with explicit gain can resemble the longer form. Only
-        // the short form can identify a single channel in this case.
+        // A zero prefix also encodes an ordinary long-form layout.
+        // Only an updated mono gain can overlap its high mask indices.
         auto suffix = bits;
         const auto extended = suffix.read(4);
-        if (fmt.mono == 1 && !fmt.stereo && !fmt.lfe && extended >= 8 && suffix.left() < 16)
-            return mask_layout(bits, 0, fmt, true).commit(fmt);
-        return mask_layout(suffix, extended, fmt, false).commit(fmt);
+        // Presets 8..13 require multiple channels. A complete explicit
+        // mask takes precedence over the overlapping short gain, including
+        // for a single off-centre speaker. Keep its validation mandatory.
+        const auto mask_bits = explicit_mask_bits(extended);
+        if (fmt.mono == 1 && fmt.channels() == 1 && extended >= 8 && (!mask_bits || suffix.left() < mask_bits))
+            return mask_layout(bits, 0, fmt).commit(fmt);
+        return mask_layout(suffix, extended, fmt).commit(fmt);
     }
-    // Presets 8..13 and explicit masks 14..15 start with the same one
-    // bit as the longer form's L&D flag. Its minimum record is 19 bits
-    // (flag, 8-bit measurement, 6 profile flags, representation and gain).
-    if (index < 8 || longer.left() < 19) return mask_layout(bits, index, fmt, true).commit(fmt);
-    longer.skip(1);
+    // With four scale flags, indices 1 and 2 instead signal a matrix
+    // representation. Index 3 would imply stereo rather than the short
+    // form's 5.1. Types 4..7 fall outside the Profile 2 channel masks.
+    // A longer header with loudness needs at least 19 bits.
+    if ((index >= 3 && index < 8) || (index >= 8 && longer.left() < 19))
+        return mask_layout(bits, index, fmt).commit(fmt);
+    const bool loudness = longer.flag();
     Header compact;
     try {
-        compact = mask_layout(bits, index, fmt, true);
+        compact = mask_layout(bits, index, fmt);
     } catch (std::string_view) {
-        return with_loudness(longer, fmt, true).commit(fmt);
+        if (!loudness) throw;
+        return presentation(longer, fmt, true).commit(fmt);
     }
     Header extended;
     try {
-        extended = with_loudness(longer, fmt, true);
+        extended = presentation(longer, fmt, loudness);
     } catch (std::string_view) {
         return compact.commit(fmt);
     }

@@ -172,6 +172,10 @@ void object_gain() {
             CHECK(single.size() == 1 && single[0].role == centre);
             CHECK(lr.size() == 2 && lr[0].role == front_left && lr[1].role == front_right);
             CHECK(mono.object_gain == expected / 32768.0 && stereo.object_gain == mono.object_gain);
+            auto extended = metadata(0, 0, flags, code);
+            extended.push_back(0xab);
+            CHECK(dts::ace::read_layout(extended, mono)[0].role == centre);
+            CHECK(mono.object_gain == expected / 32768.0);
         }
         for (const int gain : {61, 62, 63})
             CHECK(failure(metadata(0, 0, flags, gain), 1, 0, 0) == "invalid_ace_object_gain");
@@ -354,6 +358,15 @@ void inline_loudness() {
     // Binaural implies two signals. The next bits cannot be read as a
     // 6.1 preset to manufacture a second interpretation.
     CHECK(read_layout(metadata(14, 0x480d, false), 2, 2, 1).size() == 7);
+    // The complete explicit mask identifies the speaker, even though
+    // its prefix can also encode a short centre gain.
+    dts::ace::Format single;
+    single.mono = 1;
+    for (unsigned index : {14u, 15u}) {
+        const auto rear = dts::ace::read_layout(metadata(index, 0x4000), single);
+        CHECK(rear[0].role == SpeakerRole::top_rear_centre && single.object_gain == 1);
+        CHECK(failure(metadata(index, 0), 1, 0, 0) == "invalid_ace_channel_mask");
+    }
     // A 16-bit mask can also be the only valid interpretation.
     CHECK(read_layout(metadata(14, 0x000b, false), 1, 1, 1).size() == 4);
 }
@@ -376,7 +389,11 @@ void invalid() {
     CHECK(failure({1, 0, 0x3c}, 1, 4, 1) == "short_dts_uhd_object_metadata");
     // Four zero scale flags, representation type 1, layout 1. Treating it
     // as an ordinary short stereo record would lose the matrix semantics.
-    CHECK(failure({1, 0, 0x88}, 0, 1, 0) == "unsupported_ace_metadata_suffix");
+    CHECK(failure({1, 0, 0x88}, 0, 1, 0) == "unsupported_ace_metadata_prefix");
+    CHECK(failure({1, 0, 0x88, 0xcd}, 0, 1, 0) == "unsupported_ace_metadata_prefix");
+    // The long form of 0x81 would name a mono layout. Only the short
+    // stereo form fits, regardless of the nonzero reserved suffix.
+    CHECK(read_layout({1, 0, 0x81, 0xcd}, 0, 1, 0).size() == 2);
     CHECK(failure({1, 0x80, 0}, 1, 0, 0) == "invalid_ace_presentation_index");
     CHECK(failure({2, 0, 0}, 1, 0, 0) == "unsupported_ace_metadata_chunk");
     CHECK(failure({1, 0x40, 0}, 1, 0, 0) == "short_ace_payload");

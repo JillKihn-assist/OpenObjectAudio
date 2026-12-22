@@ -8,6 +8,7 @@ from itertools import permutations
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -498,32 +499,47 @@ def check_lts_flag(tool):
             raise AssertionError('LTS change did not select filter zero')
 
 
-def check_refinement(tool):
+def refinement_header():
     # Equal primary residuals (+3,+3) and a 14-bit first band. The per-bin
     # estimate (-4 + 12) / 16 rounds to one bit per side. Unequal indices
     # in both passes give corrections of -3/8 and +3/8. The shape encodes
     # a positive collision at left bin zero and a negative right bin 7.
     start = '10001' + 2 * '0101' + 2 * '01' + '1' * 30 + '000' + '11110' + '0000' + '101'
     start += '01' + '000001' + '0000'  # Basic model, slope 5.
+    return start
+
+
+def refinement_units(rate=48000, mode='per-bin-tail'):
+    start = refinement_header()
     follow = spectral_prefix(True, True) + '01' + '1' + '0000'  # unary21, zero slope change.
     held = spectral_prefix(True, True) + '110' + '01' + '01'  # Model 4, k=1, zero delta.
-    for mode, suffix in (('per-bin', ''), ('per-bin-tail', '01' * 16)):
-        bits = '01' + suffix + '000000' + '1111' + '01'
+    suffix = '01' * 16 if mode == 'per-bin-tail' else ''
+    bits = '01' + suffix + '000000' + '1111' + '01'
+    return tuple(frame(pack(header + bits), True, rate=rate, sync=i == 0)
+                 for i, header in enumerate((start, follow, held)))
+
+
+def refinement_reference(ch):
+    delta = (-.375, .375)[ch]
+    levels = [3 + delta]
+    for _ in range(2):
+        levels.append(math.floor(614 * levels[-1]) / 1024 - 1 + delta)
+    return reference([(7 * ch, (-1)**ch * 2**(8.85546875 + v)) for v in levels])
+
+
+def check_refinement(tool):
+    for mode in ('per-bin', 'per-bin-tail'):
         for rate in (44100, 48000):
-            data = b''.join(frame(pack(header + bits), True, rate=rate, sync=i == 0)
-                            for i, header in enumerate((start, follow, held)))
+            data = b''.join(refinement_units(rate, mode))
             info, pcm = decode(tool, data, prediction='unary21', refinement=mode)
             if (info['first_refinement'] != mode or info['over_budget_streams'] or info['max_spare_bits']
                     or info['allocation_models'] != [0, 2, 0, 0, 1, 0]):
                 raise AssertionError(info)
-            for ch, delta in enumerate((-.375, .375)):
-                levels = [3 + delta]
-                for _ in range(2):
-                    levels.append(math.floor(614 * levels[-1]) / 1024 - 1 + delta)
-                tones = [(7 * ch, (-1)**ch * 2**(8.85546875 + v)) for v in levels]
-                compare(pcm[ch::2], reference(tones), ch)
+            for ch in range(2):
+                compare(pcm[ch::2], refinement_reference(ch), ch)
             check_preroll(tool, data, pcm, 2, [1, 2], prediction='unary21', refinement=mode)
 
+    start = refinement_header()
     short = frame(pack(start + '0' * 14), True)
     # The same AU cannot supply 32 suffix bits. A decoding error after
     # valid audio must also remove the partially written output.
@@ -604,19 +620,24 @@ def check_masking(tool):
     compare(pcm, list(map(sum, zip(*parts))), '44.1 kHz model 3')
 
 
-def check_envelope(tool):
+def envelope_payload(rate=48000):
     # Model 0. Primary residuals 0,+2,+2 followed by zeros. The rising
     # bands both receive extra bits. Thirty-nine bits remain for three
     # bands, including two first refinements and one sign per rank-zero
     # shape. The last spectral pulse is negative.
     prefix = '10001' + '001' + '101' + '0001' + '1' * 14 + '000' + '11100' + '0011'
+    sign_bit = 31 if rate == 48000 else 32
+    return pack(prefix + '0' * sign_bit + '1' + '0' * (38 - sign_bit))
+
+
+def check_envelope(tool):
     levels = (8.85546875 - .25, 10.7666015625 - .375, 12.298828125 - .375)
     lines = [reference([(i, sign * 2**level)]) for i, sign, level in zip((0, 8, 16), (1, 1, -1), levels)]
     expected = list(map(sum, zip(*lines)))
     # 48 kHz quotas 11,13,15 use 9+10+11 shape bits. At 44.1 kHz
     # quotas 11,14,14 use 9+11+11. Late refinements all have index 0.
-    for rate, sign_bit in ((48000, 31), (44100, 32)):
-        data = frame(pack(prefix + '0' * sign_bit + '1' + '0' * (38 - sign_bit)), False, rate=rate)
+    for rate in (48000, 44100):
+        data = frame(envelope_payload(rate), False, rate=rate)
         report, pcm = decode(tool, data, masking='envelope')
         compare(pcm, expected, f'{rate} Hz rising envelope')
         default = decode(tool, data)
@@ -697,9 +718,21 @@ def check_rem(tool):
                 raise AssertionError('REM changed coded PCM')
             # With one matrix each variant has at least one alignment bit.
             metadata = rem_metadata(22, compat=compat, loudness=loudness)
-            bad_padding = metadata[:-1] + bytes([metadata[-1] | 1])
-            for malformed in (metadata[:-1], bad_padding, metadata + b'\0'):
-                inspect(tool, surround(2, False, metadata=malformed), reject=True)
+            inspect(tool, surround(2, False, metadata=metadata[:-1]), reject=True)
+            reference_pair = surround(2, False, metadata=metadata) + surround(2, True)
+            fields = ('rem_matrix_count', 'smoothing_code', 'object_gain', 'uhd_static_metadata')
+            reference_rows = [[row[k] for k in fields] for row in inspect(tool, reference_pair)]
+            reference_pcm = decode(tool, reference_pair)[1]
+            changed = metadata[:-1] + bytes([metadata[-1] | 1])
+            for padded in (changed, metadata + b'\0', changed + b'\x96\xa5'):
+                # The FTOC delimits the metadata. The next predictive AU
+                # inherits its matrix, gain and optional loudness record.
+                pair = surround(2, False, metadata=padded) + surround(2, True)
+                actual = [[row[k] for k in fields] for row in inspect(tool, pair)]
+                if actual != reference_rows:
+                    raise AssertionError((actual, reference_rows))
+                if decode(tool, pair)[1] != reference_pcm:
+                    raise AssertionError('metadata extension changed coded PCM')
 
 
 def check_split_pair(tool):
@@ -941,6 +974,32 @@ def check_boundaries(tool):
             if decode(tool, padded)[1] != plain:
                 raise AssertionError('padding changed PCM')
 
+    # With a 32-bit set ID, the sync and prediction headers use 60
+    # and 52 bits. Compact headers use 21 and 13, with padding length
+    # in the trailer. Fill only the alignment bits before each payload.
+    reference_pcm = decode(tool, data * 2)[1]
+    for compact, fill, header in ((False, 0x0f, 8), (True, 0x07, 3)):
+        def aligned(predicted, padding, delta=0):
+            payload = spectral(True, predicted)
+            unit = bytearray(frame(payload, True, sync=not predicted, set_code='1' * 32,
+                                   compact=compact, padding=padding, size_delta=delta))
+            unit[-padding - len(payload) - 1] |= fill
+            return unit
+
+        first = aligned(False, 7)
+        stream = (first + aligned(True, 1)) * 2
+        rows = inspect(tool, stream)
+        if [(r['sync'], r['ace_header_bytes'], r['padding_bytes']) for r in rows] != [
+                (True, header, 7), (False, header - 1, 1)] * 2:
+            raise AssertionError(rows)
+        if decode(tool, stream)[1].tobytes() != reference_pcm.tobytes():
+            raise AssertionError('ACE header alignment changed PCM')
+        check_preroll(tool, stream, reference_pcm, 2, [1, 2, 3])
+        for delta in (-1, 1):
+            damaged = first + aligned(True, 1, delta)
+            inspect(tool, damaged, reject=True)
+            decode(tool, damaged, reject=True)
+
     # Two valid TFL/TFR pairs with different elevations (45 and 60
     # degrees). A continuous output cannot silently change geometry.
     tops = [frame(spectral(True, False), True, mask=m) for m in (0x20, 0x40000)]
@@ -967,6 +1026,32 @@ def read_androidx(path):
     if hashlib.sha256(data).hexdigest() != '3b1d5cbb9f7350fb19ddd2904ce746ae9a526a2cab9fefd7592c2892a5706919':
         raise ValueError('expected the demuxed sample_dts_uhd.ts from AndroidX Media')
     return data
+
+
+def androidx_units(data, dump):
+    """Split using the Media3 dump and verify every extracted access unit."""
+    from dts_mp4_fixture import SYNC
+    records = re.findall(r"sample (\d+):\s+time = (\d+)\s+flags = (\d+)\s+"
+                         r"data = length (\d+), hash ([0-9A-F]+)", dump.read_text(encoding="utf-8"))
+    if len(records) != 234:
+        raise ValueError(f'expected 234 AndroidX records, got {len(records)}')
+    units, offsets = [], []
+    pos = 0
+    for i, (index, time, flags, size, digest) in enumerate(records):
+        unit = data[pos:pos + int(size)]
+        # Java Arrays.hashCode(byte[]) uses signed bytes.
+        checksum = 1
+        for value in memoryview(unit).cast('b'):
+            checksum = (31 * checksum + value) & 0xffffffff
+        if (int(index), int(time), int(flags), int(digest, 16)) != (
+                i, i * N * 1_000_000 // 48000, int(unit.startswith(SYNC)), checksum):
+            raise AssertionError(f'AndroidX AU {i} differs from the Media3 dump')
+        units.append(unit)
+        offsets.append(pos)
+        pos += int(size)
+    if pos != len(data):
+        raise AssertionError('AndroidX payload size differs from the Media3 dump')
+    return tuple(units), offsets
 
 
 def androidx_lanes(units, rows):
@@ -1048,6 +1133,26 @@ def check_androidx_refinement(tool, data, reports):
         print(f'AU 139..160 pairs 2,4 {mode} ||L-R||/||L|| {ratios[0]:.6g}, {ratios[1]:.6g}')
 
 
+def check_androidx_alignment(tool, data, reports, reference_pcm):
+    # This compact 5.1.4 stream has a five-bit LFE length, then five
+    # variable-width stream lengths. Padding size, when present, is in
+    # the trailer. Invert only unused bits before each first LFE byte.
+    variant = bytearray(data)
+    for row in reports:
+        start = row['offset'] + row['bytes'] - row['audio_bytes']
+        sizes = f"{row['lfe_bytes']:05b}" + ''.join(payload_size(s['bytes']) for s in row['streams'])
+        skip = 18 if row['sync'] else 4
+        used = skip + len(sizes)
+        end = start + (used + 7) // 8
+        header = int.from_bytes(data[start:end], 'big')
+        padding = -used % 8
+        if (header >> padding) & ((1 << len(sizes)) - 1) != int(sizes, 2):
+            raise AssertionError('unexpected compact ACE stream lengths')
+        variant[end - 1] ^= (1 << padding) - 1
+    if inspect(tool, variant) != reports or decode(tool, variant)[1].tobytes() != reference_pcm.tobytes():
+        raise AssertionError('AndroidX header alignment changed the directory or the PCM')
+
+
 def check_androidx(tool, path):
     # External regression for the documented sample. The 30 Hz observation
     # and repeated reads check continuity; this sample has no PCM oracle.
@@ -1062,6 +1167,7 @@ def check_androidx(tool, path):
         raise AssertionError(info)
     if not all(map(math.isfinite, pcm)) or not all(any(pcm[i::10]) for i in range(10)):
         raise AssertionError('invalid or silent channel')
+    check_androidx_alignment(tool, data, reports, pcm)
     # Project 45 complete cycles between 0.2 and 1.7 s onto both phases.
     bass = pcm[9600 * 10:81600 * 10:10]
     step = math.tau * 30 / 48000
