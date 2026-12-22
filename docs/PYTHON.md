@@ -555,6 +555,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_decode_dts_native_express_stereo()` | `dts_native_express_stereo` | ABI 1.40。查询 `OOA_DTS_NATIVE_EXPRESS` 并核对库版本 |
 | `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
 | `library.can_decode_dts_native_ace_channel_mask()` | `dts_native_ace_channel_mask` | ABI 1.81 和原生 ACE。读取时可传入 MP4 的声道掩码 |
+| `library.can_decode_dts_native_ace_envelope_v1()` | `dts_native_ace_envelope_v1` | ABI 1.98。可选择 ACE 的逐带包络、尾带精化和长窗中心映射 |
 | `library.can_decode_dts_native_ace_partial_order()` | `dts_native_ace_partial_order` | ABI 1.95 和原生 ACE。允许角色列表中出现 `None` |
 | `library.can_decode_dts_native_ace_rem()` | `dts_native_ace_rem` | ABI 1.67。查询 ACE 的显式平滑矩阵绑定能力 |
 | `library.can_clone_dts_native_ace()` | `dts_native_ace_clone` | ABI 1.23。`OOA_DTS_NATIVE_ACE` 与 `OOA_SCENE_CLONEABLE` 按位或 |
@@ -744,6 +745,18 @@ with library.dts_reader(presentation="hd_objects_v1") as reader:
 ### DTS-UHD ACE 声道混音
 
 `presentation="native_ace_v1"` 读取以同步帧开始的 [DTS-UHD ACE 全混音](formats/dts-uhd.md)。ABI 1.23 起，解码和克隆分别查询 `can_decode_dts_native_ace()` 与 `can_clone_dts_native_ace()`。两项能力独立于 DCA 和原生 Core。旧库对两项均返回 `False`，创建 ACE 读取器会抛出 `ooa.CapabilityError`。
+
+`ace_spectral_profile` 省略或为 `"default"` 时保留原频谱规则。可显式选择 [`"envelope_v1"`](formats/dts-uhd.md#宿主频谱配置)，与 `ace_prediction` 独立。`frame.ace_info().spectral_profile` 报告当前帧使用的配置。旧库返回 `"default"`，显式请求新配置时抛出 `ooa.CapabilityError`。
+
+```python
+if library.can_decode_dts_native_ace_envelope_v1():
+    with library.dts_reader(presentation="native_ace_v1", ace_prediction="unary21",
+                            ace_spectral_profile="envelope_v1") as reader:
+        for frame in reader.decode(ooa.read_chunks("mix.dtsx")):
+            with frame:
+                meta = frame.ace_info()
+                print(meta.spectral_profile, meta.over_budget_streams, meta.max_deficit_bits)
+```
 
 ABI 1.81 起，`library.can_decode_dts_native_ace_channel_mask()` 为真时，可把解封装器读出的 `udts` 位图作为 `ace_channel_mask` 传给 `dts_reader`。例如前置左右两路为 `0x06`。位图参与每个同步帧的声明选择和校验。编码顺序由 `ace_source_order` 单独指定，矩阵行序由 `uhd_bed_order` 指定。省略位图时沿用裸流的解释规则。
 

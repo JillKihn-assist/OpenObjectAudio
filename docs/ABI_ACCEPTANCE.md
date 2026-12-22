@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.2.0 的 ABI 1.97 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.2.0 的 ABI 1.98 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -17,6 +17,20 @@
 | 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
 | 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | [C 表回放](../tests/c_api_metadata_tests.cpp)验证 OAMD 缺少屏幕时零提交、保留缓冲、重置诊断，拒绝实装方位偏差。补齐屏幕后以反序 5.1.2 重放原帧，逐样本核对八路增益与首段斜坡。覆盖所列离线上下文。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## ABI 1.98 的 ACE 频谱配置
+
+[`OOA_DTS_ACE_ENVELOPE_V1`](HOST_API.md#dts-uhd-ace-声道混合)占用 DTS 解码查询与 ACE 读取器配置中的 `0x1000`。相同数值在扬声器场景下仍表示 `OOA_SCENE_ADAPT_BED`。macOS arm64 上两版客户端的结构大小如下，单位为字节。
+
+| 结构 | 1.97（`1c41c6a`） | 1.98 |
+| --- | ---: | ---: |
+| `ooa_api_v1` | 1,192 | 1,192 |
+| `ooa_dts_config` | 168 | 168 |
+| `ooa_dts_ace_info` | 520 | 528 |
+
+[C11 宿主](../tests/dts_ace_host_tests.c)和文件 CLI 分别用两版头编译，交叉加载两版动态库。旧宿主取得完整的原视图。新宿主在 1.97 上查询和创建新配置时均收到 `OOA_UNSUPPORTED`。1.98 未启用 ACE 时组合查询返回 `OOA_OK` 且 `supported=0`。新宿主传入 520–523 字节的视图时，统计字段完整，后面的字节保持原值。新 Python 包按 ABI 与 `written_size` 读取频谱配置，分别核对两版库的默认输出。
+
+[合成和外部音频](VALIDATION.md#ace-频谱配置与时间轴)覆盖 44.1/48 kHz、分块与整包、预卷、半包克隆、重置、延迟帧及排空。测试组合包括显式平滑矩阵、容器掩码和部分声道提示。
 
 ## ABI 1.97 的场景双耳头姿快照
 
