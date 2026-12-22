@@ -15,7 +15,7 @@
 
 按 [ETSI TS 103 190-2 V1.3.1 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44)，单组动态对象的属性有两种来源。
 
-- 直接编码从同组的 `oamd_substream` 取得时序和 `oamd_dyndata_multi`。每条音频子流有 1、2、3 或 5 个全频对象，[多条子流](ac4.md#多子流直接对象)按声明次序连续编号。首条子流的[独立 LFE](ac4.md#直接对象的独立-lfe) 列在该子流首位，按非动态对象读取。独立性由 `b_oamd_ndot` 指定。
+- 直接编码从同组的 `oamd_substream` 取得时序和 `oamd_dyndata_multi`。每条全频音频子流有 1、2、3 或 5 个对象，[多条子流](ac4.md#多子流直接对象)按声明次序连续编号。内部解码器将首条子流的[独立 LFE](ac4.md#直接对象的独立-lfe) 列在信号首位，按非动态对象读取。首条子流可单独承载 LFE。C 和 Python 的直接对象读取器目前仅接受全频信号。独立性由 `b_oamd_ndot` 指定。
 - A-JOC 从音频子流的 `oamd_dyndata_single` 取得属性。自适应 Core 绑定下混信号，Full 绑定上混重构的 1–17 路全频对象，可另带 LFE，数量受[兼容级别](ac4-ajoc.md#码流选择与身份)限制。两段的独立性都由 `b_audio_ndot` 指定。位置、增益和活动状态各自预测，音频和更新按 [QMF 时钟](ac4-ajoc.md#qmf-时钟与边界)一同交付。
 
 按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性顺序与对象信号顺序一致。直接编码采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC Full 全频对象采用重构矩阵行序。有独立 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于全频对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
