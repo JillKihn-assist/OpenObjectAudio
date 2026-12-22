@@ -270,6 +270,30 @@ TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期�
 
 本次 FFmpeg 9.1 的 `spdif` 解复用器仅用于表中第一行。表中 Type IV 和 MAT 的结果限于封装对照。
 
+### dtshd 文件载波对照
+
+`ooa_streams pack` 可直接读取[单节目 DTS-HD 文件](formats/dts.md#dtshd-文件)。`STRMDATA` 的压缩 AU 全部进入封装器，文件末尾的对齐字节、元数据与创作标记留在文件层。程序以文件绝对字节位置报告错误。
+
+[互通工具](../tools/verify_transport_interop.py)使用 [dcadec 公开样本](https://github.com/foo86/dcadec-samples/tree/8665d5718888f2b9192516f86014cc3642ed653a)。FFprobe 9.1 对照 19 份原始文件、111 个 AU，共 538,996 个压缩字节。每包的文件位置、长度、SHA-256、PTS、持续时间和首包延迟均与文件目录及实际载荷一致。
+
+| 封装路径 | 文件 | AU | 与外部封装器逐字节一致 | 对照来源 |
+| --- | ---: | ---: | ---: | --- |
+| `dts` | 4 | 24 | 49,152 | FFmpeg 9.1 |
+| `dts-compatible --presentation 0` | 18 | 108 | 221,184 | FFmpeg 9.1 的 `dca_core` 与 `spdif` |
+| `dts-hd`，带 Core 的八通道载波 | 14 | 84 | 2,752,512 | FFmpeg 9.1、Kodi 21.3 |
+| `dts-hd-2ch`，带 Core 的双通道载波 | 10 | 60 | 491,520 | FFmpeg 9.1、Kodi 21.3 |
+| `dts-hd`，独立 XLL 八通道载波 | 1 | 3 | 196,608 | [FFmpeg 社区提案 24424](https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/24424) 的固定提交 `75679cb5` |
+
+各行可使用相同输入。双通道载波另有 5 个超容量样本，均在首个超限 AU 的 ExSS 位置拒绝，输出已清理。独立 XLL 的周期为 65,536 字节，超出该版本 Kodi 的 61,440 字节上限。该行只计提案版 FFmpeg 的结果。接收机的解码与扬声器时序需实机核对。
+
+```sh
+python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_host_fixture \
+  --dtshd-corpus /path/to/dcadec-samples --ffmpeg ffmpeg --ffprobe ffprobe \
+  --kodi-refs "$refs/kodi" --exss-ffmpeg "$refs/ref-build/ffmpeg"
+```
+
+`--kodi-refs` 和 `--exss-ffmpeg` 为可选参数。按下文配方准备对照版本，提案版需包含 `dtshd` 解复用器、DCA 解析器与解码器。
+
 ### 独立 ExSS 与 DTS-UHD 的外部对照
 
 [`verify_dts_transport.py`](../tools/verify_dts_transport.py) 用自写素材生成普通和分片 MP4，轨道 0 为 PCM，轨道 1 为待测流。DTS-UHD 从 MP4 选轨，使用默认 `raw` 映射封装。独立 ExSS 从同一组裸 AU 封装。两者都从队列按 257 帧读取。FEFE 的逐字节对照见[软件接收测试](#dts-uhd-的-iec-软件接收)。
@@ -495,7 +519,8 @@ python3 -B tools/verify_dts_transport.py build/ooa_streams build/ooa_dts_host_fi
   cd ref-build
   ../ffmpeg/configure --disable-everything --disable-autodetect --disable-doc --disable-debug \
     --disable-ffplay --disable-ffprobe --disable-network --enable-protocol=file,pipe \
-    --enable-demuxer=mov --enable-muxer=spdif --extra-version=exss-75679cb5
+    --enable-demuxer=mov,dtshd,dts --enable-parser=dca --enable-decoder=dca \
+    --enable-muxer=spdif --extra-version=exss-75679cb5
   make -j2 ffmpeg
 )
 ```

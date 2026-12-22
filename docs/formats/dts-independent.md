@@ -47,6 +47,20 @@ C 读取器经 Python 包装逐一选择预卷起点。从首个 XLL 同步位�
 
 另一条 5.1 试验流使用同一编码器、24 位母带和 4 Mb/s 上限。AU 10（从 0 计）的 80 位描述符以 `nuDTSHDStreamID` 结束，缺少两个版本都要求的次解码器标志。读取器返回 `short_dts_hd_header`，该变体单列在成功对照范围之外。
 
+## dtshd 文件直接读取
+
+[公开样本集](https://github.com/foo86/dcadec-samples/tree/8665d5718888f2b9192516f86014cc3642ed653a)的 19 个原始文件含 111 个 AU。使用 [`dts_corpus.py`](../../tests/dts_corpus.py) 从文件目录独立读取偏移、时钟、延迟和原长，保留编码层与节目层两份对照。以下结果来自 macOS arm64 和原生 Core、VQ、HRA、XLL 配置。
+
+| 路径 | 实测范围 |
+| --- | --- |
+| 原始文件与拆出的编码流 | `ooa_streams` 的 617,472 个编码时域声道样本及解码报告一致。`ooa inspect` 对齐 111 个 AU 的绝对文件偏移、长度、样本位置与声道身份 |
+| 裁剪与输出 | 15 份 5.1、7.1 文件的 339,968 个声道值与手工裁剪的原生解码相等。4 份 6.1 文件先经 `--adapt-bed` 渲染至 7.1，再与裸流相同适配路径的手工裁剪比较，81,920 个值相等 |
+| 跳转 | 19 份文件各 4 次，20,636 个声道值与连续导出的对应区间逐字节一致 |
+| 独立 WAV | 9 份 XLL 的 227,328 个声道样本逐位一致，其中 212,992 个经原布局导出，14,336 个取自 6.1 适配前的解码。有损输出按声道报告 RMS，[低频插值差异](dts.md#其他参考信号)保留 |
+| 压缩载波 | [FFprobe、FFmpeg 和 Kodi](../TRANSPORT_API.md#dtshd-文件载波对照)另验压缩数据、包时钟和 IEC 字节 |
+
+这 19 份文件的编码延迟都落在 AU 边界，原始节目均延伸到末帧。另用[自写输入](../../tests/dts_hd_file.py)覆盖两端的帧内裁剪和 48 kHz 兼容床换算。五个动态点对象的输入在 7.1.4 和双耳目标上对照裸流与文件读取，分别核对完整 AU、跨包预取、位置继承和重复读取。
+
 ## 复验
 
 按 [DTS 独立制样命令](dts.md#复验)使用指定版本的编码器重新生成 `$work/vectors`。原生对照需要启用 [DTS Core 与 VQ](../../third_party/etsi/README.md#dts-core-响应测量)。文件跳转还需带文件输入和扬声器渲染的 `ooa`。DCA 对照需要启用 FFmpeg 解码，`--library` 指向对应平台的共享库。以下命令从仓库根目录运行，以 macOS 为例。
@@ -56,4 +70,5 @@ python3 -B tools/verify_dts_pcm.py build-core/ooa_streams "$work/vectors"
 python3 -B tools/verify_dts_pcm.py build-full/ooa_streams "$work/vectors" --cli build-full/ooa
 python3 -B tests/dts_reference.py build-full/ooa_streams "$work/vectors" --library build-full/libooa.dylib
 python3 -B tests/dts_corpus.py build-core/ooa_streams /path/to/dcadec-samples --native --ffmpeg ffmpeg
+python3 -B tests/dts_corpus.py build-full/ooa_streams /path/to/dcadec-samples --cli build-full/ooa --ffmpeg ffmpeg
 ```

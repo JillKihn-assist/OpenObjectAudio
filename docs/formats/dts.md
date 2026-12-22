@@ -25,6 +25,27 @@ build/ooa_streams pack dts-hd input.dts output.iec
 - `backend_profile` 是基础解码器的标识，`height_units` 是实际还原四路高度的 AU 数，`fallback_units` 统计检测到的恢复或降级。文件中多种后端标识记作 `mixed`。采样率或扬声器身份变化时停止，删除本次创建的文件。输出路径必须是新文件。
 - `pack dts` 只接收独立 Core。`pack dts-compatible` 按[节目编号](../TRANSPORT_API.md#提取兼容-core)提取 Core。`pack dts-hd` 和 `pack dts-hd-2ch` 分别采用八通道与双通道 [Type IV 载波](../TRANSPORT_API.md#dts-hd-type-iv)。两者保留 Core、对齐字节和扩展子流，也可实验性封装独立 ExSS 0。4,096 刻度的 Express 使用双通道。IEC 61937 输出是压缩数据载波，禁止按 PCM 播放。
 
+## dtshd 文件
+
+文件工具按文件头 `DTSHDHDR` 识别单节目 v0 文件。目录结构见 [ATSC A/103:2014 附录 E](https://www.atsc.org/wp-content/uploads/2021/04/A103-2014.pdf#page=143)。输入须支持定位，含一个 `AUPR-HDR` 和一个 `STRMDATA`。两块的先后次序均可。读取器按块长跳过其他元数据，按物理帧长度区分编码数据和音频块末尾的 0–3 个对齐零字节。
+
+`ooa tracks` 试解首个有效帧，列出可用的解码选项。`ooa inspect` 和 `ooa render` 自动选择原生呈现，也可显式选择兼容 Core、混音或对象路径。例如对带 Core 的 MA 文件，以下命令分别检查完整节目、按目标布局渲染并读取兼容床的两个区间。`--ranges` 每行以输出采样点为单位指定起点和长度。
+
+```sh
+ooa tracks album.dtshd
+ooa inspect album.dtshd
+ooa render album.dtshd --target 7.1 -o programme.wav
+printf '512 128\n0 256\n' > ranges.txt
+ooa render album.dtshd --dts-native-core --target 5.1 --ranges ranges.txt -o core.wav
+```
+
+- `data_offset` 是音频块首个编码字节在文件中的位置。`source_byte` 和诊断偏移从文件起点计数。`inspect` 的 `start_sample` 包含编码延迟。`tracks` 的对象节目声道数按兼容声床报告，点对象及展开信号在逐帧视图中另列。
+- [表 E.11](https://www.atsc.org/wp-content/uploads/2021/04/A103-2014.pdf#page=148) 的 `encoder_delay` 与 `original_samples` 使用节目最高采样率 `container_sample_rate`。播放按半开区间取样，两个端点分别向上取整到所选 PCM 时钟。96 kHz 的 `[537, 1538)` 对应 48 kHz 兼容床的 `[269, 769)`。`--ranges` 从裁剪后的第一个样本起算。
+- 延迟覆盖初始 XLL 等待段时，读取器先预卷。若解码需要跳过有效音频，`tracks` 会列出 `--dts-start-at-xll`。节目完全落在必需的预卷段内时，该呈现没有可导出的样本。
+- `ooa_streams inspect dts`、`decode` 和 [`pack`](../TRANSPORT_API.md#dtshd-文件载波对照)使用完整编码顺序，包括预热和尾部 AU。C 读取器、Python 读取器和传输 API 继续接收宿主分离出的编码数据。
+
+[文件测试](../../tests/dts_hd_file.py)覆盖变长帧、后置节目头、部分 AU 裁剪、跨包 XLL、异频评论轨、Express 和对象场景。外部样本与声道对照见[直接读取验证](dts-independent.md#dtshd-文件直接读取)。
+
 ## ExSS 0 节目选择
 
 从 `ooa tracks` 返回的 `dts_presentations` 中选择节目。`--stream` 指定容器轨号，`--presentation` 指定该轨的节目编号，两者从 0 开始。以下示例假定轨道 1 的第二个节目带有 Core。前两条命令检查目录与帧信息，第三条按编码顺序导出交织样本。
