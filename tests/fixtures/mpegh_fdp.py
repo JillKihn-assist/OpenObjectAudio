@@ -62,31 +62,26 @@ class History:
     earlier: list = field(default_factory=lambda: [0] * LINES)
 
 
-def predict(history, lines, top, index, s1, s2):
-    """Return the integer estimates for one long transform.
-
-    lines maps a line to (q, scale). top is the end of max_sfb.
-    """
+def predict(history, top, index, s1, s2):
+    """Sum the lines covered by each harmonic of a long transform."""
     estimate = [0] * LINES
     if top <= LINES or index is None:
         return estimate
     step = spacing(index)
-    position, update, a, b = -128, 256, 0, 0
-    for i in range(LINES):
-        if abs(256 * i - position) < 384:
-            total = a * history.previous[i] + b * history.earlier[i]
+    # A line i is centred at i + 1/2. For a harmonic h = centre / 256,
+    # the open 1.5-bin neighbourhood is h - 2 < i < h + 1. The minimum
+    # spacing is three bins, so these intervals are disjoint.
+    for centre in range(step, (LINES + 1) * 256, step):
+        whole, fraction = divmod(centre - 128, 256)
+        phase = min(fraction, 256 - fraction)
+        a = s1[phase] if whole % 2 else -s1[phase]
+        start = centre // 256 - 1
+        stop = (centre + 255) // 256 + 1
+        for i in range(start, min(stop, LINES)):
+            total = a * history.previous[i] + s2[phase] * history.earlier[i]
             assert abs(total) < 2 ** 31
             value = (abs(total) + 16384) >> 15
             estimate[i] = -value if total < 0 else value
-        if 256 * i == update:
-            position += step
-            phase = position & 255
-            if phase > 128:
-                phase = 256 - phase
-            a, b = s1[phase], s2[phase]
-            if (position >> 8) % 2 == 0:
-                a = -a
-            update = 256 + ((position + 128) >> 8) * 256
     return estimate
 
 
@@ -148,7 +143,7 @@ class Decoder:
                 estimate = [0] * LINES
             else:
                 index = None if frame.independent else channel.fdp
-                estimate = predict(prior, lines, channel.top, index, self.s1, self.s2)
+                estimate = predict(prior, channel.top, index, self.s1, self.s2)
                 self.history[ch] = advance(prior, lines, channel.top, estimate)
             for i, value in enumerate(estimate):
                 bins[i] += 512 * value

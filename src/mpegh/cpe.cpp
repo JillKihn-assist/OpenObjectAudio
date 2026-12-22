@@ -42,9 +42,6 @@ constexpr unsigned long_bands = 49, short_bands = 14;
 constexpr unsigned max_group_bands = std::max(long_bands, 8 * short_bands);
 using Spectrum = std::array<double, n>;
 using Context = std::array<std::uint8_t, n / 2>;
-// Frequency-domain prediction covers the first 132 lines of a 48 kHz
-// long transform, which is also the end of scale-factor band 19.
-constexpr unsigned fdp_lines = 132;
 static_assert(std::is_same_v<kiss_fft_scalar, double>);
 
 enum class Sequence { only_long = 0, long_start = 1, eight_short = 2, long_stop = 3, stop_start, initial };
@@ -59,17 +56,25 @@ bool short_tail(Sequence sequence) {
            sequence == Sequence::stop_start;
 }
 
+#ifdef OOA_HAVE_MPEGH_FDP
+// Frequency-domain prediction covers the first 132 lines of a 48 kHz
+// long transform, which is also the end of scale-factor band 19.
+constexpr unsigned fdp_lines = 132;
+
 // The two preceding integer reconstructions of each predicted line,
 // in units of 2^-9 of the dequantized spectrum.
 struct FdpHistory {
     std::array<std::int16_t, fdp_lines> previous{}, earlier{};
 };
+#endif
 
 struct ChannelHistory {
     Sequence sequence{Sequence::initial};
     bool kbd{};
     Context context{};
+#ifdef OOA_HAVE_MPEGH_FDP
     FdpHistory fdp{};
+#endif
 };
 struct Signal {
     ChannelHistory history, pending;
@@ -271,6 +276,7 @@ struct Tns {
     }
 };
 
+#ifdef OOA_HAVE_MPEGH_FDP
 // ISO/IEC 23008-3 frequency-domain prediction, in the integer form shared
 // by the Fraunhofer and Ittiam decoders. Every FD channel updates its
 // history, even without the tool. Prediction applies to the coded spectrum
@@ -308,7 +314,6 @@ void predict(const Windows& windows, std::span<const int> scales, std::span<cons
     const unsigned end = offsets[active];
     std::array<std::int32_t, fdp_lines> estimate{};
     if (harmonic) {
-#ifdef OOA_HAVE_MPEGH_FDP
         // Track the harmonic grid. Lines within 1.5 bins of the current
         // harmonic use its second-order predictor. The taps are Q15 and
         // |s1| + |s2| <= 67584, so the sum stays within 32-bit range.
@@ -330,9 +335,6 @@ void predict(const Windows& windows, std::span<const int> scales, std::span<cons
                 update = 256 + ((position + 128) >> 8) * 256;
             }
         }
-#else
-        throw "unsupported MPEG-H FDP"sv;
-#endif
     }
     for (unsigned band = 0; band < active; ++band) {
         const int j = scales[band] - 121;
@@ -347,30 +349,42 @@ void predict(const Windows& windows, std::span<const int> scales, std::span<cons
     }
     for (unsigned i = 0; i < end; ++i) spectrum[i] += 512. * estimate[i];
 }
+#endif
 
 void channel(BitReader& bits, const Windows& windows, int scale, bool independent, Tns* tns,
-             std::span<const std::uint8_t> previous, std::span<std::uint8_t> current,
-             Spectrum& spectrum, const FdpHistory& history, FdpHistory& next, bool lfe) {
+             Signal& signal, bool lfe) {
     const auto bands = windows.bands;
     if (read(bits, 1)) throw "unsupported MPEG-H LTPF"sv;
+#ifdef OOA_HAVE_MPEGH_FDP
     int spacing = -1;
+    std::array<int, max_group_bands> scales;
+    std::array<int, fdp_lines> quant{};
+#endif
     if (!independent && windows.length == n && read(bits, 1)) {
         if (lfe) throw "invalid MPEG-H LFE FDP"sv;
+#ifdef OOA_HAVE_MPEGH_FDP
         spacing = static_cast<int>(read(bits, 8));
+#else
+        throw "unsupported MPEG-H FDP"sv;
+#endif
     }
     if (read(bits, independent ? 2 : 1)) throw "unsupported MPEG-H alias symmetry"sv;
     std::array<double, max_group_bands> levels;
-    std::array<int, max_group_bands> scales;
     for (unsigned i = 0; i < windows.groups * bands; ++i) {
         if (i) scale += scale_delta(bits);
         if (scale < 0 || scale > 255) throw "invalid MPEG-H scale factor"sv;
+#ifdef OOA_HAVE_MPEGH_FDP
         scales[i] = scale;
+#endif
         levels[i] = std::exp2((scale - 100) * .25);
     }
     if (tns) tns->parse(bits, windows);
 
     // ISO/IEC 23003-3 Table 34 and §7.4.3. A reset applies to window
     // zero only. Remap the last window by the ratio of transform sizes.
+    const auto prior_length = signal.history.sequence == Sequence::eight_short ? short_n : n;
+    const auto previous = std::span(signal.history.context).first(prior_length / 2);
+    const auto current = std::span(signal.pending.context).first(windows.length / 2);
     const bool reset = independent || read(bits, 1);
     Context mapped{};
     auto prior = std::span(mapped).first(current.size());
@@ -383,8 +397,8 @@ void channel(BitReader& bits, const Windows& windows, int scale, bool independen
         }
     }
     const auto* offsets = windows.offsets;
+    auto& spectrum = signal.spectrum;
     spectrum.fill(0);
-    std::array<int, fdp_lines> quant{}; // Signed integers of the long transform.
     for (unsigned w = 0; w < n / windows.length; ++w) {
         auto bins = std::span(spectrum).subspan(w * windows.length, offsets[bands]);
         if (w) std::ranges::copy(current, prior.begin());
@@ -395,13 +409,18 @@ void channel(BitReader& bits, const Windows& windows, int scale, bool independen
                 auto& q = bins[k];
                 if (q == 0) continue;
                 const bool positive = read(bits, 1);
+#ifdef OOA_HAVE_MPEGH_FDP
                 if (windows.length == n && k < fdp_lines) quant[k] = positive ? int(q) : -int(q);
+#endif
                 q = (positive ? q : -q) * std::cbrt(q) * level;
             }
         }
     }
     if (read(bits, 1)) throw "unsupported MPEG-H FAC"sv;
-    predict(windows, scales, quant, spacing, independent ? FdpHistory{} : history, next, spectrum);
+#ifdef OOA_HAVE_MPEGH_FDP
+    static constexpr FdpHistory empty{};
+    predict(windows, scales, quant, spacing, independent ? empty : signal.history.fdp, signal.pending.fdp, spectrum);
+#endif
 }
 
 unsigned read_bands(BitReader& bits, bool shorts) {
@@ -441,10 +460,7 @@ void read_signal(BitReader& bits, bool independent, Signal& s, Tns* tns, Windows
     if (lfe && w.code != Sequence::only_long) throw "invalid MPEG-H LFE window"sv;
     s.pending.sequence = transition(s.history.sequence, w.code);
     s.pending.kbd = w.kbd;
-    const auto prior_length = s.history.sequence == Sequence::eight_short ? short_n : n;
-    channel(bits, w, gain, independent, tns,
-            std::span(s.history.context).first(prior_length / 2),
-            std::span(s.pending.context).first(w.length / 2), s.spectrum, s.history.fdp, s.pending.fdp, lfe);
+    channel(bits, w, gain, independent, tns, s, lfe);
 }
 
 // An LFE element has neither core_mode nor tns_data_present. A normal

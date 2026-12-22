@@ -375,7 +375,6 @@ void arithmetic_bounds() {
     compare(pcm, 0, wave({{0, 1, 188}}), high);
     compare(pcm, 1, {});
 }
-} // namespace
 
 void frequency_domain_prediction() {
     // A dedicated LFE never carries FDP: gain 0, ONLY_LONG, sine, max_sfb 0,
@@ -396,15 +395,16 @@ void frequency_domain_prediction() {
         0x08, 0x56, 0x2b, 0x1c, 0x80, 0x7f, 0xa0, 0x00, 0x0f, 0xc4, 0x76, 0x9d, 0x8f, 0x8d, 0x6c, 0xfe, 0xc8, 0x38,
         0xf4, 0x25, 0x18, 0xbc, 0x1f, 0xff, 0x68, 0x00, 0x00, 0xe6, 0x6e, 0x60, 0xe7, 0xbf, 0xa0,
     };
+    auto decoder = stereo();
+    Pcm pcm;
+    CHECK(decoder.decode(payload(first), pcm).empty());
+#ifdef OOA_HAVE_MPEGH_FDP
     constexpr std::uint8_t third[]{
         0x08, 0x56, 0x27, 0x1c, 0x80, 0x00, 0x00, 0x7e, 0xd1, 0x9f, 0xd1, 0x8b, 0xc1, 0xff, 0xf6, 0x80, 0x00, 0x0f,
         0x53, 0x7e, 0x00,
     };
-    auto decoder = stereo();
-    Pcm pcm, expected;
-    CHECK(decoder.decode(payload(first), pcm).empty());
-#ifdef OOA_HAVE_MPEGH_FDP
     auto copy = stereo();
+    Pcm expected;
     CHECK(copy.decode(payload(first), expected).empty());
     CHECK(copy.decode(payload(second), expected, false).empty());
     CHECK(copy.decode(payload(third), expected, false).empty());
@@ -431,6 +431,7 @@ void frequency_domain_prediction() {
     CHECK(decoder.decode(payload(second), pcm, false) == "unsupported MPEG-H FDP");
 #endif
 }
+} // namespace
 
 int main() {
     frequency_domain_prediction();

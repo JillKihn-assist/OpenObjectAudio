@@ -736,13 +736,14 @@ directory.mkdir()
                         consumer = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo / source)])
                         self.assertIn(f"-DOOA_EXPECTED_FEATURES={features}", consumer)
 
-    def test_reused_sdk_tree_clears_local_mpegh_hoa_tables(self):
+    def test_reused_sdk_tree_clears_local_mpegh_tables(self):
         (self.repo / "CMakeLists.txt").write_text("""
 cmake_minimum_required(VERSION 3.20)
 project(local_nodes NONE)
 set(OOA_MPEGH_HOA_NODES "" CACHE FILEPATH "Local nodes")
 set(OOA_MPEGH_HOA_HUFFMAN "" CACHE FILEPATH "Local Huffman input")
 set(OOA_MPEGH_HOA_CODEBOOK "" CACHE FILEPATH "Local vector codebooks")
+set(OOA_MPEGH_FDP "" CACHE FILEPATH "Local prediction coefficients")
 """)
 
         def configure(command, log, **kwargs):
@@ -758,7 +759,9 @@ set(OOA_MPEGH_HOA_CODEBOOK "" CACHE FILEPATH "Local vector codebooks")
             subprocess.run(["cmake", "-S", self.repo, "-B", tree,
                             f"-DOOA_MPEGH_HOA_NODES={self.base / '900.txt'}",
                             f"-DOOA_MPEGH_HOA_HUFFMAN={self.base / 'rom.c'}",
-                            f"-DOOA_MPEGH_HOA_CODEBOOK={self.base / 'rom.c'}"], capture_output=True, check=True)
+                            f"-DOOA_MPEGH_HOA_CODEBOOK={self.base / 'rom.c'}",
+                            f"-DOOA_MPEGH_FDP={self.base / 'ia_core_coder_rom.c'}"], capture_output=True, check=True)
+            self.assertTrue(build_sdk.cmake_cache(tree)["OOA_MPEGH_FDP"])
             self.assertTrue(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_CODEBOOK"])
             self.assertTrue(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_HUFFMAN"])
             self.assertTrue(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_NODES"])
@@ -767,6 +770,7 @@ set(OOA_MPEGH_HOA_CODEBOOK "" CACHE FILEPATH "Local vector codebooks")
             self.assertEqual(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_NODES"], "")
             self.assertEqual(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_HUFFMAN"], "")
             self.assertEqual(build_sdk.cmake_cache(tree)["OOA_MPEGH_HOA_CODEBOOK"], "")
+            self.assertEqual(build_sdk.cmake_cache(tree)["OOA_MPEGH_FDP"], "")
 
     def assert_c_scratch_cleaned(self):
         self.assertEqual(self.c_ctest_runs, 1)

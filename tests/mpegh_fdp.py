@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,16 +33,18 @@ def raw(sequence, before=None):
 
 class Availability(unittest.TestCase):
     def test_flagged_dependent_long_window(self):
-        # Without the local tap table, the first dependent AU that predicts
-        # reports the tool. The independent AU before it still decodes.
-        with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
-            first, second = payloads(VOICED)[:2]
-            self.assertEqual(reader.push(first)[1].frames, N)
-            with self.assertRaises(ooa.Error) as error:
-                reader.push(second)
-            self.assertEqual(error.exception.status_name, 'unsupported')
-            self.assertEqual(error.exception.diagnostic['message'], 'unsupported MPEG-H FDP')
-            self.assertEqual(error.exception.diagnostic['access_unit'], 1)
+        # The disabled decoder stops at fdp_data_present even when the
+        # following spacing index is incomplete or the band limit is low.
+        first, second = payloads(VOICED)[:2]
+        for au in (second, second[:4], payloads(NARROW)[1]):
+            with self.subTest(size=len(au)), \
+                    library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
+                self.assertEqual(reader.push(first)[1].frames, N)
+                with self.assertRaises(ooa.Error) as error:
+                    reader.push(au)
+                self.assertEqual(error.exception.status_name, 'unsupported')
+                self.assertEqual(error.exception.diagnostic['message'], 'unsupported MPEG-H FDP')
+                self.assertEqual(error.exception.diagnostic['access_unit'], 1)
 
 
 class Base(unittest.TestCase):
@@ -61,12 +64,13 @@ class Base(unittest.TestCase):
         with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
             return list(reader.decode(payloads(sequence)))
 
-    def check(self, blocks, expected, offset=0):
+    def check(self, blocks, expected):
+        self.assertEqual(len(blocks) * N, len(expected))
         for i, block in enumerate(blocks):
             self.assertEqual((block.frames, block.channels), (N, 2))
             for n in range(N):
                 for ch in range(2):
-                    want = expected[(offset + i) * N + n][ch]
+                    want = expected[i * N + n][ch]
                     # 3e-8 absolute plus one binary32 step of the output sample.
                     error = abs(block.pcm[2 * n + ch] - want) / (3e-8 + 1.2e-7 * abs(want))
                     self.assertLessEqual(error, 1., f'AU {i}, sample {n}, channel {ch}')
@@ -199,16 +203,14 @@ class Files(Base):
             return json.loads(result.stdout), target.read_bytes()
 
     def test_cli_matches_reader(self):
-        import array
         for vectors in (VOICED, TRANSITIONS):
-            expected = [x for b in self.decode(vectors) for x in b.pcm]
+            expected = [struct.pack(f'<{2 * N}f', *b.pcm) for b in self.decode(vectors)]
             info, data = self.run_tool(raw(vectors))
             self.assertEqual((info['channels'], info['frames'], info['access_units']),
                              (2, len(vectors) * N, len(vectors)))
-            self.assertEqual(array.array('f', data).tolist(), expected)
+            self.assertEqual(data, b''.join(expected))
             info, data = self.run_tool(raw(vectors), '--preroll', '2')
-            self.assertEqual(array.array('f', data).tolist(), expected[2 * 2 * N:])
-
+            self.assertEqual(data, b''.join(expected[2:]))
 
 
 if __name__ == '__main__':

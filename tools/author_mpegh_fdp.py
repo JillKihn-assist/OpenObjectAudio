@@ -140,9 +140,7 @@ class Writer:
 
     def bands(self, channel, shape):
         offsets = self.tables.short if shape == 'short' else self.tables.long
-        top = channel.top if shape != 'short' else channel.top
-        count = offsets.index(top)
-        return offsets, count
+        return offsets, offsets.index(channel.top)
 
     def scales(self, channel, offsets, count, width):
         """One scale per band. Bands without terms step towards the next defined
@@ -213,7 +211,7 @@ class Writer:
     def frame(self, frame, reset=(True, True), tns_on_lr=False, prefix=''):
         """prefix carries extension element bits that precede the CPE."""
         common = frame.channels[0].top == frame.channels[1].top or frame.stereo
-        tns = [None if r is None else r for r in frame.tns]
+        tns = frame.tns
         out = str(int(frame.independent)) + prefix + '00' + str(int(any(t is not None for t in tns)))
         out += str(int(bool(common)))
         offsets, count = self.bands(frame.channels[0], frame.shape)
@@ -305,7 +303,7 @@ def closed_loop(targets, scale, indices, s1, s2, tops=None, shapes=None):
         top = tops[t] if tops else BAND_21
         shape = shapes[t] if shapes else 'long'
         prior = History() if t == 0 else history
-        estimate = predict(prior, {}, top, indices[t], s1, s2) if top else [0] * LINES
+        estimate = predict(prior, top, indices[t], s1, s2)
         terms, lines = [], {}
         for k in range(top):
             residual = target[k] - (512 * estimate[k] if k < LINES else 0)
