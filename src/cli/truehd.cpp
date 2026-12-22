@@ -17,11 +17,9 @@ bool truehd_rate_supported(const ooa_api_v1& api, int rate) {
 TruehdSource truehd_source(const fs::path& path, std::optional<unsigned> stream, bool listing, bool available) {
     if (!fs::is_regular_file(path)) return TruehdSource::other;
     std::ifstream input(path, std::ios::binary);
-    std::array<unsigned char, 8> prefix;
-    if (!input.read(reinterpret_cast<char*>(prefix.data()), prefix.size())) return TruehdSource::other;
-    if (prefix[4] == 0xf8 && prefix[5] == 0x72 && prefix[6] == 0x6f && prefix[7] == 0xba)
-        return TruehdSource::raw;
+    if (TruehdRawInput::recognizes(input)) return TruehdSource::raw;
     if (listing) return TruehdSource::other;
+    input.clear();
     input.seekg(0);
     if (!TruehdContainer::recognizes(input)) return TruehdSource::other;
     auto context = open_input(path, true);

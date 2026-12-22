@@ -15,6 +15,7 @@ from streams_oracle import encode, exact, worker
 from transport_cli import chain
 from truehd_containers import access_units
 from truehd_pcm import AU_FRAMES
+from truehd_probe import SMPTE_TIMESTAMP
 from truehd_render_clock import stream
 
 
@@ -95,6 +96,8 @@ def mat_tails(tool, ff):
         # from this extra AU belongs to the periods compared here.
         reference = remux(ff, source + units[-1], 'truehd', 'spdif')
         exact(f'{label} tail {tail}/24', wire, reference, periods * 61440)
+        stamped = worker(tool, 'truehd', SMPTE_TIMESTAMP + source)
+        exact(f'{label} SMPTE', stamped, reference, periods * 61440)
 
     # Cross a full 16-bit clock cycle before the final period. An odd period
     # count places the extra AU between FFmpeg's 16-AU major syncs.

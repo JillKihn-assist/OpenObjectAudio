@@ -11,8 +11,8 @@ import unittest
 from truehd_fourth import THREE, evolution, fourth, matrix, minor
 from truehd_render import LAYOUTS, RAMP_64, RenderCase, points, timeline
 from truehd_matrix import rate_vector, six_channel, segment
-from truehd_probe import unit
-from truehd_render_clock import FRAMES, WRAP, stream
+from truehd_probe import SMPTE_TIMESTAMP, unit
+from truehd_render_clock import FRAMES, WRAP, levels, stream
 
 
 class SeekCase(RenderCase):
@@ -56,6 +56,14 @@ class SeekCase(RenderCase):
 
 
 class SeekTests(SeekCase):
+    def test_smpte_file_checkpoints(self):
+        # The index crosses multiple input buffers. Restore at later AUs
+        # and at byte zero, where the first physical AU follows the stamp.
+        data = stream(3200)
+        pcm = b''.join(struct.pack('<3f', *(x / 512 for x in levels(i))) * 40 for i in range(80))
+        self.check_ranges(SMPTE_TIMESTAMP + data, pcm, 3, [(3111, 89), (0, 66), (1239, 120), (3111, 89)],
+                          '--presentation', '3', '--interval', '120')
+
     def test_copied_surround_bed_across_wrap(self):
         # Four restart intervals, starting 320 samples before clock wrap.
         data = bytearray()

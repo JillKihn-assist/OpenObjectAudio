@@ -50,8 +50,9 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
     std::span<const ooa::SpeakerRole> speakers;
     std::vector<ooa::OamdSlot> slots;
     unsigned index = 0, rate = 0;
-    const auto failed = [](const ooa::TruehdPcmResult& result) {
-        std::cerr << "TrueHD AU at byte " << result.byte_offset << ": " << result.error << '\n';
+    const auto failed = [&](const ooa::TruehdPcmResult& result) {
+        std::cerr << "TrueHD AU at byte " << input.timestamp().size() + result.byte_offset
+                  << ": " << result.error << '\n';
         return false;
     };
     const auto fill = [&](unsigned count) {

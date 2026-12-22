@@ -143,9 +143,9 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     }
 #endif
     input.output_format(channels * 4, delay_remaining);
-    const auto failed = [](const TruehdRenderResult& result) {
-        std::cerr << "TrueHD AU at byte " << result.byte_offset << ": " << result.error;
-        std::cerr << '\n';
+    const auto failed = [&](const TruehdRenderResult& result) {
+        std::cerr << "TrueHD AU at byte " << input.timestamp().size() + result.byte_offset
+                  << ": " << result.error << '\n';
         return false;
     };
     const auto fill = [&](unsigned count) {
@@ -184,7 +184,7 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
             auto bed = ooa::detail::truehd_bed(block, options.config.target);
             const auto result = ears->process_bed(std::move(bed));
             if (!result.audio) {
-                std::cerr << "Binaural rendering failed at byte " << block.byte_offset << '\n';
+                std::cerr << "Binaural rendering failed at byte " << input.timestamp().size() + block.byte_offset << '\n';
                 return false;
             }
             return write(result.audio->planes, block.frames);

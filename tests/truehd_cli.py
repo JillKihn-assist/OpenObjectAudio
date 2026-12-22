@@ -14,7 +14,7 @@ from truehd_containers import access_units, audible, matroska, mp4, segmented_tr
 from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
 from truehd_fourth import THREE, evolution, fourth
-from truehd_probe import MIXED
+from truehd_probe import MIXED, SMPTE_TIMESTAMP
 from truehd_render import FRAME_BYTES_51, RenderCase, points, timeline
 from truehd_render_clock import levels, stream
 from truehd_render_isf import EXPANDED, mixed_stimulus
@@ -130,6 +130,23 @@ class TruehdCliTests(RenderCase):
                 order = [entry['name'] for entry in segment['channel_order']]
                 self.assertEqual(order[offset:offset+2], [pair + '_left', pair + '_right'])
                 self.assertEqual(order[-1], 'top_rear_right')
+
+    def test_smpte_mixed_programme(self):
+        data, _ = mixed_stimulus()
+        raw = self.source('mixed.thd', data)
+        stamped = self.source('stamped.mlp', SMPTE_TIMESTAMP + data)
+        for command in ('tracks', 'programmes', 'inspect'):
+            with self.subTest(command=command):
+                self.assertEqual(self.invoke(command, stamped), self.invoke(command, raw))
+        # The elementary byte clock, OAMD updates and all 14 signal columns
+        # remain aligned through the second major sync and its permutation.
+        rows = self.invoke('decode', raw, '--scene')
+        pcm = wav_payload(self.wav)
+        self.assertEqual(self.invoke('decode', stamped, '--scene', '--overwrite'), rows)
+        self.assertEqual(wav_payload(self.wav), pcm)
+        if self.has_isf:
+            rendered = self.invoke('render', stamped, '--target', '7.1.4', '--overwrite')
+            self.check_wave(rendered, 12, self.render(data, '7.1.4'))
 
     def test_overlap_profile(self):
         # The profile and the optional coefficient bundle are separate capabilities.

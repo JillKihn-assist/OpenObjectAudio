@@ -13,6 +13,7 @@ from truehd_eight import pcm, surround
 from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_matrix import rate_vector
 from truehd_pcm import AU_FRAMES
+from truehd_probe import SMPTE_TIMESTAMP
 from truehd_render import FRAME_BYTES_51, RAMP_64, RenderCase, points, timeline
 
 
@@ -126,6 +127,15 @@ class ContainerTests(RenderCase):
             with self.subTest(tool=command[0], options=options, spans=spans):
                 expected = None if spans is None else audible(raw, spans, stride)
                 self.check_tool(data, [*command, *options], expected)
+
+    def test_smpte_file_header(self):
+        data = SMPTE_TIMESTAMP + self.raw
+        self.check(data, [(0, 353)])
+        self.check(data, [(315, 353)], '--start-sample', '315', '--frames', '38')
+        # A timestamp belongs to the file, never to an AU inside a Block.
+        self.check(matroska((0, data, 0)), None)
+        for invalid in (SMPTE_TIMESTAMP[:13], SMPTE_TIMESTAMP * 2 + self.raw, data[:-1]):
+            self.check(invalid, None)
 
     def test_probe_stream_coordinates(self):
         both = mp4((self.aus, 48000, 0, 353), (self.aus, 90000, 72, 264))

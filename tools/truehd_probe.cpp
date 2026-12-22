@@ -5,7 +5,6 @@
 #include "../src/truehd_oamd.hpp"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <fstream>
 #include <iostream>
@@ -204,29 +203,22 @@ int main(int argc, char** argv) try {
     OamdDecoder embedded_decoder;
     std::vector<OamdSlot> embedded_slots;
     std::uint64_t payloads{}, last_target{};
-    std::uint64_t units{}, majors{}, last_major{}, prefix{};
+    std::uint64_t units{}, majors{}, last_major{};
     std::optional<Anchor> anchor;
     selection.frames = 0; // Report coded AUs without walking empty edits.
     TruehdInput source(input, path, selection);
     // The probe reports each coded AU once, even where MP4 edits replay it.
     source.skip_replays();
     const auto stream = source.stream_index();
-    for (;;) {
-        auto bytes = source.next();
-        if (bytes.empty()) break;
-        // §5.2 gives priority to a major sync at byte 4 even if the length word
-        // resembles the optional timestamp. Preserve the timestamp as raw hex.
-        constexpr std::array<std::uint8_t, 4> fba{0xf8, 0x72, 0x6f, 0xba};
-        if (!stream && !units && bytes.size() >= 2 && bytes[0] == 1 && bytes[1] == 0x10 &&
-            (bytes.size() < 8 || !std::equal(fba.begin(), fba.end(), bytes.begin() + 4))) {
-            if (bytes.size() < 16) return fail("short_timestamp", 0);
-            constexpr auto digits = "0123456789abcdef";
-            std::cout << R"({"type":"timestamp","raw":")";
-            for (auto byte : bytes.first(16)) std::cout << digits[byte >> 4] << digits[byte & 15];
-            std::cout << "\"}\n";
-            prefix = 16;
-            bytes = bytes.subspan(16);
-        }
+    auto bytes = source.next();
+    const auto prefix = source.timestamp().size();
+    if (prefix) {
+        constexpr auto digits = "0123456789abcdef";
+        std::cout << R"({"type":"timestamp","raw":")";
+        for (auto byte : source.timestamp()) std::cout << digits[byte >> 4] << digits[byte & 15];
+        std::cout << "\"}\n";
+    }
+    for (; !bytes.empty(); bytes = source.next()) {
         while (!bytes.empty()) {
             auto result = probe.push(bytes);
             result.byte_offset += prefix;

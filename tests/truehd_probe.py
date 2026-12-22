@@ -46,6 +46,7 @@ MIXED = '2f9ed3880c82'
 BED = '2f9ef08bfe00'
 DYNAMIC = '1f9ebc00'
 ISF = '1f9e9120'
+SMPTE_TIMESTAMP = bytes.fromhex('01100012003400560007000a00000000')
 
 
 def major(meaning=MIXED, info=0xfc, ext=3, count=4, rate=0):
@@ -245,7 +246,7 @@ class TruehdTests(unittest.TestCase):
         self.probe(b, error='requires_fba_major')
 
     def test_rates_and_file_structure(self):
-        prefix = bytes.fromhex('01100012003400560007000a00000000')
+        prefix = SMPTE_TIMESTAMP
         for code, hz, frames in [(0, 48000, 40), (1, 96000, 80), (2, 192000, 160),
                                  (8, 44100, 40), (9, 88200, 80), (10, 176400, 160)]:
             a = stereo(rate=code)
@@ -259,6 +260,8 @@ class TruehdTests(unittest.TestCase):
         self.probe(stereo(rate=3), error='reserved_sample_rate')
         self.probe(stereo() + stereo(40, 8), error='sample_rate_changed', offset=len(stereo()))
         self.probe(prefix[:13], error='short_timestamp')
+        self.probe(prefix, error='empty_stream', offset=16)
+        self.probe(prefix + stereo()[:-1], error='truncated_unit', offset=16)
         b = unit(b'', [bytes(4)])
         self.probe(stereo() + b * 127 + stereo(5120))
         self.probe(stereo() + b * 128, error='missing_major_sync', offset=len(stereo() + b * 127))
@@ -272,6 +275,9 @@ class TruehdTests(unittest.TestCase):
             data = unit(header, [audio], bytes(size - len(stereo())), input_timing=728)
             if size == 544:
                 self.assertEqual(data[:2], word(0x0110))
+                stamp, first, summary = self.probe(SMPTE_TIMESTAMP + data)
+                self.assertEqual((stamp['raw'], first['offset'], summary['bytes']),
+                                 (SMPTE_TIMESTAMP.hex(), 16, 16 + size))
             row, _ = self.probe(data)
             self.assertEqual(row['bytes'], size)
             self.assertEqual(row['offset'], 0)

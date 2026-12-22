@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/truehd_seek.hpp>
 #include "../src/cli/native_options.hpp"
+#include "../src/cli/truehd_raw.hpp"
 #ifdef OOA_TRUEHD_CONTAINERS
 #include "../src/cli/truehd_container.hpp"
 #include "../src/cli/packet_seek_source.hpp"
@@ -102,7 +103,7 @@ class Track {
     struct Run { u64 first, coded; };
     std::vector<Run> runs_;
     std::vector<std::uint8_t> bytes_;
-    u64 frames_{};
+    u64 frames_{}, prefix_{};
     unsigned au_frames_{}, delay_{};
     std::optional<std::int64_t> pts_;
     std::pair<int, int> time_base_{};
@@ -165,7 +166,7 @@ class Track {
 #ifdef OOA_TRUEHD_CONTAINERS
         if (packets_) return packets_->read_at(offset, bytes);
 #endif
-        if (!input_.seekg(static_cast<std::streamoff>(offset)).read(
+        if (!input_.seekg(static_cast<std::streamoff>(prefix_ + offset)).read(
                 reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
             throw std::runtime_error("FBA random read failed");
     }
@@ -183,11 +184,9 @@ public:
         } else
 #endif
         {
-            std::array<std::uint8_t, 16384> buffer;
-            while (input_) {
-                input_.read(reinterpret_cast<char*>(buffer.data()), buffer.size());
-                index_.append(std::span(buffer).first(static_cast<std::size_t>(input_.gcount())));
-            }
+            cli::TruehdRawInput raw;
+            while (input_) index_.append(raw.next(input_));
+            prefix_ = raw.timestamp().size();
             if (input_.bad() || !input_.eof()) throw std::runtime_error("FBA read failed");
             input_.clear();
             frames_ = index_.decoded_frames();

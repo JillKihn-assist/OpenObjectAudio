@@ -44,7 +44,8 @@ public:
         points_.push_back({0, 0, clone(worker, config.epoch)});
     }
 
-    // Chunks may split AUs. Each checkpoint pairs the worker with the
+    // Byte zero is the first AU, after any file header. Chunks may
+    // split AUs. Each checkpoint pairs the worker with the
     // first byte it has not consumed, even when a chunk contains many AUs.
     void append(std::span<const std::uint8_t> bytes) {
         append(bytes, [](const ooa_truehd_block&) {});
@@ -173,7 +174,7 @@ private:
         d.struct_size = sizeof(d);
         if (reader && api_.truehd_diagnostic(reader, &d) == OOA_OK && d.message)
             throw std::runtime_error(std::string(d.message) +
-                                     (d.byte_known ? " at byte " + std::to_string(d.source_byte_offset) : ""));
+                                     (d.byte_known ? " at elementary byte " + std::to_string(d.source_byte_offset) : ""));
         throw std::runtime_error("TrueHD worker status " + std::to_string(status));
     }
 

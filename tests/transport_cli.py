@@ -22,7 +22,7 @@ from fixtures.dts_embedded import (asset, bits, core_parts, embedded, joined_cor
                                    packet, split, split_core)
 from fixtures.dts_mix import Direct, Matrix, mix_au
 from truehd_eight import surround
-from truehd_probe import stereo
+from truehd_probe import SMPTE_TIMESTAMP, stereo
 from truehd_render_clock import stream
 
 
@@ -164,8 +164,15 @@ class Delivery(unittest.TestCase):
         self.run_tool(hdmi, '--wasapi-format', path, '123', '0x63f', reject=True)
 
     def test_mat_clock(self):
-        path, a = self.carrier('truehd', stream(123 * 40))
+        raw = stream(123 * 40)
+        path, a = self.carrier('truehd', raw)
         self.assertEqual((a['access_units'], a['periods'], a['carrier_frames']), (123, 6, 6 * 3840))
+        reference = path.read_bytes()
+        stamped, report = self.carrier('truehd', SMPTE_TIMESTAMP + raw)
+        self.assertEqual((report, stamped.read_bytes()), (a, reference))
+        self.reject_pack('truehd', SMPTE_TIMESTAMP)
+        self.reject_pack('truehd', SMPTE_TIMESTAMP[:13])
+        self.reject_pack('truehd', SMPTE_TIMESTAMP + SMPTE_TIMESTAMP + raw)
         path, a = self.carrier('truehd', surround(rate=1))
         self.descriptor(path, '0000000c-0cea', 192000, 8, 96000, 0x63f, 8)
         for code, rate in ((0, 48000), (1, 96000), (2, 192000), (8, 44100), (9, 88200), (10, 176400)):

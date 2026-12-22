@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ooa/truehd_probe.hpp>
+#include "truehd_raw.hpp"
 #ifdef OOA_TRUEHD_CONTAINERS
 #include "packet_seek_source.hpp"
 #include "truehd_container.hpp"
@@ -77,6 +78,8 @@ public:
     // Nominal empty-edit prefix before codec padding or user-range cuts.
     std::uint64_t leading_silence() const { return leading_; }
 
+    std::span<const std::uint8_t> timestamp() const { return raw_.timestamp(); }
+
     std::optional<unsigned> stream_index() const {
 #ifdef OOA_TRUEHD_CONTAINERS
         if (container_) return container_->stream_index();
@@ -150,10 +153,9 @@ public:
             return bytes;
         }
 #endif
-        input_.read(reinterpret_cast<char*>(chunk_.data()), chunk_.size());
-        if (input_.bad()) throw std::runtime_error("FBA read error");
-        at_end_ = !input_.gcount();
-        return std::span(chunk_).first(static_cast<std::size_t>(input_.gcount()));
+        const auto bytes = raw_.next(input_);
+        at_end_ = bytes.empty();
+        return bytes;
     }
 
     // Empty edits and delay-compensated media share the user's output clock.
@@ -237,8 +239,9 @@ private:
         if (replaying_) {
             if (cursor_ < logical_) {
                 // Whole AUs only, so a worker that stops here holds no partial AU.
-                const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(chunk_.size(), logical_ - cursor_));
-                auto bytes = std::span(chunk_).first(n);
+                const auto chunk = raw_.writable();
+                const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(chunk.size(), logical_ - cursor_));
+                auto bytes = chunk.first(n);
                 bytes_->read_at(cursor_, bytes);
                 std::size_t whole = 0;
                 while (n - whole >= 2) {
@@ -348,7 +351,7 @@ private:
     unsigned delay_{};
     bool at_end_{};
     std::optional<std::uint64_t> limit_;
-    std::array<std::uint8_t, 16384> chunk_;
+    cli::TruehdRawInput raw_;
 #ifdef OOA_TRUEHD_CONTAINERS
     std::optional<TruehdContainer> container_;
 #endif

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "stream_inspection.hpp"
+#include "../src/cli/truehd_raw.hpp"
 #include "../src/ac4/mp4.hpp"
 #ifdef OOA_HAVE_AC4_ASF
 #include "../src/ac4/asf_decoder.hpp"
@@ -84,7 +85,8 @@ cli::PacketCodec track_codec(std::string_view name) {
 #endif
 
 // Preserve lookahead across elementary units, reading one chunk or demuxed
-// packet at a time. Offsets always refer to the selected elementary stream.
+// packet at a time. Raw inputs use file offsets, demuxed packets use
+// the selected elementary stream's byte offsets.
 class Input {
     std::ifstream file_;
     std::optional<dts::Mp4Track> uhd_track_;
@@ -147,6 +149,12 @@ public:
 #endif
         file_.open(path, std::ios::binary);
         if (!file_) throw std::runtime_error("cannot open input");
+        if (format == "truehd") {
+            read();
+            first_ = cli::TruehdRawInput::prefix_size(buffer_);
+            if (first_ > buffer_.size()) fail(0, "short_timestamp");
+            offset = first_;
+        }
     }
     bool eof() const { return end_; }
     Bytes view() const { return Bytes(buffer_).subspan(first_); }
@@ -1122,6 +1130,7 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
                             : api.create(type, &handle);
     if (opened != OOA_TRANSPORT_OK) throw std::runtime_error("could not open the transport worker");
     const std::unique_ptr<ooa_transport, decltype(api.destroy)> owner(handle, api.destroy);
+    const auto source_start = input.offset; // The transport worker counts only AU bytes.
     std::uint64_t units{}, bursts{}, total{}, reads{}, delivered{};
     std::uint32_t rate{};
     std::uint16_t channels{};
@@ -1146,7 +1155,7 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
             status = submit();
             if (status == OOA_TRANSPORT_OUTPUT_FULL) drain();
         } while (status == OOA_TRANSPORT_OUTPUT_FULL);
-        if (status == OOA_TRANSPORT_REJECTED) fail(result.error_offset, result.error);
+        if (status == OOA_TRANSPORT_REJECTED) fail(source_start + result.error_offset, result.error);
         if (status != OOA_TRANSPORT_OK) fail(input.offset, "transport worker failed");
         for (unsigned i = 0; i < result.burst_count; ++i) {
             const auto& burst = result.bursts[i];
