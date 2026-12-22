@@ -29,6 +29,7 @@ ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 | `binding`、`coded_speakers` | `unique` 为结构唯一，`partial` 为部分已知，`external` 为外部指定。列表按原始编码顺序记录角色，待确认的位置为 `null` |
 | `stream_order` | 角色未完全确定时，按低频、各单声道、各双声道流的先后顺序交付。每对内部保留编码索引 0、1。多对信号与具体扬声器对的绑定待独立测量 |
 | `allocation_prediction` | 预测帧中位分配曲线参数的读取规则，整条流使用同一规则 |
+| `lts_flag` | [长时预测标志](#长时预测标志)中值 1 的含义。`reuse` 复用滤波器，`change` 读取新索引 |
 | `first_refinement` | [首轮精化](#首轮精化)的增量单位与未编码频带配额。默认 `per-band`，实验选项为 `per-bin`、`per-bin-tail` |
 | `allocation_models` | 六种位分配模型在含编码频带的全频流中的出现次数，含预卷。下标对应表 10-14 的模型编号 |
 | `estimated_masking_streams` | 直接使用掩蔽估算的流数（模型 0、2、3）。后续预测流也可能受其影响 |
@@ -48,7 +49,7 @@ ooa render mix.dtsx --target 2.0 --ranges cuts.tsv --output cuts.wav
 
 `--stream` 按文件中的轨道次序从零计数，包含其他类型的轨道。混合文件可用 `--dts-native-ace` 指定 ACE，或用 `--dts-uhd` 指定 XLL。目标响度和动态范围选项由两条路径共用。`tracks` 只试解首个 AU，`codec_supported` 报告解码结果，`scene_bound` 报告声道绑定。用 `inspect` 核对后续 AU 的采样率、角色、增益和偏移。空轨保留在目录中，选轨时跳过。若多个候选轨的目录和 FTOC 均有效，须指定 `--stream`，即使某一轨的音频载荷随后试解失败。
 
-每帧的 `ace_binding`、`ace_coded_roles` 与 `ace_declared_speakers` 分别表示绑定状态、编码顺序和掩码声明。状态为 `partial` 时只能检查。若已知编码顺序，可用 `--dts-ace-order` 提交完整角色列表。例如下列 5.1 输入先编码低频与中置，再编码环绕对和前置对。
+每帧的 `ace_binding`、`ace_coded_roles` 与 `ace_declared_speakers` 分别表示绑定状态、编码顺序和掩码声明。状态为 `partial` 时只能检查。可以用 `--dts-ace-order` 提交完整顺序或[部分声道提示](#部分声道提示)。例如下列 5.1 输入先编码低频与中置，再编码环绕对和前置对。
 
 ```sh
 ooa render mix.dtsx --target 5.1 --output surround.wav \
@@ -115,7 +116,7 @@ OOA 核对低频数与全频波形总数，每条立体声流须能分配到一�
 | 5.1.4 | 低频、一条单声道、四条立体声 | LFE、FC | `LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR` |
 | 5.1.4 | 低频、三条单声道、三条立体声 | LFE | `LFE,TBR,FC,TBL,Ls,Rs,TFL,TFR,FL,FR` |
 
-若编码器记录了源顺序，可用 `--ace-source-order` 按编码顺序给出全部角色名，用逗号分隔。独立单声道按各自实际位置列出，每条立体声流按左、右相邻排列。通过后 PCM 按 `declared_speakers` 顺序输出。
+`ooa_streams inspect dts-ace` 和 `ooa_streams decode dts-ace` 接受 `--ace-source-order`。用逗号分隔各编码位置，依次列出低频、独立单声道、每条立体声流的左、右成员。独立单声道按实际顺序列出。确定全部角色后，显式指定顺序的 PCM 按 `declared_speakers` 输出。
 
 [C 接口](../HOST_API.md#dts-uhd-ace-声道混合)使用 `ace.source_roles` 提交同一顺序。缺少完整绑定时，`OOA_DTS_ACE_PARTIAL` 只交付编码平面，`coded_known_mask` 标识已知角色，`scene_bound` 为零。同步帧改变流分组时应分段解码。`dts_reset` 保留现有外部顺序，更新顺序需新建读取器。
 
@@ -126,6 +127,31 @@ OOA 核对低频数与全频波形总数，每条立体声流须能分配到一�
 ```sh
 ooa_streams decode dts-ace surround.dtsx mapped.f32le --ace-source-order LFE,FC,Ls,Rs,FL,FR
 ```
+
+### 部分声道提示
+
+从 ABI 1.95 起，编码记录只确认部分位置时，仍给每条信号保留一个位置。命令行把未知位置写成 `_`，C 用 `OOA_DTS_ACE_UNKNOWN_ROLE`，Python 用 `None`。解码器先确定低频，按提示分配独立单声道和立体声流。立体声流中已知一侧就能确定另一侧。独立单声道占用一个成员后，这一对无法再承载立体声流。
+
+在前述 5.1 示例中，第 4 条信号为 `Rs`，可确定第 3 条为 `Ls`。剩下的一对只能是前置左右。两种工具使用各自 `inspect` 输出的角色名。
+
+```sh
+ooa_streams inspect dts-ace surround.dtsx --ace-source-order _,_,_,Rs,_,_
+ooa render surround.dtsx --target 5.1 --output surround.wav \
+  --dts-ace-order _,_,_,surround_right,_,_
+```
+
+5.1.4 若由一路低频、一条单声道和四条立体声流组成，只需确认三条立体声流各自的一侧。例如 `_,_,TBL,_,_,TFR,Ls,_,_,_` 可以确定 `LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR`。如果只确认前两对，另外两对仍可互换，结果为 `partial`。所有 PCM 平面保留编码顺序，已确定的位置照常写入 `coded_speakers`，剩余位置为 `null`。相互冲突的提示会报错。
+
+## 长时预测标志
+
+`ooa_streams decode dts-ace` 的 `--ace-lts-flag` 单独选择长时预测系数的标志读法。它作用于当前帧和前一帧均启用了长时预测的预测流。绝对延迟、差分延迟、位分配参数和解码器的预卷行为均沿用原有规则。
+
+| 选项 | 标志为 0 | 标志为 1 |
+| --- | --- | --- |
+| `reuse`（默认） | 读取滤波器索引 | 复用上次系数 |
+| `change`（[表 9-41](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=162)） | 复用上次系数 | 读取滤波器索引 |
+
+选项在同一解码任务内固定。C 宿主和文件渲染器使用 `reuse`。在 AndroidX 样本上，`uniform11` 配合两种读法均读完 234 个 AU。改用 `change` 后，剩余非零整字节的流从 21 条增至 155 条，首轮超支从 208 条增至 232 条。`unary21` 配合 `change` 在 AU 156 的差分码处报错。
 
 ## 位分配预测
 
@@ -163,6 +189,7 @@ ooa_streams decode dts-ace input.dtsx audio.f32le --ace-refinement per-bin-tail
 - [频带分配](../../src/dts/ace_allocation.cpp)的表 9-63 调用了缺少定义的掩蔽计算。OOA 用每带对数均方根与相邻较强频带之差的正部估算突出量，取各有效声道的最大值，乘以该带总频点数。对数均方根等于初始 lognorm 减去 ½ log₂ N，N 取实际频点数，log₂ N 按 Q4 四舍五入。44.1 kHz 的第 6、9、10 带（从零起算）均有 16 个频点，掩蔽估算采用 4，向量分区仍使用表 10-5 的原始数值。调整量受逐带上限和流预算约束。表 9-57 的步数上限用每带最大预算除以量化步长向上取整。预算偏差会改变向量边界和音色。
 - [首轮精化](../../src/dts/ace_stream.cpp)按表 9-70 用流内全部声道的总频点数计算每频点预算，按表 9-52 和 9-72 仅为实际编码的声道扣除并读取精化位。仅左或仅右的立体声首带按 16 个频点计算，每次读取一个精化索引。
 - [立体声与量化](../../src/dts/ace_bands.cpp)使用左右分离或中侧编码。中侧单分量带数允许 0 至有效频带数，全部为单分量时省略其余频带的选择位。单分量采用一位选择侧或中。双分量按和差变换逐路归一。[向量解码器](../../src/dts/ace_vq.cpp)使用递归分区和无符号金字塔索引，镜像表 10-19 的半表，按有效符号数量读取正负号。
+- **单侧空分区。** 对于带内递归分区，两个子向量都分到非零增益时，较小的一侧可能在位数结算后仍无可用脉冲。关闭频谱补洞且仅一侧有谱形时，OOA 在本层用父增益归一该侧，保持上层各分区的能量比。两侧均空时保留零向量。两侧均有谱形时保留分配的增益。[表 9-92](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=192)和表 9-110 对零范数下的处理缺少明确规则，此处采用 OOA 的局部能量恢复约定。
 - [时域合成](../../src/dts/ace_synthesis.cpp)以 KISS FFT 计算 DCT-IV。表 9-114 的反序作用在时域输出。反转输入会把低频搬到高频。用独立的 2,048 点加窗 MDCT 分析 500 Hz 和 1,250 Hz 叠加信号，时间反序的往返信噪比超过 120 dB。这一对照只衡量变换本身。
 - [低频合成](../../src/dts/ace_lfe.cpp)对每帧 16 个低速样本解码，用表 10-20 的半核镜像成 1,024 抽头并作 64 倍插值。表 9-31 缺少预测量化系数值。实验模型将非零有符号码的幅度加 0.5、除以 32，取双曲正切并舍入至 Q16，恢复符号后递推二阶预测系数。
 

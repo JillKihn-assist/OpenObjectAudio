@@ -552,6 +552,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_decode_dts_native_express_stereo()` | `dts_native_express_stereo` | ABI 1.40。查询 `OOA_DTS_NATIVE_EXPRESS` 并核对库版本 |
 | `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
 | `library.can_decode_dts_native_ace_channel_mask()` | `dts_native_ace_channel_mask` | ABI 1.81 和原生 ACE。读取时可传入 MP4 的声道掩码 |
+| `library.can_decode_dts_native_ace_partial_order()` | `dts_native_ace_partial_order` | ABI 1.95 和原生 ACE。允许角色列表中出现 `None` |
 | `library.can_decode_dts_native_ace_rem()` | `dts_native_ace_rem` | ABI 1.67。查询 ACE 的显式平滑矩阵绑定能力 |
 | `library.can_clone_dts_native_ace()` | `dts_native_ace_clone` | ABI 1.23。`OOA_DTS_NATIVE_ACE` 与 `OOA_SCENE_CLONEABLE` 按位或 |
 | `library.can_select_dts_express_presentation()` | `dts_express_presentation_selection` | ABI 1.24。单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`，用于选择 ExSS 0 中的独立节目 |
@@ -766,9 +767,18 @@ ABI 1.66 起，`frame.copy().output_gains` 保留 [ACE 完整混音对象增益]
 | --- | --- |
 | `"unique"` | 角色可唯一确定。声道床与 PCM 均按编码顺序交付 |
 | `"partial"` | 至少一个编码声道的角色待确定。PCM 保持编码顺序，信号 ID 为 1 至 `channel_count`。`frame.info().scene_bound` 为 0，副本的 `binding_unresolved` 为 `True`，`elements` 为空。渲染原帧或副本会报告 `binding_unresolved` |
-| `"external"` | 由 `ace_source_order` 指定编码顺序，声道床与 PCM 均重排为 `declared` 顺序 |
+| `"external"` | 借助 `ace_source_order` 确定完整顺序，声道床与 PCM 均重排为 `declared` 顺序 |
 
 `ace_source_order` 接收来自编码器记录的完整角色码序列，最多 10 项。按低频、独立单声道、双声道流中的相邻左右对排列。ABI 1.65 起，独立单声道可分别对应左右成员，完整角色集合可用于区分存在歧义的声明。可用 `ooa.ROLES.index("lfe")` 等取得角色码。声道掩码只给出声明顺序，多组声道对的编码顺序需单独确认。默认 `None` 使用码流本身能确定的绑定。
+
+ABI 1.95 起可把未知位置写成 `None`，列表长度仍为所有编码信号的总数。例如 5.1 的一条单声道和两条立体声流中，已知第四个信号是右环绕时，其余位置可[唯一确定](formats/dts-uhd.md#部分声道提示)。
+
+```python
+if library.can_decode_dts_native_ace_partial_order():
+    hints = (None, None, None, ooa.ROLES.index("surround_right"), None, None)
+    with library.dts_reader(presentation="native_ace_v1", ace_source_order=hints) as reader:
+        reader.push(first_au)
+```
 
 从 ABI 1.67 起，使用 `library.can_decode_dts_native_ace_rem()` 确认可选的 [ACE 矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。已知矩阵各行按源掩码的全频声道排列时，传入 `uhd_bed_order="mask"`。这一选项与 `ace_source_order` 分别指定矩阵行序和编码顺序。默认 `"strict"` 遇到矩阵时报告 `unsupported`。解码与渲染共用的场景副本含 `scene.elements[0].layout_mixes` 和 `gain_smoothing`，读取前先确认 `scene.binding_unresolved` 为假。
 
