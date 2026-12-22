@@ -37,6 +37,14 @@ ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 | `streams_with_spare_bytes`、`max_spare_bits` | 末轮精化后剩余至少一整字节的流数和最大剩余位数。其中尾部含非零位的流数另记为 `nonzero_spare_streams` |
 | `over_budget_streams`、`max_deficit_bits` | 首轮精化后，频带配额之和超出可用位数的流数与最大差额。后续逐带结算会重新分摊差额 |
 
+## 裸流同步定位
+
+`ooa_streams inspect dts-uhd-sync INPUT` 从原始 DTS-UHD 字节流中查找完整声道混合或通用混合的同步 AU。每个同步点输出一行 JSON。`offset` 从文件起点计，`skipped_bytes` 只计首次锁定前或失步后跳过的字节。已锁定时按物理帧长前进，预测帧的载荷留在所属帧内。空输入和没有完整同步点的输入输出零行。
+
+搜索在所有字节偏移检查同步字 `0x40411bf2`，适用于首字节相位未知的片段。[ETSI TS 103 491 第 6.4.18 节](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=67) 的 CRC 覆盖同步字和帧目录。错误候选从同步字之后继续搜索。通用混合还会检查携带的元数据 CRC 及峰值码率缓冲的物理长度。候选尚未收齐时，[增量接口](../HOST_API.md#dts-uhd-裸流同步定位)优先等待早先的候选。确认 EOF 后跳过截断候选，继续检查余下字节。
+
+同步定位只验证帧结构。完整声道混合的预测帧没有帧目录 CRC。如果损坏的长度字段仍描述一个可接收的完整帧，扫描器会按该长度跳过载荷。首次接入前的载荷边界未知，载荷中嵌套的完整合法帧也可能匹配。需要精确时间线时使用容器样本表或已知索引。`inspect dts-uhd` 和 `decode dts-ace` 仍按连续帧读取并报告首个错误。
+
 ## 文件检查和渲染
 
 启用 ACE 的完整 CLI 支持 44.1、48 kHz 裸流。普通和分片 MP4 的完整混音解码要求 ABI 1.81。按 [TS 103 491 §6.4.6.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=54)，`dtsy` 的声道声明相同时，索引读取首个同步 FTOC 并核对 CRC，用混音标志区分完整混音和 XLL 通用混合。后续解码继续验证音频块类型。用 `ooa capabilities` 核对 `dts_native_ace` 和 `dts_native_ace_channel_mask`。渲染还需 `scene_render`。
@@ -302,7 +310,7 @@ python3 -B tests/dts_ace_file_cli.py build/ooa --androidx input.dtsx sample_dts_
 python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx
 # ABI 1.97，需编入场景双耳后端
 python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx --seek-host build/ooa_dts_uhd_seek_host
-PYTHONPATH=python python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx --library build/libooa.dylib
+PYTHONPATH=python python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx --library build/libooa.dylib --androidx-dump sample_dts_uhd.ts.0.dump
 ```
 
 [C11 宿主](../../tests/dts_ace_host_tests.c)用同一组信号核对整包与字节流输出、前瞻、末尾排空、读到半包时克隆、预卷及错误诊断。具有扬声器渲染能力的构建还核对立体声从静音到衰减再到单位增益的逐样本输出，以及按外部顺序绑定的 5.1 全部六路增益。未确认的声道对仅交付 PCM 和元数据。

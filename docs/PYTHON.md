@@ -71,6 +71,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.89 | `ac4_embedded`、`mpegh_fd_hoa_huffman` |
 | 1.90 | `ac4_oamd_width`、`mpegh_fd_hoa_codebook` |
 | 1.91 | `ac4_oamd_anchors`、`mpegh_fd_hoa_spatial_prediction` |
+| 1.99 | `dts_uhd_sync` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -741,6 +742,28 @@ with library.dts_reader(presentation="hd_objects_v1") as reader:
         for i in info.active_ids:
             print(i, scene.start_sample, scene.plane(256 + i)[:4])
 ```
+
+### DTS-UHD 裸流同步定位
+
+`library.dts_uhd_find_sync(data, at_end=False)` 接受 `bytes`、`bytearray` 或连续的 `memoryview`。返回的 `DtsUhdSync` 沿用 [C 接口](HOST_API.md#dts-uhd-裸流同步定位)的字段及状态。下面的函数从当前文件位置开始找第一帧，返回文件内的绝对偏移及帧信息。
+
+```python
+def first_sync(library, stream):
+    base = stream.tell()
+    window = bytearray()
+    while True:
+        block = stream.read(32768)
+        window.extend(block)
+        found = library.dts_uhd_find_sync(window, at_end=not block)
+        base += found.offset
+        if found.status == ooa.OK:
+            return base, found
+        if found.status == ooa.END:
+            return None
+        del window[:found.offset]
+```
+
+读取器使用返回的绝对偏移重新定位。`full_channel` 标识混合类型，具体解码能力由 `library.capabilities()` 和各解码器的配置查询给出。
 
 ### DTS-UHD ACE 声道混音
 

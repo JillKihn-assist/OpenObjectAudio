@@ -32,13 +32,13 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 
 `ooa.installed_truehd` 用 C11 宿主验证分块解码、192 kHz 兼容呈现的选择与重置、第四呈现的槽位、元数据与时钟，按可用能力追加扬声器及双耳检查。默认 SDK 覆盖 ABI 版本协商、结构体容量、场景帧生命周期和后端不可用时的状态。完整 SDK 还会运行其已启用的解码与渲染分支，验证实际 PCM。基础 CI 使用默认 SDK 并同时运行核心测试。
 
-`ooa.installed_c_api_abi_1_1` 至 `ooa.installed_c_api_abi_1_8` 分别用 ABI 1.1 至 1.8 的头文件编译同一 C 测试，验证旧头文件构建的宿主在当前库上运行。ABI 1.4 发布时的全部 C 宿主另见 [ABI 1.4 宿主](../abi/1.4/clients/README.md)。`ooa.installed_player` 只用 `ooa/ooa.h` 建立访问单元索引、列出节目、播放、seek、切换目标与排空，并逐样本对照连续播放。需要 JOC 解码能力。[最小播放宿主](../player_host.c)
+`ooa.installed_c_api_abi_1_1` 至 `ooa.installed_c_api_abi_1_8` 分别用 ABI 1.1 至 1.8 的头文件编译同一 C 测试，验证旧头文件构建的宿主在当前库上运行。ABI 1.4 发布时的全部 C 宿主另见 [ABI 1.4 宿主](../abi/1.4/clients/README.md)。`ooa.installed_player` 只用 `ooa/ooa.h` 建立访问单元索引、列出节目、播放、seek、切换目标与排空，并逐样本对照连续播放。需要 JOC 解码和 OAMD 渲染能力。[最小播放宿主](../player_host.c)
 
 `ooa.installed_abi_1_5_host` 和 `ooa.installed_abi_current_host` 分别用冻结的 ABI 1.5 头和安装头编译 [C11 宿主](../abi/1.5/host.c)。两者均检查 ABI 1.5 的最后一个函数指针、结构数组的步长与实际 PCM。默认测试链接并加载当前库。提供两个 SDK 后，可用 [cross.py](../abi/1.5/cross.py) 让各自链接的二进制分别加载两版库，验证新宿主向旧库协商降级。运行方法和验证边界见 [ABI 验收](../../docs/ABI_ACCEPTANCE.md#双向换库)。
 
 `ooa.installed_python` 从 `OpenObjectAudio_PYTHON_DIR` 导入安装的 [Python 封装](../../docs/PYTHON.md)，加载安装的共享库。SDK 带 `bin/ooa` 时以它的输出作为 PCM 与身份参考。核心 SDK 中验证缺少解码后端时的能力错误。库报告的 ABI 与安装头文件一致，能力项与头文件的 `OOA_CAP_*` 顺序一致，带 CLI 时与 `ooa capabilities` 逐字段相同。
 
-`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;dts_uhd_objects"`，ABI 1.71 的 `read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects"`。验证 ABI 1.70 的 `read` SDK 时，列表保留到 `mpegh_fd_bed`。
+`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。ABI 1.99 核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;dts_uhd_objects;dts_uhd_sync"`，ABI 1.71 的 `read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects"`。验证 ABI 1.70 的 `read` SDK 时，列表保留到 `mpegh_fd_bed`。
 
 [`tools/build_sdk.py`](../../docs/SDK_BUILD.md) 在迁移安装目录后自动运行本工程，并传入构建树中可用的测试素材生成器。配置 `OOA_EXPECTED_FEATURES` 后，同一 [S-ADM C11 宿主](../adm_serial_host_tests.c)按 `adm_read` 的启用状态测试逐帧交付或功能缺席时的返回值。手工配置可选用以下参数。
 

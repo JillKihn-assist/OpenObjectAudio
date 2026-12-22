@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（OOA）为播放器、音频工具和研究应用提供对象音频处理库 `libooa`。宿主可以读取每条源信号的 PCM、声道或对象身份、空间位置和增益变化，也可以将场景渲染到扬声器或耳机。音频设备、播放队列和用户界面由宿主管理。
 
-**0.2.0 开发预览 · C ABI 1.98 · C++20**
+**0.2.0 开发预览 · C ABI 1.99 · C++20**
 
 [支持矩阵](docs/SUPPORT.md) · [构建 SDK](docs/SDK_BUILD.md) · [C 接口与 CLI](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [宿主示例](examples/README.md)
 
@@ -52,6 +52,8 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 [扬声器布局表](docs/SUPPORT.md#扬声器布局)按渲染路径列出目标。7.1.6 在 7.1.4 上增加顶侧，9.1.4 增加前宽。对带活动 ISF 的 JOC 和 TrueHD 第四呈现，ABI 1.93 可显式选择 [OOA 有符号重叠算法](docs/rendering-isf-reference.md#有符号重叠算法-id-5)，近似渲染至这两种布局或 9.1.6。查看[渲染规则](docs/rendering.md)、[原生房间模型](docs/rendering-oamd.md)和 [OOA 房间模型](docs/rendering-ooa-room.md)了解扬声器身份、坐标与增益语义。商业编码器互通和厂商渲染一致性按格式单独记录。
 
 ### DTS-UHD 跨包解码
+
+从裸流中途接入时，`ooa_streams inspect dts-uhd-sync INPUT` 列出同步帧的物理偏移、时长和跳过的字节数。[C 接口](docs/HOST_API.md#dts-uhd-裸流同步定位)和 [Python](docs/PYTHON.md#dts-uhd-裸流同步定位)支持分块定位。
 
 XLL [峰值码率缓冲](docs/formats/dts-uhd-objects.md#峰值码率缓冲)按播放时钟重组提前发送的音频。读取器和 CLI 自动识别分包，等待期间保留对象元数据和时间位置。`ooa inspect` 的 `uhd_pbr` 字段标出等待状态、同步位置和剩余字节数。宿主可[预卷前序包](docs/HOST_API.md#dts-uhd-对象预卷)，从目标包开始接收场景。
 
