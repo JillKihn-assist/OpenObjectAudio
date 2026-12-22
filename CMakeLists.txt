@@ -289,6 +289,12 @@ if(OOA_LIBEAR_PREFIX)
     set(ooa_renderer_sources src/renderers/ear_renderer.cpp src/renderers/mix_levels.cpp)
     add_library(ooa_renderer STATIC ${ooa_renderer_sources})
     target_link_libraries(ooa_renderer PUBLIC ooa PRIVATE ooa_libear)
+    if(APPLE)
+        option(OOA_PSR_DISPATCH "Use Apple Dispatch for wide PSR motion on the renderer worker" ON)
+        if(OOA_PSR_DISPATCH)
+            target_compile_definitions(ooa_renderer PRIVATE OOA_PSR_DISPATCH)
+        endif()
+    endif()
     # Keep the pinned Boost headers ahead of inherited host include paths.
     target_include_directories(ooa_renderer BEFORE PRIVATE "${OOA_LIBEAR_PREFIX}/include")
     set_target_properties(ooa_renderer PROPERTIES

@@ -155,6 +155,10 @@ def verify(lib):
     for layout in ("5.1.4", "7.1.4"):
         for case in ("wide-rectangle", "wide-arc-cap", "horizontal", "paired-high", "meridian", *psr.MULTI):
             compare(layout, case, 255, 255, ((1, 0), (15, 45)))
+    # Cross two full power windows and a short tail in one frame. A
+    # seven-sample reference forces serial integration on the same path.
+    for case in ("alternating", "four-interleaved", "four-different"):
+        compare("7.1.4", case, 539, 7, ((539, 0), (77, 77)))
     # Running for longer must not slow down the path or reset its clock.
     for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "paired-high", *psr.MULTI):
         once = capture(lib, "7.1.4", case, 32, 0, 96)

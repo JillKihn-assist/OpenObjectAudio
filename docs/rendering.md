@@ -315,9 +315,9 @@ libear 的构建依赖包含 Boost、Eigen、xsimd 与 KISS FFT。[固定构建�
 | OAMD 原生：`OamdRenderer::prepare` | 端点矩阵、斜坡端点和计划存储；重新准备复用计划容量 | 无 | 无 | 工作线程 |
 | OAMD 原生：`OamdRenderPlan::execute` | 无，测试按次计数为零 | 无 | 无 | 可用，耗时待目标机器测量，见[准备与执行](rendering-oamd.md#准备与执行) |
 | OAMD 原生：`OamdRenderer::process` | 上述准备，另加输出平面 | 无 | 无 | 工作线程 |
-| 通用场景 `EarRenderer::process` | 输出平面、对象缓冲、libear 增益计算的 Eigen 临时向量、HOA 设计表、去相关历史 | 无 | 无 | 工作线程 |
+| 通用场景 `EarRenderer::process` | 输出平面、对象缓冲、libear 增益计算的 Eigen 临时向量、HOA 设计表、去相关历史，首次宽角并行计算分配 PSR 工作区 | [Apple PSR 批处理](formats/dts-uhd-objects.md#宽角运动的并行计算)同步等待 Dispatch 任务完成 | 无 | 工作线程 |
 | 场景双耳（liboar） | 每帧重建 liboar 场景描述，滤波器组切换时构建实例 | 仅创建时一次 `call_once` | liboar 经 Abseil 向 stderr 写警告和错误 | 工作线程 |
 | IAMF OAR（liboar） | 每帧的元数据与增益分段、liboar 内部缓冲 | 仅创建时一次 `call_once` | 同上 | 工作线程 |
-| C 接口 `renderer_process` | 上述 C++ 渲染的输出，再复制到宿主缓冲 | 无 | 无 | 工作线程 |
+| C 接口 `renderer_process` | 上述 C++ 渲染的输出，再复制到宿主缓冲 | 沿用所选渲染路径 | 沿用所选渲染路径 | 工作线程 |
 
 `OOA_CAP_REALTIME` 保持 false。C ABI 1.6 的 `OOA_CAP_OAMD_PREPARE` 允许工作线程准备原生扬声器计划。只有 `render_plan_execute` 可在回调中执行。它使用上述矩阵核，交错输出另有一次向宿主缓冲的逐样本拷贝。

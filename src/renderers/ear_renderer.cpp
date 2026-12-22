@@ -6,7 +6,7 @@
 #include "allocentric.hpp"
 #include "speaker_label.hpp"
 #include "allocentric_direct.hpp"
-#include "psr_extent.hpp"
+#include "psr_motion.hpp"
 #include "../adm_screen.hpp"
 #include "../hoa_basis.hpp"
 #include "../nominal_speaker.hpp"
@@ -288,11 +288,10 @@ struct ObjectCalculator {
 
     explicit ObjectCalculator(const PannerLayout& profile)
         : calculator(profile.layout), targets(profile.target_indices),
-          direct(targets.size()), diffuse(targets.size()), screen(profile.screen), psr_5_1(profile.psr_5_1),
-          psr_auto(profile.psr_auto) {
+          direct(targets.size()), diffuse(targets.size()), screen(profile.screen) {
         const auto& layout = profile.layout;
         if (profile.adm_allocentric) allocentric.emplace();
-        if (psr_5_1 || psr_auto) psr_scratch = std::make_unique<detail::psr::ExtentScratch>();
+        if (profile.psr_5_1 || profile.psr_auto) psr_motion = std::make_unique<detail::psr::Motion>(profile.psr_auto);
         for (std::size_t c = 0; c < layout.channels().size(); ++c) {
             const auto& channel = layout.channels()[c];
             if (channel.isLfe()) continue;
@@ -318,25 +317,9 @@ struct ObjectCalculator {
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
     std::optional<detail::AdmScreenEdges> screen; // Of the reproduction screen.
-    bool psr_5_1{};
-    std::optional<detail::PsrLayout> psr_auto;
-    // Cache power before output permutation and exclusions. A small ring
-    // lets interleaved stationary objects share the same renderer across
-    // reads without storing a history for every object ID.
-    struct PsrKey {
-        double azimuth, elevation, width, height, radius, radius_aux;
-        bool arc;
-        bool operator==(const PsrKey&) const = default;
-    };
-    struct PsrEntry {
-        PsrKey key;
-        detail::PsrExtentPower value;
-    };
     static constexpr unsigned tracks = 4;
     static constexpr unsigned tile = 4;
-    std::array<PsrEntry, 8> psr_cache{};
-    std::size_t psr_used{}, psr_next{};
-    std::unique_ptr<detail::psr::ExtentScratch> psr_scratch;
+    std::unique_ptr<detail::psr::Motion> psr_motion;
     // BS.2127 splits an object's gains into a direct part, scaled by
     // sqrt(1 - diffuse), and a diffuse part, scaled by sqrt(diffuse).
     enum class Part { direct, diffuse } part = Part::direct;
@@ -663,7 +646,7 @@ struct ObjectCalculator {
         double az = direction.azimuth, el = direction.elevation;
         // A rectangular spread is oriented along the path's meridian. At
         // a pole recover it from the authored endpoints, even after a seek.
-        if ((psr_5_1 || psr_auto) && !controls.arc_cap && controls.spread.second > 0 &&
+        if (psr_motion && !controls.arc_cap && controls.spread.second > 0 &&
             p.x == 0 && p.y == 0 && path.begin_sample < path.end_sample) {
             const auto& a = path.first.position;
             const auto& b = path.last.position;
@@ -686,22 +669,8 @@ struct ObjectCalculator {
         std::int64_t end; // Next angular, radial or matrix boundary, or frame end.
     };
 
-    const detail::PsrExtentPower* cached(const PsrKey& key) const noexcept {
-        for (const auto& entry : std::span(psr_cache).first(psr_used))
-            if (entry.key == key) return &entry.value;
-        return nullptr;
-    }
-
-    const detail::PsrExtentPower& remember(const PsrKey& key, const detail::PsrExtentPower& value) noexcept {
-        auto& slot = psr_cache[psr_next];
-        slot = {key, value};
-        psr_next = (psr_next + 1) % psr_cache.size();
-        psr_used = std::min(psr_used + 1, psr_cache.size());
-        return slot.value;
-    }
-
     void gains(const ObjectState& state, Gains& out, const PointPanning& controls, const PhysicalRamp& path,
-               [[maybe_unused]] PhysicalSpan span, [[maybe_unused]] std::int64_t sample) {
+               PhysicalSpan span, std::int64_t sample) {
         if (part == Part::diffuse) { // Physical objects have no diffuse part.
             std::fill(out.begin(), out.end(), 0.0f);
             return;
@@ -714,51 +683,13 @@ struct ObjectCalculator {
         const AdmExtent extent{controls.arc_cap ? spread.second : spread.first, spread.second, 0};
         const auto& radial = controls.radius;
         const bool interval = radial.radius != radial.radius_aux;
-        if (psr_5_1 || psr_auto) {
-            // At full aperture the integration grid loses its centre on
-            // that axis. The listener and a complete cap have no direction.
-            const bool uniform = radial.radius == 0 && radial.radius_aux == 0;
-            const bool sphere = controls.arc_cap && spread.second == 360;
-            const PsrKey key{uniform || sphere || spread.first == 360 ? 0 : az,
-                             uniform || spread.second == 360 ? 0 : el,
-                             uniform || sphere ? 0 : spread.first, uniform ? 0 : spread.second,
-                             radial.radius, radial.radius_aux, controls.arc_cap};
-            const auto& result = [&]() -> const detail::PsrExtentPower& {
-                if (const auto* hit = cached(key)) return *hit;
-#ifdef OOA_PSR_PAIRED
-                // Look ahead one sample per tracked direction, within the same
-                // controls. Only the power enters the cache. Feed gains and
-                // filter history still advance in the original sample order.
-                if (psr_auto && *psr_auto != detail::PsrLayout::surround_7_1 &&
-                    !uniform && spread.second > 0 && spread.second < 360 && std::abs(el) < 90) {
-                    for (unsigned i = 0; i < psr_scratch->histories.size() && ++sample < span.end; ++i) {
-                        // Controlled objects have only physical ramps.
-                        const auto& next = std::get<PhysicalRamp>(motion_at(span.object, sample));
-                        const auto future = point_angles(sample_physical(next, sample), controls, next);
-                        if (!future) break; // Report errors only when their sample is due.
-                        const auto [a, e] = *future;
-                        // At a pole, keep the authored meridian or single cap.
-                        if (std::abs(e) == 90) continue;
-                        PsrKey other = key;
-                        other.azimuth = spread.first == 360 ? 0 : a;
-                        other.elevation = e;
-                        if (other == key) continue;
-                        // A small fraction of one cell keeps most bearings on
-                        // a common face. Every hit still validates both rays.
-                        const auto turn = std::remainder(other.azimuth - key.azimuth, 360.);
-                        if (std::abs(turn) + std::abs(el - e) > detail::psr::cell_degrees / 8. || cached(other))
-                            continue;
-                        using detail::psr::Pair;
-                        const auto pair = detail::psr_extent_pair(*psr_auto, Pair{az, a}, Pair{el, e},
-                                                                  controls.arc_cap, spread, radial, *psr_scratch);
-                        remember(other, pair[1]);
-                        return remember(key, pair[0]);
-                    }
-                }
-#endif
-                return remember(key, detail::psr_extent_power(psr_auto, az, el, controls.arc_cap, spread, radial,
-                                                             psr_scratch.get()));
-            }();
+        if (psr_motion) {
+            const auto& result = psr_motion->get(az, el, controls.arc_cap, spread, radial, sample, span.end,
+                [&](std::int64_t at) {
+                    // Point controls require physical motion throughout the frame.
+                    const auto& next = std::get<PhysicalRamp>(motion_at(span.object, at));
+                    return point_angles(sample_physical(next, at), controls, next);
+                });
             power.resize(targets.size());
             for (std::size_t c = 0; c < targets.size(); ++c) power[c] = result.power[targets[c]];
             if (!controls.excluded.empty()) redistribute(controls.excluded);
@@ -844,7 +775,7 @@ struct ObjectCalculator {
         auto& values = physical_values;
         // A gain-only fade reuses the same directional powers for this
         // control interval. Keep gain interpolation and smoothing sample-exact.
-        const bool fixed_psr = (psr_5_1 || psr_auto) && part == Part::direct &&
+        const bool fixed_psr = psr_motion && part == Part::direct &&
                                same_position(ramp.first.position, ramp.last.position);
         const auto first = sample;
         for (; sample < std::min(stop, ramp.end_sample); ++sample) {
@@ -1017,7 +948,9 @@ struct ObjectCalculator {
                 }
                 // Geometry and angular controls may change independently,
                 // including while a replacement matrix was active.
-                auto end = stop;
+                // Shared tracks mix four samples at a time. Their power
+                // lookahead can continue up to the next control boundary.
+                auto end = mixes.empty() ? origin + out.info.sample_count : stop;
                 const auto at_sample = [&](auto& spans, auto& value) {
                     const auto offset = static_cast<std::uint32_t>(begin - origin);
                     while (!spans.empty() && spans.front().end <= offset) spans = spans.subspan(1);
@@ -1087,7 +1020,7 @@ struct ObjectCalculator {
     // schedule a slice when a path recurs, using metadata as a hint. Each
     // power hit still compares the actual projected direction and controls.
     unsigned shared_tracks(std::span<const SceneElement> elements, std::int64_t start) const {
-        if (!psr_scratch || elements.size() < 2) return 0;
+        if (!psr_motion || elements.size() < 2) return 0;
         const auto same_path = [](const ObjectMotion& a, const ObjectMotion& b) {
             const auto& x = std::get<PhysicalRamp>(a);
             const auto& y = std::get<PhysicalRamp>(b);
