@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Self-authored DTS Express embedded stereo pairs (TS 102 114 §9.6.6)."""
-from .dts_lbr_residual import chunk, le
+from .dts_lbr_residual import LONG_ZERO_STEP, chunk, le
 
 # Table 9-24 at 48 kHz. Profile 0xe0 covers all eight coded bands at 1/4 bandwidth.
 _BASES = {0xc0: (2, 2), 0xd8: (5, 3), 0xe0: (5, 5, 5, 5, 5, 3, 3, 3)}
@@ -26,7 +26,7 @@ def _samples(quarters, sources, base):
     return bits
 
 
-def _layers(signs, selectors, profile, *, embedded=False):
+def _layers(signs, selectors, profile, *, embedded=False, joint=False):
     def samples(ch, band):
         # The method bit remains even when the whole band is borrowed.
         q = slice(4 * band, 4 * band + 4)
@@ -40,8 +40,12 @@ def _layers(signs, selectors, profile, *, embedded=False):
     for first in range(0, len(signs), 2):
         pair = first // 2
         count = min(2, len(signs) - first)
-        mask = '0' * 8 if count == 2 else ''
         auxiliary = embedded and first == 0
+        # Two 16-sample decisions per ECS quarter. Alternate mid/side in
+        # the low bands and swap the secondary in partial-mono bands.
+        paired = count == 2 and joint and not auxiliary
+        mask = le(0x55 if paired else 0, 8) if count == 2 else ''
+        swap = le(0x99 if paired else 0, 8)
         # Give the mix its own prediction and flat gain. The original
         # signals have an independent predictor and a rising envelope.
         lpc = le(7 if auxiliary else 9, 4) + le(8, 4) * 7
@@ -50,25 +54,27 @@ def _layers(signs, selectors, profile, *, embedded=False):
             bits += mask + ''.join(samples(ch, band) for ch in range(first, first + count))
         curve = '0011111010' + '0' + '1110101000100' + '0' + '0110010' + '0001' * 5
         envelope = '0001' * 8 if auxiliary else curve
-        data += chunk(64 + pair, bits + envelope * (2 * count))
+        # Keep the final knot decodable by readers using 20-bit lookahead.
+        last = envelope[:-4] + LONG_ZERO_STEP
+        data += chunk(64 + pair, bits + envelope * (2 * count - 1) + last)
         if profile != 0xe0:
             continue
 
         # TS1 carries the primary of bands 2..5. TS2 sends 7 before 6
         # and repeats this order for the secondary without the indices.
-        grid = envelope * 4 + '11' * 4
+        grid = envelope * 3 + last + '11' * 4
         grid2 = '0' * 8
 
         ts1 = lpc * count + times(first, 2, mask) + times(first, 3, mask)
         ts1 += grid2 + times(first, 4, mask) + times(first, 5, mask)
         ts2 = ''.join(le(b, 3) + times(first, b, mask) for b in (7, 6))
         if count == 2:
-            ts2 += grid + grid2 + ''.join(times(first + 1, b, mask) for b in (2, 3, 4, 5, 7, 6))
+            ts2 += grid + grid2 + ''.join(times(first + 1, b, swap) for b in (2, 3, 4, 5, 7, 6))
         data += chunk(48 + pair, grid) + chunk(80 + pair, ts1) + chunk(96 + pair, ts2)
     return data
 
 
-def stereo_pairs(groups, flags, wrap, lfe, *, profile=0xc0):
+def stereo_pairs(groups, flags, wrap, lfe, *, profile=0xc0, joint=False):
     """Three AUs with ECS, and the same full-band channels coded directly."""
     full = (groups & 1) + (groups & 2) + ((groups & 4) >> 1)
     bass = lfe if groups & 8 else b''
@@ -96,7 +102,7 @@ def stereo_pairs(groups, flags, wrap, lfe, *, profile=0xc0):
         ecs = chunk(11, le(0, 7) + le(bands, 7) + codes)
         expanded = [[signs[s - 1 if s else ch][i] for i, s in enumerate(row)]
                     for ch, row in enumerate(select, 2)]
-        compressed += wrap(ecs + bass + _layers(signs, local[:2] + select, profile, embedded=True),
+        compressed += wrap(ecs + bass + _layers(signs, local[:2] + select, profile, embedded=True, joint=joint),
                            groups=groups, flags=flags | 0x20)
-        direct += wrap(bass + _layers(expanded, local[2:], profile), groups=groups, flags=flags)
+        direct += wrap(bass + _layers(expanded, local[2:], profile, joint=joint), groups=groups, flags=flags)
     return compressed, direct

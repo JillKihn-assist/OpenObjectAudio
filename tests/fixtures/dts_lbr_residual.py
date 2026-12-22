@@ -14,6 +14,11 @@ def chunk(kind, bits):
     return struct.pack('>BH', 0x80 | kind, len(payload)) + payload
 
 
+# Tables 9-18 and 9-59. Distance one with a zero delta via the
+# explicit escape leaves at least 20 bits for the final VLC lookup.
+LONG_ZERO_STEP = '0' + '1110101000111' + '111' + '0' * 8
+
+
 def residual_chunks(left, right=None):
     """Each channel maps (subband 0..31, time 0..127) to signed impulses ±1."""
     channels = (left,) if right is None else (left, right)
@@ -41,7 +46,7 @@ def residual_chunks(left, right=None):
         high += stereo_mask + ''.join(samples(band, ch) for ch in channels)
     high += scale * (2 * len(channels) - 1)
     # Use the explicit zero delta for the last knot (Tables 9-18, 9-59).
-    high += prefix + '0' + '1110101000111' + '111' + '0' * 8
+    high += prefix + LONG_ZERO_STEP
 
     def grid3(band):
         # At band 12 the remaining twenty groups of eight are coded together.

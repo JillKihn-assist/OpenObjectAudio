@@ -31,6 +31,7 @@ struct Payload {
 
 // Table 9-59. First value 16, then seven unit distances with zero delta.
 constexpr std::string_view flat = "00010001000100010001000100010001";
+constexpr std::string_view flat18 = "01010" "0001000100010001000100010001";
 constexpr double gain = 76.10925536017415; // 2^6.25
 
 void near(double got, double expected) {
@@ -462,6 +463,7 @@ void replacements() {
     Payload high, mono, ecs;
     high.put(0xc0, 8);
     high.repeat("0001", 64);
+    const auto mix_mask = high.bytes.size();
     for (unsigned b = 0; b < 2; ++b) {
         high.put(0, 8);
         high.repeat("0", 129);
@@ -497,6 +499,11 @@ void replacements() {
     Residual{}.decode(chunks, 3, 48000, 384000, alternate, ooa::dts::lbr_clock(48000, 0x10));
     CHECK(std::equal(out.begin() + 2048, out.end(), alternate.begin() + 2048));
     high.bytes[1] ^= 1;
+    // The borrowed quarter at samples 32..63 must come from an
+    // independent mix channel, even when the target is mono.
+    high.bytes[mix_mask] = 1u << 2;
+    reject(chunks, "unsupported_dts_lbr_replacement_source", 3, 0x10);
+    high.bytes[mix_mask] = 0;
     chunks[64] = {};
     reject(chunks, "unsupported_dts_lbr_replacement_source", 3, 0x10);
     chunks[64] = high.bytes;
@@ -547,24 +554,111 @@ void replacements() {
     two.repeat("10", 4);
     paired.put(0xc0, 8);
     paired.repeat("0001", 64);
-    const auto mask = paired.bytes.size();
-    paired.put(0, 8);
+    paired.put(0x69, 8); // One M/S interval in each borrowed quarter.
     paired.put(0, 2);
     paired.put(0, 8);
-    paired.repeat("0", 129 * 2);
-    paired.repeat(flat, 4);
+    paired.repeat("0", 129);
+    paired.put(0, 1);
+    paired.repeat("1", 128);
+    paired.code(flat18);
+    paired.repeat(flat, 3);
     chunks[11] = two.bytes;
     chunks[65] = paired.bytes;
     std::array<float, 4 * 1024> stereo_out{};
     Residual{}.decode(chunks, 4, 48000, 384000, stereo_out, ooa::dts::lbr_clock(48000, 0x10));
+    const double mid = 0.47 * 2 * gain, side = -0.47 * gain;
     for (unsigned i = 0; i < 128; ++i) {
-        near(stereo_out[2048 + i], 0.47 * gain);
-        near(stereo_out[3072 + i], -0.47 * gain);
+        const bool ms = i < 16 || (i >= 48 && i < 64) || (i >= 80 && i < 112);
+        near(stereo_out[2048 + i], ms ? (mid + side) / 2 : mid);
+        near(stereo_out[3072 + i], ms ? (mid - side) / 2 : side);
         near(stereo_out[2048 + 128 + i], -0.47 * gain);
-        near(stereo_out[3072 + 128 + i], -0.47 * gain);
+        near(stereo_out[3072 + 128 + i], 0.47 * gain);
     }
-    paired.bytes[mask] = 1;
-    reject(chunks, "unsupported_dts_lbr_stereo_replacement", 4, 0x10);
+}
+
+void swapped_replacements() {
+    // Four subbands. In band 2 the target left borrows the mix right
+    // at 32..63, and the target right borrows the mix left at 64..95.
+    Payload ecs, grid, mix, target;
+    ecs.put(2, 7);
+    ecs.put(3, 7);
+    ecs.code("0" "11" "0" "0"  "0" "0" "10" "0");
+    grid.code(flat18); // Left gain is twice the right gain.
+    grid.code(flat);
+    mix.put(0x40, 8); // Three levels through band 2, two in band 3.
+    target.put(0xc0, 8); // Two levels throughout.
+    for (auto* high : {&mix, &target}) {
+        high->repeat("0001", 64);
+        for (unsigned b = 0; b < 2; ++b) {
+            high->put(0, 8);
+            for (unsigned c = 0; c < 2; ++c) {
+                high->put(1, 1);
+                high->repeat("0", 128);
+            }
+        }
+        high->repeat(flat, 4);
+    }
+
+    Payload mix_left, mix_right, left, right;
+    for (auto* first : {&mix_left, &left}) first->repeat("0001", 16);
+    for (auto* second : {&mix_right, &right}) {
+        second->repeat(flat, 2);
+        second->put(0, 8); // Grid 2.
+    }
+    // Independent source channels with sign changes within both halves.
+    mix_left.put(0, 8);
+    mix_right.put(0, 8);
+    mix_left.put(1, 1);
+    mix_right.put(1, 1);
+    for (unsigned i = 0; i < 128; ++i) {
+        mix_left.code(i == 69 || i == 91 ? "10" : "11");
+        mix_right.code(i == 34 || i == 54 ? "11" : "10");
+    }
+    left.put(0x18, 8);  // Polarity flag at 48..79.
+    right.put(0x2c, 8); // Swap at 32..63 and 80..95.
+    left.put(0, 1);
+    left.repeat("1", 96);
+    right.repeat("0", 97);
+    for (auto* first : {&mix_left, &left}) {
+        first->put(0, 9); // Band 3, no stereo flags.
+        first->repeat("0", 128);
+        first->put(0, 8); // Grid 2.
+    }
+    for (auto* second : {&mix_right, &right}) {
+        second->put(0, 9);
+        second->repeat("1", 128);
+        second->put(0, 24); // Complete secondary band with lookahead.
+    }
+    Chunks chunks{};
+    chunks[11] = ecs.bytes;
+    chunks[48] = chunks[49] = grid.bytes;
+    chunks[64] = mix.bytes;
+    chunks[65] = target.bytes;
+    chunks[80] = mix_left.bytes;
+    chunks[81] = left.bytes;
+    chunks[96] = mix_right.bytes;
+    chunks[97] = right.bytes;
+    std::array<float, 4 * 512> out{};
+    Residual{}.decode(chunks, 4, 48000, 384000, out, ooa::dts::lbr_clock(48000, 0x18));
+    for (unsigned i = 0; i < 128; ++i) {
+        const bool from_right = i >= 32 && i < 64, from_left = i >= 64 && i < 96;
+        const double l = 2 * gain * (from_right ? (i == 34 || i == 54 ? 0.645 : -0.645) : 0.47);
+        const double r = gain * (from_left ? (i == 69 || i == 91 ? -0.645 : 0.645) : -0.47);
+        const bool swap = from_right || (i >= 80 && i < 96);
+        const bool invert = i >= 48 && i < 64;
+        near(out[2 * 512 + 256 + i], swap ? r : l);
+        near(out[3 * 512 + 256 + i], invert ? -l : swap ? l : r);
+        near(out[2 * 512 + 384 + i], -0.47 * gain);
+        near(out[3 * 512 + 384 + i], 0.47 * gain);
+    }
+    // A missing secondary cannot be swapped with a borrowed primary.
+    Payload left_only;
+    left_only.put(2, 7);
+    left_only.put(3, 7);
+    left_only.code("0" "11" "0" "0" "0000");
+    chunks[11] = left_only.bytes;
+    chunks[97] = {};
+    reject(chunks, "unsupported_dts_lbr_stereo_replacement", 4, 0x18);
 }
 } // namespace
 
@@ -581,4 +675,5 @@ int main() {
     reduced_grid(0x10, 12000, 8, 2, 5);
     four_band_high();
     replacements();
+    swapped_replacements();
 }

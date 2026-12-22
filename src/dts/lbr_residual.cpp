@@ -495,16 +495,15 @@ struct Pair {
     }
 
     void check_replacements() const {
+        // V1.3.1 §9.4.8.4 substitutes coded time samples. A complete
+        // target pair still applies its own grid and 16-sample stereo
+        // flags. A partial-mono band can lack the secondary altogether.
         for (unsigned b = 0; b < p.bands; ++b) {
             for (unsigned c = 0; c < channels; ++c) {
-                const auto sources = downmix.sources(channel_start + c, b);
-                for (unsigned q = 0; q < sources.size(); ++q) {
-                    if (!sources[q]) continue;
-                    if (data[c].coded[b] < 128) throw "unsupported_dts_lbr_replacement_target"sv;
-                    if (((ms[b] | lr[b]) & (3u << (2 * q))) ||
-                        (channels == 2 && b >= p.min_mono && data[1].coded[b] < 128))
-                        throw "unsupported_dts_lbr_stereo_replacement"sv;
-                }
+                if (downmix.sources(channel_start + c, b) == StereoDownmix::Sources{}) continue;
+                if (data[c].coded[b] < 128) throw "unsupported_dts_lbr_replacement_target"sv;
+                if (channels == 2 && b >= p.min_mono && data[1 - c].coded[b] < 128)
+                    throw "unsupported_dts_lbr_stereo_replacement"sv;
             }
         }
     }

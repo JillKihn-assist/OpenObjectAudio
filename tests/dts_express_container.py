@@ -197,7 +197,7 @@ class ExpressContainers(unittest.TestCase):
         # Seek in an extended 5.1 stream and compare with direct coding
         # of each original channel, including the predictor at each cut.
         track = express(channels=6, flags=0x0c)
-        ecs, direct = stereo_pairs(15, 0x0c, wrap, subwoofer(96))
+        ecs, direct = stereo_pairs(15, 0x0c, wrap, subwoofer(96), joint=True)
 
         def units(data):
             return tuple(data[i:i + 4096] for i in range(0, len(data), 4096))

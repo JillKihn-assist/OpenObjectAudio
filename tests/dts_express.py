@@ -233,9 +233,9 @@ def clocks(tool):
 
 
 def embedded(tool):
-    def compare(groups, flags, profile=0xc0):
+    def compare(groups, flags, profile=0xc0, *, joint=False):
         lfe = subwoofer(96 if flags in (4, 12) else 64)
-        stream, direct = stereo_pairs(groups, flags, wrap, lfe, profile=profile)
+        stream, direct = stereo_pairs(groups, flags, wrap, lfe, profile=profile, joint=joint)
         info, raw = run(tool, stream)
         assert any(raw) and (info, raw) == run(tool, direct)
         for n in (1, 2):
@@ -245,6 +245,9 @@ def embedded(tool):
         compare(groups, flags)
     compare(7, 20, 0xd8)  # Two different packed quantizers before the envelopes.
     compare(7, 16, 0xe0)  # Both time-sample passes including reordered bands.
+
+    compare(15, 12, joint=True)  # 6,144 samples per channel with LFE.
+    compare(7, 16, 0xe0, joint=True)  # M/S plus secondary swaps in reordered TS2 bands.
 
     # Auxiliary tones at 32 and 64 must stay out of the original 5.1 bed.
     ecs = chunk(11, le(0, 7) + le(32, 7) + '0' * (5 * 32 * 4))
@@ -286,11 +289,11 @@ def embedded(tool):
 def reference(tool, ffmpeg):
     # Compare independent input processes. Neither executable shares the
     # other one's interpolation filter or IMDCT implementation.
-    def compare(label, unit, repeats, minimum, mode='dts-express'):
+    def compare(label, unit, repeats, minimum, mode='dts-express', *, reference_stream=None):
         stream = unit * repeats
         info, raw = run(tool, stream, mode)
         ref = subprocess.check_output([ffmpeg, '-v', 'error', '-xerror', '-nostdin', '-f', 'dts',
-                                       '-i', '-', '-f', 'f32le', '-'], input=stream)
+                                       '-i', '-', '-f', 'f32le', '-'], input=reference_stream or stream)
         assert len(raw) == len(ref)
         actual = array('f', raw)
         expected = array('f', ref)
@@ -316,6 +319,13 @@ def reference(tool, ffmpeg):
     left = {(i, 32 + 3 * i): (-1) ** i for i in range(32)}
     right = {(31 - i, 32 + 3 * i): 1 for i in range(32)}
     compare('stereo residuals', wrap(residual_chunks(left, right), groups=2), 2, 43)
+
+    # FFmpeg selects the authored stereo mix in an ECS stream. For
+    # the original channels give it the equivalent direct coding instead.
+    for groups, flags, profile in ((15, 20, 0xc0), (7, 20, 0xd8), (7, 16, 0xe0)):
+        stream, direct = stereo_pairs(groups, flags, wrap, subwoofer(), profile=profile, joint=True)
+        compare(f'ECS vs direct {profile:#x}', stream, 1, 42, reference_stream=direct)
+        compare(f'ECS stereo {profile:#x}', stream, 1, 41, 'dts-express-stereo')
 
 
 def androidx(tool, path):
