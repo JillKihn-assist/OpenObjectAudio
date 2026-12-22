@@ -2,18 +2,25 @@
 """Check the public-domain foo86/dcadec-samples corpus at 8665d5718888f2b9192516f86014cc3642ed653a.
 
 python3 -B tests/dts_corpus.py build/ooa_streams /path/to/dcadec-samples [--ffmpeg ffmpeg]
-python3 -B tests/dts_corpus.py build-core/ooa_streams /path/to/dcadec-samples --native --ffmpeg ffmpeg
+python3 -B tests/dts_corpus.py build-core/ooa_streams /path/to/dcadec-samples --native [--cli build-core/ooa] [--ffmpeg ffmpeg]
 The corpus and optional reference executable must already be available locally.
 """
 
 import argparse
+from array import array
 from binascii import crc_hqx
+from itertools import accumulate
+import json
 import math
 import struct
 import subprocess
+import tempfile
 import wave
 from pathlib import Path
+from typing import NamedTuple
 
+from cli_tests import wav_payload
+from dts_mp4_cli import clip, rows
 from fixtures.dts_embedded import bits, multiplex, split
 from streams_oracle import worker
 
@@ -25,6 +32,22 @@ WAV_ORDER = {
     8: ('L', 'R', 'C', 'LFE', 'Lsr', 'Rsr', 'Lss', 'Rss'),
 }
 ALIASES = {'FL': 'L', 'FR': 'R', 'FC': 'C', 'BC': 'Cs'}
+SPEAKERS = {
+    'FL': 'front_left', 'FR': 'front_right', 'FC': 'centre', 'LFE': 'lfe', 'BC': 'back_centre',
+    'Ls': 'surround_left', 'Rs': 'surround_right', 'Lss': 'side_left', 'Rss': 'side_right',
+    'Lsr': 'rear_left', 'Rsr': 'rear_right',
+}
+
+
+class Presentation(NamedTuple):
+    stream: bytes
+    profile: str
+    rate: int
+    units: int
+    block: int
+    delay: int
+    length: int
+    offset: int
 
 
 def unpack(path):
@@ -37,9 +60,10 @@ def unpack(path):
         offset += 16
         if offset + size > len(data):
             raise ValueError(f'{path} truncated {key!r}')
-        chunks[key] = data[offset:offset + size]
+        chunks[key] = offset, data[offset:offset + size]
         offset += size
-    header = chunks[b'AUPR-HDR']
+    start, stream = chunks[b'STRMDATA']
+    _, header = chunks[b'AUPR-HDR']
     rate = int.from_bytes(header[3:6], 'big')
     units, block = struct.unpack_from('>IH', header, 6)
     length = int.from_bytes(header[12:17], 'big')
@@ -51,7 +75,7 @@ def unpack(path):
         profile = 'hd_ma' if family == 'xll' else 'hd_hra'
     else:
         profile = {'core': 'core', 'xch': 'es', 'x96': '96_24'}[family]
-    return chunks[b'STRMDATA'], profile, rate, units, block, delay, length
+    return Presentation(stream, profile, rate, units, block, delay, length, start)
 
 
 def compare_wave(path, pcm, channel, rate, delay, length, lossless):
@@ -102,7 +126,84 @@ def check_native_core(tool, path, stream, ffmpeg):
         if peak > 2:
             raise AssertionError(f'{path}: LFE differs by {peak:g} Q23 units')
         print(f'{path.stem} native_core 5 full-band channels exact, LFE peak {peak:g} Q23 units')
-    return frames
+    return raw, meta
+
+
+def check_wrapped(tool, cli, path, title, mode, raw, meta):
+    # In this corpus only AU boundaries contain the initial sync word.
+    # Count them independently of both readers, including variable-size MA.
+    stream = title.stream
+    sizes = [4 + len(tail) for tail in stream.split(stream[:4])[1:]]
+    spans = list(zip(accumulate(sizes, initial=title.offset), sizes))
+    directory = rows(subprocess.check_output([tool, 'inspect', 'dts', path], text=True))
+    if len(spans) != meta['access_units'] or [(r['offset'], r['bytes']) for r in directory] != spans:
+        raise AssertionError(f'{path}: coded AU positions differ from STRMDATA')
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dest = root / 'coded.f32le'
+        info = json.loads(subprocess.check_output([tool, 'decode', mode, path, dest]))
+        if info != meta or dest.read_bytes() != raw:
+            raise AssertionError(f'{path}: coded PCM or metadata differs from the elementary stream')
+        if cli:
+            return check_cli(cli, path, title, mode, root, spans, raw, meta)
+
+
+def check_cli(cli, path, title, mode, root, spans, raw, meta):
+    flag = '--dts-native-' + mode[4:]
+    stream, _, rate, units, block, delay, length, start = title
+    channels = meta['channels']
+    order = [SPEAKERS[role] for role in meta['speakers']]
+    header, *frames, end = rows(subprocess.check_output([cli, 'inspect', path, flag], text=True))
+    if ((header['format'], header['byte_coordinates'], header['data_offset'], header['container_sample_rate'],
+         header['sample_rate'], header['encoder_delay'], header['original_samples'], len(frames), end['frames']) !=
+            ('dtshd', 'file', start, rate, rate, delay, length, units, units)):
+        raise AssertionError(f'{path}: unexpected inspection timeline {header}, {end}')
+    for i, (frame, (offset, size)) in enumerate(zip(frames, spans)):
+        names = [s['name'] for e in frame['elements'] for s in e['speakers']]
+        if (names != order or (frame['au'], frame['source_byte'], frame['access_unit_bytes'],
+                               frame['start_sample'], frame['sample_count']) != (i, offset, size, i * block, block)):
+            raise AssertionError(f'{path}: unexpected AU {i} position or speaker order {frame}')
+
+    target = '5.1' if channels == 6 else '7.1'
+    adapt = ('--adapt-bed',) if channels == 7 else ()
+    if adapt:
+        order = order[:4] + ['side_left', 'side_right', 'rear_left', 'rear_right']
+    count = len(order)
+    wav = root / 'export.wav'
+
+    def render(source, *options):
+        subprocess.run([cli, 'render', source, flag, '--target', target, *adapt, *options, '--overwrite', '-o', wav],
+                       check=True, stdout=subprocess.DEVNULL)
+        data = wav.read_bytes()
+        report = rows(wav.with_suffix('.wav.jsonl').read_text(encoding='utf-8'))
+        segment, = (r for r in report if r['type'] == 'segment')
+        if (struct.unpack_from('<HI', data, data.index(b'fmt ') + 10) != (count, rate) or
+                [s['name'] for s in segment['speakers']] != order):
+            raise AssertionError(f'{path}: unexpected WAVE format or output speaker order {segment}')
+        return wav_payload(wav)
+
+    # For 6.1 compare the same 7.1 adaptation on the elementary stream.
+    # Direct 5.1 and 7.1 outputs retain the original decoded channel order.
+    if adapt:
+        elementary = root / 'raw.dts'
+        elementary.write_bytes(stream)
+        raw = render(elementary)
+    expected = clip(raw, delay, delay + length, count)
+    actual = render(path)
+    if len(actual) != length * count * 4 or array('f', actual) != array('f', expected):
+        raise AssertionError(f'{path}: WAVE differs from the AUPR-HDR interval of the coded PCM')
+    pcm = list(struct.iter_unpack(f'<{count}f', actual))
+    if not all(max(map(abs, plane)) > 0.01 for plane in zip(*pcm)):
+        raise AssertionError(f'{path}: inactive speaker in the rendered interval')
+
+    cuts = [(length - 29, 29), (block - 13, 47), (0, 31), (block - 13, 47)]
+    schedule = root / 'cuts.txt'
+    schedule.write_text(''.join(f'{a} {n}\n' for a, n in cuts), encoding='ascii')
+    selected = render(path, '--ranges', schedule, '--interval', str(block))
+    if selected != b''.join(clip(actual, a, a + n, count) for a, n in cuts):
+        raise AssertionError(f'{path}: range reads differ from the rendered programme')
+    if not adapt:
+        return pcm
 
 
 def protected(text, skip=0):
@@ -147,7 +248,7 @@ def reassign_xxch(stream, units, rate, primary, extra, groups):
 
 
 def check_xxch_positions(tool, path, ffmpeg):
-    stream, _, rate, units, block, _, _ = unpack(path)
+    stream, _, rate, units, block, *_ = unpack(path)
     # Positions are specified by Table 6-22. FFmpeg maps several of
     # them to the same WAVE label, so check the DTS identities separately.
     variants = [
@@ -197,18 +298,12 @@ def check_xxch_positions(tool, path, ffmpeg):
     print(f'{path.stem} Ls/Rs plus Lss/Rss: {len(raw) // 4} channel samples exact with the original stream')
 
 
-def check(tool, path, ffmpeg, native=False):
-    stream, profile, rate, units, block, delay, length = unpack(path)
+def check(tool, path, ffmpeg, native=False, cli=None):
+    title = unpack(path)
+    stream, profile, rate, units, block, delay, length, _ = title
     mode = 'dts'
     if native:
         has_core = stream.startswith(bytes.fromhex('7ffe8001'))
-        if has_core:
-            core = check_native_core(tool, path, stream, ffmpeg)
-            if profile == 'core':
-                # Standalone LFE filter choice differs from the corpus reference.
-                rms = compare_wave(path.parent / 'reference' / f'{path.stem}_LFE.wav',
-                                   core, 3, rate, delay, length, False)
-                print(f'{path.stem} Core LFE vs independent WAV: RMS {rms:.3f} LSB')
         if profile == 'hd_ma':
             mode = 'dts-xll-core' if has_core else 'dts-xll'
             profile = 'native_xll_core' if has_core else 'native_xll_bed'
@@ -219,8 +314,13 @@ def check(tool, path, ffmpeg, native=False):
         elif profile == 'hd_hra':
             mode, profile = 'dts-hra', 'native_hra'
         else:
-            return int(has_core), 0, 0
-    raw, meta = worker(tool, mode, stream, 'decode')
+            mode, profile = 'dts-core', 'native_core'
+    if mode == 'dts-core':
+        raw, meta = check_native_core(tool, path, stream, ffmpeg)
+    else:
+        if native and has_core:
+            check_native_core(tool, path, stream, ffmpeg)
+        raw, meta = worker(tool, mode, stream, 'decode')
     if native and path.stem.startswith('x96_xch_'):
         explicit, details = worker(tool, 'dts-96-24', stream, 'decode')
         if explicit != raw or details != dict(meta, backend_profile='native_96_24'):
@@ -241,13 +341,14 @@ def check(tool, path, ffmpeg, native=False):
     if meta['backend_profile'] != profile or (not lossless and meta['fallback_units']):
         raise AssertionError(f'{path} unexpected profile {meta["backend_profile"]}')
     pcm = list(struct.iter_unpack(f'<{channels}f', raw))
+    direct = check_wrapped(tool, cli, path, title, mode, raw, meta) if native else None
     scores = []
     for i, role in enumerate(roles):
-        rms = compare_wave(waves[role], pcm, i, rate, delay, length, lossless)
+        rms = compare_wave(waves[role], direct or pcm, i, rate, 0 if direct else delay, length, lossless)
         scores.append(f'{role}={rms:.3f}')
     match = 'exact' if lossless else 'RMS (LSB) ' + ' '.join(scores)
     comparison = ''
-    if ffmpeg and native and not lossless:
+    if ffmpeg and native and not lossless and mode != 'dts-core':
         args = [ffmpeg, '-nostdin', '-v', 'error', '-xerror']
         cmd = ['-f', 'dts', '-i', '-', '-f', 'f32le', '-']
         fixed = subprocess.check_output([*args, '-flags', '+bitexact', *cmd], input=stream)
@@ -280,7 +381,7 @@ def check(tool, path, ffmpeg, native=False):
     print(f'{path.stem} {meta["backend_profile"]} {rate} Hz {channels} ch '
           f'{length} frames after {delay} delay, fallback {meta["fallback_units"]}, {match}{comparison}')
     if native:
-        return int(has_core), channels * length if lossless else 0, int(not lossless)
+        return int(has_core), channels * length if lossless else 0, int(not lossless and mode != 'dts-core')
 
 
 if __name__ == '__main__':
@@ -289,16 +390,23 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--ffmpeg')
     parser.add_argument('--native', action='store_true', help='verify native Core, XCh, X96, HRA and XLL streams')
+    parser.add_argument('--cli', type=Path, help='verify native .dtshd inspection, WAVE and range reads (implies --native)')
     args = parser.parse_args()
+    if args.cli:
+        args.native = True
+        args.cli = args.cli.resolve()
     paths = sorted(args.directory.glob('*.dtshd'))
     if len(paths) != 19:
         parser.error(f'expected the 19 dcadec samples, found {len(paths)}')
-    results = [check(args.tool.resolve(), path, args.ffmpeg, args.native) for path in paths]
+    results = [check(args.tool.resolve(), path, args.ffmpeg, args.native, args.cli) for path in paths]
     if args.native:
         core_files, lossless_samples, extensions = map(sum, zip(*results))
         if (core_files, lossless_samples, extensions) != (18, 227328, 8):
             raise AssertionError(f'unexpected coverage: {core_files} Core, {lossless_samples} XLL, {extensions} extended')
         print(f'{core_files} Core streams, {extensions} extensions, {lossless_samples} independent WAV samples exact')
+        print(f'{len(paths)} wrapped streams matched coded PCM and file offsets')
+        if args.cli:
+            print(f'{len(paths)} CLI inspections, trimmed WAVE exports and range reads matched')
         if args.ffmpeg:
             for path in paths:
                 if 'xxch' in path.stem:

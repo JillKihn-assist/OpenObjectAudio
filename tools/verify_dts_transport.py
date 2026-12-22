@@ -55,13 +55,18 @@ LBR_CARRIERS = {
 }
 
 
-def references(args, root):
+def copy_references(group, refs, root):
     for name, digest in PINS.items():
-        data = (args.refs / name).read_bytes()
+        if not name.startswith(group + '/'):
+            continue
+        data = (refs / Path(name).name).read_bytes()
         if sha256(data).hexdigest() != digest:
             raise ValueError(f'{name}: expected SHA-256 {digest}')
         (root / Path(name).name).write_bytes(data)
 
+
+def kodi_reference(refs, root, cxx):
+    copy_references('kodi', refs, root)
     # Only the packer is linked. Channel routing and logging are outside its DTS-HD path.
     (root / 'utils').mkdir()
     (root / 'libavutil').mkdir()
@@ -75,8 +80,14 @@ def references(args, root):
         '    void operator+=(AEChannel) { std::abort(); }\n'
         '    int Count() const { std::abort(); }\n};\n')
     kodi = root / 'kodi'
-    subprocess.run([args.cxx, '-std=c++20', '-I', root, ADAPTERS / 'kodi.cpp',
+    subprocess.run([cxx, '-std=c++20', '-I', root, ADAPTERS / 'kodi.cpp',
                     root / 'AEBitstreamPacker.cpp', root / 'AEPackIEC61937.cpp', '-o', kodi], check=True)
+    return kodi
+
+
+def references(args, root):
+    kodi = kodi_reference(args.refs / 'kodi', root, args.cxx)
+    copy_references('media3', args.refs / 'media3', root)
     cp = os.pathsep.join(map(str, [root, *root.glob('*.jar'), args.android_jar]))
     subprocess.run(['javac', '-cp', cp, '-d', root, ADAPTERS / 'Media3Probe.java'], check=True)
     return kodi, ['java', '-Djava.awt.headless=true', '-cp', cp, 'Media3Probe']

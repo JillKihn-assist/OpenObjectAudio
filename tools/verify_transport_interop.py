@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Offline IEC 61937 interop with the stock FFmpeg 9.1 spdif muxer and demuxer."""
+"""Offline IEC 61937 interop with FFmpeg 9.1 and optional DTS-HD corpus references."""
 import argparse
+from collections import Counter, defaultdict
+from fractions import Fraction
+from hashlib import sha256
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -83,6 +87,110 @@ def variable_type_iv(tool, ff, root):
         exact(f'DTS IV {lanes} lanes', wire, reference, 3 * sum(ticks) * 4 * lanes * 2)
 
 
+def dtshd_packets(tool, ffprobe, path, title):
+    from dts_mp4_cli import rows
+
+    probe = json.loads(subprocess.check_output([
+        ffprobe, '-v', 'error', '-f', 'dtshd', '-show_data_hash', 'sha256', '-show_entries',
+        'packet=pts,duration,pos,size,data_hash:packet_side_data=skip_samples:stream=time_base,sample_rate',
+        '-of', 'json', path]))
+    stream, = probe['streams']
+    base, packets = Fraction(stream['time_base']), probe['packets']
+    directory = rows(subprocess.check_output([tool, 'inspect', 'dts', path], text=True))
+    if len(directory) != len(packets) or len(packets) != title.units or int(stream['sample_rate']) != title.rate:
+        raise AssertionError(f'{path}: FFprobe presentation differs from AUPR-HDR')
+    end = 0
+    for i, (au, packet) in enumerate(zip(directory, packets)):
+        size = au['bytes']
+        digest = 'SHA256:' + sha256(title.stream[end:end + size]).hexdigest()
+        skip = sum(d.get('skip_samples', 0) for d in packet.get('side_data_list', []))
+        payload = int(packet['pos']), int(packet['size']), packet['data_hash']
+        clock = base * packet['pts'] * title.rate, base * packet['duration'] * title.rate, skip
+        if (au['offset'] != title.offset + end or payload != (au['offset'], size, digest)
+                or clock != (i * title.block, title.block, title.delay if i == 0 else 0)):
+            raise AssertionError(f'{path}: AU {i} position, payload or clock mismatch')
+        end += size
+    if end != len(title.stream):
+        raise AssertionError(f'{path}: incomplete STRMDATA')
+    return base, packets, directory
+
+
+def dtshd_corpus(args, ff, root):
+    from dts_corpus import unpack
+    from verify_dts_transport import kodi_reference, receive
+
+    paths = sorted(args.dtshd_corpus.glob('*.dtshd'))
+    if len(paths) != 19:
+        raise ValueError(f'expected 19 dcadec samples, found {len(paths)}')
+    for program in (args.ffprobe, args.exss_ffmpeg):
+        if program:
+            print(subprocess.check_output([program, '-version'], text=True).splitlines()[0])
+    kodi = kodi_reference(args.kodi_refs, root, args.cxx) if args.kodi_refs else None
+    totals = defaultdict(Counter)
+    for path in paths:
+        title = unpack(path)
+        base, packets, directory = dtshd_packets(args.tool, args.ffprobe, path, title)
+        totals['ffprobe'].update(files=1, aus=title.units, bytes=len(title.stream))
+        core = title.stream.startswith(bytes.fromhex('7ffe8001'))
+        hd = title.profile in ('hd_ma', 'hd_hra')
+        modes = ['dts-compatible'] if core else []
+        modes += ['dts-hd', 'dts-hd-2ch'] if hd else ['dts']
+        for fmt in modes:
+            # All 19 files use a 48 kHz base clock, including 96/192 kHz programmes.
+            type_iv = fmt.startswith('dts-hd')
+            lanes = 8 if fmt == 'dts-hd' else 2
+            rate = 192000 if type_iv else 48000
+            frames = rate * title.block // title.rate
+            period = frames * lanes // 2  # IEC 60958 frames, two 16-bit words each.
+            stats = totals[fmt if core else fmt + '-standalone']
+            target = root / f'{path.stem}.{fmt}.iec'
+            cmd = [args.tool, 'pack', fmt, path, target, '--chunk-frames', '257']
+            options = []
+            if fmt == 'dts-compatible':
+                cmd += ['--presentation', '0']
+                options = ['-bsf:a', 'dca_core']
+            if type_iv:
+                # 8-byte preamble and 12-byte wrapper, aligned to 16 bytes
+                # with at least 8 bytes of stuffing before the next preamble.
+                large = next((au for au in directory if au['bytes'] > period * 4 - 36), None)
+                if large:
+                    result = subprocess.run(cmd, capture_output=True, text=True)
+                    at = large['offset'] + large['bytes'] - large['exss_bytes']
+                    if (result.returncode != 1 or target.exists() or result.stderr.strip() !=
+                            f'byte {at}: DTS-HD access unit exceeds burst capacity'):
+                        raise AssertionError(f'{path}: unexpected capacity rejection at {at}: {result.stderr}')
+                    stats.update(rejected=1)
+                    continue
+                options = ['-dtshd_rate', str(rate * lanes // 2)]
+            info = json.loads(subprocess.check_output(cmd))
+            wire = target.read_bytes()
+            expected = dict(format=fmt if type_iv else 'dts', access_units=title.units, bursts=title.units,
+                            carrier_rate_hz=rate, carrier_channels=lanes, carrier_frames=frames * title.units,
+                            bytes=period * 4 * title.units)
+            if fmt == 'dts-compatible':
+                expected['core_presentation'] = 0
+            if any(info[k] != v for k, v in expected.items()) or len(wire) != expected['bytes']:
+                raise AssertionError(f'{path} {fmt}: unexpected carrier clock {info}')
+            stats.update(files=1, aus=title.units, bytes=len(wire))
+            if type_iv:
+                if b''.join(receive(wire, rate, lanes, 1, 0, base, packets)) != title.stream:
+                    raise AssertionError(f'{path}: Type IV payload differs from STRMDATA')
+                if kodi and period * 4 <= 61440:
+                    command = [kodi, str(period), *(p['size'] for p in packets)]
+                    if subprocess.check_output(command, input=title.stream) != wire:
+                        raise AssertionError(f'{path} {fmt}: Kodi carrier differs')
+                    stats.update(kodi_bytes=len(wire))
+            if core or args.exss_ffmpeg:
+                muxer = ff if core else [args.exss_ffmpeg, *ff[1:]]
+                if not core:
+                    options += ['-dtshd_strict', '1']
+                reference = subprocess.check_output([*muxer, '-f', 'dtshd', '-i', path, '-map', '0:a:0',
+                                                     '-c:a', 'copy', *options, '-f', 'spdif', 'pipe:1'])
+                exact(f'{path.name} {fmt}', wire, reference, expected['bytes'])
+                stats['ffmpeg_bytes' if core else 'ffmpeg_exss_bytes'] += len(wire)
+    print(json.dumps(totals, indent=2))
+
+
 def mat_tails(tool, ff):
     def check(label, encoded, periods, ticks, tail):
         units = access_units(encoded)
@@ -115,11 +223,21 @@ if __name__ == '__main__':
     parser.add_argument('tool', type=Path, help='ooa_streams executable')
     parser.add_argument('fixture', type=Path, help='ooa_dts_host_fixture executable')
     parser.add_argument('--ffmpeg', default='ffmpeg')
+    parser.add_argument('--dtshd-corpus', type=Path, help='optional directory of 19 wrapped dcadec samples')
+    parser.add_argument('--ffprobe', default='ffprobe', help='read packet clocks and hashes from .dtshd files')
+    parser.add_argument('--kodi-refs', type=Path, help='directory of five pinned Kodi 21.3 source files')
+    parser.add_argument('--cxx', default='c++', help='C++20 compiler for the optional Kodi adapter')
+    parser.add_argument('--exss-ffmpeg', type=Path, help='FFmpeg proposal 24424 with dtshd demuxing for standalone XLL')
     args = parser.parse_args()
+    if (args.kodi_refs or args.exss_ffmpeg) and not args.dtshd_corpus:
+        parser.error('--kodi-refs and --exss-ffmpeg require --dtshd-corpus')
+    args.tool = args.tool.resolve()
     ffmpeg = [args.ffmpeg, '-nostdin', '-v', 'error', '-xerror']
     print(subprocess.check_output([args.ffmpeg, '-version'], text=True).splitlines()[0])
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([args.fixture.resolve(), tmp], check=True)
-        round_trips(args.tool.resolve(), ffmpeg, Path(tmp))
-        variable_type_iv(args.tool.resolve(), ffmpeg, Path(tmp))
-    mat_tails(args.tool.resolve(), ffmpeg)
+        round_trips(args.tool, ffmpeg, Path(tmp))
+        variable_type_iv(args.tool, ffmpeg, Path(tmp))
+        mat_tails(args.tool, ffmpeg)
+        if args.dtshd_corpus:
+            dtshd_corpus(args, ffmpeg, Path(tmp))
