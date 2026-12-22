@@ -80,6 +80,22 @@ class SpatialPrediction(unittest.TestCase):
         self.check(first, 2, expected[:N])
         self.check(second, 2, expected[N:])
 
+    def test_prediction_after_vector_only_au_starts_from_zero(self):
+        # AU 1 has no direction slot and thus no HOAPredictionInfo. Its
+        # prediction is absent: the AU 0 target fades out over AU 1, and the
+        # AU 2 target fades in from zero rather than from the AU 0 target.
+        field, units, _ = switched(nodes)
+        units[2] = dict(units[2], prediction='11' '0011' '10' '0101')
+        words = units[1]['vectors']
+        base = field.interpolated([(n3d(*nodes[0]),), (field.column(words),), (n3d(*nodes[899]),)])
+        a, b = [(0, 7, 7/16)], [(0, 3, 11/16)]
+        expected = predicted(field, base, [((), a), (a, ()), ((), b)])
+        with raw(field) as reader:
+            blocks = list(reader.decode(field.frame(**u) for u in units))
+        self.assertEqual(len(blocks), 3)
+        for i, block in enumerate(blocks):
+            self.check(block, 2, expected[i*N:(i+1)*N])
+
     def test_ambient_and_empty_remove_source(self):
         field = VectorField(2, 0, 2, diff=1)
         begin = field.frame(True, (direction(1),), prediction='11' '0011' '10' '0011')

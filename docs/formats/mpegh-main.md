@@ -105,7 +105,25 @@ ABI 1.91 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION`。�
 
 **逐分量对照。** [自写码流](../../tests/fixtures/mpegh_spatial_prediction.py)的多目标、环境交接、交接时暂停预测和 64 项满载四组共 17 个 AU、206,848 个浮点值。将配置、元数据和直接余弦合成的传输 PCM 分别输入 OOA 和固定版 libmpegh 空间层，最大绝对差小于 8.95×10⁻⁸。OOA 与独立公式的最大差小于 1.88×10⁻⁷。[原生 FD 测试](../../tests/mpegh_spatial_prediction.py)另覆盖方向索引 0、预卷、分块、首尾裁剪、重置和诊断。
 
-方向切到纯向量再切回的三帧中，第二帧省略预测字段。固定版 libmpegh 复用帧结构时[仅在方向槽存在时更新预测标志](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L370-L377)，与 OOA 最大差约 0.024212。对照驱动在每帧读取前仅将该标志置零，最大差降至 1.87×10⁻⁸ 以下。OOA 对独立公式的最大差小于 7.16×10⁻⁸。这些比较限于空间层。
+方向切到纯向量再切回的三帧中，第二帧没有方向槽，因而不含预测字段。[对照脚本](../../tools/verify_mpegh_hoa_prediction.py)把同一组 HOAConfig、HOAFrame 位和传输 PCM 交给 OOA、固定版 libmpegh 空间层和独立公式，再用 libmpegh 的 HOA 渲染器把各组 ACN/N3D 分量渲染到 CICP 19 的 12 路扬声器。三帧共 27,648 个分量值和 36,864 个扬声器采样点。
+
+| 对照 | ACN/N3D 最大差 | 扬声器 PCM 最大差 |
+| --- | ---: | ---: |
+| OOA 与独立公式 | 7.16×10⁻⁸ | 1.77×10⁻⁸ |
+| OOA 与原版参考 | 0.024212 | 0.008692 |
+| OOA 与每帧读取前仅将预测标志置零的参考 | 1.86×10⁻⁸ | 7.45×10⁻⁹ |
+| 原版参考与沿用旧预测的独立公式 | 8.06×10⁻⁸ | 2.24×10⁻⁸ |
+
+固定版 libmpegh 复用帧结构，[仅在方向槽存在时读取预测标志](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L370-L377)。第二帧因此沿用第一帧的标志、目标节点 7、传输槽 1 和增益码 3，以 sin²(πi/2048) 淡入同一预测，与上一帧的淡出合成后在整帧保持 7/16 的增益。此时该槽传送的是向量信号。第三帧读到 0，参考再让这一旧预测在方向 900 的信号上淡出。首个偏离位于第二帧第 1 个采样点的 ACN 4，权重约 2.35×10⁻⁶，差值 3.9×10⁻⁸，超过历史一致时的 1.86×10⁻⁸。最大差位于第三帧第 62 点的 ACN 4。按“旧预测沿用一帧”计算的独立公式与原版参考一致，说明全部差异来自参考实现保留的预测状态，频谱、增益和方向合成不受影响。
+
+OOA 把没有方向槽的帧视为无预测，旧预测只在该帧淡出，下一帧的新预测从零淡入，见[回归测试](../../tests/mpegh_spatial_prediction.py)。这是 OOA 依据语法对省略字段作出的解释。固定版编码器每帧按本帧的预测类型重新设置该标志，但从不启用预测，不能作为独立依据。这些比较限于空间层。
+
+```sh
+python3 -B tools/verify_mpegh_hoa_prediction.py --library build/libooa.so \
+  --nodes /path/to/900.txt --libmpegh /path/to/libmpegh --build /tmp/ooa-hoa-reference
+```
+
+脚本要求 libmpegh 检出 `f7ff0ac`，在 `--build` 中编译该检出的静态库和[对照驱动](../../tools/mpegh_hoa_spatial_reference.c)。参考源码、方向表和中间结果都留在源码树外。
 
 ### 可变环境分配
 
