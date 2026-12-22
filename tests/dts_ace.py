@@ -266,12 +266,14 @@ def inspect(tool, data, *, reject=False, source_order=None):
 
 
 def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=None, partition=None,
-           source_order=None, lts=None, masking=None):
+           source_order=None, lts=None, masking=None, trace=None):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         target = Path(folder) / 'out.f32le'
         source.write_bytes(data)
         command = [tool, 'decode', 'dts-ace', source, target]
+        if trace is not None:
+            command.extend(['--ace-trace', trace])
         if masking:
             command.extend(['--ace-masking', masking])
         if prediction:
@@ -960,6 +962,66 @@ def check_streamset_ids(tool):
         decode(tool, stream, reject=True)
 
 
+def check_trace(tool):
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / 'trace.jsonl'
+        data = b''.join(refinement_units())
+        options = dict(prediction='unary21', refinement='per-bin-tail', partition='centered',
+                       masking='envelope', lts='change', preroll=1)
+        if decode(tool, data, trace=path, **options) != decode(tool, data, **options):
+            raise AssertionError('ACE tracing changed the PCM or summary')
+        initial, following, held = map(json.loads, path.read_bytes().splitlines())
+        # The first 14-bit band leaves 12 shape bits. The uncoded tail
+        # uses 16 more first-pass bits per channel. Both norms start equal.
+        if (initial['lognorm_0'] != [11.85546875] or initial['lognorm_1'] != initial['lognorm_0']
+                or initial['alloc'] != [12] or initial['refinement'] != [1] or initial['active'] != 2
+                or initial['marks'] != [50, 74, 108, 118, 120] or initial['masking'] != 'envelope'
+                or following['lognorm_0'] == following['lognorm_1'] or held['intercept'] != -1):
+            raise AssertionError((initial, following, held))
+
+        # The rising envelope adds 3 and 5 bits before refinement.
+        path = Path(folder) / 'envelope.jsonl'
+        decode(tool, frame(envelope_payload(), False), masking='envelope', trace=path)
+        envelope = json.loads(path.read_bytes())
+        if (envelope['peak'] != [0, 3, 5] or envelope['alloc'] != [11, 12, 14]
+                or envelope['refinement'] != [0, 1, 1]):
+            raise AssertionError(envelope)
+
+        # Reject aliases to the input or newly opened PCM before truncation.
+        data = frame(spectral(True, False), True)
+        source, target = Path(folder) / 'in.dtsx', Path(folder) / 'out.pcm'
+        source.write_bytes(data)
+        for existing in (source, target):
+            result = subprocess.run([tool, 'decode', 'dts-ace', source, target, '--ace-trace', existing],
+                                    capture_output=True)
+            if result.returncode != 1 or target.exists() or source.read_bytes() != data:
+                raise AssertionError(result)
+
+        # Two model-5 variants, with and without a basic curve. Coding
+        # stops on the other four streams after AU 1.
+        path = Path(folder) / 'groups.jsonl'
+        units = list(mixed_groups())
+        decode(tool, b''.join(units), trace=path)
+        rows = list(map(json.loads, path.read_bytes().splitlines()))
+        if ([(r['au'], r['offset'], r['sync'], r['stream']) for r in rows] !=
+                [(i, sum(map(len, units[:i])), i == 0, j) for i in range(4) for j in range(5)]
+                or [r['intercept'] for r in rows[::5]] != [-1, 767, -1, 0]
+                or [r['unallocated'] for r in rows[::5]] != [0, -1, -1, 0]
+                or any('model' in r for r in rows if r['coding_mode'] == 1)):
+            raise AssertionError(rows)
+
+        # A truncated second pair fails only after one PCM block was emitted.
+        path = Path(folder) / 'failure.jsonl'
+        start = surround(2, False) + surround(2, True)
+        bad = surround_frame([spectral(False, True), spectral(True, True), b'\x01'], True)
+        decode(tool, start + bad, trace=path, reject=True)
+        *decoded, failure = map(json.loads, path.read_bytes().splitlines())
+        if ([(r['au'], r['stream']) for r in decoded] != [divmod(i, 3) for i in range(8)]
+                or failure != dict(au=2, offset=len(start), sync=False, failed_stream=2,
+                                   failed_bit=8, error='short_ace_payload')):
+            raise AssertionError((decoded, failure))
+
+
 def check_boundaries(tool):
     start = frame(spectral(True, False), True)
     more = frame(spectral(True, True), True, sync=False)
@@ -1228,5 +1290,6 @@ if __name__ == '__main__':
     check_pair_switches(args.tool)
     check_streamset_ids(args.tool)
     check_boundaries(args.tool)
+    check_trace(args.tool)
     if args.androidx:
         check_androidx(args.tool, args.androidx)
