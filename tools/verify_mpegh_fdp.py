@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Offline comparison of the FDP vectors with two complete third-party MPEG-H decoders.
+
+Ittiam libmpegh f7ff0ac (ia_mpeghd_testbench, raw MHAS in, 32-bit WAVE out) and
+Fraunhofer mpeghdec 4448b69 (mpeghDecoder, mhm1 MP4 in, 24-bit WAVE out) decode
+the authored streams to CICP 2. OOA decodes the same access units. Neither
+decoder runs in CTest; build them outside the source tree.
+"""
+import argparse
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
+
+from fixtures import mpegh_fdp_vectors as vectors  # noqa: E402
+from mpegh_mp4 import CFG, STEREO, SYNC, packet, wrap  # noqa: E402
+
+NAMES = ('VOICED', 'SWITCHES', 'NARROW', 'TRANSITIONS', 'ORDER', 'LIMITS')
+
+
+def wave(path):
+    data = Path(path).read_bytes()
+    fmt, body = data.index(b'fmt '), data.index(b'data')
+    channels, bits = struct.unpack('<H', data[fmt + 10:fmt + 12])[0], struct.unpack('<H', data[fmt + 22:fmt + 24])[0]
+    size = struct.unpack('<I', data[body + 4:body + 8])[0]
+    raw = data[body + 8:body + 8 + size]
+    if bits == 32:
+        return np.frombuffer(raw, '<i4').reshape(-1, channels) / 2 ** 31
+    b = np.frombuffer(raw, np.uint8).reshape(-1, 3).astype(np.int32)
+    v = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)
+    return np.where(v >= 2 ** 23, v - 2 ** 24, v).reshape(-1, channels) / 2 ** 23
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('library', help='libooa of an OOA_MPEGH_FDP build')
+    parser.add_argument('--ittiam', required=True, help='ia_mpeghd_testbench')
+    parser.add_argument('--fraunhofer', required=True, help='mpeghDecoder')
+    args = parser.parse_args()
+    sys.path.insert(0, str(ROOT / 'python'))
+    import ooa
+    library = ooa.Library(args.library)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        for name in NAMES:
+            aus = [bytes.fromhex(code) for code, _ in getattr(vectors, name)]
+            with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
+                ours = np.array([x for block in reader.decode(aus) for x in block.pcm]).reshape(-1, 2)
+            (work / 'in.mhas').write_bytes(SYNC + CFG + b''.join(packet(2, au) for au in aus))
+            samples = [packet(2, au) for au in aus]
+            samples[0] = CFG + samples[0]
+            movie, _ = wrap(*samples, sync=[True] + [False] * (len(samples) - 1))
+            (work / 'in.mp4').write_bytes(movie)
+            subprocess.run([args.ittiam, f'-ifile:{work / "in.mhas"}', f'-ofile:{work / "ia.wav"}',
+                            '-pcmsz:32', '-cicp:2'], check=True, capture_output=True)
+            subprocess.run([args.fraunhofer, '-if', work / 'in.mp4', '-of', work / 'fh.wav', '-tl', '2'],
+                           check=True, capture_output=True)
+            peak = abs(ours).max()
+            for label, theirs in (('libmpegh', wave(work / 'ia.wav')), ('mpeghdec', wave(work / 'fh.wav'))):
+                n = min(len(ours), len(theirs))
+                diff = abs(ours[:n] - theirs[:n])
+                frames = [float(diff[i:i + 1024].max()) for i in range(0, n, 1024)]
+                print(f'{name:12} {label}: {n} samples, peak {peak:.4g}, max |diff| {diff.max():.3g}, '
+                      f'per AU {", ".join(f"{d:.2g}" for d in frames)}')
+
+
+if __name__ == '__main__':
+    main()

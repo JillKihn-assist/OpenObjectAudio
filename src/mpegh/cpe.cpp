@@ -4,6 +4,9 @@
 #include "hoa.hpp"
 
 #include <kiss_fft.h>
+#ifdef OOA_HAVE_MPEGH_FDP
+#include <ooa_mpegh_fdp.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -39,6 +42,9 @@ constexpr unsigned long_bands = 49, short_bands = 14;
 constexpr unsigned max_group_bands = std::max(long_bands, 8 * short_bands);
 using Spectrum = std::array<double, n>;
 using Context = std::array<std::uint8_t, n / 2>;
+// Frequency-domain prediction covers the first 132 lines of a 48 kHz
+// long transform, which is also the end of scale-factor band 19.
+constexpr unsigned fdp_lines = 132;
 static_assert(std::is_same_v<kiss_fft_scalar, double>);
 
 enum class Sequence { only_long = 0, long_start = 1, eight_short = 2, long_stop = 3, stop_start, initial };
@@ -53,10 +59,17 @@ bool short_tail(Sequence sequence) {
            sequence == Sequence::stop_start;
 }
 
+// The two preceding integer reconstructions of each predicted line,
+// in units of 2^-9 of the dequantized spectrum.
+struct FdpHistory {
+    std::array<std::int16_t, fdp_lines> previous{}, earlier{};
+};
+
 struct ChannelHistory {
     Sequence sequence{Sequence::initial};
     bool kbd{};
     Context context{};
+    FdpHistory fdp{};
 };
 struct Signal {
     ChannelHistory history, pending;
@@ -258,17 +271,100 @@ struct Tns {
     }
 };
 
+// ISO/IEC 23008-3 frequency-domain prediction, in the integer form shared
+// by the Fraunhofer and Ittiam decoders. Every FD channel updates its
+// history, even without the tool. Prediction applies to the coded spectrum
+// of this channel, before TNS and before any M/S or stereo prediction.
+void predict(const Windows& windows, std::span<const int> scales, std::span<const int, fdp_lines> quant,
+             int spacing, const FdpHistory& prior, FdpHistory& next, Spectrum& spectrum) {
+    // 64 q^(4/3) up to q = 181, and 2^((j + 1) / 4) for scale factor 121 + j.
+    static const auto power = [] {
+        std::array<std::uint32_t, 182> table;
+        for (unsigned q = 0; q < table.size(); ++q)
+            table[q] = static_cast<std::uint32_t>(std::lround(64 * q * std::cbrt(q)));
+        return table;
+    }();
+    static const auto gain = [] {
+        std::array<std::uint32_t, 63> table;
+        for (unsigned j = 0; j < table.size(); ++j)
+            table[j] = static_cast<std::uint32_t>(std::lround(std::exp2((j + 1) * .25)));
+        return table;
+    }();
+    next = {}; // Lines without a new value restart from zero.
+    if (windows.length != n || !windows.bands) return;
+    const auto* offsets = windows.offsets;
+    unsigned active = windows.bands;
+    std::int32_t harmonic = 0;
+    if (offsets[active] > fdp_lines) {
+        // Limit the update to whole bands, ending exactly at line 132.
+        active = 0;
+        while (offsets[active] < fdp_lines) ++active;
+        // The flag of a narrower spectrum is parsed but predicts nothing.
+        if (spacing >= 0) {
+            const std::int32_t value = 894 / 3 - spacing;
+            harmonic = (894 * 512 + value) / (2 * value); // Harmonic spacing in 1/256 lines.
+        }
+    }
+    const unsigned end = offsets[active];
+    std::array<std::int32_t, fdp_lines> estimate{};
+    if (harmonic) {
+#ifdef OOA_HAVE_MPEGH_FDP
+        // Track the harmonic grid. Lines within 1.5 bins of the current
+        // harmonic use its second-order predictor. The taps are Q15 and
+        // |s1| + |s2| <= 67584, so the sum stays within 32-bit range.
+        std::int32_t position = -128, update = 256, s1 = 0, s2 = 0;
+        for (unsigned i = 0; i < end; ++i) {
+            const auto line = static_cast<std::int32_t>(256 * i);
+            if (std::abs(line - position) < 384) {
+                const auto sum = std::int64_t{s1} * prior.previous[i] + std::int64_t{s2} * prior.earlier[i];
+                const auto rounded = static_cast<std::int32_t>((std::abs(sum) + 16384) >> 15);
+                estimate[i] = sum < 0 ? -rounded : rounded;
+            }
+            if (line == update) {
+                position += harmonic;
+                auto phase = position & 255;
+                if (phase > 128) phase = 256 - phase;
+                s1 = fdp_s1[phase];
+                s2 = fdp_s2[phase];
+                if (!((position >> 8) & 1)) s1 = -s1;
+                update = 256 + ((position + 128) >> 8) * 256;
+            }
+        }
+#else
+        throw "unsupported MPEG-H FDP"sv;
+#endif
+    }
+    for (unsigned band = 0; band < active; ++band) {
+        const int j = scales[band] - 121;
+        const std::uint32_t factor = j < 0 ? 0 : j > 62 ? 65536 : gain[j];
+        for (unsigned i = offsets[band]; i < offsets[band + 1]; ++i) {
+            const auto q = quant[i];
+            auto x = static_cast<std::int32_t>((512 + power[std::min(std::abs(q), 181)] * factor) >> 10);
+            if (q < 0) x = -x;
+            next.earlier[i] = prior.previous[i];
+            next.previous[i] = static_cast<std::int16_t>(std::clamp(x + estimate[i], -31775, 31775));
+        }
+    }
+    for (unsigned i = 0; i < end; ++i) spectrum[i] += 512. * estimate[i];
+}
+
 void channel(BitReader& bits, const Windows& windows, int scale, bool independent, Tns* tns,
              std::span<const std::uint8_t> previous, std::span<std::uint8_t> current,
-             Spectrum& spectrum) {
+             Spectrum& spectrum, const FdpHistory& history, FdpHistory& next, bool lfe) {
     const auto bands = windows.bands;
     if (read(bits, 1)) throw "unsupported MPEG-H LTPF"sv;
-    if (!independent && windows.length == n && read(bits, 1)) throw "unsupported MPEG-H FDP"sv;
+    int spacing = -1;
+    if (!independent && windows.length == n && read(bits, 1)) {
+        if (lfe) throw "invalid MPEG-H LFE FDP"sv;
+        spacing = static_cast<int>(read(bits, 8));
+    }
     if (read(bits, independent ? 2 : 1)) throw "unsupported MPEG-H alias symmetry"sv;
     std::array<double, max_group_bands> levels;
+    std::array<int, max_group_bands> scales;
     for (unsigned i = 0; i < windows.groups * bands; ++i) {
         if (i) scale += scale_delta(bits);
         if (scale < 0 || scale > 255) throw "invalid MPEG-H scale factor"sv;
+        scales[i] = scale;
         levels[i] = std::exp2((scale - 100) * .25);
     }
     if (tns) tns->parse(bits, windows);
@@ -288,6 +384,7 @@ void channel(BitReader& bits, const Windows& windows, int scale, bool independen
     }
     const auto* offsets = windows.offsets;
     spectrum.fill(0);
+    std::array<int, fdp_lines> quant{}; // Signed integers of the long transform.
     for (unsigned w = 0; w < n / windows.length; ++w) {
         auto bins = std::span(spectrum).subspan(w * windows.length, offsets[bands]);
         if (w) std::ranges::copy(current, prior.begin());
@@ -296,11 +393,15 @@ void channel(BitReader& bits, const Windows& windows, int scale, bool independen
             const double level = levels[windows.group[w] * bands + band];
             for (unsigned k = offsets[band]; k < offsets[band + 1]; ++k) {
                 auto& q = bins[k];
-                if (q != 0) q = (read(bits, 1) ? q : -q) * std::cbrt(q) * level;
+                if (q == 0) continue;
+                const bool positive = read(bits, 1);
+                if (windows.length == n && k < fdp_lines) quant[k] = positive ? int(q) : -int(q);
+                q = (positive ? q : -q) * std::cbrt(q) * level;
             }
         }
     }
     if (read(bits, 1)) throw "unsupported MPEG-H FAC"sv;
+    predict(windows, scales, quant, spacing, independent ? FdpHistory{} : history, next, spectrum);
 }
 
 unsigned read_bands(BitReader& bits, bool shorts) {
@@ -343,7 +444,7 @@ void read_signal(BitReader& bits, bool independent, Signal& s, Tns* tns, Windows
     const auto prior_length = s.history.sequence == Sequence::eight_short ? short_n : n;
     channel(bits, w, gain, independent, tns,
             std::span(s.history.context).first(prior_length / 2),
-            std::span(s.pending.context).first(w.length / 2), s.spectrum);
+            std::span(s.pending.context).first(w.length / 2), s.spectrum, s.history.fdp, s.pending.fdp, lfe);
 }
 
 // An LFE element has neither core_mode nor tns_data_present. A normal

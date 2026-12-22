@@ -1,0 +1,12 @@
+{
+  "project": "Ittiam Systems libmpegh",
+  "commit": "f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8",
+  "source_url": "https://raw.githubusercontent.com/ittiam-systems/libmpegh/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_rom.c",
+  "source_sha256": "aad73922c5a83fd3e096485dbdd26ec1f6cac055eb9c1c59385c6399078cc6ca",
+  "prefix": "ia_core_coder_",
+  "symbols": ["ia_core_coder_fdp_s1", "ia_core_coder_fdp_s2"],
+  "notice": "Copyright (c) [2020]-[2021] Ittiam Systems Pvt. Ltd.",
+  "license": "BSD-3-Clause-Clear",
+  "additional_terms": "https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/LICENSE2",
+  "header_sha256": "8710546c69b056e36d41451055ae44f3ac3e04062616dd82a56c82dcbef2a57b"
+}
