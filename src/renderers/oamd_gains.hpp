@@ -28,10 +28,11 @@ struct IsfReference {
     std::array<Gains, isf_reference_roles.size()> neutral_sends;
 };
 
-// ooa_isf_916_approx_v1 applies the ISF reference v1 rules everywhere.
+// The extended layouts share the reference control residuals.
 [[nodiscard]] constexpr bool uses_isf_reference(OamdRenderProfile profile) {
     return profile == OamdRenderProfile::ooa_isf_reference_v1 ||
-           profile == OamdRenderProfile::ooa_isf_916_approx_v1;
+           profile == OamdRenderProfile::ooa_isf_916_approx_v1 ||
+           profile == OamdRenderProfile::ooa_isf_overlap_v1;
 }
 
 struct Target {

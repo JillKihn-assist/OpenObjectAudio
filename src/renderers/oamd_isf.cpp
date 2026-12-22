@@ -118,26 +118,61 @@ OamdRenderError prepare_virtual_7_1_4(Target& target, std::span<const OamdIsfMat
     return OamdRenderError::none;
 }
 
+// Each inserted speaker lies between two 7.1.4 roles on the same room line.
+// Split each signed source row independently, before mixing or applying controls.
+void distribute_overlap(Target& target, Role front, Role middle, Role back) {
+    const auto index = [&](Role role) {
+        return std::size_t(std::ranges::find(target.layout, role, &Speaker::role) - target.layout.begin());
+    };
+    const auto mid = index(middle);
+    if (mid == target.layout.size()) return;
+    const auto first = index(front), last = index(back);
+    const double y = coordinate(front)[1];
+    const double t = (coordinate(middle)[1] - y) / (coordinate(back)[1] - y);
+    const double front_weight = std::sqrt(t), back_weight = std::sqrt(1 - t);
+    for (auto& matrix : target.isf) {
+        for (auto& row : matrix) {
+            const double a = row[first], b = row[last];
+            if (a * b <= 0) continue;
+            // Middle power is the weighted harmonic mean of the two powers.
+            // Factor the remaining amplitudes to avoid subtractive cancellation.
+            const double norm = std::sqrt(t * a * a + (1 - t) * b * b);
+            row[first] = static_cast<float>(a * (std::abs(a) * front_weight / norm));
+            row[mid] = static_cast<float>(std::copysign(a * b / norm, a));
+            row[last] = static_cast<float>(b * (std::abs(b) * back_weight / norm));
+        }
+    }
+}
+
 } // namespace
 
 OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> tables) {
     using Error = OamdRenderError;
     if (tables.empty()) return Error::none;
-    IndexedLabels actual;
-    bool standard = true;
-    for (std::size_t i = 0; i < target.layout.size() && standard; ++i) {
-        if (target.layout[i].role == Role::lfe) continue;
-        const auto label = output_label(target.layout[i].role);
-        if (label) actual.emplace_back(i, *label);
-        standard = label.has_value();
-    }
     OamdRenderError error;
-    if (standard)
-        error = read_matrices(tables, actual, target.layout.size(), target.isf);
-    else if (target.profile == OamdRenderProfile::ooa_isf_916_approx_v1 && target.mid == 6 && target.top == 6)
+    if (target.profile == OamdRenderProfile::ooa_isf_916_approx_v1 && target.mid == 6 && target.top == 6) {
         error = prepare_virtual_7_1_4(target, tables);
-    else
-        return Error::none; // Other profiles render such a target's ISF slots as missing_isf_matrix.
+    } else {
+        const bool overlap = target.profile == OamdRenderProfile::ooa_isf_overlap_v1 &&
+                             (target.mid == 6 || target.top == 6);
+        IndexedLabels actual;
+        for (std::size_t i = 0; i < target.layout.size(); ++i) {
+            const auto role = target.layout[i].role;
+            if (role == Role::lfe) continue;
+            const auto label = output_label(role);
+            // Read the 704 matrix into the shared columns in caller order.
+            if (overlap && (!label || role == Role::top_side_left || role == Role::top_side_right)) continue;
+            if (!label) return Error::none; // Active ISF reports missing_isf_matrix.
+            actual.emplace_back(i, *label);
+        }
+        error = read_matrices(tables, actual, target.layout.size(), target.isf);
+        if (overlap && error == Error::none) {
+            distribute_overlap(target, Role::front_left, Role::wide_left, Role::side_left);
+            distribute_overlap(target, Role::front_right, Role::wide_right, Role::side_right);
+            distribute_overlap(target, Role::top_front_left, Role::top_side_left, Role::top_rear_left);
+            distribute_overlap(target, Role::top_front_right, Role::top_side_right, Role::top_rear_right);
+        }
+    }
     if (error != Error::none || !uses_isf_reference(target.profile)) return error;
 
     auto& reference = target.reference.emplace();

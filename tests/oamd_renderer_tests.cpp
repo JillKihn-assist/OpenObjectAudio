@@ -1239,9 +1239,10 @@ void extended_room_isf() {
     const auto isf_frame = isf.take(1536);
     for (auto preset : {Layout::surround_7_1_6, Layout::surround_9_1_4, Layout::surround_9_1_6}) {
         for (auto profile : {OamdRenderer::profile, room_v1, OamdRenderProfile::ooa_isf_reference_v1,
-                             OamdRenderProfile::ooa_isf_916_approx_v1}) {
-            if (preset == Layout::surround_9_1_6 && profile == OamdRenderProfile::ooa_isf_916_approx_v1 &&
-                !matrices.empty()) continue; // Covered with the 7.1.4 matrix in oamd_isf_916_tests.
+                             OamdRenderProfile::ooa_isf_916_approx_v1, OamdRenderProfile::ooa_isf_overlap_v1}) {
+            const bool derived = profile == OamdRenderProfile::ooa_isf_overlap_v1 ||
+                (preset == Layout::surround_9_1_6 && profile == OamdRenderProfile::ooa_isf_916_approx_v1);
+            if (derived && !matrices.empty()) continue; // Covered in oamd_isf_916_tests.
             auto setup = OamdRenderer::create({make_oamd_layout(preset), 48000, 7, screen,
                                                 OamdColdStart::first_target, matrices, profile});
             CHECK(setup.renderer);

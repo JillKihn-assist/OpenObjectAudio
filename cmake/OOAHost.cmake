@@ -108,8 +108,12 @@ if(BUILD_TESTING)
     add_test(NAME ooa.truehd_seek COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/truehd_seek.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference})
     if(TARGET ooa_timed_audio AND TARGET ooa_truehd_render)
+        if(OOA_ETSI_ISF_TABLES_DIR)
+            set(ooa_truehd_isf_test --isf)
+        endif()
         add_test(NAME ooa.truehd_seek_container COMMAND "${Python3_EXECUTABLE}" -B
-            "${PROJECT_SOURCE_DIR}/tests/truehd_seek_container.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference} ${ooa_truehd_ear_test})
+            "${PROJECT_SOURCE_DIR}/tests/truehd_seek_container.py" $<TARGET_FILE:ooa_truehd_seek>
+            ${ooa_truehd_reference} ${ooa_truehd_ear_test} ${ooa_truehd_isf_test})
     endif()
     if(TARGET ooa_scene_binaural AND TARGET ooa_truehd_render)
         add_test(NAME ooa.truehd_seek_binaural COMMAND "${Python3_EXECUTABLE}" -B
@@ -622,7 +626,7 @@ if(OOA_CLI_BOOST_PREFIX)
         endif()
         if(TARGET ooa_truehd_render)
             add_test(NAME ooa.truehd_cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/truehd_cli.py"
-                $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_truehd_render> ${ooa_truehd_ear_test})
+                $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_truehd_render> ${ooa_truehd_ear_test} ${ooa_truehd_isf_test})
         endif()
         if(TARGET ooa_dts_lbr)
             add_test(NAME ooa.dts_express_container COMMAND "${Python3_EXECUTABLE}" -B

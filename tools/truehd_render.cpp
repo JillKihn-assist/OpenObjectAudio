@@ -31,7 +31,7 @@ constexpr auto usage =
 #ifdef OOA_HAVE_SCENE_BINAURAL
     "Headphones: --target binaural [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
 #endif
-    "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1.\n"
+    "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1, ooa-isf-overlap-v1.\n"
     "Ranges count from frame zero. The full stream is decoded and checked. Output must be a new file.\n";
 
 constexpr std::pair<std::string_view, OamdLayout> layouts[]{
@@ -44,7 +44,8 @@ constexpr std::pair<std::string_view, OamdRenderProfile> profiles[]{
     {"native-room-s420-s448-v2", OamdRenderProfile::native_room_s420_s448_v2},
     {"ooa-room-v1", OamdRenderProfile::ooa_room_v1},
     {"ooa-isf-reference-v1", OamdRenderProfile::ooa_isf_reference_v1},
-    {"ooa-isf-916-approx-v1", OamdRenderProfile::ooa_isf_916_approx_v1}};
+    {"ooa-isf-916-approx-v1", OamdRenderProfile::ooa_isf_916_approx_v1},
+    {"ooa-isf-overlap-v1", OamdRenderProfile::ooa_isf_overlap_v1}};
 
 struct Options {
     std::string_view target, profile = profiles[0].first;

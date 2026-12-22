@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 92u
+#define OOA_ABI_MINOR 93u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -101,7 +101,11 @@ enum {
     OOA_NATIVE_RENDER_OOA_ROOM_V1 = 2,
     OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1 = 3,
     /* ABI 1.5: ISF reference v1 with an approximate 9.1.6 ISF matrix. */
-    OOA_NATIVE_RENDER_OOA_ISF_916_APPROX_V1 = 4
+    OOA_NATIVE_RENDER_OOA_ISF_916_APPROX_V1 = 4,
+    /* ABI 1.93: OOA signed overlap from 7.1.4 for 7.1.6, 9.1.4 and 9.1.6.
+       Active ISF requires OOA_CAP_ISF for JOC or OOA_CAP_TRUEHD_ISF for
+       TrueHD. Other targets use ISF reference v1. */
+    OOA_NATIVE_RENDER_OOA_ISF_OVERLAP_V1 = 5
 };
 enum { OOA_SIGNAL_UNSHIFTED, OOA_SIGNAL_PHASE_48K_V1 };
 enum {

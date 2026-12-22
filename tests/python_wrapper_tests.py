@@ -176,11 +176,12 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual((report["abi_major"], report["abi_minor"]), abi)
         if features["oamd_render"]:
             self.assertEqual(features["truehd_isf"], features["isf"])
+        profiles = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3, "ooa-isf-916-approx-v1": 4}
+        if abi >= (1, 93):
+            profiles["ooa-isf-overlap-v1"] = 5
         for prefix, enabled in (("native", features["oamd_render"]), ("truehd", features["truehd_render"])):
             self.assertEqual(report[f"{prefix}_render_profile"], 1 if enabled else None)
-            self.assertEqual(report[f"{prefix}_render_profiles"],
-                             {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
-                              "ooa-isf-916-approx-v1": 4} if enabled else {})
+            self.assertEqual(report[f"{prefix}_render_profiles"], profiles if enabled else {})
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
             self.assertEqual({key: reported[key] for key in report}, report)
@@ -6509,6 +6510,8 @@ class SceneTests(unittest.TestCase):
         targets = [("5.1.4", None), ("5.1.4", "ooa-room-v1")]
         if self.library.abi >= (1, 92):
             targets.extend((("7.1.6", "ooa-room-v1"), ("9.1.4", "ooa-room-v1")))
+        if self.library.abi >= (1, 93):
+            targets.append(("9.1.6", "ooa-isf-overlap-v1"))
         for layout, native_profile in targets:
             with self.subTest(layout=layout, native_profile=native_profile):
                 planes, renderer = None, None
@@ -6526,7 +6529,8 @@ class SceneTests(unittest.TestCase):
                         planes = planes or [array.array("f") for _ in block.planes]
                         for target, plane in zip(planes, block.planes):
                             target.extend(plane)
-                        self.assertEqual(block.native_profile, 2 if native_profile else 1)
+                        self.assertEqual(block.native_profile, {None: 1, "ooa-room-v1": 2,
+                                                                 "ooa-isf-overlap-v1": 5}[native_profile])
                 self.assertIsNone(renderer.drain())
                 speakers = [s.name for s in renderer.speakers]
                 renderer.close()

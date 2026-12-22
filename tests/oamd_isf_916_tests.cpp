@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// ooa_isf_916_approx_v1: the ISF gain rows of a 9.1.6 target, against the
-// TS 103 190-2 7.1.4 matrix and a closed-form 9.1.6 S448 projection.
+// Extended ISF targets: signed 704 coefficients, per-pair power and
+// first moments, and reference controls against a closed-form S448 projection.
 #include "../src/renderers/oamd_gains.hpp"
 #include OOA_TEST_ISF_HEADER
 
@@ -12,6 +12,7 @@
 #include <numbers>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@ using Layout = OamdLayout;
 using Role = SpeakerRole;
 using Label = IsfOutputSpeaker;
 constexpr auto approx = OamdRenderProfile::ooa_isf_916_approx_v1;
+constexpr auto overlap = OamdRenderProfile::ooa_isf_overlap_v1;
 constexpr auto reference_v1 = OamdRenderProfile::ooa_isf_reference_v1;
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(std::to_string(__LINE__) + " " #x); } while (false)
@@ -52,9 +54,8 @@ double coefficient(const OamdIsfMatrixView& t, std::size_t input, Label label) {
     return t.coefficients[input * t.outputs.size() + col];
 }
 
-// Canonical, reversed and rotated speaker orders of the same 9.1.6 room.
-std::vector<SpeakerLayout> orders_9_1_6() {
-    auto canonical = make_oamd_layout(Layout::surround_9_1_6);
+std::vector<SpeakerLayout> orders(Layout room) {
+    auto canonical = make_oamd_layout(room);
     auto reversed = canonical, rotated = canonical;
     std::ranges::reverse(reversed);
     std::ranges::rotate(rotated, rotated.begin() + 5);
@@ -87,7 +88,7 @@ OamdTrimConfig disabled_trim() {
 // that speaker's coefficient exactly; Lw, Rw, Tsl, Tsr and LFE take zero.
 void neutral_rows() {
     std::size_t rows{}, driven{};
-    for (const auto& layout : orders_9_1_6()) {
+    for (const auto& layout : orders(Layout::surround_9_1_6)) {
         const auto target = prepared(layout, approx);
         const auto seven = make_oamd_layout(Layout::surround_7_1_4);
         for (std::size_t out = 0; out < layout.size(); ++out) {
@@ -133,10 +134,13 @@ void refusals() {
         std::vector<OamdIsfMatrixView> tables;
         for (std::size_t k = 0; k < std::size(isf_matrices); ++k)
             if (k % 10 != omitted) tables.push_back(isf_matrices[k]);
-        const auto target = prepared(layout, approx, tables);
-        CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
+        for (auto profile : {approx, overlap}) {
+            const auto target = prepared(layout, profile, tables);
+            CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
+        }
     }
-    CHECK(!OamdRenderer::supports_profile(static_cast<OamdRenderProfile>(5)));
+    CHECK(!OamdRenderer::supports_profile(static_cast<OamdRenderProfile>(6)));
+    CHECK(OamdRenderer::supports_profile(overlap));
     CHECK(OamdRenderer::supports_profile(approx));
     std::cout << "9.1.6 without the approximation or either required table: missing_isf_matrix\n";
 }
@@ -149,7 +153,8 @@ void reference_elsewhere() {
         auto layout = make_oamd_layout(preset);
         std::ranges::reverse(layout);
         const auto ours = prepared(layout, approx), theirs = prepared(layout, reference_v1);
-        CHECK(ours.isf == theirs.isf);
+        const auto extended = prepared(layout, overlap);
+        CHECK(ours.isf == theirs.isf && extended.isf == theirs.isf);
         const bool supports_warp = preset == Layout::surround_5_1 || preset == Layout::surround_5_1_2_top_side ||
                                    preset == Layout::surround_5_1_4;
         for (unsigned fmt = 0; fmt < 6; ++fmt)
@@ -161,10 +166,62 @@ void reference_elsewhere() {
                         CHECK(oamd_render::isf_control_row(ours, slot, trim, w, a) == Error::none);
                         CHECK(oamd_render::isf_control_row(theirs, slot, trim, w, b) == Error::none);
                         CHECK(a == b);
+                        CHECK(oamd_render::isf_control_row(extended, slot, trim, w, a) == Error::none);
+                        CHECK(a == b);
                         ++rows;
                     }
     }
     std::cout << "7 standard targets: " << rows << " controlled rows identical to ISF reference v1\n";
+}
+
+// Test the signed power law independently of the renderer's amplitude formula.
+// Per-pair power and Y moment uniquely determine both residual powers once
+// the inserted speaker's power is known.
+void overlap_rows() {
+    double worst{};
+    std::size_t rows{};
+    for (auto preset : {Layout::surround_7_1_6, Layout::surround_9_1_4, Layout::surround_9_1_6}) {
+        for (const auto& layout : orders(preset)) {
+            const auto target = prepared(layout, overlap);
+            for (unsigned fmt = 0; fmt < 6; ++fmt) {
+                const auto& t = table(fmt, mode_704);
+                std::set<Role> driven;
+                for (std::size_t i = 0; i < t.inputs.size(); ++i) {
+                    std::vector<double> gains;
+                    CHECK(oamd_render::isf_control_row(target, t.inputs[i], {}, false, gains) == Error::none);
+                    std::map<Role, double> row;
+                    for (std::size_t j = 0; j < layout.size(); ++j) row[layout[j].role] = gains[j];
+                    CHECK(row.at(Role::lfe) == 0);
+                    const auto original = [&](Role role) { return coefficient(t, i, shared.at(role)); };
+                    for (auto role : {Role::centre, Role::rear_left, Role::rear_right})
+                        CHECK(row.at(role) == original(role));
+                    const auto pair = [&](Role first, Role mid, Role last, double y) {
+                        const double a = original(first), b = original(last);
+                        const double l = row.at(first), r = row.at(last);
+                        if (!row.contains(mid) || a * b <= 0) {
+                            CHECK(l == a && r == b && (!row.contains(mid) || row.at(mid) == 0));
+                            return;
+                        }
+                        const double m = row.at(mid);
+                        CHECK(a * l > 0 && a * m > 0 && b * r > 0);
+                        const double energy = 1 / ((1 - y) / (a * a) + y / (b * b));
+                        worst = std::max({worst, std::abs(m * m - energy),
+                                          std::abs(l * l + m * m + r * r - a * a - b * b),
+                                          std::abs(y * m * m + r * r - b * b)});
+                        CHECK(worst < 2e-7);
+                        driven.insert(mid);
+                    };
+                    pair(Role::front_left, Role::wide_left, Role::side_left, .2929 / .5);
+                    pair(Role::front_right, Role::wide_right, Role::side_right, .2929 / .5);
+                    pair(Role::top_front_left, Role::top_side_left, Role::top_rear_left, .5);
+                    pair(Role::top_front_right, Role::top_side_right, Role::top_rear_right, .5);
+                    ++rows;
+                }
+                CHECK(driven.size() == layout.size() - 12);
+            }
+        }
+    }
+    std::cout << "ISF overlap: " << rows << " signed rows, max power or moment error " << worst << '\n';
 }
 
 std::array<double, 2> copan(double fraction) {
@@ -275,7 +332,7 @@ void controlled_rows() {
                            custom_trim(0, -36, 0), custom_trim(0, 0, -12)};
     double worst{}, wide{}, top_side{};
     std::size_t rows{};
-    for (const auto& layout : orders_9_1_6()) {
+    for (const auto& layout : orders(Layout::surround_9_1_6)) {
         const auto target = prepared(layout, approx);
         for (unsigned fmt = 0; fmt < 6; ++fmt) {
             const auto& t = table(fmt, mode_704);
@@ -307,6 +364,7 @@ void controlled_rows() {
 int main() {
     try {
         neutral_rows();
+        overlap_rows();
         refusals();
         reference_elsewhere();
         controlled_rows();

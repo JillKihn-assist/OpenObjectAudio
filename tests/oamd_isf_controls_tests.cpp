@@ -629,11 +629,11 @@ void isolate_slot(OamdFrame& frame, std::size_t slot, double db) {
     update.objects[slot].gain_db.value = db;
 }
 
-// SR3.1.0.0, M2 and U1 separately. The 704 row and the unshifted 504
-// reference sends both vanish on the four extra speakers of 9.1.6.
-void balanced_9_1_6_pcm() {
+// SR3.1.0.0, M2 and U1 separately. Unshifted 504 sends vanish on the
+// four extra speakers. Both profiles apply the same balance residual.
+void balanced_9_1_6_pcm(OamdRenderProfile profile) {
     const auto layout = make_oamd_layout(Layout::surround_9_1_6);
-    constexpr auto approx = OamdRenderProfile::ooa_isf_916_approx_v1;
+    const bool overlap = profile == OamdRenderProfile::ooa_isf_overlap_v1;
     constexpr std::array channels{8u, 9u, 12u, 13u}; // Lw, Rw, Tsl, Tsr
     std::array<double, 4> peaks{};
     double worst{};
@@ -648,14 +648,25 @@ void balanced_9_1_6_pcm() {
         const auto sends = isf_matrices[5].coefficients.subspan(slot * 9, 9); // 504
         const double wide = std::sin(std::numbers::pi / 2 * .25 / .2929);
         const double side = std::numbers::sqrt2 / 2;
-        const std::array gains{wide * sends[3], wide * sends[4], side * sends[5], side * sends[6]};
+        std::array gains{wide * sends[3], wide * sends[4], side * sends[5], side * sends[6]};
+        if (overlap) {
+            const auto row = isf_matrices[7].coefficients.subspan(slot * 11, 11); // 704
+            const auto middle = [](double a, double b, double t) {
+                if (a * b <= 0) return 0.;
+                return std::copysign(1 / std::sqrt((1 - t) / (a * a) + t / (b * b)), a);
+            };
+            for (unsigned i = 0; i < 2; ++i) {
+                gains[i] += middle(row[i], row[3 + i], .2929 / .5);
+                gains[2 + i] += middle(row[7 + i], row[9 + i], .5);
+            }
+        }
 
         Stream whole, split;
         whole.submit(native);
         split.submit(native);
-        const auto full = renderer(layout, isf_matrices, approx)->process(*whole.take(1536));
+        const auto full = renderer(layout, isf_matrices, profile)->process(*whole.take(1536));
         CHECK(full.audio && full.audio->info.start_sample == -577);
-        auto processor = renderer(layout, isf_matrices, approx);
+        auto processor = renderer(layout, isf_matrices, profile);
         unsigned offset{};
         for (const unsigned count : {612u, 3u, 921u}) {
             const auto frame = split.take(count);
@@ -665,11 +676,20 @@ void balanced_9_1_6_pcm() {
                 CHECK(same_pcm(part.audio->planes[ch], std::span(full.audio->planes[ch]).subspan(offset, count)));
             for (unsigned n = 0; n < count; ++n) {
                 CHECK(part.audio->planes[3][n] == 0); // ISF never feeds the LFE.
-                // U1 has symmetric front/rear sends. Both balance signs give the
-                // same top-side gains, but only +.5 clears both top fronts.
-                if (slot == 3) CHECK(part.audio->planes[10][n] == 0 && part.audio->planes[11][n] == 0);
                 const double phase = std::clamp((frame->audio.info().start_sample + n - 31) / 8., 0., 1.);
                 const double source = frame->audio.row(slot)[n] * linear_db(-6.) * phase;
+                // U1 has equal 704 and 504 upper sends. Either balance sign
+                // excites the top sides, but +.5 leaves only the neutral
+                // residual at the front: zero for ID 4, (1/sqrt(2)-1) for ID 5.
+                if (slot == 3) {
+                    for (unsigned i = 0; i < 2; ++i) {
+                        const auto front = part.audio->planes[10 + i][n];
+                        if (overlap)
+                            CHECK(std::abs(front - source * (side - 1) * sends[5 + i]) < 2e-6);
+                        else
+                            CHECK(front == 0);
+                    }
+                }
                 for (std::size_t i = 0; i < channels.size(); ++i) {
                     const double sample = part.audio->planes[channels[i]][n];
                     const double error = std::abs(sample - source * gains[i]);
@@ -682,7 +702,8 @@ void balanced_9_1_6_pcm() {
         }
     }
     CHECK(std::ranges::all_of(peaks, [](double peak) { return peak > .001; }));
-    std::cout << "9.1.6 M2/U1 balance: 1536 vs 612/3/921, max PCM error " << worst
+    std::cout << "9.1.6 profile " << static_cast<unsigned>(profile)
+              << " M2/U1 balance: 1536 vs 612/3/921, max PCM error " << worst
               << ", Lw/Rw/Tsl/Tsr peaks " << peaks[0] << "/" << peaks[1] << "/" << peaks[2] << "/" << peaks[3]
               << ", LFE zero\n";
 }
@@ -1072,7 +1093,8 @@ int main() {
         controlled_pcm(pcm_packets);
         controlled_pcm(constant_pcm_packets);
         approximate_9_1_6_pcm(pcm_packets);
-        balanced_9_1_6_pcm();
+        balanced_9_1_6_pcm(OamdRenderProfile::ooa_isf_916_approx_v1);
+        balanced_9_1_6_pcm(OamdRenderProfile::ooa_isf_overlap_v1);
         matrix_only_30_tracks();
         cancellation();
         overlapping_height_controls();

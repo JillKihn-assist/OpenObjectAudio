@@ -32,6 +32,9 @@ enum class OamdRenderProfile {
     // ooa_isf_reference_v1 plus an approximate ISF matrix for 9.1.6, which
     // TS 103 190-2 does not define: the 7.1.4 matrix through S448 panning.
     ooa_isf_916_approx_v1 = 4,
+    // Reference controls plus signed 7.1.4 coefficient redistribution for
+    // wides and top sides on 7.1.6, 9.1.4 and 9.1.6 (OOA approximation).
+    ooa_isf_overlap_v1 = 5,
 };
 enum class OamdColdStart { silence_until_first_update, first_target };
 struct OamdRenderConfig {
@@ -40,10 +43,8 @@ struct OamdRenderConfig {
     std::uint64_t epoch{};
     std::optional<OamdTargetScreen> screen;
     OamdColdStart cold_start{OamdColdStart::silence_until_first_update};
-    // create() copies the supplied matrices for the selected target and,
-    // with ooa_isf_reference_v1 or ooa_isf_916_approx_v1, for the fixed 5.1.4
-    // reference layout. ooa_isf_916_approx_v1 takes a 9.1.6 target's matrix
-    // from the 7.1.4 one.
+    // create() copies the target matrices. Profiles 3–5 also use the 5.1.4
+    // reference. Profiles 4 and 5 derive their extended targets from 7.1.4.
     std::span<const OamdIsfMatrixView> isf_matrices{};
     OamdRenderProfile profile{OamdRenderProfile::native_room_s420_s448_v2};
 };
@@ -145,7 +146,8 @@ public:
     [[nodiscard]] static constexpr bool supports_profile(OamdRenderProfile value) noexcept {
         return value == profile || value == OamdRenderProfile::ooa_room_v1 ||
                value == OamdRenderProfile::ooa_isf_reference_v1 ||
-               value == OamdRenderProfile::ooa_isf_916_approx_v1;
+               value == OamdRenderProfile::ooa_isf_916_approx_v1 ||
+               value == OamdRenderProfile::ooa_isf_overlap_v1;
     }
     [[nodiscard]] static OamdRendererSetup create(OamdRenderConfig config);
     [[nodiscard]] OamdRenderProfile render_profile() const noexcept;

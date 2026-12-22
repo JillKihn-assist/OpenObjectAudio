@@ -37,6 +37,31 @@ def isf_rows(code, target):
     return rows
 
 
+EXPANDED = ('7.1.6', '9.1.4', '9.1.6')
+
+
+def overlap_rows(code, target):
+    # Direct power-domain oracle for the OOA signed-overlap rule.
+    outputs = LAYOUTS[target].split()
+    rows = []
+    for row in isf_rows(code, '7.1.4'):
+        gains = dict(zip(LAYOUTS['7.1.4'].split(), row))
+        for left, middle, right, t in (('L', 'Lw', 'Ls', .2929 / .5), ('R', 'Rw', 'Rs', .2929 / .5),
+                                       ('Tfl', 'Tsl', 'Tbl', .5), ('Tfr', 'Tsr', 'Tbr', .5)):
+            a, b = gains[left], gains[right]
+            if middle not in outputs:
+                continue
+            if a * b <= 0:
+                gains[middle] = 0
+                continue
+            energy = 1 / ((1 - t) / a**2 + t / b**2)
+            gains[left] = math.copysign(math.sqrt(max(0, a*a - (1-t)*energy)), a)
+            gains[right] = math.copysign(math.sqrt(max(0, b*b - t*energy)), b)
+            gains[middle] = math.copysign(math.sqrt(energy), a)
+        rows.append([gains[role] for role in outputs])
+    return rows
+
+
 def oamd(program, gains, dynamic=0):
     # Default object element, 16-sample offset, one update, 64-sample ramp.
     timing = '0101' + '000' + '000000' + '1110001' + '1'
@@ -92,6 +117,12 @@ def stimulus(meaning, program, count, dynamic=0):
     return data, amplitudes
 
 
+def mixed_stimulus():
+    # C and LFE, SR7300, two dynamic points.
+    program = '0111' + '0001' + f'{6:010b}' + '010' + '00001'
+    return stimulus(MIXED, program, 14, dynamic=2)
+
+
 def reference(amplitudes, matrix):
     columns = list(zip(*matrix))
     return [tuple(math.fsum(x * c for x, c in zip(inputs, column)) for column in columns)
@@ -116,21 +147,32 @@ class TruehdRenderIsfTests(RenderCase):
                     self.render(data, target, error='missing_isf_matrix')
                     self.render(data, target, '--profile', 'ooa-isf-916-approx-v1', error='missing_isf_matrix')
 
+    def test_overlap_signed_ring_responses(self):
+        for fmt, (meaning, code) in FORMATS.items():
+            data, amplitudes = stimulus(meaning, f'0010{fmt:03b}', sum(map(int, code)))
+            for target in EXPANDED:
+                with self.subTest(code=code, target=target):
+                    expected = reference(amplitudes, overlap_rows(code, target))
+                    raw = self.render(data, target, '--profile', 'ooa-isf-overlap-v1')
+                    self.compare(raw, expected)
+                    for index, name in enumerate(LAYOUTS[target].split()):
+                        if name in ('Lw', 'Rw', 'Tsl', 'Tsr'):
+                            self.assertGreater(max(abs(row[index]) for row in expected), 1e-6)
+
     def test_bed_rings_and_points(self):
-        # C and LFE, SR7300, two dynamic points. C folds to both stereo
-        # channels while LFE contributes only on layouts with a physical LFE.
-        program = '0111' + '0001' + f'{6:010b}' + '010' + '00001'
-        data, amplitudes = stimulus(MIXED, program, 14, dynamic=2)
-        for target in ('2.0', '5.1', '7.1.4'):
+        # C folds to stereo. LFE contributes only to a physical LFE.
+        data, amplitudes = mixed_stimulus()
+        for target in ('2.0', '5.1', '7.1.4', *EXPANDED):
             with self.subTest(target=target):
-                rings = isf_rows('7300', target)
+                opts = ('--profile', 'ooa-isf-overlap-v1') if target in EXPANDED else ()
+                rings = (overlap_rows if opts else isf_rows)('7300', target)
                 outputs = range(len(rings[0]))
                 direct = [[float(i == j) for j in outputs] for i in range(4)]
                 bed = [[math.sqrt(.5)] * 2, [0, 0]] if target == '2.0' else direct[2:]
                 expected = reference(amplitudes, bed + rings + direct[:2])
-                self.compare(self.render(data, target), expected)
+                self.compare(self.render(data, target, *opts), expected)
                 for start, length in ((51, 283), (333, 159)):
-                    raw = self.render(data, target, '--start-sample', str(start), '--frames', str(length))
+                    raw = self.render(data, target, *opts, '--start-sample', str(start), '--frames', str(length))
                     self.compare(raw, expected[start:start + length])
 
     def test_bed_fold_down(self):

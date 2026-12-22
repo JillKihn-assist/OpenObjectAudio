@@ -12,6 +12,13 @@ import tempfile
 import unittest
 
 
+def native_profiles(abi_minor):
+    profiles = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3, "ooa-isf-916-approx-v1": 4}
+    if abi_minor >= 93:
+        profiles["ooa-isf-overlap-v1"] = 5
+    return profiles
+
+
 def box(kind, content):
     return struct.pack(">I4s", 8 + len(content), kind.encode()) + content
 
@@ -301,8 +308,7 @@ class FileConsumerTests(unittest.TestCase):
             self.assertEqual(features["truehd_isf"], available and features["isf"])
         self.assertEqual(caps["truehd_render_profile"], 1 if features["truehd_render"] else None)
         self.assertEqual(caps["truehd_render_profiles"],
-                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
-                          "ooa-isf-916-approx-v1": 4} if features["truehd_render"] else {})
+                         native_profiles(caps["abi_minor"]) if features["truehd_render"] else {})
 
     def programmes(self):
         path = self.work / "programmes.ec3"
@@ -823,14 +829,13 @@ class FileConsumerTests(unittest.TestCase):
             self.assertEqual(caps["native_render_profiles"], {})
             return
         self.assertEqual(caps["native_render_profile"], 1)
-        self.assertEqual(caps["native_render_profiles"],
-                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3, "ooa-isf-916-approx-v1": 4})
+        profiles = native_profiles(caps["abi_minor"])
+        self.assertEqual(caps["native_render_profiles"], profiles)
         if not caps["features"]["joc"]:
             return
         source = Path(__file__).with_name("c_api_room.ec3")
         waves = []
-        for name, profile in ((None, 1), ("s420-s448-v2", 1), ("ooa-room-v1", 2), ("ooa-isf-reference-v1", 3),
-                              ("ooa-isf-916-approx-v1", 4)):
+        for name, profile in ((None, 1), *profiles.items()):
             wav = self.work / f"{name}.wav"
             args = ("--native-profile", name) if name else ()
             self.run_cli("render", source, "--target", "5.1", *args, "-o", wav)
@@ -838,11 +843,10 @@ class FileConsumerTests(unittest.TestCase):
             frames = [r for r in self.rows(wav) if r["type"] == "frame"]
             self.assertEqual([r["render"]["native_profile"] for r in frames], [profile, profile])
             waves.append(memoryview(wav_payload(wav)).cast("f"))
-        default, explicit_v2, room, isf_reference, isf_916 = waves
+        default, explicit_v2, room, *isf_profiles = waves
         self.assertEqual(default, explicit_v2)
-        # ISF reference v1 renders beds by the room-v1 rules, and so does its 9.1.6 variant.
-        self.assertEqual(isf_reference, room)
-        self.assertEqual(isf_916, room)
+        for wave in isf_profiles:
+            self.assertEqual(wave, room)
         for ch in (4, 5):
             self.assertLess(min(room[ch::6]), -0.01)
             self.assertGreater(max(room[ch::6]), 0.01)
@@ -1089,7 +1093,7 @@ class FileConsumerTests(unittest.TestCase):
 
         # 5.1.4: L, R, C, LFE, Ls, Rs, Tfl, Tfr, Tbl, Tbr. Neutral controls reuse the
         # target's ISF matrix in every profile.
-        profiles = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3, "ooa-isf-916-approx-v1": 4}
+        profiles = native_profiles(caps["abi_minor"])
         outputs = []
         for name, profile in profiles.items():
             wav = self.work / f"neutral-{name}.wav"
@@ -1098,9 +1102,8 @@ class FileConsumerTests(unittest.TestCase):
             self.assertEqual([r["render"]["native_profile"] for r in self.rows(wav) if r["type"] == "frame"],
                              [profile, profile])
             outputs.append(wav_payload(wav))
-        self.assertEqual(outputs[0], outputs[1])
-        self.assertEqual(outputs[0], outputs[2])
-        self.assertEqual(outputs[0], outputs[3])
+        for output in outputs[1:]:
+            self.assertEqual(output, outputs[0])
         neutral_pcm = memoryview(outputs[2]).cast("f")
 
         # A listener balance on the M ring is refused by v2 and room v1 ...
@@ -1127,7 +1130,7 @@ class FileConsumerTests(unittest.TestCase):
 
         # TS 103 190-2 defines no 9.1.6 ISF matrix. The approximate profile renders
         # the 7.1.4 matrix's speakers where 9.1.6 has them and leaves the wides and
-        # top sides silent; the other profiles refuse.
+        # top sides silent under ID 4.
         seven = self.work / "isf-7.1.4.wav"
         self.run_cli("render", neutral, "--target", "7.1.4", "--native-profile", "ooa-isf-reference-v1", "-o", seven)
         wide = self.work / "isf-9.1.6.wav"
@@ -1150,6 +1153,25 @@ class FileConsumerTests(unittest.TestCase):
                     self.assertIn(name, ("wide_left", "wide_right", "top_side_left", "top_side_right"))
                     self.assertFalse(any(samples))
         self.assertGreater(max(max(map(abs, s)) for n, s in planes[seven].items() if n != "lfe"), 0.01)
+        if caps["abi_minor"] >= 93:
+            # Only M1/M2 carry audio. Adding top sides must leave the layer below unchanged.
+            expanded = {}
+            for layout, count in (("7.1.6", 14), ("9.1.4", 14), ("9.1.6", 16)):
+                out = self.work / f"overlap-{layout}.wav"
+                self.run_cli("render", neutral, "--target", layout, "--native-profile", "ooa-isf-overlap-v1",
+                             "-o", out)
+                self.assert_wave(out, count, 2688)
+                records = self.rows(out)
+                self.assertEqual([r["render"]["native_profile"] for r in records if r["type"] == "frame"], [5, 5])
+                speakers = next(r["speakers"] for r in records if r["type"] == "segment")
+                pcm = memoryview(wav_payload(out)).cast("f")
+                expanded[layout] = {s["name"]: list(pcm[ch::count]) for ch, s in enumerate(speakers)}
+            for role, samples in planes[seven].items():
+                self.assertEqual(expanded["7.1.6"][role], samples)
+            for role in ("wide_left", "wide_right"):
+                self.assertGreater(max(map(abs, expanded["9.1.4"][role])), .001)
+            for role, samples in expanded["9.1.4"].items():
+                self.assertEqual(expanded["9.1.6"][role], samples)
         # v2 and room v1 reject the listener balance before looking up the matrix.
         missing_matrix, unsupported_balance = 15, 16
         for name in ("s420-s448-v2", "ooa-room-v1", "ooa-isf-reference-v1"):

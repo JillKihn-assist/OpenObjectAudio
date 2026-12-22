@@ -15,6 +15,7 @@ import sys
 from typing import Optional, Sequence, Tuple, Union
 
 from . import (END, F64, FRAME_LAYOUT_MIXES, FRAME_OUTPUT_GAINS, I32, I64, OK, OUT_HEADER, P,
+               NATIVE_RENDER_PROFILES as NATIVE_PROFILES,
                SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
                Array, CapabilityError, ClosedError, DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed,
                sized, speaker, unsigned)
@@ -47,8 +48,6 @@ LAYOUTS = {"2.0": (1, 2), "5.1": (2, 6), "5.1.2-top-front": (3, 8), "5.1.2": (4,
            "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2),
            "7.1.6": (11, 14), "9.1.4": (12, 14)}
 PROFILES = {"scene": 0, "oamd": 1}
-NATIVE_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
-                   "ooa-isf-916-approx-v1": 4}
 
 
 class AudioBuffer(C.Structure):
@@ -598,6 +597,8 @@ class Renderer:
 
     ABI 1.92 adds 7.1.6 (top sides) and 9.1.4 (front wides). Both deliver
     14 planes. Use speakers to identify each plane in the selected layout.
+    For active ISF on those layouts or 9.1.6, ooa-isf-overlap-v1 (ABI 1.93)
+    uses an OOA approximation with the optional ISF tables.
 
     For scene loudspeakers, adapt_bed=True (ABI 1.22) routes unmatched bed
     channels by direction and omits LFE when the target has no LFE. By

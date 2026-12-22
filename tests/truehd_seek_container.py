@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Indexed container reads. Add --binaural for filter history and --ffmpeg for 192 kHz 5.1."""
+"""Indexed container reads. Add --isf for expanded rooms, --binaural for filters and --ffmpeg for 192 kHz 5.1."""
 from pathlib import Path
 import struct
 import sys
@@ -12,8 +12,9 @@ from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_fragmented import fragment, initialization
 from truehd_pcm import encode
-from truehd_render import RAMP_64, points, timeline
+from truehd_render import LAYOUTS, RAMP_64, points, timeline
 from truehd_render_clock import stream
+from truehd_render_isf import EXPANDED, mixed_stimulus
 from truehd_seek import SeekCase
 
 
@@ -88,6 +89,35 @@ class ContainerSeekTests(SeekCase):
                 with self.subTest(target=target, carrier=carrier):
                     self.check_ranges(data, expected, 14, [(95, 1), (35, 42), (0, 96), (35, 42)],
                                       '--target', target, '--interval', '40')
+
+    @unittest.skipUnless('--isf' in sys.argv, 'optional ISF coefficients')
+    def test_overlap_profile_edits(self):
+        # The second gain ramp starts at frame 331, after the coded channels
+        # rotate at 320. MP4 replays the restart and MKV trims its lead-in.
+        raw, _ = mixed_stimulus()
+        units = access_units(raw)
+        spans = [(290, 530), (80, 200), (310, 361)]
+        edits = [(a, b - a) for a, b in spans]
+        movie = mp4((units, 48000, None, sum(n for _, n in edits)), elst=edit_list(*edits))
+        parts = initialization(movie) + fragment(1, (1, 0, units[:8])) + fragment(2, (1, 320, units[8:]))
+        laced = matroska((0, units[:8], 500000, 'xiph', 7), (7, units[8:], 0, 'xiph', 7))
+        profile = ('--profile', 'ooa-isf-overlap-v1')
+        for target in EXPANDED:
+            roles = LAYOUTS[target].split()
+            channels = len(roles)
+            linear = self.render(raw, target, *profile)
+            for carrier, data, cuts, restart in [('mp4', movie, spans, 30), ('fmp4', parts, spans, 30),
+                                                ('mkv', laced, [(0, 296), (320, 640)], 296)]:
+                with self.subTest(target=target, carrier=carrier):
+                    pcm = audible(linear, cuts, 4 * channels)
+                    samples = list(struct.iter_unpack(f'<{channels}f', pcm))
+                    for i, role in enumerate(roles):
+                        if role in ('Lw', 'Rw', 'Tsl', 'Tsr'):
+                            self.assertTrue(any(row[i] for row in samples), role)
+                    # Resume inside the ramp, then cross its start twice from a previous checkpoint.
+                    around = (restart - 7, 84)
+                    ranges = [(len(samples) - 1, 1), (restart + 13, 45), around, (0, len(samples)), around]
+                    self.check_ranges(data, pcm, channels, ranges, '--target', target, *profile, '--interval', '80')
 
     def test_mapped_runs(self):
         # Discard one millisecond per two-AU Block. A single continuous
@@ -280,6 +310,8 @@ if __name__ == '__main__':
     ContainerSeekTests.binaural = '--binaural' in sys.argv
     if ContainerSeekTests.binaural:
         sys.argv.remove('--binaural')
+    if '--isf' in sys.argv:
+        sys.argv.remove('--isf')
     if '--ffmpeg' in sys.argv:
         sys.argv.remove('--ffmpeg')
     unittest.main()

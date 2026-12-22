@@ -17,6 +17,7 @@ from truehd_fourth import THREE, evolution, fourth
 from truehd_probe import MIXED
 from truehd_render import FRAME_BYTES_51, RenderCase, points, timeline
 from truehd_render_clock import levels, stream
+from truehd_render_isf import EXPANDED, mixed_stimulus
 
 
 class TruehdCliTests(RenderCase):
@@ -129,6 +130,22 @@ class TruehdCliTests(RenderCase):
                 order = [entry['name'] for entry in segment['channel_order']]
                 self.assertEqual(order[offset:offset+2], [pair + '_left', pair + '_right'])
                 self.assertEqual(order[-1], 'top_rear_right')
+
+    def test_overlap_profile(self):
+        # The profile and the optional coefficient bundle are separate capabilities.
+        data, _ = mixed_stimulus()
+        src = self.source('rings.thd', data)
+        profile = 'ooa-isf-overlap-v1'
+        for target in EXPANDED:
+            with self.subTest(target=target):
+                args = ('--target', target, '--native-profile', profile, '--overwrite')
+                if not self.has_isf:
+                    self.invoke('render', src, *args, error=True)
+                    continue
+                rows = self.invoke('render', src, *args)
+                self.assertEqual(rows[0]['native_profile'], 5)
+                raw = self.render(data, target, '--profile', profile)
+                self.check_wave(rows, 16 if target == '9.1.6' else 14, raw, expected_mask=0)
 
     def test_native_rate_wave(self):
         for code, rate in ((0, 48000), (8, 44100), (1, 96000), (9, 88200), (2, 192000), (10, 176400)):
@@ -412,6 +429,9 @@ class TruehdCliTests(RenderCase):
 if __name__ == '__main__':
     TruehdCliTests.cli = sys.argv.pop(1)
     TruehdCliTests.exe = sys.argv.pop(1)
+    TruehdCliTests.has_isf = '--isf' in sys.argv
+    if TruehdCliTests.has_isf:
+        sys.argv.remove('--isf')
     if '--binaural' in sys.argv:
         sys.argv.remove('--binaural')
     unittest.main()
