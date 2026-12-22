@@ -178,6 +178,7 @@ struct HeldFrame {
 };
 
 struct Layout {
+    std::string_view name;
     std::uint32_t preset, channels;
     std::array<std::uint32_t, 16> roles;
     unsigned left, right;
@@ -186,23 +187,36 @@ struct Layout {
 
 constexpr float fold = std::numbers::sqrt2_v<float> / 2;
 constexpr std::array layouts{
-    Layout{OOA_STEREO, 2, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT}, 0, 1, .5f},
-    Layout{OOA_5_1, 6, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
-                         OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT}, 4, 5, fold},
-    Layout{OOA_5_1_2_TOP_SIDE, 8, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
-                                    OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT,
-                                    OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT}, 6, 7, fold},
-    Layout{OOA_5_1_4, 10, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
-                           OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
-                           OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT}, 8, 9, 1.f},
-    Layout{OOA_7_1_4, 12, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
-                           OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT,
-                           OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT},
+    Layout{"2_0", OOA_STEREO, 2, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT}, 0, 1, .5f},
+    Layout{"5_1", OOA_5_1, 6, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                               OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT}, 4, 5, fold},
+    Layout{"5_1_2", OOA_5_1_2_TOP_SIDE, 8, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                                            OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT,
+                                            OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT}, 6, 7, fold},
+    Layout{"7_1", OOA_7_1, 8, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                               OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT}, 4, 5, fold},
+    Layout{"7_1_2", OOA_7_1_2_TOP_SIDE, 10, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                                             OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT,
+                                             OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT}, 8, 9, fold},
+    Layout{"5_1_4", OOA_5_1_4, 10, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                                    OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
+                                    OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT}, 8, 9, 1.f},
+    Layout{"7_1_4", OOA_7_1_4, 12, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                                    OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT,
+                                    OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT},
            10, 11, 1.f},
-    Layout{OOA_9_1_6, 16, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
-                           OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT,
-                           OOA_WIDE_LEFT, OOA_WIDE_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
-                           OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT},
+    Layout{"7_1_6", OOA_7_1_6, 14, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                                    OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT,
+                                    OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT,
+                                    OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT}, 12, 13, 1.f},
+    Layout{"9_1_4", OOA_9_1_4, 14, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                                    OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT,
+                                    OOA_WIDE_LEFT, OOA_WIDE_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
+                                    OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT}, 12, 13, 1.f},
+    Layout{"9_1_6", OOA_9_1_6, 16, {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
+                                    OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT,
+                                    OOA_WIDE_LEFT, OOA_WIDE_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
+                                    OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT},
            14, 15, 1.f},
 };
 
@@ -304,10 +318,22 @@ void cancel_stream(Bytes packet, int sequence_bit, Digest reference) {
               diagnostic.stage == OOA_STAGE_FRAMING && diagnostic.byte_known &&
               diagnostic.source_byte_offset == byte_origin);
 
+        // Cancel both an incomplete syncframe and a fully accepted AU
+        // before its first receive. Neither may leak into the next epoch.
+        CHECK(api.decoder_reset(d, ++input.epoch) == OOA_OK);
+        offer(0, size / 2, OOA_OK, size / 2);
+        CHECK(api.decoder_receive(d, &raw) == OOA_NEED_INPUT && !raw);
+        CHECK(api.decoder_reset(d, ++input.epoch) == OOA_OK);
+        offer(0, 2 * size, OOA_OK, 2 * size);
+        CHECK(api.decoder_receive(d, &raw) == OOA_CONFIG_CHANGED && !raw);
+        const auto abandoned = accept(d, input.epoch);
+        CHECK(api.decoder_finish(d) == OOA_OK);
+
         HeldFrame held;
         std::uint64_t cancelled_id{};
         for (const auto& target : layouts) {
             CHECK(api.decoder_reset(d, ++input.epoch) == OOA_OK);
+            CHECK(api.decoder_receive(d, &raw) == OOA_NEED_INPUT && !raw);
             if (cancelled_id) held.verify();
             // Split the sync word, then offer the rest in one call. One AU
             // is ready, one is lookahead, and the third stays with the host.
@@ -316,9 +342,10 @@ void cancel_stream(Bytes packet, int sequence_bit, Digest reference) {
             offer(2 * size, size, OOA_NEED_OUTPUT, 0);
             CHECK(api.decoder_receive(d, &raw) == OOA_CONFIG_CHANGED && !raw);
             offer(2 * size, size, OOA_NEED_OUTPUT, 0);
-            if (cancelled_id) CHECK(api.decoder_accept_config(d, cancelled_id, input.epoch) == OOA_INVALID_ARGUMENT);
+            const auto stale = cancelled_id ? cancelled_id : abandoned.config_id;
+            CHECK(api.decoder_accept_config(d, stale, input.epoch) == OOA_INVALID_ARGUMENT);
             const auto active = accept(d, input.epoch);
-            CHECK(active.config_id > cancelled_id && active.start_sample == 0 && active.access_unit == 0);
+            CHECK(active.config_id > stale && active.start_sample == 0 && active.access_unit == 0);
             Output output;
             output.prepare(target, input.epoch);
             for (bool tail : {false, true}) {
@@ -527,7 +554,7 @@ int main(int argc, char** argv) try {
     std::cout << "cycles=4 resets=2 aus_per_cycle=" << count
               << " scene_digest=" << std::hex << initial.scene.value;
     for (std::size_t i = 0; i < layouts.size(); ++i)
-        std::cout << std::dec << " pcm" << layouts[i].channels << "_digest=" << std::hex << initial.output[i].value;
+        std::cout << " pcm_" << layouts[i].name << "_digest=" << initial.output[i].value;
     std::cout << '\n';
     return 0;
 } catch (const std::exception& error) {

@@ -136,6 +136,6 @@ JOC 的 [48 kHz 双耳输出](HOST_API.md#原生双耳输出)由原生 7.1.4 渲
 
 ## 稳定版验收与后续格式
 
-现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。[持续流测试](../tests/STREAM_LIFETIME.md)另验证自写 cfg0 双床场景的序号回绕、完整排空后 reset、保留帧寿命及 2/6/8/10 路输出，并在 Linux、macOS 与 Windows 的 Release 工作流记录进程内存。覆盖引导的解析 fuzz 已对 E-AC-3、EMDF、OAMD、JOC、IAMF 与 ADM/BW64 的解析入口运行，见[解析 fuzz](VALIDATION.md#解析-fuzz)。首个稳定 profile 的范围、排除项的返回结果、支持平台与兼容政策见[首个稳定 profile](PROFILE.md)；它仍需更多工具组合与状态序列的资源验证和公开 ABI 冻结。有限次测试的成功范围随对应版本和配置记录。
+现有验证包括定向边界/状态测试、ASan/UBSan、独立公式与向量，以及五份真实 JOC 素材的完整解码和布局/分块对照。[持续流测试](../tests/STREAM_LIFETIME.md)另验证自写 cfg0 双床场景的序号回绕、完整排空后 reset、保留帧寿命及十种原生扬声器布局的 2/6/8/10/12/14/16 路输出，并在 Linux、macOS 与 Windows 的 Release 工作流记录进程内存。覆盖引导的解析 fuzz 已对 E-AC-3、EMDF、OAMD、JOC、IAMF 与 ADM/BW64 的解析入口运行，见[解析 fuzz](VALIDATION.md#解析-fuzz)。首个稳定 profile 的范围、排除项的返回结果、支持平台与兼容政策见[首个稳定 profile](PROFILE.md)；它仍需更多工具组合与状态序列的资源验证和公开 ABI 冻结。有限次测试的成功范围随对应版本和配置记录。
 
 ISF 角向控制的兼容性研究仍需确定连续编码系数、控制施加位置，并取得同一信号的受控多声道参考。JOC 的 LFE2 来源绑定及更广的编码工具组合各有独立的准入条件。ADM/BW64 按上述 profile 交付；IAMF/OAR、耳机、HOA、S-ADM 及更多编码载体按[优先级](ECOSYSTEM.md)推进。规范向量、真实节目兼容、厂商参考输出和物理声场的证据要求见[验证规范](VALIDATION.md)。

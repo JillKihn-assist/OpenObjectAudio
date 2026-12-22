@@ -288,7 +288,8 @@ int main(int argc, char** argv) {
     config.native_profile = OOA_NATIVE_RENDER_OOA_ROOM_V1;
     struct Layout { uint32_t preset, channels; };
     constexpr Layout layouts[]{{OOA_STEREO, 2}, {OOA_5_1, 6}, {OOA_5_1_2_TOP_SIDE, 8},
-                               {OOA_5_1_4, 10}, {OOA_7_1_4, 12}, {OOA_9_1_6, 16}};
+                               {OOA_5_1_4, 10}, {OOA_7_1, 8}, {OOA_7_1_2_TOP_SIDE, 10}, {OOA_7_1_4, 12},
+                               {OOA_7_1_6, 14}, {OOA_9_1_4, 14}, {OOA_9_1_6, 16}};
     std::vector<Block> blocks;
     for (const auto [layout, channels] : layouts) {
         config.layout = layout;
