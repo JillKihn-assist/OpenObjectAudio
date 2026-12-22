@@ -10,17 +10,18 @@ two bands to vary in model 0 and 2. Mid-only is a hypothesis, not syntax.
 import argparse
 from bisect import bisect_right
 from collections import Counter
+from heapq import nsmallest
 from math import log2
 from pathlib import Path
 
 from dts_ace_budget import (Bits, MAXIMUM, WIDTH, ace_tables, base_curve, differential,
-                            inspect, read_androidx, step, stream_headers)
+                            inspect, intervals, read_androidx, step, stream_headers)
 from dts_ace_mono import ShapeReader
 from dts_ace_refinement import control, width
 from extract_dts_ace import PIN
 
 
-def partitions(reader, h, data, quotas, *, all_windows=False, stop=None, directions=None):
+def partitions(reader, h, data, quotas, *, all_windows=False, stop=None, directions=None, spans=None):
     if h.highres or not h.all_mid_side:
         raise ValueError('expected normal-resolution mid/side bands')
     # All active channels are coded. Track the first refinement and the
@@ -42,6 +43,7 @@ def partitions(reader, h, data, quotas, *, all_windows=False, stop=None, directi
             # Table 9-89 charges the partition index against the first
             # component when computing any transfer to the second.
             mid, side, index, level = reader.split(bits, 2*n, log_q4 + 16, budget, b >= 21 - h.ms_mono)
+            vector_start = bits.position
             large, small = max(mid, side), min(mid, side)
             capture = directions is not None and b in directions
             vector = reader.vector(bits, n, log_q4, large, reorder=reorder, direction=capture)
@@ -52,6 +54,8 @@ def partitions(reader, h, data, quotas, *, all_windows=False, stop=None, directi
             if index not in (0, level):
                 small += max(0, large - (bits.position - start) - 3)
                 reader.vector(bits, n, log_q4, small, reorder=reorder)
+            if spans is not None:
+                spans[b] = start, vector_start, bits.position
             yield b, start, index, level
         balance += shape - (bits.position - start)
 
@@ -218,6 +222,49 @@ def direction_check(reader, streams, first, pairs, results):
                   f'{sorted(key for key, score in weaker.items() if score == best)}')
 
 
+def tail_alignment(reader, streams, au, reference):
+    """Test a shared band 18..19 bit pattern, independent of the model-0/2 estimates."""
+    controls = {}
+    for pair, headers in enumerate(streams, 1):
+        h = headers[au]
+        if h.model == 1:
+            data, quotas, _ = next(control(headers, au, au, tail=1))
+            spans = {}
+            codes = list(partitions(reader, h, data, quotas, spans=spans))
+            if not h.short or any(x != level for b, _, x, level in codes if b >= 17):
+                raise ValueError('expected short-window mid-only control bands')
+            controls[pair] = spans
+
+    spans = controls[reference]
+    lo, hi = spans[18][0], spans[19][2]
+    pattern = streams[reference - 1][au].data[lo:hi]
+    word, size = int(pattern, 2), len(pattern)
+    print(f'AU {au} band 18..19 alignment hypothesis: pair {reference} payload bits [{lo},{hi}), '
+          f'{size} bits, zero-based positions')
+    for pair, headers in enumerate(streams, 1):
+        data = headers[au].data
+        distances = ((bin(word ^ int(data[p:p+size], 2)).count('1'), p)
+                     for p in range(len(data) - size + 1))
+        best, second = nsmallest(2, distances)
+        target = best[1]
+        errors = [i for i, bit in enumerate(pattern) if bit != data[target+i]]
+        print(f'  pair {pair} (Hamming distance, start) best {best}, runner-up {second}, '
+              f'relative differences {errors}')
+        if pair in controls:
+            # Keep the mid index fixed and allow the entire remaining payload
+            # as the vector budget, relaxing the allocation and balance rules.
+            _, start, end = controls[pair][17]
+            limit = len(data) - start
+            ends = []
+            for budget in range(limit + 1):
+                bits = Bits(data, start)
+                reader.vector(bits, WIDTH[17], round(16 * log2(WIDTH[17])), budget)
+                ends.append(bits.position)
+            hits = [budget for budget, pos in enumerate(ends) if pos == target]
+            print(f'    band 17 vector start {start}, current end {end}, budgets 0..{limit}, '
+                  f'furthest end {max(ends)}, budgets reaching {target}: {intervals(hits) or "none"}')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tool', help='ooa_streams built with DTS-UHD ACE')
@@ -259,3 +306,4 @@ if __name__ == '__main__':
     print('Normalized mid VQ directions before reconditioning, hole filling and reshaping')
     for first, pairs, results in comparisons:
         direction_check(reader, streams, first, pairs, results)
+    tail_alignment(reader, streams, 185, 3)

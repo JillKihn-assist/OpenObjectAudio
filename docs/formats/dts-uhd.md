@@ -255,7 +255,7 @@ index.read(start, count, epoch, read_at, visit);
 
 [窗重叠](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=205)与[低频插值](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=219)需要下一帧。首个正式 AU 的 `append` 返回零计数，后续每次交付前一个 AU 的 1,024 个样本。可读前缀按实际交付量计算。最后一个 AU 在 `finish` 交付。容器校验回调应同时传给 `append` 和 `finish`，按 `frame.access_unit` 查找对应包。`last_uhd_info()` 保留最近交付的元数据。
 
-检查点记录输出位置。除原点外，快照已包含该位置待交付的 AU，`read_at` 从后继包复读。宿主按回调收到的文件偏移提供完整包。`preroll` 只预热解码器，正式区间从第一包的 PCM 起点计数。[C++ 宿主测试](../../tests/dts_uhd_seek_host.cpp)核对跨同步帧的静音与恢复、末帧响度更新、单包排空和校验失败后的可读前缀。
+检查点记录输出位置。除原点外，快照已包含该位置待交付的 AU，`read_at` 从后继包复读。宿主按回调收到的文件偏移提供完整包。`preroll` 只预热解码器，正式区间从第一包的 PCM 起点计数。[C++ 宿主测试](../../tests/dts_uhd_seek_host.cpp)核对跨同步帧的静音与恢复、末帧响度更新、单包排空和校验失败后的可读前缀。48 kHz 双耳索引可在首次 `append` 前[提交头姿轨迹](../HOST_API.md#双耳头姿快照)。轨迹对应解码样本时钟，预卷与 ACE 前瞻均保持该起点。
 
 ## 离线验证
 
@@ -277,6 +277,8 @@ python3 -B tests/dts_ace.py build/ooa_streams --androidx input.dtsx
 python3 -B tests/dts_ace_mp4.py build/ooa_streams --androidx input.dtsx
 python3 -B tests/dts_ace_file_cli.py build/ooa --androidx input.dtsx sample_dts_uhd.ts.0.dump build/ooa_streams
 python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx
+# ABI 1.97，需编入场景双耳后端
+python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx --seek-host build/ooa_dts_uhd_seek_host
 PYTHONPATH=python python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests build/ooa_streams --androidx input.dtsx --library build/libooa.dylib
 ```
 
@@ -287,6 +289,8 @@ PYTHONPATH=python python3 -B tests/dts_ace_host.py build/ooa_dts_ace_host_tests 
 AndroidX 裸流中 3 个同步帧均声明 5.1.4，与 TS 描述符中的掩码一致。解码交付 239,616 帧 48 kHz PCM，10 条信号均非静音。第 1、93、187、233 个 AU 起的预卷结果与顺序解码逐字节相同。0.2 至 1.7 秒内的 LFE 以 30 Hz 为主，投影峰值约 0.0993。
 
 [文件测试](../../tests/dts_ace_file_cli.py)按 Media3 的 234 条记录检查各 AU 的长度、内容摘要、同步标志和时刻。仅低频和中置可确定。测试注入固定的 5.1.4 排列以比较两种预测模式，分别渲染到 5.1.4、2.0、5.1、7.1 和双耳。普通 MP4 的 239,616 帧及分片 MP4 四段剪辑的 6,018 帧都与裸流相应区间逐字节相同。该排列用于验证路由、检查点和时间轴，四对立体声的实际制作顺序仍需外部记录。
+
+`--seek-host` 使用同一测试排列，按 120 Hz 预排头姿，分别检查三套滤波器和两种预测模式下的[双耳动态快照](../VALIDATION.md#双耳动态快照)。另以[合成信号](../../tests/python_wrapper_tests.py)验证渲染例外矩阵的目标选择。立体声按解析频谱和带符号矩阵计算，双耳参考用独立生成的中置与另一路无矩阵码流的低频构造虚拟扬声器输入。低频解码与双耳滤波仍共用库内实现。
 
 AndroidX 样本的 1,170 条全频流中，模型 0 至 5 分别出现 481、17、2、0、670、0 次，483 条直接使用掩蔽估算。以下预测与预算对照使用 `per-band`。
 
@@ -545,6 +549,17 @@ AU 138 单帧在两对各留下 188 组，到 AU 144 各剩一组，整段分别
 | 185 | 17 | 0.936057 | −0.184793 至 0.197151 |
 
 若各对在同一带编码相近信号，AU 185 的两个共同候选都无法解释第 16 带。允许各对分别选择增量，取每个候选与两对照中较小的余弦，第二对的 24 个候选中最高为 0.714288，第四对的 48 个候选中最高为 0.548899。第 17 带的最优点还可能落在另一组增量上。该结果只用于检验双带和同源假设，生产解码器仍按码流独立求值。
+
+**第 17 带末端。** 在 AU 185，第三对按模型 1 读出的第 18、19 带占载荷的 `[1888, 2278)` 位区间。[分区工具](../../tools/dts_ace_partition.py)以这 390 位为模板，在四条立体声载荷的全部等长窗口计算汉明距离。位置从零计。
+
+| 立体声对 | 最接近的起点 | 相异位数 | 次近窗口的相异位数 |
+| --- | ---: | ---: | ---: |
+| 1 | 1881 | 2 | 164 |
+| 2 | 1874 | 3 | 161 |
+| 3 | 1888 | 0 | 159 |
+| 4 | 1861 | 0 | 167 |
+
+若四对共享此尾部码型，第一对的第 17 带需读到第 1881 位。固定当前纯中分区码及位于 1558 的矢量起点，将预算从 0 遍历至剩余载荷长度 914，现有矢量读法最远到 1834。第三对从 1564 开始，预算 329–332 均可到达 1888。该假设下单独修改第一对第 17 带的预算仍差至少 47 位。前序分区和矢量分裂规则待独立码字验证。
 
 **固定掩蔽函数的限制。** [掩蔽工具](../../tools/dts_ace_masking.py)沿用上述双带及同组两对共用增量的假设。两带都未触及配额上限。若总预算限幅生效，两带向下取整之和至少为总上限减一，AU 138 和 185 分别至少为 1,233 和 1,201 位。实际合计只有 170 或 262、274 位，可排除比例缩放。
 
