@@ -127,7 +127,8 @@ void recondition(std::span<float> values, unsigned pulses, unsigned blocks, unsi
     }
 }
 
-void decode(Bits& bits, Stream& stream, unsigned budget, unsigned remaining, unsigned blocks,
+// Return whether pulses or spectral hole filling supplied a shape.
+bool decode(Bits& bits, Stream& stream, unsigned budget, unsigned remaining, unsigned blocks,
             float gain, std::span<float> out, unsigned depth, double log_size) {
     const auto n = static_cast<unsigned>(out.size());
     budget = std::min(budget, remaining);
@@ -145,11 +146,17 @@ void decode(Bits& bits, Stream& stream, unsigned budget, unsigned remaining, uns
         }
         const unsigned parts = (blocks + 1) / 2;
         const auto before = bits.used();
-        decode(bits, stream, first, remaining, parts, gain * left, a, depth + 1, log_size - 1);
+        const bool has_a = decode(bits, stream, first, remaining, parts, gain * left, a,
+                                  depth + 1, log_size - 1);
         const auto spent = bits.used() - before;
         if (!final && first > spent + 3) second += first - spent - 3;
-        decode(bits, stream, second, remaining - spent, parts, gain * right, b, depth + 1, log_size - 1);
-        return;
+        const bool has_b = decode(bits, stream, second, remaining - spent, parts, gain * right, b,
+                                  depth + 1, log_size - 1);
+        // An interior split can leave one child too few bits for a
+        // pulse. Restore this node's gain locally so its parent's
+        // signalled energy ratio survives. Endpoints already do this.
+        if (!final && has_a != has_b) normalize(has_a ? a : b, gain);
+        return has_a || has_b;
     }
     const auto code = codebook(n, budget, remaining, stream.highres);
     if (code.pulses) {
@@ -159,9 +166,10 @@ void decode(Bits& bits, Stream& stream, unsigned budget, unsigned remaining, uns
         for (auto& sample : out) sample = stream.random() < .5f ? -1.f : 1.f;
     } else {
         std::ranges::fill(out, 0.f);
-        return;
+        return false;
     }
     normalize(out, gain);
+    return true;
 }
 } // namespace
 

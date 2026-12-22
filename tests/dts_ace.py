@@ -530,6 +530,27 @@ def check_partition(tool):
             raise AssertionError('unexpected ACE partition selection')
 
 
+def check_empty_partition(tool):
+    # Model 5, short windows, no hole filling. The 48-bin band at
+    # offset 240 has ten equal positive pulses at local bins 14..23.
+    # The two Q=6 ranks leave the second child empty by quota (4) or
+    # by an explicit endpoint (6). Both restore the same band norm.
+    expected = [0.] * N
+    amplitude = 2**7.9541015625 / math.sqrt(10)
+    for k in range(14, 24):
+        block, line = divmod(k, 6)
+        for n in range(256):
+            t = 128 * block + n - 64
+            phase = math.pi * (n + .5) / 128
+            window = math.sin(math.pi / 2 * math.sin(phase / 2)**2)
+            basis = math.cos((phase + math.pi / 2) * (30 + line + .5))
+            expected[t] += amplitude * window * basis * math.sqrt(2 / 128) / 32768
+    for index in ('e', 'f'):
+        payload = bytes.fromhex('a47fff903d09000000000000000000000000015' + index + 'fff1870000')
+        _, pcm = decode(tool, frame(payload, False))
+        compare(pcm, expected, 'short window')
+
+
 def check_masking(tool):
     # Zero primary residuals, eleven coded bands, model 3, slope 0,
     # k=0 and eleven zero deltas. The 44.1 kHz widths give quotas
@@ -957,6 +978,7 @@ if __name__ == '__main__':
     check_prediction(args.tool)
     check_refinement(args.tool)
     check_partition(args.tool)
+    check_empty_partition(args.tool)
     check_masking(args.tool)
     check_surround(args.tool)
     check_rem(args.tool)

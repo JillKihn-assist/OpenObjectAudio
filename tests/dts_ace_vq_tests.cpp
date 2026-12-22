@@ -119,6 +119,52 @@ void splits() {
     }
 }
 
+void one_sided_splits() {
+    const double larger_share = 1 / (1 + std::exp2(-1659. / 1024));
+    // Q=6, ranks 4 and 2. The smaller half gets 0 or 1 bit. The
+    // larger spends 37 on rank 92501760 and ten positive signs, too
+    // little surplus for rebalancing. Its pulses occupy bins 14..23.
+    for (bool first : {true, false}) {
+        const std::uint8_t bytes[]{std::uint8_t(first ? 0xbf : 0x7f), 0xfc, 0x61, 0xc0, 0, 0};
+        for (bool shf : {false, true}) {
+            Stream s;
+            s.short_frame = true;
+            s.shf = shf;
+            Bits bits(bytes);
+            std::array<float, 48> x;
+            read_vector(bits, s, 15, 42, 42, 8, 1, x);
+            CHECK(bits.used() == 40);
+            const auto pulses = std::span(x).subspan(first ? 0 : 24, 24);
+            const auto other = std::span(x).subspan(first ? 24 : 0, 24);
+            const double share = shf ? larger_share : 1;
+            CHECK(energy(pulses.first(14)) == 0);
+            for (auto v : pulses.last(10)) near(v, std::sqrt(share / 10));
+            for (auto v : other) near(std::abs(v), std::sqrt((1 - share) / 24));
+        }
+    }
+
+    // Rank zero saves enough bits for a pulse in the second half
+    // after rebalancing, despite its initial allocation of zero.
+    Stream s;
+    const std::uint8_t zero_rank[]{0xa0, 0, 0, 0, 0, 0};
+    Bits balanced(zero_rank);
+    std::array<float, 48> y;
+    read_vector(balanced, s, 15, 42, 42, 1, 1, y);
+    near(y[0], std::sqrt(larger_share));
+    near(y[24], std::sqrt(1 - larger_share));
+
+    // Q=8, midpoint: each 48-bin half gets 42 bits and half the
+    // energy. Only the first contains a non-endpoint with a silent
+    // child. Restoring the gain at the root would change this ratio.
+    const std::uint8_t nested[]{0x97, 0xff, 0xe3, 0x64, 0x20, 0x07, 0xff, 0xe3, 0x0e, 0, 0};
+    Bits bits(nested);
+    std::array<float, 96> x;
+    read_vector(bits, s, 18, 87, 87, 1, .5f, x);
+    CHECK(bits.used() == 85);
+    near(energy(std::span(x).first(48)), .125);
+    near(energy(std::span(x).last(48)), .125);
+}
+
 void centered_order() {
     // Q=90. Ranks 17 and 18 sit nine steps either side of 45 in
     // Table 8-22. Both fit six bits; Table 10-19 gives beta = ±951.
@@ -225,6 +271,7 @@ int main() {
     pairs();
     large_index();
     splits();
+    one_sided_splits();
     centered_order();
     sparse_bands();
     budgets(Partition::joint);
