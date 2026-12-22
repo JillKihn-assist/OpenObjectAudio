@@ -27,9 +27,18 @@ build/ooa_streams pack dts-hd input.dts output.iec
 
 ## dtshd 文件
 
-文件工具按文件头 `DTSHDHDR` 识别单节目 v0 文件。目录结构见 [ATSC A/103:2014 附录 E](https://www.atsc.org/wp-content/uploads/2021/04/A103-2014.pdf#page=143)。输入须支持定位，含一个 `AUPR-HDR` 和一个 `STRMDATA`。两块的先后次序均可。读取器按块长跳过其他元数据，按物理帧长度区分编码数据和音频块末尾的 0–3 个对齐零字节。
+文件工具按 `DTSHDHDR` 识别可寻址的 v0 文件，支持 1–8 个节目共用一个 `STRMDATA`。每个节目有一份 `AUPR-HDR`，可位于音频块前后，按 `Audio_Pres_Index` 匹配。所有节目共享 AU 数与每帧的实际时长，采样率、编码延迟和原始长度各自独立。读取器按物理帧长度去掉块末尾的 0–3 个对齐零字节。目录结构见 [ATSC A/103:2014 附录 E](https://www.atsc.org/wp-content/uploads/2021/04/A103-2014.pdf#page=143)。
 
-`ooa tracks` 试解首个有效帧，列出可用的解码选项。`ooa inspect` 和 `ooa render` 自动选择原生呈现，也可显式选择兼容 Core、混音或对象路径。例如对带 Core 的 MA 文件，以下命令分别检查完整节目、按目标布局渲染并读取兼容床的两个区间。`--ranges` 每行以输出采样点为单位指定起点和长度。
+`ooa programmes` 按编号逐行列出节目。`ooa tracks` 对多节目文件返回一条音轨，各节目的解码能力、声道数和时钟列在 `dts_presentations` 内。`--stream 0` 指物理音轨。多节目文件用 `--presentation N` 选择节目，编号从 0 开始，资产掩码取自最高层 ExSS 目录。可用性按每个节目首次解码的结果报告。缺失或重复的节目头、与音频帧不符的节目时钟会使文件校验失败。
+
+```sh
+ooa programmes collection.dtshd
+ooa inspect collection.dtshd --presentation 1
+ooa render collection.dtshd --presentation 1 --target 5.1 -o second.wav
+ooa_streams pack dts-compatible collection.dtshd second.iec --presentation 1
+```
+
+单节目文件可省略节目编号。`inspect` 和 `render` 自动选择原生解码器，显式指定的解码器优先。Express 优先使用完整声床，只有内嵌立体声可解时采用该声道对。双单声道需按目录选择 A 或 B。以下示例使用带 Core 的单节目 MA 文件。`--ranges` 每行以输出采样点为单位指定起点和长度。
 
 ```sh
 ooa tracks album.dtshd
@@ -44,7 +53,7 @@ ooa render album.dtshd --dts-native-core --target 5.1 --ranges ranges.txt -o cor
 - 延迟覆盖初始 XLL 等待段时，读取器先预卷。若解码需要跳过有效音频，`tracks` 会列出 `--dts-start-at-xll`。节目完全落在必需的预卷段内时，该呈现没有可导出的样本。
 - `ooa_streams inspect dts`、`decode` 和 [`pack`](../TRANSPORT_API.md#dtshd-文件载波对照)使用完整编码顺序，包括预热和尾部 AU。C 读取器、Python 读取器和传输 API 继续接收宿主分离出的编码数据。
 
-[文件测试](../../tests/dts_hd_file.py)覆盖变长帧、后置节目头、部分 AU 裁剪、跨包 XLL、异频评论轨、Express 和对象场景。外部样本与声道对照见[直接读取验证](dts-independent.md#dtshd-文件直接读取)。
+[文件测试](../../tests/dts_hd_file.py)覆盖变长帧、后置节目头、部分 AU 裁剪、跨包 XLL、异频评论轨、Express 和对象场景。[节目选择](../../tests/dts_hd_programmes.py)与[时钟边界](../../tests/dts_hd_programme_edges.py)另验资产换序、共用音源的独立裁剪、混音和兼容 Core。外部样本与声道对照见[直接读取验证](dts-independent.md#dtshd-文件直接读取)。
 
 ## ExSS 0 节目选择
 
@@ -365,7 +374,7 @@ ooa_streams decode dts-mono-b dialogue.dts second.f32le
 
 MP4 和分片 MP4 使用 `dtsh`。表 E-3 将 `ddts.CoreLayout` 设为 31，`CoreSize` 为 0。工具还核对构造编号、时钟、帧长及声明的声道组。MKV 通过 `A_DTS` 读取。[文件回归](../../tests/dts_core_container.py)比较多段编辑、跨包 D4 对象、随机访问与独立 Core 子流的渲染结果。固定高度和动态对象分别测试。
 
-[外部对照](../../tests/dts_core_reference.py)用 FFmpeg 9.1 生成 30 条 Core 流，覆盖 32、44.1、48 kHz，768 和 1,509 kbit/s，以及 1、2、4、5、6 声道。将相同音频重封装为构造 19，原生解码的 PCM 与独立 Core 输入逐字节一致。构造 20、21 使用自写样本和独立 Core 加扩展子流的配对结果。发行码流和厂商解码器互通待验证。
+[外部对照](../../tests/dts_core_reference.py)用 FFmpeg 9.1 生成 30 条 Core 流，覆盖 32、44.1、48 kHz，768 和 1,509 kbit/s，以及 1、2、4、5、6 声道。将相同音频重封装为构造 19，原生解码的 PCM 与独立 Core 输入逐字节一致。构造 20、21 使用自写样本和独立 Core 加扩展子流的配对结果，另有[公开编码组件重封装对照](dts-independent.md#dtshd-文件直接读取)。内嵌 Core 自带扩展时返回 `unsupported_dts_nested_core_extension`。发行码流和厂商解码器互通待验证。
 
 #### 内嵌 Core 分片
 

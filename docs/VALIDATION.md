@@ -8,6 +8,8 @@ ABI 1.94，macOS arm64。文件读取与时间窗在工具层实现，宿主 C �
 
 [合成文件](../tests/dts_hd_file.py)补充样本集未覆盖的帧内裁剪、不同主时钟、延迟落在预卷边界两侧、后置节目头和末 AU 对齐。对象测试用 7.1.4 及双耳输出对照全程和重复区间。压缩传输保留全部 AU，裁剪仅应用于节目输出。
 
+[多节目测试](../tests/dts_hd_programmes.py)按逻辑资产 ID 对照换序前后的 PCM 和文件位置。[边界测试](../tests/dts_hd_programme_edges.py)覆盖八节目、跨层选择、双单声道、独立延迟、评论混音、兼容 Core 以及某个节目完全落在 XLL 预卷内的情况。另用 [公开样本重封装](formats/dts-independent.md#dtshd-文件直接读取)核对 301,056 个编码时域声道值、200,704 个有效声道值和 98,304 个 IEC 字节。
+
 ## ExSS 异频混音
 
 ABI 1.94，macOS arm64。测试使用[自写素材](../tests/dts_host_fixture.cpp)，覆盖三种时钟族。滤波器采用[同族多倍率规则](formats/dts.md#异频资产)。对低采样率和高采样率的组合，先将每路单独解码，再以[整段离线卷积](../tests/fixtures/mix_resample.py)和矩阵计算逐声道期望值。这里验证重采样与混音。独立编码器、发行流和厂商混音器的互通范围另计。

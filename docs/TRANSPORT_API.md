@@ -272,7 +272,9 @@ TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期�
 
 ### dtshd 文件载波对照
 
-`ooa_streams pack` 可直接读取[单节目 DTS-HD 文件](formats/dts.md#dtshd-文件)。`STRMDATA` 的压缩 AU 全部进入封装器，文件末尾的对齐字节、元数据与创作标记留在文件层。程序以文件绝对字节位置报告错误。
+`ooa_streams pack` 可直接读取 [DTS-HD 文件](formats/dts.md#dtshd-文件)。`dts-compatible --presentation N` 沿节目声明的兼容链接选择 Core。封装器按 `STRMDATA` 中的完整 AU 顺序处理，保留预卷和节目尾帧，排除块对齐字节、元数据与创作标记。诊断使用文件绝对字节位置。
+
+[八节目重封装对照](formats/dts-independent.md#dtshd-文件直接读取)逐帧轮换资产存储顺序。各节目提取的兼容 Core 共 48 个突发、98,304 字节，与 FFmpeg 直接对各自原始编码流执行 `dca_core` 和 `spdif` 的输出逐字节一致。
 
 [互通工具](../tools/verify_transport_interop.py)使用 [dcadec 公开样本](https://github.com/foo86/dcadec-samples/tree/8665d5718888f2b9192516f86014cc3642ed653a)。FFprobe 9.1 对照 19 份原始文件、111 个 AU，共 538,996 个压缩字节。每包的文件位置、长度、SHA-256、PTS、持续时间和首包延迟均与文件目录及实际载荷一致。
 
