@@ -511,7 +511,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | `exss_drc` | ABI 1.44 起，`exss_mix` 帧返回 [DtsExssDrc](#exss-混音前动态范围压缩)，标明请求比例和本帧采用的压缩系数来源。其他呈现、旧库或短视图返回 `None` |
 | `exss_xll` | ABI 1.45 起，`exss_mix` 帧返回 [DtsExssXll](#exss-混音中的-xll-延迟)，按逻辑资产 ID 标明本帧的 XLL 播放状态。其他呈现、旧库或短视图返回 `None` |
 | `exss_core_aus` | ABI 1.46 起，每帧[内嵌 Core](#exss-内嵌-core-的跨包读取) 的同步距离为 1、2、4 或 8。ABI 1.47 的扩展和混音分组按实际交付的 1 至 8 个物理 AU 计数。其他呈现、旧库或短视图返回 0 |
-| `exss_mix_lookahead_samples` | ABI 1.49 起，[异频混音](#exss-异频混音)的滤波器前瞻长度，单位为输出样本。48/96 kHz 时分别为 40/80。ABI 1.50 起，44.1/88.2 kHz 时分别为 72/144。同频混音、其他呈现、旧库或短视图返回 0 |
+| `exss_mix_lookahead_samples` | ABI 1.49 起，[异频混音](#exss-异频混音)中各路滤波器的最大前瞻，单位为输出样本。同频混音、其他呈现、旧库或短视图返回 0 |
 
 `available_ids` 与 `active_ids` 均为升序整数元组，空元组表示集合为空。非 UHD 的声道呈现和 ABI 1.11 之前的库在这两个字段上均给出 `None`。UHD 类型 0 的声道床保留对象 ID。
 
@@ -562,7 +562,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_decode_dts_exss_core_span()` | `dts_exss_core_span` | ABI 1.46，原生 Core 和双单声道读取器可重组跨多个 ExSS AU 的 Core 帧 |
 | `library.can_decode_dts_exss_core_alignment()` | `dts_exss_core_alignment` | ABI 1.47，将跨 AU 的 Core 对齐到 XLL、XXCH 和混音。XXCH 另查 `can_decode_dts_native_hra()` |
 | `library.can_decode_dts_exss_core_spatial()` | `dts_exss_core_spatial` | ABI 1.48，原生 HD 对象和固定高度可使用跨 AU 的 Core 参考 |
-| `library.can_decode_dts_exss_mix_resample()` | `dts_exss_mix_resample` | ABI 1.49 起支持 48 与 96 kHz 混音，ABI 1.50 起也支持 44.1 与 88.2 kHz 混音，均需原生 Core |
+| `library.can_decode_dts_exss_mix_resample()` | `dts_exss_mix_resample` | ABI 1.49 起支持 48 与 96 kHz 混音，ABI 1.50 追加 44.1 与 88.2 kHz，ABI 1.94 扩展至同一时钟族内的 2、4、8、16 倍转换。均需原生 Core |
 | `library.can_decode_dts_native_xll()` | `dts_native_xll` | ABI 1.25。单独查询 `OOA_DTS_NATIVE_XLL`，对应独立 XLL 声道解码 |
 | `library.can_clone_dts_native_xll()` | `dts_native_xll_clone` | ABI 1.25。`OOA_DTS_NATIVE_XLL` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 
@@ -625,10 +625,10 @@ if library.can_decode_dts_native_exss_mix():
 
 #### ExSS 异频混音
 
-ABI 1.49 起，`exss_mix_resample=True` 允许 48 和 96 kHz 的资产按[OOA 的重采样规则](formats/dts.md#异频资产)混音。ABI 1.50 通过同一开关增加 44.1 与 88.2 kHz 的组合。处理这组采样率时，同时检查 `library.abi >= (1, 50)` 和 `library.can_decode_dts_exss_mix_resample()`。各路 AU 时长须一致，输出采样率取最低活动逻辑 ID 对应资产的采样率。重采样先于动态范围压缩和声道路由。同频节目保持即时交付。
+ABI 1.49 起，`exss_mix_resample=True` 允许 48 和 96 kHz 的资产按[OOA 的重采样规则](formats/dts.md#异频资产)混音。ABI 1.50 通过同一开关增加 44.1 与 88.2 kHz 的组合。ABI 1.94 支持同一时钟族内多路同时转换，例如 12、48 和 192 kHz。下例检查支持扩展组合所需的版本与能力。各路 AU 时长须一致，输出采样率取最低活动逻辑 ID 对应资产的采样率。重采样先于动态范围压缩和声道路由。同频节目保持即时交付。
 
 ```python
-if library.can_decode_dts_exss_mix_resample():
+if library.abi >= (1, 94) and library.can_decode_dts_exss_mix_resample():
     with library.dts_reader(presentation="native_exss_mix_v1", exss_presentation=0,
                             exss_mix_resample=True, exss_mix_drc_percent=50) as reader:
         for frame in reader.decode(ooa.read_chunks("commentary.dts")):
