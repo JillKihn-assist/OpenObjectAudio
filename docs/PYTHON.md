@@ -745,23 +745,33 @@ with library.dts_reader(presentation="hd_objects_v1") as reader:
 
 ### DTS-UHD 裸流同步定位
 
-`library.dts_uhd_find_sync(data, at_end=False)` 接受 `bytes`、`bytearray` 或连续的 `memoryview`。返回的 `DtsUhdSync` 沿用 [C 接口](HOST_API.md#dts-uhd-裸流同步定位)的字段及状态。下面的函数从当前文件位置开始找第一帧，返回文件内的绝对偏移及帧信息。
+`library.dts_uhd_find_sync(data, *, at_end=False, expected_offset=0)` 接受 `bytes`、`bytearray` 或连续的 `memoryview`。返回的 `DtsUhdSync` 沿用 [C 接口](HOST_API.md#dts-uhd-裸流同步定位)的字段及状态。偏移和长度均按字节计。一次调用直接借用 `bytes`，对其他输入制作一份快照。
+
+从裸流中途接入时默认查找第一个完整同步 AU。失步后，窗口可以从上一包开始。把预计的后继帧起点相对窗口首字节的偏移传给 `expected_offset`，取值范围为 0 到窗口字节数，含两端。Python 封装使用 ABI 1.99 的原生探针，依次选择正好从预计位置开始的同步帧、跨过该位置的同步帧、后续同步帧。完全位于预计位置之前的帧会跳过。
+
+下面的函数从当前文件位置开始，返回绝对偏移及帧信息。可选的 `boundary` 为错误诊断中的绝对字节位置，与文件位置使用同一原点。
 
 ```python
-def first_sync(library, stream):
+def first_sync(library, stream, *, boundary=None):
     base = stream.tell()
+    expected = 0 if boundary is None else boundary - base
     window = bytearray()
     while True:
         block = stream.read(32768)
         window.extend(block)
-        found = library.dts_uhd_find_sync(window, at_end=not block)
+        if block and len(window) < expected:
+            continue
+        found = library.dts_uhd_find_sync(window, expected_offset=expected, at_end=not block)
         base += found.offset
         if found.status == ooa.OK:
             return base, found
         if found.status == ooa.END:
             return None
         del window[:found.offset]
+        expected = max(0, expected - found.offset)
 ```
+
+`NEED_INPUT` 时，`required_bytes` 表示保留后缀所需的总字节数。预计位置处的候选尚未收全时，`offset` 可以为 0，以便在校验失败后回查旧包。只有向前读取能力的宿主可以使用[流式测试](../tests/python_wrapper_tests.py)中的方法，保留最后一次交付的 AU 和后续已读数据，将找到的后缀接回原输入迭代器。
 
 找到候选后，用 `stream.seek(offset)` 回到返回的绝对偏移，再用 `reader.reset(start_sample=sample, source_byte_offset=offset)` 重建时钟。`sample` 由宿主确定。`decode()` 可能已取走整个输入块，`reset()` 会清空读取器内部的剩余字节。流式宿主应在外部[保留恢复窗口](HOST_API.md#dts-uhd-裸流同步定位)，覆盖可能被上一包占用的同步字。
 

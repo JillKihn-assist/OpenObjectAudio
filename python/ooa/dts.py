@@ -496,22 +496,43 @@ def _buffer(data):
     return (C.c_ubyte * size).from_buffer_copy(view)
 
 
-def find_uhd_sync(library, data, *, at_end: bool = False) -> DtsUhdSync:
-    if not isinstance(at_end, bool):
-        raise TypeError("at_end must be a boolean")
-    library.require("dts_uhd_sync")
-    if isinstance(data, bytes):
-        buffer = data
-        size = unsigned("byte_count", memoryview(data).nbytes, 32)
-    else:
-        buffer = _buffer(data)
-        size = len(buffer)
+def _scan_uhd(library, buffer, size, start, at_end):
     out = sized(UhdSyncStruct)
-    status = library.call("dts_uhd_find_sync", buffer, size, at_end, C.byref(out))
+    ptr = C.cast(buffer, P).value + start if start else buffer
+    status = library.call("dts_uhd_find_sync", ptr, size - start, at_end, C.byref(out))
     if status not in (OK, NEED_INPUT, END):
         raise Error("dts_uhd_find_sync", status)
-    return DtsUhdSync(status, out.offset, out.required_bytes, out.frame_bytes, out.ftoc_bytes,
+    return DtsUhdSync(status, start + out.offset, out.required_bytes, out.frame_bytes, out.ftoc_bytes,
                       bool(out.full_channel), out.sample_rate, out.sample_count)
+
+
+def find_uhd_sync(library, data, *, at_end: bool = False, expected_offset: int = 0) -> DtsUhdSync:
+    if not isinstance(at_end, bool):
+        raise TypeError("at_end must be a boolean")
+    unsigned("expected_offset", expected_offset, 32)
+    library.require("dts_uhd_sync")
+    view = memoryview(data).cast("B")
+    size = unsigned("byte_count", len(view), 32)
+    if expected_offset > size:
+        raise ValueError("expected_offset exceeds the supplied byte window")
+    # Pin immutable input and snapshot mutable data once for all candidate probes.
+    buffer = C.c_char_p(data if isinstance(data, bytes) else bytes(view))
+    if expected_offset:
+        forward = _scan_uhd(library, buffer, size, expected_offset, at_end)
+        if forward.offset == expected_offset:
+            if forward.status == NEED_INPUT:
+                # Keep the old payload while this exact candidate is unresolved.
+                return DtsUhdSync(NEED_INPUT, 0, expected_offset + forward.required_bytes, 0, 0, False, 0, 0)
+            return forward
+
+    # A short physical packet may have consumed part of the next sync.
+    # Advance past only the marker of an earlier, fully contained AU.
+    start = 0
+    while True:
+        candidate = _scan_uhd(library, buffer, size, start, at_end)
+        if candidate.status != OK or candidate.offset + candidate.frame_bytes > expected_offset:
+            return candidate
+        start = candidate.offset + 4
 
 
 def _adjustments(values: Iterable[UhdAdjustment]) -> Array:

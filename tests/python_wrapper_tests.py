@@ -12,7 +12,9 @@ import ctypes
 from dataclasses import replace
 from fractions import Fraction
 import gc
+import inspect
 import io
+from itertools import chain
 import json
 import math
 import os
@@ -75,6 +77,13 @@ def preload_sanitizer(library):
     env["LD_PRELOAD"] = ":".join(preload + ([env["LD_PRELOAD"]] if env.get("LD_PRELOAD") else []))
     env["ASAN_OPTIONS"] = env.get("ASAN_OPTIONS", "") + ":detect_leaks=0"  # The interpreter's own allocations.
     os.execve(sys.executable, [sys.executable, *sys.argv], env)
+
+
+def require_uhd_boundary(library):
+    # The first Python wrapper for ABI 1.99 exposed only the raw search.
+    if (not library.capabilities().get("dts_uhd_sync") or
+            "expected_offset" not in inspect.signature(library.dts_uhd_find_sync).parameters):
+        raise unittest.SkipTest("requires DTS-UHD boundary recovery in the Python package")
 
 
 def wav_planes(path):
@@ -646,6 +655,44 @@ class WrapperTests(unittest.TestCase):
                     self.assertEqual(frame.info().source_byte_offset, found.offset)
                     for ch, plane in enumerate(frame.copy().planes):
                         ace.compare(plane, ace.expected(True, 1)[ch], ch)
+
+    def test_dts_uhd_sync_expected_boundary(self):
+        require_uhd_boundary(self.library)
+        find = self.library.dts_uhd_find_sync
+        sync = ace.frame(ace.spectral(True, False), True)
+        other = ace.frame(ace.spectral(True, False), True, rate=44100)
+        outer = ace.wrap(b'prefix' + other + b'tail', b'layout')
+        # Neither the last delivered AU nor a complete sync inside it is new.
+        for suffix in (b'', b'gap'):
+            wire = outer + suffix + sync
+            result = find(wire, expected_offset=len(outer), at_end=True)
+            self.assertEqual((result.status, result.offset, result.sample_rate),
+                             (ooa.OK, len(outer) + len(suffix), 48000))
+        self.assertEqual(find(outer, expected_offset=len(outer), at_end=True).status, ooa.END)
+        # Both candidates cross the old boundary. Prefer the exact match.
+        overlapping = ace.wrap(b'x' * 12, b'layout')[:-3]
+        choice = find(overlapping + other, expected_offset=len(overlapping), at_end=True)
+        self.assertEqual((choice.offset, choice.sample_rate), (len(overlapping), 44100))
+        # A four-byte false sync at the old boundary requires another read.
+        # Retain the earlier candidate until the preferred one fails its CRC.
+        prior = ace.frame(ace.spectral(True, False), True, padding=3)
+        fake = bytearray(sync[:11])
+        fake[-1] ^= 1
+        tail = ace.wrap(b'x' + fake, b'layout')
+        boundary = len(prior) + len(tail) - len(fake)
+        data = prior + tail
+        pending = find(bytearray(data[:boundary + 4]), expected_offset=boundary)
+        self.assertEqual((pending.status, pending.offset), (ooa.NEED_INPUT, 0))
+        self.assertGreater(pending.required_bytes, boundary + 4)
+        result = find(data, expected_offset=boundary, at_end=True)
+        self.assertEqual((result.status, result.offset, result.frame_bytes), (ooa.OK, len(prior), len(tail)))
+        words = memoryview(data + bytes(len(data) % 2)).cast("H")
+        self.assertEqual(find(words, expected_offset=boundary, at_end=True), result)
+        with self.assertRaises(TypeError):
+            find(data, expected_offset=True)
+        for invalid in (-1, len(outer) + 1):
+            with self.assertRaises(ValueError):
+                find(outer, expected_offset=invalid)
 
     def test_dts_reader_capability(self):
         features = self.library.capabilities()
@@ -4604,40 +4651,63 @@ class DtsReaderTests(unittest.TestCase):
                 self.assertEqual(position - origin, len(stream))
 
     def test_uhd_pbr_recovery_after_loss(self):
-        if not self.features.get("dts_uhd_sync"):
-            self.skipTest("requires DTS-UHD sync search")
+        require_uhd_boundary(self.library)
+        origin = (1 << 34) + 9
         for rate, (stream, plain) in self.uhd_pbr.items():
             with self.library.dts_reader(presentation="uhd_objects") as reader:
                 reference = self.collect_dts(reader.decode([plain]))
                 reader.reset()
                 offsets = [pos for pos, _, _ in self.collect_dts(reader.decode([stream]))]
                 step = 512 * (rate // 48000)
-                # The bad packet may contain part of the next sync word, or
-                # the old XLL queue may reject the new boundary itself.
-                for target, lost, first_pcm in ((2, 8, 4), (4, 4, 5), (6, 4, 6), (6, offsets[6] - offsets[5], 6)):
+                # Only the fixture and the reference know where the loss occurred.
+                cases = ((2, 8, 4), (4, 4, 5), (6, 4, 6), (6, offsets[6] - offsets[5], 6),
+                         (4, offsets[4] - offsets[2] - 52, 5))
+                for target, lost, first_pcm in cases:
                     pos = offsets[target] - lost
                     damaged = stream[:pos] + stream[offsets[target]:]
                     for chunk in (13, len(damaged)):
                         with self.subTest(rate=rate, target=target, lost=lost, chunk=chunk):
-                            reader.reset()
-                            chunks = (damaged[i:i + chunk] for i in range(0, len(damaged), chunk))
+                            reader.reset(source_byte_offset=origin)
+                            base = origin
+                            source = io.BytesIO(damaged)
+                            chunks = iter(lambda: source.read(chunk), b"")
+                            window = bytearray()
+
+                            def feed():
+                                for block in chunks:
+                                    window.extend(block)
+                                    yield block
+
                             with self.assertRaises(ooa.Error) as failure:
-                                self.collect_dts(reader.decode(chunks))
+                                for frame in reader.decode(feed()):
+                                    with frame:
+                                        delivered = frame.info().source_byte_offset
+                                    del window[:delivered - base]
+                                    base = delivered
                             self.assertEqual(failure.exception.status_name, "corrupt")
-                            if target == 4:
-                                # Four bytes of the next sync were counted as prefetch.
-                                self.assertEqual(failure.exception.diagnostic["byte"], pos + lost)
-                            # Retain the preceding predictive packet too. A
-                            # partial read may already have crossed pos.
-                            base = offsets[target - 1]
-                            sync = self.library.dts_uhd_find_sync(damaged[base:], at_end=True)
-                            self.assertEqual((sync.status, base + sync.offset), (ooa.OK, pos))
-                            reader.reset(epoch=0, start_sample=target * step, source_byte_offset=pos)
-                            chunks = (damaged[i:i + chunk] for i in range(pos, len(damaged), chunk))
-                            resumed = self.collect_dts(reader.decode(chunks))
+                            # Resume the same forward-only input from the retained
+                            # window. Only the diagnostic supplies the old boundary.
+                            boundary = failure.exception.diagnostic["byte"]
+                            eof = False
+                            while True:
+                                sync = self.library.dts_uhd_find_sync(
+                                    window, expected_offset=max(0, boundary - base), at_end=eof)
+                                if sync.status != ooa.NEED_INPUT:
+                                    break
+                                self.assertFalse(eof)
+                                del window[:sync.offset]
+                                base += sync.offset
+                                block = next(chunks, b"")
+                                eof = not block
+                                window.extend(block)
+                            found = base + sync.offset
+                            self.assertEqual((sync.status, found), (ooa.OK, origin + pos))
+                            # The test clock supplies the target timestamp independently.
+                            reader.reset(epoch=0, start_sample=target * step, source_byte_offset=found)
+                            resumed = self.collect_dts(reader.decode(chain([window[sync.offset:]], chunks)))
                             self.assertEqual(len(resumed), 8 - target)
                             for i, (offset, info, scene) in enumerate(resumed, target):
-                                self.assertEqual((offset, scene.start_sample), (offsets[i] - lost, i * step))
+                                self.assertEqual((offset, scene.start_sample), (origin + offsets[i] - lost, i * step))
                                 self.assertEqual(info.uhd_pbr.muted, i < first_pcm)
                                 if i < first_pcm:
                                     self.assertEqual((scene.planes, scene.sample_count), ((), step))

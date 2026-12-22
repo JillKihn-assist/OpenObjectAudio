@@ -1049,13 +1049,18 @@ class Library:
         from .iamf import IamfReader
         return IamfReader(self, presentation=presentation, epoch=epoch, start_sample=start_sample)
 
-    def dts_uhd_find_sync(self, data: bytes | bytearray | memoryview, *, at_end: bool = False) -> DtsUhdSync:
+    def dts_uhd_find_sync(self, data: bytes | bytearray | memoryview, *, at_end: bool = False,
+                          expected_offset: int = 0) -> DtsUhdSync:
         """Locate a complete sync AU in a raw DTS-UHD byte window (ABI 1.99).
-        On ooa.NEED_INPUT retain data from the returned byte offset and append
-        more input. Set at_end=True for the final window. See ooa.dts.DtsUhdSync.
+
+        After a framing error, include the preceding AU and pass the expected
+        boundary in bytes relative to data. Prefer an exact match, then a sync
+        crossing that boundary, then a later sync. On ooa.NEED_INPUT discard
+        result.offset bytes, subtract that count from expected_offset (floor
+        at zero) and append more data. Set at_end=True for the final window.
         """
         from .dts import find_uhd_sync
-        return find_uhd_sync(self, data, at_end=at_end)
+        return find_uhd_sync(self, data, at_end=at_end, expected_offset=expected_offset)
 
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
