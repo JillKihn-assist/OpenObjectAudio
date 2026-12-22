@@ -115,9 +115,37 @@ def dtshd_packets(tool, ffprobe, path, title):
     return base, packets, directory
 
 
-def check_received(tool, root, wire, rate, lanes, base, packets, mapping='hd', bursts=1, factor=0,
+def clocked_capture(args, root, wire, rate, lanes, start, frames):
+    # Carry the LE16 words losslessly in NUT. Drop the middle copy in
+    # FFmpeg, retaining its time interval in the recorded packet PTS.
+    ff = [args.ffmpeg, '-v', 'error', '-nostdin', '-xerror']
+    filters = (f"asetnsamples=n=256:p=0,aselect='not(between(pts,{frames},{2 * frames - 1}))',"
+               f"asetpts=PTS+{start}")
+    captured = subprocess.check_output([
+        *ff, '-f', 's16le', '-ar', str(rate), '-ac', str(lanes), '-i', 'pipe:0',
+        '-af', filters, '-c:a', 'pcm_s16le', '-f', 'nut', 'pipe:1'], input=wire * 3)
+    probe = json.loads(subprocess.check_output([
+        args.ffprobe, '-v', 'error', '-f', 'nut', '-show_entries', 'packet=pts,duration,size:stream=time_base',
+        '-of', 'json', 'pipe:0'], input=captured))
+    stream, = probe['streams']
+    if Fraction(stream['time_base']) * rate != 1:
+        raise AssertionError('capture uses a different time base')
+    clock = root / 'capture.clock'
+    with clock.open('w', encoding='ascii') as log:
+        for p in probe['packets']:
+            if p['duration'] * lanes * 2 != int(p['size']):
+                raise AssertionError('capture packet length differs from carrier duration')
+            print(p['pts'], rate, lanes, p['duration'], file=log)
+    recorded = remux(ff, captured, 'nut', 's16le')
+    if recorded != wire * 2:
+        raise AssertionError('capture altered the carrier words')
+    return recorded, clock
+
+
+def check_received(args, root, wire, rate, lanes, base, packets, mapping='hd', bursts=1, factor=0,
                    pause_frames=0, gap_hint=0):
     """Compare the production receiver with demuxed packet clocks and hashes."""
+    tool = args.tool
     dest = root / 'received.dts'
     output = subprocess.check_output([tool, 'unpack', 'dts-iv', '-', dest], input=wire)
     data = dest.read_bytes()
@@ -172,6 +200,25 @@ def check_received(tool, root, wire, rate, lanes, base, packets, mapping='hd', b
                 if recovered[index] != expected:
                     raise AssertionError(f'receiver segment {segment} AU {i}: {recovered[index]} != {expected}')
             start += len(wire)
+        # Omit one whole programme between identical copies. All Pa/Pb
+        # boundaries survive. Only the capture frame numbers reveal loss.
+        frames = int(duration * rate)
+        capture_start = (1 << 32) + 117
+        recorded, clock = clocked_capture(args, root, wire, rate, lanes, capture_start, frames)
+        stamps = [capture_start, capture_start + 2 * frames]
+        report = subprocess.check_output([tool, 'unpack', 'dts-iv', '-', dest, '--clock', clock], input=recorded)
+        timed = list(map(json.loads, report.splitlines()))
+        if len(timed) != 2 * len(rows) or dest.read_bytes() != data * 2:
+            raise AssertionError('clock gap changed the received AUs')
+        dest.unlink()
+        for index, row in enumerate(timed):
+            segment, i = divmod(index, len(rows))
+            expected = dict(rows[i], au=index, segment_index=segment, discarded_bytes=0,
+                            byte_offset=segment * len(wire) + rows[i]['byte_offset'],
+                            capture_first_carrier_frame=stamps[segment] + rows[i]['first_carrier_frame'],
+                            missing_carrier_frames=frames if segment and not i else 0)
+            if row != expected:
+                raise AssertionError(f'capture AU {index}: {row} != {expected}')
     return len(data)
 
 
@@ -202,10 +249,10 @@ def receiver_clocks(args, root):
                     wire = worker(args.tool, 'dts-hd' if lanes == 8 else 'dts-hd-2ch', b''.join(track.samples))
                     if name in LBR_CARRIERS and sha256(wire).hexdigest() != LBR_CARRIERS[name]:
                         raise AssertionError(f'{name}: carrier differs from the pinned FFmpeg proposal')
-                size = check_received(args.tool, root, wire, clock * 4, lanes, base, records, mapping, count, delay)
+                size = check_received(args, root, wire, clock * 4, lanes, base, records, mapping, count, delay)
                 totals[track.fourcc.decode() + '-' + mapping].update(
                     cases=1, aus=len(records), bursts=count * len(records), carrier_bytes=len(wire), coded_bytes=size,
-                    resynced_aus=2 * len(records))
+                    resynced_aus=2 * len(records), timed_aus=2 * len(records))
                 if pause:
                     gap, paired, report = kodi_gaps(pause, lanes, clock * 4, track.rate)
                     at = int(base * records[0]['duration'] * clock * 4 * lanes * 2)
@@ -213,7 +260,7 @@ def receiver_clocks(args, root):
                         if not train:
                             continue
                         capture = wire[:at] + train + wire[at:]
-                        check_received(args.tool, root, capture, clock * 4, lanes, base, records, mapping, count,
+                        check_received(args, root, capture, clock * 4, lanes, base, records, mapping, count,
                                        delay, len(train) // (lanes * 2), report[key])
                         totals['kodi-' + key].update(cases=1, aus=len(records), pause_bytes=len(train))
     print(json.dumps(totals, indent=2))
@@ -293,8 +340,9 @@ def dtshd_corpus(args, ff, root):
                 exact(f'{path.name} {fmt}', wire, reference, expected['bytes'])
                 stats['ffmpeg_bytes' if core else 'ffmpeg_exss_bytes'] += len(wire)
                 if type_iv:
-                    stats['received_bytes'] += check_received(args.tool, root, reference, rate, lanes, base, packets)
+                    stats['received_bytes'] += check_received(args, root, reference, rate, lanes, base, packets)
                     stats['resynced_aus'] += 2 * len(packets)
+                    stats['timed_aus'] += 2 * len(packets)
     print(json.dumps(totals, indent=2))
 
 

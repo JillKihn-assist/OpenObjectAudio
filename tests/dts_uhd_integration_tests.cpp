@@ -237,33 +237,34 @@ void waiting_contract() {
 // retaining the original sync AU as the host's absolute sample origin.
 void receive_scene(const std::vector<fixture::Bytes>& packets, unsigned rate, unsigned multiplier, bool fefe) {
     ooa_transport_api_v1 api{};
-    CHECK(ooa_transport_get_api(1, 7, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(ooa_transport_get_api(1, 8, sizeof(api), &api) == OOA_TRANSPORT_OK);
     ooa_transport* sender{};
     ooa_transport_receiver* receiver{};
     const auto create = fefe ? api.create_dts_uhd_fefe : api.create_dts_uhd;
     CHECK(create(8, 4, 2, &sender) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(sender, 4) == OOA_TRANSPORT_OK);
     CHECK(api.create_dts_receiver(&receiver) == OOA_TRANSPORT_OK);
-    std::vector<std::uint8_t> wire;
-    for (const auto& packet : packets) {
+    constexpr unsigned frames = 4 * 512, bytes = frames * 8 * 2;
+    std::vector<std::uint8_t> wire(packets.size() * bytes);
+    std::vector<ooa_transport_delivery> blocks(packets.size());
+    for (std::size_t i = 0; i < packets.size(); ++i) {
+        const auto& packet = packets[i];
         ooa_transport_sequence seq{};
         CHECK(api.push_sequence(sender, packet.data(), static_cast<uint32_t>(packet.size()), &seq) == OOA_TRANSPORT_OK);
-        for (unsigned i = 0; i < seq.burst_count; ++i) {
-            const auto& b = seq.bursts[i];
-            wire.insert(wire.end(), b.bytes, b.bytes + b.byte_count);
-        }
+        CHECK(api.read_output(sender, wire.data() + i * bytes, bytes, &blocks[i]) == OOA_TRANSPORT_OK);
+        CHECK(blocks[i].byte_count == bytes && blocks[i].first_carrier_frame == i * frames);
     }
     api.destroy(sender);
 
     const unsigned step = 512 * multiplier;
-    constexpr unsigned bytes = 4 * 512 * 8 * 2;
     const unsigned audible[]{3, 4, 5, 6};
     const auto check_packet = [&](const ooa_transport_access_unit& unit, unsigned first, unsigned pos,
                                   DtsUhdDirectoryProbe& probe, DtsUhdSceneDecoder& decoder) {
         CHECK(!unit.pause_carrier_frames && !unit.first_gap_samples);
         CHECK(unit.mapping == (fefe ? OOA_TRANSPORT_DTS_IV_FEFE : OOA_TRANSPORT_DTS_IV_RAW));
         CHECK(unit.carrier_channels == 8 && unit.bursts_per_au == 4);
-        CHECK(unit.carrier_rate_hz == 192000 && unit.carrier_frames == 4 * 512);
-        CHECK(unit.first_carrier_frame == (pos - first) * 4 * 512);
+        CHECK(unit.carrier_rate_hz == 192000 && unit.carrier_frames == frames);
+        CHECK(unit.first_carrier_frame == (pos - first) * frames);
         const auto offset = first * step + unit.first_carrier_frame * rate / unit.carrier_rate_hz;
         CHECK(offset == pos * step && unit.carrier_frames * rate == unit.carrier_rate_hz * step);
         const std::span payload(unit.bytes, unit.byte_count);
@@ -272,6 +273,7 @@ void receive_scene(const std::vector<fixture::Bytes>& packets, unsigned rate, un
         CHECK(parsed.status == DtsProbeStatus::frame_ready && parsed.consumed_bytes == unit.byte_count);
         const auto decoded = decoder.decode(parsed.frame, epoch, start + static_cast<std::int64_t>(offset));
         CHECK(decoded && parsed.frame.pbr);
+        CHECK(probe.waiting_for_xll() == (pos < audible[first / 2]));
         if (pos < audible[first / 2]) {
             CHECK(parsed.frame.pbr->muted && decoded.frame->data().planes.empty());
         } else {
@@ -348,6 +350,41 @@ void receive_scene(const std::vector<fixture::Bytes>& packets, unsigned rate, un
             }
         }
         CHECK(next() == OOA_TRANSPORT_END && tail.empty() && !sync.discarded_bytes);
+    }
+
+    // Drop a complete queue delivery. Both adjacent IEC sequences remain
+    // intact. Losing AU 4 also leaves prediction 5 without a sync frame.
+    constexpr std::uint64_t origin = 0x10000002b;
+    struct Gap { unsigned drop, resume; };
+    for (const auto [drop, resume] : {Gap{3, 4}, Gap{4, 6}, Gap{5, 6}}) {
+        CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+        ooa_transport_timed_unit timed{};
+        for (unsigned segment : {0u, 1u}) {
+            DtsUhdDirectoryProbe probe;
+            DtsUhdSceneDecoder decoder;
+            const auto begin = segment ? drop + 1 : 0u;
+            const auto first = segment ? resume : 0u;
+            const auto end = segment ? packets.size() : drop;
+            for (auto pos = begin; pos < end; ++pos) {
+                auto block = blocks[pos];
+                block.first_carrier_frame += origin;
+                const auto status = api.receive_dts_timed(receiver, wire.data() + pos * bytes, &block, &timed);
+                const auto& sync = timed.sync;
+                CHECK(sync.unit.consumed_bytes == bytes);
+                if (pos < first) {
+                    CHECK(status == OOA_TRANSPORT_NEED_INPUT);
+                    continue;
+                }
+                CHECK(status == OOA_TRANSPORT_OK && sync.segment_index == segment);
+                CHECK(timed.capture_first_carrier_frame == origin + pos * frames);
+                CHECK(timed.missing_carrier_frames == (pos == resume ? frames : 0u));
+                CHECK(sync.unit.byte_offset == (pos - segment) * bytes);
+                CHECK(sync.discarded_bytes == (pos == resume ? (resume - begin) * bytes : 0u));
+                check_packet(sync.unit, first, pos, probe, decoder);
+            }
+        }
+        CHECK(api.receive_dts_timed(receiver, nullptr, nullptr, &timed) == OOA_TRANSPORT_END);
+        CHECK(!timed.missing_carrier_frames && !timed.sync.discarded_bytes);
     }
     api.destroy_receiver(receiver);
 }
