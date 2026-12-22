@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sample-level checks for DTS-HD presentations that combine multiple active assets."""
 import argparse
-from itertools import product
+from itertools import permutations, product
 from math import sqrt
 from pathlib import Path
 from struct import iter_unpack, pack
@@ -16,7 +16,8 @@ from dts_exss_chain import substream
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
-from fixtures.dts_embedded import alignment_parts, asset, bits, joined_core, multiplex, omit_static, split
+from fixtures.dts_embedded import (RATE_FIELDS, alignment_parts, asset, bits, joined_core, low_rate_core,
+                                   multiplex, omit_static, split)
 from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
                               mix_au, stereo_mix, xll_parts)
 from fixtures.mix_resample import resample
@@ -42,6 +43,12 @@ def gain(db):
 def ramp(a, b, i):
     """C.7 linear interpolation between integer endpoints, rounded half up."""
     return ((512 - i) * a + i * b + 256) // 512
+
+
+def lbr(unit):
+    # Table 7-7 coding mode 2. Each input has a 36-byte outer header.
+    payload = unit[36:]
+    return bits((2, 0), (2, 2), (14, len(payload) - 1), (1, 1), (2, 0)), payload
 
 
 def direct_mix(cores, external=False, descriptor=False):
@@ -92,7 +99,7 @@ class MixedAudio(unittest.TestCase):
         return frames(data, report['channels'])
 
     def compare(self, units, expected, *, index=0, mask=3, ticks=512, rate=48000, percent=None, preroll=0,
-                resampled=False, relative=None):
+                lookahead=0, relative=None):
         opts = ('--presentation', str(index))
         if percent is not None:
             opts += ('--mix-drc', str(percent))
@@ -100,9 +107,8 @@ class MixedAudio(unittest.TestCase):
         report, data = self.decode(units, *opts, *warmup)
         self.assertEqual(report['backend_profile'], 'native_exss_mix')
         # Voices on one clock keep the immediate, unconverted mix.
-        self.assertEqual(report.get('exss_resampled', False), resampled)
-        ahead = {44100: 72, 88200: 144, 48000: 40, 96000: 80}
-        self.assertEqual(report.get('exss_mix_lookahead_samples', 0), ahead[rate] if resampled else 0)
+        self.assertEqual(report.get('exss_resampled', False), bool(lookahead))
+        self.assertEqual(report.get('exss_mix_lookahead_samples', 0), lookahead)
         self.assertEqual((report['presentation'], report['asset_index'], report['asset_mask']),
                          (index, (mask & -mask).bit_length() - 1, mask))
         self.assertEqual((report['sample_rate'], report['frames'], report['channels']),
@@ -681,9 +687,9 @@ class MixedAudio(unittest.TestCase):
         units = [mix_au(pair, (None, Direct(61)), rates=(48000, 96000)) for pair in zip(*assets)]
         audible = [(l + a, r + b) for (l, r), (a, b) in zip(low_pcm, down)]
         expected = [(0., 0.)] * 512 + audible
-        report = self.compare(units, expected, resampled=True, relative=1e-6)
+        report = self.compare(units, expected, lookahead=40, relative=1e-6)
         self.check_xll(report, 3, muted=3, counts=(0, 1, 0))
-        report = self.compare(units, audible, preroll=1, resampled=True, relative=1e-6)
+        report = self.compare(units, audible, preroll=1, lookahead=40, relative=1e-6)
         self.check_xll(report, 3)
 
     def test_resampled_ma_preroll(self):
@@ -701,7 +707,7 @@ class MixedAudio(unittest.TestCase):
         right = resample(frames(self.decode(high, mode='xll')[1]), 96000, 48000)[512:]
         expected = [tuple(x + y * drc_gain(-6 if i < 512 else 0) for x, y in zip(a, reversed(b)))
                     for i, (a, b) in enumerate(zip(left, right))]
-        report = self.compare(units, expected, mask=7, preroll=1, resampled=True, relative=1e-6)
+        report = self.compare(units, expected, mask=7, preroll=1, lookahead=40, relative=1e-6)
         self.check_xll(report, 6)
         self.check_drc(report, 4)
 
@@ -734,67 +740,153 @@ class MixedAudio(unittest.TestCase):
                          for i, pair in enumerate(zip(self.cores, parts))]
                 expected = [tuple(x * main(n, 512) + y for x, y in zip(a, b))
                             for n, (a, b) in enumerate(zip(core, down))]
-                self.compare(units, expected, resampled=True, relative=bound)
-                self.compare(units, expected[512:], preroll=1, resampled=True, relative=bound)
-                self.compare(units, expected[1024:], preroll=2, resampled=True, relative=bound)
+                self.compare(units, expected, lookahead=40, relative=bound)
+                self.compare(units, expected[512:], preroll=1, lookahead=40, relative=bound)
+                self.compare(units, expected[1024:], preroll=2, lookahead=40, relative=bound)
             with self.subTest(primary=96000, scaled=scaled):
                 units = [mix_au(pair, (None, control[i]), rates=(96000, 48000))
                          for i, pair in enumerate(zip(parts, self.cores))]
                 expected = [tuple(x * main(n, 1024) + y for x, y in zip(a, b))
                             for n, (a, b) in enumerate(zip(lossless, up))]
-                self.compare(units, expected, rate=96000, ticks=1024, resampled=True, relative=bound)
-                self.compare(units, expected[1024:], rate=96000, ticks=1024, preroll=1, resampled=True,
+                self.compare(units, expected, rate=96000, ticks=1024, lookahead=80, relative=bound)
+                self.compare(units, expected[1024:], rate=96000, ticks=1024, preroll=1, lookahead=80,
                              relative=bound)
         # One AU is a complete programme. The drain alone delivers it.
         units = [mix_au((self.cores[0], parts[0]), (None, Direct(61)), rates=(48000, 96000))]
         expected = [tuple(x + y for x, y in zip(a, b))
                     for a, b in zip(core[:512], resample(lossless[:1024], 96000, 48000))]
-        self.compare(units, expected, resampled=True, relative=bound)
+        self.compare(units, expected, lookahead=40, relative=bound)
 
-        # Other ratios and changing rates stay unsupported.
-        ma = hd(self.root / 'ma-192000.dts').samples[:3]
-        units = [mix_au(pair, (None, Direct(61)), rates=(48000, 192000))
-                 for pair in zip(self.cores, xll_parts(ma, buffered=False))]
-        self.decode(units, '--presentation', '0', reject=True)
-        # The same voice cannot change rate between AUs.
+    def stereo_reference(self, units, mode, rate, samples):
+        info, data = self.decode(units, mode=mode)
+        self.assertEqual((info['sample_rate'], info['frames'], info['channels']), (rate, samples * len(units), 2))
+        pcm = frames(data)
+        self.assertTrue(all(any(plane) for plane in zip(*pcm)))
+        return pcm
+
+    def check_rate_pairs(self, clock, duration, parts, pcm, pairs, counts):
+        # One AU is delivered by finish() alone. The longer programme also
+        # needs lookahead at each internal boundary and history after preroll.
+        radius = 72 if clock == 44100 else 40
+        converted, leads = {}, {}
+        for rate, other in pairs:
+            ticks = duration * rate // clock
+            leads[rate, other] = radius * max(1, rate // other)
+            # 11.025 kHz has a Core SFREQ code only. The preceding Core
+            # provides ID 0, so only ID 1 has an ExSS descriptor.
+            external = rate == 11025
+            for count in counts:
+                with self.subTest(primary=rate, extra=other, aus=count):
+                    units = [(main if external else b'') +
+                             mix_au((main, aux), (None, Direct(61)), clock=clock, ticks=duration,
+                                    rates=(rate, other), order=(1,) if external else None)
+                             for main, aux in zip(parts[rate][:count], parts[other])]
+                    extra = resample(pcm[other][:count * duration * other // clock], other, rate)
+                    expected = [(l + a, r + b) for (l, r), (a, b) in zip(pcm[rate], extra)]
+                    if count == len(parts[other]):
+                        converted[rate, other] = extra
+                    self.compare(units, expected, rate=rate, ticks=ticks,
+                                 lookahead=leads[rate, other], relative=1e-6)
+        return converted, leads
+
+    def core_ma_sources(self, clock, duration):
+        # Each MA asset has an XLL residual in AU 1. A 256-sample Core
+        # at 1/4 rate needs 1024 ticks, twice the ordinary AU duration.
+        suffix = '-ticks-1024' if duration == 1024 else ''
+        sources = {hz: hd(self.root / f'ma-{hz}{suffix}.dts').samples for hz in (2 * clock, 4 * clock)}
+        sources[clock] = tuple(split(au)[0] for au in sources[2 * clock])
+        half = tuple(low_rate_core(c, clock // 2) for c in self.cores)
+        if duration == 1024:
+            half = tuple(joined_core((a, b)) for a, b in zip(half, half[1:] + half[:1]))
+            sources[clock // 4] = tuple(low_rate_core(c, clock // 4) for c in self.cores)
+        sources[clock // 2] = half
+        parts, pcm = {}, {}
+        for hz, units in sources.items():
+            parts[hz] = units if hz <= clock else xll_parts(units, buffered=False)
+            mode = 'core' if hz <= clock else 'xll-core'
+            pcm[hz] = self.stereo_reference(units, mode, hz, duration * hz // clock)
+        return parts, pcm
+
+    def test_resampled_families(self):
+        for clock in (32000, 44100, 48000):
+            with self.subTest(clock=clock):
+                self.check_resampled_family(clock)
+
+    def check_resampled_family(self, clock):
+        parts, pcm = self.core_ma_sources(clock, 512)
+        converted, leads = self.check_rate_pairs(clock, 512, parts, pcm, permutations(parts, 2), (1, 3))
+
+        # With a 2x or 4x primary the two converters need different
+        # lookahead. Swap their logical IDs and rotate the descriptor order.
+        # The last stage swaps L/R and changes its Rev2 curve on the drain.
+        controls = (None, Matrix(61, IDENTITY), Matrix(61, ((0, 61), (61, 0)), mode=1, limit=7))
+        orders = ((0, 1, 2), (2, 0, 1), (1, 2, 0))
+        for rate, first, last in permutations((clock, 2 * clock, 4 * clock)):
+            rates = (rate, first, last)
+            with self.subTest(rates=rates):
+                ticks = 512 * rate // clock
+                ahead = max(leads[rate, first], leads[rate, last])
+                units = [mix_au(triple, controls, clock=clock, rates=rates, masks=(7,), order=orders[i],
+                                rev2=(None, None, (127, 139) if i == 2 else (103, 127)))
+                         for i, triple in enumerate(zip(*(parts[hz] for hz in rates)))]
+                expected = []
+                voices = pcm[rate], converted[rate, first], converted[rate, last]
+                for n, (a, b, c) in enumerate(zip(*voices)):
+                    db = (-6, 0, -6, 0, 0, 3)[2 * n // ticks]
+                    expected.append(tuple(x + y + z * drc_gain(db) for x, y, z in zip(a, b, reversed(c))))
+                for skip in (0, 2):
+                    report = self.compare(units, expected[skip * ticks:], rate=rate, ticks=ticks,
+                                          mask=7, preroll=skip, lookahead=ahead, relative=1e-6)
+                    self.check_drc(report, 4, rev2=4)
+                    self.check_xll(report, 7 ^ (1 << rates.index(clock)))
+
+    def test_resampled_quarter_rate(self):
+        # All 1/4-rate pairs through 16:1. The external 11.025 kHz Core
+        # is always the lowest logical asset and fixes the output rate.
+        for clock in (32000, 44100, 48000):
+            with self.subTest(clock=clock):
+                parts, pcm = self.core_ma_sources(clock, 1024)
+                pairs = (pair for pair in permutations(parts, 2) if clock // 4 in pair and pair[1] != 11025)
+                self.check_rate_pairs(clock, 1024, parts, pcm, pairs, (3,))
+
+    def test_resampled_express(self):
+        if not (self.root / 'express.dts').exists():
+            self.skipTest('requires native LBR tables')
+        # Each Express frame spans 4096 ticks, even at 1/2 and 1/4 rate.
+        for rates in ((8000, 16000, 32000), (22050, 44100), (12000, 24000, 48000)):
+            clock = rates[-1]
+            parts, pcm = {}, {}
+            for hz in rates:
+                unit = wrap(tonal(2), groups=2, sample_code=RATE_FIELDS[hz][0])
+                parts[hz] = (lbr(unit),) * 2
+                pcm[hz] = self.stereo_reference((unit,) * 2, 'express', hz, 4096 * hz // clock)
+            self.check_rate_pairs(clock, 4096, parts, pcm, permutations(rates, 2), (2,))
+            if clock == 48000:
+                # A 4096-tick MA spans the same interval as a complete LBR frame.
+                ma = hd(self.root / 'ma-ticks-4096.dts').samples[:2]
+                parts[clock] = xll_parts(ma, buffered=False)
+                pcm[clock] = self.stereo_reference(ma, 'xll-core', clock, 4096)
+                self.check_rate_pairs(clock, 4096, parts, pcm, ((48000, 12000), (24000, 48000)), (2,))
+
+    def test_resampled_invalid_clocks(self):
+        # A valid conversion may not change the same voice's clock between AUs.
+        high = xll_parts(self.high_units(), kind=17, buffered=False)
         stereo = xll_parts([(self.root / 'xll-stereo.dts').read_bytes()], kind=17, buffered=False)
-        changed = [mix_au((self.cores[0], parts[0]), (None, Direct(61)), rates=(48000, 96000)),
+        changed = [mix_au((self.cores[0], high[0]), (None, Direct(61)), rates=(48000, 96000)),
                    mix_au((self.cores[1], stereo[0]), (None, Direct(61)))]
         self.decode(changed, '--presentation', '0', reject=True)
 
-    def test_resampled_44100_family(self):
-        # Construction 19 carries just the Core. Construction 21 carries
-        # its own 44.1 kHz reference and the 88.2 kHz XLL, including a
-        # residual on AU 1. Decode the unsplit originals independently.
+        # Both are valid, decodable Core frames. The first lasts twice
+        # the ExSS interval, the second uses a different clock family.
         ma = hd(self.root / 'ma-88200.dts').samples
         cores = tuple(split(au)[0] for au in ma)
         high = xll_parts(ma, buffered=False)
-        low_info, low_data = self.decode(cores, mode='core')
-        high_info, high_data = self.decode(ma, mode='xll-core')
-        for info, data, rate, ticks in ((low_info, low_data, 44100, 512), (high_info, high_data, 88200, 1024)):
-            self.assertEqual((info['sample_rate'], info['frames']), (rate, ticks * len(ma)))
-            self.assertTrue(all(any(plane) for plane in zip(*frames(data))))
-        for rate, other, first, second, main, extra, ticks in (
-                (44100, 88200, cores, high, frames(low_data), frames(high_data), 512),
-                (88200, 44100, high, cores, frames(high_data), frames(low_data), 1024)):
-            # A one-AU programme is delivered only by finish(). A longer
-            # programme needs the next AU at every internal FIR boundary.
-            for count in (1, len(ma)):
-                with self.subTest(primary=rate, aus=count):
-                    units = [mix_au(pair, (None, Direct(61)), clock=44100, rates=(rate, other))
-                             for pair in zip(first[:count], second)]
-                    converted = resample(extra[:count * 512 * other // 44100], other, rate)
-                    expected = [(l + a, r + b) for (l, r), (a, b) in zip(main, converted)]
-                    self.compare(units, expected, rate=rate, ticks=ticks, resampled=True, relative=1e-6)
-
-        # Both are valid, decodable Core frames. The first lasts twice
-        # the ExSS interval, the second uses a different clock family.
         for core, rate in ((joined_core(cores[:2]), 44100), (self.cores[0], 48000)):
             unit = mix_au((high[0], core), (None, Direct(61)), clock=44100, rates=(88200, rate))
             self.decode([unit], '--presentation', '0', reject=True)
 
     def test_resampled_core_groups(self):
-        for clock in (44100, 48000):
+        for clock in (32000, 44100, 48000):
             with self.subTest(clock=clock):
                 self.check_resampled_core_groups(clock)
 
@@ -819,6 +911,7 @@ class MixedAudio(unittest.TestCase):
         for primary, extra, main, aux, rate, other in (
                 (first, second, a, b, clock, 2 * clock), (second, first, b, a, 2 * clock, clock)):
             ticks = 512 * rate // clock
+            ahead = (72 if clock == 44100 else 40) * (rate // clock)
             units = [mix_au(pair, (None, Direct(0 if i % 2 else 61)), rates=(rate, other), clock=clock,
                             order=(i % 2, 1 - i % 2), drc=(103 if i == 0 else None, 139 if i == 14 else None))
                      for i, pair in enumerate(zip(primary, extra))]
@@ -831,7 +924,7 @@ class MixedAudio(unittest.TestCase):
             for skip, groups in ((0, 4), (1, 4), (2, 3), (6, 2), (7, 1), (14, 1)):
                 with self.subTest(primary=rate, preroll=skip):
                     report = self.compare(units, expected[skip * ticks:], preroll=skip, rate=rate, ticks=ticks,
-                                          resampled=True, relative=1e-6)
+                                          lookahead=ahead, relative=1e-6)
                     self.check_drc(report, 2 if skip else 3)
                     self.check_xll(report, 2 if rate == clock else 1)
                     if skip < 14:
@@ -862,7 +955,7 @@ class MixedAudio(unittest.TestCase):
         expected = [tuple(x + y for x, y in zip(a, b)) for a, b in zip(extra, up)]
         for skip in (0, 1):
             report = self.compare(units, expected[skip * 1024:], preroll=skip, rate=96000, ticks=1024,
-                                  resampled=True, relative=1e-6)
+                                  lookahead=80, relative=1e-6)
             self.check_xll(report, 3, core=0 if skip else 2, counts=(1 - skip, 0, 0))
 
     def test_express(self):
@@ -871,11 +964,6 @@ class MixedAudio(unittest.TestCase):
             self.skipTest('requires native LBR tables')
         primary = path.read_bytes()[:4096]
         alternate = wrap(tonal(2), groups=2)
-
-        # Table 7-7 coding mode 2. Each input has a 36-byte outer header.
-        def lbr(unit):
-            payload = unit[36:]
-            return bits((2, 0), (2, 2), (14, len(payload) - 1), (1, 1), (2, 0)), payload
 
         units = [mix_au((lbr(primary), lbr(alternate)), (None, Direct(49)), order=(i % 2, 1 - i % 2),
                         channels=(6, 2), layouts=(15,), ticks=4096) for i in range(3)]

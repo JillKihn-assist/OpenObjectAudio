@@ -194,7 +194,11 @@ protected:
                     else if (express && input.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) minor = 24;
                     constexpr std::array rates{8000u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u,
                                                64000u, 88200u, 96000u, 128000u, 176400u, 192000u};
-                    if ((express && rate_ > 48000) || std::ranges::find(rates, rate_) == rates.end())
+                    // An external Core can set the primary clock to 11.025 kHz,
+                    // which has no ExSS asset sample-rate code.
+                    const bool external_core = mix && rate_ == 11025;
+                    if ((express && rate_ > 48000) ||
+                        (!external_core && std::ranges::find(rates, rate_) == rates.end()))
                         throw std::invalid_argument(express ? "invalid DTS Express sample rate" :
                                                     mix ? "invalid DTS-HD mix sample rate" : "invalid DTS XLL sample rate");
                 } else {

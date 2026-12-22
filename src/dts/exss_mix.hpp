@@ -17,8 +17,8 @@ struct MixXllReport {
 // One worker per presentation. Each active asset has its own prediction,
 // synthesis and coefficient history, keyed by ID rather than wire order.
 //
-// With resample set, a supplementary voice can run at twice or half the
-// primary rate within the 44.1/88.2 or 48/96 kHz family. Output then
+// With resample set, voices can use different PCM rates in the same
+// 32, 44.1 or 48 kHz clock family. A converted mix
 // waits for the next complete Core group
 // (one AU for unsplit audio). finish() drains the last complete group.
 class ExssMixDecoder {

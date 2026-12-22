@@ -549,9 +549,12 @@ class DtsReader:
     substreams, select the highest directory's presentation. Asset masks
     use bit 8 * substream + local ID.
     ABI 1.49 accepts exss_mix_resample=True for native_exss_mix_v1 with
-    48/96 kHz assets. ABI 1.50 also accepts 44.1/88.2 kHz. The lowest
-    active ID sets the output rate. Lookahead is 40/80 output samples
-    for the first pair and 72/144 for the second.
+    48/96 kHz assets. ABI 1.50 also accepts 44.1/88.2 kHz. ABI 1.94
+    accepts all combinations within a single family (kHz):
+    8/16/32/64/128, 22.05/44.1/88.2/176.4 or 12/24/48/96/192.
+    An external primary Core also permits 11.025 kHz output.
+    The lowest active ID sets the output rate. The reader reports the
+    longest filter lookahead across converted voices in output samples.
     Each frame waits for the next complete group. Drain the last frame
     with finish() or decode(). The filter lookahead in DtsInfo is already
     accounted for in the delivered timeline.

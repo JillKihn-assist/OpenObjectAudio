@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 from struct import pack
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -13,20 +14,58 @@ from dts_exss_chain import substream
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
-from fixtures.dts_embedded import alignment_parts, omit_static
+from fixtures.dts_embedded import CLOCKS, alignment_parts, low_rate_core, omit_static, reference_clock, split
 from fixtures.dts_mix import Direct, mix_au, stereo_mix, xll_parts
 
 
 MIX = ('--dts-native-mix', '--presentation', '0')
 START = '--dts-start-at-xll'
+THREE_CLOCK_ORDERS = ((1, 4, 2), (2, 1, 4), (4, 1, 2))
+
+
+def mix_timing(rate, *, ticks=512, lowest=None):
+    """Express the AU duration and the slowest voice's FIR support in output samples."""
+    clock = reference_clock(rate)
+    factor = rate // (lowest or clock)
+    return ticks * rate // clock, (72 if clock == 44100 else 40) * factor
+
+
+def quarter_rate_mix(root, rates):
+    """Quarter-rate Core and 4x MA over the same 1024 reference ticks."""
+    low, high = sorted(rates)
+    cores = tuple(low_rate_core(c, low) for c in hd(root / 'core-varying.dts').samples)
+    ma = xll_parts(hd(root / f'ma-{high}-ticks-1024.dts').samples, buffered=False)
+    voices = {low: cores, high: ma}
+    # ddts can describe the 4096-sample MA as its first physical asset.
+    order = (rates.index(high), rates.index(low))
+    return tuple(mix_au(pair, (None, Direct(61 if i == 0 else 49)), masks=(3,), rates=rates,
+                        clock=reference_clock(low), ticks=1024, order=order)
+                 for i, pair in enumerate(zip(*(voices[rate] for rate in rates))))
+
+
+def three_clock_mix(root, clock, factors, *, repeat=1, period=1, buffered=False):
+    """Core, 2x MA and 4x MA. The 4x voice can span multiple AUs or arrive early."""
+    mid, high = (hd(root / f'ma-{clock * n}.dts', repeat=repeat).samples for n in (2, 4))
+    voices = {1: tuple(split(au)[0] for au in mid), 2: xll_parts(mid, buffered=False),
+              4: alignment_parts(high, period, rate=4 * clock, buffered=buffered, mix=True)}
+    rates = tuple(clock * n for n in factors)
+    units = []
+    for i, parts in enumerate(zip(*(voices[n] for n in factors))):
+        # The first physical descriptor in AU 0 is the Core for ddts.
+        # Rotate every AU while logical ID 0 keeps the output clock.
+        order = tuple((factors.index(1) + i + j) % 3 for j in range(3))
+        controls = (None, Direct((61, 49, 55)[i % 3], secondary=False), Direct(55 if i % 2 else 61))
+        units.append(mix_au(parts, controls, clock=clock, rates=rates, order=order, masks=(7,)))
+    return tuple(units)
 
 
 def mp4(units, edits, *, first_rate=48000, fragmented=False):
     # The first physical asset is either the Core or the standalone XLL.
-    flags = (19 << 25 if first_rate == 48000 else 1 << 30 | 17 << 25) | 31 << 18
+    clock = reference_clock(first_rate)
+    flags = (19 << 25 if first_rate == clock else 1 << 30 | 17 << 25) | 31 << 18
     ddts = pack('>IIIBIHB', first_rate, 0, 0, 24, flags, 2, 0x80)
-    track = Track(units, 512, first_rate, ddts, 48000, edits, fourcc=b'dtsh')
-    data, offsets = movie(pcm_track(), track, movie_clock=48000, fragmented=fragmented, fragment_size=1)
+    track = Track(units, 512, first_rate, ddts, clock, edits, fourcc=b'dtsh')
+    data, offsets = movie(pcm_track(), track, movie_clock=clock, fragmented=fragmented, fragment_size=1)
     return data, offsets[1]
 
 
@@ -72,13 +111,14 @@ class HostMix(unittest.TestCase):
         self.assertEqual(report[-1]['exported_samples'], len(expected) // 8)
         return report
 
-    def inspect(self, path, units, rate, *options, skip=0, groups=None, offsets=None, resampled=True):
+    def inspect(self, path, units, rate, *options, skip=0, groups=None, offsets=None, resampled=True,
+                ticks=512, lowest=None):
         header, *frames, end = self.invoke('inspect', path, *MIX, *options)
-        count = 512 * rate // 48000
+        count, ahead = mix_timing(rate, ticks=ticks, lowest=lowest)
         if skip:
             self.assertEqual((header['xll_preroll_aus'], header['xll_preroll_samples']), (skip, skip * count))
         self.assertEqual(header['sample_rate'], rate)
-        lookahead = rate // 1200 if resampled else 0
+        lookahead = ahead if resampled else 0
         self.assertEqual(header['exss_mix_lookahead_samples'], lookahead)
         if offsets is None:
             offsets = [sum(map(len, units[:i])) for i in range(len(units))]
@@ -143,6 +183,95 @@ class HostMix(unittest.TestCase):
                     self.assertEqual([(f['packet'], f['packet_position'], f['packet_pts']) for f in frames],
                                      [(i, p, i * 512) for i, p in enumerate(offsets)])
                     self.render(src, expected)
+
+    def test_three_clock_movie(self):
+        # The first supplemental voice needs twice the output lookahead of the last one.
+        # Both edits cross an AU boundary and the second includes the very last sample.
+        src = self.root / 'three.mp4'
+        edits = ((41, 507), (904, 632))
+        for clock in CLOCKS:
+            rate = 4 * clock
+            with self.subTest(rate=rate):
+                units = three_clock_mix(self.root, clock, (4, 1, 2))
+                data, offsets = mp4(units, edits, first_rate=clock, fragmented=True)
+                src.write_bytes(data)
+                programme, = self.invoke('tracks', src)[1]['dts_presentations']
+                self.assertTrue(programme['codec_supported'], programme)
+                ticks, ahead = mix_timing(rate)
+                self.assertEqual((programme['sample_rate'], programme['exss_mix_lookahead_samples']),
+                                 (rate, ahead))
+                frames = self.inspect(src, units, rate, offsets=offsets)
+                for i, frame in enumerate(frames):
+                    self.assertEqual((frame['packet_pts'], frame['exss_asset'], frame['exss_asset_mask']),
+                                     (512 * i, 0, 7))
+                    self.assertEqual(frame['exss_xll']['asset_mask'], 5)
+                pcm = self.reference(units)
+                self.assertEqual(len(pcm), len(units) * ticks * 8)
+                self.render(src, b''.join(clip(pcm, a * 4, (a + n) * 4, 2) for a, n in edits))
+
+    def test_quarter_rate_movie_edits(self):
+        src = self.root / 'quarter.mp4'
+        # Construction 21, 4096 samples per MA frame. The 48 kHz media
+        # and movie clocks put both cuts between 12 kHz sample instants.
+        ddts = pack('>IIIBIHB', 192000, 0, 0, 24, 3 << 30 | 21 << 25 | 31 << 18, 2, 0x80)
+        edits = ((13, 1105), (1535, 1537))
+        for rates, spans in (((12000, 192000), ((4, 280), (384, 768))),
+                             ((192000, 12000), ((52, 4472), (6140, 12288)))):
+            with self.subTest(rate=rates[0]):
+                units = quarter_rate_mix(self.root, rates)
+                track = Track(units, 1024, 192000, ddts, 48000, edits, fourcc=b'dtsh')
+                data, offsets = movie(track, movie_clock=48000, fragmented=True, fragment_size=1)
+                src.write_bytes(data)
+                frames = self.inspect(src, units, rates[0], ticks=1024, lowest=12000, offsets=offsets[0])
+                self.assertEqual([f['packet_pts'] for f in frames], [0, 1024, 2048])
+                pcm = self.reference(units)
+                self.render(src, b''.join(clip(pcm, a, b, 2) for a, b in spans))
+
+    def snapshot_group(self, frame, units, i, rate):
+        ticks, ahead = mix_timing(rate)
+        with frame:
+            info, meta = frame.info(), frame.dts_info()
+            self.assertEqual((info.epoch, info.sequence, info.access_unit, info.source_byte_offset),
+                             (37, i // 2, i, 123 + sum(map(len, units[:i]))))
+            self.assertEqual((info.sample_rate, info.start_sample, info.sample_count),
+                             (rate, i * ticks - 57, 2 * ticks))
+            self.assertEqual((meta.exss_asset_mask, meta.exss_core_aus, meta.access_unit_bytes,
+                              meta.exss_mix_lookahead_samples), (7, 2, sum(map(len, units[i:i + 2])), ahead))
+            return b''.join(pack('<ff', *pair) for pair in zip(*frame.copy().planes))
+
+    def test_three_clock_snapshot(self):
+        if not args.library:
+            self.skipTest('requires Python host')
+        library = ooa.Library(args.library)
+        options = dict(presentation='native_exss_mix_v1', exss_presentation=0, exss_mix_resample=True,
+                       input_mode='access_unit', source_byte_offset=123, start_sample=-57)
+        for clock in CLOCKS:
+            for factors in THREE_CLOCK_ORDERS:
+                rate = clock * factors[0]
+                with self.subTest(rate=rate), library.dts_reader(**options) as reader:
+                    units = three_clock_mix(self.root, clock, factors, repeat=2, period=2)
+                    # Keep a complete group waiting for lookahead and one fragment of
+                    # the next group. Switch the original to an unfiltered stereo mix.
+                    for unit in units[:3]:
+                        self.assertEqual(reader.push(unit), (len(unit), None))
+                    with reader.clone(37) as branch:
+                        reader.reset()
+                        packet = stereo_mix(self.low)[0]
+                        used, frame = reader.push(packet)
+                        with frame:
+                            self.assertEqual((used, frame.dts_info().exss_mix_lookahead_samples), (len(packet), 0))
+                        pcm = bytearray()
+                        for end, unit in enumerate(units[3:], 4):
+                            used, frame = branch.push(unit)
+                            self.assertEqual(used, len(unit))
+                            if end % 2:
+                                self.assertIsNone(frame)
+                            else:
+                                pcm.extend(self.snapshot_group(frame, units, end - 4, rate))
+                        pcm.extend(self.snapshot_group(branch.finish(), units, len(units) - 2, rate))
+                        self.assertIs(branch.finish(), ooa.END)
+                    flat = three_clock_mix(self.root, clock, factors, repeat=2)
+                    self.assertTrue(pcm == self.reference(flat), 'snapshot differs from the continuous mix')
 
     def test_delayed_group_diagnostic(self):
         # AU 0 is held. The invalid scale in AU 2 is evaluated only
@@ -257,5 +386,12 @@ if __name__ == '__main__':
     parser.add_argument('streams', type=Path)
     parser.add_argument('fixture', type=Path)
     parser.add_argument('--cli', type=Path, required=True)
+    parser.add_argument('--library', type=Path)
+    parser.add_argument('--python-dir', type=Path)
     args, tests = parser.parse_known_args()
+    if args.library:
+        from python_wrapper_tests import preload_sanitizer
+        preload_sanitizer(str(args.library))
+        sys.path.insert(0, str(args.python_dir))
+        import ooa
     unittest.main(argv=[__file__, *tests])

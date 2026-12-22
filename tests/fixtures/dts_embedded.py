@@ -4,6 +4,23 @@ from binascii import crc_hqx
 from struct import pack
 
 
+# Asset sample-rate code and reference-clock code for each fixture family.
+CLOCKS = (32000, 44100, 48000)
+RATE_FIELDS = {
+    8000: (0, 0), 16000: (1, 0), 32000: (2, 0), 64000: (3, 0), 128000: (4, 0),
+    22050: (5, 1), 44100: (6, 1), 88200: (7, 1), 176400: (8, 1),
+    12000: (10, 2), 24000: (11, 2), 48000: (12, 2), 96000: (13, 2), 192000: (14, 2),
+}
+
+
+def reference_clock(rate):
+    # 11.025 kHz is signalled by a separate Core and has no Table 7-9 code.
+    if rate == 11025:
+        return 44100
+    _, clock_code = RATE_FIELDS[rate]
+    return CLOCKS[clock_code]
+
+
 def bits(*fields):
     return ''.join(f'{value:0{width}b}' for width, value in fields)
 
@@ -16,7 +33,7 @@ def asset(core, *, kind=19, channels=2, rate=48000, extra=b'', static=True,
         body = bytes.fromhex('02b09261') + core[4:]
     descriptor = ''
     if static:
-        code = {24000: 11, 32000: 2, 44100: 6, 48000: 12, 96000: 13, 192000: 14}[rate]
+        code, _ = RATE_FIELDS[rate]
         groups = {1: 1, 2: 2, 4: 6, 5: 7, 6: 0xf, 8: 0x84b}[channels]
         descriptor += bits((3, 0), (5, 23), (4, code), (8, channels - 1), (1, 1))
         descriptor += '0' * ((channels > 2) + (channels > 6))
@@ -76,7 +93,7 @@ def packet(cores, *, order=None, links=None, kind=19, channels=2, rate=48000,
     assets = [asset(core, kind=kind, channels=channels, rate=rate, extra=extra, static=static,
                     delay=delay, offset=offset, sync=sync, declared=declared) for core in cores]
     return multiplex(assets, order=order, masks=[1 << i for i in range(len(links))], links=links,
-                     clock={32000: 0, 44100: 1}.get(rate, 2), static=static)
+                     clock=RATE_FIELDS[rate][1], static=static)
 
 
 def core_parts(core, distance, *, cuts=None, inherit=False, channels=2, rate=48000, speaker_mask=True):
@@ -94,7 +111,7 @@ def split_core(core, distance, *, cuts=None, inherit=False, channels=2, rate=480
     """One physical ExSS 0 AU per fragment. Only the first carries the Core sync."""
     parts = core_parts(core, distance, cuts=cuts, inherit=inherit, channels=channels, rate=rate,
                        speaker_mask=speaker_mask)
-    clock = {32000: 0, 44100: 1}.get(rate, 2)
+    clock = RATE_FIELDS[rate][1]
     return tuple(multiplex([part], order=(0,), masks=(1,), links=(0,), clock=clock,
                            static=not inherit or not i, ticks=ticks) for i, part in enumerate(parts))
 
@@ -128,8 +145,17 @@ def embedded(units, kind, channels, rate=48000, buffered=False):
                  for i, (core, data, offset) in enumerate(layers(units, buffered)))
 
 
-def joined_core(cores):
-    """Repack 512-sample dts_fixture::core subframes into a single coded frame."""
+def low_rate_core(core, rate):
+    """Keep one 256-sample stereo subframe, spanning 1024 ticks at quarter rate or 512 at half rate."""
+    # Table 5-5 uses different SFREQ codes from the ExSS asset descriptor.
+    code = {8000: 1, 16000: 2, 11025: 6, 22050: 7, 12000: 11, 24000: 12}[rate]
+    short = bytearray(joined_core((core,), subframes=1))
+    short[8] = (short[8] & 0xc3) | code << 2
+    return bytes(short)
+
+
+def joined_core(cores, *, subframes=None):
+    """Repack whole dts_fixture::core subframes into a single coded frame."""
     # Each subframe carries one group, optionally including RANGE and LFE.
     # Keep the original sample words, subframe markers and channel side data.
     assert len(cores) in (1, 2, 4, 8)
@@ -138,13 +164,17 @@ def joined_core(cores):
     channels = 1 + int(header[108:111], 2)
     start = 111 + 45 * channels
     assert all(c[:start] == header[:start] for c in coded)
-    count = 2 * len(coded)
+    available = 1 + int(header[104:108], 2)
+    if subframes is None:
+        subframes = available
+    count = subframes * len(coded)
+    assert count <= 16  # Four-bit SUBFS in the Core audio coding header.
     lff = int(header[85:87], 2)
     group_bits = 21 + 83 * channels + 8 * int(header[76]) + (8 + 16 * lff if lff else 0)
-    size = sum(map(len, cores))
+    size = sum(map(len, cores)) * subframes // available
     text = (header[:39] + bits((7, count * 8 - 1), (14, size - 1)) + header[60:104] +
             bits((4, count - 1)) + header[108:start])
-    text += ''.join(c[start:start + 2 * group_bits] for c in coded)
+    text += ''.join(c[start:start + subframes * group_bits] for c in coded)
     return int(text.ljust(8 * size, '0'), 2).to_bytes(size, 'big')
 
 

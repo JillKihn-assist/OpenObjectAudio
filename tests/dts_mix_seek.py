@@ -12,10 +12,11 @@ import unittest
 from cli_tests import matroska_tracks, wav_payload
 from dts_express_container import mkv_entry, movie
 from dts_hd_mp4_cli import hd
+from dts_mix_host_cli import THREE_CLOCK_ORDERS, mix_timing, quarter_rate_mix, three_clock_mix
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
-from fixtures.dts_embedded import alignment_parts, split
-from fixtures.dts_mix import Direct, mix_au
+from fixtures.dts_embedded import CLOCKS, alignment_parts, low_rate_core, split
+from fixtures.dts_mix import Direct, mix_au, xll_parts
 
 
 # The first physical asset is a stereo Core in ExSS (construction 19).
@@ -57,7 +58,8 @@ class MixSeek(unittest.TestCase):
         self.assertEqual(len(pcm), report[-1]['exported_samples'] * 8)
         return pcm, report
 
-    def compare(self, source, rate, decoded, boundary, *, options=(), target='2.0', expected=None, budget=32):
+    def compare(self, source, rate, decoded, boundary, *, options=(), target='2.0', expected=None, budget=32,
+                lowest=None):
         pcm, sequential = self.render(source, rate, target, options)
         length = len(pcm) // 8
         if expected is None:
@@ -72,8 +74,7 @@ class MixSeek(unittest.TestCase):
         actual, report = self.render(source, rate, target, (*options, '--ranges', self.schedule,
                                                            '--interval', '256', '--max-checkpoints', str(budget)))
         self.assertEqual((report[0]['decoded_samples'], report[0]['edited_samples']), (decoded, length))
-        ahead = {44100: 72, 88200: 144, 48000: 40, 96000: 80}
-        self.assertEqual(report[0]['exss_mix_lookahead_samples'], ahead[rate])
+        self.assertEqual(report[0]['exss_mix_lookahead_samples'], mix_timing(rate, lowest=lowest)[1])
         self.assertLessEqual(report[-1]['checkpoints'], budget)
         for output in (sequential, report):
             segment, = (row for row in output if row['type'] == 'segment')
@@ -114,6 +115,59 @@ class MixSeek(unittest.TestCase):
                 mkv.write_bytes(matroska_tracks([entry], [(1, 0, units, 0, 'ebml', None)]))
                 first = 1 if rate == 88200 else 0
                 self.compare(mkv, rate, count, ticks * 4 - first, expected=clip(full, first, count, 2))
+
+    def test_three_clock_checkpoints(self):
+        # The 4x XLL voice primes for one AU within a four-AU Core group.
+        # Replay crosses the resulting three-AU boundary. The Matroska
+        # Block cuts 10 ms from the group released by finish().
+        options = ('--dts-start-at-xll',)
+        mkv = self.root / 'three.mkv'
+        for clock in CLOCKS:
+            for factors in THREE_CLOCK_ORDERS:
+                rate = clock * factors[0]
+                ticks = 512 * factors[0]
+                with self.subTest(rate=rate):
+                    units = three_clock_mix(self.root, clock, factors, repeat=4, period=4, buffered=True)
+                    decoded = (len(units) - 1) * ticks
+                    self.raw.write_bytes(b''.join(units))
+                    full, last = self.compare(self.raw, rate, decoded, 3 * ticks, options=options)
+                    self.assertGreaterEqual(last['checkpoint_frame'], 3 * ticks)
+                    self.assertLess(last['bytes_read'], sum(map(len, units[1:])))
+                    lace = (units[0] + units[1], *units[2:])
+                    mkv.write_bytes(matroska_tracks([mkv_entry(2, clock)], [(1, 0, lace, 10_000_000, 'ebml', None)]))
+                    self.compare(mkv, rate, decoded, 3 * ticks, options=options,
+                                 expected=clip(full, 0, decoded - rate // 100, 2))
+
+    def test_quarter_rate_lace(self):
+        mkv = self.root / 'quarter.mkv'
+        # Declare the other asset's rate. CodecDelay removes one 8 kHz
+        # sample or sixteen 128 kHz samples. The last lace loses 3 ms.
+        for rate, track, ticks, first in ((8000, 128000, 256, 1), (128000, 8000, 4096, 16)):
+            with self.subTest(rate=rate):
+                units = quarter_rate_mix(self.root, (rate, track))
+                decoded = ticks * len(units)
+                self.raw.write_bytes(b''.join(units))
+                full, last = self.compare(self.raw, rate, decoded, ticks, lowest=8000)
+                self.assertGreaterEqual(last['checkpoint_frame'], ticks)
+                entry = mkv_entry(2, track, codec_delay_ns=125000)
+                mkv.write_bytes(matroska_tracks([entry], [(1, 0, units, 3_000_000, 'ebml', 96)]))
+                self.compare(mkv, rate, decoded, ticks - first, lowest=8000,
+                             expected=clip(full, first, decoded - 3 * rate // 1000, 2))
+
+    def test_external_quarter_rate_core(self):
+        # Only asset 1 has an ExSS descriptor. The separate Core supplies
+        # the 11.025 kHz output clock and spans 1024 ticks at 44.1 kHz.
+        # Each MA adds 4096 samples. Restore a checkpoint after the
+        # 16:1 filter has discarded its first block of input history.
+        extra = hd(self.root / 'ma-176400-ticks-1024.dts', repeat=2).samples
+        cores = (low_rate_core(c, 11025) for c in self.low)
+        units = tuple(core + mix_au((core, aux), (None, Direct(55 if i % 2 else 61)),
+                                    order=(1,), masks=(3,), rates=(11025, 176400), clock=44100, ticks=1024)
+                      for i, (core, aux) in enumerate(zip(cores, xll_parts(extra, buffered=False))))
+        self.raw.write_bytes(b''.join(units))
+        _, last = self.compare(self.raw, 11025, 256 * len(units), 768, lowest=11025)
+        self.assertGreaterEqual(last['checkpoint_frame'], 512)
+        self.assertLess(last['bytes_read'], self.raw.stat().st_size)
 
     def test_split_core_and_preroll(self):
         # The first physical AU primes XLL inside a split Core. The
@@ -167,6 +221,16 @@ class MixSeek(unittest.TestCase):
             self.skipTest('requires scene binaural rendering')
         self.raw.write_bytes(self.units(48000, 1)[0])
         self.compare(self.raw, 48000, 512, 256, target='binaural')
+        # Centre the render clock between two converted voices. FIR support
+        # is compensated in the mixer, independently of the renderer tail.
+        high = hd(self.root / 'ma-192000-ticks-1024.dts', repeat=2).samples
+        main = (split(au)[0] for au in high)
+        low = (low_rate_core(c, 12000) for c in self.low)
+        triple = tuple(mix_au(voices, (None, Direct(61, secondary=False), Direct(55)),
+                              masks=(7,), rates=(48000, 12000, 192000), ticks=1024)
+                       for voices in zip(main, low, xll_parts(high, buffered=False)))
+        self.raw.write_bytes(b''.join(triple))
+        self.compare(self.raw, 48000, len(triple) * 1024, 1024, target='binaural', lowest=12000)
         # The final one-AU group releases an eight-AU frame. The last
         # 159 audible frames come from the renderer drain after the trim.
         units = tuple(au for period in (2, 4, 8, 1) for au in self.units(48000, period, period))

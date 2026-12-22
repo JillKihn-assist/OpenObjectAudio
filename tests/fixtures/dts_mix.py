@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from struct import pack
 from typing import Union
 
-from .dts_embedded import asset, bits, layers, split
+from .dts_embedded import CLOCKS, RATE_FIELDS, asset, bits, layers, reference_clock, split
 
 
 @dataclass(frozen=True)
@@ -36,8 +36,7 @@ def scales(control, outputs):
 def descriptor(index, channels, navigation, control, outputs, mapped, rate, drc, rev2, version):
     # 24-bit with no embedded downmix.
     groups = {1: 1, 2: 2, 6: 15, 8: 0x84b}[channels]
-    code = {32000: 2, 64000: 3, 128000: 4, 44100: 6, 88200: 7, 176400: 8,
-            48000: 12, 96000: 13, 192000: 14}[rate]
+    code, _ = RATE_FIELDS[rate]
     body = bits((3, index), (3, 0), (5, 23), (4, code), (8, channels - 1), (1, mapped))
     if mapped:
         body += '0' * ((channels > 2) + (channels > 6))
@@ -88,7 +87,7 @@ def mix_au(cores, controls, *, channels=None, order=None, masks=(3, 1, 2), layou
     # Its first two bits are the DRC and dialnorm flags replaced by descriptor().
     parts = [item if isinstance(item, tuple) else asset(item, static=False) for item in cores]
     payload = b''.join(parts[i][1] for i in order)
-    clock_code = {32000: 0, 44100: 1, 48000: 2}[clock]
+    clock_code = CLOCKS.index(clock)
     text = bits((1, 1), (2, clock_code), (3, ticks // 512 - 1), (1, 0),
                 (3, len(masks) - 1), (3, len(order) - 1)) + '1' * len(masks)
     text += ''.join(bits((8, mask)) for mask in masks)
@@ -139,8 +138,9 @@ def delayed_mix(units, rate=48000, *, external=False):
     """MA with one AU of delay plus a second copy due immediately, alternating wire order."""
     first = xll_parts(units, kind=14 if external else 21)
     second = xll_parts(units, buffered=False)
+    clock = reference_clock(rate)
     return tuple((split(units[i])[0] if external else b'') +
-                 mix_au(pair, (None, Direct(61)), rates=(rate, rate), order=(i % 2, 1 - i % 2))
+                 mix_au(pair, (None, Direct(61)), clock=clock, rates=(rate, rate), order=(i % 2, 1 - i % 2))
                  for i, pair in enumerate(zip(first, second)))
 
 

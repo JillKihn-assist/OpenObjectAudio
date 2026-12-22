@@ -7,9 +7,9 @@
 
 namespace ooa::dts {
 
-// Rate conversion for one ExSS mix voice between 44.1 and 88.2 kHz or
-// between 48 and 96 kHz. Sample k on the reference clock and sample 2k
-// at double rate describe the same instant. The symmetric FIR needs
+// One ExSS voice within its 32, 44.1 or 48 kHz clock family.
+// Sample k at the lower rate and sample k * ratio at the higher rate
+// describe the same instant. The symmetric FIR needs
 // lookahead() input frames after each output position. The signal is zero
 // before the first input frame and, once end() is called, after the last.
 // Copies continue independently, which keeps snapshots and preroll exact.
@@ -37,9 +37,8 @@ public:
     const std::vector<double>& prototype() const noexcept;
 
 private:
-    float sample(std::int64_t index, unsigned channel) const noexcept;
     struct Taps;
-    const Taps* taps_; // Shared immutable coefficients, one bank per clock family.
+    const Taps* taps_; // Immutable coefficients shared by normalised transition and ratio.
     unsigned channels_{};
     bool up_{}, ended_{};
     std::uint64_t base_{}, pushed_{}, produced_{};

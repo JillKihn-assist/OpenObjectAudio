@@ -3,18 +3,21 @@
 
 #include "dts_audio.hpp"
 
+#include <bit>
+
 namespace dts_fixture::ma {
 
 // TS 102 114 Table 8-4. In the stereo fixture the zero bits after the
 // speaker mask also encode two direct bands with no prediction or split.
-inline void add_upper_band(Bytes& body) {
-    // Extend the two 16-bit low-band NAVI entries and replace their CRC.
+inline void add_upper_band(Bytes& body, unsigned segments) {
+    // Extend the 16-bit low-band NAVI entries and replace their CRC.
     constexpr unsigned header = 12;
     Bits navi;
-    navi.data.assign(body.begin() + header, body.begin() + header + 4);
-    navi.count = 32;
-    body.erase(body.begin() + header, body.begin() + header + 6);
-    for (unsigned block : {0u, 1u}) {
+    const auto end = body.begin() + header + 2 * segments;
+    navi.data.assign(body.begin() + header, end);
+    navi.count = 16 * segments;
+    body.erase(body.begin() + header, end + 2);
+    for (unsigned block = 0; block < segments; ++block) {
         Bits data;
         if (block) data.put(1, 1); // Reuse the first segment's parameters.
         else { data.put(2, 2); data.put(5, 0); data.put(5, 15); }
@@ -36,13 +39,15 @@ inline void add_upper_band(Bytes& body) {
 }
 
 inline Bytes high_rate_bed(unsigned core_code, unsigned code, unsigned reference_clock, bool upper,
-                           bool residual, bool initial = true) {
+                           bool residual, bool initial = true, unsigned ticks = 512) {
+    // Each 512-sample low-band segment spans 256 Core samples.
+    const unsigned segments = ticks / 256;
     Bytes body;
-    append_sets(body, {{2, 0, 6, residual}}, 24, false, {}, sample, code, 512);
-    if (upper) add_upper_band(body);
-    const auto xll = xll_frame(body, 1, false, 9);
-    const auto hd = wrap_xll(xll, 2, 24, true, true, 512, initial, 0, code, reference_clock);
-    auto au = core(192, false, 16, core_code);
+    append_sets(body, {{2, 0, 6, residual}}, 24, false, {}, sample, code, 512, 11, segments);
+    if (upper) add_upper_band(body, segments);
+    const auto xll = xll_frame(body, 1, false, 9, 0, 11, std::countr_zero(segments));
+    const auto hd = wrap_xll(xll, 2, 24, true, true, ticks, initial, 0, code, reference_clock);
+    auto au = core(96 * segments, false, 16, core_code, false, {ticks / 32});
     au.insert(au.end(), hd.begin(), hd.end());
     return au;
 }

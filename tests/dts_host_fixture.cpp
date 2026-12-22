@@ -281,22 +281,24 @@ int main(int argc, char** argv) {
     mode1::append(prefetched, pbr::packet(base, xll.subspan(100), {.sync = false}));
     write("d4-pbr-prefetch.dts", prefetched, 1);
     const auto independent = standalone::waveform(2, 0);
-    // Each AU spans 512 Core samples. The first full-rate pair
-    // warms the filter for the residual on the second, inherited AU.
+    // The first full-rate pair warms the filter for the residual on the
+    // second, inherited AU. Quarter-rate Core assets need 1024 ticks.
     for (auto [rate, base_code, code, ref] : {std::tuple{32000u, 3u, 3u, 0u},
                                             std::tuple{44100u, 8u, 7u, 1u},
                                             std::tuple{48000u, 13u, 13u, 2u}}) {
         for (bool upper : {false, true}) {
-            Bytes stream, split;
+            Bytes stream, split, longer;
             std::array<Bytes, 3> units;
             for (unsigned n = 0; n < units.size(); ++n) {
                 units[n] = ma::high_rate_bed(base_code, code + upper, ref, upper, n == 1, n == 0);
                 mode1::append(stream, units[n]);
+                mode1::append(longer, ma::high_rate_bed(base_code, code + upper, ref, upper, n == 1, n == 0, 1024));
             }
             for (const auto& au : pbr::split(units, 2, 4, code + upper, ref)) mode1::append(split, au);
             const auto name = "ma-" + std::to_string(rate * (upper ? 4 : 2));
             write(name + ".dts", stream, 1);
             write(name + "-split.dts", split, 1);
+            write(name + "-ticks-1024.dts", longer, 1);
         }
     }
     Bytes smoothed, ordinary;

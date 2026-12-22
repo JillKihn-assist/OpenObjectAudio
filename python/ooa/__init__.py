@@ -610,7 +610,13 @@ class Library:
         return self._dts_capability(48, DTS_NATIVE_CORE)
 
     def can_decode_dts_exss_mix_resample(self) -> bool:
-        """Whether the native ExSS mixer can combine 48/96 kHz assets (also 44.1/88.2 kHz from ABI 1.50)."""
+        """Whether the native ExSS mixer can resample supplementary assets.
+
+        ABI 1.49 covers 48/96 kHz, 1.50 adds 44.1/88.2 kHz and 1.94
+        supports all combinations within one family (kHz):
+        8/16/32/64/128, 22.05/44.1/88.2/176.4 or 12/24/48/96/192.
+        An external primary Core also permits 11.025 kHz output.
+        """
         return self._dts_capability(49, DTS_NATIVE_CORE)
 
     def _dts_uhd_capability(self, minor: int, flag: int) -> bool:
@@ -1044,6 +1050,8 @@ class Library:
         substreams, per-asset compression and active XLL replacement sets.
         ABI 1.49 adds opt-in 48/96 kHz ExSS mixing with exss_mix_resample.
         ABI 1.50 also accepts 44.1/88.2 kHz with the same option.
+        ABI 1.94 accepts lower and higher rates in each clock family.
+        See can_decode_dts_exss_mix_resample() for the supported rates.
         ABI 1.81 accepts a udts Table B-5 ace_channel_mask for native_ace_v1.
         """
         from .dts import DtsReader

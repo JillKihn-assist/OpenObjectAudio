@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 93u
+#define OOA_ABI_MINOR 94u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2231,6 +2231,10 @@ typedef struct {
 /* ABI 1.49. Reader configuration only. Allow 48/96 kHz ExSS assets
    sharing a frame duration to mix at the lowest active asset ID's rate.
    ABI 1.50 also supports 44.1/88.2 kHz within that clock family.
+   ABI 1.94 supports all pairs or combinations within one of these
+   families (kHz): 8/16/32/64/128, 22.05/44.1/88.2/176.4, 12/24/48/96/192.
+   An implicit external primary Core may also output 11.025 kHz
+   in the 44.1 kHz family. Each asset keeps its rate and needs its own decoder.
    Requires OOA_DTS_NATIVE_EXSS_MIX_V1 and OOA_DTS_SELECT_EXSS_PRESENTATION.
    Check abi_minor >= 49 and OOA_DTS_NATIVE_CORE before opting in. */
 #define OOA_DTS_EXSS_MIX_RESAMPLE UINT32_C(0x10000000)
@@ -2458,8 +2462,10 @@ typedef struct {
        1..8 excludes preroll. Zero for paths without grouped Core delivery.
        access_unit_bytes spans the group, including its ExSS headers. */
     uint32_t exss_core_aus;
-    /* ABI 1.49. FIR lookahead in output samples (40/80 at 48/96 kHz,
-       72/144 at 44.1/88.2 kHz since 1.50), zero without conversion.
+    /* ABI 1.49. Maximum FIR lookahead in output samples, zero without
+       conversion. Each filter spans 72 samples on the lower clock
+       in the 44.1 kHz family, 40 in the 32 and 48 kHz families.
+       Multiply by the conversion ratio for upsampling.
        Already compensated in the PCM timeline. Check abi_minor and
        written_size before reading. */
     uint32_t exss_mix_lookahead_samples;

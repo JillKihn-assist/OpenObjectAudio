@@ -343,9 +343,8 @@ struct ExssMixDecoder::State {
         }
     }
 
-    // A supplementary voice on another clock shares the reference clock and
-    // AU duration. The primary clock fixes the filter and output lookahead
-    // for every converted voice in the presentation.
+    // Every voice covers the same interval. Report the longest FIR support
+    // on the primary clock, independent of descriptor order.
     void check_clock(Voice& voice, const DtsPcmResult& pcm, const DtsPcmResult& primary, bool convert) {
         if (!voice.rate) voice.rate = pcm.sample_rate;
         if (pcm.sample_rate != voice.rate) throw "unsupported_dts_mix_clock"sv;
@@ -357,7 +356,7 @@ struct ExssMixDecoder::State {
             throw "unsupported_dts_mix_clock"sv;
         if (!voice.resampler) {
             voice.resampler.emplace(voice.rate, rate, pcm.channels);
-            lookahead = voice.resampler->output_lookahead();
+            lookahead = std::max(lookahead, voice.resampler->output_lookahead());
         }
         if (voice.resampler->channels() != pcm.channels) throw "unsupported_dts_mix_layout_change"sv;
     }
