@@ -1466,7 +1466,7 @@ playback_screen = PolarScreen(width_azimuth=120, aspect_ratio=2)
 `library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False, dts_target_loudness=None, dts_drc=None)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1.4` 与 `9.1.6`。两种 14 路目标要求 ABI 1.92，分别提供顶侧对和前宽对。通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。最后两个选项用于 [DTS-UHD 播放电平](#dts-uhd-播放电平)。
 
 - `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定物理点映射、ADM screenRef 与 screenEdgeLock 使用的播放屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（停用屏幕处理）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
-- `profile="oamd"` 使用原生 OAMD 渲染器（`oamd_render`），消费 `decoder(intent="scene", native=True)` 交付的原生帧。`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1` 或 `ooa-isf-916-approx-v1`。各算法的适用范围见[原生渲染合同](rendering-oamd.md)。
+- `profile="oamd"` 使用原生 OAMD 渲染器（`oamd_render`），消费 `decoder(intent="scene", native=True)` 交付的原生帧。`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1`、`ooa-isf-916-approx-v1` 或 `ooa-isf-overlap-v1`。后者从 ABI 1.93 起可用。对带活动 ISF 的输入，检查 `library.capability_report()["native_render_profiles"]` 中的算法和 `library.capabilities()["isf"]`。各算法的适用范围见[原生渲染合同](rendering-oamd.md)。
 
 `process(frame)` 返回 Python 自有的 `RenderedBlock`。`native_profile` 为实际执行的原生算法 ID，通用场景为 `None`。`delay_samples` 给出渲染器延迟，解码器延迟见 `StreamConfig.delay_samples`。`filter_tail` 沿用输入帧的滤波尾帧标记，渲染器 `drain()` 排出的尾音也带此标记。`drain()` 结束输入，交付剩余尾音，排空后返回 `None`。`reset(epoch)` 清空历史并接受该 epoch 的帧。
 

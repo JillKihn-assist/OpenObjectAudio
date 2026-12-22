@@ -4,7 +4,7 @@
 
 ## 呈现规则
 
-库 0.2.0（ABI 1.8）提供默认 v2 和三个显式可选算法。它们共用帧所有权、定时过渡和目标扬声器身份。本节描述默认 v2 的呈现规则。其他算法见 [`ooa_room_v1`](rendering-ooa-room.md)、[`ooa_isf_reference_v1`](rendering-isf-reference.md) 及其 [9.1.6 近似 `ooa_isf_916_approx_v1`](rendering-isf-reference.md#916-近似算法-id-4)。
+库 0.2.0（ABI 1.93）提供默认 v2 和四个显式可选算法。它们共用帧所有权、定时过渡和目标扬声器身份。默认 v2 的呈现规则见下文。其他算法包括 [OOA room v1](rendering-ooa-room.md)、[ISF reference v1](rendering-isf-reference.md)、[9.1.6 投影](rendering-isf-reference.md#916-近似算法-id-4)和[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)。
 
 默认 profile 为 `native_room_s420_s448_v2`（编号 1）。编号 0 保留为 v1 的历史身份。ROOM、SCREEN、实际扬声器 snap 和区域身份采用 [TS 103 420](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf)；轴向声像、三轴尺寸、divergence、目标增益过渡及动态点的默认 trim 采用 [TS 103 448](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf) 的对应算法。该具名组合具有独立数值合同，商业 renderer 等价性另行验证。
 
@@ -40,11 +40,11 @@ v2 在目标匹配 5.1、5.1.2 或 5.1.4 且源 `warp_mode == 1` 时执行 5.1.X
 | 顶前左 / 顶前右 | +30 / +30、−30 / +30 |
 | 顶后左 / 顶后右 | +135 / +30、−135 / +30 |
 
-该目标的 `num_mid=4`、`num_top=4`，trim 配置索引为 `4/2 + 3×(4/2) = 8`，默认动态 trim 上限为 0 dB。四个原生 profile 均沿用 7.1.X 的 warp 旁路策略。
+该目标的 `num_mid=4`、`num_top=4`，trim 配置索引为 `4/2 + 3×(4/2) = 8`，默认动态 trim 上限为 0 dB。各原生算法均沿用 7.1.X 的 warp 旁路策略。
 
 S448 表 6 的中性床路由将侧环绕、后环绕、顶前和顶后各自直送至对应扬声器。源顶侧床向同侧顶前、顶后分别发送 `sqrt(1/2)`。5.1 床的侧环绕在该基础路由中送入侧对，后对的贡献为零。算法 ID 2 至 4 采用 [`ooa_room_v1`](rendering-ooa-room.md#标签床与动态点) 的床控制，对未豁免的非 LFE 床槽在基础路由上应用 balance 和 trim。Listener balance 为 +1 时，5.1 床的侧环绕发送移至同侧后方扬声器。Top/bottom balance 也可移动顶侧床的两路基础发送。
 
-ISF 使用 TS 103 190-2 表 A.37 对应的 `704` 矩阵，包含 11 个全频输出列，LFE 单独路由。矩阵按完整输出角色匹配；同列数的其他布局有各自的身份。ID 3 和 4 的参考矩阵均为 `504`，实际目标为 `704`。各算法的源控制准入和数值语义继续由其具名合同规定。
+ISF 使用 TS 103 190-2 表 A.37 对应的 `704` 矩阵，包含 11 个全频输出列，LFE 单独路由。矩阵按完整输出角色匹配；同列数的其他布局有各自的身份。ID 3 至 5 的参考矩阵均为 `504`，实际目标为 `704`。各算法的源控制准入和数值语义继续由其具名合同规定。
 
 ## 7.1.6 和 9.1.4 目标
 
@@ -55,7 +55,7 @@ ISF 使用 TS 103 190-2 表 A.37 对应的 `704` 矩阵，包含 11 个全频输
 | 7.1.6 | Tfl、Tfr、Tsl、Tsr、Tbl、Tbr | 4 | 6 |
 | 9.1.4 | Lw、Rw、Tfl、Tfr、Tbl、Tbr | 6 | 4 |
 
-扬声器坐标见下节。动态对象仅在目标扬声器之间计算增益。中性声床的前宽在 7.1.6 中以 `sqrt(1/2)` 送往同侧前方，在 9.1.4 中直送前宽。顶侧在 7.1.6 中直送顶侧，在 9.1.4 中以 `sqrt(1/2)` 分送同侧顶前与顶后。两者使用 trim 配置 8。随库分发的 ISF 表缺少这两种目标的矩阵，活动 ISF 槽位通过控制检查后返回 `missing_isf_matrix`。算法 ID 4 的近似矩阵仅适用于 9.1.6。
+扬声器坐标见下节。动态对象仅在目标扬声器之间计算增益。中性声床的前宽在 7.1.6 中以 `sqrt(1/2)` 送往同侧前方，在 9.1.4 中直送前宽。顶侧在 7.1.6 中直送顶侧，在 9.1.4 中以 `sqrt(1/2)` 分送同侧顶前与顶后。两者使用 trim 配置 8。ID 1 至 4 对通过控制检查的活动 ISF 槽位返回 `missing_isf_matrix`。显式选择 ID 5 可通过[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)从 `704` 行计算顶侧或前宽发送。
 
 ## 9.1.6 目标
 
@@ -75,7 +75,7 @@ ISF 使用 TS 103 190-2 表 A.37 对应的 `704` 矩阵，包含 11 个全频输
 - **床**：取 S448 表 6 配置 7（22.2）的行。L、R、C、Ls/Rs、Lb/Rb、顶前、顶侧（Tl/Tr）、顶后与 Lw/Rw 各自直送同身份扬声器，增益为 1；LFE 直送 LFE。22.2 把 LFE2 送往 LFE2 扬声器，本目标没有该扬声器，LFE2 与其余配置一样送往唯一的 LFE。
 - **Trim**：`num_mid`、`num_top` 均为 6（Lss、Rss、Lb、Rb、Lw、Rw；六个顶部）。按 S448 表 7 选 trim 配置 8（与 7.1.4、22.2 相同）；伪代码 16 的默认上限为 `min(0, −4.5 + 3·min(1, num_mid/4) + 1.5·min(1, num_top/4)) = 0 dB`。此前实现未写两个 `min`，对既有布局（`num_mid`、`num_top` 不超过 4）结果相同。
 - **Warp**：9.1.6 不是 5.1.X 目标，各 profile 都旁路 warp。room v1 与 ISF reference v1 的床、点控制规则不变，作用于上表的扬声器。
-- **ISF**：TS 103 190-2 附件 A.2.1 没有带前宽或六个顶部输出的矩阵。ID 1 至 3 对通过控制检查的活动 ISF 槽位返回 `missing_isf_matrix`，诊断给出槽位。ID 1、2 遇到超出其范围的 balance 时先报告 `unsupported_balance`。ID 4 经 S448 点声像把 7.1.4 矩阵投到 9.1.6，并使用 5.1.4 参考矩阵计算残差，属于 OOA 自定义近似，规则与局限见 [9.1.6 近似](rendering-isf-reference.md#916-近似算法-id-4)。
+- **ISF**：TS 103 190-2 附件 A.2.1 没有带前宽或六个顶部输出的矩阵。ID 1 至 3 对通过控制检查的活动 ISF 槽位返回 `missing_isf_matrix`，诊断给出槽位。ID 1、2 遇到超出其范围的 balance 时先报告 `unsupported_balance`。ID 4 经 S448 点声像把 7.1.4 矩阵投到 9.1.6，并使用 5.1.4 参考矩阵计算残差，属于 OOA 自定义近似，规则与局限见 [9.1.6 近似](rendering-isf-reference.md#916-近似算法-id-4)。ID 5 在中性条件下也可由同号系数驱动前宽和顶侧，见[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)。
 - **通用场景 renderer**：具名床按身份直送 16 路；ADM 点对象与 7.1.4 一样返回 `unsupported_object_layout`。
 
 ## 时序与生命周期

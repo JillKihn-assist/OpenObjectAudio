@@ -14,7 +14,7 @@
 | 节目 | 独立节目 ID 0…7，所选节目至多 8 个 dependent，合并后最多 16 个具名基础声道 | dependent 争用同一位置、双单声道主流带 dependent、多 dependent 组含双单声道、双单声道 dependent 缺少声道映射、converted-from-AC-3 |
 | 重构 | JOC（ETSI TS 103 420）配置 0/1/2 的未移相路径，配置 3/4 的 48 kHz 具名相位模型，每组 1536 样本，至多 16 条重构行另加 1 条 LFE 旁路 | 缺少矩阵行、基础声道身份不符 |
 | 对象属性与绑定 | OAMD v0 默认数据集，床、ISF 与动态对象槽位。JOC/OAMD 在所选节目的最后一个同步帧内唯一配对，位于同一容器且显式组号相同 | LFE2 与多 LFE 的来源绑定、未知必需属性与保留语义 |
-| 渲染 | `OOA_OAMD_PROFILE` 缺省算法 `native_room_s420_s448_v2`（ID 1），目标为 2.0、5.1、5.1.2 顶侧、7.1、7.1.2 顶侧、5.1.4、7.1.4，以及无活动 ISF 槽位的 7.1.6、9.1.4、9.1.6 | 自定义阵列、活动 ISF 到这三个目标、下述超出默认算法范围的控制。显式算法 `ooa_room_v1`（ID 2）、`ooa_isf_reference_v1`（ID 3）、`ooa_isf_916_approx_v1`（ID 4）均在本 profile 之外 |
+| 渲染 | `OOA_OAMD_PROFILE` 缺省算法 `native_room_s420_s448_v2`（ID 1），目标为 2.0、5.1、5.1.2 顶侧、7.1、7.1.2 顶侧、5.1.4、7.1.4，以及无活动 ISF 槽位的 7.1.6、9.1.4、9.1.6 | 自定义阵列、活动 ISF 到这三个目标、下述超出默认算法范围的控制。显式算法 `ooa_room_v1`（ID 2）、`ooa_isf_reference_v1`（ID 3）、`ooa_isf_916_approx_v1`（ID 4）、`ooa_isf_overlap_v1`（ID 5）均在本 profile 之外 |
 | 宿主协议 | C ABI 1.2：`access_unit_probe` 列出节目并定位访问单元；`OOA_COMPLETE_SCENE` 解码、配置确认、渲染；seek 为 reset 加预滚动；目标切换为在帧边界新建渲染器、先送入保留的帧；所需长度由解码器历史、OAMD 增益斜坡与沿用属性的恢复点决定；后续配置以新 epoch 确认并重启渲染器；`finish` 与 `renderer_drain` 排空 | 音频回调中调用（`OOA_CAP_REALTIME` 为 false）；基础声道回退须显式选择 `OOA_BASE_AUDIO` |
 
 5.1.2 和 7.1.2 采用 `OOA_5_1_2_TOP_SIDE` 与 `OOA_7_1_2_TOP_SIDE`，顶侧左、右的方位角分别为 +90°、−90°，仰角均为 +30°。默认算法对动态点应用 trim，对床和 ISF 保留源增益及固定路由或标准矩阵，trim 数值不改变这些系数。活动槽位按目标配置和逐槽豁免选取控制，先检查 balance。warp 模式 1 只在 5.1、5.1.2、5.1.4 上生效，动态点按该变换定位，活动非 LFE 床和 ISF 在此组合下返回不支持。详见[原生渲染规则](rendering-oamd.md#呈现规则)。
@@ -103,7 +103,7 @@
 | 错误诊断 | C 接口验证合成输入的状态、阶段和故障位置，见[排除项与诊断](#排除项与诊断)。访问单元、EMDF、OAMD 与 JOC 四个解析入口在 Linux x64 上以 libFuzzer 与 ASan/UBSan 各运行 300 秒，无失败。各平台 CTest 重放种子与保存的回归输入，见[解析 fuzz](VALIDATION.md#解析-fuzz) | 满足 | fuzz 为手动触发的限时运行。组合错误的诊断顺序仍需更多编码链的语料 |
 | 可复现安装包 | `tools/build_sdk.py` 从固定材料在 Linux、macOS 与 Windows 的完整 SDK 工作流中构建、测试并验证迁移后的安装消费，重跑时复用全部依赖；`package` 把发布的 SDK 打成带源码提交、ABI、依赖许可与逐文件摘要的归档，两次打包字节相同，`verify-package` 在新目录中消费通过。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) 与[SDK 候选包](VALIDATION.md#sdk-候选包) | 满足 | 包未发布；第三方组件与 ETSI 表的再分发条款尚未核对；Release 工作流要求[构建路径检查](SDK_BUILD.md#构建路径)通过 |
 | 支持平台清单 | Linux x64、macOS arm64 与 Windows x64 的完整 SDK 工作流，Linux 另有 ASan/UBSan；清单与各平台的编译器见[支持平台](#支持平台) | 满足 | Linux arm64 只在默认核心中持续验证 |
-| 稳定 C ABI | ABI 1.92 处于开发预览。旧宿主、输入边界、生命周期等 11 项已[逐项核对](ABI_ACCEPTANCE.md) | 未满足 | 流与渲染组合的语义查询定型、其他后端异常映射、同一候选版本的跨平台换库和实际宿主验证、正式冻结与稳定承诺 |
+| 稳定 C ABI | ABI 1.93 处于开发预览。旧宿主、输入边界、生命周期等 11 项已[逐项核对](ABI_ACCEPTANCE.md) | 未满足 | 流与渲染组合的语义查询定型、其他后端异常映射、同一候选版本的跨平台换库和实际宿主验证、正式冻结与稳定承诺 |
 
 ## 支持平台
 

@@ -2,6 +2,22 @@
 
 本文定义格式能力的证明条件。验收记录应标明库版本、依赖版本、语料哈希、配置、参考实现、比较方法和未覆盖范围。表中的门槛是验收要求；实现状态由对应测试记录确认。
 
+## ABI 1.93 的 ISF 扩展布局
+
+[ID 5 有符号重叠](rendering-isf-reference.md#有符号重叠算法-id-5)以 OOA 的逐行功率分配规则为参考。输入为固定 ETSI 矩阵与自写测试码流。商业编码器的活动 ISF 节目与厂商多声道参考仍需另行验证。
+
+| 入口 | 覆盖与结果 |
+| --- | --- |
+| [矩阵](../tests/oamd_isf_916_tests.cpp) | 6 种格式共 81 行，3 种扩展布局，各取标准、反序和旋转声道序，共 729 行。检查同号、反号、零、LFE 与插入列。中间功率、总功率和归一化 Y 轴功率一阶矩的最大绝对误差低于 8.38×10⁻⁸。七个标准目标的 2,430 组控制行与 ID 3 逐值一致 |
+| [TrueHD 第四呈现](../tests/truehd_render_isf.py) | SR7.3.0.0、SR9.5.0.0、SR7.5.3.0 分别渲染至 7.1.6、9.1.4、9.1.6。用功率域公式和独立增益时间线计算 79,200 个浮点样值，最大绝对误差 1.58×10⁻⁸ 以内。另测 C/LFE 床、环与两个动态点混合 |
+| [容器跳转](../tests/truehd_seek_container.py) | 上述三种布局各在 MP4、分片 MP4、MKV 读取五个区间。45 次读取覆盖剪辑重排、重启列置换、增益渐变与块裁剪，均与顺序输出相应区间逐字节一致 |
+| [JOC 原生帧](../tests/oamd_isf_controls_tests.cpp)与 [C 宿主](../tests/c_api_tests.c) | SR3.1.0.0 的 M2、U1 分别做分层 balance，9.1.6 的 1,536 帧整块与 612、3、921 帧分块输出相同。前宽及顶侧最大样值误差 9.25×10⁻⁹ 以内，LFE 为零。C 宿主的 M2 中性输入逐路误差在 5.29×10⁻⁹ 以内 |
+| [计划重放](../tests/oamd_plan_c_api_tests.cpp) | 将计划宿主中的两处算法常量替换为 ID 5，用安装后的 SDK 编译运行，输入由 `ooa_cli_fixture isf-scene` 从 `c_api_room.ec3` 生成，参数分别为 `neutral` 和 `16`。十种布局在生产端释放后从尾块开始重放，分平面与交织结果均与串行渲染一致 |
+
+在 macOS arm64 上用相同依赖对照 1.92 和 1.93。TrueHD 三种环格式各比较七个标准布局的 ID 1 至 4 和 9.1.6 的 ID 4，共 87 份 PCM 逐字节一致。七个标准目标的 21 份 ID 5 与 ID 3 输出相同。JOC 比较上述两种输入的 29 份中性和 15 份受控 WAV，旧算法的文件逐字节一致。新版 CLI 与 Python 分别加载两版库，均报告 1.92 的四种与 1.93 的五种算法。两种能力表分别查询 JOC 与 TrueHD 算法，矩阵数据另查。换库方法见 [C ABI 验收](ABI_ACCEPTANCE.md#abi-193-的原生-isf-算法)。
+
+macOS arm64 的 Release 构建启用固定 FFmpeg 文件后端、KISS FFT、libear、JOC 与 ISF 表和 Boost CLI，173 项 CTest 通过。ASan/UBSan 构建同步检测前三项依赖，省略文件 CLI，158 项通过。默认核心 100 项通过。三组均排除 fuzz。安装目录迁移后，独立消费测试 40 项和冻结 ABI 1.4 客户端测试 5 项通过。省略 ISF 表的构建通过 5 项定向检查。关闭 JOC 重构、保留 TrueHD 和 ISF 表时，4 项定向检查通过，Python 报告 `truehd_isf=true`、`isf=false`。
+
 ## ABI 1.92 的扬声器身份与 macOS 后端
 
 [7.1.6 和 9.1.4](rendering-oamd.md#716-和-914-目标)分别保留顶侧和前宽。两组 14 路 WAV 的 JSONL 报告均为 `wave_mask=0`。JOC、ADM 和 DTS 从 `segment` 记录的 `speakers` 读取声道身份，TrueHD 从 `channel_order` 读取。测试只在内存或文件中处理音频。

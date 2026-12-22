@@ -148,7 +148,7 @@ build/ooa_truehd_render --target 5.1 --start-sample 96000 --frames 48000 objects
 | `9.1.4` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tbl Tbr |
 | `9.1.6` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tsl Tsr Tbl Tbr |
 
-`--profile` 默认采用 [`native-room-s420-s448-v2`](../rendering-oamd.md)。可选 [`ooa-room-v1`](../rendering-ooa-room.md) 和 [`ooa-isf-reference-v1`](../rendering-isf-reference.md)。活动的 ISF 槽位需要相应矩阵。9.1.6 上只有显式选择 `ooa-isf-916-approx-v1` 才会从 7.1.4 近似计算 ISF，其余模式遇到该组合返回 `missing_isf_matrix`。床和动态对象可直接渲染至 7.1.6、9.1.4 和 9.1.6。两种 14 路布局都缺少活动 ISF 所需矩阵，显式选择 9.1.6 近似也会返回 `missing_isf_matrix`。TrueHD 明确提供 LFE 和 LFE2 两列时，各自按对象增益送入同一 LFE，立体声目标丢弃两者。JOC 的低频绑定条件单独定义。
+`--profile` 默认采用 [`native-room-s420-s448-v2`](../rendering-oamd.md)。可选 [`ooa-room-v1`](../rendering-ooa-room.md) 和 [`ooa-isf-reference-v1`](../rendering-isf-reference.md)。活动的 ISF 槽位需要相应矩阵。7.1.6、9.1.4 和 9.1.6 可直接渲染床与动态对象。活动 ISF 可显式选择 [`ooa-isf-overlap-v1`](../rendering-isf-reference.md#有符号重叠算法-id-5) 近似计算三种布局的发送，需要 `704` 和 `504`。9.1.6 另可选择 `ooa-isf-916-approx-v1`。默认算法在这些布局遇到活动 ISF 时报告 `missing_isf_matrix`。TrueHD 明确提供 LFE 和 LFE2 两列时，各自按对象增益送入同一 LFE，立体声目标丢弃两者。JOC 的低频绑定条件单独定义。
 
 ### 耳机输出
 
@@ -297,7 +297,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 [对象渲染](../../tests/truehd_render.py)逐个激励十种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
 
-[ISF 测试](../../tests/truehd_render_isf.py)按独立列序读取固定系数，验证三种环格式与七个标准目标、显式 9.1.6 近似、16 路床、双低频和混合节目。可选 `--ffmpeg` 对照使用 FFmpeg 编码部分信号块，自写第四呈现和 OAMD，按编码前整数与目标角色验证 7.1.4 和 9.1.6 的输出。这些向量检验 OOA 公开的增益与时序规则，商业编码器的活动 ISF 样本与逐扬声器渲染对照仍需配对素材。
+[ISF 测试](../../tests/truehd_render_isf.py)按独立列序读取固定系数，验证三种环格式与七个标准目标、ID 4 的 9.1.6 投影、ID 5 的三种扩展布局、16 路床、双低频和混合节目。可选 `--ffmpeg` 对照使用 FFmpeg 编码部分信号块，自写第四呈现和 OAMD，按编码前整数与目标角色验证 7.1.4 和 9.1.6 的输出。这些向量检验 OOA 公开的增益与时序规则，商业编码器的活动 ISF 样本与逐扬声器渲染对照仍需配对素材。
 
 [双耳测试](../../tests/truehd_render_binaural.py)对 7.1.4 的 12 路分别激励，再同时送入带符号信号。三组滤波器逐样本对照场景 C 接口的一次性声道床输入，并核对左右侧冲激的能量分布、短于处理块的音频与跨重启截取。两条路径共用 liboar，对照范围为路由、分块和时间对齐。
 
