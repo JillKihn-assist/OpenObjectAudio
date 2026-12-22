@@ -75,6 +75,58 @@ void incremental_frames() {
     CHECK(probe.probe_frame(predictive).status == Status::error);
 }
 
+void sync_search() {
+    using ooa::find_dts_uhd_sync;
+    // Keep only the reported suffix. A second 0x40 interrupts a partial marker.
+    Bytes window{0x40, 0x41, 0x40};
+    for (std::size_t cut = 1; cut < timed.size(); ++cut) {
+        const auto r = find_dts_uhd_sync(window);
+        CHECK(r.status == Status::need_more && r.offset == window.size() - cut);
+        CHECK(r.required_bytes > cut && r.required_bytes <= timed.size());
+        if (cut < 4) CHECK(r.required_bytes == 4);
+        if (cut >= 16) CHECK(r.required_bytes == timed.size());
+        window.erase(window.begin(), window.begin() + static_cast<std::ptrdiff_t>(r.offset));
+        window.push_back(timed[cut]);
+    }
+    CHECK(find_dts_uhd_sync(window).status == Status::frame_ready);
+
+    // A prediction contains a false sync word. Also skip a bad FTOC CRC
+    // and a valid CRC with an unsupported audio chunk ID.
+    auto bad = first;
+    bad[10] ^= 1;
+    const auto unsupported = sync_frame(11, {0x2a, 0x18, 0x03, 0x40, 0x60}, 0x7844, 15);
+    Bytes bytes(3, 0xcd);
+    for (const auto* part : {&predictive, &unsupported})
+        bytes.insert(bytes.end(), part->begin(), part->end());
+    bytes.insert(bytes.end(), bad.begin(), bad.end());
+    const auto missing = find_dts_uhd_sync(bytes);
+    CHECK(missing.status == Status::need_more && missing.offset == bytes.size() && missing.required_bytes == 4);
+    const auto end = find_dts_uhd_sync(bytes, true);
+    CHECK(end.status == Status::end && end.offset == bytes.size() && !end.required_bytes);
+    CHECK(!end.frame_bytes && !end.ftoc_bytes && !end.full_channel && !end.sample_rate && !end.samples);
+    const auto at = bytes.size();
+    bytes.insert(bytes.end(), timed.begin(), timed.end());
+    for (unsigned skip = 0; skip < 4; ++skip) {
+        const auto r = find_dts_uhd_sync(std::span(bytes).subspan(skip));
+        CHECK(r.status == Status::frame_ready && r.offset == at - skip && !r.required_bytes);
+        CHECK(r.full_channel && r.frame_bytes == timed.size() && r.ftoc_bytes == 16);
+        CHECK(r.sample_rate == 44100 && r.samples == 1024);
+    }
+
+    // A complete header declares 704 bytes of audio containing a second
+    // complete AU. Only EOF proves that the outer candidate is truncated.
+    auto outer = sync_frame(11, {0x2a, 0x18, 0x03, 0x30, 0xc0}, 0xc5f7, 3);
+    outer.insert(outer.end(), timed.begin(), timed.end());
+    const auto wait = find_dts_uhd_sync(outer);
+    CHECK(wait.status == Status::need_more && !wait.offset && wait.required_bytes == 11 + 3 + 704);
+    const auto inner = find_dts_uhd_sync(outer, true);
+    CHECK(inner.status == Status::frame_ready && inner.offset == 14 && inner.frame_bytes == timed.size());
+    outer.resize(wait.required_bytes);
+    const auto whole = find_dts_uhd_sync(outer, true);
+    CHECK(whole.status == Status::frame_ready && !whole.offset && whole.frame_bytes == outer.size());
+    CHECK(whole.sample_rate == 48000 && whole.samples == 1024);
+}
+
 void length_codes() {
     const auto verify = [](std::size_t ftoc, std::size_t md, std::size_t ac,
                            std::initializer_list<std::uint8_t> fields, unsigned crc) {
@@ -134,6 +186,7 @@ void malformed_frames() {
 
 int main() try {
     incremental_frames();
+    sync_search();
     length_codes();
     malformed_frames();
     return 0;

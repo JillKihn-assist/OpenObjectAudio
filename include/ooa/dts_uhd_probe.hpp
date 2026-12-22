@@ -37,4 +37,17 @@ private:
 [[nodiscard]] DtsUhdProbeResult probe_dts_uhd_frame(std::span<const std::uint8_t> bytes,
                                                     bool at_end = false) noexcept;
 
+// Search an unaligned raw window after losing frame boundaries. On need_more,
+// discard offset bytes and grow the retained suffix to required_bytes. A ready
+// frame is a framing result only. Recreate decoder history separately.
+struct DtsUhdSyncResult {
+    DtsProbeStatus status{};
+    std::size_t offset{}, required_bytes{}, frame_bytes{}, ftoc_bytes{};
+    bool full_channel{};
+    unsigned sample_rate{}, samples{};
+};
+
+[[nodiscard]] DtsUhdSyncResult find_dts_uhd_sync(std::span<const std::uint8_t> bytes,
+                                                 bool at_end = false);
+
 } // namespace ooa

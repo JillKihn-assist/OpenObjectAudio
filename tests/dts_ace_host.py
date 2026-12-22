@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check C, C++ and Python hosts against known AU boundaries, coded PCM and binaural ranges."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -166,15 +167,38 @@ def trace_predictions(decoder, units, rows, **options):
         print(options.get('ace_spectral_profile', 'default'), mode, 'model 4 by reference', chains)
 
 
+def check_sync(library, tool, path, data, dump):
+    """Compare raw midstream entry with Media3's independent AU lengths and sync flags."""
+    import ooa
+    from dts_mp4_fixture import SYNC
+    units, offsets = ace.androidx_units(data, dump)
+    keys = [(pos, len(unit)) for pos, unit in zip(offsets, units) if unit.startswith(SYNC)]
+    scan = subprocess.check_output([tool, "inspect", "dts-uhd-sync", path])
+    actual = [(row["offset"], row["frame_bytes"], row["skipped_bytes"]) for row in map(json.loads, scan.splitlines())]
+    if actual != [(pos, size, 0) for pos, size in keys]:
+        raise AssertionError(actual)
+    for start in range(len(data) + 1):
+        next_key = next((pair for pair in keys if pair[0] >= start), None)
+        result = library.dts_uhd_find_sync(data[start:], at_end=True)
+        if next_key is None:
+            if result.status != ooa.END or result.offset != len(data) - start:
+                raise AssertionError((start, result))
+        elif result.status != ooa.OK or (start + result.offset, result.frame_bytes) != next_key:
+            raise AssertionError((start, result, next_key))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('host')
     parser.add_argument('tool')
     parser.add_argument('--androidx', type=Path, help='optional demuxed AndroidX DTS-UHD sample')
+    parser.add_argument('--androidx-dump', type=Path, help='verify raw sync search against the Media3 dump')
     parser.add_argument('--library', type=Path, help='libooa for Python host and AndroidX allocation checks')
     parser.add_argument('--python-dir', type=Path)
     parser.add_argument('--seek-host', type=Path, help='C++ DTS seek host with scene binaural support')
     args = parser.parse_args()
+    if args.androidx_dump and not (args.library and args.androidx):
+        parser.error('--androidx-dump requires --library and --androidx')
     if args.seek_host and not args.androidx:
         parser.error('--seek-host requires --androidx')
     library = None
@@ -241,6 +265,8 @@ def main():
     check(args.host, args.tool, tuple(ace.pair_switches()), 10)
     if args.androidx:
         data = ace.read_androidx(args.androidx)
+        if args.androidx_dump:
+            check_sync(library, args.tool, args.androidx, data, args.androidx_dump)
         rows = ace.inspect(args.tool, data)
         if len(rows) != 234 or [i for i, row in enumerate(rows) if row['sync']] != [0, 93, 187]:
             raise ValueError('expected the demuxed AndroidX DTS-UHD sample')

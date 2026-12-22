@@ -60,6 +60,32 @@ class Config(C.Structure):
                 ("exss_presentation", U32), ("exss_mix_drc_percent", U32), ("ace_channel_mask", U32)]
 
 
+class UhdSyncStruct(C.Structure):
+    _fields_ = OUT_HEADER + [("offset", U32), ("required_bytes", U32), ("frame_bytes", U32),
+                             ("ftoc_bytes", U32), ("full_channel", U32), ("sample_rate", U32),
+                             ("sample_count", U32)]
+
+
+@dataclass(frozen=True)
+class DtsUhdSync:
+    """Result of Library.dts_uhd_find_sync. All byte offsets refer to the supplied window.
+
+    ooa.OK locates the first supported sync AU. frame_bytes is its physical
+    size including the FTOC. full_channel distinguishes a full channel mix
+    from a general mix. Decoding the payload is a separate operation.
+    ooa.NEED_INPUT gives the offset of the suffix to retain and the total
+    required_bytes from that offset. At EOF, ooa.END skips the entire window.
+    """
+    status: int
+    offset: int
+    required_bytes: int
+    frame_bytes: int
+    ftoc_bytes: int
+    full_channel: bool
+    sample_rate: int
+    sample_count: int
+
+
 class UhdStudio(C.Structure):
     _fields_ = [("radius_m", C.c_uint8), ("horizontal_angle_deg", C.c_uint8), ("aspect_ratio", C.c_uint8)]
 
@@ -468,6 +494,24 @@ def _buffer(data):
     view = memoryview(data).cast("B")
     size = unsigned("byte_count", len(view), 32)
     return (C.c_ubyte * size).from_buffer_copy(view)
+
+
+def find_uhd_sync(library, data, *, at_end: bool = False) -> DtsUhdSync:
+    if not isinstance(at_end, bool):
+        raise TypeError("at_end must be a boolean")
+    library.require("dts_uhd_sync")
+    if isinstance(data, bytes):
+        buffer = data
+        size = unsigned("byte_count", memoryview(data).nbytes, 32)
+    else:
+        buffer = _buffer(data)
+        size = len(buffer)
+    out = sized(UhdSyncStruct)
+    status = library.call("dts_uhd_find_sync", buffer, size, at_end, C.byref(out))
+    if status not in (OK, NEED_INPUT, END):
+        raise Error("dts_uhd_find_sync", status)
+    return DtsUhdSync(status, out.offset, out.required_bytes, out.frame_bytes, out.ftoc_bytes,
+                      bool(out.full_channel), out.sample_rate, out.sample_count)
 
 
 def _adjustments(values: Iterable[UhdAdjustment]) -> Array:

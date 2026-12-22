@@ -144,6 +144,9 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 91
                            offsetof(ooa_api_v1, ac4_anchor_gains) + sizeof(api.ac4_anchor_gains),
 #endif
+#if OOA_ABI_MINOR >= 99
+                           offsetof(ooa_api_v1, dts_uhd_find_sync) + sizeof(api.dts_uhd_find_sync),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -190,6 +193,10 @@ static void test_prefix(void) {
             if (ends[i] >= offsetof(ooa_api_v1, ac4_anchor_gains))
                 CHECK(copied.ac4_width_gains == api.ac4_width_gains);
 #endif
+#if OOA_ABI_MINOR >= 99
+            if (ends[i] >= offsetof(ooa_api_v1, dts_uhd_find_sync))
+                CHECK(copied.ac4_anchor_gains == api.ac4_anchor_gains);
+#endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }
     }
@@ -230,7 +237,9 @@ static void test_prefix(void) {
     query.struct_size = offsetof(ooa_capability_query, required_flags);
     memset(&info, 0xbf, sizeof(info));
     info.struct_size = offsetof(ooa_capability_info, supported) + sizeof(info.supported);
-#if OOA_ABI_MINOR >= 91
+#if OOA_ABI_MINOR >= 99
+    const uint32_t last_feature = OOA_CAP_DTS_UHD_SYNC;
+#elif OOA_ABI_MINOR >= 91
     const uint32_t last_feature = OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION;
 #elif OOA_ABI_MINOR >= 90
     const uint32_t last_feature = OOA_CAP_MPEGH_FD_HOA_CODEBOOK;

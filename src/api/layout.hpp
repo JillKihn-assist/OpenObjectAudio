@@ -314,7 +314,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(ac4_divergence_gains), OOA_FIELD_END(ac4_playback_create), OOA_FIELD_END(ac4_playback_destroy),
     OOA_FIELD_END(ac4_playback_push), OOA_FIELD_END(ac4_playback_finish), OOA_FIELD_END(ac4_playback_reset),
     OOA_FIELD_END(ac4_playback_diagnostic), OOA_FIELD_END(ac4_playback_select), OOA_FIELD_END(ac4_width_gains),
-    OOA_FIELD_END(ac4_anchor_gains))
+    OOA_FIELD_END(ac4_anchor_gains),
+    OOA_FIELD_END(dts_uhd_find_sync))
 OOA_LAYOUT(ooa_mpegh_selection,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(preset_id),
     OOA_FIELD_END(control_count), OOA_FIELD_END(controls), OOA_FIELD_END(positions))
@@ -374,6 +375,10 @@ OOA_LAYOUT(ooa_dts_ace_info,
     OOA_FIELD_END(streams_with_spare_bytes), OOA_FIELD_END(nonzero_spare_streams),
     OOA_FIELD_END(max_spare_bits), OOA_FIELD_END(over_budget_streams), OOA_FIELD_END(max_deficit_bits),
     OOA_FIELD_END(spectral_profile))
+OOA_LAYOUT(ooa_dts_uhd_sync,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(offset), OOA_FIELD_END(required_bytes), OOA_FIELD_END(frame_bytes), OOA_FIELD_END(ftoc_bytes),
+    OOA_FIELD_END(full_channel), OOA_FIELD_END(sample_rate), OOA_FIELD_END(sample_count))
 OOA_LAYOUT(ooa_dts_info,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(profile),
     OOA_FIELD_END(compatibility_fallback), OOA_FIELD_END(standard_heights), OOA_FIELD_END(access_unit_bytes),

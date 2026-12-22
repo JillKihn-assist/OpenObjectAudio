@@ -279,6 +279,34 @@ class StreamFiles(unittest.TestCase):
             self.invoke(fmt, data[:-1], reject=True)
             self.invoke(fmt, b'', reject=True)
 
+    def test_uhd_sync_recovery(self):
+        from dts_ace import wrap as full_mix
+        codec = 'dts-uhd-sync'
+        sync = full_mix(b'audio', b'\x01')
+        other = full_mix(b'next', b'\x01', rate=44100)
+        # A complete, CRC-valid sync AU inside a predictive audio chunk.
+        predicted = full_mix(b'prefix' + other + b'suffix')
+        bad = bytearray(sync)
+        bad[10] ^= 1  # FTOC CRC
+        # The last candidate claims more audio than remains at EOF. Search
+        # past it to recover the intact sync hidden by its declared length.
+        lost = bytes(bad) + full_mix(b'orphan') + full_mix(bytes(511), b'\x01')[:12]
+        for prefix in (32768 - 2, 65536 - len(sync) - 8):
+            # Split the sync word, then a predictive payload, across reads.
+            start = bytes(prefix) + sync + predicted
+            data = start + other + lost + sync + other[:3]
+            def point(offset, frame, rate, skipped):
+                return dict(offset=offset, frame_bytes=len(frame), ftoc_bytes=11, full_channel=True,
+                            sample_rate=rate, sample_count=1024, skipped_bytes=skipped)
+            self.assertEqual(self.invoke(codec, data), [
+                point(prefix, sync, 48000, prefix),
+                point(len(start), other, 44100, 0),
+                point(len(start) + len(other) + len(lost), sync, 48000, len(lost))])
+        for data in (b'', bytes(32768), sync[:-1], bytes(bad)):
+            self.assertEqual(self.invoke(codec, data), [])
+        self.invoke('dts-uhd', sync + predicted + other, reject=True)
+        self.invoke(codec, sync, options=('--coded-stream', '0'), reject=True)
+
     def test_ac4_base_clock_and_splice(self):
         # Table 47 gives five output lengths for each fractional rate.
         for index, lengths in [(3, [1601, 1602, 1601, 1602, 1602]),
@@ -593,6 +621,12 @@ class StreamFiles(unittest.TestCase):
             plain = (self.src.parent / (name + '-pbr-reference.dtsuhd')).read_bytes()
             rows, reference = self.invoke(codec, raw), self.invoke(codec, plain)
             self.assertEqual((len(rows), len(reference)), (8, 8))
+            # Sync AUs alternate with predictions. The marker and payload
+            # refer to the physical AU even while XLL output is delayed.
+            syncs = self.invoke('dts-uhd-sync', raw)
+            self.assertEqual([(s['offset'], s['frame_bytes'], s['full_channel'], s['sample_rate'],
+                               s['sample_count'], s['skipped_bytes']) for s in syncs],
+                             [(r['offset'], r['bytes'], False, r['sample_rate'], step, 0) for r in rows[::2]])
             pos = 0
             for i, (row, ref) in enumerate(zip(rows, reference)):
                 self.assertNotIn('uhd_pbr', ref)

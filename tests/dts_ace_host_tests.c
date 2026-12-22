@@ -666,6 +666,23 @@ static void envelope_contract(ooa_dts_config cfg, unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 99
+static void sync_contract(unsigned ace_enabled) {
+    // The raw framing API is independent of the optional ACE tables.
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_UHD_OBJECTS};
+    ooa_capability_info info = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&q, &info) == OOA_OK);
+    const unsigned streams = info.supported;
+    CHECK(!ace_enabled || streams);
+    q.feature = OOA_CAP_DTS_UHD_SYNC;
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == streams);
+    CHECK(api.written_size >= offsetof(ooa_api_v1, dts_uhd_find_sync) + sizeof(api.dts_uhd_find_sync));
+    CHECK(api.dts_uhd_find_sync);
+    ooa_dts_uhd_sync sync = INIT(ooa_dts_uhd_sync);
+    CHECK(api.dts_uhd_find_sync(NULL, 0, 0, &sync) == (streams ? OOA_NEED_INPUT : OOA_UNSUPPORTED));
+}
+#endif
+
 static void contract(ooa_dts_config cfg, unsigned enabled) {
     ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
                               .required_flags = OOA_DTS_NATIVE_ACE};
@@ -674,6 +691,9 @@ static void contract(ooa_dts_config cfg, unsigned enabled) {
     q.required_flags |= OOA_SCENE_CLONEABLE;
     CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
     ooa_dts_reader* reader = (void*)&api;
+#if OOA_ABI_MINOR >= 99
+    if (api.abi_minor >= 99) sync_contract(enabled);
+#endif
 #if OOA_ABI_MINOR >= 98
     envelope_contract(cfg, enabled);
 #endif
@@ -754,6 +774,14 @@ int main(int argc, char** argv) {
         offsets[i + 1] = offsets[i] + (uint32_t)n;
     }
     read_file(argv[1], bytes, offsets[units]);
+#if OOA_ABI_MINOR >= 99
+    if (api.abi_minor >= 99) {
+        ooa_dts_uhd_sync sync = INIT(ooa_dts_uhd_sync);
+        CHECK(api.dts_uhd_find_sync(bytes, offsets[units], 0, &sync) == OOA_OK);
+        CHECK(!sync.offset && !sync.required_bytes && sync.frame_bytes == length(0));
+        CHECK(sync.ftoc_bytes == 11 && sync.full_channel == 1 && sync.sample_rate == rate && sync.sample_count == samples);
+    }
+#endif
     const size_t size = (size_t)units * samples * channels * sizeof(float);
     reference = malloc(size);
     CHECK(reference);

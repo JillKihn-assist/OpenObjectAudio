@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_uhd_directory.hpp>
+#include <ooa/dts_uhd_probe.hpp>
 
 #include "dts_uhd_directory_fixture.hpp"
 #include "fixtures/dts_uhd_pbr.hpp"
@@ -239,6 +240,28 @@ void malformed() {
     CHECK(probe.probe_frame(predictive).status == Status::error);
 }
 
+void buffered_sync_search() {
+    const auto original = ooa::find_dts_uhd_sync(timed);
+    CHECK(original.status == Status::frame_ready && !original.full_channel && original.ftoc_bytes == 22);
+    CHECK(original.sample_rate == 176400 && original.samples == 5760 && original.frame_bytes == timed.size());
+    auto bytes = timed;
+    bytes[22] ^= 1; // Correct FTOC, corrupt protected metadata.
+    bytes.insert(bytes.end(), predictive.begin(), predictive.end());
+    bytes.push_back(0x55); // PBR aligns to the AU, not to the search window.
+    const auto at = bytes.size();
+    // Only eight bytes of the future XLL frame are physically present.
+    const auto packets = pbr::prefetch(2, {2, 2, 14});
+    const auto& packet = packets.front();
+    bytes.insert(bytes.end(), packet.begin(), packet.end() - 1);
+    const auto wait = ooa::find_dts_uhd_sync(bytes);
+    CHECK(wait.status == Status::need_more && wait.offset == at && wait.required_bytes == packet.size());
+    bytes.push_back(packet.back());
+    const auto found = ooa::find_dts_uhd_sync(bytes, true);
+    CHECK(found.status == Status::frame_ready && found.offset == at && !found.required_bytes);
+    CHECK(!found.full_channel && found.frame_bytes == packet.size());
+    CHECK(found.sample_rate == 192000 && found.samples == 2048);
+}
+
 void buffered_payloads() {
     for (unsigned delay : {0u, 1u, 2u}) {
         auto packets = pbr::prefetch(delay);
@@ -365,6 +388,7 @@ int main() try {
     index_lifetime();
     malformed();
     maximum_fields();
+    buffered_sync_search();
     buffered_payloads();
     pbr_bounds();
     return 0;

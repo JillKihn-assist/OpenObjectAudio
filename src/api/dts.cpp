@@ -6,6 +6,7 @@
 #include "../dts/xll_bed.hpp"
 #include "../dts/uhd_layout.hpp"
 #include <ooa/dts_scene.hpp>
+#include <ooa/dts_uhd_probe.hpp>
 #include <ooa/dts_uhd_scene.hpp>
 #include <algorithm>
 #include <bitset>
@@ -908,6 +909,32 @@ ooa_status OOA_CALL dts_diagnostic(const ooa_dts_reader* reader, ooa_diagnostic*
 #ifdef OOA_HAVE_DTS_STREAMS
     if (!reader) return OOA_INVALID_ARGUMENT;
     return output(out, reader->diagnostic);
+#else
+    return OOA_UNSUPPORTED;
+#endif
+}
+
+ooa_status OOA_CALL dts_uhd_find_sync(const uint8_t* data, uint32_t count, uint32_t at_end,
+                                      ooa_dts_uhd_sync* out) noexcept {
+    if (!out || (!data && count) || at_end > 1) return OOA_INVALID_ARGUMENT;
+    if (out->struct_size < OOA_END_FIELD(ooa_dts_uhd_sync, required_bytes)) return OOA_ABI_MISMATCH;
+#ifdef OOA_HAVE_DTS_STREAMS
+    return guarded([&]() -> ooa_status {
+        const auto found = ooa::find_dts_uhd_sync({data, count}, at_end != 0);
+        ooa_dts_uhd_sync info{};
+        info.offset = static_cast<uint32_t>(found.offset);
+        info.required_bytes = static_cast<uint32_t>(found.required_bytes);
+        info.frame_bytes = static_cast<uint32_t>(found.frame_bytes);
+        info.ftoc_bytes = static_cast<uint32_t>(found.ftoc_bytes);
+        info.full_channel = found.full_channel;
+        info.sample_rate = found.sample_rate;
+        info.sample_count = found.samples;
+        const auto status = output(out, info);
+        if (status != OOA_OK) return status;
+        if (found.status == ooa::DtsProbeStatus::need_more) return OOA_NEED_INPUT;
+        if (found.status == ooa::DtsProbeStatus::end) return OOA_END;
+        return OOA_OK;
+    });
 #else
     return OOA_UNSUPPORTED;
 #endif

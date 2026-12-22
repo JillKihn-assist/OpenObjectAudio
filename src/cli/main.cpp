@@ -1091,8 +1091,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "ac4_hfr", "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable",
                                   "mpegh_fd_hoa_vectors", "ac4_grouped_channels", "ac4_embedded",
                                   "mpegh_fd_hoa_huffman", "ac4_oamd_width", "mpegh_fd_hoa_codebook",
-                                  "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction"};
-    static_assert(std::size(names) == OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION + 1);
+                                  "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction", "dts_uhd_sync"};
+    static_assert(std::size(names) == OOA_CAP_DTS_UHD_SYNC + 1);
     object features;
     json::array unrecognized;
     value native_profile, truehd_profile;

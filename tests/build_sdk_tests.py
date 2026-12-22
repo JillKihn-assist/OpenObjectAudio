@@ -709,14 +709,14 @@ directory.mkdir()
                  "mpegh_fd_hoa;mpegh_fd_element_lengths;mpegh_fd_mae;"
                  "mpegh_fd_mae_position;mpegh_fd_mae_downmix;mpegh_fd_hoa_higher;mpegh_fd_prediction;"
                  "mpegh_fd_hoa_variable;mpegh_fd_hoa_vectors")
-        expected = {"core": ([], "truehd_decode;dts_uhd_objects"),
+        expected = {"core": ([], "truehd_decode;dts_uhd_objects;dts_uhd_sync"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
-                             f"decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;{mpegh}"),
-                    "adm-read": (["libear", "adm", "zlib"], "adm_read;truehd_decode;dts_uhd_objects"),
+                             f"decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;dts_uhd_sync;{mpegh}"),
+                    "adm-read": (["libear", "adm", "zlib"], "adm_read;truehd_decode;dts_uhd_objects;dts_uhd_sync"),
                     "full": (["kissfft", "libear", "adm", "zlib", "oar"],
                              "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read;scene_binaural;"
                              "oamd_binaural;oamd_prepare;truehd_decode;truehd_render;truehd_isf;truehd_binaural;"
-                             f"dts_decode;dts_fixed_heights;dts_uhd_objects;{mpegh}")}
+                             f"dts_decode;dts_fixed_heights;dts_uhd_objects;dts_uhd_sync;{mpegh}")}
         passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "adm-read": {"OOA_ADM_PREFIX", "OOA_ZLIB_PREFIX"},
                   "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
@@ -1855,6 +1855,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["dts_decode"])
         self.assertFalse(local["features"]["dts_fixed_heights"])
         self.assertFalse(local["features"]["dts_uhd_objects"])
+        self.assertFalse(local["features"]["dts_uhd_sync"])
         self.assertFalse(local["features"]["ac4_asf"])
         self.assertFalse(local["features"]["mpegh_fd_bed"])
         self.assertFalse(local["features"]["mpegh_fd_objects"])

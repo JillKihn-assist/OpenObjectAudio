@@ -290,6 +290,7 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["features"]["dts_decode"], available and args.dts)
         self.assertIs(caps["features"]["dts_fixed_heights"], available and args.dts)
         self.assertIs(caps["features"]["dts_uhd_objects"], available and args.dts_uhd)
+        self.assertIs(caps["features"]["dts_uhd_sync"], caps["abi_minor"] >= 99 and args.dts_uhd)
         self.assertIs(caps["psr_5_1"], caps["abi_minor"] >= 54 and caps["features"]["scene_render"])
         self.assertIs(caps["psr_auto"], caps["abi_minor"] >= 55 and caps["features"]["scene_render"])
         self.assertIs(caps["psr_extent"], caps["abi_minor"] >= 56 and caps["features"]["scene_render"])

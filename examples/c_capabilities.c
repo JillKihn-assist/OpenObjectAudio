@@ -25,7 +25,7 @@ static const char* const feature_names[] = {
     "mpegh_fd_prediction", "ac4_ajoc_group_timing", "mpegh_fd_hoa_directions", "ac4_hfr", "ac4_presentation", "ac4_playback",
     "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors", "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman",
     "ac4_oamd_width", "mpegh_fd_hoa_codebook",
-    "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction"};
+    "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction", "dts_uhd_sync"};
 enum { FEATURE_COUNT = sizeof(feature_names) / sizeof(feature_names[0]) };
 
 static void print_string(const char* text) {

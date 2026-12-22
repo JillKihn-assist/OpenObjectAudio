@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Iterable, Iterator, Mapping
 if TYPE_CHECKING:
     from .ac4 import Ac4Playback, Ac4Reader
     from .adm import AdmTransport
-    from .dts import UhdAdjustment
+    from .dts import DtsUhdSync, UhdAdjustment
     from .mpegh import MpeghReader
 
 __all__ = ["Library", "Decoder", "StreamConfig", "Frame", "Speaker", "Error", "CapabilityError",
@@ -50,7 +50,8 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "mpegh_fd_prediction", "ac4_ajoc_group_timing", "mpegh_fd_hoa_directions", "ac4_hfr",
             "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors",
             "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman",
-            "ac4_oamd_width", "mpegh_fd_hoa_codebook", "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction"]
+            "ac4_oamd_width", "mpegh_fd_hoa_codebook", "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction",
+            "dts_uhd_sync"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -70,7 +71,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "ac4_hfr": 84, "ac4_presentation": 85, "ac4_playback": 86, "mpegh_fd_hoa_variable": 86,
                  "mpegh_fd_hoa_vectors": 87, "ac4_grouped_channels": 88, "ac4_embedded": 89,
                  "mpegh_fd_hoa_huffman": 89, "ac4_oamd_width": 90, "mpegh_fd_hoa_codebook": 90,
-                 "ac4_oamd_anchors": 91, "mpegh_fd_hoa_spatial_prediction": 91}
+                 "ac4_oamd_anchors": 91, "mpegh_fd_hoa_spatial_prediction": 91, "dts_uhd_sync": 99}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -295,7 +296,8 @@ TABLE = [
     ("ac4_playback_reset", (I32, P, U64), 86), ("ac4_playback_diagnostic", (I32, P, P), 86),
     ("ac4_playback_select", (I32, P, U32), 86),
     ("ac4_width_gains", (I32, U32, P, P, F64, P, P, U32), 90),
-    ("ac4_anchor_gains", (I32, U32, P, P, F64, P, P, P, P, U32), 91)]
+    ("ac4_anchor_gains", (I32, U32, P, P, F64, P, P, P, P, U32), 91),
+    ("dts_uhd_find_sync", (I32, P, U32, U32, P), 99)]
 
 
 class Table(C.Structure):
@@ -1046,6 +1048,14 @@ class Library:
         """A reader of raw IAMF bytes (ABI 1.3). See ooa.iamf.IamfReader."""
         from .iamf import IamfReader
         return IamfReader(self, presentation=presentation, epoch=epoch, start_sample=start_sample)
+
+    def dts_uhd_find_sync(self, data: bytes | bytearray | memoryview, *, at_end: bool = False) -> DtsUhdSync:
+        """Locate a complete sync AU in a raw DTS-UHD byte window (ABI 1.99).
+        On ooa.NEED_INPUT retain data from the returned byte offset and append
+        more input. Set at_end=True for the final window. See ooa.dts.DtsUhdSync.
+        """
+        from .dts import find_uhd_sync
+        return find_uhd_sync(self, data, at_end=at_end)
 
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,

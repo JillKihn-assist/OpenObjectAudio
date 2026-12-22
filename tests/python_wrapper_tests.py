@@ -588,6 +588,65 @@ class WrapperTests(unittest.TestCase):
                 self.assertEqual(status, ooa.OK if features[feature] else -4)
                 self.assertEqual(bool(reader), features[feature])
 
+    def test_dts_uhd_sync_windows(self):
+        if not hasattr(self.library, "dts_uhd_find_sync"):
+            self.skipTest("Python package predates DTS-UHD sync search")
+        find = self.library.dts_uhd_find_sync
+        key = "dts_uhd_sync"
+        enabled = self.library.abi >= (1, 99) and self.library.capabilities()["dts_uhd_objects"]
+        self.assertEqual(self.library.capabilities()[key], enabled)
+        with patch.object(self.library, "abi", (1, 98)):
+            self.assertIsNone(self.library.feature_support(key))
+            with self.assertRaises(ooa.CapabilityError) as old:
+                find(b"")
+            self.assertFalse(old.exception.recognized)
+        if not enabled:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                find(b"")
+            self.assertEqual(missing.exception.feature, key)
+            self.assertEqual(missing.exception.recognized, self.library.abi >= (1, 99))
+            return
+
+        from ooa.dts import DtsUhdSync
+        with self.assertRaises(TypeError):
+            find(b"", at_end=2)
+        self.assertEqual(find(b""), DtsUhdSync(ooa.NEED_INPUT, 0, 4, 0, 0, False, 0, 0))
+        sync = ace.frame(ace.spectral(True, False), True, rate=44100)
+        predictive = ace.frame(ace.spectral(True, True), True, sync=False)
+        bad = bytearray(sync)
+        bad[10] ^= 1  # FTOC CRC.
+        prefix = b"\x00" + predictive + bad
+        window = bytearray(prefix + sync)
+        # Retain the candidate, including a partial sync word, and reoffer
+        # it with the remaining bytes. Count required_bytes from the candidate.
+        for cut in range(len(sync)):
+            with self.subTest(cut=cut):
+                part = memoryview(window)[:len(prefix) + cut]
+                pending = find(part)
+                self.assertEqual((pending.status, pending.offset), (ooa.NEED_INPUT, len(prefix)))
+                self.assertGreater(pending.required_bytes, cut)
+                self.assertLessEqual(pending.required_bytes, len(sync))
+                if cut < 4:
+                    self.assertEqual(pending.required_bytes, 4)
+                if cut >= 11:
+                    self.assertEqual(pending.required_bytes, len(sync))
+                self.assertEqual(find(part, at_end=True), DtsUhdSync(ooa.END, len(part), 0, 0, 0, False, 0, 0))
+                found = find(bytes(part[pending.offset:]) + sync[cut:] + predictive)
+                self.assertEqual((found.status, found.offset, found.frame_bytes, found.ftoc_bytes),
+                                 (ooa.OK, 0, len(sync), 11))
+                self.assertEqual((found.full_channel, found.sample_rate, found.sample_count), (True, 44100, ace.N))
+
+        found = find(window, at_end=True)
+        self.assertEqual((found.status, found.offset), (ooa.OK, len(prefix)))
+        if self.library.can_decode_dts_native_ace():
+            with self.library.dts_reader(presentation="native_ace_v1", source_byte_offset=found.offset) as reader:
+                unit = window[found.offset:found.offset + found.frame_bytes]
+                frame, = reader.decode([unit])
+                with frame:
+                    self.assertEqual(frame.info().source_byte_offset, found.offset)
+                    for ch, plane in enumerate(frame.copy().planes):
+                        ace.compare(plane, ace.expected(True, 1)[ch], ch)
+
     def test_dts_reader_capability(self):
         features = self.library.capabilities()
         report = self.library.capability_report()
@@ -4523,6 +4582,13 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertEqual(meta.uhd_pbr, DtsUhdPbr(offsets[i] is not None, offsets[i], delays[i],
                                                              131072 if i else None, sent[i], buffered[i], i < 3))
                     self.assertEqual((info.access_unit, info.source_byte_offset), (i, position))
+                    if not i and self.features.get("dts_uhd_sync"):
+                        # The first physical AU contains only 12 XLL bytes, well
+                        # before the first audible AU after the PBR delay.
+                        found = self.library.dts_uhd_find_sync(stream)
+                        self.assertEqual((found.status, found.offset, found.frame_bytes, found.full_channel),
+                                         (ooa.OK, 0, meta.access_unit_bytes, False))
+                        self.assertEqual((found.sample_rate, found.sample_count), (rate, count))
                     position += meta.access_unit_bytes
                     self.assertEqual((scene.start_sample, scene.sample_count, scene.sample_rate),
                                      ((i - 3) * count, count, rate))

@@ -831,6 +831,43 @@ void print_uhd_pbr(const DtsUhdPbr& pbr, const DtsUhdObjectFrame& metadata) {
     std::cout << ']';
 }
 
+void inspect_uhd_sync(Input& input) {
+    std::uint64_t last_end{};
+    while (!input.peek(1).empty()) {
+        const auto sync = find_dts_uhd_sync(input.view(), input.eof());
+        if (sync.status == DtsProbeStatus::end) return;
+        input.advance(sync.offset);
+        if (sync.status == DtsProbeStatus::need_more) {
+            input.peek(sync.required_bytes);
+            continue;
+        }
+
+        // Seed the matching probe at the sync AU. Walk physical frames,
+        // including predictions, until a boundary fails. Retry that same
+        // byte with fresh state: a new stream can start without a gap.
+        const auto follow = [&](auto probe) {
+            for (;;) {
+                const auto result = probe.probe_frame(input.view(), input.eof());
+                if (result.status == DtsProbeStatus::need_more) {
+                    input.peek(result.required_bytes);
+                    continue;
+                }
+                if (result.status != DtsProbeStatus::frame_ready) return;
+                const auto& frame = result.frame;
+                if (frame.sync_frame)
+                    std::cout << R"({"offset":)" << input.offset << R"(,"frame_bytes":)" << frame.frame_bytes
+                              << R"(,"ftoc_bytes":)" << frame.ftoc_bytes << R"(,"full_channel":)" << sync.full_channel
+                              << R"(,"sample_rate":)" << frame.sample_rate << R"(,"sample_count":)" << frame.samples
+                              << R"(,"skipped_bytes":)" << input.offset - last_end << "}\n";
+                input.advance(result.consumed_bytes);
+                last_end = input.offset;
+            }
+        };
+        if (sync.full_channel) follow(DtsUhdProbe{});
+        else follow(DtsUhdDirectoryProbe{});
+    }
+}
+
 void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<unsigned> presentation,
                          DtsUhdNewPoints new_points, DtsUhdBedOrder bed_order) {
     DtsUhdDirectoryProbe probe;
@@ -2209,6 +2246,7 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 
 constexpr const char* usage =
     "ooa_streams inspect dts|dts-uhd INPUT\n"
+    "ooa_streams inspect dts-uhd-sync INPUT  (scan raw bytes for DTS-UHD sync access units)\n"
     "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
 #ifdef OOA_HAVE_AC4_ASF
     "ooa_streams decode ac4-asf|ac4-objects|ac4-ajoc-core"
@@ -2418,7 +2456,7 @@ int main(int argc, char** argv) {
         argc -= 2;
     }
     if (!(inspecting || packing || unpacking || decoding || extracting) || argc < first_option ||
-        (argc - first_option) % 2 || ((earcon || unpacking) && argc != first_option) ||
+        (argc - first_option) % 2 || ((earcon || unpacking || format == "dts-uhd-sync") && argc != first_option) ||
         std::any_of(argv + 3, argv + first_option, is_option)) {
         std::cerr << usage;
         return 2;
@@ -2663,6 +2701,7 @@ int main(int argc, char** argv) {
             else
 #endif
             if (earcon) earcons(input, nullptr, std::cout);
+            else if (format == "dts-uhd-sync") inspect_uhd_sync(input);
             else if (format == "dts-uhd-objects")
                 inspect_uhd_objects(input, source_index.value_or(DtsUhdIndexWidth::automatic), presentation,
                                     new_points.value_or(DtsUhdNewPoints::strict), bed_order.value_or(DtsUhdBedOrder::strict));

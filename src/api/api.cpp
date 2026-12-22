@@ -83,6 +83,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         }
         break;
 #ifdef OOA_HAVE_DTS_STREAMS
+    case OOA_CAP_DTS_UHD_SYNC:
     case OOA_CAP_DTS_UHD_OBJECTS:
 #endif
 #ifdef OOA_HAVE_DTS
@@ -216,7 +217,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION)
+        if (q.feature > OOA_CAP_DTS_UHD_SYNC)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -383,7 +384,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          ac4_playback_diagnostic,
                          ac4_playback_select,
                          ac4_width_gains,
-                         ac4_anchor_gains};
+                         ac4_anchor_gains,
+                         dts_uhd_find_sync};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

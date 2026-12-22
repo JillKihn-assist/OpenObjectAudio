@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 98u
+#define OOA_ABI_MINOR 99u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -266,7 +266,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        /* ABI 1.90. Independent opt-ins for AC-4 and MPEG-H. */
        OOA_CAP_AC4_OAMD_WIDTH, OOA_CAP_MPEGH_FD_HOA_CODEBOOK,
        /* ABI 1.91. Spatial prediction uses the HOA direction table. */
-       OOA_CAP_AC4_OAMD_ANCHORS, OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION };
+       OOA_CAP_AC4_OAMD_ANCHORS, OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION,
+       OOA_CAP_DTS_UHD_SYNC };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -2510,6 +2511,16 @@ typedef struct {
     uint32_t spectral_profile;
 } ooa_dts_ace_info;
 
+/* ABI 1.99. offset is the discardable prefix of this window. On NEED_INPUT
+   retain the suffix and extend it to required_bytes total. On OK, frame_bytes
+   is the physical AU length starting at offset, including PBR smoothing.
+   full_channel selects the full channel-based (1) or general (0) mix. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t offset, required_bytes, frame_bytes, ftoc_bytes;
+    uint32_t full_channel, sample_rate, sample_count;
+} ooa_dts_uhd_sync;
+
 /* create/receive clear the output handle before validation. Frame getters,
    retain and release may run concurrently while the caller owns a reference.
    pending_config views survive repeated reads and finish until their pending
@@ -2886,6 +2897,14 @@ typedef struct {
                                           const ooa_ac4_zone* zone, double divergence,
                                           const ooa_ac4_width* width, const ooa_ac4_anchor* anchor,
                                           const ooa_ac4_screen* screen, double* gains, uint32_t channels);
+    /* ABI 1.99. Worker thread, stateless. Query OOA_CAP_DTS_UHD_SYNC with
+       zero flags. Search raw bytes for the first supported sync AU after
+       loss of framing. at_end=1 skips incomplete candidates and returns END
+       if none remain. Supply out through required_bytes or later. A sync AU
+       establishes framing only. Reset the reader with a new source clock
+       and apply the codec's preroll before using PCM. */
+    ooa_status(OOA_CALL* dts_uhd_find_sync)(const uint8_t* data, uint32_t byte_count,
+                                           uint32_t at_end, ooa_dts_uhd_sync* out);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

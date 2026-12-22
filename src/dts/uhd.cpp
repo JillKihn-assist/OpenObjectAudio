@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_uhd_probe.hpp>
+#include <ooa/dts_uhd_directory.hpp>
+
+#include <algorithm>
+#include <array>
 
 #include "uhd_fields.hpp"
 
@@ -88,6 +92,42 @@ DtsUhdProbeResult DtsUhdProbe::probe_frame(Bytes bytes, bool at_end) noexcept {
 
 DtsUhdProbeResult probe_dts_uhd_frame(Bytes bytes, bool at_end) noexcept {
     return inspect(bytes, at_end, 0);
+}
+
+DtsUhdSyncResult find_dts_uhd_sync(Bytes bytes, bool at_end) {
+    constexpr std::array<std::uint8_t, 4> marker{0x40, 0x41, 0x1b, 0xf2};
+    const auto size = bytes.size();
+    while (bytes.size() >= marker.size()) {
+        const auto match = std::search(bytes.begin(), bytes.end(), marker.begin(), marker.end());
+        if (match == bytes.end()) {
+            bytes = bytes.last(marker.size() - 1);
+            break;
+        }
+        bytes = bytes.subspan(match - bytes.begin());
+        const auto offset = size - bytes.size();
+        BitReader bits(bytes);
+        const auto ftoc = dts::read_ftoc(bytes, bits, std::nullopt, false);
+        if (ftoc.required) {
+            if (!at_end) return {Status::need_more, offset, ftoc.required};
+        } else if (ftoc.error.empty()) {
+            const bool full = ftoc.mix == dts::UhdMix::full_channel;
+            const auto locate = [&](const auto& probe) {
+                const auto& f = probe.frame;
+                return DtsUhdSyncResult{probe.status, offset, probe.required_bytes, f.frame_bytes,
+                                        f.ftoc_bytes, full, f.sample_rate, f.samples};
+            };
+            auto result = full ? locate(probe_dts_uhd_frame(bytes, at_end))
+                               : locate(DtsUhdDirectoryProbe{}.probe_frame(bytes, at_end));
+            if (result.status == Status::frame_ready) return result;
+            if (result.status == Status::need_more) return {Status::need_more, offset, result.required_bytes};
+        }
+        // TS 103 491 §6.4.18. A false sync gives no trustworthy frame length.
+        // The sync word has no overlapping prefix, even for byte-aligned input.
+        bytes = bytes.subspan(marker.size());
+    }
+    if (at_end) return {Status::end, size};
+    while (!std::equal(bytes.begin(), bytes.end(), marker.begin())) bytes = bytes.subspan(1);
+    return {Status::need_more, size - bytes.size(), marker.size()};
 }
 
 } // namespace ooa
