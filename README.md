@@ -82,9 +82,9 @@ Moonwake 是首个集成客户端。OOA 独立维护源码、接口、测试与�
 
 ## 传输与设备
 
-独立的 [`ooa_transport_host`](docs/TRANSPORT_API.md) 使用 C ABI 1.7，将已有的 AC-3、E-AC-3/JOC、DTS Core、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。[DTS-HD Type IV](docs/TRANSPORT_API.md#dts-hd-type-iv) 可选择八通道或双通道载波，支持 32、44.1、48 kHz 基础时钟。旧接收机可按节目[提取兼容 Core](docs/TRANSPORT_API.md#提取兼容-core)。TrueHD 使用 MAT 1.0。[`ooa_hdmi --edid`](docs/formats/hdmi.md) 可从 EDID 文件检查接收端音频声明。Windows 的 MAT 子格式选择只影响设备描述符。宿主可按完整周期或指定帧数取数据。
+独立的 [`ooa_transport_host`](docs/TRANSPORT_API.md) 使用 C ABI 1.8，将已有的 AC-3、E-AC-3/JOC、DTS Core、DTS-HD 和 TrueHD 压缩数据封装为 IEC 61937 载波。[DTS-HD Type IV](docs/TRANSPORT_API.md#dts-hd-type-iv) 可选择八通道或双通道载波，支持 32、44.1、48 kHz 基础时钟。旧接收机可按节目[提取兼容 Core](docs/TRANSPORT_API.md#提取兼容-core)。TrueHD 使用 MAT 1.0。[`ooa_hdmi --edid`](docs/formats/hdmi.md) 可从 EDID 文件检查接收端音频声明。Windows 的 MAT 子格式选择只影响设备描述符。宿主可按完整周期或指定帧数取数据。
 
-[DTS-UHD 多突发](docs/TRANSPORT_API.md#dts-uhd-多突发)提供实验性离线封装。工具可从裸流、普通 MP4 或分片 MP4 读取压缩帧，每帧拆为 1、2、4 或 8 个突发。`ooa_streams unpack dts-iv capture.iec output.dts` 可从文件或标准输入[恢复物理 AU](docs/TRANSPORT_API.md#接收-dts-type-iv)，逐帧报告起点、时长、暂停和名义延迟。录制从半帧开始或中途丢失数据时，可加 [`--resync`](docs/TRANSPORT_API.md#从任意字节恢复) 查找下一处同步起点。[软件接收测试](docs/formats/dts-transport-reference.md)核对停送、恢复和常规裸流时间戳。硬件接收机互通待验证。
+[DTS-UHD 多突发](docs/TRANSPORT_API.md#dts-uhd-多突发)提供实验性离线封装。工具可从裸流、普通 MP4 或分片 MP4 读取压缩帧，每帧拆为 1、2、4 或 8 个突发。`ooa_streams unpack dts-iv capture.iec output.dts` 可从文件或标准输入[恢复物理 AU](docs/TRANSPORT_API.md#接收-dts-type-iv)，逐帧报告起点、时长、暂停和名义延迟。录制从半帧开始或中途丢失数据时，可加 [`--resync`](docs/TRANSPORT_API.md#从任意字节恢复) 查找下一处同步起点。带有逐块采集时钟的录制可用 [`--clock`](docs/TRANSPORT_API.md#用采集时钟检测整帧丢失) 检测完整 AU 丢失，分别报告缺失帧数和丢弃字节数。[软件接收测试](docs/formats/dts-transport-reference.md)核对停送、恢复和常规裸流时间戳。硬件接收机互通待验证。
 
 [DTS-UHD 接收对照](docs/TRANSPORT_API.md#dts-uhd-的-iec-软件接收)中，通用 IEC 解析器能提取分片。选择 `--uhd-payload fefe` 后，Amlogic 扫描器也能提取音频块。[Media3](docs/TRANSPORT_API.md#连续-fefe-输入与时钟)能从这些分片还原 Profile 2 音频帧，时间戳由接收适配器按每帧首片提供。
 
