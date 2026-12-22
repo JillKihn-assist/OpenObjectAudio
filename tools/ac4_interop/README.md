@@ -35,19 +35,44 @@ python3 -B tools/ac4_interop/verify.py --icl "$work/icl-ref" --libooa "$LIBOOA" 
 
 ### 拼接时钟的差异
 
-`splice_clocks` 单列传输索引 11 的四组切源输入。第二组的首片序号为 0。后续从 1 恢复时，双方的两片输出为 801 点，四片输出为 1,602 点。若恢复到另一个相位，结果如下。
+`splice_clocks` 用三个完整编码帧观察切源，第二帧的首片序号为 0。分数帧率下，每种组合交叉选择五种继承相位与五种恢复相位。报告保存各组传输序号、输入摘要和双方的三帧长度。下表按 OOA 减 ICL Forge 统计第二帧长度的差值。
 
-| 两组传输序号 | OOA 每组点数 | ICL Forge 每组点数 |
-| --- | --- | --- |
-| 0、1、0、7 | 800、802 | 800、801 |
-| 0、1、2、3、0、17、18、19 | 1,601、1,603 | 1,601、1,602 |
+| 传输索引 | 每帧片数 | −1 点 | 相同 | +1 点 |
+| --- | ---: | ---: | ---: | ---: |
+| 8 | 2 | 4 | 17 | 4 |
+| 11 | 2 | 6 | 13 | 6 |
+| 11 | 4 | 4 | 17 | 4 |
 
-OOA 使用 [Part 2 §5.11 表 47](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=110)的传输帧时钟。首片 0 继承上一传输帧的下一相位，随后按实际序号恢复。[ICL Forge 的解释](https://github.com/iainchesworthlabs/iclforge/blob/ab43041f4aff21daaeb1b44b99961d639a3be79a/libs/ac4/ERRATA.md#L451-L470)按整组的编码序号定相。这两种跳相仍需外部编码器及解码参考裁定。
+例如索引 11 的两片输入序号为 `0,1 / 0,7 / 8,9` 时，两端依次交付 800、802、801 点与 800、801、801 点。75 组的前后两帧长度始终相同。拼接帧长度差会保留在后续累计样本位置中。
 
-## 结果口径
+OOA 使用 [Part 2 §5.11 表 47](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=110)的传输帧时钟。首片 0 继承上一传输帧的下一相位，随后按实际序号恢复。[ICL Forge 的解释](https://github.com/iainchesworthlabs/iclforge/blob/ab43041f4aff21daaeb1b44b99961d639a3be79a/libs/ac4/ERRATA.md#L451-L470)按整组的编码序号定相。两种定相规则在 28 组切源时产生差异，仍需外部编码器与解码参考裁定。
 
-- Core 使用第一段 OAMD，Full 使用第二段。Core 在四路及以上显式启用 Qin 顺序。[ICL Forge 的实现说明](https://github.com/iainchesworthlabs/iclforge/blob/ab43041f4aff21daaeb1b44b99961d639a3be79a/libs/ac4/ERRATA.md#L3019-L3027)也采用这一读法。对照按交付顺序逐路进行，保留每路的谱线与幅度差别。
-- `metadata_lag` 是参考库报告的延迟。脚本在此偏移处逐条核对更新时间、渐变长度、信号序号、LFE 身份、活动状态、增益、优先级及全频对象的三维位置。`after_window` 统计八帧节目结束时仍在参考库内部的更新。另起进程重放，索引 13 追加两帧编码静音，其余索引有延后更新时追加六帧。续帧的音频与元数据均按正常语法编码，保留矩阵，无新位置更新。确认原窗口的时钟、属性和 PCM 完全相同后，核对延后的全部属性。`continuation_sha256` 记录这六帧的摘要。
-- 索引 13 下，ICL Forge 的 OAMD 相对 OOA 延后 1,313 点，PCM 则延后 2,337 点。两者相差半个 IMDCT 帧，来自两套输出时间原点的选择。每组记录 `metadata_lag_only_max`，反映对 PCM 仅平移 1,313 点时的最大误差。两套接口的音频与属性同步关系仍有差异。
-- OOA 保留 IMDCT 数值尺度，[参考库](https://github.com/iainchesworthlabs/iclforge/blob/ab43041f4aff21daaeb1b44b99961d639a3be79a/libs/ac4/src/decoder/pcm/substream_pcm.cpp#L36-L52)以 1 为满刻度。脚本将参考 PCM 乘 32,768 后按 `pcm_lag` 比较，同时用共同区间的最小二乘估计 `measured_scale`。每路误差上限是该路 OOA 峰值的 4×10⁻⁷。
-- 两库在首个控制时隙附近的输出有差异。[QMF 时钟](../../docs/formats/ac4-ajoc.md#qmf-时钟与边界)的合成窗长 640 点，索引 13 的起点裁去 289 点。把剩余部分向上取到 32 点网格，头 352 点单列 `startup_max`。其余共同区间统计 `max_abs` 和 `max_relative`。末尾 2,337 个采样点由续帧排空后另记 `tail_max`，也计入 `max_abs`。原始窗口内的八帧为统计范围。
+## 分别测量 OAMD 和 PCM 延迟
+
+延迟按 ICL Forge 样本位置减去 OOA 样本位置计算。正值表示同一事件在 ICL Forge 的输出中较晚出现。Core 使用第一段 OAMD，Full 使用第二段。四路及以上的 Core 显式启用 [Qin 顺序](https://github.com/iainchesworthlabs/iclforge/blob/ab43041f4aff21daaeb1b44b99961d639a3be79a/libs/ac4/ERRATA.md#L3019-L3027)。信号按交付顺序逐路比较。
+
+### 属性更新
+
+按 [Part 2 §5.9.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=98)，将帧内更新偏移加到所属编码帧的首样本位置。脚本在两条完整时间线上按时刻和信号序号配对，核对渐变长度、LFE 身份、活动状态、增益、优先级及全频对象的三维位置。所有配对的样本差必须相同，该差记为 `metadata_lag`。随后与参考库报告的 `reported_latency` 核对。
+
+`after_window` 统计八帧节目结束时仍待交付的更新。索引 13 另起进程重放并追加两帧编码静音，其他索引在更新尚未交齐时追加六帧。续帧保留矩阵，无新位置更新，摘要记为 `continuation_sha256`。重放须保持原窗口的时钟、属性与 PCM 完全相同。跨帧更新按实际交付位置计时。
+
+### 波形
+
+索引 13 的每帧长 2,048 点。OOA 保留 IMDCT 数值尺度，[参考库](https://github.com/iainchesworthlabs/iclforge/blob/ab43041f4aff21daaeb1b44b99961d639a3be79a/libs/ac4/src/decoder/pcm/substream_pcm.cpp#L36-L52)以 1 为满刻度。脚本将参考 PCM 乘 32,768，以 OOA 的第 2 至第 7 帧为模板，在参考端的十帧输出中搜索全部整数偏移。范围为 −2,048 至 +6,144 点，包含实测位置前后各一整帧的候选。
+
+先用模板中绝对值最大的样本筛选候选，再逐点核对全部信号。每路误差须小于该路 OOA 对照区间峰值的 4×10⁻⁷。全体信号须有唯一共同偏移 `pcm_lag`，无解或多解均报错。搜索仅使用波形，完成后再核对两种延迟及差值。
+
+[QMF 合成窗](../../docs/formats/ac4-ajoc.md#qmf-时钟与边界)长 640 点，索引 13 的起点裁去 289 点。把剩余部分向上取到 32 点网格，头 352 点单列 `startup_max`。其余八帧窗口内的样本均按实测偏移核对，统计 `max_abs`、`max_relative` 和最小二乘尺度 `measured_scale`。由续帧排空的末尾样本另记 `tail_max`，也计入 `max_abs`。
+
+### 固定参考版本的结果
+
+启用 `--hfr` 时，Core 和 Full 合计 328 组、24,384 条更新，其中 1,484 条在原窗口之后交付。索引 13 的 184 组波形均测得以下延迟，覆盖 44.1 和 48 kHz。
+
+| 字段 | 样本数 |
+| --- | ---: |
+| `metadata_lag` | 1,313 |
+| `pcm_lag` | 2,337 |
+| `pcm_minus_metadata_lag` | 1,024 |
+
+将两端 PCM 对齐后，ICL Forge 的属性更新比 OOA 早半个 IMDCT 帧。`metadata_lag_only_max` 保留仅按属性延迟平移 PCM 时的最大误差。[Part 1 §6.2.18](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=272)将组合缓冲区的半帧位置作为建议的音视频时间戳参考点。两种延迟分别成立，音频与属性的相对时序仍有差异。

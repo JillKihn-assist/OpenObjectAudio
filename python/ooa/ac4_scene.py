@@ -6,11 +6,11 @@ from array import array
 from collections import deque
 from contextlib import ExitStack, closing, nullcontext
 import ctypes as C
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain, groupby
 from typing import Iterable, Iterator
 
-from . import CapabilityError, Error, FEATURES, OK
+from . import CapabilityError, Error, FEATURES, OK, unsigned
 from .ac4 import Ac4Block, Ac4Interval, Anchor, ObjectUpdate, Width, Zone
 from .render import LAYOUTS, RenderedBlock, Renderer
 from .scene import AdmDirectSpeaker, Element, Endpoint, GainRamp, SceneFrame, Update
@@ -141,8 +141,41 @@ def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: 
                       tuple(ids), tuple(planes), tuple(elements))
 
 
+def _object_windows(blocks: Iterable[Ac4Block], advance: int) -> Iterator[Ac4Block]:
+    """Group unshifted events with the PCM window that will render them."""
+    previous = None
+    for block in blocks:
+        if not block.oamd_bound or not block.object_count:
+            raise ValueError("AC-4 rendering requires object signals with bound OAMD")
+        if advance > block.frames:
+            raise ValueError("OAMD advance exceeds one decoded audio frame")
+        if previous is not None:
+            if (block.start_sample != previous.start_sample + previous.frames or block.epoch != previous.epoch or
+                    block.sample_rate != previous.sample_rate or block.channels != previous.channels or
+                    block.channel_mode != previous.channel_mode):
+                raise ValueError("expected contiguous AC-4 blocks of one epoch, rate and object layout")
+            if block.sequence_counter != 0:
+                if block.presentation_id != previous.presentation_id:
+                    raise ValueError("render each AC-4 presentation in a separate iterator")
+                if advance:
+                    # Offsets are still on the coded clock, relative to the
+                    # earlier block. Events at the cut stay in the next block.
+                    early = tuple(replace(u, sample_offset=u.sample_offset + previous.frames)
+                                  for u in block.object_updates if u.sample_offset < advance)
+                    if early:
+                        previous = replace(previous, object_updates=previous.object_updates + early)
+                        block = replace(block, object_updates=block.object_updates[len(early):])
+            if advance:
+                yield previous
+        if not advance:
+            yield block
+        previous = block
+    if advance and previous is not None:
+        yield previous
+
+
 def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
-                   screen: Ac4Screen | None = None) -> Iterator[RenderedBlock]:
+                   screen: Ac4Screen | None = None, oamd_advance_samples: int = 0) -> Iterator[RenderedBlock]:
     """Render consecutive AC-4 AUs with bound OAMD.
 
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
@@ -153,6 +186,9 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     updates. The default screen spans the room. Distance is metadata only.
     Other objects use snap before divergence and width. A dedicated LFE
     feeds only the LFE speaker and is omitted on stereo.
+    Set oamd_advance_samples for a measured delay of metadata relative
+    to PCM, in output samples. A positive advance buffers one additional
+    audio frame and must fit in every block. A splice starts a new timeline.
     Give each presentation its own iterator, including unselected intervals.
     Start a new iterator after a seek. To retain history, pass preroll AUs through
     this iterator and discard their rendered output. Each yielded block owns its
@@ -160,13 +196,12 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     """
     if layout == "binaural":
         raise ValueError("AC-4 point rendering requires a loudspeaker layout")
-    stream = iter(blocks)
+    advance = unsigned("oamd_advance_samples", oamd_advance_samples, 32)
+    stream = _object_windows(blocks, advance)
     first = next(stream, None)
     if first is None:
         return
     ramps: dict[int, _Ramp] = {}
-    expected = first.start_sample
-    current_id = first.presentation_id
     origin = 0
     zones = library._capability(FEATURES.index("ac4_oamd_zones")).supported
     divergence = library._capability(FEATURES.index("ac4_oamd_divergence")).supported
@@ -178,23 +213,14 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
         layout, sample_rate=first.sample_rate, epoch=first.epoch, adm_cartesian="allocentric")
     with legacy as panner, library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch) as renderer:
         for block in chain((first,), stream):
-            if not block.oamd_bound or not block.object_count:
-                raise ValueError("AC-4 rendering requires object signals with bound OAMD")
             if not anchors and any(u.screen_factor for u in block.object_updates):
                 raise CapabilityError("ac4_oamd_anchors")
             if not width and any(any(u.width) for u in block.object_updates):
                 raise CapabilityError("ac4_oamd_width")
             if not divergence and any(u.divergence for u in block.object_updates):
                 raise CapabilityError("ac4_oamd_divergence")
-            if (block.start_sample != expected or block.epoch != first.epoch or
-                    block.sample_rate != first.sample_rate or block.channels != first.channels or
-                    block.channel_mode != first.channel_mode):
-                raise ValueError("expected contiguous AC-4 blocks of one epoch, rate and object layout")
             if block.sequence_counter == 0:
                 ramps.clear()
-                current_id = block.presentation_id
-            elif block.presentation_id != current_id:
-                raise ValueError("render each AC-4 presentation in a separate iterator")
             planes = tuple(array("f") for _ in renderer.speakers)
             if panner is None:
                 points = _zone_targets(library, layout, block, playback_screen)
@@ -209,7 +235,10 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
                     dest.extend(src)
 
             begin = 0
-            for at, group in groupby(block.object_updates, key=lambda update: update.sample_offset):
+            for offset, group in groupby(block.object_updates, key=lambda update: update.sample_offset):
+                # Keep the original ramp phase even for updates that
+                # started before the first sample after entry or a splice.
+                at = offset - advance
                 if at > begin:
                     append(begin, at)
                 t = block.start_sample + at
@@ -222,9 +251,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
                     start = old.previous(t) if old else (0.0,) * len(target)
                     # OOA's D+1 convention puts the old gain one sample before activation.
                     ramps[u.signal_index] = _Ramp(t - 1, t + u.ramp_samples, start, target)
-                begin = at
+                begin = max(0, at)
             append(begin, block.frames)
-            expected += block.frames
             yield RenderedBlock(block.start_sample, (0, block.frames), planes)
         renderer.drain()
 

@@ -165,6 +165,40 @@ class Ac4Scene(unittest.TestCase):
             self.assertFalse(any(output.planes[0][128:]))
             self.assertEqual(output.planes[1][128:], block.pcm[128:])
 
+    def test_adaptive_ajoc_half_frame_advance(self):
+        if not library.capabilities().get("ac4_ajoc_adaptive"):
+            self.skipTest("requires adaptive A-JOC")
+        from fixtures.ac4_adaptive import packet, timing
+
+        # Pan the first reconstructed row hard left or right. The second
+        # is inactive. Each sequence zero starts a fresh 1536-sample ramp.
+        def unit(seq, offset, x):
+            fields = timing(offset % 32, (offset // 32, 0 if seq else 2))
+            fields += [(0, 2), (1, 1), (0, 3)] if seq else [(1, 2)]
+            fields += [(x, 6), (0, 6), (0, 5), (3, 2), (0, 1), (2, 2)]
+            return packet(1, False, seq, index=13, umx=fields)
+
+        packets = [unit(0, 0, 0), unit(1, 0, 62), unit(2, 1023, 0),
+                   unit(3, 1024, 62), unit(4, 2047, 0), unit(0, 0, 62)]
+        with library.ac4_reader(ajoc="adaptive") as reader:
+            blocks = list(reader.decode(packets))
+        sources = [b.pcm[:] for b in blocks]
+        self.assertTrue(all(any(pcm[::2]) for pcm in sources))
+        for advance in (0, 1024):
+            options = {"oamd_advance_samples": advance} if advance else {}
+            outputs = list(render_objects(library, iter(blocks), layout="2.0", **options))
+            self.assertEqual([(o.start_sample, o.sample_count) for o in outputs],
+                             [(i * 2048, 2048) for i in range(6)])
+            for i, (source, out) in enumerate(zip(sources, outputs)):
+                for j, value in enumerate(source[::2]):
+                    # Evaluate the authored trajectory at the advanced time
+                    # within this segment, keeping the original PCM sample.
+                    t = (0 if i == 5 else i * 2048) + j + advance
+                    side = int(i == 5 or 2048 <= t < 5119 or 7168 <= t < 10239)
+                    self.assertAlmostEqual(out.planes[side][j], value * min(1, (t + 1) / 1537), delta=1e-9)
+                    self.assertEqual(out.planes[1 - side][j], 0)
+        self.assertEqual([b.pcm for b in blocks], sources)
+
     def test_single_program_id_after_splice(self):
         before = [frame(1, seq, presentation_id=0, independent=seq == 100) for seq in (100, 101)]
         after = [frame(1, seq, presentation_id=1, independent=seq == 0) for seq in (0, 1)]

@@ -16,6 +16,9 @@ from fixtures.ac4_adaptive import packet, timing  # noqa: E402
 from fixtures.ac4_hfr import RATES, fragment  # noqa: E402
 from ooa import Library  # noqa: E402
 
+PCM_SCALE = 32768  # ICL Forge reports full-scale units, OOA keeps IMDCT units.
+RELATIVE_LIMIT = 4e-7
+
 
 def reference(executable, mode, data, fraction=1):
     args = [executable, mode]
@@ -39,26 +42,67 @@ def reference(executable, mode, data, fraction=1):
     return frames, sorted(updates), np.frombuffer(result.stdout, np.float32)
 
 
-def compare_pcm(blocks, reference_pcm, latency):
+def measure_metadata_lag(expected, updates):
+    # Complete timelines are ordered by absolute sample and signal. Matching
+    # by frame would lose updates carried across one or more AU boundaries.
+    if not expected or len(updates) != len(expected):
+        raise AssertionError(f'Complete updates {len(updates)}/{len(expected)}')
+    delays = set()
+    for a, b in zip(updates, expected):
+        end = 7 if b[2] else 10  # LFE carries no position.
+        if a[1:5] != b[1:5] or not np.allclose(a[5:end], b[5:end], atol=1e-12, rtol=0):
+            raise AssertionError(f'OAMD ICL {a}, OOA {b}')
+        delays.add(a[0] - b[0])
+    if len(delays) != 1:
+        raise AssertionError(f'Inconsistent OAMD lags: {sorted(delays)}')
+    return delays.pop()
+
+
+def measure_pcm_lag(ooa, icl, frame, tolerance):
+    # Hold out both edge AUs. The search includes the neighbouring
+    # whole-frame shifts and uses no decoder latency or metadata.
+    probe = ooa[frame:-frame]
+    i, ch = np.unravel_index(np.abs(probe).argmax(), probe.shape)
+    # A candidate must match even the strongest sample. Check all
+    # surviving offsets across every signal, including quiet objects.
+    places = icl[i:i + len(icl) - len(probe) + 1, ch]
+    candidates = np.flatnonzero(np.abs(places * PCM_SCALE - probe[i, ch]) < tolerance[ch])
+    lag = None
+    for pos in candidates:
+        if np.all(np.abs(icl[pos:pos + len(probe)] * PCM_SCALE - probe) < tolerance):
+            if lag is not None:
+                raise AssertionError(f'Ambiguous PCM lags: {lag}, {pos - frame}')
+            lag = int(pos) - frame
+    if lag is None:
+        raise AssertionError('No common PCM lag across signals')
+    return lag
+
+
+def compare_pcm(blocks, reference_pcm, metadata_lag):
     # Index 13 only. Both rates have F=2048 and no sample rate conversion.
-    ooa = np.concatenate([np.frombuffer(b.pcm, np.float32) for b in blocks])
-    ooa = ooa.reshape(-1, blocks[0].channels).astype(float)
-    icl = reference_pcm.reshape(-1, blocks[0].channels, 2048)
+    frame = blocks[0].frames
+    pcm = np.concatenate([np.frombuffer(b.pcm, np.float32) for b in blocks])
+    x = pcm.reshape(-1, blocks[0].channels).astype(float)
+    icl = reference_pcm.reshape(-1, blocks[0].channels, frame)
     icl = icl.transpose(0, 2, 1).reshape(-1, blocks[0].channels).astype(float)
-    lag = latency + 1024
     # The synthesis window spans 640 points. OOA removes 289 from the first
     # controlled slot. Count that boundary separately through the next 32-point grid.
     start = 352
-    x, y = ooa, icl[lag:lag+len(ooa)]
-    residual = np.abs(x - y * 32768)
     peak = np.abs(x[start:]).max(axis=0)
+    lag = measure_pcm_lag(x, icl, frame, peak * RELATIVE_LIMIT)
+    # Check the pinned implementation only after measuring both clocks.
+    if metadata_lag != 1313 or lag - metadata_lag != frame // 2:
+        raise AssertionError(f'Index 13 lags: PCM {lag}, OAMD {metadata_lag}')
+    y = icl[lag:lag + len(x)]
+    residual = np.abs(x - y * PCM_SCALE)
     relative = residual[start:].max(axis=0) / peak
-    if not np.all((peak > 0) & (relative < 4e-7)) or not np.isfinite(residual).all():
+    if not np.all((peak > 0) & (relative < RELATIVE_LIMIT)) or not np.isfinite(residual).all():
         raise AssertionError(f'PCM peak-relative errors per signal: {relative}')
     # Measure the scale over the shared interior, without fitting individual tracks.
     gain = (x[start:] * y[start:]).sum() / (y[start:]**2).sum()
-    same_clock = x[start:] - icl[latency+start:latency+len(ooa)] * 32768
-    return dict(pcm_lag=lag, measured_scale=float(gain), compared=x[start:].size,
+    same_clock = x[start:] - icl[metadata_lag + start:metadata_lag + len(x)] * PCM_SCALE
+    return dict(pcm_lag=lag, pcm_minus_metadata_lag=lag - metadata_lag,
+                measured_scale=float(gain), compared=x[start:].size,
                 max_abs=float(residual[start:].max()), max_relative=float(relative.max()),
                 startup_values=x[:start].size, startup_max=float(residual[:start].max()),
                 tail_values=x[-lag:].size, tail_max=float(residual[-lag:].max()),
@@ -109,17 +153,16 @@ def compare(library, executable, mode, m, lfe, triple, index, rate, transmission
         if len(b.object_updates) != width:
             raise AssertionError(f'Frame {i}: expected one update per signal')
         for u in b.object_updates:
-            expected.append((start + u.sample_offset + latency, u.signal_index, lfe and u.signal_index == 0,
+            expected.append((start + u.sample_offset, u.signal_index, lfe and u.signal_index == 0,
                              u.ramp_samples, u.active, u.gain, u.priority, u.x, u.y, u.z))
         start += b.frames
-    # Account for reference-side latency, including delayed updates.
-    visible = [u for u in expected if u[0] < start]
-    if len(updates) != len(visible) or pcm.size != start * width:
-        raise AssertionError(f'Visible updates {len(updates)}/{len(visible)}, PCM {pcm.size}/{start * width}')
+    if pcm.size != start * width:
+        raise AssertionError(f'PCM {pcm.size}/{start * width}')
+    visible = len(updates)
     # Feed complete, silent AUs to drain delayed metadata and the QMF tail.
     # Verify that the original window stays unchanged on the second pass.
     continuation = b''
-    if index == 13 or len(visible) < len(expected):
+    if index == 13 or visible < len(expected):
         extra = 2 if index == 13 else 6
         continuation = encode((packet(m, lfe, i, index=index, rate=rate, triple=triple, silence='all',
                                       dmx=timing(0), umx=timing(0)) for i in range(8, 8+extra)), 8)
@@ -129,45 +172,55 @@ def compare(library, executable, mode, m, lfe, triple, index, rate, transmission
             raise AssertionError('Continuation changed earlier output')
         updates = later
         pcm = longer_pcm
-    if len(updates) != len(expected):
-        raise AssertionError(f'Complete updates {len(updates)}/{len(expected)}')
-    for a, b in zip(updates, expected):
-        end = 7 if b[2] else 10  # LFE carries no position.
-        if a[:5] != b[:5] or not np.allclose(a[5:end], b[5:end], atol=1e-12, rtol=0):
-            raise AssertionError(f'OAMD ICL {a}, OOA after delay {b}')
+    metadata_lag = measure_metadata_lag(expected, updates)
+    if metadata_lag != latency or visible != sum(u[0] < start for u in updates):
+        raise AssertionError(f'OAMD lag {metadata_lag}, reported {latency}, visible updates {visible}')
     row = dict(mode=mode, m=m, lfe=lfe, triple=triple, index=index, rate=rate,
                input_sha256=sha256(data).hexdigest(), frames=[b.frames for b in blocks],
-               metadata_lag=latency, matched_updates=len(expected), after_window=len(expected)-len(visible),
+               reported_latency=latency, metadata_lag=metadata_lag,
+               matched_updates=len(expected), after_window=len(expected) - visible,
                continuation_sha256=sha256(continuation).hexdigest() if continuation else None)
     if transmission:
         row.update(transmission_index=transport, rate_fraction=fraction, reference_values=start*width)
     if index == 13:
-        row.update(compare_pcm(blocks, pcm, latency))
+        row.update(compare_pcm(blocks, pcm, metadata_lag))
     return row
 
 
 def splice_clocks(library, executable):
-    # Index 11 has 2002 ticks at 240 kHz per transmitted AU. A splice at
-    # zero inherits the next phase, then the following counter may jump.
+    # Fractional transmission rates in Table 47. Compare a complete frame
+    # on each side of the cut, so relocking and a persistent shift differ.
     rows = []
-    for fraction, resume in ((2, 7), (4, 17)):
-        index = RATES[11, fraction]
-        unit = packet(5, True, 0, index=index, triple=True, wet=True)
-        for successor in (1, resume):
-            resumed = range(successor, successor+fraction-1)
-            counters = [*range(fraction), 0, *resumed]
-            parts = fragment(unit, 11, fraction, 0) + fragment(unit, 11, fraction, 0, next_seq=successor)
-            with library.ac4_reader(ajoc='adaptive', hfr=True) as reader:
-                actual = [b.frames for b in reader.decode(parts)]
-            frames, _, _ = reference(executable, 'full', b''.join(parts), fraction)
-            lengths = [f[2] for f in frames]
-            # Table 47, phases 0..4. Keep the external decoder's whole-unit
-            # interpretation visible even when it differs at a splice.
-            samples = (400, 400, 401, 400, 401)
-            expected = [sum(samples[:fraction]), samples[fraction] + sum(samples[c % 5] for c in resumed)]
-            if actual != expected or len(lengths) != 2 or (successor == 1 and lengths != actual):
-                raise AssertionError(f'Splice {counters}: ICL {lengths}, OOA {actual}, expected {expected}')
-            rows.append(dict(counters=counters, ooa=actual, icl=lengths, match=actual == lengths))
+    for index, fraction in ((8, 2), (11, 2), (11, 4)):
+        samples = (800, 801, 801, 801, 801) if index == 8 else (400, 400, 401, 400, 401)
+        unit = packet(5, True, 0, index=RATES[index, fraction], triple=True, wet=True)
+        for prior in range(0, 5 * fraction, fraction):
+            for resume in range(1, 5 * fraction, fraction):
+                follow = resume + fraction - 1
+                counters = [*range(prior, prior + fraction), 0, *range(resume, follow + fraction)]
+                parts = (fragment(unit, index, fraction, prior)
+                         + fragment(unit, index, fraction, 0, next_seq=resume)
+                         + fragment(unit, index, fraction, follow))
+                with library.ac4_reader(ajoc='adaptive', hfr=True) as reader:
+                    actual = [b.frames for b in reader.decode(parts)]
+                data = b''.join(parts)
+                frames, _, _ = reference(executable, 'full', data, fraction)
+                lengths = [f[2] for f in frames]
+                # Zero inherits the next phase. OOA follows the transmitted
+                # counters from the second fragment. The pinned reference
+                # assigns the inherited phase to the entire coded frame.
+                phase = prior + fraction
+                clock = counters.copy()
+                clock[fraction] = phase
+                expected = [sum(samples[c % 5] for c in clock[i:i+fraction])
+                            for i in range(0, len(clock), fraction)]
+                whole = sum(samples[c % 5] for c in range(phase, phase + fraction))
+                if actual != expected or lengths != [expected[0], whole, expected[2]]:
+                    raise AssertionError(f'Splice {index} {counters}: ICL {lengths}, OOA {actual}, '
+                                         f'transmission {expected}, whole frame {whole}')
+                rows.append(dict(index=index, fraction=fraction, counters=counters,
+                                 sha256=sha256(data).hexdigest(), ooa=actual, icl=lengths,
+                                 match=actual == lengths))
     return rows
 
 

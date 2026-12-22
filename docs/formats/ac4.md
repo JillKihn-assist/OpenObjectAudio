@@ -120,7 +120,7 @@ ooa_streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 
 `ooa_streams decode` 的对象与 A-JOC 命令按 TOC 自动选择。分片输入的摘要中，`transmission_frames` 为全部物理帧数，`rate_fraction` 为每组片数。`access_units` 和 `--preroll` 以完整编码帧计。详见[容器时钟](ac4-mp4.md#按电影时间轴导出)、[C 读取器](../HOST_API.md#ac-4-的-c-接口)及 [Python](../PYTHON.md#ac-4-asf-解码)。
 
-[直接对象](../../tests/ac4_hfr.py)与 [A-JOC](../../tests/ac4_hfr_ajoc.py)测试覆盖表中的 11 种组合、1020 回绕、序号 0 的拼接、跨片更新、缺片和末尾排空。测试采用自写码流。[ICL Forge 对照](../../tools/ac4_interop/README.md#高帧率分片)验证了连续流的帧长和对象属性。两组跳相拼接的输出长度相差一个样本。第三方分片编码器的信号电平、时间起点及噪声种子仍待对照。
+[直接对象](../../tests/ac4_hfr.py)与 [A-JOC](../../tests/ac4_hfr_ajoc.py)测试覆盖表中的 11 种组合、1020 回绕、序号 0 的拼接、跨片更新、缺片和末尾排空。测试采用自写码流。[ICL Forge 对照](../../tools/ac4_interop/README.md#高帧率分片)验证了连续流的帧长和对象属性。75 组切源中，[28 组拼接帧](../../tools/ac4_interop/README.md#拼接时钟的差异)相差一个样本，前后两帧的长度各自一致。第三方分片编码器的信号电平、时间起点及噪声种子仍待对照。
 
 ## 声道与对象声明
 
