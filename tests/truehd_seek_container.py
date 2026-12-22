@@ -9,7 +9,7 @@ import unittest
 from cli_tests import ebml, matroska_tracks, mkv_audio
 from truehd_containers import access_units, audible, edit_list, matroska, mp4, segmented_track
 from truehd_eight import surround
-from truehd_fourth import evolution
+from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_fragmented import fragment, initialization
 from truehd_pcm import encode
 from truehd_render import RAMP_64, points, timeline
@@ -62,6 +62,32 @@ class ContainerSeekTests(SeekCase):
                                  (1, 171, [1, 1000]))
         self.invoke(data, '0 1\n415 2', '--target', '5.1', '--segment', '1', reject=True)
         self.invoke(data, '0 1', '--target', '5.1', '--segment', '2', reject=True)
+
+    def test_distinct_fourteen_channel_routes(self):
+        # A splice replays a location update. Both targets have stride 56,
+        # but the first source addresses a different speaker in each.
+        for target, speaker, channel in [('7.1.6', 'Tsl', 10), ('9.1.4', 'Lw', 8)]:
+            first = evolution(points(speaker, 'Tbr', snap=True), 0)
+            second = evolution(points('Tbr', speaker, snap=True), 0)
+            values = (64, 96, -32)
+            units = [fourth(THREE, 0, values=values, steps=(14, 14, 14), extra=first),
+                     minor(1, values, extra=second), minor(2, values)]
+
+            def row(left, right):
+                pcm = [0.] * 14
+                pcm[channel], pcm[-1] = left / 512, right / 512
+                return struct.pack('<14f', *pcm)
+
+            a, b = row(96, -32), row(-32, 96)
+            movie = mp4((units, 48000, None, 96), elst=edit_list((48, 48), (16, 48)))
+            fragments = initialization(movie) + fragment(1, (1, 0, units[:1])) + fragment(2, (1, 40, units[1:]))
+            mkv = matroska((0, units, 500000, 'xiph', 3))
+            for carrier, data, expected in [('mp4', movie, b*48 + a*24 + b*24),
+                                            ('fmp4', fragments, b*48 + a*24 + b*24),
+                                            ('mkv', mkv, a*40 + b*56)]:
+                with self.subTest(target=target, carrier=carrier):
+                    self.check_ranges(data, expected, 14, [(95, 1), (35, 42), (0, 96), (35, 42)],
+                                      '--target', target, '--interval', '40')
 
     def test_mapped_runs(self):
         # Discard one millisecond per two-AU Block. A single continuous
