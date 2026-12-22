@@ -134,3 +134,19 @@ LIMITS = (
      Frame((uniform(156, 144, 200, '18:1 27:1'),
            Channel(terms=((6, 1, 140), (12, -1, 172)), top=144, fdp=120)))),
 )
+
+# Full-scale signed estimates. The rounding bias takes |r| above INT32_MAX.
+ROUNDING = (
+    ('88562e0000003bcdc50d70000001de6e2840',
+     Frame((uniform(184, 144, None, '2:5'),
+           uniform(184, 144, None, '2:-5')), independent=True)),
+    ('08562e0000005de6e286b8000001779b8a10',
+     Frame((uniform(184, 144, None, '2:5'),
+           uniform(184, 144, None, '2:-5')))),
+    ('0856191000000046644000000118',
+     Frame((Channel(terms=(), top=144, fdp=0),
+           Channel(terms=(), top=144, fdp=0)))),
+    ('0856191000000046644000000118',
+     Frame((Channel(terms=(), top=144, fdp=0),
+           Channel(terms=(), top=144, fdp=0)))),
+)

@@ -11,7 +11,7 @@ import unittest
 
 from fixtures.mpegh_fd import N
 from fixtures.mpegh_fdp import LINES, Decoder, reference, taps
-from fixtures.mpegh_fdp_vectors import LIMITS, NARROW, ORDER, SWITCHES, TRANSITIONS, VOICED, VOICED_AU1_ALT
+from fixtures.mpegh_fdp_vectors import LIMITS, NARROW, ORDER, ROUNDING, SWITCHES, TRANSITIONS, VOICED, VOICED_AU1_ALT
 from mpegh_mp4 import CFG, STEREO, SYNC, packet
 
 TOOL = ROM = None
@@ -148,6 +148,15 @@ class Prediction(Base):
         self.assertEqual((left.previous[17], right.previous[11]), (31775, -31775))
         self.assertEqual(left.previous[8:10], [0, 0])  # Scale 110 has zero gain.
         self.assertEqual(right.previous[5], 2048)  # q=182 uses the q=181 entry: 65527 * 32 / 1024.
+
+    def test_full_scale_rounding(self):
+        # (49152 + 18432) * 31775 + 16384 exceeds INT32_MAX. Preserve
+        # the full estimate in the spectrum, clamping only its history.
+        self.sequence(ROUNDING)
+        decoder = Decoder(self.s1, self.s2)
+        estimates = [decoder.spectra(frame)[1] for frame in frames(ROUNDING)]
+        self.assertEqual([ch[2] for ch in estimates[2]], [-65536, 65536])
+        self.assertEqual([ch[2] for ch in estimates[3]], [29789, -29789])
 
     def test_independent_reentry(self):
         # A second independent AU resets the histories. The dependent AU

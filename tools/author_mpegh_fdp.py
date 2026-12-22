@@ -402,6 +402,13 @@ def emit(path, rom, tables):
     record('LIMITS', [Frame(first, independent=True), Frame(second), Frame(third)],
            'Saturated and zero-gain histories.')
 
+    # Scale 184 selects gain 65536. At index zero, line 2 uses both
+    # negative peak taps. The next AU consumes the clamped estimate.
+    seed = tuple(Channel(((2, q, 184),)) for q in (5, -5))
+    predicted = Frame((Channel((), fdp=0), Channel((), fdp=0)))
+    record('ROUNDING', [Frame(seed, independent=True), Frame(seed), predicted, predicted],
+           'Full-scale signed estimates. The rounding bias takes |r| above INT32_MAX.')
+
     path.write_text(HEADER + '\n'.join(out))
 
 
