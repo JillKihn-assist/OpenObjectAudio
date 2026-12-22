@@ -3,6 +3,8 @@
 #include "asf.hpp"
 #include "pcm.hpp"
 
+#include <algorithm>
+#include <numeric>
 #include <utility>
 
 namespace ooa::ac4 {
@@ -11,16 +13,41 @@ using namespace std::string_view_literals;
 
 // In Part 2 a channel bed, direct objects and A-JOC use the same
 // presentation directory, fragmentation and pair of independence flags.
-AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr) {
+AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr, bool lanes = false) {
     const auto& program = input.program();
     if (program.version != 1 || program.alternative || program.groups.size() != 1 || program.rate_factor != 1)
         return {"unsupported AC-4 presentation (requires one full-rate group)"};
     if (program.rate_fraction > 1 && !allow_hfr)
         return {"unsupported AC-4 fragmented audio without HFR opt-in"};
     const auto& group = input.info.groups[program.groups.front()];
-    if (group.audio.size() != 1 || !group.audio.front().substream_index)
+    if (group.audio.empty() || (group.audio.size() > 1 && !lanes) ||
+        std::any_of(group.audio.begin(), group.audio.end(), [](const auto& a) { return !a.substream_index; }))
         return {"unsupported AC-4 group (requires one local audio substream)"};
     return {};
+}
+
+// Part 2 §6.2.1 (ac4_substream_group_info) lets a group of direct dynamic
+// objects span several audio substreams. Their objects follow the
+// declaration order (§6.3.9.5). Only the full-band case without HFR has
+// independent vectors.
+AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& group) {
+    if (group.audio.size() == 1) return {};
+    const auto& first = group.audio.front();
+    for (const auto& a : group.audio) {
+        if (a.ajoc || !a.dynamic_objects)
+            return {"unsupported AC-4 group (requires direct dynamic objects in every substream)"};
+        if (a.lfe) return {"unsupported AC-4 LFE in a multi-substream object group"};
+        if (a.hsf_substream || a.sample_rate != first.sample_rate)
+            return {"unsupported AC-4 sampling frequency difference between object substreams"};
+    }
+    if (input.program().rate_fraction > 1) return {"unsupported AC-4 fragmented multi-substream object group"};
+    return {};
+}
+
+unsigned total_objects(const Ac4Group& group) {
+    unsigned total = 0;
+    for (const auto& a : group.audio) total += a.object_count;
+    return total;
 }
 
 // An embedded and a legacy presentation can share the same TOC.
@@ -41,9 +68,10 @@ AsfDecoder::Result check_independence(const AsfDecoder::Input& input, const Ac4G
                 return {.error = "conflicting AC-4 OAMD I-frame flags", .oamd_error = true};
         }
     } else if (frame.sequence_counter % program.rate_fraction == 0 && input.info.programs.size() == 1 &&
-               group.audio.front().independent_mask &&
-               (!program.version || (input.info.substreams.size() == 2u + group.oamd_substream.has_value() &&
-                                     program.independent && (!group.oamd_substream || group.oamd_independent)))) {
+               std::all_of(group.audio.begin(), group.audio.end(), [](const auto& a) { return a.independent_mask; }) &&
+               (!program.version ||
+                (input.info.substreams.size() == 1u + group.audio.size() + group.oamd_substream.has_value() &&
+                 program.independent && (!group.oamd_substream || group.oamd_independent)))) {
         return {"conflicting AC-4 I-frame flags"};
     }
     return {};
@@ -147,8 +175,10 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_objects(const Input& input, bool allo
 AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, bool adaptive, bool qin_order) {
     const auto& info = input.info;
     const auto& program = input.program();
-    if (auto result = check_grouped(input, allow_hfr_); !result.error.empty()) return result;
+    const bool direct = output == Output::signals || output == Output::signals_qmf || binds_direct(output);
+    if (auto result = check_grouped(input, allow_hfr_, direct); !result.error.empty()) return result;
     const auto& group = info.groups[program.groups.front()];
+    if (auto result = check_lanes(input, group); !result.error.empty()) return result;
     const auto& audio = group.audio.front();
     const bool ajoc = output == Output::ajoc_core || reconstructs(output);
     if (adaptive) {
@@ -168,8 +198,11 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     // Part 2 table 55 excludes the separately coded LFE from both limits.
     if (program.md_compat == 0 || (program.md_compat >= 4 && program.md_compat < 7))
         return {"invalid AC-4 object presentation compatibility level"};
+    constexpr unsigned tracks[]{0, 6, 8, 10};
+    // Direct objects of all substreams in the group share the track limit.
+    if (!ajoc && program.md_compat != 7 && total_objects(group) > tracks[*program.md_compat])
+        return {"AC-4 object substreams exceed md_compat level"};
     if (ajoc && program.md_compat != 7) {
-        constexpr unsigned tracks[]{0, 6, 8, 10};
         if (adaptive && audio.ajoc_downmix_count - audio.lfe > tracks[*program.md_compat])
             return {"AC-4 A-JOC downmix exceeds md_compat level"};
         if (audio.object_count - audio.lfe > (program.md_compat == 3 ? 17u : 15u))
@@ -199,15 +232,25 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
     const bool changed_id = source_.id != program.id;
     if (input.selected && (rate_ || fragments_) && changed_id)
         return {"unsupported AC-4 presentation identity change"};
+    std::vector<Lane> lanes;
+    lanes.reserve(group.audio.size());
+    for (const auto& a : group.audio) lanes.push_back({a.substream_index, a.substream_version});
+    const bool all_independent =
+        std::all_of(group.audio.begin(), group.audio.end(), [](const auto& a) { return a.independent_mask != 0; });
     if (!fragments_) {
         // A sole presentation needs the same predictor identity as an
         // explicitly selected one. Its ID can change at an independent
         // restart, but no dependent payload can borrow the old state.
+        // Each substream keeps its declared position, so a dependent one
+        // must stay in the same physical slot with the same syntax.
         if (rate_ && info.frame.sequence_counter) {
-            const bool changed_syntax = source_.audio_version != audio.substream_version;
-            if ((!audio.independent_mask && (changed_id || changed_syntax || source_.audio != audio.substream_index)) ||
-                (program.presentation_substream && !program.independent &&
-                 (changed_id || source_.presentation != program.presentation_substream)))
+            bool changed_audio = false;
+            for (std::size_t k = 0; k < lanes.size(); ++k)
+                if (!group.audio[k].independent_mask &&
+                    (changed_id || k >= source_.audio.size() || source_.audio[k] != lanes[k]))
+                    changed_audio = true;
+            if (changed_audio || (program.presentation_substream && !program.independent &&
+                                  (changed_id || source_.presentation != program.presentation_substream)))
                 return {"unsupported AC-4 dependent substream change"};
             if (binds && (changed_id || group.oamd_substream != source_.oamd)) {
                 if (group.oamd_substream && !group.oamd_independent)
@@ -215,19 +258,17 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
                 if (binds_direct(output)) oamd_.reset_history();
             }
         }
-        source_ = {program.id, audio.substream_index, program.presentation_substream, group.oamd_substream,
-                   audio.substream_version};
+        source_ = {program.id, program.presentation_substream, group.oamd_substream, std::move(lanes)};
     }
 
     // Global random access covers all presentations. For an explicit
     // selection only the payloads consumed by this path must restart.
     if (!fragments_ && (!rate_ || !info.frame.sequence_counter) && !info.frame.iframe_global) {
-        if (!input.selected || !audio.independent_mask || (program.presentation_substream && !program.independent))
+        if (!input.selected || !all_independent || (program.presentation_substream && !program.independent))
             return {"expected an independent AC-4 start frame"};
         if (binds && group.oamd_substream && !group.oamd_independent)
             return {.error = "expected independent AC-4 OAMD start", .oamd_error = true};
     }
-    const auto& sub = info.substreams[*audio.substream_index];
     const auto data = [&](std::optional<unsigned> index) {
         if (!index) return std::span<const std::uint8_t>{};
         const auto& entry = info.substreams[*index];
@@ -241,11 +282,15 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
     fraction_ = program.rate_fraction;
     transmission_index_ = info.frame.frame_rate_index;
     if (fraction_ == 1) {
-        const auto end = *sub.audio_offset + *sub.audio_bytes;
-        return decode_audio(info.frame, program, group, output,
-                            {bytes.subspan(*sub.audio_offset, *sub.audio_bytes),
-                             bytes.subspan(end, sub.byte_offset + sub.byte_count - end),
-                             presentation, oamd, sub.size_present, 0, info.frame.sequence_counter});
+        Payload payload{{}, presentation, oamd, true, 0, info.frame.sequence_counter};
+        for (const auto& a : group.audio) {
+            const auto& sub = info.substreams[*a.substream_index];
+            const auto end = *sub.audio_offset + *sub.audio_bytes;
+            payload.lanes.push_back({bytes.subspan(*sub.audio_offset, *sub.audio_bytes),
+                                     bytes.subspan(end, sub.byte_offset + sub.byte_count - end)});
+            payload.size_present = payload.size_present && sub.size_present;
+        }
+        return decode_audio(info.frame, program, group, output, std::move(payload));
     }
 
     // Part 2 §5.1.3 and Table 50. The presentation belongs to the
@@ -277,8 +322,8 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
     const auto& packet = assembled.completed.front();
     const std::span<const std::uint8_t> body(packet.bytes);
     auto result = decode_audio(first.frame, first.program, first.group, output,
-                               {body.subspan(packet.audio_offset, packet.audio_bytes),
-                                body.subspan(packet.audio_offset + packet.audio_bytes),
+                               {{{body.subspan(packet.audio_offset, packet.audio_bytes),
+                                  body.subspan(packet.audio_offset + packet.audio_bytes)}},
                                 first.presentation, first.oamd, true,
                                 packet.fragments[1].sequence, info.frame.sequence_counter});
     fragments_.reset();
@@ -293,8 +338,13 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     frame.frame_rate_index = FrameClock::audio_rate_index(transmission_index_, fraction_);
     frame.frame_rate_num /= fraction_;
     const auto& audio = group.audio.front();
-    const auto count = audio.ajoc ? audio.ajoc_downmix_count :
-                       audio.channel_mode ? audio.channel_count : audio.object_count;
+    // Direct objects can be split over several substreams. Every other
+    // coding uses one, so widths has a single entry there.
+    std::vector<unsigned> widths;
+    for (const auto& a : group.audio)
+        widths.push_back(a.ajoc ? a.ajoc_downmix_count : a.channel_mode ? a.channel_count : a.object_count);
+    const auto count = std::accumulate(widths.begin(), widths.end(), 0u);
+    const auto objects = total_objects(group);
     const bool adaptive = audio.ajoc && !audio.ajoc_static_downmix;
     const bool qmf_output = adaptive || reconstructs(output) ||
                             output == Output::signals_qmf || output == Output::bound_qmf;
@@ -302,16 +352,21 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
                       qmf_output && audio.lfe ? object_lfe_first : audio.channel_mode.value_or(UINT32_MAX);
     if (rate_ && rate_ != frame.sample_rate)
         return {"unsupported AC-4 sample rate change"};
-    if (rate_ && (mode != mode_ || count != transforms_.size() || audio.object_count != objects_))
+    if (rate_ && (mode != mode_ || count != transforms_.size() || objects != objects_ || widths != widths_))
         return {"unsupported AC-4 output layout change"};
     const auto sequence = frame.sequence_counter;
     const bool start = !rate_ || !sequence;
     if (!start && sequence_ && sequence != sequence_ % 1020 + 1) return {"missing AC-4 transmission frame"};
-    const auto payload = data.audio;
-    const auto spectrum = decode_asf(frame, audio, payload);
-    if (!spectrum.error.empty()) return {spectrum.error};
-
-    const auto metadata = data.metadata;
+    // Each substream is a separate element with its own transform tracks.
+    std::vector<AsfSpectrum> spectra;
+    spectra.reserve(widths.size());
+    for (std::size_t k = 0; k < widths.size(); ++k) {
+        spectra.push_back(decode_asf(frame, group.audio[k], data.lanes[k].audio));
+        if (!spectra.back().error.empty()) return {spectra.back().error};
+    }
+    const auto& spectrum = spectra.front();
+    const auto payload = data.lanes.front().audio;
+    const auto metadata = data.lanes.front().metadata;
     const auto n = spectrum.lines[0].size();
     Result result;
     const auto interval = clock_.advance(transport, fraction_, data.second_sequence);
@@ -362,6 +417,15 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
         } else {
             result.input = read_grouped_metadata(data.presentation, metadata, program.independent, audio,
                                                  group.content_classifier, static_cast<unsigned>(n), config_);
+            // Every audio substream carries its own dialogue and EMDF
+            // tools, clocked by its own b_audio_ndot (Part 2 §6.2.2.3).
+            if (lane_configs_.size() + 1 != widths.size()) lane_configs_.assign(widths.size() - 1, {});
+            for (std::size_t k = 1; k < widths.size(); ++k) {
+                const auto lane = read_audio_metadata(data.lanes[k].metadata, group.audio[k], group.content_classifier,
+                                                      static_cast<unsigned>(n), lane_configs_[k - 1]);
+                result.input.dialogue = result.input.dialogue || lane.dialogue;
+                result.input.emdf_payloads += lane.emdf_payloads;
+            }
         }
     } catch (std::string_view error) {
         return {error};
@@ -395,7 +459,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
         rate_ = frame.sample_rate;
         index_ = frame.frame_rate_index;
         mode_ = mode;
-        objects_ = audio.object_count;
+        objects_ = objects;
+        widths_ = widths;
         channels_ = reconstructs(output) ? objects_ : count;
         transforms_.reserve(count);
         for (unsigned ch = 0; ch < count; ++ch) transforms_.emplace_back(n);
@@ -407,13 +472,17 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
 
     // The right half of the previous block belongs to this output.
     // A splice starts a new overlap history, unlike a normal I-frame.
+    // Interleave the substreams' signals in declaration order. Overlap
+    // history follows the declared position, not the physical slot.
     std::vector<float> block(n * count), plane(count > 1 ? n : 0);
-    for (unsigned ch = 0; ch < count; ++ch) {
+    for (unsigned ch = 0, lane = 0, local = 0; ch < count; ++ch, ++local) {
+        if (local == widths[lane]) ++lane, local = 0;
+        const auto& coded = spectra[lane];
         auto& transform = transforms_[ch];
         if (!sequence) transform.reset();
-        auto lines = std::span(spectrum.lines[ch]);
+        auto lines = std::span(coded.lines[local]);
         auto samples = std::span(count == 1 ? block : plane);
-        for (const auto length : spectrum.block_lengths[ch]) {
+        for (const auto length : coded.block_lengths[local]) {
             if (!transform.process(lines.first(length), samples.first(length)))
                 return {"unexpected AC-4 transform length"};
             lines = lines.subspan(length);

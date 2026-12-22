@@ -392,4 +392,14 @@ InputMetadata read_grouped_metadata(std::span<const std::uint8_t> presentation,
     return input;
 }
 
+InputMetadata read_audio_metadata(std::span<const std::uint8_t> metadata, const Ac4Audio& audio,
+                                  std::optional<unsigned> classifier, unsigned frame_length, ToolConfig& config) {
+    auto next = config;
+    InputMetadata substream;
+    const auto syntax = audio.substream_version ? Syntax::grouped_v1 : Syntax::grouped_v0;
+    Metadata{{BitReader(metadata)}, syntax}.audio_metadata(substream, audio, classifier, frame_length, true, next);
+    config = next;
+    return {.dialogue = substream.dialogue, .emdf_payloads = substream.emdf_payloads};
+}
+
 } // namespace ooa::ac4
