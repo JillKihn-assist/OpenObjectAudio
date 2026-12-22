@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 6u
+#define OOA_TRANSPORT_ABI_MINOR 7u
 
 typedef int32_t ooa_transport_status;
 enum {
@@ -129,6 +129,15 @@ typedef struct {
     uint32_t bursts_per_au, delay_factor, nominal_delay_frames, mapping;
 } ooa_transport_access_unit;
 
+/* ABI 1.7. byte_offset stays absolute from creation/reset. Each newly
+   acquired segment starts at carrier frame zero and requires a fresh
+   decoder. segment_index starts at zero. discarded_bytes counts input
+   skipped before this AU, including any prefix before the first Pa. */
+typedef struct {
+    ooa_transport_access_unit unit;
+    uint64_t segment_index, discarded_bytes;
+} ooa_transport_sync_unit;
+
 /* Serial worker-thread API. Packing can allocate. No devices are opened.
    push borrows exactly one complete AU for this call. OK consumes it even
    when burst_count is zero. finish flushes in one call and is idempotent
@@ -203,6 +212,16 @@ typedef struct {
         uint32_t byte_count, ooa_transport_access_unit* out);
     ooa_transport_status(OOA_TRANSPORT_CALL* reset_receiver)(ooa_transport_receiver*);
     void(OOA_TRANSPORT_CALL* destroy_receiver)(ooa_transport_receiver*);
+
+    /* ABI 1.7. Optional search and reacquisition. Select either receive
+       function until reset. OK can consume zero new bytes while draining
+       buffered AUs. Reoffer the unconsumed suffix. With a non-NULL
+       pointer and zero bytes, poll for buffered AUs until NEED_INPUT.
+       NULL and zero bytes signal EOF. Repeat that call until END or
+       REJECTED. The first END reports any unrecovered suffix in
+       discarded_bytes. An input without a valid AU is REJECTED. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* receive_dts_sync)(ooa_transport_receiver*, const uint8_t* data,
+        uint32_t byte_count, ooa_transport_sync_unit* out);
 } ooa_transport_api_v1;
 
 /* Returns the largest complete table fitting table_size (at least the

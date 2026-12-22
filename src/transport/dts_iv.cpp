@@ -28,7 +28,27 @@ std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noe
     return {};
 }
 
-DtsIvReader::Result DtsIvReader::read_hd(const DtsIvHeader& header, Bytes wire) {
+std::string_view DtsIvReader::check_xll(DtsAccessUnitResult& parsed) try {
+    const auto exss = Bytes(au_).subspan(parsed.exss_offset);
+    unsigned active{};
+    for (auto& asset : std::span(parsed.hd.assets).first(parsed.hd.asset_count)) {
+        if (!(asset.component_mask & static_cast<unsigned>(DtsHdComponentKind::xll))) continue;
+        auto& buffer = xll_[asset.index];
+        const auto id = 1u << asset.index;
+        active |= id;
+        if (!(xll_active_ & id)) buffer = {};
+        const auto selection = buffer.select(asset, exss);
+        if (!buffer.synced()) return "missing initial DTS-HD XLL sync";
+        if (!selection.frame.empty()) xll_ready_ |= id;
+    }
+    xll_active_ = active;
+    xll_ready_ &= active;
+    return {};
+} catch (std::string_view error) {
+    return error;
+}
+
+DtsIvReader::Result DtsIvReader::read_hd(const DtsIvHeader& header, Bytes wire, bool resync) {
     if (header.pd < 12) return {"short DTS-HD wrapper"};
     const auto size = word(wire, 18);
     if (!size || size > header.pd - 12) return {"invalid DTS-HD wrapper length"};
@@ -39,15 +59,21 @@ DtsIvReader::Result DtsIvReader::read_hd(const DtsIvHeader& header, Bytes wire) 
         // two- and eight-lane carriers even for the same value of Pc.
         const auto first = inspect_dts_access_unit(au_, true);
         if (first.status != DtsProbeStatus::frame_ready) return {first.error};
+        // The separate Core clock alone cannot initialize an inherited ExSS.
+        if (resync && !first.hd.static_fields) return {"missing initial DTS-HD declaration"};
         const auto ticks = first.has_core() ? first.core.samples : first.hd.duration_samples;
         if (wire.size() == ticks * 4 * 4) hd_ = DtsHdBurstPacker(DtsHdBurstPacker::Carrier::two_channel);
     }
     // Reuse the sender's ExSS and LBR history, including continuation AUs.
-    const auto packed = hd_.push(au_);
+    DtsAccessUnitResult parsed;
+    const auto packed = hd_.push_inspected(au_, parsed);
     if (!packed.error.empty()) return {packed.error};
     const auto& burst = packed.burst;
     if (!std::ranges::equal(wire, burst.bytes)) return {"IEC payload or padding mismatch"};
     if (carrier_rate && carrier_rate != burst.carrier_rate_hz) return {"carrier rate changed"};
+    if (resync) {
+        if (const auto error = check_xll(parsed); !error.empty()) return {error};
+    }
     carrier_rate = burst.carrier_rate_hz;
     channels = burst.carrier_channels;
     frames = burst.carrier_frames;
@@ -55,9 +81,9 @@ DtsIvReader::Result DtsIvReader::read_hd(const DtsIvHeader& header, Bytes wire) 
     return {};
 }
 
-DtsIvReader::Result DtsIvReader::push(const DtsIvHeader& header, Bytes wire) {
+DtsIvReader::Result DtsIvReader::push(const DtsIvHeader& header, Bytes wire, bool resync) {
     if ((carrier_rate || pending()) && header.uhd != (delay_factor != 0)) return {"IEC format changed"};
-    if (!header.uhd) return read_hd(header, wire);
+    if (!header.uhd) return read_hd(header, wire, resync);
 
     // IEC 61937-5 AMD1, Tables 6 and 7. MBControl precedes the
     // compressed bytes in every fragment, including a one-burst AU.
@@ -113,6 +139,7 @@ DtsIvReader::Result DtsIvReader::push(const DtsIvHeader& header, Bytes wire) {
 std::string_view DtsIvReader::finish() const {
     if (pending()) return "truncated DTS-UHD sequence";
     if (!carrier_rate) return "empty IEC input";
+    if (xll_active_ != xll_ready_) return "truncated_dts_xll_initial_delay";
     return delay_factor ? framer_.finish() : std::string_view{};
 }
 

@@ -17,8 +17,13 @@ Iec61937Result pack_iec61937_dts_hd(std::span<const std::uint8_t> au) {
 }
 
 Iec61937Result DtsHdBurstPacker::push(std::span<const std::uint8_t> au) {
+    DtsAccessUnitResult parsed;
+    return push_inspected(au, parsed);
+}
+
+Iec61937Result DtsHdBurstPacker::push_inspected(std::span<const std::uint8_t> au, DtsAccessUnitResult& parsed) {
     auto next = declaration_;
-    const auto parsed = dts::inspect_hd_transport(au, true, next);
+    parsed = dts::inspect_hd_transport(au, true, next);
     if (parsed.status == DtsProbeStatus::error) return {parsed.error, parsed.byte_offset};
     const auto& core = parsed.core;
     if (parsed.consumed_bytes != au.size())

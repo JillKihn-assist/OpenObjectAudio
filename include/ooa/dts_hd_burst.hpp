@@ -6,6 +6,9 @@
 
 namespace ooa {
 
+struct DtsAccessUnitResult;
+namespace iec { class DtsIvReader; }
+
 // Offline DTS type IV, single burst on eight lanes. One ExSS 0, optionally
 // preceded by a normal BE16 Core and zero padding to a 32-bit boundary.
 // Framing and ExSS navigation are checked, audio stays encoded.
@@ -21,6 +24,10 @@ class DtsHdBurstPacker {
     void reset() noexcept { *this = DtsHdBurstPacker(carrier_); }
 
   private:
+    friend class iec::DtsIvReader;
+    // Let the receiver use the directory with inherited fields already resolved.
+    Iec61937Result push_inspected(std::span<const std::uint8_t>, DtsAccessUnitResult&);
+
     Carrier carrier_;
     DtsHdDeclaration declaration_{};
     unsigned lbr_clock_{}, lbr_ticks_{};

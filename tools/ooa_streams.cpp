@@ -1275,14 +1275,15 @@ const char* dts_iv_mapping(std::uint32_t mapping) {
     }
 }
 
-void unpack_dts_iv(const char* path, std::FILE* output) {
+void unpack_dts_iv(const char* path, std::FILE* output, bool resync) {
 #ifdef SIGPIPE
     // A closed report pipe must unwind through the output-file cleanup.
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     ooa_transport_api_v1 api{};
-    if (ooa_transport_get_api(1, 6, sizeof(api), &api) != OOA_TRANSPORT_OK)
-        throw std::runtime_error("DTS type IV input requires transport ABI 1.6");
+    if (ooa_transport_get_api(1, resync ? 7 : 6, sizeof(api), &api) != OOA_TRANSPORT_OK)
+        throw std::runtime_error(resync ? "DTS type IV resync requires transport ABI 1.7"
+                                        : "DTS type IV input requires transport ABI 1.6");
     ooa_transport_receiver* handle{};
     if (api.create_dts_receiver(&handle) != OOA_TRANSPORT_OK)
         throw std::runtime_error("could not open the DTS receiver");
@@ -1305,22 +1306,32 @@ void unpack_dts_iv(const char* path, std::FILE* output) {
 #endif
     std::uint64_t index{}, offset{};
     Bytes pending;
+    bool eof = false, poll = false;
     for (;;) {
-        if (pending.empty()) {
+        // Replay can emit buffered AUs without consuming the current
+        // offer. After EOF keep offering zero bytes until the final report.
+        if (pending.empty() && !eof && !poll) {
             const auto got = read_chunk();
             if (got < 0) {
                 if (errno == EINTR) continue;
                 fail(offset, "read failed");
             }
+            eof = got == 0;
             pending = Bytes(buffer, static_cast<std::size_t>(got));
         }
-        ooa_transport_access_unit unit{};
-        const auto status = api.receive_dts(handle, pending.empty() ? nullptr : pending.data(),
-                                            static_cast<std::uint32_t>(pending.size()), &unit);
+        ooa_transport_sync_unit result{};
+        auto& unit = result.unit;
+        const auto* bytes = eof ? nullptr : poll ? buffer : pending.data();
+        const auto size = static_cast<std::uint32_t>(pending.size());
+        const auto status = resync ? api.receive_dts_sync(handle, bytes, size, &result)
+                                   : api.receive_dts(handle, bytes, size, &unit);
         if (status == OOA_TRANSPORT_END) {
             if (unit.pause_carrier_frames)
                 std::cout << R"({"type":"trailing_pause","pause_carrier_frames":)" << unit.pause_carrier_frames
                           << R"(,"first_gap_samples":)" << unit.first_gap_samples << '}' << std::endl;
+            if (resync && result.discarded_bytes)
+                std::cout << R"({"type":"trailing_discard","discarded_bytes":)" << result.discarded_bytes
+                          << '}' << std::endl;
             if (!std::cout) throw std::runtime_error("cannot write DTS end report");
             return;
         }
@@ -1328,11 +1339,13 @@ void unpack_dts_iv(const char* path, std::FILE* output) {
         if (status == OOA_TRANSPORT_NEED_INPUT) {
             offset += pending.size();
             pending = {};
+            poll = false;
             continue;
         }
         if (status != OOA_TRANSPORT_OK) fail(offset, "DTS receiver failed");
         pending = pending.subspan(unit.consumed_bytes);
         offset += unit.consumed_bytes;
+        poll = resync && pending.empty() && !eof;
 
         write_bytes(output, unit.bytes, unit.byte_count);
         // Readers may consume this AU as soon as the JSON line arrives.
@@ -1348,7 +1361,11 @@ void unpack_dts_iv(const char* path, std::FILE* output) {
                   << R"(,"carrier_frames":)" << unit.carrier_frames
                   << R"(,"bursts_per_au":)" << unit.bursts_per_au
                   << R"(,"delay_factor":)" << unit.delay_factor
-                  << R"(,"nominal_delay_frames":)" << unit.nominal_delay_frames << '}' << std::endl;
+                  << R"(,"nominal_delay_frames":)" << unit.nominal_delay_frames;
+        if (resync)
+            std::cout << R"(,"segment_index":)" << result.segment_index
+                      << R"(,"discarded_bytes":)" << result.discarded_bytes;
+        std::cout << '}' << std::endl;
         if (!std::cout) throw std::runtime_error("cannot write DTS access unit report");
     }
 }
@@ -2162,8 +2179,9 @@ constexpr const char* usage =
     "ooa_streams pack dts-uhd INPUT NEW.iec --delay-factor 1|2|4|8 [--bursts-per-au 1|2|4|8]\n"
     "    [--carrier-channels 2|8] [--uhd-payload raw|fefe] [--chunk-frames N] [--coded-stream MP4_TRACK]\n"
     "Experimental DTS-UHD mappings. Defaults to raw, 4 bursts and 8 carrier channels.\n"
-    "ooa_streams unpack dts-iv INPUT.iec NEW.dts\n"
+    "ooa_streams unpack dts-iv INPUT.iec NEW.dts [--resync]\n"
     "    Use - for binary stdin. Reports JSON per AU and any trailing three-frame pause train.\n"
+    "    --resync searches for valid sequences after gaps and reports segment indices and discarded bytes.\n"
     "ooa_streams decode "
 #ifdef OOA_HAVE_DTS_ACE
     "dts-ace|"
@@ -2301,6 +2319,8 @@ int main(int argc, char** argv) {
     std::optional<DtsUhdNewPoints> new_points;
     std::optional<DtsUhdBedOrder> bed_order;
     const int first_option = inspecting ? 4 : 5;
+    const bool resync = unpacking && argc == first_option + 1 && std::string_view(argv[first_option]) == "--resync";
+    if (resync) --argc; // All remaining options take a value.
     const auto is_option = [](std::string_view arg) {
         return arg == "--timeline" || arg == "--downmix-id" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
@@ -2308,7 +2328,7 @@ int main(int argc, char** argv) {
                arg == "--ace-source-order" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
-               arg == "--carrier-channels" || arg == "--uhd-payload";
+               arg == "--carrier-channels" || arg == "--uhd-payload" || arg == "--resync";
     };
     if (!(inspecting || packing || unpacking || decoding || extracting) || argc < first_option ||
         (argc - first_option) % 2 || ((earcon || unpacking) && argc != first_option) ||
@@ -2503,7 +2523,7 @@ int main(int argc, char** argv) {
             if (!output) throw std::runtime_error("expected a new writable output file");
         }
         if (unpacking) {
-            unpack_dts_iv(argv[3], output);
+            unpack_dts_iv(argv[3], output, resync);
         } else if (ac4_movie && stream) {
             visit_movie(argv[3], *stream, format == "ac4-toc", ac4::read_mp4, &ac4::Mp4Summary::ac4, inspect_ac4_track);
         } else if (mpegh_movie && stream) {

@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Offline DTS Type IV capture entry, loss of lock and reacquisition."""
+import argparse
+import json
+from pathlib import Path
+from struct import pack
+import subprocess
+import tempfile
+import unittest
+
+from dts_ace_mp4 import pair
+from dts_express import tonal, wrap
+from dts_hd_mp4_cli import hd
+from dts_standalone_xll_cli import standalone
+from dts_mp4_fixture import track
+from fixtures.dts_embedded import asset, multiplex, omit_static, split
+from transport_uhd_receiver import reference
+from transport_unpack import uneven
+
+
+def pause(hint, lanes=2):
+    return pack('<5H', 0xf872, 0x4e1f, 3, 32, hint).ljust(6 * lanes, b'\0')
+
+
+def unit(payload, mapping, segment=0, skipped=0, *, lanes=2, clock=48000, frames=4096, pauses=0, hint=0):
+    multi = mapping != 'hd'
+    return payload, dict(type='au', mapping=mapping, byte_count=len(payload), segment_index=segment,
+                         discarded_bytes=skipped, pause_carrier_frames=pauses, first_gap_samples=hint,
+                         carrier_rate_hz=4 * clock, carrier_channels=lanes, carrier_frames=frames,
+                         bursts_per_au=4 if multi else 1, delay_factor=2 if multi else 0,
+                         nominal_delay_frames=frames * 3 // 2 if multi else 0)
+
+
+class Resync(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix='ooa-resync-')
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        subprocess.run([args.fixture, cls.root], check=True)
+
+    def receive(self, wire, *, strict=False, reject=False):
+        src, dst = self.root / 'input.iec', self.root / 'recovered.dts'
+        src.write_bytes(wire)
+        options = () if strict else ('--resync',)
+        result = subprocess.run([args.streams, 'unpack', 'dts-iv', src, dst, *options], capture_output=True)
+        self.assertEqual(result.returncode, int(reject), result.stderr)
+        if reject:
+            self.assertFalse(dst.exists())
+            return
+        data = dst.read_bytes()
+        dst.unlink()
+        return data, list(map(json.loads, result.stdout.splitlines()))
+
+    def check(self, wire, *units, tail=None):
+        data, records = self.receive(wire)
+        self.assertTrue(data == b''.join(payload for payload, _ in units), 'incorrect compressed AU sequence')
+        if tail:
+            self.assertEqual(records.pop(), tail)
+        self.assertEqual(len(records), len(units))
+        # Pa offsets are absolute. Only the frame clock restarts after loss.
+        offset = frame = 0
+        segment = 0
+        for i, ((_, expected), row) in enumerate(zip(units, records)):
+            if expected['segment_index'] != segment:
+                segment, frame = expected['segment_index'], 0
+            stride = 2 * expected['carrier_channels']
+            frame += expected['pause_carrier_frames']
+            offset += expected['discarded_bytes'] + stride * expected['pause_carrier_frames']
+            expected.update(au=i, byte_offset=offset, first_carrier_frame=frame)
+            self.assertEqual({k: row[k] for k in expected}, expected)
+            frame += expected['carrier_frames']
+            offset += stride * expected['carrier_frames']
+        if tail:
+            offset += tail.get('discarded_bytes', 0) + stride * tail.get('pause_carrier_frames', 0)
+        self.assertEqual(offset, len(wire))
+
+    def test_orphans_and_damaged_sequence(self):
+        sync, predicted = pair()
+        for mapping in ('raw', 'fefe'):
+            with self.subTest(mapping=mapping):
+                a, b = (uneven(au, mapping == 'fefe') for au in (sync, predicted))
+                # Enter mid-fragment. The next complete predictive AU needs
+                # the unobserved synchronization frame and is also skipped.
+                orphan = a[13:] + b
+                self.receive(orphan, reject=True)
+                self.receive(orphan + a, strict=True, reject=True)
+                bad = bytearray(a)
+                bad[4096 + 9] ^= 4  # Duplicate BurstIndex zero in fragment 1.
+                gap = bad + b
+                # Lose the final burst. The next index zero is already a
+                # valid new AU, so the search must retry its first Pa.
+                short = a[:-4096]
+                capture = orphan + a + gap + a + short + a + b
+                self.check(capture, unit(sync, mapping, 0, len(orphan)),
+                           unit(sync, mapping, 1, len(gap)), unit(sync, mapping, 2, len(short)),
+                           unit(predicted, mapping, 2))
+
+    def test_false_period_at_eof(self):
+        sync, predicted = pair()
+        # The false Pa straddles a 32 KiB file read. Its declared 65536-byte
+        # period never completes, but two valid AUs remain at EOF.
+        decoy = reference([sync], 65536, 1, 4, False)[0][:43]
+        prefix = bytes(32765) + decoy + b'x'
+        wire = reference([sync, predicted], 4096, 4, 2, True)[0]
+        tail = wire[:4099]
+        self.receive(prefix + tail, reject=True)
+        self.check(prefix + wire + tail, unit(sync, 'fefe', 0, len(prefix)), unit(predicted, 'fefe'),
+                   tail=dict(type='trailing_discard', discarded_bytes=len(tail)))
+
+    def test_pause_and_clean_switches(self):
+        sync, predicted = pair()
+        other = pair(rate=44100)[0]
+        gap = pause(117) + pause(0)
+        wire = (uneven(sync, False) + gap + uneven(predicted, False) + uneven(sync, True) +
+                uneven(other, True) + reference([other], 16384, 4, 2, True)[0] + pause(11, 8))
+        self.check(wire, unit(sync, 'raw'), unit(predicted, 'raw', pauses=6, hint=117),
+                   unit(sync, 'fefe', 1), unit(other, 'fefe', 2, clock=44100),
+                   unit(other, 'fefe', 3, clock=44100, lanes=8),
+                   tail=dict(type='trailing_pause', pause_carrier_frames=3, first_gap_samples=11))
+
+    def test_pause_followed_by_loss(self):
+        sync = pair()[0]
+        a = uneven(sync, False)
+        gap = pause(220) + pause(0) + b'lost'
+        self.check(a + gap + a + gap, unit(sync, 'raw'), unit(sync, 'raw', 1, len(gap)),
+                   tail=dict(type='trailing_discard', discarded_bytes=len(gap)))
+
+    def hd_carrier(self, *samples, lanes=2):
+        src, dst = self.root / 'input.dts', self.root / 'source.iec'
+        src.write_bytes(b''.join(samples))
+        mode = 'dts-hd-2ch' if lanes == 2 else 'dts-hd'
+        subprocess.run([args.streams, 'pack', mode, src, dst], check=True, stdout=subprocess.DEVNULL)
+        data = dst.read_bytes()
+        dst.unlink()
+        return data
+
+    def test_xll_continuation(self):
+        # Restate the ExSS clock on the tail of a split XLL frame. A
+        # stand-alone directory still cannot recover its missing header.
+        first, tail, _ = standalone(self.root / 'xll-delay.dts', 6).samples
+        continuation = asset(b'', kind=17, channels=6, extra=split(tail)[1], offset=None)
+        part = multiplex([continuation], order=(0,), masks=(1,), links=(None,))
+        fresh = standalone(self.root / 'xll-stereo.dts', 2).samples[0]
+        wire = self.hd_carrier(first, part, fresh, lanes=8)
+        period = 32768
+        self.check(wire, *(unit(x, 'hd', lanes=8, frames=2048) for x in (first, part, fresh)))
+        self.check(wire[period:], unit(fresh, 'hd', skipped=period, lanes=8, frames=2048))
+
+    def test_lost_xll_header(self):
+        fresh = standalone(self.root / 'xll-stereo.dts', 2).samples[0]
+        missing = asset(b'', kind=17, channels=2, extra=split(fresh)[1][8:], offset=None)
+        part = multiplex([missing], order=(0,), masks=(1,), links=(None,))
+        wire = self.hd_carrier(fresh, part, fresh)
+        self.check(wire, unit(fresh, 'hd', frames=2048), unit(fresh, 'hd', 1, 8192, frames=2048))
+        # Without a delay, a short header cannot provide this AU's frame.
+        short = (self.root / 'xll-short.dts').read_bytes()
+        self.receive(self.hd_carrier(short), reject=True)
+        self.check(self.hd_carrier(short, fresh), unit(fresh, 'hd', skipped=8192, frames=2048))
+        first = standalone(self.root / 'xll-delay.dts', 6).samples[0]
+        waiting = self.hd_carrier(first)
+        for suffix in (b'', b'x', waiting[:100]):
+            self.receive(waiting + suffix, reject=True)
+
+    def test_cold_hra_layout(self):
+        full = hd(self.root / 'hra.dts').samples[0]
+        core, _ = split(full)
+        inherited = core + omit_static(full[len(core):])
+        wire = self.hd_carrier(full, inherited, full)
+        self.check(wire, *(unit(x, 'hd', frames=2048) for x in (full, inherited, full)))
+        self.check(wire[8192:], unit(full, 'hd', skipped=8192, frames=2048))
+
+    def test_incomplete_pbr(self):
+        # A discarded suffix cannot turn an interrupted initial XLL wait
+        # into a successful final drain.
+        first = track(self.root / 'objects-192000-pbr.dtsuhd').samples[0]
+        wire = reference([first], 8192, 4, 2, True)[0]
+        for suffix in (b'', b'x', b'garbage after the last period'):
+            self.receive(wire + suffix, reject=True)
+
+    def test_hd_initialization(self):
+        # A complete ExSS declaration with an LBR sync-only header needs
+        # the previous LBR initialization, just like the fully inherited AU.
+        init, sync, inherited = (wrap(tonal(2), groups=2, init=i, static=i != 0) for i in (2, 1, 0))
+        wire = self.hd_carrier(init, sync, inherited)
+        gap = b'x' + wire[65536:]
+        self.receive(gap, reject=True)
+        ma = hd(self.root / 'ma-88200.dts').samples[0]
+        capture = wire + gap + wire[:65536] + self.hd_carrier(ma)
+        self.check(capture, unit(init, 'hd', frames=16384), unit(sync, 'hd', frames=16384),
+                   unit(inherited, 'hd', frames=16384), unit(init, 'hd', 1, len(gap), frames=16384),
+                   unit(ma, 'hd', 2, clock=44100, frames=2048))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('streams', type=Path)
+    parser.add_argument('fixture', type=Path)
+    args, tests = parser.parse_known_args()
+    unittest.main(argv=[__file__, *tests])

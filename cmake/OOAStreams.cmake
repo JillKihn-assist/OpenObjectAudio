@@ -260,7 +260,7 @@ target_include_directories(ooa_transport_host PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 set_target_properties(ooa_transport_host PROPERTIES CXX_EXTENSIONS OFF
-    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.6.0)
+    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.7.0)
 
 # Device adapters are separate opt-in packages. The queue stays platform-neutral.
 function(ooa_device_adapter name package component)
@@ -549,6 +549,9 @@ if(BUILD_TESTING)
         $<TARGET_FILE:ooa_hdmi> $<TARGET_FILE:ooa_dts_host_fixture> $<TARGET_FILE:ooa_transport_host_tests>)
     add_test(NAME ooa.transport_unpack COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/transport_unpack.py" $<TARGET_FILE:ooa_streams>
+        $<TARGET_FILE:ooa_dts_host_fixture>)
+    add_test(NAME ooa.transport_resync COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/transport_resync.py" $<TARGET_FILE:ooa_streams>
         $<TARGET_FILE:ooa_dts_host_fixture>)
     add_test(NAME ooa.streams_cli COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>

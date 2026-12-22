@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../dts/uhd_framer.hpp"
+#include "../dts/xll_buffer.hpp"
 
 #include <ooa/dts_hd_burst.hpp>
 
@@ -34,7 +35,7 @@ public:
         std::string_view error{};
         bool sequence_error{}; // Report the first Pa of the AU.
     };
-    [[nodiscard]] Result push(const DtsIvHeader& header, Bytes wire);
+    [[nodiscard]] Result push(const DtsIvHeader& header, Bytes wire, bool resync = false);
     [[nodiscard]] std::string_view finish() const;
     bool pending() const noexcept { return next_ != 0; }
     Bytes payload() const noexcept { return au_; }
@@ -45,9 +46,13 @@ private:
     Mode mode_;
     dts::UhdFramer framer_;
     DtsHdBurstPacker hd_;
+    // ExSS 0 has eight logical asset IDs. Track them across physical reorderings.
+    std::array<dts::XllBuffer, 8> xll_;
+    unsigned xll_active_{}, xll_ready_{};
+    std::string_view check_xll(DtsAccessUnitResult& parsed);
     std::vector<std::uint8_t> au_;
     unsigned next_{}, first_size_{}, previous_size_{}, period_bytes_{};
-    Result read_hd(const DtsIvHeader& header, Bytes wire);
+    Result read_hd(const DtsIvHeader& header, Bytes wire, bool resync);
 };
 
 } // namespace ooa::iec

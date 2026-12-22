@@ -48,8 +48,10 @@ static void negotiate(void) {
     const uint32_t v13 = offsetof(ooa_transport_api_v1, create_dts_compatible);
     const uint32_t v14 = offsetof(ooa_transport_api_v1, create_dts_uhd_fefe);
     const uint32_t v15 = offsetof(ooa_transport_api_v1, create_dts_receiver);
+    const uint32_t v16 = offsetof(ooa_transport_api_v1, receive_dts_sync);
     memset(&api, 0xa5, sizeof(api));
-    CHECK(ooa_transport_get_api(1, 6, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 7, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 6, v16 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 5, v15 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 4, v14 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 3, v13 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
@@ -75,9 +77,12 @@ static void negotiate(void) {
     CHECK(api.create_dts_uhd_fefe(2, 1, 1, &handle) == OOA_TRANSPORT_OK);
     api.destroy(handle);
     /* A partial receiver table must still negotiate down to the complete 1.5 prefix. */
-    CHECK(ooa_transport_get_api(1, 5, sizeof(api) - 1, &api) == OOA_TRANSPORT_OK);
+    CHECK(ooa_transport_get_api(1, 5, v16 - 1, &api) == OOA_TRANSPORT_OK);
     CHECK(api.abi_minor == 5 && api.written_size == v15);
     for (size_t i = v15; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
+    CHECK(ooa_transport_get_api(1, 6, v16, &api) == OOA_TRANSPORT_OK);
+    CHECK(api.abi_minor == 6 && api.written_size == v16 && api.receive_dts && api.destroy_receiver);
+    for (size_t i = v16; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
     CHECK(ooa_transport_get_api(1, 2, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
     CHECK(api.written_size == sizeof(api) && api.abi_minor >= 1);
@@ -86,7 +91,7 @@ static void negotiate(void) {
     CHECK(ooa_transport_get_api(OOA_TRANSPORT_ABI_MAJOR, OOA_TRANSPORT_ABI_MINOR,
                                 sizeof(api), &api) == OOA_TRANSPORT_OK);
     CHECK(api.written_size == sizeof(api) && api.abi_major == 1 && api.abi_minor == OOA_TRANSPORT_ABI_MINOR);
-    CHECK(api.create_dts_receiver && api.receive_dts && api.reset_receiver && api.destroy_receiver);
+    CHECK(api.create_dts_receiver && api.receive_dts && api.reset_receiver && api.destroy_receiver && api.receive_dts_sync);
 }
 
 static void no_output(ooa_transport* handle, uint32_t capacity, ooa_transport_status status) {
@@ -395,6 +400,64 @@ static const uint8_t uhd_sync[] = {
 
 enum { uhd_period = 8192, uhd_au_bytes = 8 * uhd_period };
 
+static void sync_replay(void) {
+    /* Interrupt a real eight-lane period with two unaligned two-lane periods.
+       Recover once after the outer period fills and once by draining at EOF. */
+    enum { period = 16384, prefix = period / 2 + 1, end = prefix + 2 * period };
+    static uint8_t capture[4 * period];
+    ooa_transport* sender;
+    ooa_transport_sequence seq;
+    CHECK(api.create_dts_uhd(8, 1, 4, &sender) == OOA_TRANSPORT_OK);
+    CHECK(api.push_sequence(sender, uhd_sync, sizeof(uhd_sync), &seq) == OOA_TRANSPORT_OK);
+    CHECK(seq.bursts[0].byte_count == sizeof(capture));
+    memcpy(capture, seq.bursts[0].bytes, sizeof(capture));
+    api.destroy(sender);
+    CHECK(api.create_dts_uhd(2, 1, 4, &sender) == OOA_TRANSPORT_OK);
+    CHECK(api.push_sequence(sender, uhd_sync, sizeof(uhd_sync), &seq) == OOA_TRANSPORT_OK);
+    CHECK(seq.bursts[0].byte_count == period);
+    const uint8_t* wire = seq.bursts[0].bytes;
+    memcpy(capture + prefix, wire, period);
+    memcpy(capture + prefix + period, wire, period);
+    ooa_transport_receiver* h;
+    ooa_transport_sync_unit out;
+    CHECK(api.create_dts_receiver(&h) == OOA_TRANSPORT_OK);
+    for (unsigned eof = 0; eof <= 1; ++eof) {
+        const uint32_t length = eof ? end + 3 : 4 * period;
+        CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+        CHECK(api.receive_dts_sync(h, capture, length, &out) == (eof ? OOA_TRANSPORT_NEED_INPUT : OOA_TRANSPORT_OK));
+        CHECK(out.unit.consumed_bytes == length);
+        for (unsigned i = 0; i < 2; ++i) {
+            if (eof || i) {
+                CHECK(api.receive_dts_sync(h, eof ? NULL : wire, eof ? 0 : period, &out) == OOA_TRANSPORT_OK);
+                CHECK(out.unit.consumed_bytes == 0);
+            }
+            CHECK(out.unit.byte_offset == prefix + i * period && out.unit.first_carrier_frame == i * 4096);
+            CHECK(out.segment_index == 0 && out.discarded_bytes == (i ? 0 : prefix));
+            CHECK(out.unit.byte_count == sizeof(uhd_sync) && out.unit.bytes);
+            CHECK(!memcmp(out.unit.bytes, uhd_sync, sizeof(uhd_sync)));
+        }
+        if (!eof) {
+            CHECK(api.receive_dts_sync(h, wire, period, &out) == OOA_TRANSPORT_OK);
+            CHECK(out.unit.consumed_bytes == period && out.unit.byte_offset == length);
+            CHECK(out.segment_index == 1 && out.discarded_bytes == length - end && !out.unit.first_carrier_frame);
+        }
+        CHECK(api.receive_dts_sync(h, NULL, 0, &out) == OOA_TRANSPORT_END);
+        CHECK(out.segment_index == (eof ? 0u : 1u));
+        CHECK(out.discarded_bytes == (eof ? 3u : 0u) && !out.unit.bytes);
+        CHECK(api.receive_dts_sync(h, NULL, 0, &out) == OOA_TRANSPORT_END && !out.discarded_bytes);
+    }
+    /* A live pipe need not send another byte to release the second AU. */
+    CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts_sync(h, capture, 4 * period, &out) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts_sync(h, wire, 0, &out) == OOA_TRANSPORT_OK);
+    CHECK(!out.unit.consumed_bytes && out.unit.byte_offset == prefix + period);
+    CHECK(api.receive_dts_sync(h, wire, 0, &out) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.receive_dts_sync(h, wire, period, &out) == OOA_TRANSPORT_OK);
+    CHECK(out.unit.byte_offset == 4 * period && out.segment_index == 1);
+    api.destroy_receiver(h);
+    api.destroy(sender);
+}
+
 static void receive_uhd(const uint8_t* wire, int fefe, const uint8_t* next, uint32_t size) {
     ooa_transport_receiver* receiver;
     ooa_transport_access_unit out;
@@ -439,6 +502,37 @@ static void receive_uhd(const uint8_t* wire, int fefe, const uint8_t* next, uint
     api.destroy_receiver(receiver);
 }
 
+static void sync_uhd(const uint8_t* wire) {
+    ooa_transport_receiver* h;
+    ooa_transport_sync_unit out;
+    CHECK(api.create_dts_receiver(&h) == OOA_TRANSPORT_OK);
+    /* Enter mid-sequence, then lose one byte of alignment after lock.
+       A predictive AU must never reuse history across either gap. */
+    uint64_t offset = 0;
+    for (unsigned segment = 0; segment < 2; ++segment) {
+        const unsigned start = segment ? uhd_au_bytes - 1 : 1;
+        const unsigned skipped = 2 * uhd_au_bytes - start;
+        CHECK(api.receive_dts_sync(h, wire + start, skipped, &out) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(out.unit.consumed_bytes == skipped && !out.unit.bytes);
+        CHECK(api.receive_dts_sync(h, wire, 3, &out) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts_sync(h, wire + 3, uhd_au_bytes - 3, &out) == OOA_TRANSPORT_OK);
+        CHECK(out.unit.consumed_bytes == uhd_au_bytes - 3 && out.unit.byte_offset == offset + skipped);
+        CHECK(out.segment_index == segment && out.discarded_bytes == skipped && !out.unit.first_carrier_frame);
+        CHECK(out.unit.byte_count == sizeof(uhd_sync) && out.unit.bytes);
+        CHECK(!memcmp(out.unit.bytes, uhd_sync, sizeof(uhd_sync)));
+        offset += skipped + uhd_au_bytes;
+    }
+    CHECK(api.receive_dts(h, wire, 1, &out.unit) == OOA_TRANSPORT_INVALID_STATE);
+    CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts_sync(h, wire + uhd_au_bytes, uhd_au_bytes, &out) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.receive_dts_sync(h, NULL, 0, &out) == OOA_TRANSPORT_REJECTED && out.unit.error);
+    CHECK(api.receive_dts_sync(h, wire, 1, &out) == OOA_TRANSPORT_INVALID_STATE);
+    CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts(h, wire, uhd_au_bytes, &out.unit) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts_sync(h, wire, 1, &out) == OOA_TRANSPORT_INVALID_STATE);
+    api.destroy_receiver(h);
+}
+
 static void uhd(int fefe) {
     const uint8_t next[17] = {0x71,0xc4,0x42,0xe8,0x14,0x0b};
     ooa_transport* handle;
@@ -479,6 +573,7 @@ static void uhd(int fefe) {
         memcpy(wire + uhd_au_bytes + i * uhd_period, result.bursts[i].bytes, uhd_period);
     }
     receive_uhd(wire, fefe, next, sizeof(next));
+    sync_uhd(wire);
     CHECK(api.finish(handle, &old) == OOA_TRANSPORT_OK && !old.burst_count);
     CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
     no_output(handle, 16, OOA_TRANSPORT_NEED_INPUT);
@@ -615,6 +710,7 @@ int main(int argc, char** argv) {
     eac3_stream();
     peek_periods();
     dts();
+    sync_replay();
     uhd(0);
     uhd(1);
     uhd_capacity(2, 8, 2020);
