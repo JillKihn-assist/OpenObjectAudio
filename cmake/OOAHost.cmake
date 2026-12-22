@@ -699,6 +699,10 @@ if(BUILD_TESTING AND ooa_dts_hra_enabled)
     endif()
     add_test(NAME ooa.dts_hd_file COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/dts_hd_file.py" ${ooa_exss_args})
+    add_test(NAME ooa.dts_hd_programmes COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/dts_hd_programmes.py" ${ooa_exss_args})
+    add_test(NAME ooa.dts_hd_programme_edges COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/dts_hd_programme_edges.py" ${ooa_exss_args})
     add_test(NAME ooa.dts_exss_presentations COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/dts_exss_presentations.py" ${ooa_exss_args})
     add_test(NAME ooa.dts_core_alignment COMMAND "${Python3_EXECUTABLE}" -B

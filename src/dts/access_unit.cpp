@@ -221,21 +221,27 @@ DtsAccessUnitResult inspect_exss_chain(Bytes bytes, bool at_end) noexcept {
     return inspect_au(bytes, at_end, Scope::chain);
 }
 
-DtsAccessUnitResult inspect_exss_chain(Bytes bytes, bool at_end, ExssStatics& statics) noexcept {
+static DtsAccessUnitResult inspect_continuous(Bytes bytes, bool at_end, Scope scope, ExssStatics& statics) noexcept {
     std::array<DtsHdDeclaration, 4> declared{};
-    auto unit = inspect_au(bytes, at_end, Scope::chain, statics.layers, declared);
+    auto unit = inspect_au(bytes, at_end, scope, statics.layers, declared);
     if (unit.status == DtsProbeStatus::frame_ready)
         for (unsigned i = 0; i < declared.size(); ++i)
             if (declared[i].declared) statics.layers[i] = declared[i];
     return unit;
 }
 
+DtsAccessUnitResult inspect_exss_chain(Bytes bytes, bool at_end, ExssStatics& statics) noexcept {
+    return inspect_continuous(bytes, at_end, Scope::chain, statics);
+}
+
+// Static fields determine the dynamic descriptor layout even when a
+// single programme needs no explicit selection. Only read commits them.
 DtsAccessUnitResult ExssSelection::probe(Bytes bytes, bool at_end) const noexcept {
-    return presentation ? inspect_au(bytes, at_end, Scope::chain, statics.layers) : inspect_programmes(bytes, at_end);
+    return inspect_au(bytes, at_end, presentation ? Scope::chain : Scope::programme, statics.layers);
 }
 
 DtsAccessUnitResult ExssSelection::read(Bytes packet) noexcept {
-    return presentation ? inspect_exss_chain(packet, true, statics) : inspect_programmes(packet, true);
+    return inspect_continuous(packet, true, presentation ? Scope::chain : Scope::programme, statics);
 }
 
 std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexcept {

@@ -247,6 +247,16 @@ public:
             read();
         }
     }
+    // Core-only files have programme 0, but no ExSS directory for the
+    // elementary decoder. Probe the AU without advancing the input cursor.
+    std::optional<unsigned> core_selection(std::optional<unsigned> id) {
+        if (hd_file_ && hd_file_->count == 1 && id == 0 && next()) {
+            const auto first = parse([](Bytes bytes, bool end) { return dts::inspect_exss_chain(bytes, end); });
+            if (!first.has_hd()) return {};
+        }
+        return id;
+    }
+
     const dts::Mp4Sample* uhd_sample() const {
         return uhd_track_ ? &uhd_track_->samples[uhd_next_ - 1] : nullptr;
     }
@@ -1914,18 +1924,21 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         const bool warming = warmed < preroll.value_or(0);
         if constexpr (requires { decoder.pending_core_aus(); })
             if (!decoder.pending_core_aus(warming)) core_origin = input.offset;
-        const auto error_origin = [&] {
+        const auto error_origin = [&](const DtsPcmResult& block) {
+            // Component errors name a byte in this AU. A reassembled
+            // Core frame without a component offset starts in its first AU.
+            if (block.error_offset) return input.offset + block.error_offset;
             if constexpr (requires { decoder.pending_core_aus(); })
                 if (!decoder.pending_core_aus()) return core_origin;
             return input.offset;
         };
         if (warming) {
-            std::string_view error;
-            if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>) error = decoder.preroll(au);
-            else if constexpr (std::is_same_v<Decoder, DtsDecoder>) error = decoder.preroll(au).error;
-            else if constexpr (requires { decoder.decode(au, true); }) error = decoder.decode(au, true).error;
-            else error = decoder.decode(au).error;
-            if (!error.empty()) fail(error_origin(), error);
+            DtsPcmResult block;
+            if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>) block.error = decoder.preroll(au);
+            else if constexpr (std::is_same_v<Decoder, DtsDecoder>) block = decoder.preroll(au);
+            else if constexpr (requires { decoder.decode(au, true); }) block = decoder.decode(au, true);
+            else block = decoder.decode(au);
+            if (!block.error.empty()) fail(error_origin(block), block.error);
             ++warmed;
             input.advance(size);
             continue;
@@ -1944,7 +1957,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
                 continue;
             }
         }
-        if (!block) fail(error_origin(), block.error);
+        if (!block) fail(error_origin(block), block.error);
         consume(block);
         input.advance(size);
     }
@@ -2098,7 +2111,8 @@ constexpr const char* usage =
     "Uses coded order, including samples outside presentation edits.\n"
 #endif
     "DTS Core, HD and Express accept raw streams or .dtshd files in coded order, including priming.\n"
-    "For native DTS Core, XLL and Express, --presentation 0..7 selects one independent ExSS 0 programme.\n"
+    "For native DTS Core, XLL and Express, --presentation 0..7 selects an independent programme\n"
+    "from the highest-numbered ExSS directory.\n"
     "IEC bursts contain compressed data, never play them as PCM.\n";
 } // namespace
 
@@ -2445,7 +2459,8 @@ int main(int argc, char** argv) {
                 decode(input, output, dts::ExssMixDecoder{*presentation, mix_drc.value_or(100), true}, preroll, summary,
                        "native_exss_mix");
             else if (native_core)
-                decode(input, output, dts::CoreDecoder{native->mode, coding, presentation}, preroll, summary, native->profile, joint);
+                decode(input, output, dts::CoreDecoder{native->mode, coding, input.core_selection(presentation)},
+                       preroll, summary, native->profile, joint);
 #endif
 #ifdef OOA_HAVE_DTS_LBR
             else if (express) {

@@ -12,11 +12,9 @@ from cli_tests import get_bits, put_bits, wav_payload
 from dts_express_container import express
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
+from fixtures.dts_embedded import omit_static
+from fixtures.dts_hd_file import aupr, chunk, programmes
 from fixtures.dts_mix import Direct, mix_au, xll_parts
-
-
-def chunk(tag, payload):
-    return pack('>8sQ', tag, len(payload)) + payload
 
 
 def wrap(data, count=6, rate=48000, block=512, core_size=192, length=1001, *, delay=537, groups=2, post=False):
@@ -24,25 +22,18 @@ def wrap(data, count=6, rate=48000, block=512, core_size=192, length=1001, *, de
     separate = data.startswith(bytes.fromhex('7ffe8001'))
     ma = rate == 96000 or groups != 2 or not separate
     flags = (8 if separate else 0) | (16 if ma else 0)
-    header = pack('>IBIBHB3x', 0, 128, 0, 1, flags, 1)
-    prefix = chunk(b'DTSHDHDR', header)
+    metadata = b''
     if core_size:
         core = pack('>BHHHIx', 0, 48000, round(core_size * 8 * 48 / 512), 2 if groups == 2 else 15, core_size)
-        prefix += chunk(b'CORESSMD', core)
+        metadata += chunk(b'CORESSMD', core)
     if ma:
         size = len(data) // count - core_size
-        prefix += chunk(b'EXTSS_MD', pack('>BHIx', 0, round(size * 8 * 48 / 512), size))
-    timing = pack('>BH', 0, int(separate) | (4 if ma else 0)) + rate.to_bytes(3, 'big') + pack('>IH', count, block)
-    aupr = chunk(b'AUPR-HDR', timing + length.to_bytes(5, 'big') + pack('>HH3x', groups, delay))
-    if not post:
-        prefix += aupr
+        metadata += chunk(b'EXTSS_MD', pack('>BHIx', 0, round(size * 8 * 48 / 512), size))
+    timing = aupr(0, count, rate, block, delay, length, groups, int(separate) | (4 if ma else 0))
     # Valid coded frames outside STRMDATA must never reach a decoder or packer.
     first = 1 + get_bits(data, 46, 14) if separate else len(data) // count
     decoy = data[:first] + bytes(-first % 4)
-    prefix += chunk(b'BEFORE__', decoy)
-    data += bytes(-len(data) % 4)
-    suffix = chunk(b'AFTER___', decoy) + (aupr if post else b'')
-    return prefix + chunk(b'STRMDATA', data) + suffix, len(prefix) + 16
+    return programmes(data, [timing], before=int(not post), flags=flags, metadata=metadata, decoy=decoy)
 
 
 class DtsHdFile(unittest.TestCase):
@@ -159,6 +150,60 @@ class DtsHdFile(unittest.TestCase):
         pcm = self.compare_output('decode', 'dts-core', raw, src)
         if args.cli:
             self.check_cli(src, coded, base, 48000, 'dts-core', pcm)
+
+    def test_inherited_single_asset(self):
+        # An omitted declaration still governs the dynamic mix fields that
+        # precede this asset's embedded Core. The default reader and an
+        # explicit programme must see exactly the same payload boundaries.
+        units = [mix_au((c,), (None,), masks=(1,)) for c in hd(self.root / 'core-varying.dts').samples]
+        data = units[0] + b''.join(omit_static(au) for au in units[1:])
+        timing = aupr(0, len(units), 48000, 512, 17, 1401)
+        src, raw = self.root / 'inherited.dtshd', self.root / 'inherited.dts'
+        src.write_bytes(programmes(data, [timing])[0])
+        raw.write_bytes(data)
+        reference = self.root / 'reference.bin'
+        self.invoke(args.streams, 'decode', 'dts-core', self.root / 'core-varying.dts', reference)
+        pcm = self.compare_output('decode', 'dts-core', raw, src)
+        self.assertTrue(pcm == reference.read_bytes())
+        if args.cli:
+            frames = self.invoke(args.cli, 'inspect', raw, '--dts-native-core')[1:-1]
+            self.assertEqual(len(frames), len(units))
+            for selection in ((), ('--presentation', '0')):
+                with self.subTest(selection=selection):
+                    edited = self.invoke(args.cli, 'inspect', src, *selection)[1:-1]
+                    self.assertEqual([f['sample_count'] for f in edited], [512] * len(frames))
+                    self.check_render(src, selection, clip(pcm, 17, 1418, 2))
+
+    def test_core_programme_zero(self):
+        # A Core-only file has an AUPR-HDR index even without an ExSS directory.
+        src, raw = self.root / 'single.dtshd', self.root / 'single.dts'
+        src.write_bytes(wrap(self.core)[0])
+        raw.write_bytes(self.core)
+        pcm = self.compare_output('decode', 'dts-core', raw, src)
+        bursts = self.compare_output('pack', 'dts', raw, src)
+        dst = self.root / 'single.bin'
+        for action, mode, expected in (('decode', 'dts-core', pcm), ('pack', 'dts-compatible', bursts)):
+            with self.subTest(action=action):
+                cmd = (args.streams, action, mode, src, dst, '--presentation')
+                self.invoke(*cmd, '0')
+                self.assertTrue(dst.read_bytes() == expected, f'{action} changed the selected Core')
+                dst.unlink()
+                p = subprocess.run([*cmd, '1'], capture_output=True)
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertFalse(dst.exists())
+        if not args.cli:
+            return
+        entry, = self.invoke(args.cli, 'programmes', src)
+        self.assertEqual((entry['presentation'], entry['dts_profile_option']), (0, '--dts-native-core'))
+        active = clip(pcm, 537, 1538, 2)
+        for profile in ((), (entry['dts_profile_option'],)):
+            with self.subTest(profile=profile):
+                opts = (*profile, '--presentation', str(entry['presentation']))
+                info, *frames, _ = self.invoke(args.cli, 'inspect', src, *opts)
+                self.assertEqual((info['presentation'], len(frames)), (0, 6))
+                self.assertEqual(self.check_render(src, opts, active)['presentation'], 0)
+                p = subprocess.run([args.cli, 'inspect', src, *profile, '--presentation', '1'], capture_output=True)
+                self.assertIn(p.returncode, (1, 2), p.stderr)
 
     def test_split_xll_preroll(self):
         if not args.cli:
@@ -307,7 +352,7 @@ class DtsHdFile(unittest.TestCase):
         aupr = good.index(b'AUPR-HDR')
         for case, data in (('missing timing', good[:aupr] + good[aupr + 40:]),
                            ('duplicate timing', good + good[aupr:aupr + 40]),
-                           ('multiple presentations', good[:28] + b'\x02' + good[29:]),
+                           ('missing second timing', good[:28] + b'\x02' + good[29:]),
                            ('short trailer', good[:-1]), ('overflow', good + pack('>8sQ', b'OVERFLOW', 2**64 - 1)),
                            ('duplicate', good + chunk(b'STRMDATA', self.core)), ('nonzero pad', bad_pad),
                            ('extra padding', wrap(self.core + bytes(4))[0]),

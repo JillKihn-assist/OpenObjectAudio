@@ -78,7 +78,7 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
                    std::optional<unsigned> mix_lookahead = {}, const ooa::mp4::PcmTimeline *movie = nullptr) {
     source.clear();
     if (options.hd_file) {
-        auto cut = hd_file_window(*options.hd_file, index.sample_rate());
+        auto cut = hd_file_window(options.file_presentation(), index.sample_rate());
         const auto start = options.xll_start.samples;
         windows.push_back({std::max(cut.begin, start) - start, cut.end - start});
     } else if (!track && !hd) windows.push_back({0, static_cast<int64_t>(index.frames())});
@@ -210,7 +210,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     std::optional<unsigned> mix_lookahead;
     const auto delivered = [&](const ooa_frame_info &frame, const ooa_dts_info &dts) {
         if (!mix_lookahead) mix_lookahead = dts_mix_lookahead(api, dts);
-        if (options.hd_file) check_hd_file_frame(*options.hd_file, frame, dts_group_aus(api, dts));
+        if (options.hd_file) check_hd_file_frame(options.file_presentation(), frame, dts_group_aus(api, dts));
         if (!hd) return;
         hd->deliver(frame, dts_group_aus(api, dts));
         for (auto slice : hd->windows()) {

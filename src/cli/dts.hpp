@@ -60,6 +60,10 @@ struct DtsOptions {
     uint64_t interval{24000};
     size_t max_checkpoints{128};
 
+    const ooa::dts::HdFilePresentation &file_presentation() const {
+        return hd_file->presentations[exss_presentation.value_or(0)];
+    }
+
     bool playback_enabled() const { return playback.target_known || playback.drc != OOA_DTS_DRC_OFF; }
 
     void configure_renderer(ooa_render_config &config) const {
@@ -74,8 +78,8 @@ struct DtsOptions {
     }
 };
 
-Window hd_file_window(const ooa::dts::HdFile &file, unsigned rate);
-void check_hd_file_frame(const ooa::dts::HdFile &file, const ooa_frame_info &frame, unsigned aus);
+Window hd_file_window(const ooa::dts::HdFilePresentation &file, unsigned rate);
+void check_hd_file_frame(const ooa::dts::HdFilePresentation &file, const ooa_frame_info &frame, unsigned aus);
 ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options, const DtsTrack *track = nullptr);
 json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate,
                        const DtsHdInput *hd = nullptr);

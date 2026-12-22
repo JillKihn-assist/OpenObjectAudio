@@ -283,7 +283,7 @@ const char *scale_name(uint32_t mode) {
 }
 } // namespace
 
-Window hd_file_window(const ooa::dts::HdFile &file, unsigned rate) {
+Window hd_file_window(const ooa::dts::HdFilePresentation &file, unsigned rate) {
     // Keep sample instants in [delay, delay + original length), including
     // when the compatible Core runs at a fraction of the presentation rate.
     const auto boundary = [&](uint64_t sample) {
@@ -292,7 +292,7 @@ Window hd_file_window(const ooa::dts::HdFile &file, unsigned rate) {
     return {boundary(file.delay), boundary(file.delay + file.samples)};
 }
 
-void check_hd_file_frame(const ooa::dts::HdFile &file, const ooa_frame_info &frame, unsigned aus) {
+void check_hd_file_frame(const ooa::dts::HdFilePresentation &file, const ooa_frame_info &frame, unsigned aus) {
     if (uint64_t{frame.sample_count} * file.rate !=
         uint64_t{file.samples_per_unit} * frame.sample_rate * std::max(1u, aus))
         throw std::runtime_error("DTS-HD duration disagrees with AUPR-HDR at byte " +
@@ -307,9 +307,10 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
                      {"time_base", json::array{1, track ? track->timescale : sample_rate}},
                      {"export_extent", track && !track->edits.empty() ? "movie_edits" : "decoded_samples"}};
     if (options.hd_file) {
-        const auto &file = *options.hd_file;
+        const auto &file = options.file_presentation();
         row["format"] = "dtshd";
-        row["data_offset"] = file.offset;
+        row["data_offset"] = options.hd_file->offset;
+        if (options.hd_file->count > 1) row["presentation_count"] = options.hd_file->count;
         row["container_sample_rate"] = file.rate;
         row["encoder_delay"] = file.delay;
         row["original_samples"] = file.samples;
@@ -334,7 +335,8 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
         row["xll_preroll_aus"] = options.xll_start.units;
         row["xll_preroll_samples"] = options.xll_start.samples;
     }
-    if (options.exss_presentation) row["presentation"] = *options.exss_presentation;
+    if (options.exss_presentation || options.hd_file)
+        row["presentation"] = options.exss_presentation.value_or(0);
     if (options.uhd_presentation) row["dts_uhd_presentation"] = *options.uhd_presentation;
     if (options.panner) row["dts_panner"] = options.panner->name;
     if (options.playback_enabled()) {
@@ -812,7 +814,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             info.source_byte_offset = sample->offset;
         }
         const auto aus = dts_group_aus(api, dts);
-        if (options.hd_file) check_hd_file_frame(*options.hd_file, info, aus);
+        if (options.hd_file) check_hd_file_frame(options.file_presentation(), info, aus);
         DtsHdInput::Origin first{};
         if (hd) {
             const bool probe_clock = !consume && (options.exss_presentation || aus > 1);

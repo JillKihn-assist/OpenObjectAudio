@@ -14,15 +14,20 @@
 
 namespace ooa::dts {
 
-struct HdFile {
-    std::uint64_t offset{}, size{}; // STRMDATA payload in the file.
-    unsigned rate{}, units{}, samples_per_unit{};
+struct HdFilePresentation {
+    unsigned rate{}, samples_per_unit{};
     std::uint64_t samples{}; // Original presentation length at rate, after delay.
     unsigned delay{};
 };
 
+struct HdFile {
+    std::uint64_t offset{}, size{}; // STRMDATA payload in the file.
+    unsigned units{}, count{};
+    std::array<HdFilePresentation, 8> presentations{}; // Indexed by Audio_Pres_Index.
+};
+
 // ATSC A/103:2014 Annex E. Only DTSHDHDR has a fixed position. Skip audio
-// and unrelated chunks when looking for the single presentation's timing.
+// and unrelated chunks when gathering timing for the shared AU sequence.
 inline std::optional<HdFile> read_hd_file(std::ifstream& file) {
     const auto error = [](std::uint64_t offset, const char* reason) {
         return std::runtime_error("byte " + std::to_string(offset) + ": " + reason);
@@ -71,27 +76,33 @@ inline std::optional<HdFile> read_hd_file(std::ifstream& file) {
             if (size < 14) throw error(pos + 8, "short DTSHDHDR");
             read(payload, 14);
             if (number(0, 4)) throw error(payload, "unsupported DTSHDHDR version");
-            if (number(12, 1) != 1) throw error(payload + 12, "expected one DTS-HD audio presentation");
+            result.count = static_cast<unsigned>(number(12, 1));
+            if (!result.count || result.count > result.presentations.size())
+                throw error(payload + 12, "expected one to eight DTS-HD audio presentations");
         } else if (id == "AUPR-HDR") {
-            if (result.units) throw error(pos, "multiple DTS-HD audio presentations");
             if (size < 21) throw error(pos + 8, "short AUPR-HDR");
             read(payload, 21);
-            if (number(0, 1)) throw error(payload, "expected DTS-HD presentation index zero");
+            const auto index = static_cast<unsigned>(number(0, 1));
+            if (index >= result.count) throw error(payload, "AUPR-HDR presentation index out of range");
+            auto& timing = result.presentations[index];
+            if (timing.rate) throw error(payload, "duplicate AUPR-HDR presentation index");
             // Table E.11 adds backward-compatible Core metadata and LSB trim conditionally.
             const auto flags = number(1, 2);
             const auto required = 21u + ((flags & 3) == 3 ? 7u : 0u) + ((flags & 4) ? 1u : 0u);
             if (size < required) throw error(pos + 8, "short AUPR-HDR metadata");
-            result.rate = static_cast<unsigned>(number(3, 3));
-            result.units = static_cast<unsigned>(number(6, 4));
-            result.samples_per_unit = static_cast<unsigned>(number(10, 2));
-            result.samples = number(12, 5);
-            result.delay = static_cast<unsigned>(number(19, 2));
-            if (!result.rate) throw error(payload + 3, "zero AUPR-HDR sample rate");
-            if (!result.units) throw error(payload + 6, "zero AUPR-HDR frame count");
-            if (!result.samples_per_unit) throw error(payload + 10, "zero AUPR-HDR frame duration");
-            const auto total = std::uint64_t{result.units} * result.samples_per_unit;
-            if (!result.samples || result.samples > total) throw error(payload + 12, "invalid AUPR-HDR length");
-            if (result.delay + result.samples > total) throw error(payload + 19, "invalid AUPR-HDR delay");
+            timing.rate = static_cast<unsigned>(number(3, 3));
+            const auto units = static_cast<unsigned>(number(6, 4));
+            timing.samples_per_unit = static_cast<unsigned>(number(10, 2));
+            timing.samples = number(12, 5);
+            timing.delay = static_cast<unsigned>(number(19, 2));
+            if (!timing.rate) throw error(payload + 3, "zero AUPR-HDR sample rate");
+            if (!units) throw error(payload + 6, "zero AUPR-HDR frame count");
+            if (result.units && units != result.units) throw error(payload + 6, "inconsistent AUPR-HDR frame counts");
+            result.units = units;
+            if (!timing.samples_per_unit) throw error(payload + 10, "zero AUPR-HDR frame duration");
+            const auto total = std::uint64_t{units} * timing.samples_per_unit;
+            if (!timing.samples || timing.samples > total) throw error(payload + 12, "invalid AUPR-HDR length");
+            if (timing.delay + timing.samples > total) throw error(payload + 19, "invalid AUPR-HDR delay");
         } else if (id == "STRMDATA") {
             if (result.size) throw error(pos, "duplicate STRMDATA");
             if (!size) throw error(pos + 8, "empty STRMDATA");
@@ -101,32 +112,44 @@ inline std::optional<HdFile> read_hd_file(std::ifstream& file) {
         pos = payload + size;
         if (pos < length) seek(pos);
     }
-    if (!result.units) throw error(length, "missing AUPR-HDR");
+    for (const auto& timing : std::span(result.presentations).first(result.count))
+        if (!timing.rate) throw error(length, "missing AUPR-HDR");
     if (!result.size) throw error(length, "missing STRMDATA");
     seek(result.offset);
     return result;
 }
 
-// Table E.11 uses the maximum sampling frequency of the presentation.
-// Individual voices and the compatible Core can run on a lower clock.
+// ATSC Table E.11 uses each presentation's maximum sampling frequency.
+// TS 102 114 §7.5.2 gives the shared duration and the active logical IDs.
 inline std::string_view hd_file_unit_error(const HdFile& file, const DtsAccessUnitResult& au) {
     const auto& hd = au.hd;
-    if (hd.presentation_count > 1) return "expected one DTS-HD presentation";
-    if (au.has_hd() && !hd.static_fields) return {}; // Inherits the last declaration.
+    if (file.count != (au.has_hd() ? hd.presentation_count : 1u))
+        return "DTS-HD presentation count disagrees with DTSHDHDR";
+    // A stateless ExSS probe can omit the sole presentation's clock.
+    // Restored declarations have static_fields set and are checked below.
+    if (au.has_hd() && !hd.static_fields) return {};
     const auto& core = au.core;
     const auto core_rate = core.sample_rate * (core.extension_present && core.extension_id == 2 ? 2u : 1u);
-    auto hz = core_rate;
-    if (au.has_hd()) {
-        const auto mask = hd.presentations[0].asset_masks[0];
-        hz = hd.has_external_primary() && (mask & 1u) ? core_rate : 0;
-        for (const auto& asset : std::span(hd.assets).first(hd.asset_count))
-            if (mask & (1u << asset.index)) hz = std::max(hz, asset.sample_rate);
-    }
-    if (hz != file.rate) return "DTS-HD sample rate disagrees with AUPR-HDR";
     const auto ticks = au.has_hd() ? hd.duration_samples : core.samples + core.padding_samples();
     const auto clock = au.has_hd() ? hd.reference_clock : core.sample_rate;
-    if (std::uint64_t{ticks} * file.rate != std::uint64_t{clock} * file.samples_per_unit)
-        return "DTS-HD frame duration disagrees with AUPR-HDR";
+    const bool external = hd.has_external_primary();
+    for (unsigned p = 0; p < file.count; ++p) {
+        const auto& timing = file.presentations[p];
+        auto hz = core_rate;
+        if (au.has_hd()) {
+            // The AU inspector folds all active ExSS layers into one mask.
+            // A separate primary Core occupies logical asset zero (§7.5.3.2).
+            const auto mask = hd.presentations[p].asset_masks[0];
+            const bool uses_primary = external && (mask & 1u);
+            if (uses_primary && !au.has_core()) return "unknown DTS-HD external primary sample rate";
+            hz = uses_primary ? core_rate : 0;
+            for (const auto& asset : std::span(hd.assets).first(hd.asset_count))
+                if (mask & (1u << asset.index)) hz = std::max(hz, asset.sample_rate);
+        }
+        if (hz != timing.rate) return "DTS-HD sample rate disagrees with AUPR-HDR";
+        if (std::uint64_t{ticks} * timing.rate != std::uint64_t{clock} * timing.samples_per_unit)
+            return "DTS-HD frame duration disagrees with AUPR-HDR";
+    }
     return {};
 }
 
