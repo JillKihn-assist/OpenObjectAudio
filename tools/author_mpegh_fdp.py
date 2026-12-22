@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 
 from fixtures.mpegh_fd import N, align  # noqa: E402
+from fixtures import mpegh_oam as oam  # noqa: E402
 from fixtures.mpegh_fdp import (BAND_20, BAND_21, LINES, Channel, Frame,  # noqa: E402
                                 spacing, taps)
 
@@ -103,11 +104,11 @@ SEQUENCE = {'long': 0, 'start': 1, 'stop-start': 1, 'short': 2, 'stop': 3}
 
 
 class Writer:
-    """CPE payloads in the order parsed by src/mpegh/cpe.cpp."""
+    """CPE and SCE payloads in the order parsed by src/mpegh/cpe.cpp."""
 
     def __init__(self, tables):
         self.tables = tables
-        self.context = [None, None]  # (length, last window context) per channel.
+        self.context = {}  # (length, last window context) per signal.
 
     def bands(self, channel, shape):
         offsets = self.tables.short_offsets if shape == 'short' else self.tables.long_offsets
@@ -156,7 +157,7 @@ class Writer:
         values = [0] * N
         for k, q, _ in channel.terms:
             values[k] = q
-        state = self.context[ch]
+        state = self.context.get(ch)
         half = width // 2
         if frame.independent or reset or state is None:
             previous = [0] * half
@@ -206,6 +207,19 @@ class Writer:
             out += self.channel(frame, ch, bool(common), individual[ch], reset[ch])
         return out
 
+    def single(self, frame, ch, reset=True):
+        """An FD single-channel element without TNS for signal ch of the frame."""
+        return '00' + self.channel(frame, ch, False, '', reset)
+
+    def elements(self, frame, metadata=None, resets=None, bed=True):
+        """An AU of single-channel elements. OAM metadata follows the leading bed SCE, if any."""
+        out = str(int(frame.independent))
+        for ch in range(len(frame.channels)):
+            if metadata is not None and ch == int(bed):
+                out += '10' + f'{len(metadata):08b}' + ''.join(f'{v:08b}' for v in metadata)
+            out += self.single(frame, ch, resets[ch] if resets else True)
+        return out
+
     def stereo(self, frame, count):
         if not frame.stereo:
             return '00'
@@ -232,12 +246,13 @@ def tns_field(code):
 # ---------------------------------------------------------------------------
 # Authored signals
 
-def voiced(frames, index, amplitude, phase=0.):
+def voiced(frames, index, amplitude, phase=0., alternate=False):
     """MDCT targets of a stationary harmonic tone on the FDP grid of index.
 
     Harmonic m lies at m * spacing / 256 lines, i.e. at (m * spacing / 256)
-    / (2N) cycles per sample. Amplitudes fall as 1/m. The forward MDCT
-    uses the sine window and the scale of the decoder's synthesis.
+    / (2N) cycles per sample. Amplitudes fall as 1/m, with sign (-1)^(m+1)
+    when alternate is set. The forward MDCT uses the sine window and the
+    scale of the decoder's synthesis.
     """
     import numpy as np
     step = spacing(index) / 256
@@ -249,7 +264,8 @@ def voiced(frames, index, amplitude, phase=0.):
         x = np.zeros(2 * N)
         m = 1
         while m * step < LINES:
-            x += amplitude / m * np.cos(np.pi * m * step * (frame * N + t) / N + phase * m)
+            sign = -1 if alternate and m % 2 == 0 else 1
+            x += sign * amplitude / m * np.cos(np.pi * m * step * (frame * N + t) / N + phase * m)
             m += 1
         out.append(list(2 * 32768 * (x * window) @ basis))
     return out
@@ -380,6 +396,54 @@ def emit(path, rom, tables):
     record('ROUNDING', [Frame(seed, independent=True), Frame(seed), predicted, predicted],
            'Full-scale signed estimates. The rounding bias takes |r| above INT32_MAX.')
 
+    def separate(name, frames, comment, metadata=None, bed=True):
+        writer = Writer(tables)
+        out.extend('# ' + line for line in comment.splitlines())
+        out.append(f'{name} = (')
+        for i, frame in enumerate(frames):
+            payload = align(writer.elements(frame, metadata[i] if metadata else None, bed=bed)).hex()
+            out.append(f'    ({payload!r},\n     {compact(frame)}),')
+        out.append(')\n')
+
+    def signals(*channels):
+        return [Frame(tuple(c), independent=(i == 0)) for i, c in enumerate(zip(*channels))]
+
+    def mirror(channel):
+        return Channel(tuple((k, -q, s) for k, q, s in channel.terms), channel.top, channel.fdp)
+
+    # One SCE (CICP 1). The lowest (0, 3.0 lines) and highest (255, 20.8
+    # lines) fundamentals, with every harmonic in phase or alternating.
+    low = closed_loop(voiced(5, 0, .05), 160, [None] + [0] * 4, s1, s2)
+    separate('MONO_LOW', signals(low), 'One SCE. Fundamental index 0 (3.0 lines), harmonics in phase.')
+    separate('MONO_LOW_MIRROR', signals([mirror(c) for c in low]),
+             'MONO_LOW with every coefficient negated. Only the sign bits differ.')
+    high = closed_loop(voiced(5, 255, -.06, phase=.4, alternate=True), 158, [None] + [255] * 4, s1, s2)
+    separate('MONO_HIGH', signals(high),
+             'One SCE. Index 255 (20.8 lines), negative tone with alternating harmonic signs.')
+    # A tone on grid 120 predicted on its own grid, then on grids 60 and 200,
+    # without FDP, and on its own grid from that history.
+    switch = closed_loop(voiced(6, 120, .05, phase=1.3), 160, [None, 120, 60, 200, None, 120], s1, s2)
+    separate('MONO_SWITCH', signals(switch), 'One SCE. Grid-120 tone predicted with indices 120, 60, 200, none, 120.')
+
+    # Three object SCEs with low-delay OAM ahead of them: index 200, index
+    # 60, and index 255 with the opposite sign and alternating harmonics,
+    # without FDP in AU 3. OAM: three intra points, the fixture DELTA on
+    # object 0, then no changes.
+    first = closed_loop(voiced(6, 200, .04), 160, [None] + [200] * 5, s1, s2)
+    second = closed_loop(voiced(6, 60, .05, phase=.9), 158, [None] + [60] * 5, s1, s2)
+    third = closed_loop(voiced(6, 255, -.05, phase=.2, alternate=True), 160,
+                        [None, 255, 255, None, 255, 255], s1, s2)
+    points = (*oam.START, oam.END[1])
+    unchanged = '00' + '0' * len(points)
+    metadata = [align(oam.intra(points)), align(oam.DELTA + '0')] + [align(unchanged)] * 4
+    separate('OBJECTS', signals(first, second, third),
+             'Three objects. Indices 200, 60 and 255 (negative, alternating, none in AU 3).',
+             metadata, bed=False)
+    # A CICP 1 bed ahead of two objects. The objects follow the bed signal.
+    separate('OBJECTS_BED', signals(first, second, third),
+             'A CICP 1 bed (index 200) and two objects (60, 255) with OAM after the bed.',
+             [align(oam.intra(points[1:])), align(oam.DELTA)] + [align('0000')] * 4)
+
     path.write_text(HEADER + '\n'.join(out))
 
 
@@ -390,7 +454,8 @@ def compact(frame):
             body = ' '.join(f'{k}:{q}' for k, q, _ in c.terms)
             return f'uniform({scales.pop()}, {c.top}, {c.fdp}, {body!r})'
         return repr(c)
-    fields = [f'({channel(frame.channels[0])},\n           {channel(frame.channels[1])})']
+    body = ',\n           '.join(channel(c) for c in frame.channels)
+    fields = ['(' + body + (',)' if len(frame.channels) == 1 else ')')]
     for name, default in (('independent', False), ('shape', 'long'), ('stereo', ()), ('tns', (None, None))):
         value = getattr(frame, name)
         if value != default:

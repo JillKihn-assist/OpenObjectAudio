@@ -4,8 +4,10 @@
 
 Ittiam libmpegh f7ff0ac (ia_mpeghd_testbench, raw MHAS in, 32-bit WAVE out) and
 Fraunhofer mpeghdec 4448b69 (mpeghDecoder, mhm1 MP4 in, 24-bit WAVE out) decode
-the authored streams to CICP 2. OOA decodes the same access units. Neither
-decoder runs in CTest; build them outside the source tree.
+the authored streams to CICP 2, or the one-SCE streams to CICP 1. OOA decodes
+the same access units. Neither decoder runs in CTest; build them outside the
+source tree. Object streams are rendered by both decoders, so their dry object
+signals are compared only within tests/mpegh_fdp.py.
 """
 import argparse
 from pathlib import Path
@@ -19,10 +21,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 
+from fixtures import mpegh_bed  # noqa: E402
 from fixtures import mpegh_fdp_vectors as vectors  # noqa: E402
-from mpegh_mp4 import CFG, STEREO, SYNC, packet, wrap  # noqa: E402
+from mpegh_mp4 import STEREO, SYNC, packet, wrap  # noqa: E402
 
-NAMES = ('VOICED', 'SWITCHES', 'NARROW', 'TRANSITIONS', 'ORDER', 'LIMITS')
+MONO = mpegh_bed.config(1)
+# (vectors, configuration, reader options, CICP layout of the decoded PCM)
+CASES = {name: (STEREO, {}, 2) for name in ('VOICED', 'SWITCHES', 'NARROW', 'TRANSITIONS', 'ORDER', 'LIMITS')}
+CASES.update({name: (MONO, dict(bed=True), 1)
+              for name in ('MONO_LOW', 'MONO_LOW_MIRROR', 'MONO_HIGH', 'MONO_SWITCH')})
 
 
 def wave(path):
@@ -49,18 +56,18 @@ def main():
     library = ooa.Library(args.library)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        for name in NAMES:
+        for name, (config, options, cicp) in CASES.items():
             aus = [bytes.fromhex(code) for code, _ in getattr(vectors, name)]
-            with library.mpegh_reader(input_mode='access_unit', raw_config=STEREO) as reader:
-                ours = np.array([x for block in reader.decode(aus) for x in block.pcm]).reshape(-1, 2)
-            (work / 'in.mhas').write_bytes(SYNC + CFG + b''.join(packet(2, au) for au in aus))
+            with library.mpegh_reader(input_mode='access_unit', raw_config=config, **options) as reader:
+                ours = np.array([x for block in reader.decode(aus) for x in block.pcm]).reshape(-1, cicp)
+            (work / 'in.mhas').write_bytes(SYNC + packet(1, config) + b''.join(packet(2, au) for au in aus))
             samples = [packet(2, au) for au in aus]
-            samples[0] = CFG + samples[0]
+            samples[0] = packet(1, config) + samples[0]
             movie, _ = wrap(*samples, sync=[True] + [False] * (len(samples) - 1))
             (work / 'in.mp4').write_bytes(movie)
             subprocess.run([args.ittiam, f'-ifile:{work / "in.mhas"}', f'-ofile:{work / "ia.wav"}',
-                            '-pcmsz:32', '-cicp:2'], check=True, capture_output=True)
-            subprocess.run([args.fraunhofer, '-if', work / 'in.mp4', '-of', work / 'fh.wav', '-tl', '2'],
+                            '-pcmsz:32', f'-cicp:{cicp}'], check=True, capture_output=True)
+            subprocess.run([args.fraunhofer, '-if', work / 'in.mp4', '-of', work / 'fh.wav', '-tl', str(cicp)],
                            check=True, capture_output=True)
             peak = abs(ours).max()
             for label, theirs in (('libmpegh', wave(work / 'ia.wav')), ('mpeghdec', wave(work / 'fh.wav'))):
