@@ -187,6 +187,13 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/mpegh_mae.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_prediction_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_prediction.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
+        set(fdp_options)
+        if(OOA_MPEGH_FDP)
+            set(fdp_options --rom "${OOA_MPEGH_FDP}")
+        endif()
+        add_test(NAME ooa.mpegh_fdp_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_fdp.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
+            $<TARGET_FILE:ooa_streams> ${fdp_options})
         if(OOA_MPEGH_HOA_NODES)
             add_test(NAME ooa.mpegh_spatial_prediction COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/mpegh_spatial_prediction.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"

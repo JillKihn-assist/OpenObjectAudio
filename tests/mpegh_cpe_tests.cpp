@@ -134,7 +134,9 @@ void dependent_history() {
     const auto initial = pcm;
 
     auto prediction = std::to_array(dependent);
-    prediction[3] |= 0x10; // fdp_data_present on the left channel
+    // fdp_data_present on the left channel adds an 8-bit spacing index
+    // before the alias flag, which leaves the remaining fields misaligned.
+    prediction[3] |= 0x10;
     CHECK(!decoder.decode(payload(prediction), pcm, false).empty());
     auto truncated = payload(dependent);
     CHECK(truncated.limit(76)); // Ends before the right channel's arith_reset_flag.
@@ -375,7 +377,63 @@ void arithmetic_bounds() {
 }
 } // namespace
 
+void frequency_domain_prediction() {
+    // A dedicated LFE never carries FDP: gain 0, ONLY_LONG, sine, max_sfb 0,
+    // no LTPF and then fdp_data_present = 1 in a dependent AU.
+    constexpr std::uint8_t lfe[]{0x00, 0x00, 0x20};
+    FdChannels sub({{Kind::lfe, 0}});
+    std::array<float, 1024> mono{};
+    CHECK(sub.decode(BitReader(lfe), mono, false) == "invalid MPEG-H LFE FDP");
+
+    // LIMITS from tests/fixtures/mpegh_fdp_vectors.py. AU 1 predicts from
+    // the saturated AU 0 history, AU 2 from both earlier AUs.
+    constexpr std::uint8_t first[]{
+        0x88, 0x56, 0x1b, 0x81, 0xff, 0xfc, 0xf3, 0xfd, 0x00, 0x00, 0x76, 0x2c, 0x67, 0x96, 0x0f, 0xfa, 0x0f, 0xc5,
+        0x7b, 0xfd, 0x02, 0x25, 0x5a, 0x30, 0x3f, 0xfe, 0xd0, 0x00, 0x01, 0x70, 0x98, 0x01, 0xce, 0xb2, 0x3d, 0x49,
+        0xa2, 0x10, 0xf4, 0x6e, 0xc8,
+    };
+    constexpr std::uint8_t second[]{
+        0x08, 0x56, 0x2b, 0x1c, 0x80, 0x7f, 0xa0, 0x00, 0x0f, 0xc4, 0x76, 0x9d, 0x8f, 0x8d, 0x6c, 0xfe, 0xc8, 0x38,
+        0xf4, 0x25, 0x18, 0xbc, 0x1f, 0xff, 0x68, 0x00, 0x00, 0xe6, 0x6e, 0x60, 0xe7, 0xbf, 0xa0,
+    };
+    constexpr std::uint8_t third[]{
+        0x08, 0x56, 0x27, 0x1c, 0x80, 0x00, 0x00, 0x7e, 0xd1, 0x9f, 0xd1, 0x8b, 0xc1, 0xff, 0xf6, 0x80, 0x00, 0x0f,
+        0x53, 0x7e, 0x00,
+    };
+    auto decoder = stereo();
+    Pcm pcm, expected;
+    CHECK(decoder.decode(payload(first), pcm).empty());
+#ifdef OOA_HAVE_MPEGH_FDP
+    auto copy = stereo();
+    CHECK(copy.decode(payload(first), expected).empty());
+    CHECK(copy.decode(payload(second), expected, false).empty());
+    CHECK(copy.decode(payload(third), expected, false).empty());
+    // A failure inside the spacing index (bits 28-35) or after the last
+    // element commits neither history. The retry matches continuous decoding.
+    CHECK(decoder.decode(payload(second), pcm, false).empty());
+    const auto saved = pcm;
+    auto truncated = payload(third);
+    CHECK(truncated.limit(30));
+    CHECK(decoder.decode(truncated, pcm, false) == "truncated MPEG-H channel element");
+    auto padded = std::to_array(third);
+    padded.back() |= 1;
+    CHECK(decoder.decode(payload(padded), pcm, false) == "invalid MPEG-H frame padding");
+    CHECK(pcm == saved);
+    CHECK(decoder.decode(payload(third), pcm, false).empty());
+    CHECK(pcm == expected);
+    // Reset restores the cold-start history.
+    decoder.reset();
+    CHECK(decoder.decode(payload(first), pcm).empty());
+    CHECK(decoder.decode(payload(second), pcm, false).empty());
+    CHECK(decoder.decode(payload(third), pcm, false).empty());
+    CHECK(pcm == expected);
+#else
+    CHECK(decoder.decode(payload(second), pcm, false) == "unsupported MPEG-H FDP");
+#endif
+}
+
 int main() {
+    frequency_domain_prediction();
     stereo_and_overlap();
     dependent_history();
     window_switching();

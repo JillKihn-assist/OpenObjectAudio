@@ -112,7 +112,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 对象模式下，`ooa_mpegh_block` 的容量须覆盖 ABI 1.71 的 `object_updates`。交错 PCM 的前 `channels - object_count` 路为声床，随后是各对象的干声。OAM 更新中的 `signal_index` 从零开始索引这组 PCM。要得到目标扬声器的混音，需另行渲染。详见 [MPEG-H 的 C 接口](HOST_API.md#mpeg-h-的-c-接口)。
 
-需要验证方向型 HOA 时，按[节点表说明](../third_party/mpegh-hoa/README.md)将原始文件放在源码树外，直接配置 CMake 并指定 `-DOOA_MPEGH_HOA_NODES=/path/to/900.txt`。验证 Huffman 标量向量时按[码表说明](../third_party/mpegh-hoa/README.md#标量向量-huffman-码表)指定 `-DOOA_MPEGH_HOA_HUFFMAN=/path/to/impeghd_hoa_rom.c`。验证[向量码本](../third_party/mpegh-hoa/README.md#向量码本)时指定 `-DOOA_MPEGH_HOA_CODEBOOK=/path/to/impeghd_hoa_rom.c`。三项独立配置，构建时校验来源摘要和表内容，运行时读取编译进库的表。常规 `build_sdk.py` 清空三个选项。打包工具拒绝含任一本地表的候选库。
+需要验证方向型 HOA 时，按[节点表说明](../third_party/mpegh-hoa/README.md)将原始文件放在源码树外，直接配置 CMake 并指定 `-DOOA_MPEGH_HOA_NODES=/path/to/900.txt`。验证 Huffman 标量向量时按[码表说明](../third_party/mpegh-hoa/README.md#标量向量-huffman-码表)指定 `-DOOA_MPEGH_HOA_HUFFMAN=/path/to/impeghd_hoa_rom.c`。验证[向量码本](../third_party/mpegh-hoa/README.md#向量码本)时指定 `-DOOA_MPEGH_HOA_CODEBOOK=/path/to/impeghd_hoa_rom.c`。[频域预测](formats/mpegh-main.md#频域预测)按[系数表说明](../third_party/mpegh-fdp/README.md)指定 `-DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c`。四项独立配置，构建时校验来源摘要和表内容，运行时读取编译进库的表。常规 `build_sdk.py` 清空四个选项。打包工具拒绝含任一本地 HOA 表的候选库，FDP 尚无能力名可供打包检查。
 
 ### AC-4 ASF
 
