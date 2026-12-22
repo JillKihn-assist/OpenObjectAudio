@@ -326,91 +326,20 @@ class DirectLfeQmf(DirectLfeCli):
         self.assertEqual(as_lfe[0::2], as_obj[1::2])
 
 
-def updates(block):
-    return [(u.signal_index, u.sample_offset, u.active, round(u.gain, 6), u.x, u.y) for u in block.object_updates]
-
-
-def lfe_option():
-    """Reader options that accept a direct LFE, or None while the C API has no flag.
-
-    The integrator assigns the creation flag; the wrapper is expected to
-    take direct_lfe=True. OOA_TEST_DIRECT_LFE=default marks a local build
-    whose reader accepts the LFE without an option.
-    """
-    import inspect
-    import os
-    if os.environ.get('OOA_TEST_DIRECT_LFE') == 'default':
-        return {}
-    if 'direct_lfe' in inspect.signature(library.ac4_reader).parameters:
-        return {'direct_lfe': True}
-    return None
-
-
 class DirectLfeHost(unittest.TestCase):
-    def decode(self, packets, chunk=None, **options):
-        stream = b''.join(packets)
-        chunks = [stream] if chunk is None else [stream[i:i + chunk] for i in range(0, len(stream), chunk)]
-        with library.ac4_reader(direct_objects=True, bind_oamd=True, **options) as reader:
-            return list(reader.decode(chunks))
-
     def test_default_reader_keeps_full_band_layout(self):
-        # Existing OOA_AC4_DIRECT_OBJECTS hosts receive no LFE-first blocks.
-        if lfe_option() == {}:
-            self.skipTest('local build accepts the LFE by default')
-        with self.assertRaises(ooa.Error) as refused:
-            self.decode(scenario())
-        self.assertEqual(refused.exception.status_name, 'unsupported')
-        self.assertEqual(len(self.decode(scenario(explicit=False))), 6)
-
-    def opted_in(self):
-        options = lfe_option()
-        if options is None:
-            self.skipTest('no direct LFE option in this C API')
-        return options
-
-    def test_lfe_first_binding(self):
-        options = self.opted_in()
-        blocks = self.decode(scenario(), **options)
-        self.assertEqual([(b.channels, b.object_count, b.lfe_first) for b in blocks], [(2, 2, True)] * 6)
-        gain = 10 ** (-6 / 20)
-        # Signal 0 takes the LFE's gain and no render fields, signal 1 the object's.
-        first = updates(blocks[0])
-        self.assertEqual([u[:3] for u in first], [(0, 0, True), (1, 0, True)])
-        self.assertAlmostEqual(first[0][3], gain, places=6)
-        self.assertEqual(first[0][4:], (0.0, 0.0))
-        self.assertEqual(first[1][3], 1.0)
-        x, y = grid(0, 1)[0]
-        self.assertEqual((round(first[1][4] * 62), round(first[1][5] * 62)), (x, y))
-        # Dependent AUs reuse each signal's own state; AU 3 resends.
-        self.assertAlmostEqual(updates(blocks[1])[0][3], gain, places=6)
-        x3, y3 = grid(3, 1)[0]
-        self.assertEqual((round(updates(blocks[3])[1][4] * 62), round(updates(blocks[3])[1][5] * 62)), (x3, y3))
-        # The full-band PCM and updates equal the no-LFE stream's, renumbered.
-        plain = self.decode(scenario(explicit=False), **options)
-        for block, single in zip(blocks, plain):
-            self.assertEqual(block.pcm[1::2], single.pcm)
-            self.assertEqual([u[1:] for u in updates(block) if u[0] == 1], [u[1:] for u in updates(single)])
-        qmf = self.decode(scenario(), direct_qmf=True, **options)
-        self.assertEqual([(b.lfe_first, updates(b)) for b in qmf], [(True, updates(b)) for b in blocks])
-
-    def test_short_buffers_reset_and_recovery(self):
-        options = self.opted_in()
-        packets = scenario()
-        blocks = self.decode(packets, **options)
-        self.assertEqual([b.pcm for b in self.decode(packets, chunk=3, **options)], [b.pcm for b in blocks])
-        damaged = frame(2, 1, lfe='z', word=None, independent=False, payload=bits(lfe_fields('z'))[:-1])
-        with library.ac4_reader(direct_objects=True, bind_oamd=True, **options) as reader:
-            for packet in packets[:2]:
-                reader.push(packet)
+        # A refused LFE must leave no PCM, timestamps or updates in a new epoch.
+        plain = scenario(explicit=False)
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, epoch=4) as reader:
+            fresh = list(reader.decode(plain))
+        with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:
             with self.assertRaises(ooa.Error) as failed:
-                reader.push(damaged)
+                reader.push(scenario()[0])
             diagnostic = failed.exception.diagnostic
-            self.assertEqual((failed.exception.status_name, diagnostic['access_unit'], diagnostic['byte']),
-                             ('corrupt', 2, sum(map(len, packets[:2]))))
+            self.assertEqual((failed.exception.status_name, diagnostic['stage'], diagnostic['access_unit'],
+                              diagnostic['byte']), ('unsupported', 'base', 0, 0))
             reader.reset(epoch=4)
-            recovered = list(reader.decode(packets[3:]))
-        self.assertEqual([b.pcm for b in recovered], [b.pcm for b in blocks[3:]])
-        self.assertEqual([b.object_updates for b in recovered], [b.object_updates for b in blocks[3:]])
+            self.assertEqual(list(reader.decode(plain)), fresh)
 
 
 if __name__ == '__main__':

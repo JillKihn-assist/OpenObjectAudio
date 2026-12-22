@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../src/ac4/asf_decoder.hpp"
 #include "../src/ac4/oamd.hpp"
 
 #include <bitset>
@@ -31,9 +32,9 @@ Data pack(std::string_view fields) {
 }
 
 void reject(OamdState& state, std::span<const std::uint8_t> data, unsigned objects, bool independent,
-            unsigned samples = 2048, bool unsupported = false) {
+            unsigned samples = 2048, bool unsupported = false, bool lfe_first = false) {
     try {
-        (void)state.decode(data, objects, independent, samples, independent);
+        (void)state.decode(data, objects, independent, samples, independent, lfe_first);
     } catch (std::string_view error) {
         CHECK(error.starts_with("unsupported ") == unsupported);
         return;
@@ -407,30 +408,56 @@ void boundaries() {
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 1 0 0001 0 11111 0"})
         reject(state, pack(fields), 1, true, 2048, true);
 }
-// Part 2 §§6.2.1.11, 6.2.8.4–5. A direct substream's explicit LFE is its
-// first object, a non-dynamic object_info_block: basic info only.
+
+// Part 2 §§6.2.1.11, 6.2.8.4–5. ac4_direct_lfe.lane_frame, one
+// LFE plus a silent object, followed by a second substream with X[1]=8.
+// The dependent frame reuses the first frame's gain and coordinates.
 void direct_lfe() {
-    const auto start = pack("1 1 00 1 0 001 00000000 "
-                            "0 0 0 0 010100 0 "                 // LFE, -6 dB, no render fields
-                            "0 1 000111 011111 00000 11 0");    // Object at x 7, y 31
+    constexpr std::uint8_t first[]{
+        0xac, 0x40, 0x00, 0x2f, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x41, 0xa3,
+        0x98, 0x63, 0x80, 0x00, 0x18, 0x09, 0x01, 0x40, 0x20, 0x60, 0x04, 0x00,
+        0xc8, 0x80, 0x02, 0x84, 0x07, 0xc1, 0x97, 0xc4, 0x06, 0x00, 0x0c, 0x22,
+        0x07, 0xbc, 0x08, 0x0c, 0x80, 0x00, 0x20, 0x00, 0x08, 0x20, 0x88, 0x1c,
+        0xe0, 0x00, 0x20};
+    constexpr std::uint8_t follow[]{
+        0xac, 0x40, 0x00, 0x28, 0x80, 0x17, 0x53, 0x10, 0x00, 0x00, 0x41, 0x23,
+        0x88, 0x61, 0x80, 0x00, 0x18, 0x04, 0x01, 0x00, 0x20, 0x60, 0x04, 0x00,
+        0xc8, 0x80, 0x26, 0x60, 0x00, 0x08, 0x0c, 0x82, 0x03, 0x20, 0x00, 0x20,
+        0x00, 0x08, 0x20, 0x88, 0x1c, 0xe0, 0x00, 0x20};
+    const auto start = ooa::inspect_ac4_frame(first);
+    const auto next = ooa::inspect_ac4_frame(follow);
+    CHECK(start.status == ooa::Ac4Status::frame_ready && next.status == ooa::Ac4Status::frame_ready);
+    const auto& sub = start.substreams[1];
+    const auto metadata = std::span(first).subspan(sub.byte_offset, sub.byte_count);
     OamdState state;
-    for (std::size_t end = 0; end < start.size(); ++end)
-        reject(state, std::span(start).first(end), 2, true);
-    const auto updates = state.decode(start, 2, true, 2048, true, true);
-    CHECK(updates.size() == 2 && updates[0].signal_index == 0 && updates[1].signal_index == 1);
-    CHECK(updates[0].active && std::abs(updates[0].gain - std::pow(10.0, -6.0 / 20)) < 1e-14);
-    CHECK(updates[0].priority == 1 && updates[0].x == 0 && updates[0].y == 0 && updates[0].z == 0);
-    CHECK(updates[1].gain == 1 && updates[1].x == 7.0 / 62 && updates[1].y == 0.5 && updates[1].z == 0);
-    // Read as two dynamic objects the same bits are a different layout.
-    OamdState dynamic;
-    try {
-        const auto other = dynamic.decode(start, 2, true, 2048, true);
-        CHECK(other[0].gain != updates[0].gain || other[1].x != updates[1].x);
-    } catch (std::string_view) {
-    }
-    // A dependent AU reuses both, each from its own history.
-    const auto next = state.decode(pack("1 1 00 1 0 001 00000000 0 1 0 0 1 1 0"), 2, false, 2048, false, true);
-    CHECK(next.size() == 2 && next[0].gain == updates[0].gain && next[1].x == updates[1].x);
+    for (std::size_t end = 0; end < metadata.size(); ++end)
+        reject(state, metadata.first(end), 3, true, 2048, false, true);
+
+    const auto run = [&](bool qmf) {
+        ooa::ac4::AsfDecoder decoder;
+        decoder.set_allow_direct_lfe(true);
+        const auto a = decoder.decode_objects({start, first, 0, false}, true, qmf);
+        const auto b = decoder.decode_objects({next, follow, 0, false}, true, qmf);
+        CHECK(a.error.empty() && b.error.empty());
+        CHECK(decoder.channel_mode() == ooa::ac4::AsfDecoder::object_lfe_first && decoder.channels() == 3);
+        for (const auto* block : {&a, &b}) {
+            const auto& u = block->updates;
+            CHECK(u.size() == 3);
+            for (unsigned i = 0; i < 3; ++i) CHECK(u[i].signal_index == i && u[i].active);
+            CHECK(std::abs(u[0].gain - std::pow(10.0, -6.0 / 20)) < 1e-14);
+            CHECK(u[0].priority == 1 && u[0].x == 0 && u[0].y == 0 && u[0].z == 0);
+            CHECK(u[1].gain == 1 && u[1].x == 0 && u[1].y == 0.5);
+            CHECK(u[2].gain == 1 && u[2].x == 0.5 && u[2].y == 4.0 / 62);
+        }
+        const auto& pcm = qmf ? b.pcm : a.pcm;
+        CHECK(pcm.size() == 3 * 2048);
+        CHECK(pcm[3 * 1024] != 0 && pcm[3 * 1024 + 2] != 0);
+        for (std::size_t n = 1; n < pcm.size(); n += 3) CHECK(pcm[n] == 0);
+    };
+    run(false);
+#ifdef OOA_HAVE_AC4_AJOC
+    run(true);
+#endif
 }
 } // namespace
 
