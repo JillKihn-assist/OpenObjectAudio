@@ -50,4 +50,10 @@ struct DtsUhdSyncResult {
 [[nodiscard]] DtsUhdSyncResult find_dts_uhd_sync(std::span<const std::uint8_t> bytes,
                                                  bool at_end = false);
 
+// After a loss, include the preceding payload. Prefer a sync at expected_offset,
+// then a frame spanning it, then the next sync. On need_more keep the suffix
+// at offset and reduce expected_offset by offset, clamping to zero.
+[[nodiscard]] DtsUhdSyncResult recover_dts_uhd_sync(std::span<const std::uint8_t> bytes,
+                                                    std::size_t expected_offset, bool at_end = false);
+
 } // namespace ooa

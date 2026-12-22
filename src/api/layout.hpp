@@ -315,7 +315,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(ac4_playback_push), OOA_FIELD_END(ac4_playback_finish), OOA_FIELD_END(ac4_playback_reset),
     OOA_FIELD_END(ac4_playback_diagnostic), OOA_FIELD_END(ac4_playback_select), OOA_FIELD_END(ac4_width_gains),
     OOA_FIELD_END(ac4_anchor_gains),
-    OOA_FIELD_END(dts_uhd_find_sync))
+    OOA_FIELD_END(dts_uhd_find_sync),
+    OOA_FIELD_END(dts_uhd_recover_sync))
 OOA_LAYOUT(ooa_mpegh_selection,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(preset_id),
     OOA_FIELD_END(control_count), OOA_FIELD_END(controls), OOA_FIELD_END(positions))

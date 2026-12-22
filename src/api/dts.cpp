@@ -916,11 +916,18 @@ ooa_status OOA_CALL dts_diagnostic(const ooa_dts_reader* reader, ooa_diagnostic*
 
 ooa_status OOA_CALL dts_uhd_find_sync(const uint8_t* data, uint32_t count, uint32_t at_end,
                                       ooa_dts_uhd_sync* out) noexcept {
-    if (!out || (!data && count) || at_end > 1) return OOA_INVALID_ARGUMENT;
+    return dts_uhd_recover_sync(data, count, 0, at_end, out);
+}
+
+ooa_status OOA_CALL dts_uhd_recover_sync(const uint8_t* data, uint32_t count, uint32_t expected_offset,
+                                         uint32_t at_end, ooa_dts_uhd_sync* out) noexcept {
+    if (!out || (!data && count) || at_end > 1 || expected_offset > count) return OOA_INVALID_ARGUMENT;
     if (out->struct_size < OOA_END_FIELD(ooa_dts_uhd_sync, required_bytes)) return OOA_ABI_MISMATCH;
 #ifdef OOA_HAVE_DTS_STREAMS
     return guarded([&]() -> ooa_status {
-        const auto found = ooa::find_dts_uhd_sync({data, count}, at_end != 0);
+        const auto found = ooa::recover_dts_uhd_sync({data, count}, expected_offset, at_end != 0);
+        if (found.status == ooa::DtsProbeStatus::error || found.required_bytes > UINT32_MAX)
+            return OOA_LIMIT_EXCEEDED;
         ooa_dts_uhd_sync info{};
         info.offset = static_cast<uint32_t>(found.offset);
         info.required_bytes = static_cast<uint32_t>(found.required_bytes);

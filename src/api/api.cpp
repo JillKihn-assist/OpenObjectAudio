@@ -385,7 +385,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          ac4_playback_select,
                          ac4_width_gains,
                          ac4_anchor_gains,
-                         dts_uhd_find_sync};
+                         dts_uhd_find_sync,
+                         dts_uhd_recover_sync};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

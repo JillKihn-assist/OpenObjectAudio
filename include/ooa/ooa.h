@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 99u
+#define OOA_ABI_MINOR 100u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2905,6 +2905,16 @@ typedef struct {
        and apply the codec's preroll before using PCM. */
     ooa_status(OOA_CALL* dts_uhd_find_sync)(const uint8_t* data, uint32_t byte_count,
                                            uint32_t at_end, ooa_dts_uhd_sync* out);
+    /* ABI 1.100. Same capability and output as dts_uhd_find_sync. Include the
+       previous physical AU in the window. expected_offset is the suspected
+       boundary in [0, byte_count]. Prefer an exact sync, then one crossing
+       the boundary, then a later sync. Zero selects ordinary search.
+       On NEED_INPUT discard out->offset bytes, reduce expected_offset by
+       that count (floor at zero), and extend the suffix to required_bytes.
+       LIMIT_EXCEEDED means the retained window would exceed UINT32_MAX. */
+    ooa_status(OOA_CALL* dts_uhd_recover_sync)(const uint8_t* data, uint32_t byte_count,
+                                              uint32_t expected_offset, uint32_t at_end,
+                                              ooa_dts_uhd_sync* out);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

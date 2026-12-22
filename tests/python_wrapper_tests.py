@@ -694,6 +694,27 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 find(outer, expected_offset=invalid)
 
+    def test_dts_uhd_sync_native_and_prefix_recovery(self):
+        require_uhd_boundary(self.library)
+        entry = "dts_uhd_recover_sync"
+        if entry not in self.library._calls:
+            self.skipTest("requires the ABI 1.100 recovery entry")
+        find = self.library.dts_uhd_find_sync
+        first = ace.frame(ace.spectral(True, False), True)
+        next_sync = ace.frame(ace.spectral(True, False), True, rate=44100)
+        data = first + next_sync
+        # The old boundary falls three bytes into the next sync word.
+        boundary = len(first) + 3
+        native = Mock(wraps=self.library._calls[entry])
+        with patch.dict(self.library._calls, {entry: native}):
+            self.assertEqual(find(data).offset, 0)
+            native.assert_not_called()
+            recovered = find(data, expected_offset=boundary)
+            self.assertEqual((recovered.status, recovered.offset, recovered.sample_rate), (ooa.OK, len(first), 44100))
+            native.assert_called_once()
+            del self.library._calls[entry]
+            self.assertEqual(find(data, expected_offset=boundary), recovered)
+
     def test_dts_reader_capability(self):
         features = self.library.capabilities()
         report = self.library.capability_report()

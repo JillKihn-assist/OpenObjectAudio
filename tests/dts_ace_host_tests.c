@@ -680,6 +680,13 @@ static void sync_contract(unsigned ace_enabled) {
     CHECK(api.dts_uhd_find_sync);
     ooa_dts_uhd_sync sync = INIT(ooa_dts_uhd_sync);
     CHECK(api.dts_uhd_find_sync(NULL, 0, 0, &sync) == (streams ? OOA_NEED_INPUT : OOA_UNSUPPORTED));
+#if OOA_ABI_MINOR >= 100
+    if (api.abi_minor >= 100) {
+        CHECK(api.written_size >= offsetof(ooa_api_v1, dts_uhd_recover_sync) + sizeof(api.dts_uhd_recover_sync));
+        CHECK(api.dts_uhd_recover_sync && api.dts_uhd_recover_sync(NULL, 0, 0, 1, &sync) ==
+              (streams ? OOA_END : OOA_UNSUPPORTED));
+    }
+#endif
 }
 #endif
 

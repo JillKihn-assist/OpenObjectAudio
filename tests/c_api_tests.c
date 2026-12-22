@@ -147,6 +147,9 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 99
                            offsetof(ooa_api_v1, dts_uhd_find_sync) + sizeof(api.dts_uhd_find_sync),
 #endif
+#if OOA_ABI_MINOR >= 100
+                           offsetof(ooa_api_v1, dts_uhd_recover_sync) + sizeof(api.dts_uhd_recover_sync),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -196,6 +199,10 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 99
             if (ends[i] >= offsetof(ooa_api_v1, dts_uhd_find_sync))
                 CHECK(copied.ac4_anchor_gains == api.ac4_anchor_gains);
+#endif
+#if OOA_ABI_MINOR >= 100
+            if (ends[i] >= offsetof(ooa_api_v1, dts_uhd_recover_sync))
+                CHECK(copied.dts_uhd_find_sync == api.dts_uhd_find_sync);
 #endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }

@@ -831,29 +831,16 @@ void print_uhd_pbr(const DtsUhdPbr& pbr, const DtsUhdObjectFrame& metadata) {
     std::cout << ']';
 }
 
-// A byte loss can move the next sync into the preceding payload.
-// After a failed probe, prefer a fresh stream at the expected position
-// (a format change). Otherwise recover only an AU crossing the boundary.
+// A short packet can swallow the start of its successor. Only retain
+// earlier payload bytes while a crossing sync is still possible.
 std::size_t uhd_boundary(Input& input, std::size_t payload, std::size_t end) {
-    const auto crossing = [&](std::size_t from, std::size_t limit) -> std::optional<std::size_t> {
-        while (from < limit) {
-            const auto candidate = find_dts_uhd_sync(input.view().subspan(from), input.eof());
-            from += candidate.offset;
-            if (from >= limit || candidate.status == DtsProbeStatus::end) break;
-            if (candidate.status == DtsProbeStatus::need_more) {
-                input.peek(from + candidate.required_bytes);
-            } else if (from + candidate.frame_bytes > end) {
-                return from;
-            } else {
-                // A nested AU cannot establish sync. Its payload may
-                // still contain the start of the real next frame.
-                from += 4;
-            }
-        }
-        return {};
-    };
-    if (crossing(end, end + 1)) return end;
-    return crossing(payload, end).value_or(end);
+    const auto expected = end - payload;
+    for (;;) {
+        const auto found = recover_dts_uhd_sync(input.view().subspan(payload), expected, input.eof());
+        if (found.offset >= expected) return end;
+        if (found.status == DtsProbeStatus::frame_ready) return payload + found.offset;
+        input.peek(payload + found.offset + found.required_bytes);
+    }
 }
 
 void inspect_uhd_sync(Input& input) {

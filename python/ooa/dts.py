@@ -496,14 +496,18 @@ def _buffer(data):
     return (C.c_ubyte * size).from_buffer_copy(view)
 
 
-def _scan_uhd(library, buffer, size, start, at_end):
-    out = sized(UhdSyncStruct)
-    ptr = C.cast(buffer, P).value + start if start else buffer
-    status = library.call("dts_uhd_find_sync", ptr, size - start, at_end, C.byref(out))
+def _sync_result(status, out, start=0):
     if status not in (OK, NEED_INPUT, END):
         raise Error("dts_uhd_find_sync", status)
     return DtsUhdSync(status, start + out.offset, out.required_bytes, out.frame_bytes, out.ftoc_bytes,
                       bool(out.full_channel), out.sample_rate, out.sample_count)
+
+
+def _scan_uhd(library, buffer, size, start, at_end):
+    out = sized(UhdSyncStruct)
+    ptr = C.cast(buffer, P).value + start if start else buffer
+    status = library.call("dts_uhd_find_sync", ptr, size - start, at_end, C.byref(out))
+    return _sync_result(status, out, start)
 
 
 def find_uhd_sync(library, data, *, at_end: bool = False, expected_offset: int = 0) -> DtsUhdSync:
@@ -518,11 +522,18 @@ def find_uhd_sync(library, data, *, at_end: bool = False, expected_offset: int =
     # Pin immutable input and snapshot mutable data once for all candidate probes.
     buffer = C.c_char_p(data if isinstance(data, bytes) else bytes(view))
     if expected_offset:
+        if "dts_uhd_recover_sync" in library._calls:
+            out = sized(UhdSyncStruct)
+            status = library.call("dts_uhd_recover_sync", buffer, size, expected_offset, at_end, C.byref(out))
+            return _sync_result(status, out)
         forward = _scan_uhd(library, buffer, size, expected_offset, at_end)
         if forward.offset == expected_offset:
             if forward.status == NEED_INPUT:
                 # Keep the old payload while this exact candidate is unresolved.
-                return DtsUhdSync(NEED_INPUT, 0, expected_offset + forward.required_bytes, 0, 0, False, 0, 0)
+                required = expected_offset + forward.required_bytes
+                if required >= 1 << 32:
+                    raise Error("dts_uhd_find_sync", -8)  # OOA_LIMIT_EXCEEDED on the next window.
+                return DtsUhdSync(NEED_INPUT, 0, required, 0, 0, False, 0, 0)
             return forward
 
     # A short physical packet may have consumed part of the next sync.

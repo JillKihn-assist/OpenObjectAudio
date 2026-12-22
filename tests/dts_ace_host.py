@@ -177,6 +177,17 @@ def check_sync(library, tool, path, data, dump):
     actual = [(row["offset"], row["frame_bytes"], row["skipped_bytes"]) for row in map(json.loads, scan.splitlines())]
     if actual != [(pos, size, 0) for pos, size in keys]:
         raise AssertionError(actual)
+    if library.abi >= (1, 100):
+        # Remove each possible nonempty tail of the preceding packet. Keep
+        # at least one byte on either side of the expected boundary.
+        for previous, unit in zip(units, units[1:]):
+            if not unit.startswith(SYNC):
+                continue
+            for lost in range(1, min(len(previous), len(unit))):
+                window = previous[:-lost] + unit
+                result = library.dts_uhd_find_sync(window, expected_offset=len(previous), at_end=True)
+                if (result.status, result.offset, result.frame_bytes) != (ooa.OK, len(previous) - lost, len(unit)):
+                    raise AssertionError((len(previous), lost, result))
     for start in range(len(data) + 1):
         next_key = next((pair for pair in keys if pair[0] >= start), None)
         result = library.dts_uhd_find_sync(data[start:], at_end=True)

@@ -94,9 +94,50 @@ DtsUhdProbeResult probe_dts_uhd_frame(Bytes bytes, bool at_end) noexcept {
     return inspect(bytes, at_end, 0);
 }
 
+namespace {
+constexpr std::array<std::uint8_t, 4> marker{0x40, 0x41, 0x1b, 0xf2};
+
+// The prefix is a complete sync word or its partial match at a chunk edge.
+DtsUhdSyncResult sync_candidate(Bytes bytes, bool at_end) {
+    BitReader bits(bytes);
+    const auto ftoc = dts::read_ftoc(bytes, bits, std::nullopt, false);
+    if (ftoc.required && !at_end) return {Status::need_more, 0, ftoc.required};
+    if (!ftoc.sync) return {Status::error};
+    const bool full = ftoc.mix == dts::UhdMix::full_channel;
+    const auto locate = [&](const auto& probe) -> DtsUhdSyncResult {
+        if (probe.status != Status::frame_ready) return {probe.status, 0, probe.required_bytes};
+        const auto& f = probe.frame;
+        return {Status::frame_ready, 0, 0, f.frame_bytes, f.ftoc_bytes, full, f.sample_rate, f.samples};
+    };
+    return full ? locate(probe_dts_uhd_frame(bytes, at_end))
+                : locate(DtsUhdDirectoryProbe{}.probe_frame(bytes, at_end));
+}
+} // namespace
+
 DtsUhdSyncResult find_dts_uhd_sync(Bytes bytes, bool at_end) {
-    constexpr std::array<std::uint8_t, 4> marker{0x40, 0x41, 0x1b, 0xf2};
+    return recover_dts_uhd_sync(bytes, 0, at_end);
+}
+
+DtsUhdSyncResult recover_dts_uhd_sync(Bytes bytes, std::size_t expected, bool at_end) {
     const auto size = bytes.size();
+    if (expected > size) return {Status::error};
+    if (expected) {
+        const auto tail = bytes.subspan(expected);
+        const auto word = tail.first(std::min(tail.size(), marker.size()));
+        if (std::equal(word.begin(), word.end(), marker.begin())) {
+            auto exact = sync_candidate(tail, at_end);
+            if (exact.status == Status::frame_ready) {
+                exact.offset = expected;
+                return exact;
+            }
+            if (exact.status == Status::need_more) {
+                // Keep the old payload until the preferred candidate is resolved.
+                if (exact.required_bytes > SIZE_MAX - expected) return {Status::error};
+                exact.required_bytes += expected;
+                return exact;
+            }
+        }
+    }
     while (bytes.size() >= marker.size()) {
         const auto match = std::search(bytes.begin(), bytes.end(), marker.begin(), marker.end());
         if (match == bytes.end()) {
@@ -104,25 +145,13 @@ DtsUhdSyncResult find_dts_uhd_sync(Bytes bytes, bool at_end) {
             break;
         }
         bytes = bytes.subspan(match - bytes.begin());
-        const auto offset = size - bytes.size();
-        BitReader bits(bytes);
-        const auto ftoc = dts::read_ftoc(bytes, bits, std::nullopt, false);
-        if (ftoc.required) {
-            if (!at_end) return {Status::need_more, offset, ftoc.required};
-        } else if (ftoc.error.empty()) {
-            const bool full = ftoc.mix == dts::UhdMix::full_channel;
-            const auto locate = [&](const auto& probe) {
-                const auto& f = probe.frame;
-                return DtsUhdSyncResult{probe.status, offset, probe.required_bytes, f.frame_bytes,
-                                        f.ftoc_bytes, full, f.sample_rate, f.samples};
-            };
-            auto result = full ? locate(probe_dts_uhd_frame(bytes, at_end))
-                               : locate(DtsUhdDirectoryProbe{}.probe_frame(bytes, at_end));
-            if (result.status == Status::frame_ready) return result;
-            if (result.status == Status::need_more) return {Status::need_more, offset, result.required_bytes};
-        }
-        // TS 103 491 §6.4.18. A false sync gives no trustworthy frame length.
-        // The sync word has no overlapping prefix, even for byte-aligned input.
+        auto candidate = sync_candidate(bytes, at_end);
+        candidate.offset = size - bytes.size();
+        if (candidate.status == Status::need_more ||
+            (candidate.status == Status::frame_ready && candidate.offset + candidate.frame_bytes > expected))
+            return candidate;
+        // TS 103 491 §6.4.18. Skip only the non-overlapping marker. Even a
+        // complete nested AU can hide the beginning of a crossing frame.
         bytes = bytes.subspan(marker.size());
     }
     if (at_end) return {Status::end, size};

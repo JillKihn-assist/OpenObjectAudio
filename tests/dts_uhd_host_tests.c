@@ -2198,7 +2198,8 @@ static void pbr_frame(const ooa_frame* frame, unsigned au, unsigned first, unsig
                       uint32_t offset, uint32_t bytes) {
     const unsigned high = rate == 192000;
     const unsigned samples = high ? 4 * tick : tick;
-    const unsigned muted = au < 3;
+    const unsigned delay[] = {0, 2, 0, 1, 1, 0, 0, 0};
+    const unsigned muted = au < 3 || au < first + delay[first];
     ooa_frame_info f = {.struct_size = sizeof(f)};
     CHECK(api.frame_info(frame, &f) == OOA_OK && f.profile == OOA_SCENE_PROFILE);
     CHECK(f.epoch == current_epoch && f.sequence == au - first && f.access_unit == au - first);
@@ -2226,7 +2227,6 @@ static void pbr_frame(const ooa_frame* frame, unsigned au, unsigned first, unsig
         {12, 16, 504, 6512, 8088, 6116, 14976, 4}
     };
     const unsigned buffered[] = {0, 8, 512, 12, 1024, 0, high ? 7648u : 2076u, 0};
-    const unsigned delay[] = {0, 2, 0, 1, 1, 0, 0, 0};
     CHECK(p->enabled && p->muted == muted && p->buffer_bytes == (au ? 131072u : 0u));
     CHECK(p->payload_bytes == payload[high][au] && p->buffered_bytes == buffered[au]);
     CHECK(p->sync_present == (delay[au] != 0 || au == 6) && p->initial_delay_frames == delay[au]);
@@ -2272,25 +2272,80 @@ static void pbr_preroll(ooa_dts_reader* reader, const uint8_t* data, const uint3
 }
 
 #if OOA_ABI_MINOR >= 99
+static void pbr_resume(ooa_dts_reader* reader, const uint8_t* data, const uint32_t* offsets, unsigned rate,
+                       unsigned first, uint32_t pos, const ooa_dts_uhd_sync* sync) {
+    CHECK(sync->frame_bytes == offsets[first + 1] - offsets[first] && !sync->required_bytes);
+    CHECK(!sync->full_channel && sync->sample_rate == rate && sync->sample_count == (rate == 48000 ? tick : 4 * tick));
+    // The host supplies the timestamp independently of the byte loss.
+    CHECK(api.dts_reset(reader, epoch + 20, start + first * sync->sample_count, origin + pos) == OOA_OK);
+    ooa_frame* frame = NULL;
+    for (unsigned au = first; au < 8; ++au) {
+        uint32_t used;
+        CHECK(api.dts_push(reader, data + pos, offsets[8] - offsets[au], &used, &frame) == OOA_OK && frame);
+        CHECK(used == offsets[au + 1] - offsets[au]);
+        pbr_frame(frame, au, first, rate, epoch + 20, pos, used);
+        api.frame_release(frame);
+        pos += used;
+    }
+    CHECK(api.dts_finish(reader, &frame) == OOA_END && !frame);
+}
+
 static void pbr_resync(ooa_dts_reader* reader, const uint8_t* data, const uint32_t* offsets, unsigned rate) {
     // Start on predictive AU 5. Sync AU 6 carries a complete XLL frame
     // and all but the final four bytes of AU 7's audio.
     ooa_dts_uhd_sync sync = {.struct_size = sizeof(sync)};
     CHECK(api.dts_uhd_find_sync(data + offsets[5], offsets[8] - offsets[5], 1, &sync) == OOA_OK);
-    uint32_t pos = offsets[5] + sync.offset;
-    CHECK(pos == offsets[6] && sync.frame_bytes == offsets[7] - pos && !sync.required_bytes);
-    CHECK(!sync.full_channel && sync.sample_rate == rate && sync.sample_count == (rate == 48000 ? tick : 4 * tick));
-    CHECK(api.dts_reset(reader, epoch + 20, start + 6 * sync.sample_count, origin + pos) == OOA_OK);
-    ooa_frame* frame = NULL;
-    for (unsigned au = 6; au < 8; ++au) {
+    const uint32_t pos = offsets[5] + sync.offset;
+    CHECK(pos == offsets[6]);
+    pbr_resume(reader, data, offsets, rate, 6, pos, &sync);
+}
+#endif
+
+#if OOA_ABI_MINOR >= 100
+static void pbr_loss(uint8_t* data, const uint32_t* offsets, unsigned rate) {
+    CHECK(api.written_size >= offsetof(ooa_api_v1, dts_uhd_recover_sync) + sizeof(api.dts_uhd_recover_sync));
+    CHECK(api.dts_uhd_recover_sync);
+    // AU 2's intact directory now counts the start of AU 4 as its own payload.
+    const uint32_t splice = offsets[2] + 52, size = splice + offsets[8] - offsets[4];
+    memmove(data + splice, data + offsets[4], offsets[8] - offsets[4]);
+    ooa_dts_reader* reader = create(OOA_BYTE_STREAM);
+    ooa_frame_info last = {.struct_size = sizeof(last)};
+    uint32_t pos = 0;
+    for (;;) {
         uint32_t used;
-        CHECK(api.dts_push(reader, data + pos, offsets[8] - pos, &used, &frame) == OOA_OK && frame);
-        CHECK(used == offsets[au + 1] - pos);
-        pbr_frame(frame, au, 6, rate, epoch + 20, pos, used);
-        api.frame_release(frame);
+        ooa_frame* frame = NULL;
+        const ooa_status status = api.dts_push(reader, data + pos, size - pos, &used, &frame);
+        CHECK(used && used <= size - pos);
         pos += used;
+        if (status == OOA_CORRUPT && !frame) break;
+        CHECK(status == OOA_OK && frame && api.frame_info(frame, &last) == OOA_OK);
+        api.frame_release(frame);
     }
-    CHECK(api.dts_finish(reader, &frame) == OOA_END && !frame);
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.dts_diagnostic(reader, &d) == OOA_OK && d.stage == OOA_STAGE_FRAMING && d.byte_known);
+    CHECK(last.source_known && last.access_unit == 2 && d.au_known && d.access_unit == 3);
+    CHECK(d.sample_known && d.sample == last.start_sample + last.sample_count);
+    CHECK(last.source_byte_offset < origin + splice && origin + splice < d.source_byte_offset);
+    CHECK(d.source_byte_offset <= origin + pos);
+
+    // Retain the last delivered AU. A plain search rediscovers that old
+    // sync. The diagnostic marks the expected boundary within this window.
+    uint32_t base = (uint32_t)(last.source_byte_offset - origin);
+    uint32_t expected = (uint32_t)(d.source_byte_offset - last.source_byte_offset);
+    ooa_dts_uhd_sync sync = {.struct_size = sizeof(sync)};
+    CHECK(api.dts_uhd_find_sync(data + base, pos - base, 0, &sync) == OOA_OK);
+    CHECK(!sync.offset && sync.frame_bytes == expected);
+    CHECK(api.dts_uhd_recover_sync(data + base, expected - 1, expected, 0, &sync) == OOA_INVALID_ARGUMENT);
+    CHECK(api.dts_uhd_recover_sync(data + base, expected, expected, 0, &sync) == OOA_NEED_INPUT);
+    sync_incomplete(&sync, 0, expected + 4);
+    CHECK(api.dts_uhd_recover_sync(data + base, pos - base, expected, 0, &sync) == OOA_NEED_INPUT);
+    sync_incomplete(&sync, splice - base, offsets[5] - offsets[4]);
+    base += sync.offset;
+    expected = expected > sync.offset ? expected - sync.offset : 0;
+    CHECK(api.dts_uhd_recover_sync(data + base, sync.required_bytes, expected, 0, &sync) == OOA_OK);
+    CHECK(base + sync.offset == splice);
+    pbr_resume(reader, data, offsets, rate, 4, base + sync.offset, &sync);
+    api.dts_destroy(reader);
 }
 #endif
 
@@ -2348,6 +2403,9 @@ static void pbr_stream(const char* dir, uint8_t* data, unsigned rate) {
         pbr_preroll(reader, data, offsets, rate);
         api.dts_destroy(reader);
     }
+#if OOA_ABI_MINOR >= 100
+    if (api.abi_minor >= 100) pbr_loss(data, offsets, rate);
+#endif
 }
 #endif
 

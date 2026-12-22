@@ -267,6 +267,7 @@ ooa_status OOA_CALL dts_finish(ooa_dts_reader*, ooa_frame**) noexcept;
 ooa_status OOA_CALL dts_reset(ooa_dts_reader*, uint64_t, int64_t, uint64_t) noexcept;
 ooa_status OOA_CALL dts_diagnostic(const ooa_dts_reader*, ooa_diagnostic*) noexcept;
 ooa_status OOA_CALL dts_uhd_find_sync(const uint8_t*, uint32_t, uint32_t, ooa_dts_uhd_sync*) noexcept;
+ooa_status OOA_CALL dts_uhd_recover_sync(const uint8_t*, uint32_t, uint32_t, uint32_t, ooa_dts_uhd_sync*) noexcept;
 ooa_status OOA_CALL dts_frame_info(const ooa_frame*, ooa_dts_info*) noexcept;
 ooa_status OOA_CALL dts_ace_frame_info(const ooa_frame*, ooa_dts_ace_info*) noexcept;
 ooa_status OOA_CALL truehd_create(const ooa_truehd_config*, ooa_truehd_reader**) noexcept;

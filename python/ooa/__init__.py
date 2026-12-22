@@ -297,7 +297,8 @@ TABLE = [
     ("ac4_playback_select", (I32, P, U32), 86),
     ("ac4_width_gains", (I32, U32, P, P, F64, P, P, U32), 90),
     ("ac4_anchor_gains", (I32, U32, P, P, F64, P, P, P, P, U32), 91),
-    ("dts_uhd_find_sync", (I32, P, U32, U32, P), 99)]
+    ("dts_uhd_find_sync", (I32, P, U32, U32, P), 99),
+    ("dts_uhd_recover_sync", (I32, P, U32, U32, U32, P), 100)]
 
 
 class Table(C.Structure):
@@ -1058,6 +1059,8 @@ class Library:
         crossing that boundary, then a later sync. On ooa.NEED_INPUT discard
         result.offset bytes, subtract that count from expected_offset (floor
         at zero) and append more data. Set at_end=True for the final window.
+        ABI 1.100 performs boundary recovery in one native call. Earlier
+        tables use the same selection rules over the ABI 1.99 search.
         """
         from .dts import find_uhd_sync
         return find_uhd_sync(self, data, at_end=at_end, expected_offset=expected_offset)
