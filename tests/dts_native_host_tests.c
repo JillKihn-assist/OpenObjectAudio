@@ -24,6 +24,9 @@ _Static_assert(OOA_DTS_NATIVE_HRA == 1024u && OOA_DTS_NATIVE_HRA_V1 == 11, "ABI 
 #if OOA_ABI_MINOR >= 21
 _Static_assert(OOA_DTS_NATIVE_EXPRESS == 2048u && OOA_DTS_NATIVE_EXPRESS_V1 == 12, "ABI 1.21 DTS Express");
 #endif
+#if OOA_ABI_MINOR >= 96
+_Static_assert(OOA_DTS_NATIVE_XLL_CORE_DOUBLE_RATE == 0x00100000u, "ABI 1.96 XLL Core reference");
+#endif
 
 enum { samples = 512, q23 = 8388608 };
 static const uint64_t epoch = UINT64_C(0x100000013), origin = UINT64_C(0x200000025);
@@ -97,8 +100,8 @@ static ooa_signal_view signal_at(const ooa_frame* frame, unsigned ch) {
     return plane(frame, ch, samples);
 }
 
-static ooa_dts_info verify(const ooa_frame* frame, uint64_t generation, uint32_t index, uint32_t offset,
-                           uint32_t profile, unsigned channels, unsigned points) {
+static ooa_dts_info verify_rate(const ooa_frame* frame, uint64_t generation, uint32_t index, uint32_t offset,
+                                uint32_t profile, unsigned channels, unsigned points, unsigned factor) {
     const uint32_t mono[] = {OOA_CENTRE};
     const uint32_t surround[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE,
                                  OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT, OOA_BACK_CENTRE};
@@ -106,7 +109,6 @@ static ooa_dts_info verify(const ooa_frame* frame, uint64_t generation, uint32_t
                              OOA_REAR_LEFT, OOA_REAR_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
                              OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT};
     const uint32_t* roles = channels == 1 ? mono : (channels == 6 || channels == 7) ? surround : wide;
-    const unsigned factor = profile == OOA_DTS_96_24 ? 2 : 1;
     ooa_frame_info info = INIT(ooa_frame_info);
     CHECK(api.frame_info(frame, &info) == OOA_OK);
     CHECK(info.sample_rate == 48000 * factor);
@@ -138,6 +140,11 @@ static ooa_dts_info verify(const ooa_frame* frame, uint64_t generation, uint32_t
         CHECK(speaker->role == roles[c] && bed.signal_ids[c] == plane(frame, c, info.sample_count).signal_id);
     }
     return details;
+}
+
+static ooa_dts_info verify(const ooa_frame* frame, uint64_t generation, uint32_t index, uint32_t offset,
+                           uint32_t profile, unsigned channels, unsigned points) {
+    return verify_rate(frame, generation, index, offset, profile, channels, points, profile == OOA_DTS_96_24 ? 2 : 1);
 }
 
 static void compare_pcm(const ooa_frame* a, const ooa_frame* b, unsigned planes, unsigned frames) {
@@ -439,6 +446,43 @@ static void core_extension(const char* dir, const char* fixture, uint32_t presen
 }
 #endif
 
+#if OOA_ABI_MINOR >= 96
+static void xll_double_rate(const char* dir, uint32_t supported) {
+    // AU 0 is independent. Only AU 1 adds the 96 kHz Core reference to
+    // its left low band before the two bands join at 192 kHz.
+    enum { factor = 4, frames = factor * samples };
+    load(dir, "ma-192000.dts");
+    ooa_dts_reader* reader = create(OOA_DTS_NATIVE_XLL_CORE_V1, OOA_BYTE_STREAM);
+    uint32_t received = 0;
+    ooa_frame* first = next(reader, &received, size);
+    uint32_t offset = verify_rate(first, epoch, 0, 0, OOA_DTS_HD_MA, 2, 0, factor).access_unit_bytes;
+    ooa_frame* out = NULL;
+    if (!supported) {
+        uint32_t used;
+        CHECK(api.dts_push(reader, data + received, size - received, &used, &out) == OOA_UNSUPPORTED && !out);
+        ooa_diagnostic d = INIT(ooa_diagnostic);
+        CHECK(api.dts_diagnostic(reader, &d) == OOA_OK && d.status == OOA_UNSUPPORTED && d.stage == OOA_STAGE_BASE);
+        CHECK(d.au_known && d.access_unit == 1 && d.sample_known && d.sample == frames - samples);
+        CHECK(d.byte_known && d.source_byte_offset == origin + offset);
+    } else {
+        out = next(reader, &received, size);
+        offset += verify_rate(out, epoch, 1, offset, OOA_DTS_HD_MA, 2, 0, factor).access_unit_bytes;
+        // FFmpeg 9.1 +bitexact samples from dts_xll_residual_tests.cpp.
+        const float* left = plane(out, 0, frames).samples;
+        CHECK(left[0] * q23 == 8148 && left[frames / 2] * q23 == 990872 && left[frames - 1] * q23 == 999995);
+        CHECK(!memcmp(plane(out, 1, frames).samples, plane(first, 1, frames).samples, frames * sizeof(float)));
+        api.frame_release(out);
+        out = next(reader, &received, size);
+        offset += verify_rate(out, epoch, 2, offset, OOA_DTS_HD_MA, 2, 0, factor).access_unit_bytes;
+        compare_pcm(first, out, 2, frames);
+        api.frame_release(out);
+        CHECK(received == size && offset == size && api.dts_finish(reader, &out) == OOA_END && !out);
+    }
+    api.frame_release(first);
+    api.dts_destroy(reader);
+}
+#endif
+
 struct hd_case {
     const char* file;
     unsigned channels, points, fold, position_mask, units;
@@ -548,6 +592,20 @@ int main(int argc, char** argv) {
     CHECK(argc == 1 || argc == 2 || high_rate || (argc == 3 && !strcmp(argv[2], "--vq")));
     CHECK(ooa_get_api(1, 8, sizeof(api), &api) == OOA_OK);
     const uint32_t enabled = argc >= 2, vq = argc == 3;
+#if OOA_ABI_MINOR >= 96
+    const uint32_t double_rate = OOA_DTS_NATIVE_XLL_CORE_DOUBLE_RATE;
+    if (api.abi_minor < 96) {
+        capability(OOA_CAP_DTS_DECODE, double_rate, OOA_UNSUPPORTED);
+    } else {
+        const uint32_t supported = capability(OOA_CAP_DTS_DECODE, double_rate, OOA_OK);
+        capability(OOA_CAP_DTS_DECODE, double_rate | OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
+        capability(OOA_CAP_DTS_DECODE, double_rate | OOA_DTS_NATIVE_XLL, OOA_UNSUPPORTED);
+        capability(OOA_CAP_DTS_UHD_OBJECTS, double_rate, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_NATIVE_XLL_CORE_V1, double_rate, 0, OOA_UNSUPPORTED);
+        if (enabled) xll_double_rate(argv[1], supported);
+        else CHECK(!supported);
+    }
+#endif
 #if OOA_ABI_MINOR >= 49
     if (api.abi_minor >= 49) {
         const uint32_t mode = OOA_DTS_NATIVE_EXSS_MIX_V1;

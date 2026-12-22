@@ -29,6 +29,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         !(q.feature == OOA_CAP_DTS_DECODE &&
           (q.required_flags == OOA_DTS_MODE1_SCENE || q.required_flags == OOA_DTS_HD_OBJECT_SCENE ||
            q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || native_core || q.required_flags == OOA_DTS_NATIVE_VQ ||
+           q.required_flags == OOA_DTS_NATIVE_XLL_CORE_DOUBLE_RATE ||
            q.required_flags == OOA_DTS_NATIVE_X96 || q.required_flags == OOA_DTS_NATIVE_HRA ||
            express || ace || xll)) &&
         !(q.feature == OOA_CAP_DTS_UHD_OBJECTS && dts_uhd_flags(q.required_flags & ~(scene_flags | OOA_DTS_UHD_HOA | OOA_DTS_UHD_REM))) &&
@@ -58,8 +59,12 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #ifdef OOA_HAVE_DTS_VQ
             result.supported = 1;
 #endif
+        } else if (q.required_flags == OOA_DTS_NATIVE_XLL_CORE_DOUBLE_RATE) {
+#ifdef OOA_HAVE_DTS_D9
+            result.supported = 1;
+#endif
         } else if (q.required_flags == OOA_DTS_NATIVE_X96) {
-#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
+#ifdef OOA_HAVE_DTS_X96
             result.supported = 1;
 #endif
         } else if (q.required_flags == OOA_DTS_NATIVE_HRA) {

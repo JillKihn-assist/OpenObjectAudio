@@ -2273,7 +2273,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_DTS_HRA
     "dts-hra|"
 #endif
-#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
+#ifdef OOA_HAVE_DTS_X96
     "dts-96-24|"
 #endif
 #endif
@@ -2339,7 +2339,7 @@ int main(int argc, char** argv) {
 #ifdef OOA_HAVE_DTS_HRA
         {"dts-hra", Output::hra, "native_hra"},
 #endif
-#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
+#ifdef OOA_HAVE_DTS_X96
         {"dts-96-24", Output::x96, "native_96_24"},
 #endif
         {"dts-xll-core", Output::xll, "native_xll_core"},

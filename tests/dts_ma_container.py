@@ -134,7 +134,7 @@ class MasterAudio(unittest.TestCase):
         # AU 0 contributes only part of AU 1. At high rates the first
         # delivered residual needs the Core filters warmed by AU 0.
         cases = [("fixed", HEIGHTS, 48000, 512, 12)]
-        if self.caps["dts_native_x96"]:
+        if self.caps["dts_native_xll_core_double_rate"]:
             cases.extend((f"ma-{hz}", MA, hz, 1024 if hz <= 96000 else 2048, 2)
                          for hz in (64000, 88200, 96000, 128000, 176400, 192000))
         for name, option, hz, count, channels in cases:
@@ -170,7 +170,7 @@ class MasterAudio(unittest.TestCase):
         # selecting the requested profile alone must preserve all audible PCM.
         for name, option, hz, count, channels in [("fixed", HEIGHTS, 48000, 512, 12),
                                                    ("ma-192000", MA, 192000, 2048, 2)]:
-            if hz > 48000 and not self.caps["dts_native_x96"]:
+            if hz > 48000 and not self.caps["dts_native_xll_core_double_rate"]:
                 continue
             raw = self.root / (name + "-split.dts")
             ref = self.reference(self.root / (name + ".dts"),
@@ -217,7 +217,7 @@ class MasterAudio(unittest.TestCase):
     def test_ma_clocks_and_edits(self):
         cases = [("ma-stereo", 48000, 512, 14, 2), ("ma-xch", 48000, 512, 15, 8),
                  ("ma-x96", 96000, 1024, 16, 1), ("fixed", 48000, 512, 14, 8)]
-        if self.caps["dts_native_x96"]:
+        if self.caps["dts_native_xll_core_double_rate"]:
             cases.extend((f"ma-{hz}", hz, 1024 if hz <= 96000 else 2048, 14, 2)
                          for hz in (64000, 88200, 96000, 128000, 176400, 192000))
         for name, hz, count, construction, channels in cases:
@@ -266,19 +266,22 @@ class MasterAudio(unittest.TestCase):
                     self.assertEqual(info[0]["sample_rate"], rate)
 
     def test_embedded_x96_clock(self):
-        if not self.caps["dts_native_x96"]:
-            self.skipTest("DTS 96/24 decoder unavailable")
         raw = self.root / "ma-x96-upper.dts"
         path = self.root / "three-clocks.mp4"
         t = track(raw, 192000, 2, construction=16, count=2048)
         data, _ = movie(t, movie_clock=t.clock, fragmented=True, fragment_size=2)
         pack_into(">I", data, data.index(b"ddts") - 8, t.clock << 16)
         path.write_bytes(data)
-        for option, rate in [(CORE, 48000), ("--dts-native-96-24", 96000), (MA, 192000)]:
+        # The XLL channels here are independent. Only the lossy
+        # 96/24 output requires the X96 extension decoder.
+        profiles = [(CORE, 48000), (MA, 192000)]
+        if self.caps["dts_native_x96"]:
+            profiles.append(("--dts-native-96-24", 96000))
+        for option, rate in profiles:
             info = self.run_cli("inspect", path, option)
             self.assertEqual(info[0]["sample_rate"], rate)
             self.assertEqual([f["sample_count"] for f in info if f["type"] == "frame"], [512 * rate // 48000] * 3)
-        if self.caps["dts_native_core_seek"] and self.caps["scene_adapt_bed"]:
+        if self.caps["dts_native_x96"] and self.caps["dts_native_core_seek"] and self.caps["scene_adapt_bed"]:
             expected = self.render(self.root / "x96.dts", "--dts-native-96-24", 2, 96000, "--adapt-bed")
             self.compare(path, "--dts-native-96-24", 2, 96000, expected, 1024, "--adapt-bed")
 

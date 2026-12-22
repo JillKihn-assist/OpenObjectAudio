@@ -571,7 +571,7 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
     }
 #endif
     if (ext == CoreExtension::x96) {
-#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
+#ifdef OOA_HAVE_DTS_X96
         const bool exss = !external.x96.empty();
         if (exss ? (frame.extension_present && !xch && !embedded_xxch) : (embedded.empty() || frame.extension_id != 2))
             throw "unsupported_dts_x96_carrier"sv;

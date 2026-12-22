@@ -1180,6 +1180,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_core_seek", dts_hd_seek_supported(api, false, native_core)},
                      {"dts_native_core_binaural_seek", dts_hd_seek_supported(api, true, native_core)},
                      {"dts_native_vq", api.abi_minor >= 18 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_VQ)},
+                     {"dts_native_xll_core_double_rate", api.abi_minor >= 96 &&
+                          supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XLL_CORE_DOUBLE_RATE)},
                      {"dts_native_x96", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_X96)},
                      {"dts_native_xch", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH)},
                      {"dts_native_hra", api.abi_minor >= 20 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_HRA)},

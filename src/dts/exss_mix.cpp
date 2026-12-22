@@ -61,7 +61,7 @@ Decoder make_decoder(Source kind) {
 #ifdef OOA_HAVE_DTS_HRA
     case Source::hra: return CoreDecoder{Output::hra};
 #endif
-#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
+#ifdef OOA_HAVE_DTS_X96
     case Source::x96: return CoreDecoder{Output::x96};
 #endif
 #ifdef OOA_HAVE_DTS_LBR

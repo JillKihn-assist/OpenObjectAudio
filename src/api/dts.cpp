@@ -102,7 +102,7 @@ struct ooa_dts_reader {
         case OOA_DTS_NATIVE_HD_OBJECTS_V1: select_core(ooa::dts::CoreDecoder::Output::objects); break;
         case OOA_DTS_NATIVE_FIXED_HEIGHTS_V1: select_core(ooa::dts::CoreDecoder::Output::fixed_heights); break;
         case OOA_DTS_NATIVE_ES_V1: select_core(ooa::dts::CoreDecoder::Output::es); break;
-#if defined(OOA_HAVE_DTS_X96) && defined(OOA_HAVE_DTS_VQ)
+#ifdef OOA_HAVE_DTS_X96
         case OOA_DTS_NATIVE_96_24_V1: select_core(ooa::dts::CoreDecoder::Output::x96); break;
 #endif
 #ifdef OOA_HAVE_DTS_HRA
@@ -748,7 +748,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
         c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1)
         return OOA_UNSUPPORTED;
 #else
-#if !defined(OOA_HAVE_DTS_X96) || !defined(OOA_HAVE_DTS_VQ)
+#ifndef OOA_HAVE_DTS_X96
     if (c.presentation == OOA_DTS_NATIVE_96_24_V1) return OOA_UNSUPPORTED;
 #endif
 #ifndef OOA_HAVE_DTS_HRA

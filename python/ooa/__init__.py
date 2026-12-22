@@ -102,6 +102,7 @@ DTS_EXSS_MIX_DRC_PERCENT = 0x20000000  # ooa_dts_config only.
 DTS_EXSS_MIX_RESAMPLE = 0x10000000  # ooa_dts_config only.
 DTS_ACE_CHANNEL_MASK = 0x01000000  # ooa_dts_config only.
 DTS_NATIVE_XLL = 32768
+DTS_NATIVE_XLL_CORE_DOUBLE_RATE = 0x00100000  # OOA_CAP_DTS_DECODE only.
 DTS_UHD_INDEX_LAST = 65536
 DTS_UHD_INDEX_COUNT = 131072
 DTS_UHD_SOURCE_INDICES = {"last_index": DTS_UHD_INDEX_LAST, "count": DTS_UHD_INDEX_COUNT}
@@ -548,6 +549,10 @@ class Library:
         """Whether native_xll_v1 decodes an independent XLL bed without a Core stream."""
         return self._dts_capability(25, DTS_NATIVE_XLL)
 
+    def can_decode_dts_native_xll_core_double_rate(self) -> bool:
+        """Whether Annex D.9 synthesis is available for double-rate XLL Core references."""
+        return self._dts_capability(96, DTS_NATIVE_XLL_CORE_DOUBLE_RATE)
+
     def can_clone_dts_native_xll(self) -> bool:
         """Whether native_xll_v1 can snapshot buffered audio and stream transitions."""
         return "dts_clone" in self._calls and self._dts_capability(25, DTS_NATIVE_XLL | SCENE_CLONEABLE)
@@ -888,6 +893,7 @@ class Library:
                 "dts_native_dual_mono": self.can_decode_dts_native_dual_mono(),
                 "dts_native_core_termination": self.can_decode_dts_native_core_termination(),
                 "dts_native_xll": self.can_decode_dts_native_xll(),
+                "dts_native_xll_core_double_rate": self.can_decode_dts_native_xll_core_double_rate(),
                 "dts_native_xll_clone": self.can_clone_dts_native_xll(),
                 "dts_native_vq": self.can_decode_dts_native_vq(),
                 "dts_native_x96": self.can_decode_dts_native_x96(),

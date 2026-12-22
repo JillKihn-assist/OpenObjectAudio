@@ -211,7 +211,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     // The XLL difference uses the interpolated Core before the lossy
     // X96 correction. Apply that correction in 96/24 and HRA playback.
     bool double_rate = extension == CoreExtension::x96;
-#ifdef OOA_HAVE_DTS_X96
+#ifdef OOA_HAVE_DTS_D9
     // Keep the D.9 bank warm during preroll and independent AUs. With
     // older tables add_core rejects only channels that need this bank.
     double_rate |= doubled_low_band;
@@ -247,7 +247,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
         auto& plane = planes.emplace_back(roles[ch], std::vector<std::int32_t>(frames));
         auto pcm = std::span(plane.samples);
         if (double_rate) {
-#ifdef OOA_HAVE_DTS_X96
+#ifdef OOA_HAVE_DTS_D9
             CoreBlock96 expanded{};
             for (unsigned i = 0; i < frame.blocks; ++i) {
                 if (bands.x96.empty()) std::ranges::copy(bands.channels[ch][i], expanded.begin());

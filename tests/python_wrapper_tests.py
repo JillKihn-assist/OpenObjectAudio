@@ -638,6 +638,11 @@ class WrapperTests(unittest.TestCase):
         supported = self.library.can_decode_dts_native_core()
         report = self.library.capability_report()
         self.assertEqual(report["dts_native_core"], supported)
+        if hasattr(self.library, "can_decode_dts_native_xll_core_double_rate"):
+            available = self.library.can_decode_dts_native_xll_core_double_rate()
+            self.assertEqual(report["dts_native_xll_core_double_rate"], available)
+            with patch.object(self.library, "abi", (1, 95)):
+                self.assertFalse(self.library.can_decode_dts_native_xll_core_double_rate())
         if hasattr(self.library, "can_decode_dts_exss_core_span"):
             self.assertEqual(report["dts_exss_core_span"], supported and self.library.abi >= (1, 46))
             with patch.object(self.library, "abi", (1, 45)):
@@ -1945,6 +1950,8 @@ class DtsReaderTests(unittest.TestCase):
                 cls.ma_stereo = hd(Path(directory) / "ma-stereo.dts").samples
             if cls.native_core and cls.library.abi >= (1, 50):
                 cls.ma_88200 = hd(Path(directory) / "ma-88200.dts").samples
+            if cls.native_core and cls.library.abi >= (1, 96):
+                cls.ma_192000 = (Path(directory) / "ma-192000.dts").read_bytes()
             if cls.native_core and cls.library.abi >= (1, 46):
                 cls.spans = {n: hd(Path(directory) / f"core-span-{512 * n}.dts").samples for n in (2, 4, 8)}
             if cls.native_core and cls.library.abi >= (1, 48):
@@ -2560,6 +2567,29 @@ class DtsReaderTests(unittest.TestCase):
             self.assertEqual(rejected.exception.status_name, "unsupported")
             return frames
 
+    def test_native_xll_core_double_rate(self):
+        if not hasattr(self, "ma_192000"):
+            self.skipTest("requires the ABI 1.96 XLL Core reference query and native Core")
+        mode = "native_xll_core_v1"
+        if not self.library.can_decode_dts_native_xll_core_double_rate():
+            # The independent first AU works even with pre-D.9 Core tables.
+            with self.library.dts_reader(presentation=mode) as reader:
+                frames = reader.decode([self.ma_192000])
+                with next(frames) as first:
+                    self.assertEqual(first.info().sample_rate, 192000)
+                with self.assertRaises(ooa.Error) as unavailable:
+                    next(frames)
+                self.assertEqual(unavailable.exception.status_name, "unsupported")
+            return
+        frames = self.assert_native_extension(mode, self.ma_192000, "hd_ma", 192000, 2048,
+                                              ["front_left", "front_right"])
+        # FFmpeg +bitexact Q23 values from dts_xll_residual_tests.cpp.
+        # Only the second AU's left low band uses the doubled Core reference.
+        left, right = frames[1][2].planes
+        self.assertEqual([left[i] * (1 << 23) for i in (0, 1023, 1024, 2047)],
+                         [8148, 1000800, 990872, 999995])
+        self.assertEqual(right, frames[0][2].planes[1])
+
     def test_native_96_24_clock_and_binding(self):
         if not self.library.can_decode_dts_native_x96():
             self.skipTest("requires native X96")
@@ -2610,7 +2640,8 @@ class DtsReaderTests(unittest.TestCase):
     def test_native_express_extended_checkpoint(self):
         if not self.native_express:
             self.skipTest("requires native DTS Express")
-        coded, direct = stereo_pairs(15, 0x0c, express.wrap, express.subwoofer(96))
+        coded, direct = stereo_pairs(15, 0x0c, express.wrap, express.subwoofer(96),
+                                     joint=self.library.abi >= (1, 96))
         frames = self.assert_native_extension("native_express_v1", direct, "express", 48000, 6144,
                                               ["front_left", "front_right", "centre", "lfe",
                                                "surround_left", "surround_right"])
@@ -2982,7 +3013,12 @@ class DtsReaderTests(unittest.TestCase):
         if not self.native_core or self.library.abi < (1, 50):
             self.skipTest("requires 44.1/88.2 kHz ExSS")
         low = tuple(dts_embedded.split(au)[0] for au in self.ma_88200)
-        high = xll_parts(self.ma_88200, buffered=False)
+        # AU 1 alone requires a doubled Core reference. Exercise both
+        # resampling directions with independent XLL on older tables.
+        units = self.ma_88200
+        if not self.library.capability_report().get("dts_native_xll_core_double_rate"):
+            units = (units[0], units[2], units[0])
+        high = xll_parts(units, buffered=False)
         options = dict(presentation="native_exss_mix_v1", exss_presentation=0, exss_mix_resample=True)
         for voices, rates, count, lead in (((low, high), (44100, 88200), 512, 72),
                                             ((high, low), (88200, 44100), 1024, 144)):
@@ -3415,6 +3451,8 @@ class DtsReaderTests(unittest.TestCase):
                  ("native_xll_core_v1", self.hd_history),
                  ("native_fixed_heights_v1", self.residual * 3),
                  ("native_hd_objects_v1", self.hd_history)]
+        if hasattr(self, "ma_192000") and self.library.can_decode_dts_native_xll_core_double_rate():
+            cases.append(("native_xll_core_v1", self.ma_192000))
         if self.library.can_decode_dts_native_x96():
             cases.append(("native_96_24_v1", self.x96))
         if self.library.can_decode_dts_native_xch():

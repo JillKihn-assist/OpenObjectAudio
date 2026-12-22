@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 95u
+#define OOA_ABI_MINOR 96u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -894,6 +894,11 @@ enum {
        the same flag. With neither flag, an explicit table is unsupported. */
     OOA_DTS_UHD_SCALE_TABLE_25 = 262144u, /* TS 103 491 Table 7-5: code - 25 dB */
     OOA_DTS_UHD_SCALE_TEXT_19 = 524288u,  /* Clause 7.5.2.2: code - 19 dB */
+    /* ABI 1.96. Query OOA_CAP_DTS_DECODE with this flag alone for
+       the Annex D.9 double-rate Core reference used by XLL residuals.
+       Core vector decoding and the lossy X96 extension have separate
+       queries. This bit has a different meaning in frame/scene flags. */
+    OOA_DTS_NATIVE_XLL_CORE_DOUBLE_RATE = 1048576u,
     OOA_FRAME_OUTPUT_GAINS = 1048576u,
     /* ABI 1.28. Select a general-mix programme by its selectable ordinal. */
     OOA_DTS_SELECT_UHD_PRESENTATION = 2097152u,

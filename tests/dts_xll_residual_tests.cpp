@@ -189,7 +189,7 @@ void double_rate_bed() {
             const auto whole = make_au(true);
             const auto next = reader.decode(whole);
             const auto resumed = split(whole);
-#ifdef OOA_HAVE_DTS_X96
+#ifdef OOA_HAVE_DTS_D9
             verify_bed(next);
             CHECK(fingerprint(next) == (upper ? UINT64_C(0xf31bb4dfa1dbc42a) : UINT64_C(0xe75a160876a13cc5)));
             const unsigned mid = next.frames / 2;

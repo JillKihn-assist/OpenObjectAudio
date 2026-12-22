@@ -134,7 +134,7 @@ class CoreContainer(unittest.TestCase):
         data, offsets = movie(track, movie_clock=48000, fragmented=True, fragment_size=3)
         src.write_bytes(data)
         report, = self.invoke("tracks", src)
-        profile = (192000, MA) if self.caps["dts_native_x96"] else (48000, CORE)
+        profile = (192000, MA) if self.caps["dts_native_xll_core_double_rate"] else (48000, CORE)
         self.assertEqual((report["sample_rate"], report["dts_profile_option"]), profile, report)
         self.check_spans(src, units, (2, 2, 2), offsets=offsets[0])
         if self.caps["dts_native_core_seek"]:
@@ -142,7 +142,7 @@ class CoreContainer(unittest.TestCase):
             expected = b"".join(clip(full, a, a + n, 2) for a, n in edits)
             self.assertTrue(self.render(src, CORE) == expected)
             self.ranges(src, CORE, expected, 640)
-        if self.caps["dts_native_x96"]:
+        if self.caps["dts_native_xll_core_double_rate"]:
             self.check_spans(src, units, (2, 2, 2), offsets=offsets[0], mode=MA, samples=2048)
             if self.caps["dts_native_xll_core_seek"]:
                 raw = self.root / "core-clock.dts"
@@ -184,7 +184,7 @@ class CoreContainer(unittest.TestCase):
                         self.ranges(src, mode, expected, 2048, *opts)
 
     def test_xll_preroll_inside_split_core(self):
-        if not self.caps["dts_native_x96"]:
+        if not self.caps["dts_native_xll_core_double_rate"]:
             self.skipTest("requires high-rate residuals")
         # Every fourth AU begins a primary Core. The secondary begins
         # every second AU but its first XLL is due in AU 1 of the group.
@@ -568,7 +568,7 @@ class CoreContainer(unittest.TestCase):
                  ('d4-history', 21, 8, 48000, '--dts-native-objects', 'hd')]
         if self.caps['dts_native_hra']:
             cases.append(('xxch-5', 20, 8, 48000, '--dts-native-hra', 'hra'))
-        if self.caps['dts_native_x96']:
+        if self.caps['dts_native_xll_core_double_rate']:
             cases.append(('ma-192000', 21, 2, 192000, '--dts-native-xll-core', 'xll_core'))
         for name, kind, channels, rate, option, profile in cases:
             with self.subTest(name=name, kind=kind):

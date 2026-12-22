@@ -77,7 +77,7 @@ const auto dct_iv = cosine_matrix(0.5);
 template<std::size_t N> const auto reciprocal = gains<N>(0.5);
 const auto gain32 = gains<32>(0.125);
 
-#ifdef OOA_HAVE_DTS_X96
+#ifdef OOA_HAVE_DTS_D9
 // TS 102 114 §6.2 and D.9. The prototype already includes the alternating
 // 128-tap signs. Use a 512 gain in Q20 and a DCT-IV scaled by 1/(4 sqrt(2)).
 constexpr auto x96_fir = fir(tables::x96, 1 << 29);
@@ -184,7 +184,7 @@ void CoreSynthesis::synthesize(std::span<const Sample, 32> bands, bool perfect,
     history_.filter(modulate(bands, gain32), perfect ? perfect_fir : nonperfect_fir, 21, pcm);
 }
 
-#ifdef OOA_HAVE_DTS_X96
+#ifdef OOA_HAVE_DTS_D9
 void CoreSynthesis96::synthesize(std::span<const Sample, 64> bands,
                                  std::span<Sample, 64> pcm) noexcept {
     history_.filter(modulate(bands, gain64), x96_fir, 20, pcm);

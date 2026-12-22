@@ -167,7 +167,7 @@ if(OOA_DTS_CORE_TABLES_DIR)
     # The earlier, pinned Annex D header stops at D.8. Only D.9 carries
     # the 1024-tap prototype for double-rate references.
     if(NOT ooa_dts_header_hash STREQUAL ooa_dts_legacy_header)
-        target_compile_definitions(ooa_dts_core PUBLIC OOA_HAVE_DTS_X96)
+        target_compile_definitions(ooa_dts_core PUBLIC OOA_HAVE_DTS_D9)
     endif()
     # The receipt selects the configuration even when a directory is reused.
     string(JSON ooa_dts_vq_info ERROR_VARIABLE ooa_dts_vq_error GET "${ooa_dts_provenance}" vq)
@@ -186,6 +186,7 @@ if(OOA_DTS_CORE_TABLES_DIR)
         target_compile_definitions(ooa_dts_core PUBLIC OOA_HAVE_DTS_VQ)
         set(ooa_dts_vq_test_args --vq)
         if(NOT ooa_dts_header_hash STREQUAL ooa_dts_legacy_header)
+            target_compile_definitions(ooa_dts_core PUBLIC OOA_HAVE_DTS_X96)
             target_sources(ooa_dts_core PRIVATE src/dts/core_x96.cpp)
             set(ooa_dts_x96_enabled TRUE)
             set(ooa_dts_vq_test_args --x96)
