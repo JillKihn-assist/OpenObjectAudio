@@ -54,7 +54,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.61 | `OOA_CAP_AC4_ASF` | 0 | 单声道、立体声 |
 | 1.62 | `OOA_CAP_AC4_ASF_MULTICHANNEL` | `OOA_AC4_ASF_MULTICHANNEL` | 单声道、立体声、5.0、5.1 |
 | 1.63 | `OOA_CAP_AC4_ASF_SEVEN_CHANNELS` | `OOA_AC4_ASF_SEVEN_CHANNELS` | 上述布局及模式 5 至 10 的 7.0、7.1 |
-| 1.64 | `OOA_CAP_AC4_DIRECT_OBJECTS` | `OOA_AC4_DIRECT_OBJECTS` | 1、2、3 或 5 个动态对象的原始信号 |
+| 1.64 | `OOA_CAP_AC4_DIRECT_OBJECTS` | `OOA_AC4_DIRECT_OBJECTS` | [直接对象](formats/ac4.md#多子流直接对象)按同组子流的声明顺序输出。每条子流 1、2、3 或 5 路，合计最多 17 路全频信号 |
 | 1.64 | `OOA_CAP_AC4_OAMD` | `OOA_AC4_DIRECT_OBJECTS` 与 `OOA_AC4_BIND_OAMD` 按位或 | 同序信号及独立 OAMD 子流的更新 |
 | 1.65 | `OOA_CAP_AC4_AJOC_CORE` | `OOA_AC4_AJOC_CORE` | 静态下混声道，模式 3 或 4 |
 | 1.65 | `OOA_CAP_AC4_AJOC_OBJECTS` | `OOA_AC4_AJOC_OBJECTS` | 干声矩阵重构的对象信号和内嵌 OAMD 更新 |

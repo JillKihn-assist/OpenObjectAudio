@@ -115,7 +115,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `seven_channels=True` | 1.63 | `ac4_asf_seven_channels` | 上述布局及 7.0、7.1 |
 | `grouped_channels=True` | 1.88 | `ac4_grouped_channels` | [Part 2 单组声道](formats/ac4.md#part-2-声道组)，可与以上声道宽度、`hfr=True`、呈现选择器合用 |
 | 沿用声道组或对象选项 | 1.89 | `ac4_embedded` | 接收码流版本 1 的[内嵌呈现](formats/ac4.md#内嵌呈现)，声道输入仍需 `grouped_channels=True` |
-| `direct_objects=True` | 1.64 | `ac4_direct_objects` | 1、2、3 或 5 路直接动态对象 |
+| `direct_objects=True` | 1.64 | `ac4_direct_objects` | 同组[直接动态对象](formats/ac4.md#多子流直接对象)，每条子流 1、2、3 或 5 路 |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
 | `bind_width=True` 配合绑定对象 | 1.90 | `ac4_oamd_width` | [对象宽度](formats/ac4-scene.md#对象宽度)，同时开启发散和分区 |
@@ -159,7 +159,7 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
-直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现限一个动态对象组、一个本地音频子流，排除替代呈现与 LFE。
+直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地动态对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频对象，实际数量还受 `md_compat` 限制。替代呈现和独立 LFE 超出当前读取器的范围。
 
 [A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 
