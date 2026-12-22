@@ -11,7 +11,7 @@ from ac4_mp4 import bits, dsi_v1, movie
 from ac4_objects_cli import frame
 from ac4_rate_cli import TICKS
 from coded_mp4_fixture import box, full, words
-from fixtures.ac4_adaptive import program as adaptive_program
+from fixtures.ac4_adaptive import packet, program as adaptive_program
 from fixtures.ac4_hfr import RATES, fragment
 from fixtures.ac4_wet import wet_program
 
@@ -172,6 +172,37 @@ class HighRateMovie(AjocFile):
         data = track(parts, 8, 2)
         self.assertEqual(self.run_file(data, *CODED)[0]['frames'], 1600)
         self.run_file(data, *MOVIE, reject=True)
+
+    def test_adaptive_splice_edits(self):
+        # Three coded frames. Table 47 uses five ticks per output sample.
+        # The first two cases cross the tolerance in opposite directions
+        # at the splice but finish within one sample of the movie clock.
+        kind = 'ac4-ajoc-adaptive'
+        for index, fraction, prior, resume, sizes, reject in (
+            (8, 2, 0, 5, (1601, 1601, 1602), True),    # -6 ticks, ends at -4
+            (11, 2, 2, 9, (801, 802, 800), True),      # +7 ticks, ends at +3
+            (8, 2, 2, 3, (1602, 1602, 1601), False),   # +5 is permitted
+            (11, 2, 4, 5, (801, 800, 801), False),     # -5 is permitted
+            (11, 4, 0, 17, (1601, 1603, 1601), False),
+        ):
+            unit = packet(5, True, 0, index=RATES[index, fraction], triple=True, wet=True)
+            parts = (fragment(unit, index, fraction, prior)
+                     + fragment(unit, index, fraction, 0, next_seq=resume)
+                     + fragment(unit, index, fraction, resume + fraction - 1))
+            report, pcm = self.run_file(b''.join(parts), kind=kind)
+            stride = 4 * report['channels']
+            self.assertEqual(len(pcm), sum(sizes) * stride)
+            cut = sum(sizes[:2]) - 9
+            for origin in (None, 2**50 + 77):
+                with self.subTest(index=index, fraction=fraction, resume=resume, origin=origin):
+                    data = track(parts, index, fraction, start=origin, dsi=config(index, fraction, objects=6, downmix=5),
+                                 edits=[(17, (origin or 0) + 5 * cut)] * 2)
+                    self.assertEqual(self.run_file(data, *CODED, kind=kind)[1], pcm)
+                    result = self.run_file(data, *MOVIE, kind=kind, reject=reject)
+                    if not reject:
+                        excerpt = pcm[cut*stride:(cut+17)*stride]
+                        self.assertTrue(any(excerpt))
+                        self.assertEqual(result[1], excerpt * 2)
 
     def test_dsi_matches_coding_and_object_widths(self):
         parts = split(adaptive_program(5, True, index=3, triple=True), 11, 4)
