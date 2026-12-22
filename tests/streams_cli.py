@@ -307,6 +307,42 @@ class StreamFiles(unittest.TestCase):
         self.invoke('dts-uhd', sync + predicted + other, reject=True)
         self.invoke(codec, sync, options=('--coded-stream', '0'), reject=True)
 
+    def test_uhd_sync_straddles_declared_end(self):
+        from dts_ace import frame, spectral, wrap
+        codec = 'dts-uhd-sync'
+        first = frame(spectral(True, False), True, padding=3)
+        following = frame(spectral(True, False), True)
+        # A missing padding byte puts the next sync word partly inside
+        # the preceding AU. The directory alone cannot detect the loss.
+        for lost in (1, 2, 3):
+            # Either the next probe or the overlap search needs another read.
+            for end in (32768, 32764):
+                start = end - lost
+                raw = bytes(end - len(first)) + first[:-lost] + following
+                rows = self.invoke(codec, raw)
+                self.assertEqual([(r['offset'], r['frame_bytes'], r['skipped_bytes']) for r in rows],
+                                 [(start, len(following), start)])
+        # The nested directory is valid but the last byte it claims is
+        # also the first byte of the actual next sync word.
+        nested = wrap(b'x', b'\x01')
+        head = wrap(nested, b'\x01')[:-1]
+        rows = self.invoke(codec, head + following)
+        self.assertEqual([(r['offset'], r['skipped_bytes']) for r in rows], [(len(head), len(head))])
+        # An apparent sync word at the declared boundary may be just
+        # padding in the next AU. Require the actual frame, not four bytes.
+        padded = frame(spectral(True, False), True, padding=4)
+        gap = len(padded) - 4
+        head = frame(spectral(True, False), True, padding=gap)[:-gap]
+        for marker in (first[:4], wrap(b'x')[:4]):
+            rows = self.invoke(codec, head + padded[:-4] + marker)
+            self.assertEqual([(r['offset'], r['skipped_bytes']) for r in rows], [(len(head), len(head))])
+        # A fully contained sync is opaque even when the next boundary fails.
+        predicted = wrap(b'prefix' + following + b'tail')
+        stream = first + predicted + b'gap' + following
+        rows = self.invoke(codec, stream)
+        self.assertEqual([(r['offset'], r['skipped_bytes']) for r in rows],
+                         [(0, 0), (len(stream) - len(following), 3)])
+
     def test_ac4_base_clock_and_splice(self):
         # Table 47 gives five output lengths for each fractional rate.
         for index, lengths in [(3, [1601, 1602, 1601, 1602, 1602]),
@@ -604,6 +640,29 @@ class StreamFiles(unittest.TestCase):
             self.assertLess(obj['points'][0]['xyz'][1], 0)
         self.invoke('dts-uhd-objects', coded[b['offset']:], reject=True)
         self.invoke('dts-uhd-objects', coded[:-1], reject=True)
+
+    def test_uhd_pbr_loss(self):
+        subprocess.run([GENERATOR, self.src.parent], check=True)
+        for name in ('objects', 'objects-192000'):
+            raw = (self.src.parent / (name + '-pbr.dtsuhd')).read_bytes()
+            frames = self.invoke('dts-uhd-objects', raw)
+            pos = [r['offset'] for r in frames]
+            # AU 3 prefetches AU 4's XLL header. AU 5 completes a frame
+            # already in the queue. In either case the next physical sync
+            # may be consumed by the prior packet before the probe fails.
+            for target, lost in ((4, 4), (4, 12), (6, 4), (6, frames[5]['bytes'])):
+                head = pos[target] - lost
+                damaged = raw[:head] + raw[pos[target]:]
+                rows = self.invoke('dts-uhd-sync', damaged)
+                self.assertEqual([(r['offset'], r['skipped_bytes']) for r in rows],
+                                 [(pos[i] if i < target else pos[i] - lost,
+                                   head - pos[target - 1] if i == target else 0) for i in range(0, 8, 2)])
+            # Only eight payload bytes remain from waiting AU 2. The
+            # real AU 4 crosses its declared boundary 496 bytes later.
+            cut = pos[2] + 52
+            rows = self.invoke('dts-uhd-sync', raw[:cut] + raw[pos[4]:])
+            self.assertEqual([(r['offset'], r['skipped_bytes']) for r in rows],
+                             [(0, 0), (cut, 52), (cut + pos[6] - pos[4], 0)])
 
     def test_uhd_pbr_timeline(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)

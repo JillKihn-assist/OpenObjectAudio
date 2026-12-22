@@ -763,7 +763,9 @@ def first_sync(library, stream):
         del window[:found.offset]
 ```
 
-读取器使用返回的绝对偏移重新定位。`full_channel` 标识混合类型，具体解码能力由 `library.capabilities()` 和各解码器的配置查询给出。
+找到候选后，用 `stream.seek(offset)` 回到返回的绝对偏移，再用 `reader.reset(start_sample=sample, source_byte_offset=offset)` 重建时钟。`sample` 由宿主确定。`decode()` 可能已取走整个输入块，`reset()` 会清空读取器内部的剩余字节。流式宿主应在外部[保留恢复窗口](HOST_API.md#dts-uhd-裸流同步定位)，覆盖可能被上一包占用的同步字。
+
+`full_channel` 标识混合类型，具体解码能力由 `library.capabilities()` 和各解码器的配置查询给出。
 
 ### DTS-UHD ACE 声道混音
 

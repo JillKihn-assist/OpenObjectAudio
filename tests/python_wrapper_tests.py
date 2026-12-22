@@ -4603,6 +4603,47 @@ class DtsReaderTests(unittest.TestCase):
                         self.assertEqual(scene, original)
                 self.assertEqual(position - origin, len(stream))
 
+    def test_uhd_pbr_recovery_after_loss(self):
+        if not self.features.get("dts_uhd_sync"):
+            self.skipTest("requires DTS-UHD sync search")
+        for rate, (stream, plain) in self.uhd_pbr.items():
+            with self.library.dts_reader(presentation="uhd_objects") as reader:
+                reference = self.collect_dts(reader.decode([plain]))
+                reader.reset()
+                offsets = [pos for pos, _, _ in self.collect_dts(reader.decode([stream]))]
+                step = 512 * (rate // 48000)
+                # The bad packet may contain part of the next sync word, or
+                # the old XLL queue may reject the new boundary itself.
+                for target, lost, first_pcm in ((2, 8, 4), (4, 4, 5), (6, 4, 6), (6, offsets[6] - offsets[5], 6)):
+                    pos = offsets[target] - lost
+                    damaged = stream[:pos] + stream[offsets[target]:]
+                    for chunk in (13, len(damaged)):
+                        with self.subTest(rate=rate, target=target, lost=lost, chunk=chunk):
+                            reader.reset()
+                            chunks = (damaged[i:i + chunk] for i in range(0, len(damaged), chunk))
+                            with self.assertRaises(ooa.Error) as failure:
+                                self.collect_dts(reader.decode(chunks))
+                            self.assertEqual(failure.exception.status_name, "corrupt")
+                            if target == 4:
+                                # Four bytes of the next sync were counted as prefetch.
+                                self.assertEqual(failure.exception.diagnostic["byte"], pos + lost)
+                            # Retain the preceding predictive packet too. A
+                            # partial read may already have crossed pos.
+                            base = offsets[target - 1]
+                            sync = self.library.dts_uhd_find_sync(damaged[base:], at_end=True)
+                            self.assertEqual((sync.status, base + sync.offset), (ooa.OK, pos))
+                            reader.reset(epoch=0, start_sample=target * step, source_byte_offset=pos)
+                            chunks = (damaged[i:i + chunk] for i in range(pos, len(damaged), chunk))
+                            resumed = self.collect_dts(reader.decode(chunks))
+                            self.assertEqual(len(resumed), 8 - target)
+                            for i, (offset, info, scene) in enumerate(resumed, target):
+                                self.assertEqual((offset, scene.start_sample), (offsets[i] - lost, i * step))
+                                self.assertEqual(info.uhd_pbr.muted, i < first_pcm)
+                                if i < first_pcm:
+                                    self.assertEqual((scene.planes, scene.sample_count), ((), step))
+                                else:
+                                    self.assertEqual(scene, reference[i][2])
+
     def test_uhd_pbr_clone_reset_and_cut(self):
         self.require("dts_uhd_objects", minor=39)
         stream, plain = self.uhd_pbr[48000]

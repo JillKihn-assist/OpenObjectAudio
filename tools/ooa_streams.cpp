@@ -831,6 +831,31 @@ void print_uhd_pbr(const DtsUhdPbr& pbr, const DtsUhdObjectFrame& metadata) {
     std::cout << ']';
 }
 
+// A byte loss can move the next sync into the preceding payload.
+// After a failed probe, prefer a fresh stream at the expected position
+// (a format change). Otherwise recover only an AU crossing the boundary.
+std::size_t uhd_boundary(Input& input, std::size_t payload, std::size_t end) {
+    const auto crossing = [&](std::size_t from, std::size_t limit) -> std::optional<std::size_t> {
+        while (from < limit) {
+            const auto candidate = find_dts_uhd_sync(input.view().subspan(from), input.eof());
+            from += candidate.offset;
+            if (from >= limit || candidate.status == DtsProbeStatus::end) break;
+            if (candidate.status == DtsProbeStatus::need_more) {
+                input.peek(from + candidate.required_bytes);
+            } else if (from + candidate.frame_bytes > end) {
+                return from;
+            } else {
+                // A nested AU cannot establish sync. Its payload may
+                // still contain the start of the real next frame.
+                from += 4;
+            }
+        }
+        return {};
+    };
+    if (crossing(end, end + 1)) return end;
+    return crossing(payload, end).value_or(end);
+}
+
 void inspect_uhd_sync(Input& input) {
     std::uint64_t last_end{};
     while (!input.peek(1).empty()) {
@@ -842,25 +867,36 @@ void inspect_uhd_sync(Input& input) {
             continue;
         }
 
-        // Seed the matching probe at the sync AU. Walk physical frames,
-        // including predictions, until a boundary fails. Retry that same
-        // byte with fresh state: a new stream can start without a gap.
         const auto follow = [&](auto probe) {
-            for (;;) {
-                const auto result = probe.probe_frame(input.view(), input.eof());
-                if (result.status == DtsProbeStatus::need_more) {
-                    input.peek(result.required_bytes);
-                    continue;
+            const auto read = [&](std::size_t start) {
+                for (;;) {
+                    auto result = probe.probe_frame(input.view().subspan(start), input.eof());
+                    if (result.status != DtsProbeStatus::need_more) return result;
+                    input.peek(start + result.required_bytes);
                 }
-                if (result.status != DtsProbeStatus::frame_ready) return;
-                const auto& frame = result.frame;
+            };
+            // Keep one physical AU until its successor has been checked.
+            // Reads can move the input buffer. Use only owned scalar fields.
+            auto current = read(0);
+            while (current.status == DtsProbeStatus::frame_ready) {
+                const auto& frame = current.frame;
+                const auto end = current.consumed_bytes;
+                auto next = read(end);
+                if (next.status == DtsProbeStatus::error && input.view().size() > end) {
+                    const auto boundary = uhd_boundary(input, frame.ftoc_bytes, end);
+                    if (boundary < end) {
+                        input.advance(boundary);
+                        return;
+                    }
+                }
                 if (frame.sync_frame)
                     std::cout << R"({"offset":)" << input.offset << R"(,"frame_bytes":)" << frame.frame_bytes
                               << R"(,"ftoc_bytes":)" << frame.ftoc_bytes << R"(,"full_channel":)" << sync.full_channel
                               << R"(,"sample_rate":)" << frame.sample_rate << R"(,"sample_count":)" << frame.samples
                               << R"(,"skipped_bytes":)" << input.offset - last_end << "}\n";
-                input.advance(result.consumed_bytes);
+                input.advance(end);
                 last_end = input.offset;
+                current = std::move(next);
             }
         };
         if (sync.full_channel) follow(DtsUhdProbe{});

@@ -14,6 +14,8 @@ macOS arm64，ABI 1.99。[AndroidX 样本和 Media3 记录](formats/dts-uhd.md#�
 
 [命令行测试](../tests/streams_cli.py)核对 32 KiB 跨块、帧内嵌套标记、CRC 错误和换采样率。[C11 宿主](../tests/dts_uhd_host_tests.c)从 48/192 kHz 的合成 XLL 预测帧查找下一同步 AU，重设源位置后逐帧核对预取长度、时间和 PCM。真实样本的外部参考仅覆盖帧划分及同步标记，冷启动时的音频连续性取决于编解码历史。
 
+[失步回查](formats/dts-uhd.md#裸流同步定位)覆盖 ACE 尾部缺失 1–3 字节、伪同步字、嵌套帧以及 XLL 跨包预取。合成 XLL 流保留 AU 2 的前 52 字节，随后直接接入 AU 4。两档采样率均在字节 648 检测到失步，回查定位到字节 152。[Python 宿主](../tests/python_wrapper_tests.py)另在 AU 2、4、6 前删去部分载荷或整包，按 13 字节分块和整段输入。三处冷启动分别从原 AU 4、5、6 开始交付 PCM。等待期间保留采样时长，恢复后逐帧与无预取的同源信号核对对象、时钟和 PCM。
+
 ## ACE 频谱配置与时间轴
 
 macOS arm64，ABI 1.98。使用 [`envelope_v1`](formats/dts-uhd.md#宿主频谱配置) 时，[C11](../tests/dts_ace_host.py)和 [Python](../tests/python_wrapper_tests.py) 对照三个 AU 的解析逆变换。每声道包含一个带符号的频点，依次传送同步、预测和沿用配额的帧。另用带中心与低频的 5.1 混音比较同一载荷在显式映射、预卷和恢复后的 PCM。`ooa_streams` 与 C 接口共用 ACE 核心，两条路径之间的比较验证设置传递和状态管理。

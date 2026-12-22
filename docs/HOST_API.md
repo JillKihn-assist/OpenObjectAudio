@@ -408,6 +408,8 @@ ABI 1.99 起，检查 `abi_minor`、`written_size` 覆盖 `dts_uhd_find_sync`，
 
 `full_channel` 为 1 表示完整声道混合，为 0 表示通用混合。按实际混合类型和解码能力选择读取器。重新接入时由宿主给出新的 epoch、起始采样点和绝对字节偏移，调用 `dts_reset` 或新建读取器，再从候选起点提交数据。跳过的压缩字节数无法推算丢失时长。XLL 可能仍在等待[预取数据](#dts-uhd-xll-峰值码率缓冲)，ACE 的连续输出依赖[预卷](#dts-声道预卷)。完整扫描示例见[码流工具](formats/dts-uhd.md#裸流同步定位)。
 
+**失步后的输入窗口。** `dts_push` 的消耗量用于推进输入。截短的包可能吞入下一帧的开头，`diagnostic.source_byte_offset` 指向检测到错误时的位置，可能晚于真实同步字。支持恢复的宿主可回读文件，或保留上一物理 AU、失败输入及尚未提交的后缀。若从预计边界重新接入失败，回查上一包载荷中跨过该边界的候选。若新读取器也拒绝同一同步点的音频载荷，从该同步字之后继续查找，避免反复选中同一帧。
+
 ### DTS-UHD ACE 声道混合
 
 在 ABI 1.23 及以上，用 [`--with-dts-ace`](SDK_BUILD.md#dts-uhd-ace) 构建的库提供实验性 [ACE 完整混音解码](formats/dts-uhd.md)。查询 `OOA_CAP_DTS_DECODE` 并指定 `OOA_DTS_NATIVE_ACE`。需要快照时再组合 `OOA_SCENE_CLONEABLE`。创建时 `presentation` 选择 `OOA_DTS_NATIVE_ACE_V1`，`object_count` 为零，默认 `required_flags=0`。完整调用见 [C11 示例](../examples/c_dts.c)。
