@@ -237,7 +237,7 @@ void waiting_contract() {
 // retaining the original sync AU as the host's absolute sample origin.
 void receive_scene(const std::vector<fixture::Bytes>& packets, unsigned rate, unsigned multiplier, bool fefe) {
     ooa_transport_api_v1 api{};
-    CHECK(ooa_transport_get_api(1, 6, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(ooa_transport_get_api(1, 7, sizeof(api), &api) == OOA_TRANSPORT_OK);
     ooa_transport* sender{};
     ooa_transport_receiver* receiver{};
     const auto create = fefe ? api.create_dts_uhd_fefe : api.create_dts_uhd;
@@ -257,6 +257,28 @@ void receive_scene(const std::vector<fixture::Bytes>& packets, unsigned rate, un
     const unsigned step = 512 * multiplier;
     constexpr unsigned bytes = 4 * 512 * 8 * 2;
     const unsigned audible[]{3, 4, 5, 6};
+    const auto check_packet = [&](const ooa_transport_access_unit& unit, unsigned first, unsigned pos,
+                                  DtsUhdDirectoryProbe& probe, DtsUhdSceneDecoder& decoder) {
+        CHECK(!unit.pause_carrier_frames && !unit.first_gap_samples);
+        CHECK(unit.mapping == (fefe ? OOA_TRANSPORT_DTS_IV_FEFE : OOA_TRANSPORT_DTS_IV_RAW));
+        CHECK(unit.carrier_channels == 8 && unit.bursts_per_au == 4);
+        CHECK(unit.carrier_rate_hz == 192000 && unit.carrier_frames == 4 * 512);
+        CHECK(unit.first_carrier_frame == (pos - first) * 4 * 512);
+        const auto offset = first * step + unit.first_carrier_frame * rate / unit.carrier_rate_hz;
+        CHECK(offset == pos * step && unit.carrier_frames * rate == unit.carrier_rate_hz * step);
+        const std::span payload(unit.bytes, unit.byte_count);
+        CHECK(std::ranges::equal(payload, packets[pos]));
+        const auto parsed = probe.probe_frame(payload, true);
+        CHECK(parsed.status == DtsProbeStatus::frame_ready && parsed.consumed_bytes == unit.byte_count);
+        const auto decoded = decoder.decode(parsed.frame, epoch, start + static_cast<std::int64_t>(offset));
+        CHECK(decoded && parsed.frame.pbr);
+        if (pos < audible[first / 2]) {
+            CHECK(parsed.frame.pbr->muted && decoded.frame->data().planes.empty());
+        } else {
+            CHECK(!parsed.frame.pbr->muted);
+            check_sources(*decoded.frame, pos * step, step, Route::surround, rate, multiplier);
+        }
+    };
     ooa_transport_access_unit au{};
     for (unsigned first : {0u, 2u, 4u, 6u}) {
         // Interrupt acquisition with a pending pause, one fragment
@@ -279,23 +301,53 @@ void receive_scene(const std::vector<fixture::Bytes>& packets, unsigned rate, un
             tail = tail.subspan(au.consumed_bytes);
             if (status == OOA_TRANSPORT_NEED_INPUT) continue;
             CHECK(status == OOA_TRANSPORT_OK && pos < packets.size());
-            CHECK(!au.pause_carrier_frames && !au.first_gap_samples);
-            const auto offset = first * step + au.first_carrier_frame * rate / au.carrier_rate_hz;
-            CHECK(offset == pos * step && au.carrier_frames * rate == au.carrier_rate_hz * step);
-            const auto parsed = probe.probe_frame({au.bytes, au.byte_count}, true);
-            CHECK(parsed.status == DtsProbeStatus::frame_ready && parsed.consumed_bytes == au.byte_count);
-            const auto decoded = decoder.decode(parsed.frame, epoch, start + static_cast<std::int64_t>(offset));
-            CHECK(decoded && parsed.frame.pbr);
-            if (pos < audible[first / 2]) {
-                CHECK(parsed.frame.pbr->muted && decoded.frame->data().planes.empty());
-            } else {
-                CHECK(!parsed.frame.pbr->muted);
-                check_sources(*decoded.frame, pos * step, step, Route::surround, rate, multiplier);
-            }
+            check_packet(au, first, pos, probe, decoder);
             ++pos;
         }
         CHECK(pos == packets.size());
         CHECK(api.receive_dts(receiver, nullptr, 0, &au) == OOA_TRANSPORT_END);
+    }
+
+    // Enter in the last two bursts of a preceding AU 6, followed by
+    // predictive AU 7. Lose 17 bytes inside the next run's second burst
+    // of AU 2 or 4. The following prediction cannot restart the decoder.
+    constexpr unsigned prefix = bytes + bytes / 4 + 13, lost = 17;
+    for (unsigned damaged : {2u, 4u}) {
+        const auto cut = wire.begin() + damaged * bytes + bytes / 4 + 31;
+        fixture::Bytes capture(wire.end() - prefix, wire.end());
+        capture.insert(capture.end(), wire.begin(), cut);
+        capture.insert(capture.end(), cut + lost, wire.end());
+        CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+        auto tail = std::span(capture);
+        ooa_transport_sync_unit sync{};
+        const auto next = [&] {
+            for (;;) {
+                const auto offer = std::min<std::size_t>(tail.size(), 1021);
+                const auto status = api.receive_dts_sync(receiver, offer ? tail.data() : nullptr,
+                                                         static_cast<uint32_t>(offer), &sync);
+                CHECK(sync.unit.consumed_bytes <= offer);
+                tail = tail.subspan(sync.unit.consumed_bytes);
+                if (status != OOA_TRANSPORT_NEED_INPUT) return status;
+                CHECK(offer && sync.unit.consumed_bytes == offer);
+            }
+        };
+        for (unsigned segment : {0u, 1u}) {
+            // Discard the old XLL prefetch and motion history. AU 4 waits
+            // until AU 5, whereas AU 6 already carries its own XLL data.
+            DtsUhdDirectoryProbe probe;
+            DtsUhdSceneDecoder decoder;
+            const auto first = segment ? damaged + 2 : 0u;
+            const auto end = segment ? packets.size() : damaged;
+            const auto skipped = segment ? 2 * bytes - lost : prefix;
+            for (auto pos = first; pos < end; ++pos) {
+                CHECK(next() == OOA_TRANSPORT_OK);
+                CHECK(sync.segment_index == segment);
+                CHECK(sync.unit.byte_offset == prefix + pos * bytes - segment * lost);
+                CHECK(sync.discarded_bytes == (pos == first ? skipped : 0u));
+                check_packet(sync.unit, first, pos, probe, decoder);
+            }
+        }
+        CHECK(next() == OOA_TRANSPORT_END && tail.empty() && !sync.discarded_bytes);
     }
     api.destroy_receiver(receiver);
 }

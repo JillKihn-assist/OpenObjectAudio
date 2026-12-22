@@ -148,6 +148,30 @@ def check_received(tool, root, wire, rate, lanes, base, packets, mapping='hd', b
     duration = sum(p['duration'] for p in packets) * base
     if pos != len(data) or (duration * rate + pause_frames) * lanes * 2 != len(wire):
         raise AssertionError('unaccounted carrier or payload bytes')
+    if not pause_frames:
+        # Lose Pa's first byte on entry, then delete the last seven
+        # stuffing bytes before a fresh copy of the reference stream.
+        # No marker or clock is provided to the production scanner.
+        n = int(base * packets[0]['duration'] * rate * lanes * 2)
+        prefix, interrupted = wire[1:n], wire[:n - 7]
+        capture = prefix + wire + interrupted + wire
+        report = subprocess.check_output([tool, 'unpack', 'dts-iv', '-', dest, '--resync'], input=capture)
+        if dest.read_bytes() != data * 2:
+            raise AssertionError('reacquired payloads differ from the FFprobe-verified AUs')
+        dest.unlink()
+        recovered = list(map(json.loads, report.splitlines()))
+        if len(recovered) != 2 * len(rows):
+            raise AssertionError('incomplete receiver reacquisition')
+        start = 0
+        for segment, gap in enumerate((prefix, interrupted)):
+            start += len(gap)
+            for i, row in enumerate(rows):
+                index = segment * len(rows) + i
+                expected = dict(row, au=index, byte_offset=start + row['byte_offset'],
+                                segment_index=segment, discarded_bytes=0 if i else len(gap))
+                if recovered[index] != expected:
+                    raise AssertionError(f'receiver segment {segment} AU {i}: {recovered[index]} != {expected}')
+            start += len(wire)
     return len(data)
 
 
@@ -180,7 +204,8 @@ def receiver_clocks(args, root):
                         raise AssertionError(f'{name}: carrier differs from the pinned FFmpeg proposal')
                 size = check_received(args.tool, root, wire, clock * 4, lanes, base, records, mapping, count, delay)
                 totals[track.fourcc.decode() + '-' + mapping].update(
-                    cases=1, aus=len(records), bursts=count * len(records), carrier_bytes=len(wire), coded_bytes=size)
+                    cases=1, aus=len(records), bursts=count * len(records), carrier_bytes=len(wire), coded_bytes=size,
+                    resynced_aus=2 * len(records))
                 if pause:
                     gap, paired, report = kodi_gaps(pause, lanes, clock * 4, track.rate)
                     at = int(base * records[0]['duration'] * clock * 4 * lanes * 2)
@@ -269,6 +294,7 @@ def dtshd_corpus(args, ff, root):
                 stats['ffmpeg_bytes' if core else 'ffmpeg_exss_bytes'] += len(wire)
                 if type_iv:
                     stats['received_bytes'] += check_received(args.tool, root, reference, rate, lanes, base, packets)
+                    stats['resynced_aus'] += 2 * len(packets)
     print(json.dumps(totals, indent=2))
 
 
