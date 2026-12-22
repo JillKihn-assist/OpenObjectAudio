@@ -4,7 +4,10 @@
 #include "../src/dts/uhd_layout.hpp"
 #include "fixtures/dts_audio.hpp"
 
+#include <algorithm>
 #include <iostream>
+#include <set>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -187,6 +190,9 @@ void routing() {
     const auto single = channel_order(p);
     CHECK(single.coded_roles == Roles({lfe, centre, front_left, front_right}));
     CHECK(single.source_for_output.empty());
+    const auto inferred = channel_order(p, std::array{custom, custom, custom, custom});
+    CHECK(inferred.coded_roles == single.coded_roles);
+    CHECK(inferred.source_for_output == std::vector<std::size_t>({1, 2, 3, 0}));
 
     // Two singletons have no automatic order. The sole pair stays bound.
     p.format.mono = 2;
@@ -206,6 +212,118 @@ void routing() {
     const auto split = channel_order(p, std::array{lfe, top_rear_right, centre, top_rear_left,
         surround_left, surround_right, top_front_left, top_front_right, front_left, front_right});
     CHECK(split.source_for_output == std::vector<std::size_t>({2, 8, 9, 4, 5, 0, 6, 7, 3, 1}));
+}
+
+using Order = std::vector<SpeakerRole>;
+
+// Enumerate the full-band permutations independently of ACE's group table.
+// Mono slots are unconstrained. Each stereo stream carries an ordered pair.
+std::vector<Order> legal_orders(const dts::ace::Packet& packet) {
+    using enum SpeakerRole;
+    const auto pair = [](SpeakerRole a, SpeakerRole b) {
+        return (a == front_left && b == front_right) || (a == surround_left && b == surround_right) ||
+               (a == top_front_left && b == top_front_right) || (a == top_rear_left && b == top_rear_right);
+    };
+    Order roles{lfe};
+    for (const auto& channel : packet.layout)
+        if (channel.role != lfe) roles.push_back(channel.role);
+    std::sort(roles.begin() + 1, roles.end());
+    std::vector<Order> valid;
+    do {
+        std::size_t i = 1 + packet.format.mono;
+        while (i < roles.size() && pair(roles[i], roles[i + 1])) i += 2;
+        if (i == roles.size()) valid.push_back(roles);
+    } while (std::next_permutation(roles.begin() + 1, roles.end()));
+    CHECK(!valid.empty());
+    return valid;
+}
+
+void compare_hints(const dts::ace::Packet& packet, const std::vector<Order>& valid, const Order& hints) {
+    std::vector<std::optional<SpeakerRole>> common(hints.size());
+    unsigned count = 0;
+    for (const auto& roles : valid) {
+        if (!std::ranges::equal(hints, roles, [](SpeakerRole hint, SpeakerRole role) {
+                return hint == SpeakerRole::custom || hint == role;
+            })) continue;
+        for (std::size_t i = 0; i < roles.size(); ++i) {
+            if (!count) common[i] = roles[i];
+            else if (common[i] != roles[i]) common[i].reset();
+        }
+        ++count;
+    }
+    std::vector<std::size_t> mapping;
+    if (count == 1) {
+        for (const auto& channel : packet.layout)
+            mapping.push_back(std::find(common.begin(), common.end(), channel.role) - common.begin());
+    }
+    try {
+        const auto result = dts::ace::channel_order(packet, hints);
+        if (count && result.coded_roles == common && result.source_for_output == mapping) return;
+    } catch (std::string_view) {
+        if (!count) return;
+    }
+    auto message = "ACE routing mismatch with " + std::to_string(count) + " legal orders for " +
+                   std::to_string(packet.format.mono) + " mono streams and hints";
+    for (auto role : hints) message += " " + std::to_string(static_cast<unsigned>(role));
+    throw std::runtime_error(message);
+}
+
+void partial_routing() {
+    using enum SpeakerRole;
+    dts::ace::Packet packet;
+    packet.format.lfe = 1;
+    // Every subset of every legal 5.1 assignment, including either or
+    // both speaker pairs split across independent mono streams.
+    for (unsigned stereo : {0u, 1u, 2u}) {
+        packet.format.stereo = stereo;
+        packet.format.mono = 5 - 2 * stereo;
+        packet.layout = read_layout(metadata(3), packet.format.mono, stereo, 1);
+        const auto valid = legal_orders(packet);
+        std::set<Order> cases;
+        for (const auto& roles : valid) {
+            for (unsigned mask = 0; mask < (1u << roles.size()); ++mask) {
+                auto hints = roles;
+                for (unsigned i = 0; i < hints.size(); ++i)
+                    if (!(mask & (1u << i))) hints[i] = custom;
+                cases.insert(hints);
+            }
+        }
+        for (const auto& hints : cases) compare_hints(packet, valid, hints);
+        compare_hints(packet, valid, {centre, custom, custom, custom, custom, custom});
+        compare_hints(packet, valid, {custom, custom, front_left, custom, front_left, custom});
+        compare_hints(packet, valid, {custom, top_rear_left, custom, custom, custom, custom});
+    }
+
+    // Three anchored stereo streams fix the remaining pair. Two leave
+    // a choice between the two unassigned pairs.
+    packet.format.mono = 1;
+    packet.format.stereo = 4;
+    packet.layout = read_layout(metadata(7), 1, 4, 1);
+    auto valid = legal_orders(packet);
+    compare_hints(packet, valid, {custom, custom, custom, top_rear_right, front_left, custom,
+                                  custom, surround_right, custom, custom});
+    compare_hints(packet, valid, {custom, custom, custom, top_rear_right, front_left, custom,
+                                  custom, custom, custom, custom});
+
+    // With three mono streams, one pair is split. A single member in a
+    // mono slot excludes its partner from all three stereo streams.
+    packet.format.mono = packet.format.stereo = 3;
+    packet.layout = read_layout(metadata(7), 3, 3, 1);
+    valid = legal_orders(packet);
+    compare_hints(packet, valid, {custom, top_rear_right, centre, custom, custom, surround_right,
+                                  top_front_left, custom, custom, custom});
+    compare_hints(packet, valid, {custom, top_rear_right, custom, custom, custom, surround_right,
+                                  top_front_left, custom, custom, custom});
+    compare_hints(packet, valid, {custom, custom, centre, custom, custom, surround_right,
+                                  top_front_left, custom, custom, custom});
+    // Two different split pairs, a role forced twice by its partner,
+    // and a right channel on the left of a stereo stream all conflict.
+    compare_hints(packet, valid, {custom, top_rear_right, front_left, custom, custom, custom,
+                                  custom, custom, custom, custom});
+    compare_hints(packet, valid, {custom, top_rear_right, custom, custom, top_rear_left, custom,
+                                  custom, custom, custom, custom});
+    compare_hints(packet, valid, {custom, custom, custom, custom, front_right, custom,
+                                  custom, custom, custom, custom});
 }
 
 void inline_loudness() {
@@ -273,6 +391,7 @@ int main() try {
     rem_headers();
     rem_coefficients();
     routing();
+    partial_routing();
     invalid();
 } catch (std::string_view error) {
     std::cerr << error << '\n';

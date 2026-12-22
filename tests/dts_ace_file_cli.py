@@ -208,7 +208,9 @@ class AceFileTests(unittest.TestCase):
         for name, values in zip(SURROUND[1:], tones):
             ace.compare(planes[name], values, name)
         self.assertAlmostEqual(sum(planes["lfe"][:ace.N]) / ace.N, 4.48 / 128, delta=1e-7)
-        self.check_ranges(self.raw, pcm, [(2047, 1), (1023, 2), (0, 1)], *ORDER, target="5.1")
+        hint = "--dts-ace-order", "_,_,_,surround_right,_,_"
+        self.inspect(self.raw, units, offsets, *hint, binding="external", roles=SURROUND)
+        self.check_ranges(self.raw, pcm, [(2047, 1), (1023, 2), (0, 1)], *hint, target="5.1")
 
     def test_prediction_history_after_checkpoint_compaction(self):
         # Different spectral pulses in each group expose a stale snapshot.
@@ -418,7 +420,10 @@ class AceFileTests(unittest.TestCase):
                     if target == "5.1.4":
                         self.check_androidx_planes(full, report, coded)
                     for path, windows in movies:
-                        options = [*opts, "--stream", "1"]
+                        # Use just three singly identified pairs against
+                        # the fully specified raw-stream reference.
+                        hints = ",".join(role if i in (2, 5, 6) else "_" for i, role in enumerate(TEST_ORDER_514))
+                        options = ["--dts-ace-order", hints, *opts[2:], "--stream", "1"]
                         pcm, _ = self.render(path, *options, target=target)
                         expected = (b"".join(clip(full, s, s + n, channels) for s, n in windows)
                                     if windows else full)

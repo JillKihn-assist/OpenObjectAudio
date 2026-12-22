@@ -25,8 +25,8 @@ struct ChannelOrder {
     std::vector<std::size_t> source_for_output; // Empty keeps coded order.
 };
 
-// Use the sync packet's validated declaration. A supplied order maps
-// coded planes onto speakers and requests output in declaration order.
+// Use the sync packet's validated declaration. In a supplied order
+// custom means unknown. Only a complete match changes the plane order.
 [[nodiscard]] ChannelOrder channel_order(const Packet& sync, std::span<const SpeakerRole> source = {});
 
 } // namespace ooa::dts::ace

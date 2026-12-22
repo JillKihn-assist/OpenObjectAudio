@@ -36,6 +36,7 @@ MAX_OBJECT_IDS = 32
 UHD_ADJUSTMENTS = 0x80000000  # dts_create only.
 UHD_OBJECT_COUNT = 224  # 224..255 are group IDs.
 ACE_MAX_CHANNELS = 10
+ACE_UNKNOWN_ROLE = 0xFFFFFFFF  # OOA_DTS_ACE_UNKNOWN_ROLE
 ACE_PREDICTIONS = ("uniform11", "unary21")
 ACE_BINDINGS = ("unique", "partial", "external")
 
@@ -575,10 +576,13 @@ class DtsReader:
     With ABI 1.81, ace_channel_mask supplies the nonzero 32-bit udts
     Table B-5 mask. Each sync AU must match it. This can select between
     overlapping metadata headers. Coded order remains independent.
-    ace_source_order supplies verified speaker role codes in coded order.
+    ace_source_order supplies one speaker role code per coded signal.
+    With ABI 1.95, use None for unknown slots. The decoder infers stereo
+    partners and unique remaining assignments. A partial binding keeps
+    PCM in coded order without scene elements. A fully resolved source
+    order delivers PCM in declared speaker order.
     For ACE, uhd_bed_order='mask' confirms that REM input rows follow
     the declared speaker mask with LFE excluded, independently of PCM order.
-    Without it, partial bindings deliver PCM without scene elements.
     native_xll_v1 (ABI 1.25) decodes a single independent XLL asset without
     Core, up to eight channels. Check dts_info().xll_muted during startup
     or a stream change and xll_fade_in when the new stream becomes audible.
@@ -587,7 +591,7 @@ class DtsReader:
     def __init__(self, library, *, input_mode: str = "byte_stream", presentation: str = "auto",
                  object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
-                 ace_source_order: Iterable[int] | None = None, ace_channel_mask: int | None = None,
+                 ace_source_order: Iterable[int | None] | None = None, ace_channel_mask: int | None = None,
                  express_presentation: int | None = None,
                  exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
                  exss_mix_resample: bool = False,
@@ -713,10 +717,12 @@ class DtsReader:
                     raise ValueError(f"ace_prediction must be one of {', '.join(ACE_PREDICTIONS)}")
                 config.ace.prediction = ACE_PREDICTIONS.index(ace_prediction)
             if ace_source_order is not None:
-                roles = [unsigned("ACE source role", role, 32)
+                roles = [ACE_UNKNOWN_ROLE if role is None else unsigned("ACE source role", role, 32)
                          for role in islice(ace_source_order, ACE_MAX_CHANNELS + 1)]
                 if not 1 <= len(roles) <= ACE_MAX_CHANNELS:
                     raise ValueError(f"ace_source_order must contain 1 to {ACE_MAX_CHANNELS} speaker roles")
+                if ACE_UNKNOWN_ROLE in roles and not library.can_decode_dts_native_ace_partial_order():
+                    raise CapabilityError("dts_native_ace_partial_order")
                 config.ace.source_count = len(roles)
                 config.ace.source_roles[:len(roles)] = roles
             if ace_channel_mask is not None:

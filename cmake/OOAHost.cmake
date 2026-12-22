@@ -271,7 +271,8 @@ if(BUILD_TESTING)
     target_link_libraries(ooa_dts_ace_host_tests PRIVATE ooa_shared)
     if(TARGET ooa_dts_ace)
         add_test(NAME ooa.dts_ace_host COMMAND "${Python3_EXECUTABLE}" -B
-            "${PROJECT_SOURCE_DIR}/tests/dts_ace_host.py" $<TARGET_FILE:ooa_dts_ace_host_tests> $<TARGET_FILE:ooa_streams>)
+            "${PROJECT_SOURCE_DIR}/tests/dts_ace_host.py" $<TARGET_FILE:ooa_dts_ace_host_tests> $<TARGET_FILE:ooa_streams>
+            --library $<TARGET_FILE:ooa_shared> --python-dir "${PROJECT_SOURCE_DIR}/python")
     else()
         add_test(NAME ooa.dts_ace_host COMMAND ooa_dts_ace_host_tests)
     endif()

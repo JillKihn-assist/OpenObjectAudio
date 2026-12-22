@@ -141,7 +141,7 @@ void usage() {
                  "--dts-mix-drc 0..100 requests pre-mix compression (default 100, limited by the programme).\n"
                  "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
                  "Use --dts-native-ace for DTS-UHD full-channel ACE mixes (raw, dtsx or dtsy in MP4).\n"
-                 "--dts-ace-order ROLE,ROLE,... gives the known encoded order using the speaker names from inspect.\n"
+                 "--dts-ace-order ROLE,ROLE,... uses speaker names from inspect and _ for unknown slots.\n"
                  "--dts-ace-prediction uniform11|unary21 selects the allocation syntax (default uniform11).\n"
                  "Use --dts-bed-order mask with ACE only for a known REM matrix row order.\n"
                  "ooa inspect INPUT.dtsuhd [--dts-uhd] [--output REPORT.jsonl] [--overwrite]\n"
@@ -264,10 +264,15 @@ ooa_dts_ace_options ace_options(const po::variables_map &vars) {
         for (;;) {
             const auto end = names.find(',');
             const auto name = names.substr(0, end);
-            uint32_t role = 0;
-            while (role <= OOA_BOTTOM_FRONT_RIGHT && name != speaker_name(role)) ++role;
-            if (role > OOA_BOTTOM_FRONT_RIGHT || role == OOA_CUSTOM || options.source_count == OOA_DTS_ACE_MAX_CHANNELS)
-                throw po::error("--dts-ace-order expects up to ten named speaker roles in coded order");
+            if (options.source_count == OOA_DTS_ACE_MAX_CHANNELS)
+                throw po::error("--dts-ace-order accepts at most ten roles");
+            uint32_t role = OOA_DTS_ACE_UNKNOWN_ROLE;
+            if (name != "_") {
+                role = 0;
+                while (role <= OOA_BOTTOM_FRONT_RIGHT && name != speaker_name(role)) ++role;
+                if (role > OOA_BOTTOM_FRONT_RIGHT || role == OOA_CUSTOM)
+                    throw po::error("--dts-ace-order expects speaker roles or _ in coded order");
+            }
             options.source_roles[options.source_count++] = role;
             if (end == names.npos) break;
             names.remove_prefix(end + 1);
@@ -1194,6 +1199,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_xll", dts_hd_supported(api, native_xll)},
                      {"dts_native_xll_clone", dts_hd_supported(api, native_xll, OOA_SCENE_CLONEABLE)},
                      {"dts_native_ace", api.abi_minor >= 23 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE)},
+                     {"dts_native_ace_partial_order", api.abi_minor >= 95 &&
+                         supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE)},
                      {"dts_native_ace_channel_mask", api.abi_minor >= 81 &&
                          supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE)},
                      {"dts_native_ace_rem", api.abi_minor >= 67 && supports(api, OOA_CAP_DTS_DECODE,
@@ -1838,6 +1845,9 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     } else if (options.dts.ace) {
         if (api.abi_minor < 23 || !supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_ACE))
             throw std::runtime_error("--dts-native-ace requires the native ACE decoder");
+        const auto& ace = *options.dts.ace;
+        if (api.abi_minor < 95 && std::ranges::count(ace.source_roles, OOA_DTS_ACE_UNKNOWN_ROLE))
+            throw std::runtime_error("partial --dts-ace-order requires libooa ABI 1.95");
         if (track && api.abi_minor < 81)
             throw std::runtime_error("ACE MP4 channel masks require libooa ABI 1.81");
         if (options.dts.bed_order && (api.abi_minor < 67 ||

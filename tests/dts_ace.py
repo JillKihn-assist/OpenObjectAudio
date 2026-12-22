@@ -241,11 +241,12 @@ def expected(stereo, count, pair=0):
     return [reference([a, b, (0, 0)][:count]) for a, b in zip(initial, following)]
 
 
-def inspect(tool, data, *, reject=False):
+def inspect(tool, data, *, reject=False, source_order=None):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         source.write_bytes(data)
-        result = subprocess.run([tool, 'inspect', 'dts-ace', source], capture_output=True)
+        order = [] if source_order is None else ['--ace-source-order', source_order]
+        result = subprocess.run([tool, 'inspect', 'dts-ace', source, *order], capture_output=True)
     if result.returncode != int(reject):
         raise AssertionError(result)
     if reject:
@@ -811,12 +812,33 @@ def check_pair_switches(tool):
     declared = 'FC FL FR Ls Rs LFE TFL TFR TBL TBR'.split()
     for order in permutations(range(4)):
         source = coded[:2] + [coded[2 + 2 * p + c] for p in order for c in range(2)]
-        info, mapped = decode(tool, b''.join(pair_switches(order)), source_order=','.join(source))
+        encoded = b''.join(pair_switches(order))
+        info, mapped = decode(tool, encoded, source_order=','.join(source))
+        # One side of each of three streams also fixes the fourth.
+        hints = ','.join(role if i in (2, 5, 6) else '_' for i, role in enumerate(source))
+        partial, inferred = decode(tool, encoded, source_order=hints)
+        if partial != info or inferred != mapped:
+            raise AssertionError(f'partial order changed the decoded output for {hints}')
         if info['binding'] != 'external' or info['speakers'] != declared or info['coded_speakers'] != source:
             raise AssertionError(info)
         for i, role in enumerate(declared):
             if mapped[i::10] != pcm[coded.index(role)::10]:
                 raise AssertionError(f'incorrect assignment for {role} in {source}')
+
+
+    # Two unassigned pairs still admit a swap. Deliver the coded PCM.
+    hints = '_,_,TBL,_,_,TFR,_,_,_,_'
+    inspected = inspect(tool, data, source_order=hints)[0]
+    info, coded_pcm = decode(tool, data, source_order=hints)
+    if coded_pcm != pcm:
+        raise AssertionError('incomplete assignment changed coded PCM order')
+    for row in (inspected, info):
+        if (row['binding'] != 'partial' or row['speakers'] is not None or
+                row['coded_speakers'] != coded[:6] + [None] * 4):
+            raise AssertionError(row)
+    for invalid in ('_,_,TBL,_,_,TBR,_,_,_,_', '_,_,_,TBL,_,_,_,_,_,_', '_,_,TBL'):
+        inspect(tool, data, source_order=invalid, reject=True)
+        decode(tool, data, source_order=invalid, reject=True)
 
 
 def check_streamset_ids(tool):

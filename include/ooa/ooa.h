@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 94u
+#define OOA_ABI_MINOR 95u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2206,7 +2206,11 @@ enum { OOA_DTS_ACE_UNIQUE, OOA_DTS_ACE_PARTIAL, OOA_DTS_ACE_EXTERNAL };
    UNARY21 selects the experimental predictive allocation syntax.
    Supply every role in coded order, low frequency, individual mono
    streams, then left/right pairs from the stereo streams. In ABI 1.65
-   this order can also distinguish two valid metadata header layouts. */
+   this order can also distinguish two valid metadata header layouts.
+   ABI 1.95 accepts UNKNOWN_ROLE in unconfirmed slots. A unique assignment
+   returns EXTERNAL in declared order. Otherwise PARTIAL preserves coded
+   order and marks each resolved slot in coded_known_mask. */
+#define OOA_DTS_ACE_UNKNOWN_ROLE UINT32_MAX
 typedef struct {
     uint32_t prediction, source_count;
     uint32_t source_roles[OOA_DTS_ACE_MAX_CHANNELS];

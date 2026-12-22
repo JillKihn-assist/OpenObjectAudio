@@ -15,7 +15,8 @@ AceStream::AceStream(const ooa_dts_ace_options& config, bool mask_order, uint32_
     : options(config), rem_mask_order(mask_order), channel_mask(mask), decoder(config.prediction == OOA_DTS_ACE_UNARY21
         ? dts::ace::Prediction::unary21 : dts::ace::Prediction::uniform11) {
     for (unsigned i = 0; i < options.source_count; ++i)
-        roles[i] = static_cast<SpeakerRole>(options.source_roles[i]);
+        roles[i] = options.source_roles[i] == OOA_DTS_ACE_UNKNOWN_ROLE ? SpeakerRole::custom
+                                                                       : static_cast<SpeakerRole>(options.source_roles[i]);
 }
 
 void AceStream::bind(const dts::ace::Packet& packet) {

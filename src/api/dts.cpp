@@ -728,6 +728,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
         std::bitset<OOA_BOTTOM_FRONT_RIGHT + 1> roles;
         for (uint32_t i = 0; i < c.ace.source_count; ++i) {
             const auto role = c.ace.source_roles[i];
+            if (role == OOA_DTS_ACE_UNKNOWN_ROLE) continue;
             if (role > OOA_BOTTOM_FRONT_RIGHT || role == OOA_CUSTOM || roles[role]) return OOA_INVALID_ARGUMENT;
             roles.set(role);
         }

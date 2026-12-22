@@ -754,6 +754,10 @@ class Library:
         """Whether native_ace_v1 can check a udts Table B-5 mask at every sync AU."""
         return self.abi >= (1, 81) and self.can_decode_dts_native_ace()
 
+    def can_decode_dts_native_ace_partial_order(self) -> bool:
+        """Whether native_ace_v1 accepts unknown slots in ace_source_order."""
+        return self.abi >= (1, 95) and self.can_decode_dts_native_ace()
+
     def can_decode_dts_native_ace_rem(self) -> bool:
         """Whether ACE can bind rendering exception rows in declared mask order."""
         return "dts_ace_frame_info" in self._calls and self._dts_capability(67, DTS_NATIVE_ACE | DTS_UHD_REM)
@@ -902,6 +906,7 @@ class Library:
                 "dts_exss_mix_resample": self.can_decode_dts_exss_mix_resample(),
                 "dts_native_ace": self.can_decode_dts_native_ace(),
                 "dts_native_ace_channel_mask": self.can_decode_dts_native_ace_channel_mask(),
+                "dts_native_ace_partial_order": self.can_decode_dts_native_ace_partial_order(),
                 "dts_native_ace_rem": self.can_decode_dts_native_ace_rem(),
                 "dts_native_ace_clone": self.can_clone_dts_native_ace(),
                 "dts_native_clone": self.can_clone_dts_native_core(),
@@ -1024,7 +1029,7 @@ class Library:
     def dts_reader(self, *, input_mode: str = "byte_stream", presentation: str = "auto",
                    object_ids: Iterable[int] | None = None, epoch: int = 0, start_sample: int = 0,
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
-                   ace_source_order: Iterable[int] | None = None, ace_channel_mask: int | None = None,
+                   ace_source_order: Iterable[int | None] | None = None, ace_channel_mask: int | None = None,
                    express_presentation: int | None = None,
                    exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
                    exss_mix_resample: bool = False,
@@ -1053,6 +1058,7 @@ class Library:
         ABI 1.94 accepts lower and higher rates in each clock family.
         See can_decode_dts_exss_mix_resample() for the supported rates.
         ABI 1.81 accepts a udts Table B-5 ace_channel_mask for native_ace_v1.
+        ABI 1.95 accepts None for unknown roles in a full-length ace_source_order.
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

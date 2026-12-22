@@ -89,10 +89,84 @@ Header with_loudness(Bits bits, const Format& fmt, bool compatibility) {
     return header;
 }
 
-bool matches(LayoutHint hint, const SpeakerLayout& layout) {
+// Composition fixes the slots for bass, independent mono streams and
+// ordered stereo pairs. A mono hint consumes just one speaker of a pair.
+ChannelOrder resolve(const Format& format, const SpeakerLayout& layout, std::span<const SpeakerRole> source) {
+    const auto n = layout.size();
+    if (!source.empty() && source.size() != n) throw "invalid_ace_source_order"sv;
+    ChannelOrder order;
+    order.coded_roles.resize(n);
+    std::vector<std::size_t> slots(n, n);
+    const auto hint = [&](std::size_t i) { return source.empty() ? custom : source[i]; };
+    const auto assign = [&](std::size_t slot, SpeakerRole role) {
+        if (hint(slot) != custom && hint(slot) != role) throw "invalid_ace_source_group"sv;
+        const auto pos = std::ranges::find(layout, role, &Speaker::role);
+        const auto index = static_cast<std::size_t>(pos - layout.begin());
+        if (index == n || slots[index] != n) throw "invalid_ace_source_order"sv;
+        slots[index] = slot;
+        order.coded_roles[slot] = role;
+    };
+
+    if (format.lfe) {
+        const auto bass = std::ranges::find_if(layout, [](const Speaker& s) { return s.role == lfe || s.role == lfe2; });
+        assign(0, bass->role);
+    }
+    const auto stereo_begin = format.lfe + format.mono;
+    unsigned open_mono = 0, open_pairs = 0;
+    std::size_t mono_slot{}, pair_slot{};
+    for (auto i = format.lfe; i < stereo_begin; ++i) {
+        if (hint(i) == custom) {
+            ++open_mono;
+            mono_slot = i;
+        } else assign(i, hint(i));
+    }
+    for (auto i = stereo_begin; i < n; i += 2) {
+        const auto left = hint(i), right = hint(i + 1);
+        if (left == custom && right == custom) {
+            ++open_pairs;
+            pair_slot = i;
+            continue;
+        }
+        const auto group = left != custom ? std::ranges::find(groups, left, &Group::first)
+                                          : std::ranges::find(groups, right, &Group::second);
+        if (group == std::end(groups) || group->second == custom) throw "invalid_ace_source_group"sv;
+        assign(i, group->first);
+        assign(i + 1, group->second);
+    }
+
+    // The declared mask expands every pair left then right. Each open
+    // stereo stream needs one intact pair. Extra pairs can split into
+    // mono slots, whose order is unconstrained.
+    unsigned intact = 0;
+    std::size_t pair{}, single{};
+    for (std::size_t i = 0; i < n; ++i) {
+        if (slots[i] != n) continue;
+        const auto group = std::ranges::find(groups, layout[i].role, &Group::first);
+        if (group != std::end(groups) && group->second != custom && slots[i + 1] == n) {
+            ++intact;
+            pair = i++;
+        } else single = i;
+    }
+    if (intact < open_pairs) throw "invalid_ace_source_group"sv;
+    if (open_mono == 1) assign(mono_slot, layout[single].role);
+    if (open_pairs == 1 && intact == 1) {
+        assign(pair_slot, layout[pair].role);
+        assign(pair_slot + 1, layout[pair + 1].role);
+    }
+    if (!source.empty() && std::ranges::find(slots, n) == slots.end())
+        order.source_for_output = std::move(slots);
+    return order;
+}
+
+bool matches(LayoutHint hint, const Format& format, const SpeakerLayout& layout) {
     if (hint.channel_mask && uhd_channel_mask(layout) != hint.channel_mask) return false;
-    return hint.source.empty() ||
-        std::ranges::is_permutation(layout, hint.source, {}, &Speaker::role);
+    if (hint.source.empty()) return true;
+    try {
+        resolve(format, layout, hint.source);
+        return true;
+    } catch (std::string_view) {
+        return false;
+    }
 }
 } // namespace
 
@@ -132,62 +206,13 @@ SpeakerLayout read_layout(std::span<const std::uint8_t> metadata, Format& fmt, L
     } catch (std::string_view) {
         return compact.commit(fmt);
     }
-    const bool use_short = matches(hint, compact.layout);
-    if (use_short == matches(hint, extended.layout)) throw "unsupported_ace_metadata_prefix"sv;
+    const bool use_short = matches(hint, fmt, compact.layout);
+    if (use_short == matches(hint, fmt, extended.layout)) throw "unsupported_ace_metadata_prefix"sv;
     if (use_short) return compact.commit(fmt);
     return extended.commit(fmt);
 }
 
 ChannelOrder channel_order(const Packet& sync, std::span<const SpeakerRole> roles) {
-    ChannelOrder order;
-    const auto& format = sync.format;
-    const auto stereo_begin = format.lfe + format.mono;
-    const auto bass = [](SpeakerRole role) { return role == lfe || role == lfe2; };
-    if (!roles.empty()) {
-        SpeakerLayout source;
-        for (auto role : roles) {
-            const auto it = std::ranges::find(sync.layout, role, &Speaker::role);
-            if (it == sync.layout.end()) throw "invalid_ace_source_order"sv;
-            source.push_back(*it);
-        }
-        auto permutation = make_channel_permutation(source, sync.layout);
-        if (!permutation) throw "invalid_ace_source_order"sv;
-        // The permutation covers every declared speaker once. Once LFE and
-        // the actual stereo streams are assigned, all other slots are mono.
-        if (format.lfe && !bass(source.front().role)) throw "invalid_ace_source_group"sv;
-        for (std::size_t i = stereo_begin; i < source.size(); i += 2) {
-            const auto group = std::ranges::find(groups, source[i].role, &Group::first);
-            if (group == std::end(groups) || group->second != source[i + 1].role)
-                throw "invalid_ace_source_group"sv;
-        }
-        order.source_for_output = std::move(permutation.source_for_target);
-        order.coded_roles.reserve(source.size());
-        for (const auto& speaker : source) order.coded_roles.emplace_back(speaker.role);
-        return order;
-    }
-
-    order.coded_roles.resize(sync.layout.size());
-    unsigned pairs = 0;
-    const Group* pair = nullptr;
-    for (std::size_t i = 0; i < sync.layout.size();) {
-        const auto first = sync.layout[i].role;
-        const auto group = std::ranges::find(groups, first, &Group::first);
-        if (group->second != custom) {
-            ++pairs;
-            pair = group;
-            i += 2;
-        } else {
-            if (bass(first)) order.coded_roles[0] = first;
-            else if (format.mono == 1) order.coded_roles[format.lfe] = first;
-            ++i;
-        }
-    }
-    // A sole stereo stream still has several candidates if another
-    // declared pair occupies two mono slots.
-    if (format.stereo == 1 && pairs == 1) {
-        order.coded_roles[stereo_begin] = pair->first;
-        order.coded_roles[stereo_begin + 1] = pair->second;
-    }
-    return order;
+    return resolve(sync.format, sync.layout, roles);
 }
 } // namespace ooa::dts::ace

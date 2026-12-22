@@ -137,9 +137,27 @@ static void verify_levels(const ooa_frame* frame, uint64_t epoch, unsigned i) {
 }
 #endif
 
+/* Fixture expectations in coded order. With no external hint the split
+   pairs have no fixed mono order, and the nine-channel mix has two centres. */
+static uint32_t expected_role(const ooa_dts_config* cfg, unsigned c) {
+    if (cfg->ace.source_count) return cfg->ace.source_roles[c];
+    if (channels <= 2) return split_pair ? UINT32_MAX : layouts[channels][c];
+    if (!c) return OOA_LFE;
+    if (c == 1 && !split_pair && channels != 9) return OOA_CENTRE;
+    return UINT32_MAX;
+}
+
+static uint32_t expected_mask(const ooa_dts_config* cfg) {
+    uint32_t mask = 0;
+    for (unsigned c = 0; c < channels; ++c)
+        if (expected_role(cfg, c) != UINT32_MAX) mask |= 1u << c;
+    return mask;
+}
+
 static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i, unsigned cut) {
-    const unsigned external = cfg->ace.source_count != 0;
-    const unsigned bound = external || (channels <= 2 && !split_pair);
+    const unsigned known = expected_mask(cfg);
+    const unsigned bound = known == (1u << channels) - 1;
+    const unsigned external = bound && cfg->ace.source_count;
     const uint32_t* declared = layouts[channels];
     ooa_frame_info info = INIT(ooa_frame_info);
     CHECK(api.frame_info(frame, &info) == OOA_OK);
@@ -172,12 +190,7 @@ static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i
     CHECK(ace.lookahead_samples == samples && ace.channel_count == channels && ace.prediction == cfg->ace.prediction);
     CHECK(ace.sync_frame == (bytes[offsets[i]] == 0x40));
     CHECK(ace.binding == (external ? OOA_DTS_ACE_EXTERNAL : bound ? OOA_DTS_ACE_UNIQUE : OOA_DTS_ACE_PARTIAL));
-    const unsigned known = split_pair ? (channels > 2) : channels == 9 ? 1u : 3u;
-    CHECK(ace.coded_known_mask == (bound ? (1u << channels) - 1 : known));
-    if (!bound && known) {
-        CHECK(ace.coded_roles[0] == OOA_LFE);
-        if (known & 2u) CHECK(ace.coded_roles[1] == OOA_CENTRE);
-    }
+    CHECK(ace.coded_known_mask == known);
     if (channels == 9) {
         const unsigned model[] = {5, 3, 4, 5};
         CHECK(i < sizeof(model) / sizeof(*model));
@@ -215,10 +228,10 @@ static void verify(const ooa_frame* frame, const ooa_dts_config* cfg, unsigned i
         ooa_signal_view signal = INIT(ooa_signal_view);
         CHECK(api.frame_signal(frame, c, &signal) == OOA_OK && signal.samples);
         CHECK(signal.sample_count == samples && signal.sample_stride == 1);
+        if (known & (1u << c)) CHECK(ace.coded_roles[c] == expected_role(cfg, c));
         if (bound) {
             const ooa_speaker* out = (const void*)((const uint8_t*)bed.speakers.data + c * bed.speakers.stride);
             CHECK(out->role == declared[c] && bed.signal_ids[c] == signal.signal_id);
-            CHECK(ace.coded_roles[c] == (external ? cfg->ace.source_roles[c] : declared[c]));
         } else CHECK(signal.signal_id == c + 1);
         unsigned source = c;
         if (external) {
@@ -260,7 +273,7 @@ static void render_surround(const ooa_frame* frame, const ooa_dts_config* source
     const ooa_audio_buffer buffer = {sizeof(buffer), 6, samples, planes, NULL};
     ooa_render_result result = INIT(ooa_render_result);
     const ooa_status status = api.renderer_process(renderer, frame, &buffer, &result);
-    if (!source->ace.source_count) {
+    if (expected_mask(source) != (1u << channels) - 1) {
         CHECK(status == OOA_BINDING_UNRESOLVED && !result.output_frames);
         ooa_diagnostic diag = INIT(ooa_diagnostic);
         CHECK(api.renderer_diagnostic(renderer, &diag) == OOA_OK && diag.status == OOA_BINDING_UNRESOLVED);
@@ -285,8 +298,10 @@ static void render_surround(const ooa_frame* frame, const ooa_dts_config* source
     api.renderer_destroy(renderer);
 }
 
-static void packets(ooa_dts_config cfg) {
+static void packets(ooa_dts_config cfg, const uint32_t* resolved_roles) {
     ooa_dts_reader* reader = create(&cfg);
+    /* Keep the expected roles separate from the sparse hints passed to the reader. */
+    if (resolved_roles) memcpy(cfg.ace.source_roles, resolved_roles, channels * sizeof(uint32_t));
     const unsigned retained = 2; // A nonzero AU, sample clock and byte offset.
     ooa_frame* held = NULL;
     const ooa_dts_config initial = cfg;
@@ -334,6 +349,17 @@ static void packets(ooa_dts_config cfg) {
     }
     api.frame_release(held);
 }
+
+#if OOA_ABI_MINOR >= 95
+static void hinted_packets(ooa_dts_config cfg, unsigned supplied, unsigned resolved) {
+    uint32_t expected[OOA_DTS_ACE_MAX_CHANNELS];
+    for (unsigned c = 0; c < channels; ++c) {
+        expected[c] = (resolved & (1u << c)) ? cfg.ace.source_roles[c] : OOA_DTS_ACE_UNKNOWN_ROLE;
+        if (!(supplied & (1u << c))) cfg.ace.source_roles[c] = OOA_DTS_ACE_UNKNOWN_ROLE;
+    }
+    packets(cfg, expected);
+}
+#endif
 
 static void chunks(ooa_dts_reader* reader, ooa_dts_config cfg, unsigned pos, unsigned cut, int whole) {
     const uint32_t sizes[] = {1, 3, 11, 61, 2048};
@@ -422,6 +448,26 @@ static void packet_errors(ooa_dts_config cfg) {
     CHECK(api.dts_push(reader, bytes, length(0), &used, &out) == OOA_BINDING_UNRESOLVED && !out);
     CHECK(api.dts_diagnostic(reader, &diag) == OOA_OK && diag.stage == OOA_STAGE_BINDING);
     api.dts_destroy(reader);
+#if OOA_ABI_MINOR >= 95
+    if (api.abi_minor >= 95 && split_pair) {
+        for (unsigned c = 0; c < channels; ++c) cfg.ace.source_roles[c] = OOA_DTS_ACE_UNKNOWN_ROLE;
+        cfg.ace.source_roles[1] = cfg.ace.source_roles[2] = OOA_SURROUND_RIGHT;
+        CHECK(api.dts_create(&cfg, &reader) == OOA_INVALID_ARGUMENT && !reader);
+        cfg.ace.source_roles[2] = OOA_DTS_ACE_UNKNOWN_ROLE;
+        cfg.ace.source_count = channels - 1;
+        reader = create(&cfg);
+        CHECK(api.dts_push(reader, bytes, length(0), &used, &out) == OOA_BINDING_UNRESOLVED && !out);
+        api.dts_destroy(reader);
+        /* A mono Rs and a stereo Ls both claim the same pair. */
+        cfg.ace.source_count = channels;
+        cfg.ace.source_roles[4] = OOA_SURROUND_LEFT;
+        reader = create(&cfg);
+        CHECK(api.dts_preroll(reader, bytes, length(0)) == OOA_BINDING_UNRESOLVED);
+        CHECK(api.dts_diagnostic(reader, &diag) == OOA_OK && diag.stage == OOA_STAGE_BINDING);
+        CHECK(!diag.au_known && !diag.sample_known && !diag.byte_known);
+        api.dts_destroy(reader);
+    }
+#endif
 }
 
 #if OOA_ABI_MINOR >= 81
@@ -511,23 +557,40 @@ static void mask_packets(ooa_dts_config cfg) {
     conflict.ace.source_roles[0] = OOA_FRONT_RIGHT;
     conflict.ace.source_roles[1] = OOA_FRONT_LEFT;
     unresolved_prefix(conflict, pair, sizeof(pair)); // The two hints disagree.
-    for (unsigned front = 0; front < 2; ++front) {
-        cfg.ace_channel_mask = front ? 6 : 0x01800000;
+    unsigned cases = 2;
+#if OOA_ABI_MINOR >= 95
+    if (api.abi_minor >= 95) {
+        conflict.ace.source_roles[1] = OOA_DTS_ACE_UNKNOWN_ROLE;
+        unresolved_prefix(conflict, pair, sizeof(pair));
+        cases += 2;
+    }
+#endif
+    /* Compare a mask alone with one right-channel hint alone. Both
+       select the header, only the hint resolves coded mono order. */
+    for (unsigned i = 0; i < cases; ++i) {
+        const unsigned front = i & 1, hinted = i >= 2;
+        if (hinted) {
+            cfg.required_flags = 0;
+            cfg.ace_channel_mask = 0;
+            cfg.ace = conflict.ace;
+            cfg.ace.source_roles[0] = front ? OOA_FRONT_RIGHT : OOA_TOP_REAR_RIGHT;
+        } else cfg.ace_channel_mask = front ? 6 : 0x01800000;
         ooa_dts_reader* reader = create(&cfg);
         ooa_frame* frame = NULL;
         uint32_t used;
         CHECK(api.dts_push(reader, pair, sizeof(pair), &used, &frame) == OOA_NEED_INPUT);
         CHECK(!frame && used == sizeof(pair));
-        if (!front) changed_mask(reader, &cfg, sizeof(pair));
+        if (!front && !hinted) changed_mask(reader, &cfg, sizeof(pair));
         CHECK(api.dts_push(reader, bytes + offsets[1], length(1), &used, &frame) == OOA_OK);
         CHECK(frame && used == length(1));
         ooa_dts_ace_info ace = INIT(ooa_dts_ace_info);
         CHECK(api.dts_ace_frame_info(frame, &ace) == OOA_OK && ace.channel_count == 2);
-        CHECK(ace.binding == OOA_DTS_ACE_PARTIAL && !ace.coded_known_mask);
+        CHECK(ace.binding == (hinted ? OOA_DTS_ACE_EXTERNAL : OOA_DTS_ACE_PARTIAL));
+        CHECK(ace.coded_known_mask == (hinted ? 3u : 0u));
         CHECK(ace.declared[0].role == (front ? OOA_FRONT_LEFT : OOA_TOP_REAR_LEFT));
         CHECK(ace.declared[1].role == (front ? OOA_FRONT_RIGHT : OOA_TOP_REAR_RIGHT));
         ooa_frame_info info = INIT(ooa_frame_info);
-        CHECK(api.frame_info(frame, &info) == OOA_OK && !info.scene_bound && !info.element_count);
+        CHECK(api.frame_info(frame, &info) == OOA_OK && info.scene_bound == hinted && info.element_count == hinted);
         CHECK(info.output_gains.count == front);
         ooa_dts_info dts = INIT(ooa_dts_info);
         CHECK(api.dts_frame_info(frame, &dts) == OOA_OK && dts.uhd_static_metadata.count == front);
@@ -540,8 +603,10 @@ static void mask_packets(ooa_dts_config cfg) {
         for (unsigned c = 0; c < 2; ++c) {
             ooa_signal_view signal = INIT(ooa_signal_view);
             CHECK(api.frame_signal(frame, c, &signal) == OOA_OK && signal.samples && signal.sample_count == samples);
+            const unsigned source = hinted ? 1 - c : c;
+            if (hinted) CHECK(ace.coded_roles[source] == ace.declared[c].role);
             for (unsigned n = 0; n < samples; ++n)
-                CHECK(signal.samples[n * signal.sample_stride] == reference[2 * n + c]);
+                CHECK(signal.samples[n * signal.sample_stride] == reference[2 * n + source]);
         }
         api.frame_release(frame);
         api.dts_destroy(reader);
@@ -626,7 +691,7 @@ int main(int argc, char** argv) {
     reference = malloc(size);
     CHECK(reference);
     read_file(argv[2], reference, size);
-    packets(cfg);
+    packets(cfg, NULL);
     split_stream(cfg);
     if (channels == 6) packet_errors(cfg);
 #if OOA_ABI_MINOR >= 81
@@ -658,8 +723,24 @@ int main(int argc, char** argv) {
         }
     }
     if (cfg.ace.source_count) {
-        packets(cfg);
+        packets(cfg, NULL);
         split_stream(cfg);
+#if OOA_ABI_MINOR >= 95
+        if (api.abi_minor >= 95) {
+            if (split_pair && channels == 2) hinted_packets(cfg, 1, 3);
+            if (split_pair && channels == 6) {
+                /* Rs in a mono slot forces the sole stereo stream to FL/FR.
+                   C and Ls can trade places until the second hint arrives. */
+                hinted_packets(cfg, 0x02, 0x33);
+                hinted_packets(cfg, 0x06, 0x3f);
+            }
+            if (!split_pair && channels == 6) hinted_packets(cfg, 0x20, 0x3f);
+            if (channels == 8) hinted_packets(cfg, 0x08, 0x0f);
+            /* BC fixes the other singleton, Rs fixes its stereo partner. */
+            if (channels == 9) hinted_packets(cfg, 0x42, 0x67);
+            if (split_pair && channels == 10) hinted_packets(cfg, 0x26, 0x3f);
+        }
+#endif
     }
 #if OOA_ABI_MINOR >= 81
     if (api.abi_minor >= 81 && (channels == 1 || rem)) {

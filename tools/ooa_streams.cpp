@@ -1911,8 +1911,8 @@ std::vector<SpeakerRole> ace_source_order(std::string_view names) {
             else if (group.second != SpeakerRole::custom && name == role_name(group.second)) role = group.second;
             if (role != SpeakerRole::custom) break;
         }
-        if (role == SpeakerRole::custom || source.size() == 10)
-            throw std::runtime_error("expected coded speaker names from declared_speakers");
+        if ((role == SpeakerRole::custom && name != "_") || source.size() == 10)
+            throw std::runtime_error("expected coded speaker names from declared_speakers or _ for unknown slots");
         source.push_back(role);
         if (end == names.npos) return source;
         names.remove_prefix(end + 1);
@@ -1954,12 +1954,15 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
     }
 }
 
-void inspect_ace(Input& input) try {
+void inspect_ace(Input& input, std::optional<std::string_view> source) try {
+    const auto roles = source ? ace_source_order(*source) : std::vector<SpeakerRole>{};
     DtsUhdProbe probe;
     dts::ace::Format previous;
     std::cout << std::setprecision(17);
     while (input.next()) {
-        const auto [frame, packet] = input.parse_ace(probe, previous);
+        const auto [frame, packet] = input.parse_ace(probe, previous, roles);
+        dts::ace::ChannelOrder order;
+        if (frame.sync_frame) order = dts::ace::channel_order(packet, roles);
         std::cout << R"({"offset":)" << input.offset;
         if (const auto* sample = input.uhd_sample()) std::cout << R"(,"source_byte":)" << sample->offset;
         std::cout << R"(,"bytes":)" << frame.frame_bytes
@@ -1979,7 +1982,7 @@ void inspect_ace(Input& input) try {
         if (previous.rem)
             std::cout << R"(,"rem_matrix_count":)" << previous.rem->matrices.size()
                       << R"(,"smoothing_code":)" << previous.smoothing_code;
-        if (frame.sync_frame) print_ace_layout(std::cout, previous, packet.layout, dts::ace::channel_order(packet));
+        if (frame.sync_frame) print_ace_layout(std::cout, previous, packet.layout, order);
         std::cout << "}\n";
         input.advance(frame.frame_bytes);
     }
@@ -2004,7 +2007,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
         if (warmed < preroll.value_or(0)) { ++warmed; return; }
         interleaved.resize(1024 * block.size());
         for (std::size_t c = 0; c < block.size(); ++c) {
-            const auto& plane = block[source ? order.source_for_output[c] : c];
+            const auto& plane = block[order.source_for_output.empty() ? c : order.source_for_output[c]];
             for (std::size_t i = 0; i < 1024; ++i)
                 interleaved[i * block.size() + c] = plane[i];
         }
@@ -2241,7 +2244,7 @@ constexpr const char* usage =
     "ooa_streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
     "    [--dts-new-points strict|object-defaults|point-start] [--dts-bed-order strict|mask]\n"
 #ifdef OOA_HAVE_DTS_ACE
-    "ooa_streams inspect dts-ace INPUT\n"
+    "ooa_streams inspect dts-ace INPUT [--ace-source-order NAME,NAME,...]\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
     "ooa_streams pack ac3|eac3|dts|dts-hd|dts-hd-2ch|truehd INPUT NEW.iec [--chunk-frames N]\n"
@@ -2292,7 +2295,8 @@ constexpr const char* usage =
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
     "Use --ace-partition joint (default), component or centered (experimental) for vector splits.\n"
-    "Supply --ace-source-order NAME,NAME,... with known coded roles to export in declared order.\n"
+    "Use --ace-source-order NAME,NAME,... with inspect or decode. Use _ for unknown slots.\n"
+    "Complete bindings export in declared order. Partial bindings keep coded order.\n"
 #endif
 #ifdef OOA_HAVE_CODED_TRACK
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
@@ -2508,7 +2512,7 @@ int main(int argc, char** argv) {
             return 2;
         }
 #ifdef OOA_HAVE_DTS_ACE
-        if (decoding && ace && !ace_source && std::string_view(argv[i]) == "--ace-source-order") {
+        if ((decoding || inspecting) && ace && !ace_source && std::string_view(argv[i]) == "--ace-source-order") {
             ace_source = argv[i + 1];
             continue;
         }
@@ -2630,7 +2634,7 @@ int main(int argc, char** argv) {
         } else if (inspecting) {
             Input input(argv[3], format, stream);
 #ifdef OOA_HAVE_DTS_ACE
-            if (ace) inspect_ace(input);
+            if (ace) inspect_ace(input, ace_source);
             else
 #endif
             if (earcon) earcons(input, nullptr, std::cout);
