@@ -501,6 +501,38 @@ def check_lts_flag(tool):
             raise AssertionError('LTS change did not select filter zero')
 
 
+
+def check_lts_sync_history(tool):
+    # A one-frame tone, then coding-off frames whose PCM is the LTS
+    # prediction alone. Lag 200 with filter 24 starts in a predicted frame
+    # and repeats with the reuse flag. AU 3 is a sync frame with absolute
+    # lag 150 and filter 16, also repeated. Tables 9-38 and 9-122 run the
+    # synthesis on the previous frame without a sync condition, so the
+    # sync frame predicts from the samples before it.
+    def silent(lts, sync=False):
+        return frame(pack('01' + lts), False, sync=sync)
+
+    head = frame(spectral(False, False), False) + silent('1' + '0011001001' + '11011')
+    head += silent('1000011')
+    data = head + silent('1' + '0010010111' + '10011', sync=True) + silent('1000011')
+    data += b''.join(silent('0') for _ in range(3))
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / 'trace.jsonl'
+        info, pcm = decode(tool, data, trace=path)
+        rows = list(map(json.loads, path.read_bytes().splitlines()))
+    if ([(r['sync'], r['lts_lag'], r['lts_filter'], r['lts_flag']) for r in rows] !=
+            [(True, 0, None, None), (False, 200, 24, None), (False, 200, 24, 1), (True, 150, 16, None),
+             (False, 150, 16, 1)] + [(False, 0, None, None)] * 3
+            or [r['lts_marks'] for r in rows[1:4]] != [[2, 18], [2, 9], [2, 18]]
+            or info['frames'] != 8 * N):
+        raise AssertionError(rows)
+    _, cut = decode(tool, data[len(head):])
+    _, warm = decode(tool, data, preroll=3)
+    if (warm != pcm[3*N:] or any(cut) or not all(any(pcm[k*N:(k+1)*N]) for k in range(3, 6))
+            or cut[3*N:] != pcm[6*N:]):
+        raise AssertionError('LTS history across the sync frame')
+
+
 def refinement_header():
     # Equal primary residuals (+3,+3) and a 14-bit first band. The per-bin
     # estimate (-4 + 12) / 16 rounds to one bit per side. Unequal indices
@@ -1278,6 +1310,7 @@ if __name__ == '__main__':
     check_ambiguous_layouts(args.tool)
     check_prediction(args.tool)
     check_lts_flag(args.tool)
+    check_lts_sync_history(args.tool)
     check_refinement(args.tool)
     check_partition(args.tool)
     check_empty_partition(args.tool)
