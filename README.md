@@ -4,13 +4,27 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（`libooa`）把音频码流解码为带时间戳的场景帧。应用可以读取每路 PCM、声道或对象身份、位置和增益，也可以把场景渲染到扬声器或耳机。
 
-**0.2.0 开发预览 · C++20 · 核心 C ABI 1.100 · 传输 C ABI 1.8**
+**0.2.0 开发预览 · C++20 · 核心 C ABI 1.100 · 文件 C ABI 1.1 · 传输 C ABI 1.8**
 
 [支持矩阵](docs/SUPPORT.md) · [SDK 构建](docs/SDK_BUILD.md) · [C 接口](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [示例](examples/README.md)
 
 ## 快速开始
 
-默认构建提供 TrueHD 裸流读取、DTS-UHD XLL 解码、场景模型和码流工具。在仓库根目录运行以下命令。需要 CMake 3.20+ 和 C++20 编译器，测试另需 Python 3.9+。
+[SDK 发行构建](docs/SDK_BUILD.md)和 [Homebrew、APT 配方](docs/DISTRIBUTION.md)默认采用 **Full**，包含空间渲染和文件接口。使用原版 FFmpeg 9.0.2 的公开接口，依赖由构建工具统一准备。预览配方可在本地验证。
+
+在 macOS 或 Linux 上，按[构建说明](docs/SDK_BUILD.md)安装工具链后，可以从源码构建 Full。第一步下载并校验固定版本的依赖，后续构建可离线进行。
+
+```sh
+bash packaging/fetch_materials.sh ../ooa-materials
+python3 tools/build_sdk.py build --materials ../ooa-materials --cache ../ooa-cache \
+    --build ../ooa-build --install ../ooa-install
+export PATH="$PWD/../ooa-install/full-release/bin:$PATH"
+ooa capabilities
+```
+
+### 轻量开发构建
+
+直接运行 CMake 会构建 Core，提供 TrueHD 裸流读取、DTS-UHD XLL 解码、场景模型和码流工具。需要 CMake 3.20+ 和 C++20 编译器，测试另需 Python 3.9+。
 
 ```sh
 cmake -S . -B ../ooa-build -DCMAKE_BUILD_TYPE=Release
@@ -37,10 +51,10 @@ cmake --build ../ooa-examples --config Release --target ooa_c_capabilities
 
 | 配置 | 主要用途 |
 | --- | --- |
+| `full`（默认发行） | 在 `read` 基础上增加空间渲染、双耳输出和 IAMF/OAR |
 | `core` | 读取 TrueHD 和 DTS-UHD XLL，通过 C 接口访问场景帧 |
 | `adm-read` | 读取 ADM/BW64 文件和 S-ADM 帧 |
 | `read` | 在文件解码和容器解复用后获取源信号与元数据，支持 JOC、DTS、MPEG-H FD 和 ADM |
-| `full` | 在 `read` 基础上增加空间渲染、双耳输出和 IAMF/OAR |
 
 ### 渲染一段 5.1 音频
 

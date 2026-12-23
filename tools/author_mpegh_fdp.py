@@ -9,11 +9,10 @@ the s1/s2 taps of a local libmpegh ia_core_coder_rom.c. Neither file is
 copied into the output, which holds only authored spectra and payloads.
 """
 import argparse
-from bisect import bisect_left
-from hashlib import sha256
 from pathlib import Path
-import re
 import sys
+
+from extract_mpegh_aac import Tables
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
@@ -21,33 +20,6 @@ sys.path.insert(0, str(ROOT / 'tests'))
 from fixtures.mpegh_fd import N, align  # noqa: E402
 from fixtures.mpegh_fdp import (BAND_20, BAND_21, LINES, Channel, Frame,  # noqa: E402
                                 spacing, taps)
-
-AACTAB_SHA256 = 'dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce'
-
-
-class Tables:
-    def __init__(self, path):
-        source = Path(path).read_bytes()
-        if sha256(source).hexdigest() != AACTAB_SHA256:
-            raise SystemExit('expected unmodified FFmpeg 9.0.2 libavcodec/aactab.c')
-        text = re.sub(r'/\*.*?\*/', '', source.decode(), flags=re.S)
-
-        def table(name):
-            body = text.split(name + '[', 1)[1].split('=', 1)[1].split(';', 1)[0]
-            return [int(x, 0) for x in re.findall(r'0x[0-9a-fA-F]+|[0-9]+', body)]
-
-        self.long = table('swb_offset_1024_48')
-        self.short = table('swb_offset_128_48')
-        codes, widths = table('ff_aac_scalefactor_code'), table('ff_aac_scalefactor_bits')
-        self.delta = {i - 60: f'{c:0{w}b}' for i, (c, w) in enumerate(zip(codes, widths))}
-        self.keys, self.fallback = table('ff_aac_ac_hash_m'), table('ff_aac_ac_lookup_m')
-        self.msb, self.lsb = table('ff_aac_ac_msb_cdfs'), table('ff_aac_ac_lsb_cdfs')
-
-    def model(self, context):
-        index = bisect_left(self.keys, context << 8)
-        key = self.keys[index]
-        row = key & 255 if key >> 8 == context else self.fallback[index]
-        return self.msb[17 * row:17 * (row + 1)]
 
 
 class Arithmetic:
@@ -139,7 +111,7 @@ class Writer:
         self.context = [None, None]  # (length, last window context) per channel.
 
     def bands(self, channel, shape):
-        offsets = self.tables.short if shape == 'short' else self.tables.long
+        offsets = self.tables.short_offsets if shape == 'short' else self.tables.long_offsets
         return offsets, offsets.index(channel.top)
 
     def scales(self, channel, offsets, count, width):
@@ -178,7 +150,7 @@ class Writer:
             out += '0' if channel.fdp is None else '1' + f'{channel.fdp:08b}'
         out += '00' if frame.independent else '0'  # alias symmetry
         for band in range(1, count):
-            out += self.tables.delta[scales[band] - scales[band - 1]]
+            out += self.tables.scale_code[scales[band] - scales[band - 1]]
         out += tns_bits
         if not frame.independent:
             out += str(int(reset))
@@ -247,7 +219,7 @@ class Writer:
         if not frame.independent:
             out += '0'  # frequency differential
         pairs = (count + 1) // 2
-        return out + self.tables.delta[-q] + self.tables.delta[0] * (pairs - 1)
+        return out + self.tables.scale_code[-q] + self.tables.scale_code[0] * (pairs - 1)
 
 
 def tns_field(code):
@@ -436,11 +408,15 @@ from .mpegh_fdp import Channel, Frame, uniform
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('aactab', help='FFmpeg 9.0.2 libavcodec/aactab.c')
+    parser.add_argument('aactab', help='FFmpeg 9.0.2 release archive or libavcodec/aactab.c')
     parser.add_argument('rom', help='libmpegh f7ff0ac decoder/ia_core_coder_rom.c')
     parser.add_argument('--output', type=Path, default=ROOT / 'tests/fixtures/mpegh_fdp_vectors.py')
     args = parser.parse_args()
-    emit(args.output, args.rom, Tables(args.aactab))
+    try:
+        tables = Tables(args.aactab)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+    emit(args.output, args.rom, tables)
 
 
 if __name__ == '__main__':

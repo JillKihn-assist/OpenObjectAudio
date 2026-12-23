@@ -13,6 +13,21 @@ import tarfile
 import tempfile
 
 
+def check_source(archive: Path, tree: Path):
+    """Compare the actual build inputs with every file of the pinned release."""
+    paths = {path for path in tree.rglob("*") if path.is_file()}
+    with tarfile.open(archive, "r|xz") as source:
+        for member in source:
+            if not member.isfile():
+                continue
+            path = tree.joinpath(*Path(member.name).parts[1:])
+            if path.read_bytes() != source.extractfile(member).read():
+                raise ValueError(f"modified upstream source: {path}")
+            paths.remove(path)
+    if paths:
+        raise ValueError(f"unexpected source files: {paths}")
+
+
 def check(prefix: Path, archive: Path, work: Path):
     package = Path(__file__).resolve().parents[1] / "tools" / "package_ffmpeg_source.py"
     cmd = [sys.executable, "-B", package, "--archive", archive, "--prefix"]
@@ -22,13 +37,13 @@ def check(prefix: Path, archive: Path, work: Path):
     if not filecmp.cmp(first, second, shallow=False):
         raise ValueError("repeated source kits differ")
 
-    # Change a copied patch while retaining the receipt and the built libraries.
+    # Change generated data while retaining the receipt and the built libraries.
     changed = work / "changed"
-    shutil.copytree(prefix / "ooa-inputs", changed / "ooa-inputs")
+    shutil.copytree(prefix / "share/ooa", changed / "share/ooa")
     (changed / "lib").symlink_to(prefix / "lib", target_is_directory=True)
     for name in ("COPYING.LGPLv2.1", "ooa-backend.json"):
         shutil.copyfile(prefix / name, changed / name)
-    (changed / "ooa-inputs/macos-exports.patch").write_bytes(b"")
+    (changed / "share/ooa/ooa_mpegh_aac.hpp").write_bytes(b"")
     rejected = work / "rejected.tar"
     result = subprocess.run([*cmd, changed, "--output", rejected], capture_output=True)
     if not result.returncode or rejected.exists():
@@ -44,12 +59,13 @@ def check(prefix: Path, archive: Path, work: Path):
     subprocess.run([sys.executable, "-B", "tools/build_ffmpeg_backend.py", "--macos-shared", *options,
                     "--archive", source["release"] + ".tar.xz", "--output", "rebuilt"], cwd=tree, check=True)
     rebuilt = json.loads((tree / "rebuilt/ooa-backend.json").read_bytes())
+    check_source(archive, tree / "rebuilt/build/src")
     # Linked bytes may change with the SDK or toolchain. Compare ABI names,
     # configure options and every source input in both directions.
     for receipt in (source, rebuilt):
         for name in receipt["install_names"]:
             del receipt["sha256"][name]
-    for field in ("archive_sha256", "configure", "FFMPEG_LICENSE", "install_names", "sha256"):
+    for field in ("archive_sha256", "source_patches", "configure", "FFMPEG_LICENSE", "install_names", "sha256"):
         if source[field] != rebuilt[field]:
             raise ValueError(f"rebuilt backend differs: {field}")
 

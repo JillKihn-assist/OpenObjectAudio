@@ -221,7 +221,9 @@ libiamf 以固定的 libopus 解码 Opus 子流（IAMF 3.13.1 节）：每个子
 - seek：在流开头、预滚动刚好不到开头的第一帧、三个伪随机位置与最后一个样本处 seek，输出逐样本等于新建的 libopus 解码器从同一帧送入同一批包、丢弃同样样本的结果，长度与末尾裁剪不变。与从头解码比较：预滚动到达开头时相同；CELT 的预滚动至少把目标之后 200 ms 的误差能量减半，且这一段通过 Opus 一致性测试的 `opus_compare` 判据（质量不低于 0）；SILK 与 hybrid 只报告这一差别。
 - MP4：同一码流写成普通与分片 MP4，`roll` 组写在 `stbl`、各 `traf` 或版本 2 默认项中，或像 libiamf 的一致性素材那样只写组描述（推定归属），读出的距离都等于编码配置的 `audio_roll_distance`、全部样本归属；解码结果与原始序列相同，按读出的距离预滚动后在开头附近、中间与最后一个样本处 seek，起始帧与原始序列的 seek 相同，输出逐样本相同。
 
-`ooa.iamf_opus_reference` 以 FFmpeg 自己的 Opus 解码器（固定的 FFmpeg 9.0.2，不经 libopus）作为独立参考，解码同一批包：从头解码与上述 seek（同样的预滚动起点、裁剪与丢弃）各段都要通过 `opus_compare` 判据，即 RFC 6716 第 6 节判断解码器输出与参考解码器输出一致的规则（[移植](../../tests/fixtures/opus_compare.hpp)自 libopus 1.5.2 的 `opus_compare.c`，以 FFmpeg 的输出为参考），并且对齐：在 ±48 个样本内找出参考与输出最吻合的偏移，CELT 必须是 0 且该处信噪比不低于 80 dB；SILK 与 hybrid 的输出经过 RFC 6716 留给实现的重采样器（libopus 自带，FFmpeg 用 libswresample），两个解码器相差几个样本与一段滤波响应，因此最佳偏移在 ±3 个样本内、该处信噪比不低于 20 dB 即可。
+[`ooa.iamf_opus_reference`](../../tests/iamf_opus_reference_tests.cpp) 使用[原版 FFmpeg 9.0.2 的测试前缀](../../third_party/ffmpeg/README.md#参考编解码器)，以 FFmpeg 自带的 Opus 解码器独立解码同一批包。测试按 IAMF OpusSpecific 请求两个输出平面，保证 HYBRID 的两路 CELT 延迟缓冲区均有存储。对单声道编码包，逐帧核对两路样本逐位相同后取一路。
+
+从头解码与上述 seek 使用相同的预卷起点和裁剪范围。每段至少 480 个样本的输出须通过 RFC 6716 第 6 节的 `opus_compare` 判据（[移植](../../tests/fixtures/opus_compare.hpp)自 libopus 1.5.2，以 FFmpeg 输出为参考）。在 ±48 个样本内搜索最佳偏移。CELT 要求零偏移且信噪比至少 80 dB。SILK 和 hybrid 使用各自的重采样器，libopus 内置实现，FFmpeg 使用 libswresample。两者允许 ±3 个样本的偏移，在最佳位置要求信噪比至少 20 dB。
 
 ## FLAC
 
@@ -233,7 +235,7 @@ libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的
 
 ## AAC
 
-libiamf 解 AAC-LC 子流（IAMF 3.13.2 节）所用的是 SDK 链接的 FFmpeg 9.0.2 中 FFmpeg 自己的 AAC 解码器：固定补丁 [`aac-ffmpeg.patch`](../../third_party/iamf/aac-ffmpeg.patch) 把 libiamf 依赖 fdk-aac 的 AAC 封装改为调用 libavcodec，[libiamf 配方](../../third_party/iamf/README.md)在给出 FFmpeg 前缀时以 `CONFIG_AAC_CODEC` 编译它，收据的编码列表加入 `mp4a` 并记录该前缀，库在 libiamf 之后链接同一份 libavcodec 与 libavutil。每个子流一个解码器：耦合子流按立体声、其余按单声道（把 AudioSpecificConfig 的声道配置改为 1）解码，样本直接以浮点交付（上游把 fdk-aac 的 16 位输出再换成浮点）。每个音频帧必须恰好解出一帧，且样本数为 1024、声道数与采样率符合配置；SBR、PS 等会改变帧长或声道的输出、解码失败或多出的帧都使该单元不交付，读取器以 `element` 阶段的无效数据报告该单元。
+libiamf 使用 SDK 共用的原版 FFmpeg 9.0.2 解码 AAC-LC 子流（IAMF 3.13.2 节）。libiamf 的固定补丁 [`aac-ffmpeg.patch`](../../third_party/iamf/aac-ffmpeg.patch) 把 libiamf 依赖 fdk-aac 的 AAC 封装改为调用 libavcodec，[libiamf 配方](../../third_party/iamf/README.md)在给出 FFmpeg 前缀时以 `CONFIG_AAC_CODEC` 编译它，收据的编码列表加入 `mp4a` 并记录该前缀，库在 libiamf 之后链接同一份 libavcodec 与 libavutil。每个子流使用独立解码器。耦合子流按立体声解码，其他子流的 AudioSpecificConfig 声道配置设为 1，按单声道解码。样本直接以浮点交付。每个音频帧必须恰好解出一帧，且样本数为 1024、声道数与采样率符合配置。SBR、PS 等会改变帧长或声道的输出、解码失败或多出的帧都使该单元不交付，读取器以 `element` 阶段的无效数据报告该单元。
 
 编码配置按 3.13.2 与 3.5 节核对：`decoder_config` 是 objectTypeIndication 0x40、streamType 5、upstream 0 的 DecoderConfigDescriptor，其中 DecoderSpecificInfo 的 AudioSpecificConfig 为 audioObjectType 2、samplingFrequencyIndex 不大于 12、声道配置 2，GASpecificConfig 的 frameLengthFlag、dependsOnCoreCoder 与 extensionFlag 都为 0，描述符的长度不越出各自的范围；`num_samples_per_frame` 为 1024，`audio_roll_distance` 为 −1。显式 SBR 扩展超出 AAC-LC 范围。目录按有效的解码器配置报告采样率；帧长或预滚动距离不符时仍保留该值。对上述不支持的配置，选择用到它的 presentation 时以 `codec` 阶段的 `unsupported` 拒绝并写明原因。
 

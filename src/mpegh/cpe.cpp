@@ -4,6 +4,7 @@
 #include "hoa.hpp"
 
 #include <kiss_fft.h>
+#include <ooa_mpegh_aac.hpp>
 #ifdef OOA_HAVE_MPEGH_FDP
 #include <ooa_mpegh_fdp.hpp>
 #endif
@@ -20,16 +21,6 @@
 
 extern "C" {
 #include <libavutil/mathematics.h>
-
-// Read-only tables in the pinned FFmpeg 9.0.2 static libavcodec (aactab.c).
-extern const std::uint16_t* const ff_swb_offset_1024[];
-extern const std::uint16_t* const ff_swb_offset_128[];
-extern const std::uint32_t ff_aac_scalefactor_code[121];
-extern const std::uint8_t ff_aac_scalefactor_bits[121];
-extern const std::uint32_t ff_aac_ac_hash_m[742];
-extern const std::uint8_t ff_aac_ac_lookup_m[742];
-extern const std::uint16_t ff_aac_ac_msb_cdfs[64][17];
-extern const std::uint16_t ff_aac_ac_lsb_cdfs[3][4];
 }
 
 namespace ooa::mpegh {
@@ -38,7 +29,8 @@ using namespace std::string_view_literals;
 constexpr unsigned n = 1024;
 constexpr unsigned short_n = n / 8;
 constexpr unsigned flank = (n - short_n) / 2;
-constexpr unsigned long_bands = 49, short_bands = 14;
+constexpr unsigned long_bands = std::size(aac::long_offsets) - 1;
+constexpr unsigned short_bands = std::size(aac::short_offsets) - 1;
 constexpr unsigned max_group_bands = std::max(long_bands, 8 * short_bands);
 using Spectrum = std::array<double, n>;
 using Context = std::array<std::uint8_t, n / 2>;
@@ -113,14 +105,14 @@ unsigned read(BitReader& bits, unsigned width) {
 int scale_delta(BitReader& bits) {
     // The complete prefix code has one fewer branch than leaves. Number
     // its branches first, followed by the leaves in symbol order.
-    constexpr unsigned first_leaf = std::size(ff_aac_scalefactor_code) - 1;
-    static const auto tree = [] {
+    constexpr unsigned first_leaf = std::size(aac::scalefactor_code) - 1;
+    static constexpr auto tree = [] {
         std::array<std::array<unsigned, 2>, first_leaf> nodes{};
         unsigned branches = 1;
-        for (unsigned i = 0; i < std::size(ff_aac_scalefactor_code); ++i) {
+        for (unsigned i = 0; i < std::size(aac::scalefactor_code); ++i) {
             unsigned node = 0;
-            for (unsigned k = ff_aac_scalefactor_bits[i]; k > 0; --k) {
-                auto& link = nodes[node][(ff_aac_scalefactor_code[i] >> (k - 1)) & 1];
+            for (unsigned k = aac::scalefactor_bits[i]; k > 0; --k) {
+                auto& link = nodes[node][(aac::scalefactor_code[i] >> (k - 1)) & 1];
                 if (k == 1) link = first_leaf + i;
                 else if (!link) link = branches++;
                 node = link;
@@ -136,10 +128,10 @@ int scale_delta(BitReader& bits) {
 const auto& model(unsigned context) {
     // Packed keys carry the exact match in the low byte. The final
     // 0xffffff sentinel bounds every context, including escape levels.
-    const auto keys = std::span(ff_aac_ac_hash_m);
+    const auto keys = std::span(aac::keys);
     const auto entry = std::lower_bound(keys.begin(), keys.end(), context << 8);
-    const auto row = (*entry >> 8) == context ? *entry & 255 : ff_aac_ac_lookup_m[entry - keys.begin()];
-    return ff_aac_ac_msb_cdfs[row];
+    const auto row = (*entry >> 8) == context ? *entry & 255 : aac::fallback[entry - keys.begin()];
+    return aac::msb[row];
 }
 
 // ISO/IEC 23003-3 §7.4. The code register sees 14 bits beyond the
@@ -202,7 +194,7 @@ void magnitudes(BitReader& bits, std::span<double> bins, std::span<const std::ui
         if (level && !msb) break; // ARITH_STOP
         unsigned a = msb & 3, b = msb >> 2;
         for (unsigned k = 0; k < level; ++k) {
-            const auto tail = arithmetic.symbol(ff_aac_ac_lsb_cdfs[!a ? 1 : !b ? 0 : 2]);
+            const auto tail = arithmetic.symbol(aac::lsb[!a ? 1 : !b ? 0 : 2]);
             a = 2 * a + (tail & 1);
             b = 2 * b + (tail >> 1);
         }
@@ -433,7 +425,7 @@ Windows read_windows(BitReader& bits) {
     const auto code = static_cast<Sequence>(read(bits, 2));
     const bool kbd = read(bits, 1);
     const bool shorts = code == Sequence::eight_short;
-    Windows windows{shorts ? short_n : n, shorts ? ff_swb_offset_128[3] : ff_swb_offset_1024[3],
+    Windows windows{shorts ? short_n : n, shorts ? aac::short_offsets : aac::long_offsets,
                     code, kbd, read_bands(bits, shorts)};
     if (shorts) {
         for (unsigned w = 1; w < 8; ++w) {

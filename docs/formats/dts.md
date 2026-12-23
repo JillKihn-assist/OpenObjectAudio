@@ -4,7 +4,7 @@
 
 ## 使用
 
-在仓库根目录运行。裸流解析、打包和[独立 XLL 主床解码](#原生-xll-主声道床)使用 CMake 和 C++20 编译器。通用声道解码使用[既有 FFmpeg 9.0.2 配方](../../third_party/ffmpeg/README.md)生成的同一个前缀。
+在仓库根目录运行。裸流解析、打包和[独立 XLL 主床解码](#原生-xll-主声道床)使用 CMake 和 C++20 编译器。通用声道解码使用[原版 FFmpeg 9.0.2 配方](../../third_party/ffmpeg/README.md)生成的同一个前缀。
 
 ```sh
 python3 tools/build_ffmpeg_backend.py --archive /path/to/ffmpeg-9.0.2.tar.xz --output /tmp/ooa-ffmpeg
@@ -18,7 +18,7 @@ build/ooa pack dts-hd input.dts output.iec
 
 工具与运行库可通过单独的安装组件一起迁移。先完成默认构建，再运行 `cmake --install build --config Release --component stream-tools --prefix /path/to/tools`。头文件及 CMake 导入目标通过 [transport 组件](../TRANSPORT_API.md#安装与链接)安装。两个组件均独立于默认 SDK 安装。
 
-省略 `OOA_FFMPEG_PREFIX` 或使用尚未启用 `dca` 的旧前缀时，工具提供 `inspect`、`pack` 和 `decode dts-xll`。以 `--help` 查看当前构建可用的命令。
+省略 `OOA_FFMPEG_PREFIX` 时，工具仍提供 `inspect`、`pack` 和 `decode dts-xll`。旧版私有补丁前缀需用当前配方重新构建。以 `--help` 查看当前构建可用的命令。
 
 - `inspect dts` 每个 AU 输出一行 JSON。偏移与长度以原文件字节计，`core_bytes` 包含物理打包开销。资产的采样率与位深是声明的上限。XLL 尾部长度包含对齐填充，`xll_tail_word` 为对齐后的首个大端 32 位字。完整直连帧的 `xll_speaker_mask` 报告 XLL 各声道集的显式位置并集。多频带帧的 `xll_bands` 和 `xll_band_rate` 分别给出每组频带数和单带采样率。
 - `decode dts` 解码当前可验证的声道呈现。`decode dts-bed` 显式选择兼容声道，跳过高度展开。每种模式均写出小端 float32 交织 PCM，满幅为 1。按输出 JSON 的 `speakers` 数组解释通道顺序。带侧环绕和后环绕的 7.1 顺序为 FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr，7.1.4 追加 TFL、TFR、TBL、TBR。
@@ -260,7 +260,7 @@ ooa render film.mkv --stream 1 --dts-native-express --presentation 1 --target 2.
 
 同一 AU 内各节目的持续时间相同，采样率和帧长可以不同。`sample_rate` 表示所选节目的 PCM 采样率，显式选节目时另以 `container_sample_rate` 记录容器声明。裸流省略 `--stream`。`--ranges` 的起点和长度按所选节目的编辑后样本计，双耳目标要求所选节目为 48 kHz。
 
-- Matroska 轨道采样率须匹配其中一项资产。每个 Block 的 `DiscardPadding` 按所选节目的采样率换算一次。轨道级 `CodecDelay` 从原始纳秒值直接换算到所选节目的 PCM 时钟。例如 48 kHz 轨中的 96 kHz 节目，31,250 ns 对应 3 个样本。
+- Matroska 轨道采样率须匹配其中一项资产。[Matroska 时间处理](../HOST_API.md#matroska-时间处理)按所选节目的采样率换算 `DiscardPadding`，每个 Block 应用一次。轨道级 `CodecDelay` 从原始纳秒值直接换算到所选节目的 PCM 时钟。例如 48 kHz 轨中的 96 kHz 节目，31,250 ns 对应 3 个样本。
 - 普通和分片 MP4 的多资产轨按 [TS 102 114 附录 E](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=283) 使用 `dtsh`，`ddts` 设置 `MultiAssetFlag`。读取器按首项资产核对采样率，按所选节目的帧时长核对持续时间，再将编辑区间换算到所选时钟。
 
 每项资产的 `lbr.header` 标识初始化、仅同步或延续帧。`init` 带有版本、采样率、扬声器掩码、带宽、原始及缩减后码率、立体声与多声道下混标志。`samples` 是按 LBR 初始化参数推算的每声道样本数。若同时有 ExSS 静态时钟，`duration_matches_exss` 将这个时长与 `exss_ticks / exss_clock_hz` 比较。冲突时仍能查看声明，解码器会拒绝该节目。同步与延续帧只报告当帧携带的数据。`ecs_bytes` 是嵌入声道集的载荷字节数，零表示缺省。块长度或校验和异常时以 `chunk_error` 记录原因。结构检查独立于解码表，`multichannel_downmix=true` 仅表明码流声明了多声道下混。

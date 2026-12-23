@@ -1,389 +1,507 @@
-#include "fixtures/ffmpeg/dependent_frame.hpp"
-
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavcodec/ooa_eac3.h>
-}
+// SPDX-License-Identifier: Apache-2.0
+#include "fixtures/ffmpeg/decoder_test.hpp"
+#include "fixtures/ffmpeg/eac3_audio_frames.hpp"
+#include "eac3_regions.hpp"
+#include "eac3_region_tests.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
-#include <cstring>
-#include <stdexcept>
-#include <vector>
 
 namespace {
 
-void require(bool ok, const char* detail) {
-    if (!ok) throw std::runtime_error(detail);
+using namespace eac3_test;
+using namespace ooa::eac3;
+using eac3_fixture::Frame;
+using eac3_fixture::mono_frame;
+using eac3_fixture::update_crc;
+using eac3_fixture::write;
+using Kind = ooa::Eac3RegionKind;
+
+Bytes swap_words(Bytes bytes) {
+    for (std::size_t i = 0; i < bytes.size(); i += 2) std::swap(bytes[i], bytes[i + 1]);
+    return bytes;
 }
 
-struct Event {
-    int packet_offset, stream_type, substream, kind, block, offset, count, order;
-    std::vector<uint8_t> syncframe;
-};
-
-struct Events {
-    std::vector<Event> items;
-    int fail_at = -1;
-};
-
-int observe(void* opaque, const OOAEC3RegionV1* r) noexcept {
-    auto& events = *static_cast<Events*>(opaque);
-    try {
-        events.items.push_back({r->packet_byte_offset, r->stream_type, r->substream_id,
-                                r->kind, r->block_index, r->bit_offset, r->bit_count, r->byte_order,
-                                {r->syncframe, r->syncframe + r->syncframe_size}});
-    } catch (...) {
-        return 1;
-    }
-    return static_cast<int>(events.items.size()) == events.fail_at;
+Header header(const Bytes& bytes) {
+    Header result;
+    require(parse_header(bytes, result) && valid_crc(bytes), "valid syncframe BSI and CRC");
+    return result;
 }
 
-struct Decoder {
-    AVCodecContext* ctx = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_EAC3));
-    AVFrame* frame = av_frame_alloc();
-    AVPacket* pkt = av_packet_alloc();
-    std::vector<std::vector<float>> frames;
-
-    Decoder() {
-        require(ctx && frame && pkt, "allocate FFmpeg context");
-        ctx->err_recognition = AV_EF_CRCCHECK | AV_EF_EXPLODE;
-        require(avcodec_open2(ctx, ctx->codec, nullptr) == 0, "open E-AC-3 decoder");
+void check_regions(const Frame& frame) {
+    Regions regions;
+    require(parse_regions(frame.bytes, header(frame.bytes), regions) == ParseStatus::ok,
+            "read audio syntax and fields");
+    require(regions.audio_end == static_cast<unsigned>(frame.audio_end) &&
+            regions.count == frame.skips.size() + (frame.aux.count > 0), "exact end of audio and field count");
+    for (std::size_t i = 0; i < regions.count; ++i) {
+        const bool aux = i == frame.skips.size();
+        const auto& field = aux ? frame.aux : frame.skips[i];
+        const auto& region = regions.fields[i];
+        require(region.block_index == (aux ? -1 : static_cast<int>(i)) &&
+                region.bit_offset == static_cast<unsigned>(field.offset) &&
+                region.bit_count == static_cast<unsigned>(field.count), "coded user data bounds");
     }
-    Decoder(const Decoder&) = delete;
-    ~Decoder() { av_frame_free(&frame); av_packet_free(&pkt); avcodec_free_context(&ctx); }
+}
 
-    void set(Events* events) {
-        require(ooa_eac3_set_observer_v1(ctx, events ? observe : nullptr, events) == 0,
-                "install observer on open decoder");
-    }
-
-    int decode(const std::vector<uint8_t>& bytes) {
-        // AVPacket.data may point into its backing allocation.
-        constexpr int prefix = 5;
-        require(av_new_packet(pkt, static_cast<int>(bytes.size()) + prefix) == 0, "allocate packet");
-        pkt->data += prefix;
-        pkt->size -= prefix;
-        std::memcpy(pkt->data, bytes.data(), bytes.size());
-        int ret = avcodec_send_packet(ctx, pkt);
-        av_packet_unref(pkt);
-        if (ret < 0) return ret;
-        while ((ret = avcodec_receive_frame(ctx, frame)) == 0) {
-            require(frame->decode_error_flags == 0 && frame->format == AV_SAMPLE_FMT_FLTP, "clean float PCM");
-            auto& pcm = frames.emplace_back();
-            for (int ch = 0; ch < frame->ch_layout.nb_channels; ++ch) {
-                const auto* plane = reinterpret_cast<const float*>(frame->extended_data[ch]);
-                pcm.insert(pcm.end(), plane, plane + frame->nb_samples);
-            }
-            av_frame_unref(frame);
-        }
-        return ret == AVERROR(EAGAIN) ? 0 : ret;
-    }
-};
-
-void check_events(const Events& events, size_t start, const eac3_fixture::Frame& frame,
-                  int packet_offset = 0, int order = OOA_EAC3_BIG_ENDIAN, int type = 0, int substream = 0) {
-    auto check_field = [&](const eac3_fixture::Field& field, int kind, int block) {
-        const auto& event = events.items.at(start++);
-        require(event.syncframe == frame.bytes, "borrowed bytes normalized and copied");
-        require(event.packet_offset == packet_offset && event.stream_type == type && event.substream == substream &&
-                event.order == order && event.block == block && event.kind == kind, "region origin");
-        require(event.offset == field.offset && event.count == field.count, "field bit range");
-        unsigned value = 0;
-        for (int bit = field.offset; bit < field.offset + field.count; ++bit)
-            value = (value << 1) | ((event.syncframe[bit / 8] >> (7 - bit % 8)) & 1);
-        require(value == field.value, "encoded payload bits");
+void check_fields(const ooa::DecodedBaseFrame& decoded, std::size_t start, const Frame& frame,
+                  std::uint64_t source, bool swapped = false, Type type = Type::independent, unsigned id = 0) {
+    const auto& blobs = decoded.scene->data().blobs;
+    require(blobs.size() == decoded.regions.size(), "one owned payload per region");
+    const auto check = [&](const eac3_fixture::Field& field, Kind kind, int block) {
+        const auto& region = decoded.regions.at(start);
+        const auto& blob = blobs.at(start++);
+        require(region.kind == kind && region.stream_type == type && region.substream_id == id &&
+                region.block_index == block && blob.word_swapped == swapped &&
+                blob.source_byte_offset == source && blob.access_unit == decoded.access_unit, "region origin");
+        require(blob.source_bit_offset == static_cast<unsigned>(field.offset) &&
+                blob.bit_count == static_cast<unsigned>(field.count), "field bit range");
+        std::uint64_t value{};
+        ooa::BitReader bits(blob.bytes);
+        require(bits.read(field.count, value) && value == field.value, "encoded payload bits");
     };
-    for (size_t i = 0; i < frame.skips.size(); ++i)
-        check_field(frame.skips[i], OOA_EAC3_SKIP, static_cast<int>(i));
-    if (frame.aux.count) check_field(frame.aux, OOA_EAC3_AUX, -1);
+    for (std::size_t i = 0; i < frame.skips.size(); ++i)
+        check(frame.skips[i], Kind::skip, static_cast<int>(i));
+    if (frame.aux.count) check(frame.aux, Kind::auxiliary, -1);
 }
 
 void regions_and_pcm() {
-    Events events;
-    Decoder observed, original;
-    observed.set(&events);
-    const auto first = eac3_fixture::mono_frame(2, true, true);
-    const auto next = eac3_fixture::mono_frame(3, true, false);
-    std::vector<uint8_t> packet = first.bytes;
-    packet.insert(packet.end(), next.bytes.begin(), next.bytes.end());
-    require(observed.decode(packet) == 0 && original.decode(packet) == 0, "two independent frames");
-    require(observed.frames == original.frames && observed.frames.size() == 2 &&
-            observed.frames[0].size() == 512 && observed.frames[1].size() == 768, "identical PCM across hooks");
-    require(events.items.size() == 6, "two sets of three fields");
-    check_events(events, 0, first);
-    check_events(events, 3, next, static_cast<int>(first.bytes.size()));
+    const auto first = mono_frame(2, true, true);
+    const auto next = mono_frame(3, true, false);
+    const auto plain = mono_frame(1, false, false);
+    check_regions(first);
+    check_regions(next);
+    check_regions(plain);
 
-    const auto plain = eac3_fixture::mono_frame(1, false, false);
-    require(observed.decode(plain.bytes) == 0 && observed.frames.back().size() == 256 &&
-            events.items.size() == 6, "one-block frame without user data");
-    avcodec_flush_buffers(observed.ctx);
-    auto swapped = first.bytes;
-    for (size_t i = 0; i < swapped.size(); i += 2) std::swap(swapped[i], swapped[i + 1]);
-    require(observed.decode(swapped) == 0 && events.items.size() == 9, "registration survives flush");
-    check_events(events, 6, first, 0, OOA_EAC3_WORD_SWAPPED);
-    observed.set(nullptr);
-    require(observed.decode(next.bytes) == 0 && events.items.size() == 9, "detach observer");
-    check_events(events, 0, first);
+    // Use identical noise history to compare with the same blocks without fields.
+    Decoder observed({.cons_noisegen = false}), reference({.cons_noisegen = false});
+    constexpr std::uint64_t origin = 105;
+    Bytes prefixed(5, 0xa5);
+    const auto au = joined(joined(first.bytes, next.bytes), plain.bytes);
+    prefixed.insert(prefixed.end(), au.begin(), au.end());
+    const auto out = decode_au(observed, std::span(prefixed).subspan(5), 42, origin);
+    const auto control = joined(joined(mono_frame(2, false, false).bytes, mono_frame(3, false, false).bytes),
+                                plain.bytes);
+    const auto audio = decode_au(reference, control);
+    require(out.frames.size() == 3 && audio.frames.size() == 3, "two, three and one-block groups");
+    constexpr std::array<unsigned, 3> lengths{512, 768, 256};
+    for (std::size_t i = 0; i < lengths.size(); ++i) {
+        const auto& pcm = out.frames[i].scene->data().planes.at(0).samples;
+        require(pcm.size() == lengths[i] && pcm == audio.frames[i].scene->data().planes.at(0).samples,
+                "skip and auxiliary user bits preserve the coded audio");
+    }
+    require(out.frames[0].regions.size() == 3 && out.frames[1].regions.size() == 3 &&
+            out.frames[2].regions.empty(), "user data stays in its own frame");
+    check_fields(out.frames[0], 0, first, origin);
+    check_fields(out.frames[1], 0, next, origin + first.bytes.size());
+    observed.reset(1, 0);
+    const auto replay = decode_au(observed, swap_words(au));
+    check_fields(replay.frames.at(0), 0, first, 0, true);
+    require(replay.frames[0].scene->data().planes[0].samples == out.frames[0].scene->data().planes[0].samples,
+            "reset restores the original overlap and noise history");
+}
+
+void optional_bsi() {
+    auto frame = mono_frame(2, true, true);
+    const auto original = frame.bytes;
+    // TS 102 366 E.1.2.2. Replace the two absent metadata flags after compre.
+    int pos = 51;
+    const auto put = [&](int width, unsigned value) {
+        write(frame.bytes, pos, width, value);
+        pos += width;
+    };
+    put(1, 1);                  // mixmdate
+    put(7, 0x50);               // pgmscle, pgmscl
+    put(7, 0x48);               // extpgmscle, extpgmscl
+    put(2, 3);                  // mixdef
+    put(5, 1);                  // three bytes of mixing parameters
+    put(24, 0);
+    put(15, 0x4800);            // paninfoe, pan information
+    put(1, 1);                  // frmmixcfginfoe
+    put(6, 0x28);               // block 0 has a mix configuration
+    put(1, 0);                  // block 1 has none
+    put(1, 1);                  // infomdate
+    put(5, 1);                  // bsmod, copyrightb, origbs
+    put(9, 0x1a0);              // audprodie, audprodi
+    put(1, 0);                  // sourcefscod
+    const auto shift = pos - 53;
+    for (int bit = 53; bit < frame.audio_end; ++bit)
+        put(1, (original[bit / 8] >> (7 - bit % 8)) & 1);
+    for (auto& field : frame.skips) field.offset += shift;
+    frame.audio_end += shift;
+    update_crc(frame.bytes);
+    require(header(frame.bytes).bsi_end == static_cast<unsigned>(55 + shift), "optional BSI ends at audfrm");
+    check_regions(frame);
+    Decoder decoder;
+    const auto decoded = decode_au(decoder, access_unit(frame.bytes, 2));
+    check_fields(decoded.frames.at(0), 0, frame, 0);
 }
 
 void auxiliary_boundaries() {
-    const auto frame = eac3_fixture::mono_frame(1, false, false);
-    auto bytes = frame.bytes;
+    auto frame = mono_frame(1, false, false);
+    auto& bytes = frame.bytes;
     const int footer = static_cast<int>(bytes.size()) * 8 - 32;
-    eac3_fixture::write(bytes, footer + 14, 1, 1); // auxdatae present, auxdatal zero
-    eac3_fixture::update_crc(bytes);
-    Events events;
+    write(bytes, footer + 14, 1, 1); // auxdatae present, auxdatal zero
+    update_crc(bytes);
+    check_regions(frame);
     Decoder decoder;
-    decoder.set(&events);
-    require(decoder.decode(bytes) == 0 && events.items.empty(), "empty declared user data");
+    const auto empty = decode_au(decoder, access_unit(bytes, 1));
+    require(empty.frames.at(0).regions.empty(), "empty declared user data");
 
     const int available = footer - frame.audio_end;
-    eac3_fixture::write(bytes, footer, 14, available);
-    eac3_fixture::update_crc(bytes);
-    require(decoder.decode(bytes) == 0 && events.items.size() == 1, "full available aux field");
-    const auto& aux = events.items.front();
-    require(aux.kind == OOA_EAC3_AUX && aux.block == -1 && aux.count == available &&
-            aux.offset == frame.audio_end && aux.syncframe == bytes, "aux meets final audio boundary");
+    write(bytes, footer, 14, available);
+    update_crc(bytes);
+    frame.aux = {frame.audio_end, available, 0};
+    check_regions(frame);
+    const auto full = decode_au(decoder, access_unit(bytes, 1));
+    const auto& result = full.frames.at(0);
+    const auto& aux = result.scene->data().blobs.at(0);
+    require(result.regions.size() == 1 && result.regions[0].kind == Kind::auxiliary &&
+            result.regions[0].block_index == -1 && aux.bit_count == static_cast<unsigned>(available) &&
+            aux.source_bit_offset == static_cast<unsigned>(frame.audio_end) &&
+            aux.bytes == Bytes((available + 7) / 8), "auxiliary data meets final audio boundary");
 }
 
 void paired_substreams() {
-    const auto first = eac3_fixture::mono_frame(2, true, false);
-    const auto dep = eac3_fixture::mono_frame(2, true, true, true);
-    auto packet = first.bytes;
-    packet.insert(packet.end(), dep.bytes.begin(), dep.bytes.end());
-    Events events;
+    const auto first = mono_frame(2, true, false);
+    const auto dep = mono_frame(2, true, true, true);
+    check_regions(dep);
+    const auto group = joined(first.bytes, dep.bytes);
     Decoder decoder;
-    decoder.set(&events);
-    require(decoder.decode(packet) == 0 && decoder.frames.size() == 1, "paired synthetic substreams");
-    require(events.items.size() == 5, "all fields across both substreams");
-    check_events(events, 0, first);
-    check_events(events, 2, dep, static_cast<int>(first.bytes.size()), OOA_EAC3_BIG_ENDIAN, 1);
+    const auto decoded = decode_au(decoder, access_unit(group, 2));
+    require(decoded.frames.size() == 3, "paired two-block groups");
+    for (std::size_t i = 0; i < decoded.frames.size(); ++i) {
+        const auto& frame = decoded.frames[i];
+        require(frame.regions.size() == 5, "all fields across both substreams");
+        check_fields(frame, 0, first, i * group.size());
+        check_fields(frame, 2, dep, i * group.size() + first.bytes.size(), false, Type::dependent);
+    }
+}
+
+void dependent_block_starts() {
+    const auto base = mono_frame(3, false, false);
+    const auto plain = mono_frame(3, true, true, true);
+    auto indexed = plain;
+    // The 48-word syncframe uses two ten-bit offsets after blkstrtinfoe.
+    // Each block ends immediately after its skip field.
+    constexpr int flag = 97, width = 10, table_bits = 2 * width;
+    write(indexed.bytes, flag, 1, 1);
+    for (int bit = flag + 1; bit < plain.audio_end; ++bit)
+        write(indexed.bytes, bit + table_bits, 1, (plain.bytes[bit / 8] >> (7 - bit % 8)) & 1);
+    for (auto& field : indexed.skips) field.offset += table_bits;
+    indexed.audio_end += table_bits;
+    for (int i = 0; i < 2; ++i) {
+        const auto& field = indexed.skips[i];
+        write(indexed.bytes, flag + 1 + i * width, width, field.offset + field.count);
+    }
+    update_crc(indexed.bytes);
+    check_regions(indexed);
+    Decoder observed({.cons_noisegen = false}), reference({.cons_noisegen = false});
+    const auto actual = decode_au(observed, access_unit(joined(base.bytes, indexed.bytes), 3));
+    const auto expected = decode_au(reference, access_unit(joined(base.bytes, plain.bytes), 3));
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto& out = actual.frames.at(i);
+        require(out.scene->data().planes.at(0).samples == expected.frames.at(i).scene->data().planes.at(0).samples,
+                "dependent block index leaves decoded audio unchanged");
+        const auto offset = base.bytes.size() + i * (base.bytes.size() + indexed.bytes.size());
+        check_fields(out, 0, indexed, offset, false, Type::dependent);
+    }
 }
 
 void selected_independent() {
-    for (int id = 1; id <= 7; ++id) {
-        const auto control = eac3_fixture::mono_frame(2, true, true);
+    const auto control = mono_frame(2, true, true);
+    // The stereo dependent adds back channels and supplies dynamic gains.
+    const std::array<std::optional<uint8_t>, 1> updates{0x2d};
+    const std::array<eac3_fixture::ProgrammeGain, 2> gains{{{31, 0, 0xe0}, {}}};
+    Frame extension;
+    extension.bytes = eac3_fixture::channel_frame(2, false, 8192, true, 0x0200, gains,
+                                                  {.later_dynrng = updates, .short_transform_mask = 2});
+    constexpr std::array<uint8_t, 1> payload{0x94};
+    eac3_fixture::put_auxiliary_data(extension.bytes, payload);
+    extension.aux = {static_cast<int>(extension.bytes.size()) * 8 - 40, 8, payload.front()};
+    const auto control_au = access_unit(joined(control.bytes, extension.bytes), 2);
+    Decoder reference({.drc_scale = 1, .cons_noisegen = false});
+    const auto audio = decode_au(reference, control_au);
+    Bytes prefix = control.bytes;
+    for (unsigned id = 1; id <= 7; ++id) {
         auto selected = control;
-        eac3_fixture::write(selected.bytes, 18, 3, id);
-        eac3_fixture::update_crc(selected.bytes);
-        OOAEC3HeaderV1 hdr{};
-        require(ooa_eac3_parse_header_v1(selected.bytes.data(), static_cast<int>(selected.bytes.size()), &hdr) == 0 &&
-                hdr.stream_type == 0 && hdr.substream_id == id, "private BSI preserves independent ID");
-
-        Decoder observed, reference, compatible;
-        Events events;
-        observed.set(&events);
-        require(compatible.decode(selected.bytes) == AVERROR_INVALIDDATA && compatible.frames.empty(),
-                "ordinary decoder rejects standalone additional independent");
-        // The stereo dependent adds back channels and supplies dynamic gains.
-        const std::array<std::optional<uint8_t>, 1> updates{0x2d};
-        const std::array<eac3_fixture::ProgrammeGain, 2> gains{{{31, 0, 0xe0}, {}}};
-        eac3_fixture::Frame extension;
-        extension.bytes = eac3_fixture::channel_frame(2, false, 8192, true, 0x0200, gains,
-                                    {.later_dynrng = updates, .short_transform_mask = 2});
-        constexpr std::array<uint8_t, 1> payload{0x94};
-        eac3_fixture::put_auxiliary_data(extension.bytes, payload);
-        extension.aux = {static_cast<int>(extension.bytes.size()) * 8 - 32 - 8, 8, payload.front()};
-        auto packet = selected.bytes;
-        packet.insert(packet.end(), extension.bytes.begin(), extension.bytes.end());
-        auto control_packet = control.bytes;
-        control_packet.insert(control_packet.end(), extension.bytes.begin(), extension.bytes.end());
-        for (size_t group = 0; group < 3; ++group) {
-            require(observed.decode(packet) == 0 && reference.decode(control_packet) == 0,
-                    "decode fixed independent with dependent zero");
-            const auto& pcm = observed.frames.back();
-            require(pcm.size() == 3 * 512 && pcm == reference.frames.back() &&
-                    std::any_of(pcm.begin(), pcm.begin() + 512, [](float x) { return x != 0; }) &&
-                    std::any_of(pcm.begin() + 512, pcm.end(), [](float x) { return x != 0; }),
-                    "retained and added PCM match ID0 across dither, gains and overlap");
-            require(events.items.size() == 4 * (group + 1), "selected independent and dependent fields");
-            check_events(events, group * 4, selected, 0, OOA_EAC3_BIG_ENDIAN, 0, id);
-            check_events(events, group * 4 + 3, extension, static_cast<int>(selected.bytes.size()),
-                         OOA_EAC3_BIG_ENDIAN, 1);
+        write(selected.bytes, 18, 3, id);
+        update_crc(selected.bytes);
+        const auto h = header(selected.bytes);
+        require(h.stream_type == Type::independent && h.substream_id == static_cast<int>(id),
+                "BSI preserves independent ID");
+        const auto invalid = reject(access_unit(selected.bytes, 2), Status::invalid_access_unit);
+        require(invalid.detail == static_cast<int>(ooa::Eac3Error::invalid_substream_order),
+                "additional independent requires all preceding IDs");
+        Decoder decoder({.drc_scale = 1, .cons_noisegen = false, .independent_substream_id = id});
+        prefix = joined(prefix, selected.bytes);
+        const auto group = joined(prefix, extension.bytes);
+        const auto result = decode_au(decoder, access_unit(group, 2));
+        require(result.frames.size() == 3 && audio.frames.size() == 3, "complete selected presentation");
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto& frame = result.frames[i];
+            const auto& planes = frame.scene->data().planes;
+            require(planes.size() == 3 && frame.regions.size() == 4, "selected source and extension");
+            for (std::size_t ch = 0; ch < 3; ++ch) {
+                const auto& pcm = planes[ch].samples;
+                require(pcm.size() == 512 && pcm == audio.frames[i].scene->data().planes.at(ch).samples &&
+                        std::any_of(pcm.begin(), pcm.end(), [](float x) { return x != 0; }),
+                        "retained and added PCM match ID0 across dither, gains and overlap");
+            }
+            const auto offset = i * group.size() + prefix.size();
+            check_fields(frame, 0, selected, offset - selected.bytes.size(), false, Type::independent, id);
+            check_fields(frame, 3, extension, offset, false, Type::dependent);
         }
     }
 }
 
 void nonzero_dependent() {
-    auto dep = eac3_fixture::mono_frame(2, true, false, true);
-    eac3_fixture::write(dep.bytes, 18, 3, 1);
-    eac3_fixture::update_crc(dep.bytes);
-    OOAEC3HeaderV1 hdr{};
-    require(ooa_eac3_parse_header_v1(dep.bytes.data(), static_cast<int>(dep.bytes.size()), &hdr) == 0 &&
-            hdr.stream_type == 1 && hdr.substream_id == 1, "private BSI preserves dependent ID1");
-    auto packet = eac3_fixture::mono_frame(2, true, false).bytes;
-    packet.insert(packet.end(), dep.bytes.begin(), dep.bytes.end());
-    Events events;
-    Decoder observer;
-    observer.set(&events);
-    require(observer.decode(packet) == AVERROR_INVALIDDATA && observer.frames.empty(),
-            "dependent sequence must start at zero");
+    auto dep = mono_frame(2, true, false, true);
+    write(dep.bytes, 18, 3, 1);
+    update_crc(dep.bytes);
+    const auto h = header(dep.bytes);
+    require(h.stream_type == Type::dependent && h.substream_id == 1, "BSI preserves dependent ID1");
+    const auto primary = mono_frame(2, true, false);
+    const auto error = reject(access_unit(joined(primary.bytes, dep.bytes), 2), Status::invalid_access_unit);
+    require(error.detail == static_cast<int>(ooa::Eac3Error::invalid_substream_order) &&
+            error.source_byte_offset == primary.bytes.size(), "dependent sequence starts at zero");
 }
 
-
 void multiple_region_origins() {
-    const auto independent = eac3_fixture::mono_frame(2, true, true);
-    // D0 uses mono_frame's centre map, skip fields, and absent compression word.
-    const auto middle = eac3_fixture::mono_frame(2, true, true, true);
+    const auto independent = mono_frame(2, true, true);
+    const auto middle = mono_frame(2, true, true, true);
     const std::array<std::optional<uint8_t>, 1> updates{0x20};
-    eac3_fixture::Frame last;
+    Frame last;
     last.bytes = eac3_fixture::channel_frame(2, false, 8192, true, 0x0200, {},
-                                               {.later_dynrng = updates, .substream_id = 1});
+                                              {.later_dynrng = updates, .substream_id = 1});
     constexpr std::array<uint8_t, 1> payload{0x5e};
     eac3_fixture::put_auxiliary_data(last.bytes, payload);
     last.aux = {static_cast<int>(last.bytes.size()) * 8 - 40, 8, payload.front()};
-    auto packet = independent.bytes;
-    packet.insert(packet.end(), middle.bytes.begin(), middle.bytes.end());
-    packet.insert(packet.end(), last.bytes.begin(), last.bytes.end());
-    for (int order : {OOA_EAC3_BIG_ENDIAN, OOA_EAC3_WORD_SWAPPED}) {
-        if (order == OOA_EAC3_WORD_SWAPPED)
-            for (size_t i = 0; i < packet.size(); i += 2) std::swap(packet[i], packet[i + 1]);
-        Events events;
+    const auto prefix = joined(independent.bytes, middle.bytes);
+    const auto group = joined(prefix, last.bytes);
+    auto broken = last.bytes;
+    eac3_fixture::put_auxiliary_data(broken, std::array<uint8_t, 4>{0x58, 0x38, 0, 90});
+    const auto late_failure = joined(joined(group, group), joined(prefix, broken));
+    for (bool swapped : {false, true}) {
         Decoder decoder;
-        decoder.set(&events);
-        require(decoder.decode(packet) == 0 && decoder.frames.size() == 1 &&
-                events.items.size() == 7, "seven actual fields in one three-source group");
-        check_events(events, 0, independent, 0, order);
-        check_events(events, 3, middle, independent.bytes.size(), order, 1);
-        check_events(events, 6, last, independent.bytes.size() + middle.bytes.size(), order, 1, 1);
-        Events rejected;
-        Decoder abort;
-        rejected.fail_at = 7;
-        abort.set(&rejected);
-        require(abort.decode(packet) == AVERROR_EXTERNAL && abort.frames.empty() &&
-                rejected.items.size() == 7, "last source callback aborts the whole group");
+        const auto au = access_unit(group, 2);
+        const auto result = decode_au(decoder, swapped ? swap_words(au) : au);
+        require(result.frames.size() == 3, "three groups of three sources");
+        for (std::size_t i = 0; i < result.frames.size(); ++i) {
+            const auto& frame = result.frames[i];
+            const auto offset = i * group.size();
+            require(frame.regions.size() == 7, "seven user fields per group");
+            check_fields(frame, 0, independent, offset, swapped);
+            check_fields(frame, 3, middle, offset + independent.bytes.size(), swapped, Type::dependent);
+            check_fields(frame, 6, last, offset + prefix.size(), swapped, Type::dependent, 1);
+        }
+        const auto error = reject(swapped ? swap_words(late_failure) : late_failure, Status::corrupt_emdf);
+        require(error.stage == Stage::metadata && error.source_byte_offset == 2 * group.size() + prefix.size() &&
+                error.source_bit_offset == broken.size() * 8 - 32,
+                "last dependent's malformed auxiliary field aborts the entire AU");
     }
+}
+
+void invalid_regions(const Bytes& bytes, unsigned blocks) {
+    Regions regions;
+    require(parse_regions(bytes, header(bytes), regions) == ParseStatus::invalid && regions.count == 0,
+            "invalid syntax publishes no provisional fields");
+    require(reject(access_unit(bytes, blocks), Status::corrupt_audio).stage == Stage::send,
+            "invalid syntax rejected before PCM");
 }
 
 void strict_extension_and_aht() {
-    const auto frame = eac3_fixture::mono_frame(6, true, true);
-    Events accepted;
-    Decoder control, plain;
-    control.set(&accepted);
-    require(control.decode(frame.bytes) == 0 && plain.decode(frame.bytes) == 0 &&
-            control.frames == plain.frames && control.frames.size() == 1 &&
-            control.frames.front().size() == 1536, "valid six-block type-A and AHT syntax");
-    require(accepted.items.size() == 7, "six audio fields and auxiliary user data");
-    check_events(accepted, 0, frame);
+    auto frame = mono_frame(6, true, true);
+    auto plain = mono_frame(6, false, false);
+    for (auto* f : {&frame, &plain}) {
+        write(f->bytes, f->gaq_group_offset + 5, 9, 112); // Nonzero first AHT mantissa.
+        update_crc(f->bytes);
+        check_regions(*f);
+    }
+    Decoder marked, reference;
+    const auto result = decode_au(marked, frame.bytes);
+    const auto control = decode_au(reference, plain.bytes);
+    const auto& decoded = result.frames.at(0);
+    const auto& pcm = decoded.scene->data().planes.at(0).samples;
+    require(decoded.eac3_extension_type_a && decoded.regions.size() == 7 && pcm.size() == 1536 &&
+            pcm == control.frames.at(0).scene->data().planes.at(0).samples &&
+            std::any_of(pcm.begin(), pcm.end(), [](float x) { return x != 0; }),
+            "type-A and AHT audio with six skip fields and auxiliary data");
+    check_fields(decoded, 0, frame, 0);
 
-    const auto check_invalid = [&](int offset, int width, unsigned code, size_t candidate_count) {
-        auto bytes = frame.bytes;
-        eac3_fixture::write(bytes, offset, width, code);
-        eac3_fixture::update_crc(bytes);
-        Events candidates;
-        Decoder strict, compatible;
-        strict.set(&candidates);
-        require(strict.decode(bytes) == AVERROR_INVALIDDATA && strict.frames.empty(),
-                "strict decoding stops at invalid syntax");
-        require(candidates.items.size() == candidate_count, "only fields before failure are provisional");
-        if (candidate_count) {
-            const auto& skip = candidates.items.front();
-            require(skip.kind == OOA_EAC3_SKIP && skip.block == 0 && skip.offset == frame.skips[0].offset,
-                    "block-zero skip precedes the invalid gain word");
+    const auto escape = eac3_fixture::gaq_escape_frame();
+    check_regions(escape);
+    Decoder expanded;
+    const auto escaped = decode_au(expanded, escape.bytes);
+    check_fields(escaped.frames.at(0), 0, escape, 0);
+
+    auto bytes = frame.bytes;
+    write(bytes, frame.addbsil_offset, 6, 0); // Type A requires the complexity byte.
+    update_crc(bytes);
+    Header h;
+    require(valid_crc(bytes) && !parse_header(bytes, h), "reject missing type-A complexity");
+    require(reject(bytes, Status::corrupt_audio).stage == Stage::bitstream_header, "short type-A BSI");
+
+    bytes = frame.bytes;
+    write(bytes, frame.gaq_group_offset, 5, 27); // First code beyond the 27 gain triplets.
+    update_crc(bytes);
+    invalid_regions(bytes, 6);
+}
+
+// Compare the frame-local defaults on a cold decoder and again after
+// the first frame has established its own band and fast-gain history.
+void check_audio_history(const Frame& implicit, const Frame& explicit_source) {
+    check_regions(implicit);
+    check_regions(explicit_source);
+    Decoder coded({.cons_noisegen = false}), reference({.cons_noisegen = false});
+    for (unsigned au = 0; au < 2; ++au) {
+        const auto actual = decode_au(coded, implicit.bytes, au);
+        const auto expected = decode_au(reference, explicit_source.bytes, au);
+        const auto& out = actual.frames.at(0);
+        const auto& planes = out.scene->data().planes;
+        const auto& original = expected.frames.at(0).scene->data().planes;
+        require(planes.size() == original.size() && out.regions.size() == implicit.skips.size(),
+                "implicit and explicit coding preserve the presentation");
+        for (std::size_t i = 0; i < planes.size(); ++i) {
+            const auto& pcm = planes[i].samples;
+            require(pcm == original[i].samples && std::any_of(pcm.begin(), pcm.end(), [](float v) { return v != 0; }),
+                    "implicit coding reproduces explicit PCM");
         }
-        require(compatible.decode(bytes) == 0 && compatible.frames == plain.frames,
-                "compatibility decoder retains its recovery behavior");
-    };
-    check_invalid(frame.addbsil_offset, 6, 0, 0);   // type A requires the complexity byte
-    check_invalid(frame.gaq_group_offset, 5, 27, 1); // first value beyond the 27 gain triplets
+        check_fields(out, 0, implicit, 0);
+    }
+}
+
+void check_phase_change(const Bytes& reused, const Bytes& repeated, bool final_in_phase) {
+    Decoder decoder, reference;
+    const auto actual = decode_au(decoder, reused);
+    const auto expected = decode_au(reference, repeated);
+    const auto& planes = actual.frames.at(0).scene->data().planes;
+    const auto& control = expected.frames.at(0).scene->data().planes;
+    require(planes.size() == 2 && control.size() == 2 && planes[0].samples == control[0].samples &&
+            planes[1].samples == control[1].samples &&
+            std::any_of(planes[1].samples.begin(), planes[1].samples.end(), [](float x) { return x != 0; }),
+            "reusing coupling coordinates preserves phase changes");
+    const auto& left = planes[0].samples;
+    const auto& right = planes[1].samples;
+    if (final_in_phase) {
+        require(left == right, "disabling coupling phase flags restores in-phase PCM");
+    } else {
+        // AC-3 re-enables inversion in block two. The overlap has settled by block three.
+        for (std::size_t n = 3 * 256; n < left.size(); ++n)
+            require(left[n] == -right[n], "re-enabled AC-3 phase flags invert the coupled signal");
+    }
+}
+
+void coding_history() {
+    using namespace eac3_fixture;
+    for (unsigned code = 0; code < 32; ++code)
+        check_audio_history(spx_frame(code), spx_frame(code, true));
+    check_audio_history(late_coupling_frame(false), late_coupling_frame(true));
+    check_audio_history(fast_gain_reset(false), fast_gain_reset(true));
+    for (const auto mode : {PhaseCase::fixed_bands, PhaseCase::regroup})
+        check_phase_change(phase_change(false, mode).bytes, phase_change(true, mode).bytes, true);
+    check_audio_history(phase_change(false, PhaseCase::with_skips), phase_change(true));
+    for (bool compact : {false, true})
+        check_phase_change(phase_ac3(false, compact), phase_ac3(true, compact), false);
+}
+
+void unsupported_tools() {
+    const auto frame = mono_frame(6, true, false);
+    auto reduced = frame.bytes;
+    write(reduced, 32, 4, 0b1100); // Reduced sampling rate, 24 kHz.
+    update_crc(reduced);
+    const auto h = header(reduced);
+    Regions fields;
+    require(h.sample_rate == 24000 && parse_regions(reduced, h, fields) == ParseStatus::unsupported,
+            "reduced-rate E-AC-3 tool boundary");
+    reject(reduced, Status::unsupported_audio_tool);
+
+    auto reserved = frame.bytes;
+    write(reserved, static_cast<int>(header(reserved).bsi_end) + 2, 2, 3); // reserved snroffststr
+    update_crc(reserved);
+    invalid_regions(reserved, 6);
 }
 
 void packet_byte_order() {
-    const auto frame = eac3_fixture::mono_frame(3, true, false);
-    auto swapped = frame.bytes;
-    for (size_t i = 0; i < swapped.size(); i += 2) std::swap(swapped[i], swapped[i + 1]);
-
-    Events rejected;
-    Decoder mixed;
-    mixed.set(&rejected);
-    auto packet = frame.bytes;
-    packet.insert(packet.end(), swapped.begin(), swapped.end());
-    require(mixed.decode(packet) < 0 && mixed.frames.empty() && rejected.items.size() == frame.skips.size(),
-            "mixed-order packet fails after provisional first-frame fields");
-    check_events(rejected, 0, frame);
-
-    Events accepted;
-    Decoder uniform;
-    uniform.set(&accepted);
-    std::copy(swapped.begin(), swapped.end(), packet.begin());
-    require(uniform.decode(packet) == 0 && uniform.frames.size() == 2 &&
-            accepted.items.size() == frame.skips.size() * 2, "uniform word-swapped packet");
-    check_events(accepted, 0, frame, 0, OOA_EAC3_WORD_SWAPPED);
-    check_events(accepted, frame.skips.size(), frame, static_cast<int>(frame.bytes.size()), OOA_EAC3_WORD_SWAPPED);
+    const auto frame = mono_frame(3, true, false);
+    const auto swapped = swap_words(frame.bytes);
+    const auto normal = joined(frame.bytes, frame.bytes);
+    Decoder reference;
+    const auto control = decode_au(reference, normal);
+    for (bool first_swapped : {false, true}) {
+        Decoder decoder;
+        const auto au = joined(first_swapped ? swapped : frame.bytes, swapped);
+        const auto result = decode_au(decoder, au);
+        require(result.frames.size() == 2, "byte order follows each syncframe");
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto& decoded = result.frames[i];
+            require(decoded.regions.size() == frame.skips.size() &&
+                    decoded.scene->data().planes.at(0).samples == control.frames.at(i).scene->data().planes.at(0).samples,
+                    "word-swapped PCM and region count");
+            check_fields(decoded, 0, frame, i * frame.bytes.size(), i || first_swapped);
+        }
+    }
 }
 
 void failures() {
-    const auto frame = eac3_fixture::mono_frame(1, true, true);
-    const auto expect_failure = [](const std::vector<uint8_t>& bytes, size_t candidate_count) {
-        Events events;
-        Decoder decoder;
-        decoder.set(&events);
-        require(decoder.decode(bytes) < 0 && decoder.frames.empty(), "failed input produces no PCM");
-        require(events.items.size() == candidate_count, "provisional events before error");
-    };
+    const auto frame = mono_frame(1, true, true);
     auto bytes = frame.bytes;
     bytes.pop_back();
-    expect_failure(bytes, 0);
+    const auto truncated = reject(bytes, Status::invalid_access_unit);
+    require(truncated.detail == static_cast<int>(ooa::Eac3Error::truncated_frame), "truncated syncframe");
 
     bytes = frame.bytes;
-    eac3_fixture::write(bytes, frame.skips[0].offset - 9, 9, 511);
-    eac3_fixture::update_crc(bytes);
-    expect_failure(bytes, 0);
+    write(bytes, frame.skips[0].offset - 9, 9, 511);
+    update_crc(bytes);
+    invalid_regions(bytes, 1);
 
     bytes = frame.bytes;
     const int footer = static_cast<int>(bytes.size()) * 8 - 32;
-    eac3_fixture::write(bytes, footer, 14, footer - frame.audio_end + 1);
-    eac3_fixture::update_crc(bytes);
-    expect_failure(bytes, 1); // Aux user bits overlap the final audio block.
+    write(bytes, footer, 14, footer - frame.audio_end + 1);
+    update_crc(bytes);
+    invalid_regions(bytes, 1); // Aux user bits overlap the final audio block by one bit.
 
     bytes = frame.bytes;
     bytes.back() ^= 1;
-    expect_failure(bytes, 0);
+    require(!valid_crc(bytes), "CRC mismatch");
+    reject(access_unit(bytes, 1), Status::corrupt_audio);
 
-    Events reject, keep;
-    reject.fail_at = 2; // Reject aux after a successful provisional skip.
-    Decoder healthy;
-    healthy.set(&keep);
+    // Reject an auxiliary container after a valid skip, independently of a second decoder.
+    bytes = frame.bytes;
+    eac3_fixture::put_auxiliary_data(bytes, std::array<uint8_t, 4>{0x58, 0x38, 0, 90});
+    const auto good = access_unit(frame.bytes, 1);
+    ooa::Eac3DecodeResult retained;
     {
-        Decoder failed;
-        failed.set(&reject);
-        require(failed.decode(frame.bytes) == AVERROR_EXTERNAL && failed.frames.empty(), "callback error propagated");
+        Decoder healthy, failed;
+        const auto bad = failed.decode(access_unit(bytes, 1), 1, 0);
+        require(bad.diagnostic.status == Status::corrupt_emdf && !bad.accepted_bytes && bad.frames.empty(),
+                "failed metadata transaction");
+        retained = decode_au(healthy, good);
+        require(failed.decode(good, 2, 0).diagnostic.status == Status::reset_required, "failed decoder needs reset");
+        failed.reset(3, 0);
+        const auto restored = decode_au(failed, good);
+        require(restored.frames.at(0).scene->data().planes.at(0).samples ==
+                retained.frames.at(0).scene->data().planes.at(0).samples, "reset restores isolated PCM");
     }
-    require(healthy.decode(frame.bytes) == 0 && keep.items.size() == 2 && reject.items.size() == 2,
-            "observers isolated across simultaneous contexts");
-    check_events(reject, 0, frame); // Copies outlive the destroyed decoder.
-    reject = {};
-    reject.fail_at = 1;
-    Decoder recreated;
-    require(recreated.decode(frame.bytes) == 0 && reject.items.empty(), "fresh context starts detached");
-    recreated.set(&reject);
-    require(recreated.decode(frame.bytes) == AVERROR_EXTERNAL && reject.items.size() == 1, "skip callback abort");
-}
-
-void context_identity() {
-    require(ooa_eac3_set_observer_v1(nullptr, nullptr, nullptr) == AVERROR(EINVAL), "null context");
-    AVCodecContext* ctx = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_EAC3));
-    require(ctx && ooa_eac3_set_observer_v1(ctx, observe, nullptr) == AVERROR(EINVAL), "unopened E-AC-3 context");
-    avcodec_free_context(&ctx);
-    ctx = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_AC3));
-    require(ctx && avcodec_open2(ctx, ctx->codec, nullptr) == 0, "open AC-3 decoder");
-    require(ooa_eac3_set_observer_v1(ctx, observe, nullptr) == AVERROR(EINVAL), "reject other decoder");
-    avcodec_free_context(&ctx);
+    check_fields(retained.frames.at(0), 0, frame, 0);
 }
 
 } // namespace
 
 int main() {
     try {
-        context_identity();
         regions_and_pcm();
+        optional_bsi();
         auxiliary_boundaries();
         paired_substreams();
+        dependent_block_starts();
         selected_independent();
         nonzero_dependent();
         multiple_region_origins();
         strict_extension_and_aht();
+        coding_history();
+        unsupported_tools();
         packet_byte_order();
         failures();
     } catch (const std::exception& e) {

@@ -1,23 +1,25 @@
 # SDK 构建入口
 
-`tools/build_sdk.py` 串联仓库已有的依赖脚本、第三方 CMake 配方与主 CMake 流程：构建固定依赖，配置并构建 libooa，运行 CTest，安装 SDK，再把安装目录迁移一次并在新位置执行独立消费测试。依赖脚本、补丁、固定版本与收据格式保持不变，本入口只负责编排、缓存与报告。
+[`tools/build_sdk.py`](../tools/build_sdk.py) 默认构建 `full` SDK。`build` 构建固定依赖和 libooa，运行 CTest，将 SDK 安装到临时目录，迁移后通过独立消费测试再交付。`package` 从对应的 Release 安装目录和构建报告生成候选包。`materials`、`prepare`、`build` 和 `package` 省略 `--config` 时均选择 `full`。
 
-在 `read` 和 `full` 中，`ooa streams` 与文件子命令使用同一个 FFmpeg 9.0.2 前缀，复用 DCA、E-AC-3、AAC 与容器解封装的相应组件。原生 DTS:X 高度处理由 OOA 完成。`OOA_BUILD_STREAMS=OFF` 可在直接配置 CMake 时关闭这些独立模块。独立码流与传输组件分别使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 或 `--component transport` 安装。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
+`read` 和 `full` 的库与 CLI 共用一个[原版 FFmpeg 9.0.2 前缀](../third_party/ffmpeg/README.md)，通过公开接口解码 E-AC-3 和 DTS 的基础声道，解封装本地文件。`full` 中的 libiamf 还使用同一前缀解码 AAC-LC 子流。OOA 自行读取 E-AC-3 的 BSI 与元数据区域、解析 Matroska 的原始裁剪时间，并处理原生 DTS:X 高度信号。[MPEG-H FD 所用的 AAC 频谱表](../third_party/ffmpeg/MPEGH.md)从同一源码归档提取。旧版私有补丁前缀需重新构建。
 
-Core 的 Homebrew 配方、Debian 包和签名仓库制作见[发行指南](DISTRIBUTION.md)。
+直接运行 CMake 且省略依赖前缀时构建核心功能。`OOA_BUILD_STREAMS=OFF` 可关闭独立码流模块。使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 单独安装码流工具，改用 `--component transport` 安装传输接口。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
+
+Homebrew 配方、Debian 包和签名仓库制作见[发行指南](DISTRIBUTION.md)。
 
 ## 配置
 
-`read` 与 `full` 默认安装[文件接口](FILE_IO.md) `libooa_io`、`ooa/io.h` 和 CMake 目标 `OOA::ooa_io`。`read` 可探测音轨和节目，读取渲染 PCM 和导出 WAV 需要 `full`。使用 `--without-io` 或直接配置 CMake 时指定 `-DOOA_BUILD_IO=OFF` 可单独关闭文件组件。CLI 和文件库共用带 `ooa_strict_demux` 的 FFmpeg 文件后端，旧前缀需按当前补丁重建。
+`read` 与 `full` 默认安装[文件接口](FILE_IO.md) `libooa_io`、`ooa/io.h` 和 CMake 目标 `OOA::ooa_io`。`read` 可探测音轨和节目，读取渲染 PCM 和导出 WAV 需要 `full`。使用 `--without-io` 或直接配置 CMake 时指定 `-DOOA_BUILD_IO=OFF` 可单独关闭文件组件。CLI 和文件库共用 [Matroska 时间处理](HOST_API.md#matroska-时间处理)。
 
 | 配置 | 内容 |
 | --- | --- |
-| `--config core` | 默认核心提供 TrueHD 裸流与 DTS-UHD 多呈现 XLL 点对象解码，使用 C++ 标准库 |
+| `--config core` | 精简 SDK，使用 C++ 标准库，提供 TrueHD 裸流与 DTS-UHD 多呈现 XLL 声道床、点对象和声场解码。基础配置可直接构建，启用 `--with-*` 时需提供相应材料 |
 | `--config read` | 读取器使用带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64 与 zlib 1.4。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 TrueHD、DTS-UHD 点对象、DTS Core/HD、E-AC-3/JOC、MPEG-H FD 和读取 ADM/BW64 而不含任何渲染器的 `libooa`、文件组件与 `ooa` CLI |
 | `--config adm-read` | 核心通过 libadm、Expat、libbw64 与 zlib 1.4 读取 ADM/BW64。libear 同样只为 libadm 配方提供 Boost 头文件。安装产物为能读取 ADM/BW64、TrueHD 和 DTS-UHD XLL 点对象的 `libooa`，不含 FFmpeg、KISS FFT 与 CLI，验证最小的读取组合 |
-| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64、zlib 1.4、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、MPEG-H FD、ADM 和 IAMF/OAR C 接口的 `libooa`、文件组件、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
+| `--config full`（默认） | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64、zlib 1.4、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、MPEG-H FD、ADM 和 IAMF/OAR C 接口的 `libooa`、文件组件、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
 
-`--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa。SDK 的 C++ 编译默认使用 `-O1`，保留断言和调试信息，并允许编译器内联 PSR 逐射线积分。可通过 `CXXFLAGS` 指定其他优化级别。FFmpeg、KISS FFT、libear、libadm/Expat 与 zlib 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
+`--variant release` 是默认变体，生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa。该检测变体的 C++ 编译默认使用 `-O1`，保留断言和调试信息，并允许编译器内联 PSR 逐射线积分。可通过 `CXXFLAGS` 指定其他优化级别。FFmpeg、KISS FFT、libear、libadm/Expat 与 zlib 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
 
 构建、安装和 CTest 都显式传递配置名（`--config Release|Debug`、`ctest -C`），程序按单配置或多配置生成器的目录布局查找，因此 `CMAKE_GENERATOR` 可以是 Unix Makefiles、Ninja 或 Ninja Multi-Config 等。Windows 上未设置时使用 CMake 默认的 Visual Studio 生成器。
 
@@ -33,9 +35,9 @@ Core 的 Homebrew 配方、Debian 包和签名仓库制作见[发行指南](DIST
 
 ```sh
 python3 -B tools/build_sdk.py build --config core --with-dts-core \
-  --materials /path/to/standards --cache build-cache \
-  --build build-sdk --install build-install
-cmake --install build-sdk/core-release --component stream-tools --prefix "$PWD/build-install/core-release"
+  --materials /path/to/standards --cache /tmp/ooa-sdk/cache \
+  --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
+cmake --install /tmp/ooa-sdk/build/core-release --component stream-tools --prefix /tmp/ooa-sdk/streams
 ```
 
 构建脚本按[固定摘要](../third_party/etsi/dts-pinned.json)选取材料，缓存生成表，并将来源写入安装目录下的 `share/OpenObjectAudio/licenses/manifest.json` 的 `dts-core` 项。直接配置 CMake 时指定 [`OOA_DTS_CORE_TABLES_DIR`](formats/dts.md#原生-core-与-xll-残差)。宿主按 [ABI 1.17](HOST_API.md#dts-的-c-接口) 查询原生 Core 系列，原来的无标志 DTS 解码查询专指 DCA。切换配置后以实际加载的库为准。
@@ -47,8 +49,8 @@ cmake --install build-sdk/core-release --component stream-tools --prefix "$PWD/b
 ```sh
 python3 -B tools/measure_dts_vq.py /path/to/standards/core-vq.bin
 python3 -B tools/build_sdk.py build --config core --with-dts-vq \
-  --materials /path/to/standards --cache build-cache \
-  --build build-sdk --install build-install
+  --materials /path/to/standards --cache /tmp/ooa-sdk/cache \
+  --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
 ```
 
 ABI 1.19 的 `OOA_DTS_NATIVE_XCH` 对应 Core 表构建。`OOA_DTS_NATIVE_X96` 还需要 D.9 的 1,024 个抽头与 VQ 测量表。已固定摘要的旧版表仍可构建 Core 和 XCh。当前 `--with-dts-vq` 同时启用 ABI 1.20 的 `OOA_DTS_NATIVE_HRA`。1.18 的表止于 D.8，1.19 的表含 D.9，1.20 加入 XBR 所需的 D.2.2。直接指定旧表目录时，能力查询按实际表内容返回。使用现有 PDF 与测量文件重新提取即可更新。
@@ -79,7 +81,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 ### MPEG-H FD
 
-`read` 与 `full` 复用同一套 [FFmpeg 9.0.2](../third_party/ffmpeg/README.md) 和双精度 KISS FFT。直接配置 CMake 时，启用码流组件并提供含 AAC 的 `OOA_FFMPEG_PREFIX` 与 `OOA_KISSFFT_PREFIX` 即可。安装测试通过 `OOA_EXPECT_MPEGH_FD` 分别核对 C 和 Python 宿主。SDK 打包时检查两份输入归档的来源记录及许可文件。
+`read` 与 `full` 复用同一套 [FFmpeg 9.0.2](../third_party/ffmpeg/README.md) 和双精度 KISS FFT。直接配置 CMake 时，启用码流组件并提供 `OOA_FFMPEG_PREFIX` 与 `OOA_KISSFFT_PREFIX`。前者的 `share/ooa` 下包含编译用的 `ooa_mpegh_aac.hpp` 与来源记录 `ooa-mpegh-aac.json`。CMake 对照[固定记录](../third_party/ffmpeg/mpegh-aac-pinned.json)核对表头和收据，编译时将数据纳入解码模块。安装测试通过 `OOA_EXPECT_MPEGH_FD` 分别核对 C 和 Python 宿主。
 
 [MPEG-H 主节目](formats/mpegh-main.md)的每个访问单元在裁剪前每路信号有 1,024 个样本。`read` 和 `full` 启用 `mpegh_fd` 时自动启用下表中对应 ABI 的所有能力。`core` 和 `adm-read` 保留函数表和分包检查，下表各项均为假。打包和验包按所装 SDK 的 ABI 核对能力。
 
@@ -197,7 +199,7 @@ python3 -B tools/dts_native_check.py run --materials /path/to/materials \
   --cache /tmp/ooa-dts/cache --build /tmp/ooa-dts/build --install /tmp/ooa-dts/install
 ```
 
-`prepare` 只写材料目录：缺少 `core-vq.bin` 且给出 `--ffmpeg` 时运行测量脚本，再按摘要列出每份材料的状态、文件名和来源。PDF 与 KISS FFT 源码包需自行下载到该目录。`run` 不下载任何内容，材料目录不得位于源码、构建、安装或缓存目录内。`--profile` 可重复指定，默认三套全跑。
+`dts_native_check.py prepare` 只写材料目录。缺少 `core-vq.bin` 且给出 `--ffmpeg` 时运行测量脚本，再按摘要列出每份材料的状态、文件名和来源。PDF 与 KISS FFT 源码包需自行下载到该目录。`run` 不下载任何内容，材料目录不得位于源码、构建、安装或缓存目录内。`--profile` 可重复指定，默认三套全跑。
 
 Linux 上 `--offline auto` 使用 `unshare` 建立非特权用户命名空间和网络命名空间，系统限制该操作时会在摘要中标明未隔离。macOS 和 Windows 的默认模式也会记录未隔离。`--offline require` 在无法新建命名空间时退出。`--offline inherited` 适用于外部已创建网络命名空间的 Linux 任务，工具会检查网络接口仅有回环设备。`--offline off` 显式关闭隔离。
 
@@ -233,9 +235,9 @@ macOS 默认使用静态 FFmpeg。单独构建可替换的动态库时，按[动
 完整配置在 Windows x64 上用 MSVC 构建全部依赖，只支持 `--variant release`。需要：
 
 - MSVC 的编译环境：在 x64 Native Tools 命令行中运行，或先执行 Visual Studio 的 `vcvars64.bat`。FFmpeg 的 MSVC 工具链从 `PATH` 调用 `cl`、`lib` 与 `link`，其余组件经 CMake 找到同一编译器。
-- MSYS2 的 `make` 与 `patch`（以及 MSYS2 自带的 `sh`），例如 `C:\msys64\usr\bin\pacman -S make patch diffutils`，并把 `C:\msys64\usr\bin` 追加到 `PATH` 末尾。只有 FFmpeg 配方使用它们：配方取 `PATH` 中第一个同时含有 `sh`、`make` 与 `patch` 的目录（单独的 MinGW `make` 或 Git 的 `sh` 不算），并让这个目录在 FFmpeg 的 configure 与 Makefile 中排在 Windows 自带的同名工具之前；FFmpeg 的 `compat/windows/mslink` 调用 `cl` 旁边的 `link.exe`，不会用到 MSYS2 的 `link`。
+- MSYS2 的 `sh` 和 `make` 用于 FFmpeg，`patch` 另供 [libear](../tools/build_libear.py) 等依赖使用。可运行 `C:\msys64\usr\bin\pacman -S make patch diffutils`，将 `C:\msys64\usr\bin` 追加到 `PATH` 末尾。FFmpeg 配方选择 `PATH` 中第一个同时含有 `sh` 和 `make` 的目录，运行 configure 与 Makefile 时将其置于搜索路径首位。FFmpeg 的 `compat/windows/mslink` 调用 `cl` 旁的 `link.exe`。
 - LLVM 的 [`llvm-objcopy`](https://llvm.org/docs/CommandGuide/llvm-objcopy.html) 需在 `PATH` 中。仅构建 FFmpeg 时使用。SDK 消费端沿用 MSVC。
-- Python 3.11 以上与 CMake。
+- Python 3.11 以上与 CMake 3.28 以上。
 
 FFmpeg 以 `--toolchain=msvc` 和 `-MD` 构建（与 CMake 默认的 DLL C 运行库一致），静态库名为 `<名称>.lib`（如 `avcodec.lib`），configure 找到的系统库（如 `bcrypt`）记在收据中并由 CMake 链接。CLI 用的 Boost 以 `bootstrap.bat` 与 MSVC 工具集构建 64 位静态库（`--layout=system`，关闭自动链接）。libear 配方把 `-DEIGEN_MPL2_ONLY` 放在 `CMAKE_CXX_FLAGS_INIT`，保留 MSVC 默认的 `/EHsc /GR`。
 
@@ -250,15 +252,17 @@ Sanitizer 变体与 Debug 配置不在 Windows 完整配置的支持范围内（
 
 ## 外部材料
 
-完整配置只读取本地归档，不下载、不接受额外条款。归档按 SHA-256 识别，文件名不限。入口每次运行都会计算材料目录中每个文件的摘要，因此该目录宜只存放材料。以下命令列出所需材料、来源地址、固定摘要和用途。加 `--check DIR` 时同时报告目录中已有哪些材料，缺项时退出码为 3。若缺项对应的固定下载名下有摘要不符的文件，退出码为 4。
+材料由调用方提供。归档按 SHA-256 识别，文件名不限。入口每次运行都会计算材料目录中每个文件的摘要，因此该目录宜只存放材料。`materials` 列出所需材料、来源地址、固定摘要和用途。下例检查完整配置，其他配置可追加 `--config read`、`--config adm-read` 或 `--config core`。启用可选解码器时，检查与构建传入相同的 `--with-*` 参数。缺项时退出码为 3。若缺项对应的固定下载名下有摘要不符的文件，退出码为 4。
 
 ```sh
 python3 tools/build_sdk.py materials --check /path/to/materials
 ```
 
+需要从上游取得默认 `full` 的归档时，在仓库根目录运行 `bash packaging/fetch_materials.sh /path/to/materials`。[下载脚本](../packaging/fetch_materials.sh)读取同一份清单，用 curl 和 Git 获取源文件并经 `shasum` 校验。目录内已有按摘要命名的归档会先校验再复用。`prepare` 和 `build` 均从本地目录读取材料。
+
 | 材料 | 固定版本与来源记录 |
 | --- | --- |
-| FFmpeg 9.0.2 源码包 | [third_party/ffmpeg](../third_party/ffmpeg/README.md)，`tools/build_ffmpeg_backend.py` |
+| FFmpeg 9.0.2 源码包 | [构建配方](../tools/build_ffmpeg_backend.py)、[AAC 表来源记录](../third_party/ffmpeg/mpegh-aac-pinned.json) |
 | KISS FFT 131.2.0 | [kissfft/pinned.json](../third_party/kissfft/pinned.json) |
 | libear、Eigen、xsimd、Boost 1.92.0 | [libear/pinned.json](../third_party/libear/pinned.json) |
 | libadm 0.14.0、Expat 2.11.0 | [adm/pinned.json](../third_party/adm/pinned.json) |
@@ -274,19 +278,19 @@ PFFFT 与 libiamf 的构建材料为固定提交的 `git archive` 普通 tar，�
 
 ## 使用
 
-三个目录都由调用方指定，且须位于源码树之外。
+`--cache`、`--build` 和 `--install` 指向源码树之外的独立目录。第一条命令使用默认的 `full` 配置和 Release 变体。第二条命令构建精简的 `core` SDK。
 
 ```sh
+python3 tools/build_sdk.py build --materials /path/to/materials \
+  --cache /tmp/ooa-sdk/cache --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install --jobs 8
+
 python3 tools/build_sdk.py build --config core \
   --cache /tmp/ooa-sdk/cache --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
-
-python3 tools/build_sdk.py build --config full --materials /path/to/materials \
-  --cache /tmp/ooa-sdk/cache --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install --jobs 8
 ```
 
 产物位置：
 
-- `CACHE/<组件>/<身份>/prefix`：依赖前缀，CMake 通过对应的 `OOA_*_PREFIX` / `OOA_ETSI_*_DIR` 使用；同一目录还保存 `ooa-sdk.log` 与完成记录 `ooa-sdk-component.json`。libadm 配方以 libear 前缀提供 Boost 头文件与许可；libiamf 配方应用固定的观察回调补丁后编译到 liboar 前缀上，两者共用同一份 OAR，同时构建 libopus；libooa 以 `OOA_OAR_PREFIX`、`OOA_IAMF_PREFIX` 构建 IAMF 适配器。`opus-reference` 组件由同一 FFmpeg 源码包构建独立的 Opus 解码器和 AAC 编解码器。仅 `ooa.iamf_opus_reference` 和 `ooa.iamf_aac` 测试链接该前缀（`OOA_OPUS_REFERENCE_PREFIX`）。
+- `CACHE/<组件>/<身份>/prefix` 是依赖前缀，CMake 通过对应的 `OOA_*_PREFIX` 或 `OOA_ETSI_*_DIR` 使用。上一级目录保存 `ooa-sdk.log` 与完成记录 `ooa-sdk-component.json`。libadm 配方以 libear 前缀提供 Boost 头文件与许可。libiamf 配方应用固定的观察回调补丁后编译到 liboar 前缀上，两者共用同一份 OAR，同时构建 libopus。libooa 以 `OOA_OAR_PREFIX`、`OOA_IAMF_PREFIX` 构建 IAMF 适配器。`opus-reference` 组件由同一 FFmpeg 源码包构建独立的 Opus 解码器和 AAC 编解码器。仅 `ooa.iamf_opus_reference` 和 `ooa.iamf_aac` 测试链接该前缀（`OOA_OPUS_REFERENCE_PREFIX`）。
 - `BUILD/<配置>-<变体>`：libooa 构建树、构建树身份记录 `ooa-sdk-tree.json`，以及本次运行的报告 `ooa-sdk-build.json`。
 - `INSTALL/<配置>-<变体>`：安装好的 SDK。安装先写入同级私有目录，迁移到带空格的路径后运行消费测试，全部通过才替换同名旧 SDK；失败时删除未发布的副本与消费端构建树，原有 SDK 保持不变。
 
@@ -296,17 +300,32 @@ Python 消费测试按[各配置声明的能力](../tools/build_sdk.py)核对安
 
 启用相应模块时，安装流程还运行 [ADM C++](../tests/installed_adm/README.md)、[ADM C11](../tests/installed_adm_c/README.md)、[IAMF/OAR C++](../tests/installed_iamf/README.md)及 [IAMF/OAR C11](../tests/installed_iamf_c/README.md) 消费测试。素材生成使用构建树中的程序，独立 C11 工程链接迁移后的 `OOA::ooa`。`--skip-tests` 只跳过构建树中的 CTest，安装消费测试始终执行。
 
+### 为独立 CMake 构建准备依赖
+
+[Homebrew 与 Debian 配方](DISTRIBUTION.md)通过 `prepare` 生成 CMake 初始缓存。自定义安装布局可以使用相同的入口。它使用与 `build` 相同的材料选择和 Release 依赖缓存，省略测试专用的 `opus-reference`。`--cache` 指向源码树之外，`--output` 指向依赖缓存之外。初始缓存包含本机路径，构建期间保留材料和依赖前缀。
+
+```sh
+python3 -B tools/build_sdk.py prepare --materials /path/to/materials \
+  --cache /tmp/ooa-sdk/cache --output /tmp/ooa-sdk/full.cmake
+cmake -S . -B /tmp/ooa-sdk/cmake-build -C /tmp/ooa-sdk/full.cmake \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+cmake --build /tmp/ooa-sdk/cmake-build --config Release --parallel
+cmake --install /tmp/ooa-sdk/cmake-build --config Release --prefix /tmp/ooa-sdk/cmake-install
+```
+
+`prepare --config core` 同样适用，基础配置可省略材料目录。CMake 的构建、测试和安装由调用方控制。如需使用 `package`，通过上节的 `build` 生成 `ooa-sdk-build.json` 和安装消费记录。
+
 ## 缓存身份
 
 每个依赖组件的身份是以下内容的 SHA-256：
 
-- 组件使用的归档摘要，以及所依赖组件的身份（libadm 依赖 libear，libiamf 依赖 liboar）；
-- 对结果有影响的仓库文件内容，包括构建脚本与 CMake 配方、全部补丁、私有头、固定版本记录与 NOTICE；libear 的补丁列表取自其 `pinned.json`；
+- 组件使用的归档摘要，以及所依赖组件的身份（libadm 依赖 libear，libiamf 依赖 liboar 和 FFmpeg 文件前缀）。
+- 对结果有影响的仓库文件内容，包括构建脚本与 CMake 配方、依赖补丁、表提取工具、固定版本记录与 NOTICE。libear 的补丁列表取自其 `pinned.json`。
 - 步骤模板（不含路径与并行度）；
 - 影响产物或目标平台的环境：`CC`、`CXX`、`CPPFLAGS`、`CFLAGS`、`CXXFLAGS`、`LDFLAGS`、`AR`、`RANLIB`、`MACOSX_DEPLOYMENT_TARGET`、`SDKROOT`、`DEVELOPER_DIR`、`CMAKE_OSX_ARCHITECTURES`、`CMAKE_TOOLCHAIN_FILE`、`CMAKE_GENERATOR`、`CMAKE_GENERATOR_INSTANCE`、`CMAKE_GENERATOR_PLATFORM`、`CMAKE_GENERATOR_TOOLSET`，MSVC 读取的 `CL`、`_CL_`、`LINK`、`_LINK_` 与 `INCLUDE`、`LIB`、`LIBPATH`，以及 `CMAKE_TOOLCHAIN_FILE` 所指文件内容的 SHA-256（路径不变、原地修改其中的编译参数也会选中新身份；该文件再包含的文件不跟踪）；
 - 系统与架构、C 库版本、Python 版本，`cc`、`c++`、`gcc`、`g++`、`clang`、`clang++`、`cmake`、`make`、`ninja`、`patch`、`git`、`sh` 的实际路径与版本输出（按 `PATH` 解析，与各步骤找到的相同），Windows 上另有 MSVC 的 `cl`、`link`、`lib` 的路径、版本横幅与可执行文件的 SHA-256，以及 macOS 上的开发者目录、SDK 路径与版本；
 - CMake 实际选中的工具：入口在同一环境中以配方相同的方式（不指定生成器）配置一个 C/C++ 探针工程，记录生成器及其实例、平台与工具集，C 与 C++ 编译器的路径、版本与 SHA-256，链接器与归档器的路径与 SHA-256。Visual Studio 生成器自行选择实例与工具集，所用的 `cl` 不一定是 `PATH` 中的那个，换实例或升级工具集都会选中新身份；
-- Windows 上 FFmpeg 配方实际使用的 `sh`、`make`、`patch`：与配方同一个函数（`PATH` 中第一个同时含有三者的目录）选出，记录路径、版本输出与 SHA-256，以及同目录 MSYS2 运行库 `msys-2.0.dll` 的 SHA-256。按 `PATH` 单独解析的 `sh` 可能是 Git 的，与配方运行的不同。核心配置的构建树按同一套工具链与环境判定是否重新配置。
+- Windows 上 FFmpeg 配方从 `PATH` 中第一个同时包含 `sh` 与 `make` 的目录选择两项工具。缓存记录路径、版本和 SHA-256，另记录 `llvm-objcopy` 及 MSYS2 运行库 `msys-2.0.dll` 的身份。
 
 只含数据或头文件的组件（ETSI 表、libbw64）仍包含工具链信息，但不区分 Release 与 sanitizer 变体，也不随编译参数变化。
 
@@ -314,7 +333,7 @@ Python 消费测试按[各配置声明的能力](../tools/build_sdk.py)核对安
 
 身份变化后，旧前缀仍留在缓存中供其他配置使用。`prune` 只删除能确认由本入口建立的项：完成记录的组件名与身份键和目录一致的身份目录，以及带标记的未完成 `.build-*` 目录；给定报告引用的前缀保留。缓存中其他工具的文件、组件目录里的普通文件、没有完成记录的目录和没有标记的 `.build-*` 目录都不动，结果分别列为 `kept`、`removed` 与 `untouched`。`--keep` 必须是 `build` 写出的 `ooa-sdk-build.json`；其他文件会在删除前报错。
 
-默认 `core` 的组件列表为空。仅保留这份报告会删除全部组件前缀。启用可选解码器后，要保留相应构建的报告。例如 `core --with-ac4-asf` 的报告会保留 KISS FFT 和 ASF 表前缀。下例同时保留两种 `full` 构建的前缀。
+`core` 省略所有 `--with-*` 选项时组件列表为空。仅保留这份报告会删除全部组件前缀。启用可选解码器后，要保留相应构建的报告。例如 `core --with-ac4-asf` 的报告会保留 KISS FFT 和 ASF 表前缀。下例同时保留两种 `full` 构建的前缀。
 
 ```sh
 python3 tools/build_sdk.py prune --cache /tmp/ooa-sdk/cache \
@@ -335,13 +354,13 @@ CMake 只在首次配置时从环境读取编译器与编译参数。入口因�
 
 ## 候选包
 
-`package` 把 `build` 发布的 Release SDK 打成一个归档，`verify-package` 在新目录中解开并消费它。验证会构建并运行包内示例、导入 Python 封装，带 CLI 时还会执行 CLI。只验证来源可信的 SDK。两步都使用本地材料。
+`package` 将 `build` 生成的 Release SDK 打包，`verify-package` 在新目录中解开并消费它。下例选用默认的 `full`。打包精简版时给 `package` 加上 `--config core`，并将验包命令中的 `-full-` 换成 `-core-`。验包会编译并运行示例，导入 Python 封装，带 CLI 时还会执行 CLI。只验证来源可信的 SDK。
 
 ```sh
-python3 tools/build_sdk.py package --config core \
+python3 tools/build_sdk.py package \
   --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install --output /tmp/ooa-sdk/packages
 python3 tools/build_sdk.py verify-package \
-  /tmp/ooa-sdk/packages/openobjectaudio-*-core-*.tar.gz --work /tmp/ooa-sdk/package-check \
+  /tmp/ooa-sdk/packages/openobjectaudio-*-full-*.tar.gz --work /tmp/ooa-sdk/package-check \
   --forbid "$PWD" --forbid /tmp/ooa-sdk/cache --forbid /tmp/ooa-sdk/build --forbid /tmp/ooa-sdk/install
 ```
 

@@ -403,15 +403,15 @@ FFmpeg 9.1 接收重新封装的 USAC 元素，使用 `-channel_order coded` 保
 
 ### 复现与导出
 
-验证环境为 Python 3.13.12、[NumPy 2.5.3（BSD-3-Clause）](https://github.com/numpy/numpy/blob/v2.5.3/LICENSE.txt) 和带原生 USAC 解码器的 FFmpeg 9.1。另需 FFmpeg n9.1 的 [`libavcodec/aactab.c`（LGPL-2.1-or-later）](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/aactab.c)。从该文件读取频带边界、比例因子码表、上下文索引与算术概率表，预期 SHA-256 为 `dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce`。码表由调用方提供，脚本只读数据，所有解码和比对均在本地进行。
+验证环境为 Python 3.13.12、[NumPy 2.5.3（BSD-3-Clause）](https://github.com/numpy/numpy/blob/v2.5.3/LICENSE.txt) 和带原生 USAC 解码器的 FFmpeg 9.1。`--aactab` 使用构建 SDK 的 [FFmpeg 9.0.2 归档](../../third_party/ffmpeg/MPEGH.md)，也可传入相同的 `libavcodec/aactab.c`，文件 SHA-256 为 `dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce`。Python 验证器与 C++ 解码器共用频带、比例因子和算术概率表的来源，分别实现算术解码和信号合成。FFmpeg 9.1 仅用于外部 USAC 对照。
 
 以下命令从源码树根目录运行，`python` 指向已安装 NumPy 的环境。第一条命令运行自测。后两条分别导出裸流和 MP4 第二轨。输出路径须为空闲文件名，格式为 48 kHz、小端浮点 32 位、左右交错、无文件头。
 
 ```sh
-python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/FFmpeg/libavcodec/aactab.c
-python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/FFmpeg/libavcodec/aactab.c \
+python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/ffmpeg-9.0.2.tar.xz
+python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/ffmpeg-9.0.2.tar.xz \
     --input stereo.mhas --output stereo.f32le
-python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/FFmpeg/libavcodec/aactab.c \
+python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/ffmpeg-9.0.2.tar.xz \
     --input movie.mp4 --coded-stream 1 --output movie.f32le
 ```
 

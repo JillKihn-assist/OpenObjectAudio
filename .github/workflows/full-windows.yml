@@ -81,8 +81,7 @@ jobs:
 
       # FFmpeg's MSVC toolchain calls cl, lib and link from PATH, so the
       # compiler environment of the newest Visual Studio is exported for the
-      # later steps. MSYS2 supplies make and patch; only the FFmpeg recipe
-      # looks them up, from the directory added to PATH in the build step.
+      # later steps. MSYS2 supplies sh and make for FFmpeg and patch for libear.
       - name: Toolchain
         run: |
           set -euo pipefail

@@ -1,0 +1,15 @@
+{
+  "project": "FFmpeg",
+  "version": "9.0.2",
+  "archive_url": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz",
+  "archive_sha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e",
+  "source": "ffmpeg-9.0.2/libavcodec/aactab.c",
+  "source_sha256": "dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce",
+  "license": "LGPL-2.1-or-later",
+  "copyright": [
+    "Copyright (c) 2005-2006 Oded Shimon ( ods15 ods15 dyndns org )",
+    "Copyright (c) 2006-2007 Maxim Gavrilov ( maxim.gavrilov gmail com )"
+  ],
+  "output": "ooa_mpegh_aac.hpp",
+  "output_sha256": "3b14d5a56fcd08456e23798ee25feb317dce9bb27fcfcdaf4d135d7b4c07147f"
+}

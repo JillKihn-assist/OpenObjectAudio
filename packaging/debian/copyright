@@ -1,8 +1,29 @@
 Upstream: OpenObjectAudio
 Source: https://github.com/SamKuler/OpenObjectAudio
 
-The OpenObjectAudio core, transport and packaging code is licensed by
-the OpenObjectAudio contributors under the Apache License, Version 2.0.
+The OpenObjectAudio contributors license the original library, transport,
+bindings, tools and packaging code under the Apache License, Version 2.0.
+The full text is in /usr/share/common-licenses/Apache-2.0.
 
-On Debian systems the full license text is available in
-/usr/share/common-licenses/Apache-2.0.
+The Full build links private copies of third-party components. The
+following directories contain their licences and notices.
+
+  /usr/share/doc/libooa0/licenses/
+  /usr/share/doc/libooa-io0/ffmpeg/
+
+The FFmpeg 9.0.2 build uses LGPL-2.1-or-later. The MPEG-H AAC tables
+come from libavcodec/aactab.c, copyright 2005-2006 Oded Shimon and
+2006-2007 Maxim Gavrilov.
+The file interface and command-line program also link libavformat.
+The command-line program's additional receipts and notices are in
+/usr/share/OpenObjectAudio/cli-licenses/ and /usr/share/OOAStreams/.
+
+The core notices cover libear, libadm, libbw64, Expat, RapidXML, zlib,
+Eigen, xsimd, Boost, KISS FFT, libiamf, liboar, Abseil, PFFFT, libopus
+and libFLAC. See the libiamf and liboar LICENSE and PATENTS files for
+the respective AOMedia terms.
+
+The JOC and ISF tables derive from ETSI TS 103 420 and TS 103 190-2.
+See /usr/share/doc/libooa0/licenses/etsi/NOTICE.md for attribution.
+The development package records source and binary digests in
+/usr/share/OpenObjectAudio/licenses/manifest.json.

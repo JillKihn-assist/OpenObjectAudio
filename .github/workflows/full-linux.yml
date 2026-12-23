@@ -49,35 +49,7 @@ jobs:
       # Materials without a release archive are `git archive` tars of a pinned
       # commit, limited to the recorded paths and written with LF line endings.
       - name: Fetch pinned materials
-        run: |
-          set -euo pipefail
-          materials="$RUNNER_TEMP/materials"
-          mkdir -p "$materials"
-          python3 tools/build_sdk.py materials | python3 -c '
-          import json, sys
-          for row in json.load(sys.stdin):
-              git = row.get("git")
-              print(row["sha256"], row["url"], *((git["url"], git["commit"], git["prefix"], *git["paths"]) if git else ()))
-          ' | while read -r sha url repo commit prefix paths; do
-            if [ -z "${repo:-}" ]; then
-              curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$materials/$sha" "$url"
-            else
-              tree="$RUNNER_TEMP/git-$sha"
-              git init -q "$tree"
-              git -C "$tree" remote add origin "$repo"
-              git -C "$tree" fetch -q --depth 1 --filter=blob:none origin "$commit"
-              if [ -n "${paths:-}" ]; then
-                git -C "$tree" sparse-checkout set --no-cone '/.gitattributes' $paths
-              fi
-              git -C "$tree" -c core.autocrlf=false checkout -q "$commit"
-              GIT_NO_LAZY_FETCH=1 git -C "$tree" -c core.autocrlf=false -c core.eol=lf archive \
-                --worktree-attributes --format=tar \
-                --prefix="$prefix" "$commit" ${paths:-} > "$materials/$sha"
-              rm -rf "$tree"
-            fi
-            echo "$sha  $materials/$sha" | sha256sum -c -
-          done
-          python3 tools/build_sdk.py materials --check "$materials" > /dev/null
+        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials"
 
       # A new runner image needs a new primary key for rebuilt prefixes.
       - name: Identify runner image

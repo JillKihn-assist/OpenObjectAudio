@@ -38,9 +38,8 @@ if(TARGET ooa_dts_decoder OR TARGET ooa_mpegh_fd OR TARGET ooa_decoder_session O
             DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/cli-licenses" RENAME ffmpeg.json)
     endif()
     if(ooa_file_io AND NOT ooa_macos_shared)
-        # Static libooa excludes the file consumers' Matroska patch and avformat.
+        # Only the file consumers link avformat statically.
         string(JSON entry REMOVE "${entry}" sha256 "${ooa_ffmpeg_prefix}avformat${ooa_ffmpeg_suffix}")
-        string(JSON entry REMOVE "${entry}" sha256 matroska-padding.patch)
     endif()
     string(JSON ooa_manifest SET "${ooa_manifest}" FFmpeg "${entry}")
 endif()
@@ -53,6 +52,10 @@ if(ooa_host_ffmpeg OR TARGET ooa_io)
         ooa_install_ffmpeg_runtime("${ooa_ffmpeg_runtime}")
     endif()
     install(FILES "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1" DESTINATION "${ooa_notice_dir}/ffmpeg")
+    if(TARGET ooa_mpegh_fd)
+        install(FILES "${ooa_mpegh_aac_receipt}" "${PROJECT_SOURCE_DIR}/third_party/ffmpeg/MPEGH.md"
+            DESTINATION "${ooa_notice_dir}/ffmpeg")
+    endif()
 endif()
 if(TARGET ooa_adm_reader)
     file(READ "${ooa_adm_pin}" adm_pin)

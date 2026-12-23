@@ -176,7 +176,7 @@ class _FileIO:
 
     def __init__(self, directory: Path, core: C.CDLL):
         names = {"darwin": ("libooa_io.dylib",), "win32": ("ooa_io.dll", "libooa_io.dll")}.get(
-            sys.platform, ("libooa_io.so",))
+            sys.platform, ("libooa_io.so", "libooa_io.so.0"))
         for name in names:
             if (directory / name).is_file():
                 self._dll = C.CDLL(str(directory / name))

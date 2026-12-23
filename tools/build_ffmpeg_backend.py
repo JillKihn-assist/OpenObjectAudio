@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the pinned scalar E-AC-3 and DTS channel backend from a local archive.
+"""Build unmodified FFmpeg from a pinned local archive.
 The backend also holds FFmpeg's AAC decoder, which libiamf decodes IAMF's AAC-LC
 substreams with when its recipe is given this prefix (third_party/iamf).
 
@@ -47,12 +47,12 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-POSIX_TOOLS = ("sh", "make", "patch")
+POSIX_TOOLS = ("sh", "make")
 EXECUTABLE_SUFFIX = ".exe" if os.name == "nt" else ""
 
 
 def msys_tools(path):
-    """sh, make and patch from the first directory of a PATH value that holds all three
+    """sh and make from the first directory of a PATH value that holds both
     (MSYS2's usr/bin; a MinGW make alone or Git's sh alone does not qualify), by file, or
     None. tools/build_sdk.py records this selection in its cache identity."""
     for directory in filter(None, path.split(os.pathsep)):
@@ -64,14 +64,14 @@ def msys_tools(path):
 
 def posix_tools():
     """On Windows, FFmpeg's configure and Makefiles run in an MSYS2 shell with MSVC:
-    sh, make and patch come from msys_tools(), whose directory then precedes Windows' own
+    sh and make come from msys_tools(), whose directory then precedes Windows' own
     find and sort. compat/windows/mslink calls the link.exe beside cl."""
     if os.name != "nt":
         return {name: name for name in POSIX_TOOLS}, dict(os.environ)
     path = os.environ.get("PATH", "")
     tools = msys_tools(path)
     if not tools:
-        raise SystemExit("building FFmpeg with MSVC needs MSYS2's sh, make and patch in one PATH directory")
+        raise SystemExit("building FFmpeg with MSVC needs MSYS2's sh and make in one PATH directory")
     return tools, dict(os.environ, PATH=os.pathsep.join([str(Path(tools["sh"]).parent), path]))
 
 
@@ -114,25 +114,17 @@ def main():
     # support. It stays valid when the cache publishes the finished prefix.
     source = build / "src"
     (output / RELEASE).rename(source)
-    inputs = Path(__file__).resolve().parents[1] / "third_party" / "ffmpeg"
-    # Keep the exact modifications alongside their corresponding source.
-    materials = output / "ooa-inputs"
-    materials.mkdir()
-    patch_names = ["opus-hybrid-delay.patch"] if args.opus_reference else ["eac3-observer.patch"]
-    if args.with_file_io:
-        patch_names.append("matroska-padding.patch")
-    if args.macos_shared:
-        patch_names.append("macos-exports.patch")
-    patches = [Path(shutil.copy(inputs / name, materials)) for name in patch_names]
-    header = None if args.opus_reference else Path(shutil.copy(inputs / "ooa_eac3.h", materials))
-    for patch in patches:
-        with patch.open("rb") as data:
-            subprocess.run([tools["patch"], "-p1"], cwd=source, stdin=data, env=env, check=True)
-    if header:
-        shutil.copy(header, source / "libavcodec")
+    recipe = Path(__file__).resolve()
+    files = [recipe]
     if args.opus_reference:
         options = OPUS_REFERENCE_OPTIONS
     else:
+        # MPEG-H consumes generated data outside the upstream source tree.
+        extractor = recipe.with_name("extract_mpegh_aac.py")
+        pin = recipe.parents[1] / "third_party/ffmpeg/mpegh-aac-pinned.json"
+        tables = output / "share/ooa"
+        subprocess.run([sys.executable, "-B", extractor, args.archive, tables], check=True)
+        files.extend([extractor, pin, tables / "ooa_mpegh_aac.hpp", tables / "ooa-mpegh-aac.json"])
         options = [*OPTIONS, *(FILE_IO_OPTIONS if args.with_file_io else ["--disable-avformat"])]
     # MSVC builds use the DLL C runtime (-MD), as CMake's default for the libraries linked with them.
     platform_options = ["--toolchain=msvc", "--extra-cflags=-MD"] if windows else []
@@ -154,8 +146,6 @@ def main():
     with (output / "build.log").open("w") as log:
         subprocess.run([tools["make"], f"-j{args.jobs}", "install-libs", "install-headers"],
                        cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-    if header:
-        shutil.copy(header, output / "include" / "libavcodec")
     shutil.copy(source / "COPYING.LGPLv2.1", output)
     config = (build / "config.h").read_text().splitlines()
     effective = {name: next(line.split(" ", 2)[2].strip('"') for line in config
@@ -173,7 +163,7 @@ def main():
         # in Release. Strip before hashing so consumers link the recorded bytes.
         for path in artifacts:
             subprocess.run([objcopy, "--strip-debug", str(path)], check=True)
-    files = [*patches, *([header] if header else []), *artifacts, output / "COPYING.LGPLv2.1"]
+    files.extend([*artifacts, output / "COPYING.LGPLv2.1"])
     # System libraries the static archives need, as configure found them.
     extralibs = {}
     for line in (build / "ffbuild" / "config.mak").read_text().splitlines():
@@ -181,12 +171,11 @@ def main():
             if line.startswith(f"EXTRALIBS-{unit}="):
                 extralibs[unit] = line.split("=", 1)[1].split()
     report = {"release": RELEASE, "source": f"https://ffmpeg.org/releases/{RELEASE}.tar.xz",
-              "archive_sha256": ARCHIVE_SHA256, "configure": configure, **effective,
+              "archive_sha256": ARCHIVE_SHA256, "source_patches": [], "configure": configure, **effective,
               "file_io": args.with_file_io, "opus_reference": args.opus_reference, "extralibs": extralibs,
               "sha256": {p.name: digest(p) for p in files}}
     if args.macos_shared:
         report["linkage"] = "macos-shared"
-        report["sha256"]["build_ffmpeg_backend.py"] = digest(Path(__file__))
         install_names = {}
         for item in artifacts:
             identity = subprocess.check_output(["otool", "-D", item], text=True).splitlines()[1]

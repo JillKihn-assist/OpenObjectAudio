@@ -1,38 +1,97 @@
 class Libooa < Formula
-  desc "Object audio core library and elementary stream tools"
+  desc "Object audio decoding, rendering and transport library with command-line tools"
   homepage "https://github.com/SamKuler/OpenObjectAudio"
   url $url
   version "$version"
   sha256 "$sha256"
-  license "Apache-2.0"
+  # Apache-2.0 covers OOA. The Full build also uses third-party code and ETSI tables.
+  license :cannot_represent
 
   depends_on "cmake" => [:build, :test]
+  depends_on "python" => [:build, :test]
   depends_on :macos
 
-  # Keep the installed SDK's @rpath IDs and library digest intact.
+  # Keep the installed SDK's @rpath IDs and library digests intact.
   preserve_rpath
 
+$resources
+
   def install
-    system "cmake", "-S", ".", "-B", "build", *std_cmake_args
-    system "cmake", "--build", "build"
-    system "cmake", "--install", "build"
-    system "cmake", "--install", "build", "--component", "transport"
-    system "cmake", "--install", "build", "--component", "stream-tools"
+    Dir.mktmpdir("ooa-", HOMEBREW_TEMP) do |dir|
+      work = Pathname(dir)
+      materials = work/"materials"
+      materials.mkpath
+      ENV["GIT_NO_LAZY_FETCH"] = "1"
+      pins = JSON.parse(Utils.safe_popen_read("python3", "-B", "tools/build_sdk.py", "materials", "--config", "full"))
+      pins.each do |pin|
+        source = resource(pin.fetch("name")).cached_download
+        archive = materials/pin.fetch("sha256")
+        if source.directory?
+          git = pin.fetch("git")
+          system "git", "-C", source, "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+                 "archive", "--worktree-attributes", "--format=tar", "--prefix=#{git.fetch("prefix")}",
+                 "--output=#{archive}", git.fetch("commit"), *git.fetch("paths")
+        else
+          ln_s source, archive
+        end
+      end
+
+      # prepare authenticates the archive bytes (including git tarballs) before building.
+      config = work/"full.cmake"
+      system "python3", "-B", "tools/build_sdk.py", "prepare", "--config", "full",
+             "--materials", materials, "--cache", work/"cache", "--output", config, "--jobs", ENV.make_jobs.to_s
+      system "cmake", "-S", ".", "-B", "build", "-C", config, *std_cmake_args
+      system "cmake", "--build", "build"
+      system "cmake", "--install", "build"
+      system "cmake", "--install", "build", "--component", "transport"
+    end
+    (share/"OpenObjectAudio/examples/tests").install "tests/c_api_mono.ac3", "tests/c_api_room.ec3"
+  end
+
+  def caveats
+    <<~EOS
+      Third-party licenses and ETSI table notices are in #{opt_share}/OpenObjectAudio/licenses.
+      For Python, add #{opt_share}/OpenObjectAudio/python to your module search path
+      and load ooa.Library.from_prefix("#{opt_prefix}").
+    EOS
   end
 
   test do
-    system "cmake", "-S", share/"OpenObjectAudio/examples", "-B", ".", "-DCMAKE_PREFIX_PATH=#{prefix}"
-    system "cmake", "--build", ".", "--target", "ooa_c_capabilities"
+    data = share/"OpenObjectAudio"
+    system "cmake", "-S", data/"examples", "-B", ".", "-DCMAKE_PREFIX_PATH=#{prefix}"
+    system "cmake", "--build", ".", "--target", "ooa_c_capabilities", "ooa_c_render", "ooa_c_decode"
     caps = JSON.parse(shell_output("./ooa_c_capabilities"))
-    assert_equal version.to_s, caps["library_version"]
-    assert_equal caps["features"], JSON.parse(shell_output("#{bin}/ooa capabilities"))["features"]
-    assert_equal %w[dts_uhd_objects dts_uhd_sync truehd_decode], caps["features"].select { |_, v| v }.keys.sort
+    assert_equal version.to_s, caps.fetch("library_version")
+    assert_equal caps.fetch("features"), JSON.parse(shell_output("#{bin}/ooa capabilities")).fetch("features")
+    %w[joc oamd_render truehd_render adm_read iamf_decode oar_render mpegh_fd dts_decode].each do |feature|
+      assert caps.fetch("features").fetch(feature), feature
+    end
+    assert_equal [0.5, 0.0, -0.25, 0.0], shell_output("./ooa_c_render").split.map { |v| Float(v) }
 
-    # One six-block E-AC-3 header and opaque payload for the carrier packer.
-    (testpath/"sample.ec3").binwrite(["0b77001f3f80"].pack("H*").ljust(64, "\0"))
-    system bin/"ooa", "pack", "eac3", "sample.ec3", "capture.iec"
+    room = data/"examples/tests/c_api_room.ec3"
+    system "./ooa_c_decode", "--scene", "--chunk-size", "7", room
+    system bin/"ooa", "pack", "eac3", room, "capture.iec"
     input = JSON.parse(shell_output("#{bin}/ooa hdmi --inspect capture.iec")).fetch("input")
-    assert_equal 6, input["source_channels"]
-    assert_equal 48000, input["source_rate_hz"]
+    assert_equal 5, input.fetch("source_channels")
+    assert_equal 48000, input.fetch("source_rate_hz")
+
+    system "python3", "-I", "-B", "-c", <<~PYTHON, prefix, room
+      import hashlib, json, sys
+      from pathlib import Path
+      root = Path(sys.argv[1])
+      data = root / "share/OpenObjectAudio"
+      sys.path.insert(0, str(data / "python"))
+      import ooa
+      lib = ooa.Library.from_prefix(root)
+      manifest = json.loads((data / "licenses/manifest.json").read_text())
+      io = manifest["OpenObjectAudioIO"]
+      for path, receipt in ((lib.path, manifest["OpenObjectAudio"]), (root / "lib" / io["file"], io)):
+          assert hashlib.sha256(path.read_bytes()).hexdigest() == receipt["sha256"]
+      with lib.open(sys.argv[2], layout="7.1.4") as audio:
+          active = set()
+          while (block := audio.read(257)) is not None:
+              active.update(i for i, plane in enumerate(block.planes) if any(plane))
+          assert audio.frame_count == 2688 and active == {10, 11}
+    PYTHON
   end
 end

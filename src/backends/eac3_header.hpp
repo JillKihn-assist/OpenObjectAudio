@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <ooa/eac3_access_unit.hpp>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+namespace ooa::eac3 {
+
+struct Header {
+    Eac3StreamType stream_type{};
+    int substream_id{};
+    int acmod{};
+    bool lfeon{};
+    bool is_eac3{};
+    int num_blocks{};
+    int sample_rate{};
+    int fscod{}; // Base rate code 0..2, including fscod2 at half rate.
+    int sr_shift{};
+    bool channel_map_present{};
+    std::uint16_t channel_map{}; // Effective locations in TS 102 366 Table E.1.4 order.
+    std::array<int, 2> dialnorm{}; // Raw five-bit words, second programme only in dual mono.
+    std::array<std::optional<std::uint8_t>, 2> compr{};
+    bool eac3_extension_type_a{};
+    std::size_t bsi_end{}; // First bit of audfrm (E-AC-3) or audblk (AC-3), from syncword.
+    int parser_detail{};
+};
+
+// acmod is a three-bit code. Dual mono uses the L/R carrier slots until selection.
+[[nodiscard]] std::uint16_t default_channel_map(int acmod, bool lfeon) noexcept;
+[[nodiscard]] int fullband_channels(int acmod) noexcept;
+[[nodiscard]] int mapped_channel_count(std::uint16_t map) noexcept;
+
+// One complete big-endian syncframe. On failure only parser_detail is meaningful.
+[[nodiscard]] bool parse_header(std::span<const std::uint8_t> normalized, Header& out) noexcept;
+// Check the original frame after parsing, before any bitstream rewriting.
+[[nodiscard]] bool valid_crc(std::span<const std::uint8_t> normalized) noexcept;
+
+} // namespace ooa::eac3

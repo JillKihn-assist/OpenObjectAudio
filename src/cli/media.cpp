@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "media.hpp"
+#include "matroska_timing.hpp"
 extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/opt.h>
 }
 #include <algorithm>
-#include <charconv>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -16,7 +16,6 @@ extern "C" {
 namespace cli {
 namespace fs = std::filesystem;
 namespace {
-constexpr const char *matroska_options[] = {"ooa_export_block_padding", "ooa_strict_demux"};
 std::string utf8_path(const fs::path &path) {
     const auto text = path.u8string();
     return {reinterpret_cast<const char *>(text.data()), text.size()};
@@ -36,27 +35,15 @@ struct Dictionary {
 bool is_matroska(const AVFormatContext &context) {
     return std::string_view(context.iformat->name) == "matroska,webm";
 }
+}
+InputContext::InputContext() = default;
+InputContext::InputContext(InputContext &&) noexcept = default;
+InputContext::~InputContext() = default;
+void InputContext::reset() {
+    timing.reset();
+    format.reset();
+}
 
-int64_t matroska_ns(const AVDictionary *metadata, const char *key) {
-    const auto *field = av_dict_get(metadata, key, nullptr, 0);
-    if (!field) return 0;
-    const std::string_view value(field->value);
-    int64_t ns;
-    const auto end = value.data() + value.size();
-    const auto parsed = std::from_chars(value.data(), end, ns);
-    if (parsed.ec != std::errc{} || parsed.ptr != end)
-        throw std::runtime_error(std::string("invalid Matroska timing field ") + key);
-    return ns;
-}
-int64_t block_padding_ns(const AVPacket &packet) {
-    size_t size = 0;
-    const auto *data = av_packet_get_side_data(&packet, AV_PKT_DATA_STRINGS_METADATA, &size);
-    if (!data) return 0;
-    Dictionary fields;
-    av_check(av_packet_unpack_dictionary(data, size, &fields.entries), "read Matroska Block metadata");
-    return matroska_ns(fields.entries, "ooa_discard_padding_ns");
-}
-}
 void av_check(int code, const char *operation) {
     if (code >= 0) return;
     throw std::runtime_error(std::string(operation) + ": " + av_message(code));
@@ -76,18 +63,12 @@ bool InputFile::mov() const {
     return is_mov(*context_);
 }
 bool InputFile::matroska() const {
-    return is_matroska(*context_);
+    return bool(context_.timing);
 }
-int64_t InputFile::codec_delay_ns() const {
-    return matroska_ns(stream().metadata, "ooa_codec_delay_ns");
-}
-
 InputContext open_input(const fs::path &path, bool ignore_editlist) {
     if (!fs::is_regular_file(path)) throw std::runtime_error("input must be a local regular file");
     const auto filename = utf8_path(fs::absolute(path));
     Dictionary options;
-    for (const char *option : matroska_options)
-        av_check(av_dict_set(&options.entries, option, "1", 0), option);
     if (ignore_editlist)
         av_check(av_dict_set(&options.entries, "ignore_editlist", "1", 0), "preserve MOV samples");
     auto *context = avformat_alloc_context();
@@ -95,13 +76,10 @@ InputContext open_input(const fs::path &path, bool ignore_editlist) {
     // Preserve original container samples. The session frames raw byte chunks.
     context->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
     const int status = avformat_open_input(&context, filename.c_str(), nullptr, &options.entries);
-    InputContext input(context);
+    InputContext input;
+    input.format.reset(context);
     av_check(status, "open input");
-    if (is_matroska(*input)) {
-        for (const char *option : matroska_options)
-            if (av_dict_get(options.entries, option, nullptr, 0))
-                throw std::runtime_error(std::string("Matroska demuxer lacks option ") + option);
-    }
+    if (is_matroska(*input)) input.timing = std::make_unique<MatroskaTiming>(*input);
     return input;
 }
 
@@ -141,6 +119,7 @@ InputFile::InputFile(InputContext input, std::optional<unsigned> stream_index, P
     const auto *par = stream().codecpar;
     if (av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_ENCRYPTION_INIT_INFO))
         throw std::runtime_error("encrypted audio track");
+    if (context_.timing) delay_ns_ = context_.timing->select(index_);
     // Selection is final. Matroska can now skip the other tracks
     // before interpreting their Block lacing and padding.
     for (unsigned i = 0; i < context_->nb_streams; ++i)
@@ -148,11 +127,14 @@ InputFile::InputFile(InputContext input, std::optional<unsigned> stream_index, P
 }
 
 bool InputFile::read_demuxed(AVPacket *packet) {
+    auto *timing = context_.timing.get();
+    if (timing) timing->prepare();
     for (;;) {
         av_packet_unref(packet);
-        const int status = av_read_frame(context_.get(), packet);
+        const int status = av_read_frame(context_.format.get(), packet);
         if (status == AVERROR_EOF) {
             av_check(context_->pb->error, "read input");
+            if (timing) timing->check(nullptr);
             if (mov()) {
                 // MOV may report clean EOF while a complete indexed sample is absent.
                 // Check byte extents after reading, including any discovered fragment indexes.
@@ -180,6 +162,11 @@ bool InputFile::read_demuxed(AVPacket *packet) {
             throw InputError(OOA_UNSUPPORTED, "demux", file_position(packet->pos), "encrypted audio packet");
         if (packet->flags & AV_PKT_FLAG_CORRUPT)
             throw InputError(OOA_CORRUPT, "demux", file_position(packet->pos), "demuxer flagged corrupt audio packet");
+        if (timing) {
+            timing->check(packet);
+            // Native Block and track timings replace the per-lace packet trim.
+            av_packet_side_data_remove(packet->side_data, &packet->side_data_elems, AV_PKT_DATA_SKIP_SAMPLES);
+        }
         if (packet->size > 0) return true;
     }
 }
@@ -225,6 +212,10 @@ bool InputFile::queue_packet() {
     const auto begin = packet_end_;
     packet_end_ += static_cast<unsigned>(next->size);
     pending_.push_back({std::move(next), begin, packet_end_, {}});
+    if (const auto &timing = context_.timing) {
+        pending_.back().laces = timing->laces;
+        pending_.back().padding_ns = timing->padding_ns;
+    }
     if (!count_packet_samples_) map_samples(*pending_.back().packet);
     return true;
 }
@@ -235,8 +226,7 @@ const AVPacket *InputFile::peek_block_start() {
 }
 
 void InputFile::apply_block_padding(size_t laces) {
-    // The demuxer repeats the BlockGroup field on each lace.
-    const auto ns = block_padding_ns(*pending_.front().packet);
+    const auto ns = pending_.front().padding_ns;
     const auto pos = file_position(pending_.front().packet->pos);
     if (!ns) return;
     int rate = 0;
@@ -275,17 +265,10 @@ bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_paddin
     }
     if (!ready_) {
         if (pending_.empty() && !queue_packet()) return false;
-        size_t count = 1;
-        if (matroska()) {
-            const auto pos = pending_.front().packet->pos;
-            while (count < pending_.size() || queue_packet()) {
-                if (pending_[count].packet->pos != pos) break;
-                ++count;
-            }
-        }
+        const auto count = pending_.front().laces;
+        // read_demuxed verifies every declared lace, including premature EOF.
+        while (pending_.size() < count) queue_packet();
         if (count_packet_samples_) {
-            // The lookahead packet can start a different programme. Count
-            // complete AUs only for the Block being consumed.
             for (size_t i = 0; i < count; ++i) {
                 auto &entry = pending_[i];
                 entry.samples = {count_packet_samples_(*entry.packet, pcm_rate, frames_per_au), 0, pcm_rate};

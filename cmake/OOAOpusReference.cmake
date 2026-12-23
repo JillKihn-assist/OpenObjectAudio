@@ -10,7 +10,8 @@ string(JSON ooa_opus_reference_release GET "${ooa_opus_reference_manifest}" rele
 string(JSON ooa_opus_reference_built ERROR_VARIABLE ooa_opus_reference_error
     GET "${ooa_opus_reference_manifest}" opus_reference)
 string(JSON ooa_opus_reference_configure GET "${ooa_opus_reference_manifest}" configure)
-if(NOT ooa_opus_reference_release STREQUAL "ffmpeg-9.0.2" OR ooa_opus_reference_error OR NOT ooa_opus_reference_built
+string(JSON ooa_reference_patches LENGTH "${ooa_opus_reference_manifest}" source_patches)
+if(ooa_reference_patches OR NOT ooa_opus_reference_release STREQUAL "ffmpeg-9.0.2" OR ooa_opus_reference_error OR NOT ooa_opus_reference_built
         OR NOT ooa_opus_reference_configure MATCHES "\"--enable-encoder=aac\"")
     message(FATAL_ERROR "OOA_OPUS_REFERENCE_PREFIX needs FFmpeg 9.0.2 built with tools/build_ffmpeg_backend.py --opus-reference")
 endif()

@@ -419,7 +419,12 @@ if(OOA_FFMPEG_PREFIX)
             target_link_libraries(ooa_truehd_render_command PRIVATE ooa_timed_audio)
         endif()
     endif()
-    add_library(ooa_eac3_backend STATIC src/backends/ffmpeg_eac3_decoder.cpp src/backends/joc_payload_selection.cpp)
+    add_library(ooa_eac3_backend STATIC
+        src/backends/ffmpeg_eac3_decoder.cpp
+        src/backends/eac3_header.cpp
+        src/backends/eac3_allocation.cpp
+        src/backends/eac3_regions.cpp
+        src/backends/joc_payload_selection.cpp)
     target_link_libraries(ooa_eac3_backend PUBLIC ooa PRIVATE ooa_ffmpeg_dependencies)
     target_include_directories(ooa_eac3_backend PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/backends>"
@@ -427,12 +432,12 @@ if(OOA_FFMPEG_PREFIX)
     set_target_properties(ooa_eac3_backend PROPERTIES CXX_EXTENSIONS OFF)
     if(BUILD_TESTING)
         add_executable(ooa_ffmpeg_observer_tests tests/ffmpeg_observer_tests.cpp)
-        target_link_libraries(ooa_ffmpeg_observer_tests PRIVATE ooa ooa_ffmpeg_dependencies)
+        target_link_libraries(ooa_ffmpeg_observer_tests PRIVATE ooa_eac3_backend ooa_ffmpeg_dependencies)
         set_target_properties(ooa_ffmpeg_observer_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.ffmpeg_observer COMMAND ooa_ffmpeg_observer_tests)
 
         add_executable(ooa_ffmpeg_dependent_tests tests/ffmpeg_dependent_tests.cpp)
-        target_link_libraries(ooa_ffmpeg_dependent_tests PRIVATE ooa ooa_ffmpeg_dependencies)
+        target_link_libraries(ooa_ffmpeg_dependent_tests PRIVATE ooa_eac3_backend ooa_ffmpeg_dependencies)
         target_compile_definitions(ooa_ffmpeg_dependent_tests PRIVATE
             OOA_TEST_COUPLED_CORE="${PROJECT_SOURCE_DIR}/tests/fixtures/ffmpeg/coupled_core.ac3")
         set_target_properties(ooa_ffmpeg_dependent_tests PROPERTIES CXX_EXTENSIONS OFF)

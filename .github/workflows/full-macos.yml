@@ -31,41 +31,7 @@ jobs:
       # Fetch only the pinned material paths. libiamf's code tree excludes
       # the upstream conformance corpus.
       - name: Fetch pinned materials
-        run: |
-          set -euo pipefail
-          materials="$RUNNER_TEMP/materials"
-          mkdir -p "$materials"
-          python3 tools/build_sdk.py materials | python3 -c '
-          import json, sys
-          for row in json.load(sys.stdin):
-              git = row.get("git")
-              print(row["sha256"], row["url"], *((git["url"], git["commit"], git["prefix"], *git["paths"]) if git else ()))
-          ' | while read -r -a material; do
-            sha=${material[0]}
-            url=${material[1]}
-            if [ "${#material[@]}" -eq 2 ]; then
-              curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$materials/$sha" "$url"
-            else
-              tree="$RUNNER_TEMP/git-$sha"
-              repo=${material[2]}
-              commit=${material[3]}
-              prefix=${material[4]}
-              set -- "${material[@]:5}"
-              git init -q "$tree"
-              git -C "$tree" remote add origin "$repo"
-              git -C "$tree" fetch -q --depth 1 --filter=blob:none origin "$commit"
-              if [ "$#" -gt 0 ]; then
-                git -C "$tree" sparse-checkout set --no-cone '/.gitattributes' "$@"
-              fi
-              git -C "$tree" -c core.autocrlf=false checkout -q "$commit"
-              # Worktree attributes avoid unpacking paths outside the sparse checkout.
-              GIT_NO_LAZY_FETCH=1 git -C "$tree" -c core.autocrlf=false -c core.eol=lf archive \
-                --worktree-attributes --format=tar --prefix="$prefix" "$commit" "$@" > "$materials/$sha"
-              rm -rf "$tree"
-            fi
-            printf '%s  %s\n' "$sha" "$materials/$sha" | shasum -a 256 -c -
-          done
-          python3 tools/build_sdk.py materials --check "$materials" > /dev/null
+        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials"
 
       # A new runner image needs a new primary key for rebuilt prefixes.
       - name: Identify runner image
@@ -93,7 +59,7 @@ jobs:
 
       - name: Build, test, install and consume the full SDK
         run: |
-          python3 tools/build_sdk.py build --config full --variant release \
+          python3 tools/build_sdk.py build --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 3
           sdk="$RUNNER_TEMP/install/full-release"
@@ -114,7 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           for output in packages packages-again; do
-            python3 tools/build_sdk.py package --config full \
+            python3 tools/build_sdk.py package \
               --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --output "$RUNNER_TEMP/$output"
           done
           archive=$(find "$RUNNER_TEMP/packages" -name 'openobjectaudio-*.tar.gz' -type f)
@@ -148,7 +114,7 @@ jobs:
       - name: Rerun reuses every dependency
         run: |
           set -euo pipefail
-          python3 tools/build_sdk.py build --config full --variant release \
+          python3 tools/build_sdk.py build --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 3 --skip-tests
           python3 - "$RUNNER_TEMP/build/full-release/ooa-sdk-build.json" <<'EOF'

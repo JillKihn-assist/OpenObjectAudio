@@ -3,7 +3,7 @@ name: Distribution smoke tests
 'on':
   pull_request:
     paths: ['packaging/**', 'tools/apt_repo.py', '.github/workflows/distribution.yml', 'cmake/**',
-            'CMakeLists.txt', 'python/ooa/__init__.py']
+            'CMakeLists.txt', 'python/ooa/**', 'tools/build_*.py', 'tools/extract_*.py', 'third_party/**']
   push:
     branches: [main]
     paths-ignore: ['docs/**', '**.md']
@@ -15,15 +15,18 @@ permissions:
 jobs:
   debian-packages:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build the core packages
+      - name: Prepare the Full build and create binary packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv
+          sudo apt-get install -y build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv git patch curl
+          export OOA_MATERIALS="$RUNNER_TEMP/materials"
+          export OOA_CACHE="$RUNNER_TEMP/ooa-cache"
+          bash packaging/fetch_materials.sh "$OOA_MATERIALS"
           cp -R packaging/debian debian
           dpkg-buildpackage -b -us -uc -j3
       - name: Sign a local APT suite with an ephemeral test key
@@ -38,13 +41,22 @@ jobs:
           echo 'deb [signed-by=/tmp/ooa-apt/ooa-archive-keyring.gpg] file:/tmp/ooa-apt noble main' >/tmp/ooa.list
           opts=(-o Dir::Etc::sourcelist=/tmp/ooa.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
           sudo apt-get "${opts[@]}" update
+          sudo apt-get "${opts[@]}" install --no-install-recommends -y python3-ooa
+          /usr/bin/python3 -B - <<'PY'
+          import ooa
+          library = ooa.Library.from_prefix("/usr")
+          with library.open("tests/c_api_room.ec3", layout="5.1") as cursor:
+              if library.io_abi != (1, 1) or not any(map(any, cursor.read(1536).planes)):
+                  raise SystemExit("No decoded audio with the runtime packages alone")
+          PY
           sudo apt-get "${opts[@]}" install --no-install-recommends -y ooa libooa-dev
+          /usr/bin/python3 -B packaging/debian/test_install.py /usr
           /usr/bin/python3 -B packaging/test_install.py /usr
           sudo dpkg --audit
 
   homebrew:
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_ANALYTICS: '1'

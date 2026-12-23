@@ -58,11 +58,13 @@ public:
         context_->extradata_size = size;
         std::memcpy(context_->extradata, "OpusHead", 8);
         context_->extradata[8] = 1;
-        context_->extradata[9] = static_cast<std::uint8_t>(channels);
+        // FFmpeg 9.0.2 computes both CELT delay pointers on a hybrid packet.
+        // Request two output planes and verify the duplicate before reducing mono.
+        context_->extradata[9] = 2;
         const std::uint32_t input_rate = rate;
         for (int i = 0; i < 4; ++i) context_->extradata[12 + i] = static_cast<std::uint8_t>(input_rate >> (8 * i));
         context_->sample_rate = static_cast<int>(rate);
-        av_channel_layout_default(&context_->ch_layout, static_cast<int>(channels));
+        av_channel_layout_default(&context_->ch_layout, 2);
         CHECK(avcodec_open2(context_, codec, nullptr) == 0);
         packet_ = av_packet_alloc();
         frame_ = av_frame_alloc();
@@ -85,7 +87,10 @@ public:
             const int received = avcodec_receive_frame(context_, frame_);
             if (received == AVERROR(EAGAIN)) break;
             CHECK(received == 0);
-            CHECK(frame_->format == AV_SAMPLE_FMT_FLTP && frame_->ch_layout.nb_channels == int(channels_));
+            CHECK(frame_->format == AV_SAMPLE_FMT_FLTP && frame_->ch_layout.nb_channels == 2);
+            if (channels_ == 1)
+                CHECK(std::memcmp(frame_->extended_data[0], frame_->extended_data[1],
+                                  sizeof(float) * frame_->nb_samples) == 0);
             for (int n = 0; n < frame_->nb_samples; ++n)
                 for (unsigned c = 0; c < channels_; ++c)
                     out.push_back(reinterpret_cast<const float*>(frame_->extended_data[c])[n]);

@@ -40,7 +40,7 @@ struct Eac3DecodeDiagnostic {
     Eac3DecodeStatus status{};
     Eac3DecodeStage stage{};
     // Eac3Error for framing, Eac3SubstreamIssue for topology, AVERROR for codec calls,
-    // raw parser detail for BSI errors, decode_error_flags for corrupt output,
+    // syntax detail for BSI errors, decode_error_flags for corrupt output,
     // AVChannel for channel identity, EmdfError or FrameError.
     int detail{};
     std::uint64_t source_byte_offset{}; // Source syncframe or group start.
@@ -82,7 +82,7 @@ struct Eac3DecodeResult {
     explicit operator bool() const noexcept { return diagnostic.status == Eac3DecodeStatus::ok; }
 };
 
-// Serial host worker. The first AU in each epoch opens the configured decoder.
+// Serial host worker. Each coded source owns a decoder and its own overlap history.
 class FfmpegEac3Decoder {
 public:
     explicit FfmpegEac3Decoder(Eac3DecoderOptions options = {}, std::uint64_t epoch = 0,

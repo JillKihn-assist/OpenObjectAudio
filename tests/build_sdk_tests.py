@@ -200,8 +200,8 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.runs(), 2)
 
     def test_msys_tools_are_the_ones_ffmpeg_runs(self):
-        """Git's directory, first on PATH, holds an sh alone; MSYS2's holds sh, make and patch.
-        FFmpeg's recipe runs MSYS2's three (build_ffmpeg_backend.msys_tools), and the identity
+        """Git's directory, first on PATH, holds an sh alone; MSYS2's holds sh and make.
+        FFmpeg's recipe runs both tools from MSYS2 (build_ffmpeg_backend.msys_tools), and the identity
         records those: updating MSYS2's sh rebuilds, an unchanged selection reuses."""
         def tool(directory, name, version):
             path = directory / f"{name}{build_ffmpeg_backend.EXECUTABLE_SUFFIX}"
@@ -735,6 +735,27 @@ directory.mkdir()
                     for source in ("tests/installed", "tests/abi/1.4/clients"):
                         consumer = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo / source)])
                         self.assertIn(f"-DOOA_EXPECTED_FEATURES={features}", consumer)
+
+    def test_release_cache_matches_default_sdk(self):
+        # Consume the generated cache in CMake, including a path with literal CMake syntax.
+        case = self.base / "name with spaces ]=] ${value}"
+        initial = case / "release.cmake"
+        materials = ["--materials", str(self.materials), "--cache", str(case / "cache")]
+        with self.with_fft(), mock.patch("sys.stdout"):
+            self.assertEqual(build_sdk.main(["prepare", *materials, "--output", str(initial)]), 0)
+            self.assertEqual(build_sdk.main(["build", *materials, "--build", str(self.trees),
+                                             "--install", str(self.sdks)]), 0)
+        report = self.report()
+        self.assertEqual(report["features"], list(build_sdk.CONFIG_FEATURES["full"]))
+        self.assertTrue(all(item["reused"] for item in report["components"]))
+        (self.repo / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\nproject(release NONE)\n")
+        project = self.base / "package"
+        subprocess.run(["cmake", "-C", initial, "-S", self.repo, "-B", project], check=True, capture_output=True)
+        cache = build_sdk.cmake_cache(project)
+        expected = dict(flag[2:].split("=", 1) for flag in report["cmake_configure"] if flag.startswith("-DOOA_"))
+        for key, value in expected.items():
+            self.assertEqual(cache[key], value, key)
+        self.assertTrue((Path(cache["OOA_KISSFFT_PREFIX"]) / "lib.a").is_file())
 
     def test_reused_sdk_tree_clears_local_mpegh_tables(self):
         (self.repo / "CMakeLists.txt").write_text("""
@@ -1291,7 +1312,7 @@ class PackageTests(unittest.TestCase):
         notices = self.sdk / "share/OpenObjectAudio/licenses"
         (notices / "ffmpeg").mkdir()
         (notices / "ffmpeg/COPYING.LGPLv2.1").write_text("LGPL")
-        backend = {"archive_sha256": "b" * 64, "sha256": {"matroska-padding.patch": "d" * 64}}
+        backend = {"archive_sha256": "b" * 64, "source_patches": [], "sha256": {"libavformat.a": "d" * 64}}
         cli = notices.parent / "cli-licenses/ffmpeg.json"
         cli.parent.mkdir()
         cli.write_text(json.dumps(backend))
@@ -1305,6 +1326,16 @@ class PackageTests(unittest.TestCase):
         manifest.write_text(json.dumps(dependencies))
         report = {"io_enabled": True, "materials": {"ffmpeg": {"sha256": backend["archive_sha256"]}}}
         self.write_report(**report)
+        backend["source_patches"] = ["legacy.patch"]
+        manifest.write_text(json.dumps(dependencies))
+        cli.write_text(json.dumps(backend))
+        self.write_report(**report)
+        with self.assertRaisesRegex(build_sdk.BuildError, "unmodified FFmpeg"):
+            self.package("legacy-io")
+        backend["source_patches"] = []
+        manifest.write_text(json.dumps(dependencies))
+        cli.write_text(json.dumps(backend))
+        self.write_report(**report)
         package = self.package("with-io")
         with tarfile.open(package) as archive:
             name = package.name.removesuffix(".tar.gz")
@@ -1312,7 +1343,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(metadata["abi"], {"major": 1, "minor": 5})
         self.assertEqual(metadata["io_abi"], {"major": 1, "minor": 0})
         self.assertEqual(metadata["features"], [])
-        cli.write_text(json.dumps({**backend, "sha256": {"matroska-padding.patch": "e" * 64}}))
+        cli.write_text(json.dumps({**backend, "sha256": {"libavformat.a": "e" * 64}}))
         self.write_report(**report)
         with self.assertRaisesRegex(build_sdk.BuildError, "different FFmpeg builds"):
             self.package("mixed")
@@ -1390,6 +1421,7 @@ class PackageTests(unittest.TestCase):
                     "dependencies": {"FFmpeg": {"archive_sha256": "a" * 64},
                                      "qmf-kissfft": {"archive_sha256": "b" * 64}},
                     "licenses": [notices + name for name in ("qmf-kissfft/COPYING", "qmf-kissfft/BSD-3-Clause",
+                                                             "ffmpeg/ooa-mpegh-aac.json", "ffmpeg/MPEGH.md",
                                                              "ffmpeg/COPYING.LGPLv2.1")]}
         sdk_package.check_mpegh_fd(metadata)
         abi64 = {"major": 1, "minor": 64}

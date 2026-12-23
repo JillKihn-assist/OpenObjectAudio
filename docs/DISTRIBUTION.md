@@ -1,6 +1,8 @@
 # Homebrew 和 APT 发行
 
-首批包采用 Core 配置，包含 `libooa`、传输库、C11 头文件、CMake 配置、Python 绑定和命令行程序 `ooa`。Core 支持 TrueHD 裸流解码、DTS-UHD XLL 和通用场景。需要 [JOC 与 TrueHD 文件渲染](FILE_IO.md)的应用应使用 [Full SDK](SDK_BUILD.md)。
+Homebrew 和 APT 默认使用 [Full 配置](SDK_BUILD.md)，提供解码、空间与双耳渲染、IAMF/OAR、ADM、[文件接口](FILE_IO.md)、传输库、C11 头文件、CMake 配置、Python 绑定和命令行程序 `ooa`。可选实验解码器和需本地授权表的扩展按[支持矩阵](SUPPORT.md)单独启用。
+
+两个配方都调用 `tools/build_sdk.py prepare`，从已校验的源码生成 CMake 初始缓存，使用原版 FFmpeg 9.0.2。测试专用的 Opus/AAC 参考库只用于 SDK 回归。对外分发前应核对[第三方组件与标准表的分发条件](SDK_BUILD.md)并准备对应源码材料。
 
 下列流程在本地生成发行材料。[安装测试](../.github/workflows/distribution.yml)在临时环境中验证包和调用方。对外发行需要可访问的源码归档、独立 tap 或签名 APT 仓库。
 
@@ -10,6 +12,7 @@
 ooa --version
 ooa capabilities
 ooa probe input.thd
+ooa render tests/c_api_room.ec3 --target 7.1.4 --output room.wav
 ooa truehd decode --presentation 2 input.thd audio.s24le
 ooa streams inspect dts input.dts
 ooa pack eac3 input.ec3 room.iec
@@ -27,7 +30,7 @@ mkdir -p "$TAP/Formula"
 python3 packaging/homebrew/formula.py "$ARCHIVE" --url "$SOURCE_URL" > "$TAP/Formula/libooa.rb"
 ```
 
-[生成器](../packaging/homebrew/formula.py)从归档内的 CMake 工程读取版本，对归档原始字节计算 SHA-256。省略 `--url` 会生成仅供本机测试的 `file://` 地址。每次更新归档都应重新生成并验证配方。
+[生成器](../packaging/homebrew/formula.py)从归档内的 CMake 工程读取版本，对归档原始字节计算 SHA-256。省略 `--url` 会生成仅供本机测试的 `file://` 地址。资源列表来自同一版本的 `tools/build_sdk.py materials`。在离线环境下，传入 `--materials DIR` 使用本地已校验归档。每次更新归档都应重新生成并验证配方。
 
 ```sh
 brew install --build-from-source "$TAP_NAME/libooa"
@@ -41,21 +44,29 @@ python3 -B packaging/test_install.py "$prefix"
 
 ## Debian 和 Ubuntu
 
-在对应发行版和架构的干净源码目录中构建。预览模板使用 `0.2.0~preview2-1`，打包前检查 [changelog](../packaging/debian/changelog) 的版本、维护者和目标发行版。
+构建机需要 CMake 3.28+ 和 Python 3.12+。在对应发行版和架构的干净源码目录中构建。预览模板使用 `0.2.0~preview3-1`，打包前检查 [changelog](../packaging/debian/changelog) 的版本、维护者和目标发行版。
 
 ```sh
-sudo apt-get install build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv
+sudo apt-get install build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv curl git patch
+export OOA_MATERIALS="$PWD/../ooa-materials"
+export OOA_CACHE="$PWD/../ooa-cache"
+bash packaging/fetch_materials.sh "$OOA_MATERIALS"
 cp -R packaging/debian debian
 dpkg-buildpackage -b -us -uc -j3
 ```
 
 | 安装包 | 内容 |
 | --- | --- |
-| `libooa0` | 核心共享库 |
+| `libooa0` | Full 解码与渲染共享库 |
+| `libooa-io0` | 文件探测、分块读取、定位与 WAVE 导出 |
 | `libooa-transport1` | 独立传输库 |
-| `libooa-dev` | 头文件、链接名、两个 CMake 包、示例、许可与安装摘要 |
+| `libooa-dev` | 头文件、链接名、OpenObjectAudio（含 io 组件）与 OOATransport 的 CMake 配置、示例、许可与安装摘要 |
 | `ooa` | 命令行程序 |
 | `python3-ooa` | 系统 Python 模块，支持 `ooa.Library.from_prefix("/usr")` |
+
+Debian 包提供 Full 的 C 接口。实验性 OpenObjectAudioAdm 和 OpenObjectAudioIamf C++ SDK 随完整源码安装，Homebrew 配方也保留这两个组件。
+
+构建机可提前准备 `OOA_MATERIALS` 并从复制源码的步骤开始离线打包。CMake 消费方使用 `find_package(OpenObjectAudio CONFIG REQUIRED COMPONENTS io)` 和 `OOA::ooa_io`。仅运行 Python 程序时安装 `python3-ooa` 即可。
 
 已有 preview1 安装可通过 `apt install ooa` 替换旧命令包。传输库沿用 `libooa_transport_host.so.1` 和 `OOA::transport_host`，现有二进制和 CMake 消费方可继续使用。
 
@@ -80,6 +91,7 @@ Signed-By: /etc/apt/keyrings/ooa-archive-keyring.gpg
 ```sh
 sudo apt-get update
 sudo apt-get install ooa libooa-dev
+/usr/bin/python3 -B packaging/debian/test_install.py /usr
 /usr/bin/python3 -B packaging/test_install.py /usr
 ```
 

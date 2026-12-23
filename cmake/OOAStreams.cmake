@@ -119,10 +119,11 @@ if(OOA_DTS_ACE_TABLES_DIR)
         COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
 if(TARGET ooa_ffmpeg_dependencies)
-    # Reuse the spectral tables in the same AAC backend as IAMF.
+    # The MPEG-H spectral tables come from the pinned AAC source archive.
     string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
     if(TARGET kissfft::kissfft-double AND ooa_codecs MATCHES "\"--enable-decoder=aac\"")
         ooa_stream_module(mpegh_fd src/mpegh/fd.cpp src/mpegh/cpe.cpp src/mpegh/oam.cpp src/mpegh/interaction.cpp)
+        target_include_directories(ooa_mpegh_fd PRIVATE "${ooa_mpegh_aac_dir}")
         target_link_libraries(ooa_mpegh_fd PUBLIC ooa_mhas PRIVATE ooa_ffmpeg_dependencies kissfft::kissfft-double)
         target_link_libraries(ooa_streams_command PRIVATE ooa_mpegh_fd)
         target_compile_definitions(ooa_streams_command PRIVATE OOA_HAVE_MPEGH_FD)
@@ -328,6 +329,10 @@ if(TARGET ooa_container_io OR TARGET ooa_dts_decoder OR TARGET ooa_mpegh_fd)
         CONTENT "${ooa_ffmpeg_file_identity}\n")
     install(FILES "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json" "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1"
         DESTINATION "${ooa_stream_docs}/ffmpeg" COMPONENT stream-tools EXCLUDE_FROM_ALL)
+    if(TARGET ooa_mpegh_fd)
+        install(FILES "${ooa_mpegh_aac_receipt}" "${PROJECT_SOURCE_DIR}/third_party/ffmpeg/MPEGH.md"
+            DESTINATION "${ooa_stream_docs}/ffmpeg" COMPONENT stream-tools EXCLUDE_FROM_ALL)
+    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -467,6 +472,11 @@ if(BUILD_TESTING)
     ooa_stream_test(mhas_probe ooa_mhas)
     if(TARGET ooa_mpegh_fd)
         ooa_stream_test(mpegh_cpe ooa_mpegh_fd)
+        if(EXISTS "${OOA_FFMPEG_PREFIX}/build/src/libavcodec/aactab.c")
+            add_test(NAME ooa.mpegh_aac COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/mpegh_aac.py"
+                "${OOA_FFMPEG_PREFIX}/build/src/libavcodec/aactab.c")
+        endif()
         add_test(NAME ooa.mpegh_fd_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_fd_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_windows COMMAND "${Python3_EXECUTABLE}" -B

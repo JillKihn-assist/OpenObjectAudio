@@ -3,9 +3,11 @@ Section: libs
 Priority: optional
 Maintainer: OpenObjectAudio maintainers <SamKuler@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13),
-               cmake (>= 3.20),
+               cmake (>= 3.28),
                dh-python,
-               python3-all (>= 3.9)
+               git,
+               patch,
+               python3-all (>= 3.12)
 Standards-Version: 4.7.2
 Rules-Requires-Root: no
 Homepage: https://github.com/SamKuler/OpenObjectAudio
@@ -14,9 +16,17 @@ Package: libooa0
 Architecture: any
 Multi-Arch: same
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Description: OpenObjectAudio core runtime
- The versioned C interface provides raw TrueHD decoding, DTS-UHD XLL
- object access and scene frames. This build uses the core profile.
+Description: OpenObjectAudio decoding and rendering runtime
+ The Full build provides a versioned C interface for E-AC-3/JOC and TrueHD
+ decoding, scene rendering, DTS, MPEG-H FD, IAMF and ADM processing.
+
+Package: libooa-io0
+Architecture: any
+Multi-Arch: same
+Depends: libooa0 (>= ${source:Version}), ${shlibs:Depends}, ${misc:Depends}
+Description: OpenObjectAudio file I/O runtime
+ The file C interface provides local stream probing, PCM reading, seeking
+ and WAVE export using the OpenObjectAudio decoding and rendering library.
 
 Package: libooa-transport1
 Provides: libooa-transport-host1 (= ${binary:Version})
@@ -33,20 +43,23 @@ Package: libooa-dev
 Section: libdevel
 Architecture: any
 Depends: libooa0 (= ${binary:Version}),
+         libooa-io0 (= ${binary:Version}),
          libooa-transport1 (= ${binary:Version}),
          python3-ooa (= ${source:Version}),
          ${misc:Depends}
-Description: OpenObjectAudio core and transport development files
+Description: OpenObjectAudio C development files
  Public headers, linker symlinks, CMake package configurations and
- consumer examples for the core and transport libraries.
+ consumer examples for the core, file I/O and transport libraries.
 
 Package: python3-ooa
 Section: python
 Architecture: all
-Depends: libooa0 (>= ${source:Version}), ${python3:Depends}, ${misc:Depends}
+Depends: libooa0 (>= ${source:Version}),
+         libooa-io0 (>= ${source:Version}),
+         ${python3:Depends}, ${misc:Depends}
 Description: Python 3 bindings for OpenObjectAudio
- The ooa module accesses the installed core C interface with ctypes.
- Applications select the shared library by path.
+ The ooa module loads the core and file I/O C interfaces with ctypes.
+ Use ooa.Library.from_prefix("/usr") to select the installed libraries.
 
 Package: ooa
 Breaks: ooa-tools (<< 0.2.0~preview2-1)
@@ -55,5 +68,5 @@ Section: sound
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Description: OpenObjectAudio command-line interface
- Inspect and decode TrueHD and other elementary streams, package compressed
- audio as IEC 61937 bursts and inspect HDMI carriers with ooa.
+ Inspect, decode and render local audio files, package compressed audio
+ as IEC 61937 bursts and inspect HDMI carriers with ooa.

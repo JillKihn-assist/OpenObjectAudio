@@ -36,7 +36,18 @@ Packet make_packet();
 struct InputContextDelete {
     void operator()(AVFormatContext *p) const { avformat_close_input(&p); }
 };
-using InputContext = std::unique_ptr<AVFormatContext, InputContextDelete>;
+class MatroskaTiming;
+struct InputContext {
+    std::unique_ptr<AVFormatContext, InputContextDelete> format;
+    std::unique_ptr<MatroskaTiming> timing;
+    InputContext();
+    InputContext(InputContext &&) noexcept;
+    ~InputContext();
+    void reset();
+    AVFormatContext *operator->() const { return format.get(); }
+    AVFormatContext &operator*() const { return *format; }
+    explicit operator bool() const { return bool(format); }
+};
 InputContext open_input(const std::filesystem::path &path, bool ignore_editlist = false);
 bool supported_audio(const AVCodecParameters &codec);
 bool is_mov(const AVFormatContext &context);
@@ -75,13 +86,15 @@ class InputFile {
     bool raw() const;
     bool mov() const;
     bool matroska() const;
-    int64_t codec_delay_ns() const;
+    int64_t codec_delay_ns() const { return delay_ns_; }
 
   private:
     struct PendingPacket {
         Packet packet;
         uint64_t begin, end;
         PacketSamples samples;
+        unsigned laces{1};
+        int64_t padding_ns{};
     };
     bool queue_packet();
     void map_samples(const AVPacket &packet);
@@ -90,6 +103,7 @@ class InputFile {
     InputContext context_;
     decltype(PacketCodec::sample_count) count_packet_samples_;
     int index_{};
+    int64_t delay_ns_{};
     ooa::Eac3StreamFramer framer_;
     std::deque<PendingPacket> pending_;
     size_t ready_{};

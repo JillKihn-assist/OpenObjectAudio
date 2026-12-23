@@ -23,7 +23,7 @@ build/ooa probe --oamd program.bin --anchor-au 1 --sample-offset 7 objects.thd
 
 裸文件的独立检查、解码、渲染与 MAT 封装工具使用文件绝对字节位置。`ooa` 的 `byte_coordinates=elementary`、[跳转索引](../../include/ooa/truehd_seek.hpp)和宿主 API 从首个 AU 计数。随机读取原文件时由工具加回前缀长度。MKV 和 MP4 轨道以及 C 接口只接收编码音频。
 
-带文件 I/O 的 [FFmpeg 前缀](../../third_party/ffmpeg/README.md)启用本地容器输入。FFmpeg 负责解封装，PCM 和对象信号由 OOA 还原。安装的 `ooa` 通过 [C ABI 1.7](../HOST_API.md#truehd-的-c-接口) 读取同一音轨。解码可用 `read` 或 `full` SDK，渲染需要相应后端。
+带文件 I/O 的[原版 FFmpeg 前缀](../../third_party/ffmpeg/README.md)启用本地容器输入。libavformat 负责解封装，OOA 按[原始 Matroska 时间字段](../HOST_API.md#matroska-时间处理)核对轨道和块，使用原生解码器还原 PCM 和对象信号。安装的 `ooa` 通过 [C ABI 1.7](../HOST_API.md#truehd-的-c-接口) 读取同一音轨。解码可用 `read` 或 `full` SDK，渲染需要相应后端。
 
 ```sh
 ooa tracks movie.mkv
@@ -363,7 +363,7 @@ FBA 的 `substream_info` 最高位标记 16 声道呈现存在，实际路数为
 
 | 候选 | 接口和取舍 |
 | --- | --- |
-| [FFmpeg n9.0.2](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/mlpdec.c#L408-L419) | 标记 `AV_PROFILE_TRUEHD_ATMOS` 后把解码子流上限设为索引 2。可另构建为基础 PCM 对照。[OOA 当前配方](../../tools/build_ffmpeg_backend.py)没有启用 TrueHD 解码。[许可](https://ffmpeg.org/legal.html)随构建选项核对，该文件为 LGPL-2.1-or-later。 |
+| [FFmpeg n9.0.2](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/mlpdec.c#L408-L419) | 标记 `AV_PROFILE_TRUEHD_ATMOS` 后把解码子流上限设为索引 2。[OOA 的 `--with-file-io` 配方](../../tools/build_ffmpeg_backend.py)启用该声道解码器，可用作基础 PCM 对照。OOA 的第四呈现由原生解码器处理。[许可](https://ffmpeg.org/legal.html)随构建选项核对，该文件为 LGPL-2.1-or-later。 |
 | [LibTrueHD 75d2090](https://github.com/superuser404notfound/LibTrueHD/blob/75d2090039f09a52ac7bcc81e78fb2dafb1371af/include/truehd_atmos.h#L1-L38) | C API v2 可交付平面 float、元素和更新，采用借用缓冲及自动跳过损坏数据的策略。[MIT 包装层的固定分支](https://github.com/superuser404notfound/LibTrueHD/blob/75d2090039f09a52ac7bcc81e78fb2dafb1371af/Cargo.toml#L1-L31)默认关闭矩阵插值，影响带插值的对象 PCM。可参考接口，和 truehd 共用解码来源。 |
 | [SpatialAudioBridge fb8f48c](https://github.com/kristofferR/SpatialAudioBridge/blob/fb8f48ce4dcabfa288057f47a79f740cc6cac899/Rust/SpatialAudioCore/include/SpatialAudioCore/SpatialAudioCore.h#L17-L31) | C 回调交付目标 PCM，可参考[中途接入和恢复测试](https://github.com/kristofferR/SpatialAudioBridge/blob/fb8f48ce4dcabfa288057f47a79f740cc6cac899/docs/validation.md#L17-L26)。[核心清单](https://github.com/kristofferR/SpatialAudioBridge/blob/fb8f48ce4dcabfa288057f47a79f740cc6cac899/Rust/SpatialAudioCore/Cargo.toml)为 Apache-2.0，另依赖 truehd 分支和 dca。 |
 | [oadec 9592dc1](https://github.com/blast1see/oadec/blob/9592dc198e078647ff8e9ea0c5ed90c45185571d/crates/oadec-truehd/src/lib.rs#L40-L57) | 另一套 Rust 解码器，导出 `Decoder`、`MultiDecoder`、呈现和 ISF 身份。工作区 [0.14.0，GPL-3.0-only](https://github.com/blast1see/oadec/blob/9592dc198e078647ff8e9ea0c5ed90c45185571d/Cargo.toml#L19-L25)，定位为外部差分工具，保留独立的原始信号参考。 |

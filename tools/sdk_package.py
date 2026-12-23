@@ -133,8 +133,9 @@ def check_mpegh_fd(metadata: dict) -> None:
     archive = metadata["materials"].get("ffmpeg")
     if not archive or metadata["dependencies"].get("FFmpeg", {}).get("archive_sha256") != archive:
         raise BuildError("MPEG-H spectral table source differs from the SDK materials")
-    if "share/OpenObjectAudio/licenses/ffmpeg/COPYING.LGPLv2.1" not in metadata["licenses"]:
-        raise BuildError("missing FFmpeg license file")
+    for name in ("COPYING.LGPLv2.1", "ooa-mpegh-aac.json", "MPEGH.md"):
+        if f"share/OpenObjectAudio/licenses/ffmpeg/{name}" not in metadata["licenses"]:
+            raise BuildError(f"missing MPEG-H spectral table notice: {name}")
     check_kissfft(metadata)
 
 
@@ -433,6 +434,11 @@ def package(args) -> int:
         # directory of the build machine; nothing reads them to find files.
         "build_paths_in_binaries": binary_leaks,
     }
+    # A previous checkout may have left a tested SDK under the same configuration name.
+    dependencies = metadata["dependencies"]
+    for consumer in (dependencies, dependencies.get("OpenObjectAudioIO", {})):
+        if "FFmpeg" in consumer and consumer["FFmpeg"].get("source_patches") != []:
+            raise BuildError("rebuild the SDK with unmodified FFmpeg before packaging")
     io_abi = check_io(sdk, metadata, listing["files"])
     if bool(io_abi) != report.get("io_enabled", False):
         raise BuildError("file I/O installation differs from the build report")
@@ -765,7 +771,7 @@ def verify(args) -> int:
 
 def add_commands(commands) -> None:
     pack = commands.add_parser("package", help="pack a built, tested and published release SDK into one archive")
-    pack.add_argument("--config", choices=tuple(build_sdk.CONFIG_FEATURES), required=True)
+    pack.add_argument("--config", choices=tuple(build_sdk.CONFIG_FEATURES), default="full")
     pack.add_argument("--build", type=Path, required=True, help="the --build directory of the build")
     pack.add_argument("--install", type=Path, required=True, help="the --install directory of the build")
     pack.add_argument("--output", type=Path, required=True, help="directory for the archive and its records")

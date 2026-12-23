@@ -48,7 +48,7 @@ ENV_VARIABLES = ("CC", "CXX", "CPPFLAGS", "CFLAGS", "CXXFLAGS", "LDFLAGS", "AR",
 # The MSVC compiler, linker and librarian the Windows builds call from PATH (CMake when no
 # CC/CXX is set, FFmpeg's MSVC toolchain always).
 MSVC_TOOLS = ("cl", "link", "lib") if os.name == "nt" else ()
-# FFmpeg's recipe on Windows runs sh, make and patch from one MSYS2 directory, which need
+# FFmpeg's recipe on Windows runs sh and make from one MSYS2 directory, which need
 # not be the first sh on PATH (Git's).
 MSYS_TOOLS = os.name == "nt"
 # What CMake selects when a recipe configures: a Visual Studio generator picks its instance
@@ -257,14 +257,14 @@ def components() -> list[Component]:
         Component("kissfft", ["kissfft"], ["tools/build_kissfft.py", "third_party/kissfft/pinned.json"],
                   [[py, "tools/build_kissfft.py", "{kissfft}", "{prefix}"]], cmake="OOA_KISSFFT_PREFIX"),
         Component("ffmpeg-file-io", ["ffmpeg"],
-                  ["tools/build_ffmpeg_backend.py", "third_party/ffmpeg/eac3-observer.patch",
-                   "third_party/ffmpeg/matroska-padding.patch", "third_party/ffmpeg/ooa_eac3.h"],
+                  ["tools/build_ffmpeg_backend.py", "tools/extract_mpegh_aac.py",
+                   "third_party/ffmpeg/mpegh-aac-pinned.json"],
                   [[py, "tools/build_ffmpeg_backend.py", "--with-file-io", "--archive", "{ffmpeg}",
                     "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_FFMPEG_PREFIX"),
         # The reference codecs of the IAMF tests from the same release: FFmpeg's own Opus
         # decoder and AAC encoder and decoder; nothing links them into the installed SDK.
         Component("opus-reference", ["ffmpeg"],
-                  ["tools/build_ffmpeg_backend.py", "third_party/ffmpeg/opus-hybrid-delay.patch"],
+                  ["tools/build_ffmpeg_backend.py"],
                   [[py, "tools/build_ffmpeg_backend.py", "--opus-reference", "--archive", "{ffmpeg}",
                     "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_OPUS_REFERENCE_PREFIX"),
         Component("cli-boost", ["boost"], ["tools/build_cli_boost.py", "third_party/libear/pinned.json"],
@@ -828,29 +828,13 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         raise
 
 
-def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: dict) -> int:
+def dependency_options(args, cache_root, report, log, machine):
+    """Resolve the same pinned inputs for an SDK or a packaging build."""
     pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf, args.with_ac4_ajoc)
-    report.update({"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
-                    "source": str(ROOT), "revision": source_revision(),
-                    "paths": {"cache": str(cache_root), "build": str(build_dir), "install": str(final),
-                              "materials": [str(d.resolve()) for d in args.materials]}})
-    logs: list[str] = []
-
-    def log(message: str) -> None:
-        logs.append(message)
-        print(f"[build_sdk] {message}", flush=True)
-
-    name = f"{args.config}-{args.variant}"
-    install_root = final.parent
-    build_type = "Debug" if args.variant == "sanitize" else "Release"
-    features = list(CONFIG_FEATURES[args.config])
-    if args.with_ac4_asf or args.with_ac4_ajoc:
-        features.extend(("ac4_asf", *AC4_ASF_EXTENSIONS))
-    if args.with_ac4_ajoc:
-        features.extend(("ac4_ajoc_objects", *AC4_AJOC_EXTENSIONS))
-    joc_signal = "joc" in features
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
                                          args.with_ac4_asf, args.with_ac4_ajoc)
+    if args.command == "prepare":
+        selected = [component for component in selected if component.name != "opus-reference"]
     needed = sorted({material for component in selected for material in component.materials})
     # Only forward archives consumed by this configuration, even in a shared materials directory.
     pins = {material: pins[material] for material in needed}
@@ -862,7 +846,6 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     mismatched = mismatched_materials([d.resolve() for d in args.materials], pins,
                                       [pin["name"] for pin in missing])
     report["mismatched_materials"] = mismatched
-    machine = toolchain()
     report["platform"] = platform_summary(machine)
     cache = Cache(cache_root, log, machine)
     prefixes: dict[str, str] = {}
@@ -885,7 +868,6 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     if blocked:
         # A file with the expected name but other content is reported apart from an absent one.
         report["status"] = "digest_mismatch" if mismatched else "missing_materials"
-        write_report(build_dir, report, log)
         wrong = {row["name"]: row for row in mismatched}
         for pin in missing:
             if pin["name"] in wrong:
@@ -895,9 +877,69 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
                 continue
             source = pin.get("url") or f"generate with {pin['generator']}"
             print(f"missing material {pin['name']}: {source} sha256 {pin['sha256']}", file=sys.stderr)
-        return 4 if mismatched else 3
+        return (4 if mismatched else 3), []
 
     io_enabled = "OOA_FFMPEG_PREFIX" in prefixes and not args.without_io
+    joc_signal = "joc" in CONFIG_FEATURES[args.config]
+    options = ["-DOOA_BUILD_STREAMS=ON",
+               f"-DOOA_BUILD_IO={'ON' if io_enabled else 'OFF'}",
+               # A reused tree may still point to local-only HOA or FDP tables.
+               "-DOOA_MPEGH_HOA_NODES=", "-DOOA_MPEGH_HOA_HUFFMAN=", "-DOOA_MPEGH_HOA_CODEBOOK=", "-DOOA_MPEGH_FDP=",
+               f"-DOOA_BUILD_JOC_SIGNAL={'ON' if joc_signal else 'OFF'}",
+               f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
+    options += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]
+    options.append(f"-DOOA_ETSI_ISF_ARCHIVE={archives.get('etsi-isf', '')}")
+    options.append(f"-DOOA_AC4_ASF_ARCHIVE={archives.get('etsi-ac4-asf', '')}")
+    options.append(f"-DOOA_AC4_AJOC_PDF={archives.get('etsi-ac4-ajoc-pdf', '')}")
+    return 0, options
+
+
+def prepare(args):
+    """Write a CMake initial cache. Release packagers own the final install layout."""
+    def log(message):
+        print(f"[build_sdk] {message}", flush=True)
+
+    status, options = dependency_options(args, args.cache.resolve(), {}, log, toolchain())
+    if status:
+        return status
+    lines = ["# Generated by tools/build_sdk.py prepare"]
+    for option in options:
+        key, value = option[2:].split("=", 1)
+        # Bracket arguments preserve literal spaces, backslashes and CMake variables.
+        delimiter = "="
+        while "]" + delimiter + "]" in value:
+            delimiter += "="
+        lines.append(f'set({key} [{delimiter}[{value}]{delimiter}] CACHE STRING "" FORCE)')
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return 0
+
+
+def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: dict) -> int:
+    report.update({"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
+                    "source": str(ROOT), "revision": source_revision(),
+                    "paths": {"cache": str(cache_root), "build": str(build_dir), "install": str(final),
+                              "materials": [str(d.resolve()) for d in args.materials]}})
+    logs: list[str] = []
+
+    def log(message: str) -> None:
+        logs.append(message)
+        print(f"[build_sdk] {message}", flush=True)
+
+    name = f"{args.config}-{args.variant}"
+    install_root = final.parent
+    build_type = "Debug" if args.variant == "sanitize" else "Release"
+    features = list(CONFIG_FEATURES[args.config])
+    if args.with_ac4_asf or args.with_ac4_ajoc:
+        features.extend(("ac4_asf", *AC4_ASF_EXTENSIONS))
+    if args.with_ac4_ajoc:
+        features.extend(("ac4_ajoc_objects", *AC4_AJOC_EXTENSIONS))
+    machine = toolchain()
+    status, options = dependency_options(args, cache_root, report, log, machine)
+    if status:
+        write_report(build_dir, report, log)
+        return status
+    io_enabled = "-DOOA_BUILD_IO=ON" in options
     env = variant_environment(args.variant)
     if args.variant == "sanitize":
         # Keep Debug assertions and sanitizer coverage while inlining the
@@ -907,17 +949,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     tree_identity = {"schema": SCHEMA, "variant": args.variant, "build_type": build_type,
                      "environment": selected_environment(env), "toolchain": machine}
     report["build_tree"] = prepare_tree(build_dir, tree_identity, log)
-    configure = ["cmake", "-S", str(ROOT), "-B", str(build_dir), f"-DCMAKE_BUILD_TYPE={build_type}",
-                 "-DOOA_BUILD_STREAMS=ON",
-                 f"-DOOA_BUILD_IO={'ON' if io_enabled else 'OFF'}",
-                 # A reused tree may still point to local-only HOA or FDP tables.
-                 "-DOOA_MPEGH_HOA_NODES=", "-DOOA_MPEGH_HOA_HUFFMAN=", "-DOOA_MPEGH_HOA_CODEBOOK=", "-DOOA_MPEGH_FDP=",
-                 f"-DOOA_BUILD_JOC_SIGNAL={'ON' if joc_signal else 'OFF'}",
-                 f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
-    configure += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]
-    configure.append(f"-DOOA_ETSI_ISF_ARCHIVE={archives.get('etsi-isf', '')}")
-    configure.append(f"-DOOA_AC4_ASF_ARCHIVE={archives.get('etsi-ac4-asf', '')}")
-    configure.append(f"-DOOA_AC4_AJOC_PDF={archives.get('etsi-ac4-ajoc-pdf', '')}")
+    configure = ["cmake", "-S", str(ROOT), "-B", str(build_dir), f"-DCMAKE_BUILD_TYPE={build_type}", *options]
     report["cmake_configure"] = configure
     (build_dir / TREE_RECORD).unlink(missing_ok=True)
     run(configure, log, env=env)
@@ -1048,6 +1080,11 @@ def write_report(build_dir: Path, report: dict, log) -> None:
 
 def materials(args) -> int:
     pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf, args.with_ac4_ajoc)
+    if args.config != "full":
+        _, every = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
+                                     args.with_ac4_asf, args.with_ac4_ajoc)
+        needed = {key for component in every for key in component.materials}
+        pins = {k: v for k, v in pins.items() if k in needed}
     directories = [d.resolve() for d in args.check] if args.check else []
     present = scan_materials(directories, pins) if args.check else {}
     absent = [name for name in pins if name not in present]
@@ -1128,12 +1165,20 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("materials", help="list the pinned archives the full SDK needs")
     listing.add_argument("--check", type=Path, action="append", help="report which archives a directory holds")
+    listing.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="full")
+    prep = commands.add_parser("prepare", help="prepare pinned release dependencies for CMake -C")
+    prep.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="full")
+    prep.add_argument("--materials", type=Path, action="append", default=[])
+    prep.add_argument("--cache", type=Path, required=True)
+    prep.add_argument("--output", type=Path, required=True, help="generated initial CMake cache")
+    prep.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    prep.set_defaults(variant="release", without_io=False)
     sdk = commands.add_parser("build", help="build dependencies, then build, test, install and consume the SDK")
-    sdk.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="core",
+    sdk.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="full",
                      help="core: native TrueHD decoding and DTS-UHD XLL objects; "
                           "read: core plus E-AC-3/JOC and DTS channel decoding and ADM reading; "
                           "adm-read: core plus ADM reading; full: every backend")
-    for command in (listing, sdk):
+    for command in (listing, sdk, prep):
         command.add_argument("--with-dts-core", action="store_true",
                              help="include native DTS Core tables from a local ETSI TS 102 114 V1.6.1 PDF")
         command.add_argument("--with-dts-vq", action="store_true",
@@ -1168,7 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
     import sdk_package
     sdk_package.add_commands(commands)
     args = parser.parse_args(argv)
-    if args.command in ("build", "materials") and args.with_dts_vq:
+    if args.command in ("build", "materials", "prepare") and args.with_dts_vq:
         args.with_dts_core = True
     if args.command == "materials":
         return materials(args)
@@ -1185,6 +1230,16 @@ def main(argv: list[str] | None = None) -> int:
     if not args.materials and (args.config != "core" or args.with_dts_core or args.with_dts_ace
                                or args.with_ac4_asf or args.with_ac4_ajoc):
         parser.error(f"--config {args.config} needs --materials")
+    if args.command == "prepare":
+        if contains(ROOT, args.cache.resolve()):
+            parser.error("keep the dependency cache outside the source tree")
+        if contains(args.cache.resolve(), args.output.resolve()):
+            parser.error("keep the initial CMake file outside the dependency cache")
+        try:
+            return prepare(args)
+        except BuildError as error:
+            print(f"[build_sdk] error: {error}", file=sys.stderr)
+            return 1
     if args.config != "core" and args.variant == "sanitize" and os.name == "nt":
         # The sanitizer flags of the dependency recipes are GCC/Clang options.
         parser.error(f"on Windows the {args.config} configuration is built as --variant release")

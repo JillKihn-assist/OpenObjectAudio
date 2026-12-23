@@ -11,7 +11,7 @@ import tempfile
 from threading import Barrier
 import unittest
 
-from cli_tests import eac3_crc, ebml, matroska, matroska_tracks, mkv_audio, mkv_block, put_bits
+from cli_tests import ROOM_44100, eac3_crc, ebml, matroska, matroska_tracks, mkv_audio, mkv_block, put_bits
 from python_wrapper_tests import preload_sanitizer, wav_planes
 
 ROOM = Path(__file__).with_name("c_api_room.ec3")
@@ -259,8 +259,10 @@ class FileTests(unittest.TestCase):
         with lib.open(self.raw, layout="5.1") as audio:
             self.drain(audio, ref)
 
-        other_rate = patch_frame(ROOM.read_bytes(), (32, 2, 1))
-        self.raw.write_bytes(ROOM.read_bytes() + other_rate)
+        with lib.open(ROOM_44100, layout="5.1") as other_rate:
+            self.assertEqual(other_rate.sample_rate, 44100)
+            self.assertTrue(other_rate.read(AU).sample_count)
+        self.raw.write_bytes(ROOM.read_bytes() + ROOM_44100.read_bytes())
         with lib.open(self.raw, layout="5.1") as audio:
             pos = self.read_block(audio, ref, 0, 127).sample_count
             with self.assertRaises(ooa.Error):
@@ -338,9 +340,8 @@ class FileTests(unittest.TestCase):
                     with self.assertRaises(ooa.Error) as failure:
                         self.drain(audio, expected, pos)
                     self.check_failed_reads(audio, failure.exception)
-                    offset = failure.exception.diagnostic["byte"]
-                    self.assertIsNotNone(offset)
-                    self.assertTrue(damaged <= offset <= len(data), offset)
+                    diagnostic = failure.exception.diagnostic
+                    self.assertEqual((diagnostic["stage"], diagnostic["byte"]), ("demux", damaged))
                     self.assertEqual(audio.seek(sample=17), 17)
                     self.read_block(audio, expected, 17, 127)
                 else:

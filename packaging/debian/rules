@@ -2,16 +2,32 @@
 
 include /usr/share/dpkg/architecture.mk
 
+OOA_CACHE ?= $(CURDIR)/../ooa-cache
+jobs := $(or $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS))),1)
+
 %:
 	dh $@ --buildsystem=cmake --builddirectory=build-deb --with python3
 
 override_dh_auto_configure:
-	dh_auto_configure -- -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
+	python3 -B tools/build_sdk.py prepare --config full \
+		--materials "$${OOA_MATERIALS:?Set OOA_MATERIALS to the local Full SDK archives directory}" \
+		--cache "$(OOA_CACHE)" --jobs $(jobs) --output build-deb/ooa-full.cmake
+	dh_auto_configure -- -C "$(CURDIR)/build-deb/ooa-full.cmake" \
+		-DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_INSTALL_LIBDIR=lib/$(DEB_HOST_MULTIARCH) -DCMAKE_SKIP_INSTALL_RPATH=ON
 
-execute_after_dh_auto_install:
+# The experimental C++ SDKs have separate, release-specific SONAMEs.
+override_dh_auto_build:
+	cmake --build build-deb --parallel $(jobs) --target ooa_cli ooa_io
+
+override_dh_auto_install:
+	DESTDIR="$(CURDIR)/debian/tmp" cmake --install build-deb --component Unspecified
 	DESTDIR="$(CURDIR)/debian/tmp" cmake --install build-deb --component transport
 	DESTDIR="$(CURDIR)/debian/tmp" cmake --install build-deb --component stream-tools
+
+# Multi-Arch: same runtimes share notices. The SDK owns the build receipts.
+override_dh_installdocs:
+	dh_installdocs -X.json -X.patch
 
 # Record the library bytes that dpkg actually ships, after debug splitting.
 execute_after_dh_strip-arch:

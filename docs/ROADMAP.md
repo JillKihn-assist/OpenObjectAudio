@@ -60,7 +60,7 @@ JOC 原生 C/C++ 和 CLI 支持 7.1.4 的 12 路、[7.1.6 和 9.1.4 的 14 路](
 
 首选评估 `libavcodec`，复用成熟基础解码。固定完整源码版本、构建选项和依赖闭包；参考实现和生产依赖分别登记。候选配置和已有问题见 [DECODER_INTEGRATION.md](DECODER_INTEGRATION.md)。
 
-固定 FFmpeg 9.0.2 后端已在 auxdata 与 audblk skipfld 的语法入口导出有界 payload，保留非字节对齐的原始 bit 范围、归一 payload 及基础 PCM。当前解码支持选择独立节目 ID 0…7 及其至多八个 ID 0…7 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个节目的实际 PCM、所选元数据、时标和配置边界由合成分组输入验证；多 dependent 的最终 DRC、逐源历史和 16 个具名位置具有合成信号对照。dependent 之间相争位置、双单声道及更广的真实编码组合继续单独验收。
+OOA 从 auxdata 与 audblk skipfld 解析有界 payload，保留非字节对齐的原始 bit 范围。原版 FFmpeg 9.0.2 经公开 API 输出基础 PCM。当前解码支持选择独立节目 ID 0…7 及其至多八个 ID 0…7 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个节目的实际 PCM、所选元数据、时标和配置边界由合成分组输入验证；多 dependent 的最终 DRC、逐源历史和 16 个具名位置具有合成信号对照。dependent 之间相争位置、双单声道及更广的真实编码组合继续单独验收。
 
 **验收**：
 

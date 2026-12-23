@@ -146,7 +146,7 @@ def mkv_audio(codec=b"A_EAC3", *, title=None, language=None, default=True, codec
 
 def mkv_block(track, ms, payload, lacing=None):
     if lacing is None:
-        return bytes([0x80 | track]) + struct.pack(">hB", ms, 0) + payload
+        return ebml_vint(track) + struct.pack(">hB", ms, 0) + payload
 
     flags = {"xiph": 0x02, "fixed": 0x04, "ebml": 0x06}[lacing]
     sizes = list(map(len, payload))
@@ -163,14 +163,26 @@ def mkv_block(track, ms, payload, lacing=None):
             width = next(n for n in range(1, 9) if abs(delta) < (1 << (7 * n - 1)))
             bias = (1 << (7 * width - 1)) - 1
             header += ebml_vint(delta + bias, width)
-    return bytes([0x80 | track]) + struct.pack(">hB", ms, flags) + header + b"".join(payload)
+    return ebml_vint(track) + struct.pack(">hB", ms, flags) + header + b"".join(payload)
+
+
+def mkv_headers(tracks):
+    header = ebml("1a45dfa3", ebml("4282", b"matroska") + ebml("4287", bytes([4])) + ebml("4285", bytes([2])))
+    info = ebml("1549a966", ebml("2ad7b1", bytes.fromhex("0f4240")) + ebml("4d80", b"OOA") + ebml("5741", b"OOA"))
+    track_table = b""
+    for number, track in tracks:
+        value = number.to_bytes((number.bit_length() + 7) // 8, "big")
+        track_table += ebml("ae", ebml("d7", value) + ebml("73c5", value) + track)
+    return header, info, ebml("1654ae6b", track_table)
+
+
+def mkv_document(tracks, clusters, *, unknown_size=False):
+    header, info, table = mkv_headers(tracks)
+    body = info + table + clusters
+    return header + (bytes.fromhex("18538067ff") + body if unknown_size else ebml("18538067", body))
 
 
 def matroska_tracks(tracks, blocks):
-    header = ebml("1a45dfa3", ebml("4282", b"matroska") + ebml("4287", bytes([4])) + ebml("4285", bytes([2])))
-    info = ebml("1549a966", ebml("2ad7b1", bytes.fromhex("0f4240")) + ebml("4d80", b"OOA") + ebml("5741", b"OOA"))
-    track_table = b"".join(ebml("ae", ebml("d7", bytes([index])) + ebml("73c5", bytes([index])) + track)
-                           for index, track in enumerate(tracks, start=1))
     cluster = ebml("e7", bytes([125]))
     for track, ms, block, padding_ns, *lacing in blocks:
         mode, duration_ms = lacing or (None, None)
@@ -184,7 +196,7 @@ def matroska_tracks(tracks, blocks):
             cluster += ebml("a0", group)
         else:
             cluster += ebml("a3", data)
-    return header + ebml("18538067", info + ebml("1654ae6b", track_table) + ebml("1f43b675", cluster))
+    return mkv_document(enumerate(tracks, start=1), ebml("1f43b675", cluster))
 
 
 def wave_with_fact(fmt, samples, payload, extra=b""):
@@ -208,6 +220,12 @@ def get_bits(data, offset, width):
     for i in range(offset, offset + width):
         value = value << 1 | (data[i // 8] >> (7 - i % 8)) & 1
     return value
+
+
+# First 5.0(side) frame encoded at 44.1 kHz / 128 kb/s, with 440 and 550 Hz
+# on L/R. Replace CRC2 with one alignment byte and c_api_room.ec3's final
+# 43 bytes of auxdata plus 4-byte trailer, then update frmsiz and CRC2.
+ROOM_44100 = Path(__file__).with_name("fixtures") / "ffmpeg" / "room_44100.ec3"
 
 
 def eac3_crc(frame):
@@ -858,6 +876,19 @@ class FileConsumerTests(unittest.TestCase):
             self.run_cli("render", source, "--target", "5.1", *args, "-o", refused, ok=False)
             self.assertFalse(refused.exists())
 
+    def test_sample_rate_flag_alone_invalidates_the_room_mantissas(self):
+        # Changing only fscod shifts the bit allocation in block 1. In block 2
+        # this produces an invalid three-level code (27), despite a valid CRC.
+        frame = bytearray(Path(__file__).with_name("c_api_room.ec3").read_bytes())
+        put_bits(frame, 32, 2, 1)
+        frame[-2:] = eac3_crc(frame).to_bytes(2, "big")
+        self.raw.write_bytes(frame)
+        output = self.work / "bad-mantissa.wav"
+        call = self.run_cli("decode", self.raw, "--base", "-o", output, ok=False)
+        diagnostic, = (json.loads(row) for row in call.stderr.splitlines() if row.startswith(b"{"))
+        self.assertEqual((diagnostic["status"], diagnostic["byte"], diagnostic["au"]), (-6, 0, 0))
+        self.assertFalse(output.exists() or output.with_suffix(".wav.jsonl").exists())
+
     def test_joc_binaural_filters_and_configuration_boundaries(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
         features = caps["features"]
@@ -874,11 +905,8 @@ class FileConsumerTests(unittest.TestCase):
             self.assertFalse(out.exists() or out.with_suffix(".wav.jsonl").exists())
             return
         self.assertEqual(self.run_cli("render", room, *args, "--binaural-filters", "missing", ok=False).returncode, 2)
-        # Change fscod to 44.1 kHz. The same JOC stream remains renderable on loudspeakers.
-        other_rate = bytearray(room.read_bytes())
-        put_bits(other_rate, 32, 2, 1)
-        other_rate[-2:] = eac3_crc(other_rate).to_bytes(2, "big")
-        self.raw.write_bytes(other_rate)
+        # The 44.1 kHz stream carries the same JOC data with its own bit allocation.
+        self.raw.write_bytes(ROOM_44100.read_bytes())
         speakers = self.work / "speakers.wav"
         self.run_cli("render", self.raw, "--target", "7.1.4", "-o", speakers)
         self.assertEqual([r["rate"] for r in self.rows(speakers) if r["type"] == "segment"], [44100])
@@ -1507,6 +1535,103 @@ class FileConsumerTests(unittest.TestCase):
                 positions = [r["file_position"] for r in packets]
                 self.assertEqual(positions, [positions[0], positions[0], positions[2], positions[2]])
                 self.assertLess(positions[0], positions[2])
+
+    def test_matroska_open_clusters_and_native_track_clock(self):
+        # 11 us is one sample at 48 kHz and zero on the declared 44.1 kHz clock.
+        track = mkv_audio(codec_delay_ns=11_000).replace(
+            ebml("b5", struct.pack(">d", 48000)), ebml("b5", struct.pack(">d", 44100)))
+        tracks = [(7, mkv_audio(codec_delay_ns=10_000_000)), (300, track)]
+        raw = self.raw.read_bytes()
+        half = len(raw) // 2
+        clusters = b""
+        for ms, frame, padding in ((0, raw[:half], 11_000), (32, raw[half:], -11_000)):
+            clusters += bytes.fromhex("1f43b675ff") + ebml("e7", bytes([ms]))
+            clusters += ebml("a3", mkv_block(7, 0, frame))
+            # A short signed field precedes its Block. Skip apparent fields in Void.
+            group = ebml("75a2", struct.pack(">h", padding)) + ebml("a1", mkv_block(300, 0, frame))
+            clusters += ebml("a0", group + ebml("ec", ebml("75a2", b"\x00")))
+        container = self.work / "open.mka"
+        container.write_bytes(mkv_document(tracks, clusters, unknown_size=True))
+        wav, reference = self.work / "open.wav", self.work / "raw.wav"
+        self.run_cli("decode", self.raw, "--base", "-o", reference)
+        self.run_cli("decode", container, "--stream", 1, "--base", "-o", wav)
+        source = wav_payload(reference)
+        self.assertEqual(wav_payload(wav), source[4:1535*4] + source[1537*4:])
+        packets = [r for r in self.rows(wav) if r["type"] == "packet"]
+        self.assertEqual([(p["skip_samples"], p["discard_padding"]) for p in packets], [(1, 1), (1, 0)])
+
+    def test_matroska_seekhead_locates_tracks_after_open_cluster(self):
+        raw = self.raw.read_bytes()
+        header, info, table = mkv_headers([(1, mkv_audio(codec_delay_ns=2_000_000))])
+        cluster = bytes.fromhex("1f43b675ff") + ebml("e7", b"\x00") + ebml("a3", mkv_block(1, 0, raw))
+
+        def seek_head(start):
+            entries = b""
+            for element in (info, cluster, table):
+                entries += ebml("4dbb", ebml("53ab", element[:4]) + ebml("53ac", struct.pack(">I", start)))
+                start += len(element)
+            return ebml("114d9b74", entries)
+
+        # Each SeekPosition is relative to the Segment payload. Tracks terminates
+        # the open Cluster. A root Void can precede an ordinary Segment.
+        body = seek_head(len(seek_head(0))) + info + cluster + table
+        reference = self.work / "raw.wav"
+        self.run_cli("decode", self.raw, "--base", "-o", reference)
+        for name, prefix in (("late", body), ("void", info + table + cluster)):
+            with self.subTest(directory=name):
+                path = self.work / f"{name}.mka"
+                root = ebml("ec", b"pad") if name == "void" else b""
+                path.write_bytes(header + root + bytes.fromhex("18538067ff") + prefix)
+                wav = path.with_suffix(".wav")
+                self.run_cli("decode", path, "--base", "-o", wav)
+                self.assertEqual(wav_payload(wav), wav_payload(reference)[96*4:])
+
+    def test_matroska_rejects_damaged_clocks_even_with_complete_audio(self):
+        raw = self.raw.read_bytes()
+        header, info, table = mkv_headers([(1, mkv_audio()), (2, mkv_audio(b"A_PCM/INT/LIT"))])
+        other = ebml("a1", mkv_block(2, 0, bytes(24)))
+        damaged = ebml("1f43b675", ebml("e7", b"\x00") + ebml("a0", other + ebml("9b", bytes(9))))
+        clean = ebml("1f43b675", ebml("e7", b"\x20") + ebml("a3", mkv_block(1, 0, raw)))
+        for kind, prefix in (
+            ("TimestampScale", ebml("1549a966", ebml("2ad7b1", bytes(9))) + table),
+            ("Duration", ebml("1549a966", ebml("4489", bytes(7))) + table),
+            ("BlockDuration", info + table + damaged),
+        ):
+            with self.subTest(kind=kind):
+                path = self.work / "damaged-clocks.mka"
+                path.write_bytes(header + ebml("18538067", prefix + clean))
+                wav = path.with_suffix(".wav")
+                self.run_cli("decode", path, "--base", "-o", wav, ok=False)
+                self.assertFalse(wav.exists())
+
+    def test_matroska_rejects_ambiguous_timing_and_skipped_blocks(self):
+        raw = self.raw.read_bytes()
+        frame = raw[:len(raw) // 2]
+        simple = ebml("a3", mkv_block(1, 0, frame))
+        block = ebml("a1", mkv_block(1, 32, frame))
+        pad = ebml("75a2", struct.pack(">i", 1_000_000))
+        delay = ebml("56aa", struct.pack(">I", 1_000_000))
+        # A damaged middle Block followed by a valid Cluster lets a permissive
+        # demuxer resynchronise and return two apparently valid packets.
+        damaged = mkv_block(1, 32, (frame, frame), "fixed")
+        damaged = ebml("a3", damaged[:4] + b"\x02" + damaged[5:])
+        tail = ebml("1f43b675", ebml("e7", b"\x60") + simple)
+        for kind, extra, middle in (
+            ("duplicate delay", delay * 2, b""),
+            ("delay out of range", ebml("56aa", (1 << 63).to_bytes(8, "big")), b""),
+            ("duplicate padding", b"", ebml("a0", pad + block + pad)),
+            ("duplicate block", b"", ebml("a0", block + pad + block)),
+            ("malformed lace", b"", damaged),
+            ("oversized timestamp", b"", ebml("e7", bytes(9))),
+        ):
+            with self.subTest(kind=kind):
+                container = self.work / "invalid.mka"
+                cluster = ebml("1f43b675", ebml("e7", b"\x00") + simple + middle)
+                container.write_bytes(mkv_document([(1, mkv_audio() + extra)], cluster + tail))
+                wav = container.with_suffix(".wav")
+                self.run_cli("decode", container, "--base", "-o", wav, ok=False)
+                self.assertFalse(wav.exists())
+                self.assertFalse(wav.with_suffix(".wav.jsonl").exists())
 
     def test_matroska_laced_padding_beyond_block_does_not_publish(self):
         payload = self.raw.read_bytes()

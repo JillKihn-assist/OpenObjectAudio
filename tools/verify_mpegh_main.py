@@ -2,49 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline decoding and USAC cross-checks for a subset of MPEG-H LC stereo FD."""
 import argparse
-from bisect import bisect_left
-from hashlib import sha256
 import json
 from pathlib import Path
-import re
 import struct
 import subprocess
 import tempfile
 
 import numpy as np
 
+from extract_mpegh_aac import Tables
 from verify_mpegh_signal import N, RATE, align, align_usac, bits, usac
 from fixtures.mpegh_fd import SHORT, VARIABLE, compare, reference
-
-
-class Tables:
-    """Use the same VLC, arithmetic and scalefactor-band tables as FFmpeg 9.1."""
-
-    def __init__(self, path):
-        source = path.read_bytes()
-        if sha256(source).hexdigest() != 'dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce':
-            raise ValueError('Expected unmodified FFmpeg n9.1 libavcodec/aactab.c')
-        text = source.decode()
-
-        def table(name):
-            body = text.split(name + '[', 1)[1].split('=', 1)[1].split(';', 1)[0]
-            return [int(x, 0) for x in re.findall(r'0x[0-9a-fA-F]+|[0-9]+', body)]
-
-        self.offsets = table('swb_offset_1024_48')
-        codes = table('ff_aac_scalefactor_code')
-        widths = table('ff_aac_scalefactor_bits')
-        self.deltas = {f'{code:0{width}b}': i - 60
-                       for i, (code, width) in enumerate(zip(codes, widths))}
-        self.keys = table('ff_aac_ac_hash_m')
-        self.fallback = table('ff_aac_ac_lookup_m')
-        self.msb = table('ff_aac_ac_msb_cdfs')
-        self.lsb = table('ff_aac_ac_lsb_cdfs')
-
-    def model(self, context):
-        index = bisect_left(self.keys, context << 8)
-        key = self.keys[index]
-        row = key & 255 if key >> 8 == context else self.fallback[index]
-        return self.msb[17 * row:17 * (row + 1)]
 
 
 class Reader:
@@ -166,7 +134,7 @@ def channel_pair(data, tables):
     arithmetic_end = 0
     r.expect('0', 'common LTPF')
     for ch, bands in enumerate((left, right)):
-        if bands >= len(tables.offsets):
+        if bands >= len(tables.long_offsets):
             raise ValueError('max_sfb exceeds 48 kHz long-window limit')
         gain = r.take(8)
         r.expect('000', 'LTPF or alias symmetry')
@@ -174,13 +142,13 @@ def channel_pair(data, tables):
         scales = [int(gain, 2)] if bands else []
         for _ in range(1, bands):
             word = r.take(1)
-            while word not in tables.deltas:
+            while word not in tables.scale_delta:
                 word += r.take(1)
-            scales.append(scales[-1] + tables.deltas[word])
+            scales.append(scales[-1] + tables.scale_delta[word])
             if not 0 <= scales[-1] <= 255:
                 raise ValueError('invalid scale factor')
-        q = spectrum(r, tables, tables.offsets[bands] // 2)
-        levels = np.repeat(scales, np.diff(tables.offsets[:bands + 1]))
+        q = spectrum(r, tables, tables.long_offsets[bands] // 2)
+        levels = np.repeat(scales, np.diff(tables.long_offsets[:bands + 1]))
         coefficients[:len(q), ch] = q * np.cbrt(abs(q)) * np.exp2((levels - 100) / 4)
         r.expect('0', 'FAC')
         result += gain + data[start:r.pos]
@@ -410,7 +378,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--streams', default='ooa_streams')
     parser.add_argument('--ffmpeg', default='ffmpeg')
-    parser.add_argument('--aactab', type=Path, required=True, help='FFmpeg n9.1 libavcodec/aactab.c')
+    parser.add_argument('--aactab', type=Path, required=True, help='FFmpeg 9.0.2 release archive or libavcodec/aactab.c')
     parser.add_argument('--input', type=Path, help='convert a local MPEG-H clip instead of running checks')
     parser.add_argument('--coded-stream', type=int, help='zero-based MP4 track index (omit for raw MHAS)')
     parser.add_argument('--output', type=Path, help='new interleaved stereo f32le file at 48000 Hz')

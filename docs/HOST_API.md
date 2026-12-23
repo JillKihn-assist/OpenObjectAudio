@@ -10,9 +10,9 @@
 
 原生句柄属于创建它的库实例。读取、渲染、保留和释放同一帧时使用该实例的函数表。进程加载多份动态库时，跨库传递通用场景需复制信号、元素和运动数据，在目标库通过 `frame_create` 重建，并协商所需的处理参数。切换共享库版本前先释放原实例持有的全部句柄。
 
-默认构建可创建、持有和检查合成场景帧，也支持 TrueHD 和 DTS-UHD XLL 声道床、点对象及声场的原生解码。E-AC-3 解码会话需要固定 FFmpeg 与 KISS FFT；完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。renderer 需要固定 libear，ISF 另外需要标准矩阵。各项来源与构建步骤见 [README](../README.md) 的依赖链接。
+[SDK 构建入口](SDK_BUILD.md)默认选择 `full`。`--config core` 或省略依赖前缀的直接 CMake 构建可以创建、持有和检查合成场景帧，也支持 TrueHD 和 DTS-UHD XLL 声道床、点对象及声场的原生解码。E-AC-3 解码会话使用[原版 FFmpeg 9.0.2](../third_party/ffmpeg/README.md)和 KISS FFT。完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。扬声器渲染需要固定 libear，ISF 另需标准矩阵。
 
-文件 CLI 复用同一 C 函数表。其 FFmpeg 前缀通过 `tools/build_ffmpeg_backend.py --with-file-io` 构建，仅启用本地文件协议；Boost.Program_options 与 Boost.JSON 通过 `tools/build_cli_boost.py` 从固定 1.92.0 本地源码包构建。
+文件 CLI 复用同一 C 函数表。`tools/build_ffmpeg_backend.py --with-file-io` 构建前缀，仅启用本地文件协议。`tools/build_cli_boost.py` 从固定的 Boost 1.92.0 源码包构建 Boost.Program_options 与 Boost.JSON。下例按已有前缀配置 E-AC-3/JOC 与原生扬声器渲染。
 
 ```sh
 cmake -S . -B /tmp/ooa-build -DCMAKE_BUILD_TYPE=Release \
@@ -400,7 +400,7 @@ ABI 1.24 支持[按节目选择](formats/dts.md#express-节目选择)。先对 `
 
 ### DTS-UHD 裸流同步定位
 
-ABI 1.99 起，检查 `abi_minor`、`written_size` 覆盖 `dts_uhd_find_sync`，并以零标志查询 `OOA_CAP_DTS_UHD_SYNC`。默认核心已包含该能力。工作线程从任意字节接入或失步后调用 `dts_uhd_find_sync(data, byte_count, at_end, &out)`。函数只借用当前窗口。`ooa_dts_uhd_sync.struct_size` 至少覆盖 `required_bytes`，读取后续字段前检查 `written_size`。
+ABI 1.99 起，检查 `abi_minor`、`written_size` 覆盖 `dts_uhd_find_sync`，并以零标志查询 `OOA_CAP_DTS_UHD_SYNC`。`core` 已包含该能力。工作线程从任意字节接入或失步后调用 `dts_uhd_find_sync(data, byte_count, at_end, &out)`。函数只借用当前窗口。`ooa_dts_uhd_sync.struct_size` 至少覆盖 `required_bytes`，读取后续字段前检查 `written_size`。
 
 | 结果 | 宿主操作 |
 | --- | --- |
@@ -944,7 +944,7 @@ auto cost = index.read(48000, 512, 2, read_at, deliver_slice);
 
 ## ADM/BW64 的 C 接口
 
-ABI 1.4 将 `adm_direct_polar_v1` 读取器接入 `libooa`。构建时提供 `OOA_ADM_PREFIX` 和 `OOA_BW64_PREFIX`，宿主通过 `query_capability` 查询 `OOA_CAP_ADM_READ`。默认核心返回 `supported=0`，读取器打开入口返回 `OOA_UNSUPPORTED`。渲染另外查询 `OOA_CAP_SCENE_RENDER`，该能力由配置的 libear 后端提供。两项能力各自可用，具体输入和目标布局按[格式 profile](formats/adm-bw64.md)准入。
+ABI 1.4 将 `adm_direct_polar_v1` 读取器接入 `libooa`。构建时提供 `OOA_ADM_PREFIX` 和 `OOA_BW64_PREFIX`，宿主通过 `query_capability` 查询 `OOA_CAP_ADM_READ`。`core` 配置返回 `supported=0`，读取器打开入口返回 `OOA_UNSUPPORTED`。渲染另外查询 `OOA_CAP_SCENE_RENDER`，该能力由配置的 libear 后端提供。两项能力各自可用，具体输入和目标布局按[格式 profile](formats/adm-bw64.md)准入。
 
 用 `ooa_get_api(OOA_ABI_MAJOR, 4, sizeof(api), &api)` 获取包含 ADM 入口的函数表，检查返回状态、`written_size` 和对应函数指针。以下视图均由宿主清零并设置结构体容量。
 
@@ -1084,7 +1084,7 @@ C 视图构造失败时，可用相同或更短的长度重试取帧。实验性
 
 ## IAMF/OAR 的 C 接口
 
-启用 `OOA_IAMF_PREFIX` 和配套的 `OOA_OAR_PREFIX` 后，安装包的 `OOA::ooa` 可在宿主工作线程读取原始 IAMF 描述符与时间单元，并调用 OAR。通过 `query_capability` 分别查询 `OOA_CAP_IAMF_DECODE` 与 `OOA_CAP_OAR_RENDER`。默认核心两项均回报 `supported=0`，创建入口回报 `OOA_UNSUPPORTED`。ABI 1.5 另提供描述符目录和 MP4 中 IAMF 轨的样本表，见[下文](#描述符目录与-mp4-中的-iamf-轨abi-15)。
+启用 `OOA_IAMF_PREFIX` 和配套的 `OOA_OAR_PREFIX` 后，安装包的 `OOA::ooa` 可在宿主工作线程读取原始 IAMF 描述符与时间单元，并调用 OAR。通过 `query_capability` 分别查询 `OOA_CAP_IAMF_DECODE` 与 `OOA_CAP_OAR_RENDER`。`core` 配置下两项均回报 `supported=0`，创建入口回报 `OOA_UNSUPPORTED`。ABI 1.5 另提供描述符目录和 MP4 中 IAMF 轨的样本表，见[下文](#描述符目录与-mp4-中的-iamf-轨abi-15)。
 
 1. 对以描述符开头的连续字节调用 `iamf_presentations`。数据 OBU 紧跟描述符时可列出 ID，只有完整描述符前缀时设置 `at_end`。零容量查询返回 `OOA_BUFFER_TOO_SMALL` 和所需数量；再次调用按文件顺序写入 ID。这是码流提供的 presentation 清单，能否解码取决于所选 presentation 的编码、布局及后端。
 2. 填写 `ooa_iamf_config` 并调用 `iamf_reader_create`。缺省选第一个 presentation；显式 ID 设置 `presentation_id_known=1`，允许 ID 为零。所选 ID 缺席时读取器回报 `OOA_NOT_FOUND`。`epoch` 标记时间轴；`start_sample` 是第一个输入时间单元的有符号样本位置。ABI 1.5 追加 `playback_sound_system_known` 与 `playback_sound_system`：回放布局的 IAMF sound_system，为可伸缩声道元素选层（不设时取最高层，见[格式说明](formats/iamf-oar.md#可伸缩声道元素)）。
@@ -1110,7 +1110,7 @@ ABI 1.5 让 C 宿主在解码前检查 IAMF 码流，并自行读取 MP4 中的 
 
 `ooa_decoder_config.presentation_source_id` 接受原生独立节目 ID `0…7`，默认选择 `0`。每个 session 解码一个节目及其按顺序排列的至多八个 dependent（ID 0…7），交付最多 16 个具名基础 PCM 声道。pending 配置和帧中的 `presentation_source_id` 保留原生 ID，`presentation_id` 为 `presentation_source_id + 1`。reset 保留选择；切换节目通过新 session 和 epoch 完成。
 
-超出 `0…7` 的选择在创建时返回 `OOA_UNSUPPORTED`。完整 AU 确认所选节目缺席时，诊断位于 `OOA_STAGE_BASE`，后端原因是 `presentation_not_found`。多个 dependent 分别补充独立位置或替换 independent 的对应位置；两个 dependent 争用同一位置、多 dependent 中出现双单声道、最终位置超过 16 个以及 converted-from-AC-3 类型按实际拓扑报告不支持。整个 AU 先验证帧边界与分组结构；音频语法、CRC、JOC 和 OAMD 仅处理所选节目，未选节目的合法额外 dependent 保留为跳过内容。分组规则见[载体文档](formats/eac3-joc.md)，解码与渲染范围见[支持矩阵](SUPPORT.md)。
+超出 `0…7` 的选择在创建时返回 `OOA_UNSUPPORTED`。完整 AU 确认所选节目缺席时，诊断位于 `OOA_STAGE_BASE`，后端原因是 `presentation_not_found`。多个 dependent 分别补充独立位置或替换 independent 的对应位置。两个 dependent 争用同一位置、多 dependent 中出现双单声道、最终位置超过 16 个以及 converted-from-AC-3 类型按实际拓扑报告不支持。整个 AU 先验证帧边界与分组结构。音频语法、CRC、JOC 和 OAMD 仅处理所选节目，未选节目的合法额外 dependent 保留为跳过内容。OOA 解析原始帧并校验 CRC，每个编码源由独立的 libavcodec 上下文解码。[解码边界](formats/eac3-joc.md#解码边界)列出可用的音频工具和重封装对抖动噪声的影响。完整范围见[支持矩阵](SUPPORT.md)。
 
 1. 以 `ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api)` 获取表。检查返回状态、字段完整写入长度和所需函数指针。
 2. 清零配置并填写 `struct_size`，选择 `OOA_INSPECT`、`OOA_BASE_AUDIO` 或 `OOA_COMPLETE_SCENE`，设置初始 epoch。意图区分结构检查、基础声道 PCM 和完整原生场景。
@@ -1149,7 +1149,7 @@ ABI 1.2 新增 `access_unit_probe`，供播放宿主列出节目、定位访问�
 
 seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与 `renderer_reset`，从第 k − p 个单元的起始字节送入 p 个单元的预滚动，此时源样本时钟的零点即该单元起点，单元 k 起点之前的输出丢弃。重启后的输出与连续播放的差异来自三部分历史：
 
-- **解码器**：E-AC-3 的 IMDCT 重叠、QMF 分析与合成的滤波历史，以及 JOC 矩阵的帧间插值。reset 时重建 FFmpeg 解码上下文，抖动噪声按帧确定（`cons_noisegen`）。实测解码信号在重启后至多 1471 个样本内与连续解码相同，不到一个访问单元。
+- **解码器**保留 E-AC-3 的 IMDCT 重叠、QMF 分析与合成的滤波历史，以及 JOC 矩阵的帧间插值。reset 后按编码源重建 FFmpeg 解码上下文，抖动噪声由各源提交给解码器的同步帧确定（`cons_noisegen`）。历史测试中，解码信号在重启后至多 1,471 个样本内与连续解码相同。
 - **渲染器**：OAMD 增益斜坡。重新开始的渲染器从静音开始（`cold_start_first_target` 为零时；为一时直接取第一个更新的目标），增益与连续渲染的不同。一个更新在上一斜坡（D + 1 个样本）已经走过 k 个样本时开始，差异保留 1 − k/(D + 1)；上一斜坡已到达目标，或 D 为零时，差异消失。宿主从所渲染帧的 `frame_update` 读出 `activation` 为 `OOA_INITIAL`（渲染器的第一帧）与 `OOA_UPDATE` 的 `begin_sample`、`end_sample`，即可算出保留的比例。
 - **OAMD 元数据**：更新可以沿用前一更新的属性（增益、优先级、zone、size、screen、snap、位置与 divergence 等，原生视图中的来源为 `OOA_PREVIOUS_UPDATE`）。reset 与配置边界都清空元数据历史，此后沿用的属性没有前驱：帧来源带 `OOA_ISSUE_MISSING_PREDECESSOR`，属性来源为 `OOA_MISSING_PREDECESSOR`，渲染器用到这样的属性时以 `OOA_UNSUPPORTED` 拒绝该帧，诊断的 `property_origin` 指出缺少前驱。这一状态不随滤波收敛或斜坡完成而恢复，斜坡为零的更新、访问单元边界都不能使其恢复；只有重新编码这些属性的更新才是恢复点，此后沿用的属性取新值。
 
@@ -1247,7 +1247,13 @@ Express 的轨道或节目条目在首个 AU 可独立解出内嵌混音时给�
 
 输入记录中的 `initial_padding` 保留解复用器的原始头字段。packet 记录中的 `skip_samples` 和 `discard_padding` 使用实际 PCM 样本单位；当前固定 MOV 解复用器为顺序读取的 AC-3/E-AC-3 交付编辑列表的 leading 值时，以媒体 tick 计数，消费端按所选轨的时间基和采样率换算。其他已交付的样本单位保持原值。
 
-Matroska 的 `DiscardPadding` 作用于整个 Block。解复用适配器收齐其全部 lace，按主同步帧的实际采样率把原始有符号纳秒值换算到最近的 PCM 样本，再把首部或尾部裁剪分配给各包。裁剪可以跨越多个 lace，也可以覆盖整块；超过 Block 总样本数时返回错误。所有压缩音频继续送入解码器，以保留滤波历史。`CodecDelay` 沿源样本时钟推进，输出取它与 Block 裁剪各自可见区间的交集；两项同属首部时按较晚的可见起点交付。Matroska 的 packet 记录以 `skip_samples`、`discard_padding` 报告该包实际分配的裁剪，PTS/DTS 保持各包原值。
+### Matroska 时间处理
+
+原版 libavformat 交付选中轨道的包和时间戳。[OOA 时间处理模块](../src/cli/matroska_timing.hpp)从同一个本地可寻址输入读取 `TrackEntry` 的 `CodecDelay` 和 `BlockGroup` 的有符号 `DiscardPadding`，保留原始纳秒精度。它按 `TrackNumber`、Block 中轨道号起始字节位置（`AVPacket::pos`）和 lace 数核对所选轨道的包，支持未知长度的 Segment 和 Cluster。读取器检查选中轨道的缺包和截断，拒绝同一 `TrackEntry` 内重复的 `TrackNumber`、`TrackType`、`CodecDelay`，以及同一 `BlockGroup` 内重复的 `Block`、`DiscardPadding`。`Timestamp`、`TimestampScale` 和 `BlockDuration` 的重复字段校验超出此范围。
+
+Matroska 的 `DiscardPadding` 作用于整个 Block。解复用适配器收齐其全部 lace，按主同步帧的实际采样率把原始有符号纳秒值换算到最近的 PCM 样本，再把首部或尾部裁剪分配给各包。裁剪可以跨越多个 lace，也可以覆盖整块。超过 Block 总样本数时返回错误。所有压缩音频继续送入解码器，以保留滤波历史。`CodecDelay` 沿源样本时钟推进，输出取它与 Block 裁剪各自可见区间的交集。两项同属首部时按较晚的可见起点交付。Matroska 的 packet 记录以 `skip_samples`、`discard_padding` 报告该包实际分配的裁剪，PTS/DTS 保持各包原值。
+
+### E-AC-3 节目和访问单元
 
 `inspect`、`decode`、`render` 使用 `--programme N` 选择音轨内的 E-AC-3 独立节目，范围为 `0…7`，默认 `0`。`--stream` 选择容器音轨，两项可同时指定；例如 `--stream 2 --programme 1` 表示第三条容器流中的独立节目 ID 1。`tracks` 目录列出容器流，`programmes` 列出一条音轨首个完整 AU 中的节目，解码时由每个完整 AU 确认所选节目的存在性。
 

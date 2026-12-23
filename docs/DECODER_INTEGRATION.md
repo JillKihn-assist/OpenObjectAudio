@@ -1,26 +1,24 @@
 # 基础解码与宿主接入设计
 
-本文定义E-AC-3基础解码接入的候选方案和验证条件。decoder C ABI在真实解码、状态与所有权行为稳定后发布；本文中的状态名称为设计语义，统一公开契约由[API设计](API_DESIGN.md)维护。已实现的场景几何内部原型以其头文件为准。
+E-AC-3 同步帧、元数据位区间与子流绑定由 OOA 解析。FFmpeg 9.0.2 的 libavcodec 浮点解码器输出基础声道 PCM。场景重构与渲染由 OOA 完成。公开类型、状态与所有权见[宿主接口](HOST_API.md)。
 
 ## 依赖选择
 
-基础E-AC-3采用FFmpeg的libavcodec浮点解码器作为首选依赖，目标版本固定为9.0.2（libavcodec 63.1.102）的评估基线。libavutil提供样本、声道布局和时间类型。容器解复用由宿主或可选libavformat适配层完成；核心接收E-AC-3访问单元和时间信息；容器trim/edit list由宿主或CLI保留并在渲染后处理。JOC/OAMD解析与重构保留自己的规范、实现和测试。
-
-该分工保留成熟基础codec，同时让对象语义与渲染的支持范围可独立审查。系统codec适合作基础层交叉验证；公开系统API的对象输出能力按实际平台验证。自行重写完整E-AC-3会扩大编码工具与数值验证面，当前先以依赖接入测试确定必要缺口。
+容器由宿主或可选的 libavformat 文件层解封装。核心接收访问单元和时间信息，容器裁剪与编辑列表在渲染后按样本应用。依赖版本与构建配置见[后端配方](../third_party/ffmpeg/README.md)。
 
 FFmpeg[许可说明](https://ffmpeg.org/legal.html)区分默认LGPL与启用GPL部件后的构建。分发配置应固定源码提交/归档哈希、完整configure选项、许可证、对应源码与修改记录。以LGPL构建为目标时使用独立最小配置，保留eac3 decoder、所需parser、avcodec/avutil；根据是否承担容器读取再启用avformat。实际构建后查询有效license/configuration并复核依赖闭包。
 
 2026-11-28本机可用的FFmpeg 9.0.2 Homebrew构建启用了`--enable-gpl --enable-version3`及多个外部codec。该二进制用于离线探针；生产依赖的构建与分发资格单独验收。
 
-## EMDF承载与后端导出准入
+## EMDF 承载与节目解码
 
-[ETSI TS102366 H.1](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)允许EMDF位于auxdata或音频block的skipfld。M1先在固定后端检查公开payload/side-data出口，再评估在现有音频语法入口加入受控导出hook；该路径复用成熟后端已计算的位置和长度。
+[ETSI TS 102 366 H.1](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)允许 EMDF 位于 auxdata 或音频块的 skipfld。OOA 读取原始同步帧的 [BSI](../src/backends/eac3_header.cpp)、[位分配](../src/backends/eac3_allocation.cpp)和[音频块语法](../src/backends/eac3_regions.cpp)，按位保存字段的起点、长度、原始子流和块编号。每个访问单元可以包含多个区域，完成 PCM 解码和字段校验后一起交付。
 
-固定9.0.2最小LGPL构建的日志探针在公开Apple样本全部3,076个AU的第三个音频block（0-based 2）观察到skip字段，auxdatae均为0。首AU的skip起点为syncframe bit 9478，整个skip字段226bytes，其中4bytes为同步头、222bytes为声明container；全片起点模8覆盖0–7。auxdata-only范围无法覆盖该样本。相同源码/编译配置下，原版与日志hook输出的逐plane float32哈希一致；当前只是区域提取与PCM不变性证据，EMDF合规与对象语义另行验证。生产准入记录原始syncframe/AU、bit offset/length、归一payload有效bit数及其哈希，并比较导出hook启用前后的基础PCM。源bit范围与归一字节由独立提取验证，payload语法再由OOA解析。
+早期日志探针在 Apple 样本的 3,076 个 AU 中均定位到第三个音频块的 skip 字段，auxdatae 均为 0。首个字段位于同步帧第 9478 位，长度 226 字节，包含 4 字节同步头和 222 字节容器。全片起点覆盖全部八种字节内偏移。
 
-原版公开API在该样本仅交付downmix side-data。首个实现候选为固定后端的私有C shim与同步region observer：由现有skip/aux语法边界导出有序region，OOA持有原始AU并在worker调用返回前复制所需描述或payload。每次输入事务在成功解码后提交region，后端失败/concealment使该事务失效；一AU可有多个region及payload。正式typed side-data可作为后续上游接口方向。该私有后端边界与公开libooa ABI分别维护。
+[解码工作线程](../src/backends/ffmpeg_eac3_decoder.cpp)为每个编码源维护独立的 libavcodec 上下文。普通 ID 0 同步帧按原样提交。独立节目 ID 1…7、dependent 或需要显式语法的帧使用临时解码副本，保留编码音频并更新受影响的块位置、帧长与 CRC。诊断和元数据的位坐标始终指向原始输入。启用 `cons_noisegen` 时，抖动种子由实际提交的包决定，重封装可能改变低电平噪声。动态增益在 OOA 中按块处理重叠区，浮点舍入可与解码器内部施加增益的结果略有差异。
 
-固定后端当前按原生 ID 0…7 选择一个独立节目和至多八个 ID 0…7 dependent，包括普通 AC-3 core 与 E-AC-3 dependent 的组合。每子流持有独立噪声及音频历史，按原生 channel map 执行新增或替换；AC-3 的两个 CRC 分区分别验证。多个 dependent 的最后一个提供扩展呈现的 DRC，前序 dependent 保持相应增益字段缺席。每个编码源独立维护 overlap、窗和噪声历史；dependent 可替换 independent 的对应位置，dependent 之间位置相争及多 dependent 双单声道按支持边界返回诊断。最终基础呈现最多 16 个具名位置。未选节目通过完整 AU 结构验证后跳过，所选原始字节、CRC 和身份保持原值。相关源码：[parser限制](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3_parser.c#L130)、[音频block skip入口](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1262)、[dependent处理](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1550)。
+OOA 按原生 ID 0…7 选择一个独立节目和至多八个 ID 0…7 dependent，包括普通 AC-3 core 与 E-AC-3 dependent 的组合。每子流持有独立噪声及音频历史，按原生 channel map 执行新增或替换；AC-3 的两个 CRC 分区分别验证。多个 dependent 的最后一个提供扩展呈现的 DRC，前序 dependent 保持相应增益字段缺席。每个编码源独立维护 overlap、窗和噪声历史；dependent 可替换 independent 的对应位置，dependent 之间位置相争及多 dependent 双单声道按支持边界返回诊断。最终基础呈现最多 16 个具名位置。未选节目通过完整 AU 结构验证后跳过，所选原始字节、CRC 和身份保持原值。相关源码：[parser限制](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3_parser.c#L130)、[音频block skip入口](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1262)、[dependent处理](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1550)。
 
 明确选择公开接口、最小受控补丁或有限补充解析后，固定版本/补丁/许可与维护范围。完整音频语法状态继续归基础后端，源字段定界与payload语义的所有权分别记录。承载位置的支持清单包含auxdata、skipfld及实际覆盖向量。
 
@@ -103,7 +101,7 @@ decoder生产PCM和metadata的工作线程路径可以分配。首期renderer在
 
 ## 发布前验证顺序
 
-1. 用固定FFmpeg构建验证EMDF实际承载/导出及bit范围；完成presentation选择、dependent substream、基础PCM、原生声道映射、dialnorm/DRC、截断损坏和reset配置保存；保留独立基础decoder对照。
+1. 用原生解析器验证 EMDF 实际承载及位范围；完成presentation选择、dependent substream、基础PCM、原生声道映射、dialnorm/DRC、截断损坏和reset配置保存；保留独立基础decoder对照。
 2. 测定基础PCM与JOC/QMF输入的样本/增益关系，覆盖首帧、短block、依赖子流和尾部。确定对象PCM与OAMD的样本时域。
 3. 按[验证规范](VALIDATION.md)用独立规范语义向量验证绑定，再建立真实profile兼容矩阵；外部参考等价按可取得证据另行报告。
 4. 在2/6/8/10声道真实缓冲上验收布局、context、chunk、drain、seek、reset、取消、宿主trim求交，以及EOF与配置确认组合。
