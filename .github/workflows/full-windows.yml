@@ -170,6 +170,7 @@ jobs:
           python tests/iamf_mp4_equivalence.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-mp4"
           python tests/iamf_opus_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-opus"
           python tests/iamf_aac_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-aac"
+          python tests/iamf_clip_boundaries.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-clip"
           python tests/eac3_916_identity.py --cli "$cli" --input "$corpus/dee_joc_916.ec3" --work "$RUNNER_TEMP/joc-916"
           host=$(find "$RUNNER_TEMP/build/full-release" -name ooa_player_host.exe -type f | head -n 1)
           "$host" --seek-exact 3 --switch-exact 3 "$corpus/dee_joc_916.ec3"

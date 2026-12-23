@@ -28,6 +28,13 @@ CASES = [
     ("test_000035.iamf", "test_000035_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
     ("test_000212.iamf", "test_000212_rendered_id_42_sub_mix_0_layout_1.wav", 42, "2.0"),
     ("test_000216.iamf", "test_000216_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
+    # Scalable channel elements (2880 and 960 samples per frame) and mixed elements.
+    ("test_000049.iamf", "test_000049_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
+    ("test_000049.iamf", "test_000049_rendered_id_42_sub_mix_0_layout_1.wav", 42, "5.1"),
+    ("test_000087.iamf", "test_000087_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
+    ("test_000087.iamf", "test_000087_rendered_id_42_sub_mix_0_layout_1.wav", 42, "5.1"),
+    ("test_000123.iamf", "test_000123_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
+    ("test_000123.iamf", "test_000123_rendered_id_42_sub_mix_0_layout_1.wav", 42, "7.1.4"),
 ]
 MIN_PSNR_DB = 30.0
 PEAK = 65535

@@ -232,6 +232,7 @@ jobs:
           python3 tests/iamf_mp4_equivalence.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-mp4"
           python3 tests/iamf_opus_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-opus"
           python3 tests/iamf_aac_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-aac"
+          python3 tests/iamf_clip_boundaries.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-clip"
           python3 - "$cli" "$corpus" "$RUNNER_TEMP" <<'EOF'
           import json, subprocess, sys
           from pathlib import Path

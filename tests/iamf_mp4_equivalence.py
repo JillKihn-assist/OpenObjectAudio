@@ -28,6 +28,18 @@ CASES = [
     ("test_000076.iamf", "test_000076_s.mp4", 42, "2.0"),
     ("test_000076.iamf", "test_000076_f.mp4", 42, "2.0"),
     ("test_000212.iamf", "test_000212_s.mp4", 42, "2.0"),
+    # Scalable channel elements and mixed elements across unit lengths and trims.
+    ("test_000036.iamf", "test_000036_s.mp4", 42, "5.1"),
+    ("test_000036.iamf", "test_000036_f.mp4", 42, "5.1"),
+    ("test_000402.iamf", "test_000402_s.mp4", 42, "5.1"),
+    ("test_000402.iamf", "test_000402_f.mp4", 42, "5.1"),
+    ("test_000086.iamf", "test_000086_f.mp4", 42, "2.0"),
+    ("test_000049.iamf", "test_000049_s.mp4", 42, "5.1"),
+    ("test_000049.iamf", "test_000049_f.mp4", 42, "5.1"),
+    ("test_000087.iamf", "test_000087_s.mp4", 42, "5.1"),
+    ("test_000087.iamf", "test_000087_f.mp4", 42, "5.1"),
+    ("test_000123.iamf", "test_000123_s.mp4", 42, "7.1.4"),
+    ("test_000123.iamf", "test_000123_f.mp4", 42, "binaural"),
 ]
 TIMELINE = ("unit", "start_sample", "sample_count", "codec_valid", "written")
 
