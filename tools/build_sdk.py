@@ -897,6 +897,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
             print(f"missing material {pin['name']}: {source} sha256 {pin['sha256']}", file=sys.stderr)
         return 4 if mismatched else 3
 
+    io_enabled = "OOA_FFMPEG_PREFIX" in prefixes and not args.without_io
     env = variant_environment(args.variant)
     if args.variant == "sanitize":
         # Keep Debug assertions and sanitizer coverage while inlining the
@@ -908,6 +909,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     report["build_tree"] = prepare_tree(build_dir, tree_identity, log)
     configure = ["cmake", "-S", str(ROOT), "-B", str(build_dir), f"-DCMAKE_BUILD_TYPE={build_type}",
                  "-DOOA_BUILD_STREAMS=ON",
+                 f"-DOOA_BUILD_IO={'ON' if io_enabled else 'OFF'}",
                  # A reused tree may still point to local-only HOA or FDP tables.
                  "-DOOA_MPEGH_HOA_NODES=", "-DOOA_MPEGH_HOA_HUFFMAN=", "-DOOA_MPEGH_HOA_CODEBOOK=", "-DOOA_MPEGH_FDP=",
                  f"-DOOA_BUILD_JOC_SIGNAL={'ON' if joc_signal else 'OFF'}",
@@ -980,6 +982,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
             run([str(adm_c_writer), str(fixtures)], log, env=env)
         expected = f"-DOOA_EXPECTED_FEATURES={';'.join(features)}"
         consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}", expected,
+                f"-DOOA_EXPECT_IO={'ON' if io_enabled else 'OFF'}",
                 f"-DOOA_EXPECT_ADM_GZIP={'ON' if 'adm_read' in features else 'OFF'}",
                 f"-DOOA_EXPECT_MPEGH_FD={'ON' if 'mpegh_fd' in features else 'OFF'}",
                 f"-DOOA_EXPECT_AC4_ASF={'ON' if 'ac4_asf' in features else 'OFF'}",
@@ -1029,6 +1032,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     # What the tests ran against, so a package can tell whether the SDK changed since.
     report["installed"] = tree_listing(final)
     report["features"] = features
+    report["io_enabled"] = io_enabled
     report["installed_consumers"] = consumers
     report["status"] = "ok"
     write_report(build_dir, report, log)
@@ -1144,6 +1148,8 @@ def main(argv: list[str] | None = None) -> int:
                              help="include --with-ac4-asf and reconstruct A-JOC objects from static or adaptive "
                                   "downmixes using the local ETSI TS 103 190-2 ZIP shared with ISF, "
                                   "TS 103 190-1 V1.4.1 PDF and pdftotext")
+    sdk.add_argument("--without-io", action="store_true",
+                     help="omit libooa_io from the read and full SDKs while retaining the file CLI")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
                      help="directory of local materials (repeatable), optional only for core with no --with-* options")

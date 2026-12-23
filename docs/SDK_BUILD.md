@@ -2,16 +2,18 @@
 
 `tools/build_sdk.py` 串联仓库已有的依赖脚本、第三方 CMake 配方与主 CMake 流程：构建固定依赖，配置并构建 libooa，运行 CTest，安装 SDK，再把安装目录迁移一次并在新位置执行独立消费测试。依赖脚本、补丁、固定版本与收据格式保持不变，本入口只负责编排、缓存与报告。
 
-完整构建和 read 构建中的 `ooa_streams` 与常规 CLI 使用同一个 FFmpeg 9.0.2 前缀，复用 DCA、E-AC-3、AAC 与容器解封装的相应组件。原生 DTS:X 高度处理由 OOA 完成。`OOA_BUILD_STREAMS=OFF` 可在直接配置 CMake 时关闭这些独立模块。默认 SDK 的安装内容保持原有边界，额外组件分别使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 或 `--component transport` 安装。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
+完整构建和 read 构建中的 `ooa_streams` 与常规 CLI 使用同一个 FFmpeg 9.0.2 前缀，复用 DCA、E-AC-3、AAC 与容器解封装的相应组件。原生 DTS:X 高度处理由 OOA 完成。`OOA_BUILD_STREAMS=OFF` 可在直接配置 CMake 时关闭这些独立模块。独立码流与传输组件分别使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 或 `--component transport` 安装。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
 
 ## 配置
+
+`read` 与 `full` 默认安装[文件接口](FILE_IO.md) `libooa_io`、`ooa/io.h` 和 CMake 目标 `OOA::ooa_io`。`read` 可探测音轨和节目，读取渲染 PCM 和导出 WAV 需要 `full`。使用 `--without-io` 或直接配置 CMake 时指定 `-DOOA_BUILD_IO=OFF` 可单独关闭文件组件。CLI 和文件库共用带 `ooa_strict_demux` 的 FFmpeg 文件后端，旧前缀需按当前补丁重建。
 
 | 配置 | 内容 |
 | --- | --- |
 | `--config core` | 默认核心提供 TrueHD 裸流与 DTS-UHD 多呈现 XLL 点对象解码，使用 C++ 标准库 |
-| `--config read` | 读取器使用带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64 与 zlib 1.4。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 TrueHD、DTS-UHD 点对象、DTS Core/HD、E-AC-3/JOC、MPEG-H FD 和读取 ADM/BW64 而不含任何渲染器的 `libooa` 与 `ooa` CLI |
+| `--config read` | 读取器使用带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64 与 zlib 1.4。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 TrueHD、DTS-UHD 点对象、DTS Core/HD、E-AC-3/JOC、MPEG-H FD 和读取 ADM/BW64 而不含任何渲染器的 `libooa`、文件组件与 `ooa` CLI |
 | `--config adm-read` | 核心通过 libadm、Expat、libbw64 与 zlib 1.4 读取 ADM/BW64。libear 同样只为 libadm 配方提供 Boost 头文件。安装产物为能读取 ADM/BW64、TrueHD 和 DTS-UHD XLL 点对象的 `libooa`，不含 FFmpeg、KISS FFT 与 CLI，验证最小的读取组合 |
-| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64、zlib 1.4、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、MPEG-H FD、ADM 和 IAMF/OAR C 接口的 `libooa`、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
+| `--config full` | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64、zlib 1.4、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、MPEG-H FD、ADM 和 IAMF/OAR C 接口的 `libooa`、文件组件、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
 
 `--variant release` 生成 Release 产物。`--variant sanitize` 以 Debug 和 `OOA_ENABLE_SANITIZERS=ON` 构建 libooa。SDK 的 C++ 编译默认使用 `-O1`，保留断言和调试信息，并允许编译器内联 PSR 逐射线积分。可通过 `CXXFLAGS` 指定其他优化级别。FFmpeg、KISS FFT、libear、libadm/Expat 与 zlib 通过 `CFLAGS`、`CXXFLAGS`、`LDFLAGS` 追加 `-fsanitize=address,undefined`，Boost 使用 `--sanitizers`。GCC 在 UBSan 下不能编译 Abseil 哈希容器中的常量表达式，因此 OAR 配方中的 C++ 部分（Abseil 与双耳渲染器）只用 ASan，liboar 的 C 源码与 libiamf 两者都用。两种变体的依赖、构建目录和安装目录各自独立。
 

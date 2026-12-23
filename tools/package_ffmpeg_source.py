@@ -72,9 +72,10 @@ Run this command from the directory containing BUILD.txt.
 
 ooa-backend.json records the source, configuration and checksums.
 The modifications in third_party/ffmpeg add an E-AC-3 observer, export
-observer symbols and AAC tables for MPEG-H, and expose Matroska padding
-in file-I/O builds. To test a compatible replacement, edit the patches
-before rebuilding. The loader uses the dylib names under install_names.
+observer symbols and AAC tables for MPEG-H. File-I/O builds also offer
+per-input Matroska padding export and strict demux error reporting.
+To test a compatible replacement, edit the patches before rebuilding.
+The loader uses the dylib names under install_names.
 """.encode()
 
     with tarfile.open(output, "x") as bundle:

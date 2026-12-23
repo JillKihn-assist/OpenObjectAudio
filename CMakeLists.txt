@@ -7,6 +7,7 @@ set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 option(OOA_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(OOA_BUILD_IO "Build the file I/O C API when the FFmpeg file backend is available" ON)
 option(OOA_BUILD_FUZZERS "Link the parser fuzz targets with libFuzzer (Clang)" OFF)
 set(OOA_FFMPEG_PREFIX "" CACHE PATH "Prefix built by tools/build_ffmpeg_backend.py")
 set(OOA_KISSFFT_PREFIX "" CACHE PATH "Prefix built by tools/build_kissfft.py")
@@ -495,7 +496,7 @@ foreach(tool IN ITEMS truehd_probe truehd_decode)
 endforeach()
 if(BUILD_TESTING AND TARGET ooa_timed_audio AND TARGET ooa_truehd_render)
     add_executable(ooa_timed_audio_inputs tests/timed_audio_inputs.cpp)
-    target_link_libraries(ooa_timed_audio_inputs PRIVATE ooa_timed_audio)
+    target_link_libraries(ooa_timed_audio_inputs PRIVATE ooa_timed_audio ooa_ffmpeg_file_io)
     set_target_properties(ooa_timed_audio_inputs PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME ooa.truehd_fragmented
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_fragmented.py"

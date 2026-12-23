@@ -25,6 +25,10 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
   python3 examples/python_decode.py --library /path/to/sdk/lib/libooa.so --programme 1 input.ec3 out.wav
 ```
 
+## 本地文件
+
+使用 [`Library.probe`、`Library.open` 与 `Library.render_file`](FILE_IO.md) 读取 E-AC-3/JOC 裸流和 MKV。首次访问文件功能或 `library.io_abi` 时，封装从核心库所在目录加载 `libooa_io`，缺少该组件时抛出 `FileNotFoundError`。
+
 ## 加载与能力
 
 `Library(path)` 只加载指定的共享库，以 ABI 1.1 为最低版本请求函数表。主版本、次版本、已写入长度或所需函数指针不满足要求时，抛出 `ooa.Error`（`abi_mismatch`）。`library.abi` 为库实际实现的 ABI（主、次版本），`library.version` 为库版本。

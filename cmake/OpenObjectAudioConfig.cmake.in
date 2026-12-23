@@ -1,5 +1,11 @@
 @PACKAGE_INIT@
+set(OpenObjectAudio_BIN_DIR "@PACKAGE_CMAKE_INSTALL_BINDIR@")
 set_and_check(OpenObjectAudio_NOTICES_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/OpenObjectAudio/licenses")
 set_and_check(OpenObjectAudio_PYTHON_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/OpenObjectAudio/python")
 include("${CMAKE_CURRENT_LIST_DIR}/OpenObjectAudioTargets.cmake")
+if(TARGET OOA::ooa_io)
+    set(OpenObjectAudio_io_FOUND TRUE)
+else()
+    set(OpenObjectAudio_io_FOUND FALSE)
+endif()
 check_required_components(OpenObjectAudio)

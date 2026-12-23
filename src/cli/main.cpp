@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "adm.hpp"
 #include "dts.hpp"
+#include "eac3_file.hpp"
 #ifdef OOA_CLI_DTS
 #include "dts_raw.hpp"
 #endif
@@ -9,20 +10,14 @@
 #include "iamf.hpp"
 #include "metadata.hpp"
 #include "loaded_library.h"
-#include "../decoder_session_input.hpp"
-#include <ooa/eac3_access_unit.hpp>
+#include "programmes.hpp"
 #include <boost/program_options.hpp>
-extern "C" {
-#include <libavutil/avstring.h>
-#include <libavutil/intreadwrite.h>
-}
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
-#include <deque>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -849,17 +844,8 @@ std::vector<object> tracks(const fs::path &path, const ooa_api_v1& api) {
         // asset or decoded bed below when the full layout is available.
         const bool has_channels = audio && codec.ch_layout.nb_channels > 0 && !(dts && is_mov(*input));
         const auto metadata = [&](const char *key) -> value {
-            const auto *entry = av_dict_get(stream.metadata, key, nullptr, 0);
-            if (!entry || !*entry->value) return nullptr;
-            const std::string_view text(entry->value);
-            auto *next = reinterpret_cast<const uint8_t *>(text.data());
-            const auto *end = next + text.size();
-            while (next < end) {
-                int32_t codepoint{};
-                if (av_utf8_decode(&codepoint, &next, end, AV_UTF8_FLAG_ACCEPT_NON_CHARACTERS) < 0)
-                    return nullptr;
-            }
-            return value(text);
+            const auto *text = track_metadata(stream, key);
+            return text ? value(text) : value(nullptr);
         };
         rows.push_back({{"type", "track"},
                          {"stream", stream.index},
@@ -877,22 +863,6 @@ std::vector<object> tracks(const fs::path &path, const ooa_api_v1& api) {
     }
     return rows;
 }
-const char *framing_error_name(ooa::Eac3Error error) {
-    static constexpr const char *names[] = {"none",
-                                            "end_of_input",
-                                            "truncated_header",
-                                            "invalid_syncword",
-                                            "unsupported_bitstream_id",
-                                            "reserved_stream_type",
-                                            "reserved_sample_rate",
-                                            "invalid_frame_size",
-                                            "truncated_frame",
-                                            "invalid_substream_order",
-                                            "inconsistent_substream_configuration",
-                                            "invalid_block_count"};
-    const auto index = static_cast<size_t>(error);
-    return index < std::size(names) ? names[index] : "unknown";
-}
 [[noreturn]] void framing_failure(const char *error, std::optional<uint64_t> offset) {
     emit(std::cerr, {{"type", "diagnostic"},
                      {"operation", "programmes"},
@@ -902,45 +872,13 @@ const char *framing_error_name(ooa::Eac3Error error) {
     throw std::runtime_error(std::string("first access unit: ") + error +
                              (offset ? " at elementary byte " + std::to_string(*offset) : std::string()));
 }
-// Lists the independent programmes of the first complete access unit. The same
-// grouping as decoding assembles byte streams; MOV samples are complete AUs.
 void programmes(const Options &options) {
     InputFile input(options.input, options.stream);
-    auto packet = make_packet();
     PacketSamples samples;
-    std::vector<uint8_t> unit;
-    if (input.mov()) {
-        if (!input.read(packet.get(), samples)) framing_failure("end_of_input", 0);
-        unit.assign(packet->data, packet->data + packet->size);
-    } else {
-        ooa::session_detail::StreamAssembly assembly;
-        std::optional<ooa::session_detail::AccessUnit> ready;
-        ooa::DecoderDiagnostic diagnostic;
-        const auto check = [&](ooa::DecoderStatus status) {
-            if (status == ooa::DecoderStatus::ok || status == ooa::DecoderStatus::end) return;
-            const char *error = status == ooa::DecoderStatus::limit_exceeded   ? "limit_exceeded"
-                                : status == ooa::DecoderStatus::out_of_memory ? "out_of_memory"
-                                                                               : framing_error_name(
-                                                                                     static_cast<ooa::Eac3Error>(diagnostic.detail));
-            framing_failure(error, diagnostic.byte_offset);
-        };
-        while (!ready && input.read(packet.get(), samples)) {
-            auto bytes = std::span<const uint8_t>(packet->data, packet->size);
-            while (!bytes.empty() && !ready) {
-                const auto pushed = assembly.push({.bytes = bytes}, 0, ready, diagnostic);
-                check(pushed.status);
-                if (!pushed.consumed_bytes && !ready) throw std::runtime_error("framing made no progress");
-                bytes = bytes.subspan(pushed.consumed_bytes);
-            }
-        }
-        if (!ready) check(assembly.finish(ready, diagnostic));
-        if (!ready) framing_failure("end_of_input", 0);
-        unit = std::move(ready->bytes);
-    }
-    const auto inspected = ooa::inspect_eac3_access_unit(unit);
-    if (inspected.error != ooa::Eac3Error::none)
-        framing_failure(framing_error_name(inspected.error), inspected.byte_offset);
-    const auto &info = inspected.info;
+    const auto info = first_programmes(input.mov(), [&](AVPacket *packet) { return input.read(packet, samples); },
+                                       [](ooa_status, const char *error, std::optional<uint64_t> offset) {
+                                           framing_failure(error, offset);
+                                       });
     for (unsigned id = 0; id < info.independent_substreams; ++id) {
         const auto &programme = info.programmes[id];
         const char *type = programme.stream_type == ooa::Eac3StreamType::ac3_core ? "ac3_core"
@@ -1266,67 +1204,6 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     }
     emit(std::cout, std::move(report));
 }
-ooa_time media_time(int64_t ticks, AVRational tb) {
-    return {ticks, {tb.num, tb.den}, ticks != AV_NOPTS_VALUE, 0};
-}
-// Cuts stay on the source clock through decoder delay and output frame splitting.
-class ContainerCuts {
-  public:
-    void set(const std::vector<Window> &spans) { spans_ = spans; }
-    int64_t add(const InputFile &input, const AVPacket &packet, const PacketSamples &samples,
-                uint64_t &leading, uint64_t &trailing) {
-        const auto sample_count = samples.count;
-        if (next_ > INT64_MAX - sample_count) throw std::runtime_error("container sample clock overflow");
-        remaining_skip_ = std::max(leading, remaining_skip_);
-        int64_t begin = std::min<uint64_t>(sample_count, remaining_skip_);
-        remaining_skip_ -= begin;
-        if (input.matroska()) {
-            // CodecDelay advances independently, even where Block padding overlaps it.
-            begin = std::max(begin, samples.block_leading);
-            leading = begin;
-            trailing = std::max<uint64_t>(trailing, samples.block_trailing);
-        }
-        if (trailing > static_cast<uint64_t>(sample_count)) throw std::runtime_error("discard padding reaches an earlier container packet");
-        int64_t end = sample_count - static_cast<int64_t>(trailing);
-        const auto &stream = input.stream();
-        const auto rate = stream.codecpar->sample_rate;
-        if (input.mov() && rate > 0) {
-            const auto delta = [&](int64_t ticks) {
-                // Only offsets inside this AU affect its intersection.
-                if (ticks <= 0) return int64_t{0};
-                if (av_compare_ts(ticks, stream.time_base, sample_count, AVRational{1, rate}) >= 0) return sample_count;
-                return av_rescale_q_rnd(ticks, stream.time_base, {1, rate}, AV_ROUND_UP);
-            };
-            if (packet.duration > 0) end = std::min(end, delta(packet.duration));
-            if (stream.start_time != AV_NOPTS_VALUE && packet.pts != AV_NOPTS_VALUE) {
-                const auto start = av_sat_sub64(stream.start_time, packet.pts);
-                begin = std::max(begin, delta(start));
-                if (stream.duration > 0) end = std::min(end, delta(av_sat_add64(start, stream.duration)));
-            }
-        }
-        if (!(packet.flags & AV_PKT_FLAG_DISCARD) && begin < end) {
-            if (!spans_.empty() && spans_.back().end == next_ + begin)
-                spans_.back().end = next_ + end;
-            else
-                spans_.push_back({next_ + begin, next_ + end});
-        }
-        const auto first = next_;
-        next_ += sample_count;
-        return first;
-    }
-    template <class F> void intersect(int64_t begin, int64_t end, F visit) const {
-        auto it =
-            std::lower_bound(spans_.begin(), spans_.end(), begin, [](auto s, auto n) { return s.end <= n; });
-        for (; it != spans_.end() && it->begin < end; ++it)
-            visit(std::max(begin, it->begin), std::min(end, it->end));
-    }
-
-  private:
-    std::vector<Window> spans_;
-    int64_t next_{};
-    uint64_t remaining_skip_{};
-};
-
 class Consumer {
   public:
     Consumer(const ooa_api_v1 &api, const Options &options)
@@ -1381,12 +1258,8 @@ class Consumer {
     }
 
     void run(InputFile &input) {
-        auto cfg = sized<ooa_decoder_config>();
-        cfg.epoch = epoch_;
-        cfg.intent = inspect_ ? OOA_INSPECT : (options_.base ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE);
-        cfg.input_mode = input.mov() ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
-        cfg.presentation_source_id = options_.programme.value_or(0);
-        cfg.clip_policy = OOA_CLIP_ENCODED_DOWNMIX;
+        const auto intent = inspect_ ? OOA_INSPECT : (options_.base ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE);
+        const auto cfg = eac3_decoder_config(input, epoch_, options_.programme.value_or(0), intent);
         ooa_decoder *decoder = nullptr;
         require(api_.decoder_create(&cfg, &decoder), "decoder_create");
         decoder_.reset(decoder);
@@ -1451,8 +1324,8 @@ class Consumer {
     bool inspect_{}, render_{};
     json::array speakers_;
     std::vector<uint32_t> roles_;
-    std::vector<std::vector<float>> rendered_;
-    std::deque<Window> pending_;
+    RenderBuffer pcm_;
+    PcmSelection selected_;
 
     fs::path stage(const fs::path &path) {
         if (fs::exists(path) && (fs::equivalent(path, options_.input) ||
@@ -1476,29 +1349,6 @@ class Consumer {
         }
         require(status, name);
     }
-    ooa_render_result render(const ooa_frame *frame, uint32_t count, std::vector<Plane> &planes,
-                             const ooa_frame_info *source = nullptr) {
-        rendered_.resize(speakers_.size());
-        planes.clear();
-        std::vector<float *> outputs;
-        for (auto &channel : rendered_) {
-            channel.resize(count);
-            outputs.push_back(channel.data());
-            planes.push_back({channel.data(), 1});
-        }
-        auto b = sized<ooa_audio_buffer>();
-        b.channel_count = static_cast<uint32_t>(outputs.size());
-        b.planes = outputs.data();
-        b.frame_capacity = count;
-        auto rr = sized<ooa_render_result>();
-        if (frame)
-            fail(api_.renderer_process(renderer_.get(), frame, &b, &rr), true, "renderer_process", source);
-        else
-            fail(api_.renderer_drain_audio(renderer_.get(), &b, &rr), true, "renderer_drain_audio");
-        return rr;
-    }
-    // Container and codec cuts select source samples. A delayed renderer can
-    // deliver them in a later frame or in the drain, whose extra decay is outside the edit.
     json::array write_pending(std::span<const Plane> planes, int64_t start, uint32_t count) {
         json::array slices;
         if (placements_) {
@@ -1513,35 +1363,26 @@ class Consumer {
             });
             return slices;
         }
-        while (!pending_.empty() && pending_.front().begin < start + count) {
-            auto &span = pending_.front();
-            if (span.begin < start) throw std::runtime_error("renderer skipped requested source samples");
-            const auto end = std::min(span.end, start + count);
-            const auto length = static_cast<uint32_t>(end - span.begin);
-            slices.push_back(object{{"source_sample", span.begin}, {"output_sample", wave_->samples()}, {"samples", length}});
-            wave_->append(planes, static_cast<uint32_t>(span.begin - start), length);
+        selected_.deliver(start, count, [&](int64_t source, uint32_t offset, uint32_t length) {
+            slices.push_back(object{{"source_sample", source}, {"output_sample", wave_->samples()}, {"samples", length}});
+            wave_->append(planes, offset, length);
             exported_ += length;
-            span.begin = end;
-            if (span.begin == span.end) pending_.pop_front();
-        }
+        });
         return slices;
     }
     void finish_segment() {
         if (renderer_) {
-            auto result = sized<ooa_render_result>();
-            auto status = api_.renderer_drain(renderer_.get(), &result);
-            if (status == OOA_NEED_OUTPUT) {
-                std::vector<Plane> planes;
-                const auto tail = render(nullptr, result.required_frames, planes);
+            pcm_.drain(api_, renderer_.get(), static_cast<uint32_t>(speakers_.size()),
+                       [&](ooa_status status, const char *name) { fail(status, true, name); },
+                       [&](const ooa_render_result &tail) {
                 emit(*report_, {{"type", "tail"},
                                 {"start_sample", tail.start_sample},
                                 {"samples", tail.output_frames},
                                 {"delay_samples", tail.delay_samples},
-                                {"written", write_pending(planes, tail.start_sample - tail.delay_samples, tail.output_frames)}});
-                status = api_.renderer_drain(renderer_.get(), &result);
-            }
-            if (status != OOA_END) fail(status, true, "renderer_drain");
-            if (!pending_.empty()) throw std::runtime_error("renderer ended before the requested source samples");
+                                {"written", write_pending(pcm_.planes(), tail.start_sample - tail.delay_samples,
+                                                          tail.output_frames)}});
+            });
+            selected_.finish();
             renderer_.reset();
         }
         if (wave_) {
@@ -1623,70 +1464,39 @@ class Consumer {
             require(api_.frame_info(frame.get(), &info), "frame_info");
             std::vector<Plane> planes;
             auto row = frame_metadata(api_, frame.get(), info, planes);
-            output(frame.get(), info, std::move(row), std::move(planes), raw_input);
+            output(frame.get(), info, std::move(row), planes, raw_input);
         }
     }
     void push(const InputFile &input, const AVPacket &p, const PacketSamples &samples) {
-        const auto &s = input.stream();
-        auto pts = media_time(p.pts, s.time_base), dts = media_time(p.dts, s.time_base);
-        size_t size = 0;
-        const auto *skip = av_packet_get_side_data(&p, AV_PKT_DATA_SKIP_SAMPLES, &size);
-        if (skip && size < 10) throw std::runtime_error("truncated packet trim side data");
-        uint64_t leading = skip ? AV_RL32(skip) : 0;
-        uint64_t trailing = skip ? AV_RL32(skip + 4) : 0;
-        const auto rate = s.codecpar->sample_rate;
-        // On sequential AC-3/E-AC-3 reads, FFmpeg 9.0.2 MOV injects
-        // edit-list leading trim in media ticks. Trailing discard uses PCM samples.
-        if (leading && input.mov() && rate > 0)
-            leading = av_rescale_q_rnd(leading, s.time_base, {1, rate}, AV_ROUND_UP);
-        value sample_begin;
-        if (!input.raw()) {
-            if (!samples.first_primary && (pts.valid || dts.valid || leading || trailing))
-                throw std::runtime_error("timed container packet has no primary frame start");
-            sample_begin = cuts_.add(input, p, samples, leading, trailing);
-        }
-        const bool file_offset = (input.raw() || input.mov()) && p.pos >= 0;
-        const bool payload_position = file_offset || (p.pos >= 0 && std::string_view(input.format()) == "wav");
+        Eac3Packet packet;
+        packet.prepare(input, p, samples, cuts_, elementary_);
+        const bool payload_position = packet.file_offset || (p.pos >= 0 && std::string_view(input.format()) == "wav");
         emit(*report_, {{"type", "packet"},
                         {"index", packets_++},
                         {"bytes", p.size},
                         {"file_position", p.pos >= 0 ? value(p.pos) : value(nullptr)},
                         {"elementary_offset", elementary_},
-                        {"source_offset_is_file", file_offset},
+                        {"source_offset_is_file", packet.file_offset},
                         {"file_position_is_payload", payload_position},
-                        {"start_sample", sample_begin},
+                        {"start_sample", packet.sample_begin ? value(*packet.sample_begin) : value(nullptr)},
                         {"sample_count", input.raw() ? value(nullptr) : value(samples.count)},
-                        {"pts", timestamp(pts)},
-                        {"dts", timestamp(dts)},
+                        {"pts", timestamp(packet.pts)},
+                        {"dts", timestamp(packet.dts)},
                         {"duration_ticks", p.duration > 0 ? value(p.duration) : value(nullptr)},
                         {"discard", bool(p.flags & AV_PKT_FLAG_DISCARD)},
-                        {"skip_samples", leading},
-                        {"discard_padding", trailing}});
-        uint64_t offset = 0;
-        while (offset < static_cast<unsigned>(p.size)) {
-            auto in = sized<ooa_input>();
-            in.epoch = epoch_;
-            in.bytes = p.data + offset;
-            in.byte_count = p.size - offset;
-            in.offset_known = 1;
-            in.source_byte_offset = (file_offset ? uint64_t(p.pos) : elementary_) + offset;
-            if (samples.first_primary && offset < *samples.first_primary)
-                in.byte_count = *samples.first_primary - offset;
-            if (samples.first_primary == offset) {
-                in.pts = pts;
-                in.dts = dts;
-            }
+                        {"skip_samples", packet.leading},
+                        {"discard_padding", packet.trailing}});
+        while (!packet.done()) {
+            const auto in = packet.chunk(epoch_);
             uint64_t consumed = 0;
             auto status = api_.decoder_push(decoder_.get(), &in, &consumed);
             if (status != OOA_NEED_OUTPUT && status != OOA_NEED_INPUT) fail(status, false, "decoder_push");
-            if (consumed > in.byte_count || (!consumed && status != OOA_NEED_OUTPUT))
-                throw std::runtime_error("decoder consumed invalid byte count");
-            offset += consumed;
+            packet.advance(in, consumed, status);
             receive(input.raw());
         }
         elementary_ += static_cast<unsigned>(p.size);
     }
-    void output(const ooa_frame *frame, const ooa_frame_info &info, object row, std::vector<Plane> planes,
+    void output(const ooa_frame *frame, const ooa_frame_info &info, object row, std::span<const Plane> planes,
                 bool raw_input) {
         ++frames_;
         if (inspect_) {
@@ -1698,7 +1508,9 @@ class Consumer {
         auto valid = info.codec_valid;
         uint32_t delay = 0;
         if (render_) {
-            const auto rr = render(frame, count, planes, &info);
+            const auto rr = pcm_.render(api_, renderer_.get(), frame, static_cast<uint32_t>(speakers_.size()), count,
+                                        [&](ooa_status status, const char *name) { fail(status, true, name, &info); });
+            planes = pcm_.planes();
             start = rr.start_sample;
             count = rr.output_frames;
             valid = rr.codec_valid;
@@ -1748,14 +1560,7 @@ class Consumer {
             }
             emit(*report_, std::move(segment));
         }
-        const auto select = [&](int64_t begin, int64_t end) {
-            if (begin < end) pending_.push_back({begin, end});
-        };
-        if (raw_input)
-            select(start, start + count);
-        else if (!placements_)
-            cuts_.intersect(start + (valid.begin_known ? valid.begin : 0),
-                            start + (valid.end_known ? valid.end : count), select);
+        if (!placements_) selected_.select(cuts_, raw_input, start, count, valid);
         row["written"] = write_pending(planes, start - delay, count);
         emit(*report_, std::move(row));
     }

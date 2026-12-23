@@ -62,22 +62,46 @@ add_library(ooa_c STATIC)
 target_link_libraries(ooa_c PRIVATE ooa_api_objects)
 target_include_directories(ooa_c PUBLIC "${PROJECT_SOURCE_DIR}/include")
 
+# The two C libraries expose independent entry points. Keep all C++ and
+# statically linked backend symbols private to the library that owns them.
+function(ooa_export_c_library target name exports)
+    target_include_directories(${target} PUBLIC
+        "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+    set_target_properties(${target} PROPERTIES OUTPUT_NAME ${name} EXPORT_NAME ${name}
+        VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR} CXX_EXTENSIONS OFF)
+    if(ooa_macos_shared)
+        set_target_properties(${target} PROPERTIES INSTALL_RPATH "@loader_path")
+    endif()
+    if(APPLE)
+        set(symbols "${CMAKE_CURRENT_LIST_DIR}/${exports}.exports")
+        target_link_options(${target} PRIVATE "LINKER:-exported_symbols_list,${symbols}")
+    elseif(UNIX)
+        set(symbols "${CMAKE_CURRENT_LIST_DIR}/${exports}.map")
+        target_link_options(${target} PRIVATE "LINKER:--version-script=${symbols}")
+    endif()
+    if(UNIX)
+        set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${symbols}")
+    endif()
+    install(TARGETS ${target} EXPORT OpenObjectAudioTargets
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+endfunction()
+
 add_library(ooa_shared SHARED)
 target_link_libraries(ooa_shared PRIVATE ooa_api_objects)
-if(ooa_macos_shared)
-    set_target_properties(ooa_shared PROPERTIES INSTALL_RPATH "@loader_path")
-endif()
-target_include_directories(ooa_shared PUBLIC
-    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
-    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-set_target_properties(ooa_shared PROPERTIES OUTPUT_NAME ooa EXPORT_NAME ooa
-    VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
-if(APPLE)
-    target_link_options(ooa_shared PRIVATE "LINKER:-exported_symbols_list,${PROJECT_SOURCE_DIR}/cmake/ooa.exports")
-    set_property(TARGET ooa_shared APPEND PROPERTY LINK_DEPENDS "${PROJECT_SOURCE_DIR}/cmake/ooa.exports")
-elseif(UNIX)
-    target_link_options(ooa_shared PRIVATE "LINKER:--version-script=${PROJECT_SOURCE_DIR}/cmake/ooa.map")
-    set_property(TARGET ooa_shared APPEND PROPERTY LINK_DEPENDS "${PROJECT_SOURCE_DIR}/cmake/ooa.map")
+ooa_export_c_library(ooa_shared ooa ooa)
+
+if(OOA_BUILD_IO AND TARGET ooa_container_io)
+    add_library(ooa_io SHARED src/io/file.cpp)
+    target_compile_definitions(ooa_io PRIVATE OOA_IO_BUILD_SHARED)
+    target_include_directories(ooa_io PRIVATE "$<TARGET_PROPERTY:ooa_eac3_backend,INTERFACE_INCLUDE_DIRECTORIES>")
+    target_link_libraries(ooa_io PRIVATE ooa_container_io)
+    if(WIN32)
+        set_target_properties(ooa_io PROPERTIES PREFIX "")
+    endif()
+    ooa_export_c_library(ooa_io ooa_io ooa-io)
+    install(FILES include/ooa/io.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
 endif()
 
 add_executable(ooa_truehd_seek tools/truehd_seek.cpp)
@@ -701,6 +725,27 @@ if(OOA_CLI_BOOST_PREFIX)
     install(TARGETS ooa_cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
+if(BUILD_TESTING AND TARGET ooa_io)
+    add_executable(ooa_io_host_tests tests/io_host.c)
+    target_compile_features(ooa_io_host_tests PRIVATE c_std_11)
+    set_target_properties(ooa_io_host_tests PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_io_host_tests PRIVATE ooa_shared ooa_io)
+    if(UNIX)
+        target_link_libraries(ooa_io_host_tests PRIVATE m)
+    endif()
+    set(ooa_io_render 0)
+    if(TARGET ooa_decoder_session AND TARGET ooa_oamd_renderer AND OOA_ETSI_TABLES_DIR)
+        set(ooa_io_render 1)
+        if(TARGET ooa_cli)
+            add_test(NAME ooa.file_io COMMAND "${Python3_EXECUTABLE}" -B
+                "${PROJECT_SOURCE_DIR}/tests/file_io.py" $<TARGET_FILE:ooa_shared>
+                "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_cli>)
+        endif()
+    endif()
+    add_test(NAME ooa.io_host COMMAND ooa_io_host_tests
+        "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3" ${ooa_io_render})
+endif()
+
 if(BUILD_TESTING AND ooa_dts_hra_enabled)
     set(ooa_exss_args $<TARGET_FILE:ooa_streams> $<TARGET_FILE:ooa_dts_host_fixture>)
     if(TARGET ooa_cli AND TARGET ooa_renderer)
@@ -760,7 +805,7 @@ if(OOA_ENABLE_SANITIZERS)
             ooa_adm_serial_host_tests ooa_adm_transports_host ooa_adm_multi_host
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player ooa_scene_c_api_tests
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
-            ooa_stream_lifetime_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_cli ooa_cli_fixture)
+            ooa_stream_lifetime_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_io_host_tests ooa_cli ooa_cli_fixture)
         if(TARGET ${ooa_consumer})
             target_compile_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
             target_link_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined)
@@ -768,9 +813,6 @@ if(OOA_ENABLE_SANITIZERS)
     endforeach()
 endif()
 
-install(TARGETS ooa_shared EXPORT OpenObjectAudioTargets
-    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
-    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(FILES include/ooa/ooa.h include/ooa/truehd_seek.hpp include/ooa/dts_seek.hpp
     include/ooa/dts_uhd_seek.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
 install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/python"
@@ -784,7 +826,7 @@ include(CMakePackageConfigHelpers)
 configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/OpenObjectAudioConfig.cmake.in"
     "${PROJECT_BINARY_DIR}/OpenObjectAudioConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio"
-    PATH_VARS CMAKE_INSTALL_DATADIR)
+    PATH_VARS CMAKE_INSTALL_DATADIR CMAKE_INSTALL_BINDIR)
 write_basic_package_version_file("${PROJECT_BINARY_DIR}/OpenObjectAudioConfigVersion.cmake"
     VERSION ${PROJECT_VERSION} COMPATIBILITY ExactVersion)
 install(FILES "${PROJECT_BINARY_DIR}/OpenObjectAudioConfig.cmake"

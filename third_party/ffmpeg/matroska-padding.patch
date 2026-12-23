@@ -1,17 +1,29 @@
 --- a/libavformat/matroskadec.c
 +++ b/libavformat/matroskadec.c
-@@ -433,6 +433,7 @@
+@@ -433,6 +433,9 @@
      MatroskaCluster current_cluster;
  
      int is_webm;
 +    int ooa_export_block_padding;
++    int ooa_strict_demux;
++    int ooa_demux_error;
  
      /* WebM DASH Manifest live flag */
      int is_live;
-@@ -3566,6 +3567,23 @@
+@@ -3475,6 +3478,8 @@
+     res = ebml_parse(matroska, matroska_segments, matroska);
+     // Try resyncing until we find an EBML_STOP type element.
+     while (res != 1) {
++        if (matroska->ooa_strict_demux && res < 0)
++            return res == AVERROR_EOF ? AVERROR_INVALIDDATA : res;
+         res = matroska_resync(matroska, pos);
+         if (res < 0)
+             return res;
+@@ -3565,6 +3570,23 @@
+     matroska_add_index_entries(matroska);
  
      matroska_convert_tags(s);
- 
++
 +    // Preserve the original delay for presentations whose decoded clock
 +    // differs from SamplingFrequency. Set zero too, after importing tags.
 +    if (matroska->ooa_export_block_padding) {
@@ -28,16 +40,13 @@
 +                return res;
 +        }
 +    }
-+
+ 
      res = matroska_parse_dovi_streams(s);
      if (res < 0)
-         return res;
-@@ -4147,6 +4165,26 @@
-     }
- 
+@@ -4149,6 +4171,26 @@
      return 0;
-+}
-+
+ }
+ 
 +static int matroska_export_block_padding(AVPacket *pkt, int64_t discard_padding)
 +{
 +    AVDictionary *metadata = NULL;
@@ -56,10 +65,12 @@
 +    if (ret < 0)
 +        av_free(data);
 +    return ret;
- }
- 
++}
++
  static int matroska_parse_frame(MatroskaDemuxContext *matroska,
-@@ -4230,7 +4268,14 @@
+                                 MatroskaTrack *track, AVStream *st,
+                                 AVBufferRef *buf, uint8_t *data, int pkt_size,
+@@ -4230,7 +4272,14 @@
          }
      }
  
@@ -75,11 +86,41 @@
          uint8_t *side_data = av_packet_new_side_data(pkt,
                                                       AV_PKT_DATA_SKIP_SAMPLES,
                                                       10);
-@@ -5033,11 +5078,26 @@
+@@ -4485,12 +4534,25 @@
+         // This can only happen if generic seeking has been used.
+         matroska->resync_pos = avio_tell(s->pb);
+     }
++
++    // ff_read_packet may retry after draining its probe buffer. Keep a
++    // failed Block terminal, including any laces queued before the error.
++    if (matroska->ooa_demux_error)
++        return matroska->ooa_demux_error;
+ 
+     while (matroska_deliver_packet(matroska, pkt)) {
++        int res;
+         if (matroska->done)
+             return (ret < 0) ? ret : AVERROR_EOF;
+-        if (matroska_parse_cluster(matroska) < 0 && !matroska->done)
++        res = matroska_parse_cluster(matroska);
++        if (res < 0 && !matroska->done) {
++            if (matroska->ooa_strict_demux) {
++                // Only the end of a complete Segment sets done.
++                matroska->ooa_demux_error = res == AVERROR_EOF ? AVERROR_INVALIDDATA : res;
++                return matroska->ooa_demux_error;
++            }
+             ret = matroska_resync(matroska, matroska->resync_pos);
++        }
+     }
+ 
+     return 0;
+@@ -5033,11 +5095,29 @@
  };
  #endif
  
 +static const AVOption matroska_options[] = {
++    { "ooa_strict_demux", "Report Matroska parse errors instead of resynchronizing",
++      offsetof(MatroskaDemuxContext, ooa_strict_demux), AV_OPT_TYPE_BOOL,
++      { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
 +    { "ooa_export_block_padding", "Export track CodecDelay and Block DiscardPadding in nanoseconds",
 +      offsetof(MatroskaDemuxContext, ooa_export_block_padding), AV_OPT_TYPE_BOOL,
 +      { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },

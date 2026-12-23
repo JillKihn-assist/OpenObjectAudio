@@ -2,6 +2,8 @@
 
 库版本 0.2.0，开发函数表 ABI 1.100。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
+本地 E-AC-3/JOC 裸流和 MKV 可用[文件接口](FILE_IO.md)选轨、分块读取 PCM、定位及导出 WAV。独立组件 `libooa_io` 通过 `ooa_io_get_api` 提供 ABI 1.0。
+
 ## 构建和安装
 
 `ooa_shared` 构建共享库 `libooa`，唯一公开入口为 `ooa_get_api`。C11 宿主使用 `ooa/ooa.h`，通过函数表管理读取器、解码会话、帧和 renderer。核心的静态 C++ 模块仍用于库内开发。

@@ -6,43 +6,35 @@ extern "C" {
 }
 #include <algorithm>
 #include <charconv>
-#include <cstdarg>
 #include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace cli {
 namespace fs = std::filesystem;
 namespace {
-constexpr char block_padding_option[] = "ooa_export_block_padding";
+constexpr const char *matroska_options[] = {"ooa_export_block_padding", "ooa_strict_demux"};
+std::string utf8_path(const fs::path &path) {
+    const auto text = path.u8string();
+    return {reinterpret_cast<const char *>(text.data()), text.size()};
+}
+std::optional<uint64_t> file_position(int64_t pos) {
+    return pos >= 0 ? std::optional<uint64_t>(pos) : std::nullopt;
+}
+std::string av_message(int code) {
+    char text[AV_ERROR_MAX_STRING_SIZE]{};
+    av_strerror(code, text, sizeof(text));
+    return text;
+}
 struct Dictionary {
     AVDictionary *entries{};
     ~Dictionary() { av_dict_free(&entries); }
 };
 bool is_matroska(const AVFormatContext &context) {
     return std::string_view(context.iformat->name) == "matroska,webm";
-}
-
-// Matroska can log a truncated Block, resync and return clean EOF even
-// with AV_EF_EXPLODE. Limit the CLI's log hook to the synchronous read
-// of this input. Stream lifetimes can overlap during track selection.
-int read_packet(AVFormatContext *input, AVPacket *packet) {
-    if (!is_matroska(*input)) return av_read_frame(input, packet);
-    static thread_local AVFormatContext *active;
-    static thread_local bool failed;
-    active = input;
-    failed = false;
-    av_log_set_callback([](void *ctx, int level, const char *fmt, std::va_list args) {
-        if (active && ctx == active && level <= AV_LOG_ERROR) failed = true;
-        av_log_default_callback(ctx, level, fmt, args);
-    });
-    const int status = av_read_frame(input, packet);
-    av_log_set_callback(av_log_default_callback);
-    active = nullptr;
-    if (failed && (status >= 0 || status == AVERROR_EOF)) throw std::runtime_error("Matroska container demux error");
-    return status;
 }
 
 int64_t matroska_ns(const AVDictionary *metadata, const char *key) {
@@ -67,9 +59,7 @@ int64_t block_padding_ns(const AVPacket &packet) {
 }
 void av_check(int code, const char *operation) {
     if (code >= 0) return;
-    char text[AV_ERROR_MAX_STRING_SIZE]{};
-    av_strerror(code, text, sizeof(text));
-    throw std::runtime_error(std::string(operation) + ": " + text);
+    throw std::runtime_error(std::string(operation) + ": " + av_message(code));
 }
 Packet make_packet() {
     Packet packet(av_packet_alloc());
@@ -94,9 +84,10 @@ int64_t InputFile::codec_delay_ns() const {
 
 InputContext open_input(const fs::path &path, bool ignore_editlist) {
     if (!fs::is_regular_file(path)) throw std::runtime_error("input must be a local regular file");
-    const auto filename = fs::absolute(path).string();
+    const auto filename = utf8_path(fs::absolute(path));
     Dictionary options;
-    av_check(av_dict_set(&options.entries, block_padding_option, "1", 0), "set Matroska padding option");
+    for (const char *option : matroska_options)
+        av_check(av_dict_set(&options.entries, option, "1", 0), option);
     if (ignore_editlist)
         av_check(av_dict_set(&options.entries, "ignore_editlist", "1", 0), "preserve MOV samples");
     auto *context = avformat_alloc_context();
@@ -106,8 +97,11 @@ InputContext open_input(const fs::path &path, bool ignore_editlist) {
     const int status = avformat_open_input(&context, filename.c_str(), nullptr, &options.entries);
     InputContext input(context);
     av_check(status, "open input");
-    if (is_matroska(*input) && av_dict_get(options.entries, block_padding_option, nullptr, 0))
-        throw std::runtime_error("Matroska demuxer lacks Block padding support");
+    if (is_matroska(*input)) {
+        for (const char *option : matroska_options)
+            if (av_dict_get(options.entries, option, nullptr, 0))
+                throw std::runtime_error(std::string("Matroska demuxer lacks option ") + option);
+    }
     return input;
 }
 
@@ -117,7 +111,10 @@ bool supported_audio(const AVCodecParameters &codec) {
 }
 
 InputFile::InputFile(const fs::path &path, std::optional<unsigned> stream_index, PacketCodec format)
-    : context_(open_input(path, format.ignore_editlist)), count_packet_samples_(format.sample_count) {
+    : InputFile(open_input(path, format.ignore_editlist), stream_index, std::move(format)) {}
+
+InputFile::InputFile(InputContext input, std::optional<unsigned> stream_index, PacketCodec format)
+    : context_(std::move(input)), count_packet_samples_(std::move(format.sample_count)) {
     if (stream_index) {
         if (*stream_index >= context_->nb_streams)
             throw std::runtime_error("stream index " + std::to_string(*stream_index) + " is not in the input");
@@ -153,7 +150,7 @@ InputFile::InputFile(const fs::path &path, std::optional<unsigned> stream_index,
 bool InputFile::read_demuxed(AVPacket *packet) {
     for (;;) {
         av_packet_unref(packet);
-        int status = read_packet(context_.get(), packet);
+        const int status = av_read_frame(context_.get(), packet);
         if (status == AVERROR_EOF) {
             av_check(context_->pb->error, "read input");
             if (mov()) {
@@ -173,12 +170,16 @@ bool InputFile::read_demuxed(AVPacket *packet) {
             }
             return false;
         }
-        av_check(status, "demux packet");
+        if (status < 0) {
+            const auto pos = avio_tell(context_->pb);
+            throw InputError(status == AVERROR_INVALIDDATA ? OOA_CORRUPT : OOA_IO_ERROR, "demux", file_position(pos),
+                             "demux packet near byte " + std::to_string(pos) + ": " + av_message(status));
+        }
         if (packet->stream_index != index_) continue;
         if (av_packet_get_side_data(packet, AV_PKT_DATA_ENCRYPTION_INFO, nullptr))
-            throw std::runtime_error("encrypted audio packet");
+            throw InputError(OOA_UNSUPPORTED, "demux", file_position(packet->pos), "encrypted audio packet");
         if (packet->flags & AV_PKT_FLAG_CORRUPT)
-            throw std::runtime_error("demuxer flagged corrupt audio packet");
+            throw InputError(OOA_CORRUPT, "demux", file_position(packet->pos), "demuxer flagged corrupt audio packet");
         if (packet->size > 0) return true;
     }
 }
@@ -190,8 +191,8 @@ void InputFile::map_samples(const AVPacket &packet) {
     while (!bytes.empty()) {
         const auto frame = framer_.push(bytes);
         if (frame.status == ooa::Eac3FramingStatus::error)
-            throw std::runtime_error("invalid container syncframe at elementary byte " +
-                                     std::to_string(frame.byte_offset));
+            throw InputError(OOA_CORRUPT, "framing", frame.byte_offset,
+                             "invalid container syncframe at elementary byte " + std::to_string(frame.byte_offset));
         bytes = bytes.subspan(frame.consumed_bytes);
         if (frame.status == ooa::Eac3FramingStatus::need_input) break;
         const auto &header = frame.frame.header;
@@ -200,9 +201,9 @@ void InputFile::map_samples(const AVPacket &packet) {
             const auto rate = static_cast<int>(header.sample_rate_hz);
             if (!owner->samples.first_primary) {
                 owner->samples.first_primary = frame.byte_offset - owner->begin;
-                owner->rate = rate;
-            } else if (owner->rate != rate) {
-                owner->rate = -1;
+                owner->samples.rate = rate;
+            } else if (owner->samples.rate != rate) {
+                owner->samples.rate = -1;
             }
             owner->samples.count += header.sample_count();
         }
@@ -216,8 +217,8 @@ bool InputFile::queue_packet() {
     if (!read_demuxed(next.get())) {
         const auto end = framer_.finish();
         if (end.status == ooa::Eac3FramingStatus::error)
-            throw std::runtime_error("truncated container syncframe at elementary byte " +
-                                     std::to_string(end.byte_offset));
+            throw InputError(OOA_TRUNCATED, "framing", end.byte_offset,
+                             "truncated container syncframe at elementary byte " + std::to_string(end.byte_offset));
         eof_ = true;
         return false;
     }
@@ -236,22 +237,23 @@ const AVPacket *InputFile::peek_block_start() {
 void InputFile::apply_block_padding(size_t laces) {
     // The demuxer repeats the BlockGroup field on each lace.
     const auto ns = block_padding_ns(*pending_.front().packet);
+    const auto pos = file_position(pending_.front().packet->pos);
     if (!ns) return;
     int rate = 0;
     int64_t total = 0;
     for (size_t i = 0; i < laces; ++i) {
-        const auto &lace = pending_[i];
-        if (!lace.samples.count) continue;
+        const auto &lace = pending_[i].samples;
+        if (!lace.count) continue;
         if (lace.rate < 0 || (rate && rate != lace.rate))
-            throw std::runtime_error("Matroska DiscardPadding across a sample rate change");
+            throw InputError(OOA_UNSUPPORTED, "demux", pos, "Matroska DiscardPadding across a sample rate change");
         rate = lace.rate;
-        total += lace.samples.count;
+        total += lace.count;
     }
-    if (!rate) throw std::runtime_error("Matroska DiscardPadding without a primary frame");
+    if (!rate) throw InputError(OOA_CORRUPT, "demux", pos, "Matroska DiscardPadding without a primary frame");
     // Convert before taking the magnitude: every supported PCM rate is below 1 GHz.
     const auto trim = av_rescale_rnd(ns, rate, 1'000'000'000, AV_ROUND_NEAR_INF);
     if (trim < -total || trim > total)
-        throw std::runtime_error("Matroska DiscardPadding exceeds Block sample count");
+        throw InputError(OOA_CORRUPT, "demux", pos, "Matroska DiscardPadding exceeds Block sample count");
     int64_t offset = 0;
     for (size_t i = 0; i < laces; ++i) {
         auto &samples = pending_[i].samples;
@@ -268,7 +270,7 @@ bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_paddin
         // The AC-3 family BMFF decoder validates the six-block AU contract.
         samples = {};
         if (mov())
-            samples = {count_packet_samples_ ? count_packet_samples_(*packet, pcm_rate, frames_per_au) : 6 * 256, 0};
+            samples = {count_packet_samples_ ? count_packet_samples_(*packet, pcm_rate, frames_per_au) : 6 * 256, 0, pcm_rate};
         return true;
     }
     if (!ready_) {
@@ -286,8 +288,7 @@ bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_paddin
             // complete AUs only for the Block being consumed.
             for (size_t i = 0; i < count; ++i) {
                 auto &entry = pending_[i];
-                entry.rate = pcm_rate;
-                entry.samples = {count_packet_samples_(*entry.packet, entry.rate, frames_per_au), 0};
+                entry.samples = {count_packet_samples_(*entry.packet, pcm_rate, frames_per_au), 0, pcm_rate};
             }
         } else {
             // A split syncframe may need bytes beyond the last packet in this group.
@@ -303,6 +304,74 @@ bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_paddin
     pending_.pop_front();
     --ready_;
     return true;
+}
+
+uint64_t ordered_mask(const std::vector<uint32_t> &roles) {
+    // WAVE channels follow increasing 32-bit channel-mask bits. Preserve the
+    // host order, and leave the mask unspecified where it cannot encode it.
+    uint64_t mask = 0, last = 0;
+    for (auto role : roles) {
+        uint64_t bit = 0;
+        switch (role) {
+        case OOA_FRONT_LEFT:
+            bit = AV_CH_FRONT_LEFT;
+            break;
+        case OOA_FRONT_RIGHT:
+            bit = AV_CH_FRONT_RIGHT;
+            break;
+        case OOA_CENTRE:
+            bit = AV_CH_FRONT_CENTER;
+            break;
+        case OOA_LFE:
+            bit = AV_CH_LOW_FREQUENCY;
+            break;
+        case OOA_SIDE_LEFT:
+            bit = AV_CH_SIDE_LEFT;
+            break;
+        case OOA_SIDE_RIGHT:
+            bit = AV_CH_SIDE_RIGHT;
+            break;
+        case OOA_REAR_LEFT:
+            bit = AV_CH_BACK_LEFT;
+            break;
+        case OOA_REAR_RIGHT:
+            bit = AV_CH_BACK_RIGHT;
+            break;
+        case OOA_FRONT_LEFT_OF_CENTRE:
+            bit = AV_CH_FRONT_LEFT_OF_CENTER;
+            break;
+        case OOA_FRONT_RIGHT_OF_CENTRE:
+            bit = AV_CH_FRONT_RIGHT_OF_CENTER;
+            break;
+        case OOA_BACK_CENTRE:
+            bit = AV_CH_BACK_CENTER;
+            break;
+        case OOA_TOP_CENTRE:
+            bit = AV_CH_TOP_CENTER;
+            break;
+        case OOA_TOP_FRONT_LEFT:
+            bit = AV_CH_TOP_FRONT_LEFT;
+            break;
+        case OOA_TOP_FRONT_CENTRE:
+            bit = AV_CH_TOP_FRONT_CENTER;
+            break;
+        case OOA_TOP_FRONT_RIGHT:
+            bit = AV_CH_TOP_FRONT_RIGHT;
+            break;
+        case OOA_TOP_REAR_LEFT:
+            bit = AV_CH_TOP_BACK_LEFT;
+            break;
+        case OOA_TOP_REAR_RIGHT:
+            bit = AV_CH_TOP_BACK_RIGHT;
+            break;
+        default:
+            return 0;
+        }
+        if (bit <= last) return 0;
+        last = bit;
+        mask |= bit;
+    }
+    return mask;
 }
 
 WaveFile::WaveFile(const fs::path &path, int rate, int channels, uint64_t mask)
@@ -326,7 +395,7 @@ WaveFile::WaveFile(const fs::path &path, int rate, int channels, uint64_t mask)
         av_check(avcodec_parameters_from_context(stream->codecpar, encoder_), "copy PCM parameters");
         stream->time_base = encoder_->time_base;
         av_check(av_opt_set(context_->priv_data, "rf64", "auto", 0), "set RF64");
-        av_check(avio_open(&context_->pb, path.string().c_str(), AVIO_FLAG_WRITE), "open WAVE");
+        av_check(avio_open(&context_->pb, utf8_path(path).c_str(), AVIO_FLAG_WRITE), "open WAVE");
         av_check(avformat_write_header(context_, nullptr), "write WAVE header");
         data_start_ = avio_tell(context_->pb);
     } catch (...) {
@@ -416,7 +485,7 @@ fs::path Outputs::stage(const fs::path &path) {
     const auto final = fs::absolute(path);
     if (fs::exists(fs::symlink_status(final)) &&
         (!overwrite_ || !fs::is_regular_file(fs::symlink_status(final))))
-        throw std::runtime_error("output exists: " + final.string());
+        throw std::runtime_error("output exists: " + utf8_path(final));
     auto staged = directory_ / std::to_string(finals_.size());
     finals_.push_back(final);
     return staged;
@@ -436,9 +505,11 @@ void Outputs::publish() {
     } reservations;
     reservations.paths.reserve(finals_.size());
     for (const auto &final : finals_) {
-        auto lock = final.parent_path() / ("." + final.filename().string() + ".ooa-publish");
+        auto lock = final.parent_path() / ".";
+        lock += final.filename();
+        lock += ".ooa-publish";
         if (!fs::create_directory(lock))
-            throw std::runtime_error("output has an active publication: " + lock.string());
+            throw std::runtime_error("output has an active publication: " + utf8_path(lock));
         reservations.paths.push_back(std::move(lock));
     }
     try {
@@ -464,7 +535,7 @@ void Outputs::publish() {
             const auto retained = std::move(directory_);
             directory_.clear();
             throw std::runtime_error(std::string(e.what()) + "; previous output retained in " +
-                                     retained.string());
+                                     utf8_path(retained));
         }
         throw;
     }

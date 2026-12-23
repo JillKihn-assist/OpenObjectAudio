@@ -10,6 +10,7 @@ import array
 import ctypes as C
 import dataclasses
 from dataclasses import dataclass, field
+from functools import cached_property
 import os
 from pathlib import Path
 import sys
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     from .ac4 import Ac4Playback, Ac4Reader
     from .adm import AdmTransport
     from .dts import DtsUhdSync, UhdAdjustment
+    from .io import FileInfo, PcmCursor, RenderedFile, _FileIO
     from .mpegh import MpeghReader
 
 __all__ = ["Library", "Decoder", "StreamConfig", "Frame", "Speaker", "Error", "CapabilityError",
@@ -31,7 +33,7 @@ STATUS_NAMES = {0: "ok", 1: "need_input", 2: "need_output", 3: "end", 4: "config
                 -1: "buffer_too_small", -2: "invalid_argument", -3: "invalid_state", -4: "unsupported",
                 -5: "binding_unresolved", -6: "corrupt", -7: "truncated", -8: "limit_exceeded",
                 -9: "dependency_error", -10: "abi_mismatch", -11: "out_of_memory", -12: "not_found",
-                -13: "io_error"}
+                -13: "io_error", -1000: "cancelled"}
 STAGES = ["input", "framing", "base", "carrier", "joc", "oamd", "reconstruction", "binding", "timeline",
           "scene_render", "oamd_render", "host_delivery", "iamf_obu", "iamf_codec", "iamf_element",
           "iamf_binding", "oar_render"]
@@ -429,7 +431,10 @@ class Library:
         self.path = Path(path)
         if not self.path.is_file():
             raise FileNotFoundError(f"libooa not found: {self.path}")
-        self._dll = C.CDLL(str(self.path))
+        # Keep optional modules beside the loaded core even after a working-directory change.
+        absolute = self.path.absolute()
+        self._directory = absolute.parent
+        self._dll = C.CDLL(str(absolute))
         entry = self._dll.ooa_get_api
         entry.argtypes = [U32, U32, U32, P]
         entry.restype = I32
@@ -464,6 +469,33 @@ class Library:
             if (prefix / pattern).is_file():
                 return cls(prefix / pattern)
         raise FileNotFoundError(f"no libooa under {prefix}")
+
+    @cached_property
+    def _file_io(self) -> _FileIO:
+        from .io import _FileIO
+        return _FileIO(self._directory, self._dll)
+
+    @property
+    def io_abi(self) -> tuple[int, int]:
+        """Load libooa_io beside this core and return the file component's ABI."""
+        return self._file_io.abi
+
+    def probe(self, path: str | os.PathLike, *, stream: int | None = None,
+              programme: int | None = None) -> FileInfo:
+        """List audio streams by container index, using the optional libooa_io."""
+        return self._file_io.probe(path, stream, programme)
+
+    def open(self, path: str | os.PathLike, *, layout: str, stream: int | None = None,
+             programme: int | None = None) -> PcmCursor:
+        """Open a worker-serial PCM cursor for one programme and output layout."""
+        from .io import PcmCursor
+        return PcmCursor(self._file_io, path, layout, stream, programme)
+
+    def render_file(self, src: str | os.PathLike, dst: str | os.PathLike, *, layout: str,
+                    stream: int | None = None, programme: int | None = None, start_sample: int = 0,
+                    frame_count: int | None = None) -> RenderedFile:
+        """Export a range of the output timeline to a new float32 WAVE file."""
+        return self._file_io.render_file(src, dst, layout, stream, programme, start_sample, frame_count)
 
     def _entry(self, name: str):
         entry = self._calls.get(name)

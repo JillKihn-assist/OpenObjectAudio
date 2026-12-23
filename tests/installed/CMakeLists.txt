@@ -1,7 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
 project(OpenObjectAudioInstalledTests LANGUAGES C CXX)
 
-find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)
+if(OOA_EXPECT_IO)
+    find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED COMPONENTS io)
+else()
+    find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED OPTIONAL_COMPONENTS io)
+    if(DEFINED OOA_EXPECT_IO AND TARGET OOA::ooa_io)
+        message(FATAL_ERROR "Unexpected installed file component OOA::ooa_io")
+    endif()
+endif()
+set(ooa_installed_cli "${OpenObjectAudio_BIN_DIR}/ooa${CMAKE_EXECUTABLE_SUFFIX}")
 find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 
 enable_testing()
@@ -100,6 +108,28 @@ set(OOA_TEST_FIXTURE "" CACHE FILEPATH "Optional build-tree ooa_cli_fixture that
 # The capabilities the SDK must report: a list of ooa_capability_query feature
 # names, or "none" for an SDK without backends. Empty skips the comparison.
 set(OOA_EXPECTED_FEATURES "" CACHE STRING "Capabilities the installed libooa must report")
+if(TARGET OOA::ooa_io)
+    add_executable(ooa_installed_io_host ../io_host.c)
+    set_target_properties(ooa_installed_io_host PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_link_libraries(ooa_installed_io_host PRIVATE OOA::ooa OOA::ooa_io)
+    if(OOA_EXPECTED_FEATURES)
+        if("joc" IN_LIST OOA_EXPECTED_FEATURES AND "oamd_render" IN_LIST OOA_EXPECTED_FEATURES)
+            set(ooa_io_render 1)
+        else()
+            set(ooa_io_render 0)
+        endif()
+    endif()
+    add_test(NAME ooa.installed_io COMMAND ooa_installed_io_host
+        "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3" ${ooa_io_render})
+    if(OOA_EXPECT_IO AND NOT EXISTS "${ooa_installed_cli}")
+        message(FATAL_ERROR "The SDK file tests require the installed CLI at ${ooa_installed_cli}")
+    endif()
+    if(EXISTS "${ooa_installed_cli}" AND (NOT OOA_EXPECTED_FEATURES OR ooa_io_render))
+        add_test(NAME ooa.installed_file_io COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../file_io.py" "$<TARGET_FILE:OOA::ooa>"
+            "${OpenObjectAudio_PYTHON_DIR}" "${ooa_installed_cli}")
+    endif()
+endif()
 set(OOA_ADM_FIXTURE_DIR "" CACHE PATH "Files written by ooa_adm_c_api_fixture, for the Python ADM reader tests")
 set(ooa_python_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
 function(ooa_installed_pcm_host format enabled)

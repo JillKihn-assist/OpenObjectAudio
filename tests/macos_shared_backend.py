@@ -31,6 +31,12 @@ def exercise(sdk, replacement):
                         "-o", consumer, "-L", sdk / "lib", "-looa", "-Wl,-rpath,@executable_path/../lib"],
                        check=True)
         shutil.copy(sdk / "lib/libooa.0.dylib", lib)
+        io_host = tools / "io_host"
+        if "OpenObjectAudioIO" in manifest:
+            subprocess.run(["cc", "-std=c11", "-I", sdk / "include", tests / "io_host.c",
+                            "-o", io_host, "-L", sdk / "lib", "-looa", "-looa_io",
+                            "-Wl,-rpath,@executable_path/../lib"], check=True)
+            shutil.copy(sdk / "lib/libooa_io.0.dylib", lib)
         cli, streams = tools / "ooa", tools / "ooa_streams"
         for tool in (cli, streams):
             if (sdk / "bin" / tool.name).is_file():
@@ -57,6 +63,8 @@ def exercise(sdk, replacement):
         def check():
             room = tests / "c_api_room.ec3"
             run(consumer, tests / "c_api_mono.ac3", room)
+            if io_host.exists():
+                run(io_host, room)
             if cli.exists():
                 run(cli, "render", room, "--target", "5.1", "-o", dest / "room.wav", "--overwrite")
             if streams.exists():

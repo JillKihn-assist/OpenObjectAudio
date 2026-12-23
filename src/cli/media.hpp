@@ -5,16 +5,27 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 }
 #include <ooa/eac3_stream_framer.hpp>
+#include <ooa/ooa.h>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <optional>
 #include <memory>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace cli {
 void av_check(int status, const char *operation);
+
+struct InputError : std::runtime_error {
+    ooa_status status;
+    const char *stage;
+    std::optional<uint64_t> offset;
+    InputError(ooa_status code, const char *operation, std::optional<uint64_t> pos, const std::string &message)
+        : std::runtime_error(message), status(code), stage(operation), offset(pos) {}
+};
 
 struct PacketDelete {
     void operator()(AVPacket *p) const { av_packet_free(&p); }
@@ -33,6 +44,7 @@ bool is_mov(const AVFormatContext &context);
 struct PacketSamples {
     int64_t count{};
     std::optional<uint64_t> first_primary; // Byte offset within this demuxed packet.
+    int rate{}; // PCM clock of the mapped primary frames, or -1 for a change within the packet.
     int64_t block_leading{}, block_trailing{};
 };
 
@@ -49,6 +61,7 @@ class InputFile {
   public:
     InputFile(const std::filesystem::path &path, std::optional<unsigned> stream_index,
               PacketCodec codec = {"AC-3/E-AC-3", supported_audio, nullptr});
+    InputFile(InputContext input, std::optional<unsigned> stream_index, PacketCodec codec);
     // Coded-stream tools consume demuxed payloads directly, without sample
     // mapping or trimming. Choose this or read() for the lifetime of the input.
     bool read_demuxed(AVPacket *packet);
@@ -69,7 +82,6 @@ class InputFile {
         Packet packet;
         uint64_t begin, end;
         PacketSamples samples;
-        int rate{}; // ID 0 sample rate, or -1 for a change within the packet.
     };
     bool queue_packet();
     void map_samples(const AVPacket &packet);
@@ -89,6 +101,7 @@ struct Plane {
     const float *data;
     uint32_t stride;
 };
+uint64_t ordered_mask(const std::vector<uint32_t> &roles);
 class WaveFile {
   public:
     WaveFile(const std::filesystem::path &, int rate, int channels, uint64_t ordered_wave_mask);

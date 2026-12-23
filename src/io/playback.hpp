@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "directory.hpp"
+#include "../cli/eac3_file.hpp"
+#include "../cli/native_options.hpp"
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <vector>
+#include <memory>
+#include <string>
+
+namespace ooa::io {
+
+template<class T> T sized() {
+    T value{};
+    value.struct_size = sizeof(T);
+    return value;
+}
+
+inline void check_cancel(ooa_io_cancel callback, void* user) {
+    if (callback && callback(user)) fail(OOA_IO_CANCELLED, "seek", "seek cancelled");
+}
+
+// One sequential decode. The selected spans borrow the current render buffer;
+// advance only after the last span has been delivered or skipped.
+class Playback {
+    struct Slice { uint64_t start; uint32_t offset, count; };
+
+    const ooa_api_v1& api_;
+    cli::InputFile input_;
+    cli::Packet packet_ = cli::make_packet();
+    cli::Eac3Packet data_;
+    cli::ContainerCuts cuts_;
+    cli::PcmSelection selected_;
+    cli::RenderBuffer pcm_;
+    std::vector<Slice> ready_;
+    size_t next_{};
+    std::exception_ptr failure_;
+    std::unique_ptr<ooa_decoder, decltype(ooa_api_v1::decoder_destroy)> decoder_;
+    std::unique_ptr<ooa_renderer, decltype(ooa_api_v1::renderer_destroy)> renderer_;
+    uint64_t epoch_{1}, elementary_{}, position_{};
+    bool finishing_{}, ended_{};
+    ooa_io_info info_ = sized<ooa_io_info>();
+
+    void check(ooa_status status, const char* op, bool render = false) const {
+        if (status == OOA_OK) return;
+        auto d = sized<ooa_diagnostic>();
+        const auto result = render ? api_.renderer_diagnostic(renderer_.get(), &d)
+                                   : api_.decoder_diagnostic(decoder_.get(), &d);
+        if (result != OOA_OK || d.status != status) fail(status, op, std::string(op) + " failed");
+        throw Failure{status, op, d.message ? d.message : std::string(op) + " failed",
+                      d.byte_known ? std::optional<uint64_t>{d.source_byte_offset} : std::nullopt,
+                      d.stage, d.detail, d.bit_known ? std::optional<uint64_t>{d.source_bit_offset} : std::nullopt};
+    }
+
+    void collect(const ooa_render_result& result) {
+        selected_.deliver(result.start_sample - result.delay_samples, result.output_frames,
+                          [&](int64_t, uint32_t at, uint32_t n) {
+                              const auto start = ready_.empty() ? position_ : ready_.back().start + ready_.back().count;
+                              ready_.push_back({start, at, n});
+                          });
+    }
+
+    void flush() {
+        if (!renderer_) return;
+        pcm_.drain(api_, renderer_.get(), info_.channels,
+                   [&](ooa_status s, const char* op) { check(s, op, true); },
+                   [&](const ooa_render_result& result) { collect(result); });
+        selected_.finish();
+        renderer_.reset();
+    }
+
+    void configure() {
+        auto format = sized<ooa_stream_config>();
+        check(api_.decoder_pending_config(decoder_.get(), &format), "decoder_pending_config");
+        if (info_.sample_rate && info_.sample_rate != format.sample_rate)
+            fail(OOA_UNSUPPORTED, "configure", "sample rate changed", format.source_byte_offset);
+        if (renderer_) {
+            flush();
+            ++epoch_;
+        }
+        auto rc = sized<ooa_render_config>();
+        rc.epoch = epoch_;
+        rc.profile = format.profile;
+        rc.layout = info_.layout;
+        rc.sample_rate = format.sample_rate;
+        ooa_renderer* renderer{};
+        check(api_.renderer_create(&rc, &renderer), "renderer_create", true);
+        renderer_.reset(renderer);
+        info_.sample_rate = format.sample_rate;
+        for (uint32_t i = 0; i < info_.channels; ++i) {
+            if (rc.layout == OOA_BINAURAL) {
+                auto& ear = info_.speakers[i];
+                ear.struct_size = sizeof(ear);
+                ear.role = i ? OOA_FRONT_RIGHT : OOA_FRONT_LEFT;
+            } else {
+                auto view = sized<ooa_speaker_view>();
+                check(api_.renderer_speaker(renderer, i, &view), "renderer_speaker", true);
+                info_.speakers[i] = view.speaker;
+            }
+        }
+        check(api_.decoder_accept_config(decoder_.get(), format.config_id, epoch_), "decoder_accept_config");
+    }
+
+    void feed() {
+        if (finishing_) fail(OOA_TRUNCATED, "decoder_receive", "input requested after end of file");
+        if (data_.done()) {
+            cli::PacketSamples samples;
+            if (!input_.read(packet_.get(), samples)) {
+                check(api_.decoder_finish(decoder_.get()), "decoder_finish");
+                finishing_ = true;
+                return;
+            }
+            data_.prepare(input_, *packet_, samples, cuts_, elementary_);
+            elementary_ += static_cast<unsigned>(packet_->size);
+        }
+        const auto in = data_.chunk(epoch_);
+        uint64_t consumed{};
+        const auto status = api_.decoder_push(decoder_.get(), &in, &consumed);
+        if (status != OOA_NEED_INPUT && status != OOA_NEED_OUTPUT) check(status, "decoder_push");
+        data_.advance(in, consumed, status);
+    }
+
+    void step() {
+        ooa_frame* raw{};
+        const auto status = api_.decoder_receive(decoder_.get(), &raw);
+        if (status == OOA_NEED_INPUT) return feed();
+        if (status == OOA_CONFIG_CHANGED) return configure();
+        if (status == OOA_END) {
+            flush();
+            ended_ = true;
+            return;
+        }
+        check(status, "decoder_receive");
+        std::unique_ptr<ooa_frame, decltype(api_.frame_release)> frame(raw, api_.frame_release);
+        auto source = sized<ooa_frame_info>();
+        check(api_.frame_info(raw, &source), "frame_info");
+        auto result = pcm_.render(api_, renderer_.get(), raw, info_.channels, source.sample_count,
+                                  [&](ooa_status s, const char* op) { check(s, op, true); });
+        selected_.select(cuts_, input_.raw(), result.start_sample, result.output_frames, result.codec_valid);
+        cuts_.discard_before(result.start_sample + result.output_frames);
+        collect(result);
+    }
+
+public:
+    Playback(const ooa_api_v1& api, const std::filesystem::path& path, const ooa_io_config& config,
+             ooa_io_cancel cancel = nullptr, void* user = nullptr)
+        : api_(api), input_(open_audio(path, config.stream)), decoder_(nullptr, api.decoder_destroy),
+          renderer_(nullptr, api.renderer_destroy) {
+        info_.written_size = info_.required_size = sizeof(info_);
+        info_.stream = input_.stream().index;
+        info_.programme = config.programme;
+        info_.layout = config.layout;
+        for (const auto& [name, target] : cli::targets)
+            if (target.first == config.layout) info_.channels = target.second;
+        if (!info_.channels) fail(OOA_INVALID_ARGUMENT, "layout", "unknown output layout");
+        const auto cfg = cli::eac3_decoder_config(input_, epoch_, config.programme);
+        ooa_decoder* decoder{};
+        check(api_.decoder_create(&cfg, &decoder), "decoder_create");
+        decoder_.reset(decoder);
+        while (!info_.sample_rate && !ended_) {
+            check_cancel(cancel, user);
+            step();
+        }
+        if (!info_.sample_rate) fail(OOA_TRUNCATED, "open", "input produced no complete scene");
+    }
+
+    const ooa_io_info& info() const { return info_; }
+    uint64_t position() const { return position_; }
+
+    // The current PCM block already contains these audible intervals. Their
+    // index excludes trimmed gaps, so revisiting them needs no codec reset.
+    bool seek_buffered(uint64_t target) {
+        if (failure_) return false;
+        if (target == position_) return true;
+        if (ready_.empty() || target < ready_.front().start ||
+            target > ready_.back().start + ready_.back().count) return false;
+        next_ = 0;
+        while (next_ < ready_.size() && ready_[next_].start + ready_[next_].count <= target) ++next_;
+        position_ = target;
+        return true;
+    }
+
+    // The consumer commits only after a successful copy or WAVE write.
+    template<class Accept>
+    uint32_t take(uint64_t limit, Accept accept, ooa_io_cancel cancel = nullptr, void* user = nullptr) {
+        if (failure_) std::rethrow_exception(failure_);
+        while (next_ == ready_.size()) {
+            if (ended_) return 0;
+            check_cancel(cancel, user);
+            ready_.clear();
+            next_ = 0;
+            try {
+                step();
+            } catch (...) {
+                // A decoder may already have consumed the failing input.
+                failure_ = std::current_exception();
+                throw;
+            }
+        }
+        const auto& part = ready_[next_];
+        const auto used = static_cast<uint32_t>(position_ - part.start);
+        const auto count = static_cast<uint32_t>(std::min<uint64_t>(limit, part.count - used));
+        accept(pcm_.planes(), part.offset + used, count);
+        if (used + count == part.count) ++next_;
+        position_ += count;
+        return count;
+    }
+
+    void skip_to(uint64_t target, ooa_io_cancel cancel = nullptr, void* user = nullptr) {
+        while (position_ < target) {
+            if (!take(target - position_, [](auto, auto, auto) {}, cancel, user))
+                fail(OOA_INVALID_ARGUMENT, "seek", "sample beyond end of file");
+        }
+    }
+};
+
+} // namespace ooa::io

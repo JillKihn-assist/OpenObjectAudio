@@ -1286,6 +1286,66 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(metadata["symlinks"], {"lib/libooa.so.0": "libooa.so.0.2.0"})
         self.assertNotIn(str(self.base), json.dumps(metadata))
 
+    def test_package_checks_file_library_separately_from_core_capabilities(self):
+        (self.sdk / "include/ooa/io.h").write_text("#define OOA_IO_ABI_MAJOR 1u\n#define OOA_IO_ABI_MINOR 0u\n")
+        notices = self.sdk / "share/OpenObjectAudio/licenses"
+        (notices / "ffmpeg").mkdir()
+        (notices / "ffmpeg/COPYING.LGPLv2.1").write_text("LGPL")
+        backend = {"archive_sha256": "b" * 64, "sha256": {"matroska-padding.patch": "d" * 64}}
+        cli = notices.parent / "cli-licenses/ffmpeg.json"
+        cli.parent.mkdir()
+        cli.write_text(json.dumps(backend))
+        library = self.sdk / "lib/libooa_io.so.0.2.0"
+        library.write_bytes(b"\x7fELF file library\0bytes")
+        manifest = notices / "manifest.json"
+        dependencies = json.loads(manifest.read_text())
+        dependencies["OpenObjectAudio"]["sha256"] = build_sdk.digest_file(self.sdk / "lib/libooa.so.0.2.0")
+        dependencies["OpenObjectAudioIO"] = {"file": library.name, "sha256": build_sdk.digest_file(library),
+                                            "FFmpeg": backend}
+        manifest.write_text(json.dumps(dependencies))
+        report = {"io_enabled": True, "materials": {"ffmpeg": {"sha256": backend["archive_sha256"]}}}
+        self.write_report(**report)
+        package = self.package("with-io")
+        with tarfile.open(package) as archive:
+            name = package.name.removesuffix(".tar.gz")
+            metadata = json.loads(archive.extractfile(f"{name}/{sdk_package.METADATA}").read())
+        self.assertEqual(metadata["abi"], {"major": 1, "minor": 5})
+        self.assertEqual(metadata["io_abi"], {"major": 1, "minor": 0})
+        self.assertEqual(metadata["features"], [])
+        cli.write_text(json.dumps({**backend, "sha256": {"matroska-padding.patch": "e" * 64}}))
+        self.write_report(**report)
+        with self.assertRaisesRegex(build_sdk.BuildError, "different FFmpeg builds"):
+            self.package("mixed")
+        cli.unlink()
+        (self.sdk / "bin").mkdir()
+        (self.sdk / "bin" / ("ooa.exe" if os.name == "nt" else "ooa")).write_bytes(b"cli")
+        self.write_report(**report)
+        with self.assertRaisesRegex(build_sdk.BuildError, "missing CLI FFmpeg receipt"):
+            self.package("missing-receipt")
+        cli.write_text(json.dumps(backend))
+        library.rename(self.sdk / library.name)
+        self.write_report(**report)
+        with self.assertRaisesRegex(build_sdk.BuildError, "next to libooa"):
+            self.package("misplaced")
+
+    def test_python_file_library_must_resolve_to_the_recorded_binary(self):
+        library = self.sdk / "lib/libooa_io.so.0.2.0"
+        library.write_bytes(b"current")
+        alias = library.with_name("libooa_io.so")
+        report = {"io_library_path": str(alias), "io_abi": [1, 0]}
+        expected = build_sdk.digest_file(library)
+        alias.write_bytes(b"older build with the same ABI")
+        with self.assertRaisesRegex(build_sdk.BuildError, "differs from"):
+            sdk_package.check_library(report, "Python libooa_io", self.sdk.resolve(),
+                                      build_sdk.tree_listing(self.sdk)["files"], expected, path_key="io_library_path")
+        alias.unlink()
+        if os.name == "nt":
+            shutil.copy(library, alias)
+        else:
+            alias.symlink_to(library.name)
+        sdk_package.check_library(report, "Python libooa_io", self.sdk.resolve(),
+                                  build_sdk.tree_listing(self.sdk)["files"], expected, path_key="io_library_path")
+
     def test_package_preserves_features_tested_by_the_sdk_builder(self):
         (self.sdk / "include/ooa/ooa.h").write_text("#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR 7u\n")
         self.write_report(features=["truehd_decode"])

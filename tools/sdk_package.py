@@ -55,12 +55,38 @@ def platform_tag(summary: dict) -> str:
     return f"{system}-{machine}"
 
 
-def header_abi(header: Path) -> dict:
+def header_abi(header: Path, prefix: str = "OOA") -> dict:
     text = header.read_text()
-    found = {part: re.search(rf"#define OOA_ABI_{part.upper()} (\d+)u?\b", text) for part in ("major", "minor")}
+    found = {part: re.search(rf"#define {prefix}_ABI_{part.upper()} (\d+)u?\b", text) for part in ("major", "minor")}
     if not all(found.values()):
-        raise BuildError(f"no OOA_ABI_MAJOR/OOA_ABI_MINOR in {header}")
+        raise BuildError(f"no {prefix}_ABI_MAJOR/{prefix}_ABI_MINOR in {header}")
     return {part: int(match.group(1)) for part, match in found.items()}
+
+
+def check_io(root: Path, metadata: dict, files: dict[str, str]) -> dict | None:
+    """The optional file library has its own ABI and FFmpeg link inputs."""
+    header = "include/ooa/io.h"
+    manifest = metadata["dependencies"]
+    entry = manifest.get("OpenObjectAudioIO")
+    if entry is None and header not in files:
+        return None
+    if entry is None or header not in files:
+        raise BuildError("file I/O header and library receipt disagree")
+    core_sha = manifest["OpenObjectAudio"]["sha256"]
+    if not any(sha == core_sha and files.get(PurePosixPath(path).with_name(entry["file"]).as_posix()) == entry["sha256"]
+               for path, sha in files.items()):
+        raise BuildError("no matching libooa_io next to libooa")
+    ffmpeg = entry["FFmpeg"]
+    if ffmpeg["archive_sha256"] != metadata["materials"].get("ffmpeg"):
+        raise BuildError("libooa_io FFmpeg receipt differs from the SDK materials")
+    if "share/OpenObjectAudio/licenses/ffmpeg/COPYING.LGPLv2.1" not in metadata["licenses"]:
+        raise BuildError("missing FFmpeg license file")
+    cli_receipt = "share/OpenObjectAudio/cli-licenses/ffmpeg.json"
+    if ("bin/ooa" in files or "bin/ooa.exe" in files) and cli_receipt not in files:
+        raise BuildError("missing CLI FFmpeg receipt")
+    if cli_receipt in files and ffmpeg != json.loads((root / cli_receipt).read_text()):
+        raise BuildError("libooa_io and the CLI use different FFmpeg builds")
+    return header_abi(root / header, "OOA_IO")
 
 
 def ace_enabled(metadata: dict) -> bool | None:
@@ -226,13 +252,15 @@ def readme(metadata: dict, archive: str) -> str:
         features += ", `dts_native_ace`（通过 `OOA_DTS_NATIVE_ACE` 查询）"
     source = metadata["source"]
     commit = source["commit"] or "未知"
+    io = metadata.get("io_abi")
+    io_row = f"| 文件接口 C ABI | {io['major']}.{io['minor']}（`OOA::ooa_io`） |\n" if io else ""
     return f"""# OpenObjectAudio {metadata["version"]} SDK（{metadata["configuration"]}，{metadata["platform_tag"]}）
 
 | 项 | 值 |
 | --- | --- |
 | 源码提交 | `{commit}`{"（构建时工作树有未提交改动）" if source["dirty"] else ""} |
 | C ABI | {metadata["abi"]["major"]}.{metadata["abi"]["minor"]} |
-| 构建配置 | `{metadata["configuration"]}`，Release |
+{io_row}| 构建配置 | `{metadata["configuration"]}`，Release |
 | 可用模块 | {features} |
 | 平台 | {metadata["platform"]["system"]} {metadata["platform"]["machine"]}，{metadata["platform"].get("generator") or "—"} |
 
@@ -405,6 +433,11 @@ def package(args) -> int:
         # directory of the build machine; nothing reads them to find files.
         "build_paths_in_binaries": binary_leaks,
     }
+    io_abi = check_io(sdk, metadata, listing["files"])
+    if bool(io_abi) != report.get("io_enabled", False):
+        raise BuildError("file I/O installation differs from the build report")
+    if io_abi:
+        metadata["io_abi"] = io_abi
     check_mpegh_fd(metadata)
     check_ac4_asf(metadata, listing["files"])
     extras = {METADATA: (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()}
@@ -558,14 +591,14 @@ def run_json(command: list[str], env: dict, label: str, cwd: Path) -> dict:
         raise BuildError(f"{label} printed no JSON: {call.stdout!r}") from error
 
 
-def check_library(report: dict, label: str, root: Path, files: dict, sha256: str) -> None:
+def check_library(report: dict, label: str, root: Path, files: dict, sha256: str, *, path_key="library_path") -> None:
     """Match the loaded module to a verified file of this package, even for a same-version SDK."""
-    path = Path(report.get("library_path") or "")
+    path = Path(report.get(path_key) or "")
     if not path.is_absolute() or not build_sdk.contains(root, path.resolve()):
-        raise BuildError(f"{label} loaded libooa from {path}, expected a library under {root}")
+        raise BuildError(f"{label} loaded {path}, expected a library under {root}")
     relative = path.resolve().relative_to(root).as_posix()
     if files.get(relative) != sha256:
-        raise BuildError(f"{label} loaded {path}, which differs from the libooa in the manifest")
+        raise BuildError(f"{label} loaded {path}, which differs from the library in the manifest")
 
 
 PYTHON_CHECK = """
@@ -578,6 +611,9 @@ library = ooa.Library.from_prefix(root)
 report = library.capability_report()
 report["module"] = ooa.__file__
 report["library_path"] = str(library.path)
+if (root / "include/ooa/io.h").is_file():
+    report["io_abi"] = library.io_abi
+    report["io_library_path"] = library._file_io._dll._name
 print(json.dumps(report))
 """
 
@@ -633,6 +669,9 @@ def verify(args) -> int:
     manifest = json.loads((root / "share/OpenObjectAudio/licenses/manifest.json").read_text())
     if manifest != metadata["dependencies"]:
         raise BuildError(f"dependency manifest differs from {METADATA}")
+    io_abi = check_io(root, metadata, present["files"])
+    if io_abi != metadata.get("io_abi"):
+        raise BuildError(f"file I/O header ABI differs from {METADATA}")
     check_mpegh_fd(metadata)
     check_ac4_asf(metadata, present["files"])
     ace = ace_enabled(metadata)
@@ -693,6 +732,11 @@ def verify(args) -> int:
             or python_report["features"] != c_report["features"]:
         problems.append(f"Python reports ABI {python_report['abi_major']}.{python_report['abi_minor']}, version "
                         f"{python_report['library_version']} and {python_report['features']}")
+    if io_abi:
+        check_library(python_report, "Python libooa_io", root, present["files"],
+                      manifest["OpenObjectAudioIO"]["sha256"], path_key="io_library_path")
+        if python_report.get("io_abi") != [io_abi["major"], io_abi["minor"]]:
+            problems.append(f"loaded libooa_io ABI differs from {METADATA}")
     result["python"] = python_report
     if ace is not None and python_report.get("dts_native_ace") != ace:
         problems.append(f"Python reports dts_native_ace={python_report.get('dts_native_ace')}, package {ace}")
