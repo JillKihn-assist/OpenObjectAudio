@@ -32,9 +32,9 @@ Data pack(std::string_view fields) {
 }
 
 void reject(OamdState& state, std::span<const std::uint8_t> data, unsigned objects, bool independent,
-            unsigned samples = 2048, bool unsupported = false, bool lfe_first = false) {
+            unsigned samples = 2048, bool unsupported = false, std::optional<unsigned> lfe = std::nullopt) {
     try {
-        (void)state.decode(data, objects, independent, samples, independent, lfe_first);
+        (void)state.decode(data, objects, independent, samples, independent, lfe);
     } catch (std::string_view error) {
         CHECK(error.starts_with("unsupported ") == unsupported);
         return;
@@ -431,7 +431,7 @@ void direct_lfe() {
     const auto metadata = std::span(first).subspan(sub.byte_offset, sub.byte_count);
     OamdState state;
     for (std::size_t end = 0; end < metadata.size(); ++end)
-        reject(state, metadata.first(end), 3, true, 2048, false, true);
+        reject(state, metadata.first(end), 3, true, 2048, false, 0u);
 
     const auto run = [&](bool qmf) {
         ooa::ac4::AsfDecoder decoder;

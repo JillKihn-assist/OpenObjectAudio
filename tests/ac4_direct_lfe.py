@@ -109,18 +109,44 @@ def frame(seq, count, *, lfe='z', word='a', independent=True, oamd_independent=N
                          compat=compat, index=index)
 
 
-def lane_frame(seq, lanes, *, independent=True, lfe_lanes=(0,), gains=(20,), compat=1):
-    """lanes: (payload, full-band count) per substream; LFE in lfe_lanes."""
+def coded_oamd(seq, counts, lfe_lanes=(0,), independent=True, gain=20):
+    """OAMD in coded order: each substream's LFE first, then its objects.
+
+    Full-band objects take the grid positions of their full-band index,
+    so moving the LFE to another substream leaves their metadata as is.
+    """
     fields = list(HEADER)
     total = 0
-    for k, (_, count) in enumerate(lanes):
+    for k, count in enumerate(counts):
         if k in lfe_lanes:
-            fields += lfe_oamd(independent, gains[0])
+            fields += lfe_oamd(independent, gain)
         for x, y in grid(seq, total + count)[total:]:
             fields += ([(0, 1), (1, 1), (x, 6), (y, 6), (0, 5), (3, 2), (0, 1)] if independent else [(0b0110, 4)])
         total += count
+    return bits(fields)
+
+
+def lane_frame(seq, lanes, *, independent=True, lfe_lanes=(0,), gains=(20,), compat=1, slots=None, index=13,
+               oamd_bytes=None):
+    """lanes: (payload, full-band count) per substream; LFE in lfe_lanes."""
+    if oamd_bytes is None:
+        oamd_bytes = coded_oamd(seq, [n for _, n in lanes], lfe_lanes, independent, gains[0])
     return d.group_frame(seq, [(p, n, independent) for p, n in lanes], independent=independent,
-                         oamd=bits(fields), oamd_independent=independent, lfe=lfe_lanes, compat=compat)
+                         oamd=oamd_bytes, oamd_independent=independent, lfe=lfe_lanes, compat=compat,
+                         slots=slots, index=index)
+
+
+# Four AUs of a two-substream group (A1's layout): object a in the first
+# substream, object b in the second, and one LFE in either of them.
+LANE_WORDS = (('a', None, 'a', 'a'), (None, 'b', 'b', None))
+LANE_LFE = ('z', 'z', None, 'z')
+LANE_SYNC = (True, False, False, True)
+
+
+def lfe_lane(seq, lane, *, index=13, slots=None):
+    """AU seq of the four-AU scenario with the LFE coded in substream lane."""
+    lanes = [(audio(1, LANE_LFE[seq], LANE_WORDS[k][seq], explicit=k == lane), 1) for k in range(2)]
+    return lane_frame(seq, lanes, independent=LANE_SYNC[seq], lfe_lanes=(lane,), index=index, slots=slots)
 
 
 def reference(words, n=N):
@@ -246,12 +272,11 @@ class DirectLfeCli(unittest.TestCase):
         self.assertTrue(self.decode([c], reject=True).startswith('byte 0: '))
 
     def test_out_of_scope(self):
-        # An LFE alone has no LFE-first layout, an LFE in a later substream
-        # no signal-0 position. Both stay refused with explicit diagnostics.
+        # An LFE alone has no LFE-first layout. Two LFE signals have no
+        # LFE/LFE2 identity and no second LFE position. Both stay refused.
         self.assertIn('without full-band objects', self.decode([frame(0, 0)], reject=True))
-        lanes = [(audio(1, lfe=None, explicit=False), 1), (audio(1, word='b'), 1)]
-        self.assertIn('LFE outside the first object substream',
-                      self.decode([lane_frame(0, lanes, lfe_lanes=(1,))], reject=True))
+        lanes = [(audio(1, word='a'), 1), (audio(1, word='b'), 1)]
+        self.assertIn('several LFE signals', self.decode([lane_frame(0, lanes, lfe_lanes=(0, 1))], reject=True))
         for kind in ('ac4-asf', 'ac4-ajoc-core'):
             self.assertTrue(self.decode([frame(0, 1)], kind=kind, reject=True).startswith('byte 0: unsupported'))
 
@@ -289,6 +314,53 @@ class DirectLfeCli(unittest.TestCase):
         self.assertLess(max(abs(a - b) for a, b in zip(pcm[0::2], reference('z'))), 2e-8)
         self.assertLess(max(abs(a - b) for a, b in zip(pcm[1::2], reference('a'))), 2e-8)
 
+    def test_lfe_in_later_substream(self):
+        # §6.3.9.5 orders the group's signals by substream, each LFE first
+        # in its own. The output moves the only LFE to signal 0 and keeps
+        # the full-band objects in coded order, so the stream with the
+        # LFE in the second substream decodes like the one with it first.
+        first = [lfe_lane(i, 0) for i in range(4)]
+        later = [lfe_lane(i, 1) for i in range(4)]
+        report, pcm = self.decode(later)
+        self.assertEqual((report['channels'], report['objects'], report.get('lfe_signal_index')), (3, 3, 0))
+        self.assertEqual(pcm, self.decode(first)[1])
+        for k, words in enumerate((LANE_LFE,) + LANE_WORDS):
+            self.assertLess(max(abs(a - b) for a, b in zip(pcm[k::3], reference(words))), 2e-8)
+        # The resampled clock gives the same lookahead and frame count.
+        report, resampled = self.decode([lfe_lane(i, 1, index=3) for i in range(4)])
+        whole, alone = self.decode([lfe_lane(i, 0, index=3) for i in range(4)])
+        self.assertEqual((report['stage'], report['frames']), (whole['stage'], whole['frames']))
+        self.assertEqual(resampled, alone)
+        # Physical slots still follow the declaration at independent frames.
+        self.assertEqual(self.decode([lfe_lane(i, 1, slots=[3, 2]) for i in range(4)])[1], pcm)
+
+    def test_later_lfe_widths(self):
+        # The LFE beside a pair in the middle substream, and coded alone
+        # (code 0) in the last one. Signals: LFE, then objects in coded order.
+        a, b = audio(1, explicit=False), audio(1, word='b', explicit=False)
+        pair = captured(objects.audio_data, 2, 13)
+        left = switching.reference([(N, [(1, 8), (2, -4)])], full=N)
+        right = switching.reference([(N, [(1, 8), (2, 4)])], full=N)
+        report, pcm = self.decode([lane_frame(0, [(a, 1), (bits(lfe_fields('z') + pair), 2), (b, 1)], lfe_lanes=(1,))])
+        self.assertEqual((report['channels'], report.get('lfe_signal_index')), (5, 0))
+        for k, expected in enumerate((reference('z'), reference('a'), left, right, reference('b'))):
+            self.assertLess(max(abs(x - y) for x, y in zip(pcm[k::5], expected)), 2e-8)
+        report, pcm = self.decode([lane_frame(0, [(a, 1), (b, 1), (audio(0), 0)], lfe_lanes=(2,))])
+        self.assertEqual((report['channels'], report.get('lfe_signal_index')), (3, 0))
+        for k, expected in enumerate((reference('z'), reference('a'), reference('b'))):
+            self.assertLess(max(abs(x - y) for x, y in zip(pcm[k::3], expected)), 2e-8)
+
+    def test_lfe_cannot_move_between_substreams(self):
+        # Both layouts have two signals per substream. At a later
+        # independent frame the LFE in the other substream changes which
+        # coded signal is the LFE, so the stream refuses the change.
+        pair = audio(2, explicit=False)
+        before = lane_frame(0, [(audio(1), 1), (pair, 2)])
+        after = lane_frame(1, [(pair, 2), (audio(1), 1)], lfe_lanes=(1,))
+        self.decode([before])
+        self.decode([after])
+        self.assertIn('output layout change', self.decode([before, after], reject=True))
+
 
 class DirectLfeFragments(DirectLfeCli):
     def test_fragments_and_mp4_match_whole_frames(self):
@@ -302,6 +374,28 @@ class DirectLfeFragments(DirectLfeCli):
                                   report.get('lfe_signal_index')), (fraction, 6 * fraction, whole_report['frames'], 0))
                 self.assertEqual(pcm, whole)
                 dsi = mp4.group_dsi(index, fraction, entries=((0, None, 0b0100),))
+                self.assertEqual(self.decode([mp4.track(parts, index, fraction, dsi=dsi)], '--coded-stream', '1')[1],
+                                 whole)
+
+    def test_later_lfe_fragments_and_mp4(self):
+        # Each substream is cut separately (§5.1.3). The LFE in the second
+        # substream reassembles like any other lane and gives the whole
+        # frames' PCM, which equals the stream with the LFE first.
+        whole_report, whole = self.decode([lfe_lane(i, 1, index=3) for i in range(4)])
+        self.assertEqual(whole, self.decode([lfe_lane(i, 0, index=3) for i in range(4)])[1])
+        for index, fraction in ((8, 2), (11, 4)):
+            with self.subTest(index=index, fraction=fraction):
+                parts = []
+                for i in range(4):
+                    lanes = [(audio(1, LANE_LFE[i], LANE_WORDS[k][i], explicit=k == 1), 1, LANE_SYNC[i])
+                             for k in range(2)]
+                    parts += mp4.transmissions(i * fraction, lanes, index, fraction, independent=LANE_SYNC[i],
+                                               oamd=coded_oamd(i, [1, 1], (1,), LANE_SYNC[i]),
+                                               oamd_independent=LANE_SYNC[i], lfe=(1,))
+                report, pcm = self.decode(parts)
+                self.assertEqual((report['frames'], report.get('lfe_signal_index')), (whole_report['frames'], 0))
+                self.assertEqual(pcm, whole)
+                dsi = mp4.group_dsi(index, fraction)
                 self.assertEqual(self.decode([mp4.track(parts, index, fraction, dsi=dsi)], '--coded-stream', '1')[1],
                                  whole)
 
@@ -324,6 +418,17 @@ class DirectLfeQmf(DirectLfeCli):
         _, as_lfe = self.decode(scenario(words, (None,) * 4, sync), kind='ac4-objects-qmf')
         _, as_obj = self.decode(scenario((None,) * 4, words, sync), kind='ac4-objects-qmf')
         self.assertEqual(as_lfe[0::2], as_obj[1::2])
+
+    def test_qmf_later_lfe(self):
+        # Every signal has its own bank, so moving the LFE to signal 0
+        # changes neither its QMF delay nor the objects' output.
+        for index in (13, 3):
+            with self.subTest(index=index):
+                report, pcm = self.decode([lfe_lane(i, 1, index=index) for i in range(4)], kind='ac4-objects-qmf')
+                first, alone = self.decode([lfe_lane(i, 0, index=index) for i in range(4)], kind='ac4-objects-qmf')
+                self.assertEqual((report['stage'], report['frames'], report.get('lfe_signal_index')),
+                                 (first['stage'], first['frames'], 0))
+                self.assertEqual(pcm, alone)
 
 
 def updates(block):
@@ -386,6 +491,58 @@ class DirectLfeHost(unittest.TestCase):
         plain_qmf = self.decode(scenario(explicit=False), direct_qmf=True)
         self.assertEqual([x for b in qmf for x in b.pcm[1::2]], [x for b in plain_qmf for x in b.pcm])
 
+    def test_later_lfe_binding(self):
+        # oamd_dyndata_multi lists the LFE at its coded position, here 1,
+        # without render fields (§§6.2.8.4, 6.3.9.5). After relabelling the
+        # blocks and updates equal those of the stream with the LFE first,
+        # including dependent AUs that reuse each signal's own state.
+        options = self.opted_in()
+        for qmf in (False, True):
+            if qmf and not library.capabilities().get('ac4_direct_qmf'):
+                continue
+            with self.subTest(qmf=qmf):
+                later = self.decode([lfe_lane(i, 1) for i in range(4)], direct_qmf=qmf, **options)
+                first = self.decode([lfe_lane(i, 0) for i in range(4)], direct_qmf=qmf, **options)
+                self.assertEqual([(b.channels, b.lfe_first) for b in later], [(3, True)] * len(later))
+                self.assertEqual([(b.pcm, b.start_sample, updates(b)) for b in later],
+                                 [(b.pcm, b.start_sample, updates(b)) for b in first])
+                lfe = [u for b in later for u in updates(b) if u[0] == 0]
+                self.assertTrue(lfe and all(abs(u[3] - 10 ** (-6 / 20)) < 1e-6 and u[4:] == (0.0, 0.0) for u in lfe))
+        # Without the opt-in the LFE stays refused in any substream.
+        with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:
+            with self.assertRaises(ooa.Error) as failed:
+                reader.push(lfe_lane(0, 1))
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+
+    def test_gain_inheritance_follows_coded_order(self):
+        # Gain code 11 copies the preceding object of the same block
+        # (table 101). libooa reads "preceding" in the group's
+        # oamd_dyndata_multi list, as for full-band groups. Object a sets
+        # -6 dB, the LFE after it copies a, and b copies the LFE. In output
+        # order the LFE has no predecessor, so the copy must be resolved
+        # before relabelling.
+        options = self.opted_in()
+        x0, y0 = grid(0, 2)[0]
+        x1, y1 = grid(0, 2)[1]
+        render = lambda x, y: [(x, 6), (y, 6), (0, 5), (3, 2), (0, 1)]
+        copy = [(0, 1), (0, 1), (0, 1), (1, 1), (1, 1)]
+        fields = HEADER + [(0, 1), (0, 1), (0, 1), (0, 1), (20, 6)] + render(x0, y0)
+        fields += copy + [(0, 1)] + copy + render(x1, y1)
+        lanes = [(audio(1, explicit=False), 1), (audio(1, 'z', 'b'), 1)]
+        block, = self.decode([lane_frame(0, lanes, lfe_lanes=(1,), oamd_bytes=bits(fields))], **options)
+        gain = 10 ** (-6 / 20)
+        got = updates(block)
+        self.assertEqual([u[0] for u in got], [0, 1, 2])
+        self.assertTrue(all(abs(u[3] - gain) < 1e-6 for u in got))
+        self.assertEqual([(round(u[4] * 62), round(u[5] * 62)) for u in got[1:]], [(x0, y0), (x1, y1)])
+        # The same copy on the group's first signal has no predecessor.
+        fields = HEADER + copy + [(0, 1)] + copy + render(x0, y0) + [(0, 1), (1, 1)] + render(x1, y1)
+        lanes = [(audio(1, 'z', 'a'), 1), (audio(1, word='b', explicit=False), 1)]
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, **options) as reader:
+            with self.assertRaises(ooa.Error) as failed:
+                reader.push(lane_frame(0, lanes, oamd_bytes=bits(fields)))
+            self.assertEqual(failed.exception.status_name, 'corrupt')
+
     def test_short_buffers_reset_and_recovery(self):
         options = self.opted_in()
         packets = scenario()
@@ -425,8 +582,9 @@ class DirectLfeHost(unittest.TestCase):
 if __name__ == '__main__':
     if len(sys.argv) > 2 and sys.argv[1] in ('cli', 'qmf'):
         TOOL = mp4.TOOL = sys.argv[2]
-        test = ('DirectLfeCli', 'DirectLfeFragments.test_fragments_and_mp4_match_whole_frames') if sys.argv[1] == 'cli' \
-            else ('DirectLfeQmf.test_qmf_signals',)
+        test = ('DirectLfeCli', 'DirectLfeFragments.test_fragments_and_mp4_match_whole_frames',
+                'DirectLfeFragments.test_later_lfe_fragments_and_mp4') if sys.argv[1] == 'cli' \
+            else ('DirectLfeQmf.test_qmf_signals', 'DirectLfeQmf.test_qmf_later_lfe')
         unittest.main(argv=sys.argv[:1], defaultTest=test)
     elif len(sys.argv) > 3 and sys.argv[1] == 'host':
         from python_wrapper_tests import preload_sanitizer

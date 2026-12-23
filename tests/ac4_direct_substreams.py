@@ -296,8 +296,8 @@ class DirectSubstreamsCli(unittest.TestCase):
         # that signal and bind the copy to a second object's metadata.
         self.assertIn('repeated AC-4 audio substream',
                       self.decode([group_frame(0, lanes, slots=[2, 2])], reject=True))
-        self.assertIn('LFE outside the first object substream',
-                      self.decode([group_frame(0, lanes, lfe=(1,))], reject=True))
+        # b_lfe has no LFE/LFE2 identity and the output holds one LFE.
+        self.assertIn('several LFE signals', self.decode([group_frame(0, lanes, lfe=(0, 1))], reject=True))
         self.assertIn('output layout change',
                       self.decode([first, group_frame(1, lanes[:1] * 3, independent=False)], reject=True))
         self.assertIn('md_compat', self.decode([group_frame(0, [(audio_data(5, 13), 5, True)] * 2)],
@@ -391,13 +391,13 @@ class DirectSubstreamsHost(unittest.TestCase):
 
     def test_lfe_only_with_opt_in(self):
         # The substream answer never enables an LFE: without direct_lfe an
-        # LFE in either substream is refused, with it only the first one
-        # is accepted and leads the signals.
+        # LFE in either substream is refused, with it either one is
+        # accepted and leads the signals.
         import ac4_direct_lfe as lfe
         first = lfe.lane_frame(0, [(lfe.audio(1, 'z', 'a'), 1), (mono('b'), 1)])
         second = lfe.lane_frame(0, [(mono('a'), 1), (lfe.audio(1, 'z', 'b'), 1)], lfe_lanes=(1,))
         plain = group_frame(0, [(mono('a'), 1, True), (mono('b'), 1, True)])
-        for options, packet in ((dict(), first), (dict(), second), (dict(direct_lfe=True), second)):
+        for options, packet in ((dict(), first), (dict(), second)):
             with self.subTest(options=options, lane=packet is second):
                 with self.assertRaises(ooa.Error) as failed:
                     self.decode([packet], **options)
@@ -410,6 +410,7 @@ class DirectSubstreamsHost(unittest.TestCase):
         self.assertEqual(block.pcm[1::3], objects.pcm[0::2])
         self.assertEqual(block.pcm[2::3], objects.pcm[1::2])
         self.assertGreater(max(map(abs, block.pcm[0::3])), 1e-3)
+        self.assertEqual(self.decode([second], direct_lfe=True), [block])
         self.assertEqual(self.decode([plain], direct_lfe=True), [objects])
 
     def test_program_switch(self):

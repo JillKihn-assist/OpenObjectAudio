@@ -40,9 +40,11 @@ public:
     };
 
     void set_allow_hfr(bool enabled) noexcept { allow_hfr_ = enabled; }
-    // Accept an explicit LFE in front of direct objects (Part 2 §6.2.3.2).
-    // The output then starts with that LFE (object_lfe_first). Off by
-    // default, so existing direct-object hosts keep their full-band layout.
+    // Accept an explicit LFE in front of direct objects (Part 2 §6.2.3.2),
+    // in any one substream of the group. The output then starts with that
+    // LFE (object_lfe_first), followed by the full-band objects in coded
+    // order. Off by default, so existing direct-object hosts keep their
+    // full-band layout.
     void set_allow_direct_lfe(bool enabled) noexcept { allow_direct_lfe_ = enabled; }
     [[nodiscard]] bool assembling() const noexcept { return fragments_.has_value(); }
     [[nodiscard]] unsigned rate_fraction() const noexcept { return fraction_; }
@@ -153,6 +155,7 @@ private:
     // DRC and the first substream stay in config_.
     std::vector<ToolConfig> lane_configs_;
     std::vector<unsigned> widths_; // Objects per substream, fixed per stream.
+    std::optional<unsigned> lfe_;  // Coded position of a direct LFE, fixed per stream.
     OamdState oamd_;
     std::optional<Resampler> resampler_;
 #ifdef OOA_HAVE_AC4_AJOC

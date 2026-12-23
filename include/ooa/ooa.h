@@ -1823,10 +1823,12 @@ enum {
     OOA_AC4_BIND_ANCHORS = 1048576u,
     /* ABI 1.102. Query OOA_CAP_AC4_DIRECT_LFE with zero flags. Requires
        DIRECT_OBJECTS and combines with its options, HFR and the selectors.
-       Accept an LFE coded in the first direct object substream of the group
+       Accept one LFE coded in any direct object substream of the group
        (TS 103 190-2 table 60). Such blocks use OOA_AC4_OBJECT_SIGNALS_LFE_FIRST
-       with the LFE as signal 0. Groups without an LFE keep OBJECT_SIGNALS.
-       Without this flag a direct LFE returns OOA_UNSUPPORTED. */
+       with the LFE as signal 0 and the full-band objects in coded order.
+       Several LFEs in one group return OOA_UNSUPPORTED. Groups without an
+       LFE keep OBJECT_SIGNALS. Without this flag a direct LFE returns
+       OOA_UNSUPPORTED. */
     OOA_AC4_DIRECT_LFE = 2097152u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX

@@ -2074,7 +2074,8 @@ static int direct_lfe_support(void) { return api.abi_minor >= 102 && capability(
    mono('b') (X[2]=-4) as two substreams of one group, objects at grid
    (0, 31) and (31, 4); each lane alone with the same position; and
    ac4_direct_lfe.lane_frame(0, ...) with an LFE (X[0]=32, -6 dB) coded
-   in the first or in the second substream. */
+   in the first or in the second substream, the full-band objects keeping
+   their positions. */
 static const uint8_t two_lanes[48] = {
     0xac, 0x40, 0x00, 0x2c, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x41, 0xa3, 0x18, 0x63, 0x80, 0x00,
     0x18, 0x08, 0x01, 0x00, 0x20, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x20, 0x3e, 0x0c, 0xbe, 0x20, 0x30,
@@ -2214,10 +2215,14 @@ static void direct_substreams(ooa_ac4_config config, unsigned asf) {
     }
     for (unsigned bind = 0; bind <= 1; ++bind) {
         config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_DIRECT_LFE | (bind ? OOA_AC4_BIND_OAMD : 0);
-        /* An LFE outside the first substream has no output mode. */
-        decode_lanes(config, lfe_second_lane, sizeof(lfe_second_lane), &other);
-        CHECK(other.status == OOA_UNSUPPORTED);
-        if (support != SUBSTREAMS_MULTIPLE) continue;
+        /* An LFE coded in the second substream (coded signal 1) moves to
+           signal 0. Libraries before that change refuse it explicitly. */
+        decode_lanes(config, lfe_second_lane, sizeof(lfe_second_lane), &second);
+        CHECK(second.status == OOA_OK || second.status == OOA_UNSUPPORTED);
+        if (support != SUBSTREAMS_MULTIPLE) {
+            CHECK(second.status == OOA_UNSUPPORTED);
+            continue;
+        }
         /* With the opt-in, the first substream's LFE leads and the
            full-band objects keep their signals. */
         decode_lanes(config, lfe_first_lane, sizeof(lfe_first_lane), &other);
@@ -2244,6 +2249,16 @@ static void direct_substreams(ooa_ac4_config config, unsigned asf) {
                 CHECK(!memcmp(&other.updates[k], &u, sizeof(u)));
             }
         }
+        if (second.status == OOA_UNSUPPORTED) {
+            if (!bind)
+                fprintf(stderr, "ac4_host: ABI 1.%u library refuses an LFE in the second substream\n", api.abi_minor);
+            continue;
+        }
+        /* Same signals and updates as the stream with the LFE first. */
+        CHECK(second.channel_mode == OOA_AC4_OBJECT_SIGNALS_LFE_FIRST && second.channels == 3);
+        CHECK(!memcmp(second.pcm, other.pcm, 3 * lane_frames * sizeof(float)));
+        CHECK(second.update_count == other.update_count &&
+              !memcmp(second.updates, other.updates, other.update_count * sizeof(*other.updates)));
     }
 }
 #endif

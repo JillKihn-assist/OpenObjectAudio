@@ -278,11 +278,12 @@ std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t>
 
 std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, unsigned objects,
                                             bool independent, unsigned frame_samples, bool iframe_global,
-                                            bool lfe_first) {
+                                            std::optional<unsigned> lfe) {
     BitReader bits(data);
     const auto schedule = Metadata{bits}.substream_timing(frame_samples, iframe_global);
-    // §§6.2.1.11, 6.2.8.4. A direct LFE is listed first as a non-dynamic object.
-    return decode_blocks(bits, objects, independent, require_timing(schedule), Source::separate, lfe_first);
+    // §§6.2.1.11, 6.2.8.4. A direct LFE is listed first in its substream
+    // as a non-dynamic object, at its coded position in the group.
+    return decode_blocks(bits, objects, independent, require_timing(schedule), Source::separate, lfe);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned objects, bool independent,
@@ -291,7 +292,8 @@ std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned ob
                                                     const std::optional<OamdSchedule>& group) {
     Metadata md{bits};
     schedule = md.read() ? md.timing(frame_samples, iframe_global) : require_timing(group);
-    return decode_blocks(bits, objects, independent, schedule, Source::downmix, lfe_first);
+    return decode_blocks(bits, objects, independent, schedule, Source::downmix,
+                         lfe_first ? std::optional{0u} : std::nullopt);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned objects, bool independent,
@@ -307,11 +309,13 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
         if (!downmix) throw "AC-4 OAMD timing references absent downmix"sv;
         schedule = *downmix;
     } else schedule = require_timing(group);
-    return decode_blocks(bits, objects, independent, schedule, Source::upmix, lfe_first);
+    return decode_blocks(bits, objects, independent, schedule, Source::upmix,
+                         lfe_first ? std::optional{0u} : std::nullopt);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
-                                                   const OamdSchedule& schedule, Source source, bool lfe_first) {
+                                                   const OamdSchedule& schedule, Source source,
+                                                   std::optional<unsigned> lfe) {
     Metadata md{bits, bind_zones_, bind_divergence_, bind_width_, bind_anchors_};
     const auto& times = schedule.times;
     const auto blocks = schedule.count;
@@ -328,7 +332,7 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
             const auto index = b * objects + i;
             // Part 2 §§6.2.8.3, 6.2.8.5. LFE carries basic properties
             // and may supply a gain predictor, but has no render fields.
-            md.update(state, independent && !b, i ? &result[index - 1] : nullptr, i != 0 || !lfe_first);
+            md.update(state, independent && !b, i ? &result[index - 1] : nullptr, i != lfe);
             state.sample_offset = times[b].sample;
             state.ramp_samples = times[b].ramp;
             result[index] = state;

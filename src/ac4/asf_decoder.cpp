@@ -29,9 +29,9 @@ AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr,
 // Part 2 §6.2.1 (ac4_substream_group_info) lets a group of direct dynamic
 // objects span several audio substreams. Their objects follow the
 // declaration order (§6.3.9.5). An explicit LFE (§6.2.3.2) is the first
-// object of its substream. Only an LFE that is the group's first signal
-// maps to the existing LFE-first output mode. Fragmented transmission
-// (§5.1.3) cuts each substream separately.
+// object of its substream, in any substream of the group. The output
+// moves the group's only LFE to signal 0 (lfe_position). Fragmented
+// transmission (§5.1.3) cuts each substream separately.
 AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& group) {
     if (group.audio.size() == 1) return {};
     const auto& first = group.audio.front();
@@ -42,7 +42,6 @@ AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& g
         const auto& a = group.audio[k];
         if (a.ajoc || !a.dynamic_objects)
             return {"unsupported AC-4 group (requires direct dynamic objects in every substream)"};
-        if (a.lfe && k) return {"unsupported AC-4 LFE outside the first object substream"};
         if (!a.object_count) return {"unsupported AC-4 direct object count"};
         const auto slot = *a.substream_index;
         if (seen[slot]) return {"unsupported repeated AC-4 audio substream in object group"};
@@ -50,6 +49,10 @@ AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& g
         if (a.hsf_substream || a.sample_rate != first.sample_rate)
             return {"unsupported AC-4 sampling frequency difference between object substreams"};
     }
+    // b_lfe carries no LFE or LFE2 identity (§6.3.2.10.4), and the
+    // LFE-first layout holds one low-frequency signal.
+    if (std::count_if(group.audio.begin(), group.audio.end(), [](const auto& a) { return a.lfe; }) > 1)
+        return {"unsupported AC-4 direct object group with several LFE signals"};
     return {};
 }
 
@@ -58,6 +61,17 @@ unsigned total_objects(const Ac4Group& group) {
     unsigned total = 0;
     for (const auto& a : group.audio) total += a.object_count;
     return total;
+}
+
+// Coded position of a direct LFE among the group's signals: the sum of
+// the earlier substreams' objects (§6.3.9.5), each LFE first in its own.
+std::optional<unsigned> lfe_position(const Ac4Group& group) {
+    unsigned base = 0;
+    for (const auto& a : group.audio) {
+        if (a.lfe) return base;
+        base += a.object_count;
+    }
+    return std::nullopt;
 }
 
 // An embedded and a legacy presentation can share the same TOC.
@@ -205,14 +219,15 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     }
     if (!ajoc && !audio.dynamic_objects)
         return {"unsupported AC-4 object coding (requires direct dynamic objects)"};
-    if (!ajoc && audio.lfe && !allow_direct_lfe_)
+    const auto lfe = ajoc ? std::optional<unsigned>{} : lfe_position(group);
+    if (lfe && !allow_direct_lfe_)
         return {"unsupported AC-4 direct object LFE without opt-in"};
     // Part 2 table 55 excludes the separately coded LFE from both limits.
     if (program.md_compat == 0 || (program.md_compat >= 4 && program.md_compat < 7))
         return {"invalid AC-4 object presentation compatibility level"};
     constexpr unsigned tracks[]{0, 6, 8, 10};
     if (!ajoc) {
-        const auto fullband = total_objects(group) - audio.lfe;
+        const auto fullband = total_objects(group) - lfe.has_value();
         if (!fullband) return {"unsupported AC-4 direct object group without full-band objects"};
         if (program.md_compat != 7 && fullband > tracks[*program.md_compat])
             return {"AC-4 object substreams exceed md_compat level"};
@@ -383,13 +398,21 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     const bool qmf_output = adaptive || reconstructs(output) ||
                             output == Output::signals_qmf || output == Output::bound_qmf;
     const bool direct = output == Output::signals || output == Output::signals_qmf || binds_direct(output);
-    // A direct LFE is the first signal of the first substream (check_lanes).
+    // A direct LFE is coded first in its substream, which can be any of
+    // the group (check_lanes). The output moves it to signal 0 and keeps
+    // the full-band signals in coded order.
+    const auto lfe = direct ? lfe_position(group) : std::nullopt;
     const auto mode = output == Output::ajoc_core && !adaptive ? (audio.lfe ? 4u : 3u) :
-                      (qmf_output || direct) && audio.lfe ? object_lfe_first
-                                                          : audio.channel_mode.value_or(UINT32_MAX);
+                      (qmf_output && audio.lfe) || lfe ? object_lfe_first
+                                                       : audio.channel_mode.value_or(UINT32_MAX);
+    const auto output_index = [&](unsigned coded) {
+        return !lfe || coded > *lfe ? coded : coded == *lfe ? 0 : coded + 1;
+    };
     if (rate_ && rate_ != frame.sample_rate)
         return {"unsupported AC-4 sample rate change"};
-    if (rate_ && (mode != mode_ || count != transforms_.size() || objects != objects_ || widths != widths_))
+    // Equal widths can hide an LFE that moved to another substream.
+    if (rate_ && (mode != mode_ || count != transforms_.size() || objects != objects_ || widths != widths_ ||
+                  lfe != lfe_))
         return {"unsupported AC-4 output layout change"};
     const auto sequence = frame.sequence_counter;
     const bool start = !rate_ || !sequence;
@@ -469,10 +492,19 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     }
     if (binds_direct(output)) {
         try {
+            // oamd_dyndata_multi lists the LFE at its coded position as a
+            // non-dynamic object. Gain prediction follows that order, so
+            // relabel only after decoding (§§6.2.8.4, 6.3.9.5).
             result.updates = oamd_.decode(data.oamd, count, group.oamd_independent,
-                                          interval.samples, frame.iframe_global, audio.lfe);
+                                          interval.samples, frame.iframe_global, lfe);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
+        }
+        if (lfe && *lfe) {
+            for (auto& u : result.updates) u.signal_index = output_index(u.signal_index);
+            for (auto it = result.updates.begin(); it != result.updates.end(); it += count)
+                std::sort(it, it + count,
+                          [](const auto& a, const auto& b) { return a.signal_index < b.signal_index; });
         }
     }
 #ifdef OOA_HAVE_AC4_AJOC
@@ -500,6 +532,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
         rate_ = frame.sample_rate;
         index_ = frame.frame_rate_index;
         mode_ = mode;
+        lfe_ = lfe;
         objects_ = objects;
         widths_ = widths;
         channels_ = reconstructs(output) ? objects_ : count;
@@ -515,14 +548,15 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     // A splice starts a new overlap history, unlike a normal I-frame.
     // Interleave the substreams' signals in declaration order. Overlap
     // history follows the declared position, not the physical slot.
-    // A direct LFE is decoded after its element's planes and delivered
-    // as the substream's first object (§6.2.1.11, §6.3.9.5).
+    // A direct LFE is decoded after its element's planes, is the
+    // substream's first coded object (§6.2.1.11, §6.3.9.5) and the
+    // output's first signal.
     std::vector<float> block(n * count), plane(count > 1 ? n : 0);
     for (unsigned ch = 0, lane = 0, local = 0, base = 0; ch < count; ++ch, ++local) {
         if (local == widths[lane]) base += widths[lane++], local = 0;
         const auto& coded = spectra[lane];
-        const bool lfe = direct && group.audio[lane].lfe;
-        const auto out = !lfe ? ch : base + (local + 1 == widths[lane] ? 0 : local + 1);
+        const bool lane_lfe = direct && group.audio[lane].lfe;
+        const auto out = output_index(!lane_lfe ? ch : base + (local + 1 == widths[lane] ? 0 : local + 1));
         auto& transform = transforms_[out];
         if (!sequence) transform.reset();
         auto lines = std::span(coded.lines[local]);
