@@ -14,7 +14,7 @@ ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
     src/dts/uhd_xll.cpp src/dts/uhd_scene.cpp)
 target_link_libraries(ooa_dts_uhd_scene PUBLIC ooa_dts)
-ooa_stream_module(ac4 src/ac4/probe.cpp src/ac4/mp4.cpp)
+ooa_stream_module(ac4 src/ac4/probe.cpp src/ac4/mp4.cpp src/ac4/esm.cpp)
 ooa_stream_module(mhas src/mpegh/mhas.cpp src/mpegh/stream.cpp src/mpegh/mp4.cpp src/mpegh/earcon.cpp)
 ooa_stream_module(transport src/transport/iec61937.cpp src/transport/truehd_mat.cpp
     src/transport/dts_hd_burst.cpp src/transport/dts_uhd_burst.cpp src/transport/dts_iv.cpp)
@@ -387,6 +387,7 @@ if(BUILD_TESTING)
             $<TARGET_FILE:ooa_dts_host_fixture> NativeCore)
     endif()
     ooa_stream_test(ac4_probe ooa_ac4)
+    ooa_stream_test(ac4_esm ooa_ac4)
     if(TARGET ooa_ac4_asf)
         add_test(NAME ooa.ac4_mp4_selection COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/ac4_mp4.py" $<TARGET_FILE:ooa_streams> Ac4Selection)
