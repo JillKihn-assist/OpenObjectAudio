@@ -110,7 +110,7 @@ class TruehdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'test vector.thd'
             path.write_bytes(data)
-            cmd = [EXE, *args]
+            cmd = [*EXE, *args]
             if oamd is not None:
                 reference = path.with_suffix('.bin')
                 reference.write_bytes(bytes.fromhex(oamd))
@@ -347,7 +347,10 @@ class TruehdTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    EXE = sys.argv.pop(1)
+    EXE = [sys.argv.pop(1)]
+    if "--via-ooa" in sys.argv:
+        EXE.append("probe")
+        sys.argv.remove("--via-ooa")
     if '--ffmpeg' in sys.argv:
         sys.argv.remove('--ffmpeg')
     unittest.main()

@@ -2331,11 +2331,11 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
 }
 
 constexpr const char* usage =
-    "ooa_streams inspect dts|dts-uhd INPUT\n"
-    "ooa_streams inspect dts-uhd-sync INPUT  (scan raw bytes for DTS-UHD sync access units)\n"
-    "ooa_streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
+    "ooa streams inspect dts|dts-uhd INPUT\n"
+    "ooa streams inspect dts-uhd-sync INPUT  (scan raw bytes for DTS-UHD sync access units)\n"
+    "ooa streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
 #ifdef OOA_HAVE_AC4_ASF
-    "ooa_streams decode ac4-asf|ac4-objects|ac4-ajoc-core"
+    "ooa streams decode ac4-asf|ac4-objects|ac4-ajoc-core"
 #ifdef OOA_HAVE_AC4_AJOC
     "|ac4-objects-qmf|ac4-ajoc-objects|ac4-ajoc-wet|ac4-ajoc-adaptive|ac4-ajoc-adaptive-core|ac4-ajoc-adaptive-core-qin"
 #endif
@@ -2347,7 +2347,7 @@ constexpr const char* usage =
 #endif
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa_streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
 #ifdef OOA_HAVE_MPEGH_HOA_CODEBOOK
@@ -2364,25 +2364,25 @@ constexpr const char* usage =
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
     "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
 #endif
-    "ooa_streams inspect mpegh-earcon INPUT.mhas\n"
-    "ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
-    "ooa_streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
+    "ooa streams inspect mpegh-earcon INPUT.mhas\n"
+    "ooa streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
+    "ooa streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
     "    [--dts-new-points strict|object-defaults|point-start] [--dts-bed-order strict|mask]\n"
 #ifdef OOA_HAVE_DTS_ACE
-    "ooa_streams inspect dts-ace INPUT [--ace-source-order NAME,NAME,...]\n"
+    "ooa streams inspect dts-ace INPUT [--ace-source-order NAME,NAME,...]\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
-    "ooa_streams pack ac3|eac3|dts|dts-hd|dts-hd-2ch|truehd INPUT NEW.iec [--chunk-frames N]\n"
-    "ooa_streams pack dts-compatible INPUT NEW.iec --presentation N [--chunk-frames N]\n"
-    "ooa_streams pack dts-uhd INPUT NEW.iec --delay-factor 1|2|4|8 [--bursts-per-au 1|2|4|8]\n"
+    "ooa pack ac3|eac3|dts|dts-hd|dts-hd-2ch|truehd INPUT NEW.iec [--chunk-frames N]\n"
+    "ooa pack dts-compatible INPUT NEW.iec --presentation N [--chunk-frames N]\n"
+    "ooa pack dts-uhd INPUT NEW.iec --delay-factor 1|2|4|8 [--bursts-per-au 1|2|4|8]\n"
     "    [--carrier-channels 2|8] [--uhd-payload raw|fefe] [--chunk-frames N] [--coded-stream MP4_TRACK]\n"
     "Experimental DTS-UHD mappings. Defaults to raw, 4 bursts and 8 carrier channels.\n"
-    "ooa_streams unpack dts-iv INPUT.iec NEW.dts [--resync | --clock FILE]\n"
+    "ooa unpack dts-iv INPUT.iec NEW.dts [--resync | --clock FILE]\n"
     "    Use - for binary stdin. Reports JSON per AU and any trailing three-frame pause train.\n"
     "    --resync searches for valid sequences after gaps and reports segment indices and discarded bytes.\n"
     "    --clock reads decimal rows of first_carrier_frame carrier_rate_hz carrier_channels carrier_frames.\n"
     "    Capture blocks use 2 or 8 LE16 channels at 128000, 176400 or 192000 Hz.\n"
-    "ooa_streams decode "
+    "ooa streams decode "
 #ifdef OOA_HAVE_DTS_ACE
     "dts-ace|"
 #endif
@@ -2436,7 +2436,7 @@ constexpr const char* usage =
     "IEC bursts contain compressed data, never play them as PCM.\n";
 } // namespace
 
-int main(int argc, char** argv) {
+int ooa_streams_main(int argc, char** argv) {
     std::cout << std::boolalpha;
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << usage;

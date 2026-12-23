@@ -1,15 +1,15 @@
 # AC-4 A-JOC 下混与对象重构
 
-`ooa_streams` 可导出静态下混或重构后的对象信号。核心下混保留 5.0 或 5.1 的扬声器身份。对象解码按信号序号交付 PCM 和对应的对象属性。文件输出为对象增益、响度和对白增强处理前的交错 float32 小端 PCM。
+`ooa streams` 可导出静态下混或重构后的对象信号。核心下混保留 5.0 或 5.1 的扬声器身份。对象解码按信号序号交付 PCM 和对应的对象属性。文件输出为对象增益、响度和对白增强处理前的交错 float32 小端 PCM。
 
 ```sh
-ooa_streams decode ac4-ajoc-core input.ac4 bed.f32le
-ooa_streams decode ac4-ajoc-objects input.ac4 objects.f32le
-ooa_streams decode ac4-ajoc-wet input.ac4 objects.f32le
-ooa_streams decode ac4-ajoc-adaptive adaptive.ac4 dynamic.f32le
-ooa_streams decode ac4-ajoc-adaptive-core downmix.ac4 core.f32le
-ooa_streams decode ac4-ajoc-adaptive-core-qin wide.ac4 core-qin.f32le
-ooa_streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timeline movie
+ooa streams decode ac4-ajoc-core input.ac4 bed.f32le
+ooa streams decode ac4-ajoc-objects input.ac4 objects.f32le
+ooa streams decode ac4-ajoc-wet input.ac4 objects.f32le
+ooa streams decode ac4-ajoc-adaptive adaptive.ac4 dynamic.f32le
+ooa streams decode ac4-ajoc-adaptive-core downmix.ac4 core.f32le
+ooa streams decode ac4-ajoc-adaptive-core-qin wide.ac4 core-qin.f32le
+ooa streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timeline movie
 ```
 
 以下三种入口接收静态下混。[自适应下混](#自适应下混)通过独立选项启用。

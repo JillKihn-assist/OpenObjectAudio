@@ -456,7 +456,7 @@ config.ace.source_roles[3] = OOA_SURROUND_RIGHT;
 
 每个同步 AU（含预卷）都按角色和高度核对声明。唯一解释与位图冲突时返回 `OOA_CORRUPT`，诊断指向冲突 AU。若位图仍允许多种解释，返回 `OOA_UNSUPPORTED`。编码顺序仍由码流或 `ace.source_roles` 确定。可另叠加 `OOA_DTS_UHD_BED_MASK_ORDER` 指定 REM 行序。克隆和重置均保留掩码。
 
-ABI 1.66 起，[ACE 完整混音对象增益](formats/dts-uhd.md#完整混音对象增益)随实际交付的 PCM 更新。`frame_signal` 保留增益前样本。非单位增益写入 `output_gains` 的一个表项，`full_band_channels=UINT32_MAX` 适用于所有输出布局。绑定完成后，渲染器对含 LFE 的整组输出应用一次增益，再处理响度和 DRC。`ooa_streams inspect dts-ace` 逐 AU 报告 `object_gain`。
+ABI 1.66 起，[ACE 完整混音对象增益](formats/dts-uhd.md#完整混音对象增益)随实际交付的 PCM 更新。`frame_signal` 保留增益前样本。非单位增益写入 `output_gains` 的一个表项，`full_band_channels=UINT32_MAX` 适用于所有输出布局。绑定完成后，渲染器对含 LFE 的整组输出应用一次增益，再处理响度和 DRC。`ooa streams inspect dts-ace` 逐 AU 报告 `object_gain`。
 
 ABI 1.67 起，向 `OOA_CAP_DTS_DECODE` 查询 `OOA_DTS_NATIVE_ACE | OOA_DTS_UHD_REM`，可另加 `OOA_SCENE_CLONEABLE`。确认 [REM 行序](formats/dts-uhd.md#渲染例外矩阵)后，创建读取器时只设置 `required_flags=OOA_DTS_UHD_BED_MASK_ORDER`。默认模式遇到带显式平滑码的 REM 返回 `OOA_UNSUPPORTED`，阶段为 `OOA_STAGE_BINDING`。未给出平滑码时，载体阶段已返回 `OOA_UNSUPPORTED`。
 

@@ -21,7 +21,7 @@ namespace {
 using namespace ooa;
 
 constexpr auto usage =
-    "ooa_truehd_render --target LAYOUT [--profile NAME] [--start-sample N] [--frames N] input output.f32le\n"
+    "ooa truehd render --target LAYOUT [--profile NAME] [--start-sample N] [--frames N] input output.f32le\n"
     "Render the fourth presentation of aligned 48 kHz FBA to interleaved float32 in OOA speaker order.\n"
     "Use --assume-au-offset only for encoders omitting a zero outer offset.\n"
 #ifdef OOA_TRUEHD_CONTAINERS
@@ -221,7 +221,7 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
 }
 } // namespace
 
-int main(int argc, char** argv) {
+int ooa_truehd_render_main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << usage;
         return 0;

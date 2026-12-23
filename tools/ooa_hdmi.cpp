@@ -108,22 +108,22 @@ std::uint32_t number(std::string_view text) {
 }
 
 constexpr const char* usage =
-    "ooa_hdmi --inspect INPUT.iec\n"
-    "ooa_hdmi --edid DISPLAY.bin [INPUT.iec]\n"
-    "ooa_hdmi --wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--eac3-atmos | --mat-version VERSION]\n"
+    "ooa hdmi --inspect INPUT.iec\n"
+    "ooa hdmi --edid DISPLAY.bin [INPUT.iec]\n"
+    "ooa hdmi --wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--eac3-atmos | --mat-version VERSION]\n"
     "These commands run offline. The speaker mask describes the requested decoded programme.\n"
     "E-AC-3 defaults to DD+. Use --eac3-atmos to request the DD+ Atmos GUID without testing for JOC.\n"
     "For TrueHD only, request WASAPI MAT 1.0 (default), 2.0 or 2.1. The payload stays TrueHD.\n"
 #ifdef __APPLE__
-    "ooa_hdmi [--check INPUT.iec]   Query Core Audio formats on HDMI and DisplayPort streams.\n"
+    "ooa hdmi [--check INPUT.iec]   Query Core Audio formats on HDMI and DisplayPort streams.\n"
 #elif defined(_WIN32)
-    "ooa_hdmi --check INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--eac3-atmos | --mat-version VERSION]\n"
+    "ooa hdmi --check INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC] [--eac3-atmos | --mat-version VERSION]\n"
     "Query exclusive WASAPI format support on active render endpoints.\n"
 #endif
     ;
 } // namespace
 
-int main(int argc, char** argv) try {
+int ooa_hdmi_main(int argc, char** argv) try {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     const bool inspect = mode == "--inspect" && argc == 3;
     const bool edid = mode == "--edid" && (argc == 3 || argc == 4);

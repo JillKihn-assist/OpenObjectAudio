@@ -1,0 +1,12 @@
+openobjectaudio (0.2.0~preview2-1) UNRELEASED; urgency=medium
+
+  * Ship the ooa command and rename the transport package to libooa-transport1.
+  * Keep the existing transport SONAME and CMake target.
+
+ -- OpenObjectAudio maintainers <SamKuler@users.noreply.github.com>  Thu, 24 Dec 2026 00:00:00 +0000
+
+openobjectaudio (0.2.0~preview1-1) UNRELEASED; urgency=medium
+
+  * Package the core SDK, transport runtime and elementary stream tools.
+
+ -- OpenObjectAudio maintainers <SamKuler@users.noreply.github.com>  Wed, 23 Dec 2026 12:00:00 +0000

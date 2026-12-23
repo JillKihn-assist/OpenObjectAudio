@@ -38,11 +38,11 @@ target_link_libraries(player PRIVATE OOA::wasapi)
 
 ## DD+ Atmos 与 MAT 子类型查询
 
-`ooa_hdmi --wasapi-format` 可离线生成同一份 E-AC-3 载波的两种候选描述符。下例的节目为 48 kHz、5.0，载波为 192 kHz、双路。
+`ooa hdmi --wasapi-format` 可离线生成同一份 E-AC-3 载波的两种候选描述符。下例的节目为 48 kHz、5.0，载波为 192 kHz、双路。
 
 ```sh
-build/ooa_hdmi --wasapi-format room.iec 48000 0x37
-build/ooa_hdmi --wasapi-format room.iec 48000 0x37 --eac3-atmos
+build/ooa hdmi --wasapi-format room.iec 48000 0x37
+build/ooa hdmi --wasapi-format room.iec 48000 0x37 --eac3-atmos
 ```
 
 默认的 `requested.eac3_subformat` 为 `ddplus`。在命令末尾加 `--eac3-atmos` 时，该字段为 `ddplus_atmos`，[子类型 GUID](https://github.com/microsoft/win32metadata/blob/f1ccbb0019072335b0142cc6d140127d203d034a/generation/WinSDK/RecompiledIdlHeaders/shared/ksmedia.h#L3516-L3524) 的首字段从 `0000000a` 变为 `0000010a`。两者共用节目参数和载波校验，`input.format` 均为 `eac3`。Windows 上将 `--wasapi-format` 换成 `--check` 可分别查询驱动。该选项仅选择查询格式，码流中的 JOC 和[接收端的 EDID 声明](hdmi.md#接收端-edid)需独立核对。`Output` 仍使用默认 DD+ 描述符。

@@ -1,8 +1,8 @@
 # MP4 与分片 MP4 中的 AC-4 检查
 
 ```sh
-ooa_streams inspect ac4 movie.mp4 --coded-stream 1
-ooa_streams inspect ac4-toc movie.mp4 --coded-stream 1
+ooa streams inspect ac4 movie.mp4 --coded-stream 1
+ooa streams inspect ac4-toc movie.mp4 --coded-stream 1
 ```
 
 `--coded-stream` 按 `moov` 中所有 `trak` 的顺序从 0 编号，示例选择第二条轨。第一条命令检查各帧的 TOC 前缀，第二条还解析呈现、组和子流目录。两者都按编码顺序逐样本输出 JSONL，保留播放编辑列表可能裁掉的样本。以上两条命令用于元数据检查。[SIMPLE/ASF 解码](ac4.md#simpleasf-解码)另有命令，采用相同的轨道选择和样本边界。
@@ -29,8 +29,8 @@ ooa_streams inspect ac4-toc movie.mp4 --coded-stream 1
 ## 从容器选择呈现
 
 ```sh
-ooa_streams inspect ac4-toc movie.mp4 --coded-stream 1
-ooa_streams decode ac4-ajoc-adaptive movie.mp4 audio.f32le --coded-stream 1 --presentation-id 33 --timeline movie
+ooa streams inspect ac4-toc movie.mp4 --coded-stream 1
+ooa streams decode ac4-ajoc-adaptive movie.mp4 audio.f32le --coded-stream 1 --presentation-id 33 --timeline movie
 ```
 
 `--coded-stream` 选择 MP4 轨，`--presentation-id` 或 `--presentation` 再选择轨内节目。详细检查的第一行报告 `dsi_version`。DSI v0 使用帧内 TOC 序号。DSI v1 的 `dsi_presentations` 为声明总数，`dsi_programs` 按容器顺序列出已识别条目，保留跳过未知版本后的原始 `index`。有唯一且相符的映射时，`toc_index` 指向首个样本的 `programs`。该映射只表示目录一致，实际解码能力取决于所选模式和载荷。
@@ -42,9 +42,9 @@ ooa_streams decode ac4-ajoc-adaptive movie.mp4 audio.f32le --coded-stream 1 --pr
 ## 按电影时间轴导出
 
 ```sh
-ooa_streams decode ac4-asf movie.mp4 movie.f32le --coded-stream 1 --timeline movie
-ooa_streams decode ac4-asf movie.mp4 coded.f32le --coded-stream 1 --timeline coded --preroll 2
-ooa_streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timeline movie
+ooa streams decode ac4-asf movie.mp4 movie.f32le --coded-stream 1 --timeline movie
+ooa streams decode ac4-asf movie.mp4 coded.f32le --coded-stream 1 --timeline coded --preroll 2
+ooa streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timeline movie
 ```
 
 默认的 `coded` 模式按编码顺序交付，`--preroll` 可省略指定数量的开头编码帧。`movie` 模式以编辑列表控制播放范围，要求选择 MP4 轨并将手动预卷保持为零。两种模式都按顺序合成和滤波，保留跨 AU 历史。C 读取器接收宿主提供的编码样本，文件级编辑由文件工具处理。

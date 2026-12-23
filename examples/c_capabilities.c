@@ -2,6 +2,9 @@
 /* Prints the ABI of the ooa.h it was compiled with, the ABI and version of the
    library it loaded, and which modules that library was built with, as one
    line of JSON. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <ooa/ooa.h>
 #include "loaded_library.h"
 
@@ -42,7 +45,12 @@ static void print_string(const char* text) {
     putchar('"');
 }
 
+#ifdef OOA_CLI_CAPABILITIES
+int ooa_print_capabilities(int show_path) {
+#else
 int main(void) {
+    const int show_path = 1;
+#endif
     ooa_api_v1 api;
     /* Only the query entry of the ABI 1.1 prefix is needed. */
     ooa_status status = ooa_get_api(OOA_ABI_MAJOR, 1, sizeof(api), &api);
@@ -70,11 +78,18 @@ int main(void) {
             version = info.library_version;
         }
     }
+#ifdef OOA_CLI_CAPABILITIES
+    printf("{\"type\":\"capabilities\",\"abi_major\":%u,\"abi_minor\":%u,\"library_version\":",
+           api.abi_major, api.abi_minor);
+#else
     printf("{\"header_abi\":[%u,%u],\"library_abi\":[%u,%u],\"library_version\":", OOA_ABI_MAJOR, OOA_ABI_MINOR,
            api.abi_major, api.abi_minor);
+#endif
     print_string(version);
-    fputs(",\"library_path\":", stdout);
-    print_string(ooa_loaded_library(&api));
+    if (show_path) {
+        fputs(",\"library_path\":", stdout);
+        print_string(ooa_loaded_library(&api));
+    }
     fputs(",\"features\":{", stdout);
     for (int feature = 0; feature < FEATURE_COUNT; ++feature) {
         printf("%s\"%s\":%s", feature ? "," : "", feature_names[feature], supported[feature] ? "true" : "false");

@@ -3,8 +3,8 @@
 [MHAS](mpegh.md) 可以在主节目之外携带提示音（earcon），例如电视的界面音效。以下命令从裸 MHAS 中提取标签 2049 的 48 kHz、16 位 PCM，保留混音前的样本。MPEG-H 主节目压缩音频解码、对象重构和最终混音属于其他处理阶段。
 
 ```sh
-ooa_streams inspect mpegh-earcon INPUT.mhas
-ooa_streams extract mpegh-earcon INPUT.mhas NEW.s16le
+ooa streams inspect mpegh-earcon INPUT.mhas
+ooa streams extract mpegh-earcon INPUT.mhas NEW.s16le
 ```
 
 ## 输出与时间

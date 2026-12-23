@@ -1,0 +1,18 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/architecture.mk
+
+%:
+	dh $@ --buildsystem=cmake --builddirectory=build-deb --with python3
+
+override_dh_auto_configure:
+	dh_auto_configure -- -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_LIBDIR=lib/$(DEB_HOST_MULTIARCH) -DCMAKE_SKIP_INSTALL_RPATH=ON
+
+execute_after_dh_auto_install:
+	DESTDIR="$(CURDIR)/debian/tmp" cmake --install build-deb --component transport
+	DESTDIR="$(CURDIR)/debian/tmp" cmake --install build-deb --component stream-tools
+
+# Record the library bytes that dpkg actually ships, after debug splitting.
+execute_after_dh_strip-arch:
+	cmake -Dmultiarch=$(DEB_HOST_MULTIARCH) -P debian/manifest.cmake

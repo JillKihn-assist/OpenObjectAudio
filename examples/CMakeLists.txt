@@ -19,6 +19,3 @@ foreach(example IN ITEMS capabilities decode render iamf_player truehd dts)
 endforeach()
 
 target_link_libraries(ooa_c_capabilities PRIVATE ${CMAKE_DL_LIBS})
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_compile_definitions(ooa_c_capabilities PRIVATE _GNU_SOURCE)
-endif()

@@ -2,8 +2,8 @@
 
 | 命令 | 每帧检查范围 |
 | --- | --- |
-| `ooa_streams inspect ac4 INPUT` | 同步帧、CRC、TOC（目录）前缀中的版本、序号、基础采样率、帧率和呈现数量 |
-| `ooa_streams inspect ac4-toc INPUT` | 继续解析呈现、子流组、声道或对象配置、子流索引表及音频数据范围，重组本地音频子流的高帧率分片 |
+| `ooa streams inspect ac4 INPUT` | 同步帧、CRC、TOC（目录）前缀中的版本、序号、基础采样率、帧率和呈现数量 |
+| `ooa streams inspect ac4-toc INPUT` | 继续解析呈现、子流组、声道或对象配置、子流索引表及音频数据范围，重组本地音频子流的高帧率分片 |
 
 基本流输入从同步字开始，格式为 [ETSI TS 103 190-1 V1.4.1 附录 G](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=315) 定义的连续 `ac4_syncframe`。[MP4 与分片 MP4](ac4-mp4.md) 的 `raw_ac4_frame` 由样本表定界。追加 `--coded-stream N` 选择轨道，索引从 0 开始。
 
@@ -74,9 +74,9 @@ ABI 1.89 的 `OOA_CAP_AC4_EMBEDDED` 覆盖[码流版本 1、配置 7](https://ww
 同一条 AC-4 音轨可以同时携带多个版本的节目，例如不同语言的对白。目录能列出这些呈现，解码器每次读取其中一个。命令行先检查目录，再按标识或序号提取音频。
 
 ```sh
-ooa_streams inspect ac4-toc track.ac4
-ooa_streams decode ac4-asf track.ac4 main.f32le --presentation-id 7
-ooa_streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
+ooa streams inspect ac4-toc track.ac4
+ooa streams decode ac4-asf track.ac4 main.f32le --presentation-id 7
+ooa streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 ```
 
 `--presentation-id` 按显式 ID 逐帧查找同一呈现，允许目录换序。Part 1 的归属 ID 可能重复，按 ID 查询要求唯一匹配。`--presentation` 从 0 开始，裸流取 TOC 位置，[MP4](ac4-mp4.md#从容器选择呈现) 有 DSI v1 时取容器位置。单呈现输入可省略选择参数。解码摘要中的 `presentation_index`、`presentation_count` 和 `presentation_id` 描述首个编码帧的 TOC，预卷保留该起点。缺少标识时 ID 为 `null`。
@@ -118,7 +118,7 @@ ooa_streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 
 变换及 QMF 采用编码索引。[重采样器](../../src/ac4/resampler.cpp)在片间保留左右滤波历史，按每个传输帧的五相时钟计算采样位置和输出长度。序号 0 继承前一片的时钟相位，下一片可以恢复到不同相位。例如传输索引 11 的两片序号为 0、7，从相位 0 起算得到 400 + 401 = 801 点。整组只初始化一次信号解码状态。
 
-`ooa_streams decode` 的对象与 A-JOC 命令按 TOC 自动选择。分片输入的摘要中，`transmission_frames` 为全部物理帧数，`rate_fraction` 为每组片数。`access_units` 和 `--preroll` 以完整编码帧计。详见[容器时钟](ac4-mp4.md#按电影时间轴导出)、[C 读取器](../HOST_API.md#ac-4-的-c-接口)及 [Python](../PYTHON.md#ac-4-asf-解码)。
+`ooa streams decode` 的对象与 A-JOC 命令按 TOC 自动选择。分片输入的摘要中，`transmission_frames` 为全部物理帧数，`rate_fraction` 为每组片数。`access_units` 和 `--preroll` 以完整编码帧计。详见[容器时钟](ac4-mp4.md#按电影时间轴导出)、[C 读取器](../HOST_API.md#ac-4-的-c-接口)及 [Python](../PYTHON.md#ac-4-asf-解码)。
 
 [直接对象](../../tests/ac4_hfr.py)与 [A-JOC](../../tests/ac4_hfr_ajoc.py)测试覆盖表中的 11 种组合、1020 回绕、序号 0 的拼接、跨片更新、缺片和末尾排空。测试采用自写码流。[ICL Forge 对照](../../tools/ac4_interop/README.md#高帧率分片)验证了连续流的帧长和对象属性。75 组切源中，[28 组拼接帧](../../tools/ac4_interop/README.md#拼接时钟的差异)相差一个样本，前后两帧的长度各自一致。第三方分片编码器的信号电平、时间起点及噪声种子仍待对照。
 
@@ -138,18 +138,18 @@ ooa_streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 
 | 命令 | 交付内容 |
 | --- | --- |
-| `ooa_streams decode ac4-ajoc-core input.ac4 bed.f32le` | 静态 5.0 或 5.1 下混，顺序为 L、R、C、Ls、Rs 和可选 LFE，采用下文的 IMDCT 输出时钟 |
-| `ooa_streams decode ac4-ajoc-objects input.ac4 signals.f32le` | 由静态 5.0 重构 1–17 路动态对象，使用干声矩阵和段内或[组时序](ac4-oamd.md#a-joc-组时序)。支持帧率索引 0–13 |
-| `ooa_streams decode ac4-ajoc-wet input.ac4 signals.f32le` | 同一帧率和时序，支持静态 5.0 或 5.1、0–7 个去相关器。带 LFE 时先交付该路，再交付 1–17 路全频对象 |
-| `ooa_streams decode ac4-ajoc-adaptive input.ac4 signals.f32le` | 以 1–16 路自适应下混和可选 LFE 重构动态对象。两段均可使用组时序，上混还可继承本帧的下混时序 |
+| `ooa streams decode ac4-ajoc-core input.ac4 bed.f32le` | 静态 5.0 或 5.1 下混，顺序为 L、R、C、Ls、Rs 和可选 LFE，采用下文的 IMDCT 输出时钟 |
+| `ooa streams decode ac4-ajoc-objects input.ac4 signals.f32le` | 由静态 5.0 重构 1–17 路动态对象，使用干声矩阵和段内或[组时序](ac4-oamd.md#a-joc-组时序)。支持帧率索引 0–13 |
+| `ooa streams decode ac4-ajoc-wet input.ac4 signals.f32le` | 同一帧率和时序，支持静态 5.0 或 5.1、0–7 个去相关器。带 LFE 时先交付该路，再交付 1–17 路全频对象 |
+| `ooa streams decode ac4-ajoc-adaptive input.ac4 signals.f32le` | 以 1–16 路自适应下混和可选 LFE 重构动态对象。两段均可使用组时序，上混还可继承本帧的下混时序 |
 
-自适应 Core 使用 `ooa_streams decode ac4-ajoc-adaptive-core`，四路以上全频下混选用 `ac4-ajoc-adaptive-core-qin`。两个 Core 模式均按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS`、`OOA_AC4_AJOC_WET` 或 `OOA_AC4_AJOC_ADAPTIVE` 时随每块 PCM 获取对象更新。Full 在索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
+自适应 Core 使用 `ooa streams decode ac4-ajoc-adaptive-core`，四路以上全频下混选用 `ac4-ajoc-adaptive-core-qin`。两个 Core 模式均按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS`、`OOA_AC4_AJOC_WET` 或 `OOA_AC4_AJOC_ADAPTIVE` 时随每块 PCM 获取对象更新。Full 在索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
 
 ## 直接编码的动态对象
 
 ```sh
-ooa_streams decode ac4-objects objects.ac4 objects.f32le
-ooa_streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeline movie
+ooa streams decode ac4-objects objects.ac4 objects.f32le
+ooa streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeline movie
 ```
 
 文件工具的 `ac4_direct_objects_asf` 输出按采样点交错的 float32 小端对象信号。`channels` 和 `objects` 都表示每个采样点的信号数。第 `t` 个采样点的第 `i` 个对象位于 `pcm[t * objects + i]`，序号从 0 起算。文件只含增益和空间处理前的 PCM，时间轴、预卷和 `stage` 与下文的声道解码相同。
@@ -195,7 +195,7 @@ libooa 采用 B。LFE 在元素前单独读取，固定整帧变换，不参与�
 
 ### 直接对象的 QMF 时钟
 
-`ooa_streams decode ac4-objects-qmf objects.ac4 objects.f32le` 选择 `ac4_direct_objects_qmf`。该选项需要 `--with-ac4-ajoc`，沿用直接对象的轨序与输入范围。索引 13 的 `stage` 为 `direct_qmf`，其余索引为 `resampled_direct_qmf`。默认 `ac4-objects` 保持原有 IMDCT 输出。
+`ooa streams decode ac4-objects-qmf objects.ac4 objects.f32le` 选择 `ac4_direct_objects_qmf`。该选项需要 `--with-ac4-ajoc`，沿用直接对象的轨序与输入范围。索引 13 的 `stage` 为 `direct_qmf`，其余索引为 `resampled_direct_qmf`。默认 `ac4-objects` 保持原有 IMDCT 输出。
 
 依据 [Part 2 §4.8.3.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=45) 和 [§4.8.7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=53)，每路信号单独分析和合成，旁通上混矩阵。libooa 与[自适应 Core](ac4-ajoc.md#自适应-core)共用滤波历史规则、重采样相位和交付起点。内部 IMDCT 序列从半帧处开始取样，滤波器预读 1–3 个编码帧。输出仍从采样点 0 计时。[属性偏移](ac4-oamd.md)随所属 AU 交付，宿主按原始时间戳裁剪。
 
@@ -214,11 +214,11 @@ libooa 采用 B。LFE 在元素前单独读取，固定整帧变换，不参与�
 
 ## SIMPLE/ASF 解码
 
-`ooa_streams decode ac4-asf` 解码 Part 1 内联声道或 [Part 2 单组声道](#part-2-声道组)的一个 SIMPLE/ASF 音频子流。参见[本地码表构建说明](../../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。[C 接口](../HOST_API.md#ac-4-的-c-接口)、[Python](../PYTHON.md) 和码流工具共用同一解码器。
+`ooa streams decode ac4-asf` 解码 Part 1 内联声道或 [Part 2 单组声道](#part-2-声道组)的一个 SIMPLE/ASF 音频子流。参见[本地码表构建说明](../../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。[C 接口](../HOST_API.md#ac-4-的-c-接口)、[Python](../PYTHON.md) 和码流工具共用同一解码器。
 
 ```sh
-ooa_streams decode ac4-asf track.ac4 output.f32le
-ooa_streams decode ac4-asf movie.mp4 output.f32le --coded-stream 1 --timeline movie
+ooa streams decode ac4-asf track.ac4 output.f32le
+ooa streams decode ac4-asf movie.mp4 output.f32le --coded-stream 1 --timeline movie
 ```
 
 输出文件须为新路径，内容是无文件头的小端 float32。每帧按下表顺序逐采样交错。JSON 汇总给出 `profile`、`sample_rate`、`frame_rate_index`、`channels` 及声道身份。`frames` 按每声道的采样点数计，`access_units` 按参与输出的源访问单元数计。按[电影时间轴](ac4-mp4.md#按电影时间轴导出)导出时，重复引用只计一次。

@@ -12,7 +12,7 @@
 #include <string_view>
 
 namespace {
-constexpr auto usage = "ooa_truehd_decode [--presentation 0|1|2|3] [--start-sample N] [--frames N] input output.s24le\n"
+constexpr auto usage = "ooa truehd decode [--presentation 0|1|2|3] [--start-sample N] [--frames N] input output.s24le\n"
 #ifdef OOA_TRUEHD_CONTAINERS
     "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
 #endif
@@ -120,7 +120,7 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
 }
 } // namespace
 
-int main(int argc, char** argv) {
+int ooa_truehd_decode_main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << usage;
         return 0;

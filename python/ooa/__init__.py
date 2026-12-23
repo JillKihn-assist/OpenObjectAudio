@@ -465,6 +465,11 @@ class Library:
         prefix = Path(prefix)
         patterns = {"darwin": ["lib/libooa.dylib"], "win32": ["bin/ooa.dll", "bin/libooa.dll"]}.get(
             sys.platform, ["lib/libooa.so", "lib64/libooa.so"])
+        if sys.platform.startswith("linux"):
+            import sysconfig
+            multiarch = sysconfig.get_config_var("MULTIARCH")
+            if multiarch:
+                patterns.extend([f"lib/{multiarch}/libooa.so", f"lib/{multiarch}/libooa.so.0"])
         for pattern in patterns:
             if (prefix / pattern).is_file():
                 return cls(prefix / pattern)

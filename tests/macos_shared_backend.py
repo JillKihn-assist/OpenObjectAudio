@@ -37,12 +37,12 @@ def exercise(sdk, replacement):
                             "-o", io_host, "-L", sdk / "lib", "-looa", "-looa_io",
                             "-Wl,-rpath,@executable_path/../lib"], check=True)
             shutil.copy(sdk / "lib/libooa_io.0.dylib", lib)
-        cli, streams = tools / "ooa", tools / "ooa_streams"
-        for tool in (cli, streams):
-            if (sdk / "bin" / tool.name).is_file():
-                shutil.copy(sdk / "bin" / tool.name, tools)
-        if streams.exists():
-            shutil.copy(sdk / "lib/libooa_transport_host.1.dylib", lib)
+        cli = tools / "ooa"
+        if (sdk / "bin/ooa").is_file():
+            shutil.copy(sdk / "bin/ooa", tools)
+        transport = sdk / "lib/libooa_transport_host.1.dylib"
+        if cli.exists() and transport.is_file():
+            shutil.copy(transport, lib)
             (dest / "bed.mhas").write_bytes(mhas(config(19), *frames(19)))
 
         def run(*args):
@@ -67,9 +67,9 @@ def exercise(sdk, replacement):
                 run(io_host, room)
             if cli.exists():
                 run(cli, "render", room, "--target", "5.1", "-o", dest / "room.wav", "--overwrite")
-            if streams.exists():
+            if cli.exists() and transport.is_file():
                 out = dest / "bed.f32le"
-                run(streams, "decode", "mpegh-fd", dest / "bed.mhas", out)
+                run(cli, "streams", "decode", "mpegh-fd", dest / "bed.mhas", out)
                 compare(19, out.read_bytes(), reference(19))
                 out.unlink()
 

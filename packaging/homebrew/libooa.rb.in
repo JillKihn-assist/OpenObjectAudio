@@ -1,0 +1,38 @@
+class Libooa < Formula
+  desc "Object audio core library and elementary stream tools"
+  homepage "https://github.com/SamKuler/OpenObjectAudio"
+  url $url
+  version "$version"
+  sha256 "$sha256"
+  license "Apache-2.0"
+
+  depends_on "cmake" => [:build, :test]
+  depends_on :macos
+
+  # Keep the installed SDK's @rpath IDs and library digest intact.
+  preserve_rpath
+
+  def install
+    system "cmake", "-S", ".", "-B", "build", *std_cmake_args
+    system "cmake", "--build", "build"
+    system "cmake", "--install", "build"
+    system "cmake", "--install", "build", "--component", "transport"
+    system "cmake", "--install", "build", "--component", "stream-tools"
+  end
+
+  test do
+    system "cmake", "-S", share/"OpenObjectAudio/examples", "-B", ".", "-DCMAKE_PREFIX_PATH=#{prefix}"
+    system "cmake", "--build", ".", "--target", "ooa_c_capabilities"
+    caps = JSON.parse(shell_output("./ooa_c_capabilities"))
+    assert_equal version.to_s, caps["library_version"]
+    assert_equal caps["features"], JSON.parse(shell_output("#{bin}/ooa capabilities"))["features"]
+    assert_equal %w[dts_uhd_objects dts_uhd_sync truehd_decode], caps["features"].select { |_, v| v }.keys.sort
+
+    # One six-block E-AC-3 header and opaque payload for the carrier packer.
+    (testpath/"sample.ec3").binwrite(["0b77001f3f80"].pack("H*").ljust(64, "\0"))
+    system bin/"ooa", "pack", "eac3", "sample.ec3", "capture.iec"
+    input = JSON.parse(shell_output("#{bin}/ooa hdmi --inspect capture.iec")).fetch("input")
+    assert_equal 6, input["source_channels"]
+    assert_equal 48000, input["source_rate_hz"]
+  end
+end

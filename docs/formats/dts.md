@@ -1,6 +1,6 @@
 # DTS 裸流、兼容声道和 DTS-HD 对象
 
-`ooa_streams` 在工作线程按访问单元（AU）处理裸流。文件工具可选取容器中的编码轨，随机定位与预卷由输入端负责。构建树提供 C++20 接口和文件工具，宿主可用 [C ABI 1.8](../HOST_API.md#dts-的-c-接口)读取具名声道场景。已有压缩流的传输见[独立封装接口](../TRANSPORT_API.md)。
+`ooa streams` 在工作线程按访问单元（AU）处理裸流。文件工具可选取容器中的编码轨，随机定位与预卷由输入端负责。构建树提供 C++20 接口和文件工具，宿主可用 [C ABI 1.8](../HOST_API.md#dts-的-c-接口)读取具名声道场景。已有压缩流的传输见[独立封装接口](../TRANSPORT_API.md)。
 
 ## 使用
 
@@ -9,11 +9,11 @@
 ```sh
 python3 tools/build_ffmpeg_backend.py --archive /path/to/ffmpeg-9.0.2.tar.xz --output /tmp/ooa-ffmpeg
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOOA_FFMPEG_PREFIX=/tmp/ooa-ffmpeg
-cmake --build build --target ooa_streams --parallel
-build/ooa_streams inspect dts input.dts
-build/ooa_streams decode dts input.dts output.f32le
-build/ooa_streams decode dts-bed input.dts bed.f32le
-build/ooa_streams pack dts-hd input.dts output.iec
+cmake --build build --target ooa_cli --parallel
+build/ooa streams inspect dts input.dts
+build/ooa streams decode dts input.dts output.f32le
+build/ooa streams decode dts-bed input.dts bed.f32le
+build/ooa pack dts-hd input.dts output.iec
 ```
 
 工具与运行库可通过单独的安装组件一起迁移。先完成默认构建，再运行 `cmake --install build --config Release --component stream-tools --prefix /path/to/tools`。头文件及 CMake 导入目标通过 [transport 组件](../TRANSPORT_API.md#安装与链接)安装。两个组件均独立于默认 SDK 安装。
@@ -35,7 +35,7 @@ build/ooa_streams pack dts-hd input.dts output.iec
 ooa programmes collection.dtshd
 ooa inspect collection.dtshd --presentation 1
 ooa render collection.dtshd --presentation 1 --target 5.1 -o second.wav
-ooa_streams pack dts-compatible collection.dtshd second.iec --presentation 1
+ooa pack dts-compatible collection.dtshd second.iec --presentation 1
 ```
 
 单节目文件可省略节目编号。`inspect` 和 `render` 自动选择原生解码器，显式指定的解码器优先。Express 优先使用完整声床，只有内嵌立体声可解时采用该声道对。双单声道需按目录选择 A 或 B。以下示例使用带 Core 的单节目 MA 文件。`--ranges` 每行以输出采样点为单位指定起点和长度。
@@ -51,7 +51,7 @@ ooa render album.dtshd --dts-native-core --target 5.1 --ranges ranges.txt -o cor
 - `data_offset` 是音频块首个编码字节在文件中的位置。`source_byte` 和诊断偏移从文件起点计数。`inspect` 的 `start_sample` 包含编码延迟。`tracks` 的对象节目声道数按兼容声床报告，点对象及展开信号在逐帧视图中另列。
 - [表 E.11](https://www.atsc.org/wp-content/uploads/2021/04/A103-2014.pdf#page=148) 的 `encoder_delay` 与 `original_samples` 使用节目最高采样率 `container_sample_rate`。播放按半开区间取样，两个端点分别向上取整到所选 PCM 时钟。96 kHz 的 `[537, 1538)` 对应 48 kHz 兼容床的 `[269, 769)`。`--ranges` 从裁剪后的第一个样本起算。
 - 延迟覆盖初始 XLL 等待段时，读取器先预卷。若解码需要跳过有效音频，`tracks` 会列出 `--dts-start-at-xll`。节目完全落在必需的预卷段内时，该呈现没有可导出的样本。
-- `ooa_streams inspect dts`、`decode` 和 [`pack`](../TRANSPORT_API.md#dtshd-文件载波对照)使用完整编码顺序，包括预热和尾部 AU。C 读取器、Python 读取器和传输 API 继续接收宿主分离出的编码数据。
+- `ooa streams inspect dts`、`decode` 和 [`pack`](../TRANSPORT_API.md#dtshd-文件载波对照)使用完整编码顺序，包括预热和尾部 AU。C 读取器、Python 读取器和传输 API 继续接收宿主分离出的编码数据。
 
 [文件测试](../../tests/dts_hd_file.py)覆盖变长帧、后置节目头、部分 AU 裁剪、跨包 XLL、异频评论轨、Express 和对象场景。[节目选择](../../tests/dts_hd_programmes.py)与[时钟边界](../../tests/dts_hd_programme_edges.py)另验资产换序、共用音源的独立裁剪、混音和兼容 Core。外部样本与声道对照见[直接读取验证](dts-independent.md#dtshd-文件直接读取)。
 
@@ -62,13 +62,13 @@ ooa render album.dtshd --dts-native-core --target 5.1 --ranges ranges.txt -o cor
 ```sh
 ooa tracks film.mkv
 ooa inspect film.mkv --stream 1 --dts-native-core --presentation 1
-ooa_streams decode dts-core film.mkv core.f32le --coded-stream 1 --presentation 1
+ooa streams decode dts-core film.mkv core.f32le --coded-stream 1 --presentation 1
 ```
 
 按 [ETSI TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)，节目掩码的置位位置给出逻辑资产 ID。原生读取器接受 ExSS 0 中启用一个独立资产的节目，编号范围为 0 至 7。Core、HRA、带 Core 的 MA、固定高度、HD 对象、独立 XLL 与 Express 沿用各自的解码条件。启用多个资产时，用[多资产混音](#exss-0-多资产混音)读取完整节目。宿主接口见 [C](../HOST_API.md#exss-0-节目选择) 与 [Python](../PYTHON.md#exss-0-节目选择)。
 
 - 资产描述符可以逐 AU 换序。读取器按 ID 跟踪同一资产，保持滤波、预卷与跨包缓冲。连续读取期间遇到 ID 变化就停止。
-- 目录 CRC、资产边界和组件长度对整包有效。选择后校验相应资产的组件头和导航后的混音字段。XLL 头损坏或 Rev2 系数截断只影响使用该资产的节目。`ooa_streams inspect dts` 检查整个 AU。
+- 目录 CRC、资产边界和组件长度对整包有效。选择后校验相应资产的组件头和导航后的混音字段。XLL 头损坏或 Rev2 系数截断只影响使用该资产的节目。`ooa streams inspect dts` 检查整个 AU。
 - MKV 和 MP4 按所选输出的采样率处理时间区间。普通与分片 MP4 的多资产轨使用 `dtsh`，按[附录 E](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=284)核对 `ddts` 的多资产标志和首个物理资产的构造、频率及帧时长。
 
 [合成测试](../../tests/dts_exss_presentations.py)将 48、96、192 kHz 的五个节目复用到同一轨道，逐个与独立码流对照 PCM、声道顺序和区间输出。商业发行流互通仍待验证。
@@ -92,7 +92,7 @@ ABI 1.48 的原生读取器按最高编号子流的节目目录选择音频。�
 - 单层 ExSS 0 的连续检查、节目选择和 [Type IV 封装](../TRANSPORT_API.md#dts-hd-type-iv)按同一规则恢复目录。外部主音频的附加资产编号大于零，须先声明混音布局。当上层退出，OOA 要求接管节目选择的那一层重新声明目录。
 - 无状态的单 AU 检查仍要求多子流的各层携带静态目录。对单层的普通资产 0，封装器可直接从前置 Core 取得周期。
 
-`ooa_streams inspect dts` 对使用了继承值的 AU 输出 `"exss_inherited_static":true`，C++ 的 `DtsHdFrame::inherited_static` 含义相同。原生解码、`pack dts-compatible`、IEC 61937 的 `create_dts_compatible` 和 C 读取器都按上述规则读取。
+`ooa streams inspect dts` 对使用了继承值的 AU 输出 `"exss_inherited_static":true`，C++ 的 `DtsHdFrame::inherited_static` 含义相同。原生解码、`pack dts-compatible`、IEC 61937 的 `create_dts_compatible` 和 C 读取器都按上述规则读取。
 
 [继承对照](../../tests/dts_exss_inheritance.py)把上层目录写成每个 AU 完整声明和合法省略两种形式，用原生 XLL 比较 PCM、节目掩码和源偏移，并覆盖首次缺失、分层更新、预卷、跳转、快照、reset、多资产布局和资产 ID 不符。[兼容 Core 提取](../../tests/transport_cli.py)和[跨子流混音](../../tests/dts_exss_chain.py)也对照两种形式。商业发行流互通仍待验证。
 
@@ -103,10 +103,10 @@ ABI 1.48 的原生读取器按最高编号子流的节目目录选择音频。�
 ```sh
 ooa inspect film.mkv --stream 1 --dts-native-mix --presentation 0
 ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --adapt-bed --target 2.0 -o mix.wav
-ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0
+ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0
 ```
 
-`ooa render` 应用容器编辑和目标布局。`ooa_streams` 保留编码顺序，写出主声道床布局的交织 float32。压缩传输通过[独立的兼容 Core 声明](../TRANSPORT_API.md#提取兼容-core)选择原始载荷。
+`ooa render` 应用容器编辑和目标布局。`ooa streams` 保留编码顺序，写出主声道床布局的交织 float32。压缩传输通过[独立的兼容 Core 声明](../TRANSPORT_API.md#提取兼容-core)选择原始载荷。
 
 ### 路由与增益
 
@@ -121,7 +121,7 @@ ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0
 每次将新资产加入已有混音时，读取器先应用动态范围压缩（DRC），再应用声道缩放和矩阵。默认请求 100%，设置 0 可单独关闭压缩。例如，以 35% 的强度收听节目 0，可使用以下命令。
 
 ```sh
-ooa_streams decode dts-mix input.dts mix.f32le --presentation 0 --mix-drc 35
+ooa streams decode dts-mix input.dts mix.f32le --presentation 0 --mix-drc 35
 ooa inspect film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-mix-drc 35
 ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-mix-drc 35 --adapt-bed --target 2.0 -o mix.wav
 ```
@@ -141,7 +141,7 @@ ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-mix-drc 3
 - 优先读取 ExSS Rev2，其次为 ExSS 帧系数。跨 ExSS 混音按资产读取 Rev2，即使主资产所在层省略混音布局，后续层也会应用该资产的压缩系数。使用 Core 解码的资产可在两者都缺省时读取 Core Rev2AUX 或子帧 RANGE。Rev2 版本 1 每 256 个参考时钟刻度提供一个系数，按输出采样率映射到 PCM。缺省系数和高于版本 1 的 Rev2 采用单位增益。主轨仅解码 Core 时，次解码器音频另按有效的 ES 下混系数缩放。
 - 低编号资产的曲线相同时，在已有混音上逐级施加增益。曲线不同时，OOA 在各路合并前计算后续各级的压缩量，每级先取自身上限，同一系数的增益按 dB 相加。自定义共用增益仍在指定级生效。这是 OOA 的逐资产计算规则，[合成信号](../../tests/dts_exss_mix.py)按独立公式核对，厂商舍入规则待验证。
 
-`ooa inspect` 和宿主接口按交付帧报告 [`exss_drc`](../HOST_API.md#exss-0-多资产混音)。`ooa_streams decode` 在输出摘要中合并全部交付 AU 的系数来源掩码，预卷仅更新解码历史。
+`ooa inspect` 和宿主接口按交付帧报告 [`exss_drc`](../HOST_API.md#exss-0-多资产混音)。`ooa streams decode` 在输出摘要中合并全部交付 AU 的系数来源掩码，预卷仅更新解码历史。
 
 ### 混音中的 XLL 延迟
 
@@ -159,12 +159,12 @@ ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-mix-drc 3
 
 ```sh
 ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-start-at-xll --target 2.0 --adapt-bed -o mix.wav
-ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 --preroll 2
+ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 --preroll 2
 ```
 
 兼容声道与完整资产的时钟或布局不同时，起播需要预卷。例如 48 kHz Core 配 192 kHz 主床，或 5.1 Core 配 7.1 主床。容器剪辑已完整裁去等待段时，文件工具自动预卷。其他情况下，`ooa tracks` 在该节目下给出 `dts_start_option`。按完整床建立预卷矩阵或安排独立 XLL 静音，需要 ExSS 声明完整的扬声器组。中途切流仍需保持可交付的时钟与布局。
 
-`ooa inspect` 按交付帧列出 [`exss_xll` 的四个掩码](../HOST_API.md#exss-0-多资产混音)。`ooa_streams decode` 输出各掩码在正式交付期间的按位或。`fallback_units` 统计至少一条资产使用兼容信号的 AU，`xll_muted_units` 与 `xll_fade_in_units` 只统计整组静音与整组淡入。任一活动 XLL 资产从未交付完整帧时，结束读取报告截断。
+`ooa inspect` 按交付帧列出 [`exss_xll` 的四个掩码](../HOST_API.md#exss-0-多资产混音)。`ooa streams decode` 输出各掩码在正式交付期间的按位或。`fallback_units` 统计至少一条资产使用兼容信号的 AU，`xll_muted_units` 与 `xll_fade_in_units` 只统计整组静音与整组淡入。任一活动 XLL 资产从未交付完整帧时，结束读取报告截断。
 
 ### 异频资产
 
@@ -178,7 +178,7 @@ ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 
 11.025 kHz 由前置 Core 头声明。它可作为 44.1 kHz 族的隐式主资产，其他四档转到 11.025 kHz。ExSS 资产描述符缺少该频率的编码。各编码器与解码器的帧长、声道及残差约束仍然适用。例如 8 kHz Core 的 256 个样本和 128 kHz MA 的 4,096 个样本均占 1,024 个 32 kHz 时钟周期。
 
-[C 接口](../HOST_API.md#exss-0-多资产混音)和 [Python](../PYTHON.md#exss-异频混音) 需显式启用转换。`ooa_streams decode dts-mix` 及 `ooa inspect`、`ooa render` 的 `--dts-native-mix` 自动启用。`exss_mix_lookahead_samples` 按**输出**样本报告各路最大前瞻。设两路采样率之比为 R（高除以低），降采样前瞻为 L，升采样为 R × L。例如同时将 44.1 和 88.2 kHz 转到 176.4 kHz，前瞻分别为 288 和 144，报告 288。
+[C 接口](../HOST_API.md#exss-0-多资产混音)和 [Python](../PYTHON.md#exss-异频混音) 需显式启用转换。`ooa streams decode dts-mix` 及 `ooa inspect`、`ooa render` 的 `--dts-native-mix` 自动启用。`exss_mix_lookahead_samples` 按**输出**样本报告各路最大前瞻。设两路采样率之比为 R（高除以低），降采样前瞻为 L，升采样为 R × L。例如同时将 44.1 和 88.2 kHz 转到 176.4 kHz，前瞻分别为 288 和 144，报告 288。
 
 [转换器](../../src/dts/mix_resampler.cpp)在高采样率端使用 2RL + 1 个抽头的对称 Kaiser 窗 sinc 滤波器。阻带从低采样率端的奈奎斯特频率开始，截止频率位于通带上限与阻带起点的中点。升采样的 R 个相位各自归一为单位直流增益，低采样率端第 k 个样本与高采样率端第 Rk 个样本对齐。每路直接转换一次，混音器补偿滤波前瞻，保持音频起点和总时长。
 
@@ -186,7 +186,7 @@ ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 - 异频混音保留一组音频，收齐下一组时交付。普通节目每组一个 AU，[分片 Core](#内嵌-core-分片) 在各路共同边界分组。结尾按静音延拓滤波窗口，排出最后一组。
 - 预卷 AU 同样送入转换器以建立滤波历史，初始等待期间的 XLL 预卷按完整 AU 的时长推进滤波器。显式静音的资产在重采样后保持静音，避免下一帧的声音进入静音末尾。
 
-同频节目在本组收齐后立即输出，前瞻为 0。`ooa_streams` 仅在发生转换时给出 `"exss_resampled":true` 和前瞻样本数。`ooa tracks` 在节目中、`ooa inspect` 在帧中、`ooa render` 在输入信息中报告前瞻。
+同频节目在本组收齐后立即输出，前瞻为 0。`ooa streams` 仅在发生转换时给出 `"exss_resampled":true` 和前瞻样本数。`ooa tracks` 在节目中、`ooa inspect` 在帧中、`ooa render` 在输入信息中报告前瞻。
 
 [验证记录](../VALIDATION.md#exss-异频混音)列出滤波器频响、逐声道 PCM、预卷、快照和容器回读结果。滤波器参数属于 OOA 的混音规则。
 
@@ -198,19 +198,19 @@ ooa_streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 
 ## 原生 DTS Express
 
-`ooa_streams decode dts-express` 解码独立 ExSS 0 中的一个 LBR v8 资产，交付 `backend_profile=native_express` 的交织 float32 PCM。使用[标准表生成器](../../third_party/etsi/README.md#dts-express-解码表)或 SDK 的 `--with-dts-core` 选项。构建和解码均可省略 FFmpeg 与 Core VQ 测量文件。[C 接口](../HOST_API.md#原生-dts-express)选择 `OOA_DTS_NATIVE_EXPRESS_V1`，Python 选择 `native_express_v1`。
+`ooa streams decode dts-express` 解码独立 ExSS 0 中的一个 LBR v8 资产，交付 `backend_profile=native_express` 的交织 float32 PCM。使用[标准表生成器](../../third_party/etsi/README.md#dts-express-解码表)或 SDK 的 `--with-dts-core` 选项。构建和解码均可省略 FFmpeg 与 Core VQ 测量文件。[C 接口](../HOST_API.md#原生-dts-express)选择 `OOA_DTS_NATIVE_EXPRESS_V1`，Python 选择 `native_express_v1`。
 
 ### Express 内嵌立体声
 
 带 `LBR_FLAG_STEREO_DOWNMIX` 的资产在前两个编码声道存放独立混音。按 [ETSI TS 102 114 §9.6.6.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=188) 选择这对声道可直接取得 FL 和 FR。解码器按完整编码声道数读取共享音调与量化参数，只合成混音声道的音调、残差和滤波历史。两种呈现均核对帧边界、校验和与 ECS 选择信息。独立混音可在原声道床的环绕残差层缺失时使用。
 
 ```sh
-ooa_streams decode dts-express-stereo input.dts stereo.f32le
+ooa streams decode dts-express-stereo input.dts stereo.f32le
 ooa tracks film.mkv
 ooa render film.mkv --stream 1 --dts-native-express-stereo --presentation 0 --target 2.0 --output stereo.wav
 ```
 
-`ooa_streams` 报告 `backend_profile=native_express_stereo`。完整 CLI 的 `tracks` 在试解成功的轨道或节目上列出 `dts_embedded_stereo_option`。多节目按索引选择，每个节目限一个独立资产。普通双声道流用 `dts-express`，显式请求缺失的内嵌混音会返回 `unsupported_dts_lbr_missing_stereo_downmix`。多声道下混系数模式仍待验证。
+`ooa streams` 报告 `backend_profile=native_express_stereo`。完整 CLI 的 `tracks` 在试解成功的轨道或节目上列出 `dts_embedded_stereo_option`。多节目按索引选择，每个节目限一个独立资产。普通双声道流用 `dts-express`，显式请求缺失的内嵌混音会返回 `unsupported_dts_lbr_missing_stereo_downmix`。多声道下混系数模式仍待验证。
 
 [合成码流](../../tests/dts_express.py)给混音和原声道床分配不同频率，再与独立编码的立体声逐样本比较。八帧混音音调与 FFmpeg 9.1 独立进程的左右声道对照得到 42.82 至 43.36 dB 信噪比。[容器测试](../../tests/dts_express_container.py)覆盖 MKV 内的资产换序、普通及分片 MP4 的编辑与跳转。商业发行流待验证。
 
@@ -239,15 +239,15 @@ python3 -B tests/dts_lbr_reference_extra.py build-core/ooa_streams --ffmpeg ffmp
 
 ### Express 节目选择
 
-`ooa_streams inspect dts` 在带静态字段的 AU 上列出 `presentations`。每个节目的 `asset_mask` 按资产 ID 编号，位 0 对应 `assets[].index=0`。例如掩码 2 选择 ID 1，即使它存放在第一项。节目和资产的语义见 [TS 102 114 第 7.5.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)。
+`ooa streams inspect dts` 在带静态字段的 AU 上列出 `presentations`。每个节目的 `asset_mask` 按资产 ID 编号，位 0 对应 `assets[].index=0`。例如掩码 2 选择 ID 1，即使它存放在第一项。节目和资产的语义见 [TS 102 114 第 7.5.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)。
 
 ```sh
-ooa_streams inspect dts programme.dts
-ooa_streams decode dts-express programme.dts music.f32le --presentation 0
-ooa_streams decode dts-express film.mkv commentary.f32le --coded-stream 1 --presentation 1
+ooa streams inspect dts programme.dts
+ooa streams decode dts-express programme.dts music.f32le --presentation 0
+ooa streams decode dts-express film.mkv commentary.f32le --coded-stream 1 --presentation 1
 ```
 
-`--coded-stream` 选择容器轨道，`--presentation` 选择该轨道的 ExSS 0 节目，两个编号都从 0 起算。多节目或多资产时需指定节目。每个所选节目必须只启用一个独立 LBR 资产。解码按逻辑 ID 延续预测和滤波状态，支持资产表换序。选中资产 ID 改变或其帧校验失败时停止导出。`ooa_streams` 保留编码顺序和编辑区间外的音频。
+`--coded-stream` 选择容器轨道，`--presentation` 选择该轨道的 ExSS 0 节目，两个编号都从 0 起算。多节目或多资产时需指定节目。每个所选节目必须只启用一个独立 LBR 资产。解码按逻辑 ID 延续预测和滤波状态，支持资产表换序。选中资产 ID 改变或其帧校验失败时停止导出。`ooa streams` 保留编码顺序和编辑区间外的音频。
 
 [ABI 1.24](../HOST_API.md#原生-dts-express) 和 [Python](../PYTHON.md#dts-express-节目选择) 支持在创建读取器时选择节目。完整 CLI 可先用 `tracks` 查看容器内的 `dts_presentations`，再组合 `--stream` 与 `--presentation`。例如第 2 条流中节目 0 为 5.1、节目 1 为立体声时，可分别导出两个节目。
 
@@ -311,19 +311,19 @@ ooa render film.mkv --stream 1 --dts-native-express --presentation 1 --target 2.
 python3 -B tools/extract_dts_tables.py /path/to/ts_102114v010601p.pdf /tmp/ooa-dts-tables
 cmake -S . -B build-core -DCMAKE_BUILD_TYPE=Release -DOOA_DTS_CORE_TABLES_DIR=/tmp/ooa-dts-tables
 cmake --build build-core --parallel
-build-core/ooa_streams decode dts-core audio.dts core.f32le
-build-core/ooa_streams decode dts-xll-core audio.dtshd bed.f32le --preroll 1
+build-core/ooa streams decode dts-core audio.dts core.f32le
+build-core/ooa streams decode dts-xll-core audio.dtshd bed.f32le --preroll 1
 ```
 
 | C 接口呈现 | 命令行 | 交付内容 |
 | --- | --- | --- |
-| `OOA_DTS_NATIVE_CORE_V1` | `ooa_streams decode dts-core` | Core 本身的具名声道，摘要为 `native_core` |
-| `OOA_DTS_NATIVE_MONO_A_V1`、`OOA_DTS_NATIVE_MONO_B_V1` | `ooa_streams decode dts-mono-a` 或 `dts-mono-b` | ABI 1.41，选择 A 或 B，摘要分别为 `native_mono_a` 与 `native_mono_b` |
-| `OOA_DTS_NATIVE_ES_V1` | `ooa_streams decode dts-es` | ABI 1.19，解出独立后中置，摘要为 `native_es` |
-| `OOA_DTS_NATIVE_96_24_V1` | `ooa_streams decode dts-96-24` | ABI 1.19，使用 D.9 与 VQ 表，摘要为 `native_96_24` |
-| `OOA_DTS_NATIVE_HRA_V1` | `ooa_streams decode dts-hra` | ABI 1.20，使用含 D.2.2 的标准表和 VQ 表，摘要为 `native_hra` |
-| `OOA_DTS_NATIVE_XLL_CORE_V1` | `ooa_streams decode dts-xll-core` 或 `ooa render --dts-native-xll-core` | 完整 XLL 主床，摘要为 `native_xll_core` |
-| `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | `ooa_streams decode dts-fixed-heights` 或 `ooa render --dts-native-fixed-heights` | [固定 7.1.4](#固定-714-的数值规则)，摘要为 `native_fixed_heights`。缺少四路高度扩展时返回错误 |
+| `OOA_DTS_NATIVE_CORE_V1` | `ooa streams decode dts-core` | Core 本身的具名声道，摘要为 `native_core` |
+| `OOA_DTS_NATIVE_MONO_A_V1`、`OOA_DTS_NATIVE_MONO_B_V1` | `ooa streams decode dts-mono-a` 或 `dts-mono-b` | ABI 1.41，选择 A 或 B，摘要分别为 `native_mono_a` 与 `native_mono_b` |
+| `OOA_DTS_NATIVE_ES_V1` | `ooa streams decode dts-es` | ABI 1.19，解出独立后中置，摘要为 `native_es` |
+| `OOA_DTS_NATIVE_96_24_V1` | `ooa streams decode dts-96-24` | ABI 1.19，使用 D.9 与 VQ 表，摘要为 `native_96_24` |
+| `OOA_DTS_NATIVE_HRA_V1` | `ooa streams decode dts-hra` | ABI 1.20，使用含 D.2.2 的标准表和 VQ 表，摘要为 `native_hra` |
+| `OOA_DTS_NATIVE_XLL_CORE_V1` | `ooa streams decode dts-xll-core` 或 `ooa render --dts-native-xll-core` | 完整 XLL 主床，摘要为 `native_xll_core` |
+| `OOA_DTS_NATIVE_FIXED_HEIGHTS_V1` | `ooa streams decode dts-fixed-heights` 或 `ooa render --dts-native-fixed-heights` | [固定 7.1.4](#固定-714-的数值规则)，摘要为 `native_fixed_heights`。缺少四路高度扩展时返回错误 |
 | `OOA_DTS_NATIVE_HD_OBJECTS_V1` | 完整 CLI 的 `ooa inspect` 或 `ooa render` 加 `--dts-native-objects` | [HD Objects v1](#dts-hd-objects-v1) 及扩展源。沿用逐点逆折叠和位置估算规则 |
 
 Core、双单声道、XLL 主床、XXCH 和多资产混音支持[内嵌 Core 分片](#内嵌-core-分片)。ABI 1.48 起，固定高度和 HD 对象也可使用分片的 Core 参考。无 Core 的独立 XLL 主床使用[独立入口](#原生-xll-主声道床)。各呈现的能力查询见[宿主接口](../HOST_API.md#dts-的-c-接口)。
@@ -367,11 +367,11 @@ X = R + clip24(floor(C′ / 2^(24 − P + L) + 0.5)) × 2^L
 [TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 将 AMODE 1 定义为两个单声道节目 A 和 B。读取器先还原两个节目的联合编码子带，再对选定节目进行合成并绑定到中置。LFE 保持独立输出。普通 Core 和 A/B 选择各有独立入口。
 
 ```sh
-ooa_streams inspect dts dialogue.dts
-ooa_streams decode dts-mono-b dialogue.dts second.f32le
+ooa streams inspect dts dialogue.dts
+ooa streams decode dts-mono-b dialogue.dts second.f32le
 ```
 
-[第 5.4.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的编码窗口为 `32 × (NBLKS + 1)`。终止帧允许 6 至 128 个块，SHORT 取 0 至 30，在窗口末尾追加 `SHORT + 1` 个零样本对齐画面。内嵌 X96 的输出时钟和对齐长度均翻倍。`ooa_streams inspect dts` 用 Core 时钟报告窗口 `core_samples`、对齐长度 `core_padding_samples` 与两者之和 `core_output_samples`。[C 接口](../HOST_API.md#dts-core-节目和对齐)与 Python 则按输出时钟报告。
+[第 5.4.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的编码窗口为 `32 × (NBLKS + 1)`。终止帧允许 6 至 128 个块，SHORT 取 0 至 30，在窗口末尾追加 `SHORT + 1` 个零样本对齐画面。内嵌 X96 的输出时钟和对齐长度均翻倍。`ooa streams inspect dts` 用 Core 时钟报告窗口 `core_samples`、对齐长度 `core_padding_samples` 与两者之和 `core_output_samples`。[C 接口](../HOST_API.md#dts-core-节目和对齐)与 Python 则按输出时钟报告。
 
 [第 5.5、5.6 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=38)的最后一个子组按八块读取编码数据，PSC 标明其中的有效块数。OOA 要求 PSC 与窗口余数一致，核对 DSYNC，只让有效块推进预测和滤波历史。连续两个终止帧分别对齐。当前覆盖独立 Core 和内嵌 XCh、X96、XXCH。带 ExSS 的终止帧、DCA 后端与 IEC 61937 定周期封装保持原范围。
 
@@ -379,7 +379,7 @@ ooa_streams decode dts-mono-b dialogue.dts second.f32le
 
 ### ExSS 内嵌 Core
 
-[ETSI TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 定义了三种将 Core 放在扩展子流中的构造。原生解码器按 ExSS 导航定位 Core 和后续组件。单节目、单资产且一帧 Core 完整落在一个 AU 时，`ooa_streams inspect dts` 报告 `core_in_exss=true` 和相对 AU 起点的 `core_offset`。此时 `core_bytes` 已计入 `exss_bytes`，读取下一帧用 `bytes`。
+[ETSI TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 定义了三种将 Core 放在扩展子流中的构造。原生解码器按 ExSS 导航定位 Core 和后续组件。单节目、单资产且一帧 Core 完整落在一个 AU 时，`ooa streams inspect dts` 报告 `core_in_exss=true` 和相对 AU 起点的 `core_offset`。此时 `core_bytes` 已计入 `exss_bytes`，读取下一帧用 `bytes`。
 
 | 构造 | 资产内容 | 原生呈现 |
 | --- | --- | --- |
@@ -395,7 +395,7 @@ MP4 和分片 MP4 使用 `dtsh`。表 E-3 将 `ddts.CoreLayout` 设为 31，`Cor
 
 #### 内嵌 Core 分片
 
-[ETSI TS 102 114 §7.5.3.4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=114)定义了相邻 Core 同步字之间的 ExSS 帧数。`ooa_streams inspect dts` 在每份资产下报告 `core_component_bytes` 和 `core_sync_distance`。带同步字 `0x02b09261` 的首片报告距离 1、2、4 或 8，续片报告 0。
+[ETSI TS 102 114 §7.5.3.4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=114)定义了相邻 Core 同步字之间的 ExSS 帧数。`ooa streams inspect dts` 在每份资产下报告 `core_component_bytes` 和 `core_sync_distance`。带同步字 `0x02b09261` 的首片报告距离 1、2、4 或 8，续片报告 0。
 
 ABI 1.46 的原生 Core 和双单声道读取器按逻辑资产 ID 选择同一组内的各片。首片可以仅含同步字。解码器逐片读取导航表指定的字节，按 Core 头的 `FSIZE + 1` 验证整帧长度，再核对整帧样本时长与各物理 AU 的时长之和。进入码流时应从带同步字的首片开始。遇到提前同步、组内资产或时钟冲突、末尾缺片时，读取器返回错误。
 
@@ -415,8 +415,8 @@ ABI 1.47 按 ExSS 时间切分已解码的 Core 子带。每段包含整数个 2
 例如，48 kHz 的 2,048 样本 Core 可以分成四个各占 512 刻度的 48 kHz ExSS AU。通过以下命令读取节目 0，预卷首个完整 Core 帧后输出其余 PCM。
 
 ```sh
-ooa_streams inspect dts input.dtshd
-ooa_streams decode dts-core input.dtshd output.f32le --presentation 0 --preroll 4
+ooa streams inspect dts input.dtshd
+ooa streams decode dts-core input.dtshd output.f32le --presentation 0 --preroll 4
 ```
 
 跨片时，摘要中的 `access_units` 统计正式读取的物理 AU，`core_frames` 统计输出帧，`exss_core_max_aus` 记录一帧最多使用的 AU 数。`ooa inspect` 的 `exss_core_aus` 按帧报告。MKV 和 MP4 的剪辑先按各片的容器时间计算，再从解码后的整帧中取样。详情见 [C 接口](../HOST_API.md#原生-dts-core-系列)、[Python](../PYTHON.md#exss-内嵌-core-的跨包读取)和[兼容 Core 传输](../TRANSPORT_API.md#提取兼容-core)。
@@ -481,7 +481,7 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 
 [ETSI TS 102 114 第 115–117 页](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=115)规定了 XLL 的峰值码率缓冲和起始解码延迟。一个 ExSS 包可以先补完上一帧，再携带完整的未来帧和下一帧的开头。[原生缓冲器](../../src/dts/xll_buffer.cpp)按帧长和声明的同步偏移分离这些数据。物理包与交付时钟分别处理。
 
-- `ooa_streams inspect dts` 报告资产的 `xll_stream_id` 和本包的 `xll_component_bytes`。有同步字时还报告 `xll_sync_offset`、`xll_delay_frames` 和 `xll_buffer_bytes`。同步偏移从本包 XLL 组件起点计。缓冲上限按声明值计算，最高 240 KiB。
+- `ooa streams inspect dts` 报告资产的 `xll_stream_id` 和本包的 `xll_component_bytes`。有同步字时还报告 `xll_sync_offset`、`xll_delay_frames` 和 `xll_buffer_bytes`。同步偏移从本包 XLL 组件起点计。缓冲上限按声明值计算，最高 240 KiB。
 - 首次同步时跳过前一帧的尾部，按声明的 AU 数等待。已同步时继续收取无同步字的片段，后续同步头的初始延迟仅供重新切入使用。依赖 Core 残差的 XLL 帧使用当前 AU 的 Core 参考信号。主床、固定高度与对象扩展共用同一重组帧。
 - `dts-xll-core` 和 `--dts-native-objects` 在同采样率的等待期间交付实际 Core 或 ES 声道。切换流 ID 时清除旧 XLL 和对象位置历史，保留连续的 Core 滤波状态，切换当帧输出兼容声道。跨包交付的时间与字节归属以当前 AU 为准。
 - 无 Core 的独立 XLL 在初始同步等待和流 ID 切换帧交付静音。等待时长按 ExSS 的参考时钟与每 AU 的刻度数换算，输出使用资产采样率和已声明的扬声器组。交付静音需要完整的 ExSS 声道位置。单纯起始延迟到期后按原增益交付第一帧。
@@ -493,7 +493,7 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 
 ## 原生 DTS-HD HRA
 
-选择 `ooa_streams decode dts-hra`、C 接口 `OOA_DTS_NATIVE_HRA_V1` 或 Python `native_hra_v1` 可从 44.1 或 48 kHz Core 恢复具名声道床。单独内嵌 XXCH 时，声道映射由 Core 和 XXCH 头给出。使用 ExSS 时限子流 0 的单个活动资产，首帧提供静态映射，后续 AU 可继承。组件掩码、采样率、帧长及扬声器组须与实际解码相符。切换组件、扬声器位置或 AU 时长时须重置读取器。
+选择 `ooa streams decode dts-hra`、C 接口 `OOA_DTS_NATIVE_HRA_V1` 或 Python `native_hra_v1` 可从 44.1 或 48 kHz Core 恢复具名声道床。单独内嵌 XXCH 时，声道映射由 Core 和 XXCH 头给出。使用 ExSS 时限子流 0 的单个活动资产，首帧提供静态映射，后续 AU 可继承。组件掩码、采样率、帧长及扬声器组须与实际解码相符。切换组件、扬声器位置或 AU 时长时须重置读取器。
 
 [ETSI TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 的六种 XXCH 组合对应以下解码路径。编号为 MP4 `ddts` 的 `StreamConstruction`，裸流直接按组件识别。
 
@@ -534,7 +534,7 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 | `--joint-coding local` | 按组内顺序取 Lsr | 拒绝自引用 |
 | `--joint-coding dca` | 取此前一组的末路全频声道 Rss | 取 Lsr |
 
-两个显式选项仅用于 `ooa_streams decode dts-hra`，摘要中的 `joint_coding` 记录所选约定。两种模式均由 OOA 解码。DCA 约定来自 FFmpeg 9.1 的输出对照。在该约定下，首个后环绕声道也可用编号 1 引用 Rss。上带拆组时，第二个单声道组的编号 1 引用前一个单声道组，按传输顺序确定实际扬声器。低带拆组时，第二组跨组引用仍待验证。
+两个显式选项仅用于 `ooa streams decode dts-hra`，摘要中的 `joint_coding` 记录所选约定。两种模式均由 OOA 解码。DCA 约定来自 FFmpeg 9.1 的输出对照。在该约定下，首个后环绕声道也可用编号 1 引用 Rss。上带拆组时，第二个单声道组的编号 1 引用前一个单声道组，按传输顺序确定实际扬声器。低带拆组时，第二组跨组引用仍待验证。
 
 **外部解码器核对。** [测试生成器](../../tests/dts_host_fixture.cpp)生成三条 96 kHz、7.1、各 3 AU 的码流。`xxch-join.dts` 的 Rsr 使用 `JOINX96=1`，`xxch-lsr.dts` 与 `xxch-rss.dts` 分别直接编码两条候选脉冲。用同一版本的解码器和相同设置分别导出同名 WAVE，保持原采样率和 7.1 声道顺序，关闭重映射、响度处理、重采样和抖动。
 
@@ -553,12 +553,12 @@ HRA 与 96/24 的 LFE 先恢复到 Core 采样率。带 X96 时再执行二倍�
 
 ## 原生 XLL 主声道床
 
-`ooa_streams decode dts-xll` 只解出 DTS-HD MA 主 XLL 的兼容混音。以下构建从本地裸流导出小端 float32 交织 PCM，使用 OOA 自身的解码器。
+`ooa streams decode dts-xll` 只解出 DTS-HD MA 主 XLL 的兼容混音。以下构建从本地裸流导出小端 float32 交织 PCM，使用 OOA 自身的解码器。
 
 ```sh
 cmake -S . -B build-native -DCMAKE_BUILD_TYPE=Release
-cmake --build build-native --target ooa_streams --parallel
-build-native/ooa_streams decode dts-xll input.dts bed.f32le
+cmake --build build-native --target ooa_cli --parallel
+build-native/ooa streams decode dts-xll input.dts bed.f32le
 ```
 
 输出摘要包含 `backend_profile=native_xll_bed`、帧数、采样率和扬声器顺序。`xll_muted_units` 和 `xll_fade_in_units` 分别统计正式输出中的等待或切换静音、换流淡入 AU。带文件 I/O 的构建还可使用 `--coded-stream N`。工具始终按编码顺序读取，`--preroll N` 用前 N 个 AU 建立静态映射并丢弃对应 PCM。
@@ -571,14 +571,14 @@ ooa tracks music.mkv
 ooa render music.mkv --stream 1 --dts-native-xll --target 7.1 --output bed.wav
 ```
 
-- **载体**支持 ExSS 0 的一个呈现、一个资产，按 AU 时钟从[跨包缓冲](#xll-跨包缓冲)取出完整 XLL v1 帧。码流工具 `ooa_streams decode dts-xll` 也可从随附 Core 的访问单元中提取独立编码的主声道。支持单频带与双频带。遇到依赖 Core 的残差或四频带时返回错误，清理本次输出。通用 `decode dts-bed` 保留 DCA 路径。
+- **载体**支持 ExSS 0 的一个呈现、一个资产，按 AU 时钟从[跨包缓冲](#xll-跨包缓冲)取出完整 XLL v1 帧。码流工具 `ooa streams decode dts-xll` 也可从随附 Core 的访问单元中提取独立编码的主声道。支持单频带与双频带。遇到依赖 Core 的残差或四频带时返回错误，清理本次输出。通用 `decode dts-bed` 保留 DCA 路径。
 - **声道**一至四个主集合排在前面，随后可有一至两个补充集合，合计至多八路。各集合使用一对一显式掩码、相同的采样率和频带数。[逐声道掩码](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82)按各组独立解释，再与 [ExSS 成组映射](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=108)核对。单组 7.1 的 `0x7a7` 先编码后环绕再编码侧环绕。双组 `0x627` 和 `0x180` 先编码侧环绕再编码后环绕。两者导出的后四路都按 Lss、Rss、Lsr、Rsr 排列。
 - **精度**支持 16 和 24 位存储。按各组有效位数归一化。[拆分码流](#xll-采样精度)覆盖 16、18、20、24 位有效精度、预测、声道重排及可变低位宽度。
 - **范围**[主床测试](../../tests/dts_xll_bed_tests.cpp)核对 48 kHz 的单声道、双声道、5.1 和两种 7.1 编码。双组还覆盖前六路 20 位、后两路 16 位的混合精度，各组按独立信号公式校验。使用 D4 载荷时只交付主床，额外的高度和对象由对象呈现接口处理。[独立 XLL 宿主](../../tests/dts_standalone_xll_host_tests.c)与[容器测试](../../tests/dts_standalone_xll_cli.py)核对初始静音、换流及恢复、帧时钟、错误归属和随机读取。
 
 ### XLL 替换声道集
 
-[TS 102 114 §8.6.2.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=151)允许同一个 XLL 资产携带多个版本。原生主床按每帧标记选择活动版本。全部物理集合都占用 NAVI 条目，只有选中集合参与声道绑定、残差恢复和 PCM 输出。选择发生在资产内部，节目资产 ID 保持不变。存在未激活版本时，`ooa_streams inspect dts` 的 `xll_channel_sets` 给出传输集合总数，`xll_inactive_sets` 的每个置位对应一个跳过的物理集合，从位 0 开始。
+[TS 102 114 §8.6.2.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=151)允许同一个 XLL 资产携带多个版本。原生主床按每帧标记选择活动版本。全部物理集合都占用 NAVI 条目，只有选中集合参与声道绑定、残差恢复和 PCM 输出。选择发生在资产内部，节目资产 ID 保持不变。存在未激活版本时，`ooa streams inspect dts` 的 `xll_channel_sets` 给出传输集合总数，`xll_inactive_sets` 的每个置位对应一个跳过的物理集合，从位 0 开始。
 
 支持最多 16 个传输集合和三个替换组。每组恰好一个活动版本，组内版本须使用相同的扬声器位置，所有集合共用采样率和频带数。替换路径限直接映射的声道床。选中后沿用原有主集合、补充集合和声道数上限。[数值测试](../../tests/dts_xll_bed_tests.cpp)检查版本选择和错误映射，[混音测试](../../tests/dts_mix_sets.py)覆盖切换、XLL 延迟、预卷和区间导出。
 
@@ -634,8 +634,8 @@ ooa render music.mkv --stream 1 --dts-native-xll --target 7.1 --output bed.wav
 跳转到使用 Core 残差的 XLL 帧时，先提供同一条流上连续的前置 AU。DCA 对多声道集的首个恢复帧可能只提供兼容床，解码器用它建立历史，随后从目标位置输出已还原的声道。预卷期间仍校验扩展和声道绑定。
 
 ```sh
-ooa_streams decode dts input.dts output.f32le --preroll 1
-ooa_streams decode dts movie.mkv track.f32le --coded-stream 1 --preroll 12
+ooa streams decode dts input.dts output.f32le --preroll 1
+ooa streams decode dts movie.mkv track.f32le --coded-stream 1 --preroll 12
 ```
 
 `--preroll N` 从输入起点按编码顺序解码 N 个完整 AU 并丢弃其 PCM。指定时报告另列 `preroll_units`，其余统计只计算输出的 AU。输入须在预卷后至少剩一个完整 AU。默认值 0 保留全部输出，遇到无法直接恢复高度的首帧返回错误。连续流的起点、预卷量和编辑时间由宿主选择。没有更早的输入时，`dts-bed` 可单独读取兼容声道。
@@ -647,9 +647,9 @@ ooa_streams decode dts movie.mkv track.f32le --coded-stream 1 --preroll 12
 用 `--with-file-io` 构建同一 FFmpeg 前缀，工具可在命令末尾接受 `--coded-stream N`。N 是 MKV、MP4 或 MOV 的从零开始的绝对流索引，计入视频和字幕。示例从第二条流提取 DTS 编码序列参与检查、解码或封装，磁盘无需中转裸流。
 
 ```sh
-build/ooa_streams inspect dts movie.mkv --coded-stream 1
-build/ooa_streams decode dts album.mp4 track.f32le --coded-stream 1
-build/ooa_streams pack dts-hd movie.mkv track.iec --coded-stream 1
+build/ooa streams inspect dts movie.mkv --coded-stream 1
+build/ooa streams decode dts album.mp4 track.f32le --coded-stream 1
+build/ooa pack dts-hd movie.mkv track.iec --coded-stream 1
 ```
 
 `--coded-stream` 按解封装顺序读取原始包，保留编码预卷和结束填充，忽略 MP4 编辑列表与 Matroska 裁剪。诊断偏移从选中流的首字节起算，时间以编码采样为准。该模式适用于码流检查和载荷对照。按播放时间导出时需要另行处理容器时间轴。工具从 AU 与解码结果确定扬声器布局，容器的声道数字可能只描述兼容床。
@@ -741,7 +741,7 @@ ABI 1.15 的 [扩展对象源](../HOST_API.md#dts-hd-扩展对象源)沿用 `OOA
 
 - 显式行按 Q15 计算，缺席行和空掩码贡献为零。位置估算使用[位置折叠模型](#位置折叠模型)。同帧两种方式并存时 `hd_fold=mixed`，全部显式或全部估算分别为 `explicit`、`position`。C 接口的 `hd_position_mask` 和 CLI、Python 的 `hd_position_ids` 标出估算项。
 - 连续 D4 序列按索引保留上一次的位置增益目标。中间的显式行只作用于当前 AU。该索引回到位置模式时，从保留的目标插值至新目标。退出 D4 或重置即清空对应历史。跳转时，前置输入需要覆盖每个估算项最近的一次位置更新。D1 的成对切换规则保持不变。
-- 检查工具 `ooa_streams inspect dts` 报告声明数、位置位集及每个点的 `fold_codes`、`target_gains` 或 `component_gains`。后端 `dts_profile` 可能沿用前一帧的标签，判断场景组成时应读取这些对象字段。
+- 检查工具 `ooa streams inspect dts` 报告声明数、位置位集及每个点的 `fold_codes`、`target_gains` 或 `component_gains`。后端 `dts_profile` 可能沿用前一帧的标签，判断场景组成时应读取这些对象字段。
 
 [三分量和五点测试](../../tests/dts_hd_sources_tests.cpp)覆盖前方分量的全部排列、带有效 CRC 的错误声明、D4 索引重排、按点切换折叠方式、残差预卷和重置。[载波测试](../../tests/streams_cli.py)从各自的 IEC 61937 突发帧逐字节还原了两组输入。另将这两条自写轨道复用到 MKV、MP4、MOV，`ooa_streams --coded-stream` 的两条轨道在三种容器中均与裸流的扩展检查、兼容床 PCM 和压缩突发帧一致。此项对照覆盖编码序列，按容器时间轴裁剪的对象渲染和硬件直通仍待验收。
 
@@ -753,7 +753,7 @@ ABI 1.15 的 [扩展对象源](../HOST_API.md#dts-hd-扩展对象源)沿用 `OOA
 
 - [单层 D0](https://github.com/harletty/harletty-bridge/blob/649fde121078ac78c054ff304a318c6b16e40bc9/docs/private-metadata-probe.md#the-object-only-variant-on-a-51-bed) 的参考掩码为 `0x00f`，主 XLL 单组掩码为 `0x03f`。六列按 C、L、R、Ls、Rs、LFE 排列。组标志 1 后只有一条独立对象波形。按下述 Q15 规则扣除对象，保留六路声道，`standard_heights` 为零。
 - 双层扩展的参考掩码为 `0x84b`，主 XLL 两组联合掩码为 `0x7a7`。八列按 C、L、R、LFE、Lsr、Rsr、Lss、Rss 排列。类型 3 映射和四路高度恢复沿用 Mode 1 的规则。
-- `ooa_streams inspect dts` 可单独检查扩展波形与保护字段。单层和位置模式输出 `hd_objects_v1`，已支持的双层 Mode 1 保留 `hd_mode1_v1`。前者按模式提供显式的 `fold_codes` 或推算的 `target_gains`。扩展校验失败时仅给出错误，能确认的载体类别以已通过 CRC 的元数据为准。兼容床输出和完整场景由宿主读取器另行验证。
+- `ooa streams inspect dts` 可单独检查扩展波形与保护字段。单层和位置模式输出 `hd_objects_v1`，已支持的双层 Mode 1 保留 `hd_mode1_v1`。前者按模式提供显式的 `fold_codes` 或推算的 `target_gains`。扩展校验失败时仅给出错误，能确认的载体类别以已通过 CRC 的元数据为准。兼容床输出和完整场景由宿主读取器另行验证。
 
 ### 位置折叠模型
 
@@ -784,7 +784,7 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 - 主 XLL 和兼容床沿用[固定高度路径](#固定-714-的数值规则)的 48 kHz、512 样本、24 位、双声道集和时钟约束。兼容床由所选的原生 Core 与 XLL 组合或 DCA 提供。OOA 独立解码附加波形。后端的 `hd_ma` 和 `hd_ma_x_imax` 标签均可能出现。判定依据是 XLL 尾部的实际字段、校验和信号布局。
 - [扩展读取器](../../src/dts/hd_objects.cpp)按声明顺序解析类型 241 的 D0、D1、D3 单点记录及类型 3 的四路高度映射，验证元数据 CRC。每个对象为单位半径、单位增益。附加记录仅保留存在标志。角度按半度定点数表示，水平向右为正，位置在 AU 起点更新，帧内保持。
 - 两组附加波形的掩码依次为 3、2，私有同步字为 `0x34388c4f`。各组分别读取公共头、组头、NAVI 及分段，依照声明的帧长定位下一组。首组按点索引排列，第二组为 TFL、TFR、TBL、TBR。每组独立校验三个头部的 CRC、分段样本总数和零填充。单频带组使用 24 位存储、16 至 24 个有效位。各层独立声明[低位拆分与校验](#xll-采样精度)，在逆折叠前左对齐到有符号 24 位。
-- `ooa_streams inspect dts` 遇到匹配前缀时在资产中输出 `hd_mode1_v1`，包含每组位深与段数、角度码、折叠码及附加记录标志。扩展校验失败时只给出 `error`。此工具可单独检查两组波形。兼容床身份、时钟、联合重构与渲染需用上述读取器验证。
+- `ooa streams inspect dts` 遇到匹配前缀时在资产中输出 `hd_mode1_v1`，包含每组位深与段数、角度码、折叠码及附加记录标志。扩展校验失败时只给出 `error`。此工具可单独检查两组波形。兼容床身份、时钟、联合重构与渲染需用上述读取器验证。
 
 ### 逆折叠规则与验证范围
 
@@ -831,7 +831,7 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 
 ## 复验
 
-[独立编码与母带对照](dts-independent.md)覆盖多段 XLL、7.1 与固定 7.1.4 的跨包预取、预卷和裸流及分片 MP4 跳转。`ooa_streams inspect dts` 对完整的 XLL 导航表报告 `xll_segments` 与 `xll_scalable_lsb`，用于核对每个 AU 的分段数和低位拆分方式。
+[独立编码与母带对照](dts-independent.md)覆盖多段 XLL、7.1 与固定 7.1.4 的跨包预取、预卷和裸流及分片 MP4 跳转。`ooa streams inspect dts` 对完整的 XLL 导航表报告 `xll_segments` 与 `xll_scalable_lsb`，用于核对每个 AU 的分段数和低位拆分方式。
 
 默认的 C++ 测试用自写比特流检查分帧、CRC、残差、声道身份、恢复与重置。`tests/streams_oracle.py` 可用单独安装的 FFmpeg 命令行生成 Core 信号，比较 PCM 与压缩载波。该工具仅在运行对照时使用。
 

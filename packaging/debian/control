@@ -1,0 +1,59 @@
+Source: openobjectaudio
+Section: libs
+Priority: optional
+Maintainer: OpenObjectAudio maintainers <SamKuler@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13),
+               cmake (>= 3.20),
+               dh-python,
+               python3-all (>= 3.9)
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/SamKuler/OpenObjectAudio
+
+Package: libooa0
+Architecture: any
+Multi-Arch: same
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: OpenObjectAudio core runtime
+ The versioned C interface provides raw TrueHD decoding, DTS-UHD XLL
+ object access and scene frames. This build uses the core profile.
+
+Package: libooa-transport1
+Provides: libooa-transport-host1 (= ${binary:Version})
+Breaks: libooa-transport-host1 (<< 0.2.0~preview2-1)
+Replaces: libooa-transport-host1 (<< 0.2.0~preview2-1)
+Architecture: any
+Multi-Arch: same
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: OpenObjectAudio transport runtime
+ The transport C interface frames compressed audio for IEC 61937 and
+ TrueHD MAT carriers. Applications handle device access separately.
+
+Package: libooa-dev
+Section: libdevel
+Architecture: any
+Depends: libooa0 (= ${binary:Version}),
+         libooa-transport1 (= ${binary:Version}),
+         python3-ooa (= ${source:Version}),
+         ${misc:Depends}
+Description: OpenObjectAudio core and transport development files
+ Public headers, linker symlinks, CMake package configurations and
+ consumer examples for the core and transport libraries.
+
+Package: python3-ooa
+Section: python
+Architecture: all
+Depends: libooa0 (>= ${source:Version}), ${python3:Depends}, ${misc:Depends}
+Description: Python 3 bindings for OpenObjectAudio
+ The ooa module accesses the installed core C interface with ctypes.
+ Applications select the shared library by path.
+
+Package: ooa
+Breaks: ooa-tools (<< 0.2.0~preview2-1)
+Replaces: ooa-tools (<< 0.2.0~preview2-1)
+Section: sound
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: OpenObjectAudio command-line interface
+ Inspect and decode TrueHD and other elementary streams, package compressed
+ audio as IEC 61937 bursts and inspect HDMI carriers with ooa.

@@ -21,10 +21,10 @@ find_package(OOATransport CONFIG REQUIRED)
 target_link_libraries(player PRIVATE OOA::transport_host)
 ```
 
-命令行工具单独安装。组件 `stream-tools` 包含 `ooa_streams`、`ooa_hdmi` 和传输共享库。使用下列命令可在同一构建目录中准备工具。
+`stream-tools` 组件提供统一入口 `ooa`、核心与传输运行库。
 
 ```sh
-cmake --build build --config Release --target ooa_streams ooa_hdmi
+cmake --build build --config Release --target ooa_cli
 cmake --install build --config Release --component stream-tools --prefix /path/to/tools
 ```
 
@@ -57,15 +57,15 @@ cmake --install build --config Release --component stream-tools --prefix /path/t
 宿主以最低次版本 4 协商函数表，调用 `create_dts_compatible(presentation, &handle)`。节目编号从零开始，范围为 0 至 7，创建后固定。每次 `push` 提交一个完整 DTS AU。独立 Core 使用节目 0。DTS-HD 按 [TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=101) 读取节目的兼容 Core 声明。节目表取自 AU 内编号最高的子流目录，与解码入口的[跨子流节目](formats/dts.md#跨子流节目)规则一致。兼容 Core 链接和活动掩码使用逻辑资产 ID，即子流编号乘 8 加本地 ID，Core 因此可以位于 ExSS 0 至 3 中的任一子流。子流之间允许 1 至 3 个对齐零字节。资产在相邻 AU 中交换物理顺序时，选择跟随节目。提取时校验各层目录与所选资产的组件头，其他资产的载荷损坏不影响提取。某层省略静态字段时，沿用同一句柄上该子流最近一次的声明，规则见[省略静态字段](formats/dts.md#省略静态字段)。reset 清除这些声明，之后须从各层都带静态目录的 AU 开始。
 
 ```sh
-ooa_streams pack dts-compatible movie.mkv core.iec --coded-stream 1 --presentation 0
-ooa_hdmi --inspect core.iec
+ooa pack dts-compatible movie.mkv core.iec --coded-stream 1 --presentation 0
+ooa hdmi --inspect core.iec
 ```
 
-`--coded-stream` 选容器轨道，`--presentation` 选轨道内的节目。`ooa_streams inspect dts` 在静态目录的 `presentations[].compatible_core` 中列出兼容 Core 的子流和资产编号。内嵌 Core 所在资产的 `core_sync_present` 和 `core_component_bytes` 给出同步状态与组件长度。首片的 `core_sync_distance` 为 1、2、4 或 8，续片为 0。
+`--coded-stream` 选容器轨道，`--presentation` 选轨道内的节目。`ooa streams inspect dts` 在静态目录的 `presentations[].compatible_core` 中列出兼容 Core 的子流和资产编号。内嵌 Core 所在资产的 `core_sync_present` 和 `core_component_bytes` 给出同步状态与组件长度。首片的 `core_sync_distance` 为 1、2、4 或 8，续片为 0。
 
 带独立 Core 子流的输入取原 Core 帧。ExSS 内嵌 Core 按 [TS 102 114 §7.5.3.4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=114) 的同步距离和每个 AU 声明的组件长度重组。同一帧的各片必须指向同一逻辑资产。收到最后一片时，工作线程核对 Core 帧长和 ExSS 总时长，恢复副本的同步字 `0x7ffe8001`，按完整 Core 帧的样本数选择 IEC 类型 I、II 或 III。C++ 单次函数 `pack_iec61937_dts_compatible` 只接受一个 AU 内的完整 Core。
 
-输出报告 `format=dts`、`core_presentation` 和实际载波时钟。`access_units` 统计输入的物理 AU，`bursts` 统计完整输出周期。例如，48 kHz 的 2,048 样本 Core 分布在四个各含 512 刻度的 48 kHz ExSS AU 中，前面三次 `push` 返回 `OOA_TRANSPORT_OK` 和 `burst_count=0`，第四次返回一个类型 III 周期。此时 `ooa_hdmi --inspect` 从载波中读到一个完整的 Core AU。
+输出报告 `format=dts`、`core_presentation` 和实际载波时钟。`access_units` 统计输入的物理 AU，`bursts` 统计完整输出周期。例如，48 kHz 的 2,048 样本 Core 分布在四个各含 512 刻度的 48 kHz ExSS AU 中，前面三次 `push` 返回 `OOA_TRANSPORT_OK` 和 `burst_count=0`，第四次返回一个类型 III 周期。此时 `ooa hdmi --inspect` 从载波中读到一个完整的 Core AU。
 
 节目缺少兼容 Core、分片中断、长度或时钟冲突、周期超出支持范围时，返回 `OOA_TRANSPORT_REJECTED`。例如，4,096 样本 Core 超出类型 I 至 III 的周期范围。接收分片期间遇到流末尾时，`finish` 以输入总字节数报告截断位置。`reset` 丢弃已保存的分片，保留选择的节目编号。
 
@@ -138,35 +138,35 @@ OOA 提供两种实验性映射。设 `n` 为本段的压缩字节数，`P` 为�
 
 ### 文件输入与报告
 
-`ooa_streams pack dts-uhd` 默认使用 `raw`、八通道、四突发，须指定 `--delay-factor`。FEFE 输出的 JSON 报告增加 `"uhd_payload":"fefe"`，默认或显式 `raw` 沿用原有字段。默认构建支持裸流及普通和分片 MP4 的 `dtsx`、`dtsy` 轨。读取 MP4 时使用 `--coded-stream` 按从零开始的文件轨序号选轨，保留编辑区间外的压缩帧。MP4 样本边界、同步标记、时钟和帧长须与帧目录吻合。
+`ooa pack dts-uhd` 默认使用 `raw`、八通道、四突发，须指定 `--delay-factor`。FEFE 输出的 JSON 报告增加 `"uhd_payload":"fefe"`，默认或显式 `raw` 沿用原有字段。默认构建支持裸流及普通和分片 MP4 的 `dtsx`、`dtsy` 轨。读取 MP4 时使用 `--coded-stream` 按从零开始的文件轨序号选轨，保留编辑区间外的压缩帧。MP4 样本边界、同步标记、时钟和帧长须与帧目录吻合。
 
 按 [ETSI TS 103 491 附录 F.2、F.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=269)，Profile 2（`dtsx`）要求完整声道混音，Profile 3（`dtsy`）可使用完整声道混音或通用混合。[FTOC 的完整混音标志](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=54)表示单个呈现。封装工具支持[表示类型 0](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=254) 的完整声道 ACE 混音，要求 MP4 声道掩码的置位数等于样本条目声明的波形数。这类混音每帧有 1,024 个采样，`dtsx` 使用 48 kHz，`dtsy` 使用 44.1 或 48 kHz。该路径仅检查封装所需的结构，具体扬声器身份、音频解码和对象绑定另行验证。
 
 [DVB 的 DTS-UHD 输出模型](https://www.etsi.org/deliver/etsi_ts/103200_103299/103285/01.04.01_60/ts_103285v010401p.pdf#page=145)包含渲染后转码的路径。这里的多突发模式保留原始 AU。[软件接收测试](#dts-uhd-的-iec-软件接收)覆盖了两种映射的载波和重组结果，接收端解码和硬件时序仍需单独确认。
 
 ```sh
-build/ooa_streams pack dts-uhd input.dtsuhd output.iec --delay-factor 2 --bursts-per-au 4 --carrier-channels 8
-build/ooa_streams pack dts-uhd movie.mp4 track.iec --coded-stream 1 --delay-factor 2 --uhd-payload fefe --chunk-frames 257
-build/ooa_hdmi --inspect track.iec
+build/ooa pack dts-uhd input.dtsuhd output.iec --delay-factor 2 --bursts-per-au 4 --carrier-channels 8
+build/ooa pack dts-uhd movie.mp4 track.iec --coded-stream 1 --delay-factor 2 --uhd-payload fefe --chunk-frames 257
+build/ooa hdmi --inspect track.iec
 ```
 
 ## 接收 DTS Type IV
 
-`ooa_streams unpack dts-iv` 读取小端 16 位交织载波。输出文件保存按编码顺序排列的物理 AU，含 XLL 预取片段。标准输出逐行报告 JSON，`byte_offset` 为该 AU 第一个 Pa 相对输入起点的字节位置，`byte_count` 为还原出的压缩字节数。每条 AU 记录发出前写出相应压缩字节。输出须用新文件名。
+`ooa unpack dts-iv` 读取小端 16 位交织载波。输出文件保存按编码顺序排列的物理 AU，含 XLL 预取片段。标准输出逐行报告 JSON，`byte_offset` 为该 AU 第一个 Pa 相对输入起点的字节位置，`byte_count` 为还原出的压缩字节数。每条 AU 记录发出前写出相应压缩字节。输出须用新文件名。
 
 ```sh
-build/ooa_streams unpack dts-iv track.iec restored.dtsuhd > clock.jsonl
-build/ooa_streams unpack dts-iv - restored.dts < album.iec
+build/ooa unpack dts-iv track.iec restored.dtsuhd > clock.jsonl
+build/ooa unpack dts-iv - restored.dts < album.iec
 ```
 
 - `hd` 对应 profile 0。每个周期交付一个 AU，读取器核对包装头、长度、ExSS 目录和时钟。独立 LBR 续帧沿用初始化时声明的时长。
-- `raw` 与 `fefe` 对应实验性 profile 1。按 [MBControl](#块头与周期容量) 的序号拼接非空分片，按 FTOC 核对物理 AU 长度及持续时间。同一 AU 内的周期、突发数和延迟因子须一致。下一个 AU 可改变突发数或延迟因子。分片可以不等长。`ooa_hdmi --inspect` 另核对单个 OOA 封装器的固定配置及均分规则。
+- `raw` 与 `fefe` 对应实验性 profile 1。按 [MBControl](#块头与周期容量) 的序号拼接非空分片，按 FTOC 核对物理 AU 长度及持续时间。同一 AU 内的周期、突发数和延迟因子须一致。下一个 AU 可改变突发数或延迟因子。分片可以不等长。`ooa hdmi --inspect` 另核对单个 OOA 封装器的固定配置及均分规则。
 - 首个 AU 需有完整同步信息。一次连续接收使用固定的映射、载波频率及通道数。默认严格接收从已知边界开始，传输错误会终止读取。
 
 ### 从任意字节恢复
 
 ```sh
-build/ooa_streams unpack dts-iv capture.iec recovered.dts --resync > segments.jsonl
+build/ooa unpack dts-iv capture.iec recovered.dts --resync > segments.jsonl
 ```
 
 传输 ABI 1.7 提供 `receive_dts_sync`。搜索模式逐字节定位 Pa、Pb，核对 Pc、Pd 和整个序列。长度声明错误时，接收器保留候选序列内的字节，继续检查其中可能存在的下一处前导。每个候选最多八个周期，每周期最多 65,536 字节。有效序列中的压缩数据按声明长度交付。
@@ -181,7 +181,7 @@ build/ooa_streams unpack dts-iv capture.iec recovered.dts --resync > segments.js
 ### 用采集时钟检测整帧丢失
 
 ```sh
-build/ooa_streams unpack dts-iv capture.iec recovered.dts --clock capture.txt > segments.jsonl
+build/ooa unpack dts-iv capture.iec recovered.dts --clock capture.txt > segments.jsonl
 ```
 
 `capture.iec` 按采集顺序保存交错的小端 16 位载波字，也可以用 `-` 从标准输入读取。`capture.txt` 每个非空行依次列出起始载波帧号、载波频率、通道数和实收帧数，字段为十进制无符号整数，以空白分隔。每行最多 255 字节，每块对应的字节数为帧数 × 通道数 × 2，范围为 1 到 `UINT32_MAX`。所有行合计应恰好覆盖输入。
@@ -306,14 +306,14 @@ done:
 
 ## 文件工具与物理格式
 
-构建树和 `stream-tools` 安装组件的 `ooa_streams pack` 通过以上 C 函数表工作。格式参数为 `ac3`、`eac3`、`dts`、`dts-compatible`、`dts-hd`、`dts-hd-2ch`、`dts-uhd` 或 `truehd`，随后是输入路径和新的输出路径。文件配置可以在末尾指定 [`--coded-stream N`](formats/dts.md#读取容器中的原始轨道)。输出为包含前导、载荷和间隔的完整周期，JSON 报告单位数、周期数、载波率、通道数和文件长度。
+构建树和 `stream-tools` 安装组件的 `ooa pack` 通过以上 C 函数表工作。格式参数为 `ac3`、`eac3`、`dts`、`dts-compatible`、`dts-hd`、`dts-hd-2ch`、`dts-uhd` 或 `truehd`，随后是输入路径和新的输出路径。文件配置可以在末尾指定 [`--coded-stream N`](formats/dts.md#读取容器中的原始轨道)。输出为包含前导、载荷和间隔的完整周期，JSON 报告单位数、周期数、载波率、通道数和文件长度。
 
 ```sh
-build/ooa_streams pack eac3 tests/c_api_room.ec3 room.iec --chunk-frames 257
-build/ooa_hdmi --inspect room.iec
-build/ooa_streams pack truehd movie.thd movie.iec
-build/ooa_streams pack dts-hd album.dtshd album.iec
-build/ooa_streams pack dts-hd-2ch express.mp4 express.iec --coded-stream 1
+build/ooa pack eac3 tests/c_api_room.ec3 room.iec --chunk-frames 257
+build/ooa hdmi --inspect room.iec
+build/ooa pack truehd movie.thd movie.iec
+build/ooa pack dts-hd album.dtshd album.iec
+build/ooa pack dts-hd-2ch express.mp4 express.iec --coded-stream 1
 ```
 
 `--chunk-frames N` 通过队列交付，每次最多读取 1 至 65,535 帧。报告增加 `chunk_frames`、成功读取次数 `output_reads` 和总帧数 `carrier_frames`。分块大小只影响读取次数，载波字节保持一致。
@@ -322,7 +322,7 @@ build/ooa_streams pack dts-hd-2ch express.mp4 express.iec --coded-stream 1
 - DTS Core 需要留出前导与四个零子帧。512 样本对应 2048 字节载波周期，已占满周期的原始 DTS 帧无法再放入前导。DTS-HD 的容量取决于[载波通道数和帧长](#dts-hd-type-iv)。[IEC 61937-5 修订说明](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=5)
 - `pack truehd` 读取裸文件时先分离可选的 [16 字节 SMPTE 时间戳](formats/truehd.md#文件工具与容器)。裸文件错误偏移从文件起点计数，容器音轨和传输 API 从首个 AU 计数。TrueHD 使用 [FBA 的 input_timing](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=20)，按 16 位模时钟定位 AU，允许跨过中间标记和周期边界。时间重叠或空周期返回错误。`finish` 排出最后一个周期。[IEC 61937-9](https://preview.sist.si/sist-preview/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)
 
-[`ooa_hdmi`](formats/hdmi.md) 提供跨平台的载波校验与 Windows 描述符生成。显式运行 `--check` 时，macOS 比对 Core Audio 的物理和虚拟格式，Windows 查询 WASAPI 独占格式支持。报告的 `passthrough` 始终为 `untested`。时钟和接收端解码由宿主在已确认的压缩路径上另行验收。
+[`ooa hdmi`](formats/hdmi.md) 提供跨平台的载波校验与 Windows 描述符生成。显式运行 `--check` 时，macOS 比对 Core Audio 的物理和虚拟格式，Windows 查询 WASAPI 独占格式支持。报告的 `passthrough` 始终为 `untested`。时钟和接收端解码由宿主在已确认的压缩路径上另行验收。
 
 ## 离线封装与解包互通
 
@@ -346,7 +346,7 @@ TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期�
 
 ### dtshd 文件载波对照
 
-`ooa_streams pack` 可直接读取 [DTS-HD 文件](formats/dts.md#dtshd-文件)。`dts-compatible --presentation N` 沿节目声明的兼容链接选择 Core。封装器按 `STRMDATA` 中的完整 AU 顺序处理，保留预卷和节目尾帧，排除块对齐字节、元数据与创作标记。诊断使用文件绝对字节位置。
+`ooa pack` 可直接读取 [DTS-HD 文件](formats/dts.md#dtshd-文件)。`dts-compatible --presentation N` 沿节目声明的兼容链接选择 Core。封装器按 `STRMDATA` 中的完整 AU 顺序处理，保留预卷和节目尾帧，排除块对齐字节、元数据与创作标记。诊断使用文件绝对字节位置。
 
 [八节目重封装对照](formats/dts-independent.md#dtshd-文件直接读取)逐帧轮换资产存储顺序。各节目提取的兼容 Core 共 48 个突发、98,304 字节，与 FFmpeg 直接对各自原始编码流执行 `dca_core` 和 `spdif` 的输出逐字节一致。
 

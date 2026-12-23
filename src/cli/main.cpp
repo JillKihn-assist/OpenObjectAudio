@@ -2005,7 +2005,7 @@ int run_adm(const ooa_api_v1 &api, const Options &options) {
 #endif
 }
 } // namespace cli
-int main(int argc, char **argv) {
+int ooa_files_main(int argc, char **argv) {
     using namespace cli;
     if (argc < 2 || std::string_view(argv[1]) == "--help" ||
         (argc == 3 && std::string_view(argv[2]) == "--help")) {

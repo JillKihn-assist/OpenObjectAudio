@@ -160,7 +160,7 @@ python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_hos
 
 ## 复现
 
-准备 `ooa_streams`、`ooa_dts_host_fixture`、Python 3.10 或更新版本、Rust 1.89 或更新版本和读取 MP4 的 FFprobe 9.1。以下命令从仓库根目录执行。Rust 模块采用 LGPL-3.0-or-later，脚本在编译前核对 SHA-256。
+准备 `ooa streams`、`ooa_dts_host_fixture`、Python 3.10 或更新版本、Rust 1.89 或更新版本和读取 MP4 的 FFprobe 9.1。以下命令从仓库根目录执行。Rust 模块采用 LGPL-3.0-or-later，脚本在编译前核对 SHA-256。
 
 ```sh
 rx=$(mktemp -d)

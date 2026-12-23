@@ -70,14 +70,15 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 
 ## 码流与传输
 
-`ooa_streams` 可在构建目录直接运行，也可以[单独安装](docs/SDK_BUILD.md) `stream-tools` 组件。默认构建可以把压缩音频封装为 IEC 61937 载波。
+统一入口 `ooa` 可在构建目录直接运行，也可通过 `stream-tools` 组件[单独安装](docs/TRANSPORT_API.md#安装与链接)。`ooa capabilities` 报告当前库的能力。
 
 ```sh
-../ooa-build/ooa_streams pack eac3 tests/c_api_room.ec3 room.iec
+../ooa-build/ooa pack eac3 tests/c_api_room.ec3 room.iec
+../ooa-build/ooa hdmi --inspect room.iec
 ```
 
-- [DTS-UHD 同步定位](docs/HOST_API.md#dts-uhd-裸流同步定位)使用 `ooa_streams inspect dts-uhd-sync INPUT` 查找可重新接入的位置。
-- [ACE 位分配诊断](docs/formats/dts-uhd.md#向量分区与顶端频带)可在 `ooa_streams decode dts-ace` 后加 `--ace-trace FILE`，将各编码流的分配和失败位点写入新的 JSONL 文件。
+- [DTS-UHD 同步定位](docs/HOST_API.md#dts-uhd-裸流同步定位)使用 `ooa streams inspect dts-uhd-sync INPUT` 查找可重新接入的位置。
+- [ACE 位分配诊断](docs/formats/dts-uhd.md#向量分区与顶端频带)可在 `ooa streams decode dts-ace` 后加 `--ace-trace FILE`，将各编码流的分配和失败位点写入新的 JSONL 文件。
 - [传输接口](docs/TRANSPORT_API.md)支持按帧读取载波及按采集时钟恢复 DTS Type IV。TrueHD 使用 MAT 1.0。[HDMI 设备互通](docs/formats/hdmi.md)仍需实机验证，实时 MAT 2.0 对象编码尚未实现。
 
 ## 开发文档

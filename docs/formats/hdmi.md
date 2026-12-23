@@ -1,15 +1,15 @@
 # HDMI 与 DisplayPort 载波检查
 
-`ooa_hdmi` 校验单个封装句柄生成的 [IEC 61937 文件](../TRANSPORT_API.md)。`--inspect`、`--edid` 与 `--wasapi-format` 在各平台均可离线运行，跳过设备查询。`--check` 先验文件，再按平台查询输出格式。探测工具只读，所有报告保留 `"passthrough":"untested"`。需要交付载波的宿主可另行链接 [Windows WASAPI 独占输出适配器](wasapi.md)或 [macOS IEC 输出适配器](#macos-iec-输出适配器)。
+`ooa hdmi` 校验单个封装句柄生成的 [IEC 61937 文件](../TRANSPORT_API.md)。`--inspect`、`--edid` 与 `--wasapi-format` 在各平台均可离线运行，跳过设备查询。`--check` 先验文件，再按平台查询输出格式。探测工具只读，所有报告保留 `"passthrough":"untested"`。需要交付载波的宿主可另行链接 [Windows WASAPI 独占输出适配器](wasapi.md)或 [macOS IEC 输出适配器](#macos-iec-输出适配器)。
 
 ## 离线校验
 
 ```sh
 cmake -S . -B build -DOOA_BUILD_STREAMS=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target ooa_streams ooa_hdmi
-build/ooa_streams pack eac3 tests/c_api_room.ec3 room.iec
-build/ooa_hdmi --inspect room.iec
-build/ooa_hdmi --wasapi-format room.iec 48000 0x37
+cmake --build build --target ooa_cli
+build/ooa pack eac3 tests/c_api_room.ec3 room.iec
+build/ooa hdmi --inspect room.iec
+build/ooa hdmi --wasapi-format room.iec 48000 0x37
 ```
 
 `--inspect` 输出 `ooa.iec.v1`。工具从前导和长度还原 AU。单突发和 MAT 通过重新封装核对周期、包装头和填充。MAT 访问单元可跨越中间标记和周期边界，检查包括时钟与最终排空。音频有效性需另行解码检查。
@@ -19,8 +19,8 @@ build/ooa_hdmi --wasapi-format room.iec 48000 0x37
 [DTS-UHD 多突发](../TRANSPORT_API.md#dts-uhd-多突发)报告 `input.format="dts-uhd"`、每个 AU 的突发数 `bursts_per_au` 和延迟因子 `delay_factor`。检查器根据首个突发中紧接 MBControl 的字节识别映射。原始分片沿用既有报告，FEFE 块头映射增加 `input.uhd_payload="fefe"`。突发数为 1 时同样按 Type IV profile 1 检查。
 
 ```sh
-build/ooa_streams pack dts-uhd input.dtsuhd chunks.iec --delay-factor 2 --uhd-payload fefe
-build/ooa_hdmi --inspect chunks.iec
+build/ooa pack dts-uhd input.dtsuhd chunks.iec --delay-factor 2 --uhd-payload fefe
+build/ooa hdmi --inspect chunks.iec
 ```
 
 检查器逐段核对控制字节、分片顺序、长度与补零。FEFE 每段另验[块索引、六个零字节、块标识和分片长度](../TRANSPORT_API.md#块头与周期容量)，要求块长等于 Pd 减 12。重组后按帧目录核对 AU 边界、时钟和序列总时长。仅完整序列计入有效周期。两种映射均限离线检查，[软件接收测试](../TRANSPORT_API.md#dts-uhd-的-iec-软件接收)中的分片提取结果只适用于受测扫描器。WASAPI 和 Core Audio 的设备格式映射仍待验证。
@@ -30,8 +30,8 @@ build/ooa_hdmi --inspect chunks.iec
 ## 接收端 EDID
 
 ```sh
-build/ooa_hdmi --edid display.bin
-build/ooa_hdmi --edid display.bin room.iec
+build/ooa hdmi --edid display.bin
+build/ooa hdmi --edid display.bin room.iec
 ```
 
 `display.bin` 是事先保存的二进制 E-EDID，包含 1.x 基块及全部扩展。工具校验扩展数量、每个 128 字节块的校验和以及 [CTA-861](https://shop.cta.tech/products/cta-861) 数据块边界。仅当 E-EDID 的第一扩展为顶层 CTA 时，工具才接受位于该扩展数据区起始处的 HDMI Forum 扩展数量覆盖块。
@@ -62,12 +62,12 @@ E-AC-3 输入可在 `--wasapi-format` 和 Windows `--check` 末尾加 `--eac3-at
 TrueHD 输入的 `--wasapi-format` 和 Windows `--check` 接受末尾参数 `--mat-version 1.0|2.0|2.1`。默认 1.0，节目掩码最多八个声道。按[微软的 TrueHD 示例](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions#dolby-truehd-mat)，三个独立的 WASAPI 子类型 GUID 的首字段分别为 `0000000c`、`0000010c` 和 `0000030c`。每个版本需单独查询。示例为 96 kHz 7.1 节目生成候选描述符。
 
 ```sh
-build/ooa_hdmi --wasapi-format truehd.iec 96000 0x63f --mat-version 2.0
+build/ooa hdmi --wasapi-format truehd.iec 96000 0x63f --mat-version 2.0
 ```
 
 `requested.mat_version` 只标记请求的驱动描述符。`input.format` 始终为 `truehd`，原始 IEC 文件保持原样。
 
-Windows 的 `ooa_hdmi --check room.iec 48000 0x37` 使用同一描述符，逐个查询活动播放端点的 [WASAPI 独占格式支持](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported)。`endpoints` 记录端点 ID、名称、外形类别和 HRESULT。`is_format_supported` 为 `true` 或 `false` 时表示驱动给出确定答复。查询失败时该值为 `null`，`error_at` 标出步骤，进程返回 1。驱动接受描述符后，接收端对实际节目的解码能力仍须另验。
+Windows 的 `ooa hdmi --check room.iec 48000 0x37` 使用同一描述符，逐个查询活动播放端点的 [WASAPI 独占格式支持](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported)。`endpoints` 记录端点 ID、名称、外形类别和 HRESULT。`is_format_supported` 为 `true` 或 `false` 时表示驱动给出确定答复。查询失败时该值为 `null`，`error_at` 标出步骤，进程返回 1。驱动接受描述符后，接收端对实际节目的解码能力仍须另验。
 
 对于接受描述符的端点，`minimum_period_100ns` 来自 [GetDevicePeriod](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getdeviceperiod) 的独占模式最短调度周期，以 100 纳秒为单位。跳过查询或查询失败时该值为 `null`。查询失败另记 `period_hresult`，保留格式查询结果，进程返回 1。
 
@@ -93,7 +93,7 @@ Windows 宿主可通过 [Microsoft Spatial Sound](https://learn.microsoft.com/en
 
 无参数时输出 `ooa.hdmi.v1`，列出每条输出流的 `physical_formats`。其中 `experimental_candidate` 只标识与[公开设备记录](https://github.com/mpv-player/mpv/issues/18783)一致的描述符。
 
-`ooa_hdmi --check room.iec` 输出 `ooa.hdmi.v2`。每条流的 `available_route` 比较 [硬件侧可选格式](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/availablephysicalformats) `physical_formats` 与 [IOProc 侧可选格式](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/availablevirtualformats) `virtual_formats`。`current_route` 单独比较 `current_physical_format` 与 `current_virtual_format`。每个描述符的 `match` 只针对这一侧。两侧在同一流上以相同的格式 ID 同时匹配，才构成候选。
+`ooa hdmi --check room.iec` 输出 `ooa.hdmi.v2`。每条流的 `available_route` 比较 [硬件侧可选格式](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/availablephysicalformats) `physical_formats` 与 [IOProc 侧可选格式](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/availablevirtualformats) `virtual_formats`。`current_route` 单独比较 `current_physical_format` 与 `current_virtual_format`。每个描述符的 `match` 只针对这一侧。两侧在同一流上以相同的格式 ID 同时匹配，才构成候选。
 
 | 路线结果 | 含义 |
 | --- | --- |
@@ -116,7 +116,7 @@ Windows 宿主可通过 [Microsoft Spatial Sound](https://learn.microsoft.com/en
 | 设备、流 | `output_latency_frames`、`stream_latency_frames`、`device_and_stream_latency_frames` | 设备输出延迟、流延迟及[两者之和](https://developer.apple.com/documentation/coreaudio/audiohardwarestream/latency)。任一项读取失败时总和为 `null`。接收端解码延迟需另测。 |
 | 流 | `max_queue_read_bytes` | 仅当流已启用、`current_route` 为 `documented` 或 `experimental` 且缓冲上限已知时给出。按虚拟格式将最大缓冲换算为字节，再向上取整到完整载波帧，供宿主预留单次读取空间。 |
 
-`ooa_hdmi` 的 `max_queue_read_bytes` 供自行实现回调的宿主按需取数。以双通道 768 kHz MAT 为例，257 帧需要 1,028 字节。传输队列每次交付整数个 16 字节的八通道帧，首次请求 1,040 字节。宿主保留多出的 12 字节，下一次交付 255 帧时只需再读 1,008 字节。两次共交付 512 个双通道帧，正好消耗 128 个八通道帧。
+`ooa hdmi` 的 `max_queue_read_bytes` 供自行实现回调的宿主按需取数。以双通道 768 kHz MAT 为例，257 帧需要 1,028 字节。传输队列每次交付整数个 16 字节的八通道帧，首次请求 1,040 字节。宿主保留多出的 12 字节，下一次交付 255 帧时只需再读 1,008 字节。两次共交付 512 个双通道帧，正好消耗 128 个八通道帧。
 
 [CoreAudioOutput 适配器](#macos-iec-输出适配器)采用固定的 6,144 字节预取缓冲。上述两次回调共从缓冲复制 2,048 字节，保留 4,096 字节供后续回调使用。两种读取方式都将预取量计入队列时钟，设备交付时钟只计已提交的帧。
 

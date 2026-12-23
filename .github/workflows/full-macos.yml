@@ -98,7 +98,7 @@ jobs:
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 3
           sdk="$RUNNER_TEMP/install/full-release"
           for binary in "$sdk/bin/ooa" "$sdk/lib/libooa.dylib" "$sdk/lib/libooa_io.dylib" \
-                        "$sdk/lib/libooa_adm.dylib" "$sdk/lib/libooa_iamf.dylib"; do
+                        "$sdk/lib/libooa_adm.dylib" "$sdk/lib/libooa_iamf.dylib" "$sdk/lib/libooa_transport_host.1.dylib"; do
             minos=$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" {print $2}')
             echo "$binary targets macOS $minos"
             test "$minos" = "$MACOSX_DEPLOYMENT_TARGET"

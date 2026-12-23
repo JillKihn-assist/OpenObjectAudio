@@ -1,25 +1,25 @@
 # TrueHD 解码与对象渲染
 
-构建目录提供四个离线工具。`ooa_truehd_probe` 检查 FBA 访问单元（AU）和 OAMD v0，`ooa_truehd_decode` 导出兼容呈现或第四呈现的源列，`ooa_truehd_render` 按内嵌元数据生成 PCM，`ooa_truehd_seek` 用一次连续解码建立索引，按指定顺序读取多个区间。基础解码只需 C++20 和 OOA 核心，扬声器渲染另需固定版本 libear。安装包和 C ABI 的范围见[支持矩阵](../SUPPORT.md)。
+`ooa` 提供四个 TrueHD 离线子命令。`ooa probe` 检查 FBA 访问单元（AU）和 OAMD v0，`ooa truehd decode` 导出兼容呈现或第四呈现的源列，`ooa truehd render` 按内嵌元数据生成 PCM，`ooa truehd seek` 用一次连续解码建立索引，按指定顺序读取多个区间。基础解码只需 C++20 和 OOA 核心，扬声器渲染另需固定版本 libear。安装包和 C ABI 的范围见[支持矩阵](../SUPPORT.md)。
 
 ## 使用
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target ooa_truehd_decode ooa_truehd_probe --config Release
-build/ooa_truehd_decode input.thd output.s24le
-build/ooa_truehd_decode --presentation 2 objects.thd compatibility.s24le
-build/ooa_truehd_decode --presentation 3 objects.thd signals.s24le
-build/ooa_truehd_probe --embedded-oamd objects.thd
-build/ooa_truehd_probe input.thd
-build/ooa_truehd_probe --units --require-dynamic objects.thd
-build/ooa_truehd_probe --oamd program.bin objects.thd
-build/ooa_truehd_probe --oamd program.bin --anchor-au 1 --sample-offset 7 objects.thd
+cmake --build build --target ooa_cli --config Release
+build/ooa truehd decode input.thd output.s24le
+build/ooa truehd decode --presentation 2 objects.thd compatibility.s24le
+build/ooa truehd decode --presentation 3 objects.thd signals.s24le
+build/ooa probe --embedded-oamd objects.thd
+build/ooa probe input.thd
+build/ooa probe --units --require-dynamic objects.thd
+build/ooa probe --oamd program.bin objects.thd
+build/ooa probe --oamd program.bin --anchor-au 1 --sample-offset 7 objects.thd
 ```
 
 ## 文件工具与容器
 
-`ooa`、`ooa_truehd_probe`、`ooa_truehd_decode`、`ooa_truehd_render`、`ooa_truehd_seek` 和 `ooa_streams pack truehd` 接受带 [SMPTE 时间戳的 TrueHD 文件](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=35)。先检查字节 4 的 FBA major sync，避免把长度字为 `0x0110` 的 272 字 AU 误认作前缀。确认有前缀时，从文件字节 16 开始处理音频。SMPTE 字段保留给检查器，播放位置仍按音频时钟计算。
+`ooa`、`ooa probe`、`ooa truehd decode`、`ooa truehd render`、`ooa truehd seek` 和 `ooa pack truehd` 接受带 [SMPTE 时间戳的 TrueHD 文件](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=35)。先检查字节 4 的 FBA major sync，避免把长度字为 `0x0110` 的 272 字 AU 误认作前缀。确认有前缀时，从文件字节 16 开始处理音频。SMPTE 字段保留给检查器，播放位置仍按音频时钟计算。
 
 裸文件的独立检查、解码、渲染与 MAT 封装工具使用文件绝对字节位置。`ooa` 的 `byte_coordinates=elementary`、[跳转索引](../../include/ooa/truehd_seek.hpp)和宿主 API 从首个 AU 计数。随机读取原文件时由工具加回前缀长度。MKV 和 MP4 轨道以及 C 接口只接收编码音频。
 
@@ -99,11 +99,11 @@ MKV 默认要求全轨时间连续。遇到独立编码节目拼接，可显式�
 ## 乱序读取
 
 ```sh
-cmake --build build --target ooa_truehd_seek --config Release
+cmake --build build --target ooa_cli --config Release
 printf '48000 512\n120 240\n48000 512\n' > ranges.tsv
-build/ooa_truehd_seek --presentation 3 --ranges ranges.tsv objects.thd signals.f32le
-build/ooa_truehd_seek --target binaural --filters oar-direct --ranges ranges.tsv movie.mkv ears.f32le
-build/ooa_truehd_seek --target 7.1.4 --stream 1 --interval 24000 --max-checkpoints 128 \
+build/ooa truehd seek --presentation 3 --ranges ranges.tsv objects.thd signals.f32le
+build/ooa truehd seek --target binaural --filters oar-direct --ranges ranges.tsv movie.mkv ears.f32le
+build/ooa truehd seek --target 7.1.4 --stream 1 --interval 24000 --max-checkpoints 128 \
   --ranges ranges.tsv movie.mkv room.f32le
 ```
 
@@ -136,9 +136,9 @@ python3 -B tests/truehd_seek.py build/ooa_truehd_seek build/ooa_truehd_render --
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DOOA_LIBEAR_PREFIX="$LIBEAR" -DOOA_ETSI_ISF_TABLES_DIR="$ISF_TABLES"
-cmake --build build --target ooa_truehd_render --config Release
-build/ooa_truehd_render --target 7.1.4 objects.thd room.f32le
-build/ooa_truehd_render --target 5.1 --start-sample 96000 --frames 48000 objects.thd excerpt.f32le
+cmake --build build --target ooa_cli --config Release
+build/ooa truehd render --target 7.1.4 objects.thd room.f32le
+build/ooa truehd render --target 5.1 --start-sample 96000 --frames 48000 objects.thd excerpt.f32le
 ```
 
 输出为无文件头的小端交织 float32。每列源整数乘以 `2⁻²³` 后混音，保留叠加产生的峰值，电平可超出 ±1。仅创建新文件。切片按有效 PCM 帧从零计数，起点包含在内，省略帧数时取至流尾。命令行从流首重放并检查完整输入，越界、解码或写入失败时删除本次部分输出。
@@ -160,13 +160,13 @@ build/ooa_truehd_render --target 5.1 --start-sample 96000 --frames 48000 objects
 
 ### 耳机输出
 
-在上述扬声器构建中配置 [liboar](../../third_party/oar/README.md) 和 [libiamf](../../third_party/iamf/README.md) 的固定前缀后，`ooa_truehd_render` 可输出 L、R 两列双耳 PCM。先按上述 profile 渲染至 7.1.4，再把各列按扬声器身份送入 liboar 的虚拟扬声器。此路径使用声道床的空间信息，未应用每个对象独立的耳机混音指令。启用 AAC 的 libiamf 要求匹配其构建收据的 FFmpeg 前缀。
+在上述扬声器构建中配置 [liboar](../../third_party/oar/README.md) 和 [libiamf](../../third_party/iamf/README.md) 的固定前缀后，`ooa truehd render` 可输出 L、R 两列双耳 PCM。先按上述 profile 渲染至 7.1.4，再把各列按扬声器身份送入 liboar 的虚拟扬声器。此路径使用声道床的空间信息，未应用每个对象独立的耳机混音指令。启用 AAC 的 libiamf 要求匹配其构建收据的 FFmpeg 前缀。
 
 ```sh
 cmake -S . -B build -DOOA_OAR_PREFIX="$OAR" -DOOA_IAMF_PREFIX="$IAMF" \
   -DOOA_FFMPEG_PREFIX="$FFMPEG"
-cmake --build build --target ooa_truehd_render --config Release
-build/ooa_truehd_render --target binaural --filters oar-direct objects.thd headphones.f32le
+cmake --build build --target ooa_cli --config Release
+build/ooa truehd render --target binaural --filters oar-direct objects.thd headphones.f32le
 ```
 
 `--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具保留滤波历史，补偿 256 帧处理块产生的 255 采样延迟，末尾排空滤波器并裁至源音频的有效长度。截取范围使用补偿后的时钟。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
@@ -236,9 +236,9 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 | 5.1.2 顶前 | `0x1f` | L R C LFE Ls Rs Tfl Tfr | FL FR FC LFE SL SR TFL TFR | `0x560f` |
 | 5.1.2 顶侧 | `0x1f` | L R C LFE Ls Rs Tsl Tsr | FL FR FC LFE SL SR TSL TSR | 0 |
 
-表中“—”表示直接使用子流 0。单声道和立体声在 44.1、48 kHz 时记录零掩码，更高采样率使用表中的非零值。兼容呈现的 Ls/Rs 在 WAVE 中使用 SL/SR 位，JSONL 的 `channel_order` 保留 C ABI 角色。若某列超出 WAVE 的 32 位掩码、或各列对应的位号未严格递增，掩码为零，以 `channel_order` 为准。`ooa_truehd_decode` 的兼容呈现按 FFmpeg 原生顺序交织，依次取实际存在的 FL、FR、FC、LFE、BL、BR、FLC、FRC、BC、SL、SR、TC、TFL、TFC、TFR、WL、WR、SDL、SDR、LFE2、TSL、TSR。
+表中“—”表示直接使用子流 0。单声道和立体声在 44.1、48 kHz 时记录零掩码，更高采样率使用表中的非零值。兼容呈现的 Ls/Rs 在 WAVE 中使用 SL/SR 位，JSONL 的 `channel_order` 保留 C ABI 角色。若某列超出 WAVE 的 32 位掩码、或各列对应的位号未严格递增，掩码为零，以 `channel_order` 为准。`ooa truehd decode` 的兼容呈现按 FFmpeg 原生顺序交织，依次取实际存在的 FL、FR、FC、LFE、BL、BR、FLC、FRC、BC、SL、SR、TC、TFL、TFC、TFR、WL、WR、SDL、SDR、LFE2、TSL、TSR。
 
-[`ooa_truehd_decode`](../../tools/truehd_decode.cpp) 只创建新文件，输出无文件头的 24 位小端交织 PCM。每个样本占三个字节，保持编码整数电平，跳过 DRC 和响度归一化。输入须在字节 0 对齐首个 AU，各重启点须保持选中呈现的列身份。解码出错时移除本次创建的部分输出。
+[`ooa truehd decode`](../../tools/truehd_decode.cpp) 只创建新文件，输出无文件头的 24 位小端交织 PCM。每个样本占三个字节，保持编码整数电平，跳过 DRC 和响度归一化。输入须在字节 0 对齐首个 AU，各重启点须保持选中呈现的列身份。解码出错时移除本次创建的部分输出。
 
 ### 第四呈现的源信号
 
@@ -263,7 +263,7 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 
 ## 内嵌 OAMD
 
-`ooa_truehd_probe --embedded-oamd` 以单一稳定节目为单位检查全部 AU，要求至少一个匹配的 OAMD。第四呈现的 PCM 解码也使用同一[读取路径](../../src/truehd_probe.cpp)，允许仅含音频的段。需要保留元数据时读取 C++ 结果的 `oamd` 字段，包含本 AU 新增的原始载荷字节、解析后的元素、外层配置和保护码。没有新载荷时该字段为空。调用方可在下一次 `push`、`reset` 或销毁解码器后继续读取之前的结果。
+`ooa probe --embedded-oamd` 以单一稳定节目为单位检查全部 AU，要求至少一个匹配的 OAMD。第四呈现的 PCM 解码也使用同一[读取路径](../../src/truehd_probe.cpp)，允许仅含音频的段。需要保留元数据时读取 C++ 结果的 `oamd` 字段，包含本 AU 新增的原始载荷字节、解析后的元素、外层配置和保护码。没有新载荷时该字段为空。调用方可在下一次 `push`、`reset` 或销毁解码器后继续读取之前的结果。
 
 - 以 major sync 标志 `0x1000` 和已校验的 EXTRA_DATA 为入口。按扩展区内的 12 位字节数限定 Evolution v0，复用 EMDF 载荷语法，读取 ID 11。该标志在 2018 年高层说明中属于保留位，具体用法来自独立实现对照。普通 EMDF 的同步字和保护要求保持不变。Evolution 接受字节对齐的零填充。若声明长度为奇数字节，允许计入奇偶校验前的整字对齐填充，至多 15 个零位。外偏限单组 11 位，续位为 1 时拒绝。
 - 每 AU 接受一个可唯一识别的 OAMD。检查床实例和扬声器、ISF 格式与环内序号、动态对象序号。重复 ID、截断、未知列顺序或槽位不符会失败。选择兼容呈现时对第四呈现的载荷内容保持独立。
@@ -286,7 +286,7 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 
 `presentation_masks` 按 2、6、8、16 声道呈现排列，位 0 代表子流 0，零代表缺席。`fourth_slots` 展开第四呈现的输出顺序。例如表 19 后的 14 路示例给出 `C LFE M1 M2 M3 M4 M5 M6 M7 U1 U2 U3 Obj1 Obj2`，其中动态对象只有两路。
 
-[原生解析器](../../src/truehd_probe.cpp)以已知 AU 边界开始，按需接收字节，最多暂存一个 8190 字节 AU。首个 AU 须含 major sync，文件检查器 `ooa_truehd_probe` 另按 §5 检查后续间距。解码与渲染工具接受连续裸流，校验重启时钟和源列身份。采样率在整条流内固定，44.1/48、88.2/96、176.4/192 kHz 每 AU 分别推进 40、80、160 个采样。`output_sample` 从首个重启头的 16 位时间开始累计，后续各子流重启时间按模 65536 验证。呈现配置仅在完整 AU 验证通过后更新。
+[原生解析器](../../src/truehd_probe.cpp)以已知 AU 边界开始，按需接收字节，最多暂存一个 8190 字节 AU。首个 AU 须含 major sync，文件检查器 `ooa probe` 另按 §5 检查后续间距。解码与渲染工具接受连续裸流，校验重启时钟和源列身份。采样率在整条流内固定，44.1/48、88.2/96、176.4/192 kHz 每 AU 分别推进 40、80、160 个采样。`output_sample` 从首个重启头的 16 位时间开始累计，后续各子流重启时间按模 65536 验证。呈现配置仅在完整 AU 验证通过后更新。
 
 覆盖范围包括 major sync CRC、目录校验半字节、重启同步字与 CRC、带保护的子流奇偶校验与 CRC、非填充 EXTRA_DATA 长度与奇偶校验。检查器保留扩展区与压缩块的原始字节。`nominal_samples` 包括流尾填充，实际导出以解码器处理终止字段后的帧数为准。
 

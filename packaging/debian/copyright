@@ -1,0 +1,8 @@
+Upstream: OpenObjectAudio
+Source: https://github.com/SamKuler/OpenObjectAudio
+
+The OpenObjectAudio core, transport and packaging code is licensed by
+the OpenObjectAudio contributors under the Apache License, Version 2.0.
+
+On Debian systems the full license text is available in
+/usr/share/common-licenses/Apache-2.0.

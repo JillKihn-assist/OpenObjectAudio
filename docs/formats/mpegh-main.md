@@ -7,14 +7,14 @@ libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](
 在[启用 MPEG-H FD 的构建](../SDK_BUILD.md#mpeg-h-fd)中查询 `OOA_CAP_MPEGH_FD`。输出为 48 kHz、小端 32 位浮点交错数据。新文件路径须为空闲文件名。轨道编号从 0 起，按容器内全部轨道的顺序计数。
 
 ```sh
-ooa_streams decode mpegh-fd stereo.mhas stereo.f32le
-ooa_streams decode mpegh-oam objects.mhas signals.f32le
-ooa_streams decode mpegh-oam-spread spread.mhas wide.f32le
-ooa_streams decode mpegh-hoa field.mhas acn.f32le
-ooa_streams decode mpegh-mae bed.mhas selected.f32le
-ooa_streams decode mpegh-oam-mae scene.mhas selected-objects.f32le
-ooa_streams decode mpegh-fd movie.mp4 original.f32le --coded-stream 1
-ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline movie
+ooa streams decode mpegh-fd stereo.mhas stereo.f32le
+ooa streams decode mpegh-oam objects.mhas signals.f32le
+ooa streams decode mpegh-oam-spread spread.mhas wide.f32le
+ooa streams decode mpegh-hoa field.mhas acn.f32le
+ooa streams decode mpegh-mae bed.mhas selected.f32le
+ooa streams decode mpegh-oam-mae scene.mhas selected-objects.f32le
+ooa streams decode mpegh-fd movie.mp4 original.f32le --coded-stream 1
+ooa streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline movie
 ```
 
 - [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4。`mpegh-fd` 要求单个声道组继承参考布局或指定完全相同的扬声器序列。`mpegh-oam` 读取[含点对象的节目](#低延迟对象元数据)，`mpegh-oam-spread` 还接收[对象扩散](#对象扩散)。首个音频元素前可声明 AudioPreRoll。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
@@ -41,7 +41,7 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 - 在原始 OAM 目标上加角度偏移。超过极点时将仰角折回，方位再加 180°，最后归入 [−180°,180°]。位置变化沿用[增益插值时序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L1596-L1665)。起播以首个调整后的目标为起点，随后从上一次实际解码的目标过渡。预卷与完全裁掉的 AU 也会更新该起点。改选和失败重试均保留上一个目标。原始差分预测与组偏移分开保存。
 - 例如第一帧的目标为 (15°, 0°, 1)，预设原码 (138, 30, 13) 使目标变为 (30°, −6°, 2)。切到 (−15°, +18°, 0.5) 后，下一目标 (7.5°, 9°, 1) 调整为 (−7.5°, 27°, 0.5)。上一端点保持 (30°, −6°, 2)。
 
-**下混条件。** `ooa_streams decode mpegh-oam-mae scene.mhas selected.f32le --downmix-id 2` 选择目标 ID 2 对应的条件。选项也适用于 `mpegh-mae`。ID 范围 0–127。命中时整套替换基础条件，未命中沿用基础条件。相同 ID 有多套条件时返回不支持。显式指定时摘要中给出 `mae_downmix_id`。这些条件只控制原有信号的选择与属性，输出槽位和数量保持原样。下混矩阵和目标布局转换需由其他阶段完成。
+**下混条件。** `ooa streams decode mpegh-oam-mae scene.mhas selected.f32le --downmix-id 2` 选择目标 ID 2 对应的条件。选项也适用于 `mpegh-mae`。ID 范围 0–127。命中时整套替换基础条件，未命中沿用基础条件。相同 ID 有多套条件时返回不支持。显式指定时摘要中给出 `mae_downmix_id`。这些条件只控制原有信号的选择与属性，输出槽位和数量保持原样。下混矩阵和目标布局转换需由其他阶段完成。
 
 ## 声道元素位数
 
@@ -72,7 +72,7 @@ ooa_streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 
 ## 方向与环境混合声场
 
-ABI 1.83 起可选用[本地 900 点方向表](../../third_party/mpegh-hoa/README.md)。开启后仍使用 `ooa_streams decode mpegh-hoa`。输入为单层，输出阶次 N 取 1–3，最低环境阶次 M 取 0 至 N−1。[向量模式](#标量量化向量)还接受 M=−1，此时所有槽均可重新分配。输出有 L=(N+1)² 个分量。LC 1 最高二阶，LC 2–4 最高三阶，另按等级核对实际传输信号数和参考布局。支持下述[全带空间预测](#全带空间预测)，子带预测和参数子带须关闭。
+ABI 1.83 起可选用[本地 900 点方向表](../../third_party/mpegh-hoa/README.md)。开启后仍使用 `ooa streams decode mpegh-hoa`。输入为单层，输出阶次 N 取 1–3，最低环境阶次 M 取 0 至 N−1。[向量模式](#标量量化向量)还接受 M=−1，此时所有槽均可重新分配。输出有 L=(N+1)² 个分量。LC 1 最高二阶，LC 2–4 最高三阶，另按等级核对实际传输信号数和参考布局。支持下述[全带空间预测](#全带空间预测)，子带预测和参数子带须关闭。
 
 固定环境槽数 A=(M+1)²，传输槽数 T 满足 A<T≤L。末 A 槽投影到最低 A 个 ACN 分量，M=0 时只加到 W。前 T−A 槽逐帧指定[类型](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_common_values.h#L60-L63)，所有槽按上节的 L 还原增益。频谱重叠与增益历史始终跟随传输槽。
 
@@ -156,7 +156,7 @@ ABI 1.86 的 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 允许常规 SDK 在 D>0 时解码�
 
 ### 标量量化向量
 
-ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。创建读取器时使用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER | OOA_MPEGH_FD_HOA_VECTORS`。常规 SDK 可直接解码向量。含方向槽的节目另加 `OOA_MPEGH_FD_HOA_DIRECTIONS`。两个标志可独立选择。Python 的 `hoa=True` 和 `ooa_streams decode mpegh-hoa` 自动启用可用模式。配置中最低阶码为 0 表示 [M=−1](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_encoder.c#L392-L410)，A=0，首个分量为 ACN 0。
+ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。创建读取器时使用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER | OOA_MPEGH_FD_HOA_VECTORS`。常规 SDK 可直接解码向量。含方向槽的节目另加 `OOA_MPEGH_FD_HOA_DIRECTIONS`。两个标志可独立选择。Python 的 `hoa=True` 和 `ooa streams decode mpegh-hoa` 自动启用可用模式。配置中最低阶码为 0 表示 [M=−1](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_encoder.c#L392-L410)，A=0，首个分量为 ACN 0。
 
 **帧语法。** 类型 1 槽中，`NbitsQ=4` 选择[码本量化](#码本量化向量)，`NbitsQ=5`（四位 `0101`）选择直传权重，6–15 选择 [Huffman 标量向量](#huffman-标量向量)。相依 HOA 帧可用 `00` 复用前一帧同槽的向量头，当前帧仍需传对应分量的数据。绝对帧的高两位须有一位为 1。全部传输槽的增益字段结束后，按向量槽出现次序读取权重，再读方向预测标志（如有）。参见 [ISO/IEC 23008-9:2023 §5.19](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=36)和[编码端字段顺序](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L267-L325)。
 

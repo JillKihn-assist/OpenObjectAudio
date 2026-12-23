@@ -2,7 +2,9 @@
 
 `tools/build_sdk.py` 串联仓库已有的依赖脚本、第三方 CMake 配方与主 CMake 流程：构建固定依赖，配置并构建 libooa，运行 CTest，安装 SDK，再把安装目录迁移一次并在新位置执行独立消费测试。依赖脚本、补丁、固定版本与收据格式保持不变，本入口只负责编排、缓存与报告。
 
-完整构建和 read 构建中的 `ooa_streams` 与常规 CLI 使用同一个 FFmpeg 9.0.2 前缀，复用 DCA、E-AC-3、AAC 与容器解封装的相应组件。原生 DTS:X 高度处理由 OOA 完成。`OOA_BUILD_STREAMS=OFF` 可在直接配置 CMake 时关闭这些独立模块。独立码流与传输组件分别使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 或 `--component transport` 安装。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
+在 `read` 和 `full` 中，`ooa streams` 与文件子命令使用同一个 FFmpeg 9.0.2 前缀，复用 DCA、E-AC-3、AAC 与容器解封装的相应组件。原生 DTS:X 高度处理由 OOA 完成。`OOA_BUILD_STREAMS=OFF` 可在直接配置 CMake 时关闭这些独立模块。独立码流与传输组件分别使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 或 `--component transport` 安装。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
+
+Core 的 Homebrew 配方、Debian 包和签名仓库制作见[发行指南](DISTRIBUTION.md)。
 
 ## 配置
 
@@ -57,9 +59,9 @@ VQ 构建通过 ABI 1.18 的 `OOA_DTS_NATIVE_VQ` 查询识别。仅使用 PDF �
 
 ### DTS-UHD ACE
 
-四种配置均可追加 `--with-dts-ace`，为 `libooa` 和 `ooa_streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)。`core` 和 `adm-read` 增加双精度 KISS FFT 和 ACE 表，`read` 和 `full` 复用 JOC 已有的 KISS FFT。该选项独立于 FFmpeg、原生 DTS Core 与 VQ。
+四种配置均可追加 `--with-dts-ace`，为 `libooa` 和 `ooa streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)。`core` 和 `adm-read` 增加双精度 KISS FFT 和 ACE 表，`read` 和 `full` 复用 JOC 已有的 KISS FFT。该选项独立于 FFmpeg、原生 DTS Core 与 VQ。
 
-从 ABI 1.23 起，宿主以 `OOA_CAP_DTS_DECODE` 和 `required_flags = OOA_DTS_NATIVE_ACE` 查询支持状态，未启用时查询成功且 `supported = 0`。支持时可用 `OOA_DTS_NATIVE_ACE_V1` 读取访问单元或连续字节流。ABI 1.67 起，`dts_native_ace_rem` 报告[已知输入行序的矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。扬声器渲染另查场景能力。无标志的 `dts_decode` 仍指 DCA。`ooa_streams` 可从普通或分片 MP4 中选择 `dtsx` 或 `dtsy` 的 ACE 音轨。构建完整 CLI 时，`ooa capabilities` 的 `dts_native_ace_channel_mask` 表示当前库支持 ABI 1.81 的轨道位图，供 [`ooa inspect` 和 `ooa render`](formats/dts-uhd.md#文件检查和渲染)读取 `dtsx` 和 `dtsy` 完整混音轨。
+从 ABI 1.23 起，宿主以 `OOA_CAP_DTS_DECODE` 和 `required_flags = OOA_DTS_NATIVE_ACE` 查询支持状态，未启用时查询成功且 `supported = 0`。支持时可用 `OOA_DTS_NATIVE_ACE_V1` 读取访问单元或连续字节流。ABI 1.67 起，`dts_native_ace_rem` 报告[已知输入行序的矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。扬声器渲染另查场景能力。无标志的 `dts_decode` 仍指 DCA。`ooa streams` 可从普通或分片 MP4 中选择 `dtsx` 或 `dtsy` 的 ACE 音轨。构建完整 CLI 时，`ooa capabilities` 的 `dts_native_ace_channel_mask` 表示当前库支持 ABI 1.81 的轨道位图，供 [`ooa inspect` 和 `ooa render`](formats/dts-uhd.md#文件检查和渲染)读取 `dtsx` 和 `dtsy` 完整混音轨。
 
 下例只需 [KISS FFT 固定版本的源码包](../third_party/kissfft/pinned.json)、[ETSI TS 103 491 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf) 的本地 PDF 和 Poppler 的 `pdftotext`。
 
@@ -118,7 +120,7 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 ### AC-4 ASF
 
-四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa_streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。ABI 1.64 起，该选项同时编译 [Part 2 直接对象和 OAMD](formats/ac4-oamd.md)，对应 `ac4_direct_objects`、`ac4_oamd`。从 1.79 起，ASF 还需报告 `ac4_oamd_precision`，支持[扩展精度位置](formats/ac4-oamd.md#扩展精度位置)。从 1.80 起还需报告 `ac4_oamd_zones`，提供[分区属性](formats/ac4-oamd.md#扬声器分区)和独立的点增益计算。1.82 起 ASF 另提供 `ac4_oamd_divergence` 和[水平发散目标增益](formats/ac4-scene.md#水平发散)。读取器交付增益处理前的 PCM 和所选更新。[扬声器渲染](formats/ac4-scene.md)还需启用 libear 的场景渲染路径。ABI 1.65 起，ASF 另提供 [A-JOC 静态下混](#ac-4-a-joc)。
+四种配置均可追加 `--with-ac4-asf`，为 `libooa` 和 `ooa streams` 启用 [AC-4 Part 1 SIMPLE/ASF 单声道、立体声、5.0、5.1、7.0 和 7.1 解码](formats/ac4.md#simpleasf-解码)。默认关闭。ABI 1.64 起，该选项同时编译 [Part 2 直接对象和 OAMD](formats/ac4-oamd.md)，对应 `ac4_direct_objects`、`ac4_oamd`。从 1.79 起，ASF 还需报告 `ac4_oamd_precision`，支持[扩展精度位置](formats/ac4-oamd.md#扩展精度位置)。从 1.80 起还需报告 `ac4_oamd_zones`，提供[分区属性](formats/ac4-oamd.md#扬声器分区)和独立的点增益计算。1.82 起 ASF 另提供 `ac4_oamd_divergence` 和[水平发散目标增益](formats/ac4-scene.md#水平发散)。读取器交付增益处理前的 PCM 和所选更新。[扬声器渲染](formats/ac4-scene.md)还需启用 libear 的场景渲染路径。ABI 1.65 起，ASF 另提供 [A-JOC 静态下混](#ac-4-a-joc)。
 
 本地构建 `core` 只需 [KISS FFT 131.2.0 源码包](../third_party/kissfft/pinned.json)和 [ETSI TS 103 190-1 V1.4.1 电子附件 ZIP](../third_party/etsi/ac4-asf-pinned.json)。将两份材料保留在本机，使用前核对[附件声明](../third_party/etsi/README.md#ts-103-190-1-的-ac-4-asf-码表)。已启用 ACE 或 JOC 时，ASF 复用同一个双精度 KISS FFT 前缀。
 
@@ -145,7 +147,7 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 | `--with-ac4-ajoc` | `ac4_direct_qmf`（1.75） | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_DIRECT_QMF` | [直接对象 QMF 时钟](formats/ac4.md#直接对象的-qmf-时钟) |
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive_core`（1.73） | `OOA_AC4_AJOC_ADAPTIVE_CORE` | [下混对象](formats/ac4-ajoc.md#自适应-core)与第一段 OAMD 更新 |
 
-自适应模式接收 1–16 路全频下混，最多重构 17 个全频动态对象，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa_streams decode ac4-ajoc-adaptive`。
+自适应模式接收 1–16 路全频下混，最多重构 17 个全频动态对象，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa streams decode ac4-ajoc-adaptive`。
 
 ABI 1.86 起，`--with-ac4-asf` 提供 [`ac4_playback`](HOST_API.md#ac-4-多节目切换)，同一会话内不同节目的输出模式分别受构建能力约束。
 
@@ -161,7 +163,7 @@ ABI 1.84 起，`--with-ac4-asf` 提供 `ac4_hfr`，覆盖直接对象与静态 A
 
 ABI 1.83 起，`--with-ac4-ajoc` 同时提供 `ac4_ajoc_group_timing`，支持[独立 OAMD 子流的组时序](formats/ac4-oamd.md#a-joc-组时序)。
 
-自适应 Core 采用 QMF 分析与合成，直接支持全部帧率索引 0–13。选择 Full 并单独使用任一重构模式标志时，C 读取器接收帧率索引 13。ABI 1.68 起，`--with-ac4-ajoc` 同时提供 `ac4_ajoc_rates`。要接收索引 0–12 的 48 kHz 输出，C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_RATES`，创建时将 `OOA_AC4_AJOC_RATES` 与所选对象模式标志按位或。Python 封装和 `ooa_streams` 在能力可用时自动启用。静态下混沿用 `OOA_AC4_AJOC_CORE`。
+自适应 Core 采用 QMF 分析与合成，直接支持全部帧率索引 0–13。选择 Full 并单独使用任一重构模式标志时，C 读取器接收帧率索引 13。ABI 1.68 起，`--with-ac4-ajoc` 同时提供 `ac4_ajoc_rates`。要接收索引 0–12 的 48 kHz 输出，C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_RATES`，创建时将 `OOA_AC4_AJOC_RATES` 与所选对象模式标志按位或。Python 封装和 `ooa streams` 在能力可用时自动启用。静态下混沿用 `OOA_AC4_AJOC_CORE`。
 
 `core --with-ac4-ajoc` 需要 KISS FFT、[两份 ETSI 电子附件和 Part 1 V1.4.1 PDF](../third_party/etsi/README.md#ts-103-190-的-ac-4-a-joc-码表与-qmf-窗)。将 Poppler 的 `pdftotext` 加入 `PATH`。从 1.65 升级时可复用两个 ZIP，Part 1 取自 ASF 的 `etsi-ac4-asf`，Part 2 取自 ISF 的 `etsi-isf`。该配置保持 `OOA_BUILD_JOC_SIGNAL=OFF`，只编译 ASF 和 A-JOC 所需的表。
 

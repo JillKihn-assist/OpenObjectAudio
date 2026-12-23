@@ -117,7 +117,7 @@ DTS-HD 和 TrueHD 共享 [Matroska 与 MP4 时间轴](../src/cli/timed_audio.cpp
 
 DTS-UHD 的[宿主索引](../include/ooa/dts_seek.hpp)在完整访问单元边界同时保存解码与场景渲染状态。读取器负责逻辑块和对象预测，渲染器负责各对象的扬声器增益与双耳滤波历史。不可变布局在副本间共享，恢复后按需创建独立计算器。静态双耳检查点只保存有数据的完整声道块、当前未满块和待交付输出，按原环形缓冲位置恢复。开启[头姿快照](HOST_API.md#双耳头姿快照)后，渲染器保留各滤波器共同使用的块边界姿态。索引的检查点共享预排的只读头姿轨迹，各自维护当前插值位置。文件读取与编辑时间轴由宿主管理。
 
-`ooa_transport_host` 使用独立的[传输 ABI](TRANSPORT_API.md)。发送端将已划分的访问单元封装为压缩载波。接收端把连续的 DTS Type IV 载波重组为物理访问单元并报告载波时钟。宿主在工作线程把压缩字节交给 `libooa`，分别管理传输和解码状态。启用队列后，工作线程发布整批周期并回收缓冲，单一消费线程按载波帧复制已发布的数据。`ooa_hdmi` 负责平台查询，独立静态库 [OOA::coreaudio_ac3](formats/hdmi.md#macos-iec-输出适配器) 和 [OOA::wasapi](formats/wasapi.md) 由宿主按需链接。离线载波检查与描述符生成可独立运行。
+`ooa_transport_host` 使用独立的[传输 ABI](TRANSPORT_API.md)。发送端将已划分的访问单元封装为压缩载波。接收端把连续的 DTS Type IV 载波重组为物理访问单元并报告载波时钟。宿主在工作线程把压缩字节交给 `libooa`，分别管理传输和解码状态。启用队列后，工作线程发布整批周期并回收缓冲，单一消费线程按载波帧复制已发布的数据。`ooa hdmi` 负责平台查询，独立静态库 [OOA::coreaudio_ac3](formats/hdmi.md#macos-iec-输出适配器) 和 [OOA::wasapi](formats/wasapi.md) 由宿主按需链接。离线载波检查与描述符生成可独立运行。
 
 ### 3.1 JOC 的首条处理路径
 

@@ -130,8 +130,8 @@ void report_metadata(const TruehdOamd& data, std::uint64_t au, std::uint64_t sam
 }
 
 constexpr auto usage =
-    "ooa_truehd_probe [--units] [--require-fourth | --require-dynamic]\n"
-    "                 [--embedded-oamd | --oamd payload.bin [--anchor-au N --sample-offset S]] input.thd\n"
+    "ooa probe [--units] [--require-fourth | --require-dynamic]\n"
+    "          [--embedded-oamd | --oamd payload.bin [--anchor-au N --sample-offset S]] input.thd\n"
     "Inspect TrueHD FBA file headers as JSON Lines. No PCM decoding.\n"
 #ifdef OOA_TRUEHD_CONTAINERS
     "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
@@ -142,7 +142,7 @@ constexpr auto usage =
     "plus S samples (nonnegative). The caller supplies both the payload and its timing.\n";
 } // namespace
 
-int main(int argc, char** argv) try {
+int ooa_truehd_probe_main(int argc, char** argv) try {
     TruehdRange selection;
     bool all_units = false, require_fourth = false, require_dynamic = false, embedded = false;
     const char* path = nullptr;

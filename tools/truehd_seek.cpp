@@ -23,9 +23,15 @@ using u64 = std::uint64_t;
 using Index = ooa::TruehdSeekIndex;
 
 constexpr auto usage =
-    "ooa_truehd_seek (--presentation 0|1|2|3 | --target LAYOUT) --ranges FILE\n"
-    "  [--profile NAME] [--interval FRAMES] [--max-checkpoints N] [--assume-au-offset]\n"
+    "ooa truehd seek --presentation 0|1|2|3 --ranges FILE\n"
+#ifdef OOA_TRUEHD_RENDER_COMMAND
+    "  Use --target LAYOUT instead of --presentation for rendering.\n"
+    "  [--profile NAME] [--assume-au-offset]\n"
+#ifdef OOA_HAVE_SCENE_BINAURAL
     "  --target binaural accepts --filters oar-ambient|oar-direct|oar-reverberant\n"
+#endif
+#endif
+    "  [--interval FRAMES] [--max-checkpoints N]\n"
 #ifdef OOA_TRUEHD_CONTAINERS
     "  [--stream N] [--segment N]  (zero-based stream, independent MKV clock segment)\n"
 #endif
@@ -276,7 +282,7 @@ public:
 };
 } // namespace
 
-int main(int argc, char** argv) {
+int ooa_truehd_seek_main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << usage;
         return 0;

@@ -4,8 +4,8 @@
 
 | 命令 | 适用输入 | 检查内容 |
 | --- | --- | --- |
-| `ooa_streams inspect mhas INPUT` | 从已知包边界开始的任意片段 | 包头、声明长度、标签取值和部分控制字段 |
-| `ooa_streams inspect mpegh INPUT` | 各音频流带初始配置的连续序列 | 分包检查、解码器配置目录、场景信息、帧与配置及裁剪的关联、预卷索引 |
+| `ooa streams inspect mhas INPUT` | 从已知包边界开始的任意片段 | 包头、声明长度、标签取值和部分控制字段 |
+| `ooa streams inspect mpegh INPUT` | 各音频流带初始配置的连续序列 | 分包检查、解码器配置目录、场景信息、帧与配置及裁剪的关联、预卷索引 |
 
 包数按传输包统计。配置包、音频帧包与场景信息包分别对应类型 1、2、3。一个访问单元可以同时带主流和多个子流的音频帧包，包数无法直接换算为 PCM 样本数或播放时长。同步包为可选项，包内的同步字节属于当前载荷。[ATSC A/342-3:2026-04 §5.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=12) 与 [Fraunhofer IIS 的 IEC 61937-13 说明](https://github.com/Fraunhofer-IIS/iec61937-13/wiki/Readers-guide-to-IEC61937%E2%80%9313) 分别说明了流封装与访问单元的组成。
 
@@ -108,7 +108,7 @@
 [库内读取器](mpegh-main.md#原生读取器)解码 48 kHz LC [单个声道组](mpegh-main.md#声道组和扬声器顺序)，支持单路、低频及成对元素。声道对支持共用和[左右独立选窗](mpegh-main.md#左右声道独立选窗)、KBD、TNS、共窗时逐组逐带 M/S、[相依帧、随机进入与预卷](mpegh-main.md#相依帧与随机进入)。ABI 1.65 的 `OOA_CAP_MPEGH_FD_SHORT` 标识长短窗切换能力。按[原生解码复现](mpegh-main.md#原生解码复现)生成测试流后，可用以下命令核对 13 个音频帧包的时钟。偏移 49 和 97 的两个包各自包含八个短窗，均报告 `frame_samples=1024`。窗序列和频谱由解码器读取，检查结果只给出帧级时序。
 
 ```sh
-build/ooa_streams inspect mpegh build/mpegh-windows/windows.mhas
+build/ooa streams inspect mpegh build/mpegh-windows/windows.mhas
 ```
 
 [独立的 Python 验证器](mpegh-main.md#独立验证器)在本地读取频带与算术表，限独立频域长窗的单个声道对。原生声道组、[低延迟点对象](mpegh-main.md#低延迟对象元数据)及[扩散端点](mpegh-main.md#对象扩散)可经 Python 交付通用场景渲染器。`mpegh-hoa` 可还原一至三阶固定环境声场。另可选用[本地节点构建](mpegh-main.md#方向与环境混合声场)处理方向信号。各输出模式可按码流解码[预测立体声](mpegh-main.md#预测立体声)。[场景交互](mpegh-main.md#场景交互)可执行基础预设和组控制。[位置和下混条件](mpegh-main.md#对象位置和下混条件)由宿主显式启用。高阶和可变分配仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。

@@ -9,13 +9,13 @@
 ## 检查与渲染
 
 ```sh
-ooa_streams inspect dts-uhd-objects input.dtsuhd
+ooa streams inspect dts-uhd-objects input.dtsuhd
 ooa inspect input.dtsuhd
 ooa render input.dtsuhd --target 7.1.4 --output room.wav
 ooa render input.dtsuhd --target binaural --output headphones.wav
 ```
 
-`ooa_streams` 输出的 `signals` 列出原始波形、派生声道和适配后声场分量的身份与峰值。`beds` 列出声道床的扬声器、增益和活动信息。`hoa` 给出[声场适配矩阵](#ambisonics-声场)、增益和分量顺序。`objects` 给出对应信号及各次更新的绝对样本、物理坐标和线性增益。坐标为右、前、上三个正轴。编码时间码另列为 `time_code`。完整 CLI 通过 [DTS C 接口](../HOST_API.md#dts-的-c-接口)读取场景，扬声器渲染要求 libear，双耳限 48 kHz，另须相应的 OAR 组件。用 `ooa capabilities` 检查实际构建。
+`ooa streams` 输出的 `signals` 列出原始波形、派生声道和适配后声场分量的身份与峰值。`beds` 列出声道床的扬声器、增益和活动信息。`hoa` 给出[声场适配矩阵](#ambisonics-声场)、增益和分量顺序。`objects` 给出对应信号及各次更新的绝对样本、物理坐标和线性增益。坐标为右、前、上三个正轴。编码时间码另列为 `time_code`。完整 CLI 通过 [DTS C 接口](../HOST_API.md#dts-的-c-接口)读取场景，扬声器渲染要求 libear，双耳限 48 kHz，另须相应的 OAR 组件。用 `ooa capabilities` 检查实际构建。
 
 ## 呈现响度与动态范围参数
 
@@ -74,7 +74,7 @@ ooa render input.dtsuhd --target 5.1 --dts-target-loudness -27 --dts-drc low --o
 
 ## 对象响度与交互控制
 
-`ooa inspect` 和 `ooa_streams inspect dts-uhd-objects` 在每帧的 `uhd_objects` 中列出对象 ID、所属呈现索引、内容类别、重要性、`loudness` 和 `interaction`。同一对象的多个位置共用一条记录。可用 `ooa capabilities` 的 `dts_uhd_object_metadata` 和 `dts_uhd_adjustments` 查询读取与调节能力。宿主入口见 [C 与 C++](../HOST_API.md#dts-uhd-对象属性与调节) 和 [Python](../PYTHON.md#dts-uhd-对象属性与交互范围)。
+`ooa inspect` 和 `ooa streams inspect dts-uhd-objects` 在每帧的 `uhd_objects` 中列出对象 ID、所属呈现索引、内容类别、重要性、`loudness` 和 `interaction`。同一对象的多个位置共用一条记录。可用 `ooa capabilities` 的 `dts_uhd_object_metadata` 和 `dts_uhd_adjustments` 查询读取与调节能力。宿主入口见 [C 与 C++](../HOST_API.md#dts-uhd-对象属性与调节) 和 [Python](../PYTHON.md#dts-uhd-对象属性与交互范围)。
 
 [ETSI TS 103 491 §7.8.11.9–12](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=97) 规定了两组独立的元数据。它们在对象首次登记时生效，预测帧继承，重新登记时按新定义读取。
 
@@ -101,7 +101,7 @@ ETSI 定义中心可移动的范围。上述点群旋转、极点处理与矩阵
 ## 选择节目
 
 ```sh
-ooa_streams inspect dts-uhd-objects input.dtsuhd --dts-uhd-presentation 1
+ooa streams inspect dts-uhd-objects input.dtsuhd --dts-uhd-presentation 1
 ooa inspect film.mp4 --stream 1 --dts-uhd-presentation 1
 ooa render film.mp4 --stream 1 --dts-uhd-presentation 1 --target 5.1 --output second.wav
 ```
@@ -180,7 +180,7 @@ DTS-UHD 可提前传送部分 XLL 数据，降低相邻访问单元（AU）的�
 3. **按播放时钟取数。** 当前目录中的 `0x40`、`0x41` 和 `0x42` 描述本帧逻辑波形。缓冲中的字节依次填入这些块，和当前对象元数据绑定。当前波形可来自多个物理包，一个包也可预载多帧。按 §6.4.16.5 使用 128 KiB，OOA 以交付当前帧后的留存量计容量。
 4. **等待和结束。** 等待时更新对象预测，保留 AU 时长并交付空场景。扬声器和双耳渲染沿同一时间轴推进，电平检测器从首次可播帧起算。到期音频不足，或文件结束时仍未取得首个可播帧，报告截断。已可播放的片段在末尾丢弃预取的未来字节，输出时长只计算有目录的 AU。重置后重新建立同步。
 
-使用 `ooa capabilities` 的 `dts_uhd_pbr` 查询当前库。`ooa inspect` 和 `ooa_streams inspect dts-uhd-objects` 在启用时逐帧列出 `uhd_pbr`。[C 宿主](../HOST_API.md#dts-uhd-xll-峰值码率缓冲)与 [Python](../PYTHON.md#dts-uhd-xll-峰值码率缓冲)可读取相同状态。MP4 轨道探测从首包核对时钟和呈现，首次取得真实波形时核对波形数量。
+使用 `ooa capabilities` 的 `dts_uhd_pbr` 查询当前库。`ooa inspect` 和 `ooa streams inspect dts-uhd-objects` 在启用时逐帧列出 `uhd_pbr`。[C 宿主](../HOST_API.md#dts-uhd-xll-峰值码率缓冲)与 [Python](../PYTHON.md#dts-uhd-xll-峰值码率缓冲)可读取相同状态。MP4 轨道探测从首包核对时钟和呈现，首次取得真实波形时核对波形数量。
 
 [自写信号](../../tests/fixtures/dts_uhd_pbr.hpp)覆盖 48 和 192 kHz。每条流有八个 AU，前三个等待，第四个开始从环绕方位交付当前音频。最后一包只发送四个音频字节。[目录测试](../../tests/dts_uhd_directory_tests.cpp)覆盖完整头、拆分头、跨包校验、缓冲上限与快照寿命。[区间导出](../../tests/dts_seek_cli.py)比较预取、普通和分片 MP4 编辑后的 PCM。48 kHz 双耳另与显式编码起始静音的信号对照。商业编码器的调度和设备端效果仍待验证。
 
@@ -199,7 +199,7 @@ DTS-UHD 可提前传送部分 XLL 数据，降低相邻访问单元（AU）的�
 若输入按掩码从低位到高位排列、成对声道左先右后，可显式选择 `mask`。例如 5.1 的组掩码为 `0x0f`，波形依次为 C、L、R、Ls、Rs、LFE1。MP4 的扬声器掩码为 `0x3f`，只标识输出集合。宿主通过[声道床接口](../HOST_API.md#dts-uhd-声道床)读取实际绑定。
 
 ```sh
-ooa_streams inspect dts-uhd-objects bed.dtsuhd --dts-bed-order mask
+ooa streams inspect dts-uhd-objects bed.dtsuhd --dts-bed-order mask
 ooa inspect bed.mp4 --dts-bed-order mask
 ooa render bed.mp4 --dts-bed-order mask --target 5.1 --output bed.wav
 ```
@@ -226,7 +226,7 @@ ooa render bed.mp4 --dts-bed-order mask --target 5.1 --output bed.wav
 
 类型 7 的槽位按源索引编号。即使位置列表重新排序或暂时移除位置 0，同一个活动对象的矩阵仍只混入一次波形。空系数表让其余位置在命中布局时以零为目标。布局失配时，各位置按当前坐标、活动标志和对象增益渲染。槽位分配是 OOA 表达共享矩阵的方式。
 
-解码器将同一对象的矩阵保存在各 `DtsUhdSource::rem` 共用的只读轨道中。CLI 的 `elements[].layout_mixes` 与 `ooa_streams` 的 `objects[].layout_mixes` 报告各元素的候选和信号编号。宿主复制场景时需保留空行及位置更新，见[按布局替换混音](../HOST_API.md#按布局替换混音)。
+解码器将同一对象的矩阵保存在各 `DtsUhdSource::rem` 共用的只读轨道中。CLI 的 `elements[].layout_mixes` 与 `ooa streams` 的 `objects[].layout_mixes` 报告各元素的候选和信号编号。宿主复制场景时需保留空行及位置更新，见[按布局替换混音](../HOST_API.md#按布局替换混音)。
 
 ### 矩阵系数的时间演进
 
@@ -276,7 +276,7 @@ ooa render scene.dtsuhd --target 5.1 --dts-screen none --output original.wav
 
 B 格式的 W 系数 k 取自 [ETSI 表 5-1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=37) 的常量 `62725 / 32768`。[AmbiX 论文 §4.2.1](https://ambisonics.iem.at/proceedings-of-the-ambisonics-symposium-2011/ambix-a-suggested-ambisonics-format#page=5) 的换算取 √2。两者相差约 2.63 dB，影响适配器 1、2 的全向分量。厂商码流上的约定待核对。
 
-`ooa_streams inspect dts-uhd-objects` 的 `hoa` 记录列出 `adapter`、`order`、`chunk`、`first_waveform`、`waveforms`、逐期 `gains` 和稀疏 `matrix`。其中 `input` 从对象第一条输入波形起编号。活动对象的 `acn_signals` 按 ACN 排列。每行都占有一个分量，空行对应数学零，确保[通用 HOA 渲染器](../rendering.md#hoa)按完整阶数归一化。点对象复用同一波形时仍读取独立的原始平面。
+`ooa streams inspect dts-uhd-objects` 的 `hoa` 记录列出 `adapter`、`order`、`chunk`、`first_waveform`、`waveforms`、逐期 `gains` 和稀疏 `matrix`。其中 `input` 从对象第一条输入波形起编号。活动对象的 `acn_signals` 按 ACN 排列。每行都占有一个分量，空行对应数学零，确保[通用 HOA 渲染器](../rendering.md#hoa)按完整阶数归一化。点对象复用同一波形时仍读取独立的原始平面。
 
 按[§7.8.11.19.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=110)，声场的[渲染例外矩阵](#渲染例外矩阵)已包含适配变换。布局匹配时直接混合原始波形，保留 ACN 平面供其他布局使用。
 
@@ -310,7 +310,7 @@ ooa render input.dtsuhd --dts-scale text-19 --dts-object 7 --target binaural --r
 
 四档全省略时，三种模式均保留原有电平。规范要求的解码器自主缩放、定点舍入和厂商等价性尚待验证。
 
-- `ooa_streams inspect dts-uhd-objects` 展示缩放前的场景。`presentation_scale.applied` 为 `false`，`layouts` 按码流顺序 11、7、5、2 给出原码与继承来源。
+- `ooa streams inspect dts-uhd-objects` 展示缩放前的场景。`presentation_scale.applied` 为 `false`，`layouts` 按码流顺序 11、7、5、2 给出原码与继承来源。
 - `ooa capabilities` 的 `dts_uhd_presentation_scale` 报告手动映射能力。完整 CLI 在输入行记录显式规则 `dts_scale`。有表的帧在 `presentation_scale` 中按宿主顺序 2、5、7、11 报告 `codes` 和 `gains`，缺席的原码为 `null`。同一场景可送往不同输出布局，各自选择乘数。
 - [C 和 C++ 接口](../HOST_API.md#dts-uhd-呈现增益)及 [Python 封装](../PYTHON.md#dts-uhd-呈现缩放)支持与对象选择、点索引规则、重置和快照组合使用。
 
@@ -318,7 +318,7 @@ ooa render input.dtsuhd --dts-scale text-19 --dts-object 7 --target binaural --r
 
 按 [TS 103 491 §7.3.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=70) 和 [§§7.8.7–9](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=89)，ID 224–255 表示组。每组按顺序引用同块中已定义的 1 至 32 个对象或子组。默认掩码的最低位对应首项。解码器按打包的逆序展开活动组，父组先决定子组的活动状态，掩码中的 0 和 1 都会覆盖原状态。被组引用的普通对象由组决定是否启用。多个活动组写入同一对象时，较早打包的组最后写入。
 
-静态组持续到下一同步帧，组内的动态成员可更新参数且须持续存在。动态组可以沿用引用列表、只改掩码，或同时更换列表和掩码。OOA 按当前帧顺序排列传输的组，将继承的静态组依原顺序放在仍然存在的前序组之后，再校验引用方向。`ooa_streams` 的 `groups` 列出该顺序、组 ID、静态标志、成员、掩码及应用父组前后的活动状态。
+静态组持续到下一同步帧，组内的动态成员可更新参数且须持续存在。动态组可以沿用引用列表、只改掩码，或同时更换列表和掩码。OOA 按当前帧顺序排列传输的组，将继承的静态组依原顺序放在仍然存在的前序组之后，再校验引用方向。`ooa streams` 的 `groups` 列出该顺序、组 ID、静态标志、成员、掩码及应用父组前后的活动状态。
 
 [TS 103 491 §7.8.7](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=90) 给出了两个对象共用波形的示例。OOA 把波形保存为一个 PCM 平面，所有引用都指向同一个 `SignalId`。按 [TS 103 584 §6.5.1](https://www.etsi.org/deliver/etsi_ts/103500_103599/103584/01.01.01_60/ts_103584v010101p.pdf#page=35) 的逐对象混合顺序，每个活动对象按各自的位置、增益与平滑历史计算贡献，最后累加到输出。多个对象指向同一个扬声器时也保留叠加电平。混音需要预留峰值余量。
 
@@ -363,12 +363,12 @@ ooa render film.mp4 --stream 1 --dts-object 255 --target binaural --ranges range
 仅在编码器规则已知时指定读法。两种读法有可能都能解码，得到的声源位置却不同。下例适用于以点数计算位宽的码流。
 
 ```sh
-ooa_streams inspect dts-uhd-objects input.dtsuhd --dts-source-index count
+ooa streams inspect dts-uhd-objects input.dtsuhd --dts-source-index count
 ooa inspect input.dtsuhd --dts-source-index count
 ooa render input.dtsuhd --dts-source-index count --dts-object 7 --target 5.1 -o points.wav
 ```
 
-`ooa_streams` 在规则已确定的帧中报告 `dts_source_index`。完整 CLI 的 `ooa capabilities` 通过 `dts_uhd_source_index` 报告手动选择能力，`inspect` 和 `render` 在输入记录中标出显式规则。规则同样适用于普通和分片 MP4、区间导出、[C 与 C++ 宿主](../HOST_API.md#dts-uhd-点索引位宽)及 [Python 读取器](../PYTHON.md#类型-7-的点索引位宽)。
+`ooa streams` 在规则已确定的帧中报告 `dts_source_index`。完整 CLI 的 `ooa capabilities` 通过 `dts_uhd_source_index` 报告手动选择能力，`inspect` 和 `render` 在输入记录中标出显式规则。规则同样适用于普通和分片 MP4、区间导出、[C 与 C++ 宿主](../HOST_API.md#dts-uhd-点索引位宽)及 [Python 读取器](../PYTHON.md#类型-7-的点索引位宽)。
 
 [双解码测试](../../tests/fixtures/dts_uhd_multipoint.hpp)的两个点共用一条波形。`last-index` 将第二个点的仰角解为 −78°，`count` 将第一个点的方位角解为 −27°。这组自写信号用于验证坐标、点停用、波形绑定和渲染差异。厂商编码器实际采用的位宽仍待核对。
 
@@ -387,7 +387,7 @@ ooa render input.dtsuhd --dts-source-index count --dts-object 7 --target 5.1 -o 
 点数从 3 增至 5 时只登记索引 3、4。随后降到 3 再恢复到 5 属于旧点重启，三种模式都沿用已登记的位置参数。选择错误的读法可能仍能解析完整个块，宿主应以编码端的约定为准。该选项独立于索引位宽，适用于裸流、普通和分片 MP4 以及区间导出。
 
 ```sh
-ooa_streams inspect dts-uhd-objects input.dtsuhd --dts-new-points point-start
+ooa streams inspect dts-uhd-objects input.dtsuhd --dts-new-points point-start
 ooa inspect input.dtsuhd --dts-new-points point-start
 ooa render input.dtsuhd --dts-new-points point-start --target 5.1 -o points.wav
 ```

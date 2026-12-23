@@ -1,0 +1,67 @@
+name: Distribution smoke tests
+
+'on':
+  pull_request:
+    paths: ['packaging/**', 'tools/apt_repo.py', '.github/workflows/distribution.yml', 'cmake/**',
+            'CMakeLists.txt', 'python/ooa/__init__.py']
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  debian-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the core packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv
+          cp -R packaging/debian debian
+          dpkg-buildpackage -b -us -uc -j3
+      - name: Sign a local APT suite with an ephemeral test key
+        run: |
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'gpgconf --kill all; rm -rf "$GNUPGHOME"' EXIT
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'OOA CI <ci@example.invalid>' ed25519 sign 1d
+          key="$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')"
+          python3 -B tools/apt_repo.py --suite noble --key "$key" --output /tmp/ooa-apt ../*.deb
+      - name: Install through APT and run the C and Python consumers
+        run: |
+          echo 'deb [signed-by=/tmp/ooa-apt/ooa-archive-keyring.gpg] file:/tmp/ooa-apt noble main' >/tmp/ooa.list
+          opts=(-o Dir::Etc::sourcelist=/tmp/ooa.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
+          sudo apt-get "${opts[@]}" update
+          sudo apt-get "${opts[@]}" install --no-install-recommends -y ooa libooa-dev
+          /usr/bin/python3 -B packaging/test_install.py /usr
+          sudo dpkg --audit
+
+  homebrew:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test the local formula
+        run: |
+          tap="$(brew --repository)/Library/Taps/ooa/homebrew-local"
+          mkdir -p "$tap/Formula"
+          git archive --format=tar.gz --prefix=OpenObjectAudio/ -o "$RUNNER_TEMP/source.tar.gz" HEAD
+          python3 -B packaging/homebrew/formula.py "$RUNNER_TEMP/source.tar.gz" > "$tap/Formula/libooa.rb"
+          if brew command trust >/dev/null 2>&1; then
+            brew trust --formula ooa/local/libooa
+          fi
+          brew install --build-from-source ooa/local/libooa
+          brew test ooa/local/libooa
+          brew linkage --test ooa/local/libooa
+          python3 -B packaging/test_install.py "$(brew --prefix ooa/local/libooa)"

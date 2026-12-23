@@ -4,16 +4,16 @@
 
 ## 码流工具
 
-`ooa_streams inspect dts-uhd INPUT` 检查帧目录（FTOC）和时钟，按声明长度跳过元数据及音频。此命令可在默认构建中使用。实验性 [IEC 61937 多突发封装](../TRANSPORT_API.md#dts-uhd-多突发)也可直接读取完整混音及 MP4 的 `dtsx`、`dtsy` 轨。
+`ooa streams inspect dts-uhd INPUT` 检查帧目录（FTOC）和时钟，按声明长度跳过元数据及音频。此命令可在默认构建中使用。实验性 [IEC 61937 多突发封装](../TRANSPORT_API.md#dts-uhd-多突发)也可直接读取完整混音及 MP4 的 `dtsx`、`dtsy` 轨。
 
 [SDK 配方](../SDK_BUILD.md#dts-uhd-ace)的 `--config core --with-dts-ace` 启用实验性 ACE 解码。也可通过 CMake 单独构建，提供[第 10 章数值表](../../third_party/etsi/README.md#ts-103-491-的-ace-解码表)和双精度 KISS FFT。独立解码只依赖这两项和 OOA 自身模块。[C ABI 1.23](../HOST_API.md#dts-uhd-ace-声道混合) 和 [Python](../PYTHON.md#dts-uhd-ace-声道混音) 使用相同的原生解码器，容器选轨由宿主负责。
 
 ```sh
-ooa_streams inspect dts-ace input.dtsx
-ooa_streams decode dts-ace input.dtsx audio.f32le
-ooa_streams decode dts-ace input.dtsx tail.f32le --preroll 93
-ooa_streams inspect dts-ace input.mp4 --coded-stream 1
-ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
+ooa streams inspect dts-ace input.dtsx
+ooa streams decode dts-ace input.dtsx audio.f32le
+ooa streams decode dts-ace input.dtsx tail.f32le --preroll 93
+ooa streams inspect dts-ace input.mp4 --coded-stream 1
+ooa streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 ```
 
 `inspect dts-ace` 在 FTOC 之后继续核对元数据、流组成、带宽、各段长度和填充。同步帧列出布局。预测帧继承最近的配置。频谱、低频和时域信号由 `decode` 检查和恢复。输入须从同步帧开始。解码错误会报告当前 AU 的字节偏移，撤销本次创建的 PCM 文件，保留已写入的[逐流诊断](#向量分区与顶端频带)。
@@ -39,7 +39,7 @@ ooa_streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 
 ## 裸流同步定位
 
-`ooa_streams inspect dts-uhd-sync INPUT` 从原始 DTS-UHD 字节流中查找完整声道混合或通用混合的同步 AU。每个同步点输出一行 JSON。`offset` 从文件起点计，`skipped_bytes` 只计首次锁定前或失步后跳过的字节。扫描器保留一个物理 AU，检查下一帧或读到 EOF 后再报告当前同步点。空输入及找不到完整同步点时均输出零行。
+`ooa streams inspect dts-uhd-sync INPUT` 从原始 DTS-UHD 字节流中查找完整声道混合或通用混合的同步 AU。每个同步点输出一行 JSON。`offset` 从文件起点计，`skipped_bytes` 只计首次锁定前或失步后跳过的字节。扫描器保留一个物理 AU，检查下一帧或读到 EOF 后再报告当前同步点。空输入及找不到完整同步点时均输出零行。
 
 正常锁定时按物理帧长前进。后继帧解析失败时，先尝试在预计位置接入新流，以适应采样率或混合类型切换。如果上一包的尾部丢了字节，后继同步字可能已经落在上一包的声明范围内。扫描器会回查上一包的载荷，只接受起点在载荷内、终点跨过原边界的完整同步 AU。此时上一包作为损坏数据计入 `skipped_bytes`。完整落在载荷内部的标记或帧按原载荷处理。
 
@@ -94,9 +94,9 @@ ooa render mix.dtsx --dts-ace-spectral-profile envelope_v1 --dts-ace-prediction 
 
 ## 内联响度与动态范围参数
 
-[ETSI TS 103 491 表 7-7 至 7-9](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=74) 规定完整声道混合直接在同步帧中传输一组完整节目的响度测量和三档 DRC 参数。读取到最后一档参数后紧接对象表示和声道掩码，按位衔接。字段换算与 [XLL 呈现参数](dts-uhd-objects.md#呈现响度与动态范围参数)共用。预测帧继承当前设置，下一同步帧可更新或清空。默认 PCM 保留原始电平。声道绑定完整时，[宿主渲染器](../HOST_API.md#dts-uhd-播放电平)可按[播放电平策略](dts-uhd-objects.md#播放电平)应用目标响度和显式压缩曲线。`ooa_streams decode dts-ace` 仍交付解码电平。
+[ETSI TS 103 491 表 7-7 至 7-9](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=74) 规定完整声道混合直接在同步帧中传输一组完整节目的响度测量和三档 DRC 参数。读取到最后一档参数后紧接对象表示和声道掩码，按位衔接。字段换算与 [XLL 呈现参数](dts-uhd-objects.md#呈现响度与动态范围参数)共用。预测帧继承当前设置，下一同步帧可更新或清空。默认 PCM 保留原始电平。声道绑定完整时，[宿主渲染器](../HOST_API.md#dts-uhd-播放电平)可按[播放电平策略](dts-uhd-objects.md#播放电平)应用目标响度和显式压缩曲线。`ooa streams decode dts-ace` 仍交付解码电平。
 
-`ooa_streams inspect dts-ace`、[C 接口](../HOST_API.md#dts-uhd-呈现响度与动态范围参数)及 [Python](../PYTHON.md#dts-uhd-呈现响度与动态范围参数)以 `uhd_static_metadata` 输出 0 或 1 条记录。内联数据以 `packet_bytes=0` 标记，`packet_count` 和 `packets_received` 均为 1。C 读取器在预读和末尾排空时，按实际交付 PCM 的访问单元返回对应参数。
+`ooa streams inspect dts-ace`、[C 接口](../HOST_API.md#dts-uhd-呈现响度与动态范围参数)及 [Python](../PYTHON.md#dts-uhd-呈现响度与动态范围参数)以 `uhd_static_metadata` 输出 0 或 1 条记录。内联数据以 `packet_bytes=0` 标记，`packet_count` 和 `packets_received` 均为 1。C 读取器在预读和末尾排空时，按实际交付 PCM 的访问单元返回对应参数。
 
 §7.5.2.1 规定完整声道混合省略四个呈现增益标志。读取器也兼容表 7-5 的四个零标志前缀。若同一组位可以解作带显式掩码的短头，亦可解作含内联响度的长头，先按各自的必需字段和声道组成核对两种解释。两者均成立时，使用 MP4 的 `udts` 掩码和显式提供的完整编码顺序筛选，只有唯一匹配的布局可以继续。证据不足或冲突时返回 `unsupported_ace_metadata_prefix`。例如 `01 07 20 00 00` 的两种解释分别指向后上中置和前中置。
 
@@ -108,7 +108,7 @@ ooa render mix.dtsx --dts-ace-spectral-profile envelope_v1 --dts-ace-prediction 
 
 [§7.8.11.22](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=114) 规定对象 256 的增益作用于完整混音的全部波形，含 LFE。同步帧首个元数据采样点按[表 5-3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=40)读取更新标志，省略增益或更新标志为零时取单位值。预测帧继承到下一个同步帧。六位索引按[§5.2.2.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=37)换算成 Q15 线性乘数。码 0 为静音，54 为 23170/32768，60 为单位增益。码 61 至 63 返回 `invalid_ace_object_gain`。
 
-`ooa_streams inspect dts-ace` 的 `object_gain` 逐 AU 给出线性乘数。`decode dts-ace` 与 `frame_signal` 交付增益前的 PCM。ABI 1.66 起，非单位值通过[场景输出增益](../HOST_API.md#场景输出增益)交付，唯一表项的 `full_band_channels` 为 `UINT32_MAX`。声道绑定完整时，渲染器在混音后、响度调整和动态范围压缩前应用一次。增益随所交付的 PCM 对齐，跨同步帧的前瞻保留前一帧的值。
+`ooa streams inspect dts-ace` 的 `object_gain` 逐 AU 给出线性乘数。`decode dts-ace` 与 `frame_signal` 交付增益前的 PCM。ABI 1.66 起，非单位值通过[场景输出增益](../HOST_API.md#场景输出增益)交付，唯一表项的 `full_band_channels` 为 `UINT32_MAX`。声道绑定完整时，渲染器在混音后、响度调整和动态范围压缩前应用一次。增益随所交付的 PCM 对齐，跨同步帧的前瞻保留前一帧的值。
 
 两条独立单声道流的元数据 `01 07 40 00 3f 00` 可作两种解释。[普通和分片 MP4 测试](../../tests/dts_ace_mp4.py)用 `udts` 掩码 `0x01800000` 选出后上左右声道和单位增益，用 `0x00000006` 选出前方左右声道和增益 26029/32768。两种解释的原始波形相同。
 
@@ -116,7 +116,7 @@ ooa render mix.dtsx --dts-ace-spectral-profile envelope_v1 --dts-ace-prediction 
 
 ## 渲染例外矩阵
 
-ABI 1.67 在完整混音对象 256 上支持 1–4 组候选矩阵。每个矩阵指定目标扬声器和每条全频波形到这些扬声器的有符号或无符号系数。检查工具 `ooa_streams inspect dts-ace` 对含矩阵的 AU 报告 `rem_matrix_count` 和 `smoothing_code`。文件解码工具始终输出原始波形。
+ABI 1.67 在完整混音对象 256 上支持 1–4 组候选矩阵。每个矩阵指定目标扬声器和每条全频波形到这些扬声器的有符号或无符号系数。检查工具 `ooa streams inspect dts-ace` 对含矩阵的 AU 报告 `rem_matrix_count` 和 `smoothing_code`。文件解码工具始终输出原始波形。
 
 [表 7-36 和 §7.8.11.30.9](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=120)规定按全频波形读取输入行，输出列从目标掩码的低位起展开，同一对左先右后。ACE 多流与输入行的对应关系需由制作记录确认。两种顺序在宿主中分别声明。
 
@@ -146,7 +146,7 @@ OOA 核对低频数与全频波形总数，每条立体声流须能分配到一�
 | 5.1.4 | 低频、一条单声道、四条立体声 | LFE、FC | `LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR` |
 | 5.1.4 | 低频、三条单声道、三条立体声 | LFE | `LFE,TBR,FC,TBL,Ls,Rs,TFL,TFR,FL,FR` |
 
-`ooa_streams inspect dts-ace` 和 `ooa_streams decode dts-ace` 接受 `--ace-source-order`。用逗号分隔各编码位置，依次列出低频、独立单声道、每条立体声流的左、右成员。独立单声道按实际顺序列出。确定全部角色后，显式指定顺序的 PCM 按 `declared_speakers` 输出。
+`ooa streams inspect dts-ace` 和 `ooa streams decode dts-ace` 接受 `--ace-source-order`。用逗号分隔各编码位置，依次列出低频、独立单声道、每条立体声流的左、右成员。独立单声道按实际顺序列出。确定全部角色后，显式指定顺序的 PCM 按 `declared_speakers` 输出。
 
 [C 接口](../HOST_API.md#dts-uhd-ace-声道混合)使用 `ace.source_roles` 提交同一顺序。缺少完整绑定时，`OOA_DTS_ACE_PARTIAL` 只交付编码平面，`coded_known_mask` 标识已知角色，`scene_bound` 为零。同步帧改变流分组时应分段解码。`dts_reset` 保留现有外部顺序，更新顺序需新建读取器。
 
@@ -155,7 +155,7 @@ OOA 核对低频数与全频波形总数，每条立体声流须能分配到一�
 下例的 5.1 测试流先编码环绕对，后编码前置对。输出顺序为 `FC,FL,FR,Ls,Rs,LFE`。
 
 ```sh
-ooa_streams decode dts-ace surround.dtsx mapped.f32le --ace-source-order LFE,FC,Ls,Rs,FL,FR
+ooa streams decode dts-ace surround.dtsx mapped.f32le --ace-source-order LFE,FC,Ls,Rs,FL,FR
 ```
 
 ### 部分声道提示
@@ -165,7 +165,7 @@ ooa_streams decode dts-ace surround.dtsx mapped.f32le --ace-source-order LFE,FC,
 在前述 5.1 示例中，第 4 条信号为 `Rs`，可确定第 3 条为 `Ls`。剩下的一对只能是前置左右。两种工具使用各自 `inspect` 输出的角色名。
 
 ```sh
-ooa_streams inspect dts-ace surround.dtsx --ace-source-order _,_,_,Rs,_,_
+ooa streams inspect dts-ace surround.dtsx --ace-source-order _,_,_,Rs,_,_
 ooa render surround.dtsx --target 5.1 --output surround.wav \
   --dts-ace-order _,_,_,surround_right,_,_
 ```
@@ -174,7 +174,7 @@ ooa render surround.dtsx --target 5.1 --output surround.wav \
 
 ## 长时预测标志
 
-`ooa_streams decode dts-ace` 的 `--ace-lts-flag` 单独选择长时预测系数的标志读法。它作用于当前帧和前一帧均启用了长时预测的预测流。绝对延迟、差分延迟、位分配参数和解码器的预卷行为均沿用原有规则。
+`ooa streams decode dts-ace` 的 `--ace-lts-flag` 单独选择长时预测系数的标志读法。它作用于当前帧和前一帧均启用了长时预测的预测流。绝对延迟、差分延迟、位分配参数和解码器的预卷行为均沿用原有规则。
 
 | 选项 | 标志为 0 | 标志为 1 |
 | --- | --- | --- |
@@ -193,10 +193,10 @@ ooa render surround.dtsx --target 5.1 --output surround.wav \
 
 ## 首轮精化
 
-`ooa_streams decode dts-ace` 可用 `--ace-refinement` 比较三种位宽计算规则。此选项与 `--ace-prediction` 独立，整条流使用固定组合。C 接口、Python 和文件渲染默认使用 `per-band`，[`envelope_v1`](#宿主频谱配置) 使用 `per-bin-tail`。
+`ooa streams decode dts-ace` 可用 `--ace-refinement` 比较三种位宽计算规则。此选项与 `--ace-prediction` 独立，整条流使用固定组合。C 接口、Python 和文件渲染默认使用 `per-band`，[`envelope_v1`](#宿主频谱配置) 使用 `per-bin-tail`。
 
 ```sh
-ooa_streams decode dts-ace input.dtsx audio.f32le --ace-refinement per-bin-tail
+ooa streams decode dts-ace input.dtsx audio.f32le --ace-refinement per-bin-tail
 ```
 
 对一个已编码频带，令 `q` 为精化前配额，`N` 为每声道频点数乘流内声道数，`v = q/N + delta`。`delta` 和 `boost` 分别来自[表 10-4、10-5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=221)和[表 10-11](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=225)。按下表给 `v` 加上增量，取最近整数，半位向上，再限制到 0 至 `min(8, floor(q/有效声道数))`。每个有效声道各读一次该位宽的精化码。
@@ -213,10 +213,10 @@ ooa_streams decode dts-ace input.dtsx audio.f32le --ace-refinement per-bin-tail
 
 ## 掩蔽估算
 
-[表 9-63](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=175)给出了从突出量到预算增量的换算与限幅，原文中 `compute_unmasked_levels` 的具体算法待确认。`ooa_streams decode dts-ace` 用 `--ace-masking` 比较两种 OOA 估算。选项对整条流固定，直接作用于模型 0、2 和 3，后续差分预测沿用相应配额。C、Python 和 `ooa` 文件渲染默认使用 `peak`，也可选择[实验配置 `envelope_v1`](#宿主频谱配置)。
+[表 9-63](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=175)给出了从突出量到预算增量的换算与限幅，原文中 `compute_unmasked_levels` 的具体算法待确认。`ooa streams decode dts-ace` 用 `--ace-masking` 比较两种 OOA 估算。选项对整条流固定，直接作用于模型 0、2 和 3，后续差分预测沿用相应配额。C、Python 和 `ooa` 文件渲染默认使用 `peak`，也可选择[实验配置 `envelope_v1`](#宿主频谱配置)。
 
 ```sh
-ooa_streams decode dts-ace input.dtsx audio.f32le --ace-masking envelope \
+ooa streams decode dts-ace input.dtsx audio.f32le --ace-masking envelope \
   --ace-prediction unary21 --ace-refinement per-bin-tail --ace-partition centered
 ```
 
@@ -446,7 +446,7 @@ AU 164 第 9、10 带都没有局部峰值调整，共用 Q10 截距。区间传
 
 ### 向量分区与顶端频带
 
-给 `ooa_streams decode dts-ace` 加上 `--ace-trace FILE`，工具会新建 JSON Lines 文件，每条全频流写一行，包括预卷。路径已存在时命令报错。以下位置均从零计。
+给 `ooa streams decode dts-ace` 加上 `--ace-trace FILE`，工具会新建 JSON Lines 文件，每条全频流写一行，包括预卷。路径已存在时命令报错。以下位置均从零计。
 
 | 字段 | 含义 |
 |---|---|
@@ -462,7 +462,7 @@ AU 164 第 9、10 带都没有局部峰值调整，共用 Q10 截距。区间传
 全频载荷读码出错时，最后一行附上 `failed_stream`、`failed_bit` 和 `error`。位偏移指向报错时的读指针，标准错误输出也会报告流号和读指针。帧目录和低频载荷错误沿用 AU 级报告。
 
 ```sh
-ooa_streams decode dts-ace input.dtsx out.f32le --ace-prediction unary21 \
+ooa streams decode dts-ace input.dtsx out.f32le --ace-prediction unary21 \
   --ace-refinement per-bin-tail --ace-partition centered --ace-trace trace.jsonl
 python3 -B tools/dts_ace_mono.py build/ooa_streams --androidx input.dtsx --pdf ts_103491v010201p.pdf --partition centered
 ```
@@ -640,7 +640,7 @@ AU 138 的第 15、16 带宽度均为 48。设逐带上升时 Eᵢ = a Eᵢ₋�
 
 ### 向量分区与中侧预算
 
-`ooa_streams decode dts-ace` 的 `--ace-partition` 选择频谱向量的分区预算与索引顺序，JSON 字段为 `vector_partition`。默认 `joint` 沿用合并向量的长度和[表 10-16](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=227)的分裂阈值。C 与 Python 宿主默认使用 `joint`，[`envelope_v1`](#宿主频谱配置) 使用 `centered`。实验值 `component` 和 [`centered`](#长窗的带内索引) 共用以下两项规则。
+`ooa streams decode dts-ace` 的 `--ace-partition` 选择频谱向量的分区预算与索引顺序，JSON 字段为 `vector_partition`。默认 `joint` 沿用合并向量的长度和[表 10-16](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=227)的分裂阈值。C 与 Python 宿主默认使用 `joint`，[`envelope_v1`](#宿主频谱配置) 使用 `centered`。实验值 `component` 和 [`centered`](#长窗的带内索引) 共用以下两项规则。
 
 - [表 9-89](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=190)的调用列出两个分量长度及合并长度的对数。[表 9-94、9-95](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=194)只接收一个长度。设合并长度为 n，定义 d 为两个子向量中较短者的长度。量化级数按 n 计算。两条 d 维单位向量各有 d−1 个自由度，故以 `round(−(d−1) × β)` 估计两侧的位数差，β 取镜像后的 Q11 对数比。该方法同时用于中侧分区和频带内递归分区。奇数长度取较短者属于工程约定。
 - 普通精度下，[表 9-107](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=202)限制单个金字塔的预算。将该限制用于分裂判断，4、5、6 维分别在超过 23、29、35 位时分裂。原有深度上限和高精度阈值保持不变。
