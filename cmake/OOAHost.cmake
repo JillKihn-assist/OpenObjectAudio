@@ -470,6 +470,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/adm_matrix_controls.py" ${ooa_sxml_args})
         add_test(NAME ooa.adm_matrix_fir COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/adm_matrix_fir.py" ${ooa_sxml_args})
+        add_test(NAME ooa.adm_serial_live_matrix COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/adm_serial_live_matrix.py" ${ooa_sxml_args})
         if(TARGET ooa_renderer)
             add_test(NAME ooa.adm_allocentric COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/adm_allocentric.py" ${ooa_sxml_args})
