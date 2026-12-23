@@ -249,9 +249,10 @@ std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexc
     if (!presentation) {
         if (hd.requires_presentation())
             return "unsupported_dts_exss_selection_required";
-        // A sole embedded Core still needs an active asset declaration,
-        // including on AUs that carry only a fragment of the selected frame.
-        if (unit.asset().components[0].kind != DtsHdComponentKind::core) return {};
+        // Even a sole asset determines its own Core reference. Resolve it
+        // exactly as programme zero so independent XLL and LBR assets do
+        // not inherit a physically adjacent Core during buffering.
+        if (!unit.has_hd()) return {};
     }
     const auto index = presentation.value_or(0);
     if (index >= hd.presentation_count) return "unsupported_dts_exss_presentation";

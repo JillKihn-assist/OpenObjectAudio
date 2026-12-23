@@ -118,12 +118,6 @@ def main():
     if args.opus_reference:
         options = OPUS_REFERENCE_OPTIONS
     else:
-        # MPEG-H consumes generated data outside the upstream source tree.
-        extractor = recipe.with_name("extract_mpegh_aac.py")
-        pin = recipe.parents[1] / "third_party/ffmpeg/mpegh-aac-pinned.json"
-        tables = output / "share/ooa"
-        subprocess.run([sys.executable, "-B", extractor, args.archive, tables], check=True)
-        files.extend([extractor, pin, tables / "ooa_mpegh_aac.hpp", tables / "ooa-mpegh-aac.json"])
         options = [*OPTIONS, *(FILE_IO_OPTIONS if args.with_file_io else ["--disable-avformat"])]
     # MSVC builds use the DLL C runtime (-MD), as CMake's default for the libraries linked with them.
     platform_options = ["--toolchain=msvc", "--extra-cflags=-MD"] if windows else []

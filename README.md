@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（`libooa`）把音频码流解码为带时间戳的场景帧。应用可以读取每路 PCM、声道或对象身份、位置和增益，也可以把场景渲染到扬声器或耳机。
 
-**0.2.0 开发预览 · C++20 · 核心 C ABI 1.100 · 文件 C ABI 1.1 · 传输 C ABI 1.8**
+**0.2.0 开发预览 · C++20 · 核心 C ABI 1.101 · 文件 C ABI 1.1 · 传输 C ABI 1.8**
 
 [支持矩阵](docs/SUPPORT.md) · [SDK 构建](docs/SDK_BUILD.md) · [C 接口](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [示例](examples/README.md)
 
@@ -22,13 +22,19 @@ export PATH="$PWD/../ooa-install/full-release/bin:$PATH"
 ooa capabilities
 ```
 
-### 原生 AC-3 / E-AC-3
+### 无 FFmpeg 构建
 
-`--config core --native-eac3` 构建独立于 FFmpeg 的解码和扬声器渲染库，支持 AC-3 / E-AC-3 裸流、压缩 WAVE 和 JOC 场景。命令行工具通过 `stream-tools` 组件安装。参见[构建命令](docs/SDK_BUILD.md#原生-ac-3--e-ac-3)和[原生解码边界](docs/formats/eac3-joc.md#原生-pcm-后端)。
+Core 的 `ooa` 可从 MP4、MOV 和 Matroska 中列出音轨、提取压缩流并读取 TrueHD。安装方式见[原生文件读取](docs/SDK_BUILD.md#原生文件读取)。
+
+| Core 选项 | 增加的能力 |
+| --- | --- |
+| `--with-mpegh-fd` | 基于 KISS FFT 的 MPEG-H 频域解码 |
+| `--native-eac3` | AC-3 / E-AC-3、JOC 场景和扬声器渲染，含 MPEG-H FD |
+| `--with-dts-core` 或 `--with-dts-vq` | [DTS 原生自动选型](docs/formats/dts.md#原生声道自动选择)，覆盖范围取决于构建时的解码表 |
 
 ### 轻量开发构建
 
-直接运行 CMake 会构建 Core，提供 TrueHD 裸流读取、DTS-UHD XLL 解码、场景模型和码流工具。需要 CMake 3.20+ 和 C++20 编译器，测试另需 Python 3.9+。
+直接运行 CMake 会构建 Core，提供 TrueHD 读取、DTS-UHD XLL 解码、场景模型和码流工具。需要 CMake 3.20+ 和 C++20 编译器，测试另需 Python 3.9+。
 
 ```sh
 cmake -S . -B ../ooa-build -DCMAKE_BUILD_TYPE=Release

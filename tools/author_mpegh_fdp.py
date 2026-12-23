@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Author the MPEG-H FDP test vectors in tests/fixtures/mpegh_fdp_vectors.py.
 
-The arithmetic coder, scale-factor codes and band tables come from a local
-FFmpeg 9.0.2 libavcodec/aactab.c (checked by SHA-256). The closed-loop
+The encoder uses the checked-in 48 kHz spectral tables. The closed-loop
 quantizer uses the integer FDP reference in tests/fixtures/mpegh_fdp.py with
-the s1/s2 taps of a local libmpegh ia_core_coder_rom.c. Neither file is
-copied into the output, which holds only authored spectra and payloads.
+the s1/s2 taps of a local libmpegh ia_core_coder_rom.c. The output holds
+only authored spectra and payloads.
 """
 import argparse
 from pathlib import Path
@@ -408,12 +407,11 @@ from .mpegh_fdp import Channel, Frame, uniform
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('aactab', help='FFmpeg 9.0.2 release archive or libavcodec/aactab.c')
     parser.add_argument('rom', help='libmpegh f7ff0ac decoder/ia_core_coder_rom.c')
     parser.add_argument('--output', type=Path, default=ROOT / 'tests/fixtures/mpegh_fdp_vectors.py')
     args = parser.parse_args()
     try:
-        tables = Tables(args.aactab)
+        tables = Tables()
     except (ValueError, OSError) as error:
         parser.error(str(error))
     emit(args.output, args.rom, tables)

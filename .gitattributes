@@ -2,3 +2,4 @@
 # Patches are pinned by SHA-256, so checkouts keep their bytes on every
 # platform (no CRLF conversion on Windows).
 *.patch -text whitespace=-blank-at-eol
+third_party/mpegh-aac/* text eol=lf

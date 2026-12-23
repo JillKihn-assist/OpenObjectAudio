@@ -332,7 +332,8 @@ bool DtsHdUnit::needs_xll_preroll(DtsHdKind selected, const DtsXllStart *start) 
     // A change of element set or layout must occur at a delivery boundary.
     const bool grouped = start ? start->inside_core : construction == 21;
     if (selected == DtsHdKind::objects) return grouped;
-    if (selected == DtsHdKind::ma) return rate != core_rate || (grouped && incompatible_core);
+    if (selected == DtsHdKind::ma || selected == DtsHdKind::native_auto)
+        return rate != core_rate || (grouped && incompatible_core);
     return selected == DtsHdKind::fixed_heights;
 }
 

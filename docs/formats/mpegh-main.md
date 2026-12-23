@@ -340,7 +340,7 @@ ABI 1.83 的 `OOA_CAP_MPEGH_FD_PREDICTION` 覆盖共窗声道对的 `ms_mask_pre
 
 E、G 与间距由公式计算。[提取工具](../../tools/extract_mpegh_fdp.py)核对 ROM 中的三张对应表与公式逐项相同。[Fraunhofer](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/fdp.cpp#L155-L310) 与 [Ittiam](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_arith_dec.c#L811-L925) 的四张表（E、G、s₁、s₂）逐项一致。Fraunhofer 使用间距公式，Ittiam 的 256 项间距表与该公式逐项一致。[公开专利](https://patents.google.com/patent/US10600428)描述了 8 位间距与 1.5 线范围。每个 AU 在裁剪前更新历史，包括整帧裁去的 AU。随机进入时先解码内嵌预卷，随后主独立 AU 重建预测历史。`mpegh_reset` 清空历史。解码失败的 AU 不提交历史。
 
-**验证与门槛。** [自写向量](../../tests/fixtures/mpegh_fdp_vectors.py)由[编码工具](../../tools/author_mpegh_fdp.py)按 FFmpeg 9.0.2 的算术表写出。谐波音用参考预测器闭环量化，覆盖左右独立开关、间距码 0 与 255、正负谱线、上界恰为 132 线和更窄的频谱、`max_sfb=0`、长、起始、八短、终止窗的切换，以及 M/S、实数预测立体声与 TNS 的处理顺序、零增益、q>181 和 ±31775 饱和。[回归](../../tests/mpegh_fdp.py)用[整数参考](../../tests/fixtures/mpegh_fdp.py)按每个谐波的 1.5 线半径直接求覆盖区间，再以直接余弦合成逐样本对照，门槛为 3×10⁻⁸ + 1.2×10⁻⁷|x|，即绝对误差加一个 binary32 输出步长。六组 34 个 AU 共 69,632 个值，最大绝对差 3.0×10⁻⁸。另用四个 AU 验证 ±65,536 的预测值和下一帧的饱和历史。该组 8,192 个值仅与浮点参考对照，最大绝对差 3.0×10⁻⁸。测试还保持后续 AU 码流不变、只改前一帧，确认变化只出现在预测谱线。另覆盖整帧裁剪、分块输入、预卷、独立 AU 重入、重置、截断与填充错误，以及命令行与读取器逐位一致。
+**验证与门槛。** [自写向量](../../tests/fixtures/mpegh_fdp_vectors.py)由[编码工具](../../tools/author_mpegh_fdp.py)用[固定的 USAC 频谱表](../../third_party/mpegh-aac/README.md)重编，七组 38 个访问单元与原始载荷逐字节一致。谐波音用参考预测器闭环量化，覆盖左右独立开关、间距码 0 与 255、正负谱线、上界恰为 132 线和更窄的频谱、`max_sfb=0`、长、起始、八短、终止窗的切换，以及 M/S、实数预测立体声与 TNS 的处理顺序、零增益、q>181 和 ±31775 饱和。[回归](../../tests/mpegh_fdp.py)用[整数参考](../../tests/fixtures/mpegh_fdp.py)按每个谐波的 1.5 线半径直接求覆盖区间，再以直接余弦合成逐样本对照，门槛为 3×10⁻⁸ + 1.2×10⁻⁷|x|，即绝对误差加一个 binary32 输出步长。六组 34 个 AU 共 69,632 个值，最大绝对差 3.0×10⁻⁸。另用四个 AU 验证 ±65,536 的预测值和下一帧的饱和历史。该组 8,192 个值仅与浮点参考对照，最大绝对差 3.0×10⁻⁸。测试还保持后续 AU 码流不变、只改前一帧，确认变化只出现在预测谱线。另覆盖整帧裁剪、分块输入、预卷、独立 AU 重入、重置、截断与填充错误，以及命令行与读取器逐位一致。
 
 将前六组码流交给两个完整的第三方解码器输出 CICP 2，[对照工具](../../tools/verify_mpegh_fdp.py)离线运行。libmpegh 输出 32 位整数，末个 AU 只给出前 528 个样本，其余样本上六组最大差 8.9×10⁻⁷。mpeghdec 输出 24 位整数，FDP AU 最大差 2.7×10⁻⁵，不含 FDP 的首个独立 AU 也有 7.9×10⁻⁵，饱和组为 1.2×10⁻⁴。mpeghdec 在含 TNS 的 AU 与 OOA、libmpegh 都相差约 0.5，去掉 FDP 后差异不变，属于 TNS 解释差异，未单独定位。libmpegh 拒绝下界为带 0 的 TNS 滤波器，向量中的滤波器从带 1 开始。谐波音组中预测贡献的 PCM 幅度约 0.13–0.19，预测出错时差异远超上述门槛。闭环编码的谐波音在 FDP 生效后每 AU 约 60 字节，不用 FDP 时约 116 字节。
 
@@ -384,7 +384,7 @@ python3 -B tests/mpegh_windows.py build/ooa_streams
 
 上表比较从序列起点开始的连续输出。单独从第二组的第 6、10、13 号 AU（从 0 起算）冷启动时，OOA 按当前 KBD 窗形生成首个前沿，FFmpeg 9.1 的 USAC 投影使用正弦前沿。三个起点的首帧最大绝对差分别约为 0.004145、0.000641、0.006096。存在后续帧时，后续最大差小于 7.46×10⁻⁹。要求与连续播放一致的跳转应先恢复前序窗形和重叠历史。初始窗形的处理可对照 [MPEG-H 参考实现的窗状态初始化](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/mdct.cpp#L375-L386)。
 
-原生解码器读取完整自写 MHAS 流。[投影脚本](../../tools/verify_mpegh_history.py)按已知字段位置剔除 MPEG-H 专有标志，保留窗形、TNS 和频谱数据。脚本以右路 FAC 标志的位置为算术段末端上界，仅为 FFmpeg 的 USAC 对照包补足[算术预读空间](#pcm-证据)。两条路径使用同源概率表。完整 MPEG-H 原流的第三方解码仍待验证。
+原生解码器读取完整自写 MHAS 流。[投影脚本](../../tools/verify_mpegh_history.py)按已知字段位置剔除 MPEG-H 专有标志，保留窗形、TNS 和频谱数据。脚本以右路 FAC 标志的位置为算术段末端上界，仅为 FFmpeg 的 USAC 对照包补足[算术预读空间](#pcm-证据)。原生路径使用[从 libxaac 编码器提取的频谱表](../../third_party/mpegh-aac/README.md)，USAC 路径使用 FFmpeg 自带的解码表。完整 MPEG-H 原流的第三方解码仍待验证。
 
 ### 声道组逐路验证
 
@@ -403,15 +403,15 @@ FFmpeg 9.1 接收重新封装的 USAC 元素，使用 `-channel_order coded` 保
 
 ### 复现与导出
 
-验证环境为 Python 3.13.12、[NumPy 2.5.3（BSD-3-Clause）](https://github.com/numpy/numpy/blob/v2.5.3/LICENSE.txt) 和带原生 USAC 解码器的 FFmpeg 9.1。`--aactab` 使用构建 SDK 的 [FFmpeg 9.0.2 归档](../../third_party/ffmpeg/MPEGH.md)，也可传入相同的 `libavcodec/aactab.c`，文件 SHA-256 为 `dc26f9316026cd807617db09c72424ae2b19b07a1d9c19a45cc05ab9617a32ce`。Python 验证器与 C++ 解码器共用频带、比例因子和算术概率表的来源，分别实现算术解码和信号合成。FFmpeg 9.1 仅用于外部 USAC 对照。
+验证环境为 Python 3.12.16、[NumPy 2.3.5（BSD-3-Clause）](https://github.com/numpy/numpy/blob/v2.3.5/LICENSE.txt) 和带原生 USAC 解码器的 FFmpeg 9.1。Python 验证器与 C++ 解码器读取同一份[频带、比例因子和算术概率表](../../third_party/mpegh-aac/README.md)，分别实现算术解码和信号合成。FFmpeg 9.1 仅用于外部 USAC 对照。
 
 以下命令从源码树根目录运行，`python` 指向已安装 NumPy 的环境。第一条命令运行自测。后两条分别导出裸流和 MP4 第二轨。输出路径须为空闲文件名，格式为 48 kHz、小端浮点 32 位、左右交错、无文件头。
 
 ```sh
-python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/ffmpeg-9.0.2.tar.xz
-python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/ffmpeg-9.0.2.tar.xz \
+python tools/verify_mpegh_main.py --streams build/ooa_streams
+python tools/verify_mpegh_main.py --streams build/ooa_streams \
     --input stereo.mhas --output stereo.f32le
-python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/ffmpeg-9.0.2.tar.xz \
+python tools/verify_mpegh_main.py --streams build/ooa_streams \
     --input movie.mp4 --coded-stream 1 --output movie.f32le
 ```
 
@@ -445,4 +445,4 @@ python tools/verify_mpegh_main.py --streams build/ooa_streams --aactab /path/to/
 
 短算术段向量左右各有一个频带，左路第 0 个系数为 +1，比例因子为 188，右路频谱为零。其 USAC 投影共 48 位，右路算术段占 `[42, 45)`。[FFmpeg 9.1 算术解码](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/aac/aacdec_usac.c#L839-L928)预读 14 位后回退，[带边界检查的位读取器](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/get_bits.h#L204-L208)最多计到包尾后 8 位。此例需计到 59，停在 56 会把第 42 位误作 FAC 标志。脚本先完整检查原帧，仅当投影的算术段末端加 14 超过投影位数加 8 时，才为外部 USAC 对照包追加一个零字节。原始 MPEG-H 帧少一个字节或多一个零字节都会被拒绝。
 
-这些结果覆盖自写声道对的频域解码与样本选择。FFmpeg 消费投影后的 USAC 帧，双方共用相同概率表。完整 MPEG-H 参考解码器对原流的接受程度、整机延迟、响度、交互、对象和 HOA 渲染仍待独立验证。
+这些结果覆盖自写声道对的频域解码与样本选择。FFmpeg 使用自身的概率表解码投影后的 USAC 帧。完整 MPEG-H 参考解码器对原流的接受程度、整机延迟、响度、交互、对象和 HOA 渲染仍待独立验证。

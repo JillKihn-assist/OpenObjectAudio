@@ -8,6 +8,9 @@ import sys
 import tempfile
 import unittest
 
+from cli_tests import ebml, matroska_tracks, mkv_audio
+from truehd_containers import access_units, mp4
+from truehd_eight import surround
 from truehd_render_clock import levels, stream
 from fixtures.mpegh_bed import config, frames
 from mpegh_bed import mhas
@@ -21,6 +24,36 @@ class CommandLine(unittest.TestCase):
 
     def invoke(self, *args):
         return subprocess.check_output([tool, *args], cwd=self.work)
+
+    def test_track_selection_and_elementary_extraction(self):
+        title = '声道 "A"\n演示'
+        audio = mkv_audio(b'A_TRUEHD', title=title, channels=8, language='zho')
+        video = ebml('83', b'\x01') + ebml('86', b'V_VP8') + ebml('e0', ebml('b0', b'\x10') + ebml('ba', b'\x10'))
+        units = [surround(time=i * 40) for i in (26, 27)]
+        prefix = ebml('4254', b'\x03') + ebml('4255', units[0][:2])
+        stripped = audio + ebml('6d80', ebml('6240', ebml('5034', prefix)))
+        path = self.work / 'tracks.mkv'
+        path.write_bytes(matroska_tracks([video, audio, stripped],
+            [(2, 0, units[0], 0), (3, 0, [u[2:] for u in units], 1_000_000, 'fixed', 2)]))
+        rows = [json.loads(row) for row in self.invoke('tracks', path).splitlines()]
+        self.assertEqual([(t['stream'], t['codec'], t['title'], t['language']) for t in rows
+                          if t['media_type'] == 'audio'], [(i, 'truehd', title, 'zho') for i in (1, 2)])
+        dest = self.work / 'result.thd'
+        for options in ([], ['--stream', '0'], ['--stream', '3']):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.invoke('extract', path, *options, '-o', dest)
+            self.assertFalse(dest.exists())
+        report = json.loads(self.invoke('extract', path, '--stream', '2', '-o', dest))
+        self.assertEqual((report['packets'], report['bytes']), (2, sum(map(len, units))))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke('extract', path, '--stream', '1', '-o', dest)
+        self.assertEqual(dest.read_bytes(), b''.join(units))
+
+    def test_extract_mp4_preserves_encoded_preroll(self):
+        raw = stream(3200)
+        (self.work / 'trimmed.mov').write_bytes(mp4((access_units(raw), 90000, 220, 2120)))
+        self.invoke('extract', 'trimmed.mov', '-o', 'trimmed.thd')
+        self.assertEqual((self.work / 'trimmed.thd').read_bytes(), raw)
 
     def test_carrier_roundtrip(self):
         source = Path(__file__).resolve().with_name("c_api_room.ec3")

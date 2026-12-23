@@ -27,7 +27,7 @@ ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 
 默认启用 E-AC-3、AAC、DCA 解码器和 AC-3 解析器，采用标量实现。DCA 提供 DTS 基础声道，[OOA 高度解码器](../../src/dts/height.cpp)还原固定 7.1.4 呈现的四路附加信号。[libiamf 配方](../iamf/README.md)使用同一前缀中的 AAC 解码器处理 IAMF 的 AAC-LC 子流。
 
-正式构建另从同一归档提取 [MPEG-H FD 所需的 AAC 表](MPEGH.md)，在 `share/ooa` 生成 `ooa_mpegh_aac.hpp` 和 `ooa-mpegh-aac.json`。这部分数据编入 MPEG-H 解码模块，替换 FFmpeg 动态库时保持不变。
+[MPEG-H FD 的频谱表](../mpegh-aac/README.md)随源码提供，独立于 FFmpeg 前缀。
 
 `ooa-backend.json` 记录来源、配置、许可、`source_patches: []` 和各项 SHA-256。CMake 要求正式前缀来自固定的原版归档，核对链接文件、许可文本、生成头与表收据。使用旧版私有补丁的前缀或测试专用前缀时，需在新目录重建正式后端。
 
@@ -112,6 +112,6 @@ python3 tools/build_ffmpeg_backend.py --opus-reference --archive /path/to/ffmpeg
 
 ## 许可与来源
 
-FFmpeg 及其 AAC 表保留原项目的署名和许可声明。当前配置的 FFmpeg 构建报告为 LGPL-2.1-or-later。OOA 的原创核心、适配代码和构建工具使用 Apache-2.0。
+FFmpeg 保留原项目的署名和许可声明。当前配置的 FFmpeg 构建报告为 LGPL-2.1-or-later。OOA 的原创核心、适配代码和构建工具使用 Apache-2.0。
 
 每个输出目录保留 `build/src` 上游源码、`COPYING.LGPLv2.1` 和 `ooa-backend.json`。二进制分发前，按实际链接方式、依赖组成和[上游说明](https://ffmpeg.org/legal.html)核对对应源码及许可材料。

@@ -60,8 +60,11 @@ def check_install(prefix):
     # The release keeps attribution and provenance, including the hashes below.
     local = {manifest[kind][key] for kind in ("etsi", "isf")
              for key in ("archive_sha256", "member_sha256", "generated_header_sha256")}
-    aac = json.loads((licenses / "ffmpeg/ooa-mpegh-aac.json").read_bytes())
-    local.update(aac[key] for key in ("archive_sha256", "source_sha256", "output_sha256"))
+    aac = json.loads((licenses / "mpegh-aac/pinned.json").read_bytes())
+    if aac != manifest["MPEGH_AAC"]:
+        raise SystemExit("MPEG-H spectral data differs from the SDK receipt")
+    local.add(aac["header_sha256"])
+    local.update(digest for name, digest in aac["source_sha256"].items() if name.endswith(".c"))
     for files in packages.values():
         for path, digest in files.items():
             if digest in local or path.name == "tables.json":

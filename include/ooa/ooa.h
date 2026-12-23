@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 100u
+#define OOA_ABI_MINOR 101u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -885,6 +885,9 @@ enum {
     /* ABI 1.25. Query OOA_CAP_DTS_DECODE for standalone XLL channel
        decoding. Combine with OOA_SCENE_CLONEABLE for checkpoints. */
     OOA_DTS_NATIVE_XLL = 32768u,
+    /* ABI 1.101. Query OOA_CAP_DTS_DECODE for automatic native channel
+       selection. Combine with OOA_SCENE_CLONEABLE for checkpoints. */
+    OOA_DTS_NATIVE_AUTO = 16777216u,
     /* ABI 1.26. For OOA_CAP_DTS_UHD_OBJECTS and OOA_DTS_UHD_OBJECTS.
        Type 7 source index width for n points at an update. Omit both
        to require unambiguous syntax. Select at most one per reader. */
@@ -2175,7 +2178,11 @@ enum {
        assets via OOA_DTS_SELECT_EXSS_PRESENTATION. Requires native
        Core and each contributing bed's decoder. Delivers the authored
        speaker mix at the common PCM clock. */
-    OOA_DTS_NATIVE_EXSS_MIX_V1 = 18
+    OOA_DTS_NATIVE_EXSS_MIX_V1 = 18,
+    /* ABI 1.101. Select the native channel decoder from the first AU.
+       Reset before changing the coded presentation. Query
+       OOA_DTS_NATIVE_AUTO separately from the DCA compatibility path. */
+    OOA_DTS_NATIVE_AUTO_V1 = 19
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
 enum {

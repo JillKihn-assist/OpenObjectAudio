@@ -3,7 +3,7 @@ set(OOA_MPEGH_FDP "" CACHE FILEPATH "Local ia_core_coder_rom.c for MPEG-H freque
 
 if(NOT "${OOA_MPEGH_FDP}" STREQUAL "")
     if(NOT TARGET ooa_mpegh_fd)
-        message(FATAL_ERROR "OOA_MPEGH_FDP requires the MPEG-H FD decoder (streams, AAC and KISS FFT)")
+        message(FATAL_ERROR "OOA_MPEGH_FDP requires the MPEG-H FD decoder (streams and KISS FFT)")
     endif()
     if(NOT Python3_Interpreter_FOUND)
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)

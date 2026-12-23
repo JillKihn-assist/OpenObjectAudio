@@ -378,7 +378,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--streams', default='ooa_streams')
     parser.add_argument('--ffmpeg', default='ffmpeg')
-    parser.add_argument('--aactab', type=Path, required=True, help='FFmpeg 9.0.2 release archive or libavcodec/aactab.c')
     parser.add_argument('--input', type=Path, help='convert a local MPEG-H clip instead of running checks')
     parser.add_argument('--coded-stream', type=int, help='zero-based MP4 track index (omit for raw MHAS)')
     parser.add_argument('--output', type=Path, help='new interleaved stereo f32le file at 48000 Hz')
@@ -388,7 +387,7 @@ def main():
     if args.coded_stream is not None and (not args.input or args.coded_stream < 0):
         parser.error('--coded-stream requires --input and a non-negative index')
     try:
-        tables = Tables(args.aactab)
+        tables = Tables()
         with tempfile.TemporaryDirectory() as tmp:
             if args.input:
                 _, output, report = decode(args, args.input, args.coded_stream, tables, Path(tmp))

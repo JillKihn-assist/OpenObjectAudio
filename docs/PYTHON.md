@@ -432,6 +432,8 @@ with library.mpegh_reader(mae=True, objects=True, positions=True) as reader:
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 
+从 ABI 1.101 起，`library.can_decode_dts_native_auto()` 查询原生自动呈现，`library.can_clone_dts_native_auto()` 查询快照。调用 `library.dts_reader(presentation="native_auto_v1")` 按首个完整访问单元选择[原生声道解码器](formats/dts.md#原生声道自动选择)。多节目输入可指定 `exss_presentation`。默认的 `"auto"` 继续使用兼容后端。
+
 `library.dts_reader()` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，按 ID 选择 UHD 对象需要 ABI 1.11，声道预卷需要 ABI 1.12。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。调用方负责容器解封装、选择预卷范围与裁剪时间线。
 
 ```python

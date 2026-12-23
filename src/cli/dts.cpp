@@ -471,7 +471,7 @@ json::object presentation_scale(const ooa_dts_info &dts, const ooa_frame_info &i
 }
 
 json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_info &info,
-                         const ooa_dts_info &dts, bool standalone_xll) {
+                         const ooa_dts_info &dts, bool report_xll) {
     std::vector<Plane> planes;
     auto scene = frame_metadata(api, frame, info, planes);
     // Keep the scene bindings without the native OAMD slots and JOC rows.
@@ -582,7 +582,7 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
                 row["hd_static_fields"] = bool(dts.hd_au_flags & OOA_DTS_HD_STATIC_FIELDS);
                 row["hd_core_residual"] = bool(dts.hd_au_flags & OOA_DTS_HD_CORE_RESIDUAL);
             }
-            if (standalone_xll || has_mix_xll(api, dts)) {
+            if (report_xll || has_mix_xll(api, dts)) {
                 row["base_decoded"] = bool(info.base_decoded);
                 row["xll_muted"] = bool(dts.hd_au_flags & OOA_DTS_HD_XLL_MUTED);
                 row["xll_fade_in"] = bool(dts.hd_au_flags & OOA_DTS_HD_XLL_FADE_IN);
@@ -853,7 +853,9 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             const auto channels = bed.signal_count - (dts.standard_heights ? 4u : 0u);
             return {info.sample_rate, channels, info.access_unit != 0, dts};
         }
-        auto row = scene_frame(api, frame.get(), info, dts, standalone_xll);
+        const bool report_xll = standalone_xll ||
+                                (config.presentation == OOA_DTS_NATIVE_AUTO_V1 && dts.profile == OOA_DTS_HD_MA);
+        auto row = scene_frame(api, frame.get(), info, dts, report_xll);
         if (hd) {
             row["packet"] = first.packet;
             row["packet_position"] = first.position;

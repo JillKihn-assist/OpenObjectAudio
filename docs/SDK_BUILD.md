@@ -2,7 +2,7 @@
 
 [`tools/build_sdk.py`](../tools/build_sdk.py) 默认构建 `full` SDK。`build` 构建固定依赖和 libooa，运行 CTest，将 SDK 安装到临时目录，迁移后通过独立消费测试再交付。`package` 从对应的 Release 安装目录和构建报告生成候选包。`materials`、`prepare`、`build` 和 `package` 省略 `--config` 时均选择 `full`。
 
-`read` 和 `full` 的库与 CLI 共用一个[原版 FFmpeg 9.0.2 前缀](../third_party/ffmpeg/README.md)，默认通过公开接口解码 E-AC-3 和 DTS 的基础声道，解封装本地文件。浮点 WAVE 输出和媒体时基换算由 OOA 实现。`full` 中的 libiamf 还使用同一前缀解码 AAC-LC 子流。OOA 自行读取 E-AC-3 的 BSI 与元数据区域、解析 Matroska 的原始裁剪时间，并处理原生 DTS:X 高度信号。[MPEG-H FD 所用的 AAC 频谱表](../third_party/ffmpeg/MPEGH.md)从同一源码归档提取。旧版私有补丁前缀需重新构建。
+`read` 和 `full` 的库与 CLI 共用一个[原版 FFmpeg 9.0.2 前缀](../third_party/ffmpeg/README.md)，默认通过公开接口解码 E-AC-3 和 DTS 的基础声道，解封装本地文件。浮点 WAVE 输出和媒体时基换算由 OOA 实现。`full` 中的 libiamf 还使用同一前缀解码 AAC-LC 子流。OOA 自行读取 E-AC-3 的 BSI 与元数据区域、解析 Matroska 的原始裁剪时间，并处理原生 DTS:X 高度信号。[MPEG-H FD 频谱表](../third_party/mpegh-aac/README.md)随源码提供。旧版私有补丁前缀需重新构建。
 
 直接运行 CMake 且省略依赖前缀时构建核心功能。`OOA_BUILD_STREAMS=OFF` 可关闭独立码流模块。使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 单独安装码流工具，改用 `--component transport` 安装传输接口。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
 
@@ -15,7 +15,7 @@ Homebrew 配方、Debian 包和签名仓库制作见[发行指南](DISTRIBUTION.
 | 配置 | 内容 |
 | --- | --- |
 | `--config core` | 精简 SDK，使用 C++ 标准库，提供 TrueHD 裸流与 DTS-UHD 多呈现 XLL 声道床、点对象和声场解码。基础配置可直接构建，启用 `--with-*` 时需提供相应材料 |
-| `--config core --native-eac3` | 原生 AC-3 / E-AC-3、JOC、OAMD、ISF 和扬声器渲染。依赖 KISS FFT、libear 及其编译依赖、JOC 和 ISF 表，可独立于 FFmpeg 构建 |
+| `--config core --native-eac3` | 原生 AC-3 / E-AC-3、JOC、OAMD、ISF、MPEG-H FD 和扬声器渲染。依赖 KISS FFT、libear 及其编译依赖、JOC 和 ISF 表，可独立于 FFmpeg 构建 |
 | `--config read` | 读取器使用带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64 与 zlib 1.4。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 TrueHD、DTS-UHD 点对象、DTS Core/HD、E-AC-3/JOC、MPEG-H FD 和读取 ADM/BW64 而不含任何渲染器的 `libooa`、文件组件与 `ooa` CLI |
 | `--config adm-read` | 核心通过 libadm、Expat、libbw64 与 zlib 1.4 读取 ADM/BW64。libear 同样只为 libadm 配方提供 Boost 头文件。安装产物为能读取 ADM/BW64、TrueHD 和 DTS-UHD XLL 点对象的 `libooa`，不含 FFmpeg、KISS FFT 与 CLI，验证最小的读取组合 |
 | `--config full`（默认） | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64、zlib 1.4、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、MPEG-H FD、ADM 和 IAMF/OAR C 接口的 `libooa`、文件组件、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
@@ -82,9 +82,11 @@ SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记�
 
 ### MPEG-H FD
 
-`read` 与 `full` 复用同一套 [FFmpeg 9.0.2](../third_party/ffmpeg/README.md) 和双精度 KISS FFT。直接配置 CMake 时，启用码流组件并提供 `OOA_FFMPEG_PREFIX` 与 `OOA_KISSFFT_PREFIX`。前者的 `share/ooa` 下包含编译用的 `ooa_mpegh_aac.hpp` 与来源记录 `ooa-mpegh-aac.json`。CMake 对照[固定记录](../third_party/ffmpeg/mpegh-aac-pinned.json)核对表头和收据，编译时将数据纳入解码模块。安装测试通过 `OOA_EXPECT_MPEGH_FD` 分别核对 C 和 Python 宿主。
+`read`、`full` 和 `core --native-eac3` 默认启用频域解码。精简构建可选择 `--config core --with-mpegh-fd`，只需双精度 KISS FFT。`adm-read` 也接受 `--with-mpegh-fd`。直接配置 CMake 时，提供 `OOA_KISSFFT_PREFIX` 并启用码流组件即可，设置 `OOA_BUILD_MPEGH_FD=OFF` 可关闭此模块。
 
-[MPEG-H 主节目](formats/mpegh-main.md)的每个访问单元在裁剪前每路信号有 1,024 个样本。`read` 和 `full` 启用 `mpegh_fd` 时自动启用下表中对应 ABI 的所有能力。`core` 和 `adm-read` 保留函数表和分包检查，下表各项均为假。打包和验包按所装 SDK 的 ABI 核对能力。
+CMake 按[固定摘要](../third_party/mpegh-aac/pinned.json)核对来自 libxaac 的频谱表。安装目录的 `share/OpenObjectAudio/licenses/mpegh-aac` 包含来源、许可和数据生成说明，SDK 清单的 `MPEGH_AAC` 项记录来源与摘要。安装测试通过 `OOA_EXPECT_MPEGH_FD` 核对 C 和 Python 宿主。
+
+[MPEG-H 主节目](formats/mpegh-main.md)的每个访问单元在裁剪前每路信号有 1,024 个样本。启用 `mpegh_fd` 时自动启用下表中对应 ABI 的所有能力。仅使用分包检查的构建保留函数表，下表各项均为假。打包和验包按所装 SDK 的 ABI 核对能力。
 
 | 起始 ABI | 包内能力名 | 宿主查询 | 适用范围 |
 | --- | --- | --- | --- |
@@ -251,6 +253,23 @@ python tools\build_sdk.py build --config full --variant release --materials D:\o
 
 Sanitizer 变体与 Debug 配置不在 Windows 完整配置的支持范围内（MSVC Debug 的情况见[验证记录](VALIDATION.md#windows-默认核心)）。
 
+## 原生文件读取
+
+Core 的 `stream-tools` 提供 MP4、MOV、分片 MP4 和 Matroska 音轨目录。运行下列命令前，先构建 Core，按[安装步骤](#原生-ac-3--e-ac-3)安装 `stream-tools`，将安装目录的 `bin` 加入 PATH。
+
+```sh
+ooa tracks movie.mkv
+ooa extract movie.mkv --stream 1 -o audio.thd
+ooa truehd decode --stream 1 --presentation 3 movie.mkv pcm.s24le
+ooa decode concert.mp4 --stream 0 --base -o bed.wav
+```
+
+- `tracks` 每条音轨输出一行 JSON。用 `stream` 选轨，编号从 0 开始，包含视频等轨道占用的序号。多个匹配项需要显式选轨。`declared_channels` 是封装声明值，PCM 声道排列以解码结果为准。
+- `extract` 支持 AC-3、E-AC-3、TrueHD 和 DTS，逐包恢复头部并按原顺序写入新文件。提取保留预卷和尾部，播放时的编辑列表、CodecDelay 和 DiscardPadding 留在原容器中。Full 也提供此命令。
+- TrueHD 支持直接探测、解码和跳转，带渲染器的构建还可直接渲染。普通 MP4 每个样本可含多个完整 AU。分片 MP4 每个样本一个 AU，逐轨 `tfdt` 从零连续，后续 `trun` 需显式数据偏移。Matroska 头部剥离支持顺序读取。
+- 最后一条命令需要原生 E-AC-3。MP4 使用编辑列表和媒体时钟裁剪。Matroska 支持 Xiph、EBML 和固定长度分帧，含 DiscardPadding 的轨道先按同步帧计算每块的 PCM 范围，再对整个 Block 裁剪一次。
+- 原生读取器为命令行工具建立内存索引。独立的 `libooa_io` 文件接口及其 Python 绑定仍需要 FFmpeg。Full 保留原有文件解码路径及 IAMF 的 AAC-LC 后端。
+
 ## 原生 AC-3 / E-AC-3
 
 在 macOS 或 Linux 的仓库根目录执行下列命令。第一步取得七个固定来源的材料。后续步骤只读取本地目录。普通 Core SDK 安装包含库、开发文件和 Python 绑定，最后的组件安装增加 `ooa` 命令和传输库。
@@ -285,7 +304,7 @@ python3 tools/build_sdk.py materials --check /path/to/materials
 
 | 材料 | 固定版本与来源记录 |
 | --- | --- |
-| FFmpeg 9.0.2 源码包 | [构建配方](../tools/build_ffmpeg_backend.py)、[AAC 表来源记录](../third_party/ffmpeg/mpegh-aac-pinned.json) |
+| FFmpeg 9.0.2 源码包 | [构建配方](../tools/build_ffmpeg_backend.py) |
 | KISS FFT 131.2.0 | [kissfft/pinned.json](../third_party/kissfft/pinned.json) |
 | libear、Eigen、xsimd、Boost 1.92.0 | [libear/pinned.json](../third_party/libear/pinned.json) |
 | libadm 0.14.0、Expat 2.11.0 | [adm/pinned.json](../third_party/adm/pinned.json) |

@@ -118,16 +118,30 @@ if(OOA_DTS_ACE_TABLES_DIR)
     install(FILES "${ace_receipt}" DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/dts-ace"
         COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
-if(TARGET ooa_ffmpeg_dependencies)
-    # The MPEG-H spectral tables come from the pinned AAC source archive.
-    string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
-    if(TARGET kissfft::kissfft-double AND ooa_codecs MATCHES "\"--enable-decoder=aac\"")
-        ooa_stream_module(mpegh_fd src/mpegh/fd.cpp src/mpegh/cpe.cpp src/mpegh/oam.cpp src/mpegh/interaction.cpp)
-        target_include_directories(ooa_mpegh_fd PRIVATE "${ooa_mpegh_aac_dir}")
-        target_link_libraries(ooa_mpegh_fd PUBLIC ooa_mhas PRIVATE kissfft::kissfft-double)
-        target_link_libraries(ooa_streams_command PRIVATE ooa_mpegh_fd)
-        target_compile_definitions(ooa_streams_command PRIVATE OOA_HAVE_MPEGH_FD)
+if(NOT DEFINED OOA_BUILD_MPEGH_FD AND TARGET kissfft::kissfft-double)
+    set(OOA_BUILD_MPEGH_FD ON)
+endif()
+if(OOA_BUILD_MPEGH_FD)
+    if(NOT TARGET kissfft::kissfft-double)
+        message(FATAL_ERROR "MPEG-H FD requires OOA_KISSFFT_PREFIX")
     endif()
+    set(ooa_aac_dir "${PROJECT_SOURCE_DIR}/third_party/mpegh-aac")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${ooa_aac_dir}/pinned.json" "${ooa_aac_dir}/spectral.hpp")
+    file(READ "${ooa_aac_dir}/pinned.json" ooa_aac_pin)
+    string(JSON expected GET "${ooa_aac_pin}" header_sha256)
+    file(SHA256 "${ooa_aac_dir}/spectral.hpp" actual)
+    if(NOT actual STREQUAL expected)
+        message(FATAL_ERROR "MPEG-H FD spectral tables differ from their receipt")
+    endif()
+    ooa_stream_module(mpegh_fd src/mpegh/fd.cpp src/mpegh/cpe.cpp src/mpegh/oam.cpp src/mpegh/interaction.cpp)
+    target_link_libraries(ooa_mpegh_fd PUBLIC ooa_mhas PRIVATE kissfft::kissfft-double)
+    target_link_libraries(ooa_streams_command PRIVATE ooa_mpegh_fd)
+    target_compile_definitions(ooa_streams_command PRIVATE OOA_HAVE_MPEGH_FD)
+    set(ooa_aac_notices "${ooa_aac_dir}/LICENSE" "${ooa_aac_dir}/NOTICE"
+        "${ooa_aac_dir}/README.md" "${ooa_aac_dir}/pinned.json")
+    install(FILES ${ooa_aac_notices} DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/mpegh-aac"
+        COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
 if(NOT TARGET ooa_mpegh_fd)
     target_link_libraries(ooa_streams_command PRIVATE ooa_mhas)
@@ -216,7 +230,7 @@ if(OOA_DTS_CORE_TABLES_DIR)
         target_link_libraries(ooa_dts_lbr PRIVATE ooa_dts)
         target_compile_definitions(ooa_streams_command PRIVATE OOA_HAVE_DTS_LBR)
     endif()
-    ooa_stream_module(dts_mix src/dts/exss_mix.cpp)
+    ooa_stream_module(dts_mix src/dts/exss_mix.cpp src/dts/native_auto.cpp)
     target_link_libraries(ooa_dts_mix PUBLIC ooa_dts_core)
     if(TARGET ooa_dts_lbr)
         target_link_libraries(ooa_dts_mix PRIVATE ooa_dts_lbr)
@@ -231,6 +245,7 @@ endif()
 # Reuse the exact backend already selected for E-AC-3 and IAMF/AAC.
 # Prefixes predating DCA still support inspection and transport.
 if(TARGET ooa_ffmpeg_dependencies)
+    string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
     if(ooa_codecs MATCHES "\"--enable-decoder=dca\"")
         ooa_stream_module(dts_decoder src/dts/decoder.cpp)
         target_link_libraries(ooa_dts_decoder PRIVATE ooa_dts ooa_ffmpeg_dependencies)
@@ -321,7 +336,7 @@ install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-o
     docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/mpegh-main.md
     docs/formats/dts-independent.md docs/formats/hdmi.md docs/formats/wasapi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
-if(TARGET ooa_container_io OR TARGET ooa_dts_decoder OR TARGET ooa_mpegh_fd)
+if(TARGET ooa_container_io OR TARGET ooa_dts_decoder)
     if(ooa_macos_shared)
         ooa_install_ffmpeg_runtime("${ooa_ffmpeg_runtime}" COMPONENT stream-tools EXCLUDE_FROM_ALL)
     endif()
@@ -329,10 +344,6 @@ if(TARGET ooa_container_io OR TARGET ooa_dts_decoder OR TARGET ooa_mpegh_fd)
         CONTENT "${ooa_ffmpeg_file_identity}\n")
     install(FILES "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json" "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1"
         DESTINATION "${ooa_stream_docs}/ffmpeg" COMPONENT stream-tools EXCLUDE_FROM_ALL)
-    if(TARGET ooa_mpegh_fd)
-        install(FILES "${ooa_mpegh_aac_receipt}" "${PROJECT_SOURCE_DIR}/third_party/ffmpeg/MPEGH.md"
-            DESTINATION "${ooa_stream_docs}/ffmpeg" COMPONENT stream-tools EXCLUDE_FROM_ALL)
-    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -472,11 +483,8 @@ if(BUILD_TESTING)
     ooa_stream_test(mhas_probe ooa_mhas)
     if(TARGET ooa_mpegh_fd)
         ooa_stream_test(mpegh_cpe ooa_mpegh_fd)
-        if(EXISTS "${OOA_FFMPEG_PREFIX}/build/src/libavcodec/aactab.c")
-            add_test(NAME ooa.mpegh_aac COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/mpegh_aac.py"
-                "${OOA_FFMPEG_PREFIX}/build/src/libavcodec/aactab.c")
-        endif()
+        add_test(NAME ooa.mpegh_aac COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_aac.py")
         add_test(NAME ooa.mpegh_fd_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_fd_cli.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_windows COMMAND "${Python3_EXECUTABLE}" -B

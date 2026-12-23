@@ -17,7 +17,7 @@
 #include "../dts/uhd_config.hpp"
 #endif
 #ifdef OOA_HAVE_DTS_CORE
-#include "../dts/core.hpp"
+#include "../dts/native_auto.hpp"
 #include "../dts/exss_mix.hpp"
 #endif
 #ifdef OOA_HAVE_DTS_LBR
@@ -92,6 +92,9 @@ struct ooa_dts_reader {
             break;
 #endif
 #ifdef OOA_HAVE_DTS_CORE
+        case OOA_DTS_NATIVE_AUTO_V1:
+            automatic = std::make_unique<ooa::dts::NativeAutoDecoder>(programme);
+            break;
         case OOA_DTS_NATIVE_CORE_V1: select_core(ooa::dts::CoreDecoder::Output::core); break;
         case OOA_DTS_NATIVE_EXSS_MIX_V1:
             mix.emplace(*programme, c.required_flags & OOA_DTS_EXSS_MIX_DRC_PERCENT ? c.exss_mix_drc_percent : 100,
@@ -124,6 +127,9 @@ struct ooa_dts_reader {
           rate(source.rate), roles(source.roles),
           epoch(new_epoch), origin(source.origin), bytes(source.bytes), au(source.au),
           sequence(source.sequence), core_pending_bytes(source.core_pending_bytes), sample(source.sample) {
+#ifdef OOA_HAVE_DTS_CORE
+        if (source.automatic) automatic = std::make_unique<ooa::dts::NativeAutoDecoder>(*source.automatic);
+#endif
         if (source.uhd)
             uhd.emplace(UhdStream{source.uhd->directory, source.uhd->decoder.clone(new_epoch)});
 #ifdef OOA_HAVE_DTS_ACE
@@ -150,16 +156,28 @@ struct ooa_dts_reader {
     std::optional<ooa::dts::CoreDecoder> native;
     std::optional<ooa::dts::ExssMixDecoder> mix;
 
+    std::unique_ptr<ooa::dts::NativeAutoDecoder> automatic;
+
+    const ooa::dts::CoreDecoder* core() const noexcept {
+        return automatic ? automatic->core() : native ? &*native : nullptr;
+    }
     unsigned pending_core_aus(bool include_preroll = true) const noexcept {
-        if (native) return native->pending_core_aus(include_preroll);
+        if (const auto* decoder = core()) return decoder->pending_core_aus(include_preroll);
         return mix ? mix->pending_core_aus(include_preroll) : 0;
     }
 #endif
+    const ooa::dts::XllBedDecoder* standalone() const noexcept {
+#ifdef OOA_HAVE_DTS_CORE
+        if (automatic) return automatic->standalone();
+#endif
+        return xll ? &*xll : nullptr;
+    }
     ooa::DtsPcmResult decode(std::span<const uint8_t> packet, bool preroll = false) {
 #ifdef OOA_HAVE_DTS_LBR
         if (express) return express->decode(packet);
 #endif
 #ifdef OOA_HAVE_DTS_CORE
+        if (automatic) return automatic->decode(packet, preroll);
         if (native) return native->decode(packet, preroll);
         if (mix) return mix->decode(packet, preroll);
 #endif
@@ -171,6 +189,7 @@ struct ooa_dts_reader {
 
     const ooa::dts::ExssSelection* programme() const noexcept {
 #ifdef OOA_HAVE_DTS_CORE
+        if (automatic) return &automatic->selection();
         if (native) return &native->selection();
         if (mix) return &mix->selection();
 #endif
@@ -182,6 +201,7 @@ struct ooa_dts_reader {
 
     bool missing_xll() const noexcept {
 #ifdef OOA_HAVE_DTS_CORE
+        if (automatic) return automatic->missing_xll();
         if (native) return native->missing_xll();
         if (mix) return mix->missing_xll();
 #endif
@@ -443,7 +463,7 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
     }
     auto pcm = r.decode(packet);
 #ifdef OOA_HAVE_DTS_CORE
-    if (r.native || r.mix) {
+    if (r.core() || r.mix) {
         // At most eight physical AUs. Keep the source origin stationary
         // until every byte of the selected Core frame is owned.
         if (r.pending_core_aus()) {
@@ -474,7 +494,8 @@ ooa_status emit_channels(ooa_dts_reader& r, ooa::DtsPcmResult& pcm, ooa_dts_info
     // speakers describe only the current frame, never the lossless layout.
     bool waiting = false;
 #ifdef OOA_HAVE_DTS_CORE
-    waiting = r.native && r.native->waiting_for_xll();
+    const auto* core = r.core();
+    waiting = core && core->waiting_for_xll();
 #endif
     if (r.au && (r.rate != pcm.sample_rate || (!waiting && !r.roles.empty() && r.roles != pcm.speakers)))
         return fail(r, OOA_UNSUPPORTED, OOA_STAGE_TIMELINE, "DTS format changed within epoch", r.bytes);
@@ -489,7 +510,7 @@ ooa_status emit_channels(ooa_dts_reader& r, ooa::DtsPcmResult& pcm, ooa_dts_info
     if (const auto* selection = r.programme(); selection && selection->asset_id)
         metadata.exss = {1, *selection->presentation, *selection->asset_id};
 #ifdef OOA_HAVE_DTS_CORE
-    if (r.native) metadata.exss_core_aus = r.native->exss_core_aus();
+    if (core) metadata.exss_core_aus = core->exss_core_aus();
     if (r.mix) {
         metadata.exss_core_aus = r.mix->exss_core_aus();
         metadata.exss_mix_lookahead_samples = r.mix->lookahead_samples();
@@ -509,8 +530,10 @@ ooa_status emit_channels(ooa_dts_reader& r, ooa::DtsPcmResult& pcm, ooa_dts_info
     metadata.hd_position_mask = pcm.hd_position_mask;
     if (pcm.hd_static_fields) metadata.hd_au_flags |= OOA_DTS_HD_STATIC_FIELDS;
     if (pcm.hd_core_residual) metadata.hd_au_flags |= OOA_DTS_HD_CORE_RESIDUAL;
-    if (r.xll && r.xll->muted()) metadata.hd_au_flags |= OOA_DTS_HD_XLL_MUTED;
-    if (r.xll && r.xll->fade_in()) metadata.hd_au_flags |= OOA_DTS_HD_XLL_FADE_IN;
+    if (const auto* xll = r.standalone()) {
+        if (xll->muted()) metadata.hd_au_flags |= OOA_DTS_HD_XLL_MUTED;
+        if (xll->fade_in()) metadata.hd_au_flags |= OOA_DTS_HD_XLL_FADE_IN;
+    }
     for (const auto& object : pcm.objects) record_object(metadata, object.index, true);
     r.rate = pcm.sample_rate;
     if (waiting) r.roles.clear();
@@ -631,7 +654,7 @@ ooa_status process(ooa_dts_reader& r, std::span<const uint8_t> input, uint32_t* 
     if (r.diagnostic.status != OOA_OK || (r.phase == Phase::draining && !finish)) return OOA_INVALID_STATE;
 #ifdef OOA_HAVE_DTS_CORE
     if (r.phase == Phase::initial &&
-        ((finish && r.pending_core_aus()) || (r.native && r.native->needs_complete_preroll())))
+        ((finish && r.pending_core_aus()) || (r.core() && r.core()->needs_complete_preroll())))
         return framing_error(r, "truncated_dts_exss_core_preroll", 0);
 #endif
     r.phase = finish ? Phase::draining : Phase::feeding;
@@ -713,7 +736,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
                !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1)) {
         return OOA_UNSUPPORTED;
     }
-    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_EXSS_MIX_V1)
+    if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_AUTO_V1)
         return OOA_INVALID_ARGUMENT;
     if (c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 && !c.required_flags)
         return OOA_INVALID_ARGUMENT;
@@ -747,7 +770,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
 #ifndef OOA_HAVE_DTS_CORE
     if ((c.presentation >= OOA_DTS_NATIVE_CORE_V1 && c.presentation <= OOA_DTS_NATIVE_HRA_V1) ||
         c.presentation == OOA_DTS_NATIVE_MONO_A_V1 || c.presentation == OOA_DTS_NATIVE_MONO_B_V1 ||
-        c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1)
+        c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 || c.presentation == OOA_DTS_NATIVE_AUTO_V1)
         return OOA_UNSUPPORTED;
 #else
 #ifndef OOA_HAVE_DTS_X96
@@ -821,7 +844,7 @@ ooa_status OOA_CALL dts_preroll(ooa_dts_reader* reader, const uint8_t* bytes, ui
             return OOA_OK;
 #endif
         // A scheduled standalone mute advances preroll without producing PCM.
-        return pcm || (reader->xll && pcm.error.empty()) ? OOA_OK : channel_error(*reader, pcm);
+        return pcm || (reader->standalone() && pcm.error.empty()) ? OOA_OK : channel_error(*reader, pcm);
     });
     if (status < 0 && reader->diagnostic.status == OOA_OK)
         return fail(*reader, status, OOA_STAGE_BASE, "DTS preroll failed", 0);
@@ -861,6 +884,7 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
     if (reader->dca) reader->dca->reset();
 #endif
 #ifdef OOA_HAVE_DTS_CORE
+    if (reader->automatic) reader->automatic->reset();
     if (reader->native) reader->native->reset();
     if (reader->mix) reader->mix->reset();
 #endif

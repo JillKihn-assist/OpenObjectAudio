@@ -112,9 +112,7 @@ if(TARGET ooa_truehd_renderer)
         target_compile_definitions(ooa_truehd_seek_command PRIVATE OOA_HAVE_SCENE_BINAURAL)
     endif()
 endif()
-if(TARGET ooa_timed_audio)
-    target_link_libraries(ooa_truehd_seek_command PRIVATE ooa_timed_audio)
-endif()
+target_link_libraries(ooa_truehd_seek_command PRIVATE ooa_timed_audio)
 
 if(BUILD_TESTING)
     add_executable(ooa_truehd_seek_host tests/truehd_seek_host.cpp)
@@ -135,13 +133,17 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ooa.truehd_seek COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/truehd_seek.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference})
-    if(TARGET ooa_timed_audio AND TARGET ooa_truehd_render)
+    if(TARGET ooa_truehd_render)
         if(OOA_ETSI_ISF_TABLES_DIR)
             set(ooa_truehd_isf_test --isf)
         endif()
         add_test(NAME ooa.truehd_seek_container COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/truehd_seek_container.py" $<TARGET_FILE:ooa_truehd_seek>
             ${ooa_truehd_reference} ${ooa_truehd_ear_test} ${ooa_truehd_isf_test})
+    else()
+        add_test(NAME ooa.truehd_containers COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/truehd_containers.py" --core $<TARGET_FILE:ooa_truehd_probe>
+            $<TARGET_FILE:ooa_truehd_decode> $<TARGET_FILE:ooa_truehd_seek>)
     endif()
     if(TARGET ooa_scene_binaural AND TARGET ooa_truehd_render)
         add_test(NAME ooa.truehd_seek_binaural COMMAND "${Python3_EXECUTABLE}" -B
@@ -345,6 +347,16 @@ if(BUILD_TESTING)
     set(dts_fixture_dir "${PROJECT_BINARY_DIR}/dts-fixtures")
     add_test(NAME ooa.dts_fixture COMMAND ooa_dts_host_fixture "${dts_fixture_dir}")
     set_tests_properties(ooa.dts_fixture PROPERTIES FIXTURES_SETUP dts_fixture)
+    add_executable(ooa_dts_native_auto_tests tests/dts_native_auto_tests.cpp)
+    target_link_libraries(ooa_dts_native_auto_tests PRIVATE ooa_shared)
+    target_compile_features(ooa_dts_native_auto_tests PRIVATE cxx_std_20)
+    set_target_properties(ooa_dts_native_auto_tests PROPERTIES CXX_EXTENSIONS OFF)
+    if(TARGET ooa_dts_core)
+        add_test(NAME ooa.dts_native_auto COMMAND ooa_dts_native_auto_tests "${dts_fixture_dir}")
+        set_tests_properties(ooa.dts_native_auto PROPERTIES FIXTURES_REQUIRED dts_fixture)
+    else()
+        add_test(NAME ooa.dts_native_auto COMMAND ooa_dts_native_auto_tests)
+    endif()
     add_executable(ooa_dts_standalone_xll_host_tests tests/dts_standalone_xll_host_tests.c)
     target_compile_features(ooa_dts_standalone_xll_host_tests PRIVATE c_std_11)
     set_target_properties(ooa_dts_standalone_xll_host_tests PROPERTIES C_EXTENSIONS OFF)
@@ -817,7 +829,7 @@ if(OOA_ENABLE_SANITIZERS)
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
             ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_ace_host_tests ooa_dts_express_host_tests
             ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
-            ooa_dts_hra_seek_tests ooa_dts_xll_buffer_host_tests ooa_dts_standalone_xll_host_tests
+            ooa_dts_hra_seek_tests ooa_dts_xll_buffer_host_tests ooa_dts_standalone_xll_host_tests ooa_dts_native_auto_tests
             ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
             ooa_adm_serial_host_tests ooa_adm_transports_host ooa_adm_multi_host
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player ooa_scene_c_api_tests

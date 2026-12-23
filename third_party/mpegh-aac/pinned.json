@@ -1,0 +1,17 @@
+{
+  "project": "Ittiam Systems libxaac",
+  "repository": "https://github.com/ittiam-systems/libxaac",
+  "commit": "797de4d1e90e8bcfc19fdae6923a116d761ba0d5",
+  "license": "Apache-2.0",
+  "copyright": "Copyright (C) 2023 The Android Open Source Project",
+  "attribution": "Originally developed and contributed by Ittiam Systems Pvt. Ltd, Bangalore",
+  "source_sha256": {
+    "encoder/iusace_psy_rom.c": "f7bce60636f05051af9c92f920cd979c6166f0dcee341315733c12f73d63458d",
+    "encoder/ixheaace_huffman_rom.c": "5745d9b27f7f57bf57aee25acd5e0e674d8832d5a327a1538e3b6b808452d585",
+    "encoder/iusace_rom.c": "628291fde4534a05819c33084956d06d021daae5f09b8a889b43006e6f61997b",
+    "LICENSE": "e9bfdabc6c9e85a9bdae4c7194d5228ee10cc39603c57aa12cb03c36463d16ad",
+    "NOTICE": "855075190a51406c8c0ae82b77b5a0083cf7a37248edf44a2db541b93d54783c"
+  },
+  "header": "spectral.hpp",
+  "header_sha256": "6d2e3b39793d26e80f4429d380dc05f780899d21b519bbad58a18c686b82564b"
+}

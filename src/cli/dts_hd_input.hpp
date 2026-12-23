@@ -11,7 +11,7 @@
 namespace cli {
 
 enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma, fixed_heights, mix, pending_xll,
-                       pending_core, directory };
+                       pending_core, directory, native_auto };
 
 struct DtsXllStart;
 

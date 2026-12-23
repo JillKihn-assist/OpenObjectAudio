@@ -27,13 +27,10 @@ def write_kit(prefix: Path, archive: Path, output: Path):
     if file_io:
         libraries.append("libavformat.dylib")
 
-    # The source kit regenerates the MPEG-H data from the same archive.
     # Verify the installed outputs and the exact recipe in this checkout.
-    inputs = {name: root / name for name in ("tools/build_ffmpeg_backend.py", "tools/extract_mpegh_aac.py",
-                                             "third_party/ffmpeg/mpegh-aac-pinned.json")}
+    inputs = {"tools/build_ffmpeg_backend.py": root / "tools/build_ffmpeg_backend.py"}
     inputs["COPYING.LGPLv2.1"] = prefix / "COPYING.LGPLv2.1"
     outputs = [prefix / "lib" / name for name in libraries]
-    outputs.extend([prefix / "share/ooa/ooa_mpegh_aac.hpp", prefix / "share/ooa/ooa-mpegh-aac.json"])
     hashes = manifest["sha256"]
     if set(hashes) != {path.name for path in [*inputs.values(), *outputs]}:
         raise ValueError("unexpected inputs in the backend receipt")
@@ -71,10 +68,7 @@ Run this command from the directory containing BUILD.txt.
 {command}
 
 ooa-backend.json records the source, configuration and checksums.
-The recipe builds FFmpeg as supplied and extracts AAC tables for MPEG-H
-from libavcodec/aactab.c into rebuilt/share/ooa. The tables keep their
-upstream notices and license. third_party/ffmpeg/mpegh-aac-pinned.json
-identifies the inputs and expected output.
+The recipe builds FFmpeg as supplied.
 
 For a modified FFmpeg build, unpack the archive, edit the source and run
 the recorded configure command in a build directory with the source in

@@ -27,6 +27,8 @@ public:
     const DtsDrc& drc() const noexcept { return drc_; }
     std::optional<unsigned> es_downmix_index() const noexcept { return es_downmix_index_; }
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
+    [[nodiscard]] DtsPcmResult decode_selected(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au,
+                                               bool preroll);
     [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll,
                                             CoreGroup* group = nullptr);
     bool waiting_for_xll() const noexcept { return bed_.waiting(); }

@@ -117,7 +117,7 @@ def check_kissfft(metadata: dict) -> None:
             raise BuildError(f"missing KISS FFT license file {name}")
 
 
-def check_mpegh_fd(metadata: dict) -> None:
+def check_mpegh_fd(root: Path, metadata: dict) -> None:
     for feature in ("mpegh_fd_hoa_directions", "mpegh_fd_hoa_huffman", "mpegh_fd_hoa_codebook",
                     "mpegh_fd_hoa_spatial_prediction"):
         if feature in metadata["features"]:
@@ -128,15 +128,32 @@ def check_mpegh_fd(metadata: dict) -> None:
     for feature, minor in build_sdk.MPEGH_FD_MIN_MINOR.items():
         if (feature in metadata["features"]) != (enabled and version >= (1, minor)):
             raise BuildError(f"{feature} capability disagrees with MPEG-H FD reader or ABI")
+    dependencies = metadata["dependencies"]
     if not enabled:
+        if "MPEGH_AAC" in dependencies:
+            raise BuildError("MPEG-H spectral table receipt without the FD reader")
         return
-    archive = metadata["materials"].get("ffmpeg")
-    if not archive or metadata["dependencies"].get("FFmpeg", {}).get("archive_sha256") != archive:
-        raise BuildError("MPEG-H spectral table source differs from the SDK materials")
-    for name in ("COPYING.LGPLv2.1", "ooa-mpegh-aac.json", "MPEGH.md"):
-        if f"share/OpenObjectAudio/licenses/ffmpeg/{name}" not in metadata["licenses"]:
-            raise BuildError(f"missing MPEG-H spectral table notice: {name}")
     check_kissfft(metadata)
+    notices = "share/OpenObjectAudio/licenses"
+    if "MPEGH_AAC" not in dependencies:
+        # Through ABI 1.100 the spectral tables came from the FFmpeg archive.
+        archive = metadata["materials"].get("ffmpeg")
+        if version >= (1, 101) or not archive or dependencies.get("FFmpeg", {}).get("archive_sha256") != archive:
+            raise BuildError("missing MPEG-H spectral table receipt")
+        for name in ("COPYING.LGPLv2.1", "ooa-mpegh-aac.json", "MPEGH.md"):
+            if f"{notices}/ffmpeg/{name}" not in metadata["licenses"]:
+                raise BuildError(f"missing FFmpeg spectral table notice: {name}")
+        return
+    tables = f"{notices}/mpegh-aac"
+    for name in ("pinned.json", "LICENSE", "NOTICE", "README.md"):
+        if f"{tables}/{name}" not in metadata["licenses"]:
+            raise BuildError(f"missing MPEG-H spectral table notice: {name}")
+    receipt = dependencies["MPEGH_AAC"]
+    if receipt != json.loads((root / tables / "pinned.json").read_text()):
+        raise BuildError("MPEG-H spectral table receipt differs from the installed pin")
+    for name in ("LICENSE", "NOTICE"):
+        if digest_file(root / tables / name) != receipt["source_sha256"][name]:
+            raise BuildError(f"MPEG-H {name} differs from the installed pin")
 
 
 def check_ac4_asf(metadata: dict, files: dict[str, str]) -> None:
@@ -444,7 +461,7 @@ def package(args) -> int:
         raise BuildError("file I/O installation differs from the build report")
     if io_abi:
         metadata["io_abi"] = io_abi
-    check_mpegh_fd(metadata)
+    check_mpegh_fd(sdk, metadata)
     check_ac4_asf(metadata, listing["files"])
     extras = {METADATA: (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()}
     archive_name = stem + FORMATS[args.format]
@@ -678,7 +695,7 @@ def verify(args) -> int:
     io_abi = check_io(root, metadata, present["files"])
     if io_abi != metadata.get("io_abi"):
         raise BuildError(f"file I/O header ABI differs from {METADATA}")
-    check_mpegh_fd(metadata)
+    check_mpegh_fd(root, metadata)
     check_ac4_asf(metadata, present["files"])
     ace = ace_enabled(metadata)
     library_sha = manifest["OpenObjectAudio"]["sha256"]

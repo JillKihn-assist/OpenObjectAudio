@@ -12,7 +12,7 @@
 
 ```sh
 cmake -S . -B build-fdp -DOOA_BUILD_STREAMS=ON \
-  -DOOA_FFMPEG_PREFIX=/path/to/ffmpeg -DOOA_KISSFFT_PREFIX=/path/to/kissfft \
+  -DOOA_BUILD_MPEGH_FD=ON -DOOA_KISSFFT_PREFIX=/path/to/kissfft \
   -DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c
 cmake --build build-fdp --target ooa_shared ooa_streams ooa_mpegh_cpe_tests
 ctest --test-dir build-fdp -R 'mpegh_(cpe|fdp)' --output-on-failure

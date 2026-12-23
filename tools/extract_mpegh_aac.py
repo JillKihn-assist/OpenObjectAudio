@@ -1,97 +1,121 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Extract the 48 kHz MPEG-H FD tables from a local FFmpeg release or its aactab.c."""
+"""Rebuild the 48 kHz MPEG-H FD tables from the pinned local libxaac source tree."""
 import argparse
 from bisect import bisect_left
-from hashlib import sha256
-import io
 import json
 from pathlib import Path
 import re
-import tarfile
 
-PIN = Path(__file__).resolve().parents[1] / "third_party/ffmpeg/mpegh-aac-pinned.json"
-HEADER = "ooa_mpegh_aac.hpp"
-RECEIPT = "ooa-mpegh-aac.json"
+from extract_etsi_tables import checked
 
-# The 48 kHz entries of the two frequency-indexed pointer tables are
-# static arrays in aactab.c. Only those two rows enter the decoder.
-ARRAYS = {
-    "long_offsets": "swb_offset_1024_48",
-    "short_offsets": "swb_offset_128_48",
-    "scalefactor_code": "ff_aac_scalefactor_code",
-    "scalefactor_bits": "ff_aac_scalefactor_bits",
-    "keys": "ff_aac_ac_hash_m",
-    "fallback": "ff_aac_ac_lookup_m",
-    "msb": "ff_aac_ac_msb_cdfs",
-    "lsb": "ff_aac_ac_lsb_cdfs",
-}
+ROOT = Path(__file__).resolve().parents[1] / "third_party/mpegh-aac"
+PIN = json.loads((ROOT / "pinned.json").read_bytes())
 
 
-def read_source(path, pin):
-    data = Path(path).read_bytes()
-    if sha256(data).hexdigest() == pin["archive_sha256"]:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as archive:
-            data = archive.extractfile(pin["source"]).read()
-    if sha256(data).hexdigest() != pin["source_sha256"]:
-        raise ValueError(f"{path}: expected the pinned {pin['source']} or release archive (SHA-256 mismatch)")
-    return data.decode("utf-8")
+def integers(source, symbol, *, hexadecimal=False):
+    # Both the pinned ROM and the generated header use integer initializers.
+    # For ari_hash_m take the literal before "UL >> 8", including its low byte.
+    body = source.split(symbol + "[", 1)[1].split("{", 1)[1].split("};", 1)[0]
+    pattern = r"0x[0-9a-fA-F]+" if hexadecimal else r"[0-9]+"
+    return [int(x, 0) for x in re.findall(pattern, body)]
 
 
-def declarations(source):
-    # Preserve the original integer types, array dimensions and initializers.
-    for name, symbol in ARRAYS.items():
-        match = re.search(r"const (uint\d+_t) " + symbol + r"(\[.*? = \{.*?\});", source, re.S)
-        if not match:
-            raise ValueError(f"missing FFmpeg table: {symbol}")
-        yield name, match[1], match[2]
+def model_ranges(rom):
+    """Convert exact states and intervening defaults to inclusive run ends."""
+    keys = integers(rom, "iusace_ari_hash_m", hexadecimal=True)
+    exact = integers(rom, "iusace_ari_hash_m_lsb", hexadecimal=True)
+    fallback = integers(rom, "iusace_ari_lookup_m", hexadecimal=True)
+    if [key & 255 for key in keys] != exact:
+        raise ValueError("arithmetic key and exact model disagree")
+
+    # The 17-bit spectral context plus 3 escape-level bits can address
+    # 2^20 states. The source's final sentinel lies beyond this domain.
+    limit = (1 << 20) - 1
+    runs = []
+
+    def append(end, row):
+        if runs and runs[-1] & 255 == row:
+            runs.pop()
+        runs.append((end << 8) | row)
+
+    start = 0
+    for key, row in zip(keys, fallback):
+        state = key >> 8
+        if start < state:
+            append(min(limit, state - 1), row)
+        if state > limit:
+            break
+        append(state, key & 255)
+        start = state + 1
+    return runs
 
 
-def emit(source, pin):
-    notice = source[:source.index("*/") + 2]
-    lines = [notice, f"// {pin['archive_url']} ({pin['source']})",
-             "// Selected and scoped by tools/extract_mpegh_aac.py for MPEG-H FD.",
+def emit(files):
+    bands = files["encoder/iusace_psy_rom.c"].decode("ascii")
+    huffman = files["encoder/ixheaace_huffman_rom.c"].decode("ascii")
+    rom = files["encoder/iusace_rom.c"].decode("ascii")
+    scales = integers(huffman, "iusace_huffman_code_table")
+    lines = [rom[:rom.index("*/") + 2],
+             f"// {PIN['repository']}/tree/{PIN['commit']}/encoder",
+             "// Modified by OpenObjectAudio: 48 kHz bands with origin, split VLC",
+             "// columns and inclusive context ranges. See tools/extract_mpegh_aac.py.",
              "#pragma once", "#include <cstdint>", "", "namespace ooa::mpegh::aac {"]
-    for name, kind, initializer in declarations(source):
-        lines.append(f"constexpr std::{kind} {name}{initializer};")
+
+    def array(symbol, bits, values, columns, *, matrix=False, hexadecimal=False):
+        shape = f"[][{columns}]" if matrix else "[]"
+        lines.append(f"constexpr std::uint{bits}_t {symbol}{shape} = {{")
+        for i in range(0, len(values), columns):
+            items = values[i:i + columns]
+            row = ", ".join(f"0x{x:08x}" if hexadecimal else str(x) for x in items)
+            lines.append("    " + ("{" + row + "}" if matrix else row) + ",")
+        lines.extend(["};", ""])
+
+    array("long_offsets", 16, [0] + integers(bands, "iusace_sfb_48_1024"), 12)
+    array("short_offsets", 16, [0] + integers(bands, "iusace_sfb_48_128"), 15)
+    array("scalefactor_bits", 8, scales[::2], 20)
+    array("scalefactor_code", 32, scales[1::2], 12)
+    lines.append("// High bits: last context in the run. Low byte: MSB probability model.")
+    array("ranges", 32, model_ranges(rom), 8, hexadecimal=True)
+    array("msb", 16, integers(rom, "iusace_ari_cf_m"), 17, matrix=True)
+    array("lsb", 16, integers(rom, "iusace_ari_cf_r"), 4, matrix=True)
     lines.extend(["} // namespace ooa::mpegh::aac", ""])
     return "\n".join(lines).encode("utf-8")
 
 
 def extract(source, output):
-    pin = json.loads(PIN.read_bytes())
-    header = emit(read_source(source, pin), pin)
-    if sha256(header).hexdigest() != pin["output_sha256"]:
-        raise ValueError(f"{HEADER} SHA-256 mismatch")
+    files = {name: checked((source / name).read_bytes(), digest, name)
+             for name, digest in PIN["source_sha256"].items()}
+    header = checked(emit(files), PIN["header_sha256"], PIN["header"])
     output.mkdir(parents=True, exist_ok=True)
-    (output / HEADER).write_bytes(header)
-    (output / RECEIPT).write_bytes((json.dumps(pin, indent=2) + "\n").encode("utf-8"))
+    (output / PIN["header"]).write_bytes(header)
+    for name in ("LICENSE", "NOTICE"):
+        (output / name).write_bytes(files[name])
 
 
 class Tables:
-    """Probability model and VLCs shared by the offline Python vector tools."""
+    """The same band edges, VLCs and probability models as the native decoder."""
 
-    def __init__(self, path):
-        source = read_source(path, json.loads(PIN.read_bytes()))
-        values = {name: [int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+|[0-9]+", decl.split("=", 1)[1])]
-                  for name, _, decl in declarations(source)}
-        self.long_offsets, self.short_offsets = values["long_offsets"], values["short_offsets"]
-        self.keys, self.fallback = values["keys"], values["fallback"]
-        self.msb, self.lsb = values["msb"], values["lsb"]
-        codes = zip(values["scalefactor_code"], values["scalefactor_bits"])
+    def __init__(self):
+        path = ROOT / PIN["header"]
+        data = checked(path.read_bytes(), PIN["header_sha256"], path).decode("ascii")
+        self.long_offsets = integers(data, "long_offsets")
+        self.short_offsets = integers(data, "short_offsets")
+        self.ranges = integers(data, "ranges", hexadecimal=True)
+        self.msb = integers(data, "msb")
+        self.lsb = integers(data, "lsb")
+        codes = zip(integers(data, "scalefactor_code"), integers(data, "scalefactor_bits"))
         self.scale_code = {i - 60: f"{code:0{width}b}" for i, (code, width) in enumerate(codes)}
         self.scale_delta = {word: value for value, word in self.scale_code.items()}
 
     def model(self, context):
-        index = bisect_left(self.keys, context << 8)
-        key = self.keys[index]
-        row = key & 255 if key >> 8 == context else self.fallback[index]
+        row = self.ranges[bisect_left(self.ranges, context << 8)] & 255
         return self.msb[17 * row:17 * (row + 1)]
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path)
+    parser.add_argument("source", type=Path, help="root of libxaac at " + PIN["commit"])
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     try:

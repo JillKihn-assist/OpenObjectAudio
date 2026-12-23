@@ -37,13 +37,12 @@ def check(prefix: Path, archive: Path, work: Path):
     if not filecmp.cmp(first, second, shallow=False):
         raise ValueError("repeated source kits differ")
 
-    # Change generated data while retaining the receipt and the built libraries.
+    # Change the library while retaining the original receipt.
     changed = work / "changed"
-    shutil.copytree(prefix / "share/ooa", changed / "share/ooa")
-    (changed / "lib").symlink_to(prefix / "lib", target_is_directory=True)
+    shutil.copytree(prefix / "lib", changed / "lib", symlinks=True)
     for name in ("COPYING.LGPLv2.1", "ooa-backend.json"):
         shutil.copyfile(prefix / name, changed / name)
-    (changed / "share/ooa/ooa_mpegh_aac.hpp").write_bytes(b"")
+    (changed / "lib/libavcodec.dylib").write_bytes(b"")
     rejected = work / "rejected.tar"
     result = subprocess.run([*cmd, changed, "--output", rejected], capture_output=True)
     if not result.returncode or rejected.exists():

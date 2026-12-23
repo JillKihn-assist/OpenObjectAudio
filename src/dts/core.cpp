@@ -88,7 +88,7 @@ void CoreDecoder::reset() noexcept {
     *this = CoreDecoder(output_, subbands_.joint_coding(), selection_.presentation);
 }
 
-DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) try {
+DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) {
     if (failed_) return {.error = "DTS Core decoder requires reset", .failure = Failure::backend};
     failed_ = true;
     auto unit = selection_.read(bytes);
@@ -96,6 +96,11 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};
     if (const auto error = selection_.apply(unit, bytes); !error.empty()) return packet_failure(error);
+    return decode_selected(unit, bytes, preroll);
+}
+
+DtsPcmResult CoreDecoder::decode_selected(DtsAccessUnitResult& unit, std::span<const std::uint8_t> bytes,
+                                          bool preroll) try {
     if (output_ == Output::xll || output_ == Output::hra ||
         output_ == Output::objects || output_ == Output::fixed_heights) {
         auto result = group_.decode(unit, bytes, 0, preroll, [&](auto& part, auto packet, bool prime) {

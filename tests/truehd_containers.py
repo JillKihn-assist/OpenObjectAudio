@@ -14,7 +14,8 @@ from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_matrix import rate_vector
 from truehd_pcm import AU_FRAMES
 from truehd_probe import SMPTE_TIMESTAMP
-from truehd_render import FRAME_BYTES_51, RAMP_64, RenderCase, points, timeline
+from truehd_render import FRAME_BYTES_51, RAMP_64, points, timeline
+from truehd_seek import SeekCase
 
 
 def access_units(data):
@@ -34,7 +35,7 @@ def edit_list(*edits, version=0):
     return box('elst', words(version << 24, len(edits)) + rows)
 
 
-def mp4(*tracks, movie_clock=48000, elst=None, rate=48000, channels=8):
+def mp4(*tracks, movie_clock=48000, elst=None, rate=48000, channels=8, group=1):
     """One chunk per mlpa track. Starts in PCM frames, extents in movie ticks."""
     ftyp = box('ftyp', b'isom' + words(0) + b'isomiso6dby1')
     matrix = words(65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30)
@@ -46,6 +47,9 @@ def mp4(*tracks, movie_clock=48000, elst=None, rate=48000, channels=8):
     payload = bytearray()
     for index, (samples, clock, start, extent) in enumerate(tracks, 1):
         ticks = [round(i * AU_FRAMES[rate] * clock / rate) for i in range(len(samples) + 1)]
+        if group > 1:
+            samples = [b''.join(samples[i:i+group]) for i in range(0, len(samples), group)]
+            ticks = ticks[:-1:group] + ticks[-1:]
         tkhd = box('tkhd', words(7, 0, 0, index, 0, extent) + bytes(12)
                    + b'\x01\x00\x00\x00' + matrix + bytes(8))
         edit = elst if start is None else edit_list((start * clock // rate, extent))
@@ -95,7 +99,7 @@ def segmented_track(first):
     return matroska(*blocks, delay=2_000_000), b''.join(second)
 
 
-class ContainerTests(RenderCase):
+class ContainerTests(SeekCase):
     def setUp(self):
         self.raw = timeline(last_extra=evolution(points('L', timing=RAMP_64), 16))
         self.aus = access_units(self.raw)
@@ -103,10 +107,12 @@ class ContainerTests(RenderCase):
         # authored slot values directly and compare the speaker mix bitwise
         # to the elementary stream whose ramps are tested in truehd_render.
         signals = pcm([(64 << 14, -96 << 14, (32 + i // 40) << 14) for i in range(353)])
-        self.references = [
-            ((self.exe, '--target', '5.1'), self.render(self.raw), FRAME_BYTES_51),
-            ((self.decoder, '--presentation', '3'), signals, 9),
-        ]
+        self.references = list(self.outputs(self.raw, signals))
+
+    def outputs(self, raw, signals):
+        yield (self.decoder, '--presentation', '3'), signals, 9
+        if self.exe:
+            yield (self.exe, '--target', '5.1'), self.render(raw), FRAME_BYTES_51
 
     def check_tool(self, data, command, expected):
         with tempfile.TemporaryDirectory() as tmp:
@@ -127,6 +133,23 @@ class ContainerTests(RenderCase):
             with self.subTest(tool=command[0], options=options, spans=spans):
                 expected = None if spans is None else audible(raw, spans, stride)
                 self.check_tool(data, [*command, *options], expected)
+
+    @unittest.skipUnless('--core' in sys.argv, 'render builds run truehd_seek_container')
+    def test_core_indexed_audio(self):
+        from truehd_fragmented import retimed
+
+        # Cross a lace cut or a backwards edit after jumping to the tail.
+        raw = b''.join(struct.pack('<3f', 64/512, -96/512, (32 + i//40)/512) for i in range(353))
+        laced = matroska((0, self.aus[:6], 2_000_000, 'ebml', 5), (5, b''.join(self.aus[6:]), 0))
+        edits = edit_list((300, 53), (-1, 4), (40, 60))
+        movie = mp4((self.aus, 48000, None, 117), elst=edits, group=3)
+        fragments = retimed(self.aus, 48000, edits=edits)
+        for data, spans, boundary in ((laced, [(0, 144), (240, 353)], 144),
+                                      (movie, [(300, 353), 4, (40, 100)], 53),
+                                      (fragments, [(300, 353), 4, (40, 100)], 53)):
+            expected = audible(raw, spans, 12)
+            cuts = [(len(expected)//12 - 1, 1), (boundary - 3, 12), (0, 6), (boundary - 3, 12)]
+            self.check_ranges(data, expected, 3, cuts, '--presentation', '3', '--interval', '40')
 
     def test_smpte_file_header(self):
         data = SMPTE_TIMESTAMP + self.raw
@@ -160,6 +183,37 @@ class ContainerTests(RenderCase):
         self.check(matroska(*[(round(i * 40 / 48), au, 0) for i, au in enumerate(units)]), [(0, 353)])
         self.check(matroska((0, b''.join(units[:6]), 0), (5, b''.join(units[6:]), 0)), [(0, 353)])
 
+    def test_matroska_submillisecond_clock(self):
+        # A 500 us tick puts the second Block ten ticks after the first.
+        # 740 us of CodecDelay is one timestamp tick but 36 PCM frames.
+        data = matroska((0, self.aus[:6], 0, 'xiph', 10), (10, b''.join(self.aus[6:]), 0),
+                        delay=740000)
+        data = data.replace(ebml('2ad7b1', (1000000).to_bytes(3, 'big')),
+                            ebml('2ad7b1', (500000).to_bytes(3, 'big')), 1)
+        self.check(data, [(36, 353)], '--segment', '0')
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'track.mkv'
+            source.write_bytes(data)
+            result = subprocess.check_output([self.probe, '--segment', '0', source])
+            summary = json.loads(result.splitlines()[-1])
+            self.assertEqual((summary['segment_pts'], summary['time_base']), (124, [1, 2000]))
+
+    def test_matroska_lace_access_unit_boundary(self):
+        # The Block concatenates to a valid elementary stream, but the first
+        # lace ends inside an AU.
+        split = len(self.aus[0]) - 2
+        self.check(matroska((0, [self.raw[:split], self.raw[split:]], 0, 'xiph', 8)), None)
+
+    def test_matroska_header_stripping_per_lace(self):
+        # These consecutive major syncs have identical two-byte AU headers.
+        # Restore both before applying the one 48-sample cut to the Block.
+        units = [surround(time=i * 40) for i in (26, 27)]
+        compression = ebml('4254', b'\x03') + ebml('4255', units[0][:2])
+        encoding = ebml('6d80', ebml('6240', ebml('5034', compression)))
+        track = mkv_audio(b'A_TRUEHD', channels=8) + encoding
+        data = matroska_tracks([track], [(1, 0, [u[2:] for u in units], 1000000, 'fixed', 2)])
+        self.check_tool(data, [self.decoder], pcm([(10, 20, 30, 40, 70, 80, 50, 60)] * 32))
+
     def test_matroska_clock_jump(self):
         # At AU 6, 6 ms is one full tick late. At AU 7, 7 ms is 7/6
         # ticks late even though each timestamp advances by at most one.
@@ -181,8 +235,7 @@ class ContainerTests(RenderCase):
         self.check(data, [(96, 353)], '--segment', '0')
         self.check(data, None, '--segment', '2')
         slots = pcm([(32 << 14, (64 + i//40) << 14, 16 << 14) for i in range(560)])
-        for command, raw, stride in [([self.exe, '--target', '5.1'], self.render(second), FRAME_BYTES_51),
-                                     ([self.decoder, '--presentation', '3'], slots, 9)]:
+        for command, raw, stride in self.outputs(second, slots):
             with self.subTest(tool=command[0]):
                 selection = [*command, '--stream', '0', '--segment', '1']
                 self.check_tool(data, selection, raw[48*stride:304*stride] + raw[400*stride:])
@@ -342,6 +395,47 @@ class ContainerTests(RenderCase):
         # At 10 kHz, six 8- or 9-tick packets span exactly 240 frames.
         # This prefix has no codec padding to hide a rounded-off tail.
         self.check(mp4((self.aus[:6], 10000, None, 240)), [(0, 240)])
+
+    def test_mp4_grouped_access_units(self):
+        # The packet clock follows all AUs in a sample, including a partial
+        # final group. The second edit revisits the first packet.
+        edits = edit_list((300, 60), (40, 60))
+        for group in (3, 4, 9):
+            for scale in (48000, 10000):
+                with self.subTest(group=group, scale=scale):
+                    data = mp4((self.aus, scale, None, 360), group=group)
+                    self.check(data, [(0, 353)])
+            data = mp4((self.aus, 48000, None, 120), elst=edits, group=group)
+            self.check(data, [(300, 353), (40, 100)])
+        # Displace the second packet by one tick without changing the end.
+        bad = bytearray(mp4((self.aus, 48000, None, 360), group=3))
+        struct.pack_into('>III', bad, bad.index(b'stts') + 16, 121, 1, 119)
+        self.check(bad, None, '--frames', '1')
+
+    def test_mp4_media_end(self):
+        # mdhd and the final stts row can shorten the nominal interval.
+        # The final AU itself has seven padding samples.
+        def shortened(scale, mdhd, last_duration, edits=None):
+            data = bytearray(mp4((self.aus, scale, None, 360), elst=edits))
+            struct.pack_into('>I', data, data.index(b'mdhd') + 20, mdhd)
+            struct.pack_into('>I', data, data.index(b'stts') + 16 + 8 * (len(self.aus) - 1), last_duration)
+            return data
+
+        for mdhd, tail in ((340, 40), (340, 20), (360, 20)):
+            with self.subTest(mdhd=mdhd, tail=tail):
+                self.check(shortened(48000, mdhd, tail), [(0, 340)])
+        # Tick 638 at 90 kHz falls between PCM instants 340 and 341.
+        self.check(shortened(90000, 638, 38), [(0, 341)])
+        # Replaying the end repeats only the part before the same cut.
+        edits = edit_list((300, 60), (0, 10), (300, 60))
+        self.check(shortened(48000, 340, 40, edits), [(300, 340), (0, 10), (300, 340)])
+
+    def test_prefixed_fragments(self):
+        from truehd_fragmented import fragment, initialization
+
+        movie = mp4((self.aus, 48000, 72, 264))
+        parts = b''.join(fragment(i + 1, (1, i * 120, self.aus[i*3:i*3+3])) for i in range(3))
+        self.check(box('zzzz', bytes(4096)) + initialization(movie) + parts, [(72, 336)])
 
     def test_mp4_short_edits(self):
         # FFmpeg 9.0.2 reports identical packet timestamps and padding for
@@ -617,11 +711,14 @@ class ContainerTests(RenderCase):
         # demuxer EOF after the first eight complete AUs.
         complete = matroska((0, b''.join(units[:-1]), 0), (7, units[-1], 0))
         self.check(complete[:-1], None, '--frames', '1')
-        with tempfile.TemporaryDirectory() as tmp:
-            good, broken = Path(tmp) / 'complete.mkv', Path(tmp) / 'short.mkv'
-            good.write_bytes(complete)
-            broken.write_bytes(complete[:-1])
-            subprocess.run([self.inputs, good, broken], check=True, capture_output=True)
+        # Check concurrent readers and the process-wide FFmpeg log callback
+        # when linked to the FFmpeg demuxer.
+        if self.inputs:
+            with tempfile.TemporaryDirectory() as tmp:
+                good, broken = Path(tmp) / 'complete.mkv', Path(tmp) / 'short.mkv'
+                good.write_bytes(complete)
+                broken.write_bytes(complete[:-1])
+                subprocess.run([self.inputs, good, broken], check=True, capture_output=True)
         for sign in (-1, 1):
             # The middle block is only 200 samples. There are enough
             # samples in the entire track to hide a misplaced 240-frame cut.
@@ -631,10 +728,19 @@ class ContainerTests(RenderCase):
 
 
 if __name__ == '__main__':
-    ContainerTests.exe = sys.argv.pop(1)
-    ContainerTests.decoder = sys.argv.pop(1)
-    ContainerTests.probe = sys.argv.pop(1)
-    ContainerTests.inputs = sys.argv.pop(1)
+    if '--core' in sys.argv:
+        sys.argv.remove('--core')
+        ContainerTests.exe = None
+        ContainerTests.probe = sys.argv.pop(1)
+        ContainerTests.decoder = sys.argv.pop(1)
+        ContainerTests.seek = sys.argv.pop(1)
+        ContainerTests.inputs = None
+    else:
+        ContainerTests.exe = sys.argv.pop(1)
+        ContainerTests.decoder = sys.argv.pop(1)
+        ContainerTests.probe = sys.argv.pop(1)
+        inputs = sys.argv.pop(1)
+        ContainerTests.inputs = None if inputs == '--native' else inputs
     if '--binaural' in sys.argv:
         sys.argv.remove('--binaural')
     unittest.main()

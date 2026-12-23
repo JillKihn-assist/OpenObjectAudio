@@ -10,6 +10,7 @@ int ooa_truehd_render_main(int, char**);
 #endif
 #ifdef OOA_STREAM_COMMANDS
 int ooa_streams_main(int, char**);
+namespace cli { int container_command(int, char**); }
 int ooa_hdmi_main(int, char**);
 #endif
 #ifdef OOA_FILE_COMMANDS
@@ -29,6 +30,10 @@ void usage(std::ostream& out) {
            "  probe              Inspect TrueHD headers and object metadata\n"
            "  truehd             Probe, decode or seek on the TrueHD timeline\n"
 #ifdef OOA_STREAM_COMMANDS
+#ifndef OOA_FILE_COMMANDS
+           "  tracks             List audio tracks in MP4, MOV and Matroska\n"
+#endif
+           "  extract            Copy a coded audio track to an elementary stream\n"
            "  streams            Inspect, decode or extract elementary streams\n"
            "  pack, unpack       Write or read IEC 61937 bursts\n"
            "  hdmi               Inspect carriers and display audio capabilities\n"
@@ -39,9 +44,9 @@ void usage(std::ostream& out) {
            "  inspect, decode    Read metadata or decode audio files\n"
            "  render             Render a scene to WAVE\n"
 #elif defined(OOA_EAC3_STREAM_COMMAND)
-           "  decode             Decode AC-3 / E-AC-3 streams or WAVE to float PCM\n"
+           "  decode             Decode AC-3 / E-AC-3 files to float PCM\n"
 #ifdef OOA_EAC3_RENDER_COMMAND
-           "  render             Render JOC streams to WAVE\n"
+           "  render             Render JOC files to WAVE\n"
 #endif
 #endif
            "\nUse ooa COMMAND --help for details.\n";
@@ -82,6 +87,10 @@ int main(int argc, char** argv) {
     if (command == "truehd") return truehd(argc - 1, argv + 1);
     if (command == "probe") return ooa_truehd_probe_main(argc - 1, argv + 1);
 #ifdef OOA_STREAM_COMMANDS
+    if (command == "extract") return cli::container_command(argc, argv);
+#ifndef OOA_FILE_COMMANDS
+    if (command == "tracks") return cli::container_command(argc, argv);
+#endif
     if (command == "hdmi") return ooa_hdmi_main(argc - 1, argv + 1);
     if (command == "streams") return ooa_streams_main(argc - 1, argv + 1);
     if (command == "pack" || command == "unpack") {

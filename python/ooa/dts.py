@@ -22,7 +22,7 @@ NATIVE_PRESENTATIONS = {"native_core_v1": 5, "native_xll_core_v1": 6, "native_hd
                         "native_fixed_heights_v1": 8, "native_96_24_v1": 9, "native_es_v1": 10,
                         "native_hra_v1": 11, "native_express_v1": 12, "native_ace_v1": 13, "native_xll_v1": 14,
                         "native_express_stereo_v1": 15, "native_mono_a_v1": 16, "native_mono_b_v1": 17,
-                        "native_exss_mix_v1": 18}
+                        "native_exss_mix_v1": 18, "native_auto_v1": 19}
 EXPRESS_PRESENTATIONS = ("native_express_v1", "native_express_stereo_v1")
 PRESENTATIONS = {"auto": 0, "compatibility_bed": 1, "uhd_objects": 2, "hd_mode1_v1": 3, "hd_objects_v1": 4,
                  **NATIVE_PRESENTATIONS}
@@ -605,6 +605,12 @@ class DtsReader:
     available (ABI 1.15). Both support preroll and deliver all points.
     The native presentations (ABI 1.17) decode Core, the XLL bed, fixed
     7.1.4 or HD objects independently of the FFmpeg DCA backend.
+    native_auto_v1 (ABI 1.101) selects a channel bed from the first
+    complete AU, including preroll. Core, ES, 96/24, HRA, Core-backed
+    or independent XLL and Express each require their native decoder.
+    For ExSS, use exss_presentation to select a single asset programme.
+    Clone preserves the selection. A change of codec requires reset().
+    Request HD objects, fixed heights, dual mono or mixes explicitly.
     ABI 1.41 adds native_mono_a_v1 and native_mono_b_v1 to select one
     programme from a dual-mono Core. DtsInfo.core_padding_samples counts
     the trailing alignment samples included in a Core termination frame.
@@ -776,6 +782,9 @@ class DtsReader:
                 raise CapabilityError(presentation)
             if library.can_decode_dts_hd_expanded_sources():
                 config.required_flags = DTS_HD_EXPANDED_SOURCES
+        elif presentation == "native_auto_v1":
+            if not library.can_decode_dts_native_auto():
+                raise CapabilityError(presentation)
         elif presentation in ("native_mono_a_v1", "native_mono_b_v1"):
             if not library.can_decode_dts_native_dual_mono():
                 raise CapabilityError(presentation)

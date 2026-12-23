@@ -46,6 +46,8 @@ constexpr DtsHdProfile hd_objects{"dts-hd-objects", "dts_hd_objects_v1", "DTS-HD
                                    OOA_DTS_HD_OBJECT_SCENE, OOA_DTS_HD_OBJECTS_V1};
 constexpr DtsHdProfile native_objects{"dts-native-objects", "dts_native_hd_objects_v1", "Native DTS-HD Objects v1",
                                       17, OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_HD_OBJECTS_V1};
+constexpr DtsHdProfile native_auto{"dts-native-auto", "dts_native_auto_v1", "Native DTS automatic bed", 101,
+                                    OOA_DTS_NATIVE_AUTO, OOA_DTS_NATIVE_AUTO_V1, DtsHdKind::native_auto};
 constexpr DtsHdProfile native_core{"dts-native-core", "dts_native_core_v1", "Native DTS Core", 17,
                                     OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_CORE_V1, DtsHdKind::core};
 constexpr DtsHdProfile mono_a{"dts-native-mono-a", "dts_native_mono_a_v1", "DTS dual mono A", 41,
@@ -74,7 +76,7 @@ constexpr DtsHdProfile native_mix{"dts-native-mix", "dts_native_exss_mix_v1", "N
                                   OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_EXSS_MIX_V1, DtsHdKind::mix};
 constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects, native_core, mono_a, mono_b,
                                            native_es, native_x96, native_hra, native_express,
-                                           express_stereo, native_xll, native_ma, native_heights, native_mix};
+                                           express_stereo, native_xll, native_ma, native_heights, native_mix, native_auto};
 
 struct Options {
     std::string command, input, output, target;
@@ -108,7 +110,7 @@ void usage() {
                  "ooa render INPUT.dts DTS_PROFILE [--stream N] [--presentation P] --target LAYOUT "
                  "[--adapt-bed | --binaural-filters NAME] "
                  "--output FILE.wav [--overwrite]\n"
-                 "DTS_PROFILE: --dts-native-core | --dts-native-mono-a | --dts-native-mono-b | --dts-native-es | "
+                 "DTS_PROFILE: --dts-native-auto | --dts-native-core | --dts-native-mono-a | --dts-native-mono-b | --dts-native-es | "
                  "--dts-native-96-24 | --dts-hd-mode1 | --dts-hd-objects | --dts-native-objects | --dts-native-hra | "
                  "--dts-native-express | --dts-native-express-stereo | --dts-native-xll | "
                  "--dts-native-xll-core | --dts-native-fixed-heights | --dts-native-mix\n"
@@ -118,6 +120,8 @@ void usage() {
                  "and 7.1.4 with two Mode 0 points. When dts_hd_expanded_sources is available, this option also\n"
                  "reads LCR components and mixed fold modes. hd_position_ids lists points with approximate folds\n"
                  "when hd_fold is position or mixed. hd_declarations counts sources before expansion.\n"
+                 "--dts-native-auto selects one native channel bed from the first AU, including preroll.\n"
+                 "Use an explicit option for dual mono, multi-asset mixes, heights and objects.\n"
                  "--dts-native-objects selects the native Core and XLL decoders for HD objects.\n"
                  "For .dtshd, programmes lists each clock, encoder delay and original length.\n"
                  "Use --presentation N for multi-programme files. DTS_PROFILE defaults to the native reader.\n"
@@ -995,7 +999,8 @@ bool scene_adapt_bed_supported(const ooa_api_v1 &api) {
 #ifdef OOA_CLI_DTS
 bool dts_hd_seek_supported(const ooa_api_v1 &api, bool binaural, const DtsHdProfile &profile = hd_objects) {
     const bool core = profile.query_flag == OOA_DTS_NATIVE_CORE && profile.kind != DtsHdKind::objects;
-    const uint32_t flags = core || profile.kind == DtsHdKind::xll ? OOA_SCENE_CLONEABLE : 0;
+    const bool clone = core || profile.kind == DtsHdKind::xll || profile.kind == DtsHdKind::native_auto;
+    const uint32_t flags = clone ? OOA_SCENE_CLONEABLE : 0;
     return api.abi_minor >= 16 && api.renderer_clone && dts_hd_supported(api, profile, flags) &&
            (profile.kind == DtsHdKind::objects ? api.dts_preroll != nullptr : api.dts_clone != nullptr) &&
            supports(api, binaural ? OOA_CAP_SCENE_BINAURAL : OOA_CAP_SCENE_RENDER, OOA_SCENE_CLONEABLE);
@@ -1123,6 +1128,10 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                             dts_new_points_supported(api, OOA_DTS_UHD_NEW_POINT_START)},
                      {"dts_uhd_presentation_scale", dts_scale_supported(api, OOA_DTS_UHD_SCALE_TABLE_25) &&
                                                    dts_scale_supported(api, OOA_DTS_UHD_SCALE_TEXT_19)},
+                     {"dts_native_auto", dts_hd_supported(api, native_auto)},
+                     {"dts_native_auto_clone", dts_hd_supported(api, native_auto, OOA_SCENE_CLONEABLE)},
+                     {"dts_native_auto_seek", dts_hd_seek_supported(api, false, native_auto)},
+                     {"dts_native_auto_binaural_seek", dts_hd_seek_supported(api, true, native_auto)},
                      {"dts_native_core", dts_hd_supported(api, native_core)},
                      {"dts_native_dual_mono", dts_hd_supported(api, mono_a)},
                      {"dts_native_core_termination", api.abi_minor >= 41 && dts_hd_supported(api, native_core)},
@@ -1575,11 +1584,12 @@ bool is_iamf_mp4(const fs::path &path) {
 }
 // A .dtshd programme can choose its profile after argument parsing.
 void validate_dts_controls(const DtsOptions &dts) {
-    if (dts.start_at_xll && (!dts.hd || (dts.hd->presentation != OOA_DTS_NATIVE_XLL_CORE_V1 &&
+    if (dts.start_at_xll && (!dts.hd || (dts.hd->presentation != OOA_DTS_NATIVE_AUTO_V1 &&
+        dts.hd->presentation != OOA_DTS_NATIVE_XLL_CORE_V1 &&
         dts.hd->presentation != OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 &&
         dts.hd->presentation != OOA_DTS_NATIVE_HD_OBJECTS_V1 &&
         dts.hd->presentation != OOA_DTS_NATIVE_EXSS_MIX_V1)))
-        throw po::error("--dts-start-at-xll requires --dts-native-xll-core, --dts-native-fixed-heights, "
+        throw po::error("--dts-start-at-xll requires --dts-native-auto, --dts-native-xll-core, --dts-native-fixed-heights, "
                         "--dts-native-objects or --dts-native-mix");
     if (dts.mix_drc_percent && (!dts.hd || dts.hd->kind != DtsHdKind::mix))
         throw po::error("--dts-mix-drc requires a DTS-HD mix programme");
@@ -1781,7 +1791,8 @@ DtsHdUnit prepare_hd_file(const fs::path &path, DtsOptions &dts, std::span<const
     unit.resolve_core(path, {}, dts.exss_presentation, kind);
     const auto window = hd_file_window(dts.file_presentation(), unit.output_rate(kind));
     const bool pending = unit.kind == DtsHdKind::pending_xll &&
-                         (kind == DtsHdKind::objects || kind == DtsHdKind::fixed_heights || kind == DtsHdKind::ma);
+                         (kind == DtsHdKind::objects || kind == DtsHdKind::fixed_heights ||
+                          kind == DtsHdKind::ma || kind == DtsHdKind::native_auto);
     if (dts.start_at_xll || pending || unit.needs_xll_preroll(kind)) {
         if (!start.units) start = first_xll_presentation(path, {}, dts.exss_presentation, kind);
         start.audible = start.samples > window.begin;

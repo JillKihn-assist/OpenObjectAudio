@@ -4,7 +4,7 @@
 
 ## 使用
 
-在仓库根目录运行。裸流解析、打包和[独立 XLL 主床解码](#原生-xll-主声道床)使用 CMake 和 C++20 编译器。通用声道解码使用[原版 FFmpeg 9.0.2 配方](../../third_party/ffmpeg/README.md)生成的同一个前缀。
+在仓库根目录运行。裸流解析、打包和[独立 XLL 主床解码](#原生-xll-主声道床)使用 CMake 和 C++20 编译器。兼容后端使用[原版 FFmpeg 9.0.2 配方](../../third_party/ffmpeg/README.md)生成的同一个前缀。
 
 ```sh
 python3 tools/build_ffmpeg_backend.py --archive /path/to/ffmpeg-9.0.2.tar.xz --output /tmp/ooa-ffmpeg
@@ -18,12 +18,20 @@ build/ooa pack dts-hd input.dts output.iec
 
 工具与运行库可通过单独的安装组件一起迁移。先完成默认构建，再运行 `cmake --install build --config Release --component stream-tools --prefix /path/to/tools`。头文件及 CMake 导入目标通过 [transport 组件](../TRANSPORT_API.md#安装与链接)安装。两个组件均独立于默认 SDK 安装。
 
-省略 `OOA_FFMPEG_PREFIX` 时，工具仍提供 `inspect`、`pack` 和 `decode dts-xll`。旧版私有补丁前缀需用当前配方重新构建。以 `--help` 查看当前构建可用的命令。
+省略 `OOA_FFMPEG_PREFIX` 时，工具提供 `inspect`、`pack` 和 `decode dts-xll`。使用原生表的构建还能启动[自动声道解码](#原生声道自动选择)。旧版私有补丁前缀需用当前配方重新构建。以 `--help` 查看当前构建可用的命令。
 
 - `inspect dts` 每个 AU 输出一行 JSON。偏移与长度以原文件字节计，`core_bytes` 包含物理打包开销。资产的采样率与位深是声明的上限。XLL 尾部长度包含对齐填充，`xll_tail_word` 为对齐后的首个大端 32 位字。完整直连帧的 `xll_speaker_mask` 报告 XLL 各声道集的显式位置并集。多频带帧的 `xll_bands` 和 `xll_band_rate` 分别给出每组频带数和单带采样率。
 - `decode dts` 解码当前可验证的声道呈现。`decode dts-bed` 显式选择兼容声道，跳过高度展开。每种模式均写出小端 float32 交织 PCM，满幅为 1。按输出 JSON 的 `speakers` 数组解释通道顺序。带侧环绕和后环绕的 7.1 顺序为 FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr，7.1.4 追加 TFL、TFR、TBL、TBR。
 - `backend_profile` 是基础解码器的标识，`height_units` 是实际还原四路高度的 AU 数，`fallback_units` 统计检测到的恢复或降级。文件中多种后端标识记作 `mixed`。采样率或扬声器身份变化时停止，删除本次创建的文件。输出路径必须是新文件。
 - `pack dts` 只接收独立 Core。`pack dts-compatible` 按[节目编号](../TRANSPORT_API.md#提取兼容-core)提取 Core。`pack dts-hd` 和 `pack dts-hd-2ch` 分别采用八通道与双通道 [Type IV 载波](../TRANSPORT_API.md#dts-hd-type-iv)。两者保留 Core、对齐字节和扩展子流，也可实验性封装独立 ExSS 0。4,096 刻度的 Express 使用双通道。IEC 61937 输出是压缩数据载波，禁止按 PCM 播放。
+
+## 原生声道自动选择
+
+在 SDK 构建时启用 [`--with-dts-core` 或 `--with-dts-vq`](../SDK_BUILD.md)。`ooa streams decode dts-native-auto input.dts bed.f32le` 接受裸流。带完整文件 CLI 的构建还可在 `inspect`、`decode` 和 `render` 中指定 `--dts-native-auto`。只带原生 Core 后端时，流命令的 `decode dts` 也采用这个模式。带 FFmpeg DCA 时，`decode dts` 保留原有兼容解码与固定高度展开规则。
+
+读取器按首个完整访问单元选择 Core、ES、96/24、HRA、带兼容 Core 的 XLL、独立 XLL 或 Express。选择依据是扩展组件和节目的资产绑定。独立 XLL 在等待有效数据时保持自身的静音与淡入规则。只有目录声明的兼容 Core 才能参与残差重建。后续 AU 改变编码类型时需重置读取器。输出帧的 `dts_profile` 指示实际使用的声道解码器。
+
+此模式输出编码声道床。需要高度展开、对象、矩阵输入或多资产混音时选择相应呈现。各解码器沿用其表和采样率要求，缺少高频 VQ、X96 或 HRA 所需的表时会报告不支持。对照见[宿主测试](../../tests/dts_native_auto_tests.cpp)和[文件与流测试](../../tests/dts_auto_cli.py)。
 
 ## dtshd 文件
 

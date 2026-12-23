@@ -2,19 +2,19 @@
 #pragma once
 
 #include "media.hpp"
+#include "../container/matroska_audio.hpp"
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <set>
 
 namespace cli {
+namespace mkv = ooa::container::matroska;
 
 // FFmpeg returns one packet per lace, with the Block's TrackNumber byte
 // position. Its SKIP_SAMPLES has already rounded both timing fields to the
 // declared track rate. Read the native ns fields from that same open file.
 // Walk element boundaries so a demuxer resync cannot hide a missing Block.
 class MatroskaTiming {
-    static constexpr uint32_t segment = 0x18538067, tracks = 0x1654ae6b, cluster = 0x1f43b675;
     struct Element {
         uint32_t id;
         int64_t begin, end;
@@ -65,13 +65,10 @@ class MatroskaTiming {
 
     // Element IDs retain their width marker. Sizes and TrackNumbers do not.
     uint64_t vint(int64_t end, bool id = false, bool *unknown = nullptr) {
-        const auto first = byte(end);
-        const auto extra = std::countl_zero(first);
-        if (!first || (id && extra >= 4)) fail(offset_ - 1, "invalid VINT");
-        uint64_t value = id ? first : first ^ (0x80 >> extra);
-        for (int i = 0; i < extra; ++i) value = (value << 8) | byte(end);
-        if (unknown) *unknown = value == (uint64_t{1} << (7 * (extra + 1))) - 1;
-        return value;
+        const auto value = mkv::read_vint([&] { return byte(end); }, id);
+        if (!value) fail(offset_ - 1, "invalid VINT");
+        if (unknown) *unknown = value->all_ones();
+        return value->value;
     }
     Element take(int64_t &cursor, int64_t end) {
         offset_ = cursor;
@@ -82,19 +79,14 @@ class MatroskaTiming {
         if (!unknown && length > static_cast<uint64_t>(end - begin)) fail(cursor, "element exceeds parent");
         cursor = unknown ? end : begin + static_cast<int64_t>(length);
         // A Segment or Cluster may contain complete Blocks before a missing tail.
-        if (id != segment && id != cluster) {
+        if (id != mkv::segment && id != mkv::cluster) {
             if (unknown) fail(begin, "unknown element size");
             if (cursor > size_) fail(begin, "truncated element", OOA_TRUNCATED);
         }
         return {id, begin, cursor, unknown};
     }
     uint64_t integer(Element field, bool sign = false) {
-        const auto width = field.integer_width();
-        uint64_t value{};
-        for (int i = 0; i < width; ++i) value = (value << 8) | byte(field.end);
-        if (sign && width && width < 8 && (value >> (width * 8 - 1)))
-            value |= UINT64_MAX << (width * 8);
-        return value;
+        return mkv::integer(static_cast<unsigned>(field.integer_width()), [&] { return byte(field.end); }, sign);
     }
 
     void read_tracks(Element table, const AVFormatContext &input) {
@@ -145,13 +137,6 @@ class MatroskaTiming {
                 fail(table.begin, "missing audio TrackEntry");
     }
 
-    static bool segment_child(uint32_t id) {
-        // Siblings terminate an unknown-sized Cluster. Global Void and CRC-32
-        // elements may appear within it.
-        return id == cluster || id == tracks || id == 0x1549a966 || id == 0x1c53bb6b ||
-               id == 0x1254c367 || id == 0x114d9b74 || id == 0x1941a469 || id == 0x1043a770;
-    }
-
     bool read_block(Element element) {
         auto block = element;
         padding_ns = 0;
@@ -194,19 +179,19 @@ class MatroskaTiming {
     Element next_element() {
         bool inside = next_ < cluster_end_;
         const auto item = take(next_, inside ? cluster_end_ : segment_end_);
-        if (inside && segment_child(item.id)) {
+        if (inside && mkv::segment_child(item.id)) {
             if (!open_cluster_) fail(item.begin, "nested Segment child");
             inside = false;
             cluster_end_ = 0;
         }
-        if (item.id == segment) fail(item.begin, "nested Segment");
-        if (item.id == cluster) {
+        if (item.id == mkv::segment) fail(item.begin, "nested Segment");
+        if (item.id == mkv::cluster) {
             cluster_end_ = item.end;
             open_cluster_ = item.unknown;
             next_ = item.begin;
-        } else if (item.id == tracks && tracks_begin_ && item.begin != tracks_begin_) {
+        } else if (item.id == mkv::tracks && tracks_begin_ && item.begin != tracks_begin_) {
             fail(item.begin, "duplicate Tracks");
-        } else if (item.id == 0x1549a966) { // Info
+        } else if (item.id == mkv::info) { // Info
             for (auto pos = item.begin; pos < item.end;) {
                 const auto field = take(pos, item.end);
                 if (field.id == 0x2ad7b1) field.integer_width(); // TimestampScale
@@ -242,18 +227,18 @@ class MatroskaTiming {
         // complete Blocks have been available to incremental readers.
         auto body = take(pos, INT64_MAX);
         while (body.id == 0xec || body.id == 0xbf) body = take(pos, INT64_MAX);
-        if (body.id != segment) fail(body.begin, "missing Segment");
+        if (body.id != mkv::segment) fail(body.begin, "missing Segment");
         segment_end_ = body.unknown ? size_ : body.end;
         next_ = body.begin;
         int64_t first_cluster = 0;
         while (next_ < segment_end_) {
             const auto start = next_;
             const auto item = next_element();
-            if (item.id == tracks) {
+            if (item.id == mkv::tracks) {
                 tracks_begin_ = item.begin;
                 read_tracks(item, input);
                 if (first_cluster) break;
-            } else if (item.id == cluster) {
+            } else if (item.id == mkv::cluster) {
                 if (!first_cluster) first_cluster = start;
                 if (tracks_begin_) break;
                 if (!item.unknown) next_ = item.end;

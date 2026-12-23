@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compare native DTS selection with explicit readers and their coded clocks."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from cli_tests import matroska_tracks, wav_payload
+from dts_express_container import mkv_entry, movie
+from dts_express_presentations import programme_units, reordered
+from dts_hd_file import wrap
+from dts_hd_mp4_cli import hd
+from dts_mp4_fixture import pcm_track
+from dts_standalone_xll_cli import standalone
+from fixtures.dts_embedded import split_core
+
+
+class NativeAuto(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        subprocess.run([args.fixture, cls.root], check=True)
+        cls.caps = json.loads(subprocess.check_output([args.cli, 'capabilities']))
+
+    def invoke(self, *cmd, status=0):
+        result = subprocess.run([args.cli, *cmd], capture_output=True, text=True)
+        self.assertEqual(result.returncode, status, (cmd, result.stderr))
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    def decode(self, path, *options, mode='dts-native-auto', reject=False):
+        dest = self.root / 'samples.f32le'
+        rows = self.invoke('streams', 'decode', mode, path, dest, *options, status=int(reject))
+        if reject:
+            self.assertFalse(dest.exists())
+            self.assertEqual(rows, [])
+            return
+        report, = rows
+        data = dest.read_bytes()
+        dest.unlink()
+        self.assertTrue(any(data))
+        self.assertEqual(len(data), report['frames'] * report['channels'] * 4)
+        return report, data
+
+    def test_default_decoder(self):
+        self.assertTrue(self.caps['dts_native_auto'])
+        self.assertTrue(self.caps['dts_native_auto_clone'])
+        path = self.root / 'core-varying.dts'
+        report, pcm = self.decode(path, mode='dts')
+        if args.dca:
+            self.assertEqual(report['backend_profile'], 'core')
+            self.assertTrue(pcm == self.decode(path, mode='dts-bed')[1])
+        else:
+            self.assertFalse(self.caps['features']['dts_decode'])
+            self.assertEqual(report['backend_profile'], 'native_core')
+            self.assertTrue(pcm == self.decode(path, mode='dts-core')[1])
+
+    def test_channel_beds(self):
+        cases = [('core-varying', 'core'), ('xch', 'es'), ('ma-split', 'xll-core'),
+                 ('xll-switch', 'xll'), ('fixed', 'xll-core')]
+        if args.vq or args.x96 or args.hra:
+            cases.append(('adpcm', 'core'))
+        if args.x96 or args.hra:
+            cases.append(('x96', '96-24'))
+        else:
+            self.decode(self.root / 'x96.dts', reject=True)
+        if args.hra:
+            cases.extend([('hra', 'hra'), ('xxch-3', 'hra'), ('xxch-13', 'hra')])
+        if args.express:
+            cases.append(('express', 'express'))
+        for name, mode in cases:
+            with self.subTest(name=name):
+                path = self.root / (name + '.dts')
+                expected, pcm = self.decode(path, mode='dts-' + mode)
+                actual, selected = self.decode(path)
+                self.assertTrue(selected == pcm)
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual['height_units'], 0)
+
+    def test_split_core_preroll(self):
+        source = self.root / 'core-span-1024.dts'
+        path = self.root / 'fragments.dts'
+        units = [u for c in hd(source).samples for u in split_core(c, 2, cuts=(4,), inherit=True)]
+        path.write_bytes(b''.join(units))
+        _, pcm = self.decode(source, mode='dts-core')
+        self.decode(path, '--preroll', '1', reject=True)
+        report, selected = self.decode(path, '--preroll', '2')
+        self.assertEqual((report['access_units'], report['core_frames'], report['exss_core_max_aus']), (4, 2, 2))
+        self.assertTrue(selected == pcm[1024 * 2 * 4:])
+        path.write_bytes(b''.join(units[:-1]))
+        self.decode(path, reject=True)
+
+    def test_reordered_express(self):
+        if not args.express:
+            self.skipTest('requires Express tables')
+        units = programme_units()
+        path = self.root / 'programmes.dts'
+        path.write_bytes(b''.join(reordered(units)))
+        self.decode(path, reject=True)
+        reference = self.root / 'stereo.dts'
+        reference.write_bytes(units[0] * 3)
+        _, pcm = self.decode(reference, mode='dts-express')
+        options = ('--presentation', '1')
+        report, selected = self.decode(path, *options, '--preroll', '1')
+        self.assertEqual((report['presentation'], report['asset_index']), (1, 0))
+        self.assertTrue(selected == pcm[4096 * 2 * 4:])
+        if args.file:
+            _, *frames, _ = self.inspect(path, *options)
+            self.assertEqual([(f['dts_profile'], f['exss_asset']) for f in frames], [(8, 0)] * 3)
+
+    def test_reject_ambiguous_or_changing_profile(self):
+        self.decode(self.root / 'core-dual.dts', reject=True)
+        # Both beds have two channels at 48 kHz. A PCM format check alone
+        # would accept the transition, including after discarding the Core.
+        changed = self.root / 'changed.dts'
+        changed.write_bytes(hd(self.root / 'core-varying.dts').samples[0] + (self.root / 'ma-stereo.dts').read_bytes())
+        self.decode(changed, reject=True)
+        self.decode(changed, '--preroll', '1', reject=True)
+
+    def inspect(self, path, *options):
+        rows = self.invoke('inspect', path, '--dts-native-auto', *options)
+        self.assertEqual(rows[0]['codec'], 'dts_native_auto_v1')
+        return rows
+
+    def test_file_clocks(self):
+        if not args.file:
+            self.skipTest('requires file CLI')
+        self.assertTrue(self.caps['dts_native_auto_v1'])
+        _, *frames, _ = self.inspect(self.root / 'ma-split.dts')
+        self.assertEqual([(f['dts_profile'], f['compatibility_fallback']) for f in frames],
+                         [(1, True)] + [(5, False)] * 3)
+        # A standalone asset starts muted. MP4 sample offsets include a second track.
+        raw = self.root / 'xll-delay.dts'
+        data, offsets = movie(pcm_track(), standalone(raw, 6), fragmented=True, fragment_size=2)
+        mp4 = self.root / 'lossless.mp4'
+        mp4.write_bytes(data)
+        _, *frames, _ = self.inspect(mp4, '--stream', '1')
+        self.assertEqual([f['source_byte'] for f in frames], offsets[1])
+        self.assertEqual([(f['base_decoded'], f['xll_muted']) for f in frames],
+                         [(False, True), (True, False), (True, False)])
+        self.assertEqual(self.decode(mp4, '--coded-stream', '1'), self.decode(raw, mode='dts-xll'))
+
+        # A delayed Core-backed bed has a different output clock from the Core.
+        if self.caps['dts_native_xll_core_double_rate']:
+            units = hd(self.root / 'ma-96000-split.dts').samples
+            mkv = self.root / 'lossless.mkv'
+            mkv.write_bytes(matroska_tracks([mkv_entry(2, 96000)], [(1, 0, units, 0, 'ebml', 32)]))
+            head, *frames, _ = self.inspect(mkv, '--dts-start-at-xll')
+            self.assertEqual((head['sample_rate'], head['xll_preroll_samples']), (96000, 1024))
+            self.assertEqual([(f['au'], f['start_sample']) for f in frames], [(1, 1024), (2, 2048)])
+
+    def test_hd_file(self):
+        path = self.root / 'audio.dtshd'
+        data, offset = wrap((self.root / 'core-varying.dts').read_bytes() * 2)
+        path.write_bytes(data)
+        _, pcm = self.decode(path, '--presentation', '0')
+        if args.file:
+            _, *frames, _ = self.inspect(path, '--presentation', '0')
+            self.assertEqual([f['source_byte'] for f in frames], [offset + 192 * i for i in range(6)])
+        if self.caps.get('dts_native_auto_seek'):
+            schedule = self.root / 'ranges'
+            schedule.write_text('500 200\n0 16\n', encoding='ascii')
+            wave = self.root / 'cut.wav'
+            self.invoke('render', path, '--dts-native-auto', '--target', '2.0', '--ranges', schedule,
+                        '--interval', '512', '-o', wave)
+            # The file directory trims 537 samples before the first range.
+            self.assertTrue(wav_payload(wave) == pcm[1037*8:1237*8] + pcm[537*8:553*8])
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('cli')
+    parser.add_argument('fixture')
+    for flag in ('dca', 'file', 'vq', 'x96', 'hra', 'express'):
+        parser.add_argument('--' + flag, action='store_true')
+    args = parser.parse_args()
+    unittest.main(argv=['dts_auto_cli'])

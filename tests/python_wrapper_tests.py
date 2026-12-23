@@ -835,6 +835,24 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError):
                 self.library.dts_reader(presentation="native_core_v1")
 
+    def test_dts_native_auto_capability(self):
+        if not hasattr(self.library, "can_decode_dts_native_auto"):
+            self.skipTest("installed Python package predates native_auto_v1")
+        report = self.library.capability_report()
+        enabled = self.library.abi >= (1, 101) and self.library.can_decode_dts_native_core()
+        self.assertEqual(report["dts_native_auto"], enabled)
+        self.assertEqual(report["dts_native_auto_clone"], enabled)
+        self.assertFalse(self.short_table(ooa.Table.dts_clone).can_clone_dts_native_auto())
+        with patch.object(self.library, "abi", (1, 100) if enabled else self.library.abi):
+            self.assertFalse(self.library.can_decode_dts_native_auto())
+            self.assertFalse(self.library.can_clone_dts_native_auto())
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.library.dts_reader(presentation="native_auto_v1")
+            self.assertEqual(missing.exception.feature, "native_auto_v1")
+        for options in ({"express_presentation": 0}, {"exss_mix_resample": True}, {"object_ids": [7]}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.library.dts_reader(presentation="native_auto_v1", **options)
+
     def test_dts_native_xll_capability(self):
         if self.library.abi < (1, 25) and not hasattr(self.library, "can_decode_dts_native_xll"):
             self.skipTest("installed Python package predates standalone XLL")
@@ -2749,6 +2767,61 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertTrue(any(pcm.planes[2]))
                     expected[2] = array.array("f", (a + b for a, b in zip(coded[2], pcm.planes[2])))
                 self.assertEqual(bed.planes, tuple(expected))
+
+    def test_native_auto_beds_and_reset(self):
+        if not self.library.capability_report().get("dts_native_auto"):
+            self.skipTest("requires native automatic DTS channel decoding")
+        cases = [("native_core_v1", self.core), ("native_xll_core_v1", self.hd_history),
+                 ("native_xll_v1", self.xll["switch"]), ("native_es_v1", self.xch)]
+        if self.library.can_decode_dts_native_x96():
+            cases.append(("native_96_24_v1", self.x96))
+        if self.library.can_decode_dts_native_hra():
+            cases.append(("native_hra_v1", self.hra))
+        if self.native_express:
+            cases.append(("native_express_v1", self.express))
+        with self.library.dts_reader(presentation="native_auto_v1") as reader:
+            for mode, raw in cases:
+                with self.subTest(mode=mode), self.library.dts_reader(presentation=mode) as explicit:
+                    expected = self.collect_dts(explicit.decode([raw]))
+                    self.assertTrue(any(any(p) for _, _, scene in expected for p in scene.planes))
+                    reader.reset(epoch=0)
+                    chunks = (raw[i:i + 37] for i in range(0, len(raw), 37))
+                    self.assertEqual(self.collect_dts(reader.decode(chunks)), expected)
+
+    def test_native_auto_codec_change_requires_reset(self):
+        if not self.library.capability_report().get("dts_native_auto"):
+            self.skipTest("requires native automatic DTS channel decoding")
+        core, xll = self.core[:192], self.xll["stereo"]
+        with self.library.dts_reader(presentation="native_auto_v1", input_mode="access_unit") as reader:
+            _, frame = reader.push(core)
+            with frame:
+                first = frame.copy()
+            with self.assertRaises(ooa.Error) as changed:
+                reader.push(xll)
+            self.assertEqual(changed.exception.status_name, "unsupported")
+            d = changed.exception.diagnostic
+            self.assertEqual((d["access_unit"], d["byte"], d["sample"]), (1, len(core), first.sample_count))
+            reader.reset()
+            (_, meta, second), = self.collect_dts(reader.decode([xll]))
+            self.assertEqual(meta.profile, "hd_ma")
+            self.assertEqual((second.sample_rate, second.elements[0].speakers),
+                             (first.sample_rate, first.elements[0].speakers))
+
+    def test_native_auto_exss_preroll_and_clone(self):
+        if not self.library.capability_report().get("dts_native_auto_clone"):
+            self.skipTest("requires native automatic DTS snapshots")
+        cores = self.core[:192], self.core[192:384]
+        packets = [dts_embedded.packet(cores, order=order) for order in ((1, 0), (0, 1))]
+        options = dict(input_mode="access_unit", exss_presentation=1)
+        with self.library.dts_reader(presentation="native_core_v1", **options) as explicit:
+            first, second = self.collect_dts(explicit.decode(packets))
+        self.assertEqual(second[1].exss_asset, 1)
+        with self.library.dts_reader(presentation="native_auto_v1", epoch=7, start_sample=first[2].sample_count,
+                                     source_byte_offset=len(packets[0]), **options) as reader:
+            reader.preroll(packets[0])
+            with reader.clone(0) as branch:
+                reader.close()
+                self.assertEqual(self.collect_dts(branch.decode(packets[1:])), [second])
 
     def test_standalone_xll_pcm_and_transitions(self):
         if not self.native_xll:

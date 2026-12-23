@@ -429,9 +429,10 @@ class BuildCommandTests(unittest.TestCase):
                 raise build_sdk.BuildError("installed C consumer failed")
 
     def build(self, config="full", cache=None, trees=None, sdks=None, *, skip_tests=False, ace=False,
-              asf=False, ajoc=False):
+              asf=False, ajoc=False, options=()):
         arguments = ["build", "--config", config, "--materials", str(self.materials), "--cache",
-                     str(cache or self.cache), "--build", str(trees or self.trees), "--install", str(sdks or self.sdks)]
+                     str(cache or self.cache), "--build", str(trees or self.trees), "--install", str(sdks or self.sdks),
+                     *options]
         if skip_tests:
             arguments.append("--skip-tests")
         if ace:
@@ -494,6 +495,7 @@ with zipfile.ZipFile(source) as data:
                     flags = dict(arg[2:].split("=", 1) for arg in report["cmake_configure"] if arg.startswith("-D"))
                     self.assertEqual(Path(flags["OOA_KISSFFT_PREFIX"]), built["kissfft"])
                     self.assertEqual(flags["OOA_BUILD_JOC_SIGNAL"] == "ON", "joc" in features)
+                    self.assertEqual(flags["OOA_BUILD_MPEGH_FD"] == "ON", "mpegh_fd" in features)
                     self.assertEqual(Path(flags["OOA_AC4_ASF_ARCHIVE"]), archive)
                     tables = Path(flags["OOA_AC4_ASF_TABLES_DIR"])
                     self.assertEqual((tables / "ooa_ac4_asf.hpp").read_bytes(), b"coded data")
@@ -730,6 +732,7 @@ directory.mkdir()
                     self.assertEqual(self.report(config)["features"], features.split(";"))
                     configure = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo)])
                     values = dict(arg[2:].split("=", 1) for arg in configure if arg.startswith("-DOOA_"))
+                    self.assertEqual(values["OOA_BUILD_MPEGH_FD"], "ON" if config in ("read", "full") else "OFF")
                     self.assertEqual({k for k in ("OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
                                                   "OOA_ZLIB_PREFIX", "OOA_OAR_PREFIX") if values[k]}, passed[config])
                     for source in ("tests/installed", "tests/abi/1.4/clients"):
@@ -757,6 +760,47 @@ directory.mkdir()
             self.assertEqual(cache[key], value, key)
         self.assertTrue((Path(cache["OOA_KISSFFT_PREFIX"]) / "lib.a").is_file())
 
+    def configure_sdk(self, command, log, **kwargs):
+        if command[:3] == ["cmake", "-S", str(self.repo)]:
+            subprocess.run(command, capture_output=True, check=True, **kwargs)
+        else:
+            self.emulate(command, log, **kwargs)
+
+    def test_mpegh_fd_follows_the_selected_profile_in_a_reused_tree(self):
+        (self.repo / "CMakeLists.txt").write_text("""
+cmake_minimum_required(VERSION 3.20)
+project(native_mpegh NONE)
+option(OOA_BUILD_MPEGH_FD "Build MPEG-H FD" OFF)
+""")
+
+        fd = "--with-mpegh-fd"
+        cases = (("core", [fd], True), ("core", [], False), ("core", ["--native-eac3"], True),
+                 ("adm-read", [fd], True), ("read", [fd], True), ("full", [fd], True))
+        with self.with_fft(), mock.patch.object(build_sdk, "run", self.configure_sdk):
+            for config, options, enabled in cases:
+                with self.subTest(config=config, options=options):
+                    self.commands.clear()
+                    self.assertEqual(self.build(config, options=options), 0)
+                    report = self.report(config)
+                    cache = build_sdk.cmake_cache(self.trees / f"{config}-release")
+                    consumer = ["cmake", "-S", str(self.repo / "tests/installed")]
+                    installed = next(c for c in self.commands if c[:3] == consumer)
+                    flags = dict(arg[2:].split("=", 1) for arg in installed if arg.startswith("-D"))
+                    self.assertEqual(cache["OOA_BUILD_MPEGH_FD"], "ON" if enabled else "OFF")
+                    self.assertEqual(flags["OOA_EXPECT_MPEGH_FD"], cache["OOA_BUILD_MPEGH_FD"])
+                    self.assertEqual(flags["OOA_EXPECTED_FEATURES"].split(";"), report["features"])
+                    expected = list(build_sdk.MPEGH_FD_FEATURES) if enabled else []
+                    self.assertEqual([f for f in report["features"] if f.startswith("mpegh_fd")], expected)
+                    if config == "core":
+                        self.assertFalse(cache["OOA_FFMPEG_PREFIX"])
+                        self.assertEqual(cache["OOA_BUILD_JOC_SIGNAL"], "ON" if "--native-eac3" in options else "OFF")
+                        if options != [fd]:
+                            self.assertEqual(report["build_tree"], "reused")
+                    if enabled:
+                        self.assertTrue((Path(cache["OOA_KISSFFT_PREFIX"]) / "lib.a").is_file())
+                    else:
+                        self.assertFalse(cache["OOA_KISSFFT_PREFIX"])
+
     def test_reused_sdk_tree_clears_local_mpegh_tables(self):
         (self.repo / "CMakeLists.txt").write_text("""
 cmake_minimum_required(VERSION 3.20)
@@ -767,14 +811,8 @@ set(OOA_MPEGH_HOA_CODEBOOK "" CACHE FILEPATH "Local vector codebooks")
 set(OOA_MPEGH_FDP "" CACHE FILEPATH "Local prediction coefficients")
 """)
 
-        def configure(command, log, **kwargs):
-            if command[:3] == ["cmake", "-S", str(self.repo)]:
-                subprocess.run(command, capture_output=True, check=True, **kwargs)
-            else:
-                self.emulate(command, log, **kwargs)
-
         tree = self.trees / "full-release"
-        with mock.patch.object(build_sdk, "run", configure):
+        with mock.patch.object(build_sdk, "run", self.configure_sdk):
             self.assertEqual(self.build(), 0)
             # A manual CMake configuration keeps the SDK's toolchain identity.
             subprocess.run(["cmake", "-S", self.repo, "-B", tree,
@@ -1184,10 +1222,22 @@ class PinTests(unittest.TestCase):
         for part, name in (("part1", "etsi-ac4-asf"), ("part2", "etsi-isf"), ("part1_pdf", "etsi-ac4-ajoc-pdf")):
             self.assertEqual(ajoc[part]["archive_sha256"], pins[name]["sha256"])
 
-    def test_ac4_and_ace_share_one_fft_dependency(self):
+    def test_mpegh_fd_only_needs_fft_in_core(self):
+        def materials(*options):
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(build_sdk.main(["materials", "--config", "core", *options]), 0)
+            return [row["name"] for row in json.loads(output.getvalue())]
+
+        self.assertEqual(materials(), [])
+        self.assertEqual(materials("--with-mpegh-fd"), ["kissfft"])
+        native = materials("--native-eac3")
+        self.assertNotIn("ffmpeg", native)
+        self.assertEqual(native, materials("--native-eac3", "--with-mpegh-fd"))
+
+    def test_ac4_ace_and_mpegh_share_one_fft_dependency(self):
         _, components = build_sdk.recipes(False, with_dts_ace=True, with_ac4_ajoc=True)
         for config in ("core", "read", "adm-read", "full"):
-            _, selected = build_sdk.select_components(config, False, True, components, with_ac4_ajoc=True)
+            _, selected = build_sdk.select_components(config, False, True, components, with_ac4_ajoc=True, with_mpegh_fd=True)
             names = [component.name for component in selected]
             self.assertEqual(names.count("kissfft"), 1)
             self.assertIn("etsi-ac4-asf-tables", names)
@@ -1414,7 +1464,57 @@ class PackageTests(unittest.TestCase):
         with self.assertRaises(build_sdk.BuildError):
             sdk_package.ace_enabled(metadata)
 
-    def test_mpegh_fd_shared_components(self):
+    def test_native_mpegh_fd_package_binds_the_spectral_tables_and_notices(self):
+        shutil.copyfile(SOURCE_ROOT / "include/ooa/ooa.h", self.sdk / "include/ooa/ooa.h")
+        notices = self.sdk / "share/OpenObjectAudio/licenses"
+        manifest = notices / "manifest.json"
+        dependencies = json.loads(manifest.read_text())
+        digest = "b" * 64
+        dependencies["kissfft"] = {"archive_sha256": digest}
+        (notices / "kissfft").mkdir()
+        for name in ("COPYING", "BSD-3-Clause"):
+            (notices / "kissfft" / name).write_text("license")
+        source = SOURCE_ROOT / "third_party/mpegh-aac"
+        tables = notices / "mpegh-aac"
+        tables.mkdir()
+        files = ("pinned.json", "LICENSE", "NOTICE", "README.md")
+        for name in files:
+            shutil.copyfile(source / name, tables / name)
+        pin = json.loads((tables / "pinned.json").read_text())
+        dependencies["MPEGH_AAC"] = pin
+        features = list(build_sdk.MPEGH_FD_FEATURES)
+
+        def package(receipts=dependencies, enabled=features):
+            manifest.write_text(json.dumps(receipts))
+            self.write_report(features=enabled, materials={"kissfft": {"sha256": digest}})
+            return self.package("native")
+
+        candidate = package()
+        with tarfile.open(candidate) as archive:
+            root = candidate.name.removesuffix(".tar.gz")
+            metadata = json.loads(archive.extractfile(f"{root}/{sdk_package.METADATA}").read())
+        self.assertEqual(metadata["dependencies"], dependencies)
+        self.assertEqual(metadata["materials"], {"kissfft": digest})
+        self.assertEqual(metadata["features"], features)
+        with self.assertRaises(build_sdk.BuildError):
+            package(enabled=[])
+        for key in ("MPEGH_AAC", "kissfft"):
+            with self.subTest(missing=key), self.assertRaises(build_sdk.BuildError):
+                package({k: v for k, v in dependencies.items() if k != key})
+        with self.assertRaises(build_sdk.BuildError):
+            package({**dependencies, "MPEGH_AAC": {**pin, "header_sha256": "c" * 64}})
+        for name in files:
+            path = tables / name
+            path.unlink()
+            with self.subTest(missing=name), self.assertRaises(build_sdk.BuildError):
+                package()
+            if name in ("LICENSE", "NOTICE"):
+                path.write_bytes(b"other license")
+                with self.subTest(changed=name), self.assertRaises(build_sdk.BuildError):
+                    package()
+            shutil.copyfile(source / name, path)
+
+    def test_legacy_mpegh_fd_shared_components(self):
         notices = "share/OpenObjectAudio/licenses/"
         metadata = {"abi": {"major": 1, "minor": 63}, "features": ["mpegh_fd"],
                     "materials": {"ffmpeg": "a" * 64, "kissfft": "b" * 64},
@@ -1423,26 +1523,29 @@ class PackageTests(unittest.TestCase):
                     "licenses": [notices + name for name in ("qmf-kissfft/COPYING", "qmf-kissfft/BSD-3-Clause",
                                                              "ffmpeg/ooa-mpegh-aac.json", "ffmpeg/MPEGH.md",
                                                              "ffmpeg/COPYING.LGPLv2.1")]}
-        sdk_package.check_mpegh_fd(metadata)
+        sdk_package.check_mpegh_fd(self.sdk, metadata)
+        with self.assertRaises(build_sdk.BuildError):
+            sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": {"major": 1, "minor": 101},
+                                                   "features": list(build_sdk.MPEGH_FD_FEATURES)})
         abi64 = {"major": 1, "minor": 64}
         history = ["mpegh_fd", "mpegh_fd_dependent"]
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi64, "features": history})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi64, "features": history})
         abi65 = {"major": 1, "minor": 65}
         short = [*history, "mpegh_fd_short"]
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi65, "features": short})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi65, "features": short})
         abi66 = {"major": 1, "minor": 66}
         tns = [*short, "mpegh_fd_kbd", "mpegh_fd_tns"]
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi66, "features": tns})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi66, "features": tns})
         abi68 = {"major": 1, "minor": 68}
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi68, "features": tns})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi68, "features": tns})
         abi69 = {"major": 1, "minor": 69}
         separate = [*tns, "mpegh_fd_separate"]
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi69, "features": separate})
-        sdk_package.check_mpegh_fd({"abi": abi69, "features": []})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi69, "features": separate})
+        sdk_package.check_mpegh_fd(self.sdk, {"abi": abi69, "features": [], "dependencies": {}})
         abi70 = {"major": 1, "minor": 70}
         bed = [*separate, "mpegh_fd_bed"]
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi70, "features": bed})
-        sdk_package.check_mpegh_fd({"abi": abi70, "features": []})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi70, "features": bed})
+        sdk_package.check_mpegh_fd(self.sdk, {"abi": abi70, "features": [], "dependencies": {}})
         abi71 = {"major": 1, "minor": 71}
         objects = [*bed, "mpegh_fd_objects"]
         abi74 = {"major": 1, "minor": 74}
@@ -1461,16 +1564,16 @@ class PackageTests(unittest.TestCase):
         variable = [*prediction, "mpegh_fd_hoa_variable"]
         abi87 = {"major": 1, "minor": 87}
         vector = [*variable, "mpegh_fd_hoa_vectors"]
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi87, "features": vector})
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi86, "features": variable})
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi83, "features": prediction})
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi82, "features": higher})
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi78, "features": spatial})
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi77, "features": interactive})
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi76, "features": fields})
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi74, "features": spread})
-        sdk_package.check_mpegh_fd({**metadata, "abi": abi71, "features": objects})
-        sdk_package.check_mpegh_fd({"abi": abi71, "features": []})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi87, "features": vector})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi86, "features": variable})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi83, "features": prediction})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi82, "features": higher})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi78, "features": spatial})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi77, "features": interactive})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi76, "features": fields})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi74, "features": spread})
+        sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi71, "features": objects})
+        sdk_package.check_mpegh_fd(self.sdk, {"abi": abi71, "features": [], "dependencies": {}})
         for changes in ({"abi": abi64}, {"features": history}, {"features": history[1:], "abi": abi64},
                         {"abi": abi65, "features": history}, {"abi": abi64, "features": short},
                         {"abi": abi65, "features": ["mpegh_fd_short"]},
@@ -1501,7 +1604,7 @@ class PackageTests(unittest.TestCase):
                         {"materials": {**metadata["materials"], "ffmpeg": "c" * 64}},
                         {"licenses": metadata["licenses"][:-1]}, {"licenses": metadata["licenses"][1:]}):
             with self.subTest(changes=changes), self.assertRaises(build_sdk.BuildError):
-                sdk_package.check_mpegh_fd({**metadata, **changes})
+                sdk_package.check_mpegh_fd(self.sdk, {**metadata, **changes})
 
     def ac4_sdk(self, minor):
         (self.sdk / "include/ooa/ooa.h").write_text(f"#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR {minor}u\n")

@@ -173,7 +173,8 @@ protected:
         const bool ma = Hd && input.presentation == OOA_DTS_NATIVE_XLL_CORE_V1;
         const bool heights = Hd && input.presentation == OOA_DTS_NATIVE_FIXED_HEIGHTS_V1;
         const bool mix = Hd && input.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1;
-        const bool channel_bed = core || es || x96 || hra || express || xll || ma || heights || mix;
+        const bool automatic = Hd && input.presentation == OOA_DTS_NATIVE_AUTO_V1;
+        const bool channel_bed = core || es || x96 || hra || express || xll || ma || heights || mix || automatic;
         const bool native_objects = Hd && input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1;
         if constexpr (Hd) {
             if (channel_bed) {
@@ -189,18 +190,19 @@ protected:
                 } else if (heights) {
                     minor = 18;
                     if (rate_ != 48000) throw std::invalid_argument("fixed DTS:X heights require 48 kHz");
-                } else if (express || xll || ma || mix) {
-                    minor = mix ? 43 : ma ? 18 : xll ? 25 : 21;
+                } else if (express || xll || ma || mix || automatic) {
+                    minor = automatic ? 101 : mix ? 43 : ma ? 18 : xll ? 25 : 21;
                     if (embedded) minor = 40;
                     else if (express && input.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) minor = 24;
                     constexpr std::array rates{8000u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u,
                                                64000u, 88200u, 96000u, 128000u, 176400u, 192000u};
                     // An external Core can set the primary clock to 11.025 kHz,
                     // which has no ExSS asset sample-rate code.
-                    const bool external_core = mix && rate_ == 11025;
+                    const bool external_core = (mix || automatic) && rate_ == 11025;
                     if ((express && rate_ > 48000) ||
                         (!external_core && std::ranges::find(rates, rate_) == rates.end()))
                         throw std::invalid_argument(express ? "invalid DTS Express sample rate" :
+                                                    automatic ? "invalid native DTS sample rate" :
                                                     mix ? "invalid DTS-HD mix sample rate" : "invalid DTS XLL sample rate");
                 } else {
                     minor = 20;
@@ -225,6 +227,8 @@ protected:
             // a clone. Only object profiles can replay 512-sample AUs.
             if ((core || es || x96 || ma || heights || mix) && !native_clone_supported(OOA_DTS_NATIVE_CORE))
                 throw std::invalid_argument("native Core seek requires decoder snapshots");
+            if (automatic && !native_clone_supported(OOA_DTS_NATIVE_AUTO))
+                throw std::invalid_argument("native DTS auto seek requires decoder snapshots");
             if (xll && !native_clone_supported(OOA_DTS_NATIVE_XLL))
                 throw std::invalid_argument("standalone XLL seek requires decoder snapshots");
             if (!channel_bed && (!native_objects || !native_clone_supported(OOA_DTS_NATIVE_CORE)))

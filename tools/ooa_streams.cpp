@@ -29,6 +29,7 @@
 #ifdef OOA_HAVE_DTS_CORE
 #include "../src/dts/core.hpp"
 #include "../src/dts/exss_mix.hpp"
+#include "../src/dts/native_auto.hpp"
 #endif
 #ifdef OOA_HAVE_DTS_LBR
 #include "../src/dts/lbr.hpp"
@@ -2285,6 +2286,11 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         if (decoder.missing_xll()) fail(input.offset, "truncated_dts_xll_initial_delay");
     constexpr const char* names[]{"mixed", "core", "es", "96_24", "hd_hra", "hd_ma",
                                   "hd_ma_x", "hd_ma_x_imax", "express"};
+    bool report_xll = requires { decoder.muted(); decoder.fade_in(); };
+    if constexpr (requires { decoder.backend_profile(); }) {
+        native = decoder.backend_profile();
+        report_xll = decoder.standalone() != nullptr;
+    }
     const char* backend = native ? native : names[static_cast<unsigned>(profile)];
     summary << R"({"format":"f32le","backend_profile":")" << backend
               << R"(","access_units":)" << units;
@@ -2309,7 +2315,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             summary << R"(,"exss_resampled":true,"exss_mix_lookahead_samples":)" << decoder.lookahead_samples();
     }
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
-    if constexpr (requires { decoder.muted(); decoder.fade_in(); })
+    if (report_xll)
         summary << R"(,"xll_muted_units":)" << xll_muted << R"(,"xll_fade_in_units":)" << xll_faded;
     summary << R"(,"fallback_units":)" << fallbacks
               << R"(,"height_units":)" << heights
@@ -2388,9 +2394,11 @@ constexpr const char* usage =
 #endif
 #ifdef OOA_HAVE_DCA
     "dts|dts-bed|"
+#elif defined(OOA_HAVE_DTS_CORE)
+    "dts|"
 #endif
 #ifdef OOA_HAVE_DTS_CORE
-    "dts-core|dts-mix|dts-mono-a|dts-mono-b|dts-es|dts-xll-core|dts-fixed-heights|"
+    "dts-native-auto|dts-core|dts-mix|dts-mono-a|dts-mono-b|dts-es|dts-xll-core|dts-fixed-heights|"
 #ifdef OOA_HAVE_DTS_LBR
     "dts-express|dts-express-stereo|"
 #endif
@@ -2403,6 +2411,12 @@ constexpr const char* usage =
 #endif
     "dts-xll INPUT NEW.f32le [--preroll N]\n"
 #ifdef OOA_HAVE_DTS_CORE
+    "dts-native-auto selects a native channel bed from the first AU, including preroll.\n"
+#ifdef OOA_HAVE_DCA
+    "dts and dts-bed use FFmpeg DCA.\n"
+#else
+    "dts selects dts-native-auto in this build.\n"
+#endif
     "dts-mix requires --presentation 0..7. Set --mix-drc 0..100 for pre-mix compression (default 100).\n"
 #endif
     "Preroll decodes the first N complete access units without writing their PCM.\n"
@@ -2471,7 +2485,8 @@ int ooa_streams_main(int argc, char** argv) {
         {"dts-fixed-heights", Output::fixed_heights, "native_fixed_heights"},
     };
     const auto native = std::ranges::find(native_modes, format, &NativeMode::name);
-    const bool native_core = native != std::end(native_modes) || format == "dts-mix";
+    const bool native_auto = format == "dts-native-auto" || (format == "dts" && !dca);
+    const bool native_core = native_auto || native != std::end(native_modes) || format == "dts-mix";
     auto coding = dts::core::JointCoding::automatic;
     std::string_view joint;
 #else
@@ -2821,6 +2836,8 @@ int ooa_streams_main(int argc, char** argv) {
             }
 #endif
 #ifdef OOA_HAVE_DTS_CORE
+            else if (native_auto)
+                decode(input, output, dts::NativeAutoDecoder{input.core_selection(presentation)}, preroll, summary);
             else if (format == "dts-mix")
                 decode(input, output, dts::ExssMixDecoder{*presentation, mix_drc.value_or(100), true}, preroll, summary,
                        "native_exss_mix");

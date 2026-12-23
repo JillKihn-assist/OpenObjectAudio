@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "eac3_track.hpp"
 #include "native_options.hpp"
 #include "render_buffer.hpp"
 #include "wave_input.hpp"
@@ -25,18 +26,23 @@ void check(ooa_status status, const char* operation) {
 
 struct Request {
     std::filesystem::path input, output;
+    std::optional<uint32_t> stream;
     unsigned programme{};
     bool scene{}, overwrite{};
     std::string target;
 };
 
-// The streams command consumes a single elementary stream. All clock and
-// configuration transitions come from the public streaming decoder.
 void convert(const Request& request) {
     std::ifstream input(request.input, std::ios::binary | std::ios::ate);
     if (!input || input.tellg() < 0) throw std::runtime_error("cannot open input");
     uint64_t remaining = static_cast<uint64_t>(input.tellg());
-    if (const auto wave = wave_audio_range(input)) {
+    ooa::container::Reader reader(input, remaining);
+    std::optional<Eac3Track> track;
+    if (reader.file) {
+        track.emplace(reader, request.stream);
+    } else if (request.stream.value_or(0)) {
+        throw std::runtime_error("elementary streams and WAVE have only stream 0");
+    } else if (const auto wave = wave_audio_range(input)) {
         input.seekg(static_cast<std::streamoff>(wave->first));
         remaining = wave->second;
     }
@@ -44,7 +50,7 @@ void convert(const Request& request) {
     ooa_api_v1 api{};
     check(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
     auto dc = sized<ooa_decoder_config>();
-    dc.input_mode = OOA_BYTE_STREAM;
+    dc.input_mode = track && track->is_movie() ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
     dc.intent = request.scene ? OOA_COMPLETE_SCENE : OOA_BASE_AUDIO;
     dc.presentation_source_id = request.programme;
     ooa_decoder* ptr{};
@@ -60,11 +66,26 @@ void convert(const Request& request) {
     uint32_t channels{}, rate{};
     uint64_t epoch{};
     std::vector<uint32_t> roles;
+    // Valid input is contiguous within a configuration. Delayed output
+    // may deliver its final samples in a later block or during drain.
+    int64_t cursor{}, requested{};
+    const auto write = [&](std::span<const Plane> planes, int64_t start, uint32_t count) {
+        const auto end = std::min(requested, start + count);
+        if (end <= cursor) return;
+        if (start > cursor) throw std::runtime_error("missing PCM on the source clock");
+        const auto offset = static_cast<uint32_t>(cursor - start);
+        const auto length = static_cast<uint32_t>(end - cursor);
+        if (track) track->write(*wave, planes, cursor, offset, length);
+        else wave->append(planes, offset, length);
+        cursor = end;
+    };
+    const auto rendered = [&](const ooa_render_result& r) {
+        write(pcm.planes(), r.start_sample - r.delay_samples, r.output_frames);
+    };
     const auto drain = [&] {
         if (!renderer) return;
-        pcm.drain(api, renderer.get(), channels, check, [&](const ooa_render_result& r) {
-            if (r.output_frames) wave->append(pcm.planes(), 0, r.output_frames);
-        });
+        pcm.drain(api, renderer.get(), channels, check, rendered);
+        if (cursor != requested) throw std::runtime_error("renderer ended before the requested source samples");
         renderer.reset();
     };
     const auto configure = [&] {
@@ -87,7 +108,7 @@ void convert(const Request& request) {
             ooa_renderer* out{};
             check(api.renderer_create(&rc, &out), "renderer_create");
             renderer.reset(out);
-            for (unsigned i = 0; i < n; ++i) {
+            for (unsigned i = 0; layout != OOA_BINAURAL && i < n; ++i) {
                 auto view = sized<ooa_speaker_view>();
                 check(api.renderer_speaker(out, i, &view), "renderer_speaker");
                 next.push_back(view.speaker.role);
@@ -104,7 +125,10 @@ void convert(const Request& request) {
             channels = count;
             roles = std::move(next);
             wave = std::make_unique<WaveFile>(outputs.stage(request.output), rate, channels, ordered_mask(roles));
+            if (track) track->prepare(*wave, rate);
         }
+        // Raw exports retain each JOC filter's preroll and tail.
+        cursor = requested = cfg.start_sample - (track ? 0 : cfg.delay_samples);
         check(api.decoder_accept_config(ptr, cfg.config_id, epoch), "decoder_accept_config");
     };
     std::array<uint8_t, 32768> bytes;
@@ -117,16 +141,20 @@ void convert(const Request& request) {
         if (status == OOA_NEED_INPUT) {
             if (finishing) throw std::runtime_error("input requested after EOF");
             if (pending.empty()) {
-                if (!remaining) {
+                if (track) {
+                    pending = track->next();
+                } else if (remaining) {
+                    const auto size = std::min<uint64_t>(remaining, bytes.size());
+                    if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)))
+                        throw std::runtime_error("short audio read");
+                    pending = std::span(bytes).first(size);
+                    remaining -= size;
+                }
+                if (pending.empty()) {
                     check(api.decoder_finish(ptr), "decoder_finish");
                     finishing = true;
                     continue;
                 }
-                const auto size = std::min<uint64_t>(remaining, bytes.size());
-                if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)))
-                    throw std::runtime_error("short audio read");
-                pending = std::span(bytes).first(size);
-                remaining -= size;
             }
             auto src = sized<ooa_input>();
             src.bytes = pending.data();
@@ -151,9 +179,15 @@ void convert(const Request& request) {
         std::unique_ptr<ooa_frame, decltype(api.frame_release)> frame(raw, api.frame_release);
         auto info = sized<ooa_frame_info>();
         check(api.frame_info(raw, &info), "frame_info");
+        const auto valid = track ? info.codec_valid : ooa_range{};
+        const auto begin = info.start_sample + (valid.begin_known ? valid.begin : 0);
+        const auto end = info.start_sample + (valid.end_known ? valid.end : info.sample_count);
+        if (begin < end) {
+            if (begin != requested) throw std::runtime_error("discontinuous decoded sample range");
+            requested = end;
+        }
         if (renderer) {
-            auto r = pcm.render(api, renderer.get(), raw, channels, info.sample_count, check);
-            if (r.output_frames) wave->append(pcm.planes(), 0, r.output_frames);
+            rendered(pcm.render(api, renderer.get(), raw, channels, info.sample_count, check));
         } else {
             std::vector<Plane> planes;
             for (uint32_t i = 0; i < info.signal_count; ++i) {
@@ -161,11 +195,12 @@ void convert(const Request& request) {
                 check(api.frame_signal(raw, i, &signal), "frame_signal");
                 planes.push_back({signal.samples, signal.sample_stride});
             }
-            wave->append(planes, 0, info.sample_count);
+            write(planes, info.start_sample, info.sample_count);
         }
     }
     drain();
     if (!wave || !wave->samples()) throw std::runtime_error("no audio in stream");
+    if (track) track->finish(*wave);
     wave->close();
     outputs.publish();
 }
@@ -175,7 +210,7 @@ int eac3_stream(int argc, char** argv) {
     const bool render = std::string_view(argv[1]) == "render";
     const auto usage = [&] {
         std::cerr << "Usage: ooa " << (render ? "render --target LAYOUT" : "decode --base|--scene")
-                  << " INPUT -o OUTPUT.wav [--programme 0..7] [--overwrite]\n";
+                  << " INPUT -o OUTPUT.wav [--stream N] [--programme 0..7] [--overwrite]\n";
     };
     Request req;
     bool base{};
@@ -187,11 +222,17 @@ int eac3_stream(int argc, char** argv) {
         else if (arg == "--overwrite") req.overwrite = true;
         else if ((arg == "-o" || arg == "--output") && i+1 < argc) req.output = argv[++i];
         else if (arg == "--target" && render && i+1 < argc) req.target = argv[++i];
-        else if (arg == "--programme" && i+1 < argc) {
+        else if ((arg == "--programme" || (arg == "--stream" && !req.stream)) && i+1 < argc) {
             const std::string_view value(argv[++i]);
             const auto end = value.data() + value.size();
-            const auto parsed = std::from_chars(value.data(), end, req.programme);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || req.programme > 7) { usage(); return 2; }
+            uint32_t n{};
+            const auto parsed = std::from_chars(value.data(), end, n);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || (arg == "--programme" && n > 7)) {
+                usage();
+                return 2;
+            }
+            if (arg == "--stream") req.stream = n;
+            else req.programme = n;
         } else if (!arg.starts_with('-') && req.input.empty()) req.input = argv[i];
         else { usage(); return 2; }
     }

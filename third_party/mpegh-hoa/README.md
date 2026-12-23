@@ -10,11 +10,11 @@ Jörg Fliege 的 [Integration nodes for the sphere](https://www.personal.soton.a
 
 ### 方向表构建
 
-默认构建关闭方向表。确认使用条件后，将原始 `900.txt` 保存在源码树外。在已配置 MPEG-H FD 解码器的独立构建目录中启用该选项，所需依赖为启用 AAC 解码的 FFmpeg、双精度 KISS FFT 和 Python 3.9 或更高版本。
+默认构建关闭方向表。确认使用条件后，将原始 `900.txt` 保存在源码树外。在已配置 MPEG-H FD 解码器的独立构建目录中启用该选项，构建使用[内置频谱表](../mpegh-aac/README.md)、双精度 KISS FFT 和 Python 3.9 或更高版本。
 
 ```sh
 cmake -S . -B build-hoa -DOOA_BUILD_STREAMS=ON \
-  -DOOA_FFMPEG_PREFIX=/path/to/ffmpeg -DOOA_KISSFFT_PREFIX=/path/to/kissfft \
+  -DOOA_BUILD_MPEGH_FD=ON -DOOA_KISSFFT_PREFIX=/path/to/kissfft \
   -DOOA_MPEGH_HOA_NODES=/path/to/900.txt
 cmake --build build-hoa --target ooa_mpegh_fd
 ```
@@ -35,7 +35,7 @@ CMake 离线运行[提取工具](../../tools/extract_mpegh_hoa_nodes.py)，按 [
 
 ```sh
 cmake -S . -B build-huffman -DOOA_BUILD_STREAMS=ON \
-  -DOOA_FFMPEG_PREFIX=/path/to/ffmpeg -DOOA_KISSFFT_PREFIX=/path/to/kissfft \
+  -DOOA_BUILD_MPEGH_FD=ON -DOOA_KISSFFT_PREFIX=/path/to/kissfft \
   -DOOA_MPEGH_HOA_HUFFMAN=/path/to/impeghd_hoa_rom.c
 cmake --build build-huffman --target ooa_shared ooa_streams
 ctest --test-dir build-huffman -R mpegh_vectors --output-on-failure
@@ -57,7 +57,7 @@ ctest --test-dir build-huffman -R mpegh_vectors --output-on-failure
 rom=/path/to/impeghd_hoa_rom.c
 nodes=/path/to/900.txt
 cmake -S . -B build-vq -DOOA_BUILD_STREAMS=ON \
-  -DOOA_FFMPEG_PREFIX=/path/to/ffmpeg -DOOA_KISSFFT_PREFIX=/path/to/kissfft \
+  -DOOA_BUILD_MPEGH_FD=ON -DOOA_KISSFFT_PREFIX=/path/to/kissfft \
   -DOOA_MPEGH_HOA_CODEBOOK="$rom" -DOOA_MPEGH_HOA_NODES="$nodes" -DOOA_MPEGH_HOA_HUFFMAN="$rom"
 cmake --build build-vq --target ooa_shared ooa_streams
 ctest --test-dir build-vq -R mpegh_codebook --output-on-failure

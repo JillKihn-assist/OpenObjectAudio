@@ -1,32 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 """Re-encode the authored spectral vectors with the pinned MPEG-H FD tables."""
 import argparse
-import json
+from bisect import bisect_left
 from pathlib import Path
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from author_mpegh_fdp import Writer  # noqa: E402
-from extract_mpegh_aac import PIN, Tables, extract, read_source  # noqa: E402
+from extract_mpegh_aac import Tables, extract, integers  # noqa: E402
 from fixtures import mpegh_fdp_vectors as vectors  # noqa: E402
 from fixtures.mpegh_fd import align  # noqa: E402
 
 
-def check(source, work):
-    extract(source, work / "generated")
-    raw = read_source(source, json.loads(PIN.read_bytes())).encode("utf-8")
-    aactab = work / "aactab.c"
-    aactab.write_bytes(raw)
-    tables = Tables(aactab)
-    aactab.write_bytes(raw[:-1])
-    try:
-        extract(aactab, work / "invalid")
-    except ValueError:
-        pass
-    else:
-        raise ValueError("accepted a modified FFmpeg table source")
+def check_source(source, tables):
+    # Verify the regularized interval lookup against the original exact
+    # and fallback tables for every combination of history and escape level.
+    with tempfile.TemporaryDirectory() as directory:
+        extract(source, Path(directory))
+    rom = (source / "encoder/iusace_rom.c").read_text("ascii")
+    states = [key >> 8 for key in integers(rom, "iusace_ari_hash_m", hexadecimal=True)]
+    exact = integers(rom, "iusace_ari_hash_m_lsb", hexadecimal=True)
+    fallback = integers(rom, "iusace_ari_lookup_m", hexadecimal=True)
+    msb = integers(rom, "iusace_ari_cf_m")
+    for context in range(1 << 20):
+        i = bisect_left(states, context)
+        row = exact[i] if context == states[i] else fallback[i]
+        if tables.model(context) != msb[17 * row:17 * (row + 1)]:
+            raise ValueError(f"arithmetic context {context:#x}: different MSB distribution")
+    print("All 1,048,576 MPEG-H FD arithmetic contexts matched the pinned source")
 
+
+def check(tables):
     # The spectra already carry the closed-loop quantizer's results.
     # Rebuilding the payloads needs neither the optional predictor ROM nor NumPy.
     total = 0
@@ -44,7 +49,9 @@ def check(source, work):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="FFmpeg 9.0.2 archive or libavcodec/aactab.c")
+    parser.add_argument("source", type=Path, nargs="?", help="also check against a pinned libxaac source tree")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as directory:
-        check(args.source, Path(directory))
+    tables = Tables()
+    if args.source:
+        check_source(args.source, tables)
+    check(tables)

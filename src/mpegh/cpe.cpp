@@ -3,9 +3,9 @@
 #include "oam.hpp"
 #include "hoa.hpp"
 #include "../audio_math.hpp"
+#include "../../third_party/mpegh-aac/spectral.hpp"
 
 #include <kiss_fft.h>
-#include <ooa_mpegh_aac.hpp>
 #ifdef OOA_HAVE_MPEGH_FDP
 #include <ooa_mpegh_fdp.hpp>
 #endif
@@ -123,12 +123,11 @@ int scale_delta(BitReader& bits) {
 }
 
 const auto& model(unsigned context) {
-    // Packed keys carry the exact match in the low byte. The final
-    // 0xffffff sentinel bounds every context, including escape levels.
-    const auto keys = std::span(aac::keys);
-    const auto entry = std::lower_bound(keys.begin(), keys.end(), context << 8);
-    const auto row = (*entry >> 8) == context ? *entry & 255 : aac::fallback[entry - keys.begin()];
-    return aac::msb[row];
+    // A run ends at its inclusive upper bound. The final run reaches
+    // 0xfffff (17 bits of neighbour history plus 3 escape-level bits).
+    const auto ranges = std::span(aac::ranges);
+    const auto entry = std::lower_bound(ranges.begin(), ranges.end(), context << 8);
+    return aac::msb[*entry & 255];
 }
 
 // ISO/IEC 23003-3 §7.4. The code register sees 14 bits beyond the

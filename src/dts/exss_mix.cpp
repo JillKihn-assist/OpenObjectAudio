@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "exss_mix.hpp"
 
-#include "core.hpp"
+#include "native_auto.hpp"
 #include "hd_gain.hpp"
 #include "mix_resampler.hpp"
 #include "speaker_masks.hpp"
-#ifdef OOA_HAVE_DTS_LBR
-#include "lbr.hpp"
-#endif
 
 #include <algorithm>
 #include <bit>
@@ -15,61 +12,15 @@
 #include <numeric>
 #include <optional>
 #include <utility>
-#include <variant>
 
 namespace ooa::dts {
 namespace {
 using namespace std::string_view_literals;
 using Bytes = std::span<const std::uint8_t>;
-using Decoder = std::variant<CoreDecoder, XllBedDecoder
-#ifdef OOA_HAVE_DTS_LBR
-                             , LbrDecoder
-#endif
-                             >;
-using Output = CoreDecoder::Output;
-
-enum class Source { core, matrix_input, es, x96, hra, ma, xll, express };
-
-Source source(const DtsAccessUnitResult& unit) {
-    using enum DtsHdComponentKind;
-    const auto mask = unit.asset().component_mask;
-    if (unit.has_hd() && !unit.asset().one_to_one) {
-        if (!unit.asset().representation_type && mask == static_cast<unsigned>(core)) return Source::matrix_input;
-        throw "unsupported_dts_mix_representation"sv;
-    }
-    const bool has_core = unit.has_core() || (mask & static_cast<unsigned>(core));
-    if (mask & static_cast<unsigned>(xll)) return has_core ? Source::ma : Source::xll;
-    if (mask == static_cast<unsigned>(lbr)) return Source::express;
-    if (!has_core) throw "unsupported_dts_mix_source"sv;
-    if (mask & (static_cast<unsigned>(xxch) | static_cast<unsigned>(x96) | static_cast<unsigned>(xbr)))
-        return Source::hra;
-    if (mask & ~0x01fu) throw "unsupported_dts_mix_components"sv;
-    if (!unit.core.extension_present) return Source::core;
-    if (unit.core.extension_id == 0) return Source::es;
-    if (unit.core.extension_id == 2) return Source::x96;
-    if (unit.core.extension_id == 6) return Source::hra;
-    throw "unsupported_dts_mix_core_extension"sv;
-}
-
-Decoder make_decoder(Source kind) {
-    switch (kind) {
-    case Source::core: return CoreDecoder{Output::core};
-    case Source::matrix_input: return CoreDecoder{Output::matrix_input};
-    case Source::es: return CoreDecoder{Output::es};
-    case Source::ma: return CoreDecoder{Output::xll};
-    case Source::xll: return XllBedDecoder{};
-#ifdef OOA_HAVE_DTS_HRA
-    case Source::hra: return CoreDecoder{Output::hra};
-#endif
-#ifdef OOA_HAVE_DTS_X96
-    case Source::x96: return CoreDecoder{Output::x96};
-#endif
-#ifdef OOA_HAVE_DTS_LBR
-    case Source::express: return LbrDecoder{};
-#endif
-    default: throw "unsupported_dts_mix_decoder"sv;
-    }
-}
+using channel::Decoder;
+using channel::Source;
+using channel::make_decoder;
+using channel::source;
 
 // Table 7-10 uses increasing group bits, left then right within each pair.
 // Decoded planes use the library's playback order (for example FL, FR, C).

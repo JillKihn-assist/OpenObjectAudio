@@ -107,6 +107,7 @@ DTS_EXSS_MIX_DRC_PERCENT = 0x20000000  # ooa_dts_config only.
 DTS_EXSS_MIX_RESAMPLE = 0x10000000  # ooa_dts_config only.
 DTS_ACE_CHANNEL_MASK = 0x01000000  # ooa_dts_config only.
 DTS_NATIVE_XLL = 32768
+DTS_NATIVE_AUTO = 16777216  # OOA_CAP_DTS_DECODE only.
 DTS_NATIVE_XLL_CORE_DOUBLE_RATE = 0x00100000  # OOA_CAP_DTS_DECODE only.
 DTS_UHD_INDEX_LAST = 65536
 DTS_UHD_INDEX_COUNT = 131072
@@ -582,6 +583,14 @@ class Library:
         """Whether native Core, Core-backed XLL, fixed-height and HD object readers are available."""
         return self._dts_capability(17, DTS_NATIVE_CORE)
 
+    def can_decode_dts_native_auto(self) -> bool:
+        """Whether native_auto_v1 can select a channel decoder from the first AU."""
+        return self._dts_capability(101, DTS_NATIVE_AUTO)
+
+    def can_clone_dts_native_auto(self) -> bool:
+        """Whether native_auto_v1 can snapshot detection and decoder history."""
+        return "dts_clone" in self._calls and self._dts_capability(101, DTS_NATIVE_AUTO | SCENE_CLONEABLE)
+
     def can_decode_dts_native_dual_mono(self) -> bool:
         """Whether a native reader can select programme A or B from AMODE 1."""
         return self._dts_capability(41, DTS_NATIVE_CORE)
@@ -945,6 +954,8 @@ class Library:
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
                 "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),
                 "dts_native_core": self.can_decode_dts_native_core(),
+                "dts_native_auto": self.can_decode_dts_native_auto(),
+                "dts_native_auto_clone": self.can_clone_dts_native_auto(),
                 "dts_native_dual_mono": self.can_decode_dts_native_dual_mono(),
                 "dts_native_core_termination": self.can_decode_dts_native_core_termination(),
                 "dts_native_xll": self.can_decode_dts_native_xll(),
@@ -1140,6 +1151,7 @@ class Library:
         ABI 1.81 accepts a udts Table B-5 ace_channel_mask for native_ace_v1.
         ABI 1.95 accepts None for unknown roles in a full-length ace_source_order.
         ABI 1.98 adds ace_spectral_profile="envelope_v1" independently of ace_prediction.
+        ABI 1.101 adds presentation="native_auto_v1" for automatic native channel decoding.
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,

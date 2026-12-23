@@ -257,8 +257,7 @@ def components() -> list[Component]:
         Component("kissfft", ["kissfft"], ["tools/build_kissfft.py", "third_party/kissfft/pinned.json"],
                   [[py, "tools/build_kissfft.py", "{kissfft}", "{prefix}"]], cmake="OOA_KISSFFT_PREFIX"),
         Component("ffmpeg-file-io", ["ffmpeg"],
-                  ["tools/build_ffmpeg_backend.py", "tools/extract_mpegh_aac.py",
-                   "third_party/ffmpeg/mpegh-aac-pinned.json"],
+                  ["tools/build_ffmpeg_backend.py"],
                   [[py, "tools/build_ffmpeg_backend.py", "--with-file-io", "--archive", "{ffmpeg}",
                     "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_FFMPEG_PREFIX"),
         # The reference codecs of the IAMF tests from the same release: FFmpeg's own Opus
@@ -803,7 +802,7 @@ def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=F
 
 def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, every: list[Component],
                       with_ac4_asf: bool = False, with_ac4_ajoc: bool = False,
-                      native_eac3: bool = False, with_eac3_aht: bool = False):
+                      native_eac3: bool = False, with_eac3_aht: bool = False, with_mpegh_fd: bool = False):
     """The components whose prefixes a configuration passes to CMake (None: all), and
     those it builds, dependencies included."""
     passed = CONFIG_COMPONENTS[config]
@@ -815,7 +814,7 @@ def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, ever
         passed = (*passed, "etsi-eac3-aht-tables")
     if with_dts_core:
         passed = (*passed, "etsi-dts-tables")
-    if (with_dts_ace or with_ac4_asf or with_ac4_ajoc) and "kissfft" not in passed:
+    if (with_mpegh_fd or with_dts_ace or with_ac4_asf or with_ac4_ajoc) and "kissfft" not in passed:
         passed = (*passed, "kissfft")
     if with_dts_ace:
         passed = (*passed, "etsi-dts-ace-tables")
@@ -841,17 +840,24 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         raise
 
 
-def dependency_options(args, cache_root, report, log, machine):
-    """Resolve the same pinned inputs for an SDK or a packaging build."""
+def selected_recipes(args):
+    """Use the same component selection for materials, prepare and build."""
     pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf,
                           args.with_ac4_ajoc, args.with_eac3_aht)
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
-                                         args.with_ac4_asf, args.with_ac4_ajoc, args.native_eac3, args.with_eac3_aht)
+                                         args.with_ac4_asf, args.with_ac4_ajoc, args.native_eac3,
+                                         args.with_eac3_aht, args.with_mpegh_fd)
     if args.command == "prepare":
         selected = [component for component in selected if component.name != "opus-reference"]
-    needed = sorted({material for component in selected for material in component.materials})
+    needed = {material for component in selected for material in component.materials}
+    return {name: pin for name, pin in pins.items() if name in needed}, passed, selected
+
+
+def dependency_options(args, cache_root, report, log, machine):
+    """Resolve the same pinned inputs for an SDK or a packaging build."""
+    pins, passed, selected = selected_recipes(args)
+    needed = sorted(pins)
     # Only forward archives consumed by this configuration, even in a shared materials directory.
-    pins = {material: pins[material] for material in needed}
     archives = scan_materials([d.resolve() for d in args.materials], pins) if needed else {}
     missing = [pins[material] for material in needed if material not in archives]
     report["materials"] = {material: {"path": str(archives[material]), "sha256": pins[material]["sha256"]}
@@ -897,6 +903,7 @@ def dependency_options(args, cache_root, report, log, machine):
     joc_signal = args.native_eac3 or "joc" in CONFIG_FEATURES[args.config]
     options = ["-DOOA_BUILD_STREAMS=ON",
                f"-DOOA_EAC3_NATIVE={'ON' if args.native_eac3 else 'OFF'}",
+               f"-DOOA_BUILD_MPEGH_FD={'ON' if args.with_mpegh_fd else 'OFF'}",
                f"-DOOA_BUILD_IO={'ON' if io_enabled else 'OFF'}",
                # A reused tree may still point to local-only HOA or FDP tables.
                "-DOOA_MPEGH_HOA_NODES=", "-DOOA_MPEGH_HOA_HUFFMAN=", "-DOOA_MPEGH_HOA_CODEBOOK=", "-DOOA_MPEGH_FDP=",
@@ -948,6 +955,8 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     if args.native_eac3 and args.config == "core":
         features.extend(("decode", "joc", "scene_render", "oamd_render", "oamd_prepare", "isf",
                          "truehd_render", "truehd_isf"))
+    if args.with_mpegh_fd and "mpegh_fd" not in features:
+        features.extend(MPEGH_FD_FEATURES)
     if args.with_ac4_asf or args.with_ac4_ajoc:
         features.extend(("ac4_asf", *AC4_ASF_EXTENSIONS))
     if args.with_ac4_ajoc:
@@ -1097,13 +1106,7 @@ def write_report(build_dir: Path, report: dict, log) -> None:
 
 
 def materials(args) -> int:
-    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf,
-                          args.with_ac4_ajoc, args.with_eac3_aht)
-    if args.config != "full":
-        _, every = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
-                                     args.with_ac4_asf, args.with_ac4_ajoc, args.native_eac3, args.with_eac3_aht)
-        needed = {key for component in every for key in component.materials}
-        pins = {k: v for k, v in pins.items() if k in needed}
+    pins, _, every = selected_recipes(args)
     directories = [d.resolve() for d in args.check] if args.check else []
     present = scan_materials(directories, pins) if args.check else {}
     absent = [name for name in pins if name not in present]
@@ -1195,9 +1198,12 @@ def main(argv: list[str] | None = None) -> int:
     sdk = commands.add_parser("build", help="build dependencies, then build, test, install and consume the SDK")
     sdk.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="full",
                      help="core: native TrueHD decoding and DTS-UHD XLL objects; "
-                          "read: core plus E-AC-3/JOC and DTS channel decoding and ADM reading; "
+                          "read: core plus E-AC-3/JOC, DTS channel decoding, MPEG-H FD and ADM reading; "
                           "adm-read: core plus ADM reading; full: every backend")
     for command in (listing, sdk, prep):
+        command.add_argument("--with-mpegh-fd", action="store_true",
+                             help="enable native MPEG-H FD using KISS FFT (included in read, full "
+                                  "and core --native-eac3)")
         command.add_argument("--native-eac3", action="store_true",
                              help="use the native AC-3/E-AC-3 decoder; core adds JOC and speaker rendering")
         command.add_argument("--with-eac3-aht", action="store_true",
@@ -1240,8 +1246,8 @@ def main(argv: list[str] | None = None) -> int:
         args.native_eac3 |= args.with_eac3_aht
         if args.native_eac3 and args.config == "adm-read":
             parser.error("use --native-eac3 with core, read or full")
-    if args.command in ("build", "materials", "prepare") and args.with_dts_vq:
-        args.with_dts_core = True
+        args.with_mpegh_fd |= args.native_eac3 or "mpegh_fd" in CONFIG_FEATURES[args.config]
+        args.with_dts_core |= args.with_dts_vq
     if args.command == "materials":
         return materials(args)
     if args.command in ("package", "verify-package"):
@@ -1255,7 +1261,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if not args.materials and (args.config != "core" or args.native_eac3 or args.with_dts_core or args.with_dts_ace
-                               or args.with_ac4_asf or args.with_ac4_ajoc):
+                               or args.with_mpegh_fd or args.with_ac4_asf or args.with_ac4_ajoc):
         parser.error(f"--config {args.config} needs --materials")
     if args.command == "prepare":
         if contains(ROOT, args.cache.resolve()):
