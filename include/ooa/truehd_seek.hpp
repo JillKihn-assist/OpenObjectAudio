@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -16,9 +18,9 @@
 
 namespace ooa {
 
-// Host-side adapter over the ABI 1.7 worker. Feed an immutable, demuxed
-// FBA stream once and read ranges on its already decoded PCM clock.
-// The caller owns byte storage and applies any edits on the container clock.
+// Host-side adapter over the ABI 1.7 worker. Use append/finish to build
+// an index during playback, or read_next to decode an immutable FBA stream
+// on demand. The caller owns byte storage and applies container edits.
 class TruehdSeekIndex {
     using Reader = std::unique_ptr<ooa_truehd_reader, decltype(ooa_api_v1::truehd_destroy)>;
     struct Checkpoint {
@@ -31,12 +33,54 @@ public:
         std::uint64_t preroll_frames, bytes_read;
     };
 
+    struct Error : std::runtime_error {
+        ooa_status status;
+        ooa_diagnostic diagnostic;
+
+        explicit Error(ooa_status code, ooa_diagnostic d = {})
+            : std::runtime_error(d.message ? std::string(d.message) +
+                  (d.byte_known ? " at elementary byte " + std::to_string(d.source_byte_offset) : "")
+                  : "TrueHD worker status " + std::to_string(code)), status(code), diagnostic(d) {
+            // The reader owns d.message. The exception owns the text in what().
+            diagnostic.message = nullptr;
+        }
+    };
+
+    // The worker owns the current block. Moving the cursor preserves its
+    // borrowed planes, metadata and the unread suffix of the byte window.
+    class Cursor {
+        friend class TruehdSeekIndex;
+        using Buffer = std::array<std::uint8_t, 16384>;
+        Reader reader_{nullptr, nullptr};
+        const ooa_truehd_reader* origin_{};
+        std::unique_ptr<Buffer> buffer_;
+        std::span<const std::uint8_t> pending_;
+        ooa_truehd_block block_{};
+        std::uint64_t epoch_{}, byte_{}, decoded_{}, position_{}, preroll_{};
+        std::uint32_t first_{}, limit_{};
+        bool ended_{};
+
+    public:
+        std::uint64_t last_preroll() const noexcept { return preroll_; }
+        // Borrow immediately after read_next(..., count = 0) at a position
+        // before EOF. Valid until the next read or destruction of this cursor.
+        const ooa_truehd_block& block() const noexcept { return block_; }
+    };
+
     explicit TruehdSeekIndex(ooa_truehd_config config, std::uint64_t interval = 24000,
                              std::size_t max_checkpoints = 128)
-        : interval_(interval), limit_(max_checkpoints) {
+        : TruehdSeekIndex(linked_api(), config, interval, max_checkpoints) {}
+
+    TruehdSeekIndex(const ooa_api_v1& api, ooa_truehd_config config, std::uint64_t interval = 24000,
+                    std::size_t max_checkpoints = 128)
+        : api_(api), interval_(interval), limit_(max_checkpoints) {
         if (!interval || !max_checkpoints)
             throw std::invalid_argument("expected a positive checkpoint interval and budget");
-        check(ooa_get_api(1, 7, sizeof(api_), &api_));
+        if (api_.abi_major != 1 || api_.abi_minor < 7 ||
+            api_.written_size < offsetof(ooa_api_v1, truehd_diagnostic) + sizeof(api_.truehd_diagnostic) ||
+            !api_.truehd_create || !api_.truehd_destroy || !api_.truehd_push || !api_.truehd_finish ||
+            !api_.truehd_clone || !api_.truehd_diagnostic)
+            throw Error(OOA_ABI_MISMATCH);
         if (config.layout == OOA_BINAURAL) config.required_flags |= OOA_TRUEHD_CLONEABLE;
         ooa_truehd_reader* worker{};
         check(api_.truehd_create(&config, &worker));
@@ -57,16 +101,13 @@ public:
     void append(std::span<const std::uint8_t> bytes, Visit&& visit) {
         if (!building_) throw std::logic_error("TrueHD index closed");
         while (!bytes.empty()) {
-            if (frames_ - points_.back().frame >= interval_ && limit_ > 1) save();
+            save(building_.get());
             ooa_truehd_block block{};
             const auto before = bytes.size();
             const auto status = push(building_.get(), bytes, block);
             size_ += before - bytes.size();
             if (status == OOA_NEED_INPUT) continue;
-            frames_ += block.frames;
-            rate_ = block.sample_rate;
-            delay_ = block.delay_samples;
-            channels_ = block.channels;
+            record(frames_ + block.frames, block);
             visit(static_cast<const ooa_truehd_block&>(block));
         }
     }
@@ -90,13 +131,15 @@ public:
             visit(static_cast<const ooa_truehd_block&>(block));
         }
         building_.reset();
+        total_bytes_ = size_;
+        complete_ = true;
     }
 
     // Complete source AUs, including samples still in the filter.
     std::uint64_t decoded_frames() const noexcept { return frames_; }
     // Length available for delay-compensated read().
     std::uint64_t frames() const noexcept {
-        return building_ ? frames_ - std::min<std::uint64_t>(frames_, delay_) : frames_;
+        return complete_ ? frames_ : frames_ - std::min<std::uint64_t>(frames_, delay_);
     }
     std::uint32_t sample_rate() const noexcept { return rate_; }
     std::uint32_t channels() const noexcept { return channels_; }
@@ -104,6 +147,7 @@ public:
 
     // A host can skip an edited-out gap if a later checkpoint lies inside it.
     std::uint64_t checkpoint_frame(std::uint64_t frame) const {
+        if (frame >= frames()) throw std::out_of_range("range_out_of_bounds");
         return locate(frame).frame;
     }
 
@@ -116,42 +160,54 @@ public:
     template<class ReadAt, class Visit>
     Cost read(std::uint64_t start, std::uint64_t count, std::uint64_t epoch,
               ReadAt&& read_at, Visit&& visit) const {
-        const auto& point = locate(start);
-        if (!count || count > frames() - start) throw std::out_of_range("range_out_of_bounds");
-        auto worker = clone(point.reader.get(), epoch);
-        Cost cost{start - point.frame, 0};
-        auto skip = cost.preroll_frames + delay_;
-        const auto deliver = [&](const ooa_truehd_block& block) {
-            const auto first = static_cast<std::uint32_t>(std::min<std::uint64_t>(block.frames, skip));
-            skip -= first;
-            const auto take = static_cast<std::uint32_t>(std::min<std::uint64_t>(count, block.frames - first));
-            if (take) visit(block, first, take);
-            count -= take;
+        if (!count || start >= frames() || count > frames() - start)
+            throw std::out_of_range("range_out_of_bounds");
+        Cursor cursor;
+        Cost cost{start - locate(start).frame, 0};
+        const auto load = [&](auto offset, auto bytes) {
+            read_at(offset, bytes);
+            cost.bytes_read += bytes.size();
         };
-        std::array<std::uint8_t, 16384> buffer;
-        while (count) {
-            const auto offset = point.byte + cost.bytes_read;
-            const auto n = std::min<std::uint64_t>(buffer.size(), size_ - offset);
-            if (!n) {
-                ooa_truehd_block tail{};
-                tail.struct_size = sizeof(tail);
-                const auto status = api_.truehd_finish(worker.get(), &tail);
-                if (status == OOA_END) throw std::runtime_error("short TrueHD replay");
-                check(status, worker.get());
-                deliver(tail);
-                continue;
-            }
-            auto chunk = std::span(buffer).first(static_cast<std::size_t>(n));
-            read_at(offset, chunk);
-            cost.bytes_read += n;
-            std::span<const std::uint8_t> bytes(chunk);
-            while (count && !bytes.empty()) {
-                ooa_truehd_block block{};
-                if (push(worker.get(), bytes, block) == OOA_NEED_INPUT) break;
-                deliver(block);
-            }
-        }
+        const auto next = [&] { advance(cursor, size_, load, [] {}); };
+        const auto delivered = pull(cursor, start, count, epoch, next, visit);
+        if (delivered != count) throw std::runtime_error("short TrueHD replay");
         return cost;
+    }
+
+    // Use on a new index or after finish(). Keep the same immutable
+    // source and index for the lifetime of the cursor. Calls are serial.
+    // Decode through a range on the delay-compensated PCM clock. Returns
+    // the number delivered (short at EOF). Zero count prepares the target
+    // AU without delivery. Exactly EOF is valid, past EOF throws.
+    // For a transactional seek pass a fresh Cursor, throw from poll() to
+    // cancel and move the candidate into place only on success. Discard a
+    // failed cursor. The index retains verified checkpoints across attempts.
+    template<class ReadAt, class Visit, class Poll>
+    std::uint64_t read_next(Cursor& cursor, std::uint64_t start, std::uint64_t count,
+                            std::uint64_t epoch, std::uint64_t total_bytes,
+                            ReadAt&& read_at, Visit&& visit, Poll&& poll) {
+        cursor.preroll_ = 0;
+        if (!total_bytes_) {
+            if (size_) throw std::logic_error("finish the appended TrueHD input before read_next");
+            building_.reset();
+            total_bytes_ = total_bytes;
+        }
+        if (*total_bytes_ != total_bytes) throw std::invalid_argument("TrueHD source size changed");
+        poll();
+        const auto next = [&] {
+            advance(cursor, total_bytes, read_at, poll);
+            if (cursor.ended_ || cursor.block_.filter_tail) {
+                complete_ = true;
+            } else if (cursor.decoded_ > frames_) {
+                size_ = cursor.byte_;
+                record(cursor.decoded_, cursor.block_);
+                if (size_ < total_bytes) save(cursor.reader_.get());
+            }
+        };
+        const auto delivered = pull(cursor, start, count, epoch, next, visit);
+        // Validate a fully consumed stream even for an exact-size read.
+        if (!cursor.ended_ && cursor.first_ == cursor.limit_ && cursor.byte_ == total_bytes) next();
+        return delivered;
     }
 
 private:
@@ -161,9 +217,17 @@ private:
     std::uint64_t interval_, frames_{}, size_{};
     std::size_t limit_;
     std::uint32_t channels_{}, rate_{}, delay_{};
+    std::optional<std::uint64_t> total_bytes_;
+    bool complete_{};
+
+    static ooa_api_v1 linked_api() {
+        ooa_api_v1 api{};
+        const auto status = ooa_get_api(1, 7, sizeof(api), &api);
+        if (status != OOA_OK) throw Error(status);
+        return api;
+    }
 
     const Checkpoint& locate(std::uint64_t frame) const {
-        if (frame >= frames()) throw std::out_of_range("range_out_of_bounds");
         return *std::prev(std::upper_bound(points_.begin(), points_.end(), frame,
             [](std::uint64_t sample, const Checkpoint& p) { return sample < p.frame; }));
     }
@@ -172,10 +236,9 @@ private:
         if (status == OOA_OK) return;
         ooa_diagnostic d{};
         d.struct_size = sizeof(d);
-        if (reader && api_.truehd_diagnostic(reader, &d) == OOA_OK && d.message)
-            throw std::runtime_error(std::string(d.message) +
-                                     (d.byte_known ? " at elementary byte " + std::to_string(d.source_byte_offset) : ""));
-        throw std::runtime_error("TrueHD worker status " + std::to_string(status));
+        if (reader && api_.truehd_diagnostic(reader, &d) == OOA_OK && d.status == status)
+            throw Error(status, d);
+        throw Error(status);
     }
 
     Reader clone(const ooa_truehd_reader* from, std::uint64_t epoch) const {
@@ -184,7 +247,15 @@ private:
         return Reader(copy, api_.truehd_destroy);
     }
 
-    void save() {
+    void record(std::uint64_t frames, const ooa_truehd_block& block) {
+        frames_ = frames;
+        rate_ = block.sample_rate;
+        delay_ = block.delay_samples;
+        channels_ = block.channels;
+    }
+
+    void save(const ooa_truehd_reader* worker) {
+        if (limit_ == 1 || frames_ - points_.back().frame < interval_) return;
         // Keep the origin and every other snapshot as the stream grows.
         // An odd budget can make this AU fall short of the new interval.
         if (points_.size() == limit_) {
@@ -196,7 +267,7 @@ private:
             points_.erase(points_.begin() + keep, points_.end());
             if (frames_ - points_.back().frame < interval_) return;
         }
-        points_.push_back({frames_, size_, clone(building_.get(), 0)});
+        points_.push_back({frames_, size_, clone(worker, 0)});
     }
 
     ooa_status push(ooa_truehd_reader* worker, std::span<const std::uint8_t>& bytes,
@@ -208,6 +279,86 @@ private:
         if (status != OOA_NEED_INPUT) check(status, worker);
         bytes = bytes.subspan(consumed);
         return status;
+    }
+
+    template<class ReadAt, class Poll>
+    void advance(Cursor& c, std::uint64_t bytes, ReadAt& read_at, Poll&& poll) const {
+        for (;;) {
+            poll();
+            auto& block = c.block_;
+            block = {};
+            if (c.byte_ == bytes) {
+                block.struct_size = sizeof(block);
+                const auto status = api_.truehd_finish(c.reader_.get(), &block);
+                if (status != OOA_END) check(status, c.reader_.get());
+                if (status == OOA_END) {
+                    c.ended_ = true;
+                    return;
+                }
+            } else {
+                if (c.pending_.empty()) {
+                    const auto n = std::min<std::uint64_t>(c.buffer_->size(), bytes - c.byte_);
+                    auto window = std::span(*c.buffer_).first(static_cast<std::size_t>(n));
+                    read_at(c.byte_, window);
+                    c.pending_ = window;
+                }
+                const auto before = c.pending_.size();
+                const auto status = push(c.reader_.get(), c.pending_, block);
+                c.byte_ += before - c.pending_.size();
+                if (status == OOA_NEED_INPUT) continue;
+            }
+            // At a checkpoint, the next output sample still lags the
+            // requested PCM clock by the filter delay. A short track may
+            // need part of the tail just to reach its first valid sample.
+            c.limit_ = block.filter_tail ? block.delay_samples : block.frames;
+            const auto lag = block.delay_samples - (c.decoded_ - c.position_);
+            c.first_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(lag, c.limit_));
+            c.preroll_ += c.first_;
+            if (!block.filter_tail) c.decoded_ += block.frames;
+            return;
+        }
+    }
+
+    template<class Next, class Visit>
+    std::uint64_t pull(Cursor& c, std::uint64_t start, std::uint64_t count, std::uint64_t epoch,
+                       Next& next, Visit& visit) const {
+        if (!c.reader_ || c.origin_ != points_.front().reader.get() || c.epoch_ != epoch ||
+            start < c.position_ || (start > c.position_ && locate(start).frame > c.decoded_)) {
+            const auto& p = locate(start);
+            c.reader_ = clone(p.reader.get(), epoch);
+            c.origin_ = points_.front().reader.get();
+            if (!c.buffer_) c.buffer_ = std::make_unique_for_overwrite<Cursor::Buffer>();
+            c.pending_ = {};
+            c.epoch_ = epoch;
+            c.byte_ = p.byte;
+            c.position_ = c.decoded_ = p.frame;
+            c.first_ = c.limit_ = 0;
+            c.ended_ = false;
+        }
+        std::uint64_t delivered{};
+        for (;;) {
+            if (c.first_ == c.limit_ && !c.ended_) next();
+            if (c.ended_) {
+                if (start > c.position_) throw std::out_of_range("range_out_of_bounds");
+                return delivered;
+            }
+            if (c.position_ < start) {
+                const auto skip = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(start - c.position_, c.limit_ - c.first_));
+                c.first_ += skip;
+                c.position_ += skip;
+                c.preroll_ += skip;
+            }
+            if (c.first_ == c.limit_) continue;
+            if (!count) return 0;
+            const auto take = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(count - delivered, c.limit_ - c.first_));
+            visit(static_cast<const ooa_truehd_block&>(c.block_), c.first_, take);
+            c.first_ += take;
+            c.position_ += take;
+            delivered += take;
+            if (delivered == count) return delivered;
+        }
     }
 };
 

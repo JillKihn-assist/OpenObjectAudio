@@ -18,7 +18,7 @@ namespace ooa::io {
 // replacement file. The caller keeps the source immutable while it is open.
 struct FileIdentity {
     uint64_t device, file, bytes;
-    int64_t modified, fraction;
+    int64_t modified, fraction, changed, change_fraction;
     bool operator==(const FileIdentity&) const = default;
 
     static FileIdentity read(const std::filesystem::path& path) {
@@ -28,22 +28,24 @@ struct FileIdentity {
                                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE) fail(OOA_IO_ERROR, "stat", "cannot open source file");
         BY_HANDLE_FILE_INFORMATION s{};
-        const auto ok = GetFileInformationByHandle(handle, &s);
+        FILE_BASIC_INFO times{};
+        const auto ok = GetFileInformationByHandle(handle, &s) &&
+                        GetFileInformationByHandleEx(handle, FileBasicInfo, &times, sizeof(times));
         CloseHandle(handle);
         if (!ok) fail(OOA_IO_ERROR, "stat", "cannot identify source file");
         const auto join = [](DWORD high, DWORD low) { return (uint64_t{high} << 32) | low; };
         return {s.dwVolumeSerialNumber, join(s.nFileIndexHigh, s.nFileIndexLow),
-                join(s.nFileSizeHigh, s.nFileSizeLow), s.ftLastWriteTime.dwHighDateTime, s.ftLastWriteTime.dwLowDateTime};
+                join(s.nFileSizeHigh, s.nFileSizeLow), times.LastWriteTime.QuadPart, 0, times.ChangeTime.QuadPart, 0};
 #else
         struct stat s{};
         if (::stat(path.c_str(), &s)) fail(OOA_IO_ERROR, "stat", "cannot identify source file");
 #ifdef __APPLE__
-        const auto stamp = s.st_mtimespec;
+        const auto stamp = s.st_mtimespec, change = s.st_ctimespec;
 #else
-        const auto stamp = s.st_mtim;
+        const auto stamp = s.st_mtim, change = s.st_ctim;
 #endif
         return {static_cast<uint64_t>(s.st_dev), s.st_ino, static_cast<uint64_t>(s.st_size),
-                stamp.tv_sec, stamp.tv_nsec};
+                stamp.tv_sec, stamp.tv_nsec, change.tv_sec, change.tv_nsec};
 #endif
     }
 

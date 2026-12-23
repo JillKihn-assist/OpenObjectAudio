@@ -146,9 +146,9 @@ class Playback {
     }
 
 public:
-    Playback(const ooa_api_v1& api, const std::filesystem::path& path, const ooa_io_config& config,
+    Playback(const ooa_api_v1& api, cli::InputFile input, const ooa_io_config& config,
              ooa_io_cancel cancel = nullptr, void* user = nullptr)
-        : api_(api), input_(open_audio(path, config.stream)), decoder_(nullptr, api.decoder_destroy),
+        : api_(api), input_(std::move(input)), decoder_(nullptr, api.decoder_destroy),
           renderer_(nullptr, api.renderer_destroy) {
         info_.written_size = info_.required_size = sizeof(info_);
         info_.stream = input_.stream().index;

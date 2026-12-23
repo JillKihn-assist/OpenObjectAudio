@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "error.hpp"
+#include "../cli/packet_seek_source.hpp"
+#include "../cli/truehd_container.hpp"
+#include "../cli/truehd_raw.hpp"
+#include <ooa/truehd_probe.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace ooa::io {
+
+// Logical bytes start at the first AU. Coded frames exclude encoder
+// padding. Only the audible clock includes edits, repeats and empty edits.
+struct TruehdMap {
+    static constexpr uint64_t silence = UINT64_MAX;
+    struct Run { uint64_t first, coded; };
+    using Extent = cli::PacketSeekSource::Extent;
+
+    uint32_t stream{}, rate{}, au_frames{};
+    uint64_t bytes{}, coded_frames{}, frames{};
+    std::vector<Run> runs;
+    std::vector<Extent> extents;
+};
+
+class TruehdSource {
+    std::ifstream input_;
+    cli::PacketSeekSource packets_;
+
+public:
+    TruehdSource(const std::filesystem::path& path, const TruehdMap& map)
+        : input_(path, std::ios::binary), packets_(input_, map.extents, map.bytes) {
+        if (!input_) fail(OOA_IO_ERROR, "open_input", "cannot reopen TrueHD input");
+    }
+    TruehdSource(const TruehdSource&) = delete;
+    TruehdSource& operator=(const TruehdSource&) = delete;
+
+    void read_at(uint64_t offset, std::span<uint8_t> destination) {
+        packets_.read_at(offset, destination);
+    }
+};
+
+namespace truehd_map {
+
+// A terminator is valid only at a verified residual block boundary. Decode
+// the last restart interval as source signals, without a renderer or filters.
+inline uint32_t tail_frames(cli::PacketSeekSource& packets, uint64_t first, uint64_t end, const ooa_api_v1& api) {
+    ooa_truehd_config config{};
+    config.struct_size = sizeof(config);
+    config.presentation = OOA_TRUEHD_FOURTH;
+    ooa_truehd_reader* reader{};
+    const auto status = api.truehd_create(&config, &reader);
+    if (status != OOA_OK) fail(status, "truehd_create", "cannot inspect TrueHD final interval");
+    std::unique_ptr<ooa_truehd_reader, decltype(api.truehd_destroy)> worker(reader, api.truehd_destroy);
+    const auto error = [&](ooa_status code, const char* op) {
+        ooa_diagnostic diagnostic{};
+        diagnostic.struct_size = sizeof(diagnostic);
+        if (api.truehd_diagnostic(reader, &diagnostic) != OOA_OK || diagnostic.status != code)
+            fail(code, op, "cannot decode TrueHD final interval");
+        throw Failure{code, op, diagnostic.message ? diagnostic.message : "TrueHD decoding failed",
+                      diagnostic.byte_known ? std::optional<uint64_t>(first + diagnostic.source_byte_offset)
+                                            : std::nullopt,
+                      diagnostic.stage, diagnostic.detail,
+                      diagnostic.bit_known ? std::optional<uint64_t>(diagnostic.source_bit_offset)
+                                           : std::nullopt};
+    };
+
+    std::array<uint8_t, 16384> buffer;
+    uint32_t frames{};
+    ooa_truehd_block block{};
+    block.struct_size = sizeof(block);
+    for (auto at = first; at < end;) {
+        auto chunk = std::span(buffer).first(static_cast<size_t>(std::min<uint64_t>(buffer.size(), end - at)));
+        packets.read_at(at, chunk);
+        at += chunk.size();
+        while (!chunk.empty()) {
+            uint32_t used{};
+            const auto s = api.truehd_push(reader, chunk.data(), static_cast<uint32_t>(chunk.size()), &used, &block);
+            if (s == OOA_OK) frames = block.frames;
+            else if (s != OOA_NEED_INPUT) error(s, "truehd_push");
+            chunk = chunk.subspan(used);
+        }
+    }
+    const auto finish = api.truehd_finish(reader, &block);
+    if (finish != OOA_END) error(finish, "truehd_finish");
+    return frames;
+}
+
+inline void silence(TruehdMap& map, uint64_t frames) {
+    if (!frames) return;
+    map.runs.push_back({map.frames, TruehdMap::silence});
+    map.frames += frames;
+}
+
+inline void take(TruehdMap& map, TruehdContainer& demux, uint64_t from, uint64_t end) {
+    while (from < end) {
+        const auto count = static_cast<unsigned>(std::min<uint64_t>(UINT32_MAX, end - from));
+        const auto slice = demux.take(count);
+        if (slice.keep) {
+            silence(map, slice.silence_before);
+            if (map.runs.empty() || map.runs.back().coded == TruehdMap::silence ||
+                map.runs.back().coded + (map.frames - map.runs.back().first) != from)
+                map.runs.push_back({map.frames, from});
+            map.frames += slice.frames;
+        }
+        from += slice.frames;
+    }
+}
+
+} // namespace truehd_map
+
+inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t stream, const ooa_api_v1& api) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) fail(OOA_IO_ERROR, "open_input", "cannot open TrueHD input");
+    TruehdMap map;
+    TruehdProbe probe;
+    uint64_t restart{};
+    const auto append = [&](std::span<const uint8_t> bytes) {
+        map.bytes += bytes.size();
+        while (!bytes.empty()) {
+            const auto result = probe.push(bytes);
+            if (result.status == TruehdStatus::error) {
+                const auto status = result.error.starts_with("unsupported_") ? OOA_UNSUPPORTED : OOA_CORRUPT;
+                fail(status, "truehd_probe", std::string(result.error), result.byte_offset);
+            }
+            if (result.status == TruehdStatus::need_input) break;
+            if (result.unit.major) {
+                restart = result.byte_offset;
+                const auto& format = probe.presentations();
+                if (!format.masks[3]) fail(OOA_NOT_FOUND, "truehd_probe", "missing_fourth_presentation", restart);
+                if (format.sample_rate != 48000) fail(OOA_UNSUPPORTED, "truehd_probe", "requires_48khz", restart);
+                map.rate = format.sample_rate;
+                map.au_frames = format.samples_per_unit;
+            }
+            if (map.coded_frames > uint64_t{INT64_MAX} - map.au_frames)
+                fail(OOA_CORRUPT, "truehd_probe", "TrueHD sample clock overflow", result.byte_offset);
+            map.coded_frames += map.au_frames;
+            bytes = bytes.subspan(result.consumed_bytes);
+        }
+    };
+
+    std::optional<TruehdContainer> demux;
+    // Match directory selection even when a long MP4 prefix precedes ftyp.
+    if (cli::TruehdRawInput::recognizes(input)) {
+        if (stream != OOA_IO_AUTO_STREAM && stream != 0)
+            fail(OOA_NOT_FOUND, "select_stream", "raw TrueHD has only stream 0");
+        input.clear();
+        if (!input.seekg(0)) fail(OOA_IO_ERROR, "read", "cannot rewind TrueHD input");
+    } else {
+        demux.emplace(path, stream == OOA_IO_AUTO_STREAM ? std::nullopt : std::optional<unsigned>(stream));
+        map.stream = demux->stream_index();
+    }
+
+    cli::PacketSeekSource packets(input, demux && demux->matroska());
+    uint64_t mapped{};
+    if (demux) {
+        for (;;) {
+            const auto packet = demux->next();
+            if (packet.empty()) break;
+            packets.add(demux->packet_position(), packet);
+            append(packet);
+            // Leave the final AU pending until its exact length is known.
+            const auto until = map.coded_frames - map.au_frames;
+            truehd_map::take(map, *demux, mapped, until);
+            mapped = until;
+        }
+    } else {
+        cli::TruehdRawInput raw;
+        while (input) {
+            const auto bytes = raw.next(input);
+            if (bytes.empty()) break;
+            packets.add(static_cast<int64_t>(raw.timestamp().size() + map.bytes), bytes);
+            append(bytes);
+        }
+        if (!input.eof()) fail(OOA_IO_ERROR, "read", "TrueHD read failed");
+        input.clear();
+    }
+
+    const auto end = probe.finish();
+    if (end.status != TruehdStatus::end)
+        fail(OOA_TRUNCATED, "truehd_probe", std::string(end.error), end.byte_offset);
+    const auto last = truehd_map::tail_frames(packets, restart, map.bytes, api);
+    map.coded_frames -= map.au_frames - last;
+    map.extents = packets.extents();
+    if (demux) {
+        truehd_map::take(map, *demux, mapped, map.coded_frames);
+        const auto frontier = static_cast<int64_t>(map.coded_frames);
+        for (const auto start : demux->replay_starts()) {
+            const auto first = std::min(start, frontier);
+            demux->replay(first, frontier, 0);
+            truehd_map::take(map, *demux, static_cast<uint64_t>(first), map.coded_frames);
+        }
+        truehd_map::silence(map, demux->remaining_silence());
+    } else {
+        map.frames = map.coded_frames;
+        map.runs.push_back({0, 0});
+    }
+    return map;
+}
+
+} // namespace ooa::io

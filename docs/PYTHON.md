@@ -27,7 +27,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## 本地文件
 
-使用 [`Library.probe`、`Library.open` 与 `Library.render_file`](FILE_IO.md) 读取 E-AC-3/JOC 裸流和 MKV。首次访问文件功能或 `library.io_abi` 时，封装从核心库所在目录加载 `libooa_io`，缺少该组件时抛出 `FileNotFoundError`。
+使用 [`Library.probe`、`Library.open` 与 `Library.render_file`](FILE_IO.md) 读取 E-AC-3/JOC 与 TrueHD 文件。TrueHD 支持 `index_path` 及 `audio.stats`。首次访问文件功能或 `library.io_abi` 时，封装从核心库所在目录加载 `libooa_io`，缺少该组件时抛出 `FileNotFoundError`。
 
 ## 加载与能力
 

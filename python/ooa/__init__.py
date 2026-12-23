@@ -486,16 +486,19 @@ class Library:
         return self._file_io.probe(path, stream, programme)
 
     def open(self, path: str | os.PathLike, *, layout: str, stream: int | None = None,
-             programme: int | None = None) -> PcmCursor:
-        """Open a worker-serial PCM cursor for one programme and output layout."""
+             programme: int | None = None, index_path: str | os.PathLike | None = None) -> PcmCursor:
+        """Open a worker-serial PCM cursor for one programme and output layout.
+        For TrueHD, the default and programme=3 select the fourth presentation.
+        Pass index_path to persist a TrueHD seek index (libooa_io ABI 1.1)."""
         from .io import PcmCursor
-        return PcmCursor(self._file_io, path, layout, stream, programme)
+        return PcmCursor(self._file_io, path, layout, stream, programme, index_path)
 
     def render_file(self, src: str | os.PathLike, dst: str | os.PathLike, *, layout: str,
                     stream: int | None = None, programme: int | None = None, start_sample: int = 0,
-                    frame_count: int | None = None) -> RenderedFile:
-        """Export a range of the output timeline to a new float32 WAVE file."""
-        return self._file_io.render_file(src, dst, layout, stream, programme, start_sample, frame_count)
+                    frame_count: int | None = None, index_path: str | os.PathLike | None = None) -> RenderedFile:
+        """Export a range of the output timeline to a new float32 WAVE file.
+        Programme selection and the optional TrueHD index_path follow open()."""
+        return self._file_io.render_file(src, dst, layout, stream, programme, start_sample, frame_count, index_path)
 
     def _entry(self, name: str):
         entry = self._calls.get(name)

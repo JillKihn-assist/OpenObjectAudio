@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "playback.hpp"
-#include "file_identity.hpp"
+#include "truehd_playback.hpp"
 
 #include <cstring>
 #include <filesystem>
@@ -40,6 +39,17 @@ ooa_status call(ooa_io_error* error, const char* operation, F action) noexcept {
     } catch (const Failure& e) {
         record(error, e.operation.c_str(), e.message.c_str(), e.offset, &e);
         return e.status;
+    } catch (const TruehdSeekIndex::Error& e) {
+        const auto& d = e.diagnostic;
+        record(error, "truehd", e.what(), d.byte_known ? std::optional<uint64_t>(d.source_byte_offset) : std::nullopt);
+        if (error && d.status == e.status) {
+            error->core_known = 1;
+            error->core_stage = d.stage;
+            error->detail = d.detail;
+            error->bit_known = d.bit_known;
+            error->source_bit_offset = d.source_bit_offset;
+        }
+        return e.status;
     } catch (const cli::InputError& e) {
         record(error, e.stage, e.what(), e.offset);
         return e.status;
@@ -77,10 +87,12 @@ fs::path local_path(const char* path) {
     return source;
 }
 
-void validate(const ooa_io_config* config, ooa_io_info* info) {
-    if (!config || config->struct_size < sizeof(*config) || config->programme > 7 || !info)
+ooa_io_config validate(const ooa_io_config* config, ooa_io_info* info) {
+    if (!config || config->struct_size < offsetof(ooa_io_config, index_path) || config->programme > 7 || !info)
         fail(OOA_INVALID_ARGUMENT, "configure", "expected a file configuration and programme 0..7");
     if (info->struct_size < sizeof(*info)) fail(OOA_BUFFER_TOO_SMALL, "configure", "short file info");
+    return {sizeof(ooa_io_config), config->stream, config->programme, config->layout,
+            config->struct_size >= sizeof(*config) ? config->index_path : nullptr};
 }
 
 void require_feature(const ooa_api_v1& api, uint32_t feature, const char* name) {
@@ -101,18 +113,41 @@ struct ooa_pcm_cursor {
     ooa::io::FileIdentity source_id = ooa::io::FileIdentity::read(path);
     ooa_io_config config;
     std::unique_ptr<ooa::io::Playback> playback;
+    std::unique_ptr<ooa::io::TruehdPlayback> truehd;
 
-    ooa_pcm_cursor(ooa_io_core core, const char* source, ooa_io_config options)
+    const ooa_io_info& info() const { return truehd ? truehd->info() : playback->info(); }
+    uint64_t position() const { return truehd ? truehd->position() : playback->position(); }
+
+    template<class Accept>
+    uint32_t take(uint64_t limit, Accept accept) {
+        return truehd ? truehd->take(limit, accept) : playback->take(limit, accept);
+    }
+
+    ooa_pcm_cursor(ooa_io_core core, const char* source, ooa_io_config options, cli::Outputs* batch = nullptr)
         : api(ooa::io::bind_core(core)), path(ooa::io::local_path(source)), config(options) {
         using namespace ooa::io;
+        auto input = open_directory(path);
+        config.stream = select_audio(input, config.stream);
+        if (is_truehd(input, config.stream)) {
+            input.reset();
+            fs::path index;
+            if (config.index_path) {
+                if (!*config.index_path) fail(OOA_INVALID_ARGUMENT, "index", "empty index path");
+                index = absolute_path(config.index_path);
+                config.index_path = nullptr;
+            }
+            truehd = std::make_unique<TruehdPlayback>(api, path, source_id, config, index, batch);
+            source_id.verify(path);
+            return;
+        }
+        if (config.index_path) fail(OOA_UNSUPPORTED, "index", "file index requires TrueHD");
         require_feature(api, OOA_CAP_JOC, "JOC decoder unavailable");
         if (config.layout == OOA_BINAURAL)
             require_feature(api, OOA_CAP_OAMD_BINAURAL, "OAMD headphone renderer unavailable");
         else
             require_feature(api, OOA_CAP_OAMD_RENDER, "OAMD renderer unavailable");
-        playback = std::make_unique<Playback>(api, path, config);
+        playback = std::make_unique<Playback>(api, eac3_audio(std::move(input), config.stream), config);
         source_id.verify(path);
-        config.stream = playback->info().stream;
     }
 };
 
@@ -137,9 +172,8 @@ ooa_status OOA_CALL open_cursor(ooa_io_core core, const char* path, const ooa_io
     if (!out) return OOA_INVALID_ARGUMENT;
     *out = nullptr;
     return call(error, "open", [&] {
-        validate(config, info);
-        auto cursor = std::make_unique<ooa_pcm_cursor>(core, path, *config);
-        *info = cursor->playback->info();
+        auto cursor = std::make_unique<ooa_pcm_cursor>(core, path, validate(config, info));
+        *info = cursor->info();
         *out = cursor.release();
         return OOA_OK;
     });
@@ -152,7 +186,7 @@ ooa_status OOA_CALL read(ooa_pcm_cursor* cursor, const ooa_audio_buffer* buffer,
             fail(OOA_INVALID_ARGUMENT, "read", "missing cursor, buffer or block");
         if (block->struct_size < sizeof(*block) || !buffer->frame_capacity)
             fail(OOA_BUFFER_TOO_SMALL, "read", "empty buffer or short output header");
-        auto& player = *cursor->playback;
+        auto& player = *cursor;
         if (buffer->channel_count != player.info().channels || !buffer->planes)
             fail(OOA_INVALID_ARGUMENT, "read", "output planes do not match layout");
         for (uint32_t i = 0; i < buffer->channel_count; ++i)
@@ -179,10 +213,18 @@ ooa_status OOA_CALL seek(ooa_pcm_cursor* cursor, uint64_t sample, ooa_io_cancel 
         if (!cursor) fail(OOA_INVALID_ARGUMENT, "seek", "missing cursor");
         check_cancel(cancel, user);
         cursor->source_id.verify(cursor->path);
+        if (cursor->truehd) {
+            cursor->truehd->seek(sample, cancel, user, [&] { cursor->source_id.verify(cursor->path); });
+            return OOA_OK;
+        }
         if (cursor->playback->seek_buffered(sample)) return OOA_OK;
         // JOC has no public decoder snapshot. Replay from the first AU to
         // reconstruct both predictor and filter history before swapping.
-        auto candidate = std::make_unique<Playback>(cursor->api, cursor->path, cursor->config, cancel, user);
+        auto input = open_directory(cursor->path);
+        const auto stream = select_audio(input, cursor->config.stream);
+        if (is_truehd(input, stream)) fail(OOA_IO_ERROR, "source", "source file changed");
+        auto candidate = std::make_unique<Playback>(cursor->api, eac3_audio(std::move(input), stream),
+                                                    cursor->config, cancel, user);
         candidate->skip_to(sample, cancel, user);
         check_cancel(cancel, user);
         cursor->source_id.verify(cursor->path);
@@ -191,20 +233,31 @@ ooa_status OOA_CALL seek(ooa_pcm_cursor* cursor, uint64_t sample, ooa_io_cancel 
     });
 }
 
+ooa_status OOA_CALL stats(const ooa_pcm_cursor* cursor, ooa_io_stats* out) {
+    if (!cursor || !out) return OOA_INVALID_ARGUMENT;
+    if (out->struct_size < sizeof(*out)) return OOA_BUFFER_TOO_SMALL;
+    if (!cursor->truehd) return OOA_UNSUPPORTED;
+    *out = cursor->truehd->stats();
+    return OOA_OK;
+}
+
 void OOA_CALL close_cursor(ooa_pcm_cursor* cursor) { delete cursor; }
 
 ooa_status OOA_CALL render_file(ooa_io_core core, const char* path, const char* output, const ooa_io_config* config,
                                  uint64_t start, uint64_t count, ooa_io_info* info, ooa_io_error* error) {
     return call(error, "render_file", [&] {
-        validate(config, info);
+        const auto options = validate(config, info);
         if (!output || !*output || !count || (count != OOA_IO_ALL_FRAMES && count > UINT64_MAX - start))
             fail(OOA_INVALID_ARGUMENT, "render_file", "invalid destination or sample range");
         const auto dst = absolute_path(output);
         cli::Outputs outputs(dst, false);
+        const bool adjacent = options.index_path && *options.index_path &&
+            fs::equivalent(dst.parent_path(), absolute_path(options.index_path).parent_path());
         const auto stage = outputs.stage(dst);
-        ooa_pcm_cursor cursor(core, path, *config);
-        auto& player = *cursor.playback;
-        player.skip_to(start);
+        ooa_pcm_cursor player(core, path, options, adjacent ? &outputs : nullptr);
+        if (player.truehd) {
+            if (start) player.truehd->seek(start, nullptr, nullptr, [&] { player.source_id.verify(player.path); });
+        } else player.playback->skip_to(start);
         const auto& format = player.info();
         std::vector<uint32_t> roles;
         if (format.layout != OOA_BINAURAL)
@@ -219,6 +272,8 @@ ooa_status OOA_CALL render_file(ooa_io_core core, const char* path, const char* 
             }
             if (count != OOA_IO_ALL_FRAMES) count -= n;
         }
+        if (player.truehd && !count && player.position() == format.frame_count)
+            player.truehd->finish();
         wave.close();
         outputs.publish();
         *info = format;
@@ -236,9 +291,11 @@ extern "C" OOA_IO_PUBLIC ooa_status OOA_CALL ooa_io_get_api(uint32_t major, uint
     using namespace ooa::io;
     if (!out) return OOA_INVALID_ARGUMENT;
     if (major != OOA_IO_ABI_MAJOR || minor > OOA_IO_ABI_MINOR) return OOA_ABI_MISMATCH;
-    if (capacity < sizeof(ooa_io_api_v1)) return OOA_BUFFER_TOO_SMALL;
-    const ooa_io_api_v1 api{OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR, sizeof(ooa_io_api_v1),
-                             inspect, open_cursor, ooa::io::read, seek, close_cursor, render_file};
-    std::memcpy(out, &api, sizeof(api));
+    constexpr uint32_t prefix = offsetof(ooa_io_api_v1, stats);
+    if (capacity < (minor ? sizeof(ooa_io_api_v1) : prefix)) return OOA_BUFFER_TOO_SMALL;
+    const uint32_t size = capacity >= sizeof(ooa_io_api_v1) ? sizeof(ooa_io_api_v1) : prefix;
+    const ooa_io_api_v1 api{OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR, size,
+                             inspect, open_cursor, ooa::io::read, seek, close_cursor, render_file, stats};
+    std::memcpy(out, &api, size);
     return OOA_OK;
 }

@@ -128,6 +128,9 @@ if(TARGET OOA::ooa_io)
         add_test(NAME ooa.installed_file_io COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../file_io.py" "$<TARGET_FILE:OOA::ooa>"
             "${OpenObjectAudio_PYTHON_DIR}" "${ooa_installed_cli}")
+        add_test(NAME ooa.installed_truehd_file_io COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/../truehd_file_io.py" "$<TARGET_FILE:OOA::ooa>"
+            "${OpenObjectAudio_PYTHON_DIR}" "${ooa_installed_cli}")
     endif()
 endif()
 set(OOA_ADM_FIXTURE_DIR "" CACHE PATH "Files written by ooa_adm_c_api_fixture, for the Python ADM reader tests")

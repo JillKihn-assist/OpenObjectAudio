@@ -8,7 +8,7 @@ using TruehdSlice = cli::AudioSlice;
 class TruehdContainer : private cli::TimedAudioInput {
   public:
     static bool recognizes(std::istream& input);
-    TruehdContainer(const char* path, std::optional<unsigned> stream_index,
+    TruehdContainer(const std::filesystem::path& path, std::optional<unsigned> stream_index,
                     std::optional<unsigned> segment = {});
     ~TruehdContainer();
     // For an explicitly selected Matroska segment, available after the first next().

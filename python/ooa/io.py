@@ -45,6 +45,16 @@ class FileInfo:
 
 
 @dataclass(frozen=True)
+class IoStats:
+    """TrueHD index use, elementary stream bytes and skipped PCM frames."""
+    index_reused: bool
+    scan_bytes: int
+    read_bytes: int
+    preroll_frames: int
+    checkpoints: int
+
+
+@dataclass(frozen=True)
 class PcmBlock:
     """Audible PCM on the zero-based output timeline, in cursor speaker order."""
     start_sample: int
@@ -90,7 +100,8 @@ class _ProbeConfig(C.Structure):
 
 
 class _Config(C.Structure):
-    _fields_ = [("struct_size", U32), ("stream", U32), ("programme", U32), ("layout", U32)]
+    _fields_ = [("struct_size", U32), ("stream", U32), ("programme", U32), ("layout", U32),
+                ("index_path", C.c_char_p)]
 
 
 class _Info(C.Structure):
@@ -109,6 +120,11 @@ class _Block(C.Structure):
     _fields_ = OUT_HEADER + [("frames", U32), ("start_sample", U64)]
 
 
+class _Stats(C.Structure):
+    _fields_ = OUT_HEADER + [("index_reused", U32), ("scan_bytes", U64), ("read_bytes", U64),
+                             ("preroll_frames", U64), ("checkpoints", U64)]
+
+
 _Cancel = C.CFUNCTYPE(U32, P)
 
 
@@ -119,7 +135,8 @@ class _Api(C.Structure):
                 ("read", C.CFUNCTYPE(I32, P, P, P, P)),
                 ("seek", C.CFUNCTYPE(I32, P, U64, P, P, P)),
                 ("close", C.CFUNCTYPE(None, P)),
-                ("render_file", C.CFUNCTYPE(I32, P, C.c_char_p, C.c_char_p, P, U64, U64, P, P))]
+                ("render_file", C.CFUNCTYPE(I32, P, C.c_char_p, C.c_char_p, P, U64, U64, P, P)),
+                ("stats", C.CFUNCTYPE(I32, P, C.POINTER(_Stats)))]
 
 
 def _text(value: bytes | None) -> str | None:
@@ -154,19 +171,6 @@ def _optional(name: str, value: int | None, bits: int) -> int:
     return value
 
 
-def _config(layout, stream, programme):
-    if not isinstance(layout, str):
-        raise TypeError("layout must be a string")
-    if layout not in LAYOUTS:
-        raise ValueError(f"unknown layout {layout!r}")
-    config = sized(_Config)
-    config.layout = LAYOUTS[layout][0]
-    config.stream = _optional("stream", stream, 32)
-    if programme is not None:
-        config.programme = unsigned("programme", programme, 32)
-    return config
-
-
 class _FileIO:
     """Each cursor retains both shared libraries through this binding."""
 
@@ -189,10 +193,34 @@ class _FileIO:
         status = entry(1, 0, C.sizeof(api), C.byref(api))
         if status != OK:
             raise Error("ooa_io_get_api", status)
-        if (api.abi_major != 1 or api.written_size < C.sizeof(api) or
-                not all(getattr(api, name) for name, _ in _Api._fields_[3:])):
+        required = _Api._fields_[3:] if api.abi_minor >= 1 else _Api._fields_[3:-1]
+        last = getattr(_Api, required[-1][0])
+        if (api.abi_major != 1 or api.written_size < last.offset + last.size or
+                not all(getattr(api, name) for name, _ in required)):
             raise Error("ooa_io_get_api", -10)
         self.abi = (api.abi_major, api.abi_minor)
+
+    def _require_1_1(self, feature: str) -> None:
+        if self.abi < (1, 1):
+            raise Error(feature, -10, {"stage": "ooa_io_get_api",
+                                       "message": f"{feature} requires libooa_io ABI 1.1"})
+
+    def _config(self, layout, stream, programme, index_path):
+        if not isinstance(layout, str):
+            raise TypeError("layout must be a string")
+        if layout not in LAYOUTS:
+            raise ValueError(f"unknown layout {layout!r}")
+        config = sized(_Config)
+        config.layout = LAYOUTS[layout][0]
+        config.stream = _optional("stream", stream, 32)
+        if programme is not None:
+            config.programme = unsigned("programme", programme, 32)
+        if index_path is not None:
+            self._require_1_1("index_path")
+            config.index_path = _path(index_path)
+        elif self.abi == (1, 0):
+            config.struct_size = _Config.index_path.offset
+        return config
 
     def probe(self, path, stream, programme) -> FileInfo:
         config, error = sized(_ProbeConfig), sized(_Error)
@@ -226,8 +254,9 @@ class _FileIO:
         _check("probe", status, error)
         return FileInfo(tuple(streams), tuple(programmes))
 
-    def render_file(self, src, dst, layout, stream, programme, start_sample, frame_count) -> RenderedFile:
-        config, info, error = _config(layout, stream, programme), sized(_Info), sized(_Error)
+    def render_file(self, src, dst, layout, stream, programme, start_sample, frame_count, index_path) -> RenderedFile:
+        config = self._config(layout, stream, programme, index_path)
+        info, error = sized(_Info), sized(_Error)
         output = _path(dst)
         first = unsigned("start_sample", start_sample, 64)
         count = _optional("frame_count", frame_count, 64)
@@ -240,9 +269,11 @@ class _FileIO:
 class PcmCursor:
     """One fixed file selection. Use serially on a worker and close after use."""
 
-    def __init__(self, io: _FileIO, path, layout: str, stream: int | None, programme: int | None):
+    def __init__(self, io: _FileIO, path, layout: str, stream: int | None, programme: int | None,
+                 index_path: str | os.PathLike | None = None):
         self._io, self._handle, self._lock = io, P(), Lock()
-        config, info, error = _config(layout, stream, programme), sized(_Info), sized(_Error)
+        config = io._config(layout, stream, programme, index_path)
+        info, error = sized(_Info), sized(_Error)
         status = io.api.open(io.core.ooa_get_api, _path(path), C.byref(config), C.byref(self._handle),
                              C.byref(info), C.byref(error))
         _check("open", status, error)
@@ -271,6 +302,19 @@ class PcmCursor:
     @property
     def speakers(self) -> tuple[Speaker, ...]:
         return self._speakers
+
+    @property
+    def stats(self) -> IoStats:
+        """Read a snapshot of the open TrueHD cursor's counters (libooa_io ABI 1.1)."""
+        with self._exclusive():
+            handle = self._live()
+            self._io._require_1_1("stats")
+            stats = sized(_Stats)
+            status = self._io.api.stats(handle, C.byref(stats))
+            if status != OK:
+                raise Error("stats", status)
+            return IoStats(bool(stats.index_reused), stats.scan_bytes, stats.read_bytes,
+                           stats.preroll_frames, stats.checkpoints)
 
     @property
     def closed(self) -> bool:

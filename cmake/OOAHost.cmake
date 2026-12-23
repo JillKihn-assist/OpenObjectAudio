@@ -96,7 +96,7 @@ if(OOA_BUILD_IO AND TARGET ooa_container_io)
     add_library(ooa_io SHARED src/io/file.cpp)
     target_compile_definitions(ooa_io PRIVATE OOA_IO_BUILD_SHARED)
     target_include_directories(ooa_io PRIVATE "$<TARGET_PROPERTY:ooa_eac3_backend,INTERFACE_INCLUDE_DIRECTORIES>")
-    target_link_libraries(ooa_io PRIVATE ooa_container_io)
+    target_link_libraries(ooa_io PRIVATE ooa_timed_audio ooa_container_io)
     if(WIN32)
         set_target_properties(ooa_io PROPERTIES PREFIX "")
     endif()
@@ -741,6 +741,11 @@ if(BUILD_TESTING AND TARGET ooa_io)
                 "${PROJECT_SOURCE_DIR}/tests/file_io.py" $<TARGET_FILE:ooa_shared>
                 "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_cli>)
         endif()
+    endif()
+    if(TARGET ooa_cli AND TARGET ooa_truehd_renderer)
+        add_test(NAME ooa.truehd_file_io COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/truehd_file_io.py" $<TARGET_FILE:ooa_shared>
+            "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_cli>)
     endif()
     add_test(NAME ooa.io_host COMMAND ooa_io_host_tests
         "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3" ${ooa_io_render})

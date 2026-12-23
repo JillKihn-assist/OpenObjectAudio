@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define OOA_IO_ABI_MAJOR 1u
-#define OOA_IO_ABI_MINOR 0u
+#define OOA_IO_ABI_MINOR 1u
 #define OOA_IO_AUTO_STREAM UINT32_MAX
 #define OOA_IO_ALL_FRAMES UINT64_MAX
 #define OOA_IO_CANCELLED (-1000)
@@ -65,7 +65,10 @@ typedef struct {
 } ooa_io_probe_config;
 
 typedef struct {
-    uint32_t struct_size, stream, programme, layout; /* AUTO_STREAM or global index; E-AC-3 programme 0..7 */
+    uint32_t struct_size, stream, programme, layout; /* TrueHD: 0 (auto) or OOA_TRUEHD_FOURTH */
+    /* ABI 1.1. Optional caller-selected local TrueHD index, borrowed for
+       the duration of open or render_file. NULL keeps it in memory. */
+    const char* index_path;
 } ooa_io_config;
 
 typedef struct {
@@ -81,10 +84,18 @@ typedef struct {
     uint64_t start_sample;
 } ooa_io_block;
 
+/* TrueHD file index and decoder costs. Counts measure elementary bytes,
+   not container headers or physical device I/O. Preroll counts skipped PCM. */
+typedef struct {
+    uint32_t struct_size, written_size, required_size, index_reused;
+    uint64_t scan_bytes, read_bytes, preroll_frames, checkpoints;
+} ooa_io_stats;
+
 typedef struct {
     uint32_t abi_major, abi_minor, written_size;
     /* Local files. probe enumerates audio streams, then optionally the first
-       complete AU of the selected stream. Passing a null error sink is valid. */
+       complete E-AC-3 AU. TrueHD has no E-AC-3 programme records.
+       Passing a null error sink is valid. */
     ooa_status (OOA_CALL *probe)(ooa_io_core, const char* path, const ooa_io_probe_config*, ooa_io_error*);
     ooa_status (OOA_CALL *open)(ooa_io_core, const char* path, const ooa_io_config*, ooa_pcm_cursor**,
                                 ooa_io_info*, ooa_io_error*);
@@ -100,6 +111,8 @@ typedef struct {
        OOA_IO_ALL_FRAMES. The returned info describes the written interval. */
     ooa_status (OOA_CALL *render_file)(ooa_io_core, const char* path, const char* output, const ooa_io_config*,
                                        uint64_t start_sample, uint64_t frame_count, ooa_io_info*, ooa_io_error*);
+    /* ABI 1.1. Reports TrueHD costs, OOA_UNSUPPORTED for other codecs. */
+    ooa_status (OOA_CALL *stats)(const ooa_pcm_cursor*, ooa_io_stats*);
 } ooa_io_api_v1;
 
 OOA_IO_PUBLIC ooa_status OOA_CALL ooa_io_get_api(uint32_t major, uint32_t minimum_minor,

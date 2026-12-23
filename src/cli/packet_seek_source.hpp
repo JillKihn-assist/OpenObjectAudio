@@ -17,7 +17,24 @@ namespace cli {
 // per physical discontinuity, irrespective of AU and packet boundaries.
 class PacketSeekSource {
 public:
+    struct Extent { std::uint64_t logical, physical; };
+
     PacketSeekSource(std::ifstream& input, bool matroska) : input_(input), matroska_(matroska) {}
+
+    // Reopen an immutable, validated map. Its extent storage outlives the cursor.
+    PacketSeekSource(std::ifstream& input, std::span<const Extent> extents, std::uint64_t size)
+        : input_(input), matroska_(false), extents_(extents), size_(size) {}
+
+    std::vector<Extent> extents() const {
+        std::size_t count{};
+        for (const auto& window : windows_) count += window.runs.size();
+        std::vector<Extent> result;
+        result.reserve(count);
+        for (const auto& window : windows_)
+            for (const auto& run : window.runs)
+                result.push_back({window.logical + run.logical, window.physical + run.physical});
+        return result;
+    }
 
     void add(std::int64_t position, std::span<const std::uint8_t> packet) {
         if (position < 0) throw std::runtime_error("missing audio packet position");
@@ -48,29 +65,36 @@ public:
         if (offset > size_ || destination.size() > size_ - offset)
             throw std::runtime_error("read outside indexed audio stream");
         if (destination.empty()) return;
+        if (!extents_.empty()) return read_window(extents_, 0, 0, size_, offset, destination);
         auto window = std::prev(std::ranges::upper_bound(windows_, offset, {}, &Window::logical));
         while (!destination.empty()) {
             const auto next = std::next(window);
             const auto limit = next == windows_.end() ? size_ : next->logical;
-            const auto relative = offset - window->logical;
-            auto run = std::prev(std::ranges::upper_bound(window->runs, relative, {}, &Run::logical));
-            while (run != window->runs.end() && !destination.empty()) {
-                const auto within = offset - window->logical - run->logical;
-                seek(window->physical + run->physical + within);
-                ++run;
-                const auto end = run == window->runs.end() ? limit : window->logical + run->logical;
-                const auto count = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(end - offset, destination.size()));
-                if (!read(destination.first(count)))
-                    throw std::runtime_error("truncated audio container payload");
-                destination = destination.subspan(count);
-                offset += count;
-            }
+            read_window(std::span<const Run>(window->runs), window->logical, window->physical,
+                        limit, offset, destination);
             window = next;
         }
     }
 
 private:
+    template<class Entry>
+    void read_window(std::span<const Entry> runs, std::uint64_t logical, std::uint64_t physical,
+                     std::uint64_t limit, std::uint64_t& offset, std::span<std::uint8_t>& destination) {
+        auto run = std::prev(std::ranges::upper_bound(runs, offset - logical, {}, &Entry::logical));
+        while (run != runs.end() && !destination.empty()) {
+            const auto within = offset - logical - run->logical;
+            seek(physical + run->physical + within);
+            ++run;
+            const auto end = run == runs.end() ? limit : logical + run->logical;
+            const auto count = static_cast<std::size_t>(
+                std::min<std::uint64_t>(end - offset, destination.size()));
+            if (!read(destination.first(count)))
+                throw std::runtime_error("truncated audio container payload");
+            destination = destination.subspan(count);
+            offset += count;
+        }
+    }
+
     // A long contiguous range can extend past the window. Only the start
     // of each run needs to fit in the two relative offsets.
     struct Run { std::uint16_t logical, physical; };
@@ -80,6 +104,7 @@ private:
     };
     std::ifstream& input_;
     bool matroska_;
+    std::span<const Extent> extents_;
     std::vector<Window> windows_;
     std::uint64_t size_{}, next_{}, cursor_{UINT64_MAX};
     std::int64_t block_{-1};

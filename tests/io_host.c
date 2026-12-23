@@ -26,8 +26,13 @@ static void negotiate(void) {
     CHECK(ooa_io_get_api(OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR + 1, sizeof(io), &io) == OOA_ABI_MISMATCH);
     // ABI 1.0 requires the complete table, including the final render_file pointer.
     memset(&io, 0xa5, sizeof(io));
-    CHECK(ooa_io_get_api(OOA_IO_ABI_MAJOR, 0, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
+    const uint32_t prefix = offsetof(ooa_io_api_v1, stats);
+    CHECK(ooa_io_get_api(OOA_IO_ABI_MAJOR, 0, prefix - 1, &io) == OOA_BUFFER_TOO_SMALL);
     for (size_t i = 0; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
+    CHECK(ooa_io_get_api(1, 1, prefix, &io) == OOA_BUFFER_TOO_SMALL);
+    CHECK(ooa_io_get_api(1, 0, prefix, &io) == OOA_OK);
+    CHECK(io.written_size == prefix && io.render_file);
+    for (size_t i = prefix; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     CHECK(ooa_io_get_api(OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR, sizeof(io), &io) == OOA_OK);
     CHECK(io.abi_major == OOA_IO_ABI_MAJOR && io.abi_minor == OOA_IO_ABI_MINOR && io.written_size == sizeof(io));
     CHECK(io.probe && io.open && io.read && io.seek && io.close && io.render_file);
@@ -203,6 +208,10 @@ static void playback(const char* path, int enabled) {
     CHECK(io.seek(first, 123, NULL, NULL, NULL) == OOA_OK);
     read_range(first, 123, 913, 0);
     CHECK(created == opened);
+    ooa_io_stats stats = INIT(ooa_io_stats);
+    CHECK(io.stats(first, &stats) == OOA_UNSUPPORTED);
+    cfg.struct_size = offsetof(ooa_io_config, index_path);  // ABI 1.0
+    cfg.index_path = "must not be read";
     cfg.stream = info.stream;
     CHECK(io.open(ooa_get_api, path, &cfg, &second, &info, NULL) == OOA_OK && second);
     read_range(second, 0, 1123, 0);

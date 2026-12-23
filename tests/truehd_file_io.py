@@ -1,0 +1,338 @@
+# SPDX-License-Identifier: Apache-2.0
+"""TrueHD file cursors on edited timelines, compared with linear raw-stream rendering."""
+from array import array
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from cli_tests import box, matroska_tracks, mkv_audio
+from file_io import interval
+from python_wrapper_tests import preload_sanitizer, wav_planes
+from truehd_containers import access_units, audible, edit_list, matroska, mp4
+from truehd_eight import surround
+from truehd_fourth import THREE, evolution, fourth
+from truehd_fragmented import fragment, initialization
+from truehd_probe import SMPTE_TIMESTAMP
+from truehd_render import RAMP_64, points, timeline
+from truehd_render_clock import WRAP, stream
+
+
+def splice(planes, spans):
+    return [array("f", audible(p.tobytes(), spans, p.itemsize)) for p in planes]
+
+
+class TruehdFileTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        caps = lib.capabilities()
+        if not caps["truehd_render"]:
+            raise unittest.SkipTest("requires TrueHD object rendering")
+        cls.binaural = caps["truehd_binaural"]
+        # Two interrupted ramps, a restart at 320 and seven padding samples in the last AU.
+        cls.data = timeline(last_extra=evolution(points("L", timing=RAMP_64), 16))
+        cls.units = access_units(cls.data)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.raw = self.source("objects.thd", self.data)
+        self.index = self.work / "objects.idx"
+
+    def source(self, name, data):
+        path = self.work / name
+        path.write_bytes(data)
+        return path
+
+    def reference(self, layout="5.1"):
+        out = self.work / f"{layout}.wav"
+        subprocess.run([cli, "render", self.raw, "--target", layout, "-o", out],
+                       check=True, stdout=subprocess.DEVNULL)
+        rows = map(json.loads, out.with_suffix(".wav.jsonl").read_text(encoding="utf-8").splitlines())
+        segment, = (r for r in rows if r["type"] == "segment")
+        self.assertEqual(segment["delay_samples"], 255 if layout == "binaural" else 0)
+        planes = wav_planes(out)
+        self.assertTrue(any(map(any, planes)))
+        return [s["name"] for s in segment["channel_order"]], planes
+
+    def consume(self, audio, expected, start=0, stop=None, size=47):
+        """Read from the current position, allowing short delivery at any boundary."""
+        end = len(expected[0])
+        self.assertEqual(audio.frame_count, end)
+        if stop is None:
+            stop = end
+        while start < stop:
+            limit = min(size, stop - start)
+            block = audio.read(limit)
+            self.assertIsNotNone(block, f"early EOF at {start}")
+            self.assertEqual(block.start_sample, start)
+            self.assertTrue(0 < block.sample_count <= limit)
+            self.assertEqual(list(block.planes), interval(expected, start, start + block.sample_count),
+                             f"PCM at frame {start}")
+            start += block.sample_count
+        if stop == end:
+            self.assertIsNone(audio.read(1))
+            self.assertEqual(audio.frame_count, end)
+
+    def test_elementary_and_smpte(self):
+        stamped = self.source("带时码.mlp", SMPTE_TIMESTAMP + self.data)
+        for path, layout in ((self.raw, "2.0"), (stamped, "7.1.4")):
+            with self.subTest(layout=layout):
+                track, = lib.probe(path).streams
+                self.assertEqual((track.index, track.codec), (0, "truehd"))
+                names, ref = self.reference(layout)
+                self.assertEqual(len(ref[0]), 353)
+                with lib.open(path, layout=layout) as audio:
+                    self.assertEqual((audio.stream, audio.programme, audio.sample_rate), (0, 3, 48000))
+                    self.assertEqual([s.name for s in audio.speakers], names)
+                    self.consume(audio, ref, size=17)
+                    self.assertEqual(audio.seek(sample=319), 319)
+                    self.consume(audio, ref, 319)
+                    self.assertEqual(audio.seek(seconds=54.75 / 48000), 54)
+                    self.consume(audio, ref, 54, 97, size=1)
+                    self.assertEqual(audio.seek(sample=353), 353)
+                    self.assertIsNone(audio.read(11))
+
+    def test_equal_width_layouts(self):
+        # The two 14-channel targets have different speaker pairs at columns 8 and 10.
+        for layout, point, column in (("7.1.6", "Tsl", 10), ("9.1.4", "Lw", 8)):
+            with self.subTest(layout=layout):
+                metadata = evolution(points(point, "Tbr", snap=True), 0)
+                self.raw.write_bytes(fourth(THREE, 0, values=(64, 96, -32), steps=(14,) * 3, extra=metadata))
+                row = [0.] * 14
+                row[column], row[-1] = 96 / 512, -32 / 512
+                with lib.open(self.raw, layout=layout) as audio:
+                    self.consume(audio, [array("f", [value]) * 40 for value in row])
+
+    def test_matroska_selection_delay_and_packed_units(self):
+        tracks = [mkv_audio(b"A_TRUEHD", channels=8, language="eng"),
+                  mkv_audio(b"A_TRUEHD", channels=8, language="jpn", default=False, codec_delay_ns=2_000_000)]
+        # CodecDelay and negative DiscardPadding overlap. Three AUs share the final packet.
+        blocks = [(1, 0, surround(), 0), (2, 0, self.units[:6], -1_000_000, "ebml", 5),
+                  (2, 5, b"".join(self.units[6:]), 0)]
+        path = self.source("tracks.mkv", matroska_tracks(tracks, blocks))
+        self.assertEqual([(s.index, s.codec, s.language) for s in lib.probe(path).streams],
+                         [(0, "truehd", "eng"), (1, "truehd", "jpn")])
+        self.assertEqual(lib.probe(path, stream=1).programmes, ())
+        _, ref = self.reference()
+        with lib.open(path, stream=1, programme=3, layout="5.1", index_path=self.index) as audio:
+            self.assertEqual((audio.stream, audio.programme), (1, 3))
+            self.consume(audio, interval(ref, 96, 353))
+        # A cached selection must not resolve ambiguity or supply another stream's presentation.
+        for choice in ({}, {"stream": 0}, {"stream": 1, "programme": 1}):
+            with self.subTest(choice=choice), self.assertRaises(ooa.Error):
+                lib.open(path, layout="5.1", index_path=self.index, **choice)
+
+    def test_laced_gap_and_binaural_drain(self):
+        u = self.units
+        path = self.source("gap.mka", matroska((0, u[:3], 1_000_000, "xiph", 3),
+                                               (3, u[3:8], -2_000_000, "fixed", 4), (7, u[8], 0)))
+        for layout in (["5.1", "binaural"] if self.binaural else ["5.1"]):
+            with self.subTest(layout=layout):
+                names, ref = self.reference(layout)
+                # The second range is entirely in the 255-frame delayed tail on headphones.
+                expected = splice(ref, [(0, 72), (216, 353)])
+                self.assertTrue(any(any(p[72:]) for p in expected))
+                with lib.open(path, layout=layout) as audio:
+                    self.assertEqual([s.name for s in audio.speakers], names)
+                    self.consume(audio, expected, size=31)
+                    audio.seek(sample=71)
+                    self.consume(audio, expected, 71, size=256)
+                    audio.seek(sample=208)
+                    self.consume(audio, expected, 208)
+
+    def test_mp4_replay_empty_edits_and_range_export(self):
+        # Each occurrence of the last 60 coded samples loses seven padding frames.
+        edits = edit_list((-1, 5), (300, 60), (-1, 5), (40, 60), (-1, 2), (300, 60), (-1, 7), version=1)
+        movie = mp4((self.units, 48000, None, 199), elst=edits)
+        fragments = initialization(movie) + b"".join(
+            fragment(i + 1, (1, i * 120, self.units[i*3:i*3+3])) for i in range(3))
+        names, ref = self.reference("7.1.4")
+        expected = splice(ref, [5, (300, 353), 5, (40, 100), 2, (300, 353), 7])
+        # A skippable box can move ftyp past the initial 2 KiB. Fragment offsets are moof-relative.
+        prefixed = box("zzzz", bytes(4096)) + fragments
+        for name, data in (("plain", movie), ("fragmented", fragments), ("prefixed", prefixed)):
+            with self.subTest(name=name):
+                path = self.source(f"{name}.mp4", data)
+                if name == "prefixed":
+                    linear = self.work / "prefixed-cli.wav"
+                    subprocess.run([cli, "render", path, "--target", "7.1.4", "-o", linear],
+                                   check=True, stdout=subprocess.DEVNULL)
+                    self.assertEqual(wav_planes(linear), expected)
+                dst = self.work / f"{name}.wav"
+                index = self.work / f"{name}.idx"
+                with lib.open(path, layout="7.1.4", index_path=index) as audio:
+                    self.consume(audio, expected, size=9)
+                    audio.seek(sample=56)
+                    self.consume(audio, expected, 56, 65)
+                    result = lib.render_file(path, dst, layout="7.1.4", index_path=index,
+                                             start_sample=56, frame_count=125)
+                    self.assertEqual((result.sample_rate, result.frame_count), (48000, 125))
+                    self.assertEqual([s.name for s in result.speakers], names)
+                    self.assertEqual(wav_planes(dst), interval(expected, 56, 181))
+                    self.consume(audio, expected, 65)
+                with lib.open(path, layout="7.1.4", index_path=index) as audio:
+                    self.assertTrue(audio.stats.index_reused)
+                    audio.seek(sample=122)
+                    self.consume(audio, expected, 122)
+                before = set(self.work.iterdir())
+                with self.assertRaises(ooa.Error):
+                    lib.render_file(path, self.work / "short.wav", layout="7.1.4", start_sample=180, frame_count=6)
+                self.assertEqual(set(self.work.iterdir()), before)
+
+    def test_failed_and_cancelled_seeks_preserve_pcm(self):
+        _, ref = self.reference()
+        with lib.open(self.raw, layout="5.1") as audio:
+            self.consume(audio, ref, 0, 97)
+            with self.assertRaises(ooa.Error):
+                audio.seek(sample=354)
+            self.consume(audio, ref, 97, 103)
+            with self.assertRaises(ooa.Error) as cancelled:
+                audio.seek(sample=352, cancel=lambda: True)
+            self.assertEqual(cancelled.exception.status, -1000)
+            self.consume(audio, ref, 103)
+
+    def test_failed_preroll_and_sticky_render_error(self):
+        # A valid final FBA restart carries an object update without a sample offset.
+        bad = timeline(last_extra=evolution(points("L"), None))
+        source = self.source("untimed.mlp", SMPTE_TIMESTAMP + bad)
+        offset = sum(map(len, self.units[:-1]))
+        _, ref = self.reference()
+        with lib.open(source, layout="5.1") as audio:
+            self.consume(audio, ref, 0, 97)
+            with self.assertRaises(ooa.Error) as seek:
+                audio.seek(sample=352)
+            self.assertEqual(seek.exception.status_name, "binding_unresolved")
+            self.assertEqual(seek.exception.diagnostic["byte"], offset)
+            self.consume(audio, ref, 97, 320)
+            for _ in range(2):
+                with self.assertRaises(ooa.Error) as read:
+                    audio.read(80)
+                self.assertEqual(read.exception.status_name, "binding_unresolved")
+                self.assertEqual(read.exception.diagnostic["byte"], offset)
+            audio.seek(sample=79)
+            self.consume(audio, ref, 79, 101)
+
+    def test_update_after_short_final_au_prevents_publication(self):
+        # The pending update starts on the first discarded frame. Only renderer finish can detect it.
+        self.raw.write_bytes(timeline(last_extra=evolution(points("L"), 33)))
+        before = set(self.work.iterdir())
+        with self.assertRaises(ooa.Error) as failure:
+            lib.render_file(self.raw, self.work / "late.wav", layout="5.1")
+        self.assertEqual(failure.exception.status_name, "corrupt")
+        self.assertEqual(failure.exception.diagnostic["byte"], sum(map(len, self.units[:-1])))
+        self.assertEqual(set(self.work.iterdir()), before)
+
+    def test_edits_cannot_hide_an_error_at_final_drain(self):
+        units = access_units(timeline(last_extra=evolution(points("L"), 33)))
+        for edits, length in (([(-1, 4), (15, 6)], 10), ([(80, 2), (-1, 3), (81, 2)], 7)):
+            path = self.source("hidden.mp4", mp4((units, 48000, None, 0),
+                                                   elst=edit_list(*edits, version=1)))
+            for count in (length, None):
+                with self.subTest(edits=edits, count=count):
+                    dst = self.work / "hidden.wav"
+                    with self.assertRaises(ooa.Error) as failure:
+                        lib.render_file(path, dst, layout="5.1", frame_count=count, index_path=self.index)
+                    self.assertEqual(failure.exception.status_name, "corrupt")
+                    self.assertFalse(dst.exists())
+                    self.assertFalse(self.index.exists())
+
+    def test_file_index_and_decoder_checkpoints(self):
+        data = stream(72000)
+        self.raw.write_bytes(data)
+        _, ref = self.reference()
+        first = WRAP + 65536 - 11
+        with lib.open(self.raw, layout="5.1", index_path=self.index) as audio:
+            self.assertFalse(audio.stats.index_reused)
+            self.assertEqual(audio.stats.scan_bytes, len(data))
+            before = audio.stats
+            audio.seek(sample=first)
+            self.consume(audio, ref, first, first + 537)
+            cold = audio.stats
+            self.assertGreater(cold.checkpoints, 1)
+            audio.seek(sample=0)
+            self.consume(audio, ref, 0, 17)
+            previous = audio.stats
+            audio.seek(sample=first)
+            self.consume(audio, ref, first, first + 537)
+            warm = audio.stats
+            self.assertLess(warm.preroll_frames - previous.preroll_frames, cold.preroll_frames - before.preroll_frames)
+            self.assertLess(warm.read_bytes - previous.read_bytes, cold.read_bytes - before.read_bytes)
+
+        with lib.open(self.raw, layout="5.1", index_path=self.index) as audio:
+            self.assertTrue(audio.stats.index_reused)
+            self.assertEqual(audio.stats.scan_bytes, 0)
+            self.consume(audio, ref, 0, 97)
+            calls = 0
+
+            def interrupt():
+                nonlocal calls
+                calls += 1
+                return calls >= 3
+
+            with self.assertRaises(ooa.Error) as cancelled:
+                audio.seek(sample=first, cancel=interrupt)
+            self.assertEqual(cancelled.exception.status, -1000)
+            self.consume(audio, ref, 97, 153)
+            audio.seek(sample=first)
+            self.consume(audio, ref, first, first + 537)
+
+    def test_index_rebuild_and_file_ownership(self):
+        def movie(start):
+            return mp4((self.units, 48000, start, 110))
+
+        path = self.source("edited.mp4", movie(60))
+        _, ref = self.reference()
+
+        def check(start, reused):
+            with lib.open(path, layout="5.1", index_path=self.index) as audio:
+                self.assertEqual(audio.stats.index_reused, reused)
+                self.assertEqual(audio.stats.scan_bytes, 0 if reused else len(self.data))
+                self.consume(audio, interval(ref, start, start + 110))
+
+        check(60, False)
+        damaged = bytearray(self.index.read_bytes())
+        damaged[-1] ^= 1
+        self.index.write_bytes(damaged)
+        check(60, False)
+        check(60, True)
+
+        # Same byte count and mtime, different file identity and audible edit.
+        stamp = path.stat()
+        other = self.source("replacement.mp4", movie(181))
+        self.assertEqual(other.stat().st_size, stamp.st_size)
+        os.utime(other, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        other.replace(path)
+        check(181, False)
+        check(181, True)
+        # Synchronizers can also replace the contents in place and restore the mtime.
+        path.write_bytes(movie(60))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        check(60, False)
+        check(60, True)
+        unrelated = self.source("existing.wav", b"unrelated user data")
+        with self.assertRaises(ooa.Error):
+            lib.open(path, layout="5.1", index_path=unrelated)
+        self.assertEqual(unrelated.read_bytes(), b"unrelated user data")
+        dst = self.work / "output.wav"
+        with self.assertRaises(ooa.Error):
+            lib.render_file(path, dst, layout="5.1", index_path=dst)
+        self.assertFalse(dst.exists())
+        if unrelated.with_suffix(".WAV").exists():
+            with self.assertRaises(ooa.Error):
+                lib.render_file(path, dst, layout="5.1", index_path=dst.with_suffix(".WAV"))
+            self.assertFalse(dst.exists())
+
+
+if __name__ == "__main__":
+    binary, package, cli = sys.argv[1:4]
+    preload_sanitizer(binary)
+    sys.path.insert(0, package)
+    import ooa
+
+    lib = ooa.Library(binary)
+    unittest.main(argv=[__file__, *sys.argv[4:]])

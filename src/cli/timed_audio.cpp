@@ -637,16 +637,27 @@ bool probe_container(std::istream& input, const char* rewind_error) {
         input.clear(state);
         return false;
     }
-    std::array<std::uint8_t, 2048 + AVPROBE_PADDING_SIZE> bytes{};
-    input.read(reinterpret_cast<char*>(bytes.data()), 2048);
-    const int size = static_cast<int>(input.gcount());
+    // Match FFmpeg's incremental probing for MP4 files whose first
+    // recognizable box follows an extension box. Rewind even on failure.
+    std::vector<std::uint8_t> bytes;
+    int size = 0;
+    bool recognized = false;
+    for (int limit = 2048; limit <= (1 << 20); limit *= 2) {
+        bytes.resize(limit + AVPROBE_PADDING_SIZE);
+        input.read(reinterpret_cast<char*>(bytes.data() + size), limit - size);
+        size += static_cast<int>(input.gcount());
+        AVProbeData probe{"", bytes.data(), size, nullptr};
+        int score{};
+        if (const auto* format = av_probe_input_format3(&probe, 1, &score)) {
+            const std::string_view name(format->name);
+            recognized = name == "matroska,webm" || name.starts_with("mov,");
+            if (recognized || score > AVPROBE_SCORE_RETRY) break;
+        }
+        if (size < limit) break;
+    }
     input.clear();
     if (!input.seekg(start)) throw std::runtime_error(rewind_error);
-    AVProbeData probe{"", bytes.data(), size, nullptr};
-    const auto* format = av_probe_input_format(&probe, 1);
-    if (!format) return false;
-    const std::string_view name(format->name);
-    return name == "matroska,webm" || name.starts_with("mov,");
+    return recognized;
 }
 } // namespace
 
@@ -692,7 +703,7 @@ struct cli::TimedAudioInput::State {
         open_timeline(path, false);
     }
 
-    State(const char* path, std::optional<unsigned> stream_index, std::optional<unsigned> selection)
+    State(const std::filesystem::path& path, std::optional<unsigned> stream_index, std::optional<unsigned> selection)
         : input(path, stream_index, {"TrueHD", truehd, truehd_samples, true}),
           audio_clock{{1, input.stream().codecpar->sample_rate},
                       truehd_rate(input.stream().codecpar->sample_rate).frames_per_au, "TrueHD"} {
@@ -868,7 +879,7 @@ struct cli::TimedAudioInput::State {
     }
 };
 
-TruehdContainer::TruehdContainer(const char* path, std::optional<unsigned> stream_index,
+TruehdContainer::TruehdContainer(const std::filesystem::path& path, std::optional<unsigned> stream_index,
                                  std::optional<unsigned> segment)
     : TimedAudioInput(std::make_unique<State>(path, stream_index, segment)) {}
 

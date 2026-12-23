@@ -2,7 +2,7 @@
 
 库版本 0.2.0，开发函数表 ABI 1.100。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
-本地 E-AC-3/JOC 裸流和 MKV 可用[文件接口](FILE_IO.md)选轨、分块读取 PCM、定位及导出 WAV。独立组件 `libooa_io` 通过 `ooa_io_get_api` 提供 ABI 1.0。
+[文件接口](FILE_IO.md)支持 E-AC-3/JOC 与 TrueHD 裸流和 MKV，TrueHD 另支持普通及分片 MP4。独立组件 `libooa_io` 的 ABI 1.1 提供音轨选择、PCM 读取、精确定位、TrueHD 索引复用和 WAV 导出。
 
 ## 构建和安装
 

@@ -3,22 +3,35 @@
 
 #include "error.hpp"
 #include "../cli/programmes.hpp"
+#include "../cli/truehd_raw.hpp"
 #include <algorithm>
+#include <fstream>
 #include <string_view>
 
 namespace ooa::io {
 
 inline cli::InputContext open_directory(const std::filesystem::path &path) {
-    auto input = cli::open_input(path);
+    if (!std::filesystem::is_regular_file(path))
+        fail(OOA_INVALID_ARGUMENT, "open_input", "expected a local regular file");
+    std::ifstream raw(path, std::ios::binary);
+    if (cli::TruehdRawInput::recognizes(raw)) return {};
+    auto input = cli::open_input(path, true);
     const std::string_view format(input->iformat->name);
-    if (format != "eac3" && format != "matroska,webm")
-        fail(OOA_UNSUPPORTED, "open_input", "expected raw E-AC-3 or Matroska");
+    if (format != "eac3" && format != "matroska,webm" && !cli::is_mov(*input))
+        fail(OOA_UNSUPPORTED, "open_input", "expected E-AC-3, TrueHD, Matroska or MP4");
     return input;
 }
 
-inline cli::InputFile select_audio(cli::InputContext input, uint32_t stream) {
-    const auto usable = [](const AVCodecParameters &codec) {
-        return codec.codec_type == AVMEDIA_TYPE_AUDIO && codec.codec_id == AV_CODEC_ID_EAC3 &&
+inline uint32_t select_audio(const cli::InputContext& input, uint32_t stream) {
+    if (!input) {
+        if (stream != OOA_IO_AUTO_STREAM && stream != 0)
+            fail(OOA_NOT_FOUND, "select_stream", "raw TrueHD has only stream 0");
+        return 0;
+    }
+    const bool allow_eac3 = !cli::is_mov(*input);
+    const auto usable = [allow_eac3](const AVCodecParameters &codec) {
+        return codec.codec_type == AVMEDIA_TYPE_AUDIO &&
+               (codec.codec_id == AV_CODEC_ID_TRUEHD || (allow_eac3 && codec.codec_id == AV_CODEC_ID_EAC3)) &&
                !av_packet_side_data_get(codec.coded_side_data, codec.nb_coded_side_data,
                                         AV_PKT_DATA_ENCRYPTION_INIT_INFO);
     };
@@ -33,9 +46,9 @@ inline cli::InputFile select_audio(cli::InputContext input, uint32_t stream) {
             stream = i;
         }
         if (stream == OOA_IO_AUTO_STREAM)
-            fail(OOA_UNSUPPORTED, "select_stream", "no unencrypted E-AC-3 audio stream");
+            fail(OOA_UNSUPPORTED, "select_stream", "no supported unencrypted audio stream");
         if (!candidates.empty())
-            fail(OOA_INVALID_ARGUMENT, "select_stream", "select one E-AC-3 stream from " + candidates);
+            fail(OOA_INVALID_ARGUMENT, "select_stream", "select one audio stream from " + candidates);
     } else {
         if (stream >= input->nb_streams)
             fail(OOA_NOT_FOUND, "select_stream", "stream " + std::to_string(stream) + " is absent");
@@ -44,18 +57,27 @@ inline cli::InputFile select_audio(cli::InputContext input, uint32_t stream) {
             fail(OOA_INVALID_ARGUMENT, "select_stream", "stream " + std::to_string(stream) + " is not audio");
         if (!usable(codec))
             fail(OOA_UNSUPPORTED, "select_stream", "stream " + std::to_string(stream) +
-                                                   " requires unencrypted E-AC-3 audio");
+                                                   " has an unsupported codec, encryption or container");
     }
-    return cli::InputFile(std::move(input), stream, {"E-AC-3", cli::supported_audio, nullptr});
+    return stream;
 }
 
-inline cli::InputFile open_audio(const std::filesystem::path &path, uint32_t stream) {
-    return select_audio(open_directory(path), stream);
+inline bool is_truehd(const cli::InputContext& input, uint32_t stream) {
+    return !input || input->streams[stream]->codecpar->codec_id == AV_CODEC_ID_TRUEHD;
+}
+
+inline cli::InputFile eac3_audio(cli::InputContext input, uint32_t stream) {
+    return cli::InputFile(std::move(input), stream, {"E-AC-3", cli::supported_audio, nullptr});
 }
 
 inline void probe(const std::filesystem::path &path, const ooa_io_probe_config &config) {
     auto input = open_directory(path);
-    if (config.on_stream) {
+    if (config.on_stream && !input) {
+        const ooa_io_stream row{sizeof(ooa_io_stream), 0, 0, 0, 1, "truehd", nullptr, nullptr};
+        const auto status = config.on_stream(config.user, &row);
+        if (status != OOA_OK) fail(status, "on_stream", "stream callback aborted probe");
+    }
+    if (config.on_stream && input) {
         for (unsigned i = 0; i < input->nb_streams; ++i) {
             const auto &stream = *input->streams[i];
             const auto &codec = *stream.codecpar;
@@ -72,7 +94,13 @@ inline void probe(const std::filesystem::path &path, const ooa_io_probe_config &
     }
     if (!config.on_programme) return;
 
-    auto audio = select_audio(std::move(input), config.stream);
+    const auto stream = select_audio(input, config.stream);
+    if (is_truehd(input, stream)) {
+        if (config.programme_known)
+            fail(OOA_UNSUPPORTED, "select_programme", "TrueHD has presentations, not E-AC-3 programmes");
+        return;
+    }
+    auto audio = eac3_audio(std::move(input), stream);
     const auto info = cli::first_programmes(false, [&](AVPacket *packet) { return audio.read_demuxed(packet); },
                                             [](ooa_status code, const char *error, std::optional<uint64_t> offset) {
                                                 fail(code, "first_access_unit", error, offset);
