@@ -41,7 +41,7 @@ if(OOA_BUILD_FUZZERS)
     target_compile_options(ooa_fuzz_iamf PRIVATE -fsanitize=fuzzer-no-link)
 endif()
 
-set(ooa_fuzz_targets access_unit emdf oamd joc iamf_obu iamf_mp4)
+set(ooa_fuzz_targets access_unit emdf oamd joc iamf_obu iamf_mp4 truehd_segments)
 if(TARGET ooa_adm_reader)
     list(APPEND ooa_fuzz_targets adm_bw64 adm_axml)
 endif()

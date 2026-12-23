@@ -212,6 +212,93 @@ void iamf_seeds(const fs::path& out) {
         save(out / "iamf_mp4", "seed-" + std::to_string(n++), prefixed(0, iamf_mp4_fixture::write(presentations(), option)));
 }
 
+// ISO BMFF boxes for the TrueHD segment feed. The AUs are placeholders with a
+// valid length field. Every fourth starts with a 48 kHz major sync.
+Bytes be(std::uint64_t value, unsigned bytes) {
+    Bytes out;
+    for (unsigned i = bytes; i != 0; --i)
+        out.push_back(static_cast<std::uint8_t>(value >> (8 * (i - 1))));
+    return out;
+}
+
+Bytes operator+(Bytes left, const Bytes& right) {
+    left.insert(left.end(), right.begin(), right.end());
+    return left;
+}
+
+Bytes box(const char (&type)[5], std::initializer_list<Bytes> parts) {
+    Bytes body;
+    for (const auto& part : parts)
+        body.insert(body.end(), part.begin(), part.end());
+    Bytes out = be(8 + body.size(), 4);
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+Bytes truehd_init() {
+    const Bytes zero4 = be(0, 4);
+    const auto mlpa = box("mlpa", {Bytes(6), be(1, 2), Bytes(8), be(2, 2), be(16, 2), zero4, be(48000, 4),
+                                   box("dmlp", {zero4, be(0, 2), zero4})});
+    const auto table = box("stbl", {box("stsd", {zero4, be(1, 4), mlpa}), box("stts", {zero4, zero4}),
+                                    box("stsc", {zero4, zero4}), box("stsz", {zero4, zero4, zero4}),
+                                    box("stco", {zero4, zero4})});
+    const auto info = box("minf", {box("smhd", {zero4, zero4}),
+                                   box("dinf", {box("dref", {zero4, be(1, 4), box("url ", {be(1, 4)})})}), table});
+    const auto media = box("mdia", {box("mdhd", {zero4, Bytes(8), be(48000, 4), zero4, zero4}),
+                                    box("hdlr", {zero4, zero4, {'s', 'o', 'u', 'n'}, Bytes(13)}), info});
+    const auto track = box("trak", {box("tkhd", {be(3, 4), Bytes(8), be(1, 4), Bytes(68)}), media});
+    return box("ftyp", {{'i', 's', 'o', '6'}, zero4}) +
+           box("moov", {box("mvhd", {zero4, Bytes(8), be(48000, 4), Bytes(84)}),
+                        box("mvex", {box("trex", {zero4, be(1, 4), be(1, 4), be(40, 4), zero4, zero4})}), track});
+}
+
+Bytes truehd_segment(std::uint32_t sequence, std::uint64_t first_au, unsigned count) {
+    Bytes media, sizes;
+    for (unsigned i = 0; i < count; ++i) {
+        const bool major = (first_au + i) % 4 == 0;
+        Bytes au(major ? 16 : 8);
+        au[1] = static_cast<std::uint8_t>(au.size() / 2);
+        if (major) {
+            const Bytes sync = be(0xf8726fba, 4);
+            std::copy(sync.begin(), sync.end(), au.begin() + 4);
+        }
+        media.insert(media.end(), au.begin(), au.end());
+        const auto size = be(au.size(), 4);
+        sizes.insert(sizes.end(), size.begin(), size.end());
+    }
+    const auto moof = [&](std::uint32_t offset) {
+        return box("moof", {box("mfhd", {be(0, 4), be(sequence, 4)}),
+                            box("traf", {box("tfhd", {be(0x020008, 4), be(1, 4), be(40, 4)}),
+                                         box("tfdt", {be(1u << 24, 4), be(40 * first_au, 8)}),
+                                         box("trun", {be(0x201, 4), be(count, 4), be(offset, 4), sizes})})});
+    };
+    const auto size = static_cast<std::uint32_t>(moof(0).size() + 8);
+    return box("styp", {{'m', 's', 'd', 'h'}, be(0, 4)}) + moof(size) + box("mdat", {media});
+}
+
+void truehd_segment_seeds(const fs::path& out) {
+    // Deliver segments 1, 0 and 2 to their tickets, a duplicate, then drain.
+    const std::vector<std::pair<std::uint8_t, Bytes>> calls{
+        {0x08, truehd_segment(2, 8, 8)}, {0x00, truehd_segment(1, 0, 8)}, {0x04 | 0x08, truehd_segment(1, 0, 8)},
+        {0x07, {}}, {0x00, truehd_segment(3, 16, 4)}, {0x0e, {}}, {0x02, {}}, {0x00, truehd_segment(1, 0, 4)},
+        {0x07, {}}};
+    Bytes input;
+    const auto init = truehd_init();
+    input.push_back(static_cast<std::uint8_t>(init.size()));
+    input.push_back(static_cast<std::uint8_t>(init.size() >> 8));
+    input.insert(input.end(), init.begin(), init.end());
+    for (const auto& [op, body] : calls) {
+        Bytes data{op};
+        data.insert(data.end(), body.begin(), body.end());
+        input.push_back(static_cast<std::uint8_t>(data.size()));
+        input.push_back(static_cast<std::uint8_t>(data.size() >> 8));
+        input.insert(input.end(), data.begin(), data.end());
+    }
+    save(out / "truehd_segments", "seed-0", input);
+    save(out / "truehd_segments", "seed-init", Bytes(input.begin(), input.begin() + 2 + init.size()));
+}
+
 // The chunk payloads of a RIFF, RF64 or BW64 file, by four-character code.
 std::vector<std::pair<std::string, Bytes>> chunks(const Bytes& file) {
     auto le = [&](std::size_t at, unsigned bytes) {
@@ -277,6 +364,7 @@ int main(int argc, char** argv) try {
     access_unit_seeds(out, argv[2]);
     emdf_oamd_joc_seeds(out);
     iamf_seeds(out);
+    truehd_segment_seeds(out);
     if (argc == 4)
         adm_seeds(out, argv[3]);
     return 0;

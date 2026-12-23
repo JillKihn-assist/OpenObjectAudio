@@ -9,7 +9,7 @@ name: Parser fuzzing
   workflow_dispatch:
     inputs:
       seconds:
-        description: Fuzzing time per target, in seconds (60 to 900)
+        description: Fuzzing time per target, in seconds (60 to 800)
         required: true
         default: '300'
 
@@ -34,9 +34,9 @@ jobs:
 
       - name: Check the requested time
         run: |
-          # Eight serial targets share 120 minutes. Reserve 60 for the build and corpus processing.
-          if ! [[ "$SECONDS_PER_TARGET" =~ ^[1-9][0-9]{1,2}$ ]] || (( SECONDS_PER_TARGET < 60 || SECONDS_PER_TARGET > 900 )); then
-            echo "seconds must be a whole number from 60 to 900" >&2
+          # Nine serial targets share 120 minutes. Reserve 60 for the build and corpus processing.
+          if ! [[ "$SECONDS_PER_TARGET" =~ ^[1-9][0-9]{1,2}$ ]] || (( SECONDS_PER_TARGET < 60 || SECONDS_PER_TARGET > 800 )); then
+            echo "seconds must be a whole number from 60 to 800" >&2
             exit 1
           fi
 

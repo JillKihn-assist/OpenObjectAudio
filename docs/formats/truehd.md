@@ -129,6 +129,34 @@ python3 -B tests/truehd_seek.py build/ooa_truehd_seek build/ooa_truehd_render --
 | 64 | 41 | 601,349 | 12,363,688 |
 | 128 | 82 | 337,349 | 7,135,040 |
 
+## 宿主分段供给
+
+文件工具只读完整本地文件。边下载边播放的宿主可以使用构建树内的 C++20 接口 [`ooa::TruehdSegmentFeed`](../../include/ooa/truehd_segments.hpp)，它属于核心库，不依赖 FFmpeg。宿主负责解析播放清单、联网取数和切换码率，把初始化段和各媒体段分别交给读取器。读取器决定下一段取哪段，核对每段内容，再按播放顺序交出完整 AU，供 `TruehdDecoder` 使用。该接口尚未进入 C ABI 和 SDK 安装包。
+
+1. `initialize` 读取初始化段，要求含 `ftyp` 和带 `mvex` 的 `moov`。读取器选取唯一的 `mlpa` 轨，也可由宿主按轨道 ID 指定。采样率按 `mlpa` 的 32 位整数解释，并与 `dmlp` 的 format_info 核对。初始化段不能含样本。编辑列表只接受零起点、零时长、1× 的占位项，其他编辑返回 unsupported，由宿主在时间轴上处理。
+2. `schedule` 按播放顺序登记段号。段号由宿主定义，在尚未交完的段中不能重复。
+3. `next_request` 在窗口内给出最早待取的段，并附一张票据，窗口默认 4 段。宿主按票据回报 `deliver`、`fail` 或 `cancel`，顺序不限。
+4. `next_unit` 依次返回 AU，附带段号、段内偏移、从 `tfdt` 累计的解码时间、时长、连续区编号以及是否需要先重启解码器。返回的视图在下一次调用前有效。
+
+| 情形 | 处理 |
+| --- | --- |
+| 乱序返回 | 后面的段先到时，读取器在窗口内暂存，等前面的段到齐再按顺序交出。窗口同时限制在途和暂存的段数。 |
+| 取数失败与重试 | `fail` 计一次尝试并重新请求该段。`deliver` 的内容不合格同样计一次。尝试用尽（默认 3 次）后报告 fetch_failed，停止请求和交付。 |
+| 取消 | `cancel` 放弃本次取数，不计尝试，该段稍后重新请求。被取消或已被替换的票据随后送到的数据按 stale 丢弃。`drop_from` 删除指定段及其后所有段，供跳转使用，同时清除这些段引起的错误。 |
+| 重复片 | 同一段再次送到且字节相同时返回 duplicate 并忽略。字节不同时返回 invalid_data，保留先到的一份。`mfhd` 序号、`tfdt` 和字节都与当前连续区内已交出片段相同的片段会被跳过并计数。序号不递增而内容不同时报错。 |
+| 时间轴断点 | 未声明断点时，`tfdt` 必须接续上一片的结束时间。向后跳报告 gap，向前退报告 overlap，并给出段号和片段偏移。`schedule(n, true)` 声明断点，从该段开始新的连续区，`tfdt` 和 `mfhd` 可以重新起算，首个 AU 必须是 major sync。 |
+
+媒体段可带 `styp`、单级 `sidx`、`emsg`、`prft`、`free`、`skip` 和 `ssix`，其余为成对的 `moof/mdat`。`sidx` 的每个引用须覆盖整片，读取器核对引用大小、时长与 `tfdt`。片内轨号须在 `trex` 中声明。选中轨每片只有一个 `traf`，且必须带 `tfdt`。数据偏移相对 `moof` 或前一个 `traf` 的数据末尾，显式 `base_data_offset` 依赖整文件位置，返回 unsupported。每个样本须为一个完整 AU。时长按编码采样钟累计，小数余量跨片和跨段保留，累计误差须小于一个刻度。
+
+段内结构错误在 `deliver` 时报告。时间轴和时钟错误在读到该段时报告并保持，直到 `drop_from` 删除该段。[脚本工具](../../tools/truehd_segments.cpp)逐行重放宿主调用并输出 JSON，便于复现取数顺序：
+
+```sh
+cmake --build build --target ooa_truehd_segments --config Release
+build/ooa_truehd_segments host.script out/
+```
+
+[分段供给测试](../../tests/truehd_segments.py)用自写的 186 个 AU 构造 6 个媒体段，覆盖 48 kHz、90 kHz 和 10 kHz 媒体时钟、段内多片与多 run、乱序返回与窗口、失败重试、取消后迟到、内容不合格、尝试用尽后删除重排、重复段与重复片、未声明的 gap 和 overlap、两种声明断点以及断点处缺少 major sync。输出 AU 与原裸流逐字节一致，各连续区单独解码后与对应裸流切片的 PCM 相同。加 `--ffmpeg` 时，再用 FFmpeg 的 DASH 封装器生成初始化段和媒体段，按请求的倒序送入，结果与裸流一致。[fuzz 目标](../../tests/fuzz/README.md) `truehd_segments` 以任意顺序调用这些入口，核对交出的 AU 长度、连续区编号和解码时间。测试数据均为自写码流和本地生成的分段，尚未用 CDN 或直播服务的真实分段验证。
+
 ## 第四呈现渲染
 
 按[构建说明](../../README.md)准备 libear 和可选的 [ISF 矩阵](isf.md)。扬声器渲染独立于 FFmpeg、KISS FFT 和 JOC。裸流输入从字节 0 的 48 kHz FBA major sync 开始。示例导出整段 7.1.4 和从第 2 秒起的一秒 5.1。
