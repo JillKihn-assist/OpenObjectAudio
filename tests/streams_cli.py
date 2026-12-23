@@ -14,7 +14,7 @@ from dts_cli import static_metadata
 from dts_express import wrap, content, subwoofer, tonal
 from dts_hd_mp4_cli import hd as core_track
 from fixtures.dts_embedded import embedded, packet, split, split_core
-from fixtures.dts_lbr_residual import chunk
+from fixtures.dts_lbr_residual import chunk, le
 
 HERE = Path(__file__).parent
 
@@ -567,6 +567,28 @@ class StreamFiles(unittest.TestCase):
         self.assertTrue(stereo['stereo_downmix'] and stereo['multichannel_downmix'])
         self.assertEqual(bad['chunk_error'], 'invalid_dts_lbr_checksum')
         self.assertNotIn('ecs_bytes', bad)
+        # Table 9-38 coefficient branch: 5.1 leaves one scale, which the
+        # printed syntax takes as the LFE scale. Values are only reported.
+        self.assertEqual(mixing['ecs_downmix'], {
+            'contributor_a': 0, 'contributor_b': 0, 'contribution_db': [-200] * 4,
+            'scaling': 'shared', 'scaling_db': [-200], 'lfe_scaling_db': -200})
+        self.assertNotIn('ecs_downmix', stereo)
+
+        # Coefficients change per frame. Continuations keep the flags of
+        # the last initialization header. B=6 is the first absent index.
+        def coded(a, b, contributions, scales):
+            bits = le(a, 4) + le(b, 4) + ''.join(le(c, 6) for c in contributions)
+            bits += (le(1, 1) + ''.join(le(v, 5) for v in scales)) if len(scales) > 1 else le(0, 1) + le(scales[0], 5)
+            return chunk(11, bits.ljust(-(-len(bits) // 8) * 8, '0'))
+        first = wrap(coded(3, 5, (1, 7, 13, 41), (8,)) + content(), flags=0x54)
+        second = wrap(coded(4, 6, (42, 61, 0, 2), (31,)) + content(), flags=0x54, init=0, static=False)
+        wrong = wrap(coded(0, 0, (62, 0, 0, 0), (0,)) + content(), flags=0x54, init=0, static=False)
+        rows = [row['assets'][0]['lbr']['ecs_downmix'] for row in self.invoke('dts', first + second + wrong)]
+        self.assertEqual(rows[0], {'contributor_a': 3, 'contributor_b': 5, 'contribution_db': [0, -3, -6, -20],
+                                   'scaling': 'shared', 'scaling_db': [-3.5], 'lfe_scaling_db': -3.5})
+        self.assertEqual((rows[1]['contributor_b'], rows[1]['contribution_db'], rows[1]['scaling_db']),
+                         (None, [-21, -40, -200, -0.5], [-15]))
+        self.assertEqual(rows[2], {'error': 'invalid_dts_lbr_downmix_contribution'})
 
     def test_native_xll_bed(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)

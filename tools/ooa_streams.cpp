@@ -354,11 +354,44 @@ void print_hd_objects(const DtsXllFrame& xll, Bytes exss) {
     std::cout << "]}";
 }
 
-void print_lbr(Bytes data, std::size_t header, const DtsHdFrame& hd) {
+// TS 102 114 Table 9-38. Report the coded coefficients as decibels in
+// coded order. The decoder does not apply them (docs/formats/dts.md).
+void print_lbr_downmix(Bytes ecs, const dts::lbr::Initialization& init) {
+    const unsigned groups = init.groups;
+    const bool lfe = groups & 8;
+    // ExSS speaker groups (Table 7-10): pairs count twice. LFE2 has no
+    // LBR syntax and keeps the counts undefined.
+    const auto channels = unsigned(std::popcount(groups) + std::popcount(groups & 0xae66u)) - lfe;
+    std::cout << R"(,"ecs_downmix":)";
+    try {
+        if (groups & 0x1000) throw std::string_view("unsupported_dts_lbr_downmix_channels");
+        const auto mix = dts::lbr::read_downmix_coefficients(ecs, channels, lfe, true);
+        const auto list = [](const std::vector<unsigned>& values) {
+            std::cout << '[';
+            for (std::size_t i = 0; i < values.size(); ++i)
+                std::cout << (i ? "," : "") << dts::lbr::downmix_gain_db(values[i]);
+            std::cout << ']';
+        };
+        std::cout << R"({"contributor_a":)" << mix.contributor_a << R"(,"contributor_b":)";
+        if (mix.has_contributor_b) std::cout << mix.contributor_b;
+        else std::cout << "null";
+        std::cout << R"(,"contribution_db":)";
+        list(mix.contribution);
+        std::cout << R"(,"scaling":")" << (mix.per_channel ? "per_channel" : "shared") << R"(","scaling_db":)";
+        list(mix.scaling);
+        if (lfe) std::cout << R"(,"lfe_scaling_db":)" << dts::lbr::downmix_gain_db(mix.scaling.back());
+        std::cout << '}';
+    } catch (std::string_view reason) {
+        std::cout << R"({"error":")" << reason << R"("})";
+    }
+}
+
+void print_lbr(Bytes data, std::size_t header, const DtsHdFrame& hd, dts::lbr::Initialization& last) {
     const auto kind = header == 16 ? "init" : header ? "sync" : "continuation";
     std::cout << R"(,"lbr":{"header":")" << kind << '"';
     if (header == 16) {
         const auto init = dts::lbr::read_initialization(data.first<16>());
+        last = init;
         constexpr const char* ratios[]{"reserved", "2/3", "1/2", "1/3", "1/4", "1", "1/8", "reserved"};
         std::cout << R"(,"major":)" << (init.version >> 8) << R"(,"minor":)" << (init.version & 255)
                   << R"(,"speaker_mask":)" << init.groups
@@ -384,6 +417,9 @@ void print_lbr(Bytes data, std::size_t header, const DtsHdFrame& hd) {
     try {
         const auto chunks = dts::lbr::frame_chunks(data.subspan(header));
         std::cout << R"(,"ecs_bytes":)" << chunks[11].size();
+        // The replacement branch belongs to the stereo flag alone. With
+        // both flags Table 9-38 does not say which branch is coded.
+        if ((last.flags & 0x60) == 0x40 && !chunks[11].empty()) print_lbr_downmix(chunks[11], last);
     } catch (std::string_view reason) {
         std::cout << R"(,"chunk_error":")" << reason << '"';
     }
@@ -462,8 +498,11 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
                 continue;
             }
             if (component.kind == DtsHdComponentKind::lbr) {
+                // Continuation frames inherit the flags of the asset's last
+                // initialization header in this read.
+                static std::array<dts::lbr::Initialization, 8> initializations;
                 print_lbr(packet.subspan(au.exss_offset + component.byte_offset, component.byte_count),
-                          component.header_bytes, hd);
+                          component.header_bytes, hd, initializations[i]);
             }
             if (component.kind != DtsHdComponentKind::xll) continue;
             std::cout << R"(,"xll_stream_id":)" << asset.xll_stream_id

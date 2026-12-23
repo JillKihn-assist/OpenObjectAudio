@@ -226,7 +226,7 @@ ooa tracks film.mkv
 ooa render film.mkv --stream 1 --dts-native-express-stereo --presentation 0 --target 2.0 --output stereo.wav
 ```
 
-`ooa streams` 报告 `backend_profile=native_express_stereo`。完整 CLI 的 `tracks` 在试解成功的轨道或节目上列出 `dts_embedded_stereo_option`。多节目按索引选择，每个节目限一个独立资产。普通双声道流用 `dts-express`，显式请求缺失的内嵌混音会返回 `unsupported_dts_lbr_missing_stereo_downmix`。多声道下混系数模式仍待验证。
+`ooa streams` 报告 `backend_profile=native_express_stereo`。完整 CLI 的 `tracks` 在试解成功的轨道或节目上列出 `dts_embedded_stereo_option`。多节目按索引选择，每个节目限一个独立资产。普通双声道流用 `dts-express`，显式请求缺失的内嵌混音会返回 `unsupported_dts_lbr_missing_stereo_downmix`。[多声道下混系数](#express-多声道下混系数)只报告编码值。
 
 [合成码流](../../tests/dts_express.py)给混音和原声道床分配不同频率，再与独立编码的立体声逐样本比较。八帧混音音调与 FFmpeg 9.1 独立进程的左右声道对照得到 42.82 至 43.36 dB 信噪比。[容器测试](../../tests/dts_express_container.py)覆盖 MKV 内的资产换序、普通及分片 MP4 的编辑与跳转。商业发行流待验证。
 
@@ -279,7 +279,7 @@ ooa render film.mkv --stream 1 --dts-native-express --presentation 1 --target 2.
 - Matroska 轨道采样率须匹配其中一项资产。[Matroska 时间处理](../HOST_API.md#matroska-时间处理)按所选节目的采样率换算 `DiscardPadding`，每个 Block 应用一次。轨道级 `CodecDelay` 从原始纳秒值直接换算到所选节目的 PCM 时钟。例如 48 kHz 轨中的 96 kHz 节目，31,250 ns 对应 3 个样本。
 - 普通和分片 MP4 的多资产轨按 [TS 102 114 附录 E](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=283) 使用 `dtsh`，`ddts` 设置 `MultiAssetFlag`。读取器按首项资产核对采样率，按所选节目的帧时长核对持续时间，再将编辑区间换算到所选时钟。
 
-每项资产的 `lbr.header` 标识初始化、仅同步或延续帧。`init` 带有版本、采样率、扬声器掩码、带宽、原始及缩减后码率、立体声与多声道下混标志。`samples` 是按 LBR 初始化参数推算的每声道样本数。若同时有 ExSS 静态时钟，`duration_matches_exss` 将这个时长与 `exss_ticks / exss_clock_hz` 比较。冲突时仍能查看声明，解码器会拒绝该节目。同步与延续帧只报告当帧携带的数据。`ecs_bytes` 是嵌入声道集的载荷字节数，零表示缺省。块长度或校验和异常时以 `chunk_error` 记录原因。结构检查独立于解码表，`multichannel_downmix=true` 仅表明码流声明了多声道下混。
+每项资产的 `lbr.header` 标识初始化、仅同步或延续帧。`init` 带有版本、采样率、扬声器掩码、带宽、原始及缩减后码率、立体声与多声道下混标志。`samples` 是按 LBR 初始化参数推算的每声道样本数。若同时有 ExSS 静态时钟，`duration_matches_exss` 将这个时长与 `exss_ticks / exss_clock_hz` 比较。冲突时仍能查看声明，解码器会拒绝该节目。同步与延续帧只报告当帧携带的数据。`ecs_bytes` 是嵌入声道集的载荷字节数，零表示缺省。块长度或校验和异常时以 `chunk_error` 记录原因。结构检查独立于解码表，`multichannel_downmix=true` 仅表明码流声明了多声道下混。只置多声道标志且 ECS 非空时，`ecs_downmix` 按[系数语法](#express-多声道下混系数)逐帧列出编码值，延续帧沿用本次读取中该资产最近的初始化头。
 
 ### Express 采样率与带宽
 
@@ -308,7 +308,18 @@ ooa render film.mkv --stream 1 --dts-native-express --presentation 1 --target 2.
 
 在共享带中，次路取主路预测前的残差，再按声像标志决定极性。独立编码的声道先做线性预测，平衡增益随后作用于共享带。切回双路时，前 16 点使用上一帧给出的系数，历史取上帧最终的子带输出。显式编码的零残差允许预测延续，缺失的层跳过预测。这组顺序由[逐点递推](../../tests/dts_lbr_residual_tests.cpp)和 [FFmpeg 9.1](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/dca_lbr.c#L1490-L1509) 的信号对照验证。
 
-多声道下混标志 `0x40` 对应另一套系数语法。[表 9-38](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=188) 的 LFE 索引和后中置分支存在歧义。贡献波形与扬声器的绑定、符号和缩放顺序仍需独立参考，原生读取器对此返回不支持。
+### Express 多声道下混系数
+
+多声道下混标志 `0x40` 对应 [表 9-38](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=188) 的系数分支。[结构读取器](../../src/dts/lbr_frame.cpp)只读出编码值，原生解码仍返回 `unsupported_dts_lbr_multichannel_downmix`。`inspect` 的 `ecs_downmix` 报告两个 4 位贡献声道编号、四个贡献系数、共用或逐声道缩放，以及按表中规则视为 LFE 的末个缩放值，均换算为 dB。表 9-56 与表 9-57 的 0 至 31 号取值相同，5 位缩放码两表读法一致。0 号为 −200 dB。
+
+表中有几处须按 OOA 的读法处理，结果均在单元测试中固定：
+
+- 表 9-6 未定义 `LBR_FLAG_CS_IS_LAST_DOWNMIX`，读取器按四个贡献系数读取。`replacementPair` 也未定义，只置立体声标志时仍走替换分支。两个标志同时置位时不报告系数。
+- 印刷的 `nFullbandChannels + (bMultichannelDownMix)?0:2` 按 C 优先级恒为 0，会始终丢弃贡献声道 B。读取器按加上 `(多声道 ? 0 : 2)` 判断 B 是否存在。
+- 缩放项数取不含 LFE 的编码全频声道数减 4，至少一项，6 位贡献码 62、63 超出表 9-57，按无效处理。
+- `ContChOrderForDecode` 的第二个下标 `nChannels - nFullbandChannels` 只能是 0 或 −1，表中比较还把 `==` 印成 `=`。读取器报告编码编号，不做顺序换算。
+
+表 9-38 没有说明贡献值作用于哪一路、系数用于正向下混还是逆向还原，也没有符号位，负系数无法表示。LBR 原生解码目前限于 5.1，而带该标志的原始声道床应为 6.1 或 7.1。FFmpeg 9.0.2 的 [`dca_lbr.c`](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/dca_lbr.c#L1058-L1061) 同样拒绝这类码流。执行规则需要独立编码器或带该标志的发行流，以分路脉冲核对矩阵方向、行切换和 LFE 位置后再接入。
 
 ### Express 的数值规则
 

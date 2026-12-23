@@ -78,4 +78,58 @@ Chunks frame_chunks(Bytes data, unsigned pair_count) {
     }
     return chunks;
 }
+namespace {
+// Clause 9.3 packs audio chunk fields least significant bit first.
+class LsbBits {
+public:
+    explicit LsbBits(Bytes data) noexcept : data_(data) {}
+    std::size_t remaining() const noexcept { return data_.size() * 8 - pos_; }
+    unsigned read(unsigned width) {
+        if (remaining() < width) throw "truncated_dts_lbr_downmix_coefficients"sv;
+        unsigned value{};
+        for (unsigned i = 0; i < width; ++i, ++pos_)
+            value |= unsigned((data_[pos_ / 8] >> (pos_ % 8)) & 1) << i;
+        return value;
+    }
+
+private:
+    Bytes data_;
+    std::size_t pos_{};
+};
+} // namespace
+
+DownmixCoefficients read_downmix_coefficients(Bytes ecs, unsigned channels, bool lfe, bool multichannel) {
+    // nChannels - 4 scales in the multichannel case. The printed table
+    // has no definition of LBR_FLAG_CS_IS_LAST_DOWNMIX in Table 9-6, so
+    // all four contribution coefficients are present.
+    const unsigned scales = channels - (multichannel ? 4 : 0);
+    if (channels > 15 || scales < 1 || scales > channels)
+        throw "unsupported_dts_lbr_downmix_channels"sv;
+    LsbBits bits(ecs);
+    DownmixCoefficients result;
+    result.contributor_a = bits.read(4);
+    result.contributor_b = bits.read(4);
+    // The printed condition `n + (multi)?0:2` binds as `(n + multi)?0:2`
+    // and would always drop B. Read it as n + (multi ? 0 : 2).
+    result.has_contributor_b = result.contributor_b < channels + lfe + (multichannel ? 0 : 2);
+    for (unsigned c = 0; c < 4; ++c) {
+        const auto index = bits.read(6);
+        if (index > 61) throw "invalid_dts_lbr_downmix_contribution"sv; // Table 9-57 stops at 61.
+        result.contribution.push_back(index);
+    }
+    result.per_channel = bits.read(1);
+    for (unsigned c = 0; c < (result.per_channel ? scales : 1u); ++c)
+        result.scaling.push_back(bits.read(5));
+    if (!result.per_channel) result.scaling.resize(scales, result.scaling.front());
+    const auto padding = static_cast<unsigned>(bits.remaining());
+    if (padding > 7 || bits.read(padding)) throw "invalid_dts_lbr_downmix_padding"sv;
+    return result;
+}
+
+double downmix_gain_db(unsigned index) noexcept {
+    if (!index) return -200;
+    if (index <= 41) return -0.5 * (index - 1);
+    return -double(index - 21);
+}
+
 } // namespace ooa::dts::lbr
