@@ -108,3 +108,66 @@ def switched(nodes):
     base = field.interpolated([(n3d(*nodes[0]),), (field.column(words),), (n3d(*nodes[899]),)])
     a = [(0, 7, 7/16)]
     return field, units, predicted(field, base, [((), a), (a, ()), ((), ())])
+
+
+def regrouped(nodes):
+    """Source holes and direction ordinals that move with added and removed slots.
+
+    Transport 1 is empty between directions, so ordinals skip it. Each
+    endpoint names a transport. The same transport keeps its prediction
+    while its ordinal, its entry position and the target listing change.
+    """
+    field = VectorField(3, 0, 5, num_sources=3)
+    present = (direction(1), EMPTY, direction(700), direction(900))
+    added = (direction(1), direction(450), direction(700), direction(900))
+    removed = (EMPTY, direction(450), direction(700), direction(900))
+    mask = lambda *ids: '10' + ''.join('1' if k in ids else '0' for k in range(16))
+    gains = lambda *q: ''.join(f'{x:04b}' for x in q)
+    # Node 2 takes transport 3 (ordinal 3) behind a zero. Node 11 takes
+    # transports 2 and 0 around a zero. Gains follow the nonzero entries.
+    first = mask(2, 11) + '00' '11' '00' + '10' '00' '01' + gains(5, 3, 6)
+    # The same endpoints listed in reverse, with the entries moved.
+    again = '11' '01' '1011' '0010' + '11' '00' '00' + '00' '01' '10' + gains(5, 6, 3)
+    # Transport 1 enters, so transports 2 and 3 become ordinals 3 and 4.
+    # Transport 0 is still a direction but no longer a source.
+    grown = mask(2, 5, 11) + '000' '000' '100' + '010' '000' '000' + '000' '011' '000' + gains(5, 1, 3)
+    # Transport 0 leaves: ordinals 1 to 3 are transports 1 to 3.
+    shrunk = mask(2, 5, 11) + '00' '11' '00' + '00' '00' '01' + '10' '00' '00' + gains(5, 1, 3)
+    # Node 2 stays listed without any source and fades out.
+    emptied = mask(2, 5, 11) + '00' '00' '00' + '01' '00' '00' + '00' '00' '10' + gains(1, 3)
+    units = [dict(independent=i == 0, slots=s, prediction=p) for i, (s, p) in enumerate(
+        ((present, first), (present, again), (added, grown), (removed, shrunk), (removed, emptied)))]
+    column = lambda slot: None if slot == EMPTY else n3d(*nodes[int(slot[2:], 2) - 1])
+    base = field.expected([tuple(column(s) for s in u['slots']) for u in units])
+    a = [(3, 2, 11/16), (2, 11, 7/16), (0, 11, 13/16)]
+    b = [(3, 2, 11/16), (1, 5, 3/16), (2, 11, 7/16)]
+    c = [(1, 5, 3/16), (2, 11, 7/16)]
+    return field, units, predicted(field, base, [((), a), (a, a), (a, b), (b, b), (b, c)])
+
+
+def reused(nodes, slot):
+    """A source transport becomes ambient or empty, then a new direction reuses it.
+
+    The old prediction on that transport ends with the reassignment. The new
+    direction's prediction starts from zero.
+    """
+    field = VectorField(2, 0, 3, diff=1)
+    entering = slot == 'ambient'
+    second = (ambient('00', 1) if entering else EMPTY, HOLD if entering else EMPTY,
+              RELEASE if entering else EMPTY)
+    slots = [(direction(1), direction(900))] + [(s, direction(900)) for s in second] + \
+            [(direction(450), direction(900))]
+    # Node 3 from transport 0 and node 8 from transport 1, each behind or
+    # before a zero entry.
+    words = ['10' '000100001' '01' '00' '00' '10' '0101' '0010'] + ['10' '000000001' '0' '1' '0010'] * 3 + \
+            ['10' '000100001' '00' '01' '10' '00' '0110' '0010']
+    units = [dict(independent=i == 0, slots=s, prediction=p, refresh=i == 1)
+             for i, (s, p) in enumerate(zip(slots, words))]
+    route = 1 if entering else None
+    base = field.expected([(n3d(*nodes[0]), n3d(*nodes[899]))] + [(route, n3d(*nodes[899]))] * 3 +
+                          [(n3d(*nodes[449]), n3d(*nodes[899]))])
+    kept, a = [(1, 8, 5/16)], [(0, 3, 11/16), (1, 8, 5/16)]
+    b = [(0, 3, 13/16), (1, 8, 5/16)]
+    gates = {1: (1, lambda w: 1-w), 2: (1, lambda w: 0.), 3: (1, lambda w: w)} if entering else None
+    return field, units, predicted(field, base, [((), a), (kept, kept), (kept, kept), (kept, kept), (kept, b)],
+                                   gates)

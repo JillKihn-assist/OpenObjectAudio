@@ -3,7 +3,7 @@
 """Locate where MPEG-H HOA spatial-prediction history differs between OOA,
 the fixed libmpegh spatial layer and an independent formula.
 
-Six authored sequences exercise the prediction endpoints. In the detailed
+Nine authored sequences exercise the prediction endpoints. In the detailed
 comparison (switched in tests/fixtures/mpegh_spatial_prediction.py), AU 0
 holds direction 1 with a prediction, AU 1 holds only a scalar vector and
 therefore no HOAPredictionInfo, and AU 2 returns to direction 900 with
@@ -14,6 +14,11 @@ HOAFrame is read. The independent formula is evaluated twice as well, once
 with the history that OOA documents and once with the endpoint that the
 reused flag implies. All five ACN/N3D fields are rendered to CICP 19 with
 the libmpegh HOA renderer for the speaker comparison.
+
+The three sequences in HOLES carry zero source entries before nonzero ones.
+The pinned reference cannot parse them (see HOLES), so the script only
+requires that OOA matches the formula there and that the pinned reference
+differs.
 
 The script needs a libmpegh f7ff0ac checkout, which stays outside the
 repository together with its tables. The direction table is the caller's
@@ -31,7 +36,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 from fixtures.mpegh_fd import N  # noqa: E402
-from fixtures.mpegh_spatial_prediction import handoff, maximum, multiple, predicted, switched  # noqa: E402
+from fixtures.mpegh_spatial_prediction import (  # noqa: E402
+    handoff, maximum, multiple, predicted, regrouped, reused, switched)
 from mpegh_directions import read_nodes  # noqa: E402
 from mpegh_spatial_prediction import resumed  # noqa: E402
 
@@ -40,6 +46,10 @@ DRIVER = ROOT / 'tools/mpegh_hoa_spatial_reference.c'
 # Float32 arithmetic in libmpegh and the 1.6e-6 idealized coarse grid of the
 # fixture bound the agreement of matching histories.
 FLOOR = 1e-6
+# Zero PredDirSigIds entries before a nonzero one. The pinned reference reads
+# gain words only for nonzero entries among the first G entries and stops each
+# target's sum at its first zero, so these cases are expected to differ.
+HOLES = ('regrouped', 'reused_ambient', 'reused_empty')
 
 
 def build_driver(checkout, build):
@@ -180,7 +190,9 @@ def main():
     report = {'libmpegh': LIBMPEGH, 'floor': FLOOR, 'cases': {}}
     for name, fixture in [('multiple', multiple), ('handoff', handoff),
                           ('interrupted', lambda n: handoff(n, interrupted=True)),
-                          ('maximum', maximum), ('switched', switched), ('resumed', resumed)]:
+                          ('maximum', maximum), ('switched', switched), ('resumed', resumed),
+                          ('regrouped', regrouped), ('reused_ambient', lambda n: reused(n, 'ambient')),
+                          ('reused_empty', lambda n: reused(n, 'empty'))]:
         field, units, expected = fixture(nodes)
         dry = [field.dry(slot, [(0, ())] * len(units)) for slot in range(field.transports)]
         decoded = ooa_decode(library, field, units)
@@ -206,8 +218,14 @@ def main():
     print(json.dumps(summary, indent=1))
 
     for name, case in report['cases'].items():
-        if max(case['ooa-formula'], case['ooa-reset']) > FLOOR:
-            raise SystemExit(f'{name}: disagreement with formula or reset reference')
+        if case['ooa-formula'] > FLOOR:
+            raise SystemExit(f'{name}: disagreement with formula')
+        if name in HOLES:
+            if min(case['ooa-original'], case['ooa-reset']) <= FLOOR:
+                raise SystemExit(f'{name}: the pinned reference unexpectedly decodes source holes')
+            continue
+        if case['ooa-reset'] > FLOOR:
+            raise SystemExit(f'{name}: disagreement with reset reference')
         if (case['ooa-original'] > FLOOR) != (name in ('switched', 'resumed')):
             raise SystemExit(f'{name}: unexpected agreement pattern with original reference')
     if report['prediction_residual']['max'] > FLOOR:

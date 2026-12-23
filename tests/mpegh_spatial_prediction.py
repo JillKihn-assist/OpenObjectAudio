@@ -9,7 +9,7 @@ from fixtures.mpegh_fd import N
 from fixtures.mpegh_hoa_dynamic import EMPTY, ambient, direction
 from fixtures.mpegh_hoa_vectors import REUSE, SCALAR, VectorField
 from fixtures.mpegh_oam import roll
-from fixtures.mpegh_spatial_prediction import handoff, maximum, multiple, predicted, switched
+from fixtures.mpegh_spatial_prediction import handoff, maximum, multiple, predicted, regrouped, reused, switched
 from mpegh_directions import read_nodes
 from mpegh_hoa import trimmed
 from mpegh_mp4 import packet
@@ -96,6 +96,33 @@ class SpatialPrediction(unittest.TestCase):
         for i, block in enumerate(blocks):
             self.check(block, 2, expected[i*N:(i+1)*N])
 
+    def test_source_holes_follow_transport_slots(self):
+        field, units, expected = regrouped(nodes)
+        with raw(field) as reader:
+            blocks = list(reader.decode(field.frame(**u) for u in units))
+            self.assertEqual(len(blocks), len(units))
+            for i, block in enumerate(blocks):
+                self.check(block, 3, expected[i*N:(i+1)*N])
+            # Entering at AU 2 rebuilds the same endpoints from the new ordinals.
+            reader.reset()
+            entry = [field.frame(**dict(u, independent=i == 0)) for i, u in enumerate(units[2:])]
+            later = list(reader.decode(entry))
+        moved = predicted(field, field.expected([(n3d(*nodes[0]), n3d(*nodes[449]), n3d(*nodes[699]),
+                                                  n3d(*nodes[899]))]), [((), [(3, 2, 11/16), (1, 5, 3/16),
+                                                                               (2, 11, 7/16)])])
+        self.check(later[0], 3, moved)
+        for block, i in zip(later[1:], (3, 4)):
+            self.check(block, 3, expected[i*N:(i+1)*N])
+
+    def test_reused_source_slot_starts_from_zero(self):
+        for slot in 'ambient', 'empty':
+            field, units, expected = reused(nodes, slot)
+            with self.subTest(slot=slot), raw(field) as reader:
+                blocks = list(reader.decode(field.frame(**u) for u in units))
+                self.assertEqual(len(blocks), len(units))
+                for i, block in enumerate(blocks):
+                    self.check(block, 2, expected[i*N:(i+1)*N])
+
     def test_ambient_and_empty_remove_source(self):
         field = VectorField(2, 0, 2, diff=1)
         begin = field.frame(True, (direction(1),), prediction='11' '0011' '10' '0011')
@@ -139,7 +166,6 @@ class SpatialPrediction(unittest.TestCase):
                 ('corrupt', VectorField(3, 0, 3), '11' '01' '1100' '1100' '0100' '0001'),  # Repeated node.
                 ('corrupt', field, '11' '0001' '1100' '0001'),  # Only two direction ordinals.
                 ('corrupt', VectorField(2, 0, 3, gain_bits=16), '11' '0001' '0110' + '0'*24),
-                ('unsupported', field, '10' '100000001' '01001000' '00010011'),
                 ('unsupported', VectorField(1, 0, 3, num_sources=1, gain_bits=1), '11' '11' '01' '1')):
             # Start with a strong prediction on node zero. After the error
             # and reset, the same slots must play without its fade-out.

@@ -316,13 +316,16 @@ private:
             for (unsigned id = 0; id < channels_; ++id) active[id] = read(bits, 1);
         }
 
-        // Source IDs precede all gain words. A zero followed by a nonzero
-        // gives different gain counts in published descriptions.
+        // Source IDs precede all gain words. Zero entries may stand anywhere
+        // among a target's K entries. Each nonzero entry owns the next gain
+        // word, in ascending target ID and then entry order. The ordinal
+        // counts this AU's direction slots in transport order, so it is
+        // resolved to the transport slot here: the prediction column follows
+        // the transport across AUs, whatever its ordinal or entry position.
         struct Term { unsigned id, channel; };
         std::array<Term, 4 * max_channels> terms;
         unsigned count = 0;
         const auto width = ceil_log2(static_cast<unsigned>(directions.size()) + 1);
-        bool trailing = false;
         bool any = false;
         for (unsigned id = 0; id < channels_; ++id) {
             if (!active[id]) continue;
@@ -330,9 +333,7 @@ private:
             for (unsigned i = 0; i < prediction_sources_; ++i) {
                 const auto source = read(bits, width);
                 if (source > directions.size()) throw "invalid MPEG-H HOA prediction source"sv;
-                if (!source) trailing = true;
-                else if (trailing) throw "unsupported MPEG-H HOA prediction source gap"sv;
-                else terms[count++] = {id, directions[source - 1]};
+                if (source) terms[count++] = {id, directions[source - 1]};
             }
         }
 
