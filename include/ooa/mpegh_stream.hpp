@@ -56,6 +56,7 @@ struct MpeghConfig {
     std::size_t syntax_bits{}; // Before byte padding.
     std::vector<MpeghChannelElement> channel_elements{}; // Coded order, excluding extensions.
     std::vector<MpeghMetadataElement> object_metadata{}, hoa_metadata{};
+    std::vector<MpeghMetadataElement> fill_elements{}; // ID_EXT_ELE_FILL, payload ignored.
 };
 
 struct MpeghGroup {

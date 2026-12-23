@@ -110,8 +110,17 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         (!c.config_extensions.empty() && !(mae_ && event.scene && c.config_extensions.size() == 1)) ||
         c.object_metadata.size() != unsigned(objects) ||
         c.hoa_metadata.size() != unsigned(hoa) ||
-        c.element_extensions.size() != unsigned(preroll) + unsigned(objects) + unsigned(hoa))
+        c.element_extensions.size() != unsigned(preroll) + unsigned(objects) + unsigned(hoa) + c.fill_elements.size())
         return "unsupported MPEG-H elements or coding tools";
+    // Encoders may close a frame with fill bytes (libmpeghe adds one
+    // ID_EXT_ELE_FILL after the last core element). Other positions are
+    // not supported.
+    std::vector<unsigned> trailing_fills;
+    for (const auto& fill : c.fill_elements) {
+        if (fill.fragmented || fill.preceding_elements != c.channel_elements.size())
+            return "unsupported MPEG-H fill element position";
+        trailing_fills.push_back(fill.default_bytes);
+    }
     const auto pad = bytes.size() * 8 - c.syntax_bits;
     if (bytes.back() & ((1u << pad) - 1)) return "invalid MPEG-H configuration padding";
     // Each element takes the first free slot. A shifted pair counts
@@ -166,7 +175,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         if (mode_ == Mode::hoa_first_order && hoa_->order() != 1)
             return "unsupported MPEG-H HOA order for first-order reader";
     }
-    core_.emplace(std::move(plan), c.element_lengths);
+    core_.emplace(std::move(plan), c.element_lengths, std::move(trailing_fills));
     indices_ = std::move(indices);
     speakers_ = std::move(roles);
     const auto& layout = objects ? source : c.reference_layout;

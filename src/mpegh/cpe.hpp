@@ -23,7 +23,10 @@ struct FdElement {
 // One 48 kHz FD programme, sharing the FFT plans across all signals.
 class FdChannels {
 public:
-    explicit FdChannels(std::vector<FdElement> elements, bool element_lengths = false);
+    // trailing_fills holds the default byte length (0 if none) of each fill
+    // extension element coded after the last channel element.
+    explicit FdChannels(std::vector<FdElement> elements, bool element_lengths = false,
+                        std::vector<unsigned> trailing_fills = {});
     ~FdChannels();
     FdChannels(FdChannels&&) noexcept;
     FdChannels& operator=(FdChannels&&) noexcept;

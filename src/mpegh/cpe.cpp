@@ -604,10 +604,22 @@ BitReader extension(BitReader& frame, unsigned default_bytes) {
     return bits;
 }
 
+// ID_EXT_ELE_FILL carries no decoder state. It may be absent or empty.
+void skip_fill(BitReader& frame, unsigned default_bytes) {
+    if (!read(frame, 1)) return;
+    unsigned length = default_bytes;
+    if (!read(frame, 1)) {
+        length = read(frame, 8);
+        if (length == 255) length = 253 + read(frame, 16);
+    }
+    if (!frame.skip(length * 8)) throw "truncated MPEG-H fill element"sv;
+}
+
 } // namespace
 
 struct FdChannels::State {
-    State(std::vector<FdElement> plan, bool lengths) : elements(std::move(plan)), element_lengths(lengths) {
+    State(std::vector<FdElement> plan, bool lengths, std::vector<unsigned> fills)
+        : elements(std::move(plan)), element_lengths(lengths), trailing_fills(std::move(fills)) {
         std::size_t count = elements.size();
         for (const auto& e : elements) count += e.type == MpeghChannelElement::Type::pair;
         signals.resize(count);
@@ -616,6 +628,7 @@ struct FdChannels::State {
 
     std::vector<FdElement> elements;
     bool element_lengths;
+    std::vector<unsigned> trailing_fills;
     std::vector<Signal> signals; // Indexed by output slot, even for shifted pairs.
     std::vector<StereoHistory> pairs; // In CPE transmission order.
     ooa::aac::Filterbank filterbank;
@@ -632,8 +645,8 @@ struct FdChannels::State {
     }
 };
 
-FdChannels::FdChannels(std::vector<FdElement> elements, bool element_lengths)
-    : state_(std::make_unique<State>(std::move(elements), element_lengths)) {}
+FdChannels::FdChannels(std::vector<FdElement> elements, bool element_lengths, std::vector<unsigned> trailing_fills)
+    : state_(std::make_unique<State>(std::move(elements), element_lengths, std::move(trailing_fills))) {}
 FdChannels::~FdChannels() = default;
 FdChannels::FdChannels(FdChannels&&) noexcept = default;
 FdChannels& FdChannels::operator=(FdChannels&&) noexcept = default;
@@ -672,6 +685,7 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
             single(payload, independent, signals[e.first], e.type == MpeghChannelElement::Type::lfe);
         if (bounded && bounded->remaining_bits()) return "invalid MPEG-H channel element length";
     }
+    for (const auto default_bytes : state_->trailing_fills) skip_fill(bits, default_bytes);
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
         return "invalid MPEG-H frame padding";
     if (hoa) hoa->decode(*metadata, independent);
