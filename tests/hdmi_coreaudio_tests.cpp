@@ -424,6 +424,86 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
     worker_timeouts(type, units, id, wire);
 }
 
+// Unplug the HDMI device mid-stream, then follow the documented recovery:
+// stop until cleanup completes, reset the queue, refill from the AU holding
+// the last sample time the HAL reported as current and start the
+// reconnected device. Received bytes before that AU plus the new run must
+// equal the uninterrupted carrier. Each AC-3 frame is independent.
+void unplug_recovery(const ooa_transport_api_v1& api) {
+    constexpr unsigned units = 4, period = 1536, block_frames = 512, latency = 128;
+    std::vector<Bytes> frames;
+    for (unsigned i = 0; i < units; ++i) {
+        auto frame = eac3_fixture::ac3_mono();
+        frame[5] = static_cast<std::uint8_t>(0x40 + i);
+        frames.push_back(frame);
+    }
+    ooa_transport* handle{};
+    CHECK(api.create(OOA_TRANSPORT_AC3, &handle) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(handle, units) == OOA_TRANSPORT_OK);
+    Bytes full;
+    const auto refill = [&](unsigned from, Bytes* wire) {
+        CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+        ooa_transport_result r{};
+        for (unsigned i = from; i < units; ++i) {
+            CHECK(api.push(handle, frames[i].data(), static_cast<UInt32>(frames[i].size()), &r) == OOA_TRANSPORT_OK);
+            for (unsigned b = 0; wire && b < r.burst_count; ++b)
+                wire->insert(wire->end(), r.bursts[b].bytes, r.bursts[b].bytes + r.bursts[b].byte_count);
+        }
+        CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OK && !r.burst_count);
+    };
+    refill(0, &full);
+    CHECK(full.size() == 4u * units * period);
+
+    AudioTimeStamp now{}, out{};
+    now.mFlags = out.mFlags = kAudioTimeStampSampleTimeValid;
+    AudioBufferList input{};
+    const auto cycle = [&](CoreAudioAc3& sink, unsigned n, Bytes& received) {
+        Bytes block(4 * block_frames, 0);
+        AudioBufferList output{1, {{2, static_cast<UInt32>(block.size()), block.data()}}};
+        now.mSampleTime = n * block_frames;
+        out.mSampleTime = now.mSampleTime + latency;
+        hal.cycle(&now, &input, &now, &output, &out);
+        const auto copied = 4 * sink.status().submitted_frames - received.size();
+        received.insert(received.end(), block.begin(), block.begin() + copied);
+    };
+    for (const unsigned before : {1u, 6u, 11u}) {
+        CoreAudioAc3 sink;
+        refill(0, nullptr);
+        hal.device_gone = hal.stream_gone = false;
+        CHECK(sink.start(device, stream, handle).state == State::running);
+        Bytes received;
+        for (unsigned n = 0; n < before; ++n) {
+            cycle(sink, n, received);
+            CHECK(sink.status().state == State::running);
+        }
+        const double current = now.mSampleTime;
+        remove_output(true);
+        CHECK(sink.status().state == State::interrupted);
+        const auto stopped = sink.stop();
+        CHECK(stopped.state == State::interrupted && !stopped.cleanup_pending);
+        CHECK(stopped.submitted_frames == before * block_frames && received.size() == 4 * stopped.submitted_frames);
+        CHECK(!std::memcmp(received.data(), full.data(), received.size()));
+        CHECK(!hal.cycle && hal.listeners.empty() && !hal.restart);
+
+        const auto origin = stopped.first_output_sample;
+        const auto played = current > origin
+            ? std::min<std::uint64_t>(stopped.submitted_frames, static_cast<std::uint64_t>(current - origin)) : 0;
+        const auto resume = static_cast<unsigned>(played / period);
+        Bytes joined(received.begin(), received.begin() + 4 * resume * period);
+        refill(resume, nullptr);
+        hal.device_gone = hal.stream_gone = false; // Reconnected, reusing both IDs.
+        CHECK(sink.start(device, stream, handle).state == State::running);
+        Bytes resumed;
+        for (unsigned n = 0; sink.status().state == State::running; ++n) cycle(sink, n, resumed);
+        const auto drained = sink.stop();
+        CHECK(drained.state == State::drained && drained.submitted_frames == (units - resume) * period);
+        CHECK(drained.first_output_sample == latency && !drained.cleanup_pending && hal.listeners.empty());
+        joined.insert(joined.end(), resumed.begin(), resumed.end());
+        CHECK(joined == full);
+    }
+    api.destroy(handle);
+}
+
 } // namespace
 
 int main() {
@@ -701,6 +781,7 @@ int main() {
     cycle(0, hal.cycle);
     CHECK(!std::memcmp(expected.data(), block.data(), block.size()));
     CHECK(!sink.stop().cleanup_pending);
+    unplug_recovery(api);
 
     api.destroy(handle);
     cycle(0, stale_io);

@@ -252,6 +252,94 @@ void wakeup_clock() {
     }
 }
 
+// The callback stops after the HAL loses the route or skips output time.
+// The host stops the run, resets the queue and refills from the AU that
+// holds the last sample time the HAL reported as current, then primes a
+// new run on the restarted device clock. Prefetched bytes never count.
+void dropout_recovery() {
+    constexpr unsigned units = 4, period = 1536, latency = 128; // The test queue holds four periods.
+    std::vector<Bytes> frames;
+    Bytes full;
+    {
+        Source whole;
+        for (unsigned i = 0; i < units; ++i) {
+            auto frame = eac3_fixture::ac3_mono();
+            frame[5] = static_cast<std::uint8_t>(0x40 + i);
+            frames.push_back(frame);
+            whole.push(frame);
+        }
+        whole.finish();
+        full = whole.wire;
+    }
+    CHECK(full.size() == 4u * units * period);
+    enum Fault { route_lost, output_skipped };
+    for (const unsigned size : {512u, 257u}) {
+        const unsigned cycles = (units * period + size - 1) / size;
+        for (const auto fault : {route_lost, output_skipped}) {
+            for (const unsigned before : {0u, 1u, cycles / 2, cycles - 1}) {
+                // The first callback sets the origin, so it cannot skip.
+                if (fault == output_skipped && !before) continue;
+                Source source;
+                for (const auto& frame : frames) source.push(frame);
+                source.finish();
+                CoreAudioDelivery out;
+                CHECK(out.prime(source.queue));
+                Bytes received;
+                double time = 4096.5, now = 0;
+                const auto render = [&](CoreAudioDelivery& run, Bytes& sink) {
+                    Bytes block(4 * size, 0xcc);
+                    now = time - latency;
+                    run.render(block.data(), 4 * size, now, time);
+                    const auto copied = 4 * run.status().submitted_frames - sink.size();
+                    sink.insert(sink.end(), block.begin(), block.begin() + copied);
+                    CHECK(std::all_of(block.begin() + copied, block.end(), [](auto b) { return b == 0xcc; }));
+                    time += size;
+                };
+                for (unsigned i = 0; i < before; ++i) {
+                    render(out, received);
+                    CHECK(out.status().state == State::running);
+                }
+                const auto last_now = before ? now : 0.0;
+                const auto submitted = out.status().submitted_frames;
+                if (fault == route_lost) {
+                    out.interrupt();
+                } else {
+                    time += 1; // The device skipped one frame of output time.
+                    render(out, received);
+                    now = last_now;
+                }
+                CHECK(out.status().state == (fault == route_lost ? State::interrupted : State::discontinuity));
+                CHECK(out.status().submitted_frames == submitted && received.size() == 4 * submitted);
+                CHECK(std::equal(received.begin(), received.end(), full.begin()));
+                out.stop();
+                // The callback can prefetch past what reached the HAL.
+                ooa_transport_period head{};
+                const auto peeked = source.api.peek_output(source.queue, &head);
+                CHECK(peeked == OOA_TRANSPORT_END || (peeked == OOA_TRANSPORT_OK && head.first_carrier_frame >= submitted));
+
+                const auto origin = out.status().first_output_sample;
+                const auto played = submitted && last_now > origin
+                    ? std::min<std::uint64_t>(submitted, static_cast<std::uint64_t>(last_now - origin)) : 0;
+                const auto resume = static_cast<unsigned>(played / period);
+                const Bytes kept(received.begin(), received.begin() + 4 * resume * period);
+                CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+                for (unsigned i = resume; i < units; ++i) source.push(frames[i]);
+                source.finish();
+                CoreAudioDelivery next;
+                CHECK(next.prime(source.queue));
+                time = 900.25; // The restarted device starts a new sample clock.
+                Bytes resumed;
+                while (next.status().state == State::running) render(next, resumed);
+                CHECK(next.status().state == State::drained && next.status().first_output_sample == 900.25);
+                CHECK(next.status().submitted_frames == (units - resume) * period);
+                Bytes joined = kept;
+                joined.insert(joined.end(), resumed.begin(), resumed.end());
+                CHECK(joined == full);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() try {
@@ -265,6 +353,7 @@ int main() try {
     interruptions();
     starvation();
     wakeup_clock();
+    dropout_recovery();
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
