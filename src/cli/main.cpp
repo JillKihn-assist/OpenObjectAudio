@@ -85,6 +85,9 @@ struct Options {
     std::optional<uint32_t> programme;    // E-AC-3 independent programme.
     std::optional<std::string> programme_text; // --programme as given: E-AC-3 ID or ADM audioProgrammeID.
     std::optional<uint32_t> presentation; // IAMF mix presentation.
+    std::optional<std::string> presentation_name; // markers: DTS-HD AUPRINFO text.
+    // markers: half-open range of presentation samples.
+    int64_t from_sample{std::numeric_limits<int64_t>::min()}, to_sample{std::numeric_limits<int64_t>::max()};
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_scene{};
     ooa::dts::UhdTrackType uhd_type{ooa::dts::UhdTrackType::automatic};
@@ -104,6 +107,8 @@ void usage() {
                  "--assume-au-offset treats omitted TrueHD outer offsets as zero for known encoders.\n"
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
+                 "ooa markers INPUT.dtshd [--presentation N | --presentation-name TEXT] "
+                 "[--from-sample S] [--to-sample E]\n"
                  "ooa transports ADM.wav\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa inspect INPUT.dts DTS_PROFILE [--stream N] [--presentation P] [--output REPORT.jsonl] [--overwrite]\n"
@@ -123,7 +128,8 @@ void usage() {
                  "--dts-native-auto selects a channel bed from the first AU and unfolds supported fixed heights.\n"
                  "Use an explicit option for dual mono, multi-asset mixes and objects.\n"
                  "--dts-native-objects selects HD objects with optional ExSS programme selection.\n"
-                 "For .dtshd, programmes lists each clock, encoder delay and original length.\n"
+                 "For .dtshd, programmes lists each clock, encoder delay, original length and AUPRINFO name.\n"
+                 "markers lists the BRANCHPT branch points on each presentation's clock after the encoder delay.\n"
                  "Use --presentation N for multi-programme files. DTS_PROFILE defaults to the native reader.\n"
                  "--dts-native-hra selects a 44.1 or 48 kHz DTS-HD High Resolution bed (88.2 or 96 kHz with X96).\n"
                  "--dts-native-xll selects a standalone DTS-HD lossless bed without a Core substream.\n"
@@ -314,14 +320,20 @@ Options parse(int argc, char **argv) {
     const bool consume = inspect || decode || render;
     const bool catalogue = o.command == "programmes";
     const bool transports = o.command == "transports";
-    const bool has_input = consume || catalogue || o.command == "tracks" || transports;
+    const bool markers = o.command == "markers";
+    const bool has_input = consume || catalogue || o.command == "tracks" || transports || markers;
     if (!has_input && o.command != "capabilities") throw po::error("unknown command");
     po::options_description flags("Options");
     if (o.command == "capabilities")
         flags.add_options()("library-path", po::bool_switch(&o.library_path), "show the loaded libooa path");
     if (has_input)
         flags.add_options()("input", po::value(&o.input)->required(), "local input file");
-    if (has_input && !decode && !transports)
+    if (markers)
+        flags.add_options()("presentation", po::value<int64_t>(), "zero-based DTS-HD presentation")(
+            "presentation-name", po::value<std::string>(), "DTS-HD presentation by its AUPRINFO text")(
+            "from-sample", po::value<int64_t>(&o.from_sample), "first presentation sample, inclusive")(
+            "to-sample", po::value<int64_t>(&o.to_sample), "last presentation sample, exclusive");
+    if (has_input && !decode && !transports && !markers)
         flags.add_options()("adm-xml", po::value<std::string>(), "select ADM XML carrier")(
             "adm-transport", po::value<std::string>(), "select an SXML transportID")(
             "adm-input", po::value<std::vector<std::string>>()->composing(), "additional SXML transportID=file")(
@@ -580,6 +592,18 @@ Options parse(int argc, char **argv) {
         o.segment = static_cast<unsigned>(index);
     }
     if (vars.count("programme")) o.programme_text = vars["programme"].as<std::string>();
+    if (markers) {
+        if (vars.count("presentation") && vars.count("presentation-name"))
+            throw po::error("--presentation and --presentation-name are mutually exclusive");
+        if (vars.count("presentation")) {
+            const auto id = vars["presentation"].as<int64_t>();
+            if (id < 0 || id > 7) throw po::error("DTS-HD --presentation must be an integer from 0 to 7");
+            o.presentation = static_cast<uint32_t>(id);
+        }
+        if (vars.count("presentation-name")) o.presentation_name = vars["presentation-name"].as<std::string>();
+        if (o.from_sample >= o.to_sample) throw po::error("--from-sample must be less than --to-sample");
+        return o;
+    }
     if (vars.count("presentation")) {
         const auto id = vars["presentation"].as<int64_t>();
         if (o.programme_text) throw po::error("--programme and --presentation are mutually exclusive");
@@ -1826,6 +1850,8 @@ object describe_hd_file(const ooa_api_v1 &api, const fs::path &path, std::span<c
     object row{{"presentation", id}, {"sample_rate", timing.rate}, {"container_sample_rate", timing.rate},
                {"original_samples", timing.samples}, {"encoder_delay", timing.delay},
                {"channels", nullptr}, {"codec_supported", false}};
+    if (timing.name) row["name"] = *timing.name;
+    else row["name"] = nullptr;
     if (dts.hd_file->count > 1) dts.exss_presentation = id;
     try {
         const auto unit = prepare_hd_file(path, dts, first, true);
@@ -1843,6 +1869,44 @@ object describe_hd_file(const ooa_api_v1 &api, const fs::path &path, std::span<c
         row["diagnostic"] = object{{"message", error.what()}};
     }
     return row;
+}
+
+// BRANCHPT of ATSC A/103 Annex E Table E.20, one row per entry and
+// presentation. The table row tells an absent table from an empty one.
+int hd_file_markers(const Options &options) {
+    std::ifstream file(options.input, std::ios::binary);
+    if (!file || !fs::is_regular_file(options.input)) throw std::runtime_error("cannot open " + options.input);
+    const auto hd = ooa::dts::read_hd_file(file);
+    if (!hd) throw po::error("markers applies to .dtshd files");
+    std::vector<unsigned> ids;
+    if (options.presentation) {
+        if (*options.presentation >= hd->count)
+            throw po::error("--presentation is outside the DTS-HD file directory");
+        ids.push_back(*options.presentation);
+    } else if (options.presentation_name) {
+        ids = ooa::dts::hd_file_presentations_named(*hd, *options.presentation_name);
+        if (ids.empty()) throw po::error("no DTS-HD presentation named " + *options.presentation_name);
+    } else {
+        for (unsigned p = 0; p < hd->count; ++p) ids.push_back(p);
+    }
+    std::set<std::uint64_t> frames;
+    for (const auto &point : hd->branch_points) frames.insert(point.frame);
+    emit(std::cout, object{{"type", "marker_table"}, {"kind", "branch_point"}, {"present", hd->branch_table},
+                           {"entries", hd->branch_points.size()}, {"frames", frames.size()}});
+    constexpr std::array placements{"leading_trim", "audio", "end", "trailing_trim"};
+    for (const auto id : ids) {
+        const auto &timing = hd->presentations[id];
+        for (const auto &marker : ooa::dts::hd_file_markers(*hd, id, options.from_sample, options.to_sample)) {
+            object row{{"type", "marker"}, {"kind", "branch_point"}, {"presentation", id},
+                       {"entry", marker.point.entry}, {"frame", marker.point.frame},
+                       {"sample", marker.sample}, {"sample_rate", timing.rate},
+                       {"placement", placements[static_cast<std::size_t>(marker.placement)]}};
+            if (timing.name) row["name"] = *timing.name;
+            else row["name"] = nullptr;
+            emit(std::cout, std::move(row));
+        }
+    }
+    return 0;
 }
 
 std::optional<int> dispatch_hd_file(const ooa_api_v1 &api, Options &options) {
@@ -2036,6 +2100,13 @@ int ooa_files_main(int argc, char **argv) {
     }
     try {
         auto options = parse(argc, argv);
+        if (options.command == "markers") {
+#ifdef OOA_CLI_DTS
+            return hd_file_markers(options);
+#else
+            throw std::runtime_error("this ooa was built without DTS file support");
+#endif
+        }
         const auto api = load_api();
         if (api.abi_minor < 92 && (options.target == "7.1.6" || options.target == "9.1.4"))
             throw std::runtime_error("--target " + options.target + " requires libooa ABI 1.92");

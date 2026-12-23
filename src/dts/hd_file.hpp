@@ -5,12 +5,14 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <cstdint>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ooa::dts {
 
@@ -18,12 +20,22 @@ struct HdFilePresentation {
     unsigned rate{}, samples_per_unit{};
     std::uint64_t samples{}; // Original presentation length at rate, after delay.
     unsigned delay{};
+    std::optional<std::string> name; // AUPRINFO text, Table E.13.
+};
+
+// One Branch_Point_Frame_Index of Table E.20. Frames count the STRMDATA AUs
+// from zero, including the frames an authoring tool skips for codec delay.
+struct HdBranchPoint {
+    std::uint64_t frame{};
+    unsigned entry{}; // Position in the table; equal frames stay separate.
 };
 
 struct HdFile {
     std::uint64_t offset{}, size{}; // STRMDATA payload in the file.
     unsigned units{}, count{};
     std::array<HdFilePresentation, 8> presentations{}; // Indexed by Audio_Pres_Index.
+    bool branch_table{};                     // BRANCHPT present, possibly empty.
+    std::vector<HdBranchPoint> branch_points; // Table order.
 };
 
 // ATSC A/103:2014 Annex E. Only DTSHDHDR has a fixed position. Skip audio
@@ -60,7 +72,16 @@ inline std::optional<HdFile> read_hd_file(std::ifstream& file) {
         return value;
     };
 
+    const auto read_text = [&](std::uint64_t offset, std::uint64_t count) {
+        std::string text(static_cast<std::size_t>(count), '\0');
+        if (count && !file.read(text.data(), static_cast<std::streamsize>(count)))
+            throw error(offset + static_cast<std::uint64_t>(file.gcount()), "DTS-HD read failed");
+        return text;
+    };
+
     HdFile result;
+    std::uint64_t branch_offset{};
+    unsigned branch_width{};
     for (std::uint64_t pos = 0; pos < length;) {
         const auto available = length - pos;
         if (available < 16) throw error(length, "truncated DTS-HD chunk header");
@@ -103,6 +124,39 @@ inline std::optional<HdFile> read_hd_file(std::ifstream& file) {
             const auto total = std::uint64_t{units} * timing.samples_per_unit;
             if (!timing.samples || timing.samples > total) throw error(payload + 12, "invalid AUPR-HDR length");
             if (timing.delay + timing.samples > total) throw error(payload + 19, "invalid AUPR-HDR delay");
+        } else if (id == "AUPRINFO") {
+            // Table E.13: an index, then ASCII text ended by NUL or alignment.
+            if (!size) throw error(pos + 8, "short AUPRINFO");
+            const auto data = read_text(payload, size);
+            const auto index = static_cast<unsigned char>(data[0]);
+            if (index >= result.count) throw error(payload, "AUPRINFO presentation index out of range");
+            auto& name = result.presentations[index].name;
+            if (name) throw error(payload, "duplicate AUPRINFO presentation index");
+            const auto text = std::string_view(data).substr(1);
+            const auto end = std::min(text.find('\0'), text.size());
+            for (std::size_t i = 0; i < end; ++i)
+                if (static_cast<unsigned char>(text[i]) > 0x7f) throw error(payload + 1 + i, "non-ASCII AUPRINFO text");
+            name.emplace(text.substr(0, end));
+        } else if (id == "BRANCHPT") {
+            // Table E.20 lists a 4-byte entry count and entries of 1 to 8 bytes.
+            if (result.branch_table) throw error(pos, "duplicate BRANCHPT");
+            if (size < 5) throw error(pos + 8, "short BRANCHPT");
+            read(payload, 5);
+            const auto entries = number(0, 4);
+            const auto width = static_cast<unsigned>(number(4, 1));
+            if (!width || width > 8) throw error(payload + 4, "unsupported BRANCHPT entry size");
+            if (entries > (size - 5) / width) throw error(payload, "BRANCHPT table exceeds chunk size");
+            const auto table = read_text(payload + 5, entries * width);
+            result.branch_table = true;
+            result.branch_points.reserve(static_cast<std::size_t>(entries));
+            for (std::uint64_t k = 0; k < entries; ++k) {
+                std::uint64_t frame{};
+                for (unsigned i = 0; i < width; ++i)
+                    frame = (frame << 8) | static_cast<unsigned char>(table[static_cast<std::size_t>(k * width + i)]);
+                result.branch_points.push_back({frame, static_cast<unsigned>(k)});
+            }
+            branch_offset = payload + 5;
+            branch_width = width;
         } else if (id == "STRMDATA") {
             if (result.size) throw error(pos, "duplicate STRMDATA");
             if (!size) throw error(pos + 8, "empty STRMDATA");
@@ -115,8 +169,59 @@ inline std::optional<HdFile> read_hd_file(std::ifstream& file) {
     for (const auto& timing : std::span(result.presentations).first(result.count))
         if (!timing.rate) throw error(length, "missing AUPR-HDR");
     if (!result.size) throw error(length, "missing STRMDATA");
+    // Frame counts come from AUPR-HDR, which may follow the table.
+    for (const auto& point : result.branch_points)
+        if (point.frame >= result.units)
+            throw error(branch_offset + std::uint64_t{point.entry} * branch_width, "BRANCHPT frame index past last frame");
     seek(result.offset);
     return result;
+}
+
+enum class HdMarkerPlacement { leading_trim, audio, end, trailing_trim };
+
+// A branch point on one presentation's clock. Each frame lasts
+// Samples_Per_Frame_At_Max_Fs; the sample counts from the first original
+// sample after Codec_Delay_At_Max_Fs (Table E.11), like --ranges.
+struct HdMarker {
+    HdBranchPoint point;
+    std::int64_t sample{};
+    HdMarkerPlacement placement{};
+};
+
+inline HdMarker hd_file_marker(const HdFile& file, unsigned presentation, const HdBranchPoint& point) {
+    const auto& timing = file.presentations.at(presentation);
+    // frame < units < 2^32 and spu < 2^16, so the product fits.
+    const auto start = static_cast<std::int64_t>(point.frame * timing.samples_per_unit);
+    const auto sample = start - static_cast<std::int64_t>(timing.delay);
+    const auto length = static_cast<std::int64_t>(timing.samples);
+    const auto placement = sample < 0 ? HdMarkerPlacement::leading_trim
+        : sample < length             ? HdMarkerPlacement::audio
+        : sample == length            ? HdMarkerPlacement::end
+                                      : HdMarkerPlacement::trailing_trim;
+    return {point, sample, placement};
+}
+
+// Markers of one presentation with begin <= sample < end, by sample then
+// table position. Repeated frames are returned once per table entry.
+inline std::vector<HdMarker> hd_file_markers(const HdFile& file, unsigned presentation,
+                                             std::int64_t begin = std::numeric_limits<std::int64_t>::min(),
+                                             std::int64_t end = std::numeric_limits<std::int64_t>::max()) {
+    if (presentation >= file.count) throw std::out_of_range("DTS-HD presentation outside the file directory");
+    std::vector<HdMarker> markers;
+    for (const auto& point : file.branch_points) {
+        const auto marker = hd_file_marker(file, presentation, point);
+        if (marker.sample >= begin && marker.sample < end) markers.push_back(marker);
+    }
+    std::ranges::stable_sort(markers, {}, &HdMarker::sample);
+    return markers;
+}
+
+// Presentations whose AUPRINFO text equals name, in index order.
+inline std::vector<unsigned> hd_file_presentations_named(const HdFile& file, std::string_view name) {
+    std::vector<unsigned> found;
+    for (unsigned p = 0; p < file.count; ++p)
+        if (file.presentations[p].name == name) found.push_back(p);
+    return found;
 }
 
 // ATSC Table E.11 uses each presentation's maximum sampling frequency.

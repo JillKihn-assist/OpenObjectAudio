@@ -69,6 +69,23 @@ ooa render album.dtshd --dts-native-core --target 5.1 --ranges ranges.txt -o cor
 - 延迟覆盖初始 XLL 等待段时，读取器先预卷。若解码需要跳过有效音频，`tracks` 会列出 `--dts-start-at-xll`。节目完全落在必需的预卷段内时，该呈现没有可导出的样本。
 - `ooa streams inspect dts`、`decode` 和 [`pack`](../TRANSPORT_API.md#dtshd-文件载波对照)使用完整编码顺序，包括预热和尾部 AU。C 读取器、Python 读取器和传输 API 继续接收宿主分离出的编码数据。
 
+### 创作标记
+
+附录 E 只定义一种帧位置标记，即 [表 E.20](https://www.atsc.org/wp-content/uploads/2021/04/A103-2014.pdf#page=152) 的 `BRANCHPT` 分支点。它只有帧号，不含节目编号或名称。节目名称取自[表 E.13](https://www.atsc.org/wp-content/uploads/2021/04/A103-2014.pdf#page=149) 的 `AUPRINFO`，按 `Audio_Pres_Index` 匹配。`ooa programmes` 的 `name` 给出该文本，缺失时为 `null`。
+
+```sh
+ooa markers collection.dtshd
+ooa markers collection.dtshd --presentation 1 --from-sample 0 --to-sample 96000
+ooa markers collection.dtshd --presentation-name Commentary
+```
+
+- 首行 `marker_table` 的 `present` 区分没有 `BRANCHPT` 和空表。`entries` 是表项数，`frames` 是不同帧号的个数。
+- 每个所选节目的每个表项输出一行 `marker`。`frame` 是表中的帧号，`entry` 是表项序号，均从 0 开始。同一帧号的多个表项分别输出，按 `sample` 再按 `entry` 排序。
+- `sample` 是 `frame × Samples_Per_Frame_At_Max_Fs − Codec_Delay_At_Max_Fs`，与 `--ranges` 同样从裁剪后的第一个样本起算，单位为该节目的 `sample_rate`。`placement` 为 `leading_trim`（负数）、`audio`、`end`（恰为原始长度）或 `trailing_trim`。`--from-sample` 与 `--to-sample` 按此值取半开区间。
+- `--presentation` 和 `--presentation-name` 互斥。名称按字节完全匹配，多个节目同名时全部列出，没有匹配时报错。
+
+规范未写帧号的起点和表的顺序。OOA 将帧号视为 `STRMDATA` 中从 0 计的 AU 序号，包括表 E.11 注释中创作时须跳过的前导帧，不要求表项有序。表 E.20 的表项数占 4 字节而类型列写作 `uint3B`，读取器按 4 字节读取。表项宽度须为 1–8 字节，表须在块内结束，帧号须小于 `Num_Frames_Total`。重复的 `BRANCHPT`、越界或重复的 `AUPRINFO` 索引以及非 ASCII 名称都会使文件校验失败，诊断给出文件字节位置。[标记测试](../../tests/dts_hd_markers.py)覆盖前导与末尾裁剪、恰在末尾的标记、同帧多个表项、乱序表、空表、截断表和名称查询，并确认这些块不进入编码流。
+
 [文件测试](../../tests/dts_hd_file.py)覆盖变长帧、后置节目头、部分 AU 裁剪、跨包 XLL、异频评论轨、Express 和对象场景。[节目选择](../../tests/dts_hd_programmes.py)与[时钟边界](../../tests/dts_hd_programme_edges.py)另验资产换序、共用音源的独立裁剪、混音和兼容 Core。外部样本与声道对照见[直接读取验证](dts-independent.md#dtshd-文件直接读取)。
 
 ## ExSS 0 节目选择
