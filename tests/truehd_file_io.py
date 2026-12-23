@@ -12,7 +12,7 @@ import unittest
 from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, words
 from file_io import interval
 from python_wrapper_tests import preload_sanitizer, wav_planes
-from truehd_containers import access_units, audible, edit_list, matroska, mp4
+from truehd_containers import access_units, audible, clock, cut, edit_list, matroska, mp4
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth
 from truehd_fragmented import fragment, initialization
@@ -150,6 +150,22 @@ class TruehdFileTests(unittest.TestCase):
                 self.assertEqual((caught.exception.status_name, d["stage"], d["byte"]),
                                  (status, "demux", offset))
                 self.assertFalse(self.index.exists())
+
+    def test_access_units_split_across_packets(self):
+        # Packets end inside the length field of AU 1, inside AU 4 and inside
+        # AU 7. Seeks restore states on AU boundaries.
+        starts = [sum(map(len, self.units[:i])) for i in range(len(self.units))]
+        pieces, frames = cut(self.data, starts[1] + 1, starts[4] + 300, starts[7] + 400)
+        mkv = self.source("split.mkv", matroska(*[(t, p, 0) for t, p in zip(clock(frames), pieces)]))
+        movie = self.source("split.mp4", mp4((pieces, 48000, None, 360, frames)))
+        _, ref = self.reference()
+        for path in (mkv, movie):
+            with self.subTest(source=path.name), lib.open(path, layout="5.1") as audio:
+                self.consume(audio, ref, size=29)
+                self.assertEqual(audio.seek(sample=170), 170)
+                self.consume(audio, ref, 170)
+                self.assertEqual(audio.seek(sample=41), 41)
+                self.consume(audio, ref, 41, 90, size=13)
 
     def test_laced_gap_and_binaural_drain(self):
         u = self.units

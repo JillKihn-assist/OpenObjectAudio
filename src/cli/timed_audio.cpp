@@ -7,6 +7,7 @@
 #include "../container/reader.hpp"
 
 #include <array>
+#include <deque>
 #include <fstream>
 
 namespace {
@@ -36,6 +37,14 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
     std::size_t next_packet{}, cursor{};
     std::vector<std::uint8_t> buffer;
     std::array<std::int64_t, 256> lace_frames{}; // Matroska stores count - 1 in one byte.
+    timing::TruehdFramer framer;
+    // TrueHD reassembly. units holds the AUs last handed out, followed by
+    // the first bytes of an AU that continues in a later packet.
+    std::vector<std::uint8_t> units;
+    std::size_t carried{};
+    std::uint64_t delivered_bytes{}, packets{};
+    std::int64_t delivered{};
+    std::optional<std::deque<TruehdContainer::AuSource>> sources;
 
     State(const std::filesystem::path& path, std::optional<unsigned> stream, std::optional<unsigned> selection,
           const ResolveClock& resolve = {}, CountPacket count = {})
@@ -115,7 +124,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         // Check actual AU counts and fractional endpoints on the PCM grid.
         const auto pcm = audio_clock.pcm;
         if (track.fragmented) {
-            if (frames != audio_clock.frames_per_au)
+            if (frames != audio_clock.frames_per_au || (!count_dts && !framer.aligned()))
                 throw ReadError(Status::invalid_data, "expected one full " + audio_clock.codec +
                                 " AU per fragmented MP4 sample", packet.offset);
             // The index checks individual durations and cumulative phase
@@ -134,8 +143,8 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         if (!track.fragmented) set_media_duration(media_ticks, clock, end);
     }
 
-    // Count each lace separately so no partial AU straddles its boundary.
-    // The whole Block contributes one timestamp and one PCM crop.
+    // Count each lace in order. A TrueHD AU belongs to the lace that holds its
+    // first byte. The whole Block contributes one timestamp and one PCM crop.
     bool read_block(const ooa::container::Packet& first) {
         const auto packets = std::span(track.packets).subspan(next_packet, first.lace_count);
         const auto pos = static_cast<std::int64_t>(mkv ? first.block_offset : first.offset);
@@ -149,12 +158,13 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
             if (next_packet || packet.lace_index || !count_dts)
                 reader.packet(track, packet, buffer, packet.lace_index != 0);
             const auto payload = std::span(buffer).subspan(begin);
-            if (mkv && !packet.lace_index && !check_block_clock(payload, pos, mkv->pts(*first.pts), clock))
+            if (mkv && !packet.lace_index &&
+                !check_block_clock(payload, pos, mkv->pts(*first.pts), clock, count_dts || framer.aligned()))
                 return false;
             const auto rate = audio_clock.pcm.den;
             const AuClock au{static_cast<unsigned>(rate), audio_clock.frames_per_au};
             const auto count = count_dts ? count_dts(payload, pos, au, track.fragmented)
-                                         : timing::truehd_samples(payload, rate, packet.offset);
+                                         : framer.count(payload, rate, packet.offset);
             lace_frames[packet.lace_index] = count;
             frames += count;
         }
@@ -187,6 +197,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
             return payload;
         }
         ended = true;
+        if (!count_dts) framer.finish();
         if (position < timeline.minimum_frames) throw ReadError(Status::invalid_data, "MP4 edit extends past the audio track");
         if (segment && !segment->pts) throw std::runtime_error("TrueHD segment not found");
         return {};
@@ -203,6 +214,53 @@ TruehdContainer::~TruehdContainer() = default;
 
 std::optional<std::int64_t> TruehdContainer::segment_pts() const {
     return state_->segment ? state_->segment->pts : std::nullopt;
+}
+
+std::span<const std::uint8_t> TruehdContainer::next(const PacketSink& sink) {
+    auto& s = *state_;
+    // The carried head of an AU begins the next delivery.
+    s.units.erase(s.units.begin(), s.units.end() - static_cast<std::ptrdiff_t>(s.carried));
+    std::size_t cursor = 0; // Start of the first incomplete AU.
+    std::int64_t complete = 0;
+    for (;;) {
+        const auto packet = TimedAudioInput::next();
+        // The packet counter has verified that the last AU completed.
+        if (packet.empty()) return {};
+        if (sink) sink(packet_file_offset(), packet.size());
+        const auto begin = s.units.size();
+        s.units.insert(s.units.end(), packet.begin(), packet.end());
+        for (;;) {
+            if (s.sources && cursor >= begin)
+                s.sources->push_back({s.delivered_bytes + cursor, s.packets, cursor - begin,
+                                      packet_position(), packet_pts()});
+            const auto left = s.units.size() - cursor;
+            if (left < 2) break;
+            const auto length = 2u * (ooa::read_be<std::uint16_t>(s.units.data() + cursor) & 0xfffu);
+            if (length < 8) throw ReadError(Status::invalid_data, "invalid TrueHD AU length");
+            if (length > left) break;
+            cursor += length;
+            ++complete;
+        }
+        ++s.packets;
+        if (complete) break;
+    }
+    s.carried = s.units.size() - cursor;
+    s.delivered += complete * s.audio_clock.frames_per_au;
+    s.delivered_bytes += cursor;
+    return std::span(s.units).first(cursor);
+}
+
+std::int64_t TruehdContainer::delivered_position() const { return state_->delivered; }
+
+void TruehdContainer::track_sources() { state_->sources.emplace(); }
+
+std::optional<TruehdContainer::AuSource> TruehdContainer::source(std::uint64_t elementary) {
+    auto& sources = state_->sources.value();
+    while (!sources.empty() && sources.front().elementary < elementary) sources.pop_front();
+    if (sources.empty() || sources.front().elementary != elementary) return {};
+    const auto found = sources.front();
+    sources.pop_front();
+    return found;
 }
 
 std::uint64_t TruehdContainer::leading_silence() const { return state_->timeline.windows.front().silence_before; }

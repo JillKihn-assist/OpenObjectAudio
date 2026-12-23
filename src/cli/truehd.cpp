@@ -72,6 +72,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     // inspect reports the coded track once and exports no samples.
     if (request.command == "inspect" || request.command == "tracks" || request.command == "programmes")
         input.skip_replays();
+    if (request.command == "inspect") input.track_sources();
     // MP4 edits that replay media restore copies of the reader. A copy
     // taken before the reader exists is a fresh reader.
     using Reader = std::unique_ptr<ooa_truehd_reader, decltype(api.truehd_destroy)>;
@@ -220,12 +221,22 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         }
         if (!block.filter_tail) {
             ++units;
-            if (inspect)
-                emit(*report, {{"type","frame"},{"source_byte_offset",block.source_byte_offset},
-                               {"output_sample",block.output_sample},{"frames",block.frames},
-                               {"channels",block.channels},{"presentation",block.presentation},
-                               {"substream_mask",block.substream_mask},{"oamd_bytes",block.oamd_bytes},
-                               {"sample_offset",block.offset_known ? json::value(block.sample_offset) : nullptr}});
+            if (inspect) {
+                json::object row{{"type","frame"},{"source_byte_offset",block.source_byte_offset},
+                                 {"output_sample",block.output_sample},{"frames",block.frames},
+                                 {"channels",block.channels},{"presentation",block.presentation},
+                                 {"substream_mask",block.substream_mask},{"oamd_bytes",block.oamd_bytes},
+                                 {"sample_offset",block.offset_known ? json::value(block.sample_offset) : nullptr}};
+                // A container packet can end inside an AU. Name the one
+                // that holds its first byte, and that packet's timestamp.
+                if (const auto first = input.source(block.source_byte_offset)) {
+                    row["packet"] = first->packet;
+                    row["packet_position"] = first->position;
+                    row["packet_offset"] = first->offset;
+                    row["packet_pts"] = first->pts ? json::value(*first->pts) : json::value(nullptr);
+                }
+                emit(*report, std::move(row));
+            }
         }
         // The filter tail supplies the last delayed media samples. Its
         // remaining decay is outside the selected track.

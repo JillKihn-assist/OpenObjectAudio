@@ -36,17 +36,20 @@ def edit_list(*edits, version=0):
 
 
 def mp4(*tracks, movie_clock=48000, elst=None, rate=48000, channels=8, group=1):
-    """One chunk per mlpa track. Starts in PCM frames, extents in movie ticks."""
+    """One chunk per mlpa track. Starts in PCM frames, extents in movie ticks.
+    An optional fifth item gives the PCM frames of each sample, if a sample
+    does not hold exactly one AU."""
     ftyp = box('ftyp', b'isom' + words(0) + b'isomiso6dby1')
     matrix = words(65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30)
-    duration = max(extent for _, _, _, extent in tracks)
+    duration = max(track[3] for track in tracks)
     movie = full('mvhd', words(0, 0, movie_clock, duration, 65536) + b'\x01\x00' + bytes(10)
                  + matrix + bytes(24) + words(len(tracks) + 1))
     handler = full('hdlr', words(0) + b'soun' + bytes(12) + b'audio\0')
     dref = full('dref', words(1) + box('url ', words(1)))
     payload = bytearray()
-    for index, (samples, clock, start, extent) in enumerate(tracks, 1):
-        ticks = [round(i * AU_FRAMES[rate] * clock / rate) for i in range(len(samples) + 1)]
+    for index, (samples, clock, start, extent, *frames) in enumerate(tracks, 1):
+        counts = frames[0] if frames else [AU_FRAMES[rate]] * len(samples)
+        ticks = [round(sum(counts[:i]) * clock / rate) for i in range(len(samples) + 1)]
         if group > 1:
             samples = [b''.join(samples[i:i+group]) for i in range(0, len(samples), group)]
             ticks = ticks[:-1:group] + ticks[-1:]
@@ -73,6 +76,26 @@ def mp4(*tracks, movie_clock=48000, elst=None, rate=48000, channels=8, group=1):
         movie += box('trak', tkhd + edits + box('mdia', mdhd + handler + minf))
         payload.extend(b''.join(samples))
     return ftyp + box('mdat', payload) + box('moov', movie)
+
+
+def cut(raw, *offsets):
+    """Split an elementary stream at byte offsets, irrespective of AUs. Also
+    give the PCM frames counted for each piece: those of the AUs whose first
+    byte it holds."""
+    edges = [0, *offsets, len(raw)]
+    starts, at = [], 0
+    while at < len(raw):
+        starts.append(at)
+        at += 2 * (int.from_bytes(raw[at:at + 2], 'big') & 0xfff)
+    pieces = [raw[a:b] for a, b in zip(edges, edges[1:])]
+    frames = [AU_FRAMES[48000] * sum(a <= x < b for x in starts) for a, b in zip(edges, edges[1:])]
+    return pieces, frames
+
+
+def clock(frames, rate=48000, scale=1000):
+    """Timestamps of the pieces from cut(): the first AU that starts in each,
+    or the next one after a piece holding only the middle of an AU."""
+    return [round(sum(frames[:i]) * scale / rate) for i in range(len(frames))]
 
 
 def audible(raw, spans, stride):
@@ -199,10 +222,10 @@ class ContainerTests(SeekCase):
             self.assertEqual((summary['segment_pts'], summary['time_base']), (124, [1, 2000]))
 
     def test_matroska_lace_access_unit_boundary(self):
-        # The Block concatenates to a valid elementary stream, but the first
-        # lace ends inside an AU.
+        # The first lace ends two bytes before the end of AU 0. The second
+        # lace completes it and holds the remaining AUs.
         split = len(self.aus[0]) - 2
-        self.check(matroska((0, [self.raw[:split], self.raw[split:]], 0, 'xiph', 8)), None)
+        self.check(matroska((0, [self.raw[:split], self.raw[split:]], 0, 'xiph', 8)), [(0, 353)])
 
     def test_matroska_header_stripping_per_lace(self):
         # These consecutive major syncs have identical two-byte AU headers.
@@ -700,6 +723,109 @@ class ContainerTests(SeekCase):
         expected = audible(ears, [(300, 353), 5, (40, 100), 2, (300, 353), 7], 8)
         self.check_tool(data, command, expected)
         self.check_tool(data, [*command, '--start-sample', '172', '--frames', '8'], expected[172*8:])
+
+    def starts(self):
+        """First byte of each AU in the elementary stream. AU 8 restarts."""
+        return [sum(map(len, self.aus[:i])) for i in range(len(self.aus))]
+
+    def test_split_access_units(self):
+        o = self.starts()
+        cases = {
+            # The 12-bit length of AU 1 straddles two Blocks.
+            'one AU over four packets': (o[1] + 1, o[1] + 300, o[1] + 700),
+            # Splits inside the major sync word and before its rate nibble.
+            'restart header': (o[8] + 5, o[8] + 8, o[8] + 9),
+            'tail, three AUs and a head': (o[2] + 400, o[6] + 10),
+            'packet ends on an AU boundary': (o[3], o[5] + 2),
+        }
+        for name, offsets in cases.items():
+            pieces, frames = cut(self.raw, *offsets)
+            with self.subTest(case=name):
+                self.check(matroska(*[(ms, piece, 0) for ms, piece in zip(clock(frames), pieces)]), [(0, 353)])
+                # An MP4 sample needs a positive duration, so one holding
+                # only the middle of an AU is rejected.
+                whole = all(frames)
+                self.check(mp4((pieces, 48000, None, 360, frames)), [(0, 353)] if whole else None)
+                self.check(mp4((pieces, 90000, 72, 264, frames)), [(72, 336)] if whole else None)
+        # Laces of one Block can also split AUs. A range starts in AU 1.
+        pieces, frames = cut(self.raw, o[1] + 10, o[1] + 500, o[3] + 7, o[6] + 300)
+        ms = clock(frames)
+        for mode in ('xiph', 'ebml'):
+            with self.subTest(lacing=mode):
+                data = matroska((0, pieces[:3], 0, mode, None), (ms[3], b''.join(pieces[3:]), 0))
+                self.check(data, [(0, 353)])
+                self.check(data, [(45, 75)], '--start-sample', '45', '--frames', '30')
+
+    def test_split_access_unit_cuts(self):
+        # Block 0 holds the first bytes of AUs 0 to 3, Block 1 those of AUs
+        # 4 to 6 and Block 2 those of AUs 7 and 8. Each Block's padding cuts
+        # only its own AUs, never the AU it completes.
+        o = self.starts()
+        (head, middle, tail), frames = cut(self.raw, o[3] + 100, o[6] + 50)
+        self.assertEqual(frames, [160, 120, 80])
+        ms = clock(frames)
+        for pads, spans in (((0, 1, 0), [(0, 232), (280, 353)]), ((0, -1, 0), [(0, 160), (208, 353)]),
+                            ((-2, 0, 0), [(96, 353)]), ((0, 0, 2), None)):
+            with self.subTest(padding=pads):
+                blocks = [(t, piece, pad * 1_000_000) for t, piece, pad in zip(ms, (head, middle, tail), pads)]
+                self.check(matroska(*blocks), spans)
+        # A packet with no AU start has no samples for its padding.
+        pieces, frames = cut(self.raw, o[1] + 100, o[1] + 500)
+        self.assertEqual(frames[1], 0)
+        ms = clock(frames)
+        for pad in (1, -1):
+            with self.subTest(continuation=pad):
+                blocks = [(ms[0], pieces[0], 0), (ms[1], pieces[1], pad * 1_000_000), (ms[2], pieces[2], 0)]
+                self.check(matroska(*blocks), None, '--frames', '1')
+
+    def test_split_access_unit_timestamps(self):
+        # At 10 µs per tick, one AU is 83 1/3 ticks, beyond the one-tick
+        # tolerance. A Block's time is that of the first AU starting in it.
+        o = self.starts()
+        pieces, frames = cut(self.raw, o[1] + 300, o[1] + 600, o[2] + 10)
+        self.assertEqual(frames, [80, 0, 40, 240])
+        scale = ebml('2ad7b1', bytes.fromhex('0f4240')), ebml('2ad7b1', (10_000).to_bytes(3, 'big'))
+        for ticks, spans in (([0, 167, 167, 250], [(0, 353)]),
+                             # Stamped with the AU that the piece continues.
+                             ([0, 83, 167, 250], None), ([0, 167, 167, 167], None)):
+            with self.subTest(ticks=ticks):
+                data = matroska(*[(t, piece, 0) for t, piece in zip(ticks, pieces)]).replace(*scale)
+                self.check(data, spans, '--frames', '1' if spans is None else '353')
+
+    def test_split_access_unit_ends(self):
+        o = self.starts()
+        pieces, frames = cut(self.raw, o[8] + 500)
+        ms = clock(frames)
+        for name, tail in (('short tail', pieces[1][:-2]), ('missing tail', b'')):
+            stream = [pieces[0]] + ([tail] if tail else [])
+            with self.subTest(case=name):
+                self.check(matroska(*[(t, piece, 0) for t, piece in zip(ms, stream)]), None, '--frames', '1')
+                self.check(mp4((stream, 48000, 0, 80, frames[:len(stream)])), None, '--frames', '1')
+        # Each programme starts with a whole restart AU in one Block and
+        # ends with its last AU. The AUs between them may be split.
+        first = fourth(THREE, 0, values=(3, 7, 1)) + minor(1, (5, 6, 7))
+        head = fourth(THREE, 0, values=(1, 2, 3))
+        tail = minor(1, (11, 12, 13))
+        command = [self.decoder, '--presentation', '3', '--segment']
+        joined = matroska((0, first[:-100], 0), (1, first[-100:], 0), (51, head + tail[:9], 0), (52, tail[9:], 0))
+        self.check_tool(joined, [*command, '0'], pcm([(3, 7, 1)] * 40 + [(5, 6, 7)] * 40))
+        self.check_tool(joined, [*command, '1'], pcm([(1, 2, 3)] * 40 + [(11, 12, 13)] * 40))
+        for name, blocks in (('unfinished programme', [(0, first[:-100], 0), (51, head, 0)]),
+                             ('split restart', [(0, first, 0), (51, head[:100], 0), (52, head[100:], 0)])):
+            with self.subTest(case=name):
+                for segment in ('0', '1'):
+                    self.check_tool(matroska(*blocks), [*command, segment], None)
+
+    def test_split_mp4_replays(self):
+        # Edit starts 40 and 200 fall in AUs whose last bytes are in the
+        # next sample, so each replay restores a state before that AU.
+        o = self.starts()
+        pieces, frames = cut(self.raw, o[1] + 300, o[5] + 100, o[7] + 10)
+        for edits, spans in ((((40, 60), (200, 50), (40, 60)), [(40, 100), (200, 250), (40, 100)]),
+                             (((300, 53), (40, 60)), [(300, 353), (40, 100)])):
+            extent = sum(duration for _, duration in edits)
+            with self.subTest(edits=edits):
+                self.check(mp4((pieces, 48000, None, extent, frames), elst=edit_list(*edits)), spans)
 
     def test_invalid_tail_does_not_publish_a_prefix(self):
         units = self.aus

@@ -165,9 +165,10 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
     uint64_t mapped{};
     if (demux) {
         for (;;) {
-            const auto packet = demux->next();
+            // Whole AUs, possibly joined from several packets. Map each
+            // demuxed packet to its file bytes as it arrives.
+            const auto packet = demux->next([&packets](uint64_t offset, size_t size) { packets.add(offset, size); });
             if (packet.empty()) break;
-            packets.add(demux->packet_file_offset(), packet.size());
             append(packet);
             // Leave the final AU pending until its exact length is known.
             const auto until = map.coded_frames - map.au_frames;

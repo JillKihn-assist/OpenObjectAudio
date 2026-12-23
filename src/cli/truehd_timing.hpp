@@ -8,6 +8,7 @@
 #include <ooa/truehd_probe.hpp>
 
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <numeric>
 #include <stdexcept>
@@ -40,25 +41,60 @@ inline TruehdRate truehd_rate(int rate) {
     throw ooa::container::ReadError(ooa::container::Status::unsupported, "unsupported TrueHD track sample rate");
 }
 
-// Count nominal frames before the demuxer distributes Block padding across
-// laces. The decoder emits only the valid prefix of a terminating AU.
-inline std::int64_t truehd_samples(std::span<const std::uint8_t> bytes, int rate, std::uint64_t offset) {
-    const auto clock = truehd_rate(rate);
-    std::int64_t count = 0;
-    while (!bytes.empty()) {
-        const auto length = bytes.size() < 2 ? 0u : 2u * (ooa::read_be<std::uint16_t>(bytes.data()) & 0xfffu);
-        if (length < 8 || length > bytes.size())
-            throw ooa::container::ReadError(ooa::container::Status::invalid_data,
-                                            "expected complete TrueHD AUs in each container packet", offset);
-        if (ooa::read_be<std::uint32_t>(bytes.data() + 4) == 0xf8726fba &&
-            (length == 8 || (bytes[8] >> 4) != clock.rate_code))
-            throw ooa::container::ReadError(ooa::container::Status::invalid_data,
-                                            "TrueHD major sync disagrees with track sample rate", offset);
-        count += clock.frames_per_au;
-        bytes = bytes.subspan(length);
+// Dolby TrueHD high-level bitstream description §5.2. A remuxed Block or MP4
+// sample can end inside an AU. Like an MPEG PES timestamp, the packet clock
+// then refers to the first AU that starts in the packet. Count each AU's
+// nominal frames once, in the packet holding its first byte, before Block
+// padding applies. The decoder emits only the valid prefix of a terminating AU.
+class TruehdFramer {
+    // The 12-bit length, and for a major sync the rate nibble at byte 8.
+    std::array<std::uint8_t, 9> head_{};
+    std::size_t seen_{}, length_{};
+    std::uint64_t open_offset_{};
+
+public:
+    std::int64_t count(std::span<const std::uint8_t> bytes, int rate, std::uint64_t offset) {
+        const auto clock = truehd_rate(rate);
+        std::int64_t count = 0;
+        for (std::size_t at = 0; at < bytes.size();) {
+            if (!seen_) {
+                count += clock.frames_per_au;
+                length_ = 0;
+                open_offset_ = offset + at;
+            }
+            if (!length_ || seen_ < std::min(length_, head_.size())) {
+                head_[seen_++] = bytes[at++];
+                if (seen_ == 2) {
+                    length_ = 2u * (ooa::read_be<std::uint16_t>(head_.data()) & 0xfffu);
+                    if (length_ < 8)
+                        throw ooa::container::ReadError(ooa::container::Status::invalid_data,
+                                                        "invalid TrueHD AU length", open_offset_);
+                }
+                if (length_ && seen_ == std::min(length_, head_.size()) &&
+                    ooa::read_be<std::uint32_t>(head_.data() + 4) == 0xf8726fba &&
+                    (length_ == 8 || (head_[8] >> 4) != clock.rate_code))
+                    throw ooa::container::ReadError(ooa::container::Status::invalid_data,
+                                                    "TrueHD major sync disagrees with track sample rate", open_offset_);
+            } else {
+                const auto n = std::min(length_ - seen_, bytes.size() - at);
+                at += n;
+                seen_ += n;
+            }
+            if (seen_ == length_) seen_ = 0;
+        }
+        return count;
     }
-    return count;
-}
+
+    // No AU continues into the next packet.
+    bool aligned() const { return !seen_; }
+
+    // The end of the track or of a Matroska programme.
+    void finish() const {
+        if (seen_)
+            throw ooa::container::ReadError(ooa::container::Status::invalid_data,
+                                            "incomplete TrueHD AU at the end of the container track", open_offset_);
+    }
+};
 
 struct MediaEdit {
     Window media;
@@ -204,8 +240,9 @@ struct Playback {
             audible_end = rescale(duration, media, pcm, Round::up);
     }
 
+    // aligned: no TrueHD AU from earlier Blocks continues into this one.
     bool check_block_clock(std::span<const std::uint8_t> bytes, std::int64_t pos,
-                           std::int64_t pts, Base clock) {
+                           std::int64_t pts, Base clock, bool aligned = true) {
         // A Block timestamp applies to the first lace. Two quantized
         // timestamps can differ by one tick from the coded sample interval.
         const bool first = anchor_pts == INT64_MIN;
@@ -220,6 +257,9 @@ struct Playback {
                 throw ooa::container::ReadError({ooa::container::Status::invalid_data, static_cast<std::uint64_t>(pos),
                                                  "discontinuous Matroska " + audio_clock.codec + " timeline"});
         }
+        if (segment && gap && !aligned)
+            throw ooa::container::ReadError({ooa::container::Status::invalid_data, static_cast<std::uint64_t>(pos),
+                                             "TrueHD AU continues across a programme boundary"});
         if (segment && (first || gap) &&
             !segment->begin(bytes, pos, pts, first, static_cast<unsigned>(audio_clock.pcm.den)))
             return false;
