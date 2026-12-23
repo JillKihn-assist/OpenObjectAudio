@@ -7,7 +7,7 @@
 | 项目 | 证据 | 判定与缺口 |
 | --- | --- | --- |
 | C 与跨语言 | [C11 安装宿主](../tests/installed/README.md)、[C++20 调用 C 表](../tests/abi/1.5/stream.cpp)、[独立 ctypes](../tests/c_api_ffi.py) 和 [Python 封装](../tests/python_wrapper_tests.py)实际调用共享库。[C 边界](../tests/c_api_allocation_tests.cpp)与 [ADM 读取](../tests/adm_c_api_allocation_tests.cpp)通过静态链接注入真实的分配异常，核对状态、句柄、位置和恢复。 | [OAMD 计划](../tests/oamd_plan_c_api_tests.cpp)在创建、首次准备和从立体声扩展到 9.1.6 时注入分配失败。替换失败后旧尾帧失效，重置并复用同一槽的 16 路 PCM 与串行渲染逐位相同。其他后端异常跨 C 边界的映射仍需验证。 |
-| 版本 | [C 前缀测试](../tests/c_api_tests.c)核对错误主次版本、未知必需标志及重复写入短输出。[ABI 1.5 宿主](../tests/abi/1.5/host.c)核对表尾前后一字节、两个不同大小的描述共用加宽步长和采样步长默认值。构建树和安装目录均运行 1.1 至 1.8 头文件编译的 C 宿主。 | 已覆盖这些前缀与协商规则。另有 [1.4 二进制](../tests/abi/1.4/clients/README.md#旧二进制)和下文的 1.5 双向换库。正式候选仍需逐平台换库记录。 |
+| 版本 | [C 前缀测试](../tests/c_api_tests.c)核对错误主次版本、未知必需标志及重复写入短输出。[ABI 1.5 宿主](../tests/abi/1.5/host.c)核对表尾前后一字节、两个不同大小的描述共用加宽步长和采样步长默认值。构建树和安装目录均运行 1.1 至 1.8 头文件编译的 C 宿主。 | 已覆盖这些前缀与协商规则。另有 [1.4 二进制](../tests/abi/1.4/clients/README.md#旧二进制)、下文的 1.5 双向换库和[稳定版验收矩阵](#稳定版验收矩阵)。正式候选仍需三平台的矩阵报告。 |
 | 输入 | [旧表流测试](../tests/abi/1.5/stream.cpp)用同一码流分别输入完整 AU、整段字节、单字节和固定种子的随机分块。AU 整包接受，字节流按消费数推进，遇到 `OOA_NEED_OUTPUT` 确认零消费，先取输出再原样重试。两路重构 PCM 覆盖预滚动和滤波尾部，按样本比较。[播放宿主](../tests/player_host.c)另对照 1、7、4096 字节分块和连续播放。 | 已覆盖三 AU 合成流和播放宿主用例。 |
 | 帧所有权 | [持续流测试](../tests/stream_lifetime_tests.cpp)在 decoder reset 和销毁后重读保留帧的 PCM、元数据和来源。[跨线程测试](../tests/abi/1.5/frame_threads.cpp)让两个线程分别持有引用并读取同一场景帧，最后由工作线程释放，通过该线程的 `operator delete` 观察句柄回收。 | 已覆盖。线程测试使用静态链接的 C 接口，回收观测限于帧句柄。 |
 | 时间 | [旧表流测试](../tests/abi/1.5/stream.cpp)从 90 kHz 时钟的 `2^53 + 1` tick 起步，以 720 kHz 整数时钟核对 48 kHz 帧时间。[原生时序](../tests/c_api_metadata_tests.cpp)核对 JOC 配置 0…4 的负起点、尾长与有效区间。[渲染测试](../tests/oamd_renderer_tests.cpp)覆盖跨帧斜坡，[场景 C 测试](../tests/scene_c_api_tests.c)覆盖时钟极值附近的单样本变化。[CLI](../tests/cli_tests.py)将同一 3072 样本输入的两种 MP4 编辑分别与原始 PCM 切片比较，并测 Matroska 整块裁剪和 raw 内容长度未知。 | 已覆盖所列时基和裁剪场景。容器裁剪归宿主，解码器交付 codec 有效区间。 |
@@ -531,8 +531,32 @@ python3 tests/abi/1.5/cross.py --old-sdk "$work/old SDK" --sdk /path/to/current-
 
 [Core 工作流](../.github/workflows/core.yml)在默认核心配置上构建固定的 1.5 实现与当前实现，并运行同一组换库测试。默认核心只验证协商、实际加载路径、帧数据与可选模块缺席时的行为。渲染输出另由完整配置覆盖。
 
+## 稳定版验收矩阵
+
+[`tools/abi_acceptance.py`](../tools/abi_acceptance.py) 以同一候选版本对照一个基线 ABI。`run` 在本机取两个已安装的 SDK，`merge` 合并多个平台的报告。[验收宿主](../tests/abi/acceptance/host.c)只依赖 ABI 1.8 起已有的入口，分别用两份安装头文件编译，四种组合各运行一次。基线须为 ABI 1.8 或更新的提交。
+
+| 阶段 | 检查 |
+| --- | --- |
+| 安装迁移 | 两个 SDK 均移到含空格的新路径后使用，已安装的文本文件不得保留原前缀。两版库的加载名（SONAME、install name 或 DLL 名）必须相同。另在一个前缀内先按基线构建宿主，再用候选覆盖安装，宿主经 RPATH 或 `PATH` 加载新库，结果须与换库运行一致。降级方向同样检查。 |
+| 版本与函数表 | 请求头文件版本、回退到 1.1、请求更高次版本和其他主版本。逐项核对 19、20、表头前后、首个指针前后、两端表长前后的写入长度和哨兵字节，以及写入范围内无空指针。 |
+| 能力语义 | 零标志查询 0–255 号功能，只允许 `OOA_OK` 或 `OOA_UNSUPPORTED`。同一库对两个宿主的回答必须相同，可识别编号必须从 0 连续，数量等于该库自己头文件的 `OOA_CAP_*` 数。候选只能在末尾追加能力名。另测未知编号、未知标志、空指针和短结构。 |
+| 后端错误 | 空配置、零采样率、越界信号、空帧、关闭的解码与渲染后端。TrueHD 截断、损坏和不支持的呈现记录状态与诊断位置。 |
+| 实际调用 | 宿主创建帧并读回，可用时渲染立体声和解码 AC-3。TrueHD 解码三种兼容呈现和第四呈现，整包与 7 字节分块的 PCM 摘要须一致。两版 Python 封装分别加载两版库，能力回答须与 C 宿主一致，`FEATURES` 须与封装自身的头文件同序。 |
+
+失败项逐条给出平台、组合、检查名、位置（`host.c` 行号、安装文件行号或工具步骤）和数值。同一宿主在两版库上读数不同但均符合合同的项列为“待评审”，不判失败，例如可用能力或 PCM 摘要的变化。报告只记录证据，冻结仍按下文另行评审。
+
+```sh
+python3 tools/abi_acceptance.py run --baseline /path/to/baseline-sdk --candidate /path/to/candidate-sdk \
+  --work "$(mktemp -d)" --report abi-linux.json --candidate-commit "$(git rev-parse HEAD)"
+python3 tools/abi_acceptance.py merge abi-linux.json abi-macos.json abi-windows.json --require linux,macos,windows
+```
+
+`merge` 要求各报告的候选头文件摘要、ABI、提交和库版本相同，并按 `--require` 检查平台齐全。[ABI 验收工作流](../.github/workflows/abi-acceptance.yml)在 Linux x64、macOS arm64 和 Windows x64 上以默认核心构建候选和基线（默认 ABI 1.99 的 `9e1e14a`），运行 `run` 并合并三份报告。默认核心不含解码和场景渲染，这两项只检查关闭时的返回值，完整 SDK 可在本机用同一命令补测。
+
+2026-12-23，Linux x86_64、GCC 13.3，以 `9e1e14a`（1.99）为基线、`cbbb946`（1.100）为候选，六个组合（含原地升级和降级）均通过，共 342 项检查，无待评审项。macOS 与 Windows 尚未实跑。
+
 ## 冻结前的决策
 
 1. 以最终头文件和库确定结构布局、常量、能力查询与错误语义。对照上述部分覆盖项补齐故障和上下文验证，列明与设计草案的差异。
 2. 每项公开操作需要两个实际消费者的行为证据。1.6 的扬声器计划由[跨线程测试](../tests/oamd_plan_c_api_tests.cpp)和 [C11 播放宿主](../tests/player_host.c)验证。后者在 1、7、4096 字节分块、5.1.4 转 9.1.6 以及 200 轮跳转中对照同步 PCM。新旧宿主的独立集成仍需按产品负载验收。
-3. 在 Linux x64、macOS arm64 和 Windows x64 上，以同一候选提交复核安装、换库和实际调用。将选定版本的头与消费者保留为后续兼容基线。首个稳定 profile 的语料、参考对照及发布条件另见 [M6 核对表](PROFILE.md#m6-核对表)。实时能力另按[测量要求](../tests/REALTIME.md)判定。
+3. 在 Linux x64、macOS arm64 和 Windows x64 上，以同一候选提交复核安装、换库和实际调用，记录按[稳定版验收矩阵](#稳定版验收矩阵)合并。将选定版本的头与消费者保留为后续兼容基线。首个稳定 profile 的语料、参考对照及发布条件另见 [M6 核对表](PROFILE.md#m6-核对表)。实时能力另按[测量要求](../tests/REALTIME.md)判定。
