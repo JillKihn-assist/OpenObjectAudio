@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "scene_binaural.hpp"
 #include "layout_mix.hpp"
+#include "sh_binaural.hpp"
 #include "../nominal_speaker.hpp"
 
 extern "C" {
@@ -133,7 +134,11 @@ struct Orientation {
 struct Instance {
     const BinauralFilterSet* filters;
     std::uint32_t block;
+    // External sets render through the library's engine, liboar's own sets
+    // through liboar.
+    const detail::ShFilterBank* bank;
     oar_t* oar{};
+    std::unique_ptr<detail::ShBinauralEngine> engine;
     // One slot for the block being collected, preceded by any retained
     // complete blocks in ring order. The separate LFE follows the bed.
     const std::size_t stride;
@@ -156,15 +161,31 @@ struct Instance {
     Planes input;
     std::uint64_t input_end{}; // Last accepted frame end plus its scene tail.
 
-    Instance(const BinauralFilterSet& set, std::uint32_t block_samples)
-        : filters(&set), block(block_samples), stride((feeds + 1) * block), blocks(stride), out(2 * std::size_t{block}) {}
+    Instance(const BinauralFilterSet& set, std::uint32_t block_samples, const detail::ShFilterBank* filter_bank)
+        : filters(&set), block(block_samples), bank(filter_bank), stride((feeds + 1) * block), blocks(stride),
+          out(2 * std::size_t{block}) {}
     ~Instance() {
         if (oar) oar_destroy(oar);
     }
     Instance(const Instance&) = delete;
     Instance& operator=(const Instance&) = delete;
 
+    [[nodiscard]] bool built() const noexcept { return oar || engine; }
+
     bool build() {
+        if (bank) {
+            // The feeds in collect() order: the 9.1.6 loudspeakers at liboar's
+            // directions, its silent LFE1 included, then the LFE source.
+            std::array<std::array<double, 2>, feeds + 1> directions{};
+            const auto layout = SceneBinauralRenderer::virtual_layout();
+            for (std::size_t c = 0; c < feeds; ++c)
+                directions[c] = c == lfe_feed ? std::array<double, 2>{45, -30}
+                                              : std::array<double, 2>{layout[c].position->azimuth,
+                                                                      layout[c].position->elevation};
+            directions[feeds] = {0, -30};
+            engine = std::make_unique<detail::ShBinauralEngine>(*bank, directions, block);
+            return true;
+        }
         oar_config_t config{ck_oar_layout_binaural, block, binaural_rate};
         oar = oar_create(&config);
         if (!oar) return false;
@@ -202,6 +223,10 @@ struct Instance {
 
     // The pose the head reaches at the end of the next block.
     bool turn(const HeadPose& pose) {
+        if (engine) {
+            engine->turn(pose);
+            return true;
+        }
         oar_metadata_t rotation{};
         rotation.type = ck_metadata_head_rotation;
         rotation.head_rotation = quaternion_t{static_cast<float>(pose.w), static_cast<float>(pose.x),
@@ -211,6 +236,10 @@ struct Instance {
     }
 
     bool filter(float* samples) {
+        if (engine) {
+            engine->process(samples, out.data());
+            return true;
+        }
         oar_metadata_t position{};
         position.type = ck_metadata_object_positions;
         position.object_positions.param_type = ck_param_constant;
@@ -324,6 +353,7 @@ struct SceneBinauralRenderer::Backend {
     std::shared_ptr<const detail::LayoutMixHistory> mix_history;
     bool retain_bed_history{};
     std::vector<std::unique_ptr<Instance>> instances; // At most one for a set.
+    std::vector<std::shared_ptr<const ExternalBinauralFilters>> externals;
     std::uint64_t position{};  // Feed samples taken.
     std::uint32_t filled{};    // Of them, in the block being collected.
     Planes ready;              // Rendered samples not yet delivered, per ear.
@@ -335,8 +365,24 @@ struct SceneBinauralRenderer::Backend {
     // One starting boundary and the end of each retained tracked block.
     std::deque<Orientation> motion;
 
-    Backend(const BinauralFilterSet& set, std::uint32_t block_samples) : block(block_samples), selected(&set) {
+    Backend(std::vector<std::shared_ptr<const ExternalBinauralFilters>> external, std::string_view name,
+            std::uint32_t block_samples)
+        : block(block_samples), externals(std::move(external)) {
+        selected = lookup(name);
         ready.resize(2);
+    }
+
+    const BinauralFilterSet* lookup(std::string_view name) const noexcept {
+        if (const auto* set = find_binaural_filter_set(name)) return set;
+        for (const auto& external : externals)
+            if (external->set().name == name) return &external->set();
+        return nullptr;
+    }
+    // The ear filters of an external set, null for liboar's.
+    const detail::ShFilterBank* bank(const BinauralFilterSet& set) const noexcept {
+        for (const auto& external : externals)
+            if (&external->set() == &set) return &external->bank();
+        return nullptr;
     }
 
     void clear() noexcept {
@@ -355,7 +401,7 @@ struct SceneBinauralRenderer::Backend {
     }
     // Whether the set has an instance, building one if needed.
     bool prepare(const BinauralFilterSet& set, std::unique_ptr<EarRenderer> scene) {
-        auto instance = std::make_unique<Instance>(set, block);
+        auto instance = std::make_unique<Instance>(set, block, bank(set));
         instance->scene = std::move(scene);
         if (!instance->build()) return false;
         instances.push_back(std::move(instance));
@@ -398,7 +444,7 @@ struct SceneBinauralRenderer::Backend {
     // Renders the collected block through every set and queues the sum.
     RenderError render_block() {
         for (auto& instance : instances)
-            if (!instance->oar && !instance->restore(motion)) return RenderError::backend_failure;
+            if (!instance->built() && !instance->restore(motion)) return RenderError::backend_failure;
         if (!head.empty()) {
             // At the start of the stream the head is already in its pose.
             if (position == block) advance_pose(0);
@@ -469,7 +515,7 @@ struct SceneBinauralRenderer::Backend {
 
 SceneBinauralRenderer::SceneBinauralRenderer(const SceneBinauralConfig& config)
     : layout_(virtual_layout()), options_(config.rendered_bed ? std::nullopt : std::optional{config.options}),
-      backend_(std::make_unique<Backend>(*find_binaural_filter_set(config.filters), config.block_samples)),
+      backend_(std::make_unique<Backend>(config.external_filters, config.filters, config.block_samples)),
       epoch_(config.epoch) {
     backend_->retain_bed_history = config.retain_bed_history || config.retain_head_poses;
     backend_->retain_head_poses = config.retain_head_poses;
@@ -484,7 +530,7 @@ std::unique_ptr<SceneBinauralRenderer> SceneBinauralRenderer::clone(std::uint64_
     SceneBinauralConfig config{.block_samples = source.block, .epoch = new_epoch,
                                .options = options_.value_or(EarRendererOptions{}), .filters = std::string(filters().name),
                                .rendered_bed = !options_, .retain_bed_history = true,
-                               .retain_head_poses = source.retain_head_poses};
+                               .retain_head_poses = source.retain_head_poses, .external_filters = source.externals};
     auto copy = std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config));
     copy->scene_delay_ = scene_delay_;
     copy->scene_tail_ = scene_tail_;
@@ -501,7 +547,7 @@ std::unique_ptr<SceneBinauralRenderer> SceneBinauralRenderer::clone(std::uint64_
     target.origin = source.origin;
     target.delay = source.delay;
     for (const auto& active : source.instances) {
-        auto instance = std::make_unique<Instance>(*active->filters, source.block);
+        auto instance = std::make_unique<Instance>(*active->filters, source.block, active->bank);
         if (active->scene) {
             instance->scene = active->scene->clone(new_epoch);
             if (active->scene.get() == source.previous_scene) target.previous_scene = instance->scene.get();
@@ -530,8 +576,15 @@ SceneBinauralSetup SceneBinauralRenderer::create(const SceneBinauralConfig& conf
     if (config.sample_rate != binaural_rate) return {RenderError::invalid_sample_rate, {}};
     if (config.block_samples < min_block || config.block_samples > max_block)
         return {RenderError::invalid_block_length, {}};
-    if (!find_binaural_filter_set(config.filters)) return {RenderError::unknown_binaural_filters, {}};
+    for (std::size_t i = 0; i < config.external_filters.size(); ++i) {
+        const auto& external = config.external_filters[i];
+        if (!external || find_binaural_filter_set(external->set().name)) return {RenderError::unknown_binaural_filters, {}};
+        for (std::size_t j = 0; j < i; ++j)
+            if (config.external_filters[j]->set().name == external->set().name)
+                return {RenderError::unknown_binaural_filters, {}};
+    }
     auto renderer = std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config));
+    if (!renderer->backend_->selected) return {RenderError::unknown_binaural_filters, {}};
     if (auto error = renderer->prepare_filters(); error != RenderError::none) return {error, {}};
     return {RenderError::none, std::move(renderer)};
 }
@@ -658,7 +711,7 @@ std::uint32_t SceneBinauralRenderer::pending_tail_samples() const noexcept {
 const BinauralFilterSet& SceneBinauralRenderer::filters() const noexcept { return *backend_->selected; }
 
 RenderError SceneBinauralRenderer::select_filters(std::string_view name) {
-    const auto* set = find_binaural_filter_set(name);
+    const auto* set = backend_->lookup(name);
     if (!set) return RenderError::unknown_binaural_filters;
     if (!rendered_ && set != backend_->selected) backend_->clear();
     backend_->selected = set;
