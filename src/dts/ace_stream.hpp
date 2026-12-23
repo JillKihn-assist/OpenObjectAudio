@@ -12,7 +12,7 @@ enum class Prediction { uniform11, unary21 };
 enum class LtsFlag { reuse, change };
 enum class Masking { peak, envelope };
 enum class Refinement { per_band, per_bin, per_bin_tail };
-enum class Partition { joint, component, centered };
+enum class Partition { joint, component, centered, slot };
 
 struct DecodeOptions {
     Prediction prediction{Prediction::uniform11};
@@ -38,7 +38,8 @@ struct Stream {
     std::array<Plane,2> spectra{};
     std::uint32_t seed{0x92D68CA2u};
     Partition direct_partition() const noexcept {
-        return options.partition == Partition::centered ? Partition::component : options.partition;
+        return options.partition == Partition::centered || options.partition == Partition::slot
+            ? Partition::component : options.partition;
     }
     float random() noexcept {
         seed ^= seed << 13;

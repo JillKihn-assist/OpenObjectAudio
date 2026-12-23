@@ -134,7 +134,12 @@ bool decode(Bits& bits, Stream& stream, unsigned budget, unsigned remaining, uns
     budget = std::min(budget, remaining);
     if (n >= 4 && depth <= 3u + stream.highres && budget > split_limit(stream, n)) {
         const auto start = bits.used();
-        const auto mode = stream.short_frame || stream.highres ? stream.direct_partition() : stream.options.partition;
+        // Experimental slot order: centre-map only nodes that cover one
+        // time slot (Table 9-92 num_blocks), in either window.
+        const auto mode = stream.highres ? stream.direct_partition()
+                        : stream.options.partition == Partition::slot
+                            ? (blocks == 1 ? Partition::centered : Partition::component)
+                        : stream.short_frame ? stream.direct_partition() : stream.options.partition;
         auto [first, second, left, right, final] = partition(bits, budget, n, log_size, mode);
         remaining -= bits.used() - start;
         auto a = out.first((n + 1) / 2);

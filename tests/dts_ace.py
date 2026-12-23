@@ -576,6 +576,10 @@ def check_partition(tool):
         summary, reordered = decode(tool, encoded('00000000', rate), partition='centered')
         if summary['vector_partition'] != 'centered' or reordered != pcm:
             raise AssertionError('centered ranks changed the four spectral lines')
+        # A long window has one time slot at every node, so slot order is centered order.
+        summary, slot = decode(tool, encoded('00000000', rate), partition='slot')
+        if summary['vector_partition'] != 'slot' or slot != pcm:
+            raise AssertionError('slot ranks differ from centered ranks in a long window')
         default, other = decode(tool, data)
         if (info['vector_partition'] != 'component' or default['vector_partition'] != 'joint'
                 or pcm == other or decode(tool, data, partition='joint') != (default, other)):
@@ -1157,6 +1161,31 @@ def check_envelope_history(tool, data, reports, options):
     print('AU 165..184 negative initial balances by coded stream:', deficits)
 
 
+def check_androidx_slot(tool, data):
+    # AU 185, first stereo pair. With direct ranks in short windows, the
+    # 12-bin sub-vectors of band 16 (one short block each) end two bits
+    # early. The third pair's bands 18 and 19 recur bit for bit, apart
+    # from 2 bits, in the first pair 7 bits earlier. Slot order ends the
+    # first pair's spectrum at 2271, where that common run ends, and leaves
+    # the saturated model-1 frames and the third pair unchanged.
+    options = dict(prediction='unary21', refinement='per-bin-tail', masking='envelope')
+    with tempfile.TemporaryDirectory() as folder:
+        ends = {}
+        for partition in ('centered', 'slot'):
+            trace = Path(folder) / f'{partition}.jsonl'
+            decode(tool, data, partition=partition, trace=trace, **options)
+            rows = [json.loads(line) for line in trace.read_text().splitlines()]
+            ends[partition] = {(r['au'], r['stream']): r['marks'] for r in rows
+                               if r['stream'] and r['au'] in (138, 162, 185, 232) and 'marks' in r}
+    a, b = ends['centered'], ends['slot']
+    if (a[185, 1][3], b[185, 1][3], a[185, 3][3], b[185, 3][3]) != (2467, 2271, 2278, 2278):
+        raise AssertionError(f'unexpected AU 185 spectrum ends {a[185, 1]}, {b[185, 1]}, {b[185, 3]}')
+    saturated = [(138, 2), (138, 4)] + [(au, pair) for au in (162, 232) for pair in range(1, 5)]
+    if any(a[key] != b[key] for key in saturated):
+        raise AssertionError('slot order moved a saturated model-1 stream')
+    print('AU 185 first pair spectrum end: centered', a[185, 1][3], 'slot', b[185, 1][3])
+
+
 def check_androidx_refinement(tool, data, reports):
     def difference(pcm, ch):
         left, right = pcm[ch::10], pcm[ch + 1::10]
@@ -1249,7 +1278,7 @@ def check_androidx(tool, path):
     # Cover the former differential failure and both sync boundaries.
     # LFE uses its own bitstream and must remain bit-exact.
     for refinement in ('per-bin', 'per-bin-tail'):
-        for partition in ('joint', 'component', 'centered'):
+        for partition in ('joint', 'component', 'centered', 'slot'):
             options = dict(prediction='unary21', refinement=refinement, partition=partition, masking='envelope')
             result, whole = decode(tool, data, **options)
             if (result['access_units'] != len(reports) or result['allocation_models'] != alt['allocation_models']
@@ -1262,6 +1291,7 @@ def check_androidx(tool, path):
                     check_envelope_history(tool, data, reports, options)
             print(f"envelope {refinement} {partition}: {result['over_budget_streams']} negative balances, "
                   f"maximum deficit {result['max_deficit_bits']} bits")
+    check_androidx_slot(tool, data)
     for report in (info, alt):
         print(report['allocation_prediction'], report['nonzero_spare_streams'], 'nonzero tails,',
               report['over_budget_streams'], 'negative initial balances')
