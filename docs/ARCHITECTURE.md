@@ -103,7 +103,7 @@ flowchart TD
 
 表中的目录是目标职责映射，迁移可随功能实现分批完成。启用 ADM 的 `libooa` 与实验性 C++ 套件的 `libooa_adm` 共享读取器实现，各自链接固定依赖并独立安装。C 接口借用宿主的同步 `read_at` 数据源，向宿主交付独立持有的帧和元数据。C++ 套件接收独占流或打开文件，公共头使用第一方和标准库类型。
 
-`OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3、DTS、IAMF 的 AAC 以及文件解封装按需链接同一套公开库。MPEG-H FD 的[只读频谱表](../third_party/ffmpeg/MPEGH.md)从相同的源码归档提取，编入 OOA。完整 CLI 通过动态加载的 `libooa` 调用 C ABI，文件适配器单独链接静态 `libavformat` 及其依赖。因此两个二进制可以各自包含同版的部分 `libavcodec` 和 `libavutil` 代码。FFmpeg 对象的分配和释放都由创建它的模块负责。原生 DTS 的 `core` 配置可独立于 FFmpeg 构建。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。OOA 负责固定高度与 [HD 对象](formats/dts.md#dts-hd-objects-v1)的原生扩展解码和逆折叠。声道解码器对照 XLL 显式位置与 ExSS 布局，按波形身份扣除折叠分量。读取器按波形索引管理目标增益历史。D0 一个声明可绑定多个前方分量，D4 可逐点混用显式系数和位置估算。宿主通过 `hd_declarations`、`hd_fold` 和 `hd_position_mask` 读取对应关系。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
+`OOA_FFMPEG_PREFIX` 选择唯一的产品 FFmpeg 版本和构建。E-AC-3 兼容解码、DTS、IAMF 的 AAC 以及文件解封装按需链接同一套公开库。原生 AC-3 / E-AC-3 后端可单独使用 KISS FFT 构建。两种后端共用节目、增益和元数据处理，具体 PCM 实现由构建配置选择。MPEG-H FD 的[只读频谱表](../third_party/ffmpeg/MPEGH.md)从相同的源码归档提取，编入 OOA。完整 CLI 通过动态加载的 `libooa` 调用 C ABI，文件适配器单独链接静态 `libavformat` 及其依赖。因此两个二进制可以各自包含同版的部分 `libavcodec` 和 `libavutil` 代码。FFmpeg 对象的分配和释放都由创建它的模块负责。原生 DTS 的 `core` 配置可独立于 FFmpeg 构建。IAMF 的 Opus/AAC 对照测试使用单独的测试配置。OOA 负责固定高度与 [HD 对象](formats/dts.md#dts-hd-objects-v1)的原生扩展解码和逆折叠。声道解码器对照 XLL 显式位置与 ExSS 布局，按波形身份扣除折叠分量。读取器按波形索引管理目标增益历史。D0 一个声明可绑定多个前方分量，D4 可逐点混用显式系数和位置估算。宿主通过 `hd_declarations`、`hd_fold` 和 `hd_position_mask` 读取对应关系。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
 
 [原生 Express](../src/dts/lbr.cpp) 与 Core 各自维护一个节目的解码状态。Express 复用 ExSS 的资产导航、静态字段继承和时长检查。LBR 组件内按块长与校验和分出音调、残差与独立低频。音调和残差使用编码带宽，合成滤波器及低频插值使用输出时钟。内嵌立体声的两个辅助声道提供反量化残差片段，原始声道各自应用增益网格和预测后合成 PCM。工作线程快照复制滤波历史、待合成频谱、预测延迟与噪声生成器状态。宿主通过原有的具名声道场景接口取样。
 
@@ -125,7 +125,7 @@ ETSI TS 103 420 V1.2.1 将基础 E-AC-3、QMF/JOC 重构、OAMD 和带时间的�
 
 据此，基础 codec 适配器必须满足：所选子流完整、声道身份明确、PCM 时间准确、重构输入的增益基准已知。基础 PCM 解码成功只能提升基础解码阶段的状态。
 
-OOA 解析原始同步帧的 BSI 和音频块语法，确定 EMDF 在 auxdata 或 skipfld 中的位区间。每个编码源通过 `libavcodec` 公开接口独立解码，OOA 负责节目选择、声道映射、增益与历史状态。元数据和 PCM 共用原始访问单元的时间与来源。[ETSI TS 102 366 H.1](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)
+OOA 解析原始同步帧的 BSI 和音频块语法，确定 EMDF 在 auxdata 或 skipfld 中的位区间。每个编码源通过原生合成器或 `libavcodec` 公开接口独立解码，OOA 负责节目选择、声道映射、增益与历史状态。元数据和 PCM 共用原始访问单元的时间与来源。[ETSI TS 102 366 H.1](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)
 
 初步后端探针已在公开样本的 audblk skip field 观察到非字节对齐 EMDF，具体实验见 [DECODER_INTEGRATION.md](DECODER_INTEGRATION.md)。成熟后端已维护的音频语法位置适合提供受控导出 hook；OOA 保留源 bit 范围和归一后的 payload，将完整音频语法状态继续交给基础后端。补丁的维护范围、许可、版本和失效条件纳入依赖准入。
 
@@ -317,7 +317,7 @@ decoder数据路径失败统一进入需reset的Error状态；已移交帧按引
 
 ## 12. 当前实现与待验证决策
 
-仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF/JOC/OAMD 原生解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame。可选组件包含原版 FFmpeg 的基础 PCM 与 OOA 的元数据解析、QMF 与流式 JOC 信号重构，以及 libear 已知场景直接声 renderer。原生床身份和参考播放位置分别声明。原生信号绑定、有效端点、端到端 DecoderSession、C 函数表和文件 CLI 已接入。完整空间属性、更多载体和稳定宿主交付继续按阶段验证。
+仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF/JOC/OAMD 原生解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame。可选组件包含原生或 FFmpeg 基础 PCM 与 OOA 的元数据解析、QMF 与流式 JOC 信号重构，以及 libear 已知场景直接声 renderer。原生床身份和参考播放位置分别声明。原生信号绑定、有效端点、端到端 DecoderSession、C 函数表和文件 CLI 已接入。完整空间属性、更多载体和稳定宿主交付继续按阶段验证。
 
 ADM/BW64 的 `adm_direct_polar_v1` 已实现原始 PCM 与来源绑定、分数采样时间线和通用场景读取。[C ABI 1.4](HOST_API.md#admbw64-的-c-接口)提供可选读取、seek、绑定元数据和 ADM 原生场景视图。渲染使用通用场景能力。[独立 C++ 套件](../tests/installed_adm/README.md)公开 Reader、SceneFrame、扬声器几何及 EarRenderer 的明确子集，要求匹配的 C++ 工具链并随版本重新编译。其余 C++ 接口继续作为内部原型演进。具体输入和处理范围见 [ADM/BW64 合同](formats/adm-bw64.md)，测试数量和平台范围以对应构建记录为准。
 

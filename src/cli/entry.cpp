@@ -16,6 +16,9 @@ int ooa_hdmi_main(int, char**);
 int ooa_files_main(int, char**);
 #else
 extern "C" int ooa_print_capabilities(int show_path);
+#ifdef OOA_EAC3_STREAM_COMMAND
+namespace cli { int eac3_stream(int, char**); }
+#endif
 #endif
 
 namespace {
@@ -35,6 +38,11 @@ void usage(std::ostream& out) {
            "  transports         List ADM transports\n"
            "  inspect, decode    Read metadata or decode audio files\n"
            "  render             Render a scene to WAVE\n"
+#elif defined(OOA_EAC3_STREAM_COMMAND)
+           "  decode             Decode AC-3 / E-AC-3 streams or WAVE to float PCM\n"
+#ifdef OOA_EAC3_RENDER_COMMAND
+           "  render             Render JOC streams to WAVE\n"
+#endif
 #endif
            "\nUse ooa COMMAND --help for details.\n";
 }
@@ -85,6 +93,12 @@ int main(int argc, char** argv) {
 #ifdef OOA_FILE_COMMANDS
     return ooa_files_main(argc, argv);
 #else
+#ifdef OOA_EAC3_STREAM_COMMAND
+    if (command == "decode") return cli::eac3_stream(argc, argv);
+#ifdef OOA_EAC3_RENDER_COMMAND
+    if (command == "render") return cli::eac3_stream(argc, argv);
+#endif
+#endif
     if (command == "capabilities") {
         if (argc == 2 || (argc == 3 && std::string_view(argv[2]) == "--library-path"))
             return ooa_print_capabilities(argc == 3);

@@ -2,7 +2,7 @@
 #pragma once
 
 #include <ooa/joc_scene_binding.hpp>
-#include <ffmpeg_eac3_decoder.hpp>
+#include <eac3_decoder.hpp>
 #include <joc_payload_selection.hpp>
 
 namespace ooa {

@@ -22,6 +22,7 @@ struct ChannelCoding {
     bool dither_only{};
     unsigned substream_id{};
     bool last_dependent = true;
+    uint16_t second_mantissa{};
 };
 
 // TS 102 366 E.1.2: 48 kHz audio blocks with uncoupled channels.
@@ -96,7 +97,8 @@ inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned fir
         if (!coding.dither_only) {
             for (unsigned ch = 0; ch < channels; ++ch) {
                 put(16, first_mantissa + 512 * ch);
-                pos += ((ch < fbw ? 73 : 7) - 1) * 16;
+                put(16, coding.second_mantissa);
+                pos += ((ch < fbw ? 73 : 7) - 2) * 16;
             }
         }
     }

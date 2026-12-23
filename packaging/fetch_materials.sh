@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-materials=${1:?Specify a destination for the Full SDK archives}
+materials=${1:?Specify a destination for the SDK archives}
+shift
 mkdir -p "$materials"
-python3 tools/build_sdk.py materials | python3 -c '
+python3 tools/build_sdk.py materials "$@" | python3 -c '
 import json, sys
 for row in json.load(sys.stdin):
     git = row.get("git")
@@ -41,4 +42,4 @@ for row in json.load(sys.stdin):
   rm -rf "$staging"
   trap - EXIT
 done
-python3 tools/build_sdk.py materials --check "$materials" > /dev/null
+python3 tools/build_sdk.py materials "$@" --check "$materials" > /dev/null

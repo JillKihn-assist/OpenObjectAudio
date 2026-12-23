@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "wave.hpp"
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -109,46 +110,5 @@ class InputFile {
     size_t ready_{};
     bool eof_{};
     uint64_t packet_end_{}, framed_end_{};
-};
-
-struct Plane {
-    const float *data;
-    uint32_t stride;
-};
-uint64_t ordered_mask(const std::vector<uint32_t> &roles);
-class WaveFile {
-  public:
-    WaveFile(const std::filesystem::path &, int rate, int channels, uint64_t ordered_wave_mask);
-    ~WaveFile();
-    WaveFile(const WaveFile &) = delete;
-    void append(std::span<const Plane> planes, uint32_t offset, uint32_t count);
-    // Movie edits may place a later decoded range before an earlier one.
-    // Destinations must partition [0, samples()) when writing completes.
-    void position(int64_t sample);
-    void silence(int64_t count);
-    void close();
-    int64_t samples() const { return written_; }
-
-  private:
-    AVFormatContext *context_{};
-    Packet packet_;
-    AVCodecContext *encoder_{};
-    AVFrame *frame_{};
-    int channels_;
-    int64_t written_{}, data_start_{};
-};
-
-// Files remain private until the decoder, renderer and all trailers succeed.
-class Outputs {
-  public:
-    explicit Outputs(const std::filesystem::path &first, bool overwrite);
-    ~Outputs();
-    std::filesystem::path stage(const std::filesystem::path &final);
-    void publish();
-
-  private:
-    std::filesystem::path directory_;
-    std::vector<std::filesystem::path> finals_;
-    bool overwrite_;
 };
 } // namespace cli

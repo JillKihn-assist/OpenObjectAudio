@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fixtures/ffmpeg/decoder_test.hpp"
+#include "fixtures/ffmpeg/eac3_audio_frames.hpp"
 #include "eac3_regions.hpp"
 
 #include <algorithm>
@@ -10,6 +11,8 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numbers>
+#include <utility>
 
 namespace {
 
@@ -229,6 +232,57 @@ void block_gain_overlap() {
     }
 }
 
+// TS 102 366 6.9.4, specialized to the first two spectral bins. Integrate
+// I0 over a full turn for an independent reference to the alpha-5 KBD window.
+void two_bin_pcm() {
+    constexpr double pi = std::numbers::pi;
+    std::array<double, 257> window{};
+    double sum = 0;
+    for (unsigned n = 0; n < window.size(); ++n) {
+        const double x = (n - 128.0) / 128;
+        const double radius = 5 * pi * std::sqrt(1 - x * x);
+        for (unsigned j = 0; j < 64; ++j)
+            sum += std::exp(radius * std::cos(2 * pi * j / 64));
+        window[n] = sum;
+    }
+    for (double& value : window) value = std::sqrt(value / sum);
+
+    struct Block { int first, second; bool short_windows; uint8_t dynrng; double scale; };
+    constexpr std::array<Block, 6> blocks{{
+        {4096, -1024, false, 0, 1}, {-2048, 4096, true, 0xe0, 0.5},
+        {1024, 2048, true, 0x20, 2}, {-1024, 0, false, 0, 1},
+        {0, -2048, true, 0, 1}, {0, 0, false, 0, 1}}};
+    Bytes au;
+    for (const auto& b : blocks)
+        au = joined(std::move(au), channel_frame(1, false, static_cast<uint16_t>(b.first), false, {},
+                    {{{31, {}, b.dynrng}, {}}}, {.short_transform_mask = b.short_windows ? 1u : 0u,
+                    .second_mantissa = static_cast<uint16_t>(b.second)}));
+    Decoder decoder({.drc_scale = 1});
+    const auto result = decode_au(decoder, au);
+    require(result.frames.size() == blocks.size(), "six single-block transforms");
+    std::array<double, 256> tail{};
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const auto& b = blocks[i];
+        const auto& pcm = result.frames[i].scene->data().planes.at(0).samples;
+        require(pcm.size() == tail.size(), "one 256-sample transform hop");
+        const auto coefficient = [&](unsigned n) {
+            if (b.short_windows) {
+                const double angle = pi * (n % 256 + 0.5) / 256;
+                return n < 256 ? -b.first * std::cos(angle) : b.second * std::sin(angle);
+            }
+            const double angle = pi * (n + 128.5) / 512;
+            return -b.first * std::cos(angle) - b.second * std::cos(3 * angle);
+        };
+        for (unsigned n = 0; n < pcm.size(); ++n) {
+            const double scale = b.scale / 16384;
+            const double sample = tail[n] + scale * coefficient(n) * window[n];
+            require(std::abs(pcm[n] - sample) < 2 * std::numeric_limits<float>::epsilon(),
+                    "two-bin long and short window reconstruction");
+            tail[n] = scale * coefficient(n + 256) * window[255 - n];
+        }
+    }
+}
+
 void native_stereo_history() {
     Decoder stereo, left, right;
     for (unsigned frame = 0; frame < 4; ++frame) {
@@ -272,6 +326,64 @@ void extended_programme_history() {
                     "extended gain and overlap on each retained and added plane");
         }
     }
+}
+
+void coupling_dither() {
+    const auto source = eac3_fixture::coupled_noise();
+    for (bool seeded : {false, true}) {
+        Decoder decoder({.cons_noisegen = seeded});
+        const auto pcm = samples(decoder, source, 6);
+        const auto& left = pcm.at(Role::front_left);
+        const auto& right = pcm.at(Role::front_right);
+        double ll = 0, rr = 0, lr = 0;
+        for (std::size_t n = 0; n < left.size(); ++n) {
+            ll += left[n] * left[n];
+            rr += right[n] * right[n];
+            lr += left[n] * right[n];
+        }
+        const double similarity = lr / std::sqrt(ll * rr);
+#ifdef OOA_EAC3_NATIVE
+        // TS 102 366 6.3.4 assigns independent draws after uncoupling.
+        require(std::abs(similarity) < 0.2, "independent upper-band dither");
+#else
+        // The pinned comparison decoder uses one noise value before uncoupling.
+        require(similarity > 0.99, "shared upper-band dither in FFmpeg 9.0.2");
+#endif
+    }
+}
+
+void snr_strategies() {
+    Decoder reference;
+    const auto expected = samples(reference, eac3_fixture::snr_offsets(0), 3);
+    require(expected.at(Role::front_left) != expected.at(Role::front_right), "distinct stereo SNR references");
+    for (unsigned strategy : {1u, 2u}) {
+        const auto coded = eac3_fixture::snr_offsets(strategy);
+#ifdef OOA_EAC3_NATIVE
+        Decoder decoder;
+        require(samples(decoder, coded, 3) == expected, "block SNR update and reuse preserve spectral values");
+#else
+        reject(access_unit(coded, 3), Status::unsupported_audio_tool);
+#endif
+    }
+
+    // Authored 48 kbit/s stereo AC-3. The first channel retains nonzero
+    // allocations with fine offset 0 because the second channel uses 1.
+    Bytes mixed{0x0b,0x77,0xc1,0xc8,0x04,0x40,0x43,0xe0,0x00,0xa1,0xe0,0x00,0xcf,0x9f,
+                0x3e,0x7c,0xf9,0xf0,0xcf,0x9f,0x3e,0x7c,0xf9,0xf1,0x96,0xf0,0x03,0x8c};
+    mixed.resize(192);
+    auto control = mixed;
+    control[26] = 0x07; // Fine offset 1 on both sides, identical allocation.
+    control[2] = 0xba;
+    control[3] = 0xa5;
+    Decoder uniform;
+    const auto planes = samples(uniform, control, 6, Role::front_right);
+    require(planes.at(Role::front_right) == std::vector<float>(1536), "silent right channel");
+#ifdef OOA_EAC3_NATIVE
+    Decoder decoder;
+    require(samples(decoder, mixed, 6, Role::front_right) == planes, "all-zero SNR shortcut is block-wide");
+#else
+    reject(mixed, Status::unsupported_audio_tool);
+#endif
 }
 
 void compatibility_noise() {
@@ -517,8 +629,11 @@ int main() {
         parsed_headers();
         programme_gain();
         block_gain_overlap();
+        two_bin_pcm();
         native_stereo_history();
         extended_programme_history();
+        coupling_dither();
+        snr_strategies();
         compatibility_noise();
         multiple_source_history();
         source_noise_isolation();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dts.hpp"
+#include "../container/sample_time.hpp"
 #include <ooa/dts_seek.hpp>
 #ifdef OOA_CLI_DTS
 #include "dts_raw.hpp"
@@ -287,7 +288,7 @@ Window hd_file_window(const ooa::dts::HdFilePresentation &file, unsigned rate) {
     // Keep sample instants in [delay, delay + original length), including
     // when the compatible Core runs at a fraction of the presentation rate.
     const auto boundary = [&](uint64_t sample) {
-        return av_rescale_rnd(static_cast<int64_t>(sample), rate, file.rate, AV_ROUND_UP);
+        return ooa::time::rescale(static_cast<int64_t>(sample), rate, file.rate, ooa::time::Round::up);
     };
     return {boundary(file.delay), boundary(file.delay + file.samples)};
 }

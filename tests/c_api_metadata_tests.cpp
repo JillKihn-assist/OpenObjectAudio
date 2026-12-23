@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/ooa.h>
 #include <ooa/oamd_renderer.hpp>
-#include "../src/backends/ffmpeg_eac3_decoder.hpp"
+#include "../src/backends/eac3_decoder.hpp"
 #include "fixtures/ffmpeg/dependent_frame.hpp"
 #include <algorithm>
 #include <array>

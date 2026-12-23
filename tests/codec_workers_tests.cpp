@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "../src/backends/ffmpeg_eac3_decoder.hpp"
+#include "../src/backends/eac3_decoder.hpp"
 #include "fixtures/dts_audio.hpp"
 #include "fixtures/ffmpeg/mono_frame.hpp"
 
@@ -19,7 +19,7 @@ int main() {
     };
     const auto start = dts(dts_fixture::Heights::original);
     const auto residual = dts(dts_fixture::Heights::residual_bed);
-    ooa::FfmpegEac3Decoder observer;
+    ooa::Eac3Decoder observer;
     ooa::DtsDecoder decoder;
     ooa::DtsDecoder reference;
     const auto first = reference.decode(start);

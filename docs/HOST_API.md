@@ -10,7 +10,7 @@
 
 原生句柄属于创建它的库实例。读取、渲染、保留和释放同一帧时使用该实例的函数表。进程加载多份动态库时，跨库传递通用场景需复制信号、元素和运动数据，在目标库通过 `frame_create` 重建，并协商所需的处理参数。切换共享库版本前先释放原实例持有的全部句柄。
 
-[SDK 构建入口](SDK_BUILD.md)默认选择 `full`。`--config core` 或省略依赖前缀的直接 CMake 构建可以创建、持有和检查合成场景帧，也支持 TrueHD 和 DTS-UHD XLL 声道床、点对象及声场的原生解码。E-AC-3 解码会话使用[原版 FFmpeg 9.0.2](../third_party/ffmpeg/README.md)和 KISS FFT。完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。扬声器渲染需要固定 libear，ISF 另需标准矩阵。
+[SDK 构建入口](SDK_BUILD.md)默认选择 `full`。`--config core` 或省略依赖前缀的直接 CMake 构建可以创建、持有和检查合成场景帧，也支持 TrueHD 和 DTS-UHD XLL 声道床、点对象及声场的原生解码。AC-3 / E-AC-3 解码会话可选[原生 PCM](formats/eac3-joc.md#原生-pcm-后端)或[原版 FFmpeg 9.0.2](../third_party/ffmpeg/README.md)，沿用相同的 C ABI。原生合成与 JOC 信号处理使用 KISS FFT。完整 JOC 场景需要经校验的 ETSI 码表与 QMF 窗。扬声器渲染需要固定 libear，ISF 另需标准矩阵。
 
 文件 CLI 复用同一 C 函数表。`tools/build_ffmpeg_backend.py --with-file-io` 构建前缀，仅启用本地文件协议。`tools/build_cli_boost.py` 从固定的 Boost 1.92.0 源码包构建 Boost.Program_options 与 Boost.JSON。下例按已有前缀配置 E-AC-3/JOC 与原生扬声器渲染。
 
@@ -1110,7 +1110,7 @@ ABI 1.5 让 C 宿主在解码前检查 IAMF 码流，并自行读取 MP4 中的 
 
 `ooa_decoder_config.presentation_source_id` 接受原生独立节目 ID `0…7`，默认选择 `0`。每个 session 解码一个节目及其按顺序排列的至多八个 dependent（ID 0…7），交付最多 16 个具名基础 PCM 声道。pending 配置和帧中的 `presentation_source_id` 保留原生 ID，`presentation_id` 为 `presentation_source_id + 1`。reset 保留选择；切换节目通过新 session 和 epoch 完成。
 
-超出 `0…7` 的选择在创建时返回 `OOA_UNSUPPORTED`。完整 AU 确认所选节目缺席时，诊断位于 `OOA_STAGE_BASE`，后端原因是 `presentation_not_found`。多个 dependent 分别补充独立位置或替换 independent 的对应位置。两个 dependent 争用同一位置、多 dependent 中出现双单声道、最终位置超过 16 个以及 converted-from-AC-3 类型按实际拓扑报告不支持。整个 AU 先验证帧边界与分组结构。音频语法、CRC、JOC 和 OAMD 仅处理所选节目，未选节目的合法额外 dependent 保留为跳过内容。OOA 解析原始帧并校验 CRC，每个编码源由独立的 libavcodec 上下文解码。[解码边界](formats/eac3-joc.md#解码边界)列出可用的音频工具和重封装对抖动噪声的影响。完整范围见[支持矩阵](SUPPORT.md)。
+超出 `0…7` 的选择在创建时返回 `OOA_UNSUPPORTED`。完整 AU 确认所选节目缺席时，诊断位于 `OOA_STAGE_BASE`，后端原因是 `presentation_not_found`。多个 dependent 分别补充独立位置或替换 independent 的对应位置。两个 dependent 争用同一位置、多 dependent 中出现双单声道、最终位置超过 16 个以及 converted-from-AC-3 类型按实际拓扑报告不支持。整个 AU 先验证帧边界与分组结构。音频语法、CRC、JOC 和 OAMD 仅处理所选节目，未选节目的合法额外 dependent 保留为跳过内容。OOA 解析原始帧并校验 CRC，每个编码源维护独立的合成、噪声与增益历史。[解码边界](formats/eac3-joc.md#解码边界)列出可用的音频工具和重封装对抖动噪声的影响。完整范围见[支持矩阵](SUPPORT.md)。
 
 1. 以 `ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api)` 获取表。检查返回状态、字段完整写入长度和所需函数指针。
 2. 清零配置并填写 `struct_size`，选择 `OOA_INSPECT`、`OOA_BASE_AUDIO` 或 `OOA_COMPLETE_SCENE`，设置初始 epoch。意图区分结构检查、基础声道 PCM 和完整原生场景。
@@ -1147,15 +1147,17 @@ JOC 尾部由 decoder_receive 交付并经过 renderer；当前直接声 rendere
 
 ABI 1.2 新增 `access_unit_probe`，供播放宿主列出节目、定位访问单元。`ooa_probe_input.bytes` 必须从独立子流 0 的同步帧开始；函数按字节流解码器的分组方式读到下一个独立子流 0 的同步帧之前，或在 `at_end` 为真时读到末尾，再按 ETSI TS 102 366 附录 F.2 检查这一访问单元。`ooa_access_unit_info` 返回其字节数、采样率、每节目样本数、同步帧数、时间组数，以及各独立节目的类型（`OOA_PROGRAMME_*`）与 dependent 数；节目 i 即 `ooa_decoder_config.presentation_source_id` 的 i。`at_end` 为假时，单元要等下一单元首个同步帧的帧头到达才算完整，此前返回 `OOA_NEED_INPUT`。截断、损坏和不支持的同步帧分别返回 `OOA_TRUNCATED`、`OOA_CORRUPT`、`OOA_UNSUPPORTED`，`error_byte_offset` 给出其位置。函数不解码、不保留状态。宿主用第一个单元列出节目，逐单元调用得到各单元的起始字节；解码器的字节流输入必须从同步帧开始，不会自行重新同步。
 
-seek 到第 k 个访问单元时，宿主以新 epoch 调用 `decoder_reset` 与 `renderer_reset`，从第 k − p 个单元的起始字节送入 p 个单元的预滚动，此时源样本时钟的零点即该单元起点，单元 k 起点之前的输出丢弃。重启后的输出与连续播放的差异来自三部分历史：
+定位到第 k 个访问单元时，宿主为 `decoder_reset` 和 `renderer_reset` 设置同一个新 epoch。从第 k − p 个单元开始顺序提交并渲染，丢弃目标样本之前的输出。重置后的源样本时钟以预滚动起点为零。选择起点时要同时考虑解码器、渲染器和元数据的历史。
 
-- **解码器**保留 E-AC-3 的 IMDCT 重叠、QMF 分析与合成的滤波历史，以及 JOC 矩阵的帧间插值。reset 后按编码源重建 FFmpeg 解码上下文，抖动噪声由各源提交给解码器的同步帧确定（`cons_noisegen`）。历史测试中，解码信号在重启后至多 1,471 个样本内与连续解码相同。
+- **解码器**按编码源重建 IMDCT 重叠、QMF 分析与合成的滤波历史，以及 JOC 矩阵的帧间插值。启用 `cons_noisegen` 时，各源同步帧决定抖动噪声。原生 E-AC-3 解码还保留各全频声道的瞬态前噪声抑制状态。按 [TS 102 366 §E.1.3.2.22 和 §E.2.7](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)，`transprocloc` 以 4 个样本为单位，最大偏移为 4,092 个样本，可指向后续同步帧。原生后端交付的 PCM 保留开头 256 个重叠合成样本。以承载声明的同步帧在这条 PCM 时间线上的起点为 S，瞬态位置为 `S + 256 + 4 × transprocloc`，最远可达 `S + 4,348`。预滚动起点须覆盖影响目标区间的瞬态声明和合成所需的前段 PCM。若起点处缺少所需 PCM，解码器可能返回 `OOA_UNSUPPORTED`。若直接跳过声明，后续单元仍可正常解码，但输出可能与连续播放不同。
 - **渲染器**：OAMD 增益斜坡。重新开始的渲染器从静音开始（`cold_start_first_target` 为零时；为一时直接取第一个更新的目标），增益与连续渲染的不同。一个更新在上一斜坡（D + 1 个样本）已经走过 k 个样本时开始，差异保留 1 − k/(D + 1)；上一斜坡已到达目标，或 D 为零时，差异消失。宿主从所渲染帧的 `frame_update` 读出 `activation` 为 `OOA_INITIAL`（渲染器的第一帧）与 `OOA_UPDATE` 的 `begin_sample`、`end_sample`，即可算出保留的比例。
 - **OAMD 元数据**：更新可以沿用前一更新的属性（增益、优先级、zone、size、screen、snap、位置与 divergence 等，原生视图中的来源为 `OOA_PREVIOUS_UPDATE`）。reset 与配置边界都清空元数据历史，此后沿用的属性没有前驱：帧来源带 `OOA_ISSUE_MISSING_PREDECESSOR`，属性来源为 `OOA_MISSING_PREDECESSOR`，渲染器用到这样的属性时以 `OOA_UNSUPPORTED` 拒绝该帧，诊断的 `property_origin` 指出缺少前驱。这一状态不随滤波收敛或斜坡完成而恢复，斜坡为零的更新、访问单元边界都不能使其恢复；只有重新编码这些属性的更新才是恢复点，此后沿用的属性取新值。
 
-因此从第 k − p 个单元重启时，输出要与连续播放逐样本相同，三项须同时成立：解码信号已经追上（下面两份素材都不到一个单元）；渲染器的斜坡差异已经消失；目标之后用到的每个沿用属性在重启后都已重新编码，即预滚动起点与目标之间有元数据恢复点。访问单元边界本身不保证第三项。宿主可在预滚动期间检查帧来源的问题：目标帧之前仍有 `OOA_ISSUE_MISSING_PREDECESSOR` 时，需要更早的起点。
+要使目标区间与连续播放逐样本一致，解码信号须已恢复，增益斜坡造成的差异须已消失，目标之后沿用的每个属性也须在预滚动期间重新编码。若目标帧之前仍出现 `OOA_ISSUE_MISSING_PREDECESSOR`，应从更早的元数据恢复点重放。这个标志只反映元数据前驱，无法判断是否跳过了瞬态声明。难以确定恢复点时，可从流首重放。
 
-所需预滚动因此由素材决定，下面的长度只适用于所测的两份素材：它们的每个访问单元都重新编码所用的属性，播放宿主在每个 seek 目标与预滚动长度下都没有遇到缺少前驱的帧，长度只由解码器与斜坡决定。没有斜坡的自写流预滚动 1 个单元即与连续播放逐样本相同。Dolby Encoding Engine 编码的 9.1.6 素材每个单元一个 1536 样本的斜坡，下一个更新恰在上一斜坡到达目标的样本开始，每个更新只把差异乘以 1/1537：预滚动 1、2 个单元后最大差异约为 3e-4 与 2e-7，3 个单元后逐样本相同。更新跨单元沿用属性的素材，恢复点可能更远，须按上面三项判断。
+[原生瞬态回归](../tests/eac3_transient_tests.cpp)使用 4 个 AU，每个 AU 包含 6 个单块同步帧。第 0 个 AU 的最后一个同步帧从样本 1,280 开始，声明 `transprocloc = 1023`、`transproclen = 240`。瞬态位于样本 5,628，落在第 3 个 AU 内。定位至这个 AU 时，预滚动 2 个 AU 的 PCM 与省略声明的对照一致，包含第 0 个 AU 的重放才与连续解码逐样本一致。
+
+[播放宿主实测](VALIDATION.md#播放宿主)中的两份素材在每个 AU 重新编码所用属性，解码信号在重启后至多 1,471 个样本内与连续解码相同。无斜坡的自写流预滚动 1 个 AU 即逐样本一致。Dolby Encoding Engine 编码的 9.1.6 素材每个 AU 有一段 1,536 样本的斜坡，下一次更新恰在斜坡到达目标时开始，每次将差异缩小到原来的 1/1537。预滚动 1、2 个 AU 后最大差异约为 3e-4 与 2e-7，3 个 AU 后逐样本相同。各组预滚动长度仅适用于所测素材。
 
 切换目标布局时，宿主在帧边界销毁原渲染器，为新布局新建渲染器。宿主可以保留最近几帧（`frame_retain`），先依次送入新渲染器并丢弃其输出，再送入切换帧。差异规则同上：在上述 9.1.6 素材上，不送入旧帧时最大差异约为 0.26，送入 1、2 帧后约为 1.7e-4、1.2e-7，送入 3 帧后逐样本相同。
 

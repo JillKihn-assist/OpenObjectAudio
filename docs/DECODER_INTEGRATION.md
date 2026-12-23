@@ -1,6 +1,6 @@
 # 基础解码与宿主接入设计
 
-E-AC-3 同步帧、元数据位区间与子流绑定由 OOA 解析。FFmpeg 9.0.2 的 libavcodec 浮点解码器输出基础声道 PCM。场景重构与渲染由 OOA 完成。公开类型、状态与所有权见[宿主接口](HOST_API.md)。
+E-AC-3 同步帧、元数据位区间与子流绑定由 OOA 解析。[原生 PCM 后端](formats/eac3-joc.md#原生-pcm-后端)使用 KISS FFT 进行合成。Full 默认采用 FFmpeg 9.0.2 的浮点解码器。场景重构与渲染由 OOA 完成。公开类型、状态与所有权见[宿主接口](HOST_API.md)。
 
 ## 依赖选择
 
@@ -16,7 +16,7 @@ FFmpeg[许可说明](https://ffmpeg.org/legal.html)区分默认LGPL与启用GPL�
 
 早期日志探针在 Apple 样本的 3,076 个 AU 中均定位到第三个音频块的 skip 字段，auxdatae 均为 0。首个字段位于同步帧第 9478 位，长度 226 字节，包含 4 字节同步头和 222 字节容器。全片起点覆盖全部八种字节内偏移。
 
-[解码工作线程](../src/backends/ffmpeg_eac3_decoder.cpp)为每个编码源维护独立的 libavcodec 上下文。普通 ID 0 同步帧按原样提交。独立节目 ID 1…7、dependent 或需要显式语法的帧使用临时解码副本，保留编码音频并更新受影响的块位置、帧长与 CRC。诊断和元数据的位坐标始终指向原始输入。启用 `cons_noisegen` 时，抖动种子由实际提交的包决定，重封装可能改变低电平噪声。动态增益在 OOA 中按块处理重叠区，浮点舍入可与解码器内部施加增益的结果略有差异。
+[解码工作线程](../src/backends/eac3_decoder.cpp)按编码源维护独立的合成历史。[FFmpeg 适配器](../src/backends/ffmpeg_pcm.cpp)使用独立的 libavcodec 上下文。普通 ID 0 同步帧按原样提交。独立节目 ID 1…7、dependent 或需要显式语法的帧使用临时解码副本，保留编码音频并更新受影响的块位置、帧长与 CRC。诊断和元数据的位坐标始终指向原始输入。启用 `cons_noisegen` 时，抖动种子由实际提交的包决定，重封装可能改变低电平噪声。动态增益在 OOA 中按块处理重叠区，浮点舍入可与解码器内部施加增益的结果略有差异。
 
 OOA 按原生 ID 0…7 选择一个独立节目和至多八个 ID 0…7 dependent，包括普通 AC-3 core 与 E-AC-3 dependent 的组合。每子流持有独立噪声及音频历史，按原生 channel map 执行新增或替换；AC-3 的两个 CRC 分区分别验证。多个 dependent 的最后一个提供扩展呈现的 DRC，前序 dependent 保持相应增益字段缺席。每个编码源独立维护 overlap、窗和噪声历史；dependent 可替换 independent 的对应位置，dependent 之间位置相争及多 dependent 双单声道按支持边界返回诊断。最终基础呈现最多 16 个具名位置。未选节目通过完整 AU 结构验证后跳过，所选原始字节、CRC 和身份保持原值。相关源码：[parser限制](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3_parser.c#L130)、[音频block skip入口](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1262)、[dependent处理](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1550)。
 

@@ -28,7 +28,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | bit reader / E-AC-3 / EMDF | 内部实现与行为验证 | AC-3/E-AC-3 前缀、增量分帧、AU 分组和 EMDF 容器；固定后端负责所支持音频语法及 CRC |
 | scene / speaker geometry | 内部实现与行为验证 | 拥有型 frame、原始 ramp、源身份/播放参考/目标几何；可选直接声 renderer |
 | 语料登记与验证 | 离线工具 | 本地文件来源、许可声明、大小和哈希；格式正确性单独验证 |
-| 基础解码后端 | 固定 FFmpeg worker 已接入 | 最多八个 dependent、16 个具名位置、末端 DRC 与逐源历史已接入；更多真实编码组合继续验收 |
+| 基础解码后端 | 原生 AC-3 / E-AC-3 与 FFmpeg 后端均已接入 | 最多八个 dependent、16 个具名位置、末端 DRC 与逐源历史已接入；更多真实编码组合继续验收 |
 | JOC 参数与信号 | 内部实现与行为验证 | 参数、QMF、配置 0/1/2、48 kHz 具名相位模型、clip gain 恢复、LFE 对齐与排空；其他移相采样率与缺行继续准入 |
 | OAMD | 原生解析与行为验证 | 节目、槽位、属性来源、时间及原始元素；语法歧义具有显式诊断 |
 | 原生房间 renderer | 默认 S420/S448 v2，可选 OOA room v1、OOA ISF reference v1、9.1.6 投影和有符号重叠 | 共享空间端点和增益过渡。room v1 提供床、动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim。ISF reference v1 以固定 5.1.4 参考矩阵实现 ISF 角向控制的工程近似。标准兼容、商业参考和自定义扬声器阵列各有独立验收范围。见[支持矩阵](SUPPORT.md#原生渲染算法) |
@@ -60,7 +60,7 @@ JOC 原生 C/C++ 和 CLI 支持 7.1.4 的 12 路、[7.1.6 和 9.1.4 的 14 路](
 
 首选评估 `libavcodec`，复用成熟基础解码。固定完整源码版本、构建选项和依赖闭包；参考实现和生产依赖分别登记。候选配置和已有问题见 [DECODER_INTEGRATION.md](DECODER_INTEGRATION.md)。
 
-OOA 从 auxdata 与 audblk skipfld 解析有界 payload，保留非字节对齐的原始 bit 范围。原版 FFmpeg 9.0.2 经公开 API 输出基础 PCM。当前解码支持选择独立节目 ID 0…7 及其至多八个 ID 0…7 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个节目的实际 PCM、所选元数据、时标和配置边界由合成分组输入验证；多 dependent 的最终 DRC、逐源历史和 16 个具名位置具有合成信号对照。dependent 之间相争位置、双单声道及更广的真实编码组合继续单独验收。
+OOA 从 auxdata 与 audblk skipfld 解析有界 payload，保留非字节对齐的原始 bit 范围。[原生后端](formats/eac3-joc.md#原生-pcm-后端)与原版 FFmpeg 9.0.2 均可输出基础 PCM。后续验证重点为增强耦合最低频带、非零保留载荷、历史半采样率与更多独立节目样本。当前解码支持选择独立节目 ID 0…7 及其至多八个 ID 0…7 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个节目的实际 PCM、所选元数据、时标和配置边界由合成分组输入验证；多 dependent 的最终 DRC、逐源历史和 16 个具名位置具有合成信号对照。dependent 之间相争位置、双单声道及更广的真实编码组合继续单独验收。
 
 **验收**：
 

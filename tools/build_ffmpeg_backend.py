@@ -37,9 +37,8 @@ OPUS_REFERENCE_OPTIONS = [
     "--enable-decoder=opus", "--enable-encoder=aac", "--enable-decoder=aac",
 ]
 FILE_IO_OPTIONS = [
-    "--enable-avformat", "--enable-protocol=file", "--enable-decoder=truehd",
-    "--enable-demuxer=ac3,eac3,mov,matroska,wav", "--enable-muxer=wav",
-    "--enable-encoder=pcm_f32le",
+    "--enable-avformat", "--enable-protocol=file",
+    "--enable-demuxer=ac3,eac3,mov,matroska,wav",
 ]
 
 
@@ -85,7 +84,7 @@ def main():
                         help="build replaceable macOS dylibs with @rpath install names")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--with-file-io", action="store_true",
-                         help="include local media demuxing and float WAVE export")
+                         help="include local media demuxing")
     profile.add_argument("--opus-reference", action="store_true",
                          help="build only the reference codecs of the IAMF tests: FFmpeg's Opus decoder "
                               "and AAC encoder and decoder")

@@ -9,6 +9,8 @@ set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 option(OOA_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(OOA_BUILD_IO "Build the file I/O C API when the FFmpeg file backend is available" ON)
 option(OOA_BUILD_FUZZERS "Link the parser fuzz targets with libFuzzer (Clang)" OFF)
+option(OOA_EAC3_NATIVE "Decode AC-3 and E-AC-3 with the native KISS FFT backend" OFF)
+set(OOA_EAC3_AHT_TABLES_DIR "" CACHE PATH "Optional VQ tables from tools/extract_eac3_aht.py")
 set(OOA_FFMPEG_PREFIX "" CACHE PATH "Prefix built by tools/build_ffmpeg_backend.py")
 set(OOA_KISSFFT_PREFIX "" CACHE PATH "Prefix built by tools/build_kissfft.py")
 option(OOA_BUILD_JOC_SIGNAL "Build JOC signal reconstruction when KISS FFT is available" ON)
@@ -34,7 +36,7 @@ set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/b
 set(OOA_ZLIB_PREFIX "" CACHE PATH "Private zlib prefix built by third_party/zlib for compressed BW64 XML")
 
 include(third_party/OOAReleasePaths.cmake)
-ooa_release_paths(${OOA_FFMPEG_PREFIX} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
+ooa_release_paths(${OOA_EAC3_AHT_TABLES_DIR} ${OOA_FFMPEG_PREFIX} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
     ${OOA_DTS_CORE_TABLES_DIR} ${OOA_DTS_ACE_TABLES_DIR} ${OOA_AC4_ASF_TABLES_DIR} ${OOA_AC4_AJOC_TABLES_DIR}
     ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
     ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX} ${OOA_ZLIB_PREFIX})
@@ -405,11 +407,38 @@ if(OOA_LIBEAR_PREFIX)
 endif()
 
 include(GNUInstallDirs)
+if(BUILD_TESTING)
+    add_executable(ooa_audio_math_tests tests/audio_math_tests.cpp)
+    target_compile_features(ooa_audio_math_tests PRIVATE cxx_std_20)
+    add_test(NAME ooa.audio_math COMMAND ooa_audio_math_tests)
+    add_executable(ooa_sample_time_tests tests/sample_time_tests.cpp)
+    target_compile_features(ooa_sample_time_tests PRIVATE cxx_std_20)
+    add_test(NAME ooa.sample_time COMMAND ooa_sample_time_tests)
+endif()
+
+if(OOA_EAC3_NATIVE AND NOT TARGET kissfft::kissfft-double)
+    message(FATAL_ERROR "OOA_EAC3_NATIVE requires OOA_KISSFFT_PREFIX")
+endif()
+if(OOA_EAC3_NATIVE OR OOA_FFMPEG_PREFIX OR BUILD_TESTING)
+    add_library(ooa_wave STATIC src/cli/wave.cpp src/cli/wave_input.cpp)
+    target_link_libraries(ooa_wave PUBLIC ooa)
+    set_target_properties(ooa_wave PROPERTIES CXX_EXTENSIONS OFF)
+    if(BUILD_TESTING)
+        add_executable(ooa_wave_writer_tests tests/wave_writer_tests.cpp)
+        target_link_libraries(ooa_wave_writer_tests PRIVATE ooa_wave)
+        add_test(NAME ooa.wave_writer COMMAND ooa_wave_writer_tests)
+        add_executable(ooa_wave_input_tests tests/wave_input_tests.cpp)
+        target_link_libraries(ooa_wave_input_tests PRIVATE ooa_wave)
+        add_test(NAME ooa.wave_input COMMAND ooa_wave_input_tests
+            "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3" "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+    endif()
+endif()
+
 if(OOA_FFMPEG_PREFIX)
     include(cmake/OOAFfmpeg.cmake)
     if(TARGET ooa_ffmpeg_file_io)
         add_library(ooa_container_io STATIC src/cli/media.cpp)
-        target_link_libraries(ooa_container_io PUBLIC ooa ooa_ffmpeg_file_io)
+        target_link_libraries(ooa_container_io PUBLIC ooa_wave ooa_ffmpeg_file_io)
         set_target_properties(ooa_container_io PROPERTIES CXX_EXTENSIONS OFF)
         add_library(ooa_timed_audio STATIC src/cli/timed_audio.cpp)
         target_link_libraries(ooa_timed_audio PUBLIC ooa PRIVATE ooa_container_io)
@@ -419,29 +448,38 @@ if(OOA_FFMPEG_PREFIX)
             target_link_libraries(ooa_truehd_render_command PRIVATE ooa_timed_audio)
         endif()
     endif()
+endif()
+
+if(OOA_EAC3_NATIVE OR TARGET ooa_ffmpeg_dependencies)
     add_library(ooa_eac3_backend STATIC
-        src/backends/ffmpeg_eac3_decoder.cpp
+        src/backends/eac3_decoder.cpp
         src/backends/eac3_header.cpp
         src/backends/eac3_allocation.cpp
         src/backends/eac3_regions.cpp
         src/backends/joc_payload_selection.cpp)
-    target_link_libraries(ooa_eac3_backend PUBLIC ooa PRIVATE ooa_ffmpeg_dependencies)
+    target_link_libraries(ooa_eac3_backend PUBLIC ooa)
+    if(OOA_EAC3_NATIVE)
+        include(cmake/OOANativeEac3.cmake)
+    else()
+        target_sources(ooa_eac3_backend PRIVATE src/backends/ffmpeg_pcm.cpp)
+        target_link_libraries(ooa_eac3_backend PRIVATE ooa_ffmpeg_dependencies)
+    endif()
     target_include_directories(ooa_eac3_backend PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/backends>"
     )
     set_target_properties(ooa_eac3_backend PROPERTIES CXX_EXTENSIONS OFF)
     if(BUILD_TESTING)
-        add_executable(ooa_ffmpeg_observer_tests tests/ffmpeg_observer_tests.cpp)
-        target_link_libraries(ooa_ffmpeg_observer_tests PRIVATE ooa_eac3_backend ooa_ffmpeg_dependencies)
-        set_target_properties(ooa_ffmpeg_observer_tests PROPERTIES CXX_EXTENSIONS OFF)
-        add_test(NAME ooa.ffmpeg_observer COMMAND ooa_ffmpeg_observer_tests)
+        add_executable(ooa_eac3_regions_tests tests/eac3_regions_tests.cpp)
+        target_link_libraries(ooa_eac3_regions_tests PRIVATE ooa_eac3_backend)
+        set_target_properties(ooa_eac3_regions_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.eac3_regions COMMAND ooa_eac3_regions_tests)
 
-        add_executable(ooa_ffmpeg_dependent_tests tests/ffmpeg_dependent_tests.cpp)
-        target_link_libraries(ooa_ffmpeg_dependent_tests PRIVATE ooa_eac3_backend ooa_ffmpeg_dependencies)
-        target_compile_definitions(ooa_ffmpeg_dependent_tests PRIVATE
+        add_executable(ooa_eac3_dependent_tests tests/eac3_dependent_tests.cpp)
+        target_link_libraries(ooa_eac3_dependent_tests PRIVATE ooa_eac3_backend)
+        target_compile_definitions(ooa_eac3_dependent_tests PRIVATE
             OOA_TEST_COUPLED_CORE="${PROJECT_SOURCE_DIR}/tests/fixtures/ffmpeg/coupled_core.ac3")
-        set_target_properties(ooa_ffmpeg_dependent_tests PROPERTIES CXX_EXTENSIONS OFF)
-        add_test(NAME ooa.ffmpeg_dependent COMMAND ooa_ffmpeg_dependent_tests)
+        set_target_properties(ooa_eac3_dependent_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.eac3_dependent COMMAND ooa_eac3_dependent_tests)
 
         add_executable(ooa_eac3_decoder_tests tests/eac3_decoder_tests.cpp)
         target_link_libraries(ooa_eac3_decoder_tests PRIVATE ooa_eac3_backend)

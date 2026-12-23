@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "../src/backends/ffmpeg_eac3_decoder.hpp"
+#include "../src/backends/eac3_decoder.hpp"
 #include "fixtures/ffmpeg/dependent_frame.hpp"
 
 #include <algorithm>
@@ -75,7 +75,7 @@ Eac3DecodeResult mixed_metadata_au() {
     const auto aux_start = set_aux(second.bytes, fields, 3);
     Bytes au = first.bytes;
     append(au, swap_words(second.bytes));
-    FfmpegEac3Decoder decoder({}, 21, -256);
+    Eac3Decoder decoder({}, 21, -256);
     auto result = decoder.decode(au, 9, 4000);
     CHECK(result && result.accepted_bytes == au.size() && result.frames.size() == 2);
     CHECK(result.frames[0].scene->data().info.start_sample == -256);
@@ -146,7 +146,7 @@ void source_extension_marker() {
         }
         return frame.bytes;
     };
-    FfmpegEac3Decoder decoder;
+    Eac3Decoder decoder;
     const auto check_group = [&](Bytes primary, const Bytes& dependent, bool expected) {
         append(primary, dependent);
         const auto result = decoder.decode(primary, 0, 0);
@@ -174,7 +174,7 @@ void ac3_presentation() {
     for (auto map : {0x4000u, 0x1000u}) {
         auto dependent = tone(true, 112, map);
         const auto aux_start = set_aux(dependent, container(), 0);
-        FfmpegEac3Decoder whole, independent, extension;
+        Eac3Decoder whole, independent, extension;
         for (int group = 0; group < 4; ++group) {
             const bool swap_core = group % 2;
             Bytes mixed = swap_core ? swap_words(core) : core;
@@ -217,7 +217,7 @@ void ac3_presentation() {
         }
     }
 
-    FfmpegEac3Decoder decoder;
+    Eac3Decoder decoder;
     const auto initial = decoder.decode(core, 0, 0);
     CHECK(initial);
     const auto switched = decoder.decode(donor, 1, core.size());
@@ -256,7 +256,7 @@ void lifecycle() {
     eac3_fixture::write(bytes, 45, 5, 27);
     eac3_fixture::update_crc(bytes);
     const Eac3DecoderOptions playback{0.5, true, -31, true};
-    FfmpegEac3Decoder decoder(playback, 5, 100), fresh(playback, 6, -200);
+    Eac3Decoder decoder(playback, 5, 100), fresh(playback, 6, -200);
     const auto baseline = fresh.decode(bytes, 1, 0);
     CHECK(baseline);
     const auto first = decoder.decode(bytes, 0, 0);
@@ -274,7 +274,7 @@ void lifecycle() {
     CHECK(data.planes[0].samples == first.frames[0].scene->data().planes[0].samples);
     CHECK(std::any_of(data.planes[0].samples.begin(), data.planes[0].samples.end(),
                       [](float sample) { return sample != 0; }));
-    FfmpegEac3Decoder reference;
+    Eac3Decoder reference;
     const auto unscaled = reference.decode(bytes, 1, 0);
     CHECK(unscaled && data.planes[0].samples != unscaled.frames[0].scene->data().planes[0].samples);
 
@@ -293,7 +293,7 @@ void failures() {
     const auto first = eac3_fixture::mono_frame(3, true, false).bytes;
     auto second = first;
     second.back() ^= 1;
-    FfmpegEac3Decoder decoder;
+    Eac3Decoder decoder;
     const auto reject = [&](const Bytes& last, Eac3DecodeStatus status) {
         Bytes au = first;
         append(au, last);
@@ -325,7 +325,7 @@ void failures() {
 void dependent_channels() {
     const auto primary = tone(false, 36);
     const auto independent_equivalent = tone(false, 112);
-    FfmpegEac3Decoder a, b;
+    Eac3Decoder a, b;
     const auto first = a.decode(primary, 0, 0);
     const auto other = b.decode(independent_equivalent, 0, 0);
     CHECK(first && other);
@@ -343,7 +343,7 @@ void dependent_channels() {
         const int pos = set_aux(dep, container(), 5);
         auto au = primary;
         append(au, swap_words(dep));
-        FfmpegEac3Decoder decoder;
+        Eac3Decoder decoder;
         const auto decoded = decoder.decode(au, 33, 6000);
         CHECK(decoded && decoded.frames.size() == 1);
         const auto& output = decoded.frames[0];
@@ -360,7 +360,7 @@ void dependent_channels() {
         CHECK(data.blobs[0].source_bit_offset == static_cast<unsigned>(pos) && data.blobs[0].word_swapped);
         CHECK(data.blobs[0].source_byte_offset == 6000 + primary.size());
     }
-    FfmpegEac3Decoder stream;
+    Eac3Decoder stream;
     CHECK(stream.decode(primary, 0, 0));
     auto same_layout = primary;
     append(same_layout, tone(true, 112, 0x4000));
@@ -386,6 +386,43 @@ Bytes six_groups(const Bytes& primary, const Bytes& dependent = {}) {
     return au;
 }
 
+void noise_lifecycle() {
+    const auto frame = eac3_fixture::mono_frame(1, false, false).bytes;
+    const auto au = six_groups(frame);
+    auto bad = au;
+    bad.back() ^= 1;
+    for (bool seeded : {false, true}) {
+        Eac3Decoder decoder({.cons_noisegen = seeded});
+        const auto initial = decoder.decode(au, 0, 0);
+        CHECK(initial && initial.frames.size() == 6);
+        const auto pcm = [](const Eac3DecodeResult& result, std::size_t group) -> const auto& {
+            return result.frames.at(group).scene->data().planes.at(0).samples;
+        };
+        CHECK(std::any_of(pcm(initial, 0).begin(), pcm(initial, 0).end(), [](float v) { return v != 0; }));
+        // From the second group onward both halves of each overlap are populated.
+        for (std::size_t i = 2; i < initial.frames.size(); ++i)
+            CHECK((pcm(initial, i) == pcm(initial, 1)) == seeded);
+        const auto overflow = decoder.decode(au, 1, std::numeric_limits<std::uint64_t>::max());
+        CHECK(overflow.diagnostic.status == Eac3DecodeStatus::invalid_origin);
+        CHECK(overflow.frames.empty() && !overflow.accepted_bytes);
+        decoder.set_epoch(7);
+        const auto next = decoder.decode(au, 1, au.size());
+        CHECK(next && next.frames[0].scene->data().info.epoch == 7);
+        CHECK(next.frames[0].scene->data().info.start_sample == 1536);
+        CHECK((pcm(next, 0) == pcm(initial, 1)) == seeded);
+        const auto rejected = decoder.decode(bad, 2, 2 * au.size());
+        CHECK(rejected.diagnostic.status == Eac3DecodeStatus::corrupt_audio);
+        CHECK(rejected.diagnostic.source_byte_offset == 3 * au.size() - frame.size());
+        CHECK(rejected.frames.empty() && rejected.accepted_bytes == 0);
+        CHECK(decoder.decode(au, 3, 0).diagnostic.status == Eac3DecodeStatus::reset_required);
+        decoder.reset(8, 300);
+        const auto replay = decoder.decode(swap_words(au), 3, 0);
+        CHECK(replay && replay.frames.size() == 6 && replay.frames[0].scene->data().info.start_sample == 300);
+        for (std::size_t i = 0; i < initial.frames.size(); ++i)
+            CHECK(pcm(replay, i) == pcm(initial, i));
+    }
+}
+
 void independent_programmes() {
     std::array<Bytes, 8> sources, encoded;
     std::array<std::size_t, 8> offsets{};
@@ -403,11 +440,11 @@ void independent_programmes() {
             append(multiplexed, (group + id) % 2 ? swap_words(encoded[id]) : encoded[id]);
 
     constexpr std::uint64_t origin = 3000;
-    FfmpegEac3Decoder default_decoder;
+    Eac3Decoder default_decoder;
     const auto first = default_decoder.decode(multiplexed, 17, origin);
     CHECK(first && first.accepted_bytes == multiplexed.size() && first.frames.size() == 6);
     for (const unsigned id : {0u, 1u, 7u}) {
-        FfmpegEac3Decoder decoder({.independent_substream_id = id}, 9, -256), standalone;
+        Eac3Decoder decoder({.independent_substream_id = id}, 9, -256), standalone;
         const auto actual = decoder.decode(multiplexed, 17, origin);
         const auto expected = standalone.decode(six_groups(sources[id]), 0, 0);
         CHECK(actual && actual.accepted_bytes == multiplexed.size() && actual.frames.size() == 6);
@@ -442,7 +479,7 @@ void dependent_programme_selection() {
         const Eac3DecoderOptions opts{.drc_scale = 1, .heavy_compr = heavy, .target_level = -31};
         auto selected_opts = opts;
         selected_opts.independent_substream_id = 1;
-        FfmpegEac3Decoder selected(selected_opts), standalone(opts), fresh(opts);
+        Eac3Decoder selected(selected_opts), standalone(opts), fresh(opts);
         for (unsigned au = 0; au < 3; ++au) {
             const auto primary = channel_frame(2, false, au == 1 ? 0 : 4096);
             auto dependent = channel_frame(1, false, au == 1 ? 0 : 5120, true, 0x2000,
@@ -508,8 +545,8 @@ void multiple_dependents() {
     const auto fields = container(3);
 
     for (const unsigned selected_id : {0u, 1u, 7u}) {
-        FfmpegEac3Decoder decoder({.independent_substream_id = selected_id}, 6, -256);
-        std::array<FfmpegEac3Decoder, 3> references;
+        Eac3Decoder decoder({.independent_substream_id = selected_id}, 6, -256);
+        std::array<Eac3Decoder, 3> references;
         for (unsigned au = 0; au < 2; ++au) {
             // The second AU drops the first coefficient of each source to zero and retains the overlap.
             const std::array<unsigned, 3> mantissas = au == 0 ? std::array{1024u, 4096u, 8192u} : std::array{0u, 0u, 0u};
@@ -595,7 +632,7 @@ void programme_selection_failures() {
     auto bad_next = next;
     bad_next.back() ^= 1;
     constexpr std::uint64_t origin = 877;
-    FfmpegEac3Decoder decoder({.independent_substream_id = 1});
+    Eac3Decoder decoder({.independent_substream_id = 1});
     const auto reject = [&](const Bytes& au, Status status, std::uint64_t offset) {
         const auto result = decoder.decode(au, 5, origin);
         CHECK(result.diagnostic.status == status && result.frames.empty() && result.accepted_bytes == 0);
@@ -661,7 +698,7 @@ void multiple_dependent_boundaries() {
     const auto terminal_offset = primary.size() + d0(0x8000).size();
     const auto au = six_groups(original);
     constexpr std::uint64_t origin = 8200;
-    FfmpegEac3Decoder decoder;
+    Eac3Decoder decoder;
     const auto reject = [&](const Bytes& input, Status status, Stage stage, std::size_t offset) {
         const auto boundary = decoder.decode(input, 1, origin);
         CHECK(boundary.diagnostic.status == status && boundary.diagnostic.stage == stage);
@@ -712,7 +749,7 @@ void multiple_dependent_boundaries() {
     const auto failure = reject(late(bad_metadata), Status::corrupt_emdf, Stage::metadata, late_source);
     CHECK(failure.detail == static_cast<int>(EmdfError::truncated_container) && failure.source_bit_offset == aux_bit + 32);
 
-    FfmpegEac3Decoder fresh;
+    Eac3Decoder fresh;
     const auto actual = decoder.decode(six_groups(switched), 3, origin);
     const auto expected = fresh.decode(six_groups(switched), 0, 0);
     CHECK(actual && expected && actual.frames.size() == expected.frames.size());
@@ -748,7 +785,7 @@ void maximum_dependent_group() {
         append(padded, pad(frame));
     }
     CHECK(padded.size() == 9 * 4096);
-    FfmpegEac3Decoder limited, full;
+    Eac3Decoder limited, full;
     const auto reference = limited.decode(six_groups(compact), 0, 0);
     const auto result = full.decode(six_groups(padded), 0, 0);
     CHECK(reference && result && result.frames.size() == 6);
@@ -784,7 +821,7 @@ void ac3_with_multiple_dependents() {
         eac3_fixture::write(terminal.bytes, bit + 8, 1, (terminal.bytes[bit / 8] >> (7 - bit % 8)) & 1);
     eac3_fixture::write(terminal.bytes, compre, 9, 0x100);
     const auto aux_bit = set_aux(terminal.bytes, container(4), 0);
-    FfmpegEac3Decoder whole, base, first_extension, last_extension;
+    Eac3Decoder whole, base, first_extension, last_extension;
     for (unsigned au = 0; au < 2; ++au) {
         Bytes group = swap_words(core);
         append(group, intermediate);
@@ -818,11 +855,11 @@ void history_boundaries() {
     const auto silent_fc = channel_frame(1, false, 0, true, 0x4000);
     const auto primary_au = six_groups(silent);
     const auto resumed_au = six_groups(silent, silent_fc);
-    FfmpegEac3Decoder fresh;
+    Eac3Decoder fresh;
     const auto expected = fresh.decode(resumed_au, 2, 0);
     CHECK(expected);
     for (const auto& previous : {loud_fc, silent_fc}) {
-        FfmpegEac3Decoder stream;
+        Eac3Decoder stream;
         const auto prior = stream.decode(six_groups(silent, previous), 0, 0);
         CHECK(prior);
         auto change = stream.decode(primary_au, 1, 5000);
@@ -845,7 +882,7 @@ void history_boundaries() {
     // The primary keeps both sides present in the union while the dependent
     // history slot is reassigned from one side to the other.
     const auto stereo = channel_frame(2, false, 4096);
-    FfmpegEac3Decoder sides;
+    Eac3Decoder sides;
     CHECK(sides.decode(six_groups(stereo, channel_frame(1, false, 1024, true, 0x8000)), 0, 0));
     const auto right = sides.decode(six_groups(stereo, channel_frame(1, false, 1024, true, 0x2000)), 1, 9000);
     CHECK(right.diagnostic.status == Eac3DecodeStatus::configuration_changed);
@@ -854,7 +891,7 @@ void history_boundaries() {
     auto changed_gain = silent;
     eac3_fixture::write(changed_gain, 45, 5, 25);
     eac3_fixture::update_crc(changed_gain);
-    FfmpegEac3Decoder stable, same_coding;
+    Eac3Decoder stable, same_coding;
     const auto warm = six_groups(silent, loud_fc);
     CHECK(stable.decode(warm, 0, 0) && same_coding.decode(warm, 0, 0));
     const auto continued = stable.decode(six_groups(swap_words(changed_gain), implicit_fc), 1, 10000);
@@ -865,7 +902,7 @@ void history_boundaries() {
     CHECK(std::any_of(overlap.begin(), overlap.end(), [](float sample) { return sample != 0; }));
 
     // Equal source names in a different coded mode require fresh codec slots.
-    FfmpegEac3Decoder coded;
+    Eac3Decoder coded;
     CHECK(coded.decode(six_groups(silent, channel_frame(2, false, 8192, true, 0xa000)), 0, 0));
     const auto other_order = six_groups(silent, channel_frame(0, false, 8192, true, 0xa000));
     CHECK(coded.decode(other_order, 1, 0).diagnostic.status == Eac3DecodeStatus::configuration_changed);
@@ -883,7 +920,7 @@ void intra_au_and_bsi_errors() {
         append(changing, primary);
         append(changing, group == 0 ? replace_centre : add_left);
     }
-    FfmpegEac3Decoder decoder;
+    Eac3Decoder decoder;
     CHECK(decoder.decode(six_groups(primary), 0, 0));
     for (int attempt = 0; attempt < 2; ++attempt) {
         const auto bad = decoder.decode(changing, 1, 1000);
@@ -906,10 +943,10 @@ void dual_mono_programmes() {
     using eac3_fixture::channel_frame;
     using Programme = Eac3DualMonoProgramme;
     const auto dual = six_groups(channel_frame(0, false, 8192));
-    FfmpegEac3Decoder first, second({.dual_mono_programme = Programme::second});
+    Eac3Decoder first, second({.dual_mono_programme = Programme::second});
     const auto a = first.decode(dual, 0, 0);
     const auto b = second.decode(dual, 0, 0);
-    FfmpegEac3Decoder ref_a, ref_b;
+    Eac3Decoder ref_a, ref_b;
     const auto mono_a = ref_a.decode(six_groups(channel_frame(1, false, 8192)), 0, 0);
     const auto mono_b = ref_b.decode(six_groups(channel_frame(1, false, 8704)), 0, 0);
     CHECK(a && b && mono_a && mono_b);
@@ -939,14 +976,14 @@ void dual_mono_programmes() {
         CHECK(planes[1].samples == mono_b.frames[i].scene->data().planes[0].samples);
     }
 
-    FfmpegEac3Decoder dual_lfe({.dual_mono_programme = Programme::second});
+    Eac3Decoder dual_lfe({.dual_mono_programme = Programme::second});
     const auto with_lfe = dual_lfe.decode(six_groups(channel_frame(0, true, 8192)), 0, 0);
     CHECK(with_lfe);
     const auto& c_lfe = std::get<DirectSpeakers>(with_lfe.frames[0].scene->data().elements[0].content);
     CHECK(c_lfe.layout.size() == 2 && c_lfe.layout[0].role == SpeakerRole::centre && c_lfe.layout[1].role == SpeakerRole::lfe);
     CHECK(with_lfe.frames[0].scene->data().planes[0].samples == mono_b.frames[0].scene->data().planes[0].samples);
 
-    FfmpegEac3Decoder mapped;
+    Eac3Decoder mapped;
     const auto primary = channel_frame(1, false, 2048);
     const auto named = mapped.decode(six_groups(primary, channel_frame(0, false, 8192, true, 0xa000)), 0, 0);
     CHECK(named && !named.frames[0].selected_dual_mono_programme);
@@ -974,7 +1011,7 @@ void programme_gains() {
                                                     {first ? gains[0] : gains[1], Gain{}}));
         for (const bool heavy : {false, true}) {
             const Eac3DecoderOptions playback{1, heavy, -31, true, programme};
-            FfmpegEac3Decoder select(playback), standalone(playback);
+            Eac3Decoder select(playback), standalone(playback);
             const auto selected = select.decode(dual, 0, 0);
             const auto reference = standalone.decode(mono, 0, 0);
             CHECK(selected && reference);
@@ -989,7 +1026,7 @@ void multichannel_planes() {
     using Role = SpeakerRole;
     const auto primary = eac3_fixture::channel_frame(7, true, 2048);
     const Eac3DecoderOptions options{.cons_noisegen = false};
-    FfmpegEac3Decoder base(options);
+    Eac3Decoder base(options);
     const auto reference = base.decode(six_groups(primary), 0, 0);
     CHECK(reference && reference.frames.size() == 6);
     // The rear pair is inserted before SL/SR in native plane order.
@@ -998,7 +1035,7 @@ void multichannel_planes() {
         const auto mask = static_cast<std::uint16_t>(mode == 2 ? 0x0200 : 0x0210);
         const auto dependent = eac3_fixture::channel_frame(mode, false, 8192, true, mask);
         const auto equivalent = eac3_fixture::channel_frame(mode, false, 8192);
-        FfmpegEac3Decoder decoder(options), isolated(options);
+        Eac3Decoder decoder(options), isolated(options);
         const auto result = decoder.decode(six_groups(primary, dependent), 0, 3000);
         const auto donor = isolated.decode(six_groups(equivalent), 0, 0);
         CHECK(result && donor && result.frames.size() == 6 && donor.frames.size() == 6);
@@ -1035,6 +1072,7 @@ int main() {
         source_extension_marker();
         ac3_presentation();
         lifecycle();
+        noise_lifecycle();
         failures();
         dependent_channels();
         multichannel_planes();

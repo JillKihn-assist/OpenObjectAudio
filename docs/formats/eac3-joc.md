@@ -39,9 +39,26 @@
 
 ## 独立节目解码
 
-[OOA 适配器](../../src/backends/ffmpeg_eac3_decoder.cpp)从每个已验证时间组选择原生独立节目 ID 0…7 之一，连同其至多八个依赖子流（ID 0…7）解码。独立 ID 0 的字节起点标记时间组，所选独立子流起点标记音频来源，所选最后一个同步帧的起点标记 EMDF 元数据来源。逐字交换的输入先恢复标准字节序。
+[OOA 适配器](../../src/backends/eac3_decoder.cpp)从每个已验证时间组选择原生独立节目 ID 0…7 之一，连同其至多八个依赖子流（ID 0…7）解码。独立 ID 0 的字节起点标记时间组，所选独立子流起点标记音频来源，所选最后一个同步帧的起点标记 EMDF 元数据来源。逐字交换的输入先恢复标准字节序。
 
 [同步帧头解析器](../../src/backends/eac3_header.cpp)按原始同步帧读取 BSI、子流 ID、声道映射和 Type A 标记。AC-3 分两区校验 CRC，E-AC-3 校验同步字之后的整个帧。[音频语法解析器](../../src/backends/eac3_regions.cpp)按块读取控制字段，结合[比特分配](../../src/backends/eac3_allocation.cpp)确定尾数长度，记录 `skipfld` 与 `auxdata` 的位范围。任一已选 E-AC-3 子流声明 Type A 时，组内 `eac3_extension_type_a` 为真。JOC 重构和对象绑定各自检查实际载荷。
+
+### 原生 PCM 后端
+
+`OOA_EAC3_NATIVE=ON` 选择 [OOA 原生解码器](../../src/backends/native_eac3.cpp)。它使用双精度 KISS FFT，在同一遍音频块解析中读取指数、位分配和尾数，保留原始子流的位坐标。两种后端共用节目选择、CRC、增益、声道绑定、EMDF 和 JOC 路径。[构建示例](../SDK_BUILD.md#原生-ac-3--e-ac-3)列出所需材料。
+
+| 阶段 | 原生范围 |
+| --- | --- |
+| [频谱还原](../../src/backends/eac3_spectrum.cpp) | 分组与单独量化、普通耦合、立体声重矩阵和逐声道抖动。支持 AC-3 混合零 SNR 偏移及 E-AC-3 的 `snroffststr=0/1/2` |
+| 增强耦合 | 按 TS 102 366 V1.4.1 §E.2.5 还原逐带幅度。支持 `ecplbegf=1…15` 之内的有效范围。最低起始带及非零保留载荷返回不支持 |
+| [AHT](../../src/backends/eac3_aht.cpp) | 六块逆变换、GAQ 和零比特。矢量码本依赖 `--with-eac3-aht` 生成的 956 个六维向量，缺表时在需要 VQ 的帧报告不支持 |
+| [SPX](../../src/backends/eac3_spx.cpp) | 频谱复制、回绕、边界衰减、坐标更新和噪声混合 |
+| [时域合成](../../src/backends/eac3_imdct.cpp) | 长短块 IMDCT、KBD 窗、按编码源保存重叠历史。双单声道节目选择和声道增益随后应用 |
+| [瞬态预噪处理](../../src/backends/eac3_transient.cpp) | 每个全频声道保留 764 个原 PCM 样本。跨帧执行已有声明，历史不足、需要回写已交付音频或修正区间相互干扰时返回不支持 |
+
+[TS 102 366 §E.2.7](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=167)定义瞬态位置。未裁剪的原始 PCM 包含起始重叠块，OOA 采用 `256 + 4 × transprocloc` 作为修正结束点。256 样本时基与本机编码脉冲的解码位置、[外部瞬态测量](https://github.com/blast1see/oadec/blob/main/docs/eac3.md#transient-pre-noise-processing)吻合。脉冲实验只验证时基。流结束时仅交付已收到的音频，定位时需考虑[跨帧历史](../HOST_API.md#状态推进)。
+
+### FFmpeg 兼容后端
 
 [原版 FFmpeg 9.0.2](../../third_party/ffmpeg/README.md)为每个编码源维护独立的 libavcodec 上下文。通常按标准字节序提交 AC-3 核心和 E-AC-3 独立 ID 0 帧。非零独立 ID 在送解码器的副本中改为 0。依赖帧使用与其 `audfrm`、`audblk` 语法相同的 `strmtyp=2` 封装副本。外部输入的 `converted_from_ac3` 仅支持分帧检查。
 
@@ -55,9 +72,9 @@ E-AC-3 的耦合或频谱扩展在后续块首次使用时，部分频带分组�
 
 ### 解码边界
 
-E-AC-3 基础 PCM 支持全采样率和帧级 SNR 偏移（`snroffststr=0`）。历史低采样率、块级 SNR 偏移（`snroffststr=1/2`）和增强耦合（`ecplinu=1`）返回不支持。保留值 `snroffststr=3` 按损坏输入处理。
+两个后端的 E-AC-3 基础 PCM 均支持 32、44.1 和 48 kHz。历史半采样率返回不支持，保留值 `snroffststr=3` 按损坏输入处理。FFmpeg 后端仅支持帧级 SNR 偏移（`snroffststr=0`），增强耦合（`ecplinu=1`）返回不支持。
 
-AC-3 的部分声道采用全零 SNR 偏移码时，OOA 按 §6.2.2.1 在整个块上判断零分配。若该声道在标准算法下仍有非零位分配，而 FFmpeg 9.0.2 按声道将其清零，则返回不支持。
+AC-3 的部分声道采用全零 SNR 偏移码时，OOA 按 §6.2.2.1 在整个块上判断零分配。若该声道在标准算法下仍有非零位分配，原生后端解码该频带。FFmpeg 9.0.2 按声道将其清零，兼容后端对这种差异返回不支持。
 
 启用 `cons_noisegen` 时，libavcodec 从提交给它的同步帧确定抖动噪声种子。同一输入可重复解码。改写过 ID、帧头或隐含字段的帧使用副本播种，含抖动的 PCM 可能与按原始帧播种的旧后端不同。按原字节提交的 ID 0 帧沿用原始种子。
 
@@ -121,6 +138,18 @@ ffmpeg -hide_banner -v error -i /tmp/ooa-synthetic.eac3 -f null -
 ```
 
 `--inspect` 的 TSV 列依次为字节偏移、帧字节数、采样率、样本数、`acmod`、`lfeon`。生成和解码命令全程离线无声。测试语料为自写信号，下载的标准、外部音频与生成文件均留在仓库外。
+
+### 原生 PCM 验证
+
+[外部参考测试](../../tests/eac3_reference.py)用独立的 FFmpeg 命令生成与解码 32、44.1、48 kHz 自写信号。以下命令在启用原生后端和测试的构建中运行。
+
+```sh
+python3 -B tests/eac3_reference.py ../ooa-native-build/core-release/ooa_eac3_pcm_dump --report ../pcm-check.json
+```
+
+macOS arm64 与 FFmpeg 9.1 对照共 53 组、265 个访问单元。33 组逐样本比较的最大绝对差为 1.20 × 10⁻⁷ 以内。另 20 组启用耦合区零比特抖动。原生后端按 §6.3.4 在去耦后独立产生噪声，参考解码器的耦合区噪声在多个声道间相关。因此保留时域差异记录，并额外检查电平、噪声互相关和多次参考解码下的稳定频点。此组 PCM 峰值差为 0.04256，319,208 个稳定频点的最大绝对差小于 2.08 × 10⁻⁷。
+
+[增强耦合测试](../../tests/eac3_ecpl_tests.cpp)将 32 个幅度码、不同分组及复用行为同直接编码的未耦合谱线对照。40 对自写帧的 122,880 个 PCM 值逐个相等。外部带非零扩展字段的输入仍在支持范围外，商业节目覆盖与独立参考有待扩展。
 
 ### 原版 FFmpeg 与旧后端的 PCM 对照
 

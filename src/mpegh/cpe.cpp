@@ -2,6 +2,7 @@
 #include "cpe.hpp"
 #include "oam.hpp"
 #include "hoa.hpp"
+#include "../audio_math.hpp"
 
 #include <kiss_fft.h>
 #include <ooa_mpegh_aac.hpp>
@@ -18,10 +19,6 @@
 #include <numbers>
 #include <type_traits>
 #include <utility>
-
-extern "C" {
-#include <libavutil/mathematics.h>
-}
 
 namespace ooa::mpegh {
 namespace {
@@ -466,25 +463,6 @@ void single(BitReader& bits, bool independent, Signal& s, bool lfe) {
     if (filter) tns.apply(w, s.spectrum);
 }
 
-// ISO/IEC 23003-3 §7.9.3.2. The kernel's common I0(pi * alpha) divisor
-// cancels. Its final endpoint I0(0) = 1 belongs only in the denominator.
-template<unsigned length, unsigned alpha = length == short_n ? 6 : 4>
-const auto& kbd_rise() {
-    static const auto weights = [] {
-        std::array<double, length> rise;
-        constexpr double beta = std::numbers::pi * alpha;
-        double sum = 0;
-        for (unsigned i = 0; i < length; ++i) {
-            const double x = 2. * i / length - 1;
-            sum += av_bessel_i0(beta * std::sqrt(1 - x * x));
-            rise[i] = sum;
-        }
-        for (auto& value : rise) value = std::sqrt(value / (sum + 1));
-        return rise;
-    }();
-    return weights;
-}
-
 // ISO/IEC 23003-3:2020 §7.7.2.3.1, Tables 129–130. Project the window
 // products onto sine and cosine modes to obtain the two seven-tap MDST
 // kernels. Antisymmetry (current) and symmetry (previous) leave four lags.
@@ -725,7 +703,8 @@ struct Imdct {
     template<unsigned slope = length>
     static auto make_windows() {
         std::array<Window, 2> weights;
-        const auto& rise = kbd_rise<slope>();
+        // ISO/IEC 23003-3 §7.9.3.2.
+        const auto& rise = kbd_rise<slope, slope == short_n ? 6 : 4>();
         for (unsigned t = 0; t < 2 * length; ++t) {
             const double phase = step * .5 * (t + shift);
             const auto distance = std::min(t, 2 * length - 1 - t);

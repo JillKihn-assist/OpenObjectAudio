@@ -45,10 +45,13 @@ struct Frame {
     int gaq_group_offset{};
 };
 
+enum class AhtMode { gaq, vq };
+
 // TS 102 366 E.1.2. Mono, 48 kHz, D45 with zero differential exponents.
 // Short frames use minimum SNR. Six-block frames carry a type-A extension
-// and use AHT with a single gain-adaptive quantization triplet.
-inline Frame mono_frame(int blocks, bool skip_fields, bool aux, bool dependent = false) {
+// and use AHT with one gain triplet or a sequence of six-value VQ indices.
+inline Frame mono_frame(int blocks, bool skip_fields, bool aux, bool dependent = false,
+                        AhtMode mode = AhtMode::gaq) {
     const bool aht = blocks == 6;
     if (!aht && (blocks < 1 || blocks > 3)) throw std::invalid_argument("block count");
     Frame frame;
@@ -90,7 +93,7 @@ inline Frame mono_frame(int blocks, bool skip_fields, bool aux, bool dependent =
     for (int i = 1; i < blocks; ++i) put(2, 0); // exponent reuse
     if (!dependent) put(aht ? 5 : 1, 0); // converter exponent strategy
     if (aht) put(1, 1);             // chahtinu
-    put(10, aht ? 495 : 0);                     // csnroffst, fsnroffst
+    put(10, !aht ? 0 : mode == AhtMode::gaq ? 495 : 165); // csnroffst, fsnroffst
     if (blocks > 1) put(1, 0);      // blkstrtinfoe
     for (int block = 0; block < blocks; ++block) {
         put(2, 0);                  // dynrnge and SPX use/strategy
@@ -108,7 +111,13 @@ inline Frame mono_frame(int blocks, bool skip_fields, bool aux, bool dependent =
             frame.skips.push_back({pos, 16, value});
             put(16, value);
         }
-        if (aht && block == 0) {
+        if (aht && block == 0 && mode == AhtMode::vq) {
+            // SNR 165 and exponent 12 select HEBAP 1, 5, 3 and 1 in
+            // bins [0,2), [2,28), [28,49) and [49,73), respectively.
+            put(2, 0);
+            put(2, 2); // First index is 2, remaining indices are zero.
+            pos += 2 + 26 * 7 + 21 * 4 + 24 * 2;
+        } else if (aht && block == 0) {
             put(2, 3);              // chgaqmod, three gains per codeword
             frame.gaq_group_offset = pos;
             put(5, 26);             // mapped gains (2, 2, 2)

@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "media.hpp"
 #include "matroska_timing.hpp"
-extern "C" {
-#include <libavutil/channel_layout.h>
-#include <libavutil/opt.h>
-}
+#include "../container/sample_time.hpp"
 #include <algorithm>
-#include <cstring>
-#include <limits>
-#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -16,10 +10,6 @@ extern "C" {
 namespace cli {
 namespace fs = std::filesystem;
 namespace {
-std::string utf8_path(const fs::path &path) {
-    const auto text = path.u8string();
-    return {reinterpret_cast<const char *>(text.data()), text.size()};
-}
 std::optional<uint64_t> file_position(int64_t pos) {
     return pos >= 0 ? std::optional<uint64_t>(pos) : std::nullopt;
 }
@@ -241,7 +231,7 @@ void InputFile::apply_block_padding(size_t laces) {
     }
     if (!rate) throw InputError(OOA_CORRUPT, "demux", pos, "Matroska DiscardPadding without a primary frame");
     // Convert before taking the magnitude: every supported PCM rate is below 1 GHz.
-    const auto trim = av_rescale_rnd(ns, rate, 1'000'000'000, AV_ROUND_NEAR_INF);
+    const auto trim = ooa::time::samples_from_ns(ns, rate);
     if (trim < -total || trim > total)
         throw InputError(OOA_CORRUPT, "demux", pos, "Matroska DiscardPadding exceeds Block sample count");
     int64_t offset = 0;
@@ -287,240 +277,5 @@ bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_paddin
     pending_.pop_front();
     --ready_;
     return true;
-}
-
-uint64_t ordered_mask(const std::vector<uint32_t> &roles) {
-    // WAVE channels follow increasing 32-bit channel-mask bits. Preserve the
-    // host order, and leave the mask unspecified where it cannot encode it.
-    uint64_t mask = 0, last = 0;
-    for (auto role : roles) {
-        uint64_t bit = 0;
-        switch (role) {
-        case OOA_FRONT_LEFT:
-            bit = AV_CH_FRONT_LEFT;
-            break;
-        case OOA_FRONT_RIGHT:
-            bit = AV_CH_FRONT_RIGHT;
-            break;
-        case OOA_CENTRE:
-            bit = AV_CH_FRONT_CENTER;
-            break;
-        case OOA_LFE:
-            bit = AV_CH_LOW_FREQUENCY;
-            break;
-        case OOA_SIDE_LEFT:
-            bit = AV_CH_SIDE_LEFT;
-            break;
-        case OOA_SIDE_RIGHT:
-            bit = AV_CH_SIDE_RIGHT;
-            break;
-        case OOA_REAR_LEFT:
-            bit = AV_CH_BACK_LEFT;
-            break;
-        case OOA_REAR_RIGHT:
-            bit = AV_CH_BACK_RIGHT;
-            break;
-        case OOA_FRONT_LEFT_OF_CENTRE:
-            bit = AV_CH_FRONT_LEFT_OF_CENTER;
-            break;
-        case OOA_FRONT_RIGHT_OF_CENTRE:
-            bit = AV_CH_FRONT_RIGHT_OF_CENTER;
-            break;
-        case OOA_BACK_CENTRE:
-            bit = AV_CH_BACK_CENTER;
-            break;
-        case OOA_TOP_CENTRE:
-            bit = AV_CH_TOP_CENTER;
-            break;
-        case OOA_TOP_FRONT_LEFT:
-            bit = AV_CH_TOP_FRONT_LEFT;
-            break;
-        case OOA_TOP_FRONT_CENTRE:
-            bit = AV_CH_TOP_FRONT_CENTER;
-            break;
-        case OOA_TOP_FRONT_RIGHT:
-            bit = AV_CH_TOP_FRONT_RIGHT;
-            break;
-        case OOA_TOP_REAR_LEFT:
-            bit = AV_CH_TOP_BACK_LEFT;
-            break;
-        case OOA_TOP_REAR_RIGHT:
-            bit = AV_CH_TOP_BACK_RIGHT;
-            break;
-        default:
-            return 0;
-        }
-        if (bit <= last) return 0;
-        last = bit;
-        mask |= bit;
-    }
-    return mask;
-}
-
-WaveFile::WaveFile(const fs::path &path, int rate, int channels, uint64_t mask)
-    : packet_(make_packet()), channels_(channels) {
-    av_check(avformat_alloc_output_context2(&context_, nullptr, "wav", nullptr), "create WAVE");
-    try {
-        context_->flags |= AVFMT_FLAG_BITEXACT;
-        auto *stream = avformat_new_stream(context_, nullptr);
-        if (!stream) throw std::bad_alloc();
-        const auto *codec = avcodec_find_encoder(AV_CODEC_ID_PCM_F32LE);
-        if (!codec) throw std::runtime_error("FFmpeg float PCM encoder unavailable");
-        encoder_ = avcodec_alloc_context3(codec);
-        frame_ = av_frame_alloc();
-        if (!encoder_ || !frame_) throw std::bad_alloc();
-        encoder_->sample_rate = rate;
-        encoder_->sample_fmt = AV_SAMPLE_FMT_FLT;
-        encoder_->time_base = {1, rate};
-        encoder_->ch_layout.nb_channels = channels;
-        if (mask) av_check(av_channel_layout_from_mask(&encoder_->ch_layout, mask), "set output layout");
-        av_check(avcodec_open2(encoder_, codec, nullptr), "open PCM encoder");
-        av_check(avcodec_parameters_from_context(stream->codecpar, encoder_), "copy PCM parameters");
-        stream->time_base = encoder_->time_base;
-        av_check(av_opt_set(context_->priv_data, "rf64", "auto", 0), "set RF64");
-        av_check(avio_open(&context_->pb, utf8_path(path).c_str(), AVIO_FLAG_WRITE), "open WAVE");
-        av_check(avformat_write_header(context_, nullptr), "write WAVE header");
-        data_start_ = avio_tell(context_->pb);
-    } catch (...) {
-        av_frame_free(&frame_);
-        avcodec_free_context(&encoder_);
-        avio_closep(&context_->pb);
-        avformat_free_context(context_);
-        throw;
-    }
-}
-WaveFile::~WaveFile() {
-    av_frame_free(&frame_);
-    avcodec_free_context(&encoder_);
-    if (context_) {
-        avio_closep(&context_->pb);
-        avformat_free_context(context_);
-    }
-}
-void WaveFile::position(int64_t sample) {
-    // Float WAVE stores each PCM packet verbatim. Keep the encoder PTS
-    // monotonic in submission order and seek only in the output file.
-    const int stride = channels_ * sizeof(float);
-    if (sample < 0 || sample > (INT64_MAX - data_start_) / stride)
-        throw std::runtime_error("WAVE edit exceeds file size");
-    const auto destination = data_start_ + stride * sample;
-    if (avio_seek(context_->pb, destination, SEEK_SET) != destination)
-        throw std::runtime_error("cannot position WAVE edit");
-}
-void WaveFile::silence(int64_t count) {
-    // The output is a new regular file. Leave long empty edits sparse,
-    // keeping the first and last timestamps for WAVE and RF64 duration.
-    static constexpr float zero = 0;
-    const std::vector<Plane> planes(channels_, {&zero, 0});
-    append(planes, 0, 1);
-    if (count == 1) return;
-    const int stride = channels_ * sizeof(float);
-    const auto current = avio_tell(context_->pb);
-    if (count - 2 > (INT64_MAX - current) / stride ||
-        avio_skip(context_->pb, (count - 2) * stride) < 0)
-        throw std::runtime_error("WAVE silence exceeds file size");
-    written_ += count - 2;
-    append(planes, 0, 1);
-}
-void WaveFile::append(std::span<const Plane> planes, uint32_t offset, uint32_t count) {
-    if (count == 0) return;
-    if (planes.size() != static_cast<size_t>(channels_) || planes.empty() ||
-        count > std::numeric_limits<int>::max() / sizeof(float) / planes.size() ||
-        written_ > std::numeric_limits<int64_t>::max() - count)
-        throw std::runtime_error("WAVE block size overflow");
-    av_frame_unref(frame_);
-    frame_->format = encoder_->sample_fmt;
-    frame_->sample_rate = encoder_->sample_rate;
-    frame_->nb_samples = static_cast<int>(count);
-    frame_->pts = written_;
-    av_check(av_channel_layout_copy(&frame_->ch_layout, &encoder_->ch_layout), "copy PCM layout");
-    av_check(av_frame_get_buffer(frame_, 0), "allocate PCM frame");
-    auto *dest = reinterpret_cast<float *>(frame_->data[0]);
-    for (uint32_t i = 0; i < count; ++i)
-        for (auto plane : planes)
-            *dest++ = plane.data[(static_cast<size_t>(offset) + i) * plane.stride];
-    av_check(avcodec_send_frame(encoder_, frame_), "encode float PCM");
-    av_check(avcodec_receive_packet(encoder_, packet_.get()), "receive float PCM");
-    av_check(av_write_frame(context_, packet_.get()), "write PCM packet");
-    av_check(context_->pb->error, "write WAVE");
-    written_ += count;
-}
-void WaveFile::close() {
-    av_check(av_write_trailer(context_), "finalize WAVE");
-    av_check(context_->pb->error, "flush WAVE");
-    av_check(avio_closep(&context_->pb), "close WAVE");
-    avformat_free_context(context_);
-    context_ = nullptr;
-}
-
-Outputs::Outputs(const fs::path &first, bool overwrite) : overwrite_(overwrite) {
-    const auto parent = fs::absolute(first).parent_path();
-    std::random_device rng;
-    do {
-        directory_ = parent / (".ooa-" + std::to_string(rng()) + "-" + std::to_string(rng()));
-    } while (!fs::create_directory(directory_));
-}
-Outputs::~Outputs() {
-    std::error_code ec;
-    if (!directory_.empty()) fs::remove_all(directory_, ec);
-}
-fs::path Outputs::stage(const fs::path &path) {
-    const auto final = fs::absolute(path);
-    if (fs::exists(fs::symlink_status(final)) &&
-        (!overwrite_ || !fs::is_regular_file(fs::symlink_status(final))))
-        throw std::runtime_error("output exists: " + utf8_path(final));
-    auto staged = directory_ / std::to_string(finals_.size());
-    finals_.push_back(final);
-    return staged;
-}
-void Outputs::publish() {
-    std::vector<size_t> archived, installed;
-    archived.reserve(finals_.size());
-    installed.reserve(finals_.size());
-    // Reserve every destination before replacing a WAVE and its sidecar.
-    struct Reservations {
-        std::vector<fs::path> paths;
-        ~Reservations() {
-            std::error_code ec;
-            for (const auto &path : paths)
-                fs::remove(path, ec);
-        }
-    } reservations;
-    reservations.paths.reserve(finals_.size());
-    for (const auto &final : finals_) {
-        auto lock = final.parent_path() / ".";
-        lock += final.filename();
-        lock += ".ooa-publish";
-        if (!fs::create_directory(lock))
-            throw std::runtime_error("output has an active publication: " + utf8_path(lock));
-        reservations.paths.push_back(std::move(lock));
-    }
-    try {
-        for (size_t i = 0; i < finals_.size(); ++i) {
-            const auto name = std::to_string(i);
-            if (overwrite_ && fs::exists(fs::symlink_status(finals_[i]))) {
-                if (!fs::is_regular_file(fs::symlink_status(finals_[i])))
-                    throw std::runtime_error("output is not a regular file");
-                fs::rename(finals_[i], directory_ / ("old-" + name));
-                archived.push_back(i);
-            }
-            // link() publishes the complete file and atomically refuses an existing name.
-            fs::create_hard_link(directory_ / name, finals_[i]);
-            installed.push_back(i);
-        }
-    } catch (...) {
-        try {
-            for (auto i : installed)
-                fs::remove(finals_[i]);
-            for (auto i : archived)
-                fs::rename(directory_ / ("old-" + std::to_string(i)), finals_[i]);
-        } catch (const fs::filesystem_error &e) {
-            const auto retained = std::move(directory_);
-            directory_.clear();
-            throw std::runtime_error(std::string(e.what()) + "; previous output retained in " +
-                                     utf8_path(retained));
-        }
-        throw;
-    }
 }
 } // namespace cli

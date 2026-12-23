@@ -3,6 +3,7 @@
 
 #include "fields.hpp"
 #include "frame_clock.hpp"
+#include "../audio_math.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,17 +14,6 @@
 
 namespace ooa {
 namespace {
-
-// ETSI TS 103 190-1, G.4.2. Include the transmitted CRC in the division.
-bool valid_crc(std::span<const std::uint8_t> protected_bytes) noexcept {
-    std::uint16_t remainder{};
-    for (const auto byte : protected_bytes) {
-        remainder ^= static_cast<std::uint16_t>(byte << 8);
-        for (unsigned bit = 0; bit < 8; ++bit)
-            remainder = static_cast<std::uint16_t>((remainder << 1) ^ ((remainder & 0x8000) ? 0x8005 : 0));
-    }
-    return remainder == 0;
-}
 
 using ac4::variable_bits;
 
@@ -114,7 +104,8 @@ Ac4Result read_frame(std::span<const std::uint8_t> bytes, bool at_end, BitReader
     }
     frame.byte_count = header + frame.raw_frame_bytes + (frame.crc_present ? 2 : 0);
     if (bytes.size() < frame.byte_count) return incomplete(frame.byte_count);
-    if (frame.crc_present && !valid_crc(bytes.subspan(2, frame.byte_count - 2)))
+    // ETSI TS 103 190-1, G.4.2. Include the transmitted CRC in the division.
+    if (frame.crc_present && crc16_ansi(bytes.subspan(2, frame.byte_count - 2)) != 0)
         return {Ac4Status::error, 0, 0, "AC-4 CRC mismatch"};
     bits = BitReader(bytes.subspan(header, frame.raw_frame_bytes));
     const auto error = read_toc_prefix(bits, frame);

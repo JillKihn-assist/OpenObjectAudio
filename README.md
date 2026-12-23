@@ -22,6 +22,10 @@ export PATH="$PWD/../ooa-install/full-release/bin:$PATH"
 ooa capabilities
 ```
 
+### 原生 AC-3 / E-AC-3
+
+`--config core --native-eac3` 构建独立于 FFmpeg 的解码和扬声器渲染库，支持 AC-3 / E-AC-3 裸流、压缩 WAVE 和 JOC 场景。命令行工具通过 `stream-tools` 组件安装。参见[构建命令](docs/SDK_BUILD.md#原生-ac-3--e-ac-3)和[原生解码边界](docs/formats/eac3-joc.md#原生-pcm-后端)。
+
 ### 轻量开发构建
 
 直接运行 CMake 会构建 Core，提供 TrueHD 裸流读取、DTS-UHD XLL 解码、场景模型和码流工具。需要 CMake 3.20+ 和 C++20 编译器，测试另需 Python 3.9+。

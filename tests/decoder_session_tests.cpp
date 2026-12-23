@@ -56,7 +56,7 @@ void expect_pcm(const DecodedBaseFrame& expected, const DecoderSessionFrame& got
 void short_groups() {
     const auto group = eac3_fixture::mono_frame(2, true, false).bytes;
     auto au = repeat(group, 3);
-    FfmpegEac3Decoder direct({}, 2, 0);
+    Eac3Decoder direct({}, 2, 0);
     auto expected = direct.decode(au, 0, 300);
     CHECK(expected && expected.frames.size() == 3);
     auto d = create();
@@ -153,7 +153,7 @@ void programme_lifecycle() {
     const auto mono = eac3_fixture::channel_frame(1, false, 6000);
     const auto stereo = eac3_fixture::channel_frame(2, false, 14000);
     std::array sessions{create(), create(DecoderInputMode::access_unit, 1)};
-    FfmpegEac3Decoder first_reference({}, 2), second_reference({}, 2);
+    Eac3Decoder first_reference({}, 2), second_reference({}, 2);
     const std::array reference{&first_reference, &second_reference};
     std::array<std::uint64_t, 2> epoch{2, 2}, config_id{};
     std::uint64_t origin = 640;
@@ -324,7 +324,7 @@ void byte_boundaries() {
     CHECK(changed.media_time && changed.media_time->ticks == 1535 && changed.media_time->den == 48000);
     CHECK(d->accept_config(changed.config_id, 2) == Status::invalid_argument);
     CHECK(d->accept_config(changed.config_id, 7) == Status::ok);
-    FfmpegEac3Decoder direct({}, 7, 1536);
+    Eac3Decoder direct({}, 7, 1536);
     auto expected = direct.decode(stereo_au, 1, 100 + mono.size());
     for (const auto& frame : expected.frames) {
         auto r = d->receive();
@@ -354,7 +354,7 @@ void ac3_with_extension() {
     const auto au = chain(ac3, dep.bytes);
     const auto data = repeat(au, 3);
     auto d = create(DecoderInputMode::byte_stream);
-    FfmpegEac3Decoder direct({}, 2);
+    Eac3Decoder direct({}, 2);
     std::size_t consumed = 0, frames = 0;
     bool closed = false;
     while (true) {
@@ -429,7 +429,7 @@ void errors_and_epochs() {
 void backend_continuity() {
     const auto seed = eac3_fixture::channel_frame(2, false, 10000, false, {}, {}, {.dither_only = true});
     const auto au = repeat(seed, 6);
-    FfmpegEac3Decoder reference({}, 8), relabel({}, 8), restarted({}, 9, 1536);
+    Eac3Decoder reference({}, 8), relabel({}, 8), restarted({}, 9, 1536);
     CHECK(reference.decode(au, 0, 0) && relabel.decode(au, 0, 0));
     relabel.set_epoch(9);
     auto a = reference.decode(au, 1, au.size());
@@ -562,7 +562,7 @@ void independent_inspection() {
     };
     // Change the JOC ID in the paired fixture, retaining the unique OAMD in the selected owner.
     auto single = eac3_fixture::mono_with_joc_oamd();
-    FfmpegEac3Decoder backend;
+    Eac3Decoder backend;
     auto decoded = backend.decode(single, 0, 0);
     CHECK(decoded);
     const auto selected = select_joc_payloads(decoded.frames.front());
@@ -791,7 +791,7 @@ void selected_scene_programme() {
 void repeated_joc_boundary(std::span<const std::uint8_t> au) {
     auto [status, d] = DecoderSession::create({.intent = DecoderIntent::complete_scene, .initial_epoch = 5}, tables());
     CHECK(status == Status::ok);
-    FfmpegEac3Decoder direct({}, 5);
+    Eac3Decoder direct({}, 5);
     std::uint32_t delay{}, tail{};
     std::uint64_t config_id{};
     for (unsigned i = 0; i < 3; ++i) {
@@ -856,7 +856,7 @@ void corpus(const char* path) {
     Bytes bytes{std::istreambuf_iterator<char>(file), {}};
     auto [status, d] = DecoderSession::create({.intent = DecoderIntent::complete_scene}, tables());
     CHECK(status == Status::ok);
-    FfmpegEac3Decoder base;
+    Eac3Decoder base;
     auto j = JocDecoder::create(tables().codebooks);
     OamdDecoder m;
     JocSignalDecoder signal(tables().window);

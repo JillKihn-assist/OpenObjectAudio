@@ -311,6 +311,26 @@ void invalid_regions(const Bytes& bytes, unsigned blocks) {
             "invalid syntax rejected before PCM");
 }
 
+void vector_quantized_aht() {
+    const auto frame = mono_frame(6, true, true, false, eac3_fixture::AhtMode::vq);
+    check_regions(frame);
+#if defined(OOA_EAC3_NATIVE) && !defined(OOA_HAVE_EAC3_AHT_VQ)
+    const auto error = reject(frame.bytes, Status::unsupported_audio_tool);
+    require(error.stage == Stage::send, "VQ requires the six-component codebooks");
+#else
+    Decoder decoder;
+    const auto result = decode_au(decoder, frame.bytes);
+    const auto& decoded = result.frames.at(0);
+    check_fields(decoded, 0, frame, 0);
+    const auto& pcm = decoded.scene->data().planes.at(0).samples;
+    require(pcm.size() == 1536 && decoded.regions.size() == 7, "VQ decode and field alignment");
+    for (int block = 0; block < 6; ++block) {
+        const auto first = pcm.begin() + block * 256;
+        require(std::any_of(first, first + 256, [](float x) { return x != 0; }), "VQ signal in every block");
+    }
+#endif
+}
+
 void strict_extension_and_aht() {
     auto frame = mono_frame(6, true, true);
     auto plain = mono_frame(6, false, false);
@@ -395,8 +415,16 @@ void check_phase_change(const Bytes& reused, const Bytes& repeated, bool final_i
 
 void coding_history() {
     using namespace eac3_fixture;
-    for (unsigned code = 0; code < 32; ++code)
+    for (unsigned code = 0; code < 32; ++code) {
+        check_audio_history(spx_frame(code, false, std::nullopt), spx_frame(code, true, std::nullopt));
+#ifdef OOA_EAC3_NATIVE
+        const auto active = spx_frame(code);
+        check_regions(active);
+        reject(active.bytes, Status::unsupported_audio_tool);
+#else
         check_audio_history(spx_frame(code), spx_frame(code, true));
+#endif
+    }
     check_audio_history(late_coupling_frame(false), late_coupling_frame(true));
     check_audio_history(fast_gain_reset(false), fast_gain_reset(true));
     for (const auto mode : {PhaseCase::fixed_bands, PhaseCase::regroup})
@@ -404,6 +432,41 @@ void coding_history() {
     check_audio_history(phase_change(false, PhaseCase::with_skips), phase_change(true));
     for (bool compact : {false, true})
         check_phase_change(phase_ac3(false, compact), phase_ac3(true, compact), false);
+}
+
+void transient_audio() {
+    const auto active = eac3_fixture::spx_frame(31, false, 384, 32);
+    const auto plain = eac3_fixture::spx_frame(31, false, std::nullopt);
+    Regions regions;
+    require(parse_regions(active.bytes, header(active.bytes), regions) == ParseStatus::ok &&
+            regions.transient[1] && regions.transient[1]->location == 384 && regions.transient[1]->length == 32,
+            "transient location and length on the coded channel");
+    Decoder decoder({.cons_noisegen = false}), reference({.cons_noisegen = false});
+    const auto result = decode_au(decoder, active.bytes);
+    const auto unprocessed = decode_au(reference, plain.bytes);
+    check_fields(result.frames.at(0), 0, active, 0);
+    const auto& output = result.frames[0].scene->data().planes.at(0).samples;
+    const auto& input = unprocessed.frames.at(0).scene->data().planes.at(0).samples;
+    require(input.size() == 1536 && output.size() == input.size() && input[1510] != input[1030],
+            "distinct synthesis and destination intervals");
+#ifdef OOA_EAC3_NATIVE
+    // The encoded transient is at programme sample 1536. The retained
+    // IMDCT priming block places it at raw PCM sample 1792. The 480-sample
+    // lag carries the fully replaced interval [1504, 1664) across frames.
+    const auto next = decode_au(decoder, plain.bytes, 1);
+    const auto control = decode_au(reference, plain.bytes, 1);
+    const auto& tail = next.frames.at(0).scene->data().planes.at(0).samples;
+    const auto& original = control.frames.at(0).scene->data().planes.at(0).samples;
+    require(tail.size() == 1536 && original.size() == tail.size() && original[0] != input[1056],
+            "distinct source PCM at the frame boundary");
+    require(std::equal(output.begin(), output.begin() + 1248, input.begin()) &&
+            std::equal(output.begin() + 1504, output.end(), input.begin() + 1024) &&
+            std::equal(tail.begin(), tail.begin() + 128, input.begin() + 1056) &&
+            std::equal(tail.begin() + 256, tail.end(), original.begin() + 256),
+            "pre-noise synthesis follows the untrimmed PCM clock across syncframes");
+#else
+    require(output == input, "FFmpeg leaves transient pre-noise unchanged");
+#endif
 }
 
 void unsupported_tools() {
@@ -499,8 +562,10 @@ int main() {
         selected_independent();
         nonzero_dependent();
         multiple_region_origins();
+        vector_quantized_aht();
         strict_extension_and_aht();
         coding_history();
+        transient_audio();
         unsupported_tools();
         packet_byte_order();
         failures();

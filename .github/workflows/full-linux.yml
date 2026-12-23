@@ -89,6 +89,22 @@ jobs:
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
+      - name: Build the native AC-3 and E-AC-3 SDK without FFmpeg
+        if: matrix.config == 'full' && matrix.variant == 'release' && matrix.slug == 'make'
+        run: |
+          if ! command -v pdftotext >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y poppler-utils
+          fi
+          bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config core --with-eac3-aht
+          python3 tools/build_sdk.py build --config core --with-eac3-aht \
+            --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
+            --build "$RUNNER_TEMP/native-build" --install "$RUNNER_TEMP/native-install" --jobs 4
+          cmake --install "$RUNNER_TEMP/native-build/core-release" --component stream-tools \
+            --prefix "$RUNNER_TEMP/native-install/core-release"
+          "$RUNNER_TEMP/native-install/core-release/bin/ooa" render tests/c_api_room.ec3 \
+            --target 7.1.4 -o "$RUNNER_TEMP/native.wav"
+
       # The SDK the step above built, tested, consumed and published, packed
       # twice (the archives must be byte for byte the same), then unpacked into
       # a new directory and consumed there: the installed C example, the Python

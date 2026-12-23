@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-extern "C" {
-#include <libavutil/mathematics.h>
-}
-
 #include "../container/edit_window.hpp"
+#include "../container/sample_time.hpp"
 #include <cstdint>
 #include <stdexcept>
 
@@ -13,11 +10,11 @@ namespace cli {
 using ooa::mp4::Window;
 
 // Keep the sample instants in [start, start + duration) for each edit.
-inline Window edit_window(std::uint64_t start, std::uint64_t duration, AVRational media,
-                          std::uint64_t clock, AVRational pcm, std::int64_t* minimum_frames = nullptr) {
-    const auto first = av_rescale_q_rnd(static_cast<std::int64_t>(start), media, pcm, AV_ROUND_UP);
-    const auto length = av_rescale_rnd(static_cast<std::int64_t>(duration), pcm.den,
-                                       static_cast<std::int64_t>(clock), AV_ROUND_UP);
+inline Window edit_window(std::uint64_t start, std::uint64_t duration, ooa::time::Base media,
+                          std::uint64_t clock, ooa::time::Base pcm, std::int64_t* minimum_frames = nullptr) {
+    const auto first = ooa::time::rescale(static_cast<std::int64_t>(start), media, pcm, ooa::time::Round::up);
+    const auto length = ooa::time::rescale(static_cast<std::int64_t>(duration), pcm.den,
+                                           static_cast<std::int64_t>(clock), ooa::time::Round::up);
     const auto scale = static_cast<std::uint64_t>(media.den);
     const auto num = static_cast<std::uint64_t>(media.num);
     const auto rate = static_cast<unsigned>(pcm.den);
@@ -32,14 +29,14 @@ inline Window edit_window(std::uint64_t start, std::uint64_t duration, AVRationa
 // The original media endpoint and its one-tick tolerance depend on the
 // fractional media start. edit_window checks them on the source clock.
 inline std::int64_t movie_frames(std::uint64_t movie_start, std::uint64_t duration,
-                                 std::uint64_t clock, AVRational pcm) {
+                                 std::uint64_t clock, ooa::time::Base pcm) {
     if (duration > INT64_MAX - movie_start)
         throw std::runtime_error("MP4 edit exceeds movie clock");
     const auto rate = static_cast<std::int64_t>(pcm.den);
     const auto ticks = static_cast<std::int64_t>(clock);
     const auto end_ticks = static_cast<std::int64_t>(movie_start + duration);
-    const auto begin = av_rescale_rnd(static_cast<std::int64_t>(movie_start), rate, ticks, AV_ROUND_UP);
-    const auto end = av_rescale_rnd(end_ticks, rate, ticks, AV_ROUND_UP);
+    const auto begin = ooa::time::rescale(static_cast<std::int64_t>(movie_start), rate, ticks, ooa::time::Round::up);
+    const auto end = ooa::time::rescale(end_ticks, rate, ticks, ooa::time::Round::up);
     if (begin < 0 || end < begin) throw std::runtime_error("MP4 edit exceeds PCM sample clock");
     return end - begin;
 }

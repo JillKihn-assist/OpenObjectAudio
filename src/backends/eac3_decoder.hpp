@@ -41,7 +41,7 @@ struct Eac3DecodeDiagnostic {
     Eac3DecodeStage stage{};
     // Eac3Error for framing, Eac3SubstreamIssue for topology, AVERROR for codec calls,
     // syntax detail for BSI errors, decode_error_flags for corrupt output,
-    // AVChannel for channel identity, EmdfError or FrameError.
+    // EmdfError or FrameError for metadata and scene validation.
     int detail{};
     std::uint64_t source_byte_offset{}; // Source syncframe or group start.
     std::optional<std::size_t> source_bit_offset; // In normalized syncframe.
@@ -82,14 +82,14 @@ struct Eac3DecodeResult {
     explicit operator bool() const noexcept { return diagnostic.status == Eac3DecodeStatus::ok; }
 };
 
-// Serial host worker. Each coded source owns a decoder and its own overlap history.
-class FfmpegEac3Decoder {
+// Serial host worker. Both PCM backends keep synthesis history per coded source.
+class Eac3Decoder {
 public:
-    explicit FfmpegEac3Decoder(Eac3DecoderOptions options = {}, std::uint64_t epoch = 0,
+    explicit Eac3Decoder(Eac3DecoderOptions options = {}, std::uint64_t epoch = 0,
                                std::int64_t start_sample = 0);
-    ~FfmpegEac3Decoder();
-    FfmpegEac3Decoder(const FfmpegEac3Decoder&) = delete;
-    FfmpegEac3Decoder& operator=(const FfmpegEac3Decoder&) = delete;
+    ~Eac3Decoder();
+    Eac3Decoder(const Eac3Decoder&) = delete;
+    Eac3Decoder& operator=(const Eac3Decoder&) = delete;
     void reset(std::uint64_t epoch, std::int64_t start_sample) noexcept;
     // Change the public generation label for future frames, retaining codec history.
     void set_epoch(std::uint64_t epoch) noexcept;

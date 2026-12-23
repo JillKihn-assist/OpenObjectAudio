@@ -113,7 +113,7 @@ bool complete_update(const JocBoundUpdate& event) noexcept {
 struct DecoderSession::State {
     const DecoderSessionConfig options;
     const Eac3DecoderOptions base_options;
-    FfmpegEac3Decoder backend;
+    Eac3Decoder backend;
     std::optional<JocDecoder> parameters;
     OamdDecoder metadata;
     bool inspected_pair{};

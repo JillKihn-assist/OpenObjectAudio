@@ -1,0 +1,8 @@
+{
+  "standard": "ETSI TS 102 366 V1.4.1 (2017-09)",
+  "reference": "Annex E, Tables E.3.1 to E.3.7",
+  "source_url": "https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf",
+  "pdf_sha256": "0229e151dfd9f8cec427f234798cac679a66fdec096feecc4d5ce455bbe3cadf",
+  "notice": "Copyright (c) ETSI 2017 and European Broadcasting Union 2017. All rights reserved.",
+  "header_sha256": "7c7ddd455e9f303f3b308a4546abda923c061da8714cfd61554bfa36d96c1d43"
+}

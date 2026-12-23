@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mix_resampler.hpp"
+#include "../audio_math.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -20,15 +21,6 @@ unsigned reference_clock(unsigned rate) noexcept {
     return 0;
 }
 
-double bessel_i0(double x) {
-    double sum = 1.0, term = 1.0;
-    for (int k = 1; k < 100 && term > 1e-18 * sum; ++k) {
-        const double t = x / (2.0 * k);
-        term *= t * t;
-        sum += term;
-    }
-    return sum;
-}
 } // namespace
 
 // Keep the transition band and support fixed on the lower clock. The

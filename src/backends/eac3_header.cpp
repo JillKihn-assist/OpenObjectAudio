@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "eac3_header.hpp"
 #include "eac3_bits.hpp"
-
-extern "C" {
-#include <libavutil/crc.h>
-}
+#include "../audio_math.hpp"
 
 #include <bit>
 
@@ -156,17 +153,13 @@ bool parse_header(std::span<const std::uint8_t> normalized, Header& out) noexcep
 }
 
 bool valid_crc(std::span<const std::uint8_t> normalized) noexcept {
-    const auto* table = av_crc_get_table(AV_CRC_16_ANSI);
-    const auto valid = [table](std::span<const std::uint8_t> bytes) {
-        return av_crc(table, 0, bytes.data(), bytes.size()) == 0;
-    };
     if (normalized.size() < 8) return false;
-    if ((normalized[5] >> 3) > 10) return valid(normalized.subspan(2));
+    if ((normalized[5] >> 3) > 10) return crc16_ansi(normalized.subspan(2)) == 0;
 
     // TS 102 366 6.10.1 truncates both terms in units of 16-bit words.
     const auto words = normalized.size() / 2;
     const auto split = 2 * (words / 2 + words / 8);
-    return valid(normalized.subspan(2, split - 2)) && valid(normalized.subspan(split));
+    return crc16_ansi(normalized.subspan(2, split - 2)) == 0 && crc16_ansi(normalized.subspan(split)) == 0;
 }
 
 } // namespace ooa::eac3

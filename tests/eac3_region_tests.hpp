@@ -3,11 +3,14 @@
 
 #include "fixtures/ffmpeg/mono_frame.hpp"
 
+#include <optional>
+
 namespace eac3_fixture {
 
 // TS 102 366 Table E.1.9, in block order. Digits 0..3 are reuse, D15,
 // D25 and D45. The encoder writes the transmitted groups directly.
-inline Frame spx_frame(unsigned code, bool explicit_first = false) {
+inline Frame spx_frame(unsigned code, bool explicit_first = false,
+                       std::optional<unsigned> location = 64, unsigned length = 12) {
     constexpr std::array<const char*, 32> strategies{
         "100000", "100003", "100020", "100033", "200200", "200203", "200320", "200333",
         "201000", "202003", "202020", "202033", "203200", "203203", "203320", "203333",
@@ -31,9 +34,11 @@ inline Frame spx_frame(unsigned code, bool explicit_first = false) {
     put(5, code);
     put(5, 0); // Converter exponent strategy.
     put(10, 0); // Zero SNR codes imply no mantissas.
-    put(1, 1);
-    put(10, 64); // Transient location and length.
-    put(8, 12);
+    put(1, location.has_value());
+    if (location) {
+        put(10, *location);
+        put(8, length);
+    }
     put(1, 1);
     put(5, 3); // SPX attenuation.
     put(1, !explicit_first);
@@ -100,7 +105,7 @@ inline Frame gaq_escape_frame() {
     return frame;
 }
 
-// Stereo AC-3, 48 kHz, 384 kbit/s. Only the coupling channel has energy.
+// Stereo AC-3. Only the coupling channel has energy.
 // The right channel switches from inverted to in-phase and back while
 // retaining identical coordinates (TS 102 366 §§4.3.3 and 6.4).
 inline std::vector<std::uint8_t> phase_ac3(bool retransmit, bool compact = false) {

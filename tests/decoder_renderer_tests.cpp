@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "ffmpeg_eac3_decoder.hpp"
+#include "eac3_decoder.hpp"
 #include "fixtures/ffmpeg/dependent_frame.hpp"
 #include "ooa/renderer.hpp"
 
@@ -27,7 +27,7 @@ Eac3DecodeResult decode(const Bytes& primary, const Bytes& dependent = {}) {
         au.insert(au.end(), primary.begin(), primary.end());
         au.insert(au.end(), dependent.begin(), dependent.end());
     }
-    FfmpegEac3Decoder decoder({.cons_noisegen = false}, epoch, origin);
+    Eac3Decoder decoder({.cons_noisegen = false}, epoch, origin);
     auto result = decoder.decode(au, 19, 777);
     check(result && result.frames.size() == 6 && result.accepted_bytes == au.size(), "decoded six audio blocks");
     return result;

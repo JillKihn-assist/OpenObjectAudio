@@ -67,7 +67,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/ooa-toolchain.txt" "${selected}")
 """
 CMAKE_PROGRAMS = ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_LINKER", "CMAKE_AR")
 PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
-                    "OOA_DTS_CORE_TABLES_DIR", "OOA_DTS_ACE_TABLES_DIR", "OOA_ETSI_ISF_TABLES_DIR",
+                    "OOA_EAC3_AHT_TABLES_DIR", "OOA_DTS_CORE_TABLES_DIR", "OOA_DTS_ACE_TABLES_DIR", "OOA_ETSI_ISF_TABLES_DIR",
                     "OOA_AC4_ASF_TABLES_DIR", "OOA_AC4_AJOC_TABLES_DIR",
                     "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX", "OOA_ZLIB_PREFIX",
                     "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX", "OOA_OPUS_REFERENCE_PREFIX")
@@ -744,7 +744,8 @@ def run(command: list[str], log, **kwargs) -> None:
         raise BuildError(f"command failed with exit {call.returncode}: {' '.join(map(str, command))}")
 
 
-def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=False, with_ac4_ajoc=False):
+def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=False, with_ac4_ajoc=False,
+            with_eac3_aht=False):
     pins, parts = material_pins(), components()
 
     def etsi_material(name, pin, digest="archive_sha256"):
@@ -752,6 +753,13 @@ def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=F
             "project": pin["standard"], "archive_url": pin["source_url"],
             "archive_sha256": pin[digest], "license": pin["notice"]})
 
+    if with_eac3_aht:
+        source = "third_party/etsi/eac3-aht-pinned.json"
+        etsi_material("etsi-eac3-aht", load_json(source), "pdf_sha256")
+        parts.append(Component("etsi-eac3-aht-tables", ["etsi-eac3-aht"],
+                               [source, "tools/extract_eac3_aht.py", "tools/extract_etsi_tables.py"],
+                               [["{python}", "-B", "tools/extract_eac3_aht.py", "{etsi-eac3-aht}", "{prefix}"]],
+                               variant_sensitive=False, cmake="OOA_EAC3_AHT_TABLES_DIR"))
     if with_dts_core:
         source = "third_party/etsi/dts-pinned.json"
         dts = load_json(source)
@@ -794,12 +802,17 @@ def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=F
 
 
 def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, every: list[Component],
-                      with_ac4_asf: bool = False, with_ac4_ajoc: bool = False):
+                      with_ac4_asf: bool = False, with_ac4_ajoc: bool = False,
+                      native_eac3: bool = False, with_eac3_aht: bool = False):
     """The components whose prefixes a configuration passes to CMake (None: all), and
     those it builds, dependencies included."""
     passed = CONFIG_COMPONENTS[config]
     if passed is None:
         return None, every
+    if native_eac3 and config == "core":
+        passed = (*passed, "kissfft", "etsi-joc-tables", "libear", "etsi-isf-tables")
+    if with_eac3_aht:
+        passed = (*passed, "etsi-eac3-aht-tables")
     if with_dts_core:
         passed = (*passed, "etsi-dts-tables")
     if (with_dts_ace or with_ac4_asf or with_ac4_ajoc) and "kissfft" not in passed:
@@ -830,9 +843,10 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
 
 def dependency_options(args, cache_root, report, log, machine):
     """Resolve the same pinned inputs for an SDK or a packaging build."""
-    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf, args.with_ac4_ajoc)
+    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf,
+                          args.with_ac4_ajoc, args.with_eac3_aht)
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
-                                         args.with_ac4_asf, args.with_ac4_ajoc)
+                                         args.with_ac4_asf, args.with_ac4_ajoc, args.native_eac3, args.with_eac3_aht)
     if args.command == "prepare":
         selected = [component for component in selected if component.name != "opus-reference"]
     needed = sorted({material for component in selected for material in component.materials})
@@ -880,8 +894,9 @@ def dependency_options(args, cache_root, report, log, machine):
         return (4 if mismatched else 3), []
 
     io_enabled = "OOA_FFMPEG_PREFIX" in prefixes and not args.without_io
-    joc_signal = "joc" in CONFIG_FEATURES[args.config]
+    joc_signal = args.native_eac3 or "joc" in CONFIG_FEATURES[args.config]
     options = ["-DOOA_BUILD_STREAMS=ON",
+               f"-DOOA_EAC3_NATIVE={'ON' if args.native_eac3 else 'OFF'}",
                f"-DOOA_BUILD_IO={'ON' if io_enabled else 'OFF'}",
                # A reused tree may still point to local-only HOA or FDP tables.
                "-DOOA_MPEGH_HOA_NODES=", "-DOOA_MPEGH_HOA_HUFFMAN=", "-DOOA_MPEGH_HOA_CODEBOOK=", "-DOOA_MPEGH_FDP=",
@@ -930,6 +945,9 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     install_root = final.parent
     build_type = "Debug" if args.variant == "sanitize" else "Release"
     features = list(CONFIG_FEATURES[args.config])
+    if args.native_eac3 and args.config == "core":
+        features.extend(("decode", "joc", "scene_render", "oamd_render", "oamd_prepare", "isf",
+                         "truehd_render", "truehd_isf"))
     if args.with_ac4_asf or args.with_ac4_ajoc:
         features.extend(("ac4_asf", *AC4_ASF_EXTENSIONS))
     if args.with_ac4_ajoc:
@@ -1079,10 +1097,11 @@ def write_report(build_dir: Path, report: dict, log) -> None:
 
 
 def materials(args) -> int:
-    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf, args.with_ac4_ajoc)
+    pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf,
+                          args.with_ac4_ajoc, args.with_eac3_aht)
     if args.config != "full":
         _, every = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
-                                     args.with_ac4_asf, args.with_ac4_ajoc)
+                                     args.with_ac4_asf, args.with_ac4_ajoc, args.native_eac3, args.with_eac3_aht)
         needed = {key for component in every for key in component.materials}
         pins = {k: v for k, v in pins.items() if k in needed}
     directories = [d.resolve() for d in args.check] if args.check else []
@@ -1179,6 +1198,10 @@ def main(argv: list[str] | None = None) -> int:
                           "read: core plus E-AC-3/JOC and DTS channel decoding and ADM reading; "
                           "adm-read: core plus ADM reading; full: every backend")
     for command in (listing, sdk, prep):
+        command.add_argument("--native-eac3", action="store_true",
+                             help="use the native AC-3/E-AC-3 decoder; core adds JOC and speaker rendering")
+        command.add_argument("--with-eac3-aht", action="store_true",
+                             help="enable native E-AC-3 with AHT vectors from the TS 102 366 V1.4.1 PDF")
         command.add_argument("--with-dts-core", action="store_true",
                              help="include native DTS Core tables from a local ETSI TS 102 114 V1.6.1 PDF")
         command.add_argument("--with-dts-vq", action="store_true",
@@ -1213,6 +1236,10 @@ def main(argv: list[str] | None = None) -> int:
     import sdk_package
     sdk_package.add_commands(commands)
     args = parser.parse_args(argv)
+    if args.command in ("build", "materials", "prepare"):
+        args.native_eac3 |= args.with_eac3_aht
+        if args.native_eac3 and args.config == "adm-read":
+            parser.error("use --native-eac3 with core, read or full")
     if args.command in ("build", "materials", "prepare") and args.with_dts_vq:
         args.with_dts_core = True
     if args.command == "materials":
@@ -1227,7 +1254,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    if not args.materials and (args.config != "core" or args.with_dts_core or args.with_dts_ace
+    if not args.materials and (args.config != "core" or args.native_eac3 or args.with_dts_core or args.with_dts_ace
                                or args.with_ac4_asf or args.with_ac4_ajoc):
         parser.error(f"--config {args.config} needs --materials")
     if args.command == "prepare":

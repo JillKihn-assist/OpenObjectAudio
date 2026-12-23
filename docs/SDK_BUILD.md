@@ -2,7 +2,7 @@
 
 [`tools/build_sdk.py`](../tools/build_sdk.py) 默认构建 `full` SDK。`build` 构建固定依赖和 libooa，运行 CTest，将 SDK 安装到临时目录，迁移后通过独立消费测试再交付。`package` 从对应的 Release 安装目录和构建报告生成候选包。`materials`、`prepare`、`build` 和 `package` 省略 `--config` 时均选择 `full`。
 
-`read` 和 `full` 的库与 CLI 共用一个[原版 FFmpeg 9.0.2 前缀](../third_party/ffmpeg/README.md)，通过公开接口解码 E-AC-3 和 DTS 的基础声道，解封装本地文件。`full` 中的 libiamf 还使用同一前缀解码 AAC-LC 子流。OOA 自行读取 E-AC-3 的 BSI 与元数据区域、解析 Matroska 的原始裁剪时间，并处理原生 DTS:X 高度信号。[MPEG-H FD 所用的 AAC 频谱表](../third_party/ffmpeg/MPEGH.md)从同一源码归档提取。旧版私有补丁前缀需重新构建。
+`read` 和 `full` 的库与 CLI 共用一个[原版 FFmpeg 9.0.2 前缀](../third_party/ffmpeg/README.md)，默认通过公开接口解码 E-AC-3 和 DTS 的基础声道，解封装本地文件。浮点 WAVE 输出和媒体时基换算由 OOA 实现。`full` 中的 libiamf 还使用同一前缀解码 AAC-LC 子流。OOA 自行读取 E-AC-3 的 BSI 与元数据区域、解析 Matroska 的原始裁剪时间，并处理原生 DTS:X 高度信号。[MPEG-H FD 所用的 AAC 频谱表](../third_party/ffmpeg/MPEGH.md)从同一源码归档提取。旧版私有补丁前缀需重新构建。
 
 直接运行 CMake 且省略依赖前缀时构建核心功能。`OOA_BUILD_STREAMS=OFF` 可关闭独立码流模块。使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 单独安装码流工具，改用 `--component transport` 安装传输接口。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
 
@@ -15,6 +15,7 @@ Homebrew 配方、Debian 包和签名仓库制作见[发行指南](DISTRIBUTION.
 | 配置 | 内容 |
 | --- | --- |
 | `--config core` | 精简 SDK，使用 C++ 标准库，提供 TrueHD 裸流与 DTS-UHD 多呈现 XLL 声道床、点对象和声场解码。基础配置可直接构建，启用 `--with-*` 时需提供相应材料 |
+| `--config core --native-eac3` | 原生 AC-3 / E-AC-3、JOC、OAMD、ISF 和扬声器渲染。依赖 KISS FFT、libear 及其编译依赖、JOC 和 ISF 表，可独立于 FFmpeg 构建 |
 | `--config read` | 读取器使用带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、TS 103 420 的 JOC Huffman 与 QMF 窗、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64 与 zlib 1.4。libear 只为 libadm 配方提供 Boost 头文件，不配置进 libooa。安装产物为能解码 TrueHD、DTS-UHD 点对象、DTS Core/HD、E-AC-3/JOC、MPEG-H FD 和读取 ADM/BW64 而不含任何渲染器的 `libooa`、文件组件与 `ooa` CLI |
 | `--config adm-read` | 核心通过 libadm、Expat、libbw64 与 zlib 1.4 读取 ADM/BW64。libear 同样只为 libadm 配方提供 Boost 头文件。安装产物为能读取 ADM/BW64、TrueHD 和 DTS-UHD XLL 点对象的 `libooa`，不含 FFmpeg、KISS FFT 与 CLI，验证最小的读取组合 |
 | `--config full`（默认） | 带文件 I/O 的 FFmpeg 9.0.2、KISS FFT、libear（含 Eigen、xsimd 与 Boost 头文件）、CLI 用 Boost.Program_options/JSON、libadm、Expat、libbw64、zlib 1.4、TS 103 420 的 JOC Huffman 与 QMF 窗、TS 103 190-2 的 ISF 矩阵，以及 IAMF/OAR 工作线的 liboar（含双耳渲染器及其 Abseil、PFFFT、Eigen 依赖）与解码 LPCM、Opus、FLAC 和 AAC-LC 的 libiamf 2.0.1 前缀（含 libopus 1.5.2 与 libFLAC 1.5.0，AAC-LC 用同一 FFmpeg 前缀的 AAC 解码器），以及只供测试的 FFmpeg 参考编解码器前缀（Opus 解码器与 AAC 编解码器）。安装产物包括启用 DTS、MPEG-H FD、ADM 和 IAMF/OAR C 接口的 `libooa`、文件组件、`ooa` CLI 及实验性 ADM、IAMF/OAR C++ SDK |
@@ -249,6 +250,28 @@ python tools\build_sdk.py build --config full --variant release --materials D:\o
 ```
 
 Sanitizer 变体与 Debug 配置不在 Windows 完整配置的支持范围内（MSVC Debug 的情况见[验证记录](VALIDATION.md#windows-默认核心)）。
+
+## 原生 AC-3 / E-AC-3
+
+在 macOS 或 Linux 的仓库根目录执行下列命令。第一步取得七个固定来源的材料。后续步骤只读取本地目录。普通 Core SDK 安装包含库、开发文件和 Python 绑定，最后的组件安装增加 `ooa` 命令和传输库。
+
+```sh
+bash packaging/fetch_materials.sh ../ooa-native-materials --config core --native-eac3
+python3 -B tools/build_sdk.py build --config core --native-eac3 \
+    --materials ../ooa-native-materials --cache ../ooa-cache \
+    --build ../ooa-native-build --install ../ooa-native-install
+prefix="$PWD/../ooa-native-install/core-release"
+cmake --install ../ooa-native-build/core-release --config Release --component stream-tools --prefix "$prefix"
+"$prefix/bin/ooa" decode tests/c_api_mono.ac3 --base -o mono.wav
+"$prefix/bin/ooa" decode tests/c_api_room.ec3 --scene -o scene.wav
+"$prefix/bin/ooa" render tests/c_api_room.ec3 --target 7.1.4 -o room.wav
+```
+
+- `--base` 写兼容声道，`--scene` 按信号顺序写重构 PCM，`render` 按目标布局写扬声器信号。`--programme 0..7` 选择独立节目。原生命令每次写一个恒定采样率和布局的文件。输出存在时需显式指定 `--overwrite`。
+- 需要 AHT 矢量量化时，将下载与构建命令的 `--native-eac3` 换成 `--with-eac3-aht`，另需 `pdftotext`。提取器从固定版本的 ETSI TS 102 366 PDF 生成本地头文件并验证摘要。分发前按[标准表说明](../third_party/etsi/NOTICE.md)核对具体条件。
+- 直接配置 CMake 时，设置 `-DOOA_EAC3_NATIVE=ON` 和 `OOA_KISSFFT_PREFIX` 即可解码基础声道。JOC 和扬声器渲染分别需要 `OOA_ETSI_TABLES_DIR`、`OOA_LIBEAR_PREFIX`，ISF 另需 `OOA_ETSI_ISF_TABLES_DIR`。可选 `OOA_EAC3_AHT_TABLES_DIR` 指向 [AHT 表提取工具](../tools/extract_eac3_aht.py)的输出目录。
+- `--config full --native-eac3` 或 `--config read --native-eac3` 只切换 AC-3 / E-AC-3 的基础解码器，保留 FFmpeg 文件接口和其他编码路径。安装清单 `share/OpenObjectAudio/licenses/manifest.json` 的 `EAC3` 字段标识 `native` 或 `ffmpeg`。
+- 两种后端的[功能和数值边界](formats/eac3-joc.md#原生-pcm-后端)按输入分别记录。
 
 ## 外部材料
 

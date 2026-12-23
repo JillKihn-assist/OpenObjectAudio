@@ -128,7 +128,7 @@ Bytes frame_with_skip(const Bytes& field, int& source_bit) {
 }
 
 JocPayloadSelection select_au(const Bytes& au) {
-    FfmpegEac3Decoder decoder({}, 19, -53);
+    Eac3Decoder decoder({}, 19, -53);
     auto decoded = decoder.decode(au, 7, 4000);
     CHECK(decoded && !decoded.frames.empty());
     auto selection = select_joc_payloads(decoded.frames.front());
@@ -263,7 +263,7 @@ void corpus(const char* path, unsigned expected, unsigned config, unsigned rows)
     CHECK(stream);
     const Bytes bytes{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
     Eac3SyncframeReader reader(bytes);
-    FfmpegEac3Decoder decoder;
+    Eac3Decoder decoder;
     unsigned count = 0;
     while (reader.position() < bytes.size()) {
         const auto in = reader.next();

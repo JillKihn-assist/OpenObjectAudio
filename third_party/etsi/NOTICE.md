@@ -8,6 +8,9 @@ identifies the specification, source, input digest and generated table digests.
 - `etsi` — ETSI TS 103 420 V1.2.1 (2018-10), Annex A.1 and clause 7.4.
   The JOC Huffman tables and QWIN prototype coefficients are derived from
   `ts_103420_tables.c`. © ETSI 2018 and © European Broadcasting Union 2018.
+- `eac3-aht` — ETSI TS 102 366 V1.4.1 (2017-09), Annex E, Tables E.3.1
+  through E.3.7. The optional adaptive hybrid transform vectors are extracted
+  from the local standard. © ETSI 2017 and © European Broadcasting Union 2017.
 - `isf` — ETSI TS 103 190-2 V1.2.1 (2018-02), clause 5.10.3 and Annex A.2.1.
   The ISF rendering matrices come from `ts_103190_tables_part2.c`. © ETSI 2018.
   The renderer also uses these AC-4 matrices for ISF components in E-AC-3

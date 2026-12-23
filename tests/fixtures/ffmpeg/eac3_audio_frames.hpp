@@ -202,4 +202,106 @@ inline Frame fast_gain_reset(bool explicit_gain) {
     return frame;
 }
 
+// TS 102 366 E.1.2.4. Three blocks of uncoupled stereo. At exponent 6,
+// fine offset 1 uses six bits for bins 0..27 and five for 28..72. Fine
+// offset 15 moves the boundary to bin 49. Bin 32 has the same value in
+// either representation. Block two reuses block one's updated offsets.
+inline std::vector<uint8_t> snr_offsets(unsigned strategy) {
+    std::vector<uint8_t> bytes(512);
+    int pos = 0;
+    const auto put = [&](int width, unsigned value) {
+        write(bytes, pos, width, value);
+        pos += width;
+    };
+    put(16, 0x0b77);
+    put(16, 255);
+    put(8, 0x24);       // 48 kHz, three blocks, stereo
+    put(5, 16);
+    put(5, 31);
+    put(5, 2);          // convsync
+    put(2, strategy);
+    put(8, 0);
+    put(3, 0);          // no coupling
+    put(12, 0xf00);     // two initial D45 exponents, then reuse
+    put(1, 0);
+    if (!strategy) put(10, 241); // frame coarse 15, fine 1
+    put(1, 0);
+    for (int block = 0; block < 3; ++block) {
+        put(2, 0);
+        put(block ? 1 : 4, 0);
+        if (!block) {
+            put(12, 0);
+            for (int ch = 0; ch < 2; ++ch) {
+                put(4, 6);
+                for (int group = 0; group < 6; ++group) put(7, 62);
+                put(2, 0);
+            }
+        }
+        const bool high_left = strategy != 0 && block != 0;
+        const bool high[2]{high_left, strategy == 2 ? !high_left : high_left};
+        if (strategy) {
+            if (block) put(1, block == 1);
+            if (block < 2) {
+                put(6, 15);
+                put(4, high[0] ? 15 : 1);
+                if (strategy == 2) put(4, high[1] ? 15 : 1);
+            }
+        }
+        put(1, 0);
+        for (int ch = 0; ch < 2; ++ch) {
+            const int edge = high[ch] ? 49 : 28;
+            for (int bin = 0; bin < 73; ++bin) {
+                const int width = bin < edge ? 6 : 5;
+                put(width, bin == 32 ? ((ch + 1) << (width - 3)) : 0);
+            }
+        }
+    }
+    update_crc(bytes);
+    return bytes;
+}
+
+// Equal coupling coordinates in both channels. Exponent 8 in the coupled
+// band and 15 below it isolate upper-band dither without clipping.
+inline std::vector<uint8_t> coupled_noise() {
+    std::vector<uint8_t> bytes(128);
+    int pos = 0;
+    const auto put = [&](int width, unsigned value) {
+        write(bytes, pos, width, value);
+        pos += width;
+    };
+    put(16, 0x0b77);
+    put(16, 63);
+    put(8, 0x34);
+    put(5, 16);
+    put(5, 31);
+    put(4, 0);
+    put(2, 2);
+    put(10, 0);       // implicit dither on
+    put(6, 32);       // coupling in every block
+    put(6, 63);       // D45 for all coded channels
+    put(30, 0);
+    put(10, 0);
+    put(10, 0);       // all zero SNR offsets
+    put(1, 0);
+    for (int block = 0; block < 6; ++block) {
+        put(2, 0);
+        if (!block) {
+            put(11, 0); // standard coupling, no inversion, bins 37..72
+            for (int ch = 0; ch < 2; ++ch) put(26, 0x202020);
+            put(2, 0); // rematrixing
+            for (int ch = 0; ch < 3; ++ch) {
+                put(4, ch ? 15 : 4);
+                for (int group = 0; group < 3; ++group) put(7, 62);
+                if (ch) put(2, 0);
+            }
+        } else {
+            put(3, 0); // reuse coordinates and rematrixing
+        }
+        put(1, 0);
+        put(block ? 1 : 6, 0);
+    }
+    update_crc(bytes);
+    return bytes;
+}
+
 } // namespace eac3_fixture

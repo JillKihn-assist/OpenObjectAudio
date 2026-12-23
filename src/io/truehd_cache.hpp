@@ -3,11 +3,9 @@
 
 #include "truehd_map.hpp"
 #include "file_identity.hpp"
-#include "../cli/media.hpp"
-extern "C" {
-#include <libavutil/crc.h>
-#include <libavutil/intreadwrite.h>
-}
+#include "../audio_math.hpp"
+#include "../byte_order.hpp"
+#include "../cli/wave.hpp"
 
 namespace ooa::io::cache {
 namespace fs = std::filesystem;
@@ -18,17 +16,12 @@ constexpr std::string_view marker = "OOA-TrueHD-Index";
 constexpr uint64_t version = 3, header_words = 18;
 constexpr uint64_t max_bytes = 256ull << 20;
 
-inline uint32_t checksum(std::span<const uint8_t> data) {
-    return av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE), 0, data.data(), data.size());
-}
-
 // Filesystems can give two writes the same ctime. Include the actual
 // edit lists and sample tables, wherever the movie box is placed. For raw
 // and Matroska inputs sample both ends without walking the entire stream.
 inline uint32_t source_checksum(const fs::path& path, uint64_t size, bool movie) {
     std::ifstream file(path, std::ios::binary);
     std::array<uint8_t, 65536> buffer;
-    const auto* table = av_crc_get_table(AV_CRC_32_IEEE_LE);
     uint32_t crc{};
     const auto append = [&](uint64_t begin, uint64_t end) {
         file.seekg(static_cast<std::streamoff>(begin));
@@ -36,7 +29,7 @@ inline uint32_t source_checksum(const fs::path& path, uint64_t size, bool movie)
             const auto count = std::min<uint64_t>(end - begin, buffer.size());
             if (!file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(count)))
                 fail(OOA_IO_ERROR, "index", "cannot verify TrueHD source");
-            crc = av_crc(table, crc, buffer.data(), static_cast<size_t>(count));
+            crc = crc32_ieee_le(std::span(buffer).first(static_cast<size_t>(count)), crc);
             begin += count;
         }
     };
@@ -83,10 +76,10 @@ inline std::optional<TruehdMap> load(const fs::path& path, const FileIdentity& s
     uint8_t trailer[4];
     if (!input.read(reinterpret_cast<char*>(data.data()), data.size()) ||
         !input.read(reinterpret_cast<char*>(trailer), sizeof(trailer)) ||
-        AV_RL32(trailer) != checksum(data)) return {};
+        read_le<uint32_t>(trailer) != crc32_ieee_le(data)) return {};
     size_t pos{};
     const auto word = [&] {
-        const auto value = AV_RL64(data.data() + pos);
+        const auto value = read_le<uint64_t>(data.data() + pos);
         pos += 8;
         return value;
     };
@@ -122,7 +115,7 @@ inline void store(const fs::path& path, const FileIdentity& source, const Truehd
     std::vector<uint8_t> data(size);
     size_t pos{};
     const auto word = [&](uint64_t value) {
-        AV_WL64(data.data() + pos, value);
+        write_le(data.data() + pos, value);
         pos += 8;
     };
     word(version);
@@ -135,7 +128,7 @@ inline void store(const fs::path& path, const FileIdentity& source, const Truehd
     for (const auto& extent : m.extents) { word(extent.logical); word(extent.physical); }
     for (const auto& run : m.runs) { word(run.first); word(run.coded); }
     uint8_t trailer[4];
-    AV_WL32(trailer, checksum(data));
+    write_le(trailer, crc32_ieee_le(data));
     // Publish a new adjacent cache and WAV in one transaction. Filesystem
     // aliasing (case folding or Unicode normalization) must roll back both.
     std::optional<cli::Outputs> local;

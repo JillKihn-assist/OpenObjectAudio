@@ -2,11 +2,11 @@
 #pragma once
 
 #include "media.hpp"
+#include "render_buffer.hpp"
 #include "mp4_edits.hpp"
+#include "../byte_order.hpp"
+#include "../container/sample_time.hpp"
 #include <ooa/ooa.h>
-extern "C" {
-#include <libavutil/intreadwrite.h>
-}
 #include <algorithm>
 #include <cstdint>
 #include <deque>
@@ -57,7 +57,7 @@ class ContainerCuts {
                     throw std::runtime_error("Matroska CodecDelay across a sample rate change");
                 if (delay_ns) {
                     delay_rate_ = samples.rate;
-                    remaining_skip_ = av_rescale(delay_ns, delay_rate_, 1'000'000'000);
+                    remaining_skip_ = ooa::time::samples_from_ns(delay_ns, delay_rate_);
                 }
             }
         }
@@ -75,17 +75,18 @@ class ContainerCuts {
         const auto &stream = input.stream();
         const auto rate = stream.codecpar->sample_rate;
         if (input.mov() && rate > 0) {
+            const ooa::time::Base media{stream.time_base.num, stream.time_base.den};
             const auto delta = [&](int64_t ticks) {
                 // Only offsets inside this AU affect its intersection.
                 if (ticks <= 0) return int64_t{0};
-                if (av_compare_ts(ticks, stream.time_base, sample_count, AVRational{1, rate}) >= 0) return sample_count;
-                return av_rescale_q_rnd(ticks, stream.time_base, {1, rate}, AV_ROUND_UP);
+                if (ooa::time::compare_samples(ticks, media, sample_count, {1, rate}) >= 0) return sample_count;
+                return ooa::time::rescale(ticks, media, {1, rate}, ooa::time::Round::up);
             };
             if (packet.duration > 0) end = std::min(end, delta(packet.duration));
             if (stream.start_time != AV_NOPTS_VALUE && packet.pts != AV_NOPTS_VALUE) {
-                const auto start = av_sat_sub64(stream.start_time, packet.pts);
+                const auto start = ooa::time::saturating_sub(stream.start_time, packet.pts);
                 begin = std::max(begin, delta(start));
-                if (stream.duration > 0) end = std::min(end, delta(av_sat_add64(start, stream.duration)));
+                if (stream.duration > 0) end = std::min(end, delta(ooa::time::saturating_add(start, stream.duration)));
             }
         }
         if (!(packet.flags & AV_PKT_FLAG_DISCARD) && begin < end) {
@@ -129,13 +130,15 @@ class Eac3Packet {
         size_t size = 0;
         const auto *skip = av_packet_get_side_data(&packet, AV_PKT_DATA_SKIP_SAMPLES, &size);
         if (skip && size < 10) throw std::runtime_error("truncated packet trim side data");
-        leading = skip ? AV_RL32(skip) : 0;
-        trailing = skip ? AV_RL32(skip + 4) : 0;
+        leading = skip ? ooa::read_le<uint32_t>(skip) : 0;
+        trailing = skip ? ooa::read_le<uint32_t>(skip + 4) : 0;
         const auto rate = stream.codecpar->sample_rate;
         // On sequential AC-3/E-AC-3 reads, FFmpeg 9.0.2 MOV injects
         // edit-list leading trim in media ticks. Trailing discard uses PCM samples.
-        if (leading && input.mov() && rate > 0)
-            leading = av_rescale_q_rnd(leading, stream.time_base, {1, rate}, AV_ROUND_UP);
+        if (leading && input.mov() && rate > 0) {
+            const ooa::time::Base media{stream.time_base.num, stream.time_base.den};
+            leading = ooa::time::rescale(static_cast<int64_t>(leading), media, {1, rate}, ooa::time::Round::up);
+        }
         sample_begin.reset();
         first_primary_ = samples.first_primary;
         if (!input.raw()) {
@@ -213,53 +216,6 @@ class PcmSelection {
 
   private:
     std::deque<Window> pending_;
-};
-
-class RenderBuffer {
-  public:
-    // Plane views stay valid until the next render, including a drain with audio.
-    std::span<const Plane> planes() const { return planes_; }
-
-    template <class Check>
-    ooa_render_result render(const ooa_api_v1 &api, ooa_renderer *renderer, const ooa_frame *frame,
-                             uint32_t channels, uint32_t count, Check check) {
-        rendered_.resize(channels);
-        outputs_.resize(channels);
-        planes_.resize(channels);
-        for (uint32_t i = 0; i < channels; ++i) {
-            rendered_[i].resize(count);
-            outputs_[i] = rendered_[i].data();
-            planes_[i] = {outputs_[i], 1};
-        }
-        ooa_audio_buffer buffer{};
-        buffer.struct_size = sizeof(buffer);
-        buffer.channel_count = channels;
-        buffer.planes = outputs_.data();
-        buffer.frame_capacity = count;
-        ooa_render_result result{};
-        result.struct_size = sizeof(result);
-        const auto status = frame ? api.renderer_process(renderer, frame, &buffer, &result)
-                                  : api.renderer_drain_audio(renderer, &buffer, &result);
-        if (status != OOA_OK) check(status, frame ? "renderer_process" : "renderer_drain_audio");
-        return result;
-    }
-
-    template <class Check, class Write>
-    void drain(const ooa_api_v1 &api, ooa_renderer *renderer, uint32_t channels, Check check, Write write) {
-        ooa_render_result result{};
-        result.struct_size = sizeof(result);
-        auto status = api.renderer_drain(renderer, &result);
-        if (status == OOA_NEED_OUTPUT) {
-            write(render(api, renderer, nullptr, channels, result.required_frames, check));
-            status = api.renderer_drain(renderer, &result);
-        }
-        if (status != OOA_END) check(status, "renderer_drain");
-    }
-
-  private:
-    std::vector<std::vector<float>> rendered_;
-    std::vector<float *> outputs_;
-    std::vector<Plane> planes_;
 };
 
 } // namespace cli

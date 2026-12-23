@@ -3,7 +3,7 @@
 
 #include "dependent_frame.hpp"
 #include "eac3_header.hpp"
-#include "ffmpeg_eac3_decoder.hpp"
+#include "eac3_decoder.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -11,7 +11,7 @@
 namespace eac3_test {
 
 using Bytes = std::vector<std::uint8_t>;
-using Decoder = ooa::FfmpegEac3Decoder;
+using Decoder = ooa::Eac3Decoder;
 using Status = ooa::Eac3DecodeStatus;
 using Stage = ooa::Eac3DecodeStage;
 using Type = ooa::Eac3StreamType;

@@ -33,13 +33,15 @@
 | [TrueHD 随机读取](formats/truehd.md#乱序读取) | C++20 宿主可在顺序输出时保存有上限的快照，回读已解出的 PCM。构建工具 `ooa truehd seek` 可对裸流、MKV 与 MP4 批量截取 | 单一配置的源列、扬声器或固定头位双耳。容器字节需能从文件直接寻址。C 宿主通过 `OOA_TRUEHD_CLONEABLE` 启用双耳快照 |
 | 文件工具 | AC-3/E-AC-3 裸流及已启用的 MOV/MP4、Matroska、WAVE 解复用。`tracks` 列出容器流，`programmes` 列出所选音轨首个完整 AU 中的独立节目及其 dependent 数，`--stream` 选择实际索引，`--programme 0…7` 选择轨内节目 | 文件 CLI 依赖带文件 I/O 的构建。单候选自动选择，多候选需显式选择。[Matroska 时间处理](HOST_API.md#matroska-时间处理)支持三种 lacing 的块级首尾裁剪及 CodecDelay 交集。编码类型与完整对象渲染资格分别检查 |
 
-每个选中编码源使用独立的原版 libavcodec 上下文。非零独立 ID、依赖子流与需显式补入隐含字段的帧通过解码副本提交。声道与元数据由 OOA 按源帧绑定。启用确定性抖动时，副本与原始帧的种子可能不同，详见[新旧后端 PCM 对照](formats/eac3-joc.md#原版-ffmpeg-与旧后端的-pcm-对照)。
+基础声道可使用 [OOA 原生 PCM 后端](formats/eac3-joc.md#原生-pcm-后端)或 FFmpeg 9.0.2。原生后端支持长短窗、分组量化、普通耦合、增强耦合的幅度子集、SPX、AHT 及可因果处理的瞬态。AHT 矢量码本需额外提取。原生命令可将裸流或压缩 WAVE 中的 AC-3 / E-AC-3 信号导出为浮点 WAVE。
+
+默认 Full 为每个选中编码源创建独立的 libavcodec 上下文。非零独立 ID、依赖子流与需显式补入隐含字段的帧通过解码副本提交。声道与元数据由 OOA 按源帧绑定。启用确定性抖动时，副本与原始帧的种子可能不同，详见[新旧后端 PCM 对照](formats/eac3-joc.md#原版-ffmpeg-与旧后端的-pcm-对照)。
 
 完整 AU 的帧边界与分组结构统一验证。未选节目跳过音频解码和元数据处理，其合法 dependent 数量与编码配置变化保持在所选解码状态之外。节目选择入口和时间语义见[宿主接口](HOST_API.md#状态推进)。多 dependent 的基础 PCM 支持适用于一般元素流；CMAF 对象 profile 保持其 I0 与可选 D0 的载体约束，JOC 及原生渲染仍按各自的输入条件验收。
 
 分帧、基础 PCM、对象重构、场景绑定和目标渲染分别构成成功条件。完整场景输出含真实信号与元数据；目标布局的呈现还需满足所选 renderer 的工具合同。
 
-对应实现与行为验证：[载体](formats/eac3-joc.md)、[绑定](formats/joc-scene-binding.md)、[子流测试](../tests/ffmpeg_dependent_tests.cpp)、[解码会话测试](../tests/decoder_session_tests.cpp)、[JOC 信号测试](../tests/joc_signal_decoder_tests.cpp)。
+对应实现与行为验证：[载体](formats/eac3-joc.md)、[绑定](formats/joc-scene-binding.md)、[子流测试](../tests/eac3_dependent_tests.cpp)、[解码会话测试](../tests/decoder_session_tests.cpp)、[JOC 信号测试](../tests/joc_signal_decoder_tests.cpp)。
 
 ## 独立码流模块
 

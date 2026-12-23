@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "ffmpeg_eac3_decoder.hpp"
+#include "eac3_decoder.hpp"
 
 namespace ooa {
 
