@@ -4,6 +4,7 @@
 #include "fields.hpp"
 
 #include <bit>
+#include <limits>
 
 namespace ooa::ac4 {
 namespace {
@@ -289,11 +290,11 @@ struct Metadata : AsfBits {
         return count;
     }
 
-    // Part 2 §§6.2.2.3, 6.2.9 and 6.3.3.1.27–31. The sole audio
-    // substream supplies the presentation mode. Only a static A-JOC
+    // Part 2 §§6.2.2.3, 6.2.9 and 6.3.3.1.27–31. The caller supplies the
+    // audio whose mode equals pres_ch_mode. Only a static A-JOC
     // downmix has a separate core (5.X) among the supported layouts.
     void presentation(InputMetadata& input, bool independent, const Ac4Audio& audio,
-                      unsigned frame_length, ToolConfig& config) {
+                      unsigned frame_length, ToolConfig& config, unsigned groups) {
         const int mode = audio.channel_mode ? static_cast<int>(*audio.channel_mode) : -1;
         if (read()) {
             std::uint64_t bytes = read(4) + 1;
@@ -312,8 +313,34 @@ struct Metadata : AsfBits {
         auto drc = sized_region(5);
         drc.drc_frame(input, independent, audio, frame_length, config.presentation_drc);
         if (drc.bits.remaining_bits()) throw "AC-4 DRC metadata length mismatch"sv;
-        if (read()) { // Associated audio scaling and pan.
-            for (unsigned i = 0; i < 4; ++i) optional(8);
+        if (groups > 1) {
+            // §6.3.3.1.22–24. Absent gains mean 0 dB for this frame.
+            auto& gains = config.group_gains_db;
+            if (gains.size() != groups) gains.assign(groups, 0.0);
+            if (!read()) gains.assign(groups, 0.0);
+            else if (!read()) { // b_keep
+                for (auto& gain : gains) {
+                    const auto code = read(6);
+                    gain = code == 63 ? -std::numeric_limits<double>::infinity() : -0.25 * code;
+                }
+            }
+            input.group_gains_db = gains;
+        }
+        if (read()) { // b_associated, §6.3.3.1.25–26 and Part 1 §4.3.12.4.
+            const auto scale = [&] {
+                if (!read()) return 0.0;
+                const auto code = read(8);
+                return code == 255 ? -std::numeric_limits<double>::infinity() : -0.3 * code;
+            };
+            auto& associated = input.associated.emplace();
+            associated.scale_main_db = scale();
+            associated.scale_main_centre_db = scale();
+            associated.scale_main_front_db = scale();
+            if (read()) {
+                const auto code = read(8);
+                if (code >= 0xf0) throw "invalid AC-4 pan_associated"sv;
+                associated.pan_degrees = 1.5 * code;
+            }
         }
         if (mode >= 3 || audio.ajoc_static_downmix)
             stereo_mix(channel_lfe(audio) || audio.lfe, false);
@@ -377,13 +404,14 @@ InputMetadata read_metadata(std::span<const std::uint8_t> data, const Ac4Audio& 
 InputMetadata read_grouped_metadata(std::span<const std::uint8_t> presentation,
                                     std::span<const std::uint8_t> metadata,
                                     bool pres_independent, const Ac4Audio& audio,
-                                    std::optional<unsigned> classifier, unsigned frame_length, ToolConfig& config) {
+                                    std::optional<unsigned> classifier, unsigned frame_length, ToolConfig& config,
+                                    const Ac4Audio* shape, unsigned substream_groups) {
     auto next = config;
     InputMetadata input, substream;
     // Part 2 §§4.8.5.2 and 4.8.6 select the presentation's dialnorm and
     // drc_frame. Inline DRC has its own configuration clocked by b_audio_ndot.
     Metadata{{BitReader(presentation)}, Syntax::presentation}.presentation(
-        input, pres_independent, audio, frame_length, next);
+        input, pres_independent, shape ? *shape : audio, frame_length, next, substream_groups);
     const auto syntax = audio.substream_version ? Syntax::grouped_v1 : Syntax::grouped_v0;
     Metadata{{BitReader(metadata)}, syntax}.audio_metadata(substream, audio, classifier, frame_length, true, next);
     input.dialogue = substream.dialogue;

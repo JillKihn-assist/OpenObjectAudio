@@ -4,6 +4,7 @@
 #include "../src/ac4/mp4.hpp"
 #ifdef OOA_HAVE_AC4_ASF
 #include "../src/ac4/asf_decoder.hpp"
+#include "../src/ac4/associated_mix.hpp"
 #include "../src/ac4/movie.hpp"
 #include "../src/ac4/pcm.hpp"
 #include <deque>
@@ -1744,6 +1745,119 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
             << R"(,"sample_rate":)" << decoder.sample_rate();
     sink.finish(decoder.channels(), movie_time, summary);
 }
+
+constexpr std::string_view ac4_mix_modes[]{"main", "associated", "combined"};
+
+struct Ac4MixOptions {
+    ac4::AssociatedMix::Mode mode{ac4::AssociatedMix::Mode::combined};
+    double associated_gain_db{};
+    // Zero-based transmission AU and the mode from that AU onward.
+    std::vector<std::pair<std::uint64_t, ac4::AssociatedMix::Mode>> switches;
+};
+
+void decode_ac4_mix(const char* path, std::optional<unsigned> stream, std::FILE* output, std::uint64_t preroll,
+                    bool movie_time, std::optional<unsigned> index, std::optional<unsigned> id,
+                    const Ac4MixOptions& options, std::ostream& summary) {
+    ac4::AssociatedMix mixer;
+    mixer.set_mode(options.mode);
+    mixer.set_associated_gain_db(options.associated_gain_db);
+    PcmExport sink{output, preroll};
+    std::deque<std::uint64_t> pending;
+    std::uint64_t transmissions{}, drc_frames{}, dialogue_frames{}, emdf_payloads{}, associated_frames{};
+    double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
+    std::optional<unsigned> main_group, associated_group;
+    auto next_switch = options.switches.begin();
+    const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset,
+                             const ac4::Mp4Config* config = nullptr) {
+        const auto choice = config ? ac4::select_presentation(*config, info, index, id)
+                                   : ac4::select_presentation(info, index, id);
+        if (!choice.error.empty()) fail(offset, choice.error);
+        for (; next_switch != options.switches.end() && next_switch->first <= transmissions; ++next_switch)
+            mixer.set_mode(next_switch->second);
+        ++transmissions;
+        const ac4::AsfDecoder::Input input{info, data, choice.index, index || id};
+        ac4::AssociatedMix::Result result;
+        try {
+            result = mixer.decode(input);
+        } catch (const ac4::PcmOverflow& error) {
+            fail(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding] : offset, error.message);
+        }
+        if (!result.error.empty()) fail(offset, result.error);
+        if (!main_group) {
+            main_group = result.main_group;
+            associated_group = result.associated_group;
+        }
+        pending.push_back(offset);
+        min_level = std::min(min_level, result.input.dialnorm_dbfs);
+        max_level = std::max(max_level, result.input.dialnorm_dbfs);
+        drc_frames += result.input.drc;
+        dialogue_frames += result.input.dialogue;
+        emdf_payloads += result.input.emdf_payloads;
+        associated_frames += result.input.associated.has_value();
+        if (!result.pcm.empty()) {
+            sink.emit(result.pcm, mixer.channels());
+            pending.pop_front();
+        }
+    };
+    if (stream) {
+        visit_movie(path, *stream, true, ac4::read_mp4, &ac4::Mp4Summary::ac4,
+                    [&](const ac4::Mp4Track& track, const ac4::ReadAt& read, bool detailed, unsigned clock) {
+            if (movie_time) {
+                const auto available = ac4::movie_samples(track, read);
+                if (!track.edits.empty()) sink.edits.emplace(track, clock, track.entries.front().sample_rate, available);
+            }
+            auto next_time = track.samples.front().decode_time;
+            visit_ac4_samples(track, read, detailed, [&](const auto& sample, const auto& info, Bytes data) {
+                if (sample.decode_time != next_time) fail(sample.offset, "discontinuous AC-4 decode time");
+                next_time += sample.duration;
+                consume(info, data, sample.offset, &track.entries.front());
+            });
+        });
+    } else {
+        Input input(path, "ac4", {});
+        while (input.next()) {
+            const auto info = input.parse(inspect_ac4_frame);
+            consume(info, input.view().first(info.consumed_bytes), input.offset);
+            input.advance(info.consumed_bytes);
+        }
+    }
+    try {
+        for (auto tail = mixer.finish(); !tail.empty(); tail = mixer.finish()) {
+            sink.emit(tail, mixer.channels());
+            pending.pop_front();
+        }
+    } catch (const ac4::PcmOverflow& error) {
+        fail(pending[error.preceding], error.message);
+    }
+    if (!main_group) throw std::runtime_error("no AC-4 frames");
+    summary << R"({"profile":"ac4_main_associated_asf","channels":)" << mixer.channels() << R"(,"speakers":[)";
+    if (mixer.channels() <= 2) {
+        summary << (mixer.channels() == 1 ? R"("C")" : R"("L","R")");
+    } else {
+        summary << R"("L","R","C","Ls","Rs")";
+        if (mixer.channels() >= 7) {
+            constexpr const char* pairs[]{R"(,"Lb","Rb")", R"(,"Lw","Rw")", R"(,"Tfl","Tfr")"};
+            summary << pairs[(mixer.channel_mode() - 5) / 2];
+        }
+        if (mixer.channels() % 2 == 0) summary << R"(,"LFE")";
+    }
+    const auto classifier = mixer.associated_classifier();
+    summary << R"(],"main_group":)" << *main_group << R"(,"associated_group":)" << *associated_group
+            << R"(,"associated_channels":)" << mixer.associated_channels()
+            << R"(,"associated_classifier":)" << (classifier ? std::to_string(*classifier) : "null")
+            << R"(,"mix":")" << ac4_mix_modes[static_cast<unsigned>(options.mode)] << '"'
+            << R"(,"mix_switches":)" << options.switches.size()
+            << R"(,"associated_gain_db":)" << std::min(options.associated_gain_db, 0.0)
+            << R"(,"associated_metadata_frames":)" << associated_frames;
+    if (index || id) summary << R"(,"presentation_selected":true)";
+    summary << R"(,"stage":")" << (mixer.frame_rate_index() == 13 ? "" : "resampled_") << R"(imdct")"
+            << R"(,"frame_rate_index":)" << mixer.transmission_index()
+            << R"(,"input_dialnorm_dbfs":{"min":)" << min_level << R"(,"max":)" << max_level << '}'
+            << R"(,"input_metadata":{"drc_frames":)" << drc_frames << R"(,"dialogue_frames":)" << dialogue_frames
+            << R"(,"emdf_payloads":)" << emdf_payloads << '}'
+            << R"(,"sample_rate":)" << mixer.sample_rate();
+    sink.finish(mixer.channels(), movie_time, summary);
+}
 #endif
 
 #ifdef OOA_HAVE_MPEGH_FD
@@ -2330,6 +2444,28 @@ bool parse_count(std::string_view text, std::optional<T>& target) {
     return true;
 }
 
+#ifdef OOA_HAVE_AC4_ASF
+// Each item is AU:MODE, in increasing AU order.
+bool parse_mix_switches(std::string_view text, Ac4MixOptions& options) {
+    while (!text.empty()) {
+        const auto comma = text.find(',');
+        const auto item = text.substr(0, comma);
+        const auto colon = item.find(':');
+        if (colon == std::string_view::npos) return false;
+        std::optional<std::uint64_t> au;
+        if (!parse_count(item.substr(0, colon), au)) return false;
+        const auto mode = std::ranges::find(ac4_mix_modes, item.substr(colon + 1));
+        if (mode == std::end(ac4_mix_modes)) return false;
+        if (!options.switches.empty() && options.switches.back().first >= *au) return false;
+        options.switches.emplace_back(*au, static_cast<ac4::AssociatedMix::Mode>(mode - ac4_mix_modes));
+        if (comma == std::string_view::npos) break;
+        text.remove_prefix(comma + 1);
+        if (text.empty()) return false;
+    }
+    return !options.switches.empty();
+}
+#endif
+
 constexpr const char* usage =
     "ooa streams inspect dts|dts-uhd INPUT\n"
     "ooa streams inspect dts-uhd-sync INPUT  (scan raw bytes for DTS-UHD sync access units)\n"
@@ -2345,6 +2481,9 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_AC4_AJOC
     "    ac4-ajoc-adaptive-core exports downmix objects. Select -qin for four or more full-band tracks.\n"
 #endif
+    "ooa streams decode ac4-mix INPUT NEW.f32le [--mix main|associated|combined] [--associated-gain DB]\n"
+    "    [--mix-switch AU:MODE[,AU:MODE...]] with the ac4-asf options. Part 2 main and associated\n"
+    "    channel groups in the main layout. DB is the user gain in (-inf, 0], AU counts transmission frames.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
@@ -2506,6 +2645,7 @@ int ooa_streams_main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_AC4_ASF
     const bool asf = action == "decode" && (format == "ac4-asf" || format == "ac4-objects" || format == "ac4-ajoc-core"
+        || format == "ac4-mix"
 #ifdef OOA_HAVE_AC4_AJOC
         || format == "ac4-objects-qmf" || format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet" || format == "ac4-ajoc-adaptive"
         || format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin"
@@ -2531,6 +2671,10 @@ int ooa_streams_main(int argc, char** argv) {
     std::optional<bool> fefe;
     std::optional<std::uint16_t> chunk_frames;
     std::optional<unsigned> presentation, ac4_id, mix_drc;
+#ifdef OOA_HAVE_AC4_ASF
+    Ac4MixOptions mix_options;
+    bool mix_mode_set{}, mix_gain_set{};
+#endif
     std::optional<DtsUhdIndexWidth> source_index;
     std::optional<DtsUhdNewPoints> new_points;
     std::optional<DtsUhdBedOrder> bed_order;
@@ -2545,7 +2689,8 @@ int ooa_streams_main(int argc, char** argv) {
                arg == "--ace-trace" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
-               arg == "--carrier-channels" || arg == "--uhd-payload" || arg == "--resync" || arg == "--clock";
+               arg == "--carrier-channels" || arg == "--uhd-payload" || arg == "--resync" || arg == "--clock" ||
+               arg == "--mix" || arg == "--associated-gain" || arg == "--mix-switch";
     };
     const char* clock_path = nullptr;
     if (unpacking && argc == first_option + 2 && std::string_view(argv[first_option]) == "--clock" &&
@@ -2706,6 +2851,34 @@ int ooa_streams_main(int argc, char** argv) {
             continue;
         }
 #endif
+#ifdef OOA_HAVE_AC4_ASF
+        if (asf && format == "ac4-mix" && !mix_mode_set && std::string_view(argv[i]) == "--mix") {
+            const auto mode = std::ranges::find(ac4_mix_modes, std::string_view(argv[i + 1]));
+            if (mode == std::end(ac4_mix_modes)) {
+                std::cerr << "expected --mix main, associated or combined\n";
+                return 2;
+            }
+            mix_options.mode = static_cast<ac4::AssociatedMix::Mode>(mode - ac4_mix_modes);
+            mix_mode_set = true;
+            continue;
+        }
+        if (asf && format == "ac4-mix" && !mix_gain_set && std::string_view(argv[i]) == "--associated-gain") {
+            char* end = nullptr;
+            const double db = std::strtod(argv[i + 1], &end);
+            if (end == argv[i + 1] || *end || std::isnan(db) || db > 0) {
+                std::cerr << "expected an associated gain in dB, at most 0\n";
+                return 2;
+            }
+            mix_options.associated_gain_db = db;
+            mix_gain_set = true;
+            continue;
+        }
+        if (asf && format == "ac4-mix" && mix_options.switches.empty() && std::string_view(argv[i]) == "--mix-switch") {
+            if (parse_mix_switches(argv[i + 1], mix_options)) continue;
+            std::cerr << "expected --mix-switch AU:MODE[,AU:MODE...] in increasing AU order\n";
+            return 2;
+        }
+#endif
         if (asf && !presentation && !ac4_id &&
             (std::string_view(argv[i]) == "--presentation" || std::string_view(argv[i]) == "--presentation-id")) {
             auto& selector = std::string_view(argv[i]) == "--presentation" ? presentation : ac4_id;
@@ -2788,6 +2961,9 @@ int ooa_streams_main(int argc, char** argv) {
             decode_mpegh(argv[3], stream, output, mode, mae, preroll.value_or(0), movie_time.value_or(false), summary);
 #endif
 #ifdef OOA_HAVE_AC4_ASF
+        } else if (asf && format == "ac4-mix") {
+            decode_ac4_mix(argv[3], stream, output, preroll.value_or(0), movie_time.value_or(false),
+                           presentation, ac4_id, mix_options, summary);
         } else if (asf) {
             decode_asf(argv[3], stream, output, format, preroll.value_or(0), movie_time.value_or(false),
                        presentation, ac4_id, summary);

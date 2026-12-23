@@ -81,7 +81,7 @@ ooa streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 
 `--presentation-id` 按显式 ID 逐帧查找同一呈现，允许目录换序。Part 1 的归属 ID 可能重复，按 ID 查询要求唯一匹配。`--presentation` 从 0 开始，裸流取 TOC 位置，[MP4](ac4-mp4.md#从容器选择呈现) 有 DSI v1 时取容器位置。单呈现输入可省略选择参数。解码摘要中的 `presentation_index`、`presentation_count` 和 `presentation_id` 描述首个编码帧的 TOC，预卷保留该起点。缺少标识时 ID 为 `null`。
 
-[Part 2 §4.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=40)允许目录顺序和数量变化。libooa 只解码选中的已启用呈现，所需音频范围和模式由相应的解码命令决定。每个呈现限单本地组内的一个音频子流，[直接对象](#多子流直接对象)可由同组多条子流组成。合并主音轨与附属音轨和替代呈现仍待实现。[跨 PID 组装](#跨-pid-组装)只交付子流，尚未接入解码。
+[Part 2 §4.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=40)允许目录顺序和数量变化。libooa 只解码选中的已启用呈现，所需音频范围和模式由相应的解码命令决定。每个呈现限单本地组内的一个音频子流，[直接对象](#多子流直接对象)可由同组多条子流组成。[主节目与解说混合](#主节目与解说混合)单独使用 `ac4-mix`。替代呈现仍待实现。[跨 PID 组装](#跨-pid-组装)只交付子流，尚未接入解码。
 
 - 显式选择时，其他呈现可以处于相依帧或分片中段。所选音频、呈现元数据和解码所需的 OAMD 必须能独立起播。输出块的 `independent` 保留全局标志。
 - 显式选择时锁定所选 ID。按位置选择后 ID 改变、匹配项缺失或禁用时停止解码。省略选择器时，唯一呈现可在独立帧建立新身份。两种入口都按音频、呈现和 OAMD 的实际来源管理历史。相依载荷更换来源返回 `OOA_UNSUPPORTED`。独立帧允许重排物理槽位。序号 0 开始新的拼接段，清空旧对象位置。
@@ -375,6 +375,36 @@ OOA 按表 42 和 §4.3.6.6.1 将存在位置 1 解释为启用。每条频谱�
 
 中心滤波需要 64 个输入点前瞻。解码器收到下一帧后才交付前一帧，输出时刻仍由源采样点和五相时钟决定。流外信号按静默处理，结束时排空最后一个区间。`--preroll N` 对前 N 个区间完成解码和滤波，仅写出后续样本。输出时长按 TOC 计算，容器偏差见 [`clock_delta_ticks`](ac4-mp4.md)。
 
+### 主节目与解说混合
+
+```sh
+ooa streams decode ac4-mix input.ac4 mix.f32le --associated-gain -6
+ooa streams decode ac4-mix input.ac4 mix.f32le --mix main --mix-switch 120:combined,480:associated
+```
+
+`ac4-mix` 解码一个版本 1 呈现中的主节目组和附属音频组，例如导演解说。按 [Part 2 表 53–54](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=156)，`presentation_config=2` 的第一组为主节目、第二组为附属音频。`presentation_config=5` 限两个组，按 `content_classifier` 区分：0、1、6、7 为主节目，2、3、5 为附属音频。缺少分类、两组同类或含对白组（4）时拒绝。
+
+- 每组一个本地声道子流，`rate_factor=1`，不分片，无高频扩展。两组采样率须相同，包括采样率倍数。目录与音频的其余限制同 [Part 2 声道组](#part-2-声道组)。
+- 输出采用主节目的声道布局和顺序，即 [§6.3.3.1.27](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=170) 的 `pres_ch_mode`。多声道附属音频按扬声器身份并入主布局，主布局缺少的附属声道返回 `unsupported AC-4 associated channels outside the main layout`。单声道附属音频按 `pan_associated` 声像，缺省为 0°。
+- 两组在每帧都解码，各自保留重叠窗、重采样和工具历史。`--mix main|associated|combined` 选择纯主声、纯解说或组合，`--mix-switch AU:MODE,...` 从指定传输帧起切换，帧号从 0 计。每个输出块使用其所属编码帧解码时的模式和增益，切换和增益变化落在块边界，不做交叉淡化。`finish` 排空两组的重采样尾部，并沿用最后一帧的模式。
+
+增益按以下顺序相乘：
+
+| 来源 | 作用范围 | 组合 | 纯主声 | 纯解说 |
+| --- | --- | :---: | :---: | :---: |
+| [§4.8.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=51) 的 `sg_gain`（表 70，每步 -0.25 dB，63 为静音） | 所属组的全部声道 | 是 | 主组 | 附属组 |
+| [§4.8.3.17](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=49) 的 `scale_main`、`scale_main_centre`、`scale_main_front`（[Part 1 §4.3.12.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=119)，每步 -0.3 dB，255 为静音） | 主节目全部声道、C、L 与 R | 是 | 否 | 否 |
+| 用户增益 `g_assoc`（`--associated-gain`，不高于 0 dB） | 附属音频 | 是 | 否 | 是 |
+| [§5.10.2.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=102) 的声像增益 | 单声道附属音频 | 是 | 否 | 是 |
+
+`b_keep` 沿用上一帧的组增益，首次显式给出前为 0 dB。规范未说明本帧不携带组增益时的取值，libooa 取 0 dB。`b_associated=0` 的帧不缩放主节目，单声道附属音频取 0°。`pan_associated` 的 `0xf0`–`0xff` 返回错误，多声道附属音频携带 `b_associate_is_mono` 时返回 `conflicting AC-4 associated mono flag`。
+
+声像先按立体声映射规则折算角度，再在水平面相邻两只扬声器之间取 `cos(r × 90°)` 与 `sin(r × 90°)`。角度沿 [Part 1 §4.3.12.4.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=119) 的顺时针方向，L、R 取 330° 和 30°，与立体声映射一致。表 33 未给出各扬声器角度，其余取信息性的表 A.30：C 为 0°，Ls/Rs 在有后环绕时为 270°/90°，否则为 250°/110°，Lb/Rb 为 225°/135°，Lw/Rw 为 300°/60°。单声道主节目直接接收附属信号。
+
+摘要报告 `main_group`、`associated_group`（呈现内位置）、`associated_channels`、`associated_classifier`、`mix`、`mix_switches`、`associated_gain_db` 和携带 `b_associated` 的帧数 `associated_metadata_frames`。C 与 Python 读取器继续拒绝含两个组的呈现。
+
+[测试](../../tests/ac4_associated_mix.py)以自写码流核对立体声主节目加单声道解说、5.1 主节目加单声道或立体声解说。参考为同一编码元素单独构成单组呈现时的解码结果。纯主声与参考逐值相同，纯解说和组合与按上述规则独立计算的结果相差小于 1×10⁻⁸。逐帧改变组增益、`b_keep`、缩放、静音和声像，覆盖按分类确定角色、物理槽位交换、带预卷的多次切换、29.97 fps 重采样下末块排空及各项拒绝。尚无商业编码器或解码器的对照。
+
 ### 输入元数据
 
 `input_dialnorm_dbfs` 给出所有输入帧对话参考电平的最小值和最大值。下列 `input_metadata` 统计也包含预卷帧，计数与重采样器的输出时刻无关。
@@ -393,6 +423,6 @@ OOA 按表 42 和 §4.3.6.6.1 将存在位置 1 解释为启用。每条频谱�
 
 - 支持 AC40、带 CRC 的 AC41 同步帧及[普通和分片 MP4](ac4-mp4.md)。容器模式要求所选片段解码时间连续。默认导出全部编码样本，`--timeline movie` 应用编辑列表。单个输出文件保持采样率、帧率索引和声道布局固定。
 - 工具数据用于检查结构和统计输入。输出保持 IMDCT 级的数值尺度，播放前应核对电平。响度增益、动态范围处理、对白增强、控制延迟补偿及 EMDF 载荷语义另行验收。
-- SSF、A-SPX、A-CPL、高采样率扩展和多子流混音另行处理。QMF 与对象矩阵由 [A-JOC 对象入口](ac4-ajoc.md)处理，扬声器输出见[点对象渲染](ac4-scene.md)。
+- SSF、A-SPX、A-CPL 和高采样率扩展另行处理。主节目与解说的声道组混合见下节，其他多组混音另行处理。QMF 与对象矩阵由 [A-JOC 对象入口](ac4-ajoc.md)处理，扬声器输出见[点对象渲染](ac4-scene.md)。
 
 [单声道](../../tests/ac4_mono_cli.py)和[立体声](../../tests/ac4_stereo_cli.py)以自写正负谱线和独立余弦和逐点核对合成结果。[时钟测试](../../tests/ac4_rate_cli.py)另用全流直接卷积在各区间边界和内部取样，覆盖普通和分片 MP4、回绕、拼接和预卷。[滤波器测试](../../tests/ac4_resampler_tests.cpp)核对通带、混叠、冲激位置与声道隔离。商业节目和独立成品解码器对照待补。
