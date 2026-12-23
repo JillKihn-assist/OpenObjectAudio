@@ -337,7 +337,7 @@ def decode_mha1(library, raw_config, samples, skip_aus=0, *, bed=False, objects=
 
 立体声预测和 [A-JOC 组时序](formats/ac4-oamd.md#a-joc-组时序)按码流启用，宿主可分别查询 `mpegh_fd_prediction` 和 `ac4_ajoc_group_timing`。
 
-`hoa=True` 在支持 `mpegh_fd_hoa_spatial_prediction` 的库中自动读取[全带空间预测](formats/mpegh-main.md#全带空间预测)。源号中的空项按[增益次序规则](formats/mpegh-main.md#全带空间预测)读取。高位增益码返回 `unsupported`。
+`hoa=True` 在支持 `mpegh_fd_hoa_spatial_prediction` 的库中自动读取[全带空间预测](formats/mpegh-main.md#全带空间预测)。源号中的空项按[增益次序规则](formats/mpegh-main.md#全带空间预测)读取。增益码按[补码](formats/mpegh-main.md#全带空间预测)读取，最高位为 1 的码为负增益。
 
 固定环境和[方向型声场](formats/mpegh-main.md#方向与环境混合声场)均返回 `hoa_order` 为 1、2 或 3，`hoa_normalization="n3d"`，`bed_channels` 与 `object_count` 均为零。`pcm[i::channels]` 对应从零开始的第 i 个 ACN 分量，前三阶分别含 4、9、16 路。`block.scene()` 将全部分量绑定为一个 HOA 元素。下方渲染示例将 `bed=True` 改为 `hoa=True` 即可用于声场节目。
 

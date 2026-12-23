@@ -171,3 +171,95 @@ def reused(nodes, slot):
     gates = {1: (1, lambda w: 1-w), 2: (1, lambda w: 0.), 3: (1, lambda w: w)} if entering else None
     return field, units, predicted(field, base, [((), a), (kept, kept), (kept, kept), (kept, kept), (kept, b)],
                                    gates)
+
+
+def signed_gain(q, bits):
+    """PredGains as a b-bit two's complement integer q (OOA reading)."""
+    return (q + .5) / 2**(bits-1)
+
+
+def unsigned_gain(q, bits):
+    """The same code read as an unsigned integer, as libmpegh f7ff0ac does."""
+    return (q % 2**bits + .5) / 2**(bits-1)
+
+
+def signed_code(q, bits):
+    return f'{q & ((1 << bits) - 1):0{bits}b}'
+
+
+def extremes(nodes, gain=signed_gain):
+    """Sixteen-bit gain codes at both ends of the two's complement range.
+
+    AU 0: node 15 takes the largest, the smallest, minus one and zero.
+    AU 1: all 16 nodes take 64 codes stepped across the whole code space.
+    AU 2: AU 0 with each q replaced by -q-1, so every gain changes sign
+    and the faded prediction passes through zero halfway.
+    """
+    field = VectorField(3, 1, 8, num_sources=4, gain_bits=16)
+    slots = direction(1), direction(0), direction(700), direction(900)
+    # Ordinals 4, 2, 1, 3 are transports 3, 1, 0, 2.
+    sources, transports = '100' '010' '001' '011', (3, 1, 0, 2)
+    first = 32767, -32768, -1, 0
+    second = [-32768 + 1040*k for k in range(63)] + [32767]
+    third = tuple(-q-1 for q in first)
+    codes = lambda qs: ''.join(signed_code(q, 16) for q in qs)
+    words = ('11' '00' '1111' + sources + codes(first), '10' + '1'*16 + sources*16 + codes(second),
+             '11' '00' '1111' + sources + codes(third))
+    units = [dict(independent=i == 0, slots=slots, prediction=p) for i, p in enumerate(words)]
+    base = field.expected([(n3d(*nodes[0]), None, n3d(*nodes[699]), n3d(*nodes[899]))] * 3)
+    a = [(ch, 15, gain(q, 16)) for ch, q in zip(transports, first)]
+    b = [(ch, node, gain(second[4*node+j], 16)) for node in range(16) for j, ch in enumerate(transports)]
+    c = [(ch, 15, gain(q, 16)) for ch, q in zip(transports, third)]
+    return field, units, predicted(field, base, [((), a), (a, b), (b, c)])
+
+
+def cancelled(nodes, gain=signed_gain):
+    """One-bit gains of opposite sign on the same source cancel exactly.
+
+    Direction 0 has no direct sound and there is no ambient group, so only
+    the prediction is audible. AUs 0 and 4 are silent. In between, node 0
+    takes q = -1 twice and node 3 takes q = 0 twice.
+    """
+    field = VectorField(1, -1, 1, num_sources=2, gain_bits=1)
+    slots = (direction(0),)
+    cancel = ((0, -1),) * 4
+    plans = cancel, ((-1, -1),) + cancel[1:], cancel[:3] + ((0, 0),), cancel, cancel
+    words = ['10' '1111' + '11'*4 + ''.join(signed_code(q, 1) for pair in plan for q in pair) for plan in plans]
+    units = [dict(independent=i == 0, slots=slots, prediction=p) for i, p in enumerate(words)]
+    base = field.expected([(None,)] * len(units))
+    ends = [[(0, node, gain(q, 1)) for node, pair in enumerate(plan) for q in pair] for plan in plans]
+    return field, units, predicted(field, base, list(zip([()] + ends, ends)))
+
+
+def summed(nodes, gain=signed_gain):
+    """Three sources per node with mixed signs, five-bit gains.
+
+    AU 1 negates every q as -q-1. AU 2 is independent and lists one other
+    node. AU 3 returns to AU 0, so each node fades between opposite sums.
+    """
+    field = VectorField(2, 0, 4, num_sources=3, gain_bits=5)
+    slots = direction(1), direction(450), direction(900)
+    ordinals = lambda *o: ''.join(f'{x:02b}' for x in o)
+    codes = lambda *qs: ''.join(signed_code(q, 5) for q in qs)
+    mask = lambda *ids: '10' + ''.join('1' if k in ids else '0' for k in range(9))
+    # Node 0: largest, smallest and minus one. Node 4: three of one sign
+    # bar zero. Node 8: the smallest code from every source.
+    plan = {0: ((1, 15), (2, -16), (3, -1)), 4: ((3, 7), (1, -8), (2, 0)), 8: ((2, -16), (3, -16), (1, -16))}
+    other = {6: ((1, -3), (3, -14), (2, 13))}
+    negated = {node: tuple((o, -q-1) for o, q in entries) for node, entries in plan.items()}
+
+    def word(entries, listed=False):
+        ids = sorted(entries)
+        # Second order lists at most one node, without count bits.
+        head = '11' + f'{ids[0]:04b}' if listed else mask(*ids)
+        return (head + ''.join(ordinals(*(o for o, _ in entries[i])) for i in ids) +
+                codes(*(q for i in ids for _, q in entries[i])))
+
+    def ends(entries):
+        return [(o-1, node, gain(q, 5)) for node in sorted(entries) for o, q in entries[node]]
+
+    words = word(plan), word(negated), word(other, listed=True), word(plan)
+    units = [dict(independent=i in (0, 2), slots=slots, prediction=p) for i, p in enumerate(words)]
+    base = field.expected([(n3d(*nodes[0]), n3d(*nodes[449]), n3d(*nodes[899]))] * 4)
+    a, b, c = ends(plan), ends(negated), ends(other)
+    return field, units, predicted(field, base, [((), a), (a, b), (b, c), (c, a)])

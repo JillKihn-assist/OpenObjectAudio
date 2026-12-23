@@ -95,9 +95,26 @@ ABI 1.91 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION`。�
 
 1. `KindOfCodedPredIds=0` 时按节点顺序读 L 位掩码。值为 1 时先读列表长度码，再逐个读从零起算的节点号，每个占 ⌈log₂ L⌉ 位。一至三阶长度码分别占 0、0、2 位，长度为码值加一。节点重复、越界或数据截断返回 `OOA_CORRUPT`。
 2. 按目标节点号升序，每个目标读 K 个 `PredDirSigIds`，各占 ⌈log₂(S+1)⌉ 位。1 至 S 依次选择本帧按传输顺序排列的第几个方向槽，包括方向索引为 0 的槽，跳过向量、环境和空槽。0 为空项，可出现在 K 项中的任意位置。大于 S 返回 `OOA_CORRUPT`。序号在读取时换算为实际传输槽，同一传输槽在序号、项位置或目标列出顺序变化后仍是同一个源。
-3. 所有源号读完后，按同序给每个非零源号读一个 b 位 `PredGains` 码 q，即第 g 个增益属于按目标升序、再按项序数到的第 g 个非零源号，增益个数等于非零项数。支持 1≤b≤16、0≤q<2^(b−1)，线性增益为 (q+½)×2^(1−b)。例如 b=4、q=0 时增益为 1/16。参见[方向槽映射](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L369-L430)及[反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L387-L420)。
+3. 所有源号读完后，按同序给每个非零源号读一个 b 位 `PredGains` 码 q，即第 g 个增益属于按目标升序、再按项序数到的第 g 个非零源号，增益个数等于非零项数。q 按 b 位二进制补码读取，1≤b≤16 时全部码值有效，−2^(b−1)≤q<2^(b−1)。线性增益为 (q+½)×2^(1−b)，以零为中心对称，最大为 1−2^(−b)，最小为 −(1−2^(−b))。例如 b=4 时码 0000 为 1/16，码 1111（q=−1）为 −1/16，码 1000（q=−8）为 −15/16。参见[方向槽映射](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L369-L430)及[反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L387-L420)。
 
-**证据边界。** [公开示例的式 22、23](https://patents.google.com/patent/US12277948B2/en)含负增益和夹在有效源之间的零项。固定版解码器按无符号码读取增益，它与[编码器](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L521-L542)都只在源号数组的前 G 项中处理非零项的增益，G 为整个数组的非零项数。OOA 在增益码最高位为 1 时返回 `OOA_UNSUPPORTED`。空项的读法见下节。
+**证据边界。** [公开示例的式 22、23](https://patents.google.com/patent/US12277948B2/en)含负增益和夹在有效源之间的零项。固定版解码器按无符号码读取增益，它与[编码器](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L521-L542)都只在源号数组的前 G 项中处理非零项的增益，G 为整个数组的非零项数。增益码的符号和空项的读法见下面两段。
+
+**预测增益码的符号。** [EP 3 648 102 B1](https://patentimages.storage.googleapis.com/c1/79/eb/6d003487875aac/EP3648102B1.pdf#page=7) 第 [0040]–[0047] 段以 B<sub>SC</sub>=8 为例，量化预测因子矩阵含 40、15 和 −13，按 p<sub>F</sub>=(p<sub>Q,F</sub>+½)×2^(1−B<sub>SC</sub>) 反量化为 0.3164、0.1211 和 −0.0977。第 [0052]–[0053] 段把 `PredDirSigIds` 称为无符号整数数组，把 `QuantPredGains` 称为整数数组，每项占 B<sub>SC</sub> 位。量化值因此带符号，B<sub>SC</sub> 位可表示 −2^(B<sub>SC</sub>−1) 至 2^(B<sub>SC</sub>−1)−1。
+
+该文未写明位表示。OOA 按二进制补码读取，这一选择由 OOA 定义，ISO/IEC 23008-3 原文在这里无法核对。依据有两点。固定版 libmpeghe 把量化因子存为[有符号 32 位整数](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_struct.h#L137)，[按位宽写出低位](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_bitbuffer.c#L100-L130)，负值即成补码。符号加幅度会让 +0 与 −0 两个码都对应 +½ 级，补码则使 2^b 个码对应 2^b 个不同的对称量化级。固定版 libmpegh [按无符号数读取](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L420-L431)，最高位为 1 的码在那里得到 1+2^(−b) 至 2−2^(−b) 的增益，比补码读法大 2。两种读法对最高位为 0 的码一致，固定版 libmpeghe 也从未启用预测。
+
+[自写素材](../../tests/fixtures/mpegh_spatial_prediction.py)有三组。`extremes` 为三阶、b=16、每目标 4 个源，AU 0 的节点 15 依次取 q=32767、−32768、−1、0，AU 1 的 16 个节点共 64 个码以 1040 为步长从 −32768 走到 32752，末项为 32767，AU 2 把 AU 0 的每个 q 换成 −q−1，增益全部反号，预测在 w=½ 处过零。`cancelled` 为一阶、无环境组、方向号为 0 的单槽、b=1、每目标 2 个源。同一源取码 0 和 1，即 +½ 和 −½，预测列逐项抵消，AU 0 和 AU 4 的输出为精确零。中间几帧让节点 0 取两次 q=−1、节点 3 取两次 q=0。`summed` 为二阶、b=5、每目标 3 个源、3 个方向槽加固定 W。节点 0 同时取最大码、最小码和 −1，节点 4 取正负混合的三项，节点 8 三项都取最小码。AU 1 全部反号，AU 2 为独立帧并用列表方式换成节点 6，AU 3 回到 AU 0。
+
+扬声器 PCM 有两条路径。原生测试把 OOA 的场景帧交给本库渲染器，二阶与三阶分别输出到 2.0、5.1、7.1.4 和 5.1.4、7.1.4，并与 EAR AllRAD 矩阵乘公式结果逐点比较，最大差小于 2×10⁻⁶。`cancelled` 的静音帧在 7.1.4 上各路全为零。对照脚本另用固定版 libmpegh 的 HOA 渲染器把各组 ACN 输出到 CICP 19。下表为 Linux x86-64 Release 的最大绝对差。
+
+| 对照 | `extremes` ACN / CICP 19 | `cancelled` ACN / CICP 19 | `summed` ACN / CICP 19 |
+| --- | ---: | ---: | ---: |
+| OOA 与补码公式 | 2.78×10⁻⁷ / 5.22×10⁻⁸ | 3.18×10⁻⁹ / 3.73×10⁻⁹ | 2.69×10⁻⁷ / 7.08×10⁻⁸ |
+| 固定版参考与无符号公式 | 6.28×10⁻⁷ / 1.79×10⁻⁷ | 6.18×10⁻⁸ / 2.98×10⁻⁸ | 2.81×10⁻⁷ / 7.45×10⁻⁸ |
+| OOA 与固定版参考 | 1.569 / 0.457 | 0.311 / 0.0824 | 0.256 / 0.103 |
+| OOA 与按补码读取的参考 | 2.98×10⁻⁷ / 5.96×10⁻⁸ | 1.12×10⁻⁸ / 5.59×10⁻⁹ | 5.22×10⁻⁸ / 2.24×10⁻⁸ |
+
+各组分别有 49,152、20,480 和 36,864 个 ACN 值。最后一行的参考只在读取增益后做符号扩展，其余代码不变，该修改仅用于本地对照。它在 `multiple`、`handoff`、`maximum` 上与 OOA 的差值同固定版一致，`cancelled` 的两个静音帧在 OOA 和该参考中都为精确零。差异全部来自增益码的读法。补码读法仍需另一独立解码器或编码器输出确认。
 
 **源号空项与传输槽身份。** 增益个数取全部非零项的个数，第 g 个增益给第 g 个非零项。这一读法由 OOA 定义：公开示例在有效源之间放有零项，ISO/IEC 23008-3 原文在这里无法核对。固定版 libmpegh 的读取与合成对此不一致。读取端只给前 G 项中的非零项读增益，并按项位置存放。合成端把第 g 个增益交给第 g 个非零项，且每个目标遇到第一个零项就停止求和。因此只要零项后面还有非零项，读取的增益位数就少于非零项数，后续位也随之错位。
 
