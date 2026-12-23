@@ -123,9 +123,37 @@ void report_metadata(const TruehdOamd& data, std::uint64_t au, std::uint64_t sam
               << R"(,"slot_count":)" << data.frame.program.slots.size()
               << R"(,"key_id":)" << data.key_id
               << R"(,"protection_codes":[)" << unsigned(data.primary_code) << ',' << unsigned(data.secondary_code)
-              << R"(],"protection_verified":false,"sample_offset":)";
-    if (data.config.sample_offset) std::cout << *data.config.sample_offset;
+              << R"(],"protection_verified":false)";
+    // Outer EMDF payload configuration, as coded. TS 103 190-1 §4.3.15.2 gives
+    // the generic meaning; none of these fields changes the update times below.
+    const auto& c = data.config;
+    const auto optional = [](const auto& value) {
+        if (value) std::cout << +*value;
+        else std::cout << "null";
+    };
+    std::cout << R"(,"sample_offset":)";
+    optional(c.sample_offset);
+    std::cout << R"(,"duration":)";
+    optional(c.duration);
+    // Explicit offset plus explicit duration: the first sample after the
+    // period the payload declares. Either one absent leaves it unknown.
+    std::cout << R"(,"coverage_end_sample":)";
+    if (c.sample_offset && c.duration) std::cout << sample + *c.sample_offset + *c.duration;
     else std::cout << "null";
+    std::cout << R"(,"group_id":)";
+    optional(c.group_id);
+    std::cout << R"(,"codec_data":)";
+    optional(c.codec_data);
+    std::cout << R"(,"discard_unknown":)" << (c.discard_unknown ? "true" : "false")
+              << R"(,"frame_aligned":)";
+    if (c.frame_aligned) std::cout << (*c.frame_aligned ? "true" : "false");
+    else std::cout << "null";
+    std::cout << R"(,"create_duplicate":)" << (c.create_duplicate ? "true" : "false")
+              << R"(,"remove_duplicate":)" << (c.remove_duplicate ? "true" : "false")
+              << R"(,"priority":)";
+    optional(c.priority);
+    std::cout << R"(,"proc_allowed":)";
+    optional(c.proc_allowed);
     std::cout << "}\n";
 }
 

@@ -39,6 +39,11 @@ POINTS = {
 
 INSTANT = '00' + '000' + '000000' + '00' + '1'  # One immediate, zero-duration update.
 RAMP_64 = '00' + '000' + '000000' + '1110001' + '1'
+
+
+def ramp(samples):
+    # One update at the payload's offset, ramp_duration_bits for any length.
+    return '00' + '000' + '000000' + ('00' if not samples else f'110{samples:011b}') + '1'
 FRAME_BYTES_51 = 6 * 4
 
 
@@ -285,6 +290,29 @@ class RenderTests(RenderCase):
                 following = minor(1, (1, 2, 3), extra=evolution(points('R'), offset))
                 self.render(data + following, error='conflicting_oamd_time')
 
+    def test_restated_point(self):
+        # A second update to the same point restarts the ramp from the gain
+        # in force, so its own duration alone sets the end. A zero duration
+        # completes an unfinished ramp at once; a longer one extends it.
+        values = (32, 96, -64)
+        first = evolution(points('L', timing=ramp(128)), 0)
+        for samples in (0, 64, 256):
+            with self.subTest(samples=samples):
+                restated = evolution(points('L', timing=ramp(samples)), 0)
+                data = fourth(THREE, 0, values=values, steps=(14,) * 3, extra=first)
+                data += minor(1, values, extra=restated)
+                data += b''.join(minor(i, values) for i in range(2, 9))
+                held = 40 / 129
+                gains = [(i + 1) / 129 for i in range(40)]
+                gains += [min(1, held + (i + 1) * (1 - held) / (samples + 1)) for i in range(320)]
+                self.compare(self.render(data), [(96 / 512 * g, 0, 0, 0, 0, 0) for g in gains], delta=2e-7)
+        # Once the first ramp has ended, the same point changes nothing.
+        late = fourth(THREE, 0, values=values, steps=(14,) * 3, extra=first)
+        late += b''.join(minor(i, values, extra=evolution(points('L', timing=ramp(0)), 0) if i == 4 else b'')
+                         for i in range(1, 9))
+        gains = [min(1, (i + 1) / 129) for i in range(360)]
+        self.compare(self.render(late), [(96 / 512 * g, 0, 0, 0, 0, 0) for g in gains], delta=2e-7)
+
     def test_evolution_declaration_changes(self):
         # A new major sync clears the Evolution flag. The previous left
         # endpoint can persist through audio and padding, including a minor
@@ -303,8 +331,10 @@ class RenderTests(RenderCase):
     def test_missing_timing_and_metadata(self):
         self.render(fourth(THREE, 0), error='missing_embedded_oamd')
         self.render(fourth(THREE, 0, extra=evolution(points('L'), None)), error='missing_oamd_offset')
-        timed = evolution(points('L'), 0, duration=40)
-        self.render(fourth(THREE, 0, extra=timed), error='unsupported_oamd_duration')
+        for duration in (40, 2048 + 5):
+            with self.subTest(duration=duration):
+                timed = evolution(points('L'), 0, duration=duration, group=1)
+                self.render(fourth(THREE, 0, extra=timed), error='unsupported_oamd_duration')
         # All payloads declare the right slots. Only one default object
         # element can define the updates for this presentation.
         for ids in ((), (0, 0), (0, 1), (1,)):
