@@ -140,12 +140,12 @@ struct CapGrid {
                 };
                 if constexpr (std::is_same_v<T, double>) {
                     for (const auto offset : ring.offsets)
-                        OOA_PSR_INLINE visit(make_ray(offset), share, cursor ? cursor++ : nullptr);
+                        OOA_PSR_INLINE_CALL visit(make_ray(offset), share, cursor ? cursor++ : nullptr);
                 } else {
                     // Rotate the ring together, then visit in bearing order.
                     std::array<Ray<T>, bearings.size()> rays;
                     std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(), make_ray);
-                    for (const auto ray : rays) OOA_PSR_INLINE visit(ray, share, cursor++);
+                    for (const auto ray : rays) OOA_PSR_INLINE_CALL visit(ray, share, cursor++);
                 }
             }
             return cursor;
@@ -290,9 +290,9 @@ struct PairedSum : PowerSum<Pair> {
                 else
                     integrate(hull.pole(p, folds, sector), weight, pcm_plane);
             };
-            OOA_PSR_INLINE ((index == I ? add(hull.arcs[I], hull.sectors[I]) : void()), ...);
+            OOA_PSR_INLINE_CALL ((index == I ? add(hull.arcs[I], hull.sectors[I]) : void()), ...);
         };
-        OOA_PSR_INLINE per_arc(std::make_index_sequence<N>{});
+        OOA_PSR_INLINE_CALL per_arc(std::make_index_sequence<N>{});
         return true;
     }
 
@@ -446,7 +446,7 @@ struct MeridianGrid {
         const auto [s, c] = trig(az);
         for (unsigned i = 0; i < count; ++i) {
             const auto [z, radius] = rows[i].angle;
-            OOA_PSR_INLINE visit(Ray<T>{radius * c, radius * s, z}, weight * rows[i].weight,
+            OOA_PSR_INLINE_CALL visit(Ray<T>{radius * c, radius * s, z}, weight * rows[i].weight,
                                  hint ? hint++ : nullptr);
         }
         return hint;

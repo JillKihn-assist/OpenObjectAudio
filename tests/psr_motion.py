@@ -159,6 +159,12 @@ def verify(lib):
     # seven-sample reference forces serial integration on the same path.
     for case in ("alternating", "four-interleaved", "four-different"):
         compare("7.1.4", case, 539, 7, ((539, 0), (77, 77)))
+    # Odd blocks above the batch threshold end inside a precomputed window
+    # and start the next one mid-window, also after a seek. On every
+    # platform with batching this compares helper-thread results with
+    # serial integration on the caller.
+    for case in ("wide-arc-cap", "two-crossing", "four-different"):
+        compare("7.1.4", case, 1001, 7, ((77, 0), (91, 273), (143, 286)))
     # Running for longer must not slow down the path or reset its clock.
     for case in ("wide-rectangle", "horizontal", "wide-arc-cap", "alternating", "paired", "paired-high", *psr.MULTI):
         once = capture(lib, "7.1.4", case, 32, 0, 96)
