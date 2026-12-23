@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ooa/adm_serial.hpp"
+
+#include "serial_header.hpp"
+
+#include <algorithm>
+#include <deque>
+#include <limits>
+#include <map>
+
+namespace ooa {
+namespace {
+
+using namespace adm_detail;
+
+[[noreturn]] void misuse(const char* message) {
+    throw AdmReaderError({AdmErrorKind::invalid_argument, AdmStage::reader, message, {}, {}, {}, {}, {}});
+}
+
+std::uint64_t mask(std::uint32_t bits) {
+    return bits == 64 ? ~std::uint64_t{} : (std::uint64_t{1} << bits) - 1;
+}
+
+// The signed distance from base to value on a counter of the given width.
+std::int64_t distance(std::uint64_t value, std::uint64_t base, std::uint32_t bits) {
+    const auto m = mask(bits);
+    const auto d = (value - base) & m;
+    if (bits == 64) return static_cast<std::int64_t>(d);
+    const auto half = std::uint64_t{1} << (bits - 1);
+    return d >= half ? static_cast<std::int64_t>(d) - static_cast<std::int64_t>(m) - 1 : static_cast<std::int64_t>(d);
+}
+
+// Whole samples at rate, if the time is on the sample grid and in range.
+std::optional<std::int64_t> samples(const ExactSeconds& seconds, std::uint32_t rate) {
+    const auto value = seconds * ExactSeconds(rate);
+    if (value.denominator() != 1 || value.numerator() < 0 ||
+        value.numerator() > std::numeric_limits<std::int64_t>::max())
+        return std::nullopt;
+    return value.numerator().convert_to<std::int64_t>();
+}
+
+struct Held {
+    std::uint64_t timestamp;
+    std::int64_t arrival;
+    bool first, last;
+    std::string payload;
+};
+
+struct Assembly {
+    std::uint64_t sequence, count{}, timestamp;
+    std::string bytes;
+    bool incomplete{}, mixed{}, oversized{};
+};
+
+} // namespace
+
+struct AdmSerialReceiver::Impl {
+    AdmSerialReceiverOptions options;
+    XmlLimits xml_limits;
+    std::uint64_t timeout;
+    std::size_t max_bytes;
+
+    // Transport order, narrower counters offset by 2^63 so the start can move back. Every
+    // sequence number below next was released or lost once primed; until
+    // then next is the lowest held.
+    bool started{}, primed{};
+    std::uint64_t next{};
+    std::optional<std::int64_t> arrival, first_arrival;
+    std::map<std::uint64_t, Held> held;
+    std::size_t held_bytes{};
+    // Lost flags for [next - recent.size(), next), for late and duplicate fragments.
+    std::deque<bool> recent;
+    std::size_t history;
+
+    // Documents.
+    std::optional<Assembly> assembly;
+    bool gap_marks_next{}; // The next fragment's frame may have lost chunks.
+    std::optional<std::uint64_t> damaged; // A frame timestamp, modulo the counter.
+
+    // Frames delivered.
+    std::optional<std::int64_t> last_timestamp, pcm_end, offset;
+    struct Last {
+        std::optional<std::string> flow;
+        std::uint64_t counter;
+        std::optional<std::uint32_t> chunk;
+        std::uint32_t chunk_count;
+        bool final;
+        std::uint64_t timestamp;
+    };
+    std::optional<Last> last;
+
+    explicit Impl(AdmSerialReceiverOptions o)
+        : options(std::move(o)),
+          xml_limits{options.limits.max_axml_bytes, options.limits.max_xml_depth, options.limits.max_xml_nodes,
+                     options.limits.max_graph_depth, options.limits.max_expanded_paths,
+                     options.limits.max_time_digits, options.limits.max_xml_expanded_name_bytes},
+          timeout(options.timeout ? options.timeout : std::max<std::uint64_t>(options.sample_rate / 5, 1)),
+          max_bytes(options.max_pending_bytes ? options.max_pending_bytes : options.limits.max_axml_bytes),
+          history(std::max<std::size_t>(std::size_t{options.max_reorder} * 4, 1024)) {}
+
+    void remember(bool lost, std::uint64_t count) {
+        if (count >= history) {
+            recent.assign(history, lost);
+            return;
+        }
+        recent.insert(recent.end(), static_cast<std::size_t>(count), lost);
+        while (recent.size() > history) recent.pop_front();
+    }
+
+    std::int64_t unwrap_time(std::uint64_t raw) const {
+        if (!last_timestamp) {
+            // A counter narrower than 64 bits starts within its own range.
+            return static_cast<std::int64_t>(raw & mask(std::min(options.timestamp_bits, 63u)));
+        }
+        return *last_timestamp + distance(raw, static_cast<std::uint64_t>(*last_timestamp), options.timestamp_bits);
+    }
+
+    static AdmSerialDelivery dropped(const Assembly& a, AdmSerialDropReason reason) {
+        AdmSerialDelivery d;
+        d.kind = AdmSerialDeliveryKind::dropped;
+        d.sequence = a.sequence;
+        d.count = a.count;
+        d.drop = reason;
+        return d;
+    }
+
+    void complete(Assembly a, std::vector<AdmSerialDelivery>& out) {
+        // A divided frame missing a chunk must not reach the reader whole.
+        const auto drop = [&](AdmSerialDelivery d, bool damages, std::uint64_t frame_time) {
+            if (damages) damaged = frame_time;
+            out.push_back(std::move(d));
+        };
+        if (a.incomplete || a.mixed || a.oversized) {
+            auto d = dropped(a, a.incomplete ? AdmSerialDropReason::incomplete
+                                : a.mixed    ? AdmSerialDropReason::timestamp
+                                             : AdmSerialDropReason::oversized);
+            if (!a.mixed) d.timestamp = unwrap_time(a.timestamp);
+            return drop(std::move(d), true, a.timestamp);
+        }
+        // A document of a frame after a damaged one ends the damage.
+        if (damaged && *damaged != a.timestamp) damaged.reset();
+
+        auto d = dropped(a, AdmSerialDropReason::invalid);
+        d.timestamp = unwrap_time(a.timestamp);
+        SerialFrameIdentity frame;
+        try {
+            frame = read_serial_header(a.bytes, xml_limits);
+        } catch (const XmlError& error) {
+            d.message = error.what();
+            return drop(std::move(d), true, a.timestamp);
+        }
+        const auto& h = frame.header;
+        d.flow_id = h.flow_id;
+        d.counter = h.counter;
+        d.chunk = h.chunk;
+        d.chunk_count = h.chunk_count;
+        d.type = h.type;
+        const auto start = samples(frame.start, options.sample_rate);
+        const auto duration = samples(frame.duration, options.sample_rate);
+        if (!start || !duration || *duration > std::numeric_limits<std::uint32_t>::max()) {
+            d.message = "frame start or duration is not on the sample clock";
+            return drop(std::move(d), true, a.timestamp);
+        }
+        d.frame_start = *start;
+        d.frame_samples = static_cast<std::uint32_t>(*duration);
+        d.pcm_start = d.timestamp;
+        const bool divided = h.type == AdmSerialFrameType::divided;
+        const bool final = !divided || *h.chunk == h.chunk_count;
+
+        if (divided && damaged == a.timestamp) {
+            d.drop = AdmSerialDropReason::damaged_frame;
+            return drop(std::move(d), false, a.timestamp);
+        }
+        bool continues = false;
+        if (last && last->flow == h.flow_id) {
+            if (h.counter == last->counter && divided && !last->final) {
+                if (*h.chunk <= *last->chunk) {
+                    d.drop = AdmSerialDropReason::repeated;
+                    return drop(std::move(d), false, a.timestamp);
+                }
+                if (last->timestamp != a.timestamp) {
+                    d.drop = AdmSerialDropReason::timestamp;
+                    return drop(std::move(d), true, last->timestamp);
+                }
+                continues = true;
+            } else if (h.counter <= last->counter) {
+                d.drop = AdmSerialDropReason::repeated;
+                return drop(std::move(d), false, a.timestamp);
+            }
+        }
+        if (!continues && pcm_end && d.pcm_start < *pcm_end) {
+            d.drop = AdmSerialDropReason::overlap;
+            return drop(std::move(d), true, a.timestamp);
+        }
+
+        d.kind = AdmSerialDeliveryKind::document;
+        d.drop.reset();
+        d.document = std::move(a.bytes);
+        if (final) {
+            d.pcm_count = d.frame_samples;
+            if (pcm_end) d.pcm_skip = d.pcm_start - *pcm_end;
+            pcm_end = d.pcm_start + d.pcm_count;
+        }
+        const auto shift = d.pcm_start - d.frame_start;
+        d.realigned = offset && *offset != shift;
+        offset = shift;
+        last_timestamp = d.timestamp;
+        last = Last{h.flow_id, h.counter, h.chunk, h.chunk_count, final, a.timestamp};
+        out.push_back(std::move(d));
+    }
+
+    // One fragment in transport order.
+    void assemble(std::uint64_t sequence, Held f, std::vector<AdmSerialDelivery>& out) {
+        held_bytes -= f.payload.size();
+        if (f.first && assembly) {
+            auto unfinished = std::move(*assembly);
+            assembly.reset();
+            unfinished.incomplete = true;
+            complete(std::move(unfinished), out);
+        }
+        if (!assembly) assembly = Assembly{wire(sequence), 0, f.timestamp, {}, !f.first};
+        auto& a = *assembly;
+        ++a.count;
+        if (a.timestamp != f.timestamp) a.mixed = true;
+        if (!a.oversized) {
+            if (a.bytes.size() + f.payload.size() > options.limits.max_axml_bytes) {
+                a.oversized = true;
+                std::string().swap(a.bytes);
+            } else {
+                a.bytes += f.payload;
+            }
+        }
+        if (gap_marks_next) {
+            damaged = f.timestamp;
+            gap_marks_next = false;
+        }
+        if (f.last) {
+            auto done = std::move(*assembly);
+            assembly.reset();
+            complete(std::move(done), out);
+        }
+    }
+
+    void release(std::vector<AdmSerialDelivery>& out) {
+        for (auto it = held.begin(); it != held.end() && it->first == next; it = held.begin()) {
+            auto f = std::move(it->second);
+            held.erase(it);
+            remember(false, 1);
+            assemble(next++, std::move(f), out);
+        }
+    }
+
+    std::size_t pending_bytes() const { return held_bytes + (assembly ? assembly->bytes.size() : 0); }
+
+    void drain(std::int64_t now, bool finishing, std::vector<AdmSerialDelivery>& out) {
+        // The first fragments wait as long as a gap would, so the start of
+        // a capture can arrive out of order too.
+        if (!primed) {
+            if (held.empty() || (held.size() <= options.max_reorder && pending_bytes() <= max_bytes &&
+                                 static_cast<std::uint64_t>(now - *first_arrival) < timeout && !finishing))
+                return;
+            primed = true;
+        }
+        for (release(out); !held.empty(); release(out)) {
+            std::optional<AdmSerialLossReason> reason;
+            std::int64_t oldest = held.begin()->second.arrival;
+            for (const auto& [sequence, f] : held) oldest = std::min(oldest, f.arrival);
+            if (held.size() > options.max_reorder)
+                reason = AdmSerialLossReason::reorder_limit;
+            else if (pending_bytes() > max_bytes)
+                reason = AdmSerialLossReason::byte_limit;
+            else if (static_cast<std::uint64_t>(now - oldest) >= timeout)
+                reason = AdmSerialLossReason::timeout;
+            else if (finishing)
+                reason = AdmSerialLossReason::finish;
+            if (!reason) return;
+            const auto first = held.begin()->first;
+            AdmSerialDelivery d;
+            d.kind = AdmSerialDeliveryKind::lost;
+            d.sequence = wire(next);
+            d.count = first - next;
+            d.loss = reason;
+            out.push_back(std::move(d));
+            remember(true, first - next);
+            next = first;
+            if (assembly) assembly->incomplete = true;
+            gap_marks_next = true;
+        }
+    }
+
+    std::uint64_t wire(std::uint64_t sequence) const { return sequence & mask(options.sequence_bits); }
+
+    void clock(std::int64_t now) {
+        if (arrival && now < *arrival) misuse("S-ADM fragment arrival times must not decrease");
+        arrival = now;
+    }
+};
+
+AdmSerialReceiver::AdmSerialReceiver(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+AdmSerialReceiver::~AdmSerialReceiver() noexcept = default;
+
+std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create(AdmSerialReceiverOptions options) {
+    if (options.sample_rate == 0) misuse("S-ADM receiver requires a sample rate");
+    if (options.sequence_bits < 8 || options.sequence_bits > 64 || options.timestamp_bits < 16 ||
+        options.timestamp_bits > 64)
+        misuse("S-ADM receiver counters must be 8 to 64 and 16 to 64 bits");
+    if (options.max_reorder == 0 ||
+        (options.sequence_bits < 64 && options.max_reorder >= std::uint64_t{1} << (options.sequence_bits - 1)))
+        misuse("S-ADM reorder window must be positive and under half the sequence range");
+    if (options.limits.max_axml_bytes == 0 || options.limits.max_xml_nodes == 0 ||
+        options.limits.max_xml_depth == 0 || options.limits.max_time_digits == 0)
+        misuse("ADM reader limits must be positive");
+    return std::unique_ptr<AdmSerialReceiver>(new AdmSerialReceiver(std::make_unique<Impl>(std::move(options))));
+}
+
+std::vector<AdmSerialDelivery> AdmSerialReceiver::receive(const AdmSerialFragment& fragment) {
+    auto& s = *impl_;
+    s.clock(fragment.arrival);
+    std::vector<AdmSerialDelivery> out;
+    const auto raw = fragment.sequence & mask(s.options.sequence_bits);
+    if (!s.started) {
+        s.started = true;
+        s.next = raw + (s.options.sequence_bits == 64 ? 0 : std::uint64_t{1} << 63);
+        s.first_arrival = fragment.arrival;
+    }
+    auto delta = distance(raw, s.next, s.options.sequence_bits);
+    if (delta < 0 && !s.primed && static_cast<std::uint64_t>(-delta) <= std::min<std::uint64_t>(s.options.max_reorder, s.next)) {
+        s.next -= static_cast<std::uint64_t>(-delta);
+        delta = 0;
+    }
+    const auto sequence = s.next + static_cast<std::uint64_t>(delta);
+    const auto repeat = [&](AdmSerialDeliveryKind kind) {
+        AdmSerialDelivery d;
+        d.kind = kind;
+        d.sequence = raw;
+        d.count = 1;
+        out.push_back(std::move(d));
+    };
+    if (delta < 0) {
+        const auto behind = static_cast<std::uint64_t>(-delta);
+        repeat(behind <= s.recent.size() && !s.recent[s.recent.size() - behind] ? AdmSerialDeliveryKind::duplicate
+                                                                               : AdmSerialDeliveryKind::late);
+    } else {
+        Held f{fragment.timestamp & mask(s.options.timestamp_bits), fragment.arrival, fragment.first, fragment.last,
+               std::string(fragment.payload)};
+        const auto size = f.payload.size();
+        if (s.held.try_emplace(sequence, std::move(f)).second)
+            s.held_bytes += size;
+        else
+            repeat(AdmSerialDeliveryKind::duplicate);
+    }
+    s.drain(fragment.arrival, false, out);
+    return out;
+}
+
+std::vector<AdmSerialDelivery> AdmSerialReceiver::advance(std::int64_t arrival) {
+    auto& s = *impl_;
+    s.clock(arrival);
+    std::vector<AdmSerialDelivery> out;
+    s.drain(arrival, false, out);
+    return out;
+}
+
+std::vector<AdmSerialDelivery> AdmSerialReceiver::finish() {
+    auto& s = *impl_;
+    std::vector<AdmSerialDelivery> out;
+    s.drain(s.arrival.value_or(0), true, out);
+    if (s.assembly) {
+        auto unfinished = std::move(*s.assembly);
+        s.assembly.reset();
+        unfinished.incomplete = true;
+        s.complete(std::move(unfinished), out);
+    }
+    return out;
+}
+
+} // namespace ooa

@@ -1499,6 +1499,445 @@ void divided_failures() {
     CHECK(serial->push(frame(full(1))).status == AdmSerialStatus::presented);
 }
 
+// The receive side of a transport. The media clock sits 1500 samples short of
+// a 32-bit wrap at frame 0, and 16-bit sequence numbers wrap after six.
+constexpr std::uint64_t media_origin = (std::uint64_t{1} << 32) - 1500;
+
+struct Piece {
+    std::uint64_t sequence, timestamp;
+    bool first, last;
+    std::string payload;
+};
+
+struct Sent {
+    std::string document;
+    std::uint64_t timestamp; // Unwrapped media time.
+};
+
+// Splits each document into fragments of at most size bytes, numbered on.
+std::vector<Piece> pieces(const std::vector<Sent>& docs, std::uint64_t sequence, std::size_t size) {
+    std::vector<Piece> out;
+    for (const auto& [text, timestamp] : docs)
+        for (std::size_t at = 0; at < text.size(); at += size)
+            out.push_back({sequence++, timestamp, at == 0, at + size >= text.size(), text.substr(at, size)});
+    return out;
+}
+
+Sent sent(const std::string& document, unsigned k, std::int64_t shift = 0) {
+    return {document, media_origin + std::uint64_t{k} * frame_samples + static_cast<std::uint64_t>(shift)};
+}
+
+// One scene frame, for comparing two paths into the reader exactly.
+struct Scene {
+    std::uint64_t epoch;
+    std::int64_t start;
+    std::uint32_t count;
+    std::size_t elements;
+    std::vector<std::vector<float>> planes;
+    bool operator==(const Scene&) const = default;
+};
+
+void read_pcm(AdmSerialReader& serial, const float* pcm_start, Render& render, std::vector<Scene>& scenes) {
+    std::uint32_t chunk = 397;
+    while (auto scene = serial.read(pcm_start, chunk)) {
+        const auto& data = scene->data();
+        std::vector<std::vector<float>> planes;
+        for (const auto& plane : data.planes) planes.push_back(plane.samples);
+        scenes.push_back({data.info.epoch, data.info.start_sample, data.info.sample_count, data.elements.size(),
+                          std::move(planes)});
+        if (data.info.start_sample < total) render.add(*scene);
+        pcm_start += std::size_t{data.info.sample_count} * 2;
+        chunk = chunk == 397 ? 1000 : 397;
+    }
+}
+
+// A host replaying a capture: documents go to the reader, which then takes
+// their PCM from the media recording at pcm_start.
+struct Host {
+    std::unique_ptr<AdmSerialReceiver> receiver;
+    std::unique_ptr<AdmSerialReader> serial = reader();
+    std::vector<float> media;
+    Render render{7};
+    std::uint64_t epoch = 7;
+    std::vector<AdmSerialDelivery> events; // Documents without their text.
+    std::vector<std::int64_t> at;          // The arrival time of each event's call.
+    std::vector<AdmSerialFrame> headers;
+    std::vector<Scene> scenes;
+    std::vector<std::string> documents;
+    std::int64_t now{};
+
+    // Places frame k's PCM at media time origin + where(k).
+    template <class Where>
+    Host(AdmSerialReceiverOptions options, Where where) {
+        options.sample_rate = rate;
+        receiver = AdmSerialReceiver::create(std::move(options));
+        media.assign(std::size_t{total + 4 * frame_samples} * 2, 0.0f);
+        for (unsigned k = 0; k < frames; ++k)
+            std::copy_n(pcm().begin() + std::size_t{k} * frame_samples * 2, frame_samples * 2,
+                        media.begin() + static_cast<std::ptrdiff_t>(where(k)) * 2);
+    }
+    explicit Host(AdmSerialReceiverOptions options = {})
+        : Host(std::move(options), [](unsigned k) { return std::int64_t{k} * frame_samples; }) {}
+
+    void take(std::vector<AdmSerialDelivery> deliveries) {
+        for (auto& d : deliveries) {
+            if (d.kind == AdmSerialDeliveryKind::document) {
+                const auto h = serial->push(d.document);
+                documents.push_back(std::move(d.document));
+                CHECK(h.header.counter == d.counter && h.header.sample_count == d.pcm_count);
+                CHECK((h.status == AdmSerialStatus::partial) == (d.pcm_count == 0));
+                if (h.epoch != epoch) render.reset(epoch = h.epoch);
+                headers.push_back(h);
+                read_pcm(*serial, media.data() + (d.pcm_start - static_cast<std::int64_t>(media_origin)) * 2,
+                         render, scenes);
+                CHECK(serial->remaining() == 0);
+            }
+            events.push_back(std::move(d));
+            at.push_back(now);
+        }
+    }
+    void send(const Piece& p, std::int64_t arrival) {
+        now = arrival;
+        take(receiver->receive({p.sequence, p.timestamp, arrival, p.first, p.last, p.payload}));
+    }
+    void play(const std::vector<Piece>& order, std::int64_t step = 10) {
+        for (const auto& p : order) send(p, now + step);
+    }
+    void finish() { take(receiver->finish()); }
+
+    std::vector<const AdmSerialDelivery*> of(AdmSerialDeliveryKind kind) const {
+        std::vector<const AdmSerialDelivery*> out;
+        for (const auto& e : events)
+            if (e.kind == kind) out.push_back(&e);
+        return out;
+    }
+};
+
+// The same documents pushed straight into a reader, with PCM from pcm().
+std::vector<Scene> direct(const std::vector<std::pair<std::string, unsigned>>& docs) {
+    auto serial = reader();
+    Render render(7);
+    std::uint64_t epoch = 7;
+    std::vector<Scene> scenes;
+    for (const auto& [doc, k] : docs) {
+        const auto h = serial->push(doc);
+        if (h.status == AdmSerialStatus::partial) continue;
+        if (h.epoch != epoch) render.reset(epoch = h.epoch);
+        read_pcm(*serial, pcm().data() + std::size_t{k} * frame_samples * 2, render, scenes);
+    }
+    return scenes;
+}
+
+std::vector<std::string> mixed_documents() {
+    std::vector<std::string> docs;
+    for (unsigned k = 0; k < frames; ++k) docs.push_back(frame(k % 3 == 0 ? full(k) : intermediate(k)));
+    return docs;
+}
+
+void receiver_reorders() {
+    // An intermediate flow and a stale copy of frame 2 sent after frame 3,
+    // in 211-byte fragments. Each run of six is reversed and every ninth
+    // fragment is followed by a copy of the third before it.
+    std::vector<Sent> docs{sent(frame(full(0)), 0)};
+    for (unsigned k = 1; k < frames; ++k) docs.push_back(sent(frame(intermediate(k)), k));
+    docs.insert(docs.begin() + 4, docs[2]);
+    const auto wire = pieces(docs, 65530, 211);
+    std::vector<Piece> order;
+    for (std::size_t run = 0; run < wire.size(); run += 6)
+        for (auto i = std::min(run + 6, wire.size()); i-- > run;) order.push_back(wire[i]);
+    std::size_t copies = 0;
+    for (std::size_t i = 9; i < order.size(); i += 10, ++copies) order.insert(order.begin() + i + 1, order[i - 3]);
+
+    Host host;
+    host.play(order);
+    host.finish();
+    CHECK(host.of(AdmSerialDeliveryKind::duplicate).size() == copies);
+    CHECK(host.of(AdmSerialDeliveryKind::lost).empty() && host.of(AdmSerialDeliveryKind::late).empty());
+    const auto stale = host.of(AdmSerialDeliveryKind::dropped);
+    CHECK(stale.size() == 1 && stale[0]->drop == AdmSerialDropReason::repeated && stale[0]->counter == 3);
+    const auto delivered = host.of(AdmSerialDeliveryKind::document);
+    CHECK(delivered.size() == frames);
+    for (unsigned k = 0; k < frames; ++k) {
+        const auto& d = *delivered[k];
+        CHECK(host.documents[k] == docs[k < 4 ? k : k + 1].document);
+        CHECK(d.counter == k + 1 && d.pcm_count == frame_samples && !d.realigned);
+        CHECK(d.timestamp == static_cast<std::int64_t>(media_origin) + k * frame_samples && d.pcm_start == d.timestamp);
+        CHECK(d.frame_start == std::int64_t{36000} * rate + k * frame_samples);
+        CHECK(k == 0 ? !d.pcm_skip : d.pcm_skip == 0);
+        CHECK(host.headers[k].status == AdmSerialStatus::presented && host.headers[k].epoch == 7);
+    }
+    // Sequence numbers wrap at 16 bits.
+    CHECK(((delivered.back()->sequence + delivered.back()->count) & 0xFFFF) == ((65530 + wire.size()) & 0xFFFF));
+    CHECK(delivered.back()->sequence < 65530);
+    same(reference(), host.render.out);
+    std::vector<std::pair<std::string, unsigned>> straight;
+    for (unsigned k = 0; k < frames; ++k) straight.emplace_back(host.documents[k], k);
+    CHECK(host.scenes == direct(straight));
+}
+
+void receiver_losses() {
+    // A mixed flow loses one fragment inside frame 1. The gap expires 200
+    // samples after the fragment behind it arrived; frame 1 is dropped, frame
+    // 2 waits and the full frame 3 resynchronises. Block 3 ramps from block
+    // 2, which the reader never saw: frame 3 carries initialization blocks,
+    // as a sender would for random access mid-ramp.
+    auto docs = mixed_documents();
+    auto restart = full(3);
+    restart.afe = static_elements() + channel(1, {3}, initial_block(1, 2)) + channel(2, {3}, initial_block(2, 2));
+    docs[3] = frame(restart);
+    std::vector<Sent> wire_docs;
+    for (unsigned k = 0; k < frames; ++k) wire_docs.push_back(sent(docs[k], k));
+    auto wire = pieces(wire_docs, 100, 150);
+    const auto first1 = static_cast<std::size_t>(std::ranges::find_if(wire, [](const Piece& p) {
+                                                     return p.first && p.timestamp == media_origin + frame_samples;
+                                                 }) - wire.begin());
+    const auto missing = wire[first1 + 2];
+    auto order = wire;
+    order.erase(order.begin() + static_cast<std::ptrdiff_t>(first1) + 2);
+    AdmSerialReceiverOptions options;
+    options.timeout = 200;
+    Host host(options);
+    host.play(order);
+    host.send(missing, host.now + 10);
+    host.finish();
+
+    const auto lost = host.of(AdmSerialDeliveryKind::lost);
+    CHECK(lost.size() == 1 && lost[0]->sequence == missing.sequence && lost[0]->count == 1);
+    CHECK(lost[0]->loss == AdmSerialLossReason::timeout);
+    const auto behind = static_cast<std::int64_t>(first1 + 3) * 10; // The arrival of the fragment after the gap.
+    const auto when = std::ranges::find_if(host.events, [](const auto& e) { return e.kind == AdmSerialDeliveryKind::lost; });
+    CHECK(host.at[static_cast<std::size_t>(when - host.events.begin())] == behind + 200);
+    const auto dropped = host.of(AdmSerialDeliveryKind::dropped);
+    CHECK(dropped.size() == 1 && dropped[0]->drop == AdmSerialDropReason::incomplete);
+    // The document holds the fragments around the gap.
+    const auto parts = std::ranges::count_if(wire, [&](const Piece& p) { return p.timestamp == missing.timestamp; });
+    CHECK(dropped[0]->sequence == wire[first1].sequence && dropped[0]->count == static_cast<std::uint64_t>(parts) - 1);
+    CHECK(dropped[0]->timestamp == static_cast<std::int64_t>(missing.timestamp));
+    const auto late = host.of(AdmSerialDeliveryKind::late);
+    CHECK(late.size() == 1 && late[0]->sequence == missing.sequence);
+
+    const auto delivered = host.of(AdmSerialDeliveryKind::document);
+    CHECK(delivered.size() == 5 && delivered[1]->counter == 3 && delivered[1]->pcm_skip == frame_samples);
+    CHECK(host.headers[1].status == AdmSerialStatus::waiting && host.headers[1].epoch == 8);
+    CHECK(host.headers[2].status == AdmSerialStatus::resynchronised && host.headers[2].epoch == 8);
+    CHECK(host.headers[3].status == AdmSerialStatus::presented && host.headers[4].status == AdmSerialStatus::presented);
+    same(reference(3 * frame_samples), host.render.out, 3 * frame_samples);
+    CHECK(host.scenes == direct({{docs[0], 0}, {docs[2], 2}, {docs[3], 3}, {docs[4], 4}, {docs[5], 5}}));
+
+    // A whole lost frame leaves the next complete document whole.
+    order = wire;
+    order.erase(std::ranges::remove_if(order, [](const Piece& p) {
+                    return p.timestamp == media_origin + 2 * frame_samples;
+                }).begin(), order.end());
+    Host whole(options);
+    whole.play(order);
+    whole.finish();
+    CHECK(whole.of(AdmSerialDeliveryKind::document).size() == 5 && whole.of(AdmSerialDeliveryKind::dropped).empty());
+    CHECK(whole.headers[2].status == AdmSerialStatus::resynchronised);
+}
+
+void receiver_bounds() {
+    std::vector<Sent> docs;
+    for (unsigned k = 0; k < frames; ++k) docs.push_back(sent(frame(full(k)), k));
+    const auto wire = pieces(docs, 0, 150);
+    auto order = wire;
+    order.erase(order.begin() + 3);
+    const auto reason = [](const Host& host) {
+        const auto lost = host.of(AdmSerialDeliveryKind::lost);
+        CHECK(lost.size() == 1 && lost[0]->sequence == 3 && lost[0]->count == 1);
+        return *lost[0]->loss;
+    };
+
+    // Three fragments may wait behind the gap; the fourth gives it up at once.
+    AdmSerialReceiverOptions options;
+    options.max_reorder = 3;
+    options.timeout = 1'000'000;
+    Host bounded(options);
+    for (std::size_t i = 0; i < 6; ++i) bounded.send(order[i], 0);
+    CHECK(bounded.of(AdmSerialDeliveryKind::lost).empty());
+    bounded.send(order[6], 0);
+    CHECK(reason(bounded) == AdmSerialLossReason::reorder_limit);
+
+    // So does a byte budget, here the three assembled and three held fragments.
+    options.max_reorder = 64;
+    options.max_pending_bytes = 6 * 150 - 1;
+    Host budget(options);
+    for (std::size_t i = 0; i < 5; ++i) budget.send(order[i], 0);
+    CHECK(budget.of(AdmSerialDeliveryKind::lost).empty());
+    budget.send(order[5], 0);
+    CHECK(reason(budget) == AdmSerialLossReason::byte_limit);
+
+    // Time passes without a fragment, or the capture ends.
+    options.max_pending_bytes = 0;
+    options.timeout = 500;
+    Host idle(options);
+    for (std::size_t i = 0; i < 5; ++i) idle.send(order[i], 100);
+    idle.take(idle.receiver->advance(599));
+    CHECK(idle.of(AdmSerialDeliveryKind::lost).empty());
+    idle.take(idle.receiver->advance(600));
+    CHECK(reason(idle) == AdmSerialLossReason::timeout);
+    options.timeout = 1'000'000;
+    options.max_reorder = 1000;
+    Host ended(options);
+    for (std::size_t i = 0; i < order.size() - 1; ++i) ended.send(order[i], 0);
+    ended.finish();
+    CHECK(reason(ended) == AdmSerialLossReason::finish);
+    // The last document has no last fragment.
+    const auto dropped = ended.of(AdmSerialDeliveryKind::dropped);
+    CHECK(dropped.size() == 2 && dropped[1]->drop == AdmSerialDropReason::incomplete && dropped[1]->counter == 0);
+    CHECK(dropped[1]->timestamp == static_cast<std::int64_t>(media_origin) + 5 * frame_samples);
+    CHECK(ended.of(AdmSerialDeliveryKind::document).size() == 4);
+
+    // 64-bit counters, and a document whose first fragment lost its flag:
+    // the run up to its last fragment is dropped.
+    options.sequence_bits = options.timestamp_bits = 64;
+    Host wide(options);
+    auto orphan = wire;
+    const auto head = std::ranges::find_if(orphan, [](const Piece& p) { return p.first && p.sequence > 0; });
+    head->first = false;
+    wide.play(orphan);
+    wide.finish();
+    const auto merged = wide.of(AdmSerialDeliveryKind::dropped);
+    CHECK(merged.size() == 1 && merged[0]->drop == AdmSerialDropReason::incomplete);
+    CHECK(merged[0]->sequence == head->sequence && merged[0]->timestamp == static_cast<std::int64_t>(head->timestamp));
+    CHECK(wide.of(AdmSerialDeliveryKind::document).size() == 5);
+    CHECK(wide.headers[0].status == AdmSerialStatus::presented && wide.headers[1].status == AdmSerialStatus::resynchronised);
+
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { wide.send(wire[0], wide.now - 1); });
+    const auto edited = [](auto edit) {
+        AdmSerialReceiverOptions o;
+        o.sample_rate = rate;
+        edit(o);
+        return o;
+    };
+    for (const auto& bad : {AdmSerialReceiverOptions{}, edited([](auto& o) { o.sequence_bits = 7; }),
+                            edited([](auto& o) { o.timestamp_bits = 8; }), edited([](auto& o) { o.max_reorder = 0; }),
+                            edited([](auto& o) { o.max_reorder = 32768; })})
+        REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { (void)AdmSerialReceiver::create(bad); });
+}
+
+void receiver_alignment() {
+    // The media clock steps by 480 samples at frame 3 while the S-ADM clock
+    // runs on: the host skips 480 samples and the metadata stays continuous.
+    std::vector<Sent> docs;
+    for (unsigned k = 0; k < frames; ++k) docs.push_back(sent(frame(full(k)), k, k >= 3 ? 480 : 0));
+    Host stepped({}, [](unsigned k) { return std::int64_t{k} * frame_samples + (k >= 3 ? 480 : 0); });
+    stepped.play(pieces(docs, 7, 400));
+    stepped.finish();
+    auto delivered = stepped.of(AdmSerialDeliveryKind::document);
+    CHECK(delivered.size() == frames);
+    for (unsigned k = 1; k < frames; ++k) {
+        CHECK(delivered[k]->realigned == (k == 3) && delivered[k]->pcm_skip == (k == 3 ? 480 : 0));
+        CHECK(stepped.headers[k].status == AdmSerialStatus::presented);
+    }
+    same(reference(), stepped.render.out);
+
+    // A frame whose PCM would start inside its predecessor's, fragments of
+    // one document on different timestamps, and an unreadable header are
+    // dropped; the next full frame resynchronises.
+    for (const auto fault : {0, 1, 2}) {
+        auto changed = docs;
+        for (unsigned k = 3; k < frames; ++k) changed[k].timestamp -= 480;
+        if (fault == 0) changed[2].timestamp -= 480;
+        if (fault == 2) changed[2].document.replace(changed[2].document.find("type=\"full\""), 11, "type=\"half\"");
+        auto wire = pieces(changed, 7, 400);
+        if (fault == 1)
+            for (auto& p : wire)
+                if (p.timestamp == changed[2].timestamp && !p.first) ++p.timestamp;
+        Host host;
+        host.play(wire);
+        host.finish();
+        const auto dropped = host.of(AdmSerialDeliveryKind::dropped);
+        CHECK(dropped.size() == 1);
+        CHECK(dropped[0]->drop == (fault == 0 ? AdmSerialDropReason::overlap
+                                   : fault == 1 ? AdmSerialDropReason::timestamp
+                                                : AdmSerialDropReason::invalid));
+        CHECK(fault != 2 || dropped[0]->message.find("frame type") != std::string::npos);
+        delivered = host.of(AdmSerialDeliveryKind::document);
+        CHECK(delivered.size() == 5 && delivered[2]->counter == 4 && delivered[2]->pcm_skip == frame_samples);
+        CHECK(host.headers[2].status == AdmSerialStatus::resynchronised && host.headers[2].epoch == 8);
+    }
+}
+
+void receiver_divided() {
+    // A2.3's chunks over the wire. Losing frame 3's static chunk 3 whole
+    // marks the frame: its last chunk would otherwise combine with the copy
+    // of chunk 3 kept from frame 0. Frame 4 waits; frame 5 sends every
+    // static chunk with initialization blocks and resynchronises.
+    auto mid = full(5);
+    mid.afe = static_elements() + channel(1, {5}, initial_block(1, 4)) + channel(2, {5}, initial_block(2, 4));
+    std::vector<Sent> docs;
+    std::vector<std::pair<std::string, unsigned>> chunks;
+    for (unsigned k = 0; k < frames; ++k)
+        for (const auto& doc : k == 5 ? divided(mid, rotation(0)) : divided(full(k), rotation(k))) {
+            docs.push_back(sent(doc, k));
+            chunks.emplace_back(doc, k);
+        }
+    auto wire = pieces(docs, 40000, 300);
+    const auto chunk3 = docs[std::size_t(std::ranges::find_if(docs, [](const Sent& s) {
+                                             return s.timestamp == media_origin + 3 * frame_samples;
+                                         }) - docs.begin())].document;
+    CHECK(chunk3.find("FF_00000004_03") != std::string::npos);
+    std::vector<Piece> order;
+    std::uint64_t removed = 0;
+    for (const auto& p : wire) {
+        if (p.timestamp == media_origin + 3 * frame_samples && removed < 1 + chunk3.size() / 300) {
+            ++removed;
+            continue;
+        }
+        order.push_back(p);
+    }
+    AdmSerialReceiverOptions options;
+    options.timeout = 100;
+    Host host(options);
+    host.play(order);
+    host.finish();
+    const auto lost = host.of(AdmSerialDeliveryKind::lost);
+    CHECK(lost.size() == 1 && lost[0]->count == removed);
+    const auto dropped = host.of(AdmSerialDeliveryKind::dropped);
+    CHECK(dropped.size() == 1 && dropped[0]->drop == AdmSerialDropReason::damaged_frame);
+    CHECK(dropped[0]->counter == 4 && dropped[0]->chunk == 4u);
+    AdmSerialFrame last4, last5;
+    for (const auto& h : host.headers) {
+        if (h.header.counter == 5) last4 = h;
+        if (h.header.counter == 6) last5 = h;
+    }
+    CHECK(last4.status == AdmSerialStatus::waiting && last4.epoch == 8);
+    CHECK(last5.status == AdmSerialStatus::resynchronised && last5.epoch == 8);
+    same(reference(5 * frame_samples), host.render.out, 5 * frame_samples);
+    std::vector<std::pair<std::string, unsigned>> kept;
+    for (const auto& c : chunks)
+        if (c.second != 3) kept.push_back(c);
+    CHECK(host.scenes == direct(kept));
+
+    // A repeated chunk inside a frame is dropped and the frame stays whole.
+    docs.insert(docs.begin() + 1, docs[0]);
+    Host repeated;
+    repeated.play(pieces(docs, 0, 300));
+    repeated.finish();
+    const auto again = repeated.of(AdmSerialDeliveryKind::dropped);
+    CHECK(again.size() == 1 && again[0]->drop == AdmSerialDropReason::repeated && again[0]->chunk == 1u);
+    for (const auto& h : repeated.headers)
+        CHECK(h.status == AdmSerialStatus::partial || h.status == AdmSerialStatus::presented);
+
+    // A last chunk on another timestamp than its frame's static chunk is
+    // dropped; the frame never completes and frame 3 waits.
+    docs.clear();
+    for (unsigned k = 0; k < 4; ++k)
+        for (const auto& doc : divided(full(k), rotation(k))) docs.push_back(sent(doc, k));
+    const auto skew = std::ranges::find_if(docs, [](const Sent& s) {
+        return s.document.find("FF_00000003_04") != std::string::npos;
+    });
+    ++skew->timestamp;
+    Host skewed;
+    skewed.play(pieces(docs, 0, 300));
+    skewed.finish();
+    const auto mismatch = skewed.of(AdmSerialDeliveryKind::dropped);
+    CHECK(mismatch.size() == 1 && mismatch[0]->drop == AdmSerialDropReason::timestamp);
+    CHECK(mismatch[0]->counter == 3 && mismatch[0]->chunk == 4u);
+    CHECK(skewed.headers.back().header.counter == 4 && skewed.headers.back().status == AdmSerialStatus::waiting);
+}
+
 } // namespace
 
 int main() {
@@ -1526,6 +1965,11 @@ int main() {
         interrupted_divided_frame();
         divided_failures();
         options_and_limits();
+        receiver_reorders();
+        receiver_losses();
+        receiver_bounds();
+        receiver_alignment();
+        receiver_divided();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
