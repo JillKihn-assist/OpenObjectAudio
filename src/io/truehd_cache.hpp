@@ -15,11 +15,40 @@ namespace fs = std::filesystem;
 // Local, reconstructible metadata only. All fields except the marker and
 // trailing CRC are little-endian 64-bit integers. No decoder state or PCM.
 constexpr std::string_view marker = "OOA-TrueHD-Index";
-constexpr uint64_t version = 2, header_words = 17;
+constexpr uint64_t version = 3, header_words = 18;
 constexpr uint64_t max_bytes = 256ull << 20;
 
 inline uint32_t checksum(std::span<const uint8_t> data) {
     return av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE), 0, data.data(), data.size());
+}
+
+// Filesystems can give two writes the same ctime. Include the actual
+// edit lists and sample tables, wherever the movie box is placed. For raw
+// and Matroska inputs sample both ends without walking the entire stream.
+inline uint32_t source_checksum(const fs::path& path, uint64_t size, bool movie) {
+    std::ifstream file(path, std::ios::binary);
+    std::array<uint8_t, 65536> buffer;
+    const auto* table = av_crc_get_table(AV_CRC_32_IEEE_LE);
+    uint32_t crc{};
+    const auto append = [&](uint64_t begin, uint64_t end) {
+        file.seekg(static_cast<std::streamoff>(begin));
+        while (begin < end) {
+            const auto count = std::min<uint64_t>(end - begin, buffer.size());
+            if (!file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(count)))
+                fail(OOA_IO_ERROR, "index", "cannot verify TrueHD source");
+            crc = av_crc(table, crc, buffer.data(), static_cast<size_t>(count));
+            begin += count;
+        }
+    };
+    if (movie) {
+        const auto [begin, end] = cli::movie_metadata_range(file, static_cast<int64_t>(size));
+        append(begin, end);
+    } else {
+        const auto head = std::min<uint64_t>(size, buffer.size());
+        append(0, head);
+        append(std::max(head, size - head), size);
+    }
+    return crc;
 }
 
 inline bool valid(const TruehdMap& m, uint64_t size) {
@@ -40,7 +69,8 @@ inline bool valid(const TruehdMap& m, uint64_t size) {
     return true;
 }
 
-inline std::optional<TruehdMap> load(const fs::path& path, const FileIdentity& source, uint32_t stream) {
+inline std::optional<TruehdMap> load(const fs::path& path, const FileIdentity& source,
+                                     uint32_t stream, uint32_t source_crc) {
     if (!fs::is_regular_file(fs::symlink_status(path)))
         fail(OOA_IO_ERROR, "index", "expected a regular index file");
     std::ifstream input(path, std::ios::binary);
@@ -63,7 +93,7 @@ inline std::optional<TruehdMap> load(const fs::path& path, const FileIdentity& s
     if (word() != version || word() != source.device || word() != source.file || word() != source.bytes ||
         word() != static_cast<uint64_t>(source.modified) || word() != static_cast<uint64_t>(source.fraction) ||
         word() != static_cast<uint64_t>(source.changed) || word() != static_cast<uint64_t>(source.change_fraction) ||
-        word() != stream || word() != OOA_TRUEHD_FOURTH) return {};
+        word() != stream || word() != OOA_TRUEHD_FOURTH || word() != source_crc) return {};
     TruehdMap m;
     m.stream = stream;
     const auto rate = word(), au = word();
@@ -84,8 +114,8 @@ inline std::optional<TruehdMap> load(const fs::path& path, const FileIdentity& s
     return m;
 }
 
-inline void store(const fs::path& path, const FileIdentity& source, const TruehdMap& m, bool replace,
-                  cli::Outputs* batch) {
+inline void store(const fs::path& path, const FileIdentity& source, const TruehdMap& m,
+                  uint32_t source_crc, bool replace, cli::Outputs* batch) {
     const auto size = header_words * 8 + (m.extents.size() + m.runs.size()) * 16;
     if (size + marker.size() + 4 > max_bytes)
         fail(OOA_LIMIT_EXCEEDED, "index", "TrueHD disk index exceeds 256 MiB");
@@ -99,7 +129,7 @@ inline void store(const fs::path& path, const FileIdentity& source, const Truehd
     word(source.device); word(source.file); word(source.bytes);
     word(static_cast<uint64_t>(source.modified)); word(static_cast<uint64_t>(source.fraction));
     word(static_cast<uint64_t>(source.changed)); word(static_cast<uint64_t>(source.change_fraction));
-    word(m.stream); word(OOA_TRUEHD_FOURTH);
+    word(m.stream); word(OOA_TRUEHD_FOURTH); word(source_crc);
     word(m.rate); word(m.au_frames); word(m.bytes); word(m.coded_frames); word(m.frames);
     word(m.extents.size()); word(m.runs.size());
     for (const auto& extent : m.extents) { word(extent.logical); word(extent.physical); }
@@ -123,10 +153,11 @@ inline void store(const fs::path& path, const FileIdentity& source, const Truehd
 }
 
 inline TruehdMap get(const fs::path& input, const FileIdentity& source, uint32_t stream,
-                     const fs::path& path, const ooa_api_v1& api, ooa_io_stats& stats, cli::Outputs* batch) {
+                     const fs::path& path, bool movie, const ooa_api_v1& api, ooa_io_stats& stats, cli::Outputs* batch) {
+    const auto source_crc = path.empty() ? 0u : source_checksum(input, source.bytes, movie);
     const bool replace = !path.empty() && fs::exists(fs::symlink_status(path));
     if (replace) {
-        if (auto m = load(path, source, stream)) {
+        if (auto m = load(path, source, stream, source_crc)) {
             stats.index_reused = 1;
             return std::move(*m);
         }
@@ -135,7 +166,7 @@ inline TruehdMap get(const fs::path& input, const FileIdentity& source, uint32_t
     stats.scan_bytes = map.bytes;
     if (!path.empty()) {
         source.verify(input);
-        store(path, source, map, replace, batch);
+        store(path, source, map, source_crc, replace, batch);
     }
     return map;
 }

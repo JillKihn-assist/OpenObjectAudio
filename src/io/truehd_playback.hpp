@@ -68,8 +68,9 @@ class TruehdPlayback {
 
 public:
     TruehdPlayback(const ooa_api_v1& api, const std::filesystem::path& path, const FileIdentity& id,
-                   const ooa_io_config& options, const std::filesystem::path& cache_path, cli::Outputs* batch)
-        : index_(api, settings(options)), map_(cache::get(path, id, options.stream, cache_path, api, stats_, batch)),
+                   const ooa_io_config& options, const std::filesystem::path& cache_path, bool movie,
+                   cli::Outputs* batch)
+        : index_(api, settings(options)), map_(cache::get(path, id, options.stream, cache_path, movie, api, stats_, batch)),
           source_(path, map_) {
         prepare(cursor_, 0);
         const auto& first = cursor_.block();

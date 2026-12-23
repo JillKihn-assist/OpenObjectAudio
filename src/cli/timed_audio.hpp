@@ -14,6 +14,9 @@
 namespace cli {
 struct PacketCodec;
 
+// Payload boundaries of the movie metadata, even when mdat comes first.
+std::pair<std::int64_t, std::int64_t> movie_metadata_range(std::ifstream& file, std::int64_t bytes);
+
 struct AudioSlice {
     unsigned frames;
     bool keep;

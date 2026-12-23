@@ -129,6 +129,7 @@ struct ooa_pcm_cursor {
         auto input = open_directory(path);
         config.stream = select_audio(input, config.stream);
         if (is_truehd(input, config.stream)) {
+            const bool movie = input && cli::is_mov(*input);
             input.reset();
             fs::path index;
             if (config.index_path) {
@@ -136,7 +137,7 @@ struct ooa_pcm_cursor {
                 index = absolute_path(config.index_path);
                 config.index_path = nullptr;
             }
-            truehd = std::make_unique<TruehdPlayback>(api, path, source_id, config, index, batch);
+            truehd = std::make_unique<TruehdPlayback>(api, path, source_id, config, index, movie, batch);
             source_id.verify(path);
             return;
         }

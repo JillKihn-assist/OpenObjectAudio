@@ -283,7 +283,11 @@ class TruehdFileTests(unittest.TestCase):
 
     def test_index_rebuild_and_file_ownership(self):
         def movie(start):
-            return mp4((self.units, 48000, start, 110))
+            data = mp4((self.units, 48000, start, 110))
+            # Neither end of this file contains the edit list. The media
+            # offsets stay unchanged because the mdat precedes the movie.
+            moov = data.index(b"moov") - 4
+            return data[:moov] + box("free", bytes(120000)) + data[moov:] + box("free", bytes(230000))
 
         path = self.source("edited.mp4", movie(60))
         _, ref = self.reference()

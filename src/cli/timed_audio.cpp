@@ -898,6 +898,12 @@ std::uint64_t TruehdContainer::remaining_silence() const {
 }
 
 namespace cli {
+std::pair<std::int64_t, std::int64_t> movie_metadata_range(std::ifstream& file, std::int64_t bytes) {
+    const auto movie = Box{file, 0, bytes}.next("moov");
+    if (!movie) throw std::runtime_error("missing MP4 movie");
+    return {movie->begin, movie->end};
+}
+
 TimedAudioInput::TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
                                  PacketCodec codec, const ResolveClock& resolve)
     : state_(std::make_unique<State>(path, stream_index, codec, resolve)) {}
