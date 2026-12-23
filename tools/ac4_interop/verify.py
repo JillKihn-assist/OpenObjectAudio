@@ -194,6 +194,8 @@ def splice_clocks(library, executable):
     for index, fraction in ((8, 2), (11, 2), (11, 4)):
         samples = (800, 801, 801, 801, 801) if index == 8 else (400, 400, 401, 400, 401)
         unit = packet(5, True, 0, index=RATES[index, fraction], triple=True, wet=True)
+        quiet = packet(5, True, 0, index=RATES[index, fraction], triple=True, wet=True, silence='all',
+                       dmx=timing(0), umx=timing(0))
         for prior in range(0, 5 * fraction, fraction):
             for resume in range(1, 5 * fraction, fraction):
                 follow = resume + fraction - 1
@@ -202,7 +204,8 @@ def splice_clocks(library, executable):
                          + fragment(unit, index, fraction, 0, next_seq=resume)
                          + fragment(unit, index, fraction, follow))
                 with library.ac4_reader(ajoc='adaptive', hfr=True) as reader:
-                    actual = [b.frames for b in reader.decode(parts)]
+                    blocks = list(reader.decode(parts))
+                actual = [b.frames for b in blocks]
                 data = b''.join(parts)
                 frames, _, _ = reference(executable, 'full', data, fraction)
                 lengths = [f[2] for f in frames]
@@ -218,9 +221,26 @@ def splice_clocks(library, executable):
                 if actual != expected or lengths != [expected[0], whole, expected[2]]:
                     raise AssertionError(f'Splice {index} {counters}: ICL {lengths}, OOA {actual}, '
                                          f'transmission {expected}, whole frame {whole}')
+                # Silent units drain the reference's delayed updates. Both
+                # libraries place each update at the same offset in its frame,
+                # so only the frames after the splice move by the length gap.
+                drain = b''.join(part for k in range(1, 5)
+                                 for part in fragment(quiet, index, fraction, follow + k * fraction))
+                longer, later, _ = reference(executable, 'full', data + drain, fraction)
+                ours = sorted((sum(actual[:i]) + u.sample_offset, u.signal_index)
+                              for i, b in enumerate(blocks) for u in b.object_updates)
+                gap = actual[1] - lengths[1]
+                lags = [(t - o, c) for (t, c, *_), (o, _) in zip(later, ours)]
+                wanted = [(frames[0][3] - gap * (o >= sum(actual[:2])), c) for o, c in ours]
+                if longer[:len(frames)] != frames or len(later) < len(ours) or lags != wanted:
+                    raise AssertionError(f'Splice {index} {counters}: update lags {sorted(set(lags))}')
+                # Both readings use the inherited phase for the first fragment.
+                # They part at the second one unless it resumes on the next phase.
+                relock = sum(actual[:1]) + samples[phase % 5] if (resume - phase) % 5 != 1 else None
                 rows.append(dict(index=index, fraction=fraction, counters=counters,
                                  sha256=sha256(data).hexdigest(), ooa=actual, icl=lengths,
-                                 match=actual == lengths))
+                                 match=actual == lengths, relock_sample=relock,
+                                 updates=len(ours), metadata_lags=sorted({lag for lag, _ in lags})))
     return rows
 
 
@@ -281,6 +301,7 @@ def main():
     if args.hfr:
         report['splice_clocks'] = splice_clocks(library, args.icl.resolve())
         report['summary']['splice_clock_differences'] = sum(not r['match'] for r in report['splice_clocks'])
+        report['summary']['splice_relocks'] = sum(r['relock_sample'] is not None for r in report['splice_clocks'])
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
     print(json.dumps(report['summary'], indent=2))
 
