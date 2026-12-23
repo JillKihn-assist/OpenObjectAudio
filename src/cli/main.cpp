@@ -188,6 +188,8 @@ void usage() {
                  "(omit --dts-object). DRC applies explicit curves only. The default leaves levels unchanged.\n"
                  "DTS scene render: --ranges FILE [--interval FRAMES] [--max-checkpoints N] exports ordered slices.\n"
                  "Each range line gives a zero-based start frame and positive count after movie edits.\n"
+                 "DTS-HD file render: --branch-path FILE [--interval FRAMES] plays segments between branch points.\n"
+                 "Each line gives FROM TO: a BRANCHPT entry as listed by markers, start or end.\n"
                  "DTS-HD flags accept raw, MKV, MP4 and MOV. Use --stream N for a container track.\n"
                  "Use --stream N for DTS-UHD in MP4. Raw XLL scenes use .dtsuhd, a UHD sync word or --dts-uhd.\n"
                  "When dts_uhd_hoa is available, supported type 4 soundfields are decoded as AmbiX automatically.\n"
@@ -390,6 +392,7 @@ Options parse(int argc, char **argv) {
             "dts-target-loudness", po::value<double>(), "DTS-UHD programme target in dB")(
             "dts-drc", po::value<std::string>(), "DTS-UHD low, medium or high dynamic range control")(
             "ranges", po::value<std::string>(), "DTS scene PCM ranges after edits")(
+            "branch-path", po::value<std::string>(), "DTS-HD file segments between BRANCHPT entries")(
             "interval", po::value<int64_t>(), "checkpoint interval in decoded PCM frames")(
             "max-checkpoints", po::value<int64_t>(), "maximum retained checkpoints including the origin");
     po::positional_options_description position;
@@ -568,9 +571,17 @@ Options parse(int argc, char **argv) {
             adjustments.push_back(adjustment);
         }
     }
+    if (vars.count("ranges") && vars.count("branch-path"))
+        throw po::error("--ranges and --branch-path are mutually exclusive");
+    if (vars.count("branch-path")) {
+        o.dts.branch_path = vars["branch-path"].as<std::string>();
+        if (!fs::is_regular_file(o.dts.branch_path)) throw po::error("--branch-path requires a local file");
+    }
     if (vars.count("ranges")) {
         o.dts.ranges_file = vars["ranges"].as<std::string>();
         if (!fs::is_regular_file(o.dts.ranges_file)) throw po::error("--ranges requires a local file");
+    }
+    if (o.dts.exports_slices()) {
         if (vars.count("interval")) {
             const auto interval = vars["interval"].as<int64_t>();
             if (interval <= 0) throw po::error("--interval must be positive");
@@ -583,7 +594,7 @@ Options parse(int argc, char **argv) {
             o.dts.max_checkpoints = static_cast<size_t>(limit);
         }
     } else if (vars.count("interval") || vars.count("max-checkpoints")) {
-        throw po::error("checkpoint options require --ranges");
+        throw po::error("checkpoint options require --ranges or --branch-path");
     }
     if (vars.count("stream")) {
         const int index = vars["stream"].as<int>();
@@ -1262,7 +1273,7 @@ class Consumer {
     }
 
     void run_dts_scene(const DtsTrack *track, uint32_t movie_clock, DtsHdInput *hd) {
-        if (!options_.dts.ranges_file.empty()) {
+        if (options_.dts.exports_slices()) {
 #ifdef OOA_CLI_DTS
             render_dts_ranges(api_, hd, options_.input, track, movie_clock, options_.dts, options_.target,
                               options_.binaural_filters, stage(options_.output), *report_);
@@ -1376,7 +1387,8 @@ class Consumer {
 
     fs::path stage(const fs::path &path) {
         if (fs::exists(path) && (fs::equivalent(path, options_.input) ||
-                                 (!options_.dts.ranges_file.empty() && fs::equivalent(path, options_.dts.ranges_file))))
+                                 (!options_.dts.ranges_file.empty() && fs::equivalent(path, options_.dts.ranges_file)) ||
+                                 (!options_.dts.branch_path.empty() && fs::equivalent(path, options_.dts.branch_path))))
             throw std::runtime_error("output aliases input");
         return outputs_->stage(path);
     }
@@ -1637,6 +1649,7 @@ void validate_dts_controls(const DtsOptions &dts) {
 void reject_dts_options(const DtsOptions &options) {
     validate_dts_controls(options);
     if (!options.ranges_file.empty()) throw po::error("--ranges requires a DTS track");
+    if (!options.branch_path.empty()) throw po::error("--branch-path requires a .dtshd file");
     if (options.adapt_bed) throw po::error("--adapt-bed requires a DTS track");
 }
 int run_iamf(const Options &options) {
@@ -1764,7 +1777,9 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
         require_binaural_filters(api, options.binaural_filters);
         if (options.binaural_filters.empty()) options.binaural_filters = "oar-ambient";
     }
-    if (!options.dts.ranges_file.empty()) {
+    if (!options.dts.branch_path.empty() && !options.dts.hd_file)
+        throw po::error("--branch-path requires a .dtshd file");
+    if (options.dts.exports_slices()) {
         const bool ears = options.target == "binaural";
         if (options.dts.hd && !dts_hd_seek_supported(api, ears, *options.dts.hd))
             throw std::runtime_error("DTS-HD ranges require a seekable reader and cloneable scene rendering");

@@ -284,13 +284,14 @@ const char *scale_name(uint32_t mode) {
 }
 } // namespace
 
+int64_t hd_file_boundary(const ooa::dts::HdFilePresentation &file, uint64_t sample, unsigned rate) {
+    return ooa::time::rescale(static_cast<int64_t>(sample), rate, file.rate, ooa::time::Round::up);
+}
+
 Window hd_file_window(const ooa::dts::HdFilePresentation &file, unsigned rate) {
     // Keep sample instants in [delay, delay + original length), including
     // when the compatible Core runs at a fraction of the presentation rate.
-    const auto boundary = [&](uint64_t sample) {
-        return ooa::time::rescale(static_cast<int64_t>(sample), rate, file.rate, ooa::time::Round::up);
-    };
-    return {boundary(file.delay), boundary(file.delay + file.samples)};
+    return {hd_file_boundary(file, file.delay, rate), hd_file_boundary(file, file.delay + file.samples, rate)};
 }
 
 void check_hd_file_frame(const ooa::dts::HdFilePresentation &file, const ooa_frame_info &frame, unsigned aus) {
@@ -348,6 +349,7 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
                                             {"drc", dts_drc_names.at(p.drc)}};
     }
     if (!options.ranges_file.empty()) row["export_extent"] = "ranges";
+    if (!options.branch_path.empty()) row["export_extent"] = "branch_path";
     if (!options.object_ids.empty()) row["dts_object_ids"] = json::value_from(options.object_ids);
     if (!options.adjustments.empty()) {
         json::array adjustments;

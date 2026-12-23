@@ -92,6 +92,23 @@ ooa markers collection.dtshd --presentation-name Commentary
 
 [标记测试](../../tests/dts_hd_markers.py)用自写 48 kHz Core 和 96 kHz MA 双节目 ExSS 对照节目目录、前后裁剪、同名查询及重复分支点，另验空表、截断表、目录与首个 AU 冲突、资源上限和封装输出一致性。
 
+### 分支播放
+
+附录 E 只给出分支点的帧号，不规定哪些分支点相连，也不规定播放顺序。OOA 由宿主给出路径：`--branch-path` 文件的每行是一段 `FROM TO`，取 `ooa markers` 中的 `entry` 序号，或 `start`、`end` 表示所选节目的首尾。`#` 之后为注释，空行忽略。
+
+```sh
+# 两条路径共用开头，分开后在表项 2 汇合
+printf 'start 0\n0 1\n2 end\n' > path-a.txt
+printf 'start 0\n1 2\n2 end\n' > path-b.txt
+ooa render collection.dtshd --dts-native-core --target 5.1 --branch-path path-a.txt -o a.wav
+```
+
+- 各段按行依次导出，输出等于对整段渲染结果按段截取后的显式拼接。分支点按所选输出时钟换算：`frame × Samples_Per_Frame_At_Max_Fs` 按半开区间规则向上取整，再减去裁剪起点（编码延迟，或 `--dts-start-at-xll` 的起播点）。落在前导或末尾裁剪中的分支点分别按节目首尾处理。
+- 每段从不晚于其起点的检查点解码并预卷，JSONL 中每段一行 `range`。`segment`、`from`、`to`、`from_frame`、`to_frame` 记录该段，`jump` 表示起点不同于上一段终点。`source_sample` 是该段第一个样本在解码时钟上的位置，`preroll_frames` 从 `checkpoint_frame` 计到这里。末行 `end` 的 `branch_jumps` 是跳转次数。`--interval` 和 `--max-checkpoints` 与 `--ranges` 相同。
+- 空段、倒序段、不存在的表项、格式错误和空路径都会报错并标出行号。没有 `BRANCHPT` 的文件只能使用 `start` 和 `end`。`--branch-path` 与 `--ranges` 互斥，仅用于 `.dtshd` 文件。
+
+每段都从检查点重建解码历史，所以跳转后的第一帧与整段解码在同一位置的样本相同。附录 E 没有规定跨分支点的解码器历史与淡变，实际播放器若沿用上一段的历史，跳转后的前几帧可能不同。[分支测试](../../tests/dts_hd_branch.py)用两条共用开头、分开后汇合的路径，在 48 kHz Core 和 96 kHz MA（含 48 kHz 兼容 Core）上逐声道对照显式拼接，并核对仅有起点检查点时的预卷长度和每次跳转后的首帧。
+
 [文件测试](../../tests/dts_hd_file.py)覆盖变长帧、后置节目头、部分 AU 裁剪、跨包 XLL、异频评论轨、Express 和对象场景。[节目选择](../../tests/dts_hd_programmes.py)与[时钟边界](../../tests/dts_hd_programme_edges.py)另验资产换序、共用音源的独立裁剪、混音和兼容 Core。外部样本与声道对照见[直接读取验证](dts-independent.md#dtshd-文件直接读取)。
 
 ## ExSS 0 节目选择

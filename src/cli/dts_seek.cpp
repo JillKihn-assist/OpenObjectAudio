@@ -63,6 +63,101 @@ ooa::DtsUhdSeekIndex build_uhd(const ooa_api_v1 &api, std::ifstream &file, const
     return std::move(*index);
 }
 
+// A BRANCHPT table entry (its position in Table E.20), or the start or end
+// of the selected presentation.
+struct BranchEnd {
+    std::optional<unsigned> entry;
+    bool end{};
+};
+
+struct BranchSegment {
+    BranchEnd from, to;
+    uint64_t line{};
+};
+
+std::string branch_line(uint64_t line) { return "--branch-path line " + std::to_string(line); }
+
+BranchEnd branch_end(std::string_view token, uint64_t line) {
+    if (token == "start") return {};
+    if (token == "end") return {{}, true};
+    unsigned entry{};
+    const auto stop = token.data() + token.size();
+    const auto parsed = std::from_chars(token.data(), stop, entry);
+    if (parsed.ec != std::errc{} || parsed.ptr != stop)
+        throw std::invalid_argument(branch_line(line) + ": expected start, end or a BRANCHPT entry");
+    return {entry};
+}
+
+// Each line is FROM TO; text after # is a comment.
+std::vector<BranchSegment> read_branch_path(std::istream &in) {
+    std::vector<BranchSegment> path;
+    uint64_t number = 0;
+    for (std::string line; std::getline(in, line);) {
+        ++number;
+        if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+        std::istringstream row(line);
+        std::string from, to, extra;
+        if (!(row >> from)) continue;
+        if (!(row >> to) || row >> extra) throw std::invalid_argument(branch_line(number) + ": expected FROM TO");
+        path.push_back({branch_end(from, number), branch_end(to, number), number});
+    }
+    if (in.bad() || path.empty()) throw std::invalid_argument("empty or unreadable branch path");
+    return path;
+}
+
+// A branch path becomes ordered ranges on the edited timeline. Branch points
+// use hd_file_marker's clock: frame x Samples_Per_Frame_At_Max_Fs, which the
+// window then shifts by the encoder delay (and any XLL start). Points in the
+// leading or trailing trim clamp to the presentation's first or last sample.
+struct BranchPlan {
+    std::stringstream schedule;
+    std::vector<json::object> rows;
+    uint64_t jumps{};
+};
+
+BranchPlan plan_branches(std::ifstream &source, std::istream &in, const DtsOptions &options, unsigned rate,
+                         int64_t origin, uint64_t length) {
+    if (!options.hd_file) throw std::logic_error("branch paths require a .dtshd file");
+    // The file directory does not retain the branch index. Decoding has left
+    // the source at its end, and the reader starts at the file header.
+    std::vector<ooa::dts::HdBranchPoint> points;
+    source.seekg(0);
+    if (!ooa::dts::read_hd_file(source, &points)) throw std::runtime_error("DTS-HD file changed while reading");
+    const auto &timing = options.file_presentation();
+    BranchPlan plan;
+    std::optional<uint64_t> previous;
+    for (const auto &segment : read_branch_path(in)) {
+        const auto locate = [&](const BranchEnd &end, json::object &row, const char *name) -> uint64_t {
+            const std::string frame = std::string(name) + "_frame";
+            if (!end.entry) {
+                row[name] = end.end ? "end" : "start";
+                row[frame] = nullptr;
+                return end.end ? length : 0;
+            }
+            if (*end.entry >= points.size())
+                throw std::out_of_range(branch_line(segment.line) + ": no BRANCHPT entry " +
+                                        std::to_string(*end.entry));
+            const auto &point = points[*end.entry];
+            row[name] = *end.entry;
+            row[frame] = point.frame;
+            const auto at = hd_file_boundary(timing, uint64_t{point.frame} * timing.samples_per_unit, rate) - origin;
+            return static_cast<uint64_t>(std::clamp<int64_t>(at, 0, static_cast<int64_t>(length)));
+        };
+        json::object row{{"segment", plan.rows.size()}};
+        const auto begin = locate(segment.from, row, "from");
+        const auto end = locate(segment.to, row, "to");
+        if (end <= begin) throw std::out_of_range(branch_line(segment.line) + ": branch segment is empty or reversed");
+        // A jump leaves the previous segment's end for another position.
+        const bool jump = previous && *previous != begin;
+        row["jump"] = jump;
+        plan.jumps += jump;
+        previous = end;
+        plan.schedule << begin << ' ' << end - begin << '\n';
+        plan.rows.push_back(std::move(row));
+    }
+    return plan;
+}
+
 // The index follows continuous decoder time. Ranges, including repeated
 // requests, address the concatenated edits in the sequential WAVE export.
 struct Edit {
@@ -71,16 +166,18 @@ struct Edit {
 };
 
 template<class Index>
-void export_ranges(const Index &index, std::ifstream &source, std::ifstream &schedule, PacketSeekSource *packets,
+void export_ranges(const Index &index, std::ifstream &source, std::istream &ranges, PacketSeekSource *packets,
                    std::vector<Window> &windows, const DtsTrack *track, const DtsHdInput *hd,
                    const DtsOptions &options, const std::string &target, const std::string &filters,
                    const std::filesystem::path &wave, std::ostream &report,
                    std::optional<unsigned> mix_lookahead = {}, const ooa::mp4::PcmTimeline *movie = nullptr) {
     source.clear();
+    int64_t origin = 0; // First edited sample on the presentation's output clock.
     if (options.hd_file) {
         auto cut = hd_file_window(options.file_presentation(), index.sample_rate());
         const auto start = options.xll_start.samples;
-        windows.push_back({std::max(cut.begin, start) - start, cut.end - start});
+        origin = std::max(cut.begin, start);
+        windows.push_back({origin - start, cut.end - start});
     } else if (!track && !hd) windows.push_back({0, static_cast<int64_t>(index.frames())});
     std::vector<Edit> edits;
     uint64_t length = 0;
@@ -97,6 +194,10 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
     } else {
         for (const auto &window : windows) media(length, window);
     }
+    std::optional<BranchPlan> branch;
+    if (!options.branch_path.empty())
+        branch.emplace(plan_branches(source, ranges, options, index.sample_rate(), origin, length));
+    std::istream &schedule = branch ? branch->schedule : ranges;
 
     std::vector<uint32_t> roles;
     json::array speakers;
@@ -167,14 +268,22 @@ void export_ranges(const Index &index, std::ifstream &source, std::ifstream &sch
                          {"preroll_frames", total.preroll_frames},
                          {"bytes_read", total.bytes_read}};
         if (movie) result["silence_samples"] = silence;
+        if (branch) {
+            // The segment's first source sample on the index clock;
+            // preroll_frames counts from checkpoint_frame up to it.
+            result["source_sample"] = *first;
+            for (auto &field : branch->rows.at(requests - 1)) result[field.key()] = field.value();
+        }
         if constexpr (requires { total.decoder_preroll_frames; })
             result["decoder_preroll_frames"] = total.decoder_preroll_frames;
         emit(report, std::move(result));
     }
     if (schedule.bad() || !requests) throw std::invalid_argument("empty or unreadable range file");
     output.close();
-    emit(report, {{"type", "end"}, {"ranges", requests}, {"checkpoints", index.checkpoints()},
-                  {"exported_samples", output.samples()}});
+    json::object end{{"type", "end"}, {"ranges", requests}, {"checkpoints", index.checkpoints()},
+                     {"exported_samples", output.samples()}};
+    if (branch) end["branch_jumps"] = branch->jumps;
+    emit(report, std::move(end));
 }
 } // namespace
 
@@ -182,9 +291,9 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
                        const DtsTrack *track, uint32_t movie_clock, const DtsOptions &options,
                        const std::string &target, const std::string &filters,
                        const std::filesystem::path &wave, std::ostream &report) {
-    std::ifstream schedule(options.ranges_file);
+    std::ifstream schedule(options.branch_path.empty() ? options.ranges_file : options.branch_path);
     std::ifstream source(input, std::ios::binary);
-    if (!source || !schedule) throw std::runtime_error("cannot open DTS input or range file");
+    if (!source || !schedule) throw std::runtime_error("cannot open DTS input, range file or branch path");
     auto config = sized<ooa_render_config>();
     config.profile = OOA_SCENE_PROFILE;
     config.layout = targets.at(target).first;
