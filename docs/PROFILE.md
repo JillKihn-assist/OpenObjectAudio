@@ -98,7 +98,7 @@
 | 状态转换 | 配置确认、EOF 与重复 `finish`、reset；两次 JOC 序列重启（三个配置，后两个以新 epoch 确认）；seek（0–4 单元预滚动）与目标切换（0–4 个保留帧，配置边界后只用新配置的帧）逐样本对照连续播放，差异与斜坡规则的预测相符；200 次 seek 与 reset 循环逐样本相同；沿用属性在 reset 后缺少前驱、重新编码后恢复（OAMD 解析测试） | 满足（自写与 DEE 素材） | 斜坡规则只在 DEE 一种编码链的素材上测量；其他编码器的更新间隔与斜坡长度，以及跨 seek 点沿用属性的素材（恢复点更远）需要相应素材 |
 | 所有权 | 帧引用计数、reset 与会话销毁后仍可读的帧（持续流测试）；ASan/UBSan | 满足 | — |
 | 旧宿主 | [构建树](../cmake/OOAHost.cmake)与[安装目录](../tests/installed/CMakeLists.txt)都运行以 ABI 1.1 至 1.8 头文件编译的 C 宿主。1.5 与 1.6 的双向换库见 [ABI 验收](ABI_ACCEPTANCE.md)。另有 1.0 结构前缀测试。ABI 1.4 发布时的全部 C 宿主（含 ADM、IAMF 宿主与示例）冻结保存，每次安装以所建配置的能力运行。Linux 上另把它们链接到从发布提交构建的 ABI 1.4 库，再换成当前库运行已编译的二进制，见 [ABI 1.4 宿主](../tests/abi/1.4/clients/README.md)与[验证记录](VALIDATION.md#abi-14-宿主与最小依赖组合)。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) | 满足 | — |
-| 长流内存 | ABI 1.4 联合 CI 的 Linux、macOS、Windows Release 任务各完成 8,192 AU × 4 周期、两次 reset 与 30 个进程内存检查点，运行内场景与 PCM 摘要一致。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。[1.89 长测](VALIDATION.md#六种布局的连续播放与重置)在 macOS arm64 对照完整 AU、分块字节流和六种布局。[1.92 长测](VALIDATION.md#十种布局的播放与取消)扩展至十种布局、半帧取消与配置接受后排空前重置 | 部分 | 更多输入和状态序列下的资源上限 |
+| 长流内存 | ABI 1.4 联合 CI 的 Linux、macOS、Windows Release 任务各完成 8,192 AU × 4 周期、两次 reset 与 30 个进程内存检查点，运行内场景与 PCM 摘要一致。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。[1.89 长测](VALIDATION.md#六种布局的连续播放与重置)在 macOS arm64 对照完整 AU、分块字节流和六种布局。[1.92 长测](VALIDATION.md#十种布局的播放与取消)扩展至十种布局、半帧取消与配置接受后排空前重置。[随机操作长测](../tests/STREAM_LIFETIME.md#反复预卷取消切换与重置)在 Linux x64 以两个种子各跑 8,192 段（约 17.8 万个 AU），混合 0–4 AU 预卷、JOC 重启、取消、布局切换和排空，逐块计数堆用量：空闲点 254 次无增长，堆峰值比空闲点高约 1.2 MB | 部分 | 自写双床以外的输入；macOS、Windows 的随机操作长测待 CI 记录 |
 | 独立数值对照 | 五份真实素材的跨平台输出一致；DEE 床的声道身份由编码器输入次序独立给出 | 部分 | 与商业参考渲染（如 Dolby Reference Player）在同一信号上的逐声道对照及误差预算 |
 | 错误诊断 | C 接口验证合成输入的状态、阶段和故障位置，见[排除项与诊断](#排除项与诊断)。访问单元、EMDF、OAMD 与 JOC 四个解析入口在 Linux x64 上以 libFuzzer 与 ASan/UBSan 各运行 300 秒，无失败。各平台 CTest 重放种子与保存的回归输入，见[解析 fuzz](VALIDATION.md#解析-fuzz) | 满足 | fuzz 为手动触发的限时运行。组合错误的诊断顺序仍需更多编码链的语料 |
 | 可复现安装包 | `tools/build_sdk.py` 从固定材料在 Linux、macOS 与 Windows 的完整 SDK 工作流中构建、测试并验证迁移后的安装消费，重跑时复用全部依赖；`package` 把发布的 SDK 打成带源码提交、ABI、依赖许可与逐文件摘要的归档，两次打包字节相同，`verify-package` 在新目录中消费通过。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) 与[SDK 候选包](VALIDATION.md#sdk-候选包) | 满足 | 包未发布；第三方组件与 ETSI 表的再分发条款尚未核对；Release 工作流要求[构建路径检查](SDK_BUILD.md#构建路径)通过 |
@@ -135,6 +135,6 @@ C 接口按[版本规则](API_DESIGN.md#1-分发和版本)演进。minor 版本�
 - **LFE2 与多 LFE 的绑定**：需要真实的第二路 LFE 编码素材、各路可辨识的信号与独立逐声道参考，以确认信号来源及 OAMD 床槽位。现有合成输入验证了基础布局和对象槽位两处拒绝路径，来源映射仍待验证。
 - **受控 ISF 的商业参考**：`ooa_isf_reference_v1` 以固定 5.1.4 参考矩阵近似 ISF 的角向控制。纳入稳定范围需要同一 ISF 信号在受控 trim、warp、balance 下的商业参考多声道输出，用来确定连续编码系数与控制施加位置并给出误差预算。
 - **更多编码工具组合**：许可明确、非 DEE 编码链产生的 JOC 素材，覆盖不同对象数与 JOC 配置。
-- **长流资源边界**。持续流和反复取消已在固定采样点检查活跃分配，见[资源验证](../tests/STREAM_LIFETIME.md)。macOS arm64 已记录[进程驻留集峰值](VALIDATION.md#持续播放与取消的进程峰值)。更多编码组合、频繁切换与采样间的活跃分配峰值仍需测量。
+- **长流资源边界**。持续流和反复取消已在固定采样点检查活跃分配，见[资源验证](../tests/STREAM_LIFETIME.md)。macOS arm64 已记录[进程驻留集峰值](VALIDATION.md#持续播放与取消的进程峰值)。频繁切换与采样间的堆峰值已在 Linux 上以自写素材测量，见[随机操作长测](../tests/STREAM_LIFETIME.md#反复预卷取消切换与重置)。其他编码组合的素材仍需测量。
 - **稳定 C ABI**：正式冻结的 ABI 版本，以及包的发布、第三方组件与 ETSI 表的再分发条款核对。
 - **实时资格**（不属于稳定发布门槛）：OAMD 原生渲染器已拆分为工作线程准备与回调执行，执行零分配并与 `process` 逐位相同；声明 `OOA_CAP_REALTIME` 前需要在目标机器上以 Release 构建测量最坏耗时、分位数据与超时次数，见[准备与执行测试](../tests/REALTIME.md)。

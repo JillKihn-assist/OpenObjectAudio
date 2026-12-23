@@ -99,6 +99,7 @@ jobs:
         timeout-minutes: 20
         run: |
           "$RUNNER_TEMP/build/full-release/ooa_stream_lifetime_tests" tests/c_api_room.ec3 8192
+          "$RUNNER_TEMP/build/full-release/ooa_joc_soak_tests" tests/c_api_room.ec3 8192
           "$RUNNER_TEMP/build/full-release/ooa_adm_lifetime_tests" 8192
           "$RUNNER_TEMP/build/full-release/ooa_iamf_lifetime_tests" 8192
 
