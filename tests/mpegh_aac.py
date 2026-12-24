@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from author_mpegh_fdp import Writer  # noqa: E402
+from author_mpegh_fdp import Writer, object_metadata  # noqa: E402
 from extract_mpegh_aac import Tables, extract, integers  # noqa: E402
 from fixtures import mpegh_fdp_vectors as vectors  # noqa: E402
 from fixtures.mpegh_fd import align  # noqa: E402
@@ -35,12 +35,20 @@ def check(tables):
     # The spectra already carry the closed-loop quantizer's results.
     # Rebuilding the payloads needs neither the optional predictor ROM nor NumPy.
     total = 0
-    for name in ("VOICED", "SWITCHES", "NARROW", "TRANSITIONS", "ORDER", "LIMITS", "ROUNDING"):
+    pairs = ("VOICED", "SWITCHES", "NARROW", "TRANSITIONS", "ORDER", "LIMITS", "ROUNDING")
+    mono = ("MONO_LOW", "MONO_LOW_MIRROR", "MONO_HIGH", "MONO_SWITCH")
+    objects = {"OBJECTS": False, "OBJECTS_BED": True}
+    for name in (*pairs, *mono, *objects):
         writer = Writer(tables)
+        bed = objects.get(name)
+        metadata = object_metadata(bed) if bed is not None else None
         for index, (payload, frame) in enumerate(getattr(vectors, name)):
-            # Only SWITCHES continues arithmetic history from AU 1.
-            reset = name != "SWITCHES" or index < 2
-            encoded = align(writer.frame(frame, reset=(reset, reset)))
+            if name in pairs:
+                # Only SWITCHES continues arithmetic history from AU 1.
+                reset = name != "SWITCHES" or index < 2
+                encoded = align(writer.frame(frame, reset=(reset, reset)))
+            else:
+                encoded = align(writer.elements(frame, metadata[index] if metadata else None, bed=bed))
             if encoded != bytes.fromhex(payload):
                 raise ValueError(f"{name} AU {index}: spectral payload differs")
             total += 1

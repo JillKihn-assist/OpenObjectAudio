@@ -119,14 +119,18 @@ class Frame:
 
 
 class Decoder:
-    """Reference reconstruction of a sequence of FDP-coded channel pairs."""
+    """Reference reconstruction of a sequence of FDP-coded signals.
 
-    def __init__(self, s1, s2):
-        self.s1, self.s2 = s1, s2
+    Two signals form a channel pair. Any other count is a set of separate
+    single-channel elements, such as a mono bed followed by object signals.
+    """
+
+    def __init__(self, s1, s2, signals=2):
+        self.s1, self.s2, self.signals = s1, s2, signals
         self.reset()
 
     def reset(self):
-        self.history = [History(), History()]
+        self.history = [History() for _ in range(self.signals)]
 
     def spectra(self, frame):
         result, estimates = [], []
@@ -147,14 +151,17 @@ class Decoder:
                 self.history[ch] = advance(prior, lines, channel.top, estimate)
             for i, value in enumerate(estimate):
                 bins[i] += 512 * value
-            if frame.tns[ch] is not None:
+            code = frame.tns[ch] if ch < len(frame.tns) else None
+            if code is not None:
                 # One all-pole stage from band 1 (line 4) to max_sfb, after FDP.
-                r, state = reflection(frame.tns[ch]), 0.
+                r, state = reflection(code), 0.
                 for i in range(TNS_START, channel.top):
                     bins[i] -= r * state
                     state = bins[i]
             result.append(bins)
             estimates.append(estimate)
+        if len(result) != 2:
+            return tuple(result), estimates
         left, right = result
         if frame.stereo and frame.stereo[0] == 'ms':
             left, right = [m + s for m, s in zip(left, right)], [m - s for m, s in zip(left, right)]
@@ -166,6 +173,6 @@ class Decoder:
 
 
 def reference(frames, s1, s2, decoder=None):
-    decoder = decoder or Decoder(s1, s2)
+    decoder = decoder or Decoder(s1, s2, len(frames[0].channels))
     blocks = [(frame.shape, False, decoder.spectra(frame)[0]) for frame in frames]
     return synthesize(blocks)

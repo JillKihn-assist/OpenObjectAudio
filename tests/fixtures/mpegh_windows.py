@@ -92,10 +92,11 @@ def slope(length, kbd):
 
 
 def synthesize(blocks):
-    """Add every windowed cosine directly to a single L/R sample timeline."""
+    """Add every windowed cosine directly to a single sample timeline, L/R by default."""
     short = N // 8
     pad = (N - short) // 2
-    pcm = [[0., 0.] for _ in range((len(blocks) + 1) * N)]
+    width = len(blocks[0][2]) if blocks else 2
+    pcm = [[0.] * width for _ in range((len(blocks) + 1) * N)]
     for i, (shape, kbd, pair) in enumerate(blocks):
         prior = blocks[i - 1][1] if i else kbd
         if shape == 'short':
