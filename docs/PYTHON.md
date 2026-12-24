@@ -77,6 +77,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | 1.91 | `ac4_oamd_anchors`、`mpegh_fd_hoa_spatial_prediction` |
 | 1.99 | `dts_uhd_sync` |
 | 1.102 | `ac4_direct_lfe` |
+| 1.103 | `ac4_direct_substreams` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -120,7 +121,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `seven_channels=True` | 1.63 | `ac4_asf_seven_channels` | 上述布局及 7.0、7.1 |
 | `grouped_channels=True` | 1.88 | `ac4_grouped_channels` | [Part 2 单组声道](formats/ac4.md#part-2-声道组)，可与以上声道宽度、`hfr=True`、呈现选择器合用 |
 | 沿用声道组或对象选项 | 1.89 | `ac4_embedded` | 接收码流版本 1 的[内嵌呈现](formats/ac4.md#内嵌呈现)，声道输入仍需 `grouped_channels=True` |
-| `direct_objects=True` | 1.64 | `ac4_direct_objects` | 同组[直接动态对象](formats/ac4.md#多子流直接对象)，每条子流 1、2、3 或 5 路 |
+| `direct_objects=True` | 1.64 | `ac4_direct_objects` | 同组[直接动态对象](formats/ac4.md#多子流直接对象)，每条子流 1、2、3 或 5 路。1.103 起 `ac4_direct_substreams` 表示一组可含多条子流 |
 | `direct_objects=True, direct_lfe=True` | 1.102 | `ac4_direct_lfe` | 首条子流的[独立 LFE](formats/ac4.md#直接对象的独立-lfe)，可叠加 `bind_oamd=True`、`direct_qmf=True` |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
@@ -131,6 +132,8 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 | `ajoc="wet"` | 1.66 | `ac4_ajoc_wet` | 静态 5.0 或 5.1 下混的干声与去相关湿声重构、独立 LFE 及内嵌 OAMD 更新 |
 | `ajoc="adaptive"` | 1.72 | `ac4_ajoc_adaptive` | 1–16 路全频自适应下混、可选独立 LFE、干湿声重构与内嵌 OAMD |
 | `ajoc="adaptive_core"` | 1.73 | `ac4_ajoc_adaptive_core` | 下混对象与第一段 OAMD。全频输入超过三路时需设 `qin_order=True` |
+
+`library.ac4_direct_object_substreams()` 按 `ac4_direct_objects` 与 `ac4_direct_substreams` 返回 `"unavailable"`、`"single"` 或 `"multiple"`，同值见 `capability_report()["ac4_direct_object_substreams"]` 与 `ooa capabilities`。ABI 1.103 之前的库一律报告 `"single"`，其中一部分实际也能解码多子流组，但宿主不应依赖。该结果不涉及 LFE，独立 LFE 仍需 `ac4_direct_lfe` 与 `direct_lfe=True`。
 
 单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与两个声道选项互斥，`bind_oamd=True` 和 `direct_qmf=True` 都要求同时启用 `direct_objects=True`。选择任一 A-JOC 模式时，声道和直接对象选项均须为 `False`。`qin_order=True` 只适用于自适应 Core。选项冲突或 `ajoc` 字符串取值无效会抛出 `ValueError`，类型错误会抛出 `TypeError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
 

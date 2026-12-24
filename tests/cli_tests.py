@@ -318,6 +318,10 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["psr_5_1"], caps["abi_minor"] >= 54 and caps["features"]["scene_render"])
         self.assertIs(caps["psr_auto"], caps["abi_minor"] >= 55 and caps["features"]["scene_render"])
         self.assertIs(caps["psr_extent"], caps["abi_minor"] >= 56 and caps["features"]["scene_render"])
+        direct = caps["features"]["ac4_direct_objects"]
+        self.assertIs(caps["features"]["ac4_direct_substreams"], caps["abi_minor"] >= 103 and direct)
+        self.assertEqual(caps["ac4_direct_object_substreams"],
+                         "multiple" if caps["features"]["ac4_direct_substreams"] else "single" if direct else "unavailable")
         seek = caps["abi_minor"] >= 10 and args.dts_uhd
         self.assertIs(caps["dts_uhd_seek"], seek and caps["features"]["scene_render"])
         self.assertIs(caps["dts_uhd_binaural_seek"], seek and caps["features"]["scene_binaural"])

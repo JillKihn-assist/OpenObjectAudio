@@ -1038,8 +1038,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "mpegh_fd_hoa_vectors", "ac4_grouped_channels", "ac4_embedded",
                                   "mpegh_fd_hoa_huffman", "ac4_oamd_width", "mpegh_fd_hoa_codebook",
                                   "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction", "dts_uhd_sync",
-                                  "ac4_direct_lfe"};
-    static_assert(std::size(names) == OOA_CAP_AC4_DIRECT_LFE + 1);
+                                  "ac4_direct_lfe", "ac4_direct_substreams"};
+    static_assert(std::size(names) == OOA_CAP_AC4_DIRECT_SUBSTREAMS + 1);
     object features;
     json::array unrecognized;
     value native_profile, truehd_profile;
@@ -1080,6 +1080,10 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"psr_5_1", api.abi_minor >= psr_5_1.abi_minor && scene},
                      {"psr_auto", api.abi_minor >= psr_auto.abi_minor && scene},
                      {"psr_extent", api.abi_minor >= 56 && scene},
+                     {"ac4_direct_object_substreams",
+                      !features.at("ac4_direct_objects").as_bool()    ? "unavailable"
+                      : features.at("ac4_direct_substreams").as_bool() ? "multiple"
+                                                                       : "single"},
                      {"hoa_nfc", api.abi_minor >= 54 && scene},
                      {"hoa_nfc_binaural", api.abi_minor >= 54 && scene_binaural},
                      {"adm_allocentric", api.abi_minor >= adm_allocentric.abi_minor && scene},

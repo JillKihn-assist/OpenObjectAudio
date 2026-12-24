@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from ac4_mp4 import bits
 from ac4_objects_cli import audio_data
@@ -370,6 +371,46 @@ class DirectSubstreamsHost(unittest.TestCase):
         self.assertEqual([b.pcm for b in recovered], [b.pcm for b in blocks[3:]])
         self.assertEqual([b.object_updates for b in recovered], [b.object_updates for b in blocks[3:]])
         self.assertEqual({b.epoch for b in recovered}, {5})
+
+    def test_capability_tiers(self):
+        # ABI 1.103 reports whether one group may use several substreams.
+        self.assertEqual(library.feature_support('ac4_direct_substreams'), library.abi >= (1, 103))
+        self.assertEqual(library.ac4_direct_object_substreams(), 'multiple')
+        self.assertEqual(library.capability_report()['ac4_direct_object_substreams'], 'multiple')
+        # Model older libraries of the same build: 1.102 knows the LFE
+        # option but not the substream answer, 1.101 neither.
+        for abi, tier, lfe in (((1, 102), 'single', True), ((1, 101), 'single', False),
+                               ((1, 63), 'unavailable', False)):
+            with self.subTest(abi=abi), patch.object(library, 'abi', abi):
+                self.assertEqual(library.ac4_direct_object_substreams(), tier)
+                self.assertIs(bool(library.feature_support('ac4_direct_lfe')), lfe)
+                if not lfe:
+                    with self.assertRaises(ooa.CapabilityError) as missing:
+                        library.ac4_reader(direct_objects=True, direct_lfe=True)
+                    self.assertEqual(missing.exception.feature, 'ac4_direct_lfe')
+
+    def test_lfe_only_with_opt_in(self):
+        # The substream answer never enables an LFE: without direct_lfe an
+        # LFE in either substream is refused, with it only the first one
+        # is accepted and leads the signals.
+        import ac4_direct_lfe as lfe
+        first = lfe.lane_frame(0, [(lfe.audio(1, 'z', 'a'), 1), (mono('b'), 1)])
+        second = lfe.lane_frame(0, [(mono('a'), 1), (lfe.audio(1, 'z', 'b'), 1)], lfe_lanes=(1,))
+        plain = group_frame(0, [(mono('a'), 1, True), (mono('b'), 1, True)])
+        for options, packet in ((dict(), first), (dict(), second), (dict(direct_lfe=True), second)):
+            with self.subTest(options=options, lane=packet is second):
+                with self.assertRaises(ooa.Error) as failed:
+                    self.decode([packet], **options)
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+                self.assertEqual(failed.exception.diagnostic['stage'], 'base')
+        [block] = self.decode([first], direct_lfe=True)
+        [objects] = self.decode([plain])
+        self.assertTrue(block.lfe_first)
+        self.assertEqual((block.channels, objects.channels), (3, 2))
+        self.assertEqual(block.pcm[1::3], objects.pcm[0::2])
+        self.assertEqual(block.pcm[2::3], objects.pcm[1::2])
+        self.assertGreater(max(map(abs, block.pcm[0::3])), 1e-3)
+        self.assertEqual(self.decode([plain], direct_lfe=True), [objects])
 
     def test_program_switch(self):
         units = [two_programs(i, [w[i] for w in WORDS], independent=i in (0, 3)) for i in range(6)]

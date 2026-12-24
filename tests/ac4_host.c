@@ -2049,6 +2049,205 @@ static void direct_lfe(ooa_ac4_config config, unsigned asf) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 103
+_Static_assert(OOA_CAP_AC4_DIRECT_SUBSTREAMS == 66, "ABI 1.103 direct object substream identifier");
+
+/* What a host can rely on for one direct object group, from the
+   capability queries alone. Libraries before ABI 1.103 report "single"
+   even if they happen to decode several substreams. */
+enum { SUBSTREAMS_UNAVAILABLE, SUBSTREAMS_SINGLE, SUBSTREAMS_MULTIPLE };
+static int capability(uint32_t feature) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = feature};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const ooa_status status = api.query_capability(&q, &info);
+    CHECK(status == OOA_OK || status == OOA_UNSUPPORTED);
+    return status == OOA_OK && info.supported;
+}
+static unsigned direct_substream_support(void) {
+    if (!capability(OOA_CAP_AC4_DIRECT_OBJECTS)) return SUBSTREAMS_UNAVAILABLE;
+    return api.abi_minor >= 103 && capability(OOA_CAP_AC4_DIRECT_SUBSTREAMS) ? SUBSTREAMS_MULTIPLE
+                                                                               : SUBSTREAMS_SINGLE;
+}
+static int direct_lfe_support(void) { return api.abi_minor >= 102 && capability(OOA_CAP_AC4_DIRECT_LFE); }
+
+/* ac4_direct_substreams.group_frame(0, ...) with mono('a') (X[1]=8) and
+   mono('b') (X[2]=-4) as two substreams of one group, objects at grid
+   (0, 31) and (31, 4); each lane alone with the same position; and
+   ac4_direct_lfe.lane_frame(0, ...) with an LFE (X[0]=32, -6 dB) coded
+   in the first or in the second substream. */
+static const uint8_t two_lanes[48] = {
+    0xac, 0x40, 0x00, 0x2c, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x41, 0xa3, 0x18, 0x63, 0x80, 0x00,
+    0x18, 0x08, 0x01, 0x00, 0x20, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x20, 0x3e, 0x0c, 0xbe, 0x20, 0x30,
+    0x00, 0x08, 0x20, 0x88, 0x1c, 0xe0, 0x00, 0x20, 0x00, 0x08, 0x20, 0x88, 0x14, 0xd8, 0x00, 0x20};
+static const uint8_t lane_a[33] = {
+    0xac, 0x40, 0x00, 0x1d, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x56, 0x8c, 0x66, 0x00, 0xc0, 0x28,
+    0x08, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x20, 0x3e, 0x0c, 0x00, 0x08, 0x20, 0x88, 0x1c, 0xe0, 0x00,
+    0x20};
+static const uint8_t lane_b[33] = {
+    0xac, 0x40, 0x00, 0x1d, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x56, 0x8c, 0x66, 0x00, 0xc0, 0x28,
+    0x08, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x2f, 0x88, 0x0c, 0x00, 0x08, 0x20, 0x88, 0x14, 0xd8, 0x00,
+    0x20};
+static const uint8_t lfe_first_lane[53] = {
+    0xac, 0x40, 0x00, 0x31, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x41, 0xa3, 0x98, 0x63, 0x80, 0x00,
+    0x18, 0x09, 0x01, 0x80, 0x20, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x02, 0x84, 0x07, 0xc1, 0x97, 0xc4,
+    0x06, 0x00, 0x10, 0x22, 0x07, 0xbc, 0x08, 0x22, 0x07, 0x38, 0x00, 0x00, 0x20, 0x00, 0x08, 0x20,
+    0x88, 0x14, 0xd8, 0x00, 0x20};
+static const uint8_t lfe_second_lane[53] = {
+    0xac, 0x40, 0x00, 0x31, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x41, 0xa3, 0x18, 0x73, 0x80, 0x00,
+    0x18, 0x09, 0x01, 0x00, 0x30, 0x60, 0x04, 0x00, 0xc8, 0x80, 0x20, 0x3e, 0x0c, 0x0a, 0x17, 0xc4,
+    0x06, 0x00, 0x08, 0x20, 0x88, 0x1c, 0xe0, 0x00, 0x20, 0x00, 0x10, 0x22, 0x07, 0xbc, 0x08, 0x22,
+    0x05, 0x36, 0x00, 0x00, 0x20};
+
+enum { lane_frames = 2048, lane_capacity = 3 * lane_frames };
+typedef struct {
+    ooa_status status;
+    uint32_t channels, channel_mode, frames, update_count;
+    float pcm[lane_capacity];
+    ooa_ac4_object_update updates[4];
+} lane_result;
+
+/* One independent frame, then drain. A refusal must come from the push,
+   at the base stage of AU 0, byte 0, with nothing consumed. */
+static void decode_lanes(ooa_ac4_config config, const uint8_t* data, uint32_t size, lane_result* r) {
+    memset(r, 0, sizeof(*r));
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    uint32_t used = UINT32_MAX;
+    r->status = api.ac4_push(reader, data, size, &used, &b);
+    if (r->status == OOA_UNSUPPORTED) {
+        ooa_diagnostic d = {.struct_size = sizeof(d)};
+        CHECK(!used && api.ac4_diagnostic(reader, &d) == OOA_OK && d.status == OOA_UNSUPPORTED);
+        CHECK(d.stage == OOA_STAGE_BASE && !d.access_unit && !d.source_byte_offset);
+        /* The reader recovers at the next independent frame of a group it accepts. */
+        CHECK(api.ac4_reset(reader, epoch + 1) == OOA_OK);
+        push(reader, lane_a, sizeof(lane_a), &b, OOA_OK, sizeof(lane_a));
+        CHECK(b.channels == 1 && b.channel_mode == OOA_AC4_OBJECT_SIGNALS && b.epoch == epoch + 1);
+        CHECK(api.ac4_finish(reader, &b) == OOA_END);
+        api.ac4_destroy(reader);
+        return;
+    }
+    /* Index 13 needs no lookahead: the block arrives with its AU. */
+    CHECK(r->status == OOA_OK && used == size);
+    CHECK(b.frames == lane_frames && b.channels <= 3 && b.object_update_count <= 4);
+    r->channels = b.channels;
+    r->channel_mode = b.channel_mode;
+    r->frames = b.frames;
+    memcpy(r->pcm, b.pcm, (size_t)b.frames * b.channels * sizeof(float));
+    r->update_count = (uint32_t)b.object_update_count;
+    if (b.object_update_count) memcpy(r->updates, b.object_updates, b.object_update_count * sizeof(*b.object_updates));
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+}
+
+/* Signal k of a equals signal j of b, bit for bit. */
+static int same_signal(const lane_result* a, uint32_t k, const lane_result* b, uint32_t j) {
+    for (uint32_t t = 0; t < lane_frames; ++t)
+        if (memcmp(&a->pcm[t * a->channels + k], &b->pcm[t * b->channels + j], sizeof(float))) return 0;
+    return 1;
+}
+
+static void direct_substreams(ooa_ac4_config config, unsigned asf) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_DIRECT_SUBSTREAMS};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const unsigned support = direct_substream_support();
+    if (api.abi_minor < 103) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        CHECK(support == (asf ? SUBSTREAMS_SINGLE : SUBSTREAMS_UNAVAILABLE));
+    } else {
+        CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == asf);
+        CHECK(support == (asf ? SUBSTREAMS_MULTIPLE : SUBSTREAMS_UNAVAILABLE));
+        /* No option qualifies the answer: it describes OOA_AC4_DIRECT_OBJECTS itself. */
+        const uint32_t flags[] = {OOA_AC4_DIRECT_OBJECTS, OOA_AC4_BIND_OAMD, OOA_AC4_DIRECT_LFE,
+                                  OOA_AC4_DIRECT_QMF, OOA_AC4_HFR};
+        for (unsigned i = 0; i < sizeof(flags) / sizeof(*flags); ++i) {
+            q.required_flags = flags[i];
+            CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        }
+    }
+    /* The substream answer and the LFE answer are independent. */
+    const int lfe = direct_lfe_support();
+    CHECK(lfe == (asf && api.abi_minor >= 102));
+    if (!asf) return;
+
+    static lane_result whole, first, second, other;
+    for (unsigned bind = 0; bind <= 1; ++bind) {
+        config.required_flags = OOA_AC4_DIRECT_OBJECTS | (bind ? OOA_AC4_BIND_OAMD : 0);
+        /* Without OOA_AC4_DIRECT_LFE no library delivers an LFE, in
+           either substream, whatever it reports for substreams. */
+        decode_lanes(config, lfe_first_lane, sizeof(lfe_first_lane), &other);
+        CHECK(other.status == OOA_UNSUPPORTED);
+        decode_lanes(config, lfe_second_lane, sizeof(lfe_second_lane), &other);
+        CHECK(other.status == OOA_UNSUPPORTED);
+
+        decode_lanes(config, two_lanes, sizeof(two_lanes), &whole);
+        if (support == SUBSTREAMS_SINGLE) {
+            /* Libraries before 1.103 either decode the group or refuse it;
+               neither result may contain an LFE. */
+            CHECK(whole.status == OOA_UNSUPPORTED || whole.channel_mode == OOA_AC4_OBJECT_SIGNALS);
+            if (!bind)
+                fprintf(stderr, "ac4_host: ABI 1.%u library %s a two-substream direct object group\n",
+                        api.abi_minor, whole.status == OOA_UNSUPPORTED ? "refuses" : "decodes");
+            if (whole.status == OOA_UNSUPPORTED) continue;
+        }
+        CHECK(whole.status == OOA_OK && whole.channels == 2 && whole.channel_mode == OOA_AC4_OBJECT_SIGNALS);
+        decode_lanes(config, lane_a, sizeof(lane_a), &first);
+        decode_lanes(config, lane_b, sizeof(lane_b), &second);
+        CHECK(first.channels == 1 && second.channels == 1);
+        CHECK(same_signal(&whole, 0, &first, 0) && same_signal(&whole, 1, &second, 0));
+        CHECK(whole.update_count == (bind ? 2u : 0u));
+        if (bind) {
+            /* Updates follow the declaration order of the substreams. */
+            CHECK(first.update_count == 1 && second.update_count == 1);
+            ooa_ac4_object_update u = second.updates[0];
+            u.signal_index = 1;
+            CHECK(!memcmp(&whole.updates[0], &first.updates[0], sizeof(u)) && !memcmp(&whole.updates[1], &u, sizeof(u)));
+            CHECK(whole.updates[0].x == 0 && whole.updates[0].y == 31. / 62);
+            CHECK(whole.updates[1].x == .5 && whole.updates[1].y == 4. / 62);
+        }
+    }
+    if (!lfe) {
+        /* A host that did not find the LFE capability must not set the flag;
+           a library that lacks it refuses the flag at creation. */
+        config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_DIRECT_LFE;
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    for (unsigned bind = 0; bind <= 1; ++bind) {
+        config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_DIRECT_LFE | (bind ? OOA_AC4_BIND_OAMD : 0);
+        /* An LFE outside the first substream has no output mode. */
+        decode_lanes(config, lfe_second_lane, sizeof(lfe_second_lane), &other);
+        CHECK(other.status == OOA_UNSUPPORTED);
+        if (support != SUBSTREAMS_MULTIPLE) continue;
+        /* With the opt-in, the first substream's LFE leads and the
+           full-band objects keep their signals. */
+        decode_lanes(config, lfe_first_lane, sizeof(lfe_first_lane), &other);
+        CHECK(other.status == OOA_OK && other.channels == 3);
+        CHECK(other.channel_mode == OOA_AC4_OBJECT_SIGNALS_LFE_FIRST);
+        config.required_flags &= ~OOA_AC4_DIRECT_LFE;
+        decode_lanes(config, two_lanes, sizeof(two_lanes), &whole);
+        CHECK(same_signal(&other, 1, &whole, 0) && same_signal(&other, 2, &whole, 1));
+        double energy = 0;
+        for (uint32_t t = 0; t < lane_frames; ++t) energy += (double)other.pcm[3 * t] * other.pcm[3 * t];
+        CHECK(energy > 1e-6);
+        /* A group without an LFE is unchanged by the opt-in. */
+        config.required_flags |= OOA_AC4_DIRECT_LFE;
+        decode_lanes(config, two_lanes, sizeof(two_lanes), &first);
+        CHECK(first.channel_mode == OOA_AC4_OBJECT_SIGNALS && first.channels == 2);
+        CHECK(!memcmp(first.pcm, whole.pcm, 2 * lane_frames * sizeof(float)));
+        CHECK(other.update_count == (bind ? 3u : 0u));
+        if (bind) {
+            CHECK(other.updates[0].signal_index == 0 && fabs(other.updates[0].gain - pow(10, -6. / 20)) < 1e-12);
+            CHECK(!other.updates[0].x && !other.updates[0].y && !other.updates[0].z);
+            for (unsigned k = 1; k < 3; ++k) {
+                ooa_ac4_object_update u = whole.updates[k - 1];
+                u.signal_index = k;
+                CHECK(!memcmp(&other.updates[k], &u, sizeof(u)));
+            }
+        }
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -2100,6 +2299,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 102
     direct_lfe(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 103
+    direct_substreams(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;
