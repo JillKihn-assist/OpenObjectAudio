@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional byte comparisons against FFmpeg 9.1. Requires ooa_streams built with DTS decoding.
+"""Compare packed carriers and DTS Core PCM against FFmpeg 9.1. Requires ooa_streams built with DTS decoding.
 
 python3 -B tests/streams_oracle.py build/ooa_streams --ffmpeg /path/to/ffmpeg
 """
 
 import argparse
 import json
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -47,13 +48,40 @@ def exact(label, actual, expected, size):
     print(f'{label}: {size} bytes exact')
 
 
+def compare_core_pcm(ff, data, raw, frames, roles, label):
+    count = len(roles)
+    signal_samples, sub_samples, peak = 0, 0, 0
+    command = ['-f', 'dts', '-i', 'pipe:0', '-f', 'f32le', 'pipe:1']
+    fixed = subprocess.check_output([*ff, '-flags', '+bitexact', *command], input=data)
+    if len(raw) != len(fixed) or len(raw) != count * frames * 4:
+        raise AssertionError(f'{label}: wrong number of samples')
+    # The fixed-point decoder uses a different LFE filter. The
+    # floating-point path uses the D.8 response for this channel.
+    if 'LFE' in roles:
+        floating = subprocess.check_output([*ff, '-cpuflags', '0', *command], input=data)
+        if len(floating) != len(raw):
+            raise AssertionError(f'{label}: wrong LFE length')
+    for i, ((actual,), (ref,)) in enumerate(zip(struct.iter_unpack('<f', raw),
+                                                 struct.iter_unpack('<f', fixed))):
+        role = roles[i % count]
+        if role == 'LFE':
+            value, = struct.unpack_from('<f', floating, 4 * i)
+            error = abs(value - actual) * 2**23
+            if not error <= 2:
+                raise AssertionError(f'{label}: LFE sample {i // count}, {error} Q23 units')
+            peak = max(peak, error)
+            sub_samples += 1
+        elif actual != ref:
+            raise AssertionError(f'{label}: {role} sample {i // count}, {actual} vs {ref}')
+        else:
+            signal_samples += 1
+    return signal_samples, sub_samples, peak
+
+
 def compare(tool, ffmpeg):
-    def reference(fmt, data, pcm=False):
-        # Match the pinned decoder's --disable-asm floating-point path.
-        flags = ['-cpuflags', '0'] if pcm else []
-        output = ['-f', 'f32le'] if pcm else ['-c:a', 'copy', '-f', 'spdif']
-        return subprocess.check_output([*ffmpeg, *flags, '-f', fmt, '-i', 'pipe:0', *output, 'pipe:1'],
-                                       input=data)
+    def reference(fmt, data):
+        return subprocess.check_output([*ffmpeg, '-f', fmt, '-i', 'pipe:0', '-c:a', 'copy',
+                                        '-f', 'spdif', 'pipe:1'], input=data)
 
     # AC-3 and E-AC-3 encoders add 256 samples of delay.
     for rate in (32000, 44100, 48000):
@@ -78,7 +106,8 @@ def compare(tool, ffmpeg):
         roles = ['FC'] if channels == 1 else ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs'][:channels]
         if (info['sample_rate'], info['frames'], info['speakers']) != (rate, 3072, roles):
             raise AssertionError(f'{label} unexpected output format {info}')
-        exact(label + ' PCM', pcm, reference('dts', raw, pcm=True), 3072 * 4 * channels)
+        primary, lfe, peak = compare_core_pcm(ffmpeg, raw, pcm, 3072, roles, label)
+        print(f'{label} PCM: {primary} primary samples exact, {lfe} LFE samples, peak {peak:g} Q23 units')
 
     # FFmpeg can emit these streams without the required inter-burst gap or
     # preamble. Neither is a complete IEC 61937 carrier for this profile.

@@ -85,7 +85,7 @@ DtsPcmResult interleave(unsigned rate, unsigned frames, unsigned padding,
 } // namespace
 
 void CoreDecoder::reset() noexcept {
-    *this = CoreDecoder(output_, subbands_.joint_coding(), selection_.presentation);
+    *this = CoreDecoder(output_, subbands_.joint_coding(), selection_.presentation, presentation_);
 }
 
 DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool preroll) {
@@ -101,8 +101,7 @@ DtsPcmResult CoreDecoder::decode(std::span<const std::uint8_t> bytes, bool prero
 
 DtsPcmResult CoreDecoder::decode_selected(DtsAccessUnitResult& unit, std::span<const std::uint8_t> bytes,
                                           bool preroll) try {
-    if (output_ == Output::xll || output_ == Output::hra ||
-        output_ == Output::objects || output_ == Output::fixed_heights) {
+    if (uses_xll() || output_ == Output::hra) {
         auto result = group_.decode(unit, bytes, 0, preroll, [&](auto& part, auto packet, bool prime) {
             return decode_asset(part, packet, prime, &group_);
         });
@@ -141,7 +140,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     if (frame.termination && unit.has_hd()) throw std::string_view("unsupported_dts_hd_termination");
     if (frame.in_exss && frame.extension_present)
         throw std::string_view("unsupported_dts_nested_core_extension");
-    const bool bed = output_ == Output::xll || output_ == Output::fixed_heights || output_ == Output::objects;
+    const bool bed = uses_xll();
     const auto& asset = unit.asset();
     auto exss = bytes.subspan(unit.exss_offset);
     if (bed) {
@@ -157,7 +156,16 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     if (waiting) {
         if (output_ == Output::fixed_heights && !preroll)
             throw std::string_view("unsupported_dts_fixed_heights_require_xll_preroll");
-        if (xll_rate != frame.sample_rate && !(preroll && output_ == Output::xll && doubled_low_band))
+        // On a stream switch the XLL buffer schedules a Core interval.
+        // Once bound, spatial presentations require their original reference.
+        const bool lost_heights = output_ == Output::auto_heights && unfold_.has_reference();
+        const bool needs_objects = output_ == Output::objects && presentation_ &&
+                                   (unfold_.has_reference() || !preroll);
+        if (lost_heights || needs_objects)
+            return {.error = "DTS:X requires its matching XLL stream or preroll",
+                    .failure = Failure::unsupported_heights};
+        const bool channels = output_ == Output::xll || output_ == Output::auto_heights;
+        if (xll_rate != frame.sample_rate && !(preroll && channels && doubled_low_band))
             throw std::string_view("unsupported_dts_xll_delay_rate_change");
         unfold_ = {};
     }
@@ -315,11 +323,14 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     }
     // Every Core frame advances the filter bank, including AUs whose
     // XLL channels are all independent. A later residual uses that history.
-    auto result = bed_.decode_selected(unit, exss, planes);
-    if ((output_ == Output::objects || output_ == Output::fixed_heights) && result) {
+    DtsPcmResult result;
+    if (output_ == Output::xll) {
+        result = bed_.decode_selected(unit, exss, planes, presentation_);
+    } else {
         HdExtension hd;
-        const auto presentation = output_ == Output::objects ? DtsPresentation::hd_expanded_sources
-                                                              : DtsPresentation::automatic;
+        const auto presentation = output_ == Output::objects
+            ? presentation_.value_or(DtsPresentation::hd_expanded_sources)
+            : DtsPresentation::automatic;
         if (auto error = unfold_.prepare(unit, exss, bed_.layout(), presentation, hd)) {
             // A buffered tail need not lie in this packet. Attribute it
             // to the delivery AU without inventing a physical tail offset.
@@ -329,7 +340,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
         if (output_ == Output::fixed_heights && !hd.fixed.present)
             return {.error = "expected a fixed four-channel DTS height extension",
                     .failure = Failure::unsupported_heights, .error_offset = unit.exss_offset};
-        result = unfold_.apply(std::move(result), unit, hd);
+        result = unfold_.apply(bed_.decode_selected(unit, exss, planes, presentation_), unit, hd);
     }
     failed_ = !result;
     if (result && !preroll) delivered_xll_ = true;

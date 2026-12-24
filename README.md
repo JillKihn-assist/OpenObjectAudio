@@ -10,9 +10,9 @@ OpenObjectAudio（`libooa`）把音频码流解码为带时间戳的场景帧。
 
 ## 快速开始
 
-[SDK 发行构建](docs/SDK_BUILD.md)和 [Homebrew、APT 配方](docs/DISTRIBUTION.md)默认采用 **Full**，包含空间渲染和文件接口。使用原版 FFmpeg 9.0.2 的公开接口，依赖由构建工具统一准备。预览配方可在本地验证。
+[SDK 发行构建](docs/SDK_BUILD.md)和 [Homebrew、APT 配方](docs/DISTRIBUTION.md)默认采用 **Full**，包含空间渲染和文件接口。核心库原生解码 AC-3、E-AC-3、DTS 及 IAMF AAC-LC。文件库和完整 CLI 使用 FFmpeg 9.0.2 读取 MOV、MP4 和 Matroska。CLI 直接读取 AC-3 / E-AC-3 裸流和 WAVE。
 
-在 macOS 或 Linux 上，按[构建说明](docs/SDK_BUILD.md)安装工具链后，可以从源码构建 Full。第一步下载并校验固定版本的依赖，后续构建可离线进行。
+在 macOS 或 Linux 上，按[构建说明](docs/SDK_BUILD.md)安装工具链后，可以从源码构建 Full。准备材料时需要 Poppler 的 `pdftotext`。首次生成 DTS 测量表还需 `ffmpeg` 命令，已有[校验合格的表](docs/SDK_BUILD.md#adpcm高频-vq-和-xll-低频参考)时可直接复用。后续构建可离线进行。
 
 ```sh
 bash packaging/fetch_materials.sh ../ooa-materials
@@ -85,7 +85,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | --- | --- |
 | [AC-3 / E-AC-3 / JOC](docs/formats/eac3-joc.md) | 独立节目选择、声道 PCM、JOC 信号重构及 [OAMD 场景绑定](docs/formats/joc-scene-binding.md) |
 | [TrueHD](docs/formats/truehd.md) | 兼容呈现最高 192 kHz。第四呈现的对象重构与渲染限 48 kHz，处于实验阶段 |
-| [DTS / DTS-HD](docs/formats/dts.md) | Core、ES、96/24、Express、HRA、MA、多节目选择与[多资产混音](docs/formats/dts.md#exss-0-多资产混音)。原生解码器按需启用 |
+| [DTS / DTS-HD](docs/formats/dts.md) | Core、ES、96/24、Express、HRA、MA、多节目选择与[多资产混音](docs/formats/dts.md#exss-0-多资产混音)。Full 和 Read 默认启用原生解码器 |
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 声道床、点对象、Ambisonics、交互控制及随机访问。[PSR](docs/formats/dts-uhd-objects.md#近场与扩散) 支持 5.1、7.1、5.1.4 和 7.1.4 |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | `--with-dts-ace` 启用实验性声道混合解码。多对立体声的声道归属仍需核对 |
 | [AC-4](docs/formats/ac4.md) | `--with-ac4-asf` 支持声道与[同组多子流直接对象](docs/formats/ac4.md#多子流直接对象)。直接对象的[独立 LFE](docs/formats/ac4.md#直接对象的独立-lfe)限文件工具。`--with-ac4-ajoc` 增加 [A-JOC 重构](docs/formats/ac4-ajoc.md) |

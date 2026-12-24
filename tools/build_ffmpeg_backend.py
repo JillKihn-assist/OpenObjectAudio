@@ -25,7 +25,6 @@ OPTIONS = [
     "--disable-everything", "--disable-autodetect", "--disable-programs",
     "--disable-doc", "--disable-network", "--disable-avdevice",
     "--disable-avfilter", "--disable-swresample", "--disable-swscale", "--disable-asm",
-    "--enable-decoder=eac3", "--enable-parser=ac3", "--enable-decoder=dca",
 ]
 # FFmpeg's Opus decoder resamples SILK output with libswresample.
 OPUS_REFERENCE_OPTIONS = [
@@ -36,7 +35,7 @@ OPUS_REFERENCE_OPTIONS = [
 ]
 FILE_IO_OPTIONS = [
     "--enable-avformat", "--enable-protocol=file",
-    "--enable-demuxer=ac3,eac3,mov,matroska,wav",
+    "--enable-demuxer=mov,matroska",
 ]
 
 
@@ -82,7 +81,7 @@ def main():
                         help="build replaceable macOS dylibs with @rpath install names")
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--with-file-io", action="store_true",
-                         help="include local media demuxing")
+                         help="build only the MOV and Matroska file backend")
     profile.add_argument("--opus-reference", action="store_true",
                          help="build only the reference codecs of the IAMF tests: FFmpeg's Opus decoder "
                               "and AAC encoder and decoder")
@@ -116,7 +115,8 @@ def main():
     if args.opus_reference:
         options = OPUS_REFERENCE_OPTIONS
     else:
-        options = [*OPTIONS, *(FILE_IO_OPTIONS if args.with_file_io else ["--disable-avformat"])]
+        options = [*OPTIONS, *(FILE_IO_OPTIONS if args.with_file_io else
+                               ["--disable-avformat", "--enable-decoder=eac3"])]
     # MSVC builds use the DLL C runtime (-MD), as CMake's default for the libraries linked with them.
     platform_options = ["--toolchain=msvc", "--extra-cflags=-MD"] if windows else []
     if args.macos_shared:

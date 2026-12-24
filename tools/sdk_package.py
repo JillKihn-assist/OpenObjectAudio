@@ -63,6 +63,18 @@ def header_abi(header: Path, prefix: str = "OOA") -> dict:
     return {part: int(match.group(1)) for part, match in found.items()}
 
 
+def check_native_tables(metadata: dict) -> None:
+    """Bind the installed decoder tables to the SDK's build materials."""
+    sources, deps = metadata["materials"], metadata["dependencies"]
+    dts = deps.get("dts-core", {})
+    receipts = {"etsi-dts": dts.get("pdf_sha256"),
+                "dts-vq": dts.get("vq", {}).get("sha256"),
+                "etsi-eac3-aht": deps.get("eac3-aht", {}).get("pdf_sha256")}
+    for name, digest in receipts.items():
+        if sources.get(name) != digest:
+            raise BuildError(f"{name} table receipt differs from the SDK materials")
+
+
 def check_io(root: Path, metadata: dict, files: dict[str, str]) -> dict | None:
     """The optional file library has its own ABI and FFmpeg link inputs."""
     header = "include/ooa/io.h"
@@ -471,6 +483,7 @@ def package(args) -> int:
         raise BuildError("file I/O installation differs from the build report")
     if io_abi:
         metadata["io_abi"] = io_abi
+    check_native_tables(metadata)
     check_mpegh_fd(sdk, metadata)
     check_ac4_asf(metadata, listing["files"])
     extras = {METADATA: (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()}
@@ -705,6 +718,7 @@ def verify(args) -> int:
     io_abi = check_io(root, metadata, present["files"])
     if io_abi != metadata.get("io_abi"):
         raise BuildError(f"file I/O header ABI differs from {METADATA}")
+    check_native_tables(metadata)
     check_mpegh_fd(root, metadata)
     check_ac4_asf(metadata, present["files"])
     ace = ace_enabled(metadata)

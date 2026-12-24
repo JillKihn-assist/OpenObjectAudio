@@ -3,7 +3,8 @@ name: Distribution smoke tests
 'on':
   pull_request:
     paths: ['packaging/**', 'tools/apt_repo.py', '.github/workflows/distribution.yml', 'cmake/**',
-            'CMakeLists.txt', 'python/ooa/**', 'tools/build_*.py', 'tools/extract_*.py', 'third_party/**']
+            'CMakeLists.txt', 'python/ooa/**', 'tools/build_*.py', 'tools/extract_*.py',
+            'tools/measure_dts_vq.py', 'third_party/**']
   push:
     branches: [main]
     paths-ignore: ['docs/**', '**.md']
@@ -23,7 +24,7 @@ jobs:
       - name: Prepare the Full build and create binary packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv git patch curl
+          sudo apt-get install -y build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv git patch curl ffmpeg poppler-utils
           export OOA_MATERIALS="$RUNNER_TEMP/materials"
           export OOA_CACHE="$RUNNER_TEMP/ooa-cache"
           bash packaging/fetch_materials.sh "$OOA_MATERIALS"

@@ -43,6 +43,9 @@ struct ooa_dts_reader {
         if (c.required_flags & OOA_DTS_SELECT_EXSS_PRESENTATION) programme = c.exss_presentation;
         if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) programme = c.express_presentation;
 #ifdef OOA_HAVE_DTS_CORE
+        const auto select_auto = [&](std::optional<ooa::DtsPresentation> presentation = {}) {
+            automatic = std::make_unique<ooa::dts::NativeAutoDecoder>(programme, presentation);
+        };
         const auto select_core = [&](ooa::dts::CoreDecoder::Output output) {
             native.emplace(output, ooa::dts::core::JointCoding::automatic, programme);
         };
@@ -82,19 +85,17 @@ struct ooa_dts_reader {
             break;
         }
 #endif
+#ifdef OOA_HAVE_DTS_CORE
 #ifdef OOA_HAVE_DTS
-        case OOA_DTS_AUTO: dca.emplace(ooa::DtsPresentation::automatic); break;
-        case OOA_DTS_COMPATIBILITY_BED: dca.emplace(ooa::DtsPresentation::compatibility_bed); break;
-        case OOA_DTS_HD_MODE1_V1: dca.emplace(ooa::DtsPresentation::hd_mode1_v1); break;
+        case OOA_DTS_AUTO: select_auto(ooa::DtsPresentation::automatic); break;
+        case OOA_DTS_COMPATIBILITY_BED: select_auto(ooa::DtsPresentation::compatibility_bed); break;
+        case OOA_DTS_HD_MODE1_V1: select_auto(ooa::DtsPresentation::hd_mode1_v1); break;
         case OOA_DTS_HD_OBJECTS_V1:
-            dca.emplace(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES ? ooa::DtsPresentation::hd_expanded_sources
+            select_auto(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES ? ooa::DtsPresentation::hd_expanded_sources
                                                                         : ooa::DtsPresentation::hd_objects_v1);
             break;
 #endif
-#ifdef OOA_HAVE_DTS_CORE
-        case OOA_DTS_NATIVE_AUTO_V1:
-            automatic = std::make_unique<ooa::dts::NativeAutoDecoder>(programme);
-            break;
+        case OOA_DTS_NATIVE_AUTO_V1: select_auto(); break;
         case OOA_DTS_NATIVE_CORE_V1: select_core(ooa::dts::CoreDecoder::Output::core); break;
         case OOA_DTS_NATIVE_EXSS_MIX_V1:
             mix.emplace(*programme, c.required_flags & OOA_DTS_EXSS_MIX_DRC_PERCENT ? c.exss_mix_drc_percent : 100,
@@ -149,9 +150,6 @@ struct ooa_dts_reader {
 #ifdef OOA_HAVE_DTS_LBR
     std::optional<ooa::dts::LbrDecoder> express;
 #endif
-#ifdef OOA_HAVE_DTS
-    std::optional<ooa::DtsDecoder> dca;
-#endif
 #ifdef OOA_HAVE_DTS_CORE
     std::optional<ooa::dts::CoreDecoder> native;
     std::optional<ooa::dts::ExssMixDecoder> mix;
@@ -180,9 +178,6 @@ struct ooa_dts_reader {
         if (automatic) return automatic->decode(packet, preroll);
         if (native) return native->decode(packet, preroll);
         if (mix) return mix->decode(packet, preroll);
-#endif
-#ifdef OOA_HAVE_DTS
-        if (dca) return preroll ? dca->preroll(packet) : dca->decode(packet);
 #endif
         return xll->standalone(packet, preroll);
     }
@@ -530,10 +525,8 @@ ooa_status emit_channels(ooa_dts_reader& r, ooa::DtsPcmResult& pcm, ooa_dts_info
     metadata.hd_position_mask = pcm.hd_position_mask;
     if (pcm.hd_static_fields) metadata.hd_au_flags |= OOA_DTS_HD_STATIC_FIELDS;
     if (pcm.hd_core_residual) metadata.hd_au_flags |= OOA_DTS_HD_CORE_RESIDUAL;
-    if (const auto* xll = r.standalone()) {
-        if (xll->muted()) metadata.hd_au_flags |= OOA_DTS_HD_XLL_MUTED;
-        if (xll->fade_in()) metadata.hd_au_flags |= OOA_DTS_HD_XLL_FADE_IN;
-    }
+    if (pcm.xll_muted) metadata.hd_au_flags |= OOA_DTS_HD_XLL_MUTED;
+    if (pcm.xll_fade_in) metadata.hd_au_flags |= OOA_DTS_HD_XLL_FADE_IN;
     for (const auto& object : pcm.objects) record_object(metadata, object.index, true);
     r.rate = pcm.sample_rate;
     if (waiting) r.roles.clear();
@@ -880,9 +873,6 @@ ooa_status OOA_CALL dts_reset(ooa_dts_reader* reader, uint64_t epoch, int64_t sa
 #ifdef OOA_HAVE_DTS_STREAMS
     if (!reader) return OOA_INVALID_ARGUMENT;
     if (reader->xll) reader->xll->reset();
-#ifdef OOA_HAVE_DTS
-    if (reader->dca) reader->dca->reset();
-#endif
 #ifdef OOA_HAVE_DTS_CORE
     if (reader->automatic) reader->automatic->reset();
     if (reader->native) reader->native->reset();
@@ -916,9 +906,6 @@ ooa_status OOA_CALL dts_clone(const ooa_dts_reader* reader, uint64_t new_epoch, 
     *out = nullptr;
 #ifdef OOA_HAVE_DTS_STREAMS
     if (!reader) return OOA_INVALID_ARGUMENT;
-#ifdef OOA_HAVE_DTS
-    if (reader->dca) return OOA_UNSUPPORTED;
-#endif
     if (reader->phase == Phase::draining || reader->diagnostic.status != OOA_OK) return OOA_INVALID_STATE;
     return guarded([&]() -> ooa_status {
         *out = new ooa_dts_reader(*reader, new_epoch);

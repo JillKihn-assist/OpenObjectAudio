@@ -29,11 +29,13 @@ public:
     }
     unsigned delivered() const noexcept { return delivered_; }
     unsigned fallbacks() const noexcept { return fallbacks_; }
+    bool mixed_profiles() const noexcept { return mixed_profiles_; }
 
     // mask == 0 denotes the single asset already selected by the caller.
     template<class Decode>
     DtsPcmResult decode(DtsAccessUnitResult& unit, Bytes bytes, unsigned mask, bool preroll, Decode interval) {
         fallbacks_ = 0;
+        mixed_profiles_ = false;
         return replay(unit, bytes, mask, preroll, [&](auto& part, Bytes packet, bool prime, DtsPcmResult& output) {
             auto pcm = interval(part, packet, prime);
             if (!pcm) {
@@ -43,7 +45,14 @@ public:
             if (prime && !preroll) return true;
             fallbacks_ += pcm.compatibility_fallback;
             if (!output || preroll) output = std::move(pcm);
-            else append(output, pcm);
+            else {
+                mixed_profiles_ |= output.profile != pcm.profile;
+                append(output, pcm);
+                // A frame has only one label. Use the common MA bed across
+                // different XLL tails, or Core if any interval fell back.
+                if (mixed_profiles_)
+                    output.profile = output.compatibility_fallback ? DtsPcmProfile::core : DtsPcmProfile::hd_ma;
+            }
             return true;
         });
     }
@@ -94,6 +103,7 @@ private:
     std::vector<Packet> packets_;
     std::vector<Window> windows_;
     unsigned index_{}, delivered_{}, primed_{}, fallbacks_{};
+    bool mixed_profiles_{};
 };
 
 } // namespace ooa::dts

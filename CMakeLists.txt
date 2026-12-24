@@ -438,6 +438,11 @@ endif()
 if(OOA_FFMPEG_PREFIX)
     include(cmake/OOAFfmpeg.cmake)
     if(TARGET ooa_ffmpeg_file_io)
+        # File prefixes provide demuxers only. Standalone codec prefixes
+        # remain available for AC-3 / E-AC-3 reference comparisons.
+        if(NOT OOA_EAC3_NATIVE)
+            message(FATAL_ERROR "File I/O requires OOA_EAC3_NATIVE=ON and OOA_KISSFFT_PREFIX")
+        endif()
         add_library(ooa_container_io STATIC src/cli/media.cpp)
         target_link_libraries(ooa_container_io PUBLIC ooa_wave ooa_ffmpeg_file_io)
         set_target_properties(ooa_container_io PROPERTIES CXX_EXTENSIONS OFF)

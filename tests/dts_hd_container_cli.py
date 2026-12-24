@@ -176,10 +176,12 @@ class DtsHdContainerTests(unittest.TestCase):
         last = requests[0]
         checkpoint = 0 if limit == 1 else 4608
         self.assertEqual((last["checkpoint_frame"], last["preroll_frames"]), (checkpoint, 5119 - checkpoint))
-        # Each D4 AU carries its own static header. The decoder needs
-        # the previous AU's position targets when the renderer resumes.
-        self.assertEqual(last["decoder_preroll_frames"], 0 if limit == 1 else 512)
-        self.assertEqual(last["bytes_read"], self.raw.stat().st_size if limit == 1 else sum(map(len, self.d4)))
+        # The snapshot retains the preceding AU's position targets. Older
+        # readers replay that AU when restoring a nonzero checkpoint.
+        replay = 0 if limit == 1 or self.caps["dts_clone"] else 1
+        self.assertEqual(last["decoder_preroll_frames"], replay * 512)
+        self.assertEqual(last["bytes_read"], self.raw.stat().st_size if limit == 1
+                         else sum(map(len, self.d4[1 - replay:])))
 
     def test_d4_ranges_and_filter_history(self):
         self.edited()
@@ -212,9 +214,9 @@ class DtsHdContainerTests(unittest.TestCase):
         partial, report = self.render(path, "binaural", "--ranges", self.ranges, "--interval", "512")
         self.assertEqual(partial, b"".join(clip(full, a, a + n, 2) for a, n in requests))
         self.assertEqual([r["decoder_preroll_frames"] for r in report if r["type"] == "range"],
-                         [1536, 512, 512])
+                         [0, 0, 0] if self.caps["dts_clone"] else [1536, 512, 512])
 
-    def test_position_ramp_needs_more_history(self):
+    def test_position_ramp_checkpoint(self):
         if not (self.speakers and self.caps["dts_hd_seek"]):
             self.skipTest("7.1.4 seek unavailable")
         path = self.work / "d1-ramp.dts"
@@ -224,8 +226,13 @@ class DtsHdContainerTests(unittest.TestCase):
         partial, rows = self.render(path, "7.1.4", "--ranges", self.ranges, "--interval", "512")
         self.assertEqual(partial, clip(full, 1536, 1537, 12))
         region, = (r for r in rows if r["type"] == "range")
-        self.assertEqual(region["decoder_preroll_frames"], 4 * 512)
-        self.assertEqual(region["bytes_read"], path.stat().st_size + third["access_unit_bytes"])
+        if self.caps["dts_clone"]:
+            fourth = next(r for r in report if r.get("au") == 3)
+            self.assertEqual(region["decoder_preroll_frames"], 0)
+            self.assertEqual(region["bytes_read"], fourth["access_unit_bytes"])
+        else:
+            self.assertEqual(region["decoder_preroll_frames"], 4 * 512)
+            self.assertEqual(region["bytes_read"], path.stat().st_size + third["access_unit_bytes"])
 
     def test_stripped_syncword_requires_demux(self):
         if not (self.speakers and self.caps["dts_hd_seek"]):

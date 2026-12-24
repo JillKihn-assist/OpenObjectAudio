@@ -120,9 +120,9 @@ void usage() {
                  "and 7.1.4 with two Mode 0 points. When dts_hd_expanded_sources is available, this option also\n"
                  "reads LCR components and mixed fold modes. hd_position_ids lists points with approximate folds\n"
                  "when hd_fold is position or mixed. hd_declarations counts sources before expansion.\n"
-                 "--dts-native-auto selects one native channel bed from the first AU, including preroll.\n"
-                 "Use an explicit option for dual mono, multi-asset mixes, heights and objects.\n"
-                 "--dts-native-objects selects the native Core and XLL decoders for HD objects.\n"
+                 "--dts-native-auto selects a channel bed from the first AU and unfolds supported fixed heights.\n"
+                 "Use an explicit option for dual mono, multi-asset mixes and objects.\n"
+                 "--dts-native-objects selects HD objects with optional ExSS programme selection.\n"
                  "For .dtshd, programmes lists each clock, encoder delay and original length.\n"
                  "Use --presentation N for multi-programme files. DTS_PROFILE defaults to the native reader.\n"
                  "--dts-native-hra selects a 44.1 or 48 kHz DTS-HD High Resolution bed (88.2 or 96 kHz with X96).\n"
@@ -876,10 +876,9 @@ std::vector<object> tracks(const fs::path &path, const ooa_api_v1& api) {
     throw std::runtime_error(std::string("first access unit: ") + error +
                              (offset ? " at elementary byte " + std::to_string(*offset) : std::string()));
 }
-void programmes(const Options &options) {
+void programmes(const Options &options) try {
     InputFile input(options.input, options.stream);
-    PacketSamples samples;
-    const auto info = first_programmes(input.mov(), [&](AVPacket *packet) { return input.read(packet, samples); },
+    const auto info = first_programmes(input.mov(), [&](AVPacket *packet) { return input.read_demuxed(packet); },
                                        [](ooa_status, const char *error, std::optional<uint64_t> offset) {
                                            framing_failure(error, offset);
                                        });
@@ -899,6 +898,8 @@ void programmes(const Options &options) {
                          {"time_groups", unsigned{info.time_groups}},
                          {"syncframes", info.syncframe_count}});
     }
+} catch (const RawHeaderError &error) {
+    framing_failure(framing_error_name(error.detail), error.offset);
 }
 ooa_api_v1 load_api() {
     // The common features work with ABI 1.5. Gate later entries on the returned prefix.
@@ -984,6 +985,9 @@ bool dts_scale_supported(const ooa_api_v1 &api, uint32_t mode) {
 }
 bool dts_hd_supported(const ooa_api_v1 &api, const DtsHdProfile &profile, uint32_t extra_flags) {
     return api.abi_minor >= profile.abi_minor && supports(api, OOA_CAP_DTS_DECODE, profile.query_flag | extra_flags);
+}
+bool dts_clone_supported(const ooa_api_v1 &api) {
+    return api.abi_minor >= 10 && api.dts_clone && supports(api, OOA_CAP_DTS_DECODE, OOA_SCENE_CLONEABLE);
 }
 bool express_selection_supported(const ooa_api_v1 &api) {
     return api.abi_minor >= 24 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_SELECT_EXPRESS_PRESENTATION);
@@ -1169,6 +1173,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                                       OOA_DTS_NATIVE_ACE | OOA_DTS_UHD_REM)},
                      {"dts_native_ace_clone", api.abi_minor >= 23 && supports(api, OOA_CAP_DTS_DECODE,
                                                         OOA_DTS_NATIVE_ACE | OOA_SCENE_CLONEABLE)},
+                     {"dts_clone", dts_clone_supported(api)},
                      {"dts_native_clone", api.abi_minor >= 18 && supports(api, OOA_CAP_DTS_DECODE,
                                                                          OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE)},
                      {"dts_native_hra_seek", dts_hd_seek_supported(api, false, native_hra)},
@@ -1584,13 +1589,11 @@ bool is_iamf_mp4(const fs::path &path) {
 }
 // A .dtshd programme can choose its profile after argument parsing.
 void validate_dts_controls(const DtsOptions &dts) {
-    if (dts.start_at_xll && (!dts.hd || (dts.hd->presentation != OOA_DTS_NATIVE_AUTO_V1 &&
-        dts.hd->presentation != OOA_DTS_NATIVE_XLL_CORE_V1 &&
-        dts.hd->presentation != OOA_DTS_NATIVE_FIXED_HEIGHTS_V1 &&
-        dts.hd->presentation != OOA_DTS_NATIVE_HD_OBJECTS_V1 &&
-        dts.hd->presentation != OOA_DTS_NATIVE_EXSS_MIX_V1)))
+    if (dts.start_at_xll && (!dts.hd || (dts.hd->kind != DtsHdKind::native_auto &&
+        dts.hd->kind != DtsHdKind::ma && dts.hd->kind != DtsHdKind::fixed_heights &&
+        dts.hd->kind != DtsHdKind::objects && dts.hd->kind != DtsHdKind::mix)))
         throw po::error("--dts-start-at-xll requires --dts-native-auto, --dts-native-xll-core, --dts-native-fixed-heights, "
-                        "--dts-native-objects or --dts-native-mix");
+                        "--dts-native-objects, --dts-hd-mode1, --dts-hd-objects or --dts-native-mix");
     if (dts.mix_drc_percent && (!dts.hd || dts.hd->kind != DtsHdKind::mix))
         throw po::error("--dts-mix-drc requires a DTS-HD mix programme");
 }

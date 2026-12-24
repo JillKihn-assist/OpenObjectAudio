@@ -603,14 +603,16 @@ class DtsReader:
     hd_mode1_v1 requires a 7.1.4 bed with explicit fold rows. hd_objects_v1 also
     accepts a 5.1 bed or position-based folds and enables expanded sources when
     available (ABI 1.15). Both support preroll and deliver all points.
-    The native presentations (ABI 1.17) decode Core, the XLL bed, fixed
-    7.1.4 or HD objects independently of the FFmpeg DCA backend.
+    auto selects the available channel bed and unfolds supported fixed
+    heights. compatibility_bed keeps the encoded bed. The explicit native
+    presentations (ABI 1.17) select Core, XLL, fixed 7.1.4 or HD objects.
     native_auto_v1 (ABI 1.101) selects a channel bed from the first
     complete AU, including preroll. Core, ES, 96/24, HRA, Core-backed
     or independent XLL and Express each require their native decoder.
     For ExSS, use exss_presentation to select a single asset programme.
     Clone preserves the selection. A change of codec requires reset().
-    Request HD objects, fixed heights, dual mono or mixes explicitly.
+    Supported fixed heights unfold automatically. Request HD objects,
+    dual mono or mixes explicitly.
     ABI 1.41 adds native_mono_a_v1 and native_mono_b_v1 to select one
     programme from a dual-mono Core. DtsInfo.core_padding_samples counts
     the trailing alignment samples included in a Core termination frame.
@@ -909,7 +911,8 @@ class DtsReader:
         return _decoder_diagnostic(self.library, "dts_diagnostic", self._live())
 
     def clone(self, epoch: int) -> DtsReader:
-        """Copy a live UHD object reader or a supported native DTS reader (ABI 1.18+).
+        """Copy a live reader. For auto, compatibility_bed, hd_mode1_v1 and
+        hd_objects_v1, check library.can_clone("dts_decode") before cloning.
         The copy includes preroll history, partial AUs and the rest of decode()'s current chunk.
         Each reader needs its own subsequent chunks. A manual push() leaves its suffix
         with the caller. The epoch changes; byte, AU and sample positions are preserved.

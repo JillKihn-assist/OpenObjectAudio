@@ -1,14 +1,43 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "media.hpp"
 #include "matroska_timing.hpp"
+#include "wave_stream.hpp"
+#include "../byte_order.hpp"
 #include "../container/sample_time.hpp"
 #include <algorithm>
+#include <array>
+#include <fstream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
 
 namespace cli {
 namespace fs = std::filesystem;
+
+// The raw stream and the sole WAVE data chunk are contiguous byte ranges.
+// Packet boundaries are independent of syncframes and access units.
+struct NativeInput {
+    std::ifstream file;
+    const char *name;
+    uint64_t position, remaining;
+
+    bool read(AVPacket *packet) {
+        av_packet_unref(packet);
+        if (!remaining) return false;
+        const int count = static_cast<int>(std::min<uint64_t>(remaining, 4096));
+        av_check(av_new_packet(packet, count), "allocate input packet");
+        packet->pos = static_cast<int64_t>(position);
+        if (!file.read(reinterpret_cast<char *>(packet->data), count)) {
+            const auto offset = position + static_cast<uint64_t>(file.gcount());
+            throw InputError(file.eof() ? OOA_TRUNCATED : OOA_IO_ERROR, "read", offset,
+                             "short audio read at byte " + std::to_string(offset));
+        }
+        position += count;
+        remaining -= count;
+        return true;
+    }
+};
+
 namespace {
 std::optional<uint64_t> file_position(int64_t pos) {
     return pos >= 0 ? std::optional<uint64_t>(pos) : std::nullopt;
@@ -25,11 +54,90 @@ struct Dictionary {
 bool is_matroska(const AVFormatContext &context) {
     return std::string_view(context.iformat->name) == "matroska,webm";
 }
+
+struct RawTrack {
+    AVCodecID codec;
+    ooa::Eac3SyncframeHeader first;
+};
+std::optional<RawTrack> raw_track(std::span<const uint8_t> bytes) {
+    const auto first = ooa::parse_eac3_syncframe_header(bytes);
+    if (first.error == ooa::Eac3Error::invalid_syncword) return {};
+    if (first.error == ooa::Eac3Error::truncated_header) {
+        if (bytes.size() < 2 || !((bytes[0] == 0x0b && bytes[1] == 0x77) ||
+                                  (bytes[0] == 0x77 && bytes[1] == 0x0b))) return {};
+        throw RawHeaderError(OOA_TRUNCATED, first.error, "truncated AC-3/E-AC-3 header at byte 0");
+    }
+    if (first.error != ooa::Eac3Error::none)
+        throw RawHeaderError(first.error == ooa::Eac3Error::unsupported_bitstream_id ? OOA_UNSUPPORTED : OOA_CORRUPT,
+                             first.error, "invalid AC-3/E-AC-3 header at byte 0");
+
+    // An AC-3 core can open an E-AC-3 programme. The next header fits
+    // in the probe even after the longest AC-3 syncframe (3840 bytes).
+    if (first.header.stream_type != ooa::Eac3StreamType::ac3_core)
+        return RawTrack{AV_CODEC_ID_EAC3, first.header};
+    if (first.header.frame_bytes < bytes.size()) {
+        const auto next = ooa::parse_eac3_syncframe_header(bytes.subspan(first.header.frame_bytes));
+        if (next.error == ooa::Eac3Error::none &&
+            (next.header.stream_type == ooa::Eac3StreamType::dependent || next.header.substream_id))
+            return RawTrack{AV_CODEC_ID_EAC3, first.header};
+    }
+    return RawTrack{AV_CODEC_ID_AC3, first.header};
+}
+
+InputContext open_native(const fs::path &path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::streamoff length = file.tellg();
+    if (length < 0) throw std::runtime_error("cannot open audio input");
+    constexpr std::size_t probe_bytes = 4096;
+    std::array<uint8_t, probe_bytes + AVPROBE_PADDING_SIZE> prefix{};
+    const auto count = std::min<std::streamoff>(length, probe_bytes);
+    if (!file.seekg(0).read(reinterpret_cast<char *>(prefix.data()), count))
+        throw std::runtime_error("cannot read audio header");
+    // A leading MOV box size can also begin with an AC-3 syncword.
+    // Prefer a recognized container when the first box fits the file.
+    if (count >= 8 && ooa::read_be<uint32_t>(prefix.data()) <= length) {
+        AVProbeData probe{"", prefix.data(), static_cast<int>(count), nullptr};
+        int score = AVPROBE_SCORE_RETRY;
+        if (const auto *format = av_probe_input_format2(&probe, 1, &score);
+            format && std::string_view(format->name).starts_with("mov,")) return {};
+    }
+    const auto raw = raw_track(std::span(prefix).first(static_cast<size_t>(count)));
+    const auto wave = raw ? std::nullopt : wave_input(file);
+    if (!raw && !wave) return {};
+
+    // Keep one directory representation for stream selection and metadata.
+    // No demuxer is opened for these streams.
+    InputContext input;
+    input.format.reset(avformat_alloc_context());
+    if (!input) throw std::bad_alloc();
+    auto *stream = avformat_new_stream(input.format.get(), nullptr);
+    if (!stream) throw std::bad_alloc();
+    if (wave) {
+        describe_wave(*stream, *wave);
+    } else {
+        auto &codec = *stream->codecpar;
+        codec.codec_type = AVMEDIA_TYPE_AUDIO;
+        codec.codec_id = raw->codec;
+        codec.sample_rate = static_cast<int>(raw->first.sample_rate_hz);
+        codec.ch_layout.nb_channels = static_cast<int>(raw->first.channel_count());
+        stream->time_base = {1, codec.sample_rate};
+    }
+    const auto start = wave ? wave->offset : 0;
+    const auto size = wave ? wave->size : static_cast<uint64_t>(length);
+    if (!file.seekg(static_cast<std::streamoff>(start))) throw std::runtime_error("cannot seek to audio payload");
+    input.native = std::make_unique<NativeInput>(std::move(file), wave ? "wav" : avcodec_get_name(raw->codec),
+                                                 start, size);
+    return input;
+}
 }
 InputContext::InputContext() = default;
 InputContext::InputContext(InputContext &&) noexcept = default;
 InputContext::~InputContext() = default;
+const char *InputContext::name() const {
+    return native ? native->name : format->iformat->name;
+}
 void InputContext::reset() {
+    native.reset();
     timing.reset();
     format.reset();
 }
@@ -47,7 +155,7 @@ bool InputFile::raw() const {
     return std::string_view(format()) == "ac3" || std::string_view(format()) == "eac3";
 }
 bool is_mov(const AVFormatContext &context) {
-    return std::string_view(context.iformat->name).starts_with("mov,");
+    return context.iformat && std::string_view(context.iformat->name).starts_with("mov,");
 }
 bool InputFile::mov() const {
     return is_mov(*context_);
@@ -57,13 +165,15 @@ bool InputFile::matroska() const {
 }
 InputContext open_input(const fs::path &path, bool ignore_editlist) {
     if (!fs::is_regular_file(path)) throw std::runtime_error("input must be a local regular file");
+    if (auto native = open_native(path)) return native;
     const auto filename = utf8_path(fs::absolute(path));
     Dictionary options;
+    av_check(av_dict_set(&options.entries, "format_whitelist", "mov,matroska", 0), "select container formats");
     if (ignore_editlist)
         av_check(av_dict_set(&options.entries, "ignore_editlist", "1", 0), "preserve MOV samples");
     auto *context = avformat_alloc_context();
     if (!context) throw std::bad_alloc();
-    // Preserve original container samples. The session frames raw byte chunks.
+    // Preserve original container samples.
     context->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
     const int status = avformat_open_input(&context, filename.c_str(), nullptr, &options.entries);
     InputContext input;
@@ -117,6 +227,7 @@ InputFile::InputFile(InputContext input, std::optional<unsigned> stream_index, P
 }
 
 bool InputFile::read_demuxed(AVPacket *packet) {
+    if (context_.native) return context_.native->read(packet);
     auto *timing = context_.timing.get();
     if (timing) timing->prepare();
     for (;;) {

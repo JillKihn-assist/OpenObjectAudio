@@ -22,6 +22,8 @@
 
 ## DCA 自动高度与预卷
 
+本节记录旧版 FFmpeg DCA 后端的测量结果。当前通用呈现使用[原生解码](dts.md#原生声道自动选择)。历史测量只适用于当时的后端。
+
 [DCA 对照](../../tests/dts_reference.py)使用同一批 15 条码流、17 种呈现。全量 1,327,104 个声道样本与参考逐位一致。其中 `x_714_24_smooth.dts` 的 `dts` 自动高度输出 147,456 个样本，`dts-bed` 兼容床输出 98,304 个。普通 7.1 的 `ma_71_24_smooth.dts` 预卷 12 AU 后交付 49,152 个样本，与母带后半段逐位一致。
 
 C 读取器经 Python 包装逐一选择预卷起点。从首个 XLL 同步位置加上声明延迟确定首个可检查的 AU。中途起读时还需至少一个 AU 建立 Core 历史。从该位置到流尾的每个 AU 都用作跳转目标，按逆序定位，每次从目标读到流尾。重复读取的样本按每次交付计数。
@@ -33,7 +35,7 @@ C 读取器经 Python 包装逐一选择预卷起点。从首个 XLL 同步位�
 
 逐 AU 核对采样点起止、源字节偏移、兼容回退与高度标志。普通 7.1 确认主床后释放用于识别扩展的临时缓冲，后续续包沿用 DCA 的声道路径。
 
-[DCA 适配器](../../src/dts/decoder.cpp)将原始 AU 交给 [FFmpeg 9.0.2](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/dca_xll.c#L1111-L1204) 解码声道床。[XLL 缓冲器](../../src/dts/xll_buffer.cpp)按同一物理 AU 时钟提取到期帧的扩展。预卷时可先接收上一帧的尾部，在下一个声明的同步位置开始缓冲。初始等待期间的 Core 只建立滤波历史。冷启动多集合差分编码须按[预卷规则](dts.md#声道流预卷)覆盖恢复帧。
+旧版 DCA 适配器将原始 AU 交给 [FFmpeg 9.0.2](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/dca_xll.c#L1111-L1204) 解码声道床。[XLL 缓冲器](../../src/dts/xll_buffer.cpp)按同一物理 AU 时钟提取到期帧的扩展。预卷时可先接收上一帧的尾部，在下一个声明的同步位置开始缓冲。初始等待期间的 Core 只建立滤波历史。冷启动多集合差分编码须按[预卷规则](dts.md#声道流预卷)覆盖恢复帧。
 
 首次同步时，若组件开头与非零声明偏移处同时出现 XLL 同步字，或 DCA 已交付无损床而声明的起始延迟仍在计时，空间呈现返回不支持。已绑定高度或对象的呈现切换 XLL 流 ID 时需重置空间读取器并重新预卷。[分包测试](../../tests/dts_decoder_tests.cpp)另以自写码流核对续包中的显式对象、Mode 1、位置历史、损坏的高度层及同步冲突。
 
@@ -68,7 +70,7 @@ C 读取器经 Python 包装逐一选择预卷起点。从首个 XLL 同步位�
 
 ## 复验
 
-按 [DTS 独立制样命令](dts.md#复验)使用指定版本的编码器重新生成 `$work/vectors`。原生对照需要启用 [DTS Core 与 VQ](../../third_party/etsi/README.md#dts-core-响应测量)。文件跳转还需带文件输入和扬声器渲染的 `ooa`。DCA 对照需要启用 FFmpeg 解码，`--library` 指向对应平台的共享库。以下命令从仓库根目录运行，以 macOS 为例。
+按 [DTS 独立制样命令](dts.md#复验)使用指定版本的编码器重新生成 `$work/vectors`。原生对照需要启用 [DTS Core 与 VQ](../../third_party/etsi/README.md#dts-core-响应测量)。文件跳转还需带文件输入和扬声器渲染的 `ooa`。`dts_reference.py` 使用当前构建的通用 DTS 接口，`--library` 指向对应平台的共享库。以下命令从仓库根目录运行，以 macOS 为例。
 
 ```sh
 python3 -B tools/verify_dts_pcm.py build-core/ooa_streams "$work/vectors"

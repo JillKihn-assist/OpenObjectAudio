@@ -15,12 +15,14 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
                                      OOA_FRAME_RESET_GAIN_HISTORY | OOA_LAYOUT_MIX_SMOOTHING |
                                      OOA_POINT_LAYOUT_MIXES;
     constexpr uint32_t render_flags = scene_flags | OOA_FRAME_OUTPUT_GAINS | OOA_FRAME_LAYOUT_MIXES;
-    const bool native_core = q.required_flags == OOA_DTS_NATIVE_CORE || q.required_flags == OOA_DTS_NATIVE_XCH ||
-                             q.required_flags == (OOA_DTS_NATIVE_CORE | OOA_SCENE_CLONEABLE) ||
-                             (q.required_flags & ~OOA_SCENE_CLONEABLE) == OOA_DTS_NATIVE_AUTO;
+    const auto presentation = q.required_flags & ~OOA_SCENE_CLONEABLE;
+    const bool legacy = !presentation || presentation == OOA_DTS_MODE1_SCENE ||
+                        presentation == OOA_DTS_HD_OBJECT_SCENE || presentation == OOA_DTS_HD_EXPANDED_SOURCES;
+    const bool native_core = presentation == OOA_DTS_NATIVE_CORE || presentation == OOA_DTS_NATIVE_AUTO ||
+                             q.required_flags == OOA_DTS_NATIVE_XCH;
     constexpr uint32_t ace_options = OOA_SCENE_CLONEABLE | OOA_DTS_UHD_REM | OOA_DTS_ACE_ENVELOPE_V1;
     const bool ace = (q.required_flags & ~ace_options) == OOA_DTS_NATIVE_ACE;
-    const bool xll = (q.required_flags & ~OOA_SCENE_CLONEABLE) == OOA_DTS_NATIVE_XLL;
+    const bool xll = presentation == OOA_DTS_NATIVE_XLL;
     const bool express = q.required_flags == OOA_DTS_NATIVE_EXPRESS ||
                          q.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION;
     if (q.required_flags &&
@@ -29,8 +31,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         !(q.feature == OOA_CAP_SCENE_BINAURAL &&
           (q.required_flags & ~(render_flags | OOA_RENDER_CLONE_HEAD_POSES)) == 0) &&
         !(q.feature == OOA_CAP_DTS_DECODE &&
-          (q.required_flags == OOA_DTS_MODE1_SCENE || q.required_flags == OOA_DTS_HD_OBJECT_SCENE ||
-           q.required_flags == OOA_DTS_HD_EXPANDED_SOURCES || native_core || q.required_flags == OOA_DTS_NATIVE_VQ ||
+          (legacy || native_core || q.required_flags == OOA_DTS_NATIVE_VQ ||
            q.required_flags == OOA_DTS_NATIVE_XLL_CORE_DOUBLE_RATE ||
            q.required_flags == OOA_DTS_NATIVE_X96 || q.required_flags == OOA_DTS_NATIVE_HRA ||
            express || ace || xll)) &&

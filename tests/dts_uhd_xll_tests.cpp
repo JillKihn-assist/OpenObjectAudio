@@ -70,9 +70,8 @@ void split_planes() {
         const auto stereo = split_frame(cfg, true);
         const auto bed = dts::XllBedDecoder{}.decode(stereo);
         CHECK(bed && bed.channels == 2 && bed.frames == 512);
-#ifdef OOA_TEST_DCA
-        // The same predictions and residuals under a conventional stereo
-        // ExSS header go through the separately implemented DCA backend.
+#ifdef OOA_TEST_DTS
+        // Verify the same signal through the public ExSS presentation.
         const auto reference = DtsDecoder{}.decode(stereo);
         CHECK(reference && reference.profile == DtsPcmProfile::hd_ma);
         CHECK(reference.channels == 2 && reference.frames == 512 && !reference.compatibility_fallback);
@@ -86,7 +85,7 @@ void split_planes() {
                 const int quantum = 1 << cfg.discarded[ch];
                 CHECK(signal.pcm[i] == static_cast<float>(source / quantum * quantum) / full_scale);
                 CHECK(signal.pcm[i] == bed.pcm[2 * i + ch]);
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
                 CHECK(signal.pcm[i] == reference.pcm[2 * i + ch]);
 #endif
             }
@@ -191,7 +190,7 @@ Bytes common_header(unsigned sets, unsigned segment_exponent, unsigned bytes, un
     return header.data;
 }
 
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
 // TS 102 114 §8.3. Replace the unmapped 8-byte subheader of the
 // two-channel fixture with direct L/R. Move the two 12-bit NAVI lengths
 // and their CRC ahead of the residuals, leaving both segments intact.
@@ -218,17 +217,17 @@ void psr_waveforms() {
     std::span<const std::uint8_t> input{bytes};
     DtsUhdDirectoryProbe probe;
     DtsUhdSceneDecoder decoder;
-#ifdef OOA_TEST_DCA
-    DtsDecoder dca;
+#ifdef OOA_TEST_DTS
+    DtsDecoder stereo;
 #endif
     for (unsigned step = 0; step < 240; ++step) {
         const auto unit = probe.probe_frame(input, true);
         CHECK(unit.status == DtsProbeStatus::frame_ready && unit.consumed_bytes <= input.size());
         const auto decoded = decoder.decode(unit.frame, 1, step * 512);
         CHECK(decoded && decoded.waveform_count == 2);
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
         CHECK(unit.frame.audio.size() == 2 && unit.frame.audio[1].id == 0x41);
-        const auto reference = dca.decode(psr_stereo(unit.frame.audio[1].bytes));
+        const auto reference = stereo.decode(psr_stereo(unit.frame.audio[1].bytes));
         CHECK(reference && reference.profile == DtsPcmProfile::hd_ma && !reference.compatibility_fallback);
         CHECK(reference.channels == 2 && reference.frames == 512);
 #endif
@@ -244,7 +243,7 @@ void psr_waveforms() {
                 const int magnitude = (id == 7 ? 9000 : 3000) + t;
                 const int sample = (t & (id == 7 ? 2 : 1)) ? -magnitude : magnitude;
                 CHECK(plane->samples[n] == sample / 32768.0f);
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
                 CHECK(plane->samples[n] == reference.pcm[2 * n + (id == 7 ? 1 : 0)]);
 #endif
             }

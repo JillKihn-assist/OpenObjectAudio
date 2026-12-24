@@ -2,11 +2,10 @@
 """Compare native Core synthesis with independent FFmpeg encodes and decodes."""
 import argparse
 from pathlib import Path
-import struct
 import subprocess
 import tempfile
 
-from streams_oracle import encode, worker
+from streams_oracle import compare_core_pcm, encode, worker
 from fixtures.dts_embedded import embedded, split_core
 
 
@@ -61,36 +60,6 @@ def dual_mono(tool, ff, data, rate):
     return len(fixed) // 4
 
 
-def compare_pcm(ff, data, raw, frames, roles, label):
-    count = len(roles)
-    signal_samples, sub_samples, peak = 0, 0, 0
-    command = ['-f', 'dts', '-i', 'pipe:0', '-f', 'f32le', 'pipe:1']
-    fixed = subprocess.check_output([*ff, '-flags', '+bitexact', *command], input=data)
-    if len(raw) != len(fixed) or len(raw) != count * frames * 4:
-        raise AssertionError(f'{label}: wrong number of samples')
-    # The fixed-point decoder uses a different LFE filter. The
-    # floating-point path uses the D.8 response for this channel.
-    if 'LFE' in roles:
-        floating = subprocess.check_output([*ff, '-cpuflags', '0', *command], input=data)
-        if len(floating) != len(raw):
-            raise AssertionError(f'{label}: wrong LFE length')
-    for i, ((actual,), (ref,)) in enumerate(zip(struct.iter_unpack('<f', raw),
-                                                 struct.iter_unpack('<f', fixed))):
-        role = roles[i % count]
-        if role == 'LFE':
-            value, = struct.unpack_from('<f', floating, 4 * i)
-            error = abs(value - actual) * 2**23
-            if not error <= 2:
-                raise AssertionError(f'{label}: LFE sample {i // count}, {error} Q23 units')
-            peak = max(peak, error)
-            sub_samples += 1
-        elif actual != ref:
-            raise AssertionError(f'{label}: {role} sample {i // count}, {actual} vs {ref}')
-        else:
-            signal_samples += 1
-    return signal_samples, sub_samples, peak
-
-
 def compare_spans(tool, ffmpeg, fixture):
     # FFmpeg sees the original Core only. OOA receives a split header,
     # uneven continuation sizes and inherited ExSS static fields.
@@ -109,7 +78,7 @@ def compare_spans(tool, ffmpeg, fixture):
                 pcm, info = worker(tool, 'dts-core', source, 'decode')
                 if info['sample_rate'] != rate or info['core_frames'] != len(units):
                     raise AssertionError(info)
-                main, _, _ = compare_pcm(ff, data, pcm, len(units) * distance * 512,
+                main, _, _ = compare_core_pcm(ff, data, pcm, len(units) * distance * 512,
                                          ['FL', 'FR'], f'{rate} Hz, {distance} fragments')
                 stereo += main
                 if rate == 48000 and distance in (2, 4):
@@ -123,7 +92,7 @@ def compare_spans(tool, ffmpeg, fixture):
         units = core_frames(data)
         source = b''.join(piece for c in units for piece in split_core(c, 8, channels=6, inherit=True))
         pcm, _ = worker(tool, 'dts-core', source, 'decode')
-        main, lfe, peak = compare_pcm(ff, data, pcm, len(units) * 4096,
+        main, lfe, peak = compare_core_pcm(ff, data, pcm, len(units) * 4096,
                                       ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs'], '5.1, 8 fragments')
     print(f'Split Core: {stereo} stereo and {main} surround primary samples exact, '
           f'{lfe} LFE samples with peak difference {peak:g} Q23 units, {transmitted} IEC bytes exact')
@@ -149,7 +118,7 @@ def compare(tool, ffmpeg):
                 size = in_asset(tool, ff, data, rate, count, raw)
                 bursts += bool(size)
                 transmitted += size
-                main, lfe, error = compare_pcm(ff, data, raw, frames, roles, label)
+                main, lfe, error = compare_core_pcm(ff, data, raw, frames, roles, label)
                 signal_samples += main
                 sub_samples += lfe
                 peak = max(peak, error)

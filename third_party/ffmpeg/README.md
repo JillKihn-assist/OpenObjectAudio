@@ -6,8 +6,8 @@
 
 | CMake 配置 | AC-3 / E-AC-3 基础声道 |
 | --- | --- |
-| 指定 `OOA_FFMPEG_PREFIX`，`OOA_EAC3_NATIVE=OFF` | 每个编码源使用独立的 libavcodec 解码上下文。非零独立 ID、依赖子流和需显式补入隐含字段的帧使用临时 packet。元数据和错误位置对应源帧。 |
-| `OOA_EAC3_NATIVE=ON`，指定 `OOA_KISSFFT_PREFIX` | [原生解码器](../../src/backends/native_eac3.cpp)直接读取原始同步帧，使用 KISS FFT 合成。选中此路径后可以省略 FFmpeg，也可继续提供同一前缀供文件解封装、DCA 等功能使用。 |
+| 独立对照前缀，`OOA_EAC3_NATIVE=OFF` | 每个编码源使用独立的 libavcodec 解码上下文。非零独立 ID、依赖子流和需显式补入隐含字段的帧使用临时 packet。元数据和错误位置对应源帧。 |
+| `OOA_EAC3_NATIVE=ON`，指定 `OOA_KISSFFT_PREFIX` | [原生解码器](../../src/backends/native_eac3.cpp)直接读取原始同步帧，使用 KISS FFT 合成。Full 和 Read 采用此路径。文件组件另用 `--with-file-io` 前缀。 |
 
 两种路径在同一构建中择一。启用解码会话时，`share/OpenObjectAudio/licenses/manifest.json` 的 `EAC3` 字段记录 `ffmpeg` 或 `native`。原生路径的 AHT 矢量量化需要另行提供 `OOA_EAC3_AHT_TABLES_DIR`，表的[来源记录](../etsi/eac3-aht-pinned.json)和[提取工具](../../tools/extract_eac3_aht.py)独立于 FFmpeg。
 
@@ -25,7 +25,7 @@ cmake --build /tmp/ooa-with-ffmpeg --parallel
 ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 ```
 
-默认启用 E-AC-3、DCA 解码器和 AC-3 解析器，采用标量实现。DCA 提供 DTS 基础声道，[OOA 高度解码器](../../src/dts/height.cpp)还原固定 7.1.4 呈现的四路附加信号。[IAMF AAC-LC](../../docs/formats/iamf-oar.md#aac) 由 OOA 解码。FFmpeg 的 AAC 编解码器只在测试参考前缀启用。
+此独立对照配方只启用 E-AC-3 解码器及其依赖。Full 和 Read 在核心库内采用原生 AC-3、E-AC-3 和 DTS 解码，[OOA 高度解码器](../../src/dts/height.cpp)还原固定 7.1.4 呈现的四路附加信号。[IAMF AAC-LC](../../docs/formats/iamf-oar.md#aac) 由 OOA 解码。FFmpeg 的 AAC 编解码器只在测试参考前缀启用。
 
 [MPEG-H FD 的频谱表](../mpegh-aac/README.md)随源码提供，独立于 FFmpeg 前缀。
 
@@ -55,13 +55,13 @@ ffmpeg -v error -f lavfi \
 
 ## 本地文件配置
 
-为新的输出目录指定 `--with-file-io`，即可在同一版本的 FFmpeg 中构建 libavformat。此选项只追加本地 `file` 协议与 AC-3、E-AC-3、MOV/MP4、Matroska、WAVE 解复用器。网络协议、avdevice 和 FFmpeg 命令行程序均关闭。
+为新的输出目录指定 `--with-file-io`，即可在同一版本的 FFmpeg 中构建 libavformat。文件配方启用本地 `file` 协议与 MOV/MP4、Matroska 解封装器。文件层还使用 libavcodec 的数据包、libavutil 的字典与时间工具。AC-3 / E-AC-3 裸流和 WAVE 使用[原生文件读取](../../src/cli/media.cpp)。网络协议、avdevice 和 FFmpeg 命令行程序均关闭。
 
 [TrueHD 解码](../../docs/formats/truehd.md)由 OOA 还原兼容呈现和第四呈现。[WAVE 写入器](../../src/cli/wave.cpp)直接把平面样本交织为小端 float32，按输出大小使用 RIFF 或 RF64。文件配方省去 FFmpeg 的 TrueHD 解码器、`pcm_f32le` 编码器和 WAVE 复用器。
 
 [Matroska 时间处理](../../src/cli/matroska_timing.hpp)从同一输入读取轨道和 Block 的原始纳秒字段，按文件位置核对 FFmpeg 交付的各个 lace。轨道 `CodecDelay` 按所选节目的 PCM 时钟换算，`DiscardPadding` 按整个 Block 裁剪一次。
 
-安装 CLI 时，`OpenObjectAudio/cli-licenses/ffmpeg.json` 记录其 FFmpeg 输入。使用静态后端的核心库在各库的散列中只列出 avcodec 与 avutil，文件组件另列 avformat。
+安装 CLI 时，`OpenObjectAudio/cli-licenses/ffmpeg.json` 记录其 FFmpeg 输入。在 Full 和 Read 的清单中，`OpenObjectAudioIO.FFmpeg` 记录文件组件的 avformat、avcodec 和 avutil。核心库独立于这些库。
 
 文件 CLI 使用 [Boost.Program_options](https://www.boost.org/library/1.92.0/program_options/) 解析参数，使用 [Boost.JSON](https://www.boost.org/library/1.92.0/json/) 写入逐行 JSON。两者复用 [libear 依赖记录](../libear/pinned.json) 中固定的 Boost 1.92.0 源码归档和 BSL-1.0 许可。Unix 构建入口调用该归档自带的 Boost.Build，保留实际静态库的哈希、构建参数和许可证。
 
@@ -72,7 +72,7 @@ python3 tools/build_cli_boost.py \
   --archive /path/to/boost-1.92.0-b2-nodocs.tar.xz --output /tmp/ooa-cli-boost
 ```
 
-在主库构建参数中指定 `OOA_FFMPEG_PREFIX` 和 `OOA_CLI_BOOST_PREFIX` 指向上述目录，同时提供 `OOA_KISSFFT_PREFIX` 并启用 `OOA_BUILD_JOC_SIGNAL`。目标 `ooa_cli` 生成可执行文件 `ooa`。完整 JOC 场景另需经校验的 [ETSI 表](../etsi/README.md)。AddressSanitizer/UndefinedBehaviorSanitizer 使用独立前缀，FFmpeg 通过 `CFLAGS` 和 `LDFLAGS` 配置，Boost 通过 `--sanitizers` 配置。
+在主库构建参数中指定 `OOA_FFMPEG_PREFIX` 和 `OOA_CLI_BOOST_PREFIX` 指向上述目录，同时提供 `OOA_KISSFFT_PREFIX`，启用 `OOA_EAC3_NATIVE` 和 `OOA_BUILD_JOC_SIGNAL`。目标 `ooa_cli` 生成可执行文件 `ooa`。完整 JOC 场景另需经校验的 [ETSI 表](../etsi/README.md)。AddressSanitizer/UndefinedBehaviorSanitizer 使用独立前缀，FFmpeg 通过 `CFLAGS` 和 `LDFLAGS` 配置，Boost 通过 `--sanitizers` 配置。
 
 ## macOS 动态链接
 
@@ -87,11 +87,11 @@ python3 tools/package_ffmpeg_source.py --archive "$archive" --prefix "$prefix" \
 python3 -B tests/ffmpeg_source_kit.py --archive "$archive" --prefix "$prefix"
 ```
 
-构建收据记录 `linkage`、各库的 ABI 安装名和构建脚本摘要。CMake 校验安装名与链接文件的摘要，以 `@rpath/libav*.N.dylib` 中的文件名安装运行库。libooa 通过 `@loader_path` 在同目录查找依赖。单独安装依赖 FFmpeg 的 `stream-tools` 组件时也会安装相应运行库。
+构建收据记录 `linkage`、各库的 ABI 安装名和构建脚本摘要。CMake 校验安装名与链接文件的摘要，以 `@rpath/libav*.N.dylib` 中的文件名安装运行库。`libooa_io` 通过 `@loader_path` 在同目录查找依赖。单独安装依赖 FFmpeg 的 `stream-tools` 组件时也会安装相应运行库。
 
 [源码包](../../tools/package_ffmpeg_source.py)包含原始 FFmpeg 归档、构建脚本、表提取工具及其固定记录、许可证和构建收据。解包到空目录后按 `BUILD.txt` 重建。[重建测试](../../tests/ffmpeg_source_kit.py)核对两次打包结果、生成数据的完整性、重建使用的全部上游源文件、配置与 ABI 安装名。不同 SDK 或编译器生成的动态库字节可能不同。
 
-安装启用 JOC 的 SDK 后，可用临时目录中的 C11 宿主验证迁移和换库。有文件 CLI 时同时渲染 5.1。安装了传输运行库时，另通过 `ooa streams decode mpegh-fd` 以 7.1.4 自写码流核对频域解码样本。测试从 dyld 读取实际加载路径，检查每个进程只使用一份本地后端。可选的 `--replacement` 指向修改后重建的 FFmpeg 前缀，要求 ABI 安装名保持一致且至少 avcodec 或 avutil 的内容有变化。
+安装启用 JOC 的 SDK 后，可用临时目录中的 C11 宿主验证迁移和换库。有文件 CLI 时同时渲染 5.1。安装了传输运行库时，另通过 `ooa streams decode mpegh-fd` 以 7.1.4 自写码流核对频域解码样本。测试从 dyld 读取实际加载路径，分别检查核心 C 宿主独立运行、文件宿主和 CLI 只加载一份本地文件后端。可选的 `--replacement` 指向修改后重建的 FFmpeg 前缀，要求 ABI 安装名保持一致且至少一项动态库的内容有变化。
 
 ```sh
 python3 -B tests/macos_shared_backend.py --sdk "$sdk"

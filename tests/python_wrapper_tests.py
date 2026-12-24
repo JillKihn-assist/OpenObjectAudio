@@ -1465,8 +1465,9 @@ class WrapperTests(unittest.TestCase):
 
     def test_clone_and_preroll_require_negotiated_entries(self):
         features = self.library.capabilities()
-        for feature in ("dts_uhd_objects", "scene_render", "scene_binaural"):
+        for feature in ("dts_decode", "dts_uhd_objects", "scene_render", "scene_binaural"):
             self.assertEqual(self.library.can_clone(feature), features[feature])
+        self.assertEqual(self.library.capability_report()["dts_clone"], features["dts_decode"])
         # Ask the real library for shorter prefixes. Even a complete pointer
         # must be ignored if the provider advertises the previous minor.
         entry = self.library._dll.ooa_get_api
@@ -1487,6 +1488,7 @@ class WrapperTests(unittest.TestCase):
                 short = ooa.Library(library_path)
                 self.assertEqual(short.can_clone("scene_render"), renderer and features["scene_render"])
                 self.assertEqual(short.can_clone("dts_uhd_objects"), dts and features["dts_uhd_objects"])
+                self.assertEqual(short.can_clone("dts_decode"), dts and features["dts_decode"])
                 self.assertFalse(short.can_clone_dts_native_core())
                 if minor < 13:
                     with self.assertRaises(ooa.CapabilityError):
@@ -1711,7 +1713,7 @@ def uhd_drc_profiles():
 
 
 class DtsAceTests(unittest.TestCase):
-    """Full mixes with an analytic signal oracle, independent of the Core and DCA backends."""
+    """Full mixes with an analytic signal oracle independent of the decoder."""
 
     @classmethod
     def setUpClass(cls):
@@ -2426,23 +2428,65 @@ class DtsReaderTests(unittest.TestCase):
                             block = renderer.process(frame)
                             self.assertEqual(block.planes, scene.planes)
 
-    def test_compatibility_recovery_is_reported_per_frame(self):
+    def test_cold_and_warm_xll_residual(self):
         self.require("dts_fixed_heights")
-        with self.library.dts_reader(input_mode="access_unit", presentation="compatibility_bed") as reader:
-            cold, warm = reader.decode([self.residual, self.residual])
-        with cold, warm:
-            self.assertTrue(cold.dts_info().compatibility_fallback)
-            self.assertFalse(warm.dts_info().compatibility_fallback)
-            self.assertNotEqual(cold.copy().planes, warm.copy().planes)
+        # The first XLL set adds a signed 24-bit ramp to the Core centre.
+        # Decode just the Core bytes to isolate the synthesis filter history.
+        core, _ = dts_embedded.split(self.residual)
+        with self.library.dts_reader(input_mode="access_unit") as reader:
+            bases = self.collect_dts(reader.decode([core, core]))
+        self.assertNotEqual(bases[0][2].planes[2], bases[1][2].planes[2])
+        for presentation, heights in (("auto", True), ("compatibility_bed", False)):
+            with self.subTest(presentation=presentation), self.library.dts_reader(
+                    input_mode="access_unit", presentation=presentation) as reader:
+                actual = self.collect_dts(reader.decode([self.residual, self.residual]))
+                self.assertEqual(len(actual), 2)
+                for (_, meta, scene), (_, _, base) in zip(actual, bases):
+                    self.assertEqual(meta, ooa.dts.DtsInfo("hd_ma_x", False, heights, len(self.residual)))
+                    centre = array.array("f", (a + b for a, b in zip(base.planes[2], self.coded_plane(0))))
+                    self.assertEqual(scene.planes[2], centre)
+                    expected = tuple(self.coded_plane(c) for c in range(8, 12)) if heights else ()
+                    self.assertEqual(scene.planes[8:], expected)
+
+    def test_buffered_xll_respects_selected_presentation(self):
+        self.require("dts_decode")
+        units = self.d1_units[:2] * 2
+        packets = dts_embedded.aligned_units(units, 1, buffered=True)
+        for mode in ("auto", "compatibility_bed", "hd_mode1_v1", "hd_objects_v1"):
+            with self.subTest(mode=mode), self.library.dts_reader(
+                    presentation=mode, input_mode="access_unit") as reader:
+                expected = self.collect_dts(reader.decode(units))
+                reader.reset(epoch=0)
+                if mode in ("auto", "compatibility_bed"):
+                    _, first = reader.push(packets[0])
+                    with first:
+                        self.assertTrue(first.dts_info().compatibility_fallback)
+                        self.assertEqual((first.dts_info().profile, first.info().signal_count), ("core", 6))
+                    with self.assertRaises(ooa.Error) as incomplete:
+                        reader.finish()
+                    self.assertEqual(incomplete.exception.status_name, "truncated")
+                else:
+                    with self.assertRaises(ooa.Error) as missing:
+                        reader.push(packets[0])
+                    self.assertEqual((missing.exception.status_name, missing.exception.diagnostic["stage"]),
+                                     ("unsupported", "reconstruction"))
+                reader.reset(epoch=7, start_sample=512, source_byte_offset=len(packets[0]))
+                reader.preroll(packets[0])
+                with reader.clone(0) as branch:
+                    reader.close()
+                    actual = self.collect_dts(branch.decode(packets[1:]))
+                self.assertEqual(len(actual), len(packets) - 1)
+                position = len(packets[0])
+                for (offset, meta, scene), (_, original, reference), packet in zip(actual, expected[1:], packets[1:]):
+                    self.assertEqual(offset, position)
+                    position += len(packet)
+                    self.assertEqual((meta.profile, meta.compatibility_fallback), (original.profile, False))
+                    self.assertEqual((meta.exss_core_aus, meta.access_unit_bytes), (1, len(packet)))
+                    self.assertEqual(scene, reference)
 
     def test_preroll_recovers_residual_at_selected_origin(self):
         self.require("dts_fixed_heights", minor=12)
         fixed = self.raw[:self.size]
-        with self.library.dts_reader(input_mode="access_unit") as reader:
-            with self.assertRaises(ooa.Error) as cold:
-                reader.push(self.residual)
-            self.assertEqual((cold.exception.status_name, cold.exception.diagnostic["stage"]),
-                             ("unsupported", "reconstruction"))
         for presentation, channels in (("auto", 12), ("compatibility_bed", 8)):
             with self.library.dts_reader(input_mode="access_unit", presentation=presentation) as sequential:
                 first, second = sequential.decode([fixed, self.residual])
@@ -2647,10 +2691,14 @@ class DtsReaderTests(unittest.TestCase):
                 (self.hd_51, 6, "explicit", 24, ([(0, 25.5)], [(-30, 0)])),
                 (self.hd_position, 12, "position", 20, ([(-34.5, 12), (34.5, 12)], [(-30, 0), (30, 0)]))):
             with self.library.dts_reader(presentation="hd_objects_v1") as reader:
-                with self.assertRaises(ooa.Error) as failed:
-                    reader.clone(1)
-                self.assertEqual(failed.exception.status_name, "unsupported")
-                first, second = reader.decode([raw])
+                frames = reader.decode([raw])
+                first = next(frames)
+                with reader.clone(0) as branch:
+                    second, = frames
+                    restored, = branch.decode([])
+                    with restored:
+                        self.assertEqual(restored.dts_info(), second.dts_info())
+                        self.assertEqual(restored.copy(), second.copy())
             for au, frame in enumerate((first, second)):
                 with self.subTest(channels=channels, fold=fold, au=au), frame:
                     meta, scene = frame.dts_info(), frame.copy()
@@ -2779,14 +2827,18 @@ class DtsReaderTests(unittest.TestCase):
             cases.append(("native_hra_v1", self.hra))
         if self.native_express:
             cases.append(("native_express_v1", self.express))
-        with self.library.dts_reader(presentation="native_auto_v1") as reader:
-            for mode, raw in cases:
-                with self.subTest(mode=mode), self.library.dts_reader(presentation=mode) as explicit:
-                    expected = self.collect_dts(explicit.decode([raw]))
-                    self.assertTrue(any(any(p) for _, _, scene in expected for p in scene.planes))
-                    reader.reset(epoch=0)
-                    chunks = (raw[i:i + 37] for i in range(0, len(raw), 37))
-                    self.assertEqual(self.collect_dts(reader.decode(chunks)), expected)
+        selectors = ["native_auto_v1"]
+        if self.features["dts_decode"]:
+            selectors.extend(("auto", "compatibility_bed"))
+        for selector in selectors:
+            with self.library.dts_reader(presentation=selector) as reader:
+                for mode, raw in cases:
+                    with self.subTest(selector=selector, mode=mode), self.library.dts_reader(presentation=mode) as explicit:
+                        expected = self.collect_dts(explicit.decode([raw]))
+                        self.assertTrue(any(any(p) for _, _, scene in expected for p in scene.planes))
+                        reader.reset(epoch=0)
+                        chunks = (raw[i:i + 37] for i in range(0, len(raw), 37))
+                        self.assertEqual(self.collect_dts(reader.decode(chunks)), expected)
 
     def test_native_auto_codec_change_requires_reset(self):
         if not self.library.capability_report().get("dts_native_auto"):
@@ -2916,9 +2968,9 @@ class DtsReaderTests(unittest.TestCase):
                 self.assertEqual(frame.copy().planes[8:], tuple(self.coded_plane(ch) for ch in range(8, 12)))
             self.assertNotEqual(cold.copy().planes[2], warm.copy().planes[2])
             if self.features["dts_fixed_heights"]:
-                with self.library.dts_reader(input_mode="access_unit") as dca:
-                    dca.preroll(self.residual)
-                    with next(dca.decode([self.residual])) as reference:
+                with self.library.dts_reader(input_mode="access_unit") as automatic:
+                    automatic.preroll(self.residual)
+                    with next(automatic.decode([self.residual])) as reference:
                         self.assertEqual(warm.copy().planes, reference.copy().planes)
 
     def test_native_hd_objects(self):
@@ -3118,7 +3170,13 @@ class DtsReaderTests(unittest.TestCase):
     def test_exss_core_span_preroll_and_snapshot(self):
         if not self.native_core or self.library.abi < (1, 46):
             self.skipTest("requires split ExSS Core frames")
-        mode = "native_core_v1"
+        self.check_core_span_preroll_and_snapshot("native_core_v1")
+        if self.library.can_clone("dts_decode"):
+            for mode in ("auto", "compatibility_bed"):
+                with self.subTest(mode=mode):
+                    self.check_core_span_preroll_and_snapshot(mode)
+
+    def check_core_span_preroll_and_snapshot(self, mode):
         head, target, tail = [dts_embedded.split_core(c, 4) for c in self.spans[4]]
         with self.library.dts_reader(presentation=mode, input_mode="access_unit") as reader:
             reference = self.collect_dts(reader.decode(head + target + tail))
@@ -3206,7 +3264,9 @@ class DtsReaderTests(unittest.TestCase):
                     self.assertEqual(frame.planes, (stereo.planes[ch],))
 
     def check_exss_aligned_history(self, mode, ordinary, packets):
-        opts = dict(presentation=mode, exss_presentation=0, start_sample=-32, source_byte_offset=91)
+        opts = dict(presentation=mode, start_sample=-32, source_byte_offset=91)
+        if mode in ooa.dts.NATIVE_PRESENTATIONS:
+            opts["exss_presentation"] = 0
         with self.library.dts_reader(**opts, input_mode="access_unit") as reader:
             reference = self.collect_dts(reader.decode(ordinary))
         # After preroll the initial Core contributes 4, 3 or 1 physical
@@ -3231,10 +3291,10 @@ class DtsReaderTests(unittest.TestCase):
                         if mode == "native_exss_mix_v1":
                             self.assertEqual(meta.exss_xll, ooa.dts.DtsExssXll(3, int(first == 0), 0, 0))
                             self.assertEqual(meta.compatibility_fallback, first == 0)
-                        if mode in ("native_fixed_heights_v1", "native_hd_objects_v1"):
+                        if mode in ("native_fixed_heights_v1", "native_hd_objects_v1", "hd_mode1_v1", "hd_objects_v1"):
                             self.assertTrue(meta.standard_heights)
                             self.assertEqual(len(scene.elements[0].speakers), 12)
-                        if mode == "native_hd_objects_v1":
+                        if mode in ("native_hd_objects_v1", "hd_mode1_v1", "hd_objects_v1"):
                             self.assertEqual(meta.hd_static_fields, first == 0)
                             self.assert_split_points(scene, meta, reference[first:end])
                         self.assert_split_pcm(scene, reference[first:end])
@@ -3286,10 +3346,12 @@ class DtsReaderTests(unittest.TestCase):
     def test_exss_spatial_span_history(self):
         if not self.native_core or self.library.abi < (1, 48):
             self.skipTest("requires spatial presentations with split Core frames")
-        for case, mode, units in (("moving D4", "native_hd_objects_v1", self.d4_units),
-                                  ("mixed D1 folds", "native_hd_objects_v1", self.d1_units * 2),
-                                  ("fixed residual", "native_fixed_heights_v1", (self.residual,) * 8)):
-            with self.subTest(case=case):
+        cases = [("native_hd_objects_v1", self.d4_units), ("native_hd_objects_v1", self.d1_units * 2),
+                 ("native_fixed_heights_v1", (self.residual,) * 8)]
+        if self.library.can_clone("dts_decode"):
+            cases.extend([("hd_mode1_v1", self.d1_units[:2] * 4), ("hd_objects_v1", self.d4_units)])
+        for mode, units in cases:
+            with self.subTest(mode=mode, first_unit_bytes=len(units[0])):
                 self.check_exss_aligned_history(mode, units, dts_embedded.aligned_units(units, 4))
 
     def test_exss_object_group_boundaries(self):
@@ -3888,9 +3950,6 @@ class DtsReaderTests(unittest.TestCase):
                 self.assertEqual([(e.kind, len(e.speakers)) for e in bed.copy().elements], [("direct_speakers", 8)])
         split = meta.access_unit_bytes
         with self.library.dts_reader(presentation="hd_mode1_v1", input_mode="access_unit") as reader:
-            with self.assertRaises(ooa.Error) as failed:
-                reader.clone(1)
-            self.assertEqual(failed.exception.status_name, "unsupported")
             first, second = reader.decode([raw[:split], raw[split:]])
             with first, second:
                 full = first.dts_info()
@@ -3908,7 +3967,9 @@ class DtsReaderTests(unittest.TestCase):
                         self.assertEqual(first.dts_info(), expected)
                 reader.reset(epoch=0, start_sample=512, source_byte_offset=split)
                 reader.preroll(raw[:split])
-                target, = reader.decode([raw[split:]])
+                with reader.clone(0) as branch:
+                    reader.close()
+                    target, = branch.decode([raw[split:]])
                 with target:
                     info = target.info()
                     self.assertEqual((info.access_unit, info.source_byte_offset), (0, split))

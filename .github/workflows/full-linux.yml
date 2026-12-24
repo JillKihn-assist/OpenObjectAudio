@@ -44,12 +44,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # FFmpeg measures the local DTS response. Poppler reads the two ETSI PDFs.
+      - name: Native codec table tools
+        if: matrix.config != 'adm-read'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
+
       # The workflow fetches each pinned archive from the source recorded by the
       # repository and checks its SHA-256. build_sdk.py itself never downloads.
       # Materials without a release archive are `git archive` tars of a pinned
       # commit, limited to the recorded paths and written with LF line endings.
       - name: Fetch pinned materials
-        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials"
+        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config ${{ matrix.config }}
 
       # A new runner image needs a new primary key for rebuilt prefixes.
       - name: Identify runner image
@@ -92,10 +99,6 @@ jobs:
       - name: Build native AC-3, E-AC-3, MPEG-H FD, DTS and IAMF without FFmpeg
         if: matrix.config == 'full' && matrix.variant == 'release' && matrix.slug == 'make'
         run: |
-          if ! command -v pdftotext >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y poppler-utils
-          fi
           bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config core --with-eac3-aht --with-dts-core --with-iamf
           python3 tools/build_sdk.py build --config core --with-eac3-aht --with-dts-core --with-iamf \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
@@ -323,4 +326,4 @@ jobs:
         run: |
           report="$RUNNER_TEMP/build/full-${{ matrix.variant }}/ooa-sdk-build.json"
           if [ -f "$report" ]; then python3 tools/build_sdk.py prune --cache ~/ooa-cache --keep "$report"; fi
-          rm -rf ~/ooa-cache/etsi-joc-tables ~/ooa-cache/etsi-isf-tables
+          rm -rf ~/ooa-cache/etsi-{joc,isf,eac3-aht,dts}-tables

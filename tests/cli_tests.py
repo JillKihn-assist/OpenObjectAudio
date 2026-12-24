@@ -8,8 +8,12 @@ from fractions import Fraction
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from verify_audio import FloatWave  # noqa: E402
 
 
 def native_profiles(abi_minor):
@@ -270,9 +274,11 @@ class FileConsumerTests(unittest.TestCase):
         return [json.loads(row) for row in Path(str(path) + ".jsonl").read_text().splitlines()]
 
     def assert_wave(self, path, channels, count):
-        fields = subprocess.check_output([fixture, "wave", path], text=True).split()
-        self.assertEqual(list(map(int, fields[:3])), [48000, channels, count])
-        return int(fields[3])
+        with FloatWave(path) as wave:
+            self.assertEqual((wave.sample_format, wave.sample_rate, wave.channels, wave.frames),
+                             ("float32", 48000, channels, count))
+            self.assertEqual(len(wave.read(count)), channels * count * 4)
+            return wave.channel_mask or 0
 
     def catalog(self, path):
         return [json.loads(row) for row in self.run_cli("tracks", path).stdout.splitlines()]
@@ -348,6 +354,121 @@ class FileConsumerTests(unittest.TestCase):
     def assert_missing_programme(self, result, *, au, sample):
         diagnostic, = (json.loads(row) for row in result.stderr.splitlines() if row.startswith(b"{"))
         self.assertEqual((diagnostic["status"], diagnostic["au"], diagnostic["sample"]), (-4, au, sample))
+
+    def test_mov_box_size_can_start_with_ac3_sync(self):
+        # Use a sparse leading free box. Both samples follow its end.
+        size = 0x0b770000
+        original = mp4(self.raw.read_bytes(), 0, 3072)
+        start = int.from_bytes(original[:4], "big")
+        body = bytearray(original[start:])
+        position = body.index(b"stco") + 12
+        for entry in (position, position + 4):
+            offset, = struct.unpack_from(">I", body, entry)
+            struct.pack_into(">I", body, entry, offset + size - start)
+        movie = self.work / "leading-box.mov"
+        with movie.open("wb") as data:
+            data.write(struct.pack(">I4s", size, b"free"))
+            data.seek(size)
+            data.write(body)
+        track, = self.catalog(movie)
+        self.assertEqual((track["codec"], track["sample_rate"]), ("eac3", 48000))
+        first, = self.catalogue(movie)
+        self.assertEqual(first["programme"], 0)
+
+    def test_raw_identification_and_offsets_across_word_orders(self):
+        # Put a swapped syncframe first, use a misleading suffix and cross 64 KiB mid-frame.
+        mono = Path(__file__).with_name("c_api_mono.ac3")
+        for source, codec, kind, rate, channels, pairs in (
+                (mono, "ac3", "ac3_core", 48000, 1, 1),
+                (ROOM_44100, "eac3", "independent", 44100, 5, 55)):
+            with self.subTest(codec=codec):
+                count = pairs * 2
+                frame = source.read_bytes()
+                swapped = bytearray(frame)
+                swapped[::2], swapped[1::2] = frame[1::2], frame[::2]
+                raw = self.work / f"{codec}.mkv"
+                raw.write_bytes((swapped + frame) * pairs)
+                track, = self.catalog(raw)
+                self.assertEqual((track["stream"], track["codec"], track["sample_rate"], track["channels"]),
+                                 (0, codec, rate, channels))
+                programme, = self.catalogue(raw, "--stream", 0)
+                self.assertEqual((programme["programme"], programme["stream_type"], programme["sample_rate"]),
+                                 (0, kind, rate))
+                self.run_cli("programmes", raw, "--stream", 1, ok=False)
+
+                rows = self.inspect(raw)
+                offset = 0
+                for packet in (r for r in rows if r["type"] == "packet"):
+                    self.assertEqual((packet["file_position"], packet["elementary_offset"]), (offset, offset))
+                    self.assertTrue(packet["source_offset_is_file"] and packet["file_position_is_payload"])
+                    self.assertTrue(all(packet[k] is None for k in
+                                        ("pts", "dts", "duration_ticks", "start_sample", "sample_count")))
+                    offset += packet["bytes"]
+                self.assertEqual(offset, count * len(frame))
+                frames = [r for r in rows if r["type"] == "frame"]
+                self.assertEqual([(f["source_byte"], f["start_sample"]) for f in frames],
+                                 [(i * len(frame), i * 1536) for i in range(count)])
+                if codec == "eac3":
+                    self.assertEqual([f["inspect_joc_source"]["word_swapped"] for f in frames],
+                                     [True, False] * pairs)
+
+                normal = self.work / codec
+                normal.write_bytes(frame * count)
+                reference, output = normal.with_suffix(".wav"), raw.with_suffix(".mixed.wav")
+                self.run_cli("decode", normal, "--base", "-o", reference)
+                self.run_cli("decode", raw, "--stream", 0, "--base", "-o", output)
+                pcm = memoryview(wav_payload(output))
+                self.assertEqual(len(pcm), count * 1536 * channels * 4)
+                self.assertTrue(any(pcm))
+                self.assertEqual(pcm, memoryview(wav_payload(reference)))
+
+    def test_raw_truncated_first_payload_reports_the_syncframe(self):
+        raw = self.work / "fragment"
+        for source in (Path(__file__).with_name("c_api_mono.ac3"), ROOM_44100):
+            frame = source.read_bytes()
+            swapped = b"".join(frame[i:i+2][::-1] for i in range(0, 6, 2))
+            for data, expected in ((frame[:-1], "truncated_frame"), (frame[:5], "truncated_header"),
+                                   (swapped[:5], "truncated_header"), (frame[:5] + b"\xff", "unsupported_bitstream_id")):
+                with self.subTest(source=source.name, data=data[:6]):
+                    raw.write_bytes(data)
+                    error = self.catalogue_failure(raw)
+                    self.assertEqual((error["error"], error["elementary_offset"]), (expected, 0))
+
+    def test_programme_catalogue_stops_after_lookahead_within_a_packet(self):
+        frame = Path(__file__).with_name("c_api_mono.ac3").read_bytes()
+        fmt = struct.pack("<HHIIHHH", 0x2000, 1, 48000, 4000, 3840, 16, 0)
+        source = self.work / "lookahead.wav"
+        source.write_bytes(wave_with_fact(fmt, 3072, frame * 2 + b"broken"))
+        self.assert_catalogue(self.catalogue(source), 0, [("ac3_core", 0)], time_groups=1, syncframes=1)
+        self.run_cli("inspect", source, ok=False)
+
+    def test_programme_catalogue_needs_only_the_next_primary_header(self):
+        ac3 = Path(__file__).with_name("c_api_mono.ac3").read_bytes()
+        eac3 = Path(__file__).with_name("c_api_room.ec3").read_bytes()
+        fmt = struct.pack("<HHIIHHH", 0x2000, 1, 48000, 4000, 3840, 16, 0)
+        swapped = b"".join(ac3[i:i+2][::-1] for i in range(0, 8, 2))
+        for name, data, kind in (
+                ("raw", ac3 + ac3[:7], "ac3_core"),
+                ("swapped.wav", wave_with_fact(fmt, 3072, ac3 + swapped), "ac3_core"),
+                ("split.mka", matroska([(0, eac3 + eac3[:2], 0), (32, eac3[2:6], 0)]), "independent")):
+            with self.subTest(name=name):
+                path = self.work / name
+                path.write_bytes(data)
+                self.assert_catalogue(self.catalogue(path), 0, [(kind, 0)], time_groups=1, syncframes=1)
+                output = self.work / (name + "-pcm.wav")
+                self.run_cli("decode", path, "--base", "-o", output, ok=False)
+                self.assertFalse(output.exists())
+
+        # Dependent and nonzero independent substreams still belong to the first AU.
+        for stream in (0x40, 0x08):
+            header = bytearray(eac3[:6])
+            header[2] |= stream
+            self.raw.write_bytes(eac3 + header)
+            error = self.catalogue_failure(self.raw)
+            self.assertEqual((error["error"], error["elementary_offset"]), ("truncated_frame", len(eac3)))
+        self.raw.write_bytes(eac3 + eac3[:5])
+        error = self.catalogue_failure(self.raw)
+        self.assertEqual((error["error"], error["elementary_offset"]), ("truncated_header", len(eac3)))
 
     def test_raw_programmes_select_distinct_pcm_and_source_offsets(self):
         path, groups = self.programmes()
@@ -587,6 +708,8 @@ class FileConsumerTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 core = self.work / f"{mode}.ac3"
                 subprocess.run([fixture, mode, core], check=True)
+                track, = self.catalog(core)
+                self.assertEqual(track["codec"], "eac3" if dependents else "ac3")
                 self.assert_catalogue(self.catalogue(core), 0, [("ac3_core", dependents)],
                                       time_groups=1, syncframes=1 + dependents)
 
@@ -1697,6 +1820,7 @@ class FileConsumerTests(unittest.TestCase):
             self.run_cli("decode", path, "--base", "-o", out)
         self.assertEqual(wav_payload(a), wav_payload(b))
         rows = self.rows(b)
+        self.assertEqual(rows[0]["duration"], {"ticks": 6144, "num": 1, "den": 48000})
         packet, = (r for r in rows if r["type"] == "packet")
         self.assertEqual(packet["sample_count"], 6144)
         self.assertTrue(packet["file_position_is_payload"])
@@ -1731,6 +1855,46 @@ class FileConsumerTests(unittest.TestCase):
             self.assertEqual(packet["start_sample"], owners[0]["start_sample"])
             file_pos = packet["file_position"]
             self.assertEqual(path.read_bytes()[file_pos:file_pos+size], payload[pos:pos+size])
+
+    def test_pcm_track_reports_riff_byte_order_and_container_width(self):
+        for signature, order, endian in ((b"RIFF", "<", "le"), (b"RIFX", ">", "be")):
+            for tag, bits, codec in ((1, 20, "pcm_s24"), (3, 32, "pcm_f32")):
+                with self.subTest(signature=signature, bits=bits):
+                    align = (bits + 7) // 8
+                    fmt = struct.pack(order + "HHIIHH", tag, 1, 48000, 48000 * align, align, bits)
+                    body = b"WAVEfmt " + struct.pack(order + "I", len(fmt)) + fmt
+                    body += b"data" + struct.pack(order + "I", 2 * align) + bytes(2 * align)
+                    path = self.work / "pcm.wav"
+                    path.write_bytes(signature + struct.pack(order + "I", len(body)) + body)
+                    track, = self.catalog(path)
+                    self.assertEqual((track["codec"], track["sample_rate"]), (codec + endian, 48000))
+
+    def test_wave_64bit_extent_and_track_clock(self):
+        frame = Path(__file__).with_name("c_api_room.ec3").read_bytes()
+        payload = frame * 15
+        self.raw.write_bytes(payload)
+        reference = self.work / "reference.wav"
+        self.run_cli("decode", self.raw, "--base", "-o", reference)
+        fmt = struct.pack("<HHIIHHHHI", 0xfffe, 5, 48000, 13500, 2, 16, 22, 16, 0)
+        fmt += bytes.fromhex("af87fba7022dfb42a4d405cd93843bdd")
+        sentinel = 0xffffffff
+        tail = b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"fact" + struct.pack("<II", 4, sentinel)
+        tail += b"data" + struct.pack("<I", sentinel) + payload + b"JUNK\x03\0\0\0abc\0"
+        ds64 = b"ds64" + struct.pack("<IQQQI", 28, 40 + len(tail), len(payload), 15 * 1536, 0)
+        path = self.work / "wrapped"
+        for form in (b"RF64", b"BW64"):
+            with self.subTest(form=form):
+                path.write_bytes(form + struct.pack("<I", sentinel) + b"WAVE" + ds64 + tail + frame)
+                track, = self.catalog(path)
+                self.assertEqual((track["codec"], track["sample_rate"], track["channels"]), ("eac3", 48000, 5))
+                output = self.work / "decoded.wav"
+                self.run_cli("decode", path, "--base", "-o", output, "--overwrite")
+                self.assertEqual(wav_payload(output), wav_payload(reference))
+                rows = self.rows(output)
+                self.assertEqual(rows[0]["duration"], {"ticks": 15 * 1536, "num": 1, "den": 48000})
+                packets = [r for r in rows if r["type"] == "packet"]
+                self.assertEqual(sum(p["bytes"] for p in packets), len(payload))
+                self.assertEqual(sum(p["sample_count"] for p in packets), 15 * 1536)
 
     def test_timestamped_packet_spans_aus(self):
         subprocess.run([fixture, "short", self.raw], check=True)
@@ -1769,6 +1933,9 @@ class FileConsumerTests(unittest.TestCase):
             path = self.work / f"signed-{channels}.wav"
             subprocess.run([fixture, f"signed-{channels}", path], check=True)
             mask = self.assert_wave(path, channels, 11)
+            track, = self.catalog(path)
+            self.assertEqual((track["codec"], track["channels"], track["codec_supported"]),
+                             ("pcm_f32le", channels, False))
             expected = [(1 if channel % 2 == 0 else -1) * (32 * channel + sample)
                         for sample in range(1, 12) for channel in range(channels)]
             self.assertEqual(wav_payload(path), struct.pack("<" + "f" * len(expected), *expected))

@@ -75,6 +75,30 @@ void decoded_beds() {
     presentation(DtsDecoder{}.decode(bytes), 12);
 }
 
+// C, L, R, Cs, Lsr, Rsr, Lss, Rss are coded in mask order. Both
+// original selectors place Cs after the two surround pairs in playback.
+void extended_bed_identity() {
+    using enum SpeakerRole;
+    Bytes body;
+    append_sets(body, {{8, 0, 0x7c7}}, 24);
+    const auto bytes = wrap_xll(xll_frame(body, 1), 8, 24, false, true, 512, true, std::nullopt);
+    const std::vector expected{front_left, front_right, centre, side_left, side_right,
+                               rear_left, rear_right, back_centre};
+    constexpr unsigned coded[]{1, 2, 0, 6, 7, 4, 5, 3};
+    for (auto mode : {DtsPresentation::automatic, DtsPresentation::compatibility_bed}) {
+        const auto pcm = DtsDecoder{mode}.decode(bytes);
+        CHECK(pcm && pcm.speakers == expected);
+        const auto scene = bind_dts_scene(pcm, epoch, 0);
+        CHECK(scene);
+        for (unsigned ch = 0; ch < expected.size(); ++ch) {
+            const auto* plane = scene.frame->plane(SignalId{static_cast<unsigned>(expected[ch]) + 1});
+            CHECK(plane && plane->samples.size() == 512);
+            for (unsigned i = 0; i < 512; ++i)
+                CHECK(plane->samples[i] * 0x1p23 == sample(coded[ch], i));
+        }
+    }
+}
+
 void ownership_and_identity() {
     DtsPcmResult pcm{.profile = DtsPcmProfile::core_96_24, .sample_rate = 96000, .frames = 2, .channels = 2,
                      .speakers = {SpeakerRole::front_left, SpeakerRole::front_right},
@@ -111,6 +135,7 @@ void invalid_input() {
 
 int main() {
     decoded_beds();
+    extended_bed_identity();
     ownership_and_identity();
     invalid_input();
 }

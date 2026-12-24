@@ -125,12 +125,9 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
                 std::swap(words[i], words[i + 1]);
             frame = words;
         }
-        // ETSI TS 102 366, acmod. Each time group repeats the same
-        // configuration. Dependent streams may add or replace channels.
-        if (!offset && au.info.independent_substreams == 1 && !au.info.dependent_substreams) {
-            constexpr unsigned channels[]{2, 1, 2, 3, 3, 4, 4, 5};
-            source_channels = channels[header.audio_coding_mode] + header.lfe_on;
-        }
+        // A single independent stream repeats its configuration in each time group.
+        if (!offset && au.info.independent_substreams == 1 && !au.info.dependent_substreams)
+            source_channels = header.channel_count();
         if (header.stream_type == Eac3StreamType::ac3_core) {
             if (au.info.syncframe_count != 1)
                 return {"AC-3 requires one standalone syncframe", header.frame_bytes};

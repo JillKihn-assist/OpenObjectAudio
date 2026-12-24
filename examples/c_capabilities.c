@@ -45,10 +45,9 @@ static void print_string(const char* text) {
     putchar('"');
 }
 
-static _Bool native_auto(const ooa_api_v1* api, uint32_t flags) {
-    if (api->abi_minor < 101) return 0;
+static _Bool dts_supported(const ooa_api_v1* api, uint32_t flags) {
     const ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_DECODE,
-                                        .required_flags = OOA_DTS_NATIVE_AUTO | flags};
+                                        .required_flags = flags};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     return api->query_capability(&query, &info) == OOA_OK && info.supported;
 }
@@ -98,8 +97,13 @@ int main(void) {
         fputs(",\"library_path\":", stdout);
         print_string(ooa_loaded_library(&api));
     }
-    printf(",\"dts_native_auto\":%s,\"dts_native_auto_clone\":%s",
-           native_auto(&api, 0) ? "true" : "false", native_auto(&api, OOA_SCENE_CLONEABLE) ? "true" : "false");
+    const _Bool clone = api.abi_minor >= 10 &&
+        api.written_size >= offsetof(ooa_api_v1, dts_clone) + sizeof(api.dts_clone) && api.dts_clone;
+    printf(",\"dts_clone\":%s,\"dts_native_auto\":%s,\"dts_native_auto_clone\":%s",
+           clone && dts_supported(&api, OOA_SCENE_CLONEABLE) ? "true" : "false",
+           api.abi_minor >= 101 && dts_supported(&api, OOA_DTS_NATIVE_AUTO) ? "true" : "false",
+           api.abi_minor >= 101 && clone && dts_supported(&api, OOA_DTS_NATIVE_AUTO | OOA_SCENE_CLONEABLE)
+               ? "true" : "false");
     fputs(",\"features\":{", stdout);
     for (int feature = 0; feature < FEATURE_COUNT; ++feature) {
         printf("%s\"%s\":%s", feature ? "," : "", feature_names[feature], supported[feature] ? "true" : "false");

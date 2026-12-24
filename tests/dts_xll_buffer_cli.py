@@ -130,6 +130,33 @@ class BufferedXll(unittest.TestCase):
                                  clip(pcm, 1000, 1220, 6) + clip(pcm, 0, 33, 6))
                 self.assertEqual(report[0]["xll_preroll_samples"], 512)
 
+    def test_hd_objects_start_at_lossless(self):
+        if not (self.caps["dts_clone"] and self.caps["dts_hd_expanded_sources"]):
+            self.skipTest("requires native checkpoints for DTS-HD Objects")
+        profile = "--dts-hd-objects"
+        start = "--dts-start-at-xll"
+        schedule = self.work / "hd-ranges.tsv"
+        cuts = [(505, 27), (0, 33), (1000, 220), (0, 33)]
+        schedule.write_text("".join(f"{a} {n}\n" for a, n in cuts), encoding="ascii")
+        for src in self.sources:
+            with self.subTest(source=src.name):
+                # The initial Core has no object scene. Explicitly consume
+                # its pending XLL bytes before placing the first checkpoint.
+                rejected = subprocess.run([cli, "inspect", src, profile], capture_output=True)
+                self.assertEqual(rejected.returncode, 1)
+                header, *frames, end = rows(self.invoke(cli, "inspect", src, profile, start))
+                self.assertEqual((header["codec"], header["xll_preroll_aus"], header["xll_preroll_samples"]),
+                                 ("dts_hd_objects_v1", 1, 512))
+                self.assertEqual((frames[0]["au"], frames[0]["start_sample"], end["frames"]), (1, 512, 7))
+                self.assertEqual([f["au"] for f in frames if f["hd_core_residual"]], [2])
+                if self.caps["dts_hd_seek"] and self.caps["scene_adapt_bed"]:
+                    expected, _ = self.render(src, "5.1", start)
+                    actual, report = self.render(src, "5.1", start, "--ranges", schedule, "--interval", "512",
+                                                 profile=profile)
+                    self.assertEqual(actual, b"".join(clip(expected, a, a + n, 6) for a, n in cuts))
+                    self.assertEqual([r["decoder_preroll_frames"] for r in report if r["type"] == "range"],
+                                     [0] * len(cuts))
+
     def test_buffer_declared_before_first_split(self):
         track = hd(self.work / "d4-pbr-prefetch.dts")
         src = self.work / "ahead.mp4"
@@ -204,10 +231,10 @@ class BufferedXll(unittest.TestCase):
                 self.assertEqual(result, dict(report, frames=3584, access_units=7, preroll_units=1))
                 self.assertTrue(pcm == clip(full, 512, 4096), "XLL bed differs after preroll")
 
-    def render(self, src, target, *options):
+    def render(self, src, target, *options, profile=OBJECTS):
         wave = self.work / "out.wav"
         flags = () if target == "binaural" else ("--adapt-bed",)
-        self.invoke(cli, "render", src, OBJECTS, "--target", target, *flags, *options, "-o", wave, "--overwrite")
+        self.invoke(cli, "render", src, profile, "--target", target, *flags, *options, "-o", wave, "--overwrite")
         return wav_payload(wave), rows(wave.with_suffix(".wav.jsonl").read_text(encoding="utf-8"))
 
     def check_seek(self, target, channels):

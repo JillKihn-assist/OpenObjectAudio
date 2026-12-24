@@ -28,6 +28,13 @@ struct InputError : std::runtime_error {
         : std::runtime_error(message), status(code), stage(operation), offset(pos) {}
 };
 
+// A malformed first header can fail before the programme reader receives any bytes.
+struct RawHeaderError : InputError {
+    ooa::Eac3Error detail;
+    RawHeaderError(ooa_status code, ooa::Eac3Error error, const char *message)
+        : InputError(code, "framing", 0, message), detail(error) {}
+};
+
 struct PacketDelete {
     void operator()(AVPacket *p) const { av_packet_free(&p); }
 };
@@ -35,12 +42,18 @@ using Packet = std::unique_ptr<AVPacket, PacketDelete>;
 Packet make_packet();
 
 struct InputContextDelete {
-    void operator()(AVFormatContext *p) const { avformat_close_input(&p); }
+    void operator()(AVFormatContext *p) const {
+        if (p->iformat) avformat_close_input(&p);
+        else avformat_free_context(p);
+    }
 };
 class MatroskaTiming;
+struct NativeInput;
 struct InputContext {
     std::unique_ptr<AVFormatContext, InputContextDelete> format;
     std::unique_ptr<MatroskaTiming> timing;
+    std::unique_ptr<NativeInput> native;
+    const char *name() const;
     InputContext();
     InputContext(InputContext &&) noexcept;
     ~InputContext();
@@ -83,7 +96,7 @@ class InputFile {
     bool read(AVPacket *packet, PacketSamples &samples, bool apply_padding = true,
               unsigned frames_per_au = 0, int pcm_rate = 0);
     const AVStream &stream() const { return *context_->streams[index_]; }
-    const char *format() const { return context_->iformat->name; }
+    const char *format() const { return context_.name(); }
     bool raw() const;
     bool mov() const;
     bool matroska() const;

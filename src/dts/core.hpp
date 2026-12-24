@@ -13,10 +13,10 @@ namespace ooa::dts {
 // arrangement or sample clock requires a reset, including during preroll.
 class CoreDecoder {
 public:
-    enum class Output { core, xll, fixed_heights, objects, x96, es, hra, mono_a, mono_b, matrix_input };
+    enum class Output { core, xll, auto_heights, fixed_heights, objects, x96, es, hra, mono_a, mono_b, matrix_input };
     explicit CoreDecoder(Output output = Output::core, core::JointCoding coding = core::JointCoding::automatic,
-                         std::optional<unsigned> presentation = {})
-        : output_(output), selection_{presentation}, subbands_(coding) {}
+                         std::optional<unsigned> programme = {}, std::optional<DtsPresentation> presentation = {})
+        : output_(output), presentation_(presentation), selection_{programme}, subbands_(coding) {}
     const ExssSelection& selection() const noexcept { return selection_; }
     unsigned pending_core_aus(bool include_preroll = true) const noexcept {
         return span_.count() + group_.pending(include_preroll);
@@ -24,6 +24,7 @@ public:
     bool needs_complete_preroll() const noexcept { return span_.pending(); }
     unsigned exss_core_aus() const noexcept { return core_aus_ + group_.delivered(); }
     unsigned grouped_fallback_aus() const noexcept { return group_.fallbacks(); }
+    bool mixed_profiles() const noexcept { return group_.mixed_profiles(); }
     const DtsDrc& drc() const noexcept { return drc_; }
     std::optional<unsigned> es_downmix_index() const noexcept { return es_downmix_index_; }
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
@@ -31,13 +32,22 @@ public:
                                                bool preroll);
     [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll,
                                             CoreGroup* group = nullptr);
+    bool fixed_heights() const noexcept {
+        return (output_ == Output::auto_heights || output_ == Output::fixed_heights) && unfold_.has_reference();
+    }
     bool waiting_for_xll() const noexcept { return bed_.waiting(); }
     const HdLayout& xll_layout() const noexcept { return bed_.layout(); }
     bool missing_xll() const noexcept { return waiting_for_xll() && !delivered_xll_; }
     void reset() noexcept;
 
 private:
+    bool uses_xll() const noexcept {
+        return output_ == Output::xll || output_ == Output::objects ||
+               output_ == Output::fixed_heights || output_ == Output::auto_heights;
+    }
+
     Output output_;
+    std::optional<DtsPresentation> presentation_; // Original host selectors retain their XLL profile IDs.
     ExssSelection selection_;
     CoreSpan span_;
     CoreGroup group_;

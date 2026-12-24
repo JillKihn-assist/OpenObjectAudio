@@ -3,6 +3,7 @@
 #include "fixtures/dts_xbr.hpp"
 #include "fixtures/dts_xll_standalone.hpp"
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -83,7 +84,7 @@ T view(const Frame& frame, Fn get, Args... args) {
 }
 
 bool compare(const Frame& automatic, const Frame& reference, uint64_t epoch, unsigned index,
-             uint64_t offset, int64_t sample, size_t prefix = 0) {
+             uint64_t offset, int64_t sample, size_t bytes = 0) {
     const auto info = view<ooa_frame_info>(automatic, api.frame_info);
     const auto ref = view<ooa_frame_info>(reference, api.frame_info);
     CHECK(info.epoch == epoch && info.access_unit == index && info.sequence == index);
@@ -92,8 +93,8 @@ bool compare(const Frame& automatic, const Frame& reference, uint64_t epoch, uns
     CHECK(info.intent == OOA_BASE_AUDIO && info.element_count == 1 && info.signal_count == ref.signal_count);
     const auto dts = view<ooa_dts_info>(automatic, api.dts_frame_info);
     const auto meta = view<ooa_dts_info>(reference, api.dts_frame_info);
-    CHECK(dts.profile == meta.profile && !dts.standard_heights);
-    CHECK(dts.access_unit_bytes == prefix + meta.access_unit_bytes);
+    CHECK(dts.profile == meta.profile && dts.standard_heights == meta.standard_heights);
+    CHECK(dts.access_unit_bytes == (bytes ? bytes : meta.access_unit_bytes));
     CHECK(dts.compatibility_fallback == meta.compatibility_fallback && dts.hd_au_flags == meta.hd_au_flags);
     CHECK(info.base_decoded == !(dts.hd_au_flags & OOA_DTS_HD_XLL_MUTED));
     const auto roles = [](const Frame& frame) {
@@ -137,7 +138,7 @@ void independent(const std::vector<Bytes>& units, unsigned mode, const Bytes& ba
         joined.insert(joined.end(), au.begin(), au.end());
         const auto ref = packet(reference, au);
         for (auto* reader : {&automatic, &programme})
-            compare(packet(*reader, joined), ref, 1, index, offset, sample, base.size());
+            compare(packet(*reader, joined), ref, 1, index, offset, sample, joined.size());
         sample += view<ooa_frame_info>(ref, api.frame_info).sample_count;
         offset += joined.size();
         ++index;
@@ -181,6 +182,59 @@ void exercise(const std::filesystem::path& path, unsigned mode, unsigned profile
     ooa_frame* out{};
     CHECK(api.dts_finish(stream.get(), &out) == OOA_END && !out);
     CHECK(api.dts_finish(packets.get(), &out) == OOA_END && !out);
+}
+
+void fixed_heights() {
+    const auto base = core(192, true);
+    const auto fixed = pbr::packet(base, xll(8, 24, Heights::original, {20, 4}));
+    const auto plain = pbr::packet(base, xll(8, 24, Heights::none));
+    const auto full = packet(create(config(OOA_DTS_NATIVE_FIXED_HEIGHTS_V1)), fixed);
+    const auto bed = packet(create(config(OOA_DTS_NATIVE_XLL_CORE_V1)), fixed);
+    CHECK(view<ooa_frame_info>(full, api.frame_info).signal_count == 12);
+    CHECK(view<ooa_frame_info>(bed, api.frame_info).signal_count == 8);
+
+    // The Core can play before the XLL tail is known. The next AU
+    // completes the lossless frame without another sync or static map.
+    const auto split = pbr::split(std::array{fixed, fixed}, 8, 4);
+    auto stream = create(config());
+    const auto waiting = packet(stream, split.front());
+    const auto info = view<ooa_dts_info>(waiting, api.dts_frame_info);
+    CHECK(info.compatibility_fallback && !info.standard_heights && info.profile == OOA_DTS_CORE);
+    const auto delivered = packet(stream, split.back());
+    const auto resolved = view<ooa_dts_info>(delivered, api.dts_frame_info);
+    CHECK(resolved.standard_heights && !resolved.compatibility_fallback && resolved.profile == OOA_DTS_HD_MA);
+    CHECK(compare(delivered, full, 1, 1, origin + split.front().size(), start + 512, split.back().size()));
+
+    auto reader = create(config());
+    CHECK(api.dts_preroll(reader.get(), split.front().data(), static_cast<uint32_t>(split.front().size())) == OOA_OK);
+    auto checkpoint = clone(reader);
+    auto damaged = split.back();
+    damaged.back() ^= 1; // Non-zero height trailer, outside the coded bed.
+    packet(reader, damaged, OOA_CORRUPT);
+    ooa_diagnostic diagnostic{};
+    diagnostic.struct_size = sizeof(diagnostic);
+    CHECK(api.dts_diagnostic(reader.get(), &diagnostic) == OOA_OK);
+    CHECK(diagnostic.stage == OOA_STAGE_RECONSTRUCTION && diagnostic.byte_known &&
+          diagnostic.source_byte_offset == origin);
+    CHECK(compare(packet(checkpoint, split.back()), full, 2, 0, origin, start, split.back().size()));
+
+    // A valid folded bed can still be requested explicitly after a
+    // damaged height extension. Auto must never silently discard it.
+    damaged = fixed;
+    damaged.back() ^= 1;
+    packet(create(config()), damaged, OOA_CORRUPT);
+    CHECK(compare(packet(create(config(OOA_DTS_NATIVE_XLL_CORE_V1)), damaged), bed, 1, 0, origin, start));
+    const auto standalone = pbr::packet({}, pbr::payload(fixed));
+    packet(create(config()), standalone, OOA_UNSUPPORTED);
+    CHECK(compare(packet(create(config(OOA_DTS_NATIVE_XLL_V1)), standalone), bed, 1, 0, origin, start,
+                  standalone.size()));
+
+    // Once selected, both the height binding and XLL stream ID are stable.
+    packet(clone(checkpoint), pbr::packet(base, pbr::payload(fixed), {.id = 1}), OOA_UNSUPPORTED);
+    packet(checkpoint, plain, OOA_UNSUPPORTED);
+    CHECK(api.dts_reset(checkpoint.get(), 3, start, origin) == OOA_OK);
+    packet(checkpoint, plain);
+    packet(checkpoint, fixed, OOA_UNSUPPORTED);
 }
 
 void transitions() {
@@ -271,7 +325,9 @@ int main(int argc, char** argv) try {
     exercise(root / "xch.dts", OOA_DTS_NATIVE_ES_V1, OOA_DTS_ES);
     exercise(root / "ma-stereo.dts", OOA_DTS_NATIVE_XLL_CORE_V1, OOA_DTS_HD_MA);
     exercise(root / "ma-split.dts", OOA_DTS_NATIVE_XLL_CORE_V1, OOA_DTS_HD_MA);
-    exercise(root / "fixed.dts", OOA_DTS_NATIVE_XLL_CORE_V1, OOA_DTS_HD_MA);
+    exercise(root / "fixed.dts", OOA_DTS_NATIVE_FIXED_HEIGHTS_V1, OOA_DTS_HD_MA, true);
+    exercise(root / "d1-position.dts", OOA_DTS_NATIVE_XLL_CORE_V1, OOA_DTS_HD_MA);
+    fixed_heights();
     exercise(root / "xll-96.dts", OOA_DTS_NATIVE_XLL_V1, OOA_DTS_HD_MA, true);
     exercise(root / "xll-switch.dts", OOA_DTS_NATIVE_XLL_V1, OOA_DTS_HD_MA);
     independent(standalone::delayed(), OOA_DTS_NATIVE_XLL_V1, core());

@@ -2207,6 +2207,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         } else if (rate != block.sample_rate || roles != block.speakers) {
             fail(input.offset, "PCM format changed");
         } else if (profile != block.profile) profile = DtsPcmProfile::unknown;
+        if constexpr (requires { decoder.mixed_profiles(); })
+            if (decoder.mixed_profiles()) profile = DtsPcmProfile::unknown;
         if (block.standard_heights) {
             if constexpr (requires { decoder.exss_core_aus(); }) heights += std::max(1u, decoder.exss_core_aus());
             else ++heights;
@@ -2246,7 +2248,6 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         if (warming) {
             DtsPcmResult block;
             if constexpr (std::is_same_v<Decoder, dts::XllBedDecoder>) block.error = decoder.preroll(au);
-            else if constexpr (std::is_same_v<Decoder, DtsDecoder>) block = decoder.preroll(au);
             else if constexpr (requires { decoder.decode(au, true); }) block = decoder.decode(au, true);
             else block = decoder.decode(au);
             if (!block.error.empty()) fail(error_origin(block), block.error);
@@ -2392,7 +2393,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_DTS_ACE
     "dts-ace|"
 #endif
-#ifdef OOA_HAVE_DCA
+#ifdef OOA_HAVE_DTS
     "dts|dts-bed|"
 #elif defined(OOA_HAVE_DTS_CORE)
     "dts|"
@@ -2411,9 +2412,10 @@ constexpr const char* usage =
 #endif
     "dts-xll INPUT NEW.f32le [--preroll N]\n"
 #ifdef OOA_HAVE_DTS_CORE
-    "dts-native-auto selects a native channel bed from the first AU, including preroll.\n"
-#ifdef OOA_HAVE_DCA
-    "dts and dts-bed use FFmpeg DCA.\n"
+    "dts-native-auto selects a channel bed from the first AU and unfolds supported fixed heights.\n"
+#ifdef OOA_HAVE_DTS
+    "dts unfolds supported fixed heights. dts-bed keeps the encoded channel bed.\n"
+    "Both report the decoded DTS profile and use DCA numbering for XXCH joint coding.\n"
 #else
     "dts selects dts-native-auto in this build.\n"
 #endif
@@ -2445,7 +2447,7 @@ constexpr const char* usage =
     "Uses coded order, including samples outside presentation edits.\n"
 #endif
     "DTS Core, HD and Express accept raw streams or .dtshd files in coded order, including priming.\n"
-    "For native DTS Core, XLL and Express, --presentation 0..7 selects an independent programme\n"
+    "For DTS Core, XLL and Express, --presentation 0..7 selects an independent programme\n"
     "from the highest-numbered ExSS directory.\n"
     "IEC bursts contain compressed data, never play them as PCM.\n";
 } // namespace
@@ -2463,10 +2465,6 @@ int ooa_streams_main(int argc, char** argv) {
     const bool extracting = action == "extract" && earcon;
     const bool packing = action == "pack";
     const bool unpacking = action == "unpack" && format == "dts-iv";
-    bool dca = false;
-#ifdef OOA_HAVE_DCA
-    dca = format == "dts" || format == "dts-bed";
-#endif
 #ifdef OOA_HAVE_DTS_CORE
     using Output = dts::CoreDecoder::Output;
     struct NativeMode { std::string_view name; Output mode; const char* profile; };
@@ -2485,7 +2483,12 @@ int ooa_streams_main(int argc, char** argv) {
         {"dts-fixed-heights", Output::fixed_heights, "native_fixed_heights"},
     };
     const auto native = std::ranges::find(native_modes, format, &NativeMode::name);
-    const bool native_auto = format == "dts-native-auto" || (format == "dts" && !dca);
+    std::optional<DtsPresentation> compatibility;
+#ifdef OOA_HAVE_DTS
+    if (format == "dts") compatibility = DtsPresentation::automatic;
+    if (format == "dts-bed") compatibility = DtsPresentation::compatibility_bed;
+#endif
+    const bool native_auto = format == "dts-native-auto" || format == "dts" || compatibility;
     const bool native_core = native_auto || native != std::end(native_modes) || format == "dts-mix";
     auto coding = dts::core::JointCoding::automatic;
     std::string_view joint;
@@ -2527,7 +2530,7 @@ int ooa_streams_main(int argc, char** argv) {
 #else
     constexpr bool fd = false;
 #endif
-    const bool decoding = fd || asf || (action == "decode" && (dca || native_core || express || ace || format == "dts-xll"));
+    const bool decoding = fd || asf || (action == "decode" && (native_core || express || ace || format == "dts-xll"));
     std::optional<std::uint64_t> preroll;
     std::optional<unsigned> downmix_id;
     std::optional<bool> movie_time;
@@ -2829,15 +2832,10 @@ int ooa_streams_main(int argc, char** argv) {
                 decode_ace(input, output, preroll, options, ace_source, ace_trace, summary);
             }
 #endif
-#ifdef OOA_HAVE_DCA
-            else if (dca) {
-                const auto mode = format == "dts-bed" ? DtsPresentation::compatibility_bed : DtsPresentation::automatic;
-                decode(input, output, DtsDecoder{mode}, preroll, summary);
-            }
-#endif
 #ifdef OOA_HAVE_DTS_CORE
             else if (native_auto)
-                decode(input, output, dts::NativeAutoDecoder{input.core_selection(presentation)}, preroll, summary);
+                decode(input, output, dts::NativeAutoDecoder{input.core_selection(presentation), compatibility},
+                       preroll, summary);
             else if (format == "dts-mix")
                 decode(input, output, dts::ExssMixDecoder{*presentation, mix_drc.value_or(100), true}, preroll, summary,
                        "native_exss_mix");

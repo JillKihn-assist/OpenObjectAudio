@@ -12,6 +12,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from streams_oracle import worker
+
 
 WAV_51 = ('FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs')
 WAV_71 = ('FL', 'FR', 'FC', 'LFE', 'Lsr', 'Rsr', 'Lss', 'Rss')
@@ -69,7 +71,7 @@ def indexed_units(tool, path):
 def seek_master(tool, library, directory, name, channels):
     packets, index = indexed_units(tool, directory / f'{name}_smooth.dts')
     master = (directory / f'{name}.s32le').read_bytes()
-    # The source WAV orders rear before side. DCA delivers side before rear.
+    # The source WAV orders rear before side. Output uses side before rear.
     order = (0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11)[:channels]
     rows = list(struct.iter_unpack(f'<{channels}i', master))
     expected = [tuple(tuple(row[ch] / (1 << 31) for row in rows[i:i+512]) for ch in order)
@@ -104,6 +106,34 @@ def seek_master(tool, library, directory, name, channels):
     if seeks < len(packets) or not any('xll_sync_offset' not in u['assets'][0] for u in index):
         raise AssertionError(f'{name} expected full coverage and cross-AU prefetch')
     print(f'{name}: {seeks} seeks, {decoded} AUs, {decoded * 512 * channels} samples exact')
+
+
+def cold_start(tool, directory, packets, begin):
+    # Cutting into the stream discards the preceding Core filter history.
+    # The first AU still carries independent height signals. Remove their
+    # Q15 contributions from the cold bed, then require master PCM after
+    # the first 512-sample synthesis window.
+    data = b''.join(packets[begin:])
+    pcm, info = worker(tool, 'dts', data, 'decode')
+    bed, _ = worker(tool, 'dts-bed', data, 'decode')
+    units = len(packets) - begin
+    order = (0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11)
+    expected = dict(backend_profile='hd_ma_x', access_units=units, height_units=units,
+                    fallback_units=0, speakers=[WAV_714[i] for i in order], frames=units * 512)
+    if any(info.get(k) != v for k, v in expected.items()) or len(bed) != units * 512 * 8 * 4:
+        raise AssertionError(f'cold start: unexpected presentation {info}')
+    master = (directory / 'x_714_24.s32le').read_bytes()[begin * 512 * 12 * 4:]
+    if len(master) != len(pcm) or len(pcm) != units * 512 * 12 * 4:
+        raise AssertionError('cold start: unexpected PCM length')
+    for i, row in enumerate(struct.iter_unpack('<12i', master)):
+        output = [row[ch] >> 8 for ch in order]
+        if i < 512:
+            output[:8] = [v * 2**23 for v in struct.unpack_from('<8f', bed, i * 8 * 4)]
+            for height, dest in enumerate((0, 1, 6, 7), 8):
+                output[dest] -= (output[height] * 23170 + 16384) >> 15
+        if struct.unpack_from('<12f', pcm, i * 12 * 4) != tuple(v / 2**23 for v in output):
+            raise AssertionError(f'cold start: PCM mismatch at frame {i}')
+    print(f'cold start: first AU unfold exact, {(units - 1) * 512 * 12} subsequent master samples exact')
 
 
 def reject(tool, label, units):
@@ -145,5 +175,5 @@ if __name__ == '__main__':
     # AU 12 activates all speakers and depends on the prior Core history.
     x, _ = indexed_units(tool, args.directory / 'x_714_24.dts')
     ma, _ = indexed_units(tool, args.directory / 'ma_71_24.dts')
-    reject(tool, 'cold-start', x[12:])
+    cold_start(tool, args.directory, x, 12)
     reject(tool, 'missing-heights', x[:12] + [ma[12]] + x[13:])

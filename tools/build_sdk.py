@@ -954,6 +954,8 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     install_root = final.parent
     build_type = "Debug" if args.variant == "sanitize" else "Release"
     features = list(CONFIG_FEATURES[args.config])
+    if args.with_dts_vq and "dts_decode" not in features:
+        features.extend(("dts_decode", "dts_fixed_heights"))
     if args.native_eac3 and args.config == "core":
         features.extend(("decode", "joc", "scene_render", "oamd_render", "oamd_prepare", "isf",
                          "truehd_render", "truehd_isf"))
@@ -1254,6 +1256,9 @@ def main(argv: list[str] | None = None) -> int:
     sdk_package.add_commands(commands)
     args = parser.parse_args(argv)
     if args.command in ("build", "materials", "prepare"):
+        if args.config in ("read", "full"):
+            args.with_eac3_aht = True
+            args.with_dts_vq = True
         args.native_eac3 |= args.with_eac3_aht
         if args.native_eac3 and args.config == "adm-read":
             parser.error("use --native-eac3 with core, read or full")

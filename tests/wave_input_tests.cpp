@@ -23,6 +23,11 @@ std::string le(std::uint64_t value, unsigned width = 4) {
     return bytes;
 }
 
+std::string be(std::uint64_t value, unsigned width = 4) {
+    const auto bytes = le(value, width);
+    return {bytes.rbegin(), bytes.rend()};
+}
+
 std::string chunk(const std::string& id, const std::string& bytes, bool sentinel = false) {
     return id + le(sentinel ? UINT32_MAX : bytes.size()) + bytes + std::string(bytes.size() % 2, '\0');
 }
@@ -54,6 +59,13 @@ struct Fixture {
         return std::ifstream(path, std::ios::binary);
     }
 
+    cli::WaveInput describe(const std::string& bytes) const {
+        auto input = open(bytes);
+        const auto info = cli::wave_input(input);
+        CHECK(info && input.tellg() == 0);
+        return *info;
+    }
+
     void accepts(const std::string& bytes, const std::string& audio) const {
         auto input = open(bytes);
         const auto range = cli::wave_audio_range(input);
@@ -77,6 +89,28 @@ struct Fixture {
     }
 };
 
+void legacy_formats(const Fixture& file, const std::string& audio) {
+    const auto data = chunk("data", audio);
+    const auto mono = le(1, 2) + le(48000);
+    const auto old = le(0x2000, 2) + mono + le(4000) + le(3840, 2);
+    file.accepts(riff(chunk("fmt ", old) + data), audio);
+    file.rejects(riff(chunk("fmt ", old + "x") + data));
+    const auto pcm = le(1, 2) + mono + le(48000) + le(1, 2);
+    const auto plain = file.describe(riff(chunk("fmt ", pcm) + chunk("data", "ab")));
+    CHECK(plain.tag == 1 && plain.bits_per_sample == 8 && plain.channels == 1);
+
+    // A big-endian header carries the same syncframe bytes, including after a padded chunk.
+    const auto fmt = be(0x2000, 2) + be(1, 2) + be(48000) + be(4000) + be(3840, 2) + be(16, 2);
+    const auto body = "fmt " + be(fmt.size()) + fmt + "fact" + be(4) + be(6144)
+                    + "JUNK" + be(1) + std::string("x\0", 2) + "data" + be(audio.size()) + audio;
+    const auto rifx = "RIFX" + be(4 + body.size()) + "WAVE" + body;
+    const auto info = file.describe(rifx);
+    CHECK(info.sample_rate == 48000 && info.channels == 1 && info.bits_per_sample == 16);
+    CHECK(info.samples == 6144 && info.block_align == 3840);
+    file.accepts(rifx, audio);
+    file.rejects(rifx.substr(0, rifx.size() - 1));
+}
+
 void exercise(const std::string& ac3, const std::string& eac3) {
     Fixture file;
     for (const auto& raw : {ac3, eac3, ac3.substr(0, 2), "RIFF" + le(4) + "AVI "}) {
@@ -88,19 +122,54 @@ void exercise(const std::string& ac3, const std::string& eac3) {
     const auto mono = le(1, 2) + le(48000);
     const auto format = chunk("fmt ", le(0x2000, 2) + mono + le(4000) + le(3840, 2) + le(16, 2) + le(0, 2));
     const auto audio = ac3 + ac3 + ac3 + ac3;
+    legacy_formats(file, audio);
     const auto data = chunk("data", audio);
     const auto body = format + chunk("fact", le(6144)) + data;
+    const auto info = file.describe(riff(body));
+    CHECK(info.tag == 0x2000 && !info.eac3 && info.samples == 6144);
+    CHECK(info.sample_rate == 48000 && info.channels == 1 && info.block_align == 3840);
     file.accepts(riff(body + chunk("JUNK", "abc")) + data, audio);
 
     auto ext = le(0xfffe, 2) + mono + le(39375) + le(2, 2) + le(16, 2) + le(22, 2) + le(16, 2) + le(4)
         + "\xaf\x87\xfb\xa7\x02\x2d\xfb\x42\xa4\xd4\x05\xcd\x93\x84\x3b\xdd";
     const auto compressed = chunk("data", eac3);
     file.accepts(riff(chunk("JUNK", "x") + chunk("fmt ", ext) + compressed), eac3);
+    CHECK(file.describe(riff(chunk("fmt ", ext) + compressed)).eac3);
     ext.back() ^= 1;
+    CHECK(!file.describe(riff(chunk("fmt ", ext) + compressed)).eac3);
     file.rejects(riff(chunk("fmt ", ext) + compressed));
     file.rejects(riff(chunk("fmt ", ext.substr(0, 39)) + compressed));
+    const auto suffix = std::string("\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71", 14);
+    ext.replace(24, 16, le(0x2000, 2) + suffix);
+    file.accepts(riff(chunk("fmt ", ext) + data), audio);
+    ext.back() ^= 1;
+    file.rejects(riff(chunk("fmt ", ext) + data));
+
+    // MEDIASUBTYPE_DOLBY_AC3 and its neighbouring MPEG audio GUID.
+    const auto family = le(0xdb46, 2) + le(0x11cf, 2) + be(UINT64_C(0xb4d100805f6cbbea), 8);
+    ext.replace(24, 16, le(0xe06d802c) + family);
+    file.accepts(riff(chunk("fmt ", ext) + data), audio);
+    ext.replace(24, 4, le(0xe06d802b));
+    file.rejects(riff(chunk("fmt ", ext) + data));
+
+    const auto b_format = le(0x0721, 2) + le(0x11d3, 2) + be(UINT64_C(0x8644c8c1ca000000), 8);
+    for (const auto tag : {1, 3}) {
+        const auto head = le(0xfffe, 2) + le(4, 2) + le(48000) + le(768000) + le(16, 2) + le(32, 2)
+                        + le(22, 2) + le(32, 2) + le(0) + le(tag) + b_format;
+        const auto field = file.describe(riff(chunk("fmt ", head) + chunk("data", std::string(16, '\0'))));
+        CHECK(field.tag == tag && field.channels == 4 && field.bits_per_sample == 32);
+    }
+
     const auto pcm = le(1, 2) + mono + le(96000) + le(2, 2) + le(16, 2);
-    file.rejects(riff(chunk("fmt ", pcm) + data));
+    const auto plain = riff(chunk("fmt ", pcm) + data);
+    CHECK(file.describe(plain).tag == 1);
+    file.rejects(plain);
+    const auto empty = riff(format + chunk("data", ""));
+    CHECK(file.describe(empty).size == 0);
+    file.rejects(empty);
+    auto bad_rate = format;
+    bad_rate.replace(12, 4, le(0));
+    file.rejects(riff(bad_rate + data));
     file.rejects(riff(body + format));
     file.rejects(riff(body + data));
     auto truncated = riff(body);

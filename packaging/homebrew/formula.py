@@ -70,10 +70,13 @@ def main():
         if args.materials:
             parser.error("--materials is for local formulae only, omit --url")
     url = args.url or args.archive.resolve().as_uri()
+    pins = full_materials(args.materials)
+    downloads = [pin for pin in pins if "generator" not in pin or pin.get("present")]
+    measurement = '  depends_on "ffmpeg" => :build\n' if len(downloads) < len(pins) else ""
     template = Template(Path(__file__).with_name("libooa.rb.in").read_text())
     print(template.substitute(url=ruby_string(url), version=project_version(args.archive),
                               sha256=hashlib.sha256(args.archive.read_bytes()).hexdigest(),
-                              resources="\n\n".join(map(resource, full_materials(args.materials)))), end="")
+                              measurement=measurement, resources="\n\n".join(map(resource, downloads))), end="")
 
 
 if __name__ == "__main__":

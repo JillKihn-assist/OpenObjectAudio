@@ -239,10 +239,12 @@ static void recovery(const uint8_t* first, uint32_t bytes, const uint8_t* residu
     ooa_dts_reader* r = create(OOA_ACCESS_UNIT, OOA_DTS_AUTO);
     ooa_frame* f = NULL;
     uint32_t used;
-    CHECK(api.dts_push(r, residual, size, &used, &f) == OOA_UNSUPPORTED && !f);
+    /* Packet mode requires one AU. Report the first extra byte and
+       retain the failure until reset. */
+    CHECK(api.dts_push(r, first, 2 * bytes, &used, &f) == OOA_CORRUPT && used == 2 * bytes && !f);
     ooa_diagnostic d = {.struct_size = sizeof(d)};
-    CHECK(api.dts_diagnostic(r, &d) == OOA_OK && d.status == OOA_UNSUPPORTED && d.epoch == epoch);
-    CHECK(d.stage == OOA_STAGE_RECONSTRUCTION && d.byte_known && d.source_byte_offset == origin);
+    CHECK(api.dts_diagnostic(r, &d) == OOA_OK && d.status == OOA_CORRUPT && d.epoch == epoch);
+    CHECK(d.stage == OOA_STAGE_FRAMING && d.byte_known && d.source_byte_offset == origin + bytes);
     CHECK(d.au_known && d.access_unit == 0 && d.sample_known && d.sample == -samples);
     CHECK(api.dts_push(r, first, bytes, &used, &f) == OOA_INVALID_STATE && !used && !f);
     CHECK(api.dts_reset(r, epoch + 1, 123, 456) == OOA_OK);
@@ -257,20 +259,34 @@ static void recovery(const uint8_t* first, uint32_t bytes, const uint8_t* residu
     api.frame_release(f);
     api.dts_destroy(r);
 
-    r = create(OOA_ACCESS_UNIT, OOA_DTS_COMPATIBILITY_BED);
-    f = packet(r, residual, size);
-    CHECK(api.frame_info(f, &info) == OOA_OK && info.signal_count == 8);
-    CHECK(api.dts_frame_info(f, &details) == OOA_OK && !details.standard_heights && details.compatibility_fallback);
-    api.frame_release(f);
+    /* The first XLL set carries a signed ramp residual on centre.
+       At a cold start both presentations use the same zero-state Core. */
+    r = create(OOA_ACCESS_UNIT, OOA_DTS_AUTO);
+    ooa_frame* core = packet(r, residual, 192);
+    const float* reference = signal_at(core, 2).samples;
+    audible(reference, samples);
     api.dts_destroy(r);
+    for (uint32_t p = OOA_DTS_AUTO; p <= OOA_DTS_COMPATIBILITY_BED; ++p) {
+        r = create(OOA_ACCESS_UNIT, p);
+        f = packet(r, residual, size);
+        CHECK(api.frame_info(f, &info) == OOA_OK && info.signal_count == (p == OOA_DTS_AUTO ? 12u : 8u));
+        CHECK(api.dts_frame_info(f, &details) == OOA_OK && details.profile == OOA_DTS_HD_MA_X);
+        CHECK(details.standard_heights == (p == OOA_DTS_AUTO) && !details.compatibility_fallback);
+        const float* centre = signal_at(f, 2).samples;
+        for (int i = 0; i < samples; ++i)
+            CHECK((centre[i] - reference[i]) * 8388608.0 == (i % 2 ? -1301 - i : 1301 + i));
+        api.frame_release(f);
+        api.dts_destroy(r);
+    }
+    api.frame_release(core);
 }
 
 #if OOA_ABI_MINOR >= 12
 static void preroll(const uint8_t* first, uint32_t bytes, const uint8_t* residual, uint32_t size) {
     ooa_dts_reader* r = create(OOA_ACCESS_UNIT, OOA_DTS_AUTO);
     CHECK(api.dts_preroll && api.dts_preroll(r, NULL, 0) == OOA_INVALID_ARGUMENT);
-    /* Both inputs carry the same Core. The independent bed on the first
-       AU gives a continuous reference without a cold recovery output. */
+    /* Both inputs carry the same Core. An independent first bed and
+       a residual first bed must establish identical filter history. */
     api.frame_release(packet(r, first, bytes));
     ooa_frame* ref = packet(r, residual, size);
     CHECK(api.dts_preroll(r, first, bytes) == OOA_INVALID_STATE);
@@ -318,7 +334,9 @@ static void hd_capability(int enabled, uint32_t minor, uint32_t presentation, ui
         return;
     }
     CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == (uint32_t)enabled);
-    q.required_flags |= OOA_DTS_SELECT_OBJECTS;
+    q.required_flags = flag | OOA_SCENE_CLONEABLE;
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == (uint32_t)enabled);
+    q.required_flags = flag | OOA_DTS_SELECT_OBJECTS;
     CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
     q.required_flags = flag | OOA_DTS_MODE1_SCENE;
     if (q.required_flags != flag) CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
@@ -514,14 +532,16 @@ static ooa_frame* next_hd(ooa_dts_reader* stream, const uint8_t* data, uint32_t 
 
 static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uint32_t presentation, uint32_t flags) {
     ooa_dts_reader* packets = create_with_flags(OOA_ACCESS_UNIT, presentation, flags);
-    ooa_dts_reader* copy = packets;
-    CHECK(api.dts_clone(packets, epoch + 1, &copy) == OOA_UNSUPPORTED && !copy);
     ooa_frame* out = NULL;
     uint32_t used;
     CHECK(api.dts_push(packets, fixed, bytes, &used, &out) == OOA_UNSUPPORTED && !out);
     ooa_diagnostic diag = {.struct_size = sizeof(diag)};
     CHECK(api.dts_diagnostic(packets, &diag) == OOA_OK && diag.stage == OOA_STAGE_RECONSTRUCTION);
     CHECK(diag.status == OOA_UNSUPPORTED && diag.au_known && diag.access_unit == 0);
+    CHECK(diag.epoch == epoch && diag.sample_known && diag.sample == -samples);
+    CHECK(diag.byte_known && diag.source_byte_offset >= origin && diag.source_byte_offset < origin + bytes);
+    ooa_dts_reader* copy = packets;
+    CHECK(api.dts_clone(packets, epoch + 1, &copy) == OOA_INVALID_STATE && !copy);
     CHECK(api.dts_push(packets, fixed, bytes, &used, &out) == OOA_INVALID_STATE && !used && !out);
     CHECK(api.dts_reset(packets, epoch, -samples, origin) == OOA_OK);
 
@@ -567,12 +587,18 @@ static void hd_scenes(const char* dir, const uint8_t* fixed, uint32_t bytes, uin
                 api.dts_destroy(automatic);
                 if (extended) reject_hd(OOA_DTS_HD_MODE1_V1, data, length);
                 if (expanded) reject_hd(presentation, data, length);
-                if (!index) CHECK(api.dts_preroll(packets, data, length) == OOA_OK);
+                if (!index) {
+                    CHECK(api.dts_preroll(packets, data, length) == OOA_OK);
+                    CHECK(api.dts_clone(packets, epoch + 1, &copy) == OOA_OK && copy && copy != packets);
+                    api.dts_destroy(packets);
+                    packets = copy;
+                }
             }
             out = packet(packets, data + offset, length);
             ooa_frame_info info = {.struct_size = sizeof(info)};
             CHECK(api.frame_info(out, &info) == OOA_OK && info.signal_count == test->channels + count);
-            CHECK(info.access_unit == index && info.start_sample == ((int64_t)index - 1) * samples);
+            CHECK(info.epoch == epoch + 1 && info.access_unit == index);
+            CHECK(info.start_sample == ((int64_t)index - 1) * samples);
             CHECK(info.source_byte_offset == origin + base + offset);
             ooa_dts_info dts = {.struct_size = sizeof(dts)};
             CHECK(api.dts_frame_info(out, &dts) == OOA_OK && dts.active_ids[0] == (1u << count) - 1);
@@ -648,6 +674,10 @@ int main(int argc, char** argv) {
 #if OOA_ABI_MINOR >= 15
     hd_capability(argc == 2, 15, OOA_DTS_HD_OBJECTS_V1, OOA_DTS_HD_EXPANDED_SOURCES);
 #endif
+    const ooa_capability_query clone = {.struct_size = sizeof(clone), .feature = OOA_CAP_DTS_DECODE,
+                                        .required_flags = OOA_SCENE_CLONEABLE};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    CHECK(api.query_capability(&clone, &info) == OOA_OK && info.supported == (argc == 2));
     if (argc == 1) {
         CHECK(!supported(OOA_CAP_DTS_DECODE) && !supported(OOA_CAP_DTS_FIXED_HEIGHTS));
         const ooa_dts_config cfg = {.struct_size = sizeof(cfg)};

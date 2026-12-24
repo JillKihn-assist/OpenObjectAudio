@@ -893,9 +893,12 @@ class Library:
 
     def can_clone(self, feature: str) -> bool:
         """Whether this library supports snapshots of the given reader or scene renderer."""
-        if feature not in ("dts_uhd_objects", "scene_render", "scene_binaural"):
-            raise ValueError("feature must be dts_uhd_objects, scene_render or scene_binaural")
-        entry = "dts_clone" if feature == "dts_uhd_objects" else "renderer_clone"
+        if feature in ("dts_decode", "dts_uhd_objects"):
+            entry = "dts_clone"
+        elif feature in ("scene_render", "scene_binaural"):
+            entry = "renderer_clone"
+        else:
+            raise ValueError("feature must be dts_decode, dts_uhd_objects, scene_render or scene_binaural")
         return entry in self._calls and bool(self._capability(FEATURES.index(feature),
                                                              required_flags=SCENE_CLONEABLE).supported)
 
@@ -950,6 +953,7 @@ class Library:
                 "psr_5_1": self.can_render_psr_5_1(),
                 "psr_auto": self.can_render_psr_auto(),
                 "psr_extent": self.can_render_psr_extent(),
+                "dts_clone": self.can_clone("dts_decode"),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
                 "dts_hd_expanded_sources": self.can_decode_dts_hd_expanded_sources(),

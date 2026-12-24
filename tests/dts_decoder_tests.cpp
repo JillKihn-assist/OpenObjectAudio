@@ -4,7 +4,7 @@
 
 #include "fixtures/dts_audio.hpp"
 #include "fixtures/dts_mode1.hpp"
-#include "fixtures/dts_xll_buffer.hpp"
+#include "fixtures/dts_xll_standalone.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -101,8 +101,39 @@ void channel_presentations() {
     verify_core(fallback, false);
     CHECK(fallback.compatibility_fallback);
     verify_xll(decoder.decode(joined(exss(8, 24, true))), 8, 24);
-    // Ordinary MA remains a DCA bed, even across a change of stream ID.
-    verify_xll(decoder.decode(pbr::packet(core(), xll(8, 24, Heights::none), {.id=1})), 8, 24);
+    // A stream change schedules exactly one compatible Core interval.
+    const auto next = pbr::packet(core(), xll(8, 24, Heights::none), {.id=1});
+    const auto transition = decoder.decode(next);
+    DtsDecoder reference;
+    CHECK(reference.preroll(core()));
+    CHECK(reference.preroll(core()));
+    CHECK(transition.compatibility_fallback && transition.profile == Profile::core);
+    CHECK(transition.speakers == stereo && transition.pcm == reference.decode(core()).pcm);
+    verify_xll(decoder.decode(next), 8, 24);
+}
+
+void standalone_switch() {
+    const auto units = standalone::switched();
+    DtsDecoder reader;
+    const auto start = reader.decode(units[0]);
+    const auto gap = reader.decode(units[1]);
+    const auto ramp = reader.decode(units[2]);
+    const auto resumed = reader.decode(units[3]);
+    reader.reset();
+    CHECK(start && !start.xll_muted && !start.xll_fade_in);
+    CHECK(gap && gap.xll_muted && !gap.xll_fade_in && !gap.compatibility_fallback);
+    CHECK(gap.pcm.size() == 8 * 512 && std::ranges::all_of(gap.pcm, [](float x) { return x == 0; }));
+    CHECK(ramp && !ramp.xll_muted && ramp.xll_fade_in);
+    CHECK(resumed && !resumed.xll_muted && !resumed.xll_fade_in);
+    for (unsigned i = 0; i < 512; ++i) {
+        const float sign = i % 2 ? -1.f : 1.f;
+        CHECK(ramp.pcm[i * 8] == sign * (20000 + 2602 + i) * 0x1p-23f * (i / 511.f));
+        CHECK(resumed.pcm[i * 8] == sign * (30000 + 2602 + i) * 0x1p-23f);
+    }
+    CHECK(reader.preroll(units[0]));
+    const auto primed = reader.preroll(units[1]);
+    CHECK(!primed && primed.error.empty());
+    CHECK(reader.decode(units[2]).pcm == ramp.pcm);
 }
 
 void reject(Bytes input) {
@@ -167,15 +198,30 @@ void heights() {
     const auto continued = fixed_presentation(Heights::original, false);
     CHECK(automatic.decode(continued).pcm == full.pcm);
     reject(continued);
-    CHECK(automatic.decode(residual).standard_heights);
-    reject(residual); // A cold multi-set residual uses lossy Core recovery.
-    bed.reset();
-    const auto recovery = bed.decode(residual);
-    CHECK(recovery.speakers == seven_one && recovery.compatibility_fallback);
-    CHECK(recovery.profile == Profile::hd_ma_x && !recovery.standard_heights);
-    const auto warmed = bed.decode(residual);
-    CHECK(warmed && !warmed.compatibility_fallback && warmed.pcm != recovery.pcm);
+    const auto continuous = automatic.decode(residual);
+    CHECK(continuous.standard_heights && !continuous.compatibility_fallback);
     CHECK(!automatic.decode(fixed_presentation(Heights::none)));
+
+    // The first set carries a centre residual. The cold bank starts from
+    // zero history and the other eleven signals are independently coded.
+    bed.reset();
+    automatic.reset();
+    const auto reference = DtsDecoder{}.decode(core(192, true));
+    const auto cold = automatic.decode(residual);
+    const auto cold_bed = bed.decode(residual);
+    CHECK(reference.speakers == five_one && reference.frames == 512);
+    CHECK(cold.speakers == seven_one_four && cold.standard_heights && !cold.compatibility_fallback);
+    CHECK(cold_bed.speakers == seven_one && !cold_bed.standard_heights && !cold_bed.compatibility_fallback);
+    CHECK(cold.profile == Profile::hd_ma_x && cold_bed.profile == Profile::hd_ma_x);
+    for (unsigned i = 0; i < 512; ++i) {
+        for (unsigned c = 0; c < 12; ++c) {
+            const float correction = c == 2 ? reference.pcm[i * 6 + 2] : 0.f;
+            CHECK(cold.pcm[i * 12 + c] == full.pcm[i * 12 + c] + correction);
+            if (c < 8) CHECK(cold_bed.pcm[i * 8 + c] == folded.pcm[i * 8 + c] + correction);
+        }
+    }
+    CHECK(cold.pcm != continuous.pcm && automatic.decode(residual).pcm == continuous.pcm);
+    CHECK(bed.decode(residual).pcm != cold_bed.pcm);
 
     auto damaged = first;
     const auto unit = inspect_dts_access_unit(first, true);
@@ -226,7 +272,28 @@ void prefetched_layers() {
         buffered.reset();
         CHECK(buffered.preroll(start));
         CHECK(buffered.decode(end).pcm == b.pcm);
+        const auto switched = buffered.decode(pbr::packet(pbr::carrier(first), head, {.id=1}));
+        CHECK(!switched && switched.failure == DtsDecodeFailure::unsupported_heights);
     }
+}
+
+void delayed_objects() {
+    const auto packet = mode1::packet(mode1::tail(2, 0));
+    const auto payload = pbr::payload(packet), carrier = pbr::carrier(packet);
+    const auto lead = pbr::packet(carrier, payload.first(12), {.delay=1});
+    const auto due = pbr::packet(carrier, payload.subspan(12), {.sync=false});
+    DtsDecoder objects(DtsPresentation::hd_objects_v1);
+    const auto incomplete = objects.decode(lead);
+    CHECK(!incomplete && incomplete.failure == DtsDecodeFailure::unsupported_heights);
+    CHECK(incomplete.pcm.empty() && incomplete.objects.empty());
+
+    objects.reset();
+    CHECK(objects.preroll(lead).compatibility_fallback);
+    const auto actual = objects.decode(due);
+    const auto expected = DtsDecoder{DtsPresentation::hd_objects_v1}.decode(packet);
+    CHECK(actual && actual.pcm == expected.pcm && !actual.compatibility_fallback);
+    CHECK(actual.objects.size() == 2 && expected.objects.size() == 2);
+    for (unsigned i = 0; i < 2; ++i) CHECK(actual.objects[i].pcm == expected.objects[i].pcm);
 }
 
 void delayed_heights() {
@@ -258,32 +325,34 @@ void delayed_heights() {
     const auto damaged = buffered.decode(bad);
     CHECK(!damaged && damaged.failure == DtsDecodeFailure::heights && damaged.error_offset == 0);
 
-    // DCA decodes an immediate XLL sync even when ExSS signals a delay.
+    // A complete XLL can arrive early. Its bed and height extension
+    // share one due time, even when the next packet has its own sync.
     buffered.reset();
     const auto early = pbr::packet(carrier, pbr::payload(initial), {.delay=1});
-    CHECK(buffered.preroll(early).failure == DtsDecodeFailure::unsupported_heights);
+    const auto prime = buffered.preroll(early);
+    CHECK(prime && prime.compatibility_fallback && prime.speakers == five_one);
+    const auto first = DtsDecoder{}.decode(initial);
+    CHECK(first.standard_heights && buffered.decode(pbr::packet(carrier, payload)).pcm == first.pcm);
+    CHECK(first.pcm != expected.pcm);
 
-    // Two complete frames, with the declared sync pointing past the
-    // first. DCA would consume the first bed while the extension reader
-    // selected the second. The compatibility presentation stays available.
-    auto pair = xll(8, 24, Heights::original);
+    // The declared sync points past another complete frame. Start both
+    // the bed and the extension at that offset, even on a cold seek.
+    auto pair = xll(8, 24, Heights::residual_bed);
     const auto second_sync = static_cast<unsigned>(pair.size());
     const auto different = xll(8, 24, Heights::original, {20, 4});
     pair.insert(pair.end(), different.begin(), different.end());
-    const auto ambiguous = pbr::packet(carrier, pair, {.offset=second_sync});
+    const auto indexed = pbr::packet(carrier, pair, {.offset=second_sync});
     buffered.reset();
-    const auto conflict = buffered.decode(ambiguous);
-    CHECK(!conflict && conflict.failure == DtsDecodeFailure::unsupported_heights);
-    CHECK(conflict.error_offset == ambiguous.size() - pair.size());
-    CHECK(DtsDecoder(DtsPresentation::compatibility_bed).decode(ambiguous).speakers == seven_one);
+    const auto selected = buffered.decode(indexed);
+    CHECK(selected.standard_heights && selected.pcm != first.pcm);
+    verify_heights(selected, DtsDecoder(DtsPresentation::compatibility_bed).decode(indexed), 20);
 }
 
 void bed_preroll() {
     const auto carrier = core(192, true);
     const auto plain = xll(8, 24, Heights::none);
     const auto tail = pbr::packet(carrier, pbr::View(plain).subspan(12), {.sync=false});
-    // DCA already owns the next header when a plain MA continuation
-    // arrives during preroll. Do not start a new buffer on that AU.
+    // Keep the prefetched header across two ordinary MA preroll AUs.
     auto both = plain;
     both.insert(both.end(), plain.begin(), plain.begin() + 12);
     DtsDecoder reader;
@@ -302,8 +371,10 @@ void bed_preroll() {
         const auto first = reader.decode(pbr::packet(carrier, pbr::View(data).subspan(12), {.sync=false}));
         CHECK(first && first.standard_heights == (mode == Heights::original));
         const auto switched = reader.decode(pbr::packet(carrier, data, {.id=1}));
-        if (mode == Heights::none) verify_xll(switched, 8, 24);
-        else CHECK(!switched && switched.failure == DtsDecodeFailure::unsupported_heights);
+        if (mode == Heights::none) {
+            CHECK(switched && switched.compatibility_fallback && switched.speakers == five_one);
+            verify_xll(reader.decode(pbr::packet(carrier, data, {.id=1})), 8, 24);
+        } else CHECK(!switched && switched.failure == DtsDecodeFailure::unsupported_heights);
     }
 }
 
@@ -330,9 +401,11 @@ void failures() {
 int main() {
     history();
     channel_presentations();
+    standalone_switch();
     heights();
     height_precision();
     prefetched_layers();
+    delayed_objects();
     delayed_heights();
     bed_preroll();
     failures();

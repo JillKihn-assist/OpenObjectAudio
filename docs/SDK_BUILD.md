@@ -2,7 +2,9 @@
 
 [`tools/build_sdk.py`](../tools/build_sdk.py) 默认构建 `full` SDK。`build` 构建固定依赖和 libooa，运行 CTest，将 SDK 安装到临时目录，迁移后通过独立消费测试再交付。`package` 从对应的 Release 安装目录和构建报告生成候选包。`materials`、`prepare`、`build` 和 `package` 省略 `--config` 时均选择 `full`。
 
-`read` 和 `full` 的库与 CLI 共用一个[原版 FFmpeg 9.0.2 前缀](../third_party/ffmpeg/README.md)，默认通过公开接口解码 E-AC-3 和 DTS 的基础声道，解封装本地文件。浮点 WAVE 输出和媒体时基换算由 OOA 实现。IAMF 的 AAC-LC 子流由原生解码器处理。OOA 自行读取 E-AC-3 的 BSI 与元数据区域、解析 Matroska 的原始裁剪时间，并处理原生 DTS:X 高度信号。[MPEG-H FD 频谱表](../third_party/mpegh-aac/README.md)随源码提供。旧版私有补丁前缀需重新构建。
+`read` 和 `full` 默认包含原生 AC-3 / E-AC-3、AHT 矢量表与 DTS Core、VQ、HRA 和 Express。`libooa` 直接接收编码数据。文件库 `libooa_io` 和完整 CLI 使用同一个[原版 FFmpeg 9.0.2 前缀](../third_party/ffmpeg/README.md)读取 Matroska 和 MOV/MP4，文件前缀仅启用这两种解封装器与本地文件协议。裸流分帧、WAVE 读写和时基换算由 OOA 完成。
+
+两种配置均需 Poppler 的 `pdftotext` 提取 ETSI 表。`packaging/fetch_materials.sh` 优先复用按摘要命名的材料或 `core-vq.bin`。缺少 [DTS 测量表](#adpcm高频-vq-和-xll-低频参考)时，脚本通过本机 `ffmpeg` 测量自写信号。可在另一台机器准备材料，复制后用 `build_sdk.py materials --config full --check DIR` 核验。
 
 直接运行 CMake 且省略依赖前缀时构建核心功能。`OOA_BUILD_STREAMS=OFF` 可关闭独立码流模块。使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 单独安装码流工具，改用 `--component transport` 安装传输接口。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
 
@@ -41,7 +43,7 @@ python3 -B tools/build_sdk.py build --config core --with-dts-core \
 cmake --install /tmp/ooa-sdk/build/core-release --component stream-tools --prefix /tmp/ooa-sdk/streams
 ```
 
-构建脚本按[固定摘要](../third_party/etsi/dts-pinned.json)选取材料，缓存生成表，并将来源写入安装目录下的 `share/OpenObjectAudio/licenses/manifest.json` 的 `dts-core` 项。直接配置 CMake 时指定 [`OOA_DTS_CORE_TABLES_DIR`](formats/dts.md#原生-core-与-xll-残差)。宿主按 [ABI 1.17](HOST_API.md#dts-的-c-接口) 查询原生 Core 系列，原来的无标志 DTS 解码查询专指 DCA。切换配置后以实际加载的库为准。
+构建脚本按[固定摘要](../third_party/etsi/dts-pinned.json)选取材料，缓存生成表，并将来源写入安装目录下的 `share/OpenObjectAudio/licenses/manifest.json` 的 `dts-core` 项。直接配置 CMake 时指定 [`OOA_DTS_CORE_TABLES_DIR`](formats/dts.md#原生-core-与-xll-残差)。宿主按 [ABI 1.17](HOST_API.md#dts-的-c-接口) 查询原生 Core 系列，无标志 DTS 解码查询对应通用呈现，当前完整 VQ 与 HRA 表启用这些入口。切换配置后以实际加载的库为准。
 
 #### ADPCM、高频 VQ 和 XLL 低频参考
 
@@ -64,7 +66,7 @@ VQ 构建通过 ABI 1.18 的 `OOA_DTS_NATIVE_VQ` 查询识别。仅使用 PDF �
 
 四种配置均可追加 `--with-dts-ace`，为 `libooa` 和 `ooa streams` 启用实验性 [ACE 解码](formats/dts-uhd.md)。`core` 和 `adm-read` 增加双精度 KISS FFT 和 ACE 表，`read` 和 `full` 复用 JOC 已有的 KISS FFT。该选项独立于 FFmpeg、原生 DTS Core 与 VQ。
 
-从 ABI 1.23 起，宿主以 `OOA_CAP_DTS_DECODE` 和 `required_flags = OOA_DTS_NATIVE_ACE` 查询支持状态，未启用时查询成功且 `supported = 0`。支持时可用 `OOA_DTS_NATIVE_ACE_V1` 读取访问单元或连续字节流。ABI 1.67 起，`dts_native_ace_rem` 报告[已知输入行序的矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。扬声器渲染另查场景能力。无标志的 `dts_decode` 仍指 DCA。`ooa streams` 可从普通或分片 MP4 中选择 `dtsx` 或 `dtsy` 的 ACE 音轨。构建完整 CLI 时，`ooa capabilities` 的 `dts_native_ace_channel_mask` 表示当前库支持 ABI 1.81 的轨道位图，供 [`ooa inspect` 和 `ooa render`](formats/dts-uhd.md#文件检查和渲染)读取 `dtsx` 和 `dtsy` 完整混音轨。
+从 ABI 1.23 起，宿主以 `OOA_CAP_DTS_DECODE` 和 `required_flags = OOA_DTS_NATIVE_ACE` 查询支持状态，未启用时查询成功且 `supported = 0`。支持时可用 `OOA_DTS_NATIVE_ACE_V1` 读取访问单元或连续字节流。ABI 1.67 起，`dts_native_ace_rem` 报告[已知输入行序的矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。扬声器渲染另查场景能力。无标志的 `dts_decode` 报告通用声道解码能力。`ooa streams` 可从普通或分片 MP4 中选择 `dtsx` 或 `dtsy` 的 ACE 音轨。构建完整 CLI 时，`ooa capabilities` 的 `dts_native_ace_channel_mask` 表示当前库支持 ABI 1.81 的轨道位图，供 [`ooa inspect` 和 `ooa render`](formats/dts-uhd.md#文件检查和渲染)读取 `dtsx` 和 `dtsy` 完整混音轨。
 
 下例只需 [KISS FFT 固定版本的源码包](../third_party/kissfft/pinned.json)、[ETSI TS 103 491 V1.2.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf) 的本地 PDF 和 Poppler 的 `pdftotext`。
 
@@ -231,7 +233,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 CMAKE_GENERATOR='Unix Makefiles' python3 tools/bui
   --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install --jobs 3
 ```
 
-macOS 默认使用静态 FFmpeg。单独构建可替换的动态库时，按[动态后端配方](../third_party/ffmpeg/README.md#macos-动态链接)生成前缀、重建源码包并验证迁移后的消费者。
+macOS 的文件库与完整 CLI 默认静态链接 FFmpeg。单独构建可替换的动态库时，按[动态后端配方](../third_party/ffmpeg/README.md#macos-动态链接)生成前缀、重建源码包并验证迁移后的消费者。
 
 ### Windows 完整配置
 
@@ -241,6 +243,7 @@ macOS 默认使用静态 FFmpeg。单独构建可替换的动态库时，按[动
 - MSYS2 的 `sh` 和 `make` 用于 FFmpeg，`patch` 另供 [libear](../tools/build_libear.py) 等依赖使用。可运行 `C:\msys64\usr\bin\pacman -S make patch diffutils`，将 `C:\msys64\usr\bin` 追加到 `PATH` 末尾。FFmpeg 配方选择 `PATH` 中第一个同时含有 `sh` 和 `make` 的目录，运行 configure 与 Makefile 时将其置于搜索路径首位。FFmpeg 的 `compat/windows/mslink` 调用 `cl` 旁的 `link.exe`。
 - LLVM 的 [`llvm-objcopy`](https://llvm.org/docs/CommandGuide/llvm-objcopy.html) 需在 `PATH` 中。仅构建 FFmpeg 时使用。SDK 消费端沿用 MSVC。
 - Python 3.11 以上与 CMake 3.28 以上。
+- Poppler 的 `pdftotext` 用于读取标准表。可用 MSYS2 的 `mingw-w64-ucrt-x86_64-poppler`，将 UCRT64 的 `bin` 目录追加到 `PATH`。
 
 FFmpeg 以 `--toolchain=msvc` 和 `-MD` 构建（与 CMake 默认的 DLL C 运行库一致），静态库名为 `<名称>.lib`（如 `avcodec.lib`），configure 找到的系统库（如 `bcrypt`）记在收据中并由 CMake 链接。CLI 用的 Boost 以 `bootstrap.bat` 与 MSVC 工具集构建 64 位静态库（`--layout=system`，关闭自动链接）。libear 配方把 `-DEIGEN_MPL2_ONLY` 放在 `CMAKE_CXX_FLAGS_INIT`，保留 MSVC 默认的 `/EHsc /GR`。
 
@@ -281,7 +284,7 @@ ooa decode concert.mp4 --stream 0 --base -o bed.wav
 - `extract` 支持 AC-3、E-AC-3、TrueHD 和 DTS，逐包恢复头部并按原顺序写入新文件。提取保留预卷和尾部，播放时的编辑列表、CodecDelay 和 DiscardPadding 留在原容器中。Full 也提供此命令。
 - TrueHD 支持直接探测、解码和跳转，带渲染器的构建还可直接渲染。普通 MP4 每个样本可含多个完整 AU。分片 MP4 每个样本一个 AU，逐轨 `tfdt` 从零连续，后续 `trun` 需显式数据偏移。Matroska 头部剥离支持顺序读取。
 - 最后一条命令需要原生 E-AC-3。MP4 使用编辑列表和媒体时钟裁剪。Matroska 支持 Xiph、EBML 和固定长度分帧，含 DiscardPadding 的轨道先按同步帧计算每块的 PCM 范围，再对整个 Block 裁剪一次。
-- 原生读取器为命令行工具建立内存索引。独立的 `libooa_io` 文件接口及其 Python 绑定仍需要 FFmpeg。Full 的 E-AC-3 兼容解码、DTS DCA 和通用文件接口仍共用 FFmpeg。
+- 原生读取器为命令行工具建立内存索引。独立的 `libooa_io` 文件接口及其 Python 绑定仍需要 FFmpeg。完整 CLI 和文件库共享 MOV、Matroska 解封装器以及通用包和轨道描述。
 
 ## 原生 AC-3 / E-AC-3
 
@@ -302,7 +305,7 @@ cmake --install ../ooa-native-build/core-release --config Release --component st
 - `--base` 写兼容声道，`--scene` 按信号顺序写重构 PCM，`render` 按目标布局写扬声器信号。`--programme 0..7` 选择独立节目。原生命令每次写一个恒定采样率和布局的文件。输出存在时需显式指定 `--overwrite`。
 - 需要 AHT 矢量量化时，将下载与构建命令的 `--native-eac3` 换成 `--with-eac3-aht`，另需 `pdftotext`。提取器从固定版本的 ETSI TS 102 366 PDF 生成本地头文件并验证摘要。分发前按[标准表说明](../third_party/etsi/NOTICE.md)核对具体条件。
 - 直接配置 CMake 时，设置 `-DOOA_EAC3_NATIVE=ON` 和 `OOA_KISSFFT_PREFIX` 即可解码基础声道。JOC 和扬声器渲染分别需要 `OOA_ETSI_TABLES_DIR`、`OOA_LIBEAR_PREFIX`，ISF 另需 `OOA_ETSI_ISF_TABLES_DIR`。可选 `OOA_EAC3_AHT_TABLES_DIR` 指向 [AHT 表提取工具](../tools/extract_eac3_aht.py)的输出目录。
-- `--config full --native-eac3` 或 `--config read --native-eac3` 只切换 AC-3 / E-AC-3 的基础解码器，保留 FFmpeg 文件接口和其他编码路径。安装清单 `share/OpenObjectAudio/licenses/manifest.json` 的 `EAC3` 字段标识 `native` 或 `ffmpeg`。
+- `full` 和 `read` 默认启用 `--with-eac3-aht` 和 `--with-dts-vq`。安装清单 `share/OpenObjectAudio/licenses/manifest.json` 的 `EAC3` 为 `native`，`eac3-aht` 和 `dts-core` 记录输入与测量摘要。
 - 两种后端的[功能和数值边界](formats/eac3-joc.md#原生-pcm-后端)按输入分别记录。
 
 ## 外部材料

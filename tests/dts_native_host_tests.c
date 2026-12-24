@@ -170,6 +170,8 @@ static void objects(const ooa_frame* frame, uint32_t au, unsigned channels, unsi
 // D4 AU 1 inherits the ExSS map. AU 2 then consumes Core residuals.
 static void split_stream(uint32_t presentation, unsigned channels, unsigned points) {
     uint32_t profile = presentation == OOA_DTS_NATIVE_CORE_V1 ? OOA_DTS_CORE : OOA_DTS_HD_MA;
+    if (presentation == OOA_DTS_AUTO || presentation == OOA_DTS_COMPATIBILITY_BED)
+        profile = OOA_DTS_HD_MA_X; // Fixed-height fixture, before or after unfolding.
 #if OOA_ABI_MINOR >= 21
     if (presentation == OOA_DTS_NATIVE_EXPRESS_V1) profile = OOA_DTS_EXPRESS;
 #endif
@@ -224,13 +226,15 @@ static void split_stream(uint32_t presentation, unsigned channels, unsigned poin
     api.frame_release(first);
 }
 
-static void fixed_heights(const char* dir, uint32_t dca) {
+static void fixed_heights(const char* dir, uint32_t compatibility) {
     load(dir, "fixed.dts");
     if (api.abi_minor >= 18) split_stream(OOA_DTS_NATIVE_FIXED_HEIGHTS_V1, 12, 0);
     ooa_dts_reader* reader = create(OOA_DTS_NATIVE_FIXED_HEIGHTS_V1, OOA_ACCESS_UNIT);
     ooa_frame* first = packet(reader, 0, size / 3);
     verify(first, epoch, 0, 0, OOA_DTS_HD_MA, 12, 0);
-    if (dca) {
+    if (compatibility) {
+        split_stream(OOA_DTS_AUTO, 12, 0);
+        split_stream(OOA_DTS_COMPATIBILITY_BED, 8, 0);
         ooa_dts_reader* legacy = create(OOA_DTS_AUTO, OOA_ACCESS_UNIT);
         ooa_frame* reference = packet(legacy, 0, size / 3);
         same_pcm(first, reference, 12);
@@ -488,12 +492,12 @@ struct hd_case {
     unsigned channels, points, fold, position_mask, units;
 };
 
-static void hd(const char* dir, const struct hd_case* test, int dca) {
+static void hd(const char* dir, const struct hd_case* test, int compatibility) {
     ooa_dts_reader* stream = create(OOA_DTS_NATIVE_HD_OBJECTS_V1, OOA_BYTE_STREAM);
     ooa_dts_reader* seek = create(OOA_DTS_NATIVE_HD_OBJECTS_V1, OOA_ACCESS_UNIT);
     ooa_dts_reader* core_reader = create(OOA_DTS_NATIVE_CORE_V1, OOA_ACCESS_UNIT);
     ooa_dts_reader* xll = create(OOA_DTS_NATIVE_XLL_CORE_V1, OOA_ACCESS_UNIT);
-    ooa_dts_reader* legacy = dca ? create(OOA_DTS_HD_OBJECTS_V1, OOA_ACCESS_UNIT) : NULL;
+    ooa_dts_reader* legacy = compatibility ? create(OOA_DTS_HD_OBJECTS_V1, OOA_ACCESS_UNIT) : NULL;
     const unsigned channels = test->channels, points = test->points;
     const unsigned coded51[] = {1, 2, 0, 5, 3, 4};
     const unsigned coded71[] = {1, 2, 0, 3, 4, 5, 6, 7};
@@ -754,7 +758,7 @@ int main(int argc, char** argv) {
     } else {
         CHECK(capability(OOA_CAP_DTS_DECODE, clone, OOA_OK) == enabled);
         CHECK(capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_VQ, OOA_OK) == vq);
-        capability(OOA_CAP_DTS_DECODE, OOA_SCENE_CLONEABLE, OOA_UNSUPPORTED);
+        reject_config(OOA_DTS_AUTO, OOA_SCENE_CLONEABLE, 0, OOA_UNSUPPORTED);
         capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_VQ | OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
         capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_VQ | OOA_SCENE_CLONEABLE, OOA_UNSUPPORTED);
         capability(OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_NATIVE_VQ, OOA_UNSUPPORTED);
@@ -770,15 +774,11 @@ int main(int argc, char** argv) {
     capability(OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_CORE | OOA_DTS_HD_EXPANDED_SOURCES, OOA_UNSUPPORTED);
     capability(OOA_CAP_DTS_FIXED_HEIGHTS, OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
     capability(OOA_CAP_DTS_UHD_OBJECTS, OOA_DTS_NATIVE_CORE, OOA_UNSUPPORTED);
-    const uint32_t dca = capability(OOA_CAP_DTS_DECODE, 0, OOA_OK);
-    CHECK(capability(OOA_CAP_DTS_FIXED_HEIGHTS, 0, OOA_OK) == dca);
-    CHECK(capability(OOA_CAP_DTS_DECODE, OOA_DTS_HD_EXPANDED_SOURCES, OOA_OK) == dca);
-    if (dca) {
-        ooa_dts_reader* reader = create(OOA_DTS_AUTO, OOA_ACCESS_UNIT);
-        ooa_dts_reader* copy = reader;
-        CHECK(api.dts_clone(reader, epoch + 1, &copy) == OOA_UNSUPPORTED && !copy);
-        api.dts_destroy(reader);
-    } else reject_config(OOA_DTS_AUTO, 0, 0, OOA_UNSUPPORTED);
+    const uint32_t compatibility = capability(OOA_CAP_DTS_DECODE, 0, OOA_OK);
+    CHECK(capability(OOA_CAP_DTS_DECODE, OOA_SCENE_CLONEABLE, OOA_OK) == compatibility);
+    CHECK(capability(OOA_CAP_DTS_FIXED_HEIGHTS, 0, OOA_OK) == compatibility);
+    CHECK(capability(OOA_CAP_DTS_DECODE, OOA_DTS_HD_EXPANDED_SOURCES, OOA_OK) == compatibility);
+    if (!compatibility) reject_config(OOA_DTS_AUTO, 0, 0, OOA_UNSUPPORTED);
     for (unsigned p = OOA_DTS_NATIVE_CORE_V1; p <= OOA_DTS_NATIVE_FIXED_HEIGHTS_V1; ++p) {
         reject_config(p, OOA_DTS_NATIVE_CORE, 0, OOA_UNSUPPORTED);
         reject_config(p, OOA_DTS_HD_EXPANDED_SOURCES, 0, OOA_UNSUPPORTED);
@@ -816,7 +816,7 @@ int main(int argc, char** argv) {
         reject_packet(reader, size / 3, OOA_STAGE_BASE);
         api.dts_destroy(reader);
     }
-    fixed_heights(argv[1], dca);
+    fixed_heights(argv[1], compatibility);
     const struct hd_case cases[] = {
         {"d3.dts", 12, 4, OOA_DTS_FOLD_EXPLICIT, 0, 2},
         {"d0-51.dts", 6, 1, OOA_DTS_FOLD_EXPLICIT, 0, 2},
@@ -824,6 +824,6 @@ int main(int argc, char** argv) {
         {"d0-lcr.dts", 12, 3, OOA_DTS_FOLD_COMPONENTS, 0, 2},
         {"d4-history.dts", 12, 5, OOA_DTS_FOLD_MIXED, 0x12, 8},
     };
-    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) hd(argv[1], &cases[i], dca);
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) hd(argv[1], &cases[i], compatibility);
     return 0;
 }

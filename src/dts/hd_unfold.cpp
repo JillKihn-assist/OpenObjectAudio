@@ -33,16 +33,15 @@ std::optional<DtsPcmResult> HdUnfold::prepare(const DtsAccessUnitResult& unit,
                             .failure = Failure::unsupported_heights, .error_offset = offset};
     started = true;
     if (!channels) return {};
-    // Both decoders resolve the complete XLL frame due on this AU
-    // before binding its height or object extension to the bed.
+    // The component now describes the complete XLL frame due on this AU.
     if (unit.core.sample_rate != 48000 || asset.component_mask != (unit.core.in_exss ? 0x210u : 0x201u) ||
         asset.components[asset.first_extension_index()].byte_count != asset.xll.byte_count || asset.xll_delay_frames ||
         hd.rate != 48000 || hd.bits != 24 || hd.channels != channels ||
         hd.groups != (channels == 6 ? 0x00fu : 0x84bu) || hd.clock != 48000 || hd.duration != 512)
         return DtsPcmResult{.error = "unsupported DTS:X bed or timing, select compatibility_bed",
                             .failure = Failure::unsupported_heights, .error_offset = offset};
-    // DCA maps both Ls/Rs and Lss/Rss to AV_CHAN_SIDE_*. Verify
-    // the coded speaker identities before subtracting any waveform.
+    // The inverse fold distinguishes Ls/Rs from Lss/Rss. Check the coded
+    // speaker identities before subtracting any waveform.
     if (asset.xll.direct_speaker_mask != (channels == 6 ? 0x03fu : 0x7a7u))
         return DtsPcmResult{.error = "DTS:X reference bed disagrees with XLL speaker assignments",
                             .failure = Failure::unsupported_heights, .error_offset = offset};
@@ -51,9 +50,8 @@ std::optional<DtsPcmResult> HdUnfold::prepare(const DtsAccessUnitResult& unit,
     return {};
 }
 
-// Decode the point fold in reference order, independent of the native
-// DCA channel ordering. Each Mode 0 point interpolates its preceding target
-// gains. Coded rows and the height map use per-waveform Q15 rounding.
+// Decode the fold in reference order. Mode 0 points interpolate their
+// preceding target gains. Coded rows and heights use per-waveform Q15 rounding.
 bool HdUnfold::separate_channel(DtsPcmResult& output, unsigned dest, std::optional<unsigned> top, const HdExtension& extension) const {
     const auto& fixed = extension.fixed;
     const auto* mode = extension.points ? &*extension.points : nullptr;
@@ -94,53 +92,51 @@ bool HdUnfold::separate_channel(DtsPcmResult& output, unsigned dest, std::option
 }
 
 DtsPcmResult HdUnfold::apply(DtsPcmResult output, const DtsAccessUnitResult& unit,
-                             const HdExtension& extension, bool recovering) {
+                             const HdExtension& extension) {
     if (!output || !has_reference()) return output;
     const auto* mode = extension.points ? &*extension.points : nullptr;
     if (mode && mode->independent_modes() != independent_modes) {
         previous_position = {};
         independent_modes = mode->independent_modes();
     }
-    if (!recovering) {
-        output.standard_heights = extension.fixed.present || (mode && mode->has_heights());
-        if (output.standard_heights) {
-            // Expand in reverse order so the source and destination can share storage.
-            output.channels += 4;
-            output.pcm.resize(output.frames * output.channels);
-            for (std::size_t i = output.frames; i-- > 1;)
-                std::copy_backward(output.pcm.data() + i * reference_channels,
-                                   output.pcm.data() + (i + 1) * reference_channels,
-                                   output.pcm.data() + i * output.channels + reference_channels);
-        }
-        // The reference order after interleaving is FL FR C LFE sides rears.
-        constexpr std::optional<unsigned> overhead[]{0, 1, {}, {}, {}, {}, 2, 3};
-        for (unsigned dest = 0; dest < reference_channels; ++dest) {
-            const auto top = output.standard_heights ? overhead[dest] : std::nullopt;
-            if ((mode || top) && !separate_channel(output, dest, top, extension))
-                return {.error = "DTS:X unfolded bed exceeds signed 24-bit PCM", .failure = Failure::heights};
-        }
-        if (mode) {
-            output.hd_fold = mode->fold;
-            output.hd_declarations = mode->declarations;
-            output.hd_position_mask = mode->position_mask;
-            output.hd_static_fields = unit.hd.static_fields && !unit.hd.inherited_static;
-            output.hd_core_residual = unit.asset().xll.has_core_residual;
-            output.objects.reserve(mode->count);
-            for (unsigned j = 0; j < mode->count; ++j) {
-                const auto& point = mode->points[j];
-                auto& object = output.objects.emplace_back();
-                object.index = j;
-                object.azimuth_degrees = dts::azimuth_degrees(point.azimuth);
-                object.elevation_degrees = dts::elevation_degrees(point.elevation);
-                object.pcm.reserve(output.frames);
-                for (auto sample : mode->objects.pcm[j])
-                    object.pcm.push_back(static_cast<float>(sample) * 0x1p-23f);
-            }
-        }
-        if (output.standard_heights)
-            output.speakers.insert(output.speakers.end(), {SpeakerRole::top_front_left,
-                SpeakerRole::top_front_right, SpeakerRole::top_rear_left, SpeakerRole::top_rear_right});
+    output.standard_heights = extension.fixed.present || (mode && mode->has_heights());
+    if (output.standard_heights) {
+        // Expand in reverse order so the source and destination can share storage.
+        output.channels += 4;
+        output.pcm.resize(output.frames * output.channels);
+        for (std::size_t i = output.frames; i-- > 1;)
+            std::copy_backward(output.pcm.data() + i * reference_channels,
+                               output.pcm.data() + (i + 1) * reference_channels,
+                               output.pcm.data() + i * output.channels + reference_channels);
     }
+    // The reference order after interleaving is FL FR C LFE sides rears.
+    constexpr std::optional<unsigned> overhead[]{0, 1, {}, {}, {}, {}, 2, 3};
+    for (unsigned dest = 0; dest < reference_channels; ++dest) {
+        const auto top = output.standard_heights ? overhead[dest] : std::nullopt;
+        if ((mode || top) && !separate_channel(output, dest, top, extension))
+            return {.error = "DTS:X unfolded bed exceeds signed 24-bit PCM", .failure = Failure::heights};
+    }
+    if (mode) {
+        output.hd_fold = mode->fold;
+        output.hd_declarations = mode->declarations;
+        output.hd_position_mask = mode->position_mask;
+        output.hd_static_fields = unit.hd.static_fields && !unit.hd.inherited_static;
+        output.hd_core_residual = unit.asset().xll.has_core_residual;
+        output.objects.reserve(mode->count);
+        for (unsigned j = 0; j < mode->count; ++j) {
+            const auto& point = mode->points[j];
+            auto& object = output.objects.emplace_back();
+            object.index = j;
+            object.azimuth_degrees = dts::azimuth_degrees(point.azimuth);
+            object.elevation_degrees = dts::elevation_degrees(point.elevation);
+            object.pcm.reserve(output.frames);
+            for (auto sample : mode->objects.pcm[j])
+                object.pcm.push_back(static_cast<float>(sample) * 0x1p-23f);
+        }
+    }
+    if (output.standard_heights)
+        output.speakers.insert(output.speakers.end(), {SpeakerRole::top_front_left,
+            SpeakerRole::top_front_right, SpeakerRole::top_rear_left, SpeakerRole::top_rear_right});
     // D4 updates the last positional target of each index independently,
     // even during preroll. Intervening coded rows carry no new target.
     // The paired D1 profile ends the interval on a change to coded rows.

@@ -51,7 +51,7 @@ void single_sets() {
             const auto au = exss(static_cast<unsigned>(planes.size()), bits);
             const auto decoded = dts::XllBedDecoder{}.decode(au);
             verify(decoded, planes, bits);
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
             const auto reference = DtsDecoder(DtsPresentation::compatibility_bed).decode(au);
             CHECK(reference && reference.speakers == decoded.speakers && reference.pcm == decoded.pcm);
 #endif
@@ -113,7 +113,7 @@ void reused_partitions() {
         const auto au = wrap_xll(xll_frame(body, 1, false, 7, 0, 11, 2), 2, 16);
         const auto decoded = dts::XllBedDecoder{}.decode(au);
         CHECK(decoded && decoded.pcm == expected);
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
         CHECK(DtsDecoder{}.decode(au).pcm == expected);
 #endif
     }
@@ -128,7 +128,7 @@ void direct_sets() {
         const auto bed = dts::XllBedDecoder{}.decode(au);
         verify(bed, {{front_left, 1}, {front_right, 2}, {centre, 0}, {lfe, 3},
                      {side_left, 4}, {side_right, 5}, {rear_left, 6}, {rear_right, 7}}, bits);
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
         CHECK(DtsDecoder{}.decode(au).pcm == bed.pcm);
 #endif
         CHECK(!dts::XllBedDecoder{}.decode(wrap_xll(payload, 8, bits, false, true, 1024)));
@@ -156,7 +156,7 @@ void extended_speaker_assignments() {
     const auto decoded = dts::XllBedDecoder{}.decode(high);
     verify(decoded, {{centre, 0}, {top_front_left, 1}, {top_front_right, 3}, {top_front_centre, 2},
                      {top_centre, 4}, {top_rear_left, 6}, {top_rear_right, 7}, {top_rear_centre, 5}}, 24);
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
     const auto compatibility = DtsDecoder{}.decode(high);
     CHECK(compatibility && compatibility.speakers == decoded.speakers && compatibility.pcm == decoded.pcm);
 #endif
@@ -164,14 +164,14 @@ void extended_speaker_assignments() {
     verify(dts::XllBedDecoder{}.decode(pairs),
            {{lfe, 0}, {front_left_of_centre, 1}, {front_right_of_centre, 2}, {lfe2, 3},
             {wide_left, 4}, {wide_right, 5}, {top_middle_left, 6}, {top_middle_right, 7}}, 24);
-    // No rear pair to disambiguate Lss/Rss from Ls/Rs in DCA's WAVE layout.
+    // Without a rear pair, map the side pair from the channel mask.
     const auto omitted = packet(0x4667, std::nullopt, 15);
     const auto conflict = packet(0x4667, 0x9f, 15);
     verify(dts::XllBedDecoder{}.decode(omitted),
            {{front_left, 1}, {front_right, 2}, {centre, 0}, {lfe, 3}, {back_centre, 4},
             {side_left, 5}, {side_right, 6}, {top_front_centre, 7}}, 24);
     CHECK(!dts::XllBedDecoder{}.decode(conflict));
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
     verify(DtsDecoder{}.decode(omitted),
            {{front_left, 1}, {front_right, 2}, {centre, 0}, {lfe, 3}, {side_left, 5},
             {side_right, 6}, {back_centre, 4}, {top_front_centre, 7}}, 24);
@@ -330,7 +330,7 @@ void d4_bed() {
     const auto b = reader.decode(next);
     verify(a, planes, 24);
     verify(b, planes, 24, true);
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
     DtsDecoder reference(DtsPresentation::compatibility_bed);
     CHECK(reference.decode(first).pcm == a.pcm);
     CHECK(reference.decode(next).pcm == b.pcm);

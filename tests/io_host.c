@@ -77,6 +77,7 @@ struct directory {
 static ooa_status OOA_CALL stream(void* user, const ooa_io_stream* s) {
     struct directory* dir = user;
     CHECK(s->struct_size >= sizeof(*s) && s->index == 0 && s->codec && !strcmp(s->codec, "eac3"));
+    CHECK(s->sample_rate == 48000 && s->channels == 5);  // Encoded 5.0, rendered below to 5.1.
     ++dir->streams;
     return dir->status;
 }

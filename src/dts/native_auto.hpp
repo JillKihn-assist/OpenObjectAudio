@@ -19,12 +19,16 @@ using Decoder = std::variant<CoreDecoder, XllBedDecoder
 #endif
                              >;
 Source source(const DtsAccessUnitResult& unit);
-Decoder make_decoder(Source kind);
+Decoder make_decoder(Source kind, core::JointCoding coding = core::JointCoding::automatic);
 } // namespace channel
 
 class NativeAutoDecoder {
 public:
-    explicit NativeAutoDecoder(std::optional<unsigned> presentation = {}) : selection_{presentation} {}
+    // Native auto reports the decoded channel profile. An explicit
+    // presentation retains the original selectors' carrier profile IDs.
+    explicit NativeAutoDecoder(std::optional<unsigned> programme = {},
+                               std::optional<DtsPresentation> presentation = {})
+        : selection_{programme}, presentation_(presentation) {}
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> packet, bool preroll = false);
     const ExssSelection& selection() const noexcept { return selection_; }
     const char* backend_profile() const noexcept;
@@ -37,6 +41,7 @@ public:
     }
     unsigned exss_core_aus() const noexcept { return core() ? core()->exss_core_aus() : 0; }
     unsigned grouped_fallback_aus() const noexcept { return core() ? core()->grouped_fallback_aus() : 0; }
+    bool mixed_profiles() const noexcept { return core() && core()->mixed_profiles(); }
     bool missing_xll() const noexcept {
         return core() ? core()->missing_xll() : standalone() && standalone()->missing_xll();
     }
@@ -49,6 +54,7 @@ public:
 
 private:
     ExssSelection selection_;
+    std::optional<DtsPresentation> presentation_;
     channel::Source source_{};
     std::optional<channel::Decoder> decoder_;
 };

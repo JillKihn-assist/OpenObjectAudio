@@ -367,15 +367,6 @@ static void checkpoints(const char* dir, uint8_t* data) {
     checkpoint(data, size, split, OOA_BYTE_STREAM, 0);
     checkpoint(data, size, split, OOA_BYTE_STREAM, 1);
     checkpoint(data, size, split, OOA_BYTE_STREAM, size - split - 1);
-
-    if (supported(OOA_CAP_DTS_DECODE)) {
-        const ooa_dts_config cfg = {.struct_size = sizeof(cfg), .presentation = OOA_DTS_AUTO};
-        ooa_dts_reader* reader = NULL;
-        CHECK(api.dts_create(&cfg, &reader) == OOA_OK && reader);
-        ooa_dts_reader* copy = reader;
-        CHECK(api.dts_clone(reader, epoch + 1, &copy) == OOA_UNSUPPORTED && !copy);
-        api.dts_destroy(reader);
-    }
 }
 #endif
 

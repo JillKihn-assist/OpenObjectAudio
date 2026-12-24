@@ -4,3 +4,4 @@
 *.patch -text whitespace=-blank-at-eol
 third_party/mpegh-aac/* text eol=lf
 third_party/aac-lc/* text eol=lf
+packaging/fetch_materials.sh text eol=lf

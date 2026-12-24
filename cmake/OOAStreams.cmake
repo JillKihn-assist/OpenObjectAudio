@@ -146,7 +146,7 @@ if(TARGET ooa_dts_ace OR TARGET ooa_ac4_asf OR TARGET ooa_mpegh_fd OR TARGET ooa
         DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/kissfft" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
 
-# Local ETSI TS 102 114 V1.6.1 data, kept separate from the DCA backend.
+# Local ETSI TS 102 114 V1.6.1 data for native decoding.
 if(OOA_DTS_CORE_TABLES_DIR)
     set(ooa_dts_pin_file "${PROJECT_SOURCE_DIR}/third_party/etsi/dts-pinned.json")
     set(ooa_dts_table_header "${OOA_DTS_CORE_TABLES_DIR}/ooa_dts_tables.hpp")
@@ -207,7 +207,7 @@ if(OOA_DTS_CORE_TABLES_DIR)
             set(ooa_dts_vq_test_args --hra)
         endif()
     endif()
-    # Express uses clause 9 tables and has no dependency on Core or DCA.
+    # Express uses clause 9 tables and has no dependency on Core.
     # Legacy table receipts can still enable the corresponding Core tools.
     string(JSON ooa_dts_lbr_recorded ERROR_VARIABLE ooa_dts_lbr_error
         GET "${ooa_dts_provenance}" output_sha256 ooa_dts_lbr.hpp)
@@ -229,7 +229,7 @@ if(OOA_DTS_CORE_TABLES_DIR)
     target_link_libraries(ooa_dts_mix PUBLIC ooa_dts_core)
     if(TARGET ooa_dts_lbr)
         target_link_libraries(ooa_dts_mix PRIVATE ooa_dts_lbr)
-        target_compile_definitions(ooa_dts_mix PRIVATE OOA_HAVE_DTS_LBR)
+        target_compile_definitions(ooa_dts_mix PUBLIC OOA_HAVE_DTS_LBR)
     endif()
     target_link_libraries(ooa_streams_command PRIVATE ooa_dts_mix)
     target_compile_definitions(ooa_streams_command PRIVATE OOA_HAVE_DTS_CORE)
@@ -237,18 +237,13 @@ if(OOA_DTS_CORE_TABLES_DIR)
         COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
 
-# Reuse the compatibility backend selected for E-AC-3 and file I/O.
-# Prefixes predating DCA still support inspection and transport.
-if(TARGET ooa_ffmpeg_dependencies)
-    string(JSON ooa_codecs GET "${ooa_backend_manifest}" configure)
-    if(ooa_codecs MATCHES "\"--enable-decoder=dca\"")
-        ooa_stream_module(dts_decoder src/dts/decoder.cpp)
-        target_link_libraries(ooa_dts_decoder PRIVATE ooa_dts ooa_ffmpeg_dependencies)
-    endif()
-endif()
-if(TARGET ooa_dts_decoder)
+# The historical DTS selectors require all native Core extensions and
+# the measured predictors and LFE responses for residual reconstruction.
+if(ooa_dts_hra_enabled)
+    ooa_stream_module(dts_decoder src/dts/decoder.cpp)
+    target_link_libraries(ooa_dts_decoder PRIVATE ooa_dts ooa_dts_mix)
     target_link_libraries(ooa_streams_command PRIVATE ooa_dts_decoder)
-    target_compile_definitions(ooa_streams_command PRIVATE OOA_HAVE_DCA)
+    target_compile_definitions(ooa_streams_command PRIVATE OOA_HAVE_DTS)
 endif()
 
 ooa_command(ooa_hdmi tools/ooa_hdmi.cpp)
@@ -331,7 +326,7 @@ install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-o
     docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/mpegh-main.md
     docs/formats/dts-independent.md docs/formats/hdmi.md docs/formats/wasapi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
-if(TARGET ooa_container_io OR TARGET ooa_dts_decoder)
+if(TARGET ooa_container_io)
     if(ooa_macos_shared)
         ooa_install_ffmpeg_runtime("${ooa_ffmpeg_runtime}" COMPONENT stream-tools EXCLUDE_FROM_ALL)
     endif()
@@ -499,7 +494,7 @@ if(BUILD_TESTING)
     target_link_libraries(ooa_hdmi_formats_tests PRIVATE ooa_transport_host)
     if(TARGET ooa_dts_decoder)
         target_link_libraries(ooa_dts_uhd_xll_tests PRIVATE ooa_dts_decoder)
-        target_compile_definitions(ooa_dts_uhd_xll_tests PRIVATE OOA_TEST_DCA)
+        target_compile_definitions(ooa_dts_uhd_xll_tests PRIVATE OOA_TEST_DTS)
         ooa_stream_test(dts_decoder ooa_dts_decoder)
         ooa_stream_test(dts_scene ooa_dts_decoder)
         if(TARGET ooa_scene_binaural)
@@ -517,15 +512,17 @@ if(BUILD_TESTING)
         add_test(NAME ooa.dts_preroll COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
             $<TARGET_FILE:ooa_dts_host_fixture> DtsPreroll)
-        ooa_stream_test(codec_workers ooa_dts_decoder)
-        target_link_libraries(ooa_codec_workers_tests PRIVATE ooa_eac3_backend)
+        if(TARGET ooa_eac3_backend)
+            ooa_stream_test(codec_workers ooa_dts_decoder)
+            target_link_libraries(ooa_codec_workers_tests PRIVATE ooa_eac3_backend)
+        endif()
     endif()
     ooa_stream_test(dts_xll_bands ooa_dts)
     ooa_stream_test(dts_xll_synthesis ooa_dts)
     foreach(suite IN ITEMS dts_mode1 dts_hd_sources dts_xll_bed)
         if(TARGET ooa_dts_decoder)
             ooa_stream_test(${suite} ooa_dts_decoder)
-            target_compile_definitions(ooa_${suite}_tests PRIVATE OOA_TEST_DCA)
+            target_compile_definitions(ooa_${suite}_tests PRIVATE OOA_TEST_DTS)
         else()
             ooa_stream_test(${suite} ooa_dts)
         endif()

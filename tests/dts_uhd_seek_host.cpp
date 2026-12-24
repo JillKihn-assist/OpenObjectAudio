@@ -579,7 +579,7 @@ void check_ace_seek(ooa_render_config config, unsigned origin) {
 
 // A D4 fixture with inherited ExSS fields in AU 1 and a Core residual in AU 2.
 // Physical offsets are sparse, the reader clock and elementary byte origin are not.
-void exercise_hd(const std::filesystem::path& dir, ooa_render_config config) {
+void exercise_hd(const std::filesystem::path& dir, ooa_render_config config, bool cloneable) {
     std::ifstream file(dir / "d4-history.dts", std::ios::binary);
     const std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{file}, {});
     constexpr std::array<std::uint8_t, 4> core{0x7f, 0xfe, 0x80, 0x01};
@@ -613,7 +613,8 @@ void exercise_hd(const std::filesystem::path& dir, ooa_render_config config) {
     require(index.frames() == tick * units.size() && index.checkpoints() == units.size());
 
     auto epoch = config.epoch;
-    const auto compare = [&](unsigned packet, unsigned history, unsigned n) {
+    const auto compare = [&](unsigned packet, unsigned replay, unsigned n) {
+        const auto history = cloneable ? 0u : replay;
         const auto start = tick * packet + 37;
         auto cursor = start + index.delay_samples();
         std::uint64_t bytes = 0, expected = packet - history;
@@ -702,10 +703,18 @@ int main(int argc, char** argv) try {
     }
 #endif
     const bool hd = supports(OOA_CAP_DTS_DECODE, OOA_DTS_HD_EXPANDED_SOURCES);
+    // Older libraries reject the snapshot flag on compatibility readers.
+    query.feature = OOA_CAP_DTS_DECODE;
+    query.required_flags = OOA_SCENE_CLONEABLE;
+    ooa_capability_info info{};
+    info.struct_size = sizeof(info);
+    const auto status = api.query_capability(&query, &info);
+    require(status == OOA_OK || status == OOA_UNSUPPORTED);
+    const bool hd_clone = status == OOA_OK && info.supported;
     if (hd && (supports(OOA_CAP_TRUEHD_RENDER) || supports(OOA_CAP_OAMD_RENDER))) {
         config.layout = OOA_7_1_4;
         config.decorrelation = 0;
-        exercise_hd(argv[1], config);
+        exercise_hd(argv[1], config, hd_clone);
     }
     if (supports(OOA_CAP_SCENE_BINAURAL, OOA_SCENE_CLONEABLE)) {
         config.layout = OOA_BINAURAL;
@@ -720,7 +729,7 @@ int main(int argc, char** argv) try {
             const auto moving = exercise(pair, tracked);
             require(moving.size() == fixed.size() && moving != fixed);
             if (ace) check_ace_seek(tracked, 1);
-            if (hd) exercise_hd(argv[1], tracked);
+            if (hd) exercise_hd(argv[1], tracked, hd_clone);
         }
 #endif
 #if OOA_ABI_MINOR >= 80
@@ -733,7 +742,7 @@ int main(int argc, char** argv) try {
             check_ace_seek(long_block, 5);
         }
 #endif
-        if (hd) exercise_hd(argv[1], config);
+        if (hd) exercise_hd(argv[1], config, hd_clone);
     }
     return 0;
 } catch (const std::exception& e) {

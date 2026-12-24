@@ -14,7 +14,7 @@ from dts_hd_file import wrap
 from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import pcm_track
 from dts_standalone_xll_cli import standalone
-from fixtures.dts_embedded import split_core
+from fixtures.dts_embedded import aligned_units, split_core
 
 
 class NativeAuto(unittest.TestCase):
@@ -50,7 +50,7 @@ class NativeAuto(unittest.TestCase):
         self.assertTrue(self.caps['dts_native_auto_clone'])
         path = self.root / 'core-varying.dts'
         report, pcm = self.decode(path, mode='dts')
-        if args.dca:
+        if args.compat:
             self.assertEqual(report['backend_profile'], 'core')
             self.assertTrue(pcm == self.decode(path, mode='dts-bed')[1])
         else:
@@ -60,7 +60,7 @@ class NativeAuto(unittest.TestCase):
 
     def test_channel_beds(self):
         cases = [('core-varying', 'core'), ('xch', 'es'), ('ma-split', 'xll-core'),
-                 ('xll-switch', 'xll'), ('fixed', 'xll-core')]
+                 ('xll-switch', 'xll'), ('d0-51', 'xll-core'), ('d4-mixed', 'xll-core')]
         if args.vq or args.x96 or args.hra:
             cases.append(('adpcm', 'core'))
         if args.x96 or args.hra:
@@ -79,6 +79,67 @@ class NativeAuto(unittest.TestCase):
                 self.assertTrue(selected == pcm)
                 self.assertEqual(actual, expected)
                 self.assertEqual(actual['height_units'], 0)
+
+    def test_fixed_heights(self):
+        path = self.root / 'fixed.dts'
+        report, reference = self.decode(path, mode='dts-fixed-heights')
+        self.assertEqual((report['height_units'], report['channels']), (3, 12))
+        actual, decoded = self.decode(path)
+        self.assertEqual(actual, report)
+        self.assertTrue(decoded == reference)
+        default, decoded = self.decode(path, mode='dts')
+        self.assertEqual(default['backend_profile'], 'hd_ma_x' if args.compat else 'native_fixed_heights')
+        self.assertTrue(decoded == reference)
+        if args.compat:
+            bed, folded = self.decode(path, mode='dts-bed')
+            self.assertEqual((bed['height_units'], bed['channels']), (0, 8))
+            self.assertTrue(folded == self.decode(path, mode='dts-xll-core')[1])
+
+        # A raw PCM file requires a single layout. Discard the initial
+        # compatible Core to start at the first complete 7.1.4 interval.
+        split = self.root / 'fixed-split.dts'
+        self.decode(split, reject=True)
+        actual, decoded = self.decode(split, '--preroll', '1')
+        self.assertEqual(actual, dict(report, height_units=2, access_units=2, frames=1024, preroll_units=1))
+        self.assertTrue(decoded == reference[512 * 12 * 4:])
+        if args.file:
+            _, *frames, _ = self.inspect(split, '--dts-start-at-xll')
+            self.assertEqual([(f['au'], f['standard_heights'], len(f['signal_ids'])) for f in frames],
+                             [(1, True, 12), (2, True, 12)])
+
+    def test_grouped_heights(self):
+        # AU 0 primes both a four-interval Core and the XLL sync of AU 1.
+        # The residual in AU 1 needs the original Core filter history.
+        units = hd(self.root / 'fixed.dts').samples
+        sequence = (units[0], (self.root / 'residual.dts').read_bytes(), *units[1:])
+        path = self.root / 'grouped-heights.dts'
+        path.write_bytes(b''.join(sequence))
+        _, reference = self.decode(path, mode='dts-fixed-heights')
+        path.write_bytes(b''.join(aligned_units(sequence, 4, buffered=True)))
+        self.decode(path, reject=True)
+        report, decoded = self.decode(path, '--preroll', '1')
+        self.assertEqual((report['height_units'], report['channels'], report['fallback_units']), (3, 12, 0))
+        self.assertTrue(decoded == reference[512 * 12 * 4:])
+
+    def test_grouped_carrier_profiles(self):
+        if not args.compat:
+            self.skipTest('requires compatibility selectors')
+        # The two tails identify different MA carriers on the same 7.1 bed.
+        # Combining their Core windows must preserve PCM and the file summary.
+        pair = tuple(hd(self.root / name).samples[0] for name in ('d1.dts', 'd3.dts'))
+        path = self.root / 'grouped-profiles.dts'
+        for mode in ('dts', 'dts-bed'):
+            with self.subTest(mode=mode):
+                path.write_bytes(b''.join(aligned_units(pair, 1)))
+                report, reference = self.decode(path, mode=mode)
+                self.assertEqual(report['backend_profile'], 'mixed')
+                path.write_bytes(b''.join(aligned_units(pair, 2)))
+                grouped, pcm = self.decode(path, mode=mode)
+                self.assertEqual(grouped, dict(report, core_frames=1, exss_core_max_aus=2))
+                self.assertTrue(pcm == reference)
+                suffix, pcm = self.decode(path, '--preroll', '1', mode=mode)
+                self.assertEqual((suffix['backend_profile'], suffix['access_units']), ('hd_ma', 1))
+                self.assertTrue(pcm == reference[512 * 8 * 4:])
 
     def test_split_core_preroll(self):
         source = self.root / 'core-span-1024.dts'
@@ -174,7 +235,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('cli')
     parser.add_argument('fixture')
-    for flag in ('dca', 'file', 'vq', 'x96', 'hra', 'express'):
+    for flag in ('compat', 'file', 'vq', 'x96', 'hra', 'express'):
         parser.add_argument('--' + flag, action='store_true')
     args = parser.parse_args()
     unittest.main(argv=['dts_auto_cli'])

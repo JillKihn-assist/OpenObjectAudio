@@ -97,7 +97,7 @@ def vq_header(path):
 
 def extract(pdf, output, vq=None):
     data = checked(pdf.read_bytes(), PDF_SHA256, pdf)
-    text = subprocess.check_output(["pdftotext", "-layout", "-enc", "UTF-8", "-", "-"],
+    text = subprocess.check_output(["pdftotext", "-layout", "-enc", "UTF-8", "-eol", "unix", "-", "-"],
                                    input=data).decode("utf-8")
     annex = text.rpartition("Annex D (normative):")[-1]
     header = [f"// {STANDARD}, Annex D. See provenance.json.", f"// {NOTICE}",

@@ -8,6 +8,7 @@ class Libooa < Formula
   license :cannot_represent
 
   depends_on "cmake" => [:build, :test]
+${measurement}  depends_on "poppler" => :build
   depends_on "python" => [:build, :test]
   depends_on :macos
 
@@ -24,8 +25,13 @@ $resources
       ENV["GIT_NO_LAZY_FETCH"] = "1"
       pins = JSON.parse(Utils.safe_popen_read("python3", "-B", "tools/build_sdk.py", "materials", "--config", "full"))
       pins.each do |pin|
-        source = resource(pin.fetch("name")).cached_download
         archive = materials/pin.fetch("sha256")
+        if pin.key?("generator") && resources.none? { |res| res.name == pin.fetch("name") }
+          system "python3", "-B", pin.fetch("generator"), archive
+          next
+        end
+
+        source = resource(pin.fetch("name")).cached_download
         if source.directory?
           git = pin.fetch("git")
           system "git", "-C", source, "-c", "core.autocrlf=false", "-c", "core.eol=lf",
@@ -62,7 +68,11 @@ $resources
     system "cmake", "--build", ".", "--target", "ooa_c_capabilities", "ooa_c_render", "ooa_c_decode"
     caps = JSON.parse(shell_output("./ooa_c_capabilities"))
     assert_equal version.to_s, caps.fetch("library_version")
-    assert_equal caps.fetch("features"), JSON.parse(shell_output("#{bin}/ooa capabilities")).fetch("features")
+    cli = JSON.parse(shell_output("#{bin}/ooa capabilities"))
+    assert_equal caps.fetch("features"), cli.fetch("features")
+    assert caps.fetch("dts_native_auto")
+    assert cli.fetch("dts_native_vq")
+    assert cli.fetch("dts_native_hra")
     %w[joc oamd_render truehd_render adm_read iamf_decode oar_render mpegh_fd dts_decode].each do |feature|
       assert caps.fetch("features").fetch(feature), feature
     end
@@ -85,6 +95,9 @@ $resources
       lib = ooa.Library.from_prefix(root)
       manifest = json.loads((data / "licenses/manifest.json").read_text())
       io = manifest["OpenObjectAudioIO"]
+      assert manifest["EAC3"] == "native" and manifest["eac3-aht"]["header_sha256"]
+      assert "FFmpeg" not in manifest and manifest["dts-core"]["vq"]["sha256"]
+      assert json.loads((data / "cli-licenses/ffmpeg.json").read_text()) == io["FFmpeg"]
       for path, receipt in ((lib.path, manifest["OpenObjectAudio"]), (root / "lib" / io["file"], io)):
           assert hashlib.sha256(path.read_bytes()).hexdigest() == receipt["sha256"]
       with lib.open(sys.argv[2], layout="7.1.4") as audio:

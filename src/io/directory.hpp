@@ -16,7 +16,7 @@ inline cli::InputContext open_directory(const std::filesystem::path &path) {
     std::ifstream raw(path, std::ios::binary);
     if (cli::TruehdRawInput::recognizes(raw)) return {};
     auto input = cli::open_input(path, true);
-    const std::string_view format(input->iformat->name);
+    const std::string_view format(input.name());
     if (format != "eac3" && format != "matroska,webm" && !cli::is_mov(*input))
         fail(OOA_UNSUPPORTED, "open_input", "expected E-AC-3, TrueHD, Matroska or MP4");
     return input;

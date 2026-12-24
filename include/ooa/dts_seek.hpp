@@ -225,15 +225,17 @@ protected:
         if constexpr (Hd) {
             // Native channel readers always restore filter history from
             // a clone. Only object profiles can replay 512-sample AUs.
-            if ((core || es || x96 || ma || heights || mix) && !native_clone_supported(OOA_DTS_NATIVE_CORE))
+            if ((core || es || x96 || ma || heights || mix) && !decoder_clone_supported(OOA_DTS_NATIVE_CORE))
                 throw std::invalid_argument("native Core seek requires decoder snapshots");
-            if (automatic && !native_clone_supported(OOA_DTS_NATIVE_AUTO))
+            if (automatic && !decoder_clone_supported(OOA_DTS_NATIVE_AUTO))
                 throw std::invalid_argument("native DTS auto seek requires decoder snapshots");
-            if (xll && !native_clone_supported(OOA_DTS_NATIVE_XLL))
+            if (xll && !decoder_clone_supported(OOA_DTS_NATIVE_XLL))
                 throw std::invalid_argument("standalone XLL seek requires decoder snapshots");
-            if (!channel_bed && (!native_objects || !native_clone_supported(OOA_DTS_NATIVE_CORE)))
+            // Legacy object selectors can run against older readers that
+            // expose preroll but do not advertise decoder snapshots.
+            if (!channel_bed && !decoder_clone_supported(native_objects ? OOA_DTS_NATIVE_CORE : 0))
                 history_.emplace();
-        } else if (input.presentation == OOA_DTS_NATIVE_ACE_V1 && !native_clone_supported(OOA_DTS_NATIVE_ACE)) {
+        } else if (input.presentation == OOA_DTS_NATIVE_ACE_V1 && !decoder_clone_supported(OOA_DTS_NATIVE_ACE)) {
             throw std::invalid_argument("ACE seek requires decoder snapshots");
         }
         input_.epoch = config.epoch;
@@ -446,8 +448,8 @@ private:
         return Reader(reader, api_.dts_destroy);
     }
 
-    bool native_clone_supported(std::uint32_t decoder) const {
-        if (api_.abi_minor < 18) return false;
+    bool decoder_clone_supported(std::uint32_t decoder) const {
+        if (!api_.dts_clone || (decoder && api_.abi_minor < 18)) return false;
         ooa_capability_query query{};
         query.struct_size = sizeof(query);
         query.feature = OOA_CAP_DTS_DECODE;
@@ -644,9 +646,10 @@ public:
 // each asset's history and the previous gains. ABI 1.49 resampling retains
 // the pending group and conversion history at the primary asset's clock.
 // Scene binaural requires 48 kHz.
-// Other readers rebuild decoder history separately. Cost counts all bytes
-// and decoder preroll submissions, including a retry. preroll_frames starts
-// at the renderer checkpoint, just as for UHD.
+// Mode 1 and HD Objects use decoder snapshots when OOA_CAP_DTS_DECODE
+// advertises OOA_SCENE_CLONEABLE. Older readers rebuild decoder history
+// separately. Cost counts all bytes and decoder preroll submissions,
+// including a retry. preroll_frames starts at the renderer checkpoint.
 class DtsHdSeekIndex : public detail::DtsSeekIndex<true> {
 public:
     DtsHdSeekIndex(ooa_render_config config, const ooa_dts_config& reader,

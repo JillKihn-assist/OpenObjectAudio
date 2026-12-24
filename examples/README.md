@@ -12,7 +12,7 @@ cmake -S examples -B /tmp/ooa-examples \
 cmake --build /tmp/ooa-examples
 ```
 
-SDK 安装时把本目录的工程与源码一并装到 `share/OpenObjectAudio/examples`，可以直接以它为源码目录构建；也可复制本目录，给 `CMAKE_PREFIX_PATH` 指定 SDK 安装前缀即可。Windows 上（CMake 3.21 及以上）构建后把 `ooa.dll` 复制到程序旁。SDK 的可选模块决定可执行的处理范围：文件解码需要 FFmpeg 与 KISS FFT，完整 JOC 场景还需要 ETSI 表，合成场景渲染需要 libear。缺失后端时示例报告 `OOA_UNSUPPORTED` 并以非零状态退出。
+SDK 安装时把本目录的工程与源码一并装到 `share/OpenObjectAudio/examples`，可以直接以它为源码目录构建；也可复制本目录，给 `CMAKE_PREFIX_PATH` 指定 SDK 安装前缀即可。Windows 上（CMake 3.21 及以上）构建后把 `ooa.dll` 复制到程序旁。SDK 的可选模块决定可执行的处理范围：原生 AC-3 和 E-AC-3 解码需要 KISS FFT，完整文件组件另用 FFmpeg 读取 MOV、MP4 与 Matroska，完整 JOC 场景还需要 ETSI 表，合成场景渲染需要 libear。缺失后端时示例报告 `OOA_UNSUPPORTED` 并以非零状态退出。
 
 ## 能力查询
 

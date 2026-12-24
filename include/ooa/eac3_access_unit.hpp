@@ -38,6 +38,13 @@ struct Eac3SyncframeHeader {
     std::uint16_t frame_bytes{};
     std::uint32_t sample_rate_hz{};
 
+    // TS 102 366 Table 4.3. Counts the coded channels of this syncframe
+    // only. A dependent substream may add or replace speaker locations.
+    [[nodiscard]] constexpr unsigned channel_count() const noexcept {
+        constexpr unsigned channels[]{2, 1, 2, 3, 3, 4, 4, 5};
+        return channels[audio_coding_mode] + lfe_on;
+    }
+
     [[nodiscard]] constexpr std::uint16_t sample_count() const noexcept {
         return static_cast<std::uint16_t>(audio_blocks * 256U);
     }

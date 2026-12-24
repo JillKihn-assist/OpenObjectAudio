@@ -12,6 +12,10 @@ struct CorePlane {
     std::vector<std::int32_t> samples; // Signed Q23 on the Core sample clock.
 };
 
+// Original channel selectors place the back centre after side and rear
+// pairs. Apply the same permutation to the roles and interleaved PCM.
+void order_compatibility_bed(DtsPcmResult& result);
+
 // Clock and routing only. A waiting mix can use these to update
 // coefficient history during preroll without synthesizing audio.
 [[nodiscard]] DtsPcmResult xll_interval(const HdLayout& layout);
@@ -36,10 +40,12 @@ public:
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
     [[nodiscard]] std::string_view preroll(std::span<const std::uint8_t> access_unit);
     [[nodiscard]] DtsPcmResult standalone(std::span<const std::uint8_t> access_unit, bool preroll);
-    [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll);
+    [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit,
+        std::span<const std::uint8_t> au, bool preroll, std::optional<DtsPresentation> presentation = {});
     [[nodiscard]] std::string_view select(DtsAccessUnitResult& unit, std::span<const std::uint8_t>& exss);
     [[nodiscard]] DtsPcmResult decode_selected(const DtsAccessUnitResult& unit,
-        std::span<const std::uint8_t> exss, std::span<const CorePlane> core);
+        std::span<const std::uint8_t> exss, std::span<const CorePlane> core,
+        std::optional<DtsPresentation> presentation = {});
     const HdLayout& layout() const noexcept { return layout_; }
     bool waiting() const noexcept { return waiting_; }
     bool muted() const noexcept { return waiting_; }

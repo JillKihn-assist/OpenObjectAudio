@@ -18,7 +18,9 @@ from mpegh_bed import mhas
 def exercise(sdk, replacement):
     tests = Path(__file__).resolve().parent
     manifest = json.loads((sdk / "share/OpenObjectAudio/licenses/manifest.json").read_bytes())
-    ffmpeg = manifest["FFmpeg"]
+    ffmpeg = manifest.get("FFmpeg") or manifest.get("OpenObjectAudioIO", {}).get("FFmpeg")
+    if not ffmpeg:
+        ffmpeg = json.loads((sdk / "share/OpenObjectAudio/cli-licenses/ffmpeg.json").read_bytes())
     if ffmpeg.get("linkage") != "macos-shared" or "etsi" not in manifest:
         raise ValueError("expected a shared FFmpeg SDK with JOC")
     with tempfile.TemporaryDirectory() as directory:
@@ -55,7 +57,9 @@ def exercise(sdk, replacement):
                 name = Path(identity).name
                 loaded = [line for line in proc.stderr.splitlines()
                           if line.startswith("dyld[") and line.endswith("/" + name)]
-                if key == "libavformat.dylib" and args[0] == consumer and not loaded:
+                if args[0] == consumer and "FFmpeg" not in manifest:
+                    if loaded:
+                        raise RuntimeError(f"native C consumer loaded {name}: {loaded}")
                     continue
                 if len(loaded) != 1 or not loaded[0].endswith(str(lib / name)):
                     raise RuntimeError(f"unexpected runtime libraries for {args[0]}: {name}: {loaded}")
@@ -89,11 +93,10 @@ def exercise(sdk, replacement):
                 if actual != identity:
                     raise ValueError(f"unexpected ABI install name for {key}: {actual}")
                 data = source.read_bytes()
-                if key in ("libavutil.dylib", "libavcodec.dylib"):
-                    changed |= hashlib.sha256(data).hexdigest() != ffmpeg["sha256"][key]
+                changed |= hashlib.sha256(data).hexdigest() != ffmpeg["sha256"][key]
                 (lib / Path(identity).name).write_bytes(data)
             if not changed:
-                raise ValueError("supply a modified avutil or avcodec build")
+                raise ValueError("supply a modified FFmpeg build")
             check()
 
 

@@ -8,10 +8,6 @@
 #include <ooa/oamd.hpp>
 #include OOA_TEST_ETSI_HEADER
 #endif
-extern "C" {
-#include <libavformat/avformat.h>
-#include <libavutil/intreadwrite.h>
-}
 #include <cstddef>
 #include <cstdlib>
 #include <fstream>
@@ -484,25 +480,6 @@ int main(int argc, char **argv) {
 #endif
     }
     if (argc != 3) return 2;
-    if (mode == "wave") {
-        AVFormatContext *input = nullptr;
-        if (avformat_open_input(&input, argv[2], nullptr, nullptr) < 0) return 1;
-        if (input->nb_streams != 1 || input->streams[0]->codecpar->codec_id != AV_CODEC_ID_PCM_F32LE) return 1;
-        const auto &p = *input->streams[0]->codecpar;
-        auto *packet = av_packet_alloc();
-        uint64_t bytes = 0;
-        int status;
-        while ((status = av_read_frame(input, packet)) >= 0) {
-            bytes += packet->size;
-            av_packet_unref(packet);
-        }
-        std::cout << p.sample_rate << ' ' << p.ch_layout.nb_channels << ' '
-                  << bytes / (4 * p.ch_layout.nb_channels) << ' '
-                  << (p.ch_layout.order == AV_CHANNEL_ORDER_NATIVE ? p.ch_layout.u.mask : 0) << '\n';
-        av_packet_free(&packet);
-        avformat_close_input(&input);
-        return status == AVERROR_EOF ? 0 : 1;
-    }
     if (mode.starts_with("signed-")) {
         const int channels = std::stoi(std::string(mode.substr(7)));
         std::vector<std::vector<float>> samples(channels, std::vector<float>(11));
@@ -512,8 +489,11 @@ int main(int argc, char **argv) {
                 samples[i][n] = (i % 2 ? -1 : 1) * (32 * i + n + 1);
             planes.push_back({samples[i].data(), 1});
         }
-        cli::WaveFile wave(argv[2], 48000, channels,
-                           channels == 2 ? AV_CH_LAYOUT_STEREO : (channels == 6 ? AV_CH_LAYOUT_5POINT1 : 0));
+        const auto mask = channels == 2 ? cli::ordered_mask({OOA_FRONT_LEFT, OOA_FRONT_RIGHT})
+                        : channels == 6 ? cli::ordered_mask({OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE,
+                                                            OOA_LFE, OOA_SIDE_LEFT, OOA_SIDE_RIGHT})
+                                        : 0;
+        cli::WaveFile wave(argv[2], 48000, channels, mask);
         wave.append(planes, 0, 11);
         wave.close();
         return 0;

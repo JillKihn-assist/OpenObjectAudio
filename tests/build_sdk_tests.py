@@ -358,7 +358,14 @@ class BuildCommandTests(unittest.TestCase):
         self.c_fixture_files = {}
         self.c_consumer = None
         self.c_ctest_runs = 0
-        for target, value in (("ROOT", self.repo), ("components", lambda: [component]),
+        # The scripted SDK uses a single dependency in place of the release
+        # libraries and tables. Keep optional ACE and AC-4 fixture recipes.
+        recipes = build_sdk.recipes
+
+        def fixture_recipes(core, vq, ace, asf, ajoc, aht):
+            return recipes(False, False, ace, asf, ajoc, False)
+
+        for target, value in (("ROOT", self.repo), ("components", lambda: [component]), ("recipes", fixture_recipes),
                               ("material_pins", lambda: pins.copy()), ("toolchain", lambda: {"tools": {"cc": "fixed"}}),
                               ("run", self.emulate)):
             patcher = mock.patch.object(build_sdk, target, value)
@@ -747,6 +754,7 @@ directory.mkdir()
                     configure = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo)])
                     values = dict(arg[2:].split("=", 1) for arg in configure if arg.startswith("-DOOA_"))
                     self.assertEqual(values["OOA_BUILD_MPEGH_FD"], "ON" if config in ("read", "full") else "OFF")
+                    self.assertEqual(values["OOA_EAC3_NATIVE"], "ON" if config in ("read", "full") else "OFF")
                     self.assertEqual({k for k in ("OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
                                                   "OOA_ZLIB_PREFIX", "OOA_OAR_PREFIX") if values[k]}, passed[config])
                     for source in ("tests/installed", "tests/abi/1.4/clients"):
@@ -1303,6 +1311,16 @@ class PinTests(unittest.TestCase):
         self.assertNotIn("ffmpeg", native)
         self.assertEqual(native, materials("--native-eac3", "--with-mpegh-fd"))
 
+    def test_release_materials_include_native_decode_tables(self):
+        for config in build_sdk.CONFIG_COMPONENTS:
+            with self.subTest(config=config), mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(build_sdk.main(["materials", "--config", config]), 0)
+                users = {row["name"]: row["needed_by"] for row in json.loads(output.getvalue())}
+                expected = {"etsi-eac3-aht": ["etsi-eac3-aht-tables"], "etsi-dts": ["etsi-dts-tables"],
+                            "dts-vq": ["etsi-dts-tables"]}
+                self.assertEqual({key: users[key] for key in users.keys() & expected.keys()},
+                                 expected if config in ("read", "full") else {})
+
     def test_iamf_materials_keep_ffmpeg_with_file_io_and_reference_only(self):
         for config in build_sdk.CONFIG_COMPONENTS:
             with self.subTest(config=config), mock.patch("sys.stdout", new_callable=io.StringIO) as output:
@@ -1517,6 +1535,21 @@ class PackageTests(unittest.TestCase):
             name = package.name.removesuffix(".tar.gz")
             metadata = json.loads(archive.extractfile(f"{name}/{sdk_package.METADATA}").read())
         self.assertEqual(metadata["features"], ["truehd_decode"])
+
+    def test_native_table_package_matches_measurement_and_standards(self):
+        manifest = self.sdk / "share/OpenObjectAudio/licenses/manifest.json"
+        dependencies = json.loads(manifest.read_text())
+        dependencies["eac3-aht"] = {"pdf_sha256": "a" * 64}
+        dependencies["dts-core"] = {"pdf_sha256": "b" * 64, "vq": {"sha256": "c" * 64}}
+        manifest.write_text(json.dumps(dependencies))
+        materials = {name: {"sha256": key * 64} for name, key in
+                     (("etsi-eac3-aht", "a"), ("etsi-dts", "b"), ("dts-vq", "c"))}
+        self.write_report(materials=materials)
+        self.package("native")
+        for name in materials:
+            with self.subTest(material=name), self.assertRaisesRegex(build_sdk.BuildError, name):
+                self.write_report(materials={**materials, name: {"sha256": "e" * 64}})
+                self.package("mismatch")
 
     def test_ace_sdk_matches_installed_receipts_and_materials(self):
         materials = {"etsi-dts-ace": "a" * 64, "kissfft": "b" * 64}

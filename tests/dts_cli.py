@@ -486,7 +486,7 @@ class DtsCliTests(unittest.TestCase):
                                         for i, v in enumerate(pcm[0][512:])), 3e-8)
 
     def test_native_objects_and_residual_ranges(self):
-        # The native decoder is an explicit choice, including in dual-backend builds.
+        # The native object profile remains distinct from the compatibility options.
         option = "--dts-native-objects"
         mixed = self.work / "d4-mixed.dts"
         if not self.caps["dts_native_core"]:
@@ -539,10 +539,14 @@ class DtsCliTests(unittest.TestCase):
                 for plane, full in zip(partial, pcm):
                     self.assertEqual(plane, [v for s, n in segments for v in full[s:s+n]])
                 if clone and self.caps["dts_hd_expanded_sources"]:
-                    reference, _, dca = self.render(path, layout, "--dts-hd-objects", *options)
-                    self.assertEqual(partial, dca)
-                    self.assertLess(sum(r["bytes_read"] for r in requests),
-                                    sum(r["bytes_read"] for r in reference if r["type"] == "range"))
+                    reference, _, compat = self.render(path, layout, "--dts-hd-objects", *options)
+                    self.assertEqual(partial, compat)
+                    compat_requests = [r for r in reference if r["type"] == "range"]
+                    if self.caps["dts_clone"]:
+                        self.assertEqual(compat_requests, requests)
+                    else:
+                        self.assertLess(sum(r["bytes_read"] for r in requests),
+                                        sum(r["bytes_read"] for r in compat_requests))
 
     def test_mode1_speakers_and_binaural(self):
         if not self.caps["dts_hd_mode1_v1"]:

@@ -12,8 +12,8 @@
 
 namespace ooa {
 
-// The backend profile for this decoded channel presentation. Inspect
-// standard_heights and objects separately for native extension output.
+// The decoded channel profile. XLL carrier signatures distinguish MA X
+// and MA X IMAX. Inspect standard_heights and objects for extension output.
 enum class DtsPcmProfile {
     unknown, core, es, core_96_24, hd_hra, hd_ma, hd_ma_x, hd_ma_x_imax, express,
     exss_mix = 11 // Values 9 and 10 are DTS-UHD in the host ABI.
@@ -42,8 +42,8 @@ enum class DtsDecodeFailure { none, framing, unsupported, corrupt, heights, unsu
 struct DtsPcmResult {
     std::string_view error{};
     DtsPcmProfile profile{};
-    // True for a lower reported profile or known initial multi-set XLL
-    // recovery. A false flag is not a bit-exactness guarantee.
+    // True for compatible Core or ES playback during XLL acquisition or
+    // stream changes. Sample-exact seeks also require filter history.
     bool compatibility_fallback{};
     bool standard_heights{}; // Four decoded overhead planes in the 7.1.4 bed.
     unsigned sample_rate{}, frames{}, channels{};
@@ -56,6 +56,9 @@ struct DtsPcmResult {
     DtsDecodeFailure failure{};
     std::size_t error_offset{}; // Relative to this AU.
     unsigned core_padding_samples{}; // Included in frames, per channel at the output sample rate.
+    // Standalone XLL has no Core fallback during acquisition or a switch.
+    bool xll_muted{};   // Scheduled silence while waiting for the lossless frame.
+    bool xll_fade_in{}; // First due frame after a change of XLL stream ID.
     explicit operator bool() const noexcept { return profile != DtsPcmProfile::unknown; }
 };
 
@@ -67,8 +70,9 @@ class DtsDecoder {
   public:
     explicit DtsDecoder(DtsPresentation presentation = DtsPresentation::automatic);
     ~DtsDecoder();
-    // Decode complete preceding AUs in order. Discard this output: the
-    // cold multi-set XLL recovery AU can contain only the compatible bed.
+    // Decode preceding AUs in order to prime filters and XLL buffering.
+    // Discard their PCM. A standalone XLL wait can return an empty result
+    // with no error during preroll.
     [[nodiscard]] DtsPcmResult preroll(std::span<const std::uint8_t> access_unit);
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
     void reset() noexcept;

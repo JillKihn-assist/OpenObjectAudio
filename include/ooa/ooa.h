@@ -849,7 +849,7 @@ enum {
        sources. Keep object_count zero. */
     OOA_DTS_HD_EXPANDED_SOURCES = 32u,
     /* ABI 1.17. Query OOA_CAP_DTS_DECODE with this flag alone for
-       native presentations 5..8, independently of FFmpeg DCA.
+       native presentations 5..8.
        ABI 1.18. Combine with OOA_SCENE_CLONEABLE to query dts_clone
        for supported native Core presentations. */
     OOA_DTS_NATIVE_CORE = 64u,
@@ -864,10 +864,10 @@ enum {
        OOA_DTS_NATIVE_ES_V1 with a discrete XCh extension. */
     OOA_DTS_NATIVE_XCH = 512u,
     /* ABI 1.20. Query OOA_CAP_DTS_DECODE with this flag alone for
-       OOA_DTS_NATIVE_HRA_V1, independently of FFmpeg DCA. */
+       OOA_DTS_NATIVE_HRA_V1. */
     OOA_DTS_NATIVE_HRA = 1024u,
     /* ABI 1.21. Query OOA_CAP_DTS_DECODE with this flag alone for
-       native LBR playback, independently of Core VQ and FFmpeg DCA. */
+       native LBR playback, independently of Core VQ. */
     OOA_DTS_NATIVE_EXPRESS = 2048u,
     /* ABI 1.22. Query OOA_CAP_SCENE_RENDER, then opt in through
        ooa_render_config.required_flags for OOA_SCENE_PROFILE speakers.
@@ -2110,7 +2110,8 @@ typedef struct {
     const ooa_mpegh_position_info* positions;
 } ooa_mpegh_interaction;
 
-/* ABI 1.8. A DTS reader returns one owned OOA_SCENE_PROFILE frame per AU.
+/* ABI 1.8. A DTS reader returns owned OOA_SCENE_PROFILE frames.
+   Split Core access units can accumulate until a complete frame is ready.
    AUTO and COMPATIBILITY_BED return named DirectSpeakers.
    FIXED_HEIGHTS denotes the verified 48 kHz 7.1.4 presentation.
    OOA_CAP_DTS_UHD_OBJECTS independently indicates support for the
@@ -2180,8 +2181,8 @@ enum {
        speaker mix at the common PCM clock. */
     OOA_DTS_NATIVE_EXSS_MIX_V1 = 18,
     /* ABI 1.101. Select the native channel decoder from the first AU.
-       Reset before changing the coded presentation. Query
-       OOA_DTS_NATIVE_AUTO separately from the DCA compatibility path. */
+       Unfold verified fixed heights and otherwise deliver the channel bed.
+       Reset before changing presentation. Query OOA_DTS_NATIVE_AUTO. */
     OOA_DTS_NATIVE_AUTO_V1 = 19
 };
 /* ABI 1.14. How HD point contributions were removed from the bed. */
@@ -2741,7 +2742,9 @@ typedef struct {
        native Core presentations. ABI 1.23 adds native ACE including its
        pending output AU. It preserves decoder history, preroll
        phase and partial input. These readers return OOA_INVALID_STATE once
-       draining or after a stream error. DCA readers return OOA_UNSUPPORTED.
+       draining or after a stream error. For AUTO and COMPATIBILITY_BED,
+       query OOA_CAP_DTS_DECODE with OOA_SCENE_CLONEABLE alone. For HD
+       objects add the corresponding scene flag to the query.
        renderer_clone accepts scene speakers and stationary scene binaural
        with OOA_SCENE_CLONEABLE. A scene binaural renderer with poses
        since reset requires OOA_RENDER_CLONE_HEAD_POSES (ABI 1.97). */

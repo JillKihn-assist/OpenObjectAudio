@@ -40,35 +40,11 @@ jobs:
             exit 1
           fi
 
-      # As in full-linux.yml: every pinned archive, checked against its SHA-256.
-      - name: Fetch pinned materials
+      - name: Prepare the read SDK materials
         run: |
-          set -euo pipefail
-          materials="$RUNNER_TEMP/materials"
-          mkdir -p "$materials"
-          python3 tools/build_sdk.py materials | python3 -c '
-          import json, sys
-          for row in json.load(sys.stdin):
-              git = row.get("git")
-              print(row["sha256"], row["url"], *((git["url"], git["commit"], git["prefix"], *git["paths"]) if git else ()))
-          ' | while read -r sha url repo commit prefix paths; do
-            if [ -z "${repo:-}" ]; then
-              curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$materials/$sha" "$url"
-            else
-              tree="$RUNNER_TEMP/git-$sha"
-              git init -q "$tree"
-              git -C "$tree" fetch -q --depth 1 --filter=blob:none "$repo" "$commit"
-              if [ -n "${paths:-}" ]; then
-                git -C "$tree" sparse-checkout set --no-cone $paths
-              fi
-              git -C "$tree" -c core.autocrlf=false checkout -q "$commit"
-              git -C "$tree" -c core.autocrlf=false -c core.eol=lf archive --format=tar \
-                --prefix="$prefix" "$commit" ${paths:-} > "$materials/$sha"
-              rm -rf "$tree"
-            fi
-            echo "$sha  $materials/$sha" | sha256sum -c -
-          done
-          python3 tools/build_sdk.py materials --check "$materials" > /dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
+          bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config read
 
       - name: Identify runner image
         id: cache-image

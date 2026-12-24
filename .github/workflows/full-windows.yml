@@ -31,38 +31,14 @@ jobs:
         with:
           persist-credentials: false
 
-      # As in the Linux workflow: each pinned archive from its recorded source,
-      # checked against its SHA-256; git materials are LF `git archive` tars.
-      - name: Fetch pinned materials
+      # The external FFmpeg measures synthetic DTS responses before compilation.
+      # Keep MSVC ahead of the MSYS2 tools in the subsequent build steps.
+      - name: Native codec table tools and pinned materials
         run: |
-          set -euo pipefail
-          materials="$RUNNER_TEMP/materials"
-          mkdir -p "$materials"
-          python tools/build_sdk.py materials | python -c '
-          import json, sys
-          for row in json.load(sys.stdin):
-              git = row.get("git")
-              print(row["sha256"], row["url"], *((git["url"], git["commit"], git["prefix"], *git["paths"]) if git else ()))
-          ' | tr -d '\r' | while read -r sha url repo commit prefix paths; do
-            if [ -z "${repo:-}" ]; then
-              curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$materials/$sha" "$url"
-            else
-              tree="$RUNNER_TEMP/git-$sha"
-              git init -q "$tree"
-              git -C "$tree" remote add origin "$repo"
-              git -C "$tree" fetch -q --depth 1 --filter=blob:none origin "$commit"
-              if [ -n "${paths:-}" ]; then
-                git -C "$tree" sparse-checkout set --no-cone '/.gitattributes' $paths
-              fi
-              git -C "$tree" -c core.autocrlf=false checkout -q "$commit"
-              GIT_NO_LAZY_FETCH=1 git -C "$tree" -c core.autocrlf=false -c core.eol=lf archive \
-                --worktree-attributes --format=tar \
-                --prefix="$prefix" "$commit" ${paths:-} > "$materials/$sha"
-              rm -rf "$tree"
-            fi
-            echo "$sha  $materials/$sha" | sha256sum -c -
-          done
-          python tools/build_sdk.py materials --check "$materials" > /dev/null
+          /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed \
+            mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-poppler
+          export PATH="$PATH:/c/msys64/ucrt64/bin"
+          PYTHON=python bash packaging/fetch_materials.sh "$(cygpath -u "$RUNNER_TEMP")/materials"
 
       # A new runner image needs a new primary key for rebuilt prefixes.
       - name: Identify runner image
@@ -100,7 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           cl 2>&1 | head -n 1
-          export PATH="$PATH:/c/msys64/usr/bin"
+          export PATH="$PATH:/c/msys64/usr/bin:/c/msys64/ucrt64/bin"
           python tools/build_sdk.py build --config full --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
@@ -212,7 +188,7 @@ jobs:
       - name: Rerun reuses every dependency
         run: |
           set -euo pipefail
-          export PATH="$PATH:/c/msys64/usr/bin"
+          export PATH="$PATH:/c/msys64/usr/bin:/c/msys64/ucrt64/bin"
           python tools/build_sdk.py build --config full --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
@@ -234,7 +210,7 @@ jobs:
         run: |
           report="$RUNNER_TEMP/build/full-release/ooa-sdk-build.json"
           if [ -f "$report" ]; then python tools/build_sdk.py prune --cache ~/ooa-cache --keep "$report"; fi
-          rm -rf ~/ooa-cache/etsi-joc-tables ~/ooa-cache/etsi-isf-tables
+          rm -rf ~/ooa-cache/etsi-{joc,isf,eac3-aht,dts}-tables
 
       # Seal the primary cache only after a complete SDK build, even if a
       # subsequent check fails.

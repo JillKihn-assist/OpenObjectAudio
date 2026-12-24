@@ -4,7 +4,7 @@
 #include "fixtures/dts_mode1.hpp"
 #include <ooa/dts_access_unit.hpp>
 
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
 #include <ooa/dts_decoder.hpp>
 #endif
 #include <algorithm>
@@ -177,7 +177,7 @@ void boundaries() {
     }
 }
 
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
 // Forward-mix four distinct overhead tracks and moving mono sources into a
 // known 7.1 master. Work in coded order, independently of the decoder's map.
 void recover_master(unsigned count) {
@@ -248,7 +248,7 @@ void small_bed() {
 
 void reference_assignment() {
     // Recalculate the channel-set checksum after changing Ls/Rs into
-    // Lss/Rss (or vice versa). Both decode to the same AV channel labels.
+    // Lss/Rss (or vice versa). The reference fold requires the coded roles.
     for (bool small : {false, true}) {
         const auto layout = small ? mode1::Mapping::five_one : mode1::Mapping::rows;
         const auto data = mode1::packet(mode1::tail(1, 0, 58, layout), false, sample, small);
@@ -318,12 +318,29 @@ void preroll() {
     const auto first = mode1::packet(mode1::tail(2, 0), true);
     const auto next = mode1::packet(mode1::tail(2, 1), true);
     DtsDecoder reader(DtsPresentation::hd_mode1_v1);
-    CHECK(reader.decode(first).failure == DtsDecodeFailure::unsupported_heights);
-    reader.reset();
-    const auto cold = reader.preroll(first);
-    CHECK(cold && cold.compatibility_fallback && cold.objects.empty() && !cold.standard_heights);
+    // The first bed set codes C as a difference from its Core reference.
+    // The object fold and all other waveforms are the same as in the
+    // independent set. Verify the cold start before discarding any AU.
+    const auto base = DtsDecoder{}.decode(core(192, true));
+    const auto independent = DtsDecoder(DtsPresentation::hd_mode1_v1).decode(mode1::packet(mode1::tail(2, 0)));
+    const auto cold = reader.decode(first);
+    CHECK(base && base.channels == 6 && independent && independent.channels == 12);
+    CHECK(cold && cold.hd_core_residual && !cold.compatibility_fallback && cold.standard_heights);
+    CHECK(cold.frames == 512 && cold.channels == 12 && cold.objects.size() == 2);
+    for (unsigned i = 0; i < cold.frames; ++i) {
+        for (unsigned c = 0; c < cold.channels; ++c) {
+            const double reference = c == 2 ? base.pcm[6 * i + c] : 0;
+            CHECK(cold.pcm[12 * i + c] == independent.pcm[12 * i + c] + reference);
+        }
+        for (unsigned c = 0; c < 2; ++c)
+            CHECK(cold.objects[c].pcm[i] * 0x1p23 == 16 * mode1::sample(c, i, 0));
+    }
     const auto warmed = reader.decode(next);
     CHECK(warmed && warmed.objects.size() == 2 && warmed.standard_heights);
+    reader.reset();
+    const auto prime = reader.preroll(first);
+    CHECK(prime && prime.pcm == cold.pcm && !prime.compatibility_fallback);
+    CHECK(reader.decode(next).pcm == warmed.pcm);
     reader.reset();
     CHECK(reader.decode(mode1::packet(mode1::tail(2, 0))));
     CHECK(reader.decode(next).pcm == warmed.pcm);
@@ -342,7 +359,7 @@ int main() {
     layer_precision();
     position_geometry();
     boundaries();
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
     for (unsigned count : {1, 2, 4}) recover_master(count);
     small_bed();
     reference_assignment();

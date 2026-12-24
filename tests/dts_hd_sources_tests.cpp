@@ -2,7 +2,7 @@
 #include "../src/dts/hd_objects.hpp"
 #include "fixtures/dts_mode1.hpp"
 #include <ooa/dts_access_unit.hpp>
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
 #include <ooa/dts_decoder.hpp>
 #endif
 
@@ -52,7 +52,7 @@ void components() {
             CHECK(ext.points[c].gains[column] == 1);
             CHECK(ext.points[c].azimuth == directions[c]);
         }
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
         DtsDecoder reader(DtsPresentation::hd_expanded_sources);
         const auto pcm = reader.decode(packet);
         CHECK(pcm && pcm.hd_declarations == 1 && pcm.objects.size() == 3);
@@ -150,7 +150,7 @@ void bindings() {
     }
 }
 
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
 void history() {
     DtsDecoder worker(DtsPresentation::hd_expanded_sources);
     CHECK(worker.decode(reordered(0)));
@@ -185,7 +185,7 @@ void history() {
 int main() {
     components();
     bindings();
-#ifdef OOA_TEST_DCA
+#ifdef OOA_TEST_DTS
     history();
 #endif
 }

@@ -81,7 +81,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 `library.capability_report()` 另给出 ABI、缺省原生渲染算法和逐个查询所得的原生算法名称与 ID，字段与 `ooa capabilities` 对应。`oamd_prepare` 仅表示 C 接口可分步准备和执行 OAMD 扬声器渲染。Python 的 `Renderer.process()` 在调用线程完成整帧渲染和 PCM 复制，适合离线处理。全局 `realtime` 仍为 `False`。
 
-`library.can_clone(feature)` 查询 ABI 1.10 的快照能力，参数可取 `"dts_uhd_objects"`、`"scene_render"` 或 `"scene_binaural"`。封装核对版本、函数表中完整的克隆入口和 `OOA_SCENE_CLONEABLE` 能力标志。旧库返回 `False`，直接请求克隆时抛出 `ooa.Error`（`abi_mismatch`）。
+`library.can_clone(feature)` 查询快照能力，参数可取 `"dts_decode"`、`"dts_uhd_objects"`、`"scene_render"` 或 `"scene_binaural"`。封装核对 ABI 1.10 引入的克隆入口和 `OOA_SCENE_CLONEABLE` 能力标志。缺少入口或能力时返回 `False`。直接请求克隆时，缺少入口会抛出 `ooa.Error`（`abi_mismatch`），读取器缺少快照能力时为 `unsupported`。
 
 ## 会话与状态
 
@@ -432,7 +432,7 @@ with library.mpegh_reader(mae=True, objects=True, positions=True) as reader:
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 
-从 ABI 1.101 起，`library.can_decode_dts_native_auto()` 查询原生自动呈现，`library.can_clone_dts_native_auto()` 查询快照。调用 `library.dts_reader(presentation="native_auto_v1")` 按首个完整访问单元选择[原生声道解码器](formats/dts.md#原生声道自动选择)。多节目输入可指定 `exss_presentation`。默认的 `"auto"` 继续使用兼容后端。
+默认的 `"auto"`、`"compatibility_bed"`、`"hd_mode1_v1"` 和 `"hd_objects_v1"` 共用原生解码器，需要含 VQ 和 HRA 的 [DTS 表](SDK_BUILD.md#原生-dts-core)。`full` 和 `read` 默认启用 `--with-dts-vq`。仅有 Core 表或需要选择 ExSS 节目时，可用 `presentation="native_auto_v1"`。
 
 `library.dts_reader()` 创建 `ooa.dts.DtsReader`。基础读取需要 ABI 1.8，按 ID 选择 UHD 对象需要 ABI 1.11，声道预卷需要 ABI 1.12。Python 默认按任意长度的非空分块读取裸流。使用 `input_mode="access_unit"` 时，每块须包含一个完整的访问单元（AU）。调用方负责容器解封装、选择预卷范围与裁剪时间线。
 
@@ -447,12 +447,14 @@ with library.dts_reader(
 ) as reader:
     for frame in reader.decode(ooa.read_chunks("input.dts")):
         with frame:
-            print(frame.dts_info().profile)
+            meta = frame.dts_info()
+            print(meta.profile, meta.standard_heights, meta.compatibility_fallback)
 ```
 
 | `presentation` | 所需能力 | 场景内容 |
 | --- | --- | --- |
 | `"auto"` | `dts_decode` | 具名 DirectSpeakers 声道床。具备 `dts_fixed_heights` 的构建可对符合条件的 DTS:X 输入展开[固定 7.1.4](formats/dts.md#固定-714-的数值规则) |
+| `"native_auto_v1"` | `library.can_decode_dts_native_auto()` | ABI 1.101。按首个完整 AU（含预卷）选择[原生声道解码器](formats/dts.md#原生声道自动选择)，支持固定 7.1.4 和 `exss_presentation` |
 | `"compatibility_bed"` | `dts_decode` | 编码中的兼容声道床，保留原有折叠 |
 | `"hd_mode1_v1"` | `library.can_decode_dts_mode1()` | ABI 1.13。仅接收 7.1.4 床与 1、2 或 4 个带显式折叠系数的 Mode 1 点对象 |
 | `"hd_objects_v1"` | `library.can_decode_dts_hd_objects()` | ABI 1.14。覆盖上一行，另支持 5.1 床与 1 个显式折叠的 D0 点，或 7.1.4 床与 2 个按位置估算折叠系数的 Mode 0 D1 点。ABI 1.15 可增加 [D0 前方三分量和 D4 混合折叠](#dts-hd-实验性对象场景) |
@@ -470,6 +472,8 @@ with library.dts_reader(
 | `"native_fixed_heights_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。只交付还原四路高度的 7.1.4 主床，缺少固定高度扩展时返回错误 |
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
 | `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带和双频带 XLL，最高 192 kHz。以同步帧开始，类型 6 和 7 的活动点源需显式给出平滑系数。支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)（ABI 1.30）、[类型 0 声道床](#dts-uhd-类型-0-声道床)（1.31）、[参考屏幕和径向范围](#参考屏幕和径向范围)（1.35）、[对象调节](#dts-uhd-对象属性与交互范围)（1.36）及[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)（1.37）。该路径独立于 FFmpeg |
+
+两种自动模式都在验证带 Core 的 XLL 固定高度扩展后交付 7.1.4。对同一固定高度流，`"auto"` 和 `"compatibility_bed"` 均报告 `profile="hd_ma_x"`，只有前者展开高度。`"native_auto_v1"` 的完整 XLL 帧报告 `profile="hd_ma"`。实际高度输出见 `standard_heights`。HD 点对象需显式选择对象呈现。
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -489,7 +493,7 @@ with library.dts_reader() as reader, library.renderer("7.1.4", sample_rate=48000
 | --- | --- |
 | `profile` | 解码标识，如 `core`、`hd_ma`、`hd_ma_x`、`uhd_xll`。同一标识下可以交付不同的声道呈现 |
 | `standard_heights` | 本帧已还原固定 7.1.4 的四路高度信号 |
-| `compatibility_fallback` | 检测到较低档位的解码结果或初始残差恢复。逐样本精度需单独验证 |
+| `compatibility_fallback` | 等待 XLL 或切流时交付了兼容信号。精确跳转另需恢复滤波历史 |
 | `access_unit_bytes` | 本帧对应的全部 AU 字节数，包含各自的帧头。分块读取时 `push()` 还可能接受下一 AU 的部分帧头 |
 | `available_ids` | DTS-HD 的点对象索引，或 UHD 的可选对象和组 ID，包含默认关闭的成员 |
 | `active_ids` | DTS-HD 的点对象索引，或 UHD 应用选择和组掩码后的活动 ID |
@@ -532,9 +536,9 @@ ABI 1.28 起，`uhd_xll` 帧提供从 `uhd_presentation_count` 到 `uhd_waveform
 
 ### 原生 Core、XLL、HRA 与 Express
 
-遇到[分包的 XLL](formats/dts.md#xll-跨包缓冲)，`native_xll_core_v1` 和 `native_hd_objects_v1` 在同速起始等待与流切换期间可返回 `compatibility_fallback=True` 的 Core 或 ES 声道床。先读取每帧的扬声器身份与实际对象集合，再处理各平面。调用 `reader.preroll(au)` 时提供一个完整的物理 AU。原生固定高度模式须预卷到首个完整高度帧。
+遇到[分包的 XLL](formats/dts.md#xll-跨包缓冲)，两种自动模式、`"compatibility_bed"`、`"native_xll_core_v1"` 和 `"native_hd_objects_v1"` 在同速初始等待期间可返回 `compatibility_fallback=True` 的 Core 或 ES 声道床。先读取每帧的扬声器身份与实际对象集合，再处理各平面。存在初始等待时，`"native_fixed_heights_v1"`、`"hd_mode1_v1"`、`"hd_objects_v1"` 及跨采样率起播需[预卷](#dts-声道预卷)至首个完整 XLL 帧。
 
-`library.can_decode_dts_native_core()` 单独查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_CORE` 标志。结果对应 `library.capability_report()["dts_native_core"]`，ABI 1.17 之前的库返回 `False`。原生后端与 FFmpeg DCA 可独立构建。`library.capabilities()["dts_decode"]` 仍表示 DCA 能力。仅含原生后端时请显式选择上表中的原生呈现，默认的 `"auto"` 需要 DCA。
+`library.can_decode_dts_native_core()` 单独查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_CORE` 标志。结果对应 `library.capability_report()["dts_native_core"]`，ABI 1.17 之前的库返回 `False`。`library.capabilities()["dts_decode"]` 单独报告 `"auto"` 和 `"compatibility_bed"` 的可用性。
 
 Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声道床接受 AMODE 0、2 至 9。AMODE 1 须显式选择节目。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。选择 `"native_hra_v1"` 可解出内嵌或外置 XXCH 的后环绕，输出顺序按扬声器身份固定。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持[混合精度的分层及并行逆下混](formats/dts.md#分层与并行逆下混)，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
 
@@ -542,7 +546,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 
 请按解码后的采样率解释 `start_sample` 和 `sample_count`。对应 512 个 48 kHz Core 样本的 AU，96 kHz 输出为 1,024 个样本，192 kHz 输出为 2,048 个样本。带 Core 的高采样率 XLL 仍使用 `"native_xll_core_v1"`。合成倍频 Core 参考信号需要 D.9 合成表，解码 X96 扩展还需要 VQ 表。`frame.info().sample_rate` 给出实际输出采样率。
 
-`"native_express_v1"` 接收独立的 ExSS 0 访问单元，无需 Core 码流、FFmpeg DCA 或 VQ 表。创建或重置读取器后，从含解码器初始化信息的 AU 开始读取。跳转时可从该 AU 开始[预卷](#dts-声道预卷)。场景交付原始声道床。每帧使用 `scene.sample_count` 推进时钟，2/3 和 1/3 带宽在 48 kHz 下每声道为 6,144 个样本。详见[时钟与嵌入立体声](formats/dts.md#原生-dts-express)。
+`"native_express_v1"` 接收独立的 ExSS 0 访问单元，使用 LBR 表即可。创建或重置读取器后，从含解码器初始化信息的 AU 开始读取。跳转时可从该 AU 开始[预卷](#dts-声道预卷)。场景交付原始声道床。每帧使用 `scene.sample_count` 推进时钟，2/3 和 1/3 带宽在 48 kHz 下每声道为 6,144 个样本。详见[时钟与嵌入立体声](formats/dts.md#原生-dts-express)。
 
 [构建 SDK](SDK_BUILD.md#原生-dts-core) 时使用 `--with-dts-core` 或 `--with-dts-vq` 生成包含 LBR 的解码表。复用旧版表时，以 `library.can_decode_dts_native_express()` 为准。缺少该能力时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"native_express_v1"`。
 
@@ -550,6 +554,9 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 
 | Python 查询 | `capability_report()` 顶层字段 | `OOA_CAP_DTS_DECODE` 查询标志 |
 | --- | --- | --- |
+| `library.can_clone("dts_decode")` | `dts_clone` | ABI 1.10 的 `dts_clone` 入口及 `OOA_SCENE_CLONEABLE`。适用于 `"auto"`、`"compatibility_bed"`、`"hd_mode1_v1"` 和 `"hd_objects_v1"` |
+| `library.can_decode_dts_native_auto()` | `dts_native_auto` | ABI 1.101。单独查询 `OOA_DTS_NATIVE_AUTO` |
+| `library.can_clone_dts_native_auto()` | `dts_native_auto_clone` | ABI 1.101。`OOA_DTS_NATIVE_AUTO` 与 `OOA_SCENE_CLONEABLE` 按位或，同时检查 `dts_clone` 入口 |
 | `library.can_decode_dts_native_dual_mono()` | `dts_native_dual_mono` | ABI 1.41。查询 `OOA_DTS_NATIVE_CORE` 并核对库版本 |
 | `library.can_decode_dts_native_core_termination()` | `dts_native_core_termination` | ABI 1.41。原生 Core 终止帧与最后一个部分子组 |
 | `library.can_decode_dts_native_vq()` | `dts_native_vq` | ABI 1.18。`OOA_DTS_NATIVE_VQ`。支持 ADPCM 预测、高频矢量量化（VQ）和 XLL 低频定点参考 |
@@ -557,7 +564,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_decode_dts_native_xll_core_double_rate()` | `dts_native_xll_core_double_rate` | ABI 1.96，XLL 差分解码可使用 [D.9 倍频 Core 参考](formats/dts.md#倍频参考能力)。旧库缺少这项查询，方法返回 `False` |
 | `library.can_decode_dts_native_x96()` | `dts_native_x96` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_X96`。需要 D.9 合成表与 VQ 表 |
 | `library.can_decode_dts_native_xch()` | `dts_native_xch` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_XCH`。基础原生 Core 构建即可解码 XCh，流中使用 ADPCM 或高频 VQ 时另需 VQ 表 |
-| `library.can_decode_dts_native_hra()` | `dts_native_hra` | ABI 1.20。单独查询 `OOA_DTS_NATIVE_HRA`。与 DCA 的 `dts_decode` 分别报告 |
+| `library.can_decode_dts_native_hra()` | `dts_native_hra` | ABI 1.20。单独查询 `OOA_DTS_NATIVE_HRA` |
 | `library.can_decode_dts_native_express()` | `dts_native_express` | ABI 1.21。单独查询 `OOA_DTS_NATIVE_EXPRESS`，对应独立的 LBR 声道解码能力 |
 | `library.can_decode_dts_native_express_stereo()` | `dts_native_express_stereo` | ABI 1.40。查询 `OOA_DTS_NATIVE_EXPRESS` 并核对库版本 |
 | `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
@@ -591,7 +598,7 @@ if library.can_decode_dts_native_core():
 
 ### ExSS 0 节目选择
 
-ABI 1.42 起，`presentation` 指定原生解码方式，`exss_presentation` 指定码流节目表中从零开始的索引（0 至 7）。两项分别决定输出形式和音频来源。下面从第二个节目读取 Core 声道，并显示每帧实际使用的资产 ID。
+ABI 1.42 起，`presentation` 指定原生解码方式，`exss_presentation` 指定码流节目表中从零开始的索引（0 至 7）。自动选取声道时使用 ABI 1.101 的 `"native_auto_v1"`，读取点对象时使用 `"native_hd_objects_v1"`。下面从第二个节目读取 Core 声道，并显示每帧实际使用的资产 ID。
 
 ```python
 if library.can_select_dts_exss_presentation() and library.can_decode_dts_native_core():
@@ -694,7 +701,7 @@ ABI 1.45 起，混音器按逻辑资产 ID 分别缓冲跨包的 XLL 帧。等�
 
 ### 独立 XLL 声道床
 
-`presentation="native_xll_v1"` 默认读取单节目、单资产 ExSS 0。含多个节目时用 [`exss_presentation`](#exss-0-节目选择) 选定一个独立 XLL 资产。按 `scene.elements[0].speakers` 和 `signal_ids` 的对应关系读取[各扬声器的信号](formats/dts.md#声道组与位置)。所有声道须独立于 Core 编码，并直接映射到扬声器。启用 `OOA_BUILD_STREAMS` 即可使用，无需 FFmpeg DCA 或 Core 解码表。选定资产带有 Core 或依赖 Core 残差时，读取会抛出 `ooa.Error`（`unsupported`）。
+`presentation="native_xll_v1"` 默认读取单节目、单资产 ExSS 0。含多个节目时用 [`exss_presentation`](#exss-0-节目选择) 选定一个独立 XLL 资产。按 `scene.elements[0].speakers` 和 `signal_ids` 的对应关系读取[各扬声器的信号](formats/dts.md#声道组与位置)。所有声道须独立于 Core 编码，并直接映射到扬声器。启用 `OOA_BUILD_STREAMS` 即可使用，独立于 Core 解码表。选定资产带有 Core 或依赖 Core 残差时，读取会抛出 `ooa.Error`（`unsupported`）。
 
 ```python
 if library.can_decode_dts_native_xll():
@@ -728,7 +735,7 @@ if library.can_select_dts_express_presentation():
 
 ### DTS-HD 实验性对象场景
 
-三种 DTS-HD 对象呈现均需显式选择。`"auto"` 仍只交付声道。以 DCA 解码声道床的两种呈现分别查询 `OOA_DTS_MODE1_SCENE` 和 `OOA_DTS_HD_OBJECT_SCENE` 标志，结果对应 `library.capability_report()` 顶层的 `dts_hd_mode1_v1` 和 `dts_hd_objects_v1`。原生呈现使用上节的独立能力查询。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`，`feature` 为所选呈现名。三种呈现均支持 `preroll()`，传入 `object_ids` 抛出 `ValueError`。
+`"hd_mode1_v1"` 和 `"hd_objects_v1"` 分别查询 `OOA_DTS_MODE1_SCENE` 和 `OOA_DTS_HD_OBJECT_SCENE`，结果对应 `library.capability_report()` 顶层的 `dts_hd_mode1_v1` 和 `dts_hd_objects_v1`。`"native_hd_objects_v1"` 查询 `library.can_decode_dts_native_core()`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`，`feature` 为所选呈现名。三种呈现均支持 `preroll()`，传入 `object_ids` 抛出 `ValueError`。
 
 ABI 1.15 起，`library.can_decode_dts_hd_expanded_sources()` 以 `OOA_DTS_HD_EXPANDED_SOURCES` 单独查询 `dts_decode`。结果也见 `library.capability_report()["dts_hd_expanded_sources"]`。当库支持时，Python 在创建 `"hd_objects_v1"` 读取器时自动启用以下两类 7.1.4 场景。`"native_hd_objects_v1"` 直接支持这两类场景。
 
@@ -737,7 +744,7 @@ ABI 1.15 起，`library.can_decode_dts_hd_expanded_sources()` 以 `OOA_DTS_HD_EX
 
 声道床的元素 ID 为 1。`available_ids` 与 `active_ids` 同时给出本帧实际绑定的点索引 `i`。遍历 `active_ids` 即可取得全部点。点的元素 ID 和信号 ID 均为 `256 + i`。每个点在 AU 起始样本更新位置，坐标轴依次向右、向前、向上。
 
-`profile` 沿用声道解码后端标识。请逐帧读取 `hd_fold` 和 `standard_heights`。5.1 床的 D0 场景交付独立对象，`standard_heights` 为 `False`。对 `"position"` 和 `"mixed"` 帧，解码器从码流读取对象波形和位置，使用 VBAP 估算部分或全部点在兼容混音中的贡献。分离后的声道床属于[实验性近似](formats/dts.md)。
+`"hd_mode1_v1"` 和 `"hd_objects_v1"` 按完整 XLL 帧的尾部标记报告 `profile="hd_ma"` 或 `"hd_ma_x_imax"`。请逐帧读取 `hd_fold` 和 `standard_heights`。5.1 床的 D0 场景交付独立对象，`standard_heights` 为 `False`。对 `"position"` 和 `"mixed"` 帧，解码器从码流读取对象波形和位置，使用 VBAP 估算部分或全部点在兼容混音中的贡献。分离后的声道床属于[实验性近似](formats/dts.md)。
 
 ```python
 with library.dts_reader(presentation="hd_objects_v1") as reader:
@@ -785,7 +792,7 @@ def first_sync(library, stream, *, boundary=None):
 
 ### DTS-UHD ACE 声道混音
 
-`presentation="native_ace_v1"` 读取以同步帧开始的 [DTS-UHD ACE 全混音](formats/dts-uhd.md)。ABI 1.23 起，解码和克隆分别查询 `can_decode_dts_native_ace()` 与 `can_clone_dts_native_ace()`。两项能力独立于 DCA 和原生 Core。旧库对两项均返回 `False`，创建 ACE 读取器会抛出 `ooa.CapabilityError`。
+`presentation="native_ace_v1"` 读取以同步帧开始的 [DTS-UHD ACE 全混音](formats/dts-uhd.md)。ABI 1.23 起，解码和克隆分别查询 `can_decode_dts_native_ace()` 与 `can_clone_dts_native_ace()`。两项能力独立于 DTS Core。旧库对两项均返回 `False`，创建 ACE 读取器会抛出 `ooa.CapabilityError`。
 
 `ace_spectral_profile` 省略或为 `"default"` 时保留原频谱规则。可显式选择 [`"envelope_v1"`](formats/dts-uhd.md#宿主频谱配置)，与 `ace_prediction` 独立。`frame.ace_info().spectral_profile` 报告当前帧使用的配置。旧库返回 `"default"`，显式请求新配置时抛出 `ooa.CapabilityError`。
 
@@ -1170,7 +1177,7 @@ if library.can_select_dts_uhd_presentation_scale("table_25"):
 
 ### DTS 声道预卷
 
-需要先前解码历史的 DTS 声道流可在创建或 `reset()` 后调用 `reader.preroll(access_unit)`。例如，带多组 Core 残差的 DTS:X 固定高度帧在冷启动时可能返回 `unsupported`。调用方可从更早的解码起点开始，按码流顺序逐个提交目标之前的 AU，让解码器建立历史。
+流首的完整 XLL 帧可直接从零历史合成 Core 残差。跳转或恢复跨包缓冲时，在创建读取器或 `reset()` 后按顺序调用 `reader.preroll(access_unit)`，逐个提交目标之前的 AU。自动模式建立高度绑定后，或 `"hd_mode1_v1"`、`"hd_objects_v1"` 建立对象绑定后，切换 XLL 流 ID 需重置读取器。
 
 DTS-HD 对象帧的 `hd_static_fields` 只描述本 AU 是否提供静态映射。即使该字段为 `True`，解码仍可能依赖先前的 Core 采样和对象逆折叠增益。为复现连续解码的 PCM，含 Core 残差的序列可能需要从流起点预卷。
 
@@ -1195,7 +1202,7 @@ def decode_target(library, earlier_units, target, start_sample, byte_offset):
 
 ### 从同一帧继续解码与渲染
 
-`reader.clone(epoch)` 适用于 `"uhd_objects"` 和支持快照的原生 DTS 呈现，包括 `"native_express_v1"` 和 `"native_ace_v1"`。DCA 读取器及 ABI 1.17 的原生 Core 读取器调用 `clone()` 时抛出 `ooa.Error`（`unsupported`）。
+使用 `reader.clone(epoch)` 前，按呈现查询[快照能力](#原生-corexllhra-与-express)。`"auto"`、`"compatibility_bed"`、`"hd_mode1_v1"` 和 `"hd_objects_v1"` 使用 `library.can_clone("dts_decode")`，`"native_auto_v1"` 使用 `library.can_clone_dts_native_auto()`，`"uhd_objects"` 使用 `library.can_clone("dts_uhd_objects")`。
 
 副本使用指定的 uint64 epoch，保留输入模式、预测历史、已接收的部分 AU、字节位置、AU 序号和样本时钟。原生 Core 读取器还保留滤波器、XLL 映射和对象逆折叠历史。预卷期间创建的副本可继续提交预卷 AU。配套的通用场景渲染器应在处理完同一帧后调用 `renderer.clone(epoch)`。两个副本各自拥有原生句柄，原实例随后可以独立推进、重置或关闭。克隆在工作线程串行执行，时机为开始排空之前、实例仍可正常接收输入时。
 

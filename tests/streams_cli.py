@@ -13,7 +13,7 @@ from truehd_render_clock import stream
 from dts_cli import static_metadata
 from dts_express import wrap, content, subwoofer, tonal
 from dts_hd_mp4_cli import hd as core_track
-from fixtures.dts_embedded import embedded, packet, split
+from fixtures.dts_embedded import embedded, packet, split, split_core
 from fixtures.dts_lbr_residual import chunk
 
 HERE = Path(__file__).parent
@@ -205,18 +205,78 @@ class DtsPreroll(DtsFiles):
         self.src.write_bytes(fixed[:len(fixed) // 3] + residual * 2)
         _, reference = self.decode()
         self.src.write_bytes(residual * 3)
-        self.decode(code=1)
-        self.decode('--preroll', '0', code=1)
-        report, pcm = self.decode('--preroll', '1')
-        self.assertEqual((report['preroll_units'], report['access_units'], report['height_units'],
-                          report['fallback_units'], report['frames'], report['channels']), (1, 2, 2, 0, 1024, 12))
-        self.assertEqual(len(pcm), 1024 * 12 * 4)
-        self.assertEqual(pcm, reference[512 * 12 * 4:])
-        full, bed = self.decode(codec='dts-bed')
-        self.assertEqual(full['fallback_units'], 1)
-        info, suffix = self.decode('--preroll', '1', codec='dts-bed')
-        self.assertEqual(info, dict(full, preroll_units=1, access_units=2, frames=1024, fallback_units=0))
-        self.assertEqual(suffix, bed[512 * 8 * 4:])
+        # Only C uses a Core residual. Build the other seven bed planes
+        # and all four height channels from the authored Q23 ramps.
+        _, core = self.decode(codec='dts-core')
+        centre = [round(frame[2] * 2**23) for frame in struct.iter_unpack('<6f', core)]
+        bed, expanded = bytearray(), bytearray()
+        for index, value in enumerate(centre):
+            i = index % 512
+            row = [(-1 if i % 2 else 1) * (1301 * (c + 1) + i)
+                   for c in (1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11)]
+            row[2] += value
+            bed += struct.pack('<8f', *(v / 2**23 for v in row[:8]))
+            for height, dest in enumerate((0, 1, 6, 7), 8):
+                row[dest] -= (row[height] * 23170 + 16384) >> 15
+            expanded += struct.pack('<12f', *(v / 2**23 for v in row))
+        self.assertEqual(expanded[512 * 12 * 4:], reference[512 * 12 * 4:])
+        for mode, expected, channels in (('dts', expanded, 12), ('dts-bed', bed, 8)):
+            with self.subTest(mode=mode):
+                full, pcm = self.decode(codec=mode)
+                self.assertEqual((full['backend_profile'], full['access_units'], full['frames'],
+                                  full['channels'], full['height_units'], full['fallback_units']),
+                                 ('hd_ma_x', 3, 1536, channels, 3 if channels == 12 else 0, 0))
+                self.assertEqual(pcm, expected)
+                for skip in (0, 1):
+                    info, suffix = self.decode('--preroll', str(skip), codec=mode)
+                    self.assertEqual(info, dict(full, preroll_units=skip, access_units=3 - skip,
+                                               frames=(3 - skip) * 512, height_units=3 - skip if channels == 12 else 0))
+                    self.assertEqual(suffix, expected[skip * 512 * channels * 4:])
+
+    def test_xxch_profile_and_joint_numbering(self):
+        # Construction 3 carries XXCH inside the Core. Construction 5
+        # carries the same signals in ExSS. The legacy labels distinguish
+        # their carriers, while the HRA reader decodes both extensions.
+        for prefix, rate in (('', 48000), ('44100-', 44100)):
+            for construction, profile in ((3, 'es'), (5, 'hd_hra')):
+                self.src = self.work / f'{prefix}xxch-{construction}.dts'
+                _, reference = self.decode(codec='dts-hra')
+                for mode in ('dts', 'dts-bed'):
+                    with self.subTest(mode=mode, src=self.src.name):
+                        report, pcm = self.decode(codec=mode)
+                        self.assertEqual((report['backend_profile'], report['sample_rate'], report['channels']),
+                                         (profile, rate, 8))
+                        self.assertEqual(pcm, reference)
+
+        # For JOINX96=1 the two interpretations address different high
+        # bands. Only compatibility selectors imply the DCA convention.
+        self.src = self.work / 'xxch-join.dts'
+        self.decode(codec='dts-native-auto', code=1)
+        _, reference = self.decode('--joint-coding', 'dca', codec='dts-hra')
+        for mode in ('dts', 'dts-bed'):
+            report, pcm = self.decode(codec=mode)
+            self.assertEqual(report['backend_profile'], 'hd_hra')
+            self.assertEqual(pcm, reference)
+
+    def test_programme_selection_and_grouped_core(self):
+        source = self.work / 'core-span-1024.dts'
+        self.src.write_bytes(source.read_bytes())
+        _, reference = self.decode(codec='dts-core')
+        parts = [part for unit in core_track(source).samples
+                 for part in split_core(unit, 2, cuts=(4,), inherit=True)]
+        for mode in ('dts', 'dts-bed'):
+            with self.subTest(mode=mode):
+                self.src.write_bytes(b''.join(parts))
+                args = ('--presentation', '0')
+                info, pcm = self.decode(*args, '--preroll', '2', codec=mode)
+                self.assertEqual((info['backend_profile'], info['presentation'], info['asset_index'],
+                                  info['access_units'], info['core_frames'], info['exss_core_max_aus']),
+                                 ('core', 0, 0, 4, 2, 2))
+                self.assertEqual(pcm, reference[1024 * 2 * 4:])
+                self.decode(*args, '--preroll', '1', codec=mode, code=1)
+                self.decode('--presentation', '1', codec=mode, code=1)
+                self.src.write_bytes(b''.join(parts[:-1]))
+                self.decode(*args, codec=mode, code=1)
 
     def test_invalid_options_and_rollback(self):
         data = (self.work / 'core.dts').read_bytes()

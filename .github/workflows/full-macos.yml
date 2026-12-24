@@ -28,6 +28,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Native codec table tools
+        run: brew install ffmpeg poppler
+
       # Fetch only the pinned material paths. libiamf's code tree excludes
       # the upstream conformance corpus.
       - name: Fetch pinned materials
@@ -137,4 +140,4 @@ jobs:
         run: |
           report="$RUNNER_TEMP/build/full-release/ooa-sdk-build.json"
           if [ -f "$report" ]; then python3 tools/build_sdk.py prune --cache ~/ooa-cache --keep "$report"; fi
-          rm -rf ~/ooa-cache/etsi-joc-tables ~/ooa-cache/etsi-isf-tables
+          rm -rf ~/ooa-cache/etsi-{joc,isf,eac3-aht,dts}-tables

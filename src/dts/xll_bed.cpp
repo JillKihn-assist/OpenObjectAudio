@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "xll_bed.hpp"
 #include "hd_gain.hpp"
+#include "height.hpp"
 #include "speaker_masks.hpp"
 #include "xll.hpp"
 
@@ -121,6 +122,21 @@ void add_core(std::span<const CorePlane> core, SpeakerRole role, const xll::Chan
 }
 
 } // namespace
+
+void order_compatibility_bed(DtsPcmResult& result) {
+    auto& roles = result.speakers;
+    const auto back = std::ranges::find(roles, back_centre);
+    if (back == roles.end()) return;
+    const auto end = std::find_if(back + 1, roles.end(), [](SpeakerRole role) {
+        return role != side_left && role != side_right && role != rear_left && role != rear_right;
+    });
+    if (end == back + 1) return;
+    const auto first = back - roles.begin(), last = end - roles.begin();
+    std::rotate(back, back + 1, end);
+    auto row = result.pcm.begin();
+    for (unsigned i = 0; i < result.frames; ++i, row += result.channels)
+        std::rotate(row + first, row + first + 1, row + last);
+}
 
 // TS 102 114 §7.5. A waiting AU still occupies one ExSS interval.
 // Only an explicit speaker map can bind it.
@@ -273,7 +289,8 @@ DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll, bool standal
     return decode_asset(unit, bytes, preroll);
 }
 
-DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes bytes, bool preroll) try {
+DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes bytes, bool preroll,
+                                         std::optional<DtsPresentation> presentation) try {
     auto exss = bytes.subspan(unit.exss_offset);
     if (const auto error = select(unit, exss); !error.empty())
         return {.error = error, .failure = Failure::unsupported};
@@ -281,12 +298,14 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
         if (preroll) return {};
         if (!unit.has_core()) {
             auto interval = xll_interval(layout_);
+            if (!interval) return interval;
             interval.pcm.resize(interval.frames * interval.channels);
+            interval.xll_muted = true;
             return interval;
         }
         return {.error = "initial XLL delay requires Core playback or preroll", .failure = Failure::unsupported};
     }
-    auto result = decode_selected(unit, exss, {});
+    auto result = decode_selected(unit, exss, {}, presentation);
     if (!result) return result;
     delivered_ |= !preroll;
     // The first due AU after a standalone stream change ramps from
@@ -294,6 +313,7 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
     if (fade_pending_) {
         fade_pending_ = false;
         fade_in_ = true;
+        result.xll_fade_in = true;
         for (unsigned i = 0; i < result.frames; ++i) {
             const float gain = static_cast<float>(i) / static_cast<float>(result.frames - 1);
             for (unsigned c = 0; c < result.channels; ++c)
@@ -320,8 +340,20 @@ std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& ex
 }
 
 DtsPcmResult XllBedDecoder::decode_selected(const DtsAccessUnitResult& unit, xll::Bytes exss,
-                                            std::span<const CorePlane> core) {
-    return decode_bed(unit, exss, layout_, core);
+                                            std::span<const CorePlane> core,
+                                            std::optional<DtsPresentation> presentation) {
+    auto result = decode_bed(unit, exss, layout_, core);
+    // The original host profiles describe the carrier signature, including
+    // when callers request only the encoded bed. A decoded extension is
+    // reported separately via standard_heights and the bound object planes.
+    if (result && presentation) {
+        const auto& frame = unit.asset().xll;
+        if (height_prefix(frame)) result.profile = DtsPcmProfile::hd_ma_x;
+        // Only D0 and D1 carry the signature used by the original IMAX profile.
+        else if ((frame.aligned_tail_word & 0xfffffffeu) == 0xf14000d0u)
+            result.profile = DtsPcmProfile::hd_ma_x_imax;
+    }
+    return result;
 }
 
 } // namespace ooa::dts

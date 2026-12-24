@@ -50,7 +50,8 @@ def check_install(prefix):
     runtime = {path.relative_to(docs): digest for path, digest in packages["libooa0"].items()
                if path.is_relative_to(docs)}
     notices = {path.relative_to(licenses): digest for path, digest in packages["libooa-dev"].items()
-               if path.is_relative_to(licenses) and path.suffix not in (".json", ".patch")}
+               if path.is_relative_to(licenses) and not path.is_relative_to(licenses / "ffmpeg")
+               and path.suffix not in (".json", ".patch")}
     if runtime != notices:
         raise SystemExit(f"Runtime and SDK notices differ: {runtime.items() ^ notices.items()}")
     if (packages["libooa-io0"][share / "doc/libooa-io0/ffmpeg/COPYING.LGPLv2.1"]
@@ -60,6 +61,13 @@ def check_install(prefix):
     # The release keeps attribution and provenance, including the hashes below.
     local = {manifest[kind][key] for kind in ("etsi", "isf")
              for key in ("archive_sha256", "member_sha256", "generated_header_sha256")}
+    aht, dts = manifest["eac3-aht"], manifest["dts-core"]
+    local.update((aht["pdf_sha256"], aht["header_sha256"], dts["pdf_sha256"], dts["vq"]["sha256"]))
+    local.update(dts["output_sha256"].values())
+    streams = share / "OOAStreams"
+    if (packages["ooa"][streams / "etsi/NOTICE.md"] != runtime[Path("etsi/NOTICE.md")]
+            or json.loads((streams / "dts-core/provenance.json").read_bytes()) != dts):
+        raise SystemExit("Command-line DTS provenance or ETSI notice differs from the native SDK")
     for key, directory in (("MPEGH_AAC", "mpegh-aac"), ("AAC_LC", "aac-lc")):
         tables = licenses / directory
         pin = json.loads((tables / "pinned.json").read_bytes())

@@ -14,17 +14,16 @@ struct HdExtension {
     std::optional<HdObjects> points;
 };
 
-// Both bed decoders deliver canonical, interleaved speaker feeds. Preserve
-// the reference layout, stream identity and positional ramps across AUs.
+// Preserve the reference layout, stream identity and positional ramps
+// across the lossless frames selected by the XLL smoothing buffer.
 class HdUnfold {
 public:
     [[nodiscard]] std::optional<DtsPcmResult> prepare(const DtsAccessUnitResult& unit,
         std::span<const std::uint8_t> exss, const HdLayout& layout, DtsPresentation presentation,
         HdExtension& extension);
     [[nodiscard]] DtsPcmResult apply(DtsPcmResult bed, const DtsAccessUnitResult& unit,
-                                    const HdExtension& extension, bool recovering = false);
+                                    const HdExtension& extension);
     bool has_reference() const noexcept { return reference_channels != 0; }
-    bool bed_only() const noexcept { return started && !has_reference(); }
 
 private:
     using PositionGains = std::array<std::optional<std::array<double, 8>>, HdObjects::max_points>;

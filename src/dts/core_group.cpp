@@ -111,7 +111,6 @@ void CoreGroup::append(DtsPcmResult& output, const DtsPcmResult& part) {
     output.pcm.insert(output.pcm.end(), part.pcm.begin(), part.pcm.end());
     output.frames += part.frames;
     output.compatibility_fallback |= part.compatibility_fallback;
-    if (part.profile == DtsPcmProfile::core) output.profile = part.profile;
 }
 
 } // namespace ooa::dts
