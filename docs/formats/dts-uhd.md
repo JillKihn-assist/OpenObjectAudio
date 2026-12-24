@@ -480,6 +480,42 @@ python3 -B tools/dts_ace_mono.py build/ooa_streams --androidx input.dtsx --pdf t
 
 `dts_ace_mono.py --partition` 选择局部峰值重放的分区，默认 `joint`。独立的包络对照固定使用 `centered`。在 `centered` 下重放局部峰值时，AU 161 末轮余 6 位，AU 163 剩 132 组配额。AU 164 的截距区间、第 9、10 带候选、必要条件 `(55,52)` 和第 20 带至多 50 位的上界与 `joint` 相同。三种分区下第 20 带的实际估算均超过该上界。这个矛盾约束了局部峰值估算，正确掩蔽公式仍需独立参考。
 
+### 跟踪对照
+
+[`dts_ace_trace_diff.py`](../../tools/dts_ace_trace_diff.py) 比较两份 `--ace-trace` 输出，只用 Python 标准库。行按 AU 和全频流对齐，各频带列表逐项比较，报告首个不同的频带。
+
+| 项目 | 内容 |
+|---|---|
+| 运行设置 | 全文件固定的 `masking` 和可选的 `partition`，各报告一次 |
+| 解码起点 | 两份跟踪的首个 AU 及其同步标志，即预卷起点。起点不同时，较早一份在另一份起点前的行归为“起点之前” |
+| 首差 | 最早一处不同的 AU 和流，列出该行全部不同字段。流头标量在前，其后按首个不同频带排序，`lts_marks` 和 `marks` 注明所在阶段 |
+| 逐字段 | 每个字段第一次不同的 AU、流和频带，以及不同的行数和最后一次出现的 AU |
+| 缺流 | 只在一份中出现的流，按流号合并 AU 区间，并区分重叠区间内的缺失、失败之后和另一份结束之后 |
+| 失败位点 | 两份的失败 AU、同步标志、偏移、流号、读指针和错误码。另一份读过同一流时，按 `lts_marks` 和 `marks` 定位失败阶段 |
+
+两份跟踪以首个共同 AU 为字节偏移原点，失败行也沿用该原点。`--shift N` 把第二份的 AU k 对到第一份的 AU k+N。`--shift auto` 取第二份中含所选流的首个同步 AU，要求这些流在第一份中恰好匹配一个同步 AU。
+
+`--streams 0,2` 对齐和比较流 0、2，保留整份跟踪的起止 AU 和运行设置。其他流的失败只用于解释后续缺行。`--ignore FIELD` 跳过指定字段，可重复使用。`--tolerance` 为浮点值设置绝对容差，包括写成整数的对数范数，默认精确比较。
+
+`--json` 输出机器可读的报告。退出码 0 表示相同，1 表示有差异，2 表示参数或输入错误。空跟踪、两份跟踪均缺少所选流、同一文件内运行设置冲突都属于输入错误。行格式错误会标明文件名和行号。
+
+```sh
+ooa_streams decode dts-ace input.dtsx peak.f32le --ace-prediction unary21 \
+  --ace-refinement per-bin-tail --ace-partition centered --ace-trace peak.jsonl
+ooa_streams decode dts-ace input.dtsx envelope.f32le --ace-prediction unary21 \
+  --ace-refinement per-bin-tail --ace-partition centered --ace-masking envelope --ace-trace envelope.jsonl
+python3 -B tools/dts_ace_trace_diff.py peak.jsonl envelope.jsonl
+python3 -B tools/dts_ace_trace_diff.py peak.jsonl cut93.jsonl --shift auto
+```
+
+在 AndroidX 样本上，以上组合的结果如下：
+
+- 从同步 AU 93 截出的裸流自动对到 AU 93。两份重叠的 365 行逐字段相同，失败位点都在 AU 166（片段 AU 73）流 0 第 163 位。整文件的 AU 0–92 归为截取起点之前。
+- `peak` 与 `envelope` 的首差在 AU 0 流 0：截距 2,121 对 2,215，第 0 带估算 10 对 0 位。`envelope` 读完 234 个 AU，`peak` 的失败位在 `envelope` 跟踪中落在分配字段内（114–167 位）。
+- `joint` 与 `centered` 在 AU 0 流 0 先在频谱结束位置分歧（674 对 677），估算和配额从 AU 1 起不同，失败位点相同。跟踪行不记录分区，所以分区不会出现在运行设置里。
+
+[工具测试](../../tests/dts_ace_trace_diff_tests.py)用自写行覆盖设置差异、频带数变化、缺流、失败前后、预卷起点、截取片段的自动对齐和输入错误。[ACE 测试](../../tests/dts_ace.py)另用 `ooa_streams` 生成的两种掩蔽跟踪和截断码流的失败跟踪检查同一工具。
+
 ### 逐带包络复算
 
 [单声道差分工具](../../tools/dts_ace_refinement.py)把 AU 164 的 Q10 截距归并成 144 组不同的前 11 带配额，保留两条合法的差分读码路径。对每个前缀，按最后一带有没有增加配额分别保留 AU 172 的最低开销。AU 172 的 6 个未编码尾带各预留 1 位后，两条路径都剩 447 位。回到 AU 164 检查总增量、逐带上限和实际可选的最大截距，再重读整条差分链，得到以下可达边界。
