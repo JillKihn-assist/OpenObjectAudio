@@ -7,7 +7,7 @@
 | CMake 配置 | AC-3 / E-AC-3 基础声道 |
 | --- | --- |
 | 指定 `OOA_FFMPEG_PREFIX`，`OOA_EAC3_NATIVE=OFF` | 每个编码源使用独立的 libavcodec 解码上下文。非零独立 ID、依赖子流和需显式补入隐含字段的帧使用临时 packet。元数据和错误位置对应源帧。 |
-| `OOA_EAC3_NATIVE=ON`，指定 `OOA_KISSFFT_PREFIX` | [原生解码器](../../src/backends/native_eac3.cpp)直接读取原始同步帧，使用 KISS FFT 合成。选中此路径后可以省略 FFmpeg，也可继续提供同一前缀供文件解封装、DCA 和 IAMF 的 AAC-LC 等功能使用。 |
+| `OOA_EAC3_NATIVE=ON`，指定 `OOA_KISSFFT_PREFIX` | [原生解码器](../../src/backends/native_eac3.cpp)直接读取原始同步帧，使用 KISS FFT 合成。选中此路径后可以省略 FFmpeg，也可继续提供同一前缀供文件解封装、DCA 等功能使用。 |
 
 两种路径在同一构建中择一。启用解码会话时，`share/OpenObjectAudio/licenses/manifest.json` 的 `EAC3` 字段记录 `ffmpeg` 或 `native`。原生路径的 AHT 矢量量化需要另行提供 `OOA_EAC3_AHT_TABLES_DIR`，表的[来源记录](../etsi/eac3-aht-pinned.json)和[提取工具](../../tools/extract_eac3_aht.py)独立于 FFmpeg。
 
@@ -25,7 +25,7 @@ cmake --build /tmp/ooa-with-ffmpeg --parallel
 ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 ```
 
-默认启用 E-AC-3、AAC、DCA 解码器和 AC-3 解析器，采用标量实现。DCA 提供 DTS 基础声道，[OOA 高度解码器](../../src/dts/height.cpp)还原固定 7.1.4 呈现的四路附加信号。[libiamf 配方](../iamf/README.md)使用同一前缀中的 AAC 解码器处理 IAMF 的 AAC-LC 子流。
+默认启用 E-AC-3、DCA 解码器和 AC-3 解析器，采用标量实现。DCA 提供 DTS 基础声道，[OOA 高度解码器](../../src/dts/height.cpp)还原固定 7.1.4 呈现的四路附加信号。[IAMF AAC-LC](../../docs/formats/iamf-oar.md#aac) 由 OOA 解码。FFmpeg 的 AAC 编解码器只在测试参考前缀启用。
 
 [MPEG-H FD 的频谱表](../mpegh-aac/README.md)随源码提供，独立于 FFmpeg 前缀。
 
@@ -76,7 +76,7 @@ python3 tools/build_cli_boost.py \
 
 ## macOS 动态链接
 
-默认配方构建静态库。`--macos-shared` 适用于 macOS 解码后端，可与 `--with-file-io` 组合。以下示例使用本地归档构建动态库及对应源码包。用 `OOA_FFMPEG_PREFIX` 指向这个前缀，KISS FFT、ETSI 数据表和 CLI 依赖沿用 [SDK 构建配置](../../docs/SDK_BUILD.md)。同时构建 IAMF AAC-LC 时，将其 `FFMPEG_PREFIX` 指向同一前缀。
+默认配方构建静态库。`--macos-shared` 适用于 macOS 解码后端，可与 `--with-file-io` 组合。以下示例使用本地归档构建动态库及对应源码包。用 `OOA_FFMPEG_PREFIX` 指向这个前缀，KISS FFT、ETSI 数据表和 CLI 依赖沿用 [SDK 构建配置](../../docs/SDK_BUILD.md)。
 
 ```sh
 export MACOSX_DEPLOYMENT_TARGET=14.0
@@ -87,7 +87,7 @@ python3 tools/package_ffmpeg_source.py --archive "$archive" --prefix "$prefix" \
 python3 -B tests/ffmpeg_source_kit.py --archive "$archive" --prefix "$prefix"
 ```
 
-构建收据记录 `linkage`、各库的 ABI 安装名和构建脚本摘要。CMake 校验安装名与链接文件的摘要，以 `@rpath/libav*.N.dylib` 中的文件名安装运行库。libooa 通过 `@loader_path` 在同目录查找依赖。单独安装 `stream-tools` 或含 AAC 的 `OpenObjectAudioIamf` 组件时也会安装相应运行库。
+构建收据记录 `linkage`、各库的 ABI 安装名和构建脚本摘要。CMake 校验安装名与链接文件的摘要，以 `@rpath/libav*.N.dylib` 中的文件名安装运行库。libooa 通过 `@loader_path` 在同目录查找依赖。单独安装依赖 FFmpeg 的 `stream-tools` 组件时也会安装相应运行库。
 
 [源码包](../../tools/package_ffmpeg_source.py)包含原始 FFmpeg 归档、构建脚本、表提取工具及其固定记录、许可证和构建收据。解包到空目录后按 `BUILD.txt` 重建。[重建测试](../../tests/ffmpeg_source_kit.py)核对两次打包结果、生成数据的完整性、重建使用的全部上游源文件、配置与 ABI 安装名。不同 SDK 或编译器生成的动态库字节可能不同。
 

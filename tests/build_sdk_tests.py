@@ -373,7 +373,9 @@ class BuildCommandTests(unittest.TestCase):
     def emulate(self, command, log, **kwargs):
         command = [str(part) for part in command]
         self.commands.append(command)
-        fixture_writer = f"ooa_{self.c_fixture_format}_c_api_fixture" + (".exe" if os.name == "nt" else "")
+        suffix = ".exe" if os.name == "nt" else ""
+        fixture_writer = f"ooa_{self.c_fixture_format}_c_api_fixture" + suffix
+        iamf_writers = {"ooa_iamf_host_c_api_fixture" + suffix: "host", "ooa_iamf_native_aac_fixture" + suffix: "aac"}
         if command[:2] == ["cmake", "-S"]:
             tree = Path(command[command.index("-B") + 1])
             tree.mkdir(parents=True, exist_ok=True)
@@ -394,14 +396,19 @@ class BuildCommandTests(unittest.TestCase):
                 else:
                     names = ("OOA_IAMF_FIXTURE", "OOA_IAMF_SEEK_FIXTURE", "OOA_IAMF_MASKED_FIXTURE")
                     files = [Path(definitions[name]) for name in names]
+                    files.extend(Path(definitions[f"OOA_IAMF_{kind.upper()}_FIXTURE_DIR"]) / f"{kind}.iamf"
+                                 for kind in iamf_writers.values())
                 self.assertEqual({path: path.read_bytes() for path in files}, self.c_fixture_files)
                 self.c_consumer = tree
         elif command[:2] == ["cmake", "--build"]:
             tree = Path(command[2])
-            if self.c_fixture_format and tree == self.trees / "full-release":
+            if self.c_fixture_format and tree.parent == self.trees:
                 config = tree / command[command.index("--config") + 1]
                 config.mkdir(exist_ok=True)
                 (config / fixture_writer).touch()
+                if self.c_fixture_format == "iamf":
+                    for writer in iamf_writers:
+                        (config / writer).touch()
             if tree == self.c_consumer:
                 (tree / "linked-consumer").touch()
         elif command[:2] == ["cmake", "--install"]:
@@ -411,6 +418,13 @@ class BuildCommandTests(unittest.TestCase):
             package = library / "cmake/OpenObjectAudio"
             package.mkdir(parents=True)
             (package / "OpenObjectAudioConfig.cmake").touch()
+        elif Path(command[0]).name in iamf_writers:
+            directory, = map(Path, command[1:])
+            directory.mkdir()
+            kind = iamf_writers[Path(command[0]).name]
+            path = directory / f"{kind}.iamf"
+            self.c_fixture_files[path] = kind.encode()
+            path.write_bytes(self.c_fixture_files[path])
         elif Path(command[0]).name == fixture_writer:
             if self.c_fixture_format == "adm":
                 fixture_dir, = map(Path, command[1:])
@@ -447,10 +461,13 @@ class BuildCommandTests(unittest.TestCase):
     def report(self, config="full"):
         return json.loads((self.trees / f"{config}-release" / "ooa-sdk-build.json").read_text())
 
+    def component(self, name, cmake, depends=()):
+        return build_sdk.Component(name, ["alpha"], ["step.py", "recipe.txt"],
+                                   [["{python}", "step.py", "{prefix}", "{alpha}", str(self.base / "runs")]],
+                                   cmake=cmake, depends=depends)
+
     def with_fft(self):
-        fft = build_sdk.Component("kissfft", ["alpha"], ["step.py", "recipe.txt"],
-                                  [["{python}", "step.py", "{prefix}", "{alpha}", str(self.base / "runs")]],
-                                  cmake="OOA_KISSFFT_PREFIX")
+        fft = self.component("kissfft", "OOA_KISSFFT_PREFIX")
         components = build_sdk.components()
         return mock.patch.object(build_sdk, "components", lambda: [fft, *components])
 
@@ -699,10 +716,7 @@ directory.mkdir()
     def test_each_configuration_builds_its_components_and_declares_its_capabilities(self):
         # The read configurations build libear only as a dependency of adm and
         # configure libooa without it; no renderer is passed on.
-        def component(name, cmake, depends=()):
-            return build_sdk.Component(name, ["alpha"], ["step.py", "recipe.txt"],
-                                       [["{python}", "step.py", "{prefix}", "{alpha}", str(self.base / "runs")]],
-                                       cmake=cmake, depends=depends)
+        component = self.component
         every = [component("kissfft", "OOA_KISSFFT_PREFIX"), component("libear", "OOA_LIBEAR_PREFIX"),
                  component("adm", "OOA_ADM_PREFIX", ["libear"]), component("zlib", "OOA_ZLIB_PREFIX"),
                  component("oar", "OOA_OAR_PREFIX")]
@@ -800,6 +814,58 @@ option(OOA_BUILD_MPEGH_FD "Build MPEG-H FD" OFF)
                         self.assertTrue((Path(cache["OOA_KISSFFT_PREFIX"]) / "lib.a").is_file())
                     else:
                         self.assertFalse(cache["OOA_KISSFFT_PREFIX"])
+
+    def test_iamf_prepare_and_installed_consumers_follow_the_selected_profile(self):
+        (self.repo / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\nproject(iamf NONE)\n")
+        components = [self.component("kissfft", "OOA_KISSFFT_PREFIX"), self.component("oar", "OOA_OAR_PREFIX"),
+                      self.component("iamf", "OOA_IAMF_PREFIX", ["oar"]),
+                      self.component("ffmpeg-file-io", "OOA_FFMPEG_PREFIX"),
+                      self.component("opus-reference", "OOA_OPUS_REFERENCE_PREFIX")]
+
+        def run(command, log, **kwargs):
+            self.configure_sdk(command, log, **kwargs)
+            if command[:2] == ["cmake", "--install"] and self.c_fixture_format:
+                package = Path(command[command.index("--prefix") + 1]) / "lib/cmake/OpenObjectAudioIamf"
+                package.mkdir()
+                (package / "OpenObjectAudioIamfConfig.cmake").touch()
+
+        initial = self.base / "iamf.cmake"
+        project = self.base / "package"
+        iamf = "--with-iamf"
+        with mock.patch.object(build_sdk, "components", lambda: components), mock.patch.object(build_sdk, "run", run):
+            with mock.patch("sys.stdout"):
+                self.assertEqual(build_sdk.main(["prepare", "--config", "core", iamf, "--materials", str(self.materials),
+                                                 "--cache", str(self.cache), "--output", str(initial)]), 0)
+            subprocess.run(["cmake", "-C", initial, "-S", self.repo, "-B", project], check=True, capture_output=True)
+            prepared = build_sdk.cmake_cache(project)
+            self.c_fixture_format = "iamf"
+            for config, options in (("core", [iamf]), ("adm-read", [iamf]), ("read", [iamf]), ("full", []),
+                                    ("full", [iamf]), ("core", [iamf, "--native-eac3"])):
+                with self.subTest(config=config, options=options):
+                    self.commands.clear()
+                    self.assertEqual(self.build(config, options=options), 0)
+                    report = self.report(config)
+                    cache = build_sdk.cmake_cache(self.trees / f"{config}-release")
+                    for key in ("OOA_KISSFFT_PREFIX", "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX"):
+                        self.assertTrue((Path(prepared[key]) / "lib.a").is_file())
+                        self.assertEqual(cache[key], prepared[key])
+                    self.assertEqual(bool(cache["OOA_FFMPEG_PREFIX"]), config in ("read", "full"))
+                    self.assertEqual(bool(cache["OOA_OPUS_REFERENCE_PREFIX"]), config == "full")
+                    self.assertEqual(report["features"].count("iamf_decode"), 1)
+                    self.assertEqual(report["features"].count("oar_render"), 1)
+                    for feature in ("scene_binaural", "oamd_binaural", "truehd_binaural"):
+                        self.assertEqual(feature in report["features"], config == "full" or "--native-eac3" in options)
+                    self.assertEqual(report["installed_consumers"][-2:], ["tests/installed_iamf", "tests/installed_iamf_c"])
+                    for source in ("tests/installed", "tests/abi/1.4/clients"):
+                        consumer = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo / source)])
+                        self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
+            # CMake leaves the old fixture writers on disk when IAMF is switched off.
+            self.c_fixture_format = None
+            self.assertEqual(self.build("core"), 0)
+            report = self.report("core")
+            self.assertEqual(report["build_tree"], "reused")
+            self.assertEqual(report["features"], list(build_sdk.CONFIG_FEATURES["core"]))
+            self.assertEqual(report["installed_consumers"], ["tests/installed", "tests/abi/1.4/clients"])
 
     def test_reused_sdk_tree_clears_local_mpegh_tables(self):
         (self.repo / "CMakeLists.txt").write_text("""
@@ -1206,8 +1272,11 @@ class PinTests(unittest.TestCase):
                 self.assertEqual(before["ffmpeg-file-io"], after["ffmpeg-file-io"])
                 (repo / "tools/build_ffmpeg_backend.py").write_text("# revised configuration\n")
                 updated = keys()
-                for name in ("ffmpeg-file-io", "opus-reference", "iamf"):
+                for name in ("ffmpeg-file-io", "opus-reference"):
                     self.assertNotEqual(after[name], updated[name], name)
+                self.assertEqual(after["iamf"], updated["iamf"])
+                (repo / "third_party/iamf/aac-planar.patch").write_text("revised AAC adapter\n")
+                self.assertNotEqual(updated["iamf"], keys()["iamf"])
 
     def test_every_full_component_material_is_pinned(self):
         pins, components = build_sdk.recipes(with_dts_core=True, with_dts_vq=True, with_dts_ace=True, with_ac4_ajoc=True)
@@ -1233,6 +1302,18 @@ class PinTests(unittest.TestCase):
         native = materials("--native-eac3")
         self.assertNotIn("ffmpeg", native)
         self.assertEqual(native, materials("--native-eac3", "--with-mpegh-fd"))
+
+    def test_iamf_materials_keep_ffmpeg_with_file_io_and_reference_only(self):
+        for config in build_sdk.CONFIG_COMPONENTS:
+            with self.subTest(config=config), mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(build_sdk.main(["materials", "--config", config, "--with-iamf"]), 0)
+                users = {row["name"]: row["needed_by"] for row in json.loads(output.getvalue())}
+                self.assertEqual(users["kissfft"], ["kissfft"])
+                for codec in ("libiamf", "opus", "flac"):
+                    self.assertEqual(users[codec], ["iamf"])
+                self.assertEqual(users["oar"], ["oar"])
+                self.assertEqual(users.get("ffmpeg", []), {"read": ["ffmpeg-file-io"],
+                                                          "full": ["ffmpeg-file-io", "opus-reference"]}.get(config, []))
 
     def test_ac4_ace_and_mpegh_share_one_fft_dependency(self):
         _, components = build_sdk.recipes(False, with_dts_ace=True, with_ac4_ajoc=True)
@@ -1464,7 +1545,7 @@ class PackageTests(unittest.TestCase):
         with self.assertRaises(build_sdk.BuildError):
             sdk_package.ace_enabled(metadata)
 
-    def test_native_mpegh_fd_package_binds_the_spectral_tables_and_notices(self):
+    def aac_notices(self, *, iamf):
         shutil.copyfile(SOURCE_ROOT / "include/ooa/ooa.h", self.sdk / "include/ooa/ooa.h")
         notices = self.sdk / "share/OpenObjectAudio/licenses"
         manifest = notices / "manifest.json"
@@ -1474,14 +1555,78 @@ class PackageTests(unittest.TestCase):
         (notices / "kissfft").mkdir()
         for name in ("COPYING", "BSD-3-Clause"):
             (notices / "kissfft" / name).write_text("license")
+        tables = {"MPEGH_AAC": "mpegh-aac"}
+        if iamf:
+            dependencies["iamf"] = {"codecs": ["ipcm", "mp4a"], "aac_backend": "ooa"}
+            tables["AAC_LC"] = "aac-lc"
+        for component, directory in tables.items():
+            source = SOURCE_ROOT / "third_party" / directory
+            target = notices / directory
+            target.mkdir()
+            for name in ("pinned.json", "LICENSE", "NOTICE", "README.md"):
+                shutil.copyfile(source / name, target / name)
+            dependencies[component] = json.loads((target / "pinned.json").read_text())
+        return manifest, dependencies, digest
+
+    def test_native_iamf_aac_package_uses_both_tables_with_or_without_mpegh_fd(self):
+        manifest, dependencies, digest = self.aac_notices(iamf=True)
+        features = ["iamf_decode", "oar_render"]
+
+        def package(receipts=dependencies, enabled=features):
+            manifest.write_text(json.dumps(receipts))
+            self.write_report(features=enabled, materials={"kissfft": {"sha256": digest}})
+            return self.package("iamf")
+
+        candidate = package()
+        with tarfile.open(candidate) as archive:
+            root = candidate.name.removesuffix(".tar.gz")
+            metadata = json.loads(archive.extractfile(f"{root}/{sdk_package.METADATA}").read())
+        self.assertEqual(metadata["dependencies"], dependencies)
+        self.assertEqual(metadata["features"], features)
+        self.assertEqual(metadata["materials"], {"kissfft": digest})
+        package(enabled=[*features, *build_sdk.MPEGH_FD_FEATURES])
+        for key in ("kissfft", "AAC_LC", "MPEGH_AAC"):
+            with self.subTest(missing=key), self.assertRaises(build_sdk.BuildError):
+                package({k: v for k, v in dependencies.items() if k != key})
+        with self.assertRaisesRegex(build_sdk.BuildError, "AAC_LC table receipt"):
+            package({**dependencies, "AAC_LC": dependencies["MPEGH_AAC"]})
+        notices = manifest.parent
+        for directory in ("aac-lc", "mpegh-aac", "kissfft"):
+            for path in sorted((notices / directory).iterdir()):
+                original = path.read_bytes()
+                path.unlink()
+                with self.subTest(missing=path), self.assertRaises(build_sdk.BuildError):
+                    package()
+                path.write_bytes(original)
+        # Model an archive with consistent checksums but a notice that differs from the installed pin.
+        (notices / "aac-lc/NOTICE").write_text("different notice")
+        with self.assertRaisesRegex(build_sdk.BuildError, "AAC_LC NOTICE"):
+            package()
+        with mock.patch.object(sdk_package, "check_table_pin"):
+            archive = package()
+        with self.assertRaisesRegex(build_sdk.BuildError, "AAC_LC NOTICE"):
+            self.verify(archive, "verify-iamf")
+
+    def test_iamf_without_native_aac_needs_no_spectral_tables(self):
+        manifest = self.sdk / "share/OpenObjectAudio/licenses/manifest.json"
+        dependencies = json.loads(manifest.read_text())
+        features = ["iamf_decode", "oar_render"]
+        dependencies["iamf"] = {"codecs": ["ipcm", "Opus", "fLaC"]}
+        manifest.write_text(json.dumps(dependencies))
+        self.write_report(features=features)
+        self.package("iamf")
+        dependencies["iamf"]["codecs"].append("mp4a")
+        dependencies["FFmpeg"] = {"archive_sha256": "f" * 64, "source_patches": []}
+        manifest.write_text(json.dumps(dependencies))
+        self.write_report(features=features, materials={"ffmpeg": {"sha256": "f" * 64}})
+        self.package("legacy-iamf")
+
+    def test_native_mpegh_fd_package_binds_the_spectral_tables_and_notices(self):
+        manifest, dependencies, digest = self.aac_notices(iamf=False)
         source = SOURCE_ROOT / "third_party/mpegh-aac"
-        tables = notices / "mpegh-aac"
-        tables.mkdir()
+        tables = manifest.parent / "mpegh-aac"
         files = ("pinned.json", "LICENSE", "NOTICE", "README.md")
-        for name in files:
-            shutil.copyfile(source / name, tables / name)
-        pin = json.loads((tables / "pinned.json").read_text())
-        dependencies["MPEGH_AAC"] = pin
+        pin = dependencies["MPEGH_AAC"]
         features = list(build_sdk.MPEGH_FD_FEATURES)
 
         def package(receipts=dependencies, enabled=features):

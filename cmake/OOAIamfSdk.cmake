@@ -69,36 +69,29 @@ install(FILES "${PROJECT_BINARY_DIR}/OpenObjectAudioIamfConfig.cmake"
 
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
     DESTINATION "${ooa_iamf_notice_dir}/OpenObjectAudio" COMPONENT OpenObjectAudioIamf)
-foreach(component IN ITEMS oar iamf)
-    string(TOUPPER "${component}" upper)
-    install(DIRECTORY "${OOA_${upper}_PREFIX}/share/licenses/"
-        DESTINATION "${ooa_iamf_notice_dir}/${component}" COMPONENT OpenObjectAudioIamf)
-    install(DIRECTORY "${OOA_${upper}_PREFIX}/share/ooa-${component}/"
-        DESTINATION "${ooa_iamf_notice_dir}/${component}" COMPONENT OpenObjectAudioIamf)
-    install(FILES "${OOA_${upper}_PREFIX}/ooa-${component}.json"
-        DESTINATION "${ooa_iamf_notice_dir}/${component}" COMPONENT OpenObjectAudioIamf)
-endforeach()
-install(FILES "${PROJECT_SOURCE_DIR}/third_party/oar/binaural-filters.json"
-    DESTINATION "${ooa_iamf_notice_dir}/oar" COMPONENT OpenObjectAudioIamf)
-# libiamf decodes AAC-LC with the SDK's FFmpeg, which this library links too.
-if("mp4a" IN_LIST ooa_iamf_codecs)
-    set(entry "${ooa_ffmpeg_identity}")
-    if(ooa_macos_shared)
-        set_target_properties(ooa_iamf_shared PROPERTIES INSTALL_RPATH "@loader_path")
-        ooa_install_ffmpeg_runtime("avcodec;avutil" COMPONENT OpenObjectAudioIamf EXCLUDE_FROM_ALL)
-        if(ooa_file_io)
-            string(JSON entry REMOVE "${entry}" install_names libavformat.dylib)
-        endif()
-    endif()
-    set(hashes "{}")
-    foreach(name IN ITEMS "${ooa_ffmpeg_prefix}avcodec${ooa_ffmpeg_suffix}" "${ooa_ffmpeg_prefix}avutil${ooa_ffmpeg_suffix}")
-        string(JSON value GET "${ooa_backend_manifest}" sha256 "${name}")
-        string(JSON hashes SET "${hashes}" "${name}" "\"${value}\"")
+function(ooa_install_iamf_notices root component)
+    foreach(dependency IN ITEMS oar iamf)
+        string(TOUPPER "${dependency}" upper)
+        set(prefix "${OOA_${upper}_PREFIX}")
+        install(DIRECTORY "${prefix}/share/licenses/" "${prefix}/share/ooa-${dependency}/"
+            DESTINATION "${root}/${dependency}" COMPONENT "${component}" ${ARGN})
+        install(FILES "${prefix}/ooa-${dependency}.json"
+            DESTINATION "${root}/${dependency}" COMPONENT "${component}" ${ARGN})
     endforeach()
-    string(JSON entry SET "${entry}" sha256 "${hashes}")
-    file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-iamf-ffmpeg.json" CONTENT "${entry}\n")
-    install(FILES "${PROJECT_BINARY_DIR}/ooa-iamf-ffmpeg.json"
-        DESTINATION "${ooa_iamf_notice_dir}/ffmpeg" RENAME ffmpeg.json COMPONENT OpenObjectAudioIamf)
-    install(FILES "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1"
-        DESTINATION "${ooa_iamf_notice_dir}/ffmpeg" COMPONENT OpenObjectAudioIamf)
+    install(FILES "${PROJECT_SOURCE_DIR}/third_party/oar/binaural-filters.json"
+        DESTINATION "${root}/oar" COMPONENT "${component}" ${ARGN})
+    if(TARGET ooa_aac_lc)
+        install(FILES ${ooa_lc_notices} DESTINATION "${root}/aac-lc" COMPONENT "${component}" ${ARGN})
+    endif()
+endfunction()
+ooa_install_iamf_notices("${ooa_iamf_notice_dir}" OpenObjectAudioIamf)
+if(TARGET ooa_aac_lc)
+    install(FILES ${ooa_aac_notices} DESTINATION "${ooa_iamf_notice_dir}/mpegh-aac" COMPONENT OpenObjectAudioIamf)
+    install(DIRECTORY "${OOA_KISSFFT_PREFIX}/share/licenses/kissfft/"
+        DESTINATION "${ooa_iamf_notice_dir}/kissfft" COMPONENT OpenObjectAudioIamf)
+    file(SHA256 "${ooa_kissfft_archive}" ooa_iamf_fft_sha)
+    string(JSON ooa_iamf_fft SET "${ooa_kissfft_pin}" linked_archive_sha256 "\"${ooa_iamf_fft_sha}\"")
+    file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-iamf-kissfft.json" CONTENT "${ooa_iamf_fft}\n")
+    install(FILES "${PROJECT_BINARY_DIR}/ooa-iamf-kissfft.json"
+        DESTINATION "${ooa_iamf_notice_dir}/kissfft" RENAME kissfft.json COMPONENT OpenObjectAudioIamf)
 endif()

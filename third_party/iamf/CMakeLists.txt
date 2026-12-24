@@ -7,18 +7,17 @@ include(FetchContent)
 # from third_party/oar instead of libiamf's own OAR submodule, so one OAR is
 # linked. Besides LPCM (ipcm), libiamf decodes Opus with the pinned libopus
 # and FLAC with the pinned libFLAC, both built here from their release
-# archives. With FFMPEG_PREFIX it also decodes AAC-LC, with the AAC decoder of
-# that FFmpeg prefix (tools/build_ffmpeg_backend.py), which the consumer links
-# after libiamf; without it AAC stays disabled.
+# archives. The optional AAC-LC path calls the OOA implementation of
+# libiamf's multistream interface, linked by the consumer.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "" FORCE)
 set(IAMF_ARCHIVE "" CACHE FILEPATH "Local pinned libiamf code/ tar")
 set(OAR_PREFIX "" CACHE PATH "Prefix built by third_party/oar")
 set(OPUS_ARCHIVE "" CACHE FILEPATH "Local pinned libopus release archive")
 set(FLAC_ARCHIVE "" CACHE FILEPATH "Local pinned libFLAC release archive")
-set(FFMPEG_PREFIX "" CACHE PATH "Optional prefix built by tools/build_ffmpeg_backend.py: decode AAC-LC with its AAC decoder")
+option(OOA_NATIVE_AAC "Use the OOA AAC-LC decoder at final link" OFF)
 include("${CMAKE_CURRENT_LIST_DIR}/../OOAReleasePaths.cmake")
-ooa_release_paths(${OAR_PREFIX} ${FFMPEG_PREFIX})
+ooa_release_paths(${OAR_PREFIX})
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json")
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/pinned.json" pin)
@@ -39,32 +38,14 @@ if(NOT oar_prefix_commit STREQUAL oar_commit)
     message(FATAL_ERROR "libiamf 2.0.1 builds against OAR ${oar_commit}, the prefix has ${oar_prefix_commit}")
 endif()
 file(SHA256 "${OAR_PREFIX}/ooa-oar.json" oar_receipt_sha)
-set(ffmpeg_receipt_sha "")
-if(FFMPEG_PREFIX)
-    set(ffmpeg_receipt "${FFMPEG_PREFIX}/ooa-backend.json")
-    if(NOT EXISTS "${ffmpeg_receipt}")
-        message(FATAL_ERROR "FFMPEG_PREFIX must be a prefix built by tools/build_ffmpeg_backend.py")
-    endif()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ffmpeg_receipt}")
-    file(READ "${ffmpeg_receipt}" ffmpeg_backend)
-    string(JSON ffmpeg_release GET "${ffmpeg_backend}" release)
-    string(JSON ffmpeg_configure GET "${ffmpeg_backend}" configure)
-    string(JSON ffmpeg_patches LENGTH "${ffmpeg_backend}" source_patches)
-    string(JSON ffmpeg_reference GET "${ffmpeg_backend}" opus_reference)
-    if(ffmpeg_patches OR ffmpeg_reference OR NOT ffmpeg_release STREQUAL "ffmpeg-9.0.2" OR NOT ffmpeg_configure MATCHES "\"--enable-decoder=aac\"")
-        message(FATAL_ERROR "FFMPEG_PREFIX needs FFmpeg 9.0.2 built with its AAC decoder")
-    endif()
-    file(SHA256 "${ffmpeg_receipt}" ffmpeg_receipt_sha)
-endif()
 # observer.patch exposes the selected presentation's elements before
 # rendering; flac-bounds.patch keeps libiamf's FLAC wrapper within its buffers;
 # scalable-layers.patch selects a layer by layout component coverage and
 # applies output gain and recon gain according to the selected layer;
-# aac-ffmpeg.patch decodes AAC-LC with FFmpeg's AAC decoder instead of
-# fdk-aac (its sources compile only with CONFIG_AAC_CODEC).
+# aac-planar.patch passes float planes directly to libiamf.
 set(patches "${CMAKE_CURRENT_SOURCE_DIR}/observer.patch" "${CMAKE_CURRENT_SOURCE_DIR}/flac-bounds.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/pending-frames.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/scalable-layers.patch" "${CMAKE_CURRENT_SOURCE_DIR}/aac-ffmpeg.patch")
+    "${CMAKE_CURRENT_SOURCE_DIR}/scalable-layers.patch" "${CMAKE_CURRENT_SOURCE_DIR}/aac-planar.patch")
 set(patch_shas "")
 foreach(patch IN LISTS patches)
     get_filename_component(patch_name "${patch}" NAME)
@@ -107,16 +88,16 @@ FetchContent_Declare(libiamf URL "${IAMF_ARCHIVE}" URL_HASH SHA256=${iamf_sha} S
 FetchContent_MakeAvailable(libiamf)
 set(code "${libiamf_SOURCE_DIR}/code")
 file(GLOB_RECURSE sources LIST_DIRECTORIES FALSE "${code}/src/*.c" "${code}/dep_external/src/wav/*.c")
+list(REMOVE_ITEM sources "${code}/src/iamf_dec/codec/aac/aac_multistream_decoder.c")
 list(SORT sources)
 add_library(iamf STATIC ${sources})
 set_target_properties(iamf PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_definitions(iamf PRIVATE CONFIG_OPUS_CODEC CONFIG_FLAC_CODEC)
 # FLAC::FLAC carries its include directory and, as a static library, FLAC__NO_DLL.
 target_link_libraries(iamf PRIVATE opus FLAC::FLAC)
-if(FFMPEG_PREFIX)
-    # The libavcodec and libavutil archives are the consumer's to link, after libiamf.
+if(OOA_NATIVE_AAC)
     target_compile_definitions(iamf PRIVATE CONFIG_AAC_CODEC)
-    target_include_directories(iamf PRIVATE "${FFMPEG_PREFIX}/include")
+    install(FILES "${code}/src/iamf_dec/codec/aac/aac_multistream_decoder.h" DESTINATION include/iamf)
 endif()
 # libiamf includes <opus/opus.h>, as libopus installs it; the source tree keeps
 # the headers directly in include/.

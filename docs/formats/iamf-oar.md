@@ -84,10 +84,10 @@ OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonic
 | libiamf | 2.0.1 | [third_party/iamf](../../third_party/iamf/README.md)（`code/` 目录的 `git archive`） | BSD-3-Clause-Clear、AOM 专利许可 1.0；Speex 重采样器与 wav 写出器的随附许可 |
 | libopus | 1.5.2 | 同上（官方发布包，关闭 SIMD 内建函数） | BSD-3-Clause |
 | libFLAC | 1.5.0 | 同上（官方发布包，C 静态库，不带 Ogg，不用汇编例程） | BSD-3-Clause |
-| FFmpeg 的 AAC 解码器 | 9.0.2 | [third_party/ffmpeg](../../third_party/ffmpeg/README.md)：完整配置中 E-AC-3 后端所在的同一前缀，libiamf 经固定补丁调用 | LGPL-2.1-or-later |
+| [AAC-LC 码表](../../third_party/aac-lc/README.md)与[比例因子表](../../third_party/mpegh-aac/README.md) | libxaac `797de4d` | OOA 原生解码，与 MPEG-H 共用 KISS FFT 131.2.0 | Apache-2.0，KISS FFT 为 BSD-3-Clause |
 | FFmpeg 的 Opus 解码器与 AAC 编解码器 | 9.0.2 | [third_party/ffmpeg](../../third_party/ffmpeg/README.md#参考编解码器)，只作测试的参考，不进入产物 | LGPL-2.1-or-later |
 
-libiamf 解 LPCM、Opus、FLAC 与 AAC-LC。libiamf 上游以 fdk-aac 解 AAC，fdk-aac 的许可另附专利与使用条件，本库不获取它，改用 SDK 已固定的 FFmpeg 中 FFmpeg 自己的 AAC 解码器（见 [AAC](#aac)）：不新增依赖，许可仍为 LGPL-2.1-or-later，按 [FFmpeg 的许可说明](https://ffmpeg.org/legal.html)随 SDK 提供对应源码、补丁与许可文本。该说明同时提示部分编解码实现可能涉及专利，正式发布时与 FFmpeg 的其他解码器一并评估分发地区与用途的条件。不含 FFmpeg 的配置（例如 IAMF/OAR 独立配置）不解 AAC-LC。
+libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配器](../../src/aac/iamf.cpp)。Full 与 `--with-iamf` 使用同一配方。算术精度和时间对照见 [AAC 验证](../VALIDATION.md#iamf-中的-aac)。
 
 ## 首个交付子集
 
@@ -95,7 +95,7 @@ libiamf 解 LPCM、Opus、FLAC 与 AAC-LC。libiamf 上游以 fdk-aac 解 AAC，
 | --- | --- | --- |
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，多个样本项，`stsz` 或 `stz2` 样本大小，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中 `iamf` 以外的样本项、速率不为 1 的 edit、其他容器（Matroska 等） |
-| 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）、FLAC（见 [FLAC](#flac)）与含 FFmpeg 的配置中的 AAC-LC（见 [AAC](#aac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | IAMF 未定义的编码；IAMF 不允许该编码的采样率或 AAC-LC 解码器配置；不含 FFmpeg 的配置中的 AAC-LC |
+| 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）、FLAC（见 [FLAC](#flac)）与原生 AAC-LC（见 [AAC](#aac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | IAMF 未定义的编码；IAMF 不允许该编码的采样率或 AAC-LC 解码器配置；不含 FFmpeg 的配置中的 AAC-LC |
 | 元素 | 对象元素（1 或 2 个对象）；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM，并绑定为场景模型的 HOA 元素 | 双耳声道元素与 9.1.6 以外的扩展布局到场景模型的绑定；可伸缩元素中的扩展布局；IAMF v2.0.0 保留的扩展码（见[扩展扬声器布局](#扩展扬声器布局)） |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画；可伸缩声道元素的 demixing、output gain 与 recon gain 由 libiamf 在重建中应用 | demixing 与 recon gain 参数不随帧导出 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
@@ -235,15 +235,17 @@ libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的
 
 ## AAC
 
-libiamf 使用 SDK 共用的原版 FFmpeg 9.0.2 解码 AAC-LC 子流（IAMF 3.13.2 节）。libiamf 的固定补丁 [`aac-ffmpeg.patch`](../../third_party/iamf/aac-ffmpeg.patch) 把 libiamf 依赖 fdk-aac 的 AAC 封装改为调用 libavcodec，[libiamf 配方](../../third_party/iamf/README.md)在给出 FFmpeg 前缀时以 `CONFIG_AAC_CODEC` 编译它，收据的编码列表加入 `mp4a` 并记录该前缀，库在 libiamf 之后链接同一份 libavcodec 与 libavutil。每个子流使用独立解码器。耦合子流按立体声解码，其他子流的 AudioSpecificConfig 声道配置设为 1，按单声道解码。样本直接以浮点交付。每个音频帧必须恰好解出一帧，且样本数为 1024、声道数与采样率符合配置。SBR、PS 等会改变帧长或声道的输出、解码失败或多出的帧都使该单元不交付，读取器以 `element` 阶段的无效数据报告该单元。
+[原生解码器](../../src/aac/channels.cpp)按 [IAMF 2.0 §3.13.2](https://aomediacodec.github.io/iamf/v2.0.0.html#aac-lc-specific) 读取 `mp4a` 子流。每个音频帧提供一个 `raw_data_block`。耦合子流用 CPE 交付两路 PCM，其他子流用 SCE 交付一路，每路 1024 个浮点样本。通道身份来自 Audio Element OBU。首元素 PCE 中的布局字段只作解析。
 
-编码配置按 3.13.2 与 3.5 节核对：`decoder_config` 是 objectTypeIndication 0x40、streamType 5、upstream 0 的 DecoderConfigDescriptor，其中 DecoderSpecificInfo 的 AudioSpecificConfig 为 audioObjectType 2、samplingFrequencyIndex 不大于 12、声道配置 2，GASpecificConfig 的 frameLengthFlag、dependsOnCoreCoder 与 extensionFlag 都为 0，描述符的长度不越出各自的范围；`num_samples_per_frame` 为 1024，`audio_roll_distance` 为 −1。显式 SBR 扩展超出 AAC-LC 范围。目录按有效的解码器配置报告采样率；帧长或预滚动距离不符时仍保留该值。对上述不支持的配置，选择用到它的 presentation 时以 `codec` 阶段的 `unsupported` 拒绝并写明原因。
+[描述符](../../src/iamf/descriptors.cpp)要求 `objectTypeIndication=0x40`、`streamType=5`、`upstream=0`。AudioSpecificConfig 中对象类型为 2，采样率索引为 0–12（7350 至 96000 Hz），声道配置为 2，GASpecificConfig 的三个标志均为 0。帧长为 1024，`audio_roll_distance=-1`。选中超出范围的配置时返回 `unsupported`。
 
-延迟与裁剪：FFmpeg 的 AAC 解码器没有自身的输出延迟，每个包的输出就是该帧与前一帧 IMDCT 重叠相加的结果，封装向 libiamf 报告的解码延迟为 0，libiamf 不再追加裁剪。编码器的起始延迟（priming，FFmpeg 的 AAC 编码器为 1024 个样本，libiamf 一致性素材所用的 fdk-aac 为 2048 个）由首个音频帧的起始裁剪表达，可以整帧裁去；末尾的填充由最后一帧的末尾裁剪去掉。两者都按 3.2 节由 `IamfReader` 执行，帧的 `codec_valid` 给出有效样本区间。
+[频谱解码](../../src/aac/spectral.cpp)覆盖 11 个频谱码本、转义、脉冲和短窗分组重排。合成支持正弦与 KBD 长短窗、TNS、M/S、强度立体声和感知噪声替代（PNS）。每个子流维护独立的重叠和噪声序列。双侧 PNS 配合 M/S 时共享归一化噪声向量。强度立体声只根据显式的 `ms_used` 位反相。这两类输入与 FFmpeg 9.1 的输出存在差异，验证按[合成公式和声道相关性](../../tests/aac_lc_vectors.cpp)执行。
 
-随机访问按 3.5 节：`audio_roll_distance` 为 −1，从目标帧的前一帧开始送入，`start_sample` 设为该帧的解码时间，丢弃前一帧的输出。这一帧补齐目标帧所需的 IMDCT 重叠，目标帧起与从头解码逐样本相同；解码器的另一项帧间状态是感知噪声替代（PNS）的随机数，用了 PNS 的码流在这些频带的噪声会与从头解码不同。
+带内 DRC 信息只解析并跳过。SBR、PS、通道耦合元素 CCE、独立 LFE 元素和一个包内的多帧超出本实现范围。子流解码失败时，读取器拒绝当前时间单元，重置后重新接收输入。
 
-`ooa.iamf_aac` 用参考前缀中 FFmpeg 的 AAC 编码器自写码流（每个子流单独编码，耦合对为立体声，每声道 96 kbit/s，不用 PNS），参考有两个：同一批包经参考前缀的 AAC 解码器（同一解码器的另一份构建）的输出，读取器的每个平面（含被裁剪的样本）都与之相同，说明封装不延迟、不丢弃、不重排样本；源信号本身，与任何 AAC 解码器无关：每个声道是自己的线性扫频（不像单音那样隔一个周期就重复），裁剪后的输出在 ±1200 个样本内与它最吻合的偏移为 0、该处信噪比不低于 10 dB（其余为编码噪声），说明起始裁剪把输出与源信号对齐。覆盖立体声与 5.1（两个耦合、两个单声道子流，各声道在 liboar 顺序的平面上）的 48 kHz 流与 44.1 kHz 的单声道流，首帧整帧裁去、末帧裁去填充；从第三个单元与最后一个单元开始、预滚动一帧的解码与从头解码相同，预滚动的那一帧则不同；截短的包使该单元以“libiamf 未从时间单元 2 解码出帧”报告；上述各项配置约束逐一违反时被拒绝。
+**时间与裁剪**　原生合成每包交付一帧，向 libiamf 报告的附加延迟为 0。编码器的起始延迟和末尾填充由 IAMF 音频帧的 trim 表达，`codec_valid` 给出有效区间。按 §3.5 随机访问时，从目标前一帧开始送入，丢弃这一帧的输出以恢复 IMDCT 重叠。含 PNS 的频带随噪声序列的起点变化。
+
+**验收**　[无 FFmpeg 的 C 宿主](../../tests/iamf_native_aac_host.c)核对单声道、立体声、5.1、两种 MP4、预卷、错误恢复和独立子流的 PNS。Full 的 [AAC 参考测试](../../tests/iamf_aac_tests.cpp)用独立 FFmpeg 前缀产生和解码自写扫频包，分平面对比包含裁剪区的样本并检查有效输出与源信号的最佳偏移。
 
 ## 命令行
 

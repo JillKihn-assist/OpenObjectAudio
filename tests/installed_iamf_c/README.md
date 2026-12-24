@@ -14,6 +14,8 @@ ctest --test-dir /tmp/ooa-iamf-c-consumer -C Release --output-on-failure
 
 给出 `-DOOA_IAMF_HOST_FIXTURE_DIR`（由 `ooa_iamf_host_c_api_fixture DIR` 写入）时另运行 [ABI 1.5 测试](../iamf_host_c_api_tests.c)：描述符目录、能否解码的结论，以及普通与分片 MP4 中 IAMF 轨的样本表、按预滚动 seek 和与原始序列逐样本相同的解码。
 
+启用原生 AAC-LC 时，先用 `ooa_iamf_native_aac_fixture DIR` 写入自有测试码流，再给安装消费工程传入 `-DOOA_IAMF_AAC_FIXTURE_DIR=DIR`。[C11 宿主](../iamf_native_aac_host.c)按样本核对 OBU、普通及分片 MP4 的声道、裁剪和预卷，并检查独立噪声子流在重置后的输出。
+
 找到 Python 3.9+ 时另运行 [`python_iamf_tests.py`](../python_iamf_tests.py)：安装的 Python 封装解码同一码流并经 OAR 渲染到 5.1 与双耳，渲染块、有效样本数与排空尾部的 PCM 和上面的 C 播放器写出的文件逐字节相同；另核对描述符目录、裁剪、原生参数、OAR 拒绝贝塞尔增益后的恢复、缺席 presentation 的诊断与帧的引用寿命。
 
 SDK 需启用 IAMF/OAR。Windows 上 CTest 将 SDK 的 DLL 目录加入 `PATH`，需要 CMake 3.22 或更高版本。

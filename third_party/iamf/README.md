@@ -15,18 +15,28 @@ GIT_NO_LAZY_FETCH=1 git -c core.autocrlf=false -c core.eol=lf archive \
 
 `--worktree-attributes` 从稀疏工作区读取属性，归档阶段无需拉取测试向量。生成的 tar 应与 [pinned.json](pinned.json) 的 `archive_sha256` 一致。
 
-配方需要 CMake 3.28+ 与 C11 编译器，以及 [OAR 配方](../oar/README.md)安装的前缀。libiamf 自身的 CMake 会下载编码库并构建其 OAR 子模块；本配方不使用它，而是应用固定补丁 [observer.patch](observer.patch)（为所选 mix presentation 增加渲染前观察回调，见[适配器](../../docs/formats/iamf-oar.md#适配器)）、[flac-bounds.patch](flac-bounds.patch)（FLAC 封装的读取与帧不越出其缓冲，见 [FLAC](../../docs/formats/iamf-oar.md#flac)）、[pending-frames.patch](pending-frames.patch)（时间单元尚未收齐时，销毁元素重构器会释放已接收的子流帧）、[scalable-layers.patch](scalable-layers.patch)（按布局分量选择可伸缩声道层，按所选层应用 output gain 与 recon gain，见[可伸缩声道元素](../../docs/formats/iamf-oar.md#可伸缩声道元素)）与 [aac-ffmpeg.patch](aac-ffmpeg.patch)（AAC-LC 由 FFmpeg 解码，输出采样率补齐 7350 与 12000 Hz，见 [AAC](../../docs/formats/iamf-oar.md#aac)），SHA-256 记在 `pinned.json` 的 `patches_sha256`，再把 `code/src` 与 wav 写出器编译为静态库 `iamf`，链接时与 OAR 前缀中的同一份 liboar 配合。配置时核对 OAR 前缀的提交与 libiamf 2.0.1 的子模块提交一致。
+配方需要 CMake 3.28+、C11 编译器与 [OAR 前缀](../oar/README.md)。配置时核对 OAR 版本以及 `pinned.json` 中的源码与补丁摘要。OOA 只编译一份 liboar，供 libiamf 和渲染器共用。
 
-解码器启用 LPCM（`ipcm`）、Opus 与 FLAC，给出 FFmpeg 前缀时另启用 AAC-LC。Opus 由 [libopus 1.5.2](https://opus-codec.org/) 的官方发布包构建（版本、来源与 SHA-256 记在 `pinned.json` 的 `dependencies.opus`，另见 Xiph 的 [SHA256SUMS](https://downloads.xiph.org/releases/opus/SHA256SUMS.txt)）：只构建静态库，不构建程序、测试与包配置文件，关闭 SIMD 内建函数，各机器运行同一份 C 代码。FLAC 由 [libFLAC 1.5.0](https://xiph.org/flac/) 的官方发布包构建（`dependencies.flac`，另见 Xiph 的 [SHA256SUMS](https://downloads.xiph.org/releases/flac/SHA256SUMS.txt)）：只构建 C 静态库，不带 Ogg、程序、测试、文档与包配置文件，单线程且不用汇编例程；libiamf 以 `CONFIG_FLAC_CODEC` 编译。AAC-LC 只在给出 `FFMPEG_PREFIX` 时构建：该前缀由 [tools/build_ffmpeg_backend.py](../../tools/build_ffmpeg_backend.py) 构建且含 AAC decoder，配置时核对其构建记录；libiamf 以 `CONFIG_AAC_CODEC` 编译补丁后的 AAC 封装，只用该前缀的头文件，libavcodec 与 libavutil 由消费方在 libiamf 之后链接。不给时 AAC 不构建，相应流在适配器中以原因拒绝。
+| 补丁 | 用途 |
+| --- | --- |
+| [observer.patch](observer.patch) | 为所选 mix presentation 提供渲染前的元素信号 |
+| [flac-bounds.patch](flac-bounds.patch) | 按回调缓冲区容量分批读取 FLAC |
+| [pending-frames.patch](pending-frames.patch) | 释放尚未收齐的时间单元及子流帧 |
+| [scalable-layers.patch](scalable-layers.patch) | 按布局分量选层并应用输出增益与重建增益 |
+| [aac-planar.patch](aac-planar.patch) | 直接接收浮点平面，补齐 7350 Hz 和 12000 Hz 两档采样率 |
+
+解码器启用 LPCM（`ipcm`）、Opus 与 FLAC，设置 `OOA_NATIVE_AAC=ON` 时另启用 AAC-LC。Opus 由 [libopus 1.5.2](https://opus-codec.org/) 的官方发布包构建（版本、来源与 SHA-256 记在 `pinned.json` 的 `dependencies.opus`，另见 Xiph 的 [SHA256SUMS](https://downloads.xiph.org/releases/opus/SHA256SUMS.txt)）：只构建静态库，不构建程序、测试与包配置文件，关闭 SIMD 内建函数，各机器运行同一份 C 代码。FLAC 由 [libFLAC 1.5.0](https://xiph.org/flac/) 的官方发布包构建（`dependencies.flac`，另见 Xiph 的 [SHA256SUMS](https://downloads.xiph.org/releases/flac/SHA256SUMS.txt)）：只构建 C 静态库，不带 Ogg、程序、测试、文档与包配置文件，单线程且不用汇编例程；libiamf 以 `CONFIG_FLAC_CODEC` 编译。
+
+开启 [AAC-LC](../../docs/formats/iamf-oar.md#aac) 时，libiamf 以 `CONFIG_AAC_CODEC` 编译，保留多流接口声明。最终链接由 [OOA 适配器](../../src/aac/iamf.cpp)实现这些入口。顶层工程需提供双精度 `OOA_KISSFFT_PREFIX`。SDK 脚本通过 `--with-iamf` 自动选择所需的依赖。
 
 ```sh
 cmake -S third_party/iamf -B build/iamf-deps -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/path/to/iamf-prefix \
   -DIAMF_ARCHIVE=/path/to/libiamf-2.0.1-code.tar -DOPUS_ARCHIVE=/path/to/opus-1.5.2.tar.gz \
   -DFLAC_ARCHIVE=/path/to/flac-1.5.0.tar.xz -DOAR_PREFIX=/path/to/oar-prefix \
-  -DFFMPEG_PREFIX=/path/to/ffmpeg-prefix  # 可选：解 AAC-LC
+  -DOOA_NATIVE_AAC=ON  # 可选：解 AAC-LC
 cmake --build build/iamf-deps --parallel
 cmake --install build/iamf-deps
 ```
 
-前缀包含 `lib/iamf`、`lib/opus` 与 `lib/FLAC` 静态库、`include/iamf/` 的公开头文件（含补丁新增的 `IAMF_observer.h`）、`include/opus/` 与 `include/FLAC/`、`ooa-iamf.json`（固定记录及其中的解码编码列表、所用 OAR 前缀收据的 SHA-256，解 AAC-LC 时另有所用 FFmpeg 前缀构建记录的 SHA-256，以及库与头文件的 SHA-256）、`share/licenses/libiamf/`（LICENSE、PATENTS、Speex 重采样器与 wav 写出器的随附许可）、`share/licenses/opus/COPYING`（BSD-3-Clause）、`share/licenses/flac/COPYING.Xiph`（BSD-3-Clause）和 `share/ooa-iamf/` 下的 `pinned.json` 与所用补丁。消费方按 `ooa-iamf.json` 与 `ooa-oar.json` 的链接列表依次链接 libiamf、libopus、libFLAC 与 liboar，解 AAC-LC 时其后再链接所记 FFmpeg 前缀的 libavcodec 与 libavutil；适配器只接受收据所列的编码。
+前缀中的 `ooa-iamf.json` 记录静态库、头文件、OAR 依赖摘要及编码列表。启用 AAC-LC 时，`codecs` 包含 `mp4a`，`aac_backend` 为 `ooa`。消费方按 `ooa-iamf.json` 和 `ooa-oar.json` 的顺序链接静态库，并在启用 AAC 时链接原生解码器与 KISS FFT。依赖许可和补丁分别位于 `share/licenses` 与 `share/ooa-iamf`。

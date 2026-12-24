@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Build unmodified FFmpeg from a pinned local archive.
-The backend also holds FFmpeg's AAC decoder, which libiamf decodes IAMF's AAC-LC
-substreams with when its recipe is given this prefix (third_party/iamf).
 
 With --opus-reference, the same release builds the reference codecs of the
 IAMF tests instead: FFmpeg's own Opus decoder, an implementation independent
@@ -27,7 +25,7 @@ OPTIONS = [
     "--disable-everything", "--disable-autodetect", "--disable-programs",
     "--disable-doc", "--disable-network", "--disable-avdevice",
     "--disable-avfilter", "--disable-swresample", "--disable-swscale", "--disable-asm",
-    "--enable-decoder=eac3", "--enable-parser=ac3", "--enable-decoder=aac", "--enable-decoder=dca",
+    "--enable-decoder=eac3", "--enable-parser=ac3", "--enable-decoder=dca",
 ]
 # FFmpeg's Opus decoder resamples SILK output with libswresample.
 OPUS_REFERENCE_OPTIONS = [

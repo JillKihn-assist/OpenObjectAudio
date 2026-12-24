@@ -305,17 +305,16 @@ def components() -> list[Component]:
                                "-DGOOGLETEST_ARCHIVE={googletest}", "-DPFFFT_ARCHIVE={pffft}",
                                "-DEIGEN_ARCHIVE={eigen}"),
                   cmake="OOA_OAR_PREFIX"),
-        # libiamf compiled against the OAR prefix above, decoding AAC-LC with the AAC
-        # decoder of the FFmpeg prefix the SDK links.
+        # libiamf uses OAR here. The final SDK link supplies the native AAC-LC decoder.
         Component("iamf", ["libiamf", "opus", "flac"],
                   [release_paths, "third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json",
                    "third_party/iamf/observer.patch", "third_party/iamf/pending-frames.patch",
                    "third_party/iamf/flac-bounds.patch", "third_party/iamf/scalable-layers.patch",
-                   "third_party/iamf/aac-ffmpeg.patch", "third_party/iamf/receipt.cmake.in"],
+                   "third_party/iamf/aac-planar.patch", "third_party/iamf/receipt.cmake.in"],
                   cmake_recipe("third_party/iamf", "-DIAMF_ARCHIVE={libiamf}", "-DOPUS_ARCHIVE={opus}",
                                "-DFLAC_ARCHIVE={flac}", "-DOAR_PREFIX={oar_prefix}",
-                               "-DFFMPEG_PREFIX={ffmpeg-file-io_prefix}"),
-                  cmake="OOA_IAMF_PREFIX", depends=["oar", "ffmpeg-file-io"]),
+                               "-DOOA_NATIVE_AAC=ON"),
+                  cmake="OOA_IAMF_PREFIX", depends=["oar"]),
         Component("etsi-isf-tables", ["etsi-isf"],
                   ["tools/extract_etsi_isf_tables.py", "third_party/etsi/isf-pinned.json"],
                   [[py, "-B", "tools/extract_etsi_isf_tables.py", "{etsi-isf}", "{prefix}"]],
@@ -802,7 +801,8 @@ def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=F
 
 def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, every: list[Component],
                       with_ac4_asf: bool = False, with_ac4_ajoc: bool = False,
-                      native_eac3: bool = False, with_eac3_aht: bool = False, with_mpegh_fd: bool = False):
+                      native_eac3: bool = False, with_eac3_aht: bool = False, with_mpegh_fd: bool = False,
+                      with_iamf: bool = False):
     """The components whose prefixes a configuration passes to CMake (None: all), and
     those it builds, dependencies included."""
     passed = CONFIG_COMPONENTS[config]
@@ -814,7 +814,9 @@ def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, ever
         passed = (*passed, "etsi-eac3-aht-tables")
     if with_dts_core:
         passed = (*passed, "etsi-dts-tables")
-    if (with_mpegh_fd or with_dts_ace or with_ac4_asf or with_ac4_ajoc) and "kissfft" not in passed:
+    if with_iamf:
+        passed = (*passed, "oar", "iamf")
+    if (with_iamf or with_mpegh_fd or with_dts_ace or with_ac4_asf or with_ac4_ajoc) and "kissfft" not in passed:
         passed = (*passed, "kissfft")
     if with_dts_ace:
         passed = (*passed, "etsi-dts-ace-tables")
@@ -846,7 +848,7 @@ def selected_recipes(args):
                           args.with_ac4_ajoc, args.with_eac3_aht)
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
                                          args.with_ac4_asf, args.with_ac4_ajoc, args.native_eac3,
-                                         args.with_eac3_aht, args.with_mpegh_fd)
+                                         args.with_eac3_aht, args.with_mpegh_fd, args.with_iamf)
     if args.command == "prepare":
         selected = [component for component in selected if component.name != "opus-reference"]
     needed = {material for component in selected for material in component.materials}
@@ -955,6 +957,10 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     if args.native_eac3 and args.config == "core":
         features.extend(("decode", "joc", "scene_render", "oamd_render", "oamd_prepare", "isf",
                          "truehd_render", "truehd_isf"))
+    if args.with_iamf and "iamf_decode" not in features:
+        features.extend(("iamf_decode", "oar_render"))
+        if "scene_render" in features:
+            features.extend(("scene_binaural", "oamd_binaural", "truehd_binaural"))
     if args.with_mpegh_fd and "mpegh_fd" not in features:
         features.extend(MPEGH_FD_FEATURES)
     if args.with_ac4_asf or args.with_ac4_ajoc:
@@ -1064,18 +1070,20 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
         if "OpenObjectAudioIamf" in package_dirs:
             consume("tests/installed_iamf", scratch[3], "OpenObjectAudioIamf")
         iamf_writer = built_program(build_dir, "ooa_iamf_c_api_fixture", build_type)
-        if iamf_writer:
+        if "iamf_decode" in features and iamf_writer:
             iamf_c_scratch.mkdir()
             full, seek, masked = (iamf_c_scratch / f"{kind}.iamf" for kind in ("full", "seek", "masked"))
             run([str(iamf_writer), str(full), str(seek), str(masked)], log, env=env)
-            host_files = []
-            host_writer = built_program(build_dir, "ooa_iamf_host_c_api_fixture", build_type)
-            if host_writer:
-                run([str(host_writer), str(iamf_c_scratch / "host")], log, env=env)
-                host_files = [f"-DOOA_IAMF_HOST_FIXTURE_DIR={iamf_c_scratch / 'host'}"]
+            fixture_dirs = []
+            for kind, target in (("host", "ooa_iamf_host_c_api_fixture"), ("aac", "ooa_iamf_native_aac_fixture")):
+                writer = built_program(build_dir, target, build_type)
+                if writer:
+                    directory = iamf_c_scratch / kind
+                    run([str(writer), str(directory)], log, env=env)
+                    fixture_dirs.append(f"-DOOA_IAMF_{kind.upper()}_FIXTURE_DIR={directory}")
             consume("tests/installed_iamf_c", iamf_c_scratch / "build", "OpenObjectAudio",
                     f"-DOOA_IAMF_FIXTURE={full}", f"-DOOA_IAMF_SEEK_FIXTURE={seek}", f"-DOOA_IAMF_MASKED_FIXTURE={masked}",
-                    *host_files)
+                    *fixture_dirs)
         previous = install_root / f".{name}.previous-{token}"
         if final.exists():
             final.rename(previous)
@@ -1201,6 +1209,9 @@ def main(argv: list[str] | None = None) -> int:
                           "read: core plus E-AC-3/JOC, DTS channel decoding, MPEG-H FD and ADM reading; "
                           "adm-read: core plus ADM reading; full: every backend")
     for command in (listing, sdk, prep):
+        command.add_argument("--with-iamf", action="store_true",
+                             help="enable IAMF decoding and OAR rendering with native AAC-LC and KISS FFT "
+                                  "(included in full)")
         command.add_argument("--with-mpegh-fd", action="store_true",
                              help="enable native MPEG-H FD using KISS FFT (included in read, full "
                                   "and core --native-eac3)")
@@ -1261,7 +1272,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if not args.materials and (args.config != "core" or args.native_eac3 or args.with_dts_core or args.with_dts_ace
-                               or args.with_mpegh_fd or args.with_ac4_asf or args.with_ac4_ajoc):
+                               or args.with_iamf or args.with_mpegh_fd or args.with_ac4_asf or args.with_ac4_ajoc):
         parser.error(f"--config {args.config} needs --materials")
     if args.command == "prepare":
         if contains(ROOT, args.cache.resolve()):

@@ -28,6 +28,7 @@ Core 的 `ooa` 可从 MP4、MOV 和 Matroska 中列出音轨、提取压缩流�
 
 | Core 选项 | 增加的能力 |
 | --- | --- |
+| [`--with-iamf`](docs/SDK_BUILD.md#iamf-与-oar) | IAMF、OAR 和原生 AAC-LC，另含 LPCM、Opus 和 FLAC |
 | `--with-mpegh-fd` | 基于 KISS FFT 的 MPEG-H 频域解码 |
 | `--native-eac3` | AC-3 / E-AC-3、JOC 场景和扬声器渲染，含 MPEG-H FD |
 | `--with-dts-core` 或 `--with-dts-vq` | [DTS 原生自动选型](docs/formats/dts.md#原生声道自动选择)，覆盖范围取决于构建时的解码表 |

@@ -7,17 +7,10 @@
 // frame trims (samples_to_trim_at_start), and pads the last frame, which the
 // last audio frame trims at its end.
 //
-// IamfReader decodes AAC-LC with the AAC decoder of the FFmpeg the library
-// links (third_party/iamf/aac-ffmpeg.patch). The references:
-// - the same packets of every substream decoded by the reference prefix's AAC
-//   decoder, a separate build of the same decoder: every plane equals it,
-//   trimmed samples included, so the adapter neither delays, drops nor
-//   reorders samples;
-// - the source itself, independently of any AAC decoder: each channel is its
-//   own linear chirp, which matches itself at no shift but its own, and after
-//   the trims the output matches it best at a shift of zero within 1200
-//   samples either way, at 10 dB or more (the rest is coding noise), so the
-//   priming trim lines the output up with the source.
+// Compare native AAC-LC with an independent decode of the same packets
+// by the reference FFmpeg. Include trimmed samples in the per-plane bound.
+// Each source channel has a distinct linear chirp. After trimming, check
+// for a best shift of zero within +/-1200 samples and at least 10 dB SNR.
 // Also: mono, stereo and 5.1 elements (each channel on its own plane in
 // liboar's order), 44.1 kHz, decoding from a later unit after one unit of
 // pre-roll (audio_roll_distance -1) against decoding from the start, a

@@ -89,15 +89,15 @@ jobs:
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
-      - name: Build native AC-3, E-AC-3, MPEG-H FD and DTS without FFmpeg
+      - name: Build native AC-3, E-AC-3, MPEG-H FD, DTS and IAMF without FFmpeg
         if: matrix.config == 'full' && matrix.variant == 'release' && matrix.slug == 'make'
         run: |
           if ! command -v pdftotext >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y poppler-utils
           fi
-          bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config core --with-eac3-aht --with-dts-core
-          python3 tools/build_sdk.py build --config core --with-eac3-aht --with-dts-core \
+          bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config core --with-eac3-aht --with-dts-core --with-iamf
+          python3 tools/build_sdk.py build --config core --with-eac3-aht --with-dts-core --with-iamf \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/native-build" --install "$RUNNER_TEMP/native-install" --jobs 4
           cmake --install "$RUNNER_TEMP/native-build/core-release" --component stream-tools \

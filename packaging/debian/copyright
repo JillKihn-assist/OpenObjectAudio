@@ -12,8 +12,8 @@ following directories contain their licences and notices.
   /usr/share/doc/libooa-io0/ffmpeg/
 
 The FFmpeg 9.0.2 build uses LGPL-2.1-or-later.
-MPEG-H spectral data derives from Ittiam Systems libxaac, Apache-2.0.
-See /usr/share/doc/libooa0/licenses/mpegh-aac/ for attribution.
+MPEG-H and AAC-LC spectral data derive from Ittiam Systems libxaac, Apache-2.0.
+See /usr/share/doc/libooa0/licenses/{mpegh-aac,aac-lc}/ for attribution.
 The file interface and command-line program also link libavformat.
 The command-line program's additional receipts and notices are in
 /usr/share/OpenObjectAudio/cli-licenses/ and /usr/share/OOAStreams/.
