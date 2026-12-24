@@ -340,11 +340,13 @@ private:
         // Project once per AU. The prediction grid has order N even when
         // the fixed ambient group uses a smaller projection.
         const auto basis = projection(order_);
-        const auto scale = 1u << (prediction_bits_ - 1);
+        // PredGains is a b-bit two's complement integer q, so every code is
+        // valid and the gains (q + 1/2) / 2^(b-1) are symmetric about zero.
+        const auto scale = 1 << (prediction_bits_ - 1);
         for (unsigned i = 0; i < count; ++i) {
-            const auto code = read(bits, prediction_bits_);
-            if (code >= scale) throw "unsupported MPEG-H HOA prediction gain sign"sv;
-            const auto gain = (code + .5) / scale;
+            const auto code = static_cast<int>(read(bits, prediction_bits_));
+            const auto q = code >= scale ? code - 2 * scale : code;
+            const auto gain = (q + .5) / scale;
             const auto [id, channel] = terms[i];
             for (unsigned k = 0; k < channels_; ++k) columns[channel][k] += gain * basis[k][id];
         }

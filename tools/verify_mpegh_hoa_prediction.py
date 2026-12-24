@@ -3,7 +3,7 @@
 """Locate where MPEG-H HOA spatial-prediction history differs between OOA,
 the fixed libmpegh spatial layer and an independent formula.
 
-Nine authored sequences exercise the prediction endpoints. In the detailed
+Twelve authored sequences exercise the prediction endpoints. In the detailed
 comparison (switched in tests/fixtures/mpegh_spatial_prediction.py), AU 0
 holds direction 1 with a prediction, AU 1 holds only a scalar vector and
 therefore no HOAPredictionInfo, and AU 2 returns to direction 900 with
@@ -19,6 +19,12 @@ The three sequences in HOLES carry zero source entries before nonzero ones.
 The pinned reference cannot parse them (see HOLES), so the script only
 requires that OOA matches the formula there and that the pinned reference
 differs.
+
+The three sequences in SIGNED carry PredGains codes whose top bit is set.
+OOA reads a code as a b-bit two's complement integer q and the pinned
+reference as an unsigned one. The script requires that OOA matches the
+formula with the signed gains and that the pinned reference matches the same
+formula with the unsigned gains, in ACN/N3D and after CICP 19 rendering.
 
 The script needs a libmpegh f7ff0ac checkout, which stays outside the
 repository together with its tables. The direction table is the caller's
@@ -37,7 +43,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 from fixtures.mpegh_fd import N  # noqa: E402
 from fixtures.mpegh_spatial_prediction import (  # noqa: E402
-    handoff, maximum, multiple, predicted, regrouped, reused, switched)
+    cancelled, extremes, handoff, maximum, multiple, predicted, regrouped, reused, summed, switched,
+    unsigned_gain)
 from mpegh_directions import read_nodes  # noqa: E402
 from mpegh_spatial_prediction import resumed  # noqa: E402
 
@@ -50,6 +57,9 @@ FLOOR = 1e-6
 # gain words only for nonzero entries among the first G entries and stops each
 # target's sum at its first zero, so these cases are expected to differ.
 HOLES = ('regrouped', 'reused_ambient', 'reused_empty')
+# PredGains codes with the top bit set. Each fixture also builds the formula
+# with the unsigned reading of the same codes.
+SIGNED = {'extremes': extremes, 'cancelled': cancelled, 'summed': summed}
 
 
 def build_driver(checkout, build):
@@ -192,7 +202,7 @@ def main():
                           ('interrupted', lambda n: handoff(n, interrupted=True)),
                           ('maximum', maximum), ('switched', switched), ('resumed', resumed),
                           ('regrouped', regrouped), ('reused_ambient', lambda n: reused(n, 'ambient')),
-                          ('reused_empty', lambda n: reused(n, 'empty'))]:
+                          ('reused_empty', lambda n: reused(n, 'empty')), *SIGNED.items()]:
         field, units, expected = fixture(nodes)
         dry = [field.dry(slot, [(0, ())] * len(units)) for slot in range(field.transports)]
         decoded = ooa_decode(library, field, units)
@@ -202,6 +212,15 @@ def main():
                                  'ooa-formula': float(np.abs(decoded - expected).max()),
                                  'ooa-original': float(np.abs(decoded - original).max()),
                                  'ooa-reset': float(np.abs(decoded - reset).max())}
+        if name in SIGNED:
+            unsigned = np.array(fixture(nodes, gain=unsigned_gain)[2])
+            fields = {'ooa': decoded, 'formula': np.array(expected), 'formula_unsigned': unsigned,
+                      'libmpegh_original': original}
+            speaker = {k: render(driver, field, v) for k, v in fields.items()}
+            pairs = (('ooa', 'formula'), ('libmpegh_original', 'formula_unsigned'), ('ooa', 'libmpegh_original'))
+            report['cases'][name]['signed'] = {
+                domain: {f'{x}-{y}': compare(values[x], values[y], label) for x, y in pairs}
+                for domain, values, label in (('acn_n3d', fields, 'acn'), ('speaker_pcm', speaker, 'speaker'))}
         if fixture is switched:
             fields = {'ooa': decoded, 'formula': np.array(expected),
                       'libmpegh_original': original, 'libmpegh_reset': reset}
@@ -220,6 +239,14 @@ def main():
     for name, case in report['cases'].items():
         if case['ooa-formula'] > FLOOR:
             raise SystemExit(f'{name}: disagreement with formula')
+        if name in SIGNED:
+            for domain, pairs in case['signed'].items():
+                for pair in ('ooa-formula', 'libmpegh_original-formula_unsigned'):
+                    if pairs[pair]['max'] > FLOOR:
+                        raise SystemExit(f'{name} {domain} {pair}: error above {FLOOR}')
+                if pairs['ooa-libmpegh_original']['max'] <= FLOOR:
+                    raise SystemExit(f'{name} {domain}: the pinned reference unexpectedly reads signed gains')
+            continue
         if name in HOLES:
             if min(case['ooa-original'], case['ooa-reset']) <= FLOOR:
                 raise SystemExit(f'{name}: the pinned reference unexpectedly decodes source holes')
