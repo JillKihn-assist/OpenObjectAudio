@@ -32,12 +32,13 @@ jobs:
           persist-credentials: false
 
       # The external FFmpeg measures synthetic DTS responses before compilation.
-      # Keep MSVC ahead of the MSYS2 tools in the subsequent build steps.
+      # Prefer Poppler over the image’s Xpdf. Keep MSYS2 Unix tools after MSVC.
       - name: Native codec table tools and pinned materials
         run: |
           /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed \
             mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-poppler
-          export PATH="$PATH:/c/msys64/ucrt64/bin"
+          export PATH="/c/msys64/ucrt64/bin:$PATH"
+          pdftotext -v
           PYTHON=python bash packaging/fetch_materials.sh "$(cygpath -u "$RUNNER_TEMP")/materials"
 
       # A new runner image needs a new primary key for rebuilt prefixes.
@@ -76,7 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           cl 2>&1 | head -n 1
-          export PATH="$PATH:/c/msys64/usr/bin:/c/msys64/ucrt64/bin"
+          export PATH="/c/msys64/ucrt64/bin:$PATH:/c/msys64/usr/bin"
           python tools/build_sdk.py build --config full --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
@@ -188,7 +189,7 @@ jobs:
       - name: Rerun reuses every dependency
         run: |
           set -euo pipefail
-          export PATH="$PATH:/c/msys64/usr/bin:/c/msys64/ucrt64/bin"
+          export PATH="/c/msys64/ucrt64/bin:$PATH:/c/msys64/usr/bin"
           python tools/build_sdk.py build --config full --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
