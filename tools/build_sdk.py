@@ -1026,7 +1026,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
             test_env[variable] = libdir + os.pathsep + inherited if inherited else libdir
         listing = test_listing(tree, build_type, test_env)
         report.setdefault("consumer_tests", {})[source] = listing
-        run_ctest(tree, build_type, log, test_env, listing, record_results=args.test_results)
+        run_ctest(tree, build_type, log, test_env, listing, record_results=args.test_results, jobs=args.jobs)
         consumers.append(source)
 
     try:
