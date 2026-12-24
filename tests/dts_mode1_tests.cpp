@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/hd_objects.hpp"
 #include "../src/dts/hd_fold.hpp"
+#include "../src/dts/spatial_codes.hpp"
 #include "fixtures/dts_mode1.hpp"
 #include <ooa/dts_access_unit.hpp>
 
@@ -135,6 +136,21 @@ void position_geometry() {
     }
     // Distinguish equal weight per containing triple from a single cap triangulation.
     CHECK(std::abs(dts::position_fold(0, 90, false)[0] - 0.27407208582) < 1e-10);
+    // The rear chord intersection is inside three triangles and on the
+    // boundary of ten others. Weight = 3 + 10/2 = 8. The -30 degree vertex
+    // gets 1/6 from one interior triangle, the -90 vertex 5 * (1/3) / 2.
+    const auto rear = dts::position_fold(-180, 60, true);
+    CHECK(std::abs(rear[1] - std::sqrt(1. / 48)) < 1e-12);
+    CHECK(std::abs(rear[6] - std::sqrt(5. / 48)) < 1e-12);
+    // Every coded azimuth at the zenith and nadir names the same direction.
+    for (bool whole : {false, true})
+        for (unsigned e : {0u, 120u}) {
+            const auto pole = dts::position_fold(dts::azimuth_degrees(0), dts::elevation_degrees(e), whole);
+            for (unsigned a = 1; a < 240; ++a) {
+                const auto g = dts::position_fold(dts::azimuth_degrees(a), dts::elevation_degrees(e), whole);
+                for (unsigned c = 0; c < g.size(); ++c) CHECK(std::abs(g[c] - pole[c]) < 1e-12);
+            }
+        }
     CHECK(std::abs(dts::position_fold(-90, 63, false)[1] - 0.41378668) < 1e-7);
 }
 
@@ -314,6 +330,76 @@ void position_history() {
     CHECK(reader.decode(second).pcm == fresh.pcm);
 }
 
+// Two positional points move over consecutive AUs: one through the zenith
+// from front to back, one across the rear seam at 60 degrees elevation,
+// where it switches from the spread to the direct option at a fixed
+// position. Each column of the master comes back within the rounding of
+// the forward mix, with every gain ramping from the previous AU's target.
+void position_trajectory() {
+    struct Point { double azimuth, elevation; unsigned options; };
+    constexpr Point path[][2]{
+        {{0, 85.5, 32}, {175.5, 60, 32}}, {{0, 87, 32}, {177, 60, 32}},
+        {{0, 88.5, 32}, {178.5, 60, 32}}, {{0, 90, 32}, {-180, 60, 32}},
+        {{-180, 88.5, 32}, {-180, 60, 36}}, {{-180, 87, 32}, {-178.5, 60, 36}},
+        {{-180, 85.5, 32}, {-177, 60, 36}}};
+    constexpr unsigned coded[]{1, 2, 0, 3, 4, 5, 6, 7};  // Output order to coded channel.
+    constexpr unsigned column[]{1, 2, 0, 3, 6, 7, 4, 5}; // Output order to reference column.
+    constexpr int top[]{2, 3, -1, -1, -1, -1, 4, 5};
+    DtsDecoder reader(DtsPresentation::hd_objects_v1);
+    std::array<std::array<double, 8>, 2> previous{};
+    for (unsigned frame = 0; frame < std::size(path); ++frame) {
+        Bits b;
+        b.put(8, 241); b.put(8, 64); b.put(12, 13); b.put(4, 1);
+        b.put(4, 3); b.put(5, 0); b.put(3, 2); b.put(12, 0x84b); b.put(8, 0);
+        for (unsigned i = 0; i < 2; ++i) { b.put(3, 7); b.put(3, i); b.put(2, 0); b.put(10, 0); }
+        std::array<std::array<double, 8>, 2> target{};
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& p = path[frame][i];
+            b.put(4, 1); b.put(7, p.options); b.put(2, 3);
+            mode1::coordinates(b, static_cast<unsigned>((p.azimuth + 180) / 1.5),
+                               static_cast<unsigned>((p.elevation + 90) / 1.5));
+            target[i] = dts::position_fold(p.azimuth, p.elevation, p.options == 36);
+        }
+        if (!frame) previous = target;
+        b.put(1, 0);
+        b.put((8 - b.count % 8) % 8, 0);
+        mode1::overhead(b, 55);
+        const auto wave = [&](unsigned n, unsigned t) { return 16 * mode1::sample(n, t, frame); };
+        const auto fold = [&](unsigned out, unsigned t) {
+            double value = 0;
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto begin = previous[i][column[out]];
+                value += wave(i, t) * (begin + (target[i][column[out]] - begin) * t / 512);
+            }
+            return value;
+        };
+        const auto height = [&](unsigned out, unsigned t) {
+            return top[out] < 0 ? 0 : std::floor(wave(top[out], t) * (23170. / 32768) + .5);
+        };
+        const auto mix = [&](unsigned c, unsigned t) {
+            const auto out = static_cast<unsigned>(std::find(std::begin(coded), std::end(coded), c) - coded);
+            return sample(c, t) + static_cast<int>(std::lround(fold(out, t)) + height(out, t));
+        };
+        const auto out = reader.decode(mode1::packet(mode1::waveforms(b.data, 2, frame), false, mix));
+        CHECK(out && out.frames == 512 && out.channels == 12 && out.pcm.size() == 512 * 12);
+        CHECK(out.hd_fold == DtsHdFold::position && out.objects.size() == 2);
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& point = out.objects[i];
+            CHECK(point.azimuth_degrees == path[frame][i].azimuth);
+            CHECK(point.elevation_degrees == path[frame][i].elevation);
+            CHECK(point.index == i && point.pcm.size() == out.frames);
+            for (unsigned t = 0; t < out.frames; ++t) CHECK(point.pcm[t] * 0x1p23 == wave(i, t));
+        }
+        for (unsigned t = 0; t < 512; ++t)
+            for (unsigned c = 0; c < 8; ++c) {
+                const auto exact = fold(c, t);
+                const auto expected = sample(coded[c], t) + (std::lround(exact) - exact);
+                CHECK(std::abs(out.pcm[t * 12 + c] * 0x1p23 - expected) < 1e-3);
+            }
+        previous = target;
+    }
+}
+
 void preroll() {
     const auto first = mode1::packet(mode1::tail(2, 0), true);
     const auto next = mode1::packet(mode1::tail(2, 1), true);
@@ -364,6 +450,7 @@ int main() {
     small_bed();
     reference_assignment();
     position_history();
+    position_trajectory();
     preroll();
 #endif
 }
