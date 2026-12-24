@@ -33,13 +33,15 @@ set(OOA_OPUS_REFERENCE_PREFIX "" CACHE PATH
 
 set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/adm")
 set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/bw64")
-set(OOA_ZLIB_PREFIX "" CACHE PATH "Private zlib prefix built by third_party/zlib for compressed BW64 XML")
+set(OOA_ZLIB_PREFIX "" CACHE PATH "Private zlib prefix built by third_party/zlib for compressed BW64 XML and SOFA")
+set(OOA_MYSOFA_PREFIX "" CACHE PATH "Private libmysofa prefix built by third_party/mysofa, for SOFA HRTF files")
+set(OOA_TEST_SOFA "" CACHE FILEPATH "SADIE II D2 48 kHz SOFA file for the external HRTF acceptance tests")
 
 include(third_party/OOAReleasePaths.cmake)
 ooa_release_paths(${OOA_EAC3_AHT_TABLES_DIR} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
     ${OOA_DTS_CORE_TABLES_DIR} ${OOA_DTS_ACE_TABLES_DIR} ${OOA_AC4_ASF_TABLES_DIR} ${OOA_AC4_AJOC_TABLES_DIR}
     ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
-    ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX} ${OOA_ZLIB_PREFIX})
+    ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX} ${OOA_ZLIB_PREFIX} ${OOA_MYSOFA_PREFIX})
 if(APPLE)
     # Mach-O debug maps record the linker's absolute object and archive paths.
     add_link_options("$<$<CONFIG:Release>:LINKER:-S>")
@@ -534,6 +536,12 @@ if(OOA_IAMF_PREFIX)
     endif()
     include(cmake/OOAIamf.cmake)
     include(cmake/OOAIamfSdk.cmake)
+endif()
+if(OOA_MYSOFA_PREFIX AND NOT TARGET ooa_sofa_hrtf)
+    message(FATAL_ERROR "OOA_MYSOFA_PREFIX requires OOA_IAMF_PREFIX, OOA_OAR_PREFIX and OOA_LIBEAR_PREFIX")
+endif()
+if(BUILD_TESTING AND OOA_TEST_SOFA AND NOT OOA_MYSOFA_PREFIX)
+    message(FATAL_ERROR "OOA_TEST_SOFA requires OOA_MYSOFA_PREFIX")
 endif()
 if(TARGET ooa_scene_binaural AND TARGET ooa_truehd_render)
     target_link_libraries(ooa_truehd_render_command PRIVATE ooa_scene_binaural)

@@ -208,14 +208,45 @@ endif()
 # Headphone rendering of scene frames: the libear scene renderer feeds
 # liboar's binaural renderer through its virtual loudspeakers.
 if(TARGET ooa_renderer)
-    add_library(ooa_scene_binaural STATIC src/renderers/scene_binaural.cpp)
-    target_link_libraries(ooa_scene_binaural PUBLIC ooa_renderer ooa_oar_renderer PRIVATE ooa_iamf_dependencies)
+    # External head-related responses render through the library's own
+    # spherical-harmonic engine instead of liboar (docs/rendering.md).
+    add_library(ooa_scene_binaural STATIC src/renderers/scene_binaural.cpp src/renderers/sh_binaural.cpp
+        src/renderers/external_hrtf.cpp)
+    target_link_libraries(ooa_scene_binaural PUBLIC ooa_renderer ooa_oar_renderer PRIVATE ooa_iamf_dependencies ooa_libear)
     set_target_properties(ooa_scene_binaural PROPERTIES CXX_EXTENSIONS OFF)
+    # SOFA files through libmysofa's reader (third_party/mysofa). Without the
+    # prefix load_sofa_hrtf() returns HrtfError::unavailable.
+    add_library(ooa_sofa_hrtf STATIC src/renderers/sofa_hrtf.cpp)
+    target_link_libraries(ooa_sofa_hrtf PUBLIC ooa_scene_binaural)
+    set_target_properties(ooa_sofa_hrtf PROPERTIES CXX_EXTENSIONS OFF)
+    if(OOA_MYSOFA_PREFIX)
+        if(NOT OOA_ZLIB_PREFIX)
+            message(FATAL_ERROR "OOA_MYSOFA_PREFIX requires the zlib prefix it was built against (OOA_ZLIB_PREFIX)")
+        endif()
+        include("${PROJECT_SOURCE_DIR}/third_party/zlib/import.cmake")
+        include("${PROJECT_SOURCE_DIR}/third_party/mysofa/import.cmake")
+        # Boost.Hash2 is supplied by the pinned libear prefix.
+        target_include_directories(ooa_sofa_hrtf BEFORE PRIVATE "${OOA_LIBEAR_PREFIX}/include")
+        target_link_libraries(ooa_sofa_hrtf PRIVATE ooa_mysofa)
+        target_compile_definitions(ooa_sofa_hrtf PRIVATE OOA_HAVE_MYSOFA)
+    endif()
     if(BUILD_TESTING)
         add_executable(ooa_scene_binaural_tests tests/scene_binaural_tests.cpp)
         target_link_libraries(ooa_scene_binaural_tests PRIVATE ooa_scene_binaural)
         set_target_properties(ooa_scene_binaural_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.scene_binaural COMMAND ooa_scene_binaural_tests)
+        # The engine against liboar with liboar's own data, the fit, and with
+        # OOA_TEST_SOFA the SADIE II acceptance (straight ahead, side, head
+        # turns, snapshots).
+        add_executable(ooa_external_hrtf_tests tests/external_hrtf_tests.cpp)
+        target_link_libraries(ooa_external_hrtf_tests PRIVATE ooa_sofa_hrtf ooa_iamf_dependencies)
+        set_target_properties(ooa_external_hrtf_tests PROPERTIES CXX_EXTENSIONS OFF)
+        if(OOA_MYSOFA_PREFIX)
+            # The test also reads the measured responses for comparison.
+            target_link_libraries(ooa_external_hrtf_tests PRIVATE ooa_mysofa)
+            target_compile_definitions(ooa_external_hrtf_tests PRIVATE OOA_HAVE_MYSOFA)
+        endif()
+        add_test(NAME ooa.external_hrtf COMMAND ooa_external_hrtf_tests ${OOA_TEST_SOFA})
     endif()
 endif()
 

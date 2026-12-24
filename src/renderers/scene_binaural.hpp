@@ -3,6 +3,7 @@
 // its 9.1.6 virtual loudspeakers. See docs/rendering.md.
 #pragma once
 
+#include "external_hrtf.hpp"
 #include "head_trajectory.hpp"
 #include "ooa/binaural_filters.hpp"
 #include "ooa/renderer.hpp"
@@ -24,8 +25,8 @@ struct SceneBinauralConfig {
     std::uint64_t epoch{};
     // Scene renderer options (screen, decorrelation of ADM diffuse).
     EarRendererOptions options{};
-    // The name of a filter set (binaural_filter_sets()); any other returns
-    // unknown_binaural_filters.
+    // The name of a filter set: one of liboar's (binaural_filter_sets()) or
+    // of external_filters; any other returns unknown_binaural_filters.
     std::string filters{default_binaural_filter_set};
     // The upstream renderer supplies a speaker bed via process_bed().
     // This bypasses the scene renderer and its screen and diffuse options.
@@ -35,6 +36,12 @@ struct SceneBinauralConfig {
     bool retain_bed_history{};
     // Include bed history, effective block rotations and pending head poses.
     bool retain_head_poses{};
+    // Further sets the renderer and its clones can select, rendered by the
+    // library's own spherical-harmonic engine (sh_binaural.hpp) through the
+    // same virtual loudspeakers. Names must be unique and differ from
+    // liboar's. Name conflicts, null entries and invalid banks return
+    // unknown_binaural_filters.
+    std::vector<std::shared_ptr<const ExternalBinauralFilters>> external_filters;
 };
 
 class SceneBinauralRenderer;
@@ -84,7 +91,8 @@ public:
     // output or an exception, frames return backend_failure until reset().
     [[nodiscard]] RenderResult process(const SceneFrame& frame) { return process_with_levels(frame, nullptr); }
     [[nodiscard]] RenderResult process_with_levels(const SceneFrame&, detail::MixLevels*);
-    // Takes the filter set for the frames that follow: their sound passes it
+    // Takes the filter set (liboar's or an external one of the configuration)
+    // for the frames that follow: their sound passes it
     // from the first sample on, while the sound before rings out through the
     // sets it entered. The set stays in effect across reset(). An unknown
     // name returns unknown_binaural_filters and leaves the selection intact.

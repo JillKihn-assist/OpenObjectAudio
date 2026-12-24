@@ -1,0 +1,29 @@
+{
+  "project": "libmysofa",
+  "repository": "https://github.com/hoene/libmysofa",
+  "version": "1.3.5",
+  "commit": "6cc5b15a73e9bd97810d03767082edda7f315881",
+  "archive_url": "https://codeload.github.com/hoene/libmysofa/tar.gz/refs/tags/v1.3.5",
+  "archive_sha256": "f29508c335c83d8703f943ffc9ca783ac39aca84e851357f13a55af0f8143137",
+  "archive_root": "libmysofa-1.3.5",
+  "build_variant": "reader-only-v1",
+  "sources": [
+    "src/hrtf/reader.c",
+    "src/hrtf/check.c",
+    "src/hrtf/spherical.c",
+    "src/hrtf/tools.c",
+    "src/hdf/superblock.c",
+    "src/hdf/dataobject.c",
+    "src/hdf/btree.c",
+    "src/hdf/fractalhead.c",
+    "src/hdf/gunzip.c",
+    "src/hdf/gcol.c"
+  ],
+  "license": "BSD-3-Clause",
+  "license_files": ["LICENSE"],
+  "dependencies": {
+    "zlib": {
+      "pin": "third_party/zlib/pinned.json"
+    }
+  }
+}

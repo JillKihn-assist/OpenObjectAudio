@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+include_guard(DIRECTORY) # Shared by the BW64 and SOFA readers.
 set(ooa_zlib_pin_file "${CMAKE_CURRENT_LIST_DIR}/pinned.json")
 set(ooa_zlib_receipt "${OOA_ZLIB_PREFIX}/ooa-zlib.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ooa_zlib_pin_file}" "${ooa_zlib_receipt}")
