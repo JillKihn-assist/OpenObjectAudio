@@ -30,17 +30,23 @@ def header(meaning, extension, evolution=True):
 
 
 def evolution(payload, offset=7, *, repeat=1, size=None, primary=True, padding=b'', duration=None,
-              frame_aligned=None):
+              frame_aligned=None, group=None, codec_data=None, duplicate_flags=0):
     config = '0' if offset is None else f'1{offset:011b}0'
-    config += '0' if duration is None else f'1{duration:011b}0'
-    config += '00'  # No group ID or codec data.
+    if duration is None:
+        config += '0'
+    elif duration < 2048:
+        config += f'1{duration:011b}0'
+    else:  # variable_bits(11) with one continuation group.
+        config += f'1{(duration >> 11) - 1:011b}1{duration & 2047:011b}0'
+    config += '0' if group is None else f'1{group:02b}0'
+    config += '0' if codec_data is None else f'1{codec_data:08b}'
     if frame_aligned is None:
         config += '1'  # discard_unknown
     else:
         if offset is not None:
             raise ValueError('frame_aligned requires an omitted offset')
         # With alignment, two duplicate flags, priority and processing permissions follow.
-        config += '01' + '0' * 9 if frame_aligned else '00'
+        config += f'01{duplicate_flags:02b}' + '0' * 7 if frame_aligned else '00'
     element = '01011' + config + f'{len(payload):08b}0' + bits(payload)
     body = '00000' + element * repeat + '00000' + ('0100' + '0' * 8 if primary else '0000')
     encoded = pack(body)[:(len(body) + 7) // 8]
@@ -413,6 +419,41 @@ class FourthTests(unittest.TestCase):
         _, record, _ = self.inspect(untimed)
         self.assertIsNone(record['sample_offset'])
         self.assertEqual(record['protection_codes'], [0, 0])
+
+    def test_outer_configuration(self):
+        # One update at 16 + 32 with a 64-sample ramp. The outer duration,
+        # group and transcoding flags are reported as coded and leave the
+        # update interval unchanged, including a period shorter than the ramp.
+        payload = bytes.fromhex(object_payload([(1, '1110001', [1])]))
+        tail = minor(1, (1, 2, 3)) + minor(2, (1, 2, 3))
+        cases = [({}, (None, None, None)),
+                 ({'duration': 40}, (40, 47, None)),
+                 ({'duration': 2048 + 5, 'group': 2}, (2053, 2060, 2))]
+        for kwargs, (duration, end, group) in cases:
+            with self.subTest(**kwargs):
+                data = fourth(THREE, 0, extra=evolution(payload, **kwargs)) + tail
+                _, record, update, _ = self.inspect(data)
+                self.assertEqual((record['duration'], record['coverage_end_sample'], record['group_id']),
+                                 (duration, end, group))
+                self.assertIs(record['discard_unknown'], True)
+                for field in ('codec_data', 'frame_aligned', 'create_duplicate', 'remove_duplicate',
+                              'priority', 'proc_allowed'):
+                    self.assertIsNone(record[field], field)
+                self.assertEqual((update['begin_sample'], update['end_sample']), (55, 119))
+        # Only a true frame_aligned bit introduces the two duplicate flags.
+        for aligned, flags, create, remove in [(False, 0, None, None), (True, 2, True, False),
+                                               (True, 1, False, True)]:
+            with self.subTest(aligned=aligned, flags=flags):
+                extra = evolution(payload, offset=None, duration=40, frame_aligned=aligned,
+                                  codec_data=0xa5, duplicate_flags=flags)
+                _, record, _ = self.inspect(fourth(THREE, 0, extra=extra) + tail)
+                self.assertIsNone(record['coverage_end_sample'])
+                self.assertEqual(record['codec_data'], 0xa5)
+                self.assertIs(record['discard_unknown'], False)
+                self.assertIs(record['frame_aligned'], aligned)
+                self.assertIs(record['create_duplicate'], create)
+                self.assertIs(record['remove_duplicate'], remove)
+                self.assertEqual((record['priority'], record['proc_allowed']), (0, 0) if aligned else (None, None))
 
     def test_evolution_padding(self):
         payload = bytes.fromhex('1780')
