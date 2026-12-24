@@ -82,6 +82,11 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def text_sha256(path: Path) -> str:
+    """Hash with LF line ends, so a CRLF checkout on Windows gives the same value."""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def capability_names(header: Path) -> list[str]:
     """The OOA_CAP_* enumerators of one ooa.h, in value order."""
     text = re.sub(r"/\*.*?\*/", "", header.read_text(encoding="utf-8"), flags=re.S)
@@ -148,7 +153,7 @@ class Sdk:
         self.caps = capability_names(self.header)
 
     def describe(self) -> dict:
-        return {"prefix": str(self.prefix), "abi_minor": self.minor, "header_sha256": sha256(self.header),
+        return {"prefix": str(self.prefix), "abi_minor": self.minor, "header_sha256": text_sha256(self.header),
                 "library": str(self.library), "library_sha256": sha256(self.library),
                 "loader_name": loader_name(self.library), "capabilities": len(self.caps),
                 "python": str(self.python) if self.python else None}
