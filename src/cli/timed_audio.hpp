@@ -11,8 +11,11 @@
 #include <utility>
 #include <vector>
 
+namespace ooa::container {
+struct AudioTrack;
+}
+
 namespace cli {
-struct PacketCodec;
 
 // Payload boundaries of the movie metadata, even when mdat comes first.
 std::pair<std::int64_t, std::int64_t> movie_metadata_range(std::ifstream& file, std::int64_t bytes);
@@ -24,25 +27,20 @@ struct AudioSlice {
     std::uint64_t silence_before{};
 };
 
-// TS 102 114 E.2. The first coded asset describes the sample entry
-// even when the selected programme has a different output clock.
-struct DtsSampleEntry {
-    unsigned rate, construction, groups;
-    bool multiple;
-};
-
-// Complete coded AUs in Matroska or MP4. Demux the original media timeline
-// (PacketCodec::ignore_editlist) so cuts are applied after decoding.
+// Complete coded packets in Matroska or MP4. Edits apply to the decoded
+// samples on the selected presentation's PCM clock.
 class TimedAudioInput {
   public:
     static bool recognizes(std::istream& input);
     struct AuClock {
         unsigned rate, frames;
-        std::optional<DtsSampleEntry> dts{};
     };
-    using ResolveClock = std::function<AuClock(std::span<const std::uint8_t>, int container_rate)>;
+    using ResolveClock = std::function<AuClock(std::span<const std::uint8_t>, const ooa::container::AudioTrack&,
+                                               bool movie)>;
+    using CountPacket = std::function<std::int64_t(std::span<const std::uint8_t>, std::int64_t position,
+                                                   AuClock, bool fragmented)>;
     TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
-                    PacketCodec codec, const ResolveClock& resolve);
+                    const ResolveClock& resolve, CountPacket count);
     ~TimedAudioInput();
     unsigned stream_index() const;
     unsigned sample_rate() const;
@@ -50,10 +48,11 @@ class TimedAudioInput {
     bool matroska() const;
     std::pair<int, int> time_base() const;
 
-    // For the latest packet, before edits. Laces share one Block position
-    // and an individual packet may have no timestamp (AV_NOPTS_VALUE).
+    // Laces share a Block position. Later timestamps require a declared duration.
     std::int64_t packet_position() const;
-    std::int64_t packet_pts() const;
+    std::optional<std::int64_t> packet_pts() const;
+    // Physical payload offset for byte-identical random reads.
+    std::uint64_t packet_file_offset() const;
     std::int64_t packet_samples() const;
 
     // Media frames demuxed so far, through the latest packet.

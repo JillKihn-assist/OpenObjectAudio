@@ -1,62 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "media.hpp"
-#include "matroska_timing.hpp"
+#include "eac3_timeline.hpp"
+#include "../container/matroska_audio.hpp"
 #include "wave_stream.hpp"
-#include "../byte_order.hpp"
-#include "../container/sample_time.hpp"
 #include <algorithm>
 #include <array>
-#include <fstream>
-#include <stdexcept>
-#include <string_view>
 #include <utility>
 
 namespace cli {
 namespace fs = std::filesystem;
-
-// The raw stream and the sole WAVE data chunk are contiguous byte ranges.
-// Packet boundaries are independent of syncframes and access units.
-struct NativeInput {
-    std::ifstream file;
-    const char *name;
-    uint64_t position, remaining;
-
-    bool read(AVPacket *packet) {
-        av_packet_unref(packet);
-        if (!remaining) return false;
-        const int count = static_cast<int>(std::min<uint64_t>(remaining, 4096));
-        av_check(av_new_packet(packet, count), "allocate input packet");
-        packet->pos = static_cast<int64_t>(position);
-        if (!file.read(reinterpret_cast<char *>(packet->data), count)) {
-            const auto offset = position + static_cast<uint64_t>(file.gcount());
-            throw InputError(file.eof() ? OOA_TRUNCATED : OOA_IO_ERROR, "read", offset,
-                             "short audio read at byte " + std::to_string(offset));
-        }
-        position += count;
-        remaining -= count;
-        return true;
-    }
-};
+using ooa::container::Codec;
 
 namespace {
-std::optional<uint64_t> file_position(int64_t pos) {
-    return pos >= 0 ? std::optional<uint64_t>(pos) : std::nullopt;
-}
-std::string av_message(int code) {
-    char text[AV_ERROR_MAX_STRING_SIZE]{};
-    av_strerror(code, text, sizeof(text));
-    return text;
-}
-struct Dictionary {
-    AVDictionary *entries{};
-    ~Dictionary() { av_dict_free(&entries); }
-};
-bool is_matroska(const AVFormatContext &context) {
-    return std::string_view(context.iformat->name) == "matroska,webm";
-}
-
 struct RawTrack {
-    AVCodecID codec;
+    Codec codec;
     ooa::Eac3SyncframeHeader first;
 };
 std::optional<RawTrack> raw_track(std::span<const uint8_t> bytes) {
@@ -74,208 +31,181 @@ std::optional<RawTrack> raw_track(std::span<const uint8_t> bytes) {
     // An AC-3 core can open an E-AC-3 programme. The next header fits
     // in the probe even after the longest AC-3 syncframe (3840 bytes).
     if (first.header.stream_type != ooa::Eac3StreamType::ac3_core)
-        return RawTrack{AV_CODEC_ID_EAC3, first.header};
+        return RawTrack{Codec::eac3, first.header};
     if (first.header.frame_bytes < bytes.size()) {
         const auto next = ooa::parse_eac3_syncframe_header(bytes.subspan(first.header.frame_bytes));
         if (next.error == ooa::Eac3Error::none &&
             (next.header.stream_type == ooa::Eac3StreamType::dependent || next.header.substream_id))
-            return RawTrack{AV_CODEC_ID_EAC3, first.header};
+            return RawTrack{Codec::eac3, first.header};
     }
-    return RawTrack{AV_CODEC_ID_AC3, first.header};
+    return RawTrack{Codec::ac3, first.header};
 }
 
-InputContext open_native(const fs::path &path) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+} // namespace
+
+const char *InputContext::name() const {
+    switch (kind_) {
+    case Kind::ac3: return "ac3";
+    case Kind::eac3: return "eac3";
+    case Kind::wav: return "wav";
+    case Kind::mov: return "mov,mp4,m4a,3gp,3g2,mj2";
+    case Kind::mkv: return "matroska,webm";
+    }
+    return nullptr;
+}
+
+InputContext open_input(const fs::path &path) {
+    if (!fs::is_regular_file(path)) throw std::runtime_error("input must be a local regular file");
+    InputContext input;
+    input.source_ = std::make_unique<std::ifstream>(path, std::ios::binary | std::ios::ate);
+    auto &file = *input.source_;
     const std::streamoff length = file.tellg();
     if (length < 0) throw std::runtime_error("cannot open audio input");
-    constexpr std::size_t probe_bytes = 4096;
-    std::array<uint8_t, probe_bytes + AVPROBE_PADDING_SIZE> prefix{};
-    const auto count = std::min<std::streamoff>(length, probe_bytes);
-    if (!file.seekg(0).read(reinterpret_cast<char *>(prefix.data()), count))
-        throw std::runtime_error("cannot read audio header");
     // A leading MOV box size can also begin with an AC-3 syncword.
-    // Prefer a recognized container when the first box fits the file.
-    if (count >= 8 && ooa::read_be<uint32_t>(prefix.data()) <= length) {
-        AVProbeData probe{"", prefix.data(), static_cast<int>(count), nullptr};
-        int score = AVPROBE_SCORE_RETRY;
-        if (const auto *format = av_probe_input_format2(&probe, 1, &score);
-            format && std::string_view(format->name).starts_with("mov,")) return {};
+    auto &reader = input.reader_.emplace(file, static_cast<uint64_t>(length));
+    using Kind = InputContext::Kind;
+    if (reader.file) {
+        input.kind_ = reader.file->movie_timescale ? Kind::mov : Kind::mkv;
+        return input;
     }
-    const auto raw = raw_track(std::span(prefix).first(static_cast<size_t>(count)));
-    const auto wave = raw ? std::nullopt : wave_input(file);
-    if (!raw && !wave) return {};
 
-    // Keep one directory representation for stream selection and metadata.
-    // No demuxer is opened for these streams.
-    InputContext input;
-    input.format.reset(avformat_alloc_context());
-    if (!input) throw std::bad_alloc();
-    auto *stream = avformat_new_stream(input.format.get(), nullptr);
-    if (!stream) throw std::bad_alloc();
-    if (wave) {
-        describe_wave(*stream, *wave);
+    auto &directory = reader.file.emplace();
+    directory.track_count = 1;
+    auto &track = directory.tracks.emplace_back();
+    if (const auto wave = wave_input(file)) {
+        input.kind_ = Kind::wav;
+        describe_wave(track, *wave);
+        input.position_ = wave->offset;
+        input.remaining_ = wave->size;
     } else {
-        auto &codec = *stream->codecpar;
-        codec.codec_type = AVMEDIA_TYPE_AUDIO;
-        codec.codec_id = raw->codec;
-        codec.sample_rate = static_cast<int>(raw->first.sample_rate_hz);
-        codec.ch_layout.nb_channels = static_cast<int>(raw->first.channel_count());
-        stream->time_base = {1, codec.sample_rate};
+        std::array<uint8_t, 4096> prefix;
+        const auto count = std::min<std::streamoff>(length, prefix.size());
+        if (!file.read(reinterpret_cast<char *>(prefix.data()), count))
+            throw std::runtime_error("cannot read audio header");
+        const auto raw = raw_track(std::span(prefix).first(static_cast<size_t>(count)));
+        if (!raw)
+            throw InputError(OOA_UNSUPPORTED, "open_input", {}, "cannot open input: unrecognized audio format");
+        input.kind_ = raw->codec == Codec::ac3 ? Kind::ac3 : Kind::eac3;
+        track.codec = raw->codec;
+        track.sample_rate = track.timescale = raw->first.sample_rate_hz;
+        track.channels = raw->first.channel_count();
+        input.remaining_ = static_cast<uint64_t>(length);
     }
-    const auto start = wave ? wave->offset : 0;
-    const auto size = wave ? wave->size : static_cast<uint64_t>(length);
-    if (!file.seekg(static_cast<std::streamoff>(start))) throw std::runtime_error("cannot seek to audio payload");
-    input.native = std::make_unique<NativeInput>(std::move(file), wave ? "wav" : avcodec_get_name(raw->codec),
-                                                 start, size);
-    return input;
-}
-}
-InputContext::InputContext() = default;
-InputContext::InputContext(InputContext &&) noexcept = default;
-InputContext::~InputContext() = default;
-const char *InputContext::name() const {
-    return native ? native->name : format->iformat->name;
-}
-void InputContext::reset() {
-    native.reset();
-    timing.reset();
-    format.reset();
-}
-
-void av_check(int code, const char *operation) {
-    if (code >= 0) return;
-    throw std::runtime_error(std::string(operation) + ": " + av_message(code));
-}
-Packet make_packet() {
-    Packet packet(av_packet_alloc());
-    if (!packet) throw std::bad_alloc();
-    return packet;
-}
-bool InputFile::raw() const {
-    return std::string_view(format()) == "ac3" || std::string_view(format()) == "eac3";
-}
-bool is_mov(const AVFormatContext &context) {
-    return context.iformat && std::string_view(context.iformat->name).starts_with("mov,");
-}
-bool InputFile::mov() const {
-    return is_mov(*context_);
-}
-bool InputFile::matroska() const {
-    return bool(context_.timing);
-}
-InputContext open_input(const fs::path &path, bool ignore_editlist) {
-    if (!fs::is_regular_file(path)) throw std::runtime_error("input must be a local regular file");
-    if (auto native = open_native(path)) return native;
-    const auto filename = utf8_path(fs::absolute(path));
-    Dictionary options;
-    av_check(av_dict_set(&options.entries, "format_whitelist", "mov,matroska", 0), "select container formats");
-    if (ignore_editlist)
-        av_check(av_dict_set(&options.entries, "ignore_editlist", "1", 0), "preserve MOV samples");
-    auto *context = avformat_alloc_context();
-    if (!context) throw std::bad_alloc();
-    // Preserve original container samples.
-    context->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
-    const int status = avformat_open_input(&context, filename.c_str(), nullptr, &options.entries);
-    InputContext input;
-    input.format.reset(context);
-    av_check(status, "open input");
-    if (is_matroska(*input)) input.timing = std::make_unique<MatroskaTiming>(*input);
+    if (!file.seekg(static_cast<std::streamoff>(input.position_)))
+        throw std::runtime_error("cannot seek to audio payload");
     return input;
 }
 
-bool supported_audio(const AVCodecParameters &codec) {
-    return codec.codec_type == AVMEDIA_TYPE_AUDIO &&
-           (codec.codec_id == AV_CODEC_ID_EAC3 || codec.codec_id == AV_CODEC_ID_AC3);
+bool supported_audio(const ooa::container::AudioTrack &track) {
+    return track.codec == Codec::ac3 || track.codec == Codec::eac3;
 }
 
-InputFile::InputFile(const fs::path &path, std::optional<unsigned> stream_index, PacketCodec format)
-    : InputFile(open_input(path, format.ignore_editlist), stream_index, std::move(format)) {}
+InputFile::InputFile(const fs::path &path, std::optional<unsigned> index)
+    : InputFile(open_input(path), index) {}
 
-InputFile::InputFile(InputContext input, std::optional<unsigned> stream_index, PacketCodec format)
-    : context_(std::move(input)), count_packet_samples_(std::move(format.sample_count)) {
-    if (stream_index) {
-        if (*stream_index >= context_->nb_streams)
-            throw std::runtime_error("stream index " + std::to_string(*stream_index) + " is not in the input");
-        index_ = context_->streams[*stream_index]->index;
-        const auto &codec = *stream().codecpar;
-        if (codec.codec_type != AVMEDIA_TYPE_AUDIO)
-            throw std::runtime_error("stream " + std::to_string(index_) + " is not audio");
-        if (!format.supports(codec))
-            throw std::runtime_error("unsupported audio codec for stream " + std::to_string(index_) +
-                                     ": " + avcodec_get_name(codec.codec_id));
-    } else {
-        index_ = -1;
-        for (unsigned i = 0; i < context_->nb_streams; ++i) {
-            const auto &candidate = *context_->streams[i];
-            if (!format.supports(*candidate.codecpar)) continue;
-            if (index_ >= 0)
-                throw std::runtime_error(std::string("multiple ") + format.name + " audio tracks; " +
-                                         (count_packet_samples_ ? "" : "list with 'ooa tracks INPUT' and ") +
-                                         "select one with --stream N");
-            index_ = candidate.index;
-        }
-        if (index_ < 0) throw std::runtime_error(std::string("no ") + format.name + " audio track");
+InputFile::InputFile(InputContext input, std::optional<unsigned> index)
+    : context_(std::move(input)),
+      track_(std::move(context_.reader_->select(index, {Codec::ac3, Codec::eac3}, context_.matroska()))) {
+    if (mov()) {
+        movie_.emplace(eac3_timeline(track_, context_.file().movie_timescale));
+        // A single edit shifts the media clock. Replays retain the coded
+        // packet time and expose each destination at PCM delivery.
+        if (track_.edits.size() == 1) media_start_ = track_.edits.front().media_time;
+    } else if (matroska()) {
+        clock_.emplace(context_.file().timestamp_scale_ns, track_.codec_delay_ns);
     }
-    const auto *par = stream().codecpar;
-    if (av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_ENCRYPTION_INIT_INFO))
-        throw std::runtime_error("encrypted audio track");
-    if (context_.timing) delay_ns_ = context_.timing->select(index_);
-    // Selection is final. Matroska can now skip the other tracks
-    // before interpreting their Block lacing and padding.
-    for (unsigned i = 0; i < context_->nb_streams; ++i)
-        if (context_->streams[i]->index != index_) context_->streams[i]->discard = AVDISCARD_ALL;
+    context_.reader_->file.reset();
 }
 
-bool InputFile::read_demuxed(AVPacket *packet) {
-    if (context_.native) return context_.native->read(packet);
-    auto *timing = context_.timing.get();
-    if (timing) timing->prepare();
-    for (;;) {
-        av_packet_unref(packet);
-        const int status = av_read_frame(context_.format.get(), packet);
-        if (status == AVERROR_EOF) {
-            av_check(context_->pb->error, "read input");
-            if (timing) timing->check(nullptr);
-            if (mov()) {
-                // MOV may report clean EOF while a complete indexed sample is absent.
-                // Check byte extents after reading, including any discovered fragment indexes.
-                const int64_t bytes = avio_size(context_->pb);
-                if (bytes < 0) av_check(static_cast<int>(bytes), "read MOV file size");
-                auto *track = context_->streams[index_];
-                const int entries = avformat_index_get_entries_count(track);
-                for (int i = 0; i < entries; ++i) {
-                    const auto *entry = avformat_index_get_entry(track, i);
-                    if (entry->pos < 0 || entry->size < 0 || entry->pos > bytes ||
-                        entry->size > bytes - entry->pos)
-                        throw std::runtime_error("truncated MOV audio sample at byte " +
-                                                 std::to_string(entry->pos));
-                }
-            }
-            return false;
-        }
-        if (status < 0) {
-            const auto pos = avio_tell(context_->pb);
-            throw InputError(status == AVERROR_INVALIDDATA ? OOA_CORRUPT : OOA_IO_ERROR, "demux", file_position(pos),
-                             "demux packet near byte " + std::to_string(pos) + ": " + av_message(status));
-        }
-        if (packet->stream_index != index_) continue;
-        if (av_packet_get_side_data(packet, AV_PKT_DATA_ENCRYPTION_INFO, nullptr))
-            throw InputError(OOA_UNSUPPORTED, "demux", file_position(packet->pos), "encrypted audio packet");
-        if (packet->flags & AV_PKT_FLAG_CORRUPT)
-            throw InputError(OOA_CORRUPT, "demux", file_position(packet->pos), "demuxer flagged corrupt audio packet");
-        if (timing) {
-            timing->check(packet);
-            // Native Block and track timings replace the per-lace packet trim.
-            av_packet_side_data_remove(packet->side_data, &packet->side_data_elems, AV_PKT_DATA_SKIP_SAMPLES);
-        }
-        if (packet->size > 0) return true;
-    }
+ooa::time::Base InputFile::time_base() const {
+    return clock_ ? clock_->base() : ooa::time::Base{1, static_cast<int32_t>(track_.timescale)};
 }
+
+ooa_time InputFile::start() const {
+    if (!mov()) return {};
+    const auto ticks = track_.edits.empty() ? *track_.packets.front().pts : 0;
+    return {ticks, {1, track_.timescale}, 1, 0};
+}
+
+ooa_time InputFile::duration() const {
+    if (movie_) {
+        const auto ticks = track_.edits.empty()
+            ? static_cast<int64_t>(eac3_media_duration(track_))
+            : ooa::time::rescale(movie_->frames, track_.timescale, track_.sample_rate, ooa::time::Round::nearest);
+        if (ticks == INT64_MIN) throw std::runtime_error("MP4 duration exceeds media clock");
+        return {ticks, {1, track_.timescale}, 1, 0};
+    }
+    if (!track_.media_duration) return {};
+    return {static_cast<int64_t>(track_.media_duration), {1, track_.timescale}, 1, 0};
+}
+
+uint64_t InputFile::initial_padding() const {
+    // Informational only. Actual trims use the coded rate and the edit plan.
+    if (matroska()) {
+        const auto samples = ooa::time::rescale(static_cast<int64_t>(track_.codec_delay_ns), track_.sample_rate,
+                                                1'000'000'000, ooa::time::Round::nearest);
+        return static_cast<uint64_t>(std::max<int64_t>(samples, 0));
+    }
+    if (media_start_ && !track_.initial_padding) return static_cast<uint64_t>(movie_window().begin);
+    return track_.initial_padding;
+}
+
+const ooa::mp4::PcmTimeline *InputFile::placements() const {
+    if (!movie_) return nullptr;
+    const auto &first = movie_->cuts.front();
+    if (movie_->cuts.size() == 1 && !first.destination && first.media.end - first.media.begin == movie_->frames)
+        return nullptr;
+    return &*movie_;
+}
+
+bool InputFile::read_demuxed(Packet &packet) {
+    if (!mov() && !matroska()) {
+        // Raw streams and WAVE data chunks are contiguous byte ranges.
+        auto &input = context_;
+        if (!input.remaining_) return false;
+        const auto count = static_cast<uint32_t>(std::min<uint64_t>(input.remaining_, 4096));
+        packet.info = {};
+        packet.info.offset = input.position_;
+        packet.info.size = count;
+        packet.bytes.resize(count);
+        auto &file = *input.source_;
+        if (!file.read(reinterpret_cast<char *>(packet.bytes.data()), count)) {
+            const auto offset = input.position_ + static_cast<uint64_t>(file.gcount());
+            throw InputError(file.eof() ? OOA_TRUNCATED : OOA_IO_ERROR, "read", offset,
+                             "short audio read at byte " + std::to_string(offset));
+        }
+        input.position_ += count;
+        input.remaining_ -= count;
+        return true;
+    }
+    if (packet_index_ == track_.packets.size()) {
+        if (track_.status != ooa::container::Status::ok) throw ooa::container::ReadError(track_);
+        return false;
+    }
+    packet.info = track_.packets[packet_index_];
+    try {
+        context_.reader_->packet(track_, packet.info, packet.bytes);
+    } catch (const std::runtime_error &error) {
+        throw InputError(context_.source_->eof() ? OOA_TRUNCATED : OOA_IO_ERROR,
+                         "read", packet.info.offset, error.what());
+    }
+    if (clock_) {
+        try {
+            const auto time = clock_->lace_time(track_, packet_index_);
+            packet.info.pts = time.pts;
+            packet.info.duration = time.duration;
+        } catch (const std::runtime_error &error) {
+            throw InputError(OOA_CORRUPT, "demux", packet.info.block_offset, error.what());
+        }
+    } else *packet.info.pts -= media_start_;
+    ++packet_index_;
+    return true;
+}
+
 // Attribute each primary frame to the packet containing its syncword. A WAVE
 // read may finish mid-frame, so retain that packet until the header and payload
 // complete. Dependent frames share the primary's sample interval.
-void InputFile::map_samples(const AVPacket &packet) {
-    auto bytes = std::span<const uint8_t>(packet.data, packet.size);
+void InputFile::map_samples(std::span<const uint8_t> bytes) {
     while (!bytes.empty()) {
         const auto frame = framer_.push(bytes);
         if (frame.status == ooa::Eac3FramingStatus::error)
@@ -300,36 +230,24 @@ void InputFile::map_samples(const AVPacket &packet) {
 }
 
 bool InputFile::queue_packet() {
-    if (eof_) return false;
-    auto next = make_packet();
-    if (!read_demuxed(next.get())) {
+    Packet next;
+    if (!read_demuxed(next)) {
         const auto end = framer_.finish();
         if (end.status == ooa::Eac3FramingStatus::error)
             throw InputError(OOA_TRUNCATED, "framing", end.byte_offset,
                              "truncated container syncframe at elementary byte " + std::to_string(end.byte_offset));
-        eof_ = true;
         return false;
     }
     const auto begin = packet_end_;
-    packet_end_ += static_cast<unsigned>(next->size);
+    packet_end_ += next.bytes.size();
     pending_.push_back({std::move(next), begin, packet_end_, {}});
-    if (const auto &timing = context_.timing) {
-        pending_.back().laces = timing->laces;
-        pending_.back().padding_ns = timing->padding_ns;
-    }
-    if (!count_packet_samples_) map_samples(*pending_.back().packet);
+    map_samples(pending_.back().packet.bytes);
     return true;
 }
 
-const AVPacket *InputFile::peek_block_start() {
-    if (ready_ || (pending_.empty() && !queue_packet())) return nullptr;
-    return pending_.front().packet.get();
-}
-
 void InputFile::apply_block_padding(size_t laces) {
-    const auto ns = pending_.front().padding_ns;
-    const auto pos = file_position(pending_.front().packet->pos);
-    if (!ns) return;
+    const auto ns = pending_.front().packet.info.discard_padding_ns;
+    const auto pos = pending_.front().packet.info.block_offset;
     int rate = 0;
     int64_t total = 0;
     for (size_t i = 0; i < laces; ++i) {
@@ -354,36 +272,36 @@ void InputFile::apply_block_padding(size_t laces) {
     }
 }
 
-bool InputFile::read(AVPacket *packet, PacketSamples &samples, bool apply_padding,
-                     unsigned frames_per_au, int pcm_rate) {
-    if (raw() || (mov() && pending_.empty())) {
+bool InputFile::read(Packet &packet, PacketSamples &samples) {
+    if (raw() || mov()) {
         if (!read_demuxed(packet)) return false;
         // The AC-3 family BMFF decoder validates the six-block AU contract.
         samples = {};
-        if (mov())
-            samples = {count_packet_samples_ ? count_packet_samples_(*packet, pcm_rate, frames_per_au) : 6 * 256, 0, pcm_rate};
+        if (mov()) samples = {6 * 256, 0, static_cast<int>(track_.sample_rate)};
         return true;
     }
     if (!ready_) {
         if (pending_.empty() && !queue_packet()) return false;
-        const auto count = pending_.front().laces;
-        // read_demuxed verifies every declared lace, including premature EOF.
-        while (pending_.size() < count) queue_packet();
-        if (count_packet_samples_) {
-            for (size_t i = 0; i < count; ++i) {
-                auto &entry = pending_[i];
-                entry.samples = {count_packet_samples_(*entry.packet, pcm_rate, frames_per_au), 0, pcm_rate};
-            }
-        } else {
-            // A split syncframe may need bytes beyond the last packet in this group.
-            while (pending_[count - 1].end > framed_end_) queue_packet();
+        const auto &first = pending_.front().packet.info;
+        // Only a Block-wide crop needs all laces resident. Count the
+        // reconstructed prefix once per lace before buffering the Block.
+        size_t count = 1;
+        if (first.discard_padding_ns) {
+            count = first.lace_count;
+            const auto start = packet_index_ - pending_.size();
+            uint64_t bytes = count * track_.packet_prefix.size();
+            for (const auto &part : std::span(track_.packets).subspan(start, count)) bytes += part.size;
+            if (bytes > ooa::container::matroska::packet_byte_limit)
+                throw InputError(OOA_LIMIT_EXCEEDED, "demux", first.block_offset, "padded Matroska Block exceeds 64 MiB");
         }
-        if (matroska() && apply_padding) apply_block_padding(count);
+        // The index contains complete lace groups. A split syncframe can
+        // end in a subsequent Block or WAVE read; the framer rejects short EOF.
+        while (pending_.size() < count || pending_[count - 1].end > framed_end_) queue_packet();
+        if (first.discard_padding_ns) apply_block_padding(count);
         ready_ = count;
     }
     auto &first = pending_.front();
-    av_packet_unref(packet);
-    av_packet_move_ref(packet, first.packet.get());
+    packet = std::move(first.packet);
     samples = first.samples;
     pending_.pop_front();
     --ready_;

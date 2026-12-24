@@ -4,7 +4,6 @@
 #include "media.hpp"
 #include "render_buffer.hpp"
 #include "mp4_edits.hpp"
-#include "../byte_order.hpp"
 #include "../container/sample_time.hpp"
 #include <ooa/ooa.h>
 #include <algorithm>
@@ -29,10 +28,6 @@ inline ooa_decoder_config eac3_decoder_config(const InputFile &input, uint64_t e
     return config;
 }
 
-inline ooa_time media_time(int64_t ticks, AVRational tb) {
-    return {ticks, {tb.num, tb.den}, ticks != AV_NOPTS_VALUE, 0};
-}
-
 // Cuts stay on the source clock through decoder delay and output frame splitting.
 class ContainerCuts {
   public:
@@ -41,62 +36,41 @@ class ContainerCuts {
     void discard_before(int64_t sample) {
         while (!spans_.empty() && spans_.front().end <= sample) spans_.pop_front();
     }
-    int64_t add(const InputFile &input, const AVPacket &packet, const PacketSamples &samples,
-                uint64_t &leading, uint64_t &trailing) {
-        const auto sample_count = samples.count;
-        if (next_ > INT64_MAX - sample_count) throw std::runtime_error("container sample clock overflow");
-        const bool matroska = input.matroska();
-        if (!matroska) {
-            remaining_skip_ = std::max(leading, remaining_skip_);
-        } else if (sample_count) {
-            // FFmpeg quantizes SKIP_SAMPLES on the track clock. Use the original
-            // CodecDelay once, on the same coded PCM clock as DiscardPadding.
-            const auto delay_ns = next_ == 0 ? input.codec_delay_ns() : 0;
-            if (delay_ns || remaining_skip_) {
+    int64_t add(const InputFile &input, const PacketSamples &samples, uint64_t &leading, uint64_t &trailing) {
+        const auto count = samples.count;
+        if (next_ > INT64_MAX - count) throw std::runtime_error("container sample clock overflow");
+        int64_t begin = 0, end = count;
+        if (input.matroska() && count) {
+            // CodecDelay starts at the first primary frame, and advances
+            // independently even where Block padding overlaps it.
+            const auto delay = next_ == 0 ? input.stream().codec_delay_ns : 0;
+            if (delay || remaining_skip_) {
                 if (samples.rate < 0 || (delay_rate_ && delay_rate_ != samples.rate))
                     throw std::runtime_error("Matroska CodecDelay across a sample rate change");
-                if (delay_ns) {
+                if (delay) {
                     delay_rate_ = samples.rate;
-                    remaining_skip_ = ooa::time::samples_from_ns(delay_ns, delay_rate_);
+                    remaining_skip_ = ooa::time::samples_from_ns(static_cast<int64_t>(delay), delay_rate_);
                 }
             }
+            const auto skip = std::min(count, remaining_skip_);
+            remaining_skip_ -= skip;
+            begin = std::max(skip, samples.block_leading);
+            end -= samples.block_trailing;
+        } else if (input.mov() && !input.placements()) {
+            const auto window = input.movie_window();
+            begin = std::clamp(window.begin - next_, int64_t{0}, count);
+            end = std::clamp(window.end - next_, int64_t{0}, count);
         }
-        int64_t begin = std::min<uint64_t>(sample_count, remaining_skip_);
-        remaining_skip_ -= begin;
-        if (matroska) {
-            // CodecDelay advances independently, even where Block padding overlaps it.
-            begin = std::max(begin, samples.block_leading);
-            leading = begin;
-            trailing = std::max<uint64_t>(trailing, samples.block_trailing);
-        }
-        if (trailing > static_cast<uint64_t>(sample_count))
-            throw std::runtime_error("discard padding reaches an earlier container packet");
-        int64_t end = sample_count - static_cast<int64_t>(trailing);
-        const auto &stream = input.stream();
-        const auto rate = stream.codecpar->sample_rate;
-        if (input.mov() && rate > 0) {
-            const ooa::time::Base media{stream.time_base.num, stream.time_base.den};
-            const auto delta = [&](int64_t ticks) {
-                // Only offsets inside this AU affect its intersection.
-                if (ticks <= 0) return int64_t{0};
-                if (ooa::time::compare_samples(ticks, media, sample_count, {1, rate}) >= 0) return sample_count;
-                return ooa::time::rescale(ticks, media, {1, rate}, ooa::time::Round::up);
-            };
-            if (packet.duration > 0) end = std::min(end, delta(packet.duration));
-            if (stream.start_time != AV_NOPTS_VALUE && packet.pts != AV_NOPTS_VALUE) {
-                const auto start = ooa::time::saturating_sub(stream.start_time, packet.pts);
-                begin = std::max(begin, delta(start));
-                if (stream.duration > 0) end = std::min(end, delta(ooa::time::saturating_add(start, stream.duration)));
-            }
-        }
-        if (!(packet.flags & AV_PKT_FLAG_DISCARD) && begin < end) {
+        leading = static_cast<uint64_t>(begin);
+        trailing = static_cast<uint64_t>(count - end);
+        if (begin < end) {
             if (!spans_.empty() && spans_.back().end == next_ + begin)
                 spans_.back().end = next_ + end;
             else
                 spans_.push_back({next_ + begin, next_ + end});
         }
         const auto first = next_;
-        next_ += sample_count;
+        next_ += count;
         return first;
     }
     template <class F> void intersect(int64_t begin, int64_t end, F visit) const {
@@ -109,7 +83,7 @@ class ContainerCuts {
   private:
     std::deque<Window> spans_;
     int64_t next_{};
-    uint64_t remaining_skip_{};
+    int64_t remaining_skip_{};
     int delay_rate_{};
 };
 
@@ -120,35 +94,21 @@ class Eac3Packet {
     ooa_time pts{}, dts{};
     uint64_t leading{}, trailing{};
     std::optional<int64_t> sample_begin;
-    bool file_offset{};
+    bool file_offset{}, discard{};
 
-    void prepare(const InputFile &input, const AVPacket &packet, const PacketSamples &samples,
+    void prepare(const InputFile &input, const Packet &packet, const PacketSamples &samples,
                  ContainerCuts &cuts, uint64_t elementary_offset) {
-        const auto &stream = input.stream();
-        pts = media_time(packet.pts, stream.time_base);
-        dts = media_time(packet.dts, stream.time_base);
-        size_t size = 0;
-        const auto *skip = av_packet_get_side_data(&packet, AV_PKT_DATA_SKIP_SAMPLES, &size);
-        if (skip && size < 10) throw std::runtime_error("truncated packet trim side data");
-        leading = skip ? ooa::read_le<uint32_t>(skip) : 0;
-        trailing = skip ? ooa::read_le<uint32_t>(skip + 4) : 0;
-        const auto rate = stream.codecpar->sample_rate;
-        // On sequential AC-3/E-AC-3 reads, FFmpeg 9.0.2 MOV injects
-        // edit-list leading trim in media ticks. Trailing discard uses PCM samples.
-        if (leading && input.mov() && rate > 0) {
-            const ooa::time::Base media{stream.time_base.num, stream.time_base.den};
-            leading = ooa::time::rescale(static_cast<int64_t>(leading), media, {1, rate}, ooa::time::Round::up);
-        }
-        sample_begin.reset();
+        const auto base = input.time_base();
+        pts = {packet.info.pts.value_or(0), {base.num, base.den}, packet.info.pts.has_value(), 0};
+        dts = input.mov() ? pts : ooa_time{};
         first_primary_ = samples.first_primary;
         if (!input.raw()) {
-            if (!first_primary_ && (pts.valid || dts.valid || leading || trailing))
-                throw std::runtime_error("timed container packet has no primary frame start");
-            sample_begin = cuts.add(input, packet, samples, leading, trailing);
+            sample_begin = cuts.add(input, samples, leading, trailing);
+            discard = input.mov() && leading + trailing == static_cast<uint64_t>(samples.count);
         }
-        file_offset = (input.raw() || input.mov()) && packet.pos >= 0;
-        source_ = file_offset ? static_cast<uint64_t>(packet.pos) : elementary_offset;
-        bytes_ = {packet.data, static_cast<size_t>(packet.size)};
+        file_offset = input.raw() || input.mov();
+        source_ = file_offset ? packet.info.offset : elementary_offset;
+        bytes_ = packet.bytes;
         offset_ = 0;
     }
 

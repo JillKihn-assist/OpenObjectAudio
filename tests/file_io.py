@@ -11,10 +11,14 @@ import tempfile
 from threading import Barrier
 import unittest
 
-from cli_tests import ROOM_44100, eac3_crc, ebml, matroska, matroska_tracks, mkv_audio, mkv_block, put_bits
+from cli_tests import (ROOM_44100, eac3_crc, ebml, matroska, matroska_tracks, mkv_audio, mkv_block,
+                       mkv_headers, mp4_tracks, put_bits)
 from python_wrapper_tests import preload_sanitizer, wav_planes
+from truehd_containers import access_units
+from truehd_render import timeline
 
 ROOM = Path(__file__).with_name("c_api_room.ec3")
+VP8 = ebml("83", b"\x01") + ebml("86", b"V_VP8") + ebml("e0", ebml("b0", b"\x10") + ebml("ba", b"\x10"))
 AU = 1536
 # The CLI keeps the full JOC filter response on raw input. Matroska addresses codec-valid samples.
 LEAD, TAIL = 577, 575
@@ -116,8 +120,7 @@ class FileTests(unittest.TestCase):
 
     def test_stream_and_programme_selection(self):
         # First programme maps to sides, second to top rears. Only track 3 carries both.
-        video = ebml("83", b"\x01") + ebml("86", b"V_VP8") + ebml("e0", ebml("b0", b"\x10") + ebml("ba", b"\x10"))
-        tracks = [video, mkv_audio(language="eng"), mkv_audio(language="jpn", title="日本語", default=False)]
+        tracks = [VP8, mkv_audio(language="eng"), mkv_audio(language="jpn", title="日本語", default=False)]
         blocks = []
         for i, frame in enumerate(self.units):
             sides = patch_frame(frame, (self.bed_mask, 10, 1 << 3))
@@ -164,6 +167,75 @@ class FileTests(unittest.TestCase):
             self.assertEqual(audio.stream, 1)
             self.drain(audio, interval(ref, LEAD, -TAIL))
 
+    def test_mp4_joc_directory_and_cli_edit(self):
+        # The sample entry declares two channels. dec3 describes the encoded 5.0 programme.
+        path = self.work / "room.mp4"
+        path.write_bytes(mp4_tracks([(self.units, 192, 2880, 90000)]))
+        track, = lib.probe(path).streams
+        self.assertEqual((track.codec, track.channels, track.sample_rate), ("eac3", 5, 48000))
+        row = json.loads(subprocess.check_output([cli, "tracks", path]))
+        self.assertEqual((row["codec"], row["channels"], row["sample_rate"]), ("eac3", 5, 48000))
+        for stream in (None, 0):
+            with self.assertRaises(ooa.Error) as failure:
+                lib.open(path, stream=stream, layout="5.1")
+            self.assertEqual(failure.exception.status_name, "unsupported")
+        # The edit ends at AU 2. Flushing the JOC filters there would change
+        # the final 512 samples compared with rendering the complete stream.
+        _, ref = self.reference("5.1")
+        out = self.work / "edit.wav"
+        subprocess.run([cli, "render", path, "--target", "5.1", "-o", out], check=True, stdout=subprocess.DEVNULL)
+        self.assertEqual(wav_planes(out), interval(ref, LEAD + 192, LEAD + 3072))
+
+    def test_mixed_matroska_directory_and_independent_cursors(self):
+        if not lib.capabilities()["truehd_render"]:
+            self.skipTest("requires TrueHD rendering")
+        # Restore the track's shared E-AC-3 syncword at the start of each lace.
+        compression = ebml("4254", b"\x03") + ebml("4255", self.units[0][:2])
+        encoding = ebml("6d80", ebml("6240", ebml("5034", compression)))
+        tracks = [VP8, mkv_audio(b"A_PCM/INT/LIT", title="Ref", language="eng", default=False),
+                  mkv_audio(b"A_TRUEHD", channels=8, title="旁白", language="zho", default=False),
+                  mkv_audio(channels=5, title="日本語", language="jpn", codec_delay_ns=2_000_000) + encoding]
+        raw = self.work / "reference.thd"
+        data = timeline()
+        raw.write_bytes(data)
+        units = access_units(data)
+        path = self.work / "mixed.mkv"
+        path.write_bytes(matroska_tracks(tracks, [
+            (2, 0, bytes(32), 0), (3, 0, units[:6], 2_000_000, "ebml", 5),
+            (4, 0, [u[2:] for u in self.units], -1_000_000, "fixed", 192), (3, 5, b"".join(units[6:]), 0)]))
+        expected = [(1, "pcm_s16le", 1, "eng", "Ref", False), (2, "truehd", 8, "zho", "旁白", False),
+                    (3, "eac3", 5, "jpn", "日本語", True)]
+        streams = lib.probe(path).streams
+        self.assertEqual([(s.index, s.codec, s.channels, s.language, s.title, s.is_default) for s in streams],
+                         expected)
+        rows = map(json.loads, subprocess.check_output([cli, "tracks", path]).splitlines())
+        self.assertEqual([(r["stream"], r["codec"], r["channels"], r["language"], r["title"], r["default"])
+                          for r in rows if r["media_type"] == "audio"], expected)
+        for stream, status in ((None, "invalid_argument"), (0, "invalid_argument"),
+                               (1, "unsupported"), (4, "not_found")):
+            with self.subTest(stream=stream):
+                with self.assertRaises(ooa.Error) as failure:
+                    lib.open(path, stream=stream, layout="5.1")
+                self.assertEqual((failure.exception.status_name, failure.exception.diagnostic["stage"]),
+                                 (status, "select_stream"))
+
+        # The first TrueHD Block loses 96 of 240 samples. The JOC Block loses
+        # 96 at the head where CodecDelay overlaps its 48-sample trim.
+        wave = raw.with_suffix(".wav")
+        subprocess.run([cli, "render", raw, "--target", "5.1", "-o", wave], check=True, stdout=subprocess.DEVNULL)
+        thd = [p[:144] + p[240:] for p in wav_planes(wave)]
+        _, ref = self.reference("5.1")
+        joc = interval(ref, LEAD + 96, -TAIL)
+        self.assertEqual((len(thd[0]), len(joc[0])), (257, 9120))
+        with lib.open(path, layout="5.1", stream=2) as a, lib.open(path, layout="5.1", stream=3) as b:
+            self.assertEqual((a.programme, b.programme), (3, 0))
+            pos = self.read_block(b, joc, 0, 173).sample_count
+            a.seek(sample=143)
+            self.read_block(b, joc, pos, 53)
+            b.seek(sample=6103)
+            self.drain(a, thd, 143)
+            self.drain(b, joc, 6103)
+
     def test_laced_block_edges_and_codec_delay(self):
         _, ref = self.reference("5.1")
         # Each 40 ms trim crosses a 32 ms packet. The 2 ms CodecDelay overlaps the head trim.
@@ -183,6 +255,23 @@ class FileTests(unittest.TestCase):
         path.write_bytes(matroska([(0, self.units, -1_000_000, "fixed", 192)], codec_delay_ns=2_000_000))
         with lib.open(path, layout="5.1") as audio:
             self.drain(audio, interval(ref, LEAD + 96, -TAIL))
+
+    def test_timed_continuations_keep_the_primary_sample_clock(self):
+        _, ref = self.reference("5.1")
+        # A timed lace completes the first AU. The final AU spans two Blocks.
+        # Its syncword assigns all 1536 samples to the Block with the 2 ms crop.
+        a, b, c, d, e, f = self.units
+        blocks = [(0, [a[:3], a[3:]], 0, "ebml", 32),
+                  (32, [b, c], 0, "fixed", 64),
+                  (96, [d, e, f[:2]], 2_000_000, "xiph", 96),
+                  (160, f[2:], 0)]
+        path = self.work / "continuations.mka"
+        path.write_bytes(matroska(blocks, codec_delay_ns=4_000_000))
+        expected = interval(ref, LEAD + 192, -TAIL - 96)
+        with lib.open(path, layout="5.1") as audio:
+            self.drain(audio, expected)
+            self.assertEqual(audio.seek(sample=7200), 7200)
+            self.drain(audio, expected, 7200)
 
     def test_codec_delay_uses_decoded_rate(self):
         _, ref = self.reference("5.1")
@@ -313,6 +402,39 @@ class FileTests(unittest.TestCase):
                     self.assertEqual(diagnostic["stage"], "framing")
                     self.assertEqual(diagnostic["byte"], sum(map(len, self.units[:bad])))
                     self.check_failed_reads(audio, failure.exception)
+
+    def test_matroska_initial_demux_diagnostics(self):
+        # Five equal laces cannot divide this two-frame payload.
+        units = self.units[:2]
+        bad = bytearray(matroska([(0, units, 0, "fixed", 64)]))
+        block = bad.index(mkv_block(1, 0, units, "fixed"))
+        bad[block + 4] = 4
+        track = mkv_audio() + ebml("23314f", struct.pack(">d", 2.0))
+        scaled = matroska_tracks([track], [(1, 0, units[0], 0)])
+        entry = scaled.index(ebml("d7", b"\x01") + ebml("73c5", b"\x01") + track)
+        path = self.work / "first.mka"
+        for data, status, offset in ((bad, "corrupt", block), (scaled, "unsupported", entry)):
+            path.write_bytes(data)
+            for operation, options in ((lib.probe, {}), (lib.open, {"layout": "2.0"})):
+                with self.subTest(status=status, operation=operation.__name__):
+                    with self.assertRaises(ooa.Error) as failure:
+                        operation(path, stream=0, **options)
+                    d = failure.exception.diagnostic
+                    self.assertEqual((failure.exception.status_name, d["stage"], d["byte"]),
+                                     (status, "demux", offset))
+
+    def test_unrepresentable_matroska_time_base(self):
+        # This scale is coprime to 1 GHz and exceeds the signed 32-bit time-base numerator.
+        header, _, tracks = mkv_headers([(1, mkv_audio())])
+        scale = ebml("2ad7b1", (2**31 + 1).to_bytes(4, "big"))
+        info = ebml("1549a966", scale + ebml("4d80", b"OOA") + ebml("5741", b"OOA"))
+        cluster = ebml("1f43b675", ebml("e7", b"\x00") + ebml("a3", mkv_block(1, 0, self.units[0])))
+        path = self.work / "scale.mka"
+        path.write_bytes(header + ebml("18538067", info + tracks + cluster))
+        with self.assertRaises(ooa.Error) as failure:
+            lib.open(path, layout="2.0")
+        self.assertEqual((failure.exception.status_name, failure.exception.diagnostic["stage"]),
+                         ("unsupported", "demux"))
 
     def test_midstream_damage_is_local_to_selected_cursor(self):
         _, ref = self.reference("2.0")

@@ -3,9 +3,12 @@
 
 #include "audio_file.hpp"
 #include <bit>
+#include <cstddef>
 
 namespace ooa::container::matroska {
 
+// Includes any header-stripping prefix restored for this frame.
+inline constexpr std::size_t packet_byte_limit = 64u << 20;
 constexpr std::uint32_t segment = 0x18538067, tracks = 0x1654ae6b, cluster = 0x1f43b675, info = 0x1549a966;
 
 // Only siblings terminate an unknown-sized Cluster inside a Segment.

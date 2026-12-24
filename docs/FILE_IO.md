@@ -7,6 +7,10 @@
 | E-AC-3/JOC | 裸流、MKV、MKA | 可重建、绑定和渲染的节目，ID 0–7，默认 0 |
 | TrueHD | FBA 裸流（可带 16 字节时间戳）、MKV、MKA、普通及分片 MP4 | 48 kHz 第四呈现，布局见[支持矩阵](SUPPORT.md)。其他呈现的信号解码见[底层接口](formats/truehd.md) |
 
+CLI 和 `libooa_io` 共用原生 Matroska 与 MP4 索引。上表列出文件游标的输入范围。CLI 还可按 MP4 编辑列表解码 E-AC-3。目录保留全局流号，未识别的编码名称留空。
+
+Matroska 的 `DiscardPadding` 按整个 Block 结算一次。带裁剪的 E-AC-3 Block 和 TrueHD Block 在还原帧头后最多 64 MiB。TrueHD 文件游标按原文件的字节区间跳转，使用帧头剥离压缩的音轨可通过 CLI 顺序解码。
+
 ## Python
 
 将 SDK 下的 `share/OpenObjectAudio/python` 加入 Python 模块搜索路径。以下示例使用 [full SDK](SDK_BUILD.md) 和一条含 JOC 的音轨。

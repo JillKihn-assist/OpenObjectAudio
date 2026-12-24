@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "eac3_bits.hpp"
 #include "eac3_regions.hpp"
 #include "eac3_samples.hpp"
 

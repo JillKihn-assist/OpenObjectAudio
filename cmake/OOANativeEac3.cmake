@@ -6,7 +6,6 @@ target_sources(ooa_eac3_backend PRIVATE
     src/backends/eac3_spx.cpp
     src/backends/eac3_transient.cpp
     src/backends/eac3_imdct.cpp)
-target_compile_definitions(ooa_eac3_backend PUBLIC OOA_EAC3_NATIVE=1)
 target_link_libraries(ooa_eac3_backend PRIVATE kissfft::kissfft-double)
 
 if(OOA_EAC3_AHT_TABLES_DIR)

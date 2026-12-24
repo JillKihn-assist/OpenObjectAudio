@@ -45,11 +45,6 @@ void check(const Payload& payload, std::initializer_list<Bin> bins, ParseStatus 
         c.exponents[c.end++] = bin.exponent;
     }
 
-    auto scan = payload.reader();
-    const auto allocation = std::span(c.bap).subspan(c.begin, bins.size());
-    CHECK(aht_mantissas(scan, allocation) == (status != ParseStatus::invalid));
-    if (status != ParseStatus::invalid) CHECK(scan.position() == static_cast<unsigned>(payload.length));
-
     AhtState state;
     std::array<float, 256> out{};
     auto bits = payload.reader();
@@ -58,7 +53,7 @@ void check(const Payload& payload, std::initializer_list<Bin> bins, ParseStatus 
         out.fill(100.f);
         CHECK(decode_aht(bits, block, 0, state, out) == status);
         if (status != ParseStatus::ok) return;
-        CHECK(bits.position() == scan.position());
+        CHECK(bits.position() == static_cast<unsigned>(payload.length));
         CHECK(out[c.begin - 1] == 100.f && out[c.end] == 100.f);
         // Direct six-point sum, independent of the factored implementation.
         unsigned k = c.begin;

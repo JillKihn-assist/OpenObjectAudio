@@ -4,6 +4,7 @@
 #include "mp4_edits.hpp"
 #include "timed_audio.hpp"
 #include "../byte_order.hpp"
+#include "../container/reader.hpp"
 #include <ooa/truehd_probe.hpp>
 
 #include <algorithm>
@@ -24,7 +25,6 @@ struct TrackClock {
     Base pcm;
     unsigned frames_per_au;
     std::string codec;
-    std::optional<cli::DtsSampleEntry> dts{};
 };
 
 struct TruehdRate {
@@ -37,21 +37,23 @@ inline TruehdRate truehd_rate(int rate) {
         if (rate == (48000 << shift)) return {40u << shift, shift};
         if (rate == (44100 << shift)) return {40u << shift, 8 + shift};
     }
-    throw std::runtime_error("unsupported TrueHD track sample rate");
+    throw ooa::container::ReadError(ooa::container::Status::unsupported, "unsupported TrueHD track sample rate");
 }
 
 // Count nominal frames before the demuxer distributes Block padding across
 // laces. The decoder emits only the valid prefix of a terminating AU.
-inline std::int64_t truehd_samples(std::span<const std::uint8_t> bytes, int rate) {
+inline std::int64_t truehd_samples(std::span<const std::uint8_t> bytes, int rate, std::uint64_t offset) {
     const auto clock = truehd_rate(rate);
     std::int64_t count = 0;
     while (!bytes.empty()) {
         const auto length = bytes.size() < 2 ? 0u : 2u * (ooa::read_be<std::uint16_t>(bytes.data()) & 0xfffu);
         if (length < 8 || length > bytes.size())
-            throw std::runtime_error("expected complete TrueHD AUs in each container packet");
+            throw ooa::container::ReadError(ooa::container::Status::invalid_data,
+                                            "expected complete TrueHD AUs in each container packet", offset);
         if (ooa::read_be<std::uint32_t>(bytes.data() + 4) == 0xf8726fba &&
             (length == 8 || (bytes[8] >> 4) != clock.rate_code))
-            throw std::runtime_error("TrueHD major sync disagrees with track sample rate");
+            throw ooa::container::ReadError(ooa::container::Status::invalid_data,
+                                            "TrueHD major sync disagrees with track sample rate", offset);
         count += clock.frames_per_au;
         bytes = bytes.subspan(length);
     }
@@ -75,8 +77,7 @@ struct Timeline {
     std::uint64_t silence{};
 };
 
-// Both packet sources supply unit-speed media and empty edits. Keep the
-// fractional movie phase across media runs when there is an empty edit.
+// Keep the fractional movie phase across media runs when there is an empty edit.
 struct MovieEdits {
     Timeline& timeline;
     Base media;
@@ -207,10 +208,6 @@ struct Playback {
                            std::int64_t pts, Base clock) {
         // A Block timestamp applies to the first lace. Two quantized
         // timestamps can differ by one tick from the coded sample interval.
-        if (pts == INT64_MIN) {
-            if (segment) throw std::runtime_error("missing Matroska Block timestamp");
-            return true;
-        }
         const bool first = anchor_pts == INT64_MIN;
         bool gap = false;
         if (!first) {
@@ -220,8 +217,8 @@ struct Playback {
             gap = compare_samples(saturating_sub(elapsed, 1), clock, samples, pcm) > 0;
             if ((gap && (!segment || segment->possible_wrap(elapsed, samples, clock, audio_clock))) ||
                 compare_samples(saturating_add(elapsed, 1), clock, samples, pcm) < 0)
-                throw std::runtime_error("discontinuous Matroska " + audio_clock.codec + " timeline at byte " +
-                                         std::to_string(pos));
+                throw ooa::container::ReadError({ooa::container::Status::invalid_data, static_cast<std::uint64_t>(pos),
+                                                 "discontinuous Matroska " + audio_clock.codec + " timeline"});
         }
         if (segment && (first || gap) &&
             !segment->begin(bytes, pos, pts, first, static_cast<unsigned>(audio_clock.pcm.den)))

@@ -133,9 +133,7 @@ constexpr auto usage =
     "ooa probe [--units] [--require-fourth | --require-dynamic]\n"
     "          [--embedded-oamd | --oamd payload.bin [--anchor-au N --sample-offset S]] input.thd\n"
     "Inspect TrueHD FBA file headers as JSON Lines. No PCM decoding.\n"
-#ifdef OOA_TRUEHD_CONTAINERS
     "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
-#endif
     "--units includes minor syncs. --oamd compares declared slots against one raw OAMD payload.\n"
     "--embedded-oamd requires a matching in-band Evolution v0 payload and reports explicit offsets.\n"
     "At 48 kHz, time external updates relative to AU N (zero-based, including minor syncs)\n"
@@ -288,7 +286,6 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
               << R"(,"access_units":)" << units << R"(,"major_syncs":)" << majors
               << R"(,"nominal_samples":)" << units * map.samples_per_unit;
     if (stream) std::cout << R"(,"stream":)" << *stream << R"(,"byte_coordinates":"elementary")";
-#ifdef OOA_TRUEHD_CONTAINERS
     if (selection.segment) {
         const auto& container = source.container();
         const auto [num, den] = container.time_base();
@@ -296,7 +293,6 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
                   << R"(,"segment_pts":)" << container.segment_pts().value()
                   << R"(,"time_base":[)" << num << ',' << den << ']';
     }
-#endif
     if (embedded) std::cout << R"(,"embedded_oamd_payloads":)" << payloads;
     std::cout << R"(,"oamd_slots_checked":)" << (oamd || embedded ? "true" : "false") << "}\n";
     return std::cout.flush() ? 0 : 2;

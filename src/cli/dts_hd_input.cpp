@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dts_hd_input.hpp"
-#include "media.hpp"
+#include "../byte_order.hpp"
+#include "../container/iso_audio.hpp"
+#include "../container/reader.hpp"
 #include "../dts/hd_layout.hpp"
 #include <bit>
+#include <fstream>
+#include <stdexcept>
 #ifdef OOA_CLI_DTS
 #include "dts_raw.hpp"
 #include "../dts/core_span.hpp"
@@ -81,7 +85,7 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
         const auto count = base.samples + base.padding_samples();
         return {.bytes = unit.consumed_bytes, .rate = factor * base.sample_rate,
                 .frames = factor * count, .channels = 0, .kind = kind, .core_clock = true,
-                .core_rate = base.sample_rate, .core_frames = count};
+                .core_rate = base.sample_rate, .core_frames = count, .construction = embedded ? 3u : 0u};
     }
     if (unit.has_core() && has(xll)) {
         // Table E-2. The timing of the compatible Core and the lossless
@@ -101,7 +105,7 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
     return {.bytes = unit.consumed_bytes, .rate = factor * base.sample_rate,
             .frames = factor * base.samples, .channels = asset.channels, .kind = DtsHdKind::hra,
             .channel_mask = asset.channel_mask, .core_rate = base.sample_rate, .core_frames = base.samples,
-            .construction = base.in_exss && has(xxch) ? 20u : 0u};
+            .construction = construction_for(asset)};
 }
 
 // Table E-2. A multi-asset dtsh sample entry describes the first
@@ -135,7 +139,7 @@ void mixed_xll(const ooa::DtsAccessUnitResult &unit, std::span<const uint8_t> by
 #endif
 
 DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offset,
-                  std::optional<unsigned> presentation = {}, int container_rate = 0,
+                  std::optional<unsigned> presentation = {}, unsigned container_rate = 0,
                   ooa::dts::ExssStatics *history = nullptr) {
 #ifdef OOA_CLI_DTS
     auto unit = history ? ooa::dts::inspect_exss_chain(bytes, true, *history)
@@ -161,7 +165,7 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
             const auto &first = assets.front();
             entry = DtsSampleEntry{first.sample_rate, construction_for(first), first.channel_mask, hd.multiple_assets()};
         }
-        const auto rate = static_cast<unsigned>(container_rate);
+        const auto rate = container_rate;
         if (rate && rate != entry->rate && std::ranges::find(assets, rate, &ooa::DtsHdAsset::sample_rate) == assets.end())
             throw std::runtime_error("DTS-HD track rate does not match any asset");
     }
@@ -216,8 +220,46 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
 #endif
 }
 
-bool dts(const AVCodecParameters &codec) {
-    return codec.codec_type == AVMEDIA_TYPE_AUDIO && codec.codec_id == AV_CODEC_ID_DTS;
+// TS 102 114 E.2.2.3. The native index checks the ddts field lengths and
+// clock. Bind that description to the first physical asset and compare the
+// selected presentation's duration, which can use a different sample rate.
+void check_description(const ooa::container::AudioTrack &track, const DtsHdUnit &unit,
+                       TimedAudioInput::AuClock clock) {
+    if (track.sample_entry == "mp4a") {
+        if (!unit.core_clock || (unit.kind != DtsHdKind::core && unit.kind != DtsHdKind::dual_mono))
+            throw std::runtime_error("expected DTS Core in MPEG-4 audio sample entry");
+        return;
+    }
+    DtsSampleEntry entry{unit.rate, unit.construction, unit.channel_mask, false};
+    if (unit.directory_entry) entry = *unit.directory_entry;
+    else if (unit.core_clock && unit.kind != DtsHdKind::hra)
+        entry.construction = unit.kind == DtsHdKind::x96 ? 4u : unit.kind == DtsHdKind::es ? 2u : 1u;
+    else if (unit.kind == DtsHdKind::xll) entry.construction = 17;
+    else if (unit.kind == DtsHdKind::express) entry.construction = 18;
+
+    const auto [rate, construction, groups, multiple] = entry;
+    const bool core = construction == 1 || construction == 2 || construction == 4;
+    const auto expected = multiple ? "dtsh" : core ? "dtsc" : construction == 17 ? "dtsl" :
+                          construction == 18 ? "dtse" : "dtsh";
+    if (track.sample_entry != expected)
+        throw std::runtime_error("DTS-HD sample entry disagrees with the coded access unit");
+    const auto &data = track.decoder_config;
+    if (data.empty()) return; // Legacy single-asset dtse has no ddts.
+    if (track.sample_rate != rate)
+        throw std::runtime_error("DTS-HD ddts rate disagrees with the first asset");
+    // Tables E-5 and 7-10 share speaker group bits.
+    const auto layout = ooa::read_be<uint16_t>(data.data() + 17);
+    if (groups && layout && layout != groups)
+        throw std::runtime_error("DTS-HD ddts speaker groups disagree with the coded DTS bed");
+    const auto flags = data[13], modifiers = data[19];
+    const auto frames = ooa::container::dts_frame_samples(data);
+    // Table E-3. In-asset Core has no separate Core substream size or layout.
+    if (construction >= 19 && ((ooa::read_be<uint32_t>(data.data() + 13) >> 4) & 0xfffff) != (31u << 14))
+        throw std::runtime_error("expected DTS-HD in-asset CoreLayout 31 and CoreSize 0");
+    if (((flags >> 1) & 31u) != construction || bool(modifiers & 0x80) != multiple ||
+        (construction != 18 && (modifiers & 0x40)) ||
+        uint64_t{frames} * clock.rate != uint64_t{rate} * clock.frames)
+        throw std::runtime_error("DTS-HD ddts description disagrees with the coded access unit");
 }
 } // namespace
 
@@ -227,12 +269,16 @@ struct DtsHdInput::PacketCounter {
     std::deque<Interval> &intervals;
     ooa::dts::ExssStatics history{};
 
-    int64_t operator()(const AVPacket &packet, int rate, unsigned frames_per_au) {
-        std::span<const uint8_t> bytes(packet.data, packet.size);
+    int64_t operator()(std::span<const uint8_t> bytes, int64_t position,
+                       TimedAudioInput::AuClock clock, bool fragmented) {
+        const auto size = bytes.size();
         int64_t count = 0;
         while (!bytes.empty()) {
-            const auto unit = inspect(bytes, packet.pos, packet.size - bytes.size(), {}, 0, &history);
-            const auto frames = unit.samples_at(static_cast<unsigned>(rate), frames_per_au);
+            const auto unit = inspect(bytes, position, size - bytes.size(), {}, 0, &history);
+            // Two short Core AUs can sum to the nominal duration.
+            if (fragmented && unit.bytes != size)
+                throw std::runtime_error("expected one DTS-HD AU per fragmented MP4 sample");
+            const auto frames = unit.samples_at(clock.rate, clock.frames);
             intervals.push_back({static_cast<unsigned>(unit.bytes), frames});
             count += frames;
             bytes = bytes.subspan(unit.bytes);
@@ -263,24 +309,25 @@ DtsHdUnit dts_hd_unit(std::span<const uint8_t> bytes, std::optional<unsigned> pr
 DtsCoreFormat first_core_format(const std::filesystem::path &path, std::optional<unsigned> stream,
                                 std::optional<unsigned> presentation, std::optional<unsigned> mix_asset) {
 #ifdef OOA_CLI_DTS
-    // The main cursor validates the edits and fragment index once its
-    // output clock is known. Here only the first coding window is needed.
-    std::optional<InputFile> probe;
-    Packet packet;
-    std::ifstream file;
-    if (!stream) file.open(path, std::ios::binary);
-    if (stream || TimedAudioInput::recognizes(file)) {
-        probe.emplace(path, stream, PacketCodec{"DTS-HD", dts, nullptr, true});
-        packet = make_packet();
-    }
-    DtsRawInput raw(file, probe ? std::nullopt : ooa::dts::read_hd_file(file));
+    // A split Core needs its first complete coding window to establish
+    // the PCM clock. Read the indexed packets before applying any edits.
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const auto size = file.tellg();
+    if (size < 0) throw std::runtime_error("cannot open DTS input");
+    ooa::container::Reader probe(file, static_cast<uint64_t>(size));
+    const auto *track = stream || probe.file ? &probe.select(stream, {ooa::container::Codec::dts}) : nullptr;
+    std::vector<uint8_t> packet;
+    size_t next{};
+    DtsRawInput raw(file, track ? std::nullopt : ooa::dts::read_hd_file(file));
     std::span<const uint8_t> bytes;
     ooa::dts::CoreSpan span;
     ooa::dts::ExssSelection selection{presentation};
     for (;;) {
-        if (!probe) bytes = raw.next().unit;
-        else if (bytes.empty() && probe->read_demuxed(packet.get()))
-            bytes = {packet->data, static_cast<size_t>(packet->size)};
+        if (!track) bytes = raw.next().unit;
+        else if (bytes.empty() && next < track->packets.size()) {
+            probe.packet(*track, track->packets[next++], packet);
+            bytes = packet;
+        }
         if (bytes.empty()) throw std::runtime_error("DTS track ended before the first complete Core frame");
         auto unit = ooa::dts::inspect_exss_chain(bytes, true, selection.statics);
         if (unit.status != ooa::DtsProbeStatus::frame_ready) throw std::runtime_error(std::string(unit.error));
@@ -418,11 +465,12 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
 
 DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned> stream,
                        std::optional<unsigned> presentation, std::optional<DtsHdKind> selected)
-    : input_(path, stream, {"DTS-HD", dts, PacketCounter{intervals_}, true},
-             [this, &path, stream, presentation, selected](std::span<const uint8_t> first, int rate) {
-                 const auto unit = inspect(first, 0, 0, presentation, rate);
+    : input_(path, stream,
+             [this, &path, stream, presentation, selected](std::span<const uint8_t> first,
+                                                           const ooa::container::AudioTrack &track, bool movie) {
+                 const auto track_rate = track.sample_rate;
+                 const auto unit = inspect(first, 0, 0, presentation, track_rate);
                  if (!unit.rate) throw std::runtime_error("missing initial DTS-HD static fields");
-                 const auto track_rate = static_cast<unsigned>(rate);
                  // A standalone Core can advertise its base clock with
                  // embedded X96. ExSS tracks declare the asset clock even
                  // when this reader explicitly selects compatible Core.
@@ -436,19 +484,10 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
                  const auto ticks = uint64_t{unit.frames} * hz;
                  if (ticks % unit.rate) throw std::runtime_error("DTS-HD duration is not an integral number of samples");
                  const auto count = static_cast<unsigned>(ticks / unit.rate);
-                 TimedAudioInput::AuClock clock{hz, count};
-                 if (unit.directory_entry) {
-                     clock.dts = unit.directory_entry;
-                 } else if (unit.construction) {
-                     clock.dts = DtsSampleEntry{unit.rate, unit.construction, unit.channel_mask, false};
-                 } else if (unit.core_clock && unit.kind != DtsHdKind::hra) {
-                     const auto code = unit.kind == DtsHdKind::x96 ? 4u : unit.kind == DtsHdKind::es ? 2u : 1u;
-                     clock.dts = DtsSampleEntry{unit.rate, code, 0, false};
-                 } else if (unit.kind == DtsHdKind::xll) {
-                     clock.dts = DtsSampleEntry{unit.rate, 17, unit.channel_mask, false};
-                 }
+                 const TimedAudioInput::AuClock clock{hz, count};
+                 if (movie) check_description(track, unit, clock);
                  return clock;
-             }) {}
+             }, PacketCounter{intervals_}) {}
 
 std::span<const uint8_t> DtsHdInput::next() {
     if (remaining_.empty()) {
@@ -515,7 +554,6 @@ std::optional<uint64_t> DtsHdInput::map_byte(uint64_t byte) const {
 
 uint64_t DtsHdInput::source_offset() const {
     if (input_.matroska()) return elementary_ + offset_;
-    if (input_.packet_position() < 0) throw std::runtime_error("missing MP4 sample position");
-    return static_cast<uint64_t>(input_.packet_position()) + offset_;
+    return input_.packet_file_offset() + offset_;
 }
 } // namespace cli

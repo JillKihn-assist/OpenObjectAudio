@@ -95,7 +95,7 @@ libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配�
 | --- | --- | --- |
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，多个样本项，`stsz` 或 `stz2` 样本大小，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中 `iamf` 以外的样本项、速率不为 1 的 edit、其他容器（Matroska 等） |
-| 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）、FLAC（见 [FLAC](#flac)）与原生 AAC-LC（见 [AAC](#aac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | IAMF 未定义的编码；IAMF 不允许该编码的采样率或 AAC-LC 解码器配置；不含 FFmpeg 的配置中的 AAC-LC |
+| 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）、FLAC（见 [FLAC](#flac)）与原生 AAC-LC（见 [AAC](#aac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | IAMF 未定义的编码；IAMF 不允许该编码的采样率或 AAC-LC 解码器配置 |
 | 元素 | 对象元素（1 或 2 个对象）；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM，并绑定为场景模型的 HOA 元素 | 双耳声道元素与 9.1.6 以外的扩展布局到场景模型的绑定；可伸缩元素中的扩展布局；IAMF v2.0.0 保留的扩展码（见[扩展扬声器布局](#扩展扬声器布局)） |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画；可伸缩声道元素的 demixing、output gain 与 recon gain 由 libiamf 在重建中应用 | demixing 与 recon gain 参数不随帧导出 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
@@ -104,9 +104,9 @@ libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配�
 
 ## 适配器
 
-实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）在配置 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 时构建。CMake 核对两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。同一配置启用 `libooa` 的 [IAMF/OAR C ABI 1.3 接口](../HOST_API.md#iamfoar-的-c-接口)，接收原始描述符和时间单元；ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表（[说明](../HOST_API.md#描述符目录与-mp4-中的-iamf-轨abi-15)）。默认核心可独立构建，旧 ABI 1.1 与 1.2 的函数表前缀和既有 E-AC-3/JOC、ADM/BW64 行为保持兼容。
+实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）使用 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 构建，原生 AAC-LC 另需 `OOA_KISSFFT_PREFIX`。CMake 核对 IAMF 与 OAR 两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。同一配置启用 `libooa` 的 [IAMF/OAR C ABI 1.3 接口](../HOST_API.md#iamfoar-的-c-接口)，接收原始描述符和时间单元；ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表（[说明](../HOST_API.md#描述符目录与-mp4-中的-iamf-轨abi-15)）。默认核心可独立构建，旧 ABI 1.1 与 1.2 的函数表前缀和既有 E-AC-3/JOC、ADM/BW64 行为保持兼容。
 
-`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深、AAC-LC 的采样率）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否配置解码（未知 ID 为 `not_found`；本构建不解码的编码（解码 LPCM、Opus、FLAC，含 FFmpeg 的配方另支持 AAC-LC）、IAMF 不允许该编码的采样率、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码或采样率不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
+`describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深、AAC-LC 的采样率）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否配置解码（未知 ID 为 `not_found`；本构建不解码的编码（支持 LPCM、Opus、FLAC 和原生 AAC-LC）、IAMF 不允许该编码的采样率、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码或采样率不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
 
 `IamfReader` 按 `mix_presentation_id` 选择 presentation，未指定时为码流中第一个 mix presentation；两种情况都把所选 ID 交给 libiamf（libiamf 自行选择时优先立体声 presentation）。码流中没有该 ID 时返回 `not_found`，不改选其他 presentation。`IamfReader` 在工作线程串行使用：`push()` 缓存字节并解码每个完整时间单元，`pop()` 依次交付 `IamfFrame`，`finish()` 结束输入，`reset()` 丢弃全部状态（之后须从描述符 OBU 重新开始）。每帧包含：
 
@@ -221,7 +221,7 @@ libiamf 以固定的 libopus 解码 Opus 子流（IAMF 3.13.1 节）：每个子
 - seek：在流开头、预滚动刚好不到开头的第一帧、三个伪随机位置与最后一个样本处 seek，输出逐样本等于新建的 libopus 解码器从同一帧送入同一批包、丢弃同样样本的结果，长度与末尾裁剪不变。与从头解码比较：预滚动到达开头时相同；CELT 的预滚动至少把目标之后 200 ms 的误差能量减半，且这一段通过 Opus 一致性测试的 `opus_compare` 判据（质量不低于 0）；SILK 与 hybrid 只报告这一差别。
 - MP4：同一码流写成普通与分片 MP4，`roll` 组写在 `stbl`、各 `traf` 或版本 2 默认项中，或像 libiamf 的一致性素材那样只写组描述（推定归属），读出的距离都等于编码配置的 `audio_roll_distance`、全部样本归属；解码结果与原始序列相同，按读出的距离预滚动后在开头附近、中间与最后一个样本处 seek，起始帧与原始序列的 seek 相同，输出逐样本相同。
 
-[`ooa.iamf_opus_reference`](../../tests/iamf_opus_reference_tests.cpp) 使用[原版 FFmpeg 9.0.2 的测试前缀](../../third_party/ffmpeg/README.md#参考编解码器)，以 FFmpeg 自带的 Opus 解码器独立解码同一批包。测试按 IAMF OpusSpecific 请求两个输出平面，保证 HYBRID 的两路 CELT 延迟缓冲区均有存储。对单声道编码包，逐帧核对两路样本逐位相同后取一路。
+[`ooa.iamf_opus_reference`](../../tests/iamf_opus_reference_tests.cpp) 使用 [`--with-codec-reference` 启用的 FFmpeg 9.0.2 测试前缀](../../third_party/ffmpeg/README.md#参考编解码器)，以 FFmpeg 自带的 Opus 解码器独立解码同一批包。测试按 IAMF OpusSpecific 请求两个输出平面，保证 HYBRID 的两路 CELT 延迟缓冲区均有存储。对单声道编码包，逐帧核对两路样本逐位相同后取一路。
 
 从头解码与上述 seek 使用相同的预卷起点和裁剪范围。每段至少 480 个样本的输出须通过 RFC 6716 第 6 节的 `opus_compare` 判据（[移植](../../tests/fixtures/opus_compare.hpp)自 libopus 1.5.2，以 FFmpeg 输出为参考）。在 ±48 个样本内搜索最佳偏移。CELT 要求零偏移且信噪比至少 80 dB。SILK 和 hybrid 使用各自的重采样器，libopus 内置实现，FFmpeg 使用 libswresample。两者允许 ±3 个样本的偏移，在最佳位置要求信噪比至少 20 dB。
 
@@ -245,7 +245,7 @@ libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的
 
 **时间与裁剪**　原生合成每包交付一帧，向 libiamf 报告的附加延迟为 0。编码器的起始延迟和末尾填充由 IAMF 音频帧的 trim 表达，`codec_valid` 给出有效区间。按 §3.5 随机访问时，从目标前一帧开始送入，丢弃这一帧的输出以恢复 IMDCT 重叠。含 PNS 的频带随噪声序列的起点变化。
 
-**验收**　[无 FFmpeg 的 C 宿主](../../tests/iamf_native_aac_host.c)核对单声道、立体声、5.1、两种 MP4、预卷、错误恢复和独立子流的 PNS。Full 的 [AAC 参考测试](../../tests/iamf_aac_tests.cpp)用独立 FFmpeg 前缀产生和解码自写扫频包，分平面对比包含裁剪区的样本并检查有效输出与源信号的最佳偏移。
+**验收**　[原生 AAC-LC 的 C 宿主](../../tests/iamf_native_aac_host.c)核对单声道、立体声、5.1、两种 MP4、预卷、错误恢复和独立子流的 PNS。Full 加上 [`--with-codec-reference`](../../third_party/ffmpeg/README.md#参考编解码器) 后，[AAC 参考测试](../../tests/iamf_aac_tests.cpp)用独立 FFmpeg 前缀产生和解码自写扫频包，分平面对比包含裁剪区的样本并检查有效输出与源信号的最佳偏移。
 
 ## 命令行
 

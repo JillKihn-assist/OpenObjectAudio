@@ -31,10 +31,9 @@ jobs:
       - name: Native codec table tools
         run: brew install ffmpeg poppler
 
-      # Fetch only the pinned material paths. libiamf's code tree excludes
-      # the upstream conformance corpus.
+      # Include the pinned reference codecs for the IAMF Opus and AAC tests.
       - name: Fetch pinned materials
-        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials"
+        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --with-codec-reference
 
       # A new runner image needs a new primary key for rebuilt prefixes.
       - name: Identify runner image
@@ -62,7 +61,7 @@ jobs:
 
       - name: Build, test, install and consume the full SDK
         run: |
-          python3 tools/build_sdk.py build --variant release \
+          python3 tools/build_sdk.py build --variant release --with-codec-reference \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 3
           sdk="$RUNNER_TEMP/install/full-release"
@@ -117,7 +116,7 @@ jobs:
       - name: Rerun reuses every dependency
         run: |
           set -euo pipefail
-          python3 tools/build_sdk.py build --variant release \
+          python3 tools/build_sdk.py build --variant release --with-codec-reference \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 3 --skip-tests
           python3 - "$RUNNER_TEMP/build/full-release/ooa-sdk-build.json" <<'EOF'

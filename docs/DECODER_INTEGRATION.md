@@ -1,14 +1,12 @@
 # 基础解码与宿主接入设计
 
-E-AC-3 同步帧、元数据位区间与子流绑定由 OOA 解析。[原生 PCM 后端](formats/eac3-joc.md#原生-pcm-后端)使用 KISS FFT 进行合成。Full 默认采用 FFmpeg 9.0.2 的浮点解码器。场景重构与渲染由 OOA 完成。公开类型、状态与所有权见[宿主接口](HOST_API.md)。
+OOA 从 AC-3 / E-AC-3 同步帧还原基础声道 PCM，定位元数据并绑定子流。[原生 PCM 后端](formats/eac3-joc.md#原生-pcm-后端)使用双精度 KISS FFT 进行合成。JOC 重构、场景绑定和渲染分别报告结果。公开类型、状态与所有权见[宿主接口](HOST_API.md)。
 
-## 依赖选择
+## 输入路径
 
-容器由宿主或可选的 libavformat 文件层解封装。核心接收访问单元和时间信息，容器裁剪与编辑列表在渲染后按样本应用。依赖版本与构建配置见[后端配方](../third_party/ffmpeg/README.md)。
-
-FFmpeg[许可说明](https://ffmpeg.org/legal.html)区分默认LGPL与启用GPL部件后的构建。分发配置应固定源码提交/归档哈希、完整configure选项、许可证、对应源码与修改记录。以LGPL构建为目标时使用独立最小配置，保留eac3 decoder、所需parser、avcodec/avutil；根据是否承担容器读取再启用avformat。实际构建后查询有效license/configuration并复核依赖闭包。
-
-2026-11-28本机可用的FFmpeg 9.0.2 Homebrew构建启用了`--enable-gpl --enable-version3`及多个外部codec。该二进制用于离线探针；生产依赖的构建与分发资格单独验收。
+- 宿主自行解封装时，向核心提交完整访问单元（AU）或连续字节流。宿主负责容器编辑、跳转和播放队列。
+- CLI 和 [`libooa_io`](FILE_IO.md) 共用[原生读取器](../src/container/reader.cpp)解析 MOV、MP4 和 Matroska，按包索引读取压缩数据。文件层按源样本时钟处理编辑列表和块级裁剪。各入口的格式范围见[支持矩阵](SUPPORT.md#载体与节目)。
+- [外部 PCM 对照](formats/eac3-joc.md#原生-pcm-验证)单独调用 FFmpeg 命令行。标准 SDK 的构建依赖见[材料清单](SDK_BUILD.md#外部材料)。
 
 ## EMDF 承载与节目解码
 
@@ -16,69 +14,54 @@ FFmpeg[许可说明](https://ffmpeg.org/legal.html)区分默认LGPL与启用GPL�
 
 早期日志探针在 Apple 样本的 3,076 个 AU 中均定位到第三个音频块的 skip 字段，auxdatae 均为 0。首个字段位于同步帧第 9478 位，长度 226 字节，包含 4 字节同步头和 222 字节容器。全片起点覆盖全部八种字节内偏移。
 
-[解码工作线程](../src/backends/eac3_decoder.cpp)按编码源维护独立的合成历史。[FFmpeg 适配器](../src/backends/ffmpeg_pcm.cpp)使用独立的 libavcodec 上下文。普通 ID 0 同步帧按原样提交。独立节目 ID 1…7、dependent 或需要显式语法的帧使用临时解码副本，保留编码音频并更新受影响的块位置、帧长与 CRC。诊断和元数据的位坐标始终指向原始输入。启用 `cons_noisegen` 时，抖动种子由实际提交的包决定，重封装可能改变低电平噪声。动态增益在 OOA 中按块处理重叠区，浮点舍入可与解码器内部施加增益的结果略有差异。
+[解码器](../src/backends/eac3_decoder.cpp)按原生 ID 0…7 选择一个独立节目及其至多八个依赖子流，支持 AC-3 核心与 E-AC-3 依赖子流的组合。整个 AU 先验证分帧和组内顺序，随后只对选中节目检查 CRC、解码并记录元数据。各编码源独立保存噪声、窗重叠和增益历史。
 
-OOA 按原生 ID 0…7 选择一个独立节目和至多八个 ID 0…7 dependent，包括普通 AC-3 core 与 E-AC-3 dependent 的组合。每子流持有独立噪声及音频历史，按原生 channel map 执行新增或替换；AC-3 的两个 CRC 分区分别验证。多个 dependent 的最后一个提供扩展呈现的 DRC，前序 dependent 保持相应增益字段缺席。每个编码源独立维护 overlap、窗和噪声历史；dependent 可替换 independent 的对应位置，dependent 之间位置相争及多 dependent 双单声道按支持边界返回诊断。最终基础呈现最多 16 个具名位置。未选节目通过完整 AU 结构验证后跳过，所选原始字节、CRC 和身份保持原值。相关源码：[parser限制](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3_parser.c#L130)、[音频block skip入口](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1262)、[dependent处理](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L1550)。
-
-明确选择公开接口、最小受控补丁或有限补充解析后，固定版本/补丁/许可与维护范围。完整音频语法状态继续归基础后端，源字段定界与payload语义的所有权分别记录。承载位置的支持清单包含auxdata、skipfld及实际覆盖向量。
+依赖子流按原始声道映射增加或替换位置。最终呈现最多 16 个具名位置。两个依赖子流争用同一位置，或多依赖子流组中出现双单声道时，解码器按[节目拓扑](PROFILE.md#排除项与诊断)报告原因。
 
 ## 访问单元与时间轴
 
-载体层将输入字节聚合为完整AU，保留原始字节、输入偏移、子流身份、sample rate、block count以及容器PTS/timebase。E-AC-3独立与依赖子流的组合按照创建时presentation selector建立；default选择Programme 1，source_id表达原生independent substream ID。每个session输出一个所选节目及其适用dependent substreams，公共PresentationId在解析后报告。选择超出 0…7 或已确认不存在时返回明确 unsupported 原因；动态切换采用新session/epoch。一个容器packet与一个AU之间的关系由实际解析确定。
+[解码会话](../src/decoder_session.cpp)在创建时选定节目，默认独立 ID 为 0。帧中的 `presentation_source_id` 为原生 ID，`presentation_id` 为原生 ID 加一。切换节目需要新会话和新 epoch。选择值超出 0…7 或已确认节目缺席时，返回 `OOA_UNSUPPORTED`。
 
-基础解码和EMDF/JOC/OAMD解析消费同一AU标识。送入FFmpeg的输入使用符合其padding要求的拥有型packet。每次收取实际AVFrame，读取`nb_samples`、sample rate、`ch_layout`和格式，再建立输出时间区间。PTS缺失时从已知AU样本长度累计，保留“推导时间”标记。
+基础 PCM 与 EMDF、JOC、OAMD 解析共用 AU 标识。时间组的起点对应独立 ID 0，同组各节目沿用该时间锚点。来源字节位置指向所选节目。媒体时间用有理数表示，后续时间按源采样率和样本数外推。帧内更新保留样本偏移和作用区间。详见[帧、时间和输出](HOST_API.md#帧时间和输出)。
 
-内部时间以源采样率下的64位样本索引表示；容器时间通过有理数转换一次进入该域。metadata更新保留AU内样本偏移与作用区间。基础codec延迟、JOC分析/合成滤波延迟和renderer延迟分别计量，随后组合成已验证的时序关系。
+解码有效区间 `codec_valid` 的两端分别标记是否已知。解码器与渲染器先处理预卷和填充以建立历史，交付时才将有效区间、容器可听区间和请求范围求交。裸流的有效内容长度可能未知，滤波延迟和尾部另计。
 
-为每个对象PCM区间保存来源AU、重构行和对应metadata区间。绑定根据公开规范的对象essence/定时metadata合同及独立语义向量建立，实际profile兼容与跨实现对照另行报告。完整JOC场景消费非LFE重构essence与已对齐的LFE；对象分支的clip gain在QMF之前作用于全部基础输入和LFE，独立基础呈现保留原PCM。基础PCM承担downmix重构输入或独立基础呈现，普通bed对象按重构绑定取信号。每份贡献只进入目标呈现一次。兼容层PCM可作为显式选择的能力输出，其speaker身份和对象PCM分别描述。
+## dialnorm、DRC 和重构输入
 
-帧的codec_valid区间只包含codec证据可确定的信息；raw内容终点未知时保留unknown。容器首尾trim和复杂edit list保持在宿主，按renderer提供的源sample映射与codec区间、seek目标区间求交。所有必要preroll/padding先进入JOC与renderer历史，最终消费阶段再裁剪一次。后端自动skip样本的策略必须显式控制，并证明保留了所选profile所需历史。
+[基础解码选项](../src/backends/eac3_decoder.hpp)默认采用 `drc_scale=0`、`heavy_compr=false`、`target_level=0` 与 `cons_noisegen=true`。C 会话使用这组默认值，帧的增益记录报告前三项。噪声种子来自恢复标准字节序的原始同步帧。
 
-## dialnorm、DRC和重构输入
+各源独立保留 dialnorm。存在多个依赖子流时，最后一个提供扩展呈现的动态范围词。内部启用动态增益时，解码器按 KBD 窗分离相邻音频块的重叠分量，分别施加增益后合成。
 
-FFmpeg eac3浮点解码器的已核验选项包括`drc_scale`、`heavy_compr`、`target_level`、`cons_noisegen`和`downmix`。官方[DRC说明](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/doc/decoders.texi)与固定版本[基础解码](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c)、[E-AC-3解码](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/eac3dec.c)源码共同作为选项语义依据。
+[对象分支](formats/eac3-joc.md#对象分支的-clip-gain)在 QMF 分析前恢复 clip gain。独立 LFE 采用相同增益并按滤波延迟对齐。基础呈现保留原 PCM。普通床与动态对象按[重构行绑定](formats/joc-scene-binding.md)取信号，渲染器再应用 OAMD 对象增益。
 
-| 阶段 | 初始评估配置 | 保留的信息与验证要求 |
-| --- | --- | --- |
-| JOC重构输入 | `drc_scale=0`、`heavy_compr=0`、`target_level=0`，原生声道布局 | 保留coded dialnorm/DRC、每块时序及原始AU；先验证规范要求的重构输入增益域 |
-| 数值回归 | 显式设置`cons_noisegen`并记录取值 | 用含噪声工具的码流验证确定性及精度；选项存在本身仅证明可配置 |
-| 兼容层监听输出 | 显式选定dialnorm target与DRC策略 | 记录实际应用的增益；与对应策略的参考PCM比较 |
-| 对象渲染输出 | 根据已验证的元数据语义应用增益一次 | 增益的作用对象、作用时间与非线性处理位置均需有向量证明 |
+### 旧版 FFmpeg 9.0.2 测量
 
-重构前的动态增益或downmix可能改变JOC所需输入关系。初始策略是保留未处理的原生基础PCM和编码元数据，在重构语义验证后确定响度/动态范围的应用位置。每对象增益、逐块DRC与最终限幅的交换关系需要单独验证；全局增益可以交换的数学性质无法直接推广到这些处理。
+2026-11-28 的 Homebrew 命令行探针使用启用了 `--enable-gpl --enable-version3` 的本机构建。自写六声道 E-AC-3 音调采用 dialnorm 为 −27 的设置。将 `target_level` 从 0 改为 −31 后，RMS 为原来的 0.6299605363，符合当时实现的 `2^(-4/6)`。1 秒 48 kHz 输入产生 49,152 帧。
 
-本地自写6声道音调的普通E-AC-3探针采用dialnorm=-27。`target_level=0`与`target_level=-31`的输出RMS比为0.6299605363，符合该版本实现的`2^(-4/6)`；这也表明该实现的dB近似需要纳入跨codec误差解释。1秒48 kHz输入得到49,152个解码frames，说明raw elementary stream的有效内容长度与codec输出长度需要分别保存。该探针验证选项效应，JOC增益等价与动态DRC向量仍待完成。
+同一输入在旧版 libavcodec 探针中设置 `target_level=-31`、`cons_noisegen=1` 后，调用 [`avcodec_flush_buffers`](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L150) 令两项读回 0，重放 PCM 发生变化。重新应用配置或重建上下文后，重放结果逐样本一致。该记录仅描述当时的解码器及这条输入。
 
-## reset与依赖准入
+## 流式状态、跳转与取消
 
-FFmpeg的[send/receive协议](https://ffmpeg.org/doxygen/trunk/group__lavc__encdec.html)允许一个输入产生零个或多个输出；`EAGAIN`要求切换送入/收取方向。EOF向decoder发送空packet并收取至EOF。reset/seek需要清理codec内部历史。
-
-固定版本9.0.2存在必须处理的reset行为：对上述自写6声道流设置`target_level=-31`和`cons_noisegen=1`，调用`avcodec_flush_buffers`后两项读回0，重放PCM与首次解码不同。其[ac3_decode_flush](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/ac3dec.c#L150)清零context后部，与探针观察相符。
-
-同一探针的两种恢复路径均得到逐样本一致结果：flush后重新应用全部显式配置；释放context并以同一配置重新创建。初次接入优先在工作线程重建context，将配置应用集中到初始化流程。后续若采用flush优化，须覆盖每个使用中的选项、codec状态与真实编码工具组合，并固定具有该行为保证的依赖版本。一个普通6声道样本的结果限定于该样本。
-
-## 流式状态、seek和取消
-
-一个session的可变操作由宿主工作线程串行调用。核心处理输入字节、AU与PCM；文件I/O和任务调度由宿主负责。
+同一会话的可变操作由宿主工作线程串行调用。核心处理输入字节、AU 与 PCM。文件访问由宿主或文件组件负责。
 
 | 操作/结果 | 建议语义 |
 | --- | --- |
 | push | 创建时固定AU或byte stream模式；AU原子接受0或全长，byte stream返回准确消费前缀，重试从未消费位置开始 |
 | need_input | 已接受的输入等待后续字节/AU；正常进度状态 |
-| need_output | 输出队列达到已配置容量，本次消费0字节；宿主先receive再重试相同输入 |
+| need_output | 仍有输入、配置或输出待处理，本次消费 0 字节。宿主先调用 receive 再重试相同输入 |
 | finish/drain | finish记录持久input_closed事实，可在ConfigPending时调用且幂等；receive处理已接受输入/配置和尾部，最终END |
 | reset | decoder清理输入残片、基础codec/QMF/预测历史、metadata缓存及内部待输出项，并重新应用创建时策略；宿主另行协调renderer reset和自己的输出队列，统一设置新epoch |
 | seek | 宿主定位可恢复点，reset后预解码，按源样本索引丢弃目标之前输出；保留preroll期间metadata更新 |
 | cancel | 宿主递增generation/epoch并停止投递；有界调用结束后丢弃旧epoch的播放结果，再reset或销毁；已移交frame仍保持内存有效 |
 | config_changed | 首次与后续配置均由receive交付；pending_config返回类型化config_id/sample rate/呈现/语义/容量；匹配ID确认后继续，保留已接受数据及EOF事实 |
 
-seek恢复点需要能够初始化当前profile的codec与对象历史。精确preroll长度、JOC参数复用和滤波收敛在真实向量上测定；单个AU可解析性与随机访问能力分别报告。取消标志与重建context均在工作线程消费；实时音频线程只读取已准备的PCM。
+恢复点需要能重建解码、JOC 和渲染历史。宿主调用核心时自行管理取消和旧 epoch 的队列，调用文件接口时可用[跳转取消回调](FILE_IO.md#时间与错误)。实时音频线程只读取已准备的 PCM。
 
 ## 错误分类与输出真实性
 
 错误类别与数值统一采用[API设计](API_DESIGN.md)：参数/状态错误、corrupt、truncated、unsupported、binding unresolved、resource limit、out of memory及dependency error。need input/output、config changed与end属于正常控制结果。取消在首期由宿主epoch与有界调用完成。
 
-错误报告含稳定类别、字节/bit/AU偏移、特性标识及底层诊断码。decoder数据路径的unsupported、binding、资源/内存、语法或后端失败统一进入Error，准确报告接受量并清理内部待输出项；已移交frame继续有效。renderer在完整slice预检失败时保持状态；执行中失败使本次全块PCM失效并进入Error。宿主通过reset或销毁恢复，具体规则以API失败表为准。数据损坏策略采用明确的fail或conceal配置；被隐藏/替代的区间随输出标记，使测试能够分辨正常解码与错误掩蔽。未知绑定状态不改变为resolved；宿主可明确选择基础声道播放能力。
+诊断给出失败阶段和可用的字节、位、AU 或样本位置。解码数据路径失败后，宿主使用新 epoch 重置或销毁会话，已交付帧继续有效。需要基础声道 PCM 时，宿主显式选择 `OOA_BASE_AUDIO`。[绑定失败](PROFILE.md#排除项与诊断)与基础解码失败各有独立的状态和阶段。
 
 ## Decoder所有权约束
 

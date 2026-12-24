@@ -93,16 +93,32 @@ void interleaved() {
     append(stbl, full("co64", 0, 0, words({2, 0, 24, 0, 62})));
     append(stbl, full("stss", 0, 0, words({2, 1, 3})));
     auto movie = full("mvhd", 0, 0, words({0, 0, 90000, 8640}));
-    append(movie, track_box(7, 90000, video_entry(), 1, empty_tables(), {}, "vide"));
-    append(movie, track_box(3, 48000, sound("sowt", {}), 1, empty_tables(), {}));
+    append(movie, track_box(7, 90000, video_entry(), 1, empty_tables(),
+                            box("udta", box("name", {'F', 'i', 'l', 'm', 0})), "vide"));
+    auto pcm = track_box(3, 48000, sound("sowt", {}), 1, empty_tables(), {});
+    const auto tkhd = std::ranges::search(pcm, std::string_view("tkhd"));
+    tkhd.end()[3] = 6; // in_movie and in_preview, disabled
+    const auto mdhd = std::ranges::search(pcm, std::string_view("mdhd"));
+    mdhd.end()[20] = mdhd.end()[21] = 0; // QuickTime English
+    append(movie, pcm);
     append(movie, track_box(14, 90000, ec3, 1, stbl, edit_list()));
     append(movie, track_box(99, 48000, mlpa, 1, tables(46, 40), {}));
     append(bytes, box("moov", movie));
     const auto file = parse(bytes, 24, 76);
     CHECK(file.status == Status::ok && file.track_count == 4 && file.movie_timescale == 90000);
+    CHECK(file.other_tracks.size() == 1);
+    const auto& video = file.other_tracks.front();
+    CHECK(video.index == 0 && video.track_id == 7 && video.media_type == "video" && video.is_default);
+    CHECK(video.name == "Film" && video.language == "und" && video.timescale == 90000);
+    CHECK(video.codec_name == "h264" && video.sample_entry == "avc1" && video.packets.empty());
     CHECK(file.tracks.size() == 3 && file.tracks[0].index == 1 && file.tracks[0].status == Status::unsupported);
+    const auto& unsupported = file.tracks[0];
+    CHECK(!unsupported.is_default && unsupported.language == "eng" && unsupported.codec == Codec::unknown);
+    CHECK(unsupported.codec_name == "pcm_s16le" && unsupported.channels == 2 && unsupported.sample_rate == 48000);
     const auto& track = file.tracks[1];
     CHECK(track.index == 2 && track.track_id == 14 && track.codec == Codec::eac3 && track.status == Status::ok);
+    CHECK(track.is_default && !track.encrypted);
+    CHECK(track.declared_channels == 2 && track.channels == 6);
     CHECK(track.timescale == 90000 && track.sample_rate == 48000 && track.language == "und");
     CHECK(track.edits.size() == 3 && track.edits[0].media_time == -1 && track.edits[1].media_time == 631 &&
           track.edits[1].segment_duration == 2 && track.edits[2].media_time == 3);
@@ -183,8 +199,12 @@ void descriptions() {
         const Bytes config{0x10, 0x3d, 0xe0};
         const auto track = one(sound("ac-3", box("dac3", config), version), tables(16, 1536));
         CHECK(track.status == Status::ok && track.codec == Codec::ac3 && track.decoder_config == config);
-        CHECK(track.sample_rate == 48000 && track.channels == (version == 2 ? 6 : 2));
+        CHECK(track.sample_rate == 48000 && track.declared_channels == (version == 2 ? 6 : 2));
+        CHECK(track.channels == 6);
     }
+    const auto two = box("dec3", {0x0e, 1, 0x20, 0x02, 0, 0x20, 0x0f, 0});
+    const auto primary = one(sound("ec-3", two), tables(16, 1536));
+    CHECK(primary.status == Status::ok && primary.channels == 1 && primary.declared_channels == 2);
     Bytes description(10);
     description[0] = 0x10;
     const auto high = one(sound("mlpa", box("dmlp", description), 0, 96000), tables(16, 40));
@@ -202,6 +222,45 @@ void descriptions() {
     CHECK(one(sound("dtse", {}), tables(16, 4096)).status == Status::ok);
 }
 
+void directory_metadata() {
+    const auto table = tables(16, 1536);
+    const auto title = box("udta", box("name", {0xe6, 0x97, 0xa5, 0xe8, 0xaa, 0x9e}));
+    auto track = track_box(5, 48000, ec3, 1, table, title);
+    const auto mdhd = std::ranges::search(track, std::string_view("mdhd"));
+    mdhd.end()[20] = 0;
+    mdhd.end()[21] = 11; // QuickTime Japanese
+    const auto read = [&] {
+        auto movie = full("mvhd", 0, 0, words({0, 0, 48000, 1536}));
+        append(movie, track);
+        auto file = box("wide", {});
+        append(file, box("mdat", Bytes(16)));
+        append(file, box("moov", movie));
+        return parse(file, 16, 32).tracks.at(0);
+    };
+    const auto legacy = read();
+    CHECK(legacy.name == "\xe6\x97\xa5\xe8\xaa\x9e" && legacy.language == "jpn");
+
+    // Append elng as a sibling of mdhd in the final mdia box.
+    append(track, full("elng", 0, 0, {'j', 'a', '-', 'J', 'P', 0}));
+    const auto mdia = std::ranges::search(track, std::string_view("mdia")).begin() - 4;
+    for (auto first : {track.begin(), mdia}) {
+        const auto size = words({static_cast<std::uint32_t>(track.end() - first)});
+        std::copy(size.begin(), size.end(), first);
+    }
+    CHECK(read().language == "ja-JP");
+    std::ranges::search(track, std::string_view("name")).end()[0] = 0xff;
+    std::ranges::search(track, std::string_view("elng")).end()[4] = 0xff;
+    const auto invalid = read();
+    CHECK(invalid.language == "jpn" && invalid.name.empty() && invalid.packets.size() == 1);
+
+    const auto integer = one(sound("ipcm", full("pcmC", 0, 0, {1, 24})), table);
+    const auto floating = one(sound("fpcm", full("pcmC", 0, 0, {0, 32})), table);
+    CHECK(integer.codec_name == "pcm_s24le" && integer.bit_depth == 24 && integer.status == Status::unsupported);
+    CHECK(floating.codec_name == "pcm_f32be" && floating.bit_depth == 32 && floating.status == Status::unsupported);
+    const auto quicktime = one(sound("in24", box("enda", {0, 1}), 1), table);
+    CHECK(quicktime.codec_name == "pcm_s24le" && quicktime.status == Status::unsupported);
+}
+
 void descriptors() {
     // ES, DecoderConfig and SL descriptors in the four-byte size form.
     Bytes descriptors{3, 0x80, 0x80, 0x80, 27, 0, 1, 0, 4, 0x80, 0x80, 0x80, 13, 0xa9, 0x15};
@@ -210,9 +269,16 @@ void descriptors() {
     const auto read = [&] { return one(sound("mp4a", full("esds", 0, 0, descriptors)), tables(16, 512)); };
     const auto core = read();
     CHECK(core.status == Status::ok && core.codec == Codec::dts && core.packets.size() == 1);
-    descriptors[13] = 0x40; // AAC
-    CHECK(read().status == Status::unsupported);
-    descriptors[13] = 0xa9;
+    auto dts = descriptors;
+    descriptors[13] = 0x40; // MPEG-4 Audio without a DecoderSpecificInfo.
+    const auto unknown = read();
+    CHECK(unknown.status == Status::unsupported && unknown.codec_name.empty());
+    descriptors[4] += 4;
+    descriptors[12] += 4;
+    descriptors.insert(descriptors.begin() + 26, {5, 2, 0x11, 0x90}); // AAC LC at 48 kHz, stereo
+    const auto aac = read();
+    CHECK(aac.status == Status::unsupported && aac.codec_name == "aac" && aac.packets.empty());
+    descriptors = std::move(dts);
     descriptors[7] = 0x40; // ES URL
     CHECK(read().status == Status::unsupported);
     descriptors[7] = 0;
@@ -272,11 +338,13 @@ void boundaries() {
     }
     auto protected_data = standard;
     append(protected_data, full("senc", 0, 0, words({1})));
-    CHECK(one(ec3, protected_data).status == Status::unsupported);
-    CHECK(one(sound("enca", {}), standard).status == Status::unsupported);
     auto protected_config = dec3;
     append(protected_config, box("sinf", {}));
-    CHECK(one(sound("ec-3", protected_config, 2), standard).status == Status::unsupported);
+    for (const auto& protected_track : {one(ec3, protected_data), one(sound("enca", {}), standard),
+                                        one(sound("ec-3", protected_config, 2), standard)}) {
+        CHECK(protected_track.status == Status::unsupported && protected_track.encrypted);
+        CHECK(protected_track.packets.empty() && protected_track.sample_rate == 48000);
+    }
     const auto fast = box("edts", full("elst", 0, 0, words({1, 40, 0, 131072})));
     CHECK(one(ec3, standard, fast).status == Status::unsupported);
     const auto jump = box("edts", full("elst", 0, 0, words({1, 0, 0, 65536})));
@@ -294,6 +362,7 @@ int main() {
     interleaved();
     wide_offsets();
     descriptions();
+    directory_metadata();
     descriptors();
     media_endpoints();
     boundaries();

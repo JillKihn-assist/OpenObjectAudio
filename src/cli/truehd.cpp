@@ -22,13 +22,12 @@ TruehdSource truehd_source(const fs::path& path, std::optional<unsigned> stream,
     input.clear();
     input.seekg(0);
     if (!TruehdContainer::recognizes(input)) return TruehdSource::other;
-    auto context = open_input(path, true);
+    const auto context = open_input(path);
     bool truehd = false, ac3 = false;
-    for (unsigned i = 0; i < context->nb_streams; ++i) {
-        if (stream && i != *stream) continue;
-        const auto& codec = *context->streams[i]->codecpar;
-        truehd |= codec.codec_type == AVMEDIA_TYPE_AUDIO && codec.codec_id == AV_CODEC_ID_TRUEHD;
-        ac3 |= supported_audio(codec);
+    for (const auto &track : context.file().tracks) {
+        if ((stream && *stream != track.index) || track.encrypted) continue;
+        truehd |= track.codec == ooa::container::Codec::truehd;
+        ac3 |= supported_audio(track);
     }
     if (truehd && ac3 && !available) return TruehdSource::other;
     if (truehd && ac3) throw std::runtime_error("multiple supported audio tracks; select one with --stream N");

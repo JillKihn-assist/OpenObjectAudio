@@ -22,7 +22,7 @@ constexpr std::uint32_t code(const char (&s)[5]) {
            std::uint32_t(std::uint8_t(s[2])) << 8 | std::uint32_t(std::uint8_t(s[3]));
 }
 
-enum class Issue { invalid_data, unsupported, read_error, not_mp4 };
+enum class Issue { invalid_data, unsupported, encrypted, read_error, not_mp4 };
 
 struct Failure {
     Issue status;
@@ -33,6 +33,9 @@ struct Failure {
         using Status = decltype(result.status);
         switch (status) {
         case Issue::invalid_data: result.status = Status::invalid_data; break;
+        case Issue::encrypted:
+            if constexpr (requires { result.encrypted; }) result.encrypted = true;
+            [[fallthrough]];
         case Issue::unsupported: result.status = Status::unsupported; break;
         case Issue::read_error: result.status = Status::read_error; break;
         case Issue::not_mp4: result.status = Status::not_mp4; break;
@@ -151,10 +154,10 @@ inline void version_zero(Cursor& c) {
     if (c.u32()) fail(Issue::unsupported, c.offset() - 4, "unknown MP4 box version or flags");
 }
 
-inline unsigned time_version(Cursor& c) {
-    const auto version = full_box(c).version;
-    if (version > 1) fail(Issue::unsupported, c.offset() - 4, "unknown MP4 time field version");
-    return version;
+inline FullBox time_header(Cursor& c) {
+    const auto header = full_box(c);
+    if (header.version > 1) fail(Issue::unsupported, c.offset() - 4, "unknown MP4 time field version");
+    return header;
 }
 
 // The child boxes in the rest of a body.
@@ -267,7 +270,7 @@ struct Parser {
         const auto* mvhd = unique_box(boxes, code("mvhd"));
         if (!mvhd) invalid(moov.offset, "no mvhd box");
         auto c = mvhd->cursor();
-        c.skip(time_version(c) == 1 ? 16 : 8);
+        c.skip(time_header(c).version == 1 ? 16 : 8);
         file.movie_timescale = c.u32();
         if constexpr (requires { format.movie_metadata(boxes); }) format.movie_metadata(boxes);
         if (const auto* mvex = unique_box(boxes, code("mvex"))) {
@@ -305,7 +308,9 @@ struct Parser {
         const auto* tkhd = unique_box(boxes, code("tkhd"));
         if (tkhd) {
             auto t = tkhd->cursor();
-            t.skip(time_version(t) == 1 ? 16 : 8);
+            const auto header = time_header(t);
+            if constexpr (requires { summary.is_default; }) summary.is_default = (header.flags & 1) != 0;
+            t.skip(header.version == 1 ? 16 : 8);
             summary.track_id = t.u32();
         }
         const auto* mdia = unique_box(boxes, code("mdia"));
@@ -332,39 +337,40 @@ struct Parser {
         if constexpr (requires { summary.sample_entries; }) {
             for (const auto& entry : entries) summary.sample_entries.push_back(fourcc(entry.type));
         }
-        if (!format.select(file, summary, entries)) return;
+        const bool selected = format.select(file, summary, entries);
+        constexpr bool directory = requires { format.track_metadata(summary, boxes, media, c); };
+        if (!selected && !directory) return;
         try {
             if (header) fail(Issue::unsupported, stsd->offset, "unsupported stsd version or flags");
             if (entry_count != entries.size()) invalid(stsd->offset, "stsd entry count differs from its entries");
             if (!tkhd) invalid(trak.offset, "no tkhd box");
-            audio_track(static_cast<std::uint32_t>(summary.track_id), index, media, *mdia, info, *stbl,
-                        table, entries, boxes);
+            const auto* mdhd = unique_box(media, code("mdhd"));
+            if (!mdhd) invalid(mdia->offset, "no mdhd box");
+            auto m = mdhd->cursor();
+            const auto wide = time_header(m).version == 1;
+            m.skip(wide ? 16 : 8);
+            const auto timescale = m.u32();
+            if (!timescale) invalid(mdhd->offset, "zero media timescale");
+            if constexpr (directory) {
+                const auto duration = wide ? m.u64() : m.u32();
+                summary.media_duration = duration == (wide ? UINT64_MAX : UINT32_MAX) ? 0 : duration;
+                summary.timescale = timescale;
+                format.track_metadata(summary, boxes, media, m);
+            }
+            if (selected) audio_track(index, timescale, info, *stbl, table, entries, boxes);
         } catch (const Failure& failure) {
             // The other tracks stay readable.
             failure.report(summary);
         }
     }
 
-    void audio_track(std::uint32_t id, std::uint32_t index, const std::vector<Box>& media, const Box& mdia,
-                    const std::vector<Box>& info, const Box& stbl, const std::vector<Box>& table, const std::vector<Box>& entries,
-                    const std::vector<Box>& trak) {
+    void audio_track(std::uint32_t index, std::uint32_t timescale, const std::vector<Box>& info, const Box& stbl,
+                     const std::vector<Box>& table, const std::vector<Box>& entries, const std::vector<Box>& trak) {
+        auto& summary = file.all_tracks[index];
         Track out;
         out.index = index;
-        out.track_id = id;
-        const auto* mdhd = unique_box(media, code("mdhd"));
-        if (!mdhd) invalid(mdia.offset, "no mdhd box");
-        auto m = mdhd->cursor();
-        const auto wide = time_version(m) == 1;
-        m.skip(wide ? 16 : 8);
-        out.timescale = m.u32();
-        if (!out.timescale) invalid(mdhd->offset, "zero media timescale");
-
-        auto& summary = file.all_tracks[index];
-        if constexpr (requires { format.track_metadata(summary, trak, m); }) {
-            const auto duration = wide ? m.u64() : m.u32();
-            summary.media_duration = duration == (wide ? UINT64_MAX : UINT32_MAX) ? 0 : duration;
-            format.track_metadata(summary, trak, m);
-        }
+        out.track_id = static_cast<std::uint32_t>(summary.track_id);
+        out.timescale = timescale;
         format.configure(out, summary, info, entries);
         edits(trak, out);
         const auto end_time = sample_table(table, out);
@@ -435,7 +441,7 @@ struct Parser {
 
         if (const auto* ctts = unique_box(table, code("ctts"))) {
             auto c = ctts->cursor();
-            time_version(c);
+            time_header(c);
             const auto runs = c.u32();
             if (c.remaining() != 8ULL * runs) invalid(ctts->offset, "ctts entry count");
             std::uint64_t timed = 0;

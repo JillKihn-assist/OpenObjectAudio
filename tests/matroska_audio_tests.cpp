@@ -30,12 +30,12 @@ string field(std::uint32_t id, const string& body) {
     return bytes(id, static_cast<unsigned>(std::bit_width(id) + 7) / 8) + vint(body.size()) + body;
 }
 
-string entry(unsigned number, const string& codec, const string& extra = {}) {
+string entry(unsigned number, const string& codec, const string& extra = {}, const string& audio = {}) {
     const auto id = bytes(number, 2);
     const auto stream = codec.starts_with("A_")
         ? field(0x83, "\x02") + field(0xe1, field(0xb5, bytes(std::bit_cast<std::uint32_t>(48000.f), 4))
-                                       + field(0x9f, "\x06"))
-        : field(0x83, "\x01");
+                                       + field(0x9f, "\x06") + audio)
+        : field(0x83, codec.starts_with("S_") ? "\x11" : "\x01");
     return field(0xae, field(0xd7, id) + field(0x73c5, id) + field(0x86, codec) + stream + extra);
 }
 
@@ -100,6 +100,46 @@ void directory_and_clocks() {
           file.tracks[4].status == Status::unsupported, "distinct supported and unsupported audio tracks");
 }
 
+void metadata() {
+    const auto off = field(0x88, bytes(0, 1));
+    const auto title = string("\xe9\x9f\xb3\xe8\xbd\xa8 \"A\"\n") + "\xf0\x9f\x8e\xa7";
+    const auto tracks = entry(7, "V_VP8", field(0x536e, "Video") + off) +
+                        entry(2, "A_PCM/INT/LIT", off + field(0x22b59c, "und"), field(0x6264, "\x10")) +
+                        entry(5, "S_TEXT/UTF8", field(0x22b59c, "jpn")) +
+                        entry(1, "A_TRUEHD", field(0x536e, title + bytes(0, 2))) +
+                        entry(4, "A_OPUS", field(0x63a2, "OpusHead"));
+    const auto input = movie(field(0xa3, block(1, 0, 0, "movie")) + field(0xa3, block(7, 0, 0, "video")), tracks);
+    const auto file = parse(input);
+    check(file.status == Status::ok && file.track_count == 5 && file.tracks.size() == 3 &&
+          file.other_tracks.size() == 2, "separate audio indexes and directory metadata");
+    const auto& video = file.other_tracks[0];
+    const auto& subtitles = file.other_tracks[1];
+    check(video.index == 0 && video.track_id == 7 && video.media_type == "video" &&
+          video.codec_name == "vp8" && video.name == "Video" && !video.is_default && video.packets.empty() &&
+          subtitles.index == 2 && subtitles.media_type == "subtitle" && subtitles.codec_name == "subrip" &&
+          subtitles.language == "jpn" && subtitles.is_default, "catalogue includes interleaved non-audio metadata");
+    const auto& pcm = file.tracks[0];
+    check(pcm.index == 1 && pcm.codec == Codec::unknown && pcm.status == Status::unsupported &&
+          pcm.codec_name == "pcm_s16le" && pcm.bit_depth == 16 && pcm.language.empty() && !pcm.is_default &&
+          file.tracks[2].index == 4 && file.tracks[2].codec_name == "opus" &&
+          file.tracks[2].status == Status::unsupported, "named audio codec without extraction support");
+    const auto& selected = file.tracks[1];
+    check(selected.index == 3 && selected.name == title && selected.language == "eng" && selected.is_default &&
+          packet_bytes(input, selected) == "movie", "UTF-8 label, track defaults and selected coded packets");
+
+    // Malformed labels must never leak into a C string or JSONL output.
+    for (const auto& name : {string("\x80"), string("\xc1\x80"), string("\xe0\x80\x80"),
+                             string("\xed\xa0\x80"), string("\xf4\x90\x80\x80"), string("\xf0\x9f"),
+                             string("bad\0title", 9), string(4097, 'a')}) {
+        const auto labels = field(0x536e, name) + field(0x22b59c, "jpn") + field(0x22b59d, "\xff");
+        const auto in = movie(field(0xa3, block(1, 0, 0, "data")), entry(1, "A_EAC3", labels));
+        const auto dir = parse(in);
+        const auto& track = dir.tracks.at(0);
+        check(track.status == Status::ok && track.name.empty() && track.language.empty() &&
+              packet_bytes(in, track) == "data", "invalid optional text leaves coded audio available");
+    }
+}
+
 void laces() {
     const auto fixed = block(1, -20, 4, "\x02" "aaBBcc");
     const auto xiph = block(1, 0, 2, "\x02\xff\x01\x03" + string(256, 'a') + "bcdxy");
@@ -112,7 +152,8 @@ void laces() {
         const auto body = field(0xa1, value) + field(0x9b, "\x11");
         return field(0xa0, trim < 0 ? padding + body : body + padding + field(0xfb, "\xff"));
     };
-    const auto input = movie(group(fixed, -11000) + group(xiph, 32000) + field(0xa3, ebml));
+    const auto input = movie(group(fixed, -11000) + group(xiph, 32000) + field(0xa3, ebml),
+                             entry(1, "A_EAC3", field(0x23e383, bytes(32'000'013, 4))));
     const auto file = parse(input);
     const auto& audio = file.tracks.at(0);
     const auto& p = audio.packets;
@@ -128,7 +169,8 @@ void laces() {
         check(p[i].offset == p[i - 1].offset + p[i - 1].size &&
               !p[i].pts && !p[i].duration && !p[i].discard_padding_ns, "each Block clock and trim occurs once");
     }
-    check(p[0].duration == 8'500'000 && p[0].discard_padding_ns == -11000 &&
+    check(audio.default_duration_ns == 32'000'013 && p[0].duration == 8'500'000 &&
+          p[0].discard_padding_ns == -11000 &&
           p[3].duration == 8'500'000 && p[3].discard_padding_ns == 32000 &&
           p[6].duration == 0 && packet_bytes(input, audio) ==
               "aaBBcc" + string(256, 'a') + "bcdxy" + string(300, 'z') + "BEEF" + string(68, 'w') + "end",
@@ -145,15 +187,19 @@ void prefixes() {
     const auto compression = field(0x5034, field(0x4254, "\x03") + field(0x4255, prefix));
     const auto strip = field(0x6d80, field(0x6240, compression));
     const auto encrypted = field(0x6d80, field(0x6240, compression + field(0x5035, "")));
+    const auto chain = field(0x6d80, field(0x6240, compression) + field(0x6240, field(0x5033, "\x01")));
     const auto input = movie(field(0xa3, block(1, 0, 4, "\x01" "abcd")) +
                              field(0xa3, block(2, 0, 0, "hidden")),
-                             entry(1, "A_DTS/LOSSLESS", strip) + entry(2, "A_TRUEHD", encrypted));
+                             entry(1, "A_DTS/LOSSLESS", strip) + entry(2, "A_TRUEHD", encrypted) +
+                             entry(3, "A_EAC3", chain));
     const auto file = parse(input);
     const auto& audio = file.tracks.at(0);
     check(audio.codec == Codec::dts && audio.packets.size() == 2 && audio.packets[0].size == 2 &&
           input.substr(audio.packets[1].offset, 2) == "cd" && packet_bytes(input, audio) == prefix + "ab" + prefix + "cd",
           "header stripping restores each lace without changing stored extents");
-    check(file.tracks.at(1).status == Status::unsupported && file.tracks[1].packets.empty(), "encrypted audio");
+    check(!audio.encrypted && file.tracks.at(1).status == Status::unsupported && file.tracks[1].encrypted &&
+          file.tracks[1].packets.empty() && file.tracks.at(2).status == Status::unsupported &&
+          file.tracks[2].encrypted && file.tracks[2].packet_prefix.empty(), "encrypted audio and chained transforms");
 }
 
 void invalid_inputs() {
@@ -166,8 +212,9 @@ void invalid_inputs() {
         const auto input = movie(good + field(0xa3, bad) + other + good, tracks);
         const auto file = parse(input);
         check(file.status == Status::ok && file.tracks.at(0).status == Status::invalid_data &&
-              file.tracks[0].packets.empty() && packet_bytes(input, file.tracks.at(1)) == "other",
-              "failed lace invalidates only its complete track");
+              file.tracks[0].error_offset == input.find(bad) && packet_bytes(input, file.tracks[0]) == "good" &&
+              packet_bytes(input, file.tracks.at(1)) == "other",
+              "a failed lace ends one track at the last complete Block");
     }
     const auto pad = field(0x75a2, "\x01");
     const auto body = field(0xa1, block(1, 0, 0, "sound"));
@@ -180,6 +227,14 @@ void invalid_inputs() {
     invalid(movie(good + field(0xa0, body + body)));
     invalid(movie(good + timestamp));
     invalid(movie(good + other));
+    invalid(movie(good, entry(1, "A_EAC3", field(0x88, "\x02"))));
+    invalid(movie(good, entry(1, "A_EAC3", field(0x88, "\x01") + field(0x88, "\x01"))));
+    invalid(movie(good, entry(1, "A_EAC3", field(0x23e383, bytes(0, 1)))));
+    invalid(movie(good, entry(1, "A_EAC3", field(0x23e383, bytes(UINT64_MAX, 8)))));
+    invalid(movie(good, entry(1, "A_EAC3", {}, field(0x6264, bytes(0, 1)))));
+    invalid(movie(good, entry(1, "A_EAC3", {}, field(0x6264, bytes(1, 9)))));
+    invalid(movie(good, entry(1, string("A_EAC3\0bad", 10))));
+    invalid(movie(good + field(0xa3, vint(2) + "\x01"), entry(1, "A_EAC3") + entry(2, "V_VP8")));
     invalid(movie(good, entry(1, "A_EAC3", duplicate + duplicate)));
     invalid(movie(good, entry(1, "A_EAC3") + entry(1, "A_DTS")));
     invalid(movie(good + bytes(0xff80, 2)));
@@ -204,6 +259,25 @@ void invalid_inputs() {
     check(read_matroska_audio(100, [](auto, auto) { return false; }).status == Status::read_error, "read error");
 }
 
+void oversized_last_lace() {
+    // The first lace is small enough to deliver. Its companion exceeds the
+    // per-packet limit. Neither may enter a sequential reader's valid prefix.
+    const auto lead = header + bytes(0x18538067ff, 5) + info + field(0x1654ae6b, entry(1, "A_AC3")) +
+                      bytes(0x1f43b675ff, 5) + timestamp + field(0xa3, block(1, 0, 0, "good"));
+    const auto partial = block(1, 64, 2, "\x01\x01X");
+    const auto length = partial.size() + matroska::packet_byte_limit + 1;
+    const auto head = lead + bytes(0xa3, 1) + bytes(0x10000000 | length, 4);
+    const auto input = head + partial;
+    const auto file = read_matroska_audio(head.size() + length, [&](std::uint64_t at, std::span<std::uint8_t> out) {
+        if (at != 0 || out.size() < input.size()) return false;
+        input.copy(reinterpret_cast<char*>(out.data()), input.size());
+        return true;
+    });
+    const auto& track = file.tracks.at(0);
+    check(track.status == Status::unsupported && track.error_offset == head.size() &&
+          packet_bytes(input, track) == "good", "prefix contains whole Blocks only");
+}
+
 void sparse_movie() {
     // A large unselected Void places a small coded frame above 4 GiB.
     const auto front = header + bytes(0x18538067ff, 5) + info + field(0x1654ae6b, entry(1, "A_DTS")) +
@@ -223,8 +297,10 @@ void sparse_movie() {
 
 int main() {
     directory_and_clocks();
+    metadata();
     laces();
     prefixes();
     invalid_inputs();
+    oversized_last_lace();
     sparse_movie();
 }

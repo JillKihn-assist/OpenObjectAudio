@@ -97,7 +97,7 @@ $resources
       io = manifest["OpenObjectAudioIO"]
       assert manifest["EAC3"] == "native" and manifest["eac3-aht"]["header_sha256"]
       assert "FFmpeg" not in manifest and manifest["dts-core"]["vq"]["sha256"]
-      assert json.loads((data / "cli-licenses/ffmpeg.json").read_text()) == io["FFmpeg"]
+      assert io["backend"] == "native" and "FFmpeg" not in io
       for path, receipt in ((lib.path, manifest["OpenObjectAudio"]), (root / "lib" / io["file"], io)):
           assert hashlib.sha256(path.read_bytes()).hexdigest() == receipt["sha256"]
       with lib.open(sys.argv[2], layout="7.1.4") as audio:

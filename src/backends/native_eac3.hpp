@@ -2,6 +2,7 @@
 #pragma once
 
 #include "eac3_aht.hpp"
+#include "eac3_header.hpp"
 #include "eac3_imdct.hpp"
 #include "eac3_regions.hpp"
 #include "eac3_samples.hpp"
@@ -10,8 +11,10 @@
 namespace ooa::eac3 {
 
 // One coded source. Plane storage is valid until the next syncframe.
-class NativePcm final : private BlockSink {
+class NativePcm final {
 public:
+    // The caller verifies BSI and CRC on a complete big-endian syncframe.
+    // Only a successful decode commits the raw metadata regions.
     [[nodiscard]] ParseStatus read(std::span<const std::uint8_t> frame, const Header& header,
                                    Regions& regions, bool consistent_noise) noexcept;
     [[nodiscard]] bool apply_transients(const Header& header, const Regions& regions) noexcept;
@@ -19,7 +22,7 @@ public:
         return planes_[coded_channel].data();
     }
 private:
-    ParseStatus decode(Bits& mantissas, const AudioBlock& block) noexcept override;
+    ParseStatus decode(Bits& mantissas, const AudioBlock& block) noexcept;
 
     Noise noise_;
     AhtState aht_{};

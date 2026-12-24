@@ -860,7 +860,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             row["packet"] = first.packet;
             row["packet_position"] = first.position;
             row["packet_offset"] = first.offset;
-            row["packet_pts"] = first.pts == AV_NOPTS_VALUE ? json::value(nullptr) : json::value(first.pts);
+            row["packet_pts"] = first.pts ? json::value(*first.pts) : json::value(nullptr);
         }
         if (sample) {
             row["decode_time"] = sample->decode_time;

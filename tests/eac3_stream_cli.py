@@ -88,6 +88,28 @@ class Streams(unittest.TestCase):
                 out = self.convert(source, "decode", "--base", "--overwrite", output="trimmed.wav")
                 self.assertEqual(wav_payload(out), pcm[:expected * 5 * 4])
 
+    def test_rounded_movie_end_preserves_the_last_access_unit(self):
+        frames = [ROOM.read_bytes()] * 4
+        source = self.work / "movie"
+        raw = self.work / "raw"
+        raw.write_bytes(b"".join(frames))
+        pcm = wav_payload(self.convert(raw, "decode", "--base"))
+        # 6144 samples span 128.128 media ticks. Tick 128 is the rounded
+        # boundary, while a cut at tick 127 leaves 6090 samples.
+        for start in (None, 0):
+            for edits in ([], [(6144, 0)]):
+                with self.subTest(fragmented=start is not None, edits=edits):
+                    data, _ = movie(frames, [32] * 4, b"ec-3", ec3_specific_box(frames), scale=1001,
+                                    channels=5, edits=edits, movie_scale=48000, start=start)
+                    source.write_bytes(data)
+                    out = self.convert(source, "decode", "--base", "--overwrite", output="edited.wav")
+                    self.assertEqual(wav_payload(out), pcm)
+        data, _ = movie(frames, [32, 32, 32, 31], b"ec-3", ec3_specific_box(frames), scale=1001,
+                        channels=5, edits=[], movie_scale=48000)
+        source.write_bytes(data)
+        out = self.convert(source, "decode", "--base", "--overwrite", output="edited.wav")
+        self.assertEqual(wav_payload(out), pcm[:6090 * 5 * 4])
+
     def test_stream_and_programme_have_independent_indices(self):
         frame = ROOM.read_bytes()
         alternate = bytearray(frame)

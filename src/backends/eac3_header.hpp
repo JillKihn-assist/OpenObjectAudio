@@ -37,7 +37,7 @@ struct Header {
 
 // One complete big-endian syncframe. On failure only parser_detail is meaningful.
 [[nodiscard]] bool parse_header(std::span<const std::uint8_t> normalized, Header& out) noexcept;
-// Check the original frame after parsing, before any bitstream rewriting.
+// Check the original syncframe in standard byte order.
 [[nodiscard]] bool valid_crc(std::span<const std::uint8_t> normalized) noexcept;
 
 } // namespace ooa::eac3

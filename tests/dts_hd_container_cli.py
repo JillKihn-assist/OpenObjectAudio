@@ -124,7 +124,7 @@ class DtsHdContainerTests(unittest.TestCase):
         self.assertEqual([r["packet"] for r in frames], list(range(9)) + [8])
         # The authored Cluster starts at 125 ms. CodecDelay shifts the
         # Block timestamps by 12 ticks without moving the coded AU clock.
-        self.assertEqual([frames[i]["packet_pts"] for i in (0, 4, 8, 9)], [113, 156, 198, 198])
+        self.assertEqual([f["packet_pts"] for f in frames], [113, 123, 134, 145, 156, 166, 177, 187, 198, 198])
         self.assertEqual([r["packet_position"] for r in frames], [first] * 4 + [second] * 4 + [last] * 2)
         self.assertEqual([r["packet_offset"] for r in frames], [0] * 9 + [len(self.d4[0])])
         cursor = 0
@@ -133,6 +133,16 @@ class DtsHdContainerTests(unittest.TestCase):
             self.assertEqual((frame["start_sample"], frame["sample_count"]), (512 * i, 512))
             self.assertEqual(frame["hd_position_ids"], [1, 4])
             cursor += len(au)
+
+    def test_lace_timestamps_without_block_duration(self):
+        # DefaultDuration yields 42 whole ticks for four laces. With no
+        # duration declaration only the Block's first timestamp is known.
+        default = ebml("23e383", (10_666_667).to_bytes(4, "big"))
+        for extra, expected in ((default, [113, 123, 134, 144]), (b"", [113, None, None, None])):
+            track = dts_track(12_000_000) + extra
+            self.movie.write_bytes(matroska_tracks([track], [(1, 0, self.d4 * 2, 0, "ebml", None)]))
+            report = self.invoke("inspect", self.movie, OBJECTS)
+            self.assertEqual([f["packet_pts"] for f in report if f["type"] == "frame"], expected)
 
     def test_discard_padding_applies_once_per_block(self):
         if not self.speakers:

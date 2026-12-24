@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""Build unmodified FFmpeg from a pinned local archive.
+"""Build the optional IAMF test reference from pinned FFmpeg sources.
 
-With --opus-reference, the same release builds the reference codecs of the
-IAMF tests instead: FFmpeg's own Opus decoder, an implementation independent
-of libopus that the Opus tests decode the same packets with, and FFmpeg's AAC
-encoder and decoder, which the AAC tests encode their streams with and decode
-the same packets with. It is a test input only, never linked into the library
-or the CLI."""
+The Opus tests compare identical packets against an independent decoder.
+The AAC tests encode signals and compare the decoded PCM with this reference.
+"""
 
 import argparse
 import hashlib
@@ -15,27 +12,17 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tarfile
 
 
 RELEASE = "ffmpeg-9.0.2"
 ARCHIVE_SHA256 = "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
-OPTIONS = [
-    "--disable-everything", "--disable-autodetect", "--disable-programs",
-    "--disable-doc", "--disable-network", "--disable-avdevice",
-    "--disable-avfilter", "--disable-swresample", "--disable-swscale", "--disable-asm",
-]
 # FFmpeg's Opus decoder resamples SILK output with libswresample.
 OPUS_REFERENCE_OPTIONS = [
     "--disable-everything", "--disable-autodetect", "--disable-programs",
     "--disable-doc", "--disable-network", "--disable-avdevice", "--disable-avformat",
     "--disable-avfilter", "--disable-swscale", "--disable-asm",
     "--enable-decoder=opus", "--enable-encoder=aac", "--enable-decoder=aac",
-]
-FILE_IO_OPTIONS = [
-    "--enable-avformat", "--enable-protocol=file",
-    "--enable-demuxer=mov,matroska",
 ]
 
 
@@ -77,17 +64,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True,
                         help="empty or new directory for include/, lib/, source and build evidence")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
-    parser.add_argument("--macos-shared", action="store_true",
-                        help="build replaceable macOS dylibs with @rpath install names")
-    profile = parser.add_mutually_exclusive_group()
-    profile.add_argument("--with-file-io", action="store_true",
-                         help="build only the MOV and Matroska file backend")
-    profile.add_argument("--opus-reference", action="store_true",
-                         help="build only the reference codecs of the IAMF tests: FFmpeg's Opus decoder "
-                              "and AAC encoder and decoder")
+    parser.add_argument("--opus-reference", action="store_true", required=True,
+                        help="build the test-only Opus decoder and AAC codec")
     args = parser.parse_args()
-    if args.macos_shared and (sys.platform != "darwin" or args.opus_reference):
-        parser.error("--macos-shared requires a macOS decoder build")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if digest(args.archive) != ARCHIVE_SHA256:
@@ -112,19 +91,11 @@ def main():
     (output / RELEASE).rename(source)
     recipe = Path(__file__).resolve()
     files = [recipe]
-    if args.opus_reference:
-        options = OPUS_REFERENCE_OPTIONS
-    else:
-        options = [*OPTIONS, *(FILE_IO_OPTIONS if args.with_file_io else
-                               ["--disable-avformat", "--enable-decoder=eac3"])]
     # MSVC builds use the DLL C runtime (-MD), as CMake's default for the libraries linked with them.
     platform_options = ["--toolchain=msvc", "--extra-cflags=-MD"] if windows else []
-    if args.macos_shared:
-        platform_options = ["--disable-static", "--enable-shared", "--install-name-dir=@rpath",
-                            "--extra-ldflags=-Wl,-rpath,@loader_path"]
     # FFmpeg compiles the configure arguments into its libraries. Install one
     # level above build/ and omit the default debug maps of the static objects.
-    configure = ["./src/configure", "--prefix=..", "--disable-debug", *options, *platform_options]
+    configure = ["./src/configure", "--prefix=..", "--disable-debug", *OPUS_REFERENCE_OPTIONS, *platform_options]
     env.pop("DESTDIR", None)
     with (output / "configure.log").open("w") as log:
         subprocess.run([tools["sh"], *configure] if windows else configure, cwd=build, env=env, stdout=log,
@@ -142,12 +113,8 @@ def main():
     effective = {name: next(line.split(" ", 2)[2].strip('"') for line in config
                             if line.startswith(f"#define {name} "))
                  for name in ("FFMPEG_CONFIGURATION", "FFMPEG_LICENSE")}
-    libraries = ["avcodec", "avutil"]
-    if args.with_file_io:
-        libraries.append("avformat")
-    if args.opus_reference:
-        libraries.append("swresample")
-    template = "lib{}.dylib" if args.macos_shared else "{}.lib" if windows else "lib{}.a"
+    libraries = ["avcodec", "avutil", "swresample"]
+    template = "{}.lib" if windows else "lib{}.a"
     artifacts = [output / "lib" / template.format(name) for name in libraries]
     if objcopy:
         # MSVC can retain absolute object names in CodeView .debug$S even
@@ -158,23 +125,13 @@ def main():
     # System libraries the static archives need, as configure found them.
     extralibs = {}
     for line in (build / "ffbuild" / "config.mak").read_text().splitlines():
-        for unit in ("avcodec", "avformat", "swresample", "avutil"):
+        for unit in libraries:
             if line.startswith(f"EXTRALIBS-{unit}="):
                 extralibs[unit] = line.split("=", 1)[1].split()
     report = {"release": RELEASE, "source": f"https://ffmpeg.org/releases/{RELEASE}.tar.xz",
               "archive_sha256": ARCHIVE_SHA256, "source_patches": [], "configure": configure, **effective,
-              "file_io": args.with_file_io, "opus_reference": args.opus_reference, "extralibs": extralibs,
+              "opus_reference": True, "extralibs": extralibs,
               "sha256": {p.name: digest(p) for p in files}}
-    if args.macos_shared:
-        report["linkage"] = "macos-shared"
-        install_names = {}
-        for item in artifacts:
-            identity = subprocess.check_output(["otool", "-D", item], text=True).splitlines()[1]
-            name = Path(identity).name
-            if identity != "@rpath/" + name or not item.samefile(item.parent / name):
-                raise SystemExit(f"invalid dynamic library install name for {item.name}: {identity}")
-            install_names[item.name] = identity
-        report["install_names"] = install_names
     (output / "ooa-backend.json").write_text(json.dumps(report, indent=2) + "\n")
     print(output / "ooa-backend.json")
 

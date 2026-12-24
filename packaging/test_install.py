@@ -16,16 +16,48 @@ TESTS = HERE.parent / "tests"
 
 def check_playback(library, tool, source, work):
     sys.path.insert(0, str(TESTS))
+    from cli_tests import matroska, mp4_tracks
     from python_wrapper_tests import wav_planes
+    from truehd_containers import access_units, mp4
+    from truehd_render import timeline
 
-    output = work / "room.wav"
-    subprocess.run([tool, "render", source, "--target", "7.1.4", "-o", output], check=True)
-    expected = wav_planes(output)
-    if (len(expected) != 12 or any(len(plane) != 2688 for plane in expected)
-            or not any(map(any, expected))):
+    def render(path):
+        output = work / (path.name + ".wav")
+        subprocess.run([tool, "render", path, "--target", "7.1.4", "-o", output], check=True)
+        return wav_planes(output)
+
+    raw = render(source)
+    if len(raw) != 12 or any(len(plane) != 2688 for plane in raw) or not any(map(any, raw)):
         raise SystemExit("Invalid 7.1.4 output for the authored room signal")
+    check_cursor(library, source, raw)
+
+    # Both edits remove the first 4 ms of the 1536 coded samples after the 577-sample JOC delay.
+    frame = source.read_bytes()
+    delay, skip, samples = 577, 192, 1536
+    expected = [plane[delay + skip:delay + samples] for plane in raw]
+    movie, audio = work / "room.mp4", work / "room.mka"
+    movie.write_bytes(mp4_tracks([([frame], skip, samples - skip, 90_000)]))
+    audio.write_bytes(matroska([(0, frame, -4_000_000)]))
+    for path in (movie, audio):
+        track, = library.probe(path).streams
+        if track.codec != "eac3" or track.sample_rate != 48000 or render(path) != expected:
+            raise SystemExit(f"Unexpected E-AC-3 track or edited PCM in {path.name}")
+    check_cursor(library, audio, expected)
+
+    # MP4 cursor playback uses TrueHD. Three access units share each packet.
+    raw_track, movie = work / "objects.thd", work / "objects.mp4"
+    stream = timeline()
+    raw_track.write_bytes(stream)
+    movie.write_bytes(mp4((access_units(stream), 90_000, 72, 264), group=3))
+    expected = [plane[72:336] for plane in render(raw_track)]
+    if not any(map(any, expected)) or render(movie) != expected:
+        raise SystemExit("TrueHD MP4 output differs from the edited raw signal")
+    check_cursor(library, movie, expected)
+
+
+def check_cursor(library, source, expected):
     with library.open(source, layout="7.1.4") as audio:
-        for start in (0, 753):
+        for start in (0, len(expected[0]) // 2):
             if start:
                 audio.seek(sample=start)
             pos = start
@@ -33,7 +65,7 @@ def check_playback(library, tool, source, work):
                 end = pos + block.sample_count
                 if (block.start_sample != pos or end <= pos or len(block.planes) != len(expected)
                         or any(got != ref[pos:end] for got, ref in zip(block.planes, expected))):
-                    raise SystemExit(f"File cursor differs from CLI at sample {pos}")
+                    raise SystemExit(f"{source.name} cursor differs from expected PCM at sample {pos}")
                 pos = end
             if pos != len(expected[0]):
                 raise SystemExit(f"Unexpected end of file at sample {pos}")
@@ -52,8 +84,6 @@ def check_native_tables(data, receipts):
         raise SystemExit("Native AHT and DTS table receipts differ from the Full SDK inputs")
     if (data / "licenses/etsi/NOTICE.md").read_bytes() != (etsi / "NOTICE.md").read_bytes():
         raise SystemExit("Installed ETSI notices differ from the SDK sources")
-    if json.loads((data / "cli-licenses/ffmpeg.json").read_bytes()) != receipts["OpenObjectAudioIO"]["FFmpeg"]:
-        raise SystemExit("CLI and file library use different FFmpeg builds")
 
 
 def check_native_dts(library, tool, work):
@@ -91,6 +121,8 @@ def check_install(prefix, work):
     check_native_tables(data, receipts)
     manifest = receipts["OpenObjectAudio"]
     io = receipts["OpenObjectAudioIO"]
+    if io.get("backend") != "native" or "FFmpeg" in io:
+        raise SystemExit("Expected the native file I/O runtime")
     if hashlib.sha256((loaded.parent / io["file"]).read_bytes()).hexdigest() != io["sha256"]:
         raise SystemExit("File I/O library differs from the installed manifest")
     if not loaded.is_relative_to(prefix) or hashlib.sha256(loaded.read_bytes()).hexdigest() != manifest["sha256"]:

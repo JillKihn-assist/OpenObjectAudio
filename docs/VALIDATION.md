@@ -2,6 +2,8 @@
 
 本文定义格式能力的证明条件。验收记录应标明库版本、依赖版本、语料哈希、配置、参考实现、比较方法和未覆盖范围。表中的门槛是验收要求；实现状态由对应测试记录确认。
 
+采用 FFmpeg 作为库内解码器或文件后端的记录，以及对应动态库替换和源码包的结果，仅适用于当时的构建。当前 [SDK](SDK_BUILD.md) 使用原生解码器和文件读取器。外部命令行对照与[可选的 IAMF 参考测试](SDK_BUILD.md#可选的-iamf-对照测试)分别记录。
+
 ## DTS-UHD 裸流同步定位
 
 macOS arm64，ABI 1.99。[AndroidX 样本和 Media3 记录](formats/dts-uhd.md#离线验证)含 234 个 AU，共 179,682 字节。以每个字节及 EOF 分别作为输入起点，将剩余字节一次交给 `dts_uhd_find_sync`。143,593 个起点找到下表中的首个可用同步帧，36,090 个起点返回 `OOA_END`。三个同步帧的 1,951 个非空截断前缀均请求更多输入，在 EOF 时均正确结束。
@@ -173,7 +175,7 @@ ABI 1.94，macOS arm64。测试使用[自写素材](../tests/dts_host_fixture.cp
 
 ## TrueHD 文件、媒体时钟与 IEC 交付
 
-macOS arm64 上用 Apple Clang 构建，核心 ABI 1.93、传输 ABI 1.5。文件后端固定为 FFmpeg 9.0.2，外部编码和封装对照使用独立的 FFmpeg 9.1 命令行。自写对象信号与兼容声道样本分别验证。
+macOS arm64 上用 Apple Clang 构建，核心 ABI 1.93、传输 ABI 1.5。当时的文件后端固定为 FFmpeg 9.0.2，外部编码和封装对照使用独立的 FFmpeg 9.1 命令行。自写对象信号与兼容声道样本分别验证。
 
 | 场景 | 检查结果 |
 | --- | --- |
@@ -200,7 +202,7 @@ Release 173 项、ASan/UBSan 158 项、默认核心 100 项通过，均排除 fu
 
 在 macOS arm64 上用相同依赖对照 1.92 和 1.93。TrueHD 三种环格式各比较七个标准布局的 ID 1 至 4 和 9.1.6 的 ID 4，共 87 份 PCM 逐字节一致。七个标准目标的 21 份 ID 5 与 ID 3 输出相同。JOC 比较上述两种输入的 29 份中性和 15 份受控 WAV，旧算法的文件逐字节一致。新版 CLI 与 Python 分别加载两版库，均报告 1.92 的四种与 1.93 的五种算法。两种能力表分别查询 JOC 与 TrueHD 算法，矩阵数据另查。换库方法见 [C ABI 验收](ABI_ACCEPTANCE.md#abi-193-的原生-isf-算法)。
 
-macOS arm64 的 Release 构建启用固定 FFmpeg 文件后端、KISS FFT、libear、JOC 与 ISF 表和 Boost CLI，173 项 CTest 通过。ASan/UBSan 构建同步检测前三项依赖，省略文件 CLI，158 项通过。默认核心 100 项通过。三组均排除 fuzz。安装目录迁移后，独立消费测试 40 项和冻结 ABI 1.4 客户端测试 5 项通过。省略 ISF 表的构建通过 5 项定向检查。关闭 JOC 重构、保留 TrueHD 和 ISF 表时，4 项定向检查通过，Python 报告 `truehd_isf=true`、`isf=false`。
+该次 macOS arm64 的 Release 构建启用固定 FFmpeg 文件后端、KISS FFT、libear、JOC 与 ISF 表和 Boost CLI，173 项 CTest 通过。ASan/UBSan 构建同步检测前三项依赖，省略文件 CLI，158 项通过。默认核心 100 项通过。三组均排除 fuzz。安装目录迁移后，独立消费测试 40 项和冻结 ABI 1.4 客户端测试 5 项通过。省略 ISF 表的构建通过 5 项定向检查。关闭 JOC 重构、保留 TrueHD 和 ISF 表时，4 项定向检查通过，Python 报告 `truehd_isf=true`、`isf=false`。
 
 ## ABI 1.92 的扬声器身份与 macOS 后端
 
@@ -212,14 +214,14 @@ macOS arm64 的 Release 构建启用固定 FFmpeg 文件后端、KISS FFT、libe
 | [ADM](../tests/renderer_tests.cpp)与 [AC-4](../tests/ac4_zones.py) | 分别按身份核对点对象、直达和分区路由。另在两种 14 路目标上逐一激励 26 个全频位置，AC-4 输出与输入逐位一致 |
 | [JOC 元数据](../tests/c_api_metadata_tests.cpp) | warp 原码 2、3 保留问题类型与位偏移，原生输出按关闭 warp 处理。同时存在保留 trim 时仍报告该错误 |
 | [DTS-UHD](../tests/dts_cli.py) | 14 路普通声场的声道数、增益与声像，另测 PSR 对不支持目标的拒绝 |
-| [动态 FFmpeg](../tests/macos_shared_backend.py) | 安装目录迁移后用原库和重建的替换库运行同一组宿主。静态与动态后端的十种布局 JOC 双床 WAV 逐字节一致，14 种 MPEG-H LC 声道配置共 165,888 个值一致 |
-| [对应源码](../tests/ffmpeg_source_kit.py) | 同一收据两次生成的源码包逐字节一致。对含文件 I/O 的构建，从源码包重建的三份动态库及收据均与原件相同 |
+| 旧版动态 FFmpeg | 安装目录迁移后用原库和重建的替换库运行同一组宿主。静态与动态后端的十种布局 JOC 双床 WAV 逐字节一致，14 种 MPEG-H LC 声道配置共 165,888 个值一致 |
+| 旧版 FFmpeg 源码包 | 同一收据两次生成的源码包逐字节一致。对含文件 I/O 的构建，从源码包重建的三份动态库及收据均与原件相同 |
 
 用同一份 `tests/c_api_room.ec3` 比较 1.91 与 1.92，原有八种扬声器目标乘以四个原生算法的 32 份 WAV 逐字节一致。此输入只激励顶后双床。
 
 [回调测试](../tests/oamd_realtime_measure.cpp)在 macOS arm64 Release 上以 48 kHz、256 样本、16 路输入离屏运行。两种 14 路布局各测 1,875 个周期，均无回调分配、欠载或超时。7.1.6 和 9.1.4 的最大执行时间分别为 24.83 和 45.12 µs。另一次各 937 个周期的测试中，9.1.4 发生一次唤醒迟到导致的超时。测量只覆盖该输入和调度环境。
 
-macOS arm64 构建设定部署目标 14.0。检查 CLI、libooa、ADM 和 IAMF 的 Mach-O 最低系统版本。本地专项测试另验证动态 FFmpeg，常规 SDK 工作流使用静态后端。实测运行环境为较新的 macOS，14.0 系统运行仍需独立验证。ABI 交叉加载见[宿主核对](ABI_ACCEPTANCE.md#abi-192-的-14-路扬声器目标)。
+macOS arm64 构建设定部署目标 14.0。检查 CLI、libooa、ADM 和 IAMF 的 Mach-O 最低系统版本。当时的本地专项测试另验证动态 FFmpeg，同期 SDK 工作流使用静态后端。实测运行环境为较新的 macOS，14.0 系统运行仍需独立验证。ABI 交叉加载见[宿主核对](ABI_ACCEPTANCE.md#abi-192-的-14-路扬声器目标)。
 
 ### PSR 宽角运动分批计算
 
@@ -253,7 +255,7 @@ macOS arm64，Apple Clang，Release，48 kHz，7.1.4。用[原生计时](../tool
 
 以当前 CLI 与 Python 封装分别加载四个 macOS arm64 库，核对 64 个基础能力的[查询结果](HOST_API.md#构建能力查询)。ABI 1.7 有 15 项启用、48 项无法识别。两份 ABI 1.48 库各启用 2 项和 18 项，均有 45 项无法识别。本次 1.92 构建启用 30 项，能够识别全部编号。三种返回结果与直接调用 C 函数表一致。函数表与结构布局沿用 ABI 1.92。
 
-本轮本地 Release 通过 173 项 CTest，ASan/UBSan 通过 158 项，默认核心通过 100 项。Release 启用固定 FFmpeg 文件后端、KISS FFT、libear、JOC 和 ISF 表、Boost CLI。检测构建对 FFmpeg、KISS FFT 和 libear 同步启用检测，省略文件 CLI。三组均排除 fuzz。Release 前缀迁移后通过 40 项安装消费测试和 5 项 ABI 1.4 宿主测试。该配置覆盖本机基础能力查询、JOC、PSR 和 TrueHD，其他平台及可选的 ADM、IAMF/OAR 联合构建单独验收。
+该次本地 Release 通过 173 项 CTest，ASan/UBSan 通过 158 项，默认核心通过 100 项。Release 启用固定 FFmpeg 文件后端、KISS FFT、libear、JOC 和 ISF 表、Boost CLI。检测构建对 FFmpeg、KISS FFT 和 libear 同步启用检测，省略文件 CLI。三组均排除 fuzz。Release 前缀迁移后通过 40 项安装消费测试和 5 项 ABI 1.4 宿主测试。该配置覆盖本机基础能力查询、JOC、PSR 和 TrueHD，其他平台及可选的 ADM、IAMF/OAR 联合构建单独验收。
 
 ## ABI 1.91 的屏幕锚定与全带空间预测
 
@@ -1122,7 +1124,7 @@ macOS arm64 上的长文件实验使用双轨 48 kHz PCM16 和 15,000 份 gzip �
 | 参考 | 适合验证 | 独立性要求 |
 | --- | --- | --- |
 | 公开标准公式与自写解析向量 | 字段、量化、时间、增益、几何不变量 | 期望值由规范或单独计算得出 |
-| FFmpeg和可用的系统E-AC-3解码器 | V2兼容层的PCM和布局 | 若FFmpeg是被测依赖，其CLI只提供接入一致性；增加另一实现作独立对照 |
+| FFmpeg和可用的系统E-AC-3解码器 | V2兼容层的PCM和布局 | 外部命令行对照。耦合抖动分别比较时域样本、噪声相关性与稳定频点 |
 | [EBU ADM Renderer](https://github.com/ebu/ebu_adm_renderer) / [ITU-R BS.2127](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I) | 约定ADM语义的V5参考 | 固定版本、布局和共同支持的属性；OAMD到ADM转换另行验证 |
 | OpenJOC等公开作者实现 | JOC/OAMD差分诊断与覆盖线索 | 记录其绑定状态、profile和已知限制；沿用其算法时视作同源验证 |
 | [ETSI TS 103 491](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=74) | DTS-UHD 语法、节目测量及显式压缩曲线 | 独立构造码字与期望波形。[OOA 电平策略](formats/dts-uhd-objects.md#联动增益算法)另列算法约定 |
@@ -1141,7 +1143,7 @@ EAR的[软件许可证](https://github.com/ebu/ebu_adm_renderer/blob/master/LICE
 - 运动：前后/左右/上下轨迹、跨AU更新、子帧更新、静止后启动；比较预期更新时间、轨迹方向、过渡连续性。对size、spread、zone、snap等属性逐项声明能力。
 - 空间上下文：保持PCM和原生坐标一致，变更已支持的目标screen context得到预期结果；source reference与target context、nominal与actual几何分别核验，必要上下文缺失时拒绝。
 - 错误输入：关键字段截断、长度越界、子流缺失、不支持profile、CRC损坏和EOF残片；每种输入对应稳定类别与恢复策略。
-- EMDF出口：覆盖auxdata及audblk skipfld的实际支持范围，源bit定位与归一payload独立重提取一致，hook前后基础PCM保持一致。
+- EMDF 覆盖 auxdata 及 audblk skipfld，独立重提取核对源位坐标和归一化载荷，同时验证基础 PCM。
 
 合成场景和真实编码各承担一部分覆盖。一个节目可覆盖多个工具，却很难单独证明行与对象的对应；对象数量相等只构成结构条件。
 
@@ -1285,9 +1287,9 @@ E-AC-3 后端的自写八节目 AU 使用可辨识的直写 mantissa 信号。�
 
 ### Matroska Block 级裁剪
 
-原版 FFmpeg 9.0.2 下的适配器使用上一段 32 KiB 读取窗口。320 个 32 ms E-AC-3 Block 各与一个未选 PCM Block 交错时，0、1、8、16 和 32 声道的测试文件均读取一次文件大小的数据。每两个选中块之间连续插入两个 24,576 字节的未选块时，跨缓冲区回读使 AVIO 请求的字节数达到文件大小的 1.945 倍。该计量覆盖 AVIO 读取量，物理磁盘读取量取决于系统缓存。
+旧版 FFmpeg 9.0.2 文件适配器保留上一段 32 KiB 读取窗口。以下 AVIO 数据仅对应旧版适配器。320 个 32 ms E-AC-3 Block 各与一个未选 PCM Block 交错时，0、1、8、16 和 32 声道的测试文件均读取一次文件大小的数据。每两个选中块之间连续插入两个 24,576 字节的未选块时，跨缓冲区回读使 AVIO 请求的字节数达到文件大小的 1.945 倍。该计量覆盖 AVIO 读取量，物理磁盘读取量取决于系统缓存。
 
-OOA 从 Matroska 的 BlockGroup 读取原始有符号 `DiscardPadding` 纳秒值，按块位置与 libavformat 返回的包配对。OOA 按选定轨的 Block 位置收齐全部 lace，再用实际主同步帧的样本数和采样率分配裁剪。通用 CodecDelay 与块级裁剪分别推进，输出取各自可见区间的交集。
+旧版按块位置匹配原始 `DiscardPadding` 和 libavformat 返回的包。[原生读取器](../src/container/matroska_audio.cpp)在 Block 的首包记录带符号的纳秒裁剪值。文件层收齐该块的全部 lace 后，按实际主同步帧的样本数和采样率分配裁剪。通用 CodecDelay 与块级裁剪分别推进，输出取各自可见区间的交集。
 
 自写样本覆盖 fixed-size、Xiph、EBML 三种 lacing。一个 Block 包含两个各为 1536 样本的 AU，48 kHz 下正负 1 ms 裁剪均导出 3024 个样本；跨越一个 lace 的裁剪、整块裁空、相邻 Block 的相同裁剪值，以及 CodecDelay 与正负裁剪组合均与裸流预期 PCM 切片逐字节比较。非首节目另核对独立源身份、各包 PTS 和字节坐标。超过 Block 的裁剪及会在旧 32 位字段回卷的大纳秒值返回错误，失败时保留已有输出文件。
 
@@ -1656,7 +1658,7 @@ MP4：`test_000020_s.mp4`、`test_000023_f.mp4`（分片）与 `test_000212_s.mp
 
 **原生 AAC-LC**　macOS arm64 的 `core --with-iamf` 和 Full 均通过 C11 安装消费。自写单声道、立体声和 5.1 对照共 245,760 个标量样本，含裁剪区和重复读取，最大绝对误差 7.45 × 10⁻⁹ 以内。普通和分片 MP4 共 147,456 个样本与原始 OBU 逐样本相同。两个独立单声道子流的 PNS 在重置后改用 13 字节分块，16,384 个输出样本逐字节相同。
 
-Full 在 13 档采样率上与独立的 FFmpeg 9.0.2 参考解码器比较扫频信号，逐平面上限为 10⁻⁶，覆盖解码起点和单帧预卷。AOMedia 的正弦及锯齿波用例 `000076`（原始、普通 MP4、分片 MP4）、`000090`、`000093` 和 `000094` 的平均声道 PSNR 为 54.3–84.5 dB。各组长度和声道数匹配参考，向前或向后移一个样本时 PSNR 均下降。`000091` 的预卷距离为 0，读取器拒绝该配置。
+启用参考编解码器的 Full 在 13 档采样率上与独立的 FFmpeg 9.0.2 解码器比较扫频信号，逐平面上限为 10⁻⁶，覆盖解码起点和单帧预卷。AOMedia 的正弦及锯齿波用例 `000076`（原始、普通 MP4、分片 MP4）、`000090`、`000093` 和 `000094` 的平均声道 PSNR 为 54.3–84.5 dB。各组长度和声道数匹配参考，向前或向后移一个样本时 PSNR 均下降。`000091` 的预卷距离为 0，读取器拒绝该配置。
 
 在 macOS 上，AudioToolbox 编码的 24 组 AAC-LC 正弦和锯齿信号覆盖 32、44.1、48 kHz，单声道与立体声，48 与 96 kbit/s。移除 ADTS 包头后交给原生解码器，572 帧共 878,592 个样本与 FFmpeg 9.1 的最大绝对差为 4.49 × 10⁻⁷。该对照只验证子流解码。
 

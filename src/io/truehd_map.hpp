@@ -161,13 +161,13 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
         map.stream = demux->stream_index();
     }
 
-    cli::PacketSeekSource packets(input, demux && demux->matroska());
+    cli::PacketSeekSource packets(input);
     uint64_t mapped{};
     if (demux) {
         for (;;) {
             const auto packet = demux->next();
             if (packet.empty()) break;
-            packets.add(demux->packet_position(), packet);
+            packets.add(demux->packet_file_offset(), packet.size());
             append(packet);
             // Leave the final AU pending until its exact length is known.
             const auto until = map.coded_frames - map.au_frames;
@@ -179,7 +179,7 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
         while (input) {
             const auto bytes = raw.next(input);
             if (bytes.empty()) break;
-            packets.add(static_cast<int64_t>(raw.timestamp().size() + map.bytes), bytes);
+            packets.add(raw.timestamp().size() + map.bytes, bytes.size());
             append(bytes);
         }
         if (!input.eof()) fail(OOA_IO_ERROR, "read", "TrueHD read failed");

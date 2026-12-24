@@ -134,6 +134,8 @@ class WrapperTests(unittest.TestCase):
             self.skipTest("the SDK has no ooa CLI")
         out = self.work / f"cli-{len(list(self.work.iterdir()))}.wav"
         subprocess.run([cli, "decode", path, *map(str, args), "--base", "-o", out], check=True, capture_output=True)
+        if stream_cli:
+            return [wav_planes(out)], []
         rows = [json.loads(line) for line in Path(str(out) + ".jsonl").read_text().splitlines()]
         segments = [row for row in rows if row["type"] == "segment"]
         return [wav_planes(self.work / segment["file"]) for segment in segments], segments
@@ -147,15 +149,17 @@ class WrapperTests(unittest.TestCase):
 
     def assert_matches_cli(self, path, *, programme=0):
         configs, frames = self.decode(path, programme=programme)
-        (reference,), (segment,) = self.cli_decode(path, "--programme", programme)
+        (reference,), segments = self.cli_decode(path, "--programme", programme)
         planes = concatenate(frames)
         self.assertEqual(len(planes), len(reference))
         for actual, expected in zip(planes, reference):
             self.assertEqual(actual.tobytes(), expected.tobytes())
         config, = configs
-        self.assertEqual([s.name for s in config.speakers], [s["name"] for s in segment["speakers"]])
-        self.assertEqual(config.sample_rate, segment["rate"])
-        self.assertEqual(set(frame.signal_ids for frame in frames), {tuple(segment["signal_ids"])})
+        if not stream_cli:
+            segment, = segments
+            self.assertEqual([s.name for s in config.speakers], [s["name"] for s in segment["speakers"]])
+            self.assertEqual(config.sample_rate, segment["rate"])
+            self.assertEqual(set(frame.signal_ids for frame in frames), {tuple(segment["signal_ids"])})
         return config, frames
 
     def test_function_table_and_capabilities(self):
@@ -193,12 +197,17 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], profiles if enabled else {})
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
-            self.assertEqual({key: reported[key] for key in report}, report)
-            self.assertEqual(reported["iamf"] is not None, features["iamf_decode"])
-            self.assertEqual(reported["binaural_filters"], [
-                {key: getattr(s, key) for key in ("name", "description", "source", "sha256", "sample_rate", "length",
-                                                  "ambisonic_order")} for s in self.library.binaural_filters()]
-                             if features["oar_render"] else None)
+            if stream_cli:
+                fields = ("abi_major", "abi_minor", "library_version", "features", "dts_clone",
+                          "dts_native_auto", "dts_native_auto_clone")
+                self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
+            else:
+                self.assertEqual({key: reported[key] for key in report}, report)
+                self.assertEqual(reported["iamf"] is not None, features["iamf_decode"])
+                self.assertEqual(reported["binaural_filters"], [
+                    {key: getattr(s, key) for key in ("name", "description", "source", "sha256", "sample_rate", "length",
+                                                      "ambisonic_order")} for s in self.library.binaural_filters()]
+                                 if features["oar_render"] else None)
         if not features["adm_read"]:
             with self.assertRaises(ooa.CapabilityError) as raised:
                 self.library.adm_reader(b"RIFF")
@@ -1586,7 +1595,11 @@ class WrapperTests(unittest.TestCase):
         for frame in frames:
             self.assertEqual(frame.epoch, frame.config.epoch)
         counts = [sum(f.sample_count for f in frames if f.config is c) for c in configs]
-        references, _ = self.cli_decode(joined)
+        if stream_cli:
+            # The stream CLI writes one WAVE per invocation and requires a fixed layout.
+            references = [self.cli_decode(path)[0][0] for path in (core, raw)]
+        else:
+            references, _ = self.cli_decode(joined)
         self.assertEqual(counts, [len(planes[0]) for planes in references])
         for config, planes in zip(configs, references):
             actual = concatenate(f for f in frames if f.config is config)
@@ -7078,8 +7091,8 @@ class SceneTests(unittest.TestCase):
 
     def test_inspect_lists_objects_beds_motions_and_sources_as_the_cli_does(self):
         self.require("decode", "joc")
-        if cli is None:
-            self.skipTest("the SDK has no ooa CLI")
+        if cli is None or stream_cli:
+            self.skipTest("requires the file CLI inspect command")
         with self.library.decoder(intent="inspect") as decoder:
             frames = [e for e in decoder.decode(ooa.read_chunks(self.room)) if isinstance(e, ooa.scene.SceneFrame)]
         rows = [json.loads(line) for line in subprocess.check_output([cli, "inspect", self.room]).splitlines()]
@@ -7108,6 +7121,8 @@ class SceneTests(unittest.TestCase):
             targets.extend((("7.1.6", "ooa-room-v1"), ("9.1.4", "ooa-room-v1")))
         if self.library.abi >= (1, 93):
             targets.append(("9.1.6", "ooa-isf-overlap-v1"))
+        if stream_cli:
+            targets = [(layout, None) for layout in dict.fromkeys(layout for layout, _ in targets)]
         for layout, native_profile in targets:
             with self.subTest(layout=layout, native_profile=native_profile):
                 planes, renderer = None, None
@@ -7134,9 +7149,10 @@ class SceneTests(unittest.TestCase):
                 args = ["--native-profile", native_profile] if native_profile else []
                 subprocess.run([cli, "render", self.room, "--target", layout, *args, "-o", out], check=True,
                                capture_output=True)
-                rows = [json.loads(line) for line in Path(str(out) + ".jsonl").read_text().splitlines()]
-                segment, = [r for r in rows if r["type"] == "segment"]
-                self.assertEqual(speakers, [s["name"] for s in segment["speakers"]])
+                if not stream_cli:
+                    rows = [json.loads(line) for line in Path(str(out) + ".jsonl").read_text().splitlines()]
+                    segment, = [r for r in rows if r["type"] == "segment"]
+                    self.assertEqual(speakers, [s["name"] for s in segment["speakers"]])
                 self.assertEqual([p.tobytes() for p in planes], [p.tobytes() for p in wav_planes(out)])
 
     def test_native_binaural_rendering(self):
@@ -7258,6 +7274,7 @@ class SceneTests(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", type=Path, required=True, help="installed libooa")
+    parser.add_argument("--stream-cli", action="store_true", help="compare against the stream-tools CLI")
     parser.add_argument("--peer-library", type=Path, help="second libooa image for native frame ownership tests")
     parser.add_argument("--python-dir", type=Path, required=True, help="installed Python package directory")
     parser.add_argument("--fixture", type=Path, help="build-tree ooa_cli_fixture for generated inputs")
@@ -7287,4 +7304,5 @@ if __name__ == "__main__":
     import ooa.scene  # noqa: E402
     installed_cli = python_dir.parents[2] / "bin" / ("ooa.exe" if os.name == "nt" else "ooa")
     cli = installed_cli if installed_cli.is_file() else None
+    stream_cli = args.stream_cli
     unittest.main(argv=[sys.argv[0], *rest])

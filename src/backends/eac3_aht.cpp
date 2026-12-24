@@ -12,6 +12,46 @@
 namespace ooa::eac3 {
 namespace {
 
+// TS 102 366 E.2.4.4, Tables E.2.2–5. Gain map and scalar escape codes.
+struct AhtSyntax {
+    static constexpr unsigned width[]{0, 2, 3, 4, 5, 7, 8, 9, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16};
+    Bins shift{}; // log2(Gk), relative to the first coded bin
+
+    bool gains(Bits& bits, std::span<const std::uint8_t> hebap) noexcept {
+        const auto mode = bits.read(2);
+        const unsigned last = mode == 0 ? 0 : mode == 1 ? 11 : 16;
+        unsigned triplet = 0, divisor = 0;
+        for (std::size_t i = 0; i < hebap.size(); ++i) {
+            if (hebap[i] < 8 || hebap[i] > last) continue;
+            if (mode == 3) {
+                if (!divisor) {
+                    triplet = bits.read(5);
+                    if (triplet >= 27) return false;
+                    divisor = 9;
+                }
+                shift[i] = static_cast<std::uint8_t>(triplet / divisor % 3);
+                divisor /= 3;
+            } else if (bits.read()) {
+                shift[i] = static_cast<std::uint8_t>(mode);
+            }
+        }
+        return bits.ok();
+    }
+
+    struct Code {
+        unsigned raw, length;
+        bool escaped;
+    };
+
+    static Code scalar(Bits& bits, unsigned m, unsigned attenuation) noexcept {
+        const unsigned n = m - attenuation;
+        const auto code = bits.read(n);
+        if (!attenuation || code != (1u << (n - 1))) return {code, n, false};
+        const unsigned large = attenuation == 1 ? m - 1 : m;
+        return {bits.read(large), large, true};
+    }
+};
+
 using Vector = std::array<double, 6>;
 
 // TS 102 366 E.2.4.5. The DC coefficient has unit weight. For all

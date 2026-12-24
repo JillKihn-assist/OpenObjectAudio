@@ -7,7 +7,7 @@ using TruehdSlice = cli::AudioSlice;
 
 class TruehdContainer : private cli::TimedAudioInput {
   public:
-    static bool recognizes(std::istream& input);
+    using TimedAudioInput::recognizes;
     TruehdContainer(const std::filesystem::path& path, std::optional<unsigned> stream_index,
                     std::optional<unsigned> segment = {});
     ~TruehdContainer();
@@ -21,7 +21,7 @@ class TruehdContainer : private cli::TimedAudioInput {
     std::uint64_t leading_silence() const;
     // Total before the first take(), trailing silence after the final drain.
     std::uint64_t remaining_silence() const;
-    using TimedAudioInput::packet_position;
+    using TimedAudioInput::packet_file_offset;
     using TimedAudioInput::media_position;
     using TimedAudioInput::packet_samples;
     using TimedAudioInput::replay_starts;

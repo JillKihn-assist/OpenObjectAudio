@@ -43,20 +43,17 @@ def check_install(prefix):
             or packages["libooa-io0"][lib / io["file"]] != io["sha256"]):
         raise SystemExit("SDK manifest differs from the packaged libraries")
 
-    for path in (sdk / "cli-licenses/ffmpeg.json", share / "OOAStreams/ffmpeg/ooa-streams-ffmpeg.json"):
-        if path not in packages["ooa"] or json.loads(path.read_bytes()) != io["FFmpeg"]:
-            raise SystemExit(f"CLI and file library FFmpeg receipts disagree at {path}")
+    if io.get("backend") != "native" or "FFmpeg" in io:
+        raise SystemExit("Expected the native file I/O runtime")
     docs = share / "doc/libooa0/licenses"
     runtime = {path.relative_to(docs): digest for path, digest in packages["libooa0"].items()
                if path.is_relative_to(docs)}
     notices = {path.relative_to(licenses): digest for path, digest in packages["libooa-dev"].items()
-               if path.is_relative_to(licenses) and not path.is_relative_to(licenses / "ffmpeg")
-               and path.suffix not in (".json", ".patch")}
+               if path.is_relative_to(licenses) and path.suffix not in (".json", ".patch")}
     if runtime != notices:
         raise SystemExit(f"Runtime and SDK notices differ: {runtime.items() ^ notices.items()}")
-    if (packages["libooa-io0"][share / "doc/libooa-io0/ffmpeg/COPYING.LGPLv2.1"]
-            != io["FFmpeg"]["sha256"]["COPYING.LGPLv2.1"]):
-        raise SystemExit("File library FFmpeg licence differs from its receipt")
+    if packages["ooa"][sdk / "cli-licenses/boost/LICENSE_1_0.txt"] != runtime[Path("adm/boost/LICENSE_1_0.txt")]:
+        raise SystemExit("The CLI and ADM reader ship different Boost licences")
 
     # The release keeps attribution and provenance, including the hashes below.
     local = {manifest[kind][key] for kind in ("etsi", "isf")

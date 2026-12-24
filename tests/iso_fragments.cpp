@@ -45,7 +45,7 @@ Bytes initialization() {
 
 // Coded payloads are opaque to the indexer. Their first byte identifies
 // the track and ordinal independently of any offsets signalled in trun.
-Bytes segment(unsigned i, std::uint32_t position) {
+Bytes segment(unsigned i, std::uint32_t position, bool encrypted = false) {
     auto header = [&](std::uint32_t delta) {
         Bytes moof = full("mfhd", 0, 0, words({i + 1}));
         Bytes video = full("tfhd", 0, 0x20000, words({1}));
@@ -58,6 +58,10 @@ Bytes segment(unsigned i, std::uint32_t position) {
         append(ec3, full("tfdt", 0, 0, words({i * 5760})));
         append(ec3, full("trun", 0, 4, words({1, 0})));
         append(ec3, full("trun", 0, 1, words({1, 38})));
+        if (encrypted) {
+            append(ec3, full("saiz", 0, 0, {8, 0, 0, 0, 2}));
+            append(ec3, full("senc", 0, 0, words({2, 0, 1, 0, 2})));
+        }
         append(moof, box("traf", ec3));
 
         // Absolute base at the last AU, signed offset for the first run.
@@ -162,6 +166,21 @@ AudioFile changed(std::string_view name, unsigned n, unsigned field, std::uint32
     return read(bytes);
 }
 
+void protected_track() {
+    // A protected later fragment invalidates the complete E-AC-3 track.
+    // The interleaved TrueHD samples still occupy their original ranges.
+    auto protected_file = initialization();
+    append(protected_file, segment(0, static_cast<std::uint32_t>(protected_file.size())));
+    append(protected_file, segment(1, static_cast<std::uint32_t>(protected_file.size()), true));
+    const auto file = read(protected_file);
+    CHECK(file.status == Status::ok && file.tracks.size() == 2);
+    const auto& ec3 = file.tracks[0];
+    CHECK(ec3.status == Status::unsupported && ec3.encrypted && ec3.packets.empty());
+    const auto& mlpa = file.tracks[1];
+    CHECK(mlpa.status == Status::ok && !mlpa.encrypted && mlpa.packets.size() == 6);
+    CHECK(protected_file[mlpa.packets.back().offset] == 35);
+}
+
 void damaged() {
     // Shared structures affect both tracks, including the unselected video.
     auto orphan = initialization();
@@ -193,6 +212,7 @@ void damaged() {
 int main() {
     try {
         packets();
+        protected_track();
         damaged();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

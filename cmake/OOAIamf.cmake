@@ -166,8 +166,6 @@ if(BUILD_TESTING)
         add_test(NAME ooa.iamf_opus COMMAND ooa_iamf_opus_tests)
         if(OOA_OPUS_REFERENCE_PREFIX)
             # The same packets decoded by FFmpeg's Opus decoder, independent of libopus.
-            # The reader comes from the shared IAMF SDK, which keeps the library's own
-            # FFmpeg inside: the reference FFmpeg links beside it.
             add_executable(ooa_iamf_opus_reference_tests tests/iamf_opus_reference_tests.cpp)
             target_link_libraries(ooa_iamf_opus_reference_tests PRIVATE
                 ooa_iamf_shared ooa_opus_reference ${ooa_iamf_codec_libraries})

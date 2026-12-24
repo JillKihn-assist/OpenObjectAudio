@@ -268,6 +268,34 @@ class DtsHdMp4Tests(unittest.TestCase):
         self.source.write_bytes(movie(t, movie_clock=48000, fragmented=True)[0])
         self.invoke("inspect", self.source, OBJECTS, reject=True)
 
+    def test_packed_ordinary_samples(self):
+        # Ordinary files can group complete AUs. The entry describes one
+        # AU, stts the group. Edits cut across both kinds of boundary.
+        track = hd(self.small, channels=6, repeat=2)
+        edits = ((500, 25), (1000, 60), (1510, 35))
+        pair = b"".join(track.samples[:2])
+        packed = replace(track, samples=(pair, pair), ticks=1024, edits=edits)
+        data, offsets = movie(packed, movie_clock=48000)
+        self.source.write_bytes(data)
+        report = self.invoke("inspect", self.source, OBJECTS)
+        frames = [r for r in report if r["type"] == "frame"]
+        self.assertEqual([(r["packet"], r["packet_offset"], r["source_byte"]) for r in frames],
+                         [(i, off, pos + off) for i, pos in enumerate(offsets[0])
+                          for off in (0, len(track.samples[0]))])
+        if self.caps["features"]["scene_render"]:
+            raw = self.work / "continuous.dts"
+            raw.write_bytes(pair * 2)
+            reference, _ = self.render(raw, "5.1")
+            edited, _ = self.render(self.source, "5.1")
+            self.assertEqual(edited, b"".join(clip(reference, start, start+n, 6) for start, n in edits))
+
+        # A short nonterminal sample shifts the next AU. Fragmented
+        # tracks require exactly one complete AU per sample.
+        for ticks, fragmented in ((512, False), (512, True), (1024, True)):
+            bad = replace(packed, ticks=ticks, edits=())
+            self.source.write_bytes(movie(bad, fragmented=fragmented, fragment_size=1)[0])
+            self.invoke("inspect", self.source, OBJECTS, reject=True)
+
     def test_invalid_clocks(self):
         t = hd(self.small, channels=6)
         self.source.write_bytes(movie(replace(t, edits=((0, 960), (511, 960))))[0])

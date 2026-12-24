@@ -28,7 +28,7 @@ OpenObjectAudio 提供可嵌入的对象音频基础库 `libooa` 和使用同一
 
 ```mermaid
 flowchart TD
-    H[宿主或 ooa CLI] --> F[可选容器与文件适配]
+    H[宿主或 ooa CLI] --> F[原生文件与容器读取]
     H --> C[版本化 C API]
     F --> C
     C --> D[Decoder session]
@@ -38,7 +38,7 @@ flowchart TD
     A --> X[BW64 PCM 与 ADM 来源投影]
     X --> S
     D --> P[载体 framing 与原生元数据解析]
-    P --> B[基础 codec 适配]
+    P --> B[原生 AC-3 与 E-AC-3 解码]
     P --> U[DTS-UHD 目录与对象元数据]
     P --> T[DTS-HD 固定高度与逐点折叠]
     U --> V[原生 XLL 波形解码]
@@ -53,7 +53,6 @@ flowchart TD
     XLLBed --> S
     T --> W[DTS-HD 逆折叠]
     V --> W
-    B -->|5.1 或 7.1 兼容床| W
     W --> S
     U --> UHDScene[声道床、点对象、声场与布局混音]
     V --> UHDScene
@@ -80,7 +79,7 @@ flowchart TD
 | `scene` | 信号引用、元素描述、帧内定时更新、帧生命周期 | `core` | 不可变帧与创建器 |
 | `geometry` | 物理坐标、扬声器身份、布局验证、纯排列 | `core` | 不可变布局 |
 | `formats/eac3` | 同步帧、AU 分组、BSI、EMDF、OAMD/JOC payload 定界 | `core` | framing 缓冲、原生语法状态 |
-| `codecs/eac3` | 基础 E-AC-3 PCM、原始声道顺序、codec 延迟与增益状态 | `core`、选定 codec 后端 | codec 历史和输出队列 |
+| `codecs/eac3` | 基础 AC-3 / E-AC-3 PCM、原始声道顺序、延迟与增益状态 | `core`、双精度 KISS FFT | 各编码源的合成、噪声与增益历史 |
 | [MPEG-H FD](formats/mpegh-main.md) | SCE、CPE 与 LFE 的频域算术解码、[低延迟 OAM](formats/mpegh-main.md#低延迟对象元数据)、M/S、[预测立体声](formats/mpegh-main.md#预测立体声)、TNS、正弦与 KBD 长短窗合成、预卷和逐帧裁剪 | MHAS、libxaac 只读频谱表、双精度 KISS FFT | 声道组按 CICP 顺序绑定，后续对象组按组内信号编号绑定。对象时序保留在未裁剪 AU 中。[扩散端点](formats/mpegh-main.md#对象扩散)按对象更新序号交付，场景转换时映射成极坐标尺寸。[一至三阶声场](formats/mpegh-main.md#固定环境声场)在核心合成后按传输槽还原增益，变换为 ACN/N3D 再裁剪。[Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)按传输槽与 ACN 保存上一帧的目标权重。[码本量化向量](formats/mpegh-main.md#码本量化向量)先合成全阶权重，应用环境分量掩码后再更新同一份预测历史。[可变环境分配](formats/mpegh-main.md#可变环境分配)按 ACN 选择当帧分量。[向量合成](formats/mpegh-main.md#标量量化向量)按传输槽追踪向量头、前后权重与交接窗口。[方向型声场](formats/mpegh-main.md#方向与环境混合声场)先合成传输槽，再从末尾向前展开到输出分量，避免覆盖尚未读取的样本。[全带空间预测](formats/mpegh-main.md#全带空间预测)按传输槽保留前后两帧的预测列，在 ACN 域完成环境分量交接。二、三阶重构与 AllRAD 扬声器解码共用[实球谐递推](../src/hoa_basis.hpp)。[场景交互](formats/mpegh-main.md#场景交互)将元数据 ID 绑定到恢复顺序后的信号，只对合成结果施加组增益。位置控制保留已调整的上一目标，预测继续使用原始 OAM 码。所有声道共用样本时钟和 FFT 计划，分别保留窗形、尾沿、量化上下文和合成重叠。整帧通过校验后统一提交 |
 | [AC-4 ASF](formats/ac4.md#simpleasf-解码) | Part 1 内联声道及 [Part 2 单组声道](formats/ac4.md#part-2-声道组)的单声道、立体声、5.0、5.1、7.0 和 7.1 频谱、噪声填充、变长窗合成与重采样 | AC-4 目录、ETSI 码表、双精度 KISS FFT | 每轨重叠历史、呈现与音频各自的 DRC 配置、滤波前瞻及待交付 AU 的身份。C 宿主和码流工具复用解码器 |
 | [AC-4 呈现选择](formats/ac4.md#选择呈现) | 按当前 TOC 匹配 ID 或序号，[内嵌呈现](formats/ac4.md#内嵌呈现)按内层版本选择分组语法，文件入口先解析 DSI v1 | AC-4 帧目录与 MP4 样本描述 | 节目标识、音频与元数据预测来源、首片目录 |
@@ -98,14 +97,14 @@ flowchart TD
 | `adm`、可选 BW64 I/O | 源文档、节目选择、pack 分配、轨道身份与精确时间，按块交付 PCM | `scene`、libadm、libbw64、Expat、可选 zlib | 可定位输入、共享定义与谱系、不可变时间线、串行重放索引、逻辑读取位置 |
 | `render` | 场景到目标扬声器 PCM，已支持语义的空间处理和增益 | `scene`、`geometry`、选定 renderer 后端 | panner、ramp、滤波和延迟历史 |
 | `api` | C ABI、错误转换、能力查询与所有权 | 以上库内模块 | opaque handle |
-| `tools/ooa`、可选 `io` | 文件/容器读写、报告、CLI 策略 | 公共 C API、核心同步帧读取器、选定 I/O 库 | 文件句柄、seek 索引、输出事务 |
+| `cli`、可选 `io` | 本地文件读写、选轨、样本裁剪、导出 | 公共 C API、原生容器读取器、同步帧读取器 | 文件句柄、跳转索引、输出事务 |
 | 宿主 transport | 线程、预解码队列、取消、时钟、seek、设备和效果链 | 公共 API | 播放生命周期 |
 
 表中的目录是目标职责映射，迁移可随功能实现分批完成。启用 ADM 的 `libooa` 与实验性 C++ 套件的 `libooa_adm` 共享读取器实现，各自链接固定依赖并独立安装。C 接口借用宿主的同步 `read_at` 数据源，向宿主交付独立持有的帧和元数据。C++ 套件接收独占流或打开文件，公共头使用第一方和标准库类型。
 
-Full 和 Read 的解码库在进程内使用原生 AC-3 / E-AC-3 和 DTS 解码器。CLI 与 `libooa_io` 在[文件输入层](../src/cli/media.cpp)识别裸流、RIFF 家族和容器。前两者从输入字节范围读取，容器由 `OOA_FFMPEG_PREFIX` 中的 MOV 和 Matroska 解封装器读取。文件层统一使用 libavformat 的轨道描述和 libavcodec 的数据包。IAMF 的 Opus/AAC 参考编解码器只链接到测试程序。
+Full 和 Read 的 `libooa` 直接解码 AC-3、E-AC-3 和 DTS。CLI 与 [`libooa_io`](FILE_IO.md) 共用原生 MOV、MP4 和 Matroska 读取器。[文件输入层](../src/cli/media.cpp)直接读取裸流和 WAVE 的音频字节范围。容器轨道可见、压缩数据可提取、PCM 可解码和场景可渲染分别按[支持矩阵](SUPPORT.md)判断。
 
-OOA 负责固定高度与 [HD 对象](formats/dts.md#dts-hd-objects-v1)的原生扩展解码和逆折叠。声道解码器对照 XLL 显式位置与 ExSS 布局，按波形身份扣除折叠分量。读取器按波形索引管理目标增益历史。D0 一个声明可绑定多个前方分量，D4 可逐点混用显式系数和位置估算。宿主通过 `hd_declarations`、`hd_fold` 和 `hd_position_mask` 读取对应关系。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号，独立于 FFmpeg。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
+OOA 负责固定高度与 [HD 对象](formats/dts.md#dts-hd-objects-v1)的原生扩展解码和逆折叠。声道解码器对照 XLL 显式位置与 ExSS 布局，按波形身份扣除折叠分量。读取器按波形索引管理目标增益历史。D0 一个声明可绑定多个前方分量，D4 可逐点混用显式系数和位置估算。宿主通过 `hd_declarations`、`hd_fold` 和 `hd_position_mask` 读取对应关系。原始 DTS 帧和 XLL 声道组可独立验证。DTS-UHD 点对象分支由 OOA 读取目录、解码 XLL 和匹配逻辑信号。两个分支在 `SceneFrame` 层汇合，宿主沿用原有帧引用和渲染接口。
 
 [原生音轨索引](../src/container/audio_file.hpp)以文件偏移和长度引用音频包。ISO 读取器复用样本表和分片索引，Matroska 读取器保留 Block、分帧关系、首包时间及有符号裁剪量。[读取器](../src/container/reader.cpp)只在消费音轨时读出压缩数据。提取命令交付完整压缩流，TrueHD 和 E-AC-3 命令在解码后按媒体时钟裁剪 PCM。
 
@@ -129,9 +128,9 @@ ETSI TS 103 420 V1.2.1 将基础 E-AC-3、QMF/JOC 重构、OAMD 和带时间的�
 
 据此，基础 codec 适配器必须满足：所选子流完整、声道身份明确、PCM 时间准确、重构输入的增益基准已知。基础 PCM 解码成功只能提升基础解码阶段的状态。
 
-OOA 解析原始同步帧的 BSI 和音频块语法，确定 EMDF 在 auxdata 或 skipfld 中的位区间。每个编码源通过原生合成器或 `libavcodec` 公开接口独立解码，OOA 负责节目选择、声道映射、增益与历史状态。元数据和 PCM 共用原始访问单元的时间与来源。[ETSI TS 102 366 H.1](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)
+OOA 解析原始同步帧的 BSI 和音频块语法，确定 EMDF 在 auxdata 或 skipfld 中的位区间。每个编码源通过[原生合成器](formats/eac3-joc.md#原生-pcm-后端)独立解码。节目选择、声道映射、增益和合成历史由解码器管理。元数据和 PCM 共用原始访问单元的时间与来源。[ETSI TS 102 366 H.1](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)
 
-初步后端探针已在公开样本的 audblk skip field 观察到非字节对齐 EMDF，具体实验见 [DECODER_INTEGRATION.md](DECODER_INTEGRATION.md)。成熟后端已维护的音频语法位置适合提供受控导出 hook；OOA 保留源 bit 范围和归一后的 payload，将完整音频语法状态继续交给基础后端。补丁的维护范围、许可、版本和失效条件纳入依赖准入。
+[早期测量](DECODER_INTEGRATION.md#emdf-承载与节目解码)在实际节目的 audblk skipfld 中观察到非字节对齐的 EMDF。原生解析器按位保留源范围和归一后的载荷。
 
 JOC 重构输出 `SignalId → PCM`；绑定器依据载体规则把重构信号与元数据元素关联。TS 103 420 的对象 essence 与对应定时 metadata 接口为规范实现提供语义合同；对象索引、LFE bypass、bed/ISF/dynamic 类别和时间组合的推导须落实为独立可辨识向量。对象数量仅提供结构条件。规范范围的绑定正确性、真实节目兼容性和外部 renderer 等价性分别记录；外部实现的保守策略只代表该实现的证据范围。[ETSI TS 103 420 §4.4、§6.4.2、§6.6.6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf)
 
@@ -214,13 +213,13 @@ API 首期提供已消费的属性类型；新增属性在有真实 adapter、re
 
 信号延迟影响 PCM 与 metadata 对齐；计算等待时间影响何时可拉取输出。二者分别计量。帧的 `codec_valid_offset/codec_valid_count` 只描述库从 codec 证据确定的区间，附来源和已知程度。原始样本位置保留；raw elementary stream 的真实内容终点可为 unknown。
 
-第一版由宿主/CLI持有容器trim和edit list，decoder与renderer继续处理维持状态所需的preroll/padding。渲染结果提供到源sample的映射，宿主将codec有效区间与容器内容区间、seek区间求交后消费。重复来源按同一sample边界合并，最终裁剪只执行一次；复杂edit list由宿主形成多个输出片段。未知内容长度的导出保留decoded extent并明确报告unknown。
+自行解封装的宿主持有容器裁剪和编辑列表。使用 CLI 或文件接口时，由文件层按媒体时钟处理。解码器与渲染器先处理预卷和填充，交付时再按源样本映射对编码有效区间、容器可听区间和请求区间求交。每个输出片段只裁剪一次。裸流内容长度未知时，解码长度单独记录。
 
 多条并行支路在合流前对齐；端到端延迟根据实际路径计算。调度队列长度和设备缓冲延迟由宿主另行统计。
 
 ### 5.4 reset 与 seek
 
-宿主拥有容器 seek 和队列失效。执行顺序为：停止投递旧 epoch → decoder reset → renderer reset → 废弃旧队列 → 从已知随机访问位置送入 preroll → 按目标 sample 选择有效输出。
+文件接口通过[游标跳转](FILE_IO.md#时间与错误)恢复解码与渲染状态。自行解封装的宿主停止投递旧 epoch，重置解码器和渲染器，废弃旧队列，从已知恢复点送入预卷，按目标样本选择有效输出。
 
 decoder reset 清除 framing、codec、QMF、重构、绑定和 pending metadata 状态；renderer reset 清除 ramp 与滤波历史。宿主同时清理其 PCM 队列。已经交给宿主的不可变帧继续有效，但其 epoch 标记使宿主能够拒绝过期播放。
 
@@ -309,7 +308,7 @@ decoder数据路径失败统一进入需reset的Error状态；已移交帧按引
 
 项目原创代码采用 Apache-2.0。依赖版本、源码来源、构建开关、补丁、许可证、notice 和测试语料许可逐项记录；第三方代码保留原始版权和身份。标准内容按引用使用，实现和测试记录来源。
 
-`libavcodec` 的分发许可由实际构建配置决定；FFmpeg 官方说明多数代码为 LGPL，启用可选 GPL 部分会改变适用范围。[FFmpeg 许可说明](https://ffmpeg.org/legal.html) 选择动态或静态分发前检查最终组合和对应义务，发行清单记录真实 backend。依赖选择与源码版权、codec 专利、商标和产品认证分别处理。
+[SDK 构建](SDK_BUILD.md)按实际链接组件记录依赖。FFmpeg 用于外部测量和[可选的 IAMF 对照测试](../third_party/ffmpeg/README.md)，发行库和 CLI 均无需链接或随包安装 FFmpeg。源码版权、编解码专利、商标和产品认证分别核对。
 
 基础库构建允许关闭外部 codec/renderer 适配器，提供纯核心包；完整发行包公开实际功能和依赖清单。开源实现与公开标准构成本项目实现路线。商业 SDK 与付费服务保持在开发依赖之外。
 
@@ -321,7 +320,7 @@ decoder数据路径失败统一进入需reset的Error状态；已移交帧按引
 
 ## 12. 当前实现与待验证决策
 
-仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF/JOC/OAMD 原生解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame。可选组件包含原生或 FFmpeg 基础 PCM 与 OOA 的元数据解析、QMF 与流式 JOC 信号重构，以及 libear 已知场景直接声 renderer。原生床身份和参考播放位置分别声明。原生信号绑定、有效端点、端到端 DecoderSession、C 函数表和文件 CLI 已接入。完整空间属性、更多载体和稳定宿主交付继续按阶段验证。
+仓库当前提供内部 C++ 原型：有界 bit reader、E-AC-3 连续及增量分帧、ISO BMFF AU 结构核验、EMDF/JOC/OAMD 原生解码、物理坐标与源/目标 speaker layout、拥有型 SceneFrame。可选组件包含原生基础 PCM 与元数据解析、QMF 与流式 JOC 信号重构，以及 libear 已知场景直接声 renderer。原生床身份和参考播放位置分别声明。原生信号绑定、有效端点、端到端 DecoderSession、C 函数表和文件 CLI 已接入。完整空间属性、更多载体和稳定宿主交付继续按阶段验证。
 
 ADM/BW64 的 `adm_direct_polar_v1` 已实现原始 PCM 与来源绑定、分数采样时间线和通用场景读取。[C ABI 1.4](HOST_API.md#admbw64-的-c-接口)提供可选读取、seek、绑定元数据和 ADM 原生场景视图。渲染使用通用场景能力。[独立 C++ 套件](../tests/installed_adm/README.md)公开 Reader、SceneFrame、扬声器几何及 EarRenderer 的明确子集，要求匹配的 C++ 工具链并随版本重新编译。其余 C++ 接口继续作为内部原型演进。具体输入和处理范围见 [ADM/BW64 合同](formats/adm-bw64.md)，测试数量和平台范围以对应构建记录为准。
 
@@ -329,7 +328,7 @@ IAMF v2.0.0 与 OAR v1.0.0 由固定的 libiamf 与 liboar 适配：[C ABI 1.3](
 
 | 决策 | 当前方向 | 稳定前所需证据 |
 | --- | --- | --- |
-| 基础 E-AC-3 后端 | 原生 PCM 与独立的 libavcodec 对照构建 | 完整依赖子流组合、增益、时间及更多真实节目 |
+| 基础 E-AC-3 解码 | 原生 PCM 与[外部命令行对照](formats/eac3-joc.md#原生-pcm-验证) | 完整依赖子流组合、增益、时间及更多真实节目 |
 | 首个 JOC profile | 由可分发语料与公开规则确定 | 工具组合及绑定判据；通过后写入明确 profile 清单 |
 | 帧与事件边界 | 起点状态 + 区间内更新 | 跨帧 ramp、动态对象生命周期、随机分块等价 |
 | PCM 精度 | C ABI 首期 float32 planar | 解码误差预算、重构稳定性、renderer 数值参考 |

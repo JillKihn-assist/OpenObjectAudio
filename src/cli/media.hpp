@@ -1,24 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "../container/pcm_edits.hpp"
+#include "../container/reader.hpp"
+#include "matroska_timing.hpp"
 #include "wave.hpp"
-extern "C" {
-#include <libavformat/avformat.h>
-#include <libavcodec/avcodec.h>
-}
 #include <ooa/eac3_stream_framer.hpp>
 #include <ooa/ooa.h>
 #include <deque>
 #include <filesystem>
-#include <functional>
-#include <optional>
+#include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace cli {
-void av_check(int status, const char *operation);
 
 struct InputError : std::runtime_error {
     ooa_status status;
@@ -35,36 +33,37 @@ struct RawHeaderError : InputError {
         : InputError(code, "framing", 0, message), detail(error) {}
 };
 
-struct PacketDelete {
-    void operator()(AVPacket *p) const { av_packet_free(&p); }
+struct Packet {
+    std::vector<uint8_t> bytes;
+    ooa::container::Packet info;
 };
-using Packet = std::unique_ptr<AVPacket, PacketDelete>;
-Packet make_packet();
 
-struct InputContextDelete {
-    void operator()(AVFormatContext *p) const {
-        if (p->iformat) avformat_close_input(&p);
-        else avformat_free_context(p);
-    }
-};
-class MatroskaTiming;
-struct NativeInput;
-struct InputContext {
-    std::unique_ptr<AVFormatContext, InputContextDelete> format;
-    std::unique_ptr<MatroskaTiming> timing;
-    std::unique_ptr<NativeInput> native;
+class InputContext {
+  public:
+    const ooa::container::AudioFile &file() const { return *reader_->file; }
     const char *name() const;
-    InputContext();
-    InputContext(InputContext &&) noexcept;
-    ~InputContext();
-    void reset();
-    AVFormatContext *operator->() const { return format.get(); }
-    AVFormatContext &operator*() const { return *format; }
-    explicit operator bool() const { return bool(format); }
+    bool raw_eac3() const { return kind_ == Kind::eac3; }
+    bool raw() const { return kind_ == Kind::ac3 || raw_eac3(); }
+    bool mov() const { return kind_ == Kind::mov; }
+    bool matroska() const { return kind_ == Kind::mkv; }
+    explicit operator bool() const { return bool(source_); }
+    void reset() {
+        reader_.reset();
+        source_.reset();
+    }
+
+  private:
+    friend class InputFile;
+    friend InputContext open_input(const std::filesystem::path &path);
+    enum class Kind { ac3, eac3, wav, mov, mkv };
+    Kind kind_{};
+    // Reader borrows a stream whose address must survive moves of the cursor.
+    std::unique_ptr<std::ifstream> source_;
+    std::optional<ooa::container::Reader> reader_;
+    uint64_t position_{}, remaining_{};
 };
-InputContext open_input(const std::filesystem::path &path, bool ignore_editlist = false);
-bool supported_audio(const AVCodecParameters &codec);
-bool is_mov(const AVFormatContext &context);
+InputContext open_input(const std::filesystem::path &path);
+bool supported_audio(const ooa::container::AudioTrack &track);
 
 struct PacketSamples {
     int64_t count{};
@@ -73,55 +72,47 @@ struct PacketSamples {
     int64_t block_leading{}, block_trailing{};
 };
 
-// Independent file tools may supply a codec with complete access units per
-// packet. AC-3 family streams use the incremental framer for split syncframes.
-struct PacketCodec {
-    const char *name;
-    bool (*supports)(const AVCodecParameters &);
-    std::function<int64_t(const AVPacket &, int sample_rate, unsigned frames_per_au)> sample_count;
-    bool ignore_editlist{};
-};
-
 class InputFile {
   public:
-    InputFile(const std::filesystem::path &path, std::optional<unsigned> stream_index,
-              PacketCodec codec = {"AC-3/E-AC-3", supported_audio, nullptr});
-    InputFile(InputContext input, std::optional<unsigned> stream_index, PacketCodec codec);
+    InputFile(const std::filesystem::path &path, std::optional<unsigned> stream_index);
+    InputFile(InputContext input, std::optional<unsigned> stream_index);
     // Coded-stream tools consume demuxed payloads directly, without sample
     // mapping or trimming. Choose this or read() for the lifetime of the input.
-    bool read_demuxed(AVPacket *packet);
-    // Preview a queued MOV packet or the next Matroska Block's first
-    // lace without consuming it. Null between laces and at EOF.
-    const AVPacket *peek_block_start();
-    bool read(AVPacket *packet, PacketSamples &samples, bool apply_padding = true,
-              unsigned frames_per_au = 0, int pcm_rate = 0);
-    const AVStream &stream() const { return *context_->streams[index_]; }
+    bool read_demuxed(Packet &packet);
+    bool read(Packet &packet, PacketSamples &samples);
+    const ooa::container::AudioTrack &stream() const { return track_; }
     const char *format() const { return context_.name(); }
-    bool raw() const;
-    bool mov() const;
-    bool matroska() const;
-    int64_t codec_delay_ns() const { return delay_ns_; }
+    bool raw() const { return context_.raw(); }
+    bool mov() const { return context_.mov(); }
+    bool matroska() const { return context_.matroska(); }
+    ooa::time::Base time_base() const;
+    ooa_time start() const;
+    ooa_time duration() const;
+    uint64_t initial_padding() const;
+    // Simple source intersections work across decoder configuration changes.
+    // Replays and gaps require explicit destinations in the output WAVE.
+    const ooa::mp4::PcmTimeline *placements() const;
+    ooa::mp4::Window movie_window() const { return movie_->cuts.front().media; }
 
   private:
     struct PendingPacket {
         Packet packet;
         uint64_t begin, end;
         PacketSamples samples;
-        unsigned laces{1};
-        int64_t padding_ns{};
     };
     bool queue_packet();
-    void map_samples(const AVPacket &packet);
+    void map_samples(std::span<const uint8_t> bytes);
     void apply_block_padding(size_t laces);
 
     InputContext context_;
-    decltype(PacketCodec::sample_count) count_packet_samples_;
-    int index_{};
-    int64_t delay_ns_{};
+    ooa::container::AudioTrack track_;
+    size_t packet_index_{};
+    std::optional<MatroskaClock> clock_;
+    std::optional<ooa::mp4::PcmTimeline> movie_;
+    int64_t media_start_{};
     ooa::Eac3StreamFramer framer_;
     std::deque<PendingPacket> pending_;
     size_t ready_{};
-    bool eof_{};
     uint64_t packet_end_{}, framed_end_{};
 };
 } // namespace cli

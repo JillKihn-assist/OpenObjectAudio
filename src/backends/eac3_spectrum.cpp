@@ -94,7 +94,7 @@ void decouple(const AudioBlock& block, unsigned ch, Noise& noise, Spectrum& spec
     for (unsigned band = 0; band < cpl.count; ++band) {
         const auto& code = cpl.coords[ch][band];
         float gain = cpl.enhanced ? enhanced_gain(code.ecplamp) : coordinate(code);
-        if (!cpl.enhanced && ch == 2 && cpl.phase[band]) gain = -gain;
+        if (!cpl.enhanced && ch == 2 && cpl.phase_enabled && cpl.phase[band]) gain = -gain;
         const auto end = bin + cpl.widths[band];
         for (; bin < end; ++bin) {
             // Each destination draws its own zero-bit noise, even when

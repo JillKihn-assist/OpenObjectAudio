@@ -2,7 +2,8 @@ openobjectaudio (0.2.0~preview3-1) UNRELEASED; urgency=medium
 
   * Build the Full C interfaces and file CLI from pinned local archives.
   * Add libooa-io0 for the file API and Python bindings.
-  * Ship backend notices and record the installed shared library hashes.
+  * Use native MOV, MP4 and Matroska readers in the file library and CLI.
+  * Ship dependency notices and record the installed shared library hashes.
 
  -- OpenObjectAudio maintainers <SamKuler@users.noreply.github.com>  Thu, 24 Dec 2026 01:00:00 +0000
 

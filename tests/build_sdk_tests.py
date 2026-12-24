@@ -220,32 +220,29 @@ class CacheTests(unittest.TestCase):
 
         # The stand-ins are not programs: their versions are not asked for, so
         # Windows never tries to start them (it would show a dialog).
-        def machine():
-            with mock.patch.dict(os.environ, {"PATH": path}), mock.patch.object(build_sdk, "MSYS_TOOLS", True), \
-                    mock.patch.object(build_sdk, "cmake_selection", dict), \
-                    mock.patch.object(build_sdk, "tool_output", lambda command: "not run"):
-                return build_sdk.toolchain()
-        before = machine()
-        self.assertEqual(Path(before["tools"]["sh"]["path"]).parent, git.resolve())
-        self.assertEqual({Path(before["msys"][name]["path"]).parent for name in build_ffmpeg_backend.POSIX_TOOLS},
-                         {msys.resolve()})
-        self.cache.machine = before
-        first = self.ensure()
-        self.cache.machine = machine()
-        self.assertTrue(self.ensure()["reused"])
-        tool(msys, "sh", "msys 2")
-        self.cache.machine = machine()
-        updated = self.ensure()
-        self.assertFalse(updated["reused"])
-        self.assertNotEqual(updated["key"], first["key"])
-        self.cache.machine = machine()
-        self.assertTrue(self.ensure()["reused"])
-        # The archive postprocessor is selected on the original PATH,
-        # independently of the directory that supplies the shell and make.
-        tool(git, "llvm-objcopy", "llvm 2")
-        self.cache.machine = machine()
-        self.assertFalse(self.ensure()["reused"])
-        self.assertEqual(self.runs(), 3)
+        reference = self.component()
+        reference.name = "opus-reference"
+        with mock.patch.dict(os.environ, {"PATH": path}), mock.patch.object(build_sdk, "MSYS_TOOLS", True), \
+                mock.patch.object(build_sdk, "cmake_selection", dict), \
+                mock.patch.object(build_sdk, "tool_output", lambda command: "not run"):
+            self.cache.machine = build_sdk.toolchain()
+            self.assertEqual(Path(self.cache.machine["tools"]["sh"]["path"]).parent, git.resolve())
+            before = self.cache.identity(reference, "release", self.pins, {})["toolchain"]
+            self.assertEqual({Path(before["msys"][name]["path"]).parent for name in build_ffmpeg_backend.POSIX_TOOLS},
+                             {msys.resolve()})
+            self.ensure()
+            first = self.ensure(component=reference)
+            self.assertTrue(self.ensure(component=reference)["reused"])
+            tool(msys, "sh", "msys 2")
+            updated = self.ensure(component=reference)
+            self.assertFalse(updated["reused"])
+            self.assertNotEqual(updated["key"], first["key"])
+            self.assertTrue(self.ensure(component=reference)["reused"])
+            # The archive postprocessor is selected on the original PATH.
+            tool(git, "llvm-objcopy", "llvm 2")
+            self.assertFalse(self.ensure(component=reference)["reused"])
+            self.assertTrue(self.ensure()["reused"])
+            self.assertEqual(self.runs(), 4)
 
     def test_target_platform_and_generator_select_a_new_build(self):
         first = self.ensure()
@@ -362,8 +359,8 @@ class BuildCommandTests(unittest.TestCase):
         # libraries and tables. Keep optional ACE and AC-4 fixture recipes.
         recipes = build_sdk.recipes
 
-        def fixture_recipes(core, vq, ace, asf, ajoc, aht):
-            return recipes(False, False, ace, asf, ajoc, False)
+        def fixture_recipes(core, vq, ace, asf, ajoc, aht, reference):
+            return recipes(False, False, ace, asf, ajoc, False, reference)
 
         for target, value in (("ROOT", self.repo), ("components", lambda: [component]), ("recipes", fixture_recipes),
                               ("material_pins", lambda: pins.copy()), ("toolchain", lambda: {"tools": {"cc": "fixed"}}),
@@ -814,7 +811,6 @@ option(OOA_BUILD_MPEGH_FD "Build MPEG-H FD" OFF)
                     expected = list(build_sdk.MPEGH_FD_FEATURES) if enabled else []
                     self.assertEqual([f for f in report["features"] if f.startswith("mpegh_fd")], expected)
                     if config == "core":
-                        self.assertFalse(cache["OOA_FFMPEG_PREFIX"])
                         self.assertEqual(cache["OOA_BUILD_JOC_SIGNAL"], "ON" if "--native-eac3" in options else "OFF")
                         if options != [fd]:
                             self.assertEqual(report["build_tree"], "reused")
@@ -827,8 +823,7 @@ option(OOA_BUILD_MPEGH_FD "Build MPEG-H FD" OFF)
         (self.repo / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\nproject(iamf NONE)\n")
         components = [self.component("kissfft", "OOA_KISSFFT_PREFIX"), self.component("oar", "OOA_OAR_PREFIX"),
                       self.component("iamf", "OOA_IAMF_PREFIX", ["oar"]),
-                      self.component("ffmpeg-file-io", "OOA_FFMPEG_PREFIX"),
-                      self.component("opus-reference", "OOA_OPUS_REFERENCE_PREFIX")]
+                      self.component("cli-boost", "OOA_CLI_BOOST_PREFIX")]
 
         def run(command, log, **kwargs):
             self.configure_sdk(command, log, **kwargs)
@@ -848,7 +843,8 @@ option(OOA_BUILD_MPEGH_FD "Build MPEG-H FD" OFF)
             prepared = build_sdk.cmake_cache(project)
             self.c_fixture_format = "iamf"
             for config, options in (("core", [iamf]), ("adm-read", [iamf]), ("read", [iamf]), ("full", []),
-                                    ("full", [iamf]), ("core", [iamf, "--native-eac3"])):
+                                    ("full", [iamf, "--without-io"]), ("read", [iamf, "--without-io"]),
+                                    ("core", [iamf, "--native-eac3"])):
                 with self.subTest(config=config, options=options):
                     self.commands.clear()
                     self.assertEqual(self.build(config, options=options), 0)
@@ -857,8 +853,12 @@ option(OOA_BUILD_MPEGH_FD "Build MPEG-H FD" OFF)
                     for key in ("OOA_KISSFFT_PREFIX", "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX"):
                         self.assertTrue((Path(prepared[key]) / "lib.a").is_file())
                         self.assertEqual(cache[key], prepared[key])
-                    self.assertEqual(bool(cache["OOA_FFMPEG_PREFIX"]), config in ("read", "full"))
-                    self.assertEqual(bool(cache["OOA_OPUS_REFERENCE_PREFIX"]), config == "full")
+                    cli = config in ("read", "full")
+                    io = cli and "--without-io" not in options
+                    self.assertEqual(bool(cache["OOA_CLI_BOOST_PREFIX"]), cli)
+                    self.assertEqual(cache["OOA_BUILD_IO"], "ON" if io else "OFF")
+                    self.assertEqual(report["io_enabled"], io)
+                    self.assertFalse(cache["OOA_OPUS_REFERENCE_PREFIX"])
                     self.assertEqual(report["features"].count("iamf_decode"), 1)
                     self.assertEqual(report["features"].count("oar_render"), 1)
                     for feature in ("scene_binaural", "oamd_binaural", "truehd_binaural"):
@@ -874,6 +874,46 @@ option(OOA_BUILD_MPEGH_FD "Build MPEG-H FD" OFF)
             self.assertEqual(report["build_tree"], "reused")
             self.assertEqual(report["features"], list(build_sdk.CONFIG_FEATURES["core"]))
             self.assertEqual(report["installed_consumers"], ["tests/installed", "tests/abi/1.4/clients"])
+
+    def test_codec_reference_is_opt_in_and_clears_on_reconfigure(self):
+        (self.repo / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\nproject(reference NONE)\n")
+        (self.repo / "tools").mkdir()
+        (self.repo / "tools/build_ffmpeg_backend.py").write_text("""
+import argparse
+from pathlib import Path
+parser = argparse.ArgumentParser()
+parser.add_argument("--opus-reference", action="store_true", required=True)
+parser.add_argument("--archive", type=Path, required=True)
+parser.add_argument("--output", type=Path, required=True)
+parser.add_argument("--jobs", type=int)
+args = parser.parse_args()
+args.output.mkdir()
+(args.output / "codec.a").write_bytes(args.archive.read_bytes())
+""")
+        data = b"comparison material"
+        archive = self.materials / "reference.tar"
+        archive.write_bytes(data)
+        digest = build_sdk.digest_file(archive)
+        reference = ["--with-codec-reference"]
+        with mock.patch.object(build_ffmpeg_backend, "ARCHIVE_SHA256", digest), \
+                mock.patch.object(build_sdk, "run", self.configure_sdk):
+            self.assertEqual(self.build(options=reference), 0)
+            report = self.report()
+            cache = build_sdk.cmake_cache(self.trees / "full-release")
+            self.assertEqual((Path(cache["OOA_OPUS_REFERENCE_PREFIX"]) / "codec.a").read_bytes(), data)
+            self.assertEqual(report["materials"]["ffmpeg"]["sha256"], digest)
+            self.assertTrue(report["materials"]["ffmpeg"]["test_only"])
+            archive.unlink()
+            self.assertEqual(self.build(), 0)
+            default = self.report()
+            self.assertEqual(default["build_tree"], "reused")
+            self.assertEqual(default["features"], report["features"])
+            self.assertNotIn("ffmpeg", default["materials"])
+            self.assertFalse(build_sdk.cmake_cache(self.trees / "full-release")["OOA_OPUS_REFERENCE_PREFIX"])
+            self.assertEqual(self.build(options=reference), 3)
+            self.assertEqual([row["name"] for row in self.report()["missing_materials"]], ["ffmpeg"])
+            with self.assertRaises(SystemExit):
+                self.build("read", options=reference)
 
     def test_reused_sdk_tree_clears_local_mpegh_tables(self):
         (self.repo / "CMakeLists.txt").write_text("""
@@ -1254,9 +1294,8 @@ class TreeTests(unittest.TestCase):
 class PinTests(unittest.TestCase):
     def test_release_mapping_changes_invalidate_cached_native_dependencies(self):
         # Simulate an update in place, with the same materials, toolchain and cache.
-        pins = build_sdk.material_pins()
+        pins, components = build_sdk.recipes(False, with_codec_reference=True)
         cache = build_sdk.Cache(Path("cache"), lambda message: None, {})
-        components = build_sdk.components()
 
         def keys():
             built = {}
@@ -1277,12 +1316,10 @@ class PinTests(unittest.TestCase):
                 after = keys()
                 for name in ("adm", "zlib", "oar", "iamf"):
                     self.assertNotEqual(before[name], after[name], name)
-                self.assertEqual(before["ffmpeg-file-io"], after["ffmpeg-file-io"])
+                self.assertEqual(before["opus-reference"], after["opus-reference"])
                 (repo / "tools/build_ffmpeg_backend.py").write_text("# revised configuration\n")
                 updated = keys()
-                for name in ("ffmpeg-file-io", "opus-reference"):
-                    self.assertNotEqual(after[name], updated[name], name)
-                self.assertEqual(after["iamf"], updated["iamf"])
+                self.assertEqual({name for name in after if after[name] != updated[name]}, {"opus-reference"})
                 (repo / "third_party/iamf/aac-planar.patch").write_text("revised AAC adapter\n")
                 self.assertNotEqual(updated["iamf"], keys()["iamf"])
 
@@ -1320,8 +1357,9 @@ class PinTests(unittest.TestCase):
                             "dts-vq": ["etsi-dts-tables"]}
                 self.assertEqual({key: users[key] for key in users.keys() & expected.keys()},
                                  expected if config in ("read", "full") else {})
+                self.assertNotIn("ffmpeg", users)
 
-    def test_iamf_materials_keep_ffmpeg_with_file_io_and_reference_only(self):
+    def test_iamf_materials_only_add_ffmpeg_for_explicit_full_reference(self):
         for config in build_sdk.CONFIG_COMPONENTS:
             with self.subTest(config=config), mock.patch("sys.stdout", new_callable=io.StringIO) as output:
                 self.assertEqual(build_sdk.main(["materials", "--config", config, "--with-iamf"]), 0)
@@ -1330,8 +1368,12 @@ class PinTests(unittest.TestCase):
                 for codec in ("libiamf", "opus", "flac"):
                     self.assertEqual(users[codec], ["iamf"])
                 self.assertEqual(users["oar"], ["oar"])
-                self.assertEqual(users.get("ffmpeg", []), {"read": ["ffmpeg-file-io"],
-                                                          "full": ["ffmpeg-file-io", "opus-reference"]}.get(config, []))
+                self.assertNotIn("ffmpeg", users)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(build_sdk.main(["materials", "--config", "full", "--with-codec-reference"]), 0)
+        reference = next(row for row in json.loads(output.getvalue()) if row["name"] == "ffmpeg")
+        self.assertEqual(reference["needed_by"], ["opus-reference"])
+        self.assertEqual(reference["sha256"], build_ffmpeg_backend.ARCHIVE_SHA256)
 
     def test_ac4_ace_and_mpegh_share_one_fft_dependency(self):
         _, components = build_sdk.recipes(False, with_dts_ace=True, with_ac4_ajoc=True)
@@ -1423,9 +1465,9 @@ class PackageTests(unittest.TestCase):
             sdk_package.verify(args)
 
     def test_package_is_reproducible_and_describes_the_sdk(self):
-        extras = ["share/OpenObjectAudio/cli-licenses/ffmpeg.json",
+        extras = ["share/OpenObjectAudio/cli-licenses/boost.json",
                   "share/OpenObjectAudioAdm/licenses/libear/ooa-adm-libear.json",
-                  "share/OpenObjectAudioIamf/licenses/ffmpeg/ffmpeg.json"]
+                  "share/OpenObjectAudioIamf/licenses/opus/COPYING"]
         for name in extras:
             (self.sdk / name).parent.mkdir(parents=True)
             (self.sdk / name).write_text("{}")
@@ -1455,6 +1497,33 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(members[f"{stem}/lib/libooa.so.0"].linkname, "libooa.so.0.2.0")
             self.assertEqual(metadata["symlinks"], {"lib/libooa.so.0": "libooa.so.0.2.0"})
         self.assertNotIn(str(self.base), json.dumps(metadata))
+
+    def test_native_file_io_package_is_independent_of_test_materials(self):
+        (self.sdk / "include/ooa/io.h").write_text("#define OOA_IO_ABI_MAJOR 1u\n#define OOA_IO_ABI_MINOR 0u\n")
+        library = self.sdk / "lib/libooa_io.so.0.2.0"
+        library.write_bytes(b"\x7fELF file library\0bytes")
+        (self.sdk / "bin").mkdir()
+        (self.sdk / "bin" / ("ooa.exe" if os.name == "nt" else "ooa")).write_bytes(b"cli")
+        manifest = self.sdk / "share/OpenObjectAudio/licenses/manifest.json"
+        dependencies = json.loads(manifest.read_text())
+        dependencies["OpenObjectAudio"]["sha256"] = build_sdk.digest_file(self.sdk / "lib/libooa.so.0.2.0")
+        entry = {"file": library.name, "sha256": build_sdk.digest_file(library), "backend": "native"}
+        dependencies["OpenObjectAudioIO"] = entry
+        manifest.write_text(json.dumps(dependencies))
+        self.write_report(io_enabled=True)
+        default = self.package("default")
+        self.write_report(io_enabled=True, materials={"ffmpeg": {"sha256": "b" * 64, "test_only": True}})
+        self.assertEqual(self.package("reference").read_bytes(), default.read_bytes())
+        with tarfile.open(default) as archive:
+            name = default.name.removesuffix(".tar.gz")
+            metadata = json.loads(archive.extractfile(f"{name}/{sdk_package.METADATA}").read())
+        self.assertEqual(metadata["io_abi"], {"major": 1, "minor": 0})
+        self.assertEqual(metadata["dependencies"]["OpenObjectAudioIO"], entry)
+        entry["backend"] = "unknown"
+        manifest.write_text(json.dumps(dependencies))
+        self.write_report(io_enabled=True)
+        with self.assertRaisesRegex(build_sdk.BuildError, "backend receipt"):
+            self.package("unknown")
 
     def test_package_checks_file_library_separately_from_core_capabilities(self):
         (self.sdk / "include/ooa/io.h").write_text("#define OOA_IO_ABI_MAJOR 1u\n#define OOA_IO_ABI_MINOR 0u\n")

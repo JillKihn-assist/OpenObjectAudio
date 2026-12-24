@@ -47,13 +47,29 @@ struct AudioTrack : Result {
     std::vector<std::uint8_t> decoder_config, packet_prefix;
     std::vector<Packet> packets;
     std::vector<Edit> edits;
+    bool is_default{}, encrypted{};
+    std::uint64_t default_duration_ns{};
+    std::uint32_t bit_depth{};
+    std::optional<std::uint32_t> declared_channels;
+    std::string codec_name, media_type{"audio"};
 };
 
 struct AudioFile : Result {
     std::uint32_t movie_timescale{}, track_count{};
     std::uint64_t timestamp_scale_ns{};
     std::vector<AudioTrack> tracks; // audio tracks only
+    std::vector<AudioTrack> other_tracks; // directory metadata without packet indexes
 };
+
+inline std::string pcm_codec_name(unsigned storage_bits, bool floating, bool big_endian) {
+    const auto bytes = storage_bits / 8 + (storage_bits % 8 != 0);
+    if (floating && storage_bits != 32 && storage_bits != 64) return {};
+    if (bytes == 1) return "pcm_u8";
+    if (bytes != 2 && bytes != 3 && bytes != 4 && bytes != 8) return {};
+    return (floating ? "pcm_f" : "pcm_s") + std::to_string(bytes * 8) + (big_endian ? "be" : "le");
+}
+
+const char* codec_name(const AudioTrack& track) noexcept;
 
 AudioFile read_iso_audio(std::uint64_t size, const ReadAt& read);
 AudioFile read_matroska_audio(std::uint64_t size, const ReadAt& read);

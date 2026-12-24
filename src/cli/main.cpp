@@ -838,33 +838,32 @@ void describe_dts_track(const fs::path &path, const ooa_api_v1 &api, unsigned st
 std::vector<object> tracks(const fs::path &path, const ooa_api_v1& api) {
     std::vector<object> rows;
     const auto input = open_input(path);
-    for (unsigned i = 0; i < input->nb_streams; ++i) {
-        const auto &stream = *input->streams[i];
-        const auto &codec = *stream.codecpar;
-        const char *media_type = av_get_media_type_string(codec.codec_type);
-        const bool audio = codec.codec_type == AVMEDIA_TYPE_AUDIO;
-        const bool dts = audio && codec.codec_id == AV_CODEC_ID_DTS;
-        // MOV converts only the low four ddts speaker groups. Use the
-        // asset or decoded bed below when the full layout is available.
-        const bool has_channels = audio && codec.ch_layout.nb_channels > 0 && !(dts && is_mov(*input));
-        const auto metadata = [&](const char *key) -> value {
-            const auto *text = track_metadata(stream, key);
-            return text ? value(text) : value(nullptr);
-        };
+    const auto describe = [&](const ooa::container::AudioTrack &track) {
+        using ooa::container::Codec;
+        const auto *name = ooa::container::codec_name(track);
+        const bool dts = track.codec == Codec::dts;
+        const bool supported = !track.encrypted && (supported_audio(track) ||
+            (track.codec == Codec::truehd && truehd_rate_supported(api, track.sample_rate)));
         rows.push_back({{"type", "track"},
-                         {"stream", stream.index},
-                         {"media_type", media_type ? value(media_type) : value(nullptr)},
-                         {"codec", codec.codec_id == AV_CODEC_ID_NONE
-                                       ? value(nullptr) : value(avcodec_get_name(codec.codec_id))},
-                         {"codec_supported", supported_audio(codec) ||
-                             (codec.codec_id == AV_CODEC_ID_TRUEHD && truehd_rate_supported(api, codec.sample_rate))},
-                         {"sample_rate", audio && codec.sample_rate > 0 ? value(codec.sample_rate) : value(nullptr)},
-                         {"channels", has_channels ? value(codec.ch_layout.nb_channels) : value(nullptr)},
-                         {"title", metadata("title")},
-                         {"language", metadata("language")},
-                         {"default", bool(stream.disposition & AV_DISPOSITION_DEFAULT)}});
-        if (dts) describe_dts_track(path, api, i, rows.back());
+                        {"stream", track.index},
+                        {"media_type", track.media_type},
+                        {"codec", name ? value(name) : value(nullptr)},
+                        {"codec_supported", supported},
+                        {"sample_rate", track.sample_rate ? value(track.sample_rate) : value(nullptr)},
+                        {"channels", track.channels && !(dts && input.mov()) ? value(track.channels) : value(nullptr)},
+                        {"title", track.name.empty() ? value(nullptr) : value(track.name)},
+                        {"language", track.language.empty() ? value(nullptr) : value(track.language)},
+                        {"default", track.is_default}});
+        if (dts && !track.encrypted) describe_dts_track(path, api, track.index, rows.back());
+    };
+    const auto &file = input.file();
+    rows.reserve(file.track_count);
+    auto other = file.other_tracks.begin();
+    for (const auto &track : file.tracks) {
+        while (other != file.other_tracks.end() && other->index < track.index) describe(*other++);
+        describe(track);
     }
+    while (other != file.other_tracks.end()) describe(*other++);
     return rows;
 }
 [[noreturn]] void framing_failure(const char *error, std::optional<uint64_t> offset) {
@@ -878,7 +877,7 @@ std::vector<object> tracks(const fs::path &path, const ooa_api_v1& api) {
 }
 void programmes(const Options &options) try {
     InputFile input(options.input, options.stream);
-    const auto info = first_programmes(input.mov(), [&](AVPacket *packet) { return input.read_demuxed(packet); },
+    const auto info = first_programmes(input.mov(), [&](Packet &packet) { return input.read_demuxed(packet); },
                                        [](ooa_status, const char *error, std::optional<uint64_t> offset) {
                                            framing_failure(error, offset);
                                        });
@@ -1278,6 +1277,11 @@ class Consumer {
         require(api_.decoder_create(&cfg, &decoder), "decoder_create");
         decoder_.reset(decoder);
         const auto &s = input.stream();
+        if (input.mov()) {
+            movie_rate_ = s.sample_rate;
+            if (const auto *plan = input.placements()) movie_.emplace(*plan);
+        }
+        const auto clock = input.time_base();
         emit(*report_,
              {{"type", "input"},
               {"format", input.format()},
@@ -1287,19 +1291,19 @@ class Consumer {
               {"mode", cfg.input_mode},
               {"byte_coordinates",
                input.raw() || input.mov() ? "file_or_elementary_if_unavailable" : "elementary"},
-              {"time_base", json::array{s.time_base.num, s.time_base.den}},
-              {"start", input.raw() ? value(nullptr) : timestamp(media_time(s.start_time, s.time_base))},
-              {"duration", input.raw() ? value(nullptr) : timestamp(media_time(s.duration, s.time_base))},
-              {"initial_padding", s.codecpar->initial_padding},
-              {"trailing_padding", s.codecpar->trailing_padding},
+              {"time_base", json::array{clock.num, clock.den}},
+              {"start", input.raw() ? value(nullptr) : timestamp(input.start())},
+              {"duration", input.raw() ? value(nullptr) : timestamp(input.duration())},
+              {"initial_padding", input.initial_padding()},
+              {"trailing_padding", 0},
               {"author_content_extent", "unknown"},
               {"export_extent",
                input.raw() ? "decoded_including_filter_preroll_and_tail" : "container_packet_intersections"}});
 
-        auto packet = make_packet();
+        Packet packet;
         PacketSamples samples;
-        while (input.read(packet.get(), samples))
-            push(input, *packet, samples);
+        while (input.read(packet, samples))
+            push(input, packet, samples);
         fail(api_.decoder_finish(decoder_.get()), false, "decoder_finish");
         if (receive(input.raw()) != OOA_END) throw std::runtime_error("decoder requested input after finish");
         finish();
@@ -1330,6 +1334,7 @@ class Consumer {
     std::ostream *report_{&std::cout};
     std::unique_ptr<WaveFile> wave_;
     ContainerCuts cuts_;
+    uint32_t movie_rate_{};
     std::optional<ooa::mp4::PcmTimeline> movie_;
     std::optional<ooa::mp4::PcmEdits> placements_;
     int64_t edit_silence_{};
@@ -1416,6 +1421,10 @@ class Consumer {
     void configure() {
         auto c = sized<ooa_stream_config>();
         fail(api_.decoder_pending_config(decoder_.get(), &c), false, "decoder_pending_config");
+        if (movie_rate_ && c.sample_rate != movie_rate_)
+            throw std::runtime_error("audio sample rate differs from MP4 sample entry");
+        if (config_ && (movie_ || placements_))
+            throw std::runtime_error("audio configuration changed during MP4 edit playback");
         finish_segment();
         if (config_) ++epoch_;
         config_ = c.config_id;
@@ -1481,23 +1490,22 @@ class Consumer {
             output(frame.get(), info, std::move(row), planes, raw_input);
         }
     }
-    void push(const InputFile &input, const AVPacket &p, const PacketSamples &samples) {
+    void push(const InputFile &input, const Packet &p, const PacketSamples &samples) {
         Eac3Packet packet;
         packet.prepare(input, p, samples, cuts_, elementary_);
-        const bool payload_position = packet.file_offset || (p.pos >= 0 && std::string_view(input.format()) == "wav");
         emit(*report_, {{"type", "packet"},
                         {"index", packets_++},
-                        {"bytes", p.size},
-                        {"file_position", p.pos >= 0 ? value(p.pos) : value(nullptr)},
+                        {"bytes", p.bytes.size()},
+                        {"file_position", input.matroska() ? p.info.block_offset : p.info.offset},
                         {"elementary_offset", elementary_},
                         {"source_offset_is_file", packet.file_offset},
-                        {"file_position_is_payload", payload_position},
+                        {"file_position_is_payload", !input.matroska()},
                         {"start_sample", packet.sample_begin ? value(*packet.sample_begin) : value(nullptr)},
                         {"sample_count", input.raw() ? value(nullptr) : value(samples.count)},
                         {"pts", timestamp(packet.pts)},
                         {"dts", timestamp(packet.dts)},
-                        {"duration_ticks", p.duration > 0 ? value(p.duration) : value(nullptr)},
-                        {"discard", bool(p.flags & AV_PKT_FLAG_DISCARD)},
+                        {"duration_ticks", p.info.duration ? value(p.info.duration) : value(nullptr)},
+                        {"discard", packet.discard},
                         {"skip_samples", packet.leading},
                         {"discard_padding", packet.trailing}});
         while (!packet.done()) {
@@ -1508,7 +1516,7 @@ class Consumer {
             packet.advance(in, consumed, status);
             receive(input.raw());
         }
-        elementary_ += static_cast<unsigned>(p.size);
+        elementary_ += p.bytes.size();
     }
     void output(const ooa_frame *frame, const ooa_frame_info &info, object row, std::span<const Plane> planes,
                 bool raw_input) {
@@ -1940,8 +1948,8 @@ std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
     if (!movie.uhd_entry_seen || options.stream) return {};
     if (options.command == "tracks") {
         std::vector<object> other;
-        // Some sample entries cannot be opened by libavformat. In that case
-        // the native index still identifies each track in moov order.
+        // Keep the UHD directory even if the general reader cannot index
+        // another track in this movie.
         try {
             other = tracks(options.input, api);
         } catch (const std::runtime_error &) {

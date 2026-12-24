@@ -22,12 +22,7 @@ target_link_libraries(ooa_transport PRIVATE ooa_dts)
 
 ooa_command(ooa_streams tools/ooa_streams.cpp)
 target_link_libraries(ooa_streams_command PRIVATE ooa_transport_host ooa_dts_uhd_scene)
-# Static linkers resolve libavformat against libavcodec and libavutil
-# from left to right. Introduce the file stack before the codec-only path.
-if(TARGET ooa_container_io)
-    target_link_libraries(ooa_streams_command PRIVATE ooa_container_io)
-    target_compile_definitions(ooa_streams_command PRIVATE OOA_HAVE_CODED_TRACK)
-endif()
+target_link_libraries(ooa_streams_command PRIVATE ooa_native_container)
 
 if(OOA_AC4_ASF_TABLES_DIR)
     if(NOT OOA_KISSFFT_PREFIX)
@@ -326,15 +321,6 @@ install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-o
     docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/mpegh-main.md
     docs/formats/dts-independent.md docs/formats/hdmi.md docs/formats/wasapi.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
-if(TARGET ooa_container_io)
-    if(ooa_macos_shared)
-        ooa_install_ffmpeg_runtime("${ooa_ffmpeg_runtime}" COMPONENT stream-tools EXCLUDE_FROM_ALL)
-    endif()
-    file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json"
-        CONTENT "${ooa_ffmpeg_file_identity}\n")
-    install(FILES "${PROJECT_BINARY_DIR}/ooa-streams-ffmpeg.json" "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1"
-        DESTINATION "${ooa_stream_docs}/ffmpeg" COMPONENT stream-tools EXCLUDE_FROM_ALL)
-endif()
 
 if(BUILD_TESTING)
     function(ooa_stream_test name target)

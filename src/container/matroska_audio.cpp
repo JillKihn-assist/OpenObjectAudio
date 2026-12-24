@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "matroska_audio.hpp"
 #include "sample_time.hpp"
+#include "utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -89,12 +90,23 @@ public:
         }
     }
 
+    bool flag(Element e) {
+        if (e.begin == e.end) return true; // FlagDefault and FlagLacing default to 1
+        const auto value = number(e);
+        if (value > 1) fail(e.begin, "invalid track flag");
+        return value != 0;
+    }
+
+    // An unusable optional label leaves the track accessible. Mandatory
+    // identifiers are checked for an empty result by their callers.
     std::string text(Element e) {
-        if (e.end - e.begin > 4096) fail(e.begin, "text too large", Status::unsupported);
+        if (e.end - e.begin > 4096) return {};
         std::string value;
         while (e.begin < e.end) value += static_cast<char>(byte(e.begin, e.end));
         while (!value.empty() && value.back() == 0) value.pop_back();
-        if (value.find('\0') != std::string::npos) fail(e.begin, "embedded null in text");
+        if (e.id == 0x536e) { // Name is UTF-8, the remaining fields are EBML Strings.
+            if (!valid_utf8(value)) return {};
+        } else if (!std::ranges::all_of(value, [](char c) { return c >= 0x20 && c <= 0x7e; })) return {};
         return value;
     }
 
@@ -119,6 +131,24 @@ Codec codec(std::string_view id) {
     return Codec::unknown;
 }
 
+// CodecID mappings for the directory only. Extraction is governed by Codec.
+std::string directory_codec(std::string_view id, unsigned bits) {
+    if (id == "A_PCM/INT/LIT" || id == "A_PCM/INT/BIG" || id == "A_PCM/FLOAT/IEEE")
+        return bits < 8 ? std::string{} : pcm_codec_name(bits, id == "A_PCM/FLOAT/IEEE", id == "A_PCM/INT/BIG");
+    if (id == "A_AAC" || id.starts_with("A_AAC/")) return "aac";
+    static constexpr std::pair<std::string_view, const char*> names[] = {
+        {"A_ALAC", "alac"}, {"A_FLAC", "flac"}, {"A_MLP", "mlp"}, {"A_OPUS", "opus"},
+        {"A_MPEG/L1", "mp1"}, {"A_MPEG/L2", "mp2"}, {"A_MPEG/L3", "mp3"}, {"A_VORBIS", "vorbis"},
+        {"V_AV1", "av1"}, {"V_VP8", "vp8"}, {"V_VP9", "vp9"}, {"V_MPEG2", "mpeg2video"},
+        {"V_MPEG4/ISO/AVC", "h264"}, {"V_MPEGH/ISO/HEVC", "hevc"}, {"V_MPEGI/ISO/VVC", "vvc"},
+        {"S_TEXT/UTF8", "subrip"}, {"S_TEXT/ASS", "ass"}, {"S_TEXT/SSA", "ass"},
+        {"S_TEXT/WEBVTT", "webvtt"}, {"S_HDMV/PGS", "hdmv_pgs_subtitle"}, {"S_VOBSUB", "dvd_subtitle"}
+    };
+    for (const auto& [entry, name] : names)
+        if (entry == id) return name;
+    return {};
+}
+
 struct Stream {
     std::optional<std::size_t> audio;
     bool lacing{true};
@@ -130,26 +160,27 @@ class Index {
     std::map<uint64_t, Stream> streams_;
     std::int64_t scale_{1'000'000};
     static constexpr std::size_t packet_limit = 1u << 24;
-    static constexpr std::size_t byte_limit = 64u << 20;
     std::size_t packets_{};
 
     // Only a single header stripping transform (ContentCompAlgo 3) has a
     // byte-for-byte stored suffix for each frame. Keep the prefix separate
     // so range consumers never seek to reconstructed bytes.
     bool header_stripping(Element encodings, AudioTrack& track) {
-        Element encoding;
+        Element transform;
+        uint64_t count{};
         while (encodings.begin < encodings.end) {
             const auto e = io_.take(encodings.begin, encodings.end);
             if (e.id != 0x6240) continue;
-            if (encoding.id) return false;
-            encoding = e;
+            ++count;
+            auto f = io_.fields(e, {0x5031, 0x5032, 0x5033, 0x5034, 0x5035});
+            const auto type = io_.number(f[0x5033]);
+            if (type == 1 || f.contains(0x5035)) track.encrypted = true;
+            const auto scope = f[0x5032];
+            if (!type && !io_.number(f[0x5031]) && (scope.begin == scope.end || io_.number(scope) == 1))
+                transform = f[0x5034];
         }
-        if (!encoding.id) return false;
-        auto f = io_.fields(encoding, {0x5031, 0x5032, 0x5033, 0x5034, 0x5035});
-        const auto scope = f[0x5032];
-        if (io_.number(f[0x5031]) != 0 || (scope.begin != scope.end && io_.number(scope) != 1) ||
-            io_.number(f[0x5033]) != 0 || f.contains(0x5035)) return false;
-        auto compression = io_.fields(f[0x5034], {0x4254, 0x4255});
+        if (count != 1 || !transform.id || track.encrypted) return false;
+        auto compression = io_.fields(transform, {0x4254, 0x4255});
         if (io_.number(compression[0x4254]) != 3) return false;
         auto prefix = compression[0x4255];
         if (prefix.begin == prefix.end || prefix.end - prefix.begin > 4096) return false;
@@ -162,8 +193,8 @@ class Index {
             const auto entry = io_.take(pos, table.end);
             if (entry.id != 0xae) continue;
             if (file_.track_count >= 1024) fail(entry.begin, "track limit exceeded", Status::unsupported);
-            auto f = io_.fields(entry, {0xd7, 0x83, 0x86, 0x9c, 0xe1, 0x56aa, 0x536e, 0x22b59c,
-                                        0x22b59d, 0x23314f, 0x6d80, 0x63a2, 0xe2});
+            auto f = io_.fields(entry, {0xd7, 0x83, 0x86, 0x88, 0x9c, 0xe1, 0x56aa, 0x536e, 0x22b59c,
+                                        0x22b59d, 0x23314f, 0x23e383, 0x6d80, 0x63a2, 0xe2});
             const auto number = io_.number(f[0xd7]);
             const auto type = io_.number(f[0x83]);
             const auto id = io_.text(f[0x86]);
@@ -171,48 +202,65 @@ class Index {
                 fail(entry.begin, "invalid TrackEntry");
             auto [item, inserted] = streams_.try_emplace(number);
             if (!inserted) fail(entry.begin, "duplicate TrackNumber");
-            const auto index = file_.track_count++;
-            if (type != 2) continue;
-
-            auto& stream = item->second;
-            stream.audio = file_.tracks.size();
-            const auto lacing = f[0x9c];
-            if (lacing.begin != lacing.end) {
-                const auto enabled = io_.number(lacing);
-                if (enabled > 1) fail(lacing.begin, "invalid FlagLacing");
-                stream.lacing = enabled != 0;
-            }
-            auto& track = file_.tracks.emplace_back();
-            track.index = index;
+            auto& track = (type == 2 ? file_.tracks : file_.other_tracks).emplace_back();
+            track.index = file_.track_count++;
             track.track_id = number;
-            track.codec = codec(id);
             track.sample_entry = id;
-            track.timescale = 1'000'000'000;
+            track.is_default = io_.flag(f[0x88]);
+            track.name = io_.text(f[0x536e]);
+            const auto language = f[0x22b59c];
+            if (f.contains(0x22b59d)) track.language = io_.text(f[0x22b59d]); // LanguageBCP47 takes priority
+            else track.language = language.begin == language.end ? "eng" : io_.text(language);
+            if (track.language == "und") track.language.clear();
             track.codec_delay_ns = io_.number(f[0x56aa]);
             if (track.codec_delay_ns > INT64_MAX) fail(entry.begin, "CodecDelay out of range");
-            track.name = io_.text(f[0x536e]);
-            track.language = io_.text(f.contains(0x22b59d) ? f[0x22b59d] : f[0x22b59c]);
-            if (track.language.empty()) track.language = "eng";
+            if (f.contains(0x23e383)) {
+                // DefaultDuration is per frame in ns. BlockDuration is per Block in track ticks.
+                track.default_duration_ns = io_.number(f[0x23e383]);
+                if (!track.default_duration_ns || track.default_duration_ns > INT64_MAX)
+                    fail(entry.begin, "DefaultDuration out of range");
+            }
+            const auto track_scale = io_.real(f[0x23314f], 1);
+            const bool unsupported_encoding = f.contains(0x6d80) && !header_stripping(f[0x6d80], track);
+            if (type != 2) {
+                switch (type) {
+                case 1: track.media_type = "video"; break;
+                case 17: track.media_type = "subtitle"; break;
+                case 32: case 33: track.media_type = "data"; break;
+                default: track.media_type = "unknown"; break;
+                }
+                track.codec_name = directory_codec(id, 0);
+                continue;
+            }
 
-            auto audio = io_.fields(f[0xe1], {0xb5, 0x78b5, 0x9f});
+            item->second.audio = file_.tracks.size() - 1;
+            item->second.lacing = io_.flag(f[0x9c]);
+            track.codec = codec(id);
+            track.timescale = 1'000'000'000;
+            auto audio = io_.fields(f[0xe1], {0xb5, 0x78b5, 0x9f, 0x6264});
             const auto frequency = io_.real(audio[0xb5], 8000);
             const auto rate = io_.real(audio[0x78b5], frequency);
             const auto channels = audio[0x9f];
             const auto count = channels.begin == channels.end ? 1 : io_.number(channels);
-            const auto track_scale = io_.real(f[0x23314f], 1);
+            const auto depth = audio[0x6264];
+            const auto bits = io_.number(depth);
+            if (depth.id && (!bits || bits > UINT32_MAX)) fail(depth.begin, "invalid BitDepth");
             if (!(frequency > 0 && std::isfinite(frequency)) || !(rate > 0 && rate <= UINT32_MAX) ||
                 !count || count > UINT32_MAX || !(track_scale > 0 && std::isfinite(track_scale)))
                 fail(entry.begin, "invalid audio parameters");
             track.channels = static_cast<std::uint32_t>(count);
+            track.bit_depth = static_cast<std::uint32_t>(bits);
             if (rate == std::trunc(rate)) track.sample_rate = static_cast<std::uint32_t>(rate);
 
             const auto unsupported = [&](const char* reason) {
                 static_cast<Result&>(track) = {Status::unsupported, entry.begin, reason};
             };
-            if (track.codec == Codec::unknown) unsupported("unsupported Matroska audio codec");
-            else if (f.contains(0xe2) || f[0x63a2].begin != f[0x63a2].end)
+            if (track.codec == Codec::unknown) {
+                track.codec_name = directory_codec(id, track.bit_depth);
+                unsupported("unsupported Matroska audio codec");
+            } else if (f.contains(0xe2) || f[0x63a2].begin != f[0x63a2].end)
                 unsupported("Matroska track requires plane or codec initialization processing");
-            else if (f.contains(0x6d80) && !header_stripping(f[0x6d80], track))
+            else if (unsupported_encoding)
                 unsupported("unsupported Matroska content encoding");
             else if (track_scale != 1 || !track.sample_rate)
                 unsupported("unsupported Matroska track clock");
@@ -340,9 +388,11 @@ class Index {
         const auto count = read_sizes(pos, end, flags & 6, sizes);
         packets_ += count;
         if (packets_ > packet_limit) fail(begin, "packet limit exceeded", Status::unsupported);
-        for (unsigned i = 0; i < count; ++i) {
-            if (sizes[i] > byte_limit - track.packet_prefix.size())
+        // Validate the complete Block before committing any of its laces.
+        for (auto size : std::span(sizes).first(count))
+            if (size > mkv::packet_byte_limit - track.packet_prefix.size())
                 fail(pos, "audio packet exceeds 64 MiB", Status::unsupported);
+        for (unsigned i = 0; i < count; ++i) {
             auto& packet = track.packets.emplace_back();
             packet.offset = pos;
             packet.size = sizes[i];
@@ -367,6 +417,7 @@ class Index {
         const auto number = io_.vint(pos, block.data.end).value;
         const auto it = streams_.find(number);
         if (it == streams_.end()) fail(block.data.begin, "unknown Block track");
+        if (block.data.end - pos < 3) fail(block.data.begin, "short Block");
         const auto& stream = it->second;
         if (!stream.audio) return;
         auto& track = file_.tracks[*stream.audio];
@@ -374,10 +425,12 @@ class Index {
         try {
             append(track, block, pos, timestamp, stream.lacing);
         } catch (Result& error) {
-            // A broken lace on one audio track leaves the others addressable.
+            // Incremental readers can deliver preceding whole Blocks, then
+            // report the failing Block's TrackNumber position. Never resume
+            // indexing this track after a discontinuity.
             if (error.status == Status::read_error || packets_ > packet_limit) throw;
+            error.error_offset = block.data.begin;
             static_cast<Result&>(track) = std::move(error);
-            std::vector<Packet>().swap(track.packets);
         }
     }
 

@@ -110,7 +110,7 @@ inline Frame gaq_escape_frame() {
 // retaining identical coordinates (TS 102 366 §§4.3.3 and 6.4).
 inline std::vector<std::uint8_t> phase_ac3(bool retransmit, bool compact = false) {
     // 320 kb/s at 44.1 kHz, or 384 kb/s at 48 kHz. The compact case
-    // leaves seven spare bits before CRC and needs a larger private packet.
+    // leaves seven spare bits before the CRC.
     std::vector<std::uint8_t> bytes(compact ? 1394 : 1536);
     int pos = 0;
     const auto put = [&](int width, unsigned value) {

@@ -2,16 +2,11 @@
 #pragma once
 
 #include "eac3_allocation.hpp"
-#include "eac3_bits.hpp"
-#include "eac3_header.hpp"
-
-#include <ooa/bit_reader.hpp>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <span>
 
 namespace ooa::eac3 {
 
@@ -19,14 +14,6 @@ struct Region {
     int block_index{}; // -1 for auxiliary user bits.
     std::size_t bit_offset{};
     std::size_t bit_count{};
-};
-
-// Source-ordered replacements for the private PCM packet. width includes
-// any borrowed source bits appended after the MSB-first value.
-struct Expansion {
-    std::size_t offset{};
-    unsigned remove{}, width{}, value{};
-    std::optional<BitRange> raw{};
 };
 
 struct TransientInfo {
@@ -39,10 +26,6 @@ struct Regions {
     std::size_t count{};
     std::array<std::array<std::optional<std::uint8_t>, 2>, 6> dynrng{}; // [block][programme]
     std::array<std::optional<TransientInfo>, 6> transient{}; // [1..fbw]
-    // Two frame edits plus SPX and coupling grouping, one coordinate set,
-    // phase flags and fast gains per block.
-    std::array<Expansion, 2 + 5 * 6> expansions{};
-    std::size_t expansion_count{};
     std::size_t audio_end{}; // First bit after the last mantissa.
 };
 
@@ -66,7 +49,8 @@ struct Coupling {
     std::array<bool, 6> active{};
     unsigned count{};
     std::array<unsigned, 22> widths{};
-    std::array<bool, 18> phase{}; // Standard stereo coupling only.
+    bool phase_enabled{}; // Standard stereo coupling only.
+    std::array<bool, 18> phase{}; // Retained when reusing coordinates.
     std::array<std::array<CouplingCoordinate, 22>, 6> coords{};
 };
 
@@ -97,21 +81,5 @@ struct AudioBlock {
     SpectralExtension spx{};
     std::array<bool, 4> rematrix{};
 };
-
-struct BlockSink {
-    // Consume this block's mantissas in bitstream order. The cursor and
-    // block are borrowed for this call. Output is provisional until success.
-    virtual ParseStatus decode(Bits& mantissas, const AudioBlock& block) noexcept = 0;
-protected:
-    ~BlockSink() = default;
-};
-
-// Requires a complete big-endian syncframe and its successfully parsed BSI.
-// Only successful parsing commits the regions. CRC belongs to the caller.
-// A sink reads native coefficients directly. Without a sink, prepare the
-// compatibility decoder's packet edits and validate its narrower tool set.
-[[nodiscard]] ParseStatus parse_regions(std::span<const std::uint8_t> normalized,
-                                        const Header& header, Regions& out,
-                                        BlockSink* sink = nullptr) noexcept;
 
 } // namespace ooa::eac3

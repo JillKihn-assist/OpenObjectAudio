@@ -15,6 +15,13 @@ enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma,
 
 struct DtsXllStart;
 
+// TS 102 114 E.2. A multi-asset sample entry describes the first coded
+// asset even when the selected programme uses a different PCM clock.
+struct DtsSampleEntry {
+    unsigned rate, construction, groups;
+    bool multiple;
+};
+
 // Timing comes from the coded AU, independently of the requested reader.
 // A multi-asset directory uses ExSS ticks until a presentation is selected.
 // Zero rate and frames indicate inherited ExSS static fields.
@@ -87,7 +94,8 @@ class DtsHdInput {
     std::span<const uint8_t> retry();
     struct Origin {
         uint64_t source, packet, offset;
-        int64_t position, pts;
+        int64_t position;
+        std::optional<int64_t> pts;
     };
     // Queue each regular AU. A frame can consume several AUs and arrive
     // while the decoder owns the following group, or during drain.
@@ -99,7 +107,7 @@ class DtsHdInput {
   private:
     struct PacketCounter;
     struct Interval {
-        unsigned bytes, frames; // An AU fits inside one AVPacket (signed 32-bit size).
+        unsigned bytes, frames;
     };
     struct Pending {
         Origin origin;

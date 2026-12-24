@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "../container/pcm_edits.hpp"
+#include "eac3_timeline.hpp"
 #include "../container/reader.hpp"
-#include "../container/sample_time.hpp"
 #include "wave.hpp"
 #include <ooa/eac3_stream_framer.hpp>
-#include <array>
 #include <deque>
 #include <optional>
 #include <utility>
@@ -28,32 +26,9 @@ class Eac3Track {
     std::optional<ooa::mp4::PcmEdits> edits_;
     std::deque<Window> discard_;
 
-    ooa::mp4::PcmTimeline movie(unsigned rate) const {
-        if (rate != track_.sample_rate)
-            throw std::runtime_error("MP4 sample rate disagrees with AC-3 metadata");
-        // The indexed media is contiguous. The final stts entry or mdhd
-        // can end inside the last six-block access unit.
-        const auto& packets = track_.packets;
-        const auto origin = static_cast<uint64_t>(*packets.front().pts);
-        auto duration = static_cast<uint64_t>(*packets.back().pts) + packets.back().duration - origin;
-        if (track_.media_duration) duration = std::min(duration, track_.media_duration);
-        const auto frames = ooa::time::rescale(static_cast<int64_t>(duration), rate, track_.timescale,
-                                               ooa::time::Round::up);
-        const auto coded = static_cast<int64_t>(packets.size()) * 1536;
-        struct Span { uint64_t decode_time, duration; };
-        struct Track {
-            std::array<Span, 1> samples;
-            const std::vector<ooa::container::Edit>& edits;
-            uint32_t timescale;
-            bool fragmented;
-        };
-        Track media{{Span{origin, duration}}, track_.edits, track_.timescale, track_.fragmented};
-        return {media, movie_timescale_, rate, std::min(coded, frames)};
-    }
-
     // Only tracks with DiscardPadding need a framing pass. BlockDuration
     // and lace byte sizes cannot tell us how many PCM samples to trim.
-    void matroska(unsigned rate) {
+    void matroska(int rate) {
         const auto delay = ooa::time::samples_from_ns(static_cast<int64_t>(track_.codec_delay_ns), rate);
         if (delay) discard_.push_back({0, delay});
         const auto& packets = track_.packets;
@@ -117,8 +92,10 @@ public:
     }
 
     void prepare(WaveFile& wave, unsigned rate) {
-        if (!is_movie()) return matroska(rate);
-        auto plan = movie(rate);
+        if (!is_movie()) return matroska(static_cast<int>(rate));
+        if (rate != track_.sample_rate)
+            throw std::runtime_error("MP4 sample rate disagrees with AC-3 metadata");
+        auto plan = eac3_timeline(track_, movie_timescale_);
         plan.visit([](int64_t, Window) {}, [&](int64_t at, int64_t count) {
             wave.position(at);
             wave.silence(count);

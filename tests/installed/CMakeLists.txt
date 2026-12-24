@@ -108,6 +108,19 @@ set(OOA_TEST_FIXTURE "" CACHE FILEPATH "Optional build-tree ooa_cli_fixture that
 # The capabilities the SDK must report: a list of ooa_capability_query feature
 # names, or "none" for an SDK without backends. Empty skips the comparison.
 set(OOA_EXPECTED_FEATURES "" CACHE STRING "Capabilities the installed libooa must report")
+set(ooa_python_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
+# Both CLI variants use bin/ooa. Only the file CLI provides inspect and segment reports.
+if(EXISTS "${ooa_installed_cli}")
+    execute_process(COMMAND "${ooa_installed_cli}" inspect --help
+        RESULT_VARIABLE ooa_inspect_status OUTPUT_QUIET ERROR_QUIET)
+    if(ooa_inspect_status STREQUAL "0")
+        set(ooa_file_cli TRUE)
+    elseif(ooa_inspect_status STREQUAL "2")
+        list(APPEND ooa_python_args --stream-cli)
+    else()
+        message(FATAL_ERROR "Cannot query ${ooa_installed_cli} inspect --help: ${ooa_inspect_status}")
+    endif()
+endif()
 if(TARGET OOA::ooa_io)
     add_executable(ooa_installed_io_host ../io_host.c)
     set_target_properties(ooa_installed_io_host PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -124,7 +137,7 @@ if(TARGET OOA::ooa_io)
     if(OOA_EXPECT_IO AND NOT EXISTS "${ooa_installed_cli}")
         message(FATAL_ERROR "The SDK file tests require the installed CLI at ${ooa_installed_cli}")
     endif()
-    if(EXISTS "${ooa_installed_cli}" AND (NOT OOA_EXPECTED_FEATURES OR ooa_io_render))
+    if(ooa_file_cli AND (NOT OOA_EXPECTED_FEATURES OR ooa_io_render))
         add_test(NAME ooa.installed_file_io COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../file_io.py" "$<TARGET_FILE:OOA::ooa>"
             "${OpenObjectAudio_PYTHON_DIR}" "${ooa_installed_cli}")
@@ -134,7 +147,6 @@ if(TARGET OOA::ooa_io)
     endif()
 endif()
 set(OOA_ADM_FIXTURE_DIR "" CACHE PATH "Files written by ooa_adm_c_api_fixture, for the Python ADM reader tests")
-set(ooa_python_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
 function(ooa_installed_pcm_host format enabled)
     add_executable(ooa_installed_${format} ../${format}_host.c)
     set_target_properties(ooa_installed_${format} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)

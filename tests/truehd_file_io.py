@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from cli_tests import box, matroska_tracks, mkv_audio
+from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, words
 from file_io import interval
 from python_wrapper_tests import preload_sanitizer, wav_planes
 from truehd_containers import access_units, audible, edit_list, matroska, mp4
@@ -127,6 +127,30 @@ class TruehdFileTests(unittest.TestCase):
             with self.subTest(choice=choice), self.assertRaises(ooa.Error):
                 lib.open(path, layout="5.1", index_path=self.index, **choice)
 
+    def test_container_errors_before_index_publication(self):
+        first = self.units[0]
+        track = mkv_audio(b"A_TRUEHD", channels=8)
+        # An AU covers 40 samples. 1 ms at 48 kHz would remove 48.
+        padded = matroska_tracks([track], [(1, 0, first, 1_000_000)])
+        short = matroska_tracks([track], [(1, 0, first[:-1], 0)])
+        prefix = ebml("6d80", ebml("6240", ebml("5034",
+                      ebml("4254", b"\x03") + ebml("4255", first[:2]))))
+        stripped = matroska_tracks([track + prefix], [(1, 0, first[2:], 0)])
+        past_end = mp4((self.units, 48000, 400, 80))
+        for name, data, status, offset in (
+                ("padding", padded, "corrupt", padded.index(mkv_block(1, 0, first))),
+                ("short", short, "corrupt", short.index(first[:-1])),
+                ("prefix", stripped, "unsupported", stripped.index(first[2:])),
+                ("edit", past_end, "corrupt", None)):
+            with self.subTest(name=name):
+                path = self.source(name, data)
+                with self.assertRaises(ooa.Error) as caught:
+                    lib.open(path, layout="5.1", index_path=self.index)
+                d = caught.exception.diagnostic
+                self.assertEqual((caught.exception.status_name, d["stage"], d["byte"]),
+                                 (status, "demux", offset))
+                self.assertFalse(self.index.exists())
+
     def test_laced_gap_and_binaural_drain(self):
         u = self.units
         path = self.source("gap.mka", matroska((0, u[:3], 1_000_000, "xiph", 3),
@@ -144,6 +168,32 @@ class TruehdFileTests(unittest.TestCase):
                     self.consume(audio, expected, 71, size=256)
                     audio.seek(sample=208)
                     self.consume(audio, expected, 208)
+
+    def test_mov_track_clock_and_index_selection(self):
+        # Each packet packs three AUs. The second edit starts at media tick
+        # 135 (PCM sample 72) and lasts 264 movie ticks at 48 kHz.
+        movie = mp4((self.units, 48000, 25, 160), (self.units, 90000, 72, 264), group=3)
+        movie = movie.replace(b"isom", b"qt  ", 1)
+        # QuickTime language 0 on the first track, packed ISO 'jpn' on the second.
+        movie = movie.replace(full("mdhd", words(0, 0, 90000, 675, 0)),
+                              full("mdhd", words(0, 0, 90000, 675, 0x2a0e0000)))
+        path = self.source("tracks.mov", movie)
+        self.assertEqual([(s.index, s.language, s.sample_rate, s.channels) for s in lib.probe(path).streams],
+                         [(0, "eng", 48000, 8), (1, "jpn", 48000, 8)])
+        _, ref = self.reference()
+        for stream, first, end, reused in ((0, 25, 185, False), (1, 72, 336, False), (1, 72, 336, True)):
+            with self.subTest(stream=stream, reused=reused):
+                expected = interval(ref, first, end)
+                with lib.open(path, layout="5.1", stream=stream, index_path=self.index) as audio:
+                    self.assertEqual((audio.stream, audio.stats.index_reused), (stream, reused))
+                    self.consume(audio, expected)
+                    audio.seek(sample=119 - first)
+                    self.consume(audio, expected, 119 - first, size=11)
+                if not reused:
+                    out = self.work / f"selected-{stream}.wav"
+                    subprocess.run([cli, "render", path, "--stream", str(stream), "--target", "5.1", "-o", out],
+                                   check=True, stdout=subprocess.DEVNULL)
+                    self.assertEqual(wav_planes(out), expected)
 
     def test_mp4_replay_empty_edits_and_range_export(self):
         # Each occurrence of the last 60 coded samples loses seven padding frames.

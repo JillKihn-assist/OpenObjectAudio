@@ -39,9 +39,8 @@ enum class Eac3DecodeStage {
 struct Eac3DecodeDiagnostic {
     Eac3DecodeStatus status{};
     Eac3DecodeStage stage{};
-    // Eac3Error for framing, Eac3SubstreamIssue for topology, AVERROR for codec calls,
-    // syntax detail for BSI errors, decode_error_flags for corrupt output,
-    // EmdfError or FrameError for metadata and scene validation.
+    // Eac3Error for framing, Eac3SubstreamIssue for topology, syntax or
+    // decoder detail for audio, EmdfError or FrameError for metadata and scene.
     int detail{};
     std::uint64_t source_byte_offset{}; // Source syncframe or group start.
     std::optional<std::size_t> source_bit_offset; // In normalized syncframe.
@@ -82,7 +81,7 @@ struct Eac3DecodeResult {
     explicit operator bool() const noexcept { return diagnostic.status == Eac3DecodeStatus::ok; }
 };
 
-// Serial host worker. Both PCM backends keep synthesis history per coded source.
+// Serial host worker. Each coded source has its own synthesis history.
 class Eac3Decoder {
 public:
     explicit Eac3Decoder(Eac3DecoderOptions options = {}, std::uint64_t epoch = 0,

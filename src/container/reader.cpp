@@ -10,8 +10,7 @@
 namespace ooa::container {
 namespace {
 void check(const Result& result) {
-    if (result.status != Status::ok)
-        throw std::runtime_error(result.message + " at byte " + std::to_string(result.error_offset));
+    if (result.status != Status::ok) throw ReadError(result);
 }
 bool read_at(std::istream& input, std::uint64_t offset, std::span<std::uint8_t> bytes) {
     input.seekg(static_cast<std::streamoff>(offset));
@@ -28,6 +27,16 @@ Kind detect(std::uint64_t size, const ReadAt& read) {
     if (recognizes_matroska(head)) return Kind::mkv;
     return recognizes_iso_audio(size, read) ? Kind::mp4 : Kind::other;
 }
+}
+
+const char* codec_name(const AudioTrack& track) noexcept {
+    switch (track.codec) {
+    case Codec::ac3: return "ac3";
+    case Codec::eac3: return "eac3";
+    case Codec::truehd: return "truehd";
+    case Codec::dts: return "dts";
+    default: return track.codec_name.empty() ? nullptr : track.codec_name.c_str();
+    }
 }
 
 bool Reader::recognizes(std::istream& input) {
@@ -58,13 +67,18 @@ Reader::Reader(std::istream& input, std::uint64_t size) : input_(input) {
     check(*file);
 }
 
-AudioTrack& Reader::select(std::optional<std::uint32_t> index, std::initializer_list<Codec> codecs) {
+AudioTrack& Reader::select(std::optional<std::uint32_t> index, std::initializer_list<Codec> codecs,
+                           bool allow_partial) {
     if (!file) throw std::runtime_error("expected a Matroska or ISO base media file");
     if (index && *index >= file->track_count)
         throw std::runtime_error("stream index is outside the input");
     AudioTrack* selected{};
     for (auto& track : file->tracks) {
         if (index && track.index != *index) continue;
+        if (track.encrypted) {
+            if (index) throw std::runtime_error("encrypted audio track");
+            continue;
+        }
         if (std::ranges::find(codecs, track.codec) == codecs.end()) {
             if (index) throw std::runtime_error("unsupported audio codec for stream " +
                                                 std::to_string(*index) + ": " + track.sample_entry);
@@ -74,7 +88,8 @@ AudioTrack& Reader::select(std::optional<std::uint32_t> index, std::initializer_
         selected = &track;
     }
     if (!selected) throw std::runtime_error(index ? "selected stream is not audio" : "no matching audio track");
-    check(*selected);
+    // Sequential readers can deliver indexed packets before the damaged block.
+    if (!allow_partial || selected->packets.empty()) check(*selected);
     return *selected;
 }
 

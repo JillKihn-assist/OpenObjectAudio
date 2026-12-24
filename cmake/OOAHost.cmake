@@ -70,9 +70,6 @@ function(ooa_export_c_library target name exports)
         "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
     set_target_properties(${target} PROPERTIES OUTPUT_NAME ${name} EXPORT_NAME ${name}
         VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR} CXX_EXTENSIONS OFF)
-    if(ooa_macos_shared)
-        set_target_properties(${target} PROPERTIES INSTALL_RPATH "@loader_path")
-    endif()
     if(APPLE)
         set(symbols "${CMAKE_CURRENT_LIST_DIR}/${exports}.exports")
         target_link_options(${target} PRIVATE "LINKER:-exported_symbols_list,${symbols}")
@@ -143,7 +140,7 @@ if(BUILD_TESTING)
     else()
         add_test(NAME ooa.truehd_containers COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/truehd_containers.py" --core $<TARGET_FILE:ooa_truehd_probe>
-            $<TARGET_FILE:ooa_truehd_decode> $<TARGET_FILE:ooa_truehd_seek>)
+            $<TARGET_FILE:ooa_truehd_decode> $<TARGET_FILE:ooa_truehd_seek> $<TARGET_FILE:ooa_timed_audio_inputs>)
     endif()
     if(TARGET ooa_scene_binaural AND TARGET ooa_truehd_render)
         add_test(NAME ooa.truehd_seek_binaural COMMAND "${Python3_EXECUTABLE}" -B
@@ -638,8 +635,8 @@ endif()
 
 
 if(OOA_CLI_BOOST_PREFIX)
-    if(NOT TARGET ooa_decoder_session OR NOT TARGET ooa_ffmpeg_file_io)
-        message(FATAL_ERROR "The CLI requires KISS FFT and a FFmpeg prefix built with --with-file-io")
+    if(NOT TARGET ooa_decoder_session OR NOT TARGET ooa_container_io)
+        message(FATAL_ERROR "The file CLI requires native E-AC-3, KISS FFT and JOC tables")
     endif()
     include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
     # Several commands share static codec libraries. Let CMake avoid repeat

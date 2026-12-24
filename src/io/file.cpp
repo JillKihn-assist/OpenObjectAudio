@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "truehd_playback.hpp"
+#include "../container/reader.hpp"
 
 #include <cstring>
 #include <filesystem>
@@ -50,6 +51,10 @@ ooa_status call(ooa_io_error* error, const char* operation, F action) noexcept {
             error->source_bit_offset = d.source_bit_offset;
         }
         return e.status;
+    } catch (const container::ReadError& e) {
+        record(error, "demux", e.what(), e.offset);
+        if (e.status == container::Status::unsupported) return OOA_UNSUPPORTED;
+        return e.status == container::Status::read_error ? OOA_IO_ERROR : OOA_CORRUPT;
     } catch (const cli::InputError& e) {
         record(error, e.stage, e.what(), e.offset);
         return e.status;
@@ -129,7 +134,7 @@ struct ooa_pcm_cursor {
         auto input = open_directory(path);
         config.stream = select_audio(input, config.stream);
         if (is_truehd(input, config.stream)) {
-            const bool movie = input && cli::is_mov(*input);
+            const bool movie = input && input.mov();
             input.reset();
             fs::path index;
             if (config.index_path) {

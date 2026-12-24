@@ -13,9 +13,7 @@
 
 namespace {
 constexpr auto usage = "ooa truehd decode [--presentation 0|1|2|3] [--start-sample N] [--frames N] input output.s24le\n"
-#ifdef OOA_TRUEHD_CONTAINERS
     "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
-#endif
     "Decode aligned TrueHD audio to interleaved signed 24-bit PCM at its source rate.\n"
     "0/1/2 select compatibility audio. 3 exports fourth-presentation signals in declared slot order.\n"
     "Four-substream inputs require an explicit selection. Compatibility channels follow FFmpeg order.\n";

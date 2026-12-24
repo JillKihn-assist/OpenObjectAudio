@@ -24,9 +24,7 @@ constexpr auto usage =
     "ooa truehd render --target LAYOUT [--profile NAME] [--start-sample N] [--frames N] input output.f32le\n"
     "Render the fourth presentation of aligned 48 kHz FBA to interleaved float32 in OOA speaker order.\n"
     "Use --assume-au-offset only for encoders omitting a zero outer offset.\n"
-#ifdef OOA_TRUEHD_CONTAINERS
     "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
-#endif
     "Layouts: 2.0, 5.1, 7.1, 5.1.2, 5.1.4, 7.1.2, 7.1.4, 7.1.6, 9.1.4, 9.1.6.\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
     "Headphones: --target binaural [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"

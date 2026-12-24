@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fixtures/ffmpeg/decoder_test.hpp"
 #include "fixtures/ffmpeg/eac3_audio_frames.hpp"
-#include "eac3_regions.hpp"
+#include "native_eac3.hpp"
 
 #include <algorithm>
 #include <array>
@@ -212,7 +212,7 @@ void block_gain_overlap() {
         ooa::eac3::Header h;
         ooa::eac3::Regions regions;
         require(ooa::eac3::parse_header(coded, h) && ooa::eac3::valid_crc(coded) &&
-                ooa::eac3::parse_regions(coded, h, regions) == ooa::eac3::ParseStatus::ok &&
+                ooa::eac3::NativePcm{}.read(coded, h, regions, true) == ooa::eac3::ParseStatus::ok &&
                 regions.dynrng[0][0] == 0xe0 && regions.dynrng[1][0] == 0x20 && !regions.dynrng[2][0],
                 "explicit gain words and reuse remain distinct");
         const auto pcm = samples(scaled, coded, 3).at(Role::centre);
@@ -342,13 +342,8 @@ void coupling_dither() {
             lr += left[n] * right[n];
         }
         const double similarity = lr / std::sqrt(ll * rr);
-#ifdef OOA_EAC3_NATIVE
         // TS 102 366 6.3.4 assigns independent draws after uncoupling.
         require(std::abs(similarity) < 0.2, "independent upper-band dither");
-#else
-        // The pinned comparison decoder uses one noise value before uncoupling.
-        require(similarity > 0.99, "shared upper-band dither in FFmpeg 9.0.2");
-#endif
     }
 }
 
@@ -358,12 +353,8 @@ void snr_strategies() {
     require(expected.at(Role::front_left) != expected.at(Role::front_right), "distinct stereo SNR references");
     for (unsigned strategy : {1u, 2u}) {
         const auto coded = eac3_fixture::snr_offsets(strategy);
-#ifdef OOA_EAC3_NATIVE
         Decoder decoder;
         require(samples(decoder, coded, 3) == expected, "block SNR update and reuse preserve spectral values");
-#else
-        reject(access_unit(coded, 3), Status::unsupported_audio_tool);
-#endif
     }
 
     // Authored 48 kbit/s stereo AC-3. The first channel retains nonzero
@@ -378,15 +369,11 @@ void snr_strategies() {
     Decoder uniform;
     const auto planes = samples(uniform, control, 6, Role::front_right);
     require(planes.at(Role::front_right) == std::vector<float>(1536), "silent right channel");
-#ifdef OOA_EAC3_NATIVE
     Decoder decoder;
     require(samples(decoder, mixed, 6, Role::front_right) == planes, "all-zero SNR shortcut is block-wide");
-#else
-    reject(mixed, Status::unsupported_audio_tool);
-#endif
 }
 
-void compatibility_noise() {
+void independent_noise_history() {
     using eac3_fixture::ChannelCoding;
     const ChannelCoding noisy{.dither_only = true};
     const ChannelCoding extension_coding{.short_transform_mask = 2, .dither_only = true};
@@ -400,7 +387,7 @@ void compatibility_noise() {
             auto extended = samples(paired, joined(base, dep), 1, Role::lfe);
             require(extended.erase(Role::rear_left) && extended.erase(Role::rear_right) &&
                     extended.at(Role::lfe) == std::vector<float>(1536) &&
-                    samples(single, base, 1, Role::lfe) == extended, "independent compatibility audio history");
+                    samples(single, base, 1, Role::lfe) == extended, "dependent channels preserve the base dither history");
         }
     }
 }
@@ -634,7 +621,7 @@ int main() {
         extended_programme_history();
         coupling_dither();
         snr_strategies();
-        compatibility_noise();
+        independent_noise_history();
         multiple_source_history();
         source_noise_isolation();
         maximum_group();

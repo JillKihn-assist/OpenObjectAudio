@@ -31,7 +31,7 @@ class Playback {
 
     const ooa_api_v1& api_;
     cli::InputFile input_;
-    cli::Packet packet_ = cli::make_packet();
+    cli::Packet packet_;
     cli::Eac3Packet data_;
     cli::ContainerCuts cuts_;
     cli::PcmSelection selected_;
@@ -109,13 +109,13 @@ class Playback {
         if (finishing_) fail(OOA_TRUNCATED, "decoder_receive", "input requested after end of file");
         if (data_.done()) {
             cli::PacketSamples samples;
-            if (!input_.read(packet_.get(), samples)) {
+            if (!input_.read(packet_, samples)) {
                 check(api_.decoder_finish(decoder_.get()), "decoder_finish");
                 finishing_ = true;
                 return;
             }
-            data_.prepare(input_, *packet_, samples, cuts_, elementary_);
-            elementary_ += static_cast<unsigned>(packet_->size);
+            data_.prepare(input_, packet_, samples, cuts_, elementary_);
+            elementary_ += packet_.bytes.size();
         }
         const auto in = data_.chunk(epoch_);
         uint64_t consumed{};

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fixtures/ffmpeg/decoder_test.hpp"
 #include "fixtures/ffmpeg/eac3_audio_frames.hpp"
-#include "eac3_regions.hpp"
+#include "native_eac3.hpp"
 #include "eac3_region_tests.hpp"
 
 #include <algorithm>
@@ -31,7 +31,7 @@ Header header(const Bytes& bytes) {
 
 void check_regions(const Frame& frame) {
     Regions regions;
-    require(parse_regions(frame.bytes, header(frame.bytes), regions) == ParseStatus::ok,
+    require(NativePcm{}.read(frame.bytes, header(frame.bytes), regions, true) == ParseStatus::ok,
             "read audio syntax and fields");
     require(regions.audio_end == static_cast<unsigned>(frame.audio_end) &&
             regions.count == frame.skips.size() + (frame.aux.count > 0), "exact end of audio and field count");
@@ -305,7 +305,7 @@ void multiple_region_origins() {
 
 void invalid_regions(const Bytes& bytes, unsigned blocks) {
     Regions regions;
-    require(parse_regions(bytes, header(bytes), regions) == ParseStatus::invalid && regions.count == 0,
+    require(NativePcm{}.read(bytes, header(bytes), regions, true) == ParseStatus::invalid && regions.count == 0,
             "invalid syntax publishes no provisional fields");
     require(reject(access_unit(bytes, blocks), Status::corrupt_audio).stage == Stage::send,
             "invalid syntax rejected before PCM");
@@ -313,11 +313,14 @@ void invalid_regions(const Bytes& bytes, unsigned blocks) {
 
 void vector_quantized_aht() {
     const auto frame = mono_frame(6, true, true, false, eac3_fixture::AhtMode::vq);
-    check_regions(frame);
-#if defined(OOA_EAC3_NATIVE) && !defined(OOA_HAVE_EAC3_AHT_VQ)
+#ifndef OOA_HAVE_EAC3_AHT_VQ
+    Regions regions;
+    require(NativePcm{}.read(frame.bytes, header(frame.bytes), regions, true) == ParseStatus::unsupported &&
+            regions.count == 0, "missing codebooks leave provisional fields unpublished");
     const auto error = reject(frame.bytes, Status::unsupported_audio_tool);
     require(error.stage == Stage::send, "VQ requires the six-component codebooks");
 #else
+    check_regions(frame);
     Decoder decoder;
     const auto result = decode_au(decoder, frame.bytes);
     const auto& decoded = result.frames.at(0);
@@ -417,13 +420,9 @@ void coding_history() {
     using namespace eac3_fixture;
     for (unsigned code = 0; code < 32; ++code) {
         check_audio_history(spx_frame(code, false, std::nullopt), spx_frame(code, true, std::nullopt));
-#ifdef OOA_EAC3_NATIVE
         const auto active = spx_frame(code);
         check_regions(active);
         reject(active.bytes, Status::unsupported_audio_tool);
-#else
-        check_audio_history(spx_frame(code), spx_frame(code, true));
-#endif
     }
     check_audio_history(late_coupling_frame(false), late_coupling_frame(true));
     check_audio_history(fast_gain_reset(false), fast_gain_reset(true));
@@ -438,7 +437,7 @@ void transient_audio() {
     const auto active = eac3_fixture::spx_frame(31, false, 384, 32);
     const auto plain = eac3_fixture::spx_frame(31, false, std::nullopt);
     Regions regions;
-    require(parse_regions(active.bytes, header(active.bytes), regions) == ParseStatus::ok &&
+    require(NativePcm{}.read(active.bytes, header(active.bytes), regions, true) == ParseStatus::ok &&
             regions.transient[1] && regions.transient[1]->location == 384 && regions.transient[1]->length == 32,
             "transient location and length on the coded channel");
     Decoder decoder({.cons_noisegen = false}), reference({.cons_noisegen = false});
@@ -449,7 +448,6 @@ void transient_audio() {
     const auto& input = unprocessed.frames.at(0).scene->data().planes.at(0).samples;
     require(input.size() == 1536 && output.size() == input.size() && input[1510] != input[1030],
             "distinct synthesis and destination intervals");
-#ifdef OOA_EAC3_NATIVE
     // The encoded transient is at programme sample 1536. The retained
     // IMDCT priming block places it at raw PCM sample 1792. The 480-sample
     // lag carries the fully replaced interval [1504, 1664) across frames.
@@ -464,9 +462,6 @@ void transient_audio() {
             std::equal(tail.begin(), tail.begin() + 128, input.begin() + 1056) &&
             std::equal(tail.begin() + 256, tail.end(), original.begin() + 256),
             "pre-noise synthesis follows the untrimmed PCM clock across syncframes");
-#else
-    require(output == input, "FFmpeg leaves transient pre-noise unchanged");
-#endif
 }
 
 void unsupported_tools() {
@@ -476,7 +471,7 @@ void unsupported_tools() {
     update_crc(reduced);
     const auto h = header(reduced);
     Regions fields;
-    require(h.sample_rate == 24000 && parse_regions(reduced, h, fields) == ParseStatus::unsupported,
+    require(h.sample_rate == 24000 && NativePcm{}.read(reduced, h, fields, true) == ParseStatus::unsupported,
             "reduced-rate E-AC-3 tool boundary");
     reject(reduced, Status::unsupported_audio_tool);
 

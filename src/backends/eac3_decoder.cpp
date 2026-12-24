@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "eac3_source.hpp"
 #include "eac3_window.hpp"
-#ifdef OOA_EAC3_NATIVE
 #include "native_eac3.hpp"
-#else
-#include "ffmpeg_pcm.hpp"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -123,11 +119,7 @@ struct Eac3Decoder::Impl {
     std::int64_t next_sample{};
     bool failed{};
     struct Source {
-#ifdef OOA_EAC3_NATIVE
         std::unique_ptr<eac3::NativePcm> pcm;
-#else
-        std::unique_ptr<eac3::FfmpegPcm> pcm;
-#endif
         std::array<std::optional<float>, 2> previous_gain;
     };
     std::array<Source, 1 + max_dependents> sources{};
@@ -158,15 +150,8 @@ struct Eac3Decoder::Impl {
         if (!(options.drc_scale >= 0 && options.drc_scale <= 6) ||
             options.target_level < -31 || options.target_level > 0)
             fail(Status::backend_error, Stage::configure, first, -ERANGE);
-        for (std::size_t i = 0; i < inputs.size(); ++i) {
-#ifdef OOA_EAC3_NATIVE
-            sources[i].pcm = std::make_unique<eac3::NativePcm>();
-#else
-            auto& pcm = sources[i].pcm;
-            pcm = std::make_unique<eac3::FfmpegPcm>();
-            pcm->open(options.cons_noisegen, origin + inputs[i].byte_offset);
-#endif
-        }
+        for (auto& source : std::span(sources).first(inputs.size()))
+            source.pcm = std::make_unique<eac3::NativePcm>();
     }
 
     StreamConfig inspect_config(std::span<const SelectedFrame> inputs, std::uint64_t origin) const {
@@ -222,9 +207,14 @@ struct Eac3Decoder::Impl {
             blob.word_swapped = input.swapped;
             blob.source_bit_offset = field.bit_offset;
             blob.bit_count = field.bit_count;
+            auto bits = BitReader::from_range({input.bytes, field.bit_offset, field.bit_count}).value();
             blob.bytes.resize((field.bit_count + 7) / 8);
-            std::size_t position = 0;
-            append_bits(blob.bytes.data(), position, {input.bytes, field.bit_offset, field.bit_count});
+            for (auto& byte : blob.bytes) {
+                const auto width = static_cast<unsigned>(std::min<std::size_t>(8, bits.remaining_bits()));
+                std::uint64_t value{};
+                (void)bits.read(width, value);
+                byte = static_cast<std::uint8_t>(value << (8 - width));
+            }
             Eac3DecodedRegion region{kind, h.stream_type, static_cast<unsigned>(h.substream_id), field.block_index, {}};
             identify_containers(blob, region);
             data.blobs.push_back(std::move(blob));
@@ -242,11 +232,7 @@ struct Eac3Decoder::Impl {
             const auto& input = inputs[i];
             if (!eac3::valid_crc(input.bytes))
                 fail(Status::corrupt_audio, Stage::send, source, invalid_audio);
-#ifdef OOA_EAC3_NATIVE
             const auto status = sources[i].pcm->read(input.bytes, input.header, regions[i], options.cons_noisegen);
-#else
-            const auto status = sources[i].pcm->read(input, regions[i], source);
-#endif
             if (status == eac3::ParseStatus::unsupported)
                 fail(Status::unsupported_audio_tool, Stage::send, source, unsupported_tool);
             if (status != eac3::ParseStatus::ok)
@@ -297,10 +283,8 @@ struct Eac3Decoder::Impl {
                 // A dependent replaces an earlier plane at the same location.
                 planes[channel.id] = {channel.role, pcm.data()};
             }
-#ifdef OOA_EAC3_NATIVE
             if (h.is_eac3 && !slot.pcm->apply_transients(h, regions[i]))
                 fail(Status::unsupported_audio_tool, Stage::send, source, unsupported_tool);
-#endif
         }
 
         SceneFrameData data;

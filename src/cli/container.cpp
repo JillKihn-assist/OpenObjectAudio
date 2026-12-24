@@ -11,54 +11,29 @@ namespace cli {
 namespace {
 using namespace ooa::container;
 
-const char* name(Codec codec) {
-    switch (codec) {
-    case Codec::ac3: return "ac3";
-    case Codec::eac3: return "eac3";
-    case Codec::truehd: return "truehd";
-    case Codec::dts: return "dts";
-    default: return nullptr;
-    }
-}
-
-// Matroska titles can contain quotes and line breaks. Invalid text must
-// not break the JSONL record or affect selection of the encoded audio.
+// Directory strings are UTF-8. Escape JSON control characters, including line breaks.
 void text(std::string_view value) {
     if (value.empty()) {
         std::cout << "null";
         return;
     }
     std::cout << '"';
-    while (!value.empty()) {
-        const auto c = static_cast<unsigned char>(value.front());
-        if (c < 0x80) {
-            if (c < 0x20) {
-                constexpr char digits[] = "0123456789abcdef";
-                std::cout << "\\u00" << digits[c >> 4] << digits[c & 15];
-            } else {
-                if (c == '\\' || c == '"') std::cout << '\\';
-                std::cout << value.front();
-            }
-            value.remove_prefix(1);
-            continue;
+    for (const auto byte : value) {
+        const auto c = static_cast<unsigned char>(byte);
+        if (c < 0x20) {
+            constexpr char digits[] = "0123456789abcdef";
+            std::cout << "\\u00" << digits[c >> 4] << digits[c & 15];
+        } else {
+            if (byte == '\\' || byte == '"') std::cout << '\\';
+            std::cout << byte;
         }
-        const unsigned width = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-        bool valid = c >= 0xc2 && c <= 0xf4 && width <= value.size();
-        for (unsigned i = 1; valid && i < width; ++i)
-            valid = (value[i] & 0xc0) == 0x80;
-        if (valid) {
-            const auto next = static_cast<unsigned char>(value[1]);
-            valid = !((c == 0xe0 && next < 0xa0) || (c == 0xed && next > 0x9f) ||
-                      (c == 0xf0 && next < 0x90) || (c == 0xf4 && next > 0x8f));
-        }
-        std::cout << (valid ? value.substr(0, width) : std::string_view("\\ufffd"));
-        value.remove_prefix(valid ? width : 1);
     }
     std::cout << '"';
 }
 
 void describe(const AudioTrack& track) {
-    const char* codec = name(track.codec);
+    const char* codec = codec_name(track);
+    const auto declared = track.declared_channels.value_or(track.channels);
     std::cout << R"({"type":"track","media_type":"audio","stream":)" << track.index
               << R"(,"track_id":)" << track.track_id << R"(,"codec":)";
     text(codec ? codec : "");
@@ -66,10 +41,11 @@ void describe(const AudioTrack& track) {
     text(track.name);
     std::cout << R"(,"language":)";
     text(track.language);
-    std::cout << R"(,"sample_rate":)" << (track.sample_rate ? std::to_string(track.sample_rate) : "null")
-              << R"(,"declared_channels":)" << (track.channels ? std::to_string(track.channels) : "null")
+    std::cout << R"(,"default":)" << (track.is_default ? "true" : "false")
+              << R"(,"sample_rate":)" << (track.sample_rate ? std::to_string(track.sample_rate) : "null")
+              << R"(,"declared_channels":)" << (declared ? std::to_string(declared) : "null")
               << R"(,"packets":)" << track.packets.size()
-              << R"(,"extractable":)" << (codec && track.status == Status::ok ? "true" : "false");
+              << R"(,"extractable":)" << (track.codec != Codec::unknown && track.status == Status::ok ? "true" : "false");
     if (track.status != Status::ok) {
         std::cout << R"(,"error":)";
         text(track.message);
@@ -91,7 +67,7 @@ void extract(Reader& reader, const AudioTrack& track, const std::filesystem::pat
     stream.close();
     if (!stream) throw std::runtime_error("cannot finalize elementary stream");
     output.publish();
-    std::cout << R"({"type":"extract","stream":)" << track.index << R"(,"codec":")" << name(track.codec)
+    std::cout << R"({"type":"extract","stream":)" << track.index << R"(,"codec":")" << codec_name(track)
               << R"(","packets":)" << track.packets.size() << R"(,"bytes":)" << total << "}\n";
 }
 } // namespace

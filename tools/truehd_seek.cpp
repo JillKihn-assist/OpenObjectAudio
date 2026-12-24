@@ -2,10 +2,8 @@
 #include <ooa/truehd_seek.hpp>
 #include "../src/cli/native_options.hpp"
 #include "../src/cli/truehd_raw.hpp"
-#ifdef OOA_TRUEHD_CONTAINERS
 #include "../src/cli/truehd_container.hpp"
 #include "../src/cli/packet_seek_source.hpp"
-#endif
 
 #include <bit>
 #include <charconv>
@@ -32,9 +30,7 @@ constexpr auto usage =
 #endif
 #endif
     "  [--interval FRAMES] [--max-checkpoints N]\n"
-#ifdef OOA_TRUEHD_CONTAINERS
     "  [--stream N] [--segment N]  (zero-based stream, independent MKV clock segment)\n"
-#endif
     "  input output.f32le\n"
     "Each line contains a zero-based start frame and a positive frame count.\n"
     "The new output file contains the requested slices in order, interleaved in C API order.\n";
@@ -90,10 +86,8 @@ Options parse(int argc, char** argv) {
         } else if (key == "--interval") opt.interval = number<u64>(value);
         else if (key == "--max-checkpoints") opt.limit = number<std::size_t>(value);
         else if (key == "--ranges" && !opt.ranges) opt.ranges = argv[i];
-#ifdef OOA_TRUEHD_CONTAINERS
         else if (key == "--segment" && !opt.segment) opt.segment = number<unsigned>(value);
         else if (key == "--stream" && !opt.stream) opt.stream = number<unsigned>(value);
-#endif
         else throw std::invalid_argument(usage);
     }
     if (!selected || !opt.ranges) throw std::invalid_argument(usage);
@@ -113,7 +107,6 @@ class Track {
     unsigned au_frames_{}, delay_{};
     std::optional<std::int64_t> pts_;
     std::pair<int, int> time_base_{};
-#ifdef OOA_TRUEHD_CONTAINERS
     std::optional<cli::PacketSeekSource> packets_;
 
     void add_silence(u64 frames) {
@@ -123,12 +116,12 @@ class Track {
     }
 
     void map_packets(TruehdContainer& demux) {
-        packets_.emplace(input_, demux.matroska());
+        packets_.emplace(input_);
         const auto starts = demux.replay_starts();
         for (;;) {
             const auto packet = demux.next();
             if (packet.empty()) break;
-            packets_->add(demux.packet_position(), packet);
+            packets_->add(demux.packet_file_offset(), packet.size());
             auto coded = index_.decoded_frames();
             index_.append(packet, [this](const ooa_truehd_block& block) {
                 delay_ = block.delay_samples;
@@ -166,12 +159,9 @@ class Track {
             coded += run.frames;
         }
     }
-#endif
 
     void load(u64 offset, std::span<std::uint8_t> bytes) {
-#ifdef OOA_TRUEHD_CONTAINERS
         if (packets_) return packets_->read_at(offset, bytes);
-#endif
         if (!input_.seekg(static_cast<std::streamoff>(prefix_ + offset)).read(
                 reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
             throw std::runtime_error("FBA random read failed");
@@ -181,14 +171,12 @@ public:
     Track(const char* path, const Options& options)
         : input_(path, std::ios::binary), index_(options.config, options.interval, options.limit) {
         if (!input_) throw std::runtime_error("cannot open input");
-#ifdef OOA_TRUEHD_CONTAINERS
         if (options.stream || options.segment || TruehdContainer::recognizes(input_)) {
             TruehdContainer demux(path, options.stream, options.segment);
             map_packets(demux);
             pts_ = demux.segment_pts();
             time_base_ = demux.time_base();
         } else
-#endif
         {
             cli::TruehdRawInput raw;
             while (input_) index_.append(raw.next(input_));

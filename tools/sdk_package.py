@@ -76,7 +76,7 @@ def check_native_tables(metadata: dict) -> None:
 
 
 def check_io(root: Path, metadata: dict, files: dict[str, str]) -> dict | None:
-    """The optional file library has its own ABI and FFmpeg link inputs."""
+    """The optional file library has its own ABI and backend receipt."""
     header = "include/ooa/io.h"
     manifest = metadata["dependencies"]
     entry = manifest.get("OpenObjectAudioIO")
@@ -88,17 +88,25 @@ def check_io(root: Path, metadata: dict, files: dict[str, str]) -> dict | None:
     if not any(sha == core_sha and files.get(PurePosixPath(path).with_name(entry["file"]).as_posix()) == entry["sha256"]
                for path, sha in files.items()):
         raise BuildError("no matching libooa_io next to libooa")
+    abi = header_abi(root / header, "OOA_IO")
+    cli_receipt = "share/OpenObjectAudio/cli-licenses/ffmpeg.json"
+    if "backend" in entry:
+        if entry["backend"] != "native" or "FFmpeg" in entry or cli_receipt in files:
+            raise BuildError("inconsistent native file I/O backend receipt")
+        return abi
+    # Earlier SDKs shared an FFmpeg build between the file library and CLI.
+    if "FFmpeg" not in entry:
+        raise BuildError("missing file I/O backend receipt")
     ffmpeg = entry["FFmpeg"]
     if ffmpeg["archive_sha256"] != metadata["materials"].get("ffmpeg"):
         raise BuildError("libooa_io FFmpeg receipt differs from the SDK materials")
     if "share/OpenObjectAudio/licenses/ffmpeg/COPYING.LGPLv2.1" not in metadata["licenses"]:
         raise BuildError("missing FFmpeg license file")
-    cli_receipt = "share/OpenObjectAudio/cli-licenses/ffmpeg.json"
     if ("bin/ooa" in files or "bin/ooa.exe" in files) and cli_receipt not in files:
         raise BuildError("missing CLI FFmpeg receipt")
     if cli_receipt in files and ffmpeg != json.loads((root / cli_receipt).read_text()):
         raise BuildError("libooa_io and the CLI use different FFmpeg builds")
-    return header_abi(root / header, "OOA_IO")
+    return abi
 
 
 def ace_enabled(metadata: dict) -> bool | None:
@@ -465,7 +473,8 @@ def package(args) -> int:
         "platform": report["platform"],
         "dependencies": manifest,
         "licenses": sorted(path for path in listing["files"] if path.startswith(LICENSE_DIRS)),
-        "materials": {name: entry["sha256"] for name, entry in sorted(report.get("materials", {}).items())},
+        "materials": {name: entry["sha256"] for name, entry in sorted(report.get("materials", {}).items())
+                      if not entry.get("test_only")},
         "examples": EXAMPLES if any(path.startswith(EXAMPLES + "/") for path in listing["files"]) else None,
         "symlinks": listing["symlinks"],
         "executables": listing["executables"],

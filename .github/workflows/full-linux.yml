@@ -32,13 +32,14 @@ jobs:
           - {config: full, variant: release, generator: Unix Makefiles, slug: make}
           - {config: full, variant: sanitize, generator: Unix Makefiles, slug: make}
           - {config: full, variant: release, generator: Ninja Multi-Config, slug: ninja-multi}
-          # The readers without any renderer: E-AC-3/JOC decoding and ADM
-          # reading, then ADM reading alone without FFmpeg. Their prefixes are
-          # those of the release Makefiles job.
+          # Reader builds cover native E-AC-3/JOC and ADM, then ADM alone.
+          # Both reuse dependency prefixes from the release Makefiles job.
           - {config: read, variant: release, generator: Unix Makefiles, slug: read}
           - {config: adm-read, variant: release, generator: Unix Makefiles, slug: adm-read}
     env:
       CMAKE_GENERATOR: ${{ matrix.generator }}
+      # The reference archive is linked only into the IAMF Opus and AAC tests.
+      CODEC_REFERENCE: ${{ matrix.config == 'full' && '--with-codec-reference' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +57,7 @@ jobs:
       # Materials without a release archive are `git archive` tars of a pinned
       # commit, limited to the recorded paths and written with LF line endings.
       - name: Fetch pinned materials
-        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config ${{ matrix.config }}
+        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config ${{ matrix.config }} ${{ env.CODEC_REFERENCE }}
 
       # A new runner image needs a new primary key for rebuilt prefixes.
       - name: Identify runner image
@@ -92,7 +93,7 @@ jobs:
 
       - name: Build, test, install and consume the SDK
         run: |
-          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
+          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} ${{ env.CODEC_REFERENCE }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
@@ -304,7 +305,7 @@ jobs:
 
       - name: Rerun reuses every dependency
         run: |
-          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
+          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} ${{ env.CODEC_REFERENCE }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
           python3 - "$RUNNER_TEMP/build/${{ matrix.config }}-${{ matrix.variant }}/ooa-sdk-build.json" <<'EOF'

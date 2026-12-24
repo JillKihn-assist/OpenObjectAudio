@@ -2,8 +2,7 @@
 #pragma once
 
 #include "eac3_decoder.hpp"
-#include "eac3_regions.hpp"
-#include <algorithm>
+#include "eac3_header.hpp"
 
 namespace ooa::eac3 {
 
@@ -15,12 +14,12 @@ using Status = Eac3DecodeStatus;
     throw Eac3DecodeDiagnostic{status, stage, detail, source, bit};
 }
 
-// Keep the existing INDA and PAWE diagnostic codes in both builds.
+// Stable diagnostic codes for invalid audio (INDA) and unsupported tools (PAWE).
 inline constexpr int invalid_audio = -0x41444e49;
 inline constexpr int unsupported_tool = -0x45574150;
 
 // TS 102 366 Table E.1.4 in transmission order. The one-based signal IDs
-// preserve the original libooa plane order across channel decoder backends.
+// preserve the libooa plane order across presentations.
 struct Location {
     unsigned id{};
     SpeakerRole role{};
@@ -48,19 +47,6 @@ inline std::array<Location, 6> coded_channels(std::uint16_t map) noexcept {
         if (locations[i].second.id) channels[count++] = locations[i].second;
     }
     return channels;
-}
-
-// Append to a zero-initialized destination. All ranges refer to fields
-// already bounded by the syntax parser.
-inline void append_bits(std::uint8_t* out, std::size_t& pos, BitRange range) {
-    auto bits = BitReader::from_range(range).value();
-    while (bits.remaining_bits()) {
-        const auto count = std::min(8 - pos % 8, bits.remaining_bits());
-        std::uint64_t value{};
-        (void)bits.read(static_cast<unsigned>(count), value);
-        out[pos / 8] |= static_cast<std::uint8_t>(value << (8 - pos % 8 - count));
-        pos += count;
-    }
 }
 
 struct SelectedFrame {

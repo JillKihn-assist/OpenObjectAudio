@@ -6,7 +6,7 @@
 
 ## 复现
 
-从源码树根目录运行。需要 Python 3、当前构建的 `ooa streams` 和含原生 USAC 解码器的 FFmpeg 命令行。实测版本为 Python 3.15.3、FFmpeg 9.1。该外部 FFmpeg 仅用于离线对照，独立于库内的 FFmpeg 构建。
+从源码树根目录运行。需要 Python 3、当前构建的 `ooa streams` 和含原生 USAC 解码器的 FFmpeg 命令行。实测版本为 Python 3.15.3、FFmpeg 9.1。FFmpeg 命令行仅用于离线对照。
 
 ```sh
 python3 tools/verify_mpegh_signal.py --streams build/ooa_streams --ffmpeg ffmpeg

@@ -41,9 +41,7 @@
 #include <ooa/mpegh_earcon.hpp>
 #include <ooa/transport.h>
 
-#ifdef OOA_HAVE_CODED_TRACK
-#include "../src/cli/media.hpp"
-#endif
+#include "../src/container/reader.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -85,20 +83,13 @@ bool dts_input(std::string_view name) {
     return name == "dts" || name == "dts-compatible" || name == "dts-hd" || name == "dts-hd-2ch";
 }
 
-#ifdef OOA_HAVE_CODED_TRACK
-cli::PacketCodec track_codec(std::string_view name) {
-    using Params = const AVCodecParameters&;
-    if (dts_input(name) || name == "dts-ace")
-        return {"DTS", [](Params p) { return p.codec_id == AV_CODEC_ID_DTS; }, nullptr, true};
-    if (name == "truehd")
-        return {"TrueHD", [](Params p) { return p.codec_id == AV_CODEC_ID_TRUEHD; }, nullptr, true};
-    if (name == "ac3")
-        return {"AC-3", [](Params p) { return p.codec_id == AV_CODEC_ID_AC3; }, nullptr, true};
-    if (name == "eac3")
-        return {"E-AC-3", [](Params p) { return p.codec_id == AV_CODEC_ID_EAC3; }, nullptr, true};
+container::Codec track_codec(std::string_view name) {
+    if (dts_input(name) || name == "dts-ace") return container::Codec::dts;
+    if (name == "truehd") return container::Codec::truehd;
+    if (name == "ac3") return container::Codec::ac3;
+    if (name == "eac3") return container::Codec::eac3;
     throw std::runtime_error("expected a DTS, TrueHD, AC-3 or E-AC-3 track");
 }
-#endif
 
 // Preserve lookahead across elementary units, reading one chunk or demuxed
 // packet at a time. Raw inputs use file offsets, demuxed packets use
@@ -133,10 +124,9 @@ class Input {
         uhd_track_ = std::move(*track);
         return true;
     }
-#ifdef OOA_HAVE_CODED_TRACK
-    std::optional<cli::InputFile> track_;
-    cli::Packet packet_;
-#endif
+    std::optional<container::Reader> reader_;
+    const container::AudioTrack* track_{};
+    std::size_t next_{};
     bool end_{};
     std::vector<std::uint8_t> buffer_;
     std::size_t first_{};
@@ -152,19 +142,15 @@ public:
             return;
         }
         if (stream && format == "dts-ace" && open_uhd_track(path, *stream, dts::UhdTrackType::ace)) return;
-#ifdef OOA_HAVE_CODED_TRACK
         if (stream) {
-            // Keep the original sample sequence, including MP4 pre-roll. A
-            // coded stream has no presentation timeline or playback cuts.
-            track_.emplace(path, stream, track_codec(format));
-            if (!track_->matroska() && !track_->mov())
-                throw std::runtime_error("expected a Matroska, MP4 or MOV track");
-            packet_ = cli::make_packet();
+            // The coded stream retains pre-roll and samples outside presentation edits.
+            file_.open(path, std::ios::binary | std::ios::ate);
+            const auto size = file_.tellg();
+            if (size < 0) throw std::runtime_error("cannot open input");
+            reader_.emplace(file_, static_cast<std::uint64_t>(size));
+            track_ = &reader_->select(stream, {track_codec(format)});
             return;
         }
-#elif defined(OOA_HAVE_DTS_ACE)
-        if (stream) throw std::runtime_error("expected a DTS-UHD MP4 input");
-#endif
         file_.open(path, std::ios::binary);
         if (!file_) throw std::runtime_error("cannot open input");
         if (format == "truehd") {
@@ -202,13 +188,11 @@ public:
                 fail(sample.offset, "cannot read DTS-UHD sample");
             return;
         }
-#ifdef OOA_HAVE_CODED_TRACK
         if (track_) {
-            end_ = !track_->read_demuxed(packet_.get());
-            if (!end_) buffer_.insert(buffer_.end(), packet_->data, packet_->data + packet_->size);
+            end_ = next_ == track_->packets.size();
+            if (!end_) reader_->packet(*track_, track_->packets[next_++], buffer_, true);
             return;
         }
-#endif
         const auto n = buffer_.size();
         const auto start = offset + n;
         std::size_t chunk = 32768;
@@ -2442,10 +2426,8 @@ constexpr const char* usage =
     "Complete bindings export in declared order. Partial bindings keep coded order.\n"
     "Use --ace-trace FILE to write per-stream allocation diagnostics to a new JSON Lines file.\n"
 #endif
-#ifdef OOA_HAVE_CODED_TRACK
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
     "Uses coded order, including samples outside presentation edits.\n"
-#endif
     "DTS Core, HD and Express accept raw streams or .dtshd files in coded order, including priming.\n"
     "For DTS Core, XLL and Express, --presentation 0..7 selects an independent programme\n"
     "from the highest-numbered ExSS directory.\n"
@@ -2571,11 +2553,7 @@ int ooa_streams_main(int argc, char** argv) {
     std::optional<unsigned> stream;
     const bool ac4_movie = inspecting && (format == "ac4" || format == "ac4-toc");
     const bool mpegh_movie = inspecting && (format == "mhas" || format == "mpegh");
-#ifdef OOA_HAVE_CODED_TRACK
     const bool coded_track = format != "dts-uhd" || packing;
-#else
-    const bool coded_track = fd || asf || (ace && !packing) || pack_uhd || ac4_movie || mpegh_movie;
-#endif
     for (int i = first_option; i < argc; i += 2) {
         if (inspecting && format == "dts-uhd-objects" && !presentation &&
             std::string_view(argv[i]) == "--dts-uhd-presentation") {

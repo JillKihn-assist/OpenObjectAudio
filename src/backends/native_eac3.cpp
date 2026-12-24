@@ -7,9 +7,8 @@
 namespace ooa::eac3 {
 
 void Noise::seed(std::span<const std::uint8_t> frame) noexcept {
-    // Match the comparison decoder's deterministic noise sequence on
-    // unmodified frames. Seed from the original normalized source, including
-    // its substream ID and CRC, at 64 equally spaced prefix boundaries.
+    // Take 64 equally spaced prefix CRCs over the normalized source,
+    // including the original substream ID and syncframe CRC.
     std::uint32_t crc = 1;
     std::size_t position = 0;
     for (std::size_t i = 0; i < state_.size(); ++i) {
@@ -19,12 +18,6 @@ void Noise::seed(std::span<const std::uint8_t> frame) noexcept {
         position = boundary;
     }
     index_ = 0;
-}
-
-ParseStatus NativePcm::read(std::span<const std::uint8_t> frame, const Header& header,
-                            Regions& regions, bool consistent_noise) noexcept {
-    if (consistent_noise) noise_.seed(frame);
-    return parse_regions(frame, header, regions, this);
 }
 
 // Pre-noise replacement uses gain-adjusted PCM. Retain history for every

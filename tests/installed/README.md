@@ -36,7 +36,9 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 
 `ooa.installed_abi_1_5_host` 和 `ooa.installed_abi_current_host` 分别用冻结的 ABI 1.5 头和安装头编译 [C11 宿主](../abi/1.5/host.c)。两者均检查 ABI 1.5 的最后一个函数指针、结构数组的步长与实际 PCM。默认测试链接并加载当前库。提供两个 SDK 后，可用 [cross.py](../abi/1.5/cross.py) 让各自链接的二进制分别加载两版库，验证新宿主向旧库协商降级。运行方法和验证边界见 [ABI 验收](../../docs/ABI_ACCEPTANCE.md#双向换库)。
 
-`ooa.installed_python` 从 `OpenObjectAudio_PYTHON_DIR` 导入安装的 [Python 封装](../../docs/PYTHON.md)，加载安装的共享库。SDK 带 `bin/ooa` 时以它的输出作为 PCM 与身份参考。核心 SDK 中验证缺少解码后端时的能力错误。库报告的 ABI 与安装头文件一致，能力项与头文件的 `OOA_CAP_*` 顺序一致，带 CLI 时与 `ooa capabilities` 逐字段相同。
+`ooa.installed_python` 从 `OpenObjectAudio_PYTHON_DIR` 导入安装的 [Python 封装](../../docs/PYTHON.md)，加载安装的共享库。库报告的 ABI 与安装头文件一致，能力项与头文件的 `OOA_CAP_*` 顺序一致。
+
+安装目录含 `bin/ooa` 时，消费工程通过 `ooa inspect --help` 识别可用命令。两种 CLI 都逐字段核对其能力报告，并按可用模块逐样本比较 WAVE 输出。文件 CLI 还核对分段报告、信号身份、场景元数据与显式渲染算法。精简的 `stream-tools` 使用默认渲染算法。直接运行 `python_wrapper_tests.py` 测试精简 CLI 时加上 `--stream-cli`。
 
 `OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。ABI 1.99 至 1.101 默认核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;dts_uhd_objects;dts_uhd_sync"`，ABI 1.71 的 `read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects"`。验证 ABI 1.70 的 `read` SDK 时，列表保留到 `mpegh_fd_bed`。
 

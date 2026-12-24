@@ -3,10 +3,8 @@
 
 #include <ooa/truehd_probe.hpp>
 #include "truehd_raw.hpp"
-#ifdef OOA_TRUEHD_CONTAINERS
 #include "packet_seek_source.hpp"
 #include "truehd_container.hpp"
-#endif
 
 #include <algorithm>
 #include <charconv>
@@ -27,12 +25,10 @@ struct TruehdRange {
         if (result.ec != std::errc{} || result.ptr != end) return false;
         if (key == "--start-sample" && !start) start = n;
         else if (key == "--frames" && n && !frames) frames = n;
-#ifdef OOA_TRUEHD_CONTAINERS
         else if (key == "--stream" && !stream && n <= std::numeric_limits<unsigned>::max())
             stream = static_cast<unsigned>(n);
         else if (key == "--segment" && !segment && n <= std::numeric_limits<unsigned>::max())
             segment = static_cast<unsigned>(n);
-#endif
         else return false;
         return true;
     }
@@ -44,7 +40,6 @@ class TruehdInput {
 public:
     TruehdInput(std::ifstream& input, const char* path, const TruehdRange& range)
         : input_(input), skip_(range.start.value_or(0)), limit_(range.frames) {
-#ifdef OOA_TRUEHD_CONTAINERS
         if (range.stream || range.segment || TruehdContainer::recognizes(input)) {
             container_.emplace(path, range.stream, range.segment);
             leading_ = container_->leading_silence();
@@ -63,17 +58,12 @@ public:
                         targets_[i] = targets_[i * targets_.size() / budget];
                     targets_.resize(budget);
                 }
-                bytes_.emplace(input_, container_->matroska());
+                bytes_.emplace(input_);
             }
         }
-#else
-        (void)path;
-#endif
     }
 
-#ifdef OOA_TRUEHD_CONTAINERS
     const TruehdContainer& container() const { return container_.value(); }
-#endif
 
     // Nominal empty-edit prefix before codec padding or user-range cuts.
     std::uint64_t leading_silence() const { return leading_; }
@@ -81,9 +71,7 @@ public:
     std::span<const std::uint8_t> timestamp() const { return raw_.timestamp(); }
 
     std::optional<unsigned> stream_index() const {
-#ifdef OOA_TRUEHD_CONTAINERS
         if (container_) return container_->stream_index();
-#endif
         return {};
     }
 
@@ -91,33 +79,25 @@ public:
     // support next(save, restore). save(id) keeps a copy of the worker as
     // it is now. restore(id) replaces the worker with a copy of a saved one.
     bool replays() const {
-#ifdef OOA_TRUEHD_CONTAINERS
         return !starts_.empty();
-#else
-        return false;
-#endif
     }
 
     // Decode the coded track once and ignore MP4 edits that replay media,
     // for reports that export no samples.
     void skip_replays() {
-#ifdef OOA_TRUEHD_CONTAINERS
         starts_.clear();
-#endif
     }
 
     // The byte range must fit a file offset even for a 64-bit empty edit.
     void output_format(unsigned frame_bytes, unsigned delay = 0) {
         max_frames_ = INT64_MAX / frame_bytes;
         delay_ = delay;
-#ifdef OOA_TRUEHD_CONTAINERS
         if (container_) {
             // Even if every media sample were clipped, the empty edits
             // alone can exceed the byte clock. Check their sum before I/O.
             const auto total = container_->remaining_silence();
             require_capacity(std::min(total - std::min(total, skip_), limit_.value_or(total)));
         }
-#endif
     }
 
     // After an empty next(): whether the worker reached the end of the track
@@ -126,33 +106,22 @@ public:
 
     // After the worker finished: whether a replay needs another worker.
     bool more() const {
-#ifdef OOA_TRUEHD_CONTAINERS
         return pass_ < starts_.size();
-#else
-        return false;
-#endif
     }
 
     template<class Save, class Restore>
     std::span<const std::uint8_t> next(Save save, Restore restore) {
-#ifdef OOA_TRUEHD_CONTAINERS
         if (!starts_.empty()) return replay(save, restore);
-#else
-        (void)save;
-        (void)restore;
-#endif
         return next();
     }
 
     std::span<const std::uint8_t> next() {
-#ifdef OOA_TRUEHD_CONTAINERS
         if (!starts_.empty()) throw std::runtime_error("this tool cannot replay repeated MP4 edits");
         if (container_) {
             const auto bytes = container_->next();
             at_end_ = bytes.empty();
             return bytes;
         }
-#endif
         const auto bytes = raw_.next(input_);
         at_end_ = bytes.empty();
         return bytes;
@@ -163,7 +132,6 @@ public:
     bool select(unsigned frames, Write write, Fill fill) {
         for (unsigned offset = 0; offset < frames;) {
             unsigned count = frames - offset;
-#ifdef OOA_TRUEHD_CONTAINERS
             if (container_) {
                 const auto run = container_->take(count);
                 count = run.frames;
@@ -173,9 +141,6 @@ public:
                 }
                 if (run.silence_before && !silence(run.silence_before, fill)) return false;
             }
-#else
-            (void)fill;
-#endif
             if (!emit(count, [&](unsigned skip, unsigned n) { return write(offset + skip, n); })) return false;
             offset += count;
         }
@@ -185,12 +150,7 @@ public:
     // After the final filter drain, all valid media has been delivered.
     template<class Fill>
     bool finish_silence(Fill fill) {
-#ifdef OOA_TRUEHD_CONTAINERS
         return !container_ || silence(container_->remaining_silence(), fill);
-#else
-        (void)fill;
-        return true;
-#endif
     }
 
     std::uint64_t written() const {
@@ -199,7 +159,6 @@ public:
     }
 
 private:
-#ifdef OOA_TRUEHD_CONTAINERS
     // Each later pass restores the closest saved worker at or before
     // its first sample and rereads the elementary stream from there.
     // The worker that reached the furthest packet is parked while others
@@ -266,7 +225,7 @@ private:
                     save(static_cast<unsigned>(points_.size()));
                     while (next_target_ < targets_.size() && targets_[next_target_] < end) ++next_target_;
                 }
-                bytes_->add(demux.packet_position(), packet);
+                bytes_->add(demux.packet_file_offset(), packet.size());
                 logical_ += packet.size();
                 return packet;
             }
@@ -286,32 +245,19 @@ private:
     std::size_t pass_{}, next_target_{};
     std::uint64_t logical_{}, cursor_{}, farthest_{}, preroll_{};
     bool replaying_{}, ended_{}, finished_{}, final_{};
-#endif
 
 public:
     // Replay statistics: saved worker states, and the furthest distance in
     // media frames from the decoded frontier back to a replay start.
     std::size_t replay_points() const {
-#ifdef OOA_TRUEHD_CONTAINERS
         return points_.size();
-#else
-        return 0;
-#endif
     }
     std::uint64_t replay_distance() const {
-#ifdef OOA_TRUEHD_CONTAINERS
         return farthest_;
-#else
-        return 0;
-#endif
     }
     // The most media frames decoded and hidden before a replay start.
     std::uint64_t replay_preroll() const {
-#ifdef OOA_TRUEHD_CONTAINERS
         return preroll_;
-#else
-        return 0;
-#endif
     }
 
 private:
@@ -352,7 +298,5 @@ private:
     bool at_end_{};
     std::optional<std::uint64_t> limit_;
     cli::TruehdRawInput raw_;
-#ifdef OOA_TRUEHD_CONTAINERS
     std::optional<TruehdContainer> container_;
-#endif
 };

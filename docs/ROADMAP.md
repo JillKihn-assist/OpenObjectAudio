@@ -25,10 +25,11 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | 部分 | 当前状态 | 已界定边界 |
 | --- | --- | --- |
 | C++20 核心约束 | 已建立 | UI、设备、播放器与核心分离 |
-| bit reader / E-AC-3 / EMDF | 内部实现与行为验证 | AC-3/E-AC-3 前缀、增量分帧、AU 分组和 EMDF 容器；固定后端负责所支持音频语法及 CRC |
+| bit reader / E-AC-3 / EMDF | 内部实现与行为验证 | AC-3/E-AC-3 前缀、增量分帧、AU 分组和 EMDF 容器；原生解码器检查音频语法及 CRC |
 | scene / speaker geometry | 内部实现与行为验证 | 拥有型 frame、原始 ramp、源身份/播放参考/目标几何；可选直接声 renderer |
 | 语料登记与验证 | 离线工具 | 本地文件来源、许可声明、大小和哈希；格式正确性单独验证 |
-| 基础解码后端 | 默认原生 AC-3 / E-AC-3，保留独立的 FFmpeg 对照构建 | 最多八个 dependent、16 个具名位置、末端 DRC 与逐源历史已接入；更多真实编码组合继续验收 |
+| 基础解码 | 原生 AC-3 / E-AC-3，采用[外部命令行对照](formats/eac3-joc.md#原生-pcm-验证) | 最多八个 dependent、16 个具名位置、末端 DRC 与逐源历史已接入。更多真实编码组合继续验收 |
+| [文件与容器](SDK_BUILD.md#原生文件读取) | CLI 与文件库共用原生 MOV、MP4 和 Matroska 读取器 | 提取保留原始压缩流。解码和渲染按各格式的[时间与选轨规则](SUPPORT.md#载体与节目)交付 |
 | JOC 参数与信号 | 内部实现与行为验证 | 参数、QMF、配置 0/1/2、48 kHz 具名相位模型、clip gain 恢复、LFE 对齐与排空；其他移相采样率与缺行继续准入 |
 | OAMD | 原生解析与行为验证 | 节目、槽位、属性来源、时间及原始元素；语法歧义具有显式诊断 |
 | 原生房间 renderer | 默认 S420/S448 v2，可选 OOA room v1、OOA ISF reference v1、9.1.6 投影和有符号重叠 | 共享空间端点和增益过渡。room v1 提供床、动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim。ISF reference v1 以固定 5.1.4 参考矩阵实现 ISF 角向控制的工程近似。标准兼容、商业参考和自定义扬声器阵列各有独立验收范围。见[支持矩阵](SUPPORT.md#原生渲染算法) |
@@ -56,11 +57,11 @@ JOC 原生 C/C++ 和 CLI 支持 7.1.4 的 12 路、[7.1.6 和 9.1.4 的 14 路](
 
 ## 4. M1：流式载体与基础 PCM
 
-**产物**：任意分块 framer、完整支持范围内的 BSI/EMDF 定界、固定基础 decoder 适配、真实 channel layout、增益记录、时间/trim/drain/reset 结果。
+**产物**包括增量分帧、BSI 与 EMDF 定界、原生基础解码、声道布局、增益记录和样本时间线。
 
-首选评估 `libavcodec`，复用成熟基础解码。固定完整源码版本、构建选项和依赖闭包；参考实现和生产依赖分别登记。候选配置和已有问题见 [DECODER_INTEGRATION.md](DECODER_INTEGRATION.md)。
+[解码器](DECODER_INTEGRATION.md)直接处理所选节目的原始同步帧。基础 PCM 用独立进程解码同一输入作对照，另记录抖动噪声的实现差异。
 
-OOA 从 auxdata 与 audblk skipfld 解析有界 payload，保留非字节对齐的原始 bit 范围。[原生后端](formats/eac3-joc.md#原生-pcm-后端)与原版 FFmpeg 9.0.2 均可输出基础 PCM。后续验证重点为增强耦合最低频带、非零保留载荷、历史半采样率与更多独立节目样本。当前解码支持选择独立节目 ID 0…7 及其至多八个 ID 0…7 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个节目的实际 PCM、所选元数据、时标和配置边界由合成分组输入验证；多 dependent 的最终 DRC、逐源历史和 16 个具名位置具有合成信号对照。dependent 之间相争位置、双单声道及更广的真实编码组合继续单独验收。
+OOA 从 auxdata 与 audblk skipfld 解析有界 payload，保留非字节对齐的原始 bit 范围。后续验证重点为增强耦合最低频带、非零保留载荷、历史半采样率与更多独立节目样本。当前解码支持选择独立节目 ID 0…7 及其至多八个 ID 0…7 dependent，包含 AC-3 core 配对、add/replace、channel map 与子流历史的行为验证。多个节目的实际 PCM、所选元数据、时标和配置边界由合成分组输入验证；多 dependent 的最终 DRC、逐源历史和 16 个具名位置具有合成信号对照。dependent 之间相争位置、双单声道及更广的真实编码组合继续单独验收。
 
 **验收**：
 
@@ -68,18 +69,16 @@ OOA 从 auxdata 与 audblk skipfld 解析有界 payload，保留非字节对齐�
 | --- | --- |
 | framing | 完整 AU、单字节、同步字拆分、固定种子随机分块产生同一 AU 序列；长度截断有确定位置 |
 | 子流/呈现 | 两个独立节目用可辨识信号分别选择，默认值和不存在选择有确定结果；所选dependent substream完整交付 |
-| EMDF | auxdata/skipfld按声明位置验证；非字节对齐源bit范围与归一payload一致；hook启用前后基础PCM一致 |
+| EMDF | 按 auxdata / skipfld 的声明位置验证原始位范围、非字节对齐载荷及对应 PCM |
 | 配置边界 | 类型化pending描述足够创建renderer；config_id确认；EOF叠加backpressure、连续两次配置变化与重复finish可完成排空 |
 | PCM | 各路独立脉冲与音调的身份、数值、帧数与参考相符；源布局和后端输出排列有明确映射 |
 | 增益 | dialnorm、DRC、noise generation 等实际使用选项逐项覆盖，原始元数据与已应用状态一致 |
 | reset | 同配置新建实例与 reset 后重放一致；全部显式配置保持，压缩/滤波历史完全更新 |
 | 时间 | PTS/timebase映射、负preroll、分块和drain等价；同一码流的不同容器裁剪视图保留相同核心PCM，宿主最终长度分别正确 |
 | 后端边界 | 识别但不能解码的有效格式返回 unsupported，后端错误保留来源 |
-| 分发 | 对最终 binary 查询 license/configuration 并审查依赖；可复现生产构建完成 |
+| 分发 | 复核安装清单、链接依赖和可重复构建结果 |
 
-已观察到的 reset 风险：候选 FFmpeg 的 flush 可将 `target_level` 和 `cons_noisegen` 重置。首期在工作线程重建 context，统一应用初始化配置；优化 flush 路径须有完整状态回归。现有普通 6 声道 probe 的通过范围限于该输入。
-
-历史 reduced-rate E-AC-3 的头可以被 parser 识别，而选定 decoder 可能拒绝基础解码。此类输入同时进入正向语法和负向能力测试。raw elementary stream 输出长度也单独于有效内容长度记录。
+历史半采样率 E-AC-3 可解析帧头，基础解码返回不支持。裸流的解码长度与有效内容长度分别记录。
 
 **退出条件**：V1、V2、相关 V6 通过所声明矩阵。此时可交付基础声道工具，JOC 支持状态保持独立。
 

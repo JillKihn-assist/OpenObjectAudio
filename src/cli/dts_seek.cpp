@@ -225,12 +225,12 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     const auto discard_pcm = [](const auto&...) {};
     auto leading = options.xll_start.units;
     if (hd) {
-        if (hd->container().matroska()) packets.emplace(source, true);
+        if (hd->container().matroska()) packets.emplace(source);
         for (;;) {
             const auto unit = hd->next();
             if (unit.empty()) break;
             if (!index) create(hd->sample_rate());
-            if (packets && !hd->packet_offset()) packets->add(hd->container().packet_position(), hd->packet());
+            if (packets && !hd->packet_offset()) packets->add(hd->container().packet_file_offset(), hd->packet().size());
             if (leading) {
                 index->preroll(hd->source_offset(), unit);
                 --leading;

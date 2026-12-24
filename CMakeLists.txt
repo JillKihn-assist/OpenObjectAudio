@@ -7,11 +7,10 @@ set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 option(OOA_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
-option(OOA_BUILD_IO "Build the file I/O C API when the FFmpeg file backend is available" ON)
+option(OOA_BUILD_IO "Build the file I/O C API with the native AC-3 / E-AC-3 decoder" ON)
 option(OOA_BUILD_FUZZERS "Link the parser fuzz targets with libFuzzer (Clang)" OFF)
 option(OOA_EAC3_NATIVE "Decode AC-3 and E-AC-3 with the native KISS FFT backend" OFF)
 set(OOA_EAC3_AHT_TABLES_DIR "" CACHE PATH "Optional VQ tables from tools/extract_eac3_aht.py")
-set(OOA_FFMPEG_PREFIX "" CACHE PATH "Prefix built by tools/build_ffmpeg_backend.py")
 set(OOA_KISSFFT_PREFIX "" CACHE PATH "Prefix built by tools/build_kissfft.py")
 option(OOA_BUILD_JOC_SIGNAL "Build JOC signal reconstruction when KISS FFT is available" ON)
 set(OOA_LIBEAR_PREFIX "" CACHE PATH "Prefix built by tools/build_libear.py")
@@ -29,14 +28,14 @@ set(OOA_CLI_BOOST_PREFIX "" CACHE PATH "Prefix built by tools/build_cli_boost.py
 set(OOA_OAR_PREFIX "" CACHE PATH "Private liboar prefix built by third_party/oar")
 set(OOA_IAMF_PREFIX "" CACHE PATH "Private libiamf prefix built by third_party/iamf")
 set(OOA_OPUS_REFERENCE_PREFIX "" CACHE PATH
-    "FFmpeg Opus decoder built by tools/build_ffmpeg_backend.py --opus-reference, for the Opus tests")
+    "Test-only Opus and AAC reference codecs built with --opus-reference")
 
 set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/adm")
 set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/bw64")
 set(OOA_ZLIB_PREFIX "" CACHE PATH "Private zlib prefix built by third_party/zlib for compressed BW64 XML")
 
 include(third_party/OOAReleasePaths.cmake)
-ooa_release_paths(${OOA_EAC3_AHT_TABLES_DIR} ${OOA_FFMPEG_PREFIX} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
+ooa_release_paths(${OOA_EAC3_AHT_TABLES_DIR} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}
     ${OOA_DTS_CORE_TABLES_DIR} ${OOA_DTS_ACE_TABLES_DIR} ${OOA_AC4_ASF_TABLES_DIR} ${OOA_AC4_AJOC_TABLES_DIR}
     ${OOA_ETSI_TABLES_DIR} ${OOA_ETSI_ISF_TABLES_DIR} ${OOA_CLI_BOOST_PREFIX}
     ${OOA_OAR_PREFIX} ${OOA_IAMF_PREFIX} ${OOA_ADM_PREFIX} ${OOA_BW64_PREFIX} ${OOA_ZLIB_PREFIX})
@@ -420,7 +419,7 @@ if(OOA_EAC3_NATIVE AND NOT TARGET kissfft::kissfft-double)
     message(FATAL_ERROR "OOA_EAC3_NATIVE requires OOA_KISSFFT_PREFIX")
 endif()
 option(OOA_BUILD_STREAMS "Build elementary stream probes and the independent transport module" ON)
-if(OOA_BUILD_STREAMS OR OOA_EAC3_NATIVE OR OOA_FFMPEG_PREFIX OR BUILD_TESTING)
+if(OOA_BUILD_STREAMS OR OOA_EAC3_NATIVE OR BUILD_TESTING)
     add_library(ooa_wave STATIC src/cli/wave.cpp src/cli/wave_input.cpp)
     target_link_libraries(ooa_wave PUBLIC ooa)
     set_target_properties(ooa_wave PROPERTIES CXX_EXTENSIONS OFF)
@@ -432,20 +431,6 @@ if(OOA_BUILD_STREAMS OR OOA_EAC3_NATIVE OR OOA_FFMPEG_PREFIX OR BUILD_TESTING)
         target_link_libraries(ooa_wave_input_tests PRIVATE ooa_wave)
         add_test(NAME ooa.wave_input COMMAND ooa_wave_input_tests
             "${PROJECT_SOURCE_DIR}/tests/c_api_mono.ac3" "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
-    endif()
-endif()
-
-if(OOA_FFMPEG_PREFIX)
-    include(cmake/OOAFfmpeg.cmake)
-    if(TARGET ooa_ffmpeg_file_io)
-        # File prefixes provide demuxers only. Standalone codec prefixes
-        # remain available for AC-3 / E-AC-3 reference comparisons.
-        if(NOT OOA_EAC3_NATIVE)
-            message(FATAL_ERROR "File I/O requires OOA_EAC3_NATIVE=ON and OOA_KISSFFT_PREFIX")
-        endif()
-        add_library(ooa_container_io STATIC src/cli/media.cpp)
-        target_link_libraries(ooa_container_io PUBLIC ooa_wave ooa_ffmpeg_file_io)
-        set_target_properties(ooa_container_io PROPERTIES CXX_EXTENSIONS OFF)
     endif()
 endif()
 
@@ -461,20 +446,20 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 
-if(TARGET ooa_container_io)
-    add_library(ooa_timed_audio STATIC src/cli/timed_audio.cpp)
-    target_link_libraries(ooa_timed_audio PUBLIC ooa PRIVATE ooa_container_io)
-else()
-    add_library(ooa_timed_audio STATIC src/cli/truehd_native.cpp)
-    target_link_libraries(ooa_timed_audio PUBLIC ooa PRIVATE ooa_native_container)
+if(OOA_EAC3_NATIVE AND (OOA_BUILD_IO OR OOA_CLI_BOOST_PREFIX))
+    add_library(ooa_container_io STATIC src/cli/media.cpp)
+    target_link_libraries(ooa_container_io PUBLIC ooa_wave ooa_native_container)
+    set_target_properties(ooa_container_io PROPERTIES CXX_EXTENSIONS OFF)
 endif()
-target_compile_definitions(ooa_timed_audio INTERFACE OOA_TRUEHD_CONTAINERS)
+
+add_library(ooa_timed_audio STATIC src/cli/timed_audio.cpp)
+target_link_libraries(ooa_timed_audio PUBLIC ooa PRIVATE ooa_native_container)
 set_target_properties(ooa_timed_audio PROPERTIES CXX_EXTENSIONS OFF)
 if(TARGET ooa_truehd_render)
     target_link_libraries(ooa_truehd_render_command PRIVATE ooa_timed_audio)
 endif()
 
-if(OOA_EAC3_NATIVE OR TARGET ooa_ffmpeg_dependencies)
+if(OOA_EAC3_NATIVE)
     add_library(ooa_eac3_backend STATIC
         src/backends/eac3_decoder.cpp
         src/backends/eac3_header.cpp
@@ -482,12 +467,7 @@ if(OOA_EAC3_NATIVE OR TARGET ooa_ffmpeg_dependencies)
         src/backends/eac3_regions.cpp
         src/backends/joc_payload_selection.cpp)
     target_link_libraries(ooa_eac3_backend PUBLIC ooa)
-    if(OOA_EAC3_NATIVE)
-        include(cmake/OOANativeEac3.cmake)
-    else()
-        target_sources(ooa_eac3_backend PRIVATE src/backends/ffmpeg_pcm.cpp)
-        target_link_libraries(ooa_eac3_backend PRIVATE ooa_ffmpeg_dependencies)
-    endif()
+    include(cmake/OOANativeEac3.cmake)
     target_include_directories(ooa_eac3_backend PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/backends>"
     )
@@ -566,22 +546,19 @@ endif()
 foreach(tool IN ITEMS truehd_probe truehd_decode)
     target_link_libraries(ooa_${tool}_command PRIVATE ooa_timed_audio)
 endforeach()
+if(BUILD_TESTING)
+    add_executable(ooa_timed_audio_inputs tests/timed_audio_inputs.cpp)
+    target_link_libraries(ooa_timed_audio_inputs PRIVATE ooa_timed_audio)
+    set_target_properties(ooa_timed_audio_inputs PROPERTIES CXX_EXTENSIONS OFF)
+endif()
 if(BUILD_TESTING AND TARGET ooa_truehd_render)
-    if(TARGET ooa_ffmpeg_file_io)
-        add_executable(ooa_timed_audio_inputs tests/timed_audio_inputs.cpp)
-        target_link_libraries(ooa_timed_audio_inputs PRIVATE ooa_timed_audio ooa_ffmpeg_file_io)
-        set_target_properties(ooa_timed_audio_inputs PROPERTIES CXX_EXTENSIONS OFF)
-        set(ooa_input_test $<TARGET_FILE:ooa_timed_audio_inputs>)
-    else()
-        set(ooa_input_test --native)
-    endif()
     add_test(NAME ooa.truehd_fragmented
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_fragmented.py"
                 $<TARGET_FILE:ooa_truehd_render> $<TARGET_FILE:ooa_truehd_decode>)
     add_test(NAME ooa.truehd_containers
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_containers.py"
                 $<TARGET_FILE:ooa_truehd_render> $<TARGET_FILE:ooa_truehd_decode> $<TARGET_FILE:ooa_truehd_probe>
-                ${ooa_input_test} ${ooa_truehd_ear_test})
+                $<TARGET_FILE:ooa_timed_audio_inputs> ${ooa_truehd_ear_test})
 endif()
 function(ooa_tool_rpath target)
     if(UNIX)

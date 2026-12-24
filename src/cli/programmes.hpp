@@ -4,29 +4,11 @@
 #include "media.hpp"
 #include "../eac3_access_unit_probe.hpp"
 #include <ooa/ooa.h>
-extern "C" {
-#include <libavutil/avstring.h>
-}
 #include <algorithm>
 #include <new>
-#include <string_view>
 #include <vector>
 
 namespace cli {
-
-inline const char *track_metadata(const AVStream &stream, const char *key) {
-    const auto *entry = av_dict_get(stream.metadata, key, nullptr, 0);
-    if (!entry || !*entry->value) return nullptr;
-    const std::string_view text(entry->value);
-    auto *next = reinterpret_cast<const uint8_t *>(text.data());
-    const auto *end = next + text.size();
-    while (next < end) {
-        int32_t codepoint{};
-        if (av_utf8_decode(&codepoint, &next, end, AV_UTF8_FLAG_ACCEPT_NON_CHARACTERS) < 0)
-            return nullptr;
-    }
-    return entry->value;
-}
 
 inline const char *framing_error_name(ooa::Eac3Error error) {
     static constexpr const char *names[] = {"none",
@@ -49,11 +31,11 @@ inline const char *framing_error_name(ooa::Eac3Error error) {
 // packet. Byte streams stop at the next primary syncframe header.
 template <class Read, class Failure>
 ooa::Eac3AccessUnitInfo first_programmes(bool mov, Read read, Failure failure) {
-    auto packet = make_packet();
+    Packet packet;
     ooa::Eac3AccessUnitResult inspected;
     if (mov) {
-        if (!read(packet.get())) failure(OOA_TRUNCATED, "end_of_input", 0);
-        inspected = ooa::inspect_eac3_access_unit({packet->data, static_cast<size_t>(packet->size)});
+        if (!read(packet)) failure(OOA_TRUNCATED, "end_of_input", 0);
+        inspected = ooa::inspect_eac3_access_unit(packet.bytes);
     } else {
         // One maximum-size syncframe beyond the AU bound suffices to
         // distinguish a following primary from an oversized current AU.
@@ -61,11 +43,11 @@ ooa::Eac3AccessUnitInfo first_programmes(bool mov, Read read, Failure failure) {
         std::vector<uint8_t> bytes;
         ooa::detail::Eac3AccessUnitProbe probe;
         for (;;) {
-            const bool end = !read(packet.get());
+            const bool end = !read(packet);
             if (!end) {
-                const auto count = std::min<size_t>(packet->size, limit - bytes.size());
+                const auto count = std::min(packet.bytes.size(), limit - bytes.size());
                 try {
-                    bytes.insert(bytes.end(), packet->data, packet->data + count);
+                    bytes.insert(bytes.end(), packet.bytes.data(), packet.bytes.data() + count);
                 } catch (const std::bad_alloc &) {
                     failure(OOA_OUT_OF_MEMORY, "out_of_memory", probe.offset);
                 }

@@ -27,7 +27,7 @@ override_dh_auto_install:
 
 # Multi-Arch: same runtimes share notices. The SDK owns the build receipts.
 override_dh_installdocs:
-	dh_installdocs -plibooa0 -X.json -X.patch -Xffmpeg
+	dh_installdocs -plibooa0 -X.json -X.patch
 	dh_installdocs --remaining-packages
 
 # Record the library bytes that dpkg actually ships, after debug splitting.

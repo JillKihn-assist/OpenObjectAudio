@@ -23,7 +23,7 @@ build/ooa probe --oamd program.bin --anchor-au 1 --sample-offset 7 objects.thd
 
 裸文件的独立检查、解码、渲染与 MAT 封装工具使用文件绝对字节位置。`ooa` 的 `byte_coordinates=elementary`、[跳转索引](../../include/ooa/truehd_seek.hpp)和宿主 API 从首个 AU 计数。随机读取原文件时由工具加回前缀长度。MKV 和 MP4 轨道以及 C 接口只接收编码音频。
 
-带文件 I/O 的[原版 FFmpeg 前缀](../../third_party/ffmpeg/README.md)启用本地容器输入。libavformat 负责解封装，OOA 按[原始 Matroska 时间字段](../HOST_API.md#matroska-时间处理)核对轨道和块，使用原生解码器还原 PCM 和对象信号。安装的 `ooa` 通过 [C ABI 1.7](../HOST_API.md#truehd-的-c-接口) 读取同一音轨。解码可用 `read` 或 `full` SDK，渲染需要相应后端。
+Core 和完整 CLI 共用[原生容器读取器](../../src/container/reader.hpp)。读取器为本地 MKV、MP4 和 MOV 建立包索引，[播放时间线](../../src/cli/timed_audio.cpp)按编码 AU 核对时间戳，在解码后应用裁剪和编辑。以下文件命令通过 [C ABI 1.7](../HOST_API.md#truehd-的-c-接口) 还原 PCM 和对象信号。解码可用 `read` 或 `full` SDK，渲染需要相应后端。
 
 ```sh
 ooa tracks movie.mkv
@@ -42,9 +42,9 @@ ooa inspect joined.mkv --stream 1 --segment 1
 
 | 封装 | 验证范围 |
 | --- | --- |
-| MKV | `A_TRUEHD`，支持单包多 AU，以及 Xiph、固定长度和 EBML lacing。每个 Block 的正负 `DiscardPadding` 按整个块分配一次。`CodecDelay` 与块首裁剪重叠时取交集。检查有时间戳的块首相对编码时钟的偏差，允许一个刻度的量化误差。 |
-| MP4 | `mlpa`，按轨道 ID 关联样本。支持无编辑或 v0/v1 编辑列表。各段时长为正，速率 1×。媒体段起点非负，可以重复同一区间，也可以早于前一段。空编辑（`media_time = -1`）可在开头、中间或末尾，也可连续出现。列表须至少选中一个媒体采样位置。媒体起点使用轨道时基，段时长使用电影时基。 |
-| 本地分片 MP4 | 初始化段含 `moov/mvex`，后接连续的 `moof/mdat`。可将初始化段与按顺序排列的本地 DASH 媒体段拼成一个文件，每段允许在 `sidx` 和 `moof` 前带 `styp`。支持多轨、交错 `trun`、片前或全局 `sidx`、可选 `mfra`。编辑可省略、沿用普通 MP4 的多段编辑条件或采用零起点、零时长、1× 占位项。含空编辑时，列表末项还可以是零时长媒体段，表示从该媒体起点播放到轨道末尾。 |
+| MKV | `A_TRUEHD`，支持单包多 AU，以及 Xiph、固定长度和 EBML lacing。恢复包头后的每个 Block 上限 64 MiB。正负 `DiscardPadding` 按整个块分配一次。`CodecDelay` 与块首裁剪重叠时取交集。检查有时间戳的块首相对编码时钟的偏差，允许一个刻度的量化误差。 |
+| MP4 | `mlpa`，按轨道 ID 关联样本。兼容单个样本打包多个完整 AU。支持无编辑或 v0/v1 编辑列表。各段时长为正，速率 1×。媒体段起点非负，可以重复同一区间，也可以早于前一段。空编辑（`media_time = -1`）可在开头、中间或末尾，也可连续出现。列表须至少选中一个媒体采样位置。媒体起点使用轨道时基，段时长使用电影时基。 |
+| 本地分片 MP4 | 每个样本一个完整 AU。初始化段含 `moov/mvex`，后接连续的 `moof/mdat`。可将初始化段与按顺序排列的本地 DASH 媒体段拼成一个文件，每段允许在 `sidx` 和 `moof` 前带 `styp`。支持多轨、交错 `trun`、片前或全局 `sidx`、可选 `mfra`。编辑可省略、沿用普通 MP4 的多段编辑条件或采用零起点、零时长、1× 占位项。含空编辑时，列表末项还可以是零时长媒体段，表示从该媒体起点播放到轨道末尾。 |
 
 工具只读取完整本地文件。DASH 用例覆盖 [ISO BMFF 媒体段](https://www.w3.org/TR/mse-byte-stream-format-isobmff/#media-segments)的分段头、片内索引和数据位置。播放清单解析、联网获取和码率切换由宿主负责。
 
@@ -111,7 +111,7 @@ build/ooa truehd seek --target 7.1.4 --stream 1 --interval 24000 --max-checkpoin
 
 `--interval` 默认 24,000 帧，检查点落在达到间隔后的首个 AU 边界。`--max-checkpoints` 默认 128，包含流首。达到预算时保留流首与其后每隔一个的检查点，实际间隔加倍。设为 1 时每次从头重放。JSON 的 `frames` 为可听总帧数，`indexing_ms` 与 `ranges_ms` 分别记录初始化和批量读取时间，`preroll_frames` 为各次恢复到目标帧的预滚总量，`bytes_read` 仅统计查询阶段提交给缓存的 FBA 字节（含预取）。空编辑在索引中只占一个输出区间。建表后仅读取空编辑时，`bytes_read` 为零。
 
-[容器字节映射](../../src/cli/packet_seek_source.hpp)合并物理连续的包，按文件位置变化记录区间。MKV 逐包核对原文件和解封装字节，Header Stripping 等需要重建数据的轨道可用顺序工具。相邻裁剪段连续解码。计入双耳前瞻后，裁剪区内的快照可跳过至少一个完整 AU 时，读取器直接恢复后段的解码与对象状态。索引占用包括受限的工作线程副本，以及随文件中物理断点和可听区间增长的映射表。索引只在本次打开期间有效。宿主边播放边建索引见 [C++20 读取接口](../HOST_API.md#truehd-随机读取)。
+[容器字节映射](../../src/cli/packet_seek_source.hpp)合并物理连续的包，按文件位置变化记录区间。MKV 的每个 lace 使用索引中的有效载荷偏移。采用 Header Stripping 的轨道在顺序读取时逐包补回头部，仅支持顺序工具。相邻裁剪段连续解码。计入双耳前瞻后，裁剪区内的快照可跳过至少一个完整 AU 时，读取器直接恢复后段的解码与对象状态。索引占用包括受限的工作线程副本，以及随文件中物理断点和可听区间增长的映射表。索引只在本次打开期间有效。宿主边播放边建索引见 [C++20 读取接口](../HOST_API.md#truehd-随机读取)。
 
 双耳快照保留当前未满的输入块、待交付的两路输出和最近 `ceil(L/256)` 个完整输入块，其中 L 是所选滤波器长度。恢复时按时间顺序重建卷积历史。以 48 kHz、固定头位和同一滤波器读取，补偿 255 帧延迟，最后一个区间可取排空块的有效前缀。双耳快照较大，长文件可用 `--max-checkpoints` 限制内存占用，例如从 32 个开始。滤波器历史的恢复在宿主工作线程运行。
 
@@ -160,11 +160,11 @@ build/ooa truehd render --target 5.1 --start-sample 96000 --frames 48000 objects
 
 ### 耳机输出
 
-在上述扬声器构建中配置 [liboar](../../third_party/oar/README.md) 和 [libiamf](../../third_party/iamf/README.md) 的固定前缀后，`ooa truehd render` 可输出 L、R 两列双耳 PCM。先按上述 profile 渲染至 7.1.4，再把各列按扬声器身份送入 liboar 的虚拟扬声器。此路径使用声道床的空间信息，未应用每个对象独立的耳机混音指令。启用 AAC 的 libiamf 要求匹配其构建收据的 FFmpeg 前缀。
+在上述扬声器构建中配置 [liboar](../../third_party/oar/README.md) 和 [libiamf](../../third_party/iamf/README.md) 的固定前缀后，`ooa truehd render` 可输出 L、R 两列双耳 PCM。先按上述 profile 渲染至 7.1.4，再把各列按扬声器身份送入 liboar 的虚拟扬声器。双耳处理使用声道床的空间信息，逐对象耳机混音指令仍待支持。启用原生 IAMF AAC-LC 解码时还需 KISS FFT。
 
 ```sh
 cmake -S . -B build -DOOA_OAR_PREFIX="$OAR" -DOOA_IAMF_PREFIX="$IAMF" \
-  -DOOA_FFMPEG_PREFIX="$FFMPEG"
+  -DOOA_KISSFFT_PREFIX="$KISSFFT"
 cmake --build build --target ooa_cli --config Release
 build/ooa truehd render --target binaural --filters oar-direct objects.thd headphones.f32le
 ```
@@ -363,7 +363,7 @@ FBA 的 `substream_info` 最高位标记 16 声道呈现存在，实际路数为
 
 | 候选 | 接口和取舍 |
 | --- | --- |
-| [FFmpeg n9.0.2](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/mlpdec.c#L408-L419) | 标记 `AV_PROFILE_TRUEHD_ATMOS` 后把解码子流上限设为索引 2。该声道解码器可作外部 PCM 对照。[OOA 的文件配方](../../tools/build_ffmpeg_backend.py)只使用容器解封装，TrueHD 声道与第四呈现由 OOA 原生解码。[许可](https://ffmpeg.org/legal.html)随构建选项核对，该文件为 LGPL-2.1-or-later。 |
+| [FFmpeg n9.0.2](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/mlpdec.c#L408-L419) | 标记 `AV_PROFILE_TRUEHD_ATMOS` 后把解码子流上限设为索引 2。该声道解码器可作外部 PCM 对照。OOA 原生处理容器、TrueHD 声道和第四呈现。[许可](https://ffmpeg.org/legal.html)随构建选项核对，该文件为 LGPL-2.1-or-later。 |
 | [LibTrueHD 75d2090](https://github.com/superuser404notfound/LibTrueHD/blob/75d2090039f09a52ac7bcc81e78fb2dafb1371af/include/truehd_atmos.h#L1-L38) | C API v2 可交付平面 float、元素和更新，采用借用缓冲及自动跳过损坏数据的策略。[MIT 包装层的固定分支](https://github.com/superuser404notfound/LibTrueHD/blob/75d2090039f09a52ac7bcc81e78fb2dafb1371af/Cargo.toml#L1-L31)默认关闭矩阵插值，影响带插值的对象 PCM。可参考接口，和 truehd 共用解码来源。 |
 | [SpatialAudioBridge fb8f48c](https://github.com/kristofferR/SpatialAudioBridge/blob/fb8f48ce4dcabfa288057f47a79f740cc6cac899/Rust/SpatialAudioCore/include/SpatialAudioCore/SpatialAudioCore.h#L17-L31) | C 回调交付目标 PCM，可参考[中途接入和恢复测试](https://github.com/kristofferR/SpatialAudioBridge/blob/fb8f48ce4dcabfa288057f47a79f740cc6cac899/docs/validation.md#L17-L26)。[核心清单](https://github.com/kristofferR/SpatialAudioBridge/blob/fb8f48ce4dcabfa288057f47a79f740cc6cac899/Rust/SpatialAudioCore/Cargo.toml)为 Apache-2.0，另依赖 truehd 分支和 dca。 |
 | [oadec 9592dc1](https://github.com/blast1see/oadec/blob/9592dc198e078647ff8e9ea0c5ed90c45185571d/crates/oadec-truehd/src/lib.rs#L40-L57) | 另一套 Rust 解码器，导出 `Decoder`、`MultiDecoder`、呈现和 ISF 身份。工作区 [0.14.0，GPL-3.0-only](https://github.com/blast1see/oadec/blob/9592dc198e078647ff8e9ea0c5ed90c45185571d/Cargo.toml#L19-L25)，定位为外部差分工具，保留独立的原始信号参考。 |

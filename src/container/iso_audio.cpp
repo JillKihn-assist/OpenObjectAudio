@@ -3,7 +3,10 @@
 #include "coded_audio_track.hpp"
 #include "iso_fragments.hpp"
 #include "sample_time.hpp"
+#include "utf8.hpp"
 #include "../byte_order.hpp"
+
+#include <ooa/eac3_access_unit.hpp>
 
 #include <array>
 #include <bit>
@@ -31,7 +34,27 @@ Codec codec(std::uint32_t type) {
     }
 }
 
+// Report other streams in the directory without giving them a decoder
+// or letting their sample tables participate in audio selection.
+std::string_view entry_name(std::uint32_t type) {
+    switch (type) {
+    case code("avc1"): case code("avc3"): return "h264";
+    case code("hvc1"): case code("hev1"): return "hevc";
+    case code("av01"): return "av1";
+    case code("vp08"): return "vp8";
+    case code("vp09"): return "vp9";
+    case code("mp4v"): return "mpeg4";
+    case code("tx3g"): return "mov_text";
+    case code("wvtt"): return "webvtt";
+    case code("Opus"): return "opus";
+    case code("fLaC"): return "flac";
+    case code("alac"): return "alac";
+    default: return {};
+    }
+}
+
 void unprotected(const std::vector<Box>& boxes) {
+    const Box* auxiliary{};
     for (const auto& box : boxes) {
         switch (box.type) {
         case code("sgpd"):
@@ -39,17 +62,17 @@ void unprotected(const std::vector<Box>& boxes) {
             auto c = box.cursor();
             full_box(c);
             if (c.u32() != code("seig")) continue;
-            break;
+            [[fallthrough]];
         }
         case code("sinf"):
-        case code("senc"):
+        case code("senc"): fail(Issue::encrypted, box.offset, "protected MP4 audio data");
         case code("saiz"):
         case code("saio"):
-        case code("uuid"): break;
+        case code("uuid"): auxiliary = &box; break;
         default: continue;
         }
-        fail(Issue::unsupported, box.offset, "protected or auxiliary MP4 audio data");
     }
+    if (auxiliary) fail(Issue::unsupported, auxiliary->offset, "auxiliary MP4 audio data");
 }
 
 std::string_view text(const Box& box, std::size_t skip) {
@@ -57,6 +80,42 @@ std::string_view text(const Box& box, std::size_t skip) {
     c.skip(skip);
     const auto bytes = c.take(c.remaining());
     return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+std::string_view utf8_text(const Box& box, std::size_t skip) {
+    auto value = text(box, skip);
+    while (value.ends_with('\0')) value.remove_suffix(1);
+    return valid_utf8(value) ? value : std::string_view{};
+}
+
+std::string language_code(unsigned language) {
+    // Apple QuickTime File Format, Language code values. Macintosh
+    // identifiers occupy two ranges below the packed ISO 639-2/T codes.
+    static constexpr const char* mac[] = {
+        "eng", "fra", "deu", "ita", "nld", "swe", "spa", "dan", "por", "nor",
+        "heb", "jpn", "ara", "fin", "ell", "isl", "mlt", "tur", "hrv", "zho",
+        "urd", "hin", "tha", "kor", "lit", "pol", "hun", "est", "lav", "smi",
+        "fao", "fas", "rus", "zho", "nld", "gle", "sqi", "ron", "ces", "slk",
+        "slv", "yid", "srp", "mkd", "bul", "ukr", "bel", "uzb", "kaz", "aze",
+        "aze", "hye", "kat", "ron", "kir", "tgk", "tuk", "mon", "mon", "pus",
+        "kur", "kas", "snd", "bod", "nep", "san", "mar", "ben", "asm", "guj",
+        "pan", "ori", "mal", "kan", "tam", "tel", "sin", "mya", "khm", "lao",
+        "vie", "ind", "tgl", "msa", "msa", "amh", "",    "orm", "som", "swa",
+        "kin", "run", "nya", "mlg", "epo"
+    };
+    static constexpr const char* extended[] = {
+        "cym", "eus", "cat", "lat", "que", "grn", "aym", "tat", "uig", "dzo", "jav"
+    };
+    if (language < std::size(mac)) return mac[language];
+    if (language >= 128 && language - 128 < std::size(extended)) return extended[language - 128];
+    if (language < 0x400 || language >= 0x7fff) return {};
+    std::string out;
+    for (const auto shift : {10, 5, 0}) {
+        const auto letter = (language >> shift) & 31;
+        if (!letter || letter > 26) return {};
+        out += static_cast<char>('a' - 1 + letter);
+    }
+    return out;
 }
 
 // A movie-level iTunes tag supplies priming information only. Edit-list
@@ -109,9 +168,11 @@ std::vector<Box> sound_entry(const Box& entry, const std::vector<Box>& info, con
     const auto version = c.uint(2);
     c.skip(6);
     out.channels = static_cast<unsigned>(c.uint(2));
-    c.skip(6);
+    out.bit_depth = static_cast<unsigned>(c.uint(2));
+    c.skip(4);
     const auto rate = c.u32();
     out.sample_rate = out.codec == Codec::truehd ? rate : rate >> 16;
+    unsigned flags{};
     if (version == 1) {
         c.skip(16);
     } else if (version == 2) {
@@ -121,10 +182,14 @@ std::vector<Box> sound_entry(const Box& entry, const std::vector<Box>& info, con
             invalid(entry.offset, "invalid QuickTime audio sample rate");
         out.sample_rate = static_cast<unsigned>(frequency);
         out.channels = c.u32();
-        c.skip(20);
+        c.skip(4);
+        out.bit_depth = c.u32();
+        flags = c.u32();
+        c.skip(8);
     } else if (version != 0) {
         fail(Issue::unsupported, entry.offset, "unsupported audio sample entry version");
     }
+    if (out.encrypted) fail(Issue::encrypted, entry.offset, "encrypted MP4 audio track");
     auto boxes = rest(c);
     if (const auto* wave = unique_box(boxes, code("wave"))) {
         const auto nested = children(wave->body, wave->body_offset);
@@ -133,6 +198,36 @@ std::vector<Box> sound_entry(const Box& entry, const std::vector<Box>& info, con
         boxes.insert(boxes.end(), nested.begin(), nested.end());
     }
     unprotected(boxes);
+    switch (entry.type) {
+    case code("sowt"):
+    case code("twos"):
+    case code("raw "):
+        out.codec_name = pcm_codec_name(out.bit_depth, false, entry.type != code("sowt"));
+        break;
+    case code("lpcm"):
+        if (version == 2) out.codec_name = pcm_codec_name(out.bit_depth, flags & 1, flags & 2);
+        break;
+    case code("ipcm"):
+    case code("fpcm"):
+        if (const auto* config = unique_box(boxes, code("pcmC"))) {
+            auto pcm = config->cursor();
+            version_zero(pcm);
+            const auto little_endian = pcm.uint(1) & 1;
+            out.bit_depth = static_cast<unsigned>(pcm.uint(1));
+            out.codec_name = pcm_codec_name(out.bit_depth, entry.type == code("fpcm"), !little_endian);
+        }
+        break;
+    case code("in24"):
+    case code("in32"):
+    case code("fl32"):
+    case code("fl64"): {
+        const auto* endian = unique_box(boxes, code("enda"));
+        out.bit_depth = entry.type == code("in24") ? 24 : entry.type == code("fl64") ? 64 : 32;
+        out.codec_name = pcm_codec_name(out.bit_depth, entry.type == code("fl32") || entry.type == code("fl64"),
+                                        !endian || !endian->cursor().uint(2));
+        break;
+    }
+    }
     return boxes;
 }
 
@@ -162,9 +257,19 @@ Description core_descriptor(const Box& esds, container::AudioTrack& out) {
     if (body.remaining() || stream.uint(1) & 0xe0)
         fail(Issue::unsupported, esds.offset, "unsupported MPEG-4 stream dependencies");
     auto config = descriptor(stream, 4);
-    if (config.uint(1) != 0xa9 || config.uint(1) != 0x15)
-        fail(Issue::unsupported, esds.offset, "unsupported MPEG-4 audio object type");
+    const auto type = config.uint(1);
+    if (config.uint(1) != 0x15) fail(Issue::unsupported, esds.offset, "expected MPEG-4 audio stream");
     config.skip(11); // bufferSizeDB, maxBitrate and avgBitrate
+    if (type != 0xa9) {
+        if (type >= 0x66 && type <= 0x68) out.codec_name = "aac";
+        // MPEG-4 Audio specifies the actual object type in DecoderSpecificInfo.
+        if (type == 0x40 && config.remaining()) {
+            const auto object = descriptor(config, 5).uint(1) >> 3;
+            if ((object >= 1 && object <= 5) || object == 17 || object == 23 || object == 29)
+                out.codec_name = "aac";
+        }
+        fail(Issue::unsupported, esds.offset, "unsupported MPEG-4 audio object type");
+    }
     auto sync = descriptor(stream, 6);
     if (sync.uint(1) != 2 || sync.remaining() || stream.remaining() || config.remaining())
         fail(Issue::unsupported, esds.offset, "unsupported DTS Core descriptor extensions");
@@ -199,8 +304,7 @@ Description describe(const Box& entry, const std::vector<Box>& boxes, container:
         if (data.size() < 20) invalid(where, "truncated ddts");
         out.sample_rate = read_be<std::uint32_t>(data.data());
         if (!out.sample_rate || out.sample_rate > INT32_MAX) invalid(where, "invalid ddts sample rate");
-        const auto nominal = 512u << (data[13] >> 6);
-        result = {out.sample_rate, data[19] & 0x40 ? nominal * 3 / 2 : nominal, 4};
+        result = {out.sample_rate, dts_frame_samples(data), 4};
     } else {
         const bool ac3 = out.codec == Codec::ac3;
         if (ac3 ? data.size() != 3 : data.size() < 5) invalid(where, "invalid AC-3 family configuration");
@@ -218,6 +322,14 @@ Description describe(const Box& entry, const std::vector<Box>& boxes, container:
                 if (description & 0x1e) c.skip(1); // dependent channel location
             }
         }
+        // TS 102 366 Annex F. The sample entry may carry a placeholder
+        // channelcount. Report the first independent stream's acmod/lfeon.
+        out.declared_channels = out.channels;
+        const auto layout = ac3 ? data[1] >> 2 : data[3];
+        Eac3SyncframeHeader primary{};
+        primary.audio_coding_mode = (layout >> 1) & 7;
+        primary.lfe_on = layout & 1;
+        out.channels = primary.channel_count();
         result = {out.sample_rate, 1536, 6};
     }
     out.decoder_config.assign(data.begin(), data.end());
@@ -241,7 +353,7 @@ struct IsoFormat : CodedAudio {
         std::vector<Packet> samples;
         std::vector<Edit> edits;
         std::int64_t phase{};
-        bool fragmented{}, truehd{}, shortened{};
+        bool fragmented{}, may_pack_aus{}, shortened{};
     };
     struct File : Result {
         std::uint32_t movie_timescale{}, track_count{};
@@ -263,30 +375,34 @@ struct IsoFormat : CodedAudio {
         }
     }
 
-    static void track_metadata(Summary& out, const std::vector<Box>& trak, Cursor& mdhd) {
-        const auto language = mdhd.uint(2);
-        for (const auto shift : {10, 5, 0}) {
-            const auto letter = (language >> shift) & 31;
-            if (!letter || letter > 26) {
-                out.language.clear();
-                break;
-            }
-            out.language += static_cast<char>('a' - 1 + letter);
+    static void track_metadata(Summary& out, const std::vector<Box>& trak, const std::vector<Box>& media, Cursor& mdhd) {
+        out.language = language_code(static_cast<unsigned>(mdhd.uint(2)));
+        if (const auto* elng = find(media, code("elng")); elng && elng->body.size() >= 4 && !elng->cursor().u32()) {
+            const auto tag = utf8_text(*elng, 4);
+            if (!tag.empty()) out.language = tag;
         }
-        if (const auto* udta = find(trak, code("udta"))) {
-            const auto fields = children(udta->body, udta->body_offset);
-            if (const auto* name = find(fields, code("name"))) out.name = text(*name, 0);
+        try {
+            if (const auto* udta = find(trak, code("udta"))) {
+                const auto fields = children(udta->body, udta->body_offset);
+                if (const auto* name = find(fields, code("name"))) out.name = utf8_text(*name, 0);
+            }
+        } catch (const Failure&) {
+            // Optional user data is independent of the media and its index.
         }
     }
 
     static bool selected(const File& file) { return !file.tracks.empty(); }
     static bool select(File&, Summary& out, const std::vector<Box>& entries) {
-        if (out.handler != "soun") return false;
         if (!entries.empty()) {
-            out.sample_entry = fourcc(entries.front().type);
-            out.codec = codec(entries.front().type);
+            const auto type = entries.front().type;
+            out.sample_entry = fourcc(type);
+            if (!valid_utf8(out.sample_entry)) out.sample_entry.clear();
+            out.codec_name = entry_name(type);
+            out.encrypted = type == code("enca") || type == code("encv");
+            if (out.handler == "soun") out.codec = codec(type);
         }
-        return true;
+        if (out.handler != "soun") static_cast<Result&>(out) = {};
+        return out.handler == "soun";
     }
 
     void configure(Track& track, Summary& out, const std::vector<Box>& info, const std::vector<Box>& entries) const {
@@ -295,11 +411,9 @@ struct IsoFormat : CodedAudio {
         if (!out.track_id || !unique_box(info, code("smhd"))) invalid(entry.offset, "invalid MP4 sound track");
         if (entries.size() != 1) fail(Issue::unsupported, entry.offset, "multiple MP4 audio sample descriptions");
         if (track.timescale > INT32_MAX) fail(Issue::unsupported, entry.offset, "MP4 media timescale out of range");
-        out.timescale = track.timescale;
-        if (entry.type == code("enca")) fail(Issue::unsupported, entry.offset, "encrypted MP4 audio track");
         const auto boxes = sound_entry(entry, info, out);
         track.entries.front() = describe(entry, boxes, out);
-        track.truehd = out.codec == Codec::truehd;
+        track.may_pack_aus = out.codec == Codec::truehd || out.codec == Codec::dts;
         out.initial_padding = static_cast<std::uint64_t>(time::rescale(priming, out.sample_rate, out.timescale,
                                                                        time::Round::nearest));
         out.status = Status::ok;
@@ -317,9 +431,9 @@ struct IsoFormat : CodedAudio {
             if (sample.offset < previous.offset + previous.size)
                 invalid(sample.offset, "overlapping or out-of-order MP4 audio samples");
         }
-        // Plain mlpa samples may pack several AUs. The TrueHD reader
-        // checks their timestamps after counting the original coded frames.
-        if (config.frames && (!track.truehd || track.fragmented)) {
+        // Plain mlpa and legacy DTS packets may hold several complete
+        // AUs. The timed reader checks their endpoints against coded frames.
+        if (config.frames && (track.fragmented || !track.may_pack_aus)) {
             const std::int64_t rate = config.rate;
             const auto exact = std::int64_t(config.frames) * track.timescale;
             const auto step = std::int64_t(sample.duration) * rate - exact;
@@ -402,8 +516,15 @@ AudioFile read_iso_audio(std::uint64_t size, const ReadAt& read) {
     static_cast<Result&>(out) = std::move(index);
     out.movie_timescale = index.movie_timescale;
     out.track_count = index.track_count;
-    for (auto& track : index.all_tracks)
-        if (track.handler == "soun") out.tracks.push_back(std::move(track));
+    for (auto& track : index.all_tracks) {
+        if (track.handler == "soun") {
+            out.tracks.push_back(std::move(track));
+        } else {
+            track.media_type = track.handler == "vide" ? "video" :
+                track.handler == "text" || track.handler == "sbtl" || track.handler == "subt" ? "subtitle" : "data";
+            out.other_tracks.push_back(std::move(track));
+        }
+    }
     return out;
 }
 } // namespace ooa::container

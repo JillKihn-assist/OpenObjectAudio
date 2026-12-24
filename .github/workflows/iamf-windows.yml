@@ -1,8 +1,7 @@
 name: IAMF/OAR (Windows)
 
 # liboar, libiamf and the OOA IAMF adapter, OAR renderer and IAMF C++ SDK on
-# MSVC. The full SDK's FFmpeg and Boost scripts need a Unix toolchain and stay
-# on the Linux workflow.
+# MSVC. The separate full-windows workflow also builds the CLI and reference tests.
 'on':
   push:
     branches: [main]

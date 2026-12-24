@@ -24,7 +24,6 @@ import time
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 
-import build_ffmpeg_backend
 from build_libear import cmake_cache
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,7 +65,7 @@ endforeach()
 file(WRITE "${CMAKE_BINARY_DIR}/ooa-toolchain.txt" "${selected}")
 """
 CMAKE_PROGRAMS = ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER", "CMAKE_LINKER", "CMAKE_AR")
-PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
+PREFIX_VARIABLES = ("OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_DIR",
                     "OOA_EAC3_AHT_TABLES_DIR", "OOA_DTS_CORE_TABLES_DIR", "OOA_DTS_ACE_TABLES_DIR", "OOA_ETSI_ISF_TABLES_DIR",
                     "OOA_AC4_ASF_TABLES_DIR", "OOA_AC4_AJOC_TABLES_DIR",
                     "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX", "OOA_ZLIB_PREFIX",
@@ -88,7 +87,7 @@ MATERIAL_FILES = {"dts-vq": "core-vq.bin"}
 # headers the ADM recipe uses. The read configuration also adds E-AC-3/JOC and DTS.
 CONFIG_COMPONENTS = {
     "core": (),
-    "read": ("kissfft", "ffmpeg-file-io", "cli-boost", "adm", "bw64", "zlib", "etsi-joc-tables"),
+    "read": ("kissfft", "cli-boost", "adm", "bw64", "zlib", "etsi-joc-tables"),
     "adm-read": ("adm", "bw64", "zlib"),
     "full": None,
 }
@@ -169,11 +168,7 @@ def load_json(relative: str) -> dict:
 
 
 def ffmpeg_pin() -> dict:
-    sys.path.insert(0, str(ROOT / "tools"))
-    try:
-        import build_ffmpeg_backend as script
-    finally:
-        sys.path.pop(0)
+    import build_ffmpeg_backend as script
     return {"project": "FFmpeg", "version": script.RELEASE.removeprefix("ffmpeg-"),
             "archive_url": f"https://ffmpeg.org/releases/{script.RELEASE}.tar.xz",
             "archive_sha256": script.ARCHIVE_SHA256, "license": "LGPL-2.1-or-later (selected configuration)"}
@@ -188,7 +183,6 @@ def material_pins() -> dict[str, dict]:
     oar, iamf = load_json("third_party/oar/pinned.json"), load_json("third_party/iamf/pinned.json")
     etsi_terms = "ETSI copyright; see third_party/etsi/README.md"
     pins = {
-        "ffmpeg": ffmpeg_pin(),
         "kissfft": load_json("third_party/kissfft/pinned.json"),
         "libear": libear,
         "eigen": dependencies["eigen"],
@@ -256,16 +250,6 @@ def components() -> list[Component]:
     return [
         Component("kissfft", ["kissfft"], ["tools/build_kissfft.py", "third_party/kissfft/pinned.json"],
                   [[py, "tools/build_kissfft.py", "{kissfft}", "{prefix}"]], cmake="OOA_KISSFFT_PREFIX"),
-        Component("ffmpeg-file-io", ["ffmpeg"],
-                  ["tools/build_ffmpeg_backend.py"],
-                  [[py, "tools/build_ffmpeg_backend.py", "--with-file-io", "--archive", "{ffmpeg}",
-                    "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_FFMPEG_PREFIX"),
-        # The reference codecs of the IAMF tests from the same release: FFmpeg's own Opus
-        # decoder and AAC encoder and decoder; nothing links them into the installed SDK.
-        Component("opus-reference", ["ffmpeg"],
-                  ["tools/build_ffmpeg_backend.py"],
-                  [[py, "tools/build_ffmpeg_backend.py", "--opus-reference", "--archive", "{ffmpeg}",
-                    "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_OPUS_REFERENCE_PREFIX"),
         Component("cli-boost", ["boost"], ["tools/build_cli_boost.py", "third_party/libear/pinned.json"],
                   [[py, "tools/build_cli_boost.py", "--archive", "{boost}", "--output", "{prefix}",
                     "--jobs", "{jobs}", "{boost_sanitizers}"]], cmake="OOA_CLI_BOOST_PREFIX"),
@@ -486,6 +470,7 @@ def cmake_selection() -> dict | None:
 
 def msys_selection() -> dict | None:
     """FFmpeg's Windows tools, including the MSYS2 runtime and the COFF postprocessor."""
+    import build_ffmpeg_backend
     tools = build_ffmpeg_backend.msys_tools(os.environ.get("PATH", ""))
     if not tools:
         return None
@@ -500,9 +485,8 @@ def msys_selection() -> dict | None:
 
 def toolchain() -> dict:
     """Compilers and build tools any step may invoke, by resolved path and version: the ones
-    PATH selects, as the steps find them, what CMake selects (cmake_selection()) and, on
-    Windows, the MSYS2 tools FFmpeg's recipe selects (msys_selection()). sh runs configure
-    scripts. MSVC's tools carry their banner and the digest of the executable."""
+    PATH selects, as the steps find them, and what CMake selects (cmake_selection()).
+    MSVC's tools carry their banner and the digest of the executable."""
     names = {"cc", "c++", "gcc", "g++", "clang", "clang++", "cmake", "make", "ninja", "patch", "git", "sh"}
     for variable in ("CC", "CXX"):
         if os.environ.get(variable):
@@ -520,8 +504,6 @@ def toolchain() -> dict:
     machine = {"tools": tools, "cmake": cmake_selection(), "python": sys.version,
                "platform": {"system": platform.system(), "machine": platform.machine(),
                             "libc": list(platform.libc_ver()), "mac": platform.mac_ver()[0]}}
-    if MSYS_TOOLS:
-        machine["msys"] = msys_selection()
     if platform.system() == "Darwin":
         machine["apple"] = {"developer_dir": tool_output(["xcode-select", "-p"]),
                             "sdk_path": tool_output(["xcrun", "--show-sdk-path"]),
@@ -556,6 +538,9 @@ class Cache:
 
     def identity(self, component: Component, variant: str, materials: dict[str, dict], env: dict,
                  dependencies: dict[str, dict] | None = None) -> dict:
+        machine = self.machine
+        if MSYS_TOOLS and component.name == "opus-reference":
+            machine = {**machine, "msys": msys_selection()}
         return {
             "schema": SCHEMA,
             "component": component.name,
@@ -565,7 +550,7 @@ class Cache:
             "steps": component.steps,
             "environment": selected_environment(env) if component.variant_sensitive else None,
             "dependencies": {name: (dependencies or {})[name]["key"] for name in component.depends},
-            "toolchain": self.machine,
+            "toolchain": machine,
         }
 
     @staticmethod
@@ -743,8 +728,15 @@ def run(command: list[str], log, **kwargs) -> None:
 
 
 def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=False, with_ac4_ajoc=False,
-            with_eac3_aht=False):
+            with_eac3_aht=False, with_codec_reference=False):
     pins, parts = material_pins(), components()
+    if with_codec_reference:
+        # Independent AAC and Opus comparisons for IAMF tests only.
+        pins["ffmpeg"] = material_row("ffmpeg", ffmpeg_pin())
+        parts.append(Component("opus-reference", ["ffmpeg"], ["tools/build_ffmpeg_backend.py"],
+                               [["{python}", "tools/build_ffmpeg_backend.py", "--opus-reference",
+                                 "--archive", "{ffmpeg}", "--output", "{prefix}", "--jobs", "{jobs}"]],
+                               cmake="OOA_OPUS_REFERENCE_PREFIX"))
 
     def etsi_material(name, pin, digest="archive_sha256"):
         pins[name] = material_row(name, {
@@ -845,12 +837,10 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
 def selected_recipes(args):
     """Use the same component selection for materials, prepare and build."""
     pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf,
-                          args.with_ac4_ajoc, args.with_eac3_aht)
+                          args.with_ac4_ajoc, args.with_eac3_aht, args.with_codec_reference)
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
                                          args.with_ac4_asf, args.with_ac4_ajoc, args.native_eac3,
                                          args.with_eac3_aht, args.with_mpegh_fd, args.with_iamf)
-    if args.command == "prepare":
-        selected = [component for component in selected if component.name != "opus-reference"]
     needed = {material for component in selected for material in component.materials}
     return {name: pin for name, pin in pins.items() if name in needed}, passed, selected
 
@@ -864,6 +854,8 @@ def dependency_options(args, cache_root, report, log, machine):
     missing = [pins[material] for material in needed if material not in archives]
     report["materials"] = {material: {"path": str(archives[material]), "sha256": pins[material]["sha256"]}
                            for material in needed if material in archives}
+    if args.with_codec_reference and "ffmpeg" in archives:
+        report["materials"]["ffmpeg"]["test_only"] = True
     report["missing_materials"] = missing
     mismatched = mismatched_materials([d.resolve() for d in args.materials], pins,
                                       [pin["name"] for pin in missing])
@@ -901,7 +893,7 @@ def dependency_options(args, cache_root, report, log, machine):
             print(f"missing material {pin['name']}: {source} sha256 {pin['sha256']}", file=sys.stderr)
         return (4 if mismatched else 3), []
 
-    io_enabled = "OOA_FFMPEG_PREFIX" in prefixes and not args.without_io
+    io_enabled = args.config in ("read", "full") and not args.without_io
     joc_signal = args.native_eac3 or "joc" in CONFIG_FEATURES[args.config]
     options = ["-DOOA_BUILD_STREAMS=ON",
                f"-DOOA_EAC3_NATIVE={'ON' if args.native_eac3 else 'OFF'}",
@@ -1204,7 +1196,7 @@ def main(argv: list[str] | None = None) -> int:
     prep.add_argument("--cache", type=Path, required=True)
     prep.add_argument("--output", type=Path, required=True, help="generated initial CMake cache")
     prep.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
-    prep.set_defaults(variant="release", without_io=False)
+    prep.set_defaults(variant="release", with_codec_reference=False)
     sdk = commands.add_parser("build", help="build dependencies, then build, test, install and consume the SDK")
     sdk.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="full",
                      help="core: native TrueHD decoding and DTS-UHD XLL objects; "
@@ -1235,8 +1227,12 @@ def main(argv: list[str] | None = None) -> int:
                              help="include --with-ac4-asf and reconstruct A-JOC objects from static or adaptive "
                                   "downmixes using the local ETSI TS 103 190-2 ZIP shared with ISF, "
                                   "TS 103 190-1 V1.4.1 PDF and pdftotext")
-    sdk.add_argument("--without-io", action="store_true",
-                     help="omit libooa_io from the read and full SDKs while retaining the file CLI")
+    for command in (listing, sdk):
+        command.add_argument("--with-codec-reference", action="store_true",
+                             help="build the independent FFmpeg AAC and Opus references for IAMF tests (full only)")
+    for command in (sdk, prep):
+        command.add_argument("--without-io", action="store_true",
+                             help="omit libooa_io from the read and full SDKs while retaining the file CLI")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
                      help="directory of local materials (repeatable), optional only for core with no --with-* options")
@@ -1256,6 +1252,8 @@ def main(argv: list[str] | None = None) -> int:
     sdk_package.add_commands(commands)
     args = parser.parse_args(argv)
     if args.command in ("build", "materials", "prepare"):
+        if args.with_codec_reference and args.config != "full":
+            parser.error("--with-codec-reference requires --config full")
         if args.config in ("read", "full"):
             args.with_eac3_aht = True
             args.with_dts_vq = True
