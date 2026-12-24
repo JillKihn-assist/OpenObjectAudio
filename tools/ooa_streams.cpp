@@ -354,11 +354,38 @@ void print_hd_objects(const DtsXllFrame& xll, Bytes exss) {
     std::cout << "]}";
 }
 
-void print_lbr(Bytes data, std::size_t header, const DtsHdFrame& hd) {
+// TS 102 114 Table 9-38. Report the coded coefficients as decibels in
+// coded order. The decoder does not apply them (docs/formats/dts.md).
+void print_lbr_downmix(Bytes ecs, const dts::lbr::Initialization& init) {
+    std::cout << R"(,"ecs_downmix":)";
+    try {
+        const auto mix = dts::lbr::read_downmix_coefficients(ecs, init);
+        const auto list = [](std::span<const unsigned> values) {
+            std::cout << '[';
+            for (std::size_t i = 0; i < values.size(); ++i)
+                std::cout << (i ? "," : "") << dts::lbr::downmix_gain_db(values[i]);
+            std::cout << ']';
+        };
+        std::cout << R"({"contributor_a":)" << mix.contributor_a << R"(,"contributor_b":)";
+        if (mix.has_contributor_b) std::cout << mix.contributor_b;
+        else std::cout << "null";
+        std::cout << R"(,"contribution_db":)";
+        list(mix.contribution);
+        std::cout << R"(,"scaling":")" << (mix.per_channel ? "per_channel" : "shared") << R"(","scaling_db":)";
+        list(mix.scaling);
+        if (init.flags & 2) std::cout << R"(,"lfe_scaling_db":)" << dts::lbr::downmix_gain_db(mix.scaling.back());
+        std::cout << '}';
+    } catch (std::string_view reason) {
+        std::cout << R"({"error":")" << reason << R"("})";
+    }
+}
+
+void print_lbr(Bytes data, std::size_t header, const DtsHdFrame& hd, dts::lbr::Initialization& last) {
     const auto kind = header == 16 ? "init" : header ? "sync" : "continuation";
     std::cout << R"(,"lbr":{"header":")" << kind << '"';
     if (header == 16) {
         const auto init = dts::lbr::read_initialization(data.first<16>());
+        last = init;
         constexpr const char* ratios[]{"reserved", "2/3", "1/2", "1/3", "1/4", "1", "1/8", "reserved"};
         std::cout << R"(,"major":)" << (init.version >> 8) << R"(,"minor":)" << (init.version & 255)
                   << R"(,"speaker_mask":)" << init.groups
@@ -384,13 +411,20 @@ void print_lbr(Bytes data, std::size_t header, const DtsHdFrame& hd) {
     try {
         const auto chunks = dts::lbr::frame_chunks(data.subspan(header));
         std::cout << R"(,"ecs_bytes":)" << chunks[11].size();
+        // The replacement branch belongs to the stereo flag alone. With
+        // both flags Table 9-38 does not say which branch is coded.
+        if ((last.flags & 0x60) == 0x40 && !chunks[11].empty()) print_lbr_downmix(chunks[11], last);
     } catch (std::string_view reason) {
         std::cout << R"(,"chunk_error":")" << reason << '"';
     }
     std::cout << '}';
 }
 
-void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
+// inspect_exss_chain flattens each logical asset ID to 8 * ExSS + local ID.
+// The physical descriptor order can change between access units.
+using LbrInitializations = std::array<dts::lbr::Initialization, 4 * 8>;
+
+void print_dts(const DtsAccessUnitResult& au, Bytes packet, LbrInitializations& initializations) {
     if (au.has_core()) {
         constexpr const char* packings[]{"be16", "le16", "be14", "le14"};
         const auto& core = au.core;
@@ -463,7 +497,7 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet) {
             }
             if (component.kind == DtsHdComponentKind::lbr) {
                 print_lbr(packet.subspan(au.exss_offset + component.byte_offset, component.byte_count),
-                          component.header_bytes, hd);
+                          component.header_bytes, hd, initializations[asset.index]);
             }
             if (component.kind != DtsHdComponentKind::xll) continue;
             std::cout << R"(,"xll_stream_id":)" << asset.xll_stream_id
@@ -1129,6 +1163,7 @@ void inspect(Input& input, std::string_view format) {
     ac4::FrameClock clock;
     Ac4Assembler assembler;
     dts::ExssStatics statics;
+    LbrInitializations initializations{};
     while (input.next()) {
         std::size_t bytes{};
         if (format == "dts") {
@@ -1141,7 +1176,7 @@ void inspect(Input& input, std::string_view format) {
                         fail(input.offset + au.exss_offset + asset.byte_offset, error);
             }
             std::cout << R"({"offset":)" << input.offset;
-            print_dts(au, input.view().first(bytes));
+            print_dts(au, input.view().first(bytes), initializations);
         } else if (format == "dts-uhd") {
             const auto frame = input.parse([&](Bytes b, bool end) { return uhd.probe_frame(b, end); }).frame;
             bytes = frame.frame_bytes;

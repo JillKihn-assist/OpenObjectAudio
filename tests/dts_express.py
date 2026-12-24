@@ -21,7 +21,9 @@ def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True
     clock = 0 if sample_code <= 2 else 1 if sample_code <= 6 else 2
     if flags & 0x1c in (4, 12):
         clock = 0  # 4096 ticks at 32 kHz = 6144 output samples at 48 kHz.
-    channels = sum((1, 2, 2, 1)[bit] for bit in range(4) if groups & (1 << bit))
+    # Table 7-10 speaker groups. A mask occupies whole four-bit fields.
+    width = 4 * ((groups.bit_length() + 3) // 4)
+    channels = sum(2 if 0xae66 & (1 << bit) else 1 for bit in range(width) if groups & (1 << bit))
     fields = [(32, 0x64582025), (11, 0), (8, 35), (16, 4095), (1, int(static))]
     if static:
         fields += [(2, clock), (3, 7), (7, 0), (1, 1), (8, 1), (1, 0)]
@@ -30,7 +32,9 @@ def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True
         fields += [(3, 0), (5, depth - 1), (4, sample_code), (8, channels - 1), (1, 1)]
         if channels > 2:
             fields += [(1, 0)]
-        fields += [(1, 1), (2, 0), (4, groups), (3, 0)]
+        if channels > 6:
+            fields += [(1, int(bool(flags & 0x40)))]
+        fields += [(1, 1), (2, width // 4 - 1), (width, groups), (3, 0)]
     fields += [(2, 0), (2, 2), (14, 4059), (1, int(sync))]
     bits = ''.join(f'{value:0{width}b}' for width, value in fields)
     header = int(bits.ljust(34 * 8, '0'), 2).to_bytes(34, 'big')
@@ -268,6 +272,7 @@ def embedded(tool):
     assert info['speakers'] == ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs']
     check_planes(list(struct.iter_unpack('<6f', raw[-4096 * 24:])), (96, 128, 224, 4, 160, 192))
     for unit in (wrap(ecs + content()), wrap(content(), flags=0x34), wrap(content(), flags=0x54),
+                 wrap(chunk(11, '0' * 38) + content(), flags=0x54),
                  wrap(ecs + subwoofer(), flags=0x28)):
         run(tool, unit, reject=True)
 

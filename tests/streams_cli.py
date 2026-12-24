@@ -11,7 +11,10 @@ import unittest
 
 from truehd_render_clock import stream
 from dts_cli import static_metadata
-from dts_express import wrap, content, subwoofer, tonal
+from dts_express import wrap, content, embedded_unit, subwoofer, tonal
+from dts_express_presentations import multiplex
+from dts_exss_chain import substream
+from dts_exss_mix import lbr
 from dts_hd_mp4_cli import hd as core_track
 from fixtures.dts_embedded import embedded, packet, split, split_core
 from fixtures.dts_lbr_residual import chunk
@@ -567,6 +570,66 @@ class StreamFiles(unittest.TestCase):
         self.assertTrue(stereo['stereo_downmix'] and stereo['multichannel_downmix'])
         self.assertEqual(bad['chunk_error'], 'invalid_dts_lbr_checksum')
         self.assertNotIn('ecs_bytes', bad)
+        # Table 9-38 coefficient branch: 5.1 leaves one scale, which the
+        # printed syntax takes as the LFE scale. Values are only reported.
+        self.assertEqual(mixing['ecs_downmix'], {
+            'contributor_a': 0, 'contributor_b': 0, 'contribution_db': [-200] * 4,
+            'scaling': 'shared', 'scaling_db': [-200], 'lfe_scaling_db': -200})
+        self.assertNotIn('ecs_downmix', stereo)
+
+        # Coefficients change per frame. Continuations keep the flags of
+        # the last initialization header. B=6 is the first absent index.
+        def coded(a, b, contributions, scales):
+            bits = f'{a:04b}{b:04b}' + ''.join(f'{c:06b}' for c in contributions)
+            bits += str(int(len(scales) > 1)) + ''.join(f'{v:05b}' for v in scales)
+            bits += '0' * (-len(bits) % 8)
+            size = len(bits) // 8
+            return bytes((11, size)) + int(bits, 2).to_bytes(size, 'big')
+
+        first = wrap(coded(3, 5, (1, 7, 13, 41), (8,)) + content(), flags=0x54)
+        second = wrap(coded(4, 6, (42, 61, 0, 2), (31,)) + content(), flags=0x54, init=0, static=False)
+        wrong = wrap(coded(0, 0, (62, 0, 0, 0), (0,)) + content(), flags=0x54, init=0, static=False)
+        rows = [row['assets'][0]['lbr']['ecs_downmix'] for row in self.invoke('dts', first + second + wrong)]
+        self.assertEqual(rows[0], {'contributor_a': 3, 'contributor_b': 5, 'contribution_db': [0, -3, -6, -20],
+                                   'scaling': 'shared', 'scaling_db': [-3.5], 'lfe_scaling_db': -3.5})
+        self.assertEqual((rows[1]['contributor_b'], rows[1]['contribution_db'], rows[1]['scaling_db']),
+                         (None, [-21, -40, -200, -0.5], [-15]))
+        self.assertEqual(rows[2], {'error': 'invalid_dts_lbr_downmix_contribution'})
+
+        # A 7.1 asset carries three distinct scaling codes in the Table 9-38 reading.
+        payload = coded(3, 5, (32, 55, 41, 61), (31, 0, 2)) + subwoofer() + tonal(7)
+        frame, = self.invoke('dts', wrap(payload, groups=0x4f, flags=0x54))
+        self.assertEqual(frame['assets'][0]['channels'], 8)
+        self.assertEqual(frame['assets'][0]['lbr']['ecs_downmix'], {
+            'contributor_a': 3, 'contributor_b': 5, 'contribution_db': [-15.5, -34, -20, -40],
+            'scaling': 'per_channel', 'scaling_db': [-15, -200, -0.5], 'lfe_scaling_db': -0.5})
+
+        # USE_LFE and the speaker mask disagree. The last scale has no reliable LFE identity.
+        dry, conflict = self.invoke('dts', wrap(ecs + tonal(5), groups=7, flags=0x54)
+                                         + wrap(ecs + tonal(5), groups=7, flags=0x56))
+        self.assertNotIn('lfe_scaling_db', dry['assets'][0]['lbr']['ecs_downmix'])
+        self.assertEqual(conflict['assets'][0]['lbr']['ecs_downmix'], {'error': 'invalid_dts_lbr_lfe_flag'})
+
+    def test_express_downmix_asset_identity(self):
+        def units(init):
+            coefficients = wrap(bytes.fromhex('0b 05 00 00 00 00 1c') + content(), flags=0x54, init=init)
+            return embedded_unit(init=init), coefficients
+
+        def scales(stream):
+            return [{a['index']: a['lbr']['ecs_downmix']['scaling_db'] for a in row['assets']
+                     if 'ecs_downmix' in a['lbr']} for row in self.invoke('dts', stream)]
+
+        # Both ECS types are present. Asset 1 moves from the first slot to the second.
+        stream = multiplex(units(2)) + multiplex(units(1), order=(0, 1)) + multiplex(units(0), order=(0, 1))
+        self.assertEqual(scales(stream), [{1: [-3]}] * 3)
+
+        # All four ExSS layers use local ID 0. Only the top layer carries coefficients.
+        def chain(init):
+            stereo, multi = units(init)
+            return b''.join(substream((lbr(unit),), (None,), (1,) * (i + 1), channels=(6,), ticks=4096)
+                            for i, unit in enumerate((stereo, stereo, stereo, multi)))
+
+        self.assertEqual(scales(chain(2) + chain(1)), [{24: [-3]}] * 2)
 
     def test_native_xll_bed(self):
         subprocess.run([GENERATOR, self.src.parent], check=True)

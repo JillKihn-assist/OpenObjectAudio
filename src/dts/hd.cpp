@@ -286,11 +286,6 @@ void read_navigation(Fields& fields, unsigned size_bits, DtsHdAsset& asset) {
     if (asset.component_mask & static_cast<unsigned>(Kind::xll)) asset.xll_stream_id = fields.read(3);
 }
 
-unsigned speakers(unsigned mask) {
-    // Table 7-10. Each pair contributes a second channel.
-    return bit_count(mask) + bit_count(mask & 0xae66U);
-}
-
 void read_static(Fields& fields, DtsHdFrame& frame) {
     constexpr unsigned clocks[]{32000, 44100, 48000, 0};
     frame.reference_clock = clocks[fields.read(2)];
@@ -341,7 +336,7 @@ void read_mapping(Fields& fields, DtsHdAsset& asset, bool& stereo, bool& six) {
     const unsigned sets = fields.read(3);
     if (sets && !width) throw Failure{"exss_missing_remap_mask"};
     std::array<unsigned, 7> outputs{};
-    for (unsigned i = 0; i < sets; ++i) outputs[i] = speakers(fields.read(width));
+    for (unsigned i = 0; i < sets; ++i) outputs[i] = dts::exss_speaker_count(fields.read(width));
     for (unsigned i = 0; i < sets; ++i) {
         const unsigned inputs = fields.read(5) + 1;
         for (unsigned n = 0; n < outputs[i]; ++n)
@@ -353,7 +348,7 @@ void read_scales(Fields& fields, const DtsHdFrame& frame, DtsHdMix& mix) {
     mix.per_channel = fields.read(1);
     for (unsigned i = 0; i < frame.mix_count; ++i) {
         mix.scale_bits[i] = static_cast<unsigned>(fields.bits.position());
-        fields.skip(6 * (mix.per_channel ? speakers(frame.mix_groups[i]) : 1));
+        fields.skip(6 * (mix.per_channel ? dts::exss_speaker_count(frame.mix_groups[i]) : 1));
     }
 }
 
@@ -376,7 +371,7 @@ void read_dynamic(Fields& fields, const DtsHdFrame& frame, DtsHdAsset& asset, bo
     read_scales(fields, frame, mix);
     const unsigned inputs = asset.channels + (stereo ? 2 : 0) + (six ? 6 : 0);
     for (unsigned i = 0; i < frame.mix_count; ++i) {
-        const auto count = speakers(frame.mix_groups[i]);
+        const auto count = dts::exss_speaker_count(frame.mix_groups[i]);
         mix.map_bits[i] = static_cast<unsigned>(fields.bits.position());
         for (unsigned n = 0; n < inputs; ++n)
             fields.skip(6 * bit_count(fields.read(count)));

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lbr_frame.hpp"
+#include "hd_layout.hpp"
+
+#include <ooa/bit_reader.hpp>
 
 #include <algorithm>
 #include <numeric>
@@ -78,4 +81,53 @@ Chunks frame_chunks(Bytes data, unsigned pair_count) {
     }
     return chunks;
 }
+
+DownmixCoefficients read_downmix_coefficients(Bytes ecs, const Initialization& init) {
+    // Table 9-38 counts nChannels without the separately coded LFE.
+    // Table 9-6 supplies one LFE flag and no way to signal LFE2.
+    const bool lfe = init.flags & 2;
+    const auto total = exss_speaker_count(init.groups);
+    if (init.groups & 0x1000) throw "unsupported_dts_lbr_downmix_channels"sv;
+    if (lfe != bool(init.groups & 8)) throw "invalid_dts_lbr_lfe_flag"sv;
+    const auto channels = total - lfe;
+    if (channels <= 4 || channels > 15) throw "unsupported_dts_lbr_downmix_channels"sv;
+
+    // Multichannel ECS fields are uimsbf in TS 102 114 V1.3.1 §9.4.10.
+    // Keep the LBR audio and stereo replacement readers independent.
+    BitReader bits(ecs);
+    const auto read = [&](unsigned width) {
+        std::uint64_t value;
+        if (!bits.read(width, value)) throw "truncated_dts_lbr_downmix_coefficients"sv;
+        return static_cast<unsigned>(value);
+    };
+    DownmixCoefficients result;
+    result.contributor_a = read(4);
+    result.contributor_b = read(4);
+    // Only B can be absent. In the multichannel branch the limit is
+    // nFullbandChannels + (bMultichannelDownMix ? 0 : 2).
+    if (result.contributor_a >= total) throw "invalid_dts_lbr_downmix_contributor"sv;
+    result.has_contributor_b = result.contributor_b < total;
+    for (auto& index : result.contribution) {
+        index = read(6);
+        if (index > 61) throw "invalid_dts_lbr_downmix_contribution"sv;
+    }
+    result.per_channel = read(1);
+    if (result.per_channel) {
+        result.scaling.resize(channels - 4);
+        for (auto& index : result.scaling) index = read(5);
+    } else {
+        result.scaling.assign(channels - 4, read(5));
+    }
+    const auto padding = static_cast<unsigned>(bits.remaining_bits());
+    if (padding > 7 || read(padding)) throw "invalid_dts_lbr_downmix_padding"sv;
+    return result;
+}
+
+double downmix_gain_db(unsigned index) noexcept {
+    if (!index) return -200;
+    if (index <= 41) return (1.0 - index) * 0.5;
+    // V1.4.1 Table 9-57 includes index 55 (-34 dB), omitted in V1.6.1.
+    return -double(index - 21);
+}
+
 } // namespace ooa::dts::lbr

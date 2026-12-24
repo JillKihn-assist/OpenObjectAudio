@@ -4,9 +4,15 @@
 #include <ooa/dts_access_unit.hpp>
 
 #include <array>
+#include <bit>
 #include <optional>
 
 namespace ooa::dts {
+
+// TS 102 114 Table 7-10. Each pair contributes a second channel.
+inline unsigned exss_speaker_count(unsigned mask) noexcept {
+    return static_cast<unsigned>(std::popcount(mask) + std::popcount(mask & 0xae66U));
+}
 
 // TS 102 114 Table 7-2. Without bStaticFieldsPresent a directory has one
 // presentation and one asset, and its descriptor omits the per-stream

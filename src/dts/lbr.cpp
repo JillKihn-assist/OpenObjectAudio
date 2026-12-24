@@ -8,7 +8,6 @@
 #include "lbr_tones.hpp"
 
 #include <algorithm>
-#include <bit>
 
 namespace ooa::dts {
 namespace {
@@ -57,7 +56,7 @@ struct LbrDecoder::State {
         }
         const auto [rate, groups, bits, bitrate, clock, stereo_downmix] = config;
         const auto [frames, coded_frames] = clock;
-        const auto channels = static_cast<unsigned>(std::popcount(groups) + std::popcount(groups & 6));
+        const auto channels = exss_speaker_count(groups);
         const bool have_lfe = groups & 8;
         const auto full = channels - have_lfe;
         if (!layout.matches(unit, frames, rate) || layout.rate != rate || bits > layout.bits ||
