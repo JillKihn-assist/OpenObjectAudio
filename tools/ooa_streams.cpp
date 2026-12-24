@@ -27,6 +27,7 @@
 #include "../src/transport/dts_uhd_burst.hpp"
 #include "../src/dts/xll_bed.hpp"
 #ifdef OOA_HAVE_DTS_CORE
+#include "../src/dts/clock_resampler.hpp"
 #include "../src/dts/core.hpp"
 #include "../src/dts/exss_mix.hpp"
 #include "../src/dts/native_auto.hpp"
@@ -2146,6 +2147,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     summary << R"({"format":"f32le","backend_profile":"native_ace_experimental","access_units":)" << units
             << R"(,"lookahead_samples":1024,"sample_rate":)" << format.rate
             << R"(,"channels":)" << format.channels() << R"(,"frames":)" << units * 1024;
+    if (external) external->report(summary);
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     const auto& models = stats.models;
     summary << R"(,"allocation_prediction":")"
@@ -2170,9 +2172,182 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
 }
 #endif
 
+#ifdef OOA_HAVE_DTS_CORE
+// A second, independent DTS programme added to the main ExSS mix. Both
+// programmes start at their first delivered sample. Each external speaker
+// adds at unity gain to the main channel with the same identity. External
+// audio after the end of the main programme is dropped, a shorter external
+// programme leaves the rest of the main mix unchanged. Equal rates add
+// directly, 44.1 and 48 kHz convert on the exact common clock.
+class ExternalMix {
+    Input input_;
+    dts::ExssMixDecoder decoder_;
+    unsigned presentation_;
+    bool ended_{}, started_{};
+    std::uint64_t units_{}, source_frames_{};
+    unsigned rate_{}, out_rate_{};
+    std::vector<SpeakerRole> roles_;
+    std::vector<unsigned> map_; // External channel to main channel.
+    std::optional<dts::ClockResampler> resampler_;
+    // Unconverted external frames, absolute indices from buffered_ on.
+    std::vector<float> pending_;
+    std::uint64_t buffered_{}, start_{}, next_{}, mixed_{};
+
+    [[noreturn]] static void rethrow(const std::exception& error) {
+        throw std::runtime_error(std::string("external ") + error.what());
+    }
+
+    // The next delivered block, or none at the end of the programme.
+    std::optional<DtsPcmResult> pull() {
+        while (!ended_ && input_.next()) {
+            const auto size = input_.parse([&](Bytes b, bool end) {
+                return decoder_.selection().probe(b, end);
+            }).consumed_bytes;
+            auto block = decoder_.decode(input_.view().first(size));
+            const auto origin = input_.offset + block.error_offset;
+            const bool waiting = block.error.empty() && (decoder_.pending_core_aus() || (!block && decoder_.holding()));
+            input_.advance(size);
+            if (waiting) continue;
+            if (!block) fail(origin, block.error);
+            return accept(std::move(block));
+        }
+        if (ended_) return {};
+        if (decoder_.pending_core_aus()) fail(input_.offset, "truncated_dts_exss_core");
+        ended_ = true;
+        if (decoder_.holding()) {
+            auto block = decoder_.finish();
+            if (!block.error.empty()) fail(input_.offset, block.error);
+            if (block) return accept(std::move(block));
+        }
+        if (decoder_.missing_xll()) fail(input_.offset, "truncated_dts_xll_initial_delay");
+        return {};
+    }
+
+    DtsPcmResult accept(DtsPcmResult block) {
+        units_ += std::max(1u, decoder_.exss_core_aus());
+        if (!rate_) {
+            rate_ = block.sample_rate;
+            roles_ = block.speakers;
+        } else if (rate_ != block.sample_rate || roles_ != block.speakers) {
+            fail(input_.offset, "PCM format changed");
+        }
+        source_frames_ += block.frames;
+        return block;
+    }
+
+    // Queue external frames, dropping those before the first needed index.
+    void feed(const DtsPcmResult& block) {
+        const auto channels = roles_.size();
+        const auto first = source_frames_ - block.frames;
+        const auto from = resampler_ ? resampler_->first_input() : start_;
+        const auto skip = from > first ? std::min<std::uint64_t>(from - first, block.frames) : 0;
+        const auto data = std::span(block.pcm).subspan(skip * channels);
+        if (resampler_) {
+            if (!data.empty()) resampler_->push(data);
+        } else {
+            if (pending_.empty()) buffered_ = first + skip;
+            pending_.insert(pending_.end(), data.begin(), data.end());
+        }
+    }
+
+    // External output frames that are ready from next_ on.
+    std::uint64_t ready() const {
+        if (resampler_) return resampler_->available();
+        const auto end = buffered_ + pending_.size() / roles_.size();
+        return end > next_ ? end - std::max(buffered_, next_) : 0;
+    }
+
+    void begin(const std::vector<SpeakerRole>& main, unsigned rate) {
+        auto first = pull();
+        if (!first) throw std::runtime_error("external programme has no audio");
+        out_rate_ = rate;
+        for (const auto role : roles_) {
+            const auto it = std::ranges::find(main, role);
+            if (it == main.end()) throw std::runtime_error("unsupported_dts_external_mix_speakers");
+            map_.push_back(static_cast<unsigned>(it - main.begin()));
+        }
+        if (rate_ != rate) {
+            if (!dts::ClockResampler::supported(rate_, rate))
+                throw std::runtime_error("unsupported_dts_external_mix_clock");
+            resampler_.emplace(rate_, rate, static_cast<unsigned>(roles_.size()), start_);
+        }
+        feed(*first);
+        started_ = true;
+    }
+
+public:
+    ExternalMix(const char* path, unsigned presentation, unsigned drc)
+        : input_(path, "dts", std::nullopt), decoder_(presentation, drc, true), presentation_(presentation) {}
+
+    // Add the external frames for main output [start + next, ...).
+    void mix(DtsPcmResult& block, std::uint64_t start) try {
+        if (!started_) {
+            start_ = next_ = start;
+            begin(block.speakers, block.sample_rate);
+        }
+        const auto channels = roles_.size(), out = block.speakers.size();
+        while (!ended_ && ready() < block.frames)
+            if (const auto more = pull()) feed(*more);
+        if (ended_ && resampler_ && !resampler_->ended()) resampler_->end();
+        const auto count = static_cast<unsigned>(std::min<std::uint64_t>(ready(), block.frames));
+        std::vector<float> taken;
+        std::span<const float> source;
+        if (resampler_) {
+            taken = resampler_->read(count);
+            source = taken;
+        } else if (count) {
+            const auto skip = next_ > buffered_ ? next_ - buffered_ : 0;
+            source = std::span(pending_).subspan(skip * channels, std::size_t{count} * channels);
+        }
+        for (unsigned i = 0; i < count; ++i)
+            for (std::size_t c = 0; c < channels; ++c)
+                block.pcm[std::size_t{i} * out + map_[c]] += source[i * channels + c];
+        if (!resampler_ && count) {
+            const auto used = next_ - buffered_ + count;
+            pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(used * channels));
+            buffered_ += used;
+        }
+        mixed_ += count;
+        next_ += block.frames;
+    } catch (const std::string_view error) {
+        throw std::runtime_error("external " + std::string(error));
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).starts_with("external ")) throw;
+        rethrow(error);
+    }
+
+    // Decode the rest to count trailing frames, then describe the external programme.
+    void report(std::ostream& summary) try {
+        while (pull()) {}
+        const auto total = resampler_ ? dts::ClockResampler::output_length(source_frames_, rate_, out_rate_)
+                                      : source_frames_;
+        summary << R"(,"external":{"presentation":)" << presentation_
+                << R"(,"asset_mask":)" << decoder_.asset_mask() << R"(,"access_units":)" << units_
+                << R"(,"sample_rate":)" << rate_ << R"(,"frames":)" << source_frames_
+                << R"(,"converted":)" << (resampler_ ? "true" : "false");
+        if (resampler_) summary << R"(,"lookahead_samples":)" << resampler_->output_lookahead();
+        summary << R"(,"mixed_frames":)" << mixed_ << R"(,"trailing_frames":)" << (total > next_ ? total - next_ : 0)
+                << R"(,"speakers":[)";
+        for (std::size_t i = 0; i < roles_.size(); ++i)
+            summary << (i ? ",\"" : "\"") << role_name(roles_[i]) << '"';
+        summary << "]}";
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).starts_with("external ")) throw;
+        rethrow(error);
+    }
+};
+#else
+class ExternalMix {
+public:
+    void mix(DtsPcmResult&, std::uint64_t) {}
+    void report(std::ostream&) {}
+};
+#endif
+
 template<class Decoder>
 void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std::uint64_t> preroll,
-            std::ostream& summary, const char* native = nullptr, std::string_view joint = {}) {
+            std::ostream& summary, const char* native = nullptr, std::string_view joint = {},
+            ExternalMix* external = nullptr) {
     DtsPcmProfile profile{};
     std::vector<SpeakerRole> roles;
     unsigned rate{};
@@ -2181,6 +2356,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     unsigned max_core_aus{};
     unsigned drc_assets{}, drc_rev2{}, drc_custom{};
     unsigned xll_assets{}, core_mask{}, muted_mask{}, fade_in_mask{};
+    std::uint64_t preroll_ticks{}, external_start{};
+    unsigned preroll_clock{};
     const auto consume = [&](DtsPcmResult& block) {
         if constexpr (requires { decoder.drc_report(); }) {
             const auto& report = decoder.drc_report();
@@ -2213,6 +2390,15 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             if (decoder.muted()) ++xll_muted;
             if (decoder.fade_in()) ++xll_faded;
         }
+        if (external) {
+            // The main programme starts after the preroll interval.
+            if (!units && preroll_ticks) {
+                const auto skipped = dts::exss_samples(static_cast<unsigned>(preroll_ticks), preroll_clock, block.sample_rate);
+                if (!skipped) fail(input.offset, "preroll interval is not on the main sample clock");
+                external_start = *skipped;
+            }
+            external->mix(block, external_start);
+        }
         write_pcm(output, block.pcm);
         frames += block.frames;
         if constexpr (requires { decoder.exss_core_aus(); }) {
@@ -2222,12 +2408,20 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         } else ++units;
     };
     while (input.next()) {
-        const auto size = input.parse([&](Bytes b, bool end) {
+        const auto unit = input.parse([&](Bytes b, bool end) {
             if constexpr (requires { decoder.selection(); }) return decoder.selection().probe(b, end);
             else return dts::inspect_programmes(b, end);
-        }).consumed_bytes;
+        });
+        const auto size = unit.consumed_bytes;
         const auto au = input.view().first(size);
         const bool warming = warmed < preroll.value_or(0);
+        if (external && warming) {
+            // Each skipped AU spans its ExSS interval on the reference clock.
+            if (!unit.has_hd() || !unit.hd.reference_clock || !unit.hd.duration_samples || (preroll_clock && preroll_clock != unit.hd.reference_clock))
+                fail(input.offset, "external mix preroll needs a fixed ExSS clock");
+            preroll_clock = unit.hd.reference_clock;
+            preroll_ticks += unit.hd.duration_samples;
+        }
         if constexpr (requires { decoder.pending_core_aus(); })
             if (!decoder.pending_core_aus(warming)) core_origin = input.offset;
         const auto error_origin = [&](const DtsPcmResult& block) {
@@ -2308,6 +2502,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         if (decoder.resampling())
             summary << R"(,"exss_resampled":true,"exss_mix_lookahead_samples":)" << decoder.lookahead_samples();
     }
+    if (external) external->report(summary);
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     if (report_xll)
         summary << R"(,"xll_muted_units":)" << xll_muted << R"(,"xll_fade_in_units":)" << xll_faded;
@@ -2413,6 +2608,8 @@ constexpr const char* usage =
     "dts selects dts-native-auto in this build.\n"
 #endif
     "dts-mix requires --presentation 0..7. Set --mix-drc 0..100 for pre-mix compression (default 100).\n"
+    "dts-mix --external FILE [--external-presentation N] adds an independent raw or .dtshd DTS programme.\n"
+    "    Both start at their first sample, equal speakers add at unity gain, 44.1 and 48 kHz convert.\n"
 #endif
     "Preroll decodes the first N complete access units without writing their PCM.\n"
 #ifdef OOA_HAVE_DTS_CORE
@@ -2530,7 +2727,8 @@ int ooa_streams_main(int argc, char** argv) {
     std::optional<unsigned> delay_factor, burst_count, carrier_channels;
     std::optional<bool> fefe;
     std::optional<std::uint16_t> chunk_frames;
-    std::optional<unsigned> presentation, ac4_id, mix_drc;
+    std::optional<unsigned> presentation, ac4_id, mix_drc, external_presentation;
+    const char* external_path = nullptr;
     std::optional<DtsUhdIndexWidth> source_index;
     std::optional<DtsUhdNewPoints> new_points;
     std::optional<DtsUhdBedOrder> bed_order;
@@ -2540,6 +2738,7 @@ int ooa_streams_main(int argc, char** argv) {
     const auto is_option = [](std::string_view arg) {
         return arg == "--timeline" || arg == "--downmix-id" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
+               arg == "--external" || arg == "--external-presentation" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
                arg == "--ace-lts-flag" || arg == "--ace-masking" || arg == "--ace-source-order" ||
                arg == "--ace-trace" || arg == "--chunk-frames" ||
@@ -2637,6 +2836,17 @@ int ooa_streams_main(int argc, char** argv) {
             continue;
         }
 #endif
+        if (decoding && format == "dts-mix" && !external_path && std::string_view(argv[i]) == "--external" &&
+            !is_option(argv[i + 1])) {
+            external_path = argv[i + 1];
+            continue;
+        }
+        if (decoding && format == "dts-mix" && !external_presentation &&
+            std::string_view(argv[i]) == "--external-presentation") {
+            if (parse_count(argv[i + 1], external_presentation) && *external_presentation < 8) continue;
+            std::cerr << "expected a zero-based external DTS presentation index\n";
+            return 2;
+        }
         if (decoding && format == "dts-mix" && !mix_drc && std::string_view(argv[i]) == "--mix-drc") {
             if (parse_count(argv[i + 1], mix_drc) && *mix_drc <= 100) continue;
             std::cerr << "expected a pre-mix DRC percentage in 0..100\n";
@@ -2750,6 +2960,10 @@ int ooa_streams_main(int argc, char** argv) {
         std::cerr << format << " requires --presentation 0..7\n";
         return 2;
     }
+    if (external_presentation && !external_path) {
+        std::cerr << "--external-presentation requires --external\n";
+        return 2;
+    }
     if (pack_uhd) {
         uhd = iec::UhdSequence{carrier_channels.value_or(8), burst_count.value_or(4), delay_factor.value_or(0),
                                fefe.value_or(false)};
@@ -2823,9 +3037,12 @@ int ooa_streams_main(int argc, char** argv) {
             else if (native_auto)
                 decode(input, output, dts::NativeAutoDecoder{input.core_selection(presentation), compatibility},
                        preroll, summary);
-            else if (format == "dts-mix")
+            else if (format == "dts-mix") {
+                std::optional<ExternalMix> external;
+                if (external_path) external.emplace(external_path, external_presentation.value_or(0), mix_drc.value_or(100));
                 decode(input, output, dts::ExssMixDecoder{*presentation, mix_drc.value_or(100), true}, preroll, summary,
-                       "native_exss_mix");
+                       "native_exss_mix", {}, external ? &*external : nullptr);
+            }
             else if (native_core)
                 decode(input, output, dts::CoreDecoder{native->mode, coding, input.core_selection(presentation)},
                        preroll, summary, native->profile, joint);
