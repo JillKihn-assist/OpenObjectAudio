@@ -654,6 +654,112 @@ void failures() {
     CHECK(moving.pump(1000).state == State::discontinuity);
     CHECK(jump.stops == 1 && !jump.polls);
 }
+// Drop the selected endpoint at each failure point, then follow the host
+// recovery steps: stop, reset, refill from an AU at or before the last
+// confirmed play position and reopen. Every AC-3 frame is independent.
+// The frames received before that AU plus those received after the reopen
+// must reproduce the uninterrupted carrier exactly.
+void dropout_recovery() {
+    constexpr unsigned units = 6, period = 1536;
+    const auto frames = eac3_fixture::numbered_ac3_mono(units);
+    Source whole;
+    for (const auto& frame : frames) whole.push(frame);
+    whole.finish();
+    const auto& full = whole.wire;
+    CHECK(full.size() == 4u * units * period);
+    enum Fault { lost_wait, lost_clock, lost_buffer, lost_release, events_stop };
+    for (const unsigned buffer : {512u, 1152u}) {
+        const unsigned packets = units * period / buffer;
+        for (const auto fault : {lost_wait, lost_clock, lost_buffer, lost_release, events_stop}) {
+            for (const unsigned pumps : {0u, 1u, packets / 2, packets - 2, packets - 1}) {
+                // The last pump only drains, so no packet is left to fail.
+                // Losing the endpoint there still interrupts the wait or clock.
+                const bool packet_fault = fault == lost_buffer || fault == lost_release;
+                if (packet_fault && pumps == packets - 1) continue;
+                Source source;
+                for (const auto& frame : frames) source.push(frame);
+                source.finish();
+                Endpoint device;
+                device.frames = buffer;
+                Session session(device);
+                auto status = session.start(L"selected", source.queue, mono);
+                CHECK(status.state == State::running);
+                for (unsigned i = 0; i < pumps; ++i) {
+                    status = session.pump(1000);
+                    CHECK(status.state == State::running);
+                }
+                const auto before = status;
+                CHECK(before.submitted_frames == (pumps + 1) * buffer);
+                CHECK(before.clock_position == 3 * (pumps ? pumps - 1 : 0) * buffer);
+                switch (fault) {
+                case lost_wait: device.wait_error = Endpoint::disconnected; break;
+                case lost_clock: device.position_error = Endpoint::disconnected; break;
+                case lost_buffer: device.get_error = Endpoint::disconnected; break;
+                case lost_release: device.release_error = Endpoint::disconnected; break;
+                case events_stop: device.wait_error = Endpoint::timed_out; break;
+                }
+                status = session.pump(1000);
+                CHECK(status.state == (fault == events_stop ? State::timeout : State::interrupted));
+                CHECK(!device.active && device.stops == 1 && !device.acquired);
+                CHECK(status.submitted_frames == before.submitted_frames);
+                // This endpoint reports the start of the last packet in
+                // three ticks per frame. A failed wait or clock read leaves
+                // the previous reading intact. Buffer failures occur later.
+                const auto confirmed = packet_fault ? pumps : (pumps ? pumps - 1 : 0);
+                CHECK(status.clock_frequency == 3 * mono.content_rate_hz);
+                CHECK(status.clock_position == 3 * confirmed * buffer);
+                const auto played = status.clock_position * status.carrier_rate_hz / status.clock_frequency;
+                CHECK(played == confirmed * buffer);
+                CHECK(device.received.size() == 4 * status.submitted_frames);
+                CHECK(!std::memcmp(device.received.data(), full.data(), device.received.size()));
+                // Later calls keep the terminal state and touch neither side.
+                const auto gets = device.gets;
+                CHECK(session.pump(1000).state == status.state && device.gets == gets);
+
+                const auto resume = static_cast<unsigned>(played / period);
+                const Bytes kept(device.received.begin(), device.received.begin() + 4 * resume * period);
+                const auto refill = [&] {
+                    CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+                    for (unsigned i = resume; i < units; ++i) source.push(frames[i]);
+                    source.finish();
+                };
+                refill();
+                device.wait_error = device.position_error = device.get_error = device.release_error = 0;
+                const unsigned remaining = (units - resume) * period;
+                auto reopen = [&] {
+                    const auto starts = device.starts;
+                    auto next = session.start(L"replacement", source.queue, mono);
+                    CHECK(next.state == State::running && !next.clock_position && device.id == L"replacement");
+                    CHECK(next.submitted_frames == device.frames && device.starts == starts + 1);
+                    for (unsigned n = 0; n < remaining / device.frames && next.state == State::running; ++n)
+                        next = session.pump(1000);
+                    CHECK(next.clock_position == next.submitted_frames * 3);
+                    CHECK(device.received.size() == 4 * next.submitted_frames);
+                    return next;
+                };
+                status = reopen();
+                // Resuming at an AU moves the end of the stream relative to
+                // the packet grid. A device buffer that divided the whole
+                // stream can leave a partial last packet in the remainder.
+                if (remaining % buffer) {
+                    CHECK(status.state == State::incomplete_packet);
+                    CHECK(status.trailing_frames == remaining % buffer);
+                    CHECK(status.submitted_frames == remaining - remaining % buffer);
+                    CHECK(!std::memcmp(device.received.data(), full.data() + kept.size(), device.received.size()));
+                    // Reopen with a buffer that divides every AC-3 period.
+                    device.frames = 512;
+                    refill();
+                    status = reopen();
+                }
+                CHECK(status.state == State::drained && !status.hresult && !status.trailing_frames);
+                CHECK(status.submitted_frames == remaining);
+                Bytes joined = kept;
+                joined.insert(joined.end(), device.received.begin(), device.received.end());
+                CHECK(joined == full);
+            }
+        }
+    }
+}
 } // namespace
 
 int main() {
@@ -669,5 +775,6 @@ int main() {
     stalled_event_wait();
     imprecise_clock();
     failures();
+    dropout_recovery();
     return 0;
 }

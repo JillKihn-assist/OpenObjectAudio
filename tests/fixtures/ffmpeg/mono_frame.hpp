@@ -171,4 +171,16 @@ inline std::vector<uint8_t> ac3_mono() {
     return bytes;
 }
 
+// Distinguish transport periods without changing the AC-3 header. Only
+// the auxiliary field and its second-partition CRC vary between frames.
+inline std::vector<std::vector<uint8_t>> numbered_ac3_mono(unsigned count) {
+    std::vector<std::vector<uint8_t>> frames(count, ac3_mono());
+    for (unsigned i = 0; i < count; ++i) {
+        auto& bytes = frames[i];
+        write(bytes, static_cast<int>(bytes.size()) * 8 - 32 - 13, 13, i);
+        update_crc(bytes);
+    }
+    return frames;
+}
+
 } // namespace eac3_fixture
