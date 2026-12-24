@@ -165,12 +165,7 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync, const Observe
             stats_.max_spare_bits = std::max(stats_.max_spare_bits, bits.left());
             if (bits.left() >= 8) {
                 ++stats_.streams_with_spare_bytes;
-                while (bits.left()) {
-                    if (bits.read(std::min(32u, bits.left()))) {
-                        ++stats_.nonzero_spare_streams;
-                        break;
-                    }
-                }
+                if (trace ? trace->spare_nonzero : bits.remaining_nonzero()) ++stats_.nonzero_spare_streams;
             }
         }
         synthesize(s, lane.synthesis, dest.first(s.channels));

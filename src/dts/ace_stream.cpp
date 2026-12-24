@@ -19,15 +19,17 @@ void read_lts(Bits& bits, Stream& s, const Stream* previous) {
     if (s.predictive && previous->lag) {
         const auto delta = negative_rice(bits.limited(1020, 4, 127));
         s.lag = static_cast<unsigned>(modular(static_cast<int>(previous->lag) + delta, 3, 1022));
-        const bool reuse = bits.flag() == (s.options.lts_flag == LtsFlag::reuse);
-        if (reuse) {
+        s.lts_bit = bits.flag();
+        if (static_cast<bool>(s.lts_bit) == (s.options.lts_flag == LtsFlag::reuse)) {
             s.coefficients = previous->coefficients;
+            s.lts_filter = previous->lts_filter;
             return;
         }
     } else {
         s.lag = 3 + bits.uniform(1020);
     }
-    const auto& taps = tables::lts[bits.uniform(29)];
+    s.lts_filter = static_cast<int>(bits.uniform(29));
+    const auto& taps = tables::lts[static_cast<unsigned>(s.lts_filter)];
     for (unsigned i = 0; i < s.coefficients.size(); ++i) s.coefficients[i] = static_cast<float>(taps[i]);
 }
 
@@ -168,7 +170,12 @@ void decode_stream(Bits& bits, Stream& s, const Stream* previous, StreamTrace* t
     s.coded_bands = s.effective_bands;
     for (auto& row : s.with_offset) row.fill(silence);
     for (auto& row : s.lognorm) row.fill(silence);
+    if (trace) {
+        trace->payload = payload;
+        trace->lts_marks[0] = bits.used();
+    }
     read_lts(bits, s, previous);
+    if (trace) trace->lts_marks[1] = bits.used();
     if (s.coding_mode == 1) return;
 
     s.highres = payload >= 1360 * s.active && bits.flag();
@@ -198,7 +205,10 @@ void decode_stream(Bits& bits, Stream& s, const Stream* previous, StreamTrace* t
     read_bands(bits, s);
     if (trace) trace->marks[3] = bits.used();
     refine(bits, s, late_budget(s, bits.left()), true);
-    if (trace) trace->marks[4] = bits.used();
+    if (trace) {
+        trace->marks[4] = bits.used();
+        trace->spare_nonzero = bits.remaining_nonzero();
+    }
     scale(s);
 }
 

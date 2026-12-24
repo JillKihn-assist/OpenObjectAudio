@@ -459,17 +459,26 @@ def check_prediction(tool):
     for ch, values in enumerate(expected(True, 2)):
         compare(pcm[ch::2], values, ch)
 
-    # Saturate the only coded band and both refinement passes. A lone
-    # set bit in the final byte belongs to the unread suffix.
-    payload = spectral(False, False) + bytes(40)
+    # The only coded band and both refinement passes saturate at bit 204.
+    # The trace includes a four-bit suffix, the byte counters exclude it.
     signals = []
-    for bit in (0, 1):
-        info, pcm = decode(tool, frame(payload + bytes([bit]), False))
-        if (info['streams_with_spare_bytes'] != 1 or info['max_spare_bits'] <= 32
-                or info['nonzero_spare_streams'] != bit):
-            raise AssertionError(info)
+    for extra, bit in ((41, 0), (41, 1), (20, 1)):
+        stream = spectral(False, False) + bytes(extra - 1) + bytes([bit])
+        data = frame(stream, False)
+        info, pcm = decode(tool, data)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'tail.jsonl'
+            if decode(tool, data, trace=path) != (info, pcm):
+                raise AssertionError('ACE tracing changed spare-bit statistics or PCM')
+            row = json.loads(path.read_bytes())
+        spare = 8 * len(stream) - 204
+        if (info['streams_with_spare_bytes'] != int(spare >= 8) or info['max_spare_bits'] != spare
+                or info['nonzero_spare_streams'] != int(spare >= 8 and bit)
+                or row['spare_nonzero'] is not bool(bit)
+                or row['payload_bits'] != 8 * len(stream) or row['marks'][-1] != 204):
+            raise AssertionError((info, row))
         signals.append(pcm)
-    if signals[0] != signals[1]:
+    if not signals[0] == signals[1] == signals[2]:
         raise AssertionError('unused payload tail influenced synthesis')
 
 
@@ -482,23 +491,59 @@ def check_lts_flag(tool):
 
     prefix = frame(spectral(False, False), False) + predict('1' * 10 + '11111')
     for command, repeat, change in ((None, '1', '0'), ('reuse', '1', '0'), ('change', '0', '1')):
-        def signal(command_bits):
+        def signal(command_bits, expected_filter):
             data = prefix + predict('00001' + command_bits)
-            info, pcm = decode(tool, data, lts=command)
-            if info['lts_flag'] != (command or 'reuse') or info['frames'] != 3 * N:
-                raise AssertionError(info)
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'lts.jsonl'
+                info, pcm = decode(tool, data, lts=command, trace=path)
+                last = json.loads(path.read_bytes().splitlines()[-1])
+            if (info['lts_flag'] != (command or 'reuse') or info['frames'] != 3 * N
+                    or last['lts_flag'] != int(command_bits[0])
+                    or last['lts_filter'] != expected_filter):
+                raise AssertionError((info, last))
             _, warm = decode(tool, data, lts=command, preroll=2)
             if warm != pcm[2*N:]:
                 raise AssertionError('preroll lost filter memory')
             return warm
 
-        held = signal(repeat)
-        if held != signal(change + '11111') or max(map(abs, held[102:])) < .1:
+        held = signal(repeat, 28)
+        if held != signal(change + '11111', 28) or max(map(abs, held[102:])) < .1:
             raise AssertionError('LTS reuse differs from explicitly repeating filter 28')
         # After the 102-sample transition, filter zero must be silent.
-        cleared = signal(change + '0000')
+        cleared = signal(change + '0000', 0)
         if any(cleared[102:]) or not any(cleared[:102]):
             raise AssertionError('LTS change did not select filter zero')
+
+
+def check_lts_sync_history(tool):
+    # A one-frame tone, then coding-off frames whose PCM is the LTS
+    # prediction alone. Lag 200 with filter 24 starts in a predicted frame
+    # and repeats with the reuse flag. AU 3 is a sync frame with absolute
+    # lag 150 and filter 16, also repeated. Tables 9-38 and 9-122 run the
+    # synthesis on the previous frame without a sync condition, so the
+    # sync frame predicts from the samples before it.
+    def silent(lts, sync=False):
+        return frame(pack('01' + lts), False, sync=sync)
+
+    head = frame(spectral(False, False), False) + silent('1' + '0011001001' + '11011')
+    head += silent('1000011')
+    data = head + silent('1' + '0010010111' + '10011', sync=True) + silent('1000011')
+    data += b''.join(silent('0') for _ in range(3))
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / 'trace.jsonl'
+        info, pcm = decode(tool, data, trace=path)
+        rows = list(map(json.loads, path.read_bytes().splitlines()))
+    if ([(r['sync'], r['lts_lag'], r['lts_filter'], r['lts_flag']) for r in rows] !=
+            [(True, 0, None, None), (False, 200, 24, None), (False, 200, 24, 1), (True, 150, 16, None),
+             (False, 150, 16, 1)] + [(False, 0, None, None)] * 3
+            or [r['lts_marks'] for r in rows[1:4]] != [[2, 18], [2, 9], [2, 18]]
+            or info['frames'] != 8 * N):
+        raise AssertionError(rows)
+    _, cut = decode(tool, data[len(head):])
+    _, warm = decode(tool, data, preroll=3)
+    if (warm != pcm[3*N:] or any(cut) or not all(any(pcm[k*N:(k+1)*N]) for k in range(3, 6))
+            or cut[3*N:] != pcm[6*N:]):
+        raise AssertionError('LTS history across the sync frame')
 
 
 def refinement_header():
@@ -1308,6 +1353,7 @@ if __name__ == '__main__':
     check_ambiguous_layouts(args.tool)
     check_prediction(args.tool)
     check_lts_flag(args.tool)
+    check_lts_sync_history(args.tool)
     check_refinement(args.tool)
     check_partition(args.tool)
     check_empty_partition(args.tool)

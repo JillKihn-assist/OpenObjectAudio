@@ -25,6 +25,7 @@ void lts_filter() {
     CHECK(bits.used() == first.count && start.coding_mode == 1 && start.lag == 1022);
     const std::array expected{.064995f, .040695f, .020557f};
     CHECK(start.coefficients == expected && start.spectra[0] == Plane{});
+    CHECK(start.lts_filter == 1 && start.lts_bit == -1);
 
     // A lag delta of +1 wraps to the minimum. The coefficients persist.
     Writer next;
@@ -34,6 +35,7 @@ void lts_filter() {
     Stream repeat{.predictive = true};
     decode_stream(bits, repeat, &start);
     CHECK(bits.used() == next.count && repeat.lag == 3 && repeat.coefficients == expected);
+    CHECK(repeat.lts_filter == 1 && repeat.lts_bit == 1);
 
     Writer last;
     last.put(3, 0b011);
@@ -44,6 +46,7 @@ void lts_filter() {
     decode_stream(bits, changed, &repeat);
     CHECK(bits.used() == last.count && changed.lag == 1022);
     CHECK((changed.coefficients == std::array{.615f, .045f, .0225f}));
+    CHECK(changed.lts_filter == 28 && changed.lts_bit == 0);
 }
 
 // With no coded shapes, all refinement bits can be controlled independently

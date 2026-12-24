@@ -2042,7 +2042,15 @@ void print_ace_allocation(std::ostream& row, const dts::ace::Stream& s, const dt
         for (unsigned b = 0; b < count; ++b) row << (b ? "," : "") << values[b];
         row << ']';
     };
-    row << R"(,"channels":)" << s.channels << R"(,"coding_mode":)" << s.coding_mode;
+    row << R"(,"channels":)" << s.channels << R"(,"coding_mode":)" << s.coding_mode
+        << R"(,"lts_lag":)" << s.lag << R"(,"lts_filter":)";
+    if (s.lts_filter < 0) row << "null";
+    else row << s.lts_filter;
+    row << R"(,"lts_flag":)";
+    if (s.lts_bit < 0) row << "null";
+    else row << s.lts_bit;
+    list("lts_marks", trace.lts_marks, static_cast<unsigned>(trace.lts_marks.size()));
+    row << R"(,"payload_bits":)" << trace.payload;
     if (s.coding_mode == 1) return; // No spectral allocation fields.
     row << R"(,"active":)" << s.active << R"(,"coded_bands":)" << s.coded_bands
         << R"(,"intercept":)" << trace.intercept << R"(,"unallocated":)" << s.unallocated;
@@ -2053,6 +2061,7 @@ void print_ace_allocation(std::ostream& row, const dts::ace::Stream& s, const dt
     list("refinement", s.refinement, s.coded_bands);
     list("peak", trace.estimated, s.coded_bands);
     list("marks", trace.marks, static_cast<unsigned>(trace.marks.size()));
+    row << R"(,"spare_nonzero":)" << trace.spare_nonzero;
     for (unsigned c = s.first; c < s.first + s.active; ++c)
         list(c ? "lognorm_1" : "lognorm_0", trace.initial_lognorm[c], s.coded_bands);
 }

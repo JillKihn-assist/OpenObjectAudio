@@ -16,6 +16,7 @@ public:
     BitReader& cursor() noexcept { return reader; }
     unsigned used() const noexcept { return static_cast<unsigned>(reader.position()); }
     unsigned left() const noexcept { return static_cast<unsigned>(reader.remaining_bits()); }
+    bool remaining_nonzero() const;
     unsigned read(unsigned n);
     bool flag() { return read(1) != 0; }
     void skip(unsigned n);

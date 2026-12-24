@@ -7,6 +7,13 @@
 namespace ooa::dts::ace {
 using namespace std::literals;
 
+bool Bits::remaining_nonzero() const {
+    auto rest = *this;
+    while (rest.left())
+        if (rest.read(std::min(32u, rest.left()))) return true;
+    return false;
+}
+
 unsigned Bits::read(unsigned n) {
     std::uint64_t value;
     if (n > 32 || !reader.read(n, value)) throw "short_ace_payload"sv;

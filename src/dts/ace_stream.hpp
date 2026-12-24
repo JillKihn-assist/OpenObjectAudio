@@ -30,6 +30,9 @@ struct Stream {
     bool short_frame{}, highres{}, shf{}, thf{};
     unsigned lag{}, conditioning{};
     std::array<float,3> coefficients{};
+    // Table 10-6 row in use (-1 without LTS) and the raw coefficient flag
+    // of a differential lag (-1 when the stream read no such flag).
+    int lts_filter{-1}, lts_bit{-1};
     Bands<unsigned> blocks{}, stereo{}, lr_mode{};
     unsigned ms_mono{}, model{}, parameter{10};
     Bands<int> alloc{}, alloc_min{}, alloc_max{}, refinement{}, saved{};
@@ -55,6 +58,9 @@ struct StreamTrace {
     Bands<int> estimated{};
     int intercept{-1}; // Q10, or -1 when no curve was searched.
     std::array<unsigned, 5> marks{};
+    std::array<unsigned, 2> lts_marks{}; // Start and end of Table 9-41.
+    unsigned payload{};                   // Stream payload length in bits.
+    bool spare_nonzero{};                 // A one bit after late refinement.
 };
 
 // Stream header, band allocation, shape reconstruction and level refinement.
