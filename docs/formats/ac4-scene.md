@@ -10,6 +10,7 @@
 | --- | --- | --- | --- |
 | 直接对象与 A-JOC 共用 QMF 时钟 | 1.75 | `ac4_direct_qmf` | `library.ac4_reader(direct_objects=True, direct_qmf=True, bind_oamd=True)` |
 | 直接对象和独立 OAMD 子流 | 1.64 | `ac4_oamd` | `library.ac4_reader(direct_objects=True, bind_oamd=True)` |
+| 直接对象、首条子流的独立 LFE 和独立 OAMD 子流 | 1.102 | `ac4_direct_lfe` | `library.ac4_reader(direct_objects=True, bind_oamd=True, direct_lfe=True)` |
 | A-JOC 干声重构和内嵌 OAMD | 1.65 | `ac4_ajoc_objects` | `library.ac4_reader(ajoc="objects")` |
 | A-JOC 干湿声重构、内嵌 OAMD 和可选 LFE | 1.66 | `ac4_ajoc_wet` | `library.ac4_reader(ajoc="wet")` |
 | [自适应 A-JOC](ac4-ajoc.md#自适应下混) 重构对象 | 1.72 | `ac4_ajoc_adaptive` | `library.ac4_reader(ajoc="adaptive")` |
@@ -34,7 +35,7 @@ def peaks(library, path):
 
 每个输入编码帧对应一个 `RenderedBlock`，保留每路起点和样本数。输出为自有的 float32 平面，渲染延迟和尾长均为零。解码器本身的预读由[直接对象的重采样](ac4.md#输出时钟)或[共用的 QMF 处理](ac4-ajoc.md#qmf-时钟与边界)决定。提前停止迭代时，可调用生成器的 `close()` 释放渲染器。
 
-可选布局为 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1.4` 和 `9.1.6`。输出顺序沿用对应的 [场景渲染器](../PYTHON.md)。例如 5.1.4 依次为左、右、中、LFE、左环绕、右环绕、左前上、右前上、左后上、右后上。动态点对象只送到全频扬声器。`block.lfe_first` 为真时，第 0 路随增益和活动状态更新，只送到 LFE 平面。立体声布局舍弃这一路。
+可选布局为 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1.4` 和 `9.1.6`。输出顺序沿用对应的 [场景渲染器](../PYTHON.md)。例如 5.1.4 依次为左、右、中、LFE、左环绕、右环绕、左前上、右前上、左后上、右后上。动态点对象只送到全频扬声器。`block.lfe_first` 为真时，第 0 路随增益和活动状态更新，只送到 LFE 平面。立体声布局舍弃这一路。A-JOC 与[直接对象的独立 LFE](ac4.md#直接对象的独立-lfe)走同一条路径。直接对象的 LFE 更新不带坐标，渲染器不为它计算点声像，全频对象从第 1 路起按声明顺序取位置。[测试](../../tests/ac4_direct_lfe.py)用一路 −6 dB 的 LFE 和分处前墙左右两角的两个对象，在 2.0、5.1 与 7.1.4 上逐样本核对：LFE 平面为第 0 路乘其增益，左右平面跟随各自信号，在独立帧互换左右后依然如此，其余扬声器静音。全频扬声器的输出与不带 LFE 的同一码流逐值相同。`render_playback` 在带 LFE 与不带 LFE 的两个节目间切换时，输出与各节目单独渲染的结果逐值相同。
 
 ## 坐标与增益
 
