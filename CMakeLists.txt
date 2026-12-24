@@ -60,6 +60,7 @@ add_library(ooa STATIC
     src/speaker_layout.cpp
     src/truehd_decoder.cpp
     src/truehd_probe.cpp
+    src/truehd_segments.cpp
 )
 target_compile_features(ooa PUBLIC cxx_std_20)
 # The public shared library owns the name ooa (ooa.dll and its ooa.lib import
@@ -96,6 +97,10 @@ endfunction()
 foreach(tool IN ITEMS truehd_probe truehd_decode)
     ooa_command(ooa_${tool} tools/${tool}.cpp)
 endforeach()
+# Host-fed DASH segments need no file backend.
+add_executable(ooa_truehd_segments tools/truehd_segments.cpp)
+target_link_libraries(ooa_truehd_segments PRIVATE ooa)
+set_target_properties(ooa_truehd_segments PROPERTIES CXX_EXTENSIONS OFF)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -133,6 +138,9 @@ if(BUILD_TESTING)
     add_test(NAME ooa.truehd_fourth
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_fourth.py"
                 $<TARGET_FILE:ooa_truehd_decode> $<TARGET_FILE:ooa_truehd_probe>)
+    add_test(NAME ooa.truehd_segments
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_segments.py"
+                $<TARGET_FILE:ooa_truehd_segments> $<TARGET_FILE:ooa_truehd_decode>)
 
     add_executable(ooa_emdf_tests tests/emdf_tests.cpp)
     target_link_libraries(ooa_emdf_tests PRIVATE ooa)
