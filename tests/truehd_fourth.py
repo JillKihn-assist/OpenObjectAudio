@@ -14,7 +14,7 @@ import tempfile
 import unittest
 
 from truehd_eight import bits, encoded_parts, pack, pcm, surround
-from truehd_matrix import predictor, segment
+from truehd_matrix import EXPECT_FIR_STATE, predictor, segment
 from truehd_probe import BED, DYNAMIC, MIXED, checked, major, object_payload, polynomial_mod, unit, word
 
 
@@ -311,7 +311,9 @@ class FourthTests(unittest.TestCase):
                 ('0', predictor([1] * 5), 'unsupported_iir_order'),
                 (predictor([1] * 6), predictor([2] * 3), 'invalid_filter_order'),
                 (predictor([1]), predictor([2], precision=9), 'inconsistent_filter_precision'),
-                (predictor([1], state=[1]), '0', 'unsupported_filter_state')]:
+                # 256 << 15 is one past the 24-bit sample range.
+                (predictor([1], state=[256], state_bits=10, state_scale=15), '0',
+                 'filter_state_out_of_range' if EXPECT_FIR_STATE else 'unsupported_filter_state')]:
             with self.subTest(error=error):
                 self.decode(fourth(THREE, 0, filters={(0, 2): (fir, iir)}), error=error)
 

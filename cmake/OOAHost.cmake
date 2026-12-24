@@ -130,6 +130,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ooa.truehd_seek COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/truehd_seek.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference})
+    set_tests_properties(ooa.truehd_eight ooa.truehd_fourth ooa.truehd_seek PROPERTIES
+        ENVIRONMENT "OOA_TEST_EXPERIMENTAL_TRUEHD_FIR_STATE=$<BOOL:${OOA_EXPERIMENTAL_TRUEHD_FIR_STATE}>")
     if(TARGET ooa_truehd_render)
         if(OOA_ETSI_ISF_TABLES_DIR)
             set(ooa_truehd_isf_test --isf)

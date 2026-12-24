@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from truehd_matrix import predictor, segment, six_channel
+from truehd_matrix import EXPECT_FIR_STATE, predictor, segment, six_channel
 from truehd_probe import DYNAMIC, major, polynomial_mod, restart, unit, word
 
 
@@ -254,11 +254,19 @@ class EightChannelTests(unittest.TestCase):
         data = surround(filters={(0, 6): ('0', seed)})
         self.compare(data, pcm((10, 20, 30, 40, 73 if i == 0 else 140, 80, 50, 60) for i in range(40)))
         fir = surround(filters={(0, 6): (seed, '0')})
-        self.compare(fir, None, error='unsupported_filter_state')
         if EXTERNAL:
             with self.assertRaises(subprocess.CalledProcessError) as failed:
                 reference(fir)
             self.assertEqual(failed.exception.stdout, b'')
+        if not EXPECT_FIR_STATE:
+            self.compare(fir, None, error='unsupported_filter_state')
+            return
+        # The experimental FIR interpretation uses 3 as the preceding sample.
+        expected = pcm((10, 20, 30, 40, 3 + 70 * (i + 1), 80, 50, 60) for i in range(40))
+        self.compare(fir, expected, 2)
+        # -256 << 15 is the most negative sample and stays valid.
+        low = surround(filters={(0, 6): (predictor([256], state=[-256], state_bits=10, state_scale=15), '0')})
+        self.compare(low, pcm((10, 20, 30, 40, 70 * (i + 1) - 8388608, 80, 50, 60) for i in range(40)), 2)
 
     def test_matrix_order_and_bypass(self):
         data = surround(matrices=[(6, 1, 1, {0: -1, 6: 2}), (1, 0, 1, {2: -1, 6: 1})],

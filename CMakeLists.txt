@@ -8,6 +8,7 @@ set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 option(OOA_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(OOA_BUILD_IO "Build the file I/O C API with the native AC-3 / E-AC-3 decoder" ON)
+option(OOA_EXPERIMENTAL_TRUEHD_FIR_STATE "Interpret explicit TrueHD FIR history using the IIR syntax" OFF)
 option(OOA_BUILD_FUZZERS "Link the parser fuzz targets with libFuzzer (Clang)" OFF)
 option(OOA_EAC3_NATIVE "Decode AC-3 and E-AC-3 with the native KISS FFT backend" OFF)
 set(OOA_EAC3_AHT_TABLES_DIR "" CACHE PATH "Optional VQ tables from tools/extract_eac3_aht.py")
@@ -67,6 +68,10 @@ set_target_properties(ooa PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME ooa_core)
 target_include_directories(ooa PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
 )
+
+if(OOA_EXPERIMENTAL_TRUEHD_FIR_STATE)
+    target_compile_definitions(ooa PRIVATE OOA_EXPERIMENTAL_TRUEHD_FIR_STATE)
+endif()
 
 if(OOA_ENABLE_SANITIZERS)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")

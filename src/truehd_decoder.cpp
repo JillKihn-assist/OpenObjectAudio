@@ -50,11 +50,18 @@ template <FilterKind Kind> struct Filter {
         const auto scale = 1 << scale_bits;
         for (unsigned i = 0; i < order; ++i) coefficients[i] = s.signed_field(width) * scale;
         if (!s.read(1)) return;
-        if (!feedback) throw Failure{"unsupported_filter_state"};
+#ifndef OOA_EXPERIMENTAL_TRUEHD_FIR_STATE
+        if constexpr (!feedback) throw Failure{"unsupported_filter_state"};
+#endif
+        // The experimental FIR interpretation uses the IIR state syntax,
+        // newest first. Its history holds signed 24-bit reconstructed samples.
         const auto state_width = s.read(4);
         const auto state_scale = 1 << s.read(4);
-        for (unsigned i = 0; i < order; ++i)
-            history[i] = state_width ? s.signed_field(state_width) * state_scale : 0;
+        for (unsigned i = 0; i < order; ++i) {
+            const auto value = state_width ? s.signed_field(state_width) * state_scale : 0;
+            if (!feedback && (value < -8388608 || value > 8388607)) throw Failure{"filter_state_out_of_range"};
+            history[i] = value;
+        }
     }
 
     std::int64_t dot() const {

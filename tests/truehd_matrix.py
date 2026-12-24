@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Self-authored FBA vectors for two-substream compatibility presentations."""
+import os
 import subprocess
 import sys
 import tempfile
@@ -7,6 +8,9 @@ import unittest
 from pathlib import Path
 
 from truehd_probe import four, major, polynomial_mod, unit, word
+
+
+EXPECT_FIR_STATE = os.environ.get('OOA_TEST_EXPERIMENTAL_TRUEHD_FIR_STATE') == '1'
 
 
 def predictor(coefficients, *, precision=8, scale=0, state=None, state_bits=9, state_scale=0):
