@@ -86,6 +86,7 @@ struct Ac4Presentation {
 
 struct Ac4Inspection : Ac4Result {
     std::size_t toc_bytes{}; // Byte-aligned TOC, excluding sync and size fields.
+    std::optional<std::uint16_t> program_id{}; // short_program_id, bitstream version 2 only.
     std::vector<Ac4Presentation> programs{};
     std::vector<Ac4Group> groups{};
     std::vector<Ac4Substream> substreams{};

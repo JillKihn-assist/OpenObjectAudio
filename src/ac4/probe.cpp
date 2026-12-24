@@ -445,8 +445,8 @@ class Directory {
     void presentations() {
         const bool grouped = frame.bitstream_version == 2;
         if (grouped && read()) {
-            (void)read(16);
-            if (read()) skip_bytes(16);
+            out.program_id = static_cast<std::uint16_t>(read(16));
+            if (read()) skip_bytes(16); // program_uuid
         }
         account(frame.presentations);
         for (unsigned i = 0; i < frame.presentations; ++i) {
