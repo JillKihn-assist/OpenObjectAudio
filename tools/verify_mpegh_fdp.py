@@ -7,9 +7,11 @@ Fraunhofer mpeghdec 4448b69 (mpeghDecoder, mhm1 MP4 in, 24-bit WAVE out) decode
 the authored streams to CICP 2, or the one-SCE streams to CICP 1. OOA decodes
 the same access units. Neither decoder runs in CTest; build them outside the
 source tree. Object streams are rendered by both decoders, so their dry object
-signals are compared only within tests/mpegh_fdp.py.
+signals are compared only within tests/mpegh_fdp.py. The ORDER variants keep
+the quantized spectra fixed to isolate FDP, TNS and the tns_on_lr flag.
 """
 import argparse
+from dataclasses import replace
 from pathlib import Path
 import struct
 import subprocess
@@ -21,15 +23,37 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 
+from author_mpegh_fdp import Writer  # noqa: E402
+from extract_mpegh_aac import Tables  # noqa: E402
+from fixtures.mpegh_fd import align  # noqa: E402
 from fixtures import mpegh_bed  # noqa: E402
 from fixtures import mpegh_fdp_vectors as vectors  # noqa: E402
 from mpegh_mp4 import STEREO, SYNC, packet, wrap  # noqa: E402
 
-MONO = mpegh_bed.config(1)
-# (vectors, configuration, reader options, CICP layout of the decoded PCM)
-CASES = {name: (STEREO, {}, 2) for name in ('VOICED', 'SWITCHES', 'NARROW', 'TRANSITIONS', 'ORDER', 'LIMITS')}
-CASES.update({name: (MONO, dict(bed=True), 1)
-              for name in ('MONO_LOW', 'MONO_LOW_MIRROR', 'MONO_HIGH', 'MONO_SWITCH')})
+
+def order_variant(tables, *, fdp=True, tns=True, tns_on_lr=False):
+    writer = Writer(tables)
+    aus = []
+    for _, frame in vectors.ORDER:
+        if not fdp:
+            frame = replace(frame, channels=tuple(replace(ch, fdp=None) for ch in frame.channels))
+        if not tns:
+            frame = replace(frame, tns=(None, None))
+        aus.append(align(writer.frame(frame, tns_on_lr=tns_on_lr)))
+    return aus
+
+
+def cases():
+    """Yield name, AU payloads, configuration, reader options and target CICP layout."""
+    for name in ('VOICED', 'SWITCHES', 'NARROW', 'TRANSITIONS', 'ORDER', 'LIMITS'):
+        yield name, [bytes.fromhex(code) for code, _ in getattr(vectors, name)], STEREO, {}, 2
+    for name in ('MONO_LOW', 'MONO_LOW_MIRROR', 'MONO_HIGH', 'MONO_SWITCH'):
+        yield name, [bytes.fromhex(code) for code, _ in getattr(vectors, name)], mpegh_bed.config(1), dict(bed=True), 1
+
+    tables = Tables()
+    yield 'ORDER_NO_FDP', order_variant(tables, fdp=False), STEREO, {}, 2
+    yield 'ORDER_NO_TNS', order_variant(tables, tns=False), STEREO, {}, 2
+    yield 'ORDER_LR', order_variant(tables, tns_on_lr=True), STEREO, {}, 2
 
 
 def wave(path):
@@ -54,10 +78,9 @@ def main():
     sys.path.insert(0, str(ROOT / 'python'))
     import ooa
     library = ooa.Library(args.library)
-    for name, (config, options, cicp) in CASES.items():
+    for name, aus, config, options, cicp in cases():
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            aus = [bytes.fromhex(code) for code, _ in getattr(vectors, name)]
             with library.mpegh_reader(input_mode='access_unit', raw_config=config, **options) as reader:
                 ours = np.array([x for block in reader.decode(aus) for x in block.pcm]).reshape(len(aus) * 1024, cicp)
             (work / 'in.mhas').write_bytes(SYNC + packet(1, config) + b''.join(packet(2, au) for au in aus))
