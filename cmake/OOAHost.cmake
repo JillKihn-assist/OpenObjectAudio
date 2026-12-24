@@ -600,6 +600,15 @@ if(BUILD_TESTING)
         set_target_properties(ooa_stream_lifetime_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME ooa.stream_lifetime COMMAND ooa_stream_lifetime_tests
             "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
+        # Seeks with 0 to 4 AUs of pre-roll, cancellations, target switches,
+        # JOC restarts and resets in a seeded order; an iteration count runs
+        # the long version and records process memory.
+        add_executable(ooa_joc_soak_tests tests/joc_soak_tests.cpp)
+        target_compile_features(ooa_joc_soak_tests PRIVATE cxx_std_20)
+        target_link_libraries(ooa_joc_soak_tests PRIVATE ooa_shared)
+        set_target_properties(ooa_joc_soak_tests PROPERTIES CXX_EXTENSIONS OFF)
+        add_test(NAME ooa.joc_soak COMMAND ooa_joc_soak_tests
+            "${PROJECT_SOURCE_DIR}/tests/c_api_room.ec3")
         # A player through ooa.h alone; the installed SDK builds the same host (tests/installed).
         add_executable(ooa_player_host tests/player_host.c)
         target_compile_features(ooa_player_host PRIVATE c_std_11)
@@ -856,7 +865,7 @@ if(OOA_ENABLE_SANITIZERS)
             ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player ooa_scene_c_api_tests
             ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
             ooa_iamf_host_c_api_tests ooa_iamf_native_aac
-            ooa_stream_lifetime_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_io_host_tests ooa_cli ooa_cli_fixture)
+            ooa_stream_lifetime_tests ooa_joc_soak_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_io_host_tests ooa_cli ooa_cli_fixture)
         if(TARGET ${ooa_consumer})
             target_compile_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
             target_link_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined)
