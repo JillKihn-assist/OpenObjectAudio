@@ -12,6 +12,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'python')]
+from ac4_group_timing import properties  # noqa: E402
 from fixtures.ac4_adaptive import packet, timing  # noqa: E402
 from fixtures.ac4_hfr import RATES, fragment  # noqa: E402
 from ooa import Library  # noqa: E402
@@ -194,17 +195,26 @@ def splice_clocks(library, executable):
     for index, fraction in ((8, 2), (11, 2), (11, 4)):
         samples = (800, 801, 801, 801, 801) if index == 8 else (400, 400, 401, 400, 401)
         unit = packet(5, True, 0, index=RATES[index, fraction], triple=True, wet=True)
+        # Full has six dynamic signals and LFE. In the splice frame,
+        # schedule a second update inside fragment two on every phase.
+        factor = 28 if index == 8 else 15
+        splice = packet(5, True, 0, index=RATES[index, fraction], triple=True, wet=True,
+                        umx=timing(21, (1, 2), (factor, 1)) + properties(range(56, 62), True, twice=True))
+        offsets = ((53,), (53, 21 + 32 * factor), (53,))
+        quiet = packet(5, True, 0, index=RATES[index, fraction], triple=True, wet=True, silence='all',
+                       dmx=timing(0), umx=timing(0))
         for prior in range(0, 5 * fraction, fraction):
             for resume in range(1, 5 * fraction, fraction):
                 follow = resume + fraction - 1
                 counters = [*range(prior, prior + fraction), 0, *range(resume, follow + fraction)]
                 parts = (fragment(unit, index, fraction, prior)
-                         + fragment(unit, index, fraction, 0, next_seq=resume)
+                         + fragment(splice, index, fraction, 0, next_seq=resume)
                          + fragment(unit, index, fraction, follow))
                 with library.ac4_reader(ajoc='adaptive', hfr=True) as reader:
-                    actual = [b.frames for b in reader.decode(parts)]
+                    blocks = list(reader.decode(parts))
+                actual = [b.frames for b in blocks]
                 data = b''.join(parts)
-                frames, _, _ = reference(executable, 'full', data, fraction)
+                frames, visible, _ = reference(executable, 'full', data, fraction)
                 lengths = [f[2] for f in frames]
                 # Zero inherits the next phase. OOA follows the transmitted
                 # counters from the second fragment. The pinned reference
@@ -218,9 +228,36 @@ def splice_clocks(library, executable):
                 if actual != expected or lengths != [expected[0], whole, expected[2]]:
                     raise AssertionError(f'Splice {index} {counters}: ICL {lengths}, OOA {actual}, '
                                          f'transmission {expected}, whole frame {whole}')
+                # Silent units drain the reference's delayed updates. Both
+                # libraries place each update at the same offset in its frame,
+                # so only the frames after the splice move by the length gap.
+                drain = b''.join(part for k in range(1, 5)
+                                 for part in fragment(quiet, index, fraction, follow + k * fraction))
+                longer, later, _ = reference(executable, 'full', data + drain, fraction)
+                if longer[:len(frames)] != frames or later[:len(visible)] != visible:
+                    raise AssertionError(f'Splice {index} {counters}: continuation changed earlier output')
+                ours = []
+                for i, b in enumerate(blocks):
+                    updates = [(u.sample_offset, u.signal_index) for u in b.object_updates]
+                    if (b.start_sample != sum(actual[:i]) or b.object_count != 7 or
+                            updates != [(t, c) for t in offsets[i] for c in range(7)]):
+                        raise AssertionError(f'Splice {index} {counters}: unexpected OOA updates in frame {i}')
+                    ours.extend((b.start_sample + t, c) for t, c in updates)
+                if len(later) != len(ours):
+                    raise AssertionError(f'Splice {index} {counters}: ICL updates {len(later)}/{len(ours)}')
+                gap = actual[1] - lengths[1]
+                lags = [(t - o, c) for (t, c, *_), (o, _) in zip(later, ours)]
+                wanted = [(frames[0][3] - gap * (o >= sum(actual[:2])), c) for o, c in ours]
+                if lags != wanted:
+                    raise AssertionError(f'Splice {index} {counters}: update lags {sorted(set(lags))}')
+                # Both readings use the inherited phase for the first fragment.
+                # They part at the second one unless it resumes on the next phase.
+                relock = actual[0] + samples[phase % 5] if (resume - phase) % 5 != 1 else None
                 rows.append(dict(index=index, fraction=fraction, counters=counters,
                                  sha256=sha256(data).hexdigest(), ooa=actual, icl=lengths,
-                                 match=actual == lengths))
+                                 match=actual == lengths, relock_sample=relock,
+                                 continuation_sha256=sha256(drain).hexdigest(),
+                                 updates=len(ours), metadata_lags=sorted({lag for lag, _ in lags})))
     return rows
 
 
@@ -281,6 +318,7 @@ def main():
     if args.hfr:
         report['splice_clocks'] = splice_clocks(library, args.icl.resolve())
         report['summary']['splice_clock_differences'] = sum(not r['match'] for r in report['splice_clocks'])
+        report['summary']['splice_relocks'] = sum(r['relock_sample'] is not None for r in report['splice_clocks'])
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
     print(json.dumps(report['summary'], indent=2))
 
