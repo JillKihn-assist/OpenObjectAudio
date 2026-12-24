@@ -1944,7 +1944,7 @@ void earcons(Input& input, std::FILE* output, std::ostream& summary) {
 
 #ifdef OOA_HAVE_DTS_ACE
 constexpr std::string_view ace_refinements[]{"per-band", "per-bin", "per-bin-tail"};
-constexpr std::string_view ace_partitions[]{"joint", "component", "centered"};
+constexpr std::string_view ace_partitions[]{"joint", "component", "centered", "slot"};
 
 std::vector<SpeakerRole> ace_source_order(std::string_view names) {
     std::vector<SpeakerRole> source;
@@ -2421,7 +2421,7 @@ constexpr const char* usage =
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
     "Use --ace-masking peak (default) or envelope (experimental) for allocation models 0, 2 and 3.\n"
     "Use --ace-lts-flag reuse (default) or change (Table 9-41) for long-term prediction.\n"
-    "Use --ace-partition joint (default), component or centered (experimental) for vector splits.\n"
+    "Use --ace-partition joint (default), component, centered or slot (experimental) for vector splits.\n"
     "Use --ace-source-order NAME,NAME,... with inspect or decode. Use _ for unknown slots.\n"
     "Complete bindings export in declared order. Partial bindings keep coded order.\n"
     "Use --ace-trace FILE to write per-stream allocation diagnostics to a new JSON Lines file.\n"
@@ -2690,7 +2690,7 @@ int ooa_streams_main(int argc, char** argv) {
         if (decoding && ace && !partition && std::string_view(argv[i]) == "--ace-partition") {
             const auto mode = std::ranges::find(ace_partitions, std::string_view(argv[i + 1]));
             if (mode == std::end(ace_partitions)) {
-                std::cerr << "expected joint, component or centered for ACE partition\n";
+                std::cerr << "expected joint, component, centered or slot for ACE partition\n";
                 return 2;
             }
             partition = static_cast<dts::ace::Partition>(mode - ace_partitions);

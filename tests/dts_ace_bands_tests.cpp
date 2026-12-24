@@ -139,8 +139,8 @@ void mid_side() {
     // The same Q=6 code for two 8-bin components uses seven dimensions
     // per normalized vector. A six-bit difference leaves 8 and 13 bits.
     // Side has five positive pulses in bin 0, mid three negative in bin 7.
-    // Both experiments keep the outer M/S index in direct order.
-    for (const auto mode : {Partition::component, Partition::centered}) {
+    // All three experiments keep the outer M/S index in direct order.
+    for (const auto mode : {Partition::component, Partition::centered, Partition::slot}) {
         auto component = stereo(3);
         component.options.partition = mode;
         component.alloc[0] = 24;

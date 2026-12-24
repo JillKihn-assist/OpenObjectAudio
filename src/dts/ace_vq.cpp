@@ -134,7 +134,12 @@ bool decode(Bits& bits, Stream& stream, unsigned budget, unsigned remaining, uns
     budget = std::min(budget, remaining);
     if (n >= 4 && depth <= 3u + stream.highres && budget > split_limit(stream, n)) {
         const auto start = bits.used();
-        const auto mode = stream.short_frame || stream.highres ? stream.direct_partition() : stream.options.partition;
+        // Experimental slot order: centre-map only nodes that cover one
+        // time slot (Table 9-92 num_blocks), in either window.
+        const bool centered = !stream.highres &&
+            ((stream.options.partition == Partition::slot && blocks == 1) ||
+             (stream.options.partition == Partition::centered && !stream.short_frame));
+        const auto mode = centered ? Partition::centered : stream.direct_partition();
         auto [first, second, left, right, final] = partition(bits, budget, n, log_size, mode);
         remaining -= bits.used() - start;
         auto a = out.first((n + 1) / 2);
@@ -186,7 +191,7 @@ Split partition(Bits& bits, unsigned budget, unsigned n, double log_size, Partit
     const auto q = levels(budget, n, log_size);
     const auto start = bits.used();
     const auto rank = bits.uniform(q + 1);
-    // Experimental long-window order. Table 8-22 puts equal norms
+    // Experimental centered order. Table 8-22 puts equal norms
     // first. Table 9-94 itself describes direct indices.
     const auto index = mode == Partition::centered ? center_map(q + 1, q / 2, rank) : rank;
     const auto available = budget - (bits.used() - start);

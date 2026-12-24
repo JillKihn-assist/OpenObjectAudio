@@ -205,6 +205,27 @@ void centered_order() {
     }
 }
 
+void slot_order() {
+    // Rank zero at the two-block root selects the right half. Its single
+    // block splits equally in either window. High resolution keeps rank
+    // zero as a right endpoint at both depths.
+    const std::uint8_t zero[9]{};
+    Stream s;
+    s.options.partition = Partition::slot;
+    for (bool high : {false, true}) {
+        for (bool short_frame : {false, true}) {
+            s.highres = high;
+            s.short_frame = short_frame;
+            Bits bits(zero);
+            std::array<float, 8> x;
+            read_vector(bits, s, 0, 68, 68, 2, 1, x);
+            near(x[4], high ? 0 : std::sqrt(.5));
+            near(x[6], high ? 1 : std::sqrt(.5));
+            near(energy(x), 1);
+        }
+    }
+}
+
 void sparse_bands() {
     Stream stream;
     std::array<float, 32> x;
@@ -273,6 +294,7 @@ int main() {
     splits();
     one_sided_splits();
     centered_order();
+    slot_order();
     sparse_bands();
     budgets(Partition::joint);
     budgets(Partition::component);
