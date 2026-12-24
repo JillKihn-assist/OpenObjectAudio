@@ -14,8 +14,15 @@ namespace ooa::detail::psr {
 // Clang can keep the intermediate gains in the ray consumer and contract
 // both dense and indexed accumulation alike. GCC on arm64 contracts only
 // the dense loop at -O3, so keep that loop for every ray there.
+//
+// With SSE2 double precision and no FMA, neither compiler can contract
+// either loop, and both accumulate the same gains in the same order. GCC
+// then gets the same forced inlining and indexed accumulation as Clang.
+// GCC has no statement-level form, so OOA_PSR_INLINE_CALL is empty there.
+// MSVC is opt-in until its output is compared with the dense loop.
 #if defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && __has_cpp_attribute(clang::always_inline)
 #define OOA_PSR_INLINE [[clang::always_inline]]
+#define OOA_PSR_INLINE_CALL [[clang::always_inline]]
 inline constexpr bool sparse_triangles = true;
 #if defined(__aarch64__) && defined(FP_FAST_FMA) && __has_builtin(__builtin_elementwise_fma) && \
     __has_builtin(__builtin_reduce_min) && __has_builtin(__builtin_reduce_max) && \
@@ -23,8 +30,24 @@ inline constexpr bool sparse_triangles = true;
      (__has_builtin(__builtin_elementwise_min) && __has_builtin(__builtin_elementwise_max)))
 #define OOA_PSR_PAIRED
 #endif
+#elif defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && defined(__GNUC__) && \
+    defined(__x86_64__) && defined(__SSE2_MATH__) && !defined(__FMA__) && !defined(__FMA4__) && \
+    !defined(__FP_FAST_FMA) && __has_cpp_attribute(gnu::always_inline)
+#define OOA_PSR_INLINE [[gnu::always_inline]]
+#define OOA_PSR_INLINE_CALL
+inline constexpr bool sparse_triangles = true;
+#elif defined(OOA_PSR_MSVC_FORCEINLINE) && defined(_MSC_VER) && !defined(__clang__) && \
+    (defined(_M_X64) || defined(_M_IX86)) && !defined(__AVX2__) && __has_cpp_attribute(msvc::forceinline)
+#define OOA_PSR_INLINE [[msvc::forceinline]]
+#if __has_cpp_attribute(msvc::forceinline_calls)
+#define OOA_PSR_INLINE_CALL [[msvc::forceinline_calls]]
+#else
+#define OOA_PSR_INLINE_CALL
+#endif
+inline constexpr bool sparse_triangles = true;
 #else
 #define OOA_PSR_INLINE
+#define OOA_PSR_INLINE_CALL
 inline constexpr bool sparse_triangles = false;
 #endif
 

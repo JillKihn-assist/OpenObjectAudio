@@ -252,11 +252,15 @@ def render(lib, layout, case, args):
     us = sum(timings)
     return {"abi": lib.abi, "blocks": len(blocks), "samples": samples, "warmup_block_us": cold_us,
             "median_block_us": statistics.median(timings), "max_block_us": max(timings),
+            "p99_block_us": sorted(timings)[math.ceil(.99 * len(timings)) - 1],
             "over_budget_blocks": over_budget, "max_overrun_us": largest_overrun / (RATE * 1000),
             "max_overrun_start_sample": overrun_start, "max_overrun_thread_us": overrun_cpu,
             "thread_over_budget_blocks": cpu_over_budget, "max_thread_us": max(thread),
             "us_per_sample": us / samples, "cpu_us_per_sample": sum(b["cpu_us"] for b in blocks) / samples,
             "thread_us_per_sample": sum(thread) / samples,
+            # Process CPU outside the calling thread: batch helpers, if any.
+            "helper_us_per_sample": sum(b["cpu_us"] - b["thread_us"] for b in blocks) / samples,
+            "max_cpu_us": max(b["cpu_us"] for b in blocks),
             "render_seconds_per_audio_second": us * RATE / (samples * 1e6),
             "host_peak_mib": peak_mib(), "pcm_sha256": hashlib.sha256(pcm).hexdigest(),
             "planar_pcm_sha256": planar_digest(pcm, CHANNELS[layout], blocks),
@@ -304,6 +308,8 @@ def main():
                 row["speedup"] = reference["us_per_sample"] / actual["us_per_sample"]
                 row["bit_identical"] = reference["pcm_sha256"] == actual["pcm_sha256"]
                 row["max_abs_delta"] = 0 if row["bit_identical"] else max(abs(a - b) for a, b in zip(pcm, expected))
+                row["relative_rms_error"] = 0 if row["bit_identical"] else math.sqrt(
+                    math.fsum((a - b) ** 2 for a, b in zip(pcm, expected)) / math.fsum(x * x for x in expected))
             results.append(row)
     print(json.dumps({"sample_rate": RATE, "timing": "ctypes.renderer_process" if args.native else "Renderer.process",
                       "synthetic_cycles": args.cycles, "library": args.library, "reference": args.reference,

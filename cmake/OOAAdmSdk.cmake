@@ -15,7 +15,7 @@ target_compile_definitions(ooa_adm_shared PRIVATE OOA_ADM_CPP_BUILD INTERFACE OO
 target_include_directories(ooa_adm_shared PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-target_link_libraries(ooa_adm_shared PRIVATE ooa_adm_timeline ooa_bw64_source ooa_libear)
+target_link_libraries(ooa_adm_shared PRIVATE ooa_adm_timeline ooa_bw64_source ooa_libear ooa_psr_options)
 target_include_directories(ooa_adm_shared SYSTEM PRIVATE "${ooa_bw64_include}")
 set_target_properties(ooa_adm_shared PROPERTIES
     OUTPUT_NAME ooa_adm

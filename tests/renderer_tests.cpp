@@ -2237,6 +2237,15 @@ void point_spread_segments() {
 void psr_motion() {
     auto setup = EarRenderer::create(seven_one_four_target(), 48000, 7, {.psr_auto = true});
     check(bool(setup.renderer), "PSR renderer");
+    // Uncontrolled physical points can switch to an ADM update within
+    // the same frame. A point has no spread to integrate ahead.
+    const ObjectState physical{{0, 1, 0}};
+    const AdmPolarState adm{30, 0, 1};
+    auto mixed = point(0, 2, PhysicalRamp{0, 0, physical, physical});
+    std::get<MonoObject>(mixed.elements[0].content).updates.emplace_back(AdmPolarRamp{1, 1, adm, adm});
+    const auto transition = render(*setup.renderer, mixed);
+    close(transition.planes[2][0], 1, 1e-6, "PSR centre point before ADM update");
+    close(transition.planes[0][1], 1, 1e-6, "ADM front left following PSR point");
     // A later crossing through the listener must not mask the current
     // sample's gain overflow when evaluating two cap centres together.
     PhysicalRamp crossing{0, 2, {{0, 1, .1}, 1e100}, {{0, -1, -.1}, 1}};
