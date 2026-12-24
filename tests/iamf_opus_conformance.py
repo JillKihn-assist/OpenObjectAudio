@@ -28,6 +28,13 @@ CASES = [
     ("test_000035.iamf", "test_000035_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
     ("test_000212.iamf", "test_000212_rendered_id_42_sub_mix_0_layout_1.wav", 42, "2.0"),
     ("test_000216.iamf", "test_000216_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
+    # Scalable channel elements (2880 and 960 samples per frame) and mixed elements.
+    ("test_000049.iamf", "test_000049_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
+    ("test_000049.iamf", "test_000049_rendered_id_42_sub_mix_0_layout_1.wav", 42, "5.1"),
+    ("test_000087.iamf", "test_000087_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
+    ("test_000087.iamf", "test_000087_rendered_id_42_sub_mix_0_layout_1.wav", 42, "5.1"),
+    ("test_000123.iamf", "test_000123_rendered_id_42_sub_mix_0_layout_0.wav", 42, "2.0"),
+    ("test_000123.iamf", "test_000123_rendered_id_42_sub_mix_0_layout_1.wav", 42, "7.1.4"),
 ]
 MIN_PSNR_DB = 30.0
 PEAK = 65535
@@ -35,6 +42,8 @@ PEAK = 65535
 
 def channels_of(path):
     with FloatWave(path) as wave:
+        if wave.sample_rate != 48000:
+            raise ValueError(f"{path}: expected 48000 Hz, got {wave.sample_rate}")
         values = floats(wave.read(wave.frames))
         return [values[c::wave.channels] for c in range(wave.channels)]
 
@@ -50,7 +59,7 @@ def mean_psnr(output, reference, lag):
         n = len(expected)
         squares = sum((pcm16(actual[i + lag]) - round(expected[i] * 32768)) ** 2
                       for i in range(max(0, -lag), min(n, n - lag)))
-        mse = squares / n
+        mse = squares / (n - abs(lag))
         total += math.inf if mse == 0 else 10 * math.log10(PEAK ** 2 / mse)
     return total / len(reference)
 

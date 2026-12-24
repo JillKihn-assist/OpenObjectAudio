@@ -601,6 +601,224 @@
           "equals": 300
         }
       ]
+    },
+    {
+      "id": "test_000036-presentation-42-stereo",
+      "input": {
+        "asset": "test_000036"
+      },
+      "command": [
+        "render",
+        "{input}",
+        "--presentation",
+        "42",
+        "--target",
+        "2.0",
+        "--output",
+        "{output}"
+      ],
+      "segments": [
+        {
+          "sample_rate": 48000,
+          "samples": 240000,
+          "speakers": [
+            "front_left",
+            "front_right"
+          ],
+          "reference": {
+            "kind": "independent",
+            "asset": "test_000036_p42_stereo"
+          },
+          "pcm": {
+            "mode": "tolerance",
+            "max_abs_error": 6.2e-05,
+            "rms_error": 3e-05
+          }
+        }
+      ],
+      "metadata": [
+        {
+          "type": "input",
+          "path": "presentation",
+          "equals": 42
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.element_id",
+          "equals": 300
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.channels",
+          "equals": 2
+        }
+      ]
+    },
+    {
+      "id": "test_000402-presentation-42-stereo",
+      "input": {
+        "asset": "test_000402"
+      },
+      "command": [
+        "render",
+        "{input}",
+        "--presentation",
+        "42",
+        "--target",
+        "2.0",
+        "--output",
+        "{output}"
+      ],
+      "segments": [
+        {
+          "sample_rate": 48000,
+          "samples": 240000,
+          "speakers": [
+            "front_left",
+            "front_right"
+          ],
+          "reference": {
+            "kind": "independent",
+            "asset": "test_000402_p42_stereo"
+          },
+          "pcm": {
+            "mode": "tolerance",
+            "max_abs_error": 6.2e-05,
+            "rms_error": 3e-05
+          }
+        }
+      ],
+      "metadata": [
+        {
+          "type": "input",
+          "path": "presentation",
+          "equals": 42
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.element_id",
+          "equals": 300
+        },
+        {
+          "type": "configuration",
+          "path": "elements.1.element_id",
+          "equals": 301
+        }
+      ]
+    },
+    {
+      "id": "test_000086-presentation-42-stereo",
+      "input": {
+        "asset": "test_000086"
+      },
+      "command": [
+        "render",
+        "{input}",
+        "--presentation",
+        "42",
+        "--target",
+        "2.0",
+        "--output",
+        "{output}"
+      ],
+      "segments": [
+        {
+          "sample_rate": 48000,
+          "samples": 240000,
+          "speakers": [
+            "front_left",
+            "front_right"
+          ],
+          "reference": {
+            "kind": "independent",
+            "asset": "test_000086_p42_stereo"
+          },
+          "pcm": {
+            "mode": "tolerance",
+            "max_abs_error": 6.2e-05,
+            "rms_error": 3e-05
+          }
+        }
+      ],
+      "metadata": [
+        {
+          "type": "input",
+          "path": "presentation",
+          "equals": 42
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.element_id",
+          "equals": 300
+        },
+        {
+          "type": "configuration",
+          "path": "elements.1.element_id",
+          "equals": 301
+        }
+      ]
+    },
+    {
+      "id": "test_000226-presentation-42-7.1.4",
+      "input": {
+        "asset": "test_000226"
+      },
+      "command": [
+        "render",
+        "{input}",
+        "--presentation",
+        "42",
+        "--target",
+        "7.1.4",
+        "--output",
+        "{output}"
+      ],
+      "segments": [
+        {
+          "sample_rate": 48000,
+          "samples": 240000,
+          "speakers": [
+            "front_left",
+            "front_right",
+            "centre",
+            "lfe",
+            "side_left",
+            "side_right",
+            "rear_left",
+            "rear_right",
+            "top_front_left",
+            "top_front_right",
+            "top_rear_left",
+            "top_rear_right"
+          ],
+          "reference": {
+            "kind": "independent",
+            "asset": "test_000226_p42_7_1_4"
+          },
+          "pcm": {
+            "mode": "tolerance",
+            "max_abs_error": 6.2e-05,
+            "rms_error": 3e-05
+          }
+        }
+      ],
+      "metadata": [
+        {
+          "type": "input",
+          "path": "presentation",
+          "equals": 42
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.element_id",
+          "equals": 300
+        },
+        {
+          "type": "configuration",
+          "path": "elements.0.channels",
+          "equals": 12
+        }
+      ]
     }
   ]
 }

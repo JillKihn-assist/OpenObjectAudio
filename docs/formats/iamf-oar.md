@@ -255,7 +255,7 @@ libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的
 
 ## 一致性素材
 
-libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textproto` 编码，并附 iamf-tools 对各 presentation 与布局的参考渲染，许可为 BSD 3-Clause Clear 与 AOM 专利许可。[语料清单](../../tests/corpus/iamf-conformance.json)记录所用 44 个文件的来源、提交、许可、大小与 SHA-256，[校验清单](../../tests/corpus/iamf-conformance-verify.json)用 `tools/verify_audio.py` 把安装后的 CLI 输出与参考渲染比较：
+libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textproto` 编码，并附 iamf-tools 对各 presentation 与布局的参考渲染，许可为 BSD 3-Clause Clear 与 AOM 专利许可。[语料清单](../../tests/corpus/iamf-conformance.json)记录 77 个文件（24 个原始序列、22 个 MP4、31 个参考 WAVE）的来源、提交、许可、大小与 SHA-256，[校验清单](../../tests/corpus/iamf-conformance-verify.json)用 `tools/verify_audio.py` 把安装后的 CLI 输出与参考渲染比较：
 
 - `test_000409`：两个立体声 LPCM 元素，mix presentation 42 与 43 的元素 mix gain 不同；分别渲染到立体声，与各自参考比较，交换参考时两例都超出容差，说明选择确实改变输出；
 - `test_000818`：Base-Advanced profile 的单极坐标与双极坐标对象，presentation 42 渲染到立体声与 5.1.4（sound system D，顺序与 OAR 的 5.1.4 相同）；
@@ -266,6 +266,32 @@ libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textp
 Opus 素材 `test_000020`、`test_000023`、`test_000024`、`test_000035`、`test_000212` 与 `test_000216`（20、5、60 ms 帧，受限低延迟应用，单声道元素与五个子流的 5.1.2 元素，后两者两端都有裁剪）的参考渲染来自编码器的输入信号，不是同一批包的解码结果。[`tests/iamf_opus_conformance.py`](../../tests/iamf_opus_conformance.py) 因此采用 libiamf 自己对有损编码的规则（其 `run_decode_and_psnr_test.py`）：输出写成 16 位后，各声道对参考的 PSNR（峰值 65535）平均高于 30 dB；输出的声道数与长度与参考相同，偏移一个样本时 PSNR 下降。解码本身由 [Opus](#opus) 一节的独立参考对照验证。`test_000020`、`test_000023`（分片）与 `test_000212` 的 MP4 与各自的原始序列渲染出相同的文件。
 
 AAC-LC 素材由 iamf-tools 以 fdk-aac 编码（起始裁剪 2048 个样本），参考渲染同样来自编码器的输入。[`tests/iamf_aac_conformance.py`](../../tests/iamf_aac_conformance.py) 按同一规则比较：立体声元素 `test_000076`（原始序列、普通与分片 MP4）与末尾另裁 576 个样本的 `test_000090`，立体声层下加 5.1 层的可伸缩元素 `test_000092`（分别渲染到 2.0 与 5.1），一阶与三阶 Ambisonics 场景元素 `test_000093`、`test_000094`（mono 模式，渲染到 2.0），以及 Base-Advanced profile 下 AAC-LC 立体声元素与 LPCM 5.1.2 元素各占一个 sub-mix 的 `test_000848`。libiamf 标为无效的 `test_000091`（`audio_roll_distance` 为 0）以该原因被拒绝，不写出文件。这些素材的编码器与 `ooa.iamf_aac` 所用的不同，因此也核对了另一种编码器延迟下的裁剪。
+
+### 可伸缩声道与混合元素的剪辑边界
+
+以下七个序列均选择 presentation 42，采样率为 48 kHz，每声道有效样本数为 240000。帧长、首尾裁剪量和预滚动距离取自对应的 [iamf-tools 编码配置](https://github.com/AOMediaCodec/libiamf/tree/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests)。
+
+| 素材 | 编码与帧长 | 元素 | 首尾裁剪（样本） | 参考 PCM 对照目标 | 官方 MP4 对照目标 |
+| --- | --- | --- | --- | --- | --- |
+| `test_000036` | LPCM，512 | 立体声、5.1 两层 | 0 / 128 | 2.0、5.1 | 5.1 |
+| `test_000226` | LPCM，1024 | 5.1.2、7.1.4 两层，默认去混参数与输出增益 | 0 / 640 | 7.1.4 | 7.1.4 |
+| `test_000049` | Opus，2880 | 立体声、5.1 两层 | 312 / 1608 | 2.0、5.1 | 5.1 |
+| `test_000086` | LPCM，64 | 一阶 Ambisonics 与可伸缩 3.1.2/5.1.2 | 0 / 0 | 2.0 | 2.0 |
+| `test_000402` | LPCM，1024 | 5.1 与立体声 | 0 / 640 | 2.0、5.1 | 5.1 |
+| `test_000087` | Opus，960 | 可伸缩立体声/5.1 与立体声 | 312 / 648 | 2.0、5.1 | 5.1 |
+| `test_000123` | Opus，960 | 7.1.4 与三阶 Ambisonics | 312 / 648 | 2.0、7.1.4 | 7.1.4、双耳 |
+
+**参考 PCM**　LPCM 的 2.0 和 7.1.4 由校验清单按上文容差比较。[`test_000226` 的两层](https://github.com/AOMediaCodec/libiamf/blob/63cafdd9b2d7bdba08cfeec2f008718198d7362e/tests/test_000226.textproto)均设 `recon_gain_is_present_flag=0`。重建增益与目标布局缺少匹配层时的选层规则由 [`ooa.iamf_scalable`](#可伸缩声道元素) 单独验证。Opus 的六项对照使用上文的 PSNR 与单样本偏移判据。
+
+iamf-tools 的 5.1 WAVE 掩码 0x3F 将最后两路标为后置扬声器，CLI 按 BS.2051 系统 B 将 ±110° 两路标为 `surround_left` 和 `surround_right`。[`iamf_clip_boundaries.py`](../../tests/iamf_clip_boundaries.py) 单独核对 `test_000036` 与 `test_000402` 的原始序列、普通和分片 MP4，检查六路身份、采样率、帧数、最大绝对误差和每声道 RMS。每路输出须与同序号参考声道最吻合，整体 RMS 在向前或向后移动一个样本时须增大。
+
+**官方 MP4**　[`iamf_mp4_equivalence.py`](../../tests/iamf_mp4_equivalence.py) 对每个序列的普通和分片 MP4 分别比较 WAVE 字节、单元时间线、样本时长、解码时间、edit 和预滚动组。七个序列共 16 组对照。`test_000123` 的双耳输出含 8191 个滤波尾部样本，双耳的对照范围为封装间一致性。
+
+这三组 Opus 的分片 MP4 在首个 `tfdt` 中写入 312，唯一 edit 的 `segment_duration` 为 0。CLI 按音频帧 OBU 裁剪，渲染结果与普通 MP4 相同。脚本核对每个单元的 312 样本偏移，以及 `end` 行中对应的时间线差异数和 `edit_consistent=false`。
+
+**跨分片边界**　这七个官方分片文件各含一个 `moof`。脚本按普通 MP4 的 `stsz` 划分原始序列，核对 `mdat` 内容及 CLI 报告的单元字节位置。每个序列自封装为一个普通文件和四个分片文件，分别按每单元、每七单元、末单元独立、循环 1 至 5 单元分片。共 35 组，`test_000123` 使用双耳目标，其余目标与官方 MP4 对照相同。
+
+每个 MP4 样本对应一个时间单元，时长扣除末尾裁剪。普通文件的 `mdhd` 时长计入起始裁剪，`mvhd` 和 `tkhd` 时长均为有效样本数。edit 从起始裁剪处开始，长度为 240000。版本 2 的 `roll` 组描述显式覆盖全部样本。每份文件均须与原始序列渲染出逐字节相同的 WAVE，单元与写出区间相同，容器时间线差异为 0，edit 一致。
 
 ## 场景模型的缺口与消费者
 
