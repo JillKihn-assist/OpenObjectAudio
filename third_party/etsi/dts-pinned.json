@@ -13,5 +13,13 @@
     "format": "4096 x 4 signed Q13 int16le, 1024 x 32 signed Q4 int8, 512 signed Q23 int32le",
     "sha256": "9974520573cc2a4321ce7ec0647b167f18e2fef82d109784b163f377305ceaa0",
     "header_sha256": "090a011eceb7b3e60674662479b44173ee6c4b287b1adcb2f95c5dd2a200cfb7"
+  },
+  "vq_measurement_source": {
+    "name": "dcadec",
+    "project": "DTS Coherent Acoustics decoder",
+    "version": "0.2.0",
+    "url": "https://codeload.github.com/foo86/dcadec/tar.gz/refs/tags/v0.2.0",
+    "sha256": "ed9d207fde3e8d576f3af8b0d1235b3371e315175757173689104efcaebf0d44",
+    "license": "LGPL-2.1-or-later"
   }
 }

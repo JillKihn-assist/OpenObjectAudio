@@ -8,7 +8,7 @@ class Libooa < Formula
   license :cannot_represent
 
   depends_on "cmake" => [:build, :test]
-${measurement}  depends_on "poppler" => :build
+  depends_on "poppler" => :build
   depends_on "python" => [:build, :test]
   depends_on :macos
 
@@ -27,7 +27,8 @@ $resources
       pins.each do |pin|
         archive = materials/pin.fetch("sha256")
         if pin.key?("generator") && resources.none? { |res| res.name == pin.fetch("name") }
-          system "python3", "-B", pin.fetch("generator"), archive
+          source = resource(pin.fetch("measurement_source").fetch("name")).cached_download
+          system "python3", "-B", pin.fetch("generator"), archive, "--dcadec-archive", source
           next
         end
 

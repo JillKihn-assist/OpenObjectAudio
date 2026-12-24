@@ -43,7 +43,7 @@ jobs:
       - name: Prepare the read SDK materials
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
+          sudo apt-get install -y --no-install-recommends poppler-utils
           bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config read
 
       - name: Identify runner image

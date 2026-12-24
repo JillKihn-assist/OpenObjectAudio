@@ -2,9 +2,9 @@
 
 [`tools/build_sdk.py`](../tools/build_sdk.py) 默认构建 `full` SDK。`build` 构建固定依赖和 libooa，运行 CTest，将 SDK 安装到临时目录，迁移后通过独立消费测试再交付。`package` 从对应的 Release 安装目录和构建报告生成候选包。`materials`、`prepare`、`build` 和 `package` 省略 `--config` 时均选择 `full`。
 
-`read` 和 `full` 默认包含原生 AC-3 / E-AC-3、AHT 矢量表与 DTS Core、VQ、HRA 和 Express。`libooa` 直接接收编码数据。`libooa_io` 与 CLI 共用[原生读取器](#原生文件读取)解析 MOV、MP4 和 Matroska。标准构建无需 FFmpeg 源码，SDK 和 CLI 均无需 FFmpeg 运行库。
+`read` 和 `full` 默认包含原生 AC-3 / E-AC-3、AHT 矢量表与 DTS Core、VQ、HRA 和 Express。`libooa` 直接接收编码数据。`libooa_io` 与 CLI 共用[原生读取器](#原生文件读取)解析 MOV、MP4 和 Matroska。标准构建和常规 CI 均无需 FFmpeg 命令或源码，SDK 和 CLI 也无需 FFmpeg 运行库。
 
-两种配置均需 Poppler 的 `pdftotext` 提取 ETSI 表。`packaging/fetch_materials.sh` 优先复用按摘要命名的材料或 `core-vq.bin`。缺少 [DTS 测量表](#adpcm高频-vq-和-xll-低频参考)时，脚本通过本机 `ffmpeg` 测量自写信号。可在另一台机器准备材料，复制后用 `build_sdk.py materials --config full --check DIR` 核验。
+两种配置均需 Poppler 的 `pdftotext` 提取 ETSI 表。[材料脚本](../packaging/fetch_materials.sh)优先复用[已校验的 DTS 测量表](#adpcm高频-vq-和-xll-低频参考)，仅在缺表时编译 dcadec 进行测量。可在另一台机器准备材料，复制后用 `python3 -B tools/build_sdk.py materials --config full --check DIR` 核验。
 
 直接运行 CMake 且省略依赖前缀时构建核心功能。`OOA_BUILD_STREAMS=OFF` 可关闭独立码流模块。使用 `cmake --install <构建目录> --component stream-tools --prefix <目标目录>` 单独安装码流工具，改用 `--component transport` 安装传输接口。macOS 宿主另可安装 [coreaudio-ac3](formats/hdmi.md#macos-iec-输出适配器) 组件，链接 `OOA::coreaudio_ac3`。Windows 宿主可在安装 `transport` 后安装 [wasapi](formats/wasapi.md) 组件，链接 `OOA::wasapi`。详见[码流工具](formats/dts.md)与[传输 C 接口](TRANSPORT_API.md)。
 
@@ -47,10 +47,10 @@ cmake --install /tmp/ooa-sdk/build/core-release --component stream-tools --prefi
 
 #### ADPCM、高频 VQ 和 XLL 低频参考
 
-`--with-dts-vq` 包含 `--with-dts-core`，并使用本地测量文件。先在备有 FFmpeg 命令行的机器上运行一次[测量脚本](../tools/measure_dts_vq.py)，把结果与 PDF 一起放入材料目录。只需传递这两份材料就能离线构建原生 SDK。生成过程与[校验方法](../third_party/etsi/README.md#dts-core-响应测量)可复现。
+`--with-dts-vq` 包含 `--with-dts-core`。下例的 Core SDK 只需 TS 102 114 PDF 和 [DTS 响应测量文件](../third_party/etsi/README.md#dts-core-响应测量)。材料脚本按固定摘要核验并复用以 SHA-256 命名的测量文件或 `core-vq.bin`。两者都缺少时，脚本获取并校验 dcadec 0.2.0 源码包，用 CMake 临时编译命令行工具，测量自写脉冲的 PCM 响应。材料备齐后即可离线构建，SDK 无需链接 dcadec。
 
 ```sh
-python3 -B tools/measure_dts_vq.py /path/to/standards/core-vq.bin
+bash packaging/fetch_materials.sh /path/to/standards --config core --with-dts-vq
 python3 -B tools/build_sdk.py build --config core --with-dts-vq \
   --materials /path/to/standards --cache /tmp/ooa-sdk/cache \
   --build /tmp/ooa-sdk/build --install /tmp/ooa-sdk/install
@@ -199,12 +199,13 @@ python3 -B tools/build_sdk.py build --config core --with-ac4-ajoc \
 三套配置都在 `core` 配置上构建，安装后的 Python 测试核对 `capability_report()` 的 `dts_native_*` 与配置一致。
 
 ```sh
-python3 -B tools/dts_native_check.py prepare --materials /path/to/materials --ffmpeg ffmpeg
+bash packaging/fetch_materials.sh /path/to/materials --config core --with-dts-vq --with-dts-ace
+python3 -B tools/dts_native_check.py prepare --materials /path/to/materials
 python3 -B tools/dts_native_check.py run --materials /path/to/materials \
   --cache /tmp/ooa-dts/cache --build /tmp/ooa-dts/build --install /tmp/ooa-dts/install
 ```
 
-`dts_native_check.py prepare` 只写材料目录。缺少 `core-vq.bin` 且给出 `--ffmpeg` 时运行测量脚本，再按摘要列出每份材料的状态、文件名和来源。PDF 与 KISS FFT 源码包需自行下载到该目录。`run` 不下载任何内容，材料目录不得位于源码、构建、安装或缓存目录内。`--profile` 可重复指定，默认三套全跑。
+第一条命令准备两份 ETSI PDF、KISS FFT 源码包和 DTS 测量表。`dts_native_check.py prepare` 按摘要核对材料，列出状态、文件名和来源。自行准备材料时，可复用已有测量表，也可在缺表时给 `prepare` 追加 `--dcadec-archive FILE` 或 `--ffmpeg PATH` 在本地测量。`run` 仅读本地材料，材料目录应位于源码、构建、安装和缓存目录之外。`--profile` 可重复指定，默认运行全部三套配置。
 
 Linux 上 `--offline auto` 使用 `unshare` 建立非特权用户命名空间和网络命名空间，系统限制该操作时会在摘要中标明未隔离。macOS 和 Windows 的默认模式也会记录未隔离。`--offline require` 在无法新建命名空间时退出。`--offline inherited` 适用于外部已创建网络命名空间的 Linux 任务，工具会检查网络接口仅有回环设备。`--offline off` 显式关闭隔离。
 
@@ -219,7 +220,7 @@ Linux 上 `--offline auto` 使用 `unshare` 建立非特权用户命名空间和
 | 1 | `failed` | 构建或测试失败，或已注册的必测项缺少结果、被禁用或跳过 |
 | 2 | — | 参数错误、材料目录位置错误或无法离线 |
 
-[`dts-native.yml`](../.github/workflows/dts-native.yml) 只能手动启动。它在 `ubuntu-24.04` 上安装 Poppler 和 FFmpeg，从固定来源下载并核对材料。工作流用 `sudo unshare --net` 为构建进程创建独立网络命名空间，随即通过 `setpriv` 切回 runner 身份，以 `--offline inherited` 运行三套配置。系统的 AppArmor 用户命名空间策略保持原样。
+[`dts-native.yml`](../.github/workflows/dts-native.yml) 只能手动启动。它在 `ubuntu-24.04` 上安装 Poppler，按上述流程准备材料。工作流用 `sudo unshare --net` 为构建进程创建独立网络命名空间，随即通过 `setpriv` 切回 runner 身份，以 `--offline inherited` 运行三套配置。系统的 AppArmor 用户命名空间策略保持原样。
 
 ### macOS 完整配置
 
@@ -268,12 +269,14 @@ python3 -B tools/build_sdk.py build --config core --with-iamf \
 
 ### 可选的 IAMF 对照测试
 
-需要独立解码同一批 Opus 与 AAC 包时，在 `materials` 和 `build` 的 `full` 配置中加上 `--with-codec-reference`。下载脚本将该选项传给 `materials`。`prepare` 只生成生产依赖的初始缓存。仅 [`ooa.iamf_opus_reference` 和 `ooa.iamf_aac`](../third_party/ffmpeg/README.md#参考编解码器) 链接 FFmpeg 9.0.2 测试前缀。该选项只影响测试，安装后的 IAMF 解码能力保持一致。[Linux](../.github/workflows/full-linux.yml)、[macOS](../.github/workflows/full-macos.yml) 和 [Windows](../.github/workflows/full-windows.yml) 的 Full 回归显式启用该选项。
+在 `full` 或显式启用 `--with-iamf` 的配置上，为 `materials` 和 `build` 同时加上 `--with-codec-reference`，即可比较同一批 Opus 与 AAC 包的解码结果。下载脚本将该选项传给 `materials`。仅 [`ooa.iamf_opus_reference` 和 `ooa.iamf_aac`](../third_party/ffmpeg/README.md#参考编解码器) 链接 FFmpeg 9.0.2 测试库。`prepare` 只生成生产依赖的初始缓存，安装后的 IAMF 解码能力保持一致。
+
+下例在 Core 上运行含两项对照的完整测试。[手动对照工作流](../.github/workflows/codec-reference.yml)使用同一配置，给 `build` 追加 `--skip-tests` 后用 CTest 分别运行这两项，覆盖 Linux、macOS 和 Windows 的 Release 及 Linux 的 ASan/UBSan。常规 Full 回归保留 Opus 与原生 AAC-LC 测试，省去 FFmpeg 对照。
 
 ```sh
-bash packaging/fetch_materials.sh ../ooa-materials --config full --with-codec-reference
-python3 -B tools/build_sdk.py build --config full --with-codec-reference \
-    --materials ../ooa-materials --cache ../ooa-cache \
+bash packaging/fetch_materials.sh ../ooa-ref-materials --config core --with-iamf --with-codec-reference
+python3 -B tools/build_sdk.py build --config core --with-iamf --with-codec-reference \
+    --materials ../ooa-ref-materials --cache ../ooa-cache \
     --build ../ooa-ref-build --install ../ooa-ref-install
 ```
 
@@ -324,7 +327,7 @@ cmake --install ../ooa-native-build/core-release --config Release --component st
 python3 tools/build_sdk.py materials --check /path/to/materials
 ```
 
-需要从上游取得默认 `full` 的归档时，在仓库根目录运行 `bash packaging/fetch_materials.sh /path/to/materials`。[下载脚本](../packaging/fetch_materials.sh)读取同一份清单，用 curl 和 Git 获取源文件并经 `shasum` 校验。目录内已有按摘要命名的归档会先校验再复用。`prepare` 和 `build` 均从本地目录读取材料。
+需要从上游取得默认 `full` 的归档时，在仓库根目录运行 `bash packaging/fetch_materials.sh /path/to/materials`。[下载脚本](../packaging/fetch_materials.sh)读取同一份清单，用 curl 和 Git 获取源文件，经 `sha256sum` 或 `shasum` 校验。目录内已有按摘要命名的归档会先校验再复用。`prepare` 和 `build` 均从本地目录读取材料。
 
 | 材料 | 固定版本与来源记录 |
 | --- | --- |
@@ -335,7 +338,7 @@ python3 tools/build_sdk.py materials --check /path/to/materials
 | zlib 1.4 | [zlib/pinned.json](../third_party/zlib/pinned.json) |
 | ETSI TS 103 420 V1.2.1 与 TS 103 190-2 V1.2.1 电子附件 | [JOC 与 ISF 表](../third_party/etsi/README.md) |
 | ETSI TS 102 366 V1.4.1、TS 102 114 V1.6.1 PDF | [AHT 矢量表](../third_party/etsi/eac3-aht-pinned.json)和 [DTS Core 表](../third_party/etsi/dts-pinned.json) |
-| DTS 测量文件 | [`core-vq.bin`](#adpcm高频-vq-和-xll-低频参考)，按固定摘要复用 |
+| DTS 测量文件 | [`core-vq.bin`](#adpcm高频-vq-和-xll-低频参考)，按固定摘要复用。材料清单的 `measurement_source` 指定缺表时使用的 [dcadec 源码包](../third_party/etsi/dts-pinned.json) |
 | liboar（a7a5cc8）、Abseil 20250512.1、GoogleTest 1.17.0、PFFFT（0aec032） | [oar/pinned.json](../third_party/oar/pinned.json)；Eigen 沿用 libear 的固定归档 |
 | libiamf 2.0.1 的 `code/` 目录、libopus 1.5.2、libFLAC 1.5.0 | [iamf/pinned.json](../third_party/iamf/pinned.json) |
 
@@ -447,7 +450,7 @@ SDK 本身另外安装 `share/OpenObjectAudio/examples`：C 示例工程与 Pyth
 
 Release 构建在编译阶段映射源码、构建目录和依赖前缀，诊断信息保留文件名和相对目录。OpenObjectAudio、ADM、OAR 和 IAMF 的 CMake 工程共用 [OOAReleasePaths.cmake](../third_party/OOAReleasePaths.cmake)，分别探测 C 和 C++ 编译器的选项。macOS 的 Release 链接还会去掉调试映射中的对象文件和静态库路径。
 
-`package` 检查打包工具所在的源码目录，以及报告记录的源码、缓存、构建、安装与材料目录，覆盖原样、正斜杠和 JSON 转义三种写法。文本文件命中时打包失败。二进制命中时，`package` 和 `verify-package --forbid` 在各自的 `build_paths_in_binaries` 里记录文件名和目录类别。Release 工作流通过 [sdk_release_paths.py](../tests/sdk_release_paths.py) 要求两份记录均为空，同时检查材料、核心依赖和文件库依赖中是否误收 FFmpeg。启用对照测试时，构建报告单独标记 `test_only` 材料，并对参考静态库检查缓存路径。
+`package` 检查打包工具所在的源码目录，以及报告记录的源码、缓存、构建、安装与材料目录，覆盖原样、正斜杠和 JSON 转义三种写法。文本文件命中时打包失败。二进制命中时，`package` 和 `verify-package --forbid` 在各自的 `build_paths_in_binaries` 里记录文件名和目录类别。Release 工作流通过 [sdk_release_paths.py](../tests/sdk_release_paths.py) 要求两份记录均为空，同时检查材料、核心依赖和文件库依赖中是否误收 FFmpeg。[IAMF 对照工作流](../.github/workflows/codec-reference.yml)的 Release 任务只传入构建报告，用同一脚本确认 FFmpeg 标为 `test_only`，并检查参考静态库中的缓存路径。
 
 ### 验包
 

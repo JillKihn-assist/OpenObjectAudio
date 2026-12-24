@@ -10,9 +10,9 @@ OpenObjectAudio（`libooa`）把音频码流解码为带时间戳的场景帧。
 
 ## 快速开始
 
-[SDK 发行构建](docs/SDK_BUILD.md)和 [Homebrew、APT 配方](docs/DISTRIBUTION.md)默认采用 **Full**，包含空间渲染和文件接口。核心库原生解码 AC-3、E-AC-3、DTS 及 IAMF AAC-LC。文件库和 CLI 共用[原生读取器](docs/SDK_BUILD.md#原生文件读取)解析 MOV、MP4 和 Matroska。CLI 还可直接读取 AC-3 / E-AC-3 裸流和 WAVE。SDK 和命令行程序均无需链接 FFmpeg。
+[SDK 发行构建](docs/SDK_BUILD.md)和 [Homebrew、APT 配方](docs/DISTRIBUTION.md)默认采用 **Full**，包含空间渲染和文件接口。核心库原生解码 AC-3、E-AC-3、DTS 及 IAMF AAC-LC。文件库和 CLI 共用[原生读取器](docs/SDK_BUILD.md#原生文件读取)解析 MOV、MP4 和 Matroska。CLI 还可直接读取 AC-3 / E-AC-3 裸流和 WAVE。标准构建和运行均无需 FFmpeg。
 
-在 macOS 或 Linux 上，按[构建说明](docs/SDK_BUILD.md)安装工具链后，可以从源码构建 Full。从标准文档提取解码表需要 Poppler 的 `pdftotext`。首次生成 DTS 测量表还需 `ffmpeg` 命令，已有[校验合格的表](docs/SDK_BUILD.md#adpcm高频-vq-和-xll-低频参考)时可直接复用。后续构建可离线进行。
+在 macOS 或 Linux 上，按[构建说明](docs/SDK_BUILD.md)安装工具链后，可以从源码构建 Full。从标准文档提取解码表需要 Poppler 的 `pdftotext`。材料脚本优先复用[校验合格的 DTS 测量表](docs/SDK_BUILD.md#adpcm高频-vq-和-xll-低频参考)，仅在缺表时编译 dcadec 0.2.0 进行测量。备齐材料后可离线构建。
 
 ```sh
 bash packaging/fetch_materials.sh ../ooa-materials

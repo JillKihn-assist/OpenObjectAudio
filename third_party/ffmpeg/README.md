@@ -1,17 +1,17 @@
 # FFmpeg 离线测量与参考测试
 
-[标准 SDK](../../docs/SDK_BUILD.md) 的库和 CLI 使用原生文件读取器和解码器，均无需链接 FFmpeg。构建时有两种独立的可选用途。
+[标准 SDK](../../docs/SDK_BUILD.md) 和 CLI 使用原生文件读取器和解码器。默认构建、常规 CI 与运行均无需 FFmpeg。以下两项对照可单独启用。
 
 | 用途 | 输入 | 结果 |
 | --- | --- | --- |
-| [DTS VQ 测量](../../docs/SDK_BUILD.md#adpcm高频-vq-和-xll-低频参考) | 外部 `ffmpeg` 命令和自写信号 | 生成 `core-vq.bin`。已有固定摘要的测量表时可直接复用 |
-| [IAMF 对照测试](../../docs/SDK_BUILD.md#可选的-iamf-对照测试) | 本地 FFmpeg 9.0.2 源码包 | 生成测试专用静态库。只有 Full 的 `--with-codec-reference` 配置需要这份源码 |
+| [DTS VQ 测量](../etsi/README.md#dts-core-响应测量) | 在 `measure_dts_vq.py` 中显式指定 `--ffmpeg PATH` | 核对自写脉冲的响应。默认材料脚本使用 dcadec，两个解码器有共同技术来源 |
+| [IAMF 对照测试](../../docs/SDK_BUILD.md#可选的-iamf-对照测试) | 本地 FFmpeg 9.0.2 源码包 | 生成测试专用静态库，比较 Opus 和 AAC 的解码结果 |
 
 ## 参考编解码器
 
 [构建工具](../../tools/build_ffmpeg_backend.py)从[原版 FFmpeg 9.0.2](https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz) 构建 Opus 解码器和 AAC 编解码器。归档的 SHA-256 为 `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e`。此配方关闭 libavformat、命令行程序和汇编优化。Opus 的 SILK 输出经 libswresample 重采样。
 
-使用 SDK 脚本时，在 `materials` 和 `build` 的 `--config full` 上启用 `--with-codec-reference`。直接配置 CMake 时，可单独构建测试前缀。
+[SDK 配方](../../docs/SDK_BUILD.md#可选的-iamf-对照测试)支持 Full 和显式启用 `--with-iamf` 的配置。为 `materials` 和 `build` 同时加上 `--with-codec-reference` 即可启用对照。直接配置 CMake 时，可单独构建测试前缀。
 
 ```sh
 python3 -B tools/build_ffmpeg_backend.py --opus-reference \

@@ -1359,7 +1359,7 @@ class PinTests(unittest.TestCase):
                                  expected if config in ("read", "full") else {})
                 self.assertNotIn("ffmpeg", users)
 
-    def test_iamf_materials_only_add_ffmpeg_for_explicit_full_reference(self):
+    def test_iamf_materials_only_add_ffmpeg_for_explicit_reference(self):
         for config in build_sdk.CONFIG_COMPONENTS:
             with self.subTest(config=config), mock.patch("sys.stdout", new_callable=io.StringIO) as output:
                 self.assertEqual(build_sdk.main(["materials", "--config", config, "--with-iamf"]), 0)
@@ -1369,11 +1369,15 @@ class PinTests(unittest.TestCase):
                     self.assertEqual(users[codec], ["iamf"])
                 self.assertEqual(users["oar"], ["oar"])
                 self.assertNotIn("ffmpeg", users)
-        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
-            self.assertEqual(build_sdk.main(["materials", "--config", "full", "--with-codec-reference"]), 0)
-        reference = next(row for row in json.loads(output.getvalue()) if row["name"] == "ffmpeg")
-        self.assertEqual(reference["needed_by"], ["opus-reference"])
-        self.assertEqual(reference["sha256"], build_ffmpeg_backend.ARCHIVE_SHA256)
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as enabled:
+                    options = ["--with-iamf"] if config != "full" else []
+                    self.assertEqual(build_sdk.main(["materials", "--config", config, *options,
+                                                     "--with-codec-reference"]), 0)
+                extra = {row["name"]: row for row in json.loads(enabled.getvalue())}
+                reference = extra.pop("ffmpeg")
+                self.assertEqual(reference["needed_by"], ["opus-reference"])
+                self.assertEqual(reference["sha256"], build_ffmpeg_backend.ARCHIVE_SHA256)
+                self.assertEqual({name: row["needed_by"] for name, row in extra.items()}, users)
 
     def test_ac4_ace_and_mpegh_share_one_fft_dependency(self):
         _, components = build_sdk.recipes(False, with_dts_ace=True, with_ac4_ajoc=True)

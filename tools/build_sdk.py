@@ -758,7 +758,8 @@ def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=F
         step = ["{python}", "-B", "tools/extract_dts_tables.py", "{etsi-dts}", "{prefix}"]
         if with_dts_vq:
             pins["dts-vq"] = {"name": "dts-vq", "project": dts["vq"]["reference"],
-                              "sha256": dts["vq"]["sha256"], "generator": dts["vq"]["method"]}
+                              "sha256": dts["vq"]["sha256"], "generator": dts["vq"]["method"],
+                              "measurement_source": dts["vq_measurement_source"]}
             inputs.append("dts-vq")
             step.extend(["--vq", "{dts-vq}"])
         parts.append(Component("etsi-dts-tables", inputs,
@@ -794,7 +795,7 @@ def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=F
 def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, every: list[Component],
                       with_ac4_asf: bool = False, with_ac4_ajoc: bool = False,
                       native_eac3: bool = False, with_eac3_aht: bool = False, with_mpegh_fd: bool = False,
-                      with_iamf: bool = False):
+                      with_iamf: bool = False, with_codec_reference: bool = False):
     """The components whose prefixes a configuration passes to CMake (None: all), and
     those it builds, dependencies included."""
     passed = CONFIG_COMPONENTS[config]
@@ -808,6 +809,8 @@ def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, ever
         passed = (*passed, "etsi-dts-tables")
     if with_iamf:
         passed = (*passed, "oar", "iamf")
+    if with_codec_reference:
+        passed = (*passed, "opus-reference")
     if (with_iamf or with_mpegh_fd or with_dts_ace or with_ac4_asf or with_ac4_ajoc) and "kissfft" not in passed:
         passed = (*passed, "kissfft")
     if with_dts_ace:
@@ -840,7 +843,7 @@ def selected_recipes(args):
                           args.with_ac4_ajoc, args.with_eac3_aht, args.with_codec_reference)
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
                                          args.with_ac4_asf, args.with_ac4_ajoc, args.native_eac3,
-                                         args.with_eac3_aht, args.with_mpegh_fd, args.with_iamf)
+                                         args.with_eac3_aht, args.with_mpegh_fd, args.with_iamf, args.with_codec_reference)
     needed = {material for component in selected for material in component.materials}
     return {name: pin for name, pin in pins.items() if name in needed}, passed, selected
 
@@ -1229,7 +1232,7 @@ def main(argv: list[str] | None = None) -> int:
                                   "TS 103 190-1 V1.4.1 PDF and pdftotext")
     for command in (listing, sdk):
         command.add_argument("--with-codec-reference", action="store_true",
-                             help="build the independent FFmpeg AAC and Opus references for IAMF tests (full only)")
+                             help="build FFmpeg AAC and Opus references for IAMF tests (full or --with-iamf)")
     for command in (sdk, prep):
         command.add_argument("--without-io", action="store_true",
                              help="omit libooa_io from the read and full SDKs while retaining the file CLI")
@@ -1252,8 +1255,8 @@ def main(argv: list[str] | None = None) -> int:
     sdk_package.add_commands(commands)
     args = parser.parse_args(argv)
     if args.command in ("build", "materials", "prepare"):
-        if args.with_codec_reference and args.config != "full":
-            parser.error("--with-codec-reference requires --config full")
+        if args.with_codec_reference and args.config != "full" and not args.with_iamf:
+            parser.error("--with-codec-reference requires --config full or --with-iamf")
         if args.config in ("read", "full"):
             args.with_eac3_aht = True
             args.with_dts_vq = True

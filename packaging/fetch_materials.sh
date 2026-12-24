@@ -10,36 +10,37 @@ if command -v sha256sum >/dev/null; then
 else
   check=(shasum -a 256 -c -)
 fi
-"$python" -B tools/build_sdk.py materials "$@" | "$python" -B -c '
-import json, sys
-for row in json.load(sys.stdin):
-    git = row.get("git")
-    source = row.get("generator") or row["url"]
-    print(row["sha256"], source, *((git["url"], git["commit"], git["prefix"], *git["paths"]) if git else ()))
-' | tr -d '\r' | while read -r -a material; do
-  sha=${material[0]}
-  source=${material[1]}
+
+# Each fetch owns its staging directory, including the measurement's source archive.
+fetch_material() (
+  sha=$1
+  kind=$2
+  shift 2
   target="$materials/$sha"
   # Accept the documented filename for an offline response as well as its digest.
-  if [ "$source" = tools/measure_dts_vq.py ] && [ ! -f "$target" ]; then
+  if [ "$kind" = measure ] && [ ! -f "$target" ]; then
     target="$materials/core-vq.bin"
   fi
   if [ -f "$target" ]; then
     printf '%s  %s\n' "$sha" "$target" | "${check[@]}"
-    continue
+    return
   fi
   staging=$(mktemp -d "$materials/.fetch-XXXXXXXX")
   trap 'rm -rf "$staging"' EXIT
-  if [ "$source" = tools/measure_dts_vq.py ]; then
-    "$python" -B "$source" "$staging/$sha"
-  elif [ "${#material[@]}" -eq 2 ]; then
-    curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$staging/$sha" "$source"
+  if [ "$kind" = measure ]; then
+    generator=$1
+    source_sha=$2
+    source_url=$3
+    fetch_material "$source_sha" url "$source_url"
+    "$python" -B "$generator" "$staging/$sha" --dcadec-archive "$materials/$source_sha"
+  elif [ "$kind" = url ]; then
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$staging/$sha" "$1"
   else
     tree="$staging/source"
-    repo=${material[2]}
-    commit=${material[3]}
-    prefix=${material[4]}
-    set -- "${material[@]:5}"
+    repo=$1
+    commit=$2
+    prefix=$3
+    shift 3
     git init -q "$tree"
     git -C "$tree" remote add origin "$repo"
     git -C "$tree" fetch -q --depth 1 --filter=blob:none origin "$commit"
@@ -53,7 +54,20 @@ for row in json.load(sys.stdin):
   fi
   printf '%s  %s\n' "$sha" "$staging/$sha" | "${check[@]}"
   mv "$staging/$sha" "$target"
-  rm -rf "$staging"
-  trap - EXIT
+)
+
+"$python" -B tools/build_sdk.py materials "$@" | "$python" -B -c '
+import json, sys
+for row in json.load(sys.stdin):
+    if "generator" in row:
+        source = row["measurement_source"]
+        print(row["sha256"], "measure", row["generator"], source["sha256"], source["url"])
+    elif "git" in row:
+        git = row["git"]
+        print(row["sha256"], "git", git["url"], git["commit"], git["prefix"], *git["paths"])
+    else:
+        print(row["sha256"], "url", row["url"])
+' | tr -d '\r' | while read -r -a material; do
+  fetch_material "${material[@]}"
 done
 "$python" -B tools/build_sdk.py materials "$@" --check "$materials" > /dev/null

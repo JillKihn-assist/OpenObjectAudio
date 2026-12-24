@@ -1,8 +1,8 @@
 name: Full SDK (Windows x64)
 
-# The full backend on Windows with MSVC: every pinned dependency, the library,
+# The full backend on Windows with MSVC: the SDK dependencies, the library,
 # its CLI and the installed consumers, built by tools/build_sdk.py like the
-# Linux workflow. Only the IAMF Opus and AAC tests link the FFmpeg reference codecs.
+# Linux workflow.
 'on':
   push:
     branches: [main]
@@ -31,15 +31,25 @@ jobs:
         with:
           persist-credentials: false
 
-      # The external FFmpeg measures synthetic DTS responses before compilation.
+      # Use the same MSVC environment for the DTS measurement tool and the SDK.
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' \
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')
+          printf '@call "%s" > nul\r\n@set\r\n' "$vs/VC/Auxiliary/Build/vcvars64.bat" > "$RUNNER_TEMP/vcvars.bat"
+          cmd //c "$(cygpath -w "$RUNNER_TEMP/vcvars.bat")" | tr -d '\r' |
+            grep -iE '^(PATH|INCLUDE|LIB|LIBPATH|VCINSTALLDIR|VCToolsInstallDir|VCToolsVersion|VSINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|UCRTVersion|UniversalCRTSdkDir|Platform)=' \
+            >> "$GITHUB_ENV"
+          cmake --version | head -n 1; python --version
+
       # Prefer Poppler over the image’s Xpdf. Keep MSYS2 Unix tools after MSVC.
       - name: Native codec table tools and pinned materials
         run: |
-          /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed \
-            mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-poppler
+          /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed patch mingw-w64-ucrt-x86_64-poppler
           export PATH="/c/msys64/ucrt64/bin:$PATH"
           pdftotext -v
-          PYTHON=python bash packaging/fetch_materials.sh "$(cygpath -u "$RUNNER_TEMP")/materials" --with-codec-reference
+          PYTHON=python bash packaging/fetch_materials.sh "$(cygpath -u "$RUNNER_TEMP")/materials"
 
       # A new runner image needs a new primary key for rebuilt prefixes.
       - name: Identify runner image
@@ -56,29 +66,13 @@ jobs:
           key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-vs-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
           restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-vs-
 
-      # FFmpeg's MSVC toolchain calls cl, lib and link from PATH, so the
-      # compiler environment of the newest Visual Studio is exported for the
-      # later steps. MSYS2 supplies sh and make for FFmpeg and patch for libear.
-      - name: Toolchain
-        run: |
-          set -euo pipefail
-          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' \
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')
-          printf '@call "%s" > nul\r\n@set\r\n' "$vs/VC/Auxiliary/Build/vcvars64.bat" > "$RUNNER_TEMP/vcvars.bat"
-          cmd //c "$(cygpath -w "$RUNNER_TEMP/vcvars.bat")" | tr -d '\r' |
-            grep -iE '^(PATH|INCLUDE|LIB|LIBPATH|VCINSTALLDIR|VCToolsInstallDir|VCToolsVersion|VSINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|UCRTVersion|UniversalCRTSdkDir|Platform)=' \
-            >> "$GITHUB_ENV"
-          /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed make patch diffutils > /dev/null
-          /c/msys64/usr/bin/make.exe --version | head -n 1
-          cmake --version | head -n 1; python --version
-
       - name: Build, test, install and consume the full SDK
         id: full-sdk
         run: |
           set -euo pipefail
           cl 2>&1 | head -n 1
           export PATH="/c/msys64/ucrt64/bin:$PATH:/c/msys64/usr/bin"
-          python tools/build_sdk.py build --config full --variant release --with-codec-reference \
+          python tools/build_sdk.py build --config full --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
@@ -131,14 +125,8 @@ jobs:
           "$host" --seek-exact 1 --switch-exact 0 --repeat 48 tests/c_api_room.ec3
           "$host" --seek-exact 1 --switch-exact 0 --restart-at 16 --restart-at 32 --repeat 48 tests/c_api_room.ec3
 
-      # The tables of the Opus and AAC tests, as in the Linux workflow.
-      - name: Opus and AAC comparison tables
-        run: |
-          set -euo pipefail
-          for name in ooa_iamf_opus_reference_tests ooa_iamf_opus_tests ooa_iamf_aac_tests; do
-            program=$(find "$RUNNER_TEMP/build/full-release" -name "$name.exe" -type f | head -n 1)
-            "$program"
-          done
+      - name: Opus seeking against continuous decoding
+        run: ctest --test-dir "$RUNNER_TEMP/build/full-release" -C Release -V --no-tests=error -R '^ooa[.]iamf_opus$'
 
       # The installed CLI renders real multichannel files: libiamf's conformance
       # vectors against their iamf-tools references (the Opus and AAC ones by
@@ -190,7 +178,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="/c/msys64/ucrt64/bin:$PATH:/c/msys64/usr/bin"
-          python tools/build_sdk.py build --config full --variant release --with-codec-reference \
+          python tools/build_sdk.py build --config full --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
           python - "$RUNNER_TEMP/build/full-release/ooa-sdk-build.json" <<'EOF'

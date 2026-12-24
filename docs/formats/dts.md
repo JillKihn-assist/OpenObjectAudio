@@ -833,7 +833,7 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 
 [对象交互](dts-uhd-objects.md#对象响度与交互控制)的验证须先确认工具支持相应 DTS-UHD Profile 及交互设置。使用带已知中心轨迹的点群，按同一节目与布局分别导出默认输出、仅改增益、仅改位置和命中矩阵时的结果。比较各声道电平和目标跳变时刻时，记录响度管理、增益平滑和设备后处理设置。厂商工具仅提供试听时，记录可用操作与播放结果，逐样本验收留待取得可导出的参考信号。
 
-以 ETSI 语法、已知输入和独立数学公式建立可重复测试。FFmpeg、社区 dca 等用于差异定位。原生 Core 的可选 [VQ 与低频响应数据](../../third_party/etsi/README.md#dts-core-响应测量)由 FFmpeg 解码合成信号测得，使用同一实现比对这些参数只能检验回归。厂商对照须独立提供码流和已知响应，分别核对预测系数、高频子带与低频脉冲。仅有 7.1.4 混音时，比较范围限于该布局的渲染结果。验证对象重构还需分离前的源信号、轨迹与时间基准。
+以 ETSI 语法、已知输入和独立数学公式建立可重复测试。FFmpeg、社区 dca 等用于差异定位。原生 Core 的可选 [VQ 与低频响应数据](../../third_party/etsi/README.md#dts-core-响应测量)默认由 dcadec 0.2.0 解码合成信号测得。FFmpeg 的 DCA 解码器与 dcadec 有共同技术来源，两者的响应对照仅用于回归。厂商对照须独立提供码流和已知响应，分别核对预测系数、高频子带与低频脉冲。仅有 7.1.4 混音时，比较范围限于该布局的渲染结果。验证对象重构还需分离前的源信号、轨迹与时间基准。
 
 ## XLL 采样精度
 
@@ -875,7 +875,7 @@ python3 -B tests/dts_core_96_filter_reference.py build-core/ooa_streams
 
 [倍频残差测试](../../tests/dts_xll_residual_tests.cpp)覆盖三种 Core 时钟。48 kHz 输入的含残差样本可直接与 FFmpeg 9.1 的定点输出对照。32、44.1 kHz 输入的含残差 AU 在 FFmpeg 9.1 的定点模式下被拒绝。对这两档时钟，用无子带修正的 64 带合成得到 Core 参考，逐样本加入自写差值，再将结果独立编码为 XLL 比较完整输出。该对照验证重构公式，外部编码器的残差互操作仍待验证。
 
-[逐地址验证](../../tests/dts_core_vq_reference.py)使用与测量脚本分开的码流生成器，覆盖 4,096 个预测地址、1,024 个高频地址、跨帧联合编码与峰值输入。436,736 个样本与 FFmpeg 9.1 定点输出一致。测量和对照共用一个外部实现。独立 WAV 证据见下文。
+[逐地址验证](../../tests/dts_core_vq_reference.py)使用与测量脚本分开的码流生成器，覆盖 4,096 个预测地址、1,024 个高频地址、跨帧联合编码与峰值输入。436,736 个样本与 FFmpeg 9.1 定点输出一致。该次测量和对照均使用 FFmpeg。独立 WAV 证据见下文。
 
 独立编码对照使用 [harlettizer 8315155](https://github.com/harletty/harlettizer/tree/831515549097b155e852a07a6b0d5645781f0484) 的外部制样工具（GPL-3.0-or-later）。其代码只链接临时生成器。下列命令需支持 edition 2024 的 Rust，输出在临时目录。
 

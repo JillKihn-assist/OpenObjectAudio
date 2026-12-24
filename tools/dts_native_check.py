@@ -316,10 +316,12 @@ def prepare(args) -> int:
         if target.exists():
             print(f"[dts_native_check] {target} exists with another SHA-256; move it aside to measure again",
                   file=sys.stderr)
-        elif args.ffmpeg:
+        elif args.dcadec_archive or args.ffmpeg:
+            source = (["--dcadec-archive", args.dcadec_archive] if args.dcadec_archive
+                      else ["--ffmpeg", args.ffmpeg])
             # The measurement script writes the file only when it matches the pin.
-            subprocess.run([sys.executable, "-B", str(ROOT / "tools/measure_dts_vq.py"), str(target),
-                            "--ffmpeg", args.ffmpeg], check=False, stdout=sys.stderr)
+            subprocess.run([sys.executable, "-B", ROOT / pins["dts-vq"]["generator"], target, *source],
+                           check=False, stdout=sys.stderr)
             present = build_sdk.scan_materials([args.materials], pins)
     absent = [name for name in needed if name not in present]
     wrong = {row["name"]: row for row in build_sdk.mismatched_materials([args.materials], pins, absent)}
@@ -331,6 +333,7 @@ def prepare(args) -> int:
             row["url"] = pin["url"]
         if pin.get("generator"):
             row["generator"] = pin["generator"]
+            row["measurement_source"] = pin["measurement_source"]
         row["status"] = "present" if name in present else "digest_mismatch" if name in wrong else "missing"
         if name in present:
             row["path"] = str(present[name])
@@ -350,7 +353,9 @@ def main(argv: list[str] | None = None) -> int:
     ready = commands.add_parser("prepare", help="generate local materials and list the ones still missing")
     ready.add_argument("--materials", type=Path, required=True, help="local materials directory")
     ready.add_argument("--profile", action="append", choices=choices, default=None)
-    ready.add_argument("--ffmpeg", help="FFmpeg command line used to measure the DTS VQ responses")
+    source = ready.add_mutually_exclusive_group()
+    source.add_argument("--dcadec-archive", type=Path, help="pinned source tarball for a temporary measurement CLI")
+    source.add_argument("--ffmpeg", help="optional FFmpeg executable for measuring the same DTS VQ responses")
     check = commands.add_parser("run", help="build, test and check each profile offline")
     check.add_argument("--profile", action="append", choices=choices, default=None)
     check.add_argument("--materials", type=Path, action="append", required=True)

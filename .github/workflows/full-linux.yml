@@ -1,6 +1,6 @@
 name: Full SDK (Linux x64)
 
-# The full build fetches every pinned archive and builds all dependencies, so
+# The full build fetches the pinned SDK archives and builds the dependencies, so
 # it runs for main, for pull requests that change more than documentation, and
 # on demand.
 'on':
@@ -38,26 +38,32 @@ jobs:
           - {config: adm-read, variant: release, generator: Unix Makefiles, slug: adm-read}
     env:
       CMAKE_GENERATOR: ${{ matrix.generator }}
-      # The reference archive is linked only into the IAMF Opus and AAC tests.
-      CODEC_REFERENCE: ${{ matrix.config == 'full' && '--with-codec-reference' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # FFmpeg measures the local DTS response. Poppler reads the two ETSI PDFs.
       - name: Native codec table tools
         if: matrix.config != 'adm-read'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
+          sudo apt-get install -y --no-install-recommends poppler-utils
 
-      # The workflow fetches each pinned archive from the source recorded by the
-      # repository and checks its SHA-256. build_sdk.py itself never downloads.
+      - name: Toolchain
+        run: |
+          if [ "$CMAKE_GENERATOR" != "Unix Makefiles" ] && ! command -v ninja > /dev/null; then
+            sudo apt-get install -y ninja-build
+          fi
+          uname -srm; . /etc/os-release; echo "$PRETTY_NAME"
+          gcc --version | head -n 1; cmake --version | head -n 1; python3 --version
+          echo "generator: $CMAKE_GENERATOR"; if command -v ninja > /dev/null; then ninja --version; fi
+
+      # Fetch the pinned archives and build dcadec to measure the DTS tables.
+      # The script verifies each SHA-256. build_sdk.py itself never downloads.
       # Materials without a release archive are `git archive` tars of a pinned
       # commit, limited to the recorded paths and written with LF line endings.
       - name: Fetch pinned materials
-        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config ${{ matrix.config }} ${{ env.CODEC_REFERENCE }}
+        run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config ${{ matrix.config }}
 
       # A new runner image needs a new primary key for rebuilt prefixes.
       - name: Identify runner image
@@ -82,22 +88,13 @@ jobs:
           key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
           restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-
 
-      - name: Toolchain
-        run: |
-          if [ "$CMAKE_GENERATOR" != "Unix Makefiles" ] && ! command -v ninja > /dev/null; then
-            sudo apt-get install -y ninja-build
-          fi
-          uname -srm; . /etc/os-release; echo "$PRETTY_NAME"
-          gcc --version | head -n 1; cmake --version | head -n 1; python3 --version
-          echo "generator: $CMAKE_GENERATOR"; if command -v ninja > /dev/null; then ninja --version; fi
-
       - name: Build, test, install and consume the SDK
         run: |
-          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} ${{ env.CODEC_REFERENCE }} \
+          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
-      - name: Build native AC-3, E-AC-3, MPEG-H FD, DTS and IAMF without FFmpeg
+      - name: Build core with native AC-3, E-AC-3, MPEG-H FD, DTS and IAMF
         if: matrix.config == 'full' && matrix.variant == 'release' && matrix.slug == 'make'
         run: |
           bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config core --with-eac3-aht --with-dts-core --with-iamf
@@ -174,17 +171,9 @@ jobs:
           program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_iamf_oar_pipeline_tests -type f | head -n 1)
           "$program" 2> /dev/null
 
-      # The tables of the Opus and AAC tests, for the record: Opus decoding
-      # against FFmpeg's own Opus decoder, seeking against decoding from the
-      # start, and AAC decoding against the source and the reference decoder.
-      - name: Opus and AAC comparison tables
+      - name: Opus seeking against continuous decoding
         if: matrix.config == 'full' && matrix.variant == 'release'
-        run: |
-          set -euo pipefail
-          for name in ooa_iamf_opus_reference_tests ooa_iamf_opus_tests ooa_iamf_aac_tests; do
-            program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name "$name" -type f | head -n 1)
-            "$program"
-          done
+        run: ctest --test-dir "$RUNNER_TEMP/build/full-release" -C Release -V --no-tests=error -R '^ooa[.]iamf_opus$'
 
       # The minimal player host's tables on the self-written stream, for the
       # record (CTest runs the same checks): seeks with 0 to 4 access units of
@@ -305,7 +294,7 @@ jobs:
 
       - name: Rerun reuses every dependency
         run: |
-          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} ${{ env.CODEC_REFERENCE }} \
+          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
           python3 - "$RUNNER_TEMP/build/${{ matrix.config }}-${{ matrix.variant }}/ooa-sdk-build.json" <<'EOF'

@@ -245,7 +245,7 @@ libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的
 
 **时间与裁剪**　原生合成每包交付一帧，向 libiamf 报告的附加延迟为 0。编码器的起始延迟和末尾填充由 IAMF 音频帧的 trim 表达，`codec_valid` 给出有效区间。按 §3.5 随机访问时，从目标前一帧开始送入，丢弃这一帧的输出以恢复 IMDCT 重叠。含 PNS 的频带随噪声序列的起点变化。
 
-**验收**　[原生 AAC-LC 的 C 宿主](../../tests/iamf_native_aac_host.c)核对单声道、立体声、5.1、两种 MP4、预卷、错误恢复和独立子流的 PNS。Full 加上 [`--with-codec-reference`](../../third_party/ffmpeg/README.md#参考编解码器) 后，[AAC 参考测试](../../tests/iamf_aac_tests.cpp)用独立 FFmpeg 前缀产生和解码自写扫频包，分平面对比包含裁剪区的样本并检查有效输出与源信号的最佳偏移。
+**验收**　[原生 AAC-LC 的 C 宿主](../../tests/iamf_native_aac_host.c)核对单声道、立体声、5.1、两种 MP4、预卷、错误恢复和独立子流的 PNS。在 Full 或显式指定 `--with-iamf` 的配置上启用 [`--with-codec-reference`](../SDK_BUILD.md#可选的-iamf-对照测试) 后，[AAC 参考测试](../../tests/iamf_aac_tests.cpp)用独立 FFmpeg 前缀产生和解码自写扫频包，分平面对比包含裁剪区的样本并检查有效输出与源信号的最佳偏移。
 
 ## 命令行
 

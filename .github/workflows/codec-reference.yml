@@ -1,0 +1,79 @@
+name: IAMF codec reference
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Opus and AAC (${{ matrix.runner }}, ${{ matrix.variant }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-26, windows-latest]
+        variant: [release]
+        include:
+          - {runner: ubuntu-24.04, variant: sanitize}
+    env:
+      PYTHON: ${{ matrix.runner == 'windows-latest' && 'python' || 'python3' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # FFmpeg's MSVC toolchain uses cl, lib and link together with MSYS2 sh and make.
+      - name: Configure MSVC and MSYS2
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' \
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')
+          printf '@call "%s" > nul\r\n@set\r\n' "$vs/VC/Auxiliary/Build/vcvars64.bat" > "$RUNNER_TEMP/vcvars.bat"
+          cmd //c "$(cygpath -w "$RUNNER_TEMP/vcvars.bat")" | tr -d '\r' |
+            grep -iE '^(PATH|INCLUDE|LIB|LIBPATH|VCINSTALLDIR|VCToolsInstallDir|VCToolsVersion|VSINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|UCRTVersion|UniversalCRTSdkDir|Platform)=' \
+            >> "$GITHUB_ENV"
+          /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed make diffutils
+
+      - name: Build IAMF with pinned FFmpeg reference codecs
+        run: |
+          set -euo pipefail
+          materials="$RUNNER_TEMP/materials"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export PATH="$PATH:/c/msys64/usr/bin"
+            materials="$(cygpath -u "$RUNNER_TEMP")/materials"
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=14.0
+          fi
+          bash packaging/fetch_materials.sh "$materials" --config core --with-iamf --with-codec-reference
+          "$PYTHON" -B tools/build_sdk.py build --config core --with-iamf --with-codec-reference \
+            --variant ${{ matrix.variant }} --materials "$RUNNER_TEMP/materials" --cache "$RUNNER_TEMP/cache" \
+            --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
+
+      # Select each test separately so a missing codec fails its own comparison.
+      - name: Compare Opus and AAC PCM with FFmpeg
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          for codec in opus_reference aac; do
+            ctest --test-dir "$RUNNER_TEMP/build/core-${{ matrix.variant }}" -C ${{ matrix.variant == 'sanitize' && 'Debug' || 'Release' }} \
+              -V --no-tests=error -R "^ooa[.]iamf_${codec}$"
+          done
+
+      - name: Check Release reference libraries for build paths
+        if: matrix.variant == 'release'
+        run: |
+          "$PYTHON" -B tests/sdk_release_paths.py "$RUNNER_TEMP/build/core-release/ooa-sdk-build.json"
+
+      - name: Dependency build logs
+        if: failure()
+        run: |
+          [[ -d "$RUNNER_TEMP/cache" ]] || exit 0
+          find "$RUNNER_TEMP/cache" \( -name ooa-sdk.log -o -name configure.log -o -name build.log \) \
+            -exec sh -c 'echo "== $1"; tail -n 80 "$1"' _ {} \;

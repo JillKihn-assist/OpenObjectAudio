@@ -1,7 +1,7 @@
 name: IAMF/OAR (Windows)
 
 # liboar, libiamf and the OOA IAMF adapter, OAR renderer and IAMF C++ SDK on
-# MSVC. The separate full-windows workflow also builds the CLI and reference tests.
+# MSVC. full-windows builds the CLI. codec-reference compares Opus and AAC with FFmpeg.
 'on':
   push:
     branches: [main]

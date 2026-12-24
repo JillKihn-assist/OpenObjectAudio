@@ -2,7 +2,7 @@
 
 Homebrew 和 APT 默认使用 [Full 配置](SDK_BUILD.md)，提供解码、空间与双耳渲染、IAMF/OAR、ADM、[文件接口](FILE_IO.md)、传输库、C11 头文件、CMake 配置、Python 绑定和命令行程序 `ooa`。可选实验解码器和需本地授权表的扩展按[支持矩阵](SUPPORT.md)单独启用。
 
-两个配方都调用 `tools/build_sdk.py prepare`，从已校验的源码生成 CMake 初始缓存。文件组件和 CLI 共用原生 MOV、MP4 与 Matroska 读取器。构建机需提供 Poppler。材料准备阶段仅在缺少[固定摘要的 DTS 测量表](SDK_BUILD.md#adpcm高频-vq-和-xll-低频参考)时调用外部 `ffmpeg`。两个配方均无需 FFmpeg 源码或运行库。对外分发前应核对[第三方组件与标准表的分发条件](SDK_BUILD.md)并准备对应源码材料。
+两个配方都调用 `tools/build_sdk.py prepare`，从已校验的源码生成 CMake 初始缓存。文件组件和 CLI 共用原生 MOV、MP4 与 Matroska 读取器。构建机需提供 Poppler。准备[原生 DTS 测量表](SDK_BUILD.md#adpcm高频-vq-和-xll-低频参考)时可复用已校验的结果，或临时编译 dcadec 0.2.0 测量。两个配方从材料准备到运行均无需 FFmpeg。对外分发前应核对[第三方组件与标准表的分发条件](SDK_BUILD.md)并准备对应源码材料。
 
 下列流程在本地生成发行材料。[安装测试](../.github/workflows/distribution.yml)在临时环境中验证包和调用方。对外发行需要可访问的源码归档、独立 tap 或签名 APT 仓库。
 
@@ -30,7 +30,7 @@ mkdir -p "$TAP/Formula"
 python3 packaging/homebrew/formula.py "$ARCHIVE" --url "$SOURCE_URL" > "$TAP/Formula/libooa.rb"
 ```
 
-[生成器](../packaging/homebrew/formula.py)从归档内的 CMake 工程读取版本，对归档原始字节计算 SHA-256。省略 `--url` 会生成仅供本机测试的 `file://` 地址。资源列表来自同一版本的 `tools/build_sdk.py materials`。默认配方将 `ffmpeg` 列作生成 DTS 测量表的构建依赖。本地测试时省略 `--url`，传入 `--materials DIR` 使用含测量表的完整材料目录，即可省去该依赖。每次更新归档都应重新生成并验证配方。
+[生成器](../packaging/homebrew/formula.py)从归档内的 CMake 工程读取版本，对归档原始字节计算 SHA-256。省略 `--url` 会生成仅供本机测试的 `file://` 地址。资源列表来自同一版本的 `tools/build_sdk.py materials`。默认配方将固定版本的 dcadec 源码包列为资源，安装时用它生成 DTS 测量表。本地测试可省略 `--url`，传入 `--materials DIR` 使用含测量表的完整材料目录，省去 dcadec 的下载与编译。每次更新归档都应重新生成并验证配方。
 
 ```sh
 brew install --build-from-source "$TAP_NAME/libooa"
@@ -44,10 +44,10 @@ python3 -B packaging/test_install.py "$prefix"
 
 ## Debian 和 Ubuntu
 
-构建机需要 CMake 3.28+ 和 Python 3.12+。在对应发行版和架构的干净源码目录中构建。下列命令按首次生成 DTS 测量表准备工具。复用校验合格的测量表时可省去 `ffmpeg`。预览模板使用 `0.2.0~preview3-1`，打包前检查 [changelog](../packaging/debian/changelog) 的版本、维护者和目标发行版。
+构建机需要 CMake 3.28+ 和 Python 3.12+。在对应发行版和架构的干净源码目录中构建。预览模板使用 `0.2.0~preview3-1`，打包前检查 [changelog](../packaging/debian/changelog) 的版本、维护者和目标发行版。
 
 ```sh
-sudo apt-get install build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv curl git patch poppler-utils ffmpeg
+sudo apt-get install build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv curl git patch poppler-utils
 export OOA_MATERIALS="$PWD/../ooa-materials"
 export OOA_CACHE="$PWD/../ooa-cache"
 bash packaging/fetch_materials.sh "$OOA_MATERIALS"

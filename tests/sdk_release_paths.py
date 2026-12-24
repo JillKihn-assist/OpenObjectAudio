@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import sdk_package  # noqa: E402
 
 
-def main(build_report, package_report, verify_report):
+def package_errors(package_report, verify_report):
     package = json.loads(package_report.read_bytes())
     verified = json.loads(verify_report.read_bytes())
     print(package["archive"]["name"], package["archive"]["size"], "bytes,", len(package["licenses"]), "license files")
@@ -23,7 +23,13 @@ def main(build_report, package_report, verify_report):
             or "FFmpeg" in dependencies.get("OpenObjectAudioIO", {})):
         sys.exit("Found the test-only FFmpeg dependency in the Release SDK")
 
-    # Opt-in comparison builds still check the reference archives themselves.
+    return errors
+
+
+def main(build_report, *package_reports):
+    # The standalone codec comparison builds and tests its reference libraries
+    # without packaging the SDK. Package jobs also check any references they used.
+    errors = package_errors(*package_reports) if package_reports else []
     build = json.loads(build_report.read_bytes())
     needles = sdk_package.forbidden_roots({"cache": [build["paths"]["cache"]]})
     libraries = {}
@@ -35,6 +41,12 @@ def main(build_report, package_report, verify_report):
         for name in json.loads(backend.read_bytes())["sha256"]:
             if name.endswith((".a", ".lib")):
                 libraries[f"{component['component']}/{name}"] = prefix / "lib" / name
+    if not package_reports and not libraries:
+        sys.exit("No codec reference libraries in the build report")
+    if libraries:
+        if not build["materials"]["ffmpeg"].get("test_only"):
+            sys.exit("The FFmpeg reference must be marked test_only")
+        print("Checking", *libraries)
     for leaks in sdk_package.scan(libraries, needles):
         errors.extend(f"{leak['file']} (cache)" for leak in leaks)
     if errors:
@@ -42,4 +54,6 @@ def main(build_report, package_report, verify_report):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) not in (2, 4):
+        sys.exit("Usage: sdk_release_paths.py BUILD_REPORT [PACKAGE_REPORT VERIFY_REPORT]")
     main(*map(Path, sys.argv[1:]))

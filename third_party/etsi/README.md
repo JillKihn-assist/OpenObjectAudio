@@ -47,19 +47,28 @@ D.9 的 1,024 个抽头从 1 开始编号。第 269 页重复印刷了第 160 �
 
 ### DTS Core 响应测量
 
-[TS 102 114 附录 D.10](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=275) 定义了预测系数和高频矢量的尺寸与定点单位，省略了两张表的内容。[`measure_dts_vq.py`](../../tools/measure_dts_vq.py) 生成单声道测试帧，通过命令行读取外部参考解码器的 PCM。实测环境使用 FFmpeg 9.1。
+[TS 102 114 附录 D.10](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=275) 定义了预测系数和高频矢量的尺寸与定点单位，省略了两张表的内容。[`measure_dts_vq.py`](../../tools/measure_dts_vq.py) 生成自写 DTS Core 脉冲帧，从外部解码器的 PCM 测量两张表及 XLL 低频响应。
+
+[材料脚本](../../packaging/fetch_materials.sh)优先校验并复用 `core-vq.bin` 或按摘要命名的测量文件。缺表时，脚本按 [`vq_measurement_source`](dts-pinned.json) 获取 [dcadec 0.2.0 源码包](https://codeload.github.com/foo86/dcadec/tar.gz/refs/tags/v0.2.0)，测量工具使用[专用 CMake 工程](../dcadec/CMakeLists.txt)在临时目录构建命令行程序。源码包与测量文件的 SHA-256 分别如下。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| dcadec 0.2.0 归档 | `ed9d207fde3e8d576f3af8b0d1235b3371e315175757173689104efcaebf0d44` |
+| `core-vq.bin` | `9974520573cc2a4321ce7ec0647b167f18e2fef82d109784b163f377305ceaa0` |
 
 - 用完美重构滤波器的单位脉冲校准两个子带。每隔 32 个采样对齐的脉冲响应正交，投影值除以校准能量后得到对应的子带幅值。
 - 每个预测地址依次输入四种单脉冲历史，用首个预测样本分别测得四个 Q13 系数。每个高频地址用四个子组覆盖全部 32 个 Q4 样本。首个预测系数须与 D.10.1 的数值例 9928 一致。
-- 定点模式和标量浮点模式分别测量。每个系数到最近整数的距离须在 0.2 以内，取整后两次测量的全部 49,152 个值须一致。两种模式共用同一参考实现。
+- 定点与浮点两种模式分别测量。每个系数到最近整数的距离须在 0.2 以内，取整后两次测量的全部 49,152 个值须一致。两种模式共用同一参考实现。
 - 另以 5.1 的负满幅低频脉冲测定 XLL 使用的 64 倍定点参考响应，保留 512 个 Q23 抽头。普通 Core 播放沿用 D.8。
 
-数据文件依次存放小端有符号 16 位预测系数、8 位高频样本和小端有符号 32 位低频响应，共 67,584 字节。测量脚本、提取脚本与 CMake 分别检查[固定摘要](dts-pinned.json)。生成数据留在本地。SDK 构建选项 `--with-dts-vq` 使用下方的 `--vq` 提取命令，同时生成标准表与实测响应头文件。`dts-core.vq` 记录响应数据的来源、格式与摘要。
+数据文件依次存放小端有符号 16 位预测系数、8 位高频样本和小端有符号 32 位低频响应，共 67,584 字节。测量脚本、提取脚本与 CMake 分别检查[固定摘要](dts-pinned.json)。测量文件和生成头仅保存在本地，仓库只记录来源与摘要。SDK 构建选项 `--with-dts-vq` 使用下方的 `--vq` 提取命令，同时生成标准表与实测响应头文件。`dts-core.vq` 记录响应数据的来源、格式与摘要。
 
 ```sh
-python3 -B tools/measure_dts_vq.py /tmp/core-vq.bin --ffmpeg /path/to/ffmpeg
+python3 -B tools/measure_dts_vq.py /tmp/core-vq.bin --dcadec-archive /path/to/dcadec-0.2.0.tar.gz
 python3 -B tools/extract_dts_tables.py /path/to/ts_102114v010601p.pdf /tmp/ooa-dts-tables --vq /tmp/core-vq.bin
 ```
+
+已有命令行程序时，可把 `--dcadec-archive FILE` 换成 `--dcadec PATH` 或 `--ffmpeg PATH`。省略这组选项时，脚本从 `PATH` 查找 `dcadec`。dcadec 与 FFmpeg 的 DCA 解码器有共同技术来源，相同摘要只能证明测量结果可复现。dcadec 源码采用 LGPL-2.1-or-later，工具仅在测量时运行，SDK 和 CLI 均无需链接或随包安装它。分发测量数据及包含这些数据的二进制文件前，需另行核对使用条件。
 
 ## TS 103 491 的 ACE 解码表
 
