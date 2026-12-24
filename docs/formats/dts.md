@@ -69,6 +69,29 @@ ooa render album.dtshd --dts-native-core --target 5.1 --ranges ranges.txt -o cor
 - 延迟覆盖初始 XLL 等待段时，读取器先预卷。若解码需要跳过有效音频，`tracks` 会列出 `--dts-start-at-xll`。节目完全落在必需的预卷段内时，该呈现没有可导出的样本。
 - `ooa streams inspect dts`、`decode` 和 [`pack`](../TRANSPORT_API.md#dtshd-文件载波对照)使用完整编码顺序，包括预热和尾部 AU。C 读取器、Python 读取器和传输 API 继续接收宿主分离出的编码数据。
 
+### 创作标记
+
+[表 E.20](https://www.atsc.org/wp-content/uploads/2021/04/A103-2014.pdf#page=152) 的 `BRANCHPT` 用帧号标记分支点，所有节目共用一张表。OOA 将[表 E.13](https://www.atsc.org/wp-content/uploads/2021/04/A103-2014.pdf#page=150) 的 `AUPRINFO` 描述文本作为节目名称，按 `Audio_Pres_Info_Text_Index` 对应节目头的 `Audio_Pres_Index`。`ooa programmes` 和 `ooa tracks` 的节目记录用 `name` 返回该文本，缺少该块时为 `null`。
+
+```sh
+ooa markers collection.dtshd
+ooa markers collection.dtshd --presentation 1 --from-sample 0 --to-sample 96000
+ooa markers collection.dtshd --presentation-name Commentary
+```
+
+- 首行 `marker_table` 的 `present` 区分没有 `BRANCHPT` 和空表。`entries` 是表项数，`frames` 是不同帧号的个数。
+- 每个所选节目的每个表项输出一行 `marker`。`frame` 是表中的帧号，`entry` 是表项序号，均从 0 开始。同一帧号的多个表项分别输出，按 `sample` 再按 `entry` 排序。
+- `sample` 是 `frame × Samples_Per_Frame_At_Max_Fs − Codec_Delay_At_Max_Fs`。标记行的 `sample_rate` 对应节目记录的 `container_sample_rate`。`--ranges` 使用输出 PCM 时钟，选择较低采样率的兼容床时须按上文的端点规则换算。`placement` 为 `leading_trim`（负数）、`audio`、`end`（恰为原始长度）或 `trailing_trim`。`--from-sample` 与 `--to-sample` 按此值取半开区间。
+- `--presentation` 和 `--presentation-name` 互斥。名称按字节完全匹配，多个节目同名时全部列出，没有匹配时报错。
+
+#### 分支表的读取与校验
+
+- OOA 将帧号视为 `STRMDATA` 中从 0 计的 AU 序号，包含表 E.11 注释中的前导帧。表 E.20 将表项数的长度标为 4 字节，类型标为 `uint3B`，OOA 按 4 字节读取。表项宽度支持 1–8 字节，接受乱序表。外部制作的分支表仍待核对。
+- `markers` 读取目录后用首个 AU 核对节目数及可用的时钟信息。分支点以节目头声明的 `Num_Frames_Total` 为上界，逐 AU 校验可用 `ooa streams inspect dts`。重复的 `BRANCHPT`、表项超出块边界、帧号越界、重复或越界的 `AUPRINFO` 索引以及非 ASCII 文本均报告文件字节位置。
+- OOA 读取节目描述至首个 NUL 或块末尾，每个节目的文本上限为 64 KiB。`markers` 最多索引 2²⁴ 个表项。解码和封装逐项校验分支表，内存占用与表项数无关。
+
+[标记测试](../../tests/dts_hd_markers.py)用自写 48 kHz Core 和 96 kHz MA 双节目 ExSS 对照节目目录、前后裁剪、同名查询及重复分支点，另验空表、截断表、目录与首个 AU 冲突、资源上限和封装输出一致性。
+
 [文件测试](../../tests/dts_hd_file.py)覆盖变长帧、后置节目头、部分 AU 裁剪、跨包 XLL、异频评论轨、Express 和对象场景。[节目选择](../../tests/dts_hd_programmes.py)与[时钟边界](../../tests/dts_hd_programme_edges.py)另验资产换序、共用音源的独立裁剪、混音和兼容 Core。外部样本与声道对照见[直接读取验证](dts-independent.md#dtshd-文件直接读取)。
 
 ## ExSS 0 节目选择

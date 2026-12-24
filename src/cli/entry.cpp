@@ -40,6 +40,9 @@ void usage(std::ostream& out) {
 #endif
 #ifdef OOA_FILE_COMMANDS
            "  tracks, programmes List tracks and presentations in a file\n"
+#ifdef OOA_CLI_DTS
+           "  markers            List DTS-HD branch points by presentation and sample range\n"
+#endif
            "  transports         List ADM transports\n"
            "  inspect, decode    Read metadata or decode audio files\n"
            "  render             Render a scene to WAVE\n"
