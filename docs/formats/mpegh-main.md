@@ -94,10 +94,22 @@ ABI 1.91 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION`。�
 **位流。** [配置](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_config.c#L244-L273)中，每个目标的源数 K 和增益位宽 b 分别取 2 位、4 位码值加一。K 在 LC 1、2、3–4 的上限分别为 2、3、4，见 [ISO/IEC 23008-9:2023 表 11](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=53)。帧内有 S 个方向槽时，S>0 才在所有向量数据之后读一位 `PSPredictionActive`。值为 1 时按 [§5.19.7](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=37)列出的字段及[单层语法](https://patents.google.com/patent/US11373661B2/en)读出预测数据。
 
 1. `KindOfCodedPredIds=0` 时按节点顺序读 L 位掩码。值为 1 时先读列表长度码，再逐个读从零起算的节点号，每个占 ⌈log₂ L⌉ 位。一至三阶长度码分别占 0、0、2 位，长度为码值加一。节点重复、越界或数据截断返回 `OOA_CORRUPT`。
-2. 按目标节点号升序，每个目标读 K 个 `PredDirSigIds`，各占 ⌈log₂(S+1)⌉ 位。1 至 S 依次选择本帧按传输顺序排列的第几个方向槽，包括方向索引为 0 的槽。0 为空项，大于 S 返回 `OOA_CORRUPT`。
-3. 所有源号读完后，按同序给每个非零源号读一个 b 位 `PredGains` 码 q。支持 1≤b≤16、0≤q<2^(b−1)，线性增益为 (q+½)×2^(1−b)。例如 b=4、q=0 时增益为 1/16。参见[方向槽映射](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L369-L430)及[反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L387-L420)。
+2. 按目标节点号升序，每个目标读 K 个 `PredDirSigIds`，各占 ⌈log₂(S+1)⌉ 位。1 至 S 依次选择本帧按传输顺序排列的第几个方向槽，包括方向索引为 0 的槽，跳过向量、环境和空槽。0 为空项，可出现在 K 项中的任意位置。大于 S 返回 `OOA_CORRUPT`。序号在读取时换算为实际传输槽，同一传输槽在序号、项位置或目标列出顺序变化后仍是同一个源。
+3. 所有源号读完后，按同序给每个非零源号读一个 b 位 `PredGains` 码 q，即第 g 个增益属于按目标升序、再按项序数到的第 g 个非零源号，增益个数等于非零项数。支持 1≤b≤16、0≤q<2^(b−1)，线性增益为 (q+½)×2^(1−b)。例如 b=4、q=0 时增益为 1/16。参见[方向槽映射](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L369-L430)及[反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_dir_based_pre_dom_sound_syn.c#L387-L420)。
 
-**证据边界。** [公开示例的式 22、23](https://patents.google.com/patent/US12277948B2/en)含负增益和夹在有效源之间的零项。固定版解码器按无符号码读取增益，它与[编码器](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L521-L542)都只在源号数组的前 G 项中处理非零项的增益，G 为整个数组的非零项数。OOA 在增益码最高位为 1，或所有目标的源号按传输顺序连起来后出现零项再接非零项时，返回 `OOA_UNSUPPORTED`。
+**证据边界。** [公开示例的式 22、23](https://patents.google.com/patent/US12277948B2/en)含负增益和夹在有效源之间的零项。固定版解码器按无符号码读取增益，它与[编码器](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_hoa_frame.c#L521-L542)都只在源号数组的前 G 项中处理非零项的增益，G 为整个数组的非零项数。OOA 在增益码最高位为 1 时返回 `OOA_UNSUPPORTED`。空项的读法见下节。
+
+**源号空项与传输槽身份。** 增益个数取全部非零项的个数，第 g 个增益给第 g 个非零项。这一读法由 OOA 定义：公开示例在有效源之间放有零项，ISO/IEC 23008-3 原文在这里无法核对。固定版 libmpegh 的读取与合成对此不一致。读取端只给前 G 项中的非零项读增益，并按项位置存放。合成端把第 g 个增益交给第 g 个非零项，且每个目标遇到第一个零项就停止求和。因此只要零项后面还有非零项，读取的增益位数就少于非零项数，后续位也随之错位。
+
+[自写素材](../../tests/fixtures/mpegh_spatial_prediction.py)中的 `regrouped` 是三阶、每目标 3 个源、4 个可变槽加固定 W，共 5 个 AU。传输槽 1 先为空槽，夹在三个方向槽之间，所以序号会跳过它。AU 0 的目标 2 取 [0, 3, 0]，目标 11 取 [2, 0, 1]。AU 1 用列表方式倒序列出同样两个目标，项位置和增益次序随之改变，预测端点不变。AU 2 在槽 1 加入新方向，槽 2、3 的序号由 2、3 变为 3、4。AU 3 删去槽 0，序号回到 1 至 3。AU 4 的目标 2 仍在列表中，三项全为零，在本帧淡出。`reused` 先让作为源的槽 0 转为额外环境分量或空槽，三帧后再由新方向复用。环境或空槽使旧预测立即结束，新方向的预测从零淡入。
+
+| 对照 | `regrouped`，81,920 值 | `reused` 环境/空槽，各 46,080 值 |
+| --- | ---: | ---: |
+| OOA 与独立公式 | 1.54×10⁻⁷ | 1.34×10⁻⁷ |
+| OOA 与固定版参考 | 0.1233 | 0.0578 |
+| OOA 与只修改上述两处的参考 | 8.94×10⁻⁸ | AU 0–3 为 2.24×10⁻⁸，AU 4 为 0.0536 |
+
+修改后的参考按非零项逐个读增益，合成时跳过零项而不是停止，其余代码不变。它与 OOA 在原有三组无空项素材上的差值同固定版一致。`reused` 的 AU 4 差异不来自预测：曾承载方向的槽在环境或空槽之后重新成为方向时，参考把新方向的直接投影从零按 w 淡入，OOA 按[方向槽规则](#方向与环境混合声场)整帧使用新列。从参考输出中扣除这部分后，残差为 2.75×10⁻⁸。从未承载过方向的槽 1 在 `regrouped` 的 AU 2 进入时，两者一致。
 
 **合成。** [解码器](../../src/mpegh/hoa.hpp)按实际传输槽保存预测列。每列是该槽各目标的 N3D 列乘相应增益再求和。令 w=sin²(πi/2048)，0≤i<1024。第 i 点的预测贡献为本帧还原增益后的槽信号乘以 (1−w)×旧列+w×新列，再对槽求和。缺少预测的帧使用零目标列。方向转向量时旧预测仍在该槽淡出，转环境或空槽时立即结束。独立 AU 保留旧列，重置后旧列为零。冷启动预卷和整帧裁剪都推进历史。
 
