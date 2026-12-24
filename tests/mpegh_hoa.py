@@ -260,6 +260,64 @@ class HoaHost(unittest.TestCase):
             if head == N:
                 self.assertIsNone(a.scene())
 
+    def test_trailing_fill_element(self):
+        # libmpeghe closes every frame with an ID_EXT_ELE_FILL after the
+        # core elements. Its payload carries no state, so the decoded
+        # field equals the stream without it.
+        expected = hoa.reference()
+        first, second = FIRST, DELTA
+        pattern = b'\xa5'
+        cases = (
+            (hoa.fill_element(), (pattern * 3, b'')),
+            (hoa.fill_element(), (False, pattern * 300)),
+            (hoa.fill_element(default=2), ((pattern * 2,), False)),
+            (hoa.fill_element(default=256), ((pattern * 256,), pattern * 255)),
+        )
+        for fill, payloads in cases:
+            config = hoa.config(fill=fill)
+            frames = [hoa.au(i, meta, fill=f) for i, (meta, f) in enumerate(zip((first, second), payloads))]
+            with self.subTest(fill=fill, payloads=[p if isinstance(p, bool) else len(p) for p in payloads]), \
+                    raw(config) as reader:
+                blocks = list(reader.decode(frames))
+                self.assertEqual(len(blocks), 2)
+                for i, block in enumerate(blocks):
+                    self.check_block(block, expected[i*N:(i+1)*N])
+        # The same file through MHAS.
+        config = hoa.config(fill=hoa.fill_element())
+        data = (SYNC + packet(1, config) + packet(2, hoa.au(0, first, fill=pattern))
+                + packet(2, hoa.au(1, second, fill=False)))
+        with library.mpegh_reader(hoa=True) as reader:
+            blocks = list(reader.decode(data[i:i+1] for i in range(len(data))))
+        self.assertEqual(len(blocks), 2)
+        for i, block in enumerate(blocks):
+            self.check_block(block, expected[i*N:(i+1)*N])
+
+        # Only trailing, unfragmented fill elements are accepted.
+        for config in (hoa.config(fill=hoa.fill_element(), fill_first=True),
+                       hoa.config(fill=hoa.fill_element(fragmented=True))):
+            with self.subTest(config=config.hex()), self.assertRaises(ooa.Error) as error:
+                raw(config)
+            self.assertEqual(error.exception.status_name, 'unsupported')
+
+    def test_invalid_fill_length(self):
+        expected = hoa.reference()[N:]
+        first = hoa.au(0, FIRST, fill=False)
+        valid = hoa.au(1, DELTA, fill=b'')
+        # An explicit zero is distinct from a reference to a missing default.
+        for default, bad in ((0, hoa.au(1, DELTA, fill=(b'',))),
+                             (2, hoa.au(1, DELTA, fill=(b'x',))),
+                             (0, hoa.au(1, DELTA, fill=b'x' * 4)[:-2])):
+            config = hoa.config(fill=hoa.fill_element(default=default))
+            with self.subTest(default=default, length=len(bad)), raw(config) as reader:
+                with self.assertRaises(ooa.Error) as error:
+                    list(reader.decode([first, bad]))
+                self.assertEqual(error.exception.status_name, 'corrupt')
+                d = error.exception.diagnostic
+                self.assertEqual((d['access_unit'], d['byte'], d['sample']), (1, len(first), N))
+                reader.reset()
+                _, recovered = reader.decode([first, valid])
+                self.check_block(recovered, expected)
+
     def test_profile_limits(self):
         for cfg in (bed.config(4), oam.config(True), hoa.config(last=True), hoa.config(fragmented=True),
                     hoa.config(sequence='PSF'), hoa.config(sequence='PS'), hoa.config(sequence='PSSS')):

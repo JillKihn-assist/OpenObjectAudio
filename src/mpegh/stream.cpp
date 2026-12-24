@@ -214,8 +214,8 @@ Error read_elements(BitReader& bits, MpeghConfig& config, unsigned signals) {
             // be first, unfragmented and explicitly sized in each frame.
             if (id == 3 && (i || bytes || has_default || fragmented))
                 return "invalid MPEG-H AudioPreRoll declaration";
-            if (id == 5 || id == 7) {
-                auto& metadata = id == 5 ? config.object_metadata : config.hoa_metadata;
+            if (id == 0 || id == 5 || id == 7) {
+                auto& metadata = id == 0 ? config.fill_elements : id == 5 ? config.object_metadata : config.hoa_metadata;
                 const auto length = static_cast<std::size_t>(bytes);
                 metadata.push_back({bits.position() - 8 * length, length,
                     config.channel_elements.size(), has_default ? static_cast<unsigned>(default_length + 1) : 0,

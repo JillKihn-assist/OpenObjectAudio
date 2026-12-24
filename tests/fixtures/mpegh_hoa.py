@@ -20,20 +20,34 @@ def descriptor(*, order=1, minimum=1, maximum=4, length=0, phase=False,
     return align(head + spatial + '01' '0011' + f'{pred:02b}{param:02b}')
 
 
+def default_length(size):
+    # Configuration uses escapedValue(8, 16, 0) for the byte count minus one.
+    if not size:
+        return '0'
+    return '1' + (f'{size-1:08b}' if size < 256 else '11111111' + f'{size-256:016b}')
+
+
+def fill_element(*, default=0, fragmented=False):
+    return '11' '0000' '0000' + default_length(default) + str(int(fragmented))
+
+
 def config(*, hoa=None, sequence='PSS', preroll=False, default=0, level=12, reference=6,
-           fragmented=False, last=False):
+           fragmented=False, last=False, fill=None, fill_first=False):
+    """fill: the bits of fill_element(), appended after the core elements
+    (or before them with fill_first)."""
     if hoa is None:
         hoa = descriptor()
     count = len(sequence) + sequence.count('P')
     header = f'{level:08b}' '00011' '001' '00' '00' + f'{reference:06b}'
     group = '00000' '011' + f'{count-1:05b}'
-    length = '1' + f'{default-1:08b}' if default else '0'
-    ext = '11' '0111' + f'{len(hoa):04b}' + length + str(int(fragmented)) + bits(hoa)
+    ext = '11' '0111' + f'{len(hoa):04b}' + default_length(default) + str(int(fragmented)) + bits(hoa)
     elements = '11' '0011' '0000' '00' if preroll else ''
     core = ''.join(ELEMENT[k] for k in sequence)
+    if fill is not None:
+        core = fill + core if fill_first else core + fill
     elements += core + ext if last else ext + core
-    # numElements - 1 includes the HOA extension and optional AudioPreRoll.
-    extra = len(sequence) + preroll
+    # numElements - 1 includes the HOA extension, a fill element and optional AudioPreRoll.
+    extra = len(sequence) + preroll + (fill is not None)
     size = f'{extra:04b}' if extra < 15 else '1111' + f'{extra-15:08b}'
     return align(header + group + size + '0' + elements + '0')
 
@@ -49,12 +63,22 @@ def metadata(start, changes, exceptions, *, maximum=4):
     return align(data)
 
 
-def au(index, payload, *, sequence='PSS', prefix='', use_default=False, last=False):
+def au(index, payload, *, sequence='PSS', prefix='', use_default=False, last=False, fill=None):
+    """fill: None for no fill element, False for an absent one, or the
+    payload bytes (b'' for an empty element). A tuple (payload,) uses the
+    configured default length."""
     extension = '0'
     if payload is not None:
         extension = ('11' if use_default else '10' + f'{len(payload):08b}') + bits(payload)
     core = audio_bits(4, index, sequence=sequence)
     data = str(1 - index) + prefix + (core + extension if last else extension + core)
+    if fill is False:
+        data += '0'
+    elif isinstance(fill, tuple):
+        data += '11' + bits(fill[0])
+    elif fill is not None:
+        size = f'{len(fill):08b}' if len(fill) < 255 else '11111111' + f'{len(fill)-253:016b}'
+        data += '10' + size + bits(fill)
     return align(data)
 
 
