@@ -1,0 +1,129 @@
+name: ABI acceptance
+
+# Swap the candidate libooa with a baseline ABI in both directions on Linux
+# x64, macOS arm64 and Windows x64 (tools/abi_acceptance.py), then merge the
+# three reports into one matrix for the same candidate commit. The default
+# baseline is the ABI 1.99 commit; dispatch with another commit to compare a
+# different pair. Freezing remains a separate review of these reports.
+'on':
+  pull_request:
+    paths:
+      - CMakeLists.txt
+      - cmake/OOAHost.cmake
+      - cmake/OpenObjectAudioConfig.cmake.in
+      - examples/loaded_library.h
+      - include/ooa/**
+      - src/api/**
+      - python/ooa/**
+      - tests/abi/**
+      - tests/c_api_mono.ac3
+      - tests/truehd*.py
+      - tools/abi_acceptance.py
+      - .github/workflows/abi-acceptance.yml
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Full SHA of an earlier commit on the default branch (ABI 1.8 or later)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASELINE: ${{ inputs.baseline || '9e1e14ab243b6d8049b3e0e969e760e575a95e92' }}
+  PYTHONUTF8: '1'
+
+jobs:
+  swap:
+    name: swap (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, platform: linux-x86_64}
+          - {runner: macos-26, platform: macos-arm64}
+          - {runner: windows-latest, platform: windows-x86_64}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify baseline before building its sources
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$BASELINE" =~ ^[0-9a-f]{40}$ ]] ||
+             [[ "$BASELINE" == "$GITHUB_SHA" ]] ||
+             ! git merge-base --is-ancestor "$BASELINE" "refs/remotes/origin/$DEFAULT_BRANCH" ||
+             ! git merge-base --is-ancestor "$BASELINE" HEAD; then
+            echo "Expected a full, lowercase SHA of an earlier commit on the default branch" >&2
+            exit 1
+          fi
+          git worktree add --detach "$RUNNER_TEMP/baseline-src" "$BASELINE"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      # Default core SDKs, so both sides build on every runner without
+      # backend materials. Windows uses a multi-configuration generator.
+      - name: Build both SDKs
+        run: |
+          set -euo pipefail
+          for side in candidate baseline; do
+            src=.
+            if [[ $side == baseline ]]; then src="$RUNNER_TEMP/baseline-src"; fi
+            cmake -S "$src" -B "$RUNNER_TEMP/$side-build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+            cmake --build "$RUNNER_TEMP/$side-build" --config Release --parallel 2
+            cmake --install "$RUNNER_TEMP/$side-build" --config Release --prefix "$RUNNER_TEMP/$side-sdk"
+          done
+
+      - name: Swap libraries and hosts
+        run: |
+          set -euo pipefail
+          python tools/abi_acceptance.py run --baseline "$RUNNER_TEMP/baseline-sdk" \
+            --candidate "$RUNNER_TEMP/candidate-sdk" --work "$RUNNER_TEMP/abi-acceptance" \
+            --platform "${{ matrix.platform }}" --candidate-commit "$(git rev-parse HEAD)" \
+            --baseline-commit "$(git -C "$RUNNER_TEMP/baseline-src" rev-parse HEAD)" \
+            --report "$RUNNER_TEMP/reports/abi-${{ matrix.platform }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: abi-${{ matrix.platform }}
+          path: ${{ runner.temp }}/reports/abi-${{ matrix.platform }}.json
+          if-no-files-found: ignore
+
+  matrix:
+    needs: swap
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: abi-*
+          path: ${{ runner.temp }}/reports
+          merge-multiple: true
+      - name: Merge the three platforms
+        run: |
+          set -o pipefail
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/reports/abi-*.json)
+          if (( ${#reports[@]} == 0 )); then echo "no platform reports" >&2; exit 1; fi
+          python3 tools/abi_acceptance.py merge "${reports[@]}" \
+            --output "$RUNNER_TEMP/abi-matrix.md" | tee -a "$GITHUB_STEP_SUMMARY"
