@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .dts import DtsUhdSync, UhdAdjustment
     from .io import FileInfo, FilePcm, PcmCursor, RenderedFile, _FileIO
     from .mpegh import MpeghReader
+    from .truehd import SegmentFeed, TruehdReader
 
 __all__ = ["Library", "Decoder", "StreamConfig", "Frame", "Speaker", "Error", "CapabilityError",
            "ClosedError", "END", "read_chunks", "ABI_MAJOR", "ABI_MINOR"]
@@ -260,9 +261,9 @@ TABLE = [
     ("binaural_filters", None, 5), ("renderer_set_binaural_filters", None, 5), ("renderer_add_head_pose", None, 5),
     ("render_plan_create", (I32, P), 6), ("render_plan_destroy", (None, P), 6),
     ("renderer_prepare", (I32, P, P, P, P), 6), ("render_plan_execute", (I32, P, P, P), 6),
-    ("truehd_create", None, 7), ("truehd_destroy", None, 7), ("truehd_push", None, 7),
-    ("truehd_finish", None, 7), ("truehd_reset", None, 7), ("truehd_clone", None, 7),
-    ("truehd_diagnostic", None, 7),
+    ("truehd_create", (I32, P, P), 7), ("truehd_destroy", (None, P), 7), ("truehd_push", (I32, P, P, U32, P, P), 7),
+    ("truehd_finish", (I32, P, P), 7), ("truehd_reset", (I32, P, U64), 7), ("truehd_clone", (I32, P, U64, P), 7),
+    ("truehd_diagnostic", (I32, P, P), 7),
     ("dts_create", (I32, P, P), 8), ("dts_destroy", (None, P), 8),
     ("dts_push", (I32, P, P, U32, P, P), 8), ("dts_finish", (I32, P, P), 8),
     ("dts_reset", (I32, P, U64, I64, U64), 8), ("dts_diagnostic", (I32, P, P), 8),
@@ -1072,8 +1073,19 @@ class Library:
                 intent: str = "base", native: bool = False) -> "Decoder":
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
 
+    def truehd_reader(self, *, presentation: str | None = None, layout: str | None = None,
+                      epoch: int = 0, native_rates: bool = False, cloneable: bool = False,
+                      native_profile: str | None = None, binaural_filters: str | None = None,
+                      cold_start_first_target: bool = False, assume_au_offset: bool = False) -> "TruehdReader":
+        """Read raw TrueHD chunks or a media-segment feed into owned planar PCM blocks.
+        Select two, six, eight, fourth or auto. A target layout selects fourth by default.
+        Without a layout, use fourth explicitly for streams with four substreams."""
+        from .truehd import TruehdReader
+        return TruehdReader(self, presentation, layout, epoch, native_rates, cloneable,
+                            native_profile, binaural_filters, cold_start_first_target, assume_au_offset)
+
     def truehd_feed(self, init, *, track_id: int = 0, window: int = 4, max_attempts: int = 3,
-                    max_segment_bytes: int = 16 << 20):
+                    max_segment_bytes: int = 16 << 20) -> "SegmentFeed":
         """Open a TrueHD media-segment feed from a complete MP4 initialization segment."""
         from .truehd import SegmentFeed
         return SegmentFeed(self, init, track_id=track_id, window=window, max_attempts=max_attempts,

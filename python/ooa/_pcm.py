@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Worker-serial readers whose C APIs deliver borrowed blocks of interleaved PCM."""
+"""Worker-serial readers whose C APIs deliver borrowed PCM blocks."""
 from __future__ import annotations
 
 from array import array

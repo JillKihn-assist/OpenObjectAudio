@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host-fed DASH media segments. Network and manifest handling stay with the caller."""
+"""TrueHD elementary streams, fragmented MP4 feeds and owned PCM blocks."""
 from __future__ import annotations
 
 import ctypes as C
-from dataclasses import dataclass
+from array import array
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Iterator
 
-from . import END, NEED_INPUT, OK, OUT_HEADER, ClosedError, Error, I32, P, U32, U64, sized, unsigned
+from . import END, NEED_INPUT, OK, OUT_HEADER, ClosedError, Error, F64, I32, I64, P, U32, U64, sized, unsigned
+from ._pcm import _PcmReader, buffer_for
+from .render import LAYOUTS, NATIVE_PROFILES, filter_set
+from .scene import SlotStruct, Vec3
+
+if TYPE_CHECKING:
+    from .io import PcmBlock
 
 
 class _Config(C.Structure):
@@ -172,3 +180,223 @@ class SegmentFeed:
         return AccessUnit(C.string_at(unit.bytes, unit.byte_count), unit.segment, unit.segment_offset,
                           unit.decode_time, unit.duration, unit.stretch, bool(unit.stretch_start),
                           bool(unit.major_sync))
+
+
+_PRESENTATIONS = ("two", "six", "eight", "fourth", "auto")
+_LAYOUT_NAMES = {code: layout for layout, (code, _) in LAYOUTS.items()}
+
+
+class _ReaderConfig(C.Structure):
+    _fields_ = [("struct_size", U32), ("required_flags", U32), ("presentation", U32),
+                ("layout", U32), ("epoch", U64), ("native_profile_known", U32), ("native_profile", U32),
+                ("cold_start_first_target", U32), ("screen_known", U32), ("screen_bottom_left", Vec3),
+                ("screen_width", F64), ("screen_height", F64), ("binaural_filters", C.c_char_p),
+                ("assume_au_offset", U32)]
+
+
+class _Block(C.Structure):
+    _fields_ = OUT_HEADER + [
+        ("epoch", U64), ("source_byte_offset", U64), ("output_sample", I64),
+        ("sample_rate", U32), ("frames", U32), ("channels", U32), ("presentation", U32),
+        ("substream_mask", U32), ("layout", U32), ("delay_samples", U32), ("filter_tail", U32),
+        ("planes", C.POINTER(P)), ("speaker_roles", C.POINTER(U32)), ("slots", C.POINTER(SlotStruct)),
+        ("oamd", P), ("oamd_bytes", U32), ("offset_known", U32), ("sample_offset", U32),
+        ("uninterpreted_extra", U32)]
+
+
+@dataclass(frozen=True)
+class SignalSlot:
+    """Identity of a signal before fourth-presentation rendering."""
+    kind: int
+    bed_instance: int
+    bed_role: int
+    isf_format: int
+    isf_ring: int
+    isf_number: int
+    dynamic_ordinal: int
+
+
+@dataclass(frozen=True)
+class UnitPosition:
+    segment: int
+    segment_offset: int
+    decode_time: int
+    duration: int
+    timescale: int
+    stretch: int
+
+
+@dataclass(frozen=True)
+class TruehdBlock:
+    epoch: int
+    sample_rate: int
+    output_sample: int
+    delay_samples: int
+    filter_tail: bool
+    presentation: str
+    layout: str | None
+    substream_mask: int
+    source_byte_offset: int | None
+    planes: tuple[array, ...] = field(repr=False)
+    roles: tuple[int, ...]
+    slots: tuple[SignalSlot, ...]
+    oamd: bytes = field(repr=False)
+    sample_offset: int | None
+    uninterpreted_extra: bool
+    origin: UnitPosition | None = None
+
+    @property
+    def frames(self) -> int:
+        return len(self.planes[0])
+
+    @property
+    def channels(self) -> int:
+        return len(self.planes)
+
+    @property
+    def start_sample(self) -> int:
+        """Decoder clock corrected for rendering delay. May be negative."""
+        return self.output_sample - self.delay_samples
+
+
+def _copy_block(block: _Block) -> TruehdBlock:
+    planes = []
+    for i in range(block.channels):
+        samples = array("f")
+        if block.frames:
+            samples.frombytes(C.string_at(block.planes[i], block.frames * C.sizeof(C.c_float)))
+        planes.append(samples)
+    roles = tuple(block.speaker_roles[:block.channels]) if block.speaker_roles else ()
+    slots = tuple(SignalSlot(s.kind, s.bed_instance, s.bed_role, s.isf_format, s.isf_ring,
+                             s.isf_number, s.dynamic_ordinal)
+                  for s in block.slots[:block.channels]) if block.slots else ()
+    return TruehdBlock(block.epoch, block.sample_rate, block.output_sample, block.delay_samples,
+                       bool(block.filter_tail), _PRESENTATIONS[block.presentation], _LAYOUT_NAMES.get(block.layout),
+                       block.substream_mask, None if block.filter_tail else block.source_byte_offset,
+                       tuple(planes), roles, slots, C.string_at(block.oamd, block.oamd_bytes) if block.oamd_bytes else b"",
+                       block.sample_offset if block.offset_known else None, bool(block.uninterpreted_extra))
+
+
+class TruehdReader(_PcmReader[TruehdBlock]):
+    """Decode or render one continuous stream. Keep one reader per feed."""
+    _feed_mode = _origin = None
+    _decoded = _played = 0
+
+    def __init__(self, library, presentation, layout, epoch, native_rates, cloneable, native_profile,
+                 binaural_filters, cold_start_first_target, assume_au_offset):
+        if presentation is None:
+            presentation = "fourth" if layout is not None else "auto"
+        if presentation not in _PRESENTATIONS:
+            raise ValueError(f"presentation must be one of {', '.join(_PRESENTATIONS)}")
+        if layout is not None and layout not in LAYOUTS:
+            raise ValueError(f"unknown TrueHD layout {layout!r}")
+        if layout is not None and presentation != "fourth":
+            raise ValueError("TrueHD rendering requires the fourth presentation")
+        if native_rates and presentation == "fourth":
+            raise ValueError("native_rates applies to compatibility presentations")
+        if layout != "binaural" and (cloneable or binaural_filters is not None):
+            raise ValueError("TrueHD filter and cloneable options require binaural output")
+        if layout is None and (native_profile is not None or cold_start_first_target or assume_au_offset):
+            raise ValueError("TrueHD rendering options require a target layout")
+        library.require("truehd_decode" if layout is None else
+                        "truehd_binaural" if layout == "binaural" else "truehd_render")
+        cfg = sized(_ReaderConfig)
+        cfg.presentation = _PRESENTATIONS.index(presentation)
+        self.layout = layout
+        cfg.layout = LAYOUTS[layout][0] if layout else 0
+        cfg.epoch = unsigned("epoch", epoch, 64)
+        cfg.required_flags = int(bool(native_rates)) | (int(bool(cloneable)) << 1)
+        cfg.cold_start_first_target = bool(cold_start_first_target)
+        cfg.assume_au_offset = bool(assume_au_offset)
+        if native_profile is not None:
+            if native_profile not in NATIVE_PROFILES:
+                raise ValueError(f"unknown native profile {native_profile!r}")
+            cfg.native_profile_known, cfg.native_profile = 1, NATIVE_PROFILES[native_profile]
+        if binaural_filters is not None:
+            cfg.binaural_filters = filter_set(library.binaural_filters(), binaural_filters).name.encode()
+        super().__init__(library, "truehd", C.byref(cfg), epoch, _Block, _copy_block)
+
+    def clone(self, epoch: int) -> TruehdReader:
+        """Copy decoder history and the unconsumed part of the current input chunk."""
+        other = TruehdReader.__new__(TruehdReader)
+        other.library, other._handle = self.library, P()
+        other.epoch = unsigned("epoch", epoch, 64)
+        status = self.library.call("truehd_clone", self._live(), other.epoch, C.byref(other._handle))
+        if status != OK:
+            raise Error("truehd_clone", status)
+        other._codec, other._block_type, other._copy = self._codec, self._block_type, self._copy
+        other._pending, other._iterator = self._pending, None
+        other.layout = self.layout
+        other._feed_mode, other._origin = self._feed_mode, self._origin
+        other._decoded, other._played = self._decoded, self._played
+        return other
+
+    def reset(self, *, epoch: int | None = None):
+        super().reset(epoch=epoch)
+        self._feed_mode = self._origin = None
+        self._decoded = self._played = 0
+
+    def decode_feed(self, feed: SegmentFeed) -> Iterator[TruehdBlock]:
+        """Consume ready AUs only. Resume after further deliveries. Drain the filter
+        at each discontinuity and once the sealed feed has delivered its last AU."""
+        yield from self._feed_blocks(feed, "raw")
+
+    def play_feed(self, feed: SegmentFeed) -> Iterator[PcmBlock]:
+        """Render ready AUs on a continuous zero-based playback clock. Remove the
+        initial filter delay and keep only the delayed programme samples from each tail."""
+        from .io import PcmBlock
+        if self.layout is None:
+            raise ValueError("play_feed requires an output layout")
+        for block in self._feed_blocks(feed, "pcm"):
+            # Match TruehdSeekIndex. For a stretch shorter than the filter delay,
+            # some of the startup padding is in the tail itself.
+            limit = block.delay_samples if block.filter_tail else block.frames
+            first = min(limit, block.delay_samples - (self._decoded - self._played))
+            if not block.filter_tail:
+                self._decoded += block.frames
+            if first == limit:
+                continue
+            planes = block.planes
+            if first or limit != block.frames:
+                planes = tuple(plane[first:limit] for plane in planes)
+            start = self._played
+            self._played += limit - first
+            yield PcmBlock(start, planes)
+
+    def _feed_blocks(self, feed: SegmentFeed, mode: str) -> Iterator[TruehdBlock]:
+        self._live()
+        if self._feed_mode is not None and self._feed_mode != mode:
+            raise RuntimeError("reset the reader before switching between play_feed and decode_feed")
+        if self._iterator is not None:
+            raise RuntimeError("a decode iterator is already active on this TrueHD reader")
+        token = self._iterator = object()
+        try:
+            while self._iterator is token:
+                if self._pending is None:
+                    unit = feed.next_unit()
+                    if unit is None:
+                        if feed.finished:
+                            tail = self.finish()
+                            if tail != END:
+                                yield tail
+                        return
+                    tail = END
+                    if unit.stretch_start and self._feed_mode is not None:
+                        tail = self.finish()
+                        super().reset()
+                        self._iterator = token
+                    self._feed_mode = mode
+                    self._origin = UnitPosition(unit.segment, unit.segment_offset, unit.decode_time,
+                                                unit.duration, feed.format.timescale, unit.stretch)
+                    # Save this AU before yielding the previous filter tail. An
+                    # interrupted iterator can then resume without losing it.
+                    self._pending = buffer_for(unit.data), 0
+                    if tail != END:
+                        yield tail
+                        continue
+                block = self._pending_block()
+                if block is not None:
+                    yield replace(block, origin=self._origin)
+        finally:
+            if self._iterator is token:
+                self._iterator = None

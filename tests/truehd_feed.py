@@ -87,6 +87,172 @@ class Host(unittest.TestCase):
         with self.assertRaises(ooa.ClosedError):
             feed.next_request()
 
+    def test_pcm_native_rates_and_partial_input(self):
+        for code in (0, 1, 2, 8, 9, 10):
+            size = 40 << (code & 7)
+            rate = (44100 if code & 8 else 48000) << (code & 7)
+            raw, reference = rate_vector(code, size)
+            with self.subTest(rate=rate), library.truehd_reader(presentation="six", native_rates=True) as reader:
+                self.assertEqual(reader.push(raw[:1]), (1, None))
+                with reader.clone(21) as copy:
+                    blocks = list(reader.decode(raw[i:i+1] for i in range(1, len(raw))))
+                    cloned = list(copy.decode([raw[1:]]))
+                self.assertEqual([b.frames for b in blocks], [size, 1])
+                self.assertEqual([b.epoch for b in cloned], [21, 21])
+                self.assertEqual([b.planes for b in blocks], [b.planes for b in cloned])
+                self.assertEqual(blocks[0].sample_rate, rate)
+                self.assertEqual(blocks[0].roles, (0, 1, 2, 3, 4, 5))
+                self.assertEqual([b.presentation for b in blocks], ["six", "six"])
+                actual = [tuple(v * 2**23 for v in row) for b in blocks for row in zip(*b.planes)]
+                self.assertEqual(actual, reference)
+
+    def test_signal_metadata_and_error_reset(self):
+        from truehd_render import timeline
+        raw = timeline()
+        with library.truehd_reader(presentation="fourth", epoch=15) as reader:
+            with self.assertRaises(ooa.Error) as failed:
+                list(reader.decode([raw[:-1]]))
+            self.assertEqual(failed.exception.status_name, "truncated")
+            self.assertEqual(failed.exception.diagnostic["epoch"], 15)
+            reader.reset()
+            blocks = list(reader.decode([raw]))
+        self.assertEqual(sum(b.frames for b in blocks), 353)
+        first = blocks[0]
+        self.assertEqual(first.epoch, 16)
+        self.assertEqual(first.roles, ())
+        self.assertEqual([s.kind for s in first.slots], [2, 4, 4])
+        self.assertEqual([s.dynamic_ordinal for s in first.slots[1:]], [0, 1])
+        self.assertTrue(first.oamd)
+        self.assertEqual(first.sample_offset, 7)
+        self.assertEqual([plane[0] for plane in first.planes], [0.125, -0.1875, 0.0625])
+        with self.assertRaises(ooa.ClosedError):
+            reader.push(raw)
+
+    def test_feed_pcm_matches_raw(self):
+        capabilities = library.capabilities()
+        layouts = [None]
+        if capabilities["truehd_render"]:
+            layouts += ["2.0", "5.1", "5.1.2", "7.1.2", "7.1.4", "9.1.6"]
+        if capabilities["truehd_binaural"]:
+            layouts.append("binaural")
+        for layout in layouts:
+            with self.subTest(layout=layout), library.truehd_feed(self.init) as feed, \
+                    library.truehd_reader(presentation="fourth", layout=layout) as reader:
+                reference = list(reader.decode([self.raw]))
+                reader.reset(epoch=23)
+                feed.schedule(4)
+                feed.schedule(9)
+                feed.finish()
+                feed.deliver(feed.next_request().ticket, self.first)
+                self.assertEqual(list(reader.decode_feed(feed)), [])
+                feed.deliver(feed.next_request().ticket, self.second)
+                blocks = list(reader.decode_feed(feed))
+                self.assertEqual(list(reader.decode_feed(feed)), [])
+            self.assertEqual(len(blocks), len(reference))
+            for b, r in zip(blocks, reference):
+                self.assertEqual((b.epoch, b.layout, b.channels), (23, layout, r.channels))
+                self.assertEqual((b.output_sample, b.delay_samples, b.roles), (r.output_sample, r.delay_samples, r.roles))
+                self.assertEqual(b.planes, r.planes)
+            self.assertEqual([b.origin.segment for b in blocks if b.origin], [4, 9, 9, 9])
+            self.assertEqual(blocks[0].origin.timescale, 10000)
+            self.assertEqual(blocks[0].origin.segment_offset, len(self.first) - 1)
+            self.assertEqual(blocks[-1].filter_tail, layout == "binaural")
+            if layout == "binaural":
+                self.assertTrue(blocks[-1].frames > 0)
+                self.assertIsNone(blocks[-1].origin)
+                self.assertIsNone(blocks[-1].source_byte_offset)
+            elif layout:
+                self.assertEqual(blocks[0].channels, sum(map(int, layout.split("."))))
+                self.assertTrue(any(any(plane) for b in blocks for plane in b.planes))
+
+    def test_resume_across_restart(self):
+        earbuds = library.capabilities()["truehd_binaural"]
+        layout = "binaural" if earbuds else None
+        with library.truehd_feed(self.init) as feed, \
+                library.truehd_reader(presentation="fourth", layout=layout, epoch=37, cloneable=earbuds) as reader:
+            for i in range(2):
+                feed.schedule(i, discontinuity=i > 0)
+                feed.deliver(feed.next_request().ticket, self.whole)
+            feed.finish()
+            it = reader.decode_feed(feed)
+            first = [next(it) for _ in self.units]
+            if earbuds:
+                first.append(next(it))
+                self.assertTrue(first[-1].filter_tail)
+            it.close()
+            second = list(reader.decode_feed(feed))
+            self.assertEqual([b.epoch for b in second], [38] * len(first))
+            self.assertEqual([b.planes for b in second], [b.planes for b in first])
+            self.assertEqual(second[0].origin.stretch, 1)
+            self.assertTrue(feed.finished)
+
+    def test_play_feed_filter_delay_and_restart(self):
+        if not library.capabilities()["truehd_render"]:
+            with self.assertRaises(ooa.CapabilityError):
+                library.truehd_reader(layout="5.1")
+            return
+        from array import array
+        # A four-AU stretch is shorter than the binaural delay; the following
+        # stretch crosses it. Neither length is a multiple of the filter partition.
+        long_raw = stream(79 * 40)
+        long_units = access_units(long_raw)
+        long_part = fragment(1, (1, 0, long_units), default_duration=40)
+        init = initialization(mp4((long_units, 48000, None, 0)))
+        short = fragment(1, (1, 0, self.units), default_duration=40)
+        layouts = ["5.1", "7.1.4"]
+        if library.capabilities()["truehd_binaural"]:
+            layouts.append("binaural")
+        for layout in layouts:
+            with self.subTest(layout=layout), library.truehd_feed(init) as feed, \
+                    library.truehd_reader(layout=layout) as reader:
+                feed.schedule(1)
+                feed.schedule(2, discontinuity=True)
+                feed.finish()
+                feed.deliver(feed.next_request().ticket, short)
+                blocks = list(reader.play_feed(feed))
+                self.assertFalse(feed.finished)
+                feed.deliver(feed.next_request().ticket, long_part)
+                it = reader.play_feed(feed)
+                blocks.append(next(it))
+                it.close()
+                blocks.extend(reader.play_feed(feed))
+                self.assertTrue(feed.finished)
+                self.assertEqual(list(reader.play_feed(feed)), [])
+                position = 0
+                planes = [array("f") for _ in blocks[0].planes]
+                for b in blocks:
+                    self.assertEqual(b.start_sample, position)
+                    self.assertGreater(b.sample_count, 0)
+                    for dst, plane in zip(planes, b.planes):
+                        dst.extend(plane)
+                    position += b.sample_count
+                self.assertEqual(position, (4 + 79) * 40)
+                expected = [array("f") for _ in planes]
+                for raw in (self.raw, long_raw):
+                    reader.reset()
+                    ref = list(reader.decode([raw]))
+                    delay = ref[0].delay_samples
+                    length = sum(b.frames for b in ref if not b.filter_tail)
+                    for channel, dst in enumerate(expected):
+                        combined = array("f")
+                        for b in ref:
+                            combined.extend(b.planes[channel])
+                        dst.extend(combined[delay:delay + length])
+                self.assertEqual(planes, expected)
+
+
+    def test_clone_suspended_raw_chunk(self):
+        earbuds = library.capabilities()["truehd_binaural"]
+        options = dict(presentation="fourth", layout="binaural" if earbuds else None, cloneable=earbuds)
+        with library.truehd_reader(**options) as reader:
+            it = reader.decode([self.raw])
+            next(it)
+            with reader.clone(22) as copy:
+                tail = list(copy.decode([]))
+            self.assertEqual([b.planes for b in tail], [b.planes for b in it])
+            self.assertTrue(tail and all(b.epoch == 22 for b in tail))
+
+
     def test_exhaustion_and_replacement(self):
         with library.truehd_feed(self.init, max_attempts=2) as feed:
             feed.schedule(42)

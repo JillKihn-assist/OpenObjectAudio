@@ -70,6 +70,30 @@ library.dts_branch("collection.dtshd", layout="5.1", profile="native_core_v1",
 
 `branches` 为一组左闭右开区间，端点为 [`BRANCHPT` 表项](formats/dts.md#分支播放)序号或节目边界 `"start"`、`"end"`。区间可重复，按给定顺序拼接。`presentation` 为 0–7 的节目序号，`profile` 使用 `dts_reader` 的原生 Core、HD、XLL 或 Express 呈现名。`start_at_xll=True` 适用于自动选择、带 Core 的 XLL、HD 对象、固定高度及 ExSS 混音。`adapt_bed=True` 适用于扬声器布局，`layout="binaural"` 需要 48 kHz。
 
+## TrueHD 解码与渲染
+
+`Library.truehd_reader()` 接受裸 FBA 码流和[分段供给](#truehd-分段供给)。每个输出块的 `planes` 是 Python 持有的逐声道 float 数组，关闭或重置读取器后仍然有效。
+
+| 参数 | 用法 |
+| --- | --- |
+| `presentation` | 兼容呈现用 `"two"`、`"six"`、`"eight"`。省略布局时默认 `"auto"`。四子流输入须明确选择呈现，原始第四呈现用 `"fourth"`。 |
+| `native_rates` | 兼容呈现设为 `True` 时支持 44.1、48、88.2、96、176.4、192 kHz。第四呈现和空间渲染限 48 kHz。 |
+| `layout` | 留空输出源信号。传入 `"5.1"`、`"7.1.4"`、`"9.1.6"` 等[原生布局](formats/truehd.md#第四呈现渲染)或 `"binaural"` 时默认选择第四呈现，需要渲染后端。 |
+| `native_profile` | 选择原生算法，例如 `"ooa-room-v1"`。省略时使用库默认值。`cold_start_first_target` 与 `assume_au_offset` 沿用 [C 读取器](HOST_API.md#truehd-的-c-接口)的约定。 |
+| `binaural_filters`、`cloneable` | 双耳滤波器名称见 `library.binaural_filters()`。需要快照时启用 `cloneable=True`。 |
+| `epoch` | 初始时间线编号，默认 0。重置或进入下一个连续区间时递增。 |
+
+```python
+def read_fba(library, path, write_pcm):
+    with open(path, "rb") as source, library.truehd_reader(presentation="fourth") as reader:
+        for block in reader.decode(iter(lambda: source.read(65536), b"")):
+            write_pcm(block.planes, block.sample_rate)
+```
+
+`decode(chunks)` 在输入迭代结束后排空。手动模式用 `push(data)` 取得已消费字节数与一个块或 `None`，按消费量继续提交余下字节。文件结束后反复调用 `finish()` 直到 `ooa.END`。`clone(epoch)` 复制当前解码历史和迭代器正在消费的块的余下输入，后续数据由宿主另行提供。`reset()` 清除旧时间线与错误。
+
+源信号按 `roles` 辨识声道，第四呈现用 `slots` 标明声床、ISF 或动态对象身份。`oamd` 保存当前 AU 的元数据载荷，`sample_offset` 为可选样本偏移。双耳输出顺序为左耳、右耳。`start_sample` 等于 `output_sample - delay_samples`，预卷时可为负值。`filter_tail=True` 表示没有源 AU 的滤波尾音。
+
 ## TrueHD 分段供给
 
 `Library.truehd_feed(init, *, track_id=0, window=4, max_attempts=3, max_segment_bytes=16 << 20)` 在工作线程装入完整的 MP4 初始化段。宿主提供媒体段。下面按本地文件读取，`write_unit` 由调用方接收完整压缩 AU 与轨道时钟。
@@ -94,6 +118,29 @@ def read_segments(library, init, media_paths, write_unit):
 `unit.data` 是 Python 持有的字节串。每个 `stretch_start` 标记解码器的新起点。整段提交可直接调用 `deliver(ticket, data)`。返回值为 `"accepted"`、`"duplicate"` 或 `"stale"`。`next_unit()` 返回 `None` 时检查 `finished`，区分暂时无数据和已排空。已封口的列表仍需处理未完的请求。
 
 并行下载时先按播放顺序 `schedule(segment, discontinuity=False)`，从 `next_request()` 取得 `segment`、`ticket` 和 `attempt`，按下载完成顺序串行交付。取不到请求时返回 `None`。`fail(ticket)` 消耗一次重试机会，`cancel(ticket)` 取消当前下载。`drop_from(segment)` 撤回后缀。`initialize(init, track_id=0)` 重置整个时间线。`ooa.Error.diagnostic` 提供 `segment`、`byte` 和 `attempts_left`。见[边界与生命周期](HOST_API.md#truehd-宿主分段供给)。
+
+### 直接输出 PCM
+
+连续播放可选 `play_feed`。它要求传入渲染布局，输出与文件游标相同的 `PcmBlock`，从零开始计帧。双耳模式会去掉起始延迟，并在每段连续时间线结束时补回尚未输出的正片样本。延迟由当前滤波器决定。一个读取器固定使用 `play_feed` 或 `decode_feed`，切换前先 `reset()` 并从完整的主同步重新开始。
+
+`decode_feed` 只读取当前可用的完整 AU。暂缺输入时保留解码历史，所有段结束后自动排空。声明时间线断点后，读取器先交付旧区间的滤波尾音，再从新 epoch 开始。每条独立时间线使用一个读取器。
+
+```python
+def play_segments(library, init, segments, write_pcm):
+    with library.truehd_feed(init) as feed, library.truehd_reader(layout="7.1.4") as reader:
+        for index, data in enumerate(segments):
+            feed.schedule(index)
+            feed.deliver(feed.next_request().ticket, data)
+            for block in reader.play_feed(feed):
+                write_pcm(block)
+        feed.finish()
+        for block in reader.play_feed(feed):
+            write_pcm(block)
+```
+
+`play_feed` 输出块的 `start_sample` 与 `sample_count` 以 48 kHz 帧为单位，`planes` 为逐声道数据。
+
+需要保留源位置及完整滤波尾音时，改用 `decode_feed`。返回的 `TruehdBlock.origin` 记录 AU 首字节所在段和段内偏移、连续区间编号及 MP4 解码时钟。秒数为 `origin.decode_time / origin.timescale`。裸流和滤波尾音的 `origin` 为 `None`。分片时钟和解码器展开后的样本时钟可有不同起点。
 
 ## 加载与能力
 
@@ -146,7 +193,7 @@ def read_segments(library, init, media_paths, write_unit):
 | 1.103 | `ac4_direct_substreams` |
 | 1.104 | [`truehd_segments`](#truehd-分段供给) |
 
-`truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。分段供给交付压缩 AU，本地文件播放见[文件游标](FILE_IO.md)。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
+`truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。[TrueHD 读取器](#truehd-解码与渲染)可直接交付源信号或渲染后的 PCM。本地文件的跳转与索引见[文件游标](FILE_IO.md)。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
 `library.capability_report()` 另给出 ABI、缺省原生渲染算法和逐个查询所得的原生算法名称与 ID，字段与 `ooa capabilities` 对应。`oamd_prepare` 仅表示 C 接口可分步准备和执行 OAMD 扬声器渲染。Python 的 `Renderer.process()` 在调用线程完成整帧渲染和 PCM 复制，适合离线处理。全局 `realtime` 仍为 `False`。
 
