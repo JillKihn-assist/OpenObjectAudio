@@ -316,7 +316,31 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(ac4_playback_diagnostic), OOA_FIELD_END(ac4_playback_select), OOA_FIELD_END(ac4_width_gains),
     OOA_FIELD_END(ac4_anchor_gains),
     OOA_FIELD_END(dts_uhd_find_sync),
-    OOA_FIELD_END(dts_uhd_recover_sync))
+    OOA_FIELD_END(dts_uhd_recover_sync),
+    OOA_FIELD_END(truehd_feed_create), OOA_FIELD_END(truehd_feed_destroy), OOA_FIELD_END(truehd_feed_initialize),
+    OOA_FIELD_END(truehd_feed_schedule), OOA_FIELD_END(truehd_feed_finish), OOA_FIELD_END(truehd_feed_next_request),
+    OOA_FIELD_END(truehd_feed_deliver), OOA_FIELD_END(truehd_feed_fail), OOA_FIELD_END(truehd_feed_cancel),
+    OOA_FIELD_END(truehd_feed_drop_from), OOA_FIELD_END(truehd_feed_next_unit), OOA_FIELD_END(truehd_feed_info))
+OOA_LAYOUT(ooa_truehd_feed_config,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(window), OOA_FIELD_END(max_attempts),
+    OOA_FIELD_END(max_segment_bytes))
+OOA_LAYOUT(ooa_truehd_feed_format,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(track_id), OOA_FIELD_END(timescale), OOA_FIELD_END(sample_rate),
+    OOA_FIELD_END(frames_per_au))
+OOA_LAYOUT(ooa_truehd_feed_request,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(attempt), OOA_FIELD_END(ticket), OOA_FIELD_END(segment))
+OOA_LAYOUT(ooa_truehd_feed_unit,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(byte_count), OOA_FIELD_END(bytes), OOA_FIELD_END(segment),
+    OOA_FIELD_END(segment_offset), OOA_FIELD_END(decode_time), OOA_FIELD_END(stretch),
+    OOA_FIELD_END(duration), OOA_FIELD_END(stretch_start), OOA_FIELD_END(major_sync))
+OOA_LAYOUT(ooa_truehd_feed_info,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(status), OOA_FIELD_END(disposition), OOA_FIELD_END(attempts_left),
+    OOA_FIELD_END(segment), OOA_FIELD_END(byte_offset), OOA_FIELD_END(duplicate_fragments),
+    OOA_FIELD_END(message))
 OOA_LAYOUT(ooa_mpegh_selection,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(preset_id),
     OOA_FIELD_END(control_count), OOA_FIELD_END(controls), OOA_FIELD_END(positions))

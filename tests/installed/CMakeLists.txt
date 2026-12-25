@@ -22,6 +22,13 @@ target_link_libraries(ooa_installed_truehd_seek PRIVATE OOA::ooa)
 add_test(NAME ooa.installed_truehd_seek COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/../truehd_c_api.py" $<TARGET_FILE:ooa_installed_truehd_seek>)
 
+add_executable(ooa_installed_truehd_feed ../truehd_feed_host.c)
+set_target_properties(ooa_installed_truehd_feed PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_link_libraries(ooa_installed_truehd_feed PRIVATE OOA::ooa)
+add_test(NAME ooa.installed_truehd_feed COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/../truehd_feed.py" $<TARGET_FILE:ooa_installed_truehd_feed>
+    $<TARGET_FILE:OOA::ooa> "${OpenObjectAudio_PYTHON_DIR}")
+
 add_executable(ooa_installed_truehd ../truehd_c_api_tests.c)
 set_target_properties(ooa_installed_truehd PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_link_libraries(ooa_installed_truehd PRIVATE OOA::ooa)

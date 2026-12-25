@@ -53,7 +53,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors",
             "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman",
             "ac4_oamd_width", "mpegh_fd_hoa_codebook", "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction",
-            "dts_uhd_sync", "ac4_direct_lfe", "ac4_direct_substreams"]
+            "dts_uhd_sync", "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -74,7 +74,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd_hoa_vectors": 87, "ac4_grouped_channels": 88, "ac4_embedded": 89,
                  "mpegh_fd_hoa_huffman": 89, "ac4_oamd_width": 90, "mpegh_fd_hoa_codebook": 90,
                  "ac4_oamd_anchors": 91, "mpegh_fd_hoa_spatial_prediction": 91, "dts_uhd_sync": 99,
-                 "ac4_direct_lfe": 102, "ac4_direct_substreams": 103}
+                 "ac4_direct_lfe": 102, "ac4_direct_substreams": 103, "truehd_segments": 104}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -302,7 +302,19 @@ TABLE = [
     ("ac4_width_gains", (I32, U32, P, P, F64, P, P, U32), 90),
     ("ac4_anchor_gains", (I32, U32, P, P, F64, P, P, P, P, U32), 91),
     ("dts_uhd_find_sync", (I32, P, U32, U32, P), 99),
-    ("dts_uhd_recover_sync", (I32, P, U32, U32, U32, P), 100)]
+    ("dts_uhd_recover_sync", (I32, P, U32, U32, U32, P), 100),
+    ("truehd_feed_create", (I32, P, P), 104),
+    ("truehd_feed_destroy", (None, P), 104),
+    ("truehd_feed_initialize", (I32, P, P, U32, U32, P), 104),
+    ("truehd_feed_schedule", (I32, P, U64, U32), 104),
+    ("truehd_feed_finish", (I32, P), 104),
+    ("truehd_feed_next_request", (I32, P, P), 104),
+    ("truehd_feed_deliver", (I32, P, U64, P, U32, U32), 104),
+    ("truehd_feed_fail", (I32, P, U64), 104),
+    ("truehd_feed_cancel", (I32, P, U64), 104),
+    ("truehd_feed_drop_from", (I32, P, U64), 104),
+    ("truehd_feed_next_unit", (I32, P, P), 104),
+    ("truehd_feed_info", (I32, P, P), 104)]
 
 
 class Table(C.Structure):
@@ -1059,6 +1071,13 @@ class Library:
     def decoder(self, *, programme: int = 0, input_mode: str = "byte_stream", epoch: int = 1,
                 intent: str = "base", native: bool = False) -> "Decoder":
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
+
+    def truehd_feed(self, init, *, track_id: int = 0, window: int = 4, max_attempts: int = 3,
+                    max_segment_bytes: int = 16 << 20):
+        """Open a TrueHD media-segment feed from a complete MP4 initialization segment."""
+        from .truehd import SegmentFeed
+        return SegmentFeed(self, init, track_id=track_id, window=window, max_attempts=max_attempts,
+                           max_segment_bytes=max_segment_bytes)
 
     def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                    multichannel: bool = False, seven_channels: bool = False, grouped_channels: bool = False,

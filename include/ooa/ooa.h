@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 103u
+#define OOA_ABI_MINOR 104u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -276,7 +276,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
           supported=0: no direct objects, like OOA_CAP_AC4_DIRECT_OBJECTS.
           OOA_UNSUPPORTED (before 1.103): rely on one substream per group.
           No new flag; an LFE still needs OOA_CAP_AC4_DIRECT_LFE. */
-       OOA_CAP_AC4_DIRECT_SUBSTREAMS };
+       OOA_CAP_AC4_DIRECT_SUBSTREAMS,
+       OOA_CAP_TRUEHD_SEGMENTS }; /* ABI 1.104, zero flags, independent of rendering. */
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1726,6 +1727,40 @@ typedef struct {
     uint32_t oamd_bytes, offset_known, sample_offset, uninterpreted_extra;
 } ooa_truehd_block;
 
+/* ABI 1.104. Host-fed fragmented MP4 (mlpa). The host owns the manifest,
+   fetches and playback clock. All operations on a feed are worker-serial. */
+typedef struct ooa_truehd_feed ooa_truehd_feed;
+typedef struct {
+    uint32_t struct_size, window, max_attempts, max_segment_bytes; /* Zero selects 4, 3, 16 MiB. */
+} ooa_truehd_feed_config;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t track_id, timescale, sample_rate, frames_per_au;
+} ooa_truehd_feed_format;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t attempt; /* one-based */
+    uint64_t ticket, segment;
+} ooa_truehd_feed_request;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t byte_count;
+    const uint8_t* bytes; /* Borrowed until the next mutating call. */
+    uint64_t segment, segment_offset; /* first byte, even across segments */
+    uint64_t decode_time, stretch;
+    uint32_t duration, stretch_start, major_sync; /* time and duration use track ticks */
+} ooa_truehd_feed_unit;
+enum { OOA_TRUEHD_WHOLE_SEGMENT, OOA_TRUEHD_MORE_CHUNKS, OOA_TRUEHD_LAST_CHUNK };
+enum { OOA_TRUEHD_FEED_NORMAL, OOA_TRUEHD_FEED_DUPLICATE, OOA_TRUEHD_FEED_STALE };
+typedef struct {
+    OOA_OUT_HEADER;
+    ooa_status status;
+    uint32_t disposition, attempts_left; /* after a rejection or failed fetch */
+    uint64_t segment, byte_offset, duplicate_fragments;
+    const char* message; /* UTF-8, borrowed until the next mutating call */
+} ooa_truehd_feed_info;
+
+
 /* ABI 1.61. Optional Part 1 SIMPLE / ASF reader, pre-gain PCM.
    OOA_ACCESS_UNIT accepts one raw_ac4_frame per push (one MP4 sample).
    OOA_BYTE_STREAM accepts arbitrary chunks of AC40/AC41 sync frames.
@@ -2946,6 +2981,31 @@ typedef struct {
     ooa_status(OOA_CALL* dts_uhd_recover_sync)(const uint8_t* data, uint32_t byte_count,
                                               uint32_t expected_offset, uint32_t at_end,
                                               ooa_dts_uhd_sync* out);
+    /* ABI 1.104. Host-fed TrueHD. The config is optional. initialize takes
+       a complete init segment (track 0 selects the sole mlpa track) and
+       invalidates old tickets. Schedule unique pending keys in playback
+       order; finish seals scheduling, then drain next_unit through OOA_END.
+       A pull without work returns OOA_NEED_INPUT. Supply full output
+       records: a short record never consumes a ticket or an AU.
+       deliver copies bytes, one whole segment or ordered chunks per ticket.
+       fail consumes an attempt, cancel does not. Query info after calls for
+       retries, ignored duplicates/stale tickets (OOA_OK) and errors.
+       drop_from removes an unplayed suffix and reopens scheduling.
+       At stretch_start reset the decoder before pushing the borrowed AU. */
+    ooa_status(OOA_CALL* truehd_feed_create)(const ooa_truehd_feed_config*, ooa_truehd_feed**);
+    void(OOA_CALL* truehd_feed_destroy)(ooa_truehd_feed*);
+    ooa_status(OOA_CALL* truehd_feed_initialize)(ooa_truehd_feed*, const uint8_t*, uint32_t byte_count,
+                                                  uint32_t track_id, ooa_truehd_feed_format*);
+    ooa_status(OOA_CALL* truehd_feed_schedule)(ooa_truehd_feed*, uint64_t segment, uint32_t discontinuity);
+    ooa_status(OOA_CALL* truehd_feed_finish)(ooa_truehd_feed*);
+    ooa_status(OOA_CALL* truehd_feed_next_request)(ooa_truehd_feed*, ooa_truehd_feed_request*);
+    ooa_status(OOA_CALL* truehd_feed_deliver)(ooa_truehd_feed*, uint64_t ticket, const uint8_t*,
+                                               uint32_t byte_count, uint32_t mode);
+    ooa_status(OOA_CALL* truehd_feed_fail)(ooa_truehd_feed*, uint64_t ticket);
+    ooa_status(OOA_CALL* truehd_feed_cancel)(ooa_truehd_feed*, uint64_t ticket);
+    ooa_status(OOA_CALL* truehd_feed_drop_from)(ooa_truehd_feed*, uint64_t segment);
+    ooa_status(OOA_CALL* truehd_feed_next_unit)(ooa_truehd_feed*, ooa_truehd_feed_unit*);
+    ooa_status(OOA_CALL* truehd_feed_info)(const ooa_truehd_feed*, ooa_truehd_feed_info*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

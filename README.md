@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（`libooa`）把音频码流解码为带时间戳的场景帧。应用可以读取每路 PCM、声道或对象身份、位置和增益，也可以把场景渲染到扬声器或耳机。
 
-**0.3.0 开发预览 · C++20 · 核心 C ABI 1.103 · 文件 C ABI 1.2 · 传输 C ABI 1.8**
+**0.3.0 开发预览 · C++20 · 核心 C ABI 1.104 · 文件 C ABI 1.2 · 传输 C ABI 1.8**
 
 [支持矩阵](docs/SUPPORT.md) · [SDK 构建](docs/SDK_BUILD.md) · [C 接口](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [示例](examples/README.md)
 
@@ -84,7 +84,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | 格式 | 可用路径与边界 |
 | --- | --- |
 | [AC-3 / E-AC-3 / JOC](docs/formats/eac3-joc.md) | 独立节目选择、声道 PCM、JOC 信号重构及 [OAMD 场景绑定](docs/formats/joc-scene-binding.md) |
-| [TrueHD](docs/formats/truehd.md) | 兼容呈现最高 192 kHz。[MKV、普通和分片 MP4](docs/formats/truehd.md#文件工具与容器)支持跨包重组。第四呈现的对象重构与渲染限 48 kHz，处于实验阶段 |
+| [TrueHD](docs/formats/truehd.md) | 兼容呈现最高 192 kHz。[MKV、普通和分片 MP4](docs/formats/truehd.md#文件工具与容器)支持跨包重组。宿主可通过 [C 和 Python](docs/HOST_API.md#truehd-宿主分段供给) 逐块送入 DASH 媒体段。第四呈现的对象重构与渲染限 48 kHz，处于实验阶段 |
 | [DTS / DTS-HD](docs/formats/dts.md) | Core、ES、96/24、Express、HRA、MA、多节目选择与[多资产混音](docs/formats/dts.md#exss-0-多资产混音)。CLI 支持[附加独立节目](docs/formats/dts.md#附加独立节目)和 DTS-HD [分支播放](docs/formats/dts.md#分支播放)。Full 和 Read 默认启用原生解码器 |
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 声道床、点对象、Ambisonics、交互控制及随机访问。[PSR](docs/formats/dts-uhd-objects.md#近场与扩散) 支持 5.1、7.1、5.1.4 和 7.1.4 |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | `--with-dts-ace` 启用实验性声道混合解码。多对立体声的声道归属仍需核对 |

@@ -70,6 +70,31 @@ library.dts_branch("collection.dtshd", layout="5.1", profile="native_core_v1",
 
 `branches` 为一组左闭右开区间，端点为 [`BRANCHPT` 表项](formats/dts.md#分支播放)序号或节目边界 `"start"`、`"end"`。区间可重复，按给定顺序拼接。`presentation` 为 0–7 的节目序号，`profile` 使用 `dts_reader` 的原生 Core、HD、XLL 或 Express 呈现名。`start_at_xll=True` 适用于自动选择、带 Core 的 XLL、HD 对象、固定高度及 ExSS 混音。`adapt_bed=True` 适用于扬声器布局，`layout="binaural"` 需要 48 kHz。
 
+## TrueHD 分段供给
+
+`Library.truehd_feed(init, *, track_id=0, window=4, max_attempts=3, max_segment_bytes=16 << 20)` 在工作线程装入完整的 MP4 初始化段。宿主提供媒体段。下面按本地文件读取，`write_unit` 由调用方接收完整压缩 AU 与轨道时钟。
+
+```python
+def read_segments(library, init, media_paths, write_unit):
+    with library.truehd_feed(init, window=1) as feed:
+        for i, path in enumerate(media_paths):
+            feed.schedule(i)
+            ticket = feed.next_request().ticket
+            with open(path, "rb") as stream:
+                while chunk := stream.read(65536):
+                    feed.deliver(ticket, chunk, final=False)
+            feed.deliver(ticket, b"", final=True)
+            while (unit := feed.next_unit()) is not None:
+                write_unit(unit, feed.format.timescale)
+        feed.finish()
+        while (unit := feed.next_unit()) is not None:
+            write_unit(unit, feed.format.timescale)
+```
+
+`unit.data` 是 Python 持有的字节串。每个 `stretch_start` 标记解码器的新起点。整段提交可直接调用 `deliver(ticket, data)`。返回值为 `"accepted"`、`"duplicate"` 或 `"stale"`。`next_unit()` 返回 `None` 时检查 `finished`，区分暂时无数据和已排空。已封口的列表仍需处理未完的请求。
+
+并行下载时先按播放顺序 `schedule(segment, discontinuity=False)`，从 `next_request()` 取得 `segment`、`ticket` 和 `attempt`，按下载完成顺序串行交付。取不到请求时返回 `None`。`fail(ticket)` 消耗一次重试机会，`cancel(ticket)` 取消当前下载。`drop_from(segment)` 撤回后缀。`initialize(init, track_id=0)` 重置整个时间线。`ooa.Error.diagnostic` 提供 `segment`、`byte` 和 `attempts_left`。见[边界与生命周期](HOST_API.md#truehd-宿主分段供给)。
+
 ## 加载与能力
 
 `Library(path)` 只加载指定的共享库，以 ABI 1.1 为最低版本请求函数表。主版本、次版本、已写入长度或所需函数指针不满足要求时，抛出 `ooa.Error`（`abi_mismatch`）。`library.abi` 为库实际实现的 ABI（主、次版本），`library.version` 为库版本。
@@ -119,8 +144,9 @@ library.dts_branch("collection.dtshd", layout="5.1", profile="native_core_v1",
 | 1.99 | `dts_uhd_sync` |
 | 1.102 | `ac4_direct_lfe` |
 | 1.103 | `ac4_direct_substreams` |
+| 1.104 | [`truehd_segments`](#truehd-分段供给) |
 
-`truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。Python 当前只提供相关能力查询。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
+`truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。分段供给交付压缩 AU，本地文件播放见[文件游标](FILE_IO.md)。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
 `library.capability_report()` 另给出 ABI、缺省原生渲染算法和逐个查询所得的原生算法名称与 ID，字段与 `ooa capabilities` 对应。`oamd_prepare` 仅表示 C 接口可分步准备和执行 OAMD 扬声器渲染。Python 的 `Renderer.process()` 在调用线程完成整帧渲染和 PCM 复制，适合离线处理。全局 `realtime` 仍为 `False`。
 

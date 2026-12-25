@@ -137,7 +137,7 @@ python3 -B tests/truehd_seek.py build/ooa_truehd_seek build/ooa_truehd_render --
 
 ## 宿主分段供给
 
-文件工具只读完整本地文件。边下载边播放的宿主可以使用构建树内的 C++20 接口 [`ooa::TruehdSegmentFeed`](../../include/ooa/truehd_segments.hpp)，它属于核心库，不依赖 FFmpeg。宿主负责解析播放清单、联网取数和切换码率，把初始化段和各媒体段分别交给读取器。读取器决定下一段取哪段，核对每段内容，再按播放顺序交出完整 AU，供 `TruehdDecoder` 使用。该接口尚未进入 C ABI 和 SDK 安装包。
+所有 SDK 配置均提供 [C ABI 1.104](../HOST_API.md#truehd-宿主分段供给) 和 [Python](../PYTHON.md#truehd-分段供给) 入口。构建树内的 C++20 接口为 [`ooa::TruehdSegmentFeed`](../../include/ooa/truehd_segments.hpp)，它属于核心库，不依赖 FFmpeg。宿主负责解析播放清单、联网取数和切换码率，把初始化段和各媒体段分别交给读取器。读取器决定下一段取哪段，核对每段内容，再按播放顺序交出完整 AU，供 `truehd_push` 或 `TruehdDecoder` 使用。以下步骤采用 C++ 方法名。
 
 1. `initialize` 读取初始化段，要求含 `ftyp` 和带 `mvex` 的 `moov`。读取器选取唯一的 `mlpa` 轨，也可由宿主按轨道 ID 指定。采样率按 `mlpa` 的 32 位整数解释，并与 `dmlp` 的 format_info 核对。初始化段不能含样本。编辑列表只接受零起点、零时长、1× 的占位项，其他编辑返回 unsupported，由宿主在时间轴上处理。每次初始化都会清空队列并作废旧票据。初始化段和每个媒体段分别受 `max_segment_bytes` 限制，默认 16 MiB。
 2. `schedule` 按播放顺序登记段号。段号由宿主定义，在尚未交完的段中保持唯一。登记完全部段后调用 `end_of_stream`，已登记的请求仍可完成或重试。

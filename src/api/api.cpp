@@ -150,6 +150,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_MPEGH_FD_MAE_POSITION:
     case OOA_CAP_MPEGH_FD_MAE_DOWNMIX:
 #endif
+    case OOA_CAP_TRUEHD_SEGMENTS:
     case OOA_CAP_TRUEHD_DECODE:
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_ISF_HEADER)
     case OOA_CAP_TRUEHD_ISF:
@@ -221,7 +222,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_DIRECT_SUBSTREAMS)
+        if (q.feature > OOA_CAP_TRUEHD_SEGMENTS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -390,7 +391,19 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          ac4_width_gains,
                          ac4_anchor_gains,
                          dts_uhd_find_sync,
-                         dts_uhd_recover_sync};
+                         dts_uhd_recover_sync,
+                         truehd_feed_create,
+                         truehd_feed_destroy,
+                         truehd_feed_initialize,
+                         truehd_feed_schedule,
+                         truehd_feed_finish,
+                         truehd_feed_next_request,
+                         truehd_feed_deliver,
+                         truehd_feed_fail,
+                         truehd_feed_cancel,
+                         truehd_feed_drop_from,
+                         truehd_feed_next_unit,
+                         truehd_feed_info};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

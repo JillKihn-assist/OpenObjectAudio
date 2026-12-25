@@ -70,11 +70,11 @@ jobs:
           cmake --install "$RUNNER_TEMP/ooa-build" --config Release --prefix "$RUNNER_TEMP/ooa-sdk"
           mv "$RUNNER_TEMP/ooa-sdk" "$RUNNER_TEMP/ooa SDK"
           cmake -S tests/installed -B "$RUNNER_TEMP/ooa-consumer" \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK" -DOOA_EXPECTED_FEATURES="truehd_decode;dts_uhd_objects;dts_uhd_sync"
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK" -DOOA_EXPECTED_FEATURES="truehd_decode;truehd_segments;dts_uhd_objects;dts_uhd_sync"
           cmake --build "$RUNNER_TEMP/ooa-consumer" --config Release --parallel 2
           ctest --test-dir "$RUNNER_TEMP/ooa-consumer" -C Release --output-on-failure
           cmake -S tests/abi/1.4/clients -B "$RUNNER_TEMP/ooa-abi-1.4" \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK" -DOOA_EXPECTED_FEATURES="truehd_decode;dts_uhd_objects;dts_uhd_sync"
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK" -DOOA_EXPECTED_FEATURES="truehd_decode;truehd_segments;dts_uhd_objects;dts_uhd_sync"
           cmake --build "$RUNNER_TEMP/ooa-abi-1.4" --config Release --parallel 2
           ctest --test-dir "$RUNNER_TEMP/ooa-abi-1.4" -C Release --output-on-failure
 

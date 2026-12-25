@@ -270,6 +270,18 @@ ooa_status OOA_CALL dts_uhd_find_sync(const uint8_t*, uint32_t, uint32_t, ooa_dt
 ooa_status OOA_CALL dts_uhd_recover_sync(const uint8_t*, uint32_t, uint32_t, uint32_t, ooa_dts_uhd_sync*) noexcept;
 ooa_status OOA_CALL dts_frame_info(const ooa_frame*, ooa_dts_info*) noexcept;
 ooa_status OOA_CALL dts_ace_frame_info(const ooa_frame*, ooa_dts_ace_info*) noexcept;
+ooa_status OOA_CALL truehd_feed_create(const ooa_truehd_feed_config*, ooa_truehd_feed**) noexcept;
+void OOA_CALL truehd_feed_destroy(ooa_truehd_feed*) noexcept;
+ooa_status OOA_CALL truehd_feed_initialize(ooa_truehd_feed*, const uint8_t*, uint32_t byte_count, uint32_t track_id, ooa_truehd_feed_format*) noexcept;
+ooa_status OOA_CALL truehd_feed_schedule(ooa_truehd_feed*, uint64_t segment, uint32_t discontinuity) noexcept;
+ooa_status OOA_CALL truehd_feed_finish(ooa_truehd_feed*) noexcept;
+ooa_status OOA_CALL truehd_feed_next_request(ooa_truehd_feed*, ooa_truehd_feed_request*) noexcept;
+ooa_status OOA_CALL truehd_feed_deliver(ooa_truehd_feed*, uint64_t ticket, const uint8_t*, uint32_t byte_count, uint32_t mode) noexcept;
+ooa_status OOA_CALL truehd_feed_fail(ooa_truehd_feed*, uint64_t ticket) noexcept;
+ooa_status OOA_CALL truehd_feed_cancel(ooa_truehd_feed*, uint64_t ticket) noexcept;
+ooa_status OOA_CALL truehd_feed_drop_from(ooa_truehd_feed*, uint64_t segment) noexcept;
+ooa_status OOA_CALL truehd_feed_next_unit(ooa_truehd_feed*, ooa_truehd_feed_unit*) noexcept;
+ooa_status OOA_CALL truehd_feed_info(const ooa_truehd_feed*, ooa_truehd_feed_info*) noexcept;
 ooa_status OOA_CALL truehd_create(const ooa_truehd_config*, ooa_truehd_reader**) noexcept;
 void OOA_CALL truehd_destroy(ooa_truehd_reader*) noexcept;
 ooa_status OOA_CALL truehd_push(ooa_truehd_reader*, const uint8_t*, uint32_t, uint32_t*, ooa_truehd_block*) noexcept;

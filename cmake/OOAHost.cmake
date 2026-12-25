@@ -14,7 +14,8 @@ endif()
 
 add_library(ooa_api_objects OBJECT
     src/api/ac4.cpp src/api/mpegh.cpp
-    src/api/api.cpp src/api/dts.cpp src/api/truehd.cpp src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp src/api/iamf_host.cpp src/api/adm.cpp)
+    src/api/api.cpp src/api/dts.cpp src/api/truehd.cpp src/api/truehd_feed.cpp
+    src/api/decoder.cpp src/api/frame.cpp src/api/native.cpp src/api/probe.cpp src/api/render.cpp src/api/iamf.cpp src/api/iamf_host.cpp src/api/adm.cpp)
 target_link_libraries(ooa_api_objects PUBLIC ooa)
 if(TARGET ooa_zlib AND TARGET ooa_adm_reader)
     target_compile_definitions(ooa_api_objects PRIVATE OOA_HAVE_ZLIB)
@@ -133,6 +134,14 @@ if(BUILD_TESTING)
     target_link_libraries(ooa_truehd_seek_host PRIVATE ooa_shared)
     add_test(NAME ooa.truehd_seek_host COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/truehd_c_api.py" $<TARGET_FILE:ooa_truehd_seek_host>)
+    add_executable(ooa_truehd_feed_host tests/truehd_feed_host.c)
+    target_compile_features(ooa_truehd_feed_host PRIVATE c_std_11)
+    set_target_properties(ooa_truehd_feed_host PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(ooa_truehd_feed_host PRIVATE ooa_shared)
+    add_test(NAME ooa.truehd_feed COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/truehd_feed.py" $<TARGET_FILE:ooa_truehd_feed_host>
+        $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
+
     add_executable(ooa_truehd_c_api_tests tests/truehd_c_api_tests.c)
     target_compile_features(ooa_truehd_c_api_tests PRIVATE c_std_11)
     set_target_properties(ooa_truehd_c_api_tests PROPERTIES C_EXTENSIONS OFF)
@@ -909,7 +918,7 @@ endif()
 
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
-            ooa_ac4_host ooa_mpegh_host ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
+            ooa_ac4_host ooa_mpegh_host ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_feed_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
             ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
             ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_ace_host_tests ooa_dts_express_host_tests
             ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host

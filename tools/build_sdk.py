@@ -142,13 +142,13 @@ AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_group_timing": 83,
 }
 CONFIG_FEATURES = {
-    "core": ("truehd_decode", "dts_uhd_objects", "dts_uhd_sync"),
-    "read": ("decode", "joc", "adm_read", "truehd_decode", "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "dts_uhd_sync",
+    "core": ("truehd_decode", "truehd_segments", "dts_uhd_objects", "dts_uhd_sync"),
+    "read": ("decode", "joc", "adm_read", "truehd_decode", "truehd_segments", "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "dts_uhd_sync",
              *MPEGH_FD_FEATURES),
-    "adm-read": ("adm_read", "truehd_decode", "dts_uhd_objects", "dts_uhd_sync"),
+    "adm-read": ("adm_read", "truehd_decode", "truehd_segments", "dts_uhd_objects", "dts_uhd_sync"),
     "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read",
              "scene_binaural", "oamd_binaural", "oamd_prepare",
-             "truehd_decode", "truehd_render", "truehd_isf", "truehd_binaural",
+             "truehd_decode", "truehd_segments", "truehd_render", "truehd_isf", "truehd_binaural",
              "dts_decode", "dts_fixed_heights", "dts_uhd_objects", "dts_uhd_sync", *MPEGH_FD_FEATURES),
 }
 

@@ -150,6 +150,20 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 100
                            offsetof(ooa_api_v1, dts_uhd_recover_sync) + sizeof(api.dts_uhd_recover_sync),
 #endif
+#if OOA_ABI_MINOR >= 104
+                           offsetof(ooa_api_v1, truehd_feed_create) + sizeof(api.truehd_feed_create),
+                           offsetof(ooa_api_v1, truehd_feed_destroy) + sizeof(api.truehd_feed_destroy),
+                           offsetof(ooa_api_v1, truehd_feed_initialize) + sizeof(api.truehd_feed_initialize),
+                           offsetof(ooa_api_v1, truehd_feed_schedule) + sizeof(api.truehd_feed_schedule),
+                           offsetof(ooa_api_v1, truehd_feed_finish) + sizeof(api.truehd_feed_finish),
+                           offsetof(ooa_api_v1, truehd_feed_next_request) + sizeof(api.truehd_feed_next_request),
+                           offsetof(ooa_api_v1, truehd_feed_deliver) + sizeof(api.truehd_feed_deliver),
+                           offsetof(ooa_api_v1, truehd_feed_fail) + sizeof(api.truehd_feed_fail),
+                           offsetof(ooa_api_v1, truehd_feed_cancel) + sizeof(api.truehd_feed_cancel),
+                           offsetof(ooa_api_v1, truehd_feed_drop_from) + sizeof(api.truehd_feed_drop_from),
+                           offsetof(ooa_api_v1, truehd_feed_next_unit) + sizeof(api.truehd_feed_next_unit),
+                           offsetof(ooa_api_v1, truehd_feed_info) + sizeof(api.truehd_feed_info),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -244,7 +258,9 @@ static void test_prefix(void) {
     query.struct_size = offsetof(ooa_capability_query, required_flags);
     memset(&info, 0xbf, sizeof(info));
     info.struct_size = offsetof(ooa_capability_info, supported) + sizeof(info.supported);
-#if OOA_ABI_MINOR >= 103
+#if OOA_ABI_MINOR >= 104
+    const uint32_t last_feature = OOA_CAP_TRUEHD_SEGMENTS;
+#elif OOA_ABI_MINOR >= 103
     const uint32_t last_feature = OOA_CAP_AC4_DIRECT_SUBSTREAMS;
 #elif OOA_ABI_MINOR >= 102
     const uint32_t last_feature = OOA_CAP_AC4_DIRECT_LFE;

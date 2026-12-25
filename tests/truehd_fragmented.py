@@ -48,7 +48,7 @@ def fragment(number, *runs, durations=None, default_duration=40):
         for track_id, start, units in runs:
             if start is not None:
                 track = box('tfhd', words(0x020038, track_id, default_duration, len(units[0]), 0x01010000))
-                tracks[track_id] = track + box('tfdt', words(1 << 24, 0, start))
+                tracks[track_id] = track + box('tfdt', words(1 << 24) + start.to_bytes(8, "big"))
             if ticks is None:
                 run = box('trun', words(0x201, len(units), offset, *map(len, units)))
             else:

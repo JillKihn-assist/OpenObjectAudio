@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.3.0 的 ABI 1.103 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.3.0 的 ABI 1.104 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -18,6 +18,10 @@
 | 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | [C 表回放](../tests/c_api_metadata_tests.cpp)验证 OAMD 缺少屏幕时零提交、保留缓冲、重置诊断，拒绝实装方位偏差。补齐屏幕后以反序 5.1.2 重放原帧，逐样本核对八路增益与首段斜坡。覆盖所列离线上下文。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
 
+## ABI 1.104 的 TrueHD 分段供给
+
+[公开函数表](../include/ooa/ooa.h)在 `dts_uhd_recover_sync` 后追加 12 个入口。[C11 宿主](../tests/truehd_feed_host.c)以单段窗口重组跨段 AU，校验压缩字节、首字节位置、10 kHz 轨道时钟及第四呈现的三个独立信号。短输出重试须得到原请求或原 AU。[Python 对照](../tests/truehd_feed.py)覆盖乱序、断点、票据失效、前缀截断、耗尽重试、撤回与去重。两个宿主都在构建树和安装树上运行。验证使用自写分片，未覆盖外部流媒体服务。
+
 ## ABI 1.103 的多子流直接对象能力
 
 函数表与结构体保持 1.102 的大小。新增能力 66（`OOA_CAP_AC4_DIRECT_SUBSTREAMS`），只接受零标志查询，不增加创建标志。ASF 构建报告 `supported=1`，关闭 ASF 的构建报告 0，旧库返回 `OOA_UNSUPPORTED`。宿主据此与 `OOA_CAP_AC4_DIRECT_OBJECTS` 合并为未构建、单子流、同组多子流三档，见[宿主接口](HOST_API.md#ac-4-的-c-接口)。
@@ -26,7 +30,7 @@
 
 macOS arm64 上，两份 1.100、1.101、1.102、1.103 共五套 C 宿主和 Python 包分别加载上述五份启用 ASF 的库及一份关闭 ASF 的 1.103 库，30 种组合均通过能力和创建检查。`ooa_api_v1`、`ooa_ac4_config`、`ooa_ac4_block` 各版分别为 1,208、32、200 字节。1.103 的文件 CLI 和精简 CLI 加载这六份库，均将关闭 ASF 的库判为未构建，启用 ASF 的旧库判为单子流，启用 ASF 的 1.103 库判为同组多子流。两份 1.100 库对实际多子流输入的结果与 Linux 一致。
 
-当前 1.103 的宿主契约要求能力 65、66 同时可用时支持组内任一条子流的单个 LFE。macOS arm64 的 C 宿主分别在纯 PCM 和绑定 OAMD 两种模式下确认，第二条子流带 LFE 与首条带 LFE 的向量产生相同的 PCM 和更新。该宿主与 [Python 用例](../tests/ac4_direct_lfe.py)加载 1.102 库时按单子流档核对首条 LFE，后续子流的 LFE 超出该档保证范围。
+1.103 起的宿主契约要求能力 65、66 同时可用时支持组内任一条子流的单个 LFE。macOS arm64 的 C 宿主分别在纯 PCM 和绑定 OAMD 两种模式下确认，第二条子流带 LFE 与首条带 LFE 的向量产生相同的 PCM 和更新。该宿主与 [Python 用例](../tests/ac4_direct_lfe.py)加载 1.102 库时按单子流档核对首条 LFE，后续子流的 LFE 超出该档保证范围。
 
 ## ABI 1.102 的直接对象 LFE
 
