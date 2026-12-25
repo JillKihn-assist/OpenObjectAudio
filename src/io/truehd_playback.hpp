@@ -4,6 +4,8 @@
 #include "playback.hpp"
 #include "truehd_cache.hpp"
 #include <ooa/truehd_seek.hpp>
+#include <array>
+#include <utility>
 
 namespace ooa::io {
 
@@ -14,12 +16,19 @@ class TruehdPlayback {
     TruehdSeekIndex index_;
     TruehdMap map_;
     TruehdSource source_;
-    Cursor cursor_;
     uint64_t position_{};
     std::exception_ptr failure_;
     static constexpr uint32_t capacity = 2048;
-    std::vector<float> samples_;
-    std::vector<cli::Plane> planes_;
+
+    // Keep one previous worker for transactional seeks. Each holds a small
+    // contiguous window on the coded clock, shared across repeated edits.
+    struct Window {
+        Cursor cursor;
+        uint64_t first{}, end{};
+        std::vector<float> samples;
+        bool contains(uint64_t frame) const { return first <= frame && frame < end; }
+    };
+    Window active_, spare_;
 
     static ooa_truehd_config settings(const ooa_io_config& options) {
         if (options.programme && options.programme != OOA_TRUEHD_FOURTH)
@@ -66,14 +75,46 @@ class TruehdPlayback {
             fail(OOA_CORRUPT, "truehd_read", "indexed TrueHD length differs from decoder output");
     }
 
+    void collect(Window& window, uint64_t start, uint32_t count, bool preroll = false,
+                 ooa_io_cancel cancel = nullptr, void* user = nullptr) {
+        window.samples.resize(info_.channels * capacity);
+        if (start != window.end || start - window.first + count > capacity)
+            window.first = window.end = start;
+        decode(window.cursor, start, count, [&](const ooa_truehd_block& block, uint32_t first, uint32_t frames) {
+            const auto offset = window.end - window.first;
+            for (uint32_t i = 0; i < info_.channels; ++i)
+                std::copy_n(block.planes[i] + first, frames, window.samples.data() + i * capacity + offset);
+            window.end += frames;
+            if (preroll) stats_.preroll_frames += frames;
+        }, cancel, user);
+    }
+
+    Window seek_window(uint64_t start, ooa_io_cancel cancel, void* user) {
+        auto candidate = std::exchange(spare_, {});
+        if (candidate.contains(start)) return candidate;
+
+        // For backwards scrubbing, keep up to half a window of the required
+        // preroll. Leave the rest for reads from the requested position.
+        if (start < active_.first) {
+            const auto earliest = start - std::min<uint64_t>(start, capacity / 2);
+            auto from = std::max(earliest, index_.checkpoint_frame(start));
+            if (candidate.end <= start) from = std::max(from, candidate.end);
+            if (from < start)
+                collect(candidate, from, static_cast<uint32_t>(start - from), true, cancel, user);
+        }
+        prepare(candidate.cursor, start, cancel, user);
+        if (candidate.end != start) candidate.first = candidate.end = start;
+        return candidate;
+    }
+
 public:
     TruehdPlayback(const ooa_api_v1& api, const std::filesystem::path& path, const FileIdentity& id,
-                   const ooa_io_config& options, const std::filesystem::path& cache_path, bool movie,
-                   cli::Outputs* batch)
+                   const ooa_io_config& options, const std::filesystem::path& cache_path,
+                   std::optional<uint32_t> movie, cli::Outputs* batch)
         : index_(api, settings(options)), map_(cache::get(path, id, options.stream, cache_path, movie, api, stats_, batch)),
           source_(path, map_) {
-        prepare(cursor_, 0);
-        const auto& first = cursor_.block();
+        prepare(active_.cursor, 0);
+        const auto& first = active_.cursor.block();
         if (!first.channels || first.channels > std::size(info_.speakers) || first.sample_rate != map_.rate)
             fail(OOA_CORRUPT, "truehd_open", "inconsistent TrueHD render format");
         info_.written_size = info_.required_size = sizeof(info_);
@@ -84,13 +125,11 @@ public:
         info_.frame_count_known = 1;
         info_.frame_count = map_.frames;
         info_.channels = first.channels;
-        samples_.resize(first.channels * capacity);
         for (uint32_t i = 0; i < first.channels; ++i) {
             auto& speaker = info_.speakers[i];
             speaker.struct_size = sizeof(speaker);
             speaker.role = options.layout == OOA_BINAURAL ? static_cast<uint32_t>(i ? OOA_FRONT_RIGHT : OOA_FRONT_LEFT)
                                                          : first.speaker_roles[i];
-            planes_.push_back({samples_.data() + i * capacity, 1});
         }
     }
 
@@ -103,17 +142,21 @@ public:
         return out;
     }
 
-    void finish() { prepare(cursor_, map_.coded_frames); }
+    void finish() { prepare(active_.cursor, map_.coded_frames); }
 
     template<class Verify>
     void seek(uint64_t target, ooa_io_cancel cancel, void* user, Verify verify) {
         if (target > map_.frames) fail(OOA_INVALID_ARGUMENT, "seek", "sample beyond end of file");
         const auto start = interval(target).first;
-        Cursor candidate;
-        if (start != TruehdMap::silence) prepare(candidate, start, cancel, user);
+        const bool change = start != TruehdMap::silence && !active_.contains(start);
+        Window candidate;
+        if (change) candidate = seek_window(start, cancel, user);
         check_cancel(cancel, user);
         verify();
-        cursor_ = std::move(candidate);
+        if (change) {
+            spare_ = std::move(active_);
+            active_ = std::move(candidate);
+        }
         position_ = target;
         failure_ = {};
     }
@@ -123,27 +166,31 @@ public:
         if (failure_) std::rethrow_exception(failure_);
         try {
             const auto [start, length] = interval(position_);
-            const auto n = static_cast<uint32_t>(std::min<uint64_t>({limit, length, capacity}));
+            auto n = static_cast<uint32_t>(std::min<uint64_t>({limit, length, capacity}));
             if (!n) {
                 // Edits can hide the last coded AU or replay an earlier range.
                 // A clean EOF includes validation of the original media tail.
                 finish();
                 return 0;
             }
+            std::array<cli::Plane, std::size(ooa_io_info{}.speakers)> planes;
             if (start == TruehdMap::silence) {
-                std::fill(samples_.begin(), samples_.end(), 0.f);
+                static constexpr float silence[capacity]{};
+                std::fill_n(planes.begin(), info_.channels, cli::Plane{silence, 1});
             } else {
-                uint32_t offset{};
-                decode(cursor_, start, n, [&](const ooa_truehd_block& block, uint32_t first, uint32_t frames) {
-                    for (uint32_t i = 0; i < info_.channels; ++i)
-                        std::copy_n(block.planes[i] + first, frames, samples_.data() + i * capacity + offset);
-                    offset += frames;
-                });
+                if (start < active_.first || (!active_.contains(start) && spare_.contains(start)))
+                    std::swap(active_, spare_);
+                if (!active_.contains(start)) collect(active_, start, n);
+                const auto offset = start - active_.first;
+                n = static_cast<uint32_t>(std::min<uint64_t>(n, active_.end - start));
+                for (uint32_t i = 0; i < info_.channels; ++i)
+                    planes[i] = {active_.samples.data() + i * capacity + offset, 1};
             }
-            accept(std::span<const cli::Plane>(planes_), 0, n);
+            accept(std::span<const cli::Plane>(planes).first(info_.channels), 0, n);
             position_ += n;
             return n;
         } catch (...) {
+            active_ = {};
             failure_ = std::current_exception();
             throw;
         }

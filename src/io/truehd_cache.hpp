@@ -5,6 +5,7 @@
 #include "file_identity.hpp"
 #include "../audio_math.hpp"
 #include "../byte_order.hpp"
+#include "../cli/media.hpp"
 #include "../cli/wave.hpp"
 
 namespace ooa::io::cache {
@@ -16,13 +17,34 @@ constexpr std::string_view marker = "OOA-TrueHD-Index";
 constexpr uint64_t version = 3, header_words = 18;
 constexpr uint64_t max_bytes = 256ull << 20;
 
+// A fragmented MP4 stores its sample table outside moov. Hash the selected
+// track's resolved runs before releasing the directory. The MP4 reader has
+// already checked tfdt continuity, so durations determine all timestamps.
+inline std::optional<uint32_t> movie_index(const cli::InputContext& input, uint32_t stream) {
+    if (!input) return {};
+    const auto track = std::ranges::find(input.file().tracks, stream, &container::AudioTrack::index);
+    if (track->status != container::Status::ok) throw container::ReadError(*track);
+    if (!input.mov()) return {};
+    uint32_t crc{};
+    if (track->fragmented) {
+        std::array<uint8_t, 16> sample;
+        for (const auto& packet : track->packets) {
+            write_le(sample.data(), packet.offset);
+            write_le(sample.data() + 8, packet.size);
+            write_le(sample.data() + 12, static_cast<uint32_t>(packet.duration));
+            crc = crc32_ieee_le(sample, crc);
+        }
+    }
+    return crc;
+}
+
 // Filesystems can give two writes the same ctime. Include the actual
 // edit lists and sample tables, wherever the movie box is placed. For raw
 // and Matroska inputs sample both ends without walking the entire stream.
-inline uint32_t source_checksum(const fs::path& path, uint64_t size, bool movie) {
+inline uint32_t source_checksum(const fs::path& path, uint64_t size, std::optional<uint32_t> movie) {
     std::ifstream file(path, std::ios::binary);
     std::array<uint8_t, 65536> buffer;
-    uint32_t crc{};
+    auto crc = movie.value_or(0);
     const auto append = [&](uint64_t begin, uint64_t end) {
         file.seekg(static_cast<std::streamoff>(begin));
         while (begin < end) {
@@ -146,7 +168,8 @@ inline void store(const fs::path& path, const FileIdentity& source, const Truehd
 }
 
 inline TruehdMap get(const fs::path& input, const FileIdentity& source, uint32_t stream,
-                     const fs::path& path, bool movie, const ooa_api_v1& api, ooa_io_stats& stats, cli::Outputs* batch) {
+                     const fs::path& path, std::optional<uint32_t> movie, const ooa_api_v1& api,
+                     ooa_io_stats& stats, cli::Outputs* batch) {
     const auto source_crc = path.empty() ? 0u : source_checksum(input, source.bytes, movie);
     const bool replace = !path.empty() && fs::exists(fs::symlink_status(path));
     if (replace) {

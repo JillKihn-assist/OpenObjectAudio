@@ -134,7 +134,7 @@ struct ooa_pcm_cursor {
         auto input = open_directory(path);
         config.stream = select_audio(input, config.stream);
         if (is_truehd(input, config.stream)) {
-            const bool movie = input && input.mov();
+            const auto movie = config.index_path ? cache::movie_index(input, config.stream) : std::nullopt;
             input.reset();
             fs::path index;
             if (config.index_path) {

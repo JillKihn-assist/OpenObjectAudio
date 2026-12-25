@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, words
 from file_io import interval
@@ -15,7 +16,7 @@ from python_wrapper_tests import preload_sanitizer, wav_planes
 from truehd_containers import access_units, audible, clock, cut, edit_list, matroska, mp4
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth
-from truehd_fragmented import fragment, initialization
+from truehd_fragmented import fragment, initialization, split_fragments
 from truehd_probe import SMPTE_TIMESTAMP
 from truehd_render import RAMP_64, points, timeline
 from truehd_render_clock import WRAP, stream
@@ -225,7 +226,8 @@ class TruehdFileTests(unittest.TestCase):
         expected = splice(ref, [5, (300, 353), 5, (40, 100), 2, (300, 353), 7])
         # A skippable box can move ftyp past the initial 2 KiB. Fragment offsets are moof-relative.
         prefixed = box("zzzz", bytes(4096)) + fragments
-        for name, data in (("plain", movie), ("split", split), ("fragmented", fragments), ("prefixed", prefixed)):
+        for name, data in (("plain", movie), ("split", split), ("fragmented", fragments), ("prefixed", prefixed),
+                           ("split-fragments", split_fragments(self.units, edits=edits))):
             with self.subTest(name=name):
                 path = self.source(f"{name}.mp4", data)
                 if name in ("prefixed", "split"):
@@ -253,6 +255,23 @@ class TruehdFileTests(unittest.TestCase):
                 with self.assertRaises(ooa.Error):
                     lib.render_file(path, self.work / "short.wav", layout="7.1.4", start_sample=180, frame_count=6)
                 self.assertEqual(set(self.work.iterdir()), before)
+
+    def test_repeated_edits_share_coded_pcm(self):
+        # These windows span the split length field and the shortened final AU.
+        # The audible cursor advances through silence while both stay reusable.
+        edits = edit_list(*([(300, 60), (-1, 3), (40, 72)] * 5), version=1)
+        movie = self.source("loops.mp4", split_fragments(self.units, edits=edits))
+        for layout in (["5.1", "binaural"] if self.binaural else ["5.1"]):
+            with self.subTest(layout=layout):
+                _, ref = self.reference(layout)
+                expected = splice(ref, [(300, 353), 3, (40, 112)] * 5)
+                with lib.open(movie, layout=layout) as audio:
+                    self.consume(audio, expected, 0, 128, size=17)
+                    before = audio.stats
+                    self.consume(audio, expected, 128, 639, size=29)
+                    self.assertEqual(audio.stats.read_bytes, before.read_bytes)
+                    self.assertEqual(audio.stats.preroll_frames, before.preroll_frames)
+                    self.consume(audio, expected, 639)
 
     def test_failed_and_cancelled_seeks_preserve_pcm(self):
         _, ref = self.reference()
@@ -350,6 +369,77 @@ class TruehdFileTests(unittest.TestCase):
             self.consume(audio, ref, 97, 153)
             audio.seek(sample=first)
             self.consume(audio, ref, first, first + 537)
+
+    def test_scrub_split_fragments(self):
+        data = stream(72000)
+        self.raw.write_bytes(data)
+        path = self.source("scrub.mp4", split_fragments(access_units(data), scale=10000))
+        _, ref = self.reference()
+        for reused in (False, True):
+            with self.subTest(reused=reused), lib.open(path, layout="5.1", index_path=self.index) as audio:
+                self.assertEqual(audio.stats.index_reused, reused)
+                for pos in (41, 199, 279, 320, 69900, 68900):
+                    audio.seek(sample=pos)
+                    self.consume(audio, ref, pos, pos + 73)
+
+                # Alternate two hot windows, including the reverse seek's
+                # preroll. Both share the source, each has its own reader.
+                hot = audio.stats
+                for pos in range(68889, 68000, -31):
+                    for point in (pos, 69917):
+                        audio.seek(sample=point)
+                        self.consume(audio, ref, point, point + 17)
+                self.assertEqual(audio.stats.read_bytes, hot.read_bytes)
+                self.assertEqual(audio.stats.preroll_frames, hot.preroll_frames)
+
+                calls = 0
+
+                def interrupt():
+                    nonlocal calls
+                    calls += 1
+                    return calls == 12
+
+                with self.assertRaises(ooa.Error) as cancelled:
+                    audio.seek(sample=43123, cancel=interrupt)
+                self.assertEqual(cancelled.exception.status, -1000)
+                self.consume(audio, ref, 69934, 70373, size=103)
+
+                # Each reader can advance from its own prior position. Even
+                # after cancellation this costs under two checkpoint intervals.
+                before = audio.stats
+                for pos in range(70400, 71900, 31):
+                    audio.seek(sample=pos)
+                    self.consume(audio, ref, pos, pos + 17)
+                self.assertLess(audio.stats.preroll_frames - before.preroll_frames, 2 * 24000)
+
+    def test_fragment_sample_table_invalidates_index(self):
+        init = initialization(mp4((self.units, 48000, None, 0)))
+        part = fragment(1, (1, 0, self.units))
+        gap = box("free", bytes(100))
+        path = self.source("fragment.mp4", init + part + gap)
+        _, ref = self.reference()
+        with lib.open(path, layout="5.1", index_path=self.index) as audio:
+            self.consume(audio, ref)
+
+        # Model a filesystem where successive writes share the same timestamps.
+        # Copy only those four words from a fresh v3 index and update its CRC.
+        # First keep the fragment in place to prove this index still loads.
+        for data, hit in ((init + part + gap, True), (init + gap + part, False)):
+            path.write_bytes(data)
+            fresh = self.work / "fresh.idx"
+            with lib.open(path, layout="5.1", index_path=fresh) as audio:
+                self.consume(audio, ref)
+            old = bytearray(self.index.read_bytes())
+            marker = 16
+            stamps = slice(marker + 4 * 8, marker + 8 * 8)
+            old[stamps] = fresh.read_bytes()[stamps]
+            checksum = zlib.crc32(old[marker:-4], 0xffffffff) ^ 0xffffffff
+            old[-4:] = checksum.to_bytes(4, "little")
+            self.index.write_bytes(old)
+            with lib.open(path, layout="5.1", index_path=self.index) as audio:
+                self.assertEqual(audio.stats.index_reused, hit)
+                self.assertEqual(audio.stats.scan_bytes, 0 if hit else len(self.data))
+                self.consume(audio, ref)
 
     def test_index_rebuild_and_file_ownership(self):
         def movie(start):
