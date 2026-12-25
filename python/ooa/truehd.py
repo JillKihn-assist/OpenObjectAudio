@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import ctypes as C
 from array import array
+from contextlib import closing
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Generator, Iterator
 
 from . import END, NEED_INPUT, OK, OUT_HEADER, ClosedError, Error, F64, I32, I64, P, U32, U64, sized, unsigned
 from ._pcm import _PcmReader, buffer_for
@@ -347,23 +348,26 @@ class TruehdReader(_PcmReader[TruehdBlock]):
         from .io import PcmBlock
         if self.layout is None:
             raise ValueError("play_feed requires an output layout")
-        for block in self._feed_blocks(feed, "pcm"):
-            # Match TruehdSeekIndex. For a stretch shorter than the filter delay,
-            # some of the startup padding is in the tail itself.
-            limit = block.delay_samples if block.filter_tail else block.frames
-            first = min(limit, block.delay_samples - (self._decoded - self._played))
-            if not block.filter_tail:
-                self._decoded += block.frames
-            if first == limit:
-                continue
-            planes = block.planes
-            if first or limit != block.frames:
-                planes = tuple(plane[first:limit] for plane in planes)
-            start = self._played
-            self._played += limit - first
-            yield PcmBlock(start, planes)
+        # Closing the PCM stream must release the reader even if the nested
+        # generator stays alive after yielding a block.
+        with closing(self._feed_blocks(feed, "pcm")) as blocks:
+            for block in blocks:
+                # Match TruehdSeekIndex. For a stretch shorter than the filter delay,
+                # some of the startup padding is in the tail itself.
+                limit = block.delay_samples if block.filter_tail else block.frames
+                first = min(limit, block.delay_samples - (self._decoded - self._played))
+                if not block.filter_tail:
+                    self._decoded += block.frames
+                if first == limit:
+                    continue
+                planes = block.planes
+                if first or limit != block.frames:
+                    planes = tuple(plane[first:limit] for plane in planes)
+                start = self._played
+                self._played += limit - first
+                yield PcmBlock(start, planes)
 
-    def _feed_blocks(self, feed: SegmentFeed, mode: str) -> Iterator[TruehdBlock]:
+    def _feed_blocks(self, feed: SegmentFeed, mode: str) -> Generator[TruehdBlock, None, None]:
         self._live()
         if self._feed_mode is not None and self._feed_mode != mode:
             raise RuntimeError("reset the reader before switching between play_feed and decode_feed")

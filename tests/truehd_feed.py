@@ -214,6 +214,8 @@ class Host(unittest.TestCase):
                 feed.deliver(feed.next_request().ticket, long_part)
                 it = reader.play_feed(feed)
                 blocks.append(next(it))
+                with self.assertRaises(RuntimeError):
+                    next(reader.play_feed(feed))
                 it.close()
                 blocks.extend(reader.play_feed(feed))
                 self.assertTrue(feed.finished)
