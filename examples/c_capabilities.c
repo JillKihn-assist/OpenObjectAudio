@@ -29,7 +29,7 @@ static const char* const feature_names[] = {
     "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors", "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman",
     "ac4_oamd_width", "mpegh_fd_hoa_codebook",
     "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction", "dts_uhd_sync",
-    "ac4_direct_lfe"};
+    "ac4_direct_lfe", "ac4_direct_substreams"};
 enum { FEATURE_COUNT = sizeof(feature_names) / sizeof(feature_names[0]) };
 
 static void print_string(const char* text) {
@@ -105,6 +105,9 @@ int main(void) {
            api.abi_minor >= 101 && dts_supported(&api, OOA_DTS_NATIVE_AUTO) ? "true" : "false",
            api.abi_minor >= 101 && clone && dts_supported(&api, OOA_DTS_NATIVE_AUTO | OOA_SCENE_CLONEABLE)
                ? "true" : "false");
+    fputs(",\"ac4_direct_object_substreams\":", stdout);
+    print_string(!supported[OOA_CAP_AC4_DIRECT_OBJECTS] ? "unavailable"
+                 : supported[OOA_CAP_AC4_DIRECT_SUBSTREAMS] ? "multiple" : "single");
     fputs(",\"features\":{", stdout);
     for (int feature = 0; feature < FEATURE_COUNT; ++feature) {
         printf("%s\"%s\":%s", feature ? "," : "", feature_names[feature], supported[feature] ? "true" : "false");

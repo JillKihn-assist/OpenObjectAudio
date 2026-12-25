@@ -98,6 +98,10 @@ class CommandLine(unittest.TestCase):
         caps = json.loads(self.invoke("capabilities", "--library-path"))
         self.assertTrue(Path(caps["library_path"]).is_file())
         self.assertTrue(caps["features"]["truehd_decode"])
+        direct = caps["features"]["ac4_direct_objects"]
+        self.assertIs(caps["features"]["ac4_direct_substreams"], caps["abi_minor"] >= 103 and direct)
+        self.assertEqual(caps["ac4_direct_object_substreams"],
+                         "multiple" if caps["features"]["ac4_direct_substreams"] else "single" if direct else "unavailable")
         if caps["features"]["truehd_render"]:
             (self.work / "input.thd").write_bytes(stream(3200))
             self.invoke("truehd", "render", "--target", "5.1", "input.thd", "audio.f32le")

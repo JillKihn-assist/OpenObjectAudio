@@ -53,7 +53,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors",
             "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman",
             "ac4_oamd_width", "mpegh_fd_hoa_codebook", "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction",
-            "dts_uhd_sync", "ac4_direct_lfe"]
+            "dts_uhd_sync", "ac4_direct_lfe", "ac4_direct_substreams"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -74,7 +74,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd_hoa_vectors": 87, "ac4_grouped_channels": 88, "ac4_embedded": 89,
                  "mpegh_fd_hoa_huffman": 89, "ac4_oamd_width": 90, "mpegh_fd_hoa_codebook": 90,
                  "ac4_oamd_anchors": 91, "mpegh_fd_hoa_spatial_prediction": 91, "dts_uhd_sync": 99,
-                 "ac4_direct_lfe": 102}
+                 "ac4_direct_lfe": 102, "ac4_direct_substreams": 103}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -798,6 +798,15 @@ class Library:
         """Whether the scene renderer offers PSR panning for 7.1, 5.1.4 and 7.1.4."""
         return self._scene_capability("scene_render", 55, 0)
 
+    def ac4_direct_object_substreams(self) -> str:
+        """Return "unavailable" without AC-4 direct objects, "single" for
+        direct-object builds before ABI 1.103, or "multiple" for libraries
+        advertising several substreams per group in declaration order.
+        A coded LFE separately requires ac4_direct_lfe."""
+        if not self.feature_support("ac4_direct_objects"):
+            return "unavailable"
+        return "multiple" if self.feature_support("ac4_direct_substreams") else "single"
+
     def can_render_psr_extent(self) -> bool:
         """Whether PSR panning handles near-field points and spread."""
         return self._scene_capability("scene_render", 56, 0)
@@ -954,6 +963,7 @@ class Library:
                 "psr_5_1": self.can_render_psr_5_1(),
                 "psr_auto": self.can_render_psr_auto(),
                 "psr_extent": self.can_render_psr_extent(),
+                "ac4_direct_object_substreams": self.ac4_direct_object_substreams(),
                 "dts_clone": self.can_clone("dts_decode"),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),

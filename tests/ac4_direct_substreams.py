@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from ac4_mp4 import bits
 from ac4_objects_cli import audio_data
@@ -336,7 +337,18 @@ class DirectSubstreamsHost(unittest.TestCase):
         with library.ac4_reader(direct_objects=True, bind_oamd=True, **options) as reader:
             return list(reader.decode(chunks))
 
+    def require_multi_substream_group(self):
+        # Two libraries with ABI 1.100 can differ here. Probe the plain
+        # group only for libraries predating the capability query.
+        if library.abi < (1, 103):
+            try:
+                self.decode(scenario()[:1])
+            except ooa.Error as error:
+                self.assertEqual((error.status_name, error.diagnostic['stage']), ('unsupported', 'base'))
+                self.skipTest('legacy decoder accepts only one substream per group')
+
     def test_updates_follow_objects(self):
+        self.require_multi_substream_group()
         blocks = self.decode(scenario())
         self.assertEqual([(b.channels, b.object_count, b.frames, b.channel_mode) for b in blocks],
                          [(2, 2, N, 0xffffffff)] * 6)
@@ -351,6 +363,7 @@ class DirectSubstreamsHost(unittest.TestCase):
         self.assertEqual(self.decode(scenario(lambda i: [3, 2])), blocks)
 
     def test_short_buffers_reset_and_recovery(self):
+        self.require_multi_substream_group()
         packets = scenario()
         blocks = self.decode(packets)
         self.assertEqual(self.decode(packets, chunk=3), blocks)
@@ -371,7 +384,65 @@ class DirectSubstreamsHost(unittest.TestCase):
         self.assertEqual([b.object_updates for b in recovered], [b.object_updates for b in blocks[3:]])
         self.assertEqual({b.epoch for b in recovered}, {5})
 
+    def test_capability_tiers(self):
+        # ABI 1.103 reports whether one group may use several substreams.
+        known = library.abi >= (1, 103)
+        self.assertIs(library.feature_support('ac4_direct_substreams'), True if known else None)
+        tier = 'multiple' if known else 'single'
+        self.assertEqual(library.ac4_direct_object_substreams(), tier)
+        report = library.capability_report()
+        self.assertEqual(report['ac4_direct_object_substreams'], tier)
+        self.assertEqual('ac4_direct_substreams' in report['unrecognized_features'], not known)
+        # Model older libraries of the same build: 1.102 knows the LFE
+        # option but not the substream answer, 1.101 neither.
+        for abi, tier, lfe in (((1, 102), 'single', True), ((1, 101), 'single', False),
+                               ((1, 63), 'unavailable', False)):
+            if abi >= library.abi:
+                continue
+            with self.subTest(abi=abi), patch.object(library, 'abi', abi):
+                self.assertEqual(library.ac4_direct_object_substreams(), tier)
+                self.assertIs(bool(library.feature_support('ac4_direct_lfe')), lfe)
+                if not lfe:
+                    with self.assertRaises(ooa.CapabilityError) as missing:
+                        library.ac4_reader(direct_objects=True, direct_lfe=True)
+                    self.assertEqual(missing.exception.feature, 'ac4_direct_lfe')
+
+    def test_lfe_only_with_opt_in(self):
+        # The substream answer never enables an LFE: without direct_lfe an
+        # LFE in either substream is refused, with it only the first one
+        # is accepted and leads the signals.
+        import ac4_direct_lfe as lfe
+        first = lfe.lane_frame(0, [(lfe.audio(1, 'z', 'a'), 1), (mono('b'), 1)])
+        second = lfe.lane_frame(0, [(mono('a'), 1), (lfe.audio(1, 'z', 'b'), 1)], lfe_lanes=(1,))
+        plain = group_frame(0, [(mono('a'), 1, True), (mono('b'), 1, True)])
+        for packet in (first, second):
+            with self.subTest(second=packet is second):
+                with self.assertRaises(ooa.Error) as failed:
+                    self.decode([packet])
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+                self.assertEqual(failed.exception.diagnostic['stage'], 'base')
+        if library.abi < (1, 102):
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                self.decode([first], direct_lfe=True)
+            self.assertEqual(missing.exception.feature, 'ac4_direct_lfe')
+            self.assertFalse(missing.exception.recognized)
+            return
+        [block] = self.decode([first], direct_lfe=True)
+        [objects] = self.decode([plain])
+        self.assertTrue(block.lfe_first)
+        self.assertEqual((block.channels, objects.channels), (3, 2))
+        self.assertEqual(block.pcm[1::3], objects.pcm[0::2])
+        self.assertEqual(block.pcm[2::3], objects.pcm[1::2])
+        self.assertGreater(max(map(abs, block.pcm[0::3])), 1e-3)
+        self.assertEqual(self.decode([plain], direct_lfe=True), [objects])
+        if library.feature_support('ac4_direct_substreams'):
+            with self.assertRaises(ooa.Error) as failed:
+                self.decode([second], direct_lfe=True)
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+            self.assertEqual(failed.exception.diagnostic['stage'], 'base')
+
     def test_program_switch(self):
+        self.require_multi_substream_group()
         units = [two_programs(i, [w[i] for w in WORDS], independent=i in (0, 3)) for i in range(6)]
         modes = {1: dict(direct_objects=True, bind_oamd=True), 2: dict(direct_objects=True, bind_oamd=True)}
         wanted = (1, 2, 2, 1, 1, 2)

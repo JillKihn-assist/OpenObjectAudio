@@ -17,7 +17,12 @@ def protected(packet):
 class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
-        report = library.capability_report()['features']
+        report = library.capability_report()
+        if 'ac4_direct_substreams' in ooa.FEATURES:
+            tier = ('unavailable' if args.disabled or library.abi < (1, 64) else
+                    'single' if library.abi < (1, 103) else 'multiple')
+            self.assertEqual(library.ac4_direct_object_substreams(), tier)
+            self.assertEqual(report['ac4_direct_object_substreams'], tier)
         object_features = ('ac4_ajoc_objects', 'ac4_ajoc_wet', 'ac4_ajoc_rates',
                            'ac4_ajoc_adaptive', 'ac4_ajoc_adaptive_core', 'ac4_direct_qmf',
                            'ac4_ajoc_group_timing')
@@ -47,13 +52,14 @@ class Availability(unittest.TestCase):
                                                                bind_width=True), 90),
                                         ('ac4_oamd_anchors', dict(direct_objects=True, bind_oamd=True,
                                                                  bind_anchors=True), 91),
-                                        ('ac4_direct_lfe', dict(direct_objects=True, direct_lfe=True), 102)):
+                                        ('ac4_direct_lfe', dict(direct_objects=True, direct_lfe=True), 102),
+                                        ('ac4_direct_substreams', None, 103)):
             if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
                 continue
             backend = args.objects if feature in object_features else not args.disabled
             enabled = backend and library.abi >= (1, minor)
             self.assertEqual(capabilities[feature], enabled)
-            self.assertEqual(report[feature], enabled)
+            self.assertEqual(report['features'][feature], enabled)
             if not enabled:
                 with self.assertRaises(ooa.CapabilityError) as missing:
                     if options is None:  # Bitstream-driven extensions.

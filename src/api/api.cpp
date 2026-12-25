@@ -109,6 +109,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_OAMD_WIDTH:
     case OOA_CAP_AC4_OAMD_ANCHORS:
     case OOA_CAP_AC4_DIRECT_LFE:
+    case OOA_CAP_AC4_DIRECT_SUBSTREAMS:
 #endif
 #ifdef OOA_HAVE_AC4_AJOC
     case OOA_CAP_AC4_AJOC_OBJECTS:
@@ -220,7 +221,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_DIRECT_LFE)
+        if (q.feature > OOA_CAP_AC4_DIRECT_SUBSTREAMS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

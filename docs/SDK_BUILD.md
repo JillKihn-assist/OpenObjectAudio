@@ -162,7 +162,7 @@ ABI 1.88 起，`--with-ac4-asf` 增加 `ac4_grouped_channels`。C 宿主查询 `
 
 ABI 1.89 起，`--with-ac4-asf` 提供 `ac4_embedded`。使用[内嵌呈现](formats/ac4.md#内嵌呈现)时同时查询相应输出模式。A-JOC 对象重构仍需 A-JOC 构建。
 
-ABI 1.90 起，`--with-ac4-asf` 提供 `ac4_oamd_width` 和 [AC-4 对象增益计算](formats/ac4-scene.md#对象宽度)。ABI 1.91 同时提供 `ac4_oamd_anchors`、屏幕缩放增益和原始距离系数。ABI 1.102 提供 `ac4_direct_lfe`。Python 的 `render_objects` 还需要可用的场景渲染器。
+ABI 1.90 起，`--with-ac4-asf` 提供 `ac4_oamd_width` 和 [AC-4 对象增益计算](formats/ac4-scene.md#对象宽度)。ABI 1.91 同时提供 `ac4_oamd_anchors`、屏幕缩放增益和原始距离系数。ABI 1.102 提供 `ac4_direct_lfe`，ABI 1.103 提供 `ac4_direct_substreams`。Python 的 `render_objects` 还需要可用的场景渲染器。
 
 ABI 1.85 起，`--with-ac4-asf` 同时提供 `ac4_presentation`。可用 [C 读取器](HOST_API.md#ac-4-呈现选择)、[Python](PYTHON.md#ac-4-呈现选择)或码流工具按 ID 或序号提取一条本地节目。选择 A-JOC 自适应下混或重构对象仍需 `--with-ac4-ajoc`。
 

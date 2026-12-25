@@ -200,6 +200,8 @@ class WrapperTests(unittest.TestCase):
             if stream_cli:
                 fields = ("abi_major", "abi_minor", "library_version", "features", "dts_clone",
                           "dts_native_auto", "dts_native_auto_clone")
+                if abi >= (1, 103):
+                    fields += ("ac4_direct_object_substreams",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 self.assertEqual({key: reported[key] for key in report}, report)

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 102u
+#define OOA_ABI_MINOR 103u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -269,7 +269,14 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_OAMD_ANCHORS, OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION,
        OOA_CAP_DTS_UHD_SYNC,
        /* ABI 1.102. Direct objects with a coded LFE, see OOA_AC4_DIRECT_LFE. */
-       OOA_CAP_AC4_DIRECT_LFE };
+       OOA_CAP_AC4_DIRECT_LFE,
+       /* ABI 1.103. Query with zero flags. supported=1: OOA_AC4_DIRECT_OBJECTS
+          also accepts a group of several direct object substreams
+          (n_lf_substreams > 1), signals in declaration order. supported=0:
+          the build has no direct objects, like OOA_CAP_AC4_DIRECT_OBJECTS.
+          OOA_UNSUPPORTED (before 1.103): rely on one substream per group.
+          No new flag; an LFE still needs OOA_CAP_AC4_DIRECT_LFE. */
+       OOA_CAP_AC4_DIRECT_SUBSTREAMS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
