@@ -382,6 +382,8 @@ OOA 按表 42 和 §4.3.6.6.1 将存在位置 1 解释为启用。每条频谱�
 
 ### 主节目与解说混合
 
+[文件 ABI 1.2](../FILE_IO.md#文件混音与分支播放) 的 `ac4_mix` 和 [Python](../PYTHON.md#文件混音与分支播放) 与 CLI 共用 ASF 混音器。宿主按块接收 PCM，电影时间轴限顺序、无重叠编辑。
+
 ```sh
 ooa streams decode ac4-mix input.ac4 mix.f32le --associated-gain -6
 ooa streams decode ac4-mix input.ac4 mix.f32le --mix main --mix-switch 120:combined,480:associated

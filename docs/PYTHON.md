@@ -29,6 +29,47 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 使用 [`Library.probe`、`Library.open` 与 `Library.render_file`](FILE_IO.md) 读取 E-AC-3/JOC 与 TrueHD 文件。TrueHD 支持 `index_path` 及 `audio.stats`。首次访问文件功能或 `library.io_abi` 时，封装从核心库所在目录加载 `libooa_io`，缺少该组件时抛出 `FileNotFoundError`。
 
+### 文件混音与分支播放
+
+文件 ABI 1.2 增加三个同步入口。请在工作线程调用，调用期间保持源文件内容稳定。加载 1.0 或 1.1 时，原有文件功能按对应版本提供，新方法抛出 `ooa.Error`（`abi_mismatch`）。1.2 构建缺少相应后端时抛出 `ooa.Error`（`unsupported`）。
+
+```python
+mix = library.ac4_mix("commentary.ac4", presentation_id=7, associated_gain_db=-6,
+                      mode="main", switches=[(120, "combined"), (480, "associated")])
+print(mix.sample_rate, mix.frames, mix.roles)
+first_channel = mix.pcm[::mix.channels]
+
+def consume(block):
+    print(block.start_sample, block.frames, block.pcm[:block.channels])
+
+library.dts_mix("main.dts", external_path="extra.dtshd", external_presentation=1,
+                drc_percent=75, on_block=consume)
+library.dts_branch("collection.dtshd", layout="5.1", profile="native_core_v1",
+                   branches=[("start", 1), (3, "end")], on_block=consume)
+```
+
+三个方法默认返回整段 `ooa.io.FilePcm`。长文件可传入 `on_block`，逐块接收同类型的 Python 自有副本，方法成功后返回 `None`。回调返回 `None` 或 `True` 继续，返回 `False` 取消并抛出 `ooa.Error`（`status_name == "cancelled"`）。回调抛出的异常在 C 调用结束后原样传回。取消或解码失败时，先前交付的块仍然有效。
+
+`start_sample` 从裁剪、编辑或拼接后的输出零点计，`frames` 为每声道采样帧数，`sample_rate` 的单位为 Hz。`pcm` 是长度为 `frames * channels` 的交错 `array('f')`，`roles` 按交错顺序给出 C 接口的扬声器角色编号。双耳输出按左、右耳排列，角色为 `OOA_FRONT_LEFT`、`OOA_FRONT_RIGHT`。
+
+#### AC-4 主节目与解说
+
+`ac4_mix(path, *, stream=None, presentation_index=None, presentation_id=None, mode="combined", associated_gain_db=0.0, switches=(), preroll=0, movie_time=False, on_block=None)`
+
+裸流省略 `stream`，MP4 指定轨道索引。选择呈现时可按序号或 ID 二选一。[混合模式](formats/ac4.md#主节目与解说混合)可取 `"main"`、`"associated"` 或 `"combined"`。`switches` 中的 `(au, mode)` 按传输 AU 序号严格递增，序号从零开始，切换从指定 AU 起生效。附属增益上限为 0 dB，`float("-inf")` 将附属音频静音。`preroll` 按 AU 计，`movie_time=True` 要求 MP4 轨道、零预卷和前向无重叠编辑。
+
+#### DTS ExSS 混音
+
+`dts_mix(path, *, stream=None, presentation=0, external_path=None, external_presentation=0, drc_percent=100, preroll=0, on_block=None)`
+
+主输入为裸流或 `.dtshd` 时省略 `stream`，容器输入指定流号并读取完整编码序列。`external_path` 可[附加一路独立节目](formats/dts.md#附加独立节目)，接受裸流或 `.dtshd`。两路各选 0–7 的节目，均需满足多资产混音条件。`drc_percent` 为 0–100 的整数，对两路生效。预卷按主节目 AU 计，输出采样率、声道及长度取自主节目。
+
+#### DTS-HD 分支播放
+
+`dts_branch(path, *, branches, layout, presentation=0, profile="native_auto_v1", adapt_bed=False, start_at_xll=False, on_block=None)`
+
+`branches` 为一组左闭右开区间，端点为 [`BRANCHPT` 表项](formats/dts.md#分支播放)序号或节目边界 `"start"`、`"end"`。区间可重复，按给定顺序拼接。`presentation` 为 0–7 的节目序号，`profile` 使用 `dts_reader` 的原生 Core、HD、XLL 或 Express 呈现名。`start_at_xll=True` 适用于自动选择、带 Core 的 XLL、HD 对象、固定高度及 ExSS 混音。`adapt_bed=True` 适用于扬声器布局，`layout="binaural"` 需要 48 kHz。
+
 ## 加载与能力
 
 `Library(path)` 只加载指定的共享库，以 ABI 1.1 为最低版本请求函数表。主版本、次版本、已写入长度或所需函数指针不满足要求时，抛出 `ooa.Error`（`abi_mismatch`）。`library.abi` 为库实际实现的 ABI（主、次版本），`library.version` 为库版本。

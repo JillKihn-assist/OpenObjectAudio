@@ -94,6 +94,8 @@ ooa markers collection.dtshd --presentation-name Commentary
 
 ### 分支播放
 
+[文件 ABI 1.2](../FILE_IO.md#文件混音与分支播放) 和 [Python](../PYTHON.md#dts-hd-分支播放) 直接接收分支区间数组，按输出顺序回调 PCM。
+
 附录 E 只给出分支点的帧号，不规定哪些分支点相连，也不规定播放顺序。OOA 由宿主给出路径：`--branch-path` 文件的每行是一段 `FROM TO`，取 `ooa markers` 中的 `entry` 序号，或 `start`、`end` 表示所选节目的首尾。`#` 之后为注释，空行忽略。
 
 ```sh
@@ -271,7 +273,7 @@ ooa streams decode dts-mix main.dts mix.f32le --presentation 0 --external second
 - 第二路的 `sample_rate` 和 `frames` 取自所选节目的主资产。节目内部异频混音时，`exss_mix_lookahead_samples` 按此采样率计数。
 - `mixed_frames`、`trailing_frames` 和跨族转换的 `lookahead_samples` 按最终输出采样率计数。前瞻表示滤波器需要的未来样本，输出时间戳保持对齐。
 
-C 接口、Python 和 `ooa render` 尚未接入。[转换器测试](../../tests/dts_clock_resampler_tests.cpp)和[节目测试](../../tests/dts_exss_external_mix.py)的结果见[验证记录](../VALIDATION.md#exss-附加独立节目)。
+[文件 ABI 1.2](../FILE_IO.md#文件混音与分支播放) 与 [Python](../PYTHON.md#dts-exss-混音) 可直接接收 PCM。命令行使用 `ooa streams decode dts-mix`。[转换器测试](../../tests/dts_clock_resampler_tests.cpp)和[节目测试](../../tests/dts_exss_external_mix.py)的结果见[验证记录](../VALIDATION.md#exss-附加独立节目)。
 
 ### 混音范围
 

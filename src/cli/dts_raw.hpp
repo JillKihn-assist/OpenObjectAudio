@@ -7,6 +7,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace cli {
 
@@ -15,10 +16,10 @@ namespace cli {
 class DtsRawInput {
   public:
     explicit DtsRawInput(std::ifstream &file, std::optional<ooa::dts::HdFile> hd = {})
-        : file_(file), hd_(hd) {
+        : file_(file), hd_(std::move(hd)) {
         if (hd_) {
             if (!file_.seekg(static_cast<std::streamoff>(hd_->offset)))
-                throw std::runtime_error("cannot seek to DTS-HD STRMDATA");
+                throw ooa::dts::FileError(hd_->offset, "cannot seek to DTS-HD STRMDATA", ooa::dts::FileError::Kind::io);
             remaining_ = hd_->size;
         }
     }
@@ -30,14 +31,14 @@ class DtsRawInput {
                 const auto count = hd_ ? std::min<uint64_t>(remaining_, buffer_.size()) : buffer_.size();
                 file_.read(reinterpret_cast<char *>(buffer_.data()), static_cast<std::streamsize>(count));
                 if (file_.bad() || (file_.fail() && (hd_ || !file_.eof())))
-                    throw std::runtime_error("DTS input read failed");
+                    throw ooa::dts::FileError({}, "DTS input read failed", ooa::dts::FileError::Kind::io);
                 bytes_ = std::span(buffer_).first(static_cast<size_t>(file_.gcount()));
                 if (hd_) remaining_ -= bytes_.size();
             }
             auto packet = read(framer_, bytes_);
             if (hd_) packet.byte_offset += hd_->offset;
             if (packet.status == ooa::DtsProbeStatus::error)
-                throw std::runtime_error(std::string(packet.error) + " at byte " + std::to_string(packet.byte_offset));
+                frame_error(packet.byte_offset, packet.error);
             bytes_ = bytes_.subspan(packet.consumed_bytes);
             if (packet.status != ooa::DtsProbeStatus::need_more) return packet;
         }
@@ -49,14 +50,21 @@ class DtsRawInput {
         });
         if (hd_) {
             if (packet.unit.empty() != (units_ == hd_->units))
-                throw std::runtime_error("DTS-HD AU count disagrees with AUPR-HDR at byte " +
-                                         std::to_string(packet.byte_offset));
+                frame_error(packet.byte_offset, "DTS-HD AU count disagrees with AUPR-HDR");
             if (!packet.unit.empty()) ++units_;
         }
         return packet;
     }
 
   private:
+    [[noreturn]] static void frame_error(uint64_t offset, std::string_view reason) {
+        // Keep the raw framer's diagnostic text and expose its file offset separately.
+        ooa::dts::FileError error({}, std::string(reason) + " at byte " + std::to_string(offset),
+                                  ooa::dts::framing_kind(reason));
+        error.offset = offset;
+        throw error;
+    }
+
     std::ifstream &file_;
     std::optional<ooa::dts::HdFile> hd_;
     uint64_t remaining_{};

@@ -16,6 +16,27 @@
 
 namespace ooa::dts {
 
+struct FileError : std::runtime_error {
+    enum class Kind { corrupt, truncated, unsupported, io, backend, allocation, invalid_argument };
+
+    FileError(std::optional<std::uint64_t> pos, std::string_view reason, Kind code = Kind::corrupt)
+        : std::runtime_error((pos ? "byte " + std::to_string(*pos) + ": " : "") + std::string(reason)),
+          offset(pos), kind(code) {}
+
+    FileError(const FileError& error, const char* prefix)
+        : std::runtime_error(std::string(prefix) + error.what()), offset(error.offset), kind(error.kind) {}
+
+    std::optional<std::uint64_t> offset;
+    Kind kind;
+};
+
+inline FileError::Kind framing_kind(std::string_view error) {
+    using Kind = FileError::Kind;
+    if (error.starts_with("truncated_")) return Kind::truncated;
+    if (error.starts_with("unsupported_")) return Kind::unsupported;
+    return Kind::corrupt;
+}
+
 struct HdFilePresentation {
     unsigned rate{}, samples_per_unit{};
     std::uint64_t samples{}; // Original presentation length at rate, after delay.
@@ -42,29 +63,27 @@ struct HdFile {
 // Marker queries and branch playback retain the optional index separately.
 // Subsequent AU probes only need the directory.
 inline std::optional<HdFile> read_hd_file(std::ifstream& file, std::vector<HdBranchPoint>* points = nullptr) {
-    const auto error = [](std::uint64_t offset, const char* reason) {
-        return std::runtime_error("byte " + std::to_string(offset) + ": " + reason);
-    };
+    using Kind = FileError::Kind;
     const auto seek = [&](std::uint64_t offset) {
-        if (!file.seekg(static_cast<std::streamoff>(offset))) throw error(offset, "DTS-HD seek failed");
+        if (!file.seekg(static_cast<std::streamoff>(offset))) throw FileError(offset, "DTS-HD seek failed", Kind::io);
     };
     std::array<char, 21> bytes;
     file.read(bytes.data(), 8);
     if (!file || std::string_view(bytes.data(), 8) != "DTSHDHDR") {
-        if (file.bad()) throw error(0, "DTS-HD input read failed");
+        if (file.bad()) throw FileError(0, "DTS-HD input read failed", Kind::io);
         file.clear();
         seek(0);
         return std::nullopt;
     }
     file.seekg(0, std::ios::end);
     const std::streamoff end = file.tellg();
-    if (end < 0) throw error(0, "cannot determine DTS-HD file size");
+    if (end < 0) throw FileError(0, "cannot determine DTS-HD file size", Kind::io);
     const auto length = static_cast<std::uint64_t>(end);
     seek(0);
 
     const auto read = [&](std::uint64_t offset, unsigned count) {
         if (!file.read(bytes.data(), count))
-            throw error(offset + static_cast<std::uint64_t>(file.gcount()), "DTS-HD read failed");
+            throw FileError(offset + static_cast<std::uint64_t>(file.gcount()), "DTS-HD read failed", Kind::io);
     };
     const auto number = [&](unsigned at, unsigned count) {
         std::uint64_t value{};
@@ -78,80 +97,80 @@ inline std::optional<HdFile> read_hd_file(std::ifstream& file, std::vector<HdBra
     unsigned branch_width{}, branch_entries{};
     for (std::uint64_t pos = 0; pos < length;) {
         const auto available = length - pos;
-        if (available < 16) throw error(length, "truncated DTS-HD chunk header");
+        if (available < 16) throw FileError(length, "truncated DTS-HD chunk header", Kind::truncated);
         read(pos, 16);
         const std::string_view id(bytes.data(), 8);
         const auto size = number(8, 8);
         const auto payload = pos + 16;
-        if (size > length - payload) throw error(pos + 8, "DTS-HD chunk exceeds file size");
-        if (size % 4) throw error(pos + 8, "unaligned DTS-HD chunk size");
+        if (size > length - payload) throw FileError(pos + 8, "DTS-HD chunk exceeds file size", Kind::truncated);
+        if (size % 4) throw FileError(pos + 8, "unaligned DTS-HD chunk size");
 
         if (id == "DTSHDHDR") {
-            if (pos) throw error(pos, "duplicate DTSHDHDR");
-            if (size < 14) throw error(pos + 8, "short DTSHDHDR");
+            if (pos) throw FileError(pos, "duplicate DTSHDHDR");
+            if (size < 14) throw FileError(pos + 8, "short DTSHDHDR");
             read(payload, 14);
-            if (number(0, 4)) throw error(payload, "unsupported DTSHDHDR version");
+            if (number(0, 4)) throw FileError(payload, "unsupported DTSHDHDR version", Kind::unsupported);
             result.count = static_cast<unsigned>(number(12, 1));
             if (!result.count || result.count > result.presentations.size())
-                throw error(payload + 12, "expected one to eight DTS-HD audio presentations");
+                throw FileError(payload + 12, "expected one to eight DTS-HD audio presentations");
         } else if (id == "AUPR-HDR") {
-            if (size < 21) throw error(pos + 8, "short AUPR-HDR");
+            if (size < 21) throw FileError(pos + 8, "short AUPR-HDR");
             read(payload, 21);
             const auto index = static_cast<unsigned>(number(0, 1));
-            if (index >= result.count) throw error(payload, "AUPR-HDR presentation index out of range");
+            if (index >= result.count) throw FileError(payload, "AUPR-HDR presentation index out of range");
             auto& timing = result.presentations[index];
-            if (timing.rate) throw error(payload, "duplicate AUPR-HDR presentation index");
+            if (timing.rate) throw FileError(payload, "duplicate AUPR-HDR presentation index");
             // Table E.11 adds backward-compatible Core metadata and LSB trim conditionally.
             const auto flags = number(1, 2);
             const auto required = 21u + ((flags & 3) == 3 ? 7u : 0u) + ((flags & 4) ? 1u : 0u);
-            if (size < required) throw error(pos + 8, "short AUPR-HDR metadata");
+            if (size < required) throw FileError(pos + 8, "short AUPR-HDR metadata");
             timing.rate = static_cast<unsigned>(number(3, 3));
             const auto units = static_cast<unsigned>(number(6, 4));
             timing.samples_per_unit = static_cast<unsigned>(number(10, 2));
             timing.samples = number(12, 5);
             timing.delay = static_cast<unsigned>(number(19, 2));
-            if (!timing.rate) throw error(payload + 3, "zero AUPR-HDR sample rate");
-            if (!units) throw error(payload + 6, "zero AUPR-HDR frame count");
-            if (result.units && units != result.units) throw error(payload + 6, "inconsistent AUPR-HDR frame counts");
+            if (!timing.rate) throw FileError(payload + 3, "zero AUPR-HDR sample rate");
+            if (!units) throw FileError(payload + 6, "zero AUPR-HDR frame count");
+            if (result.units && units != result.units) throw FileError(payload + 6, "inconsistent AUPR-HDR frame counts");
             result.units = units;
-            if (!timing.samples_per_unit) throw error(payload + 10, "zero AUPR-HDR frame duration");
+            if (!timing.samples_per_unit) throw FileError(payload + 10, "zero AUPR-HDR frame duration");
             const auto total = std::uint64_t{units} * timing.samples_per_unit;
-            if (!timing.samples || timing.samples > total) throw error(payload + 12, "invalid AUPR-HDR length");
-            if (timing.delay + timing.samples > total) throw error(payload + 19, "invalid AUPR-HDR delay");
+            if (!timing.samples || timing.samples > total) throw FileError(payload + 12, "invalid AUPR-HDR length");
+            if (timing.delay + timing.samples > total) throw FileError(payload + 19, "invalid AUPR-HDR delay");
         } else if (id == "AUPRINFO") {
             // Table E.13: an index, then ASCII text ended by NUL or alignment.
-            if (!size) throw error(pos + 8, "short AUPRINFO");
+            if (!size) throw FileError(pos + 8, "short AUPRINFO");
             read(payload, 1);
             const auto index = static_cast<unsigned>(number(0, 1));
-            if (index >= result.count) throw error(payload, "AUPRINFO presentation index out of range");
+            if (index >= result.count) throw FileError(payload, "AUPRINFO presentation index out of range");
             auto& name = result.presentations[index].name;
-            if (name) throw error(payload, "duplicate AUPRINFO presentation index");
+            if (name) throw FileError(payload, "duplicate AUPRINFO presentation index");
             // Reserved data after the text can span the rest of the chunk.
             auto& text = name.emplace();
             for (std::uint64_t i = 1; i < size; ++i) {
                 const auto c = file.get();
-                if (c == std::char_traits<char>::eof()) throw error(payload + i, "DTS-HD read failed");
+                if (c == std::char_traits<char>::eof()) throw FileError(payload + i, "DTS-HD read failed", Kind::io);
                 if (!c) break;
-                if (c > 0x7f) throw error(payload + i, "non-ASCII AUPRINFO text");
-                if (text.size() == 65536) throw error(payload + i, "AUPRINFO text exceeds 64 KiB");
+                if (c > 0x7f) throw FileError(payload + i, "non-ASCII AUPRINFO text");
+                if (text.size() == 65536) throw FileError(payload + i, "AUPRINFO text exceeds 64 KiB", Kind::unsupported);
                 text.push_back(static_cast<char>(c));
             }
         } else if (id == "BRANCHPT") {
             // Table E.20 gives 4 bytes for the count. OOA accepts widths up to 8 bytes.
-            if (result.branch_table) throw error(pos, "duplicate BRANCHPT");
-            if (size < 5) throw error(pos + 8, "short BRANCHPT");
+            if (result.branch_table) throw FileError(pos, "duplicate BRANCHPT");
+            if (size < 5) throw FileError(pos + 8, "short BRANCHPT");
             read(payload, 5);
             branch_entries = static_cast<unsigned>(number(0, 4));
             branch_width = static_cast<unsigned>(number(4, 1));
-            if (!branch_width || branch_width > 8) throw error(payload + 4, "unsupported BRANCHPT entry size");
-            if (branch_entries > (size - 5) / branch_width) throw error(payload, "BRANCHPT table exceeds chunk size");
+            if (!branch_width || branch_width > 8) throw FileError(payload + 4, "unsupported BRANCHPT entry size", Kind::unsupported);
+            if (branch_entries > (size - 5) / branch_width) throw FileError(payload, "BRANCHPT table exceeds chunk size");
             // Use the same entry budget as the DTS MP4 sample index.
-            if (points && branch_entries > (1u << 24)) throw error(payload, "too many BRANCHPT entries to index");
+            if (points && branch_entries > (1u << 24)) throw FileError(payload, "too many BRANCHPT entries to index", Kind::unsupported);
             result.branch_table = true;
             branch_offset = payload + 5;
         } else if (id == "STRMDATA") {
-            if (result.size) throw error(pos, "duplicate STRMDATA");
-            if (!size) throw error(pos + 8, "empty STRMDATA");
+            if (result.size) throw FileError(pos, "duplicate STRMDATA");
+            if (!size) throw FileError(pos + 8, "empty STRMDATA");
             result.offset = payload;
             result.size = size;
         }
@@ -159,8 +178,8 @@ inline std::optional<HdFile> read_hd_file(std::ifstream& file, std::vector<HdBra
         if (pos < length) seek(pos);
     }
     for (const auto& timing : std::span(result.presentations).first(result.count))
-        if (!timing.rate) throw error(length, "missing AUPR-HDR");
-    if (!result.size) throw error(length, "missing STRMDATA");
+        if (!timing.rate) throw FileError(length, "missing AUPR-HDR");
+    if (!result.size) throw FileError(length, "missing STRMDATA");
     // Frame counts come from AUPR-HDR, which may follow the table.
     if (points) {
         points->clear();
@@ -171,7 +190,7 @@ inline std::optional<HdFile> read_hd_file(std::ifstream& file, std::vector<HdBra
         const auto offset = branch_offset + std::uint64_t{k} * branch_width;
         read(offset, branch_width);
         const auto frame = number(0, branch_width);
-        if (frame >= result.units) throw error(offset, "BRANCHPT frame index past last frame");
+        if (frame >= result.units) throw FileError(offset, "BRANCHPT frame index past last frame");
         if (points) points->push_back({static_cast<unsigned>(frame), k});
     }
     seek(result.offset);

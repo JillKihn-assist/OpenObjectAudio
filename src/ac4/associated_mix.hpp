@@ -22,6 +22,10 @@ class AssociatedMix {
 public:
     enum class Mode : unsigned char { main, associated, combined };
 
+    // Part 2 table 56, in the channel order shared by mixing and export.
+    enum class Label : unsigned char { L, R, C, Ls, Rs, LFE, Lb, Rb, Lw, Rw, Tfl, Tfr };
+    [[nodiscard]] static std::vector<Label> labels(unsigned channel_mode);
+
     struct Result {
         std::string_view error{};
         std::vector<float> pcm{}; // Interleaved in the main layout. Empty during priming.

@@ -65,35 +65,27 @@ ooa::DtsUhdSeekIndex build_uhd(const ooa_api_v1 &api, std::ifstream &file, const
 
 std::string branch_line(uint64_t line) { return "--branch-path line " + std::to_string(line); }
 
-// Resolve original table entries on the selected output clock before
-// subtracting the edit origin. The two endpoints round independently.
-struct BranchTimeline {
-    const ooa::dts::HdFilePresentation &timing;
-    std::span<const ooa::dts::HdBranchPoint> points;
-    unsigned rate;
-    Window cut;
-
-    uint64_t locate(const std::string &token, uint64_t line, json::object &row,
-                    const char *name, const char *frame) const {
-        if (token == "start" || token == "end") {
-            row[name] = token;
-            row[frame] = nullptr;
-            return token == "end" ? cut.end - cut.begin : 0;
-        }
-        unsigned entry{};
-        const auto stop = token.data() + token.size();
-        const auto parsed = std::from_chars(token.data(), stop, entry);
-        if (parsed.ec != std::errc{} || parsed.ptr != stop)
-            throw std::invalid_argument(branch_line(line) + ": expected start, end or a BRANCHPT entry");
-        if (entry >= points.size())
-            throw std::out_of_range(branch_line(line) + ": no BRANCHPT entry " + std::to_string(entry));
-        const auto &point = points[entry];
-        row[name] = entry;
-        row[frame] = point.frame;
-        const auto at = hd_file_boundary(timing, uint64_t{point.frame} * timing.samples_per_unit, rate);
-        return std::clamp(at, cut.begin, cut.end) - cut.begin;
+uint64_t branch_endpoint(const DtsBranchTimeline &timeline, const std::string &token, uint64_t line,
+                         json::object &row, const char *name, const char *frame) {
+    if (token == "start" || token == "end") {
+        row[name] = token;
+        row[frame] = nullptr;
+        return token == "end" ? timeline.length() : 0;
     }
-};
+    unsigned entry{};
+    const auto stop = token.data() + token.size();
+    const auto parsed = std::from_chars(token.data(), stop, entry);
+    if (parsed.ec != std::errc{} || parsed.ptr != stop)
+        throw std::invalid_argument(branch_line(line) + ": expected start, end or a BRANCHPT entry");
+    try {
+        const auto at = timeline.locate(entry);
+        row[name] = entry;
+        row[frame] = timeline.points[entry].frame;
+        return at;
+    } catch (const std::out_of_range &error) {
+        throw std::out_of_range(branch_line(line) + ": " + error.what());
+    }
+}
 
 // The index follows continuous decoder time. Ranges, including repeated
 // requests, address the concatenated edits in the sequential WAVE export.
@@ -109,15 +101,11 @@ void export_ranges(const Index &index, std::ifstream &source, std::istream &sche
                    const std::filesystem::path &wave, std::ostream &report,
                    std::optional<unsigned> mix_lookahead = {}, const ooa::mp4::PcmTimeline *movie = nullptr) {
     source.clear();
-    std::optional<BranchTimeline> branch;
+    std::optional<DtsBranchTimeline> branch;
     if (options.hd_file) {
-        const auto &timing = options.file_presentation();
-        auto cut = hd_file_window(timing, index.sample_rate());
-        const auto start = options.xll_start.samples;
-        cut.begin = std::max(cut.begin, start);
-        if (!options.branch_path.empty())
-            branch.emplace(BranchTimeline{timing, options.branch_points, index.sample_rate(), cut});
-        windows.push_back({cut.begin - start, cut.end - start});
+        const auto timeline = options.timeline();
+        if (!options.branch_path.empty()) branch.emplace(timeline);
+        windows.push_back(timeline.indexed_window());
     } else if (!track && !hd) windows.push_back({0, static_cast<int64_t>(index.frames())});
     std::vector<Edit> edits;
     uint64_t length = 0;
@@ -163,9 +151,7 @@ void export_ranges(const Index &index, std::ifstream &source, std::istream &sche
     };
     const auto read = [&](uint64_t offset, std::span<uint8_t> bytes) {
         if (packets) return packets->read_at(offset, bytes);
-        source.seekg(static_cast<std::streamoff>(offset));
-        if (!source.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
-            throw std::runtime_error("short DTS seek read at byte " + std::to_string(offset));
+        read_dts_at(source, offset, bytes);
     };
 
     uint64_t requests = 0, line_number = 0, previous_end = 0, jumps = 0;
@@ -184,8 +170,8 @@ void export_ranges(const Index &index, std::ifstream &source, std::istream &sche
         json::object result{{"type", "range"}};
         uint64_t begin, frames;
         if (branch) {
-            begin = branch->locate(a, line_number, result, "from", "from_frame");
-            const auto end = branch->locate(b, line_number, result, "to", "to_frame");
+            begin = branch_endpoint(*branch, a, line_number, result, "from", "from_frame");
+            const auto end = branch_endpoint(*branch, b, line_number, result, "to", "to_frame");
             if (end <= begin)
                 throw std::out_of_range(branch_line(line_number) + ": branch segment is empty or reversed");
             frames = end - begin;
@@ -265,19 +251,18 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
                              wave, report, {}, movie ? &*movie : nullptr);
     }
     const auto reader = dts_reader_config(api, options);
-    std::optional<ooa::DtsHdSeekIndex> index;
-    const auto create = [&](uint32_t rate) {
-        config.sample_rate = rate;
-        index.emplace(config, reader, options.interval, options.max_checkpoints);
-    };
-    // Native channel beds take their clock from the first AU.
-    if (options.hd->kind == DtsHdKind::objects) create(48000);
-    std::optional<PacketSeekSource> packets;
     std::optional<unsigned> mix_lookahead;
+    if (!hd) {
+        const auto index = options.index_raw_hd(api, source, input, reader, config, &mix_lookahead);
+        return export_ranges(index, source, schedule, nullptr, windows, nullptr, nullptr, options, target,
+                             filters, wave, report, mix_lookahead);
+    }
+    config.sample_rate = options.hd->kind == DtsHdKind::objects ? 48000 : hd->sample_rate();
+    ooa::DtsHdSeekIndex index(api, config, reader, options.interval, options.max_checkpoints);
+    std::optional<PacketSeekSource> packets;
+    if (hd->container().matroska()) packets.emplace(source);
     const auto delivered = [&](const ooa_frame_info &frame, const ooa_dts_info &dts) {
         if (!mix_lookahead) mix_lookahead = dts_mix_lookahead(api, dts);
-        if (options.hd_file) check_hd_file_frame(options.file_presentation(), frame, dts_group_aus(api, dts));
-        if (!hd) return;
         hd->deliver(frame, dts_group_aus(api, dts));
         for (auto slice : hd->windows()) {
             // Container windows are absolute. The index starts at the
@@ -290,43 +275,21 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     };
     const auto discard_pcm = [](const auto&...) {};
     auto leading = options.xll_start.units;
-    if (hd) {
-        if (hd->container().matroska()) packets.emplace(source);
-        for (;;) {
-            const auto unit = hd->next();
-            if (unit.empty()) break;
-            if (!index) create(hd->sample_rate());
-            if (packets && !hd->packet_offset()) packets->add(hd->container().packet_file_offset(), hd->packet().size());
-            if (leading) {
-                index->preroll(hd->source_offset(), unit);
-                --leading;
-                continue;
-            }
-            hd->queue_current();
-            index->append(hd->source_offset(), unit, discard_pcm, delivered);
+    for (;;) {
+        const auto unit = hd->next();
+        if (unit.empty()) break;
+        if (packets && !hd->packet_offset()) packets->add(hd->container().packet_file_offset(), hd->packet().size());
+        if (leading) {
+            index.preroll(hd->source_offset(), unit);
+            --leading;
+            continue;
         }
-    } else {
-        DtsRawInput raw(source, options.hd_file);
-        for (;;) {
-            const auto packet = raw.next();
-            if (packet.unit.empty()) break;
-            if (!index) {
-                const auto unit = dts_hd_unit(packet.unit, options.exss_presentation);
-                create(unit.needs_core_clock(options.hd->kind)
-                           ? first_core_format(input, {}, options.exss_presentation).rate
-                           : unit.output_rate(options.hd->kind));
-            }
-            if (leading) {
-                index->preroll(packet.byte_offset, packet.unit);
-                --leading;
-            } else if (options.hd_file || (options.hd->kind == DtsHdKind::mix && !mix_lookahead))
-                index->append(packet.byte_offset, packet.unit, discard_pcm, delivered);
-            else index->append(packet.byte_offset, packet.unit);
-        }
+        hd->queue_current();
+        index.append(hd->source_offset(), unit, discard_pcm, delivered);
     }
-    if (index) index->finish(discard_pcm, delivered);
-    if (!index || !index->decoded_frames()) throw std::runtime_error("DTS-HD input produced no frames");
-    export_ranges(*index, source, schedule, packets ? &*packets : nullptr, windows, nullptr, hd, options, target,
+    index.finish(discard_pcm, delivered);
+    if (!index.decoded_frames()) throw std::runtime_error("DTS-HD input produced no frames");
+    export_ranges(index, source, schedule, packets ? &*packets : nullptr, windows, nullptr, hd, options, target,
                   filters, wave, report, mix_lookahead);
 }
 } // namespace cli

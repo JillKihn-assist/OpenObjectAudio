@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "truehd_playback.hpp"
+#include "io_render.hpp"
 #include "../container/reader.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <string_view>
+#include <vector>
 
 namespace fs = std::filesystem;
 namespace ooa::io {
@@ -289,6 +292,78 @@ ooa_status OOA_CALL render_file(ooa_io_core core, const char* path, const char* 
     });
 }
 
+// Render serially. The sink can stop decoding without buffering the rest
+// of a programme or asking the host to allocate the maximum block size.
+template<class Config, class Render>
+ooa_status render_blocks(const char* operation, const char* path, const Config* config,
+                         ooa_io_pcm_fn callback, void* user, ooa_io_error* error, Render render) {
+    return call(error, operation, [&] {
+        if (!config || config->struct_size < sizeof(Config) || !callback)
+            fail(OOA_INVALID_ARGUMENT, operation, "expected configuration and PCM callback");
+        const auto file = local_path(path);
+        if (!fs::is_regular_file(file)) fail(OOA_INVALID_ARGUMENT, operation, "expected a local regular file");
+        uint64_t position{};
+        uint32_t rate{};
+        std::vector<uint32_t> channels;
+        const PcmSink sink = [&](uint32_t hz, std::span<const uint32_t> roles, std::span<const float> pcm) {
+            if (pcm.empty()) return;
+            if (!position) {
+                rate = hz;
+                channels.assign(roles.begin(), roles.end());
+            } else if (hz != rate || !std::ranges::equal(channels, roles)) {
+                fail(OOA_UNSUPPORTED, operation, "PCM format changed during rendering");
+            }
+            const auto frames = static_cast<uint32_t>(pcm.size() / roles.size());
+            const ooa_io_pcm block{sizeof(ooa_io_pcm), hz, static_cast<uint32_t>(roles.size()), frames,
+                                   position, roles.data(), pcm.data()};
+            const auto status = callback(user, &block);
+            if (status != OOA_OK)
+                fail(status < 0 ? status : OOA_INVALID_ARGUMENT, operation,
+                     status == OOA_IO_CANCELLED ? "render cancelled" : "PCM callback failed");
+            position += frames;
+        };
+        render(file, *config, sink);
+        if (!position) fail(OOA_INVALID_ARGUMENT, operation, "no PCM in selected interval");
+        return OOA_OK;
+    });
+}
+
+ooa_status OOA_CALL render_ac4_mix(const char* path, const ooa_io_ac4_mix_config* config,
+                                    ooa_io_pcm_fn callback, void* user, ooa_io_error* error) {
+#ifdef OOA_HAVE_AC4_ASF
+    return render_blocks("ac4_mix", path, config, callback, user, error, ac4_mix);
+#else
+    return call(error, "ac4_mix", []() -> ooa_status {
+        fail(OOA_UNSUPPORTED, "ac4_mix", "AC-4 ASF not built");
+    });
+#endif
+}
+
+ooa_status OOA_CALL render_dts_mix(const char* path, const ooa_io_dts_mix_config* config,
+                                    ooa_io_pcm_fn callback, void* user, ooa_io_error* error) {
+#ifdef OOA_HAVE_DTS_CORE
+    return render_blocks("dts_mix", path, config, callback, user, error, dts_mix);
+#else
+    return call(error, "dts_mix", []() -> ooa_status {
+        fail(OOA_UNSUPPORTED, "dts_mix", "DTS mix not built");
+    });
+#endif
+}
+
+ooa_status OOA_CALL render_dts_branch(ooa_io_core core, const char* path, const ooa_io_dts_branch_config* config,
+                                       ooa_io_pcm_fn callback, void* user, ooa_io_error* error) {
+#ifdef OOA_CLI_DTS
+    return render_blocks("dts_branch", path, config, callback, user, error,
+        [core](const auto& file, const auto& options, const PcmSink& sink) {
+            dts_branch(bind_core(core), file, options, sink);
+        });
+#else
+    return call(error, "dts_branch", []() -> ooa_status {
+        fail(OOA_UNSUPPORTED, "dts_branch", "DTS not built");
+    });
+#endif
+}
+
 } // namespace
 } // namespace ooa::io
 
@@ -297,11 +372,16 @@ extern "C" OOA_IO_PUBLIC ooa_status OOA_CALL ooa_io_get_api(uint32_t major, uint
     using namespace ooa::io;
     if (!out) return OOA_INVALID_ARGUMENT;
     if (major != OOA_IO_ABI_MAJOR || minor > OOA_IO_ABI_MINOR) return OOA_ABI_MISMATCH;
-    constexpr uint32_t prefix = offsetof(ooa_io_api_v1, stats);
-    if (capacity < (minor ? sizeof(ooa_io_api_v1) : prefix)) return OOA_BUFFER_TOO_SMALL;
-    const uint32_t size = capacity >= sizeof(ooa_io_api_v1) ? sizeof(ooa_io_api_v1) : prefix;
-    const ooa_io_api_v1 api{OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR, size,
-                             inspect, open_cursor, ooa::io::read, seek, close_cursor, render_file, stats};
+    // An older caller can request its own minor with a larger buffer.
+    // Write only complete ABI revisions, even for intermediate capacities.
+    constexpr uint32_t sizes[]{offsetof(ooa_io_api_v1, stats), offsetof(ooa_io_api_v1, ac4_mix),
+                               sizeof(ooa_io_api_v1)};
+    static_assert(std::size(sizes) == OOA_IO_ABI_MINOR + 1);
+    if (capacity < sizes[minor]) return OOA_BUFFER_TOO_SMALL;
+    const auto size = *std::prev(std::ranges::upper_bound(sizes, capacity));
+    const ooa_io_api_v1 api{OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR, size, inspect, open_cursor,
+                             ooa::io::read, seek, close_cursor, render_file, stats,
+                             render_ac4_mix, render_dts_mix, render_dts_branch};
     std::memcpy(out, &api, size);
     return OOA_OK;
 }

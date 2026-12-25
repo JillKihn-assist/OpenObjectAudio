@@ -33,9 +33,18 @@ static void negotiate(void) {
     CHECK(ooa_io_get_api(1, 0, prefix, &io) == OOA_OK);
     CHECK(io.written_size == prefix && io.render_file);
     for (size_t i = prefix; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
+    const uint32_t v11 = offsetof(ooa_io_api_v1, ac4_mix);
+    CHECK(ooa_io_get_api(1, 2, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
+    CHECK(ooa_io_get_api(1, 1, v11 - 1, &io) == OOA_BUFFER_TOO_SMALL);
+    CHECK(ooa_io_get_api(1, 1, v11, &io) == OOA_OK);
+    CHECK(io.written_size == v11 && io.stats);
+    CHECK(ooa_io_get_api(1, 0, sizeof(io) - 1, &io) == OOA_OK);
+    CHECK(io.written_size == v11);
+    for (size_t i = v11; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     CHECK(ooa_io_get_api(OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR, sizeof(io), &io) == OOA_OK);
     CHECK(io.abi_major == OOA_IO_ABI_MAJOR && io.abi_minor == OOA_IO_ABI_MINOR && io.written_size == sizeof(io));
     CHECK(io.probe && io.open && io.read && io.seek && io.close && io.render_file);
+    CHECK(io.stats && io.ac4_mix && io.dts_mix && io.dts_branch);
 }
 
 static ooa_status OOA_CALL short_core(uint32_t major, uint32_t minor, uint32_t size, void* out) {

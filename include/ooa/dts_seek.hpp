@@ -137,6 +137,13 @@ class DtsSeekIndex {
 protected:
     DtsSeekIndex(ooa_render_config config, const ooa_dts_config& input,
                  std::uint64_t interval, std::size_t max_checkpoints)
+        : DtsSeekIndex(config, input, interval, max_checkpoints, [](unsigned minor, ooa_api_v1& api) {
+            return ooa_get_api(1, minor, sizeof(api), &api);
+        }) {}
+
+    template<class Bind>
+    DtsSeekIndex(ooa_render_config config, const ooa_dts_config& input,
+                 std::uint64_t interval, std::size_t max_checkpoints, Bind bind)
         : input_(input), interval_(interval), limit_(max_checkpoints), rate_(config.sample_rate) {
         if (!interval || !max_checkpoints || config.profile != OOA_SCENE_PROFILE)
             throw std::invalid_argument("expected a scene target and positive checkpoint settings");
@@ -221,10 +228,11 @@ protected:
         if (Hd && (input.required_flags & OOA_DTS_SELECT_EXSS_PRESENTATION)) minor = std::max(minor, 42u);
         if (mix && (input.required_flags & OOA_DTS_EXSS_MIX_DRC_PERCENT)) minor = 44;
         if (mix && (input.required_flags & OOA_DTS_EXSS_MIX_RESAMPLE)) minor = 49;
-        check(ooa_get_api(1, minor, sizeof(api_), &api_));
+        check(bind(minor, api_));
         if constexpr (Hd) {
             // Native channel readers always restore filter history from
             // a clone. Only object profiles can replay 512-sample AUs.
+            if (channel_bed && !api_.dts_clone) throw Error(OOA_ABI_MISMATCH);
             if ((core || es || x96 || ma || heights || mix) && !decoder_clone_supported(OOA_DTS_NATIVE_CORE))
                 throw std::invalid_argument("native Core seek requires decoder snapshots");
             if (automatic && !decoder_clone_supported(OOA_DTS_NATIVE_AUTO))
@@ -262,6 +270,21 @@ protected:
 
 public:
     using Cost = std::conditional_t<Hd, DtsHdSeekCost, DtsUhdSeekCost>;
+
+    struct Error : std::runtime_error {
+        ooa_status status;
+        ooa_diagnostic diagnostic;
+        std::optional<std::uint64_t> packet_offset;
+
+        explicit Error(ooa_status code, ooa_diagnostic d = {}, std::optional<std::uint64_t> offset = {})
+            : std::runtime_error(d.message ? std::string(d.message) +
+                  (offset ? " in AU at byte " + std::to_string(*offset) : "")
+                  : (Hd ? "DTS-HD worker status " : "DTS-UHD worker status ") + std::to_string(code)),
+              status(code), diagnostic(d), packet_offset(offset) {
+            diagnostic.message = nullptr; // The reader owns the original string.
+        }
+    };
+
     // Owned rows describe the last delivered AU, including delivery by finish().
     // Range reads and lookahead without output leave them intact.
     [[nodiscard]] const ooa_dts_info& last_uhd_info() const noexcept requires (!Hd) { return last_uhd_; }
@@ -423,23 +446,21 @@ private:
     }
 
     static void check(ooa_status status) {
-        if (status != OOA_OK)
-            throw std::runtime_error((Hd ? "DTS-HD worker status " : "DTS-UHD worker status ") + std::to_string(status));
+        if (status != OOA_OK) throw Error(status);
     }
 
     void check_packet(ooa_status status, const Reader& reader, std::optional<std::uint64_t> offset = {}) const {
         if (status == OOA_OK) return;
         ooa_diagnostic d{};
         d.struct_size = sizeof(d);
-        if (api_.dts_diagnostic(reader.get(), &d) == OOA_OK && d.message) {
+        if (api_.dts_diagnostic(reader.get(), &d) == OOA_OK) {
             // A group can fail on a later fragment. Clones retain the
             // indexed AU numbering, while history replay restarts at zero.
             if (!history_ && d.au_known && d.access_unit < packets_.size())
                 offset = packets_[static_cast<std::size_t>(d.access_unit)].offset;
-            if (!offset) throw std::runtime_error(d.message);
-            throw std::runtime_error(std::string(d.message) + " in AU at byte " + std::to_string(*offset));
+            throw Error(status, d, offset);
         }
-        check(status);
+        throw Error(status, {}, offset);
     }
 
     Reader create(const ooa_dts_config& input) const {
@@ -655,6 +676,24 @@ public:
     DtsHdSeekIndex(ooa_render_config config, const ooa_dts_config& reader,
                    std::uint64_t interval = 24000, std::size_t max_checkpoints = 128)
         : DtsSeekIndex(config, reader, interval, max_checkpoints) {}
+
+    // File adapters can use the host's core without linking a second copy.
+    DtsHdSeekIndex(const ooa_api_v1& core, ooa_render_config config, const ooa_dts_config& reader,
+                   std::uint64_t interval = 24000, std::size_t max_checkpoints = 128)
+        : DtsSeekIndex(config, reader, interval, max_checkpoints, [&](unsigned minor, ooa_api_v1& api) {
+            if (core.abi_major != 1 || core.abi_minor < minor ||
+                core.written_size < offsetof(ooa_api_v1, dts_preroll) + sizeof(core.dts_preroll) ||
+                !core.query_capability || !core.dts_create || !core.dts_destroy || !core.dts_push ||
+                !core.dts_finish || !core.dts_diagnostic || !core.dts_frame_info ||
+                !core.dts_preroll || !core.frame_info || !core.frame_release || !core.renderer_create ||
+                !core.renderer_destroy || !core.renderer_clone ||
+                (config.layout != OOA_BINAURAL && !core.renderer_speaker) ||
+                !core.renderer_process || !core.renderer_drain || !core.renderer_drain_audio ||
+                ((config.required_flags & OOA_RENDER_CLONE_HEAD_POSES) && !core.renderer_add_head_pose))
+                return OOA_ABI_MISMATCH;
+            api = core;
+            return OOA_OK;
+        }) {}
 };
 
 } // namespace ooa

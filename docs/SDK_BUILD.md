@@ -123,7 +123,7 @@ CMake 按[固定摘要](../third_party/mpegh-aac/pinned.json)核对来自 libxaa
 
 对象模式下，`ooa_mpegh_block` 的容量须覆盖 ABI 1.71 的 `object_updates`。交错 PCM 的前 `channels - object_count` 路为声床，随后是各对象的干声。OAM 更新中的 `signal_index` 从零开始索引这组 PCM。要得到目标扬声器的混音，需另行渲染。详见 [MPEG-H 的 C 接口](HOST_API.md#mpeg-h-的-c-接口)。
 
-需要验证方向型 HOA 时，按[节点表说明](../third_party/mpegh-hoa/README.md)将原始文件放在源码树外，直接配置 CMake 并指定 `-DOOA_MPEGH_HOA_NODES=/path/to/900.txt`。验证 Huffman 标量向量时按[码表说明](../third_party/mpegh-hoa/README.md#标量向量-huffman-码表)指定 `-DOOA_MPEGH_HOA_HUFFMAN=/path/to/impeghd_hoa_rom.c`。验证[向量码本](../third_party/mpegh-hoa/README.md#向量码本)时指定 `-DOOA_MPEGH_HOA_CODEBOOK=/path/to/impeghd_hoa_rom.c`。[频域预测](formats/mpegh-main.md#频域预测)按[系数表说明](../third_party/mpegh-fdp/README.md)指定 `-DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c`。四项独立配置，构建时校验来源摘要和表内容，运行时读取编译进库的表。常规 `build_sdk.py` 清空四个选项。打包工具只接受该流程生成且与构建报告一致的 SDK，并按能力名检查本地 HOA 表。FDP 暂无能力编号，启用它的独立 CMake 构建仅用于本地验证。
+需要验证方向型 HOA 时，按[节点表说明](../third_party/mpegh-hoa/README.md)将原始文件放在源码树外，直接配置 CMake 并指定 `-DOOA_MPEGH_HOA_NODES=/path/to/900.txt`。验证 Huffman 标量向量时按[码表说明](../third_party/mpegh-hoa/README.md#标量向量-huffman-码表)指定 `-DOOA_MPEGH_HOA_HUFFMAN=/path/to/impeghd_hoa_rom.c`。验证[向量码本](../third_party/mpegh-hoa/README.md#向量码本)时指定 `-DOOA_MPEGH_HOA_CODEBOOK=/path/to/impeghd_hoa_rom.c`。[频域预测](formats/mpegh-main.md#频域预测)按[系数表说明](../third_party/mpegh-fdp/README.md)指定 `-DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c`。四项独立配置，构建时校验来源摘要和表内容，运行时读取编译进库的表。常规 `build_sdk.py` 清空四个选项。打包工具只接受该流程生成且与构建报告一致的 SDK，并按能力名检查本地 HOA 表。FDP 暂无能力编号，启用它的独立 CMake 构建用于本地和 [CI 联合回归](#可选编解码表联合回归)。
 
 ### AC-4 ASF
 
@@ -186,9 +186,22 @@ python3 -B tools/build_sdk.py build --config core --with-ac4-ajoc \
 
 安装清单的 `ac4-ajoc` 项来自 `ooa-ac4-ajoc.json`。打包与验包核对对象重构能力、两个 ZIP 的摘要和共享来源。ABI 1.66 起，湿声能力还要求 `part1_pdf.archive_sha256` 与构建材料记录一致。启用对象重构的 SDK 从 ABI 1.68 起须列出 `ac4_ajoc_rates`，从 1.72 起须列出 `ac4_ajoc_adaptive`，从 1.73 起须列出 `ac4_ajoc_adaptive_core`，从 1.75 起须列出 `ac4_direct_qmf`。这些选项沿用湿声模式的材料记录。原始附件、PDF、包内 C 文件和生成头仅供本地构建使用，打包工具按摘要拒绝包含上述文件的 SDK。只启用 ASF 时，`ac4_ajoc_core` 使用 `ac4-asf` 的来源记录。
 
+### 可选编解码表联合回归
+
+[Linux Full 工作流](../.github/workflows/full-linux.yml)的 `Extended codecs` 任务随代码 PR、`main` 代码变更或手动触发运行。在同一次 Release 构建中，[`check_extended.sh`](../packaging/check_extended.sh) 先用 `prepare --config full --with-ac4-ajoc --with-dts-ace` 准备含 ASF 的依赖，再在 CMake 的 `-C` 参数后启用 FDP、HOA 方向节点、Huffman 和向量码本。下载脚本按来源文件的 SHA-256 复用材料，Huffman 和向量码本共用一个 ROM。
+
+合成码流覆盖 AC-4 声床和对象重构、DTS ACE 解码与容器读取、MPEG-H 频域及空间预测和文件渲染。安装目录迁移后，独立 CMake 工程和 Python 宿主加载安装的库，使用原表对照 HOA 预测与码本的 PCM。脚本按 CTest 的 JUnit 结果逐项核对必测项。
+
+任务只恢复常规 Release 的依赖缓存。原件、生成表和安装树留在本次 runner，联合配置仅供验证。标准 SDK 沿用原有构建与打包选项。在 Linux 或 macOS 上复现时，先核对 [ETSI](../third_party/etsi/README.md)、[FDP](../third_party/mpegh-fdp/README.md) 和 [HOA](../third_party/mpegh-hoa/README.md) 材料的使用条件，在仓库根目录运行以下命令。工作目录容纳全部下载、构建、安装和测试结果。
+
+```sh
+work=$(mktemp -d)
+CMAKE_GENERATOR="Unix Makefiles" bash packaging/check_extended.sh "$work"
+```
+
 ### 原生 DTS 可选配置的回归
 
-常规 CI 使用默认的 DTS 构建选项，`ooa.dts_exss_chain` 等测试只在启用对应表时注册。[`tools/dts_native_check.py`](../tools/dts_native_check.py) 在本机或手动启动的 CI 中复用 `build_sdk.py`，对三套配置分别构建、测试、安装和消费。此项回归使用 CTest 3.21 起提供的 JUnit 报告。
+标准 SDK 任务使用默认的 DTS 构建选项，`ooa.dts_exss_chain` 等测试只在启用对应表时注册。[`tools/dts_native_check.py`](../tools/dts_native_check.py) 在本机或手动启动的 CI 中复用 `build_sdk.py`，对三套配置分别构建、测试、安装和消费。此项回归使用 CTest 3.21 起提供的 JUnit 报告。
 
 | 配置 | 参数 | 验证内容 |
 | --- | --- | --- |

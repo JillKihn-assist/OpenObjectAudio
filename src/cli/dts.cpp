@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dts.hpp"
-#include "../container/sample_time.hpp"
 #include <ooa/dts_seek.hpp>
 #ifdef OOA_CLI_DTS
 #include "dts_raw.hpp"
@@ -23,19 +22,6 @@ bool dts_hd_expanded_sources(const ooa_api_v1 &api) {
 
 bool dts_exss_mix_resample(const ooa_api_v1 &api) {
     return api.abi_minor >= 49 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_CORE);
-}
-
-unsigned dts_group_aus(const ooa_api_v1 &api, const ooa_dts_info &dts) {
-    return api.abi_minor >= 46 &&
-           dts.written_size >= offsetof(ooa_dts_info, exss_core_aus) + sizeof(dts.exss_core_aus)
-               ? dts.exss_core_aus : 0;
-}
-
-std::optional<unsigned> dts_mix_lookahead(const ooa_api_v1 &api, const ooa_dts_info &dts) {
-    if (api.abi_minor >= 49 && dts.profile == OOA_DTS_EXSS_MIX &&
-        dts.written_size >= offsetof(ooa_dts_info, exss_mix_lookahead_samples) + sizeof(dts.exss_mix_lookahead_samples))
-        return dts.exss_mix_lookahead_samples;
-    return {};
 }
 
 std::optional<ooa::dts::UhdTrackType> raw_dts_uhd(const fs::path &path) {
@@ -283,23 +269,6 @@ const char *scale_name(uint32_t mode) {
     }
 }
 } // namespace
-
-int64_t hd_file_boundary(const ooa::dts::HdFilePresentation &file, uint64_t sample, unsigned rate) {
-    return ooa::time::rescale(static_cast<int64_t>(sample), rate, file.rate, ooa::time::Round::up);
-}
-
-Window hd_file_window(const ooa::dts::HdFilePresentation &file, unsigned rate) {
-    // Keep sample instants in [delay, delay + original length), including
-    // when the compatible Core runs at a fraction of the presentation rate.
-    return {hd_file_boundary(file, file.delay, rate), hd_file_boundary(file, file.delay + file.samples, rate)};
-}
-
-void check_hd_file_frame(const ooa::dts::HdFilePresentation &file, const ooa_frame_info &frame, unsigned aus) {
-    if (uint64_t{frame.sample_count} * file.rate !=
-        uint64_t{file.samples_per_unit} * frame.sample_rate * std::max(1u, aus))
-        throw std::runtime_error("DTS-HD duration disagrees with AUPR-HDR at byte " +
-                                 std::to_string(frame.source_byte_offset));
-}
 
 json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate,
                        const DtsHdInput *hd) {
@@ -656,28 +625,12 @@ void check_dts_sample(const ooa_api_v1 &api, const DtsTrack &track,
 ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options, const DtsTrack *track) {
     auto config = sized<ooa_dts_config>();
     if (options.hd) {
-        config.presentation = options.hd->presentation;
-        config.start_sample = options.xll_start.samples;
-        config.source_byte_offset = options.xll_start.bytes;
-        if (options.hd_file) config.source_byte_offset += options.hd_file->offset;
+        if (options.mix_drc_percent && api.abi_minor < 44)
+            throw std::runtime_error("--dts-mix-drc requires libooa ABI 1.44");
+        const bool resample = options.hd->kind == DtsHdKind::mix && dts_exss_mix_resample(api);
+        config = options.hd_reader(options.hd->presentation, resample);
         if (config.presentation == OOA_DTS_HD_OBJECTS_V1 && dts_hd_expanded_sources(api))
-            config.required_flags = OOA_DTS_HD_EXPANDED_SOURCES;
-        if (options.exss_presentation) {
-            if (options.hd->kind == DtsHdKind::express) {
-                config.required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION;
-                config.express_presentation = *options.exss_presentation;
-            } else {
-                config.required_flags = OOA_DTS_SELECT_EXSS_PRESENTATION;
-                config.exss_presentation = *options.exss_presentation;
-                if (options.hd->kind == DtsHdKind::mix && dts_exss_mix_resample(api))
-                    config.required_flags |= OOA_DTS_EXSS_MIX_RESAMPLE;
-                if (options.mix_drc_percent) {
-                    if (api.abi_minor < 44) throw std::runtime_error("--dts-mix-drc requires libooa ABI 1.44");
-                    config.required_flags |= OOA_DTS_EXSS_MIX_DRC_PERCENT;
-                    config.exss_mix_drc_percent = *options.mix_drc_percent;
-                }
-            }
-        }
+            config.required_flags |= OOA_DTS_HD_EXPANDED_SOURCES;
     } else if (options.ace) {
         config.presentation = OOA_DTS_NATIVE_ACE_V1;
         config.ace = *options.ace;

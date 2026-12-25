@@ -2,7 +2,6 @@
 #pragma once
 #include "metadata.hpp"
 #include "dts_hd_input.hpp"
-#include "../dts/hd_file.hpp"
 #include "../container/pcm_edits.hpp"
 #include "../dts/uhd_mp4.hpp"
 #include <array>
@@ -12,9 +11,6 @@ namespace cli {
 std::optional<ooa::dts::UhdTrackType> raw_dts_uhd(const std::filesystem::path &path);
 bool dts_hd_expanded_sources(const ooa_api_v1 &api);
 bool dts_exss_mix_resample(const ooa_api_v1 &api);
-unsigned dts_group_aus(const ooa_api_v1 &api, const ooa_dts_info &dts);
-std::optional<unsigned> dts_mix_lookahead(const ooa_api_v1 &api, const ooa_dts_info &dts);
-
 using DtsMovie = ooa::dts::Mp4File;
 using DtsTrack = ooa::dts::Mp4Track;
 DtsMovie dts_movie(const std::filesystem::path &path, ooa::dts::UhdTrackType type);
@@ -26,7 +22,7 @@ ooa::mp4::PcmTimeline dts_timeline(const DtsTrack &track, uint32_t movie_clock);
 struct DtsHdProfile {
     const char *option, *codec, *name;
     uint32_t abi_minor, query_flag, presentation;
-    DtsHdKind kind{DtsHdKind::objects};
+    DtsHdKind kind{dts_hd_kind(presentation)};
 };
 
 inline constexpr std::array dts_drc_names{"off", "low", "medium", "high"};
@@ -36,15 +32,10 @@ struct DtsPanner {
     uint32_t render_flag, abi_minor;
 };
 
-struct DtsOptions {
+struct DtsOptions : DtsHdPlayback {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
-    std::optional<ooa::dts::HdFile> hd_file;
     std::optional<ooa_dts_ace_options> ace; // Full-channel mix.
     uint32_t ace_spectral_profile{};
-    bool start_at_xll{};
-    DtsXllStart xll_start;
-    std::optional<unsigned> exss_presentation;
-    std::optional<unsigned> mix_drc_percent;
     std::optional<uint32_t> uhd_presentation; // Ordinal among selectable presentations.
     bool adapt_bed{};
     const DtsPanner *panner{}; // Null keeps EAR.
@@ -59,13 +50,6 @@ struct DtsOptions {
     uint32_t scale{}; // UHD presentation scale mapping, zero for strict decoding.
     std::string ranges_file;
     std::string branch_path; // .dtshd: segments between BRANCHPT entries instead of --ranges.
-    std::vector<ooa::dts::HdBranchPoint> branch_points;
-    uint64_t interval{24000};
-    size_t max_checkpoints{128};
-
-    const ooa::dts::HdFilePresentation &file_presentation() const {
-        return hd_file->presentations[exss_presentation.value_or(0)];
-    }
 
     // --ranges or --branch-path: export slices through the seek index.
     bool exports_slices() const { return !ranges_file.empty() || !branch_path.empty(); }
@@ -84,11 +68,6 @@ struct DtsOptions {
     }
 };
 
-// First output sample at or after a presentation-clock instant (the encoder
-// delay included) when decoding at rate.
-int64_t hd_file_boundary(const ooa::dts::HdFilePresentation &file, uint64_t sample, unsigned rate);
-Window hd_file_window(const ooa::dts::HdFilePresentation &file, unsigned rate);
-void check_hd_file_frame(const ooa::dts::HdFilePresentation &file, const ooa_frame_info &frame, unsigned aus);
 ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &options, const DtsTrack *track = nullptr);
 json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_t sample_rate,
                        const DtsHdInput *hd = nullptr);

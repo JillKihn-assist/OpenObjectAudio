@@ -47,33 +47,33 @@ constexpr DtsHdProfile hd_objects{"dts-hd-objects", "dts_hd_objects_v1", "DTS-HD
 constexpr DtsHdProfile native_objects{"dts-native-objects", "dts_native_hd_objects_v1", "Native DTS-HD Objects v1",
                                       17, OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_HD_OBJECTS_V1};
 constexpr DtsHdProfile native_auto{"dts-native-auto", "dts_native_auto_v1", "Native DTS automatic bed", 101,
-                                    OOA_DTS_NATIVE_AUTO, OOA_DTS_NATIVE_AUTO_V1, DtsHdKind::native_auto};
+                                    OOA_DTS_NATIVE_AUTO, OOA_DTS_NATIVE_AUTO_V1};
 constexpr DtsHdProfile native_core{"dts-native-core", "dts_native_core_v1", "Native DTS Core", 17,
-                                    OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_CORE_V1, DtsHdKind::core};
+                                    OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_CORE_V1};
 constexpr DtsHdProfile mono_a{"dts-native-mono-a", "dts_native_mono_a_v1", "DTS dual mono A", 41,
-                              OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_MONO_A_V1, DtsHdKind::dual_mono};
+                              OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_MONO_A_V1};
 constexpr DtsHdProfile mono_b{"dts-native-mono-b", "dts_native_mono_b_v1", "DTS dual mono B", 41,
-                              OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_MONO_B_V1, DtsHdKind::dual_mono};
+                              OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_MONO_B_V1};
 constexpr DtsHdProfile native_es{"dts-native-es", "dts_native_es_v1", "Native DTS-ES", 19,
-                                  OOA_DTS_NATIVE_XCH, OOA_DTS_NATIVE_ES_V1, DtsHdKind::es};
+                                  OOA_DTS_NATIVE_XCH, OOA_DTS_NATIVE_ES_V1};
 constexpr DtsHdProfile native_x96{"dts-native-96-24", "dts_native_96_24_v1", "Native DTS 96/24", 19,
-                                   OOA_DTS_NATIVE_X96, OOA_DTS_NATIVE_96_24_V1, DtsHdKind::x96};
+                                   OOA_DTS_NATIVE_X96, OOA_DTS_NATIVE_96_24_V1};
 constexpr DtsHdProfile native_hra{"dts-native-hra", "dts_native_hra_v1", "Native DTS-HD HRA", 20,
-                                 OOA_DTS_NATIVE_HRA, OOA_DTS_NATIVE_HRA_V1, DtsHdKind::hra};
+                                 OOA_DTS_NATIVE_HRA, OOA_DTS_NATIVE_HRA_V1};
 constexpr DtsHdProfile native_express{"dts-native-express", "dts_native_express_v1", "Native DTS Express", 21,
-                                     OOA_DTS_NATIVE_EXPRESS, OOA_DTS_NATIVE_EXPRESS_V1, DtsHdKind::express};
+                                     OOA_DTS_NATIVE_EXPRESS, OOA_DTS_NATIVE_EXPRESS_V1};
 constexpr DtsHdProfile express_stereo{"dts-native-express-stereo", "dts_native_express_stereo_v1",
                                      "DTS Express embedded stereo", 40, OOA_DTS_NATIVE_EXPRESS,
-                                     OOA_DTS_NATIVE_EXPRESS_STEREO_V1, DtsHdKind::express};
+                                     OOA_DTS_NATIVE_EXPRESS_STEREO_V1};
 constexpr DtsHdProfile native_xll{"dts-native-xll", "dts_native_xll_v1", "Native standalone DTS-HD XLL", 25,
-                                 OOA_DTS_NATIVE_XLL, OOA_DTS_NATIVE_XLL_V1, DtsHdKind::xll};
+                                 OOA_DTS_NATIVE_XLL, OOA_DTS_NATIVE_XLL_V1};
 constexpr DtsHdProfile native_ma{"dts-native-xll-core", "dts_native_xll_core_v1", "Native DTS-HD MA bed", 17,
-                                 OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_XLL_CORE_V1, DtsHdKind::ma};
+                                 OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_XLL_CORE_V1};
 constexpr DtsHdProfile native_heights{"dts-native-fixed-heights", "dts_native_fixed_heights_v1",
                                       "Native DTS:X fixed 7.1.4", 17, OOA_DTS_NATIVE_CORE,
-                                      OOA_DTS_NATIVE_FIXED_HEIGHTS_V1, DtsHdKind::fixed_heights};
+                                      OOA_DTS_NATIVE_FIXED_HEIGHTS_V1};
 constexpr DtsHdProfile native_mix{"dts-native-mix", "dts_native_exss_mix_v1", "Native DTS-HD ExSS mix", 43,
-                                  OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_EXSS_MIX_V1, DtsHdKind::mix};
+                                  OOA_DTS_NATIVE_CORE, OOA_DTS_NATIVE_EXSS_MIX_V1};
 constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects, native_core, mono_a, mono_b,
                                            native_es, native_x96, native_hra, native_express,
                                            express_stereo, native_xll, native_ma, native_heights, native_mix, native_auto};
@@ -1642,9 +1642,7 @@ bool is_iamf_mp4(const fs::path &path) {
 }
 // A .dtshd programme can choose its profile after argument parsing.
 void validate_dts_controls(const DtsOptions &dts) {
-    if (dts.start_at_xll && (!dts.hd || (dts.hd->kind != DtsHdKind::native_auto &&
-        dts.hd->kind != DtsHdKind::ma && dts.hd->kind != DtsHdKind::fixed_heights &&
-        dts.hd->kind != DtsHdKind::objects && dts.hd->kind != DtsHdKind::mix)))
+    if (dts.start_at_xll && (!dts.hd || !supports_xll_start(dts.hd->kind)))
         throw po::error("--dts-start-at-xll requires --dts-native-auto, --dts-native-xll-core, --dts-native-fixed-heights, "
                         "--dts-native-objects, --dts-hd-mode1, --dts-hd-objects or --dts-native-mix");
     if (dts.mix_drc_percent && (!dts.hd || dts.hd->kind != DtsHdKind::mix))
@@ -1817,13 +1815,7 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
 // Resolve the decoder and preroll independently for each AUPR-HDR. The
 // physical AU sequence is shared, but its presentation clocks may differ.
 DtsHdUnit prepare_hd_file(const fs::path &path, DtsOptions &dts, std::span<const uint8_t> first, bool catalogue) {
-    // File programme zero also exists on Core-only streams with no ExSS.
-    auto unit = dts_hd_unit(first, dts.hd_file->count > 1 ? dts.exss_presentation : std::nullopt);
-    if (dts.hd_file->count == 1) {
-        if (!unit.presentations) dts.exss_presentation.reset();
-        if (unit.requires_presentation()) dts.exss_presentation = 0;
-        if (dts.exss_presentation) unit = dts_hd_unit(first, 0);
-    }
+    auto unit = dts.select_hd_file(first);
     DtsXllStart start{};
     if (!dts.hd) {
         auto kind = unit.kind;
@@ -1844,25 +1836,7 @@ DtsHdUnit prepare_hd_file(const fs::path &path, DtsOptions &dts, std::span<const
         if (!dts.hd) throw std::runtime_error("unsupported DTS-HD file presentation");
     }
     validate_dts_controls(dts);
-    const auto kind = dts.hd->kind;
-    unit.resolve_core(path, {}, dts.exss_presentation, kind);
-    const auto window = hd_file_window(dts.file_presentation(), unit.output_rate(kind));
-    const bool pending = unit.kind == DtsHdKind::pending_xll &&
-                         (kind == DtsHdKind::objects || kind == DtsHdKind::fixed_heights ||
-                          kind == DtsHdKind::ma || kind == DtsHdKind::native_auto);
-    if (dts.start_at_xll || pending || unit.needs_xll_preroll(kind)) {
-        if (!start.units) start = first_xll_presentation(path, {}, dts.exss_presentation, kind);
-        start.audible = start.samples > window.begin;
-        // Preserve audible compatible audio unless an explicit start is
-        // required. A fully trimmed Core must not configure the scene renderer.
-        if (dts.start_at_xll || !start.audible || unit.needs_xll_preroll(kind, &start)) {
-            if (start.audible && !dts.start_at_xll && !catalogue)
-                throw std::runtime_error("DTS-HD presentation starts before the lossless bed; use --dts-start-at-xll");
-            dts.xll_start = start;
-        }
-    }
-    if (window.end <= std::max(window.begin, dts.xll_start.samples))
-        throw std::runtime_error("DTS-HD presentation has no samples after preroll");
+    dts.prepare_hd_file(path, unit, dts.hd->kind, catalogue, start);
     return unit;
 }
 

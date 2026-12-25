@@ -9,6 +9,7 @@
 #include <stdexcept>
 #ifdef OOA_CLI_DTS
 #include "dts_raw.hpp"
+#include <ooa/dts_seek.hpp>
 #include "../dts/core_span.hpp"
 #include "../dts/hd_objects.hpp"
 #include "../dts/height.hpp"
@@ -100,7 +101,7 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
                 .incompatible_core = pending && ooa::dts::xll_requires_preroll(unit)};
     }
     const bool hra = unit.has_core() && !has(xll) && (embedded || has(xxch) || has(x96) || has(xbr));
-    if (!hra) throw std::runtime_error("unsupported DTS-HD presentation");
+    if (!hra) throw ooa::dts::FileError({}, "unsupported DTS-HD presentation", ooa::dts::FileError::Kind::unsupported);
     const unsigned factor = has(x96) ? 2 : 1;
     return {.bytes = unit.consumed_bytes, .rate = factor * base.sample_rate,
             .frames = factor * base.samples, .channels = asset.channels, .kind = DtsHdKind::hra,
@@ -313,7 +314,7 @@ DtsCoreFormat first_core_format(const std::filesystem::path &path, std::optional
     // the PCM clock. Read the indexed packets before applying any edits.
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto size = file.tellg();
-    if (size < 0) throw std::runtime_error("cannot open DTS input");
+    if (size < 0) throw ooa::dts::FileError({}, "cannot open DTS input", ooa::dts::FileError::Kind::io);
     ooa::container::Reader probe(file, static_cast<uint64_t>(size));
     const auto *track = stream || probe.file ? &probe.select(stream, {ooa::container::Codec::dts}) : nullptr;
     std::vector<uint8_t> packet;
@@ -429,20 +430,25 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
                 // Advance every buffer, including assets that are already
                 // producing frames while another is still accumulating data.
                 if (!presentation || *presentation >= unit.hd.presentation_count)
-                    throw std::runtime_error("unsupported_dts_exss_presentation");
+                    throw ooa::dts::FileError({}, "unsupported_dts_exss_presentation",
+                                              ooa::dts::FileError::Kind::unsupported);
                 const auto mask = unit.hd.presentations[*presentation].asset_masks[0];
                 if (std::popcount(mask) < 2)
-                    throw std::runtime_error("--dts-native-mix requires a multi-asset programme");
+                    throw ooa::dts::FileError({}, "DTS-HD mixing requires a multi-asset programme",
+                                              ooa::dts::FileError::Kind::unsupported);
                 if (!mix_rate) mix_rate = probe ? probe->sample_rate() : dts_hd_unit(bytes, presentation).rate;
                 mixed_xll(unit, bytes, mask, acquire);
-                if (!frames) throw std::runtime_error("--dts-start-at-xll requires an active XLL asset");
+                if (!frames) throw ooa::dts::FileError({}, "XLL start requires an active XLL asset",
+                                                       ooa::dts::FileError::Kind::unsupported);
                 start.kind = DtsHdKind::mix;
             } else {
                 if (const auto error = selection.apply(unit, bytes); !error.empty())
-                    throw std::runtime_error(std::string(error));
+                    throw ooa::dts::FileError({}, error, ooa::dts::framing_kind(error));
                 const auto &component = unit.asset().components[0];
-                if (!unit.has_core() && component.kind != ooa::DtsHdComponentKind::core)
-                    throw std::runtime_error("expected a Core-backed XLL presentation");
+                if (!(unit.asset().component_mask & static_cast<unsigned>(ooa::DtsHdComponentKind::xll)) ||
+                    (!unit.has_core() && component.kind != ooa::DtsHdComponentKind::core))
+                    throw ooa::dts::FileError({}, "expected a Core-backed XLL presentation",
+                                              ooa::dts::FileError::Kind::unsupported);
                 acquire(unit);
                 if (!waiting) {
                     start.kind = xll_kind(unit.asset().xll);
@@ -462,6 +468,154 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
     throw std::runtime_error("DTS-HD containers require OOA_BUILD_STREAMS=ON");
 #endif
 }
+
+unsigned dts_group_aus(const ooa_api_v1 &api, const ooa_dts_info &dts) {
+    return api.abi_minor >= 46 &&
+           dts.written_size >= offsetof(ooa_dts_info, exss_core_aus) + sizeof(dts.exss_core_aus)
+               ? dts.exss_core_aus : 0;
+}
+
+std::optional<unsigned> dts_mix_lookahead(const ooa_api_v1 &api, const ooa_dts_info &dts) {
+    if (api.abi_minor >= 49 && dts.profile == OOA_DTS_EXSS_MIX &&
+        dts.written_size >= offsetof(ooa_dts_info, exss_mix_lookahead_samples) + sizeof(dts.exss_mix_lookahead_samples))
+        return dts.exss_mix_lookahead_samples;
+    return {};
+}
+
+static int64_t hd_file_boundary(const ooa::dts::HdFilePresentation &file, uint64_t sample, unsigned rate) {
+    return ooa::time::rescale(static_cast<int64_t>(sample), rate, file.rate, ooa::time::Round::up);
+}
+
+Window hd_file_window(const ooa::dts::HdFilePresentation &file, unsigned rate) {
+    // Keep sample instants in [delay, delay + original length), including
+    // when the compatible Core runs at a fraction of the presentation rate.
+    return {hd_file_boundary(file, file.delay, rate), hd_file_boundary(file, file.delay + file.samples, rate)};
+}
+
+void check_hd_file_frame(const ooa::dts::HdFilePresentation &file, const ooa_frame_info &frame, unsigned aus) {
+    if (uint64_t{frame.sample_count} * file.rate !=
+        uint64_t{file.samples_per_unit} * frame.sample_rate * std::max(1u, aus))
+        throw ooa::dts::FileError(frame.source_byte_offset, "DTS-HD duration disagrees with AUPR-HDR");
+}
+
+uint64_t DtsBranchTimeline::locate(unsigned entry) const {
+    if (entry >= points.size()) throw std::out_of_range("no BRANCHPT entry " + std::to_string(entry));
+    const auto at = hd_file_boundary(timing, uint64_t{points[entry].frame} * timing.samples_per_unit, rate);
+    return std::clamp(at, cut.begin, cut.end) - cut.begin;
+}
+
+DtsBranchTimeline DtsHdPlayback::timeline() const {
+    const auto &timing = file_presentation();
+    auto cut = hd_file_window(timing, file_rate);
+    cut.begin = std::max(cut.begin, xll_start.samples);
+    return {timing, branch_points, file_rate, cut, xll_start.samples};
+}
+
+DtsHdUnit DtsHdPlayback::select_hd_file(std::span<const uint8_t> first) {
+    // File programme zero also exists on Core-only streams with no ExSS.
+    auto unit = dts_hd_unit(first, hd_file->count > 1 ? exss_presentation : std::nullopt);
+    if (hd_file->count == 1) {
+        if (!unit.presentations) exss_presentation.reset();
+        if (unit.requires_presentation()) exss_presentation = 0;
+        if (exss_presentation) unit = dts_hd_unit(first, 0);
+    }
+    return unit;
+}
+
+void DtsHdPlayback::prepare_hd_file(const std::filesystem::path &path, DtsHdUnit &unit, DtsHdKind kind,
+                                    bool catalogue, DtsXllStart start) {
+    unit.resolve_core(path, {}, exss_presentation, kind);
+    file_rate = kind == DtsHdKind::objects ? 48000 : unit.output_rate(kind);
+    const auto window = hd_file_window(file_presentation(), file_rate);
+    const bool pending = unit.kind == DtsHdKind::pending_xll &&
+                         (kind == DtsHdKind::objects || kind == DtsHdKind::fixed_heights ||
+                          kind == DtsHdKind::ma || kind == DtsHdKind::native_auto);
+    if (start_at_xll || pending || unit.needs_xll_preroll(kind)) {
+        if (!start.units) start = first_xll_presentation(path, {}, exss_presentation, kind);
+        start.audible = start.samples > window.begin;
+        // Preserve audible compatible audio unless an explicit start is
+        // required. A fully trimmed Core must not configure the scene renderer.
+        if (start_at_xll || !start.audible || unit.needs_xll_preroll(kind, &start)) {
+            if (start.audible && !start_at_xll && !catalogue)
+                throw ooa::dts::FileError(hd_file->offset, "DTS-HD presentation requires an explicit XLL start",
+                                          ooa::dts::FileError::Kind::unsupported);
+            xll_start = start;
+        }
+    }
+    if (window.end <= std::max(window.begin, xll_start.samples))
+        throw ooa::dts::FileError(hd_file->offset, "DTS-HD presentation has no samples after preroll",
+                                  ooa::dts::FileError::Kind::unsupported);
+}
+
+ooa_dts_config DtsHdPlayback::hd_reader(uint32_t profile, bool resample_mix) const {
+    ooa_dts_config config{};
+    config.struct_size = sizeof(config);
+    config.input_mode = OOA_ACCESS_UNIT;
+    config.presentation = profile;
+    config.start_sample = xll_start.samples;
+    config.source_byte_offset = xll_start.bytes;
+    if (hd_file) config.source_byte_offset += hd_file->offset;
+    if (exss_presentation) {
+        const auto kind = dts_hd_kind(profile);
+        if (kind == DtsHdKind::express) {
+            config.required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION;
+            config.express_presentation = *exss_presentation;
+        } else {
+            config.required_flags = OOA_DTS_SELECT_EXSS_PRESENTATION;
+            config.exss_presentation = *exss_presentation;
+            if (kind == DtsHdKind::mix && resample_mix)
+                config.required_flags |= OOA_DTS_EXSS_MIX_RESAMPLE;
+            if (mix_drc_percent) {
+                config.required_flags |= OOA_DTS_EXSS_MIX_DRC_PERCENT;
+                config.exss_mix_drc_percent = *mix_drc_percent;
+            }
+        }
+    }
+    return config;
+}
+
+#ifdef OOA_CLI_DTS
+ooa::DtsHdSeekIndex DtsHdPlayback::index_raw_hd(const ooa_api_v1 &api, std::ifstream &source,
+                                                 const std::filesystem::path &path, const ooa_dts_config &reader,
+                                                 ooa_render_config config, std::optional<unsigned> *mix_lookahead) const {
+    const auto kind = dts_hd_kind(reader.presentation);
+    const auto delivered = [&](const ooa_frame_info &frame, const ooa_dts_info &dts) {
+        if (mix_lookahead && !*mix_lookahead) *mix_lookahead = dts_mix_lookahead(api, dts);
+        if (hd_file) check_hd_file_frame(file_presentation(), frame, dts_group_aus(api, dts));
+    };
+    const auto discard = [](const auto&...) {};
+    DtsRawInput raw(source, hd_file);
+    auto packet = raw.next();
+    if (packet.unit.empty()) throw std::runtime_error("DTS-HD input produced no frames");
+    if (hd_file) config.sample_rate = file_rate;
+    else if (kind == DtsHdKind::objects) config.sample_rate = 48000;
+    else {
+        const auto unit = dts_hd_unit(packet.unit, exss_presentation);
+        config.sample_rate = unit.needs_core_clock(kind) ? first_core_format(path, {}, exss_presentation).rate
+                                                        : unit.output_rate(kind);
+    }
+    ooa::DtsHdSeekIndex index(api, config, reader, interval, max_checkpoints);
+    auto leading = xll_start.units;
+    do {
+        if (leading) {
+            index.preroll(packet.byte_offset, packet.unit);
+            --leading;
+        } else if (hd_file || (kind == DtsHdKind::mix && mix_lookahead && !*mix_lookahead))
+            index.append(packet.byte_offset, packet.unit, discard, delivered);
+        else index.append(packet.byte_offset, packet.unit);
+        packet = raw.next();
+    } while (!packet.unit.empty());
+    index.finish(discard, delivered);
+    if (!index.decoded_frames()) throw std::runtime_error("DTS-HD input produced no frames");
+    return index;
+}
+
+void read_dts_at(std::ifstream &source, uint64_t offset, std::span<uint8_t> bytes) {
+    source.seekg(static_cast<std::streamoff>(offset));
+    if (!source.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+        throw ooa::dts::FileError(offset, "short DTS seek read", ooa::dts::FileError::Kind::io);
+}
+#endif
 
 DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned> stream,
                        std::optional<unsigned> presentation, std::optional<DtsHdKind> selected)

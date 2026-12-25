@@ -25,8 +25,8 @@ def config_for(kind, input_mode: str, epoch: int):
     return config
 
 
-def copy_pcm(block) -> array:
-    pcm = array("f")
+def copy_pcm(block, *, into: array | None = None) -> array:
+    pcm = array("f") if into is None else into
     if block.frames:
         pcm.frombytes(C.string_at(block.pcm, block.frames * block.channels * C.sizeof(C.c_float)))
     return pcm

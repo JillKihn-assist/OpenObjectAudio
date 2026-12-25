@@ -14,13 +14,13 @@ from functools import cached_property
 import os
 from pathlib import Path
 import sys
-from typing import TYPE_CHECKING, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping
 
 if TYPE_CHECKING:
     from .ac4 import Ac4Playback, Ac4Reader
     from .adm import AdmTransport
     from .dts import DtsUhdSync, UhdAdjustment
-    from .io import FileInfo, PcmCursor, RenderedFile, _FileIO
+    from .io import FileInfo, FilePcm, PcmCursor, RenderedFile, _FileIO
     from .mpegh import MpeghReader
 
 __all__ = ["Library", "Decoder", "StreamConfig", "Frame", "Speaker", "Error", "CapabilityError",
@@ -506,6 +506,36 @@ class Library:
         """Export a range of the output timeline to a new float32 WAVE file.
         Programme selection and the optional TrueHD index_path follow open()."""
         return self._file_io.render_file(src, dst, layout, stream, programme, start_sample, frame_count, index_path)
+
+    def ac4_mix(self, path: str | os.PathLike, *, stream: int | None = None,
+                presentation_index: int | None = None, presentation_id: int | None = None,
+                mode: str = "combined", associated_gain_db: float = 0.0,
+                switches: Iterable[tuple[int, str]] = (), preroll: int = 0, movie_time: bool = False,
+                on_block: Callable[[FilePcm], bool | None] | None = None) -> FilePcm | None:
+        """Mix AC-4 main and associated audio through libooa_io 1.2.
+        Modes are combined, main and associated. Switches apply in transmission AU order.
+        Return all PCM, or deliver owned blocks to on_block and return None.
+        Returning False from on_block raises ooa.Error with status_name 'cancelled'."""
+        return self._file_io.ac4_mix(path, stream, presentation_index, presentation_id, mode,
+                                     associated_gain_db, switches, preroll, movie_time, on_block)
+
+    def dts_mix(self, path: str | os.PathLike, *, stream: int | None = None, presentation: int = 0,
+                external_path: str | os.PathLike | None = None, external_presentation: int = 0,
+                drc_percent: int = 100, preroll: int = 0,
+                on_block: Callable[[FilePcm], bool | None] | None = None) -> FilePcm | None:
+        """Mix a DTS ExSS programme and an optional external programme through libooa_io 1.2.
+        Preroll counts main access units. PCM delivery and cancellation follow ac4_mix()."""
+        return self._file_io.dts_mix(path, stream, presentation, external_path, external_presentation,
+                                     drc_percent, preroll, on_block)
+
+    def dts_branch(self, path: str | os.PathLike, *, branches: Iterable[tuple[int | str, int | str]],
+                   layout: str, presentation: int = 0, profile: str = "native_auto_v1",
+                   adapt_bed: bool = False, start_at_xll: bool = False,
+                   on_block: Callable[[FilePcm], bool | None] | None = None) -> FilePcm | None:
+        """Render a .dtshd path of half-open BRANCHPT intervals through libooa_io 1.2.
+        Use entry indices, 'start' or 'end'. PCM delivery and cancellation follow ac4_mix()."""
+        return self._file_io.dts_branch(path, branches, layout, presentation, profile,
+                                        adapt_bed, start_at_xll, on_block)
 
     def _entry(self, name: str):
         entry = self._calls.get(name)

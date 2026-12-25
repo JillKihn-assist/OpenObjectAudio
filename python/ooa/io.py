@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Local file probing, PCM cursors and float32 WAVE export through libooa_io."""
+"""Local file probing, PCM cursors, mixing and rendering through libooa_io."""
 from __future__ import annotations
 
 from array import array
@@ -13,8 +13,9 @@ import sys
 from threading import Lock
 from typing import Callable
 
-from . import (END, I32, OK, OUT_HEADER, P, STATUS_NAMES, U32, U64, ClosedError, Error, Speaker,
+from . import (END, F64, I32, OK, OUT_HEADER, P, STATUS_NAMES, U32, U64, ClosedError, Error, Speaker,
                SpeakerStruct, sized, speaker, unsigned)
+from ._pcm import copy_pcm
 from .render import AudioBuffer, LAYOUTS
 
 
@@ -63,6 +64,23 @@ class PcmBlock:
     @property
     def sample_count(self) -> int:
         return len(self.planes[0])
+
+
+@dataclass(frozen=True)
+class FilePcm:
+    """One block or a whole render. pcm owns interleaved floats in speaker role order."""
+    start_sample: int
+    sample_rate: int
+    roles: tuple[int, ...]
+    pcm: array = field(repr=False)
+
+    @property
+    def channels(self) -> int:
+        return len(self.roles)
+
+    @property
+    def frames(self) -> int:
+        return len(self.pcm) // self.channels
 
 
 @dataclass(frozen=True)
@@ -125,7 +143,38 @@ class _Stats(C.Structure):
                              ("preroll_frames", U64), ("checkpoints", U64)]
 
 
+class _Pcm(C.Structure):
+    _fields_ = [("struct_size", U32), ("sample_rate", U32), ("channels", U32), ("frames", U32),
+                ("start_sample", U64), ("roles", C.POINTER(U32)), ("pcm", C.POINTER(C.c_float))]
+
+
+class _MixSwitch(C.Structure):
+    _fields_ = [("au", U64), ("mode", U32), ("reserved", U32)]
+
+
+class _Ac4MixConfig(C.Structure):
+    _fields_ = [("struct_size", U32), ("stream", U32), ("selector", U32), ("presentation", U32),
+                ("mode", U32), ("movie_time", U32), ("associated_gain_db", F64), ("preroll", U64),
+                ("switches", C.POINTER(_MixSwitch)), ("switch_count", U32)]
+
+
+class _DtsMixConfig(C.Structure):
+    _fields_ = [("struct_size", U32), ("stream", U32), ("presentation", U32), ("external_presentation", U32),
+                ("drc_percent", U32), ("preroll", U64), ("external_path", C.c_char_p)]
+
+
+class _Branch(C.Structure):
+    _fields_ = [("from_entry", U32), ("to_entry", U32)]
+
+
+class _DtsBranchConfig(C.Structure):
+    _fields_ = [("struct_size", U32), ("presentation", U32), ("profile", U32), ("layout", U32),
+                ("adapt_bed", U32), ("start_at_xll", U32), ("branches", C.POINTER(_Branch)), ("branch_count", U32)]
+
+
 _Cancel = C.CFUNCTYPE(U32, P)
+_OnPcm = C.CFUNCTYPE(I32, P, C.POINTER(_Pcm))
+_CANCELLED = -1000
 
 
 class _Api(C.Structure):
@@ -136,7 +185,10 @@ class _Api(C.Structure):
                 ("seek", C.CFUNCTYPE(I32, P, U64, P, P, P)),
                 ("close", C.CFUNCTYPE(None, P)),
                 ("render_file", C.CFUNCTYPE(I32, P, C.c_char_p, C.c_char_p, P, U64, U64, P, P)),
-                ("stats", C.CFUNCTYPE(I32, P, C.POINTER(_Stats)))]
+                ("stats", C.CFUNCTYPE(I32, P, C.POINTER(_Stats))),
+                ("ac4_mix", C.CFUNCTYPE(I32, C.c_char_p, C.POINTER(_Ac4MixConfig), _OnPcm, P, P)),
+                ("dts_mix", C.CFUNCTYPE(I32, C.c_char_p, C.POINTER(_DtsMixConfig), _OnPcm, P, P)),
+                ("dts_branch", C.CFUNCTYPE(I32, P, C.c_char_p, C.POINTER(_DtsBranchConfig), _OnPcm, P, P))]
 
 
 def _text(value: bytes | None) -> str | None:
@@ -171,6 +223,42 @@ def _optional(name: str, value: int | None, bits: int) -> int:
     return value
 
 
+def _layout(layout: str) -> int:
+    if not isinstance(layout, str):
+        raise TypeError("layout must be a string")
+    if layout not in LAYOUTS:
+        raise ValueError(f"unknown layout {layout!r}")
+    return LAYOUTS[layout][0]
+
+
+def _flag(name: str, value: bool) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a boolean")
+    return value
+
+
+def _mix_mode(mode: str) -> int:
+    modes = ("combined", "main", "associated")
+    if not isinstance(mode, str):
+        raise TypeError("mix mode must be a string")
+    if mode not in modes:
+        raise ValueError(f"mix mode must be one of {', '.join(modes)}")
+    return modes.index(mode)
+
+
+def _branch_entry(entry: int | str) -> int:
+    start, end = 0xffffffff, 0xfffffffe
+    if isinstance(entry, str):
+        if entry == "start":
+            return start
+        if entry == "end":
+            return end
+        raise ValueError("expected a BRANCHPT index, 'start' or 'end'")
+    if unsigned("branch entry", entry, 32) >= end:
+        raise ValueError("reserved BRANCHPT index")
+    return entry
+
+
 class _FileIO:
     """Each cursor retains both shared libraries through this binding."""
 
@@ -193,30 +281,26 @@ class _FileIO:
         status = entry(1, 0, C.sizeof(api), C.byref(api))
         if status != OK:
             raise Error("ooa_io_get_api", status)
-        required = _Api._fields_[3:] if api.abi_minor >= 1 else _Api._fields_[3:-1]
-        last = getattr(_Api, required[-1][0])
+        last = (_Api.render_file, _Api.stats, _Api.dts_branch)[min(api.abi_minor, 2)]
         if (api.abi_major != 1 or api.written_size < last.offset + last.size or
-                not all(getattr(api, name) for name, _ in required)):
+                not all(getattr(api, name) for name, _ in _Api._fields_[3:]
+                        if getattr(_Api, name).offset <= last.offset)):
             raise Error("ooa_io_get_api", -10)
         self.abi = (api.abi_major, api.abi_minor)
 
-    def _require_1_1(self, feature: str) -> None:
-        if self.abi < (1, 1):
+    def _require_minor(self, feature: str, minor: int) -> None:
+        if self.abi < (1, minor):
             raise Error(feature, -10, {"stage": "ooa_io_get_api",
-                                       "message": f"{feature} requires libooa_io ABI 1.1"})
+                                       "message": f"{feature} requires libooa_io ABI 1.{minor}"})
 
     def _config(self, layout, stream, programme, index_path):
-        if not isinstance(layout, str):
-            raise TypeError("layout must be a string")
-        if layout not in LAYOUTS:
-            raise ValueError(f"unknown layout {layout!r}")
         config = sized(_Config)
-        config.layout = LAYOUTS[layout][0]
+        config.layout = _layout(layout)
         config.stream = _optional("stream", stream, 32)
         if programme is not None:
             config.programme = unsigned("programme", programme, 32)
         if index_path is not None:
-            self._require_1_1("index_path")
+            self._require_minor("index_path", 1)
             config.index_path = _path(index_path)
         elif self.abi == (1, 0):
             config.struct_size = _Config.index_path.offset
@@ -265,6 +349,110 @@ class _FileIO:
         _check("render_file", status, error)
         return RenderedFile(Path(output.decode()), info.sample_rate, info.speaker_order(), info.frame_count)
 
+    def _render_pcm(self, name, on_block, *args) -> FilePcm | None:
+        if on_block is not None and not callable(on_block):
+            raise TypeError("on_block must be callable")
+        result = callback_error = None
+
+        def receive(_user, record):
+            nonlocal result, callback_error
+            try:
+                block = record.contents
+                if result is not None:
+                    copy_pcm(block, into=result.pcm)
+                    return OK
+                pcm = FilePcm(block.start_sample, block.sample_rate,
+                              tuple(block.roles[:block.channels]), copy_pcm(block))
+                if on_block is None:
+                    result = pcm
+                elif on_block(pcm) is False:
+                    return _CANCELLED
+                return OK
+            except BaseException as exc:
+                callback_error = exc
+                return _CANCELLED
+
+        error = sized(_Error)
+        status = getattr(self.api, name)(*args, _OnPcm(receive), None, C.byref(error))
+        if callback_error is not None:
+            raise callback_error
+        _check(name, status, error)
+        return result
+
+    def ac4_mix(self, path, stream, presentation_index, presentation_id, mode, associated_gain_db,
+                switches, preroll, movie_time, on_block):
+        self._require_minor("ac4_mix", 2)
+        config = sized(_Ac4MixConfig)
+        config.stream = _optional("stream", stream, 32)
+        if presentation_index is not None and presentation_id is not None:
+            raise ValueError("presentation_index and presentation_id are mutually exclusive")
+        if presentation_index is not None:
+            config.selector, config.presentation = 1, unsigned("presentation_index", presentation_index, 32)
+        elif presentation_id is not None:
+            config.selector, config.presentation = 2, unsigned("presentation_id", presentation_id, 32)
+        config.mode = _mix_mode(mode)
+        config.movie_time = _flag("movie_time", movie_time)
+        config.preroll = unsigned("preroll", preroll, 64)
+        if movie_time and (stream is None or preroll):
+            raise ValueError("movie_time requires an MP4 stream and zero preroll")
+        if isinstance(associated_gain_db, bool) or not isinstance(associated_gain_db, (int, float)):
+            raise TypeError("associated_gain_db must be a number")
+        if not associated_gain_db <= 0:
+            raise ValueError("associated_gain_db must be in -inf..0")
+        config.associated_gain_db = associated_gain_db
+        changes = []
+        for au, switch_mode in switches:
+            au = unsigned("switch AU", au, 64)
+            if changes and au <= changes[-1].au:
+                raise ValueError("switch AUs must be strictly increasing")
+            changes.append(_MixSwitch(au, _mix_mode(switch_mode)))
+        if changes:
+            config.switch_count = unsigned("switch_count", len(changes), 32)
+            config.switches = (_MixSwitch * len(changes))(*changes)
+        return self._render_pcm("ac4_mix", on_block, _path(path), C.byref(config))
+
+    def dts_mix(self, path, stream, presentation, external_path, external_presentation, drc_percent,
+                preroll, on_block):
+        self._require_minor("dts_mix", 2)
+        config = sized(_DtsMixConfig)
+        config.stream = _optional("stream", stream, 32)
+        config.presentation = unsigned("presentation", presentation, 3)
+        config.external_presentation = unsigned("external_presentation", external_presentation, 3)
+        if external_path is not None:
+            config.external_path = _path(external_path)
+        elif external_presentation:
+            raise ValueError("external_presentation requires external_path")
+        config.drc_percent = unsigned("drc_percent", drc_percent, 32)
+        if drc_percent > 100:
+            raise ValueError("drc_percent must be in 0..100")
+        config.preroll = unsigned("preroll", preroll, 64)
+        return self._render_pcm("dts_mix", on_block, _path(path), C.byref(config))
+
+    def dts_branch(self, path, branches, layout, presentation, profile, adapt_bed, start_at_xll, on_block):
+        from .dts import NATIVE_PRESENTATIONS
+        self._require_minor("dts_branch", 2)
+        config = sized(_DtsBranchConfig)
+        config.presentation = unsigned("presentation", presentation, 3)
+        if not isinstance(profile, str):
+            raise TypeError("profile must be a string")
+        if profile not in NATIVE_PRESENTATIONS or profile == "native_ace_v1":
+            raise ValueError("profile must be a native Core, HD, XLL or Express presentation")
+        config.profile = NATIVE_PRESENTATIONS[profile]
+        config.layout = _layout(layout)
+        config.adapt_bed = _flag("adapt_bed", adapt_bed)
+        config.start_at_xll = _flag("start_at_xll", start_at_xll)
+        if adapt_bed and layout == "binaural":
+            raise ValueError("adapt_bed requires a speaker layout")
+        if start_at_xll and profile not in ("native_xll_core_v1", "native_hd_objects_v1", "native_fixed_heights_v1",
+                                            "native_exss_mix_v1", "native_auto_v1"):
+            raise ValueError("start_at_xll requires a presentation with a Core and XLL")
+        entries = [_Branch(_branch_entry(first), _branch_entry(last)) for first, last in branches]
+        if not entries:
+            raise ValueError("branches must contain at least one interval")
+        config.branch_count = unsigned("branch_count", len(entries), 32)
+        config.branches = (_Branch * len(entries))(*entries)
+        return self._render_pcm("dts_branch", on_block, self.core.ooa_get_api, _path(path), C.byref(config))
+
 
 class PcmCursor:
     """One fixed file selection. Use serially on a worker and close after use."""
@@ -308,7 +496,7 @@ class PcmCursor:
         """Read a snapshot of the open TrueHD cursor's counters (libooa_io ABI 1.1)."""
         with self._exclusive():
             handle = self._live()
-            self._io._require_1_1("stats")
+            self._io._require_minor("stats", 1)
             stats = sized(_Stats)
             status = self._io.api.stats(handle, C.byref(stats))
             if status != OK:

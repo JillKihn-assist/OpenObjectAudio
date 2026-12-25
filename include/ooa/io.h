@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define OOA_IO_ABI_MAJOR 1u
-#define OOA_IO_ABI_MINOR 1u
+#define OOA_IO_ABI_MINOR 2u
 #define OOA_IO_AUTO_STREAM UINT32_MAX
 #define OOA_IO_ALL_FRAMES UINT64_MAX
 #define OOA_IO_CANCELLED (-1000)
@@ -91,6 +91,60 @@ typedef struct {
     uint64_t scan_bytes, read_bytes, preroll_frames, checkpoints;
 } ooa_io_stats;
 
+/* ABI 1.2. Synchronous file rendering on a host worker. The callback
+   borrows all pointers until return. samples contains frames * channels
+   interleaved floats. roles lists OOA_FRONT_LEFT etc. in output order.
+   start_sample counts output frames from zero, after trimming and edits.
+   Return OOA_OK to continue, OOA_IO_CANCELLED to stop, or a negative
+   status to propagate a sink failure. Earlier blocks remain delivered. */
+typedef struct {
+    uint32_t struct_size, sample_rate, channels, frames;
+    uint64_t start_sample;
+    const uint32_t* roles;
+    const float* samples;
+} ooa_io_pcm;
+typedef ooa_status (OOA_CALL *ooa_io_pcm_fn)(void* user, const ooa_io_pcm* block);
+
+enum { OOA_IO_MIX_COMBINED, OOA_IO_MIX_MAIN, OOA_IO_MIX_ASSOCIATED };
+enum { OOA_IO_SELECT_AUTO, OOA_IO_SELECT_INDEX, OOA_IO_SELECT_ID };
+typedef struct {
+    uint64_t au;
+    uint32_t mode;
+    uint32_t reserved;
+} ooa_io_mix_switch;
+
+typedef struct {
+    uint32_t struct_size, stream; /* OOA_IO_AUTO_STREAM for raw, MP4 track index otherwise */
+    uint32_t selector, presentation; /* OOA_IO_SELECT_* */
+    uint32_t mode, movie_time; /* OOA_IO_MIX_*, movie edits require MP4 and no preroll */
+    double associated_gain_db; /* -infinity .. 0 */
+    uint64_t preroll; /* access units */
+    const ooa_io_mix_switch* switches; /* strictly increasing AU positions */
+    uint32_t switch_count;
+} ooa_io_ac4_mix_config;
+
+typedef struct {
+    uint32_t struct_size, stream; /* OOA_IO_AUTO_STREAM for raw or .dtshd */
+    uint32_t presentation, external_presentation;
+    uint32_t drc_percent; /* 0..100 */
+    uint64_t preroll; /* main access units */
+    const char* external_path; /* optional raw DTS or .dtshd */
+} ooa_io_dts_mix_config;
+
+#define OOA_IO_BRANCH_START UINT32_MAX
+#define OOA_IO_BRANCH_END (UINT32_MAX - 1u)
+typedef struct {
+    uint32_t from_entry, to_entry; /* BRANCHPT indices or START/END, half-open */
+} ooa_io_branch;
+
+typedef struct {
+    uint32_t struct_size, presentation; /* zero-based ExSS programme */
+    uint32_t profile, layout; /* DTS native presentation, output OOA_* layout */
+    uint32_t adapt_bed, start_at_xll;
+    const ooa_io_branch* branches;
+    uint32_t branch_count;
+} ooa_io_dts_branch_config;
+
 typedef struct {
     uint32_t abi_major, abi_minor, written_size;
     /* Local files. probe enumerates audio streams, then optionally the first
@@ -113,6 +167,14 @@ typedef struct {
                                        uint64_t start_sample, uint64_t frame_count, ooa_io_info*, ooa_io_error*);
     /* ABI 1.1. Reports TrueHD costs, OOA_UNSUPPORTED for other codecs. */
     ooa_status (OOA_CALL *stats)(const ooa_pcm_cursor*, ooa_io_stats*);
+    /* ABI 1.2. Configuration arrays and paths are borrowed through return.
+       A build without the relevant backend returns OOA_UNSUPPORTED. */
+    ooa_status (OOA_CALL *ac4_mix)(const char* path, const ooa_io_ac4_mix_config*,
+                                   ooa_io_pcm_fn, void* user, ooa_io_error*);
+    ooa_status (OOA_CALL *dts_mix)(const char* path, const ooa_io_dts_mix_config*,
+                                   ooa_io_pcm_fn, void* user, ooa_io_error*);
+    ooa_status (OOA_CALL *dts_branch)(ooa_io_core, const char* path, const ooa_io_dts_branch_config*,
+                                      ooa_io_pcm_fn, void* user, ooa_io_error*);
 } ooa_io_api_v1;
 
 OOA_IO_PUBLIC ooa_status OOA_CALL ooa_io_get_api(uint32_t major, uint32_t minimum_minor,

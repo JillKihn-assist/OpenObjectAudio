@@ -3,15 +3,46 @@
 
 #include "mp4_edits.hpp"
 #include "timed_audio.hpp"
+#include "../dts/hd_file.hpp"
 
 #include <ooa/ooa.h>
 #include <deque>
 #include <vector>
 
+namespace ooa { class DtsHdSeekIndex; }
+
 namespace cli {
 
 enum class DtsHdKind { objects, hra, express, xll, core, dual_mono, es, x96, ma, fixed_heights, mix, pending_xll,
                        pending_core, directory, native_auto };
+
+constexpr DtsHdKind dts_hd_kind(uint32_t profile) {
+    using enum DtsHdKind;
+    switch (profile) {
+    case OOA_DTS_HD_MODE1_V1:
+    case OOA_DTS_HD_OBJECTS_V1:
+    case OOA_DTS_NATIVE_HD_OBJECTS_V1: return objects;
+    case OOA_DTS_NATIVE_AUTO_V1: return native_auto;
+    case OOA_DTS_NATIVE_CORE_V1: return core;
+    case OOA_DTS_NATIVE_MONO_A_V1:
+    case OOA_DTS_NATIVE_MONO_B_V1: return dual_mono;
+    case OOA_DTS_NATIVE_ES_V1: return es;
+    case OOA_DTS_NATIVE_96_24_V1: return x96;
+    case OOA_DTS_NATIVE_HRA_V1: return hra;
+    case OOA_DTS_NATIVE_EXPRESS_V1:
+    case OOA_DTS_NATIVE_EXPRESS_STEREO_V1: return express;
+    case OOA_DTS_NATIVE_XLL_V1: return xll;
+    case OOA_DTS_NATIVE_XLL_CORE_V1: return ma;
+    case OOA_DTS_NATIVE_FIXED_HEIGHTS_V1: return fixed_heights;
+    case OOA_DTS_NATIVE_EXSS_MIX_V1: return mix;
+    default: throw std::invalid_argument("expected a DTS-HD profile");
+    }
+}
+
+constexpr bool supports_xll_start(DtsHdKind kind) {
+    using enum DtsHdKind;
+    return kind == native_auto || kind == ma || kind == fixed_heights || kind == objects || kind == mix;
+}
 
 struct DtsXllStart;
 
@@ -72,6 +103,53 @@ struct DtsXllStart {
 };
 DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream,
                                    std::optional<unsigned> presentation, DtsHdKind kind);
+
+unsigned dts_group_aus(const ooa_api_v1 &api, const ooa_dts_info &dts);
+std::optional<unsigned> dts_mix_lookahead(const ooa_api_v1 &api, const ooa_dts_info &dts);
+
+Window hd_file_window(const ooa::dts::HdFilePresentation &file, unsigned rate);
+void check_hd_file_frame(const ooa::dts::HdFilePresentation &file, const ooa_frame_info &frame, unsigned aus);
+
+// BRANCHPT entries name positions on the original clock. Project each
+// endpoint before removing the encoder delay and any XLL preroll.
+struct DtsBranchTimeline {
+    const ooa::dts::HdFilePresentation &timing;
+    std::span<const ooa::dts::HdBranchPoint> points;
+    unsigned rate;
+    Window cut;
+    int64_t preroll;
+
+    Window indexed_window() const { return {cut.begin - preroll, cut.end - preroll}; }
+    uint64_t length() const { return cut.end - cut.begin; }
+    uint64_t locate(unsigned entry) const;
+};
+
+struct DtsHdPlayback {
+    std::optional<ooa::dts::HdFile> hd_file;
+    unsigned file_rate{};
+    bool start_at_xll{};
+    DtsXllStart xll_start;
+    std::optional<unsigned> exss_presentation;
+    std::optional<unsigned> mix_drc_percent;
+    std::vector<ooa::dts::HdBranchPoint> branch_points;
+    uint64_t interval{24000};
+    size_t max_checkpoints{128};
+
+    const ooa::dts::HdFilePresentation &file_presentation() const {
+        return hd_file->presentations[exss_presentation.value_or(0)];
+    }
+
+    DtsHdUnit select_hd_file(std::span<const uint8_t> first);
+    void prepare_hd_file(const std::filesystem::path &path, DtsHdUnit &unit, DtsHdKind kind,
+                         bool catalogue = false, DtsXllStart start = {});
+    DtsBranchTimeline timeline() const;
+    ooa_dts_config hd_reader(uint32_t profile, bool resample_mix) const;
+    ooa::DtsHdSeekIndex index_raw_hd(const ooa_api_v1 &api, std::ifstream &source,
+                                    const std::filesystem::path &path, const ooa_dts_config &reader,
+                                    ooa_render_config config, std::optional<unsigned> *mix_lookahead = nullptr) const;
+};
+
+void read_dts_at(std::ifstream &source, uint64_t offset, std::span<uint8_t> bytes);
 
 // The demuxer counts complete AUs before distributing Matroska padding.
 // The scene reader consumes one AU at a time, keeping the packet location

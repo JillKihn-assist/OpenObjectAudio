@@ -8,11 +8,8 @@
 #include <stdexcept>
 
 namespace ooa::ac4 {
-namespace {
-enum class Label : unsigned char { L, R, C, Ls, Rs, LFE, Lb, Rb, Lw, Rw, Tfl, Tfr };
 
-// Output order of AsfDecoder for Part 2 table 56 ch_mode 0–10.
-std::vector<Label> labels(unsigned mode) {
+std::vector<AssociatedMix::Label> AssociatedMix::labels(unsigned mode) {
     using enum Label;
     switch (mode) {
     case 0: return {C};
@@ -30,6 +27,7 @@ std::vector<Label> labels(unsigned mode) {
     }
 }
 
+namespace {
 double linear(double db) { return std::pow(10.0, db / 20.0); }
 
 struct Roles {
