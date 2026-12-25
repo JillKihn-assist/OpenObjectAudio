@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   full:
-    name: ${{ matrix.config == 'read' && 'read-only ' || matrix.config == 'adm-read' && 'ADM read-only ' || '' }}${{ matrix.variant }} (${{ matrix.generator }})
+    name: ${{ matrix.config == 'read' && 'read-only ' || matrix.config == 'adm-read' && 'ADM read-only ' || matrix.config == 'extended' && 'Extended codecs ' || '' }}${{ matrix.variant }} (${{ matrix.generator }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -32,6 +32,8 @@ jobs:
           - {config: full, variant: release, generator: Unix Makefiles, slug: make}
           - {config: full, variant: sanitize, generator: Unix Makefiles, slug: make}
           - {config: full, variant: release, generator: Ninja Multi-Config, slug: ninja-multi}
+          # CI only. Keep optional sources and generated tables out of the SDK packages and saved caches.
+          - {config: extended, variant: release, generator: Unix Makefiles, slug: extended}
           # Reader builds cover native E-AC-3/JOC and ADM, then ADM alone.
           # Both reuse dependency prefixes from the release Makefiles job.
           - {config: read, variant: release, generator: Unix Makefiles, slug: read}
@@ -63,6 +65,7 @@ jobs:
       # Materials without a release archive are `git archive` tars of a pinned
       # commit, limited to the recorded paths and written with LF line endings.
       - name: Fetch pinned materials
+        if: matrix.config != 'extended'
         run: bash packaging/fetch_materials.sh "$RUNNER_TEMP/materials" --config ${{ matrix.config }}
 
       # A new runner image needs a new primary key for rebuilt prefixes.
@@ -80,7 +83,7 @@ jobs:
           key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
           restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-
 
-      # The read-only jobs reuse the release Makefiles job's prefixes and save none.
+      # The reader and extended jobs reuse the release Makefiles job's prefixes and save none.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.config != 'full'
         with:
@@ -88,7 +91,12 @@ jobs:
           key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
           restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-
 
+      - name: Full with AC-4 ASF and A-JOC, DTS ACE, MPEG-H FDP and HOA tables
+        if: matrix.config == 'extended'
+        run: bash packaging/check_extended.sh "$RUNNER_TEMP" ~/ooa-cache
+
       - name: Build, test, install and consume the SDK
+        if: matrix.config != 'extended'
         run: |
           python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
@@ -113,7 +121,7 @@ jobs:
       # version and modules, with none of this run's directories on PATH or in
       # the package. The archives stay on the runner; nothing is uploaded.
       - name: Package the SDK and consume the package
-        if: matrix.variant == 'release'
+        if: matrix.variant == 'release' && matrix.config != 'extended'
         run: |
           set -euo pipefail
           for output in packages packages-again; do
@@ -135,7 +143,7 @@ jobs:
       # the commit that shipped it), run unchanged on this SDK's library. The
       # sanitizer library cannot load into programs built without ASan.
       - name: ABI 1.4 binaries on this SDK
-        if: matrix.variant == 'release'
+        if: matrix.variant == 'release' && matrix.config != 'extended'
         run: |
           set -euo pipefail
           features=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import build_sdk
@@ -295,6 +303,7 @@ jobs:
           "$host" --seek-exact 3 --switch-exact 3 "$corpus/dee_joc_916.ec3"
 
       - name: Rerun reuses every dependency
+        if: matrix.config != 'extended'
         run: |
           python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \

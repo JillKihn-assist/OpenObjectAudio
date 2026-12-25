@@ -56,6 +56,20 @@ fetch_material() (
   mv "$staging/$sha" "$target"
 )
 
+# A CMake-only table is outside the SDK manifest. Return its verified local path.
+if [ "${1:-}" = --source-pin ]; then
+  source_pin=$("$python" -B -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    pin = json.load(f)
+print(pin["source_sha256"], pin["source_url"])
+' "$2")
+  read -r sha url <<< "$source_pin"
+  fetch_material "$sha" url "$url" >&2
+  printf '%s\n' "$materials/$sha"
+  exit
+fi
+
 "$python" -B tools/build_sdk.py materials "$@" | "$python" -B -c '
 import json, sys
 for row in json.load(sys.stdin):
