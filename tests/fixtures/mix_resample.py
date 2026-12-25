@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline reference for ExSS mixing within each sample-rate family.
+"""Offline references for ExSS mixing within each sample-rate family and between 44.1 and 48 kHz.
 
 Interpolation inserts zeros and divides each output by its phase gain.
 Decimation filters at the higher rate and keeps every Rth sample for
@@ -71,3 +71,32 @@ def resample(frames, input_rate, output_rate):
             stuffed[::ratio] = ch
             result.append([v / gains[n % ratio] for n, v in enumerate(_filter(stuffed, taps))])
     return list(zip(*result))
+
+
+def cross_clock(frames, input_rate, output_rate, positions):
+    """Evaluate 44.1 <-> 48 kHz conversion of interleaved frames at absolute output positions.
+
+    Each output reads the inputs within 72 periods of 44.1 kHz of its instant,
+    weighted by a Kaiser-windowed sinc with a 21,025 Hz cutoff in seconds, and is
+    divided by the sum of those weights. Instants are compared on the 7,056 kHz
+    clock, so the window edges match the decoder exactly.
+    """
+    common = 7056000
+    in_tick, out_tick, edge = common // input_rate, common // output_rate, 72 * 160
+    beta, scale = 10.5, _i0(10.5)
+    result = []
+    for n in positions:
+        centre = n * out_tick
+        acc = [0.0] * len(frames[0])
+        total = 0.0
+        for m in range(-((edge - centre) // in_tick), (centre + edge) // in_tick + 1):
+            ticks = centre - m * in_tick
+            if abs(ticks) > edge:
+                continue
+            x = 2 * 21025 * ticks / common
+            weight = (sin(pi * x) / (pi * x) if ticks else 1.0) * _i0(beta * sqrt(1 - (ticks / edge) ** 2)) / scale
+            total += weight
+            if 0 <= m < len(frames):
+                acc = [a + weight * v for a, v in zip(acc, frames[m])]
+        result.append(tuple(a / total for a in acc))
+    return result

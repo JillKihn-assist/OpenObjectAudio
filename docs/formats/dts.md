@@ -229,9 +229,35 @@ ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 
 [验证记录](../VALIDATION.md#exss-异频混音)列出滤波器频响、逐声道 PCM、预卷、快照和容器回读结果。滤波器参数属于 OOA 的混音规则。
 
+### 附加独立节目
+
+同一条流的各资产共用 [ExSS 帧时长](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=286)。例如 48 kHz 参考时钟的 512 个周期对应 44.1 kHz 下的 470.4 个样本。OOA 将跨时钟族转换放在两个独立节目的 PCM 输出端。
+
+```sh
+ooa streams decode dts-mix main.dts mix.f32le --presentation 0 --external second.dtshd --external-presentation 1
+```
+
+`--external FILE` 指定第二条裸流或 `.dtshd` 文件，`--external-presentation N` 选择其中的节目，默认 0。`--coded-stream` 只对主输入生效。以下规则由 OOA 定义。
+
+- 两路分别按 `dts-mix` 解码，第二路同样需要两份以上的活动资产。`--mix-drc` 对两路都生效。
+- 两路按编码顺序解码，从各自交付的第一个样本对齐。起点独立于 ExSS 时间码和容器剪辑，包含 `.dtshd` 的 `AUPR-HDR` 延迟区间。
+- 第二路的每个扬声器以单位增益加到主混音中身份相同的声道。主混音缺少其中任一扬声器时返回 `unsupported_dts_external_mix_speakers`。
+- 采样率、布局和总长取自主节目。第二路较短时，其后只有主混音。较长时，超出部分不输出，计入 `trailing_frames`。
+- 采样率相同时直接相加，44.1 与 48 kHz 之间先转换再相加，其他组合返回 `unsupported_dts_external_mix_clock`。
+- `--preroll N` 跳过主节目的前 N 个 AU，按主资产的解码帧数定位第二路，支持在 Core 分片组内结束预卷。第二路从头解码以保留历史，转换器只接收所需窗口内的样本。
+
+[转换器](../../src/dts/clock_resampler.cpp)以 7,056 kHz 公共时钟的整数刻度表示每个样本的时刻，44.1 kHz 每个周期 160 刻度，48 kHz 每个周期 147 刻度，不累计浮点相位。滤波器沿用 44.1 kHz 族的窄带参数：两侧各覆盖 72 个 44.1 kHz 周期，Kaiser β 为 10.5，通带上限 20 kHz，阻带从 22.05 kHz 起，截止频率 21.025 kHz。升采样有 160 个相位，降采样有 147 个，每个相位归一为单位直流增益。滤波器对称并与样本时刻对齐，群延迟为零。N 个输入样本转换为 ⌈N × 输出采样率 ÷ 输入采样率⌉ 个输出样本，结尾按静音排空。升采样的前瞻为 72 个输入或 79 个输出样本，降采样为 79 个输入或 72 个输出样本。
+
+摘要的 `external` 字段按两种采样率计数。
+
+- 第二路的 `sample_rate` 和 `frames` 取自所选节目的主资产。节目内部异频混音时，`exss_mix_lookahead_samples` 按此采样率计数。
+- `mixed_frames`、`trailing_frames` 和跨族转换的 `lookahead_samples` 按最终输出采样率计数。前瞻表示滤波器需要的未来样本，输出时间戳保持对齐。
+
+C 接口、Python 和 `ooa render` 尚未接入。[转换器测试](../../tests/dts_clock_resampler_tests.cpp)和[节目测试](../../tests/dts_exss_external_mix.py)的结果见[验证记录](../VALIDATION.md#exss-附加独立节目)。
+
 ### 混音范围
 
-需启用原生 Core，并具备各参与资产所需的解码器。各资产的每 AU 时长须相同，采样率相同或符合[异频资产](#异频资产)的规则，活动 ID 集、编码方式和声道身份在一次连续读取期间保持稳定。带 XLL 的输入取主声道床。支持[跨子流节目](#跨子流节目)和资产内的 [XLL 替换组](#xll-替换声道集)。外部混音待支持。输出为具名声道，HD 对象呈现另用专门入口。
+需启用原生 Core，并具备各参与资产所需的解码器。各资产的每 AU 时长须相同，采样率相同或符合[异频资产](#异频资产)的规则，活动 ID 集、编码方式和声道身份在一次连续读取期间保持稳定。带 XLL 的输入取主声道床。支持[跨子流节目](#跨子流节目)和资产内的 [XLL 替换组](#xll-替换声道集)。`bExternalMixFlag` 所述的导出资产外部混音待支持，独立的第二条流见[附加独立节目](#附加独立节目)。输出为具名声道，HD 对象呈现另用专门入口。
 
 [离线测试](../../tests/dts_exss_mix.py)用独立解码的波形计算逐样本期望值，覆盖 Core、HRA、带 Core 的 MA、独立 XLL 和 Express，包含三路混合、资产换序、矩阵继承、兼容 Core 传输、MKV、普通与分片 MP4 的裁剪和跳转。商业发行流和厂商混音器互通仍待核验。
 

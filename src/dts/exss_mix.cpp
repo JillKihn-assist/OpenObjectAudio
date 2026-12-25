@@ -280,6 +280,7 @@ struct ExssMixDecoder::State {
     std::optional<Channels> outputs;
     bool failed{};
     Group held;
+    std::uint64_t preroll_frames{};
     unsigned delivered{}, fallbacks{};
     CoreGroup group;
 
@@ -548,7 +549,8 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
             auto& interval = next.intervals.emplace_back();
             status = state.prepare(part, packet, prime, resample_, report_.requested_percent, interval);
             if (!status) return false;
-            if (!prime) {
+            if (prime) state.preroll_frames += interval.output.frames;
+            else {
                 ++next.aus;
                 next.bytes += static_cast<unsigned>(packet.size());
                 next.samples += interval.output.frames;
@@ -596,6 +598,8 @@ unsigned ExssMixDecoder::held_aus() const noexcept { return state_ ? state_->hel
 unsigned ExssMixDecoder::held_bytes() const noexcept { return state_ ? state_->held.bytes : 0; }
 
 unsigned ExssMixDecoder::held_samples() const noexcept { return state_ ? state_->held.samples : 0; }
+
+std::uint64_t ExssMixDecoder::preroll_frames() const noexcept { return state_ ? state_->preroll_frames : 0; }
 
 bool ExssMixDecoder::resampling() const noexcept { return lookahead_samples() != 0; }
 

@@ -35,6 +35,8 @@ public:
     unsigned held_aus() const noexcept;
     unsigned held_bytes() const noexcept;
     unsigned held_samples() const noexcept;
+    // Skipped intervals on the decoded primary clock, including split groups.
+    std::uint64_t preroll_frames() const noexcept;
     bool resampling() const noexcept;
     unsigned lookahead_samples() const noexcept; // FIR support on the primary clock.
     const ExssSelection& selection() const noexcept { return selection_; }
