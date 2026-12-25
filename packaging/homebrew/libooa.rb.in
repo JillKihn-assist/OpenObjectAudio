@@ -47,7 +47,7 @@ $resources
       config = work/"full.cmake"
       system "python3", "-B", "tools/build_sdk.py", "prepare", "--config", "full",
              "--materials", materials, "--cache", work/"cache", "--output", config, "--jobs", ENV.make_jobs.to_s
-      system "cmake", "-S", ".", "-B", "build", "-C", config, *std_cmake_args
+      system "cmake", "-S", ".", "-B", "build", "-C", config, "-DBUILD_TESTING=OFF", *std_cmake_args
       system "cmake", "--build", "build"
       system "cmake", "--install", "build"
       system "cmake", "--install", "build", "--component", "transport"
@@ -68,7 +68,8 @@ $resources
     system "cmake", "-S", data/"examples", "-B", ".", "-DCMAKE_PREFIX_PATH=#{prefix}"
     system "cmake", "--build", ".", "--target", "ooa_c_capabilities", "ooa_c_render", "ooa_c_decode"
     caps = JSON.parse(shell_output("./ooa_c_capabilities"))
-    assert_equal version.to_s, caps.fetch("library_version")
+    assert_equal (data/"VERSION").read.strip, caps.fetch("library_version")
+    assert_equal "OpenObjectAudio #{caps.fetch("library_version")}", shell_output("#{bin}/ooa --version").strip
     cli = JSON.parse(shell_output("#{bin}/ooa capabilities"))
     assert_equal caps.fetch("features"), cli.fetch("features")
     assert caps.fetch("dts_native_auto")

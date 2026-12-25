@@ -109,6 +109,7 @@ def check_native_dts(library, tool, work):
 def check_install(prefix, work):
     sys.path.insert(0, str(HERE.parent / "tools"))
     from build_sdk import CONFIG_FEATURES
+    from sdk_package import header_abi
 
     bin_dir = prefix / "bin"
     data = prefix / "share/OpenObjectAudio"
@@ -137,16 +138,20 @@ def check_install(prefix, work):
     library = ooa.Library.from_prefix(prefix)
     if not library.path.samefile(loaded):
         raise SystemExit(f"Python and CMake loaded different libraries: {library.path}, {loaded}")
-    if (library.version != manifest["version"] or library.version != caps["library_version"]
+    version = (HERE.parent / "VERSION").read_text().strip()
+    io_abi = header_abi(prefix / "include/ooa/io.h", "OOA_IO")
+    if (library.version != version or library.version != manifest["version"] or library.version != caps["library_version"]
             or list(library.abi) != caps["library_abi"] or caps["library_abi"] != caps["header_abi"]
             or library.capabilities() != caps["features"]
             or {k for k, v in caps["features"].items() if v} != set(CONFIG_FEATURES["full"])
-            or library.io_abi != (1, 1)):
+            or library.io_abi != (io_abi["major"], io_abi["minor"])):
         raise SystemExit(f"Unexpected Full capability report: {caps}")
 
     tool = bin_dir / "ooa"
     reported = json.loads(subprocess.check_output([tool, "capabilities", "--library-path"]))
-    if reported["features"] != caps["features"] or not Path(reported["library_path"]).samefile(loaded):
+    if (subprocess.check_output([tool, "--version"], text=True).strip() != f"OpenObjectAudio {version}"
+            or reported["library_version"] != version or reported["features"] != caps["features"]
+            or not Path(reported["library_path"]).samefile(loaded)):
         raise SystemExit("The ooa command and installed C host loaded different capabilities or runtimes")
     native = library.capability_report()
     for key in ("dts_native_auto", "dts_native_auto_clone", "dts_native_vq", "dts_native_hra", "dts_native_express"):

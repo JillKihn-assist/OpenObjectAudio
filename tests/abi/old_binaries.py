@@ -120,7 +120,7 @@ def main() -> int:
     linked_against = package_libdir(old_sdk)
     package = linked_against / "cmake" / "OpenObjectAudio"
     run(["cmake", "-S", CLIENTS, "-B", clients, "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_PREFIX_PATH={old_sdk}",
-         f"-DOpenObjectAudio_DIR:PATH={package}", f"-DOOA_EXPECTED_FEATURES={features}"])
+         "-DOOA_TEST_SDK_VERSION=0.2.0", f"-DOpenObjectAudio_DIR:PATH={package}", f"-DOOA_EXPECTED_FEATURES={features}"])
     resolved = cmake_cache(clients).get("OpenObjectAudio_DIR")
     if not resolved or Path(resolved).resolve() != package.resolve():
         sys.exit(f"OpenObjectAudio_DIR resolved to {resolved!r}, expected {package}")

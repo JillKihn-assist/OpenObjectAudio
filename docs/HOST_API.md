@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.2.0，开发函数表 ABI 1.103。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.3.0，开发函数表 ABI 1.103。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 [文件接口](FILE_IO.md)支持 E-AC-3/JOC 与 TrueHD 裸流和 MKV，TrueHD 另支持普通及分片 MP4。独立组件 `libooa_io` 的 ABI 1.1 提供音轨选择、PCM 读取、精确定位、TrueHD 索引复用和 WAV 导出。
 
@@ -27,7 +27,7 @@ ctest --test-dir /tmp/ooa-build --output-on-failure
 cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 ```
 
-安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。各版本的构建、安装迁移与平台结果见[验证记录](VALIDATION.md)。
+安装提供共享库、C 头文件、CMake 包及启用时的 `ooa` 命令。安装目录相对于前缀时，可整体迁移安装目录。宿主以 `find_package(OpenObjectAudio 0.3.0 EXACT CONFIG REQUIRED)` 查找，再链接 `OOA::ooa`。发布打包还需收集对应构建的依赖许可、notice 与源码材料。各版本的构建、安装迁移与平台结果见[验证记录](VALIDATION.md)。
 
 安装后可通过[独立 SDK 消费测试](../tests/installed/README.md)验证导出的 CMake 包、C11 接口、ctypes 加载及已启用的解码/渲染行为。测试工程直接链接指定安装前缀，也适用于无后端的最小构建。[`tools/build_sdk.py`](SDK_BUILD.md) 把依赖构建、库构建、测试、安装和迁移后的消费测试串成一条可重跑的流程。安装目录另含 [Python 基础解码封装](PYTHON.md)，CMake 包以 `OpenObjectAudio_PYTHON_DIR` 给出其位置。
 

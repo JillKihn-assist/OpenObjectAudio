@@ -14,34 +14,37 @@ def output(*args, cwd=None):
     return subprocess.check_output(args, cwd=cwd)
 
 
-def assemble(root, suite, key, packages):
+def index_packages(root, suite, packages):
+    recipes = Path(__file__).resolve().parents[1] / "packaging"
+    version_expected = output("dpkg-parsechangelog", "-SVersion", cwd=recipes).decode().strip()
+    expected = set(output("dh_listpackages", cwd=recipes).decode().split())
     pool = root / "pool/main/o/openobjectaudio"
     pool.mkdir(parents=True)
-    arches, versions = set(), set()
+    arches = set()
     for path in packages:
         name, version, arch = (output("dpkg-deb", "-f", path, field).decode().strip()
                                for field in ("Package", "Version", "Architecture"))
         if name.endswith("-dbgsym"):
             continue
-        if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name) or not re.fullmatch(r"[a-z0-9-]+", arch):
-            raise ValueError(f"Invalid Debian package identity in {path}")
+        if name not in expected or version != version_expected or not re.fullmatch(r"[a-z0-9-]+", arch):
+            raise ValueError(f"Expected a binary from openobjectaudio {version_expected}, got {name} {version} {arch} in {path}")
         if arch != "all":
             arches.add(arch)
-        versions.add(version)
         dest = pool / f"{name}_{version.replace(':', '%3a')}_{arch}.deb"
         if dest.parent != pool or dest.exists():
             raise ValueError(f"Invalid or duplicate package name in {path}")
         shutil.copyfile(path, dest)
-    if not arches or len(versions) != 1:
-        raise ValueError("Supply a single release with at least one architecture-specific binary")
+    if not arches:
+        raise ValueError("Supply at least one architecture-specific binary")
 
     dist = root / "dists" / suite
     for arch in sorted(arches):
         index = dist / "main" / f"binary-{arch}"
         index.mkdir(parents=True)
         catalog = output("dpkg-scanpackages", "--arch", arch, "pool", "/dev/null", cwd=root)
-        if not catalog:
-            raise ValueError(f"Empty package list for {arch}")
+        listed = set(re.findall(r"^Package: (.+)$", catalog.decode(), re.MULTILINE))
+        if expected != listed:
+            raise ValueError(f"Incomplete package list for {arch}: missing {sorted(expected - listed)}")
         (index / "Packages").write_bytes(catalog)
         (index / "Packages.gz").write_bytes(gzip.compress(catalog, mtime=0))
 
@@ -50,6 +53,12 @@ def assemble(root, suite, key, packages):
     options = [f"-oAPT::FTPArchive::Release::{k}={v}" for k, v in fields.items()]
     release = dist / "Release"
     release.write_bytes(output("apt-ftparchive", *options, "release", ".", cwd=dist))
+    return release
+
+
+def assemble(root, suite, key, packages):
+    release = index_packages(root, suite, packages)
+    dist = release.parent
     for mode, name in (("--clearsign", "InRelease"), ("--detach-sign", "Release.gpg")):
         subprocess.run(["gpg", "--batch", "--armor", "--local-user", key,
                         "--output", dist / name, mode, release], check=True)

@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
-import re
 from string import Template
 import subprocess
 import sys
@@ -12,21 +11,31 @@ import tarfile
 from urllib.parse import urlsplit
 
 
-def project_version(archive):
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from source_archive import ROOT, release
+
+
+def check_archive(archive):
+    # The trusted material resolver and all of its pins must match the version being packaged.
+    inputs = ["VERSION", "CMakeLists.txt", "packaging/debian/changelog", "tools/build_sdk.py"]
+    inputs.extend(p.relative_to(ROOT).as_posix() for p in (ROOT / "third_party").rglob("*pinned.json"))
     with tarfile.open(archive, "r:gz") as source:
-        for member in source:
-            path = PurePosixPath(member.name)
-            if member.isfile() and path.name == "CMakeLists.txt" and len(path.parts) <= 2:
-                cmake = source.extractfile(member).read().decode()
-                match = re.search(r"^project\(OpenObjectAudio\s+VERSION\s+(\d+\.\d+\.\d+)\b", cmake, re.MULTILINE)
-                if match:
-                    return match[1]
-    raise SystemExit("Expected an OpenObjectAudio source archive containing the top-level CMakeLists.txt")
+        roots = [PurePosixPath(m.name).parent for m in source if m.isfile()
+                 and PurePosixPath(m.name).name == "VERSION" and len(PurePosixPath(m.name).parts) <= 2]
+        if len(roots) != 1:
+            raise SystemExit("Expected one OpenObjectAudio source root with VERSION")
+        for name in inputs:
+            try:
+                member = source.getmember((roots[0] / name).as_posix())
+            except KeyError:
+                raise SystemExit(f"Missing release input: {name}") from None
+            if not member.isfile() or source.extractfile(member).read() != (ROOT / name).read_bytes():
+                raise SystemExit(f"Release input differs from this checkout: {name}")
 
 
 def full_materials(directories):
     # Read the trusted checkout's pins without executing the input archive.
-    sdk = Path(__file__).resolve().parents[2] / "tools/build_sdk.py"
+    sdk = ROOT / "tools/build_sdk.py"
     command = [sys.executable, "-B", sdk, "materials", "--config", "full"]
     for directory in directories:
         command.extend(["--check", directory])
@@ -70,12 +79,14 @@ def main():
         if args.materials:
             parser.error("--materials is for local formulae only, omit --url")
     url = args.url or args.archive.resolve().as_uri()
+    version, preview = release()
+    check_archive(args.archive)
     pins = full_materials(args.materials)
     # A verified local response replaces its build-time measurement source.
     downloads = [pin["measurement_source"] if "generator" in pin and not pin.get("present") else pin
                  for pin in pins]
     template = Template(Path(__file__).with_name("libooa.rb.in").read_text())
-    print(template.substitute(url=ruby_string(url), version=project_version(args.archive),
+    print(template.substitute(url=ruby_string(url), version=version + (f"-pre{preview}" if preview else ""),
                               sha256=hashlib.sha256(args.archive.read_bytes()).hexdigest(),
                               resources="\n\n".join(map(resource, downloads))), end="")
 

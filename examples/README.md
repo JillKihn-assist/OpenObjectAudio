@@ -4,7 +4,7 @@
 
 ## 构建
 
-先按 [宿主接口](../docs/HOST_API.md) 构建并安装 OOA 0.2.0，再从源码仓库根目录执行：
+先按 [宿主接口](../docs/HOST_API.md) 构建并安装 OOA 0.3.0，再从源码仓库根目录执行：
 
 ```sh
 cmake -S examples -B /tmp/ooa-examples \

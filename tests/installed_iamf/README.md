@@ -5,7 +5,7 @@
 套件在配置 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 时构建，两个前缀分别来自 [OAR](../../third_party/oar/README.md) 与 [libiamf](../../third_party/iamf/README.md) 的固定配方。`OpenObjectAudioIamf_NOTICES_DIR` 指向依赖来源、补丁、收据与许可。
 
 ```cmake
-find_package(OpenObjectAudioIamf 0.2.0 EXACT CONFIG REQUIRED)
+find_package(OpenObjectAudioIamf 0.3.0 EXACT CONFIG REQUIRED)
 target_link_libraries(my_iamf_client PRIVATE OpenObjectAudioIamf::iamf)
 ```
 

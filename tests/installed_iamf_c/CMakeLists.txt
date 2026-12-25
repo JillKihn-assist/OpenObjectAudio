@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(OpenObjectAudioIamfCInstalledTests LANGUAGES C)
+include("../sdk_version.cmake")
 
-find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)
+find_package(OpenObjectAudio ${OOA_TEST_SDK_VERSION} EXACT CONFIG REQUIRED)
 
 set(OOA_IAMF_FIXTURE "" CACHE FILEPATH "Authored IAMF test stream")
 set(OOA_IAMF_SEEK_FIXTURE "" CACHE FILEPATH "Authored IAMF seek stream")

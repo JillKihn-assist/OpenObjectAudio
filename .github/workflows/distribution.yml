@@ -3,7 +3,7 @@ name: Distribution smoke tests
 'on':
   pull_request:
     paths: ['packaging/**', 'tools/apt_repo.py', '.github/workflows/distribution.yml', 'cmake/**',
-            'CMakeLists.txt', 'python/ooa/**', 'tools/build_*.py', 'tools/extract_*.py',
+            'CMakeLists.txt', 'VERSION', 'include/ooa/**', 'examples/**', 'python/ooa/**', 'tools/build_*.py', 'tools/extract_*.py',
             'tools/measure_dts_vq.py', 'third_party/**']
   push:
     branches: [main]
@@ -25,18 +25,40 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv git patch curl poppler-utils
+          source_dir="$RUNNER_TEMP/source"
+          archive="$(python3 -B packaging/source_archive.py --output "$source_dir")"
+          (cd "$source_dir" && sha256sum -c *.sha256)
+          tar -xf "$archive" -C "$source_dir"
+          cd "${archive%.tar.gz}"
           export OOA_MATERIALS="$RUNNER_TEMP/materials"
           export OOA_CACHE="$RUNNER_TEMP/ooa-cache"
           bash packaging/fetch_materials.sh "$OOA_MATERIALS"
           cp -R packaging/debian debian
-          dpkg-buildpackage -b -us -uc -j3
+          dpkg-buildpackage -b -us -uc -j2
+      - name: Verify that an incomplete package set is rejected before signing
+        run: |
+          python3 -B - "$RUNNER_TEMP/source" <<'PYTHON'
+          from pathlib import Path
+          import sys
+          import tempfile
+          from tools.apt_repo import index_packages
+
+          packages = [p for p in Path(sys.argv[1]).glob("*.deb") if not p.name.startswith("python3-ooa_")]
+          with tempfile.TemporaryDirectory() as tmp:
+              try:
+                  index_packages(Path(tmp), "noble", packages)
+              except ValueError:
+                  pass
+              else:
+                  raise SystemExit("Indexed libooa-dev without its Python dependency")
+          PYTHON
       - name: Sign a local APT suite with an ephemeral test key
         run: |
           export GNUPGHOME="$(mktemp -d)"
           trap 'gpgconf --kill all; rm -rf "$GNUPGHOME"' EXIT
           gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'OOA CI <ci@example.invalid>' ed25519 sign 1d
           key="$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')"
-          python3 -B tools/apt_repo.py --suite noble --key "$key" --output /tmp/ooa-apt ../*.deb
+          python3 -B tools/apt_repo.py --suite noble --key "$key" --output /tmp/ooa-apt "$RUNNER_TEMP"/source/*.deb
       - name: Install through APT and run the C and Python consumers
         run: |
           echo 'deb [signed-by=/tmp/ooa-apt/ooa-archive-keyring.gpg] file:/tmp/ooa-apt noble main' >/tmp/ooa.list
@@ -44,10 +66,16 @@ jobs:
           sudo apt-get "${opts[@]}" update
           sudo apt-get "${opts[@]}" install --no-install-recommends -y python3-ooa
           /usr/bin/python3 -B - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          from sdk_package import header_abi
           import ooa
+          expected = header_abi(Path("include/ooa/io.h"), "OOA_IO")
           library = ooa.Library.from_prefix("/usr")
           with library.open("tests/c_api_room.ec3", layout="5.1") as cursor:
-              if library.io_abi != (1, 1) or not any(map(any, cursor.read(1536).planes)):
+              if (library.io_abi != (expected["major"], expected["minor"])
+                      or not any(map(any, cursor.read(1536).planes))):
                   raise SystemExit("No decoded audio with the runtime packages alone")
           PY
           sudo apt-get "${opts[@]}" install --no-install-recommends -y ooa libooa-dev
@@ -69,8 +97,10 @@ jobs:
         run: |
           tap="$(brew --repository)/Library/Taps/ooa/homebrew-local"
           mkdir -p "$tap/Formula"
-          git archive --format=tar.gz --prefix=OpenObjectAudio/ -o "$RUNNER_TEMP/source.tar.gz" HEAD
-          python3 -B packaging/homebrew/formula.py "$RUNNER_TEMP/source.tar.gz" > "$tap/Formula/libooa.rb"
+          archive="$(python3 -B packaging/source_archive.py --output "$RUNNER_TEMP/source")"
+          second="$(python3 -B packaging/source_archive.py --output "$RUNNER_TEMP/second")"
+          cmp "$archive" "$second"
+          python3 -B packaging/homebrew/formula.py "$archive" > "$tap/Formula/libooa.rb"
           if brew command trust >/dev/null 2>&1; then
             brew trust --formula ooa/local/libooa
           fi

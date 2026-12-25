@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(OpenObjectAudioAbi14Clients LANGUAGES C CXX)
+include("../../../sdk_version.cmake")
 
 # The C hosts shipped with ABI 1.4, compiled with the ABI 1.4 header and run on
 # whichever libooa OOA::ooa resolves to (the current SDK, or at run time the
 # library put in its place, see ../../old_binaries.py). The fixture writers are
 # frozen with them, so each host reads the inputs it was written for.
-find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)
+find_package(OpenObjectAudio ${OOA_TEST_SDK_VERSION} EXACT CONFIG REQUIRED)
 
 # The capabilities of the libooa that will run the hosts: names as reported by
 # ooa_capability_query (tools/build_sdk.py CONFIG_FEATURES), or "none".

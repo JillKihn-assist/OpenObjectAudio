@@ -15,7 +15,7 @@
 三个前缀使用仓库的固定配方构建，分别见 [ADM/Expat](../../third_party/adm/README.md)、[BW64](../../third_party/bw64/README.md) 和 [libear](../../third_party/libear/README.md)。使用相对安装目录时可整体迁移安装前缀。安装包的 `OpenObjectAudioAdm_NOTICES_DIR` 指向依赖来源、补丁与许可。
 
 ```cmake
-find_package(OpenObjectAudioAdm 0.2.0 EXACT CONFIG REQUIRED)
+find_package(OpenObjectAudioAdm 0.3.0 EXACT CONFIG REQUIRED)
 target_link_libraries(my_adm_client PRIVATE OpenObjectAudioAdm::adm)
 ```
 

@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(OpenObjectAudioInstalledTests LANGUAGES C CXX)
+include("../sdk_version.cmake")
 
 if(OOA_EXPECT_IO)
-    find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED COMPONENTS io)
+    find_package(OpenObjectAudio ${OOA_TEST_SDK_VERSION} EXACT CONFIG REQUIRED COMPONENTS io)
 else()
-    find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED OPTIONAL_COMPONENTS io)
+    find_package(OpenObjectAudio ${OOA_TEST_SDK_VERSION} EXACT CONFIG REQUIRED OPTIONAL_COMPONENTS io)
     if(DEFINED OOA_EXPECT_IO AND TARGET OOA::ooa_io)
         message(FATAL_ERROR "Unexpected installed file component OOA::ooa_io")
     endif()

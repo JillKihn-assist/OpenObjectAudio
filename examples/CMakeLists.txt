@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(OpenObjectAudioExamples LANGUAGES C)
 
-find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)
+file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../VERSION" ooa_version)
+find_package(OpenObjectAudio ${ooa_version} EXACT CONFIG REQUIRED)
 option(OOA_COPY_RUNTIME_DLLS "Copy the SDK DLL beside each Windows example" ON)
 
 foreach(example IN ITEMS capabilities decode render iamf_player truehd dts)

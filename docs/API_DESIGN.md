@@ -1,6 +1,6 @@
 # libooa C API 与数据契约
 
-文档版本：0.3 设计基线 · ABI 状态：0.2.0 开发预览，稳定契约待冻结
+文档版本：0.3 设计基线 · ABI 状态：0.3.0 开发预览，稳定契约待冻结
 
 本文为公开接口的完整设计基线。当前实现和调用约定见 [HOST_API.md](HOST_API.md) 与 `include/ooa/ooa.h`；能力范围以实际构建及输入准入结果为准。函数表、字段和数值常量在第一版实现与宿主验证完成后冻结；当前 `include/ooa/*.hpp` 是内部 C++ 原型。总体职责见 [ARCHITECTURE.md](ARCHITECTURE.md)，验证条件见 [VALIDATION.md](VALIDATION.md)。
 

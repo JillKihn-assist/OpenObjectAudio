@@ -1051,8 +1051,8 @@ add_test(NAME loaded_sdk COMMAND consumer)
             )
 
         shadow = self.base / "shadow SDK"
-        write_package(shadow, "0.2.0")
-        installed_version = "0.2.0"
+        installed_version = (SOURCE_ROOT / "VERSION").read_text().strip()
+        write_package(shadow, installed_version)
         probe = self.base / "record-sdk.cmake"
         probe.write_text(
             'function(record_sdk)\n'

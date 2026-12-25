@@ -1,6 +1,6 @@
 # 安装后的 SDK 消费测试
 
-此工程使用 CMake 3.20 及以上版本、C11 与 C++20 编译器和 Python 3.9 及以上版本。C 程序通过 `find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)` 链接安装包中的 `OOA::ooa`，ctypes 直接加载该目标指向的共享库。测试源码和自制音频素材来自仓库 `tests/`。测试全程无声运行。
+此工程使用 CMake 3.20 及以上版本、C11 与 C++20 编译器和 Python 3.9 及以上版本。C 程序通过 `find_package(OpenObjectAudio 0.3.0 EXACT CONFIG REQUIRED)` 链接安装包中的 `OOA::ooa`，ctypes 直接加载该目标指向的共享库。测试源码和自制音频素材来自仓库 `tests/`。测试全程无声运行。
 
 在仓库根目录构建并安装默认 SDK，再迁移前缀以验证安装包的可迁移性。以下命令使用新建临时目录。
 

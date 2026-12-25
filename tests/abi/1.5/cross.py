@@ -16,7 +16,8 @@ def build(sdk: Path, build_dir: Path, version: str):
     configs = list(sdk.rglob("OpenObjectAudioConfig.cmake"))
     if len(configs) != 1:
         sys.exit(f"expected one OpenObjectAudioConfig.cmake under {sdk}")
-    subprocess.run(["cmake", "-S", HERE.parents[1] / "installed", "-B", build_dir,
+    sdk_version = ["-DOOA_TEST_SDK_VERSION=0.2.0"] if version == "1_5" else []
+    subprocess.run(["cmake", "-S", HERE.parents[1] / "installed", "-B", build_dir, *sdk_version,
                     "-DCMAKE_BUILD_TYPE=Release", f"-DOpenObjectAudio_DIR:PATH={configs[0].parent}"], check=True)
     subprocess.run(["cmake", "--build", build_dir, "--config", "Release", "--target", target], check=True)
     paths = (build_dir / f"{target}-Release.txt").read_text(encoding="utf-8").splitlines()

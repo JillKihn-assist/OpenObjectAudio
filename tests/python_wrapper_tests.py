@@ -174,7 +174,7 @@ class WrapperTests(unittest.TestCase):
         with self.assertRaises(ooa.Error) as raised:
             self.library._query(len(ooa.FEATURES))  # No feature follows the last one the wrapper reports.
         self.assertEqual(raised.exception.status_name, "unsupported")
-        self.assertEqual(self.library.version, "0.2.0")
+        self.assertEqual(self.library.version, (TESTS.parent / "VERSION").read_text().strip())
         features = self.library.capabilities()
         self.assertEqual(list(features), ooa.FEATURES)
         self.assertFalse(features["realtime"])

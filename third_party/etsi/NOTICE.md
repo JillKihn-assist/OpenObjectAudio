@@ -16,15 +16,21 @@ identifies the specification, source, input digest and generated table digests.
   The renderer also uses these AC-4 matrices for ISF components in E-AC-3
   and TrueHD object scenes.
 - `dts-core` — ETSI TS 102 114 V1.6.1 (2019-08), Core and Express.
-  © ETSI 2019 and © European Broadcasting Union 2019. The optional `vq`
-  entry records separately measured data.
+  © ETSI 2019 and © European Broadcasting Union 2019.
+  The corrections to Huffman tables D65 and D129 follow
+  [ETSI TS 102 114 V1.2.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.02.01_60/ts_102114v010201p.pdf#page=2)
+  (2002-12), tables D.65 (p. 76) and D.129 (p. 97).
+  © European Telecommunications Standards Institute 2002 and
+  © European Broadcasting Union 2002.
+  The optional `vq` entry records separately measured data.
 - `dts-ace` — ETSI TS 103 491 V1.2.1 (2019-05), chapter 10.
   © ETSI 2019 and © European Broadcasting Union 2019.
 - `ac4-asf` and `ac4-ajoc` — ETSI TS 103 190-1 V1.4.1 (2025-07),
   ASF codebooks, noise, QWIN and decorrelator coefficients.
   © ETSI 2025 and © European Broadcasting Union 2025.
-  A-JOC also uses the matrix codebooks from ETSI TS 103 190-2 V1.3.1
-  (2025-07). © ETSI 2025.
+  A-JOC also uses the matrix codebooks from
+  [ETSI TS 103 190-2 V1.3.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=2)
+  (2025-07). © ETSI 2025 and © European Broadcasting Union 2025.
 
 The respective rights holders retain their rights in these materials.
 OpenObjectAudio's Apache-2.0 licence covers its own code. Refer to the

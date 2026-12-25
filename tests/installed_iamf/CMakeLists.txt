@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(OpenObjectAudioIamfInstalledTests LANGUAGES CXX)
+include("../sdk_version.cmake")
 
-find_package(OpenObjectAudioIamf 0.2.0 EXACT CONFIG REQUIRED)
+find_package(OpenObjectAudioIamf ${OOA_TEST_SDK_VERSION} EXACT CONFIG REQUIRED)
 
 enable_testing()
 

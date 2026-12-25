@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(OpenObjectAudioAdmCInstalledTests LANGUAGES C)
+include("../sdk_version.cmake")
 
-find_package(OpenObjectAudio 0.2.0 EXACT CONFIG REQUIRED)
+find_package(OpenObjectAudio ${OOA_TEST_SDK_VERSION} EXACT CONFIG REQUIRED)
 
 set(OOA_ADM_C_FIXTURE_DIR "" CACHE PATH "Directory with authored ADM C API fixtures")
 if(NOT IS_DIRECTORY "${OOA_ADM_C_FIXTURE_DIR}")

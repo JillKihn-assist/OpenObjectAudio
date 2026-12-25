@@ -1,6 +1,7 @@
 #!/usr/bin/make -f
 
 include /usr/share/dpkg/architecture.mk
+include /usr/share/dpkg/pkg-info.mk
 
 OOA_CACHE ?= $(CURDIR)/../ooa-cache
 jobs := $(or $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS))),1)
@@ -9,6 +10,7 @@ jobs := $(or $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS))),
 	dh $@ --buildsystem=cmake --builddirectory=build-deb --with python3
 
 override_dh_auto_configure:
+	test "$(firstword $(subst ~, ,$(DEB_VERSION_UPSTREAM)))" = "$$(cat VERSION)"
 	python3 -B tools/build_sdk.py prepare --config full \
 		--materials "$${OOA_MATERIALS:?Set OOA_MATERIALS to the local Full SDK archives directory}" \
 		--cache "$(OOA_CACHE)" --jobs $(jobs) --output build-deb/ooa-full.cmake
