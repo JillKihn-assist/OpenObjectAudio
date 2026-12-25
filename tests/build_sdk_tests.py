@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import build_ffmpeg_backend  # noqa: E402
 import build_sdk  # noqa: E402
 import sdk_package  # noqa: E402
+import sdk_release_paths  # noqa: E402
 
 SOURCE_ROOT = build_sdk.ROOT
 
@@ -1449,7 +1450,7 @@ class PackageTests(unittest.TestCase):
                             "install": str(self.sdk), "materials": []},
                   "platform": {"system": "Linux", "machine": "x86_64", "generator": "Ninja",
                                "compilers": {"C": "GNU 13", "CXX": "GNU 13"}},
-                  "materials": {}, "install": str(self.sdk.resolve()), "installed": build_sdk.tree_listing(self.sdk)}
+                  "components": [], "materials": {}, "install": str(self.sdk.resolve()), "installed": build_sdk.tree_listing(self.sdk)}
         report.update(changes)
         (self.build_dir / "core-release").mkdir(parents=True, exist_ok=True)
         (self.build_dir / "core-release" / "ooa-sdk-build.json").write_text(json.dumps(report))
@@ -1467,6 +1468,26 @@ class PackageTests(unittest.TestCase):
         args = argparse.Namespace(command="verify-package", archive=archive, work=self.base / work, forbid=[])
         with mock.patch("sys.stdout", new_callable=io.StringIO):
             sdk_package.verify(args)
+
+    def test_release_reports_belong_to_one_artifact(self):
+        build = self.build_dir / "core-release" / "ooa-sdk-build.json"
+        first = self.package("first")
+        package = next(first.parent.glob("*.json"))
+        verified = self.base / "verified.json"
+        verified.write_text(json.dumps({"archive": first.name, "sha256": build_sdk.digest_file(first),
+                                        "status": "ok", "build_paths_in_binaries": []}))
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            sdk_release_paths.main(build, package, verified)
+        # Same source and archive name, different installed bytes.
+        (self.sdk / "share/OpenObjectAudio/examples/CMakeLists.txt").write_text("project(second C)\n")
+        self.write_report()
+        second = self.package("second")
+        with self.assertRaises(SystemExit):
+            sdk_release_paths.main(build, next(second.parent.glob("*.json")), verified)
+        # A matching package and verification pair from the previous revision.
+        self.write_report(revision={**self.revision, "commit": "b" * 40})
+        with self.assertRaises(SystemExit):
+            sdk_release_paths.main(build, package, verified)
 
     def test_package_is_reproducible_and_describes_the_sdk(self):
         extras = ["share/OpenObjectAudio/cli-licenses/boost.json",

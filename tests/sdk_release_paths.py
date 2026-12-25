@@ -9,10 +9,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import sdk_package  # noqa: E402
 
 
-def package_errors(package_report, verify_report):
+def package_errors(build, package_report, verify_report):
     package = json.loads(package_report.read_bytes())
     verified = json.loads(verify_report.read_bytes())
-    print(package["archive"]["name"], package["archive"]["size"], "bytes,", len(package["licenses"]), "license files")
+    archive = package["archive"]
+    if (package["source"] != build["revision"] or package["configuration"] != build["config"]
+            or package["platform"] != build["platform"]):
+        sys.exit(f"{archive['name']} does not match the SDK build revision, configuration or platform")
+    if (verified["status"] != "ok" or verified["archive"] != archive["name"]
+            or verified["sha256"] != archive["sha256"]):
+        sys.exit(f"Expected a successful verify-package report for {archive['name']} ({archive['sha256']})")
+    print(archive["name"], archive["size"], "bytes,", len(package["licenses"]), "license files")
     errors = []
     for stage, report in (("package", package), ("verify-package", verified)):
         for leak in report["build_paths_in_binaries"]:
@@ -29,8 +36,8 @@ def package_errors(package_report, verify_report):
 def main(build_report, *package_reports):
     # The standalone codec comparison builds and tests its reference libraries
     # without packaging the SDK. Package jobs also check any references they used.
-    errors = package_errors(*package_reports) if package_reports else []
     build = json.loads(build_report.read_bytes())
+    errors = package_errors(build, *package_reports) if package_reports else []
     needles = sdk_package.forbidden_roots({"cache": [build["paths"]["cache"]]})
     libraries = {}
     for component in build["components"]:
