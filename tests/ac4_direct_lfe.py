@@ -11,6 +11,7 @@ against the LFE of a Part 1 5.1 element carrying the same bits.
 import struct
 import sys
 import unittest
+from dataclasses import replace
 
 from ac4_mp4 import bits
 import ac4_direct_substreams as d
@@ -81,8 +82,8 @@ def lfe_oamd(independent, gain=20):
     return [(0, 1), (0, 1), (0, 1), (0, 1), (gain, 6), (0, 1)]
 
 
-def oamd(grid, independent=True, lfe=True, gain=20):
-    fields = list(HEADER)
+def oamd(grid, independent=True, lfe=True, gain=20, header=HEADER):
+    fields = list(header)
     if lfe:
         fields += lfe_oamd(independent, gain)
     for x, y in grid:
@@ -606,6 +607,210 @@ class DirectLfeHost(unittest.TestCase):
             self.assertEqual(list(reader.decode(plain)), fresh)
 
 
+# Front-left and front-right room corners, the two ends of the X axis.
+LEFT, RIGHT = (0, 0), (62, 0)
+# The objects swap sides at the restart in AU 2. AUs 1 and 3 reuse every
+# signal's OAMD, so a dependent frame has to keep each signal's own side.
+PAIR_UNITS = ((LEFT, RIGHT, True), (LEFT, RIGHT, False), (RIGHT, LEFT, True), (RIGHT, LEFT, False))
+SCENE_LAYOUTS = {'2.0': 2, '5.1': 6, '7.1.4': 12}
+
+
+def pair_scenario(explicit=True):
+    """The LFE (X[0] = 32, -6 dB) and the M/S stereo element as two objects."""
+    return [frame(i, 2, independent=sync, explicit=explicit, oamd_bytes=oamd([a, b], sync, lfe=explicit))
+            for i, (a, b, sync) in enumerate(PAIR_UNITS)]
+
+
+def pair_programs(seq, lfe_metadata):
+    """ID 1: the LFE and the pair. ID 2: the same pair without an LFE, mirrored.
+
+    Substreams: presentations 0 and 1, ID 1's OAMD 2 and audio 3, ID 2's
+    OAMD 4 and audio 5. One substream per group, index 13, 48 kHz.
+    """
+    a, b, independent = PAIR_UNITS[seq]
+    sync = int(independent)
+    toc = [(2, 2), (seq, 10), (0, 1), (1, 1), (13, 4), (sync, 1), (0, 1), (1, 1), (0, 3), (0, 1), (0, 1)]
+    for p, identifier in enumerate((1, 2)):
+        toc += [(1, 1), (2, 2), (1, 3), (1, 1), (identifier, 2), (0, 1), (0, 10), (0, 1), (p, 3), (0, 2),
+                (0, 1), (sync, 1), (p, 2)]
+    toc += d.group_bits([(None, 2, independent)], [3], 2, independent, 1, lfe=(0,))
+    toc += d.group_bits([(None, 2, independent)], [5], 4, independent, 1)
+    pres = bits([(0, 1), (96, 7), (0, 1), (1, 5), (0, 4)])
+    md = bits([(0, 4), (1, 7), (0, 3)])
+    payloads = [pres, pres]
+    for explicit, metadata in ((True, lfe_metadata), (False, oamd([b, a], independent, lfe=False))):
+        element = audio(2, explicit=explicit)
+        payloads.extend((metadata, struct.pack('>H', len(element) << 1) + element + md))
+    return d.packet(toc, payloads)
+
+
+class DirectLfeScene(unittest.TestCase):
+    """The direct LFE through Python reading and ooa.ac4_scene rendering."""
+
+    def setUp(self):
+        if not library.capabilities().get('ac4_direct_lfe'):
+            self.skipTest('library without ac4_direct_lfe')
+
+    def decode(self, packets, **options):
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, **options) as reader:
+            return list(reader.decode([b''.join(packets)]))
+
+    def test_reader_binding(self):
+        blocks = self.decode(pair_scenario(), direct_lfe=True)
+        plain = self.decode(pair_scenario(explicit=False))
+        self.assertEqual([(b.access_unit, b.start_sample, b.frames, b.channels, b.object_count, b.lfe_first)
+                          for b in blocks], [(i, i * N, N, 3, 3, True) for i in range(4)])
+        self.assertEqual([(b.channels, b.lfe_first) for b in plain], [(2, False)] * 4)
+        gain = 10 ** (-6 / 20)
+        for i, (block, single) in enumerate(zip(blocks, plain)):
+            with self.subTest(au=i):
+                # Declaration order: the LFE, then the element's first and
+                # second outputs. Only signal 0 has no coordinates.
+                lfe, first, second = block.object_updates
+                self.assertEqual([(u.signal_index, u.sample_offset, u.ramp_samples, u.active)
+                                  for u in block.object_updates], [(k, 0, 0, True) for k in range(3)])
+                self.assertAlmostEqual(lfe.gain, gain, places=6)
+                self.assertEqual((lfe.x, lfe.y, lfe.z), (0.0, 0.0, 0.0))
+                a, b = PAIR_UNITS[i][:2]
+                self.assertEqual([(u.gain, round(u.x * 62), round(u.y * 62), u.z) for u in (first, second)],
+                                 [(1.0, *a, 0.0), (1.0, *b, 0.0)])
+                # The objects equal the no-LFE stream, renumbered by one.
+                self.assertEqual(block.pcm[1::3].tobytes(), single.pcm[0::2].tobytes())
+                self.assertEqual(block.pcm[2::3].tobytes(), single.pcm[1::2].tobytes())
+                self.assertEqual([replace(u, signal_index=u.signal_index - 1) for u in (first, second)],
+                                 list(single.object_updates))
+        self.assertLess(max(abs(a - b) for a, b in zip((x for b in blocks for x in b.pcm[0::3]),
+                                                       reference('zzzz'))), 2e-8)
+        # The two outputs of the M/S element differ, so a swap is visible.
+        self.assertNotEqual(blocks[0].pcm[1::3], blocks[0].pcm[2::3])
+
+    def speakers(self, layout):
+        with library.renderer(layout, sample_rate=48000) as renderer:
+            return [s.name for s in renderer.speakers]
+
+    def check_plane(self, plane, expected, label):
+        self.assertEqual(len(plane), len(expected), label)
+        for sample, target in zip(plane, expected):
+            self.assertAlmostEqual(sample, target, delta=1e-8, msg=label)
+
+    def check_routes(self, blocks, rendered, layout):
+        names = self.speakers(layout)
+        self.assertEqual(len(names), SCENE_LAYOUTS[layout])
+        self.assertEqual(names[:2], ['front_left', 'front_right'])
+        lfe = names.index('lfe') if 'lfe' in names else None
+        self.assertEqual(lfe, None if layout == '2.0' else 3)
+        gain = 10 ** (-6 / 20)
+        self.assertEqual([(r.start_sample, r.sample_count, len(r.planes)) for r in rendered],
+                         [(b.start_sample, b.frames, len(names)) for b in blocks])
+        for i, (block, out) in enumerate(zip(blocks, rendered)):
+            # Signal 1 starts on the left, signal 2 on the right. AU 2 swaps them.
+            left, right = (1, 2) if i < 2 else (2, 1)
+            sends = {0: {left: 1.0}, 1: {right: 1.0}}
+            if lfe is not None:
+                sends[lfe] = {0: gain}
+            for ch, plane in enumerate(out.planes):
+                route = sends.get(ch, {})
+                expected = [sum(block.pcm[3 * k + s] * g for s, g in route.items()) for k in range(block.frames)]
+                self.check_plane(plane, expected, f'{layout}: AU {i}, {names[ch]}')
+                if not route:
+                    self.assertFalse(any(plane), f'{layout}: AU {i}, {names[ch]} must stay silent')
+
+    def test_render_layouts(self):
+        if not library.can_render_adm_allocentric():
+            self.skipTest('library without the allocentric scene renderer')
+        blocks = self.decode(pair_scenario(), direct_lfe=True)
+        plain = self.decode(pair_scenario(explicit=False))
+        for layout in SCENE_LAYOUTS:
+            with self.subTest(layout=layout):
+                rendered = list(render_objects(library, blocks, layout=layout))
+                self.check_routes(blocks, rendered, layout)
+                # The LFE adds no route to a full-band speaker: those planes
+                # equal the no-LFE stream's rendering bit for bit.
+                without = list(render_objects(library, plain, layout=layout))
+                names = self.speakers(layout)
+                self.assertEqual(len(without), len(rendered))
+                for out, ref in zip(rendered, without):
+                    self.assertEqual(len(ref.planes), len(names))
+                    for name, a, b in zip(names, out.planes, ref.planes):
+                        if name != 'lfe':
+                            self.assertEqual(a.tobytes(), b.tobytes(), (layout, name))
+                        else:
+                            self.assertFalse(any(b))
+
+    def test_lfe_gain_codes(self):
+        # Table 102: values below 15 give 15 - value dB, the others 14 - value.
+        # The LFE plane follows signal 0's gain, the objects stay at 0 dB.
+        if not library.can_render_adm_allocentric():
+            self.skipTest('library without the allocentric scene renderer')
+        for code, db in ((0, 15), (9, 6), (15, -1), (20, -6), (48, -34)):
+            with self.subTest(code=code):
+                block, = self.decode([frame(0, 2, oamd_bytes=oamd([LEFT, RIGHT], True, gain=code))], direct_lfe=True)
+                self.assertAlmostEqual(block.object_updates[0].gain, 10 ** (db / 20), places=9)
+                self.assertEqual([u.gain for u in block.object_updates[1:]], [1.0, 1.0])
+                rendered, = render_objects(library, [block], layout='5.1')
+                expected = [x * block.object_updates[0].gain for x in block.pcm[0::3]]
+                self.check_plane(rendered.planes[3], expected, f'LFE at {db} dB')
+                for index in (0, 1):
+                    self.assertEqual(rendered.planes[index].tobytes(), block.pcm[index + 1::3].tobytes())
+
+    def test_playback_switch(self):
+        if not library.capabilities().get('ac4_playback'):
+            self.skipTest('library without ac4_playback')
+        # ID 1 starts at -6 dB. While ID 2 plays, AU 2 moves ID 1's
+        # LFE to 0 dB over 1536 samples starting at offset 1536. AU 3
+        # carries no updates, so switching back needs the in-flight ramp.
+        ramp = [(0b010, 3), (1, 3), (48, 6), (2, 2)]
+        metadata = [oamd([LEFT, RIGHT]), oamd([LEFT, RIGHT], False),
+                    oamd([RIGHT, LEFT], gain=None, header=ramp), bits([(0b010000, 6)])]
+        units = [pair_programs(i, md) for i, md in enumerate(metadata)]
+        modes = {1: dict(direct_objects=True, bind_oamd=True, direct_lfe=True),
+                 2: dict(direct_objects=True, bind_oamd=True)}
+        # Without the option on ID 1, playback refuses that programme only.
+        with library.ac4_playback({1: dict(direct_objects=True, bind_oamd=True), 2: modes[2]}) as playback:
+            with self.assertRaises(ooa.Error) as failed:
+                playback.push(units[0])
+            self.assertEqual((failed.exception.status_name, failed.exception.diagnostic.get('presentation_id')),
+                             ('unsupported', 1))
+        wanted = (1, 2, 2, 1)
+        with library.ac4_playback(modes) as playback:
+            intervals = []
+            for interval in playback.decode([b''.join(units)]):
+                intervals.append(interval)
+                if len(intervals) < len(wanted):
+                    playback.select(wanted[len(intervals)])
+        self.assertEqual([x.selected_id for x in intervals], list(wanted))
+        tracked = {}
+        for k, mode in modes.items():
+            with library.ac4_reader(presentation_id=k, **mode) as reader:
+                tracked[k] = list(reader.decode([b''.join(units)]))
+        for k in modes:
+            self.assertEqual([b for x in intervals for b in x.programs[k]], tracked[k])
+        # Compare ID 1 with the same signals and updates in a single programme.
+        single = self.decode([frame(i, 2, independent=PAIR_UNITS[i][2], oamd_bytes=md)
+                              for i, md in enumerate(metadata)], direct_lfe=True)
+        self.assertEqual([(b.pcm.tobytes(), b.object_updates) for b in tracked[1]],
+                         [(b.pcm.tobytes(), b.object_updates) for b in single])
+        if not library.can_render_adm_allocentric():
+            return
+        # The selected bus follows each programme's own renderer state.
+        played = list(render_playback(library, intervals, layout='5.1'))
+        alone = {k: list(render_objects(library, tracked[k], layout='5.1')) for k in modes}
+        self.assertEqual(len(played), len(wanted))
+        for i, k in enumerate(wanted):
+            out, ref = played[i], alone[k][i]
+            self.assertEqual((out.start_sample, len(out.planes)), (i * N, 6))
+            for channel, plane in enumerate(out.planes):
+                self.assertEqual(len(plane), N)
+                self.assertEqual(plane.tobytes(), ref.planes[channel].tobytes(), (i, k, channel))
+        self.assertTrue(any(played[0].planes[3]) and not any(played[1].planes[3]))
+        # 512 ramp samples have elapsed at the switch. OOA interpolates
+        # from the sample before activation to the target at B + D.
+        initial = 10 ** (-6 / 20)
+        expected = [sample * (initial + (1 - initial) * min(1, (512 + i + 1) / 1537))
+                    for i, sample in enumerate(single[3].pcm[0::3])]
+        self.check_plane(played[3].planes[3], expected, 'LFE after switching back')
+
+
 if __name__ == '__main__':
     if len(sys.argv) > 2 and sys.argv[1] in ('cli', 'qmf'):
         TOOL = mp4.TOOL = sys.argv[2]
@@ -619,6 +824,7 @@ if __name__ == '__main__':
         sys.path.insert(0, sys.argv[3])
         import ooa
         library = ooa.Library(sys.argv[2])
-        unittest.main(argv=sys.argv[:1], defaultTest='DirectLfeHost')
+        from ooa.ac4_scene import render_objects, render_playback
+        unittest.main(argv=sys.argv[:1], defaultTest=('DirectLfeHost', 'DirectLfeScene'))
     else:
         sys.exit('Expected cli STREAMS, qmf STREAMS or host LIBRARY PYTHON_DIR')
