@@ -4,6 +4,7 @@
 #include "reader_detail.hpp"
 #include "serial_delivery.hpp"
 #include "serial_buffer.hpp"
+#include "serial_header.hpp"
 #include "xml_arena.hpp"
 #include "xml_tree.hpp"
 
@@ -1066,6 +1067,12 @@ std::uint32_t frame_capacity(std::uint32_t channels, const AdmReaderLimits& limi
 }
 
 } // namespace
+
+SerialFrameIdentity adm_detail::read_serial_header(std::string_view text, const XmlLimits& limits) {
+    auto root = read_xml_tree(text, limits);
+    auto frame = read_frame(root, limits);
+    return {std::move(frame.header), std::move(frame.start), std::move(frame.duration)};
+}
 
 struct AdmSerialReader::Impl {
     AdmSerialOptions options;

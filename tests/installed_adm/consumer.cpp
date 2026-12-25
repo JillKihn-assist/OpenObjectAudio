@@ -190,7 +190,20 @@ void check_serial() {
     const float silent[4]{};
     const auto empty = serial->read(silent, 2);
     check(empty && empty->data().elements.empty() && !serial->read(silent, 2), "incorrect waiting PCM");
-    const auto first = serial->push(serial_frame(2, "00:00:01.00000", "full", afe.c_str()));
+    ooa::AdmSerialReceiverOptions receive_options;
+    receive_options.sample_rate = options.sample_rate;
+    receive_options.timeout = 2;
+    auto receiver = ooa::AdmSerialReceiver::create(receive_options);
+    const auto xml = serial_frame(2, "00:00:01.00000", "full", afe.c_str());
+    const std::string_view text(xml);
+    check(receiver->receive({0, 7, 1, false, true, text.substr(50)}).empty() &&
+          receiver->receive({65535, 7, 2, true, false, text.substr(0, 50)}).empty(),
+          "premature S-ADM fragment delivery");
+    const auto received = receiver->advance(3);
+    check(received.size() == 1 && received[0].kind == ooa::AdmSerialDeliveryKind::document &&
+          received[0].pcm_start == 7 && received[0].pcm_count == 2 && receiver->finish().empty(),
+          "incorrect S-ADM fragment assembly or media time");
+    const auto first = serial->push(received[0].document);
     check(first.status == ooa::AdmSerialStatus::resynchronised && first.header.start_sample == 0 &&
           first.header.sample_count == 2 && first.epoch == 4, "incorrect S-ADM frame header");
     const float interleaved[4]{-0.5f, 0.25f, 0.5f, -0.25f};

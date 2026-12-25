@@ -181,4 +181,114 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Offline receive side of an S-ADM carriage. BS.2125-1 leaves transport open
+// (A1.1); this is OOA's convention for a captured sequence of fragments. A
+// frame document, or one chunk document of a divided frame, is split into
+// one or more fragments with consecutive sequence numbers; its first fragment
+// sets first and its last sets last. Every fragment of one frame, including
+// all chunks of a divided frame, carries the media timestamp of the frame's
+// first PCM sample.
+struct AdmSerialFragment {
+    std::uint64_t sequence{};  // Modulo 2^sequence_bits.
+    std::uint64_t timestamp{}; // Samples at sample_rate, modulo 2^timestamp_bits.
+    std::int64_t arrival{};    // Receive time in samples at sample_rate, non-decreasing.
+    bool first{}, last{};
+    std::string_view payload;  // Copied.
+};
+
+struct AdmSerialReceiverOptions {
+    std::uint32_t sample_rate{};
+    std::uint32_t sequence_bits = 16;  // 8 to 64.
+    std::uint32_t timestamp_bits = 32; // 16 to 64.
+    // Fragments held behind a missing one. One more declares the gap lost.
+    std::uint32_t max_reorder = 64;
+    // Samples of arrival time a gap stays open after the first fragment
+    // behind it. At expiry a missing fragment is late. Zero selects a fifth
+    // of a second.
+    std::uint64_t timeout{};
+    // A gap expires when held and partly assembled payloads exceed this
+    // many bytes. Zero selects max_axml_bytes, which also bounds a document.
+    std::size_t max_pending_bytes{};
+    AdmReaderLimits limits;
+};
+
+enum class AdmSerialDeliveryKind {
+    document,  // Push to AdmSerialReader, then read pcm_count samples from pcm_start.
+    lost,      // Sequence numbers given up.
+    duplicate, // A fragment already held or released.
+    late,      // A lost sequence number, or one older than the retained history.
+    dropped,   // Fragments or a document that must not reach the reader.
+};
+enum class AdmSerialLossReason { timeout, reorder_limit, byte_limit, finish };
+enum class AdmSerialDropReason {
+    incomplete,      // Lost fragments may belong to it, or it lacks a first or last fragment.
+    timestamp,       // Fragments, or chunks of one frame, disagree on the timestamp.
+    oversized,       // Larger than max_axml_bytes.
+    invalid,         // Invalid frame header or unrepresentable time (see message).
+    repeated,        // Its frame or chunk was already delivered, or comes before one.
+    overlap,         // Its PCM starts before the previous frame's PCM ends.
+    damaged_frame,   // A chunk of a divided frame whose other chunks may be lost.
+};
+
+struct AdmSerialDelivery {
+    AdmSerialDeliveryKind kind{};
+    // The first sequence number as sent. count is the number of fragments,
+    // lost sequence numbers, or one.
+    std::uint64_t sequence{}, count{};
+    std::optional<AdmSerialLossReason> loss;
+    std::optional<AdmSerialDropReason> drop;
+    std::string message;
+
+    // Documents, and dropped documents whose header was read.
+    std::string document;
+    // The initial timestamp uses the wire value (signed for 64 bits).
+    // Later timestamps use the nearest wrap relative to the previous PCM
+    // end. Sequence and time differences must be under half a cycle.
+    std::int64_t timestamp{};
+    std::optional<std::string> flow_id;
+    std::uint64_t counter{};
+    std::optional<std::uint32_t> chunk;
+    std::uint32_t chunk_count{};
+    AdmSerialFrameType type{};
+    // The frame start and duration in samples on the frame's own time base.
+    std::int64_t frame_start{};
+    std::uint32_t frame_samples{};
+    // The frame's PCM on the media clock. A divided frame's static chunks
+    // take none. pcm_skip media samples between the previous frame's PCM and
+    // this frame's belong to no delivered frame, unknown before the first.
+    std::int64_t pcm_start{};
+    std::uint32_t pcm_count{};
+    std::optional<std::int64_t> pcm_skip;
+    // pcm_start - frame_start changed since the previous document.
+    bool realigned{};
+};
+
+// Restores transport order within a bounded window, assembles documents,
+// gives up gaps after a timeout or when a bound is reached, and keeps from the
+// reader any document that could present incomplete metadata. The reader
+// itself recovers at the next header, full or all frame, or complete divided
+// frame. The first fragments wait as a gap would, so the start may arrive
+// out of order too. Arrival times drive the timeout, so a capture replays
+// exactly. Errors use AdmReaderError with invalid_argument. Serialize calls.
+class AdmSerialReceiver final {
+public:
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create(AdmSerialReceiverOptions options);
+    OOA_CPP_PUBLIC ~AdmSerialReceiver() noexcept;
+    AdmSerialReceiver(const AdmSerialReceiver&) = delete;
+    AdmSerialReceiver& operator=(const AdmSerialReceiver&) = delete;
+
+    // Deliveries in transport order, including gaps the arrival time expires.
+    [[nodiscard]] OOA_CPP_PUBLIC std::vector<AdmSerialDelivery> receive(const AdmSerialFragment& fragment);
+    // Expires gaps at an arrival time without a fragment.
+    [[nodiscard]] OOA_CPP_PUBLIC std::vector<AdmSerialDelivery> advance(std::int64_t arrival);
+    // Gives up every gap, releases what is held and drops an unfinished
+    // document. Later fragments continue the same sequence.
+    [[nodiscard]] OOA_CPP_PUBLIC std::vector<AdmSerialDelivery> finish();
+
+private:
+    struct Impl;
+    explicit AdmSerialReceiver(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+};
+
 } // namespace ooa
