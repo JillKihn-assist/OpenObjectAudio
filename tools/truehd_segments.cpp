@@ -16,7 +16,8 @@ namespace {
 constexpr auto usage =
     "ooa_truehd_segments SCRIPT OUTPUT_DIR\n"
     "  init PATH [TRACK_ID] | schedule N [discontinuity] | end | request\n"
-    "  deliver TICKET PATH | fail TICKET | cancel TICKET | drop N | drain\n"
+    "  deliver TICKET PATH | chunk TICKET PATH [final]\n"
+    "  fail TICKET | cancel TICKET | drop N | drain [COUNT]\n"
     "Paths are relative to the script. Prints one JSON line per call.\n";
 
 const char* name(ooa::TruehdFeedStatus status) {
@@ -127,6 +128,13 @@ int main(int argc, char** argv) {
             } else if (command == "deliver") {
                 const auto ticket = number();
                 std::cout << ",\"result\":" << json(feed.deliver(ticket, load(path())));
+            } else if (command == "chunk") {
+                const auto ticket = number();
+                const auto bytes = load(path());
+                std::string flag;
+                words >> flag;
+                if (!flag.empty() && flag != "final") throw std::runtime_error("unknown flag in: " + line);
+                std::cout << ",\"result\":" << json(feed.deliver_chunk(ticket, bytes, !flag.empty()));
             } else if (command == "fail") {
                 std::cout << ",\"result\":" << json(feed.fail(number()));
             } else if (command == "cancel") {
@@ -136,7 +144,12 @@ int main(int argc, char** argv) {
             } else if (command == "drain") {
                 std::cout << ",\"units\":[";
                 bool first = true;
-                while (const auto unit = feed.next_unit()) {
+                words >> std::ws;
+                auto remaining = words.eof() ? UINT64_MAX : number();
+                while (remaining) {
+                    const auto unit = feed.next_unit();
+                    if (!unit) break;
+                    --remaining;
                     if (unit->stretch_start) {
                         if (file.is_open()) file.close();
                         std::filesystem::create_directories(output);

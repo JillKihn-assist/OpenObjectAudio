@@ -11,6 +11,7 @@ import unittest
 
 from cli_tests import matroska_tracks, mkv_audio, wav_payload, wave_with_fact
 from truehd_containers import access_units, audible, clock, cut, matroska, mp4, segmented_track, edit_list
+from truehd_fragmented import fragment, initialization
 from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
 from truehd_fourth import THREE, evolution, fourth
@@ -430,6 +431,35 @@ class TruehdCliTests(RenderCase):
                     self.assertEqual([(r['packet'], r['packet_pts']) for r in rows],
                                      [(k, 125 if k == 0 else None) for k in owner])
                     self.assertEqual(len({r['packet_position'] for r in rows}), 1)
+
+    def test_inspect_split_fragments(self):
+        # A one-byte sample, two samples crossing a companion track's run,
+        # then a second split length field at the last moof boundary.
+        u = self.units
+        starts = [sum(map(len, u[:i])) for i in range(len(u))]
+        edges = [0, 1, starts[3] + 5, starts[7] + 1]
+        pieces, _ = cut(self.raw, *edges[1:])
+        head, body, tail, last = pieces
+        other = surround()
+        init = initialization(mp4((u, 48000, None, 0), ([other], 48000, None, 0)), tracks=2)
+        first = fragment(1, (1, 0, [head]))
+        middle = fragment(2, (1, 40, [body]), (2, 0, [other]), (1, None, [tail]), durations=[120, 40, 160])
+        end = fragment(3, (1, 320, [last]))
+        data = init + first + middle + end
+        offsets = [len(init + first) - len(head), len(init + first + middle) - len(body + other + tail),
+                   len(init + first + middle) - len(tail), len(data) - len(last)]
+        pts = [0, 40, 160, 320]
+        owner = [0, 1, 1, 1, 2, 2, 2, 2, 3]
+        source = self.source('split-fragments.mp4', data)
+        rows = [r for r in self.invoke('inspect', source, '--stream', '0') if r['type'] == 'frame']
+        self.assertEqual([(r['source_byte_offset'], r['packet'], r['packet_position'], r['packet_offset'],
+                           r['packet_pts']) for r in rows],
+                         [(start, k, offsets[k], start - edges[k], pts[k]) for k, start in zip(owner, starts)])
+        signals = b''.join(struct.pack('<3f', 64/512, -96/512, (32 + i//40)/512) for i in range(353))
+        self.check_wave(self.invoke('decode', source, '--scene', '--stream', '0'), 3, signals)
+        coded = self.root / 'extracted.thd'
+        self.invoke('extract', source, '--stream', '0', '-o', coded)
+        self.assertEqual(coded.read_bytes(), self.raw)
 
     def test_decode_selected_track(self):
         audio = mkv_audio(b'A_TRUEHD', channels=8)

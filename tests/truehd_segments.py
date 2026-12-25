@@ -49,6 +49,9 @@ class Script:
     def deliver(self, ticket, data):
         return self('deliver', ticket, self.file(data))
 
+    def chunk(self, ticket, data, final=False):
+        return self('chunk', ticket, self.file(data), 'final' if final else '')
+
     def run(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -138,6 +141,203 @@ class SegmentFeed(unittest.TestCase):
                 self.assertEqual([i for i, u in enumerate(units) if u[6]], [PER * s for s in range(COUNT)])
                 self.assertTrue(rows[-1]['finished'])
         self.assertEqual(decode(stretches[0]), decode(self.raw))
+
+    def test_split_across_segments(self):
+        # Start with a partial length. The next fragment's first run
+        # finishes it and starts two AUs. The second ends inside a restart.
+        u = self.units
+        for scale in (48000, 90000, 10000):
+            with self.subTest(scale=scale):
+                init, _ = self.build(scale)
+                t = ticks(scale)
+                a = fragment(1, (1, 0, [u[0][:1]]), default_duration=t[1])
+                b = fragment(2, (1, t[1], [u[0][1:] + u[1] + u[2][:5]]),
+                             (1, None, [u[2][5:] + b''.join(u[3:PER]) + u[PER][:8]]),
+                             durations=[t[3] - t[1], t[PER+1] - t[3]])
+                c = fragment(3, (1, t[PER+1], [u[PER][8:] + b''.join(u[PER+1:2*PER])]),
+                             default_duration=t[2*PER] - t[PER+1])
+                d = fragment(4, (1, t[2*PER], [b''.join(u[2*PER:])]),
+                             default_duration=t[-1] - t[2*PER])
+                index = sidx([b, c], [t[PER+1] - t[1], t[2*PER] - t[PER+1]], t[1], scale)
+                middle = BRAND + index + b + c
+                script = Script(init)('schedule', 90)('schedule', 20)('schedule', 30)('end')
+                script('request')('request')('request')
+                script.chunk(3, d[:3]).chunk(2, middle[:1]).chunk(1, a[:10])
+                script.chunk(3, d[3:], True).chunk(2, middle[1:-1])('drain')
+                script.chunk(1, a[10:], True)('drain')
+                script.chunk(2, middle[-1:], True)('drain')
+                rows, stretches = script.run()
+                drains = [r for r in rows if r['command'] == 'drain']
+                self.assertEqual([len(r['units']) for r in drains], [0, 0, len(u)])
+                self.assertTrue(drains[-1]['finished'])
+                self.assertEqual(stretches, {0: self.raw})
+                self.assertEqual(decode(stretches[0]), decode(self.raw))
+                units = self.drained(rows)
+                self.assertEqual([x[2] for x in units], t[:-1])
+                self.assertEqual([x[3] for x in units], [y-x for x, y in zip(t, t[1:])])
+                self.assertEqual([x[0] for x in units], [90] + [20] * (2*PER - 1) + [30] * (len(u) - 2*PER))
+                self.assertEqual([i for i, x in enumerate(units) if x[5]], [0])
+                self.assertEqual([i for i, x in enumerate(units) if x[6]], list(range(0, len(u), PER)))
+                self.assertEqual([x[7] for x in units], list(map(len, u)))
+                # Check each physical first-byte position, including the
+                # two AUs whose headers end in the following fragment.
+                pos = [len(a)-1]
+                for data, start, end, skip in ((middle, 1, PER+1, len(u[0])-1),
+                                               (middle, PER+1, 2*PER, len(u[PER])-8), (d, 2*PER, len(u), 0)):
+                    base = data.rindex(b'mdat') if start == PER+1 else data.index(b'mdat')
+                    offset = base + 4 + skip
+                    for au in u[start:end]:
+                        pos.append(offset)
+                        offset += len(au)
+                self.assertEqual([x[1] for x in units], pos)
+
+    def test_chunked_attempts(self):
+        init, segments = self.build()
+        data = segments[0]
+        script = Script(init)('schedule', 81)('end')('request')
+        script.chunk(1, data[:4])('fail', 1)('request').chunk(1, data[4:], True)
+        script.chunk(2, data[:23])('cancel', 2)('request').chunk(2, data[23:], True)
+        script.chunk(3, data[:8]).chunk(3, data[8:-2], True)('request')
+        script.chunk(4, data).deliver(4, data)('drain').chunk(4, b'', True)
+        script.chunk(4, b'late', True).deliver(4, data)('drain').deliver(4, data)
+        rows, stretches = script.run()
+        self.assertEqual([r['attempt'] for r in rows if r['command'] == 'request'], [1, 2, 2, 3])
+        self.assertEqual([r['status'] for r in self.results(rows, 'chunk')],
+                         ['ok', 'stale', 'ok', 'stale', 'ok', 'invalid_data', 'ok', 'ok', 'stale'])
+        self.assertEqual([r['status'] for r in self.results(rows, 'deliver')],
+                         ['invalid_call', 'duplicate', 'duplicate'])
+        drains = [r for r in rows if r['command'] == 'drain']
+        self.assertFalse(drains[0]['finished'])
+        self.assertEqual(drains[0]['units'], [])
+        self.assertTrue(drains[1]['finished'])
+        self.assertEqual(stretches, {0: b''.join(self.units[:PER])})
+
+    def test_chunk_limit(self):
+        init, segments = self.build()
+        script = Script(init)('schedule', 3)('end')('request')
+        megabyte = script.file(bytes(1 << 20))
+        for _ in range(16):
+            script('chunk', 1, megabyte)
+        script.chunk(1, b'x').chunk(1, b'', True)('request').deliver(2, segments[0])('drain')
+        rows, stretches = script.run()
+        chunks = self.results(rows, 'chunk')
+        self.assertEqual([r['status'] for r in chunks], ['ok'] * 16 + ['unsupported', 'stale'])
+        self.assertEqual(chunks[-2]['attempts_left'], 2)
+        self.assertEqual(stretches, {0: b''.join(self.units[:PER])})
+
+    def test_split_restart_and_partial_drain(self):
+        init, _ = self.build()
+        a, b, c = self.units[:3]
+        old = fragment(9, (1, 120, [a]))
+        head = fragment(1, (1, 0, [a[:5]]))
+        tail = fragment(2, (1, 40, [a[5:] + b[:1], b[1:] + c]))
+        script = Script(init)('schedule', 7)('schedule', 8, 'discontinuity')('schedule', 9)('end')
+        script('request')('request')('request').deliver(3, tail).deliver(1, old).deliver(2, head)
+        script('drain', 2)('drop', 9)('drain')
+        rows, stretches = script.run()
+        self.assertEqual(self.results(rows, 'drop')[0]['status'], 'invalid_call')
+        self.assertEqual(stretches, {0: a, 1: a + b + c})
+        self.assertEqual([(x[0], x[2], x[4], x[5]) for x in self.drained(rows)],
+                         [(7, 120, 0, 1), (8, 0, 1, 1), (9, 40, 1, 0), (9, 80, 1, 0)])
+        self.assertTrue(rows[-1]['finished'])
+
+    def test_bad_split_header(self):
+        init, _ = self.build()
+        a = self.units[0]
+        for head in (a[:8] + bytes([a[8] ^ 16]), self.units[1][:8]):
+            data = fragment(1, (1, 0, [head]))
+            script = Script(init)('schedule', 5)('request').deliver(1, data)('drain')
+            script('drop', 5)('schedule', 5)('end')('request').deliver(2, fragment(1, (1, 0, [a])))('drain')
+            rows, stretches = script.run()
+            err = next(r for r in rows if r['command'] == 'drain')['error']
+            self.assertEqual((err['status'], err['segment'], err['offset']), ('invalid_data', 5, len(data)-len(head)))
+            self.assertEqual(stretches, {0: a})
+            self.assertTrue(rows[-1]['finished'])
+
+    def test_carried_au_on_retry(self):
+        init, _ = self.build()
+        a, b, c = self.units[:3]
+        first = fragment(1, (1, 0, [a, b[:1]]))
+        last = fragment(2, (1, 80, [b[1:] + c]))
+        # A repeated fragment must neither complete nor restart the pending AU.
+        script = Script(init)('schedule', 12)('request').deliver(1, first)('drain')
+        script('schedule', 12)('schedule', 13)('request').deliver(2, first)('drain')
+        script('schedule', 14)('end')('request').chunk(3, last[:8])('fail', 3)
+        script('request').deliver(4, last[:-1])('request').deliver(5, first + last)('drain')
+        rows, stretches = script.run()
+        self.assertEqual(self.results(rows, 'schedule')[1]['status'], 'invalid_call')
+        self.assertEqual(stretches, {0: a + b + c})
+        self.assertEqual([(u[0], u[2]) for u in self.drained(rows)], [(12, 0), (12, 40), (14, 80)])
+        self.assertTrue(rows[-1]['finished'])
+        self.assertEqual(rows[-1]['duplicate_fragments'], 2)
+
+    def test_rejected_continuation(self):
+        init, _ = self.build()
+        a, b, c = self.units[:3]
+        head = fragment(1, (1, 0, [a[:8]]))
+        valid = fragment(2, (1, 40, [a[8:] + b]))
+        # Invalid continuations must leave both the clock and the first
+        # eight bytes intact. A new ticket repairs the suffix.
+        for reason, data, flag in (
+                ('discontinuity', fragment(1, (1, 0, [a])), 'discontinuity'),
+                ('gap', fragment(2, (1, 41, [a[8:] + b])), ''),
+                ('without a TrueHD AU start', fragment(2, (1, 40, [a[8:], b])), ''),
+                ('sample rate', fragment(2, (1, 40, [bytes([a[8] ^ 16]) + a[9:] + b])), ''),
+                ('AU count', fragment(2, (1, 40, [a[8:] + b + c])), ''),
+                ('AU length', fragment(2, (1, 40, [a[8:] + b, bytes(8)])), '')):
+            with self.subTest(reason=reason):
+                script = Script(init)('schedule', 5)('schedule', 6, flag)('end')
+                script('request')('request').deliver(2, data).deliver(1, head)('drain')
+                script('drop', 6)('schedule', 6)('end')('request').deliver(3, valid)('drain')
+                rows, stretches = script.run()
+                before, after = [r for r in rows if r['command'] == 'drain']
+                self.assertEqual(before['units'], [])
+                self.assertEqual(before['error']['segment'], 6)
+                self.assertIn(reason, before['error']['message'])
+                self.assertTrue(after['finished'])
+                self.assertEqual(stretches, {0: a + b})
+                self.assertEqual([x[:3] for x in after['units']], [[5, len(head)-8, 0], [6, len(valid)-len(b), 40]])
+
+    def test_drop_unreturned_prefix(self):
+        init, _ = self.build()
+        a, b = self.units[:2]
+        old = fragment(1, (1, 0, [a]))
+        head = fragment(1, (1, 0, [a[:1]]))
+        script = Script(init)('schedule', 8)('schedule', 9, 'discontinuity')('schedule', 10)('end')
+        self.in_order(script, [old, head, head])
+        # The pending restart is the only data in segment 9. Replace it and
+        # its duplicate, continuing the previous stretch instead.
+        script('drop', 9).deliver(2, head).deliver(3, head)('schedule', 9)('end')('request')
+        script.deliver(4, fragment(2, (1, 40, [b])))('drain')
+        rows, stretches = script.run()
+        failed, repaired = [r for r in rows if r['command'] == 'drain'][-2:]
+        self.assertEqual(failed['error']['segment'], 9)
+        self.assertEqual(failed['duplicate_fragments'], 1)
+        self.assertEqual(self.results(rows, 'drop')[0]['status'], 'ok')
+        self.assertEqual([x['status'] for x in self.results(rows, 'deliver')][-3:], ['stale', 'stale', 'ok'])
+        self.assertTrue(repaired['finished'])
+        self.assertEqual(repaired['duplicate_fragments'], 0)
+        self.assertEqual(stretches, {0: a + b})
+
+    def test_split_at_eof(self):
+        init, _ = self.build()
+        a, b = self.units[:2]
+        for n in (1, 7, len(b)-1):
+            data = fragment(1, (1, 0, [a + b[:n]]), default_duration=80)
+            for early in (False, True):
+                with self.subTest(n=n, early=early):
+                    script = Script(init)('schedule', 10)('request')
+                    if early:
+                        script('end')
+                    script.deliver(1, data)('drain')
+                    if not early:
+                        script('end')('drain')
+                    rows, stretches = script.run()
+                    final = rows[-1]
+                    self.assertFalse(final['finished'])
+                    self.assertEqual(stretches, {0: a})
+                    err = final['error']
+                    self.assertEqual((err['status'], err['segment'], err['offset']), ('invalid_data', 10, len(data)-n))
 
     def test_out_of_order_returns(self):
         init, segments = self.build()
@@ -400,7 +600,7 @@ class SegmentFeed(unittest.TestCase):
         bad_time = bare[:tfdt] + words(2 << 24, 0, 10) + bare[tfdt + 12:]
         cases = [(bad_time, 'invalid_data', 'tfdt'), (explicit, 'unsupported', 'explicit base'),
                  (bytes(index), 'invalid_data', 'sidx'),
-                 (halves, 'invalid_data', 'one complete TrueHD AU'),
+                 (halves, 'invalid_data', 'too short for one AU'),
                  (first + box('mdat', b''), 'invalid_data', 'mdat without'),
                  (first[:-10], 'invalid_data', 'box size'),
                  (first + box('uuid', bytes(16)), 'unsupported', 'box uuid'),

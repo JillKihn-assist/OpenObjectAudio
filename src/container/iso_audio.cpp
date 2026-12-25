@@ -299,7 +299,9 @@ Description describe(const Box& entry, const std::vector<Box>& boxes, container:
         const auto shift = id & 7;
         if (shift > 2 || out.sample_rate != ((id & 8 ? 44100u : 48000u) << shift))
             invalid(where, "TrueHD sample rate disagrees with dmlp");
-        result = {out.sample_rate, 40u << shift, 8};
+        // An mlpa packet can end after just the first byte of an AU.
+        // The timed reader counts AU starts to check its duration.
+        result = {out.sample_rate, 0, 1};
     } else if (out.codec == Codec::dts) {
         if (data.size() < 20) invalid(where, "truncated ddts");
         out.sample_rate = read_be<std::uint32_t>(data.data());
@@ -423,10 +425,7 @@ struct IsoFormat : CodedAudio {
 
     void validate(Track& track, const Sample& sample) {
         const auto& config = track.entries.front();
-        // Plain mlpa samples may end after the first byte of an AU.
-        // The timed reader checks the length of the reassembled unit.
-        const auto minimum = !track.fragmented && track.codec == Codec::truehd ? 1u : config.minimum;
-        if (sample.size < minimum || !sample.duration) invalid(sample.offset, "empty or short MP4 audio sample");
+        if (sample.size < config.minimum || !sample.duration) invalid(sample.offset, "empty or short MP4 audio sample");
         if (sample.size > Limits::max_box_bytes)
             fail(Issue::unsupported, sample.offset, "MP4 audio sample exceeds packet limit");
         media_extent(media, sample, "audio");
@@ -435,10 +434,9 @@ struct IsoFormat : CodedAudio {
             if (sample.offset < previous.offset + previous.size)
                 invalid(sample.offset, "overlapping or out-of-order MP4 audio samples");
         }
-        // Plain mlpa and legacy DTS packets may hold several AU starts.
-        // The timed reader checks their endpoints against coded frames.
-        const bool packed = !track.fragmented && (track.codec == Codec::truehd || track.codec == Codec::dts);
-        if (config.frames && !packed) {
+        // Legacy DTS packets in a plain movie may also hold several AUs.
+        const bool packed_dts = !track.fragmented && track.codec == Codec::dts;
+        if (config.frames && !packed_dts) {
             const std::int64_t rate = config.rate;
             const auto exact = std::int64_t(config.frames) * track.timescale;
             const auto step = std::int64_t(sample.duration) * rate - exact;

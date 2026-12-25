@@ -44,9 +44,9 @@ ooa inspect joined.mkv --stream 1 --segment 1
 | --- | --- |
 | MKV | `A_TRUEHD`，支持单包多 AU、跨 Block 或 lace 拆分的 AU，以及 Xiph、固定长度和 EBML lacing。恢复包头后的每个 Block 上限 64 MiB。正负 `DiscardPadding` 按整个块分配一次，只作用于首字节在本块内的 AU。`CodecDelay` 与块首裁剪重叠时取交集。检查有时间戳的块首相对编码时钟的偏差，允许一个刻度的量化误差。 |
 | MP4 | `mlpa`，按轨道 ID 关联样本。兼容单个样本打包多个完整 AU，也接受跨样本拆分的 AU。支持无编辑或 v0/v1 编辑列表。各段时长为正，速率 1×。媒体段起点非负，可以重复同一区间，也可以早于前一段。空编辑（`media_time = -1`）可在开头、中间或末尾，也可连续出现。列表须至少选中一个媒体采样位置。媒体起点使用轨道时基，段时长使用电影时基。 |
-| 本地分片 MP4 | 每个样本一个完整 AU。初始化段含 `moov/mvex`，后接连续的 `moof/mdat`。可将初始化段与按顺序排列的本地 DASH 媒体段拼成一个文件，每段允许在 `sidx` 和 `moof` 前带 `styp`。支持多轨、交错 `trun`、片前或全局 `sidx`、可选 `mfra`。编辑可省略、沿用普通 MP4 的多段编辑条件或采用零起点、零时长、1× 占位项。含空编辑时，列表末项还可以是零时长媒体段，表示从该媒体起点播放到轨道末尾。 |
+| 本地分片 MP4 | 同轨 AU 可跨样本、`trun` 和 `moof` 重组。初始化段含 `moov/mvex`，后接连续的 `moof/mdat`。可将初始化段与按顺序排列的本地 DASH 媒体段拼成一个文件，每段允许在 `sidx` 和 `moof` 前带 `styp`。支持多轨、交错 `trun`、片前或全局 `sidx`、可选 `mfra`。编辑可省略、沿用普通 MP4 的多段编辑条件或采用零起点、零时长、1× 占位项。含空编辑时，列表末项还可以是零时长媒体段，表示从该媒体起点播放到轨道末尾。 |
 
-Matroska 和 Dolby 的 ISO BMFF 说明都要求每个 frame 或 sample 恰为一个 AU。MKV 和普通 MP4 的读取器也兼容把 AU 拆分到多个包的重封装文件。每个 AU 的标称帧数计入其首字节所在的包。Block 或 sample 的时间戳对应其中第一个开始的 AU。只含续片的 Matroska Block 按下一 AU 的起点计时，且须无裁剪。普通 MP4 的每个 sample 须有正时长，且至少含一个 AU 起点。
+Matroska 和 Dolby 的 ISO BMFF 说明都要求每个 frame 或 sample 恰为一个 AU。MKV、普通 MP4 和分片 MP4 的读取器还兼容把 AU 拆分到多个包的重封装文件。每个 AU 的标称帧数计入其首字节所在的包。Block 或 sample 的时间戳对应其中第一个开始的 AU。只含续片的 Matroska Block 按下一 AU 的起点计时，且须无裁剪。两种 MP4 的每个 sample 须有正时长，且至少含一个 AU 起点。若首包只有长度字段的第一个字节，它仍计入首个 AU 的全部标称帧数。后一包先补齐该 AU，再从本包第一个 AU 起点计时。
 
 读取器跨包核对 major sync 采样率，向解码器交付完整 AU。随机读取和编辑重放的保存点均落在 AU 边界。轨道或节目结束时仍有残缺 AU 会触发错误。用 `--segment` 分段时，新节目的首个 AU 须完整位于一个 Block 内，可跨该块的多个 lace。
 
@@ -54,11 +54,11 @@ Matroska 和 Dolby 的 ISO BMFF 说明都要求每个 frame 或 sample 恰为一
 
 工具只读取完整本地文件。DASH 用例覆盖 [ISO BMFF 媒体段](https://www.w3.org/TR/mse-byte-stream-format-isobmff/#media-segments)的分段头、片内索引和数据位置。播放清单解析、联网获取和码率切换由宿主负责。
 
-每个分片的 `mfhd` 序号从 1 连续递增。每轨在片内最多一个 `traf`。同轨的多个 `trun` 按物理位置递增，后续 run 提供显式 `data_offset`。所有轨的区间精确覆盖该片的 `mdat`，允许音频和视频交错。选中轨的 `tfdt` 从 0 连续递增，每个样本为一个标称 40、80 或 160 帧的 AU，PTS 等于 DTS。解码器按最后一个 AU 的有效帧数裁剪。
+每个分片的 `mfhd` 序号从 1 连续递增。每轨在片内最多一个 `traf`。同轨的多个 `trun` 按物理位置递增，后续 run 提供显式 `data_offset`。所有轨的区间精确覆盖该片的 `mdat`，允许音频和视频交错。选中轨的 `tfdt` 从 0 连续递增，PTS 等于 DTS。样本时长按本包开始的 AU 数乘以单个 AU 的标称帧数（40、80 或 160）换算。末包仍按标称长度计时，解码器按最后一个 AU 的有效帧数裁剪。
 
-[Dolby 的封装规则 §2.1](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolby-truehd-mlp-bitstreams-within-the-iso-base-media-file-format.pdf#page=6)要求纯音频文件的媒体时钟等于编码采样率。读取器还兼容使用其他轨道时钟的分片。每个 AU 至少占一个刻度，单个时长和从轨首累计的时间与精确值之差均须小于一个刻度。按轨道时钟核对 `tfdt`、`trun`、`sidx` 和 `tfra`，解码和编辑按原始 PCM 帧计数。例如 48 kHz 的 40 帧在 90 kHz 时钟下占 75 个刻度，在 10 kHz 时钟下可按 8、8、9 个刻度循环。余量跨 run 和分片连续累计。
+[Dolby 的封装规则 §2.1](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolby-truehd-mlp-bitstreams-within-the-iso-base-media-file-format.pdf#page=6)要求纯音频文件的媒体时钟等于编码采样率。读取器还兼容使用其他轨道时钟的分片。每个 AU 至少占一个刻度，每个样本的时长和从轨首累计的时间与精确值之差均须小于一个刻度。按轨道时钟核对 `tfdt`、`trun`、`sidx` 和 `tfra`，解码和编辑按原始 PCM 帧计数。例如 48 kHz 的 40 帧在 90 kHz 时钟下占 75 个刻度，在 10 kHz 时钟下可按 8、8、9 个刻度循环。余量跨 run 和分片连续累计。若前两个包各含两个 AU 起点，它们在 10 kHz 时钟下可分别占 16、17 个刻度。16、18 的累计终点也在允许范围内，但第二包的时长误差达到 1⅓ 个刻度，读取器会报错。
 
-选中轨的 `sidx` v0/v1 使用轨道时基，每项直接引用一个 `moof/mdat`，核对字节范围、标称时间与时长。伴随轨的导航偏移只描述自身序列，读取音轨时由共享数据区的实际边界确定分片位置。尾部若有 `mfra`，要求 `mfro` 完整，选中轨每片有一项 v0/v1 `tfra`，校验时钟和 `moof` 位置。三个序号各可占 1–4 字节，定位片内首 run 首样本。`traf` 号接受实际序号和 FFmpeg 在共享片中写入的 1。
+选中轨的 `sidx` v0/v1 使用轨道时基，每项直接引用一个 `moof/mdat`，核对字节范围、标称时间与时长。伴随轨的导航偏移只描述自身序列，读取音轨时由共享数据区的实际边界确定分片位置。尾部若有 `mfra`，要求 `mfro` 完整，选中轨每片有一项 v0/v1 `tfra`，校验时钟和 `moof` 位置。三个序号各可占 1–4 字节，定位片内首 run 首样本。该样本可从前一片 AU 的续字节开始，随机读取使用完整 AU 边界上的解码状态。`traf` 号接受实际序号和 FFmpeg 在共享片中写入的 1。
 
 只有媒体段的 MP4 编辑列表按媒体时钟裁剪。每段保留区间为 `[ceil(t × R), ceil((t + d) × R))`，`t`、`d` 是按各自时基换算后的精确秒数，`R` 是音轨采样率。两段在同一 AU 内也能分别截取。编码时钟和滤波器历史贯穿被剪掉的样本，导出和定位使用拼接后的可听帧序号。TrueHD 按取整后的采样序号判断两段是否共用采样，只共用轨道时基上的刻度而没有共同采样时连续播放。DTS 的重叠检查仍使用原始有理时间，早于采样取整。读取到轨道末尾时校验编辑范围，允许时长向上取整产生的小于一个电影刻度的误差。
 
@@ -140,28 +140,35 @@ python3 -B tests/truehd_seek.py build/ooa_truehd_seek build/ooa_truehd_render --
 文件工具只读完整本地文件。边下载边播放的宿主可以使用构建树内的 C++20 接口 [`ooa::TruehdSegmentFeed`](../../include/ooa/truehd_segments.hpp)，它属于核心库，不依赖 FFmpeg。宿主负责解析播放清单、联网取数和切换码率，把初始化段和各媒体段分别交给读取器。读取器决定下一段取哪段，核对每段内容，再按播放顺序交出完整 AU，供 `TruehdDecoder` 使用。该接口尚未进入 C ABI 和 SDK 安装包。
 
 1. `initialize` 读取初始化段，要求含 `ftyp` 和带 `mvex` 的 `moov`。读取器选取唯一的 `mlpa` 轨，也可由宿主按轨道 ID 指定。采样率按 `mlpa` 的 32 位整数解释，并与 `dmlp` 的 format_info 核对。初始化段不能含样本。编辑列表只接受零起点、零时长、1× 的占位项，其他编辑返回 unsupported，由宿主在时间轴上处理。每次初始化都会清空队列并作废旧票据。初始化段和每个媒体段分别受 `max_segment_bytes` 限制，默认 16 MiB。
-2. `schedule` 按播放顺序登记段号。段号由宿主定义，在尚未交完的段中不能重复。
-3. `next_request` 在窗口内给出最早待取的段，并附一张票据，窗口默认 4 段。窗口只计在途、暂存和正在交付的段，宿主自行控制提前登记的段数。宿主按票据回报 `deliver`、`fail` 或 `cancel`，顺序不限。
-4. `next_unit` 依次返回 AU，附带段号、段内偏移、从 `tfdt` 累计的解码时间、时长、连续区编号以及是否需要先重启解码器。返回的视图在下一次调用前有效。
+2. `schedule` 按播放顺序登记段号。段号由宿主定义，在尚未交完的段中保持唯一。登记完全部段后调用 `end_of_stream`，已登记的请求仍可完成或重试。
+3. `next_request` 在窗口内给出最早待取的段，并附一张票据，窗口默认 4 段。窗口只计在途、暂存和正在交付的段，宿主自行控制提前登记的段数。
+4. `deliver(ticket, bytes)` 一次交付整段，或用 `deliver_chunk(ticket, bytes, final)` 按字节顺序追加。同一票据的块可切在任意字节处，不同票据可交错送入。末块标记 `final=true`，允许用空末块收尾。读取器在末块到达时校验整段，所有块合计受单段字节上限约束。
+5. `next_unit` 按序返回完整 AU，附带首字节所在段号、段内偏移、解码时间、时长、连续区编号以及是否需要先重启解码器。视图在下一次修改读取器的调用前有效。读至空结果时检查 `error()` 和 `finished()`，两者均为空或假时等候后续数据。
 
 | 情形 | 处理 |
 | --- | --- |
 | 乱序返回 | 后面的段先到时，读取器在窗口内暂存，等前面的段到齐再按顺序交出。窗口同时限制在途和暂存的段数。 |
-| 取数失败与重试 | `fail` 计一次尝试并重新请求该段。`deliver` 的内容不合格同样计一次。尝试用尽（默认 3 次）后报告 fetch_failed，停止请求和交付。多个请求耗尽尝试时，`error()` 保留播放顺序最早的失败。 |
-| 取消 | `cancel` 放弃本次取数，不计尝试，该段稍后重新请求。被取消或已被替换的票据随后送到的数据按 stale 丢弃。`drop_from` 删除指定段及其后所有段，供跳转使用，同时清除这些段引起的错误。已有 AU 交出的当前段须先读完。 |
-| 重复片 | 同一票据再次送达时，暂存段按字节比较，最近 `4 × window + 16` 个已交付段按长度和 64 位 FNV-1a 指纹比较，更早的票据返回 stale。匹配时返回 duplicate，内容冲突时返回 invalid_data 并保留先到的一份。片段按 `mfhd` 序号、`tfdt`、长度和指纹与当前连续区最近 64 个片段比对。匹配的片段跳过并计数，其余序号未递增的片段报错。指纹只用于识别重传，宿主负责内容认证。 |
+| 取数失败与重试 | `fail`、累计字节超限或整段结构校验失败均清空已收字节，计一次尝试，再从段首重新请求。尝试用尽（默认 3 次）后报告 fetch_failed，停止请求和交付。多个请求耗尽尝试时，`error()` 保留播放顺序最早的失败。 |
+| 取消与重排 | `cancel` 清空本次取数的所有块，下一次沿用当前尝试次数。取消或替换票据后的迟到数据返回 stale。`drop_from` 删除指定段及其后所有段，清除这些段引起的错误。仅含 AU 前缀且尚未交出任何字节的段也可撤回。已经交出数据的段须先读完，即使它交出的首个 AU 起于上一段。 |
+| 重复片 | 已完成票据的后续 `deliver_chunk` 返回 stale。用 `deliver` 重传同一票据的整段时，暂存段按字节比较，最近 `4 × window + 16` 个已交付段按长度和 64 位 FNV-1a 指纹比较，更早的票据返回 stale。匹配时返回 duplicate，内容冲突时返回 invalid_data 并保留先到的一份。片段按 `mfhd` 序号、`tfdt`、长度和指纹与当前连续区最近 64 个片段比对。匹配的片段跳过并计数，其余序号未递增的片段报错。指纹只用于识别重传，宿主负责内容认证。 |
 | 时间轴断点 | 未声明断点时，`tfdt` 必须接续上一片的结束时间。向后跳报告 gap，向前退报告 overlap，并给出段号和片段偏移。`schedule(n, true)` 声明断点，从该段开始新的连续区，`tfdt` 和 `mfhd` 可以重新起算，首个 AU 必须是 major sync。 |
 
-媒体段可带 `styp`、单级 `sidx`、`emsg`、`prft`、`free`、`skip` 和 `ssix`，其余为成对的 `moof/mdat`。`sidx` 的每个引用须覆盖整片，读取器核对引用大小、时长与 `tfdt`。片内轨号须在 `trex` 中声明。选中轨每片只有一个 `traf`，且必须带 `tfdt`。数据偏移相对 `moof` 或前一个 `traf` 的数据末尾，显式 `base_data_offset` 依赖整文件位置，返回 unsupported。各轨道的 run 须位于对应的 `mdat` 内，彼此分离。选中轨的每个样本须为一个完整 AU。读取器检查 AU 长度、major sync 标记与采样率，解码器负责校验码流内容。时长按编码采样钟累计，小数余量跨片和跨段保留，累计误差须小于一个刻度。
+媒体段可带 `styp`、单级 `sidx`、`emsg`、`prft`、`free`、`skip` 和 `ssix`，其余为成对的 `moof/mdat`。`sidx` 的每个引用须覆盖整片，读取器核对引用大小、时长与 `tfdt`。片内轨号须在 `trex` 中声明。选中轨每片只有一个 `traf`，且必须带 `tfdt`。数据偏移相对 `moof` 或前一个 `traf` 的数据末尾，显式 `base_data_offset` 依赖整文件位置，返回 unsupported。各轨道的 run 须位于对应的 `mdat` 内，彼此分离。读取器检查 AU 长度、major sync 标记与采样率，解码器负责校验码流内容。
 
-段内结构错误在 `deliver` 时报告。时间轴和时钟错误在读到该段时报告并保持，直到 `drop_from` 删除该段。[脚本工具](../../tools/truehd_segments.cpp)逐行重放宿主调用并输出 JSON，便于复现取数顺序：
+选中轨的每个 MP4 样本至少含一个 AU 起点，时长归属于首字节落在该样本内的全部 AU。样本可以接完上一 AU，再容纳多个 AU 和下一 AU 的前缀。跨 run、片或媒体段时只保留一个未完成的 AU，长度字段、major sync 和采样率字段均可拆开。段末的前缀释放请求窗口名额，窗口为 1 时也能取下一段。重复片在拼接前跳过。读取器在声明的断点前检查前缀，跨断点拼接会报错。
+
+每个连续区的解码时间从首个 `tfdt` 起算。单个标称 AU 至少占一个媒体时钟刻度。读取器按 AU 起点数计算标称时长，分别检查单个样本和连续区累计时长，误差均须小于一个刻度。样本内各 AU 的时长优先向下取整。若累计误差将达到一个刻度，或余下所有 AU 都须向上取整才能到达样本终点，则当前 AU 向上取整。小数余量跨片、跨段保留。
+
+容器结构错误在整段交付时报告。AU 边界取决于前段的尾部，读取器在 `next_unit` 中按序核对 AU 头和时间轴。任一检查失败时保留此前各段的时钟和未完成 AU，可用 `drop_from` 删除出错段后重排。流尾仍有残片时，排空后 `error()` 报告首字节段号和偏移，`finished()` 为假。已交出部分数据的段若需从头重读，宿主须重新初始化。
+
+[脚本工具](../../tools/truehd_segments.cpp)逐行重放宿主调用并输出 JSON。`chunk TICKET PATH [final]` 追加字节，`drain [COUNT]` 可限制本次读取的 AU 数。
 
 ```sh
 cmake --build build --target ooa_truehd_segments --config Release
 build/ooa_truehd_segments host.script out/
 ```
 
-[分段供给测试](../../tests/truehd_segments.py)用自写的 186 个 AU 构造 6 个媒体段，覆盖 48 kHz、90 kHz 和 10 kHz 媒体时钟、段内多片与多 run、乱序返回与窗口、失败重试、取消后迟到、内容不合格、尝试用尽后删除重排、重复段与重复片、未声明的 gap 和 overlap、两种声明断点以及断点处缺少 major sync。输出 AU 与原裸流逐字节一致，各连续区单独解码后与对应裸流切片的 PCM 相同。加 `--ffmpeg` 时，再用 FFmpeg 的 DASH 封装器生成初始化段和媒体段，按每个请求窗口的倒序送入，输出 AU 和解码后的 PCM 均与原裸流一致。[fuzz 目标](../../tests/fuzz/README.md) `truehd_segments` 以任意顺序调用这些入口，核对交出的 AU 长度、连续区编号和解码时间。测试数据均为自写码流和本地生成的分段，尚未用 CDN 或直播服务的真实分段验证。
+[分段供给测试](../../tests/truehd_segments.py)用自写的 186 个 AU 构造 6 个媒体段，覆盖 48 kHz、90 kHz 和 10 kHz 媒体时钟、段内多片与多 run、乱序返回与窗口、失败重试、取消后迟到、内容不合格、尝试用尽后删除重排、重复段与重复片、未声明的 gap 和 overlap、两种声明断点以及断点处缺少 major sync。跨段用例核对分块交错、前缀撤回、重复片、断点和流尾残片，以及每个 AU 首字节的物理位置与时间。输出 AU 与原裸流逐字节一致，各连续区单独解码后与对应裸流切片的 PCM 相同。加 `--ffmpeg` 时，再用 FFmpeg 的 DASH 封装器生成初始化段和媒体段，按每个请求窗口的倒序送入，输出 AU 和解码后的 PCM 均与原裸流一致。[fuzz 目标](../../tests/fuzz/README.md) `truehd_segments` 以任意顺序调用这些入口，核对交出的 AU 长度、连续区编号和解码时间。测试数据均为自写码流和本地生成的分段，尚未用 CDN 或直播服务的真实分段验证。
 
 ## 第四呈现渲染
 
@@ -342,7 +349,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 [对象渲染](../../tests/truehd_render.py)逐个激励十种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
 
-[分片 MP4 测试](../../tests/truehd_fragmented.py)用 90 kHz、44.1 kHz 和 10 kHz 媒体时钟核对同一组 48 kHz 编码列与扬声器输出，并在区间重放时检查[随机读取](../../tests/truehd_seek_container.py)。可选 `--ffmpeg` 覆盖六档采样率、立体声及 5.1 声道。两条由 FFmpeg 9.1 生成的 DASH 文件各含一个初始化段和四个媒体段。带尾部填充的 9,593 帧立体声解码与编码前整数一致。9,600 帧对象输入的 7.1.4 输出与裸流相同。两条流各取六个乱序区间，合计 3,768 帧与对应连续输出逐字节一致。
+[分片 MP4 测试](../../tests/truehd_fragmented.py)用 90 kHz、44.1 kHz 和 10 kHz 媒体时钟核对同一组 48 kHz 编码列与扬声器输出，并在区间重放时检查[随机读取](../../tests/truehd_seek_container.py)。跨片重组用例包括单字节首包、多轨交错、长度字段拆分和重排编辑。[六档采样率测试](../../tests/truehd_containers.py)把 major sync 的采样率字段放在下一片首字节，逐样本核对 5.1 预测信号和仅保留一帧的末 AU。可选 `--ffmpeg` 覆盖六档采样率、立体声及 5.1 声道。两条由 FFmpeg 9.1 生成的 DASH 文件各含一个初始化段和四个媒体段。带尾部填充的 9,593 帧立体声解码与编码前整数一致。9,600 帧对象输入的 7.1.4 输出与裸流相同。两条流各取六个乱序区间，合计 3,768 帧与对应连续输出逐字节一致。
 
 [ISF 测试](../../tests/truehd_render_isf.py)按独立列序读取固定系数，验证三种环格式与七个标准目标、ID 4 的 9.1.6 投影、ID 5 的三种扩展布局、16 路床、双低频和混合节目。可选 `--ffmpeg` 对照使用 FFmpeg 编码部分信号块，自写第四呈现和 OAMD，按编码前整数与目标角色验证 7.1.4 和 9.1.6 的输出。这些向量检验 OOA 公开的增益与时序规则，商业编码器的活动 ISF 样本与逐扬声器渲染对照仍需配对素材。
 
@@ -390,7 +397,7 @@ python3 -B tests/truehd_render.py build/ooa_truehd_render --ffmpeg
 | --- | --- |
 | 裸流 | AU 长度为 12 位字数乘 2 字节。major sync 的 `format_sync` 位于 AU 偏移 4，FBA 为 `0xF8726FBA`，FBB 为另一种 MLP 语法。按 AU 边界、目录、校验和重启头确认同步。§5 的文件还允许开头有 16 字节 SMPTE 时间戳。 |
 | Matroska | [`A_TRUEHD`](https://www.matroska.org/technical/codec_specs.html#a_truehd) 的每个 Matroska frame 对应一个 AU，初始化数据为空。分离 lacing 后恢复 frame 边界，保留 Block 时间与裁剪范围。不符合这一要求的 frame 按上文重组 AU。 |
-| ISO BMFF | [Dolby 封装说明 §§2.4–2.8](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolby-truehd-mlp-bitstreams-within-the-iso-base-media-file-format.pdf#page=8)规定 `mlpa`、`dmlp`，每个 track sample 一个 AU。普通 MP4 另接受跨 sample 拆分的 AU，分片 MP4 不接受。忽略入口中的固定声道数和样本位数，按 32 位整数解释采样率。以 major sync 验证 `stss` 候选与分片首样本。 |
+| ISO BMFF | [Dolby 封装说明 §§2.4–2.8](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolby-truehd-mlp-bitstreams-within-the-iso-base-media-file-format.pdf#page=8)规定 `mlpa`、`dmlp`，每个 track sample 一个 AU。普通和分片 MP4 另接受一个 sample 含多个 AU 起点以及跨 sample 拆分的 AU。忽略入口中的固定声道数和样本位数，按 32 位整数解释采样率。按重组后的 AU 验证 major sync 和采样率。 |
 
 FBA 的 `substream_info` 最高位标记 16 声道呈现存在，实际路数为 `16ch_channel_count + 1`。按 §§4.2、4.4 表 13–19，用 `extended_substream_info` 选择参与重构的子流，同时核对表 16 对较低呈现的约束。第四呈现可能只含扬声器信号。单独取第 4 条子流、识别 Atmos 标记或观察到 16 列缓冲都无法确定对象内容。
 

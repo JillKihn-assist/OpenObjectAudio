@@ -127,16 +127,22 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         if (!frames && !count_dts)
             throw ReadError(Status::invalid_data, "MP4 sample without a TrueHD AU start", packet.offset);
         if (track.fragmented) {
-            if (frames != audio_clock.frames_per_au || framer.pending_bytes())
-                throw ReadError(Status::invalid_data, "expected one full " + audio_clock.codec +
-                                " AU per fragmented MP4 sample", packet.offset);
-            // The index checks individual durations and cumulative phase
-            // from dmlp or ddts. Legacy dtse and mp4a rely on the coded AU.
-            if (!track.decoder_config.empty() && track.sample_entry != "mp4a") return;
+            if (count_dts) {
+                if (frames != audio_clock.frames_per_au)
+                    throw ReadError(Status::invalid_data, "expected one full DTS-HD AU per fragmented MP4 sample",
+                                    packet.offset);
+                // The index already checks the fixed clock declared in ddts.
+                if (!track.decoder_config.empty() && track.sample_entry != "mp4a") return;
+            }
+            // mlpa samples own every AU starting in them, even across moof
+            // boundaries. Both the sample duration and the cumulative end
+            // must be within one tick, with at least one tick per coded AU.
             const auto duration = static_cast<std::int64_t>(packet.duration);
-            const auto floor = rescale(frames, pcm, clock, Round::down);
-            if (!floor || duration < floor || duration > rescale(frames, pcm, clock, Round::up))
-                throw ReadError(Status::invalid_data, "invalid fragmented DTS-HD sample duration", packet.offset);
+            if (!rescale(audio_clock.frames_per_au, pcm, clock, Round::down) ||
+                duration < rescale(frames, pcm, clock, Round::down) ||
+                duration > rescale(frames, pcm, clock, Round::up))
+                throw ReadError(Status::invalid_data, "invalid fragmented " + audio_clock.codec +
+                                " sample duration", packet.offset);
         }
         const auto ticks = *packet.pts + static_cast<std::int64_t>(packet.duration);
         const bool allow_short = !track.fragmented && next_packet + 1 == track.packets.size();

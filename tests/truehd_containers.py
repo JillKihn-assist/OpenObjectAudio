@@ -160,14 +160,14 @@ class ContainerTests(SeekCase):
 
     @unittest.skipUnless('--core' in sys.argv, 'render builds run truehd_seek_container')
     def test_core_indexed_audio(self):
-        from truehd_fragmented import retimed
+        from truehd_fragmented import split_fragments
 
         # Cross a lace cut or a backwards edit after jumping to the tail.
         raw = b''.join(struct.pack('<3f', 64/512, -96/512, (32 + i//40)/512) for i in range(353))
         laced = matroska((0, self.aus[:6], 2_000_000, 'ebml', 5), (5, b''.join(self.aus[6:]), 0))
         edits = edit_list((300, 53), (-1, 4), (40, 60))
         movie = mp4((self.aus, 48000, None, 117), elst=edits, group=3)
-        fragments = retimed(self.aus, 48000, edits=edits)
+        fragments = split_fragments(self.aus, edits=edits)
         for data, spans, boundary in ((laced, [(0, 144), (240, 353)], 144),
                                       (movie, [(300, 353), 4, (40, 100)], 53),
                                       (fragments, [(300, 353), 4, (40, 100)], 53)):
@@ -337,6 +337,27 @@ class ContainerTests(SeekCase):
         earlier = matroska((0, first, 2_000_000), (51, head, 0), (52, tail, 0))
         self.check_tool(earlier, [*command, '0'], None)
         self.check_tool(earlier, [*command, '1'], pcm([(1, 2, 3)] * 40 + [(11, 12, 13)] * 40))
+
+    def test_fragmented_split_major_sync(self):
+        from truehd_fragmented import fragment, initialization
+
+        # The rate nibble begins the second mdat. Prediction continues into
+        # the last AU, of which the terminator leaves just one valid frame.
+        for code, rate in ((8, 44100), (0, 48000), (9, 88200), (1, 96000), (10, 176400), (2, 192000)):
+            with self.subTest(rate=rate):
+                size = AU_FRAMES[rate]
+                raw, samples = rate_vector(code, size)
+                init = initialization(mp4((access_units(raw), rate, None, 0), rate=rate, channels=6))
+                first = fragment(1, (1, 0, [raw[:8]]), default_duration=size)
+                last = fragment(2, (1, size, [raw[8:]]), default_duration=size)
+                command = [self.decoder, '--presentation', '1']
+                self.check_tool(init + first + last, command, pcm(samples))
+                if rate == 48000:
+                    # 44.1 kHz has the same AU frame count. Only the major
+                    # sync disagrees with the sample entry and dmlp.
+                    other = initialization(mp4((access_units(rate_vector(8, size)[0]), 44100, None, 0),
+                                               rate=44100, channels=6))
+                    self.check_tool(other + first + last, command, None)
 
     def test_track_rate_disagrees_with_major_sync(self):
         # 44.1 and 48 kHz both use 40-frame AUs. Packet counts still match.

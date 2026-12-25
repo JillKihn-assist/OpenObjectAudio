@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local mlpa fragments over self-authored TrueHD signals. Add --ffmpeg for muxer interop."""
-from itertools import product
+from itertools import accumulate, product
 from pathlib import Path
 import struct
 import subprocess
@@ -77,11 +77,13 @@ def index(entries, *, version=1, flags=0, widths=(1, 1, 1), sample=1):
     return box('mfra', table + full('mfro', words(8 + len(table) + 16)))
 
 
-def retimed(units, scale, *, rate=48000, channels=8, edits=None, movie_clock=48000):
-    """Absolute AU boundaries in media ticks, with an independent movie clock."""
-    init = initialization(mp4((units, scale, None, 0), rate=rate, channels=channels,
+def retimed(units, scale, *, rate=48000, channels=8, edits=None, movie_clock=48000, frames=None):
+    """Absolute sample boundaries in media ticks, with an independent movie clock."""
+    if frames is None:
+        frames = [AU_FRAMES[rate]] * len(units)
+    init = initialization(mp4((units, scale, None, 0, frames), rate=rate, channels=channels,
                               elst=edits, movie_clock=movie_clock))
-    ticks = [i * AU_FRAMES[rate] * scale // rate for i in range(len(units) + 1)]
+    ticks = [n * scale // rate for n in accumulate(frames, initial=0)]
     durations = [b - a for a, b in zip(ticks, ticks[1:])]
     entries, output = [], bytearray(init)
     # Split at non-integral boundaries. Use tfhd defaults for the first
@@ -96,6 +98,13 @@ def retimed(units, scale, *, rate=48000, channels=8, edits=None, movie_clock=480
         entries.append((ticks[a], len(output)))
         output += part
     return bytes(output) + index(entries)
+
+
+def split_fragments(units, *, edits=None, movie_clock=48000, scale=48000):
+    """Cross the first moof with just one byte, then straddle trun and moof boundaries."""
+    starts = list(accumulate(map(len, units), initial=0))
+    pieces, frames = cut(b''.join(units), 1, starts[1] + 5, starts[3] + 2, starts[5] + 6, starts[7] + 1)
+    return retimed(pieces, scale, frames=frames, edits=edits, movie_clock=movie_clock)
 
 
 class FragmentedTruehd(unittest.TestCase):
@@ -136,6 +145,54 @@ class FragmentedTruehd(unittest.TestCase):
             for scale in (90000, 10000, 44100):
                 with self.subTest(scale=scale, tool=tool[0]):
                     self.assertEqual(self.run_tool(tool, retimed(self.units, scale)), raw)
+
+    def test_split_access_units(self):
+        # Each sample owns one AU. Its last ten bytes move to the next sample.
+        cuts = [n - 10 for n in accumulate(map(len, self.units[:-1]))]
+        single = self.init + fragment(1, (1, 0, cut(self.raw, *cuts)[0]))
+        self.assertEqual(self.run_tool(self.decode, single), self.slots)
+        # The first and last fragment breaks are inside AU length fields.
+        # Middle samples start two AUs apiece. The last AU has 33 valid frames.
+        edits = edit_list((315, 45), (-1, 5), (40, 60), (200, 50), (40, 60))
+        replay = split_fragments(self.units, edits=edits)
+        for command, stride in ((self.decode, 9), (self.render, FRAME_BYTES_51)):
+            raw = self.slots if command == self.decode else self.run_tool(command, self.raw)
+            for scale in (10000, 90000):
+                with self.subTest(scale=scale, tool=command[0]):
+                    self.assertEqual(self.run_tool(command, split_fragments(self.units, scale=scale)), raw)
+            expected = audible(raw, [(315, 353), 5, (40, 100), (200, 250), (40, 100)], stride)
+            self.assertEqual(self.run_tool(command, replay), expected)
+            excerpt = self.run_tool(command, replay, '--start-sample', '35', '--frames', '12')
+            self.assertEqual(excerpt, expected[35*stride:47*stride])
+
+    def test_split_sample_clocks(self):
+        # At 10 kHz the first two packets each own two AU starts. The
+        # cumulative endpoints round to 16 or 17, then 33 or 34 ticks.
+        init = initialization(mp4((self.units, 10000, None, 0)))
+        starts = list(accumulate(map(len, self.units), initial=0))
+        pieces, _ = cut(self.raw, starts[1] + 1, starts[3] + 1)
+
+        def movie(durations):
+            first = fragment(1, (1, 0, pieces[:1]), durations=durations[:1])
+            second = fragment(2, (1, durations[0], pieces[1:]), durations=durations[1:])
+            return init + first + second
+
+        self.assertEqual(self.run_tool(self.decode, movie([16, 17, 42])), self.slots)
+        for label, durations in (
+                ('duration outside one tick', [16, 18, 41]),
+                ('phase drifts across moof', [16, 16, 42]),
+                ('last sample uses audible duration', [16, 17, 41])):
+            with self.subTest(error=label):
+                self.run_tool(self.decode, movie(durations), '--frames', '1', valid=False)
+        # A one-tick continuation can hide between the rounded endpoints.
+        tail, _ = cut(self.raw, starts[1] + 1, starts[1] + 7)
+        for duration in (0, 1):
+            part = fragment(1, (1, 0, tail), durations=[16, duration, 59 - duration])
+            self.run_tool(self.decode, init + part, '--frames', '1', valid=False)
+        # Packing several AUs cannot turn a sub-tick AU clock into a valid one.
+        coarse = initialization(mp4((self.units, 1000, None, 0)))
+        part = fragment(1, (1, 0, pieces), durations=[1, 2, 4])
+        self.run_tool(self.decode, coarse + part, valid=False)
 
     def test_inconsistent_fragment_ticks(self):
         init = initialization(mp4((self.units, 10000, None, 0)))
@@ -356,7 +413,6 @@ class FragmentedTruehd(unittest.TestCase):
         bad_offset[1] = (120, bad_offset[1][1] + 1)
         # A sample table can expose a clean set of AUs while leaving
         # extra bytes at the end of the final mdat.
-        starts = [sum(map(len, self.units[:i])) - 10 for i in range(1, len(self.units))]
         extra = bytearray(last + b'\0')
         size_at = extra.index(b'mdat') - 4
         struct.pack_into('>I', extra, size_at, len(extra) - size_at)
@@ -367,10 +423,12 @@ class FragmentedTruehd(unittest.TestCase):
             'short final payload': self.body[:-1] + self.end,
             'short unindexed payload': self.body[:-1],
             'short footer': self.body + self.end[:-1],
+            # The final mdat and trun describe all stored bytes, but the
+            # last packet begins an AU whose length field never finishes.
+            'missing continuation': self.init + first + middle +
+                fragment(3, (1, 240, self.units[6:8] + [self.units[-1][:1]])),
             'short AU in complete mdat': self.init + first + middle +
                 fragment(3, (1, 240, self.units[6:8] + [self.units[-1][:-2]])),
-            # Each sample holds one AU start. The last ten bytes of its AU are in the next sample.
-            'AU split across samples': self.init + fragment(1, (1, 0, cut(self.raw, *starts)[0])),
             'unindexed payload': self.init + first + middle + extra + self.end,
             'sequence': self.init + first + wrong_sequence + last + self.end,
             'decode time': self.init + first + wrong_clock + last + self.end,

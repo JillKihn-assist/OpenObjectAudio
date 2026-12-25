@@ -10,7 +10,7 @@ from cli_tests import ebml, matroska_tracks, mkv_audio
 from truehd_containers import access_units, audible, clock, cut, edit_list, matroska, mp4, segmented_track
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth, minor
-from truehd_fragmented import fragment, initialization, retimed
+from truehd_fragmented import fragment, initialization, retimed, split_fragments
 from truehd_pcm import encode
 from truehd_render import LAYOUTS, RAMP_64, points, timeline
 from truehd_render_clock import stream
@@ -58,7 +58,9 @@ class ContainerSeekTests(SeekCase):
         # Every MP4 sample holds an AU start, so each has a positive duration.
         pieces, frames = cut(raw, o[1] + 1, o[3] + 400, o[5] + 9, o[7] + 6)
         movie = mp4((pieces, 48000, None, 170, frames), elst=edit_list(*edits))
-        self.check(movie, [(40, 100), (200, 250), (40, 100)], [(169, 1), (50, 70), (0, 170), (105, 20)])
+        self.check(split_fragments(self.units, scale=10000), [(0, 353)], ranges)
+        for data in (movie, split_fragments(self.units, edits=edit_list(*edits))):
+            self.check(data, [(40, 100), (200, 250), (40, 100)], [(169, 1), (50, 70), (0, 170), (105, 20)])
 
     def test_matroska_segments(self):
         data, second = segmented_track(self.units)

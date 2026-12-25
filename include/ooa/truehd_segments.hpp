@@ -45,7 +45,7 @@ struct TruehdSegmentRequest {
 // Borrowed from the feed until the next call that changes it.
 struct TruehdFeedUnit {
     std::span<const std::uint8_t> bytes; // One complete AU.
-    std::uint64_t segment{}, segment_offset{};
+    std::uint64_t segment{}, segment_offset{}; // Location of the first byte, even across segments.
     std::uint64_t decode_time{}; // tfdt plus preceding durations, track clock.
     std::uint32_t duration{};
     std::uint64_t stretch{}; // Continuous timeline. Increments at each declared discontinuity.
@@ -78,6 +78,7 @@ class TruehdSegmentFeed {
     // starts a new stretch: tfdt and mfhd restart and the first AU must be a
     // major sync. Without it, a tfdt that does not continue is an error.
     [[nodiscard]] TruehdFeedResult schedule(std::uint64_t segment, bool discontinuity = false);
+    // Close scheduling. Drain next_unit() to detect a truncated final AU.
     void end_of_stream() noexcept;
 
     // The earliest needed segment in the window, or nothing to fetch now.
@@ -85,6 +86,10 @@ class TruehdSegmentFeed {
     // Delivery in any order. Bytes are copied. After consumption only the
     // size and hash of the last 4 * window + 16 segments remain for comparison.
     [[nodiscard]] TruehdFeedResult deliver(std::uint64_t ticket, std::span<const std::uint8_t> bytes);
+    // Alternatively append this ticket's bytes in order, interleaving
+    // tickets as needed. The final call validates the container. Further
+    // chunks are stale. A failed or cancelled attempt discards every chunk.
+    [[nodiscard]] TruehdFeedResult deliver_chunk(std::uint64_t ticket, std::span<const std::uint8_t> bytes, bool final);
     // The fetch failed. The segment is requested again until attempts run out.
     [[nodiscard]] TruehdFeedResult fail(std::uint64_t ticket);
     // The host abandoned the fetch. The segment is requested again, no attempt counted.
@@ -94,6 +99,8 @@ class TruehdSegmentFeed {
     [[nodiscard]] TruehdFeedResult drop_from(std::uint64_t segment);
 
     // The next AU, or nothing while waiting, after an error or at the end.
+    // Framing and clock checks run in playback order. Each sample must
+    // start at least one AU and owns its starts even across segments.
     [[nodiscard]] std::optional<TruehdFeedUnit> next_unit();
     [[nodiscard]] const std::optional<TruehdFeedResult>& error() const noexcept;
     [[nodiscard]] bool finished() const noexcept;
