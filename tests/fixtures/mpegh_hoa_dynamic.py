@@ -24,15 +24,19 @@ class VariableField(Field):
     def sequence(self):
         return 'S' * self.transports
 
-    def metadata(self, absolute, slots, vectors=b'', prediction='0'):
+    def metadata(self, absolute, slots, vectors=b'', prediction='0', gains=None):
         # Each slot has a different gain. Absolute updates use an immediate
-        # -1 correction, then dependent frames keep that endpoint.
+        # -1 correction. Dependent updates optionally ramp to a new endpoint.
         data = str(int(absolute))
         for ch in range(self.transports):
             if ch < len(slots):
                 data += slots[ch]
             width = 3 if self.order == 1 else 4
-            data += f'{self.order + 1 + ch % 3:0{width}b}011' if absolute else '10'
+            if absolute:
+                data += f'{self.order + 1 + ch % 3:0{width}b}011'
+            else:
+                change = gains.get(ch, 0) if gains else 0
+                data += {-1: '01', 0: '1', 1: '001'}[change] + '0'
         data += vectors if isinstance(vectors, str) else bits(vectors)
         if any(s.startswith('00') for s in slots):
             data += prediction  # HOAPredictionInfo follows all vector payloads.

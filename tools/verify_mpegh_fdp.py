@@ -30,6 +30,9 @@ from fixtures import mpegh_bed  # noqa: E402
 from fixtures import mpegh_fdp_vectors as vectors  # noqa: E402
 from mpegh_mp4 import STEREO, SYNC, packet, wrap  # noqa: E402
 
+# The pinned libmpegh testbench emits 528 samples of the last bed AU.
+LIBMPEGH_BED_TAIL = 496
+
 
 def order_variant(tables, *, fdp=True, tns=True, tns_on_lr=False):
     writer = Writer(tables)
@@ -69,6 +72,16 @@ def wave(path):
     return np.where(v >= 2 ** 23, v - 2 ** 24, v).reshape(-1, channels) / 2 ** 23
 
 
+def decoder_pcm(path, samples, channels, *, tail=0):
+    """Require the expected layout and all samples up to the known decoder tail."""
+    pcm = wave(path)
+    minimum = samples - tail
+    if pcm.shape[1] != channels or not minimum <= len(pcm) <= samples:
+        raise ValueError(f'{path}: got {pcm.shape}, expected {minimum} to {samples} samples '
+                         f'with {channels} channels')
+    return pcm
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('library', help='libooa of an OOA_MPEGH_FDP build')
@@ -93,15 +106,11 @@ def main():
             subprocess.run([args.fraunhofer, '-if', work / 'in.mp4', '-of', work / 'fh.wav', '-tl', str(cicp)],
                            check=True, capture_output=True)
             peak = abs(ours).max()
-            for label, theirs in (('libmpegh', wave(work / 'ia.wav')), ('mpeghdec', wave(work / 'fh.wav'))):
-                # libmpegh emits only 528 samples of the final AU. Require
-                # coverage of that prefix and reject channel broadcasting.
-                minimum = len(ours) - (496 if label == 'libmpegh' else 0)
-                if theirs.shape[1] != cicp or len(theirs) < minimum:
-                    raise ValueError(f'{name} {label}: got {theirs.shape}, expected at least {minimum} samples '
-                                     f'with {cicp} channels')
-                n = min(len(ours), len(theirs))
-                diff = abs(ours[:n] - theirs[:n])
+            for label, path, tail in (('libmpegh', work / 'ia.wav', LIBMPEGH_BED_TAIL),
+                                      ('mpeghdec', work / 'fh.wav', 0)):
+                theirs = decoder_pcm(path, len(ours), cicp, tail=tail)
+                n = len(theirs)
+                diff = abs(ours[:n] - theirs)
                 frames = [float(diff[i:i + 1024].max()) for i in range(0, n, 1024)]
                 print(f'{name:12} {label}: {n} samples, peak {peak:.4g}, max |diff| {diff.max():.3g}, '
                       f'per AU {", ".join(f"{d:.2g}" for d in frames)}')

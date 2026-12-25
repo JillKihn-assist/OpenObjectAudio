@@ -38,9 +38,9 @@ def predicted(field, base, transitions, gates=None):
     return expected
 
 
-def multiple(nodes):
+def multiple(nodes, make=VectorField):
     """Two directional sources, an ambient W and three coarse-grid targets."""
-    field = VectorField(3, 0, 3)
+    field = make(3, 0, 3)
     slots = direction(1), direction(900)
     # Targets 0 and 15. All source ordinals precede all gain words.
     pairs = '0110' '1001' '0000' '0101' '0011' '0111'

@@ -10,7 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from author_mpegh_fdp import Writer, object_metadata  # noqa: E402
 from extract_mpegh_aac import Tables, extract, integers  # noqa: E402
 from fixtures import mpegh_fdp_vectors as vectors  # noqa: E402
+from fixtures import mpegh_hoa_fdp_vectors as hoa_vectors  # noqa: E402
 from fixtures.mpegh_fd import align  # noqa: E402
+from fixtures.mpegh_hoa_fdp import PLANS, hoa_metadata  # noqa: E402
 
 
 def check_source(source, tables):
@@ -52,6 +54,21 @@ def check(tables):
             if encoded != bytes.fromhex(payload):
                 raise ValueError(f"{name} AU {index}: spectral payload differs")
             total += 1
+    for name, plan in PLANS.items():
+        writer = Writer(tables)
+        entries = getattr(hoa_vectors, name)
+        if len(entries) != plan.aus:
+            raise ValueError(f"{name}: expected {plan.aus} AUs, got {len(entries)}")
+        for index, (payload, plain, frame) in enumerate(entries):
+            if tuple(c.fdp for c in frame.channels) != tuple(grid[index] for grid in plan.indices):
+                raise ValueError(f"{name} AU {index}: FDP spacing indices differ from the plan")
+            # Preserve only the HOA metadata. The HOA decoder test checks it
+            # against the authored routing, direction and prediction model.
+            metadata = hoa_metadata(bytes.fromhex(payload))
+            if (align(writer.elements(frame)) != bytes.fromhex(plain) or
+                    align(writer.elements(frame, metadata, bed=False)) != bytes.fromhex(payload)):
+                raise ValueError(f"{name} AU {index}: spectral payload differs")
+            total += 2
     print(f"{total} MPEG-H FD access units reproduced byte for byte")
 
 

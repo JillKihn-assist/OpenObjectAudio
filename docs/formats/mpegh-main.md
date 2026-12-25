@@ -205,6 +205,8 @@ ABI 1.87 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_VECTORS`。创建读取�
 
 另测向量、环境、向量三个相邻槽同时进入的情况。OOA 按各槽的[新向量标志](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L219-L263)省略权重。[参考层](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L582-L598)按向量序号读取以槽号保存的标志，原次序下报告位数不足。同步交换参考输入的第二、三槽及其增益与 PCM 后，18,432 个 ACN 值的最大绝对差小于 5.59×10⁻⁹。原次序的独立公式误差小于 3.72×10⁻⁹。
 
+方向槽之后的直传向量槽另有差异。固定版参考按向量序号[写入 8 位码](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_frame.c#L597)，空间层按槽号[读取](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_hoa_spatial_decoder.c#L516)。另一次对照保持二阶 `HOA_FDP_DIRECTIONS` 的传输信号，交换 AU 3、4 的方向槽和向量槽。OOA 与[独立公式](../../tests/fixtures/mpegh_hoa_vectors.py)的 ACN 最大绝对差小于 2.87×10⁻⁸，与参考空间层相差约 0.55。将公式中次槽的码全部改为 0（权重 −3）后，公式与参考空间层的差小于 8.02×10⁻⁸。
+
 ### Huffman 标量向量
 
 ABI 1.89 起，带[本地 Huffman 码表](../../third_party/mpegh-hoa/README.md#标量向量-huffman-码表)的构建以零标志查询 `OOA_CAP_MPEGH_FD_HOA_HUFFMAN`。创建时沿用向量模式的三个标志。Python 的 `hoa=True` 和 CLI 的 `mpegh-hoa` 按码流选取量化方式。码表默认关闭，此时遇到该量化方式返回 `OOA_UNSUPPORTED`。含方向信号的码流另需方向表。
@@ -387,6 +389,24 @@ AU 4 还使用实数立体声预测。OOA 在 `ORDER` 与 `ORDER_LR` 的前四�
 **单声道元素与对象信号。** 每个 SCE 各自保存预测历史，对象 SCE 与声床 SCE 相同。另有六组单声道元素向量：CICP 1 单个 SCE 分别用间距码 0（3.0 线）和 255（20.8 线），谐波同号或正负交替；同一谐波音先后用间距码 120、60、200、不带 FDP 再回到 120；以及全部系数取反的镜像组。对象组为三个对象 SCE（间距码 200、60、255，第三个对象反号、交替，且 AU 3 不带 FDP），以及 CICP 1 声床后接两个对象，OAM 位于其间。[频谱回编](../../tests/mpegh_aac.py)逐字节核对这六组载荷。启用 FDP 后，回归逐 AU 核对访问单元序号、起始样本、1,024 帧长、声道数、对象数、对象信号位置（声床之后依次编号）及 OAM 端点，再按上述门槛逐样本对照。33 个 AU 共 58,368 个值，最大绝对差 7.5×10⁻⁹。镜像组的预测值逐项取反，PCM 为浮点精确取反。重置后重解码与首次逐位相同，命令行与读取器逐位一致。单个预测值差 1 会使 PCM 改变约 1.5×10⁻⁵。
 
 [对照工具](../../tools/verify_mpegh_fdp.py)同时将单声道组交给两个第三方解码器输出 CICP 1。libmpegh 最大差 2.7×10⁻⁷，mpeghdec 最大差 7.1×10⁻⁵，与立体声组同级。第三方命令行输出渲染后的扬声器信号，对象干声由本库回归对照整数参考与直接余弦合成。另一次离线实验在两个解码器的 FDP 函数中临时记录每次调用的 132 个整数预测值，逐谱线对照整数参考。单声道四组 21 个调用共 2,772 线、三对象组 18 个调用共 2,376 线全部一致；声床加对象组在 mpeghdec 上的 2,376 线一致。libmpegh 对该声床加对象配置的输出为零帧，关闭 FDP 后结果相同。第三方预测值的插桩与日志未随对照工具提供。
+
+**HOA 传输通道。** 核心解码器按传输通道保存 FDP 历史。空间层读取传输 PCM 后还原增益，再按当前 ACN、方向或向量分配重构声场。[自写序列](../../tests/fixtures/mpegh_hoa_fdp_vectors.py)为每个传输通道编码一个 FD SCE，以不同的谐波间距区分通道。五组共 29 个 AU，主序列使用间距码 200、120、60、255。
+
+- 二阶、W 固定，三个额外环境通道依次承载 ACN 3、1、2。AU 2 两个通道释放，AU 3 互换 ACN 3 与 ACN 1，相依帧改变各通道的增益指数。
+- AU 3 为独立帧的两组序列。AU 0–2 的谐波音不同，AU 3–5 的载荷相同。
+- 两个方向通道在 AU 2 由方向 1、450 换为 900、1，随后通道 0 改为两帧向量再回到方向 900。需方向表。
+- 两个 FDP 方向通道作为[全带空间预测](#全带空间预测)的源。使用正增益和连续源项，需方向表。空项和负增益由单独的空间预测序列验证。
+
+[频谱回编](../../tests/mpegh_aac.py)从量化频谱重编每个 SCE，逐字节核对带 HOA 扩展和纯声床两种载荷。[解码回归](../../tests/mpegh_hoa_fdp.py)另核对 HOA 帧头、时间和独立帧标志。传输 PCM 按上述 FDP 门槛对照整数参考，107,520 个值最大绝对差 7.5×10⁻⁹。ACN/N3D 对照现有 HOA 模型作用于参考传输 PCM 的结果，303,104 个值最大绝对差 1.5×10⁻⁷。环境通道互换序列的 ACN 4–8 全为零。两组独立帧序列从 AU 4 起逐位相同。从 AU 3 进入并预卷一帧，传输与声场两级输出均与完整解码的 AU 4–5 逐位相同。关闭 FDP 表时，首个带 FDP 标志的传输通道返回 `unsupported MPEG-H FDP`。
+
+[离线对照](../../tools/verify_mpegh_hoa_fdp.py)使用 macOS arm64、原版 `900.txt`、libmpegh f7ff0ac 和 mpeghdec 4448b69。libmpegh 每组末个 AU 的传输输出为 528 个样本，完整 HOA 渲染输出为 784 个样本。各级只统计实际交付的样本。空间层使用载荷中的 HOA 元数据，方向与向量切换序列的向量位于首槽。
+
+| 对照 | 可比值数 | 最大绝对差 |
+| --- | ---: | ---: |
+| 传输 PCM，mpeghdec 与整数预测及余弦合成参考 | 107,520 | 8.18×10⁻⁵ |
+| 传输 PCM，libmpegh 与 OOA | 98,592 | 2.39×10⁻⁷ |
+| ACN/N3D，libmpegh 的传输 PCM 经其空间层与 OOA | 277,312 | 5.07×10⁻⁷ |
+| CICP 19，libmpegh 完整解码与 OOA 的 ACN 经同一渲染器输出 | 341,952 | 1.94×10⁻⁷ |
 
 ## KBD 窗与 TNS
 
