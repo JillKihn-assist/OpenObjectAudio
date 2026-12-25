@@ -88,7 +88,7 @@ ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 | [DTS / DTS-HD](docs/formats/dts.md) | Core、ES、96/24、Express、HRA、MA、多节目选择与[多资产混音](docs/formats/dts.md#exss-0-多资产混音)。Full 和 Read 默认启用原生解码器 |
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 声道床、点对象、Ambisonics、交互控制及随机访问。[PSR](docs/formats/dts-uhd-objects.md#近场与扩散) 支持 5.1、7.1、5.1.4 和 7.1.4 |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | `--with-dts-ace` 启用实验性声道混合解码。多对立体声的声道归属仍需核对 |
-| [AC-4](docs/formats/ac4.md) | `--with-ac4-asf` 支持声道与[同组多子流直接对象](docs/formats/ac4.md#多子流直接对象)，ABI 1.103 起可按能力查询区分单子流与多子流。直接对象的[独立 LFE](docs/formats/ac4.md#直接对象的独立-lfe)由文件工具交付，C 与 Python 自 ABI 1.102 起按 `OOA_AC4_DIRECT_LFE` 显式选择。`--with-ac4-ajoc` 增加 [A-JOC 重构](docs/formats/ac4-ajoc.md) |
+| [AC-4](docs/formats/ac4.md) | `--with-ac4-asf` 支持声道、[多子流直接对象](docs/formats/ac4.md#多子流直接对象)及[独立 LFE](docs/formats/ac4.md#直接对象的独立-lfe)。CLI 可[混合主节目与解说](docs/formats/ac4.md#主节目与解说混合)。`--with-ac4-ajoc` 增加 [A-JOC 重构](docs/formats/ac4-ajoc.md) |
 | [MPEG-H](docs/formats/mpegh-main.md) | 48 kHz LC 频域解码、对象和 HOA。相依长窗的[频域预测](docs/formats/mpegh-main.md#频域预测)需本地系数表，[空间预测](docs/formats/mpegh-main.md#全带空间预测)需方向表 |
 | [ADM / BW64 / S-ADM](docs/formats/adm-bw64.md) | 节目选择、对象与扬声器绑定、矩阵、HOA、分段和逐帧更新。C++ SDK 支持 [S-ADM 离线分片重排与 PCM 对齐](docs/formats/adm-bw64.md#离线接收) |
 | [IAMF / OAR](docs/formats/iamf-oar.md) | 从原始流或 MP4 选择混音呈现，交付元素 PCM、扬声器或双耳输出 |

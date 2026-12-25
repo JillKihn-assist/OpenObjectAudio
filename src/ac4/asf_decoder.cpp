@@ -13,13 +13,15 @@ using namespace std::string_view_literals;
 
 // In Part 2 a channel bed, direct objects and A-JOC use the same
 // presentation directory, fragmentation and pair of independence flags.
-AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr, bool lanes = false) {
+AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr, bool lanes = false,
+                                 std::optional<unsigned> position = std::nullopt) {
     const auto& program = input.program();
-    if (program.version != 1 || program.alternative || program.groups.size() != 1 || program.rate_factor != 1)
+    if (program.version != 1 || program.alternative || program.rate_factor != 1 ||
+        (position ? *position >= program.groups.size() : program.groups.size() != 1))
         return {"unsupported AC-4 presentation (requires one full-rate group)"};
     if (program.rate_fraction > 1 && !allow_hfr)
         return {"unsupported AC-4 fragmented audio without HFR opt-in"};
-    const auto& group = input.info.groups[program.groups.front()];
+    const auto& group = input.info.groups[program.groups[position.value_or(0)]];
     if (group.audio.empty() || (group.audio.size() > 1 && !lanes) ||
         std::any_of(group.audio.begin(), group.audio.end(), [](const auto& a) { return !a.substream_index; }))
         return {"unsupported AC-4 group (requires one local audio substream)"};
@@ -56,6 +58,18 @@ AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& g
     return {};
 }
 
+// n_substream_groups of ac4_presentation_v1_info (§6.2.1.2), which sizes
+// the sg_gain loop of the presentation substream.
+unsigned substream_groups(const Ac4Presentation& program) {
+    if (!program.config) return 1;
+    switch (*program.config) {
+    case 1: return 1; // Main and dialogue enhancement form one group.
+    case 3: return 3;
+    case 5: return static_cast<unsigned>(program.groups.size());
+    default: return 2;
+    }
+}
+
 // Signals of all substreams, including an explicit LFE.
 unsigned total_objects(const Ac4Group& group) {
     unsigned total = 0;
@@ -76,7 +90,7 @@ std::optional<unsigned> lfe_position(const Ac4Group& group) {
 
 // An embedded and a legacy presentation can share the same TOC.
 // A global restart applies to both, regardless of which one is selected.
-AsfDecoder::Result check_independence(const AsfDecoder::Input& input, const Ac4Group& group) {
+AsfDecoder::Result check_independence(const AsfDecoder::Input& input) {
     // Part 2 §§4.5.2 and 6.3.2.1.3. The reverse implication holds
     // when these flags account for every substream at a group start.
     const auto& program = input.program();
@@ -91,12 +105,19 @@ AsfDecoder::Result check_independence(const AsfDecoder::Input& input, const Ac4G
             if (g.oamd_substream && !g.oamd_independent)
                 return {.error = "conflicting AC-4 OAMD I-frame flags", .oamd_error = true};
         }
-    } else if (frame.sequence_counter % program.rate_fraction == 0 && input.info.programs.size() == 1 &&
-               std::all_of(group.audio.begin(), group.audio.end(), [](const auto& a) { return a.independent_mask; }) &&
-               (!program.version ||
-                (input.info.substreams.size() == 1u + group.audio.size() + group.oamd_substream.has_value() &&
-                 program.independent && (!group.oamd_substream || group.oamd_independent)))) {
-        return {"conflicting AC-4 I-frame flags"};
+    } else if (frame.sequence_counter % program.rate_fraction == 0 && input.info.programs.size() == 1) {
+        // A decoder may handle just one of the presentation's groups.
+        // The global flag covers the presentation and every local group.
+        if (program.version && !program.independent) return {};
+        std::size_t accounted = program.presentation_substream.has_value();
+        for (const auto index : program.groups) {
+            const auto& g = input.info.groups[index];
+            if (g.oamd_substream && !g.oamd_independent) return {};
+            if (std::ranges::any_of(g.audio, [](const auto& a) { return !a.independent_mask; })) return {};
+            accounted += g.audio.size() + g.oamd_substream.has_value();
+        }
+        if (!program.version || input.info.substreams.size() == accounted)
+            return {"conflicting AC-4 I-frame flags"};
     }
     return {};
 }
@@ -148,14 +169,21 @@ AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, boo
     // Table 5 also allows a v1 presentation embedded in a version-1 TOC.
     const bool grouped = program.version != 0;
     if (grouped) {
-        if (auto result = check_grouped(input, allow_hfr_); !result.error.empty()) return result;
-    } else if (program.groups.size() != 1 || program.rate_factor != 1) {
+        if (auto result = check_grouped(input, allow_hfr_, false, group_); !result.error.empty()) return result;
+    } else if (program.groups.size() != 1 || program.rate_factor != 1 || group_) {
         return {"unsupported AC-4 substream layout (requires one full-rate Part 1 substream)"};
     }
     if (program.md_compat == 5 || program.md_compat == 6 || (grouped && program.md_compat == 4))
         return {"reserved AC-4 channel compatibility level"};
     // Part 1 presentations create one inline audio descriptor per group.
-    const auto& group = info.groups[program.groups.front()];
+    const auto& group = info.groups[program.groups[group_.value_or(0)]];
+    if (group_) {
+        if (shape_group_ >= program.groups.size()) return {"unsupported AC-4 presentation layout group"};
+        shape_ = info.groups[program.groups[shape_group_]].audio.front();
+    } else {
+        shape_.reset();
+    }
+    substream_groups_ = substream_groups(program);
     const auto& audio = group.audio.front();
     if (!audio.channel_mode) return {"unsupported AC-4 object substream for channel output"};
     if (*audio.channel_mode > 10) return {"unsupported AC-4 immersive channel element"};
@@ -200,9 +228,12 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     const auto& info = input.info;
     const auto& program = input.program();
     const bool direct = output == Output::signals || output == Output::signals_qmf || binds_direct(output);
+    if (group_) return {"unsupported AC-4 object output for a selected substream group"};
     if (auto result = check_grouped(input, allow_hfr_, direct); !result.error.empty()) return result;
     const auto& group = info.groups[program.groups.front()];
     if (auto result = check_lanes(input, group); !result.error.empty()) return result;
+    shape_.reset();
+    substream_groups_ = 1;
     const auto& audio = group.audio.front();
     const bool ajoc = output == Output::ajoc_core || reconstructs(output);
     if (adaptive) {
@@ -256,7 +287,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
 
 AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group, Output output) {
     const auto& info = input.info;
-    if (auto result = check_independence(input, group); !result.error.empty()) return result;
+    if (auto result = check_independence(input); !result.error.empty()) return result;
     const auto bytes = input.bytes;
     const auto& program = input.program();
     const auto& audio = group.audio.front();
@@ -290,6 +321,9 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
                 if (binds_direct(output)) oamd_.reset_history();
             }
         }
+        // b_keep refers to the previous frame of this presentation. A splice
+        // or a new identity starts at 0 dB even when both have two groups.
+        if (!info.frame.sequence_counter || changed_id) config_.group_gains_db.clear();
         source_ = {program.id, program.presentation_substream, group.oamd_substream, std::move(lanes)};
     }
 
@@ -476,7 +510,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
                                          data.size_present, config_);
         } else {
             result.input = read_grouped_metadata(data.presentation, metadata, program.independent, audio,
-                                                 group.content_classifier, static_cast<unsigned>(n), config_);
+                                                 group.content_classifier, static_cast<unsigned>(n), config_,
+                                                 shape_ ? &*shape_ : nullptr, substream_groups_);
             // Every audio substream carries its own dialogue and EMDF
             // tools, clocked by its own b_audio_ndot (Part 2 §6.2.2.3).
             if (lane_configs_.size() + 1 != widths.size()) lane_configs_.assign(widths.size() - 1, {});

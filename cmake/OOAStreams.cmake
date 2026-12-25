@@ -43,7 +43,8 @@ if(OOA_AC4_ASF_TABLES_DIR)
         message(FATAL_ERROR "Regenerate AC-4 ASF tables from ETSI TS 103 190-1 with tools/extract_ac4_asf.py")
     endif()
     ooa_stream_module(ac4_asf src/ac4/asf.cpp src/ac4/synthesis.cpp
-        src/ac4/resampler.cpp src/ac4/asf_metadata.cpp src/ac4/asf_decoder.cpp src/ac4/oamd.cpp)
+        src/ac4/resampler.cpp src/ac4/asf_metadata.cpp src/ac4/asf_decoder.cpp src/ac4/associated_mix.cpp
+        src/ac4/oamd.cpp)
     target_include_directories(ooa_ac4_asf PRIVATE "${OOA_AC4_ASF_TABLES_DIR}")
     target_link_libraries(ooa_ac4_asf PRIVATE ooa_ac4 kissfft::kissfft-double)
     target_link_libraries(ooa_streams_command PRIVATE ooa_ac4_asf)

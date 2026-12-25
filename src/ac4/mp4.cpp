@@ -28,11 +28,11 @@ class Dsi {
         if (!bits.skip(width)) invalid(offset(), "truncated AC-4 DSI payload");
     }
 
-    void content() {
-        if (get(1)) {
-            skip(3); // content classifier
-            if (get(1)) skip(8 * get(6)); // language tag
-        }
+    std::optional<unsigned> content() {
+        if (!get(1)) return {};
+        const auto classifier = get(3);
+        if (get(1)) skip(8 * get(6)); // language tag
+        return classifier;
     }
 
     // TS 103 190-1, E.4b.
@@ -104,7 +104,7 @@ class Dsi {
                 skip(1); // reserved
             }
         }
-        content();
+        g.content_classifier = content();
         return g;
     }
 
@@ -140,14 +140,14 @@ class Dsi {
                 skip(8 * get(8)); // presentation filter
             }
             if (config == 31) {
-                p.group = group();
+                p.groups.push_back(group());
             } else {
                 skip(1); // b_multi_pid
                 if (config > 5) {
                     skip(8 * get(7));
                 } else {
                     const auto count = config == 5 ? get(3) + 2 : (config < 3 ? 2u : 3u);
-                    for (unsigned i = 0; i < count; ++i) group();
+                    for (unsigned i = 0; i < count; ++i) p.groups.push_back(group());
                 }
             }
             skip(1); // b_pre_virtualized
@@ -206,7 +206,7 @@ public:
                     auto p = version ? entry.presentation_v1(config.frame_rate_index) : entry.presentation_v0(true);
                     p.index = i;
                     p.version = version;
-                    config.v1_programs.push_back(p);
+                    config.v1_programs.push_back(std::move(p));
                 }
                 skip(8 * length);
             }
@@ -216,6 +216,35 @@ public:
         return config;
     }
 };
+
+// Table A.27. Modes 0–10 have a fixed set of speaker groups. Keep LFE
+// in the set for layout comparisons; E.10.3 omits it in the DSI mask.
+constexpr unsigned lfe_bit = 1u << 6;
+unsigned channel_mask(unsigned mode) {
+    unsigned mask = mode == 0 ? 2u : mode == 1 ? 1u : mode == 2 ? 3u : 7u;
+    if (mode >= 5) {
+        constexpr unsigned pairs[]{3, 17, 4}; // Back, wide, top front.
+        mask |= 1u << pairs[(mode - 5) / 2];
+    }
+    if (mode >= 4 && mode % 2 == 0) mask |= lfe_bit;
+    return mask;
+}
+
+bool matches_channels(unsigned mode, unsigned mask) {
+    const auto expected = channel_mask(mode);
+    return mask == expected || mask == (expected & ~lfe_bit);
+}
+
+// §6.3.3.1.27. For two beds where one embeds in the other, the enclosing
+// layout is pres_ch_mode. Mono with stereo is the explicit exception.
+std::optional<unsigned> embedded_mode(const Ac4Group& a, const Ac4Group& b) {
+    if (a.audio.size() != 1 || b.audio.size() != 1) return {};
+    const auto x = a.audio.front().channel_mode, y = b.audio.front().channel_mode;
+    if (!x || !y || *x > 10 || *y > 10) return {};
+    const auto [lo, hi] = std::minmax(*x, *y);
+    if ((lo == 0 && hi == 1) || !(channel_mask(lo) & ~channel_mask(hi))) return hi;
+    return {};
+}
 
 // TS 103 190-1 and -2, Table E.1. At 29.97 fps the alternative 48 kHz
 // media clock carries variable deltas; preserve them from stts or trun.
@@ -311,31 +340,31 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
         selected.md_compat != p.md_compat ||
         (p.version == 0 && selected.factor != p.rate_factor))
         return {.error = "AC-4 presentation disagrees with dac4"};
-    if (selected.group) {
-        // Annex E, Table E.15. The full-band downmix and upmix counts
-        // exclude the separate low-frequency signal.
-        const auto& g = *selected.group;
-        const auto& group = info.groups[p.groups.front()];
+    if (selected.version == 1 && selected.groups.size() != p.groups.size())
+        return {.error = "AC-4 group count disagrees with dac4"};
+    if (selected.groups.size() == 2) {
+        const auto mode = embedded_mode(info.groups[p.groups[0]], info.groups[p.groups[1]]);
+        if (mode && (selected.channel_mode != mode || !matches_channels(*mode, selected.channel_groups)))
+            return {.error = "AC-4 presentation channels disagree with dac4"};
+    }
+    for (std::size_t i = 0; i < selected.groups.size(); ++i) {
+        // Annex E, Table E.15. Group order follows this presentation's
+        // references, independently of TOC group numbers and physical slots.
+        const auto& g = selected.groups[i];
+        const auto& group = info.groups[p.groups[i]];
+        if (selected.config == 5 && g.content_classifier != group.content_classifier)
+            return {.error = "AC-4 content classifier disagrees with dac4"};
         if (g.count != group.audio.size()) return {.error = "AC-4 group width disagrees with dac4"};
         // E.10 and §6.3.3.1.27. An object-coded group has no presentation
         // channel mode, regardless of its width. A single bed sets it exactly.
         const auto first_mode = group.audio.front().channel_mode;
-        if ((!first_mode || g.count == 1) && selected.channel_mode != first_mode)
+        const bool single = selected.groups.size() == 1;
+        if (single && (!first_mode || g.count == 1) && selected.channel_mode != first_mode)
             return {.error = "AC-4 presentation channel mode disagrees with dac4"};
         if (g.count == 1 && first_mode && *first_mode <= 10) {
             const auto& s = g.substreams.front();
-            // E.10.3 and Table A.27. Modes 0–10 carry no optional
-            // full-band pairs. E.10.3 omits the LFE bit, so use the
-            // exact channel mode to identify LFE in a .1 layout.
-            const auto mode = *first_mode;
-            unsigned mask = mode == 0 ? 2u : mode == 1 ? 1u : mode == 2 ? 3u : 7u;
-            if (mode >= 5) {
-                constexpr unsigned pairs[]{3, 17, 4}; // Back, wide, top front.
-                mask |= 1u << pairs[(mode - 5) / 2];
-            }
-            const auto optional_lfe = mode >= 4 && mode % 2 == 0 ? 1u << 6 : 0u;
-            if ((selected.channel_groups & ~optional_lfe) != mask ||
-                (s.channel_groups & ~optional_lfe) != mask)
+            if ((single && !matches_channels(*first_mode, selected.channel_groups)) ||
+                !matches_channels(*first_mode, s.channel_groups))
                 return {.error = "AC-4 channel groups disagree with dac4"};
         }
         // Every entry describes the substream at the same declaration
